@@ -1239,6 +1239,7 @@ spec = do
                     { query         = "世界"
                     , replacement   = "TamaTsuzura"
                     , caseSensitive = True
+                    , wholeWord     = True
                     , useRegex      = False
                     }
             encodeEditorCommandJson syncCmd `shouldSatisfy` Txt.isInfixOf "\"syncDocument\""
@@ -1246,6 +1247,8 @@ spec = do
             encodeEditorCommandJson syncCmd `shouldSatisfy` Txt.isInfixOf "\"markdown\""
             encodeEditorCommandJson CmdResetEditor `shouldBe` "{\"type\":\"resetEditor\"}"
             encodeEditorCommandJson searchCmd `shouldSatisfy` Txt.isInfixOf "\"applySearch\""
+            encodeEditorCommandJson searchCmd `shouldSatisfy` Txt.isInfixOf "\"wholeWord\":true"
+            encodeEditorCommandJson CmdFocusSearchInput `shouldBe` "{\"type\":\"focusSearchInput\"}"
             encodeEditorCommandJson CmdFindNext `shouldBe` "{\"type\":\"findNext\"}"
             encodeEditorCommandJson CmdReplaceAll `shouldBe` "{\"type\":\"replaceAll\"}"
             encodeEditorCommandJson CmdUndo `shouldBe` "{\"type\":\"undo\"}"
@@ -1254,6 +1257,7 @@ spec = do
         it "decodes all CodeMirror editor events and rejects malformed JSON" $ do
             decodeEditorEventJson "{\"type\":\"saveShortcut\"}" `shouldBe` Right EvtSaveShortcut
             decodeEditorEventJson "{\"type\":\"openSearch\",\"showReplace\":true}" `shouldBe` Right (EvtOpenSearch True)
+            decodeEditorEventJson "{\"type\":\"closeSearch\"}" `shouldBe` Right EvtCloseSearch
             decodeEditorEventJson "{\"type\":\"historyState\",\"canUndo\":true,\"canRedo\":false}"
                 `shouldBe` Right (EvtHistoryState True False)
             decodeEditorEventJson "{\"type\":\"searchStatus\",\"matchCount\":5,\"activeMatch\":2,\"regexError\":null}"
@@ -1510,6 +1514,134 @@ spec = do
                 other ->
                     expectationFailure ("Expected balanced-paren link and CRLF soft break, got: " <> show other)
 
+        it "fixes M11 Markdown syntax edge cases: titled links, ***bold+italic***, table code pipes, multi-backtick spans, and list continuations" $ do
+            -- 1. Link / image with optional title and angle-bracket URL
+            case parseInlines "[docs](https://example.com/a \"Title\") and ![pic](<https://example.com/b%20c.png> 'Alt')" of
+                [ InlineLink linkUrl [InlineText "docs"]
+                  , InlineText " and "
+                  , InlineImage imgUrl "pic"
+                  ] -> do
+                    toText linkUrl `shouldBe` "https://example.com/a"
+                    toText imgUrl `shouldBe` "https://example.com/b%20c.png"
+                other -> expectationFailure ("Unexpected titled link/image AST: " <> show other)
+
+            -- 2. ***bold+italic*** and ___bold+italic___
+            parseInlines "***重要*** と ___強調___"
+                `shouldBe`
+                    [ InlineStrong [InlineEmph [InlineText "重要"]]
+                    , InlineText " と "
+                    , InlineStrong [InlineEmph [InlineText "強調"]]
+                    ]
+
+            -- 3. Table pipe inside inline code span must not split cell (including trailing backslash)
+            let pipeTableMd :: Text
+                pipeTableMd = Txt.unlines
+                    [ "| Expr | Meaning |"
+                    , "| --- | --- |"
+                    , "| `a | b` | union |"
+                    , "| `a\\` | slash |"
+                    ]
+            case parseMarkdown pipeTableMd of
+                [MdTable _ _
+                    [ [ [InlineCode "a | b"], [InlineText "union"] ]
+                    , [ [InlineCode "a\\"], [InlineText "slash"] ]
+                    ]] -> pure ()
+                other -> expectationFailure ("Unexpected pipe-in-code table AST: " <> show other)
+
+            -- 4. Multi-backtick code spans with CommonMark single-space stripping and unclosed backtick run safety
+            parseInlines "`` `code` `` and ````a `` b````"
+                `shouldBe`
+                    [ InlineCode "`code`"
+                    , InlineText " and "
+                    , InlineCode "a `` b"
+                    ]
+            parseInlines "``code`" `shouldBe` [InlineText "``code`"]
+
+            -- 5. List item continuation lines (indented and lazy continuation)
+            let contListMd :: Text
+                contListMd = Txt.unlines
+                    [ "- 1行目"
+                    , "  2行目の継続"
+                    , "  - 子項目1行目"
+                    , "    子項目2行目"
+                    , "- 次の項目"
+                    ]
+            case parseMarkdown contListMd of
+                [MdUnorderedList
+                    [ ListItem Nothing
+                        [InlineText "1行目", InlineSoftBreak, InlineText "2行目の継続"]
+                        [MdUnorderedList
+                            [ ListItem Nothing
+                                [InlineText "子項目1行目", InlineSoftBreak, InlineText "子項目2行目"]
+                                []
+                            ]
+                        ]
+                    , ListItem Nothing [InlineText "次の項目"] []
+                    ]] -> pure ()
+                other -> expectationFailure ("Unexpected list continuation AST: " <> show other)
+
+        it "memoizes Markdown preview AST in ClientState and handles whole-word search, focus, and EvtCloseSearch" $ do
+            doc <- mkSampleDocument "doc-m11-p2" "M11P2"
+            authBase <- mkAuthenticatedState
+            (env, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            let startState :: ClientState
+                startState =
+                    (applyDocumentCreated jaMessages (Right doc) authBase)
+                        { editorViewMode = ModeEdit
+                        , draft          = withDraftBody (DocumentBody "# メモ化\n\nテスト") (draftFromDocument doc)
+                        }
+            -- In ModeEdit, preview cache stays empty
+            (s1, _) <- runActionQueue env [ToggleSearchPanel False] startState
+            s1.cachedPreviewBlocks `shouldBe` []
+            s1.searchPanel.isOpen `shouldBe` True
+            cmds1 <- readIORef cmdRef
+            cmds1 `shouldSatisfy` elem CmdFocusSearchInput
+
+            -- Toggle wholeWord sends CmdApplySearch with wholeWord = True
+            writeIORef cmdRef []
+            (s2, _) <- runActionQueue env [UpdateSearchQuery "word", ToggleSearchWholeWord] s1
+            s2.searchPanel.wholeWord `shouldBe` True
+            cmds2 <- readIORef cmdRef
+            cmds2 `shouldSatisfy` elem (CmdApplySearch EditorSearchParams
+                { query         = "word"
+                , replacement   = ""
+                , caseSensitive = False
+                , wholeWord     = True
+                , useRegex      = False
+                })
+
+            -- EvtCloseSearch closes search panel and dispatches CmdClearSearch
+            writeIORef cmdRef []
+            (s3, _) <- runActionQueue env [EditorEventReceived EvtCloseSearch] s2
+            s3.searchPanel.isOpen `shouldBe` False
+            cmds3 <- readIORef cmdRef
+            cmds3 `shouldSatisfy` elem CmdClearSearch
+
+            -- Switching to ModePreview populates cachedPreviewSource & cachedPreviewBlocks
+            (s4, _) <- runActionQueue env [SetEditorViewMode ModePreview] s3
+            s4.cachedPreviewSource `shouldBe` "# メモ化\n\nテスト"
+            s4.cachedPreviewBlocks `shouldBe` parseMarkdown "# メモ化\n\nテスト"
+
+            -- EvtCursorMoved preserves cache, EvtBodyChanged updates cache, EvtOpenSearch focuses input
+            (s5, _) <- runActionQueue env [EditorEventReceived (EvtCursorMoved (EditorStats 3 10 3 4))] s4
+            s5.cachedPreviewSource `shouldBe` "# メモ化\n\nテスト"
+            (s6, _) <- runActionQueue env [EditorEventReceived (EvtBodyChanged "# 更新後" (EditorStats 1 5 1 6))] s5
+            s6.cachedPreviewSource `shouldBe` "# 更新後"
+            s6.cachedPreviewBlocks `shouldBe` parseMarkdown "# 更新後"
+
+            writeIORef cmdRef []
+            (s7, _) <- runActionQueue env [EditorEventReceived (EvtOpenSearch True)] s6
+            s7.searchPanel.isOpen `shouldBe` True
+            s7.searchPanel.showReplace `shouldBe` True
+            cmds7 <- readIORef cmdRef
+            cmds7 `shouldSatisfy` elem CmdFocusSearchInput
+            let renderedSearchHtml :: Text
+                renderedSearchHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () s7 (viewClient jaMessages s7)))
+            renderedSearchHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-search-query-input\""
+            renderedSearchHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-replace-input\""
+            renderedSearchHtml `shouldSatisfy` Txt.isInfixOf jaMessages.searchWholeWordLabel
+
         it "handles arbitrary text safely in parseMarkdown and renderMarkdownView (QuickCheck)" $
             property $ \ (rawStr :: String) ->
                 let md :: Text
@@ -1556,6 +1688,7 @@ spec = do
                             , query         = "見出し"
                             , replacement   = ""
                             , caseSensitive = False
+                            , wholeWord     = False
                             , useRegex      = False
                             , matchCount    = 1
                             , activeMatch   = 1
@@ -5093,6 +5226,7 @@ mkTestSearchPanel q cnt act err = SearchPanelState
     , query         = q
     , replacement   = ""
     , caseSensitive = False
+    , wholeWord     = False
     , useRegex      = False
     , matchCount    = cnt
     , activeMatch   = act

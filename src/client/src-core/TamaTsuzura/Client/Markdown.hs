@@ -21,7 +21,7 @@ module TamaTsuzura.Client.Markdown
     ) where
 
 import qualified Data.Char               as Char
-import           Data.Maybe              (fromMaybe, isJust)
+import           Data.Maybe              (fromMaybe, isJust, isNothing)
 import           Data.Text               (Text)
 import qualified Data.Text               as Txt
 import           Miso                    (Attribute, View, text)
@@ -349,33 +349,51 @@ splitTableRow line =
         withoutTrailing = fromMaybe withoutLeading (Txt.stripSuffix "|" withoutLeading)
     in  map Txt.strip (splitUnescapedPipe withoutTrailing)
 
--- | O(n) で未エスケープの @|@ によりテーブル行を分割する (チャンク蓄積 + 'Txt.concat')。
+-- | O(n) で未エスケープかつコードスパン外の @|@ によりテーブル行を分割する。
+-- バッククォートで囲まれたインラインコード内の @|@ はセル区切りとして扱わない。
 splitUnescapedPipe :: Text -> [Text]
-splitUnescapedPipe = go []
+splitUnescapedPipe = go 0 []
   where
-    go :: [Text] -> Text -> [Text]
-    go chunks remaining =
-        let (plain, rest) = Txt.break isPipeOrEscape remaining
+    go :: Int -> [Text] -> Text -> [Text]
+    go codeTicks chunks remaining =
+        let (plain, rest) = Txt.break isSpecial remaining
             chunks1 :: [Text]
             chunks1 = if Txt.null plain then chunks else plain : chunks
         in  case Txt.uncons rest of
                 Nothing ->
                     [Txt.concat (reverse chunks1)]
-                Just ('|', afterPipe) ->
-                    Txt.concat (reverse chunks1) : go [] afterPipe
-                Just ('\\', afterSlash) ->
-                    case Txt.uncons afterSlash of
-                        Nothing ->
-                            [Txt.concat (reverse ("\\" : chunks1))]
-                        Just ('|', afterEsc) ->
-                            go ("|" : chunks1) afterEsc
-                        Just (other, afterEsc) ->
-                            go (Txt.pack ['\\', other] : chunks1) afterEsc
-                Just (ch, afterCh) ->
-                    go (Txt.singleton ch : chunks1) afterCh
+                Just ('`', _) ->
+                    let (ticks, afterTicks) = Txt.span (== '`') rest
+                        tLen :: Int
+                        tLen = Txt.length ticks
 
-    isPipeOrEscape :: Char -> Bool
-    isPipeOrEscape c = c == '|' || c == '\\'
+                        nextTicks :: Int
+                        nextTicks
+                            | codeTicks == 0    = tLen
+                            | tLen == codeTicks = 0
+                            | otherwise         = codeTicks
+                    in  go nextTicks (ticks : chunks1) afterTicks
+                Just ('|', afterPipe)
+                    | codeTicks == 0 ->
+                        Txt.concat (reverse chunks1) : go 0 [] afterPipe
+                    | otherwise ->
+                        go codeTicks ("|" : chunks1) afterPipe
+                Just ('\\', afterSlash)
+                    | codeTicks > 0 ->
+                        go codeTicks ("\\" : chunks1) afterSlash
+                    | otherwise ->
+                        case Txt.uncons afterSlash of
+                            Nothing ->
+                                [Txt.concat (reverse ("\\" : chunks1))]
+                            Just ('|', afterEsc) ->
+                                go codeTicks ("|" : chunks1) afterEsc
+                            Just (other, afterEsc) ->
+                                go codeTicks (Txt.pack ['\\', other] : chunks1) afterEsc
+                Just (ch, afterCh) ->
+                    go codeTicks (Txt.singleton ch : chunks1) afterCh
+
+    isSpecial :: Char -> Bool
+    isSpecial c = c == '|' || c == '\\' || c == '`'
 
 parseTableCells :: Int -> Text -> [[MarkdownInline]]
 parseTableCells colCount line =
@@ -474,11 +492,14 @@ parseOrderedMarker trimmedLeft =
 
 parseListBlock :: Int -> ParsedListLine -> [Text] -> (MarkdownBlock, [Text])
 parseListBlock depth firstLine rest =
-    let (firstChildren, afterFirstChildren) = collectChildLists depth firstLine.indentWidth rest
+    let (contLines, afterCont) = collectListContinuationLines firstLine.indentWidth rest
+        firstContent :: [MarkdownInline]
+        firstContent = appendListContinuations firstLine.item.content contLines
+        (firstChildren, afterFirstChildren) = collectChildLists depth firstLine.indentWidth afterCont
         firstItem :: ListItem
         firstItem = ListItem
             { taskChecked = firstLine.item.taskChecked
-            , content     = firstLine.item.content
+            , content     = firstContent
             , children    = firstChildren
             }
         (moreItems, afterList) =
@@ -498,16 +519,46 @@ collectListItems depth baseIndent targetKind = go []
         Just parsed
             | isSameListLevel depth baseIndent parsed.indentWidth
                 && isSameListKind targetKind parsed.kind ->
-                    let (itemChildren, afterChildren) = collectChildLists depth baseIndent ls
+                    let (contLines, afterCont) = collectListContinuationLines parsed.indentWidth ls
+                        itemContent :: [MarkdownInline]
+                        itemContent = appendListContinuations parsed.item.content contLines
+                        (itemChildren, afterChildren) = collectChildLists depth baseIndent afterCont
                         completedItem :: ListItem
                         completedItem = ListItem
                             { taskChecked = parsed.item.taskChecked
-                            , content     = parsed.item.content
+                            , content     = itemContent
                             , children    = itemChildren
                             }
                     in  go (completedItem : acc) afterChildren
         _ ->
             (reverse acc, l : ls)
+
+-- | リスト項目の直後に続くインデントされた継続行（新ブロック開始でない行）を収集する。
+collectListContinuationLines :: Int -> [Text] -> ([Text], [Text])
+collectListContinuationLines itemIndent = go []
+  where
+    go :: [Text] -> [Text] -> ([Text], [Text])
+    go acc [] = (reverse acc, [])
+    go acc (l : ls)
+        | isListContinuationLine itemIndent l ls = go (l : acc) ls
+        | otherwise                              = (reverse acc, l : ls)
+
+    isListContinuationLine :: Int -> Text -> [Text] -> Bool
+    isListContinuationLine baseInd l ls =
+        let (ind, _) = measureIndent l
+        in  ind > baseInd
+                && not (Txt.null (Txt.strip l))
+                && isNothing (parseListLine l)
+                && isNothing (parseFenceOpen l)
+                && not (isThematicBreak l)
+                && isNothing (parseAtxHeading l)
+                && not (isBlockQuoteLine l)
+                && isNothing (parseTableStart l ls)
+
+appendListContinuations :: [MarkdownInline] -> [Text] -> [MarkdownInline]
+appendListContinuations baseInlines [] = baseInlines
+appendListContinuations baseInlines contLines =
+    baseInlines <> [InlineSoftBreak] <> parseParagraphInlines contLines
 
 -- | 親項目より 2 スペース以上深くインデントされた後続リストを子ブロックとして再帰収集する。
 -- 2 スペース・3 スペース・4 スペースおよびタブインデントのいずれのネスト記法にも対応し、
@@ -601,7 +652,9 @@ parseInlines = mergeAdjacentText . go False
             | ch == '`' ->
                 case parseInlineCode txt of
                     Just (codeText, afterCode) -> InlineCode codeText : go False afterCode
-                    Nothing                    -> InlineText "`" : go False rest
+                    Nothing ->
+                        let (ticks, afterTicks) = Txt.span (== '`') txt
+                        in  InlineText ticks : go False afterTicks
             | ch == '!' && Txt.isPrefixOf "[" rest ->
                 case parseBracketAndParen rest of
                     Just (altText, urlRaw, afterImg) ->
@@ -618,6 +671,14 @@ parseInlines = mergeAdjacentText . go False
                             Nothing      -> parseInlines labelText <> go False afterLink
                     Nothing ->
                         InlineText "[" : go False rest
+            | Txt.isPrefixOf "***" txt ->
+                case parseDelimited "***" False txt of
+                    Just (inner, after) -> InlineStrong [InlineEmph (parseInlines inner)] : go False after
+                    Nothing             -> InlineText "***" : go False (Txt.drop 3 txt)
+            | Txt.isPrefixOf "___" txt && not prevWord ->
+                case parseDelimited "___" True txt of
+                    Just (inner, after) -> InlineStrong [InlineEmph (parseInlines inner)] : go False after
+                    Nothing             -> InlineText "___" : go False (Txt.drop 3 txt)
             | Txt.isPrefixOf "**" txt ->
                 case parseDelimited "**" False txt of
                     Just (inner, after) -> InlineStrong (parseInlines inner) : go False after
@@ -665,17 +726,30 @@ parseInlineCode txt =
         tickLen = Txt.length ticks
     in  if tickLen == 0
             then Nothing
-            else findClosingTicks ticks afterOpen
+            else findExactClosingTicks tickLen [] afterOpen
   where
-    findClosingTicks :: Text -> Text -> Maybe (Text, Text)
-    findClosingTicks delim remaining =
-        let (before, matchAndRest) = Txt.breakOn delim remaining
-        in  if Txt.null matchAndRest
+    -- CommonMark 準拠: 開始と厳密に同じ長さの連続バッククォートのみを閉じ記号として認識する
+    findExactClosingTicks :: Int -> [Text] -> Text -> Maybe (Text, Text)
+    findExactClosingTicks targetLen acc remaining =
+        let (plain, rest) = Txt.break (== '`') remaining
+            acc1 :: [Text]
+            acc1 = if Txt.null plain then acc else plain : acc
+        in  if Txt.null rest
                 then Nothing
                 else
-                    let afterDelim :: Text
-                        afterDelim = Txt.drop (Txt.length delim) matchAndRest
-                    in  Just (Txt.strip before, afterDelim)
+                    let (run, afterRun) = Txt.span (== '`') rest
+                    in  if Txt.length run == targetLen
+                            then Just (stripCodePadding (Txt.concat (reverse acc1)), afterRun)
+                            else findExactClosingTicks targetLen (run : acc1) afterRun
+
+    stripCodePadding :: Text -> Text
+    stripCodePadding raw
+        | Txt.length raw >= 2
+            && Txt.isPrefixOf " " raw
+            && Txt.isSuffixOf " " raw
+            && not (Txt.all (== ' ') raw) =
+            Txt.drop 1 (Txt.dropEnd 1 raw)
+        | otherwise = raw
 
 -- | 区切り記号 (例: @**@, @_@) で囲まれたインライン区間を切り出す。
 -- @requireWordBoundary@ が 'True' の場合 (アンダースコア系)、閉じ記号の直後が英数字であれば
@@ -707,8 +781,39 @@ parseBracketAndParen txt = do
     afterOpenBracket <- Txt.stripPrefix "[" txt
     (label, afterCloseBracket) <- splitBalanced '[' ']' afterOpenBracket
     afterOpenParen <- Txt.stripPrefix "(" afterCloseBracket
-    (rawUrl, afterCloseParen) <- splitBalanced '(' ')' afterOpenParen
-    Just (label, Txt.strip rawUrl, afterCloseParen)
+    (rawInside, afterCloseParen) <- splitBalanced '(' ')' afterOpenParen
+    destUrl <- extractLinkDestination rawInside
+    Just (label, destUrl, afterCloseParen)
+
+-- | リンク/画像の @(...)@ 内部からオプションのタイトル部 (@"title"@ / @'title'@ / @(title)@) を
+-- 取り除いて URL 部分のみを抽出する。山括弧形式 (@<https://...>@) にも対応する。
+extractLinkDestination :: Text -> Maybe Text
+extractLinkDestination raw =
+    let trimmed :: Text
+        trimmed = Txt.strip raw
+    in  case Txt.uncons trimmed of
+            Nothing -> Nothing
+            Just ('<', afterLt) ->
+                let (dest, rest) = Txt.break (== '>') afterLt
+                in  case Txt.uncons rest of
+                        Just ('>', afterGt)
+                            | isValidOptionalTitle (Txt.strip afterGt) -> Just dest
+                        _ -> Nothing
+            _ ->
+                let (dest, rest) = Txt.break Char.isSpace trimmed
+                    afterSpace :: Text
+                    afterSpace = Txt.strip rest
+                in  if Txt.null dest || not (isValidOptionalTitle afterSpace)
+                        then Nothing
+                        else Just dest
+  where
+    isValidOptionalTitle :: Text -> Bool
+    isValidOptionalTitle t
+        | Txt.null t                                                            = True
+        | Txt.length t >= 2 && Txt.isPrefixOf "\"" t && Txt.isSuffixOf "\"" t   = True
+        | Txt.length t >= 2 && Txt.isPrefixOf "'"  t && Txt.isSuffixOf "'"  t   = True
+        | Txt.length t >= 2 && Txt.isPrefixOf "("  t && Txt.isSuffixOf ")"  t   = True
+        | otherwise                                                             = False
 
 -- | 開き/閉じ文字のネストを追跡しつつ O(n) スライスで最初の対応閉じ文字までを分割する。
 splitBalanced :: Char -> Char -> Text -> Maybe (Text, Text)

@@ -39,6 +39,7 @@ import {
   replaceAll,
   replaceNext,
   search,
+  searchKeymap,
   searchPanelOpen,
   setSearchQuery,
 } from "@codemirror/search";
@@ -63,6 +64,7 @@ function buildSearchQueryObject(params) {
     replace: params.replacement || "",
     caseSensitive: Boolean(params.caseSensitive),
     regexp: Boolean(params.useRegex),
+    wholeWord: Boolean(params.wholeWord),
   });
 }
 
@@ -80,7 +82,7 @@ function computeSearchStatus(state, params) {
   }
   let cursor;
   try {
-    cursor = sq.getCursor(state.doc);
+    cursor = sq.getCursor(state);
   } catch (err) {
     const detail = err && err.message ? String(err.message) : "Invalid regular expression";
     return { matchCount: 0, activeMatch: 0, regexError: detail };
@@ -103,6 +105,18 @@ function computeSearchStatus(state, params) {
   return { matchCount, activeMatch, regexError: null };
 }
 
+function isImeComposing(event) {
+  return Boolean(event && (event.isComposing || event.keyCode === 229));
+}
+
+// Keep non-panel search keybindings (such as Mod-d / Mod-Shift-l multi-selection)
+// while excluding bindings that would open or close CodeMirror's hidden dummy search panel
+// independently of Miso's SearchPanelState.
+const filteredSearchKeymap = searchKeymap.filter((binding) => {
+  const key = (binding.key || "").toLowerCase();
+  return key !== "escape" && key !== "mod-f" && key !== "f3" && key !== "mod-g";
+});
+
 class TamaTsuzuraEditorManager {
   constructor() {
     this.view = null;
@@ -117,6 +131,8 @@ class TamaTsuzuraEditorManager {
     this.pendingFocus = false;
     this.activeSearch = null;
     this.isApplyingRemote = false;
+    this.pendingCompositionSync = false;
+    this.cleanupEditContext = null;
 
     this.languageCompartment = new Compartment();
     this.readOnlyCompartment = new Compartment();
@@ -129,9 +145,85 @@ class TamaTsuzuraEditorManager {
     }
   }
 
-  // Capture Ctrl/Cmd+S, Ctrl/Cmd+F, and Ctrl+H in a single place so shortcuts
-  // work both inside and outside CodeMirror without double-firing.
+  emitBodyFromState(state) {
+    const body = state.doc.toString();
+    if (this.pendingSync && this.pendingSync.docId === this.currentDocId) {
+      this.pendingSync = { ...this.pendingSync, body };
+    }
+    const stats = computeEditorStats(state);
+    this.emit({
+      type: "bodyChanged",
+      body,
+      stats,
+    });
+    this.emitHistory(state);
+    if (this.activeSearch) {
+      this.emitSearchStatus(state);
+    }
+  }
+
+  attachEditContextCompositionListener() {
+    this.detachEditContextCompositionListener();
+    if (!this.view || !this.view.contentDOM) {
+      return;
+    }
+    const editContext = this.view.contentDOM.editContext;
+    if (!editContext || typeof editContext.addEventListener !== "function") {
+      return;
+    }
+    const onCompositionEnd = () => {
+      if (this.pendingCompositionSync && !this.isApplyingRemote && this.view) {
+        this.pendingCompositionSync = false;
+        this.emitBodyFromState(this.view.state);
+      }
+    };
+    editContext.addEventListener("compositionend", onCompositionEnd);
+    this.cleanupEditContext = () => {
+      editContext.removeEventListener("compositionend", onCompositionEnd);
+    };
+  }
+
+  detachEditContextCompositionListener() {
+    if (typeof this.cleanupEditContext === "function") {
+      this.cleanupEditContext();
+      this.cleanupEditContext = null;
+    }
+  }
+
+  // Capture Ctrl/Cmd+S, Ctrl/Cmd+F, Ctrl+H, and search panel Escape/Enter in a single place
+  // so shortcuts work consistently without desynchronizing Miso and CodeMirror.
   handleGlobalKeyDown(event) {
+    const target = event.target;
+    const targetId = target && typeof target.id === "string" ? target.id : "";
+    const inSearchField = targetId === "tt-search-query-input" || targetId === "tt-replace-input";
+    const inSearchPanel = Boolean(target && typeof target.closest === "function" && target.closest(".tt-search-panel"));
+    const inEditorDom = Boolean(this.view && this.view.dom && target && this.view.dom.contains(target));
+
+    if (!isImeComposing(event)) {
+      if (event.key === "Escape" && (inSearchPanel || (inEditorDom && this.activeSearch !== null))) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.emit({ type: "closeSearch" });
+        if (this.view) {
+          this.view.focus();
+        }
+        return;
+      }
+      if (inSearchField && event.key === "Enter" && this.view && this.hasValidActiveSearch()) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (targetId === "tt-replace-input" && !event.shiftKey && !this.currentReadOnly) {
+          replaceNext(this.view);
+        } else if (event.shiftKey) {
+          findPrevious(this.view);
+        } else {
+          findNext(this.view);
+        }
+        this.emitSearchStatus(this.view.state);
+        return;
+      }
+    }
+
     if (!(event.ctrlKey || event.metaKey) || event.altKey) {
       return;
     }
@@ -139,6 +231,10 @@ class TamaTsuzuraEditorManager {
     if (key === "s") {
       event.preventDefault();
       event.stopPropagation();
+      if (this.pendingCompositionSync && !this.isApplyingRemote && this.view && !this.view.composing) {
+        this.pendingCompositionSync = false;
+        this.emitBodyFromState(this.view.state);
+      }
       this.emit({ type: "saveShortcut" });
     } else if (key === "f") {
       if (this.view) {
@@ -263,21 +359,15 @@ class TamaTsuzuraEditorManager {
       if (self.isApplyingRemote) {
         return;
       }
-      if (update.docChanged) {
-        const nextBody = update.state.doc.toString();
-        if (self.pendingSync && self.pendingSync.docId === self.currentDocId) {
-          self.pendingSync = { ...self.pendingSync, body: nextBody };
+      if (update.view.composing) {
+        if (update.docChanged) {
+          self.pendingCompositionSync = true;
         }
-        const stats = computeEditorStats(update.state);
-        self.emit({
-          type: "bodyChanged",
-          body: nextBody,
-          stats,
-        });
-        self.emitHistory(update.state);
-        if (self.activeSearch) {
-          self.emitSearchStatus(update.state);
-        }
+        return;
+      }
+      if (update.docChanged || self.pendingCompositionSync) {
+        self.pendingCompositionSync = false;
+        self.emitBodyFromState(update.state);
       } else if (update.selectionSet) {
         const stats = computeEditorStats(update.state);
         self.emit({
@@ -288,6 +378,16 @@ class TamaTsuzuraEditorManager {
           self.emitSearchStatus(update.state);
         }
       }
+    });
+
+    const compositionHandlers = EditorView.domEventHandlers({
+      compositionend: (_event, view) => {
+        if (self.pendingCompositionSync && !self.isApplyingRemote) {
+          self.pendingCompositionSync = false;
+          self.emitBodyFromState(view.state);
+        }
+        return false;
+      },
     });
 
     const langExt = format === "markdown" ? markdown() : [];
@@ -321,7 +421,8 @@ class TamaTsuzuraEditorManager {
       this.editableCompartment.of(EditorView.editable.of(!readOnly)),
       this.placeholderCompartment.of(placeholderText ? placeholder(placeholderText) : []),
       guardKeymap,
-      keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
+      keymap.of([...defaultKeymap, ...historyKeymap, ...filteredSearchKeymap, indentWithTab]),
+      compositionHandlers,
       updateListener,
     ];
   }
@@ -356,6 +457,8 @@ class TamaTsuzuraEditorManager {
       state,
       parent: container,
     });
+    this.pendingCompositionSync = false;
+    this.attachEditContextCompositionListener();
 
     this.currentDocId = initial.docId;
     this.currentSyncVersion = initial.version;
@@ -382,6 +485,8 @@ class TamaTsuzuraEditorManager {
     if (hostElement && this.hostElement && hostElement !== this.hostElement) {
       return;
     }
+    this.pendingCompositionSync = false;
+    this.detachEditContextCompositionListener();
     if (this.view) {
       this.view.destroy();
       this.view = null;
@@ -392,6 +497,7 @@ class TamaTsuzuraEditorManager {
   resetEditor() {
     this.pendingSync = null;
     this.pendingFocus = false;
+    this.pendingCompositionSync = false;
     this.currentDocId = null;
     this.currentSyncVersion = -1;
     this.activeSearch = null;
@@ -406,6 +512,7 @@ class TamaTsuzuraEditorManager {
       } finally {
         this.isApplyingRemote = false;
       }
+      this.attachEditContextCompositionListener();
       this.emitHistory(this.view.state);
     }
   }
@@ -424,6 +531,7 @@ class TamaTsuzuraEditorManager {
     const switchingDocument = this.currentDocId !== payload.docId;
     const mustResetState = switchingDocument || Boolean(payload.resetHistory);
     if (mustResetState) {
+      this.pendingCompositionSync = false;
       const nextState = EditorState.create({
         doc: payload.body || "",
         extensions: this.buildExtensions(payload.format, payload.readOnly, payload.placeholder),
@@ -439,6 +547,7 @@ class TamaTsuzuraEditorManager {
       } finally {
         this.isApplyingRemote = false;
       }
+      this.attachEditContextCompositionListener();
       if (this.activeSearch) {
         this.applySearchState(this.activeSearch);
       }
@@ -477,6 +586,7 @@ class TamaTsuzuraEditorManager {
     if (shouldReplaceBody || effects.length > 0) {
       const spec = {};
       if (shouldReplaceBody) {
+        this.pendingCompositionSync = false;
         spec.changes = { from: 0, to: currentText.length, insert: payload.body };
       }
       if (effects.length > 0) {
@@ -548,6 +658,7 @@ class TamaTsuzuraEditorManager {
           replacement: cmd.replacement || "",
           caseSensitive: Boolean(cmd.caseSensitive),
           useRegex: Boolean(cmd.useRegex),
+          wholeWord: Boolean(cmd.wholeWord),
         });
         break;
       case "clearSearch":
@@ -594,6 +705,28 @@ class TamaTsuzuraEditorManager {
           this.view.focus();
         } else {
           this.pendingFocus = true;
+        }
+        break;
+      case "focusSearchInput":
+        if (typeof document !== "undefined") {
+          const tryFocus = (remainingAttempts) => {
+            const el = document.getElementById("tt-search-query-input");
+            if (el && typeof el.focus === "function") {
+              el.focus();
+              if (typeof el.select === "function") {
+                el.select();
+              }
+              return;
+            }
+            if (remainingAttempts > 0 && typeof requestAnimationFrame === "function") {
+              requestAnimationFrame(() => tryFocus(remainingAttempts - 1));
+            }
+          };
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => tryFocus(2));
+          } else {
+            tryFocus(0);
+          }
         }
         break;
       default:

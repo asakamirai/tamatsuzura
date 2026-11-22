@@ -453,6 +453,8 @@ data UiMessages = UiMessages
       -- ^ エディタ内置換語プレースホルダー
     , searchCaseSensitiveLabel   :: !Text
       -- ^ 大文字・小文字を区別するボタンラベル
+    , searchWholeWordLabel       :: !Text
+      -- ^ 単語単位一致ボタンラベル
     , searchRegexLabel           :: !Text
       -- ^ 正規表現ボタンラベル
     , searchPrevLabel            :: !Text
@@ -798,6 +800,7 @@ jaMessages = UiMessages
     , searchInputPlaceholder     = "検索語を入力"
     , replaceInputPlaceholder    = "置換後の文字列"
     , searchCaseSensitiveLabel   = "Aa"
+    , searchWholeWordLabel       = "単語"
     , searchRegexLabel           = ".*"
     , searchPrevLabel            = "前へ"
     , searchNextLabel            = "次へ"

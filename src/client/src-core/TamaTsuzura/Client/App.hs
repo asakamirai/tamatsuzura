@@ -171,6 +171,7 @@ import           TamaTsuzura.Client.I18n
     , formatRegisterApiError
     , formatValidationError
     )
+import           TamaTsuzura.Client.Markdown     (MarkdownBlock, parseMarkdown)
 import           TamaTsuzura.Client.OfflineSync
     ( CachedAuthProfile(..)
     , CachedDocument(..)
@@ -580,6 +581,8 @@ data SearchPanelState = SearchPanelState
       -- ^ 置換後文字列
     , caseSensitive :: !Bool
       -- ^ 大文字・小文字を区別するか
+    , wholeWord     :: !Bool
+      -- ^ 単語単位で一致させるか
     , useRegex      :: !Bool
       -- ^ 正規表現モードを有効にするか
     , matchCount    :: !Int
@@ -598,6 +601,7 @@ emptySearchPanelState = SearchPanelState
     , query         = ""
     , replacement   = ""
     , caseSensitive = False
+    , wholeWord     = False
     , useRegex      = False
     , matchCount    = 0
     , activeMatch   = 0
@@ -827,6 +831,10 @@ data ClientState = ClientState
       -- ^ 現在開いている保存済み文書スナップショット
     , draft                        :: !EditorDraft
       -- ^ 現在編集中のドラフト内容
+    , cachedPreviewSource          :: !Text
+      -- ^ メモ化済み Markdown プレビューの元本文テキスト
+    , cachedPreviewBlocks          :: ![MarkdownBlock]
+      -- ^ メモ化済み Markdown プレビュー AST (プレビュー表示中かつ本文変更時のみ再パース)
     , storedDrafts                 :: !(Map DocumentId StoredDraft)
       -- ^ IndexedDB に退避されている現在ログイン中ユーザーの未保存ドラフト (文書 ID キー)
     , draftSyncState               :: !DraftSyncState
@@ -995,6 +1003,8 @@ data ClientAction
       -- ^ エディタ内置換語の入力変更
     | ToggleSearchCaseSensitive
       -- ^ 大文字・小文字区別トグル
+    | ToggleSearchWholeWord
+      -- ^ 単語単位一致トグル
     | ToggleSearchRegex
       -- ^ 正規表現モードトグル
     | FindNextMatch
@@ -1158,6 +1168,8 @@ initialClientState exts =
             , restoringRevisionDoc         = Nothing
             , selectedDocument             = Nothing
             , draft                        = emptyEditorDraft
+            , cachedPreviewSource          = ""
+            , cachedPreviewBlocks          = []
             , storedDrafts                 = Map.empty
             , draftSyncState               = DraftSyncIdle
             , restoredDraftDocId           = Nothing
@@ -1231,6 +1243,8 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , restoringRevisionDoc         = Nothing
     , selectedDocument             = Nothing
     , draft                        = emptyEditorDraft
+    , cachedPreviewSource          = ""
+    , cachedPreviewBlocks          = []
     , storedDrafts                 = Map.empty
     , draftSyncState               = DraftSyncIdle
     , restoredDraftDocId           = Nothing
@@ -2424,11 +2438,17 @@ applyEditorEvent evt state = case evt of
     EvtSaveShortcut ->
         state
     EvtOpenSearch showRep ->
-        state
-            { searchPanel = state.searchPanel
-                { isOpen      = True
-                , showReplace = showRep || state.searchPanel.showReplace
+        let isEditable :: Bool
+            isEditable = maybe False (not . isTrashed) state.selectedDocument
+        in  state
+                { searchPanel = state.searchPanel
+                    { isOpen      = True
+                    , showReplace = (showRep && isEditable) || state.searchPanel.showReplace
+                    }
                 }
+    EvtCloseSearch ->
+        state
+            { searchPanel = state.searchPanel { isOpen = False }
             }
     EvtSearchStatus status ->
         state
@@ -2454,9 +2474,34 @@ updateClient :: ClientEnv -> ClientAction -> Effect () () ClientState ClientActi
 updateClient env action = do
     prevGuard <- shouldGuardUnload <$> get
     updateClientCore env action
+    modify syncPreviewCache
     nextGuard <- shouldGuardUnload <$> get
     when (prevGuard /= nextGuard) $
         io_ (env.offlineStore.setBeforeUnloadGuard nextGuard)
+
+-- | プレビュー表示中かつ本文が変更された場合のみ Markdown パース結果をキャッシュ更新する。
+-- 文書未選択時は旧文書の AST を解放してメモリ残留を防ぐ。
+syncPreviewCache :: ClientState -> ClientState
+syncPreviewCache state
+    | isNothing state.selectedDocument =
+        if Txt.null state.cachedPreviewSource && null state.cachedPreviewBlocks
+            then state
+            else state
+                { cachedPreviewSource = ""
+                , cachedPreviewBlocks = []
+                }
+    | state.editorViewMode == ModeEdit || state.draft.format /= FormatMarkdown =
+        state
+    | state.cachedPreviewSource == rawBody =
+        state
+    | otherwise =
+        state
+            { cachedPreviewSource = rawBody
+            , cachedPreviewBlocks = parseMarkdown rawBody
+            }
+  where
+    rawBody :: Text
+    rawBody = toText state.draft.body
 
 updateClientCore :: ClientEnv -> ClientAction -> Effect () () ClientState ClientAction
 updateClientCore env action = case action of
@@ -3001,7 +3046,10 @@ updateClientCore env action = case action of
             modify (applyEditorEvent evt)
             case evt of
                 EvtBodyChanged{} -> syncLocalDraftForCurrentState
-                EvtOpenSearch{}  -> dispatchCurrentSearch
+                EvtOpenSearch{}  -> do
+                    dispatchCurrentSearch
+                    io_ (env.sendEditorCmd CmdFocusSearchInput)
+                EvtCloseSearch   -> io_ (env.sendEditorCmd CmdClearSearch)
                 _                -> pure ()
     ToggleSearchPanel openReplace -> do
         st <- get
@@ -3017,6 +3065,7 @@ updateClientCore env action = case action of
                         }
                     }
                 dispatchCurrentSearch
+                io_ (env.sendEditorCmd CmdFocusSearchInput)
     ToggleReplaceRow ->
         modify $ \ st -> st
             { searchPanel = st.searchPanel { showReplace = not st.searchPanel.showReplace }
@@ -3033,6 +3082,11 @@ updateClientCore env action = case action of
     ToggleSearchCaseSensitive -> do
         modify $ \ st -> st
             { searchPanel = toggleSearchCase st.searchPanel
+            }
+        dispatchCurrentSearch
+    ToggleSearchWholeWord -> do
+        modify $ \ st -> st
+            { searchPanel = toggleSearchWholeWord st.searchPanel
             }
         dispatchCurrentSearch
     ToggleSearchRegex -> do
@@ -5030,6 +5084,7 @@ updateClientCore env action = case action of
                 { query         = sp.query
                 , replacement   = sp.replacement
                 , caseSensitive = sp.caseSensitive
+                , wholeWord     = sp.wholeWord
                 , useRegex      = sp.useRegex
                 }
             else io_ (env.sendEditorCmd CmdClearSearch)
@@ -5068,6 +5123,8 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , restoringRevisionDoc         = Nothing
     , selectedDocument             = Nothing
     , draft                        = emptyEditorDraft
+    , cachedPreviewSource          = ""
+    , cachedPreviewBlocks          = []
     , storedDrafts                 = Map.empty
     , draftSyncState               = DraftSyncIdle
     , restoredDraftDocId           = Nothing
@@ -5128,6 +5185,8 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , restoringRevisionDoc         = Nothing
     , selectedDocument             = Nothing
     , draft                        = emptyEditorDraft
+    , cachedPreviewSource          = ""
+    , cachedPreviewBlocks          = []
     , storedDrafts                 = Map.empty
     , draftSyncState               = DraftSyncIdle
     , restoredDraftDocId           = Nothing
@@ -5248,6 +5307,7 @@ setSearchQueryText nextQuery sp = SearchPanelState
     , query         = nextQuery
     , replacement   = sp.replacement
     , caseSensitive = sp.caseSensitive
+    , wholeWord     = sp.wholeWord
     , useRegex      = sp.useRegex
     , matchCount    = sp.matchCount
     , activeMatch   = sp.activeMatch
@@ -5261,6 +5321,7 @@ setSearchReplaceText nextReplace sp = SearchPanelState
     , query         = sp.query
     , replacement   = nextReplace
     , caseSensitive = sp.caseSensitive
+    , wholeWord     = sp.wholeWord
     , useRegex      = sp.useRegex
     , matchCount    = sp.matchCount
     , activeMatch   = sp.activeMatch
@@ -5274,6 +5335,21 @@ toggleSearchCase sp = SearchPanelState
     , query         = sp.query
     , replacement   = sp.replacement
     , caseSensitive = not sp.caseSensitive
+    , wholeWord     = sp.wholeWord
+    , useRegex      = sp.useRegex
+    , matchCount    = sp.matchCount
+    , activeMatch   = sp.activeMatch
+    , regexError    = sp.regexError
+    }
+
+toggleSearchWholeWord :: SearchPanelState -> SearchPanelState
+toggleSearchWholeWord sp = SearchPanelState
+    { isOpen        = sp.isOpen
+    , showReplace   = sp.showReplace
+    , query         = sp.query
+    , replacement   = sp.replacement
+    , caseSensitive = sp.caseSensitive
+    , wholeWord     = not sp.wholeWord
     , useRegex      = sp.useRegex
     , matchCount    = sp.matchCount
     , activeMatch   = sp.activeMatch
@@ -5287,6 +5363,7 @@ toggleSearchRegexMode sp = SearchPanelState
     , query         = sp.query
     , replacement   = sp.replacement
     , caseSensitive = sp.caseSensitive
+    , wholeWord     = sp.wholeWord
     , useRegex      = not sp.useRegex
     , matchCount    = sp.matchCount
     , activeMatch   = sp.activeMatch
@@ -5300,6 +5377,7 @@ setSearchStatus st sp = SearchPanelState
     , query         = sp.query
     , replacement   = sp.replacement
     , caseSensitive = sp.caseSensitive
+    , wholeWord     = sp.wholeWord
     , useRegex      = sp.useRegex
     , matchCount    = st.matchCount
     , activeMatch   = st.activeMatch

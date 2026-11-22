@@ -111,6 +111,8 @@ data EditorSearchParams = EditorSearchParams
       -- ^ 大文字・小文字を区別するか
     , useRegex      :: !Bool
       -- ^ 正規表現モードを有効にするか
+    , wholeWord     :: !Bool
+      -- ^ 単語単位で一致させるか
     } deriving (Eq, Show)
 
 -- | CodeMirror 6 から通知される検索一致状況。
@@ -155,6 +157,8 @@ data EditorCommand
       -- ^ 元に戻した編集操作をやり直す
     | CmdFocus
       -- ^ エディタへ入力フォーカスを移す
+    | CmdFocusSearchInput
+      -- ^ 検索パネルの検索語入力欄へフォーカスを移し選択状態にする
     deriving (Eq, Show)
 
 instance ToJSON EditorCommand where
@@ -177,6 +181,7 @@ instance ToJSON EditorCommand where
         , "replacement"   Aeson..= params.replacement
         , "caseSensitive" Aeson..= params.caseSensitive
         , "useRegex"      Aeson..= params.useRegex
+        , "wholeWord"     Aeson..= params.wholeWord
         ]
     toJSON CmdClearSearch = Aeson.object
         [ "type" Aeson..= ("clearSearch" :: Text)
@@ -202,6 +207,9 @@ instance ToJSON EditorCommand where
     toJSON CmdFocus = Aeson.object
         [ "type" Aeson..= ("focus" :: Text)
         ]
+    toJSON CmdFocusSearchInput = Aeson.object
+        [ "type" Aeson..= ("focusSearchInput" :: Text)
+        ]
 
 -- | CodeMirror 6 ブリッジから Haskell (Miso) へ通知されるイベント。
 data EditorEvent
@@ -213,6 +221,8 @@ data EditorEvent
       -- ^ 明示的保存ショートカット (@Ctrl+S@ / @Cmd+S@) が押された
     | EvtOpenSearch !Bool
       -- ^ 検索 (@Ctrl+F@) または置換 (@Ctrl+H@) ショートカットが押された (置換欄展開フラグ)
+    | EvtCloseSearch
+      -- ^ 検索パネル内で @Escape@ が押され閉じる要求が発生した
     | EvtSearchStatus !EditorSearchStatus
       -- ^ 検索一致件数や正規表現エラー状態が更新された
     | EvtHistoryState !Bool !Bool
@@ -235,6 +245,8 @@ instance FromJSON EditorEvent where
             "openSearch" ->
                 EvtOpenSearch
                     <$> obj Aeson..:? "showReplace" Aeson..!= False
+            "closeSearch" ->
+                pure EvtCloseSearch
             "searchStatus" -> do
                 cnt <- obj Aeson..:  "matchCount"
                 act <- obj Aeson..:  "activeMatch"

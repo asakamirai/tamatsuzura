@@ -50,7 +50,7 @@ import           TamaTsuzura.Client.App
 import           TamaTsuzura.Client.DraftStorage (DraftSyncState(..), StoredDraft(..))
 import           TamaTsuzura.Client.EditorBridge (EditorStats(..))
 import           TamaTsuzura.Client.I18n         (UiMessages(..), formatDocumentFormat, formatExtensionCategory)
-import           TamaTsuzura.Client.Markdown     (renderMarkdownView)
+import           TamaTsuzura.Client.Markdown     (MarkdownBlock, parseMarkdown, renderMarkdownBlocks)
 import           TamaTsuzura.Client.OfflineSync
     ( NetworkStatus(..)
     , PendingSyncSave(..)
@@ -1238,7 +1238,8 @@ viewSearchPanel msgs sp readOnly =
     H.div_ [ HP.class_ "tt-search-panel", HP.role_ "search" ]
         [ H.div_ [ HP.class_ "tt-search-row" ]
             [ H.input_
-                [ HP.type_ "text"
+                [ HP.id_ "tt-search-query-input"
+                , HP.type_ "text"
                 , HP.class_ "tt-input tt-search-field"
                 , HP.value_ (ms sp.query)
                 , HP.placeholder_ (ms msgs.searchInputPlaceholder)
@@ -1252,6 +1253,13 @@ viewSearchPanel msgs sp readOnly =
                 , HE.onClick ToggleSearchCaseSensitive
                 ]
                 [ text (ms msgs.searchCaseSensitiveLabel) ]
+            , H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms (toggleBtnClass sp.wholeWord))
+                , HP.aria_ "pressed" (if sp.wholeWord then "true" else "false")
+                , HE.onClick ToggleSearchWholeWord
+                ]
+                [ text (ms msgs.searchWholeWordLabel) ]
             , H.button_
                 [ HP.type_ "button"
                 , HP.class_ (ms (toggleBtnClass sp.useRegex))
@@ -1291,7 +1299,8 @@ viewSearchPanel msgs sp readOnly =
         , if sp.showReplace && not readOnly
             then H.div_ [ HP.class_ "tt-search-row" ]
                 [ H.input_
-                    [ HP.type_ "text"
+                    [ HP.id_ "tt-replace-input"
+                    , HP.type_ "text"
                     , HP.class_ "tt-input tt-search-field"
                     , HP.value_ (ms sp.replacement)
                     , HP.placeholder_ (ms msgs.replaceInputPlaceholder)
@@ -1791,9 +1800,14 @@ viewEditorWorkspace msgs state =
     viewMarkdownContent =
         let rawBody :: Text
             rawBody = toText state.draft.body
+
+            blocks :: [MarkdownBlock]
+            blocks
+                | state.cachedPreviewSource == rawBody = state.cachedPreviewBlocks
+                | otherwise                            = parseMarkdown rawBody
         in  if Txt.null (Txt.strip rawBody)
                 then H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.previewEmptyHint) ]
-                else renderMarkdownView rawBody
+                else renderMarkdownBlocks blocks
 
 viewEditorStatusBar :: UiMessages -> ClientState -> Bool -> View () () ClientState ClientAction
 viewEditorStatusBar msgs state readOnly =
