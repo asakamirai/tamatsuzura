@@ -30,13 +30,18 @@ module TamaTsuzura.Common.Diff
     , applyUnifiedDiffReverse
     ) where
 
+import           Control.Monad.ST        (ST, runST)
 import           Data.Aeson              (FromJSON(..), ToJSON(..))
+import           Data.Array              (Array)
+import qualified Data.Array              as Arr
+import           Data.Array.ST           (STUArray)
+import qualified Data.Array.ST           as STArr
+import           Data.Array.Unboxed      (UArray)
+import qualified Data.Array.Unboxed      as UArr
 import qualified Data.Char               as Char
-import qualified Data.Foldable           as Foldable
-import           Data.IntMap.Strict      (IntMap)
-import qualified Data.IntMap.Strict      as IntMap
-import           Data.Sequence           (Seq)
-import qualified Data.Sequence           as Seq
+import           Data.Map.Strict         (Map)
+import qualified Data.Map.Strict         as Map
+import           Data.STRef              (STRef, newSTRef, readSTRef, writeSTRef)
 import           Data.String             (IsString)
 import           Data.Text               (Text)
 import qualified Data.Text               as Txt
@@ -154,10 +159,16 @@ instance Show DiffError where
 defaultContextLines :: Int
 defaultContextLines = 3
 
--- | Myers O(ND) 探索を打ち切って全置換 hunk へ安全フォールバックする最大編集距離。
--- 数 MB 級の完全書き換え時に O(D^2) の探索トレースによるメモリ膨張とタイムアウトを防ぐ。
-maxMyersEditDistance :: Int
-maxMyersEditDistance = 4096
+-- | 線形空間 Myers 分割統治探索の片側最大編集距離 (合計最大編集距離は約 2 倍)。
+-- 巨大な完全書き換え時でも作業配列サイズを O(maxMyersHalfDistance) (数十 KiB 程度) に固定し、
+-- 32-bit Wasm クライアントを含めメモリ枯渇とタイムアウトを防ぐ。
+maxMyersHalfDistance :: Int
+maxMyersHalfDistance = 4096
+
+-- | 線形空間 Myers 探索全体の対角線ステップ総量上限。
+-- 病的入力で再帰呼び出し全体が長時間化するのを防ぎ、超過区間のみ安全に全置換へフォールバックする。
+maxMyersTotalWorkSteps :: Int
+maxMyersTotalWorkSteps = 2000000
 
 -- | @\\ No newline at end of file@ メタマーカーの固定文字列。
 noNewlineMarker :: Text
@@ -167,7 +178,7 @@ noNewlineMarker = "\\ No newline at end of file"
 data TextLine = TextLine
     { content    :: !Text
     , hasNewline :: !Bool
-    } deriving (Eq, Show)
+    } deriving (Eq, Ord, Show)
 
 -- | 内部編集スクリプトの各操作。
 data EditOp
@@ -368,25 +379,33 @@ applyParsedDiff :: Text -> ParsedDiff -> Either DiffError Text
 applyParsedDiff oldText parsed
     | null parsed.hunks = Right oldText
     | otherwise         =
-        let oldSeq :: Seq TextLine
-            oldSeq = Seq.fromList (splitLinesWithNewline oldText)
+        let oldLines :: [TextLine]
+            oldLines = splitLinesWithNewline oldText
 
             totalOld :: Int
-            totalOld = Seq.length oldSeq
+            totalOld = length oldLines
+
+            oldArr :: Array Int TextLine
+            oldArr = Arr.listArray (0, totalOld - 1) oldLines
         in  do
-                (cursor, newEnded, revChunks) <- applyHunks oldSeq totalOld 1 0 False [] parsed.hunks
+                (cursor, newEnded, revChunks) <- applyHunks oldArr totalOld 1 0 False [] parsed.hunks
                 if newEnded && cursor < totalOld
                     then Left (HunkNewlineMismatch (length parsed.hunks) (cursor + 1))
                     else
                         let tailChunk :: [TextLine]
-                            tailChunk = Foldable.toList (Seq.drop cursor oldSeq)
+                            tailChunk = sliceArray oldArr cursor totalOld
 
                             allLines :: [TextLine]
                             allLines = concat (reverse (tailChunk : revChunks))
                         in  Right (joinLinesWithNewline allLines)
   where
+    sliceArray :: Array Int TextLine -> Int -> Int -> [TextLine]
+    sliceArray arr fromIdx toIdx
+        | toIdx <= fromIdx = []
+        | otherwise        = [arr Arr.! i | i <- [fromIdx .. toIdx - 1]]
+
     applyHunks ::
-           Seq TextLine
+           Array Int TextLine
         -> Int
         -> Int
         -> Int
@@ -395,7 +414,7 @@ applyParsedDiff oldText parsed
         -> [DiffHunk]
         -> Either DiffError (Int, Bool, [[TextLine]])
     applyHunks _      _        _      cursor !newEnded acc []         = Right (cursor, newEnded, acc)
-    applyHunks oldSeq totalOld hunkNo cursor !newEnded acc (h : rest) =
+    applyHunks oldArr totalOld hunkNo cursor !newEnded acc (h : rest) =
         let targetIdx :: Int
             targetIdx = hunkOldStartIndex h
         in  if targetIdx < cursor
@@ -406,43 +425,45 @@ applyParsedDiff oldText parsed
                         then Left (HunkOutOfRange hunkNo (targetIdx + 1) totalOld)
                         else do
                             let unchanged :: [TextLine]
-                                unchanged = Foldable.toList (Seq.take (targetIdx - cursor) (Seq.drop cursor oldSeq))
-                            (nextCursor, nextNewEnded, outLines) <- applySingleHunk oldSeq hunkNo targetIdx newEnded h.lines []
-                            applyHunks oldSeq totalOld (hunkNo + 1) nextCursor nextNewEnded (outLines : unchanged : acc) rest
+                                unchanged = sliceArray oldArr cursor targetIdx
+                            (nextCursor, nextNewEnded, outLines) <- applySingleHunk oldArr totalOld hunkNo targetIdx newEnded h.lines []
+                            applyHunks oldArr totalOld (hunkNo + 1) nextCursor nextNewEnded (outLines : unchanged : acc) rest
 
     applySingleHunk ::
-           Seq TextLine
+           Array Int TextLine
+        -> Int
         -> Int
         -> Int
         -> Bool
         -> [DiffLine]
         -> [TextLine]
         -> Either DiffError (Int, Bool, [TextLine])
-    applySingleHunk _      _      idx !newEnded []          revOut = Right (idx, newEnded, reverse revOut)
-    applySingleHunk oldSeq hunkNo idx !newEnded (dl : rest) revOut = case dl.kind of
+    applySingleHunk _      _        _      idx !newEnded []          revOut = Right (idx, newEnded, reverse revOut)
+    applySingleHunk oldArr totalOld hunkNo idx !newEnded (dl : rest) revOut = case dl.kind of
         AddedLine
             | newEnded  -> Left (HunkNewlineMismatch hunkNo (idx + 1))
-            | otherwise -> applySingleHunk oldSeq hunkNo idx (not dl.hasNewline) rest (TextLine dl.content dl.hasNewline : revOut)
+            | otherwise -> applySingleHunk oldArr totalOld hunkNo idx (not dl.hasNewline) rest (TextLine dl.content dl.hasNewline : revOut)
         RemovedLine -> do
-            _ <- verifyOldLine oldSeq hunkNo idx dl
-            applySingleHunk oldSeq hunkNo (idx + 1) newEnded rest revOut
+            _ <- verifyOldLine oldArr totalOld hunkNo idx dl
+            applySingleHunk oldArr totalOld hunkNo (idx + 1) newEnded rest revOut
         ContextLine
             | newEnded  -> Left (HunkNewlineMismatch hunkNo (idx + 1))
             | otherwise -> do
-                matched <- verifyOldLine oldSeq hunkNo idx dl
-                applySingleHunk oldSeq hunkNo (idx + 1) (not dl.hasNewline) rest (matched : revOut)
+                matched <- verifyOldLine oldArr totalOld hunkNo idx dl
+                applySingleHunk oldArr totalOld hunkNo (idx + 1) (not dl.hasNewline) rest (matched : revOut)
 
-    verifyOldLine :: Seq TextLine -> Int -> Int -> DiffLine -> Either DiffError TextLine
-    verifyOldLine oldSeq hunkNo idx dl = case Seq.lookup idx oldSeq of
-        Nothing ->
-            Left (HunkOutOfRange hunkNo (idx + 1) (Seq.length oldSeq))
-        Just actual
-            | actual.content /= dl.content ->
-                Left (HunkContextMismatch hunkNo (idx + 1) dl.content actual.content)
-            | actual.hasNewline /= dl.hasNewline ->
-                Left (HunkNewlineMismatch hunkNo (idx + 1))
-            | otherwise ->
-                Right actual
+    verifyOldLine :: Array Int TextLine -> Int -> Int -> Int -> DiffLine -> Either DiffError TextLine
+    verifyOldLine oldArr totalOld hunkNo idx dl
+        | idx < 0 || idx >= totalOld =
+            Left (HunkOutOfRange hunkNo (idx + 1) totalOld)
+        | otherwise =
+            let actual :: TextLine
+                actual = oldArr Arr.! idx
+            in  if actual.content /= dl.content
+                    then Left (HunkContextMismatch hunkNo (idx + 1) dl.content actual.content)
+                    else if actual.hasNewline /= dl.hasNewline
+                        then Left (HunkNewlineMismatch hunkNo (idx + 1))
+                        else Right actual
 
 -- | unified diff テキストをパースして旧テキストへ適用する。
 applyUnifiedDiff :: Text -> UnifiedDiff -> Either DiffError Text
@@ -523,183 +544,362 @@ joinLinesWithNewline = Txt.concat . map renderTextLine
         | otherwise     = tl.content
 
 -- ---------------------------------------------------------------------------
--- 内部実装: 共通前後トリミング + Myers O(ND) diff
+-- 内部実装: 行インターン化 + 線形空間 Myers 分割統治 diff
 -- ---------------------------------------------------------------------------
 
-computeEditScript :: [TextLine] -> [TextLine] -> [EditOp]
-computeEditScript oldLines newLines =
-    let oldSeq :: Seq TextLine
-        oldSeq = Seq.fromList oldLines
-
-        newSeq :: Seq TextLine
-        newSeq = Seq.fromList newLines
-
-        n :: Int
-        n = Seq.length oldSeq
+-- | 2 つの行リスト内の重複行を単一の整数 ID へインターン化し、
+-- O(1) 比較可能な unboxed 配列と元行の参照配列を構築する。
+internLines ::
+       [TextLine]
+    -> [TextLine]
+    -> (Int, Int, Array Int TextLine, Array Int TextLine, UArray Int Int, UArray Int Int)
+internLines oldLines newLines =
+    let n :: Int
+        n = length oldLines
 
         m :: Int
-        m = Seq.length newSeq
+        m = length newLines
 
-        prefixLen :: Int
-        prefixLen = countCommonPrefix oldSeq newSeq 0 (min n m)
+        (oldRevIds, dict1, nextId1) = assignIds Map.empty 0 [] oldLines
+        (newRevIds, _,     _)       = assignIds dict1 nextId1 [] newLines
 
-        maxSuffix :: Int
-        maxSuffix = min (n - prefixLen) (m - prefixLen)
+        oldArr :: Array Int TextLine
+        oldArr = Arr.listArray (0, n - 1) oldLines
+
+        newArr :: Array Int TextLine
+        newArr = Arr.listArray (0, m - 1) newLines
+
+        oldIds :: UArray Int Int
+        oldIds = UArr.listArray (0, n - 1) (reverse oldRevIds)
+
+        newIds :: UArray Int Int
+        newIds = UArr.listArray (0, m - 1) (reverse newRevIds)
+    in  (n, m, oldArr, newArr, oldIds, newIds)
+  where
+    assignIds :: Map TextLine Int -> Int -> [Int] -> [TextLine] -> ([Int], Map TextLine Int, Int)
+    assignIds dict !nextId acc [] = (acc, dict, nextId)
+    assignIds dict !nextId acc (tl : rest) = case Map.lookup tl dict of
+        Just existingId -> assignIds dict nextId (existingId : acc) rest
+        Nothing         -> assignIds (Map.insert tl nextId dict) (nextId + 1) (nextId : acc) rest
+
+-- | 線形空間 Myers 分割統治探索で見つかった中央スネークおよび対応する 1 編集。
+data MiddleSplit = MiddleSplit
+    { leftOldEnd    :: !Int
+    , leftNewEnd    :: !Int
+    , snakeStartOld :: !Int
+    , snakeStartNew :: !Int
+    , snakeEndOld   :: !Int
+    , snakeEndNew   :: !Int
+    , rightOldStart :: !Int
+    , rightNewStart :: !Int
+    , editBefore    :: !(Maybe EditOp)
+    , editAfter     :: !(Maybe EditOp)
+    }
+
+computeEditScript :: [TextLine] -> [TextLine] -> [EditOp]
+computeEditScript oldLines newLines
+    | null oldLines && null newLines = []
+    | null oldLines                  = map EditAdd newLines
+    | null newLines                  = map EditRemove oldLines
+    | otherwise                      =
+        let (n, m, oldArr, newArr, oldIds, newIds) = internLines oldLines newLines
+            maxHalf :: Int
+            maxHalf = min maxMyersHalfDistance ((n + m + 1) `div` 2)
+
+            offset :: Int
+            offset = maxHalf + 1
+
+            bufLen :: Int
+            bufLen = 2 * maxHalf + 3
+        in  runST $ do
+                vFwd <- STArr.newArray (0, bufLen - 1) 0 :: ST s (STUArray s Int Int)
+                vBwd <- STArr.newArray (0, bufLen - 1) 0 :: ST s (STUArray s Int Int)
+                budgetRef <- newSTRef maxMyersTotalWorkSteps
+                diffRange oldArr newArr oldIds newIds vFwd vBwd offset maxHalf budgetRef 0 n 0 m []
+
+diffRange ::
+       Array Int TextLine
+    -> Array Int TextLine
+    -> UArray Int Int
+    -> UArray Int Int
+    -> STUArray s Int Int
+    -> STUArray s Int Int
+    -> Int
+    -> Int
+    -> STRef s Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> [EditOp]
+    -> ST s [EditOp]
+diffRange oldArr newArr oldIds newIds vFwd vBwd offset maxHalf budgetRef !a0 !n !b0 !m tailOps = do
+    let prefixLen :: Int
+        prefixLen = countPrefix a0 b0 0 (min n m)
+
+        a1 :: Int
+        a1 = a0 + prefixLen
+
+        b1 :: Int
+        b1 = b0 + prefixLen
+
+        n1 :: Int
+        n1 = n - prefixLen
+
+        m1 :: Int
+        m1 = m - prefixLen
 
         suffixLen :: Int
-        suffixLen = countCommonSuffix oldSeq newSeq n m 0 maxSuffix
+        suffixLen = countSuffix (a1 + n1) (b1 + m1) 0 (min n1 m1)
 
-        midOld :: Seq TextLine
-        midOld = sliceSeq prefixLen (n - prefixLen - suffixLen) oldSeq
+        n2 :: Int
+        n2 = n1 - suffixLen
 
-        midNew :: Seq TextLine
-        midNew = sliceSeq prefixLen (m - prefixLen - suffixLen) newSeq
+        m2 :: Int
+        m2 = m1 - suffixLen
 
-        prefixOps :: [EditOp]
-        prefixOps = map EditEqual (Foldable.toList (Seq.take prefixLen oldSeq))
+        afterSuffix :: [EditOp]
+        afterSuffix = prependEqualSlice (a1 + n2) (a1 + n1) tailOps
+    midOps <-
+        if n2 == 0 && m2 == 0
+            then pure afterSuffix
+            else if n2 == 0
+                then pure (prependAddSlice b1 (b1 + m2) afterSuffix)
+                else if m2 == 0
+                    then pure (prependRemoveSlice a1 (a1 + n2) afterSuffix)
+                    else do
+                        mSplit <- findMiddleSnake oldArr newArr oldIds newIds vFwd vBwd offset maxHalf budgetRef a1 n2 b1 m2
+                        case mSplit of
+                            Nothing ->
+                                pure (prependRemoveSlice a1 (a1 + n2) (prependAddSlice b1 (b1 + m2) afterSuffix))
+                            Just sp -> do
+                                rightOps <- diffRange oldArr newArr oldIds newIds vFwd vBwd offset maxHalf budgetRef
+                                    (a1 + sp.rightOldStart) (n2 - sp.rightOldStart)
+                                    (b1 + sp.rightNewStart) (m2 - sp.rightNewStart)
+                                    afterSuffix
+                                let afterEditOps :: [EditOp]
+                                    afterEditOps = maybe rightOps (: rightOps) sp.editAfter
 
-        midOps :: [EditOp]
-        midOps = myersDiff midOld midNew
+                                    snakeOps :: [EditOp]
+                                    snakeOps = prependEqualSlice (a1 + sp.snakeStartOld) (a1 + sp.snakeEndOld) afterEditOps
 
-        suffixOps :: [EditOp]
-        suffixOps = map EditEqual (Foldable.toList (Seq.drop (n - suffixLen) oldSeq))
-    in  prefixOps <> midOps <> suffixOps
-
-countCommonPrefix :: Seq TextLine -> Seq TextLine -> Int -> Int -> Int
-countCommonPrefix oldSeq newSeq idx limit
-    | idx >= limit = idx
-    | otherwise    = case (Seq.lookup idx oldSeq, Seq.lookup idx newSeq) of
-        (Just a, Just b) | a == b -> countCommonPrefix oldSeq newSeq (idx + 1) limit
-        _                         -> idx
-
-countCommonSuffix :: Seq TextLine -> Seq TextLine -> Int -> Int -> Int -> Int -> Int
-countCommonSuffix oldSeq newSeq n m matched limit
-    | matched >= limit = matched
-    | otherwise        =
-        let oi :: Int
-            oi = n - 1 - matched
-
-            ni :: Int
-            ni = m - 1 - matched
-        in  case (Seq.lookup oi oldSeq, Seq.lookup ni newSeq) of
-                (Just a, Just b) | a == b -> countCommonSuffix oldSeq newSeq n m (matched + 1) limit
-                _                         -> matched
-
-sliceSeq :: Int -> Int -> Seq a -> Seq a
-sliceSeq start len = Seq.take len . Seq.drop start
-
-myersDiff :: Seq TextLine -> Seq TextLine -> [EditOp]
-myersDiff oldSeq newSeq
-    | n == 0 && m == 0 = []
-    | n == 0           = map EditAdd (Foldable.toList newSeq)
-    | m == 0           = map EditRemove (Foldable.toList oldSeq)
-    | otherwise        =
-        case search 0 (IntMap.singleton 1 0) [] of
-            Just trace -> backtrack n m trace []
-            Nothing    ->
-                -- 最大編集距離を超えた場合は安全に全削除 + 全追加へフォールバックする
-                map EditRemove (Foldable.toList oldSeq) <> map EditAdd (Foldable.toList newSeq)
+                                    beforeEditOps :: [EditOp]
+                                    beforeEditOps = maybe snakeOps (: snakeOps) sp.editBefore
+                                diffRange oldArr newArr oldIds newIds vFwd vBwd offset maxHalf budgetRef
+                                    a1 sp.leftOldEnd
+                                    b1 sp.leftNewEnd
+                                    beforeEditOps
+    pure (prependEqualSlice a0 a1 midOps)
   where
-    n :: Int
-    n = Seq.length oldSeq
+    countPrefix :: Int -> Int -> Int -> Int -> Int
+    countPrefix !ai !bi !matched !lim
+        | matched >= lim = matched
+        | oldIds UArr.! (ai + matched) == newIds UArr.! (bi + matched) =
+            countPrefix ai bi (matched + 1) lim
+        | otherwise = matched
 
-    m :: Int
-    m = Seq.length newSeq
+    countSuffix :: Int -> Int -> Int -> Int -> Int
+    countSuffix !aEnd !bEnd !matched !lim
+        | matched >= lim = matched
+        | oldIds UArr.! (aEnd - 1 - matched) == newIds UArr.! (bEnd - 1 - matched) =
+            countSuffix aEnd bEnd (matched + 1) lim
+        | otherwise = matched
 
-    maxD :: Int
-    maxD = min maxMyersEditDistance (n + m)
+    prependEqualSlice :: Int -> Int -> [EditOp] -> [EditOp]
+    prependEqualSlice !fromIdx !toIdx = go (toIdx - 1)
+      where
+        go :: Int -> [EditOp] -> [EditOp]
+        go !i !rest
+            | i < fromIdx = rest
+            | otherwise   = go (i - 1) (EditEqual (oldArr Arr.! i) : rest)
 
-    lookupV :: Int -> IntMap Int -> Int
-    lookupV = IntMap.findWithDefault 0
+    prependRemoveSlice :: Int -> Int -> [EditOp] -> [EditOp]
+    prependRemoveSlice !fromIdx !toIdx = go (toIdx - 1)
+      where
+        go :: Int -> [EditOp] -> [EditOp]
+        go !i !rest
+            | i < fromIdx = rest
+            | otherwise   = go (i - 1) (EditRemove (oldArr Arr.! i) : rest)
 
-    extendSnake :: Int -> Int -> (Int, Int)
-    extendSnake !x !y
-        | x < n && y < m = case (Seq.lookup x oldSeq, Seq.lookup y newSeq) of
-            (Just a, Just b) | a == b -> extendSnake (x + 1) (y + 1)
-            _                         -> (x, y)
-        | otherwise      = (x, y)
+    prependAddSlice :: Int -> Int -> [EditOp] -> [EditOp]
+    prependAddSlice !fromIdx !toIdx = go (toIdx - 1)
+      where
+        go :: Int -> [EditOp] -> [EditOp]
+        go !i !rest
+            | i < fromIdx = rest
+            | otherwise   = go (i - 1) (EditAdd (newArr Arr.! i) : rest)
 
-    search :: Int -> IntMap Int -> [(Int, IntMap Int)] -> Maybe [(Int, IntMap Int)]
-    search !d vPrev trace
-        | d > maxD  = Nothing
-        | otherwise =
-            let ks :: [Int]
-                ks = [-d, -d + 2 .. d]
+-- | Myers (1986) Section 4b の線形空間双方向探索で中央スネークを 1 つ検出する。
+-- 片側編集距離が 'maxHalf' または総作業予算を超過した場合は 'Nothing' を返す。
+findMiddleSnake ::
+       forall s.
+       Array Int TextLine
+    -> Array Int TextLine
+    -> UArray Int Int
+    -> UArray Int Int
+    -> STUArray s Int Int
+    -> STUArray s Int Int
+    -> Int
+    -> Int
+    -> STRef s Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> ST s (Maybe MiddleSplit)
+findMiddleSnake oldArr newArr oldIds newIds vFwd vBwd offset maxHalf budgetRef !a0 !n !b0 !m = do
+    let delta :: Int
+        delta = n - m
 
-                stepK :: (IntMap Int, Bool) -> Int -> (IntMap Int, Bool)
-                stepK (!vAcc, !found) k
-                    | found     = (vAcc, True)
-                    | otherwise =
-                        let startX :: Int
-                            startX
-                                | k == -d || (k /= d && lookupV (k - 1) vPrev < lookupV (k + 1) vPrev) =
-                                    lookupV (k + 1) vPrev
-                                | otherwise =
-                                    lookupV (k - 1) vPrev + 1
+        oddDelta :: Bool
+        oddDelta = odd delta
 
-                            startY :: Int
-                            startY = startX - k
+        limitD :: Int
+        limitD = min maxHalf ((n + m + 1) `div` 2)
 
-                            (!endX, !endY) = extendSnake startX startY
+        (!fwd0X, _) = extendFwd 0 0
+        (!bwd0X, _) = extendBwd n m
+    STArr.writeArray vFwd offset fwd0X
+    STArr.writeArray vBwd offset bwd0X
+    searchD delta oddDelta limitD 1
+  where
+    extendFwd :: Int -> Int -> (Int, Int)
+    extendFwd !x !y
+        | x < n && y < m && oldIds UArr.! (a0 + x) == newIds UArr.! (b0 + y) =
+            extendFwd (x + 1) (y + 1)
+        | otherwise = (x, y)
 
-                            !vNext = IntMap.insert k endX vAcc
-                        in  (vNext, endX >= n && endY >= m)
+    extendBwd :: Int -> Int -> (Int, Int)
+    extendBwd !x !y
+        | x > 0 && y > 0 && oldIds UArr.! (a0 + x - 1) == newIds UArr.! (b0 + y - 1) =
+            extendBwd (x - 1) (y - 1)
+        | otherwise = (x, y)
 
-                (!vCurr, !reached) = foldl' stepK (IntMap.empty, False) ks
-                nextTrace :: [(Int, IntMap Int)]
-                nextTrace = (d, vPrev) : trace
-            in  if reached
-                    then Just nextTrace
-                    else search (d + 1) vCurr nextTrace
+    searchD :: Int -> Bool -> Int -> Int -> ST s (Maybe MiddleSplit)
+    searchD !delta !oddDelta !limitD !d
+        | d > limitD = pure Nothing
+        | otherwise  = do
+            remBudget <- readSTRef budgetRef
+            let stepCost :: Int
+                stepCost = 2 * d + 2
+            if remBudget < stepCost
+                then pure Nothing
+                else do
+                    writeSTRef budgetRef (remBudget - stepCost)
+                    mFwd <- scanFwd delta oddDelta d (-d)
+                    case mFwd of
+                        Just sp -> pure (Just sp)
+                        Nothing -> do
+                            mBwd <- scanBwd delta oddDelta d (-d)
+                            case mBwd of
+                                Just sp -> pure (Just sp)
+                                Nothing -> searchD delta oddDelta limitD (d + 1)
 
-    backtrack :: Int -> Int -> [(Int, IntMap Int)] -> [EditOp] -> [EditOp]
-    backtrack !x !y [] acc = prependDiagonal x y 0 0 acc
-    backtrack !x !y ((d, vPrev) : rest) acc
-        | d == 0    = prependDiagonal x y 0 0 acc
-        | otherwise =
-            let k :: Int
-                k = x - y
-
-                prevK :: Int
-                prevK
-                    | k == -d || (k /= d && lookupV (k - 1) vPrev < lookupV (k + 1) vPrev) = k + 1
-                    | otherwise                                                            = k - 1
+    scanFwd :: Int -> Bool -> Int -> Int -> ST s (Maybe MiddleSplit)
+    scanFwd !delta !oddDelta !d !k
+        | k > d     = pure Nothing
+        | otherwise = do
+            vLeft  <- if k == -d then pure (-1) else STArr.readArray vFwd (offset + k - 1)
+            vRight <- if k == d  then pure (-1) else STArr.readArray vFwd (offset + k + 1)
+            let goDown :: Bool
+                goDown = k == -d || (k /= d && vLeft < vRight)
 
                 prevX :: Int
-                prevX = lookupV prevK vPrev
+                prevX = if goDown then vRight else vLeft
+
+                x0 :: Int
+                x0 = if goDown then prevX else prevX + 1
+
+                y0 :: Int
+                y0 = x0 - k
+
+                inBounds :: Bool
+                inBounds = x0 >= 0 && y0 >= 0 && x0 <= n && y0 <= m
+
+                (!x1, !y1) = if inBounds then extendFwd x0 y0 else (x0, y0)
+            STArr.writeArray vFwd (offset + k) x1
+            let c :: Int
+                c = k - delta
 
                 prevY :: Int
-                prevY = prevX - prevK
+                prevY = if goDown then y0 - 1 else y0
+            if oddDelta && c >= -(d - 1) && c <= (d - 1) && inBounds && prevX >= 0 && prevY >= 0
+                then do
+                    bwdX <- STArr.readArray vBwd (offset + c)
+                    if x1 >= bwdX
+                        then
+                            let midEdit :: EditOp
+                                midEdit =
+                                    if goDown
+                                        then EditAdd (newArr Arr.! (b0 + prevY))
+                                        else EditRemove (oldArr Arr.! (a0 + prevX))
+                            in  pure $ Just MiddleSplit
+                                    { leftOldEnd    = prevX
+                                    , leftNewEnd    = prevY
+                                    , snakeStartOld = x0
+                                    , snakeStartNew = y0
+                                    , snakeEndOld   = x1
+                                    , snakeEndNew   = y1
+                                    , rightOldStart = x1
+                                    , rightNewStart = y1
+                                    , editBefore    = Just midEdit
+                                    , editAfter     = Nothing
+                                    }
+                        else scanFwd delta oddDelta d (k + 2)
+                else scanFwd delta oddDelta d (k + 2)
 
-                -- まず (x, y) から編集直後の地点まで対角線 (Equal) を遡る
-                midX :: Int
-                midX
-                    | prevK == k + 1 = prevX
-                    | otherwise      = prevX + 1
+    scanBwd :: Int -> Bool -> Int -> Int -> ST s (Maybe MiddleSplit)
+    scanBwd !delta !oddDelta !d !c
+        | c > d     = pure Nothing
+        | otherwise = do
+            vLeft  <- if c == -d then pure (n + 1) else STArr.readArray vBwd (offset + c - 1)
+            vRight <- if c == d  then pure (n + 1) else STArr.readArray vBwd (offset + c + 1)
+            let goUp :: Bool
+                goUp = c == d || (c /= -d && vLeft < vRight)
 
-                midY :: Int
-                midY = midX - k
+                nextX :: Int
+                nextX = if goUp then vLeft else vRight
 
-                accAfterSnake :: [EditOp]
-                accAfterSnake = prependDiagonal x y midX midY acc
+                x1 :: Int
+                x1 = if goUp then nextX else nextX - 1
 
-                accAfterEdit :: [EditOp]
-                accAfterEdit
-                    | midX > prevX = case Seq.lookup prevX oldSeq of
-                        Just removed -> EditRemove removed : accAfterSnake
-                        Nothing      -> accAfterSnake
-                    | otherwise    = case Seq.lookup prevY newSeq of
-                        Just added -> EditAdd added : accAfterSnake
-                        Nothing    -> accAfterSnake
-            in  backtrack prevX prevY rest accAfterEdit
+                k :: Int
+                k = c + delta
 
-    prependDiagonal :: Int -> Int -> Int -> Int -> [EditOp] -> [EditOp]
-    prependDiagonal !x !y !targetX !targetY acc
-        | x > targetX && y > targetY =
-            case Seq.lookup (x - 1) oldSeq of
-                Just eqLine -> prependDiagonal (x - 1) (y - 1) targetX targetY (EditEqual eqLine : acc)
-                Nothing     -> acc
-        | otherwise = acc
+                y1 :: Int
+                y1 = x1 - k
+
+                inBounds :: Bool
+                inBounds = x1 >= 0 && y1 >= 0 && x1 <= n && y1 <= m
+
+                (!x0, !y0) = if inBounds then extendBwd x1 y1 else (x1, y1)
+            STArr.writeArray vBwd (offset + c) x0
+            let nextY :: Int
+                nextY = if goUp then y1 + 1 else y1
+            if not oddDelta && k >= -d && k <= d && inBounds && nextX <= n && nextY <= m
+                then do
+                    fwdX <- STArr.readArray vFwd (offset + k)
+                    if fwdX >= x0
+                        then
+                            let midEdit :: EditOp
+                                midEdit =
+                                    if goUp
+                                        then EditAdd (newArr Arr.! (b0 + y1))
+                                        else EditRemove (oldArr Arr.! (a0 + x1))
+                            in  pure $ Just MiddleSplit
+                                    { leftOldEnd    = x0
+                                    , leftNewEnd    = y0
+                                    , snakeStartOld = x0
+                                    , snakeStartNew = y0
+                                    , snakeEndOld   = x1
+                                    , snakeEndNew   = y1
+                                    , rightOldStart = nextX
+                                    , rightNewStart = nextY
+                                    , editBefore    = Nothing
+                                    , editAfter     = Just midEdit
+                                    }
+                        else scanBwd delta oddDelta d (c + 2)
+                else scanBwd delta oddDelta d (c + 2)
 
 -- | 連続する非 Equal 操作ブロック内を「削除行すべて → 追加行すべて」の標準順へ整列する。
 normalizeEditBlocks :: [EditOp] -> [EditOp]
@@ -762,21 +962,22 @@ buildHunks ctx ops =
                 _  ->
                     let leadCtx :: [IndexedEdit]
                         leadCtx = takeLast ctx leadingEq
-                    in  collectHunk leadCtx afterEq
+                    in  collectHunk [leadCtx] afterEq
 
-    collectHunk :: [IndexedEdit] -> [IndexedEdit] -> [DiffHunk]
-    collectHunk prefixItems restItems =
+    -- チャンクを逆順リストで O(1) 蓄積し、密集変更時の O(K^2) リスト連結を回避する
+    collectHunk :: [[IndexedEdit]] -> [IndexedEdit] -> [DiffHunk]
+    collectHunk revChunks restItems =
         let (changes, afterChanges) = break isEqualIndexed restItems
             (midEq, afterMidEq) = span isEqualIndexed afterChanges
         in  case afterMidEq of
                 [] ->
                     let trailCtx :: [IndexedEdit]
                         trailCtx = take ctx midEq
-                    in  [finalizeHunk (prefixItems <> changes <> trailCtx)]
+                    in  [finalizeHunk (concat (reverse (trailCtx : changes : revChunks)))]
                 _
                     | length midEq <= ctx * 2 ->
                         -- 次の変更までの間隔が 2 * ctx 以下なら同一 hunk として連結する
-                        collectHunk (prefixItems <> changes <> midEq) afterMidEq
+                        collectHunk (midEq : changes : revChunks) afterMidEq
                     | otherwise ->
                         let trailCtx :: [IndexedEdit]
                             trailCtx = take ctx midEq
@@ -785,8 +986,8 @@ buildHunks ctx ops =
                             nextLeadCtx = takeLast ctx midEq
 
                             hunk :: DiffHunk
-                            hunk = finalizeHunk (prefixItems <> changes <> trailCtx)
-                        in  hunk : collectHunk nextLeadCtx afterMidEq
+                            hunk = finalizeHunk (concat (reverse (trailCtx : changes : revChunks)))
+                        in  hunk : collectHunk [nextLeadCtx] afterMidEq
 
     finalizeHunk :: [IndexedEdit] -> DiffHunk
     finalizeHunk items =

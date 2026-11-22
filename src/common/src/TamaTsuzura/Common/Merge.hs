@@ -19,10 +19,10 @@ module TamaTsuzura.Common.Merge
     , resolveConflictBlock
     ) where
 
+import           Data.Array              (Array)
+import qualified Data.Array              as Arr
 import           Data.Map.Strict         (Map)
 import qualified Data.Map.Strict         as Map
-import           Data.Sequence           (Seq)
-import qualified Data.Sequence           as Seq
 import           Data.Text               (Text)
 import qualified Data.Text               as Txt
 import           TamaTsuzura.Common.Diff
@@ -121,8 +121,14 @@ splitLinesPreserveNewlines raw
 -- 同一基準範囲に対する異なる変更のみを 'MergeConflict' として抽出する。
 mergeThreeWay :: Text -> Text -> Text -> MergeOutcome
 mergeThreeWay baseText oursText theirsText =
-    let baseSeq :: Seq Text
-        baseSeq = Seq.fromList (splitLinesPreserveNewlines baseText)
+    let baseList :: [Text]
+        baseList = splitLinesPreserveNewlines baseText
+
+        baseLen :: Int
+        baseLen = length baseList
+
+        baseArr :: Array Int Text
+        baseArr = Arr.listArray (0, baseLen - 1) baseList
 
         oursSpans :: [EditSpan]
         oursSpans = extractEditSpans baseText oursText
@@ -131,7 +137,7 @@ mergeThreeWay baseText oursText theirsText =
         theirsSpans = extractEditSpans baseText theirsText
 
         rawRegions :: [MergeRegion]
-        rawRegions = mergeSpanStreams baseSeq 0 0 oursSpans theirsSpans
+        rawRegions = mergeSpanStreams baseArr baseLen 0 0 oursSpans theirsSpans
 
         normalized :: [MergeRegion]
         normalized = coalesceCleanRegions rawRegions
@@ -245,10 +251,10 @@ extractEditSpans baseText sideText =
         | dl.hasNewline = dl.content <> "\n"
         | otherwise     = dl.content
 
-mergeSpanStreams :: Seq Text -> Int -> Int -> [EditSpan] -> [EditSpan] -> [MergeRegion]
-mergeSpanStreams baseSeq !pos !_ [] [] =
-    emitCleanSlice baseSeq pos (Seq.length baseSeq) []
-mergeSpanStreams baseSeq !pos !nextIdx os ts =
+mergeSpanStreams :: Array Int Text -> Int -> Int -> Int -> [EditSpan] -> [EditSpan] -> [MergeRegion]
+mergeSpanStreams baseArr baseLen !pos !_ [] [] =
+    emitCleanSlice baseArr pos baseLen []
+mergeSpanStreams baseArr baseLen !pos !nextIdx os ts =
     let (clusterStart, initialEnd) = case (os, ts) of
             (o : _, t : _)
                 | o.baseStart < t.baseStart -> (o.baseStart, o.baseEnd)
@@ -261,13 +267,13 @@ mergeSpanStreams baseSeq !pos !nextIdx os ts =
             collectCluster clusterStart initialEnd os ts
 
         baseSlice :: [Text]
-        baseSlice = sliceSeq baseSeq clusterStart clusterEnd
+        baseSlice = sliceArr baseArr clusterStart clusterEnd
 
         oursResult :: [Text]
-        oursResult = applyClusterSpans baseSeq clusterStart clusterEnd oCluster
+        oursResult = applyClusterSpans baseArr clusterStart clusterEnd oCluster
 
         theirsResult :: [Text]
-        theirsResult = applyClusterSpans baseSeq clusterStart clusterEnd tCluster
+        theirsResult = applyClusterSpans baseArr clusterStart clusterEnd tCluster
 
         (region, nextConflictIdx) = case (oCluster, tCluster) of
             ([], _) -> (MergeClean theirsResult, nextIdx)
@@ -283,8 +289,8 @@ mergeSpanStreams baseSeq !pos !nextIdx os ts =
                         }
                     , nextIdx + 1
                     )
-    in  emitCleanSlice baseSeq pos clusterStart
-            (region : mergeSpanStreams baseSeq clusterEnd nextConflictIdx osRest tsRest)
+    in  emitCleanSlice baseArr pos clusterStart
+            (region : mergeSpanStreams baseArr baseLen clusterEnd nextConflictIdx osRest tsRest)
 
 collectCluster ::
        Int
@@ -323,24 +329,24 @@ collectCluster cStart cEnd = go cEnd [] []
         | sp.baseStart == sp.baseEnd = sp.baseStart >= startBound && sp.baseStart <= endBound
         | otherwise                  = sp.baseStart < endBound
 
-applyClusterSpans :: Seq Text -> Int -> Int -> [EditSpan] -> [Text]
-applyClusterSpans baseSeq startPos endPos = go startPos
+applyClusterSpans :: Array Int Text -> Int -> Int -> [EditSpan] -> [Text]
+applyClusterSpans baseArr startPos endPos = go startPos
   where
     go :: Int -> [EditSpan] -> [Text]
-    go !cur [] = sliceSeq baseSeq cur endPos
+    go !cur [] = sliceArr baseArr cur endPos
     go !cur (sp : rest) =
-        sliceSeq baseSeq cur sp.baseStart
+        sliceArr baseArr cur sp.baseStart
             <> sp.replacement
             <> go sp.baseEnd rest
 
-sliceSeq :: Seq Text -> Int -> Int -> [Text]
-sliceSeq seqData fromIdx toIdx
+sliceArr :: Array Int Text -> Int -> Int -> [Text]
+sliceArr arr fromIdx toIdx
     | toIdx <= fromIdx = []
-    | otherwise        = foldr (:) [] (Seq.take (toIdx - fromIdx) (Seq.drop fromIdx seqData))
+    | otherwise        = [arr Arr.! i | i <- [fromIdx .. toIdx - 1]]
 
-emitCleanSlice :: Seq Text -> Int -> Int -> [MergeRegion] -> [MergeRegion]
-emitCleanSlice baseSeq fromIdx toIdx rest =
-    case sliceSeq baseSeq fromIdx toIdx of
+emitCleanSlice :: Array Int Text -> Int -> Int -> [MergeRegion] -> [MergeRegion]
+emitCleanSlice baseArr fromIdx toIdx rest =
+    case sliceArr baseArr fromIdx toIdx of
         [] -> rest
         ls -> MergeClean ls : rest
 

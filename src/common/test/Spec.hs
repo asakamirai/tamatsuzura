@@ -1127,6 +1127,69 @@ spec = do
                     bwd = applyUnifiedDiffReverse v3 d3 >>= (`applyUnifiedDiffReverse` d2) >>= (`applyUnifiedDiffReverse` d1)
                 in  fwd == Right v3 && bwd == Right v0
 
+        it "handles multi-MB documents, dense edits, and completely disjoint rewrites in linear space" $ do
+            -- 1. Large document (~2 MiB, 25,000 lines) with scattered edits
+            let mkLine :: Int -> Text
+                mkLine i = "line-" <> Txt.pack (show i) <> " " <> Txt.replicate 64 "a"
+                baseLines :: [Text]
+                baseLines = map mkLine [1 .. 25000 :: Int]
+                baseDoc :: Text
+                baseDoc = Txt.unlines baseLines
+                editedDoc :: Text
+                editedDoc = Txt.unlines
+                    [ if i == 100 || i == 12500 || i == 24900
+                        then mkLine i <> " [edited]"
+                        else mkLine i
+                    | i <- [1 .. 25000 :: Int]
+                    ]
+                largeDiff :: UnifiedDiff
+                largeDiff = generateUnifiedDiff baseDoc editedDoc
+            applyUnifiedDiff baseDoc largeDiff `shouldBe` Right editedDoc
+            applyUnifiedDiffReverse editedDoc largeDiff `shouldBe` Right baseDoc
+            case parseUnifiedDiff largeDiff of
+                Right parsed -> length parsed.hunks `shouldBe` 3
+                Left err     -> expectationFailure ("Failed to parse large diff: " <> show err)
+
+            -- 2. Dense edits every 2 lines (tests O(K) hunk accumulation instead of O(K^2))
+            let denseOld :: Text
+                denseOld = Txt.unlines ["row-" <> Txt.pack (show i) | i <- [1 .. 4000 :: Int]]
+                denseNew :: Text
+                denseNew = Txt.unlines
+                    [ if even i then "row-mod-" <> Txt.pack (show i) else "row-" <> Txt.pack (show i)
+                    | i <- [1 .. 4000 :: Int]
+                    ]
+                denseDiff :: UnifiedDiff
+                denseDiff = generateUnifiedDiff denseOld denseNew
+            applyUnifiedDiff denseOld denseDiff `shouldBe` Right denseNew
+            applyUnifiedDiffReverse denseNew denseDiff `shouldBe` Right denseOld
+
+            -- 3. Completely disjoint rewrite exceeding maxMyersHalfDistance (verifies safe fallback)
+            let disjointOld :: Text
+                disjointOld = Txt.unlines ["old-" <> Txt.pack (show i) | i <- [1 .. 5000 :: Int]]
+                disjointNew :: Text
+                disjointNew = Txt.unlines ["new-" <> Txt.pack (show i) | i <- [1 .. 5000 :: Int]]
+                disjointDiff :: UnifiedDiff
+                disjointDiff = generateUnifiedDiff disjointOld disjointNew
+            applyUnifiedDiff disjointOld disjointDiff `shouldBe` Right disjointNew
+            applyUnifiedDiffReverse disjointNew disjointDiff `shouldBe` Right disjointOld
+
+            -- 4. Large 3-way merge on ~2 MiB document with non-overlapping edits
+            let oursLarge :: Text
+                oursLarge = Txt.unlines
+                    [ if i == 50 then mkLine i <> " [ours]" else mkLine i
+                    | i <- [1 .. 25000 :: Int]
+                    ]
+                theirsLarge :: Text
+                theirsLarge = Txt.unlines
+                    [ if i == 24950 then mkLine i <> " [theirs]" else mkLine i
+                    | i <- [1 .. 25000 :: Int]
+                    ]
+                largeMerge :: MergeOutcome
+                largeMerge = mergeThreeWay baseDoc oursLarge theirsLarge
+            largeMerge.hasConflicts `shouldBe` False
+            Txt.isInfixOf "[ours]" (renderMergedText defaultConflictMarkerLabels largeMerge) `shouldBe` True
+            Txt.isInfixOf "[theirs]" (renderMergedText defaultConflictMarkerLabels largeMerge) `shouldBe` True
+
     describe "Revision domain types and DTOs" $ do
         it "validates RevisionId, RevisionNumber, and ContentHash boundaries and JSON" $ do
             fmap toText (mkRevisionId "rev_01-abc") `shouldBe` Right "rev_01-abc"
