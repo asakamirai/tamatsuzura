@@ -177,12 +177,14 @@ if [ "${USE_DOCKER}" != "1" ] && ! command -v wasm32-wasi-cabal >/dev/null 2>&1 
 fi
 
 if [ "${USE_DOCKER}" = "1" ]; then
+  mkdir -p dist/web
   run_in_docker sh -c 'set -eu; wasm32-wasi-cabal --project-file=cabal.project.wasm --builddir=dist-newstyle-docker build all'
   run_in_docker bash -euo pipefail -c "$(declare -f bundle_wasm_assets); bundle_wasm_assets dist-newstyle-docker"
 elif command -v wasm32-wasi-cabal >/dev/null 2>&1; then
   wasm32-wasi-cabal --project-file=cabal.project.wasm build all
   bundle_wasm_assets dist-newstyle
 elif command -v docker >/dev/null 2>&1 && [ -f "docker/docker-compose.yml" ]; then
+  mkdir -p dist/web
   run_in_docker sh -c 'set -eu; wasm32-wasi-cabal --project-file=cabal.project.wasm --builddir=dist-newstyle-docker build all'
   run_in_docker bash -euo pipefail -c "$(declare -f bundle_wasm_assets); bundle_wasm_assets dist-newstyle-docker"
 else

@@ -1,0 +1,66 @@
+# TamaTsuzura CGI deployment configuration template.
+# Copy this file to deploy_assets/deploy.conf (gitignored) and customize it
+# for your target hosting environment before running scripts/package-deploy.sh
+# or ./setup.sh on the target host.
+
+# Internal directory OUTSIDE the web document root (stores CGI binary and SQLite DB).
+# Must NOT be $HOME itself and must NOT be inside PUBLIC_DIR.
+INTERNAL_DIR="${HOME}/tamatsuzura"
+
+# Public web directory served by Apache (stores static client assets, api.cgi, .htaccess).
+# Example: "${HOME}/public_html/editor" or "${HOME}/www/editor"
+PUBLIC_DIR="${HOME}/public_html/editor"
+
+# URL path prefix mapped to PUBLIC_DIR.
+# Use "/editor" for https://example.com/editor/ (leading slash, no trailing slash).
+# Use "" (empty string) when deploying directly at the origin root.
+PUBLIC_URL_PATH="/editor"
+
+# Public origin (scheme://host[:port], no trailing slash).
+# Used for HTTPS consistency validation and post-install verification hints.
+PUBLIC_ORIGIN="https://example.com"
+
+# Set to true when serving over HTTPS (strongly recommended).
+# true  -> TAMATSUZURA_COOKIE_SECURE=always
+# false -> TAMATSUZURA_COOKIE_SECURE=never (insecure; HTTP testing only)
+USE_HTTPS=true
+
+# Allow new users to sign up from the browser (true / false).
+# Set to false for closed / private self-hosted deployments.
+ALLOW_REGISTRATION=true
+
+# Session cookie name (1-64 chars, allowed: A-Z, a-z, 0-9, '-', '_', '.').
+# Customize this when hosting multiple apps on the same origin.
+COOKIE_NAME="tamatsuzura_session"
+
+# Session lifetime in seconds (60..31536000; default: 604800 = 7 days).
+SESSION_TTL_SECONDS=604800
+
+# SQLite busy_timeout in milliseconds (0..300000; default: 5000).
+DB_BUSY_TIMEOUT_MS=5000
+
+# Trust X-Forwarded-Proto / X-Forwarded-Host headers from a reverse proxy (true / false).
+TRUST_PROXY_HEADERS=false
+
+# Permission preset for the hosting environment:
+#   own   : CGI runs as your own account (e.g. suexec). Tightest permissions (default).
+#   other : Web server / CGI runs as a separate user requiring world access bits.
+PERMISSION_PRESET="own"
+
+# Optional per-category octal mode overrides (3 or 4 octal digits):
+#                        own   other
+#   INTERNAL_DIR_MODE    700   755   (INTERNAL_DIR and bin/)
+#   INTERNAL_EXEC_MODE   700   755   (tamatsuzura-cgi binary)
+#   DATA_DIR_MODE        700   777   (data/ directory for SQLite -wal/-shm)
+#   DATA_FILE_MODE       600   666   (tamatsuzura.sqlite3 and sidecar files)
+#   PUBLIC_DIR_MODE      755   755   (PUBLIC_DIR and subdirectories)
+#   PUBLIC_FILE_MODE     644   644   (static client assets and .htaccess)
+#   PUBLIC_EXEC_MODE     755   755   (api.cgi wrapper)
+#
+# INTERNAL_DIR_MODE=700
+# INTERNAL_EXEC_MODE=700
+# DATA_DIR_MODE=700
+# DATA_FILE_MODE=600
+# PUBLIC_DIR_MODE=755
+# PUBLIC_FILE_MODE=644
+# PUBLIC_EXEC_MODE=755

@@ -45,6 +45,9 @@ run_in_docker() {
     if [ -n "${TAMATSUZURA_COOKIE_SECURE+x}" ]; then
       docker_env_args+=(-e "TAMATSUZURA_COOKIE_SECURE=${TAMATSUZURA_COOKIE_SECURE}")
     fi
+    if [ -n "${TAMATSUZURA_COOKIE_NAME+x}" ]; then
+      docker_env_args+=(-e "TAMATSUZURA_COOKIE_NAME=${TAMATSUZURA_COOKIE_NAME}")
+    fi
     if [ -n "${TAMATSUZURA_TRUST_PROXY_HEADERS+x}" ]; then
       docker_env_args+=(-e "TAMATSUZURA_TRUST_PROXY_HEADERS=${TAMATSUZURA_TRUST_PROXY_HEADERS}")
     fi

@@ -23,14 +23,59 @@
      - `TAMATSUZURA_ALLOW_REGISTRATION`: ブラウザからの新規ユーザー登録許可（`true` / `false`、既定値 `true`。クローズド運用時は `false`）。
      - `TAMATSUZURA_SESSION_TTL_SECONDS`: SQLite セッションおよび Cookie `Max-Age` 有効期間秒数（`60..31536000`、既定値 `604800` = 7 日）。
      - `TAMATSUZURA_COOKIE_SECURE`: セッション Cookie の `Secure` 属性方針（`auto` / `always` / `never`、既定値 `auto`。CGI の `HTTPS=on` / `REQUEST_SCHEME=https` を自動検出）。
+     - `TAMATSUZURA_COOKIE_NAME`: セッション Cookie 名（1〜64 文字、`[A-Za-z0-9._-]`、既定値 `tamatsuzura_session`。同一オリジンに複数アプリを配置する場合に変更。`__Host-` / `__Secure-` プレフィックスは `never` と併用不可）。
      - `TAMATSUZURA_TRUST_PROXY_HEADERS`: リバースプロキシ配下で `X-Forwarded-Proto` / `X-Forwarded-Host` を信頼するか（`true` / `false`、既定値 `false`）。
+   - **サブディレクトリ配置時のクライアント API ベース自動解決**:
+     - `<meta name="tamatsuzura-api-base">`（または `globalThis.__TAMATSUZURA_API_BASE__`）が空の場合、クライアントは `window.location.pathname` のディレクトリ部分から自動的に API ベース URL を解決します（例: `/editor/` または `/editor/index.html` → `/editor/api/...`）。明示値を設定した場合は明示値が優先されます。
 2. **スタンドアロン HTTP サーバ / Docker コンテナ**:
    - Warp HTTP サーバ（`tamatsuzura-server`、`warp` ベース）と静的アセットを同梱した構成。ローカル開発や VPS / リバースプロキシ（Nginx / Cloudflare 等）背後での常駐運用に使用。
    - 起動例: `tamatsuzura-server --port 8080 --db-path /var/lib/tamatsuzura/tamatsuzura.sqlite3 --busy-timeout-ms 5000`（環境変数 `PORT` / `TAMATSUZURA_DB_PATH` / `TAMATSUZURA_DB_BUSY_TIMEOUT_MS` も使用可能）。
 
 ---
 
-## 2. デプロイ後の手動検証
+## 2. 共有ホスティング CGI 向けパッケージングとデプロイ手順
 
-デプロイ完了後は、必ず [MANUAL_TESTS.md](./MANUAL_TESTS.md) に基づき、実機サーバの API 疎通（MT-2）および UI 統合後の基本保存（MT-1）を検証してください。
+Apache + CGI 環境向けのデプロイ資材一式を [../deploy_assets/](../deploy_assets/) に用意しています（詳細・トラブルシュートは [../deploy_assets/README.md](../deploy_assets/README.md) を参照）。
+
+### 2-1. 初回設定（開発環境）
+
+```bash
+cp deploy_assets/deploy.conf.example deploy_assets/deploy.conf
+vi deploy_assets/deploy.conf
+```
+
+`deploy_assets/deploy.conf` はホスト固有パス・ドメインを含むため `.gitignore` 対象です。Web ルート外の `INTERNAL_DIR` と公開ディレクトリ `PUBLIC_DIR` を必ず分離して指定します。
+
+### 2-2. ビルドとデプロイバンドル作成（開発環境）
+
+```bash
+scripts/build-server.sh && scripts/build-client.sh
+scripts/package-deploy.sh
+# => dist/tamatsuzura-deploy.tar.gz
+```
+
+`deploy_assets/deploy.conf` を作成済みの場合はバンドルへ自動同梱されます。
+
+### 2-3. ホスト上での展開とインストール
+
+```bash
+scp dist/tamatsuzura-deploy.tar.gz <host>:~/
+ssh <host>
+tar xzf tamatsuzura-deploy.tar.gz
+cd deploy
+./setup.sh --dry-run
+./setup.sh
+```
+
+`setup.sh` は以下を実行します。
+- `deploy.conf` の全項目・HTTPS 整合・`INTERNAL_DIR` の公開領域外チェック
+- `INTERNAL_DIR/bin/tamatsuzura-cgi` へのアトミック配置と `INTERNAL_DIR/data/tamatsuzura.sqlite3` の初回準備（既存 DB は保持）
+- `PUBLIC_DIR/` へのクライアント資産コピー、`api.cgi`（環境変数設定 + `cd` + `exec`）および `.htaccess`（`/api/*` リライト・MIME・`Cache-Control: no-cache`・DB 直接配信遮断）の生成
+- `PERMISSION_PRESET` (`own` / `other`) または個別上書きモードに応じたパーミッション設定
+
+---
+
+## 3. デプロイ後の手動検証
+
+デプロイ完了後は、必ず [MANUAL_TESTS.md](./MANUAL_TESTS.md) に基づき、共有ホスティング CGI 疎通（MT-11）・実機サーバの API 疎通（MT-2）・UI 統合後の基本保存（MT-1）を検証してください。
 検証結果は `MANUAL_TESTS.md` の実施記録テーブルに追記します。

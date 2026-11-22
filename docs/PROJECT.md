@@ -10,7 +10,7 @@
 
 ## 現在地
 
-**現在進行中: M8 (デプロイ手段の整備 — 共有ホスティング CGI 向けパッケージング・インストーラ)**
+**現在進行中: M9 (Wasm 本番バイナリサイズ最適化 `wasm-opt`)**
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
 | --- | --- | --- | --- |
@@ -22,8 +22,8 @@
 | M5 | Haskell 拡張機構 (MVP: 同梱拡張) | **完了** | [M5.md](./project/history/M5.md) |
 | M6 | PWA / オフライン対応と同期 | **完了** | [M6.md](./project/history/M6.md) |
 | M7 | 差分管理 Phase 2 (リビジョン比較・マージ) | **完了** | [M7.md](./project/history/M7.md) |
-| M8 | デプロイ手段の整備 (CGI パッケージング・インストーラ) | **進行中** | - |
-| M9 | Wasm 本番バイナリサイズ最適化 (`wasm-opt`) | 未着手 | - |
+| M8 | デプロイ手段の整備 (CGI パッケージング・インストーラ) | **完了** | [M8.md](./project/history/M8.md) |
+| M9 | Wasm 本番バイナリサイズ最適化 (`wasm-opt`) | **進行中** | - |
 
 ※ 各マイルストーンの詳細な目的・完了条件は [project/milestones.md](./project/milestones.md) を参照してください。
 
@@ -31,11 +31,10 @@
 
 ## 次のタスク
 
-### M8: デプロイ手段の整備
-- [x] **Phase 1**: 本番 CGI 配置向けアプリ対応（クライアントのサブディレクトリ相対 API ベース解決、サーバのセッション Cookie 名環境変数カスタマイズ）
-- [ ] **Phase 2**: ビルド・デプロイバンドル生成スクリプト整備（`scripts/package-deploy.sh` 等）
-- [ ] **Phase 3**: デプロイ資材・インストーラのゼロベース作成（`deploy_assets/` 一式、既存環境変数制御、`.gitignore` 同期）
-- [ ] **Phase 4**: `--dry-run`・疑似 CGI 疎通検証およびドキュメント同期（`DEPLOY.md` / `MANUAL_TESTS.md`）
+### M9: Wasm 本番バイナリサイズ最適化 (`wasm-opt`)
+- [ ] **Phase 1**: 開発環境（`docker/Dockerfile` およびホスト `wasm-opt` 検出）への `binaryen` (`wasm-opt`) 導入
+- [ ] **Phase 2**: `scripts/build-wasm.sh` の本番最適化モード (`WASM_OPT` 切替) と `scripts/build-client.sh` 連携・サイズ計測および import/export 検証
+- [ ] **Phase 3**: ドキュメント同期（`DEV.md` / `DEPLOY.md` / `MANUAL_TESTS.md` / `backlog.md`）と完了アーカイブ
 
 ※ マイルストーンの新規追加や調整は Antigravity スキル `add-milestone` を利用してください。
 完了時は記録を [project/history/](./project/history/) へ移行し、この節を更新します。

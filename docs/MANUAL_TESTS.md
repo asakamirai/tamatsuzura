@@ -431,6 +431,41 @@
 
 ---
 
+### MT-11: 共有ホスティング Apache CGI 向けデプロイバンドル作成・インストール・サブディレクトリ配置疎通検証
+
+**確認したいこと**: `scripts/build-server.sh` / `scripts/build-client.sh` / `scripts/package-deploy.sh` で生成したデプロイバンドルを Apache CGI ホスト（サブディレクトリ配置含む）へ展開・`setup.sh` インストールでき、内部ディレクトリへの DB 隔離・カスタム Cookie 名・`ALLOW_REGISTRATION` 切替・ブラウザからのサブディレクトリ自動 API 接続が正常に動作すること。
+
+**手順**:
+1. 開発環境で `deploy_assets/deploy.conf.example` を `deploy_assets/deploy.conf` へコピーし、対象ホストの `INTERNAL_DIR`（Web ルート外）・`PUBLIC_DIR`・`PUBLIC_URL_PATH`（例: `"/editor"`）・`PUBLIC_ORIGIN`・`USE_HTTPS=true`・`COOKIE_NAME`・`ALLOW_REGISTRATION`・`PERMISSION_PRESET` を設定する。
+2. 開発環境でサーバ・クライアントのビルドとバンドル作成を実行する:
+   ```bash
+   scripts/build-server.sh && scripts/build-client.sh
+   scripts/package-deploy.sh
+   ```
+   - 確認項目: `dist/tamatsuzura-deploy.tar.gz` がエラーなく生成され、`deploy_assets/deploy.conf` の同梱メッセージが表示されること。
+3. デプロイ先ホストへバンドルを転送・展開し、`--dry-run` 確認後に本実行する:
+   ```bash
+   scp dist/tamatsuzura-deploy.tar.gz <host>:~/
+   ssh <host> 'tar xzf tamatsuzura-deploy.tar.gz && cd deploy && ./setup.sh --dry-run && ./setup.sh'
+   ```
+   - 確認項目: `--dry-run` で配置先・パーミッションが意図通りに表示され、`./setup.sh` がエラーなく完了すること。
+   - 確認項目: `<INTERNAL_DIR>/bin/tamatsuzura-cgi` と `<INTERNAL_DIR>/data/tamatsuzura.sqlite3` が生成され、`<PUBLIC_DIR>` 配下に `.sqlite3` が存在しないこと。
+4. `curl` で API ヘルスチェック・静的配信・DB 直接遮断を確認する:
+   ```bash
+   curl -i https://<host>/editor/api/health
+   curl -i https://<host>/editor/
+   curl -i https://<host>/editor/tamatsuzura.sqlite3
+   ```
+   - 確認項目: `/editor/api/health` が `200 OK` と `{"status":"ok"}` を返し、`/editor/` が `200 OK`（`Cache-Control: no-cache` 付与）を返し、`.sqlite3` へのアクセスが `403 Forbidden` になること。
+5. ブラウザで `https://<host>/editor/`（末尾スラッシュ付き）を開き、新規登録（またはログイン）・文書作成・明示的保存・リロード復元を行う。
+   - 確認項目: 開発者ツールの Network タブで `/editor/api/auth/*` および `/editor/api/documents` へリクエストが飛び、応答の `Set-Cookie` に `deploy.conf` の `COOKIE_NAME` と `HttpOnly; SameSite=Lax; Secure` が設定されること。
+6. `ALLOW_REGISTRATION=false` へ変更して再デプロイし、新規登録タブから登録を試行する。
+   - 確認項目: `POST /editor/api/auth/register` が `403 Forbidden` を返し、既存ユーザーでのログイン・既存文書の閲覧は引き続き正常に行えること。
+
+**再実施が必要になる変更**: `scripts/{build-server.sh,build-client.sh,package-deploy.sh}`、`deploy_assets/*`、`TamaTsuzura.Server.{Config,Auth.Cookie,App}`、`TamaTsuzura.Client.{Api,Ffi}` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

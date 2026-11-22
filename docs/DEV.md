@@ -38,6 +38,9 @@
 | `scripts/check.sh` | build（ネイティブ + Wasm）→ test → lint を一括実行 |
 | `scripts/build.sh` | プロジェクト全体のビルド（ネイティブ + Wasm。`SKIP_WASM=1` でネイティブのみ可） |
 | `scripts/build-wasm.sh` | GHC Wasm クライアント（`cabal.project.wasm`）単体ビルド、`post-link.mjs` 生成、CodeMirror 6 バンドル (`editor-bridge.js`) 出力、および `dist/web/` への配信アセット一式出力 |
+| `scripts/build-server.sh` | 共有ホスティング CGI 用 `tamatsuzura-cgi` バイナリをビルドし `dist/server/tamatsuzura-cgi` へ出力 |
+| `scripts/build-client.sh` | Wasm クライアントビルド (`scripts/build-wasm.sh`) のラッパ (`dist/web/` へ出力) |
+| `scripts/package-deploy.sh` | `deploy_assets/` とビルド済みサーバ・クライアント資産から `dist/tamatsuzura-deploy.tar.gz` を生成 |
 | `scripts/test.sh` | テストスイートの実行 |
 | `scripts/lint.sh` | 静的解析 (Lint) の実行 |
 | `scripts/run-server.sh` | ローカル開発用サーバの起動 (ポート 8080、`dist/web/index.html` 存在時は自動的に静的アセット配信を有効化) |
@@ -57,4 +60,5 @@ Warp サーバ (`tamatsuzura-server`) および CGI バイナリ (`tamatsuzura-c
 | 新規ユーザー登録許可 | `TAMATSUZURA_ALLOW_REGISTRATION` | — | `true` (`false` で新規登録 API を `403` に制限) |
 | セッション有効期間 (秒) | `TAMATSUZURA_SESSION_TTL_SECONDS` | — | `604800` (7 日、範囲: `60..31536000`) |
 | セッション Cookie `Secure` 属性 | `TAMATSUZURA_COOKIE_SECURE` | — | `auto` (`auto` / `always` / `never`) |
+| セッション Cookie 名 | `TAMATSUZURA_COOKIE_NAME` | — | `tamatsuzura_session` (1〜64 文字、`[A-Za-z0-9._-]`) |
 | リバースプロキシヘッダ信頼 | `TAMATSUZURA_TRUST_PROXY_HEADERS` | — | `false` (`true` で `X-Forwarded-Proto` / `X-Forwarded-Host` を参照) |

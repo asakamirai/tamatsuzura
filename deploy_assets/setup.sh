@@ -1,0 +1,379 @@
+#!/usr/bin/env bash
+# TamaTsuzura shared-hosting Apache CGI installer.
+# Run this on the target host inside the extracted deploy/ bundle directory
+# produced by scripts/package-deploy.sh.
+set -euo pipefail
+
+DRY_RUN=0
+
+usage() {
+  cat <<'USAGE'
+Usage: ./setup.sh [options]
+
+Options:
+  --dry-run    Show planned installation steps without modifying the filesystem
+  -h, --help   Display this help message
+
+Create deploy.conf from deploy.conf.example before running this script.
+USAGE
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1 ;;
+    -h | --help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+  esac
+  shift
+done
+
+die() { echo "Error: $*" >&2; exit 1; }
+warn() { echo "Warning: $*" >&2; }
+info() { echo "==> $*"; }
+
+run() {
+  if [ "${DRY_RUN}" = "1" ]; then
+    echo "    [dry-run] $*"
+  else
+    "$@"
+  fi
+}
+
+chmod_soft() {
+  local mode="$1"
+  shift
+  if [ "${DRY_RUN}" = "1" ]; then
+    echo "    [dry-run] chmod ${mode} $*"
+    return
+  fi
+  chmod "${mode}" "$@" 2>/dev/null ||
+    warn "Could not chmod ${mode} (file may be owned by another user): $*"
+}
+
+resolve_abspath() {
+  local raw="$1"
+  case "${raw}" in
+    /*) ;;
+    *) raw="${PWD}/${raw}" ;;
+  esac
+  if command -v realpath >/dev/null 2>&1 && realpath -m "${raw}" 2>/dev/null; then
+    return
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${raw}"
+    return
+  fi
+  raw="${raw%/}"
+  printf '%s\n' "${raw:-/}"
+}
+
+validate_no_single_quote_or_newline() {
+  local var_name="$1"
+  local val="$2"
+  case "${val}" in
+    *"'"* | *$'\n'* | *$'\r'*)
+      die "${var_name} must not contain single quotes or newline characters"
+      ;;
+  esac
+}
+
+validate_bool() {
+  local var_name="$1"
+  local val="$2"
+  case "${val}" in
+    true | false) ;;
+    *) die "${var_name} must be true or false (got: ${val})" ;;
+  esac
+}
+
+validate_uint_range() {
+  local var_name="$1"
+  local val="$2"
+  local min_val="$3"
+  local max_val="$4"
+  case "${val}" in
+    "" | *[!0-9]*) die "${var_name} must be an integer between ${min_val} and ${max_val} (got: ${val})" ;;
+  esac
+  if [ "${#val}" -gt 10 ]; then
+    die "${var_name} must be between ${min_val} and ${max_val} (got: ${val})"
+  fi
+  if [ "${val}" -lt "${min_val}" ] || [ "${val}" -gt "${max_val}" ]; then
+    die "${var_name} must be between ${min_val} and ${max_val} (got: ${val})"
+  fi
+}
+
+bundle_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+conf_file="${bundle_dir}/deploy.conf"
+
+if [ ! -f "${conf_file}" ]; then
+  die "deploy.conf not found at ${conf_file}. Copy deploy.conf.example to deploy.conf and edit it first."
+fi
+
+# shellcheck source=/dev/null
+. "${conf_file}"
+
+for required_var in \
+  INTERNAL_DIR \
+  PUBLIC_DIR \
+  PUBLIC_ORIGIN \
+  USE_HTTPS \
+  ALLOW_REGISTRATION \
+  COOKIE_NAME \
+  SESSION_TTL_SECONDS \
+  DB_BUSY_TIMEOUT_MS \
+  TRUST_PROXY_HEADERS; do
+  [ -n "${!required_var:-}" ] || die "Missing required setting in deploy.conf: ${required_var}"
+done
+[ -n "${PUBLIC_URL_PATH+x}" ] || die "Missing required setting in deploy.conf: PUBLIC_URL_PATH (use \"\" for origin root)"
+
+case "${PUBLIC_URL_PATH}" in
+  "") ;;
+  "/") die 'PUBLIC_URL_PATH must be "" (empty string), not "/", when deploying at origin root' ;;
+  */) die "PUBLIC_URL_PATH must not end with a slash: ${PUBLIC_URL_PATH}" ;;
+  /*)
+    if [[ ! "${PUBLIC_URL_PATH}" =~ ^(/[A-Za-z0-9._~-]+)+$ ]]; then
+      die "PUBLIC_URL_PATH contains disallowed characters (allowed: '/', A-Z, a-z, 0-9, '.', '_', '~', '-'): ${PUBLIC_URL_PATH}"
+    fi
+    ;;
+  *) die "PUBLIC_URL_PATH must be empty or start with '/': ${PUBLIC_URL_PATH}" ;;
+esac
+
+case "${PUBLIC_ORIGIN}" in
+  */) die "PUBLIC_ORIGIN must not end with a slash: ${PUBLIC_ORIGIN}" ;;
+  http://* | https://*) ;;
+  *) die "PUBLIC_ORIGIN must start with http:// or https://: ${PUBLIC_ORIGIN}" ;;
+esac
+
+validate_bool "USE_HTTPS" "${USE_HTTPS}"
+validate_bool "ALLOW_REGISTRATION" "${ALLOW_REGISTRATION}"
+validate_bool "TRUST_PROXY_HEADERS" "${TRUST_PROXY_HEADERS}"
+validate_uint_range "SESSION_TTL_SECONDS" "${SESSION_TTL_SECONDS}" 60 31536000
+validate_uint_range "DB_BUSY_TIMEOUT_MS" "${DB_BUSY_TIMEOUT_MS}" 0 300000
+
+case "${COOKIE_NAME}" in
+  "" | *[!A-Za-z0-9._-]*)
+    die "COOKIE_NAME may only contain ASCII alphanumerics and '-', '_', '.' (got: ${COOKIE_NAME})"
+    ;;
+esac
+if [ "${#COOKIE_NAME}" -gt 64 ]; then
+  die "COOKIE_NAME must be at most 64 characters (got length ${#COOKIE_NAME})"
+fi
+
+if [ "${USE_HTTPS}" = "true" ]; then
+  cookie_secure="always"
+  case "${PUBLIC_ORIGIN}" in
+    https://*) ;;
+    *) die "USE_HTTPS=true requires PUBLIC_ORIGIN to start with https://" ;;
+  esac
+else
+  cookie_secure="never"
+  lower_cookie_name="$(printf '%s' "${COOKIE_NAME}" | tr '[:upper:]' '[:lower:]')"
+  case "${lower_cookie_name}" in
+    __host-* | __secure-*)
+      die "COOKIE_NAME with __Host- or __Secure- prefix cannot be used when USE_HTTPS=false"
+      ;;
+  esac
+  warn "USE_HTTPS=false disables the Secure attribute on session cookies. Enable HTTPS for production."
+fi
+
+PERMISSION_PRESET="${PERMISSION_PRESET:-own}"
+case "${PERMISSION_PRESET}" in
+  own)
+    preset_internal_dir="700"
+    preset_internal_exec="700"
+    preset_data_dir="700"
+    preset_data_file="600"
+    preset_public_dir="755"
+    preset_public_file="644"
+    preset_public_exec="755"
+    ;;
+  other)
+    preset_internal_dir="755"
+    preset_internal_exec="755"
+    preset_data_dir="777"
+    preset_data_file="666"
+    preset_public_dir="755"
+    preset_public_file="644"
+    preset_public_exec="755"
+    ;;
+  *) die "PERMISSION_PRESET must be 'own' or 'other' (got: ${PERMISSION_PRESET})" ;;
+esac
+
+INTERNAL_DIR_MODE="${INTERNAL_DIR_MODE:-${preset_internal_dir}}"
+INTERNAL_EXEC_MODE="${INTERNAL_EXEC_MODE:-${preset_internal_exec}}"
+DATA_DIR_MODE="${DATA_DIR_MODE:-${preset_data_dir}}"
+DATA_FILE_MODE="${DATA_FILE_MODE:-${preset_data_file}}"
+PUBLIC_DIR_MODE="${PUBLIC_DIR_MODE:-${preset_public_dir}}"
+PUBLIC_FILE_MODE="${PUBLIC_FILE_MODE:-${preset_public_file}}"
+PUBLIC_EXEC_MODE="${PUBLIC_EXEC_MODE:-${preset_public_exec}}"
+
+for mode_var in \
+  INTERNAL_DIR_MODE \
+  INTERNAL_EXEC_MODE \
+  DATA_DIR_MODE \
+  DATA_FILE_MODE \
+  PUBLIC_DIR_MODE \
+  PUBLIC_FILE_MODE \
+  PUBLIC_EXEC_MODE; do
+  case "${!mode_var}" in
+    [0-7][0-7][0-7] | [0-7][0-7][0-7][0-7]) ;;
+    *) die "${mode_var} must be 3 or 4 octal digits (got: ${!mode_var})" ;;
+  esac
+done
+
+if [ "${PERMISSION_PRESET}" != "own" ] \
+  || [[ "${DATA_DIR_MODE}" == *[2367] ]] \
+  || [[ "${DATA_FILE_MODE}" == *[2367] ]]; then
+  warn "Data directory mode is ${DATA_DIR_MODE} and DB file mode is ${DATA_FILE_MODE}; ensure shared-host risk is acceptable."
+fi
+
+internal_dir="$(resolve_abspath "${INTERNAL_DIR}")"
+public_dir="$(resolve_abspath "${PUBLIC_DIR}")"
+
+validate_no_single_quote_or_newline "INTERNAL_DIR" "${internal_dir}"
+validate_no_single_quote_or_newline "PUBLIC_DIR" "${public_dir}"
+
+if [ "${internal_dir}" = "/" ]; then
+  die "INTERNAL_DIR cannot be filesystem root: ${internal_dir}"
+fi
+if [ "${public_dir}" = "/" ]; then
+  die "PUBLIC_DIR cannot be filesystem root: ${public_dir}"
+fi
+if [ -n "${HOME:-}" ]; then
+  home_dir="$(resolve_abspath "${HOME}")"
+  if [ "${internal_dir}" = "${home_dir}" ]; then
+    die "INTERNAL_DIR cannot be your home directory: ${internal_dir}"
+  fi
+fi
+
+case "${internal_dir}/" in
+  "${public_dir}/"*)
+    die "INTERNAL_DIR must be outside PUBLIC_DIR to avoid exposing binaries and SQLite DB over HTTP.
+  INTERNAL_DIR: ${internal_dir}
+  PUBLIC_DIR:   ${public_dir}"
+    ;;
+esac
+
+case "${public_dir}/" in
+  "${internal_dir}/"*)
+    die "PUBLIC_DIR must not be inside INTERNAL_DIR (internal permissions can block static file serving).
+  INTERNAL_DIR: ${internal_dir}
+  PUBLIC_DIR:   ${public_dir}"
+    ;;
+esac
+
+cgi_src="${bundle_dir}/dist/server/tamatsuzura-cgi"
+web_src="${bundle_dir}/dist/web"
+api_cgi_tpl="${bundle_dir}/templates/api.cgi.in"
+htaccess_tpl="${bundle_dir}/templates/htaccess.in"
+
+[ -f "${cgi_src}" ] || die "Missing CGI binary in bundle: ${cgi_src}"
+[ -f "${web_src}/index.html" ] || die "Missing client assets in bundle: ${web_src}/index.html"
+[ -f "${api_cgi_tpl}" ] || die "Missing template: ${api_cgi_tpl}"
+[ -f "${htaccess_tpl}" ] || die "Missing template: ${htaccess_tpl}"
+
+bin_dir="${internal_dir}/bin"
+cgi_bin_path="${bin_dir}/tamatsuzura-cgi"
+data_dir="${internal_dir}/data"
+db_path="${data_dir}/tamatsuzura.sqlite3"
+
+info "Deployment plan"
+echo "    Internal directory: ${internal_dir}"
+echo "    Public directory:   ${public_dir}"
+echo "    Public URL:         ${PUBLIC_ORIGIN}${PUBLIC_URL_PATH}/"
+echo "    Registration:       ${ALLOW_REGISTRATION}"
+echo "    Cookie:             ${COOKIE_NAME} (Secure=${cookie_secure}, TTL=${SESSION_TTL_SECONDS}s)"
+echo "    Permissions:        ${PERMISSION_PRESET} (internal ${INTERNAL_DIR_MODE}/${INTERNAL_EXEC_MODE}, data ${DATA_DIR_MODE}/${DATA_FILE_MODE}, public ${PUBLIC_DIR_MODE}/${PUBLIC_FILE_MODE}/${PUBLIC_EXEC_MODE})"
+
+render_template() {
+  local tpl="$1"
+  local dest="$2"
+  local mode="$3"
+  shift 3
+
+  local content
+  content="$(cat "${tpl}")"
+  while [ "$#" -gt 0 ]; do
+    content="${content//"$1"/"$2"}"
+    shift 2
+  done
+
+  if [ "${DRY_RUN}" = "1" ]; then
+    echo "    [dry-run] generate ${dest} (mode ${mode})"
+    return
+  fi
+
+  printf '%s\n' "${content}" >"${dest}.new"
+  chmod "${mode}" "${dest}.new"
+  mv "${dest}.new" "${dest}"
+}
+
+info "Preparing internal directories"
+run mkdir -p "${internal_dir}" "${bin_dir}" "${data_dir}"
+run chmod "${INTERNAL_DIR_MODE}" "${internal_dir}" "${bin_dir}"
+run chmod "${DATA_DIR_MODE}" "${data_dir}"
+
+info "Installing CGI binary atomically"
+run cp "${cgi_src}" "${cgi_bin_path}.new"
+run chmod "${INTERNAL_EXEC_MODE}" "${cgi_bin_path}.new"
+run mv "${cgi_bin_path}.new" "${cgi_bin_path}"
+
+if [ ! -f "${db_path}" ]; then
+  info "Creating empty SQLite database file (schema initializes on first request)"
+  if ! run touch "${db_path}"; then
+    warn "Could not pre-create ${db_path}; the web server will create it on first access."
+  fi
+else
+  info "Preserving existing SQLite database: ${db_path}"
+fi
+
+if [ -f "${db_path}" ] || [ "${DRY_RUN}" = "1" ]; then
+  info "Applying database file permissions"
+  chmod_soft "${DATA_FILE_MODE}" "${db_path}"
+  for sidecar in -wal -shm -journal; do
+    if [ -f "${db_path}${sidecar}" ]; then
+      chmod_soft "${DATA_FILE_MODE}" "${db_path}${sidecar}"
+    fi
+  done
+fi
+
+info "Installing static client assets"
+run mkdir -p "${public_dir}"
+run cp -R "${web_src}/." "${public_dir}/"
+
+info "Applying permissions to installed public assets"
+run chmod "${PUBLIC_DIR_MODE}" "${public_dir}"
+if [ "${DRY_RUN}" = "1" ]; then
+  echo "    [dry-run] chmod ${PUBLIC_DIR_MODE} (dirs) / ${PUBLIC_FILE_MODE} (files) for copied client assets under ${public_dir}"
+else
+  while IFS= read -r rel_dir; do
+    chmod "${PUBLIC_DIR_MODE}" "${public_dir}/${rel_dir#./}" ||
+      warn "Could not chmod directory: ${public_dir}/${rel_dir#./}"
+  done < <(cd "${web_src}" && find . -mindepth 1 -type d)
+
+  while IFS= read -r rel_file; do
+    chmod "${PUBLIC_FILE_MODE}" "${public_dir}/${rel_file#./}" ||
+      warn "Could not chmod file: ${public_dir}/${rel_file#./}"
+  done < <(cd "${web_src}" && find . -type f)
+fi
+
+info "Generating api.cgi and .htaccess"
+render_template "${api_cgi_tpl}" "${public_dir}/api.cgi" "${PUBLIC_EXEC_MODE}" \
+  '@DB_PATH@' "${db_path}" \
+  '@DB_BUSY_TIMEOUT_MS@' "${DB_BUSY_TIMEOUT_MS}" \
+  '@ALLOW_REGISTRATION@' "${ALLOW_REGISTRATION}" \
+  '@SESSION_TTL_SECONDS@' "${SESSION_TTL_SECONDS}" \
+  '@COOKIE_SECURE@' "${cookie_secure}" \
+  '@COOKIE_NAME@' "${COOKIE_NAME}" \
+  '@TRUST_PROXY_HEADERS@' "${TRUST_PROXY_HEADERS}" \
+  '@INTERNAL_DIR@' "${internal_dir}" \
+  '@CGI_BIN_PATH@' "${cgi_bin_path}"
+
+render_template "${htaccess_tpl}" "${public_dir}/.htaccess" "${PUBLIC_FILE_MODE}" \
+  '@PUBLIC_URL_PATH@' "${PUBLIC_URL_PATH}"
+
+echo
+info "Installation complete. Verify with:"
+echo "    curl -i ${PUBLIC_ORIGIN}${PUBLIC_URL_PATH}/api/health"
+echo "    curl -i ${PUBLIC_ORIGIN}${PUBLIC_URL_PATH}/"
+echo "    Browser: ${PUBLIC_ORIGIN}${PUBLIC_URL_PATH}/ (trailing slash required for subdirectory deployments)"

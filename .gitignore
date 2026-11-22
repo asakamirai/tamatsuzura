@@ -29,6 +29,9 @@ dist/
 *.db-wal
 *.db-shm
 
+# Local deployment configuration (host-specific paths/domains)
+deploy_assets/deploy.conf
+
 # Editor & OS files
 .DS_Store
 Thumbs.db

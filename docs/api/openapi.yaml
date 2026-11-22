@@ -617,6 +617,8 @@ components:
       name: tamatsuzura_session
       description: |
         HttpOnly, SameSite=Lax (and Secure on HTTPS) session cookie carrying an opaque 256-bit token.
+        The cookie name defaults to `tamatsuzura_session` and can be customized via `TAMATSUZURA_COOKIE_NAME`
+        when hosting multiple applications under the same origin.
         The server persists only the SHA-256 hash of the token in SQLite for full CGI stateless compatibility.
     CsrfHeader:
       type: apiKey
