@@ -23,12 +23,16 @@ module TamaTsuzura.Client.OfflineSync
     , decodePendingSyncSaveListJson
     , encodeSyncConflictJson
     , decodeSyncConflictListJson
+    , decodeStoreWriteJson
       -- * 純粋な同期キュー・ローカル仮 ID・オフライン検索・競合判定ロジック
     , localDocumentIdPrefix
     , isLocalDocumentId
     , mkLocalDocumentId
     , enqueuePendingSave
+    , mergeLoadedPendingSaves
+    , hasPendingSavePayloadDiff
     , nextPendingSyncSave
+    , nextPendingSyncSaveExcluding
     , buildSyncCreateRequest
     , buildSyncUpdateRequest
     , buildConflictRecoveryRequest
@@ -37,6 +41,7 @@ module TamaTsuzura.Client.OfflineSync
     , isConflictError
     , isNetworkError
     , isNotFoundError
+    , isPermanentSyncError
       -- * ブラウザ IndexedDB / ネットワーク状態実装・Miso Subscription
     , browserOfflineStore
     , noopOfflineStore
@@ -52,6 +57,8 @@ import           Data.Map.Strict               (Map)
 import qualified Data.Map.Strict               as Map
 import           Data.Maybe                    (fromMaybe)
 import           Data.Ord                      (Down(..), comparing)
+import           Data.Set                      (Set)
+import qualified Data.Set                      as Set
 import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import qualified Data.Text.Encoding            as TxtEnc
@@ -267,20 +274,22 @@ data OfflineStore = OfflineStore
       -- ^ 指定文書をローカルキャッシュから削除する
     , listCachedDocuments     :: !(IO (Either Text [CachedDocument]))
       -- ^ キャッシュ済み文書一覧を読み込む
-    , putPendingSave          :: !(PendingSyncSave -> IO ())
-      -- ^ 未同期保存キュー項目を格納・更新する
+    , putPendingSave          :: !(PendingSyncSave -> IO (Either Text ()))
+      -- ^ 未同期保存キュー項目を格納・更新し、IndexedDB トランザクション完了を保証する
     , deletePendingSave       :: !(DocumentId -> IO ())
       -- ^ 指定文書の未同期保存キュー項目を削除する
     , listPendingSaves        :: !(IO (Either Text [PendingSyncSave]))
       -- ^ 未同期保存キュー一覧を読み込む
-    , putSyncConflict         :: !(SyncConflict -> IO ())
-      -- ^ 競合退避レコードを格納する
+    , putSyncConflict         :: !(SyncConflict -> IO (Either Text ()))
+      -- ^ 競合退避レコードを格納し、IndexedDB トランザクション完了を保証する
     , deleteSyncConflict      :: !(DocumentId -> IO ())
       -- ^ 指定文書の競合退避レコードを削除する
     , listSyncConflicts       :: !(IO (Either Text [SyncConflict]))
       -- ^ 競合退避レコード一覧を読み込む
     , isBrowserOnline         :: !(IO Bool)
       -- ^ 現在のブラウザオンライン状態 (@navigator.onLine@) を取得する
+    , setBeforeUnloadGuard    :: !(Bool -> IO ())
+      -- ^ 未保存変更・保存通信中のブラウザ離脱確認 (@beforeunload@) を有効化/解除する
     }
 
 -- | 'CachedAuthProfile' を JSFFI 送信用の UTF-8 JSON テキストへエンコードする。
@@ -368,6 +377,30 @@ decodePendingSyncSaveListJson = decodeStoreListJson "pending_saves"
 decodeSyncConflictListJson :: Text -> Either Text [SyncConflict]
 decodeSyncConflictListJson = decodeStoreListJson "sync_conflicts"
 
+data StoreWritePayload = StoreWritePayload
+    { ok     :: !Bool
+    , errMsg :: !(Maybe Text)
+    } deriving (Eq, Show)
+
+instance FromJSON StoreWritePayload where
+    parseJSON = Aeson.withObject "StoreWritePayload" $ \ obj ->
+        StoreWritePayload
+            <$> obj Aeson..:  "ok"
+            <*> obj Aeson..:? "error"
+
+-- | JSFFI の IndexedDB 書き込み/削除応答 JSON (@{ ok, error }@) をデコードする。
+decodeStoreWriteJson :: Text -> Text -> Either Text ()
+decodeStoreWriteJson storeLabel rawJson =
+    case ePayload of
+        Left parseErr ->
+            Left ("Malformed IndexedDB " <> storeLabel <> " write payload: " <> Txt.pack parseErr)
+        Right payload
+            | payload.ok -> Right ()
+            | otherwise  -> Left (fromMaybe ("Failed to write " <> storeLabel) payload.errMsg)
+  where
+    ePayload :: Either String StoreWritePayload
+    ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
+
 -- | オフライン新規作成文書に割り当てるローカル仮 ID の接頭辞。
 -- サーバ発番の UUID / 16 進 ID と衝突しない名前空間として予約する。
 localDocumentIdPrefix :: Text
@@ -413,11 +446,41 @@ enqueuePendingSave incoming queue =
                 }
     in  Map.insert incoming.docId merged queue
 
+-- | 起動時の IndexedDB 読み込み結果 (@loaded@) を既存のメモリ上 @pendingSaves@ (@current@) へ安全に統合する。
+-- メモリ上にすでに新しい保存がある場合は最新内容を維持しつつ、IndexedDB 側に記録されていた
+-- 最初の 'baseRevision' および 'isLocalCreate' を引き継いで上書きロストを防ぐ。
+mergeLoadedPendingSaves ::
+       Map DocumentId PendingSyncSave
+    -> Map DocumentId PendingSyncSave
+    -> Map DocumentId PendingSyncSave
+mergeLoadedPendingSaves current loaded =
+    Map.foldl' (flip enqueuePendingSave) loaded current
+
+-- | 2 つの 'PendingSyncSave' の編集ペイロード（タイトル・本文・形式・フォルダ・タグ）に
+-- 実質的な差分があるか判定する。同期完了時に、同期送信スナップショットより新しい保存が
+-- 積まれていたかを 'queuedAt' の揺らぎに依存せず判定するために使用する。
+hasPendingSavePayloadDiff :: PendingSyncSave -> PendingSyncSave -> Bool
+hasPendingSavePayloadDiff a b =
+    a.title /= b.title
+        || a.body /= b.body
+        || a.format /= b.format
+        || a.folder /= b.folder
+        || a.tags /= b.tags
+
 -- | 未同期保存キューから次に同期すべき 1 件を 'queuedAt' 昇順（同日時は 'docId' 昇順）で決定的に選ぶ。
 nextPendingSyncSave :: Map DocumentId PendingSyncSave -> Maybe PendingSyncSave
-nextPendingSyncSave queue = case Map.elems queue of
-    []     -> Nothing
-    x : xs -> Just (foldl' pickEarlier x xs)
+nextPendingSyncSave = nextPendingSyncSaveExcluding Set.empty
+
+-- | 一時エラーで一時スキップ中の文書 ID 集合 (@skipped@) を除外して、次に同期すべき 1 件を選ぶ。
+-- 先頭項目の一時エラーによる Head-of-line blocking を防ぐために使用する。
+nextPendingSyncSaveExcluding ::
+       Set DocumentId
+    -> Map DocumentId PendingSyncSave
+    -> Maybe PendingSyncSave
+nextPendingSyncSaveExcluding skipped queue =
+    case filter (\ ps -> not (Set.member ps.docId skipped)) (Map.elems queue) of
+        []     -> Nothing
+        x : xs -> Just (foldl' pickEarlier x xs)
   where
     pickEarlier :: PendingSyncSave -> PendingSyncSave -> PendingSyncSave
     pickEarlier best candidate
@@ -558,6 +621,20 @@ isNotFoundError (ClientHttpError status _) =
     status == 404
 isNotFoundError _ = False
 
+-- | リトライしても成功しない恒久的なクライアントエラー (400/403/413/422 等) か判定する。
+-- 401 (再認証必要)・404 (別途退避)・409 (競合退避)・5xx (一時障害) は除外する。
+isPermanentSyncError :: ApiClientError -> Bool
+isPermanentSyncError ClientValidationError{} = True
+isPermanentSyncError (ClientApiError status apiErr) =
+    (status >= 400 && status < 500 && status /= 401 && status /= 404 && status /= 408 && status /= 409 && status /= 429)
+        || apiErr.code == ErrValidation
+        || apiErr.code == ErrForbidden
+        || apiErr.code == ErrPayloadTooLarge
+        || apiErr.code == ErrMethodNotAllowed
+isPermanentSyncError (ClientHttpError status _) =
+    status >= 400 && status < 500 && status /= 401 && status /= 404 && status /= 408 && status /= 409 && status /= 429
+isPermanentSyncError _ = False
+
 -- | 何もしない既定の 'OfflineStore' (テストや非 Wasm ビルド用)。
 noopOfflineStore :: OfflineStore
 noopOfflineStore = OfflineStore
@@ -567,59 +644,60 @@ noopOfflineStore = OfflineStore
     , putCachedDocument       = \ _ -> pure ()
     , deleteCachedDocument    = \ _ -> pure ()
     , listCachedDocuments     = pure (Right [])
-    , putPendingSave          = \ _ -> pure ()
+    , putPendingSave          = \ _ -> pure (Right ())
     , deletePendingSave       = \ _ -> pure ()
     , listPendingSaves        = pure (Right [])
-    , putSyncConflict         = \ _ -> pure ()
+    , putSyncConflict         = \ _ -> pure (Right ())
     , deleteSyncConflict      = \ _ -> pure ()
     , listSyncConflicts       = pure (Right [])
     , isBrowserOnline         = pure True
+    , setBeforeUnloadGuard    = \ _ -> pure ()
     }
 
 #ifdef WASM
-foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putAuthProfile === 'function') { globalThis.__tamatsuzuraOffline.putAuthProfile($1); }"
-    jsPutAuthProfile :: JSVal -> IO ()
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putAuthProfile === 'function') { return await globalThis.__tamatsuzuraOffline.putAuthProfile($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    jsPutAuthProfile :: JSVal -> IO JSVal
 
-foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deleteAuthProfile === 'function') { globalThis.__tamatsuzuraOffline.deleteAuthProfile(); }"
-    jsDeleteAuthProfile :: IO ()
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deleteAuthProfile === 'function') { return await globalThis.__tamatsuzuraOffline.deleteAuthProfile(); } return JSON.stringify({ ok: true }); })()"
+    jsDeleteAuthProfile :: IO JSVal
 
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadAuthProfile === 'function') { return await globalThis.__tamatsuzuraOffline.loadAuthProfile(); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
     jsLoadAuthProfile :: IO JSVal
 
-foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putCachedDocument === 'function') { globalThis.__tamatsuzuraOffline.putCachedDocument($1); }"
-    jsPutCachedDocument :: JSVal -> IO ()
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putCachedDocument === 'function') { return await globalThis.__tamatsuzuraOffline.putCachedDocument($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    jsPutCachedDocument :: JSVal -> IO JSVal
 
-foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deleteCachedDocument === 'function') { globalThis.__tamatsuzuraOffline.deleteCachedDocument($1); }"
-    jsDeleteCachedDocument :: JSVal -> IO ()
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deleteCachedDocument === 'function') { return await globalThis.__tamatsuzuraOffline.deleteCachedDocument($1); } return JSON.stringify({ ok: true }); })()"
+    jsDeleteCachedDocument :: JSVal -> IO JSVal
 
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listCachedDocuments === 'function') { return await globalThis.__tamatsuzuraOffline.listCachedDocuments(); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
     jsListCachedDocuments :: IO JSVal
 
-foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putPendingSave === 'function') { globalThis.__tamatsuzuraOffline.putPendingSave($1); }"
-    jsPutPendingSave :: JSVal -> IO ()
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putPendingSave === 'function') { return await globalThis.__tamatsuzuraOffline.putPendingSave($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    jsPutPendingSave :: JSVal -> IO JSVal
 
-foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deletePendingSave === 'function') { globalThis.__tamatsuzuraOffline.deletePendingSave($1); }"
-    jsDeletePendingSave :: JSVal -> IO ()
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deletePendingSave === 'function') { return await globalThis.__tamatsuzuraOffline.deletePendingSave($1); } return JSON.stringify({ ok: true }); })()"
+    jsDeletePendingSave :: JSVal -> IO JSVal
 
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listPendingSaves === 'function') { return await globalThis.__tamatsuzuraOffline.listPendingSaves(); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
     jsListPendingSaves :: IO JSVal
 
-foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putSyncConflict === 'function') { globalThis.__tamatsuzuraOffline.putSyncConflict($1); }"
-    jsPutSyncConflict :: JSVal -> IO ()
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putSyncConflict === 'function') { return await globalThis.__tamatsuzuraOffline.putSyncConflict($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    jsPutSyncConflict :: JSVal -> IO JSVal
 
-foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deleteSyncConflict === 'function') { globalThis.__tamatsuzuraOffline.deleteSyncConflict($1); }"
-    jsDeleteSyncConflict :: JSVal -> IO ()
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deleteSyncConflict === 'function') { return await globalThis.__tamatsuzuraOffline.deleteSyncConflict($1); } return JSON.stringify({ ok: true }); })()"
+    jsDeleteSyncConflict :: JSVal -> IO JSVal
 
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listSyncConflicts === 'function') { return await globalThis.__tamatsuzuraOffline.listSyncConflicts(); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
@@ -628,6 +706,10 @@ foreign import javascript safe
 foreign import javascript unsafe
     "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.isOnline === 'function') ? globalThis.__tamatsuzuraOffline.isOnline() : true"
     jsIsBrowserOnline :: IO Bool
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.setBeforeUnloadGuard === 'function') { globalThis.__tamatsuzuraOffline.setBeforeUnloadGuard($1); }"
+    jsSetBeforeUnloadGuard :: Bool -> IO ()
 
 foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeNetwork === 'function') { globalThis.__tamatsuzuraOffline.subscribeNetwork($1); }"
@@ -640,7 +722,7 @@ browserOfflineStore :: OfflineStore
 #ifdef WASM
 browserOfflineStore = OfflineStore
     { putCachedAuthProfile    = putAuthProfileBrowser
-    , deleteCachedAuthProfile = jsDeleteAuthProfile
+    , deleteCachedAuthProfile = deleteAuthProfileBrowser
     , loadCachedAuthProfile   = loadAuthProfileBrowser
     , putCachedDocument       = putCachedBrowser
     , deleteCachedDocument    = deleteCachedBrowser
@@ -652,12 +734,26 @@ browserOfflineStore = OfflineStore
     , deleteSyncConflict      = deleteConflictBrowser
     , listSyncConflicts       = listConflictBrowser
     , isBrowserOnline         = jsIsBrowserOnline
+    , setBeforeUnloadGuard    = jsSetBeforeUnloadGuard
     }
   where
+    decodeWriteVal :: Text -> JSVal -> IO (Either Text ())
+    decodeWriteVal label rawVal = do
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt of
+            Nothing     -> Left ("JSFFI " <> label <> " returned a non-string value")
+            Just rawTxt -> decodeStoreWriteJson label rawTxt
+
     putAuthProfileBrowser :: CachedAuthProfile -> IO ()
     putAuthProfileBrowser cap = do
         val <- toJSVal (encodeCachedAuthProfileJson cap)
-        jsPutAuthProfile val
+        _   <- jsPutAuthProfile val
+        pure ()
+
+    deleteAuthProfileBrowser :: IO ()
+    deleteAuthProfileBrowser = do
+        _ <- jsDeleteAuthProfile
+        pure ()
 
     loadAuthProfileBrowser :: IO (Either Text (Maybe CachedAuthProfile))
     loadAuthProfileBrowser = do
@@ -670,12 +766,14 @@ browserOfflineStore = OfflineStore
     putCachedBrowser :: CachedDocument -> IO ()
     putCachedBrowser cd = do
         val <- toJSVal (encodeCachedDocumentJson cd)
-        jsPutCachedDocument val
+        _   <- jsPutCachedDocument val
+        pure ()
 
     deleteCachedBrowser :: DocumentId -> IO ()
     deleteCachedBrowser docId = do
         val <- toJSVal (toText docId)
-        jsDeleteCachedDocument val
+        _   <- jsDeleteCachedDocument val
+        pure ()
 
     listCachedBrowser :: IO (Either Text [CachedDocument])
     listCachedBrowser = do
@@ -685,15 +783,17 @@ browserOfflineStore = OfflineStore
             Nothing     -> Left "JSFFI listCachedDocuments returned a non-string value"
             Just rawTxt -> decodeCachedDocumentListJson rawTxt
 
-    putPendingBrowser :: PendingSyncSave -> IO ()
+    putPendingBrowser :: PendingSyncSave -> IO (Either Text ())
     putPendingBrowser ps = do
-        val <- toJSVal (encodePendingSyncSaveJson ps)
-        jsPutPendingSave val
+        val    <- toJSVal (encodePendingSyncSaveJson ps)
+        rawVal <- jsPutPendingSave val
+        decodeWriteVal "pending_saves" rawVal
 
     deletePendingBrowser :: DocumentId -> IO ()
     deletePendingBrowser docId = do
         val <- toJSVal (toText docId)
-        jsDeletePendingSave val
+        _   <- jsDeletePendingSave val
+        pure ()
 
     listPendingBrowser :: IO (Either Text [PendingSyncSave])
     listPendingBrowser = do
@@ -703,15 +803,17 @@ browserOfflineStore = OfflineStore
             Nothing     -> Left "JSFFI listPendingSaves returned a non-string value"
             Just rawTxt -> decodePendingSyncSaveListJson rawTxt
 
-    putConflictBrowser :: SyncConflict -> IO ()
+    putConflictBrowser :: SyncConflict -> IO (Either Text ())
     putConflictBrowser sc = do
-        val <- toJSVal (encodeSyncConflictJson sc)
-        jsPutSyncConflict val
+        val    <- toJSVal (encodeSyncConflictJson sc)
+        rawVal <- jsPutSyncConflict val
+        decodeWriteVal "sync_conflicts" rawVal
 
     deleteConflictBrowser :: DocumentId -> IO ()
     deleteConflictBrowser docId = do
         val <- toJSVal (toText docId)
-        jsDeleteSyncConflict val
+        _   <- jsDeleteSyncConflict val
+        pure ()
 
     listConflictBrowser :: IO (Either Text [SyncConflict])
     listConflictBrowser = do

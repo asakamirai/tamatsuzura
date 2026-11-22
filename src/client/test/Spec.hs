@@ -141,6 +141,7 @@ import           TamaTsuzura.Client.App
     , initialClientState
     , isCurrentDocumentDirty
     , isDraftDirty
+    , shouldGuardUnload
     , mergeDraftAfterSave
     , parseDisplayNameInput
     , parseFolderInput
@@ -226,6 +227,7 @@ import           TamaTsuzura.Client.OfflineSync
     , decodeCachedAuthProfileJson
     , decodeCachedDocumentListJson
     , decodePendingSyncSaveListJson
+    , decodeStoreWriteJson
     , decodeSyncConflictListJson
     , encodeCachedAuthProfileJson
     , encodeCachedDocumentJson
@@ -234,8 +236,11 @@ import           TamaTsuzura.Client.OfflineSync
     , enqueuePendingSave
     , filterCachedDocuments
     , isLocalDocumentId
+    , isPermanentSyncError
+    , mergeLoadedPendingSaves
     , mkLocalDocumentId
     , nextPendingSyncSave
+    , nextPendingSyncSaveExcluding
     , noopOfflineStore
     )
 import           TamaTsuzura.Client.Markdown
@@ -3477,7 +3482,7 @@ spec = do
             let env :: ClientEnv
                 env = baseEnv
                     { offlineStore = noopOfflineStore
-                        { putPendingSave    = \ ps  -> modifyIORef' putPendingRef (\ xs -> xs <> [ps])
+                        { putPendingSave    = \ ps  -> modifyIORef' putPendingRef (\ xs -> xs <> [ps]) >> pure (Right ())
                         , deletePendingSave = \ did -> modifyIORef' delPendingRef (\ xs -> xs <> [did])
                         , putCachedDocument = \ cd  -> modifyIORef' putCachedRef (\ xs -> xs <> [cd])
                         }
@@ -3492,7 +3497,7 @@ spec = do
 
             -- 1. Save while offline enqueues without making HTTP requests
             (sQueued, actsOffline) <- runUpdateStep env SaveCurrentDocument offlineState
-            actsOffline `shouldBe` []
+            actsOffline `shouldBe` [OfflineWriteChecked (Right ())]
             readIORef reqRef >>= (`shouldBe` [])
             Map.member doc.id sQueued.pendingSaves `shouldBe` True
             fmap (.revision) sQueued.selectedDocument `shouldBe` Just doc.revision
@@ -3549,7 +3554,7 @@ spec = do
             let env :: ClientEnv
                 env = baseEnv
                     { offlineStore = noopOfflineStore
-                        { putSyncConflict    = \ sc  -> modifyIORef' putConflictRef (\ xs -> xs <> [sc])
+                        { putSyncConflict    = \ sc  -> modifyIORef' putConflictRef (\ xs -> xs <> [sc]) >> pure (Right ())
                         , deleteSyncConflict = \ did -> modifyIORef' delConflictRef (\ xs -> xs <> [did])
                         }
                     }
@@ -3951,6 +3956,202 @@ spec = do
             fmap (.id) sDirectSaved.selectedDocument `shouldBe` Just serverDoc.id
             reqsSave <- readIORef reqRefSave
             any (\ r -> r.method == MethodPost && r.url == "/api/documents") reqsSave `shouldBe` True
+
+        it "toggles beforeunload guard, reports IndexedDB write failures, and fixes startup cache race / pending overwrite / head-of-line blocking / offline recovery" $ do
+            -- 1. decodeStoreWriteJson & isPermanentSyncError pure checks
+            decodeStoreWriteJson "pending_saves" "{\"ok\":true}" `shouldBe` Right ()
+            decodeStoreWriteJson "pending_saves" "{\"ok\":false,\"error\":\"quota\"}" `shouldBe` Left "quota"
+            isPermanentSyncError (ClientApiError 413 (ApiError ErrPayloadTooLarge "too large" Nothing)) `shouldBe` True
+            isPermanentSyncError (ClientApiError 500 (ApiError ErrInternalServer "boom" Nothing)) `shouldBe` False
+            isPermanentSyncError (ClientApiError 409 (ApiError ErrConflict "conflict" Nothing)) `shouldBe` False
+
+            -- 2. beforeunload guard transitions on dirty edit -> offline save, and surfaces IndexedDB write failure
+            uid <- mkSampleUserId "user-alice"
+            doc1 <- mkSampleDocument "doc-p2-1" "文書1"
+            doc2 <- mkSampleDocument "doc-p2-2" "文書2"
+            guardEventsRef <- newIORef []
+            (envGuardBase, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
+            let envGuard :: ClientEnv
+                envGuard = envGuardBase
+                    { offlineStore = noopOfflineStore
+                        { setBeforeUnloadGuard = \ b -> modifyIORef' guardEventsRef (\ xs -> xs <> [b])
+                        , putPendingSave       = \ _ -> pure (Left "QuotaExceededError")
+                        }
+                    }
+            authBase <- mkAuthenticatedState
+            let cleanSt :: ClientState
+                cleanSt = authBase
+                    { networkStatus    = NetworkOffline
+                    , selectedDocument = Just doc1
+                    , draft            = draftFromDocument doc1
+                    }
+            shouldGuardUnload cleanSt `shouldBe` False
+            (sDirty, _) <- runActionQueue envGuard [UpdateDraftTitle "未保存タイトル"] cleanSt
+            shouldGuardUnload sDirty `shouldBe` True
+            (sSavedFail, _) <- runActionQueue envGuard [SaveCurrentDocument] sDirty
+            shouldGuardUnload sSavedFail `shouldBe` False
+            sSavedFail.lastError `shouldSatisfy` isJust
+            readIORef guardEventsRef `shouldReturn` [True, False]
+
+            -- 3. Startup cache race: DocumentsLoaded network error arrives BEFORE OfflineStoreLoaded
+            let cachedDoc1 :: CachedDocument
+                cachedDoc1 = CachedDocument uid doc1 sampleUtcTime
+            (sDocsFailed, _) <- runUpdateStep envGuardBase
+                (DocumentsLoaded authBase.authSessionSeq authBase.listRequestSeq (Left (ClientNetworkError "offline")))
+                authBase
+            sDocsFailed.isServingOfflineCache `shouldBe` True
+            (sAfterCache, _) <- runUpdateStep envGuardBase
+                (OfflineStoreLoaded authBase.authSessionSeq (Right [cachedDoc1]) (Right []) (Right []))
+                sDocsFailed
+            map (.id) sAfterCache.documentSummaries `shouldBe` [doc1.id]
+            sAfterCache.lastError `shouldBe` Nothing
+
+            -- 4. mergeLoadedPendingSaves preserves baseRevision and isLocalCreate from IndexedDB
+            localId <- expectRight (mkLocalDocumentId sampleUtcTime 42)
+            let rev1 = initialRevisionNumber
+                rev2 = nextRevisionNumber rev1
+                dbPending :: PendingSyncSave
+                dbPending = PendingSyncSave localId uid doc1.title (DocumentBody "old") FormatMarkdown Nothing emptyTagSet rev1 True sampleUtcTime
+                memPending :: PendingSyncSave
+                memPending = PendingSyncSave localId uid doc1.title (DocumentBody "new") FormatMarkdown Nothing emptyTagSet rev2 False sampleLaterUtcTime
+                mergedPending :: Map.Map DocumentId PendingSyncSave
+                mergedPending = mergeLoadedPendingSaves (Map.singleton localId memPending) (Map.singleton localId dbPending)
+            fmap (.body) (Map.lookup localId mergedPending) `shouldBe` Just (DocumentBody "new")
+            fmap (.baseRevision) (Map.lookup localId mergedPending) `shouldBe` Just rev1
+            fmap (.isLocalCreate) (Map.lookup localId mergedPending) `shouldBe` Just True
+
+            -- 5. Head-of-line blocking: 500 on doc1 skips to doc2; 413 on doc1 stashes to syncConflicts and continues to doc2
+            let p1 :: PendingSyncSave
+                p1 = PendingSyncSave doc1.id uid doc1.title (DocumentBody "edit1") FormatMarkdown Nothing emptyTagSet rev1 False sampleUtcTime
+                p2 :: PendingSyncSave
+                p2 = PendingSyncSave doc2.id uid doc2.title (DocumentBody "edit2") FormatMarkdown Nothing emptyTagSet rev1 False sampleLaterUtcTime
+                doc2Rev2 :: Document
+                doc2Rev2 = withDocRevision rev2 (withDocBody (DocumentBody "edit2") doc2)
+            failModeRef <- newIORef (500 :: Int)
+            (envHol, _, _) <- mkMockClientEnv $ \ req -> do
+                mode <- readIORef failModeRef
+                case (req.method, req.url) of
+                    (MethodGet, "/api/health") ->
+                        pure (Right (HttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
+                    (MethodPut, "/api/documents/doc-p2-1")
+                        | mode == 500 -> pure (Right (HttpResponse 500 "{\"error\":\"internal_error\",\"message\":\"temp\"}"))
+                        | otherwise   -> pure (Right (HttpResponse 413 "{\"error\":\"payload_too_large\",\"message\":\"too big\"}"))
+                    (MethodPut, "/api/documents/doc-p2-2") ->
+                        pure (Right (HttpResponse 200 (encodeStrict doc2Rev2)))
+                    (MethodGet, url)
+                        | "/api/documents" `Txt.isPrefixOf` url ->
+                            pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary doc2Rev2] 1))))
+                        | url == "/api/tags" ->
+                            pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                        | url == "/api/folders" ->
+                            pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                        | otherwise -> pure (Left "unexpected")
+                    _ -> pure (Left "unexpected")
+
+            -- 5a. 500 temporary error on doc1 still allows doc2 to sync!
+            let queuedTwoMap :: Map.Map DocumentId PendingSyncSave
+                queuedTwoMap = Map.fromList [(doc1.id, p1), (doc2.id, p2)]
+            fmap (.docId) (nextPendingSyncSaveExcluding (Set.singleton doc1.id) queuedTwoMap) `shouldBe` Just doc2.id
+            let queuedTwo :: ClientState
+                queuedTwo = authBase
+                    { networkStatus = NetworkOnline
+                    , pendingSaves  = queuedTwoMap
+                    }
+            (sAfter500, _) <- runActionQueue envHol [TriggerSyncQueue] queuedTwo
+            Map.member doc2.id sAfter500.pendingSaves `shouldBe` False
+            Map.member doc1.id sAfter500.pendingSaves `shouldBe` True
+            Set.member doc1.id sAfter500.syncSkippedDocIds `shouldBe` True
+
+            -- 5b. 413 permanent error stashes doc1 to syncConflicts instead of blocking queue
+            writeIORef failModeRef 413
+            (sAfter413, _) <- runActionQueue envHol [TriggerSyncQueue] sAfter500
+            Map.null sAfter413.pendingSaves `shouldBe` True
+            Map.member doc1.id sAfter413.syncConflicts `shouldBe` True
+
+            -- 6. Recovery from stuck NetworkOffline via manual TriggerSyncQueue (HealthChecked -> NetworkOnline -> sync)
+            let stuckOffline :: ClientState
+                stuckOffline = authBase
+                    { networkStatus = NetworkOffline
+                    , pendingSaves  = Map.singleton doc2.id p2
+                    }
+            (sRecovered, _) <- runActionQueue envHol [TriggerSyncQueue] stuckOffline
+            sRecovered.networkStatus `shouldBe` NetworkOnline
+            Map.null sRecovered.pendingSaves `shouldBe` True
+
+            -- 7. Boundary checks for isPermanentSyncError and safe IndexedDB delete ordering on putSyncConflict failure
+            isPermanentSyncError (ClientApiError 400 (ApiError ErrValidation "bad" Nothing)) `shouldBe` True
+            isPermanentSyncError (ClientApiError 403 (ApiError ErrForbidden "denied" Nothing)) `shouldBe` True
+            isPermanentSyncError (ClientHttpError 408 "timeout") `shouldBe` False
+            isPermanentSyncError (ClientHttpError 429 "rate limited") `shouldBe` False
+
+            delPendingOnFailRef <- newIORef []
+            (envFailConflictBase, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
+            let envFailConflict :: ClientEnv
+                envFailConflict = envFailConflictBase
+                    { offlineStore = noopOfflineStore
+                        { putSyncConflict   = \ _ -> pure (Left "QuotaExceededError")
+                        , deletePendingSave = \ did -> modifyIORef' delPendingOnFailRef (did :)
+                        }
+                    }
+                syncingForConflict :: ClientState
+                syncingForConflict = authBase
+                    { syncingDocId = Just doc1.id
+                    , syncingItem  = Just p1
+                    , pendingSaves = Map.singleton doc1.id p1
+                    , statusNotice = Just jaMessages.noticeSavedOffline
+                    }
+            (sConflictFail, _) <- runActionQueue envFailConflict
+                [SyncItemCompleted authBase.authSessionSeq doc1.id (Left (ClientApiError 409 (ApiError ErrConflict "conflict" Nothing)))]
+                syncingForConflict
+            readIORef delPendingOnFailRef `shouldReturn` []
+            sConflictFail.lastError `shouldSatisfy` isJust
+            sConflictFail.statusNotice `shouldBe` Nothing
+
+            -- 8. SyncItemCompleted preserves newer pendingSaves (mSupersededPending) for both same-ID and local-to-server ID reconciliation
+            let p1Newer :: PendingSyncSave
+                p1Newer = PendingSyncSave doc1.id uid doc1.title (DocumentBody "同期中に追加保存された本文") FormatMarkdown Nothing emptyTagSet rev1 False sampleLaterUtcTime
+                doc1Rev2 :: Document
+                doc1Rev2 = withDocRevision rev2 (withDocBody (DocumentBody "edit1") doc1)
+                syncingSuperseded :: ClientState
+                syncingSuperseded = authBase
+                    { syncingDocId = Just doc1.id
+                    , syncingItem  = Just p1
+                    , pendingSaves = Map.singleton doc1.id p1Newer
+                    }
+            putPendingSupersededRef <- newIORef []
+            delPendingSupersededRef <- newIORef []
+            let envSuperseded :: ClientEnv
+                envSuperseded = envFailConflictBase
+                    { offlineStore = noopOfflineStore
+                        { putPendingSave    = \ ps  -> modifyIORef' putPendingSupersededRef (ps :) >> pure (Right ())
+                        , deletePendingSave = \ did -> modifyIORef' delPendingSupersededRef (did :)
+                        }
+                    }
+            (sSupSameId, _) <- runUpdateStep envSuperseded
+                (SyncItemCompleted authBase.authSessionSeq doc1.id (Right doc1Rev2))
+                syncingSuperseded
+            fmap (.body) (Map.lookup doc1.id sSupSameId.pendingSaves) `shouldBe` Just (DocumentBody "同期中に追加保存された本文")
+            fmap (.baseRevision) (Map.lookup doc1.id sSupSameId.pendingSaves) `shouldBe` Just rev2
+            readIORef delPendingSupersededRef `shouldReturn` []
+
+            let pLocalSent :: PendingSyncSave
+                pLocalSent = PendingSyncSave localId uid doc1.title (DocumentBody "初稿") FormatMarkdown Nothing emptyTagSet rev1 True sampleUtcTime
+                pLocalNewer :: PendingSyncSave
+                pLocalNewer = PendingSyncSave localId uid doc1.title (DocumentBody "作成同期中の追記") FormatMarkdown Nothing emptyTagSet rev1 True sampleLaterUtcTime
+                syncingLocalSup :: ClientState
+                syncingLocalSup = authBase
+                    { syncingDocId = Just localId
+                    , syncingItem  = Just pLocalSent
+                    , pendingSaves = Map.singleton localId pLocalNewer
+                    }
+            (sSupLocalId, _) <- runUpdateStep envSuperseded
+                (SyncItemCompleted authBase.authSessionSeq localId (Right doc1Rev2))
+                syncingLocalSup
+            Map.member localId sSupLocalId.pendingSaves `shouldBe` False
+            fmap (.body) (Map.lookup doc1Rev2.id sSupLocalId.pendingSaves) `shouldBe` Just (DocumentBody "作成同期中の追記")
+            fmap (.isLocalCreate) (Map.lookup doc1Rev2.id sSupLocalId.pendingSaves) `shouldBe` Just False
+            fmap (.baseRevision) (Map.lookup doc1Rev2.id sSupLocalId.pendingSaves) `shouldBe` Just rev2
+            readIORef delPendingSupersededRef `shouldReturn` [localId]
 
         it "prevents self-409 on dirty SyncItemCompleted, blocks concurrent save during sync, and recovers NetworkOnline on HealthChecked" $ do
             doc <- mkSampleDocument "doc-sync-edge" "エッジケース"

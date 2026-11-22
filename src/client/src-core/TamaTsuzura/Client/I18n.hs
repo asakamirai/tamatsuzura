@@ -91,6 +91,10 @@ data UiMessages = UiMessages
       -- ^ 409 競合退避時の標準理由文言
     , errSyncNotFoundReason      :: !Text
       -- ^ 404 同期失敗による退避時の標準理由文言
+    , errSyncPermanentPrefix     :: !Text
+      -- ^ 4xx 恒久エラーによる安全退避時の理由接頭辞
+    , errOfflinePersistPrefix    :: !Text
+      -- ^ IndexedDB 書き込み失敗時のエラー接頭辞
     , actionReload               :: !Text
       -- ^ 再読込ボタンラベル
     , actionNewDocument          :: !Text
@@ -579,6 +583,8 @@ jaMessages = UiMessages
     , actionDismissConflict      = "退避を破棄"
     , errSyncConflictReason      = "サーバ側でリビジョンが更新されているため上書きせず退避しました。"
     , errSyncNotFoundReason      = "対象文書がサーバ上に見つからないためローカル変更を退避しました。"
+    , errSyncPermanentPrefix     = "サーバで変更が拒否されたため安全に退避しました: "
+    , errOfflinePersistPrefix    = "オフラインデータの保存に失敗しました"
     , actionReload               = "再読込"
     , actionNewDocument          = "新規作成"
     , actionCreating             = "作成中..."

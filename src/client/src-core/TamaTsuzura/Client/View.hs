@@ -416,7 +416,7 @@ viewSyncStatusIndicator msgs state = case state.authState of
                 ( [ HP.type_ "button"
                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
                   , HE.onClick TriggerSyncQueue
-                  ] <> disabledAttr (state.networkStatus == NetworkOffline || isJust state.savingDocument)
+                  ] <> disabledAttr (isJust state.savingDocument || isJust state.syncingDocId)
                 )
                 [ text (ms msgs.actionSyncNow) ]
             ]

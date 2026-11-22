@@ -80,21 +80,35 @@ class TamaTsuzuraDraftStorageBridge {
     this.listeners = new Set();
     this.pendingTimers = new Map();
     this.pendingRecords = new Map();
+    this.shouldGuardUnload = false;
 
     this.handleLifecycleFlush = this.handleLifecycleFlush.bind(this);
+    this.handleBeforeUnload = this.handleBeforeUnload.bind(this);
     this.handleVisibilityChange = this.handleVisibilityChange.bind(this);
 
     if (typeof window !== "undefined") {
       window.addEventListener("pagehide", this.handleLifecycleFlush);
-      window.addEventListener("beforeunload", this.handleLifecycleFlush);
+      window.addEventListener("beforeunload", this.handleBeforeUnload);
     }
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.handleVisibilityChange);
     }
   }
 
+  setBeforeUnloadGuard(enabled) {
+    this.shouldGuardUnload = Boolean(enabled);
+  }
+
   handleLifecycleFlush() {
     this.flushPending();
+  }
+
+  handleBeforeUnload(event) {
+    this.flushPending();
+    if (this.shouldGuardUnload && event) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
   }
 
   handleVisibilityChange() {
@@ -494,51 +508,60 @@ class TamaTsuzuraOfflineStoreBridge {
     };
   }
 
-  putStoreRecord(storeName, jsonStr) {
+  setBeforeUnloadGuard(enabled) {
+    if (globalThis.__tamatsuzuraStorage && typeof globalThis.__tamatsuzuraStorage.setBeforeUnloadGuard === "function") {
+      globalThis.__tamatsuzuraStorage.setBeforeUnloadGuard(enabled);
+    }
+  }
+
+  async putStoreRecord(storeName, jsonStr) {
     let record;
     try {
       record = JSON.parse(jsonStr);
     } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
       console.error(`[tamatsuzura] Invalid JSON for ${storeName}:`, err);
-      return Promise.resolve();
+      return JSON.stringify({ ok: false, error: msg });
     }
     if (!record || typeof record.docId !== "string" || record.docId.length === 0) {
-      return Promise.resolve();
+      return JSON.stringify({ ok: false, error: `Missing docId for ${storeName}` });
     }
-    return openTamatsuzuraDb()
-      .then(
-        (db) =>
-          new Promise((resolve, reject) => {
-            const tx = db.transaction(storeName, "readwrite");
-            tx.objectStore(storeName).put(record);
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error || new Error(`IndexedDB write failed (${storeName})`));
-            tx.onabort = () => reject(tx.error || new Error(`IndexedDB write aborted (${storeName})`));
-          })
-      )
-      .catch((err) => {
-        console.error(`[tamatsuzura] Failed to persist ${storeName}:`, err);
+    try {
+      const db = await openTamatsuzuraDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(storeName, "readwrite");
+        tx.objectStore(storeName).put(record);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error(`IndexedDB write failed (${storeName})`));
+        tx.onabort = () => reject(tx.error || new Error(`IndexedDB write aborted (${storeName})`));
       });
+      return JSON.stringify({ ok: true });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error(`[tamatsuzura] Failed to persist ${storeName}:`, err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
   }
 
-  deleteStoreRecord(storeName, docId) {
+  async deleteStoreRecord(storeName, docId) {
     if (typeof docId !== "string" || docId.length === 0) {
-      return Promise.resolve();
+      return JSON.stringify({ ok: true });
     }
-    return openTamatsuzuraDb()
-      .then(
-        (db) =>
-          new Promise((resolve, reject) => {
-            const tx = db.transaction(storeName, "readwrite");
-            tx.objectStore(storeName).delete(docId);
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error || new Error(`IndexedDB delete failed (${storeName})`));
-            tx.onabort = () => reject(tx.error || new Error(`IndexedDB delete aborted (${storeName})`));
-          })
-      )
-      .catch((err) => {
-        console.error(`[tamatsuzura] Failed to delete ${storeName}:`, err);
+    try {
+      const db = await openTamatsuzuraDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(storeName, "readwrite");
+        tx.objectStore(storeName).delete(docId);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error(`IndexedDB delete failed (${storeName})`));
+        tx.onabort = () => reject(tx.error || new Error(`IndexedDB delete aborted (${storeName})`));
       });
+      return JSON.stringify({ ok: true });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error(`[tamatsuzura] Failed to delete ${storeName}:`, err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
   }
 
   async listStoreRecords(storeName) {
@@ -593,49 +616,52 @@ class TamaTsuzuraOfflineStoreBridge {
     return this.listStoreRecords(SYNC_CONFLICTS_STORE);
   }
 
-  putAuthProfile(jsonStr) {
+  async putAuthProfile(jsonStr) {
     let record;
     try {
       record = JSON.parse(jsonStr);
     } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
       console.error("[tamatsuzura] Invalid JSON for auth_profile:", err);
-      return Promise.resolve();
+      return JSON.stringify({ ok: false, error: msg });
     }
     if (!record || typeof record !== "object" || Array.isArray(record)) {
-      return Promise.resolve();
+      return JSON.stringify({ ok: false, error: "Invalid auth_profile payload" });
     }
     const stored = { ...record, key: AUTH_PROFILE_KEY };
-    return openTamatsuzuraDb()
-      .then(
-        (db) =>
-          new Promise((resolve, reject) => {
-            const tx = db.transaction(AUTH_PROFILE_STORE, "readwrite");
-            tx.objectStore(AUTH_PROFILE_STORE).put(stored);
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error || new Error("IndexedDB write failed (auth_profile)"));
-            tx.onabort = () => reject(tx.error || new Error("IndexedDB write aborted (auth_profile)"));
-          })
-      )
-      .catch((err) => {
-        console.error("[tamatsuzura] Failed to persist auth_profile:", err);
+    try {
+      const db = await openTamatsuzuraDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(AUTH_PROFILE_STORE, "readwrite");
+        tx.objectStore(AUTH_PROFILE_STORE).put(stored);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error("IndexedDB write failed (auth_profile)"));
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB write aborted (auth_profile)"));
       });
+      return JSON.stringify({ ok: true });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error("[tamatsuzura] Failed to persist auth_profile:", err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
   }
 
-  deleteAuthProfile() {
-    return openTamatsuzuraDb()
-      .then(
-        (db) =>
-          new Promise((resolve, reject) => {
-            const tx = db.transaction(AUTH_PROFILE_STORE, "readwrite");
-            tx.objectStore(AUTH_PROFILE_STORE).delete(AUTH_PROFILE_KEY);
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error || new Error("IndexedDB delete failed (auth_profile)"));
-            tx.onabort = () => reject(tx.error || new Error("IndexedDB delete aborted (auth_profile)"));
-          })
-      )
-      .catch((err) => {
-        console.error("[tamatsuzura] Failed to delete auth_profile:", err);
+  async deleteAuthProfile() {
+    try {
+      const db = await openTamatsuzuraDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(AUTH_PROFILE_STORE, "readwrite");
+        tx.objectStore(AUTH_PROFILE_STORE).delete(AUTH_PROFILE_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error("IndexedDB delete failed (auth_profile)"));
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB delete aborted (auth_profile)"));
       });
+      return JSON.stringify({ ok: true });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error("[tamatsuzura] Failed to delete auth_profile:", err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
   }
 
   async loadAuthProfile() {
