@@ -270,6 +270,7 @@ import           TamaTsuzura.Common.Api
     , CreateDocumentRequest(..)
     , DocumentListQuery(..)
     , DocumentListResponse(..)
+    , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
     , TagListResponse(..)
@@ -414,13 +415,14 @@ spec = do
                     , folder            = Just folderVal
                     , includeSubfolders = True
                     , search            = searchVal
+                    , sort              = SortTitleAsc
                     , limit             = limitVal
                     , offset            = offsetVal
                     }
                 qs :: Text
                 qs = buildDocumentListQueryString query
             qs `shouldBe`
-                "?status=trashed&tag=%E4%BB%95%E4%BA%8B&folder=work%2Fnotes&include_subfolders=true&q=%E6%A4%9C%E7%B4%A2%20%26%20%E3%83%86%E3%82%B9%E3%83%88&limit=20&offset=40"
+                "?status=trashed&tag=%E4%BB%95%E4%BA%8B&folder=work%2Fnotes&include_subfolders=true&q=%E6%A4%9C%E7%B4%A2%20%26%20%E3%83%86%E3%82%B9%E3%83%88&sort=title_asc&limit=20&offset=40"
 
         it "does not emit include_subfolders when folder is Nothing" $ do
             let query :: DocumentListQuery
@@ -430,6 +432,7 @@ spec = do
                     , folder            = Nothing
                     , includeSubfolders = True
                     , search            = defaultDocumentListQuery.search
+                    , sort              = defaultDocumentListQuery.sort
                     , limit             = defaultDocumentListQuery.limit
                     , offset            = defaultDocumentListQuery.offset
                     }
@@ -802,6 +805,7 @@ spec = do
                     , selectedTag       = Just tagA
                     , selectedFolder    = Just folderA
                     , includeSubfolders = True
+                    , sortOrder         = SortUpdatedDesc
                     }
             hasActiveFilters flt `shouldBe` True
             q <- expectRight (buildListQueryFromFilter flt)
@@ -4856,6 +4860,72 @@ spec = do
             htmlMerge `shouldSatisfy` Txt.isInfixOf jaMessages.mergeMetadataHeading
             htmlMerge `shouldSatisfy` Txt.isInfixOf "tt-merge-custom-input"
 
+        it "paginates documents via LoadMoreDocuments with deduplication and switches sort order online and offline" $ do
+            docA <- mkSampleDocument "doc-pg-a" "Beta"
+            docB <- mkSampleDocument "doc-pg-b" "Alpha"
+            docC <- mkSampleDocument "doc-pg-c" "Gamma"
+            let sA = toDocumentSummary docA
+                sB = toDocumentSummary docB
+                sC = toDocumentSummary docC
+            reqUrlsRef <- newIORef []
+            (envPg, _, _) <- mkMockClientEnv $ \ req -> do
+                modifyIORef' reqUrlsRef (\ xs -> xs <> [req.url])
+                case req.url of
+                    "/api/documents?offset=2" ->
+                        -- Include duplicate sB to verify deduplication on append
+                        pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [sB, sC] 3))))
+                    "/api/documents?sort=title_asc" ->
+                        pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [sB, sA, sC] 3))))
+                    _ -> pure (Left ("unexpected: " <> req.url))
+            authBase <- mkAuthenticatedState
+            let page1State :: ClientState
+                page1State = authBase
+                    { documentSummaries = [sA, sB]
+                    , totalDocuments    = 3
+                    }
+            -- View renders Load More button when loaded < total
+            let htmlPage1 :: Text
+                htmlPage1 = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () page1State (viewClient jaMessages page1State)))
+            htmlPage1 `shouldSatisfy` Txt.isInfixOf jaMessages.actionLoadMoreDocuments
+
+            -- LoadMoreDocuments requests offset=2 and appends deduplicated docC
+            (sPage2, _) <- runActionQueue envPg [LoadMoreDocuments] page1State
+            map (.id) sPage2.documentSummaries `shouldBe` [docA.id, docB.id, docC.id]
+            sPage2.totalDocuments `shouldBe` 3
+            sPage2.isLoadingMoreDocuments `shouldBe` False
+
+            -- SelectSortOrder triggers sorted API fetch
+            (sSorted, _) <- runActionQueue envPg [SelectSortOrder SortTitleAsc] sPage2
+            sSorted.filterState.sortOrder `shouldBe` SortTitleAsc
+            map (.id) sSorted.documentSummaries `shouldBe` [docB.id, docA.id, docC.id]
+            urls <- readIORef reqUrlsRef
+            urls `shouldBe` ["/api/documents?offset=2", "/api/documents?sort=title_asc"]
+
+            -- Offline SelectSortOrder re-sorts cachedDocuments locally without HTTP
+            uid <- mkSampleUserId "user-alice"
+            let offlineSt :: ClientState
+                offlineSt = authBase
+                    { networkStatus   = NetworkOffline
+                    , cachedDocuments = Map.fromList
+                        [ (docA.id, CachedDocument uid docA sampleUtcTime)
+                        , (docB.id, CachedDocument uid docB sampleUtcTime)
+                        , (docC.id, CachedDocument uid docC sampleUtcTime)
+                        ]
+                    }
+            (sOffSorted, _) <- runActionQueue envPg [SelectSortOrder SortTitleDesc] offlineSt
+            map (.id) sOffSorted.documentSummaries `shouldBe` [docC.id, docA.id, docB.id]
+
+            -- ClearFilters preserves selected sortOrder, and offline applyLocalCachedList invalidates stale in-flight MoreDocumentsLoaded
+            let staleSeq :: Int
+                staleSeq = sOffSorted.listRequestSeq - 1
+            (sIgnoredStale, _) <- runUpdateStep envPg
+                (MoreDocumentsLoaded sOffSorted.authSessionSeq staleSeq (Right (DocumentListResponse [sA] 1)))
+                sOffSorted
+            map (.id) sIgnoredStale.documentSummaries `shouldBe` [docC.id, docA.id, docB.id]
+            (sCleared, _) <- runActionQueue envPg [ClearFilters] (sOffSorted { filterState = sOffSorted.filterState { searchInput = "x" } })
+            sCleared.filterState.sortOrder `shouldBe` SortTitleDesc
+            sCleared.filterState.searchInput `shouldBe` ""
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -5013,6 +5083,7 @@ withFilterStatus nextStatus flt = FilterState
     , selectedTag       = flt.selectedTag
     , selectedFolder    = flt.selectedFolder
     , includeSubfolders = flt.includeSubfolders
+    , sortOrder         = flt.sortOrder
     }
 
 mkTestSearchPanel :: Text -> Int -> Int -> Maybe Text -> SearchPanelState

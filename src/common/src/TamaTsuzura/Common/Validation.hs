@@ -157,6 +157,8 @@ data ValidationError
       -- ^ フォルダパスに禁止文字 (制御文字・バックスラッシュ) や不正セグメント (空・"."・".."・前後空白) が含まれている
     | InvalidDocumentStatusFilter !Text
       -- ^ 未知のステータスフィルタ識別子が指定された
+    | InvalidDocumentSortOrder !Text
+      -- ^ 未知のソート順識別子が指定された
     | SearchQueryTooLong !Int !Int
       -- ^ 検索クエリが上限文字数を超えている (実際値, 上限)
     | SearchQueryContainsControlChar
@@ -238,6 +240,8 @@ instance ToText ValidationError where
         "Invalid folder path: " <> raw
     toText (InvalidDocumentStatusFilter raw) =
         "Invalid status filter: " <> raw <> " (expected \"active\", \"trashed\", or \"all\")"
+    toText (InvalidDocumentSortOrder raw) =
+        "Invalid sort order: " <> raw <> " (expected \"updated_desc\", \"updated_asc\", \"created_desc\", \"created_asc\", \"title_asc\", or \"title_desc\")"
     toText (SearchQueryTooLong actual limit) =
         "Search query length " <> showInt actual <> " exceeds maximum " <> showInt limit
     toText SearchQueryContainsControlChar =
@@ -309,6 +313,7 @@ validationErrorField FolderPathTooLong{}            = "folder"
 validationErrorField FolderPathTooDeep{}            = "folder"
 validationErrorField InvalidFolderPathSegment{}     = "folder"
 validationErrorField InvalidDocumentStatusFilter{}  = "status"
+validationErrorField InvalidDocumentSortOrder{}     = "sort"
 validationErrorField SearchQueryTooLong{}           = "q"
 validationErrorField SearchQueryContainsControlChar = "q"
 validationErrorField ListLimitOutOfRange{}          = "limit"

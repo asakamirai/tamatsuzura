@@ -40,6 +40,8 @@ module TamaTsuzura.Client.OfflineSync
     , buildConflictRecoveryRequest
     , computeSyncStatus
     , filterCachedDocuments
+    , filterCachedDocumentsSorted
+    , sortDocumentSummaries
     , isConflictError
     , isMergeableConflict
     , isNetworkError
@@ -55,11 +57,11 @@ import           Data.Aeson                    (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson                    as Aeson
 import qualified Data.ByteString.Lazy          as LazyBS
 import           Data.Either                   (fromRight)
-import           Data.List                     (sortBy)
+import           Data.List                     (sortOn)
 import           Data.Map.Strict               (Map)
 import qualified Data.Map.Strict               as Map
 import           Data.Maybe                    (fromMaybe)
-import           Data.Ord                      (Down(..), comparing)
+import           Data.Ord                      (Down(..))
 import           Data.Set                      (Set)
 import qualified Data.Set                      as Set
 import           Data.Text                     (Text)
@@ -73,6 +75,7 @@ import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
     , CreateDocumentRequest(..)
+    , DocumentSortOrder(..)
     , DocumentStatusFilter
     , UpdateDocumentRequest(..)
     , matchesDocumentStatus
@@ -583,6 +586,16 @@ computeSyncStatus mSyncing queue conflicts
     | not (Map.null queue)     = SyncPending (Map.size queue)
     | otherwise                = SyncIdle
 
+-- | 'DocumentSortOrder' に従って文書サマリ一覧を決定的に並べ替える。
+sortDocumentSummaries :: DocumentSortOrder -> [DocumentSummary] -> [DocumentSummary]
+sortDocumentSummaries sortOrder = case sortOrder of
+    SortUpdatedDesc -> sortOn (\ s -> (Down s.updatedAt, s.id))
+    SortUpdatedAsc  -> sortOn (\ s -> (s.updatedAt, s.id))
+    SortCreatedDesc -> sortOn (\ s -> (Down s.createdAt, s.id))
+    SortCreatedAsc  -> sortOn (\ s -> (s.createdAt, s.id))
+    SortTitleAsc    -> sortOn (\ s -> (Txt.toCaseFold (toText s.title), Down s.updatedAt, s.id))
+    SortTitleDesc   -> sortOn (\ s -> (Down (Txt.toCaseFold (toText s.title)), Down s.updatedAt, s.id))
+
 -- | オフライン時にローカルキャッシュ済み文書から指定フィルタ条件に一致するサマリ一覧を構築する。
 -- 現在ユーザー所有の文書のみを対象とし、更新日時降順（同日時は文書 ID 昇順）で返す。
 filterCachedDocuments ::
@@ -594,7 +607,21 @@ filterCachedDocuments ::
     -> Bool
     -> [CachedDocument]
     -> [DocumentSummary]
-filterCachedDocuments uid statusFilter rawSearch mTag mFolder includeSubfolders cachedDocs =
+filterCachedDocuments uid statusFilter rawSearch mTag mFolder includeSubfolders =
+    filterCachedDocumentsSorted uid statusFilter rawSearch mTag mFolder includeSubfolders SortUpdatedDesc
+
+-- | オフライン時にローカルキャッシュ済み文書から指定フィルタ条件とソート順に一致するサマリ一覧を構築する。
+filterCachedDocumentsSorted ::
+       UserId
+    -> DocumentStatusFilter
+    -> Text
+    -> Maybe Tag
+    -> Maybe FolderPath
+    -> Bool
+    -> DocumentSortOrder
+    -> [CachedDocument]
+    -> [DocumentSummary]
+filterCachedDocumentsSorted uid statusFilter rawSearch mTag mFolder includeSubfolders sortOrder cachedDocs =
     let matched :: [DocumentSummary]
         matched =
             [ toDocumentSummary cd.document
@@ -605,7 +632,7 @@ filterCachedDocuments uid statusFilter rawSearch mTag mFolder includeSubfolders 
             , matchesFolder cd.document
             , matchesSearch cd.document
             ]
-    in  sortBy (comparing (\ s -> (Down s.updatedAt, s.id))) matched
+    in  sortDocumentSummaries sortOrder matched
   where
     normalizedSearch :: Text
     normalizedSearch = Txt.toCaseFold (Txt.strip rawSearch)

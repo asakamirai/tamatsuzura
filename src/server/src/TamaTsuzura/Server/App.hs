@@ -516,8 +516,9 @@ handleListDocuments ::
     -> Maybe Text
     -> Maybe Text
     -> Maybe Text
+    -> Maybe Text
     -> Handler DocumentListResponse
-handleListDocuments storageCfg sessionCtx mStatus mTag mFolder mIncludeSub mSearch mLimit mOffset = do
+handleListDocuments storageCfg sessionCtx mStatus mTag mFolder mIncludeSub mSearch mSort mLimit mOffset = do
     let ownerId :: UserId
         ownerId = sessionCtx.authenticated.user.id
 
@@ -528,6 +529,7 @@ handleListDocuments storageCfg sessionCtx mStatus mTag mFolder mIncludeSub mSear
             , rawFolder            = mFolder
             , rawIncludeSubfolders = mIncludeSub
             , rawSearch            = mSearch
+            , rawSort              = mSort
             , rawLimit             = mLimit
             , rawOffset            = mOffset
             }

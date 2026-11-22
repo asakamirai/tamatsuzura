@@ -123,6 +123,24 @@ data UiMessages = UiMessages
       -- ^ リビジョン履歴再読込ボタンラベル
     , actionLoadMoreHistory      :: !Text
       -- ^ リビジョン履歴の追加読み込みボタンラベル
+    , actionLoadMoreDocuments    :: !Text
+      -- ^ 文書一覧の次ページ追加読み込みボタンラベル
+    , actionLoadingMoreDocuments :: !Text
+      -- ^ 文書一覧の次ページ読み込み中ラベル
+    , filterSortLabel            :: !Text
+      -- ^ ソート順セレクトの aria-label
+    , sortUpdatedDesc            :: !Text
+      -- ^ 更新日時降順ラベル
+    , sortUpdatedAsc             :: !Text
+      -- ^ 更新日時昇順ラベル
+    , sortCreatedDesc            :: !Text
+      -- ^ 作成日時降順ラベル
+    , sortCreatedAsc             :: !Text
+      -- ^ 作成日時昇順ラベル
+    , sortTitleAsc               :: !Text
+      -- ^ タイトル昇順ラベル
+    , sortTitleDesc              :: !Text
+      -- ^ タイトル降順ラベル
     , actionCloseHistory         :: !Text
       -- ^ リビジョン履歴パネルを閉じるボタンラベル
     , actionRestoreRevision      :: !Text
@@ -615,6 +633,15 @@ jaMessages = UiMessages
     , actionHistoryToggle        = "履歴"
     , actionRefreshHistory       = "再読込"
     , actionLoadMoreHistory      = "さらに読み込む"
+    , actionLoadMoreDocuments    = "さらに読み込む"
+    , actionLoadingMoreDocuments = "読み込み中..."
+    , filterSortLabel            = "並び順"
+    , sortUpdatedDesc            = "更新が新しい順"
+    , sortUpdatedAsc             = "更新が古い順"
+    , sortCreatedDesc            = "作成が新しい順"
+    , sortCreatedAsc             = "作成が古い順"
+    , sortTitleAsc               = "タイトル昇順"
+    , sortTitleDesc              = "タイトル降順"
     , actionCloseHistory         = "閉じる"
     , actionRestoreRevision      = "この版へ復元"
     , actionRestoringRevision    = "復元中..."

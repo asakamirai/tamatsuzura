@@ -36,6 +36,7 @@ import           TamaTsuzura.Common.Api
     , ApiErrorCode(..)
     , DocumentListQuery(..)
     , DocumentListResponse(..)
+    , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
     , HealthStatus(..)
@@ -270,6 +271,7 @@ queryParserSpec = describe "Query and path parameter validation" $ do
             , rawFolder            = Just "/work/notes/"
             , rawIncludeSubfolders = Just "true"
             , rawSearch            = Just "   "
+            , rawSort              = Just "title_asc"
             , rawLimit             = Just "25"
             , rawOffset            = Just "10"
             }
@@ -278,6 +280,7 @@ queryParserSpec = describe "Query and path parameter validation" $ do
         fmap toText parsed.folder `shouldBe` Just "work/notes"
         parsed.includeSubfolders `shouldBe` True
         parsed.search `shouldBe` Nothing
+        parsed.sort `shouldBe` SortTitleAsc
         listLimitValue parsed.limit `shouldBe` 25
         listOffsetValue parsed.offset `shouldBe` 10
 
@@ -287,6 +290,7 @@ queryParserSpec = describe "Query and path parameter validation" $ do
         assertFieldError "folder" (parseDocumentListQuery emptyRawDocumentListQuery { rawFolder = Just "../escape" })
         assertFieldError "include_subfolders" (parseDocumentListQuery emptyRawDocumentListQuery { rawIncludeSubfolders = Just "yes" })
         assertFieldError "q" (parseDocumentListQuery emptyRawDocumentListQuery { rawSearch = Just "bad\nquery" })
+        assertFieldError "sort" (parseDocumentListQuery emptyRawDocumentListQuery { rawSort = Just "random_order" })
         assertFieldError "limit" (parseDocumentListQuery emptyRawDocumentListQuery { rawLimit = Just "abc" })
         assertFieldError "limit" (parseDocumentListQuery emptyRawDocumentListQuery { rawLimit = Just "0" })
         assertFieldError "limit" (parseDocumentListQuery emptyRawDocumentListQuery { rawLimit = Just "201" })

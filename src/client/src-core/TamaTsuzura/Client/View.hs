@@ -60,7 +60,12 @@ import           TamaTsuzura.Client.OfflineSync
     , isLocalDocumentId
     , isMergeableConflict
     )
-import           TamaTsuzura.Common.Api          (DocumentStatusFilter(..))
+import           TamaTsuzura.Common.Api
+    ( DocumentSortOrder(..)
+    , DocumentStatusFilter(..)
+    , defaultDocumentSortOrder
+    , parseDocumentSortOrder
+    )
 import           TamaTsuzura.Common.Auth         (AuthSessionResponse(..), UserProfile(..))
 import           TamaTsuzura.Common.Diff
     ( DiffHunk(..)
@@ -639,6 +644,13 @@ viewListFilters msgs state =
                     [ text (ms msgs.filterAllTags) ]
                 : map tagOption tagChoices
                 )
+            , H.select_
+                [ HP.class_ "tt-select"
+                , HP.value_ (ms (toText flt.sortOrder))
+                , HP.aria_ "label" (ms msgs.filterSortLabel)
+                , HE.onChange (onSortOrderChange . toTextFromMiso)
+                ]
+                (map sortOption allSortOrders)
             ]
         , viewFilterSubRow
         ]
@@ -685,6 +697,36 @@ viewListFilters msgs state =
     onTagFilterChange raw =
         SelectFilterTag (either (const Nothing) Just (mkTag raw))
 
+    allSortOrders :: [DocumentSortOrder]
+    allSortOrders =
+        [ SortUpdatedDesc
+        , SortUpdatedAsc
+        , SortCreatedDesc
+        , SortCreatedAsc
+        , SortTitleAsc
+        , SortTitleDesc
+        ]
+
+    sortLabel :: DocumentSortOrder -> Text
+    sortLabel SortUpdatedDesc = msgs.sortUpdatedDesc
+    sortLabel SortUpdatedAsc  = msgs.sortUpdatedAsc
+    sortLabel SortCreatedDesc = msgs.sortCreatedDesc
+    sortLabel SortCreatedAsc  = msgs.sortCreatedAsc
+    sortLabel SortTitleAsc    = msgs.sortTitleAsc
+    sortLabel SortTitleDesc   = msgs.sortTitleDesc
+
+    sortOption :: DocumentSortOrder -> View () () ClientState ClientAction
+    sortOption s =
+        H.option_
+            [ HP.value_ (ms (toText s))
+            , HP.selected_ (flt.sortOrder == s)
+            ]
+            [ text (ms (sortLabel s)) ]
+
+    onSortOrderChange :: Text -> ClientAction
+    onSortOrderChange raw =
+        SelectSortOrder (fromRight defaultDocumentSortOrder (parseDocumentSortOrder raw))
+
     viewFilterSubRow :: View () () ClientState ClientAction
     viewFilterSubRow
         | isJust flt.selectedFolder || hasActiveFilters flt =
@@ -717,8 +759,34 @@ viewDocumentListBody msgs state
     | null state.documentSummaries =
         H.p_ [ HP.class_ "tt-empty" ] [ text (ms emptyMessage) ]
     | otherwise =
-        H.ul_ [ HP.class_ "tt-doc-list" ]
-            (map (viewDocumentRow msgs state) state.documentSummaries)
+        let loadedCount :: Int
+            loadedCount = length state.documentSummaries
+
+            hasMore :: Bool
+            hasMore = not state.isServingOfflineCache && loadedCount < state.totalDocuments
+
+            loadMoreLabel :: Text
+            loadMoreLabel =
+                if state.isLoadingMoreDocuments
+                    then msgs.actionLoadingMoreDocuments
+                    else msgs.actionLoadMoreDocuments
+        in  H.div_ [ HP.class_ "tt-doc-list-wrap" ]
+                [ H.ul_ [ HP.class_ "tt-doc-list" ]
+                    (map (viewDocumentRow msgs state) state.documentSummaries)
+                , if hasMore
+                    then H.div_ [ HP.class_ "tt-list-pagination" ]
+                        [ H.span_ [ HP.class_ "tt-list-page-meta" ]
+                            [ text (ms (Txt.pack (show loadedCount) <> " / " <> Txt.pack (show state.totalDocuments) <> msgs.documentsCountUnit)) ]
+                        , H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                              , HE.onClick LoadMoreDocuments
+                              ] <> disabledAttr (state.isLoadingMoreDocuments || state.isLoadingDocuments || state.networkStatus == NetworkOffline)
+                            )
+                            [ text (ms loadMoreLabel) ]
+                        ]
+                    else H.div_ [ HP.class_ "tt-slot-empty" ] []
+                ]
   where
     emptyMessage :: Text
     emptyMessage

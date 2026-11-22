@@ -27,6 +27,7 @@ import           TamaTsuzura.Common.Api
     , CreateDocumentRequest(..)
     , DocumentListQuery(..)
     , DocumentListResponse(..)
+    , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
     , SearchQuery
@@ -49,6 +50,7 @@ import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
     , DocumentFormat(..)
+    , DocumentId
     , DocumentSummary(..)
     , emptyDocumentBody
     , emptyDocumentTitle
@@ -755,6 +757,18 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
             pastEndRes.total `shouldBe` 7
             pastEndRes.documents `shouldBe` []
 
+            -- ソート順切替 (updated_asc / created_desc / created_asc / title_asc / title_desc)
+            updAscRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery { sort = SortUpdatedAsc }
+            map (\ s -> s.updatedAt) updAscRes.documents `shouldBe` reverse (map (\ s -> s.updatedAt) activeRes.documents)
+            titleAscRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery { sort = SortTitleAsc }
+            titleDescRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery { sort = SortTitleDesc }
+            map (\ s -> Txt.toCaseFold (toText s.title)) titleAscRes.documents
+                `shouldBe` reverse (map (\ s -> Txt.toCaseFold (toText s.title)) titleDescRes.documents)
+            createdDescRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery { sort = SortCreatedDesc }
+            createdAscRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery { sort = SortCreatedAsc }
+            length createdDescRes.documents `shouldBe` 7
+            length createdAscRes.documents `shouldBe` 7
+
             -- 整理メタデータ一覧 (稼働中文書のみ・重複なし昇順・ルート除外)
             tagList <- mustRight =<< listTags storage ownerId
             map toText tagList.tags `shouldBe` ["haskell", "memo", "ops", "日本語"]
@@ -770,6 +784,54 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
             folderListAfterRestore <- mustRight =<< listFolders storage ownerId
             map toText folderListAfterRestore.folders `shouldBe`
                 ["Work/notes", "archive", "work", "work-2/sub", "work/notes", "work/notes/deep", "work0/sub"]
+
+    it "sorts deterministically across all 6 DocumentSortOrder values with distinct created_at/updated_at and pagination" $
+        withInMemory $ \ storage -> do
+            ownerId <- seedUser storage "user-sort" "sorter"
+            -- c1: created 10:00, updated 15:00, title "Charlie"
+            c1 <- seedDoc storage ownerId "doc-s1" (utcAt 2026 11 20 10 0 0 0) "Charlie" "body" Nothing []
+            -- c2: created 11:00, updated 12:00 (after update), title "alpha"
+            c2 <- seedDoc storage ownerId "doc-s2" (utcAt 2026 11 20 11 0 0 0) "alpha" "body" Nothing []
+            -- c3: created 12:00, updated 12:00 (tie with c2 -> id ASC: doc-s2 < doc-s3), title "Bravo"
+            c3 <- seedDoc storage ownerId "doc-s3" (utcAt 2026 11 20 12 0 0 0) "Bravo" "body" Nothing []
+            _  <- mustRight =<< updateDocumentAt storage ownerId c1.id (utcAt 2026 11 20 15 0 0 0) UpdateDocumentRequest
+                { title        = c1.title
+                , body         = DocumentBody "updated body c1"
+                , format       = c1.format
+                , folder       = c1.folder
+                , tags         = c1.tags
+                , baseRevision = Just c1.revision
+                }
+            _  <- mustRight =<< updateDocumentAt storage ownerId c2.id (utcAt 2026 11 20 12 0 0 0) UpdateDocumentRequest
+                { title        = c2.title
+                , body         = DocumentBody "updated body c2"
+                , format       = c2.format
+                , folder       = c2.folder
+                , tags         = c2.tags
+                , baseRevision = Just c2.revision
+                }
+
+            let listIds :: DocumentSortOrder -> IO [DocumentId]
+                listIds s = do
+                    res <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery { sort = s }
+                    pure (map (.id) res.documents)
+
+            listIds SortUpdatedDesc >>= (`shouldBe` [c1.id, c2.id, c3.id])
+            listIds SortUpdatedAsc  >>= (`shouldBe` [c2.id, c3.id, c1.id])
+            listIds SortCreatedDesc >>= (`shouldBe` [c3.id, c2.id, c1.id])
+            listIds SortCreatedAsc  >>= (`shouldBe` [c1.id, c2.id, c3.id])
+            listIds SortTitleAsc    >>= (`shouldBe` [c2.id, c3.id, c1.id])
+            listIds SortTitleDesc   >>= (`shouldBe` [c1.id, c3.id, c2.id])
+
+            lim2 <- mustRight (mkListLimit 2)
+            off1 <- mustRight (mkListOffset 1)
+            pagedTitle <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
+                { sort   = SortTitleAsc
+                , limit  = lim2
+                , offset = off1
+                }
+            pagedTitle.total `shouldBe` 3
+            map (.id) pagedTitle.documents `shouldBe` [c3.id, c1.id]
 
 ownerIsolationSpec :: Spec
 ownerIsolationSpec = describe "Multi-user document and metadata owner isolation" $ do

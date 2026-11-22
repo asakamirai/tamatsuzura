@@ -13,6 +13,9 @@ module TamaTsuzura.Common.Api
     , defaultDocumentStatusFilter
     , parseDocumentStatusFilter
     , matchesDocumentStatus
+    , DocumentSortOrder(..)
+    , defaultDocumentSortOrder
+    , parseDocumentSortOrder
     , SearchQuery
     , mkSearchQuery
     , ListLimit
@@ -145,6 +148,55 @@ matchesDocumentStatus StatusActive  mDeletedAt = isNothing mDeletedAt
 matchesDocumentStatus StatusTrashed mDeletedAt = isJust mDeletedAt
 matchesDocumentStatus StatusAll     _          = True
 
+-- | 文書一覧 API (@GET /api/documents@) のソート順指定。
+data DocumentSortOrder
+    = SortUpdatedDesc
+      -- ^ 更新日時降順 (既定値: @updated_desc@)
+    | SortUpdatedAsc
+      -- ^ 更新日時昇順 (@updated_asc@)
+    | SortCreatedDesc
+      -- ^ 作成日時降順 (@created_desc@)
+    | SortCreatedAsc
+      -- ^ 作成日時昇順 (@created_asc@)
+    | SortTitleAsc
+      -- ^ タイトル昇順 (@title_asc@)
+    | SortTitleDesc
+      -- ^ タイトル降順 (@title_desc@)
+    deriving (Eq, Ord, Enum, Bounded)
+
+-- | 一覧取得時の既定ソート順 ('SortUpdatedDesc')。
+defaultDocumentSortOrder :: DocumentSortOrder
+defaultDocumentSortOrder = SortUpdatedDesc
+
+instance ToText DocumentSortOrder where
+    toText SortUpdatedDesc = "updated_desc"
+    toText SortUpdatedAsc  = "updated_asc"
+    toText SortCreatedDesc = "created_desc"
+    toText SortCreatedAsc  = "created_asc"
+    toText SortTitleAsc    = "title_asc"
+    toText SortTitleDesc   = "title_desc"
+
+instance Show DocumentSortOrder where
+    show = Txt.unpack . toText
+
+instance ToJSON DocumentSortOrder where
+    toJSON = toJSON . toText
+
+instance FromJSON DocumentSortOrder where
+    parseJSON v = do
+        raw <- parseJSON v
+        either (fail . Txt.unpack . toText) pure (parseDocumentSortOrder raw)
+
+-- | クエリ文字列から 'DocumentSortOrder' を解釈する。
+parseDocumentSortOrder :: Text -> Either ValidationError DocumentSortOrder
+parseDocumentSortOrder "updated_desc" = Right SortUpdatedDesc
+parseDocumentSortOrder "updated_asc"  = Right SortUpdatedAsc
+parseDocumentSortOrder "created_desc" = Right SortCreatedDesc
+parseDocumentSortOrder "created_asc"  = Right SortCreatedAsc
+parseDocumentSortOrder "title_asc"    = Right SortTitleAsc
+parseDocumentSortOrder "title_desc"   = Right SortTitleDesc
+parseDocumentSortOrder raw            = Left (InvalidDocumentSortOrder raw)
+
 -- | 文書一覧検索クエリ (@q@ パラメータ)。
 -- 空白除去後に空でなく、制御文字を含まない 1〜'maxSearchQueryLength' 文字であることを保証する。
 newtype SearchQuery = SearchQuery Text
@@ -251,6 +303,8 @@ data DocumentListQuery = DocumentListQuery
       -- ^ @folder@ 指定時に配下サブフォルダの文書も含めるかどうか (既定: 'False')
     , search            :: !(Maybe SearchQuery)
       -- ^ タイトル・本文に対する部分一致検索クエリ
+    , sort              :: !DocumentSortOrder
+      -- ^ 一覧の並び順 (既定: 'SortUpdatedDesc')
     , limit             :: !ListLimit
       -- ^ 1 回の取得件数上限
     , offset            :: !ListOffset
@@ -260,6 +314,7 @@ data DocumentListQuery = DocumentListQuery
 instance ToText DocumentListQuery where
     toText query =
         "status=" <> toText query.status
+            <> ", sort=" <> toText query.sort
             <> ", limit=" <> toText query.limit
             <> ", offset=" <> toText query.offset
 
@@ -271,6 +326,7 @@ defaultDocumentListQuery = DocumentListQuery
     , folder            = Nothing
     , includeSubfolders = False
     , search            = Nothing
+    , sort              = defaultDocumentSortOrder
     , limit             = defaultListLimitValue
     , offset            = defaultListOffsetValue
     }

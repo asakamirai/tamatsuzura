@@ -22,6 +22,7 @@ import           TamaTsuzura.Common.Api
     , CreateDocumentRequest(..)
     , DocumentListQuery(..)
     , DocumentListResponse(..)
+    , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
     , HealthStatus
@@ -29,6 +30,7 @@ import           TamaTsuzura.Common.Api
     , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
     , defaultDocumentListQuery
+    , defaultDocumentSortOrder
     , healthOk
     , listLimitValue
     , listOffsetValue
@@ -37,6 +39,7 @@ import           TamaTsuzura.Common.Api
     , mkListOffset
     , mkSearchQuery
     , parseApiErrorCode
+    , parseDocumentSortOrder
     , parseDocumentStatusFilter
     , validateCreateDocumentRequest
     , validateUpdateDocumentRequest
@@ -563,8 +566,16 @@ spec = do
             defaultDocumentListQuery.folder `shouldBe` Nothing
             defaultDocumentListQuery.includeSubfolders `shouldBe` False
             defaultDocumentListQuery.search `shouldBe` Nothing
+            defaultDocumentListQuery.sort `shouldBe` defaultDocumentSortOrder
             listLimitValue defaultDocumentListQuery.limit `shouldBe` defaultListLimit
             listOffsetValue defaultDocumentListQuery.offset `shouldBe` 0
+
+        it "round-trips all DocumentSortOrder values via parseDocumentSortOrder and JSON" $ do
+            let allSorts :: [DocumentSortOrder]
+                allSorts = [minBound .. maxBound]
+            mapM_ (\ s -> parseDocumentSortOrder (toText s) `shouldBe` Right s) allSorts
+            mapM_ (\ s -> Aeson.decode (Aeson.encode s) `shouldBe` Just s) allSorts
+            parseDocumentSortOrder "unknown_sort" `shouldBe` Left (InvalidDocumentSortOrder "unknown_sort")
 
         it "parses and matches DocumentStatusFilter values" $ do
             let allFilters :: [DocumentStatusFilter]
@@ -724,6 +735,7 @@ spec = do
                     , (FolderPathTooDeep 11 10,                 "folder")
                     , (InvalidFolderPathSegment "..",           "folder")
                     , (InvalidDocumentStatusFilter "bad",       "status")
+                    , (InvalidDocumentSortOrder "bad",          "sort")
                     , (SearchQueryTooLong 201 200,              "q")
                     , (SearchQueryContainsControlChar,          "q")
                     , (ListLimitOutOfRange 0 1 200,             "limit")

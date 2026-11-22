@@ -62,6 +62,7 @@ import           TamaTsuzura.Common.Api
     ( CreateDocumentRequest(..)
     , DocumentListQuery(..)
     , DocumentListResponse(..)
+    , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
     , SearchQuery
@@ -282,7 +283,8 @@ listDocuments handle ownerId query =
                     ( "SELECT d.id, d.title, d.format, d.folder, d.revision, d.created_at, d.updated_at, d.deleted_at\
                       \ FROM documents d"
                         <> whereSql
-                        <> " ORDER BY d.updated_at DESC, d.id ASC LIMIT :limit OFFSET :offset"
+                        <> orderByClause query.sort
+                        <> " LIMIT :limit OFFSET :offset"
                     )
 
                 selectParams :: [NamedParam]
@@ -313,6 +315,14 @@ listDocuments handle ownerId query =
                 _ ->
                     pure (Left (CorruptedData "Unexpected row count from SELECT COUNT(*)"))
   where
+    orderByClause :: DocumentSortOrder -> Text
+    orderByClause SortUpdatedDesc = " ORDER BY d.updated_at DESC, d.id ASC"
+    orderByClause SortUpdatedAsc  = " ORDER BY d.updated_at ASC, d.id ASC"
+    orderByClause SortCreatedDesc = " ORDER BY d.created_at DESC, d.id ASC"
+    orderByClause SortCreatedAsc  = " ORDER BY d.created_at ASC, d.id ASC"
+    orderByClause SortTitleAsc    = " ORDER BY lower(d.title) ASC, d.updated_at DESC, d.id ASC"
+    orderByClause SortTitleDesc   = " ORDER BY lower(d.title) DESC, d.updated_at DESC, d.id ASC"
+
     attachTags :: Map DocumentId TagSet -> DocumentSummary -> DocumentSummary
     attachTags tagMap summary = DocumentSummary
         { id        = summary.id

@@ -82,6 +82,7 @@ import           TamaTsuzura.Common.Api
     , CreateDocumentRequest
     , DocumentListQuery(..)
     , DocumentListResponse
+    , DocumentSortOrder
     , DocumentStatusFilter
     , FolderListResponse
     , HealthStatus
@@ -90,12 +91,14 @@ import           TamaTsuzura.Common.Api
     , SearchQuery
     , TagListResponse
     , UpdateDocumentRequest
+    , defaultDocumentSortOrder
     , defaultDocumentStatusFilter
     , defaultListLimitValue
     , defaultListOffsetValue
     , mkListLimit
     , mkListOffset
     , mkSearchQuery
+    , parseDocumentSortOrder
     , parseDocumentStatusFilter
     , validationErrorToApiError
     )
@@ -216,6 +219,7 @@ type DocumentsApi
         :> QueryParam "folder" Text
         :> QueryParam "include_subfolders" Text
         :> QueryParam "q" Text
+        :> QueryParam "sort" Text
         :> QueryParam "limit" Text
         :> QueryParam "offset" Text
         :> Get '[JSON] DocumentListResponse
@@ -284,6 +288,8 @@ data RawDocumentListQuery = RawDocumentListQuery
       -- ^ @include_subfolders@ クエリ文字列
     , rawSearch            :: !(Maybe Text)
       -- ^ @q@ クエリ文字列
+    , rawSort              :: !(Maybe Text)
+      -- ^ @sort@ クエリ文字列
     , rawLimit             :: !(Maybe Text)
       -- ^ @limit@ クエリ文字列
     , rawOffset            :: !(Maybe Text)
@@ -298,6 +304,7 @@ emptyRawDocumentListQuery = RawDocumentListQuery
     , rawFolder            = Nothing
     , rawIncludeSubfolders = Nothing
     , rawSearch            = Nothing
+    , rawSort              = Nothing
     , rawLimit             = Nothing
     , rawOffset            = Nothing
     }
@@ -310,6 +317,7 @@ parseDocumentListQuery raw = do
     mFolder           <- parseFolder raw.rawFolder
     includeSubfolders <- parseIncludeSubfolders raw.rawIncludeSubfolders
     mSearch           <- parseSearch raw.rawSearch
+    sortOrder         <- parseSort raw.rawSort
     limit             <- parseLimit raw.rawLimit
     offset            <- parseOffset raw.rawOffset
     Right DocumentListQuery
@@ -318,6 +326,7 @@ parseDocumentListQuery raw = do
         , folder            = mFolder
         , includeSubfolders = includeSubfolders
         , search            = mSearch
+        , sort              = sortOrder
         , limit             = limit
         , offset            = offset
         }
@@ -348,6 +357,10 @@ parseDocumentListQuery raw = do
     parseSearch :: Maybe Text -> Either ApiError (Maybe SearchQuery)
     parseSearch Nothing  = Right Nothing
     parseSearch (Just s) = first validationErrorToApiError (mkSearchQuery s)
+
+    parseSort :: Maybe Text -> Either ApiError DocumentSortOrder
+    parseSort Nothing  = Right defaultDocumentSortOrder
+    parseSort (Just s) = first validationErrorToApiError (parseDocumentSortOrder s)
 
     parseLimit :: Maybe Text -> Either ApiError ListLimit
     parseLimit = parseListLimitParam

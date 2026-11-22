@@ -94,6 +94,7 @@ import           TamaTsuzura.Common.Api
     , ListOffset
     , TagListResponse
     , UpdateDocumentRequest
+    , defaultDocumentSortOrder
     , defaultListLimitValue
     , defaultListOffsetValue
     , validateCreateDocumentRequest
@@ -330,6 +331,7 @@ buildDocumentListQueryString query =
           , Just _ <- [query.folder]
           ]
         , [ ("q", toText s) | Just s <- [query.search] ]
+        , [ ("sort", toText query.sort) | query.sort /= defaultDocumentSortOrder ]
         , [ ("limit", toText query.limit) | query.limit /= defaultListLimitValue ]
         , [ ("offset", toText query.offset) | query.offset /= defaultListOffsetValue ]
         ]

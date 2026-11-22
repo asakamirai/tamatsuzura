@@ -1663,3 +1663,30 @@ body {
   border-radius: 0;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
 }
+
+.tt-doc-list-wrap {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.tt-list-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.6rem 0.75rem;
+  border-top: 1px solid var(--tt-border);
+  background: var(--tt-surface-subtle);
+}
+
+.tt-list-page-meta {
+  font-size: 0.8rem;
+  color: var(--tt-muted);
+}
+
+.tt-filter-selects > :nth-child(3) {
+  grid-column: 1 / -1;
+}

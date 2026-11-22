@@ -69,6 +69,7 @@ module TamaTsuzura.Client.App
     , applyExtensionCommand
     , applyHealthResult
     , applyDocumentsResult
+    , applyMoreDocumentsResult
     , applyTagsResult
     , applyFoldersResult
     , applyDraftsLoaded
@@ -183,7 +184,7 @@ import           TamaTsuzura.Client.OfflineSync
     , buildSyncCreateRequest
     , buildSyncUpdateRequest
     , enqueuePendingSave
-    , filterCachedDocuments
+    , filterCachedDocumentsSorted
     , hasPendingSavePayloadDiff
     , isConflictError
     , isLocalDocumentId
@@ -200,6 +201,7 @@ import           TamaTsuzura.Common.Api
     ( CreateDocumentRequest(..)
     , DocumentListQuery(..)
     , DocumentListResponse(..)
+    , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
     , HealthStatus
@@ -208,6 +210,7 @@ import           TamaTsuzura.Common.Api
     , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
     , defaultDocumentListQuery
+    , defaultDocumentSortOrder
     , mkListOffset
     , mkSearchQuery
     )
@@ -446,9 +449,11 @@ data FilterState = FilterState
       -- ^ 絞り込み対象フォルダ
     , includeSubfolders :: !Bool
       -- ^ フォルダ絞り込み時にサブフォルダを含めるか
+    , sortOrder         :: !DocumentSortOrder
+      -- ^ 文書一覧のソート順 (既定: 'SortUpdatedDesc')
     } deriving (Eq, Show)
 
--- | 既定のフィルタ状態 (稼働中・条件なし)。
+-- | 既定のフィルタ状態 (稼働中・条件なし・更新日時降順)。
 defaultFilterState :: FilterState
 defaultFilterState = FilterState
     { status            = StatusActive
@@ -456,6 +461,7 @@ defaultFilterState = FilterState
     , selectedTag       = Nothing
     , selectedFolder    = Nothing
     , includeSubfolders = True
+    , sortOrder         = defaultDocumentSortOrder
     }
 
 -- | エディタで現在編集中の未確定ドラフト状態。
@@ -797,6 +803,8 @@ data ClientState = ClientState
       -- ^ 文書一覧取得リクエストの世代番号 (古い非同期応答の破棄に使用)
     , isLoadingDocuments           :: !Bool
       -- ^ 文書一覧読み込み中フラグ
+    , isLoadingMoreDocuments       :: !Bool
+      -- ^ 文書一覧の次ページ追加読み込み中フラグ
     , isCreatingDocument           :: !Bool
       -- ^ 新規文書作成中フラグ
     , isImportingDocument          :: !Bool
@@ -913,6 +921,12 @@ data ClientAction
       -- ^ @POST /api/auth/logout@ の結果受信 (認証セッション世代番号, 結果)
     | DocumentsLoaded !Int !Int !(Either ApiClientError DocumentListResponse)
       -- ^ @GET /api/documents@ の結果受信 (認証セッション世代番号, リクエスト世代番号, 結果)
+    | LoadMoreDocuments
+      -- ^ 文書一覧・ゴミ箱の次ページを追加読み込みする (@offset = length documentSummaries@)
+    | MoreDocumentsLoaded !Int !Int !(Either ApiClientError DocumentListResponse)
+      -- ^ 次ページ @GET /api/documents@ の結果受信 (認証セッション世代番号, リクエスト世代番号, 結果)
+    | SelectSortOrder !DocumentSortOrder
+      -- ^ 文書一覧のソート順を切り替える
     | TagsLoaded !Int !(Either ApiClientError TagListResponse)
       -- ^ @GET /api/tags@ の結果受信 (認証セッション世代番号, 結果)
     | FoldersLoaded !Int !(Either ApiClientError FolderListResponse)
@@ -1132,6 +1146,7 @@ initialClientState exts =
             , totalDocuments               = 0
             , listRequestSeq               = 0
             , isLoadingDocuments           = False
+            , isLoadingMoreDocuments       = False
             , isCreatingDocument           = False
             , isImportingDocument          = False
             , pendingListReloadAfterCreate = False
@@ -1204,6 +1219,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , totalDocuments               = 0
     , listRequestSeq               = state.listRequestSeq + 1
     , isLoadingDocuments           = False
+    , isLoadingMoreDocuments       = False
     , isCreatingDocument           = False
     , isImportingDocument          = False
     , pendingListReloadAfterCreate = False
@@ -1483,6 +1499,7 @@ buildListQueryFromFilter flt = do
         , folder            = flt.selectedFolder
         , includeSubfolders = flt.includeSubfolders
         , search            = mSearch
+        , sort              = flt.sortOrder
         }
 
 -- | 検索語・タグ・フォルダのいずれかのフィルタが適用されているか判定する。
@@ -1598,23 +1615,25 @@ applyDocumentsResult msgs reqSeq result state
                     ConnError{} -> state.lastError
                     _           -> Nothing
             in  state
-                    { documentSummaries     = res.documents
-                    , totalDocuments        = res.total
-                    , isLoadingDocuments    = False
-                    , isServingOfflineCache = False
-                    , networkStatus         = NetworkOnline
-                    , lastError             = nextError
+                    { documentSummaries      = res.documents
+                    , totalDocuments         = res.total
+                    , isLoadingDocuments     = False
+                    , isLoadingMoreDocuments = False
+                    , isServingOfflineCache  = False
+                    , networkStatus          = NetworkOnline
+                    , lastError              = nextError
                     }
         Left err
             | isNetworkError err, Just uid <- currentUserId state ->
                 let cachedSummaries :: [DocumentSummary]
-                    cachedSummaries = filterCachedDocuments
+                    cachedSummaries = filterCachedDocumentsSorted
                         uid
                         state.filterState.status
                         state.filterState.searchInput
                         state.filterState.selectedTag
                         state.filterState.selectedFolder
                         state.filterState.includeSubfolders
+                        state.filterState.sortOrder
                         (Map.elems state.cachedDocuments)
 
                     nextError :: Maybe Text
@@ -1624,17 +1643,55 @@ applyDocumentsResult msgs reqSeq result state
                             | state.networkStatus == NetworkOffline -> Nothing
                             | otherwise                             -> Just (formatApiClientError msgs err)
                 in  state
-                        { documentSummaries     = cachedSummaries
-                        , totalDocuments        = length cachedSummaries
-                        , isLoadingDocuments    = False
-                        , isServingOfflineCache = True
-                        , lastError             = nextError
+                        { documentSummaries      = cachedSummaries
+                        , totalDocuments         = length cachedSummaries
+                        , isLoadingDocuments     = False
+                        , isLoadingMoreDocuments = False
+                        , isServingOfflineCache  = True
+                        , lastError              = nextError
                         }
             | otherwise ->
                 state
-                    { isLoadingDocuments = False
-                    , lastError          = Just (formatApiClientError msgs err)
+                    { isLoadingDocuments     = False
+                    , isLoadingMoreDocuments = False
+                    , lastError              = Just (formatApiClientError msgs err)
                     }
+
+-- | 文書一覧の次ページ追加取得応答 (@MoreDocumentsLoaded@) を純粋に反映する。
+-- 重複 ID を除外しつつ既存一覧の末尾へ追記し、総件数を最新値へ更新する。
+applyMoreDocumentsResult ::
+       UiMessages
+    -> Int
+    -> Either ApiClientError DocumentListResponse
+    -> ClientState
+    -> ClientState
+applyMoreDocumentsResult msgs reqSeq result state
+    | reqSeq /= state.listRequestSeq = state
+    | otherwise = case result of
+        Right res ->
+            let existingIds :: Set DocumentId
+                existingIds = Set.fromList (map (.id) state.documentSummaries)
+
+                appended :: [DocumentSummary]
+                appended = filter (\ item -> not (Set.member item.id existingIds)) res.documents
+
+                nextError :: Maybe Text
+                nextError = case state.connectionStatus of
+                    ConnError{} -> state.lastError
+                    _           -> Nothing
+            in  state
+                    { documentSummaries      = state.documentSummaries <> appended
+                    , totalDocuments         = res.total
+                    , isLoadingMoreDocuments = False
+                    , isServingOfflineCache  = False
+                    , networkStatus          = NetworkOnline
+                    , lastError              = nextError
+                    }
+        Left err ->
+            state
+                { isLoadingMoreDocuments = False
+                , lastError              = Just (formatApiClientError msgs err)
+                }
 
 -- | タグ一覧応答を反映する。失敗時は一覧表示を阻害しないよう既存タグを維持する。
 applyTagsResult :: Either ApiClientError TagListResponse -> ClientState -> ClientState
@@ -2604,6 +2661,45 @@ updateClientCore env action = case action of
     DocumentsLoaded seqNo reqSeq eDocs ->
         guardAuthResponse seqNo eDocs $
             modify (applyDocumentsResult env.messages reqSeq eDocs)
+    LoadMoreDocuments -> do
+        st <- get
+        case currentAuthSession st of
+            Just _
+                | not st.isLoadingDocuments
+                    && not st.isLoadingMoreDocuments
+                    && not st.isServingOfflineCache
+                    && st.networkStatus == NetworkOnline
+                    && length st.documentSummaries < st.totalDocuments ->
+                    case buildListQueryFromFilter st.filterState of
+                        Left vErr ->
+                            modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
+                        Right baseQuery ->
+                            case mkListOffset (length st.documentSummaries) of
+                                Left _ -> pure ()
+                                Right nextOffset -> do
+                                    let authSeq :: Int
+                                        authSeq = st.authSessionSeq
+
+                                        nextSeq :: Int
+                                        nextSeq = st.listRequestSeq + 1
+
+                                        pageQuery :: DocumentListQuery
+                                        pageQuery = baseQuery { offset = nextOffset }
+                                    modify $ \ s -> s
+                                        { listRequestSeq         = nextSeq
+                                        , isLoadingMoreDocuments = True
+                                        , lastError              = Nothing
+                                        }
+                                    io (MoreDocumentsLoaded authSeq nextSeq <$> listDocuments env.apiClient pageQuery)
+            _ -> pure ()
+    MoreDocumentsLoaded seqNo reqSeq eDocs ->
+        guardAuthResponse seqNo eDocs $
+            modify (applyMoreDocumentsResult env.messages reqSeq eDocs)
+    SelectSortOrder nextSort -> do
+        st <- get
+        when (st.filterState.sortOrder /= nextSort) $ do
+            modify (\ s -> s { filterState = s.filterState { sortOrder = nextSort } })
+            reloadDocumentsForCurrentFilter
     TagsLoaded seqNo eTags ->
         guardAuthResponse seqNo eTags $
             modify (applyTagsResult eTags)
@@ -2632,7 +2728,9 @@ updateClientCore env action = case action of
         reloadDocumentsForCurrentFilter
     ClearFilters -> do
         modify $ \ st -> st
-            { filterState = setFilterStatus st.filterState.status defaultFilterState
+            { filterState = (setFilterStatus st.filterState.status defaultFilterState)
+                { sortOrder = st.filterState.sortOrder
+                }
             , lastError   = Nothing
             }
         reloadDocumentsForCurrentFilter
@@ -2737,13 +2835,14 @@ updateClientCore env action = case action of
                 in  if fromTrash
                         then
                             let activeSummaries :: [DocumentSummary]
-                                activeSummaries = filterCachedDocuments
+                                activeSummaries = filterCachedDocumentsSorted
                                     pendingItem.ownerId
                                     StatusActive
                                     ""
                                     Nothing
                                     Nothing
                                     True
+                                    base.filterState.sortOrder
                                     (Map.elems base.cachedDocuments)
                             in  base
                                     { documentSummaries     = activeSummaries
@@ -3538,13 +3637,14 @@ updateClientCore env action = case action of
             when stAfter.isServingOfflineCache $
                 for_ (currentUserId stAfter) $ \ uid ->
                     let cachedSummaries :: [DocumentSummary]
-                        cachedSummaries = filterCachedDocuments
+                        cachedSummaries = filterCachedDocumentsSorted
                             uid
                             stAfter.filterState.status
                             stAfter.filterState.searchInput
                             stAfter.filterState.selectedTag
                             stAfter.filterState.selectedFolder
                             stAfter.filterState.includeSubfolders
+                            stAfter.filterState.sortOrder
                             (Map.elems stAfter.cachedDocuments)
                     in  modify $ \ s ->
                             let keepHealthError :: Bool
@@ -4268,10 +4368,11 @@ updateClientCore env action = case action of
                         nextSeq :: Int
                         nextSeq = st.listRequestSeq + 1
                     modify $ \ s -> s
-                        { connectionStatus   = ConnChecking
-                        , listRequestSeq     = nextSeq
-                        , isLoadingDocuments = True
-                        , lastError          = Nothing
+                        { connectionStatus       = ConnChecking
+                        , listRequestSeq         = nextSeq
+                        , isLoadingDocuments     = True
+                        , isLoadingMoreDocuments = False
+                        , lastError              = Nothing
                         }
                     io (HealthChecked <$> fetchHealth env.apiClient)
                     io (DocumentsLoaded authSeq nextSeq <$> listDocuments env.apiClient listQuery)
@@ -4298,29 +4399,33 @@ updateClientCore env action = case action of
                             nextSeq :: Int
                             nextSeq = st.listRequestSeq + 1
                         modify $ \ s -> s
-                            { listRequestSeq     = nextSeq
-                            , isLoadingDocuments = True
-                            , lastError          = Nothing
+                            { listRequestSeq         = nextSeq
+                            , isLoadingDocuments     = True
+                            , isLoadingMoreDocuments = False
+                            , lastError              = Nothing
                             }
                         io (DocumentsLoaded authSeq nextSeq <$> listDocuments env.apiClient listQuery)
       where
         applyLocalCachedList :: UserId -> ClientState -> Effect () () ClientState ClientAction
         applyLocalCachedList uid st =
             let cachedSummaries :: [DocumentSummary]
-                cachedSummaries = filterCachedDocuments
+                cachedSummaries = filterCachedDocumentsSorted
                     uid
                     st.filterState.status
                     st.filterState.searchInput
                     st.filterState.selectedTag
                     st.filterState.selectedFolder
                     st.filterState.includeSubfolders
+                    st.filterState.sortOrder
                     (Map.elems st.cachedDocuments)
             in  modify $ \ s -> s
-                    { documentSummaries     = cachedSummaries
-                    , totalDocuments        = length cachedSummaries
-                    , isLoadingDocuments    = False
-                    , isServingOfflineCache = True
-                    , lastError             = Nothing
+                    { listRequestSeq         = s.listRequestSeq + 1
+                    , documentSummaries      = cachedSummaries
+                    , totalDocuments         = length cachedSummaries
+                    , isLoadingDocuments     = False
+                    , isLoadingMoreDocuments = False
+                    , isServingOfflineCache  = True
+                    , lastError              = Nothing
                     }
 
     guardAuthResponse ::
@@ -4951,6 +5056,7 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , totalDocuments               = 0
     , listRequestSeq               = state.listRequestSeq + 1
     , isLoadingDocuments           = False
+    , isLoadingMoreDocuments       = False
     , isCreatingDocument           = False
     , isImportingDocument          = False
     , pendingListReloadAfterCreate = False
@@ -5010,6 +5116,7 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , totalDocuments               = 0
     , listRequestSeq               = state.listRequestSeq + 1
     , isLoadingDocuments           = False
+    , isLoadingMoreDocuments       = False
     , isCreatingDocument           = False
     , isImportingDocument          = False
     , pendingListReloadAfterCreate = False
@@ -5121,6 +5228,7 @@ setFilterStatus nextStatus flt = FilterState
     , selectedTag       = flt.selectedTag
     , selectedFolder    = flt.selectedFolder
     , includeSubfolders = flt.includeSubfolders
+    , sortOrder         = flt.sortOrder
     }
 
 setFilterIncludeSubfolders :: Bool -> FilterState -> FilterState
@@ -5130,6 +5238,7 @@ setFilterIncludeSubfolders inc flt = FilterState
     , selectedTag       = flt.selectedTag
     , selectedFolder    = flt.selectedFolder
     , includeSubfolders = inc
+    , sortOrder         = flt.sortOrder
     }
 
 setSearchQueryText :: Text -> SearchPanelState -> SearchPanelState

@@ -153,7 +153,7 @@ paths:
         - documents
       summary: List documents (metadata summaries)
       description: |
-        Returns lightweight document summaries (excluding body) owned by the authenticated user, sorted by `updated_at` descending.
+        Returns lightweight document summaries (excluding body) owned by the authenticated user, sorted by `updated_at` descending by default.
         By default returns active (non-trashed) documents only.
       operationId: listDocuments
       security:
@@ -193,6 +193,12 @@ paths:
           schema:
             type: string
             maxLength: 200
+        - name: sort
+          in: query
+          description: Sort order for the returned list (`updated_desc`, `updated_asc`, `created_desc`, `created_asc`, `title_asc`, or `title_desc`). Defaults to `updated_desc`.
+          required: false
+          schema:
+            $ref: '#/components/schemas/DocumentSortOrder'
         - name: limit
           in: query
           description: Maximum number of items to return (1..200).
@@ -834,6 +840,17 @@ components:
         - trashed
         - all
       default: active
+
+    DocumentSortOrder:
+      type: string
+      enum:
+        - updated_desc
+        - updated_asc
+        - created_desc
+        - created_asc
+        - title_asc
+        - title_desc
+      default: updated_desc
 
     Tag:
       type: string
