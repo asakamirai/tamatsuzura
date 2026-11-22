@@ -72,6 +72,7 @@ import           TamaTsuzura.Server.Auth.Cookie
     ( AuthConfig(..)
     , CookieSecureMode(..)
     , RegistrationPolicy(..)
+    , cookieNameText
     , defaultAuthConfig
     )
 import           TamaTsuzura.Server.Auth.Crypto     (fastTestPasswordHashParams)
@@ -82,6 +83,7 @@ import           TamaTsuzura.Server.Config
     , WarpConfig(..)
     , defaultServerPort
     , envAllowRegistration
+    , envCookieName
     , envCookieSecure
     , envDbBusyTimeoutMs
     , envDbPath
@@ -155,11 +157,13 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
             [ (envAllowRegistration, "false")
             , (envSessionTtlSeconds, "3600")
             , (envCookieSecure, "always")
+            , (envCookieName, "editor_prod_session")
             , (envTrustProxyHeaders, "true")
             ]
         customResolved.registrationPolicy `shouldBe` RegistrationClosed
         sessionTtlSecondsValue customResolved.sessionTtl `shouldBe` 3600
         customResolved.cookieSecureMode `shouldBe` CookieSecureAlways
+        cookieNameText customResolved.cookieName `shouldBe` "editor_prod_session"
         customResolved.trustProxyHeaders `shouldBe` True
 
         neverResolved <- mustRight $ resolveAuthConfig [(envCookieSecure, "never")]
@@ -169,6 +173,12 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
         resolveAuthConfig [(envSessionTtlSeconds, "59")] `shouldSatisfy` isLeft
         resolveAuthConfig [(envSessionTtlSeconds, "abc")] `shouldSatisfy` isLeft
         resolveAuthConfig [(envCookieSecure, "strict")] `shouldSatisfy` isLeft
+        resolveAuthConfig [(envCookieName, "")] `shouldSatisfy` isLeft
+        resolveAuthConfig [(envCookieName, "bad;cookie")] `shouldSatisfy` isLeft
+        resolveAuthConfig [(envCookieName, "__Host-sess"), (envCookieSecure, "never")] `shouldSatisfy` isLeft
+        resolveAuthConfig [(envCookieName, "__Secure-sess"), (envCookieSecure, "never")] `shouldSatisfy` isLeft
+        hostPrefixResolved <- mustRight $ resolveAuthConfig [(envCookieName, "__Host-sess"), (envCookieSecure, "always")]
+        cookieNameText hostPrefixResolved.cookieName `shouldBe` "__Host-sess"
         resolveAuthConfig [(envTrustProxyHeaders, "yes")] `shouldSatisfy` isLeft
 
     it "resolves WarpConfig with CLI > env > defaults precedence" $ do
@@ -206,11 +216,13 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
             , (envScriptName, "/api")
             , (envHttps, "on")
             , (envSessionTtlSeconds, "7200")
+            , (envCookieName, "cgi_app_session")
             ]
         cfg.scriptName `shouldBe` Just "/api"
         cfg.isHttps `shouldBe` True
         busyTimeoutMsValue cfg.storage.busyTimeoutMs `shouldBe` 3500
         sessionTtlSecondsValue cfg.auth.sessionTtl `shouldBe` 7200
+        cookieNameText cfg.auth.cookieName `shouldBe` "cgi_app_session"
         -- テスト用にエンコードして一致を確認する
         expectedPath <- OS.encodeFS "/tmp/cgi.sqlite3"
         cfg.storage.target `shouldBe` StorageFile expectedPath

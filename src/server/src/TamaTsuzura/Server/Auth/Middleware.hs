@@ -16,7 +16,9 @@ module TamaTsuzura.Server.Auth.Middleware
     , originCheckMiddleware
       -- * Servant Cookie セッション＋CSRF 認証ハンドラ
     , sessionAuthHandler
+    , sessionAuthHandlerWith
     , csrfSessionAuthHandler
+    , csrfSessionAuthHandlerWith
     ) where
 
 import           Control.Applicative              ((<|>))
@@ -44,7 +46,11 @@ import           TamaTsuzura.Server.Api
     , apiErrorToServerError
     , jsonContentType
     )
-import           TamaTsuzura.Server.Auth.Cookie   (extractSessionTokenFromHeaders)
+import           TamaTsuzura.Server.Auth.Cookie
+    ( CookieName
+    , defaultSessionCookieName
+    , extractSessionTokenFromHeadersWith
+    )
 import           TamaTsuzura.Server.Auth.Crypto
     ( SessionToken
     , mkSessionToken
@@ -174,22 +180,30 @@ originCheckMiddleware trustProxyHeaders app req respond =
                     [(Http.hContentType, jsonContentType)]
                     (Aeson.encode apiErr)
 
--- | 読み取り専用エンドポイント向けの Servant Cookie セッション認証ハンドラ。
+-- | 読み取り専用エンドポイント向けの既定 Cookie 名 Servant Cookie セッション認証ハンドラ。
+sessionAuthHandler :: StorageConfig -> AuthHandler Wai.Request SessionAuthContext
+sessionAuthHandler = sessionAuthHandlerWith defaultSessionCookieName
+
+-- | 読み取り専用エンドポイント向けの指定 Cookie 名 Servant Cookie セッション認証ハンドラ。
 -- SQLite の読み取り専用トランザクション ('lookupValidSession') のみを用い、
 -- 認証済み GET リクエストで書き込みロックを取得しない。
-sessionAuthHandler :: StorageConfig -> AuthHandler Wai.Request SessionAuthContext
-sessionAuthHandler storageCfg = mkAuthHandler $ \ req -> do
-    authSess <- authenticateSessionRequest storageCfg req
+sessionAuthHandlerWith :: CookieName -> StorageConfig -> AuthHandler Wai.Request SessionAuthContext
+sessionAuthHandlerWith targetCookieName storageCfg = mkAuthHandler $ \ req -> do
+    authSess <- authenticateSessionRequest targetCookieName storageCfg req
     pure SessionAuthContext
         { authenticated = authSess
         }
 
--- | 状態変更エンドポイント向けの Servant Cookie セッション＋CSRF トークン認証ハンドラ。
+-- | 状態変更エンドポイント向けの既定 Cookie 名 Servant Cookie セッション＋CSRF トークン認証ハンドラ。
+csrfSessionAuthHandler :: StorageConfig -> AuthHandler Wai.Request CsrfVerifiedSession
+csrfSessionAuthHandler = csrfSessionAuthHandlerWith defaultSessionCookieName
+
+-- | 状態変更エンドポイント向けの指定 Cookie 名 Servant Cookie セッション＋CSRF トークン認証ハンドラ。
 -- 先にセッション Cookie を検証 (失敗時 401) し、続いて @X-CSRF-Token@ ヘッダを
 -- 定数時間比較 ('verifyCsrfToken') で照合 (失敗時 403) する。
-csrfSessionAuthHandler :: StorageConfig -> AuthHandler Wai.Request CsrfVerifiedSession
-csrfSessionAuthHandler storageCfg = mkAuthHandler $ \ req -> do
-    authSess <- authenticateSessionRequest storageCfg req
+csrfSessionAuthHandlerWith :: CookieName -> StorageConfig -> AuthHandler Wai.Request CsrfVerifiedSession
+csrfSessionAuthHandlerWith targetCookieName storageCfg = mkAuthHandler $ \ req -> do
+    authSess <- authenticateSessionRequest targetCookieName storageCfg req
     providedCsrf <- extractAndValidateCsrfHeader (Wai.requestHeaders req)
     if verifyCsrfToken authSess.session.csrfToken providedCsrf
         then pure CsrfVerifiedSession
@@ -197,9 +211,9 @@ csrfSessionAuthHandler storageCfg = mkAuthHandler $ \ req -> do
             }
         else Servant.throwError (apiErrorToServerError invalidCsrfError)
 
-authenticateSessionRequest :: StorageConfig -> Wai.Request -> Handler AuthenticatedSession
-authenticateSessionRequest storageCfg req = do
-    rawToken <- extractValidSessionToken (Wai.requestHeaders req)
+authenticateSessionRequest :: CookieName -> StorageConfig -> Wai.Request -> Handler AuthenticatedSession
+authenticateSessionRequest targetCookieName storageCfg req = do
+    rawToken <- extractValidSessionToken targetCookieName (Wai.requestHeaders req)
     eLookup <- liftIO (Storage.withStorage storageCfg (`lookupValidSession` rawToken))
     case eLookup of
         Right (Just authSess) -> pure authSess
@@ -208,9 +222,9 @@ authenticateSessionRequest storageCfg req = do
             logIfInternalError storageErr
             Servant.throwError (apiErrorToServerError (storageErrorToApiError storageErr))
 
-extractValidSessionToken :: Http.RequestHeaders -> Handler SessionToken
-extractValidSessionToken headers =
-    case extractSessionTokenFromHeaders headers of
+extractValidSessionToken :: CookieName -> Http.RequestHeaders -> Handler SessionToken
+extractValidSessionToken targetCookieName headers =
+    case extractSessionTokenFromHeadersWith targetCookieName headers of
         Nothing -> Servant.throwError (apiErrorToServerError unauthorizedError)
         Just rawText -> case mkSessionToken rawText of
             Left _      -> Servant.throwError (apiErrorToServerError unauthorizedError)

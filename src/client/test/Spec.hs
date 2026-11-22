@@ -55,6 +55,7 @@ import           TamaTsuzura.Client.Api
     , createDocument
     , csrfHeaderName
     , defaultApiBaseUrl
+    , deriveApiBaseFromPathname
     , fetchHealth
     , getCurrentUser
     , getDocument
@@ -72,6 +73,7 @@ import           TamaTsuzura.Client.Api
     , percentEncodeQueryComponent
     , permanentDeleteDocument
     , registerUser
+    , resolveApiBaseUrl
     , restoreDocument
     , restoreDocumentRevision
     , softDeleteDocument
@@ -351,6 +353,24 @@ spec = do
             toText defaultApiBaseUrl `shouldBe` ""
             toText (mkApiBaseUrl "  /notes/// ") `shouldBe` "/notes"
             toText (mkApiBaseUrl "http://127.0.0.1:8080/") `shouldBe` "http://127.0.0.1:8080"
+
+        it "derives subdirectory API base from location pathname and prioritizes explicit configuration" $ do
+            toText (deriveApiBaseFromPathname "") `shouldBe` ""
+            toText (deriveApiBaseFromPathname "/") `shouldBe` ""
+            toText (deriveApiBaseFromPathname "///") `shouldBe` ""
+            toText (deriveApiBaseFromPathname "/index.html") `shouldBe` ""
+            toText (deriveApiBaseFromPathname "editor/index.html") `shouldBe` ""
+            toText (deriveApiBaseFromPathname "/editor/") `shouldBe` "/editor"
+            toText (deriveApiBaseFromPathname "//editor/") `shouldBe` "/editor"
+            toText (deriveApiBaseFromPathname "//evil.com/index.html") `shouldBe` "/evil.com"
+            toText (deriveApiBaseFromPathname "/editor/index.html") `shouldBe` "/editor"
+            toText (deriveApiBaseFromPathname "/tools/editor/index.html?doc=1#top") `shouldBe` "/tools/editor"
+            toText (resolveApiBaseUrl "" "/editor/") `shouldBe` "/editor"
+            toText (resolveApiBaseUrl "   " "/editor/index.html") `shouldBe` "/editor"
+            toText (resolveApiBaseUrl "/" "/editor/") `shouldBe` ""
+            toText (resolveApiBaseUrl "/custom/" "/editor/") `shouldBe` "/custom"
+            toText (resolveApiBaseUrl "http://127.0.0.1:8080/" "/editor/") `shouldBe` "http://127.0.0.1:8080"
+            (buildHealthRequest (resolveApiBaseUrl "" "/editor/")).url `shouldBe` "/editor/api/health"
 
         it "percent-encodes UTF-8 Japanese and reserved query characters" $ do
             percentEncodeQueryComponent "abc-123_.~" `shouldBe` "abc-123_.~"

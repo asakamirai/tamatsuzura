@@ -9,6 +9,8 @@ module TamaTsuzura.Client.Api
       ApiBaseUrl
     , defaultApiBaseUrl
     , mkApiBaseUrl
+    , deriveApiBaseFromPathname
+    , resolveApiBaseUrl
     , csrfHeaderName
     , HttpMethod(..)
     , HttpRequest(..)
@@ -130,6 +132,35 @@ defaultApiBaseUrl = ApiBaseUrl ""
 -- | 文字列の前後の空白と末尾のスラッシュを正規化して 'ApiBaseUrl' を構築する。
 mkApiBaseUrl :: Text -> ApiBaseUrl
 mkApiBaseUrl raw = ApiBaseUrl (Txt.dropWhileEnd (== '/') (Txt.strip raw))
+
+-- | ブラウザの現在パス (@window.location.pathname@) から API ベース URL を導出する。
+-- サブディレクトリ配置 (例: @"/editor/"@ や @"/editor/index.html"@) でもビルド済み静的資産を
+-- 環境別に書き換えることなく @/editor/api/...@ へ自動接続できるよう、最後の @/@ より前の
+-- ディレクトリ部分を取り出して正規化する。ルート直下 (@"/"@, @"/index.html"@) や非絶対パスは空文字となり、
+-- 先頭の連続スラッシュ (@"//editor/"@ 等) は単一スラッシュへ正規化してプロトコル相対 URL の生成を防ぐ。
+deriveApiBaseFromPathname :: Text -> ApiBaseUrl
+deriveApiBaseFromPathname rawPathname =
+    let pathOnly :: Text
+        pathOnly = Txt.takeWhile (\ ch -> ch /= '?' && ch /= '#') (Txt.strip rawPathname)
+    in  case Txt.uncons pathOnly of
+            Just ('/', _) ->
+                let normalizedPath :: Text
+                    normalizedPath = "/" <> Txt.dropWhile (== '/') pathOnly
+
+                    (dirWithSlash, _) = Txt.breakOnEnd "/" normalizedPath
+                in  mkApiBaseUrl dirWithSlash
+            _ -> defaultApiBaseUrl
+
+-- | 明示設定 (@\<meta name="tamatsuzura-api-base"\>@ 等) と現在のブラウザパスから
+-- 最終的な 'ApiBaseUrl' を解決する。明示設定が空でない場合は明示設定を優先し、
+-- 空の場合は 'deriveApiBaseFromPathname' へフォールバックする。
+resolveApiBaseUrl :: Text -> Text -> ApiBaseUrl
+resolveApiBaseUrl configuredBase locationPathname
+    | Txt.null trimmed = deriveApiBaseFromPathname locationPathname
+    | otherwise        = mkApiBaseUrl trimmed
+  where
+    trimmed :: Text
+    trimmed = Txt.strip configuredBase
 
 -- | 状態変更 API リクエストへ添付する CSRF トークン HTTP ヘッダ名 (@X-CSRF-Token@)。
 csrfHeaderName :: Text

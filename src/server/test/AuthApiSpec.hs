@@ -47,9 +47,15 @@ import           TamaTsuzura.Server.Auth.Cookie
     , CookieSecureMode(..)
     , RegistrationPolicy(..)
     , buildClearSessionCookieHeader
+    , buildClearSessionCookieHeaderWith
     , buildSessionCookieHeader
+    , buildSessionCookieHeaderWith
+    , cookieNameText
     , defaultAuthConfig
     , extractSessionTokenFromHeaders
+    , extractSessionTokenFromHeadersWith
+    , maxCookieNameLength
+    , mkCookieName
     , parseCookieHeader
     , sessionCookieName
     )
@@ -134,6 +140,84 @@ cookieUtilSpec = describe "Session cookie parsing and Set-Cookie formatting" $ d
         neverHttps `shouldSatisfy` (not . Txt.isInfixOf "Secure")
         clearHttps `shouldBe` "tamatsuzura_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Secure"
         clearHttp `shouldBe` "tamatsuzura_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+
+    it "validates custom CookieName boundaries and isolates custom session cookies" $ do
+        customName <- mustRight (mkCookieName "  editor_app.v1-sess  ")
+        cookieNameText customName `shouldBe` "editor_app.v1-sess"
+        toText customName `shouldBe` "editor_app.v1-sess"
+        oneCharName <- mustRight (mkCookieName "a")
+        cookieNameText oneCharName `shouldBe` "a"
+        maxLenName <- mustRight (mkCookieName (Txt.replicate maxCookieNameLength "a"))
+        Txt.length (cookieNameText maxLenName) `shouldBe` maxCookieNameLength
+        mkCookieName "" `shouldSatisfy` isLeftEither
+        mkCookieName "   " `shouldSatisfy` isLeftEither
+        mkCookieName "my_cookie\n" `shouldSatisfy` isLeftEither
+        mkCookieName "my\rcookie" `shouldSatisfy` isLeftEither
+        mkCookieName (Txt.replicate (maxCookieNameLength + 1) "a") `shouldSatisfy` isLeftEither
+        mkCookieName "bad;name" `shouldSatisfy` isLeftEither
+        mkCookieName "bad=name" `shouldSatisfy` isLeftEither
+        mkCookieName "bad name" `shouldSatisfy` isLeftEither
+        mkCookieName "日本語" `shouldSatisfy` isLeftEither
+
+        tok <- mustRight (mkSessionToken (Txt.replicate 43 "b"))
+        ttl <- mustRight (mkSessionTtlSeconds 1800)
+        buildSessionCookieHeaderWith customName CookieSecureNever False ttl tok
+            `shouldBe` ("editor_app.v1-sess=" <> Txt.replicate 43 "b" <> "; Path=/; HttpOnly; SameSite=Lax; Max-Age=1800")
+        buildClearSessionCookieHeaderWith customName CookieSecureNever False
+            `shouldBe` "editor_app.v1-sess=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+        extractSessionTokenFromHeadersWith customName [(Http.hCookie, "tamatsuzura_session=other; editor_app.v1-sess=mine")]
+            `shouldBe` Just "mine"
+        extractSessionTokenFromHeadersWith customName [(Http.hCookie, "tamatsuzura_session=other")]
+            `shouldBe` Nothing
+
+        let customAuthCfg :: AuthConfig
+            customAuthCfg = defaultFastAuthConfig { cookieName = customName }
+        withFastTestApp customAuthCfg $ \ app _ -> do
+            resReg <- sendRequest app Http.methodPost "/api/auth/register" [] (Just "{\"username\":\"custom_ck_user\",\"password\":\"correct-horse-battery\"}")
+            assertStatusCode 201 resReg
+            setCookieHdr <- extractSetCookieHeader resReg
+            setCookieHdr `shouldSatisfy` Txt.isPrefixOf "editor_app.v1-sess="
+            cookiePairVal <- extractCookiePair setCookieHdr
+
+            -- カスタム Cookie 名では /api/auth/me が成功し、既定 Cookie 名へ差し替えると 401 になる
+            resMeOk <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookiePairVal)] Nothing
+            assertStatusCode 200 resMeOk
+
+            let wrongNameCookie :: ByteString
+                wrongNameCookie = "tamatsuzura_session=" <> BS8.drop 1 (BS8.dropWhile (/= '=') cookiePairVal)
+            resMeWrong <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, wrongNameCookie)] Nothing
+            assertStatusCode 401 resMeWrong
+
+            -- 再ログイン時はカスタム Cookie 名の旧セッションが失効し、新しいカスタム Cookie が発行される
+            resLogin <- sendRequest app Http.methodPost "/api/auth/login"
+                [(Http.hCookie, "tamatsuzura_session=unrelated; " <> cookiePairVal)]
+                (Just "{\"username\":\"custom_ck_user\",\"password\":\"correct-horse-battery\"}")
+            assertStatusCode 200 resLogin
+            loginSetCookieHdr <- extractSetCookieHeader resLogin
+            loginSetCookieHdr `shouldSatisfy` Txt.isPrefixOf "editor_app.v1-sess="
+            rotatedCookiePair <- extractCookiePair loginSetCookieHdr
+            loginBody <- decodeBody resLogin :: IO AuthSessionResponse
+            (rotatedCookiePair /= cookiePairVal) `shouldBe` True
+
+            resOldMe <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookiePairVal)] Nothing
+            assertStatusCode 401 resOldMe
+
+            resNewMe <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, rotatedCookiePair)] Nothing
+            assertStatusCode 200 resNewMe
+
+            -- ログアウト時はカスタム Cookie 名がクリアされる
+            resLogout <- sendRequest app Http.methodPost "/api/auth/logout"
+                [ (Http.hCookie, rotatedCookiePair)
+                , (csrfHeaderName, TxtEnc.encodeUtf8 (toText loginBody.csrfToken))
+                ]
+                Nothing
+            assertStatusCode 204 resLogout
+            clearHdr <- extractSetCookieHeader resLogout
+            clearHdr `shouldSatisfy` Txt.isPrefixOf "editor_app.v1-sess=;"
+  where
+    isLeftEither :: Either a b -> Bool
+    isLeftEither (Left _)  = True
+    isLeftEither (Right _) = False
 
 originValidationSpec :: Spec
 originValidationSpec = describe "Origin / Referer / Sec-Fetch-Site / Proxy HTTPS validation" $ do

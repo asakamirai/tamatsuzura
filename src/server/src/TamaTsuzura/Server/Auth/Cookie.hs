@@ -1,11 +1,18 @@
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Server.Auth.Cookie
     ( -- * 認証設定・ポリシー型
       RegistrationPolicy(..)
     , CookieSecureMode(..)
+    , CookieName
+    , maxCookieNameLength
+    , defaultSessionCookieName
+    , mkCookieName
+    , cookieNameBytes
+    , cookieNameText
     , AuthConfig(..)
     , defaultAuthConfig
       -- * セッション Cookie 定数・判定
@@ -14,9 +21,13 @@ module TamaTsuzura.Server.Auth.Cookie
       -- * Cookie ヘッダ解析・生成
     , parseCookieHeader
     , extractSessionTokenFromHeaders
+    , extractSessionTokenFromHeadersWith
     , extractSessionTokenFromCookieValue
+    , extractSessionTokenFromCookieValueWith
     , buildSessionCookieHeader
+    , buildSessionCookieHeaderWith
     , buildClearSessionCookieHeader
+    , buildClearSessionCookieHeaderWith
     ) where
 
 import           Data.ByteString                (ByteString)
@@ -28,6 +39,7 @@ import           Data.Text                      (Text)
 import qualified Data.Text                      as Txt
 import qualified Data.Text.Encoding             as TxtEnc
 import qualified Network.HTTP.Types             as Http
+import           TamaTsuzura.Common.Text        (ToText(..))
 import           TamaTsuzura.Server.Auth.Crypto
     ( PasswordHashParams
     , SessionToken
@@ -59,6 +71,59 @@ data CookieSecureMode
       -- ^ @Secure@ 属性を付与しない (ローカル HTTP 開発専用)
     deriving (Eq, Show)
 
+-- | 検証済みのセッション Cookie 名。
+-- 同一オリジン配下に複数アプリを配置する共有ホスティング等で Cookie 衝突を避けるため、
+-- RFC 6265 トークンの安全な部分集合 (@[A-Za-z0-9._-]@、1〜64 文字) のみを許可する。
+-- @__Host-@ / @__Secure-@ プレフィックスを利用する場合はブラウザ要件により HTTPS + @Secure@ 属性が必須となる。
+-- 不正な Cookie 名 (CRLF・セミコロン・空白等) の混入を型レベルで排除するためコンストラクタは非公開とする。
+newtype CookieName = CookieName
+    { unWrap :: ByteString
+    } deriving (Eq, Ord)
+
+instance ToText CookieName where
+    toText = cookieNameText
+
+instance Show CookieName where
+    show = Txt.unpack . toText
+
+-- | セッション Cookie 名の最大文字数 (64 文字)。
+maxCookieNameLength :: Int
+maxCookieNameLength = 64
+
+-- | 既定のセッション Cookie 名 (@tamatsuzura_session@)。
+defaultSessionCookieName :: CookieName
+defaultSessionCookieName = CookieName "tamatsuzura_session"
+
+-- | 文字列を検証して 'CookieName' を構築するスマートコンストラクタ。
+-- 制御文字を拒否し、英数字および @-@ / @_@ / @.@ のみからなる 1〜64 文字を許可する。
+mkCookieName :: Text -> Either Text CookieName
+mkCookieName raw
+    | Txt.any Char.isControl raw =
+        Left "Cookie name must not contain control characters"
+    | Txt.null trimmed =
+        Left "Cookie name must not be empty"
+    | Txt.length trimmed > maxCookieNameLength =
+        Left ("Cookie name must be at most " <> Txt.pack (show maxCookieNameLength) <> " characters")
+    | not (Txt.all isAllowedCookieNameChar trimmed) =
+        Left ("Cookie name contains invalid characters (allowed: A-Z, a-z, 0-9, '-', '_', '.'): " <> trimmed)
+    | otherwise =
+        Right (CookieName (TxtEnc.encodeUtf8 trimmed))
+  where
+    trimmed :: Text
+    trimmed = Txt.strip raw
+
+    isAllowedCookieNameChar :: Char -> Bool
+    isAllowedCookieNameChar ch =
+        (Char.isAscii ch && Char.isAlphaNum ch) || ch == '-' || ch == '_' || ch == '.'
+
+-- | 検証済み 'CookieName' から生の ASCII 'ByteString' を取り出す。
+cookieNameBytes :: CookieName -> ByteString
+cookieNameBytes name = name.unWrap
+
+-- | 検証済み 'CookieName' から 'Text' を取り出す。
+cookieNameText :: CookieName -> Text
+cookieNameText name = TxtEnc.decodeLatin1 name.unWrap
+
 -- | 認証・セッション・CSRF・登録ポリシーを束ねるサーバ認証設定。
 data AuthConfig = AuthConfig
     { registrationPolicy :: !RegistrationPolicy
@@ -67,6 +132,8 @@ data AuthConfig = AuthConfig
       -- ^ SQLite セッションおよび Cookie @Max-Age@ の有効期間
     , cookieSecureMode   :: !CookieSecureMode
       -- ^ Cookie @Secure@ 属性の付与モード
+    , cookieName         :: !CookieName
+      -- ^ セッション Cookie の名称 (既定値: @tamatsuzura_session@)
     , passwordHashParams :: !PasswordHashParams
       -- ^ Argon2id パスワードハッシュ化コストパラメータ
     , trustProxyHeaders  :: !Bool
@@ -79,13 +146,14 @@ defaultAuthConfig = AuthConfig
     { registrationPolicy = RegistrationOpen
     , sessionTtl         = defaultSessionTtlSeconds
     , cookieSecureMode   = CookieSecureAuto
+    , cookieName         = defaultSessionCookieName
     , passwordHashParams = defaultPasswordHashParams
     , trustProxyHeaders  = False
     }
 
--- | セッション Cookie の名称 (@tamatsuzura_session@)。
+-- | 既定のセッション Cookie 名のバイト列表現 (@tamatsuzura_session@)。
 sessionCookieName :: ByteString
-sessionCookieName = "tamatsuzura_session"
+sessionCookieName = cookieNameBytes defaultSessionCookieName
 
 -- | 'CookieSecureMode' とリクエストの HTTPS 判定から、@Secure@ 属性を付与すべきかを返す。
 shouldSetSecureCookie :: CookieSecureMode -> Bool -> Bool
@@ -122,39 +190,59 @@ parseCookieHeader raw =
             BS.take (BS.length bs - 2) (BS.drop 1 bs)
         | otherwise = bs
 
--- | HTTP リクエストヘッダ一覧から最初の @tamatsuzura_session@ Cookie 値を抽出する。
+-- | HTTP リクエストヘッダ一覧から最初の既定セッション Cookie (@tamatsuzura_session@) 値を抽出する。
 -- HTTP/2 等で複数の @Cookie@ ヘッダが分割送信された場合にも対応する。
 extractSessionTokenFromHeaders :: Http.RequestHeaders -> Maybe Text
-extractSessionTokenFromHeaders headers =
+extractSessionTokenFromHeaders = extractSessionTokenFromHeadersWith defaultSessionCookieName
+
+-- | HTTP リクエストヘッダ一覧から指定した 'CookieName' に一致する最初のセッション Cookie 値を抽出する。
+-- HTTP/2 等で複数の @Cookie@ ヘッダが分割送信された場合にも対応する。
+extractSessionTokenFromHeadersWith :: CookieName -> Http.RequestHeaders -> Maybe Text
+extractSessionTokenFromHeadersWith targetName headers =
     listToMaybe (mapMaybe extractFromCookieHeader headers)
   where
     extractFromCookieHeader :: Http.Header -> Maybe Text
     extractFromCookieHeader (headerName, headerVal)
-        | headerName == Http.hCookie = extractSessionTokenFromCookieValue headerVal
+        | headerName == Http.hCookie = extractSessionTokenFromCookieValueWith targetName headerVal
         | otherwise                  = Nothing
 
--- | 単一の @Cookie@ ヘッダ値から @tamatsuzura_session@ の生トークン文字列を抽出する。
+-- | 単一の @Cookie@ ヘッダ値から既定セッション Cookie (@tamatsuzura_session@) の生トークン文字列を抽出する。
 -- 非 UTF-8 バイト列を含む場合は安全に 'Nothing' を返す。
 extractSessionTokenFromCookieValue :: ByteString -> Maybe Text
-extractSessionTokenFromCookieValue rawHeader =
-    case lookup sessionCookieName (parseCookieHeader rawHeader) of
+extractSessionTokenFromCookieValue = extractSessionTokenFromCookieValueWith defaultSessionCookieName
+
+-- | 単一の @Cookie@ ヘッダ値から指定した 'CookieName' の生トークン文字列を抽出する。
+-- 非 UTF-8 バイト列を含む場合は安全に 'Nothing' を返す。
+extractSessionTokenFromCookieValueWith :: CookieName -> ByteString -> Maybe Text
+extractSessionTokenFromCookieValueWith targetName rawHeader =
+    case lookup (cookieNameBytes targetName) (parseCookieHeader rawHeader) of
         Nothing -> Nothing
         Just val -> case TxtEnc.decodeUtf8' val of
             Left _    -> Nothing
             Right txt -> Just txt
 
--- | ログイン・新規登録成功時に返却する @Set-Cookie@ ヘッダ値を生成する。
--- @HttpOnly@, @SameSite=Lax@, @Path=/@, @Max-Age=<ttl>@ を必ず付与し、
--- HTTPS 判定および 'CookieSecureMode' に応じて @Secure@ を付与する。
+-- | ログイン・新規登録成功時に返却する既定 Cookie 名の @Set-Cookie@ ヘッダ値を生成する。
 buildSessionCookieHeader ::
        CookieSecureMode
     -> Bool
     -> SessionTtlSeconds
     -> SessionToken
     -> Text
-buildSessionCookieHeader secureMode isHttps ttl rawToken =
+buildSessionCookieHeader = buildSessionCookieHeaderWith defaultSessionCookieName
+
+-- | ログイン・新規登録成功時に返却する指定 Cookie 名の @Set-Cookie@ ヘッダ値を生成する。
+-- @HttpOnly@, @SameSite=Lax@, @Path=/@, @Max-Age=<ttl>@ を必ず付与し、
+-- HTTPS 判定および 'CookieSecureMode' に応じて @Secure@ を付与する。
+buildSessionCookieHeaderWith ::
+       CookieName
+    -> CookieSecureMode
+    -> Bool
+    -> SessionTtlSeconds
+    -> SessionToken
+    -> Text
+buildSessionCookieHeaderWith targetName secureMode isHttps ttl rawToken =
     Txt.intercalate "; " $
-        [ TxtEnc.decodeLatin1 sessionCookieName <> "=" <> sessionTokenRawText rawToken
+        [ cookieNameText targetName <> "=" <> sessionTokenRawText rawToken
         , "Path=/"
         , "HttpOnly"
         , "SameSite=Lax"
@@ -166,12 +254,16 @@ buildSessionCookieHeader secureMode isHttps ttl rawToken =
         | shouldSetSecureCookie secureMode isHttps = ["Secure"]
         | otherwise                                = []
 
--- | ログアウト時にセッション Cookie を即時削除するための @Set-Cookie@ ヘッダ値を生成する。
--- ブラウザ互換性のため @Max-Age=0@ と @Expires=Thu, 01 Jan 1970 00:00:00 GMT@ の双方を設定する。
+-- | ログアウト時に既定セッション Cookie を即時削除するための @Set-Cookie@ ヘッダ値を生成する。
 buildClearSessionCookieHeader :: CookieSecureMode -> Bool -> Text
-buildClearSessionCookieHeader secureMode isHttps =
+buildClearSessionCookieHeader = buildClearSessionCookieHeaderWith defaultSessionCookieName
+
+-- | ログアウト時に指定セッション Cookie を即時削除するための @Set-Cookie@ ヘッダ値を生成する。
+-- ブラウザ互換性のため @Max-Age=0@ と @Expires=Thu, 01 Jan 1970 00:00:00 GMT@ の双方を設定する。
+buildClearSessionCookieHeaderWith :: CookieName -> CookieSecureMode -> Bool -> Text
+buildClearSessionCookieHeaderWith targetName secureMode isHttps =
     Txt.intercalate "; " $
-        [ TxtEnc.decodeLatin1 sessionCookieName <> "="
+        [ cookieNameText targetName <> "="
         , "Path=/"
         , "HttpOnly"
         , "SameSite=Lax"

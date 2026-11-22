@@ -19,6 +19,7 @@ module TamaTsuzura.Server.Config
     , envAllowRegistration
     , envSessionTtlSeconds
     , envCookieSecure
+    , envCookieName
     , envTrustProxyHeaders
     , envHttps
     , envRequestScheme
@@ -46,9 +47,13 @@ import qualified System.OsPath                    as OS
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Auth.Cookie
     ( AuthConfig(..)
+    , CookieName
     , CookieSecureMode(..)
     , RegistrationPolicy(..)
+    , cookieNameText
     , defaultAuthConfig
+    , defaultSessionCookieName
+    , mkCookieName
     )
 import           TamaTsuzura.Server.Auth.Crypto   (defaultPasswordHashParams)
 import           TamaTsuzura.Server.Storage.Auth
@@ -124,6 +129,10 @@ envSessionTtlSeconds = "TAMATSUZURA_SESSION_TTL_SECONDS"
 -- | セッション Cookie の @Secure@ 属性付与方針 (@auto@ / @always@ / @never@、既定 @auto@) を指定する環境変数名。
 envCookieSecure :: String
 envCookieSecure = "TAMATSUZURA_COOKIE_SECURE"
+
+-- | セッション Cookie 名 (既定 @tamatsuzura_session@) を指定する環境変数名。
+envCookieName :: String
+envCookieName = "TAMATSUZURA_COOKIE_NAME"
 
 -- | リバースプロキシの @X-Forwarded-Proto@ / @X-Forwarded-Host@ を信頼するか (@true@ / @false@、既定 @false@) を指定する環境変数名。
 envTrustProxyHeaders :: String
@@ -260,15 +269,36 @@ resolveAuthConfig envList = do
     regPolicy <- resolveRegistrationPolicy (lookup envAllowRegistration envList)
     ttl       <- resolveSessionTtl (lookup envSessionTtlSeconds envList)
     secMode   <- resolveCookieSecure (lookup envCookieSecure envList)
+    ckName    <- resolveCookieName (lookup envCookieName envList)
+    validateCookiePrefixCompatibility secMode ckName
     trustHdrs <- resolveTrustProxy (lookup envTrustProxyHeaders envList)
     Right AuthConfig
         { registrationPolicy = regPolicy
         , sessionTtl         = ttl
         , cookieSecureMode   = secMode
+        , cookieName         = ckName
         , passwordHashParams = defaultPasswordHashParams
         , trustProxyHeaders  = trustHdrs
         }
   where
+    validateCookiePrefixCompatibility :: CookieSecureMode -> CookieName -> Either Text ()
+    validateCookiePrefixCompatibility CookieSecureNever name
+        | requiresSecurePrefix (cookieNameText name) =
+            Left
+                ( "Invalid combination: "
+                    <> Txt.pack envCookieName
+                    <> " with __Host- or __Secure- prefix cannot be used with "
+                    <> Txt.pack envCookieSecure
+                    <> "=never"
+                )
+        | otherwise = Right ()
+    validateCookiePrefixCompatibility _ _ = Right ()
+
+    requiresSecurePrefix :: Text -> Bool
+    requiresSecurePrefix rawName =
+        let lowered :: Text
+            lowered = Txt.toLower rawName
+        in  Txt.isPrefixOf "__host-" lowered || Txt.isPrefixOf "__secure-" lowered
     resolveRegistrationPolicy :: Maybe String -> Either Text RegistrationPolicy
     resolveRegistrationPolicy Nothing    = Right defaultAuthConfig.registrationPolicy
     resolveRegistrationPolicy (Just raw) = do
@@ -293,6 +323,19 @@ resolveAuthConfig envList = do
                     <> Txt.pack raw
                     <> " (expected \"auto\", \"always\", or \"never\")"
                 )
+
+    resolveCookieName :: Maybe String -> Either Text CookieName
+    resolveCookieName Nothing    = Right defaultSessionCookieName
+    resolveCookieName (Just raw) =
+        case mkCookieName (Txt.pack raw) of
+            Right name -> Right name
+            Left err ->
+                Left
+                    ( "Invalid "
+                        <> Txt.pack envCookieName
+                        <> " value: "
+                        <> err
+                    )
 
     resolveTrustProxy :: Maybe String -> Either Text Bool
     resolveTrustProxy Nothing    = Right defaultAuthConfig.trustProxyHeaders

@@ -105,11 +105,12 @@ import           TamaTsuzura.Server.Api
     )
 import           TamaTsuzura.Server.Auth.Cookie
     ( AuthConfig(..)
+    , CookieName
     , RegistrationPolicy(..)
-    , buildClearSessionCookieHeader
-    , buildSessionCookieHeader
+    , buildClearSessionCookieHeaderWith
+    , buildSessionCookieHeaderWith
     , defaultAuthConfig
-    , extractSessionTokenFromCookieValue
+    , extractSessionTokenFromCookieValueWith
     )
 import           TamaTsuzura.Server.Auth.Crypto
     ( SessionTokenHash
@@ -120,12 +121,12 @@ import           TamaTsuzura.Server.Auth.Crypto
     , verifyPassword
     )
 import           TamaTsuzura.Server.Auth.Middleware
-    ( csrfSessionAuthHandler
+    ( csrfSessionAuthHandlerWith
     , noStoreCacheMiddleware
     , normalizeCookieHeadersMiddleware
     , normalizeRequestSecurityMiddleware
     , originCheckMiddleware
-    , sessionAuthHandler
+    , sessionAuthHandlerWith
     )
 import           TamaTsuzura.Server.Config
     ( CgiConfig(..)
@@ -183,8 +184,8 @@ mkApplicationWithAuth authCfg storageCfg =
         $ Servant.serveWithContext
             tamaTsuzuraApiProxy
             ( apiErrorFormatters
-                :. sessionAuthHandler storageCfg
-                :. csrfSessionAuthHandler storageCfg
+                :. sessionAuthHandlerWith authCfg.cookieName storageCfg
+                :. csrfSessionAuthHandlerWith authCfg.cookieName storageCfg
                 :. EmptyContext
             )
             (serverHandlers authCfg storageCfg)
@@ -436,7 +437,7 @@ handleRegister authCfg storageCfg isSec mCookieHdr req = do
             Servant.throwError (apiErrorToServerError internalServerError)
 
     let mOldSessionHash :: Maybe SessionTokenHash
-        mOldSessionHash = extractPreviousSessionHash mCookieHdr
+        mOldSessionHash = extractPreviousSessionHash authCfg.cookieName mCookieHdr
 
     (storedUser, rawToken, storedSession) <- runStorage storageCfg $ \ handle ->
         registerUserWithSession
@@ -448,7 +449,7 @@ handleRegister authCfg storageCfg isSec mCookieHdr req = do
             mOldSessionHash
 
     let cookieHeader :: Text
-        cookieHeader = buildSessionCookieHeader authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken
+        cookieHeader = buildSessionCookieHeaderWith authCfg.cookieName authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken
     pure $ Servant.addHeader cookieHeader AuthSessionResponse
         { user      = storedUser.profile
         , csrfToken = storedSession.csrfToken
@@ -474,13 +475,13 @@ handleLogin authCfg storageCfg isSec mCookieHdr req = do
                 else Servant.throwError (apiErrorToServerError invalidCredentialsError)
 
     let mOldSessionHash :: Maybe SessionTokenHash
-        mOldSessionHash = extractPreviousSessionHash mCookieHdr
+        mOldSessionHash = extractPreviousSessionHash authCfg.cookieName mCookieHdr
 
     (rawToken, storedSession) <- runStorage storageCfg $ \ handle ->
         rotateLoginSession handle storedUser.profile.id authCfg.sessionTtl mOldSessionHash
 
     let cookieHeader :: Text
-        cookieHeader = buildSessionCookieHeader authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken
+        cookieHeader = buildSessionCookieHeaderWith authCfg.cookieName authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken
     pure $ Servant.addHeader cookieHeader AuthSessionResponse
         { user      = storedUser.profile
         , csrfToken = storedSession.csrfToken
@@ -495,7 +496,7 @@ handleLogout ::
 handleLogout authCfg storageCfg csrfSession isSec = do
     () <- runStorage storageCfg (`logoutSession` csrfSession.authenticated.session.tokenHash)
     let clearHeader :: Text
-        clearHeader = buildClearSessionCookieHeader authCfg.cookieSecureMode (isSec == Secure)
+        clearHeader = buildClearSessionCookieHeaderWith authCfg.cookieName authCfg.cookieSecureMode (isSec == Secure)
     pure (Servant.addHeader clearHeader NoContent)
 
 handleMe :: SessionAuthContext -> Handler AuthSessionResponse
@@ -679,10 +680,10 @@ handleListFolders :: StorageConfig -> SessionAuthContext -> Handler FolderListRe
 handleListFolders storageCfg sessionCtx =
     runStorage storageCfg (`Storage.listFolders` sessionCtx.authenticated.user.id)
 
-extractPreviousSessionHash :: Maybe RawCookieHeader -> Maybe SessionTokenHash
-extractPreviousSessionHash Nothing = Nothing
-extractPreviousSessionHash (Just rawHdr) =
-    case extractSessionTokenFromCookieValue rawHdr.unWrap of
+extractPreviousSessionHash :: CookieName -> Maybe RawCookieHeader -> Maybe SessionTokenHash
+extractPreviousSessionHash _ Nothing = Nothing
+extractPreviousSessionHash targetCookieName (Just rawHdr) =
+    case extractSessionTokenFromCookieValueWith targetCookieName rawHdr.unWrap of
         Nothing -> Nothing
         Just rawTokText -> case mkSessionToken rawTokText of
             Left _       -> Nothing

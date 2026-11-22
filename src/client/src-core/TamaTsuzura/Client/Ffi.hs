@@ -12,6 +12,7 @@ module TamaTsuzura.Client.Ffi
       -- * ブラウザ JSFFI エンドポイント
     , fetchRaw
     , readConfiguredApiBaseUrl
+    , readLocationPathname
     ) where
 
 import           Data.Aeson            (FromJSON(..), ToJSON(..))
@@ -115,6 +116,10 @@ foreign import javascript safe
 foreign import javascript unsafe
     "(() => { if (typeof globalThis.__TAMATSUZURA_API_BASE__ === 'string') { return globalThis.__TAMATSUZURA_API_BASE__; } if (typeof document !== 'undefined' && document.querySelector) { const meta = document.querySelector('meta[name=\"tamatsuzura-api-base\"]'); if (meta && typeof meta.content === 'string') { return meta.content; } } return ''; })()"
     jsReadApiBaseUrl :: IO JSVal
+
+foreign import javascript unsafe
+    "(() => { if (typeof window !== 'undefined' && window.location && typeof window.location.pathname === 'string') { return window.location.pathname; } return ''; })()"
+    jsReadLocationPathname :: IO JSVal
 #endif
 
 -- | ブラウザの Fetch API 経由で生 HTTP リクエストを実行する。
@@ -149,4 +154,18 @@ readConfiguredApiBaseUrl = do
         Just txt -> txt
 #else
 readConfiguredApiBaseUrl = pure ""
+#endif
+
+-- | ブラウザの現在パス (@window.location.pathname@) を読み取る。
+-- サブディレクトリ配置時の API ベース URL 自動解決に使用し、ネイティブビルド時は空文字を返す。
+readLocationPathname :: IO Text
+#ifdef WASM
+readLocationPathname = do
+    rawVal  <- jsReadLocationPathname
+    mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+    pure $ case mRawTxt of
+        Nothing  -> ""
+        Just txt -> txt
+#else
+readLocationPathname = pure ""
 #endif
