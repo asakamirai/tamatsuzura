@@ -8,6 +8,7 @@ module TamaTsuzura.Client.View
     , displayTitle
     , displayUserLabel
     , formatUtcTimestamp
+    , formatLocalTimestamp
     , formatSearchMatchCounter
     ) where
 
@@ -19,6 +20,7 @@ import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           Data.Time.Clock                 (UTCTime)
 import           Data.Time.Format                (defaultTimeLocale, formatTime)
+import           Data.Time.LocalTime             (minutesToTimeZone, utcToZonedTime)
 import           Miso                            (Attribute, Checked(..), View, boolProp, text, textProp)
 import qualified Miso.Html.Element               as H
 import qualified Miso.Html.Event                 as HE
@@ -52,10 +54,13 @@ import           TamaTsuzura.Client.EditorBridge (EditorStats(..))
 import           TamaTsuzura.Client.I18n         (UiMessages(..), formatDocumentFormat, formatExtensionCategory)
 import           TamaTsuzura.Client.Markdown     (MarkdownBlock, parseMarkdown, renderMarkdownBlocks)
 import           TamaTsuzura.Client.OfflineSync
-    ( NetworkStatus(..)
+    ( DisplaySettings(..)
+    , EditorFontSize(..)
+    , NetworkStatus(..)
     , PendingSyncSave(..)
     , SyncConflict(..)
     , SyncStatus(..)
+    , ThemeMode(..)
     , computeSyncStatus
     , isLocalDocumentId
     , isMergeableConflict
@@ -116,6 +121,9 @@ viewClient :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewClient msgs state =
     H.div_ [ HP.class_ (ms appClass) ]
         [ viewHeader msgs state
+        , if state.displaySettingsOpen
+            then viewDisplaySettingsBar msgs state.displaySettings
+            else H.div_ [ HP.class_ "tt-slot-empty" ] []
         , viewNotifications msgs state
         , viewMainBody msgs state
         , viewModals msgs state
@@ -295,6 +303,58 @@ viewAuthScreen msgs form =
                 ]
             ]
 
+viewDisplaySettingsBar ::
+       UiMessages
+    -> DisplaySettings
+    -> View () () ClientState ClientAction
+viewDisplaySettingsBar msgs ds =
+    H.div_ [ HP.class_ "tt-display-settings-bar", HP.role_ "region", HP.aria_ "label" (ms msgs.actionDisplaySettings) ]
+        [ H.div_ [ HP.class_ "tt-display-setting-group" ]
+            [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayThemeLabel) ]
+            , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                [ themeBtn ThemeSystem msgs.displayThemeSystem
+                , themeBtn ThemeLight  msgs.displayThemeLight
+                , themeBtn ThemeDark   msgs.displayThemeDark
+                ]
+            ]
+        , H.div_ [ HP.class_ "tt-display-setting-group" ]
+            [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayFontSizeLabel) ]
+            , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                [ sizeBtn FontSmall  msgs.displayFontSmall
+                , sizeBtn FontMedium msgs.displayFontMedium
+                , sizeBtn FontLarge  msgs.displayFontLarge
+                ]
+            ]
+        ]
+  where
+    themeBtn :: ThemeMode -> Text -> View () () ClientState ClientAction
+    themeBtn mode labelTxt =
+        let active :: Bool
+            active = ds.theme == mode
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.aria_ "pressed" (if active then "true" else "false")
+                , HE.onClick (SetThemeMode mode)
+                ]
+                [ text (ms labelTxt) ]
+
+    sizeBtn :: EditorFontSize -> Text -> View () () ClientState ClientAction
+    sizeBtn sz labelTxt =
+        let active :: Bool
+            active = ds.fontSize == sz
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.aria_ "pressed" (if active then "true" else "false")
+                , HE.onClick (SetEditorFontSize sz)
+                ]
+                [ text (ms labelTxt) ]
+
 viewHeader :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewHeader msgs state =
     H.header_ [ HP.class_ "tt-header" ]
@@ -305,10 +365,24 @@ viewHeader msgs state =
         , H.div_ [ HP.class_ "tt-header-actions" ]
             ( [ viewConnectionBadge msgs state.networkStatus state.connectionStatus ]
                 <> viewSyncStatusIndicator msgs state
+                <> [ displaySettingsToggleBtn ]
                 <> headerAuthActions
             )
         ]
   where
+    displaySettingsToggleBtn :: View () () ClientState ClientAction
+    displaySettingsToggleBtn =
+        let cls :: Text
+            cls = if state.displaySettingsOpen
+                then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active"
+                else "tt-btn tt-btn-secondary tt-btn-compact"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.aria_ "expanded" (if state.displaySettingsOpen then "true" else "false")
+                , HE.onClick ToggleDisplaySettings
+                ]
+                [ text (ms msgs.actionDisplaySettings) ]
     headerAuthActions :: [View () () ClientState ClientAction]
     headerAuthActions = case state.authState of
         AuthAuthenticated session ->
@@ -812,7 +886,7 @@ viewDocumentRow msgs state summary =
                     <> syncRowBadges
                     <> folderBadge summary.folder
                     <> [ H.span_ [ HP.class_ "tt-doc-updated" ]
-                            [ text (ms (formatUtcTimestamp summary.updatedAt)) ]
+                            [ text (ms (formatLocalTimestamp state.tzOffsetMinutes summary.updatedAt)) ]
                        ]
                 )
             , viewRowTags summary
@@ -921,6 +995,13 @@ viewActiveEditor msgs state doc =
             else H.div_ [ HP.class_ "tt-slot-empty" ] []
         , if state.extensionsPanelOpen
             then viewExtensionsPanel msgs state readOnly
+            else H.div_ [ HP.class_ "tt-slot-empty" ] []
+        , if not readOnly
+            && state.draft.format == FormatMarkdown
+            && state.editorViewMode /= ModePreview
+            && not state.revisionHistory.isHistoryOpen
+            && not state.extensionsPanelOpen
+            then viewMarkdownHelperBar msgs
             else H.div_ [ HP.class_ "tt-slot-empty" ] []
         , viewEditorWorkspace msgs state
         , viewEditorStatusBar msgs state readOnly
@@ -1441,7 +1522,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                                | isCurrent
                                ]
                             <> [ H.span_ [ HP.class_ "tt-rev-time" ]
-                                    [ text (ms (formatUtcTimestamp summary.createdAt)) ]
+                                    [ text (ms (formatLocalTimestamp state.tzOffsetMinutes summary.createdAt)) ]
                                ]
                         )
                     , H.div_ [ HP.class_ "tt-rev-title" ]
@@ -1473,7 +1554,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                                 , H.span_ [ HP.class_ "tt-doc-format" ]
                                     [ text (ms (formatDocumentFormat msgs detail.format)) ]
                                 , H.span_ [ HP.class_ "tt-rev-time" ]
-                                    [ text (ms (formatUtcTimestamp detail.createdAt)) ]
+                                    [ text (ms (formatLocalTimestamp state.tzOffsetMinutes detail.createdAt)) ]
                                 ]
                             , H.div_ [ HP.class_ "tt-rev-detail-title" ]
                                 [ text (ms (displayTitle msgs detail.title)) ]
@@ -1765,6 +1846,45 @@ viewExtensionsPanel msgs state readOnly =
                     )
                     [ text (ms (toText cmd.label)) ]
                 ]
+
+viewMarkdownHelperBar :: UiMessages -> View () () ClientState ClientAction
+viewMarkdownHelperBar msgs =
+    H.div_
+        [ HP.class_ "tt-md-helper-bar"
+        , HP.role_ "toolbar"
+        , HP.aria_ "label" (ms msgs.mdHelperBarAriaLabel)
+        ]
+        [ snippetBtn msgs.mdHelperH1     "# "     ""    True
+        , snippetBtn msgs.mdHelperH2     "## "    ""    True
+        , snippetBtn msgs.mdHelperBold   "**"     "**"  False
+        , snippetBtn msgs.mdHelperItalic "*"      "*"   False
+        , snippetBtn msgs.mdHelperBullet "- "     ""    True
+        , snippetBtn msgs.mdHelperTask   "- [ ] " ""    True
+        , snippetBtn msgs.mdHelperCode   "`"      "`"   False
+        , snippetBtn msgs.mdHelperQuote  "> "     ""    True
+        , snippetBtn msgs.mdHelperLink   "["      "](https://)" False
+        , H.button_
+            [ HP.type_ "button"
+            , HP.class_ "tt-btn tt-btn-secondary tt-md-helper-btn"
+            , HE.onClick EditorIndentMore
+            ]
+            [ text (ms msgs.mdHelperIndent) ]
+        , H.button_
+            [ HP.type_ "button"
+            , HP.class_ "tt-btn tt-btn-secondary tt-md-helper-btn"
+            , HE.onClick EditorIndentLess
+            ]
+            [ text (ms msgs.mdHelperOutdent) ]
+        ]
+  where
+    snippetBtn :: Text -> Text -> Text -> Bool -> View () () ClientState ClientAction
+    snippetBtn labelTxt prefix suffix isLinePrefix =
+        H.button_
+            [ HP.type_ "button"
+            , HP.class_ "tt-btn tt-btn-secondary tt-md-helper-btn"
+            , HE.onClick (ApplyMarkdownSnippet prefix suffix isLinePrefix)
+            ]
+            [ text (ms labelTxt) ]
 
 -- | CodeMirror 6 ホストと Markdown プレビューのワークスペース。
 -- 編集/プレビュー切替時も Custom Element @\<tt-codemirror-editor\>@ を DOM から破棄せず
@@ -2266,6 +2386,16 @@ displayUserLabel profile = case profile.displayName of
 -- | UTC タイムスタンプを一覧表示用の簡潔な日時文字列 (@YYYY-MM-DD HH:MM UTC@) へ整形する。
 formatUtcTimestamp :: UTCTime -> Text
 formatUtcTimestamp = Txt.pack . formatTime defaultTimeLocale "%Y-%m-%d %H:%M UTC"
+
+-- | UTC タイムスタンプを指定タイムゾーンオフセット (分、JST は +540、有効範囲 -840〜+840) のローカル日時 (@YYYY-MM-DD HH:MM@) へ整形する。
+formatLocalTimestamp :: Int -> UTCTime -> Text
+formatLocalTimestamp offsetMins utc =
+    let clamped :: Int
+        clamped = max (-840) (min 840 offsetMins)
+
+        tz      = minutesToTimeZone clamped
+        zoned   = utcToZonedTime tz utc
+    in  Txt.pack (formatTime defaultTimeLocale "%Y-%m-%d %H:%M" zoned)
 
 -- | エディタ内検索の一致件数・エラー表示文字列を整形する。
 formatSearchMatchCounter :: UiMessages -> SearchPanelState -> Text

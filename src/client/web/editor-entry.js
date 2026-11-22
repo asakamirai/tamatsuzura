@@ -16,6 +16,8 @@ import {
   defaultKeymap,
   history,
   historyKeymap,
+  indentLess,
+  indentMore,
   indentWithTab,
   redo,
   redoDepth,
@@ -23,11 +25,12 @@ import {
   undoDepth,
 } from "@codemirror/commands";
 import {
+  HighlightStyle,
   bracketMatching,
-  defaultHighlightStyle,
   indentOnInput,
   syntaxHighlighting,
 } from "@codemirror/language";
+import { tags } from "@lezer/highlight";
 import { markdown } from "@codemirror/lang-markdown";
 import {
   SearchQuery,
@@ -117,6 +120,22 @@ const filteredSearchKeymap = searchKeymap.filter((binding) => {
   return key !== "escape" && key !== "mod-f" && key !== "f3" && key !== "mod-g";
 });
 
+// Theme-aware highlight style backed by CSS custom properties so switching
+// light/dark mode updates syntax colors immediately with WCAG AA contrast.
+const cssVarHighlightStyle = HighlightStyle.define([
+  { tag: tags.heading, color: "var(--tt-syn-heading, #174b7a)", fontWeight: "700" },
+  { tag: tags.strong, fontWeight: "700" },
+  { tag: tags.emphasis, fontStyle: "italic" },
+  { tag: tags.strikethrough, textDecoration: "line-through" },
+  { tag: [tags.link, tags.url], color: "var(--tt-syn-link, #1f5f99)", textDecoration: "underline" },
+  { tag: [tags.meta, tags.processingInstruction, tags.punctuation], color: "var(--tt-syn-meta, #5a6577)" },
+  { tag: [tags.keyword, tags.operatorKeyword], color: "var(--tt-syn-keyword, #7c2d8a)" },
+  { tag: [tags.string, tags.special(tags.string)], color: "var(--tt-syn-string, #9f1d2c)" },
+  { tag: [tags.number, tags.bool, tags.atom, tags.literal], color: "var(--tt-syn-literal, #146c43)" },
+  { tag: tags.comment, color: "var(--tt-syn-comment, #6b7280)", fontStyle: "italic" },
+  { tag: tags.monospace, color: "var(--tt-syn-code, #1e3a5f)" },
+]);
+
 class TamaTsuzuraEditorManager {
   constructor() {
     this.view = null;
@@ -140,8 +159,19 @@ class TamaTsuzuraEditorManager {
     this.placeholderCompartment = new Compartment();
 
     this.handleGlobalKeyDown = this.handleGlobalKeyDown.bind(this);
+    this.handleGlobalMouseDown = this.handleGlobalMouseDown.bind(this);
     if (typeof window !== "undefined") {
       window.addEventListener("keydown", this.handleGlobalKeyDown, { capture: true });
+      window.addEventListener("mousedown", this.handleGlobalMouseDown, { capture: true });
+    }
+  }
+
+  // Prevent mousedown on Markdown helper buttons from blurring the editor
+  // (which would dismiss mobile soft keyboards before click runs).
+  handleGlobalMouseDown(event) {
+    const target = event.target;
+    if (target && typeof target.closest === "function" && target.closest(".tt-md-helper-btn")) {
+      event.preventDefault();
     }
   }
 
@@ -308,8 +338,9 @@ class TamaTsuzuraEditorManager {
     const editorTheme = EditorView.theme({
       "&": {
         height: "100%",
-        fontSize: "16px",
-        backgroundColor: "#ffffff",
+        fontSize: "var(--tt-editor-font-size, 16px)",
+        backgroundColor: "var(--tt-surface, #ffffff)",
+        color: "var(--tt-text, #1c2430)",
       },
       ".cm-scroller": {
         overflow: "auto",
@@ -319,22 +350,36 @@ class TamaTsuzuraEditorManager {
       },
       ".cm-content": {
         padding: "12px 10px 64px",
-        caretColor: "#1f5f99",
+        caretColor: "var(--tt-primary-text, #1f5f99)",
+      },
+      ".cm-cursor, .cm-dropCursor": {
+        borderLeftColor: "var(--tt-primary-text, #1f5f99)",
+        borderLeftWidth: "2px",
+      },
+      "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection": {
+        backgroundColor: "var(--tt-cm-selection-bg, rgba(31, 95, 153, 0.22))",
+      },
+      ".cm-selectionMatch": {
+        backgroundColor: "var(--tt-cm-selection-match-bg, rgba(31, 95, 153, 0.14))",
+      },
+      ".cm-matchingBracket, .cm-nonmatchingBracket": {
+        backgroundColor: "var(--tt-cm-bracket-bg, rgba(31, 95, 153, 0.16))",
+        outline: "1px solid var(--tt-border, #d8dee6)",
       },
       ".cm-gutters": {
-        backgroundColor: "#f8fafc",
-        color: "#64748b",
-        borderRight: "1px solid #e2e8f0",
+        backgroundColor: "var(--tt-surface-subtle, #f8fafc)",
+        color: "var(--tt-muted, #64748b)",
+        borderRight: "1px solid var(--tt-border, #e2e8f0)",
       },
       ".cm-activeLine": {
-        backgroundColor: "rgba(31, 95, 153, 0.05)",
+        backgroundColor: "var(--tt-cm-active-line, rgba(31, 95, 153, 0.05))",
       },
       ".cm-activeLineGutter": {
-        backgroundColor: "rgba(31, 95, 153, 0.09)",
+        backgroundColor: "var(--tt-cm-active-gutter, rgba(31, 95, 153, 0.09))",
       },
       ".cm-searchMatch": {
-        backgroundColor: "#fde68a",
-        outline: "1px solid #d97706",
+        backgroundColor: "var(--tt-cm-search-bg, #fde68a)",
+        outline: "1px solid var(--tt-cm-search-border, #d97706)",
       },
       ".cm-searchMatch.cm-searchMatch-selected": {
         backgroundColor: "#f59e0b",
@@ -401,7 +446,7 @@ class TamaTsuzuraEditorManager {
       dropCursor(),
       EditorState.allowMultipleSelections.of(true),
       indentOnInput(),
-      syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
+      syntaxHighlighting(cssVarHighlightStyle, { fallback: true }),
       bracketMatching(),
       rectangularSelection(),
       crosshairCursor(),
@@ -727,6 +772,54 @@ class TamaTsuzuraEditorManager {
           } else {
             tryFocus(0);
           }
+        }
+        break;
+      case "insertMarkdownSnippet":
+        if (this.view && !this.currentReadOnly) {
+          const prefix = typeof cmd.prefix === "string" ? cmd.prefix : "";
+          const suffix = typeof cmd.suffix === "string" ? cmd.suffix : "";
+          const isLinePrefix = Boolean(cmd.isLinePrefix);
+          const state = this.view.state;
+          const sel = state.selection.main;
+          if (isLinePrefix) {
+            const startLine = state.doc.lineAt(sel.from).number;
+            const endPos = sel.to > sel.from && state.doc.lineAt(sel.to).from === sel.to ? sel.to - 1 : sel.to;
+            const endLine = state.doc.lineAt(endPos).number;
+            const changes = [];
+            for (let ln = startLine; ln <= endLine; ln += 1) {
+              const line = state.doc.line(ln);
+              changes.push({ from: line.from, to: line.from, insert: prefix });
+            }
+            const addedTotal = prefix.length * (endLine - startLine + 1);
+            this.view.dispatch({
+              changes,
+              selection: { anchor: sel.from + prefix.length, head: sel.to + addedTotal },
+              scrollIntoView: true,
+            });
+          } else {
+            const selectedText = state.sliceDoc(sel.from, sel.to);
+            const insertText = prefix + selectedText + suffix;
+            const cursorStart = sel.from + prefix.length;
+            const cursorEnd = cursorStart + selectedText.length;
+            this.view.dispatch({
+              changes: { from: sel.from, to: sel.to, insert: insertText },
+              selection: { anchor: cursorStart, head: cursorEnd },
+              scrollIntoView: true,
+            });
+          }
+          this.view.focus();
+        }
+        break;
+      case "indentMore":
+        if (this.view && !this.currentReadOnly) {
+          indentMore(this.view);
+          this.view.focus();
+        }
+        break;
+      case "indentLess":
+        if (this.view && !this.currentReadOnly) {
+          indentLess(this.view);
+          this.view.focus();
         }
         break;
       default:

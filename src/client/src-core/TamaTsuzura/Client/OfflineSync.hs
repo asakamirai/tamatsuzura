@@ -15,8 +15,14 @@ module TamaTsuzura.Client.OfflineSync
     , ConflictKind(..)
     , SyncConflict(..)
     , SyncStatus(..)
+    , ThemeMode(..)
+    , EditorFontSize(..)
+    , DisplaySettings(..)
+    , defaultDisplaySettings
     , OfflineStore(..)
       -- * 純粋な JSON シリアライズ / デシリアライズ
+    , encodeDisplaySettingsJson
+    , decodeDisplaySettingsJson
     , encodeCachedAuthProfileJson
     , decodeCachedAuthProfileJson
     , encodeCachedDocumentJson
@@ -296,38 +302,125 @@ data SyncStatus
       -- ^ 競合退避された変更が存在する (件数)
     deriving (Eq, Show)
 
+-- | UI の配色テーマ設定。
+data ThemeMode
+    = ThemeSystem
+      -- ^ OS・ブラウザの配色設定に追従する
+    | ThemeLight
+      -- ^ 常にライトテーマで表示する
+    | ThemeDark
+      -- ^ 常にダークテーマで表示する
+    deriving (Eq, Show)
+
+instance ToJSON ThemeMode where
+    toJSON ThemeSystem = Aeson.String "system"
+    toJSON ThemeLight  = Aeson.String "light"
+    toJSON ThemeDark   = Aeson.String "dark"
+
+instance FromJSON ThemeMode where
+    parseJSON = Aeson.withText "ThemeMode" $ \case
+        "system" -> pure ThemeSystem
+        "light"  -> pure ThemeLight
+        "dark"   -> pure ThemeDark
+        _        -> pure ThemeSystem
+
+-- | エディタ本文の文字サイズ設定。
+data EditorFontSize
+    = FontSmall
+      -- ^ 小サイズ (14px)
+    | FontMedium
+      -- ^ 標準サイズ (16px)
+    | FontLarge
+      -- ^ 大サイズ (18px)
+    deriving (Eq, Show)
+
+instance ToJSON EditorFontSize where
+    toJSON FontSmall  = Aeson.String "small"
+    toJSON FontMedium = Aeson.String "medium"
+    toJSON FontLarge  = Aeson.String "large"
+
+instance FromJSON EditorFontSize where
+    parseJSON = Aeson.withText "EditorFontSize" $ \case
+        "small"  -> pure FontSmall
+        "medium" -> pure FontMedium
+        "large"  -> pure FontLarge
+        _        -> pure FontMedium
+
+-- | ブラウザ単位で永続化する表示設定 (テーマ・エディタ文字サイズ)。
+data DisplaySettings = DisplaySettings
+    { theme    :: !ThemeMode
+      -- ^ 配色テーマ
+    , fontSize :: !EditorFontSize
+      -- ^ エディタ文字サイズ
+    } deriving (Eq, Show)
+
+-- | 既定の表示設定 (システム追従・標準文字サイズ)。
+defaultDisplaySettings :: DisplaySettings
+defaultDisplaySettings = DisplaySettings
+    { theme    = ThemeSystem
+    , fontSize = FontMedium
+    }
+
+instance ToJSON DisplaySettings where
+    toJSON ds = Aeson.object
+        [ "theme"    Aeson..= ds.theme
+        , "fontSize" Aeson..= ds.fontSize
+        ]
+
+instance FromJSON DisplaySettings where
+    parseJSON = Aeson.withObject "DisplaySettings" $ \ obj ->
+        DisplaySettings
+            <$> obj Aeson..:? "theme"    Aeson..!= ThemeSystem
+            <*> obj Aeson..:? "fontSize" Aeson..!= FontMedium
+
+-- | 'DisplaySettings' を JSON 文字列へエンコードする。
+encodeDisplaySettingsJson :: DisplaySettings -> Text
+encodeDisplaySettingsJson =
+    TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode
+
+-- | JSON 文字列を 'DisplaySettings' へデコードする (不正時は既定値へフォールバック)。
+decodeDisplaySettingsJson :: Text -> DisplaySettings
+decodeDisplaySettingsJson rawJson =
+    fromRight defaultDisplaySettings (Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson))
+
 -- | 差し替え可能なオフラインキャッシュ・未同期保存キュー・競合退避ストア抽象。
 -- 本番 (Wasm) では IndexedDB ブリッジ ('browserOfflineStore') を使用し、
 -- 自動テストではインメモリモックを注入してオフライン編集・復帰自動同期・競合退避を検証する。
 data OfflineStore = OfflineStore
-    { putCachedAuthProfile    :: !(CachedAuthProfile -> IO ())
+    { putCachedAuthProfile     :: !(CachedAuthProfile -> IO ())
       -- ^ 直近ログイン済みユーザーの公開プロフィールをオフライン起動用にキャッシュする
-    , deleteCachedAuthProfile :: !(IO ())
+    , deleteCachedAuthProfile  :: !(IO ())
       -- ^ キャッシュ済み認証プロフィールを削除する (ログアウト・401 失効時)
-    , loadCachedAuthProfile   :: !(IO (Either Text (Maybe CachedAuthProfile)))
+    , loadCachedAuthProfile    :: !(IO (Either Text (Maybe CachedAuthProfile)))
       -- ^ キャッシュ済み認証プロフィールを読み込む
-    , putCachedDocument       :: !(CachedDocument -> IO ())
+    , putCachedDocument        :: !(CachedDocument -> IO ())
       -- ^ 取得・保存済み文書をローカルキャッシュへ格納する
-    , deleteCachedDocument    :: !(DocumentId -> IO ())
+    , deleteCachedDocument     :: !(DocumentId -> IO ())
       -- ^ 指定文書をローカルキャッシュから削除する
-    , listCachedDocuments     :: !(IO (Either Text [CachedDocument]))
+    , listCachedDocuments      :: !(IO (Either Text [CachedDocument]))
       -- ^ キャッシュ済み文書一覧を読み込む
-    , putPendingSave          :: !(PendingSyncSave -> IO (Either Text ()))
+    , putPendingSave           :: !(PendingSyncSave -> IO (Either Text ()))
       -- ^ 未同期保存キュー項目を格納・更新し、IndexedDB トランザクション完了を保証する
-    , deletePendingSave       :: !(DocumentId -> IO ())
+    , deletePendingSave        :: !(DocumentId -> IO ())
       -- ^ 指定文書の未同期保存キュー項目を削除する
-    , listPendingSaves        :: !(IO (Either Text [PendingSyncSave]))
+    , listPendingSaves         :: !(IO (Either Text [PendingSyncSave]))
       -- ^ 未同期保存キュー一覧を読み込む
-    , putSyncConflict         :: !(SyncConflict -> IO (Either Text ()))
+    , putSyncConflict          :: !(SyncConflict -> IO (Either Text ()))
       -- ^ 競合退避レコードを格納し、IndexedDB トランザクション完了を保証する
-    , deleteSyncConflict      :: !(DocumentId -> IO ())
+    , deleteSyncConflict       :: !(DocumentId -> IO ())
       -- ^ 指定文書の競合退避レコードを削除する
-    , listSyncConflicts       :: !(IO (Either Text [SyncConflict]))
+    , listSyncConflicts        :: !(IO (Either Text [SyncConflict]))
       -- ^ 競合退避レコード一覧を読み込む
-    , isBrowserOnline         :: !(IO Bool)
+    , isBrowserOnline          :: !(IO Bool)
       -- ^ 現在のブラウザオンライン状態 (@navigator.onLine@) を取得する
-    , setBeforeUnloadGuard    :: !(Bool -> IO ())
+    , setBeforeUnloadGuard     :: !(Bool -> IO ())
       -- ^ 未保存変更・保存通信中のブラウザ離脱確認 (@beforeunload@) を有効化/解除する
+    , getTimezoneOffsetMinutes :: !(IO Int)
+      -- ^ ブラウザのローカルタイムゾーンの UTC からのオフセット (分、JST は +540)
+    , loadDisplaySettings      :: !(IO DisplaySettings)
+      -- ^ 永続化済み表示設定を読み込む
+    , saveDisplaySettings      :: !(DisplaySettings -> IO ())
+      -- ^ 表示設定を DOM と localStorage へ保存・反映する
     }
 
 -- | 'CachedAuthProfile' を JSFFI 送信用の UTF-8 JSON テキストへエンコードする。
@@ -700,20 +793,23 @@ isPermanentSyncError _ = False
 -- | 何もしない既定の 'OfflineStore' (テストや非 Wasm ビルド用)。
 noopOfflineStore :: OfflineStore
 noopOfflineStore = OfflineStore
-    { putCachedAuthProfile    = \ _ -> pure ()
-    , deleteCachedAuthProfile = pure ()
-    , loadCachedAuthProfile   = pure (Right Nothing)
-    , putCachedDocument       = \ _ -> pure ()
-    , deleteCachedDocument    = \ _ -> pure ()
-    , listCachedDocuments     = pure (Right [])
-    , putPendingSave          = \ _ -> pure (Right ())
-    , deletePendingSave       = \ _ -> pure ()
-    , listPendingSaves        = pure (Right [])
-    , putSyncConflict         = \ _ -> pure (Right ())
-    , deleteSyncConflict      = \ _ -> pure ()
-    , listSyncConflicts       = pure (Right [])
-    , isBrowserOnline         = pure True
-    , setBeforeUnloadGuard    = \ _ -> pure ()
+    { putCachedAuthProfile     = \ _ -> pure ()
+    , deleteCachedAuthProfile  = pure ()
+    , loadCachedAuthProfile    = pure (Right Nothing)
+    , putCachedDocument        = \ _ -> pure ()
+    , deleteCachedDocument     = \ _ -> pure ()
+    , listCachedDocuments      = pure (Right [])
+    , putPendingSave           = \ _ -> pure (Right ())
+    , deletePendingSave        = \ _ -> pure ()
+    , listPendingSaves         = pure (Right [])
+    , putSyncConflict          = \ _ -> pure (Right ())
+    , deleteSyncConflict       = \ _ -> pure ()
+    , listSyncConflicts        = pure (Right [])
+    , isBrowserOnline          = pure True
+    , setBeforeUnloadGuard     = \ _ -> pure ()
+    , getTimezoneOffsetMinutes = pure 0
+    , loadDisplaySettings      = pure defaultDisplaySettings
+    , saveDisplaySettings      = \ _ -> pure ()
     }
 
 #ifdef WASM
@@ -776,6 +872,18 @@ foreign import javascript unsafe
 foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeNetwork === 'function') { globalThis.__tamatsuzuraOffline.subscribeNetwork($1); }"
     jsSubscribeNetwork :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.getTimezoneOffsetMinutes === 'function') ? globalThis.__tamatsuzuraOffline.getTimezoneOffsetMinutes() : 0"
+    jsGetTimezoneOffsetMinutes :: IO Int
+
+foreign import javascript unsafe
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium' })"
+    jsLoadDisplaySettings :: IO JSVal
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.saveDisplaySettings === 'function') { globalThis.__tamatsuzuraOffline.saveDisplaySettings($1); }"
+    jsSaveDisplaySettings :: JSVal -> IO ()
 #endif
 
 -- | ブラウザの IndexedDB / ネットワーク状態ブリッジを用いる標準 'OfflineStore'。
@@ -783,22 +891,35 @@ foreign import javascript unsafe
 browserOfflineStore :: OfflineStore
 #ifdef WASM
 browserOfflineStore = OfflineStore
-    { putCachedAuthProfile    = putAuthProfileBrowser
-    , deleteCachedAuthProfile = deleteAuthProfileBrowser
-    , loadCachedAuthProfile   = loadAuthProfileBrowser
-    , putCachedDocument       = putCachedBrowser
-    , deleteCachedDocument    = deleteCachedBrowser
-    , listCachedDocuments     = listCachedBrowser
-    , putPendingSave          = putPendingBrowser
-    , deletePendingSave       = deletePendingBrowser
-    , listPendingSaves        = listPendingBrowser
-    , putSyncConflict         = putConflictBrowser
-    , deleteSyncConflict      = deleteConflictBrowser
-    , listSyncConflicts       = listConflictBrowser
-    , isBrowserOnline         = jsIsBrowserOnline
-    , setBeforeUnloadGuard    = jsSetBeforeUnloadGuard
+    { putCachedAuthProfile     = putAuthProfileBrowser
+    , deleteCachedAuthProfile  = deleteAuthProfileBrowser
+    , loadCachedAuthProfile    = loadAuthProfileBrowser
+    , putCachedDocument        = putCachedBrowser
+    , deleteCachedDocument     = deleteCachedBrowser
+    , listCachedDocuments      = listCachedBrowser
+    , putPendingSave           = putPendingBrowser
+    , deletePendingSave        = deletePendingBrowser
+    , listPendingSaves         = listPendingBrowser
+    , putSyncConflict          = putConflictBrowser
+    , deleteSyncConflict       = deleteConflictBrowser
+    , listSyncConflicts        = listConflictBrowser
+    , isBrowserOnline          = jsIsBrowserOnline
+    , setBeforeUnloadGuard     = jsSetBeforeUnloadGuard
+    , getTimezoneOffsetMinutes = jsGetTimezoneOffsetMinutes
+    , loadDisplaySettings      = loadDisplaySettingsBrowser
+    , saveDisplaySettings      = saveDisplaySettingsBrowser
     }
   where
+    loadDisplaySettingsBrowser :: IO DisplaySettings
+    loadDisplaySettingsBrowser = do
+        rawVal  <- jsLoadDisplaySettings
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure (maybe defaultDisplaySettings decodeDisplaySettingsJson mRawTxt)
+
+    saveDisplaySettingsBrowser :: DisplaySettings -> IO ()
+    saveDisplaySettingsBrowser ds = do
+        val <- toJSVal (encodeDisplaySettingsJson ds)
+        jsSaveDisplaySettings val
     decodeWriteVal :: Text -> JSVal -> IO (Either Text ())
     decodeWriteVal label rawVal = do
         mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)

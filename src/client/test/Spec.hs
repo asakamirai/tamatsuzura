@@ -218,22 +218,28 @@ import           TamaTsuzura.Client.OfflineSync
     ( CachedAuthProfile(..)
     , CachedDocument(..)
     , ConflictKind(..)
+    , DisplaySettings(..)
+    , EditorFontSize(..)
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
     , SyncConflict(..)
     , SyncStatus(..)
+    , ThemeMode(..)
     , buildConflictRecoveryRequest
     , buildSyncCreateRequest
     , buildSyncUpdateRequest
     , computeSyncStatus
     , decodeCachedAuthProfileJson
     , decodeCachedDocumentListJson
+    , decodeDisplaySettingsJson
     , decodePendingSyncSaveListJson
     , decodeStoreWriteJson
     , decodeSyncConflictListJson
+    , defaultDisplaySettings
     , encodeCachedAuthProfileJson
     , encodeCachedDocumentJson
+    , encodeDisplaySettingsJson
     , encodePendingSyncSaveJson
     , encodeSyncConflictJson
     , enqueuePendingSave
@@ -260,6 +266,7 @@ import           TamaTsuzura.Client.Markdown
 import           TamaTsuzura.Client.View
     ( displayTitle
     , displayUserLabel
+    , formatLocalTimestamp
     , formatSearchMatchCounter
     , formatUtcTimestamp
     , viewClient
@@ -1249,6 +1256,10 @@ spec = do
             encodeEditorCommandJson searchCmd `shouldSatisfy` Txt.isInfixOf "\"applySearch\""
             encodeEditorCommandJson searchCmd `shouldSatisfy` Txt.isInfixOf "\"wholeWord\":true"
             encodeEditorCommandJson CmdFocusSearchInput `shouldBe` "{\"type\":\"focusSearchInput\"}"
+            encodeEditorCommandJson (CmdInsertMarkdownSnippet "# " "" True)
+                `shouldSatisfy` Txt.isInfixOf "\"insertMarkdownSnippet\""
+            encodeEditorCommandJson CmdIndentMore `shouldBe` "{\"type\":\"indentMore\"}"
+            encodeEditorCommandJson CmdIndentLess `shouldBe` "{\"type\":\"indentLess\"}"
             encodeEditorCommandJson CmdFindNext `shouldBe` "{\"type\":\"findNext\"}"
             encodeEditorCommandJson CmdReplaceAll `shouldBe` "{\"type\":\"replaceAll\"}"
             encodeEditorCommandJson CmdUndo `shouldBe` "{\"type\":\"undo\"}"
@@ -1661,6 +1672,108 @@ spec = do
             formatDocumentFormat jaMessages FormatMarkdown `shouldBe` "Markdown"
             formatDocumentFormat jaMessages FormatPlainText `shouldBe` "テキスト"
             formatUtcTimestamp sampleUtcTime `shouldBe` "2026-11-20 09:30 UTC"
+            formatLocalTimestamp 0 sampleUtcTime `shouldBe` "2026-11-20 09:30"
+            formatLocalTimestamp 540 sampleUtcTime `shouldBe` "2026-11-20 18:30"
+            formatLocalTimestamp (-300) sampleUtcTime `shouldBe` "2026-11-20 04:30"
+
+        it "persists DisplaySettings, loads preferences on Initialize, guards Markdown helper commands, and renders local timestamps" $ do
+            let darkLarge :: DisplaySettings
+                darkLarge = DisplaySettings { theme = ThemeDark, fontSize = FontLarge }
+            decodeDisplaySettingsJson (encodeDisplaySettingsJson darkLarge) `shouldBe` darkLarge
+            decodeDisplaySettingsJson "{}" `shouldBe` defaultDisplaySettings
+            decodeDisplaySettingsJson "{\"theme\":\"unknown\",\"fontSize\":\"bad\"}" `shouldBe` defaultDisplaySettings
+            decodeDisplaySettingsJson "not-json" `shouldBe` defaultDisplaySettings
+            encodeEditorCommandJson (CmdInsertMarkdownSnippet "**" "**" False)
+                `shouldSatisfy` Txt.isInfixOf "\"isLinePrefix\":false"
+
+            doc <- mkSampleDocument "doc-m11-p3a" "モバイル確認"
+            authBase <- mkAuthenticatedState
+            savedDsRef <- newIORef ([] :: [DisplaySettings])
+            (baseEnv, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { getTimezoneOffsetMinutes = pure 540
+                        , loadDisplaySettings      = pure darkLarge
+                        , saveDisplaySettings      = \ ds -> modifyIORef' savedDsRef (<> [ds])
+                        }
+                    }
+
+            -- Initialize loads tzOffsetMinutes and displaySettings and preserves them across workspace resets
+            (initSt, _) <- runActionQueue env [Initialize] (initialClientState bundledExtensions)
+            initSt.tzOffsetMinutes `shouldBe` 540
+            initSt.displaySettings `shouldBe` darkLarge
+            let resetSt :: ClientState
+                resetSt = resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing initSt
+            resetSt.tzOffsetMinutes `shouldBe` 540
+            resetSt.displaySettings `shouldBe` darkLarge
+
+            let startState :: ClientState
+                startState = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { tzOffsetMinutes = 540
+                    }
+
+            (s1, _) <- runActionQueue env
+                [ ToggleDisplaySettings
+                , SetThemeMode ThemeDark
+                , SetEditorFontSize FontLarge
+                , ApplyMarkdownSnippet "**" "**" False
+                , EditorIndentMore
+                , EditorIndentLess
+                ]
+                startState
+            s1.displaySettingsOpen `shouldBe` True
+            s1.displaySettings `shouldBe` darkLarge
+            savedList <- readIORef savedDsRef
+            savedList `shouldBe`
+                [ DisplaySettings { theme = ThemeDark, fontSize = FontMedium }
+                , darkLarge
+                ]
+            cmds <- readIORef cmdRef
+            cmds `shouldSatisfy` elem (CmdInsertMarkdownSnippet "**" "**" False)
+            cmds `shouldSatisfy` elem CmdIndentMore
+            cmds `shouldSatisfy` elem CmdIndentLess
+
+            let htmlActive :: Text
+                htmlActive = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s1 (viewClient jaMessages s1)))
+            htmlActive `shouldSatisfy` Txt.isInfixOf "tt-display-settings-bar"
+            htmlActive `shouldSatisfy` Txt.isInfixOf "tt-display-segmented"
+            htmlActive `shouldSatisfy` Txt.isInfixOf "tt-md-helper-bar"
+            htmlActive `shouldSatisfy` Txt.isInfixOf "2026-11-20 18:30"
+
+            -- Guards: trashed (readOnly), PlainText, ModePreview, and open History/Extensions panels block helper commands & hide bar
+            let plainState :: ClientState
+                plainState = s1 { draft = withDraftFormat FormatPlainText s1.draft }
+                trashedDoc :: Document
+                trashedDoc = Document
+                    { id        = doc.id
+                    , title     = doc.title
+                    , body      = doc.body
+                    , format    = doc.format
+                    , folder    = doc.folder
+                    , tags      = doc.tags
+                    , revision  = doc.revision
+                    , createdAt = doc.createdAt
+                    , updatedAt = doc.updatedAt
+                    , deletedAt = Just sampleUtcTime
+                    }
+                trashedState :: ClientState
+                trashedState = s1 { selectedDocument = Just trashedDoc }
+                previewState :: ClientState
+                previewState = s1 { editorViewMode = ModePreview }
+                historyOpenState :: ClientState
+                historyOpenState = s1 { revisionHistory = s1.revisionHistory { isHistoryOpen = True } }
+            mapM_
+                ( \ blockedSt -> do
+                    writeIORef cmdRef []
+                    _ <- runActionQueue env [ApplyMarkdownSnippet "# " "" True, EditorIndentMore, EditorIndentLess] blockedSt
+                    blockedCmds <- readIORef cmdRef
+                    blockedCmds `shouldBe` []
+                    let blockedHtml :: Text
+                        blockedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () blockedSt (viewClient jaMessages blockedSt)))
+                    blockedHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-md-helper-bar")
+                )
+                [plainState, trashedState, previewState, historyOpenState]
             formatApiClientError jaMessages (ClientApiError 404 (ApiError ErrNotFound "missing" Nothing))
                 `shouldBe` jaMessages.errNotFoundMessage
             formatValidationError jaMessages TitleContainsControlChar

@@ -176,14 +176,18 @@ import           TamaTsuzura.Client.OfflineSync
     ( CachedAuthProfile(..)
     , CachedDocument(..)
     , ConflictKind(..)
+    , DisplaySettings(..)
+    , EditorFontSize(..)
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
     , SyncConflict(..)
+    , ThemeMode(..)
     , browserOfflineStore
     , buildConflictRecoveryRequest
     , buildSyncCreateRequest
     , buildSyncUpdateRequest
+    , defaultDisplaySettings
     , enqueuePendingSave
     , filterCachedDocumentsSorted
     , hasPendingSavePayloadDiff
@@ -893,12 +897,32 @@ data ClientState = ClientState
       -- ^ 保存・復元などの完了通知メッセージ
     , extensionCatalog             :: ![ExtensionCatalogEntry]
       -- ^ 結線層から登録された拡張機能のカタログ (メタデータ＋コマンド一覧)
+    , tzOffsetMinutes              :: !Int
+      -- ^ ブラウザのローカルタイムゾーンの UTC からのオフセット (分、JST は +540)
+    , displaySettings              :: !DisplaySettings
+      -- ^ テーマ・エディタ文字サイズの表示設定
+    , displaySettingsOpen          :: !Bool
+      -- ^ 表示設定バーを展開中か
     } deriving (Eq, Show)
 
 -- | クライアント MVU ループで処理するアクション。
 data ClientAction
     = Initialize
       -- ^ マウント時の初回ヘルスチェック・認証セッション確認 (@GET /api/auth/me@) トリガ
+    | ClientPreferencesLoaded !Int !DisplaySettings
+      -- ^ 起動時のローカルタイムゾーンオフセットと表示設定の読み込み完了
+    | ToggleDisplaySettings
+      -- ^ 表示設定バー (ダークモード・文字サイズ) の開閉
+    | SetThemeMode !ThemeMode
+      -- ^ 配色テーマの変更
+    | SetEditorFontSize !EditorFontSize
+      -- ^ エディタ文字サイズの変更
+    | ApplyMarkdownSnippet !Text !Text !Bool
+      -- ^ Markdown 入力補助バーからスニペット挿入を実行 (前置, 後置, 行頭前置か)
+    | EditorIndentMore
+      -- ^ 選択行のインデントを 1 段深くする
+    | EditorIndentLess
+      -- ^ 選択行のインデントを 1 段浅くする
     | RefreshAll
       -- ^ 認証済み時は一覧・タグ・フォルダ再取得、未認証時は接続・セッション再確認
     | HealthChecked !(Either ApiClientError HealthStatus)
@@ -1199,6 +1223,9 @@ initialClientState exts =
             , lastError                    = Nothing
             , statusNotice                 = Nothing
             , extensionCatalog             = catalog
+            , tzOffsetMinutes              = 0
+            , displaySettings              = defaultDisplaySettings
+            , displaySettingsOpen          = False
             }
   where
     toCatalogEntry :: Extension -> ExtensionCatalogEntry
@@ -2503,10 +2530,61 @@ syncPreviewCache state
     rawBody :: Text
     rawBody = toText state.draft.body
 
+canRunMarkdownHelper :: ClientState -> Bool
+canRunMarkdownHelper st =
+    maybe False (not . isTrashed) st.selectedDocument
+        && st.draft.format == FormatMarkdown
+        && st.editorViewMode /= ModePreview
+        && not st.revisionHistory.isHistoryOpen
+        && not st.extensionsPanelOpen
+
 updateClientCore :: ClientEnv -> ClientAction -> Effect () () ClientState ClientAction
 updateClientCore env action = case action of
-    Initialize ->
+    Initialize -> do
+        io $
+            ClientPreferencesLoaded
+                <$> env.offlineStore.getTimezoneOffsetMinutes
+                <*> env.offlineStore.loadDisplaySettings
         triggerSessionBootstrap
+    ClientPreferencesLoaded tzOff ds ->
+        modify $ \ st -> st
+            { tzOffsetMinutes = tzOff
+            , displaySettings = ds
+            }
+    ToggleDisplaySettings ->
+        modify $ \ st -> st
+            { displaySettingsOpen = not st.displaySettingsOpen
+            }
+    SetThemeMode nextTheme -> do
+        st <- get
+        let nextDs :: DisplaySettings
+            nextDs = DisplaySettings
+                { theme    = nextTheme
+                , fontSize = st.displaySettings.fontSize
+                }
+        modify (\ s -> s { displaySettings = nextDs })
+        io_ (env.offlineStore.saveDisplaySettings nextDs)
+    SetEditorFontSize nextSize -> do
+        st <- get
+        let nextDs :: DisplaySettings
+            nextDs = DisplaySettings
+                { theme    = st.displaySettings.theme
+                , fontSize = nextSize
+                }
+        modify (\ s -> s { displaySettings = nextDs })
+        io_ (env.offlineStore.saveDisplaySettings nextDs)
+    ApplyMarkdownSnippet prefix suffix isLinePrefix -> do
+        st <- get
+        when (canRunMarkdownHelper st) $
+            io_ (env.sendEditorCmd (CmdInsertMarkdownSnippet prefix suffix isLinePrefix))
+    EditorIndentMore -> do
+        st <- get
+        when (canRunMarkdownHelper st) $
+            io_ (env.sendEditorCmd CmdIndentMore)
+    EditorIndentLess -> do
+        st <- get
+        when (canRunMarkdownHelper st) $
+            io_ (env.sendEditorCmd CmdIndentLess)
     RefreshAll -> do
         st <- get
         case st.authState of

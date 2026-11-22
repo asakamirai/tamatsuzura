@@ -9,6 +9,47 @@ const PENDING_SAVES_STORE = "pending_saves";
 const SYNC_CONFLICTS_STORE = "sync_conflicts";
 const AUTH_PROFILE_STORE = "auth_profile";
 const AUTH_PROFILE_KEY = "current";
+const DISPLAY_SETTINGS_STORAGE_KEY = "tamatsuzura_display_settings";
+
+function applyDisplaySettingsToDom(settings) {
+  if (typeof document === "undefined" || !document.documentElement) {
+    return;
+  }
+  const theme = settings && (settings.theme === "light" || settings.theme === "dark" || settings.theme === "system")
+    ? settings.theme
+    : "system";
+  const fontSize = settings && (settings.fontSize === "small" || settings.fontSize === "medium" || settings.fontSize === "large")
+    ? settings.fontSize
+    : "medium";
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.dataset.fontSize = fontSize;
+}
+
+function readDisplaySettingsFromStorage() {
+  const fallback = { theme: "system", fontSize: "medium" };
+  try {
+    if (typeof localStorage === "undefined") {
+      return fallback;
+    }
+    const raw = localStorage.getItem(DISPLAY_SETTINGS_STORAGE_KEY);
+    if (!raw) {
+      return fallback;
+    }
+    const parsed = JSON.parse(raw);
+    return {
+      theme: parsed && (parsed.theme === "light" || parsed.theme === "dark" || parsed.theme === "system")
+        ? parsed.theme
+        : "system",
+      fontSize: parsed && (parsed.fontSize === "small" || parsed.fontSize === "medium" || parsed.fontSize === "large")
+        ? parsed.fontSize
+        : "medium",
+    };
+  } catch (_err) {
+    return fallback;
+  }
+}
+
+applyDisplaySettingsToDom(readDisplaySettingsFromStorage());
 
 let sharedDbPromise = null;
 
@@ -511,6 +552,44 @@ class TamaTsuzuraOfflineStoreBridge {
   setBeforeUnloadGuard(enabled) {
     if (globalThis.__tamatsuzuraStorage && typeof globalThis.__tamatsuzuraStorage.setBeforeUnloadGuard === "function") {
       globalThis.__tamatsuzuraStorage.setBeforeUnloadGuard(enabled);
+    }
+  }
+
+  getTimezoneOffsetMinutes() {
+    try {
+      const offset = -new Date().getTimezoneOffset();
+      return offset === 0 ? 0 : offset;
+    } catch (_err) {
+      return 0;
+    }
+  }
+
+  loadDisplaySettings() {
+    const settings = readDisplaySettingsFromStorage();
+    applyDisplaySettingsToDom(settings);
+    return JSON.stringify(settings);
+  }
+
+  saveDisplaySettings(jsonStr) {
+    try {
+      const parsed = JSON.parse(jsonStr);
+      const settings = {
+        theme: parsed && (parsed.theme === "light" || parsed.theme === "dark" || parsed.theme === "system")
+          ? parsed.theme
+          : "system",
+        fontSize: parsed && (parsed.fontSize === "small" || parsed.fontSize === "medium" || parsed.fontSize === "large")
+          ? parsed.fontSize
+          : "medium",
+      };
+      applyDisplaySettingsToDom(settings);
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(DISPLAY_SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+      }
+      if (globalThis.__tamatsuzuraEditor && globalThis.__tamatsuzuraEditor.view && typeof globalThis.__tamatsuzuraEditor.view.requestMeasure === "function") {
+        globalThis.__tamatsuzuraEditor.view.requestMeasure();
+      }
+    } catch (err) {
+      console.error("[tamatsuzura] Failed to save display settings:", err);
     }
   }
 

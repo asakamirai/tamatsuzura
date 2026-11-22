@@ -159,6 +159,12 @@ data EditorCommand
       -- ^ エディタへ入力フォーカスを移す
     | CmdFocusSearchInput
       -- ^ 検索パネルの検索語入力欄へフォーカスを移し選択状態にする
+    | CmdInsertMarkdownSnippet !Text !Text !Bool
+      -- ^ Markdown 入力補助スニペットを挿入する (前置テキスト, 後置テキスト, 行頭前置モードか)
+    | CmdIndentMore
+      -- ^ 選択行のインデントを 1 段深くする
+    | CmdIndentLess
+      -- ^ 選択行のインデントを 1 段浅くする
     deriving (Eq, Show)
 
 instance ToJSON EditorCommand where
@@ -209,6 +215,18 @@ instance ToJSON EditorCommand where
         ]
     toJSON CmdFocusSearchInput = Aeson.object
         [ "type" Aeson..= ("focusSearchInput" :: Text)
+        ]
+    toJSON (CmdInsertMarkdownSnippet prefix suffix isLinePrefix) = Aeson.object
+        [ "type"         Aeson..= ("insertMarkdownSnippet" :: Text)
+        , "prefix"       Aeson..= prefix
+        , "suffix"       Aeson..= suffix
+        , "isLinePrefix" Aeson..= isLinePrefix
+        ]
+    toJSON CmdIndentMore = Aeson.object
+        [ "type" Aeson..= ("indentMore" :: Text)
+        ]
+    toJSON CmdIndentLess = Aeson.object
+        [ "type" Aeson..= ("indentLess" :: Text)
         ]
 
 -- | CodeMirror 6 ブリッジから Haskell (Miso) へ通知されるイベント。

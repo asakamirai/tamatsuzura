@@ -471,6 +471,48 @@ data UiMessages = UiMessages
       -- ^ 一致なしのときの表示文言
     , searchInvalidRegex         :: !Text
       -- ^ 正規表現エラー時の表示文言
+    , actionDisplaySettings      :: !Text
+      -- ^ 表示設定パネル開閉ボタンラベル
+    , displayThemeLabel          :: !Text
+      -- ^ 配色テーマ設定ラベル
+    , displayThemeSystem         :: !Text
+      -- ^ システム追従テーマラベル
+    , displayThemeLight          :: !Text
+      -- ^ ライトテーマラベル
+    , displayThemeDark           :: !Text
+      -- ^ ダークテーマラベル
+    , displayFontSizeLabel       :: !Text
+      -- ^ エディタ文字サイズ設定ラベル
+    , displayFontSmall           :: !Text
+      -- ^ 文字サイズ小ラベル
+    , displayFontMedium          :: !Text
+      -- ^ 文字サイズ標準ラベル
+    , displayFontLarge           :: !Text
+      -- ^ 文字サイズ大ラベル
+    , mdHelperBarAriaLabel       :: !Text
+      -- ^ Markdown 入力補助バーの aria-label
+    , mdHelperH1                 :: !Text
+      -- ^ 見出し1 入力補助ボタン
+    , mdHelperH2                 :: !Text
+      -- ^ 見出し2 入力補助ボタン
+    , mdHelperBold               :: !Text
+      -- ^ 太字 入力補助ボタン
+    , mdHelperItalic             :: !Text
+      -- ^ 斜体 入力補助ボタン
+    , mdHelperBullet             :: !Text
+      -- ^ 箇条書き 入力補助ボタン
+    , mdHelperTask               :: !Text
+      -- ^ チェックボックス 入力補助ボタン
+    , mdHelperCode               :: !Text
+      -- ^ インラインコード 入力補助ボタン
+    , mdHelperQuote              :: !Text
+      -- ^ 引用 入力補助ボタン
+    , mdHelperLink               :: !Text
+      -- ^ リンク 入力補助ボタン
+    , mdHelperIndent             :: !Text
+      -- ^ 字下げ 入力補助ボタン
+    , mdHelperOutdent            :: !Text
+      -- ^ 字上げ 入力補助ボタン
     , statsLinesUnit             :: !Text
       -- ^ ステータスバー行数単位
     , statsCharsUnit             :: !Text
@@ -809,6 +851,27 @@ jaMessages = UiMessages
     , searchToggleReplaceLabel   = "置換欄"
     , searchNoMatches            = "一致なし"
     , searchInvalidRegex         = "正規表現の構文が正しくありません"
+    , actionDisplaySettings      = "表示"
+    , displayThemeLabel          = "テーマ"
+    , displayThemeSystem         = "自動"
+    , displayThemeLight          = "ライト"
+    , displayThemeDark           = "ダーク"
+    , displayFontSizeLabel       = "文字サイズ"
+    , displayFontSmall           = "小"
+    , displayFontMedium          = "標準"
+    , displayFontLarge           = "大"
+    , mdHelperBarAriaLabel       = "Markdown 入力補助"
+    , mdHelperH1                 = "H1"
+    , mdHelperH2                 = "H2"
+    , mdHelperBold               = "太字"
+    , mdHelperItalic             = "斜体"
+    , mdHelperBullet             = "・リスト"
+    , mdHelperTask               = "☑ タスク"
+    , mdHelperCode               = "`code`"
+    , mdHelperQuote              = "> 引用"
+    , mdHelperLink               = "リンク"
+    , mdHelperIndent             = "⇥ 字下げ"
+    , mdHelperOutdent            = "⇤ 字上げ"
     , statsLinesUnit             = "行"
     , statsCharsUnit             = "文字"
     , statsCursorPrefix          = "カーソル"
