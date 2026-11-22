@@ -47,6 +47,8 @@ data UiMessages = UiMessages
       -- ^ 未同期変更を同期中のボタンラベル
     , badgePendingSync           :: !Text
       -- ^ 未同期保存キュー待機中を示すバッジ文言
+    , badgeLocalUnsynced         :: !Text
+      -- ^ オフライン新規作成されたローカル仮 ID 文書を示すバッジ文言
     , badgeSyncConflict          :: !Text
       -- ^ 競合退避中を示すバッジ文言
     , syncStatusPendingPrefix    :: !Text
@@ -59,6 +61,14 @@ data UiMessages = UiMessages
       -- ^ オフラインキャッシュから一覧表示中である旨の案内バナー
     , noticeSavedOffline         :: !Text
       -- ^ オフライン未同期保存キューへの保存完了通知
+    , noticeCreatedOffline       :: !Text
+      -- ^ オフラインでの新規文書作成完了通知
+    , noticeOfflineAuthRestored    :: !Text
+      -- ^ オフライン起動時にキャッシュ済み認証情報で復元した通知
+    , noticeOfflineAuthRevalidated :: !Text
+      -- ^ オフライン認証状態からオンライン復帰して再認証に成功した通知
+    , noticeLocalDocDiscarded      :: !Text
+      -- ^ 未同期ローカル仮 ID 文書をローカルから削除した通知
     , noticeOpenedFromCache      :: !Text
       -- ^ オフラインキャッシュから文書を開いた際の通知
     , noticeSyncCompleted        :: !Text
@@ -547,12 +557,17 @@ jaMessages = UiMessages
     , actionSyncNow              = "今すぐ同期"
     , actionSyncing              = "同期中..."
     , badgePendingSync           = "未同期"
+    , badgeLocalUnsynced         = "未同期 (ローカル)"
     , badgeSyncConflict          = "競合退避"
     , syncStatusPendingPrefix    = "未同期 "
     , syncStatusSyncingPrefix    = "同期中 "
     , syncStatusConflictPrefix   = "競合 "
     , offlineCacheBanner         = "オフラインのためローカルキャッシュを表示しています。保存した変更はオンライン復帰時に自動同期されます。"
     , noticeSavedOffline         = "オフラインのため未同期保存キューへ保存しました。オンライン復帰時に自動同期されます。"
+    , noticeCreatedOffline       = "オフラインのためローカルに新規文書を作成しました。オンライン復帰時に自動同期されます。"
+    , noticeOfflineAuthRestored    = "オフラインのためキャッシュ済みの認証情報で起動しました。オンライン復帰時に自動で再認証します。"
+    , noticeOfflineAuthRevalidated = "オンラインに復帰し、セッションを再認証しました。"
+    , noticeLocalDocDiscarded      = "未同期のローカル文書を削除しました。"
     , noticeOpenedFromCache      = "オフラインキャッシュから文書を開きました。"
     , noticeSyncCompleted        = "未同期の変更をサーバへ同期しました。"
     , noticeConflictRecovered    = "競合退避された変更を別文書として保存しました。"

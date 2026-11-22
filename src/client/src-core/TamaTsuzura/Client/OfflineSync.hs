@@ -8,21 +8,28 @@
 module TamaTsuzura.Client.OfflineSync
     ( -- * ネットワーク・オフラインキャッシュ・未同期保存キュー・競合退避型
       NetworkStatus(..)
+    , CachedAuthProfile(..)
     , CachedDocument(..)
     , PendingSyncSave(..)
     , SyncConflict(..)
     , SyncStatus(..)
     , OfflineStore(..)
       -- * 純粋な JSON シリアライズ / デシリアライズ
+    , encodeCachedAuthProfileJson
+    , decodeCachedAuthProfileJson
     , encodeCachedDocumentJson
     , decodeCachedDocumentListJson
     , encodePendingSyncSaveJson
     , decodePendingSyncSaveListJson
     , encodeSyncConflictJson
     , decodeSyncConflictListJson
-      -- * 純粋な同期キュー・オフライン検索・競合判定ロジック
+      -- * 純粋な同期キュー・ローカル仮 ID・オフライン検索・競合判定ロジック
+    , localDocumentIdPrefix
+    , isLocalDocumentId
+    , mkLocalDocumentId
     , enqueuePendingSave
     , nextPendingSyncSave
+    , buildSyncCreateRequest
     , buildSyncUpdateRequest
     , buildConflictRecoveryRequest
     , computeSyncStatus
@@ -49,6 +56,7 @@ import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import qualified Data.Text.Encoding            as TxtEnc
 import           Data.Time.Clock               (UTCTime)
+import           Data.Time.Clock.POSIX         (utcTimeToPOSIXSeconds)
 import           Miso.Effect                   (Sub)
 import           TamaTsuzura.Client.Api        (ApiClientError(..))
 import           TamaTsuzura.Common.Api
@@ -59,7 +67,7 @@ import           TamaTsuzura.Common.Api
     , UpdateDocumentRequest(..)
     , matchesDocumentStatus
     )
-import           TamaTsuzura.Common.Auth       (UserId)
+import           TamaTsuzura.Common.Auth       (UserId, UserProfile)
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody
@@ -74,6 +82,7 @@ import           TamaTsuzura.Common.Document
     , emptyDocumentTitle
     , isFolderPrefixOf
     , memberTag
+    , mkDocumentId
     , mkDocumentTitle
     , toDocumentSummary
     , validateDocumentBody
@@ -92,6 +101,28 @@ data NetworkStatus
     | NetworkOffline
       -- ^ ネットワーク切断状態 (ブラウザ @navigator.onLine == false@)
     deriving (Eq, Show)
+
+-- | オフライン起動・リロード時にキャッシュからセッションを復元するための認証プロフィール。
+-- セキュリティ上 CSRF トークンは保存せず公開プロフィール ('UserProfile') のみを保持し、
+-- オンライン復帰時に @GET /api/auth/me@ で再認証して正規セッションへ昇格させる。
+data CachedAuthProfile = CachedAuthProfile
+    { user     :: !UserProfile
+      -- ^ 直近ログイン済みユーザーの公開プロフィール
+    , cachedAt :: !UTCTime
+      -- ^ キャッシュ格納日時 (UTC)
+    } deriving (Eq, Show)
+
+instance ToJSON CachedAuthProfile where
+    toJSON cap = Aeson.object
+        [ "user"     Aeson..= cap.user
+        , "cachedAt" Aeson..= cap.cachedAt
+        ]
+
+instance FromJSON CachedAuthProfile where
+    parseJSON = Aeson.withObject "CachedAuthProfile" $ \ obj ->
+        CachedAuthProfile
+            <$> obj Aeson..: "user"
+            <*> obj Aeson..: "cachedAt"
 
 -- | IndexedDB にキャッシュされる閲覧・オフライン編集用の文書レコード。
 -- 同一ブラウザ上でのアカウント切替による情報漏洩を防ぐため、所有者 ID ('ownerId') を必須保持する。
@@ -124,37 +155,40 @@ instance FromJSON CachedDocument where
 -- サーバ確定リビジョン番号 ('baseRevision') を保持することで、
 -- オンライン復帰時の 409 Conflict 検出 (楽観的排他) を確実に機能させる。
 data PendingSyncSave = PendingSyncSave
-    { docId        :: !DocumentId
-      -- ^ 対象文書 ID (IndexedDB 主キー)
-    , ownerId      :: !UserId
+    { docId         :: !DocumentId
+      -- ^ 対象文書 ID (IndexedDB 主キー。オフライン新規作成時は @local-@ 仮 ID)
+    , ownerId       :: !UserId
       -- ^ 所有者ユーザー ID (マルチユーザー分離用)
-    , title        :: !DocumentTitle
+    , title         :: !DocumentTitle
       -- ^ 保存予定の検証済みタイトル
-    , body         :: !DocumentBody
+    , body          :: !DocumentBody
       -- ^ 保存予定の検証済み本文
-    , format       :: !DocumentFormat
+    , format        :: !DocumentFormat
       -- ^ 保存予定のフォーマット種別
-    , folder       :: !(Maybe FolderPath)
+    , folder        :: !(Maybe FolderPath)
       -- ^ 保存予定のフォルダパス
-    , tags         :: !TagSet
+    , tags          :: !TagSet
       -- ^ 保存予定のタグ集合
-    , baseRevision :: !RevisionNumber
+    , baseRevision  :: !RevisionNumber
       -- ^ 同期時の楽観的排他検証に用いる期待リビジョン番号 (@base_revision@)
-    , queuedAt     :: !UTCTime
+    , isLocalCreate :: !Bool
+      -- ^ オフラインで新規作成された未登録文書か (@True@ なら同期時に @POST /api/documents@ を実行し ID を付け替える)
+    , queuedAt      :: !UTCTime
       -- ^ キューへ積まれた日時 (UTC)
     } deriving (Eq, Show)
 
 instance ToJSON PendingSyncSave where
     toJSON ps = Aeson.object
-        [ "docId"        Aeson..= ps.docId
-        , "ownerId"      Aeson..= ps.ownerId
-        , "title"        Aeson..= ps.title
-        , "body"         Aeson..= ps.body
-        , "format"       Aeson..= ps.format
-        , "folder"       Aeson..= ps.folder
-        , "tags"         Aeson..= ps.tags
-        , "baseRevision" Aeson..= ps.baseRevision
-        , "queuedAt"     Aeson..= ps.queuedAt
+        [ "docId"         Aeson..= ps.docId
+        , "ownerId"       Aeson..= ps.ownerId
+        , "title"         Aeson..= ps.title
+        , "body"          Aeson..= ps.body
+        , "format"        Aeson..= ps.format
+        , "folder"        Aeson..= ps.folder
+        , "tags"          Aeson..= ps.tags
+        , "baseRevision"  Aeson..= ps.baseRevision
+        , "isLocalCreate" Aeson..= ps.isLocalCreate
+        , "queuedAt"      Aeson..= ps.queuedAt
         ]
 
 instance FromJSON PendingSyncSave where
@@ -168,6 +202,7 @@ instance FromJSON PendingSyncSave where
             <*> obj Aeson..:? "folder"
             <*> obj Aeson..:  "tags"
             <*> obj Aeson..:  "baseRevision"
+            <*> obj Aeson..:? "isLocalCreate" Aeson..!= False
             <*> obj Aeson..:  "queuedAt"
 
 -- | 同期時または保存時に @base_revision@ 不一致 (409 Conflict) 等が検出された際、
@@ -220,27 +255,64 @@ data SyncStatus
 -- 本番 (Wasm) では IndexedDB ブリッジ ('browserOfflineStore') を使用し、
 -- 自動テストではインメモリモックを注入してオフライン編集・復帰自動同期・競合退避を検証する。
 data OfflineStore = OfflineStore
-    { putCachedDocument    :: !(CachedDocument -> IO ())
+    { putCachedAuthProfile    :: !(CachedAuthProfile -> IO ())
+      -- ^ 直近ログイン済みユーザーの公開プロフィールをオフライン起動用にキャッシュする
+    , deleteCachedAuthProfile :: !(IO ())
+      -- ^ キャッシュ済み認証プロフィールを削除する (ログアウト・401 失効時)
+    , loadCachedAuthProfile   :: !(IO (Either Text (Maybe CachedAuthProfile)))
+      -- ^ キャッシュ済み認証プロフィールを読み込む
+    , putCachedDocument       :: !(CachedDocument -> IO ())
       -- ^ 取得・保存済み文書をローカルキャッシュへ格納する
-    , deleteCachedDocument :: !(DocumentId -> IO ())
+    , deleteCachedDocument    :: !(DocumentId -> IO ())
       -- ^ 指定文書をローカルキャッシュから削除する
-    , listCachedDocuments  :: !(IO (Either Text [CachedDocument]))
+    , listCachedDocuments     :: !(IO (Either Text [CachedDocument]))
       -- ^ キャッシュ済み文書一覧を読み込む
-    , putPendingSave       :: !(PendingSyncSave -> IO ())
+    , putPendingSave          :: !(PendingSyncSave -> IO ())
       -- ^ 未同期保存キュー項目を格納・更新する
-    , deletePendingSave    :: !(DocumentId -> IO ())
+    , deletePendingSave       :: !(DocumentId -> IO ())
       -- ^ 指定文書の未同期保存キュー項目を削除する
-    , listPendingSaves     :: !(IO (Either Text [PendingSyncSave]))
+    , listPendingSaves        :: !(IO (Either Text [PendingSyncSave]))
       -- ^ 未同期保存キュー一覧を読み込む
-    , putSyncConflict      :: !(SyncConflict -> IO ())
+    , putSyncConflict         :: !(SyncConflict -> IO ())
       -- ^ 競合退避レコードを格納する
-    , deleteSyncConflict   :: !(DocumentId -> IO ())
+    , deleteSyncConflict      :: !(DocumentId -> IO ())
       -- ^ 指定文書の競合退避レコードを削除する
-    , listSyncConflicts    :: !(IO (Either Text [SyncConflict]))
+    , listSyncConflicts       :: !(IO (Either Text [SyncConflict]))
       -- ^ 競合退避レコード一覧を読み込む
-    , isBrowserOnline      :: !(IO Bool)
+    , isBrowserOnline         :: !(IO Bool)
       -- ^ 現在のブラウザオンライン状態 (@navigator.onLine@) を取得する
     }
+
+-- | 'CachedAuthProfile' を JSFFI 送信用の UTF-8 JSON テキストへエンコードする。
+encodeCachedAuthProfileJson :: CachedAuthProfile -> Text
+encodeCachedAuthProfileJson =
+    TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode
+
+data AuthProfilePayload = AuthProfilePayload
+    { ok      :: !Bool
+    , profile :: !(Maybe CachedAuthProfile)
+    , errMsg  :: !(Maybe Text)
+    } deriving (Eq, Show)
+
+instance FromJSON AuthProfilePayload where
+    parseJSON = Aeson.withObject "AuthProfilePayload" $ \ obj ->
+        AuthProfilePayload
+            <$> obj Aeson..:  "ok"
+            <*> obj Aeson..:? "profile"
+            <*> obj Aeson..:? "error"
+
+-- | JSFFI の @loadAuthProfile()@ 応答 JSON をデコードする。
+decodeCachedAuthProfileJson :: Text -> Either Text (Maybe CachedAuthProfile)
+decodeCachedAuthProfileJson rawJson =
+    case ePayload of
+        Left parseErr ->
+            Left ("Malformed IndexedDB auth_profile payload: " <> Txt.pack parseErr)
+        Right payload
+            | payload.ok -> Right payload.profile
+            | otherwise  -> Left (fromMaybe "Failed to read auth_profile" payload.errMsg)
+  where
+    ePayload :: Either String AuthProfilePayload
+    ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
 
 -- | 'CachedDocument' を JSFFI 送信用の UTF-8 JSON テキストへエンコードする。
 encodeCachedDocumentJson :: CachedDocument -> Text
@@ -296,9 +368,29 @@ decodePendingSyncSaveListJson = decodeStoreListJson "pending_saves"
 decodeSyncConflictListJson :: Text -> Either Text [SyncConflict]
 decodeSyncConflictListJson = decodeStoreListJson "sync_conflicts"
 
+-- | オフライン新規作成文書に割り当てるローカル仮 ID の接頭辞。
+-- サーバ発番の UUID / 16 進 ID と衝突しない名前空間として予約する。
+localDocumentIdPrefix :: Text
+localDocumentIdPrefix = "local-"
+
+-- | 指定された 'DocumentId' がオフライン新規作成のローカル仮 ID か判定する。
+isLocalDocumentId :: DocumentId -> Bool
+isLocalDocumentId docId = Txt.isPrefixOf localDocumentIdPrefix (toText docId)
+
+-- | 現在時刻とセッション内連番から、'mkDocumentId' 制約（ASCII 英数字・ハイフン・64 文字以内）を
+-- 満たす決定的なローカル仮 'DocumentId' を生成する。
+mkLocalDocumentId :: UTCTime -> Int -> Either ValidationError DocumentId
+mkLocalDocumentId now seqNo =
+    let micros :: Integer
+        micros = abs (round (utcTimeToPOSIXSeconds now * 1000000))
+
+        rawId :: Text
+        rawId = Txt.take 64 (localDocumentIdPrefix <> Txt.pack (show micros) <> "-" <> Txt.pack (show (abs seqNo)))
+    in  mkDocumentId rawId
+
 -- | 未同期保存キューへ新しい保存項目を追加・集約する。
--- 同一文書 ID の未同期項目がすでに存在する場合、最初に記録された 'baseRevision' を維持して
--- 最新のタイトル・本文・メタデータへ更新する（オフライン中の連続保存でも楽観的排他基準を保ち続けるため）。
+-- 同一文書 ID の未同期項目がすでに存在する場合、最初に記録された 'baseRevision' と
+-- オフライン新規作成フラグ ('isLocalCreate') を維持して最新のタイトル・本文・メタデータへ更新する。
 enqueuePendingSave ::
        PendingSyncSave
     -> Map DocumentId PendingSyncSave
@@ -308,15 +400,16 @@ enqueuePendingSave incoming queue =
         merged = case Map.lookup incoming.docId queue of
             Nothing   -> incoming
             Just prev -> PendingSyncSave
-                { docId        = incoming.docId
-                , ownerId      = incoming.ownerId
-                , title        = incoming.title
-                , body         = incoming.body
-                , format       = incoming.format
-                , folder       = incoming.folder
-                , tags         = incoming.tags
-                , baseRevision = prev.baseRevision
-                , queuedAt     = incoming.queuedAt
+                { docId         = incoming.docId
+                , ownerId       = incoming.ownerId
+                , title         = incoming.title
+                , body          = incoming.body
+                , format        = incoming.format
+                , folder        = incoming.folder
+                , tags          = incoming.tags
+                , baseRevision  = prev.baseRevision
+                , isLocalCreate = prev.isLocalCreate || incoming.isLocalCreate
+                , queuedAt      = incoming.queuedAt
                 }
     in  Map.insert incoming.docId merged queue
 
@@ -331,6 +424,16 @@ nextPendingSyncSave queue = case Map.elems queue of
         | candidate.queuedAt < best.queuedAt                                    = candidate
         | candidate.queuedAt == best.queuedAt && candidate.docId < best.docId   = candidate
         | otherwise                                                             = best
+
+-- | オフライン新規作成の 'PendingSyncSave' からサーバ登録用の 'CreateDocumentRequest' を構築する。
+buildSyncCreateRequest :: PendingSyncSave -> CreateDocumentRequest
+buildSyncCreateRequest ps = CreateDocumentRequest
+    { title  = ps.title
+    , body   = ps.body
+    , format = ps.format
+    , folder = ps.folder
+    , tags   = ps.tags
+    }
 
 -- | 'PendingSyncSave' から楽観的排他チェック (@base_revision@) 付きの 'UpdateDocumentRequest' を構築する。
 buildSyncUpdateRequest :: PendingSyncSave -> UpdateDocumentRequest
@@ -458,19 +561,34 @@ isNotFoundError _ = False
 -- | 何もしない既定の 'OfflineStore' (テストや非 Wasm ビルド用)。
 noopOfflineStore :: OfflineStore
 noopOfflineStore = OfflineStore
-    { putCachedDocument    = \ _ -> pure ()
-    , deleteCachedDocument = \ _ -> pure ()
-    , listCachedDocuments  = pure (Right [])
-    , putPendingSave       = \ _ -> pure ()
-    , deletePendingSave    = \ _ -> pure ()
-    , listPendingSaves     = pure (Right [])
-    , putSyncConflict      = \ _ -> pure ()
-    , deleteSyncConflict   = \ _ -> pure ()
-    , listSyncConflicts    = pure (Right [])
-    , isBrowserOnline      = pure True
+    { putCachedAuthProfile    = \ _ -> pure ()
+    , deleteCachedAuthProfile = pure ()
+    , loadCachedAuthProfile   = pure (Right Nothing)
+    , putCachedDocument       = \ _ -> pure ()
+    , deleteCachedDocument    = \ _ -> pure ()
+    , listCachedDocuments     = pure (Right [])
+    , putPendingSave          = \ _ -> pure ()
+    , deletePendingSave       = \ _ -> pure ()
+    , listPendingSaves        = pure (Right [])
+    , putSyncConflict         = \ _ -> pure ()
+    , deleteSyncConflict      = \ _ -> pure ()
+    , listSyncConflicts       = pure (Right [])
+    , isBrowserOnline         = pure True
     }
 
 #ifdef WASM
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putAuthProfile === 'function') { globalThis.__tamatsuzuraOffline.putAuthProfile($1); }"
+    jsPutAuthProfile :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deleteAuthProfile === 'function') { globalThis.__tamatsuzuraOffline.deleteAuthProfile(); }"
+    jsDeleteAuthProfile :: IO ()
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadAuthProfile === 'function') { return await globalThis.__tamatsuzuraOffline.loadAuthProfile(); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    jsLoadAuthProfile :: IO JSVal
+
 foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putCachedDocument === 'function') { globalThis.__tamatsuzuraOffline.putCachedDocument($1); }"
     jsPutCachedDocument :: JSVal -> IO ()
@@ -521,18 +639,34 @@ foreign import javascript unsafe
 browserOfflineStore :: OfflineStore
 #ifdef WASM
 browserOfflineStore = OfflineStore
-    { putCachedDocument    = putCachedBrowser
-    , deleteCachedDocument = deleteCachedBrowser
-    , listCachedDocuments  = listCachedBrowser
-    , putPendingSave       = putPendingBrowser
-    , deletePendingSave    = deletePendingBrowser
-    , listPendingSaves     = listPendingBrowser
-    , putSyncConflict      = putConflictBrowser
-    , deleteSyncConflict   = deleteConflictBrowser
-    , listSyncConflicts    = listConflictBrowser
-    , isBrowserOnline      = jsIsBrowserOnline
+    { putCachedAuthProfile    = putAuthProfileBrowser
+    , deleteCachedAuthProfile = jsDeleteAuthProfile
+    , loadCachedAuthProfile   = loadAuthProfileBrowser
+    , putCachedDocument       = putCachedBrowser
+    , deleteCachedDocument    = deleteCachedBrowser
+    , listCachedDocuments     = listCachedBrowser
+    , putPendingSave          = putPendingBrowser
+    , deletePendingSave       = deletePendingBrowser
+    , listPendingSaves        = listPendingBrowser
+    , putSyncConflict         = putConflictBrowser
+    , deleteSyncConflict      = deleteConflictBrowser
+    , listSyncConflicts       = listConflictBrowser
+    , isBrowserOnline         = jsIsBrowserOnline
     }
   where
+    putAuthProfileBrowser :: CachedAuthProfile -> IO ()
+    putAuthProfileBrowser cap = do
+        val <- toJSVal (encodeCachedAuthProfileJson cap)
+        jsPutAuthProfile val
+
+    loadAuthProfileBrowser :: IO (Either Text (Maybe CachedAuthProfile))
+    loadAuthProfileBrowser = do
+        rawVal  <- jsLoadAuthProfile
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt of
+            Nothing     -> Left "JSFFI loadAuthProfile returned a non-string value"
+            Just rawTxt -> decodeCachedAuthProfileJson rawTxt
+
     putCachedBrowser :: CachedDocument -> IO ()
     putCachedBrowser cd = do
         val <- toJSVal (encodeCachedDocumentJson cd)

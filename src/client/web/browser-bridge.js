@@ -2,11 +2,13 @@
 // Keeps browser-specific DOM / IndexedDB / Blob APIs isolated from Haskell (Miso) core logic.
 
 const DB_NAME = "tamatsuzura";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const DRAFTS_STORE = "drafts";
 const CACHED_DOCS_STORE = "cached_docs";
 const PENDING_SAVES_STORE = "pending_saves";
 const SYNC_CONFLICTS_STORE = "sync_conflicts";
+const AUTH_PROFILE_STORE = "auth_profile";
+const AUTH_PROFILE_KEY = "current";
 
 let sharedDbPromise = null;
 
@@ -41,6 +43,9 @@ function openTamatsuzuraDb() {
       }
       if (!db.objectStoreNames.contains(SYNC_CONFLICTS_STORE)) {
         db.createObjectStore(SYNC_CONFLICTS_STORE, { keyPath: "docId" });
+      }
+      if (!db.objectStoreNames.contains(AUTH_PROFILE_STORE)) {
+        db.createObjectStore(AUTH_PROFILE_STORE, { keyPath: "key" });
       }
     };
 
@@ -586,6 +591,67 @@ class TamaTsuzuraOfflineStoreBridge {
 
   listSyncConflicts() {
     return this.listStoreRecords(SYNC_CONFLICTS_STORE);
+  }
+
+  putAuthProfile(jsonStr) {
+    let record;
+    try {
+      record = JSON.parse(jsonStr);
+    } catch (err) {
+      console.error("[tamatsuzura] Invalid JSON for auth_profile:", err);
+      return Promise.resolve();
+    }
+    if (!record || typeof record !== "object" || Array.isArray(record)) {
+      return Promise.resolve();
+    }
+    const stored = { ...record, key: AUTH_PROFILE_KEY };
+    return openTamatsuzuraDb()
+      .then(
+        (db) =>
+          new Promise((resolve, reject) => {
+            const tx = db.transaction(AUTH_PROFILE_STORE, "readwrite");
+            tx.objectStore(AUTH_PROFILE_STORE).put(stored);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error || new Error("IndexedDB write failed (auth_profile)"));
+            tx.onabort = () => reject(tx.error || new Error("IndexedDB write aborted (auth_profile)"));
+          })
+      )
+      .catch((err) => {
+        console.error("[tamatsuzura] Failed to persist auth_profile:", err);
+      });
+  }
+
+  deleteAuthProfile() {
+    return openTamatsuzuraDb()
+      .then(
+        (db) =>
+          new Promise((resolve, reject) => {
+            const tx = db.transaction(AUTH_PROFILE_STORE, "readwrite");
+            tx.objectStore(AUTH_PROFILE_STORE).delete(AUTH_PROFILE_KEY);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error || new Error("IndexedDB delete failed (auth_profile)"));
+            tx.onabort = () => reject(tx.error || new Error("IndexedDB delete aborted (auth_profile)"));
+          })
+      )
+      .catch((err) => {
+        console.error("[tamatsuzura] Failed to delete auth_profile:", err);
+      });
+  }
+
+  async loadAuthProfile() {
+    try {
+      const db = await openTamatsuzuraDb();
+      const profile = await new Promise((resolve, reject) => {
+        const tx = db.transaction(AUTH_PROFILE_STORE, "readonly");
+        const req = tx.objectStore(AUTH_PROFILE_STORE).get(AUTH_PROFILE_KEY);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error || new Error("IndexedDB read failed (auth_profile)"));
+      });
+      return JSON.stringify({ ok: true, profile });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
   }
 }
 

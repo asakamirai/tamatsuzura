@@ -55,6 +55,7 @@ import           TamaTsuzura.Client.OfflineSync
     , SyncConflict(..)
     , SyncStatus(..)
     , computeSyncStatus
+    , isLocalDocumentId
     )
 import           TamaTsuzura.Common.Api          (DocumentStatusFilter(..))
 import           TamaTsuzura.Common.Auth         (AuthSessionResponse(..), UserProfile(..))
@@ -115,6 +116,9 @@ viewClient msgs state =
         AuthAuthenticated{} -> case state.mobilePane of
             PaneList   -> "tt-app tt-pane-list"
             PaneEditor -> "tt-app tt-pane-editor"
+        AuthOfflineCached{} -> case state.mobilePane of
+            PaneList   -> "tt-app tt-pane-list"
+            PaneEditor -> "tt-app tt-pane-editor"
         _ -> "tt-app tt-app-auth"
 
 viewMainBody :: UiMessages -> ClientState -> View () () ClientState ClientAction
@@ -127,6 +131,11 @@ viewMainBody msgs state = case state.authState of
     AuthUnauthenticated form ->
         viewAuthScreen msgs form
     AuthAuthenticated{} ->
+        H.div_ [ HP.class_ "tt-shell" ]
+            [ viewListPane msgs state
+            , viewEditorPane msgs state
+            ]
+    AuthOfflineCached{} ->
         H.div_ [ HP.class_ "tt-shell" ]
             [ viewListPane msgs state
             , viewEditorPane msgs state
@@ -293,44 +302,50 @@ viewHeader msgs state =
     headerAuthActions :: [View () () ClientState ClientAction]
     headerAuthActions = case state.authState of
         AuthAuthenticated session ->
-            [ H.span_
-                [ HP.class_ "tt-user-pill"
-                , HP.title_ (ms (toText session.user))
-                ]
-                [ text (ms (displayUserLabel session.user)) ]
-            , H.button_
-                ( [ HP.type_ "button"
-                  , HP.class_ "tt-btn tt-btn-primary tt-btn-compact"
-                  , HE.onClick RequestCreateDocument
-                  ] <> disabledAttr isCreatingOrImporting
-                )
-                [ text (ms createLabel) ]
-            , H.button_
-                ( [ HP.type_ "button"
-                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                  , HE.onClick RequestImportDocument
-                  ] <> disabledAttr isCreatingOrImporting
-                )
-                [ text (ms importLabel) ]
-            , H.button_
-                ( [ HP.type_ "button"
-                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                  , HE.onClick RefreshAll
-                  ] <> disabledAttr isRefreshing
-                )
-                [ text (ms msgs.actionReload) ]
-            , H.button_
-                ( [ HP.type_ "button"
-                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                  , HE.onClick RequestLogout
-                  ] <> disabledAttr state.isLoggingOut
-                )
-                [ text (ms logoutLabel) ]
-            ]
+            workspaceHeaderButtons session.user False
+        AuthOfflineCached profile ->
+            workspaceHeaderButtons profile True
         AuthChecking ->
             [ reloadOnlyButton True ]
         AuthUnauthenticated form ->
             [ reloadOnlyButton form.isSubmitting ]
+
+    workspaceHeaderButtons :: UserProfile -> Bool -> [View () () ClientState ClientAction]
+    workspaceHeaderButtons userProf isOfflineAuth =
+        [ H.span_
+            [ HP.class_ "tt-user-pill"
+            , HP.title_ (ms (toText userProf))
+            ]
+            [ text (ms (displayUserLabel userProf)) ]
+        , H.button_
+            ( [ HP.type_ "button"
+              , HP.class_ "tt-btn tt-btn-primary tt-btn-compact"
+              , HE.onClick RequestCreateDocument
+              ] <> disabledAttr isCreatingOrImporting
+            )
+            [ text (ms createLabel) ]
+        , H.button_
+            ( [ HP.type_ "button"
+              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+              , HE.onClick RequestImportDocument
+              ] <> disabledAttr (isCreatingOrImporting || isOfflineAuth)
+            )
+            [ text (ms importLabel) ]
+        , H.button_
+            ( [ HP.type_ "button"
+              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+              , HE.onClick RefreshAll
+              ] <> disabledAttr isRefreshing
+            )
+            [ text (ms msgs.actionReload) ]
+        , H.button_
+            ( [ HP.type_ "button"
+              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+              , HE.onClick RequestLogout
+              ] <> disabledAttr state.isLoggingOut
+            )
+            [ text (ms logoutLabel) ]
+        ]
 
     reloadOnlyButton :: Bool -> View () () ClientState ClientAction
     reloadOnlyButton isDisabled =
@@ -383,7 +398,12 @@ viewConnectionBadge msgs netStatus connStatus =
 
 viewSyncStatusIndicator :: UiMessages -> ClientState -> [View () () ClientState ClientAction]
 viewSyncStatusIndicator msgs state = case state.authState of
-    AuthAuthenticated{} -> case computeSyncStatus state.syncingDocId state.pendingSaves state.syncConflicts of
+    AuthAuthenticated{} -> renderStatus
+    AuthOfflineCached{} -> renderStatus
+    _                   -> []
+  where
+    renderStatus :: [View () () ClientState ClientAction]
+    renderStatus = case computeSyncStatus state.syncingDocId state.pendingSaves state.syncConflicts of
         SyncIdle -> []
         SyncSyncing count ->
             [ H.span_ [ HP.class_ "tt-badge tt-badge-syncing", HP.role_ "status" ]
@@ -404,7 +424,6 @@ viewSyncStatusIndicator msgs state = case state.authState of
             [ H.span_ [ HP.class_ "tt-badge tt-badge-conflict", HP.role_ "alert" ]
                 [ text (ms (msgs.syncStatusConflictPrefix <> Txt.pack (show count) <> msgs.documentsCountUnit)) ]
             ]
-    _ -> []
 
 viewNotifications :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewNotifications msgs state =
@@ -417,6 +436,9 @@ viewNotifications msgs state =
           ]
             <> case state.authState of
                 AuthAuthenticated{} ->
+                    viewOrphanedDraftBanner msgs state state.orphanedDraft
+                        : map (viewSyncConflictBanner msgs state) (Map.elems state.syncConflicts)
+                AuthOfflineCached{} ->
                     viewOrphanedDraftBanner msgs state state.orphanedDraft
                         : map (viewSyncConflictBanner msgs state) (Map.elems state.syncConflicts)
                 _ -> []
@@ -738,7 +760,8 @@ viewDocumentRow msgs state summary =
 
     syncRowBadges :: [View () () ClientState ClientAction]
     syncRowBadges =
-        [ H.span_ [ HP.class_ "tt-doc-sync-badge" ] [ text (ms msgs.badgePendingSync) ]
+        [ H.span_ [ HP.class_ "tt-doc-sync-badge" ]
+            [ text (ms (if isLocalDocumentId summary.id then msgs.badgeLocalUnsynced else msgs.badgePendingSync)) ]
         | Map.member summary.id state.pendingSaves
         ] <>
         [ H.span_ [ HP.class_ "tt-doc-conflict-badge" ] [ text (ms msgs.badgeSyncConflict) ]
@@ -928,10 +951,11 @@ viewEditorToolbar msgs state doc =
                         ]
                         [ text (ms msgs.actionMetadataToggle) ]
                    , H.button_
-                        [ HP.type_ "button"
-                        , HP.class_ (ms historyBtnClass)
-                        , HE.onClick ToggleRevisionHistory
-                        ]
+                        ( [ HP.type_ "button"
+                          , HP.class_ (ms historyBtnClass)
+                          , HE.onClick ToggleRevisionHistory
+                          ] <> disabledAttr (isLocalDocumentId doc.id)
+                        )
                         [ text (ms msgs.actionHistoryToggle) ]
                    , H.button_
                         [ HP.type_ "button"
@@ -1787,7 +1811,12 @@ viewExtensionQuickActions msgs state readOnly =
 
 viewModals :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewModals msgs state = case state.authState of
-    AuthAuthenticated{} ->
+    AuthAuthenticated{} -> modalsBody
+    AuthOfflineCached{} -> modalsBody
+    _                   -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+  where
+    modalsBody :: View () () ClientState ClientAction
+    modalsBody =
         H.div_ [ HP.class_ "tt-modals" ]
             [ case state.pendingNavigation of
                 Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
@@ -1835,7 +1864,6 @@ viewModals msgs state = case state.authState of
                 Nothing         -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 Just mergeState -> viewConflictMergeModal msgs state.lastError mergeState
             ]
-    _ -> H.div_ [ HP.class_ "tt-slot-empty" ] []
 
 viewConflictMergeModal ::
        UiMessages

@@ -173,6 +173,7 @@ import           TamaTsuzura.Client.EditorBridge
     , EditorSyncPayload(..)
     , computeTextStats
     , decodeEditorEventJson
+    , emptyEditorStats
     , encodeEditorCommandJson
     )
 import           TamaTsuzura.Client.ExtensionRegistry (bundledExtensions)
@@ -211,23 +212,29 @@ import           TamaTsuzura.Client.I18n
     , jaMessages
     )
 import           TamaTsuzura.Client.OfflineSync
-    ( CachedDocument(..)
+    ( CachedAuthProfile(..)
+    , CachedDocument(..)
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
     , SyncConflict(..)
     , SyncStatus(..)
     , buildConflictRecoveryRequest
+    , buildSyncCreateRequest
     , buildSyncUpdateRequest
     , computeSyncStatus
+    , decodeCachedAuthProfileJson
     , decodeCachedDocumentListJson
     , decodePendingSyncSaveListJson
     , decodeSyncConflictListJson
+    , encodeCachedAuthProfileJson
     , encodeCachedDocumentJson
     , encodePendingSyncSaveJson
     , encodeSyncConflictJson
     , enqueuePendingSave
     , filterCachedDocuments
+    , isLocalDocumentId
+    , mkLocalDocumentId
     , nextPendingSyncSave
     , noopOfflineStore
     )
@@ -314,7 +321,7 @@ import           TamaTsuzura.Common.Revision
 import           TamaTsuzura.Common.Text              (ToText(..))
 import           TamaTsuzura.Common.Validation        (ValidationError(..), maxDocumentBodyBytes)
 import           TamaTsuzura.ExtensionApi             (CommandId(..), ExtensionCategory(..), ExtensionError(..), ExtensionId(..), validateExtensionRegistry)
-import           Test.Hspec                           (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldSatisfy)
+import           Test.Hspec                           (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldReturn, shouldSatisfy)
 import           Test.QuickCheck                      (property)
 
 main :: IO ()
@@ -3337,28 +3344,30 @@ spec = do
 
                 pending1 :: PendingSyncSave
                 pending1 = PendingSyncSave
-                    { docId        = doc.id
-                    , ownerId      = uid
-                    , title        = doc.title
-                    , body         = DocumentBody "オフライン編集1"
-                    , format       = FormatMarkdown
-                    , folder       = Nothing
-                    , tags         = emptyTagSet
-                    , baseRevision = rev1
-                    , queuedAt     = sampleUtcTime
+                    { docId         = doc.id
+                    , ownerId       = uid
+                    , title         = doc.title
+                    , body          = DocumentBody "オフライン編集1"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , baseRevision  = rev1
+                    , isLocalCreate = False
+                    , queuedAt      = sampleUtcTime
                     }
 
                 pending2 :: PendingSyncSave
                 pending2 = PendingSyncSave
-                    { docId        = pending1.docId
-                    , ownerId      = pending1.ownerId
-                    , title        = pending1.title
-                    , body         = DocumentBody "オフライン編集2"
-                    , format       = pending1.format
-                    , folder       = pending1.folder
-                    , tags         = pending1.tags
-                    , baseRevision = rev2
-                    , queuedAt     = sampleLaterUtcTime
+                    { docId         = pending1.docId
+                    , ownerId       = pending1.ownerId
+                    , title         = pending1.title
+                    , body          = DocumentBody "オフライン編集2"
+                    , format        = pending1.format
+                    , folder        = pending1.folder
+                    , tags          = pending1.tags
+                    , baseRevision  = rev2
+                    , isLocalCreate = False
+                    , queuedAt      = sampleLaterUtcTime
                     }
 
                 conflict :: SyncConflict
@@ -3580,8 +3589,8 @@ spec = do
 
                 pendingAll :: [PendingSyncSave]
                 pendingAll =
-                    [ PendingSyncSave docA.id aliceId docA.title docA.body docA.format Nothing emptyTagSet initialRevisionNumber sampleUtcTime
-                    , PendingSyncSave docB.id bobId docB.title docB.body docB.format Nothing emptyTagSet initialRevisionNumber sampleUtcTime
+                    [ PendingSyncSave docA.id aliceId docA.title docA.body docA.format Nothing emptyTagSet initialRevisionNumber False sampleUtcTime
+                    , PendingSyncSave docB.id bobId docB.title docB.body docB.format Nothing emptyTagSet initialRevisionNumber False sampleUtcTime
                     ]
 
                 loaded :: ClientState
@@ -3591,6 +3600,357 @@ spec = do
 
             -- NetworkStatusChanged updates state cleanly
             (applyNetworkStatusChanged NetworkOffline loaded).networkStatus `shouldBe` NetworkOffline
+
+        it "round-trips CachedAuthProfile JSON, generates local IDs, and preserves isLocalCreate on enqueue" $ do
+            session <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            let cap :: CachedAuthProfile
+                cap = CachedAuthProfile
+                    { user     = session.user
+                    , cachedAt = sampleUtcTime
+                    }
+            decodeCachedAuthProfileJson ("{\"ok\":true,\"profile\":" <> encodeCachedAuthProfileJson cap <> "}")
+                `shouldBe` Right (Just cap)
+            decodeCachedAuthProfileJson "{\"ok\":true,\"profile\":null}"
+                `shouldBe` Right Nothing
+
+            localId <- expectRight (mkLocalDocumentId sampleUtcTime 1)
+            isLocalDocumentId localId `shouldBe` True
+
+            doc <- mkSampleDocument "doc-server-normal" "通常文書"
+            isLocalDocumentId doc.id `shouldBe` False
+
+            let pCreate :: PendingSyncSave
+                pCreate = PendingSyncSave
+                    { docId         = localId
+                    , ownerId       = session.user.id
+                    , title         = doc.title
+                    , body          = DocumentBody "初稿"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , baseRevision  = initialRevisionNumber
+                    , isLocalCreate = True
+                    , queuedAt      = sampleUtcTime
+                    }
+
+                pFollowUp :: PendingSyncSave
+                pFollowUp = PendingSyncSave
+                    { docId         = pCreate.docId
+                    , ownerId       = pCreate.ownerId
+                    , title         = pCreate.title
+                    , body          = DocumentBody "追記後"
+                    , format        = pCreate.format
+                    , folder        = pCreate.folder
+                    , tags          = pCreate.tags
+                    , baseRevision  = pCreate.baseRevision
+                    , isLocalCreate = False
+                    , queuedAt      = sampleLaterUtcTime
+                    }
+
+                queued :: Map.Map DocumentId PendingSyncSave
+                queued = enqueuePendingSave pFollowUp (enqueuePendingSave pCreate Map.empty)
+            fmap (.isLocalCreate) (Map.lookup localId queued) `shouldBe` Just True
+            fmap (.body) (Map.lookup localId queued) `shouldBe` Just (DocumentBody "追記後")
+            (buildSyncCreateRequest pCreate).body `shouldBe` DocumentBody "初稿"
+
+        it "restores offline auth profile on network error, clears it on 401, and revalidates seamlessly on reconnect" $ do
+            session <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            doc <- mkSampleDocument "doc-cached-boot" "キャッシュ済み文書"
+            onlineRef <- newIORef False
+            authClearedRef <- newIORef False
+            let cachedProfile :: CachedAuthProfile
+                cachedProfile = CachedAuthProfile session.user sampleUtcTime
+
+                cachedDoc :: CachedDocument
+                cachedDoc = CachedDocument session.user.id doc sampleUtcTime
+
+            (baseEnv, _, _) <- mkMockClientEnv $ \ httpReq -> do
+                isOn <- readIORef onlineRef
+                case (httpReq.method, httpReq.url) of
+                    (MethodGet, "/api/health")
+                        | isOn      -> pure (Right (HttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
+                        | otherwise -> pure (Left "offline")
+                    (MethodGet, "/api/auth/me")
+                        | isOn      -> pure (Right (HttpResponse 200 (encodeStrict session)))
+                        | otherwise -> pure (Left "offline")
+                    (MethodGet, url)
+                        | isOn && "/api/documents" `Txt.isPrefixOf` url ->
+                            pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary doc] 1))))
+                        | isOn && url == "/api/tags" ->
+                            pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                        | isOn && url == "/api/folders" ->
+                            pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                        | otherwise -> pure (Left "offline")
+                    _ -> pure (Left "unexpected")
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { loadCachedAuthProfile   = pure (Right (Just cachedProfile))
+                        , deleteCachedAuthProfile = writeIORef authClearedRef True
+                        , listCachedDocuments     = pure (Right [cachedDoc])
+                        , isBrowserOnline         = readIORef onlineRef
+                        }
+                    }
+
+            -- 1. Offline boot restores AuthOfflineCached and displays cached documents
+            (sBoot, _) <- runActionQueue env [Initialize] (initialClientState [])
+            sBoot.authState `shouldBe` AuthOfflineCached session.user
+            sBoot.isServingOfflineCache `shouldBe` True
+            map (.id) sBoot.documentSummaries `shouldBe` [doc.id]
+
+            -- 2. Reconnecting online revalidates via GET /api/auth/me and upgrades to AuthAuthenticated
+            writeIORef onlineRef True
+            (sOnline, _) <- runActionQueue env [NetworkStatusChanged NetworkOnline] sBoot
+            sOnline.authState `shouldBe` AuthAuthenticated session
+            sOnline.networkStatus `shouldBe` NetworkOnline
+            readIORef authClearedRef `shouldReturn` False
+
+            -- 3. HTTP 401 on boot clears cached auth profile and stays unauthenticated
+            (env401Base, _, _) <- mkMockClientEnv $ \ httpReq ->
+                case (httpReq.method, httpReq.url) of
+                    (MethodGet, "/api/auth/me") -> pure (Right (HttpResponse 401 "{\"error\":\"unauthorized\",\"message\":\"expired\"}"))
+                    (MethodGet, "/api/health")  -> pure (Right (HttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
+                    _                           -> pure (Left "unexpected")
+            let env401 :: ClientEnv
+                env401 = env401Base
+                    { offlineStore = noopOfflineStore
+                        { loadCachedAuthProfile   = pure (Right (Just cachedProfile))
+                        , deleteCachedAuthProfile = writeIORef authClearedRef True
+                        }
+                    }
+            (s401, _) <- runActionQueue env401 [Initialize] (initialClientState [])
+            case s401.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated on 401, got: " <> show other)
+            readIORef authClearedRef `shouldReturn` True
+
+        it "creates local documents offline, edits them, and reconciles IDs on online sync" $ do
+            serverDoc <- mkSampleDocument "doc-server-assigned" "オフライン作成タイトル"
+            let serverDocWithBody :: Document
+                serverDocWithBody = withDocBody (DocumentBody "オフライン本文") serverDoc
+
+            createCountRef <- newIORef (0 :: Int)
+            deletedPendingRef <- newIORef []
+            deletedCachedRef <- newIORef []
+            (baseEnv, _, _) <- mkMockClientEnv $ \ httpReq ->
+                case (httpReq.method, httpReq.url) of
+                    (MethodGet, "/api/health") ->
+                        pure (Right (HttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
+                    (MethodPost, "/api/documents") -> do
+                        modifyIORef' createCountRef (+ 1)
+                        pure (Right (HttpResponse 201 (encodeStrict serverDocWithBody)))
+                    (MethodGet, url)
+                        | "/api/documents" `Txt.isPrefixOf` url ->
+                            pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary serverDocWithBody] 1))))
+                        | url == "/api/tags" ->
+                            pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                        | url == "/api/folders" ->
+                            pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                        | otherwise -> pure (Left "unexpected")
+                    _ -> pure (Left "unexpected")
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { deletePendingSave    = \ did -> modifyIORef' deletedPendingRef (did :)
+                        , deleteCachedDocument = \ did -> modifyIORef' deletedCachedRef (did :)
+                        }
+                    }
+
+            authOffline <- (\ s -> s { networkStatus = NetworkOffline }) <$> mkAuthenticatedState
+
+            -- Create offline -> generates local- ID and queues create
+            (sCreated, _) <- runActionQueue env [RequestCreateDocument] authOffline
+            localId <- case sCreated.selectedDocument of
+                Just d -> do
+                    isLocalDocumentId d.id `shouldBe` True
+                    pure d.id
+                Nothing -> do
+                    expectationFailure "Expected locally created document to be selected"
+                    expectRight (mkDocumentId "fallback")
+            Map.member localId sCreated.cachedDocuments `shouldBe` True
+            fmap (.isLocalCreate) (Map.lookup localId sCreated.pendingSaves) `shouldBe` Just True
+
+            -- Edit and save offline -> updates pending item while preserving isLocalCreate = True
+            (sEdited, _) <- runActionQueue env
+                [ UpdateDraftTitle "オフライン作成タイトル"
+                , EditorEventReceived (EvtBodyChanged "オフライン本文" emptyEditorStats)
+                , SaveCurrentDocument
+                ]
+                sCreated
+            fmap (.isLocalCreate) (Map.lookup localId sEdited.pendingSaves) `shouldBe` Just True
+            fmap (.body) (Map.lookup localId sEdited.pendingSaves) `shouldBe` Just (DocumentBody "オフライン本文")
+
+            -- Go online -> POST /api/documents once, reconciles localId -> serverDocWithBody.id
+            (sSynced, _) <- runActionQueue env [NetworkStatusChanged NetworkOnline] sEdited
+            readIORef createCountRef `shouldReturn` 1
+            fmap (.id) sSynced.selectedDocument `shouldBe` Just serverDocWithBody.id
+            Map.null sSynced.pendingSaves `shouldBe` True
+            Map.member localId sSynced.cachedDocuments `shouldBe` False
+            Map.member serverDocWithBody.id sSynced.cachedDocuments `shouldBe` True
+            delPending <- readIORef deletedPendingRef
+            delCached <- readIORef deletedCachedRef
+            (localId `elem` delPending) `shouldBe` True
+            (localId `elem` delCached) `shouldBe` True
+
+            -- Soft-deleting an unsynced local document discards it locally without server calls
+            (sLocal2, _) <- runActionQueue env [RequestCreateDocument] authOffline
+            localId2 <- case sLocal2.selectedDocument of
+                Just d  -> pure d.id
+                Nothing -> expectationFailure "Expected second local doc" >> expectRight (mkDocumentId "fallback2")
+            (sDiscarded, _) <- runActionQueue env [SoftDeleteDocument localId2] sLocal2
+            sDiscarded.selectedDocument `shouldBe` Nothing
+            Map.member localId2 sDiscarded.pendingSaves `shouldBe` False
+            Map.member localId2 sDiscarded.cachedDocuments `shouldBe` False
+
+        it "decodes legacy PendingSyncSave JSON without isLocalCreate, preserves non-selected local drafts on sync, and handles offline auth edge cases" $ do
+            -- 1. Legacy JSON without isLocalCreate defaults to False
+            uid <- mkSampleUserId "user-alice"
+            doc <- mkSampleDocument "doc-legacy-1" "レガシー"
+            let legacyJson :: Text
+                legacyJson =
+                    "{\"ok\":true,\"items\":[{\"docId\":\"doc-legacy-1\",\"ownerId\":\"user-alice\","
+                        <> "\"title\":\"レガシー\",\"body\":\"本文\",\"format\":\"markdown\","
+                        <> "\"folder\":null,\"tags\":[],\"baseRevision\":1,"
+                        <> "\"queuedAt\":\"2026-11-20T09:30:00Z\"}]}"
+            decodedLegacy <- expectRight (decodePendingSyncSaveListJson legacyJson)
+            map (.isLocalCreate) decodedLegacy `shouldBe` [False]
+
+            -- 2. Offline boot with stored draft auto-restores draft and ignores late HealthChecked network error
+            aliceSession <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            bobSession   <- mkSampleAuthSession "user-bob"   "bob"   (Just "ボブ")
+            let cachedAlice :: CachedAuthProfile
+                cachedAlice = CachedAuthProfile aliceSession.user sampleUtcTime
+
+                cachedDoc :: CachedDocument
+                cachedDoc = CachedDocument uid doc sampleUtcTime
+
+                storedDraft :: StoredDraft
+                storedDraft = StoredDraft
+                    { docId         = doc.id
+                    , ownerId       = Just uid
+                    , titleInput    = "復元タイトル"
+                    , body          = DocumentBody "未保存ドラフト本文"
+                    , format        = FormatMarkdown
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = doc.updatedAt
+                    , savedAt       = sampleLaterUtcTime
+                    }
+            (envOffBase, _, cmdRefOff, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Left "offline"))
+                (pure (Right [storedDraft]))
+                (pure FilePickCancelled)
+            let envOff :: ClientEnv
+                envOff = envOffBase
+                    { offlineStore = noopOfflineStore
+                        { loadCachedAuthProfile = pure (Right (Just cachedAlice))
+                        , listCachedDocuments   = pure (Right [cachedDoc])
+                        , isBrowserOnline       = pure False
+                        }
+                    }
+            (sOffBoot, _) <- runActionQueue envOff [Initialize] (initialClientState [])
+            fmap (.id) sOffBoot.selectedDocument `shouldBe` Just doc.id
+            sOffBoot.draft.body `shouldBe` DocumentBody "未保存ドラフト本文"
+            sOffBoot.lastError `shouldBe` Nothing
+
+            -- Manual RefreshAll failure in AuthOfflineCached reports error to user
+            (sManualFail, _) <- runActionQueue envOff [RefreshAll] sOffBoot
+            sManualFail.lastError `shouldSatisfy` isJust
+
+            -- AuthSessionRevalidated with different user resets workspace and emits CmdResetEditor
+            (sSwitched, _) <- runUpdateStep envOff (AuthSessionRevalidated sOffBoot.authSessionSeq False (Right bobSession)) sOffBoot
+            sSwitched.authState `shouldBe` AuthAuthenticated bobSession
+            Map.null sSwitched.cachedDocuments `shouldBe` True
+            cmdsOff <- readIORef cmdRefOff
+            (CmdResetEditor `elem` cmdsOff) `shouldBe` True
+
+            -- Offline logout clears cached auth profile
+            clearedRef <- newIORef False
+            let envOffLogout :: ClientEnv
+                envOffLogout = envOff
+                    { offlineStore = envOff.offlineStore
+                        { deleteCachedAuthProfile = writeIORef clearedRef True
+                        }
+                    }
+            (sLoggedOut, _) <- runActionQueue envOffLogout [RequestLogout, ConfirmDiscardNavigation] sOffBoot
+            case sLoggedOut.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated on offline logout, got: " <> show other)
+            readIORef clearedRef `shouldReturn` True
+
+            -- 3. Non-selected local document with stored draft migrates draft to server ID on SyncItemCompleted
+            localId <- expectRight (mkLocalDocumentId sampleUtcTime 9)
+            serverDoc <- mkSampleDocument "doc-migrated-server" "同期済みタイトル"
+            otherDoc  <- mkSampleDocument "doc-other-selected"  "別文書"
+            let localPending :: PendingSyncSave
+                localPending = PendingSyncSave
+                    { docId         = localId
+                    , ownerId       = uid
+                    , title         = serverDoc.title
+                    , body          = serverDoc.body
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , baseRevision  = initialRevisionNumber
+                    , isLocalCreate = True
+                    , queuedAt      = sampleUtcTime
+                    }
+
+                localDraft :: StoredDraft
+                localDraft = StoredDraft
+                    { docId         = localId
+                    , ownerId       = Just uid
+                    , titleInput    = "未反映ローカル下書き"
+                    , body          = DocumentBody "絶対に消えてはいけない下書き"
+                    , format        = FormatMarkdown
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = sampleUtcTime
+                    , savedAt       = sampleLaterUtcTime
+                    }
+            (envSyncBase, _, _, savedDraftsRef, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0)))))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            authSt <- mkAuthenticatedState
+            let preSyncState :: ClientState
+                preSyncState = authSt
+                    { selectedDocument = Just otherDoc
+                    , draft            = draftFromDocument otherDoc
+                    , syncingDocId     = Just localId
+                    , pendingSaves     = Map.singleton localId localPending
+                    , storedDrafts     = Map.singleton localId localDraft
+                    }
+            (sPostSync, _) <- runUpdateStep envSyncBase (SyncItemCompleted preSyncState.authSessionSeq localId (Right serverDoc)) preSyncState
+            Map.member localId sPostSync.storedDrafts `shouldBe` False
+            fmap (.body) (Map.lookup serverDoc.id sPostSync.storedDrafts) `shouldBe` Just (DocumentBody "絶対に消えてはいけない下書き")
+            migratedDrafts <- readIORef savedDraftsRef
+            any (\ sd -> sd.docId == serverDoc.id && sd.body == DocumentBody "絶対に消えてはいけない下書き") migratedDrafts `shouldBe` True
+
+            -- 4. Online POST network failure falls back to local offline document creation
+            (envPostFail, _, _) <- mkMockClientEnv (\ _ -> pure (Left "network down"))
+            authOnline <- mkAuthenticatedState
+            (sFallbackCreate, _) <- runActionQueue envPostFail [RequestCreateDocument] authOnline
+            sFallbackCreate.networkStatus `shouldBe` NetworkOffline
+            case sFallbackCreate.selectedDocument of
+                Just createdDoc -> isLocalDocumentId createdDoc.id `shouldBe` True
+                Nothing         -> expectationFailure "Expected local fallback document on POST network error"
+
+            -- 5. Online SaveCurrentDocument on local- document uses POST and reconciles ID
+            (envOnlineSave, reqRefSave, _) <- mkMockClientEnv $ \ httpReq ->
+                case (httpReq.method, httpReq.url) of
+                    (MethodPost, "/api/documents") -> pure (Right (HttpResponse 201 (encodeStrict serverDoc)))
+                    (MethodGet, "/api/tags")       -> pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                    (MethodGet, "/api/folders")    -> pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                    _                              -> pure (Left "unexpected")
+            let onlineWithLocal :: ClientState
+                onlineWithLocal = sFallbackCreate { networkStatus = NetworkOnline }
+            (sDirectSaved, _) <- runActionQueue envOnlineSave [SaveCurrentDocument] onlineWithLocal
+            fmap (.id) sDirectSaved.selectedDocument `shouldBe` Just serverDoc.id
+            reqsSave <- readIORef reqRefSave
+            any (\ r -> r.method == MethodPost && r.url == "/api/documents") reqsSave `shouldBe` True
 
         it "prevents self-409 on dirty SyncItemCompleted, blocks concurrent save during sync, and recovers NetworkOnline on HealthChecked" $ do
             doc <- mkSampleDocument "doc-sync-edge" "エッジケース"
@@ -3678,7 +4038,7 @@ spec = do
                 conflict = SyncConflict
                     { docId      = doc.id
                     , ownerId    = uid
-                    , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "退避ローカル本文") FormatMarkdown Nothing emptyTagSet doc.revision sampleUtcTime
+                    , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "退避ローカル本文") FormatMarkdown Nothing emptyTagSet doc.revision False sampleUtcTime
                     , detectedAt = sampleLaterUtcTime
                     , reason     = jaMessages.errSyncConflictReason
                     }
@@ -3839,7 +4199,7 @@ spec = do
                 conflict = SyncConflict
                     { docId      = docBase.id
                     , ownerId    = uid
-                    , localSave  = PendingSyncSave docBase.id uid docBase.title (DocumentBody "header\nlocal-edit\nfooter\n") FormatMarkdown Nothing emptyTagSet rev1 sampleUtcTime
+                    , localSave  = PendingSyncSave docBase.id uid docBase.title (DocumentBody "header\nlocal-edit\nfooter\n") FormatMarkdown Nothing emptyTagSet rev1 False sampleUtcTime
                     , detectedAt = sampleLaterUtcTime
                     , reason     = jaMessages.errSyncConflictReason
                     }
@@ -3999,7 +4359,7 @@ spec = do
                 conflictClean = SyncConflict
                     { docId      = doc.id
                     , ownerId    = uid
-                    , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "A-LOCAL\nb\nc\n") FormatMarkdown Nothing emptyTagSet rev1 sampleUtcTime
+                    , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "A-LOCAL\nb\nc\n") FormatMarkdown Nothing emptyTagSet rev1 False sampleUtcTime
                     , detectedAt = sampleLaterUtcTime
                     , reason     = jaMessages.errSyncConflictReason
                     }
