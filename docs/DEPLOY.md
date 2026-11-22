@@ -54,6 +54,7 @@ scripts/package-deploy.sh
 # => dist/tamatsuzura-deploy.tar.gz
 ```
 
+`scripts/build-server.sh` はデプロイ先サーバとの glibc 互換性確保のため、Docker が利用可能な環境では既定で Docker イメージ（Ubuntu 22.04 / 最大要求 `GLIBC_2.34`）を使用してビルドします（ホストの `stack` を強制する場合は `USE_DOCKER=0 scripts/build-server.sh`）。
 `scripts/build-client.sh` は既定で `WASM_OPT=1` を有効化し、`wasm-opt -Oz` による Wasm バイナリサイズ最適化（約 9.35 MB → 約 3.79 MB）および import/export 検証を自動適用します（一時的にスキップする場合は `WASM_OPT=0 scripts/build-client.sh`）。
 `deploy_assets/deploy.conf` を作成済みの場合はバンドルへ自動同梱されます。
 

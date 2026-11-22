@@ -3,13 +3,24 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-USE_DOCKER="${USE_DOCKER:-0}"
+# Prefer Docker by default for deployable CGI binaries so the resulting executable
+# targets Ubuntu 22.04 (max GLIBC_2.34) rather than a newer host glibc.
+# Override with USE_DOCKER=0 (host stack) or USE_DOCKER=1 (require Docker).
+USE_DOCKER="${USE_DOCKER:-auto}"
 OUT_DIR="dist/server"
 OUT_BIN="${OUT_DIR}/tamatsuzura-cgi"
 
 cd "${ROOT_DIR}"
 
-echo "Starting CGI server build..."
+case "${USE_DOCKER}" in
+  auto | 0 | 1) ;;
+  *)
+    echo "Error: USE_DOCKER must be auto, 0, or 1 (got: ${USE_DOCKER})" >&2
+    exit 1
+    ;;
+esac
+
+echo "Starting CGI server build (USE_DOCKER=${USE_DOCKER})..."
 
 run_in_docker() {
   if command -v docker >/dev/null 2>&1 && [ -f "docker/docker-compose.yml" ]; then
@@ -55,12 +66,19 @@ build_and_stage_docker() {
 
 if [ "${USE_DOCKER}" = "1" ]; then
   build_and_stage_docker
-elif command -v stack >/dev/null 2>&1; then
-  build_and_stage_host
+elif [ "${USE_DOCKER}" = "0" ]; then
+  if command -v stack >/dev/null 2>&1; then
+    build_and_stage_host
+  else
+    echo "Error: USE_DOCKER=0 requested, but stack is not available on host." >&2
+    exit 1
+  fi
 elif command -v docker >/dev/null 2>&1 && [ -f "docker/docker-compose.yml" ]; then
   build_and_stage_docker
+elif command -v stack >/dev/null 2>&1; then
+  build_and_stage_host
 else
-  echo "Error: Neither stack nor docker is available." >&2
+  echo "Error: Neither docker nor stack is available." >&2
   exit 1
 fi
 

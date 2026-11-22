@@ -61,7 +61,7 @@ scripts/package-deploy.sh
 # => dist/tamatsuzura-deploy.tar.gz
 ```
 
-`deploy_assets/deploy.conf` が存在する場合はバンドル内へ自動同梱されます。
+`scripts/build-server.sh` はデプロイ先との glibc 互換性確保のため Docker 利用可能時は既定で Docker 環境でビルドします（ホスト `stack` 強制は `USE_DOCKER=0`）。`deploy_assets/deploy.conf` が存在する場合はバンドル内へ自動同梱されます。
 
 ### 3. 転送とインストール (デプロイ先ホスト)
 
