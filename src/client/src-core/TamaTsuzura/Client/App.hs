@@ -34,7 +34,10 @@ module TamaTsuzura.Client.App
     , RevisionHistoryState(..)
     , emptyRevisionHistoryState
     , resetRevisionHistory
+    , MetadataField(..)
+    , MetadataChoice(..)
     , MergeSession(..)
+    , resolveMergeMetadata
     , ConflictMergeState(..)
     , ExtensionCatalogEntry(..)
     , defaultEnabledExtensions
@@ -170,6 +173,7 @@ import           TamaTsuzura.Client.I18n
 import           TamaTsuzura.Client.OfflineSync
     ( CachedAuthProfile(..)
     , CachedDocument(..)
+    , ConflictKind(..)
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
@@ -183,6 +187,7 @@ import           TamaTsuzura.Client.OfflineSync
     , hasPendingSavePayloadDiff
     , isConflictError
     , isLocalDocumentId
+    , isMergeableConflict
     , isNetworkError
     , isNotFoundError
     , isPermanentSyncError
@@ -676,25 +681,61 @@ resetRevisionHistory rh = emptyRevisionHistoryState
     , compareRequestSeq = rh.compareRequestSeq + 1
     }
 
+-- | 3-way マージ解決モーダルで比較・選択するメタデータ項目。
+data MetadataField
+    = MetaFieldTitle
+      -- ^ 文書タイトル
+    | MetaFieldFormat
+      -- ^ 文書フォーマット (Markdown / プレーンテキスト)
+    | MetaFieldFolder
+      -- ^ フォルダパス
+    | MetaFieldTags
+      -- ^ タグ集合
+    deriving (Eq, Ord, Show)
+
+-- | メタデータ項目ごとの採用方針。
+data MetadataChoice
+    = MetaChooseOurs
+      -- ^ ローカル側メタデータを採用
+    | MetaChooseTheirs
+      -- ^ サーバ側メタデータを採用
+    deriving (Eq, Show)
+
 -- | 3-way マージ手動解決セッションの確定状態。
 data MergeSession = MergeSession
-    { docId          :: !DocumentId
+    { docId           :: !DocumentId
       -- ^ マージ対象文書 ID
-    , baseRevision   :: !RevisionNumber
+    , baseRevision    :: !RevisionNumber
       -- ^ 共通祖先リビジョン番号
-    , serverDocument :: !Document
+    , serverDocument  :: !Document
       -- ^ サーバ側の最新文書スナップショット (@base_revision@ 基準)
-    , localSave      :: !PendingSyncSave
+    , localSave       :: !PendingSyncSave
       -- ^ 競合退避されたローカル変更
-    , baseBody       :: !DocumentBody
+    , baseBody        :: !DocumentBody
       -- ^ 共通祖先リビジョンの再構成済み本文
-    , mergeOutcome   :: !MergeOutcome
+    , mergeOutcome    :: !MergeOutcome
       -- ^ 純粋 3-way マージ ('mergeThreeWay') の構造化結果
-    , choices        :: !(Map Int ConflictChoice)
+    , choices         :: !(Map Int ConflictChoice)
       -- ^ 競合ブロックインデックスごとの選択済み解決方針
-    , isSavingMerge  :: !Bool
+    , metadataChoices :: !(Map MetadataField MetadataChoice)
+      -- ^ メタデータ項目ごとの採用方針 (未選択項目は既定でローカル側を採用)
+    , isSavingMerge   :: !Bool
       -- ^ マージ結果保存 (@PUT@) 実行中フラグ
     } deriving (Eq, Show)
+
+-- | 'MergeSession' のメタデータ選択方針から保存用のタイトル・形式・フォルダ・タグを決定する。
+resolveMergeMetadata :: MergeSession -> (DocumentTitle, DocumentFormat, Maybe FolderPath, TagSet)
+resolveMergeMetadata ms =
+    ( pick MetaFieldTitle  ms.localSave.title  ms.serverDocument.title
+    , pick MetaFieldFormat ms.localSave.format ms.serverDocument.format
+    , pick MetaFieldFolder ms.localSave.folder ms.serverDocument.folder
+    , pick MetaFieldTags   ms.localSave.tags   ms.serverDocument.tags
+    )
+  where
+    pick :: MetadataField -> a -> a -> a
+    pick field ours theirs = case Map.lookup field ms.metadataChoices of
+        Just MetaChooseTheirs -> theirs
+        _                     -> ours
 
 -- | 競合 3-way マージ解決モーダルのライフサイクル状態。
 data ConflictMergeState
@@ -1054,6 +1095,8 @@ data ClientAction
       -- ^ 3-way マージ用のサーバ最新版・共通祖先リビジョン取得応答
     | SelectMergeChoice !Int !ConflictChoice
       -- ^ 3-way マージ内の特定競合ブロックの解決方針を選択する
+    | SelectMergeMetadataChoice !MetadataField !MetadataChoice
+      -- ^ 3-way マージ内の特定メタデータ項目 (タイトル・形式・フォルダ・タグ) の採用方針を選択する
     | SelectAllMergeChoices !ConflictChoice
       -- ^ 3-way マージ内の全競合ブロックへ一括で解決方針を設定する
     | SaveResolvedMerge
@@ -2284,6 +2327,9 @@ applyRevisionRestored msgs targetId result state
                     , selectedDocument     = if isSameSelected then Just doc else state.selectedDocument
                     , draft                = if isSameSelected then restoredDraft else state.draft
                     , storedDrafts         = Map.delete targetId state.storedDrafts
+                    , pendingSaves         = Map.delete targetId state.pendingSaves
+                    , syncConflicts        = Map.delete targetId state.syncConflicts
+                    , syncSkippedDocIds    = Set.delete targetId state.syncSkippedDocIds
                     , draftSyncState       = if isSameSelected then DraftSyncIdle else state.draftSyncState
                     , restoredDraftDocId   = if isSameSelected then Nothing else state.restoredDraftDocId
                     , staleDraftPrompt     = if isSameSelected then Nothing else state.staleDraftPrompt
@@ -2801,7 +2847,7 @@ updateClientCore env action = case action of
                         in  base
                                 { pendingSaves    = Map.delete docId (Map.delete doc.id base.pendingSaves)
                                 , cachedDocuments = if idChanged then Map.delete docId base.cachedDocuments else base.cachedDocuments
-                                , syncConflicts   = if idChanged then Map.delete docId base.syncConflicts else base.syncConflicts
+                                , syncConflicts   = Map.delete docId (Map.delete doc.id base.syncConflicts)
                                 , openingDocumentId =
                                     if idChanged && base.openingDocumentId == Just docId
                                         then Just doc.id
@@ -2816,12 +2862,13 @@ updateClientCore env action = case action of
                                 else Nothing
                     io_ $ do
                         env.offlineStore.deletePendingSave docId
+                        env.offlineStore.deleteSyncConflict docId
                         when idChanged $ do
                             env.offlineStore.deleteCachedDocument docId
-                            env.offlineStore.deleteSyncConflict docId
+                            env.offlineStore.deletePendingSave doc.id
+                            env.offlineStore.deleteSyncConflict doc.id
                             env.draftStorage.deleteStoredDraft docId
                         for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
-                        env.offlineStore.deletePendingSave doc.id
                     if fmap (.id) stAfter.selectedDocument == Just doc.id
                         then do
                             when idChanged (syncEditorFromCurrentState False)
@@ -3459,7 +3506,10 @@ updateClientCore env action = case action of
                 case eDoc of
                     Right doc -> do
                         cacheDocumentLocally doc
-                        io_ (env.draftStorage.deleteStoredDraft doc.id)
+                        io_ $ do
+                            env.draftStorage.deleteStoredDraft doc.id
+                            env.offlineStore.deletePendingSave doc.id
+                            env.offlineStore.deleteSyncConflict doc.id
                         stAfter <- get
                         when (fmap (.id) stAfter.selectedDocument == Just doc.id) $ do
                             syncEditorFromCurrentState True
@@ -3623,7 +3673,7 @@ updateClientCore env action = case action of
                                             _ -> Map.delete doc.id cleanedOld
 
                             nextConflicts :: Map DocumentId SyncConflict
-                            nextConflicts = if idChanged then Map.delete docId s.syncConflicts else s.syncConflicts
+                            nextConflicts = Map.delete docId (Map.delete doc.id s.syncConflicts)
 
                             summary :: DocumentSummary
                             summary = toDocumentSummary doc
@@ -3680,9 +3730,10 @@ updateClientCore env action = case action of
                             Nothing -> do
                                 env.offlineStore.deletePendingSave docId
                                 pure (Right ())
+                        env.offlineStore.deleteSyncConflict docId
                         when idChanged $ do
                             env.offlineStore.deleteCachedDocument docId
-                            env.offlineStore.deleteSyncConflict docId
+                            env.offlineStore.deleteSyncConflict doc.id
                             env.draftStorage.deleteStoredDraft docId
                         for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                         when (isSameSelected && not stillDirty) (env.draftStorage.deleteStoredDraft doc.id)
@@ -3708,9 +3759,15 @@ updateClientCore env action = case action of
                     | isConflictError err || isNotFoundError err || isPermanentSyncError err -> do
                         let reasonText :: Text
                             reasonText
-                                | isNotFoundError err      = env.messages.errSyncNotFoundReason
-                                | isConflictError err      = env.messages.errSyncConflictReason
-                                | otherwise                = env.messages.errSyncPermanentPrefix <> formatApiClientError env.messages err
+                                | isNotFoundError err = env.messages.errSyncNotFoundReason
+                                | isConflictError err = env.messages.errSyncConflictReason
+                                | otherwise           = env.messages.errSyncPermanentPrefix <> formatApiClientError env.messages err
+
+                            conflictKind :: ConflictKind
+                            conflictKind
+                                | isNotFoundError err = ConflictServerNotFound
+                                | isConflictError err = ConflictRevisionMismatch
+                                | otherwise           = ConflictPermanentRejected
                         case stBefore.syncingItem <|> Map.lookup docId stBefore.pendingSaves of
                             Nothing ->
                                 modify (\ s -> s { syncingDocId = Nothing, syncingItem = Nothing })
@@ -3722,6 +3779,7 @@ updateClientCore env action = case action of
                                         , localSave  = pendingItem
                                         , detectedAt = pendingItem.queuedAt
                                         , reason     = reasonText
+                                        , kind       = conflictKind
                                         }
                                 modify $ \ s -> s
                                     { syncingDocId      = Nothing
@@ -3819,7 +3877,10 @@ updateClientCore env action = case action of
     OpenConflictMerge docId -> do
         st <- get
         case (currentAuthSession st, Map.lookup docId st.syncConflicts) of
-            (Just _, Just conflict) | st.networkStatus == NetworkOnline && isNothing st.conflictMerge -> do
+            (Just _, Just conflict)
+                | st.networkStatus == NetworkOnline
+                    && isNothing st.conflictMerge
+                    && isMergeableConflict conflict -> do
                 let nextSeq :: Int
                     nextSeq = st.mergeRequestSeq + 1
 
@@ -3856,14 +3917,15 @@ updateClientCore env action = case action of
 
                                     session :: MergeSession
                                     session = MergeSession
-                                        { docId          = docId
-                                        , baseRevision   = conflict.localSave.baseRevision
-                                        , serverDocument = serverDoc
-                                        , localSave      = conflict.localSave
-                                        , baseBody       = baseDetail.body
-                                        , mergeOutcome   = outcome
-                                        , choices        = Map.empty
-                                        , isSavingMerge  = False
+                                        { docId           = docId
+                                        , baseRevision    = conflict.localSave.baseRevision
+                                        , serverDocument  = serverDoc
+                                        , localSave       = conflict.localSave
+                                        , baseBody        = baseDetail.body
+                                        , mergeOutcome    = outcome
+                                        , choices         = Map.empty
+                                        , metadataChoices = Map.empty
+                                        , isSavingMerge   = False
                                         }
                                 modify $ \ s -> s
                                     { conflictMerge = Just (MergeReady session)
@@ -3888,13 +3950,37 @@ updateClientCore env action = case action of
                     , lastError     = Nothing
                     }
             _ -> s
+    SelectMergeMetadataChoice field metaChoice ->
+        modify $ \ s -> case s.conflictMerge of
+            Just (MergeReady ms) | not ms.isSavingMerge ->
+                s
+                    { conflictMerge = Just (MergeReady ms { metadataChoices = Map.insert field metaChoice ms.metadataChoices })
+                    , lastError     = Nothing
+                    }
+            _ -> s
     SelectAllMergeChoices choice ->
         modify $ \ s -> case s.conflictMerge of
             Just (MergeReady ms) | not ms.isSavingMerge ->
                 let allChoices :: Map Int ConflictChoice
                     allChoices = Map.fromList [ (i, choice) | i <- [0 .. ms.mergeOutcome.conflictCount - 1] ]
+
+                    nextMeta :: Map MetadataField MetadataChoice
+                    nextMeta = case choice of
+                        ChooseOurs -> Map.fromList
+                            [ (MetaFieldTitle,  MetaChooseOurs)
+                            , (MetaFieldFormat, MetaChooseOurs)
+                            , (MetaFieldFolder, MetaChooseOurs)
+                            , (MetaFieldTags,   MetaChooseOurs)
+                            ]
+                        ChooseTheirs -> Map.fromList
+                            [ (MetaFieldTitle,  MetaChooseTheirs)
+                            , (MetaFieldFormat, MetaChooseTheirs)
+                            , (MetaFieldFolder, MetaChooseTheirs)
+                            , (MetaFieldTags,   MetaChooseTheirs)
+                            ]
+                        _ -> ms.metadataChoices
                 in  s
-                        { conflictMerge = Just (MergeReady ms { choices = allChoices })
+                        { conflictMerge = Just (MergeReady ms { choices = allChoices, metadataChoices = nextMeta })
                         , lastError     = Nothing
                         }
             _ -> s
@@ -3910,13 +3996,16 @@ updateClientCore env action = case action of
                             Left vErr ->
                                 modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
                             Right validBody -> do
-                                let updateReq :: UpdateDocumentRequest
+                                let (resolvedTitle, resolvedFormat, resolvedFolder, resolvedTags) =
+                                        resolveMergeMetadata ms
+
+                                    updateReq :: UpdateDocumentRequest
                                     updateReq = UpdateDocumentRequest
-                                        { title        = ms.localSave.title
+                                        { title        = resolvedTitle
                                         , body         = validBody
-                                        , format       = ms.localSave.format
-                                        , folder       = ms.localSave.folder
-                                        , tags         = ms.localSave.tags
+                                        , format       = resolvedFormat
+                                        , folder       = resolvedFolder
+                                        , tags         = resolvedTags
                                         , baseRevision = Just ms.serverDocument.revision
                                         }
                                 modify $ \ s -> s
@@ -4688,6 +4777,7 @@ updateClientCore env action = case action of
                                 , localSave  = localItem
                                 , detectedAt = doc.updatedAt
                                 , reason     = reasonText
+                                , kind       = ConflictRevisionMismatch
                                 }
                         modify $ \ s -> s
                             { pendingSaves  = Map.delete doc.id s.pendingSaves

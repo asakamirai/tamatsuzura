@@ -47,11 +47,11 @@ async function precacheAppShell(cache) {
 }
 
 self.addEventListener("install", (event) => {
+  // Do NOT call self.skipWaiting() unconditionally here: wait until the user
+  // confirms the update banner (which posts SKIP_WAITING) so open tabs never
+  // mix old HTML/JS with newly cached Wasm assets.
   event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then((cache) => precacheAppShell(cache))
-      .then(() => self.skipWaiting())
+    caches.open(CACHE_NAME).then((cache) => precacheAppShell(cache))
   );
 });
 

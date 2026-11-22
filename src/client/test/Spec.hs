@@ -93,6 +93,8 @@ import           TamaTsuzura.Client.App
     , EditorViewMode(..)
     , FilterState(..)
     , MergeSession(..)
+    , MetadataChoice(..)
+    , MetadataField(..)
     , MobilePane(..)
     , PendingNavigation(..)
     , RevisionDetailTab(..)
@@ -215,6 +217,7 @@ import           TamaTsuzura.Client.I18n
 import           TamaTsuzura.Client.OfflineSync
     ( CachedAuthProfile(..)
     , CachedDocument(..)
+    , ConflictKind(..)
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
@@ -236,6 +239,7 @@ import           TamaTsuzura.Client.OfflineSync
     , enqueuePendingSave
     , filterCachedDocuments
     , isLocalDocumentId
+    , isMergeableConflict
     , isPermanentSyncError
     , mergeLoadedPendingSaves
     , mkLocalDocumentId
@@ -3382,6 +3386,7 @@ spec = do
                     , localSave  = pending1
                     , detectedAt = sampleLaterUtcTime
                     , reason     = jaMessages.errSyncConflictReason
+                    , kind       = ConflictRevisionMismatch
                     }
 
             decodeCachedDocumentListJson ("{\"ok\":true,\"items\":[" <> encodeCachedDocumentJson cached <> "]}")
@@ -4242,6 +4247,7 @@ spec = do
                     , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "退避ローカル本文") FormatMarkdown Nothing emptyTagSet doc.revision False sampleUtcTime
                     , detectedAt = sampleLaterUtcTime
                     , reason     = jaMessages.errSyncConflictReason
+                    , kind       = ConflictRevisionMismatch
                     }
 
                 dirtyState :: ClientState
@@ -4403,6 +4409,7 @@ spec = do
                     , localSave  = PendingSyncSave docBase.id uid docBase.title (DocumentBody "header\nlocal-edit\nfooter\n") FormatMarkdown Nothing emptyTagSet rev1 False sampleUtcTime
                     , detectedAt = sampleLaterUtcTime
                     , reason     = jaMessages.errSyncConflictReason
+                    , kind       = ConflictRevisionMismatch
                     }
 
             authBase <- mkAuthenticatedState
@@ -4563,6 +4570,7 @@ spec = do
                     , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "A-LOCAL\nb\nc\n") FormatMarkdown Nothing emptyTagSet rev1 False sampleUtcTime
                     , detectedAt = sampleLaterUtcTime
                     , reason     = jaMessages.errSyncConflictReason
+                    , kind       = ConflictRevisionMismatch
                     }
 
             (envClean, _, _) <- mkMockClientEnv $ \ req ->
@@ -4622,6 +4630,231 @@ spec = do
             case sExpiredMerge.authState of
                 AuthUnauthenticated{} -> pure ()
                 other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+        it "supports metadata conflict choices, ChooseCustom editing, 404 merge guard, post-save conflict clearing, and revision restore queue cleanup" $ do
+            uid <- mkSampleUserId "user-alice"
+            docBase <- mkSampleDocument "doc-p3-merge" "ベースタイトル"
+            serverTitle <- expectRight (mkDocumentTitle "サーバタイトル")
+            localTitle  <- expectRight (mkDocumentTitle "ローカルタイトル")
+            serverFolder <- expectRight (mkFolderPath "server/dir")
+            localFolder  <- expectRight (mkFolderPath "local/dir")
+            serverTag <- expectRight (mkTag "srv")
+            localTag  <- expectRight (mkTag "loc")
+            revId1    <- expectRight (mkRevisionId "rev-p3-1")
+            hash1     <- expectRight (mkContentHash (Txt.replicate 64 "a"))
+            let rev1 = initialRevisionNumber
+                rev2 = nextRevisionNumber rev1
+                rev3 = nextRevisionNumber rev2
+
+                serverDoc :: Document
+                serverDoc = Document
+                    { id        = docBase.id
+                    , title     = serverTitle
+                    , body      = DocumentBody "top\nserver-line\nbottom\n"
+                    , format    = FormatPlainText
+                    , folder    = Just serverFolder
+                    , tags      = expectPureTagSet serverTag
+                    , revision  = rev2
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+
+                baseDet :: RevisionDetail
+                baseDet = RevisionDetail
+                    revId1
+                    docBase.id
+                    rev1
+                    Nothing
+                    docBase.title
+                    (DocumentBody "top\nbase-line\nbottom\n")
+                    FormatMarkdown
+                    (generateUnifiedDiff "" "top\nbase-line\nbottom\n")
+                    hash1
+                    sampleUtcTime
+
+                localPending :: PendingSyncSave
+                localPending = PendingSyncSave
+                    { docId         = docBase.id
+                    , ownerId       = uid
+                    , title         = localTitle
+                    , body          = DocumentBody "top\nlocal-line\nbottom\n"
+                    , format        = FormatMarkdown
+                    , folder        = Just localFolder
+                    , tags          = expectPureTagSet localTag
+                    , baseRevision  = rev1
+                    , isLocalCreate = False
+                    , queuedAt      = sampleUtcTime
+                    }
+
+                conflict409 :: SyncConflict
+                conflict409 = SyncConflict docBase.id uid localPending sampleLaterUtcTime jaMessages.errSyncConflictReason ConflictRevisionMismatch
+
+                conflict404 :: SyncConflict
+                conflict404 = SyncConflict docBase.id uid localPending sampleLaterUtcTime jaMessages.errSyncNotFoundReason ConflictServerNotFound
+
+            -- 1. Legacy SyncConflict JSON without kind defaults to ConflictRevisionMismatch; 404 is not mergeable
+            isMergeableConflict conflict409 `shouldBe` True
+            isMergeableConflict conflict404 `shouldBe` False
+            let legacyConflictJson :: Text
+                legacyConflictJson =
+                    "{\"ok\":true,\"items\":[{\"docId\":\"doc-p3-merge\",\"ownerId\":\"user-alice\","
+                        <> "\"localSave\":" <> encodePendingSyncSaveJson localPending
+                        <> ",\"detectedAt\":\"2026-11-20T09:35:00Z\",\"reason\":\"conflict\"}]}"
+            decodedConflicts <- expectRight (decodeSyncConflictListJson legacyConflictJson)
+            map (.kind) decodedConflicts `shouldBe` [ConflictRevisionMismatch]
+
+            -- 2. OpenConflictMerge is blocked for 404 conflict
+            authBase <- mkAuthenticatedState
+            (envNoop, _, _) <- mkMockClientEnv (\ _ -> pure (Left "should not call"))
+            let st404 :: ClientState
+                st404 = authBase { syncConflicts = Map.singleton docBase.id conflict404 }
+            (sAfterOpen404, acts404) <- runUpdateStep envNoop (OpenConflictMerge docBase.id) st404
+            sAfterOpen404.conflictMerge `shouldBe` Nothing
+            acts404 `shouldBe` []
+
+            -- 3. Metadata selection (title=Theirs, format=Ours, folder=Theirs, tags=Ours) + ChooseCustom body
+            let mergedSavedDoc :: Document
+                mergedSavedDoc = Document
+                    { id        = docBase.id
+                    , title     = serverTitle
+                    , body      = DocumentBody "top\ncustom-merged-line\nbottom\n"
+                    , format    = FormatMarkdown
+                    , folder    = Just serverFolder
+                    , tags      = expectPureTagSet localTag
+                    , revision  = rev3
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+            putBodyRef <- newIORef Nothing
+            (envMerge, _, _) <- mkMockClientEnv $ \ req ->
+                case (req.method, req.url) of
+                    (MethodGet, "/api/documents/doc-p3-merge")             -> pure (Right (HttpResponse 200 (encodeStrict serverDoc)))
+                    (MethodGet, "/api/documents/doc-p3-merge/revisions/1") -> pure (Right (HttpResponse 200 (encodeStrict baseDet)))
+                    (MethodPut, "/api/documents/doc-p3-merge") -> do
+                        writeIORef putBodyRef req.body
+                        pure (Right (HttpResponse 200 (encodeStrict mergedSavedDoc)))
+                    (MethodGet, url)
+                        | "/api/documents" `Txt.isPrefixOf` url -> pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                        | url == "/api/tags"                    -> pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                        | url == "/api/folders"                 -> pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                        | otherwise                             -> pure (Left "unexpected")
+                    _ -> pure (Left "unexpected")
+            let st409 :: ClientState
+                st409 = authBase { syncConflicts = Map.singleton docBase.id conflict409 }
+            (sMergeOpen, _) <- runActionQueue envMerge [OpenConflictMerge docBase.id] st409
+            (sMergeDone, _) <- runActionQueue envMerge
+                [ SelectMergeMetadataChoice MetaFieldTitle  MetaChooseTheirs
+                , SelectMergeMetadataChoice MetaFieldFolder MetaChooseTheirs
+                , SelectMergeChoice 0 (ChooseCustom "custom-merged-line\n")
+                , SaveResolvedMerge
+                ]
+                sMergeOpen
+            sMergeDone.conflictMerge `shouldBe` Nothing
+            sMergeDone.syncConflicts `shouldBe` Map.empty
+            mPutBytes <- readIORef putBodyRef
+            case mPutBytes >>= Aeson.decodeStrict' :: Maybe UpdateDocumentRequest of
+                Nothing -> expectationFailure "Expected decoded UpdateDocumentRequest"
+                Just upd -> do
+                    upd.title `shouldBe` serverTitle
+                    upd.format `shouldBe` FormatMarkdown
+                    upd.folder `shouldBe` Just serverFolder
+                    upd.tags `shouldBe` expectPureTagSet localTag
+                    upd.body `shouldBe` DocumentBody "top\ncustom-merged-line\nbottom\n"
+
+            -- 4. DocumentSaved clears syncConflicts automatically (after ApplyConflictLocalCopy -> Save)
+            delConflictSaveRef <- newIORef []
+            let envSaveClear :: ClientEnv
+                envSaveClear = envMerge
+                    { offlineStore = noopOfflineStore
+                        { deleteSyncConflict = \ did -> modifyIORef' delConflictSaveRef (did :)
+                        }
+                    }
+                stManualApply :: ClientState
+                stManualApply = authBase
+                    { selectedDocument = Just serverDoc
+                    , draft            = withDraftBody (DocumentBody "手動調整後") (draftFromDocument serverDoc)
+                    , syncConflicts    = Map.singleton docBase.id conflict409
+                    }
+            (sSavedManual, _) <- runActionQueue envSaveClear [SaveCurrentDocument] stManualApply
+            sSavedManual.syncConflicts `shouldBe` Map.empty
+            delConfs <- readIORef delConflictSaveRef
+            (docBase.id `elem` delConfs) `shouldBe` True
+
+            -- 5. RevisionRestored clears pendingSaves and syncConflicts from memory and IndexedDB
+            delPendingRevRef  <- newIORef []
+            delConflictRevRef <- newIORef []
+            let envRev :: ClientEnv
+                envRev = envMerge
+                    { offlineStore = noopOfflineStore
+                        { deletePendingSave  = \ did -> modifyIORef' delPendingRevRef (did :)
+                        , deleteSyncConflict = \ did -> modifyIORef' delConflictRevRef (did :)
+                        }
+                    }
+                stBeforeRestore :: ClientState
+                stBeforeRestore = authBase
+                    { restoringRevisionDoc = Just docBase.id
+                    , selectedDocument     = Just serverDoc
+                    , draft                = draftFromDocument serverDoc
+                    , pendingSaves         = Map.singleton docBase.id localPending
+                    , syncConflicts        = Map.singleton docBase.id conflict409
+                    , syncSkippedDocIds    = Set.singleton docBase.id
+                    }
+            (sRestored, _) <- runUpdateStep envRev
+                (RevisionRestored authBase.authSessionSeq docBase.id (Right mergedSavedDoc))
+                stBeforeRestore
+            sRestored.pendingSaves `shouldBe` Map.empty
+            sRestored.syncConflicts `shouldBe` Map.empty
+            sRestored.syncSkippedDocIds `shouldBe` Set.empty
+            readIORef delPendingRevRef `shouldReturn` [docBase.id]
+            readIORef delConflictRevRef `shouldReturn` [docBase.id]
+
+            -- 6. ConflictKind JSON round-trip, SyncItemCompleted 404/4xx kind assignment, SelectAllMergeChoices metadata sync, and View rendering checks
+            let conflictPerm :: SyncConflict
+                conflictPerm = SyncConflict docBase.id uid localPending sampleLaterUtcTime "rejected" ConflictPermanentRejected
+            isMergeableConflict conflictPerm `shouldBe` False
+            decodeSyncConflictListJson ("{\"ok\":true,\"items\":[" <> encodeSyncConflictJson conflict404 <> "," <> encodeSyncConflictJson conflictPerm <> "]}")
+                `shouldBe` Right [conflict404, conflictPerm]
+
+            let syncingForKind :: ClientState
+                syncingForKind = authBase
+                    { syncingDocId = Just docBase.id
+                    , syncingItem  = Just localPending
+                    , pendingSaves = Map.singleton docBase.id localPending
+                    }
+            (sKind404, _) <- runUpdateStep envNoop
+                (SyncItemCompleted authBase.authSessionSeq docBase.id (Left (ClientApiError 404 (ApiError ErrNotFound "gone" Nothing))))
+                syncingForKind
+            fmap (.kind) (Map.lookup docBase.id sKind404.syncConflicts) `shouldBe` Just ConflictServerNotFound
+
+            (sKind413, _) <- runUpdateStep envNoop
+                (SyncItemCompleted authBase.authSessionSeq docBase.id (Left (ClientApiError 413 (ApiError ErrPayloadTooLarge "too big" Nothing))))
+                syncingForKind
+            fmap (.kind) (Map.lookup docBase.id sKind413.syncConflicts) `shouldBe` Just ConflictPermanentRejected
+            (sPermOpen, _) <- runUpdateStep envNoop (OpenConflictMerge docBase.id) sKind413
+            sPermOpen.conflictMerge `shouldBe` Nothing
+
+            -- SelectAllMergeChoices updates all 4 metadata fields
+            (sAllTheirs, _) <- runUpdateStep envMerge (SelectAllMergeChoices ChooseTheirs) sMergeOpen
+            case sAllTheirs.conflictMerge of
+                Just (MergeReady ms) -> do
+                    Map.lookup MetaFieldTitle  ms.metadataChoices `shouldBe` Just MetaChooseTheirs
+                    Map.lookup MetaFieldFormat ms.metadataChoices `shouldBe` Just MetaChooseTheirs
+                    Map.lookup MetaFieldFolder ms.metadataChoices `shouldBe` Just MetaChooseTheirs
+                    Map.lookup MetaFieldTags   ms.metadataChoices `shouldBe` Just MetaChooseTheirs
+                other -> expectationFailure ("Expected MergeReady, got: " <> show other)
+
+            -- View rendering: 404 banner hides merge button; merge modal renders metadata diff and ChooseCustom textarea
+            let html404 :: Text
+                html404 = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st404 (viewClient jaMessages st404)))
+            html404 `shouldSatisfy` (not . Txt.isInfixOf jaMessages.actionOpenConflictMerge)
+
+            (sCustomSelected, _) <- runUpdateStep envMerge (SelectMergeChoice 0 (ChooseCustom "編集テスト")) sMergeOpen
+            let htmlMerge :: Text
+                htmlMerge = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sCustomSelected (viewClient jaMessages sCustomSelected)))
+            htmlMerge `shouldSatisfy` Txt.isInfixOf jaMessages.mergeMetadataHeading
+            htmlMerge `shouldSatisfy` Txt.isInfixOf "tt-merge-custom-input"
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

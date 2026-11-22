@@ -1607,3 +1607,59 @@ body {
     border-right: 1px solid var(--tt-border);
   }
 }
+
+.tt-merge-metadata {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.65rem 0.75rem;
+  margin-bottom: 0.75rem;
+  border: 1px solid var(--tt-border);
+  border-radius: 8px;
+  background: var(--tt-surface-subtle);
+}
+
+.tt-merge-meta-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding-top: 0.45rem;
+  border-top: 1px solid var(--tt-border);
+}
+
+.tt-merge-meta-name {
+  font-size: 0.82rem;
+  font-weight: 700;
+}
+
+.tt-merge-meta-values {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  font-size: 0.82rem;
+  color: var(--tt-muted);
+}
+
+.tt-merge-custom-input {
+  width: 100%;
+  margin-top: 0.5rem;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--tt-border);
+  border-radius: 6px;
+  font-family: "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  resize: vertical;
+  background: var(--tt-surface);
+  color: var(--tt-text);
+}
+
+.tt-sw-update-banner {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 1200;
+  border-radius: 0;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+}

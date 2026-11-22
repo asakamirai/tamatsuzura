@@ -187,6 +187,22 @@ data UiMessages = UiMessages
       -- ^ 競合ブロックでサーバ→ローカルの両方を残すボタンラベル
     , mergeChoiceBase            :: !Text
       -- ^ 競合ブロックで共通祖先へ戻すボタンラベル
+    , mergeChoiceCustom          :: !Text
+      -- ^ 競合ブロックを手動編集して採用するボタンラベル
+    , mergeCustomPlaceholder     :: !Text
+      -- ^ 手動編集テキストエリアのプレースホルダー
+    , mergeMetadataHeading       :: !Text
+      -- ^ 3-way マージモーダル内のメタデータ差異セクション見出し
+    , mergeMetaTitleLabel        :: !Text
+      -- ^ メタデータ競合行のタイトルラベル
+    , mergeMetaFormatLabel       :: !Text
+      -- ^ メタデータ競合行の形式ラベル
+    , mergeMetaFolderLabel       :: !Text
+      -- ^ メタデータ競合行のフォルダラベル
+    , mergeMetaTagsLabel         :: !Text
+      -- ^ メタデータ競合行のタグラベル
+    , mergeMetaUnsetHint         :: !Text
+      -- ^ フォルダ・タグ未設定時の表示文言
     , mergeLabelBase             :: !Text
       -- ^ 競合カード内の共通祖先ラベル
     , mergeLabelOurs             :: !Text
@@ -631,6 +647,14 @@ jaMessages = UiMessages
     , mergeChoiceBothOursFirst   = "両方 (ローカル→サーバ)"
     , mergeChoiceBothTheirsFirst = "両方 (サーバ→ローカル)"
     , mergeChoiceBase            = "共通祖先へ戻す"
+    , mergeChoiceCustom          = "手動編集"
+    , mergeCustomPlaceholder     = "採用するテキストを手動で編集してください..."
+    , mergeMetadataHeading       = "メタデータの差異"
+    , mergeMetaTitleLabel        = "タイトル"
+    , mergeMetaFormatLabel       = "形式"
+    , mergeMetaFolderLabel       = "フォルダ"
+    , mergeMetaTagsLabel         = "タグ"
+    , mergeMetaUnsetHint         = "(なし)"
     , mergeLabelBase             = "共通祖先 (BASE)"
     , mergeLabelOurs             = "ローカル変更 (LOCAL)"
     , mergeLabelTheirs           = "サーバ変更 (SERVER)"

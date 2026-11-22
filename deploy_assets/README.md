@@ -81,7 +81,7 @@ curl -i https://example.com/editor/api/health
 curl -i https://example.com/editor/
 ```
 
-サブディレクトリ配置の場合、ブラウザからは末尾スラッシュ付き (`https://example.com/editor/`) でアクセスしてください。クライアントは `window.location.pathname` から自動的に `/editor/api/...` を解決します。
+サブディレクトリ配置の場合、生成された `.htaccess` により末尾スラッシュなしのアクセス (`https://example.com/editor`) も自動的に `https://example.com/editor/` へリダイレクトされ、クライアントは `window.location.pathname` から自動的に `/editor/api/...` を解決します。
 
 ## 更新 (2 回目以降)
 
@@ -98,5 +98,5 @@ curl -i https://example.com/editor/
 | `/api/health` が `500` でエラーログに `unable to open database file` や権限エラーが出る | Web サーバが別ユーザで動作している可能性があります。`deploy.conf` の `PERMISSION_PRESET="other"` に変更して `./setup.sh` を再実行してください。 |
 | `/api/health` が `500` で共有ライブラリエラー (`GLIBC_*` / `libgmp.so.10` 等) が出る | 開発環境とデプロイ先ホストの OS・アーキテクチャ（`x86_64` Linux）・`glibc` / `libgmp` 互換性が一致していません。ターゲットホストと互換性のある環境（Docker コンテナ等）で `scripts/build-server.sh` をビルドしてください。 |
 | ログインや保存など状態変更 API が `403` (`Origin` 不一致) になる | リバースプロキシ配下で TLS 終端されており、CGI 側に `HTTPS=on` が渡っていない可能性があります。`deploy.conf` で `TRUST_PROXY_HEADERS=true` を設定して再実行してください。 |
-| サブディレクトリ配置で画面や API 接続が壊れる | ブラウザで末尾スラッシュなし（例: `/editor`）にアクセスしています。末尾スラッシュ付き（`/editor/`）でアクセスしてください。 |
+| サブディレクトリ配置で画面や API 接続が壊れる | `.htaccess` の `mod_rewrite` リダイレクトが効かず末尾スラッシュなし（例: `/editor`）のまま配信されている可能性があります。`AllowOverride FileInfo` を確認するか、末尾スラッシュ付き（`/editor/`）でアクセスしてください。 |
 | `USE_HTTPS=true` のまま HTTP でアクセスするとログイン状態が維持されない | `Secure` 属性付き Cookie は平文 HTTP では送信されません。HTTPS でアクセスするか、検証用途のみ `USE_HTTPS=false` にしてください。 |

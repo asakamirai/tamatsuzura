@@ -376,4 +376,4 @@ echo
 info "Installation complete. Verify with:"
 echo "    curl -i ${PUBLIC_ORIGIN}${PUBLIC_URL_PATH}/api/health"
 echo "    curl -i ${PUBLIC_ORIGIN}${PUBLIC_URL_PATH}/"
-echo "    Browser: ${PUBLIC_ORIGIN}${PUBLIC_URL_PATH}/ (trailing slash required for subdirectory deployments)"
+echo "    Browser: ${PUBLIC_ORIGIN}${PUBLIC_URL_PATH}/ (without trailing slash redirects automatically)"

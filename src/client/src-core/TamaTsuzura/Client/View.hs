@@ -37,6 +37,8 @@ import           TamaTsuzura.Client.App
     , ExtensionCatalogEntry(..)
     , FilterState(..)
     , MergeSession(..)
+    , MetadataChoice(..)
+    , MetadataField(..)
     , MobilePane(..)
     , PendingNavigation(..)
     , RevisionDetailTab(..)
@@ -56,6 +58,7 @@ import           TamaTsuzura.Client.OfflineSync
     , SyncStatus(..)
     , computeSyncStatus
     , isLocalDocumentId
+    , isMergeableConflict
     )
 import           TamaTsuzura.Common.Api          (DocumentStatusFilter(..))
 import           TamaTsuzura.Common.Auth         (AuthSessionResponse(..), UserProfile(..))
@@ -76,6 +79,7 @@ import           TamaTsuzura.Common.Document
     , FolderPath
     , RevisionNumber
     , Tag
+    , TagSet
     , isSummaryTrashed
     , isTrashed
     , mkFolderPath
@@ -89,6 +93,7 @@ import           TamaTsuzura.Common.Merge
     , ConflictChoice(..)
     , MergeOutcome(..)
     , MergeRegion(..)
+    , resolveConflictBlock
     )
 import           TamaTsuzura.Common.Revision
     ( RevisionCompareResponse(..)
@@ -464,33 +469,36 @@ viewSyncConflictBanner msgs state conflict =
         , H.span_ [ HP.class_ "tt-conflict-meta" ]
             [ text (ms (conflict.reason <> " (base r" <> toText conflict.localSave.baseRevision <> ")")) ]
         , H.div_ [ HP.class_ "tt-banner-actions" ]
-            [ H.button_
-                ( [ HP.type_ "button"
-                  , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
-                  , HE.onClick (OpenConflictMerge conflict.docId)
-                  ] <> disabledAttr (state.networkStatus == NetworkOffline || isJust state.conflictMerge)
-                )
-                [ text (ms msgs.actionOpenConflictMerge) ]
-            , H.button_
-                ( [ HP.type_ "button"
-                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                  , HE.onClick (RecoverConflictAsNewDocument conflict.docId)
-                  ] <> disabledAttr (state.networkStatus == NetworkOffline || state.isCreatingDocument || state.isImportingDocument)
-                )
-                [ text (ms msgs.actionRecoverConflictAsNew) ]
-            , H.button_
-                [ HP.type_ "button"
-                , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                , HE.onClick (ApplyConflictLocalCopy conflict.docId)
-                ]
-                [ text (ms msgs.actionApplyConflictLocal) ]
-            , H.button_
-                [ HP.type_ "button"
-                , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                , HE.onClick (DismissSyncConflict conflict.docId)
-                ]
-                [ text (ms msgs.actionDismissConflict) ]
-            ]
+            ( [ H.button_
+                  ( [ HP.type_ "button"
+                    , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
+                    , HE.onClick (OpenConflictMerge conflict.docId)
+                    ] <> disabledAttr (state.networkStatus == NetworkOffline || isJust state.conflictMerge)
+                  )
+                  [ text (ms msgs.actionOpenConflictMerge) ]
+              | isMergeableConflict conflict
+              ]
+                <> [ H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                          , HE.onClick (RecoverConflictAsNewDocument conflict.docId)
+                          ] <> disabledAttr (state.networkStatus == NetworkOffline || state.isCreatingDocument || state.isImportingDocument)
+                        )
+                        [ text (ms msgs.actionRecoverConflictAsNew) ]
+                   , H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                        , HE.onClick (ApplyConflictLocalCopy conflict.docId)
+                        ]
+                        [ text (ms msgs.actionApplyConflictLocal) ]
+                   , H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
+                        , HE.onClick (DismissSyncConflict conflict.docId)
+                        ]
+                        [ text (ms msgs.actionDismissConflict) ]
+                   ]
+            )
         ]
 
 viewOrphanedDraftBanner ::
@@ -1939,7 +1947,7 @@ viewConflictMergeModal msgs mErr mergeState =
                                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
                             ]
                         , H.div_ [ HP.class_ "tt-merge-regions" ]
-                            (map (viewMergeRegion mSess) mSess.mergeOutcome.regions)
+                            (viewMergeMetadataSection mSess : map (viewMergeRegion mSess) mSess.mergeOutcome.regions)
                         , H.div_ [ HP.class_ "tt-modal-actions" ]
                             [ H.button_
                                 ( [ HP.type_ "button"
@@ -1959,6 +1967,75 @@ viewConflictMergeModal msgs mErr mergeState =
                         ]
         ]
   where
+    viewMergeMetadataSection :: MergeSession -> View () () ClientState ClientAction
+    viewMergeMetadataSection mSess =
+        let rows :: [View () () ClientState ClientAction]
+            rows =
+                [ metaRow MetaFieldTitle msgs.mergeMetaTitleLabel
+                    (displayTitle msgs mSess.localSave.title)
+                    (displayTitle msgs mSess.serverDocument.title)
+                | mSess.localSave.title /= mSess.serverDocument.title
+                ]
+                <> [ metaRow MetaFieldFormat msgs.mergeMetaFormatLabel
+                       (formatDocumentFormat msgs mSess.localSave.format)
+                       (formatDocumentFormat msgs mSess.serverDocument.format)
+                   | mSess.localSave.format /= mSess.serverDocument.format
+                   ]
+                <> [ metaRow MetaFieldFolder msgs.mergeMetaFolderLabel
+                       (maybe msgs.mergeMetaUnsetHint toText mSess.localSave.folder)
+                       (maybe msgs.mergeMetaUnsetHint toText mSess.serverDocument.folder)
+                   | mSess.localSave.folder /= mSess.serverDocument.folder
+                   ]
+                <> [ metaRow MetaFieldTags msgs.mergeMetaTagsLabel
+                       (formatTagsLabel mSess.localSave.tags)
+                       (formatTagsLabel mSess.serverDocument.tags)
+                   | mSess.localSave.tags /= mSess.serverDocument.tags
+                   ]
+        in  if null rows
+                then H.div_ [ HP.class_ "tt-slot-empty" ] []
+                else H.div_ [ HP.class_ "tt-merge-metadata" ]
+                        ( H.div_ [ HP.class_ "tt-merge-side-label" ] [ text (ms msgs.mergeMetadataHeading) ]
+                        : rows
+                        )
+      where
+        formatTagsLabel :: TagSet -> Text
+        formatTagsLabel ts = case tagSetToList ts of
+            [] -> msgs.mergeMetaUnsetHint
+            xs -> Txt.intercalate ", " (map toText xs)
+
+        metaRow :: MetadataField -> Text -> Text -> Text -> View () () ClientState ClientAction
+        metaRow field labelText oursVal theirsVal =
+            let currentChoice :: MetadataChoice
+                currentChoice = Map.findWithDefault MetaChooseOurs field mSess.metadataChoices
+
+                metaBtn :: MetadataChoice -> Text -> View () () ClientState ClientAction
+                metaBtn ch btnLabel =
+                    let btnClass :: Text
+                        btnClass =
+                            if currentChoice == ch
+                                then "tt-btn tt-btn-primary tt-btn-xs"
+                                else "tt-btn tt-btn-secondary tt-btn-xs"
+                    in  H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ (ms btnClass)
+                              , HE.onClick (SelectMergeMetadataChoice field ch)
+                              ] <> disabledAttr mSess.isSavingMerge
+                            )
+                            [ text (ms btnLabel) ]
+            in  H.div_ [ HP.class_ "tt-merge-meta-row" ]
+                    [ H.div_ [ HP.class_ "tt-merge-meta-name" ] [ text (ms labelText) ]
+                    , H.div_ [ HP.class_ "tt-merge-meta-values" ]
+                        [ H.span_ [ HP.class_ "tt-merge-meta-ours" ]
+                            [ text (ms (msgs.mergeLabelOurs <> ": " <> oursVal)) ]
+                        , H.span_ [ HP.class_ "tt-merge-meta-theirs" ]
+                            [ text (ms (msgs.mergeLabelTheirs <> ": " <> theirsVal)) ]
+                        ]
+                    , H.div_ [ HP.class_ "tt-merge-choices" ]
+                        [ metaBtn MetaChooseOurs   msgs.mergeChoiceOurs
+                        , metaBtn MetaChooseTheirs msgs.mergeChoiceTheirs
+                        ]
+                    ]
+
     viewMergeRegion :: MergeSession -> MergeRegion -> View () () ClientState ClientAction
     viewMergeRegion _ (MergeClean ls) =
         H.pre_ [ HP.class_ "tt-merge-clean" ] [ text (ms (Txt.concat ls)) ]
@@ -1977,6 +2054,16 @@ viewConflictMergeModal msgs mErr mergeState =
                     joined = Txt.concat ls
                 in  if Txt.null joined then msgs.mergeEmptyBlockHint else joined
 
+            isCustomSelected :: Bool
+            isCustomSelected = case mSelected of
+                Just ChooseCustom{} -> True
+                _                   -> False
+
+            customInitialText :: Text
+            customInitialText = case mSelected of
+                Just choice -> resolveConflictBlock choice cb
+                Nothing     -> Txt.concat cb.oursLines
+
             choiceBtn :: ConflictChoice -> Text -> View () () ClientState ClientAction
             choiceBtn choice labelText =
                 let isSelected :: Bool
@@ -1994,6 +2081,12 @@ viewConflictMergeModal msgs mErr mergeState =
                           ] <> disabledAttr mSess.isSavingMerge
                         )
                         [ text (ms labelText) ]
+
+            customBtnClass :: Text
+            customBtnClass =
+                if isCustomSelected
+                    then "tt-btn tt-btn-primary tt-btn-xs"
+                    else "tt-btn tt-btn-secondary tt-btn-xs"
         in  H.div_ [ HP.class_ (ms cardClass) ]
                 [ H.div_ [ HP.class_ "tt-merge-sides" ]
                     [ H.div_ [ HP.class_ "tt-merge-side tt-merge-side-ours" ]
@@ -2015,7 +2108,25 @@ viewConflictMergeModal msgs mErr mergeState =
                     , choiceBtn ChooseBothOursFirst   msgs.mergeChoiceBothOursFirst
                     , choiceBtn ChooseBothTheirsFirst msgs.mergeChoiceBothTheirsFirst
                     , choiceBtn ChooseBase            msgs.mergeChoiceBase
+                    , H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ (ms customBtnClass)
+                          , HE.onClick (SelectMergeChoice cb.conflictIndex (ChooseCustom customInitialText))
+                          ] <> disabledAttr mSess.isSavingMerge
+                        )
+                        [ text (ms msgs.mergeChoiceCustom) ]
                     ]
+                , case mSelected of
+                    Just (ChooseCustom customTxt) ->
+                        H.textarea_
+                            ( [ HP.class_ "tt-merge-custom-input"
+                              , HP.rows_ "4"
+                              , HP.placeholder_ (ms msgs.mergeCustomPlaceholder)
+                              , HP.value_ (ms customTxt)
+                              , HE.onInput (SelectMergeChoice cb.conflictIndex . ChooseCustom . toTextFromMiso)
+                              ] <> disabledAttr mSess.isSavingMerge
+                            )
+                    _ -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 ]
 
 viewConfirmModal ::

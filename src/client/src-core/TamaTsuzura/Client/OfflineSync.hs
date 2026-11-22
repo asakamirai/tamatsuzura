@@ -1,5 +1,6 @@
 {-# LANGUAGE CPP                   #-}
 {-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE LambdaCase            #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
@@ -11,6 +12,7 @@ module TamaTsuzura.Client.OfflineSync
     , CachedAuthProfile(..)
     , CachedDocument(..)
     , PendingSyncSave(..)
+    , ConflictKind(..)
     , SyncConflict(..)
     , SyncStatus(..)
     , OfflineStore(..)
@@ -39,6 +41,7 @@ module TamaTsuzura.Client.OfflineSync
     , computeSyncStatus
     , filterCachedDocuments
     , isConflictError
+    , isMergeableConflict
     , isNetworkError
     , isNotFoundError
     , isPermanentSyncError
@@ -212,9 +215,32 @@ instance FromJSON PendingSyncSave where
             <*> obj Aeson..:? "isLocalCreate" Aeson..!= False
             <*> obj Aeson..:  "queuedAt"
 
+-- | 同期退避 ('SyncConflict') の原因種別。
+-- HTTP 404 (サーバ文書削除済み) や恒久 4xx 拒否では 3-way マージ対象のサーバ文書や
+-- 共通祖先が存在しないため、UI の 3-way マージボタン制御に用いる。
+data ConflictKind
+    = ConflictRevisionMismatch
+      -- ^ HTTP 409 Conflict (サーバ側リビジョン更新による競合。3-way マージ可能)
+    | ConflictServerNotFound
+      -- ^ HTTP 404 Not Found (サーバ側文書削除済み。3-way マージ不可、別文書救出のみ可)
+    | ConflictPermanentRejected
+      -- ^ HTTP 400/403/413 等の恒久エラーによる安全退避
+    deriving (Eq, Show)
+
+instance ToJSON ConflictKind where
+    toJSON ConflictRevisionMismatch  = Aeson.String "revision_mismatch"
+    toJSON ConflictServerNotFound    = Aeson.String "server_not_found"
+    toJSON ConflictPermanentRejected = Aeson.String "permanent_rejected"
+
+instance FromJSON ConflictKind where
+    parseJSON = Aeson.withText "ConflictKind" $ \case
+        "revision_mismatch"  -> pure ConflictRevisionMismatch
+        "server_not_found"   -> pure ConflictServerNotFound
+        "permanent_rejected" -> pure ConflictPermanentRejected
+        _                    -> pure ConflictRevisionMismatch
+
 -- | 同期時または保存時に @base_revision@ 不一致 (409 Conflict) 等が検出された際、
 -- サーバ側を上書きせずに安全に退避されたローカル変更レコード。
--- M6 では退避通知・別文書としての救出・破棄を提供し、M7 で 3-way マージ解決 UI へ接続する。
 data SyncConflict = SyncConflict
     { docId      :: !DocumentId
       -- ^ 競合が発生した文書 ID (IndexedDB 主キー)
@@ -226,6 +252,8 @@ data SyncConflict = SyncConflict
       -- ^ 競合を検出した日時 (UTC)
     , reason     :: !Text
       -- ^ ユーザー向け競合理由メッセージ
+    , kind       :: !ConflictKind
+      -- ^ 退避原因種別 (409 競合 / 404 削除済み / 4xx 恒久拒否)
     } deriving (Eq, Show)
 
 instance ToJSON SyncConflict where
@@ -235,16 +263,23 @@ instance ToJSON SyncConflict where
         , "localSave"  Aeson..= sc.localSave
         , "detectedAt" Aeson..= sc.detectedAt
         , "reason"     Aeson..= sc.reason
+        , "kind"       Aeson..= sc.kind
         ]
 
 instance FromJSON SyncConflict where
     parseJSON = Aeson.withObject "SyncConflict" $ \ obj ->
         SyncConflict
-            <$> obj Aeson..: "docId"
-            <*> obj Aeson..: "ownerId"
-            <*> obj Aeson..: "localSave"
-            <*> obj Aeson..: "detectedAt"
-            <*> obj Aeson..: "reason"
+            <$> obj Aeson..:  "docId"
+            <*> obj Aeson..:  "ownerId"
+            <*> obj Aeson..:  "localSave"
+            <*> obj Aeson..:  "detectedAt"
+            <*> obj Aeson..:  "reason"
+            <*> obj Aeson..:? "kind" Aeson..!= ConflictRevisionMismatch
+
+-- | 対象 'SyncConflict' に対して 3-way マージを実行できるか判定する。
+-- HTTP 404 (サーバ削除済み) や恒久拒否では 3-way マージ不可とする。
+isMergeableConflict :: SyncConflict -> Bool
+isMergeableConflict sc = sc.kind == ConflictRevisionMismatch
 
 -- | UI インジケータ向けに集約された現在の同期ステータス。
 data SyncStatus
