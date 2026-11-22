@@ -150,6 +150,7 @@ import           TamaTsuzura.Client.App
     , parseTagsInput
     , reconcileDocumentWithDraft
     , resetRevisionHistory
+    , resetWorkspaceForOfflineCached
     , resetWorkspaceForUnauthenticated
     , toStoredDraft
     , updateClient
@@ -192,6 +193,7 @@ import           TamaTsuzura.Client.FileTransfer
     , FileTransferClient(..)
     , ImportedFile(..)
     , buildExportFileName
+    , buildBulkExportSpec
     , buildExportSpec
     , decodeExportResultJson
     , decodeFilePickResultJson
@@ -236,12 +238,14 @@ import           TamaTsuzura.Client.OfflineSync
     , decodePendingSyncSaveListJson
     , decodeStoreWriteJson
     , decodeSyncConflictListJson
+    , decodeUserExtensionPrefsJson
     , defaultDisplaySettings
     , encodeCachedAuthProfileJson
     , encodeCachedDocumentJson
     , encodeDisplaySettingsJson
     , encodePendingSyncSaveJson
     , encodeSyncConflictJson
+    , encodeUserExtensionPrefsJson
     , enqueuePendingSave
     , filterCachedDocuments
     , isLocalDocumentId
@@ -1774,6 +1778,213 @@ spec = do
                     blockedHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-md-helper-bar")
                 )
                 [plainState, trashedState, previewState, historyOpenState]
+
+        it "supports M11 Phase 3b: datalist autocomplete, bulk export, multi-file import, trash bulk ops, and per-user extension prefs" $ do
+            -- 1. Pure codecs: buildBulkExportSpec, selected_many decode, UserExtensionPrefs JSON roundtrip
+            doc1 <- mkSampleDocument "doc-bulk-1" "一括テスト1"
+            doc2 <- mkSampleDocument "doc-bulk-2" "一括テスト2"
+            let bulkSpec :: ExportSpec
+                bulkSpec = buildBulkExportSpec sampleUtcTime [doc1, doc2]
+            bulkSpec.fileName `shouldBe` "tamatsuzura-backup-2026-11-20.json"
+            bulkSpec.mimeType `shouldBe` "application/json;charset=utf-8"
+            bulkSpec.content `shouldSatisfy` Txt.isInfixOf "\"document_count\":2"
+            bulkSpec.content `shouldSatisfy` Txt.isInfixOf "一括テスト1"
+
+            let multiJson :: Text
+                multiJson = "{\"status\":\"selected_many\",\"files\":[{\"fileName\":\"a.md\",\"content\":\"# A\"},{\"fileName\":\"b.txt\",\"content\":\"B\"}],\"errors\":[{\"code\":\"invalid_utf8\",\"message\":\"bad\"}]}"
+            decodeFilePickResultJson multiJson `shouldBe`
+                FilePickSelectedMany
+                    [ ImportedFile "a.md" "# A"
+                    , ImportedFile "b.txt" "B"
+                    ]
+                    [ ImportInvalidUtf8 "bad" ]
+
+            uidAlice <- mkSampleUserId "user-alice"
+            uidBob <- mkSampleUserId "user-bob"
+            let extId1 :: ExtensionId
+                extId1 = ExtensionId "markdown-formatter"
+                prefsJson :: Text
+                prefsJson = encodeUserExtensionPrefsJson uidAlice (Set.singleton extId1)
+                wrappedPrefs :: Text
+                wrappedPrefs = "{\"ok\":true,\"prefs\":" <> prefsJson <> "}"
+            decodeUserExtensionPrefsJson wrappedPrefs `shouldBe` Right (Just (Set.singleton extId1))
+
+            -- 2. Per-user extension prefs persistence & cross-user guard
+            authBase <- mkAuthenticatedState
+            savedExtPrefsRef <- newIORef ([] :: [(UserId, Set.Set ExtensionId)])
+            exportedRef <- newIORef ([] :: [ExportSpec])
+            let trashedDoc1 :: Document
+                trashedDoc1 = Document
+                    { id        = doc1.id
+                    , title     = doc1.title
+                    , body      = doc1.body
+                    , format    = doc1.format
+                    , folder    = doc1.folder
+                    , tags      = doc1.tags
+                    , revision  = doc1.revision
+                    , createdAt = doc1.createdAt
+                    , updatedAt = doc1.updatedAt
+                    , deletedAt = Just sampleUtcTime
+                    }
+            (baseEnv, reqRef, _) <- mkMockClientEnv $ \ req ->
+                case (req.method, req.url) of
+                    (MethodGet, u) | Txt.isInfixOf "status=trashed" u ->
+                        pure $ Right $ HttpResponse 200 $ LazyBS.toStrict $ Aeson.encode DocumentListResponse
+                            { documents = [toDocumentSummary trashedDoc1]
+                            , total     = 1
+                            }
+                    (MethodGet, u) | u == "/api/documents" || Txt.isPrefixOf "/api/documents?" u ->
+                        pure $ Right $ HttpResponse 200 $ LazyBS.toStrict $ Aeson.encode DocumentListResponse
+                            { documents = [toDocumentSummary doc1, toDocumentSummary doc2]
+                            , total     = 2
+                            }
+                    (MethodGet, u) | Txt.isInfixOf "/api/documents/doc-bulk-1" u ->
+                        pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode doc1))))
+                    (MethodGet, u) | Txt.isInfixOf "/api/documents/doc-bulk-2" u ->
+                        pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode doc2))))
+                    (MethodPost, u) | Txt.isSuffixOf "/restore" u ->
+                        pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode doc1))))
+                    (MethodDelete, u) | Txt.isSuffixOf "/permanent" u ->
+                        pure (Right (HttpResponse 204 ""))
+                    (MethodPost, u) | Txt.isSuffixOf "/api/documents" u ->
+                        pure (Right (HttpResponse 201 (LazyBS.toStrict (Aeson.encode doc1))))
+                    (MethodGet, u) | Txt.isInfixOf "/api/tags" u ->
+                        pure (Right (HttpResponse 200 "{\"tags\":[]}"))
+                    (MethodGet, u) | Txt.isInfixOf "/api/folders" u ->
+                        pure (Right (HttpResponse 200 "{\"folders\":[]}"))
+                    _ ->
+                        pure (Right (HttpResponse 200 "{}"))
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { putUserExtensionPrefs = \ uid s -> modifyIORef' savedExtPrefsRef (<> [(uid, s)])
+                        }
+                    , fileTransfer = baseEnv.fileTransfer
+                        { exportFile = \ sp -> modifyIORef' exportedRef (<> [sp]) >> pure (Right ())
+                        }
+                    }
+
+            -- ToggleExtensionEnabled persists for current user (including defaultEnabled=False "text-transform");
+            -- UserExtensionPrefsLoaded ignores wrong user and strips unknown extension IDs
+            let extDisabledDefault :: ExtensionId
+                extDisabledDefault = ExtensionId "text-transform"
+                extUnknown :: ExtensionId
+                extUnknown = ExtensionId "unknown.ext"
+            (sExt1, _) <- runActionQueue env [ToggleExtensionEnabled extDisabledDefault] authBase
+            Set.member extDisabledDefault sExt1.enabledExtensions `shouldBe` True
+            savedExt <- readIORef savedExtPrefsRef
+            savedExt `shouldBe` [(uidAlice, sExt1.enabledExtensions)]
+
+            (sExtWrongUser, _) <- runActionQueue env [UserExtensionPrefsLoaded 1 uidBob (Right (Just (Set.singleton extId1)))] sExt1
+            sExtWrongUser.enabledExtensions `shouldBe` sExt1.enabledExtensions
+
+            (sExtLoaded, _) <- runActionQueue env
+                [ UserExtensionPrefsLoaded 1 uidAlice (Right (Just (Set.fromList [extDisabledDefault, extUnknown]))) ]
+                authBase
+            sExtLoaded.enabledExtensions `shouldBe` Set.singleton extDisabledDefault
+
+            -- 3. Bulk export online & in AuthOfflineCached mode (including 0-doc export)
+            (sBulkExp, _) <- runActionQueue env [RequestBulkExport] authBase
+            sBulkExp.isBulkExporting `shouldBe` False
+            sBulkExp.statusNotice `shouldBe` Just "全 2 件の文書をバックアップへエクスポートしました。"
+            exportedSpecs <- readIORef exportedRef
+            length exportedSpecs `shouldBe` 1
+
+            sampleSession <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            let offlineCachedBase :: ClientState
+                offlineCachedBase = resetWorkspaceForOfflineCached sampleSession.user Nothing authBase
+                offlineCachedWithDoc :: ClientState
+                offlineCachedWithDoc = offlineCachedBase
+                    { cachedDocuments = Map.singleton doc1.id (CachedDocument uidAlice doc1 sampleUtcTime)
+                    }
+            (sBulkOfflineEmpty, _) <- runActionQueue env [RequestBulkExport] offlineCachedBase
+            sBulkOfflineEmpty.isBulkExporting `shouldBe` False
+            sBulkOfflineEmpty.statusNotice `shouldBe` Just jaMessages.noticeBulkExportEmpty
+            (sBulkOffline, _) <- runActionQueue env [RequestBulkExport] offlineCachedWithDoc
+            sBulkOffline.isBulkExporting `shouldBe` False
+            sBulkOffline.statusNotice `shouldBe` Just "全 1 件の文書をバックアップへエクスポートしました。"
+
+            -- 4. Multi-file import (all-success, partial failure, and all-error)
+            (sMultiImp, _) <- runActionQueue env
+                [ ImportFilePicked (FilePickSelectedMany [ImportedFile "a.md" "# A", ImportedFile "b.txt" "B"] []) ]
+                authBase
+            sMultiImp.isImportingDocument `shouldBe` False
+            sMultiImp.statusNotice `shouldBe` Just "2 件のファイルをインポートしました。"
+
+            (sMultiPartial, _) <- runActionQueue env
+                [ ImportFilePicked (FilePickSelectedMany [ImportedFile "a.md" "# A"] [ImportInvalidUtf8 "bad"]) ]
+                authBase
+            sMultiPartial.isImportingDocument `shouldBe` False
+            sMultiPartial.statusNotice `shouldSatisfy` maybe False (Txt.isInfixOf "1 件失敗")
+
+            (sMultiAllFail, _) <- runActionQueue env
+                [ ImportFilePicked (FilePickSelectedMany [] [ImportInvalidUtf8 "bad"]) ]
+                authBase
+            sMultiAllFail.isImportingDocument `shouldBe` False
+            sMultiAllFail.lastError `shouldSatisfy` isJust
+
+            -- 5. Trash bulk restore & empty trash with selectedDocument = Just trashedDoc1 (verifies CmdResetEditor & store cleanup)
+            deletedPendingRef <- newIORef ([] :: [DocumentId])
+            deletedConflictRef <- newIORef ([] :: [DocumentId])
+            let envWithDelTracking :: ClientEnv
+                envWithDelTracking = env
+                    { offlineStore = env.offlineStore
+                        { deletePendingSave  = \ did -> modifyIORef' deletedPendingRef (<> [did])
+                        , deleteSyncConflict = \ did -> modifyIORef' deletedConflictRef (<> [did])
+                        }
+                    }
+                trashedListState :: ClientState
+                trashedListState = authBase
+                    { filterState       = FilterState
+                        { status            = StatusTrashed
+                        , searchInput       = defaultFilterState.searchInput
+                        , selectedTag       = defaultFilterState.selectedTag
+                        , selectedFolder    = defaultFilterState.selectedFolder
+                        , includeSubfolders = defaultFilterState.includeSubfolders
+                        , sortOrder         = defaultFilterState.sortOrder
+                        }
+                    , selectedDocument  = Just trashedDoc1
+                    , draft             = draftFromDocument trashedDoc1
+                    , documentSummaries = [toDocumentSummary trashedDoc1]
+                    , totalDocuments    = 1
+                    }
+            (sRestoredAll, _) <- runActionQueue envWithDelTracking [RequestRestoreAllTrash] trashedListState
+            sRestoredAll.isBulkTrashMutating `shouldBe` False
+            sRestoredAll.selectedDocument `shouldBe` Nothing
+            sRestoredAll.statusNotice `shouldBe` Just "1 件の文書をゴミ箱から復元しました。"
+
+            (sConfirmEmpty, _) <- runActionQueue envWithDelTracking [RequestEmptyTrash] trashedListState
+            sConfirmEmpty.confirmEmptyTrash `shouldBe` True
+            let emptyModalHtml :: Text
+                emptyModalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sConfirmEmpty (viewClient jaMessages sConfirmEmpty)))
+            emptyModalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmEmptyTrashTitle
+            emptyModalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionRestoreAllTrash
+
+            writeIORef reqRef []
+            (sEmptied, _) <- runActionQueue envWithDelTracking [ConfirmEmptyTrash] sConfirmEmpty
+            sEmptied.confirmEmptyTrash `shouldBe` False
+            sEmptied.isBulkTrashMutating `shouldBe` False
+            sEmptied.selectedDocument `shouldBe` Nothing
+            sEmptied.statusNotice `shouldBe` Just "1 件の文書を完全に削除しました。"
+            readIORef deletedPendingRef `shouldReturn` [trashedDoc1.id]
+            readIORef deletedConflictRef `shouldReturn` [trashedDoc1.id]
+
+            -- 6. Folder & Tag datalist autocomplete in View
+            sampleFolder <- expectRight (mkFolderPath "work/notes")
+            sampleTag <- expectRight (mkTag "メモ")
+            let metaState :: ClientState
+                metaState = (applyDocumentCreated jaMessages (Right doc1) authBase)
+                    { metadataPanelOpen = True
+                    , availableFolders  = [sampleFolder]
+                    , availableTags     = [sampleTag]
+                    }
+                metaHtml :: Text
+                metaHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () metaState (viewClient jaMessages metaState)))
+            metaHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-folder-suggestions\""
+            metaHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-tag-suggestions\""
+            metaHtml `shouldSatisfy` Txt.isInfixOf "work/notes"
+            metaHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionBulkExport
             formatApiClientError jaMessages (ClientApiError 404 (ApiError ErrNotFound "missing" Nothing))
                 `shouldBe` jaMessages.errNotFoundMessage
             formatValidationError jaMessages TitleContainsControlChar

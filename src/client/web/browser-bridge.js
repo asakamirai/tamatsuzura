@@ -2,13 +2,14 @@
 // Keeps browser-specific DOM / IndexedDB / Blob APIs isolated from Haskell (Miso) core logic.
 
 const DB_NAME = "tamatsuzura";
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const DRAFTS_STORE = "drafts";
 const CACHED_DOCS_STORE = "cached_docs";
 const PENDING_SAVES_STORE = "pending_saves";
 const SYNC_CONFLICTS_STORE = "sync_conflicts";
 const AUTH_PROFILE_STORE = "auth_profile";
 const AUTH_PROFILE_KEY = "current";
+const USER_EXT_PREFS_STORE = "user_ext_prefs";
 const DISPLAY_SETTINGS_STORAGE_KEY = "tamatsuzura_display_settings";
 
 function applyDisplaySettingsToDom(settings) {
@@ -87,6 +88,9 @@ function openTamatsuzuraDb() {
       }
       if (!db.objectStoreNames.contains(AUTH_PROFILE_STORE)) {
         db.createObjectStore(AUTH_PROFILE_STORE, { keyPath: "key" });
+      }
+      if (!db.objectStoreNames.contains(USER_EXT_PREFS_STORE)) {
+        db.createObjectStore(USER_EXT_PREFS_STORE, { keyPath: "ownerId" });
       }
     };
 
@@ -397,6 +401,7 @@ class TamaTsuzuraFileTransferBridge {
       let focusTimer = null;
       const input = document.createElement("input");
       input.type = "file";
+      input.multiple = true;
       if (typeof accept === "string" && accept.length > 0) {
         input.accept = accept;
       }
@@ -433,57 +438,101 @@ class TamaTsuzuraFileTransferBridge {
         finish({ status: "cancelled" });
       });
 
-      input.addEventListener("change", async () => {
-        const file = input.files && input.files[0];
-        if (!file) {
-          finish({ status: "cancelled" });
-          return;
-        }
-
+      const readSingleFile = async (file) => {
         if (typeof maxBytes === "number" && maxBytes > 0 && file.size > maxBytes) {
-          finish({
-            status: "error",
-            code: "too_large",
-            actualBytes: file.size,
-            maxBytes,
-          });
-          return;
+          return {
+            ok: false,
+            error: {
+              code: "too_large",
+              actualBytes: file.size,
+              maxBytes,
+              fileName: file.name || "",
+            },
+          };
         }
-
         try {
           const buffer = await file.arrayBuffer();
           if (typeof maxBytes === "number" && maxBytes > 0 && buffer.byteLength > maxBytes) {
-            finish({
-              status: "error",
-              code: "too_large",
-              actualBytes: buffer.byteLength,
-              maxBytes,
-            });
-            return;
+            return {
+              ok: false,
+              error: {
+                code: "too_large",
+                actualBytes: buffer.byteLength,
+                maxBytes,
+                fileName: file.name || "",
+              },
+            };
           }
           const decoder = new TextDecoder("utf-8", { fatal: true });
           const content = decoder.decode(buffer);
-          finish({
-            status: "selected",
-            fileName: file.name || "",
-            content,
-          });
+          return {
+            ok: true,
+            file: {
+              fileName: file.name || "",
+              content,
+            },
+          };
         } catch (err) {
           if (err instanceof TypeError) {
-            finish({
-              status: "error",
-              code: "invalid_utf8",
-              message: err.message || "Invalid UTF-8 byte sequence",
-            });
-          } else {
-            const msg = err && err.message ? String(err.message) : String(err);
-            finish({
-              status: "error",
+            return {
+              ok: false,
+              error: {
+                code: "invalid_utf8",
+                message: err.message || "Invalid UTF-8 byte sequence",
+                fileName: file.name || "",
+              },
+            };
+          }
+          const msg = err && err.message ? String(err.message) : String(err);
+          return {
+            ok: false,
+            error: {
               code: "read_failed",
               message: msg,
+              fileName: file.name || "",
+            },
+          };
+        }
+      };
+
+      input.addEventListener("change", async () => {
+        const fileList = input.files ? Array.from(input.files) : [];
+        if (fileList.length === 0) {
+          finish({ status: "cancelled" });
+          return;
+        }
+        if (fileList.length === 1) {
+          const singleRes = await readSingleFile(fileList[0]);
+          if (singleRes.ok) {
+            finish({
+              status: "selected",
+              fileName: singleRes.file.fileName,
+              content: singleRes.file.content,
+            });
+          } else {
+            finish({
+              status: "error",
+              ...singleRes.error,
             });
           }
+          return;
         }
+
+        const files = [];
+        const errors = [];
+        for (const f of fileList) {
+          const r = await readSingleFile(f);
+          if (r.ok) {
+            files.push(r.file);
+          } else {
+            errors.push(r.error);
+          }
+        }
+        finish({
+          status: "selected_many",
+          files,
+          errors,
+        });
       });
 
       document.body.appendChild(input);
@@ -753,6 +802,52 @@ class TamaTsuzuraOfflineStoreBridge {
         req.onerror = () => reject(req.error || new Error("IndexedDB read failed (auth_profile)"));
       });
       return JSON.stringify({ ok: true, profile });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
+  async putUserExtPrefs(jsonStr) {
+    let record;
+    try {
+      record = JSON.parse(jsonStr);
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+    if (!record || typeof record.ownerId !== "string" || record.ownerId.length === 0) {
+      return JSON.stringify({ ok: false, error: "Missing ownerId for user_ext_prefs" });
+    }
+    try {
+      const db = await openTamatsuzuraDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(USER_EXT_PREFS_STORE, "readwrite");
+        tx.objectStore(USER_EXT_PREFS_STORE).put(record);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error("IndexedDB write failed (user_ext_prefs)"));
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB write aborted (user_ext_prefs)"));
+      });
+      return JSON.stringify({ ok: true });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
+  async loadUserExtPrefs(ownerId) {
+    if (typeof ownerId !== "string" || ownerId.length === 0) {
+      return JSON.stringify({ ok: true, prefs: null });
+    }
+    try {
+      const db = await openTamatsuzuraDb();
+      const prefs = await new Promise((resolve, reject) => {
+        const tx = db.transaction(USER_EXT_PREFS_STORE, "readonly");
+        const req = tx.objectStore(USER_EXT_PREFS_STORE).get(ownerId);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error || new Error("IndexedDB read failed (user_ext_prefs)"));
+      });
+      return JSON.stringify({ ok: true, prefs });
     } catch (err) {
       const msg = err && err.message ? String(err.message) : String(err);
       return JSON.stringify({ ok: false, error: msg });

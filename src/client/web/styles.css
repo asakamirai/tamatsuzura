@@ -1906,3 +1906,19 @@ body {
     gap: 0.3rem;
   }
 }
+
+.tt-list-header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.tt-trash-bulk-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.45rem 0.75rem;
+  background: var(--tt-surface-subtle);
+  border-bottom: 1px solid var(--tt-border);
+}

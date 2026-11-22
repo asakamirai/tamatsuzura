@@ -23,6 +23,8 @@ module TamaTsuzura.Client.OfflineSync
       -- * 純粋な JSON シリアライズ / デシリアライズ
     , encodeDisplaySettingsJson
     , decodeDisplaySettingsJson
+    , encodeUserExtensionPrefsJson
+    , decodeUserExtensionPrefsJson
     , encodeCachedAuthProfileJson
     , decodeCachedAuthProfileJson
     , encodeCachedDocumentJson
@@ -108,6 +110,7 @@ import           TamaTsuzura.Common.Document
     )
 import           TamaTsuzura.Common.Text       (ToText(..))
 import           TamaTsuzura.Common.Validation (ValidationError, maxDocumentTitleLength)
+import           TamaTsuzura.ExtensionApi      (ExtensionId(..))
 #ifdef WASM
 import           GHC.Wasm.Prim                 (JSVal)
 import           Miso.DSL                      (asyncCallback1, fromJSVal, toJSVal)
@@ -383,6 +386,54 @@ decodeDisplaySettingsJson :: Text -> DisplaySettings
 decodeDisplaySettingsJson rawJson =
     fromRight defaultDisplaySettings (Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson))
 
+-- | ユーザー別の有効拡張機能 ID 集合を IndexedDB 保存用 JSON へエンコードする。
+encodeUserExtensionPrefsJson :: UserId -> Set ExtensionId -> Text
+encodeUserExtensionPrefsJson uid enabledSet =
+    TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode $ Aeson.object
+        [ "ownerId"           Aeson..= uid
+        , "enabledExtensions" Aeson..= map toText (Set.toList enabledSet)
+        ]
+
+newtype UserExtPrefsRecord = UserExtPrefsRecord
+    { enabledRaw :: [Text]
+    } deriving (Eq, Show)
+
+instance FromJSON UserExtPrefsRecord where
+    parseJSON = Aeson.withObject "UserExtPrefsRecord" $ \ obj ->
+        UserExtPrefsRecord <$> obj Aeson..:? "enabledExtensions" Aeson..!= []
+
+data UserExtPrefsPayload = UserExtPrefsPayload
+    { ok     :: !Bool
+    , prefs  :: !(Maybe UserExtPrefsRecord)
+    , errMsg :: !(Maybe Text)
+    } deriving (Eq, Show)
+
+instance FromJSON UserExtPrefsPayload where
+    parseJSON = Aeson.withObject "UserExtPrefsPayload" $ \ obj ->
+        UserExtPrefsPayload
+            <$> obj Aeson..:  "ok"
+            <*> obj Aeson..:? "prefs"
+            <*> obj Aeson..:? "error"
+
+-- | JSFFI の @loadUserExtPrefs()@ 応答 JSON をデコードする。
+decodeUserExtensionPrefsJson :: Text -> Either Text (Maybe (Set ExtensionId))
+decodeUserExtensionPrefsJson rawJson =
+    case ePayload of
+        Left parseErr ->
+            Left ("Malformed IndexedDB user_ext_prefs payload: " <> Txt.pack parseErr)
+        Right payload
+            | payload.ok ->
+                Right (fmap toExtSet payload.prefs)
+            | otherwise ->
+                Left (fromMaybe "Failed to read user_ext_prefs" payload.errMsg)
+  where
+    ePayload :: Either String UserExtPrefsPayload
+    ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
+
+    toExtSet :: UserExtPrefsRecord -> Set ExtensionId
+    toExtSet rec =
+        Set.fromList [ExtensionId rawId | rawId <- rec.enabledRaw, not (Txt.null (Txt.strip rawId))]
+
 -- | 差し替え可能なオフラインキャッシュ・未同期保存キュー・競合退避ストア抽象。
 -- 本番 (Wasm) では IndexedDB ブリッジ ('browserOfflineStore') を使用し、
 -- 自動テストではインメモリモックを注入してオフライン編集・復帰自動同期・競合退避を検証する。
@@ -421,6 +472,10 @@ data OfflineStore = OfflineStore
       -- ^ 永続化済み表示設定を読み込む
     , saveDisplaySettings      :: !(DisplaySettings -> IO ())
       -- ^ 表示設定を DOM と localStorage へ保存・反映する
+    , putUserExtensionPrefs    :: !(UserId -> Set ExtensionId -> IO ())
+      -- ^ ユーザー別の有効拡張機能設定を IndexedDB へ永続化する
+    , loadUserExtensionPrefs   :: !(UserId -> IO (Either Text (Maybe (Set ExtensionId))))
+      -- ^ ユーザー別の有効拡張機能設定を IndexedDB から読み込む
     }
 
 -- | 'CachedAuthProfile' を JSFFI 送信用の UTF-8 JSON テキストへエンコードする。
@@ -810,6 +865,8 @@ noopOfflineStore = OfflineStore
     , getTimezoneOffsetMinutes = pure 0
     , loadDisplaySettings      = pure defaultDisplaySettings
     , saveDisplaySettings      = \ _ -> pure ()
+    , putUserExtensionPrefs    = \ _ _ -> pure ()
+    , loadUserExtensionPrefs   = \ _ -> pure (Right Nothing)
     }
 
 #ifdef WASM
@@ -884,6 +941,14 @@ foreign import javascript unsafe
 foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.saveDisplaySettings === 'function') { globalThis.__tamatsuzuraOffline.saveDisplaySettings($1); }"
     jsSaveDisplaySettings :: JSVal -> IO ()
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putUserExtPrefs === 'function') { return await globalThis.__tamatsuzuraOffline.putUserExtPrefs($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    jsPutUserExtPrefs :: JSVal -> IO JSVal
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadUserExtPrefs === 'function') { return await globalThis.__tamatsuzuraOffline.loadUserExtPrefs($1); } return JSON.stringify({ ok: true, prefs: null }); })()"
+    jsLoadUserExtPrefs :: JSVal -> IO JSVal
 #endif
 
 -- | ブラウザの IndexedDB / ネットワーク状態ブリッジを用いる標準 'OfflineStore'。
@@ -908,6 +973,8 @@ browserOfflineStore = OfflineStore
     , getTimezoneOffsetMinutes = jsGetTimezoneOffsetMinutes
     , loadDisplaySettings      = loadDisplaySettingsBrowser
     , saveDisplaySettings      = saveDisplaySettingsBrowser
+    , putUserExtensionPrefs    = putUserExtPrefsBrowser
+    , loadUserExtensionPrefs   = loadUserExtPrefsBrowser
     }
   where
     loadDisplaySettingsBrowser :: IO DisplaySettings
@@ -920,6 +987,21 @@ browserOfflineStore = OfflineStore
     saveDisplaySettingsBrowser ds = do
         val <- toJSVal (encodeDisplaySettingsJson ds)
         jsSaveDisplaySettings val
+
+    putUserExtPrefsBrowser :: UserId -> Set ExtensionId -> IO ()
+    putUserExtPrefsBrowser uid enabledSet = do
+        val <- toJSVal (encodeUserExtensionPrefsJson uid enabledSet)
+        _   <- jsPutUserExtPrefs val
+        pure ()
+
+    loadUserExtPrefsBrowser :: UserId -> IO (Either Text (Maybe (Set ExtensionId)))
+    loadUserExtPrefsBrowser uid = do
+        uidVal  <- toJSVal (toText uid)
+        rawVal  <- jsLoadUserExtPrefs uidVal
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt of
+            Nothing     -> Left "JSFFI loadUserExtPrefs returned a non-string value"
+            Just rawTxt -> decodeUserExtensionPrefsJson rawTxt
     decodeWriteVal :: Text -> JSVal -> IO (Either Text ())
     decodeWriteVal label rawVal = do
         mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)

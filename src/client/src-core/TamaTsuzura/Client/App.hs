@@ -155,10 +155,12 @@ import           TamaTsuzura.Client.EditorBridge
     )
 import           TamaTsuzura.Client.FileTransfer
     ( ExportSpec(..)
+    , FileImportError(..)
     , FilePickResult(..)
     , FileTransferClient(..)
     , ImportedFile(..)
     , browserFileTransferClient
+    , buildBulkExportSpec
     , buildExportSpec
     , prepareImportedDocumentRequest
     )
@@ -216,11 +218,13 @@ import           TamaTsuzura.Common.Api
     , defaultCreateDocumentRequest
     , defaultDocumentListQuery
     , defaultDocumentSortOrder
+    , mkListLimit
     , mkListOffset
     , mkSearchQuery
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
+    , CsrfToken
     , DisplayName
     , LoginRequest(..)
     , RegisterRequest(..)
@@ -817,6 +821,12 @@ data ClientState = ClientState
       -- ^ 新規文書作成中フラグ
     , isImportingDocument          :: !Bool
       -- ^ ローカルファイルインポート中フラグ
+    , isBulkExporting              :: !Bool
+      -- ^ 全文書一括エクスポート実行中フラグ
+    , isBulkTrashMutating          :: !Bool
+      -- ^ ゴミ箱一括復元・一括完全削除実行中フラグ
+    , confirmEmptyTrash            :: !Bool
+      -- ^ 「ゴミ箱を空にする」二段階確認ダイアログ表示中か
     , pendingListReloadAfterCreate :: !Bool
       -- ^ ゴミ箱タブからの新規作成完了後に稼働中一覧を再取得するフラグ (POST/GET レース防止)
     , pendingListReloadAfterImport :: !Bool
@@ -1061,6 +1071,26 @@ data ClientAction
       -- ^ 拡張機能管理パネルの開閉
     | ToggleExtensionEnabled !ExtensionId
       -- ^ 指定した拡張機能の有効・無効を切り替える
+    | UserExtensionPrefsLoaded !Int !UserId !(Either Text (Maybe (Set ExtensionId)))
+      -- ^ IndexedDB からユーザー別の拡張機能有効/無効設定を読み込んだ結果
+    | RequestBulkExport
+      -- ^ 稼働中文書を JSON バックアップとして一括エクスポートする
+    | BulkExportFinished !Int !(Either ApiClientError (Either Text Int))
+      -- ^ 全文書一括エクスポートの完了結果 (セッション世代番号, 認証エラー / 実行結果件数)
+    | MultiImportFinished !Int !(Either ApiClientError ([Document], Int, Maybe Text))
+      -- ^ 複数ファイル一括インポートの完了結果 (セッション世代番号, 認証エラー / (作成文書一覧, 失敗件数, 先頭エラー))
+    | RequestRestoreAllTrash
+      -- ^ ゴミ箱内の文書をすべて復元する
+    | BulkRestoreAllTrashFinished !Int !(Either ApiClientError ([DocumentId], Int))
+      -- ^ ゴミ箱一括復元の完了結果 (セッション世代番号, 認証エラー / (復元済み ID 一覧, 失敗件数))
+    | RequestEmptyTrash
+      -- ^ 「ゴミ箱を空にする」確認ダイアログを表示する
+    | CancelEmptyTrash
+      -- ^ 「ゴミ箱を空にする」確認ダイアログを閉じる
+    | ConfirmEmptyTrash
+      -- ^ ゴミ箱内のすべての文書を完全削除する
+    | BulkEmptyTrashFinished !Int !(Either ApiClientError ([DocumentId], Int))
+      -- ^ ゴミ箱一括完全削除の完了結果 (セッション世代番号, 認証エラー / (削除済み ID 一覧, 失敗件数))
     | RunExtensionCommand !ExtensionId !CommandId
       -- ^ 有効化済み拡張の指定コマンドを現在文書へ実行する
     | DraftsLoaded !Int !(Either Text [StoredDraft])
@@ -1183,6 +1213,9 @@ initialClientState exts =
             , isLoadingMoreDocuments       = False
             , isCreatingDocument           = False
             , isImportingDocument          = False
+            , isBulkExporting              = False
+            , isBulkTrashMutating          = False
+            , confirmEmptyTrash            = False
             , pendingListReloadAfterCreate = False
             , pendingListReloadAfterImport = False
             , openingDocumentId            = Nothing
@@ -1261,6 +1294,9 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , isLoadingMoreDocuments       = False
     , isCreatingDocument           = False
     , isImportingDocument          = False
+    , isBulkExporting              = False
+    , isBulkTrashMutating          = False
+    , confirmEmptyTrash            = False
     , pendingListReloadAfterCreate = False
     , pendingListReloadAfterImport = False
     , openingDocumentId            = Nothing
@@ -1526,6 +1562,8 @@ shouldGuardUnload state =
         || isJust state.syncingDocId
         || isJust state.mutatingDocumentId
         || isJust state.restoringRevisionDoc
+        || state.isBulkTrashMutating
+        || state.isImportingDocument
         || case state.conflictMerge of
             Just (MergeReady ms) -> ms.isSavingMerge
             _                    -> False
@@ -3303,17 +3341,289 @@ updateClientCore env action = case action of
                         { extensionsPanelOpen = True
                         , revisionHistory     = resetRevisionHistory s.revisionHistory
                         }
-    ToggleExtensionEnabled extId ->
-        modify $ \ s ->
-            let known :: Bool
-                known = any (\ entry -> entry.metadata.extensionId == extId) s.extensionCatalog
+    ToggleExtensionEnabled extId -> do
+        stBefore <- get
+        let known :: Bool
+            known = any (\ entry -> entry.metadata.extensionId == extId) stBefore.extensionCatalog
 
-                nextEnabled :: Set ExtensionId
-                nextEnabled
-                    | not known                            = s.enabledExtensions
-                    | Set.member extId s.enabledExtensions = Set.delete extId s.enabledExtensions
-                    | otherwise                            = Set.insert extId s.enabledExtensions
-            in  s { enabledExtensions = nextEnabled }
+            nextEnabled :: Set ExtensionId
+            nextEnabled
+                | not known                                   = stBefore.enabledExtensions
+                | Set.member extId stBefore.enabledExtensions = Set.delete extId stBefore.enabledExtensions
+                | otherwise                                   = Set.insert extId stBefore.enabledExtensions
+        modify (\ s -> s { enabledExtensions = nextEnabled })
+        when known $
+            for_ (currentUserId stBefore) $ \ uid ->
+                io_ (env.offlineStore.putUserExtensionPrefs uid nextEnabled)
+    UserExtensionPrefsLoaded seqNo uid ePrefs ->
+        modify $ \ s ->
+            if s.authSessionSeq /= seqNo || currentUserId s /= Just uid
+                then s
+                else case ePrefs of
+                    Right (Just loadedSet) ->
+                        let allCatalogIds :: Set ExtensionId
+                            allCatalogIds = Set.fromList (map (\ entry -> entry.metadata.extensionId) s.extensionCatalog)
+                        in  s { enabledExtensions = Set.intersection loadedSet allCatalogIds }
+                    _ -> s
+    RequestBulkExport -> do
+        st <- get
+        when (not st.isBulkExporting && not st.isLoggingOut) $ case st.authState of
+            AuthAuthenticated _ | st.networkStatus == NetworkOnline -> do
+                let seqNo :: Int
+                    seqNo = st.authSessionSeq
+
+                    cachedMap :: Map DocumentId CachedDocument
+                    cachedMap = st.cachedDocuments
+                modify (\ s -> s { isBulkExporting = True, lastError = Nothing, statusNotice = Nothing })
+                io $ do
+                    eDocs <- collectAllActiveDocuments env.apiClient cachedMap
+                    case eDocs of
+                        Left apiErr -> pure (BulkExportFinished seqNo (Left apiErr))
+                        Right []    -> pure (BulkExportFinished seqNo (Right (Right 0)))
+                        Right docs  -> do
+                            now <- env.getCurrentUtcTime
+                            let spec :: ExportSpec
+                                spec = buildBulkExportSpec now docs
+                            eExport <- env.fileTransfer.exportFile spec
+                            pure $ BulkExportFinished seqNo $ Right $ case eExport of
+                                Left err -> Left err
+                                Right () -> Right (length docs)
+            _ | isJust (currentUserProfile st) -> do
+                let seqNo :: Int
+                    seqNo = st.authSessionSeq
+
+                    localDocs :: [Document]
+                    localDocs = [cd.document | cd <- Map.elems st.cachedDocuments, not (isTrashed cd.document)]
+                modify (\ s -> s { isBulkExporting = True, lastError = Nothing, statusNotice = Nothing })
+                io $ case localDocs of
+                    [] -> pure (BulkExportFinished seqNo (Right (Right 0)))
+                    docs -> do
+                        now <- env.getCurrentUtcTime
+                        let spec :: ExportSpec
+                            spec = buildBulkExportSpec now docs
+                        eExport <- env.fileTransfer.exportFile spec
+                        pure $ BulkExportFinished seqNo $ Right $ case eExport of
+                            Left err -> Left err
+                            Right () -> Right (length docs)
+            _ -> pure ()
+    BulkExportFinished seqNo eResult -> do
+        st <- get
+        when (st.authSessionSeq == seqNo && isJust (currentUserProfile st)) $
+            case eResult of
+                Left apiErr | isUnauthorizedError apiErr && isJust (currentAuthSession st) -> do
+                    modify (applySessionExpired env.messages)
+                    io_ env.offlineStore.deleteCachedAuthProfile
+                    io_ (env.sendEditorCmd CmdResetEditor)
+                _ ->
+                    modify $ \ s ->
+                        let base :: ClientState
+                            base = s { isBulkExporting = False }
+                        in  case eResult of
+                                Left apiErr ->
+                                    base { lastError = Just (formatApiClientError env.messages apiErr) }
+                                Right (Left exportErr) ->
+                                    base { lastError = Just (env.messages.errExportFailedPrefix <> " (" <> exportErr <> ")") }
+                                Right (Right 0) ->
+                                    base { statusNotice = Just env.messages.noticeBulkExportEmpty }
+                                Right (Right cnt) ->
+                                    base
+                                        { statusNotice = Just
+                                            ( env.messages.noticeBulkExportPrefix
+                                                <> Txt.pack (show cnt)
+                                                <> env.messages.noticeBulkExportSuffix
+                                            )
+                                        }
+    MultiImportFinished seqNo eRes ->
+        guardAuthResponse seqNo eRes $ do
+            stBefore <- get
+            let shouldReloadList :: Bool
+                shouldReloadList = stBefore.pendingListReloadAfterImport
+            case eRes of
+                Left apiErr ->
+                    modify $ \ s -> s
+                        { isImportingDocument          = False
+                        , pendingListReloadAfterImport = False
+                        , lastError                    = Just (formatApiClientError env.messages apiErr)
+                        }
+                Right (createdDocs, failCount, mFirstErr) -> do
+                    let lastCreated :: Maybe Document
+                        lastCreated = case reverse createdDocs of
+                            (d : _) -> Just d
+                            []      -> Nothing
+
+                        okCount :: Int
+                        okCount = length createdDocs
+
+                        failSuffix :: Text
+                        failSuffix
+                            | failCount == 0 = ""
+                            | otherwise =
+                                "（" <> Txt.pack (show failCount) <> " 件失敗"
+                                    <> maybe "" (": " <>) mFirstErr
+                                    <> "）"
+
+                        summaryNotice :: Maybe Text
+                        summaryNotice
+                            | okCount == 0 = Nothing
+                            | otherwise = Just (Txt.pack (show okCount) <> env.messages.noticeMultiImportSuffix <> failSuffix)
+
+                        summaryErr :: Maybe Text
+                        summaryErr
+                            | okCount > 0 || failCount == 0 = Nothing
+                            | otherwise = Just $ case mFirstErr of
+                                Just detail -> detail
+                                Nothing     -> env.messages.errImportFailedPrefix <> " (" <> Txt.pack (show failCount) <> ")"
+                    modify $ \ s ->
+                        let base :: ClientState
+                            base = case lastCreated of
+                                Just doc -> applyDocumentCreated env.messages (Right doc) s
+                                Nothing  -> s
+                        in  base
+                                { isImportingDocument          = False
+                                , pendingListReloadAfterImport = False
+                                , filterState                  = if shouldReloadList && okCount > 0 then defaultFilterState else base.filterState
+                                , statusNotice                 = summaryNotice
+                                , lastError                    = summaryErr
+                                }
+                    when (isJust lastCreated) (syncEditorFromCurrentState False)
+                    for_ createdDocs cacheDocumentLocally
+                    when (okCount > 0) $ do
+                        reloadDocumentsForCurrentFilter
+                        reloadTagsAndFolders
+    RequestRestoreAllTrash -> do
+        st <- get
+        case currentAuthSession st of
+            Just session
+                | not st.isBulkTrashMutating
+                    && isNothing st.savingDocument
+                    && isNothing st.mutatingDocumentId
+                    && isNothing st.restoringRevisionDoc -> do
+                    let seqNo :: Int
+                        seqNo = st.authSessionSeq
+                    modify $ \ s -> s
+                        { isBulkTrashMutating = True
+                        , confirmEmptyTrash   = False
+                        , lastError           = Nothing
+                        , statusNotice        = Nothing
+                        }
+                    io (BulkRestoreAllTrashFinished seqNo <$> runBulkRestoreAllTrash env.apiClient session.csrfToken)
+            _ -> pure ()
+    BulkRestoreAllTrashFinished seqNo eRes ->
+        guardAuthResponse seqNo eRes $ do
+            case eRes of
+                Left apiErr ->
+                    modify $ \ s -> s
+                        { isBulkTrashMutating = False
+                        , lastError           = Just (formatApiClientError env.messages apiErr)
+                        }
+                Right (restoredIds, failCount) -> do
+                    let restoredSet :: Set DocumentId
+                        restoredSet = Set.fromList restoredIds
+
+                        okCount :: Int
+                        okCount = length restoredIds
+                    stBefore <- get
+                    let clearSelected :: Bool
+                        clearSelected = maybe False (\ d -> Set.member d.id restoredSet) stBefore.selectedDocument
+
+                        failNote :: Text
+                        failNote = if failCount > 0 then "（" <> Txt.pack (show failCount) <> " 件失敗）" else ""
+                    modify $ \ s ->
+                        let base :: ClientState
+                            base = if clearSelected then clearSelectedDocumentState s else s
+                        in  base
+                                { isBulkTrashMutating = False
+                                , cachedDocuments     = Map.withoutKeys base.cachedDocuments restoredSet
+                                , statusNotice        =
+                                    if okCount > 0
+                                        then Just (Txt.pack (show okCount) <> env.messages.noticeRestoreAllTrash <> failNote)
+                                        else Nothing
+                                , lastError           =
+                                    if okCount == 0 && failCount > 0
+                                        then Just (env.messages.errServerPrefix <> " (" <> Txt.pack (show failCount) <> ")")
+                                        else Nothing
+                                }
+                    when clearSelected (io_ (env.sendEditorCmd CmdResetEditor))
+                    when (okCount > 0) $ do
+                        reloadDocumentsForCurrentFilter
+                        reloadTagsAndFolders
+    RequestEmptyTrash -> do
+        st <- get
+        when (not st.isBulkTrashMutating && isJust (currentAuthSession st)) $
+            modify (\ s -> s { confirmEmptyTrash = True })
+    CancelEmptyTrash ->
+        modify (\ s -> s { confirmEmptyTrash = False })
+    ConfirmEmptyTrash -> do
+        st <- get
+        case currentAuthSession st of
+            Just session
+                | not st.isBulkTrashMutating
+                    && isNothing st.savingDocument
+                    && isNothing st.mutatingDocumentId
+                    && isNothing st.restoringRevisionDoc -> do
+                    let seqNo :: Int
+                        seqNo = st.authSessionSeq
+                    modify $ \ s -> s
+                        { isBulkTrashMutating = True
+                        , confirmEmptyTrash   = False
+                        , lastError           = Nothing
+                        , statusNotice        = Nothing
+                        }
+                    io (BulkEmptyTrashFinished seqNo <$> runBulkEmptyTrash env.apiClient session.csrfToken)
+            _ -> modify (\ s -> s { confirmEmptyTrash = False })
+    BulkEmptyTrashFinished seqNo eRes ->
+        guardAuthResponse seqNo eRes $ do
+            case eRes of
+                Left apiErr ->
+                    modify $ \ s -> s
+                        { isBulkTrashMutating = False
+                        , lastError           = Just (formatApiClientError env.messages apiErr)
+                        }
+                Right (deletedIds, failCount) -> do
+                    let delSet :: Set DocumentId
+                        delSet = Set.fromList deletedIds
+
+                        okCount :: Int
+                        okCount = length deletedIds
+                    stBefore <- get
+                    let clearSelected :: Bool
+                        clearSelected = maybe False (\ d -> Set.member d.id delSet) stBefore.selectedDocument
+
+                        failNote :: Text
+                        failNote = if failCount > 0 then "（" <> Txt.pack (show failCount) <> " 件失敗）" else ""
+                    modify $ \ s ->
+                        let base :: ClientState
+                            base = if clearSelected then clearSelectedDocumentState s else s
+
+                            nextConfirmDel :: Maybe DocumentId
+                            nextConfirmDel = case base.confirmPermanentDelete of
+                                Just cid | Set.member cid delSet -> Nothing
+                                other                            -> other
+                        in  base
+                                { isBulkTrashMutating    = False
+                                , confirmPermanentDelete = nextConfirmDel
+                                , cachedDocuments        = Map.withoutKeys base.cachedDocuments delSet
+                                , storedDrafts           = Map.withoutKeys base.storedDrafts delSet
+                                , pendingSaves           = Map.withoutKeys base.pendingSaves delSet
+                                , syncConflicts          = Map.withoutKeys base.syncConflicts delSet
+                                , statusNotice           =
+                                    if okCount > 0
+                                        then Just (Txt.pack (show okCount) <> env.messages.noticeEmptyTrash <> failNote)
+                                        else Nothing
+                                , lastError              =
+                                    if okCount == 0 && failCount > 0
+                                        then Just (env.messages.errServerPrefix <> " (" <> Txt.pack (show failCount) <> ")")
+                                        else Nothing
+                                }
+                    for_ deletedIds $ \ docId -> do
+                        io_ (env.offlineStore.deleteCachedDocument docId)
+                        io_ (env.offlineStore.deletePendingSave docId)
+                        io_ (env.offlineStore.deleteSyncConflict docId)
+                        io_ (env.draftStorage.deleteStoredDraft docId)
+                    when clearSelected (io_ (env.sendEditorCmd CmdResetEditor))
+                    when (okCount > 0) $ do
+                        reloadDocumentsForCurrentFilter
+                        reloadTagsAndFolders
     RunExtensionCommand extId cmdId -> do
         st <- get
         case st.selectedDocument of
@@ -3518,6 +3828,36 @@ updateClientCore env action = case action of
         FilePickCancelled -> pure ()
         FilePickError err ->
             modify (\ s -> s { lastError = Just (formatFileImportError env.messages err) })
+        FilePickSelectedMany importedFiles readErrors -> do
+            st <- get
+            case currentAuthSession st of
+                Just session
+                    | not st.isImportingDocument && not st.isCreatingDocument -> do
+                        let fromTrash :: Bool
+                            fromTrash = st.filterState.status == StatusTrashed
+
+                            targetFolder :: Maybe FolderPath
+                            targetFolder = if fromTrash then Nothing else st.filterState.selectedFolder
+
+                            targetTags :: TagSet
+                            targetTags =
+                                if fromTrash
+                                    then emptyTagSet
+                                    else case st.filterState.selectedTag of
+                                        Nothing -> emptyTagSet
+                                        Just t  -> fromRight emptyTagSet (mkTagSetFromTexts [toText t])
+
+                            seqNo :: Int
+                            seqNo = st.authSessionSeq
+                        modify $ \ s -> s
+                            { isImportingDocument          = True
+                            , pendingListReloadAfterImport = fromTrash
+                            , lastError                    = Nothing
+                            , statusNotice                 = Nothing
+                            }
+                        io $ MultiImportFinished seqNo <$>
+                            runMultiImport env.messages env.apiClient session.csrfToken targetFolder targetTags importedFiles readErrors
+                _ -> pure ()
         FilePickSelected imported -> do
             st <- get
             case currentAuthSession st of
@@ -4336,7 +4676,7 @@ updateClientCore env action = case action of
     loadOfflineWorkspace :: Effect () () ClientState ClientAction
     loadOfflineWorkspace = do
         st <- get
-        when (isJust (currentUserProfile st)) $ do
+        for_ (currentUserId st) $ \ uid -> do
             let authSeq :: Int
                 authSeq = st.authSessionSeq
             io $ do
@@ -4344,6 +4684,7 @@ updateClientCore env action = case action of
                 ePending <- env.offlineStore.listPendingSaves
                 OfflineStoreLoaded authSeq eCached ePending <$> env.offlineStore.listSyncConflicts
             io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts)
+            io (UserExtensionPrefsLoaded authSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
 
     cacheAuthProfileLocally :: UserProfile -> Effect () () ClientState ClientAction
     cacheAuthProfileLocally profile =
@@ -4484,6 +4825,8 @@ updateClientCore env action = case action of
                     ePending <- env.offlineStore.listPendingSaves
                     OfflineStoreLoaded authSeq eCached ePending <$> env.offlineStore.listSyncConflicts
                 io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts)
+                for_ (currentUserId st) $ \ uid ->
+                    io (UserExtensionPrefsLoaded authSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
 
     triggerRefreshWorkspace :: Effect () () ClientState ClientAction
     triggerRefreshWorkspace = do
@@ -4510,6 +4853,12 @@ updateClientCore env action = case action of
                     io (DocumentsLoaded authSeq nextSeq <$> listDocuments env.apiClient listQuery)
                     io (TagsLoaded authSeq <$> listTags env.apiClient)
                     io (FoldersLoaded authSeq <$> listFolders env.apiClient)
+
+    reloadTagsAndFolders :: Effect () () ClientState ClientAction
+    reloadTagsAndFolders = do
+        st <- get
+        io (TagsLoaded st.authSessionSeq <$> listTags env.apiClient)
+        io (FoldersLoaded st.authSessionSeq <$> listFolders env.apiClient)
 
     reloadDocumentsForCurrentFilter :: Effect () () ClientState ClientAction
     reloadDocumentsForCurrentFilter = do
@@ -5192,6 +5541,9 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , isLoadingMoreDocuments       = False
     , isCreatingDocument           = False
     , isImportingDocument          = False
+    , isBulkExporting              = False
+    , isBulkTrashMutating          = False
+    , confirmEmptyTrash            = False
     , pendingListReloadAfterCreate = False
     , pendingListReloadAfterImport = False
     , openingDocumentId            = Nothing
@@ -5254,6 +5606,9 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , isLoadingMoreDocuments       = False
     , isCreatingDocument           = False
     , isImportingDocument          = False
+    , isBulkExporting              = False
+    , isBulkTrashMutating          = False
+    , confirmEmptyTrash            = False
     , pendingListReloadAfterCreate = False
     , pendingListReloadAfterImport = False
     , openingDocumentId            = Nothing
@@ -5465,6 +5820,170 @@ setSearchStatus st sp = SearchPanelState
 normalizeViewMode :: DocumentFormat -> EditorViewMode -> EditorViewMode
 normalizeViewMode FormatPlainText _    = ModeEdit
 normalizeViewMode FormatMarkdown  mode = mode
+
+clearSelectedDocumentState :: ClientState -> ClientState
+clearSelectedDocumentState s = s
+    { selectedDocument    = Nothing
+    , draft               = emptyEditorDraft
+    , editorStats         = emptyEditorStats
+    , canUndo             = False
+    , canRedo             = False
+    , draftSyncState      = DraftSyncIdle
+    , restoredDraftDocId  = Nothing
+    , staleDraftPrompt    = Nothing
+    , revisionHistory     = resetRevisionHistory s.revisionHistory
+    , extensionsPanelOpen = False
+    , searchPanel         = emptySearchPanelState
+    }
+
+collectAllDocumentSummaries ::
+       ApiClient
+    -> DocumentStatusFilter
+    -> IO (Either ApiClientError [DocumentSummary])
+collectAllDocumentSummaries client statusFilter = go 0 Set.empty []
+  where
+    pageLimit = fromRight defaultDocumentListQuery.limit (mkListLimit 200)
+
+    go :: Int -> Set DocumentId -> [DocumentSummary] -> IO (Either ApiClientError [DocumentSummary])
+    go offset seen acc =
+        case mkListOffset offset of
+            Left _ -> pure (Right (reverse acc))
+            Right validOffset -> do
+                let query :: DocumentListQuery
+                    query = defaultDocumentListQuery
+                        { status = statusFilter
+                        , limit  = pageLimit
+                        , offset = validOffset
+                        }
+                ePage <- listDocuments client query
+                case ePage of
+                    Left err -> pure (Left err)
+                    Right page ->
+                        let fresh :: [DocumentSummary]
+                            fresh = filter (\ s -> not (Set.member s.id seen)) page.documents
+
+                            nextSeen :: Set DocumentId
+                            nextSeen = foldr (Set.insert . (.id)) seen fresh
+
+                            nextAcc :: [DocumentSummary]
+                            nextAcc = reverse fresh <> acc
+
+                            nextOffset :: Int
+                            nextOffset = offset + length page.documents
+                        in  if null page.documents || nextOffset >= page.total
+                                then pure (Right (reverse nextAcc))
+                                else go nextOffset nextSeen nextAcc
+
+collectAllActiveDocuments ::
+       ApiClient
+    -> Map DocumentId CachedDocument
+    -> IO (Either ApiClientError [Document])
+collectAllActiveDocuments client cachedMap = do
+    eSummaries <- collectAllDocumentSummaries client StatusActive
+    case eSummaries of
+        Left err        -> pure (Left err)
+        Right summaries -> fetchDocs summaries []
+  where
+    fetchDocs :: [DocumentSummary] -> [Document] -> IO (Either ApiClientError [Document])
+    fetchDocs [] acc = pure (Right (reverse acc))
+    fetchDocs (summary : rest) acc =
+        case Map.lookup summary.id cachedMap of
+            Just cd
+                | cd.document.revision == summary.revision
+                    && cd.document.updatedAt == summary.updatedAt
+                    && cd.document.deletedAt == summary.deletedAt ->
+                    fetchDocs rest (cd.document : acc)
+            _ -> do
+                eDoc <- getDocument client summary.id
+                case eDoc of
+                    Left err  -> pure (Left err)
+                    Right doc -> fetchDocs rest (doc : acc)
+
+runMultiImport ::
+       UiMessages
+    -> ApiClient
+    -> CsrfToken
+    -> Maybe FolderPath
+    -> TagSet
+    -> [ImportedFile]
+    -> [FileImportError]
+    -> IO (Either ApiClientError ([Document], Int, Maybe Text))
+runMultiImport msgs client csrf folder tags files initialErrors =
+    let initFailCount :: Int
+        initFailCount = length initialErrors
+
+        initFirstErr :: Maybe Text
+        initFirstErr = case initialErrors of
+            (e : _) -> Just (formatFileImportError msgs e)
+            []      -> Nothing
+    in  go files [] initFailCount initFirstErr
+  where
+    go ::
+           [ImportedFile]
+        -> [Document]
+        -> Int
+        -> Maybe Text
+        -> IO (Either ApiClientError ([Document], Int, Maybe Text))
+    go [] acc failCnt mErr = pure (Right (reverse acc, failCnt, mErr))
+    go (imported : rest) acc failCnt mErr =
+        case prepareImportedDocumentRequest imported folder tags of
+            Left importErr ->
+                let nextErr :: Maybe Text
+                    nextErr = mErr <|> Just (formatFileImportError msgs importErr)
+                in  go rest acc (failCnt + 1) nextErr
+            Right createReq -> do
+                eCreated <- createDocument client csrf createReq
+                case eCreated of
+                    Left apiErr
+                        | isUnauthorizedError apiErr -> pure (Left apiErr)
+                        | otherwise ->
+                            let nextErr :: Maybe Text
+                                nextErr = mErr <|> Just (formatApiClientError msgs apiErr)
+                            in  go rest acc (failCnt + 1) nextErr
+                    Right doc ->
+                        go rest (doc : acc) failCnt mErr
+
+runBulkRestoreAllTrash ::
+       ApiClient
+    -> CsrfToken
+    -> IO (Either ApiClientError ([DocumentId], Int))
+runBulkRestoreAllTrash client csrf = do
+    eSummaries <- collectAllDocumentSummaries client StatusTrashed
+    case eSummaries of
+        Left err        -> pure (Left err)
+        Right summaries -> go (map (.id) summaries) [] 0
+  where
+    go :: [DocumentId] -> [DocumentId] -> Int -> IO (Either ApiClientError ([DocumentId], Int))
+    go [] restoredAcc failCnt = pure (Right (reverse restoredAcc, failCnt))
+    go (docId : rest) restoredAcc failCnt = do
+        eRes <- restoreDocument client csrf docId
+        case eRes of
+            Left apiErr
+                | isUnauthorizedError apiErr -> pure (Left apiErr)
+                | otherwise                  -> go rest restoredAcc (failCnt + 1)
+            Right _ ->
+                go rest (docId : restoredAcc) failCnt
+
+runBulkEmptyTrash ::
+       ApiClient
+    -> CsrfToken
+    -> IO (Either ApiClientError ([DocumentId], Int))
+runBulkEmptyTrash client csrf = do
+    eSummaries <- collectAllDocumentSummaries client StatusTrashed
+    case eSummaries of
+        Left err        -> pure (Left err)
+        Right summaries -> go (map (.id) summaries) [] 0
+  where
+    go :: [DocumentId] -> [DocumentId] -> Int -> IO (Either ApiClientError ([DocumentId], Int))
+    go [] deletedAcc failCnt = pure (Right (reverse deletedAcc, failCnt))
+    go (docId : rest) deletedAcc failCnt = do
+        eRes <- permanentDeleteDocument client csrf docId
+        case eRes of
+            Left apiErr
+                | isUnauthorizedError apiErr -> pure (Left apiErr)
+                | otherwise                  -> go rest deletedAcc (failCnt + 1)
+            Right () ->
+                go rest (docId : deletedAcc) failCnt
 
 -- | ビュー関数と依存環境を束ねてトップレベル Miso 'App' コンポーネントを構築する。
 -- マウント直後に 'Initialize' を発火し、CodeMirror 6 ブリッジおよび IndexedDB ストレージブリッジのイベント購読を登録する。

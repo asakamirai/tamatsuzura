@@ -17,6 +17,7 @@ module TamaTsuzura.Client.FileTransfer
     , sanitizeExportBaseName
     , buildExportFileName
     , buildExportSpec
+    , buildBulkExportSpec
     , inferDocumentFormatFromFileName
     , deriveTitleFromFileName
     , stripUtf8Bom
@@ -31,14 +32,18 @@ module TamaTsuzura.Client.FileTransfer
 import           Data.Aeson                    (FromJSON(..))
 import qualified Data.Aeson                    as Aeson
 import           Data.Aeson.Types              (Parser)
+import qualified Data.ByteString.Lazy          as LazyBS
 import qualified Data.Char                     as Char
 import           Data.Maybe                    (fromMaybe)
 import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import qualified Data.Text.Encoding            as TxtEnc
+import           Data.Time.Clock               (UTCTime)
+import           Data.Time.Format              (defaultTimeLocale, formatTime)
 import           TamaTsuzura.Common.Api        (CreateDocumentRequest(..))
 import           TamaTsuzura.Common.Document
-    ( DocumentBody(..)
+    ( Document
+    , DocumentBody(..)
     , DocumentFormat(..)
     , FolderPath
     , TagSet
@@ -89,7 +94,9 @@ data FileImportError
 -- | ファイル選択ダイアログの実行結果。
 data FilePickResult
     = FilePickSelected !ImportedFile
-      -- ^ ファイルが選択され UTF-8 読み込みに成功した
+      -- ^ 単一ファイルが選択され UTF-8 読み込みに成功した
+    | FilePickSelectedMany ![ImportedFile] ![FileImportError]
+      -- ^ 複数ファイルが選択された (読込成功一覧, 読込エラー一覧)
     | FilePickCancelled
       -- ^ ユーザーがファイル選択をキャンセルした
     | FilePickError !FileImportError
@@ -177,6 +184,25 @@ buildExportSpec titleInput body fmt = ExportSpec
     , mimeType = exportMimeType fmt
     , content  = toText body
     }
+
+-- | 複数文書を JSON バックアップバンドルとして一括エクスポートするための 'ExportSpec' を構築する。
+buildBulkExportSpec :: UTCTime -> [Document] -> ExportSpec
+buildBulkExportSpec exportedAt docs =
+    let dateSuffix :: Text
+        dateSuffix = Txt.pack (formatTime defaultTimeLocale "%Y-%m-%d" exportedAt)
+
+        payload :: Aeson.Value
+        payload = Aeson.object
+            [ "version"        Aeson..= (1 :: Int)
+            , "exported_at"    Aeson..= exportedAt
+            , "document_count" Aeson..= length docs
+            , "documents"      Aeson..= docs
+            ]
+    in  ExportSpec
+            { fileName = "tamatsuzura-backup-" <> dateSuffix <> ".json"
+            , mimeType = "application/json;charset=utf-8"
+            , content  = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (Aeson.encode payload))
+            }
 
 -- | インポートされたファイル名の拡張子から 'DocumentFormat' を推論する。
 inferDocumentFormatFromFileName :: Text -> DocumentFormat
@@ -282,6 +308,30 @@ decodeExportResultJson rawJson =
     ePayload :: Either String ExportJsPayload
     ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
 
+instance FromJSON ImportedFile where
+    parseJSON = Aeson.withObject "ImportedFile" $ \ obj ->
+        ImportedFile
+            <$> obj Aeson..: "fileName"
+            <*> obj Aeson..: "content"
+
+parseImportErrorObject :: Aeson.Object -> Parser FileImportError
+parseImportErrorObject obj = do
+    code <- obj Aeson..:? "code" Aeson..!= ("read_failed" :: Text)
+    case code of
+        "too_large" -> do
+            actual <- obj Aeson..:? "actualBytes" Aeson..!= (maxDocumentBodyBytes + 1)
+            limit  <- obj Aeson..:? "maxBytes"    Aeson..!= maxDocumentBodyBytes
+            pure (ImportFileTooLarge actual limit)
+        "invalid_utf8" -> do
+            msg <- obj Aeson..:? "message" Aeson..!= "Invalid UTF-8 file"
+            pure (ImportInvalidUtf8 msg)
+        _ -> do
+            msg <- obj Aeson..:? "message" Aeson..!= "Failed to read file"
+            pure (ImportReadFailed msg)
+
+instance FromJSON FileImportError where
+    parseJSON = Aeson.withObject "FileImportError" parseImportErrorObject
+
 instance FromJSON FilePickResult where
     parseJSON = Aeson.withObject "FilePickResult" $ \ obj -> do
         statusText <- obj Aeson..: "status" :: Parser Text
@@ -294,19 +344,12 @@ instance FromJSON FilePickResult where
                     { fileName = name
                     , content  = body
                     }
-            "error" -> do
-                code <- obj Aeson..:? "code" Aeson..!= ("read_failed" :: Text)
-                case code of
-                    "too_large" -> do
-                        actual <- obj Aeson..:? "actualBytes" Aeson..!= (maxDocumentBodyBytes + 1)
-                        limit  <- obj Aeson..:? "maxBytes"    Aeson..!= maxDocumentBodyBytes
-                        pure (FilePickError (ImportFileTooLarge actual limit))
-                    "invalid_utf8" -> do
-                        msg <- obj Aeson..:? "message" Aeson..!= "Invalid UTF-8 file"
-                        pure (FilePickError (ImportInvalidUtf8 msg))
-                    _ -> do
-                        msg <- obj Aeson..:? "message" Aeson..!= "Failed to read file"
-                        pure (FilePickError (ImportReadFailed msg))
+            "selected_many" -> do
+                files  <- obj Aeson..:? "files"  Aeson..!= []
+                errors <- obj Aeson..:? "errors" Aeson..!= []
+                pure (FilePickSelectedMany files errors)
+            "error" ->
+                FilePickError <$> parseImportErrorObject obj
             other ->
                 fail ("Unknown file pick status: " <> Txt.unpack other)
 

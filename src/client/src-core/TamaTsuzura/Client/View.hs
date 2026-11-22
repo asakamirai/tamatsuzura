@@ -46,6 +46,7 @@ import           TamaTsuzura.Client.App
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
     , SearchPanelState(..)
+    , currentAuthSession
     , hasActiveFilters
     , isCurrentDocumentDirty
     )
@@ -639,9 +640,41 @@ viewListPane msgs state =
         , viewListFilters msgs state
         , H.div_ [ HP.class_ "tt-section-header tt-list-header" ]
             [ H.h2_ [ HP.class_ "tt-section-heading" ] [ text (ms headingText) ]
-            , H.span_ [ HP.class_ "tt-count" ]
-                [ text (ms (Txt.pack (show state.totalDocuments) <> msgs.documentsCountUnit)) ]
+            , H.div_ [ HP.class_ "tt-list-header-right" ]
+                ( [ H.span_ [ HP.class_ "tt-count" ]
+                        [ text (ms (Txt.pack (show state.totalDocuments) <> msgs.documentsCountUnit)) ]
+                  ]
+                    <> [ H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                              , HE.onClick RequestBulkExport
+                              ] <> disabledAttr (state.isBulkExporting || state.isLoggingOut)
+                            )
+                            [ text (ms (if state.isBulkExporting then msgs.actionBulkExporting else msgs.actionBulkExport)) ]
+                       | state.filterState.status /= StatusTrashed
+                       ]
+                )
             ]
+        , if state.filterState.status == StatusTrashed
+            && not (null state.documentSummaries)
+            && isJust (currentAuthSession state)
+            then H.div_ [ HP.class_ "tt-trash-bulk-bar" ]
+                [ H.button_
+                    ( [ HP.type_ "button"
+                      , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                      , HE.onClick RequestRestoreAllTrash
+                      ] <> disabledAttr state.isBulkTrashMutating
+                    )
+                    [ text (ms msgs.actionRestoreAllTrash) ]
+                , H.button_
+                    ( [ HP.type_ "button"
+                      , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs"
+                      , HE.onClick RequestEmptyTrash
+                      ] <> disabledAttr state.isBulkTrashMutating
+                    )
+                    [ text (ms msgs.actionEmptyTrash) ]
+                ]
+            else H.div_ [ HP.class_ "tt-slot-empty" ] []
         , viewDocumentListBody msgs state
         ]
   where
@@ -1259,56 +1292,64 @@ viewTitleAndMetadata msgs state readOnly =
             , HE.onInput (UpdateDraftTitle . toTextFromMiso)
             ]
         , if state.metadataPanelOpen
-            then viewMetadataPanel msgs state.draft readOnly
+            then viewMetadataPanel msgs state readOnly
             else H.div_ [ HP.class_ "tt-slot-empty" ] []
         ]
 
-viewMetadataPanel :: UiMessages -> EditorDraft -> Bool -> View () () ClientState ClientAction
-viewMetadataPanel msgs currentDraft readOnly =
-    H.div_ [ HP.class_ "tt-metadata-panel" ]
-        [ H.label_ [ HP.class_ "tt-field" ]
-            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.fieldFormatLabel) ]
-            , H.select_
-                ( [ HP.class_ "tt-select"
-                  , HP.value_ (ms (toText currentDraft.format))
-                  , HE.onChange (onFormatChange . toTextFromMiso)
-                  ] <> disabledAttr readOnly
-                )
-                [ H.option_
-                    [ HP.value_ "markdown"
-                    , HP.selected_ (currentDraft.format == FormatMarkdown)
+viewMetadataPanel :: UiMessages -> ClientState -> Bool -> View () () ClientState ClientAction
+viewMetadataPanel msgs state readOnly =
+    let currentDraft :: EditorDraft
+        currentDraft = state.draft
+    in  H.div_ [ HP.class_ "tt-metadata-panel" ]
+            [ H.label_ [ HP.class_ "tt-field" ]
+                [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.fieldFormatLabel) ]
+                , H.select_
+                    ( [ HP.class_ "tt-select"
+                      , HP.value_ (ms (toText currentDraft.format))
+                      , HE.onChange (onFormatChange . toTextFromMiso)
+                      ] <> disabledAttr readOnly
+                    )
+                    [ H.option_
+                        [ HP.value_ "markdown"
+                        , HP.selected_ (currentDraft.format == FormatMarkdown)
+                        ]
+                        [ text (ms msgs.formatMarkdownLabel) ]
+                    , H.option_
+                        [ HP.value_ "plain_text"
+                        , HP.selected_ (currentDraft.format == FormatPlainText)
+                        ]
+                        [ text (ms msgs.formatPlainTextLabel) ]
                     ]
-                    [ text (ms msgs.formatMarkdownLabel) ]
-                , H.option_
-                    [ HP.value_ "plain_text"
-                    , HP.selected_ (currentDraft.format == FormatPlainText)
+                ]
+            , H.label_ [ HP.class_ "tt-field" ]
+                [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.fieldFolderLabel) ]
+                , H.input_
+                    [ HP.type_ "text"
+                    , HP.class_ "tt-input"
+                    , HP.list_ "tt-folder-suggestions"
+                    , HP.value_ (ms currentDraft.folderInput)
+                    , HP.placeholder_ (ms msgs.fieldFolderPlaceholder)
+                    , HP.readonly_ readOnly
+                    , HE.onInput (UpdateDraftFolder . toTextFromMiso)
                     ]
-                    [ text (ms msgs.formatPlainTextLabel) ]
+                , H.datalist_ [ HP.id_ "tt-folder-suggestions" ]
+                    (map (\ fp -> H.option_ [ HP.value_ (ms (toText fp)) ] []) state.availableFolders)
+                ]
+            , H.label_ [ HP.class_ "tt-field tt-field-wide" ]
+                [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.fieldTagsLabel) ]
+                , H.input_
+                    [ HP.type_ "text"
+                    , HP.class_ "tt-input"
+                    , HP.list_ "tt-tag-suggestions"
+                    , HP.value_ (ms currentDraft.tagsInput)
+                    , HP.placeholder_ (ms msgs.fieldTagsPlaceholder)
+                    , HP.readonly_ readOnly
+                    , HE.onInput (UpdateDraftTags . toTextFromMiso)
+                    ]
+                , H.datalist_ [ HP.id_ "tt-tag-suggestions" ]
+                    (map (\ tg -> H.option_ [ HP.value_ (ms (toText tg)) ] []) state.availableTags)
                 ]
             ]
-        , H.label_ [ HP.class_ "tt-field" ]
-            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.fieldFolderLabel) ]
-            , H.input_
-                [ HP.type_ "text"
-                , HP.class_ "tt-input"
-                , HP.value_ (ms currentDraft.folderInput)
-                , HP.placeholder_ (ms msgs.fieldFolderPlaceholder)
-                , HP.readonly_ readOnly
-                , HE.onInput (UpdateDraftFolder . toTextFromMiso)
-                ]
-            ]
-        , H.label_ [ HP.class_ "tt-field tt-field-wide" ]
-            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.fieldTagsLabel) ]
-            , H.input_
-                [ HP.type_ "text"
-                , HP.class_ "tt-input"
-                , HP.value_ (ms currentDraft.tagsInput)
-                , HP.placeholder_ (ms msgs.fieldTagsPlaceholder)
-                , HP.readonly_ readOnly
-                , HE.onInput (UpdateDraftTags . toTextFromMiso)
-                ]
-            ]
-        ]
   where
     onFormatChange :: Text -> ClientAction
     onFormatChange raw =
@@ -2059,6 +2100,16 @@ viewModals msgs state = case state.authState of
                         (ConfirmPermanentDelete docId)
                         CancelPermanentDelete
                         "tt-btn tt-btn-danger"
+            , if state.confirmEmptyTrash
+                then viewConfirmModal
+                    msgs.confirmEmptyTrashTitle
+                    msgs.confirmEmptyTrashBody
+                    msgs.actionConfirmEmptyTrash
+                    msgs.actionCancel
+                    ConfirmEmptyTrash
+                    CancelEmptyTrash
+                    "tt-btn tt-btn-danger"
+                else H.div_ [ HP.class_ "tt-slot-empty" ] []
             , case state.revisionHistory.confirmRestoreRev of
                 Nothing    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 Just revNo ->

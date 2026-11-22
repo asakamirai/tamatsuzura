@@ -513,6 +513,32 @@ data UiMessages = UiMessages
       -- ^ 字下げ 入力補助ボタン
     , mdHelperOutdent            :: !Text
       -- ^ 字上げ 入力補助ボタン
+    , actionBulkExport           :: !Text
+      -- ^ 全文書一括エクスポートボタンラベル
+    , actionBulkExporting        :: !Text
+      -- ^ 一括エクスポート実行中ラベル
+    , actionRestoreAllTrash      :: !Text
+      -- ^ ゴミ箱内の文書をすべて復元するボタンラベル
+    , actionEmptyTrash           :: !Text
+      -- ^ ゴミ箱を空にするボタンラベル
+    , confirmEmptyTrashTitle     :: !Text
+      -- ^ ゴミ箱を空にする確認ダイアログタイトル
+    , confirmEmptyTrashBody      :: !Text
+      -- ^ ゴミ箱を空にする確認ダイアログ本文
+    , actionConfirmEmptyTrash    :: !Text
+      -- ^ ゴミ箱を空にする確定ボタンラベル
+    , noticeBulkExportEmpty      :: !Text
+      -- ^ 一括エクスポート対象が 0 件のときの通知
+    , noticeBulkExportPrefix     :: !Text
+      -- ^ 一括エクスポート完了通知の接頭辞
+    , noticeBulkExportSuffix     :: !Text
+      -- ^ 一括エクスポート完了通知の接尾辞
+    , noticeMultiImportSuffix    :: !Text
+      -- ^ 複数ファイルインポート完了通知の接尾辞
+    , noticeRestoreAllTrash      :: !Text
+      -- ^ ゴミ箱一括復元完了通知の接尾辞
+    , noticeEmptyTrash           :: !Text
+      -- ^ ゴミ箱一括完全削除完了通知の接尾辞
     , statsLinesUnit             :: !Text
       -- ^ ステータスバー行数単位
     , statsCharsUnit             :: !Text
@@ -872,6 +898,19 @@ jaMessages = UiMessages
     , mdHelperLink               = "リンク"
     , mdHelperIndent             = "⇥ 字下げ"
     , mdHelperOutdent            = "⇤ 字上げ"
+    , actionBulkExport           = "一括保存"
+    , actionBulkExporting        = "出力中..."
+    , actionRestoreAllTrash      = "すべて復元"
+    , actionEmptyTrash           = "ゴミ箱を空にする"
+    , confirmEmptyTrashTitle     = "ゴミ箱を空にしますか？"
+    , confirmEmptyTrashBody      = "ゴミ箱内のすべての文書が完全に削除され、元に戻せなくなります。"
+    , actionConfirmEmptyTrash    = "すべて完全に削除する"
+    , noticeBulkExportEmpty      = "エクスポート対象の文書がありません。"
+    , noticeBulkExportPrefix     = "全 "
+    , noticeBulkExportSuffix     = " 件の文書をバックアップへエクスポートしました。"
+    , noticeMultiImportSuffix    = " 件のファイルをインポートしました。"
+    , noticeRestoreAllTrash      = " 件の文書をゴミ箱から復元しました。"
+    , noticeEmptyTrash           = " 件の文書を完全に削除しました。"
     , statsLinesUnit             = "行"
     , statsCharsUnit             = "文字"
     , statsCursorPrefix          = "カーソル"
