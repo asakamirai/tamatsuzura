@@ -63,6 +63,7 @@ RUN export FLAVOUR="${GHC_WASM_FLAVOUR}" \
     && chmod +x /usr/local/bin/ghc-wasm-exec \
     && ghc-wasm-exec wasm32-wasi-ghc --version \
     && ghc-wasm-exec wasm32-wasi-cabal --version \
+    && ghc-wasm-exec wasm-opt --version \
     && ghc-wasm-exec wasm32-wasi-cabal update
 
 # Install Node.js (LTS) for client/wasm/tooling

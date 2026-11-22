@@ -8,7 +8,7 @@
 
 以下のいずれかの実行環境を用意してください。
 
-- **ホスト環境 (推奨: Antigravity 標準サンドボックス対応)**: `stack`（またはホスト単独利用時の `cabal`）、`hlint`、Wasm ビルド用 `wasm32-wasi-cabal`（`~/.ghc-wasm/env` 自動読込対応）、およびフロントエンド CodeMirror 6 バンドル用の `node` / `pnpm` がインストールされていること。
+- **ホスト環境 (推奨: Antigravity 標準サンドボックス対応)**: `stack`（またはホスト単独利用時の `cabal`）、`hlint`、Wasm ビルド用 `wasm32-wasi-cabal`（`~/.ghc-wasm/env` 自動読込対応。`WASM_OPT=1` / `scripts/build-client.sh` のホスト実行時は `ghc-wasm-meta` 同梱または別途導入の `wasm-opt` (`binaryen`) も必要）、およびフロントエンド CodeMirror 6 バンドル用の `node` / `pnpm` がインストールされていること。
 - **Docker 環境 (再現性重視・ホスト非汚染)**: **Docker** および **Docker Compose** がインストールされていること（コンテナ内は `stack` + `hlint` + GHC 9.12 Wasm `ghc-wasm-meta` + `node`/`pnpm` 標準構成。成果物・依存は `.stack-work-docker/` / `dist-newstyle-docker/` および Docker 名前付きボリューム `web-node-modules` へ分離されるためホスト環境と競合しない）。
   - `scripts/*.sh` はホストに Haskell ツールがあればホスト側を優先し、未導入環境または `USE_DOCKER=1` 指定時に自動で Docker Compose (`docker/docker-compose.yml`) を使用します。
   - Antigravity で Docker 経由実行を行う場合は、`/var/run/docker.sock` アクセスのため標準サンドボックス外 (`BypassSandbox: true`) での実行が必要になります。
@@ -37,9 +37,9 @@
 | --- | --- |
 | `scripts/check.sh` | build（ネイティブ + Wasm）→ test → lint を一括実行 |
 | `scripts/build.sh` | プロジェクト全体のビルド（ネイティブ + Wasm。`SKIP_WASM=1` でネイティブのみ可） |
-| `scripts/build-wasm.sh` | GHC Wasm クライアント（`cabal.project.wasm`）単体ビルド、`post-link.mjs` 生成、CodeMirror 6 バンドル (`editor-bridge.js`) 出力、および `dist/web/` への配信アセット一式出力 |
+| `scripts/build-wasm.sh` | GHC Wasm クライアント（`cabal.project.wasm`）単体ビルド、`post-link.mjs` 生成、CodeMirror 6 バンドル (`editor-bridge.js`) 出力、および `dist/web/` への配信アセット一式出力（`WASM_OPT=1` 指定で `wasm-opt -Oz` 最適化を適用。開発時の既定は `0`） |
 | `scripts/build-server.sh` | 共有ホスティング CGI 用 `tamatsuzura-cgi` バイナリをビルドし `dist/server/tamatsuzura-cgi` へ出力 |
-| `scripts/build-client.sh` | Wasm クライアントビルド (`scripts/build-wasm.sh`) のラッパ (`dist/web/` へ出力) |
+| `scripts/build-client.sh` | 本番・デプロイ向け Wasm クライアントビルド（既定で `WASM_OPT=1` を有効化して `scripts/build-wasm.sh` を呼び出し、`dist/web/` へ最適化済み Wasm を出力） |
 | `scripts/package-deploy.sh` | `deploy_assets/` とビルド済みサーバ・クライアント資産から `dist/tamatsuzura-deploy.tar.gz` を生成 |
 | `scripts/test.sh` | テストスイートの実行 |
 | `scripts/lint.sh` | 静的解析 (Lint) の実行 |

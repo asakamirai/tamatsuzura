@@ -338,7 +338,7 @@
 **確認したいこと**: Web App Manifest (`manifest.webmanifest`) と Service Worker (`sw.js`) が正常に配信・登録され、アプリシェル（HTML/JS/CSS/Wasm/アイコン）がバージョン付きキャッシュにプリキャッシュされて、サーバ停止またはオフライン状態での再読み込み時にも Wasm アプリ本体が起動できること（`/api/*` がキャッシュされないこと）。
 
 **手順**:
-1. リポジトリルートで `scripts/build.sh` を実行し、一時 SQLite DB を指定して Warp 開発サーバを起動する（Docker 経由で実行する場合は `USE_DOCKER=1` を付与）:
+1. リポジトリルートで `scripts/build.sh`（本番相当の `wasm-opt` 最適化済みサイズで検証する場合は `WASM_OPT=1 scripts/build.sh` または `scripts/build-client.sh`）を実行し、一時 SQLite DB を指定して Warp 開発サーバを起動する（Docker 経由で実行する場合は `USE_DOCKER=1` を付与）:
    ```bash
    scripts/build.sh
    TAMATSUZURA_DB_PATH=./tmp-mt8.sqlite3 PORT=18080 scripts/run-server.sh
@@ -442,6 +442,7 @@
    scripts/build-server.sh && scripts/build-client.sh
    scripts/package-deploy.sh
    ```
+   - 確認項目: `scripts/build-client.sh` のログに `Optimized tamatsuzura-client.wasm with wasm-opt -Oz:` および `Verified Wasm imports (...) and exports (...)` が表示され、`dist/web/tamatsuzura-client.wasm` のサイズが最適化前（約 8.9 MiB / 9.35 MB）から大幅に削減（約 3.6 MiB / 3.79 MB、約 60% 削減）されていること。
    - 確認項目: `dist/tamatsuzura-deploy.tar.gz` がエラーなく生成され、`deploy_assets/deploy.conf` の同梱メッセージが表示されること。
 3. デプロイ先ホストへバンドルを転送・展開し、`--dry-run` 確認後に本実行する:
    ```bash

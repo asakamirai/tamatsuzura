@@ -4,10 +4,19 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 USE_DOCKER="${USE_DOCKER:-0}"
+WASM_OPT="${WASM_OPT:-0}"
 
 cd "${ROOT_DIR}"
 
-echo "Starting Wasm client build..."
+case "${WASM_OPT}" in
+  0 | 1) ;;
+  *)
+    echo "Error: WASM_OPT must be 0 or 1 (got: ${WASM_OPT})" >&2
+    exit 1
+    ;;
+esac
+
+echo "Starting Wasm client build (WASM_OPT=${WASM_OPT})..."
 
 run_in_docker() {
   if command -v docker >/dev/null 2>&1 && [ -f "docker/docker-compose.yml" ]; then
@@ -20,6 +29,7 @@ run_in_docker() {
 
 bundle_wasm_assets() {
   local builddir="$1"
+  local enable_wasm_opt="${2:-0}"
   local dist_dir="dist/web"
   local wasm_bin
   wasm_bin="$(wasm32-wasi-cabal --project-file=cabal.project.wasm --builddir="${builddir}" list-bin exe:tamatsuzura-client | tail -n 1)"
@@ -36,7 +46,43 @@ bundle_wasm_assets() {
   fi
 
   mkdir -p "${dist_dir}"
-  cp "${wasm_bin}" "${dist_dir}/tamatsuzura-client.wasm"
+  local tmp_wasm="${dist_dir}/tamatsuzura-client.wasm.tmp"
+  rm -f "${tmp_wasm}"
+
+  if [ "${enable_wasm_opt}" = "1" ]; then
+    if ! command -v wasm-opt >/dev/null 2>&1; then
+      echo "Error: WASM_OPT=1 requested, but wasm-opt is not installed or not in PATH." >&2
+      exit 1
+    fi
+    local orig_bytes opt_bytes
+    orig_bytes="$(wc -c < "${wasm_bin}" | tr -d ' ')"
+    # Enable only the standard browser-supported WebAssembly features used by GHC 9.12
+    # (omitting experimental proposals like compact-imports and optional tail-call/EH
+    # for broader Safari/iOS compatibility).
+    if ! wasm-opt -Oz \
+      --enable-bulk-memory \
+      --enable-reference-types \
+      --enable-mutable-globals \
+      --enable-sign-ext \
+      --enable-nontrapping-float-to-int \
+      --enable-multivalue \
+      --enable-simd \
+      --enable-extended-const \
+      --strip-debug \
+      --strip-producers \
+      "${wasm_bin}" \
+      -o "${tmp_wasm}"; then
+      rm -f "${tmp_wasm}"
+      exit 1
+    fi
+    mv "${tmp_wasm}" "${dist_dir}/tamatsuzura-client.wasm"
+    opt_bytes="$(wc -c < "${dist_dir}/tamatsuzura-client.wasm" | tr -d ' ')"
+    echo "Optimized tamatsuzura-client.wasm with wasm-opt -Oz: ${orig_bytes} -> ${opt_bytes} bytes."
+  else
+    cp "${wasm_bin}" "${tmp_wasm}"
+    mv "${tmp_wasm}" "${dist_dir}/tamatsuzura-client.wasm"
+  fi
+
   node "${post_link}" -i "${dist_dir}/tamatsuzura-client.wasm" -o "${dist_dir}/ghc_wasm_jsffi.js"
 
   if [ -d "src/client/web" ]; then
@@ -159,7 +205,14 @@ bundle_wasm_assets() {
       console.error("Missing Wasm imports:", missing.join(", "));
       process.exit(1);
     }
-    console.log(`Verified Wasm imports (${WebAssembly.Module.imports(mod).length} total) and exports (${WebAssembly.Module.exports(mod).length} total).`);
+    const exportsList = WebAssembly.Module.exports(mod).map((e) => e.name);
+    for (const reqExport of ["memory", "_initialize", "hs_start"]) {
+      if (!exportsList.includes(reqExport)) {
+        console.error(`Missing required Wasm export: ${reqExport}`);
+        process.exit(1);
+      }
+    }
+    console.log(`Verified Wasm imports (${WebAssembly.Module.imports(mod).length} total) and exports (${exportsList.length} total).`);
   '
 }
 
@@ -179,14 +232,18 @@ fi
 if [ "${USE_DOCKER}" = "1" ]; then
   mkdir -p dist/web
   run_in_docker sh -c 'set -eu; wasm32-wasi-cabal --project-file=cabal.project.wasm --builddir=dist-newstyle-docker build all'
-  run_in_docker bash -euo pipefail -c "$(declare -f bundle_wasm_assets); bundle_wasm_assets dist-newstyle-docker"
+  run_in_docker bash -euo pipefail -c "$(declare -f bundle_wasm_assets); bundle_wasm_assets dist-newstyle-docker \"${WASM_OPT}\""
 elif command -v wasm32-wasi-cabal >/dev/null 2>&1; then
+  if [ "${WASM_OPT}" = "1" ] && ! command -v wasm-opt >/dev/null 2>&1; then
+    echo "Error: WASM_OPT=1 requested, but wasm-opt is not installed or not in PATH." >&2
+    exit 1
+  fi
   wasm32-wasi-cabal --project-file=cabal.project.wasm build all
-  bundle_wasm_assets dist-newstyle
+  bundle_wasm_assets dist-newstyle "${WASM_OPT}"
 elif command -v docker >/dev/null 2>&1 && [ -f "docker/docker-compose.yml" ]; then
   mkdir -p dist/web
   run_in_docker sh -c 'set -eu; wasm32-wasi-cabal --project-file=cabal.project.wasm --builddir=dist-newstyle-docker build all'
-  run_in_docker bash -euo pipefail -c "$(declare -f bundle_wasm_assets); bundle_wasm_assets dist-newstyle-docker"
+  run_in_docker bash -euo pipefail -c "$(declare -f bundle_wasm_assets); bundle_wasm_assets dist-newstyle-docker \"${WASM_OPT}\""
 else
   echo "Error: Neither wasm32-wasi-cabal nor docker is available." >&2
   exit 1
