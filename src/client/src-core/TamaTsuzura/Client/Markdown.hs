@@ -90,12 +90,14 @@ data TableAlign
       -- ^ 右揃え (@---:@)
     deriving (Eq, Show)
 
--- | リストの 1 項目 (タスクリストのチェック状態を含む)。
+-- | リストの 1 項目 (タスクリストのチェック状態とネストされた子ブロックを含む)。
 data ListItem = ListItem
     { taskChecked :: !(Maybe Bool)
       -- ^ タスクリスト項目なら 'Just' (チェック済みなら 'True')、通常項目は 'Nothing'
     , content     :: ![MarkdownInline]
       -- ^ 項目のインライン内容
+    , children    :: ![MarkdownBlock]
+      -- ^ インデントされた子リスト等のネストブロック一覧
     } deriving (Eq, Show)
 
 -- | Markdown インライン要素の AST。
@@ -180,12 +182,9 @@ parseBlocks (line : rest)
             parsedRows :: [[[MarkdownInline]]]
             parsedRows = map (parseTableCells colCount) rowLines
         in  MdTable aligns headers parsedRows : parseBlocks afterTable
-    | Just firstItem <- parseUnorderedListItem line =
-        let (moreItems, afterList) = collectUnorderedItems rest
-        in  MdUnorderedList (firstItem : moreItems) : parseBlocks afterList
-    | Just (startNum, firstItem) <- parseOrderedListItem line =
-        let (moreItems, afterList) = collectOrderedItems rest
-        in  MdOrderedList startNum (firstItem : moreItems) : parseBlocks afterList
+    | Just firstListLine <- parseTopLevelListLine line =
+        let (listBlock, afterList) = parseListBlock 0 firstListLine rest
+        in  listBlock : parseBlocks afterList
     | otherwise =
         let (paraLines, afterPara) = collectParagraphLines (line : rest)
         in  MdParagraph (parseParagraphInlines paraLines) : parseBlocks afterPara
@@ -387,34 +386,78 @@ parseTableCells colCount line =
         padded = take colCount (rawCells <> repeat "")
     in  map parseInlines padded
 
-parseUnorderedListItem :: Text -> Maybe ListItem
-parseUnorderedListItem line =
-    let trimmedLeft :: Text
-        trimmedLeft = stripUpTo3Spaces line
-    in  case Txt.uncons trimmedLeft of
-            Just (marker, afterMarker)
-                | marker == '-' || marker == '*' || marker == '+' ->
-                    case Txt.uncons afterMarker of
-                        Just (sp, body)
-                            | sp == ' ' || sp == '\t' -> Just (buildListItem (Txt.stripStart body))
-                        _ -> Nothing
-            _ -> Nothing
+data ListKind
+    = ListUnordered
+    | ListOrdered !Int
+    deriving (Eq, Show)
 
-collectUnorderedItems :: [Text] -> ([ListItem], [Text])
-collectUnorderedItems = go []
+data ParsedListLine = ParsedListLine
+    { indentWidth :: !Int
+    , kind        :: !ListKind
+    , item        :: !ListItem
+    }
+
+-- | 極端な深さのネスト入力による DOM 肥大化を防ぐため、リストのネスト上限を設ける。
+maxListNestDepth :: Int
+maxListNestDepth = 32
+
+-- | 行頭の空白およびタブを 4 列単位のタブストップとしてインデント幅へ換算する。
+measureIndent :: Text -> (Int, Text)
+measureIndent = go (0 :: Int)
   where
-    go :: [ListItem] -> [Text] -> ([ListItem], [Text])
-    go acc [] = (reverse acc, [])
-    go acc (l : ls) = case parseUnorderedListItem l of
-        Just item -> go (item : acc) ls
-        Nothing   -> (reverse acc, l : ls)
+    go :: Int -> Text -> (Int, Text)
+    go col remaining = case Txt.uncons remaining of
+        Just (' ', rest)  ->
+            let nextCol :: Int
+                nextCol = col + 1
+            in  nextCol `seq` go nextCol rest
+        Just ('\t', rest) ->
+            let nextCol :: Int
+                nextCol = col + (4 - (col `mod` 4))
+            in  nextCol `seq` go nextCol rest
+        _                 -> (col, remaining)
 
-parseOrderedListItem :: Text -> Maybe (Int, ListItem)
-parseOrderedListItem line =
-    let trimmedLeft :: Text
-        trimmedLeft = stripUpTo3Spaces line
+parseTopLevelListLine :: Text -> Maybe ParsedListLine
+parseTopLevelListLine line = case parseListLine line of
+    Just parsed | parsed.indentWidth <= 3 -> Just parsed
+    _                                     -> Nothing
 
-        (digits, afterDigits) = Txt.span Char.isDigit trimmedLeft
+parseListLine :: Text -> Maybe ParsedListLine
+parseListLine line
+    | isThematicBreak line = Nothing
+    | otherwise =
+        let (indent, rest) = measureIndent line
+        in  case parseUnorderedMarker rest of
+                Just itemBody ->
+                    Just ParsedListLine
+                        { indentWidth = indent
+                        , kind        = ListUnordered
+                        , item        = buildListItem itemBody
+                        }
+                Nothing ->
+                    case parseOrderedMarker rest of
+                        Just (num, itemBody) ->
+                            Just ParsedListLine
+                                { indentWidth = indent
+                                , kind        = ListOrdered num
+                                , item        = buildListItem itemBody
+                                }
+                        Nothing ->
+                            Nothing
+
+parseUnorderedMarker :: Text -> Maybe Text
+parseUnorderedMarker trimmedLeft = case Txt.uncons trimmedLeft of
+    Just (marker, afterMarker)
+        | marker == '-' || marker == '*' || marker == '+' ->
+            case Txt.uncons afterMarker of
+                Just (sp, body)
+                    | sp == ' ' || sp == '\t' -> Just (Txt.stripStart body)
+                _ -> Nothing
+    _ -> Nothing
+
+parseOrderedMarker :: Text -> Maybe (Int, Text)
+parseOrderedMarker trimmedLeft =
+    let (digits, afterDigits) = Txt.span Char.isDigit trimmedLeft
     in  if Txt.null digits || Txt.length digits > 9
             then Nothing
             else case Txt.uncons afterDigits of
@@ -425,27 +468,83 @@ parseOrderedListItem line =
                                 | sp == ' ' || sp == '\t' ->
                                     let num :: Int
                                         num = foldl' (\ acc ch -> acc * 10 + Char.digitToInt ch) 0 (Txt.unpack digits)
-                                    in  Just (num, buildListItem (Txt.stripStart body))
+                                    in  Just (num, Txt.stripStart body)
                             _ -> Nothing
                 _ -> Nothing
 
-collectOrderedItems :: [Text] -> ([ListItem], [Text])
-collectOrderedItems = go []
+parseListBlock :: Int -> ParsedListLine -> [Text] -> (MarkdownBlock, [Text])
+parseListBlock depth firstLine rest =
+    let (firstChildren, afterFirstChildren) = collectChildLists depth firstLine.indentWidth rest
+        firstItem :: ListItem
+        firstItem = ListItem
+            { taskChecked = firstLine.item.taskChecked
+            , content     = firstLine.item.content
+            , children    = firstChildren
+            }
+        (moreItems, afterList) =
+            collectListItems depth firstLine.indentWidth firstLine.kind afterFirstChildren
+        block :: MarkdownBlock
+        block = case firstLine.kind of
+            ListUnordered       -> MdUnorderedList (firstItem : moreItems)
+            ListOrdered startNo -> MdOrderedList startNo (firstItem : moreItems)
+    in  (block, afterList)
+
+collectListItems :: Int -> Int -> ListKind -> [Text] -> ([ListItem], [Text])
+collectListItems depth baseIndent targetKind = go []
   where
     go :: [ListItem] -> [Text] -> ([ListItem], [Text])
     go acc [] = (reverse acc, [])
-    go acc (l : ls) = case parseOrderedListItem l of
-        Just (_, item) -> go (item : acc) ls
-        Nothing        -> (reverse acc, l : ls)
+    go acc (l : ls) = case parseListLine l of
+        Just parsed
+            | isSameListLevel depth baseIndent parsed.indentWidth
+                && isSameListKind targetKind parsed.kind ->
+                    let (itemChildren, afterChildren) = collectChildLists depth baseIndent ls
+                        completedItem :: ListItem
+                        completedItem = ListItem
+                            { taskChecked = parsed.item.taskChecked
+                            , content     = parsed.item.content
+                            , children    = itemChildren
+                            }
+                    in  go (completedItem : acc) afterChildren
+        _ ->
+            (reverse acc, l : ls)
+
+-- | 親項目より 2 スペース以上深くインデントされた後続リストを子ブロックとして再帰収集する。
+-- 2 スペース・3 スペース・4 スペースおよびタブインデントのいずれのネスト記法にも対応し、
+-- 1 スペースのみの微差は同階層として扱う。
+collectChildLists :: Int -> Int -> [Text] -> ([MarkdownBlock], [Text])
+collectChildLists depth parentIndent remainingLines
+    | depth >= maxListNestDepth = ([], remainingLines)
+    | otherwise                 = go [] remainingLines
+  where
+    go :: [MarkdownBlock] -> [Text] -> ([MarkdownBlock], [Text])
+    go acc [] = (reverse acc, [])
+    go acc (l : ls) = case parseListLine l of
+        Just parsed
+            | parsed.indentWidth >= parentIndent + 2 ->
+                let (childBlock, afterChild) = parseListBlock (depth + 1) parsed ls
+                in  go (childBlock : acc) afterChild
+        _ ->
+            (reverse acc, l : ls)
+
+isSameListLevel :: Int -> Int -> Int -> Bool
+isSameListLevel depth baseIndent candidateIndent
+    | depth >= maxListNestDepth = candidateIndent >= baseIndent
+    | otherwise                 = candidateIndent >= baseIndent && candidateIndent < baseIndent + 2
+
+isSameListKind :: ListKind -> ListKind -> Bool
+isSameListKind ListUnordered ListUnordered = True
+isSameListKind ListOrdered{} ListOrdered{} = True
+isSameListKind _             _             = False
 
 buildListItem :: Text -> ListItem
 buildListItem body
-    | Just rest <- Txt.stripPrefix "[ ] " body = ListItem (Just False) (parseInlines rest)
-    | Just rest <- Txt.stripPrefix "[x] " body = ListItem (Just True)  (parseInlines rest)
-    | Just rest <- Txt.stripPrefix "[X] " body = ListItem (Just True)  (parseInlines rest)
-    | body == "[ ]"                            = ListItem (Just False) []
-    | body == "[x]" || body == "[X]"           = ListItem (Just True)  []
-    | otherwise                                = ListItem Nothing      (parseInlines body)
+    | Just rest <- Txt.stripPrefix "[ ] " body = ListItem (Just False) (parseInlines rest) []
+    | Just rest <- Txt.stripPrefix "[x] " body = ListItem (Just True)  (parseInlines rest) []
+    | Just rest <- Txt.stripPrefix "[X] " body = ListItem (Just True)  (parseInlines rest) []
+    | body == "[ ]"                            = ListItem (Just False) [] []
+    | body == "[x]" || body == "[X]"           = ListItem (Just True)  [] []
+    | otherwise                                = ListItem Nothing      (parseInlines body) []
 
 collectParagraphLines :: [Text] -> ([Text], [Text])
 collectParagraphLines [] = ([], [])
@@ -465,8 +564,7 @@ collectParagraphLines (first : rest) = go [first] rest
             || isJust (parseAtxHeading l)
             || isBlockQuoteLine l
             || isJust (parseTableStart l ls)
-            || isJust (parseUnorderedListItem l)
-            || isJust (parseOrderedListItem l)
+            || isJust (parseTopLevelListLine l)
 
 parseParagraphInlines :: [Text] -> [MarkdownInline]
 parseParagraphInlines [] = []
@@ -739,19 +837,25 @@ renderBlock MdThematicBreak =
     H.hr_ [ HP.class_ "tt-md-hr" ]
 
 renderListItem :: ListItem -> View context props model action
-renderListItem item = case item.taskChecked of
-    Nothing ->
-        H.li_ [] (map renderInline item.content)
-    Just isDone ->
-        H.li_ [ HP.class_ "tt-md-task-item" ]
-            ( H.input_
-                [ HP.type_ "checkbox"
-                , HP.class_ "tt-md-task-box"
-                , HP.checked_ isDone
-                , HP.disabled_
-                ]
-            : map renderInline item.content
-            )
+renderListItem item =
+    let inlineViews :: [View context props model action]
+        inlineViews = map renderInline item.content
+
+        childViews :: [View context props model action]
+        childViews = map renderBlock item.children
+    in  case item.taskChecked of
+            Nothing ->
+                H.li_ [] (inlineViews <> childViews)
+            Just isDone ->
+                H.li_ [ HP.class_ "tt-md-task-item" ]
+                    ( H.input_
+                        [ HP.type_ "checkbox"
+                        , HP.class_ "tt-md-task-box"
+                        , HP.checked_ isDone
+                        , HP.disabled_
+                        ]
+                    : (inlineViews <> childViews)
+                    )
 
 renderInline :: MarkdownInline -> View context props model action
 renderInline (InlineText txt) =

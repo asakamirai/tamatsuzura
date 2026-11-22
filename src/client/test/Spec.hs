@@ -1312,7 +1312,7 @@ spec = do
                   ] -> pure ()
                 other -> expectationFailure ("Unexpected bracket/underscore AST: " <> show other)
             case parseMarkdown "- [x] done\n- [ ] todo" of
-                [MdUnorderedList [ListItem (Just True) _, ListItem (Just False) _]] -> pure ()
+                [MdUnorderedList [ListItem (Just True) _ [], ListItem (Just False) _ []]] -> pure ()
                 other -> expectationFailure ("Unexpected task list AST: " <> show other)
             case parseMarkdown "| L | C | R |\n| :--- | :---: | ---: |\n| 1 | 2 | 3 |" of
                 [MdTable [AlignLeft, AlignCenter, AlignRight] _ _] -> pure ()
@@ -1328,6 +1328,141 @@ spec = do
             renderedHtml `shouldSatisfy` Txt.isInfixOf "rel=\"noopener noreferrer\""
             renderedHtml `shouldSatisfy` Txt.isInfixOf "language-haskell"
             renderedHtml `shouldSatisfy` Txt.isInfixOf "<table"
+
+        it "parses and renders nested unordered, ordered, task, and mixed lists across indentation styles" $ do
+            let threeSpaceMd :: Text
+                threeSpaceMd = Txt.unlines
+                    [ "- aaaa"
+                    , "   - bbbb"
+                    ]
+                threeSpaceHtml :: Text
+                threeSpaceHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () () (renderMarkdownView threeSpaceMd)))
+            parseMarkdown threeSpaceMd `shouldBe`
+                [ MdUnorderedList
+                    [ ListItem Nothing [InlineText "aaaa"]
+                        [ MdUnorderedList
+                            [ ListItem Nothing [InlineText "bbbb"] []
+                            ]
+                        ]
+                    ]
+                ]
+            threeSpaceHtml `shouldSatisfy`
+                Txt.isInfixOf "<li>aaaa<ul class=\"tt-md-list\"><li>bbbb</li></ul></li>"
+
+            let multiLevelMd :: Text
+                multiLevelMd = Txt.unlines
+                    [ "- level1"
+                    , "  - level2a"
+                    , "    - level3"
+                    , "  - level2b"
+                    , "- level1b"
+                    , "\t- tabChild"
+                    ]
+            parseMarkdown multiLevelMd `shouldBe`
+                [ MdUnorderedList
+                    [ ListItem Nothing [InlineText "level1"]
+                        [ MdUnorderedList
+                            [ ListItem Nothing [InlineText "level2a"]
+                                [ MdUnorderedList
+                                    [ ListItem Nothing [InlineText "level3"] []
+                                    ]
+                                ]
+                            , ListItem Nothing [InlineText "level2b"] []
+                            ]
+                        ]
+                    , ListItem Nothing [InlineText "level1b"]
+                        [ MdUnorderedList
+                            [ ListItem Nothing [InlineText "tabChild"] []
+                            ]
+                        ]
+                    ]
+                ]
+
+            let mixedAndTaskMd :: Text
+                mixedAndTaskMd = Txt.unlines
+                    [ "1. 親項目"
+                    , "   - [x] 子タスク完了"
+                    , "     - [ ] 孫タスク未完"
+                    , "   2. 子番号付き"
+                    , "2. 親項目2"
+                    ]
+                mixedAndTaskHtml :: Text
+                mixedAndTaskHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () () (renderMarkdownView mixedAndTaskMd)))
+            parseMarkdown mixedAndTaskMd `shouldBe`
+                [ MdOrderedList 1
+                    [ ListItem Nothing [InlineText "親項目"]
+                        [ MdUnorderedList
+                            [ ListItem (Just True) [InlineText "子タスク完了"]
+                                [ MdUnorderedList
+                                    [ ListItem (Just False) [InlineText "孫タスク未完"] []
+                                    ]
+                                ]
+                            ]
+                        , MdOrderedList 2
+                            [ ListItem Nothing [InlineText "子番号付き"] []
+                            ]
+                        ]
+                    , ListItem Nothing [InlineText "親項目2"] []
+                    ]
+                ]
+            mixedAndTaskHtml `shouldSatisfy`
+                Txt.isInfixOf "<li class=\"tt-md-task-item\"><input"
+            mixedAndTaskHtml `shouldSatisfy`
+                Txt.isInfixOf "子タスク完了<ul class=\"tt-md-list\"><li class=\"tt-md-task-item\">"
+            mixedAndTaskHtml `shouldSatisfy`
+                Txt.isInfixOf "<ol class=\"tt-md-list\" start=\"2\"><li>子番号付き</li></ol>"
+
+            -- Nested list inside a blockquote is also preserved.
+            parseMarkdown "> - q1\n>   - q2" `shouldBe`
+                [ MdBlockQuote
+                    [ MdUnorderedList
+                        [ ListItem Nothing [InlineText "q1"]
+                            [ MdUnorderedList
+                                [ ListItem Nothing [InlineText "q2"] []
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+
+            -- 1-space drift stays at the same level; standalone 4-space indented line stays paragraph;
+            -- thematic break terminates the list instead of becoming a list item.
+            parseMarkdown "- a\n - b\n---\n    - not-list" `shouldBe`
+                [ MdUnorderedList
+                    [ ListItem Nothing [InlineText "a"] []
+                    , ListItem Nothing [InlineText "b"] []
+                    ]
+                , MdThematicBreak
+                , MdParagraph [InlineText "- not-list"]
+                ]
+
+            -- Deeply nested list beyond maxListNestDepth terminates safely, preserves trailing items,
+            -- and bounds nesting depth.
+            let deepMd :: Text
+                deepMd = Txt.unlines
+                    [ Txt.replicate (idx * 2) " " <> "- item" <> Txt.pack (show idx)
+                    | idx <- [0 .. 40 :: Int]
+                    ]
+                deepBlocks :: [MarkdownBlock]
+                deepBlocks = parseMarkdown deepMd
+
+                deepHtml :: Text
+                deepHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () () (renderMarkdownView deepMd)))
+
+                maxListDepth :: [MarkdownBlock] -> Int
+                maxListDepth = foldl' (\ acc blk -> max acc (blockListDepth blk)) 0
+
+                blockListDepth :: MarkdownBlock -> Int
+                blockListDepth (MdUnorderedList items) = 1 + foldl' (\ acc itm -> max acc (maxListDepth itm.children)) 0 items
+                blockListDepth (MdOrderedList _ items) = 1 + foldl' (\ acc itm -> max acc (maxListDepth itm.children)) 0 items
+                blockListDepth (MdBlockQuote inner)    = maxListDepth inner
+                blockListDepth _                       = 0
+            deepBlocks `shouldSatisfy` (not . null)
+            maxListDepth deepBlocks `shouldBe` 33
+            deepHtml `shouldSatisfy` Txt.isInfixOf "item40"
 
         it "neutralizes raw HTML tags and javascript: links in AST and rendered preview output" $ do
             let hostile :: Text

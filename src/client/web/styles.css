@@ -830,9 +830,17 @@ body {
   margin: 0.5em 0;
 }
 
+.tt-md-list .tt-md-list {
+  margin: 0.25em 0;
+}
+
 .tt-md-task-item {
   list-style: none;
   margin-left: -1.2rem;
+}
+
+.tt-md-list .tt-md-list > .tt-md-task-item {
+  margin-left: 0;
 }
 
 .tt-md-task-box {
