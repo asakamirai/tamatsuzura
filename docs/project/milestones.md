@@ -90,3 +90,30 @@
   - `src/common/` での純粋な 3-way マージアルゴリズムの実装（`hspec` + `QuickCheck`）
   - 競合発生時の手動解決 UI
 - **完了条件**: 競合を含む同時更新が発生した際、競合箇所が表示され、ユーザーが解決してマージ保存できること。
+
+---
+
+## M8: デプロイ手段の整備 (共有ホスティング CGI 向けパッケージング・インストーラ)
+- **目的**: 共有ホスティング等の Apache + CGI 環境へ安全かつ再現性高くデプロイするためのビルド・パッケージング・インストーラ一式を、TamaTsuzura 現行の環境変数ベース CGI 構成に合わせてゼロから整備する。
+- **前提・制約**:
+  - 想定デプロイ環境は Web ルート外の内部ディレクトリ（`tamatsuzura-cgi` バイナリ・SQLite DB）と公開ディレクトリ（`dist/web/` 静的資産・`api.cgi`・`.htaccess`）を厳密に分離した Apache CGI 環境とする。
+  - ローカル転送用ラッパ（`deploy_editor.sh` 相当）自体は対象外とし、ビルド → バンドル作成 → 転送 → ホスト上での展開・インストーラ実行という一連のワークフローに無理なく組み込める構成とする。
+  - 旧レイアウトからの DB 移行（`--clean-legacy`）および管理コマンド用ラッパ（`admin.sh`）は対象外とする。
+  - `tmp/` 配下のファイルは将来削除予定のため直接参照・コピーせず、すべてのスクリプト・テンプレート・ドキュメントを新規作成する。
+- **作業項目**:
+  - サブディレクトリ配置（例: `/editor/`）でも動作するようクライアントの API ベース URL 解決を調整
+  - 同一オリジンでの複数アプリ運用に備え、サーバ側のセッション Cookie 名を環境変数（`TAMATSUZURA_COOKIE_NAME` 等）でカスタマイズ可能にする
+  - デプロイ用バンドル（`dist/tamatsuzura-deploy.tar.gz` 等）を組み立てるスクリプト（`scripts/package-deploy.sh` および必要に応じたサーバ/クライアント個別ビルド整備）の作成
+  - デプロイ資材一式（`deploy_assets/`: `setup.sh`, `deploy.conf.example`, `templates/api.cgi.in`, `templates/htaccess.in`, `README.md`）の新規作成（設定検証、`--dry-run`、パーミッションプリセット `own`/`other` + 個別上書き、アトミックなバイナリ配置、`TAMATSUZURA_ALLOW_REGISTRATION` 等の既存環境変数制御、`.gitignore` 同期）
+  - `docs/DEPLOY.md` および `docs/MANUAL_TESTS.md` の同期更新と、ローカル疑似 CGI・`--dry-run` による動作検証
+- **完了条件**: ビルドからデプロイバンドル生成までをスクリプトで完結でき、生成されたバンドルを展開して `setup.sh --dry-run` および疑似環境での `setup.sh` 実行・サブディレクトリ配置 CGI 疎通（`/api/health`・認証・Cookie 名・環境変数反映）がエラーなく完了すること。
+
+---
+
+## M9: Wasm 本番バイナリサイズ最適化 (`wasm-opt`)
+- **目的**: クライアントの Wasm バイナリを `wasm-opt` で最適化し、モバイル回線での初回ロード時間および PWA キャッシュ容量を削減する（[backlog.md](./backlog.md) 取り込み）。
+- **作業項目**:
+  - 開発環境（Docker イメージおよびホスト検出）への `binaryen` (`wasm-opt`) 導入
+  - 開発時のビルド速度を維持しつつ、本番・デプロイ向けビルドで `wasm-opt` を適用する仕組み（`scripts/build-wasm.sh` のモード切替等）の整備
+  - 最適化前後での Wasm バイナリサイズ計測、import/export 整合性検証、およびブラウザ・PWA 動作確認手順の更新
+- **完了条件**: 本番向け Wasm ビルドで `wasm-opt` が自動適用され、既存テスト・import/export 検証およびクライアント動作を損なわずにバイナリサイズが削減されること。
