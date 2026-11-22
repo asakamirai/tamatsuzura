@@ -96,6 +96,7 @@ import           TamaTsuzura.Server.Storage
     , StorageError(..)
     , StorageHandle
     , StorageTarget(..)
+    , compareDocumentRevisions
     , createDocumentWith
     , defaultStorageConfig
     , getDocument
@@ -646,6 +647,80 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                     (Only (toText docId))
             eExceedsCurrent <- withStorage baseCfg (\ h -> getDocumentRevision h ownerId docId r3)
             eExceedsCurrent `shouldSatisfy` isCorruptedData
+
+    it "stores empty diff for r1, saves periodic checkpoints at r20, and reconstructs/compares via checkpoints" $
+        withTempDbPath "rev-checkpoints.sqlite3" $ \ dbPath -> do
+            let baseCfg :: StorageConfig
+                baseCfg = defaultStorageConfig dbPath
+            ownerId <- mustRight =<< withStorage baseCfg (\ h -> Right <$> seedUser h "user-cp" "cp_user")
+            docId <- mustRight (mkDocumentId "doc-checkpoint")
+            _ <- mustRight =<< withStorage baseCfg (\ h -> createDocumentWith h ownerId docId (utcAt 2026 11 22 0 0 0) CreateDocumentRequest
+                { title  = emptyDocumentTitle
+                , body   = DocumentBody "rev-1\n"
+                , format = FormatMarkdown
+                , folder = Nothing
+                , tags   = emptyTagSet
+                })
+            -- Update 24 times -> revisions r2..r25 (checkpoint saved at r20)
+            mapM_
+                ( \ revNum -> do
+                    let nextBody :: DocumentBody
+                        nextBody = DocumentBody ("rev-" <> Txt.pack (show revNum) <> "\n")
+                    _ <- mustRight =<< withStorage baseCfg (\ h -> updateDocumentAt h ownerId docId (utcAt 2026 11 22 0 0 revNum) UpdateDocumentRequest
+                        { title        = emptyDocumentTitle
+                        , body         = nextBody
+                        , format       = FormatMarkdown
+                        , folder       = Nothing
+                        , tags         = emptyTagSet
+                        , baseRevision = Nothing
+                        })
+                    pure ()
+                )
+                [2 .. 25 :: Int]
+
+            -- Verify r1 stored diff in SQLite is empty, while snapshot_body is populated at r20 only
+            dbStr <- OS.decodeFS dbPath
+            (r1RawDiff, cpRevs) <- SQLite.withConnection dbStr $ \ conn -> do
+                r1Rows <- SQLite.query
+                    conn
+                    "SELECT diff FROM document_revisions WHERE document_id = ? AND revision = 1"
+                    (Only (toText docId))
+                    :: IO [Only Text]
+                cpRows <- SQLite.query
+                    conn
+                    "SELECT revision FROM document_revisions WHERE document_id = ? AND snapshot_body IS NOT NULL ORDER BY revision ASC"
+                    (Only (toText docId))
+                    :: IO [Only Int]
+                pure (r1Rows, map (\ (Only n) -> n) cpRows)
+            r1RawDiff `shouldBe` [Only ""]
+            cpRevs `shouldBe` [20]
+
+            -- Verify GET r1 synthesizes diff on demand and GET r5 / r20 / compare r5..r25 all work accurately
+            r1  <- mustRight (mkRevisionNumber 1)
+            r5  <- mustRight (mkRevisionNumber 5)
+            r20 <- mustRight (mkRevisionNumber 20)
+            r25 <- mustRight (mkRevisionNumber 25)
+            det1  <- mustRight =<< withStorage baseCfg (\ h -> getDocumentRevision h ownerId docId r1)
+            det5  <- mustRight =<< withStorage baseCfg (\ h -> getDocumentRevision h ownerId docId r5)
+            det20 <- mustRight =<< withStorage baseCfg (\ h -> getDocumentRevision h ownerId docId r20)
+            det1.body `shouldBe` DocumentBody "rev-1\n"
+            det1.diff `shouldBe` generateUnifiedDiff "" "rev-1\n"
+            det5.body `shouldBe` DocumentBody "rev-5\n"
+            det20.body `shouldBe` DocumentBody "rev-20\n"
+
+            cmpFwd <- mustRight =<< withStorage baseCfg (\ h -> compareDocumentRevisions h ownerId docId r5 r25)
+            cmpRev <- mustRight =<< withStorage baseCfg (\ h -> compareDocumentRevisions h ownerId docId r25 r5)
+            cmpFwd.bodyDiff `shouldBe` generateUnifiedDiff "rev-5\n" "rev-25\n"
+            cmpRev.bodyDiff `shouldBe` generateUnifiedDiff "rev-25\n" "rev-5\n"
+
+            -- Tampering with r20 checkpoint snapshot_body must be caught by content_hash verification
+            SQLite.withConnection dbStr $ \ conn ->
+                SQLite.execute
+                    conn
+                    "UPDATE document_revisions SET snapshot_body = 'corrupted\n' WHERE document_id = ? AND revision = 20"
+                    (Only (toText docId))
+            eTamperedCp <- withStorage baseCfg (\ h -> getDocumentRevision h ownerId docId r20)
+            eTamperedCp `shouldSatisfy` isCorruptedData
 
 revisionApiSpec :: Spec
 revisionApiSpec = describe "Revision history HTTP REST API endpoints" $ do

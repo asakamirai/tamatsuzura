@@ -97,7 +97,7 @@ import           TamaTsuzura.Common.Document
     , revisionNumberValue
     , tagSetToList
     )
-import           TamaTsuzura.Common.Revision         (RestoreRevisionRequest(..), RevisionDetail(..))
+import           TamaTsuzura.Common.Revision         (RestoreRevisionRequest(..), RevisionSummary(..))
 import           TamaTsuzura.Common.Text             (ToText(..))
 import           TamaTsuzura.Server.Storage.Revision
     ( appendRevisionInTx
@@ -105,8 +105,10 @@ import           TamaTsuzura.Server.Storage.Revision
     , computeRevisionContentHash
     , getDocumentRevision
     , insertInitialRevisionInTx
+    , insertPreparedRevisionInTx
     , listDocumentRevisions
-    , reconstructRevisionDetailInTx
+    , prepareNextRevision
+    , reconstructRevisionSnapshotInTx
     )
 import           TamaTsuzura.Server.Storage.Schema
     ( StorageHandle(..)
@@ -141,6 +143,8 @@ import           TamaTsuzura.Server.Storage.Types
 type DocumentRow = (Text, Text, Text, Text, Maybe Text, Int, Text, Text, Maybe Text)
 
 type SummaryRow = (Text, Text, Text, Maybe Text, Int, Text, Text, Maybe Text)
+
+type SummaryRowWithTotal = (Text, Text, Text, Maybe Text, Int, Text, Text, Maybe Text, Int)
 
 type UpdateTargetRow = (Text, Text, Text, Int, Text, Maybe Text)
 
@@ -275,12 +279,9 @@ listDocuments handle ownerId query =
     catchSqliteErrors $
         withReadTransaction handle.connection $ do
             let (whereSql, filterParams) = buildListFilter ownerId query
-                countSql :: SQLite.Query
-                countSql = SQLite.Query ("SELECT COUNT(*) FROM documents d" <> whereSql)
-
                 selectSql :: SQLite.Query
                 selectSql = SQLite.Query
-                    ( "SELECT d.id, d.title, d.format, d.folder, d.revision, d.created_at, d.updated_at, d.deleted_at\
+                    ( "SELECT d.id, d.title, d.format, d.folder, d.revision, d.created_at, d.updated_at, d.deleted_at, COUNT(*) OVER ()\
                       \ FROM documents d"
                         <> whereSql
                         <> orderByClause query.sort
@@ -293,28 +294,44 @@ listDocuments handle ownerId query =
                         <> [ ":limit"  := listLimitValue query.limit
                            , ":offset" := listOffsetValue query.offset
                            ]
-            countRows <- SQLite.queryNamed handle.connection countSql filterParams :: IO [Only Int]
-            case countRows of
-                [Only totalCount] -> do
-                    summaryRows <- SQLite.queryNamed handle.connection selectSql selectParams :: IO [SummaryRow]
-                    case traverse decodeSummaryBase summaryRows of
-                        Left err -> pure (Left err)
-                        Right baseSummaries -> do
-                            let docIds :: [DocumentId]
-                                docIds = map (\ s -> s.id) baseSummaries
-                            eTagMap <- fetchTagsByDocumentIds handle.connection docIds
-                            pure $ case eTagMap of
-                                Left err -> Left err
-                                Right tagMap ->
-                                    let summaries :: [DocumentSummary]
-                                        summaries = map (attachTags tagMap) baseSummaries
-                                    in  Right DocumentListResponse
-                                            { documents = summaries
-                                            , total     = totalCount
-                                            }
-                _ ->
-                    pure (Left (CorruptedData "Unexpected row count from SELECT COUNT(*)"))
+            summaryRowsWithTotal <- SQLite.queryNamed handle.connection selectSql selectParams :: IO [SummaryRowWithTotal]
+            eTotalCount <- case summaryRowsWithTotal of
+                ((_, _, _, _, _, _, _, _, totalCnt) : _) ->
+                    pure (Right totalCnt)
+                []
+                    | listOffsetValue query.offset == 0 ->
+                        pure (Right 0)
+                    | otherwise -> do
+                        let countSql :: SQLite.Query
+                            countSql = SQLite.Query ("SELECT COUNT(*) FROM documents d" <> whereSql)
+                        countRows <- SQLite.queryNamed handle.connection countSql filterParams :: IO [Only Int]
+                        pure $ case countRows of
+                            [Only totalCnt] -> Right totalCnt
+                            _               -> Left (CorruptedData "Unexpected row count from SELECT COUNT(*)")
+            case eTotalCount of
+                Left err -> pure (Left err)
+                Right totalCount ->
+                    let summaryRows :: [SummaryRow]
+                        summaryRows = map dropTotal summaryRowsWithTotal
+                    in  case traverse decodeSummaryBase summaryRows of
+                            Left err -> pure (Left err)
+                            Right baseSummaries -> do
+                                let docIds :: [DocumentId]
+                                    docIds = map (\ s -> s.id) baseSummaries
+                                eTagMap <- fetchTagsByDocumentIds handle.connection docIds
+                                pure $ case eTagMap of
+                                    Left err -> Left err
+                                    Right tagMap ->
+                                        let summaries :: [DocumentSummary]
+                                            summaries = map (attachTags tagMap) baseSummaries
+                                        in  Right DocumentListResponse
+                                                { documents = summaries
+                                                , total     = totalCount
+                                                }
   where
+    dropTotal :: SummaryRowWithTotal -> SummaryRow
+    dropTotal (a, b, c, d, e, f, g, h, _) = (a, b, c, d, e, f, g, h)
+
     orderByClause :: DocumentSortOrder -> Text
     orderByClause SortUpdatedDesc = " ORDER BY d.updated_at DESC, d.id ASC"
     orderByClause SortUpdatedAsc  = " ORDER BY d.updated_at ASC, d.id ASC"
@@ -352,6 +369,8 @@ updateDocument handle ownerId docId req = do
 -- @base_revision@ 不一致時は 'RevisionConflict' (HTTP 409) とする。
 -- タイトル・フォーマット・本文のいずれかが変化した場合のみ新リビジョンを追記し、
 -- 整理メタデータ (@folder@ / @tags@) のみの変更時はリビジョン番号を据え置く。
+-- SQLite 書き込みロック保持時間を最小化するため、unified diff および SHA-256 ハッシュ計算は
+-- 書き込みトランザクション外で事前実行し、@BEGIN IMMEDIATE@ 内でリビジョン一致を楽観検証する。
 updateDocumentAt ::
        StorageHandle
     -> UserId
@@ -363,86 +382,193 @@ updateDocumentAt handle ownerId docId now req =
     case validateUpdateDocumentRequest req of
         Left err -> pure (Left (StorageValidationError err))
         Right validatedReq ->
-            catchSqliteErrors $
-                withImmediateTransaction handle.connection $ do
-                    rows <- SQLite.query
-                        handle.connection
-                        "SELECT title, body, format, revision, created_at, deleted_at\
-                        \ FROM documents\
-                        \ WHERE id = ? AND owner_id = ?"
-                        (toText docId, toText ownerId)
-                        :: IO [UpdateTargetRow]
-                    case rows of
-                        [] -> pure (Left (DocumentNotFound docId))
-                        [(_, _, _, _, _, Just _)] -> pure (Left (DocumentInTrash docId))
-                        [(rawTitle, rawBody, rawFormat, rawRev, rawCreatedAt, Nothing)] ->
-                            case decodeUpdateTarget rawTitle rawBody rawFormat rawRev rawCreatedAt of
-                                Left err -> pure (Left err)
-                                Right (currentTitle, currentBody, currentFormat, currentRev, createdAt) ->
-                                    case validatedReq.baseRevision of
-                                        Just expectedRev
-                                            | expectedRev /= currentRev ->
-                                                pure (Left (RevisionConflict docId expectedRev currentRev))
-                                        _ -> do
-                                            let updatedAt :: UTCTime
-                                                updatedAt = truncateToMicros now
-
-                                                contentChanged :: Bool
-                                                contentChanged =
-                                                    currentTitle /= validatedReq.title
-                                                        || currentFormat /= validatedReq.format
-                                                        || currentBody /= validatedReq.body
-                                            eNextRev <-
-                                                if contentChanged
-                                                    then fmap snd <$> appendRevisionInTx
-                                                        handle.connection
-                                                        docId
-                                                        currentRev
-                                                        currentBody
-                                                        validatedReq.title
-                                                        validatedReq.format
-                                                        validatedReq.body
-                                                        updatedAt
-                                                    else pure (Right currentRev)
-                                            case eNextRev of
-                                                Left err -> pure (Left err)
-                                                Right nextRev -> do
-                                                    let updatedDoc :: Document
-                                                        updatedDoc = Document
-                                                            { id        = docId
-                                                            , title     = validatedReq.title
-                                                            , body      = validatedReq.body
-                                                            , format    = validatedReq.format
-                                                            , folder    = validatedReq.folder
-                                                            , tags      = validatedReq.tags
-                                                            , revision  = nextRev
-                                                            , createdAt = createdAt
-                                                            , updatedAt = updatedAt
-                                                            , deletedAt = Nothing
-                                                            }
-                                                    SQLite.execute
-                                                        handle.connection
-                                                        "UPDATE documents\
-                                                        \ SET title = ?, body = ?, format = ?, folder = ?, revision = ?, updated_at = ?\
-                                                        \ WHERE id = ? AND owner_id = ?"
-                                                        ( toText updatedDoc.title
-                                                        , toText updatedDoc.body
-                                                        , toText updatedDoc.format
-                                                        , fmap toText updatedDoc.folder
-                                                        , revisionNumberValue updatedDoc.revision
-                                                        , formatSqliteUtcTime updatedAt
-                                                        , toText docId
-                                                        , toText ownerId
-                                                        )
-                                                    SQLite.execute
-                                                        handle.connection
-                                                        "DELETE FROM document_tags WHERE document_id = ?"
-                                                        (Only (toText docId))
-                                                    insertDocumentTags handle.connection docId updatedDoc.tags
-                                                    pure (Right updatedDoc)
-                        _ ->
-                            pure (Left (CorruptedData ("Duplicate primary key for document: " <> toText docId)))
+            catchSqliteErrors (attemptUpdate (3 :: Int) validatedReq)
   where
+    attemptUpdate :: Int -> UpdateDocumentRequest -> IO (Either StorageError Document)
+    attemptUpdate !retriesLeft validatedReq = do
+        eSnap <- withReadTransaction handle.connection readTargetRow
+        case eSnap of
+            Left err -> pure (Left err)
+            Right (currentTitle, currentBody, currentFormat, currentRev, createdAt) ->
+                case validatedReq.baseRevision of
+                    Just expectedRev
+                        | expectedRev /= currentRev ->
+                            pure (Left (RevisionConflict docId expectedRev currentRev))
+                    _ -> do
+                        let updatedAt :: UTCTime
+                            updatedAt = truncateToMicros now
+
+                            contentChanged :: Bool
+                            contentChanged =
+                                currentTitle /= validatedReq.title
+                                    || currentFormat /= validatedReq.format
+                                    || currentBody /= validatedReq.body
+                        eMaybePrep <-
+                            if contentChanged
+                                then fmap Just <$> prepareNextRevision
+                                    currentRev
+                                    currentBody
+                                    validatedReq.title
+                                    validatedReq.format
+                                    validatedReq.body
+                                else pure (Right Nothing)
+                        case eMaybePrep of
+                            Left err -> pure (Left err)
+                            Right mPrep -> do
+                                eCommit <- withImmediateTransaction handle.connection $ do
+                                    recheckRows <- SQLite.query
+                                        handle.connection
+                                        "SELECT revision, deleted_at FROM documents WHERE id = ? AND owner_id = ?"
+                                        (toText docId, toText ownerId)
+                                        :: IO [(Int, Maybe Text)]
+                                    case recheckRows of
+                                        [] -> pure (Left (DocumentNotFound docId))
+                                        [(_, Just _)] -> pure (Left (DocumentInTrash docId))
+                                        [(rawLatestRev, Nothing)] ->
+                                            case mapValidationToCorrupted "revision" (mkRevisionNumber rawLatestRev) of
+                                                Left err -> pure (Left err)
+                                                Right latestRev
+                                                    | latestRev /= currentRev ->
+                                                        pure (Left (RevisionConflict docId currentRev latestRev))
+                                                    | otherwise -> do
+                                                        eNextRev <- case mPrep of
+                                                            Nothing -> pure (Right currentRev)
+                                                            Just prep -> fmap snd <$> insertPreparedRevisionInTx
+                                                                handle.connection
+                                                                docId
+                                                                currentRev
+                                                                validatedReq.title
+                                                                validatedReq.format
+                                                                updatedAt
+                                                                prep
+                                                        case eNextRev of
+                                                            Left err -> pure (Left err)
+                                                            Right nextRev -> do
+                                                                let updatedDoc :: Document
+                                                                    updatedDoc = Document
+                                                                        { id        = docId
+                                                                        , title     = validatedReq.title
+                                                                        , body      = validatedReq.body
+                                                                        , format    = validatedReq.format
+                                                                        , folder    = validatedReq.folder
+                                                                        , tags      = validatedReq.tags
+                                                                        , revision  = nextRev
+                                                                        , createdAt = createdAt
+                                                                        , updatedAt = updatedAt
+                                                                        , deletedAt = Nothing
+                                                                        }
+                                                                SQLite.execute
+                                                                    handle.connection
+                                                                    "UPDATE documents\
+                                                                    \ SET title = ?, body = ?, format = ?, folder = ?, revision = ?, updated_at = ?\
+                                                                    \ WHERE id = ? AND owner_id = ?"
+                                                                    ( toText updatedDoc.title
+                                                                    , toText updatedDoc.body
+                                                                    , toText updatedDoc.format
+                                                                    , fmap toText updatedDoc.folder
+                                                                    , revisionNumberValue updatedDoc.revision
+                                                                    , formatSqliteUtcTime updatedAt
+                                                                    , toText docId
+                                                                    , toText ownerId
+                                                                    )
+                                                                SQLite.execute
+                                                                    handle.connection
+                                                                    "DELETE FROM document_tags WHERE document_id = ?"
+                                                                    (Only (toText docId))
+                                                                insertDocumentTags handle.connection docId updatedDoc.tags
+                                                                pure (Right updatedDoc)
+                                        _ ->
+                                            pure (Left (CorruptedData ("Duplicate primary key for document: " <> toText docId)))
+                                case eCommit of
+                                    Left RevisionConflict{}
+                                        | Nothing <- validatedReq.baseRevision ->
+                                            if retriesLeft > 1
+                                                then attemptUpdate (retriesLeft - 1) validatedReq
+                                                else updateDocumentLocked validatedReq
+                                    other -> pure other
+
+    -- baseRevision == Nothing で楽観リトライを使い切った場合のフォールバック (偽の 409 を防ぐ)
+    updateDocumentLocked :: UpdateDocumentRequest -> IO (Either StorageError Document)
+    updateDocumentLocked validatedReq =
+        withImmediateTransaction handle.connection $ do
+            eTarget <- readTargetRow
+            case eTarget of
+                Left err -> pure (Left err)
+                Right (currentTitle, currentBody, currentFormat, currentRev, createdAt) -> do
+                    let updatedAt :: UTCTime
+                        updatedAt = truncateToMicros now
+
+                        contentChanged :: Bool
+                        contentChanged =
+                            currentTitle /= validatedReq.title
+                                || currentFormat /= validatedReq.format
+                                || currentBody /= validatedReq.body
+                    eNextRev <-
+                        if contentChanged
+                            then fmap snd <$> appendRevisionInTx
+                                handle.connection
+                                docId
+                                currentRev
+                                currentBody
+                                validatedReq.title
+                                validatedReq.format
+                                validatedReq.body
+                                updatedAt
+                            else pure (Right currentRev)
+                    case eNextRev of
+                        Left err -> pure (Left err)
+                        Right nextRev -> do
+                            let updatedDoc :: Document
+                                updatedDoc = Document
+                                    { id        = docId
+                                    , title     = validatedReq.title
+                                    , body      = validatedReq.body
+                                    , format    = validatedReq.format
+                                    , folder    = validatedReq.folder
+                                    , tags      = validatedReq.tags
+                                    , revision  = nextRev
+                                    , createdAt = createdAt
+                                    , updatedAt = updatedAt
+                                    , deletedAt = Nothing
+                                    }
+                            SQLite.execute
+                                handle.connection
+                                "UPDATE documents\
+                                \ SET title = ?, body = ?, format = ?, folder = ?, revision = ?, updated_at = ?\
+                                \ WHERE id = ? AND owner_id = ?"
+                                ( toText updatedDoc.title
+                                , toText updatedDoc.body
+                                , toText updatedDoc.format
+                                , fmap toText updatedDoc.folder
+                                , revisionNumberValue updatedDoc.revision
+                                , formatSqliteUtcTime updatedAt
+                                , toText docId
+                                , toText ownerId
+                                )
+                            SQLite.execute
+                                handle.connection
+                                "DELETE FROM document_tags WHERE document_id = ?"
+                                (Only (toText docId))
+                            insertDocumentTags handle.connection docId updatedDoc.tags
+                            pure (Right updatedDoc)
+
+    readTargetRow :: IO (Either StorageError (DocumentTitle, DocumentBody, DocumentFormat, RevisionNumber, UTCTime))
+    readTargetRow = do
+        rows <- SQLite.query
+            handle.connection
+            "SELECT title, body, format, revision, created_at, deleted_at\
+            \ FROM documents\
+            \ WHERE id = ? AND owner_id = ?"
+            (toText docId, toText ownerId)
+            :: IO [UpdateTargetRow]
+        pure $ case rows of
+            [] -> Left (DocumentNotFound docId)
+            [(_, _, _, _, _, Just _)] -> Left (DocumentInTrash docId)
+            [(rawTitle, rawBody, rawFormat, rawRev, rawCreatedAt, Nothing)] ->
+                decodeUpdateTarget rawTitle rawBody rawFormat rawRev rawCreatedAt
+            _ ->
+                Left (CorruptedData ("Duplicate primary key for document: " <> toText docId))
+
     decodeUpdateTarget ::
            Text
         -> Text
@@ -559,6 +685,7 @@ restoreDocumentRevision handle ownerId docId targetRev req = do
 -- タイトル・フォーマット・本文のみを復元し、整理メタデータ (@folder@ / @tags@) は現行値を維持する。
 -- 履歴は追記型であるため、内容が変化する場合は新リビジョン (@current + 1@) を追記し、
 -- 対象リビジョンと現行内容の 'ContentHash' が一致する場合は重複リビジョンを作らず現行文書を返す。
+-- 対象版再構成・diff 計算・ハッシュ計算を書き込みトランザクション外で実施し、ロック保持時間を最小化する。
 restoreDocumentRevisionAt ::
        StorageHandle
     -> UserId
@@ -568,8 +695,11 @@ restoreDocumentRevisionAt ::
     -> RestoreRevisionRequest
     -> IO (Either StorageError Document)
 restoreDocumentRevisionAt handle ownerId docId targetRev now req =
-    catchSqliteErrors $
-        withImmediateTransaction handle.connection $ do
+    catchSqliteErrors (attemptRestore (3 :: Int))
+  where
+    attemptRestore :: Int -> IO (Either StorageError Document)
+    attemptRestore !retriesLeft = do
+        eRead <- withReadTransaction handle.connection $ do
             eDoc <- fetchDocumentInTx handle.connection ownerId docId
             case eDoc of
                 Left err -> pure (Left err)
@@ -582,60 +712,139 @@ restoreDocumentRevisionAt handle ownerId docId targetRev now req =
                                     | expectedRev /= currentDoc.revision ->
                                         pure (Left (RevisionConflict docId expectedRev currentDoc.revision))
                                 _ -> do
-                                    eDetail <- reconstructRevisionDetailInTx
+                                    eSnap <- reconstructRevisionSnapshotInTx
                                         handle.connection
                                         docId
                                         currentDoc.body
                                         currentDoc.revision
                                         targetRev
-                                    case eDetail of
+                                    pure (fmap (currentDoc, ) eSnap)
+        case eRead of
+            Left err -> pure (Left err)
+            Right (currentDoc, (targetSummary, targetBody, _)) ->
+                case computeRevisionContentHash currentDoc.title currentDoc.format currentDoc.body of
+                    Left err -> pure (Left err)
+                    Right currentHash
+                        | currentHash == targetSummary.contentHash ->
+                            pure (Right currentDoc)
+                        | otherwise -> do
+                            let updatedAt :: UTCTime
+                                updatedAt = truncateToMicros now
+                            ePrep <- prepareNextRevision
+                                currentDoc.revision
+                                currentDoc.body
+                                targetSummary.title
+                                targetSummary.format
+                                targetBody
+                            case ePrep of
+                                Left err -> pure (Left err)
+                                Right prep -> do
+                                    eCommit <- withImmediateTransaction handle.connection $ do
+                                        recheckRows <- SQLite.query
+                                            handle.connection
+                                            "SELECT revision, deleted_at FROM documents WHERE id = ? AND owner_id = ?"
+                                            (toText docId, toText ownerId)
+                                            :: IO [(Int, Maybe Text)]
+                                        case recheckRows of
+                                            [] -> pure (Left (DocumentNotFound docId))
+                                            [(_, Just _)] -> pure (Left (DocumentInTrash docId))
+                                            [(rawLatestRev, Nothing)] ->
+                                                case mapValidationToCorrupted "revision" (mkRevisionNumber rawLatestRev) of
+                                                    Left err -> pure (Left err)
+                                                    Right latestRev
+                                                        | latestRev /= currentDoc.revision ->
+                                                            pure (Left (RevisionConflict docId currentDoc.revision latestRev))
+                                                        | otherwise -> do
+                                                            eAppended <- insertPreparedRevisionInTx
+                                                                handle.connection
+                                                                docId
+                                                                currentDoc.revision
+                                                                targetSummary.title
+                                                                targetSummary.format
+                                                                updatedAt
+                                                                prep
+                                                            case eAppended of
+                                                                Left err -> pure (Left err)
+                                                                Right (_, nextRev) -> do
+                                                                    SQLite.execute
+                                                                        handle.connection
+                                                                        "UPDATE documents\
+                                                                        \ SET title = ?, body = ?, format = ?, revision = ?, updated_at = ?\
+                                                                        \ WHERE id = ? AND owner_id = ?"
+                                                                        ( toText targetSummary.title
+                                                                        , toText targetBody
+                                                                        , toText targetSummary.format
+                                                                        , revisionNumberValue nextRev
+                                                                        , formatSqliteUtcTime updatedAt
+                                                                        , toText docId
+                                                                        , toText ownerId
+                                                                        )
+                                                                    -- 並行メタデータ更新による古い folder/tags 返却を防ぐため確定行を再取得する
+                                                                    fetchDocumentInTx handle.connection ownerId docId
+                                            _ ->
+                                                pure (Left (CorruptedData ("Duplicate primary key for document: " <> toText docId)))
+                                    case eCommit of
+                                        Left RevisionConflict{}
+                                            | Nothing <- req.baseRevision ->
+                                                if retriesLeft > 1
+                                                    then attemptRestore (retriesLeft - 1)
+                                                    else restoreDocumentLocked
+                                        other -> pure other
+
+    -- baseRevision == Nothing で楽観リトライを使い切った場合のフォールバック
+    restoreDocumentLocked :: IO (Either StorageError Document)
+    restoreDocumentLocked =
+        withImmediateTransaction handle.connection $ do
+            eDoc <- fetchDocumentInTx handle.connection ownerId docId
+            case eDoc of
+                Left err -> pure (Left err)
+                Right currentDoc ->
+                    case currentDoc.deletedAt of
+                        Just _ -> pure (Left (DocumentInTrash docId))
+                        Nothing -> do
+                            eSnap <- reconstructRevisionSnapshotInTx
+                                handle.connection
+                                docId
+                                currentDoc.body
+                                currentDoc.revision
+                                targetRev
+                            case eSnap of
+                                Left err -> pure (Left err)
+                                Right (targetSummary, targetBody, _) ->
+                                    case computeRevisionContentHash currentDoc.title currentDoc.format currentDoc.body of
                                         Left err -> pure (Left err)
-                                        Right targetDetail ->
-                                            case computeRevisionContentHash currentDoc.title currentDoc.format currentDoc.body of
-                                                Left err -> pure (Left err)
-                                                Right currentHash
-                                                    | currentHash == targetDetail.contentHash ->
-                                                        pure (Right currentDoc)
-                                                    | otherwise -> do
-                                                        let updatedAt :: UTCTime
-                                                            updatedAt = truncateToMicros now
-                                                        eAppended <- appendRevisionInTx
+                                        Right currentHash
+                                            | currentHash == targetSummary.contentHash ->
+                                                pure (Right currentDoc)
+                                            | otherwise -> do
+                                                let updatedAt :: UTCTime
+                                                    updatedAt = truncateToMicros now
+                                                eAppended <- appendRevisionInTx
+                                                    handle.connection
+                                                    docId
+                                                    currentDoc.revision
+                                                    currentDoc.body
+                                                    targetSummary.title
+                                                    targetSummary.format
+                                                    targetBody
+                                                    updatedAt
+                                                case eAppended of
+                                                    Left err -> pure (Left err)
+                                                    Right (_, nextRev) -> do
+                                                        SQLite.execute
                                                             handle.connection
-                                                            docId
-                                                            currentDoc.revision
-                                                            currentDoc.body
-                                                            targetDetail.title
-                                                            targetDetail.format
-                                                            targetDetail.body
-                                                            updatedAt
-                                                        case eAppended of
-                                                            Left err -> pure (Left err)
-                                                            Right (_, nextRev) -> do
-                                                                SQLite.execute
-                                                                    handle.connection
-                                                                    "UPDATE documents\
-                                                                    \ SET title = ?, body = ?, format = ?, revision = ?, updated_at = ?\
-                                                                    \ WHERE id = ? AND owner_id = ?"
-                                                                    ( toText targetDetail.title
-                                                                    , toText targetDetail.body
-                                                                    , toText targetDetail.format
-                                                                    , revisionNumberValue nextRev
-                                                                    , formatSqliteUtcTime updatedAt
-                                                                    , toText docId
-                                                                    , toText ownerId
-                                                                    )
-                                                                pure $ Right Document
-                                                                    { id        = currentDoc.id
-                                                                    , title     = targetDetail.title
-                                                                    , body      = targetDetail.body
-                                                                    , format    = targetDetail.format
-                                                                    , folder    = currentDoc.folder
-                                                                    , tags      = currentDoc.tags
-                                                                    , revision  = nextRev
-                                                                    , createdAt = currentDoc.createdAt
-                                                                    , updatedAt = updatedAt
-                                                                    , deletedAt = Nothing
-                                                                    }
+                                                            "UPDATE documents\
+                                                            \ SET title = ?, body = ?, format = ?, revision = ?, updated_at = ?\
+                                                            \ WHERE id = ? AND owner_id = ?"
+                                                            ( toText targetSummary.title
+                                                            , toText targetBody
+                                                            , toText targetSummary.format
+                                                            , revisionNumberValue nextRev
+                                                            , formatSqliteUtcTime updatedAt
+                                                            , toText docId
+                                                            , toText ownerId
+                                                            )
+                                                        fetchDocumentInTx handle.connection ownerId docId
 
 -- | 指定ユーザーの稼働中文書で使用されている重複なし・昇順ソート済みのタグ一覧を返す。
 listTags :: StorageHandle -> UserId -> IO (Either StorageError TagListResponse)

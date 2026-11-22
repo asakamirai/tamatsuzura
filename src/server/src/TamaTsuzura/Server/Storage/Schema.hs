@@ -25,7 +25,7 @@ module TamaTsuzura.Server.Storage.Schema
     ) where
 
 import           Control.Exception                (Handler(..), IOException, catches, mask, onException, try)
-import           Control.Monad                    (when)
+import           Control.Monad                    (unless, when)
 import           Data.Bifunctor                   (first)
 import qualified Data.Char                        as Char
 import           Data.Text                        (Text)
@@ -61,9 +61,10 @@ newtype StorageHandle = StorageHandle
     }
 
 -- | 本バイナリが期待・サポートする SQLite スキーマバージョン (@PRAGMA user_version@)。
--- v4 で @documents.revision@ 列および追記型差分履歴テーブル @document_revisions@ を追加した。
+-- v4 で @documents.revision@ 列および追記型差分履歴テーブル @document_revisions@ を追加し、
+-- v5 でリビジョンチェックポイント用の @document_revisions.snapshot_body@ 列および部分インデックスを追加した。
 currentSchemaVersion :: Int
-currentSchemaVersion = 4
+currentSchemaVersion = 5
 
 -- | 新規に開いた SQLite 接続へ CGI / Warp 運用で必須の PRAGMA 設定を適用する。
 -- ロック競合時に後続 PRAGMA 自体が即座に @SQLITE_BUSY@ とならないよう、
@@ -92,12 +93,11 @@ configureConnection cfg conn = catchSqliteErrors $ do
         StorageMemory ->
             pure (Right ())
 
--- | データベーススキーマを冪等に初期化する。
+-- | データベーススキーマを冪等に初期化および段階マイグレーションする。
 -- 読み取り専用リクエストが不要な書き込みロックを取らないよう、まずトランザクション外で
 -- @PRAGMA user_version@ を確認する (ダブルチェックロッキング)。
--- 未初期化 (@0@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り再確認した上で
--- テーブル・インデックスを作成する。対応していないスキーマバージョン (@0@ および 'currentSchemaVersion' 以外)
--- が設定されている場合はデータ不整合・破壊を防ぐため 'UnsupportedSchemaVersion' を返す。
+-- 未初期化 (@0@) または移行対象バージョン (@4@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
+-- 再確認した上で初期スキーマ作成または v4 → v5 マイグレーションを原子的に適用する。
 initializeSchema :: SQLite.Connection -> IO (Either StorageError ())
 initializeSchema conn = catchSqliteErrors $ do
     eVersion <- readSingleIntPragma conn "PRAGMA user_version"
@@ -106,9 +106,7 @@ initializeSchema conn = catchSqliteErrors $ do
         Right version
             | version == currentSchemaVersion ->
                 pure (Right ())
-            | version /= 0 ->
-                pure (Left (UnsupportedSchemaVersion version currentSchemaVersion))
-            | otherwise ->
+            | version == 0 || version == 4 ->
                 withImmediateTransaction conn $ do
                     eRechecked <- readSingleIntPragma conn "PRAGMA user_version"
                     case eRechecked of
@@ -117,10 +115,15 @@ initializeSchema conn = catchSqliteErrors $ do
                             | rechecked == 0 -> do
                                 applyInitialSchema conn
                                 pure (Right ())
+                            | rechecked == 4 -> do
+                                migrateV4ToV5 conn
+                                pure (Right ())
                             | rechecked == currentSchemaVersion ->
                                 pure (Right ())
                             | otherwise ->
                                 pure (Left (UnsupportedSchemaVersion rechecked currentSchemaVersion))
+            | otherwise ->
+                pure (Left (UnsupportedSchemaVersion version currentSchemaVersion))
 
 -- | 接続中の SQLite における主要 PRAGMA 設定値を読み取る。
 inspectPragmas :: SQLite.Connection -> IO (Either StorageError SqlitePragmas)
@@ -272,9 +275,25 @@ applyInitialSchema conn = do
     SQLite.execute_ conn createOwnerFolderIndexSql
     SQLite.execute_ conn createTagIndexSql
     SQLite.execute_ conn createRevisionsParentIndexSql
+    SQLite.execute_ conn createRevisionsCheckpointIndexSql
     SQLite.execute_ conn createSessionsUserIndexSql
     SQLite.execute_ conn createSessionsExpiresIndexSql
     SQLite.execute_ conn (SQLite.Query ("PRAGMA user_version = " <> Txt.pack (show currentSchemaVersion)))
+
+-- | v4 スキーマから v5 スキーマへ既存データを無損失で段階マイグレーションする。
+migrateV4ToV5 :: SQLite.Connection -> IO ()
+migrateV4ToV5 conn = do
+    hasSnapshotCol <- hasSnapshotBodyColumn conn
+    unless hasSnapshotCol $
+        SQLite.execute_ conn "ALTER TABLE document_revisions ADD COLUMN snapshot_body TEXT"
+    SQLite.execute_ conn createRevisionsCheckpointIndexSql
+    SQLite.execute_ conn (SQLite.Query ("PRAGMA user_version = " <> Txt.pack (show currentSchemaVersion)))
+
+hasSnapshotBodyColumn :: SQLite.Connection -> IO Bool
+hasSnapshotBodyColumn conn = do
+    rows <- SQLite.query_ conn "PRAGMA table_info(document_revisions)"
+        :: IO [(Int, Text, Text, Int, Maybe Text, Int)]
+    pure (any (\ (_, name, _, _, _, _) -> name == "snapshot_body") rows)
 
 createDocumentsTableSql :: SQLite.Query
 createDocumentsTableSql =
@@ -317,6 +336,7 @@ createDocumentRevisionsTableSql =
     \ diff TEXT NOT NULL,\
     \ content_hash TEXT NOT NULL CHECK (length(content_hash) = 64 AND content_hash NOT GLOB '*[^0-9a-f]*'),\
     \ created_at TEXT NOT NULL,\
+    \ snapshot_body TEXT,\
     \ CHECK ((revision = 1 AND parent_revision_id IS NULL) OR (revision > 1 AND parent_revision_id IS NOT NULL)),\
     \ UNIQUE (document_id, revision),\
     \ FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,\
@@ -365,6 +385,11 @@ createRevisionsParentIndexSql :: SQLite.Query
 createRevisionsParentIndexSql =
     "CREATE INDEX IF NOT EXISTS idx_document_revisions_parent\
     \ ON document_revisions (parent_revision_id) WHERE parent_revision_id IS NOT NULL"
+
+createRevisionsCheckpointIndexSql :: SQLite.Query
+createRevisionsCheckpointIndexSql =
+    "CREATE INDEX IF NOT EXISTS idx_document_revisions_checkpoint\
+    \ ON document_revisions (document_id, revision) WHERE snapshot_body IS NOT NULL"
 
 createSessionsUserIndexSql :: SQLite.Query
 createSessionsUserIndexSql =

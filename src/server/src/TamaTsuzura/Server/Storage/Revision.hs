@@ -4,11 +4,16 @@
 {-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Server.Storage.Revision
-    ( -- * コンテンツハッシュ計算
+    ( -- * コンテンツハッシュ・チェックポイント定数
       computeRevisionContentHash
-      -- * トランザクション内リビジョン操作 (内部共有)
+    , revisionCheckpointInterval
+      -- * トランザクション外事前計算とトランザクション内リビジョン操作 (内部共有)
+    , PreparedRevision(..)
+    , prepareNextRevision
     , insertInitialRevisionInTx
+    , insertPreparedRevisionInTx
     , appendRevisionInTx
+    , reconstructRevisionSnapshotInTx
     , reconstructRevisionDetailInTx
       -- * リビジョン履歴取得 (所有者分離)
     , listDocumentRevisions
@@ -16,6 +21,7 @@ module TamaTsuzura.Server.Storage.Revision
     , compareDocumentRevisions
     ) where
 
+import           Control.Exception                 (evaluate)
 import           Crypto.Hash                       (Digest, SHA256(..))
 import qualified Crypto.Hash                       as Hash
 import           Data.Bifunctor                    (first)
@@ -40,6 +46,7 @@ import           TamaTsuzura.Common.Auth           (UserId)
 import           TamaTsuzura.Common.Diff
     ( UnifiedDiff(..)
     , applyUnifiedDiffReverse
+    , emptyUnifiedDiff
     , generateUnifiedDiff
     )
 import           TamaTsuzura.Common.Document
@@ -66,7 +73,6 @@ import           TamaTsuzura.Common.Revision
     , mkContentHash
     , mkRevisionId
     , revisionContentCanonicalText
-    , toRevisionSummary
     )
 import           TamaTsuzura.Common.Text           (ToText(..))
 import           TamaTsuzura.Server.Storage.Schema
@@ -81,9 +87,28 @@ import           TamaTsuzura.Server.Storage.Types  (StorageError(..))
 
 type RevisionSummaryRow = (Text, Text, Int, Maybe Text, Text, Text, Text, Text)
 
-type RevisionDetailRow = (Text, Text, Int, Maybe Text, Text, Text, Text, Text, Text)
+type RevisionDetailRow = (Text, Text, Int, Maybe Text, Text, Text, Text, Text, Text, Maybe Text)
 
 type CurrentDocMetaRow = (Text, Int)
+
+-- | 追記型リビジョン履歴において定期スナップショット (@snapshot_body@) を保存する間隔。
+-- 過去版再構成時の差分逆適用回数を最大 @revisionCheckpointInterval - 1@ 回へ抑える。
+revisionCheckpointInterval :: Int
+revisionCheckpointInterval = 20
+
+-- | SQLite 書き込みロック外で事前計算した次リビジョン挿入用データ。
+data PreparedRevision = PreparedRevision
+    { revId        :: !RevisionId
+      -- ^ 新規採番されたリビジョン ID
+    , nextRev      :: !RevisionNumber
+      -- ^ 次リビジョン番号
+    , bodyDiff     :: !UnifiedDiff
+      -- ^ 事前計算済み unified diff
+    , contentHash  :: !ContentHash
+      -- ^ 事前計算済み SHA-256 コンテンツハッシュ
+    , snapshotBody :: !(Maybe Text)
+      -- ^ チェックポイント対象リビジョンの場合は全文スナップショット
+    } deriving (Eq, Show)
 
 -- | タイトル・フォーマット・本文の正規化表現から SHA-256 の 'ContentHash' を算出する。
 -- SHA-256 の Base16 出力は常に 64 文字の小文字 16 進数であるが、部分関数を避けるため
@@ -110,7 +135,8 @@ computeRevisionContentHash title format body =
             (mkContentHash hexText)
 
 -- | 文書新規作成トランザクション内で初期リビジョン (revision = 1) を @document_revisions@ へ挿入する。
--- 初期リビジョンの @parent_revision_id@ は @NULL@、@diff@ は空文書から初期本文への unified diff とする。
+-- 初版本文の重複保存と大規模 diff 計算を避けるため、DB 上の @diff@ 列は空文字列とし、
+-- 詳細取得時に必要に応じてオンデマンド生成する。
 insertInitialRevisionInTx ::
        SQLite.Connection
     -> DocumentId
@@ -127,27 +153,92 @@ insertInitialRevisionInTx conn docId title format body createdAt =
             case eRevId of
                 Left err -> pure (Left err)
                 Right revId -> do
-                    let initialDiff :: UnifiedDiff
-                        initialDiff = generateUnifiedDiff "" (toText body)
                     SQLite.execute
                         conn
                         "INSERT INTO document_revisions\
-                        \ (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at)\
-                        \ VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)"
+                        \ (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at, snapshot_body)\
+                        \ VALUES (?, ?, ?, NULL, ?, ?, '', ?, ?, NULL)"
                         ( toText revId
                         , toText docId
                         , revisionNumberValue initialRevisionNumber
                         , toText title
                         , toText format
-                        , toText initialDiff
                         , toText contentHash
                         , formatSqliteUtcTime createdAt
                         )
                     pure (Right revId)
 
+-- | 書き込みトランザクション外で次リビジョンの unified diff・SHA-256 ハッシュ・チェックポイント有無を
+-- 正格評価して事前計算する。これにより SQLite 書き込みロックの保持時間を最小化する。
+prepareNextRevision ::
+       RevisionNumber
+    -> DocumentBody
+    -> DocumentTitle
+    -> DocumentFormat
+    -> DocumentBody
+    -> IO (Either StorageError PreparedRevision)
+prepareNextRevision currentRev oldBody newTitle newFormat newBody =
+    case computeRevisionContentHash newTitle newFormat newBody of
+        Left err -> pure (Left err)
+        Right contentHash -> do
+            eRevId <- generateRevisionId
+            case eRevId of
+                Left err -> pure (Left err)
+                Right revId -> do
+                    let nextRev :: RevisionNumber
+                        nextRev = nextRevisionNumber currentRev
+
+                        rawNewBody :: Text
+                        rawNewBody = toText newBody
+
+                        snapBody :: Maybe Text
+                        snapBody
+                            | revisionNumberValue nextRev `mod` revisionCheckpointInterval == 0 = Just rawNewBody
+                            | otherwise                                                         = Nothing
+                    bodyDiff <- evaluate (generateUnifiedDiff (toText oldBody) rawNewBody)
+                    _ <- evaluate (Txt.length (toText bodyDiff))
+                    pure $ Right PreparedRevision
+                        { revId        = revId
+                        , nextRev      = nextRev
+                        , bodyDiff     = bodyDiff
+                        , contentHash  = contentHash
+                        , snapshotBody = snapBody
+                        }
+
+-- | 事前計算済み 'PreparedRevision' を書き込みトランザクション内で @document_revisions@ へ挿入する。
+insertPreparedRevisionInTx ::
+       SQLite.Connection
+    -> DocumentId
+    -> RevisionNumber
+    -> DocumentTitle
+    -> DocumentFormat
+    -> UTCTime
+    -> PreparedRevision
+    -> IO (Either StorageError (RevisionId, RevisionNumber))
+insertPreparedRevisionInTx conn docId parentRev newTitle newFormat createdAt prep = do
+    eParentId <- fetchRevisionIdInTx conn docId parentRev
+    case eParentId of
+        Left err -> pure (Left err)
+        Right parentRevId -> do
+            SQLite.execute
+                conn
+                "INSERT INTO document_revisions\
+                \ (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at, snapshot_body)\
+                \ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ( toText prep.revId
+                , toText docId
+                , revisionNumberValue prep.nextRev
+                , toText parentRevId
+                , toText newTitle
+                , toText newFormat
+                , toText prep.bodyDiff
+                , toText prep.contentHash
+                , formatSqliteUtcTime createdAt
+                , prep.snapshotBody
+                )
+            pure (Right (prep.revId, prep.nextRev))
+
 -- | 文書更新・復元トランザクション内で次リビジョン (@currentRev + 1@) を追記する。
--- 親リビジョン (@currentRev@) の ID を @document_revisions@ から参照し、
--- 旧本文から新本文への unified diff と新内容の 'ContentHash' を保存する。
 appendRevisionInTx ::
        SQLite.Connection
     -> DocumentId
@@ -158,39 +249,11 @@ appendRevisionInTx ::
     -> DocumentBody
     -> UTCTime
     -> IO (Either StorageError (RevisionId, RevisionNumber))
-appendRevisionInTx conn docId currentRev oldBody newTitle newFormat newBody createdAt =
-    case computeRevisionContentHash newTitle newFormat newBody of
-        Left err -> pure (Left err)
-        Right contentHash -> do
-            eParentId <- fetchRevisionIdInTx conn docId currentRev
-            case eParentId of
-                Left err -> pure (Left err)
-                Right parentRevId -> do
-                    eRevId <- generateRevisionId
-                    case eRevId of
-                        Left err -> pure (Left err)
-                        Right revId -> do
-                            let nextRev :: RevisionNumber
-                                nextRev = nextRevisionNumber currentRev
-
-                                bodyDiff :: UnifiedDiff
-                                bodyDiff = generateUnifiedDiff (toText oldBody) (toText newBody)
-                            SQLite.execute
-                                conn
-                                "INSERT INTO document_revisions\
-                                \ (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at)\
-                                \ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                                ( toText revId
-                                , toText docId
-                                , revisionNumberValue nextRev
-                                , toText parentRevId
-                                , toText newTitle
-                                , toText newFormat
-                                , toText bodyDiff
-                                , toText contentHash
-                                , formatSqliteUtcTime createdAt
-                                )
-                            pure (Right (revId, nextRev))
+appendRevisionInTx conn docId currentRev oldBody newTitle newFormat newBody createdAt = do
+    ePrep <- prepareNextRevision currentRev oldBody newTitle newFormat newBody
+    case ePrep of
+        Left err   -> pure (Left err)
+        Right prep -> insertPreparedRevisionInTx conn docId currentRev newTitle newFormat createdAt prep
 
 -- | 指定ユーザーが所有する文書のリビジョン履歴サマリ一覧を降順 (新しい順) で取得する。
 -- 他ユーザーの文書または存在しない文書は 'DocumentNotFound' を返す。
@@ -254,7 +317,8 @@ getDocumentRevision handle ownerId docId targetRev =
 
 -- | 所有者本人の文書について、任意の 2 リビジョン (@fromRev@ から @toRev@) を
 -- 同一読み取りトランザクション内で再構成し、差分比較レスポンスを生成する。
--- 他ユーザーの文書や存在しないリビジョン番号を指定した場合は 'DocumentNotFound' / 'RevisionNotFound' を返す。
+-- 高いリビジョン番号を先に再構成してそこから低いリビジョンへ続けて巻き戻すことで、
+-- 同一区間の二重巻き戻しを解消する。
 compareDocumentRevisions ::
        StorageHandle
     -> UserId
@@ -265,55 +329,76 @@ compareDocumentRevisions ::
 compareDocumentRevisions handle ownerId docId fromRev toRev =
     catchSqliteErrors $
         withReadTransaction handle.connection $ do
-            docRows <- SQLite.query
-                handle.connection
-                "SELECT body, revision FROM documents WHERE id = ? AND owner_id = ?"
-                (toText docId, toText ownerId)
-                :: IO [CurrentDocMetaRow]
-            case docRows of
-                [] ->
-                    pure (Left (DocumentNotFound docId))
-                [(rawBody, rawCurrentRev)] ->
-                    case mapValidationToCorrupted "revision" (mkRevisionNumber rawCurrentRev) of
-                        Left err -> pure (Left err)
-                        Right currentRev -> do
-                            let currentBody :: DocumentBody
-                                currentBody = DocumentBody rawBody
-                            eFrom <- reconstructRevisionDetailInTx handle.connection docId currentBody currentRev fromRev
-                            case eFrom of
+            eMeta <- fetchCurrentDocMetaInTx handle.connection ownerId docId
+            case eMeta of
+                Left err -> pure (Left err)
+                Right (currentBody, currentRev) ->
+                    if fromRev == toRev
+                        then do
+                            eSingle <- reconstructRevisionSnapshotInTx handle.connection docId currentBody currentRev fromRev
+                            pure $ fmap
+                                ( \ (summary, _, _) -> RevisionCompareResponse
+                                    { documentId    = docId
+                                    , fromRevision  = summary
+                                    , toRevision    = summary
+                                    , titleChanged  = False
+                                    , formatChanged = False
+                                    , bodyDiff      = emptyUnifiedDiff
+                                    }
+                                )
+                                eSingle
+                        else do
+                            let higherRev :: RevisionNumber
+                                higherRev = max fromRev toRev
+
+                                lowerRev :: RevisionNumber
+                                lowerRev = min fromRev toRev
+                            eHigher <- reconstructRevisionSnapshotInTx handle.connection docId currentBody currentRev higherRev
+                            case eHigher of
                                 Left err -> pure (Left err)
-                                Right fromDetail -> do
-                                    eTo <-
-                                        if fromRev == toRev
-                                            then pure (Right fromDetail)
-                                            else reconstructRevisionDetailInTx handle.connection docId currentBody currentRev toRev
-                                    pure $ fmap (buildCompareResponse fromDetail) eTo
-                _ ->
-                    pure (Left (CorruptedData ("Duplicate document id: " <> toText docId)))
+                                Right (higherSummary, higherBody, _) -> do
+                                    eLower <- reconstructRevisionSnapshotInTx
+                                        handle.connection
+                                        docId
+                                        higherBody
+                                        higherSummary.revision
+                                        lowerRev
+                                    pure $ fmap
+                                        ( \ (lowerSummary, lowerBody, _) ->
+                                            if fromRev <= toRev
+                                                then buildCompareResponse lowerSummary lowerBody higherSummary higherBody
+                                                else buildCompareResponse higherSummary higherBody lowerSummary lowerBody
+                                        )
+                                        eLower
   where
-    buildCompareResponse :: RevisionDetail -> RevisionDetail -> RevisionCompareResponse
-    buildCompareResponse fromDetail toDetail = RevisionCompareResponse
+    buildCompareResponse ::
+           RevisionSummary
+        -> DocumentBody
+        -> RevisionSummary
+        -> DocumentBody
+        -> RevisionCompareResponse
+    buildCompareResponse fromSummary fromBody toSummary toBody = RevisionCompareResponse
         { documentId    = docId
-        , fromRevision  = toRevisionSummary fromDetail
-        , toRevision    = toRevisionSummary toDetail
-        , titleChanged  = fromDetail.title /= toDetail.title
-        , formatChanged = fromDetail.format /= toDetail.format
-        , bodyDiff      = generateUnifiedDiff (toText fromDetail.body) (toText toDetail.body)
+        , fromRevision  = fromSummary
+        , toRevision    = toSummary
+        , titleChanged  = fromSummary.title /= toSummary.title
+        , formatChanged = fromSummary.format /= toSummary.format
+        , bodyDiff      = generateUnifiedDiff (toText fromBody) (toText toBody)
         }
 
--- | トランザクション内で指定リビジョン番号の 'RevisionDetail' を再構成・整合性検証する。
--- 復元操作 ('restoreDocumentRevisionAt') と詳細取得 ('getDocumentRevision') の双方から共有される。
-reconstructRevisionDetailInTx ::
+-- | トランザクション内で指定リビジョン番号のサマリ・再構成済み本文・保存済み diff を取得・整合性検証する。
+-- 初版 @r1@ の空 diff のオンデマンド展開を行わないため、比較 API や復元操作で不要な diff 計算を避けられる。
+reconstructRevisionSnapshotInTx ::
        SQLite.Connection
     -> DocumentId
     -> DocumentBody
     -> RevisionNumber
     -> RevisionNumber
-    -> IO (Either StorageError RevisionDetail)
-reconstructRevisionDetailInTx conn docId currentBody currentRev targetRev = do
+    -> IO (Either StorageError (RevisionSummary, DocumentBody, UnifiedDiff))
+reconstructRevisionSnapshotInTx conn docId currentBody currentRev targetRev = do
     rows <- SQLite.query
         conn
-        "SELECT id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at\
+        "SELECT id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at, snapshot_body\
         \ FROM document_revisions\
         \ WHERE document_id = ? AND revision = ?"
         (toText docId, revisionNumberValue targetRev)
@@ -324,7 +409,7 @@ reconstructRevisionDetailInTx conn docId currentBody currentRev targetRev = do
         [row] ->
             case decodeRevisionRowBase row of
                 Left err -> pure (Left err)
-                Right (summary, storedDiff) ->
+                Right (summary, storedDiff, mTargetSnapshot) ->
                     if targetRev > currentRev
                         then pure $ Left $ CorruptedData
                             ( "Stored revision "
@@ -338,7 +423,9 @@ reconstructRevisionDetailInTx conn docId currentBody currentRev targetRev = do
                             eReconstructedBody <-
                                 if targetRev == currentRev
                                     then pure (Right currentBody)
-                                    else rewindBodyToRevisionInTx conn docId currentBody currentRev targetRev
+                                    else case mTargetSnapshot of
+                                        Just snapBody -> pure (Right (DocumentBody snapBody))
+                                        Nothing       -> rewindWithCheckpointInTx conn docId currentBody currentRev targetRev
                             pure $ do
                                 body <- eReconstructedBody
                                 computedHash <- computeRevisionContentHash summary.title summary.format body
@@ -349,20 +436,74 @@ reconstructRevisionDetailInTx conn docId currentBody currentRev targetRev = do
                                             <> "@r"
                                             <> toText targetRev
                                         )
-                                    else Right RevisionDetail
-                                        { id               = summary.id
-                                        , documentId       = summary.documentId
-                                        , revision         = summary.revision
-                                        , parentRevisionId = summary.parentRevisionId
-                                        , title            = summary.title
-                                        , body             = body
-                                        , format           = summary.format
-                                        , diff             = storedDiff
-                                        , contentHash      = summary.contentHash
-                                        , createdAt        = summary.createdAt
-                                        }
+                                    else Right (summary, body, storedDiff)
         _ ->
             pure (Left (CorruptedData ("Duplicate revision " <> toText targetRev <> " for document: " <> toText docId)))
+
+-- | トランザクション内で指定リビジョン番号の 'RevisionDetail' を再構成・整合性検証する。
+-- 初版 @r1@ で DB 上の @diff@ 列が空文字列の場合は本文から unified diff をオンデマンド生成する。
+reconstructRevisionDetailInTx ::
+       SQLite.Connection
+    -> DocumentId
+    -> DocumentBody
+    -> RevisionNumber
+    -> RevisionNumber
+    -> IO (Either StorageError RevisionDetail)
+reconstructRevisionDetailInTx conn docId currentBody currentRev targetRev = do
+    eSnap <- reconstructRevisionSnapshotInTx conn docId currentBody currentRev targetRev
+    pure $ fmap toDetail eSnap
+  where
+    toDetail :: (RevisionSummary, DocumentBody, UnifiedDiff) -> RevisionDetail
+    toDetail (summary, body, storedDiff) =
+        let effectiveDiff :: UnifiedDiff
+            effectiveDiff
+                | summary.revision == initialRevisionNumber
+                    && Txt.null (toText storedDiff)
+                    && not (Txt.null (toText body)) =
+                    generateUnifiedDiff "" (toText body)
+                | otherwise =
+                    storedDiff
+        in  RevisionDetail
+                { id               = summary.id
+                , documentId       = summary.documentId
+                , revision         = summary.revision
+                , parentRevisionId = summary.parentRevisionId
+                , title            = summary.title
+                , body             = body
+                , format           = summary.format
+                , diff             = effectiveDiff
+                , contentHash      = summary.contentHash
+                , createdAt        = summary.createdAt
+                }
+
+-- | 対象リビジョン以上の最近傍チェックポイント (@snapshot_body IS NOT NULL@) が存在すれば
+-- そこから巻き戻し、なければ現行版から巻き戻すことで再構成コストを O(checkpointInterval) に抑える。
+rewindWithCheckpointInTx ::
+       SQLite.Connection
+    -> DocumentId
+    -> DocumentBody
+    -> RevisionNumber
+    -> RevisionNumber
+    -> IO (Either StorageError DocumentBody)
+rewindWithCheckpointInTx conn docId currentBody currentRev targetRev = do
+    cpRows <- SQLite.query
+        conn
+        "SELECT revision, snapshot_body\
+        \ FROM document_revisions\
+        \ WHERE document_id = ? AND revision >= ? AND revision < ? AND snapshot_body IS NOT NULL\
+        \ ORDER BY revision ASC\
+        \ LIMIT 1"
+        (toText docId, revisionNumberValue targetRev, revisionNumberValue currentRev)
+        :: IO [(Int, Text)]
+    case cpRows of
+        [(rawCpRev, cpBody)] ->
+            case mapValidationToCorrupted "checkpoint revision" (mkRevisionNumber rawCpRev) of
+                Left err -> pure (Left err)
+                Right cpRev
+                    | cpRev == targetRev -> pure (Right (DocumentBody cpBody))
+                    | otherwise          -> rewindBodyToRevisionInTx conn docId (DocumentBody cpBody) cpRev targetRev
+        _ ->
+            rewindBodyToRevisionInTx conn docId currentBody currentRev targetRev
 
 generateRevisionId :: IO (Either StorageError RevisionId)
 generateRevisionId =
@@ -499,7 +640,7 @@ decodeRevisionSummaryRow (rawId, rawDocId, rawRev, mRawParentId, rawTitle, rawFo
         , createdAt        = createdAt
         }
 
-decodeRevisionRowBase :: RevisionDetailRow -> Either StorageError (RevisionSummary, UnifiedDiff)
-decodeRevisionRowBase (rawId, rawDocId, rawRev, mRawParentId, rawTitle, rawFormat, rawDiff, rawHash, rawCreatedAt) = do
+decodeRevisionRowBase :: RevisionDetailRow -> Either StorageError (RevisionSummary, UnifiedDiff, Maybe Text)
+decodeRevisionRowBase (rawId, rawDocId, rawRev, mRawParentId, rawTitle, rawFormat, rawDiff, rawHash, rawCreatedAt, mSnapshotBody) = do
     summary <- decodeRevisionSummaryRow (rawId, rawDocId, rawRev, mRawParentId, rawTitle, rawFormat, rawHash, rawCreatedAt)
-    Right (summary, UnifiedDiff rawDiff)
+    Right (summary, UnifiedDiff rawDiff, mSnapshotBody)

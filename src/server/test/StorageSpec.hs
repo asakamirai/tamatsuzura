@@ -60,6 +60,8 @@ import           TamaTsuzura.Common.Document
     , mkFolderPath
     , mkTag
     , mkTagSetFromTexts
+    , revisionNumberValue
+    , tagSetToList
     , toDocumentSummary
     )
 import           TamaTsuzura.Common.Text           (ToText(..))
@@ -241,6 +243,102 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
                 SQLite.execute_ conn "PRAGMA user_version = 99"
             eRes <- withStorage (defaultStorageConfig dbPath) inspectStoragePragmas
             eRes `shouldBe` Left (UnsupportedSchemaVersion 99 currentSchemaVersion)
+
+    it "migrates an existing v4 database to v5 automatically while preserving documents and revisions" $
+        withTempDbPath "migrate-v4-to-v5.sqlite3" $ \ dbPath -> do
+            dbStr <- OS.decodeFS dbPath
+            -- Construct a minimal v4 schema (without snapshot_body column) with one user, doc, and r1
+            SQLite.withConnection dbStr $ \ conn -> do
+                SQLite.execute_ conn "PRAGMA foreign_keys = ON"
+                SQLite.execute_ conn
+                    "CREATE TABLE users (\
+                    \ id TEXT PRIMARY KEY NOT NULL,\
+                    \ username TEXT NOT NULL UNIQUE CHECK (username = lower(username) AND username = trim(username)),\
+                    \ display_name TEXT,\
+                    \ password_hash TEXT NOT NULL,\
+                    \ created_at TEXT NOT NULL,\
+                    \ updated_at TEXT NOT NULL)"
+                SQLite.execute_ conn
+                    "CREATE TABLE sessions (\
+                    \ token_hash TEXT PRIMARY KEY NOT NULL,\
+                    \ user_id TEXT NOT NULL,\
+                    \ csrf_token TEXT NOT NULL,\
+                    \ created_at TEXT NOT NULL,\
+                    \ expires_at TEXT NOT NULL,\
+                    \ last_accessed_at TEXT NOT NULL,\
+                    \ FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE)"
+                SQLite.execute_ conn
+                    "CREATE TABLE documents (\
+                    \ id TEXT PRIMARY KEY NOT NULL,\
+                    \ owner_id TEXT NOT NULL,\
+                    \ title TEXT NOT NULL,\
+                    \ body TEXT NOT NULL,\
+                    \ format TEXT NOT NULL CHECK (format IN ('markdown', 'plain_text')),\
+                    \ folder TEXT,\
+                    \ revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),\
+                    \ created_at TEXT NOT NULL,\
+                    \ updated_at TEXT NOT NULL,\
+                    \ deleted_at TEXT,\
+                    \ FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE)"
+                SQLite.execute_ conn
+                    "CREATE TABLE document_tags (\
+                    \ document_id TEXT NOT NULL,\
+                    \ tag TEXT NOT NULL,\
+                    \ PRIMARY KEY (document_id, tag),\
+                    \ FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE)"
+                SQLite.execute_ conn
+                    "CREATE TABLE document_revisions (\
+                    \ id TEXT PRIMARY KEY NOT NULL,\
+                    \ document_id TEXT NOT NULL,\
+                    \ revision INTEGER NOT NULL CHECK (revision >= 1),\
+                    \ parent_revision_id TEXT,\
+                    \ title TEXT NOT NULL,\
+                    \ format TEXT NOT NULL CHECK (format IN ('markdown', 'plain_text')),\
+                    \ diff TEXT NOT NULL,\
+                    \ content_hash TEXT NOT NULL CHECK (length(content_hash) = 64 AND content_hash NOT GLOB '*[^0-9a-f]*'),\
+                    \ created_at TEXT NOT NULL,\
+                    \ CHECK ((revision = 1 AND parent_revision_id IS NULL) OR (revision > 1 AND parent_revision_id IS NOT NULL)),\
+                    \ UNIQUE (document_id, revision),\
+                    \ FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,\
+                    \ FOREIGN KEY (parent_revision_id) REFERENCES document_revisions(id) DEFERRABLE INITIALLY DEFERRED)"
+                -- Seed pre-existing v4 user, document, tag, and r1 row BEFORE migration
+                SQLite.execute_ conn
+                    "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)\
+                    \ VALUES ('user-v4', 'v4_user', 'V4', 'dummyhash', '2026-11-20T00:00:00.000000Z', '2026-11-20T00:00:00.000000Z')"
+                SQLite.execute_ conn
+                    "INSERT INTO documents (id, owner_id, title, body, format, folder, revision, created_at, updated_at, deleted_at)\
+                    \ VALUES ('doc-v4', 'user-v4', 'V4文書', 'v4-body\n', 'markdown', 'legacy', 1, '2026-11-20T00:00:00.000000Z', '2026-11-20T00:00:00.000000Z', NULL)"
+                SQLite.execute_ conn
+                    "INSERT INTO document_tags (document_id, tag) VALUES ('doc-v4', 'v4tag')"
+                SQLite.execute_ conn
+                    "INSERT INTO document_revisions (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at)\
+                    \ VALUES ('rev-v4-1', 'doc-v4', 1, NULL, 'V4文書', 'markdown', '@@ -0,0 +1 @@\n+v4-body\n', '0000000000000000000000000000000000000000000000000000000000000000', '2026-11-20T00:00:00.000000Z')"
+                SQLite.execute_ conn "PRAGMA user_version = 4"
+            pragmas <- mustRight =<< withStorage (defaultStorageConfig dbPath) inspectStoragePragmas
+            pragmas.userVersion `shouldBe` currentSchemaVersion
+            -- Verify pre-existing v4 document and tags survived migration intact
+            v4Owner <- mustRight (mkUserId "user-v4")
+            v4DocId <- mustRight (mkDocumentId "doc-v4")
+            fetchedV4 <- mustRight =<< withStorage (defaultStorageConfig dbPath) (\ h -> getDocument h v4Owner v4DocId)
+            toText fetchedV4.title `shouldBe` "V4文書"
+            fetchedV4.body `shouldBe` DocumentBody "v4-body\n"
+            map toText (tagSetToList fetchedV4.tags) `shouldBe` ["v4tag"]
+            -- Verify v4 document can be updated cleanly to r2 under v5 schema
+            updatedV4 <- mustRight =<< withStorage (defaultStorageConfig dbPath) (\ h -> updateDocument h v4Owner v4DocId UpdateDocumentRequest
+                { title        = fetchedV4.title
+                , body         = DocumentBody "v5-body\n"
+                , format       = FormatMarkdown
+                , folder       = fetchedV4.folder
+                , tags         = fetchedV4.tags
+                , baseRevision = Just fetchedV4.revision
+                })
+            revisionNumberValue updatedV4.revision `shouldBe` 2
+            -- Verify unsupported v3 DB is still rejected
+            withTempDbPath "unsupported-v3.sqlite3" $ \ v3Path -> do
+                v3Str <- OS.decodeFS v3Path
+                SQLite.withConnection v3Str (`SQLite.execute_` "PRAGMA user_version = 3")
+                eV3 <- withStorage (defaultStorageConfig v3Path) inspectStoragePragmas
+                eV3 `shouldBe` Left (UnsupportedSchemaVersion 3 currentSchemaVersion)
 
     it "allows non-blocking WAL reads during active write locks while writers wait up to busy_timeout" $
         withTempDbPath "lock.sqlite3" $ \ dbPath -> do
