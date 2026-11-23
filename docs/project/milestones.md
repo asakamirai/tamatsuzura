@@ -209,3 +209,34 @@
   - 認証・HTTP セキュリティ強化：ログイン・新規登録・パスワード変更のレート制限改善（IP＋ユーザー名複合制限によるアカウントロックアウト DoS・パスワードスプレー・Argon2id 枯渇防御）、HSTS `includeSubDomains` の環境変数設定化（共有ドメイン副作用防止・既定オフ）と `.htaccess` 整合、CSP `form-action 'self'` 追加、`.htaccess` の DB 遮断ルール `[NC]` 付与
   - CGI/Warp 堅牢性・SQLite 最適化：CGI 未捕捉例外の WAI ミドルウェア層捕捉（ヘッダ送出後の二重出力防止）、Warp の `setOnExceptionResponse` による JSON 500 保証および `Server` ヘッダ抑止、1 リクエスト内の SQLite 接続多重 open/close 解消、`PRAGMA journal_mode` 切替結果の検証（WAL 非対応環境での `synchronous = NORMAL` 誤適用防止）、2 版比較のトランザクション外 diff 計算、API 利用時のスライディングセッション延長見直し
 - **完了条件**: 配布バンドル展開のみで CGI 本体と `tamatsuzura-admin` の双方が本番配置され、`backup` の `0600` 権限・複合レート制限・HSTS 設定化・アトミック配置・CGI/Warp 例外保護・OpenAPI 同期が一貫して検証できること。
+
+---
+
+## M18: データ保護・オフライン同期・3-way マージの最終堅牢化
+- **目的**: オフライン操作・未保存確認・認証失効・3-way マージ・Service Worker 更新・マルチタブ連携に残るデータ消失・ロックアウト・行連結破壊・スタック経路を完全に解消する。
+- **作業項目**:
+  - データ消失・ロックアウト防止：未保存確認モーダルで「インポート」続行時にファイルピッカー表示前でドラフトと Undo 履歴が消失するバグの修正および非同期 `input.click()` 制限への配慮、オフライン認証 (`AuthOfflineCached`) でのログアウト抑止／未同期キュー・競合残存時の警告、明示保存 (`DocumentSaved`) の 404 応答の `ConflictServerNotFound` 退避、LRU 追い出し後の保存通信失敗での `sentDraft` 消失修正、背景 API 401 時の `consumePendingEditorBody` 回収による直近 180ms 入力保護、タブ閉鎖・`pagehide` 時の 180ms＋400ms 二段デバウンス間の取りこぼし解消
+  - オフライン操作・マルチタブ・PWA 更新整合性：`AuthAuthenticated` のままオフライン遷移 (`NetworkOffline`) した際のオンライン専用操作制御統一とオフラインインポート (`local-*` フォールバック) 対応、オフライン起動時のタグ・フォルダ一覧キャッシュ再集計と 8 件超キャッシュ文書の本文検索対応、複数孤立ドラフトの救出導線と未同期 `local-*` のオンライン一覧維持、マルチタブ同期の `TabSyncLockReleased` 取りこぼし・削除/復元通知漏れ・`TabPendingReloaded` 同期範囲不足・競合書込失敗時ロールバック・Lie-Fi 再試行導線の修正、Service Worker「今すぐ更新」後の `beforeunload` キャンセルによる旧キャッシュ消失・再更新不能の解消およびサブディレクトリ終端 `/` なしオフライン遷移・定期更新確認対応
+  - 3-way マージ・競合解決の修正：`ChooseCustom` 解決時の末尾改行保証による次行結合破壊の修正、インポート時 CRLF 正規化等による全行競合防止、連続 409 時の最新サーバ版再取得＋編集状態維持による再マージ導線、`DismissSyncConflict` 時の `storedDrafts` 同期削除、競合バナー「新規文書として救出」時の不要な未保存確認抑止、ゴミ箱化済み文書への競合適用・マージ防止、メタデータ競合 UI での BASE 表示と一括「自分の変更を採用」時の未変更メタデータ保護
+- **完了条件**: 未保存インポートキャンセル・オフラインログアウト・404 保存・LRU 追い出し後タイムアウト・連続 409 マージ・`ChooseCustom` 手動編集・SW 更新キャンセル・マルチタブ同時復帰のいずれでもデータ消失・ロックアウト・行破壊・スタックが発生しないこと。
+
+---
+
+## M19: モバイル執筆 UX・大容量文書性能・Markdown/拡張・I18n の仕上げ
+- **目的**: 要件 3-2（モバイルファーストおよび Safari/iOS 既知制約の文書化）、要件 3-3（数 MB 文書の実用速度・UI 文言分離）、要件 2-1/2-4（日常執筆・Markdown・Haskell 拡張）の残存ギャップを埋め、ストレスのない執筆体験を完成させる。
+- **作業項目**:
+  - モバイルファースト・Safari/iOS 制約対応：モバイル幅（`<900px`）ソフトキーボード展開時の `.tt-editor-shell` 圧迫・領域崩壊修正（編集領域の最小高さ確保・ツールバー/パネルのスクロール・折りたたみ調整・iOS `visualViewport.offsetTop` 考慮）、および要件 3-2 必須の **Safari / iOS 既知制約ドキュメント** 整備
+  - 大容量文書・一括処理の性能最適化：タイトル・フォルダ・タグ入力時の毎打鍵 5 MiB JSON シリアライズ解消（メタデータ変更のデバウンス・差分退避）、Markdown インラインパーサ (`parseDelimited`/`parseInlineCode`/`splitBalanced`) の最悪 $O(N^2)$ 解消、分割プレビュー・3-way マージ（`MergeClean` 折りたたみ・次競合ジャンプ）・リビジョン詳細/差分の VDOM 再描画負荷軽減、一括エクスポートの 32-bit Wasm メモリ負荷軽減と `pendingSaves` 未同期変更の反映
+  - Markdown・検索ショートカット・UX・アクセシビリティ修正：見出し DOM `id` へのプレフィックス付与と TOC リンク整合によるアプリ内部 ID 衝突防止、外部 HTTPS 画像に対する CSP 方針の整理（遮断時案内または許可方針の明確化）と相対リンクの同一タブ SPA 離脱防止、日本語文中での `_強調_`・裸 URL 境界・複数行 HTML コメント・コード内包リスト継続の修正、`F3`/`Shift+F3`/`Cmd+G`/`Cmd+Shift+G` 検索移動・選択語での `Ctrl+F` 初期入力・macOS `Ctrl+K` 衝突回避・`ModePreview` での検索パネル整理・検索件数上限超過表示と入力時負荷軽減、ゴミ箱一括操作の進捗/キャンセル/フィルタ整合・未保存ドラフト付き文書の削除確認・ページネーションずれ修正・モーダルフォーカストラップとコマンドパレットキーボード操作
+  - Haskell 拡張機構・I18n 仕上げ：`extensionParams` のユーザー別 IndexedDB 永続化と文書未選択時の拡張設定アクセス改善、`MarkdownFormatter`（`#define`/`#タグ` 誤変換・インデント済みリスト内コードフェンス・TOC 挿入位置とスラッグ一致）および `TrimTrailingSpaces`（コードブロック内空行・選択末尾空行）の修正、`src/client/web/index.js` および `src/extensions/` 内ハードコード文言の I18n 分離（`src/extensions/` から `src/client/` へ依存しないパッケージ境界規約を維持）
+- **完了条件**: モバイル実画面幅のソフトキーボード展開下で快適に執筆でき、Safari/iOS 制約が文書化され、数 MB 文書や日本語 Markdown・検索/置換・拡張パラメータ永続化・I18n 分離が破綻なく動作すること。
+
+---
+
+## M20: セルフホスト本番運用・管理 CLI・サーバ堅牢性の仕上げ
+- **目的**: 共有ホスティング CGI および Warp 本番運用におけるヘルスチェック不整合・管理 CLI の DB/WAL 事故リスク・権限プリセット過大露出・楽観ロック誤 409・レート制限の隙を解消する。
+- **作業項目**:
+  - デプロイ・管理 CLI 運用安全性：`GET /api/health` での軽量 SQLite 疎通・スキーマ互換検証（および `setup.sh`・`deploy_assets/README.md` との整合）、`deploy_assets/setup.sh` による `tamatsuzura-admin` 用環境変数ラッパ生成（`--db-path` / `TAMATSUZURA_SQLITE_JOURNAL_MODE` 忘れによる別 DB 作成や WAL 汚染の防止）、`PERMISSION_PRESET="other"` の過大権限（`777`/`666`）見直し（グループ共有/ACL ガイド整備と `.tamatsuzura-assets.manifest` 誤適用修正）、Warp 既定バインドホスト見直し（`127.0.0.1` 既定化または明示化）と `.htaccess` 末尾スラッシュ補正のスキーム配慮
+  - サーバ楽観ロック・認証レート制限・運用 CLI 拡充：`updateDocumentAt` の楽観ロック再検査修正（`base_revision` のみ指定時のメタデータ並行更新による誤 409 解消、`base_updated_at` 不一致時のエラーフィールド正確化）、ログインレート制限の Argon2id 計算前チェックによる CGI 同時バースト DoS 防御とダミーハッシュ正格評価の確実化、`tamatsuzura-admin` への IP レート制限解除コマンド (`unlock-ip` 等) 追加と `--password-stdin` 対話利用時の改善
+  - プロキシヘッダ・セッション・OpenAPI 整合：リバースプロキシヘッダ (`X-Forwarded-Proto/Host/Port` と `X-Forwarded-For`) の優先側整合、極短セッション TTL (`60..240` 秒) でのスライディング延長閾値修正、OpenAPI 仕様 (`docs/api/openapi.yaml`) と実装バリデーション・エラー応答間の軽微な差分同期
+- **完了条件**: `/api/health` が DB 障害を正しく検知し、ラッパ経由の `tamatsuzura-admin` 実行で DB/WAL 事故が起きず、楽観ロック誤 409・ログイン同時バースト・過大権限・OpenAPI 差分が解消されていること。
