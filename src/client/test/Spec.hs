@@ -3972,7 +3972,7 @@ spec = do
                     { offlineStore = noopOfflineStore
                         { putPendingSave    = \ ps  -> modifyIORef' putPendingRef (\ xs -> xs <> [ps]) >> pure (Right ())
                         , deletePendingSave = \ did -> modifyIORef' delPendingRef (\ xs -> xs <> [did])
-                        , putCachedDocument = \ cd  -> modifyIORef' putCachedRef (\ xs -> xs <> [cd])
+                        , putCachedDocument = \ cd  -> modifyIORef' putCachedRef (\ xs -> xs <> [cd]) >> pure (Right ())
                         }
                     }
 
@@ -3985,7 +3985,7 @@ spec = do
 
             -- 1. Save while offline enqueues without making HTTP requests
             (sQueued, actsOffline) <- runUpdateStep env SaveCurrentDocument offlineState
-            actsOffline `shouldBe` [PendingSavePersisted authBase.authSessionSeq doc.id sampleLaterUtcTime (Right ())]
+            actsOffline `shouldBe` [PendingSavePersisted authBase.authSessionSeq doc.id sampleLaterUtcTime (Right ()) (Right ())]
             readIORef reqRef >>= (`shouldBe` [])
             Map.member doc.id sQueued.pendingSaves `shouldBe` True
             fmap (.revision) sQueued.selectedDocument `shouldBe` Just doc.revision
@@ -4481,8 +4481,18 @@ spec = do
             (sDirty, _) <- runActionQueue envGuard [UpdateDraftTitle "未保存タイトル"] cleanSt
             shouldGuardUnload sDirty `shouldBe` True
             (sSavedFail, _) <- runActionQueue envGuard [SaveCurrentDocument] sDirty
-            shouldGuardUnload sSavedFail `shouldBe` False
+            -- M15 Phase 2: QuotaExceededError keeps beforeunload guard active instead of dropping protection
+            shouldGuardUnload sSavedFail `shouldBe` True
             sSavedFail.lastError `shouldSatisfy` isJust
+            readIORef guardEventsRef `shouldReturn` [True]
+            let envGuardOk :: ClientEnv
+                envGuardOk = envGuard
+                    { offlineStore = envGuard.offlineStore
+                        { putPendingSave = \ _ -> pure (Right ())
+                        }
+                    }
+            (sSavedOk, _) <- runActionQueue envGuardOk [SaveCurrentDocument] sSavedFail
+            shouldGuardUnload sSavedOk `shouldBe` False
             readIORef guardEventsRef `shouldReturn` [True, False]
 
             -- 3. Startup cache race: DocumentsLoaded network error arrives BEFORE OfflineStoreLoaded
@@ -6121,13 +6131,109 @@ spec = do
 
             -- PendingSavePersisted reports write error and ignores stale authSessionSeq
             (sPersistErr, _) <- runUpdateStep envOnline
-                (PendingSavePersisted authBase.authSessionSeq doc.id sampleLaterUtcTime (Left "quota exceeded"))
+                (PendingSavePersisted authBase.authSessionSeq doc.id sampleLaterUtcTime (Left "quota exceeded") (Right ()))
                 sQueued
             sPersistErr.lastError `shouldSatisfy` maybe False (Txt.isInfixOf "quota exceeded")
             (sPersistStale, _) <- runUpdateStep envOnline
-                (PendingSavePersisted (authBase.authSessionSeq + 99) doc.id sampleUtcTime (Left "ignored"))
+                (PendingSavePersisted (authBase.authSessionSeq + 99) doc.id sampleUtcTime (Left "ignored") (Right ()))
                 sQueued
             sPersistStale.lastError `shouldBe` Nothing
+
+        it "supports M15 Phase 2: IndexedDB failure beforeunload protection, putCachedDocument error handling, and AuthOfflineCached modal/UI safety" $ do
+            -- 1. Offline save keeps beforeunload guard active while IndexedDB write is in flight and rolls back cleanly on QuotaExceededError
+            doc <- mkSampleDocument "doc-m15-p2" "M15 P2"
+            authBase <- mkAuthenticatedState
+            guardLogRef <- newIORef ([] :: [Bool])
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
+            let envFail :: ClientEnv
+                envFail = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { putPendingSave       = \ _ -> pure (Left "QuotaExceededError")
+                        , putCachedDocument    = \ _ -> pure (Left "QuotaExceededError")
+                        , setBeforeUnloadGuard = \ enabled -> modifyIORef' guardLogRef (\ xs -> xs <> [enabled])
+                        }
+                    }
+                sEditedOffline :: ClientState
+                sEditedOffline =
+                    let opened :: ClientState
+                        opened = (applyDocumentCreated jaMessages (Right doc) authBase) { networkStatus = NetworkOffline }
+                    in  applyEditorEvent (EvtBodyChanged "重要データ" emptyEditorStats Nothing Nothing) opened
+
+            -- Step 1: SaveCurrentDocument increments pendingOfflineWrites so beforeunload guard stays True before IndexedDB finishes
+            (sSavingIdb, actsIdb) <- runUpdateStep envFail SaveCurrentDocument sEditedOffline
+            sSavingIdb.pendingOfflineWrites `shouldBe` 1
+            shouldGuardUnload sSavingIdb `shouldBe` True
+            sSavingIdb.lastBeforeUnloadGuard `shouldBe` True
+            readIORef guardLogRef `shouldReturn` [True]
+
+            -- Step 2: QuotaExceededError rolls back selectedDocument & pendingSaves, keeps dirty even after subsequent editor event, and preserves beforeunload guard
+            (sAfterFail, _) <- runActionQueue envFail actsIdb sSavingIdb
+            sAfterFail.pendingOfflineWrites `shouldBe` 0
+            Set.member doc.id sAfterFail.failedOfflineWriteDocIds `shouldBe` True
+            fmap (.body) sAfterFail.selectedDocument `shouldBe` Just doc.body
+            isCurrentDocumentDirty sAfterFail `shouldBe` True
+            shouldGuardUnload sAfterFail `shouldBe` True
+            Map.member doc.id sAfterFail.pendingSaves `shouldBe` False
+            sAfterFail.lastError `shouldSatisfy` maybe False (Txt.isInfixOf "QuotaExceededError")
+            (sStillDirtyAfterEvt, _) <- runUpdateStep envFail
+                (EditorEventReceived (EvtBodyChanged "重要データ" emptyEditorStats Nothing Nothing))
+                sAfterFail
+            isCurrentDocumentDirty sStillDirtyAfterEvt `shouldBe` True
+
+            -- Step 3: Subsequent successful save clears failedOfflineWriteDocIds and releases beforeunload guard
+            let envOk :: ClientEnv
+                envOk = envFail
+                    { offlineStore = envFail.offlineStore
+                        { putPendingSave    = \ _ -> pure (Right ())
+                        , putCachedDocument = \ _ -> pure (Right ())
+                        }
+                    }
+            (sRecoveredOk, _) <- runActionQueue envOk [SaveCurrentDocument] sStillDirtyAfterEvt
+            Set.member doc.id sRecoveredOk.failedOfflineWriteDocIds `shouldBe` False
+            shouldGuardUnload sRecoveredOk `shouldBe` False
+            readIORef guardLogRef `shouldReturn` [True, False]
+
+            -- Step 4: putCachedDocument failure is surfaced via CachedDocWriteChecked (and ignores stale authSessionSeq)
+            (sCacheErr, _) <- runUpdateStep envFail (CachedDocWriteChecked authBase.authSessionSeq (Left "cache quota")) authBase
+            sCacheErr.lastError `shouldSatisfy` maybe False (Txt.isInfixOf "cache quota")
+            (sCacheStale, _) <- runUpdateStep envFail (CachedDocWriteChecked (authBase.authSessionSeq + 99) (Left "ignored")) authBase
+            sCacheStale.lastError `shouldBe` Nothing
+
+            -- 2. AuthOfflineCached blocks opening online-only modals, never sticks Confirm*, and still allows discarding local- docs
+            localId <- expectRight (mkLocalDocumentId sampleUtcTime 7)
+            let offlineAuth :: ClientState
+                offlineAuth = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { authState = case authBase.authState of
+                        AuthAuthenticated sess -> AuthOfflineCached sess.user
+                        other                  -> other
+                    }
+            (sNoPermModal, _) <- runUpdateStep envFail (RequestPermanentDelete doc.id) offlineAuth
+            sNoPermModal.confirmPermanentDelete `shouldBe` Nothing
+            (sNoRevModal, _) <- runUpdateStep envFail (RequestRestoreRevision (nextRevisionNumber doc.revision)) offlineAuth
+            sNoRevModal.revisionHistory.confirmRestoreRev `shouldBe` Nothing
+
+            -- Local-created doc discard remains permitted in AuthOfflineCached
+            (sLocalPermModal, _) <- runUpdateStep envFail (RequestPermanentDelete localId) offlineAuth
+            sLocalPermModal.confirmPermanentDelete `shouldBe` Just localId
+            (sLocalDiscarded, _) <- runUpdateStep envFail (ConfirmPermanentDelete localId) sLocalPermModal
+            sLocalDiscarded.confirmPermanentDelete `shouldBe` Nothing
+
+            -- Even if confirm modal was already open before session degraded, confirming closes modal cleanly without sticking
+            let stuckPerm :: ClientState
+                stuckPerm = offlineAuth { confirmPermanentDelete = Just doc.id }
+                stuckRev :: ClientState
+                stuckRev = offlineAuth { revisionHistory = offlineAuth.revisionHistory { confirmRestoreRev = Just doc.revision } }
+            (sUnstuckPerm, _) <- runUpdateStep envFail (ConfirmPermanentDelete doc.id) stuckPerm
+            sUnstuckPerm.confirmPermanentDelete `shouldBe` Nothing
+            (sUnstuckRev, _) <- runUpdateStep envFail (ConfirmRestoreRevision doc.revision) stuckRev
+            sUnstuckRev.revisionHistory.confirmRestoreRev `shouldBe` Nothing
+
+            -- View disables online-only history & move-to-trash buttons for server docs in AuthOfflineCached
+            let offlineToolbarHtml :: Text
+                offlineToolbarHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () offlineAuth (viewClient jaMessages offlineAuth)))
+            offlineToolbarHtml `shouldSatisfy` Txt.isInfixOf ("disabled>" <> jaMessages.actionHistoryToggle)
+            offlineToolbarHtml `shouldSatisfy` Txt.isInfixOf ("disabled>" <> jaMessages.actionMoveToTrash)
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

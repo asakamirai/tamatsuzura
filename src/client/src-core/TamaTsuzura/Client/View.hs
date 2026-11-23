@@ -985,20 +985,23 @@ viewTrashQuickActions msgs state docId =
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
               , HE.onClick (RestoreDocument docId)
-              ] <> disabledAttr isBusy
+              ] <> disabledAttr (isBusy || isOfflineAuth)
             )
             [ text (ms msgs.actionRestore) ]
         , H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-danger tt-btn-xs"
               , HE.onClick (RequestPermanentDelete docId)
-              ] <> disabledAttr isBusy
+              ] <> disabledAttr (isBusy || isOfflineAuth)
             )
             [ text (ms msgs.actionPermanentDelete) ]
         ]
   where
     isBusy :: Bool
     isBusy = isJust state.mutatingDocumentId
+
+    isOfflineAuth :: Bool
+    isOfflineAuth = isNothing (currentAuthSession state)
 
 viewEditorPane :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewEditorPane msgs state =
@@ -1157,7 +1160,7 @@ viewEditorToolbar msgs state doc =
                         ( [ HP.type_ "button"
                           , HP.class_ (ms historyBtnClass)
                           , HE.onClick ToggleRevisionHistory
-                          ] <> disabledAttr (isLocalDocumentId doc.id)
+                          ] <> disabledAttr (isLocalDocumentId doc.id || isOfflineAuth)
                         )
                         [ text (ms msgs.actionHistoryToggle) ]
                    , H.button_
@@ -1177,7 +1180,7 @@ viewEditorToolbar msgs state doc =
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact"
                           , HE.onClick (SoftDeleteDocument doc.id)
-                          ] <> disabledAttr isBusy
+                          ] <> disabledAttr (isBusy || (isOfflineAuth && not (isLocalDocumentId doc.id)))
                         )
                         [ text (ms msgs.actionMoveToTrash) ]
                    | not readOnly
@@ -1196,6 +1199,9 @@ viewEditorToolbar msgs state doc =
 
     isBusy :: Bool
     isBusy = isJust state.mutatingDocumentId || isSaving
+
+    isOfflineAuth :: Bool
+    isOfflineAuth = isNothing (currentAuthSession state)
 
     searchBtnClass :: Text
     searchBtnClass =
@@ -1231,14 +1237,14 @@ viewEditorToolbar msgs state doc =
                     ( [ HP.type_ "button"
                       , HP.class_ "tt-btn tt-btn-primary tt-btn-compact"
                       , HE.onClick (RestoreDocument doc.id)
-                      ] <> disabledAttr isBusy
+                      ] <> disabledAttr (isBusy || isOfflineAuth)
                     )
                     [ text (ms msgs.actionRestore) ]
                 , H.button_
                     ( [ HP.type_ "button"
                       , HP.class_ "tt-btn tt-btn-danger tt-btn-compact"
                       , HE.onClick (RequestPermanentDelete doc.id)
-                      ] <> disabledAttr isBusy
+                      ] <> disabledAttr (isBusy || isOfflineAuth)
                     )
                     [ text (ms msgs.actionPermanentDelete) ]
                 ]
@@ -1722,7 +1728,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                     ( [ HP.type_ "button"
                       , HP.class_ "tt-btn tt-btn-primary tt-btn-compact"
                       , HE.onClick (RequestRestoreRevision detail.revision)
-                      ] <> disabledAttr (isRestoring || isSaving || isMutating)
+                      ] <> disabledAttr (isRestoring || isSaving || isMutating || isNothing (currentAuthSession state))
                     )
                     [ text (ms restoreLabel) ]
                 ]

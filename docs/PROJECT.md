@@ -41,7 +41,7 @@
 
 ### M15: オフライン同期・データ整合性・マルチタブ競合の完全解消
 - [x] Phase 1: 未同期 `pendingSaves` 上書き防止・起動時 `OfflineStoreLoaded`/`DraftsLoaded` レース解消・オフライン作成 ID 昇格時の `currentDocId`/Undo 維持・`queuedAt` 基準統一
-- [ ] Phase 2: IndexedDB 障害耐性（書き込み完了待ち・`beforeunload` 保護・`putCachedDocument` 失敗処理・`pagehide` 同期フラッシュ）および `AuthOfflineCached` 時 UI 制御・モーダルスタック解消
+- [x] Phase 2: IndexedDB 障害耐性（書き込み完了待ち・`beforeunload` 保護・`putCachedDocument` 失敗処理・`pagehide` 同期フラッシュ）および `AuthOfflineCached` 時 UI 制御・モーダルスタック解消
 - [ ] Phase 3: マルチタブ調停（`BroadcastChannel`/排他通知）・オフライン作成冪等キー・フォルダ/タグ楽観ロック・3-way メタデータ `baseDetail` 自動解決・`DocumentInTrash` 409 専用分類・404 孤立ドラフト救出改善・手動検証更新
 
 ---

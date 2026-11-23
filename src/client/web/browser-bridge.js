@@ -86,6 +86,7 @@ function readDisplaySettingsFromStorage() {
 applyDisplaySettingsToDom(readDisplaySettingsFromStorage());
 
 let sharedDbPromise = null;
+let resolvedDb = null;
 
 function openTamatsuzuraDb() {
   if (sharedDbPromise) {
@@ -101,6 +102,7 @@ function openTamatsuzuraDb() {
       request = indexedDB.open(DB_NAME, DB_VERSION);
     } catch (err) {
       sharedDbPromise = null;
+      resolvedDb = null;
       reject(err);
       return;
     }
@@ -129,23 +131,28 @@ function openTamatsuzuraDb() {
 
     request.onsuccess = () => {
       const db = request.result;
+      resolvedDb = db;
       db.onversionchange = () => {
         db.close();
         sharedDbPromise = null;
+        resolvedDb = null;
       };
       db.onclose = () => {
         sharedDbPromise = null;
+        resolvedDb = null;
       };
       resolve(db);
     };
 
     request.onerror = () => {
       sharedDbPromise = null;
+      resolvedDb = null;
       reject(request.error || new Error("Failed to open IndexedDB"));
     };
 
     request.onblocked = () => {
       sharedDbPromise = null;
+      resolvedDb = null;
       reject(new Error("IndexedDB open was blocked by another tab"));
     };
   });
@@ -326,27 +333,53 @@ class TamaTsuzuraDraftStorageBridge {
       }
     };
 
-    this.openDb()
-      .then((db) => {
-        const tx = db.transaction(DRAFTS_STORE, "readwrite");
-        const store = tx.objectStore(DRAFTS_STORE);
-        for (const record of records) {
-          store.put(record);
+    const startFlushTx = (db) => {
+      let settled = false;
+      const failOnce = (err) => {
+        if (settled) {
+          return;
         }
-        tx.oncomplete = () => {
-          for (const record of records) {
-            if (!this.pendingRecords.has(record.docId)) {
-              this.emit({
-                type: "draftSaved",
-                docId: record.docId,
-                savedAt: record.savedAt,
-              });
-            }
+        settled = true;
+        emitFlushFailed(err);
+      };
+      const tx = db.transaction(DRAFTS_STORE, "readwrite");
+      const store = tx.objectStore(DRAFTS_STORE);
+      for (const record of records) {
+        store.put(record);
+      }
+      tx.oncomplete = () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        for (const record of records) {
+          if (!this.pendingRecords.has(record.docId)) {
+            this.emit({
+              type: "draftSaved",
+              docId: record.docId,
+              savedAt: record.savedAt,
+            });
           }
-        };
-        tx.onerror = () => emitFlushFailed(tx.error || new Error("IndexedDB flush failed"));
-        tx.onabort = () => emitFlushFailed(tx.error || new Error("IndexedDB flush aborted"));
-      })
+        }
+      };
+      tx.onerror = () => failOnce(tx.error || new Error("IndexedDB flush failed"));
+      tx.onabort = () => failOnce(tx.error || new Error("IndexedDB flush aborted"));
+    };
+
+    // Start the IndexedDB transaction synchronously inside pagehide/beforeunload when the DB
+    // handle is already resolved, avoiding microtask deferral that browsers may drop on unload.
+    if (resolvedDb) {
+      try {
+        startFlushTx(resolvedDb);
+        return;
+      } catch (_syncErr) {
+        resolvedDb = null;
+        sharedDbPromise = null;
+      }
+    }
+
+    this.openDb()
+      .then(startFlushTx)
       .catch(emitFlushFailed);
   }
 

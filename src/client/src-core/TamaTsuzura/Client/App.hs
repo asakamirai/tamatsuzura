@@ -983,6 +983,12 @@ data ClientState = ClientState
       -- ^ 起動時の IndexedDB オフラインストア読み込み (@OfflineSummariesLoaded@) 完了待ちか
     , draftsLoading                :: !Bool
       -- ^ 起動時の IndexedDB ドラフト一覧読み込み (@DraftsLoaded@) 完了待ちか
+    , pendingOfflineWrites         :: !Int
+      -- ^ 完了待ちの重要 IndexedDB 書き込み件数 (@beforeunload@ 早期解除防止用)
+    , failedOfflineWriteDocIds     :: !(Set DocumentId)
+      -- ^ 重要 IndexedDB 書き込み失敗が未解消の文書 ID 集合 (文書単位で離脱保護を維持)
+    , pendingSaveRollbacks         :: !(Map DocumentId (Document, Maybe PendingSyncSave))
+      -- ^ オフライン保存の IndexedDB 書き込み失敗時に保存前状態へロールバックするためのスナップショット
     , localDocSeq                  :: !Int
       -- ^ オフライン新規文書作成時のローカル仮 ID 生成用単調増加連番
     , conflictMerge                :: !(Maybe ConflictMergeState)
@@ -1273,10 +1279,12 @@ data ClientAction
       -- ^ 起動時の軽量キャッシュメタデータ・未同期保存キュー・競合退避レコードの読み込み結果 (認証世代, 各結果)
     | CachedDocumentLoaded !Int !DocumentId !Bool !(Maybe ApiClientError) !(Either Text (Maybe CachedDocument))
       -- ^ IndexedDB からの単一文書オンデマンド読み込み結果 (認証世代, 文書 ID, 自動復元か, 元ネットワークエラー, 結果)
-    | OfflineWriteChecked !(Either Text ())
-      -- ^ IndexedDB への重要データ (pending_saves / sync_conflicts) 書き込み完了・失敗通知
-    | PendingSavePersisted !Int !DocumentId !UTCTime !(Either Text ())
-      -- ^ オフライン保存キュー項目の IndexedDB 書き込み完了と @queuedAt@ 基準時刻同期 (認証世代, 文書 ID, 確定 queuedAt, 書き込み結果)
+    | OfflineWriteChecked !Int !(Maybe DocumentId) !(Either Text ())
+      -- ^ IndexedDB への重要データ (pending_saves / sync_conflicts) 書き込み完了・失敗通知 (認証世代, 対象文書 ID, 結果)
+    | PendingSavePersisted !Int !DocumentId !UTCTime !(Either Text ()) !(Either Text ())
+      -- ^ オフライン保存キュー項目の IndexedDB 書き込み完了と @queuedAt@ 基準時刻同期 (認証世代, 文書 ID, 確定 queuedAt, pending_saves 結果, cached_docs 結果)
+    | CachedDocWriteChecked !Int !(Either Text ())
+      -- ^ @cached_docs@ へのキャッシュ書き込み成否通知 (認証世代, 結果)
     | TriggerSyncQueue
       -- ^ 未同期保存キューの同期を手動または自動で開始する
     | SyncItemCompleted !Int !DocumentId !(Either ApiClientError Document)
@@ -1400,6 +1408,9 @@ initialClientState exts =
             , isServingOfflineCache        = False
             , offlineStoreLoading          = False
             , draftsLoading                = False
+            , pendingOfflineWrites         = 0
+            , failedOfflineWriteDocIds     = Set.empty
+            , pendingSaveRollbacks         = Map.empty
             , localDocSeq                  = 0
             , conflictMerge                = Nothing
             , mergeRequestSeq              = 0
@@ -1494,6 +1505,9 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , isServingOfflineCache        = False
     , offlineStoreLoading          = False
     , draftsLoading                = False
+    , pendingOfflineWrites         = 0
+    , failedOfflineWriteDocIds     = Set.empty
+    , pendingSaveRollbacks         = Map.empty
     , conflictMerge                = Nothing
     , mergeRequestSeq              = state.mergeRequestSeq + 1
     , editorSyncVersion            = state.editorSyncVersion + 1
@@ -1887,6 +1901,8 @@ clearDirtyFlags state = state
 shouldGuardUnload :: ClientState -> Bool
 shouldGuardUnload state =
     isCurrentDocumentDirty state
+        || state.pendingOfflineWrites > 0
+        || not (Set.null state.failedOfflineWriteDocIds)
         || isJust state.savingDocument
         || isJust state.syncingDocId
         || isJust state.mutatingDocumentId
@@ -2829,10 +2845,12 @@ applyRevisionRestored msgs targetId result state
                     , documentSummaries    = nextSummaries
                     , selectedDocument     = if isSameSelected then Just doc else state.selectedDocument
                     , draft                = if isSameSelected then restoredDraft else state.draft
-                    , storedDrafts         = Map.delete targetId state.storedDrafts
-                    , pendingSaves         = Map.delete targetId state.pendingSaves
-                    , syncConflicts        = Map.delete targetId state.syncConflicts
-                    , syncSkippedDocIds    = Set.delete targetId state.syncSkippedDocIds
+                    , storedDrafts             = Map.delete targetId state.storedDrafts
+                    , pendingSaves             = Map.delete targetId state.pendingSaves
+                    , syncConflicts            = Map.delete targetId state.syncConflicts
+                    , syncSkippedDocIds        = Set.delete targetId state.syncSkippedDocIds
+                    , failedOfflineWriteDocIds = Set.delete targetId state.failedOfflineWriteDocIds
+                    , pendingSaveRollbacks     = Map.delete targetId state.pendingSaveRollbacks
                     , draftSyncState       = if isSameSelected then DraftSyncIdle else state.draftSyncState
                     , restoredDraftDocId   = if isSameSelected then Nothing else state.restoredDraftDocId
                     , staleDraftPrompt     = if isSameSelected then Nothing else state.staleDraftPrompt
@@ -3496,6 +3514,7 @@ updateClientCore env action = case action of
                             { pendingListReloadAfterCreate = False
                             , filterState                  = if fromTrash then defaultFilterState else s.filterState
                             , pendingSaves                 = enqueuePendingSave pendingItem s.pendingSaves
+                            , pendingOfflineWrites         = s.pendingOfflineWrites + 1
                             , statusNotice                 = Just env.messages.noticeCreatedOffline
                             }
                 in  if fromTrash
@@ -3509,8 +3528,11 @@ updateClientCore env action = case action of
                                     }
                         else base
             io $ do
-                env.offlineStore.putCachedDocument cachedRec
-                OfflineWriteChecked <$> env.offlineStore.putPendingSave pendingItem
+                eCache <- env.offlineStore.putCachedDocument cachedRec
+                eWrite <- env.offlineStore.putPendingSave pendingItem
+                let combined :: Either Text ()
+                    combined = eWrite >> eCache
+                pure (OfflineWriteChecked seqNo (Just localDoc.id) combined)
             syncEditorFromCurrentState False
             io_ (env.sendEditorCmd CmdFocus)
     ReturnToList -> do
@@ -3602,11 +3624,13 @@ updateClientCore env action = case action of
                         let base :: ClientState
                             base = applyDocumentSaved env.messages docId (Right doc) s
                         in  base
-                                { pendingSaves       = Map.delete docId (Map.delete doc.id base.pendingSaves)
-                                , cachedDocuments    = if idChanged then Map.delete docId base.cachedDocuments else base.cachedDocuments
-                                , cachedDocSummaries = if idChanged then Map.delete docId base.cachedDocSummaries else base.cachedDocSummaries
-                                , syncConflicts      = Map.delete docId (Map.delete doc.id base.syncConflicts)
-                                , openingDocumentId =
+                                { pendingSaves             = Map.delete docId (Map.delete doc.id base.pendingSaves)
+                                , cachedDocuments          = if idChanged then Map.delete docId base.cachedDocuments else base.cachedDocuments
+                                , cachedDocSummaries       = if idChanged then Map.delete docId base.cachedDocSummaries else base.cachedDocSummaries
+                                , syncConflicts            = Map.delete docId (Map.delete doc.id base.syncConflicts)
+                                , failedOfflineWriteDocIds = Set.delete docId (Set.delete doc.id base.failedOfflineWriteDocIds)
+                                , pendingSaveRollbacks     = Map.delete docId (Map.delete doc.id base.pendingSaveRollbacks)
+                                , openingDocumentId        =
                                     if idChanged && base.openingDocumentId == Just docId
                                         then Just doc.id
                                         else base.openingDocumentId
@@ -3782,8 +3806,10 @@ updateClientCore env action = case action of
                     io (TagsLoaded seqNo <$> listTags env.apiClient)
                     io (FoldersLoaded seqNo <$> listFolders env.apiClient)
                 Left _ -> pure ()
-    RequestPermanentDelete docId ->
-        modify (\ st -> st { confirmPermanentDelete = Just docId })
+    RequestPermanentDelete docId -> do
+        st <- get
+        when ((isLocalDocumentId docId && isJust (currentUserProfile st)) || isJust (currentAuthSession st)) $
+            modify (\ s -> s { confirmPermanentDelete = Just docId })
     CancelPermanentDelete ->
         modify (\ st -> st { confirmPermanentDelete = Nothing })
     ConfirmPermanentDelete docId -> do
@@ -3797,11 +3823,13 @@ updateClientCore env action = case action of
                 Just session
                     | isNothing st.mutatingDocumentId && isNothing st.restoringRevisionDoc -> do
                         modify $ \ s -> s
-                            { mutatingDocumentId = Just docId
-                            , lastError          = Nothing
+                            { confirmPermanentDelete = Nothing
+                            , mutatingDocumentId     = Just docId
+                            , lastError              = Nothing
                             }
                         io (DocumentPermanentlyDeleted st.authSessionSeq docId <$> permanentDeleteDocument env.apiClient session.csrfToken docId)
-                _ -> pure ()
+                _ ->
+                    modify (\ s -> s { confirmPermanentDelete = Nothing })
     DocumentPermanentlyDeleted seqNo docId eUnit ->
         guardAuthResponse seqNo eUnit $ do
             stBefore <- get
@@ -3811,10 +3839,12 @@ updateClientCore env action = case action of
             case eUnit of
                 Right () -> do
                     modify $ \ s -> s
-                        { cachedDocuments    = Map.delete docId s.cachedDocuments
-                        , cachedDocSummaries = Map.delete docId s.cachedDocSummaries
-                        , pendingSaves       = Map.delete docId s.pendingSaves
-                        , syncConflicts      = Map.delete docId s.syncConflicts
+                        { cachedDocuments          = Map.delete docId s.cachedDocuments
+                        , cachedDocSummaries       = Map.delete docId s.cachedDocSummaries
+                        , pendingSaves             = Map.delete docId s.pendingSaves
+                        , syncConflicts            = Map.delete docId s.syncConflicts
+                        , failedOfflineWriteDocIds = Set.delete docId s.failedOfflineWriteDocIds
+                        , pendingSaveRollbacks     = Map.delete docId s.pendingSaveRollbacks
                         }
                     io_ (env.offlineStore.deleteCachedDocument docId)
                     io_ (env.offlineStore.deletePendingSave docId)
@@ -4555,8 +4585,8 @@ updateClientCore env action = case action of
             modify (applyRevisionCompareLoaded env.messages reqSeq docId eCmp)
     RequestRestoreRevision revNo -> do
         st <- get
-        case st.selectedDocument of
-            Just doc
+        case (currentAuthSession st, st.selectedDocument) of
+            (Just _, Just doc)
                 | not (isTrashed doc)
                     && isNothing st.restoringRevisionDoc
                     && isNothing st.mutatingDocumentId
@@ -4591,7 +4621,10 @@ updateClientCore env action = case action of
                         , statusNotice         = Nothing
                         }
                     io (RevisionRestored st.authSessionSeq doc.id <$> restoreDocumentRevision env.apiClient session.csrfToken doc.id revNo req)
-            _ -> pure ()
+            _ ->
+                modify $ \ s -> s
+                    { revisionHistory = s.revisionHistory { confirmRestoreRev = Nothing }
+                    }
     RevisionRestored seqNo docId eDoc ->
         guardAuthResponse seqNo eDoc $ do
             stBefore <- get
@@ -4681,26 +4714,94 @@ updateClientCore env action = case action of
                                             then s.lastError
                                             else Just errDetail
                                     }
-    OfflineWriteChecked eRes -> case eRes of
-        Right () -> pure ()
-        Left errMsg ->
-            modify $ \ s -> s
-                { lastError    = Just (env.messages.errOfflinePersistPrefix <> " (" <> errMsg <> ")")
-                , statusNotice = Nothing
-                }
-    PendingSavePersisted seqNo docId persistedAt eRes -> do
+    OfflineWriteChecked seqNo mDocId eRes -> do
         st <- get
-        when (seqNo == st.authSessionSeq) $ do
-            modify $ \ s -> s
-                { pendingSaves = Map.adjust (\ ps -> ps { queuedAt = persistedAt }) docId s.pendingSaves
-                }
-            case eRes of
-                Right () -> pure ()
-                Left errMsg ->
-                    modify $ \ s -> s
-                        { lastError    = Just (env.messages.errOfflinePersistPrefix <> " (" <> errMsg <> ")")
-                        , statusNotice = Nothing
-                        }
+        when (seqNo == st.authSessionSeq) $ case eRes of
+            Right () ->
+                modify $ \ s -> s
+                    { pendingOfflineWrites     = max 0 (s.pendingOfflineWrites - 1)
+                    , failedOfflineWriteDocIds = maybe s.failedOfflineWriteDocIds (`Set.delete` s.failedOfflineWriteDocIds) mDocId
+                    }
+            Left errMsg ->
+                modify $ \ s -> s
+                    { pendingOfflineWrites     = max 0 (s.pendingOfflineWrites - 1)
+                    , failedOfflineWriteDocIds = maybe s.failedOfflineWriteDocIds (`Set.insert` s.failedOfflineWriteDocIds) mDocId
+                    , lastError                = Just (env.messages.errOfflinePersistPrefix <> " (" <> errMsg <> ")")
+                    , statusNotice             = Nothing
+                    }
+    PendingSavePersisted seqNo docId persistedAt eWrite eCache -> do
+        st <- get
+        when (seqNo == st.authSessionSeq) $ case eWrite of
+            Right () ->
+                modify $ \ s -> s
+                    { pendingSaves             = Map.adjust (\ ps -> ps { queuedAt = persistedAt }) docId s.pendingSaves
+                    , pendingOfflineWrites     = max 0 (s.pendingOfflineWrites - 1)
+                    , failedOfflineWriteDocIds = Set.delete docId s.failedOfflineWriteDocIds
+                    , pendingSaveRollbacks     = Map.delete docId s.pendingSaveRollbacks
+                    , lastError                = case eCache of
+                        Left cacheErr -> Just (env.messages.errOfflinePersistPrefix <> " (" <> cacheErr <> ")")
+                        Right ()      -> s.lastError
+                    }
+            Left errMsg ->
+                modify $ \ s ->
+                    let mRollback :: Maybe (Document, Maybe PendingSyncSave)
+                        mRollback = Map.lookup docId s.pendingSaveRollbacks
+
+                        isSelected :: Bool
+                        isSelected = fmap (.id) s.selectedDocument == Just docId
+
+                        restoredPending :: Map DocumentId PendingSyncSave
+                        restoredPending = case mRollback of
+                            Just (_, Just prevPs) -> Map.insert docId prevPs s.pendingSaves
+                            _                     -> Map.delete docId s.pendingSaves
+
+                        restoredSelected :: Maybe Document
+                        restoredSelected = case (isSelected, mRollback) of
+                            (True, Just (prevDoc, _)) -> Just prevDoc
+                            _                         -> s.selectedDocument
+
+                        restoredCached :: Map DocumentId CachedDocument
+                        restoredCached = case mRollback of
+                            Just (prevDoc, _) -> Map.adjust (\ cd -> cd { document = prevDoc }) docId s.cachedDocuments
+                            Nothing           -> s.cachedDocuments
+
+                        restoredCachedSummaries :: Map DocumentId CachedDocumentSummary
+                        restoredCachedSummaries = case mRollback of
+                            Just (prevDoc, _) -> Map.adjust (\ cs -> CachedDocumentSummary cs.ownerId (toDocumentSummary prevDoc) cs.cachedAt) docId s.cachedDocSummaries
+                            Nothing           -> s.cachedDocSummaries
+
+                        restoredDocSummaries :: [DocumentSummary]
+                        restoredDocSummaries = case mRollback of
+                            Just (prevDoc, _) ->
+                                let prevSum :: DocumentSummary
+                                    prevSum = toDocumentSummary prevDoc
+                                in  map (\ item -> if item.id == docId then prevSum else item) s.documentSummaries
+                            Nothing -> s.documentSummaries
+
+                        baseRolled :: ClientState
+                        baseRolled = s
+                            { selectedDocument         = restoredSelected
+                            , documentSummaries        = restoredDocSummaries
+                            , cachedDocuments          = restoredCached
+                            , cachedDocSummaries       = restoredCachedSummaries
+                            , pendingSaves             = restoredPending
+                            , pendingSaveRollbacks     = Map.delete docId s.pendingSaveRollbacks
+                            , pendingOfflineWrites     = max 0 (s.pendingOfflineWrites - 1)
+                            , failedOfflineWriteDocIds = Set.insert docId s.failedOfflineWriteDocIds
+                            , lastError                = Just (env.messages.errOfflinePersistPrefix <> " (" <> errMsg <> ")")
+                            , statusNotice             = Nothing
+                            }
+                    in  if isSelected
+                            then syncAllDirtyFlags baseRolled
+                            else baseRolled
+    CachedDocWriteChecked seqNo eRes -> do
+        st <- get
+        when (seqNo == st.authSessionSeq) $ case eRes of
+            Right () -> pure ()
+            Left errMsg ->
+                modify $ \ s -> s
+                    { lastError = Just (env.messages.errOfflinePersistPrefix <> " (" <> errMsg <> ")")
+                    }
     TriggerSyncQueue -> do
         modify (\ s -> s { syncSkippedDocIds = Set.empty })
         st <- get
@@ -4809,11 +4910,14 @@ updateClientCore env action = case action of
                                         then summary : filter (\ item -> item.id /= docId && item.id /= doc.id) s.documentSummaries
                                         else s.documentSummaries
                         in  (if isSameSelected then syncDirtyFlagsKeepPending else id) s
-                                { syncingDocId       = Nothing
-                                , syncingItem        = Nothing
-                                , syncSkippedDocIds  = Set.delete docId (Set.delete doc.id s.syncSkippedDocIds)
-                                , pendingSaves       = nextPending
-                                , cachedDocuments    = nextCached
+                                { syncingDocId             = Nothing
+                                , syncingItem              = Nothing
+                                , syncSkippedDocIds        = Set.delete docId (Set.delete doc.id s.syncSkippedDocIds)
+                                , pendingSaves             = nextPending
+                                , pendingOfflineWrites     = s.pendingOfflineWrites + 1
+                                , failedOfflineWriteDocIds = Set.delete docId (Set.delete doc.id s.failedOfflineWriteDocIds)
+                                , pendingSaveRollbacks     = Map.delete docId (Map.delete doc.id s.pendingSaveRollbacks)
+                                , cachedDocuments          = nextCached
                                 , cachedDocSummaries = nextCachedSummaries
                                 , storedDrafts       = nextStoredDrafts
                                 , syncConflicts      = nextConflicts
@@ -4861,7 +4965,7 @@ updateClientCore env action = case action of
                             env.draftStorage.deleteStoredDraft docId
                         for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                         when (isSameSelected && not stillDirty) (env.draftStorage.deleteStoredDraft doc.id)
-                        pure (OfflineWriteChecked eWrite)
+                        pure (OfflineWriteChecked seqNo (Just doc.id) eWrite)
                     when isSameSelected $ do
                         when idChanged (io_ (env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id))))
                         if stillDirty
@@ -4915,18 +5019,19 @@ updateClientCore env action = case action of
                                         , kind       = conflictKind
                                         }
                                 modify $ \ s -> s
-                                    { syncingDocId      = Nothing
-                                    , syncingItem       = Nothing
-                                    , syncSkippedDocIds = Set.delete docId s.syncSkippedDocIds
-                                    , pendingSaves      = Map.delete docId s.pendingSaves
-                                    , syncConflicts     = Map.insert docId provisionalConflict s.syncConflicts
-                                    , lastError         = Nothing
+                                    { syncingDocId         = Nothing
+                                    , syncingItem          = Nothing
+                                    , syncSkippedDocIds    = Set.delete docId s.syncSkippedDocIds
+                                    , pendingSaves         = Map.delete docId s.pendingSaves
+                                    , syncConflicts        = Map.insert docId provisionalConflict s.syncConflicts
+                                    , pendingOfflineWrites = s.pendingOfflineWrites + 1
+                                    , lastError            = Nothing
                                     }
                                 io $ do
                                     now <- env.getCurrentUtcTime
                                     eWrite <- env.offlineStore.putSyncConflict provisionalConflict { detectedAt = now }
                                     when (isRight eWrite) (env.offlineStore.deletePendingSave docId)
-                                    pure (OfflineWriteChecked eWrite)
+                                    pure (OfflineWriteChecked seqNo (Just docId) eWrite)
                         stAfter <- get
                         if Map.null stAfter.pendingSaves
                             then reloadDocumentsForCurrentFilter
@@ -4999,8 +5104,9 @@ updateClientCore env action = case action of
                 Left _ -> pure ()
     DismissSyncConflict docId -> do
         modify $ \ s -> s
-            { syncConflicts = Map.delete docId s.syncConflicts
-            , conflictMerge = case s.conflictMerge of
+            { syncConflicts            = Map.delete docId s.syncConflicts
+            , failedOfflineWriteDocIds = Set.delete docId s.failedOfflineWriteDocIds
+            , conflictMerge            = case s.conflictMerge of
                 Just (MergeLoading _ mid) | mid == docId      -> Nothing
                 Just (MergeReady ms)      | ms.docId == docId -> Nothing
                 other                                         -> other
@@ -5168,10 +5274,12 @@ updateClientCore env action = case action of
                                         then summary : filter (\ item -> item.id /= doc.id) s.documentSummaries
                                         else s.documentSummaries
                         in  (if shouldOpenOrSync then clearDirtyFlags else id) s
-                                { conflictMerge      = Nothing
-                                , syncConflicts      = Map.delete doc.id s.syncConflicts
-                                , pendingSaves       = Map.delete doc.id s.pendingSaves
-                                , storedDrafts       = Map.delete doc.id s.storedDrafts
+                                { conflictMerge            = Nothing
+                                , syncConflicts            = Map.delete doc.id s.syncConflicts
+                                , pendingSaves             = Map.delete doc.id s.pendingSaves
+                                , storedDrafts             = Map.delete doc.id s.storedDrafts
+                                , failedOfflineWriteDocIds = Set.delete doc.id s.failedOfflineWriteDocIds
+                                , pendingSaveRollbacks     = Map.delete doc.id s.pendingSaveRollbacks
                                 , documentSummaries  = nextSummaries
                                 , selectedDocument   = if shouldOpenOrSync then Just doc else s.selectedDocument
                                 , draft              = if shouldOpenOrSync then draftFromDocument doc else s.draft
@@ -5586,9 +5694,11 @@ updateClientCore env action = case action of
                     , totalDocuments     = max 0 (s.totalDocuments - removedCount)
                     , cachedDocuments    = Map.delete docId s.cachedDocuments
                     , cachedDocSummaries = Map.delete docId s.cachedDocSummaries
-                    , pendingSaves       = Map.delete docId s.pendingSaves
-                    , syncConflicts      = Map.delete docId s.syncConflicts
-                    , storedDrafts       = Map.delete docId s.storedDrafts
+                    , pendingSaves             = Map.delete docId s.pendingSaves
+                    , syncConflicts            = Map.delete docId s.syncConflicts
+                    , failedOfflineWriteDocIds = Set.delete docId s.failedOfflineWriteDocIds
+                    , pendingSaveRollbacks     = Map.delete docId s.pendingSaveRollbacks
+                    , storedDrafts             = Map.delete docId s.storedDrafts
                     , selectedDocument    = if wasSelected then Nothing else s.selectedDocument
                     , draft               = if wasSelected then emptyEditorDraft else s.draft
                     , draftSyncState      = if wasSelected then DraftSyncIdle else s.draftSyncState
@@ -6005,9 +6115,9 @@ updateClientCore env action = case action of
                     , cachedAt = doc.updatedAt
                     }
             modify (insertCachedDocWithLru provisional)
-            io_ $ do
+            io $ do
                 now <- env.getCurrentUtcTime
-                env.offlineStore.putCachedDocument CachedDocument
+                CachedDocWriteChecked st.authSessionSeq <$> env.offlineStore.putCachedDocument CachedDocument
                     { ownerId  = provisional.ownerId
                     , document = provisional.document
                     , cachedAt = now
@@ -6120,31 +6230,35 @@ updateClientCore env action = case action of
 
                             nextQueue :: Map DocumentId PendingSyncSave
                             nextQueue = enqueuePendingSave pendingItem st.pendingSaves
+                        let prevPending :: Maybe PendingSyncSave
+                            prevPending = Map.lookup doc.id st.pendingSaves
                         modify $ \ s -> insertCachedDocWithLru nextCached $ (if isSameSelected then syncDirtyFlagsKeepPending else id) s
-                            { selectedDocument   = if isSameSelected then Just localDoc else s.selectedDocument
-                            , draft              = mergedDraft
-                            , documentSummaries  = nextSummaries
-                            , pendingSaves       = nextQueue
-                            , syncSkippedDocIds  = Set.delete doc.id s.syncSkippedDocIds
-                            , storedDrafts       = if stillDirty then s.storedDrafts else Map.delete doc.id s.storedDrafts
-                            , draftSyncState     = if not isSameSelected then s.draftSyncState else if stillDirty then DraftSyncPending else DraftSyncIdle
-                            , restoredDraftDocId = if not isSameSelected || stillDirty then s.restoredDraftDocId else Nothing
-                            , staleDraftPrompt   = if isSameSelected then Nothing else s.staleDraftPrompt
-                            , lastError          = Nothing
-                            , statusNotice       = Just env.messages.noticeSavedOffline
+                            { selectedDocument     = if isSameSelected then Just localDoc else s.selectedDocument
+                            , draft                = mergedDraft
+                            , documentSummaries    = nextSummaries
+                            , pendingSaves         = nextQueue
+                            , pendingOfflineWrites = s.pendingOfflineWrites + 1
+                            , pendingSaveRollbacks = Map.insertWith (\ _ old -> old) doc.id (doc, prevPending) s.pendingSaveRollbacks
+                            , syncSkippedDocIds    = Set.delete doc.id s.syncSkippedDocIds
+                            , storedDrafts         = if stillDirty then s.storedDrafts else Map.delete doc.id s.storedDrafts
+                            , draftSyncState       = if not isSameSelected then s.draftSyncState else if stillDirty then DraftSyncPending else DraftSyncIdle
+                            , restoredDraftDocId   = if not isSameSelected || stillDirty then s.restoredDraftDocId else Nothing
+                            , staleDraftPrompt     = if isSameSelected then Nothing else s.staleDraftPrompt
+                            , lastError            = Nothing
+                            , statusNotice         = Just env.messages.noticeSavedOffline
                             }
                         io $ do
                             now <- env.getCurrentUtcTime
                             let storedPending :: PendingSyncSave
                                 storedPending = pendingItem { queuedAt = now }
                             eWrite <- env.offlineStore.putPendingSave storedPending
-                            env.offlineStore.putCachedDocument CachedDocument
+                            eCache <- env.offlineStore.putCachedDocument CachedDocument
                                 { ownerId  = nextCached.ownerId
                                 , document = nextCached.document
                                 , cachedAt = now
                                 }
                             when (isRight eWrite && not stillDirty) (env.draftStorage.deleteStoredDraft doc.id)
-                            pure (PendingSavePersisted st.authSessionSeq doc.id now eWrite)
+                            pure (PendingSavePersisted st.authSessionSeq doc.id now eWrite eCache)
                         when stillDirty syncLocalDraftForCurrentState
             _ -> pure ()
 
@@ -6185,15 +6299,16 @@ updateClientCore env action = case action of
                                 , kind       = ConflictRevisionMismatch
                                 }
                         modify $ \ s -> s
-                            { pendingSaves  = Map.delete doc.id s.pendingSaves
-                            , syncConflicts = Map.insert doc.id conflict s.syncConflicts
-                            , lastError     = Nothing
+                            { pendingSaves         = Map.delete doc.id s.pendingSaves
+                            , syncConflicts        = Map.insert doc.id conflict s.syncConflicts
+                            , pendingOfflineWrites = s.pendingOfflineWrites + 1
+                            , lastError            = Nothing
                             }
                         io $ do
                             now <- env.getCurrentUtcTime
                             eWrite <- env.offlineStore.putSyncConflict conflict { detectedAt = now }
                             when (isRight eWrite) (env.offlineStore.deletePendingSave doc.id)
-                            pure (OfflineWriteChecked eWrite)
+                            pure (OfflineWriteChecked st.authSessionSeq (Just doc.id) eWrite)
             _ -> pure ()
 
     draftFromPendingSave :: PendingSyncSave -> EditorDraft
@@ -6399,6 +6514,9 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , isServingOfflineCache        = True
     , offlineStoreLoading          = False
     , draftsLoading                = False
+    , pendingOfflineWrites         = 0
+    , failedOfflineWriteDocIds     = Set.empty
+    , pendingSaveRollbacks         = Map.empty
     , conflictMerge                = Nothing
     , mergeRequestSeq              = state.mergeRequestSeq + 1
     , editorSyncVersion            = state.editorSyncVersion + 1
@@ -6475,6 +6593,9 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , isServingOfflineCache        = False
     , offlineStoreLoading          = False
     , draftsLoading                = False
+    , pendingOfflineWrites         = 0
+    , failedOfflineWriteDocIds     = Set.empty
+    , pendingSaveRollbacks         = Map.empty
     , conflictMerge                = Nothing
     , mergeRequestSeq              = state.mergeRequestSeq + 1
     , editorSyncVersion            = state.editorSyncVersion + 1

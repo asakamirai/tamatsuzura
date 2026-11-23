@@ -525,8 +525,8 @@ data OfflineStore = OfflineStore
       -- ^ キャッシュ済み認証プロフィールを削除する (ログアウト・401 失効時)
     , loadCachedAuthProfile       :: !(IO (Either Text (Maybe CachedAuthProfile)))
       -- ^ キャッシュ済み認証プロフィールを読み込む
-    , putCachedDocument           :: !(CachedDocument -> IO ())
-      -- ^ 取得・保存済み文書をローカルキャッシュへ格納する
+    , putCachedDocument           :: !(CachedDocument -> IO (Either Text ()))
+      -- ^ 取得・保存済み文書をローカルキャッシュへ格納し、IndexedDB 書き込み成否を返す
     , deleteCachedDocument        :: !(DocumentId -> IO ())
       -- ^ 指定文書をローカルキャッシュから削除する
     , listCachedDocuments         :: !(IO (Either Text [CachedDocument]))
@@ -1015,7 +1015,7 @@ noopOfflineStore = OfflineStore
     { putCachedAuthProfile        = \ _ -> pure ()
     , deleteCachedAuthProfile     = pure ()
     , loadCachedAuthProfile       = pure (Right Nothing)
-    , putCachedDocument           = \ _ -> pure ()
+    , putCachedDocument           = \ _ -> pure (Right ())
     , deleteCachedDocument        = \ _ -> pure ()
     , listCachedDocuments         = pure (Right [])
     , listCachedDocumentSummaries = pure (Right [])
@@ -1204,11 +1204,11 @@ browserOfflineStore = OfflineStore
             Nothing     -> Left "JSFFI loadAuthProfile returned a non-string value"
             Just rawTxt -> decodeCachedAuthProfileJson rawTxt
 
-    putCachedBrowser :: CachedDocument -> IO ()
+    putCachedBrowser :: CachedDocument -> IO (Either Text ())
     putCachedBrowser cd = do
-        val <- toJSVal (encodeCachedDocumentJson cd)
-        _   <- jsPutCachedDocument val
-        pure ()
+        val    <- toJSVal (encodeCachedDocumentJson cd)
+        rawVal <- jsPutCachedDocument val
+        decodeWriteVal "cached_docs" rawVal
 
     deleteCachedBrowser :: DocumentId -> IO ()
     deleteCachedBrowser docId = do
