@@ -229,7 +229,8 @@ class TamaTsuzuraDraftStorageBridge {
     this.cancelPending(docId);
     this.pendingRecords.set(docId, record);
 
-    const delay = typeof debounceMs === "number" && debounceMs > 0 ? debounceMs : 0;
+    const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+    const delay = !isHidden && typeof debounceMs === "number" && debounceMs > 0 ? debounceMs : 0;
     const executeWrite = () => {
       this.pendingTimers.delete(docId);
       const latest = this.pendingRecords.get(docId);

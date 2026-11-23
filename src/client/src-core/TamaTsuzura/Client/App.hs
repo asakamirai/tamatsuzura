@@ -154,11 +154,14 @@ import           TamaTsuzura.Client.EditorBridge
     , EditorSearchStatus(..)
     , EditorStats(..)
     , EditorSyncPayload(..)
+    , PendingEditorBody(..)
     , computeTextStats
+    , consumePendingEditorBody
     , dispatchEditorCommand
     , editorEventsSub
     , emptyEditorStats
     )
+import qualified TamaTsuzura.Client.Ffi          as Ffi
 import           TamaTsuzura.Client.FileTransfer
     ( ExportSpec(..)
     , FileImportError(..)
@@ -303,35 +306,41 @@ import           TamaTsuzura.ExtensionApi
 -- ファイル入出力クライアントを 'ClientState' (Model) から切り離すことで、
 -- Model の純粋な同値比較 ('Eq') と単体テスト容易性を両立する。
 data ClientEnv = ClientEnv
-    { apiClient         :: !ApiClient
+    { apiClient          :: !ApiClient
       -- ^ REST API 通信クライアント
-    , extensions        :: ![Extension]
+    , extensions         :: ![Extension]
       -- ^ 結線層から注入された同梱拡張一覧
-    , messages          :: !UiMessages
+    , messages           :: !UiMessages
       -- ^ UI 表示文言カタログ
-    , sendEditorCmd     :: !(EditorCommand -> IO ())
+    , sendEditorCmd      :: !(EditorCommand -> IO ())
       -- ^ CodeMirror 6 ブリッジへのコマンド送出関数 (テスト時はモック注入可)
-    , draftStorage      :: !DraftStorage
+    , consumePendingBody :: !(IO (Maybe PendingEditorBody))
+      -- ^ CodeMirror 6 側でデバウンス待ちの未同期本文を同期回収する関数 (テスト時はモック注入可)
+    , delayMs            :: !(Int -> IO ())
+      -- ^ 指定ミリ秒待機するタイマー関数 (分割プレビューデバウンス用、テスト時はモック注入可)
+    , draftStorage       :: !DraftStorage
       -- ^ IndexedDB ドラフト自動退避クライアント (テスト時はインメモリ注入可)
-    , offlineStore      :: !OfflineStore
+    , offlineStore       :: !OfflineStore
       -- ^ IndexedDB オフライン文書キャッシュ・未同期保存キュー・競合退避ストア (テスト時はインメモリ注入可)
-    , fileTransfer      :: !FileTransferClient
+    , fileTransfer       :: !FileTransferClient
       -- ^ ローカルファイルのエクスポート・インポートクライアント (テスト時はモック注入可)
-    , getCurrentUtcTime :: !(IO UTCTime)
+    , getCurrentUtcTime  :: !(IO UTCTime)
       -- ^ ドラフト退避時刻の取得関数 (テスト時は決定的クロック注入可)
     }
 
 -- | 標準のブラウザ JSFFI 実装群を用いる 'ClientEnv' を構築する。
 defaultClientEnv :: ApiClient -> [Extension] -> UiMessages -> ClientEnv
 defaultClientEnv client exts msgs = ClientEnv
-    { apiClient         = client
-    , extensions        = exts
-    , messages          = msgs
-    , sendEditorCmd     = dispatchEditorCommand
-    , draftStorage      = browserDraftStorage
-    , offlineStore      = browserOfflineStore
-    , fileTransfer      = browserFileTransferClient
-    , getCurrentUtcTime = getCurrentTime
+    { apiClient          = client
+    , extensions         = exts
+    , messages           = msgs
+    , sendEditorCmd      = dispatchEditorCommand
+    , consumePendingBody = consumePendingEditorBody
+    , delayMs            = Ffi.delayMs
+    , draftStorage       = browserDraftStorage
+    , offlineStore       = browserOfflineStore
+    , fileTransfer       = browserFileTransferClient
+    , getCurrentUtcTime  = getCurrentTime
     }
 
 -- | サーバとの接続状態。
@@ -918,6 +927,18 @@ data ClientState = ClientState
       -- ^ 現在開いている保存済み文書スナップショット
     , draft                        :: !EditorDraft
       -- ^ 現在編集中のドラフト内容
+    , draftBodyDirty               :: !Bool
+      -- ^ 選択文書の本文と @draft.body@ に差分があるか (増分管理キャッシュ)
+    , draftMetaDirty               :: !Bool
+      -- ^ 選択文書のメタデータと @draft@ のタイトル/形式/フォルダ/タグに差分があるか (増分管理キャッシュ)
+    , hasPendingEditorBody         :: !Bool
+      -- ^ CodeMirror 6 側でデバウンス待ちの未同期本文変更があるか
+    , lastBeforeUnloadGuard        :: !Bool
+      -- ^ 直近ブラウザ側へ同期した @beforeunload@ 離脱確認ガード値
+    , previewDebounceSeq           :: !Int
+      -- ^ 分割プレビュー更新デバウンスの世代番号 (古いタイマー応答を無視する)
+    , hasCachedPreview             :: !Bool
+      -- ^ プレビュー AST キャッシュが現在文書で 1 回以上同期済みか (空文書での不要フォールバック防止)
     , cachedPreviewSource          :: !Text
       -- ^ メモ化済み Markdown プレビューの元本文テキスト
     , cachedPreviewBlocks          :: ![MarkdownBlock]
@@ -1102,6 +1123,10 @@ data ClientAction
       -- ^ Redo ボタン押下
     | EditorEventReceived !EditorEvent
       -- ^ CodeMirror 6 ブリッジからのイベント受信
+    | PendingBodySynced !ClientAction !(Maybe PendingEditorBody)
+      -- ^ 保存・切替・拡張等の直前に CodeMirror 6 のデバウンス待ち本文を回収した結果と継続アクション
+    | FlushSplitPreview !Int
+      -- ^ 分割プレビューのデバウンス完了通知 (世代番号)
     | ToggleSearchPanel !Bool
       -- ^ 検索/置換パネルの開閉 (置換欄同時展開フラグ)
     | ToggleReplaceRow
@@ -1328,6 +1353,12 @@ initialClientState exts =
             , restoringRevisionDoc         = Nothing
             , selectedDocument             = Nothing
             , draft                        = emptyEditorDraft
+            , draftBodyDirty               = False
+            , draftMetaDirty               = False
+            , hasPendingEditorBody         = False
+            , lastBeforeUnloadGuard        = False
+            , previewDebounceSeq           = 0
+            , hasCachedPreview             = False
             , cachedPreviewSource          = ""
             , cachedPreviewBlocks          = []
             , storedDrafts                 = Map.empty
@@ -1412,6 +1443,11 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , restoringRevisionDoc         = Nothing
     , selectedDocument             = Nothing
     , draft                        = emptyEditorDraft
+    , draftBodyDirty               = False
+    , draftMetaDirty               = False
+    , hasPendingEditorBody         = False
+    , previewDebounceSeq           = state.previewDebounceSeq + 1
+    , hasCachedPreview             = False
     , cachedPreviewSource          = ""
     , cachedPreviewBlocks          = []
     , storedDrafts                 = Map.empty
@@ -1645,24 +1681,79 @@ mergeDraftAfterSave sentDraft savedDraft currentDraft = EditorDraft
             else currentDraft.tagsInput
     }
 
+-- | 保存済み 'Document' の本文と現在の 'EditorDraft' 本文に差分があるか判定する。
+isDraftBodyDirty :: Document -> EditorDraft -> Bool
+isDraftBodyDirty doc currentDraft =
+    not (isTrashed doc) && currentDraft.body /= doc.body
+
+-- | 保存済み 'Document' のメタデータと現在の 'EditorDraft' メタデータに差分があるか判定する。
+-- 本文比較を行わないため、数 MB の文書編集中にタイトル・フォルダ・タグを入力しても O(1) で判定できる。
+isDraftMetaDirty :: Document -> EditorDraft -> Bool
+isDraftMetaDirty doc currentDraft
+    | isTrashed doc = False
+    | otherwise =
+        currentDraft.format /= doc.format
+            || mkDocumentTitle currentDraft.titleInput /= Right doc.title
+            || parseFolderInput currentDraft.folderInput /= Right doc.folder
+            || parseTagsInput currentDraft.tagsInput /= Right doc.tags
+
 -- | 保存済み 'Document' と現在の 'EditorDraft' を比較し、未保存変更があるか判定する。
 -- ゴミ箱内の文書は読み取り専用のため常に 'False' を返す。
 -- タイトル・フォルダ・タグに未検証/不正な入力がある場合も変更あり ('True') とみなす。
 isDraftDirty :: Document -> EditorDraft -> Bool
 isDraftDirty doc currentDraft
     | isTrashed doc = False
-    | otherwise =
-        currentDraft.body /= doc.body
-            || currentDraft.format /= doc.format
-            || mkDocumentTitle currentDraft.titleInput /= Right doc.title
-            || parseFolderInput currentDraft.folderInput /= Right doc.folder
-            || parseTagsInput currentDraft.tagsInput /= Right doc.tags
+    | otherwise     = isDraftBodyDirty doc currentDraft || isDraftMetaDirty doc currentDraft
 
--- | 現在選択中の文書に未保存変更があるかどうかを返す。
+-- | 現在選択中の文書に未保存変更があるかどうかを増分管理キャッシュから O(1) で返す。
 isCurrentDocumentDirty :: ClientState -> Bool
-isCurrentDocumentDirty state = case state.selectedDocument of
-    Nothing  -> False
-    Just doc -> isDraftDirty doc state.draft
+isCurrentDocumentDirty state =
+    state.hasPendingEditorBody || state.draftBodyDirty || state.draftMetaDirty
+
+-- | 本文・メタデータ双方のダーティキャッシュを再計算しつつ、CodeMirror 側の未同期本文フラグは維持する。
+-- エディタをリセットしない保存・バックグラウンド同期完了時に、通信中の追加入力による未保存状態を保護する。
+syncDirtyFlagsKeepPending :: ClientState -> ClientState
+syncDirtyFlagsKeepPending state = case state.selectedDocument of
+    Nothing  -> clearDirtyFlags state
+    Just doc -> state
+        { draftBodyDirty = isDraftBodyDirty doc state.draft
+        , draftMetaDirty = isDraftMetaDirty doc state.draft
+        }
+
+-- | 本文・メタデータ双方のダーティキャッシュを選択中ドキュメントとドラフトから再計算する。
+syncAllDirtyFlags :: ClientState -> ClientState
+syncAllDirtyFlags state = case state.selectedDocument of
+    Nothing  -> clearDirtyFlags state
+    Just doc -> state
+        { draftBodyDirty       = isDraftBodyDirty doc state.draft
+        , draftMetaDirty       = isDraftMetaDirty doc state.draft
+        , hasPendingEditorBody = False
+        }
+
+-- | 本文ダーティキャッシュのみを再計算し、メタデータ側の再検証を避ける。
+syncBodyDirtyFlag :: ClientState -> ClientState
+syncBodyDirtyFlag state = case state.selectedDocument of
+    Nothing  -> clearDirtyFlags state
+    Just doc -> state
+        { draftBodyDirty       = isDraftBodyDirty doc state.draft
+        , hasPendingEditorBody = False
+        }
+
+-- | メタデータダーティキャッシュのみを再計算し、数 MB 本文の比較を回避する。
+syncMetaDirtyFlag :: ClientState -> ClientState
+syncMetaDirtyFlag state = case state.selectedDocument of
+    Nothing  -> clearDirtyFlags state
+    Just doc -> state
+        { draftMetaDirty = isDraftMetaDirty doc state.draft
+        }
+
+-- | ダーティキャッシュおよび未同期本文フラグをすべてクリアする。
+clearDirtyFlags :: ClientState -> ClientState
+clearDirtyFlags state = state
+    { draftBodyDirty       = False
+    , draftMetaDirty       = False
+    , hasPendingEditorBody = False
+    }
 
 -- | 未保存変更または保存・同期・削除・復元通信中のためブラウザ離脱確認 (@beforeunload@) を
 -- 有効にすべき状態か判定する。
@@ -1723,7 +1814,7 @@ applyExtensionById exts targetId state
         Just ext ->
             let nextBody :: DocumentBody
                 nextBody = ext.transformBuffer state.draft.body
-            in  state
+            in  syncBodyDirtyFlag state
                     { draft             = setDraftBody nextBody state.draft
                     , editorSyncVersion = state.editorSyncVersion + 1
                     , editorStats       = computeTextStats (toText nextBody)
@@ -1757,7 +1848,7 @@ applyExtensionCommand exts targetExtId targetCmdId state =
                     Left err -> Left err
                     Right res ->
                         let nextState :: ClientState
-                            nextState = state
+                            nextState = syncBodyDirtyFlag state
                                 { draft             = setDraftBody res.nextBody state.draft
                                 , editorSyncVersion = state.editorSyncVersion + 1
                                 , editorStats       = computeTextStats (toText res.nextBody)
@@ -1928,13 +2019,13 @@ applyDraftsLoaded msgs (Right drafts) state = case currentUserId state of
             baseState :: ClientState
             baseState = state { storedDrafts = mergedMap }
         in  case state.selectedDocument of
-                Just doc | not (isDraftDirty doc state.draft) ->
+                Just doc | not (isCurrentDocumentDirty state || isDraftDirty doc state.draft) ->
                     case reconcileDocumentWithDraft doc (Map.lookup doc.id mergedMap) of
                         NoLocalDraft -> baseState
                         RedundantLocalDraft ->
                             baseState { storedDrafts = Map.delete doc.id mergedMap }
                         RestoreLocalDraft sd ->
-                            baseState
+                            syncAllDirtyFlags baseState
                                 { draft              = editorDraftFromStored sd
                                 , editorSyncVersion  = baseState.editorSyncVersion + 1
                                 , editorStats        = computeTextStats (toText sd.body)
@@ -2026,7 +2117,7 @@ applyDocumentLoaded msgs reqId result state
         Right doc ->
             case reconcileDocumentWithDraft doc (Map.lookup doc.id state.storedDrafts) of
                 RestoreLocalDraft sd ->
-                    state
+                    syncAllDirtyFlags state
                         { openingDocumentId  = Nothing
                         , autoOpeningDraftId = Nothing
                         , selectedDocument   = Just doc
@@ -2046,7 +2137,7 @@ applyDocumentLoaded msgs reqId result state
                         , statusNotice       = Just msgs.noticeDraftRestored
                         }
                 PromptStaleLocalDraft sd ->
-                    state
+                    clearDirtyFlags state
                         { openingDocumentId  = Nothing
                         , autoOpeningDraftId = Nothing
                         , selectedDocument   = Just doc
@@ -2066,7 +2157,7 @@ applyDocumentLoaded msgs reqId result state
                         , statusNotice       = Nothing
                         }
                 RedundantLocalDraft ->
-                    state
+                    clearDirtyFlags state
                         { openingDocumentId  = Nothing
                         , autoOpeningDraftId = Nothing
                         , selectedDocument   = Just doc
@@ -2087,7 +2178,7 @@ applyDocumentLoaded msgs reqId result state
                         , statusNotice       = Nothing
                         }
                 NoLocalDraft ->
-                    state
+                    clearDirtyFlags state
                         { openingDocumentId  = Nothing
                         , autoOpeningDraftId = Nothing
                         , selectedDocument   = Just doc
@@ -2147,7 +2238,7 @@ applyDocumentCreated _ (Right doc) state =
             if length remaining == length state.documentSummaries
                 then state.totalDocuments + 1
                 else state.totalDocuments
-    in  state
+    in  clearDirtyFlags state
             { documentSummaries  = summary : remaining
             , totalDocuments     = nextTotal
             , isCreatingDocument = False
@@ -2261,7 +2352,7 @@ applyDocumentSaved msgs savedId result state = case state.savingDocument of
                     nextStalePrompt :: Maybe StoredDraft
                     nextStalePrompt =
                         if isSameSelected then Nothing else state.staleDraftPrompt
-                in  state
+                in  (if isSameSelected then syncDirtyFlagsKeepPending else id) state
                         { savingDocument     = Nothing
                         , documentSummaries  = nextSummaries
                         , selectedDocument   = if isSameSelected then Just doc else state.selectedDocument
@@ -2307,7 +2398,7 @@ applyDocumentSoftDeleted msgs targetId result state = case result of
 
             wasSelected :: Bool
             wasSelected = fmap (.id) state.selectedDocument == Just targetId
-        in  state
+        in  (if wasSelected then clearDirtyFlags else id) state
                 { mutatingDocumentId = Nothing
                 , documentSummaries  = nextSummaries
                 , totalDocuments     = nextTotal
@@ -2357,7 +2448,7 @@ applyDocumentRestored msgs targetId result state = case result of
 
             wasSelected :: Bool
             wasSelected = fmap (.id) state.selectedDocument == Just targetId
-        in  state
+        in  (if wasSelected then clearDirtyFlags else id) state
                 { mutatingDocumentId = Nothing
                 , documentSummaries  = nextSummaries
                 , totalDocuments     = nextTotal
@@ -2390,7 +2481,7 @@ applyDocumentPermanentlyDeleted msgs targetId result state = case result of
 
             wasSelected :: Bool
             wasSelected = fmap (.id) state.selectedDocument == Just targetId
-        in  state
+        in  (if wasSelected then clearDirtyFlags else id) state
                 { mutatingDocumentId     = Nothing
                 , confirmPermanentDelete = Nothing
                 , documentSummaries      = remaining
@@ -2582,7 +2673,7 @@ applyRevisionRestored msgs targetId result state
                     , selectedRevision  = if isSameSelected then Just doc.revision else state.revisionHistory.selectedRevision
                     , revisionDetail    = if isSameSelected then Nothing else state.revisionHistory.revisionDetail
                     }
-            in  state
+            in  (if isSameSelected then clearDirtyFlags else id) state
                     { restoringRevisionDoc = Nothing
                     , documentSummaries    = nextSummaries
                     , selectedDocument     = if isSameSelected then Just doc else state.selectedDocument
@@ -2610,19 +2701,46 @@ applyRevisionRestored msgs targetId result state
                 , lastError            = Just (formatApiClientError msgs err)
                 }
 
+-- | エディタから届いた本文イベントの送信元 (@docId@, @syncVersion@) が現在の選択文書と整合するか検証する。
+-- @Nothing@ のフィールドは検証を省略し、指定がある場合のみ厳密一致を要求する。
+matchesEditorOrigin :: Document -> ClientState -> Maybe Text -> Maybe Int -> Bool
+matchesEditorOrigin doc state mDocId mSyncVer =
+    let docMatches :: Bool
+        docMatches = case mDocId of
+            Nothing  -> True
+            Just did -> did == toText doc.id
+
+        verMatches :: Bool
+        verMatches = case mSyncVer of
+            Nothing  -> True
+            Just ver -> ver == state.editorSyncVersion
+    in  docMatches && verMatches
+
 -- | CodeMirror 6 から受信したイベントを状態へ純粋に反映する (保存ショートカット実行は MVU 側で処理)。
 applyEditorEvent :: EditorEvent -> ClientState -> ClientState
 applyEditorEvent evt state = case evt of
-    EvtBodyChanged nextBodyText stats ->
+    EvtBodyDirty stats mDocId mSyncVer ->
         case state.selectedDocument of
-            Just doc | not (isTrashed doc) ->
-                state
-                    { draft        = setDraftBody (DocumentBody nextBodyText) state.draft
-                    , editorStats  = stats
-                    , statusNotice = Nothing
-                    }
+            Just doc
+                | not (isTrashed doc) && matchesEditorOrigin doc state mDocId mSyncVer ->
+                    state
+                        { hasPendingEditorBody = True
+                        , editorStats          = stats
+                        , statusNotice         = Nothing
+                        }
             _ ->
-                state { editorStats = stats }
+                state
+    EvtBodyChanged nextBodyText stats mDocId mSyncVer ->
+        case state.selectedDocument of
+            Just doc
+                | not (isTrashed doc) && matchesEditorOrigin doc state mDocId mSyncVer ->
+                    syncBodyDirtyFlag state
+                        { draft        = setDraftBody (DocumentBody nextBodyText) state.draft
+                        , editorStats  = stats
+                        , statusNotice = Nothing
+                        }
+            _ ->
+                state
     EvtCursorMoved stats ->
         state { editorStats = stats }
     EvtSaveShortcut ->
@@ -2658,15 +2776,97 @@ dismissError state = state { lastError = Nothing }
 dismissNotice :: ClientState -> ClientState
 dismissNotice state = state { statusNotice = Nothing }
 
+-- | 分割プレビュー更新のデバウンス待機時間 (ミリ秒)。
+splitPreviewDebounceMs :: Int
+splitPreviewDebounceMs = 350
+
+-- | CodeMirror 6 側でデバウンス待ちの未同期本文を、実行前に同期回収すべきアクションかを判定する。
+requiresPendingBodyFlush :: ClientAction -> Bool
+requiresPendingBodyFlush action = case action of
+    SaveCurrentDocument             -> True
+    EditorEventReceived EvtSaveShortcut -> True
+    SetEditorViewMode ModePreview   -> True
+    SetEditorViewMode ModeSplit     -> True
+    ExportCurrentDocument           -> True
+    RunExtensionCommand{}           -> True
+    ApplyExtension{}                -> True
+    UpdateDraftFormat{}             -> True
+    RequestOpenDocument{}           -> True
+    RequestCreateDocument           -> True
+    RequestStatusFilter{}           -> True
+    ReturnToList                    -> True
+    RequestImportDocument           -> True
+    RecoverOrphanedDraft            -> True
+    ApplyConflictLocalCopy{}        -> True
+    RecoverConflictAsNewDocument{}  -> True
+    RequestLogout                   -> True
+    _                               -> False
+
+-- | プレビューキャッシュの再同期が必要なアクションかを判定する。
+-- カーソル移動・検索語変更・パネル開閉など本文や表示モードに影響しないアクションでは
+-- @cachedPreviewSource == rawBody@ の全文比較すら実行しない。
+mayAffectPreview :: ClientAction -> Bool
+mayAffectPreview action = case action of
+    EditorEventReceived EvtCursorMoved{}  -> False
+    EditorEventReceived EvtHistoryState{} -> False
+    EditorEventReceived EvtSearchStatus{} -> False
+    EditorEventReceived EvtBodyDirty{}    -> False
+    EditorEventReceived EvtOpenSearch{}   -> False
+    EditorEventReceived EvtCloseSearch    -> False
+    EditorEventReceived EvtSaveShortcut   -> False
+    FlushSplitPreview{}                   -> False
+    UpdateSearchQuery{}                   -> False
+    UpdateReplaceText{}                   -> False
+    ToggleSearchPanel{}                   -> False
+    ToggleReplaceRow                      -> False
+    CloseSearchPanel                      -> False
+    ToggleSearchCaseSensitive             -> False
+    ToggleSearchWholeWord                 -> False
+    ToggleSearchRegex                     -> False
+    FindNextMatch                         -> False
+    FindPrevMatch                         -> False
+    ToggleDisplaySettings                 -> False
+    SetThemeMode{}                        -> False
+    SetEditorFontSize{}                   -> False
+    ToggleMetadataPanel                   -> False
+    ToggleExtensionsPanel                 -> False
+    UpdateListSearchInput{}               -> False
+    UpdateDraftTitle{}                    -> False
+    UpdateDraftFolder{}                   -> False
+    UpdateDraftTags{}                     -> False
+    DraftStorageEventReceived{}           -> False
+    _                                     -> True
+
 -- | Miso の MVU 更新関数。純粋な状態更新・認証状態管理・API 呼び出し・CodeMirror 6 コマンド送出を調停し、
 -- 未保存変更や保存通信状態の遷移に応じてブラウザの @beforeunload@ 離脱確認ガードを自動同期する。
 updateClient :: ClientEnv -> ClientAction -> Effect () () ClientState ClientAction
 updateClient env action = do
-    prevGuard <- shouldGuardUnload <$> get
-    updateClientCore env action
-    modify syncPreviewCache
-    nextGuard <- shouldGuardUnload <$> get
-    when (prevGuard /= nextGuard) $
+    st0 <- get
+    let prevGuard :: Bool
+        prevGuard = st0.lastBeforeUnloadGuard
+    if st0.hasPendingEditorBody && requiresPendingBodyFlush action
+        then io (PendingBodySynced action <$> env.consumePendingBody)
+        else do
+            updateClientCore env action
+            stAfter <- get
+            case action of
+                EditorEventReceived EvtBodyChanged{}
+                    | stAfter.editorViewMode == ModeSplit
+                        && stAfter.draft.format == FormatMarkdown
+                        && isJust stAfter.selectedDocument -> do
+                        let nextSeq :: Int
+                            nextSeq = stAfter.previewDebounceSeq + 1
+                        modify (\ s -> s { previewDebounceSeq = nextSeq })
+                        io $ do
+                            env.delayMs splitPreviewDebounceMs
+                            pure (FlushSplitPreview nextSeq)
+                _ ->
+                    when (mayAffectPreview action) (modify syncPreviewCache)
+    stFinal <- get
+    let nextGuard :: Bool
+        nextGuard = shouldGuardUnload stFinal
+    when (prevGuard /= nextGuard) $ do
+        modify (\ s -> s { lastBeforeUnloadGuard = nextGuard })
         io_ (env.offlineStore.setBeforeUnloadGuard nextGuard)
 
 -- | プレビュー表示中かつ本文が変更された場合のみ Markdown パース結果をキャッシュ更新する。
@@ -2674,19 +2874,21 @@ updateClient env action = do
 syncPreviewCache :: ClientState -> ClientState
 syncPreviewCache state
     | isNothing state.selectedDocument =
-        if Txt.null state.cachedPreviewSource && null state.cachedPreviewBlocks
+        if not state.hasCachedPreview && Txt.null state.cachedPreviewSource && null state.cachedPreviewBlocks
             then state
             else state
-                { cachedPreviewSource = ""
+                { hasCachedPreview    = False
+                , cachedPreviewSource = ""
                 , cachedPreviewBlocks = []
                 }
     | state.editorViewMode == ModeEdit || state.draft.format /= FormatMarkdown =
         state
-    | state.cachedPreviewSource == rawBody =
+    | state.hasCachedPreview && state.cachedPreviewSource == rawBody =
         state
     | otherwise =
         state
-            { cachedPreviewSource = rawBody
+            { hasCachedPreview    = True
+            , cachedPreviewSource = rawBody
             , cachedPreviewBlocks = parseMarkdown rawBody
             }
   where
@@ -3180,7 +3382,7 @@ updateClientCore env action = case action of
                     then
                         let resetDraft :: EditorDraft
                             resetDraft = maybe emptyEditorDraft draftFromDocument s.selectedDocument
-                        in  base
+                        in  clearDirtyFlags base
                                 { draft             = resetDraft
                                 , editorSyncVersion = s.editorSyncVersion + 1
                                 , editorStats       = computeTextStats (toText resetDraft.body)
@@ -3194,13 +3396,13 @@ updateClientCore env action = case action of
     CancelPendingNavigation ->
         modify (\ s -> s { pendingNavigation = Nothing })
     UpdateDraftTitle txt -> do
-        modify $ \ st -> st
+        modify $ \ st -> syncMetaDirtyFlag st
             { draft        = setDraftTitle txt st.draft
             , statusNotice = Nothing
             }
         syncLocalDraftForCurrentState
     UpdateDraftFormat nextFmt -> do
-        modify $ \ st -> st
+        modify $ \ st -> syncMetaDirtyFlag st
             { draft          = setDraftFormat nextFmt st.draft
             , editorViewMode = normalizeViewMode nextFmt st.editorViewMode
             , statusNotice   = Nothing
@@ -3208,13 +3410,13 @@ updateClientCore env action = case action of
         syncLocalDraftForCurrentState
         syncEditorFromCurrentState False
     UpdateDraftFolder txt -> do
-        modify $ \ st -> st
+        modify $ \ st -> syncMetaDirtyFlag st
             { draft        = setDraftFolder txt st.draft
             , statusNotice = Nothing
             }
         syncLocalDraftForCurrentState
     UpdateDraftTags txt -> do
-        modify $ \ st -> st
+        modify $ \ st -> syncMetaDirtyFlag st
             { draft        = setDraftTags txt st.draft
             , statusNotice = Nothing
             }
@@ -3300,6 +3502,18 @@ updateClientCore env action = case action of
                     io_ (env.sendEditorCmd CmdFocusSearchInput)
                 EvtCloseSearch   -> io_ (env.sendEditorCmd CmdClearSearch)
                 _                -> pure ()
+    PendingBodySynced nextAction mPending -> do
+        case mPending of
+            Just pending -> do
+                modify (applyEditorEvent (EvtBodyChanged pending.body pending.stats pending.docId pending.syncVersion))
+                modify (\ s -> s { hasPendingEditorBody = False })
+                syncLocalDraftForCurrentState
+            Nothing ->
+                modify (\ s -> s { hasPendingEditorBody = False })
+        updateClientCore env nextAction
+    FlushSplitPreview seqNo -> do
+        st <- get
+        when (st.previewDebounceSeq == seqNo) (modify syncPreviewCache)
     ToggleSearchPanel openReplace -> do
         st <- get
         if st.searchPanel.isOpen && not openReplace
@@ -3800,7 +4014,7 @@ updateClientCore env action = case action of
                             loadedMap :: Map DocumentId StoredDraft
                             loadedMap = Map.fromList [ (sd.docId, sd) | sd <- ownedDrafts ]
                         case stBefore.selectedDocument of
-                            Just doc | not (isDraftDirty doc stBefore.draft) ->
+                            Just doc | not (isCurrentDocumentDirty stBefore || isDraftDirty doc stBefore.draft) ->
                                 case reconcileDocumentWithDraft doc (Map.lookup doc.id (Map.union stBefore.storedDrafts loadedMap)) of
                                     RedundantLocalDraft ->
                                         io_ (env.draftStorage.deleteStoredDraft doc.id)
@@ -3839,7 +4053,7 @@ updateClientCore env action = case action of
                     && isNothing st.savingDocument -> do
                     let restoredDraft :: EditorDraft
                         restoredDraft = editorDraftFromStored sd
-                    modify $ \ s -> s
+                    modify $ \ s -> syncAllDirtyFlags s
                         { draft              = restoredDraft
                         , editorSyncVersion  = s.editorSyncVersion + 1
                         , editorStats        = computeTextStats (toText restoredDraft.body)
@@ -3871,7 +4085,7 @@ updateClientCore env action = case action of
                         else do
                             let serverDraft :: EditorDraft
                                 serverDraft = draftFromDocument doc
-                            modify $ \ s -> s
+                            modify $ \ s -> clearDirtyFlags s
                                 { draft              = serverDraft
                                 , storedDrafts       = Map.delete doc.id s.storedDrafts
                                 , draftSyncState     = DraftSyncIdle
@@ -4320,7 +4534,7 @@ updateClientCore env action = case action of
                                 else stBefore.draft
 
                         stillDirty :: Bool
-                        stillDirty = isSameSelected && isDraftDirty doc mergedDraft
+                        stillDirty = isSameSelected && (stBefore.hasPendingEditorBody || isDraftDirty doc mergedDraft)
 
                         -- 同期通信中に実質ペイロードが異なる新しい未同期保存が積まれていた場合は削除せず最新 baseRevision へ引き継ぐ
                         mSupersededPending :: Maybe PendingSyncSave
@@ -4390,7 +4604,7 @@ updateClientCore env action = case action of
                                     if any (\ item -> item.id == docId || item.id == doc.id) s.documentSummaries
                                         then summary : filter (\ item -> item.id /= docId && item.id /= doc.id) s.documentSummaries
                                         else s.documentSummaries
-                        in  s
+                        in  (if isSameSelected then syncDirtyFlagsKeepPending else id) s
                                 { syncingDocId       = Nothing
                                 , syncingItem        = Nothing
                                 , syncSkippedDocIds  = Set.delete docId (Set.delete doc.id s.syncSkippedDocIds)
@@ -4739,7 +4953,7 @@ updateClientCore env action = case action of
                                     if any (\ item -> item.id == doc.id) s.documentSummaries
                                         then summary : filter (\ item -> item.id /= doc.id) s.documentSummaries
                                         else s.documentSummaries
-                        in  s
+                        in  (if shouldOpenOrSync then clearDirtyFlags else id) s
                                 { conflictMerge      = Nothing
                                 , syncConflicts      = Map.delete doc.id s.syncConflicts
                                 , pendingSaves       = Map.delete doc.id s.pendingSaves
@@ -5086,7 +5300,7 @@ updateClientCore env action = case action of
 
                 removedCount :: Int
                 removedCount = length s.documentSummaries - length remaining
-            in  s
+            in  (if wasSelected then clearDirtyFlags else id) s
                     { documentSummaries  = remaining
                     , totalDocuments     = max 0 (s.totalDocuments - removedCount)
                     , cachedDocuments    = Map.delete docId s.cachedDocuments
@@ -5315,7 +5529,7 @@ updateClientCore env action = case action of
                     createLocalOfflineDocument
                 _ -> pure ()
         NavSwitchStatus nextStatus -> do
-            modify $ \ s -> s
+            modify $ \ s -> clearDirtyFlags s
                 { filterState        = setFilterStatus nextStatus s.filterState
                 , openingDocumentId  = Nothing
                 , autoOpeningDraftId = Nothing
@@ -5338,7 +5552,7 @@ updateClientCore env action = case action of
             modify $ \ s ->
                 let resetDraft :: EditorDraft
                     resetDraft = maybe emptyEditorDraft draftFromDocument s.selectedDocument
-                in  s
+                in  clearDirtyFlags s
                         { draft              = resetDraft
                         , draftSyncState     = DraftSyncIdle
                         , restoredDraftDocId = Nothing
@@ -5412,7 +5626,7 @@ updateClientCore env action = case action of
         st <- get
         case (currentUserId st, st.selectedDocument) of
             (Just uid, Just doc) | not (isTrashed doc) ->
-                if isDraftDirty doc st.draft
+                if st.draftBodyDirty || st.draftMetaDirty
                     then do
                         let provisional :: StoredDraft
                             provisional = toStoredDraft uid doc st.draft doc.updatedAt
@@ -5511,7 +5725,7 @@ updateClientCore env action = case action of
     applyConflictToEditor baseDoc conflict = do
         let localDraft :: EditorDraft
             localDraft = draftFromPendingSave conflict.localSave
-        modify $ \ s -> s
+        modify $ \ s -> syncAllDirtyFlags s
             { openingDocumentId   = Nothing
             , autoOpeningDraftId  = Nothing
             , selectedDocument    = Just baseDoc
@@ -5614,7 +5828,7 @@ updateClientCore env action = case action of
 
                             nextQueue :: Map DocumentId PendingSyncSave
                             nextQueue = enqueuePendingSave pendingItem st.pendingSaves
-                        modify $ \ s -> s
+                        modify $ \ s -> (if isSameSelected then syncDirtyFlagsKeepPending else id) s
                             { selectedDocument   = if isSameSelected then Just localDoc else s.selectedDocument
                             , draft              = mergedDraft
                             , documentSummaries  = nextSummaries
@@ -5868,6 +6082,11 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , restoringRevisionDoc         = Nothing
     , selectedDocument             = Nothing
     , draft                        = emptyEditorDraft
+    , draftBodyDirty               = False
+    , draftMetaDirty               = False
+    , hasPendingEditorBody         = False
+    , previewDebounceSeq           = state.previewDebounceSeq + 1
+    , hasCachedPreview             = False
     , cachedPreviewSource          = ""
     , cachedPreviewBlocks          = []
     , storedDrafts                 = Map.empty
@@ -5934,6 +6153,11 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , restoringRevisionDoc         = Nothing
     , selectedDocument             = Nothing
     , draft                        = emptyEditorDraft
+    , draftBodyDirty               = False
+    , draftMetaDirty               = False
+    , hasPendingEditorBody         = False
+    , previewDebounceSeq           = state.previewDebounceSeq + 1
+    , hasCachedPreview             = False
     , cachedPreviewSource          = ""
     , cachedPreviewBlocks          = []
     , storedDrafts                 = Map.empty
@@ -6138,7 +6362,7 @@ normalizeViewMode FormatPlainText _    = ModeEdit
 normalizeViewMode FormatMarkdown  mode = mode
 
 clearSelectedDocumentState :: ClientState -> ClientState
-clearSelectedDocumentState s = s
+clearSelectedDocumentState s = clearDirtyFlags s
     { selectedDocument    = Nothing
     , draft               = emptyEditorDraft
     , editorStats         = emptyEditorStats

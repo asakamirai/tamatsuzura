@@ -13,6 +13,7 @@ module TamaTsuzura.Client.Ffi
     , fetchRaw
     , readConfiguredApiBaseUrl
     , readLocationPathname
+    , delayMs
     ) where
 
 import           Data.Aeson            (FromJSON(..), ToJSON(..))
@@ -120,6 +121,10 @@ foreign import javascript unsafe
 foreign import javascript unsafe
     "(() => { if (typeof window !== 'undefined' && window.location && typeof window.location.pathname === 'string') { return window.location.pathname; } return ''; })()"
     jsReadLocationPathname :: IO JSVal
+
+foreign import javascript safe
+    "new Promise((resolve) => setTimeout(resolve, Math.max(0, $1)))"
+    jsDelayMs :: Int -> IO ()
 #endif
 
 -- | ブラウザの Fetch API 経由で生 HTTP リクエストを実行する。
@@ -168,4 +173,13 @@ readLocationPathname = do
         Just txt -> txt
 #else
 readLocationPathname = pure ""
+#endif
+
+-- | 指定ミリ秒だけ待機する (ブラウザ Wasm 実行時は @setTimeout@ による非同期待機)。
+-- ネイティブテスト環境ではデバウンス動作の単体テストを遅延なく検証できるよう即座に完了する。
+delayMs :: Int -> IO ()
+#ifdef WASM
+delayMs = jsDelayMs
+#else
+delayMs _ms = pure ()
 #endif

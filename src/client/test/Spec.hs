@@ -177,8 +177,10 @@ import           TamaTsuzura.Client.EditorBridge
     , EditorSearchStatus(..)
     , EditorStats(..)
     , EditorSyncPayload(..)
+    , PendingEditorBody(..)
     , computeTextStats
     , decodeEditorEventJson
+    , decodePendingBodyJson
     , emptyEditorStats
     , encodeEditorCommandJson
     )
@@ -847,10 +849,12 @@ spec = do
                 afterLoadB = applyDocumentLoaded jaMessages docB.id (Right docB) afterStale
 
                 edited :: ClientState
-                edited = afterLoadB
-                    { draft          = withDraftBody (DocumentBody "更新本文") afterLoadB.draft
-                    , savingDocument = Just (docB.id, withDraftBody (DocumentBody "更新本文") afterLoadB.draft)
-                    }
+                edited =
+                    let modified :: ClientState
+                        modified = applyEditorEvent (EvtBodyChanged "更新本文" emptyEditorStats Nothing Nothing) afterLoadB
+                    in  modified
+                            { savingDocument = Just (docB.id, modified.draft)
+                            }
 
                 savedDocB :: Document
                 savedDocB = withDocBody (DocumentBody "更新本文") docB
@@ -979,7 +983,7 @@ spec = do
                 stats = EditorStats 3 12 2 5
 
                 afterBody :: ClientState
-                afterBody = applyEditorEvent (EvtBodyChanged "新しい本文" stats) base
+                afterBody = applyEditorEvent (EvtBodyChanged "新しい本文" stats Nothing Nothing) base
 
                 afterSearchOpen :: ClientState
                 afterSearchOpen = applyEditorEvent (EvtOpenSearch True) afterBody
@@ -994,7 +998,7 @@ spec = do
                 trashed = base { selectedDocument = Just (withDocDeletedAt (Just sampleUtcTime) doc) }
 
                 trashedAfterBody :: ClientState
-                trashedAfterBody = applyEditorEvent (EvtBodyChanged "改ざん" stats) trashed
+                trashedAfterBody = applyEditorEvent (EvtBodyChanged "改ざん" stats Nothing Nothing) trashed
             afterBody.draft.body `shouldBe` DocumentBody "新しい本文"
             afterBody.editorStats `shouldBe` stats
             afterSearchOpen.searchPanel.isOpen `shouldBe` True
@@ -1096,6 +1100,7 @@ spec = do
                 dirtyState = authBase
                     { selectedDocument = Just docA
                     , draft            = withDraftBody (DocumentBody "未保存編集") (draftFromDocument docA)
+                    , draftBodyDirty   = True
                     , mobilePane       = PaneEditor
                     }
             -- Requesting another doc while dirty prompts confirmation without firing HTTP requests
@@ -1283,7 +1288,7 @@ spec = do
                 `shouldBe` Right (EvtSearchStatus (EditorSearchStatus 5 2 Nothing))
             decodeEditorEventJson
                 "{\"type\":\"bodyChanged\",\"body\":\"abc\",\"stats\":{\"lineCount\":1,\"charCount\":3,\"cursorLine\":1,\"cursorCol\":4}}"
-                `shouldBe` Right (EvtBodyChanged "abc" (EditorStats 1 3 1 4))
+                `shouldBe` Right (EvtBodyChanged "abc" (EditorStats 1 3 1 4) Nothing Nothing)
             decodeEditorEventJson "{\"type\":\"unknownEvent\"}" `shouldSatisfy` isLeftEither
             decodeEditorEventJson "{broken" `shouldSatisfy` isLeftEither
 
@@ -1644,7 +1649,7 @@ spec = do
             -- EvtCursorMoved preserves cache, EvtBodyChanged updates cache, EvtOpenSearch focuses input
             (s5, _) <- runActionQueue env [EditorEventReceived (EvtCursorMoved (EditorStats 3 10 3 4))] s4
             s5.cachedPreviewSource `shouldBe` "# メモ化\n\nテスト"
-            (s6, _) <- runActionQueue env [EditorEventReceived (EvtBodyChanged "# 更新後" (EditorStats 1 5 1 6))] s5
+            (s6, _) <- runActionQueue env [EditorEventReceived (EvtBodyChanged "# 更新後" (EditorStats 1 5 1 6) Nothing Nothing)] s5
             s6.cachedPreviewSource `shouldBe` "# 更新後"
             s6.cachedPreviewBlocks `shouldBe` parseMarkdown "# 更新後"
 
@@ -2298,7 +2303,7 @@ spec = do
                     }
 
             -- Editing body queues local draft and marks pending
-            (sEdited, _) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "編集中1" (EditorStats 1 4 1 5))) base
+            (sEdited, _) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "編集中1" (EditorStats 1 4 1 5) Nothing Nothing)) base
             sEdited.draftSyncState `shouldBe` DraftSyncPending
             Map.member doc.id sEdited.storedDrafts `shouldBe` True
             saved1 <- readIORef savedDraftsRef
@@ -2310,7 +2315,7 @@ spec = do
             sConfirmed.draftSyncState `shouldBe` DraftSyncSaved sampleLaterUtcTime
 
             -- Reverting body back to server version deletes local draft
-            (sReverted, _) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged (toText doc.body) (EditorStats 2 8 1 1))) sConfirmed
+            (sReverted, _) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged (toText doc.body) (EditorStats 2 8 1 1) Nothing Nothing)) sConfirmed
             sReverted.draftSyncState `shouldBe` DraftSyncIdle
             Map.member doc.id sReverted.storedDrafts `shouldBe` False
             readIORef deletedIdsRef >>= (`shouldBe` [doc.id])
@@ -2536,6 +2541,7 @@ spec = do
                 dirtyWithOrphan = sOrphaned
                     { selectedDocument = Just doc
                     , draft            = withDraftBody (DocumentBody "他文書編集") (draftFromDocument doc)
+                    , draftBodyDirty   = True
                     }
             (sOrphanGuard, _) <- runUpdateStep env RecoverOrphanedDraft dirtyWithOrphan
             sOrphanGuard.pendingNavigation `shouldBe` Just NavRecoverOrphanedDraft
@@ -2585,6 +2591,7 @@ spec = do
                 activeState = authBase
                     { selectedDocument = Just doc
                     , draft            = withDraftBody (DocumentBody "エクスポート本文") (draftFromDocument doc)
+                    , draftBodyDirty   = True
                     , filterState      = defaultFilterState
                         { selectedFolder = Just folderVal
                         , selectedTag    = Just tagVal
@@ -2868,6 +2875,7 @@ spec = do
                 aliceDirty = (mkAuthenticatedStateFor aliceSession)
                     { selectedDocument = Just docAlice
                     , draft            = editorDraftFromStored sdAlice
+                    , draftBodyDirty   = True
                     , storedDrafts     = Map.singleton docAlice.id sdAlice
                     }
             (sLogoutGuard, actsGuard) <- runUpdateStep env RequestLogout aliceDirty
@@ -4250,7 +4258,7 @@ spec = do
             -- Edit and save offline -> updates pending item while preserving isLocalCreate = True
             (sEdited, _) <- runActionQueue env
                 [ UpdateDraftTitle "オフライン作成タイトル"
-                , EditorEventReceived (EvtBodyChanged "オフライン本文" emptyEditorStats)
+                , EditorEventReceived (EvtBodyChanged "オフライン本文" emptyEditorStats Nothing Nothing)
                 , SaveCurrentDocument
                 ]
                 sCreated
@@ -4719,6 +4727,7 @@ spec = do
                 dirtyState = authBase
                     { selectedDocument = Just doc
                     , draft            = withDraftBody (DocumentBody "別の未保存編集") (draftFromDocument doc)
+                    , draftBodyDirty   = True
                     , syncConflicts    = Map.singleton doc.id conflict
                     }
 
@@ -5569,6 +5578,132 @@ spec = do
             offlineHtml `shouldSatisfy` Txt.isInfixOf "tt-user-pill"
             offlineHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-user-pill-btn")
 
+        it "supports M14 Phase 1: bodyDirty debounce flush, incremental dirty flags, and debounced ModeSplit preview" $ do
+            -- 1. EditorBridge decodes bodyDirty and pending body payloads with docId/syncVersion
+            let dirtyJson :: Text
+                dirtyJson = "{\"type\":\"bodyDirty\",\"stats\":{\"lineCount\":2,\"charCount\":9,\"cursorLine\":2,\"cursorCol\":4},\"docId\":\"doc-m14-p1\",\"syncVersion\":1}"
+            decodeEditorEventJson dirtyJson
+                `shouldBe` Right (EvtBodyDirty (EditorStats 2 9 2 4) (Just "doc-m14-p1") (Just 1))
+            decodePendingBodyJson "" `shouldBe` Nothing
+            decodePendingBodyJson "{\"body\":\"最新の本文\",\"stats\":{\"lineCount\":1,\"charCount\":5,\"cursorLine\":1,\"cursorCol\":6},\"docId\":\"doc-m14-p1\",\"syncVersion\":1}"
+                `shouldBe` Just (PendingEditorBody "最新の本文" (EditorStats 1 5 1 6) (Just "doc-m14-p1") (Just 1))
+
+            -- 2. EvtBodyDirty marks document dirty immediately and flushes pending body before SaveCurrentDocument
+            doc <- mkSampleDocument "doc-m14-p1" "M14P1"
+            authBase <- mkAuthenticatedState
+            guardLogRef <- newIORef ([] :: [Bool])
+            savedBodyRef <- newIORef ("" :: Text)
+            let sOpen :: ClientState
+                sOpen = applyDocumentCreated jaMessages (Right doc) authBase
+            pendingRef <- newIORef (Just (PendingEditorBody "デバウンス中の本文" (EditorStats 1 9 1 10) (Just (toText doc.id)) (Just sOpen.editorSyncVersion)))
+            (baseEnv, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodPut, _) -> do
+                    case req.body >>= Aeson.decodeStrict' of
+                        Just (Aeson.Object obj) -> case Aeson.fromJSON (Aeson.Object obj) :: Aeson.Result UpdateDocumentRequest of
+                            Aeson.Success upd -> writeIORef savedBodyRef (toText upd.body)
+                            Aeson.Error _     -> pure ()
+                        _ -> pure ()
+                    let savedDoc :: Document
+                        savedDoc = withDocBody (DocumentBody "デバウンス中の本文") doc
+                    pure (Right (HttpResponse 200 (encodeStrict savedDoc)))
+                _ -> pure (Right (HttpResponse 200 "{}"))
+            let env :: ClientEnv
+                env = baseEnv
+                    { consumePendingBody = do
+                        mVal <- readIORef pendingRef
+                        writeIORef pendingRef Nothing
+                        pure mVal
+                    , offlineStore = baseEnv.offlineStore
+                        { setBeforeUnloadGuard = \ enabled -> modifyIORef' guardLogRef (\ xs -> xs <> [enabled])
+                        }
+                    }
+
+            -- Stale docId / syncVersion events are ignored so delayed callbacks never corrupt another document
+            let staleDocEvt :: ClientState
+                staleDocEvt = applyEditorEvent (EvtBodyChanged "別文書" emptyEditorStats (Just "other-doc") (Just sOpen.editorSyncVersion)) sOpen
+                staleVerEvt :: ClientState
+                staleVerEvt = applyEditorEvent (EvtBodyChanged "旧バージョン" emptyEditorStats (Just (toText doc.id)) (Just (sOpen.editorSyncVersion + 99))) sOpen
+            staleDocEvt.draft.body `shouldBe` doc.body
+            staleVerEvt.draft.body `shouldBe` doc.body
+
+            -- Trashed document ignores EvtBodyDirty
+            let trashedDoc :: Document
+                trashedDoc = withDocDeletedAt (Just sampleUtcTime) doc
+                sTrashed :: ClientState
+                sTrashed = applyDocumentCreated jaMessages (Right trashedDoc) authBase
+            (applyEditorEvent (EvtBodyDirty emptyEditorStats Nothing Nothing) sTrashed).hasPendingEditorBody `shouldBe` False
+
+            -- First keystroke emits lightweight EvtBodyDirty -> dirty & beforeunload guard immediately True
+            (sDirty, _) <- runUpdateStep env (EditorEventReceived (EvtBodyDirty (EditorStats 1 9 1 10) (Just (toText doc.id)) (Just sOpen.editorSyncVersion))) sOpen
+            sDirty.hasPendingEditorBody `shouldBe` True
+            isCurrentDocumentDirty sDirty `shouldBe` True
+            sDirty.lastBeforeUnloadGuard `shouldBe` True
+            readIORef guardLogRef `shouldReturn` [True]
+
+            -- Clicking Save while body sync is still debounced pulls latest body before PUT
+            (sSaved, _) <- runActionQueue env [SaveCurrentDocument] sDirty
+            readIORef savedBodyRef `shouldReturn` "デバウンス中の本文"
+            sSaved.hasPendingEditorBody `shouldBe` False
+            isCurrentDocumentDirty sSaved `shouldBe` False
+            sSaved.lastBeforeUnloadGuard `shouldBe` False
+
+            -- Saving while a new debounced edit is pending preserves hasPendingEditorBody
+            let sInFlightWithPending :: ClientState
+                sInFlightWithPending = sSaved
+                    { savingDocument       = Just (doc.id, sSaved.draft)
+                    , hasPendingEditorBody = True
+                    }
+                sSavedKeepPending :: ClientState
+                sSavedKeepPending = applyDocumentSaved jaMessages doc.id (Right (withDocBody (DocumentBody "デバウンス中の本文") doc)) sInFlightWithPending
+            sSavedKeepPending.hasPendingEditorBody `shouldBe` True
+            isCurrentDocumentDirty sSavedKeepPending `shouldBe` True
+
+            -- PendingBodySynced Nothing clears hasPendingEditorBody and proceeds with next action
+            (sPendingNothing, _) <- runUpdateStep env (PendingBodySynced (SetEditorViewMode ModePreview) Nothing) sDirty
+            sPendingNothing.hasPendingEditorBody `shouldBe` False
+            sPendingNothing.editorViewMode `shouldBe` ModePreview
+
+            -- 3. Incremental dirty flags track metadata separately from body
+            (sTitleChanged, _) <- runUpdateStep env (UpdateDraftTitle "別タイトル") sSaved
+            sTitleChanged.draftMetaDirty `shouldBe` True
+            sTitleChanged.draftBodyDirty `shouldBe` False
+            isCurrentDocumentDirty sTitleChanged `shouldBe` True
+            (sTitleReverted, _) <- runUpdateStep env (UpdateDraftTitle (toText doc.title)) sTitleChanged
+            sTitleReverted.draftMetaDirty `shouldBe` False
+            isCurrentDocumentDirty sTitleReverted `shouldBe` False
+
+            -- 4. ModeSplit debounces Markdown preview re-parsing via FlushSplitPreview sequence numbers
+            (sSplit, _) <- runUpdateStep env (SetEditorViewMode ModeSplit) sTitleReverted
+            sSplit.hasCachedPreview `shouldBe` True
+            sSplit.cachedPreviewSource `shouldBe` "デバウンス中の本文"
+            (sTyped1, emitted1) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "# 1回目" (EditorStats 1 5 1 6) Nothing Nothing)) sSplit
+            -- Preview cache is NOT synchronously re-parsed in ModeSplit, and View renders cached AST
+            sTyped1.cachedPreviewSource `shouldBe` "デバウンス中の本文"
+            let splitHtmlBeforeFlush :: Text
+                splitHtmlBeforeFlush = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () sTyped1 (viewClient jaMessages sTyped1)))
+            splitHtmlBeforeFlush `shouldSatisfy` Txt.isInfixOf "デバウンス中の本文"
+            splitHtmlBeforeFlush `shouldSatisfy` (not . Txt.isInfixOf "<h1>1回目</h1>")
+
+            let seq1 :: Int
+                seq1 = sTyped1.previewDebounceSeq
+            emitted1 `shouldSatisfy` elem (FlushSplitPreview seq1)
+
+            (sTyped2, emitted2) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "# 2回目" (EditorStats 1 5 1 6) Nothing Nothing)) sTyped1
+            let seq2 :: Int
+                seq2 = sTyped2.previewDebounceSeq
+            seq2 `shouldBe` seq1 + 1
+            emitted2 `shouldSatisfy` elem (FlushSplitPreview seq2)
+
+            -- Stale FlushSplitPreview is ignored
+            (sAfterStaleFlush, _) <- runUpdateStep env (FlushSplitPreview seq1) sTyped2
+            sAfterStaleFlush.cachedPreviewSource `shouldBe` "デバウンス中の本文"
+
+            -- Latest FlushSplitPreview updates cachedPreviewSource & cachedPreviewBlocks
+            (sAfterLatestFlush, _) <- runUpdateStep env (FlushSplitPreview seq2) sAfterStaleFlush
+            sAfterLatestFlush.cachedPreviewSource `shouldBe` "# 2回目"
+            sAfterLatestFlush.cachedPreviewBlocks `shouldBe` parseMarkdown "# 2回目"
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -5796,14 +5931,16 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
 
         env :: ClientEnv
         env = ClientEnv
-            { apiClient         = client
-            , extensions        = bundledExtensions
-            , messages          = jaMessages
-            , sendEditorCmd     = \ cmd -> modifyIORef' cmdRef (\ xs -> xs <> [cmd])
-            , draftStorage      = storage
-            , offlineStore      = noopOfflineStore
-            , fileTransfer      = transfer
-            , getCurrentUtcTime = pure sampleLaterUtcTime
+            { apiClient          = client
+            , extensions         = bundledExtensions
+            , messages           = jaMessages
+            , sendEditorCmd      = \ cmd -> modifyIORef' cmdRef (\ xs -> xs <> [cmd])
+            , consumePendingBody = pure Nothing
+            , delayMs            = \ _ -> pure ()
+            , draftStorage       = storage
+            , offlineStore       = noopOfflineStore
+            , fileTransfer       = transfer
+            , getCurrentUtcTime  = pure sampleLaterUtcTime
             }
     pure (env, reqRef, cmdRef, savedDraftsRef, deletedIdsRef, exportsRef)
 

@@ -15,17 +15,20 @@ module TamaTsuzura.Client.EditorBridge
     , emptyEditorSearchStatus
     , EditorCommand(..)
     , EditorEvent(..)
+    , PendingEditorBody(..)
       -- * 純粋な JSON シリアライズ / デシリアライズ
     , encodeEditorCommandJson
     , decodeEditorEventJson
+    , decodePendingBodyJson
       -- * 薄い JSFFI エンドポイント・Miso Subscription
     , dispatchEditorCommand
+    , consumePendingEditorBody
     , editorEventsSub
     ) where
 
 import           Data.Aeson                  (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson                  as Aeson
-import           Data.Aeson.Types            (Parser)
+import           Data.Aeson.Types            (Parser, parseMaybe)
 import qualified Data.ByteString.Lazy        as LazyBS
 import           Data.Text                   (Text)
 import qualified Data.Text                   as Txt
@@ -229,10 +232,25 @@ instance ToJSON EditorCommand where
         [ "type" Aeson..= ("indentLess" :: Text)
         ]
 
+-- | CodeMirror 6 から同期回収した未反映本文ペイロード。
+-- 遅延・切替直後の文書間汚染を防ぐため、エディタ側の @docId@ および @syncVersion@ を併送する。
+data PendingEditorBody = PendingEditorBody
+    { body        :: !Text
+      -- ^ エディタの現在本文
+    , stats       :: !EditorStats
+      -- ^ エディタの最新統計
+    , docId       :: !(Maybe Text)
+      -- ^ エディタが現在保持している文書 ID
+    , syncVersion :: !(Maybe Int)
+      -- ^ エディタが現在同期済みのバージョン番号
+    } deriving (Eq, Show)
+
 -- | CodeMirror 6 ブリッジから Haskell (Miso) へ通知されるイベント。
 data EditorEvent
-    = EvtBodyChanged !Text !EditorStats
-      -- ^ エディタ本文が変更された (更新後本文, 最新統計)
+    = EvtBodyDirty !EditorStats !(Maybe Text) !(Maybe Int)
+      -- ^ デバウンス中の未同期本文変更が発生した軽量通知 (最新統計, 文書 ID, 同期バージョン)
+    | EvtBodyChanged !Text !EditorStats !(Maybe Text) !(Maybe Int)
+      -- ^ エディタ本文が変更された (更新後本文, 最新統計, 文書 ID, 同期バージョン)
     | EvtCursorMoved !EditorStats
       -- ^ カーソル・選択範囲が移動した
     | EvtSaveShortcut
@@ -251,10 +269,17 @@ instance FromJSON EditorEvent where
     parseJSON = Aeson.withObject "EditorEvent" $ \ obj -> do
         evtType <- obj Aeson..: "type" :: Parser Text
         case evtType of
+            "bodyDirty" ->
+                EvtBodyDirty
+                    <$> obj Aeson..:  "stats"
+                    <*> obj Aeson..:? "docId"
+                    <*> obj Aeson..:? "syncVersion"
             "bodyChanged" ->
                 EvtBodyChanged
-                    <$> obj Aeson..: "body"
-                    <*> obj Aeson..: "stats"
+                    <$> obj Aeson..:  "body"
+                    <*> obj Aeson..:  "stats"
+                    <*> obj Aeson..:? "docId"
+                    <*> obj Aeson..:? "syncVersion"
             "cursorMoved" ->
                 EvtCursorMoved
                     <$> obj Aeson..: "stats"
@@ -293,10 +318,31 @@ decodeEditorEventJson rawJson =
         Left errMsg -> Left (Txt.pack errMsg)
         Right evt   -> Right evt
 
+-- | デバウンス中の未同期本文回収 JSON (@{"body": ..., "stats": ..., "docId": ..., "syncVersion": ...}@) を純粋にデコードする。
+-- 空文字列または不正 JSON の場合は 'Nothing' を返す。
+decodePendingBodyJson :: Text -> Maybe PendingEditorBody
+decodePendingBodyJson rawJson
+    | Txt.null rawJson = Nothing
+    | otherwise = case Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson) of
+        Left _    -> Nothing
+        Right val -> parseMaybe parsePending val
+  where
+    parsePending :: Aeson.Value -> Parser PendingEditorBody
+    parsePending = Aeson.withObject "PendingEditorBody" $ \ obj ->
+        PendingEditorBody
+            <$> obj Aeson..:  "body"
+            <*> obj Aeson..:  "stats"
+            <*> obj Aeson..:? "docId"
+            <*> obj Aeson..:? "syncVersion"
+
 #ifdef WASM
 foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraEditor && typeof globalThis.__tamatsuzuraEditor.dispatchCommand === 'function') { globalThis.__tamatsuzuraEditor.dispatchCommand($1); }"
     jsDispatchEditorCommand :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { if (globalThis.__tamatsuzuraEditor && typeof globalThis.__tamatsuzuraEditor.consumePendingBody === 'function') { return globalThis.__tamatsuzuraEditor.consumePendingBody(); } return ''; })()"
+    jsConsumePendingEditorBody :: IO JSVal
 
 foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraEditor && typeof globalThis.__tamatsuzuraEditor.subscribe === 'function') { globalThis.__tamatsuzuraEditor.subscribe($1); }"
@@ -312,6 +358,18 @@ dispatchEditorCommand cmd = do
     jsDispatchEditorCommand cmdVal
 #else
 dispatchEditorCommand _cmd = pure ()
+#endif
+
+-- | CodeMirror 6 側でデバウンス待ちになっている未同期本文を同期的に回収する。
+-- 未同期変更がない場合、およびネイティブ (非 Wasm) 環境では 'Nothing' を返す。
+consumePendingEditorBody :: IO (Maybe PendingEditorBody)
+#ifdef WASM
+consumePendingEditorBody = do
+    rawVal <- jsConsumePendingEditorBody
+    mTxt   <- fromJSVal rawVal :: IO (Maybe Text)
+    pure (mTxt >>= decodePendingBodyJson)
+#else
+consumePendingEditorBody = pure Nothing
 #endif
 
 -- | CodeMirror 6 ブリッジからのイベントを受信して Miso アクションへ変換する Subscription。

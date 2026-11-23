@@ -1976,10 +1976,17 @@ viewEditorWorkspace msgs state =
             rawBody = toText state.draft.body
 
             blocks :: [MarkdownBlock]
-            blocks
-                | state.cachedPreviewSource == rawBody = state.cachedPreviewBlocks
-                | otherwise                            = parseMarkdown rawBody
-        in  if Txt.null (Txt.strip rawBody)
+            blocks = case state.editorViewMode of
+                -- 分割モード中はデバウンス更新を尊重し、キャッシュ済み AST をそのまま描画する。
+                -- ただし未キャッシュ初期状態 (テスト等で直接 ModeSplit を構築した場合) のみフォールバックする。
+                ModeSplit
+                    | not state.hasCachedPreview
+                        && not (Txt.null rawBody) -> parseMarkdown rawBody
+                    | otherwise                   -> state.cachedPreviewBlocks
+                _
+                    | state.cachedPreviewSource == rawBody -> state.cachedPreviewBlocks
+                    | otherwise                            -> parseMarkdown rawBody
+        in  if null blocks && Txt.null (Txt.strip rawBody)
                 then H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.previewEmptyHint) ]
                 else renderMarkdownBlocks blocks
 

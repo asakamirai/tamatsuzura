@@ -48,6 +48,7 @@ import {
 } from "@codemirror/search";
 
 const MAX_MATCH_COUNT_SCAN = 10000;
+const BODY_SYNC_DEBOUNCE_MS = 180;
 
 function computeEditorStats(state) {
   const doc = state.doc;
@@ -151,6 +152,8 @@ class TamaTsuzuraEditorManager {
     this.activeSearch = null;
     this.isApplyingRemote = false;
     this.pendingCompositionSync = false;
+    this.bodySyncTimer = null;
+    this.hasPendingBodySync = false;
     this.cleanupEditContext = null;
 
     this.languageCompartment = new Compartment();
@@ -160,10 +163,105 @@ class TamaTsuzuraEditorManager {
 
     this.handleGlobalKeyDown = this.handleGlobalKeyDown.bind(this);
     this.handleGlobalMouseDown = this.handleGlobalMouseDown.bind(this);
+    this.handleLifecycleFlush = this.handleLifecycleFlush.bind(this);
+    this.handleVisibilityChange = this.handleVisibilityChange.bind(this);
     if (typeof window !== "undefined") {
       window.addEventListener("keydown", this.handleGlobalKeyDown, { capture: true });
       window.addEventListener("mousedown", this.handleGlobalMouseDown, { capture: true });
+      window.addEventListener("pagehide", this.handleLifecycleFlush);
+      window.addEventListener("beforeunload", this.handleLifecycleFlush);
     }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", this.handleVisibilityChange);
+    }
+  }
+
+  handleLifecycleFlush() {
+    this.flushPendingBodySync();
+  }
+
+  handleVisibilityChange() {
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      this.flushPendingBodySync();
+    }
+  }
+
+  clearBodySyncTimer() {
+    if (this.bodySyncTimer !== null) {
+      clearTimeout(this.bodySyncTimer);
+      this.bodySyncTimer = null;
+    }
+    this.hasPendingBodySync = false;
+  }
+
+  // Debounce full-document serialization across JS <-> Wasm during continuous typing.
+  // Immediately emit a lightweight bodyDirty signal on the first keystroke so dirty badges
+  // and beforeunload guards update without copying multi-megabyte bodies.
+  scheduleBodySync(state) {
+    if (!this.hasPendingBodySync) {
+      this.hasPendingBodySync = true;
+      this.emit({
+        type: "bodyDirty",
+        stats: computeEditorStats(state),
+        docId: this.currentDocId,
+        syncVersion: this.currentSyncVersion,
+      });
+      this.emitHistory(state);
+    }
+    if (this.bodySyncTimer !== null) {
+      clearTimeout(this.bodySyncTimer);
+    }
+    this.bodySyncTimer = setTimeout(() => {
+      this.bodySyncTimer = null;
+      this.flushPendingBodySync();
+    }, BODY_SYNC_DEBOUNCE_MS);
+  }
+
+  flushPendingBodySync() {
+    if (this.bodySyncTimer !== null) {
+      clearTimeout(this.bodySyncTimer);
+      this.bodySyncTimer = null;
+    }
+    if (!this.hasPendingBodySync || !this.view) {
+      this.hasPendingBodySync = false;
+      this.pendingCompositionSync = false;
+      return;
+    }
+    this.hasPendingBodySync = false;
+    this.pendingCompositionSync = false;
+    this.emitBodyFromState(this.view.state);
+  }
+
+  // Synchronously pull the current editor body into Wasm right before save, export,
+  // extension execution, or view mode switch. Even if a blur/timer already cleared
+  // hasPendingBodySync and queued an async bodyChanged callback, returning the live
+  // editor text avoids a race where Wasm acts on stale draft.body.
+  consumePendingBody() {
+    if (this.bodySyncTimer !== null) {
+      clearTimeout(this.bodySyncTimer);
+      this.bodySyncTimer = null;
+    }
+    this.hasPendingBodySync = false;
+    this.pendingCompositionSync = false;
+    if (!this.view) {
+      return "";
+    }
+    const state = this.view.state;
+    const body = state.doc.toString();
+    if (this.pendingSync && this.pendingSync.docId === this.currentDocId) {
+      this.pendingSync = { ...this.pendingSync, body };
+    }
+    const stats = computeEditorStats(state);
+    this.emitHistory(state);
+    if (this.activeSearch) {
+      this.emitSearchStatus(state);
+    }
+    return JSON.stringify({
+      body,
+      stats,
+      docId: this.currentDocId,
+      syncVersion: this.currentSyncVersion,
+    });
   }
 
   // Prevent mousedown on Markdown helper buttons from blurring the editor
@@ -185,6 +283,8 @@ class TamaTsuzuraEditorManager {
       type: "bodyChanged",
       body,
       stats,
+      docId: this.currentDocId,
+      syncVersion: this.currentSyncVersion,
     });
     this.emitHistory(state);
     if (this.activeSearch) {
@@ -204,7 +304,7 @@ class TamaTsuzuraEditorManager {
     const onCompositionEnd = () => {
       if (this.pendingCompositionSync && !this.isApplyingRemote && this.view) {
         this.pendingCompositionSync = false;
-        this.emitBodyFromState(this.view.state);
+        this.scheduleBodySync(this.view.state);
       }
     };
     editContext.addEventListener("compositionend", onCompositionEnd);
@@ -263,8 +363,9 @@ class TamaTsuzuraEditorManager {
       event.stopPropagation();
       if (this.pendingCompositionSync && !this.isApplyingRemote && this.view && !this.view.composing) {
         this.pendingCompositionSync = false;
-        this.emitBodyFromState(this.view.state);
+        this.hasPendingBodySync = true;
       }
+      this.flushPendingBodySync();
       this.emit({ type: "saveShortcut" });
     } else if (key === "f") {
       if (this.view) {
@@ -412,7 +513,7 @@ class TamaTsuzuraEditorManager {
       }
       if (update.docChanged || self.pendingCompositionSync) {
         self.pendingCompositionSync = false;
-        self.emitBodyFromState(update.state);
+        self.scheduleBodySync(update.state);
       } else if (update.selectionSet) {
         const stats = computeEditorStats(update.state);
         self.emit({
@@ -429,7 +530,13 @@ class TamaTsuzuraEditorManager {
       compositionend: (_event, view) => {
         if (self.pendingCompositionSync && !self.isApplyingRemote) {
           self.pendingCompositionSync = false;
-          self.emitBodyFromState(view.state);
+          self.scheduleBodySync(view.state);
+        }
+        return false;
+      },
+      blur: () => {
+        if (!self.isApplyingRemote) {
+          self.flushPendingBodySync();
         }
         return false;
       },
@@ -530,6 +637,7 @@ class TamaTsuzuraEditorManager {
     if (hostElement && this.hostElement && hostElement !== this.hostElement) {
       return;
     }
+    this.clearBodySyncTimer();
     this.pendingCompositionSync = false;
     this.detachEditContextCompositionListener();
     if (this.view) {
@@ -540,6 +648,7 @@ class TamaTsuzuraEditorManager {
   }
 
   resetEditor() {
+    this.clearBodySyncTimer();
     this.pendingSync = null;
     this.pendingFocus = false;
     this.pendingCompositionSync = false;
@@ -576,6 +685,7 @@ class TamaTsuzuraEditorManager {
     const switchingDocument = this.currentDocId !== payload.docId;
     const mustResetState = switchingDocument || Boolean(payload.resetHistory);
     if (mustResetState) {
+      this.clearBodySyncTimer();
       this.pendingCompositionSync = false;
       const nextState = EditorState.create({
         doc: payload.body || "",
@@ -624,13 +734,14 @@ class TamaTsuzuraEditorManager {
     }
 
     const versionChanged = payload.version !== this.currentSyncVersion;
-    const currentText = this.view.state.doc.toString();
+    const currentText = versionChanged ? this.view.state.doc.toString() : null;
     const shouldReplaceBody = versionChanged && currentText !== payload.body;
     this.currentSyncVersion = payload.version;
 
     if (shouldReplaceBody || effects.length > 0) {
       const spec = {};
       if (shouldReplaceBody) {
+        this.clearBodySyncTimer();
         this.pendingCompositionSync = false;
         spec.changes = { from: 0, to: currentText.length, insert: payload.body };
       }
