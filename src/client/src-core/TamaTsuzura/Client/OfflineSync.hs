@@ -37,6 +37,7 @@ module TamaTsuzura.Client.OfflineSync
     , decodeCachedDocumentListJson
     , decodeCachedDocumentSummaryListJson
     , decodeCachedDocumentMaybeJson
+    , decodeDocumentIdListJson
     , encodePendingSyncSaveJson
     , decodePendingSyncSaveListJson
     , encodeSyncConflictJson
@@ -60,6 +61,7 @@ module TamaTsuzura.Client.OfflineSync
     , filterCachedDocuments
     , filterCachedDocumentsSorted
     , filterCachedSummariesSorted
+    , collectCachedTagsAndFolders
     , sortDocumentSummaries
     , isConflictError
     , isDocumentInTrashError
@@ -83,7 +85,7 @@ import           Data.Either                   (fromRight)
 import           Data.List                     (sortOn)
 import           Data.Map.Strict               (Map)
 import qualified Data.Map.Strict               as Map
-import           Data.Maybe                    (fromMaybe)
+import           Data.Maybe                    (fromMaybe, isNothing)
 import           Data.Ord                      (Down(..))
 import           Data.Set                      (Set)
 import qualified Data.Set                      as Set
@@ -118,6 +120,7 @@ import           TamaTsuzura.Common.Document
     , emptyDocumentTitle
     , isFolderPrefixOf
     , memberTag
+    , tagSetToList
     , mkDocumentId
     , mkDocumentTitle
     , toDocumentSummary
@@ -641,6 +644,8 @@ data OfflineStore = OfflineStore
       -- ^ キャッシュ済み文書の軽量メタデータ一覧のみを読み込む (起動時の Wasm メモリ最適化用)
     , getCachedDocument           :: !(DocumentId -> IO (Either Text (Maybe CachedDocument)))
       -- ^ 指定文書のフル本文を IndexedDB からオンデマンドで 1 件取得する
+    , searchCachedDocumentIds     :: !(UserId -> Text -> IO (Either Text [DocumentId]))
+      -- ^ IndexedDB のキャッシュ文書をカーソル走査し、タイトル・本文・フォルダ・タグが一致する文書 ID 一覧のみを返す (8 件超オフライン本文検索用)
     , putPendingSave              :: !(PendingSyncSave -> IO (Either Text ()))
       -- ^ 未同期保存キュー項目を格納・更新し、IndexedDB トランザクション完了を保証する
     , deletePendingSave           :: !(DocumentId -> IO ())
@@ -787,6 +792,10 @@ decodeCachedDocumentMaybeJson rawJson =
 -- | JSFFI の @listPendingSaves()@ 応答 JSON をデコードする。
 decodePendingSyncSaveListJson :: Text -> Either Text [PendingSyncSave]
 decodePendingSyncSaveListJson = decodeStoreListJson "pending_saves"
+
+-- | JSFFI の @searchCachedDocumentIds()@ 応答 JSON をデコードする。
+decodeDocumentIdListJson :: Text -> Either Text [DocumentId]
+decodeDocumentIdListJson = decodeStoreListJson "cached_docs_search"
 
 -- | JSFFI の @listSyncConflicts()@ 応答 JSON をデコードする。
 decodeSyncConflictListJson :: Text -> Either Text [SyncConflict]
@@ -1091,6 +1100,28 @@ filterCachedSummariesSorted uid statusFilter rawSearch mTag mFolder includeSubfo
         | otherwise =
             Txt.isInfixOf normalizedSearch (Txt.toCaseFold (toText s.title))
 
+-- | キャッシュ済み文書の軽量メタデータ一覧から、稼働中文書が保有する一意・ソート済みの
+-- タグ一覧およびフォルダ一覧を再集計する (オフライン起動・オフライン保存時のフィルタ補完用)。
+collectCachedTagsAndFolders ::
+       UserId
+    -> Map DocumentId CachedDocumentSummary
+    -> ([Tag], [FolderPath])
+collectCachedTagsAndFolders uid summariesMap =
+    let activeSummaries :: [DocumentSummary]
+        activeSummaries =
+            [ cs.summary
+            | cs <- Map.elems summariesMap
+            , cs.ownerId == uid
+            , isNothing cs.summary.deletedAt
+            ]
+
+        tagsSet :: Set Tag
+        tagsSet = foldl' (\ acc s -> Set.union acc (Set.fromList (tagSetToList s.tags))) Set.empty activeSummaries
+
+        foldersSet :: Set FolderPath
+        foldersSet = foldl' (\ acc s -> maybe acc (`Set.insert` acc) s.folder) Set.empty activeSummaries
+    in  (sortOn toText (Set.toList tagsSet), sortOn toText (Set.toList foldersSet))
+
 -- | エラーが HTTP 409 Conflict (リビジョン競合等) に該当するか判定する。
 isConflictError :: ApiClientError -> Bool
 isConflictError (ClientApiError status apiErr) =
@@ -1146,6 +1177,7 @@ noopOfflineStore = OfflineStore
     , listCachedDocuments         = pure (Right [])
     , listCachedDocumentSummaries = pure (Right [])
     , getCachedDocument           = \ _ -> pure (Right Nothing)
+    , searchCachedDocumentIds     = \ _ _ -> pure (Right [])
     , putPendingSave              = \ _ -> pure (Right ())
     , deletePendingSave           = \ _ -> pure ()
     , listPendingSaves            = pure (Right [])
@@ -1197,6 +1229,10 @@ foreign import javascript safe
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.getCachedDocument === 'function') { return await globalThis.__tamatsuzuraOffline.getCachedDocument($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
     jsGetCachedDocument :: JSVal -> IO JSVal
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.searchCachedDocumentIds === 'function') { return await globalThis.__tamatsuzuraOffline.searchCachedDocumentIds($1, $2); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    jsSearchCachedDocumentIds :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putPendingSave === 'function') { return await globalThis.__tamatsuzuraOffline.putPendingSave($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
@@ -1292,6 +1328,7 @@ browserOfflineStore = OfflineStore
     , listCachedDocuments         = listCachedBrowser
     , listCachedDocumentSummaries = listCachedSummariesBrowser
     , getCachedDocument           = getCachedBrowser
+    , searchCachedDocumentIds     = searchCachedIdsBrowser
     , putPendingSave              = putPendingBrowser
     , deletePendingSave           = deletePendingBrowser
     , listPendingSaves            = listPendingBrowser
@@ -1407,6 +1444,16 @@ browserOfflineStore = OfflineStore
         pure $ case mRawTxt of
             Nothing     -> Left "JSFFI getCachedDocument returned a non-string value"
             Just rawTxt -> decodeCachedDocumentMaybeJson rawTxt
+
+    searchCachedIdsBrowser :: UserId -> Text -> IO (Either Text [DocumentId])
+    searchCachedIdsBrowser uid queryText = do
+        uidVal   <- toJSVal (toText uid)
+        queryVal <- toJSVal queryText
+        rawVal   <- jsSearchCachedDocumentIds uidVal queryVal
+        mRawTxt  <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt of
+            Nothing     -> Left "JSFFI searchCachedDocumentIds returned a non-string value"
+            Just rawTxt -> decodeDocumentIdListJson rawTxt
 
     putPendingBrowser :: PendingSyncSave -> IO (Either Text ())
     putPendingBrowser ps = do

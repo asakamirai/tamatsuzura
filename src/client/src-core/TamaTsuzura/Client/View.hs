@@ -460,7 +460,7 @@ viewHeader msgs state =
 
     workspaceHeaderSecondaryButtons :: UserProfile -> Bool -> [View () () ClientState ClientAction]
     workspaceHeaderSecondaryButtons userProf isOfflineAuth =
-        [ if isOfflineAuth
+        [ if isOfflineMode
             then H.span_
                 [ HP.class_ "tt-user-pill"
                 , HP.title_ (ms (toText userProf))
@@ -478,7 +478,7 @@ viewHeader msgs state =
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
               , HE.onClick RequestImportDocument
-              ] <> disabledAttr (isCreatingOrImporting || isOfflineAuth)
+              ] <> disabledAttr isCreatingOrImporting
             )
             [ text (ms importLabel) ]
         , H.button_
@@ -493,14 +493,14 @@ viewHeader msgs state =
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
               , HE.onClick RequestLogout
               ]
-                <> [ HP.title_ (ms msgs.tooltipLogoutOfflineDisabled) | isOfflineLogoutBlocked ]
-                <> disabledAttr (state.isLoggingOut || isOfflineLogoutBlocked)
+                <> [ HP.title_ (ms msgs.tooltipLogoutOfflineDisabled) | isOfflineMode ]
+                <> disabledAttr (state.isLoggingOut || isOfflineMode)
             )
             [ text (ms logoutLabel) ]
         ]
       where
-        isOfflineLogoutBlocked :: Bool
-        isOfflineLogoutBlocked = isOfflineAuth || state.networkStatus == NetworkOffline
+        isOfflineMode :: Bool
+        isOfflineMode = isOfflineAuth || state.networkStatus == NetworkOffline
 
     reloadOnlyButton :: Bool -> View () () ClientState ClientAction
     reloadOnlyButton isDisabled =
@@ -579,6 +579,19 @@ viewSyncStatusIndicator msgs state = case state.authState of
             [ H.span_ [ HP.class_ "tt-badge tt-badge-conflict", HP.role_ "alert" ]
                 [ text (ms (msgs.syncStatusConflictPrefix <> Txt.pack (show count) <> msgs.documentsCountUnit)) ]
             ]
+                <> if Map.null state.pendingSaves
+                    then []
+                    else
+                        [ H.span_ [ HP.class_ "tt-badge tt-badge-pending", HP.role_ "status" ]
+                            [ text (ms (msgs.syncStatusPendingPrefix <> Txt.pack (show (Map.size state.pendingSaves)) <> msgs.documentsCountUnit)) ]
+                        , H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                              , HE.onClick TriggerSyncQueue
+                              ] <> disabledAttr (isJust state.savingDocument || isJust state.syncingDocId)
+                            )
+                            [ text (ms msgs.actionSyncNow) ]
+                        ]
 
 viewNotifications :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewNotifications msgs state =
@@ -744,6 +757,7 @@ viewListPane msgs state =
         , if state.filterState.status == StatusTrashed
             && not (null state.documentSummaries)
             && isJust (currentAuthSession state)
+            && state.networkStatus == NetworkOnline
             then H.div_ [ HP.class_ "tt-trash-bulk-bar" ]
                 [ H.button_
                     ( [ HP.type_ "button"
@@ -1081,7 +1095,7 @@ viewTrashQuickActions msgs state docId =
     isBusy = isJust state.mutatingDocumentId
 
     isOfflineAuth :: Bool
-    isOfflineAuth = isNothing (currentAuthSession state)
+    isOfflineAuth = isNothing (currentAuthSession state) || state.networkStatus == NetworkOffline
 
 viewEditorPane :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewEditorPane msgs state =
@@ -1322,7 +1336,7 @@ viewEditorToolbar msgs state doc =
     isBusy = isJust state.mutatingDocumentId || isSaving
 
     isOfflineAuth :: Bool
-    isOfflineAuth = isNothing (currentAuthSession state)
+    isOfflineAuth = isNothing (currentAuthSession state) || state.networkStatus == NetworkOffline
 
     searchBtnClass :: Text
     searchBtnClass =
@@ -1887,7 +1901,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                     ( [ HP.type_ "button"
                       , HP.class_ "tt-btn tt-btn-primary tt-btn-compact"
                       , HE.onClick (RequestRestoreRevision detail.revision)
-                      ] <> disabledAttr (isRestoring || isSaving || isMutating || isNothing (currentAuthSession state))
+                      ] <> disabledAttr (isRestoring || isSaving || isMutating || isNothing (currentAuthSession state) || state.networkStatus == NetworkOffline)
                     )
                     [ text (ms restoreLabel) ]
                 ]

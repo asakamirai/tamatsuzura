@@ -107,7 +107,29 @@ self.addEventListener("fetch", (event) => {
   // Never intercept requests outside this Service Worker's scope (e.g. custom tamatsuzura-api-base
   // at origin root or sibling apps), REST API calls, or the Service Worker script itself.
   const scopeBase = getScopeBasePath();
-  if (!url.pathname.startsWith(scopeBase) || isApiPathname(url.pathname) || isServiceWorkerScript(url)) {
+  const scopeNoSlash = scopeBase.length > 1 ? scopeBase.slice(0, -1) : scopeBase;
+  const isBareSubdirNavigate =
+    request.mode === "navigate" && scopeBase.length > 1 && url.pathname === scopeNoSlash;
+  if (
+    (!url.pathname.startsWith(scopeBase) && !isBareSubdirNavigate) ||
+    isApiPathname(url.pathname) ||
+    isServiceWorkerScript(url)
+  ) {
+    return;
+  }
+
+  // Subdirectory deployment visited offline without trailing slash (e.g. /editor -> /editor/):
+  // redirect locally so relative asset URLs (./index.js, ./tamatsuzura-client.wasm) resolve
+  // inside the app scope instead of the origin root.
+  if (isBareSubdirNavigate) {
+    event.respondWith(
+      Promise.resolve(
+        new Response(null, {
+          status: 302,
+          headers: { Location: `${scopeBase}${url.search}` },
+        })
+      )
+    );
     return;
   }
 

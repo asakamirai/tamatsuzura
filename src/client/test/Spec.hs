@@ -7001,6 +7001,230 @@ spec = do
             ctx3 <- readIORef ctxLogRef
             ctx3 `shouldSatisfy` elem Nothing
 
+        it "M18 Phase 2: enforces offline UI/import fallback, cached tags/folders & >8-doc search, multi-orphan probing, local-* online retention, and multi-tab/conflict rollback" $ do
+            authBase <- mkAuthenticatedState
+            uid <- expectRight (maybe (Left ("missing uid" :: Text)) Right (currentUserId authBase))
+            doc1 <- mkSampleDocument "doc-m18p2-1" "キャッシュ文書1"
+            doc2 <- mkSampleDocument "doc-m18p2-2" "キャッシュ文書2"
+            tagA <- expectRight (mkTag "work")
+            folderA <- expectRight (mkFolderPath "notes/dev")
+            let doc1Tagged :: Document
+                doc1Tagged = Document
+                    { id        = doc1.id
+                    , title     = doc1.title
+                    , body      = DocumentBody "秘密の本文キーワード"
+                    , format    = doc1.format
+                    , folder    = Just folderA
+                    , tags      = expectPureTagSet tagA
+                    , revision  = doc1.revision
+                    , createdAt = doc1.createdAt
+                    , updatedAt = doc1.updatedAt
+                    , deletedAt = Nothing
+                    }
+            -- 1. AuthAuthenticated + NetworkOffline: online-only actions blocked, offline import creates local-* doc
+            (env0, reqRef, _, _, _, _) <-
+                mkFullMockClientEnv
+                    (\ _ -> pure (Right (HttpResponse 200 "{}")))
+                    (pure (Right []))
+                    (pure (FilePickSelected (ImportedFile "offline-memo.md" "# オフライン取り込み\n本文")))
+            let sAuthOffline :: ClientState
+                sAuthOffline = (applyDocumentCreated jaMessages (Right doc1Tagged) authBase)
+                    { networkStatus = NetworkOffline
+                    }
+            -- ToggleAccountSettings, ToggleRevisionHistory, SoftDeleteDocument (non-local) are blocked while NetworkOffline
+            (sNoAcc, _) <- runActionQueue env0 [ToggleAccountSettings] sAuthOffline
+            sNoAcc.accountSettings.accountModalOpen `shouldBe` False
+            (sNoHist, _) <- runActionQueue env0 [ToggleRevisionHistory] sAuthOffline
+            sNoHist.revisionHistory.isHistoryOpen `shouldBe` False
+            writeIORef reqRef []
+            (_, _) <- runActionQueue env0 [SoftDeleteDocument doc1Tagged.id] sAuthOffline
+            readIORef reqRef >>= (`shouldBe` [])
+            -- Offline import succeeds via local-* fallback without HTTP POST
+            (sOffImported, _) <- runActionQueue env0 [RequestImportDocument] sAuthOffline
+            readIORef reqRef >>= (`shouldBe` [])
+            case sOffImported.selectedDocument of
+                Just impDoc -> do
+                    isLocalDocumentId impDoc.id `shouldBe` True
+                    Map.member impDoc.id sOffImported.pendingSaves `shouldBe` True
+                    Map.member impDoc.id sOffImported.cachedDocSummaries `shouldBe` True
+                Nothing -> expectationFailure "Expected offline import to create and select a local-* document"
+
+            -- 2. Offline startup aggregates availableTags/availableFolders and >8-doc body search merges IndexedDB hits
+            let cs1 :: CachedDocumentSummary
+                cs1 = toCachedDocumentSummary (CachedDocument uid doc1Tagged sampleUtcTime)
+                cs2 :: CachedDocumentSummary
+                cs2 = toCachedDocumentSummary (CachedDocument uid doc2 sampleLaterUtcTime)
+            (sOffSummary, _) <- runActionQueue env0
+                [OfflineSummariesLoaded authBase.authSessionSeq (Right [cs1, cs2]) (Right []) (Right [])]
+                (authBase { networkStatus = NetworkOffline, isServingOfflineCache = True, offlineStoreLoading = True, draftsLoading = True })
+            sOffSummary.availableTags `shouldBe` [tagA]
+            sOffSummary.availableFolders `shouldBe` [folderA]
+            let envSearch :: ClientEnv
+                envSearch = env0
+                    { offlineStore = env0.offlineStore
+                        { searchCachedDocumentIds = \ _ q ->
+                            if Txt.isInfixOf "秘密" q
+                                then pure (Right [doc1Tagged.id])
+                                else pure (Right [])
+                        }
+                    }
+                sSearchInit :: ClientState
+                sSearchInit = sOffSummary
+                    { cachedDocuments = Map.empty -- doc1Tagged is evicted from 8-doc in-memory LRU
+                    , filterState     = sOffSummary.filterState { searchInput = "秘密" }
+                    }
+            (sSearched, _) <- runActionQueue envSearch [SubmitListSearch] sSearchInit
+            map (.id) sSearched.documentSummaries `shouldBe` [doc1Tagged.id]
+
+            -- 3. Multi-orphan draft probing discovers 404 drafts beyond the single latestStoredDraft
+            docOrph1 <- mkSampleDocument "doc-orph-1" "孤立1"
+            docOrph2 <- mkSampleDocument "doc-orph-2" "孤立2"
+            let sdOrph1 :: StoredDraft
+                sdOrph1 = StoredDraft docOrph1.id (Just uid) "孤立1" (DocumentBody "b1") FormatMarkdown "" "" sampleUtcTime sampleLaterUtcTime
+                sdOrph2 :: StoredDraft
+                sdOrph2 = StoredDraft docOrph2.id (Just uid) "孤立2" (DocumentBody "b2") FormatMarkdown "" "" sampleUtcTime sampleUtcTime
+            (envProbe, _, _, _, _, _) <-
+                mkFullMockClientEnv
+                    (\ _ -> pure (Right (HttpResponse 404 "{\"error\":\"not_found\",\"message\":\"not found\"}")))
+                    (pure (Right [sdOrph1, sdOrph2]))
+                    (pure FilePickCancelled)
+            let sBootDrafts :: ClientState
+                sBootDrafts = authBase { draftsLoading = True, offlineStoreLoading = False }
+            (sProbed, _) <- runActionQueue envProbe [DraftsLoaded sBootDrafts.authSessionSeq (Right [sdOrph1, sdOrph2])] sBootDrafts
+            Map.member docOrph1.id sProbed.orphanedDrafts `shouldBe` True
+            Map.member docOrph2.id sProbed.orphanedDrafts `shouldBe` True
+
+            -- 4. Unsynced local-* documents remain visible in online list responses (applyDocumentsResult)
+            localId <- expectRight (mkLocalDocumentId sampleLaterUtcTime 42)
+            localTitle <- expectRight (mkDocumentTitle "未同期ローカル文書")
+            let localDoc :: Document
+                localDoc = Document localId localTitle (DocumentBody "local") FormatMarkdown Nothing emptyTagSet initialRevisionNumber sampleLaterUtcTime sampleLaterUtcTime Nothing
+                localPs :: PendingSyncSave
+                localPs = PendingSyncSave localId uid localTitle (DocumentBody "local") FormatMarkdown Nothing emptyTagSet initialRevisionNumber (Just sampleLaterUtcTime) Nothing True sampleLaterUtcTime
+                sWithLocalPending :: ClientState
+                sWithLocalPending = authBase
+                    { listRequestSeq     = 1
+                    , cachedDocSummaries = Map.singleton localId (toCachedDocumentSummary (CachedDocument uid localDoc sampleLaterUtcTime))
+                    , pendingSaves       = Map.singleton localId localPs
+                    }
+                sOnlineListed :: ClientState
+                sOnlineListed = applyDocumentsResult jaMessages 1 (Right (DocumentListResponse [toDocumentSummary doc2] 1)) sWithLocalPending
+            map (.id) sOnlineListed.documentSummaries `shouldSatisfy` elem localId
+            sOnlineListed.totalDocuments `shouldBe` 2
+
+            -- 5. Multi-tab: TabSyncLockReleased during lock request triggers retry, TabPendingReloaded merges summaries,
+            --    conflict write failure rolls back pendingSaves & syncConflicts, and SyncConflictDetected+pending shows sync button
+            lockCallRef <- newIORef (0 :: Int)
+            let envLockRetry :: ClientEnv
+                envLockRetry = env0
+                    { offlineStore = env0.offlineStore
+                        { acquireSyncLock = \ _ -> do
+                            n <- readIORef lockCallRef
+                            writeIORef lockCallRef (n + 1)
+                            pure (n > 0)
+                        }
+                    }
+                sLockReq :: ClientState
+                sLockReq = sWithLocalPending { syncLockRequesting = True }
+            (sAfterRel, _) <- runUpdateStep envLockRetry (TabEventReceived (TabSyncLockReleased uid)) sLockReq
+            sAfterRel.retrySyncAfterLockFail `shouldBe` True
+            (sAfterFail, retryActs) <- runUpdateStep envLockRetry (SyncLockAcquired sAfterRel.authSessionSeq False) sAfterRel
+            sAfterFail.retrySyncAfterLockFail `shouldBe` False
+            sAfterFail.syncLockRequesting `shouldBe` True
+            length retryActs `shouldBe` 1
+
+            -- TabPendingReloaded updates cachedDocSummaries & offline list
+            let sOffTab :: ClientState
+                sOffTab = authBase { isServingOfflineCache = True, networkStatus = NetworkOffline }
+            (sTabMerged, _) <- runActionQueue env0
+                [TabPendingReloaded sOffTab.authSessionSeq (Right [cs1]) (Right [localPs]) (Right [])]
+                sOffTab
+            Map.member doc1Tagged.id sTabMerged.cachedDocSummaries `shouldBe` True
+            sTabMerged.availableTags `shouldBe` [tagA]
+
+            -- Conflict write failure rolls back pendingSaves and syncConflicts
+            let envFailConflict :: ClientEnv
+                envFailConflict = env0
+                    { offlineStore = env0.offlineStore
+                        { putSyncConflict = \ _ -> pure (Left "QuotaExceededError")
+                        }
+                    }
+                conflictErr :: ApiClientError
+                conflictErr = ClientApiError 409 (ApiError ErrConflict "conflict" Nothing)
+                sConflictSave :: ClientState
+                sConflictSave = (applyDocumentCreated jaMessages (Right doc2) authBase)
+                    { savingDocument     = Just (doc2.id, withDraftBody (DocumentBody "競合本文") (draftFromDocument doc2))
+                    , savingBaseDocument = Just doc2
+                    , pendingSaves       = Map.singleton doc2.id (localPs { docId = doc2.id, isLocalCreate = False })
+                    }
+            (sRolledConflict, _) <- runActionQueue envFailConflict [DocumentSaved sConflictSave.authSessionSeq doc2.id (Left conflictErr)] sConflictSave
+            Map.member doc2.id sRolledConflict.syncConflicts `shouldBe` False
+            Map.member doc2.id sRolledConflict.pendingSaves `shouldBe` True
+            Set.member doc2.id sRolledConflict.failedOfflineWriteDocIds `shouldBe` True
+
+            -- View shows TriggerSyncQueue button even when both syncConflicts and pendingSaves exist
+            let sc :: SyncConflict
+                sc = SyncConflict doc2.id uid (localPs { docId = doc2.id, isLocalCreate = False }) sampleLaterUtcTime "conflict" ConflictRevisionMismatch
+                sBothConflictAndPending :: ClientState
+                sBothConflictAndPending = authBase
+                    { pendingSaves  = Map.singleton localId localPs
+                    , syncConflicts = Map.singleton doc2.id sc
+                    }
+                syncBarHtml :: Text
+                syncBarHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sBothConflictAndPending (viewClient jaMessages sBothConflictAndPending)))
+            syncBarHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionSyncNow
+
+            -- 6. LoadMoreDocuments excludes local-* count from server offset and applyMoreDocumentsResult preserves local count in totalDocuments
+            writeIORef reqRef []
+            let sPaged :: ClientState
+                sPaged = sOnlineListed { totalDocuments = 5 }
+            (_, _) <- runUpdateStep env0 LoadMoreDocuments sPaged
+            pageReqs <- readIORef reqRef
+            case pageReqs of
+                (r : _) -> r.url `shouldSatisfy` Txt.isInfixOf "offset=1"
+                []      -> expectationFailure "Expected LoadMoreDocuments HTTP request"
+            (sMore, _) <- runActionQueue env0
+                [MoreDocumentsLoaded sPaged.authSessionSeq sPaged.listRequestSeq (Right (DocumentListResponse [toDocumentSummary doc1Tagged] 4))]
+                sPaged
+            sMore.totalDocuments `shouldBe` 5
+
+            -- 7. TabDocDeleted updates offline documentSummaries and clears clean selected local doc;
+            --    TabPendingReloaded evicts stale in-memory cachedDocuments so updated summaries are not shadowed;
+            --    DismissSyncConflict clears conflictWriteRollbacks so late failure cannot resurrect dismissed conflict.
+            let sOffSelectedLocal :: ClientState
+                sOffSelectedLocal = (applyDocumentCreated jaMessages (Right localDoc) authBase)
+                    { networkStatus         = NetworkOffline
+                    , isServingOfflineCache = True
+                    , cachedDocuments       = Map.singleton localId (CachedDocument uid localDoc sampleLaterUtcTime)
+                    , cachedDocSummaries    = Map.singleton localId (toCachedDocumentSummary (CachedDocument uid localDoc sampleLaterUtcTime))
+                    , documentSummaries     = [toDocumentSummary localDoc]
+                    , totalDocuments        = 1
+                    }
+            (sAfterTabDel, _) <- runActionQueue env0 [TabEventReceived (TabDocDeleted uid localId)] sOffSelectedLocal
+            sAfterTabDel.selectedDocument `shouldBe` Nothing
+            sAfterTabDel.documentSummaries `shouldBe` []
+
+            let sStaleCacheTab :: ClientState
+                sStaleCacheTab = authBase
+                    { isServingOfflineCache = True
+                    , networkStatus         = NetworkOffline
+                    , cachedDocuments       = Map.singleton doc1Tagged.id (CachedDocument uid doc1 sampleUtcTime)
+                    , cachedDocSummaries    = Map.singleton doc1Tagged.id (toCachedDocumentSummary (CachedDocument uid doc1 sampleUtcTime))
+                    }
+            (sRefreshedTab, _) <- runActionQueue env0 [TabPendingReloaded sStaleCacheTab.authSessionSeq (Right [cs1]) (Right []) (Right [])] sStaleCacheTab
+            Map.member doc1Tagged.id sRefreshedTab.cachedDocuments `shouldBe` False
+            sRefreshedTab.availableTags `shouldBe` [tagA]
+
+            let sWithRollback :: ClientState
+                sWithRollback = authBase
+                    { syncConflicts          = Map.singleton doc2.id sc
+                    , conflictWriteRollbacks = Map.singleton doc2.id (Just (localPs { docId = doc2.id, isLocalCreate = False }), Nothing)
+                    , pendingOfflineWrites   = 1
+                    }
+            (sDismissed, _) <- runActionQueue env0 [DismissSyncConflict doc2.id, SyncConflictPersisted sWithRollback.authSessionSeq doc2.id (Left "late-err")] sWithRollback
+            Map.member doc2.id sDismissed.syncConflicts `shouldBe` False
+            Map.member doc2.id sDismissed.pendingSaves `shouldBe` False
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse

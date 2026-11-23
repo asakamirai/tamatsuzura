@@ -80,15 +80,26 @@ function showSwUpdateBanner(waitingWorker, onRequestUpdate) {
   reloadBtn.className = "tt-btn tt-btn-primary tt-btn-xs";
   reloadBtn.textContent = "今すぐ更新";
   reloadBtn.addEventListener("click", () => {
+    const hasUnsavedWork = Boolean(
+      typeof globalThis !== "undefined" &&
+        globalThis.__tamatsuzuraStorage &&
+        globalThis.__tamatsuzuraStorage.shouldGuardUnload
+    );
+    if (
+      hasUnsavedWork &&
+      typeof window !== "undefined" &&
+      typeof window.confirm === "function" &&
+      !window.confirm(
+        "未保存の変更または処理中の保存があります。このまま新しいバージョンへ更新して再読み込みしますか？"
+      )
+    ) {
+      return;
+    }
     reloadBtn.disabled = true;
     if (typeof onRequestUpdate === "function") {
       onRequestUpdate();
     }
     waitingWorker.postMessage({ type: "SKIP_WAITING" });
-    // Re-enable in case the user cancels the browser beforeunload confirmation prompt.
-    setTimeout(() => {
-      reloadBtn.disabled = false;
-    }, 3000);
   });
 
   const closeBtn = document.createElement("button");
@@ -106,7 +117,7 @@ function showSwUpdateBanner(waitingWorker, onRequestUpdate) {
   mountSwBanner(banner);
 }
 
-function showSwExternalUpdateBanner() {
+function showSwReloadRequiredBanner(isSameTabReloadCancelled) {
   if (typeof document === "undefined") {
     return;
   }
@@ -117,7 +128,9 @@ function showSwExternalUpdateBanner() {
 
   const label = document.createElement("span");
   label.className = "tt-banner-text";
-  label.textContent = "別タブで新しいバージョンへ更新されました。編集中の内容を保存した後に再読み込みしてください。";
+  label.textContent = isSameTabReloadCancelled
+    ? "新しいバージョンが有効化されました。編集中の内容を保存した後に再読み込みしてください。"
+    : "別タブで新しいバージョンへ更新されました。編集中の内容を保存した後に再読み込みしてください。";
 
   const actions = document.createElement("div");
   actions.className = "tt-banner-actions";
@@ -169,16 +182,76 @@ async function registerServiceWorker() {
       userRequestedUpdate = false;
       if (shouldReload) {
         window.location.reload();
+        // Fallback in case the user cancels the browser's beforeunload prompt:
+        // the new SW is now active, so present a direct reload button instead of a dead SKIP_WAITING button.
+        setTimeout(() => {
+          showSwReloadRequiredBanner(true);
+        }, 1500);
       } else {
         // Do not force-reload background/other tabs that may have unsaved edits.
-        showSwExternalUpdateBanner();
+        showSwReloadRequiredBanner(false);
       }
     });
 
-    const registration = await navigator.serviceWorker.register("./sw.js", {
-      scope: "./",
-      updateViaCache: "none",
-    });
+    // When deployed under a subdirectory (e.g. /editor/), attempt to register scope "/editor"
+    // (enabled via Service-Worker-Allowed header) so offline navigation to "/editor" without a
+    // trailing slash still enters the SW and redirects to "/editor/". Fall back to "./" if disallowed.
+    let registration;
+    const baseDirUrl = new URL("./", window.location.href);
+    const bareSubdirScope =
+      baseDirUrl.pathname.length > 1 && baseDirUrl.pathname.endsWith("/")
+        ? baseDirUrl.pathname.slice(0, -1)
+        : null;
+    if (bareSubdirScope) {
+      try {
+        registration = await navigator.serviceWorker.register("./sw.js", {
+          scope: bareSubdirScope,
+          updateViaCache: "none",
+        });
+        // Migrate existing users away from the legacy trailing-slash scope (e.g. "/editor/")
+        // once the bare scope ("/editor") registration is active so longest-prefix scope
+        // matching never lets the legacy registration shadow updates or lose caches.
+        if (
+          registration.scope !== baseDirUrl.href &&
+          typeof navigator.serviceWorker.getRegistrations === "function"
+        ) {
+          const unregisterLegacyTrailingSlash = () => {
+            navigator.serviceWorker
+              .getRegistrations()
+              .then((regs) =>
+                Promise.all(
+                  regs
+                    .filter((reg) => reg !== registration && reg.scope === baseDirUrl.href)
+                    .map((reg) => reg.unregister().catch(() => {}))
+                )
+              )
+              .catch(() => {});
+          };
+          if (registration.active) {
+            unregisterLegacyTrailingSlash();
+          } else {
+            const pendingWorker = registration.installing || registration.waiting;
+            if (pendingWorker) {
+              pendingWorker.addEventListener("statechange", () => {
+                if (pendingWorker.state === "activated") {
+                  unregisterLegacyTrailingSlash();
+                }
+              });
+            }
+          }
+        }
+      } catch (_scopeErr) {
+        registration = await navigator.serviceWorker.register("./sw.js", {
+          scope: "./",
+          updateViaCache: "none",
+        });
+      }
+    } else {
+      registration = await navigator.serviceWorker.register("./sw.js", {
+        scope: "./",
+        updateViaCache: "none",
+      });
+    }
 
     const watchInstalling = (worker) => {
       if (!worker) {
@@ -201,6 +274,34 @@ async function registerServiceWorker() {
     registration.addEventListener("updatefound", () => {
       watchInstalling(registration.installing);
     });
+
+    // Periodic & foreground-resume update check so long-lived mobile PWA tabs detect new releases.
+    const UPDATE_MIN_INTERVAL_MS = 5 * 60 * 1000;
+    const UPDATE_POLL_INTERVAL_MS = 30 * 60 * 1000;
+    let lastUpdateCheckAt =
+      typeof navigator !== "undefined" && navigator.onLine === false ? 0 : Date.now();
+    const checkForSwUpdate = () => {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        return;
+      }
+      const now = Date.now();
+      if (now - lastUpdateCheckAt < UPDATE_MIN_INTERVAL_MS) {
+        return;
+      }
+      lastUpdateCheckAt = now;
+      registration.update().catch(() => {});
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") {
+          checkForSwUpdate();
+        }
+      });
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", checkForSwUpdate);
+      window.setInterval(checkForSwUpdate, UPDATE_POLL_INTERVAL_MS);
+    }
 
     return registration;
   } catch (err) {

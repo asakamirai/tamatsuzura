@@ -39,4 +39,8 @@ RewriteRule "^api(/.*)?$" "@PUBLIC_URL_PATH@/api.cgi/api$1" [PT,L]
   <FilesMatch "^(sw\.js|.*\.(html|js|css|wasm|webmanifest))$">
     Header set Cache-Control "no-cache"
   </FilesMatch>
+
+  <Files "sw.js">
+    Header set Service-Worker-Allowed "@SW_ALLOWED_SCOPE@"
+  </Files>
 </IfModule>

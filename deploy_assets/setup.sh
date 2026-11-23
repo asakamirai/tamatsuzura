@@ -464,8 +464,10 @@ render_template "${api_cgi_tpl}" "${public_dir}/api.cgi" "${PUBLIC_EXEC_MODE}" \
   '@INTERNAL_DIR@' "${internal_dir}" \
   '@CGI_BIN_PATH@' "${cgi_bin_path}"
 
+sw_allowed_scope="${PUBLIC_URL_PATH:-/}"
 render_template "${htaccess_tpl}" "${public_dir}/.htaccess" "${PUBLIC_FILE_MODE}" \
   '@PUBLIC_URL_PATH@' "${PUBLIC_URL_PATH}" \
+  '@SW_ALLOWED_SCOPE@' "${sw_allowed_scope}" \
   '@HSTS_DIRECTIVE@' "${hsts_directive}"
 
 echo

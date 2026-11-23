@@ -49,19 +49,25 @@ staticFilesMiddleware rootDir apiApp req respond
                         Just etag -> [("ETag", etag)]
                         Nothing   -> []
 
+                    swScopeHeaders :: Http.ResponseHeaders
+                    swScopeHeaders =
+                        case OS.decodeUtf (OS.takeFileName filePath) of
+                            Right "sw.js" -> [("Service-Worker-Allowed", "/")]
+                            _             -> []
+
                     headers :: Http.ResponseHeaders
                     headers =
                         [ (Http.hContentType, mime)
                         , (Http.hCacheControl, cacheControl)
                         , ("X-Content-Type-Options", "nosniff")
-                        ] <> etagHeaders
+                        ] <> swScopeHeaders <> etagHeaders
 
                     isNotModified :: Bool
                     isNotModified = case (mEtag, lookup Http.hIfNoneMatch (Wai.requestHeaders req)) of
                         (Just etag, Just inm) -> matchesIfNoneMatch etag inm
                         _                     -> False
                 if isNotModified
-                    then respond (Wai.responseLBS Http.status304 ((Http.hCacheControl, cacheControl) : etagHeaders) "")
+                    then respond (Wai.responseLBS Http.status304 ((Http.hCacheControl, cacheControl) : swScopeHeaders <> etagHeaders) "")
                     else if method == Http.methodHead
                         then respond (Wai.responseLBS Http.status200 headers "")
                         else do

@@ -1200,6 +1200,52 @@ class TamaTsuzuraOfflineStoreBridge {
     return this.deleteStoreRecord(CACHED_DOCS_STORE, docId);
   }
 
+  // Stream through IndexedDB cached_docs via cursor and return only matching docIds so
+  // offline full-text search works beyond the 8-doc in-memory LRU limit without loading
+  // multi-megabyte bodies into 32-bit Wasm linear memory.
+  async searchCachedDocumentIds(ownerId, rawQuery) {
+    const needle = typeof rawQuery === "string" ? rawQuery.trim().toLowerCase() : "";
+    if (!needle || typeof ownerId !== "string" || ownerId.length === 0) {
+      return JSON.stringify({ ok: true, items: [] });
+    }
+    try {
+      const db = await openTamatsuzuraDb();
+      const matchedIds = await new Promise((resolve, reject) => {
+        const tx = db.transaction(CACHED_DOCS_STORE, "readonly");
+        const store = tx.objectStore(CACHED_DOCS_STORE);
+        const ids = [];
+        tx.onerror = () =>
+          reject(tx.error || new Error("IndexedDB transaction failed (cached_docs search)"));
+        tx.onabort = () =>
+          reject(tx.error || new Error("IndexedDB transaction aborted (cached_docs search)"));
+        const cursorReq = store.openCursor();
+        cursorReq.onsuccess = () => {
+          const cursor = cursorReq.result;
+          if (!cursor) {
+            resolve(ids);
+            return;
+          }
+          const item = cursor.value;
+          if (item && item.ownerId === ownerId && item.document && typeof item.docId === "string") {
+            const doc = item.document;
+            const title = typeof doc.title === "string" ? doc.title.toLowerCase() : "";
+            const body = typeof doc.body === "string" ? doc.body.toLowerCase() : "";
+            if (title.includes(needle) || body.includes(needle)) {
+              ids.push(item.docId);
+            }
+          }
+          cursor.continue();
+        };
+        cursorReq.onerror = () =>
+          reject(cursorReq.error || new Error("IndexedDB cursor search failed (cached_docs)"));
+      });
+      return JSON.stringify({ ok: true, items: matchedIds });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
   listCachedDocuments() {
     return this.listStoreRecords(CACHED_DOCS_STORE);
   }
