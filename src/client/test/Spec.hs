@@ -6526,6 +6526,150 @@ spec = do
             (sWideAgain, _) <- runUpdateStep env (ViewportNarrowChanged False) sToolbarOpen
             sWideAgain.toolbarMenuOpen `shouldBe` False
 
+        it "supports M16 Phase 2 clean-save guard, Save-and-Navigate, search-clear reload, 2nd+ tag autocomplete, sort preservation, and cancellable bulk export" $ do
+            authBase <- mkAuthenticatedState
+            docA <- mkSampleDocument "doc-m16p2-a" "Alpha"
+            docB <- mkSampleDocument "doc-m16p2-b" "Gamma"
+            docMid <- mkSampleDocument "doc-m16p2-m" "Beta"
+            reqLogRef <- newIORef ([] :: [HttpRequest])
+            exportFailRef <- newIORef False
+            (env, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> do
+                    modifyIORef' reqLogRef (\ xs -> xs <> [req])
+                    shouldFail <- readIORef exportFailRef
+                    case (req.method, req.url) of
+                        (MethodPut, _) ->
+                            if shouldFail
+                                then pure (Right (HttpResponse 500 (LazyBS.toStrict (Aeson.encode (ApiError ErrInternalServer "boom" Nothing)))))
+                                else pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode (withDocUpdatedAt sampleLaterUtcTime docA)))))
+                        (MethodGet, u) | "/api/documents/doc-m16p2-a" `Txt.isInfixOf` u ->
+                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode docA))))
+                        (MethodGet, u) | "/api/documents/doc-m16p2-b" `Txt.isInfixOf` u ->
+                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode docB))))
+                        (MethodGet, u) | "/api/documents" `Txt.isInfixOf` u ->
+                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2)))))
+                        (MethodGet, "/api/tags") ->
+                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode (TagListResponse [])))))
+                        (MethodGet, "/api/folders") ->
+                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode (FolderListResponse [])))))
+                        _ ->
+                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentListResponse [] 0)))))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            -- 1. Ctrl+S / SaveCurrentDocument is a no-op when document is clean
+            let cleanDocState :: ClientState
+                cleanDocState = applyDocumentCreated jaMessages (Right docA) authBase
+            writeIORef reqLogRef []
+            (sNoSave, actsNoSave) <- runUpdateStep env SaveCurrentDocument cleanDocState
+            actsNoSave `shouldBe` []
+            sNoSave.savingDocument `shouldBe` Nothing
+            readIORef reqLogRef `shouldReturn` []
+
+            -- 2. Unsaved modal "Save and move" saves first then executes pending navigation; keeps draft on failure
+            let dirtyNavState :: ClientState
+                dirtyNavState = cleanDocState
+                    { draft             = withDraftBody (DocumentBody "保存して移動する本文") (draftFromDocument docA)
+                    , draftBodyDirty    = True
+                    , pendingNavigation = Just NavReturnToList
+                    }
+            let modalHtml :: Text
+                modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () dirtyNavState (viewClient jaMessages dirtyNavState)))
+            modalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionSaveAndContinue
+            modalHtml `shouldSatisfy` Txt.isInfixOf "tt-modal-scrim"
+            modalHtml `shouldSatisfy` Txt.isInfixOf "data-modal-close=\"true\""
+
+            writeIORef exportFailRef False
+            (sSavedAndMoved, _) <- runActionQueue env [ConfirmSaveAndNavigate] dirtyNavState
+            sSavedAndMoved.pendingNavigation `shouldBe` Nothing
+            sSavedAndMoved.pendingNavAfterSave `shouldBe` Nothing
+            sSavedAndMoved.mobilePane `shouldBe` PaneList
+
+            writeIORef exportFailRef True
+            (sSaveFailedStay, _) <- runActionQueue env [ConfirmSaveAndNavigate] dirtyNavState
+            sSaveFailedStay.pendingNavAfterSave `shouldBe` Nothing
+            sSaveFailedStay.mobilePane `shouldBe` PaneEditor
+            sSaveFailedStay.draft.body `shouldBe` DocumentBody "保存して移動する本文"
+
+            -- 3. Clearing search input triggers automatic list reload
+            writeIORef reqLogRef []
+            let searchingState :: ClientState
+                searchingState = authBase { filterState = authBase.filterState { searchInput = "Alpha" } }
+            (_, searchActs) <- runUpdateStep env (UpdateListSearchInput "") searchingState
+            length searchActs `shouldSatisfy` (> 0)
+
+            -- 4. applyDocumentCreated preserves SortTitleAsc order
+            let sortedBase :: ClientState
+                sortedBase = authBase
+                    { filterState       = authBase.filterState { sortOrder = SortTitleAsc }
+                    , documentSummaries = [toDocumentSummary docA, toDocumentSummary docB]
+                    , totalDocuments    = 2
+                    }
+                afterCreate :: ClientState
+                afterCreate = applyDocumentCreated jaMessages (Right docMid) sortedBase
+            map (.id) afterCreate.documentSummaries `shouldBe` [docA.id, docMid.id, docB.id]
+
+            -- 5. 2nd+ tag datalist suggestions preserve separator/spacing (ASCII/fullwidth) and exclude duplicates
+            t1 <- expectRight (mkTag "work")
+            t2 <- expectRight (mkTag "haskell")
+            let tagState :: ClientState
+                tagState = cleanDocState
+                    { metadataPanelOpen = True
+                    , availableTags     = [t1, t2]
+                    , draft             = withDraftTags "work, " (draftFromDocument docA)
+                    }
+                tagHtml :: Text
+                tagHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () tagState (viewClient jaMessages tagState)))
+            tagHtml `shouldSatisfy` Txt.isInfixOf "value=\"work, haskell\""
+            tagHtml `shouldSatisfy` (not . Txt.isInfixOf "value=\"work, work\"")
+            let fullwidthTagState :: ClientState
+                fullwidthTagState = tagState { draft = withDraftTags "work、" (draftFromDocument docA) }
+                fullwidthTagHtml :: Text
+                fullwidthTagHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () fullwidthTagState (viewClient jaMessages fullwidthTagState)))
+            fullwidthTagHtml `shouldSatisfy` Txt.isInfixOf "value=\"work、haskell\""
+            let spacelessTagState :: ClientState
+                spacelessTagState = tagState { draft = withDraftTags "work,ha" (draftFromDocument docA) }
+                spacelessTagHtml :: Text
+                spacelessTagHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () spacelessTagState (viewClient jaMessages spacelessTagState)))
+            spacelessTagHtml `shouldSatisfy` Txt.isInfixOf "value=\"work,haskell\""
+
+            -- 6. Incremental bulk export reports progress, cancels cleanly, and discards stale responses
+            (sExpStart, expPageActs) <- runUpdateStep env RequestBulkExport authBase
+            sExpStart.isBulkExporting `shouldBe` True
+            sExpStart.bulkExportProgress `shouldBe` Just (0, 0)
+            (sExpStep1, expDocActs) <- case expPageActs of
+                (act : _) -> runUpdateStep env act sExpStart
+                []        -> expectationFailure "Expected BulkExportPageLoaded" >> pure (sExpStart, [])
+            sExpStep1.bulkExportProgress `shouldBe` Just (0, 2)
+            (sExpCancelled, _) <- runUpdateStep env CancelBulkExport sExpStep1
+            sExpCancelled.isBulkExporting `shouldBe` False
+            sExpCancelled.bulkExportProgress `shouldBe` Nothing
+            sExpCancelled.statusNotice `shouldBe` Just jaMessages.noticeBulkExportCancelled
+            -- Stale doc response after cancel is discarded
+            (sAfterStale, staleNextActs) <- case expDocActs of
+                (act : _) -> runUpdateStep env act sExpCancelled
+                []        -> pure (sExpCancelled, [])
+            staleNextActs `shouldBe` []
+            sAfterStale.isBulkExporting `shouldBe` False
+            sAfterStale.statusNotice `shouldBe` Just jaMessages.noticeBulkExportCancelled
+
+            -- 7. Offline ConfirmSaveAndNavigate navigates only after PendingSavePersisted succeeds
+            uid <- expectRight (mkUserId "user-alice")
+            let offlineDirty :: ClientState
+                offlineDirty = authBase
+                    { networkStatus    = NetworkOffline
+                    , selectedDocument = Just docA
+                    , draft            = withDraftBody (DocumentBody "オフライン保存して移動") (draftFromDocument docA)
+                    , draftBodyDirty   = True
+                    , cachedDocuments  = Map.singleton docB.id (CachedDocument uid docB sampleUtcTime)
+                    }
+            (sOffModal, _) <- runUpdateStep env (RequestOpenDocument docB.id) offlineDirty
+            sOffModal.pendingNavigation `shouldBe` Just (NavOpenDocument docB.id)
+            (sOffDone, _) <- runActionQueue env [ConfirmSaveAndNavigate] sOffModal
+            fmap (.id) sOffDone.selectedDocument `shouldBe` Just docB.id
+            sOffDone.pendingNavAfterSave `shouldBe` Nothing
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse

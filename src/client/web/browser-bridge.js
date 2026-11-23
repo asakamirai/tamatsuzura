@@ -125,6 +125,24 @@ function initMobileViewportAndFocusBridge() {
       },
       true
     );
+
+    // Close active modal on Escape key via its [data-modal-close="true"] button
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) {
+        return;
+      }
+      const backdrops = document.querySelectorAll(".tt-modal-backdrop");
+      const backdrop = backdrops.length > 0 ? backdrops[backdrops.length - 1] : null;
+      if (!backdrop) {
+        return;
+      }
+      const closeBtn = backdrop.querySelector('[data-modal-close="true"]:not(:disabled)');
+      if (closeBtn && typeof closeBtn.click === "function") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeBtn.click();
+      }
+    });
   }
 }
 
@@ -561,14 +579,16 @@ class TamaTsuzuraFileTransferBridge {
         resolve(JSON.stringify(payload));
       };
 
+      const supportsCancelEvent = "oncancel" in input;
       const handleWindowFocus = () => {
-        // Fallback cancel detection for browsers without input "cancel" event
+        // Fallback cancel detection only for legacy browsers without input "cancel" event.
+        // Use a generous delay (2000ms) so slower mobile file pickers do not trigger false cancels.
         focusTimer = setTimeout(() => {
           focusTimer = null;
           if (!settled && (!input.files || input.files.length === 0)) {
             finish({ status: "cancelled" });
           }
-        }, 350);
+        }, 2000);
       };
 
       input.addEventListener("cancel", () => {
@@ -673,7 +693,9 @@ class TamaTsuzuraFileTransferBridge {
       });
 
       document.body.appendChild(input);
-      window.addEventListener("focus", handleWindowFocus, { once: true });
+      if (!supportsCancelEvent) {
+        window.addEventListener("focus", handleWindowFocus, { once: true });
+      }
       try {
         input.click();
       } catch (err) {

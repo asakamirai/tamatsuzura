@@ -269,6 +269,8 @@ data UiMessages = UiMessages
       -- ^ 文書一覧検索実行ボタンラベル
     , actionDiscardAndContinue   :: !Text
       -- ^ 未保存変更を破棄して続行するボタンラベル
+    , actionSaveAndContinue      :: !Text
+      -- ^ 未保存変更を保存してから移動するボタンラベル
     , actionConfirmPermanentDel  :: !Text
       -- ^ 完全削除を確定するボタンラベル
     , actionImport               :: !Text
@@ -297,6 +299,8 @@ data UiMessages = UiMessages
       -- ^ ログアウト処理中のボタンラベル
     , actionDiscardAndLogout     :: !Text
       -- ^ 未保存変更を破棄してログアウトするボタンラベル
+    , actionSaveAndLogout        :: !Text
+      -- ^ 未保存変更を保存してからログアウトするボタンラベル
     , authCheckingMessage        :: !Text
       -- ^ 起動時のセッション確認中メッセージ
     , authTabLogin               :: !Text
@@ -527,6 +531,8 @@ data UiMessages = UiMessages
       -- ^ 全文書一括エクスポートボタンラベル
     , actionBulkExporting        :: !Text
       -- ^ 一括エクスポート実行中ラベル
+    , noticeBulkExportCancelled  :: !Text
+      -- ^ 一括エクスポートをキャンセルした際の通知文言
     , actionRestoreAllTrash      :: !Text
       -- ^ ゴミ箱内の文書をすべて復元するボタンラベル
     , actionEmptyTrash           :: !Text
@@ -826,6 +832,7 @@ jaMessages = UiMessages
     , actionClearFilters         = "解除"
     , actionSearchRun            = "検索"
     , actionDiscardAndContinue   = "変更を破棄して移動"
+    , actionSaveAndContinue      = "保存して移動"
     , actionConfirmPermanentDel  = "完全に削除する"
     , actionImport               = "インポート"
     , actionImporting            = "インポート中..."
@@ -840,6 +847,7 @@ jaMessages = UiMessages
     , actionLogout               = "ログアウト"
     , actionLoggingOut           = "ログアウト中..."
     , actionDiscardAndLogout     = "変更を破棄してログアウト"
+    , actionSaveAndLogout        = "保存してログアウト"
     , authCheckingMessage        = "ログイン状態を確認しています..."
     , authTabLogin               = "ログイン"
     , authTabRegister            = "新規登録"
@@ -955,6 +963,7 @@ jaMessages = UiMessages
     , mdHelperOutdent            = "⇤ 字上げ"
     , actionBulkExport           = "一括保存"
     , actionBulkExporting        = "出力中..."
+    , noticeBulkExportCancelled  = "一括エクスポートをキャンセルしました。"
     , actionRestoreAllTrash      = "すべて復元"
     , actionEmptyTrash           = "ゴミ箱を空にする"
     , confirmEmptyTrashTitle     = "ゴミ箱を空にしますか？"

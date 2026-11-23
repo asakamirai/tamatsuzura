@@ -716,8 +716,16 @@ viewListPane msgs state =
                               , HE.onClick RequestBulkExport
                               ] <> disabledAttr (state.isBulkExporting || state.isLoggingOut)
                             )
-                            [ text (ms (if state.isBulkExporting then msgs.actionBulkExporting else msgs.actionBulkExport)) ]
+                            [ text (ms bulkExportBtnLabel) ]
                        | state.filterState.status /= StatusTrashed
+                       ]
+                    <> [ H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
+                            , HE.onClick CancelBulkExport
+                            ]
+                            [ text (ms msgs.actionCancel) ]
+                       | state.isBulkExporting
                        ]
                 )
             ]
@@ -748,6 +756,13 @@ viewListPane msgs state =
     headingText = case state.filterState.status of
         StatusTrashed -> msgs.tabTrashDocuments
         _             -> msgs.documentsHeading
+
+    bulkExportBtnLabel :: Text
+    bulkExportBtnLabel
+        | not state.isBulkExporting = msgs.actionBulkExport
+        | Just (done, total) <- state.bulkExportProgress, total > 0 =
+            msgs.actionBulkExporting <> " (" <> Txt.pack (show done) <> "/" <> Txt.pack (show total) <> ")"
+        | otherwise = msgs.actionBulkExporting
 
 viewStatusTabs :: UiMessages -> DocumentStatusFilter -> View () () ClientState ClientAction
 viewStatusTabs msgs currentStatus =
@@ -1454,13 +1469,51 @@ viewMetadataPanel msgs state readOnly =
                     , HE.onInput (UpdateDraftTags . toTextFromMiso)
                     ]
                 , H.datalist_ [ HP.id_ "tt-tag-suggestions" ]
-                    (map (\ tg -> H.option_ [ HP.value_ (ms (toText tg)) ] []) state.availableTags)
+                    (map (\ s -> H.option_ [ HP.value_ (ms s) ] []) (buildTagSuggestions currentDraft.tagsInput state.availableTags))
                 ]
             ]
   where
     onFormatChange :: Text -> ClientAction
     onFormatChange raw =
         UpdateDraftFormat (fromRight FormatMarkdown (parseDocumentFormat raw))
+
+    -- 2個目以降のタグ入力でもブラウザ標準の datalist 補完が効くよう、
+    -- ユーザーの入力済み区切り文字（`,` / `、` / `，`）と直後の空白をそのまま前置し、
+    -- 未選択タグだけを候補として生成する。
+    buildTagSuggestions :: Text -> [Tag] -> [Text]
+    buildTagSuggestions rawInput tags =
+        let isTagSep :: Char -> Bool
+            isTagSep c = c == ',' || c == '、' || c == '，'
+
+            isSpaceChar :: Char -> Bool
+            isSpaceChar c = c == ' ' || c == '\t' || c == '\x3000'
+
+            normalizedParts :: [Text]
+            normalizedParts = map Txt.strip (Txt.split isTagSep rawInput)
+
+            enteredParts :: [Text]
+            enteredParts = case reverse normalizedParts of
+                []         -> []
+                _ : revPre -> reverse (filter (not . Txt.null) revPre)
+
+            enteredSet :: Set.Set Text
+            enteredSet = Set.fromList enteredParts
+
+            prefix :: Text
+            prefix =
+                if Txt.any isTagSep rawInput
+                    then
+                        let (revTail, revHead) = Txt.break isTagSep (Txt.reverse rawInput)
+                            beforeSep :: Text
+                            beforeSep = Txt.reverse revHead
+                            afterSep :: Text
+                            afterSep = Txt.reverse revTail
+                        in  beforeSep <> Txt.takeWhile isSpaceChar afterSep
+                    else ""
+        in  [ prefix <> toText tg
+            | tg <- tags
+            , not (Set.member (toText tg) enteredSet)
+            ]
 
 viewSearchPanel :: UiMessages -> SearchPanelState -> Bool -> View () () ClientState ClientAction
 viewSearchPanel msgs sp readOnly =
@@ -2189,23 +2242,19 @@ viewModals msgs state = case state.authState of
             [ case state.pendingNavigation of
                 Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 Just NavLogout ->
-                    viewConfirmModal
+                    viewUnsavedNavModal
                         msgs.confirmUnsavedTitle
                         msgs.confirmUnsavedLogoutBody
+                        msgs.actionSaveAndLogout
                         msgs.actionDiscardAndLogout
                         msgs.actionCancel
-                        ConfirmDiscardNavigation
-                        CancelPendingNavigation
-                        "tt-btn tt-btn-danger"
                 Just _ ->
-                    viewConfirmModal
+                    viewUnsavedNavModal
                         msgs.confirmUnsavedTitle
                         msgs.confirmUnsavedBody
+                        msgs.actionSaveAndContinue
                         msgs.actionDiscardAndContinue
                         msgs.actionCancel
-                        ConfirmDiscardNavigation
-                        CancelPendingNavigation
-                        "tt-btn tt-btn-danger"
             , case state.confirmPermanentDelete of
                 Nothing    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 Just docId ->
@@ -2255,7 +2304,8 @@ viewAccountSettingsModal msgs userProf acc =
     let busy :: Bool
         busy = isAccountSettingsBusy acc
     in  H.div_ [ HP.class_ "tt-modal-backdrop", HP.role_ "dialog", HP.aria_ "modal" "true", HP.aria_ "label" (ms msgs.accountSettingsTitle) ]
-            [ H.div_ [ HP.class_ "tt-modal-card tt-account-modal" ]
+            ( [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick ToggleAccountSettings ] [] | not busy ]
+                <> [ H.div_ [ HP.class_ "tt-modal-card tt-account-modal" ]
                 [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms msgs.accountSettingsTitle) ]
                 , H.p_ [ HP.class_ "tt-modal-body" ] [ text (ms ("@" <> toText userProf.username)) ]
                 , case acc.panelError of
@@ -2371,13 +2421,15 @@ viewAccountSettingsModal msgs userProf acc =
                     [ H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary"
+                          , textProp "data-modal-close" "true"
                           , HE.onClick ToggleAccountSettings
                           ] <> disabledAttr busy
                         )
                         [ text (ms msgs.actionDismissError) ]
                     ]
                 ]
-            ]
+                ]
+            )
 
 viewConflictMergeModal ::
        UiMessages
@@ -2385,8 +2437,13 @@ viewConflictMergeModal ::
     -> ConflictMergeState
     -> View () () ClientState ClientAction
 viewConflictMergeModal msgs mErr mergeState =
-    H.div_ [ HP.class_ "tt-modal-backdrop", HP.role_ "dialog", HP.aria_ "modal" "true" ]
-        [ case mergeState of
+    let isSaving :: Bool
+        isSaving = case mergeState of
+            MergeReady mSess -> mSess.isSavingMerge
+            MergeLoading{}   -> False
+
+        modalCard :: View () () ClientState ClientAction
+        modalCard = case mergeState of
             MergeLoading{} ->
                 H.div_ [ HP.class_ "tt-modal-card tt-merge-modal" ]
                     [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms msgs.mergeModalTitle) ]
@@ -2396,6 +2453,7 @@ viewConflictMergeModal msgs mErr mergeState =
                         [ H.button_
                             [ HP.type_ "button"
                             , HP.class_ "tt-btn tt-btn-secondary"
+                            , textProp "data-modal-close" "true"
                             , HE.onClick CloseConflictMerge
                             ]
                             [ text (ms msgs.actionCloseHistory) ]
@@ -2458,6 +2516,7 @@ viewConflictMergeModal msgs mErr mergeState =
                             [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary"
+                                  , textProp "data-modal-close" "true"
                                   , HE.onClick CloseConflictMerge
                                   ] <> disabledAttr mSess.isSavingMerge
                                 )
@@ -2471,7 +2530,15 @@ viewConflictMergeModal msgs mErr mergeState =
                                 [ text (ms saveLabel) ]
                             ]
                         ]
-        ]
+    in  H.div_
+            [ HP.class_ "tt-modal-backdrop"
+            , HP.role_ "dialog"
+            , HP.aria_ "modal" "true"
+            , HP.aria_ "label" (ms msgs.mergeModalTitle)
+            ]
+            ( [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseConflictMerge ] [] | not isSaving ]
+                <> [ modalCard ]
+            )
   where
     viewMergeMetadataSection :: MergeSession -> View () () ClientState ClientAction
     viewMergeMetadataSection mSess =
@@ -2635,6 +2702,48 @@ viewConflictMergeModal msgs mErr mergeState =
                     _ -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 ]
 
+viewUnsavedNavModal ::
+       Text
+    -> Text
+    -> Text
+    -> Text
+    -> Text
+    -> View () () ClientState ClientAction
+viewUnsavedNavModal titleText bodyText saveLabel discardLabel cancelLabel =
+    H.div_
+        [ HP.class_ "tt-modal-backdrop"
+        , HP.role_ "dialog"
+        , HP.aria_ "modal" "true"
+        , HP.aria_ "label" (ms titleText)
+        ]
+        [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CancelPendingNavigation ] []
+        , H.div_ [ HP.class_ "tt-modal-card" ]
+            [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms titleText) ]
+            , H.p_ [ HP.class_ "tt-modal-body" ] [ text (ms bodyText) ]
+            , H.div_ [ HP.class_ "tt-modal-actions" ]
+                [ H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ "tt-btn tt-btn-secondary"
+                    , textProp "data-modal-close" "true"
+                    , HE.onClick CancelPendingNavigation
+                    ]
+                    [ text (ms cancelLabel) ]
+                , H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ "tt-btn tt-btn-danger"
+                    , HE.onClick ConfirmDiscardNavigation
+                    ]
+                    [ text (ms discardLabel) ]
+                , H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ "tt-btn tt-btn-primary"
+                    , HE.onClick ConfirmSaveAndNavigate
+                    ]
+                    [ text (ms saveLabel) ]
+                ]
+            ]
+        ]
+
 viewConfirmModal ::
        Text
     -> Text
@@ -2645,14 +2754,21 @@ viewConfirmModal ::
     -> Text
     -> View () () ClientState ClientAction
 viewConfirmModal titleText bodyText confirmLabel cancelLabel onConfirm onCancel confirmClass =
-    H.div_ [ HP.class_ "tt-modal-backdrop", HP.role_ "dialog", HP.aria_ "modal" "true" ]
-        [ H.div_ [ HP.class_ "tt-modal-card" ]
+    H.div_
+        [ HP.class_ "tt-modal-backdrop"
+        , HP.role_ "dialog"
+        , HP.aria_ "modal" "true"
+        , HP.aria_ "label" (ms titleText)
+        ]
+        [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick onCancel ] []
+        , H.div_ [ HP.class_ "tt-modal-card" ]
             [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms titleText) ]
             , H.p_ [ HP.class_ "tt-modal-body" ] [ text (ms bodyText) ]
             , H.div_ [ HP.class_ "tt-modal-actions" ]
                 [ H.button_
                     [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-secondary"
+                    , textProp "data-modal-close" "true"
                     , HE.onClick onCancel
                     ]
                     [ text (ms cancelLabel) ]

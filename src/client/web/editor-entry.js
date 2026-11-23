@@ -113,6 +113,112 @@ function isImeComposing(event) {
   return Boolean(event && (event.isComposing || event.keyCode === 229));
 }
 
+const isMacPlatform =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
+
+const AUTO_CLOSE_PAIRS = {
+  "(": ")",
+  "[": "]",
+  "{": "}",
+  "`": "`",
+  '"': '"',
+  "'": "'",
+  "「": "」",
+  "（": "）",
+};
+
+const AUTO_CLOSE_CLOSERS = new Set(Object.values(AUTO_CLOSE_PAIRS));
+
+const autoCloseBracketsExtension = [
+  EditorView.inputHandler.of((view, from, to, text) => {
+    if (view.state.readOnly || view.composing || text.length !== 1 || view.state.selection.ranges.length > 1) {
+      return false;
+    }
+    const closer = AUTO_CLOSE_PAIRS[text];
+    if (closer) {
+      if (from !== to) {
+        const selected = view.state.sliceDoc(from, to);
+        view.dispatch({
+          changes: { from, to, insert: text + selected + closer },
+          selection: { anchor: from + 1, head: to + 1 },
+          scrollIntoView: true,
+        });
+        return true;
+      }
+      const prevChar = from > 0 ? view.state.sliceDoc(from - 1, from) : "";
+      const nextChar = view.state.sliceDoc(to, to + 1);
+      if (text === closer) {
+        if (prevChar === "\\") {
+          return false;
+        }
+        // Do not auto-close on 3rd+ consecutive backtick (``` code fence),
+        // while still allowing 2nd backtick to skip over the auto-closed pair.
+        const prevTwo = from >= 2 ? view.state.sliceDoc(from - 2, from) : "";
+        if (text === "`" && (prevTwo === "``" || (prevChar === "`" && nextChar !== "`"))) {
+          return false;
+        }
+        // Skip over matching closing quote/backtick
+        if (nextChar === closer) {
+          view.dispatch({
+            selection: { anchor: to + 1 },
+            scrollIntoView: true,
+          });
+          return true;
+        }
+        // Do not auto-close apostrophes or quotes right after a word character (e.g. don't)
+        if (/[\w]/.test(prevChar)) {
+          return false;
+        }
+      }
+      view.dispatch({
+        changes: { from, to, insert: text + closer },
+        selection: { anchor: from + 1 },
+        scrollIntoView: true,
+      });
+      return true;
+    }
+    if (from === to && AUTO_CLOSE_CLOSERS.has(text)) {
+      const nextChar = view.state.sliceDoc(to, to + 1);
+      if (nextChar === text) {
+        view.dispatch({
+          selection: { anchor: to + 1 },
+          scrollIntoView: true,
+        });
+        return true;
+      }
+    }
+    return false;
+  }),
+  Prec.high(
+    keymap.of([
+      {
+        key: "Backspace",
+        run: (view) => {
+          if (view.state.readOnly || view.composing || view.state.selection.ranges.length > 1) {
+            return false;
+          }
+          const sel = view.state.selection.main;
+          if (!sel.empty || sel.from === 0) {
+            return false;
+          }
+          const prevChar = view.state.sliceDoc(sel.from - 1, sel.from);
+          const nextChar = view.state.sliceDoc(sel.from, sel.from + 1);
+          if (AUTO_CLOSE_PAIRS[prevChar] === nextChar) {
+            view.dispatch({
+              changes: { from: sel.from - 1, to: sel.from + 1, insert: "" },
+              selection: { anchor: sel.from - 1 },
+              scrollIntoView: true,
+            });
+            return true;
+          }
+          return false;
+        },
+      },
+    ])
+  ),
+];
+
 // Keep non-panel search keybindings (such as Mod-d / Mod-Shift-l multi-selection)
 // while excluding bindings that would open or close CodeMirror's hidden dummy search panel
 // independently of Miso's SearchPanelState.
@@ -320,8 +426,26 @@ class TamaTsuzuraEditorManager {
     }
   }
 
-  // Capture Ctrl/Cmd+S, Ctrl/Cmd+F, Ctrl+H, and search panel Escape/Enter in a single place
-  // so shortcuts work consistently without desynchronizing Miso and CodeMirror.
+  isEditorVisibleForSearch() {
+    if (!this.view || !this.view.dom) {
+      return false;
+    }
+    if (this.view.dom.offsetParent === null) {
+      return false;
+    }
+    if (typeof document !== "undefined") {
+      if (document.querySelector(".tt-modal-backdrop")) {
+        return false;
+      }
+      if (document.querySelector(".tt-history-open, .tt-extensions-open")) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Capture Ctrl/Cmd+S, Ctrl/Cmd+F, Ctrl+H (non-macOS) / Cmd+Option+F (macOS), and search panel Escape/Enter
+  // in a single place so shortcuts work consistently without hijacking preview/panel find or macOS Ctrl+H.
   handleGlobalKeyDown(event) {
     const target = event.target;
     const targetId = target && typeof target.id === "string" ? target.id : "";
@@ -329,8 +453,10 @@ class TamaTsuzuraEditorManager {
     const inSearchPanel = Boolean(target && typeof target.closest === "function" && target.closest(".tt-search-panel"));
     const inEditorDom = Boolean(this.view && this.view.dom && target && this.view.dom.contains(target));
 
+    const hasActiveModal = Boolean(typeof document !== "undefined" && document.querySelector(".tt-modal-backdrop"));
+
     if (!isImeComposing(event)) {
-      if (event.key === "Escape" && (inSearchPanel || (inEditorDom && this.activeSearch !== null))) {
+      if (event.key === "Escape" && !hasActiveModal && (inSearchPanel || (inEditorDom && this.activeSearch !== null))) {
         event.preventDefault();
         event.stopPropagation();
         this.emit({ type: "closeSearch" });
@@ -354,13 +480,27 @@ class TamaTsuzuraEditorManager {
       }
     }
 
+    const key = (event.key || "").toLowerCase();
+    const isKeyF = key === "f" || key === "\u0192" || event.code === "KeyF";
+    // macOS standard Replace shortcut: Cmd+Option+F (only when editor is visible)
+    if (isMacPlatform && event.metaKey && event.altKey && !event.ctrlKey && isKeyF) {
+      if (this.isEditorVisibleForSearch()) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.emit({ type: "openSearch", showReplace: true });
+      }
+      return;
+    }
+
     if (!(event.ctrlKey || event.metaKey) || event.altKey) {
       return;
     }
-    const key = (event.key || "").toLowerCase();
     if (key === "s") {
       event.preventDefault();
       event.stopPropagation();
+      if (hasActiveModal) {
+        return;
+      }
       if (this.pendingCompositionSync && !this.isApplyingRemote && this.view && !this.view.composing) {
         this.pendingCompositionSync = false;
         this.hasPendingBodySync = true;
@@ -368,13 +508,13 @@ class TamaTsuzuraEditorManager {
       this.flushPendingBodySync();
       this.emit({ type: "saveShortcut" });
     } else if (key === "f") {
-      if (this.view) {
+      if (this.isEditorVisibleForSearch()) {
         event.preventDefault();
         event.stopPropagation();
         this.emit({ type: "openSearch", showReplace: false });
       }
-    } else if (key === "h" && !event.metaKey) {
-      if (this.view) {
+    } else if (key === "h" && !isMacPlatform && event.ctrlKey && !event.metaKey) {
+      if (this.isEditorVisibleForSearch()) {
         event.preventDefault();
         event.stopPropagation();
         this.emit({ type: "openSearch", showReplace: true });
@@ -494,11 +634,16 @@ class TamaTsuzuraEditorManager {
     // Prevent CodeMirror's built-in search/save keybindings from conflicting;
     // actual shortcut events are emitted exclusively by handleGlobalKeyDown.
     const guardKeymap = Prec.highest(
-      keymap.of([
-        { key: "Mod-s", preventDefault: true, run: () => true },
-        { key: "Mod-f", preventDefault: true, run: () => true },
-        { key: "Ctrl-h", preventDefault: true, run: () => true },
-      ])
+      keymap.of(
+        [
+          { key: "Mod-s", preventDefault: true, run: () => true },
+          { key: "Mod-f", preventDefault: true, run: () => true },
+        ].concat(
+          isMacPlatform
+            ? [{ key: "Mod-Alt-f", preventDefault: true, run: () => true }]
+            : [{ key: "Ctrl-h", preventDefault: true, run: () => true }]
+        )
+      )
     );
 
     const updateListener = EditorView.updateListener.of((update) => {
@@ -548,6 +693,7 @@ class TamaTsuzuraEditorManager {
       lineNumbers(),
       highlightActiveLineGutter(),
       highlightSpecialChars(),
+      autoCloseBracketsExtension,
       history(),
       drawSelection(),
       dropCursor(),

@@ -612,6 +612,7 @@ body {
 /* Document List */
 .tt-section-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
   gap: 0.5rem;
@@ -1461,7 +1462,15 @@ body {
   z-index: 50;
 }
 
+.tt-modal-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+}
+
 .tt-modal-card {
+  position: relative;
+  z-index: 1;
   width: 100%;
   max-width: 420px;
   background: var(--tt-surface);
@@ -1483,6 +1492,7 @@ body {
 
 .tt-modal-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 0.5rem;
 }
@@ -2063,6 +2073,7 @@ body {
 
 .tt-list-header-right {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.45rem;
 }
