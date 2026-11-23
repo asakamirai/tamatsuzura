@@ -23,6 +23,8 @@ module TamaTsuzura.Server.Storage
     , softDeleteDocumentAt
     , restoreDocument
     , permanentDeleteDocument
+    , purgeTrashedDocuments
+    , purgeTrashedDocumentsAt
       -- * 整理メタデータ一覧 (所有者分離)
     , listTags
     , listFolders
@@ -58,7 +60,7 @@ import qualified Data.Map.Strict                     as Map
 import           Data.Maybe                        (fromMaybe)
 import           Data.Text                         (Text)
 import qualified Data.Text                         as Txt
-import           Data.Time.Clock                   (UTCTime, getCurrentTime)
+import           Data.Time.Clock                   (UTCTime, addUTCTime, getCurrentTime)
 import qualified Data.UUID                         as UUID
 import qualified Data.UUID.V4                      as UUID4
 import           Database.SQLite.Simple            (NamedParam(..), Only(..))
@@ -183,6 +185,31 @@ withStorage cfg action = catchSqliteErrors $ do
 -- | 接続中の SQLite における主要 PRAGMA 設定値を取得する。
 inspectStoragePragmas :: StorageHandle -> IO (Either StorageError SqlitePragmas)
 inspectStoragePragmas handle = inspectPragmas handle.connection
+
+-- | 指定日数以上ゴミ箱にある文書を全ユーザー横断で完全削除する (管理 CLI 向け)。
+-- @olderThanDays <= 0@ の場合は現在ゴミ箱にある全文書を削除する。
+purgeTrashedDocuments :: StorageHandle -> Int -> IO (Either StorageError Int)
+purgeTrashedDocuments handle olderThanDays = do
+    now <- getCurrentTime
+    purgeTrashedDocumentsAt handle olderThanDays now
+
+-- | 明示的な現在時刻基準で、指定日数以上ゴミ箱にある文書を完全削除する (決定論テスト向け)。
+purgeTrashedDocumentsAt :: StorageHandle -> Int -> UTCTime -> IO (Either StorageError Int)
+purgeTrashedDocumentsAt handle olderThanDays now =
+    let clampedDays :: Int
+        clampedDays = max 0 olderThanDays
+
+        cutoff :: UTCTime
+        cutoff = truncateToMicros (addUTCTime (negate (fromIntegral clampedDays * 86400)) now)
+    in  catchSqliteErrors $
+            withImmediateTransaction handle.connection $ do
+                if clampedDays == 0
+                    then SQLite.execute_ handle.connection "DELETE FROM documents WHERE deleted_at IS NOT NULL"
+                    else SQLite.execute
+                        handle.connection
+                        "DELETE FROM documents WHERE deleted_at IS NOT NULL AND deleted_at <= ?"
+                        (Only (formatSqliteUtcTime cutoff))
+                Right <$> SQLite.changes handle.connection
 
 -- | 新しい UUIDv4 の 'DocumentId' と現在の UTC 時刻を用いて指定ユーザー所有の文書を新規作成する。
 createDocument ::

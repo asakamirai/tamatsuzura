@@ -40,7 +40,7 @@
 ## 次のタスク
 
 ### M17: セルフホスト本番デプロイ・管理 CLI・セキュリティ仕上げ
-- [ ] Phase 1: デプロイパイプライン・管理 CLI 拡充・スクリプト／OpenAPI 同期（`tamatsuzura-admin` のビルド・同梱・配置、`backup` `0600` 権限強制、`list-users`/`unlock-user`/`purge-rate-limits`/`purge-trash`・`reset-password` ロック解除・`delete-user` レート制限掃除・`--password-stdin` 推奨、`setup.sh` 静的アセットアトミック配置＋`other` 権限ガイド、`run-server.sh` Docker 環境変数転送、`README.md`・`openapi.yaml` 同期）
+- [x] Phase 1: デプロイパイプライン・管理 CLI 拡充・スクリプト／OpenAPI 同期（`tamatsuzura-admin` のビルド・同梱・配置、`backup` `0600` 権限強制、`list-users`/`unlock-user`/`purge-rate-limits`/`purge-trash`・`reset-password` ロック解除・`delete-user` レート制限掃除・`--password-stdin` 推奨、`setup.sh` 静的アセットアトミック配置＋`other` 権限ガイド、`run-server.sh` Docker 環境変数転送、`README.md`・`openapi.yaml` 同期）
 - [ ] Phase 2: 認証・HTTP セキュリティ強化（ログイン・登録・パスワード変更の IP＋ユーザー名複合レート制限、HSTS `includeSubDomains` 環境変数設定化と `.htaccess` 整合、CSP `form-action 'self'`、`.htaccess` DB 遮断 `[NC]`）
 - [ ] Phase 3: CGI/Warp 堅牢性・SQLite 最適化（CGI 未捕捉例外の WAI ミドルウェア捕捉、Warp `setOnExceptionResponse` JSON 500・`Server` ヘッダ抑止、1 リクエスト内 SQLite 接続多重 open/close 解消、`PRAGMA journal_mode` 検証、2 版比較トランザクション外 diff、スライディングセッション延長見直し＋手動検証更新）
 

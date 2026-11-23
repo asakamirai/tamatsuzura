@@ -21,6 +21,7 @@ module TamaTsuzura.Server.Storage.Auth
     , createUserWith
     , getUserById
     , getUserByUsername
+    , listUsers
     , updateUserDisplayName
     , updateUserPassword
     , changeUserPasswordAndRotateSession
@@ -46,6 +47,9 @@ module TamaTsuzura.Server.Storage.Auth
     , recordLoginFailure
     , recordLoginFailureAt
     , clearLoginRateLimit
+    , unlockUserRateLimits
+    , purgeExpiredRateLimits
+    , purgeExpiredRateLimitsAt
     ) where
 
 import           Control.Monad                     (forM_)
@@ -239,6 +243,18 @@ getUserByUsername handle uname =
                 :: IO [UserRow]
             pure (decodeOptionalUserRow ("username=" <> toText uname) rows)
 
+-- | 全ユーザーを登録日時昇順・ユーザー名昇順で取得する (管理 CLI 向け)。
+listUsers :: StorageHandle -> IO (Either StorageError [UserProfile])
+listUsers handle =
+    catchSqliteErrors $
+        withReadTransaction handle.connection $ do
+            rows <- SQLite.query_
+                handle.connection
+                "SELECT id, username, display_name, password_hash, created_at, updated_at\
+                \ FROM users ORDER BY created_at ASC, username ASC"
+                :: IO [UserRow]
+            pure (fmap (map (.profile)) (traverse decodeUserRow rows))
+
 -- | 指定ユーザーの表示名を更新し、更新後の 'UserProfile' を返す。
 updateUserDisplayName ::
        StorageHandle
@@ -268,7 +284,7 @@ updateUserDisplayName handle uid mDisplayName = do
                         )
                     pure (Right stored.profile { displayName = mDisplayName })
 
--- | 指定ユーザーのパスワードハッシュを更新し、同一トランザクション内で全セッションを失効させる。
+-- | 指定ユーザーのパスワードハッシュを更新し、同一トランザクション内で全セッション失効およびレート制限解除を行う。
 updateUserPassword ::
        StorageHandle
     -> UserId
@@ -278,10 +294,14 @@ updateUserPassword handle uid newPwHash = do
     now <- getCurrentTime
     catchSqliteErrors $
         withImmediateTransaction handle.connection $ do
-            present <- userIdExists handle.connection uid
-            if not present
-                then pure (Left (UserNotFound uid))
-                else do
+            rows <- SQLite.query
+                handle.connection
+                "SELECT username FROM users WHERE id = ?"
+                (Only (toText uid))
+                :: IO [Only Text]
+            case rows of
+                [] -> pure (Left (UserNotFound uid))
+                (Only rawUname : _) -> do
                     SQLite.execute
                         handle.connection
                         "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?"
@@ -293,6 +313,7 @@ updateUserPassword handle uid newPwHash = do
                         handle.connection
                         "DELETE FROM sessions WHERE user_id = ?"
                         (Only (toText uid))
+                    _ <- deleteUserRateLimitsInTx handle.connection rawUname
                     pure (Right ())
 
 -- | 指定ユーザーのパスワードハッシュを更新し、既存全セッションを失効させたうえで
@@ -348,7 +369,7 @@ changeUserPasswordAndRotateSession handle uid newPwHash ttl = do
                                 Left err    -> Left err
                                 Right sess  -> Right (stored.profile, rawToken, sess)
 
--- | 指定ユーザーを削除する (所有文書・タグ・リビジョン・セッションは外部キーの ON DELETE CASCADE で一括削除)。
+-- | 指定ユーザーを削除する (所有文書・タグ・リビジョン・セッションは ON DELETE CASCADE、レート制限も併せて掃除)。
 deleteUserById ::
        StorageHandle
     -> UserId
@@ -356,10 +377,15 @@ deleteUserById ::
 deleteUserById handle uid =
     catchSqliteErrors $
         withImmediateTransaction handle.connection $ do
-            present <- userIdExists handle.connection uid
-            if not present
-                then pure (Left (UserNotFound uid))
-                else do
+            rows <- SQLite.query
+                handle.connection
+                "SELECT username FROM users WHERE id = ?"
+                (Only (toText uid))
+                :: IO [Only Text]
+            case rows of
+                [] -> pure (Left (UserNotFound uid))
+                (Only rawUname : _) -> do
+                    _ <- deleteUserRateLimitsInTx handle.connection rawUname
                     SQLite.execute
                         handle.connection
                         "DELETE FROM users WHERE id = ?"
@@ -927,3 +953,66 @@ clearLoginRateLimit handle rateKey =
                 "DELETE FROM auth_rate_limits WHERE rate_key = ?"
                 (Only rateKey)
             pure (Right ())
+
+-- | 指定ユーザー名に紐づくすべてのレート制限レコードを削除する (管理 CLI ロック解除向け)。
+unlockUserRateLimits :: StorageHandle -> Username -> IO (Either StorageError Int)
+unlockUserRateLimits handle uname =
+    catchSqliteErrors $
+        withImmediateTransaction handle.connection $ do
+            cnt <- deleteUserRateLimitsInTx handle.connection (toText uname)
+            pure (Right cnt)
+
+deleteUserRateLimitsInTx :: SQLite.Connection -> Text -> IO Int
+deleteUserRateLimitsInTx conn unameText = do
+    let loginExact :: Text
+        loginExact = "login:" <> unameText
+
+        loginLow :: Text
+        loginLow = "login:" <> unameText <> ":"
+
+        -- ASCII ':' (0x3A) の直後は ';' (0x3B) のため、LIKE ワイルドカード ('_', '%') 誤一致を避けつつ
+        -- 主キー B-tree 範囲走査で "login:<username>:*" のみを厳密削除できる。
+        loginHigh :: Text
+        loginHigh = "login:" <> unameText <> ";"
+
+        pwExact :: Text
+        pwExact = "pwchange:" <> unameText
+
+        pwLow :: Text
+        pwLow = "pwchange:" <> unameText <> ":"
+
+        pwHigh :: Text
+        pwHigh = "pwchange:" <> unameText <> ";"
+    SQLite.execute
+        conn
+        "DELETE FROM auth_rate_limits\
+        \ WHERE rate_key = ? OR (rate_key >= ? AND rate_key < ?)\
+        \    OR rate_key = ? OR (rate_key >= ? AND rate_key < ?)"
+        (loginExact, loginLow, loginHigh, pwExact, pwLow, pwHigh)
+    SQLite.changes conn
+
+-- | ロック期限切れかつ 24 時間以上更新されていない古いレート制限レコードを一括削除する。
+-- 直近の失敗カウンタ (1〜4 回) や 24 時間以内のバックオフ履歴は保護する。
+purgeExpiredRateLimits :: StorageHandle -> IO (Either StorageError Int)
+purgeExpiredRateLimits handle = do
+    now <- getCurrentTime
+    purgeExpiredRateLimitsAt handle now
+
+-- | 明示的な現在時刻で古い期限切れレート制限レコードを一括削除する (決定論テスト向け)。
+purgeExpiredRateLimitsAt :: StorageHandle -> UTCTime -> IO (Either StorageError Int)
+purgeExpiredRateLimitsAt handle now =
+    let nowTrunc :: UTCTime
+        nowTrunc = truncateToMicros now
+
+        nowText :: Text
+        nowText = formatSqliteUtcTime nowTrunc
+
+        staleCutoff :: Text
+        staleCutoff = formatSqliteUtcTime (addUTCTime (-86400) nowTrunc)
+    in  catchSqliteErrors $
+            withImmediateTransaction handle.connection $ do
+                SQLite.execute
+                    handle.connection
+                    "DELETE FROM auth_rate_limits WHERE updated_at < ? AND locked_until <= ?"
+                    (staleCutoff, nowText)
+                Right <$> SQLite.changes handle.connection

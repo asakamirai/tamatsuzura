@@ -53,7 +53,7 @@ paths:
           description: User registered and authenticated
           headers:
             Set-Cookie:
-              description: Session cookie (`tamatsuzura_session=<token>; HttpOnly; SameSite=Lax; Path=/`)
+              description: Session cookie (`<COOKIE_NAME>=<token>; HttpOnly; SameSite=Lax; Path=<COOKIE_PATH>`, defaults `tamatsuzura_session` and `/`)
               schema:
                 type: string
           content:
@@ -89,7 +89,7 @@ paths:
           description: Authentication succeeded
           headers:
             Set-Cookie:
-              description: Session cookie (`tamatsuzura_session=<token>; HttpOnly; SameSite=Lax; Path=/`)
+              description: Session cookie (`<COOKIE_NAME>=<token>; HttpOnly; SameSite=Lax; Path=<COOKIE_PATH>`, defaults `tamatsuzura_session` and `/`)
               schema:
                 type: string
           content:
@@ -665,6 +665,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
 
   /api/documents/{id}/revisions/compare:
     get:
@@ -752,6 +754,8 @@ components:
         HttpOnly, SameSite=Lax (and Secure on HTTPS) session cookie carrying an opaque 256-bit token.
         The cookie name defaults to `tamatsuzura_session` and can be customized via `TAMATSUZURA_COOKIE_NAME`
         when hosting multiple applications under the same origin.
+        The cookie `Path` attribute defaults to `/` and can be customized via `TAMATSUZURA_COOKIE_PATH`
+        (must remain `/` when `TAMATSUZURA_COOKIE_NAME` uses the `__Host-` prefix).
         The server persists only the SHA-256 hash of the token in SQLite for full CGI stateless compatibility.
     CsrfHeader:
       type: apiKey

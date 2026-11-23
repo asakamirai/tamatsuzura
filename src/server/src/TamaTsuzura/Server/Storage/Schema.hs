@@ -25,24 +25,30 @@ module TamaTsuzura.Server.Storage.Schema
     , mapValidationToCorrupted
     ) where
 
-import           Control.Exception                (Handler(..), IOException, catches, mask, onException, try)
-import           Control.Monad                    (unless, when)
-import           Data.Bifunctor                   (first)
-import qualified Data.Char                        as Char
-import           Data.Text                        (Text)
-import qualified Data.Text                        as Txt
+import           Control.Exception                  (Handler(..), IOException, catches, finally, mask, onException, try)
+import           Control.Monad                      (unless, when)
+import           Data.Bifunctor                     (first)
+import qualified Data.Char                          as Char
+import           Data.Text                          (Text)
+import qualified Data.Text                          as Txt
 import           Data.Time.Clock
     ( UTCTime(..)
     , diffTimeToPicoseconds
     , picosecondsToDiffTime
     )
-import           Data.Time.Format                 (defaultTimeLocale, formatTime, parseTimeM)
-import           Database.SQLite.Simple           (Only(..))
-import qualified Database.SQLite.Simple           as SQLite
-import qualified System.Directory.OsPath          as DirOS
-import           System.OsPath                    (OsPath)
-import qualified System.OsPath                    as OS
-import           TamaTsuzura.Common.Text          (ToText(..))
+import           Data.Time.Format                   (defaultTimeLocale, formatTime, parseTimeM)
+import qualified Data.UUID                          as UUID
+import qualified Data.UUID.V4                       as UUID4
+import           Database.SQLite.Simple             (Only(..))
+import qualified Database.SQLite.Simple             as SQLite
+import qualified System.Directory.OsPath            as DirOS
+import           System.OsPath                      (OsPath, (</>))
+import qualified System.OsPath                      as OS
+import           TamaTsuzura.Common.Text            (ToText(..))
+import           TamaTsuzura.Server.Storage.FileMode
+    ( setOwnerOnlyDirMode
+    , setOwnerOnlyFileMode
+    )
 import           TamaTsuzura.Common.Validation    (ValidationError)
 import           TamaTsuzura.Server.Storage.Types
     ( JournalMode(..)
@@ -155,20 +161,45 @@ initializeSchema conn = catchSqliteErrors $ do
                 pure (Left (UnsupportedSchemaVersion version currentSchemaVersion))
 
 -- | SQLite の @VACUUM INTO ?@ を用いて、稼働中の WAL DB から一貫したスナップショットを
--- 指定先のファイルへ安全にオンラインバックアップする。既存ファイルの上書きは行わない。
+-- 指定先のファイルへ安全にオンラインバックアップする。既存パス (ファイル・ディレクトリ・シンボリックリンク) の上書きは行わない。
+-- バックアップ作成中の露出を防ぐため、出力先と同一親ディレクトリに @0700@ の一時ディレクトリを作成し、
+-- その内部へ @VACUUM INTO@ → @0600@ 権限設定 → 原子的リネームで配置する。
 backupDatabase :: StorageHandle -> OsPath -> IO (Either StorageError ())
 backupDatabase handle destPath = do
-    exists <- DirOS.doesFileExist destPath
+    exists <- DirOS.doesPathExist destPath
     if exists
-        then pure (Left (SqliteOperationError "Backup destination file already exists"))
-        else do
-            -- SQLite の VACUUM INTO バインドパラメータは Text 文字列として渡す必要があるため境界でデコードする
-            eDestStr <- try (OS.decodeFS destPath) :: IO (Either IOException FilePath)
-            case eDestStr of
-                Left ioErr -> pure (Left (SqliteOperationError ("Invalid backup path: " <> Txt.pack (show ioErr))))
-                Right destStr -> catchSqliteErrors $ do
-                    SQLite.execute handle.connection "VACUUM INTO ?" (Only (Txt.pack destStr))
-                    pure (Right ())
+        then pure (Left (SqliteOperationError "Backup destination path already exists"))
+        else catchSqliteErrors $ do
+            let parentDir :: OsPath
+                parentDir = OS.takeDirectory destPath
+            rawUuid <- UUID4.nextRandom
+            stageDirName <- OS.encodeFS (".tamatsuzura-backup-" <> UUID.toString rawUuid)
+            stageFileName <- OS.encodeFS "snapshot.sqlite3"
+            let stageDir :: OsPath
+                stageDir =
+                    if parentDir == mempty
+                        then stageDirName
+                        else parentDir </> stageDirName
+
+                stageFile :: OsPath
+                stageFile = stageDir </> stageFileName
+            stageDirStr <- OS.decodeFS stageDir
+            stageFileStr <- OS.decodeFS stageFile
+            DirOS.createDirectory stageDir
+            setOwnerOnlyDirMode stageDirStr
+            let cleanup :: IO ()
+                cleanup = do
+                    _ <- try (DirOS.removePathForcibly stageDir) :: IO (Either IOException ())
+                    pure ()
+            (`finally` cleanup) $ do
+                SQLite.execute handle.connection "VACUUM INTO ?" (Only (Txt.pack stageFileStr))
+                setOwnerOnlyFileMode stageFileStr
+                existsNow <- DirOS.doesPathExist destPath
+                if existsNow
+                    then pure (Left (SqliteOperationError "Backup destination path already exists"))
+                    else do
+                        DirOS.renameFile stageFile destPath
+                        pure (Right ())
 
 -- | 接続中の SQLite における主要 PRAGMA 設定値を読み取る。
 inspectPragmas :: SQLite.Connection -> IO (Either StorageError SqlitePragmas)

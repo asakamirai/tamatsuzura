@@ -19,9 +19,10 @@ import qualified Data.UUID                         as UUID
 import qualified Data.UUID.V4                      as UUID4
 import           Database.SQLite.Simple            (Only(..))
 import qualified Database.SQLite.Simple            as SQLite
-import qualified System.Directory.OsPath           as DirOS
-import           System.OsPath                     (OsPath)
-import qualified System.OsPath                     as OS
+import qualified System.Directory.OsPath             as DirOS
+import           System.OsPath                       (OsPath)
+import qualified System.OsPath                       as OS
+import           TamaTsuzura.Server.Storage.FileMode (getPosixPermissionBits)
 import           TamaTsuzura.Common.Api            (defaultCreateDocumentRequest)
 import           TamaTsuzura.Common.Auth
     ( UserProfile(..)
@@ -61,6 +62,8 @@ import           TamaTsuzura.Server.Storage
     , inMemoryStorageConfig
     , inspectStoragePragmas
     , mkBusyTimeoutMs
+    , purgeTrashedDocumentsAt
+    , softDeleteDocumentAt
     , withStorage
     )
 import           TamaTsuzura.Server.Storage.Auth
@@ -68,6 +71,7 @@ import           TamaTsuzura.Server.Storage.Auth
     , StoredSession(..)
     , StoredUser(..)
     , changeUserPasswordAndRotateSession
+    , checkLoginRateLimit
     , checkLoginRateLimitAt
     , clearLoginRateLimit
     , createSession
@@ -87,8 +91,10 @@ import           TamaTsuzura.Server.Storage.Auth
     , maxSessionTtlSeconds
     , minSessionTtlSeconds
     , mkSessionTtlSeconds
+    , purgeExpiredRateLimitsAt
     , purgeExpiredSessions
     , purgeExpiredSessionsAt
+    , recordLoginFailure
     , recordLoginFailureAt
     , sessionTtlSecondsValue
     , touchSessionAt
@@ -566,6 +572,8 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                     `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminBackup backupStr }
                 eBak <- runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminBackup backupStr)
                 _ <- mustRight eBak
+                mMode <- getPosixPermissionBits backupStr
+                mMode `shouldBe` Just 0o600
                 pragmasBak <- mustRight =<< withStorage (defaultStorageConfig backupOsPath) inspectStoragePragmas
                 pragmasBak.userVersion `shouldBe` currentSchemaVersion
                 SQLite.withConnection backupStr $ \ conn -> do
@@ -573,6 +581,98 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                     chk `shouldBe` [Only "ok"]
                 eBakDup <- runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminBackup backupStr)
                 eBakDup `shouldSatisfy` isLeft
+
+            -- 6. M17 Phase 1 admin commands: list-users, unlock-user, purge-rate-limits, purge-trash, reset/delete rate-limit cleanup
+            parseAdminArgs ["list-users"]
+                `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminListUsers }
+            parseAdminArgs ["unlock-user", "--username", "alice"]
+                `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminUnlockUser "alice" }
+            parseAdminArgs ["purge-rate-limits"]
+                `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminPurgeRateLimits }
+            parseAdminArgs ["purge-trash"]
+                `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminPurgeTrash 30 }
+            parseAdminArgs ["purge-trash", "--older-than-days", "7"]
+                `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminPurgeTrash 7 }
+            parseAdminArgs ["purge-trash", "--older-than-days", "9999"] `shouldSatisfy` isLeft
+
+            _ <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "m17-secret-pass-1\n")
+                (AdminCreateUser "m17_admin_u" (Just "M17 Admin") PasswordFromStdin)
+            listed <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") AdminListUsers
+            listed `shouldSatisfy` Txt.isInfixOf "@m17_admin_u"
+
+            -- Lock user via 5 failures (simple + composite keys) and verify underscore-safe isolation vs unrelated user
+            let lockKey :: Text
+                lockKey = "login:m17_admin_u"
+                compositeKey :: Text
+                compositeKey = "login:m17_admin_u:198.51.100.10"
+                pwChangeKey :: Text
+                pwChangeKey = "pwchange:m17_admin_u:198.51.100.10"
+                otherLikeKey :: Text
+                otherLikeKey = "login:m17xadmin_u:198.51.100.10"
+            mapM_ (\ _ -> mustRight =<< withStorage cfg (`recordLoginFailure` lockKey)) ([1 .. 5] :: [Int])
+            mapM_ (\ _ -> mustRight =<< withStorage cfg (`recordLoginFailure` compositeKey)) ([1 .. 5] :: [Int])
+            mapM_ (\ _ -> mustRight =<< withStorage cfg (`recordLoginFailure` pwChangeKey)) ([1 .. 5] :: [Int])
+            mapM_ (\ _ -> mustRight =<< withStorage cfg (`recordLoginFailure` otherLikeKey)) ([1 .. 5] :: [Int])
+            lockedBefore <- mustRight =<< withStorage cfg (`checkLoginRateLimit` compositeKey)
+            lockedBefore `shouldSatisfy` isJust
+            unlockMsg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminUnlockUser "m17_admin_u")
+            unlockMsg `shouldSatisfy` Txt.isInfixOf "cleared 3"
+            lockedAfter <- mustRight =<< withStorage cfg (`checkLoginRateLimit` compositeKey)
+            lockedAfter `shouldBe` Nothing
+            otherStillLocked <- mustRight =<< withStorage cfg (`checkLoginRateLimit` otherLikeKey)
+            otherStillLocked `shouldSatisfy` isJust
+
+            -- reset-password also clears active rate limits
+            mapM_ (\ _ -> mustRight =<< withStorage cfg (`recordLoginFailure` lockKey)) ([1 .. 5] :: [Int])
+            _ <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "m17-secret-pass-2\n")
+                (AdminResetPassword "m17_admin_u" PasswordFromStdin)
+            lockedAfterReset <- mustRight =<< withStorage cfg (`checkLoginRateLimit` lockKey)
+            lockedAfterReset `shouldBe` Nothing
+
+            -- purge-rate-limits removes only stale (>24h) expired records and preserves recent 1-4 failure counters
+            let tStale :: UTCTime
+                tStale = utcAt 2026 3 9 12 0 0 0
+                tRecent :: UTCTime
+                tRecent = utcAt 2026 3 10 11 0 0 0
+                tBase :: UTCTime
+                tBase = utcAt 2026 3 10 12 30 0 0
+            _ <- mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h "login:stale_u" tStale)
+            _ <- mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h "login:recent_u" tRecent)
+            purgedRlCount <- mustRight =<< withStorage cfg (`purgeExpiredRateLimitsAt` tBase)
+            purgedRlCount `shouldBe` 1
+            -- recent_u still has its failure count (4 more failures trigger lockout on 5th)
+            mapM_ (\ _ -> mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h "login:recent_u" tBase)) ([1 .. 4] :: [Int])
+            recentLocked <- mustRight =<< withStorage cfg (\ h -> checkLoginRateLimitAt h "login:recent_u" tBase)
+            recentLocked `shouldSatisfy` isJust
+
+            -- purge-trash removes old trashed docs while keeping recent trashed and active docs
+            mU17 <- mustRight =<< withStorage cfg (\ h -> getUserByUsername h =<< either (fail . show) pure (mkUsername "m17_admin_u"))
+            u17 <- case mU17 of
+                Just u  -> pure u
+                Nothing -> fail "Expected m17_admin_u"
+            activeDoc <- mustRight =<< withStorage cfg (\ h -> createDocument h u17.profile.id defaultCreateDocumentRequest)
+            oldDoc <- mustRight =<< withStorage cfg (\ h -> createDocument h u17.profile.id defaultCreateDocumentRequest)
+            newDoc <- mustRight =<< withStorage cfg (\ h -> createDocument h u17.profile.id defaultCreateDocumentRequest)
+            let tOld :: UTCTime
+                tOld = utcAt 2026 1 1 0 0 0 0
+                tRecentTrash :: UTCTime
+                tRecentTrash = utcAt 2026 2 20 0 0 0 0
+                tNow :: UTCTime
+                tNow = utcAt 2026 2 25 0 0 0 0
+            _ <- mustRight =<< withStorage cfg (\ h -> softDeleteDocumentAt h u17.profile.id oldDoc.id tOld)
+            _ <- mustRight =<< withStorage cfg (\ h -> softDeleteDocumentAt h u17.profile.id newDoc.id tRecentTrash)
+            purgedOld <- mustRight =<< withStorage cfg (\ h -> purgeTrashedDocumentsAt h 30 tNow)
+            purgedOld `shouldBe` 1
+            purgedAllMsg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminPurgeTrash 0)
+            purgedAllMsg `shouldBe` "Purged 1 trashed document(s) (older-than-days=0)"
+            -- Active document must NOT be touched by purge-trash
+            _ <- mustRight =<< withStorage cfg (\ h -> getDocument h u17.profile.id activeDoc.id)
+
+            -- delete-user cleans remaining rate-limit records
+            mapM_ (\ _ -> mustRight =<< withStorage cfg (`recordLoginFailure` lockKey)) ([1 .. 5] :: [Int])
+            _ <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminDeleteUser "m17_admin_u")
+            lockedAfterDel <- mustRight =<< withStorage cfg (`checkLoginRateLimit` lockKey)
+            lockedAfterDel `shouldBe` Nothing
 
     it "supports DELETE journal mode, v5-to-v6 migration, and SQLite login rate-limit backoff" $
         withTempDbPath "auth-m13-p3.sqlite3" $ \ dbPath -> do

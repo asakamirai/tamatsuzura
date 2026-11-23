@@ -10,6 +10,7 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 STAGE_DIR="dist/deploy"
 ARCHIVE_PATH="dist/tamatsuzura-deploy.tar.gz"
 SERVER_BIN="dist/server/tamatsuzura-cgi"
+ADMIN_BIN="dist/server/tamatsuzura-admin"
 WEB_DIR="dist/web"
 ASSETS_DIR="deploy_assets"
 
@@ -17,6 +18,11 @@ cd "${ROOT_DIR}"
 
 if [ ! -f "${SERVER_BIN}" ]; then
   echo "Error: ${SERVER_BIN} not found. Run scripts/build-server.sh first." >&2
+  exit 1
+fi
+
+if [ ! -f "${ADMIN_BIN}" ]; then
+  echo "Error: ${ADMIN_BIN} not found. Run scripts/build-server.sh first." >&2
   exit 1
 fi
 
@@ -50,6 +56,8 @@ find "${STAGE_DIR}/dist/web" -type d -exec chmod 755 {} +
 find "${STAGE_DIR}/dist/web" -type f -exec chmod 644 {} +
 cp "${SERVER_BIN}" "${STAGE_DIR}/dist/server/tamatsuzura-cgi"
 chmod 755 "${STAGE_DIR}/dist/server/tamatsuzura-cgi"
+cp "${ADMIN_BIN}" "${STAGE_DIR}/dist/server/tamatsuzura-admin"
+chmod 755 "${STAGE_DIR}/dist/server/tamatsuzura-admin"
 
 if [ -f "${ASSETS_DIR}/deploy.conf" ]; then
   cp "${ASSETS_DIR}/deploy.conf" "${STAGE_DIR}/deploy.conf"

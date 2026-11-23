@@ -247,6 +247,9 @@ if [ "${PERMISSION_PRESET}" != "own" ] \
   || [[ "${DATA_DIR_MODE}" == *[2367] ]] \
   || [[ "${DATA_FILE_MODE}" == *[2367] ]]; then
   warn "Data directory mode is ${DATA_DIR_MODE} and DB file mode is ${DATA_FILE_MODE}; ensure shared-host risk is acceptable."
+  if [ "${PERMISSION_PRESET}" = "other" ]; then
+    warn "PERMISSION_PRESET=other: when SQLite creates -wal/-shm sidecars under the web server user, ensure the web server umask allows group/other read-write or switch to SQLITE_JOURNAL_MODE=delete if cross-user admin CLI access hits permission errors."
+  fi
 fi
 
 internal_dir="$(resolve_abspath "${INTERNAL_DIR}")"
@@ -285,17 +288,20 @@ case "${public_dir}/" in
 esac
 
 cgi_src="${bundle_dir}/dist/server/tamatsuzura-cgi"
+admin_src="${bundle_dir}/dist/server/tamatsuzura-admin"
 web_src="${bundle_dir}/dist/web"
 api_cgi_tpl="${bundle_dir}/templates/api.cgi.in"
 htaccess_tpl="${bundle_dir}/templates/htaccess.in"
 
 [ -f "${cgi_src}" ] || die "Missing CGI binary in bundle: ${cgi_src}"
+[ -f "${admin_src}" ] || die "Missing admin CLI binary in bundle: ${admin_src}"
 [ -f "${web_src}/index.html" ] || die "Missing client assets in bundle: ${web_src}/index.html"
 [ -f "${api_cgi_tpl}" ] || die "Missing template: ${api_cgi_tpl}"
 [ -f "${htaccess_tpl}" ] || die "Missing template: ${htaccess_tpl}"
 
 bin_dir="${internal_dir}/bin"
 cgi_bin_path="${bin_dir}/tamatsuzura-cgi"
+admin_bin_path="${bin_dir}/tamatsuzura-admin"
 data_dir="${internal_dir}/data"
 db_path="${data_dir}/tamatsuzura.sqlite3"
 
@@ -304,7 +310,10 @@ echo "    Internal directory: ${internal_dir}"
 echo "    Public directory:   ${public_dir}"
 echo "    Public URL:         ${PUBLIC_ORIGIN}${PUBLIC_URL_PATH}/"
 echo "    Registration:       ${ALLOW_REGISTRATION}"
-echo "    Cookie:             ${COOKIE_NAME} (Secure=${cookie_secure}, TTL=${SESSION_TTL_SECONDS}s)"
+echo "    Cookie:             ${COOKIE_NAME} (Path=${COOKIE_PATH}, Secure=${cookie_secure}, TTL=${SESSION_TTL_SECONDS}s)"
+echo "    SQLite:             ${db_path} (journal_mode=${SQLITE_JOURNAL_MODE}, busy_timeout=${DB_BUSY_TIMEOUT_MS}ms)"
+echo "    Proxy headers:      TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS}"
+echo "    Admin CLI:          ${admin_bin_path}"
 echo "    Permissions:        ${PERMISSION_PRESET} (internal ${INTERNAL_DIR_MODE}/${INTERNAL_EXEC_MODE}, data ${DATA_DIR_MODE}/${DATA_FILE_MODE}, public ${PUBLIC_DIR_MODE}/${PUBLIC_FILE_MODE}/${PUBLIC_EXEC_MODE})"
 
 replace_all_literal() {
@@ -349,10 +358,13 @@ run mkdir -p "${internal_dir}" "${bin_dir}" "${data_dir}"
 run chmod "${INTERNAL_DIR_MODE}" "${internal_dir}" "${bin_dir}"
 run chmod "${DATA_DIR_MODE}" "${data_dir}"
 
-info "Installing CGI binary atomically"
+info "Installing CGI and admin CLI binaries atomically"
 run cp "${cgi_src}" "${cgi_bin_path}.new"
 run chmod "${INTERNAL_EXEC_MODE}" "${cgi_bin_path}.new"
 run mv "${cgi_bin_path}.new" "${cgi_bin_path}"
+run cp "${admin_src}" "${admin_bin_path}.new"
+run chmod "${INTERNAL_EXEC_MODE}" "${admin_bin_path}.new"
+run mv "${admin_bin_path}.new" "${admin_bin_path}"
 
 if [ ! -f "${db_path}" ]; then
   info "Creating empty SQLite database file (schema initializes on first request)"
@@ -373,42 +385,56 @@ if [ -f "${db_path}" ] || [ "${DRY_RUN}" = "1" ]; then
   done
 fi
 
-info "Installing static client assets"
+info "Installing static client assets atomically"
 run mkdir -p "${public_dir}"
 manifest_file="${internal_dir}/.tamatsuzura-assets.manifest"
-if [ -f "${manifest_file}" ]; then
-  info "Cleaning up stale managed static assets from previous deployment"
-  while IFS= read -r prev_asset; do
-    [ -n "${prev_asset}" ] || continue
-    case "${prev_asset}" in
-      /* | *..* | .htaccess | api.cgi) continue ;;
-    esac
-    if [ ! -e "${web_src}/${prev_asset}" ] && [ -f "${public_dir}/${prev_asset}" ]; then
-      run rm -f -- "${public_dir}/${prev_asset}"
-    fi
-  done <"${manifest_file}"
-fi
-run cp -R "${web_src}/." "${public_dir}/"
-
-info "Applying permissions to installed public assets"
-run chmod "${PUBLIC_DIR_MODE}" "${public_dir}"
 if [ "${DRY_RUN}" = "1" ]; then
-  echo "    [dry-run] chmod ${PUBLIC_DIR_MODE} (dirs) / ${PUBLIC_FILE_MODE} (files) for copied client assets under ${public_dir}"
-  echo "    [dry-run] write asset manifest ${manifest_file}"
+  echo "    [dry-run] stage static assets into ${public_dir}/.tamatsuzura-stage.<pid>, chmod ${PUBLIC_DIR_MODE}/${PUBLIC_FILE_MODE}, and atomically move into ${public_dir}"
+  echo "    [dry-run] clean up stale managed static assets and write manifest ${manifest_file}"
 else
+  stage_assets_dir="${public_dir}/.tamatsuzura-stage.$$"
+  rm -rf "${stage_assets_dir}"
+  trap 'rm -rf "${stage_assets_dir}"' EXIT
+  mkdir -p "${stage_assets_dir}"
+  chmod 700 "${stage_assets_dir}"
+  cp -R "${web_src}/." "${stage_assets_dir}/"
+
+  # Ensure subdirectories exist in public_dir with target permissions
   while IFS= read -r rel_dir; do
-    chmod "${PUBLIC_DIR_MODE}" "${public_dir}/${rel_dir#./}" ||
-      warn "Could not chmod directory: ${public_dir}/${rel_dir#./}"
-  done < <(cd "${web_src}" && find . -mindepth 1 -type d)
+    clean_dir="${rel_dir#./}"
+    mkdir -p "${public_dir}/${clean_dir}"
+    chmod "${PUBLIC_DIR_MODE}" "${public_dir}/${clean_dir}" ||
+      warn "Could not chmod directory: ${public_dir}/${clean_dir}"
+  done < <(cd "${stage_assets_dir}" && find . -mindepth 1 -type d)
+
+  # Apply permissions inside staging dir and atomically move each file into public_dir
+  while IFS= read -r rel_file; do
+    clean_file="${rel_file#./}"
+    chmod "${PUBLIC_FILE_MODE}" "${stage_assets_dir}/${clean_file}" ||
+      warn "Could not chmod staged file: ${stage_assets_dir}/${clean_file}"
+    mv -f "${stage_assets_dir}/${clean_file}" "${public_dir}/${clean_file}"
+  done < <(cd "${stage_assets_dir}" && find . -type f)
+
+  rm -rf "${stage_assets_dir}"
+  trap - EXIT
+
+  if [ -f "${manifest_file}" ]; then
+    info "Cleaning up stale managed static assets from previous deployment"
+    while IFS= read -r prev_asset; do
+      [ -n "${prev_asset}" ] || continue
+      case "${prev_asset}" in
+        /* | *..* | .htaccess | api.cgi) continue ;;
+      esac
+      if [ ! -e "${web_src}/${prev_asset}" ] && [ -f "${public_dir}/${prev_asset}" ]; then
+        rm -f -- "${public_dir}/${prev_asset}"
+      fi
+    done <"${manifest_file}"
+  fi
 
   (cd "${web_src}" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) >"${manifest_file}.new"
   chmod "${DATA_FILE_MODE}" "${manifest_file}.new"
   mv "${manifest_file}.new" "${manifest_file}"
-
-  while IFS= read -r rel_file; do
-    chmod "${PUBLIC_FILE_MODE}" "${public_dir}/${rel_file#./}" ||
-      warn "Could not chmod file: ${public_dir}/${rel_file#./}"
-  done < <(cd "${web_src}" && find . -type f)
+  chmod "${PUBLIC_DIR_MODE}" "${public_dir}" || warn "Could not chmod directory: ${public_dir}"
 fi
 
 info "Generating api.cgi and .htaccess"

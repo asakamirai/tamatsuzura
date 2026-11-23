@@ -17,6 +17,7 @@ module TamaTsuzura.Server.Admin
 import           Control.Exception                (IOException, try)
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
+import           Data.Time.Format                 (defaultTimeLocale, formatTime)
 import qualified System.OsPath                    as OS
 import           TamaTsuzura.Common.Auth
     ( DisplayName
@@ -30,15 +31,25 @@ import           TamaTsuzura.Common.Auth
     )
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Auth.Crypto   (PasswordHashParams, hashPassword)
-import           TamaTsuzura.Server.Storage       (StorageConfig, StorageError(..), backupDatabase, withStorage)
+import           TamaTsuzura.Server.Storage
+    ( StorageConfig
+    , StorageError(..)
+    , backupDatabase
+    , purgeTrashedDocuments
+    , withStorage
+    )
 import           TamaTsuzura.Server.Storage.Auth
     ( StoredUser(..)
     , createUser
     , deleteUserById
     , getUserByUsername
+    , listUsers
+    , purgeExpiredRateLimits
     , purgeExpiredSessions
+    , unlockUserRateLimits
     , updateUserPassword
     )
+import           Text.Read                        (readMaybe)
 
 -- | 管理 CLI でのパスワード受け取り方式。
 data PasswordInputSource
@@ -57,13 +68,21 @@ data AdminCommand
     = AdminCreateUser !Text !(Maybe Text) !PasswordInputSource
       -- ^ 新規ユーザー作成 (username, displayName, passwordSource)
     | AdminResetPassword !Text !PasswordInputSource
-      -- ^ 既存ユーザーのパスワード強制リセットおよび全セッション失効 (username, passwordSource)
+      -- ^ 既存ユーザーのパスワード強制リセット・全セッション失効・レート制限解除 (username, passwordSource)
     | AdminDeleteUser !Text
-      -- ^ ユーザーアカウントおよび全所有データの削除 (username)
+      -- ^ ユーザーアカウント・全所有データ・レート制限の削除 (username)
+    | AdminListUsers
+      -- ^ 登録済みユーザー一覧の表示
+    | AdminUnlockUser !Text
+      -- ^ 指定ユーザーのレート制限ロックを強制解除 (username)
     | AdminPurgeSessions
       -- ^ 期限切れセッションの一括掃除
+    | AdminPurgeRateLimits
+      -- ^ 期限切れレート制限レコードの一括掃除
+    | AdminPurgeTrash !Int
+      -- ^ 指定日数以上ゴミ箱にある文書の完全削除 (0 で全ゴミ箱文書削除)
     | AdminBackup !String
-      -- ^ SQLite @VACUUM INTO@ によるオンラインバックアップ出力先ファイルパス
+      -- ^ SQLite @VACUUM INTO@ によるオンラインバックアップ出力先ファイルパス (0600 権限強制)
     deriving (Eq, Show)
 
 -- | パース済みの管理 CLI オプション。
@@ -80,11 +99,17 @@ adminUsageText = Txt.unlines
     [ "Usage: tamatsuzura-admin [--db-path <path>] <command> [options]"
     , ""
     , "Commands:"
-    , "  create-user    --username <name> [--display-name <name>] (--password <pw> | --password-stdin)"
-    , "  reset-password --username <name> (--password <pw> | --password-stdin)"
-    , "  delete-user    --username <name>"
+    , "  list-users"
+    , "  create-user       --username <name> [--display-name <name>] (--password-stdin | --password <pw>)"
+    , "  reset-password    --username <name> (--password-stdin | --password <pw>)"
+    , "  delete-user       --username <name>"
+    , "  unlock-user       --username <name>"
     , "  purge-sessions"
-    , "  backup         --output <path>"
+    , "  purge-rate-limits"
+    , "  purge-trash       [--older-than-days <0..3650>] (default: 30)"
+    , "  backup            --output <path> (writes file with 0600 permissions)"
+    , ""
+    , "Security note: Prefer --password-stdin over --password to avoid exposing secrets in shell history or process listings."
     ]
 
 -- | コマンドライン引数を純粋にパースする。
@@ -92,6 +117,10 @@ parseAdminArgs :: [String] -> Either Text AdminOptions
 parseAdminArgs rawArgs = do
     (mDbPath, rest) <- extractGlobalDbPath Nothing rawArgs
     case rest of
+        ["list-users"] ->
+            Right AdminOptions { dbPathOverride = mDbPath, command = AdminListUsers }
+        ("list-users" : extra : _) ->
+            Left ("Unexpected argument for list-users: " <> Txt.pack extra)
         ("create-user" : subArgs) -> do
             cmd <- parseCreateUser subArgs Nothing Nothing Nothing
             Right AdminOptions { dbPathOverride = mDbPath, command = cmd }
@@ -101,10 +130,20 @@ parseAdminArgs rawArgs = do
         ("delete-user" : subArgs) -> do
             cmd <- parseDeleteUser subArgs Nothing
             Right AdminOptions { dbPathOverride = mDbPath, command = cmd }
+        ("unlock-user" : subArgs) -> do
+            cmd <- parseUnlockUser subArgs Nothing
+            Right AdminOptions { dbPathOverride = mDbPath, command = cmd }
         ["purge-sessions"] ->
             Right AdminOptions { dbPathOverride = mDbPath, command = AdminPurgeSessions }
         ("purge-sessions" : extra : _) ->
             Left ("Unexpected argument for purge-sessions: " <> Txt.pack extra)
+        ["purge-rate-limits"] ->
+            Right AdminOptions { dbPathOverride = mDbPath, command = AdminPurgeRateLimits }
+        ("purge-rate-limits" : extra : _) ->
+            Left ("Unexpected argument for purge-rate-limits: " <> Txt.pack extra)
+        ("purge-trash" : subArgs) -> do
+            cmd <- parsePurgeTrash subArgs Nothing
+            Right AdminOptions { dbPathOverride = mDbPath, command = cmd }
         ("backup" : subArgs) -> do
             cmd <- parseBackup subArgs Nothing
             Right AdminOptions { dbPathOverride = mDbPath, command = cmd }
@@ -134,7 +173,7 @@ parseAdminArgs rawArgs = do
     parseCreateUser [] Nothing _ _ =
         Left "create-user requires --username <name>"
     parseCreateUser [] _ _ Nothing =
-        Left "create-user requires --password <pw> or --password-stdin"
+        Left "create-user requires --password-stdin or --password <pw>"
     parseCreateUser ("--username" : _ : _) (Just _) _ _ =
         Left "Duplicate option: --username"
     parseCreateUser ("--username" : u : xs) Nothing mDisp mPw =
@@ -164,7 +203,7 @@ parseAdminArgs rawArgs = do
     parseResetPassword [] Nothing _ =
         Left "reset-password requires --username <name>"
     parseResetPassword [] _ Nothing =
-        Left "reset-password requires --password <pw> or --password-stdin"
+        Left "reset-password requires --password-stdin or --password <pw>"
     parseResetPassword ("--username" : _ : _) (Just _) _ =
         Left "Duplicate option: --username"
     parseResetPassword ("--username" : u : xs) Nothing mPw =
@@ -189,6 +228,28 @@ parseAdminArgs rawArgs = do
         parseDeleteUser xs (Just (Txt.pack u))
     parseDeleteUser (flag : _) _ =
         Left ("Unknown or incomplete option for delete-user: " <> Txt.pack flag)
+
+    parseUnlockUser :: [String] -> Maybe Text -> Either Text AdminCommand
+    parseUnlockUser [] (Just uname) = Right (AdminUnlockUser uname)
+    parseUnlockUser [] Nothing      = Left "unlock-user requires --username <name>"
+    parseUnlockUser ("--username" : _ : _) (Just _) =
+        Left "Duplicate option: --username"
+    parseUnlockUser ("--username" : u : xs) Nothing =
+        parseUnlockUser xs (Just (Txt.pack u))
+    parseUnlockUser (flag : _) _ =
+        Left ("Unknown or incomplete option for unlock-user: " <> Txt.pack flag)
+
+    parsePurgeTrash :: [String] -> Maybe Int -> Either Text AdminCommand
+    parsePurgeTrash [] Nothing     = Right (AdminPurgeTrash 30)
+    parsePurgeTrash [] (Just days) = Right (AdminPurgeTrash days)
+    parsePurgeTrash ("--older-than-days" : _ : _) (Just _) =
+        Left "Duplicate option: --older-than-days"
+    parsePurgeTrash ("--older-than-days" : rawDays : xs) Nothing =
+        case readMaybe rawDays :: Maybe Int of
+            Just d | d >= 0 && d <= 3650 -> parsePurgeTrash xs (Just d)
+            _                            -> Left "--older-than-days must be an integer between 0 and 3650"
+    parsePurgeTrash (flag : _) _ =
+        Left ("Unknown or incomplete option for purge-trash: " <> Txt.pack flag)
 
     parseBackup :: [String] -> Maybe String -> Either Text AdminCommand
     parseBackup [] (Just outPath) = Right (AdminBackup outPath)
@@ -265,12 +326,45 @@ runAdminCommand storageCfg hashParams readStdinPw cmd = case cmd of
                     Right (Left err)   -> Left err
                     Right (Right ())   ->
                         Right ("Deleted user @" <> toText uname <> " and all owned data")
+    AdminListUsers -> do
+        eRes <- withStorage storageCfg listUsers
+        pure $ case eRes of
+            Left storageErr -> Left (formatStorageErr storageErr)
+            Right []        -> Right "No users found."
+            Right users     -> Right (Txt.intercalate "\n" (map formatUserLine users))
+    AdminUnlockUser rawUname ->
+        case mkUsername rawUname of
+            Left vErr -> pure (Left (toText vErr))
+            Right uname -> do
+                eRes <- withStorage storageCfg (`unlockUserRateLimits` uname)
+                pure $ case eRes of
+                    Left storageErr -> Left (formatStorageErr storageErr)
+                    Right count ->
+                        Right ("Unlocked @" <> toText uname <> " (cleared " <> Txt.pack (show count) <> " rate-limit record(s))")
     AdminPurgeSessions -> do
         eRes <- withStorage storageCfg purgeExpiredSessions
         pure $ case eRes of
             Left storageErr -> Left (formatStorageErr storageErr)
             Right count ->
                 Right ("Purged " <> Txt.pack (show count) <> " expired session(s)")
+    AdminPurgeRateLimits -> do
+        eRes <- withStorage storageCfg purgeExpiredRateLimits
+        pure $ case eRes of
+            Left storageErr -> Left (formatStorageErr storageErr)
+            Right count ->
+                Right ("Purged " <> Txt.pack (show count) <> " expired rate-limit record(s)")
+    AdminPurgeTrash olderThanDays -> do
+        eRes <- withStorage storageCfg (`purgeTrashedDocuments` olderThanDays)
+        pure $ case eRes of
+            Left storageErr -> Left (formatStorageErr storageErr)
+            Right count ->
+                Right
+                    ( "Purged "
+                        <> Txt.pack (show count)
+                        <> " trashed document(s) (older-than-days="
+                        <> Txt.pack (show olderThanDays)
+                        <> ")"
+                    )
     AdminBackup rawOutPath -> do
         -- CLI 引数は base が String で返すため、境界で OsPath へエンコードする
         eOutPath <- try (OS.encodeFS rawOutPath) :: IO (Either IOException OS.OsPath)
@@ -313,6 +407,17 @@ runAdminCommand storageCfg hashParams readStdinPw cmd = case cmd of
     mapVal :: ToText e => Either e a -> Either Text a
     mapVal (Left err)  = Left (toText err)
     mapVal (Right val) = Right val
+
+    formatUserLine :: UserProfile -> Text
+    formatUserLine prof =
+        "@"
+            <> toText prof.username
+            <> "\tid="
+            <> toText prof.id
+            <> "\tdisplay_name="
+            <> maybe "-" toText prof.displayName
+            <> "\tcreated_at="
+            <> Txt.pack (formatTime defaultTimeLocale "%Y-%m-%dT%H:%M:%SZ" prof.createdAt)
 
     formatStorageErr :: StorageError -> Text
     formatStorageErr (UsernameAlreadyExists u)  = "Username already exists: @" <> toText u

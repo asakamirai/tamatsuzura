@@ -51,6 +51,15 @@ run_in_docker() {
     if [ -n "${TAMATSUZURA_TRUST_PROXY_HEADERS+x}" ]; then
       docker_env_args+=(-e "TAMATSUZURA_TRUST_PROXY_HEADERS=${TAMATSUZURA_TRUST_PROXY_HEADERS}")
     fi
+    if [ -n "${TAMATSUZURA_SQLITE_JOURNAL_MODE+x}" ]; then
+      docker_env_args+=(-e "TAMATSUZURA_SQLITE_JOURNAL_MODE=${TAMATSUZURA_SQLITE_JOURNAL_MODE}")
+    fi
+    if [ -n "${TAMATSUZURA_COOKIE_PATH+x}" ]; then
+      docker_env_args+=(-e "TAMATSUZURA_COOKIE_PATH=${TAMATSUZURA_COOKIE_PATH}")
+    fi
+    if [ -n "${TAMATSUZURA_BIND_HOST+x}" ]; then
+      docker_env_args+=(-e "TAMATSUZURA_BIND_HOST=${TAMATSUZURA_BIND_HOST}")
+    fi
     PORT="${PORT}" docker compose -f docker/docker-compose.yml run --rm --service-ports "${docker_env_args[@]}" dev "$@"
   else
     echo "Error: Docker or docker/docker-compose.yml is not available." >&2

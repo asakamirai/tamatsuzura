@@ -10,6 +10,7 @@ Web 公開ディレクトリ (`PUBLIC_DIR`) と Web ルート外の内部ディ�
 ```text
 <INTERNAL_DIR>/                    (Web ルート外)
 ├── bin/tamatsuzura-cgi            CGI 実行バイナリ
+├── bin/tamatsuzura-admin          管理 CLI バイナリ
 └── data/tamatsuzura.sqlite3       SQLite データベース (WAL ファイル含む)
 
 <PUBLIC_DIR>/                      (公開 URL: <PUBLIC_ORIGIN><PUBLIC_URL_PATH>/)
@@ -48,8 +49,10 @@ vi deploy_assets/deploy.conf
 | `USE_HTTPS` | HTTPS 公開時は `true`（`TAMATSUZURA_COOKIE_SECURE=always`） |
 | `ALLOW_REGISTRATION` | ブラウザからの新規ユーザー登録許可（`true` / `false`） |
 | `COOKIE_NAME` | セッション Cookie 名（既定 `tamatsuzura_session`、同一オリジン複数アプリ運用時に変更） |
+| `COOKIE_PATH` | セッション Cookie の `Path` 属性（既定 `"/"`。`__Host-` 接頭辞使用時は `"/"` 固定） |
 | `SESSION_TTL_SECONDS` | セッション有効期間秒数（`60..31536000`、既定 `604800`） |
 | `DB_BUSY_TIMEOUT_MS` | SQLite `busy_timeout` ミリ秒（`0..300000`、既定 `5000`） |
+| `SQLITE_JOURNAL_MODE` | SQLite ジャーナルモード（`wal` または `delete`、既定 `wal`。WAL 非対応 NFS 等では `delete`） |
 | `TRUST_PROXY_HEADERS` | リバースプロキシの `X-Forwarded-*` ヘッダ信頼（`true` / `false`） |
 | `PERMISSION_PRESET` | `own`（suexec 等で自アカウント実行、既定）または `other`（Web サーバ別ユーザ実行） |
 
@@ -88,7 +91,40 @@ curl -i https://example.com/editor/
 開発環境で再度 `scripts/build-server.sh && scripts/build-client.sh && scripts/package-deploy.sh` を実行し、バンドルを転送・展開して `./setup.sh` を再実行します。
 
 - 既存の SQLite データベース (`<INTERNAL_DIR>/data/tamatsuzura.sqlite3`) は保持されます。
-- CGI バイナリ・`api.cgi`・`.htaccess` は一時ファイルへ書き出してから `mv` で原子的に差し替えます。
+- CGI バイナリ・管理 CLI・静的アセット・`api.cgi`・`.htaccess` は一時ファイル／一時ステージディレクトリへ配置してから `mv` で原子的に差し替えます。
+
+## 管理 CLI (`tamatsuzura-admin`) の利用
+
+`<INTERNAL_DIR>/bin/tamatsuzura-admin` を用いてユーザー管理・ロック解除・ゴミ箱掃除・オンラインバックアップを実行できます。パスワード指定時はシェル履歴やプロセス一覧への露出を避けるため **`--password-stdin` の利用を強く推奨** します。
+
+```bash
+# ユーザー一覧
+<INTERNAL_DIR>/bin/tamatsuzura-admin --db-path <INTERNAL_DIR>/data/tamatsuzura.sqlite3 list-users
+
+# 新規ユーザー作成 (--password-stdin 推奨)
+printf '%s\n' 'StrongPassword123!' | <INTERNAL_DIR>/bin/tamatsuzura-admin --db-path <INTERNAL_DIR>/data/tamatsuzura.sqlite3 create-user --username alice --display-name "Alice" --password-stdin
+
+# パスワード強制リセット (全セッション失効＋レート制限ロック自動解除)
+printf '%s\n' 'NewStrongPassword123!' | <INTERNAL_DIR>/bin/tamatsuzura-admin --db-path <INTERNAL_DIR>/data/tamatsuzura.sqlite3 reset-password --username alice --password-stdin
+
+# ロック解除 / 期限切れ掃除 / バックアップ (出力ファイルは自動で 0600 に保護)
+<INTERNAL_DIR>/bin/tamatsuzura-admin --db-path <INTERNAL_DIR>/data/tamatsuzura.sqlite3 unlock-user --username alice
+<INTERNAL_DIR>/bin/tamatsuzura-admin --db-path <INTERNAL_DIR>/data/tamatsuzura.sqlite3 purge-sessions
+<INTERNAL_DIR>/bin/tamatsuzura-admin --db-path <INTERNAL_DIR>/data/tamatsuzura.sqlite3 purge-rate-limits
+<INTERNAL_DIR>/bin/tamatsuzura-admin --db-path <INTERNAL_DIR>/data/tamatsuzura.sqlite3 purge-trash --older-than-days 30
+<INTERNAL_DIR>/bin/tamatsuzura-admin --db-path <INTERNAL_DIR>/data/tamatsuzura.sqlite3 backup --output ~/tamatsuzura-backup.sqlite3
+```
+
+### `PERMISSION_PRESET="other"` 時の DB / WAL 権限運用ガイド
+
+Web サーバ（`www-data` 等）と SSH ユーザーが異なる共有環境で `PERMISSION_PRESET="other"` を使用する場合、SQLite の WAL モード（`-wal` / `-shm`）は最初に DB を開いたプロセスの umask でサイドカーファイルを作成するため、別ユーザーからの `tamatsuzura-admin` 実行時に `readonly database` や権限エラーになることがあります。
+
+- 可能な場合は `SQLITE_JOURNAL_MODE="delete"` を指定すると、`-wal` / `-shm` サイドカーが残留せず別ユーザー間でも安全に運用できます。
+- **重要**: `SQLITE_JOURNAL_MODE="delete"` で運用している環境では、`tamatsuzura-admin` 実行時にも必ず `TAMATSUZURA_SQLITE_JOURNAL_MODE=delete` を付与してください（未指定時は既定の WAL へ切り替わり、SSH ユーザー所有の `-wal` / `-shm` が生成されて Web サーバが権限エラーになる恐れがあります）。
+  ```bash
+  TAMATSUZURA_SQLITE_JOURNAL_MODE=delete <INTERNAL_DIR>/bin/tamatsuzura-admin --db-path <INTERNAL_DIR>/data/tamatsuzura.sqlite3 list-users
+  ```
+- WAL モードを維持する場合は、Web サーバと SSH ユーザーが共有グループに属しているか確認し、`tamatsuzura-admin` を実行するユーザーに DB 本体・`-wal`・`-shm` および `data/` ディレクトリの読み書き権限があることを確認してください。
 
 ## トラブルシュート
 
