@@ -144,6 +144,7 @@ import           TamaTsuzura.Client.App
     , formatTagsInput
     , hasActiveFilters
     , initialClientState
+    , initialMergeMetadataChoices
     , isCurrentDocumentDirty
     , isDraftDirty
     , shouldGuardUnload
@@ -225,7 +226,8 @@ import           TamaTsuzura.Client.I18n
     , jaMessages
     )
 import           TamaTsuzura.Client.OfflineSync
-    ( CachedAuthProfile(..)
+    ( BaseMetadataSnapshot(..)
+    , CachedAuthProfile(..)
     , CachedDocument(..)
     , CachedDocumentSummary(..)
     , ConflictKind(..)
@@ -236,6 +238,7 @@ import           TamaTsuzura.Client.OfflineSync
     , PendingSyncSave(..)
     , SyncConflict(..)
     , SyncStatus(..)
+    , TabSyncEvent(..)
     , ThemeMode(..)
     , buildConflictRecoveryRequest
     , buildSyncCreateRequest
@@ -341,6 +344,7 @@ import           TamaTsuzura.Common.Document
     , mkRevisionNumber
     , mkTag
     , mkTagSet
+    , mkTagSetFromTexts
     , nextRevisionNumber
     , toDocumentSummary
     )
@@ -544,6 +548,7 @@ spec = do
                 , folder       = Nothing
                 , tags         = emptyTagSet
                 , baseRevision = Nothing
+                , baseUpdatedAt = Nothing
                 }
             updateReq.method `shouldBe` MethodPut
             updateReq.url `shouldBe` "/app/api/documents/doc-123"
@@ -589,6 +594,7 @@ spec = do
                     , folder       = Nothing
                     , tags         = emptyTagSet
                     , baseRevision = Nothing
+                    , baseUpdatedAt = Nothing
                     }
             updRes <- updateDocument client csrf docId updReq
             case updRes of
@@ -704,6 +710,7 @@ spec = do
                     , folder       = Nothing
                     , tags         = emptyTagSet
                     , baseRevision = Nothing
+                    , baseUpdatedAt = Nothing
                     }
             eUpdated <- updateDocument (mkClient (HttpResponse 200 (encodeStrict sampleDoc))) csrf sampleDoc.id updReq
             eUpdated `shouldBe` Right sampleDoc
@@ -2110,7 +2117,7 @@ spec = do
                     , storedDrafts       = Map.singleton doc.id sd
                     , draftSyncState     = DraftSyncSaved sampleLaterUtcTime
                     , restoredDraftDocId = Just doc.id
-                    , orphanedDraft      = Just orphanSd
+                    , orphanedDrafts     = Map.singleton orphanSd.docId orphanSd
                     }
 
                 restoredHtml :: Text
@@ -2266,7 +2273,7 @@ spec = do
                 staleDoc = withDocUpdatedAt sampleLaterUtcTime doc
 
                 staleSd :: StoredDraft
-                staleSd = dirtySd { baseUpdatedAt = sampleUtcTime }
+                staleSd = StoredDraft dirtySd.docId dirtySd.ownerId dirtySd.titleInput dirtySd.body dirtySd.format dirtySd.folderInput dirtySd.tagsInput sampleUtcTime dirtySd.savedAt
 
                 trashedDoc :: Document
                 trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) doc
@@ -2522,7 +2529,7 @@ spec = do
                 newerServerDoc = withDocUpdatedAt sampleLaterUtcTime doc
 
                 staleStored :: StoredDraft
-                staleStored = storedForDoc { baseUpdatedAt = sampleUtcTime }
+                staleStored = StoredDraft storedForDoc.docId storedForDoc.ownerId storedForDoc.titleInput storedForDoc.body storedForDoc.format storedForDoc.folderInput storedForDoc.tagsInput sampleUtcTime storedForDoc.savedAt
 
                 waitingLoad :: ClientState
                 waitingLoad = authBase
@@ -2537,13 +2544,13 @@ spec = do
             sAppliedStale.draft.body `shouldBe` DocumentBody "リロード前ドラフト"
             sAppliedStale.staleDraftPrompt `shouldBe` Nothing
 
-            -- Auto-open 404 surfaces orphanedDraft; RecoverOrphanedDraft guards dirty doc, recovers, and DiscardOrphanedDraft purges
+            -- Auto-open 404 surfaces orphanedDrafts; RecoverOrphanedDraft guards dirty doc, recovers, and DiscardOrphanedDraft purges
             writeIORef deletedIdsRef []
             (sOrphanOpen, orphanActs) <- runUpdateStep env (DraftsLoaded authBase.authSessionSeq (Right [orphanSd])) authBase
             (sOrphaned, _) <- case orphanActs of
                 (act : _) -> runUpdateStep env act sOrphanOpen
                 []        -> expectationFailure "Expected DocumentLoaded 404 action" >> pure (sOrphanOpen, [])
-            sOrphaned.orphanedDraft `shouldBe` Just orphanSd
+            sOrphaned.orphanedDrafts `shouldBe` Map.singleton orphanId orphanSd
             sOrphaned.mobilePane `shouldBe` PaneList
 
             -- Dirty current doc triggers NavRecoverOrphanedDraft guard first
@@ -2553,22 +2560,22 @@ spec = do
                     , draft            = withDraftBody (DocumentBody "他文書編集") (draftFromDocument doc)
                     , draftBodyDirty   = True
                     }
-            (sOrphanGuard, _) <- runUpdateStep env RecoverOrphanedDraft dirtyWithOrphan
-            sOrphanGuard.pendingNavigation `shouldBe` Just NavRecoverOrphanedDraft
+            (sOrphanGuard, _) <- runUpdateStep env (RecoverOrphanedDraft orphanId) dirtyWithOrphan
+            sOrphanGuard.pendingNavigation `shouldBe` Just (NavRecoverOrphanedDraft orphanId)
 
             -- DiscardOrphanedDraft removes orphan banner and IndexedDB key
             writeIORef deletedIdsRef []
-            (sOrphanDiscarded, _) <- runUpdateStep env DiscardOrphanedDraft sOrphaned
-            sOrphanDiscarded.orphanedDraft `shouldBe` Nothing
+            (sOrphanDiscarded, _) <- runUpdateStep env (DiscardOrphanedDraft orphanId) sOrphaned
+            sOrphanDiscarded.orphanedDrafts `shouldBe` Map.empty
             sOrphanDiscarded.statusNotice `shouldBe` Just jaMessages.noticeDraftDiscarded
             readIORef deletedIdsRef >>= (`shouldBe` [orphanId])
 
             writeIORef deletedIdsRef []
-            (sRecovering, recActs) <- runUpdateStep env RecoverOrphanedDraft sOrphaned
+            (sRecovering, recActs) <- runUpdateStep env (RecoverOrphanedDraft orphanId) sOrphaned
             (sRecovered, _) <- case recActs of
                 (act : _) -> runUpdateStep env act sRecovering
                 []        -> expectationFailure "Expected OrphanDraftRecovered action" >> pure (sRecovering, [])
-            sRecovered.orphanedDraft `shouldBe` Nothing
+            sRecovered.orphanedDrafts `shouldBe` Map.empty
             sRecovered.selectedDocument `shouldBe` Just recoveredDoc
             readIORef deletedIdsRef >>= (`shouldBe` [orphanId])
 
@@ -3844,6 +3851,8 @@ spec = do
                     , folder        = Nothing
                     , tags          = emptyTagSet
                     , baseRevision  = rev1
+                    , baseUpdatedAt = Nothing
+                    , baseMetadata  = Nothing
                     , isLocalCreate = False
                     , queuedAt      = sampleUtcTime
                     }
@@ -3858,6 +3867,8 @@ spec = do
                     , folder        = pending1.folder
                     , tags          = pending1.tags
                     , baseRevision  = rev2
+                    , baseUpdatedAt = Nothing
+                    , baseMetadata  = Nothing
                     , isLocalCreate = False
                     , queuedAt      = sampleLaterUtcTime
                     }
@@ -4082,8 +4093,8 @@ spec = do
 
                 pendingAll :: [PendingSyncSave]
                 pendingAll =
-                    [ PendingSyncSave docA.id aliceId docA.title docA.body docA.format Nothing emptyTagSet initialRevisionNumber False sampleUtcTime
-                    , PendingSyncSave docB.id bobId docB.title docB.body docB.format Nothing emptyTagSet initialRevisionNumber False sampleUtcTime
+                    [ PendingSyncSave docA.id aliceId docA.title docA.body docA.format Nothing emptyTagSet initialRevisionNumber Nothing Nothing False sampleUtcTime
+                    , PendingSyncSave docB.id bobId docB.title docB.body docB.format Nothing emptyTagSet initialRevisionNumber Nothing Nothing False sampleUtcTime
                     ]
 
                 loaded :: ClientState
@@ -4122,6 +4133,8 @@ spec = do
                     , folder        = Nothing
                     , tags          = emptyTagSet
                     , baseRevision  = initialRevisionNumber
+                    , baseUpdatedAt = Nothing
+                    , baseMetadata  = Nothing
                     , isLocalCreate = True
                     , queuedAt      = sampleUtcTime
                     }
@@ -4136,6 +4149,8 @@ spec = do
                     , folder        = pCreate.folder
                     , tags          = pCreate.tags
                     , baseRevision  = pCreate.baseRevision
+                    , baseUpdatedAt = Nothing
+                    , baseMetadata  = Nothing
                     , isLocalCreate = False
                     , queuedAt      = sampleLaterUtcTime
                     }
@@ -4391,6 +4406,8 @@ spec = do
                     , folder        = Nothing
                     , tags          = emptyTagSet
                     , baseRevision  = initialRevisionNumber
+                    , baseUpdatedAt = Nothing
+                    , baseMetadata  = Nothing
                     , isLocalCreate = True
                     , queuedAt      = sampleUtcTime
                     }
@@ -4513,9 +4530,9 @@ spec = do
             let rev1 = initialRevisionNumber
                 rev2 = nextRevisionNumber rev1
                 dbPending :: PendingSyncSave
-                dbPending = PendingSyncSave localId uid doc1.title (DocumentBody "old") FormatMarkdown Nothing emptyTagSet rev1 True sampleUtcTime
+                dbPending = PendingSyncSave localId uid doc1.title (DocumentBody "old") FormatMarkdown Nothing emptyTagSet rev1 Nothing Nothing True sampleUtcTime
                 memPending :: PendingSyncSave
-                memPending = PendingSyncSave localId uid doc1.title (DocumentBody "new") FormatMarkdown Nothing emptyTagSet rev2 False sampleLaterUtcTime
+                memPending = PendingSyncSave localId uid doc1.title (DocumentBody "new") FormatMarkdown Nothing emptyTagSet rev2 Nothing Nothing False sampleLaterUtcTime
                 mergedPending :: Map.Map DocumentId PendingSyncSave
                 mergedPending = mergeLoadedPendingSaves (Map.singleton localId memPending) (Map.singleton localId dbPending)
             fmap (.body) (Map.lookup localId mergedPending) `shouldBe` Just (DocumentBody "new")
@@ -4524,9 +4541,9 @@ spec = do
 
             -- 5. Head-of-line blocking: 500 on doc1 skips to doc2; 413 on doc1 stashes to syncConflicts and continues to doc2
             let p1 :: PendingSyncSave
-                p1 = PendingSyncSave doc1.id uid doc1.title (DocumentBody "edit1") FormatMarkdown Nothing emptyTagSet rev1 False sampleUtcTime
+                p1 = PendingSyncSave doc1.id uid doc1.title (DocumentBody "edit1") FormatMarkdown Nothing emptyTagSet rev1 Nothing Nothing False sampleUtcTime
                 p2 :: PendingSyncSave
-                p2 = PendingSyncSave doc2.id uid doc2.title (DocumentBody "edit2") FormatMarkdown Nothing emptyTagSet rev1 False sampleLaterUtcTime
+                p2 = PendingSyncSave doc2.id uid doc2.title (DocumentBody "edit2") FormatMarkdown Nothing emptyTagSet rev1 Nothing Nothing False sampleLaterUtcTime
                 doc2Rev2 :: Document
                 doc2Rev2 = withDocRevision rev2 (withDocBody (DocumentBody "edit2") doc2)
             failModeRef <- newIORef (500 :: Int)
@@ -4611,7 +4628,7 @@ spec = do
 
             -- 8. SyncItemCompleted preserves newer pendingSaves (mSupersededPending) for both same-ID and local-to-server ID reconciliation
             let p1Newer :: PendingSyncSave
-                p1Newer = PendingSyncSave doc1.id uid doc1.title (DocumentBody "同期中に追加保存された本文") FormatMarkdown Nothing emptyTagSet rev1 False sampleLaterUtcTime
+                p1Newer = PendingSyncSave doc1.id uid doc1.title (DocumentBody "同期中に追加保存された本文") FormatMarkdown Nothing emptyTagSet rev1 Nothing Nothing False sampleLaterUtcTime
                 doc1Rev2 :: Document
                 doc1Rev2 = withDocRevision rev2 (withDocBody (DocumentBody "edit1") doc1)
                 syncingSuperseded :: ClientState
@@ -4637,9 +4654,9 @@ spec = do
             readIORef delPendingSupersededRef `shouldReturn` []
 
             let pLocalSent :: PendingSyncSave
-                pLocalSent = PendingSyncSave localId uid doc1.title (DocumentBody "初稿") FormatMarkdown Nothing emptyTagSet rev1 True sampleUtcTime
+                pLocalSent = PendingSyncSave localId uid doc1.title (DocumentBody "初稿") FormatMarkdown Nothing emptyTagSet rev1 Nothing Nothing True sampleUtcTime
                 pLocalNewer :: PendingSyncSave
-                pLocalNewer = PendingSyncSave localId uid doc1.title (DocumentBody "作成同期中の追記") FormatMarkdown Nothing emptyTagSet rev1 True sampleLaterUtcTime
+                pLocalNewer = PendingSyncSave localId uid doc1.title (DocumentBody "作成同期中の追記") FormatMarkdown Nothing emptyTagSet rev1 Nothing Nothing True sampleLaterUtcTime
                 syncingLocalSup :: ClientState
                 syncingLocalSup = authBase
                     { syncingDocId = Just localId
@@ -4741,7 +4758,7 @@ spec = do
                 conflict = SyncConflict
                     { docId      = doc.id
                     , ownerId    = uid
-                    , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "退避ローカル本文") FormatMarkdown Nothing emptyTagSet doc.revision False sampleUtcTime
+                    , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "退避ローカル本文") FormatMarkdown Nothing emptyTagSet doc.revision Nothing Nothing False sampleUtcTime
                     , detectedAt = sampleLaterUtcTime
                     , reason     = jaMessages.errSyncConflictReason
                     , kind       = ConflictRevisionMismatch
@@ -4904,7 +4921,7 @@ spec = do
                 conflict = SyncConflict
                     { docId      = docBase.id
                     , ownerId    = uid
-                    , localSave  = PendingSyncSave docBase.id uid docBase.title (DocumentBody "header\nlocal-edit\nfooter\n") FormatMarkdown Nothing emptyTagSet rev1 False sampleUtcTime
+                    , localSave  = PendingSyncSave docBase.id uid docBase.title (DocumentBody "header\nlocal-edit\nfooter\n") FormatMarkdown Nothing emptyTagSet rev1 Nothing Nothing False sampleUtcTime
                     , detectedAt = sampleLaterUtcTime
                     , reason     = jaMessages.errSyncConflictReason
                     , kind       = ConflictRevisionMismatch
@@ -5065,7 +5082,7 @@ spec = do
                 conflictClean = SyncConflict
                     { docId      = doc.id
                     , ownerId    = uid
-                    , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "A-LOCAL\nb\nc\n") FormatMarkdown Nothing emptyTagSet rev1 False sampleUtcTime
+                    , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "A-LOCAL\nb\nc\n") FormatMarkdown Nothing emptyTagSet rev1 Nothing Nothing False sampleUtcTime
                     , detectedAt = sampleLaterUtcTime
                     , reason     = jaMessages.errSyncConflictReason
                     , kind       = ConflictRevisionMismatch
@@ -5181,6 +5198,8 @@ spec = do
                     , folder        = Just localFolder
                     , tags          = expectPureTagSet localTag
                     , baseRevision  = rev1
+                    , baseUpdatedAt = Nothing
+                    , baseMetadata  = Nothing
                     , isLocalCreate = False
                     , queuedAt      = sampleUtcTime
                     }
@@ -5256,7 +5275,8 @@ spec = do
                 Nothing -> expectationFailure "Expected decoded UpdateDocumentRequest"
                 Just upd -> do
                     upd.title `shouldBe` serverTitle
-                    upd.format `shouldBe` FormatMarkdown
+                    -- M15 Phase 3: baseDet.format == local.format /= server.format のためサーバ変更 (FormatPlainText) が既定保護される
+                    upd.format `shouldBe` FormatPlainText
                     upd.folder `shouldBe` Just serverFolder
                     upd.tags `shouldBe` expectPureTagSet localTag
                     upd.body `shouldBe` DocumentBody "top\ncustom-merged-line\nbottom\n"
@@ -5960,6 +5980,8 @@ spec = do
                     , folder        = Nothing
                     , tags          = emptyTagSet
                     , baseRevision  = doc.revision
+                    , baseUpdatedAt = Nothing
+                    , baseMetadata  = Nothing
                     , isLocalCreate = False
                     , queuedAt      = sampleLaterUtcTime
                     }
@@ -6009,6 +6031,8 @@ spec = do
                     , folder        = Nothing
                     , tags          = emptyTagSet
                     , baseRevision  = initialRevisionNumber
+                    , baseUpdatedAt = Nothing
+                    , baseMetadata  = Nothing
                     , isLocalCreate = True
                     , queuedAt      = sampleUtcTime
                     }
@@ -6234,6 +6258,226 @@ spec = do
                     (LazyBS.toStrict (toHtmlWith () () offlineAuth (viewClient jaMessages offlineAuth)))
             offlineToolbarHtml `shouldSatisfy` Txt.isInfixOf ("disabled>" <> jaMessages.actionHistoryToggle)
             offlineToolbarHtml `shouldSatisfy` Txt.isInfixOf ("disabled>" <> jaMessages.actionMoveToTrash)
+
+        it "enforces M15 Phase 3 multi-tab coordination, idempotency key, 3-way metadata auto-resolution, trash 409, and multi-404 orphan rescue" $ do
+            authBase <- mkAuthenticatedState
+            uid <- mkSampleUserId "user-alice"
+            doc <- mkSampleDocument "doc-m15p3" "元タイトル"
+            folderBase <- expectRight (mkFolderPath "notes/base")
+            folderServer <- expectRight (mkFolderPath "notes/server")
+            tagsBase <- expectRight (mkTagSetFromTexts ["base"])
+            tagsServer <- expectRight (mkTagSetFromTexts ["base", "server-tag"])
+            titleServer <- expectRight (mkDocumentTitle "サーバ新タイトル")
+            revId1 <- expectRight (mkRevisionId "rev-m15-1")
+            hash1 <- expectRight (mkContentHash (Txt.replicate 64 "a"))
+
+            -- 1. initialMergeMetadataChoices preserves server-only metadata changes across title/format/folder/tags
+            let baseDetail :: RevisionDetail
+                baseDetail = RevisionDetail
+                    { id               = revId1
+                    , documentId       = doc.id
+                    , revision         = doc.revision
+                    , parentRevisionId = Nothing
+                    , title            = doc.title
+                    , body             = doc.body
+                    , format           = FormatMarkdown
+                    , diff             = UnifiedDiff ""
+                    , contentHash      = hash1
+                    , createdAt        = sampleUtcTime
+                    }
+                localUnchangedMeta :: PendingSyncSave
+                localUnchangedMeta = PendingSyncSave
+                    { docId         = doc.id
+                    , ownerId       = uid
+                    , title         = doc.title
+                    , body          = DocumentBody "ローカル本文変更"
+                    , format        = FormatMarkdown
+                    , folder        = Just folderBase
+                    , tags          = tagsBase
+                    , baseRevision  = doc.revision
+                    , baseUpdatedAt = Just sampleUtcTime
+                    , baseMetadata  = Just (BaseMetadataSnapshot (Just folderBase) tagsBase)
+                    , isLocalCreate = False
+                    , queuedAt      = sampleLaterUtcTime
+                    }
+                serverChangedMeta :: Document
+                serverChangedMeta = Document
+                    { id        = doc.id
+                    , title     = titleServer
+                    , body      = DocumentBody "サーバ本文"
+                    , format    = FormatPlainText
+                    , folder    = Just folderServer
+                    , tags      = tagsServer
+                    , revision  = nextRevisionNumber doc.revision
+                    , createdAt = doc.createdAt
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+                autoChoices :: Map.Map MetadataField MetadataChoice
+                autoChoices = initialMergeMetadataChoices baseDetail localUnchangedMeta serverChangedMeta
+            Map.lookup MetaFieldTitle autoChoices `shouldBe` Just MetaChooseTheirs
+            Map.lookup MetaFieldFormat autoChoices `shouldBe` Just MetaChooseTheirs
+            Map.lookup MetaFieldFolder autoChoices `shouldBe` Just MetaChooseTheirs
+            Map.lookup MetaFieldTags autoChoices `shouldBe` Just MetaChooseTheirs
+
+            -- 2. DocumentInTrash 409 is classified as ConflictInTrash (non-mergeable) with dedicated guidance
+            let trash409Resp :: HttpResponse
+                trash409Resp = HttpResponse 409 $ LazyBS.toStrict $ Aeson.encode ApiError
+                    { code    = ErrConflict
+                    , message = "Document is in trash and must be restored before editing"
+                    , field   = Just "deleted_at"
+                    }
+            reqLogRef <- newIORef ([] :: [HttpRequest])
+            lockAllowedRef <- newIORef True
+            broadcastLogRef <- newIORef ([] :: [TabSyncEvent])
+            (envBase, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> do
+                    modifyIORef' reqLogRef (\ xs -> xs <> [req])
+                    case (req.method, req.url) of
+                        (MethodPost, u) | Txt.isInfixOf "/api/documents" u ->
+                            pure (Right (HttpResponse 201 (LazyBS.toStrict (Aeson.encode doc))))
+                        (MethodPut, _) ->
+                            pure (Right trash409Resp)
+                        (MethodGet, u) | Txt.isInfixOf "/api/documents/doc-m15p3" u ->
+                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode serverChangedMeta))))
+                        _ ->
+                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentListResponse [toDocumentSummary doc] 1)))))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = envBase
+                    { offlineStore = envBase.offlineStore
+                        { acquireSyncLock   = \ _ -> readIORef lockAllowedRef
+                        , releaseSyncLock   = pure ()
+                        , broadcastTabEvent = \ ev -> modifyIORef' broadcastLogRef (\ xs -> xs <> [ev])
+                        }
+                    }
+                dirtyDocState :: ClientState
+                dirtyDocState = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { draft          = withDraftBody (DocumentBody "ゴミ箱衝突編集") (draftFromDocument doc)
+                    , draftBodyDirty = True
+                    }
+            (sTrashConflict, _) <- runActionQueue env [SaveCurrentDocument] dirtyDocState
+            case Map.lookup doc.id sTrashConflict.syncConflicts of
+                Nothing -> expectationFailure "Expected ConflictInTrash to be stashed"
+                Just sc -> do
+                    sc.kind `shouldBe` ConflictInTrash
+                    isMergeableConflict sc `shouldBe` False
+                    sc.reason `shouldBe` jaMessages.errSyncInTrashReason
+
+            -- 3. Local-create sync sends Idempotency-Key header and respects cross-tab sync lock
+            localId <- expectRight (mkLocalDocumentId sampleUtcTime 42)
+            let localPending :: PendingSyncSave
+                localPending = PendingSyncSave
+                    { docId         = localId
+                    , ownerId       = uid
+                    , title         = doc.title
+                    , body          = doc.body
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , baseRevision  = initialRevisionNumber
+                    , baseUpdatedAt = Nothing
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = True
+                    , queuedAt      = sampleUtcTime
+                    }
+                withLocalPending :: ClientState
+                withLocalPending = authBase { pendingSaves = Map.singleton localId localPending }
+
+            -- When another tab holds the sync lock, no POST is sent
+            writeIORef lockAllowedRef False
+            writeIORef reqLogRef []
+            (sLockDenied, _) <- runActionQueue env [TriggerSyncQueue] withLocalPending
+            sLockDenied.syncLockHeld `shouldBe` False
+            readIORef reqLogRef `shouldReturn` []
+
+            -- When lock is granted, POST includes Idempotency-Key == localId and broadcasts TabDocSaved
+            writeIORef lockAllowedRef True
+            writeIORef reqLogRef []
+            writeIORef broadcastLogRef []
+            (sSynced, _) <- runActionQueue env [TriggerSyncQueue] withLocalPending
+            Map.null sSynced.pendingSaves `shouldBe` True
+            reqs <- readIORef reqLogRef
+            let postHeaders :: [(Text, Text)]
+                postHeaders = concatMap (.headers) (filter (\ r -> r.method == MethodPost) reqs)
+            lookup "Idempotency-Key" postHeaders `shouldBe` Just (toText localId)
+            bcasts <- readIORef broadcastLogRef
+            let isPromotedBroadcast :: TabSyncEvent -> Bool
+                isPromotedBroadcast (TabDocSaved evUid (Just oldId) newId _) =
+                    evUid == uid && oldId == localId && newId == doc.id
+                isPromotedBroadcast _ = False
+            bcasts `shouldSatisfy` any isPromotedBroadcast
+
+            -- 4. TabEventReceived warns dirty editor without overwriting, reloads clean editor, and clears synced pendingSaves
+            let dirtyOtherTab :: ClientState
+                dirtyOtherTab = dirtyDocState { pendingSaves = Map.singleton doc.id localUnchangedMeta }
+            (sDirtyNotified, _) <- runUpdateStep env (TabEventReceived (TabDocSaved uid Nothing doc.id (nextRevisionNumber doc.revision))) dirtyOtherTab
+            sDirtyNotified.statusNotice `shouldBe` Just jaMessages.noticeOtherTabUpdated
+            sDirtyNotified.draft.body `shouldBe` DocumentBody "ゴミ箱衝突編集"
+            Map.member doc.id sDirtyNotified.pendingSaves `shouldBe` False
+
+            let cleanOtherTab :: ClientState
+                cleanOtherTab = applyDocumentCreated jaMessages (Right doc) authBase
+            (sCleanReloaded, _) <- runActionQueue env [TabEventReceived (TabDocSaved uid Nothing doc.id (nextRevisionNumber doc.revision))] cleanOtherTab
+            fmap (.title) sCleanReloaded.selectedDocument `shouldBe` Just titleServer
+
+            -- 5. Multiple HTTP 404 orphaned drafts are rescued independently, and 404 conflict disables ApplyConflictLocalCopy
+            orphanId1 <- expectRight (mkDocumentId "orphan-404-1")
+            orphanId2 <- expectRight (mkDocumentId "orphan-404-2")
+            let sd1 = StoredDraft orphanId1 (Just uid) "孤立1" (DocumentBody "b1") FormatMarkdown "" "" sampleUtcTime sampleUtcTime
+                sd2 = StoredDraft orphanId2 (Just uid) "孤立2" (DocumentBody "b2") FormatMarkdown "" "" sampleUtcTime sampleLaterUtcTime
+                withTwoDrafts = authBase { storedDrafts = Map.fromList [(orphanId1, sd1), (orphanId2, sd2)] }
+            (sOrph1, _) <- runUpdateStep env (DocumentLoaded authBase.authSessionSeq orphanId1 (Left (ClientHttpError 404 "Not Found"))) (withTwoDrafts { openingDocumentId = Just orphanId1 })
+            (sOrph2, _) <- runUpdateStep env (DocumentLoaded authBase.authSessionSeq orphanId2 (Left (ClientHttpError 404 "Not Found"))) (sOrph1 { openingDocumentId = Just orphanId2 })
+            Map.keys sOrph2.orphanedDrafts `shouldBe` [orphanId1, orphanId2]
+
+            let conflict404 = SyncConflict orphanId1 uid localUnchangedMeta sampleUtcTime jaMessages.errSyncNotFoundReason ConflictServerNotFound
+                state404 = authBase { syncConflicts = Map.singleton orphanId1 conflict404 }
+            (sNoApply404, acts404) <- runUpdateStep env (ApplyConflictLocalCopy orphanId1) state404
+            acts404 `shouldBe` []
+            sNoApply404.pendingNavigation `shouldBe` Nothing
+            let html404 :: Text
+                html404 = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () state404 (viewClient jaMessages state404)))
+            html404 `shouldSatisfy` (not . Txt.isInfixOf jaMessages.actionApplyConflictLocal)
+            html404 `shouldSatisfy` Txt.isInfixOf jaMessages.actionRecoverConflictAsNew
+
+            -- 6. ConflictInTrash hides both 3-way merge and apply buttons; DiscardOrphanedDraft removes only target orphan
+            let htmlTrashConflict :: Text
+                htmlTrashConflict = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sTrashConflict (viewClient jaMessages sTrashConflict)))
+            htmlTrashConflict `shouldSatisfy` (not . Txt.isInfixOf jaMessages.actionOpenConflictMerge)
+            htmlTrashConflict `shouldSatisfy` (not . Txt.isInfixOf jaMessages.actionApplyConflictLocal)
+            (sOrphDiscardOne, _) <- runUpdateStep env (DiscardOrphanedDraft orphanId1) sOrph2
+            Map.keys sOrphDiscardOne.orphanedDrafts `shouldBe` [orphanId2]
+
+            -- 7. Cross-tab local-* promotion while dirty promotes selectedDocument.id without losing dirty edits
+            let localDocDirty :: Document
+                localDocDirty = Document localId doc.title (DocumentBody "v1") FormatMarkdown Nothing emptyTagSet initialRevisionNumber sampleUtcTime sampleUtcTime Nothing
+                dirtyLocalState :: ClientState
+                dirtyLocalState = (applyDocumentCreated jaMessages (Right localDocDirty) authBase)
+                    { draft          = withDraftBody (DocumentBody "v2-dirty-in-tab-b") (draftFromDocument localDocDirty)
+                    , draftBodyDirty = True
+                    }
+            (sPromotedDirty, _) <- runUpdateStep env (TabEventReceived (TabDocSaved uid (Just localId) doc.id initialRevisionNumber)) dirtyLocalState
+            fmap (.id) sPromotedDirty.selectedDocument `shouldBe` Just doc.id
+            sPromotedDirty.draft.body `shouldBe` DocumentBody "v2-dirty-in-tab-b"
+            sPromotedDirty.statusNotice `shouldBe` Just jaMessages.noticeOtherTabUpdated
+
+            -- 8. Stale SyncLockAcquired releases the lock; TabSyncLockReleased triggers retry on waiting tab
+            releasedCountRef <- newIORef (0 :: Int)
+            let envLockTrack :: ClientEnv
+                envLockTrack = env
+                    { offlineStore = env.offlineStore
+                        { releaseSyncLock = modifyIORef' releasedCountRef (+ 1)
+                        }
+                    }
+            _ <- runUpdateStep envLockTrack (SyncLockAcquired (authBase.authSessionSeq + 99) True) authBase
+            readIORef releasedCountRef `shouldReturn` 1
+            writeIORef lockAllowedRef True
+            writeIORef reqLogRef []
+            (sWokenSync, _) <- runActionQueue envLockTrack [TabEventReceived (TabSyncLockReleased uid)] sLockDenied
+            Map.null sWokenSync.pendingSaves `shouldBe` True
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

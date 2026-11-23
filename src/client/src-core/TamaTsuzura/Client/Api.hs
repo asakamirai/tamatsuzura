@@ -35,6 +35,7 @@ module TamaTsuzura.Client.Api
     , buildRevokeAllSessionsRequest
     , buildListDocumentsRequest
     , buildCreateDocumentRequest
+    , buildCreateDocumentRequestWithKey
     , buildGetDocumentRequest
     , buildUpdateDocumentRequest
     , buildSoftDeleteDocumentRequest
@@ -61,6 +62,7 @@ module TamaTsuzura.Client.Api
     , fetchHealth
     , listDocuments
     , createDocument
+    , createDocumentWithIdempotencyKey
     , getDocument
     , updateDocument
     , softDeleteDocument
@@ -449,12 +451,25 @@ buildCreateDocumentRequest ::
     -> CsrfToken
     -> CreateDocumentRequest
     -> Either ValidationError HttpRequest
-buildCreateDocumentRequest base csrf req = do
+buildCreateDocumentRequest base csrf = buildCreateDocumentRequestWithKey base csrf Nothing
+
+-- | 任意の冪等キー (@Idempotency-Key@) を付与して @POST /api/documents@ のリクエストを構築する。
+buildCreateDocumentRequestWithKey ::
+       ApiBaseUrl
+    -> CsrfToken
+    -> Maybe Text
+    -> CreateDocumentRequest
+    -> Either ValidationError HttpRequest
+buildCreateDocumentRequestWithKey base csrf mIdempotencyKey req = do
     validated <- validateCreateDocumentRequest req
+    let extraHeaders :: [(Text, Text)]
+        extraHeaders = case mIdempotencyKey of
+            Just key | not (Txt.null (Txt.strip key)) -> [("Idempotency-Key", Txt.strip key)]
+            _                                         -> []
     Right HttpRequest
         { method  = MethodPost
         , url     = endpointUrl base "/api/documents"
-        , headers = withCsrfHeader csrf jsonBodyHeaders
+        , headers = withCsrfHeader csrf (jsonBodyHeaders <> extraHeaders)
         , body    = Just (encodeJsonBody validated)
         }
 
@@ -667,8 +682,17 @@ listDocuments client query =
 
 -- | 新規文書を作成 (@POST /api/documents@) する。
 createDocument :: ApiClient -> CsrfToken -> CreateDocumentRequest -> IO (Either ApiClientError Document)
-createDocument client csrf req =
-    case buildCreateDocumentRequest client.baseUrl csrf req of
+createDocument client csrf = createDocumentWithIdempotencyKey client csrf Nothing
+
+-- | 任意の冪等キー (@Idempotency-Key@) を付与して新規文書を作成 (@POST /api/documents@) する。
+createDocumentWithIdempotencyKey ::
+       ApiClient
+    -> CsrfToken
+    -> Maybe Text
+    -> CreateDocumentRequest
+    -> IO (Either ApiClientError Document)
+createDocumentWithIdempotencyKey client csrf mIdempotencyKey req =
+    case buildCreateDocumentRequestWithKey client.baseUrl csrf mIdempotencyKey req of
         Left vErr     -> pure (Left (ClientValidationError vErr))
         Right httpReq -> executeRequest client httpReq (parseJsonResponse 201)
 

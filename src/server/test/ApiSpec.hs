@@ -705,6 +705,124 @@ errorHandlingSpec = describe "Structured JSON error handling across status codes
                 )
                 app
 
+    it "supports Idempotency-Key on POST /api/documents, base_updated_at conflict on PUT, and deleted_at field on trashed 409" $
+        withTestApp $ \ app ->
+            WaiTest.runSession
+                ( do
+                    sess <- registerTestUser "m15_api_user"
+                    let writeHdrs :: Http.RequestHeaders
+                        writeHdrs =
+                            [ (Http.hCookie, sess.cookie)
+                            , ("X-CSRF-Token", sess.csrf)
+                            ]
+
+                    -- 1. Invalid Idempotency-Key returns 400 with field = "Idempotency-Key"
+                    resBadKey <- sendJsonRequest
+                        Http.methodPost
+                        "/api/documents"
+                        (("Idempotency-Key", "bad key!") : writeHdrs)
+                        (Just (Aeson.encode (Aeson.object ["title" Aeson..= ("NG" :: Text)])))
+                    WaiTest.assertStatus 400 resBadKey
+                    errBadKey <- liftDecode resBadKey :: WaiTest.Session ApiError
+                    liftEq errBadKey.code ErrValidation
+                    liftEq errBadKey.field (Just "Idempotency-Key")
+
+                    -- 2. Valid Idempotency-Key deduplicates repeated POST requests
+                    let createPayload :: LazyBS.ByteString
+                        createPayload = Aeson.encode $ Aeson.object
+                            [ "title"  Aeson..= ("冪等API" :: Text)
+                            , "body"   Aeson..= ("初回本文" :: Text)
+                            , "format" Aeson..= ("markdown" :: Text)
+                            ]
+                    resCreate1 <- sendJsonRequest
+                        Http.methodPost
+                        "/api/documents"
+                        (("Idempotency-Key", "local-api-1") : writeHdrs)
+                        (Just createPayload)
+                    WaiTest.assertStatus 201 resCreate1
+                    doc1 <- liftDecode resCreate1 :: WaiTest.Session Document
+
+                    resCreate2 <- sendJsonRequest
+                        Http.methodPost
+                        "/api/documents"
+                        (("Idempotency-Key", "local-api-1") : writeHdrs)
+                        (Just (Aeson.encode (Aeson.object ["title" Aeson..= ("別タイトル" :: Text), "body" Aeson..= ("再送本文" :: Text)])))
+                    WaiTest.assertStatus 201 resCreate2
+                    doc2 <- liftDecode resCreate2 :: WaiTest.Session Document
+                    liftEq doc2.id doc1.id
+                    liftEq doc2.body doc1.body
+
+                    -- Whitespace-only Idempotency-Key is treated as absent (creates a distinct doc)
+                    resCreate3 <- sendJsonRequest
+                        Http.methodPost
+                        "/api/documents"
+                        (("Idempotency-Key", "   ") : writeHdrs)
+                        (Just createPayload)
+                    WaiTest.assertStatus 201 resCreate3
+                    doc3 <- liftDecode resCreate3 :: WaiTest.Session Document
+                    liftSatisfy (doc3.id /= doc1.id) id
+
+                    -- 3. Metadata-only PUT updates updated_at without bumping revision; stale base_updated_at triggers 409
+                    let docPath :: ByteString
+                        docPath = "/api/documents/" <> TxtEnc.encodeUtf8 (toText doc1.id)
+                    resMetaUpd <- sendJsonRequest
+                        Http.methodPut
+                        docPath
+                        writeHdrs
+                        ( Just $ Aeson.encode $ Aeson.object
+                            [ "title"           Aeson..= doc1.title
+                            , "body"            Aeson..= doc1.body
+                            , "format"          Aeson..= doc1.format
+                            , "folder"          Aeson..= ("work/updated" :: Text)
+                            , "tags"            Aeson..= (["t1"] :: [Text])
+                            , "base_revision"   Aeson..= doc1.revision
+                            , "base_updated_at" Aeson..= doc1.updatedAt
+                            ]
+                        )
+                    WaiTest.assertStatus 200 resMetaUpd
+                    docMeta <- liftDecode resMetaUpd :: WaiTest.Session Document
+                    liftEq docMeta.revision doc1.revision
+
+                    resStaleMeta <- sendJsonRequest
+                        Http.methodPut
+                        docPath
+                        writeHdrs
+                        ( Just $ Aeson.encode $ Aeson.object
+                            [ "title"           Aeson..= doc1.title
+                            , "body"            Aeson..= ("古いタイムスタンプでの本文変更" :: Text)
+                            , "format"          Aeson..= doc1.format
+                            , "folder"          Aeson..= (Nothing :: Maybe Text)
+                            , "tags"            Aeson..= ([] :: [Text])
+                            , "base_revision"   Aeson..= doc1.revision
+                            , "base_updated_at" Aeson..= doc1.updatedAt
+                            ]
+                        )
+                    WaiTest.assertStatus 409 resStaleMeta
+                    errStaleMeta <- liftDecode resStaleMeta :: WaiTest.Session ApiError
+                    liftEq errStaleMeta.code ErrConflict
+
+                    -- 4. Editing a trashed document returns 409 with field = "deleted_at"
+                    resTrash <- sendJsonRequest Http.methodDelete docPath writeHdrs Nothing
+                    WaiTest.assertStatus 200 resTrash
+                    resEditTrash <- sendJsonRequest
+                        Http.methodPut
+                        docPath
+                        writeHdrs
+                        ( Just $ Aeson.encode $ Aeson.object
+                            [ "title"  Aeson..= doc1.title
+                            , "body"   Aeson..= ("ゴミ箱編集" :: Text)
+                            , "format" Aeson..= doc1.format
+                            , "folder" Aeson..= (Nothing :: Maybe Text)
+                            , "tags"   Aeson..= ([] :: [Text])
+                            ]
+                        )
+                    WaiTest.assertStatus 409 resEditTrash
+                    errTrash <- liftDecode resEditTrash :: WaiTest.Session ApiError
+                    liftEq errTrash.code ErrConflict
+                    liftEq errTrash.field (Just "deleted_at")
+                )
+                app
+
 registerTestUser :: Text -> WaiTest.Session SessionHeaders
 registerTestUser uname = do
     let payload :: LazyBS.ByteString

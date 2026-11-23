@@ -241,7 +241,7 @@ storageErrorToApiError err@DocumentNotFound{}        = ApiError
 storageErrorToApiError err@DocumentInTrash{}         = ApiError
     { code    = ErrConflict
     , message = toText err
-    , field   = Nothing
+    , field   = Just "deleted_at"
     }
 storageErrorToApiError err@DocumentNotTrashed{}      = ApiError
     { code    = ErrConflict

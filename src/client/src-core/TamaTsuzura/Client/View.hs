@@ -57,7 +57,8 @@ import           TamaTsuzura.Client.EditorBridge (EditorStats(..))
 import           TamaTsuzura.Client.I18n         (UiMessages(..), formatDocumentFormat, formatExtensionCategory)
 import           TamaTsuzura.Client.Markdown     (MarkdownBlock, parseMarkdown, renderMarkdownBlocks)
 import           TamaTsuzura.Client.OfflineSync
-    ( DisplaySettings(..)
+    ( ConflictKind(..)
+    , DisplaySettings(..)
     , EditorFontSize(..)
     , NetworkStatus(..)
     , PendingSyncSave(..)
@@ -534,11 +535,11 @@ viewNotifications msgs state =
           ]
             <> case state.authState of
                 AuthAuthenticated{} ->
-                    viewOrphanedDraftBanner msgs state state.orphanedDraft
-                        : map (viewSyncConflictBanner msgs state) (Map.elems state.syncConflicts)
+                    map (viewOrphanedDraftBanner msgs state) (Map.elems state.orphanedDrafts)
+                        <> map (viewSyncConflictBanner msgs state) (Map.elems state.syncConflicts)
                 AuthOfflineCached{} ->
-                    viewOrphanedDraftBanner msgs state state.orphanedDraft
-                        : map (viewSyncConflictBanner msgs state) (Map.elems state.syncConflicts)
+                    map (viewOrphanedDraftBanner msgs state) (Map.elems state.orphanedDrafts)
+                        <> map (viewSyncConflictBanner msgs state) (Map.elems state.syncConflicts)
                 _ -> []
         )
 
@@ -578,13 +579,16 @@ viewSyncConflictBanner msgs state conflict =
                           ] <> disabledAttr (state.networkStatus == NetworkOffline || state.isCreatingDocument || state.isImportingDocument)
                         )
                         [ text (ms msgs.actionRecoverConflictAsNew) ]
-                   , H.button_
+                   ]
+                <> [ H.button_
                         [ HP.type_ "button"
                         , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
                         , HE.onClick (ApplyConflictLocalCopy conflict.docId)
                         ]
                         [ text (ms msgs.actionApplyConflictLocal) ]
-                   , H.button_
+                   | conflict.kind /= ConflictServerNotFound && conflict.kind /= ConflictInTrash
+                   ]
+                <> [ H.button_
                         [ HP.type_ "button"
                         , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
                         , HE.onClick (DismissSyncConflict conflict.docId)
@@ -597,28 +601,33 @@ viewSyncConflictBanner msgs state conflict =
 viewOrphanedDraftBanner ::
        UiMessages
     -> ClientState
-    -> Maybe StoredDraft
+    -> StoredDraft
     -> View () () ClientState ClientAction
-viewOrphanedDraftBanner _ _ Nothing = H.div_ [ HP.class_ "tt-slot-empty" ] []
-viewOrphanedDraftBanner msgs state (Just _) =
-    H.div_ [ HP.class_ "tt-banner tt-banner-warn", HP.role_ "alert" ]
-        [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms msgs.draftOrphanedBanner) ]
-        , H.div_ [ HP.class_ "tt-banner-actions" ]
-            [ H.button_
-                ( [ HP.type_ "button"
-                  , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
-                  , HE.onClick RecoverOrphanedDraft
-                  ] <> disabledAttr (state.isCreatingDocument || state.isImportingDocument)
-                )
-                [ text (ms msgs.actionRecoverOrphanDraft) ]
-            , H.button_
-                [ HP.type_ "button"
-                , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                , HE.onClick DiscardOrphanedDraft
+viewOrphanedDraftBanner msgs state sd =
+    let titleLabel :: Text
+        titleLabel =
+            if Txt.null (Txt.strip sd.titleInput)
+                then msgs.untitledDocument
+                else sd.titleInput
+    in  H.div_ [ HP.class_ "tt-banner tt-banner-warn", HP.role_ "alert" ]
+            [ H.span_ [ HP.class_ "tt-banner-text" ]
+                [ text (ms (msgs.draftOrphanedBanner <> " (" <> titleLabel <> ")")) ]
+            , H.div_ [ HP.class_ "tt-banner-actions" ]
+                [ H.button_
+                    ( [ HP.type_ "button"
+                      , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
+                      , HE.onClick (RecoverOrphanedDraft sd.docId)
+                      ] <> disabledAttr (state.networkStatus == NetworkOffline || state.isCreatingDocument || state.isImportingDocument || isNothing (currentAuthSession state))
+                    )
+                    [ text (ms msgs.actionRecoverOrphanDraft) ]
+                , H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
+                    , HE.onClick (DiscardOrphanedDraft sd.docId)
+                    ]
+                    [ text (ms msgs.actionDiscardDraft) ]
                 ]
-                [ text (ms msgs.actionDiscardDraft) ]
             ]
-        ]
 
 viewErrorBanner :: UiMessages -> Maybe Text -> View () () ClientState ClientAction
 viewErrorBanner _ Nothing = H.div_ [ HP.class_ "tt-slot-empty" ] []

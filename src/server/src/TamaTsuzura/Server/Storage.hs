@@ -12,6 +12,8 @@ module TamaTsuzura.Server.Storage
       -- * 文書 CRUD (所有者分離)
     , createDocument
     , createDocumentWith
+    , createDocumentWithIdempotency
+    , createDocumentWithKey
     , getDocument
     , listDocuments
     , updateDocument
@@ -156,7 +158,7 @@ type SummaryRow = (Text, Text, Text, Maybe Text, Int, Text, Text, Maybe Text)
 
 type SummaryRowWithTotal = (Text, Text, Text, Maybe Text, Int, Text, Text, Maybe Text, Int)
 
-type UpdateTargetRow = (Text, Text, Text, Int, Text, Maybe Text)
+type UpdateTargetRow = (Text, Text, Text, Int, Text, Text, Maybe Text)
 
 -- | 設定に従って SQLite 接続を開き、PRAGMA 設定およびスキーマ初期化を行った上で
 -- アクションを実行し、終了時に必ず接続を閉じる。
@@ -188,12 +190,22 @@ createDocument ::
     -> UserId
     -> CreateDocumentRequest
     -> IO (Either StorageError Document)
-createDocument handle ownerId req = do
+createDocument handle ownerId = createDocumentWithIdempotency handle ownerId Nothing
+
+-- | 任意の冪等キー (@Idempotency-Key@) を用いて指定ユーザー所有の文書を新規作成する。
+-- 同一所有者かつ同一冪等キーの文書がすでに存在する場合は重複作成を行わず既存文書を返却する。
+createDocumentWithIdempotency ::
+       StorageHandle
+    -> UserId
+    -> Maybe Text
+    -> CreateDocumentRequest
+    -> IO (Either StorageError Document)
+createDocumentWithIdempotency handle ownerId mClientReqId req = do
     rawUuid <- UUID4.nextRandom
     now <- getCurrentTime
     case mkDocumentId (UUID.toText rawUuid) of
         Left err    -> pure (Left (StorageValidationError err))
-        Right docId -> createDocumentWith handle ownerId docId now req
+        Right docId -> createDocumentWithKey handle ownerId docId now mClientReqId req
 
 -- | 明示的に指定した所有者 'UserId'・'DocumentId'・作成日時を用いて文書を新規作成する。
 -- 所有者が存在しない場合は外部キーエラーではなく 'UserNotFound' を返し、
@@ -205,7 +217,19 @@ createDocumentWith ::
     -> UTCTime
     -> CreateDocumentRequest
     -> IO (Either StorageError Document)
-createDocumentWith handle ownerId docId now req =
+createDocumentWith handle ownerId docId now =
+    createDocumentWithKey handle ownerId docId now Nothing
+
+-- | 明示的に指定した 'DocumentId'・作成日時・任意冪等キーを用いて文書を新規作成する。
+createDocumentWithKey ::
+       StorageHandle
+    -> UserId
+    -> DocumentId
+    -> UTCTime
+    -> Maybe Text
+    -> CreateDocumentRequest
+    -> IO (Either StorageError Document)
+createDocumentWithKey handle ownerId docId now mClientReqId req =
     case validateCreateDocumentRequest req of
         Left err -> pure (Left (StorageValidationError err))
         Right validatedReq ->
@@ -215,53 +239,75 @@ createDocumentWith handle ownerId docId now req =
                     if not ownerPresent
                         then pure (Left (UserNotFound ownerId))
                         else do
-                            exists <- documentExists handle.connection docId
-                            if exists
-                                then pure (Left (DocumentIdAlreadyExists docId))
-                                else do
-                                    let timestamp :: UTCTime
-                                        timestamp = truncateToMicros now
-
-                                        timestampText :: Text
-                                        timestampText = formatSqliteUtcTime timestamp
-
-                                        newDoc :: Document
-                                        newDoc = Document
-                                            { id        = docId
-                                            , title     = validatedReq.title
-                                            , body      = validatedReq.body
-                                            , format    = validatedReq.format
-                                            , folder    = validatedReq.folder
-                                            , tags      = validatedReq.tags
-                                            , revision  = initialRevisionNumber
-                                            , createdAt = timestamp
-                                            , updatedAt = timestamp
-                                            , deletedAt = Nothing
-                                            }
-                                    SQLite.execute
+                            mExistingByKey <- case mClientReqId of
+                                Nothing -> pure (Right Nothing)
+                                Just reqKey -> do
+                                    keyRows <- SQLite.query
                                         handle.connection
-                                        "INSERT INTO documents\
-                                        \ (id, owner_id, title, body, format, folder, revision, created_at, updated_at, deleted_at)\
-                                        \ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)"
-                                        ( toText newDoc.id
-                                        , toText ownerId
-                                        , toText newDoc.title
-                                        , toText newDoc.body
-                                        , toText newDoc.format
-                                        , fmap toText newDoc.folder
-                                        , revisionNumberValue newDoc.revision
-                                        , timestampText
-                                        , timestampText
-                                        )
-                                    insertDocumentTags handle.connection docId newDoc.tags
-                                    eRev <- insertInitialRevisionInTx
-                                        handle.connection
-                                        docId
-                                        newDoc.title
-                                        newDoc.format
-                                        newDoc.body
-                                        timestamp
-                                    pure (newDoc <$ eRev)
+                                        "SELECT id FROM documents WHERE owner_id = ? AND client_request_id = ?"
+                                        (toText ownerId, reqKey)
+                                        :: IO [Only Text]
+                                    case keyRows of
+                                        [] -> pure (Right Nothing)
+                                        [Only existingRawId] ->
+                                            case mapValidationToCorrupted "id" (mkDocumentId existingRawId) of
+                                                Left err        -> pure (Left err)
+                                                Right existingId ->
+                                                    fmap Just <$> fetchDocumentInTx handle.connection ownerId existingId
+                                        _ ->
+                                            pure (Left (CorruptedData ("Duplicate client_request_id for owner: " <> toText ownerId)))
+                            case mExistingByKey of
+                                Left err -> pure (Left err)
+                                Right (Just existingDoc) -> pure (Right existingDoc)
+                                Right Nothing -> do
+                                    exists <- documentExists handle.connection docId
+                                    if exists
+                                        then pure (Left (DocumentIdAlreadyExists docId))
+                                        else do
+                                            let timestamp :: UTCTime
+                                                timestamp = truncateToMicros now
+
+                                                timestampText :: Text
+                                                timestampText = formatSqliteUtcTime timestamp
+
+                                                newDoc :: Document
+                                                newDoc = Document
+                                                    { id        = docId
+                                                    , title     = validatedReq.title
+                                                    , body      = validatedReq.body
+                                                    , format    = validatedReq.format
+                                                    , folder    = validatedReq.folder
+                                                    , tags      = validatedReq.tags
+                                                    , revision  = initialRevisionNumber
+                                                    , createdAt = timestamp
+                                                    , updatedAt = timestamp
+                                                    , deletedAt = Nothing
+                                                    }
+                                            SQLite.execute
+                                                handle.connection
+                                                "INSERT INTO documents\
+                                                \ (id, owner_id, title, body, format, folder, revision, created_at, updated_at, deleted_at, client_request_id)\
+                                                \ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)"
+                                                ( toText newDoc.id
+                                                , toText ownerId
+                                                , toText newDoc.title
+                                                , toText newDoc.body
+                                                , toText newDoc.format
+                                                , fmap toText newDoc.folder
+                                                , revisionNumberValue newDoc.revision
+                                                , timestampText
+                                                , timestampText
+                                                , mClientReqId
+                                                )
+                                            insertDocumentTags handle.connection docId newDoc.tags
+                                            eRev <- insertInitialRevisionInTx
+                                                handle.connection
+                                                docId
+                                                newDoc.title
+                                                newDoc.format
+                                                newDoc.body
+                                                timestamp
+                                            pure (newDoc <$ eRev)
 
 -- | 指定ユーザーが所有する文書 (本文・タグ含む) を ID で取得する。
 -- 他ユーザーの文書 ID を指定した場合は存在有無を秘匿するため 'DocumentNotFound' を返す。
@@ -399,12 +445,10 @@ updateDocumentAt handle ownerId docId now req =
         eSnap <- withReadTransaction handle.connection readTargetRow
         case eSnap of
             Left err -> pure (Left err)
-            Right (currentTitle, currentBody, currentFormat, currentRev, createdAt) ->
-                case validatedReq.baseRevision of
-                    Just expectedRev
-                        | expectedRev /= currentRev ->
-                            pure (Left (RevisionConflict docId expectedRev currentRev))
-                    _ -> do
+            Right (currentTitle, currentBody, currentFormat, currentRev, createdAt, currentUpdatedAt) ->
+                case checkOptimisticLock validatedReq currentRev currentUpdatedAt of
+                    Left lockErr -> pure (Left lockErr)
+                    Right () -> do
                         let updatedAt :: UTCTime
                             updatedAt = truncateToMicros now
 
@@ -428,18 +472,20 @@ updateDocumentAt handle ownerId docId now req =
                                 eCommit <- withImmediateTransaction handle.connection $ do
                                     recheckRows <- SQLite.query
                                         handle.connection
-                                        "SELECT revision, deleted_at FROM documents WHERE id = ? AND owner_id = ?"
+                                        "SELECT revision, updated_at, deleted_at FROM documents WHERE id = ? AND owner_id = ?"
                                         (toText docId, toText ownerId)
-                                        :: IO [(Int, Maybe Text)]
+                                        :: IO [(Int, Text, Maybe Text)]
                                     case recheckRows of
                                         [] -> pure (Left (DocumentNotFound docId))
-                                        [(_, Just _)] -> pure (Left (DocumentInTrash docId))
-                                        [(rawLatestRev, Nothing)] ->
-                                            case mapValidationToCorrupted "revision" (mkRevisionNumber rawLatestRev) of
+                                        [(_, _, Just _)] -> pure (Left (DocumentInTrash docId))
+                                        [(rawLatestRev, rawLatestUpdatedAt, Nothing)] ->
+                                            case (,)
+                                                <$> mapValidationToCorrupted "revision" (mkRevisionNumber rawLatestRev)
+                                                <*> parseSqliteUtcTime rawLatestUpdatedAt of
                                                 Left err -> pure (Left err)
-                                                Right latestRev
-                                                    | latestRev /= currentRev ->
-                                                        pure (Left (RevisionConflict docId currentRev latestRev))
+                                                Right (latestRev, latestUpdatedAt)
+                                                    | latestRev /= currentRev || latestUpdatedAt /= currentUpdatedAt ->
+                                                        pure (Left (RevisionConflict docId (fromMaybe currentRev validatedReq.baseRevision) latestRev))
                                                     | otherwise -> do
                                                         eNextRev <- case mPrep of
                                                             Nothing -> pure (Right currentRev)
@@ -491,20 +537,34 @@ updateDocumentAt handle ownerId docId now req =
                                             pure (Left (CorruptedData ("Duplicate primary key for document: " <> toText docId)))
                                 case eCommit of
                                     Left RevisionConflict{}
-                                        | Nothing <- validatedReq.baseRevision ->
+                                        | Nothing <- validatedReq.baseRevision
+                                        , Nothing <- validatedReq.baseUpdatedAt ->
                                             if retriesLeft > 1
                                                 then attemptUpdate (retriesLeft - 1) validatedReq
                                                 else updateDocumentLocked validatedReq
                                     other -> pure other
 
-    -- baseRevision == Nothing で楽観リトライを使い切った場合のフォールバック (偽の 409 を防ぐ)
+    checkOptimisticLock :: UpdateDocumentRequest -> RevisionNumber -> UTCTime -> Either StorageError ()
+    checkOptimisticLock validatedReq currentRev currentUpdatedAt = do
+        case validatedReq.baseRevision of
+            Just expectedRev
+                | expectedRev /= currentRev ->
+                    Left (RevisionConflict docId expectedRev currentRev)
+            _ -> Right ()
+        case validatedReq.baseUpdatedAt of
+            Just expectedUpdatedAt
+                | truncateToMicros expectedUpdatedAt /= currentUpdatedAt ->
+                    Left (RevisionConflict docId (fromMaybe currentRev validatedReq.baseRevision) currentRev)
+            _ -> Right ()
+
+    -- baseRevision == Nothing かつ baseUpdatedAt == Nothing で楽観リトライを使い切った場合のフォールバック (偽の 409 を防ぐ)
     updateDocumentLocked :: UpdateDocumentRequest -> IO (Either StorageError Document)
     updateDocumentLocked validatedReq =
         withImmediateTransaction handle.connection $ do
             eTarget <- readTargetRow
             case eTarget of
                 Left err -> pure (Left err)
-                Right (currentTitle, currentBody, currentFormat, currentRev, createdAt) -> do
+                Right (currentTitle, currentBody, currentFormat, currentRev, createdAt, _currentUpdatedAt) -> do
                     let updatedAt :: UTCTime
                         updatedAt = truncateToMicros now
 
@@ -562,20 +622,20 @@ updateDocumentAt handle ownerId docId now req =
                             insertDocumentTags handle.connection docId updatedDoc.tags
                             pure (Right updatedDoc)
 
-    readTargetRow :: IO (Either StorageError (DocumentTitle, DocumentBody, DocumentFormat, RevisionNumber, UTCTime))
+    readTargetRow :: IO (Either StorageError (DocumentTitle, DocumentBody, DocumentFormat, RevisionNumber, UTCTime, UTCTime))
     readTargetRow = do
         rows <- SQLite.query
             handle.connection
-            "SELECT title, body, format, revision, created_at, deleted_at\
+            "SELECT title, body, format, revision, created_at, updated_at, deleted_at\
             \ FROM documents\
             \ WHERE id = ? AND owner_id = ?"
             (toText docId, toText ownerId)
             :: IO [UpdateTargetRow]
         pure $ case rows of
             [] -> Left (DocumentNotFound docId)
-            [(_, _, _, _, _, Just _)] -> Left (DocumentInTrash docId)
-            [(rawTitle, rawBody, rawFormat, rawRev, rawCreatedAt, Nothing)] ->
-                decodeUpdateTarget rawTitle rawBody rawFormat rawRev rawCreatedAt
+            [(_, _, _, _, _, _, Just _)] -> Left (DocumentInTrash docId)
+            [(rawTitle, rawBody, rawFormat, rawRev, rawCreatedAt, rawUpdatedAt, Nothing)] ->
+                decodeUpdateTarget rawTitle rawBody rawFormat rawRev rawCreatedAt rawUpdatedAt
             _ ->
                 Left (CorruptedData ("Duplicate primary key for document: " <> toText docId))
 
@@ -585,13 +645,15 @@ updateDocumentAt handle ownerId docId now req =
         -> Text
         -> Int
         -> Text
-        -> Either StorageError (DocumentTitle, DocumentBody, DocumentFormat, RevisionNumber, UTCTime)
-    decodeUpdateTarget rawTitle rawBody rawFormat rawRev rawCreatedAt = do
+        -> Text
+        -> Either StorageError (DocumentTitle, DocumentBody, DocumentFormat, RevisionNumber, UTCTime, UTCTime)
+    decodeUpdateTarget rawTitle rawBody rawFormat rawRev rawCreatedAt rawUpdatedAt = do
         title     <- mapValidationToCorrupted "title" (mkDocumentTitle rawTitle)
         format    <- decodeFormat rawFormat
         rev       <- mapValidationToCorrupted "revision" (mkRevisionNumber rawRev)
         createdAt <- parseSqliteUtcTime rawCreatedAt
-        Right (title, DocumentBody rawBody, format, rev, createdAt)
+        updatedAt <- parseSqliteUtcTime rawUpdatedAt
+        Right (title, DocumentBody rawBody, format, rev, createdAt, updatedAt)
 
 -- | 現在の UTC 時刻を用いて指定ユーザー所有の文書を論理削除 (ゴミ箱へ移動) する。
 softDeleteDocument ::

@@ -390,19 +390,23 @@ validateCreateDocumentRequest req = do
 -- PUT による全体置換の意図せぬフィールド消失を防ぐため、@title@・@body@・@format@・@tags@ を必須とする。
 -- @baseRevision@ を指定した場合はサーバ側の最新リビジョン番号と照合し、不一致時は 409 Conflict を返却する
 -- (省略または @null@ の場合は楽観的排他チェックを行わず上書きする)。
+-- @baseUpdatedAt@ を指定した場合はサーバ側の最新更新日時 (@updated_at@) とも照合し、
+-- リビジョン番号が変わらないフォルダ・タグのみ更新による他端末変更のサイレント巻き戻りを防止する。
 data UpdateDocumentRequest = UpdateDocumentRequest
-    { title        :: !DocumentTitle
+    { title         :: !DocumentTitle
       -- ^ 更新後タイトル (空文字可)
-    , body         :: !DocumentBody
+    , body          :: !DocumentBody
       -- ^ 更新後本文 (UTF-8)
-    , format       :: !DocumentFormat
+    , format        :: !DocumentFormat
       -- ^ 更新後フォーマット種別
-    , folder       :: !(Maybe FolderPath)
+    , folder        :: !(Maybe FolderPath)
       -- ^ 更新後フォルダパス (@null@ または省略時はルートへ移動)
-    , tags         :: !TagSet
+    , tags          :: !TagSet
       -- ^ 更新後タグ集合
-    , baseRevision :: !(Maybe RevisionNumber)
+    , baseRevision  :: !(Maybe RevisionNumber)
       -- ^ 楽観的排他制御用の期待リビジョン番号 (任意)
+    , baseUpdatedAt :: !(Maybe UTCTime)
+      -- ^ 楽観的排他制御用の期待更新日時 (任意、メタデータのみ更新の競合検出用)
     } deriving (Eq, Show)
 
 instance ToText UpdateDocumentRequest where
@@ -415,12 +419,17 @@ instance ToJSON UpdateDocumentRequest where
         , "format" Aeson..= req.format
         , "folder" Aeson..= req.folder
         , "tags"   Aeson..= req.tags
-        ] <> baseRevisionPair
+        ] <> baseRevisionPair <> baseUpdatedAtPair
       where
         baseRevisionPair :: [Pair]
         baseRevisionPair = case req.baseRevision of
             Nothing  -> []
             Just rev -> ["base_revision" Aeson..= rev]
+
+        baseUpdatedAtPair :: [Pair]
+        baseUpdatedAtPair = case req.baseUpdatedAt of
+            Nothing -> []
+            Just ts -> ["base_updated_at" Aeson..= ts]
 
 instance FromJSON UpdateDocumentRequest where
     parseJSON = Aeson.withObject "UpdateDocumentRequest" $ \ obj ->
@@ -431,6 +440,7 @@ instance FromJSON UpdateDocumentRequest where
             <*> obj Aeson..:? "folder"
             <*> obj Aeson..:  "tags"
             <*> obj Aeson..:? "base_revision"
+            <*> obj Aeson..:? "base_updated_at"
 
 -- | 更新リクエストの追加ドメイン制約 (本文バイト長上限) を検証する。
 validateUpdateDocumentRequest :: UpdateDocumentRequest -> Either ValidationError UpdateDocumentRequest

@@ -79,6 +79,7 @@ import           TamaTsuzura.Server.Storage
     , busyTimeoutMsValue
     , createDocument
     , createDocumentWith
+    , createDocumentWithIdempotency
     , defaultBusyTimeoutMs
     , defaultJournalMode
     , defaultStorageConfig
@@ -333,6 +334,7 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
                 , folder       = fetchedV4.folder
                 , tags         = fetchedV4.tags
                 , baseRevision = Just fetchedV4.revision
+                , baseUpdatedAt = Nothing
                 })
             revisionNumberValue updatedV4.revision `shouldBe` 2
             -- Verify unsupported v3 DB is still rejected
@@ -341,6 +343,41 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
                 SQLite.withConnection v3Str (`SQLite.execute_` "PRAGMA user_version = 3")
                 eV3 <- withStorage (defaultStorageConfig v3Path) inspectStoragePragmas
                 eV3 `shouldBe` Left (UnsupportedSchemaVersion 3 currentSchemaVersion)
+            -- Verify direct v6 -> v7 migration adds client_request_id without data loss
+            withTempDbPath "migrate-v6.sqlite3" $ \ v6Path -> do
+                v6Str <- OS.decodeFS v6Path
+                SQLite.withConnection v6Str $ \ conn -> do
+                    SQLite.execute_ conn
+                        "CREATE TABLE users (\
+                        \ id TEXT PRIMARY KEY NOT NULL, username TEXT NOT NULL UNIQUE,\
+                        \ display_name TEXT, password_hash TEXT NOT NULL,\
+                        \ created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                    SQLite.execute_ conn
+                        "CREATE TABLE documents (\
+                        \ id TEXT PRIMARY KEY NOT NULL, owner_id TEXT NOT NULL,\
+                        \ title TEXT NOT NULL, body TEXT NOT NULL,\
+                        \ format TEXT NOT NULL, folder TEXT,\
+                        \ revision INTEGER NOT NULL DEFAULT 1,\
+                        \ created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT)"
+                    SQLite.execute_ conn
+                        "CREATE TABLE document_tags (document_id TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (document_id, tag))"
+                    SQLite.execute_ conn
+                        "CREATE TABLE document_revisions (\
+                        \ id TEXT PRIMARY KEY NOT NULL, document_id TEXT NOT NULL,\
+                        \ revision INTEGER NOT NULL, parent_revision_id TEXT,\
+                        \ title TEXT NOT NULL, format TEXT NOT NULL, diff TEXT NOT NULL,\
+                        \ content_hash TEXT NOT NULL, created_at TEXT NOT NULL, snapshot_body TEXT)"
+                    SQLite.execute_ conn
+                        "CREATE TABLE auth_rate_limits (\
+                        \ rate_key TEXT PRIMARY KEY NOT NULL, failure_count INTEGER NOT NULL,\
+                        \ locked_until TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                    SQLite.execute_ conn "PRAGMA user_version = 6"
+                v6Pragmas <- mustRight =<< withStorage (defaultStorageConfig v6Path) inspectStoragePragmas
+                v6Pragmas.userVersion `shouldBe` currentSchemaVersion
+                v6Owner <- mustRight =<< withStorage (defaultStorageConfig v6Path) (\ h -> Right <$> seedUser h "user-v6" "v6_user")
+                v6Doc1 <- mustRight =<< withStorage (defaultStorageConfig v6Path) (\ h -> createDocumentWithIdempotency h v6Owner (Just "v6-idem-1") defaultCreateDocumentRequest)
+                v6Doc2 <- mustRight =<< withStorage (defaultStorageConfig v6Path) (\ h -> createDocumentWithIdempotency h v6Owner (Just "v6-idem-1") defaultCreateDocumentRequest)
+                v6Doc2.id `shouldBe` v6Doc1.id
 
     it "allows non-blocking WAL reads during active write locks while writers wait up to busy_timeout" $
         withTempDbPath "lock.sqlite3" $ \ dbPath -> do
@@ -540,6 +577,7 @@ documentCrudSpec = describe "Document CRUD operations" $ do
                     , folder       = Nothing
                     , tags         = emptyTagSet
                     , baseRevision = Nothing
+                    , baseUpdatedAt = Nothing
                     }
             eUpdate <- updateDocumentAt storage ownerId created.id (utcAt 2026 11 20 9 0 0 0) badUpdate
             eUpdate `shouldBe`
@@ -560,6 +598,7 @@ documentCrudSpec = describe "Document CRUD operations" $ do
                     , folder       = Nothing
                     , tags         = emptyTagSet
                     , baseRevision = Nothing
+                    , baseUpdatedAt = Nothing
                     }
             updateDocumentAt storage ownerId missingId (utcAt 2026 11 20 9 0 0 0) req
                 `shouldReturnEq` Left (DocumentNotFound missingId)
@@ -592,6 +631,7 @@ documentCrudSpec = describe "Document CRUD operations" $ do
                 , folder       = Nothing
                 , tags         = tags2
                 , baseRevision = Nothing
+                , baseUpdatedAt = Nothing
                 }
             updated.title `shouldBe` title2
             updated.body `shouldBe` DocumentBody "after"
@@ -614,6 +654,7 @@ documentCrudSpec = describe "Document CRUD operations" $ do
                 , folder       = Just folder1
                 , tags         = emptyTagSet
                 , baseRevision = Nothing
+                , baseUpdatedAt = Nothing
                 }
             updatedNow.title `shouldBe` title3
             updatedNow.createdAt `shouldBe` t1
@@ -655,6 +696,7 @@ trashLifecycleSpec = describe "Trash, restore, and permanent delete lifecycle" $
                 , folder       = Nothing
                 , tags         = emptyTagSet
                 , baseRevision = Nothing
+                , baseUpdatedAt = Nothing
                 }
             eUpdate `shouldBe` Left (DocumentInTrash docId)
 
@@ -903,6 +945,7 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
                 , folder       = c1.folder
                 , tags         = c1.tags
                 , baseRevision = Just c1.revision
+                , baseUpdatedAt = Nothing
                 }
             _  <- mustRight =<< updateDocumentAt storage ownerId c2.id (utcAt 2026 11 20 12 0 0 0) UpdateDocumentRequest
                 { title        = c2.title
@@ -911,6 +954,7 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
                 , folder       = c2.folder
                 , tags         = c2.tags
                 , baseRevision = Just c2.revision
+                , baseUpdatedAt = Nothing
                 }
 
             let listIds :: DocumentSortOrder -> IO [DocumentId]
@@ -982,6 +1026,7 @@ ownerIsolationSpec = describe "Multi-user document and metadata owner isolation"
                     , folder       = Nothing
                     , tags         = emptyTagSet
                     , baseRevision = Nothing
+                    , baseUpdatedAt = Nothing
                     }
             withStorage cfg (\ h -> getDocument h bobId aliceActive.id) `shouldReturnEq` Left (DocumentNotFound aliceActive.id)
             withStorage cfg (\ h -> getDocument h bobId aliceTrashed.id) `shouldReturnEq` Left (DocumentNotFound aliceTrashed.id)
@@ -1043,6 +1088,78 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
             eTags `shouldSatisfy` isCorruptedData
             eFolders <- withStorage cfg (`listFolders` ownerId)
             eFolders `shouldSatisfy` isCorruptedData
+
+    it "enforces idempotent creation per owner, detects stale metadata-only updates via base_updated_at, and marks DocumentInTrash field" $
+        withInMemory $ \ storage -> do
+            aliceId <- seedUser storage "user-m15-alice" "m15_alice"
+            bobId <- seedUser storage "user-m15-bob" "m15_bob"
+            let t1 :: UTCTime
+                t1 = utcAt 2026 11 23 10 0 0 0
+
+                t2 :: UTCTime
+                t2 = utcAt 2026 11 23 10 1 0 0
+
+                t3 :: UTCTime
+                t3 = utcAt 2026 11 23 10 2 0 0
+            title1 <- mustRight (mkDocumentTitle "冪等テスト")
+            folder1 <- mustRight (mkFolderPath "work/a")
+            folder2 <- mustRight (mkFolderPath "work/b")
+            tags1 <- mustRight (mkTagSetFromTexts ["t1"])
+            tags2 <- mustRight (mkTagSetFromTexts ["t1", "t2"])
+
+            -- 1. Idempotency-Key deduplicates per owner without blocking other owners
+            created1 <- mustRight =<< createDocumentWithIdempotency storage aliceId (Just "local-12345-1") CreateDocumentRequest
+                { title  = title1
+                , body   = DocumentBody "初稿"
+                , format = FormatMarkdown
+                , folder = Just folder1
+                , tags   = tags1
+                }
+            replayed <- mustRight =<< createDocumentWithIdempotency storage aliceId (Just "local-12345-1") CreateDocumentRequest
+                { title  = title1
+                , body   = DocumentBody "再送"
+                , format = FormatMarkdown
+                , folder = Just folder1
+                , tags   = tags1
+                }
+            replayed.id `shouldBe` created1.id
+            replayed.body `shouldBe` DocumentBody "初稿"
+
+            bobCreated <- mustRight =<< createDocumentWithIdempotency storage bobId (Just "local-12345-1") CreateDocumentRequest
+                { title  = title1
+                , body   = DocumentBody "Bob文書"
+                , format = FormatMarkdown
+                , folder = Nothing
+                , tags   = emptyTagSet
+                }
+            (bobCreated.id /= created1.id) `shouldBe` True
+
+            -- 2. Metadata-only update keeps revision at r1 while advancing updated_at; stale base_updated_at returns RevisionConflict
+            doc0 <- seedDoc storage aliceId "doc-meta-lock" t1 "メタロック" "本文" (Just "work/a") ["t1"]
+            docMetaUpdated <- mustRight =<< updateDocumentAt storage aliceId doc0.id t2 UpdateDocumentRequest
+                { title         = doc0.title
+                , body          = doc0.body
+                , format        = doc0.format
+                , folder        = Just folder2
+                , tags          = tags2
+                , baseRevision  = Just doc0.revision
+                , baseUpdatedAt = Just doc0.updatedAt
+                }
+            docMetaUpdated.revision `shouldBe` doc0.revision
+            docMetaUpdated.updatedAt `shouldBe` t2
+            eStaleMeta <- updateDocumentAt storage aliceId doc0.id t3 UpdateDocumentRequest
+                { title         = doc0.title
+                , body          = DocumentBody "他端末からの本文編集"
+                , format        = doc0.format
+                , folder        = Just folder1
+                , tags          = tags1
+                , baseRevision  = Just doc0.revision
+                , baseUpdatedAt = Just doc0.updatedAt
+                }
+            eStaleMeta `shouldBe` Left (RevisionConflict doc0.id doc0.revision doc0.revision)
+
+            -- 3. DocumentInTrash maps to ApiError with field = Just "deleted_at"
+            (storageErrorToApiError (DocumentInTrash doc0.id)).field `shouldBe` Just "deleted_at"
 
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do

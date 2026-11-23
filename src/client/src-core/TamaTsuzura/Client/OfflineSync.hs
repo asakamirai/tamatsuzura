@@ -15,10 +15,12 @@ module TamaTsuzura.Client.OfflineSync
     , toCachedDocumentSummary
     , maxInMemoryCachedDocs
     , insertCachedDocumentLru
+    , BaseMetadataSnapshot(..)
     , PendingSyncSave(..)
     , ConflictKind(..)
     , SyncConflict(..)
     , SyncStatus(..)
+    , TabSyncEvent(..)
     , ThemeMode(..)
     , EditorFontSize(..)
     , DisplaySettings(..)
@@ -39,6 +41,8 @@ module TamaTsuzura.Client.OfflineSync
     , decodePendingSyncSaveListJson
     , encodeSyncConflictJson
     , decodeSyncConflictListJson
+    , encodeTabSyncEventJson
+    , decodeTabSyncEventJson
     , decodeStoreWriteJson
       -- * 純粋な同期キュー・ローカル仮 ID・オフライン検索・競合判定ロジック
     , localDocumentIdPrefix
@@ -58,6 +62,7 @@ module TamaTsuzura.Client.OfflineSync
     , filterCachedSummariesSorted
     , sortDocumentSummaries
     , isConflictError
+    , isDocumentInTrashError
     , isMergeableConflict
     , isNetworkError
     , isNotFoundError
@@ -66,8 +71,10 @@ module TamaTsuzura.Client.OfflineSync
     , browserOfflineStore
     , noopOfflineStore
     , networkStatusSub
+    , tabSyncEventsSub
     ) where
 
+import           Control.Applicative           ((<|>))
 import           Data.Aeson                    (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson                    as Aeson
 import qualified Data.ByteString.Lazy          as LazyBS
@@ -253,9 +260,30 @@ insertCachedDocumentLru maxEntries protectedIds accessOrder nextTick item curren
                     , foldl' (flip Map.delete) updatedOrder victims
                     )
 
+-- | 編集開始時点のフォルダ・タグの共通祖先スナップショット。
+-- 3-way マージ時のメタデータ自動解決（サーバ側のみ変更されたフォルダ・タグの保護）に用いる。
+data BaseMetadataSnapshot = BaseMetadataSnapshot
+    { folder :: !(Maybe FolderPath)
+      -- ^ 編集開始時点のフォルダパス
+    , tags   :: !TagSet
+      -- ^ 編集開始時点のタグ集合
+    } deriving (Eq, Show)
+
+instance ToJSON BaseMetadataSnapshot where
+    toJSON bm = Aeson.object
+        [ "folder" Aeson..= bm.folder
+        , "tags"   Aeson..= bm.tags
+        ]
+
+instance FromJSON BaseMetadataSnapshot where
+    parseJSON = Aeson.withObject "BaseMetadataSnapshot" $ \ obj ->
+        BaseMetadataSnapshot
+            <$> obj Aeson..:? "folder"
+            <*> obj Aeson..:  "tags"
+
 -- | オフライン中またはネットワーク断時に明示的保存された未同期の変更レコード。
 -- 同一文書へ複数回保存された場合は最新内容へ集約しつつ、最初に編集を開始した
--- サーバ確定リビジョン番号 ('baseRevision') を保持することで、
+-- サーバ確定リビジョン番号 ('baseRevision') および更新日時 ('baseUpdatedAt') を保持することで、
 -- オンライン復帰時の 409 Conflict 検出 (楽観的排他) を確実に機能させる。
 data PendingSyncSave = PendingSyncSave
     { docId         :: !DocumentId
@@ -274,6 +302,10 @@ data PendingSyncSave = PendingSyncSave
       -- ^ 保存予定のタグ集合
     , baseRevision  :: !RevisionNumber
       -- ^ 同期時の楽観的排他検証に用いる期待リビジョン番号 (@base_revision@)
+    , baseUpdatedAt :: !(Maybe UTCTime)
+      -- ^ 同期時の楽観的排他検証に用いる期待更新日時 (@base_updated_at@、メタデータのみ更新の競合検出用)
+    , baseMetadata  :: !(Maybe BaseMetadataSnapshot)
+      -- ^ 編集開始時点のフォルダ・タグ共通祖先スナップショット (3-way メタデータ自動解決用)
     , isLocalCreate :: !Bool
       -- ^ オフラインで新規作成された未登録文書か (@True@ なら同期時に @POST /api/documents@ を実行し ID を付け替える)
     , queuedAt      :: !UTCTime
@@ -290,6 +322,8 @@ instance ToJSON PendingSyncSave where
         , "folder"        Aeson..= ps.folder
         , "tags"          Aeson..= ps.tags
         , "baseRevision"  Aeson..= ps.baseRevision
+        , "baseUpdatedAt" Aeson..= ps.baseUpdatedAt
+        , "baseMetadata"  Aeson..= ps.baseMetadata
         , "isLocalCreate" Aeson..= ps.isLocalCreate
         , "queuedAt"      Aeson..= ps.queuedAt
         ]
@@ -305,15 +339,19 @@ instance FromJSON PendingSyncSave where
             <*> obj Aeson..:? "folder"
             <*> obj Aeson..:  "tags"
             <*> obj Aeson..:  "baseRevision"
+            <*> obj Aeson..:? "baseUpdatedAt"
+            <*> obj Aeson..:? "baseMetadata"
             <*> obj Aeson..:? "isLocalCreate" Aeson..!= False
             <*> obj Aeson..:  "queuedAt"
 
 -- | 同期退避 ('SyncConflict') の原因種別。
--- HTTP 404 (サーバ文書削除済み) や恒久 4xx 拒否では 3-way マージ対象のサーバ文書や
--- 共通祖先が存在しないため、UI の 3-way マージボタン制御に用いる。
+-- HTTP 404 (サーバ文書削除済み)・ゴミ箱移動済み 409・恒久 4xx 拒否では 3-way マージ対象の稼働中サーバ文書や
+-- 共通祖先が存在しないため、UI の 3-way マージボタンや案内文言の制御に用いる。
 data ConflictKind
     = ConflictRevisionMismatch
-      -- ^ HTTP 409 Conflict (サーバ側リビジョン更新による競合。3-way マージ可能)
+      -- ^ HTTP 409 Conflict (サーバ側リビジョン・メタデータ更新による競合。3-way マージ可能)
+    | ConflictInTrash
+      -- ^ HTTP 409 Conflict (他端末等でゴミ箱へ移動済み。ゴミ箱から復元または別文書救出が必要)
     | ConflictServerNotFound
       -- ^ HTTP 404 Not Found (サーバ側文書削除済み。3-way マージ不可、別文書救出のみ可)
     | ConflictPermanentRejected
@@ -322,12 +360,14 @@ data ConflictKind
 
 instance ToJSON ConflictKind where
     toJSON ConflictRevisionMismatch  = Aeson.String "revision_mismatch"
+    toJSON ConflictInTrash           = Aeson.String "in_trash"
     toJSON ConflictServerNotFound    = Aeson.String "server_not_found"
     toJSON ConflictPermanentRejected = Aeson.String "permanent_rejected"
 
 instance FromJSON ConflictKind where
     parseJSON = Aeson.withText "ConflictKind" $ \case
         "revision_mismatch"  -> pure ConflictRevisionMismatch
+        "in_trash"           -> pure ConflictInTrash
         "server_not_found"   -> pure ConflictServerNotFound
         "permanent_rejected" -> pure ConflictPermanentRejected
         _                    -> pure ConflictRevisionMismatch
@@ -385,6 +425,71 @@ data SyncStatus
     | SyncConflictDetected !Int
       -- ^ 競合退避された変更が存在する (件数)
     deriving (Eq, Show)
+
+-- | 同一ブラウザ上の他タブ間で @BroadcastChannel@ を介して交換する同期イベント。
+-- オンライン復帰時の重複 @POST@・偽 409・同時編集時の無警告上書きを防止する。
+data TabSyncEvent
+    = TabDocSaved !UserId !(Maybe DocumentId) !DocumentId !RevisionNumber
+      -- ^ 他タブが文書をサーバへ保存・同期完了した (所有者, 昇格前ローカル ID, 確定文書 ID, 確定リビジョン)
+    | TabDocDeleted !UserId !DocumentId
+      -- ^ 他タブが文書をゴミ箱移動または完全削除した (所有者, 文書 ID)
+    | TabPendingUpdated !UserId
+      -- ^ 他タブが未同期キューまたは競合退避を更新した (所有者)
+    | TabSyncLockReleased !UserId
+      -- ^ 他タブが排他同期ロックを解放した (待機中タブの再試行トリガ用)
+    deriving (Eq, Show)
+
+instance ToJSON TabSyncEvent where
+    toJSON (TabDocSaved uid mOldId docId rev) = Aeson.object
+        [ "type"      Aeson..= ("doc_saved" :: Text)
+        , "ownerId"   Aeson..= uid
+        , "oldDocId"  Aeson..= mOldId
+        , "docId"     Aeson..= docId
+        , "revision"  Aeson..= rev
+        ]
+    toJSON (TabDocDeleted uid docId) = Aeson.object
+        [ "type"    Aeson..= ("doc_deleted" :: Text)
+        , "ownerId" Aeson..= uid
+        , "docId"   Aeson..= docId
+        ]
+    toJSON (TabPendingUpdated uid) = Aeson.object
+        [ "type"    Aeson..= ("pending_updated" :: Text)
+        , "ownerId" Aeson..= uid
+        ]
+    toJSON (TabSyncLockReleased uid) = Aeson.object
+        [ "type"    Aeson..= ("sync_lock_released" :: Text)
+        , "ownerId" Aeson..= uid
+        ]
+
+instance FromJSON TabSyncEvent where
+    parseJSON = Aeson.withObject "TabSyncEvent" $ \ obj -> do
+        evType <- obj Aeson..: ("type" :: Aeson.Key)
+        case (evType :: Text) of
+            "doc_saved" ->
+                TabDocSaved
+                    <$> obj Aeson..:  "ownerId"
+                    <*> obj Aeson..:? "oldDocId"
+                    <*> obj Aeson..:  "docId"
+                    <*> obj Aeson..:  "revision"
+            "doc_deleted" ->
+                TabDocDeleted
+                    <$> obj Aeson..: "ownerId"
+                    <*> obj Aeson..: "docId"
+            "pending_updated" ->
+                TabPendingUpdated <$> obj Aeson..: "ownerId"
+            "sync_lock_released" ->
+                TabSyncLockReleased <$> obj Aeson..: "ownerId"
+            other ->
+                fail ("Unknown TabSyncEvent type: " <> Txt.unpack other)
+
+-- | 'TabSyncEvent' を JSON 文字列へエンコードする。
+encodeTabSyncEventJson :: TabSyncEvent -> Text
+encodeTabSyncEventJson =
+    TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode
+
+-- | JSON 文字列から 'TabSyncEvent' をデコードする。
+decodeTabSyncEventJson :: Text -> Maybe TabSyncEvent
+decodeTabSyncEventJson = Aeson.decodeStrict' . TxtEnc.encodeUtf8
 
 -- | UI の配色テーマ設定。
 data ThemeMode
@@ -561,6 +666,12 @@ data OfflineStore = OfflineStore
       -- ^ ユーザー別の有効拡張機能設定を IndexedDB へ永続化する
     , loadUserExtensionPrefs      :: !(UserId -> IO (Either Text (Maybe (Set ExtensionId))))
       -- ^ ユーザー別の有効拡張機能設定を IndexedDB から読み込む
+    , acquireSyncLock             :: !(UserId -> IO Bool)
+      -- ^ タブ間の排他同期ロック取得を試みる (@True@ なら本タブが同期を実行可能)
+    , releaseSyncLock             :: !(IO ())
+      -- ^ 保持中のタブ間排他同期ロックを解放する
+    , broadcastTabEvent           :: !(TabSyncEvent -> IO ())
+      -- ^ 同一オリジンの他タブへ同期・保存イベントを通知する
     }
 
 -- | 'CachedAuthProfile' を JSFFI 送信用の UTF-8 JSON テキストへエンコードする。
@@ -742,6 +853,8 @@ enqueuePendingSave incoming queue =
                 , folder        = incoming.folder
                 , tags          = incoming.tags
                 , baseRevision  = prev.baseRevision
+                , baseUpdatedAt = prev.baseUpdatedAt <|> incoming.baseUpdatedAt
+                , baseMetadata  = prev.baseMetadata <|> incoming.baseMetadata
                 , isLocalCreate = prev.isLocalCreate || incoming.isLocalCreate
                 , queuedAt      = incoming.queuedAt
                 }
@@ -799,15 +912,16 @@ buildSyncCreateRequest ps = CreateDocumentRequest
     , tags   = ps.tags
     }
 
--- | 'PendingSyncSave' から楽観的排他チェック (@base_revision@) 付きの 'UpdateDocumentRequest' を構築する。
+-- | 'PendingSyncSave' から楽観的排他チェック (@base_revision@ / @base_updated_at@) 付きの 'UpdateDocumentRequest' を構築する。
 buildSyncUpdateRequest :: PendingSyncSave -> UpdateDocumentRequest
 buildSyncUpdateRequest ps = UpdateDocumentRequest
-    { title        = ps.title
-    , body         = ps.body
-    , format       = ps.format
-    , folder       = ps.folder
-    , tags         = ps.tags
-    , baseRevision = Just ps.baseRevision
+    { title         = ps.title
+    , body          = ps.body
+    , format        = ps.format
+    , folder        = ps.folder
+    , tags          = ps.tags
+    , baseRevision  = Just ps.baseRevision
+    , baseUpdatedAt = ps.baseUpdatedAt
     }
 
 -- | 競合退避された 'SyncConflict' を別名の新規文書として安全に救出するための 'CreateDocumentRequest' を構築する。
@@ -982,6 +1096,15 @@ isConflictError (ClientHttpError status _) =
     status == 409
 isConflictError _ = False
 
+-- | エラーがゴミ箱移動済み文書への編集拒否 (@DocumentInTrash@ 409) に該当するか判定する。
+isDocumentInTrashError :: ApiClientError -> Bool
+isDocumentInTrashError (ClientApiError status apiErr) =
+    (status == 409 || apiErr.code == ErrConflict)
+        && ( apiErr.field == Just "deleted_at"
+                || Txt.isInfixOf "in trash" (Txt.toLower apiErr.message)
+           )
+isDocumentInTrashError _ = False
+
 -- | エラーがネットワーク切断・到達不能のトランスポートエラーに該当するか判定する。
 isNetworkError :: ApiClientError -> Bool
 isNetworkError ClientNetworkError{} = True
@@ -1033,6 +1156,9 @@ noopOfflineStore = OfflineStore
     , saveDisplaySettings         = \ _ -> pure ()
     , putUserExtensionPrefs       = \ _ _ -> pure ()
     , loadUserExtensionPrefs      = \ _ -> pure (Right Nothing)
+    , acquireSyncLock             = \ _ -> pure True
+    , releaseSyncLock             = pure ()
+    , broadcastTabEvent           = \ _ -> pure ()
     }
 
 #ifdef WASM
@@ -1123,6 +1249,22 @@ foreign import javascript safe
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadUserExtPrefs === 'function') { return await globalThis.__tamatsuzuraOffline.loadUserExtPrefs($1); } return JSON.stringify({ ok: true, prefs: null }); })()"
     jsLoadUserExtPrefs :: JSVal -> IO JSVal
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.acquireSyncLock === 'function') { return Boolean(await globalThis.__tamatsuzuraOffline.acquireSyncLock($1)); } return true; })()"
+    jsAcquireSyncLock :: JSVal -> IO Bool
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.releaseSyncLock === 'function') { globalThis.__tamatsuzuraOffline.releaseSyncLock(); }"
+    jsReleaseSyncLock :: IO ()
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.broadcastTabEvent === 'function') { globalThis.__tamatsuzuraOffline.broadcastTabEvent($1); }"
+    jsBroadcastTabEvent :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeTabEvents === 'function') { globalThis.__tamatsuzuraOffline.subscribeTabEvents($1); }"
+    jsSubscribeTabEvents :: JSVal -> IO ()
 #endif
 
 -- | ブラウザの IndexedDB / ネットワーク状態ブリッジを用いる標準 'OfflineStore'。
@@ -1151,8 +1293,20 @@ browserOfflineStore = OfflineStore
     , saveDisplaySettings         = saveDisplaySettingsBrowser
     , putUserExtensionPrefs       = putUserExtPrefsBrowser
     , loadUserExtensionPrefs      = loadUserExtPrefsBrowser
+    , acquireSyncLock             = acquireSyncLockBrowser
+    , releaseSyncLock             = jsReleaseSyncLock
+    , broadcastTabEvent           = broadcastTabEventBrowser
     }
   where
+    acquireSyncLockBrowser :: UserId -> IO Bool
+    acquireSyncLockBrowser uid = do
+        uidVal <- toJSVal (toText uid)
+        jsAcquireSyncLock uidVal
+
+    broadcastTabEventBrowser :: TabSyncEvent -> IO ()
+    broadcastTabEventBrowser ev = do
+        evVal <- toJSVal (encodeTabSyncEventJson ev)
+        jsBroadcastTabEvent evVal
     loadDisplaySettingsBrowser :: IO DisplaySettings
     loadDisplaySettingsBrowser = do
         rawVal  <- jsLoadDisplaySettings
@@ -1297,4 +1451,18 @@ networkStatusSub toAction sink _getModel = do
     jsSubscribeNetwork cb
 #else
 networkStatusSub _toAction _sink _getModel = pure ()
+#endif
+
+-- | 他タブからの @BroadcastChannel@ 同期イベントを購読する Miso Subscription。
+tabSyncEventsSub :: (TabSyncEvent -> action) -> Sub model action
+#ifdef WASM
+tabSyncEventsSub toAction sink _getModel = do
+    cb <- asyncCallback1 $ \ rawVal -> do
+        mTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        case mTxt >>= decodeTabSyncEventJson of
+            Just ev -> sink (toAction ev)
+            Nothing -> pure ()
+    jsSubscribeTabEvents cb
+#else
+tabSyncEventsSub _toAction _sink _getModel = pure ()
 #endif

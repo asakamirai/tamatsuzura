@@ -218,6 +218,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , folder       = Just folder1
                 , tags         = tags1
                 , baseRevision = Just initialRevisionNumber
+                , baseUpdatedAt = Nothing
                 }
             r2 <- mustRight (mkRevisionNumber 2)
             d2.revision `shouldBe` r2
@@ -230,6 +231,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , folder       = Just folder2
                 , tags         = tags2
                 , baseRevision = Just r2
+                , baseUpdatedAt = Nothing
                 }
             d2Meta.revision `shouldBe` r2
             d2Meta.folder `shouldBe` Just folder2
@@ -243,6 +245,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , folder       = Just folder2
                 , tags         = tags2
                 , baseRevision = Just initialRevisionNumber
+                , baseUpdatedAt = Nothing
                 }
             eConflict `shouldBe` Left (RevisionConflict docId initialRevisionNumber r2)
 
@@ -254,6 +257,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , folder       = Just folder2
                 , tags         = tags2
                 , baseRevision = Just r2
+                , baseUpdatedAt = Nothing
                 }
             r3 <- mustRight (mkRevisionNumber 3)
             d3.revision `shouldBe` r3
@@ -339,6 +343,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , folder       = Just folderLatest
                 , tags         = tagsLatest
                 , baseRevision = Nothing
+                , baseUpdatedAt = Nothing
                 }
             r2 <- mustRight (mkRevisionNumber 2)
             r3 <- mustRight (mkRevisionNumber 3)
@@ -414,6 +419,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                     , folder       = Nothing
                     , tags         = emptyTagSet
                     , baseRevision = Nothing
+                    , baseUpdatedAt = Nothing
                     }
                 _ <- mustRight =<< updateDocumentAt h ownerId docCascade ts3 UpdateDocumentRequest
                     { title        = emptyDocumentTitle
@@ -422,6 +428,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                     , folder       = Nothing
                     , tags         = emptyTagSet
                     , baseRevision = Nothing
+                    , baseUpdatedAt = Nothing
                     }
                 _ <- mustRight =<< softDeleteDocumentAt h ownerId docCascade ts3
                 permanentDeleteDocument h ownerId docCascade)
@@ -452,6 +459,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                     , folder       = Nothing
                     , tags         = emptyTagSet
                     , baseRevision = Nothing
+                    , baseUpdatedAt = Nothing
                     })
             SQLite.withConnection dbStr $ \ conn ->
                 SQLite.execute
@@ -585,6 +593,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , folder       = Nothing
                 , tags         = emptyTagSet
                 , baseRevision = Nothing
+                , baseUpdatedAt = Nothing
                 })
             _ <- mustRight =<< withStorage baseCfg (\ h -> updateDocumentAt h ownerId docId ts3 UpdateDocumentRequest
                 { title        = emptyDocumentTitle
@@ -593,6 +602,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , folder       = Nothing
                 , tags         = emptyTagSet
                 , baseRevision = Nothing
+                , baseUpdatedAt = Nothing
                 })
 
             -- sqlite-simple の withConnection には OsPath 版がないためロック検証時のみ String へ変換する
@@ -675,6 +685,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                         , folder       = Nothing
                         , tags         = emptyTagSet
                         , baseRevision = Nothing
+                        , baseUpdatedAt = Nothing
                         })
                     pure ()
                 )

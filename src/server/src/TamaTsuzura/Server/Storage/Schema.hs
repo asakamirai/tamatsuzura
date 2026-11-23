@@ -69,9 +69,10 @@ newtype StorageHandle = StorageHandle
 -- | 本バイナリが期待・サポートする SQLite スキーマバージョン (@PRAGMA user_version@)。
 -- v4 で @documents.revision@ 列および追記型差分履歴テーブル @document_revisions@ を追加し、
 -- v5 でリビジョンチェックポイント用の @document_revisions.snapshot_body@ 列および部分インデックスを追加し、
--- v6 で CGI 互換ブルートフォース防御テーブル @auth_rate_limits@ を追加した。
+-- v6 で CGI 互換ブルートフォース防御テーブル @auth_rate_limits@ を追加し、
+-- v7 でオフライン新規作成の冪等同期用 @documents.client_request_id@ 列および部分一意インデックスを追加した。
 currentSchemaVersion :: Int
-currentSchemaVersion = 6
+currentSchemaVersion = 7
 
 -- | 新規に開いた SQLite 接続へ CGI / Warp 運用で必須の PRAGMA 設定を適用する。
 -- ロック競合時に後続 PRAGMA 自体が即座に @SQLITE_BUSY@ とならないよう、
@@ -115,7 +116,7 @@ configureConnection cfg conn = catchSqliteErrors $ do
 -- | データベーススキーマを冪等に初期化および段階マイグレーションする。
 -- 読み取り専用リクエストが不要な書き込みロックを取らないよう、まずトランザクション外で
 -- @PRAGMA user_version@ を確認する (ダブルチェックロッキング)。
--- 未初期化 (@0@) または移行対象バージョン (@4@ / @5@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
+-- 未初期化 (@0@) または移行対象バージョン (@4@ / @5@ / @6@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
 -- 再確認した上で初期スキーマ作成または段階マイグレーションを原子的に適用する。
 initializeSchema :: SQLite.Connection -> IO (Either StorageError ())
 initializeSchema conn = catchSqliteErrors $ do
@@ -125,7 +126,7 @@ initializeSchema conn = catchSqliteErrors $ do
         Right version
             | version == currentSchemaVersion ->
                 pure (Right ())
-            | version == 0 || version == 4 || version == 5 ->
+            | version == 0 || version == 4 || version == 5 || version == 6 ->
                 withImmediateTransaction conn $ do
                     eRechecked <- readSingleIntPragma conn "PRAGMA user_version"
                     case eRechecked of
@@ -137,9 +138,14 @@ initializeSchema conn = catchSqliteErrors $ do
                             | rechecked == 4 -> do
                                 migrateV4ToV5 conn
                                 migrateV5ToV6 conn
+                                migrateV6ToV7 conn
                                 pure (Right ())
                             | rechecked == 5 -> do
                                 migrateV5ToV6 conn
+                                migrateV6ToV7 conn
+                                pure (Right ())
+                            | rechecked == 6 -> do
+                                migrateV6ToV7 conn
                                 pure (Right ())
                             | rechecked == currentSchemaVersion ->
                                 pure (Right ())
@@ -312,6 +318,7 @@ applyInitialSchema conn = do
     SQLite.execute_ conn createDocumentRevisionsTableSql
     SQLite.execute_ conn createOwnerDeletedUpdatedIndexSql
     SQLite.execute_ conn createOwnerFolderIndexSql
+    SQLite.execute_ conn createOwnerClientRequestIdIndexSql
     SQLite.execute_ conn createTagIndexSql
     SQLite.execute_ conn createRevisionsParentIndexSql
     SQLite.execute_ conn createRevisionsCheckpointIndexSql
@@ -324,7 +331,7 @@ applyInitialSchema conn = do
 -- | v4 スキーマから v5 スキーマへ既存データを無損失で段階マイグレーションする。
 migrateV4ToV5 :: SQLite.Connection -> IO ()
 migrateV4ToV5 conn = do
-    hasSnapshotCol <- hasSnapshotBodyColumn conn
+    hasSnapshotCol <- hasTableColumn conn "document_revisions" "snapshot_body"
     unless hasSnapshotCol $
         SQLite.execute_ conn "ALTER TABLE document_revisions ADD COLUMN snapshot_body TEXT"
     SQLite.execute_ conn createRevisionsCheckpointIndexSql
@@ -335,6 +342,15 @@ migrateV5ToV6 :: SQLite.Connection -> IO ()
 migrateV5ToV6 conn = do
     SQLite.execute_ conn createAuthRateLimitsTableSql
     SQLite.execute_ conn createAuthRateLimitsLockedIndexSql
+    SQLite.execute_ conn "PRAGMA user_version = 6"
+
+-- | v6 スキーマから v7 スキーマへオフライン新規作成の冪等同期用列および部分一意インデックスを追加する。
+migrateV6ToV7 :: SQLite.Connection -> IO ()
+migrateV6ToV7 conn = do
+    hasClientReqCol <- hasTableColumn conn "documents" "client_request_id"
+    unless hasClientReqCol $
+        SQLite.execute_ conn "ALTER TABLE documents ADD COLUMN client_request_id TEXT"
+    SQLite.execute_ conn createOwnerClientRequestIdIndexSql
     SQLite.execute_ conn (SQLite.Query ("PRAGMA user_version = " <> Txt.pack (show currentSchemaVersion)))
 
 createAuthRateLimitsTableSql :: SQLite.Query
@@ -351,11 +367,11 @@ createAuthRateLimitsLockedIndexSql =
     "CREATE INDEX IF NOT EXISTS idx_auth_rate_limits_updated_at\
     \ ON auth_rate_limits (updated_at)"
 
-hasSnapshotBodyColumn :: SQLite.Connection -> IO Bool
-hasSnapshotBodyColumn conn = do
-    rows <- SQLite.query_ conn "PRAGMA table_info(document_revisions)"
+hasTableColumn :: SQLite.Connection -> Text -> Text -> IO Bool
+hasTableColumn conn tableName colName = do
+    rows <- SQLite.query_ conn (SQLite.Query ("PRAGMA table_info(" <> tableName <> ")"))
         :: IO [(Int, Text, Text, Int, Maybe Text, Int)]
-    pure (any (\ (_, name, _, _, _, _) -> name == "snapshot_body") rows)
+    pure (any (\ (_, name, _, _, _, _) -> name == colName) rows)
 
 createDocumentsTableSql :: SQLite.Query
 createDocumentsTableSql =
@@ -370,6 +386,7 @@ createDocumentsTableSql =
     \ created_at TEXT NOT NULL,\
     \ updated_at TEXT NOT NULL,\
     \ deleted_at TEXT,\
+    \ client_request_id TEXT,\
     \ FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE\
     \)"
 
@@ -437,6 +454,11 @@ createOwnerFolderIndexSql :: SQLite.Query
 createOwnerFolderIndexSql =
     "CREATE INDEX IF NOT EXISTS idx_documents_owner_folder\
     \ ON documents (owner_id, folder) WHERE folder IS NOT NULL"
+
+createOwnerClientRequestIdIndexSql :: SQLite.Query
+createOwnerClientRequestIdIndexSql =
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_documents_owner_client_request_id\
+    \ ON documents (owner_id, client_request_id) WHERE client_request_id IS NOT NULL"
 
 createTagIndexSql :: SQLite.Query
 createTagIndexSql =

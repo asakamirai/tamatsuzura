@@ -684,17 +684,41 @@ handleListDocuments storageCfg sessionCtx mStatus mTag mFolder mIncludeSub mSear
 handleCreateDocument ::
        StorageConfig
     -> CsrfVerifiedSession
+    -> Maybe Text
     -> CreateDocumentRequest
     -> Handler Document
-handleCreateDocument storageCfg csrfSession req = do
+handleCreateDocument storageCfg csrfSession mRawIdempotencyKey req = do
     let ownerId :: UserId
         ownerId = csrfSession.authenticated.user.id
+    mIdempotencyKey <-
+        either
+            (Servant.throwError . apiErrorToServerError)
+            pure
+            (parseIdempotencyKeyHeader mRawIdempotencyKey)
     validatedReq <-
         either
             (Servant.throwError . apiErrorToServerError . validationErrorToApiError)
             pure
             (validateCreateDocumentRequest req)
-    runStorage storageCfg (\ handle -> Storage.createDocument handle ownerId validatedReq)
+    runStorage storageCfg (\ handle -> Storage.createDocumentWithIdempotency handle ownerId mIdempotencyKey validatedReq)
+  where
+    parseIdempotencyKeyHeader :: Maybe Text -> Either ApiError (Maybe Text)
+    parseIdempotencyKeyHeader Nothing = Right Nothing
+    parseIdempotencyKeyHeader (Just rawKey) =
+        let trimmed :: Text
+            trimmed = Txt.strip rawKey
+        in  if Txt.null trimmed
+                then Right Nothing
+                else if Txt.length trimmed <= 64 && Txt.all isKeyChar trimmed
+                    then Right (Just trimmed)
+                    else Left ApiError
+                        { code    = ErrValidation
+                        , message = "Idempotency-Key must be 1 to 64 ASCII alphanumeric, hyphen, or underscore characters"
+                        , field   = Just "Idempotency-Key"
+                        }
+
+    isKeyChar :: Char -> Bool
+    isKeyChar ch = (Char.isAscii ch && Char.isAlphaNum ch) || ch == '-' || ch == '_'
 
 handleGetDocument ::
        StorageConfig

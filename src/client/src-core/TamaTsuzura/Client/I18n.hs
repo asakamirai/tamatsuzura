@@ -89,8 +89,14 @@ data UiMessages = UiMessages
       -- ^ 競合退避レコードを破棄するボタンラベル
     , errSyncConflictReason      :: !Text
       -- ^ 409 競合退避時の標準理由文言
+    , errSyncInTrashReason       :: !Text
+      -- ^ ゴミ箱移動済み文書 (DocumentInTrash 409) への保存失敗時の退避理由文言
     , errSyncNotFoundReason      :: !Text
       -- ^ 404 同期失敗による退避時の標準理由文言
+    , noticeOtherTabUpdated      :: !Text
+      -- ^ 他タブで現在編集中の文書が更新されたことを知らせる注意通知
+    , noticeOtherTabDeleted      :: !Text
+      -- ^ 他タブで現在開いている文書が削除されたことを知らせる注意通知
     , errSyncPermanentPrefix     :: !Text
       -- ^ 4xx 恒久エラーによる安全退避時の理由接頭辞
     , errOfflinePersistPrefix    :: !Text
@@ -726,7 +732,10 @@ jaMessages = UiMessages
     , actionApplyConflictLocal   = "退避内容をエディタへ反映"
     , actionDismissConflict      = "退避を破棄"
     , errSyncConflictReason      = "サーバ側でリビジョンが更新されているため上書きせず退避しました。"
+    , errSyncInTrashReason       = "この文書は他端末等でゴミ箱へ移動されているため保存できませんでした。ゴミ箱から復元するか、別文書として救出してください。"
     , errSyncNotFoundReason      = "対象文書がサーバ上に見つからないためローカル変更を退避しました。"
+    , noticeOtherTabUpdated      = "別のタブでこの文書が更新されました。上書きを防ぐため、保存前に内容を確認してください。"
+    , noticeOtherTabDeleted      = "別のタブでこの文書が削除されました。"
     , errSyncPermanentPrefix     = "サーバで変更が拒否されたため安全に退避しました: "
     , errOfflinePersistPrefix    = "オフラインデータの保存に失敗しました"
     , actionReload               = "再読込"

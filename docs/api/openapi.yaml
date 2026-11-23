@@ -353,6 +353,18 @@ paths:
       security:
         - SessionCookie: []
           CsrfHeader: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: |
+            Optional client-generated idempotency key (1-64 ASCII alphanumeric, `-`, or `_` characters) used when syncing offline-created documents.
+            If the authenticated user already has a document created with the same key, the server returns that existing document without creating a duplicate.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+            pattern: '^[A-Za-z0-9_-]+$'
       requestBody:
         required: true
         content:
@@ -413,7 +425,8 @@ paths:
         Appends a new revision only when revision-tracked content (`title`, `format`, or `body`) has changed;
         changes limited to organization metadata (`folder` or `tags`) are persisted without creating a duplicate revision.
         When `base_revision` is provided, it must match the document's current `revision` or `409 Conflict` is returned.
-        Returns `409 Conflict` if the document is currently in the trash (restore it before editing).
+        When `base_updated_at` is provided, it must match the document's current `updated_at` or `409 Conflict` is returned (protecting metadata-only `folder`/`tags` updates that do not increment `revision`).
+        Returns `409 Conflict` (with `field: "deleted_at"`) if the document is currently in the trash (restore it before editing).
       operationId: updateDocument
       security:
         - SessionCookie: []
@@ -1173,6 +1186,11 @@ components:
             $ref: '#/components/schemas/Tag'
         base_revision:
           $ref: '#/components/schemas/NullableRevisionNumber'
+        base_updated_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Optional expected `updated_at` timestamp (UTC) for optimistic concurrency checks on metadata-only updates (`folder` / `tags`) that do not increment `revision`.
 
     RevisionId:
       type: string

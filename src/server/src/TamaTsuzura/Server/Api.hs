@@ -244,6 +244,7 @@ type DocumentsApi
         :> QueryParam "offset" Text
         :> Get '[JSON] DocumentListResponse
       :<|> SessionCsrfAuth
+        :> Header "Idempotency-Key" Text
         :> ReqBody '[JSON] CreateDocumentRequest
         :> PostCreated '[JSON] Document
       :<|> Capture "id" Text
