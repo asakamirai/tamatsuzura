@@ -1622,6 +1622,13 @@ spec = do
                 `shouldBe` "Logo Wiki"
             stripInlineMarkdownForSlug "![*alt*](img.png) <mailto:user@example.com> snake_case"
                 `shouldBe` "*alt* user@example.com snake_case"
+            -- M21 Phase 3: invalid link destinations, nested links, unclosed ***/___, tabs, and angle autolinks
+            stripInlineMarkdownForSlug "[foo](bar baz) [empty]() [[inner](https://a.example)](https://b.example)"
+                `shouldBe` "[foo](bar baz) [empty]() [inner](https://a.example)"
+            stripInlineMarkdownForSlug "***unclosed and ___unclosed"
+                `shouldBe` "***unclosed and ___unclosed"
+            stripInlineMarkdownForSlug "*\tnot emph\t* <mailto:> <https://example.com>"
+                `shouldBe` "*\tnot emph\t* <mailto:> https://example.com"
             let (s1, u1) = assignUniqueSlug Set.empty "Foo"
                 (s2, u2) = assignUniqueSlug u1 "Foo"
                 (s3, _)  = assignUniqueSlug u2 "Foo 1"

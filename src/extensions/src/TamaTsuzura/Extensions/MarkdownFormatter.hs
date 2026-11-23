@@ -356,26 +356,55 @@ insertOrUpdateTocWithDepth maxDepth body =
                 | otherwise ->
                     line : stripExistingToc Nothing rest
 
-    extractAllHeadings :: Maybe FenceState -> [Text] -> [(Int, Text)]
+    -- トップレベルおよび引用ブロック内 (@> # Title@, @> > ## Sub@ 等) の ATX 見出しを
+    -- クライアント Markdown プレビューと同じ出現順で抽出し、アンカー ID の一致を保証する。
+    -- 引用内コードフェンスは引用深さが浅くなった時点で自動的に閉じる。
+    extractAllHeadings :: Maybe (Int, FenceState) -> [Text] -> [(Int, Text)]
     extractAllHeadings _      []            = []
-    extractAllHeadings mFence (line : rest) = case mFence of
-        Just fence ->
-            let nextFence :: Maybe FenceState
-                nextFence = if isClosingFence fence line then Nothing else Just fence
-            in  extractAllHeadings nextFence rest
-        Nothing -> case parseOpeningFence line of
-            Just fence -> extractAllHeadings (Just fence) rest
-            Nothing ->
-                let trimmedLeft :: Text
-                    trimmedLeft = stripUpTo3Spaces line
-                    (hashes, afterHashes) = Txt.span (== '#') trimmedLeft
-                    level :: Int
-                    level = Txt.length hashes
-                    title :: Text
-                    title = stripClosingHashes (Txt.strip afterHashes)
-                in  if level >= 1 && level <= 6 && hasLeadingHorizontalSpace afterHashes && not (Txt.null title)
-                        then (level, title) : extractAllHeadings Nothing rest
-                        else extractAllHeadings Nothing rest
+    extractAllHeadings mFence (line : rest) =
+        let (quoteDepth, bodyLine) = stripQuotePrefixes line
+            activeFence :: Maybe (Int, FenceState)
+            activeFence = case mFence of
+                Just (fDepth, fence)
+                    | quoteDepth >= fDepth -> Just (fDepth, fence)
+                _                          -> Nothing
+        in  case activeFence of
+                Just (fDepth, fence) ->
+                    let nextFence :: Maybe (Int, FenceState)
+                        nextFence =
+                            if quoteDepth == fDepth && isClosingFence fence bodyLine
+                                then Nothing
+                                else Just (fDepth, fence)
+                    in  extractAllHeadings nextFence rest
+                Nothing -> case parseOpeningFence bodyLine of
+                    Just fence -> extractAllHeadings (Just (quoteDepth, fence)) rest
+                    Nothing ->
+                        let trimmedLeft :: Text
+                            trimmedLeft = stripUpTo3Spaces bodyLine
+                            (hashes, afterHashes) = Txt.span (== '#') trimmedLeft
+                            level :: Int
+                            level = Txt.length hashes
+                            title :: Text
+                            title = stripClosingHashes (Txt.strip afterHashes)
+                        in  if level >= 1 && level <= 6 && hasLeadingHorizontalSpace afterHashes && not (Txt.null title)
+                                then (level, title) : extractAllHeadings Nothing rest
+                                else extractAllHeadings Nothing rest
+
+    stripQuotePrefixes :: Text -> (Int, Text)
+    stripQuotePrefixes = goQuote (0 :: Int)
+      where
+        goQuote :: Int -> Text -> (Int, Text)
+        goQuote depth s =
+            let trimmed :: Text
+                trimmed = stripUpTo3Spaces s
+            in  case Txt.stripPrefix ">" trimmed of
+                    Just afterAngle ->
+                        let nextBody :: Text
+                            nextBody = case Txt.uncons afterAngle of
+                                Just (' ', r) -> r
+                                _             -> afterAngle
+                        in  goQuote (depth + 1) nextBody
+                    Nothing -> (depth, s)
 
     stripUpTo3Spaces :: Text -> Text
     stripUpTo3Spaces s =

@@ -275,6 +275,58 @@ spec = do
                     insertOrUpdateToc (DocumentBody out) `shouldBe` Right (DocumentBody out)
                 Left err -> fail ("Expected Right for fenceTocInput, got: " <> Txt.unpack err)
 
+            -- M21 Phase 3: blockquote headings (> # Title) share slug numbering with top-level headings,
+            -- while fenced code blocks inside blockquotes are ignored
+            let quoteHeadingInput :: DocumentBody
+                quoteHeadingInput = DocumentBody $ Txt.unlines
+                    [ "> # Title"
+                    , "> ```"
+                    , "> # Ignored"
+                    , "> ```"
+                    , ""
+                    , "# Title"
+                    ]
+                quoteHeadingExpected :: DocumentBody
+                quoteHeadingExpected = DocumentBody $ Txt.unlines
+                    [ "<!-- TOC -->"
+                    , "- [Title](#tt-md-h-title)"
+                    , "- [Title](#tt-md-h-title-1)"
+                    , "<!-- /TOC -->"
+                    , ""
+                    , "> # Title"
+                    , "> ```"
+                    , "> # Ignored"
+                    , "> ```"
+                    , ""
+                    , "# Title"
+                    ]
+            insertOrUpdateToc quoteHeadingInput `shouldBe` Right quoteHeadingExpected
+
+            -- Deeper blockquote line (> ```) inside a top-level code fence must NOT prematurely close the fence
+            let quotedFenceInsideCode :: DocumentBody
+                quotedFenceInsideCode = DocumentBody $ Txt.unlines
+                    [ "# Real"
+                    , "```markdown"
+                    , "> ```"
+                    , "> # Example inside code fence"
+                    , "> ```"
+                    , "```"
+                    ]
+                quotedFenceExpected :: DocumentBody
+                quotedFenceExpected = DocumentBody $ Txt.unlines
+                    [ "<!-- TOC -->"
+                    , "- [Real](#tt-md-h-real)"
+                    , "<!-- /TOC -->"
+                    , ""
+                    , "# Real"
+                    , "```markdown"
+                    , "> ```"
+                    , "> # Example inside code fence"
+                    , "> ```"
+                    , "```"
+                    ]
+            insertOrUpdateToc quotedFenceInsideCode `shouldBe` Right quotedFenceExpected
+
         it "formatMarkdownBody and insertOrUpdateToc satisfy idempotency properties" $
             property $ \ str ->
                 let body :: DocumentBody

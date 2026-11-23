@@ -16,6 +16,7 @@ module TamaTsuzura.Client.Markdown
       -- * 純粋パーサ・Miso レンダラ
     , parseMarkdown
     , parseInlines
+    , inlinesPlainText
     , renderMarkdownBlocks
     , renderMarkdownView
     ) where
@@ -167,24 +168,35 @@ splitNormalizedLines raw =
             else Txt.splitOn "\n" normalized
 
 parseBlocks :: [Text] -> [MarkdownBlock]
-parseBlocks [] = []
-parseBlocks (line : rest)
+parseBlocks rawLines = parseBlocksWithClose (any (Txt.isInfixOf "-->") rawLines) rawLines
+
+-- | 残余行に HTML コメント閉鎖マーカー (@-->@) が存在し得るか (@hasClose@) を引き継ぎながら
+-- ブロック AST を構築する。未閉鎖 @<!--@ に遭遇して末尾まで @-->@ が無いことが確定した時点で
+-- @hasClose = False@ へ落とすことで、大量の未閉鎖 @<!--@ 行でも O(L^2) 劣化を防ぎ O(L) を保つ。
+parseBlocksWithClose :: Bool -> [Text] -> [MarkdownBlock]
+parseBlocksWithClose _ [] = []
+parseBlocksWithClose hasClose (line : rest)
     | Txt.null (Txt.strip line) =
-        parseBlocks rest
-    | Just afterComment <- consumeHtmlCommentBlock line rest =
-        parseBlocks afterComment
+        parseBlocksWithClose hasClose rest
+    | hasClose && startsHtmlComment line =
+        case consumeHtmlCommentBlock True line rest of
+            Just afterComment ->
+                parseBlocksWithClose True afterComment
+            Nothing ->
+                let (paraLines, afterPara, _) = collectParagraphLines False (line : rest)
+                in  MdParagraph (parseParagraphInlines paraLines) : parseBlocksWithClose False afterPara
     | Just (fenceChar, fenceLen, mLang) <- parseFenceOpen line =
         let (codeLines, afterFence) = collectFencedCode fenceChar fenceLen rest
-        in  MdCodeBlock mLang (Txt.intercalate "\n" codeLines) : parseBlocks afterFence
+        in  MdCodeBlock mLang (Txt.intercalate "\n" codeLines) : parseBlocksWithClose hasClose afterFence
     | isThematicBreak line =
-        MdThematicBreak : parseBlocks rest
+        MdThematicBreak : parseBlocksWithClose hasClose rest
     | Just (level, headingBody) <- parseAtxHeading line =
-        MdHeading level (parseInlines headingBody) : parseBlocks rest
+        MdHeading level (parseInlines headingBody) : parseBlocksWithClose hasClose rest
     | isBlockQuoteLine line =
         let (quoteLines, afterQuote) = span isBlockQuoteLine (line : rest)
             stripped :: [Text]
             stripped = map stripQuotePrefix quoteLines
-        in  MdBlockQuote (parseBlocks stripped) : parseBlocks afterQuote
+        in  MdBlockQuote (parseBlocks stripped) : parseBlocksWithClose hasClose afterQuote
     | Just (headers, aligns, afterHeader) <- parseTableStart line rest =
         let (rowLines, afterTable) = span isTableRowLine afterHeader
             colCount :: Int
@@ -192,13 +204,13 @@ parseBlocks (line : rest)
 
             parsedRows :: [[[MarkdownInline]]]
             parsedRows = map (parseTableCells colCount) rowLines
-        in  MdTable aligns headers parsedRows : parseBlocks afterTable
+        in  MdTable aligns headers parsedRows : parseBlocksWithClose hasClose afterTable
     | Just firstListLine <- parseTopLevelListLine line =
-        let (listBlock, afterList) = parseListBlock 0 firstListLine rest
-        in  listBlock : parseBlocks afterList
+        let (listBlock, afterList, nextHc) = parseListBlock hasClose 0 firstListLine rest
+        in  listBlock : parseBlocksWithClose nextHc afterList
     | otherwise =
-        let (paraLines, afterPara) = collectParagraphLines (line : rest)
-        in  MdParagraph (parseParagraphInlines paraLines) : parseBlocks afterPara
+        let (paraLines, afterPara, nextHc) = collectParagraphLines hasClose (line : rest)
+        in  MdParagraph (parseParagraphInlines paraLines) : parseBlocksWithClose nextHc afterPara
 
 parseFenceOpen :: Text -> Maybe (Char, Int, Maybe Text)
 parseFenceOpen line =
@@ -501,65 +513,83 @@ parseOrderedMarker trimmedLeft =
                             _ -> Nothing
                 _ -> Nothing
 
-parseListBlock :: Int -> ParsedListLine -> [Text] -> (MarkdownBlock, [Text])
-parseListBlock depth firstLine rest =
-    let (contLines, afterCont) = collectListContinuationLines firstLine.indentWidth rest
+parseListBlock :: Bool -> Int -> ParsedListLine -> [Text] -> (MarkdownBlock, [Text], Bool)
+parseListBlock hasClose depth firstLine rest =
+    let (contLines, afterCont, hc1) = collectListContinuationLines hasClose firstLine.indentWidth rest
         firstContent :: [MarkdownInline]
         firstContent = appendListContinuations firstLine.item.content contLines
-        (firstChildren, afterFirstChildren) = collectChildLists depth firstLine.indentWidth afterCont
+        (firstChildren, afterFirstChildren, hc2) = collectChildLists hc1 depth firstLine.indentWidth afterCont
         firstItem :: ListItem
         firstItem = ListItem
             { taskChecked = firstLine.item.taskChecked
             , content     = firstContent
             , children    = firstChildren
             }
-        (moreItems, afterList) =
-            collectListItems depth firstLine.indentWidth firstLine.kind afterFirstChildren
+        (moreItems, afterList, hc3) =
+            collectListItems hc2 depth firstLine.indentWidth firstLine.kind afterFirstChildren
         block :: MarkdownBlock
         block = case firstLine.kind of
             ListUnordered       -> MdUnorderedList (firstItem : moreItems)
             ListOrdered startNo -> MdOrderedList startNo (firstItem : moreItems)
-    in  (block, afterList)
+    in  (block, afterList, hc3)
 
-collectListItems :: Int -> Int -> ListKind -> [Text] -> ([ListItem], [Text])
-collectListItems depth baseIndent targetKind = go []
+collectListItems :: Bool -> Int -> Int -> ListKind -> [Text] -> ([ListItem], [Text], Bool)
+collectListItems initHasClose depth baseIndent targetKind = go initHasClose []
   where
-    go :: [ListItem] -> [Text] -> ([ListItem], [Text])
-    go acc [] = (reverse acc, [])
-    go acc (l : ls) = case parseListLine l of
-        Just parsed
-            | isSameListLevel depth baseIndent parsed.indentWidth
-                && isSameListKind targetKind parsed.kind ->
-                    let (contLines, afterCont) = collectListContinuationLines parsed.indentWidth ls
-                        itemContent :: [MarkdownInline]
-                        itemContent = appendListContinuations parsed.item.content contLines
-                        (itemChildren, afterChildren) = collectChildLists depth baseIndent afterCont
-                        completedItem :: ListItem
-                        completedItem = ListItem
-                            { taskChecked = parsed.item.taskChecked
-                            , content     = itemContent
-                            , children    = itemChildren
-                            }
-                    in  go (completedItem : acc) afterChildren
-        _ ->
-            (reverse acc, l : ls)
+    go :: Bool -> [ListItem] -> [Text] -> ([ListItem], [Text], Bool)
+    go hc acc [] = (reverse acc, [], hc)
+    go hc acc (l : ls)
+        | Txt.null (Txt.strip l) =
+            let (_, afterBlanks) = span (Txt.null . Txt.strip) ls
+            in  case afterBlanks of
+                    (nextL : _) -> case parseListLine nextL of
+                        Just parsed
+                            | isSameListLevel depth baseIndent parsed.indentWidth
+                                && isSameListKind targetKind parsed.kind ->
+                                    go hc acc afterBlanks
+                        _ -> (reverse acc, l : ls, hc)
+                    [] -> (reverse acc, l : ls, hc)
+        | otherwise = case parseListLine l of
+            Just parsed
+                | isSameListLevel depth baseIndent parsed.indentWidth
+                    && isSameListKind targetKind parsed.kind ->
+                        let (contLines, afterCont, hc1) = collectListContinuationLines hc parsed.indentWidth ls
+                            itemContent :: [MarkdownInline]
+                            itemContent = appendListContinuations parsed.item.content contLines
+                            (itemChildren, afterChildren, hc2) = collectChildLists hc1 depth baseIndent afterCont
+                            completedItem :: ListItem
+                            completedItem = ListItem
+                                { taskChecked = parsed.item.taskChecked
+                                , content     = itemContent
+                                , children    = itemChildren
+                                }
+                        in  go hc2 (completedItem : acc) afterChildren
+            _ ->
+                (reverse acc, l : ls, hc)
 
 -- | リスト項目の直後に続くインデントされた継続行（新ブロック開始でない行）を収集する。
-collectListContinuationLines :: Int -> [Text] -> ([Text], [Text])
-collectListContinuationLines itemIndent = go []
+collectListContinuationLines :: Bool -> Int -> [Text] -> ([Text], [Text], Bool)
+collectListContinuationLines initHasClose itemIndent = go initHasClose []
   where
-    go :: [Text] -> [Text] -> ([Text], [Text])
-    go acc [] = (reverse acc, [])
-    go acc (l : ls)
-        | isListContinuationLine itemIndent l ls = go (l : acc) ls
-        | otherwise                              = (reverse acc, l : ls)
+    go :: Bool -> [Text] -> [Text] -> ([Text], [Text], Bool)
+    go hc acc [] = (reverse acc, [], hc)
+    go hc acc (l : ls)
+        | hc && startsHtmlComment l =
+            case consumeHtmlCommentBlock True l ls of
+                Just _  -> (reverse acc, l : ls, True)
+                Nothing ->
+                    if isListContinuationLine False itemIndent l ls
+                        then go False (l : acc) ls
+                        else (reverse acc, l : ls, False)
+        | isListContinuationLine hc itemIndent l ls = go hc (l : acc) ls
+        | otherwise                                 = (reverse acc, l : ls, hc)
 
-    isListContinuationLine :: Int -> Text -> [Text] -> Bool
-    isListContinuationLine baseInd l ls =
+    isListContinuationLine :: Bool -> Int -> Text -> [Text] -> Bool
+    isListContinuationLine hc baseInd l ls =
         let (ind, stripped) = measureIndent l
         in  ind > baseInd
                 && not (Txt.null (Txt.strip l))
-                && not (isHtmlCommentLine l)
+                && isNothing (consumeHtmlCommentBlock hc l ls)
                 && isNothing (parseListLine l)
                 && isNothing (parseFenceOpen l)
                 && not (ind >= baseInd + 2 && isJust (parseFenceOpen stripped))
@@ -573,34 +603,44 @@ appendListContinuations baseInlines [] = baseInlines
 appendListContinuations baseInlines contLines =
     baseInlines <> [InlineSoftBreak] <> parseParagraphInlines contLines
 
--- | 親項目より 2 スペース以上深くインデントされた後続リストおよびインデント済みコードブロックを
+-- | 親項目より 2 スペース以上深くインデントされた後続リスト・コードブロック・複数段落を
 -- 子ブロックとして再帰収集する。
-collectChildLists :: Int -> Int -> [Text] -> ([MarkdownBlock], [Text])
-collectChildLists depth parentIndent remainingLines
-    | depth >= maxListNestDepth = ([], remainingLines)
-    | otherwise                 = go [] remainingLines
+collectChildLists :: Bool -> Int -> Int -> [Text] -> ([MarkdownBlock], [Text], Bool)
+collectChildLists hasClose depth parentIndent remainingLines
+    | depth >= maxListNestDepth = ([], remainingLines, hasClose)
+    | otherwise                 = go hasClose [] remainingLines
   where
-    go :: [MarkdownBlock] -> [Text] -> ([MarkdownBlock], [Text])
-    go acc [] = (reverse acc, [])
-    go acc (l : ls)
+    go :: Bool -> [MarkdownBlock] -> [Text] -> ([MarkdownBlock], [Text], Bool)
+    go hc acc [] = (reverse acc, [], hc)
+    go hc acc (l : ls)
         | Txt.null (Txt.strip l) =
-            case ls of
-                (nextL : _) | isIndentedChildStart parentIndent nextL ->
-                    go acc ls
-                _ ->
-                    (reverse acc, l : ls)
+            let (_, afterBlanks) = span (Txt.null . Txt.strip) ls
+            in  case afterBlanks of
+                    (nextL : nextRest)
+                        | isIndentedChildStart parentIndent nextL ->
+                            go hc acc afterBlanks
+                        | otherwise ->
+                            let (paraLines, afterPara, nextHc) = collectIndentedParagraphLines hc parentIndent (nextL : nextRest)
+                            in  if null paraLines
+                                    then (reverse acc, l : ls, nextHc)
+                                    else
+                                        let paraBlock :: MarkdownBlock
+                                            paraBlock = MdParagraph (parseParagraphInlines paraLines)
+                                        in  go nextHc (paraBlock : acc) afterPara
+                    _ ->
+                        (reverse acc, l : ls, hc)
         | Just (fenceChar, fenceLen, mLang, strippedIndent) <- parseIndentedFenceOpen parentIndent l =
             let (codeLines, afterFence) = collectIndentedFencedCode strippedIndent fenceChar fenceLen ls
                 codeBlock :: MarkdownBlock
                 codeBlock = MdCodeBlock mLang (Txt.intercalate "\n" codeLines)
-            in  go (codeBlock : acc) afterFence
+            in  go hc (codeBlock : acc) afterFence
         | otherwise = case parseListLine l of
             Just parsed
                 | parsed.indentWidth >= parentIndent + 2 ->
-                    let (childBlock, afterChild) = parseListBlock (depth + 1) parsed ls
-                    in  go (childBlock : acc) afterChild
+                    let (childBlock, afterChild, nextHc) = parseListBlock hc (depth + 1) parsed ls
+                    in  go nextHc (childBlock : acc) afterChild
             _ ->
-                (reverse acc, l : ls)
+                (reverse acc, l : ls, hc)
 
     isIndentedChildStart :: Int -> Text -> Bool
     isIndentedChildStart pIndent cand =
@@ -608,6 +648,35 @@ collectChildLists depth parentIndent remainingLines
             || case parseListLine cand of
                 Just p  -> p.indentWidth >= pIndent + 2
                 Nothing -> False
+
+    isIndentedParagraphLine :: Bool -> Int -> Text -> [Text] -> Bool
+    isIndentedParagraphLine hc pIndent cand candRest =
+        let (ind, stripped) = measureIndent cand
+        in  ind >= pIndent + 2
+                && not (Txt.null (Txt.strip cand))
+                && isNothing (parseIndentedFenceOpen pIndent cand)
+                && isNothing (parseListLine cand)
+                && isNothing (consumeHtmlCommentBlock hc cand candRest)
+                && not (isThematicBreak stripped)
+                && isNothing (parseAtxHeading stripped)
+                && not (isBlockQuoteLine stripped)
+                && isNothing (parseTableStart stripped candRest)
+
+    collectIndentedParagraphLines :: Bool -> Int -> [Text] -> ([Text], [Text], Bool)
+    collectIndentedParagraphLines initHc pIndent = goPara initHc []
+      where
+        goPara :: Bool -> [Text] -> [Text] -> ([Text], [Text], Bool)
+        goPara hc pAcc [] = (reverse pAcc, [], hc)
+        goPara hc pAcc (pl : pls)
+            | hc && startsHtmlComment pl =
+                case consumeHtmlCommentBlock True pl pls of
+                    Just _  -> (reverse pAcc, pl : pls, True)
+                    Nothing ->
+                        if isIndentedParagraphLine False pIndent pl pls
+                            then goPara False (pl : pAcc) pls
+                            else (reverse pAcc, pl : pls, False)
+            | isIndentedParagraphLine hc pIndent pl pls = goPara hc (pl : pAcc) pls
+            | otherwise                                 = (reverse pAcc, pl : pls, hc)
 
     parseIndentedFenceOpen :: Int -> Text -> Maybe (Char, Int, Maybe Text, Int)
     parseIndentedFenceOpen pIndent l =
@@ -660,20 +729,27 @@ buildListItem body
     | body == "[x]" || body == "[X]"           = ListItem (Just True)  [] []
     | otherwise                                = ListItem Nothing      (parseInlines body) []
 
-collectParagraphLines :: [Text] -> ([Text], [Text])
-collectParagraphLines [] = ([], [])
-collectParagraphLines (first : rest) = go [first] rest
+collectParagraphLines :: Bool -> [Text] -> ([Text], [Text], Bool)
+collectParagraphLines hc [] = ([], [], hc)
+collectParagraphLines initHasClose (first : rest) = go initHasClose [first] rest
   where
-    go :: [Text] -> [Text] -> ([Text], [Text])
-    go acc [] = (reverse acc, [])
-    go acc (l : ls)
-        | startsNewBlock l ls = (reverse acc, l : ls)
-        | otherwise           = go (l : acc) ls
+    go :: Bool -> [Text] -> [Text] -> ([Text], [Text], Bool)
+    go hc acc [] = (reverse acc, [], hc)
+    go hc acc (l : ls)
+        | hc && startsHtmlComment l =
+            case consumeHtmlCommentBlock True l ls of
+                Just _  -> (reverse acc, l : ls, True)
+                Nothing ->
+                    if startsNewBlock False l ls
+                        then (reverse acc, l : ls, False)
+                        else go False (l : acc) ls
+        | startsNewBlock hc l ls = (reverse acc, l : ls, hc)
+        | otherwise              = go hc (l : acc) ls
 
-    startsNewBlock :: Text -> [Text] -> Bool
-    startsNewBlock l ls =
+    startsNewBlock :: Bool -> Text -> [Text] -> Bool
+    startsNewBlock hc l ls =
         Txt.null (Txt.strip l)
-            || startsHtmlComment l
+            || isJust (consumeHtmlCommentBlock hc l ls)
             || isJust (parseFenceOpen l)
             || isThematicBreak l
             || isJust (parseAtxHeading l)
@@ -685,26 +761,25 @@ collectParagraphLines (first : rest) = go [first] rest
 startsHtmlComment :: Text -> Bool
 startsHtmlComment line = Txt.isPrefixOf "<!--" (Txt.stripStart line)
 
--- | 単独行または複数行にわたる HTML コメントブロックを消費し、コメント後の残余行を返す。
-consumeHtmlCommentBlock :: Text -> [Text] -> Maybe [Text]
-consumeHtmlCommentBlock line rest
+-- | 単独行または複数行にわたる閉じた HTML コメントブロックを消費し、コメント後の残余行を返す。
+-- 末尾まで @-->@ で閉じられていない未閉鎖コメントの場合はプレビュー後半の全消失を防ぐため
+-- 'Nothing' を返し、通常段落として描画させる。@hasClose@ が 'False' なら O(1) で即座に 'Nothing' を返す。
+consumeHtmlCommentBlock :: Bool -> Text -> [Text] -> Maybe [Text]
+consumeHtmlCommentBlock False _ _ = Nothing
+consumeHtmlCommentBlock True line rest
     | not (startsHtmlComment line) = Nothing
     | otherwise =
         let afterOpen :: Text
             afterOpen = Txt.drop 4 (Txt.stripStart line)
         in  if Txt.isInfixOf "-->" afterOpen
                 then Just rest
-                else Just (dropUntilCommentEnd rest)
+                else findAfterCommentEnd rest
   where
-    dropUntilCommentEnd :: [Text] -> [Text]
-    dropUntilCommentEnd []       = []
-    dropUntilCommentEnd (l : ls)
-        | Txt.isInfixOf "-->" l = ls
-        | otherwise             = dropUntilCommentEnd ls
-
--- | @<!-- TOC -->@ / @<!-- /TOC -->@ 等の単独 HTML コメント行を判定する。
-isHtmlCommentLine :: Text -> Bool
-isHtmlCommentLine = startsHtmlComment
+    findAfterCommentEnd :: [Text] -> Maybe [Text]
+    findAfterCommentEnd [] = Nothing
+    findAfterCommentEnd (l : ls)
+        | Txt.isInfixOf "-->" l = Just ls
+        | otherwise             = findAfterCommentEnd ls
 
 parseParagraphInlines :: [Text] -> [MarkdownInline]
 parseParagraphInlines [] = []
@@ -907,15 +982,18 @@ parseInlinesWith allowLinks src = mergeAdjacentText (go initScan False 0 src)
         if not (Txt.isPrefixOf "https://" prefixLower || Txt.isPrefixOf "http://" prefixLower || Txt.isPrefixOf "mailto:" prefixLower)
             then Nothing
             else do
-                let (inside, afterInside) = Txt.break (\ c -> c == '>' || Char.isSpace c) afterLt
+                let (inside, afterInside) = Txt.break (\ c -> c == '>' || c == '<' || Char.isSpace c) afterLt
                 afterGt <- Txt.stripPrefix ">" afterInside
-                safe <- mkSafeUrl inside
-                let labelTxt :: Text
-                    labelTxt =
-                        if Txt.isPrefixOf "mailto:" prefixLower
-                            then Txt.drop 7 inside
-                            else inside
-                Just (safe, labelTxt, afterGt)
+                if Txt.isPrefixOf "mailto:" prefixLower && Txt.length inside <= 7
+                    then Nothing
+                    else do
+                        safe <- mkSafeUrl inside
+                        let labelTxt :: Text
+                            labelTxt =
+                                if Txt.isPrefixOf "mailto:" prefixLower
+                                    then Txt.drop 7 inside
+                                    else inside
+                        Just (safe, labelTxt, afterGt)
 
     parseBareAutolink :: Text -> Maybe (SafeUrl, Text, Text)
     parseBareAutolink raw =
@@ -997,9 +1075,9 @@ parseInlineCodeRun tickLen afterOpen
 -- @requireWordBoundary@ が 'True' の場合 (アンダースコア系)、閉じ記号の直後が英数字であれば
 -- 語中アンダースコア (@snake_case_name@ 等) とみなし強調として解釈しない。
 parseDelimitedAfterOpen :: Text -> Bool -> Text -> DelimScanResult
-parseDelimitedAfterOpen delim requireWordBoundary afterOpen
-    | Txt.null afterOpen || Txt.isPrefixOf " " afterOpen = DelimRejectedEarly
-    | otherwise = findClosingDelim False Nothing False False [] afterOpen
+parseDelimitedAfterOpen delim requireWordBoundary afterOpen = case Txt.uncons afterOpen of
+    Just (c, _) | not (Char.isSpace c) -> findClosingDelim False Nothing False False [] afterOpen
+    _                                  -> DelimRejectedEarly
   where
     delimLen :: Int
     delimLen = Txt.length delim
@@ -1019,7 +1097,7 @@ parseDelimitedAfterOpen delim requireWordBoundary afterOpen
         | Txt.null chunk = (hasAny, prevSpace, acc)
         | otherwise      =
             let endsSp :: Bool
-                endsSp = maybe False ((== ' ') . snd) (Txt.unsnoc chunk)
+                endsSp = maybe False (Char.isSpace . snd) (Txt.unsnoc chunk)
             in  (True, endsSp, chunk : acc)
 
     findClosingDelim ::
@@ -1086,7 +1164,7 @@ parseDelimitedAfterOpen delim requireWordBoundary afterOpen
                                         canFlip =
                                             if innerNested
                                                 then not endsWithSpace
-                                                else not (Txt.null afterRun) && not (Txt.isPrefixOf " " afterRun)
+                                                else maybe False (not . Char.isSpace . fst) (Txt.uncons afterRun)
                                         nextNested :: Bool
                                         nextNested = if canFlip then not innerNested else innerNested
                                         (hc, es, acc1) = pushChunk hasContent endsWithSpace acc run
@@ -1257,6 +1335,9 @@ renderBlockWithSlugs used (MdBlockQuote innerBlocks) =
 renderBlockWithSlugs used other =
     (renderBlock other, used)
 
+-- | パース済みインライン AST リストからプレーンな表示テキストを抽出する。
+-- 'TamaTsuzura.Common.Text.stripInlineMarkdownForSlug' と同一の文字列を返し、
+-- プレビュー見出し DOM @id@ と TOC アンカーリンクの一致を保証する。
 inlinesPlainText :: [MarkdownInline] -> Text
 inlinesPlainText = Txt.concat . map go
   where

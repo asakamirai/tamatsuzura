@@ -293,6 +293,7 @@ import           TamaTsuzura.Client.Markdown
     , MarkdownBlock(..)
     , MarkdownInline(..)
     , TableAlign(..)
+    , inlinesPlainText
     , mkSafeUrl
     , parseInlines
     , parseMarkdown
@@ -378,7 +379,7 @@ import           TamaTsuzura.Common.Revision
     , mkRevisionId
     , toRevisionSummary
     )
-import           TamaTsuzura.Common.Text              (ToText(..))
+import           TamaTsuzura.Common.Text              (ToText(..), stripInlineMarkdownForSlug)
 import           TamaTsuzura.Common.Validation        (ValidationError(..), maxDocumentBodyBytes)
 import           TamaTsuzura.ExtensionApi             (CommandId(..), ExtensionCategory(..), ExtensionError(..), ExtensionId(..), validateExtensionRegistry)
 import           Test.Hspec                           (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldNotSatisfy, shouldReturn, shouldSatisfy)
@@ -8244,6 +8245,108 @@ spec = do
             (sOpened, _) <- runActionQueue env0 [RequestOpenDocument doc.id] sOffline
             sOpened.statusNotice `shouldBe` Just jaMessages.noticeDraftRestored
             sOpened.draft.body `shouldBe` DocumentBody "復元される未保存ドラフト"
+
+    describe "M21 Phase 3: Unclosed HTML comments, loose/multi-paragraph lists, and Common.Text/Client.Markdown slug parity" $ do
+        it "does not swallow the rest of the document on unclosed HTML comment <!--" $ do
+            let md :: Text
+                md = Txt.unlines
+                    [ "# Before"
+                    , ""
+                    , "<!-- unclosed comment"
+                    , ""
+                    , "# After"
+                    , ""
+                    , "Visible paragraph"
+                    ]
+                blocks :: [MarkdownBlock]
+                blocks = parseMarkdown md
+            blocks `shouldSatisfy` elem (MdHeading 1 [InlineText "After"])
+            blocks `shouldSatisfy` elem (MdParagraph [InlineText "Visible paragraph"])
+            -- Closed multiline HTML comments are still hidden
+            let closedMd :: Text
+                closedMd = "Before\n\n<!--\nhidden\n-->\n\nAfter"
+            parseMarkdown closedMd `shouldBe`
+                [ MdParagraph [InlineText "Before"]
+                , MdParagraph [InlineText "After"]
+                ]
+
+        it "parses CommonMark loose lists and multi-paragraph list items into single lists with child paragraphs" $ do
+            let looseUl :: Text
+                looseUl = "- Item 1\n\n- Item 2\n\n- Item 3"
+            parseMarkdown looseUl `shouldBe`
+                [ MdUnorderedList
+                    [ ListItem Nothing [InlineText "Item 1"] []
+                    , ListItem Nothing [InlineText "Item 2"] []
+                    , ListItem Nothing [InlineText "Item 3"] []
+                    ]
+                ]
+
+            let looseOl :: Text
+                looseOl = "1. First\n\n2. Second"
+            parseMarkdown looseOl `shouldBe`
+                [ MdOrderedList 1
+                    [ ListItem Nothing [InlineText "First"] []
+                    , ListItem Nothing [InlineText "Second"] []
+                    ]
+                ]
+
+            let multiParaList :: Text
+                multiParaList = "- First para\n\n  Second para\n\n- Next item"
+            parseMarkdown multiParaList `shouldBe`
+                [ MdUnorderedList
+                    [ ListItem Nothing [InlineText "First para"] [MdParagraph [InlineText "Second para"]]
+                    , ListItem Nothing [InlineText "Next item"] []
+                    ]
+                ]
+
+            -- Nested loose list and multi-paragraph + child list combination
+            let nestedLoose :: Text
+                nestedLoose = "- Parent\n\n  Child para\n\n  - Child 1\n\n  - Child 2"
+            parseMarkdown nestedLoose `shouldBe`
+                [ MdUnorderedList
+                    [ ListItem Nothing [InlineText "Parent"]
+                        [ MdParagraph [InlineText "Child para"]
+                        , MdUnorderedList
+                            [ ListItem Nothing [InlineText "Child 1"] []
+                            , ListItem Nothing [InlineText "Child 2"] []
+                            ]
+                        ]
+                    ]
+                ]
+
+        it "matches Common.Text.stripInlineMarkdownForSlug with Client.Markdown.inlinesPlainText across edge cases, bare URLs, QuickCheck, and blockquote headings" $ do
+            let cases :: [Text]
+                cases =
+                    [ "[foo](bar baz)"
+                    , "[empty]()"
+                    , "[[inner](https://a.example)](https://b.example)"
+                    , "[[link](https://a.example/_v1_)](https://b.example)"
+                    , "[![Logo](logo.png)](https://example.com)"
+                    , "See https://example.com/[foo](bar) and API https://example.com/_v1_"
+                    , "See https://example.com/![alt](img.png)"
+                    , "***unclosed bold italic"
+                    , "___unclosed under"
+                    , "***both*** and ___both___"
+                    , "*\ttabbed\t* and **\tnot bold\t**"
+                    , "<mailto:> <mailto:user@example.com> <https://example.com>"
+                    , "*a **b** c* and **x *y* z** and *a `b*c` d*"
+                    , "日本語の_強調_と snake_case_name と \\*escaped\\*"
+                    ]
+            mapM_ (\ txt -> stripInlineMarkdownForSlug txt `shouldBe` inlinesPlainText (parseInlines txt)) cases
+
+            -- Blockquote heading + top-level heading anchor IDs match MarkdownFormatter TOC links
+            let docTxt :: Text
+                docTxt = "> # Title\n\n# Title\n"
+                rendered :: Text
+                rendered = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () () (renderMarkdownView docTxt)))
+            rendered `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-h-title\""
+            rendered `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-h-title-1\""
+
+        it "matches Common.Text.stripInlineMarkdownForSlug with Client.Markdown.inlinesPlainText for arbitrary single-line strings (QuickCheck)" $
+            property $ \ str ->
+                let singleLine :: Text
+                    singleLine = Txt.replace "\r" "" (Txt.replace "\n" "" (Txt.pack str))
+                in  stripInlineMarkdownForSlug singleLine == inlinesPlainText (parseInlines singleLine)
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

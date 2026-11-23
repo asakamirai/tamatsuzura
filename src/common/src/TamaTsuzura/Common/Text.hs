@@ -91,69 +91,121 @@ assignUniqueSlug used baseRaw =
 -- 取り除き、プレーンな表示テキストを抽出する。
 -- クライアントの 'inlinesPlainText' と同一のテキスト・スラッグを生成するために用いる。
 stripInlineMarkdownForSlug :: Text -> Text
-stripInlineMarkdownForSlug = go False
+stripInlineMarkdownForSlug = go True False
   where
-    go :: Bool -> Text -> Text
-    go _ txt | Txt.null txt = ""
-    go prevAsciiAlnum txt = case Txt.uncons txt of
+    go :: Bool -> Bool -> Text -> Text
+    go _ _ txt | Txt.null txt = ""
+    go allowLinks prevAsciiAlnum txt = case Txt.uncons txt of
         Nothing -> ""
         Just ('\\', rest) ->
             case Txt.uncons rest of
                 Just (ch, rest2) | Char.isAscii ch && (Char.isPunctuation ch || Char.isSymbol ch) ->
-                    Txt.singleton ch <> go (isAsciiAlnum ch) rest2
+                    Txt.singleton ch <> go allowLinks False rest2
                 _ ->
-                    "\\" <> go False rest
+                    "\\" <> go allowLinks False rest
         Just ('<', rest) ->
             case parseAngleAutolink rest of
                 Just (displayTxt, after) ->
-                    displayTxt <> go (endsWithAsciiAlnum displayTxt) after
+                    displayTxt <> go allowLinks False after
                 Nothing ->
-                    "<" <> go False rest
+                    "<" <> go allowLinks False rest
+        Just (ch, rest)
+            | not prevAsciiAlnum && (Txt.isPrefixOf "https://" txt || Txt.isPrefixOf "http://" txt) ->
+                case parseBareAutolink txt of
+                    Just (urlTxt, afterAuto) ->
+                        urlTxt <> go allowLinks False afterAuto
+                    Nothing ->
+                        Txt.singleton ch <> go allowLinks True rest
         Just ('!', rest)
             | Txt.isPrefixOf "[" rest ->
-                case parseLinkLabel rest of
-                    Just (altTxt, after) -> altTxt <> go (endsWithAsciiAlnum altTxt) after
-                    Nothing              -> "!" <> go False rest
-        Just ('[', _) ->
-            case parseLinkLabel txt of
-                Just (labelTxt, after) ->
-                    let rendered :: Text
-                        rendered = go False labelTxt
-                    in  rendered <> go (endsWithAsciiAlnum rendered) after
-                Nothing -> "[" <> go False (Txt.drop 1 txt)
+                case parseBracketAndParen rest of
+                    Just (altTxt, after) -> altTxt <> go allowLinks False after
+                    Nothing              -> "!" <> go allowLinks False rest
+        Just ('[', _)
+            | allowLinks ->
+                case parseBracketAndParen txt of
+                    Just (labelTxt, after) ->
+                        let rendered :: Text
+                            rendered = go False False labelTxt
+                        in  rendered <> go allowLinks False after
+                    Nothing -> "[" <> go allowLinks False (Txt.drop 1 txt)
         Just ('`', _) ->
             let (ticks, afterTicks) = Txt.span (== '`') txt
             in  case findClosingTicks ticks afterTicks of
                     Just (inside, afterClose) ->
                         let cleaned :: Text
                             cleaned = stripSingleCodePadding inside
-                        in  cleaned <> go (endsWithAsciiAlnum cleaned) afterClose
+                        in  cleaned <> go allowLinks False afterClose
                     Nothing ->
-                        ticks <> go False afterTicks
+                        ticks <> go allowLinks False afterTicks
         Just (ch, _)
             | ch == '*' || ch == '_' || ch == '~' ->
-                case tryStripDelim prevAsciiAlnum txt of
-                    Just (inner, afterClose) ->
-                        let renderedInner :: Text
-                            renderedInner = go False inner
-                        in  renderedInner <> go (endsWithAsciiAlnum renderedInner) afterClose
+                case nextDelimCandidate prevAsciiAlnum txt of
+                    Just (delim, isUnderscore, afterOpen) ->
+                        case matchDelim delim isUnderscore afterOpen of
+                            Just (inner, afterClose) ->
+                                let renderedInner :: Text
+                                    renderedInner = go allowLinks False inner
+                                in  renderedInner <> go allowLinks False afterClose
+                            Nothing ->
+                                delim <> go allowLinks False afterOpen
                     Nothing ->
-                        Txt.singleton ch <> go False (Txt.drop 1 txt)
+                        Txt.singleton ch <> go allowLinks False (Txt.drop 1 txt)
         Just (ch, rest) ->
             let (plain, remTxt) = Txt.break isSpecial rest
                 seg :: Text
                 seg = Txt.cons ch plain
-            in  seg <> go (endsWithAsciiAlnum seg) remTxt
+            in  seg <> go allowLinks (endsWithAsciiAlnum seg) remTxt
 
     isSpecial :: Char -> Bool
     isSpecial c =
-        c == '\\' || c == '<' || c == '!' || c == '[' || c == '`' || c == '*' || c == '_' || c == '~'
+        c == '\\' || c == '<' || c == 'h' || c == '!' || c == '[' || c == '`' || c == '*' || c == '_' || c == '~'
 
     isAsciiAlnum :: Char -> Bool
     isAsciiAlnum c = Char.isAscii c && Char.isAlphaNum c
 
     endsWithAsciiAlnum :: Text -> Bool
     endsWithAsciiAlnum t = maybe False (isAsciiAlnum . snd) (Txt.unsnoc t)
+
+    isSafeAngleUrlChar :: Char -> Bool
+    isSafeAngleUrlChar c = not (Char.isControl c || Char.isSpace c || c == '\\' || c == '<' || c == '>')
+
+    parseBareAutolink :: Text -> Maybe (Text, Text)
+    parseBareAutolink raw =
+        let (rawToken, restAfterToken) = Txt.break isBareUrlStop raw
+            (trimmedUrl, trailingPunct) = trimTrailingUrlPunct rawToken
+        in  if Txt.length trimmedUrl <= 8
+                || not (Txt.all isSafeAngleUrlChar trimmedUrl)
+                || Txt.isPrefixOf "//" trimmedUrl
+                then Nothing
+                else Just (trimmedUrl, trailingPunct <> restAfterToken)
+      where
+        isBareUrlStop :: Char -> Bool
+        isBareUrlStop c =
+            not (Char.isAscii c) || Char.isSpace c || c == '<' || c == '>' || c == '"' || c == '\'' || c == '`'
+
+        trimTrailingUrlPunct :: Text -> (Text, Text)
+        trimTrailingUrlPunct tok =
+            let initOpenParen :: Int
+                initOpenParen = Txt.count "(" tok
+                initCloseParen :: Int
+                initCloseParen = Txt.count ")" tok
+                initOpenBracket :: Int
+                initOpenBracket = Txt.count "[" tok
+                initCloseBracket :: Int
+                initCloseBracket = Txt.count "]" tok
+            in  goTrim tok initOpenParen initCloseParen initOpenBracket initCloseBracket []
+          where
+            goTrim :: Text -> Int -> Int -> Int -> Int -> [Char] -> (Text, Text)
+            goTrim cur oP cP oB cB acc = case Txt.unsnoc cur of
+                Just (initTxt, lastCh)
+                    | lastCh `elem` (['.', ',', ';', ':', '!', '?'] :: [Char]) ->
+                        goTrim initTxt oP cP oB cB (lastCh : acc)
+                    | lastCh == ')' && cP > oP ->
+                        goTrim initTxt oP (cP - 1) oB cB (lastCh : acc)
+                    | lastCh == ']' && cB > oB ->
+                        goTrim initTxt oP cP oB (cB - 1) (lastCh : acc)
+                _ -> (cur, Txt.pack acc)
 
     parseAngleAutolink :: Text -> Maybe (Text, Text)
     parseAngleAutolink rest =
@@ -163,11 +215,13 @@ stripInlineMarkdownForSlug = go False
                 Just afterClose ->
                     let lower :: Text
                         lower = Txt.toLower inside
-                    in  if Txt.isPrefixOf "http://" lower || Txt.isPrefixOf "https://" lower
-                            then Just (inside, afterClose)
-                            else if Txt.isPrefixOf "mailto:" lower && Txt.length inside > 7
-                                then Just (Txt.drop 7 inside, afterClose)
-                                else Nothing
+                    in  if not (Txt.all isSafeAngleUrlChar inside) || Txt.isPrefixOf "//" inside
+                            then Nothing
+                            else if Txt.isPrefixOf "http://" lower || Txt.isPrefixOf "https://" lower
+                                then Just (inside, afterClose)
+                                else if Txt.isPrefixOf "mailto:" lower && Txt.length inside > 7
+                                    then Just (Txt.drop 7 inside, afterClose)
+                                    else Nothing
 
     stripSingleCodePadding :: Text -> Text
     stripSingleCodePadding s
@@ -197,21 +251,21 @@ stripInlineMarkdownForSlug = go False
                                     then Just (Txt.concat (reverse (plain : acc)), afterRun)
                                     else scan (run : plain : acc) afterRun
 
-    tryStripDelim :: Bool -> Text -> Maybe (Text, Text)
-    tryStripDelim prevAsciiAlnum s
-        | Txt.isPrefixOf "***" s = matchDelim "***" False (Txt.drop 3 s)
-        | Txt.isPrefixOf "___" s && not prevAsciiAlnum = matchDelim "___" True (Txt.drop 3 s)
-        | Txt.isPrefixOf "**" s = matchDelim "**" False (Txt.drop 2 s)
-        | Txt.isPrefixOf "__" s && not prevAsciiAlnum = matchDelim "__" True (Txt.drop 2 s)
-        | Txt.isPrefixOf "~~" s = matchDelim "~~" False (Txt.drop 2 s)
-        | Txt.isPrefixOf "*" s = matchDelim "*" False (Txt.drop 1 s)
-        | Txt.isPrefixOf "_" s && not prevAsciiAlnum = matchDelim "_" True (Txt.drop 1 s)
-        | otherwise = Nothing
+    nextDelimCandidate :: Bool -> Text -> Maybe (Text, Bool, Text)
+    nextDelimCandidate prevAsciiAlnum s
+        | Txt.isPrefixOf "***" s                       = Just ("***", False, Txt.drop 3 s)
+        | Txt.isPrefixOf "___" s && not prevAsciiAlnum = Just ("___", True,  Txt.drop 3 s)
+        | Txt.isPrefixOf "**"  s                       = Just ("**",  False, Txt.drop 2 s)
+        | Txt.isPrefixOf "__"  s && not prevAsciiAlnum = Just ("__",  True,  Txt.drop 2 s)
+        | Txt.isPrefixOf "~~"  s                       = Just ("~~",  False, Txt.drop 2 s)
+        | Txt.isPrefixOf "*"   s                       = Just ("*",   False, Txt.drop 1 s)
+        | Txt.isPrefixOf "_"   s && not prevAsciiAlnum = Just ("_",   True,  Txt.drop 1 s)
+        | otherwise                                    = Nothing
 
     matchDelim :: Text -> Bool -> Text -> Maybe (Text, Text)
     matchDelim delim isUnderscore body =
         case Txt.uncons body of
-            Just (c, _) | not (Char.isSpace c) -> findClose [] body
+            Just (c, _) | not (Char.isSpace c) -> findClose False Nothing False False [] body
             _                                  -> Nothing
       where
         delimLen :: Int
@@ -220,62 +274,131 @@ stripInlineMarkdownForSlug = go False
         delimChar :: Char
         delimChar = maybe '*' fst (Txt.uncons delim)
 
-        findClose :: [Text] -> Text -> Maybe (Text, Text)
-        findClose _   remTxt | Txt.null remTxt = Nothing
-        findClose acc remTxt = case Txt.uncons remTxt of
-            Nothing -> Nothing
+        complementaryLen :: Int
+        complementaryLen = if delimLen == 1 then 2 else 1
+
+        finalizeFallback :: Maybe ([Text], Text) -> Maybe (Text, Text)
+        finalizeFallback Nothing               = Nothing
+        finalizeFallback (Just (fAcc, fAfter)) = Just (Txt.concat (reverse fAcc), fAfter)
+
+        pushChunk :: Bool -> Bool -> [Text] -> Text -> (Bool, Bool, [Text])
+        pushChunk hasAny prevSpace acc chunk
+            | Txt.null chunk = (hasAny, prevSpace, acc)
+            | otherwise      =
+                let endsSp :: Bool
+                    endsSp = maybe False (Char.isSpace . snd) (Txt.unsnoc chunk)
+                in  (True, endsSp, chunk : acc)
+
+        findClose :: Bool -> Maybe ([Text], Text) -> Bool -> Bool -> [Text] -> Text -> Maybe (Text, Text)
+        findClose _ fallback _ _ _ remTxt | Txt.null remTxt = finalizeFallback fallback
+        findClose innerNested fallback hasContent endsWithSpace acc remTxt = case Txt.uncons remTxt of
+            Nothing -> finalizeFallback fallback
             Just ('\\', afterSlash) -> case Txt.uncons afterSlash of
-                Just (c, rest2) -> findClose (Txt.pack ['\\', c] : acc) rest2
-                Nothing         -> Nothing
+                Just (c, rest2) ->
+                    let (hc, es, acc1) = pushChunk hasContent endsWithSpace acc (Txt.pack ['\\', c])
+                    in  findClose innerNested fallback hc es acc1 rest2
+                Nothing -> finalizeFallback fallback
             Just ('`', _) ->
                 let (ticks, afterTicks) = Txt.span (== '`') remTxt
                 in  case findClosingTicks ticks afterTicks of
                         Just (inside, afterClose) ->
-                            findClose (ticks : inside : ticks : acc) afterClose
+                            let (hc1, es1, acc1) = pushChunk hasContent endsWithSpace acc ticks
+                                (hc2, es2, acc2) = pushChunk hc1 es1 acc1 (inside <> ticks)
+                            in  findClose innerNested fallback hc2 es2 acc2 afterClose
                         Nothing ->
-                            findClose (ticks : acc) afterTicks
-            Just (c, _)
+                            let (hc, es, acc1) = pushChunk hasContent endsWithSpace acc ticks
+                            in  findClose innerNested fallback hc es acc1 afterTicks
+            Just (c, rest)
                 | c == delimChar ->
                     let (run, afterRun) = Txt.span (== delimChar) remTxt
                         runLen :: Int
                         runLen = Txt.length run
-                    in  if runLen == delimLen
-                            then
-                                let built :: Text
-                                    built = Txt.concat (reverse acc)
-                                    nextIsAsciiAlnum :: Bool
-                                    nextIsAsciiAlnum = maybe False (isAsciiAlnum . fst) (Txt.uncons afterRun)
-                                    endsWithSpace :: Bool
-                                    endsWithSpace = maybe True (Char.isSpace . snd) (Txt.unsnoc built)
-                                in  if not (Txt.null built) && not endsWithSpace && not (isUnderscore && nextIsAsciiAlnum)
-                                        then Just (built, afterRun)
-                                        else findClose (run : acc) afterRun
-                            else if delimLen == 1 && runLen == 2
-                                then findClose (run : acc) afterRun
-                                else if runLen > delimLen
+                        afterCloseExact :: Text
+                        afterCloseExact = Txt.drop delimLen remTxt
+                        followedByWord :: Text -> Bool
+                        followedByWord remAfter = maybe False (isAsciiAlnum . fst) (Txt.uncons remAfter)
+                        canCloseWith :: Text -> Bool
+                        canCloseWith remAfter =
+                            hasContent
+                                && not endsWithSpace
+                                && not (isUnderscore && followedByWord remAfter)
+                        nextFallback :: Maybe ([Text], Text)
+                        nextFallback = case fallback of
+                            Just _  -> fallback
+                            Nothing
+                                | runLen == delimLen && canCloseWith afterCloseExact -> Just (acc, afterRun)
+                                | otherwise                                          -> Nothing
+                    in  if runLen == delimLen && not innerNested && canCloseWith afterCloseExact
+                            then Just (Txt.concat (reverse acc), afterRun)
+                            else if innerNested && runLen >= delimLen + complementaryLen && canCloseWith (Txt.drop (delimLen + complementaryLen) remTxt)
+                                then
+                                    let innerClose :: Text
+                                        innerClose = Txt.take complementaryLen run
+                                        leftover :: Text
+                                        leftover = Txt.drop (delimLen + complementaryLen) run
+                                    in  Just (Txt.concat (reverse (innerClose : acc)), leftover <> afterRun)
+                                else if delimLen <= 2 && runLen == complementaryLen
                                     then
-                                        let built :: Text
-                                            built = Txt.concat (reverse (Txt.drop delimLen run : acc))
-                                            nextIsAsciiAlnum :: Bool
-                                            nextIsAsciiAlnum = maybe False (isAsciiAlnum . fst) (Txt.uncons afterRun)
-                                            endsWithSpace :: Bool
-                                            endsWithSpace = maybe True (Char.isSpace . snd) (Txt.unsnoc built)
-                                        in  if not (Txt.null built) && not endsWithSpace && not (isUnderscore && nextIsAsciiAlnum)
-                                                then Just (built, afterRun)
-                                                else findClose (run : acc) afterRun
-                                    else findClose (run : acc) afterRun
+                                        let canFlip :: Bool
+                                            canFlip =
+                                                if innerNested
+                                                    then not endsWithSpace
+                                                    else maybe False (not . Char.isSpace . fst) (Txt.uncons afterRun)
+                                            nextNested :: Bool
+                                            nextNested = if canFlip then not innerNested else innerNested
+                                            (hc, es, acc1) = pushChunk hasContent endsWithSpace acc run
+                                        in  findClose nextNested nextFallback hc es acc1 afterRun
+                                    else if not innerNested && runLen > delimLen && canCloseWith afterCloseExact
+                                        then
+                                            let extraRun :: Text
+                                                extraRun = Txt.drop delimLen run
+                                            in  Just (Txt.concat (reverse acc), extraRun <> afterRun)
+                                        else
+                                            let (hc, es, acc1) = pushChunk hasContent endsWithSpace acc run
+                                            in  findClose innerNested nextFallback hc es acc1 afterRun
                 | otherwise ->
-                    let (plain, rest2) = Txt.break (\ ch -> ch == '\\' || ch == '`' || ch == delimChar) remTxt
-                    in  findClose (plain : acc) rest2
+                    let (plain, rest2) = Txt.break (\ ch -> ch == '\\' || ch == '`' || ch == delimChar) rest
+                        (hc, es, acc1) = pushChunk hasContent endsWithSpace acc (Txt.cons c plain)
+                    in  findClose innerNested fallback hc es acc1 rest2
 
-    -- ネストした [] (例: [![Logo](logo.png)](url)) およびバランスの取れた () (例: Foo_(bar)) に対応する。
-    parseLinkLabel :: Text -> Maybe (Text, Text)
-    parseLinkLabel raw = do
+    -- ネストした [] (例: [![Logo](logo.png)](url))・バランスの取れた ()・オプションタイトル付き URL に対応する。
+    -- Client.Markdown.parseBracketAndParen と同じく無効なリンク先 (@[foo](bar baz)@ 等) はリンクとして消費しない。
+    parseBracketAndParen :: Text -> Maybe (Text, Text)
+    parseBracketAndParen raw = do
         afterOpen <- Txt.stripPrefix "[" raw
         (label, afterCloseBracket) <- splitBalanced '[' ']' afterOpen
         afterOpenParen <- Txt.stripPrefix "(" afterCloseBracket
-        (_, afterCloseParen) <- splitBalanced '(' ')' afterOpenParen
+        (rawInside, afterCloseParen) <- splitBalanced '(' ')' afterOpenParen
+        _ <- extractLinkDestination rawInside
         Just (label, afterCloseParen)
+
+    extractLinkDestination :: Text -> Maybe Text
+    extractLinkDestination raw =
+        let trimmed :: Text
+            trimmed = Txt.strip raw
+        in  case Txt.uncons trimmed of
+                Nothing -> Nothing
+                Just ('<', afterLt) ->
+                    let (dest, rest) = Txt.break (== '>') afterLt
+                    in  case Txt.uncons rest of
+                            Just ('>', afterGt)
+                                | isValidOptionalTitle (Txt.strip afterGt) -> Just dest
+                            _ -> Nothing
+                _ ->
+                    let (dest, rest) = Txt.break Char.isSpace trimmed
+                        afterSpace :: Text
+                        afterSpace = Txt.strip rest
+                    in  if Txt.null dest || not (isValidOptionalTitle afterSpace)
+                            then Nothing
+                            else Just dest
+      where
+        isValidOptionalTitle :: Text -> Bool
+        isValidOptionalTitle t
+            | Txt.null t                                                          = True
+            | Txt.length t >= 2 && Txt.isPrefixOf "\"" t && Txt.isSuffixOf "\"" t = True
+            | Txt.length t >= 2 && Txt.isPrefixOf "'"  t && Txt.isSuffixOf "'"  t = True
+            | Txt.length t >= 2 && Txt.isPrefixOf "("  t && Txt.isSuffixOf ")"  t = True
+            | otherwise                                                           = False
 
     splitBalanced :: Char -> Char -> Text -> Maybe (Text, Text)
     splitBalanced openCh closeCh = goBal (0 :: Int) []
