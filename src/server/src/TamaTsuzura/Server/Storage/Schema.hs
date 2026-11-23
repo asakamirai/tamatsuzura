@@ -9,6 +9,7 @@ module TamaTsuzura.Server.Storage.Schema
       -- * スキーマバージョンと初期化
     , currentSchemaVersion
     , configureConnection
+    , synchronousPragmaForJournalMode
     , initializeSchema
     , inspectPragmas
     , backupDatabase
@@ -26,7 +27,7 @@ module TamaTsuzura.Server.Storage.Schema
     ) where
 
 import           Control.Exception                  (Handler(..), IOException, catches, finally, mask, onException, try)
-import           Control.Monad                      (unless, when)
+import           Control.Monad                      (unless)
 import           Data.Bifunctor                     (first)
 import qualified Data.Char                          as Char
 import           Data.Text                          (Text)
@@ -80,11 +81,21 @@ newtype StorageHandle = StorageHandle
 currentSchemaVersion :: Int
 currentSchemaVersion = 7
 
+-- | 実効 SQLite ジャーナルモードに応じた安全な @PRAGMA synchronous@ 文を選択する。
+-- WAL 非対応環境 (一部 NFS 等) で @PRAGMA journal_mode = WAL@ が別モードへフォールバックした場合に
+-- @synchronous = NORMAL@ が誤適用されてクラッシュ耐性が低下するのを防ぐため、
+-- 実効値が @"wal"@ の場合のみ @NORMAL@ とし、それ以外は常に @FULL@ を返す。
+synchronousPragmaForJournalMode :: Text -> SQLite.Query
+synchronousPragmaForJournalMode effectiveMode
+    | Txt.toLower effectiveMode == "wal" = "PRAGMA synchronous = NORMAL"
+    | otherwise                          = "PRAGMA synchronous = FULL"
+
 -- | 新規に開いた SQLite 接続へ CGI / Warp 運用で必須の PRAGMA 設定を適用する。
 -- ロック競合時に後続 PRAGMA 自体が即座に @SQLITE_BUSY@ とならないよう、
 -- 必ず @busy_timeout@ を最初に設定する。
 -- また期待ジャーナルモードが既に有効なファイル DB に対して毎回 @PRAGMA journal_mode = ...@ を
--- 再発行して不要な書き込みロック競合を起こさないよう、現在値を確認してから切替える。
+-- 再発行して不要な書き込みロック競合を起こさないよう、現在値を確認してから切替え、
+-- 切替後の実効ジャーナルモードを検証した上で @synchronous@ を適用する。
 configureConnection :: StorageConfig -> SQLite.Connection -> IO (Either StorageError ())
 configureConnection cfg conn = catchSqliteErrors $ do
     -- SQLite の PRAGMA 構文はバインドパラメータを受け付けないため、
@@ -106,16 +117,15 @@ configureConnection cfg conn = catchSqliteErrors $ do
                         modePragma = case cfg.journalMode of
                             JournalWal    -> "PRAGMA journal_mode = WAL"
                             JournalDelete -> "PRAGMA journal_mode = DELETE"
-
-                        syncPragma :: SQLite.Query
-                        syncPragma = case cfg.journalMode of
-                            JournalWal    -> "PRAGMA synchronous = NORMAL"
-                            JournalDelete -> "PRAGMA synchronous = FULL"
-                    when (Txt.toLower currentMode /= desiredMode) $ do
-                        _ <- SQLite.query_ conn modePragma :: IO [Only Text]
-                        pure ()
-                    SQLite.execute_ conn syncPragma
-                    pure (Right ())
+                    eEffectiveMode <-
+                        if Txt.toLower currentMode /= desiredMode
+                            then readSingleTextPragma conn modePragma
+                            else pure (Right currentMode)
+                    case eEffectiveMode of
+                        Left err -> pure (Left err)
+                        Right effectiveMode -> do
+                            SQLite.execute_ conn (synchronousPragmaForJournalMode effectiveMode)
+                            pure (Right ())
         StorageMemory ->
             pure (Right ())
 

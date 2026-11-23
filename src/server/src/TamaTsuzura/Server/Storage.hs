@@ -6,7 +6,10 @@
 module TamaTsuzura.Server.Storage
     ( -- * ストレージハンドルとライフサイクル
       StorageHandle
+    , StorageRunner(..)
+    , runStorageWith
     , withStorage
+    , withRequestStorage
     , inspectStoragePragmas
     , backupDatabase
       -- * 文書 CRUD (所有者分離)
@@ -53,8 +56,9 @@ module TamaTsuzura.Server.Storage
     , storageErrorToApiError
     ) where
 
-import           Control.Exception                   (bracket)
+import           Control.Exception                   (bracket, finally, mask, onException)
 import           Control.Monad                       (forM_, unless)
+import           Data.IORef                          (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import           Data.Map.Strict                     (Map)
 import qualified Data.Map.Strict                     as Map
 import           Data.Maybe                        (fromMaybe)
@@ -181,6 +185,70 @@ withStorage cfg action = catchSqliteErrors $ do
                 case eInitialized of
                     Left err -> pure (Left err)
                     Right () -> action (StorageHandle conn)
+
+-- | 1 HTTP リクエスト内で単一の SQLite 接続 ('StorageHandle') を遅延初期化・再利用するためのランナー。
+-- 初回 DB アクセス時のみ接続・PRAGMA 適用・スキーマ確認を行い、同一リクエスト内の後続認証・ハンドラ・
+-- スライディングセッション延長で接続を共有する。DB 非参照リクエストでは接続を開かない。
+newtype StorageRunner = StorageRunner
+    { runWithStorage :: forall a. (StorageHandle -> IO (Either StorageError a)) -> IO (Either StorageError a)
+      -- ^ 1 リクエスト内で共有される遅延オープン済み 'StorageHandle' を用いて操作を実行する
+    }
+
+-- | 'StorageRunner' 経由で SQLite ストレージ操作を実行する。
+-- 高ランクフィールドに対する 'OverloadedRecordDot' 制約を回避するためのヘルパ。
+runStorageWith ::
+       StorageRunner
+    -> (StorageHandle -> IO (Either StorageError a))
+    -> IO (Either StorageError a)
+runStorageWith (StorageRunner fn) = fn
+
+-- | 1 HTTP リクエストのスコープで 'StorageRunner' を提供し、リクエスト終了時 (正常・例外問わず) に
+-- 遅延オープンされた SQLite 接続があれば確実に閉じる。
+withRequestStorage :: StorageConfig -> (StorageRunner -> IO b) -> IO b
+withRequestStorage cfg body = do
+    handleRef <- newIORef (Nothing :: Maybe StorageHandle)
+    let closeIfOpen :: IO ()
+        closeIfOpen = do
+            mHandle <- atomicModifyIORef' handleRef (Nothing,)
+            case mHandle of
+                Nothing     -> pure ()
+                Just handle -> SQLite.close handle.connection
+
+        initConn :: SQLite.Connection -> IO (Either StorageError StorageHandle)
+        initConn conn = do
+            eConfigured <- configureConnection cfg conn
+            case eConfigured of
+                Left err -> pure (Left err)
+                Right () -> do
+                    eInitialized <- initializeSchema conn
+                    case eInitialized of
+                        Left err -> pure (Left err)
+                        Right () -> pure (Right (StorageHandle conn))
+
+        openAndCache :: IO (Either StorageError StorageHandle)
+        openAndCache = catchSqliteErrors $ mask $ \ restore -> do
+            dbTargetStr <- restore (prepareTargetPath cfg.target)
+            conn <- SQLite.open dbTargetStr
+            eRes <- restore (initConn conn) `onException` SQLite.close conn
+            case eRes of
+                Left err -> do
+                    SQLite.close conn
+                    pure (Left err)
+                Right handle -> do
+                    writeIORef handleRef (Just handle)
+                    pure (Right handle)
+
+        runner :: StorageRunner
+        runner = StorageRunner $ \ action -> do
+            mExisting <- readIORef handleRef
+            case mExisting of
+                Just handle -> action handle
+                Nothing -> do
+                    eOpened <- openAndCache
+                    case eOpened of
+                        Left err     -> pure (Left err)
+                        Right handle -> action handle
+    body runner `finally` closeIfOpen
 
 -- | 接続中の SQLite における主要 PRAGMA 設定値を取得する。
 inspectStoragePragmas :: StorageHandle -> IO (Either StorageError SqlitePragmas)

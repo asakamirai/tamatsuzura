@@ -7,7 +7,7 @@ module IntegrationSpec
     ( integrationSpec
     ) where
 
-import           Control.Exception                  (bracket)
+import           Control.Exception                  (AsyncException(..), SomeException, bracket, throwIO, try)
 import qualified Data.Aeson                         as Aeson
 import           Data.ByteString                    (ByteString)
 import qualified Data.ByteString                    as BS
@@ -25,6 +25,7 @@ import qualified Network.HTTP.Types                 as Http
 import qualified Network.Wai                        as Wai
 import qualified Network.Wai.Handler.CGI            as CGI
 import qualified Network.Wai.Handler.Warp           as Warp
+import qualified Network.Wai.Internal               as WaiInternal
 import qualified System.Directory.OsPath            as DirOS
 import           System.OsPath                      (OsPath)
 import qualified System.OsPath                      as OS
@@ -51,9 +52,12 @@ import           TamaTsuzura.Common.Revision
     )
 import           TamaTsuzura.Common.Text            (ToText(..))
 import           TamaTsuzura.Server.App
-    ( configErrorApplication
+    ( catchUncaughtExceptionsMiddleware
+    , configErrorApplication
     , mkApplicationWithAuth
     , mkCgiApplication
+    , warpBadRequestResponse
+    , warpExceptionResponse
     )
 import           TamaTsuzura.Server.Auth.Cookie     (AuthConfig(..), defaultAuthConfig)
 import           TamaTsuzura.Server.Auth.Crypto     (fastTestPasswordHashParams)
@@ -552,6 +556,92 @@ cgiIntegrationSpec = describe "CGI/1.1 handler end-to-end integration" $ do
                 apiErr <- decodeJson res.body :: IO ApiError
                 apiErr.code `shouldBe` ErrInternalServer
                 apiErr.message `shouldBe` "Internal server error"
+
+    it "catches pre-header uncaught sync exceptions cleanly in WAI middleware without double output after headers start, and rethrows async exceptions" $ do
+        let envVars :: [(String, String)]
+            envVars =
+                [ ("GATEWAY_INTERFACE", "CGI/1.1")
+                , ("REQUEST_METHOD", "GET")
+                , ("SCRIPT_NAME", "/api")
+                , ("PATH_INFO", "/health")
+                , ("QUERY_STRING", "")
+                , ("SERVER_PROTOCOL", "HTTP/1.1")
+                , ("SERVER_NAME", "localhost")
+                , ("SERVER_PORT", "80")
+                , ("REMOTE_ADDR", "127.0.0.1")
+                ]
+
+            preHeaderThrowApp :: Wai.Application
+            preHeaderThrowApp _ _ = throwIO (userError "secret-db-password-crash")
+
+        resPre <- runCgiApp envVars Nothing (catchUncaughtExceptionsMiddleware preHeaderThrowApp)
+        resPre.statusCode `shouldBe` 500
+        apiErr <- decodeJson resPre.body :: IO ApiError
+        apiErr.code `shouldBe` ErrInternalServer
+        apiErr.message `shouldBe` "Internal server error"
+
+        -- Post-header exception must NOT invoke respond a second time (prevents CGI double output)
+        respondCountRef <- newIORef (0 :: Int)
+        let postHeaderThrowApp :: Wai.Application
+            postHeaderThrowApp _ respond = do
+                _ <- respond (Wai.responseLBS Http.status200 [] "partial")
+                throwIO (userError "boom-after-respond")
+
+            countingRespond :: Wai.Response -> IO Wai.ResponseReceived
+            countingRespond _ = do
+                modifyIORef' respondCountRef (+ 1)
+                pure WaiInternal.ResponseReceived
+
+        ePost <- try (catchUncaughtExceptionsMiddleware postHeaderThrowApp Wai.defaultRequest countingRespond)
+            :: IO (Either SomeException Wai.ResponseReceived)
+        case ePost of
+            Left _  -> pure ()
+            Right _ -> expectationFailure "Expected post-header exception to be rethrown"
+        readIORef respondCountRef >>= (`shouldBe` 1)
+
+        -- Async exceptions must never be swallowed
+        let asyncThrowApp :: Wai.Application
+            asyncThrowApp _ _ = throwIO ThreadKilled
+        eAsync <- try (catchUncaughtExceptionsMiddleware asyncThrowApp Wai.defaultRequest (\ _ -> pure WaiInternal.ResponseReceived))
+            :: IO (Either AsyncException Wai.ResponseReceived)
+        case eAsync of
+            Left ThreadKilled -> pure ()
+            _                 -> expectationFailure "Expected ThreadKilled async exception to be rethrown"
+
+    it "hardens Warp settings by suppressing Server header and returning structured JSON 500/400 on framework exceptions" $ do
+        manager <- HttpClient.newManager HttpClient.defaultManagerSettings
+        let hardenedSettings :: Warp.Settings
+            hardenedSettings =
+                Warp.setServerName ""
+                    . Warp.setOnException (\ _ _ -> pure ())
+                    . Warp.setOnExceptionResponse warpExceptionResponse
+                    $ Warp.defaultSettings
+
+            failingApp :: Wai.Application
+            failingApp req respond
+                | Wai.pathInfo req == ["boom"] = throwIO (userError "warp-unhandled-secret")
+                | otherwise                    = respond (Wai.responseLBS Http.status200 [(Http.hContentType, "application/json")] "{}")
+
+        Warp.withApplicationSettings hardenedSettings (pure failingApp) $ \ port -> do
+            let baseUrl :: String
+                baseUrl = "http://127.0.0.1:" <> show port
+
+            resOk <- httpJsonWith manager Http.methodGet (baseUrl <> "/ok") [] Nothing
+            Http.statusCode (HttpClient.responseStatus resOk) `shouldBe` 200
+            lookup "Server" (HttpClient.responseHeaders resOk) `shouldBe` Nothing
+
+            resBoom <- httpJsonWith manager Http.methodGet (baseUrl <> "/boom") [] Nothing
+            Http.statusCode (HttpClient.responseStatus resBoom) `shouldBe` 500
+            lookup "Server" (HttpClient.responseHeaders resBoom) `shouldBe` Nothing
+            lookup "Cache-Control" (HttpClient.responseHeaders resBoom) `shouldBe` Just "no-store"
+            lookup "X-Content-Type-Options" (HttpClient.responseHeaders resBoom) `shouldBe` Just "nosniff"
+            boomErr <- decodeJson (HttpClient.responseBody resBoom) :: IO ApiError
+            boomErr.code `shouldBe` ErrInternalServer
+            boomErr.message `shouldBe` "Internal server error"
+
+        -- warpBadRequestResponse returns structured JSON 400
+        Http.statusCode (Wai.responseStatus warpBadRequestResponse) `shouldBe` 400
+        lookup "Cache-Control" (Wai.responseHeaders warpBadRequestResponse) `shouldBe` Just "no-store"
 
 warpRegister ::
        HttpClient.Manager

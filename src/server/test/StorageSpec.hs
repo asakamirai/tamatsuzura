@@ -71,7 +71,8 @@ import           TamaTsuzura.Server.Auth.Crypto
     , hashPasswordWithSalt
     )
 import           TamaTsuzura.Server.Storage
-    ( SqlitePragmas(..)
+    ( JournalMode(..)
+    , SqlitePragmas(..)
     , StorageConfig(..)
     , StorageError(..)
     , StorageHandle
@@ -93,21 +94,25 @@ import           TamaTsuzura.Server.Storage
     , mkBusyTimeoutMs
     , permanentDeleteDocument
     , restoreDocument
+    , runStorageWith
     , softDeleteDocument
     , softDeleteDocumentAt
     , storageErrorToApiError
     , updateDocument
     , updateDocumentAt
+    , withRequestStorage
     , withStorage
     )
 import           TamaTsuzura.Server.Storage.Auth   (StoredUser(..), createUserWith)
 import           TamaTsuzura.Server.Storage.Schema
-    ( asciiToLower
+    ( StorageHandle(..)
+    , asciiToLower
     , currentSchemaVersion
     , escapeLikePattern
     , formatSqliteUtcTime
     , initializeSchema
     , parseSqliteUtcTime
+    , synchronousPragmaForJournalMode
     , truncateToMicros
     , withImmediateTransaction
     )
@@ -213,6 +218,53 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
             pragmas.busyTimeoutMs `shouldBe` 3210
             pragmas.foreignKeys `shouldBe` True
             pragmas.userVersion `shouldBe` currentSchemaVersion
+
+    it "selects synchronous = NORMAL only when effective journal_mode is wal, and FULL otherwise" $
+        withTempDbPath "sync-mode.sqlite3" $ \ dbPath -> do
+            synchronousPragmaForJournalMode "wal" `shouldBe` "PRAGMA synchronous = NORMAL"
+            synchronousPragmaForJournalMode "WAL" `shouldBe` "PRAGMA synchronous = NORMAL"
+            synchronousPragmaForJournalMode "delete" `shouldBe` "PRAGMA synchronous = FULL"
+            synchronousPragmaForJournalMode "memory" `shouldBe` "PRAGMA synchronous = FULL"
+            synchronousPragmaForJournalMode "truncate" `shouldBe` "PRAGMA synchronous = FULL"
+
+            let walCfg :: StorageConfig
+                walCfg = defaultStorageConfig dbPath
+
+                delCfg :: StorageConfig
+                delCfg = StorageConfig
+                    { target        = StorageFile dbPath
+                    , busyTimeoutMs = defaultBusyTimeoutMs
+                    , journalMode   = JournalDelete
+                    }
+            walSync <- mustRight =<< withStorage walCfg (\ h -> do
+                rows <- SQLite.query_ h.connection "PRAGMA synchronous" :: IO [Only Int]
+                pure (Right rows))
+            walSync `shouldBe` [Only 1]
+
+            delSync <- mustRight =<< withStorage delCfg (\ h -> do
+                rows <- SQLite.query_ h.connection "PRAGMA synchronous" :: IO [Only Int]
+                pure (Right rows))
+            delSync `shouldBe` [Only 2]
+
+    it "lazily opens at most one SQLite connection per request in withRequestStorage and reuses it across calls" $
+        withTempDbPath "request-runner.sqlite3" $ \ dbPath -> do
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+
+            -- Unused runner must not create or open the DB file
+            withRequestStorage cfg (\ _ -> pure ())
+            DirOS.doesFileExist dbPath >>= (`shouldBe` False)
+
+            -- Multiple runStorageWith calls share the exact same SQLite connection (verified via TEMP TABLE)
+            withRequestStorage cfg $ \ runner -> do
+                () <- mustRight =<< runStorageWith runner (\ h -> do
+                    SQLite.execute_ h.connection "CREATE TEMP TABLE req_conn_marker (v INTEGER)"
+                    SQLite.execute_ h.connection "INSERT INTO req_conn_marker (v) VALUES (42)"
+                    pure (Right ()))
+                rows <- mustRight =<< runStorageWith runner (\ h -> do
+                    r <- SQLite.query_ h.connection "SELECT v FROM req_conn_marker" :: IO [Only Int]
+                    pure (Right r))
+                rows `shouldBe` [Only 42]
 
     it "initializes schema idempotently and persists documents across reopens" $
         withTempDbPath "persist.sqlite3" $ \ dbPath -> do

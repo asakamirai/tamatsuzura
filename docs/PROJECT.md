@@ -10,7 +10,7 @@
 
 ## 現在地
 
-**M0〜M16 完了済み。現在は M17（セルフホスト本番デプロイ・管理 CLI・セキュリティ仕上げ）を進行中です。**
+**M0〜M17 全マイルストーン完了済み。**
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
 | --- | --- | --- | --- |
@@ -31,7 +31,7 @@
 | M14 | クライアント大規模文書性能・32-bit Wasm メモリ最適化・PWA 安定化 | **完了** | [M14.md](./project/history/M14.md) |
 | M15 | オフライン同期・データ整合性・マルチタブ競合の完全解消 | **完了** | [M15.md](./project/history/M15.md) |
 | M16 | モバイルファースト UI・日常執筆 UX・Haskell 拡張の実用化 | **完了** | [M16.md](./project/history/M16.md) |
-| M17 | セルフホスト本番デプロイ・管理 CLI・セキュリティ仕上げ | **進行中** | — |
+| M17 | セルフホスト本番デプロイ・管理 CLI・セキュリティ仕上げ | **完了** | [M17.md](./project/history/M17.md) |
 
 ※ 各マイルストーンの詳細な目的・完了条件は [project/milestones.md](./project/milestones.md) を参照してください。
 
@@ -39,10 +39,8 @@
 
 ## 次のタスク
 
-### M17: セルフホスト本番デプロイ・管理 CLI・セキュリティ仕上げ
-- [x] Phase 1: デプロイパイプライン・管理 CLI 拡充・スクリプト／OpenAPI 同期（`tamatsuzura-admin` のビルド・同梱・配置、`backup` `0600` 権限強制、`list-users`/`unlock-user`/`purge-rate-limits`/`purge-trash`・`reset-password` ロック解除・`delete-user` レート制限掃除・`--password-stdin` 推奨、`setup.sh` 静的アセットアトミック配置＋`other` 権限ガイド、`run-server.sh` Docker 環境変数転送、`README.md`・`openapi.yaml` 同期）
-- [x] Phase 2: 認証・HTTP セキュリティ強化（ログイン・登録・パスワード変更の IP＋ユーザー名複合レート制限、HSTS `includeSubDomains` 環境変数設定化と `.htaccess` 整合、CSP `form-action 'self'`、`.htaccess` DB 遮断 `[NC]`）
-- [ ] Phase 3: CGI/Warp 堅牢性・SQLite 最適化（CGI 未捕捉例外の WAI ミドルウェア捕捉、Warp `setOnExceptionResponse` JSON 500・`Server` ヘッダ抑止、1 リクエスト内 SQLite 接続多重 open/close 解消、`PRAGMA journal_mode` 検証、2 版比較トランザクション外 diff、スライディングセッション延長見直し＋手動検証更新）
+現在、計画済みのマイルストーン（M0〜M17）はすべて完了しています。
+新たな機能追加・改善を行う場合は [project/backlog.md](./project/backlog.md) を確認し、スキル `add-milestone` を用いて新マイルストーンを追加してください。
 
 ---
 

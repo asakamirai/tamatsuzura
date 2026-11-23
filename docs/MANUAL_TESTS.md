@@ -771,6 +771,34 @@
 
 ---
 
+### MT-24: 本番デプロイバンドル・管理 CLI・複合レート制限・HSTS オプトイン・CGI/Warp 例外堅牢性（M17）
+
+**目的**: 配布バンドルへの `tamatsuzura-admin` 同梱・配置、`backup` の `0600` 権限強制、拡充された管理 CLI コマンド、IP＋ユーザー名複合レート制限、HSTS `includeSubDomains` オプトイン設定、および Warp `Server` ヘッダ抑止と CGI/Warp 構造化 JSON 500 応答を実機相当で確認する。
+
+**前提条件**:
+- Linux 環境で `scripts/package-deploy.sh` および `tamatsuzura-admin` / `tamatsuzura-server` / `tamatsuzura-cgi` が実行可能であること。
+
+**手順と確認項目**:
+1. **デプロイバンドルと `tamatsuzura-admin` 同梱確認**:
+   - `scripts/package-deploy.sh --skip-wasm`（またはフルビルド）を実行し、`dist/` のアーカイブ内および展開先に `bin/tamatsuzura-cgi` と `bin/tamatsuzura-admin` の双方が含まれることを確認する。
+   - `deploy_assets/deploy.conf` を作成してテストディレクトリ向けに `deploy_assets/setup.sh` を実行し、静的アセットがアトミック配置され、`tamatsuzura-admin` が配置されること、および設定サマリに `COOKIE_PATH`・`HSTS_INCLUDE_SUBDOMAINS` が表示されることを確認する。
+2. **管理 CLI (`backup` `0600`・`list-users`・`unlock-user`・`purge-rate-limits`・`purge-trash`)**:
+   - 一時 DB に対し `tamatsuzura-admin create-user`（`--password-stdin` 経由）→ `list-users` → `backup --output ./tmp-mt24-bak.sqlite3` を実行する。
+   - 確認項目: `stat -c '%a' ./tmp-mt24-bak.sqlite3` が `600` であること。`list-users` に作成したユーザーが表示されること。
+   - 連続ログイン失敗でロックアウトされたユーザーに対し `tamatsuzura-admin unlock-user --username <user>` を実行し、即座にログイン可能になること。`purge-rate-limits` および `purge-trash --older-than-days 0` が正常終了すること。
+3. **複合レート制限・HSTS オプトイン・Warp `Server` ヘッダ抑止**:
+   - `TAMATSUZURA_TRUST_PROXY_HEADERS=true` で `tamatsuzura-server` を起動し、`curl -i http://127.0.0.1:8080/api/health` のレスポンスに `Server:` ヘッダが含まれないこと、および `Content-Security-Policy` に `form-action 'self'` が含まれることを確認する。
+   - `curl -i -H 'X-Forwarded-Proto: https' http://127.0.0.1:8080/api/health` で既定では `Strict-Transport-Security: max-age=31536000`（`includeSubDomains` なし）が返り、`TAMATSUZURA_HSTS_INCLUDE_SUBDOMAINS=true` 指定時のみ `; includeSubDomains` が付加されることを確認する。
+   - 同一 IP から誤パスワードで 5 回失敗しても別 IP からの同一ユーザーログインはブロックされないこと、および `POST /api/auth/register`・`PUT /api/auth/password` も連続試行で `429 Too Many Requests` を返すことを確認する。
+4. **CGI/Warp 例外堅牢性（構造化 JSON 500/400・内部詳細非漏洩）**:
+   - `REQUEST_METHOD=GET SCRIPT_NAME=/api PATH_INFO=/health GATEWAY_INTERFACE=CGI/1.1 SERVER_PROTOCOL=HTTP/1.1 SERVER_NAME=localhost SERVER_PORT=80 REMOTE_ADDR=127.0.0.1 TAMATSUZURA_DB_BUSY_TIMEOUT_MS=invalid stack exec tamatsuzura-cgi` を実行し、`Status: 500`・`Cache-Control: no-store`・`{"error":"internal_error","message":"Internal server error"}` が返り内部詳細が標準出力へ漏洩しないことを確認する。
+   - 起動中の `tamatsuzura-server` に対し不正な HTTP リクエスト行（例: `printf 'BADREQUEST\r\n\r\n' | nc 127.0.0.1 8080`）を送出し、`Server:` ヘッダなしで `400 Bad Request`・`Cache-Control: no-store`・構造化 JSON エラーが返ることを確認する。
+5. 検証終了後、一時ファイル (`./tmp-mt24*`) を削除する。
+
+**再実施が必要になる変更**: `scripts/{build-server.sh,package-deploy.sh,run-server.sh}`、`deploy_assets/{setup.sh,deploy.conf.example,templates/htaccess.in,templates/api.cgi.in}`、`TamaTsuzura.Server.{Admin,Api,App,Auth.Cookie,Auth.Middleware,Config,Storage,Storage.Auth,Storage.Revision,Storage.Schema}`、`app/{CgiMain,WarpMain}.hs` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

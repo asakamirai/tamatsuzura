@@ -601,6 +601,30 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             refreshedSetCookie <- extractSetCookieHeader resMeExtended
             refreshedSetCookie `shouldSatisfy` Txt.isInfixOf "Max-Age="
 
+            -- 3b. Sliding session extension also fires on authenticated document APIs (not only /api/auth/me),
+            -- but invalid CSRF requests must NEVER trigger sliding extension
+            SQLite.withConnection dbStr $ \ conn ->
+                SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = '2020-01-01T00:00:00.000000Z'"
+            resBadCsrf <- sendRequest app Http.methodPost "/api/documents"
+                [(Http.hCookie, cookie1New), (csrfHeaderName, "invalid-csrf-token-value-12345678901234567890")]
+                (Just "{\"title\":\"nope\",\"body\":\"x\",\"format\":\"markdown\"}")
+            assertStatusCode 403 resBadCsrf
+            lookup Http.hSetCookie (WaiTest.simpleHeaders resBadCsrf) `shouldBe` Nothing
+
+            resDocsExtended <- sendRequest app Http.methodGet "/api/documents" [(Http.hCookie, cookie1New)] Nothing
+            assertStatusCode 200 resDocsExtended
+            refreshedDocsCookie <- extractSetCookieHeader resDocsExtended
+            refreshedDocsCookie `shouldSatisfy` Txt.isInfixOf "Max-Age="
+
+            -- Immediate subsequent request within throttle window does NOT emit Set-Cookie
+            resDocsNoExtend <- sendRequest app Http.methodGet "/api/documents" [(Http.hCookie, cookie1New)] Nothing
+            assertStatusCode 200 resDocsNoExtend
+            lookup Http.hSetCookie (WaiTest.simpleHeaders resDocsNoExtend) `shouldBe` Nothing
+
+            -- revoke-all with stale last_accessed_at must only emit the single Max-Age=0 clear cookie
+            SQLite.withConnection dbStr $ \ conn ->
+                SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = '2020-01-01T00:00:00.000000Z'"
+
             -- 4. POST /api/auth/sessions/revoke-all revokes all sessions across devices
             resLoginNew2 <- sendRequest app Http.methodPost "/api/auth/login" []
                 (Just "{\"username\":\"acct_user\",\"password\":\"brand-new-pass-123\"}")
@@ -617,9 +641,26 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             revokedBody.revokedCount `shouldBe` 2
             clearAllHdr <- extractSetCookieHeader resRevokeAll
             clearAllHdr `shouldSatisfy` Txt.isInfixOf "Max-Age=0"
+            length (filter (\ (k, _) -> k == Http.hSetCookie) (WaiTest.simpleHeaders resRevokeAll)) `shouldBe` 1
 
             assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1New)] Nothing
             assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookieDeviceB)] Nothing
+
+            -- Logout with stale last_accessed_at must also emit only the single Max-Age=0 clear cookie
+            resLoginForLogout <- sendRequest app Http.methodPost "/api/auth/login" []
+                (Just "{\"username\":\"acct_user\",\"password\":\"brand-new-pass-123\"}")
+            assertStatusCode 200 resLoginForLogout
+            sessForLogout <- decodeBody resLoginForLogout :: IO AuthSessionResponse
+            cookieForLogout <- extractCookiePair =<< extractSetCookieHeader resLoginForLogout
+            SQLite.withConnection dbStr $ \ conn ->
+                SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = '2020-01-01T00:00:00.000000Z'"
+            resStaleLogout <- sendRequest app Http.methodPost "/api/auth/logout"
+                [(Http.hCookie, cookieForLogout), (csrfHeaderName, TxtEnc.encodeUtf8 (toText sessForLogout.csrfToken))]
+                Nothing
+            assertStatusCode 204 resStaleLogout
+            clearLogoutHdr <- extractSetCookieHeader resStaleLogout
+            clearLogoutHdr `shouldSatisfy` Txt.isInfixOf "Max-Age=0"
+            length (filter (\ (k, _) -> k == Http.hSetCookie) (WaiTest.simpleHeaders resStaleLogout)) `shouldBe` 1
 
     it "enforces auth 16 KiB body limit, login 429 rate-limiting, security headers, CookiePath, and X-Forwarded-Port" $ do
         -- CookiePath validation & formatting

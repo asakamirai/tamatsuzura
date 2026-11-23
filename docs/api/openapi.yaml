@@ -761,6 +761,10 @@ components:
         The cookie `Path` attribute defaults to `/` and can be customized via `TAMATSUZURA_COOKIE_PATH`
         (must remain `/` when `TAMATSUZURA_COOKIE_NAME` uses the `__Host-` prefix).
         The server persists only the SHA-256 hash of the token in SQLite for full CGI stateless compatibility.
+        On authenticated API requests (excluding session revocation/rotation endpoints such as `/api/auth/logout`,
+        `/api/auth/password`, and `/api/auth/sessions/revoke-all`), when `last_accessed_at` exceeds the sliding
+        extension threshold (`max(60s, TTL / 4)`), the server extends the session TTL on a best-effort basis and
+        returns a refreshed `Set-Cookie` header.
     CsrfHeader:
       type: apiKey
       in: header

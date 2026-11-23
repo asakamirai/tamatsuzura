@@ -23,11 +23,14 @@ module TamaTsuzura.Server.Auth.Middleware
     , slidingExtensionThreshold
     , shouldExtendSession
     , maybeExtendSession
+    , maybeExtendSessionWithRunner
       -- * Servant Cookie セッション＋CSRF 認証ハンドラ
     , sessionAuthHandler
     , sessionAuthHandlerWith
+    , sessionAuthHandlerWithRunner
     , csrfSessionAuthHandler
     , csrfSessionAuthHandlerWith
+    , csrfSessionAuthHandlerWithRunner
     ) where
 
 import           Control.Applicative              ((<|>))
@@ -37,6 +40,7 @@ import           Data.ByteString                  (ByteString)
 import qualified Data.ByteString                  as BS
 import qualified Data.ByteString.Char8            as BS8
 import qualified Data.Char                        as Char
+import           Data.IORef                       (IORef, writeIORef)
 import           Data.Maybe                       (fromMaybe)
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
@@ -59,7 +63,9 @@ import           TamaTsuzura.Server.Api
     , jsonContentType
     )
 import           TamaTsuzura.Server.Auth.Cookie
-    ( CookieName
+    ( AuthConfig(..)
+    , CookieName
+    , buildSessionCookieHeaderWithPath
     , defaultSessionCookieName
     , extractSessionTokenFromHeadersWith
     )
@@ -71,6 +77,8 @@ import           TamaTsuzura.Server.Auth.Crypto
 import           TamaTsuzura.Server.Storage
     ( StorageConfig
     , StorageError(..)
+    , StorageRunner(..)
+    , runStorageWith
     , storageErrorToApiError
     )
 import qualified TamaTsuzura.Server.Storage       as Storage
@@ -344,6 +352,21 @@ sessionAuthHandlerWith targetCookieName storageCfg = mkAuthHandler $ \ req -> do
         { authenticated = authSess
         }
 
+-- | 1 リクエスト共有の 'StorageRunner' を用いた読み取り専用エンドポイント向け認証ハンドラ。
+-- セッション有効確認後、閾値経過時のみベストエフォートでスライディング延長を行い、
+-- 延長した場合は @extendedCookieRef@ へ更新済み @Set-Cookie@ ヘッダ値を記録する。
+sessionAuthHandlerWithRunner ::
+       AuthConfig
+    -> StorageRunner
+    -> IORef (Maybe Text)
+    -> AuthHandler Wai.Request SessionAuthContext
+sessionAuthHandlerWithRunner authCfg runner extendedCookieRef = mkAuthHandler $ \ req -> do
+    (rawToken, authSess) <- lookupAuthenticatedSession authCfg.cookieName runner req
+    extendedSess <- applySlidingExtension authCfg runner extendedCookieRef req rawToken authSess
+    pure SessionAuthContext
+        { authenticated = extendedSess
+        }
+
 -- | 状態変更エンドポイント向けの既定 Cookie 名 Servant Cookie セッション＋CSRF トークン認証ハンドラ。
 csrfSessionAuthHandler :: StorageConfig -> AuthHandler Wai.Request CsrfVerifiedSession
 csrfSessionAuthHandler = csrfSessionAuthHandlerWith defaultSessionCookieName
@@ -361,20 +384,84 @@ csrfSessionAuthHandlerWith targetCookieName storageCfg = mkAuthHandler $ \ req -
             }
         else Servant.throwError (apiErrorToServerError invalidCsrfError)
 
+-- | 1 リクエスト共有の 'StorageRunner' を用いた状態変更エンドポイント向け認証＋CSRF 検証ハンドラ。
+-- CSRF 検証通過後、セッション破棄・ローテーション系エンドポイント (@logout@ / @sessions/revoke-all@ / @password@) 以外では、
+-- 閾値経過時にスライディング延長を行い @extendedCookieRef@ へ更新済み Cookie を記録する。
+csrfSessionAuthHandlerWithRunner ::
+       AuthConfig
+    -> StorageRunner
+    -> IORef (Maybe Text)
+    -> AuthHandler Wai.Request CsrfVerifiedSession
+csrfSessionAuthHandlerWithRunner authCfg runner extendedCookieRef = mkAuthHandler $ \ req -> do
+    (rawToken, authSess) <- lookupAuthenticatedSession authCfg.cookieName runner req
+    providedCsrf <- extractAndValidateCsrfHeader (Wai.requestHeaders req)
+    if verifyCsrfToken authSess.session.csrfToken providedCsrf
+        then do
+            extendedSess <- applySlidingExtension authCfg runner extendedCookieRef req rawToken authSess
+            pure CsrfVerifiedSession
+                { authenticated = extendedSess
+                }
+        else Servant.throwError (apiErrorToServerError invalidCsrfError)
+
 authenticateSessionRequest ::
        CookieName
     -> StorageConfig
     -> Wai.Request
     -> Handler AuthenticatedSession
-authenticateSessionRequest targetCookieName storageCfg req = do
+authenticateSessionRequest targetCookieName storageCfg req =
+    snd <$> lookupAuthenticatedSession
+        targetCookieName
+        StorageRunner { runWithStorage = Storage.withStorage storageCfg }
+        req
+
+lookupAuthenticatedSession ::
+       CookieName
+    -> StorageRunner
+    -> Wai.Request
+    -> Handler (SessionToken, AuthenticatedSession)
+lookupAuthenticatedSession targetCookieName runner req = do
     rawToken <- extractValidSessionToken targetCookieName (Wai.requestHeaders req)
-    eLookup <- liftIO (Storage.withStorage storageCfg (`lookupValidSession` rawToken))
+    eLookup <- liftIO (runStorageWith runner (`lookupValidSession` rawToken))
     case eLookup of
-        Right (Just authSess) -> pure authSess
+        Right (Just authSess) -> pure (rawToken, authSess)
         Right Nothing         -> Servant.throwError (apiErrorToServerError unauthorizedError)
         Left storageErr       -> do
             logIfInternalError storageErr
             Servant.throwError (apiErrorToServerError (storageErrorToApiError storageErr))
+
+applySlidingExtension ::
+       AuthConfig
+    -> StorageRunner
+    -> IORef (Maybe Text)
+    -> Wai.Request
+    -> SessionToken
+    -> AuthenticatedSession
+    -> Handler AuthenticatedSession
+applySlidingExtension authCfg runner extendedCookieRef req rawToken authSess
+    | skipsSlidingExtension (Wai.pathInfo req) = pure authSess
+    | otherwise = do
+        (updatedSess, wasExtended) <-
+            liftIO (maybeExtendSessionWithRunner authCfg.sessionTtl runner authSess)
+        if wasExtended
+            then do
+                let cookieHdr :: Text
+                    cookieHdr = buildSessionCookieHeaderWithPath
+                        authCfg.cookieName
+                        authCfg.cookiePath
+                        authCfg.cookieSecureMode
+                        (Wai.isSecure req)
+                        authCfg.sessionTtl
+                        rawToken
+                liftIO (writeIORef extendedCookieRef (Just cookieHdr))
+                pure updatedSess
+            else pure updatedSess
+  where
+    skipsSlidingExtension :: [Text] -> Bool
+    skipsSlidingExtension pathSegs = case pathSegs of
+        ["api", "auth", "logout"]                 -> True
+        ["api", "auth", "password"]               -> True
+        ["api", "auth", "sessions", "revoke-all"] -> True
+        _                                         -> False
 
 -- | 最終アクセス時刻が閾値以上古い場合にのみベストエフォートで 'touchSessionAt' を実行し、
 -- 延長されたセッションと延長有無フラグを返す。SQLite の一時的なロック競合時は延長をスキップして
@@ -384,14 +471,23 @@ maybeExtendSession ::
     -> StorageConfig
     -> AuthenticatedSession
     -> IO (AuthenticatedSession, Bool)
-maybeExtendSession ttl storageCfg authSess = do
+maybeExtendSession ttl storageCfg =
+    maybeExtendSessionWithRunner ttl StorageRunner { runWithStorage = Storage.withStorage storageCfg }
+
+-- | 既存の 'StorageRunner' を再利用してスライディングセッション延長を行う。
+maybeExtendSessionWithRunner ::
+       SessionTtlSeconds
+    -> StorageRunner
+    -> AuthenticatedSession
+    -> IO (AuthenticatedSession, Bool)
+maybeExtendSessionWithRunner ttl runner authSess = do
     now <- getCurrentTime
     if not (shouldExtendSession ttl now authSess.session)
         then pure (authSess, False)
         else do
             let newExp :: UTCTime
                 newExp = addUTCTime (sessionTtlDiffTime ttl) now
-            eTouched <- Storage.withStorage storageCfg $ \ handle ->
+            eTouched <- runStorageWith runner $ \ handle ->
                 touchSessionAt handle authSess.session.tokenHash now (Just newExp)
             case eTouched of
                 Right True ->

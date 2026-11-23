@@ -316,9 +316,9 @@ getDocumentRevision handle ownerId docId targetRev =
                     reconstructRevisionDetailInTx handle.connection docId currentBody currentRev targetRev
 
 -- | 所有者本人の文書について、任意の 2 リビジョン (@fromRev@ から @toRev@) を
--- 同一読み取りトランザクション内で再構成し、差分比較レスポンスを生成する。
--- 高いリビジョン番号を先に再構成してそこから低いリビジョンへ続けて巻き戻すことで、
--- 同一区間の二重巻き戻しを解消する。
+-- 同一読み取りトランザクション内で再構成し、トランザクション終了後に差分比較レスポンスを生成する。
+-- 高いリビジョン番号を先に再構成してそこから低いリビジョンへ続けて巻き戻すことで同一区間の二重巻き戻しを解消し、
+-- さらに重い unified diff 計算を SQLite 読み取りトランザクション外で正格評価することでロック保持時間を最小化する。
 compareDocumentRevisions ::
        StorageHandle
     -> UserId
@@ -327,8 +327,8 @@ compareDocumentRevisions ::
     -> RevisionNumber
     -> IO (Either StorageError RevisionCompareResponse)
 compareDocumentRevisions handle ownerId docId fromRev toRev =
-    catchSqliteErrors $
-        withReadTransaction handle.connection $ do
+    catchSqliteErrors $ do
+        eSnapshots <- withReadTransaction handle.connection $ do
             eMeta <- fetchCurrentDocMetaInTx handle.connection ownerId docId
             case eMeta of
                 Left err -> pure (Left err)
@@ -336,17 +336,7 @@ compareDocumentRevisions handle ownerId docId fromRev toRev =
                     if fromRev == toRev
                         then do
                             eSingle <- reconstructRevisionSnapshotInTx handle.connection docId currentBody currentRev fromRev
-                            pure $ fmap
-                                ( \ (summary, _, _) -> RevisionCompareResponse
-                                    { documentId    = docId
-                                    , fromRevision  = summary
-                                    , toRevision    = summary
-                                    , titleChanged  = False
-                                    , formatChanged = False
-                                    , bodyDiff      = emptyUnifiedDiff
-                                    }
-                                )
-                                eSingle
+                            pure $ fmap (\ (summary, _, _) -> Left summary) eSingle
                         else do
                             let higherRev :: RevisionNumber
                                 higherRev = max fromRev toRev
@@ -366,25 +356,33 @@ compareDocumentRevisions handle ownerId docId fromRev toRev =
                                     pure $ fmap
                                         ( \ (lowerSummary, lowerBody, _) ->
                                             if fromRev <= toRev
-                                                then buildCompareResponse lowerSummary lowerBody higherSummary higherBody
-                                                else buildCompareResponse higherSummary higherBody lowerSummary lowerBody
+                                                then Right (lowerSummary, lowerBody, higherSummary, higherBody)
+                                                else Right (higherSummary, higherBody, lowerSummary, lowerBody)
                                         )
                                         eLower
-  where
-    buildCompareResponse ::
-           RevisionSummary
-        -> DocumentBody
-        -> RevisionSummary
-        -> DocumentBody
-        -> RevisionCompareResponse
-    buildCompareResponse fromSummary fromBody toSummary toBody = RevisionCompareResponse
-        { documentId    = docId
-        , fromRevision  = fromSummary
-        , toRevision    = toSummary
-        , titleChanged  = fromSummary.title /= toSummary.title
-        , formatChanged = fromSummary.format /= toSummary.format
-        , bodyDiff      = generateUnifiedDiff (toText fromBody) (toText toBody)
-        }
+        case eSnapshots of
+            Left err -> pure (Left err)
+            Right (Left summary) ->
+                pure $ Right RevisionCompareResponse
+                    { documentId    = docId
+                    , fromRevision  = summary
+                    , toRevision    = summary
+                    , titleChanged  = False
+                    , formatChanged = False
+                    , bodyDiff      = emptyUnifiedDiff
+                    }
+            Right (Right (fromSummary, fromBody, toSummary, toBody)) -> do
+                -- SQLite 読み取りトランザクション解放後に unified diff を正格評価する
+                bodyDiff <- evaluate (generateUnifiedDiff (toText fromBody) (toText toBody))
+                _ <- evaluate (Txt.length (toText bodyDiff))
+                pure $ Right RevisionCompareResponse
+                    { documentId    = docId
+                    , fromRevision  = fromSummary
+                    , toRevision    = toSummary
+                    , titleChanged  = fromSummary.title /= toSummary.title
+                    , formatChanged = fromSummary.format /= toSummary.format
+                    , bodyDiff      = bodyDiff
+                    }
 
 -- | トランザクション内で指定リビジョン番号のサマリ・再構成済み本文・保存済み diff を取得・整合性検証する。
 -- 初版 @r1@ の空 diff のオンデマンド展開を行わないため、比較 API や復元操作で不要な diff 計算を避けられる。

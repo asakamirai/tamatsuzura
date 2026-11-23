@@ -13,6 +13,9 @@ module TamaTsuzura.Server.App
     , mkWarpApplicationWithAuth
     , mkCgiApplication
     , configErrorApplication
+    , catchUncaughtExceptionsMiddleware
+    , warpBadRequestResponse
+    , warpExceptionResponse
     , normalizeCgiRequest
       -- re-export
     , ServerPort
@@ -24,17 +27,18 @@ module TamaTsuzura.Server.App
     , CgiConfig(..)
     ) where
 
-import           Control.Exception                (Exception, catch, evaluate, throwIO)
+import           Control.Exception                (Exception, SomeAsyncException, SomeException, catch, evaluate, fromException, throwIO)
 import           Control.Monad.IO.Class           (liftIO)
 import qualified Data.Aeson                       as Aeson
 import           Data.ByteString                  (ByteString)
 import qualified Data.ByteString                  as BS
 import qualified Data.ByteString.Char8            as BS8
 import qualified Data.Char                        as Char
-import           Data.IORef                       (IORef, atomicModifyIORef', newIORef)
+import           Data.IORef                       (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import           Data.Maybe                       (fromMaybe)
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
+import qualified Data.Text.Encoding               as TxtEnc
 import qualified Data.Text.IO                     as TxtIO
 import qualified Network.HTTP.Types               as Http
 import qualified Network.Wai                      as Wai
@@ -126,15 +130,14 @@ import           TamaTsuzura.Server.Auth.Crypto
     , verifyPassword
     )
 import           TamaTsuzura.Server.Auth.Middleware
-    ( csrfSessionAuthHandlerWith
-    , maybeExtendSession
+    ( csrfSessionAuthHandlerWithRunner
     , noStoreCacheMiddleware
     , normalizeCookieHeadersMiddleware
     , normalizeRequestSecurityMiddleware
     , originCheckMiddleware
     , securityHeadersMiddleware
     , securityHeadersMiddlewareWith
-    , sessionAuthHandlerWith
+    , sessionAuthHandlerWithRunner
     )
 import           TamaTsuzura.Server.Config
     ( CgiConfig(..)
@@ -150,7 +153,10 @@ import           TamaTsuzura.Server.Storage
     ( StorageConfig
     , StorageError(..)
     , StorageHandle
+    , StorageRunner
+    , runStorageWith
     , storageErrorToApiError
+    , withRequestStorage
     )
 import qualified TamaTsuzura.Server.Storage       as Storage
 import           TamaTsuzura.Server.Storage.Auth
@@ -194,23 +200,43 @@ mkApplication = mkApplicationWithAuth defaultAuthConfig
 
 -- | 指定した 'AuthConfig' と 'StorageConfig' を用いて
 -- CGI と Warp の双方で共有される完全ステートレスな WAI / Servant アプリケーションを構築する。
+-- 1 HTTP リクエスト単位で単一の SQLite 接続を遅延初期化・共有 ('withRequestStorage') し、
+-- 認証とハンドラ・スライディングセッション延長間での多重 open/close を解消する。
 mkApplicationWithAuth :: AuthConfig -> StorageConfig -> Wai.Application
 mkApplicationWithAuth authCfg storageCfg =
     normalizeRequestSecurityMiddleware authCfg.trustProxyHeaders
         . securityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
         . noStoreCacheMiddleware
+        . catchUncaughtExceptionsMiddleware
         . limitRequestBodyMiddleware maxRawRequestBodyBytes maxAuthRequestBodyBytes
         . normalizeErrorResponseMiddleware
         . normalizeCookieHeadersMiddleware
         . originCheckMiddleware authCfg.trustProxyHeaders
-        $ Servant.serveWithContext
-            tamaTsuzuraApiProxy
-            ( apiErrorFormatters
-                :. sessionAuthHandlerWith authCfg.cookieName storageCfg
-                :. csrfSessionAuthHandlerWith authCfg.cookieName storageCfg
-                :. EmptyContext
-            )
-            (serverHandlers authCfg storageCfg)
+        $ \ req respond ->
+            withRequestStorage storageCfg $ \ storageRunner -> do
+                extendedCookieRef <- newIORef (Nothing :: Maybe Text)
+                let respondWithExtendedCookie :: Wai.Response -> IO Wai.ResponseReceived
+                    respondWithExtendedCookie res = do
+                        mRefreshedCookie <- readIORef extendedCookieRef
+                        case mRefreshedCookie of
+                            Nothing -> respond res
+                            Just cookieHdr ->
+                                let hasSetCookie :: Bool
+                                    hasSetCookie = any (\ (name, _) -> name == Http.hSetCookie) (Wai.responseHeaders res)
+                                in  if hasSetCookie
+                                        then respond res
+                                        else respond (Wai.mapResponseHeaders ((Http.hSetCookie, TxtEnc.encodeUtf8 cookieHdr) :) res)
+
+                    servantApp :: Wai.Application
+                    servantApp = Servant.serveWithContext
+                        tamaTsuzuraApiProxy
+                        ( apiErrorFormatters
+                            :. sessionAuthHandlerWithRunner authCfg storageRunner extendedCookieRef
+                            :. csrfSessionAuthHandlerWithRunner authCfg storageRunner extendedCookieRef
+                            :. EmptyContext
+                        )
+                        (serverHandlers authCfg storageRunner)
+                servantApp req respondWithExtendedCookie
 
 -- | 既定の 'defaultAuthConfig' を用いた Warp 開発・スタンドアロン運用向け WAI アプリケーションを構築する。
 -- @staticDir@ が指定された場合、@/api/...@ 以外へのリクエストを静的アセット配信へ振り分ける。
@@ -237,11 +263,59 @@ mkCgiApplication cgiCfg =
 configErrorApplication :: Wai.Application
 configErrorApplication =
     noStoreCacheMiddleware . securityHeadersMiddleware $ \ _ respond ->
-        respond $ jsonErrorResponse Http.status500 ApiError
-            { code    = ErrInternalServer
-            , message = "Internal server error"
+        respond (jsonErrorResponse Http.status500 internalServerError)
+
+-- | リクエスト処理中の未捕捉同期例外を WAI ミドルウェア層で捕捉し、
+-- ヘッダ未送出時のみ標準エラー出力へ記録したうえで構造化 JSON HTTP 500 を返却する。
+-- 既に 'respond' 呼び出し済み (ヘッダ送出開始後) に例外が発生した場合は、
+-- CGI / Warp 双方で二重 HTTP 出力を起こさないようそのまま上位へ再送出する。
+catchUncaughtExceptionsMiddleware :: Wai.Middleware
+catchUncaughtExceptionsMiddleware app req respond = do
+    responseStartedRef <- newIORef False
+    let trackedRespond :: Wai.Response -> IO Wai.ResponseReceived
+        trackedRespond res = do
+            writeIORef responseStartedRef True
+            respond res
+    app req trackedRespond `catch` \ (ex :: SomeException) ->
+        case fromException ex :: Maybe SomeAsyncException of
+            Just asyncEx -> throwIO asyncEx
+            Nothing -> do
+                TxtIO.hPutStrLn Sys.stderr ("[tamatsuzura] Uncaught exception: " <> Txt.pack (show ex))
+                alreadyStarted <- readIORef responseStartedRef
+                if alreadyStarted
+                    then throwIO ex
+                    else respond (jsonErrorResponse Http.status500 internalServerError)
+
+-- | Warp の @setOnExceptionResponse@ で使用する構造化 JSON HTTP 400 レスポンス。
+warpBadRequestResponse :: Wai.Response
+warpBadRequestResponse =
+    Wai.responseLBS
+        Http.status400
+        hardenedErrorHeaders
+        ( Aeson.encode ApiError
+            { code    = ErrValidation
+            , message = "Bad request"
             , field   = Nothing
             }
+        )
+
+-- | Warp の @setOnExceptionResponse@ で使用する構造化 JSON HTTP 500 レスポンス。
+-- 例外詳細をクライアントへ漏洩せず、基本セキュリティヘッダと @Cache-Control: no-store@ を付与する。
+warpExceptionResponse :: SomeException -> Wai.Response
+warpExceptionResponse _ =
+    Wai.responseLBS
+        Http.status500
+        hardenedErrorHeaders
+        (Aeson.encode internalServerError)
+
+hardenedErrorHeaders :: Http.ResponseHeaders
+hardenedErrorHeaders =
+    [ (Http.hContentType, jsonContentType)
+    , ("Cache-Control", "no-store")
+    , ("X-Content-Type-Options", "nosniff")
+    , ("X-Frame-Options", "DENY")
+    , ("Referrer-Policy", "no-referrer")
+    ]
 
 -- | Apache の @ScriptAlias /api /path/to/tamatsuzura-cgi@ 等のように
 -- @SCRIPT_NAME@ 側が @/api@ を消費し @PATH_INFO@ が @/documents@ となる配置でも
@@ -382,49 +456,49 @@ jsonErrorResponse status apiErr =
         [(Http.hContentType, jsonContentType)]
         (Aeson.encode apiErr)
 
-serverHandlers :: AuthConfig -> StorageConfig -> Server TamaTsuzuraApi
-serverHandlers authCfg storageCfg =
+serverHandlers :: AuthConfig -> StorageRunner -> Server TamaTsuzuraApi
+serverHandlers authCfg storageRunner =
     handleHealth authCfg
-        :<|> authHandlers authCfg storageCfg
-        :<|> documentsHandlers storageCfg
-        :<|> handleListTags storageCfg
-        :<|> handleListFolders storageCfg
+        :<|> authHandlers authCfg storageRunner
+        :<|> documentsHandlers storageRunner
+        :<|> handleListTags storageRunner
+        :<|> handleListFolders storageRunner
 
-authHandlers :: AuthConfig -> StorageConfig -> Server AuthApi
-authHandlers authCfg storageCfg =
-    handleRegister authCfg storageCfg
-        :<|> handleLogin authCfg storageCfg
-        :<|> handleLogout authCfg storageCfg
-        :<|> handleMe authCfg storageCfg
-        :<|> handleUpdateProfile storageCfg
-        :<|> handleChangePassword authCfg storageCfg
-        :<|> handleRevokeAllSessions authCfg storageCfg
+authHandlers :: AuthConfig -> StorageRunner -> Server AuthApi
+authHandlers authCfg storageRunner =
+    handleRegister authCfg storageRunner
+        :<|> handleLogin authCfg storageRunner
+        :<|> handleLogout authCfg storageRunner
+        :<|> handleMe
+        :<|> handleUpdateProfile storageRunner
+        :<|> handleChangePassword authCfg storageRunner
+        :<|> handleRevokeAllSessions authCfg storageRunner
 
-documentsHandlers :: StorageConfig -> Server DocumentsApi
-documentsHandlers storageCfg =
-    handleListDocuments storageCfg
-        :<|> handleCreateDocument storageCfg
-        :<|> documentByIdHandlers storageCfg
+documentsHandlers :: StorageRunner -> Server DocumentsApi
+documentsHandlers storageRunner =
+    handleListDocuments storageRunner
+        :<|> handleCreateDocument storageRunner
+        :<|> documentByIdHandlers storageRunner
 
-documentByIdHandlers :: StorageConfig -> Text -> Server DocumentByIdApi
-documentByIdHandlers storageCfg rawId =
-    handleGetDocument storageCfg rawId
-        :<|> handleUpdateDocument storageCfg rawId
-        :<|> handleSoftDeleteDocument storageCfg rawId
-        :<|> handleRestoreDocument storageCfg rawId
-        :<|> handlePermanentDeleteDocument storageCfg rawId
-        :<|> documentRevisionsHandlers storageCfg rawId
+documentByIdHandlers :: StorageRunner -> Text -> Server DocumentByIdApi
+documentByIdHandlers storageRunner rawId =
+    handleGetDocument storageRunner rawId
+        :<|> handleUpdateDocument storageRunner rawId
+        :<|> handleSoftDeleteDocument storageRunner rawId
+        :<|> handleRestoreDocument storageRunner rawId
+        :<|> handlePermanentDeleteDocument storageRunner rawId
+        :<|> documentRevisionsHandlers storageRunner rawId
 
-documentRevisionsHandlers :: StorageConfig -> Text -> Server DocumentRevisionsApi
-documentRevisionsHandlers storageCfg rawId =
-    handleListDocumentRevisions storageCfg rawId
-        :<|> handleCompareDocumentRevisions storageCfg rawId
-        :<|> documentRevisionByNumberHandlers storageCfg rawId
+documentRevisionsHandlers :: StorageRunner -> Text -> Server DocumentRevisionsApi
+documentRevisionsHandlers storageRunner rawId =
+    handleListDocumentRevisions storageRunner rawId
+        :<|> handleCompareDocumentRevisions storageRunner rawId
+        :<|> documentRevisionByNumberHandlers storageRunner rawId
 
-documentRevisionByNumberHandlers :: StorageConfig -> Text -> Text -> Server DocumentRevisionByNumberApi
-documentRevisionByNumberHandlers storageCfg rawId rawRev =
-    handleGetDocumentRevision storageCfg rawId rawRev
-        :<|> handleRestoreDocumentRevision storageCfg rawId rawRev
+documentRevisionByNumberHandlers :: StorageRunner -> Text -> Text -> Server DocumentRevisionByNumberApi
+documentRevisionByNumberHandlers storageRunner rawId rawRev =
+    handleGetDocumentRevision storageRunner rawId rawRev
+        :<|> handleRestoreDocumentRevision storageRunner rawId rawRev
 
 handleHealth :: AuthConfig -> Handler HealthStatus
 handleHealth authCfg = pure HealthStatus
@@ -434,13 +508,13 @@ handleHealth authCfg = pure HealthStatus
 
 handleRegister ::
        AuthConfig
-    -> StorageConfig
+    -> StorageRunner
     -> IsSecure
     -> Maybe RawCookieHeader
     -> Maybe Text
     -> RegisterRequest
     -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
-handleRegister authCfg storageCfg isSec mCookieHdr mClientIp req = do
+handleRegister authCfg storageRunner isSec mCookieHdr mClientIp req = do
     case authCfg.registrationPolicy of
         RegistrationClosed ->
             Servant.throwError $ apiErrorToServerError ApiError
@@ -455,7 +529,7 @@ handleRegister authCfg storageCfg isSec mCookieHdr mClientIp req = do
 
         registerIpKey :: Text
         registerIpKey = "register-ip:" <> clientIp
-    enforceRateLimits storageCfg [registerIpKey]
+    enforceRateLimits storageRunner [registerIpKey]
 
     validatedReq <-
         either
@@ -465,17 +539,17 @@ handleRegister authCfg storageCfg isSec mCookieHdr mClientIp req = do
 
     -- 重複ユーザー名の場合は高コストな Argon2id 計算を省略して即時 409 を返す
     -- (レースコンディション時は createUser の BEGIN IMMEDIATE が原子的重複検査を保証する)
-    mExisting <- runStorage storageCfg (`getUserByUsername` validatedReq.username)
+    mExisting <- runStorage storageRunner (`getUserByUsername` validatedReq.username)
     case mExisting of
         Just _ -> do
-            _ <- runStorage storageCfg (\ h -> recordRateLimitFailureWithThreshold h 5 registerIpKey)
+            _ <- runStorage storageRunner (\ h -> recordRateLimitFailureWithThreshold h 5 registerIpKey)
             Servant.throwError (apiErrorToServerError (storageErrorToApiError (UsernameAlreadyExists validatedReq.username)))
         Nothing -> pure ()
 
     -- 新規登録試行を記録し、同一 IP からの Argon2id CPU 枯渇や大量アカウント作成を抑止する
-    _ <- runStorage storageCfg (\ h -> recordRateLimitFailureWithThreshold h 5 registerIpKey)
+    _ <- runStorage storageRunner (\ h -> recordRateLimitFailureWithThreshold h 5 registerIpKey)
 
-    -- Argon2id 計算中は SQLite 接続・トランザクションを一切保持しない
+    -- Argon2id 計算中は SQLite トランザクションを一切保持しない
     ePwHash <- liftIO (hashPassword authCfg.passwordHashParams validatedReq.password)
     pwHash <- case ePwHash of
         Right h -> pure h
@@ -486,7 +560,7 @@ handleRegister authCfg storageCfg isSec mCookieHdr mClientIp req = do
     let mOldSessionHash :: Maybe SessionTokenHash
         mOldSessionHash = extractPreviousSessionHash authCfg.cookieName mCookieHdr
 
-    (storedUser, rawToken, storedSession) <- runStorage storageCfg $ \ handle ->
+    (storedUser, rawToken, storedSession) <- runStorage storageRunner $ \ handle ->
         registerUserWithSession
             handle
             validatedReq.username
@@ -504,13 +578,13 @@ handleRegister authCfg storageCfg isSec mCookieHdr mClientIp req = do
 
 handleLogin ::
        AuthConfig
-    -> StorageConfig
+    -> StorageRunner
     -> IsSecure
     -> Maybe RawCookieHeader
     -> Maybe Text
     -> LoginRequest
     -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
-handleLogin authCfg storageCfg isSec mCookieHdr mClientIp req = do
+handleLogin authCfg storageRunner isSec mCookieHdr mClientIp req = do
     let clientIp :: Text
         clientIp = fromMaybe "unknown" mClientIp
 
@@ -519,30 +593,30 @@ handleLogin authCfg storageCfg isSec mCookieHdr mClientIp req = do
 
         ipOnlyKey :: Text
         ipOnlyKey = "login-ip:" <> clientIp
-    enforceRateLimits storageCfg [userIpKey, ipOnlyKey]
+    enforceRateLimits storageRunner [userIpKey, ipOnlyKey]
 
-    mStoredUser <- runStorage storageCfg (`getUserByUsername` req.username)
+    mStoredUser <- runStorage storageRunner (`getUserByUsername` req.username)
     storedUser <- case mStoredUser of
         Nothing -> do
             -- 未登録ユーザーでも同一パラメータの Argon2id 計算を実行して応答時間の差によるユーザー列挙を抑制する
             _ <- liftIO (evaluate (hashPasswordWithSalt authCfg.passwordHashParams dummyTimingSalt req.password))
-            _ <- runStorage storageCfg (`recordLoginFailure` userIpKey)
-            _ <- runStorage storageCfg (\ h -> recordRateLimitFailureWithThreshold h 20 ipOnlyKey)
+            _ <- runStorage storageRunner (`recordLoginFailure` userIpKey)
+            _ <- runStorage storageRunner (\ h -> recordRateLimitFailureWithThreshold h 20 ipOnlyKey)
             Servant.throwError (apiErrorToServerError invalidCredentialsError)
         Just userRec ->
             if verifyPassword req.password userRec.passwordHash
                 then pure userRec
                 else do
-                    _ <- runStorage storageCfg (`recordLoginFailure` userIpKey)
-                    _ <- runStorage storageCfg (\ h -> recordRateLimitFailureWithThreshold h 20 ipOnlyKey)
+                    _ <- runStorage storageRunner (`recordLoginFailure` userIpKey)
+                    _ <- runStorage storageRunner (\ h -> recordRateLimitFailureWithThreshold h 20 ipOnlyKey)
                     Servant.throwError (apiErrorToServerError invalidCredentialsError)
 
-    () <- runStorage storageCfg (`clearLoginRateLimit` userIpKey)
+    () <- runStorage storageRunner (`clearLoginRateLimit` userIpKey)
 
     let mOldSessionHash :: Maybe SessionTokenHash
         mOldSessionHash = extractPreviousSessionHash authCfg.cookieName mCookieHdr
 
-    (rawToken, storedSession) <- runStorage storageCfg $ \ handle ->
+    (rawToken, storedSession) <- runStorage storageRunner $ \ handle ->
         rotateLoginSession handle storedUser.profile.id authCfg.sessionTtl mOldSessionHash
 
     let cookieHeader :: Text
@@ -554,61 +628,46 @@ handleLogin authCfg storageCfg isSec mCookieHdr mClientIp req = do
 
 handleLogout ::
        AuthConfig
-    -> StorageConfig
+    -> StorageRunner
     -> CsrfVerifiedSession
     -> IsSecure
     -> Handler (Headers '[Header "Set-Cookie" Text] NoContent)
-handleLogout authCfg storageCfg csrfSession isSec = do
-    () <- runStorage storageCfg (`logoutSession` csrfSession.authenticated.session.tokenHash)
+handleLogout authCfg storageRunner csrfSession isSec = do
+    () <- runStorage storageRunner (`logoutSession` csrfSession.authenticated.session.tokenHash)
     let clearHeader :: Text
         clearHeader = buildClearSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure)
     pure (Servant.addHeader clearHeader NoContent)
 
 handleMe ::
-       AuthConfig
-    -> StorageConfig
-    -> SessionAuthContext
+       SessionAuthContext
     -> IsSecure
     -> Maybe RawCookieHeader
     -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
-handleMe authCfg storageCfg sessionCtx isSec mCookieHdr = do
-    (authSess, wasExtended) <-
-        liftIO (maybeExtendSession authCfg.sessionTtl storageCfg sessionCtx.authenticated)
-    let body :: AuthSessionResponse
-        body = AuthSessionResponse
-            { user      = authSess.user
-            , csrfToken = authSess.session.csrfToken
-            }
-
-        mRefreshedCookie :: Maybe Text
-        mRefreshedCookie
-            | not wasExtended = Nothing
-            | otherwise = do
-                cookieHdr <- mCookieHdr
-                rawText   <- extractSessionTokenFromCookieValueWith authCfg.cookieName cookieHdr.unWrap
-                rawToken  <- either (const Nothing) Just (mkSessionToken rawText)
-                Just (buildSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken)
-    pure $ case mRefreshedCookie of
-        Just hdr -> Servant.addHeader hdr body
-        Nothing  -> Servant.noHeader body
+handleMe sessionCtx _isSec _mCookieHdr =
+    -- スライディングセッション延長と Set-Cookie 付与は認証ハンドラおよび応答ラッパで
+    -- 全認証済みエンドポイント共通に処理される。
+    pure $ Servant.noHeader AuthSessionResponse
+        { user      = sessionCtx.authenticated.user
+        , csrfToken = sessionCtx.authenticated.session.csrfToken
+        }
 
 handleUpdateProfile ::
-       StorageConfig
+       StorageRunner
     -> CsrfVerifiedSession
     -> UpdateProfileRequest
     -> Handler UserProfile
-handleUpdateProfile storageCfg csrfSession req =
-    runStorage storageCfg (\ handle -> updateUserDisplayName handle csrfSession.authenticated.user.id req.displayName)
+handleUpdateProfile storageRunner csrfSession req =
+    runStorage storageRunner (\ handle -> updateUserDisplayName handle csrfSession.authenticated.user.id req.displayName)
 
 handleChangePassword ::
        AuthConfig
-    -> StorageConfig
+    -> StorageRunner
     -> CsrfVerifiedSession
     -> IsSecure
     -> Maybe Text
     -> ChangePasswordRequest
     -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
-handleChangePassword authCfg storageCfg csrfSession isSec mClientIp req = do
+handleChangePassword authCfg storageRunner csrfSession isSec mClientIp req = do
     let uid :: UserId
         uid = csrfSession.authenticated.user.id
 
@@ -617,7 +676,7 @@ handleChangePassword authCfg storageCfg csrfSession isSec mClientIp req = do
 
         pwRateKey :: Text
         pwRateKey = "pwchange:" <> toText csrfSession.authenticated.user.username <> ":" <> clientIp
-    enforceRateLimits storageCfg [pwRateKey]
+    enforceRateLimits storageRunner [pwRateKey]
 
     validatedReq <-
         either
@@ -625,7 +684,7 @@ handleChangePassword authCfg storageCfg csrfSession isSec mClientIp req = do
             pure
             (validateChangePasswordRequest req)
 
-    mStoredUser <- runStorage storageCfg (`getUserById` uid)
+    mStoredUser <- runStorage storageRunner (`getUserById` uid)
     case mStoredUser of
         Nothing ->
             Servant.throwError (apiErrorToServerError invalidCredentialsError)
@@ -633,14 +692,14 @@ handleChangePassword authCfg storageCfg csrfSession isSec mClientIp req = do
             if verifyPassword validatedReq.currentPassword userRec.passwordHash
                 then pure ()
                 else do
-                    _ <- runStorage storageCfg (`recordLoginFailure` pwRateKey)
+                    _ <- runStorage storageRunner (`recordLoginFailure` pwRateKey)
                     Servant.throwError $ apiErrorToServerError ApiError
                         { code    = ErrUnauthorized
                         , message = "Current password is incorrect"
                         , field   = Just "current_password"
                         }
 
-    () <- runStorage storageCfg (`clearLoginRateLimit` pwRateKey)
+    () <- runStorage storageRunner (`clearLoginRateLimit` pwRateKey)
 
     -- Argon2id ハッシュ計算は SQLite トランザクション外で実行する
     eNewHash <- liftIO (hashPassword authCfg.passwordHashParams validatedReq.newPassword)
@@ -650,7 +709,7 @@ handleChangePassword authCfg storageCfg csrfSession isSec mClientIp req = do
             logStderrText ("Password hashing failed: " <> toText cryptoErr)
             Servant.throwError (apiErrorToServerError internalServerError)
 
-    (freshProfile, rawToken, newSession) <- runStorage storageCfg $ \ handle ->
+    (freshProfile, rawToken, newSession) <- runStorage storageRunner $ \ handle ->
         changeUserPasswordAndRotateSession handle uid newHash authCfg.sessionTtl
 
     let cookieHeader :: Text
@@ -660,9 +719,9 @@ handleChangePassword authCfg storageCfg csrfSession isSec mClientIp req = do
         , csrfToken = newSession.csrfToken
         }
 
-enforceRateLimits :: StorageConfig -> [Text] -> Handler ()
-enforceRateLimits storageCfg keys = do
-    mRetryAfter <- runStorage storageCfg (`checkRateLimits` keys)
+enforceRateLimits :: StorageRunner -> [Text] -> Handler ()
+enforceRateLimits storageRunner keys = do
+    mRetryAfter <- runStorage storageRunner (`checkRateLimits` keys)
     case mRetryAfter of
         Just retrySec ->
             let baseErr :: Servant.ServerError
@@ -679,12 +738,12 @@ enforceRateLimits storageCfg keys = do
 
 handleRevokeAllSessions ::
        AuthConfig
-    -> StorageConfig
+    -> StorageRunner
     -> CsrfVerifiedSession
     -> IsSecure
     -> Handler (Headers '[Header "Set-Cookie" Text] RevokeSessionsResponse)
-handleRevokeAllSessions authCfg storageCfg csrfSession isSec = do
-    count <- runStorage storageCfg (`deleteUserSessions` csrfSession.authenticated.user.id)
+handleRevokeAllSessions authCfg storageRunner csrfSession isSec = do
+    count <- runStorage storageRunner (`deleteUserSessions` csrfSession.authenticated.user.id)
     let clearHeader :: Text
         clearHeader = buildClearSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure)
     pure $ Servant.addHeader clearHeader RevokeSessionsResponse
@@ -692,7 +751,7 @@ handleRevokeAllSessions authCfg storageCfg csrfSession isSec = do
         }
 
 handleListDocuments ::
-       StorageConfig
+       StorageRunner
     -> SessionAuthContext
     -> Maybe Text
     -> Maybe Text
@@ -703,7 +762,7 @@ handleListDocuments ::
     -> Maybe Text
     -> Maybe Text
     -> Handler DocumentListResponse
-handleListDocuments storageCfg sessionCtx mStatus mTag mFolder mIncludeSub mSearch mSort mLimit mOffset = do
+handleListDocuments storageRunner sessionCtx mStatus mTag mFolder mIncludeSub mSearch mSort mLimit mOffset = do
     let ownerId :: UserId
         ownerId = sessionCtx.authenticated.user.id
 
@@ -719,15 +778,15 @@ handleListDocuments storageCfg sessionCtx mStatus mTag mFolder mIncludeSub mSear
             , rawOffset            = mOffset
             }
     query <- either (Servant.throwError . apiErrorToServerError) pure (parseDocumentListQuery rawQuery)
-    runStorage storageCfg (\ handle -> Storage.listDocuments handle ownerId query)
+    runStorage storageRunner (\ handle -> Storage.listDocuments handle ownerId query)
 
 handleCreateDocument ::
-       StorageConfig
+       StorageRunner
     -> CsrfVerifiedSession
     -> Maybe Text
     -> CreateDocumentRequest
     -> Handler Document
-handleCreateDocument storageCfg csrfSession mRawIdempotencyKey req = do
+handleCreateDocument storageRunner csrfSession mRawIdempotencyKey req = do
     let ownerId :: UserId
         ownerId = csrfSession.authenticated.user.id
     mIdempotencyKey <-
@@ -740,7 +799,7 @@ handleCreateDocument storageCfg csrfSession mRawIdempotencyKey req = do
             (Servant.throwError . apiErrorToServerError . validationErrorToApiError)
             pure
             (validateCreateDocumentRequest req)
-    runStorage storageCfg (\ handle -> Storage.createDocumentWithIdempotency handle ownerId mIdempotencyKey validatedReq)
+    runStorage storageRunner (\ handle -> Storage.createDocumentWithIdempotency handle ownerId mIdempotencyKey validatedReq)
   where
     parseIdempotencyKeyHeader :: Maybe Text -> Either ApiError (Maybe Text)
     parseIdempotencyKeyHeader Nothing = Right Nothing
@@ -761,23 +820,23 @@ handleCreateDocument storageCfg csrfSession mRawIdempotencyKey req = do
     isKeyChar ch = (Char.isAscii ch && Char.isAlphaNum ch) || ch == '-' || ch == '_'
 
 handleGetDocument ::
-       StorageConfig
+       StorageRunner
     -> Text
     -> SessionAuthContext
     -> Handler Document
-handleGetDocument storageCfg rawId sessionCtx = do
+handleGetDocument storageRunner rawId sessionCtx = do
     let ownerId :: UserId
         ownerId = sessionCtx.authenticated.user.id
     docId <- parseIdOrThrow rawId
-    runStorage storageCfg (\ handle -> Storage.getDocument handle ownerId docId)
+    runStorage storageRunner (\ handle -> Storage.getDocument handle ownerId docId)
 
 handleUpdateDocument ::
-       StorageConfig
+       StorageRunner
     -> Text
     -> CsrfVerifiedSession
     -> UpdateDocumentRequest
     -> Handler Document
-handleUpdateDocument storageCfg rawId csrfSession req = do
+handleUpdateDocument storageRunner rawId csrfSession req = do
     let ownerId :: UserId
         ownerId = csrfSession.authenticated.user.id
     docId <- parseIdOrThrow rawId
@@ -786,50 +845,50 @@ handleUpdateDocument storageCfg rawId csrfSession req = do
             (Servant.throwError . apiErrorToServerError . validationErrorToApiError)
             pure
             (validateUpdateDocumentRequest req)
-    runStorage storageCfg (\ handle -> Storage.updateDocument handle ownerId docId validatedReq)
+    runStorage storageRunner (\ handle -> Storage.updateDocument handle ownerId docId validatedReq)
 
 handleSoftDeleteDocument ::
-       StorageConfig
+       StorageRunner
     -> Text
     -> CsrfVerifiedSession
     -> Handler Document
-handleSoftDeleteDocument storageCfg rawId csrfSession = do
+handleSoftDeleteDocument storageRunner rawId csrfSession = do
     let ownerId :: UserId
         ownerId = csrfSession.authenticated.user.id
     docId <- parseIdOrThrow rawId
-    runStorage storageCfg (\ handle -> Storage.softDeleteDocument handle ownerId docId)
+    runStorage storageRunner (\ handle -> Storage.softDeleteDocument handle ownerId docId)
 
 handleRestoreDocument ::
-       StorageConfig
+       StorageRunner
     -> Text
     -> CsrfVerifiedSession
     -> Handler Document
-handleRestoreDocument storageCfg rawId csrfSession = do
+handleRestoreDocument storageRunner rawId csrfSession = do
     let ownerId :: UserId
         ownerId = csrfSession.authenticated.user.id
     docId <- parseIdOrThrow rawId
-    runStorage storageCfg (\ handle -> Storage.restoreDocument handle ownerId docId)
+    runStorage storageRunner (\ handle -> Storage.restoreDocument handle ownerId docId)
 
 handlePermanentDeleteDocument ::
-       StorageConfig
+       StorageRunner
     -> Text
     -> CsrfVerifiedSession
     -> Handler NoContent
-handlePermanentDeleteDocument storageCfg rawId csrfSession = do
+handlePermanentDeleteDocument storageRunner rawId csrfSession = do
     let ownerId :: UserId
         ownerId = csrfSession.authenticated.user.id
     docId <- parseIdOrThrow rawId
-    () <- runStorage storageCfg (\ handle -> Storage.permanentDeleteDocument handle ownerId docId)
+    () <- runStorage storageRunner (\ handle -> Storage.permanentDeleteDocument handle ownerId docId)
     pure NoContent
 
 handleListDocumentRevisions ::
-       StorageConfig
+       StorageRunner
     -> Text
     -> SessionAuthContext
     -> Maybe Text
     -> Maybe Text
     -> Handler RevisionListResponse
-handleListDocumentRevisions storageCfg rawId sessionCtx mLimit mOffset = do
+handleListDocumentRevisions storageRunner rawId sessionCtx mLimit mOffset = do
     let ownerId :: UserId
         ownerId = sessionCtx.authenticated.user.id
 
@@ -840,56 +899,56 @@ handleListDocumentRevisions storageCfg rawId sessionCtx mLimit mOffset = do
             }
     docId <- parseIdOrThrow rawId
     query <- either (Servant.throwError . apiErrorToServerError) pure (parseRevisionListQuery rawQuery)
-    runStorage storageCfg (\ handle -> Storage.listDocumentRevisions handle ownerId docId query.limit query.offset)
+    runStorage storageRunner (\ handle -> Storage.listDocumentRevisions handle ownerId docId query.limit query.offset)
 
 handleCompareDocumentRevisions ::
-       StorageConfig
+       StorageRunner
     -> Text
     -> SessionAuthContext
     -> Maybe Text
     -> Maybe Text
     -> Handler RevisionCompareResponse
-handleCompareDocumentRevisions storageCfg rawId sessionCtx mFrom mTo = do
+handleCompareDocumentRevisions storageRunner rawId sessionCtx mFrom mTo = do
     let ownerId :: UserId
         ownerId = sessionCtx.authenticated.user.id
     docId <- parseIdOrThrow rawId
     (fromRev, toRev) <- either (Servant.throwError . apiErrorToServerError) pure (parseCompareRevisionsQuery mFrom mTo)
-    runStorage storageCfg (\ handle -> Storage.compareDocumentRevisions handle ownerId docId fromRev toRev)
+    runStorage storageRunner (\ handle -> Storage.compareDocumentRevisions handle ownerId docId fromRev toRev)
 
 handleGetDocumentRevision ::
-       StorageConfig
+       StorageRunner
     -> Text
     -> Text
     -> SessionAuthContext
     -> Handler RevisionDetail
-handleGetDocumentRevision storageCfg rawId rawRev sessionCtx = do
+handleGetDocumentRevision storageRunner rawId rawRev sessionCtx = do
     let ownerId :: UserId
         ownerId = sessionCtx.authenticated.user.id
     docId <- parseIdOrThrow rawId
     targetRev <- parseRevisionOrThrow rawRev
-    runStorage storageCfg (\ handle -> Storage.getDocumentRevision handle ownerId docId targetRev)
+    runStorage storageRunner (\ handle -> Storage.getDocumentRevision handle ownerId docId targetRev)
 
 handleRestoreDocumentRevision ::
-       StorageConfig
+       StorageRunner
     -> Text
     -> Text
     -> CsrfVerifiedSession
     -> RestoreRevisionRequest
     -> Handler Document
-handleRestoreDocumentRevision storageCfg rawId rawRev csrfSession req = do
+handleRestoreDocumentRevision storageRunner rawId rawRev csrfSession req = do
     let ownerId :: UserId
         ownerId = csrfSession.authenticated.user.id
     docId <- parseIdOrThrow rawId
     targetRev <- parseRevisionOrThrow rawRev
-    runStorage storageCfg (\ handle -> Storage.restoreDocumentRevision handle ownerId docId targetRev req)
+    runStorage storageRunner (\ handle -> Storage.restoreDocumentRevision handle ownerId docId targetRev req)
 
-handleListTags :: StorageConfig -> SessionAuthContext -> Handler TagListResponse
-handleListTags storageCfg sessionCtx =
-    runStorage storageCfg (`Storage.listTags` sessionCtx.authenticated.user.id)
+handleListTags :: StorageRunner -> SessionAuthContext -> Handler TagListResponse
+handleListTags storageRunner sessionCtx =
+    runStorage storageRunner (`Storage.listTags` sessionCtx.authenticated.user.id)
 
-handleListFolders :: StorageConfig -> SessionAuthContext -> Handler FolderListResponse
-handleListFolders storageCfg sessionCtx =
-    runStorage storageCfg (`Storage.listFolders` sessionCtx.authenticated.user.id)
+handleListFolders :: StorageRunner -> SessionAuthContext -> Handler FolderListResponse
+handleListFolders storageRunner sessionCtx =
+    runStorage storageRunner (`Storage.listFolders` sessionCtx.authenticated.user.id)
 
 extractPreviousSessionHash :: CookieName -> Maybe RawCookieHeader -> Maybe SessionTokenHash
 extractPreviousSessionHash _ Nothing = Nothing
@@ -926,11 +985,11 @@ parseRevisionOrThrow rawRev =
     either (Servant.throwError . apiErrorToServerError) pure (parseRevisionNumberParam rawRev)
 
 runStorage ::
-       StorageConfig
+       StorageRunner
     -> (StorageHandle -> IO (Either StorageError a))
     -> Handler a
-runStorage storageCfg action = do
-    eRes <- liftIO (Storage.withStorage storageCfg action)
+runStorage storageRunner action = do
+    eRes <- liftIO (runStorageWith storageRunner action)
     case eRes of
         Right val -> pure val
         Left err  -> do
