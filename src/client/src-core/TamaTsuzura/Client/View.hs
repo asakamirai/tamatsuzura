@@ -371,11 +371,45 @@ viewHeader msgs state =
         , H.div_ [ HP.class_ "tt-header-actions" ]
             ( [ viewConnectionBadge msgs state.networkStatus state.connectionStatus ]
                 <> viewSyncStatusIndicator msgs state
-                <> [ displaySettingsToggleBtn ]
-                <> headerAuthActions
+                <> headerPrimaryActions
+                <> [ H.div_ [ HP.class_ "tt-overflow-wrap" ]
+                        ( [ H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ (ms headerMenuBtnClass)
+                                , HP.aria_ "expanded" (if state.headerMenuOpen then "true" else "false")
+                                , HE.onClick ToggleHeaderMenu
+                                ]
+                                [ text (ms msgs.actionHeaderMenu) ]
+                          ]
+                            <> [ H.div_
+                                    [ HP.class_ "tt-overflow-backdrop"
+                                    , HE.onClick CloseOverflowMenus
+                                    ]
+                                    []
+                               | state.headerMenuOpen
+                               ]
+                            <> [ H.div_ [ HP.class_ (ms headerMenuPanelClass) ]
+                                    ( [ displaySettingsToggleBtn ]
+                                        <> headerSecondaryActions
+                                    )
+                               ]
+                        )
+                   ]
             )
         ]
   where
+    headerMenuBtnClass :: Text
+    headerMenuBtnClass =
+        if state.headerMenuOpen
+            then "tt-btn tt-btn-secondary tt-btn-compact tt-mobile-only tt-btn-active"
+            else "tt-btn tt-btn-secondary tt-btn-compact tt-mobile-only"
+
+    headerMenuPanelClass :: Text
+    headerMenuPanelClass =
+        if state.headerMenuOpen
+            then "tt-overflow-panel tt-overflow-open"
+            else "tt-overflow-panel"
+
     displaySettingsToggleBtn :: View () () ClientState ClientAction
     displaySettingsToggleBtn =
         let cls :: Text
@@ -389,19 +423,36 @@ viewHeader msgs state =
                 , HE.onClick ToggleDisplaySettings
                 ]
                 [ text (ms msgs.actionDisplaySettings) ]
-    headerAuthActions :: [View () () ClientState ClientAction]
-    headerAuthActions = case state.authState of
+
+    headerPrimaryActions :: [View () () ClientState ClientAction]
+    headerPrimaryActions = case state.authState of
+        AuthAuthenticated{} -> [ createDocButton ]
+        AuthOfflineCached{} -> [ createDocButton ]
+        _                   -> []
+
+    headerSecondaryActions :: [View () () ClientState ClientAction]
+    headerSecondaryActions = case state.authState of
         AuthAuthenticated session ->
-            workspaceHeaderButtons session.user False
+            workspaceHeaderSecondaryButtons session.user False
         AuthOfflineCached profile ->
-            workspaceHeaderButtons profile True
+            workspaceHeaderSecondaryButtons profile True
         AuthChecking ->
             [ reloadOnlyButton True ]
         AuthUnauthenticated form ->
             [ reloadOnlyButton form.isSubmitting ]
 
-    workspaceHeaderButtons :: UserProfile -> Bool -> [View () () ClientState ClientAction]
-    workspaceHeaderButtons userProf isOfflineAuth =
+    createDocButton :: View () () ClientState ClientAction
+    createDocButton =
+        H.button_
+            ( [ HP.type_ "button"
+              , HP.class_ "tt-btn tt-btn-primary tt-btn-compact"
+              , HE.onClick RequestCreateDocument
+              ] <> disabledAttr isCreatingOrImporting
+            )
+            [ text (ms createLabel) ]
+
+    workspaceHeaderSecondaryButtons :: UserProfile -> Bool -> [View () () ClientState ClientAction]
+    workspaceHeaderSecondaryButtons userProf isOfflineAuth =
         [ if isOfflineAuth
             then H.span_
                 [ HP.class_ "tt-user-pill"
@@ -416,13 +467,6 @@ viewHeader msgs state =
                 , HE.onClick ToggleAccountSettings
                 ]
                 [ text (ms (displayUserLabel userProf)) ]
-        , H.button_
-            ( [ HP.type_ "button"
-              , HP.class_ "tt-btn tt-btn-primary tt-btn-compact"
-              , HE.onClick RequestCreateDocument
-              ] <> disabledAttr isCreatingOrImporting
-            )
-            [ text (ms createLabel) ]
         , H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
@@ -1142,6 +1186,7 @@ viewEditorToolbar msgs state doc =
                 <> [ H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                          , textProp "data-keep-editor-focus" "true"
                           , HE.onClick EditorUndoClicked
                           ] <> disabledAttr (readOnly || not state.canUndo)
                         )
@@ -1149,54 +1194,88 @@ viewEditorToolbar msgs state doc =
                    , H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                          , textProp "data-keep-editor-focus" "true"
                           , HE.onClick EditorRedoClicked
                           ] <> disabledAttr (readOnly || not state.canRedo)
                         )
                         [ text (ms msgs.actionRedo) ]
-                   , H.button_
-                        [ HP.type_ "button"
-                        , HP.class_ (ms searchBtnClass)
-                        , HE.onClick (ToggleSearchPanel False)
-                        ]
-                        [ text (ms msgs.actionSearchToggle) ]
-                   , H.button_
-                        [ HP.type_ "button"
-                        , HP.class_ (ms metaBtnClass)
-                        , HE.onClick ToggleMetadataPanel
-                        ]
-                        [ text (ms msgs.actionMetadataToggle) ]
-                   , H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ (ms historyBtnClass)
-                          , HE.onClick ToggleRevisionHistory
-                          ] <> disabledAttr (isLocalDocumentId doc.id || isOfflineAuth)
+                   , H.div_ [ HP.class_ "tt-overflow-wrap" ]
+                        ( [ H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ (ms toolbarMenuBtnClass)
+                                , HP.aria_ "expanded" (if state.toolbarMenuOpen then "true" else "false")
+                                , HE.onClick ToggleToolbarMenu
+                                ]
+                                [ text (ms msgs.actionToolbarMore) ]
+                          ]
+                            <> [ H.div_
+                                    [ HP.class_ "tt-overflow-backdrop"
+                                    , HE.onClick CloseOverflowMenus
+                                    ]
+                                    []
+                               | state.toolbarMenuOpen
+                               ]
+                            <> [ H.div_ [ HP.class_ (ms toolbarMenuPanelClass) ]
+                                    ( [ H.button_
+                                            [ HP.type_ "button"
+                                            , HP.class_ (ms searchBtnClass)
+                                            , HE.onClick (ToggleSearchPanel False)
+                                            ]
+                                            [ text (ms msgs.actionSearchToggle) ]
+                                      , H.button_
+                                            [ HP.type_ "button"
+                                            , HP.class_ (ms metaBtnClass)
+                                            , HE.onClick ToggleMetadataPanel
+                                            ]
+                                            [ text (ms msgs.actionMetadataToggle) ]
+                                      , H.button_
+                                            ( [ HP.type_ "button"
+                                              , HP.class_ (ms historyBtnClass)
+                                              , HE.onClick ToggleRevisionHistory
+                                              ] <> disabledAttr (isLocalDocumentId doc.id || isOfflineAuth)
+                                            )
+                                            [ text (ms msgs.actionHistoryToggle) ]
+                                      , H.button_
+                                            [ HP.type_ "button"
+                                            , HP.class_ (ms extBtnClass)
+                                            , HE.onClick ToggleExtensionsPanel
+                                            ]
+                                            [ text (ms msgs.actionExtensionsToggle) ]
+                                      , H.button_
+                                            [ HP.type_ "button"
+                                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                            , HE.onClick ExportCurrentDocument
+                                            ]
+                                            [ text (ms msgs.actionExport) ]
+                                      ]
+                                        <> [ H.button_
+                                                ( [ HP.type_ "button"
+                                                  , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact"
+                                                  , HE.onClick (SoftDeleteDocument doc.id)
+                                                  ] <> disabledAttr (isBusy || (isOfflineAuth && not (isLocalDocumentId doc.id)))
+                                                )
+                                                [ text (ms msgs.actionMoveToTrash) ]
+                                           | not readOnly
+                                           ]
+                                    )
+                               ]
                         )
-                        [ text (ms msgs.actionHistoryToggle) ]
-                   , H.button_
-                        [ HP.type_ "button"
-                        , HP.class_ (ms extBtnClass)
-                        , HE.onClick ToggleExtensionsPanel
-                        ]
-                        [ text (ms msgs.actionExtensionsToggle) ]
-                   , H.button_
-                        [ HP.type_ "button"
-                        , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                        , HE.onClick ExportCurrentDocument
-                        ]
-                        [ text (ms msgs.actionExport) ]
-                   ]
-                <> [ H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact"
-                          , HE.onClick (SoftDeleteDocument doc.id)
-                          ] <> disabledAttr (isBusy || (isOfflineAuth && not (isLocalDocumentId doc.id)))
-                        )
-                        [ text (ms msgs.actionMoveToTrash) ]
-                   | not readOnly
                    ]
             )
         ]
   where
+    toolbarMenuBtnClass :: Text
+    toolbarMenuBtnClass =
+        if state.toolbarMenuOpen
+            then "tt-btn tt-btn-secondary tt-btn-compact tt-mobile-only tt-btn-active"
+            else "tt-btn tt-btn-secondary tt-btn-compact tt-mobile-only"
+
+    toolbarMenuPanelClass :: Text
+    toolbarMenuPanelClass =
+        if state.toolbarMenuOpen
+            then "tt-overflow-panel tt-overflow-open"
+            else "tt-overflow-panel"
+
     readOnly :: Bool
     readOnly = isTrashed doc
 
@@ -1935,12 +2014,14 @@ viewMarkdownHelperBar msgs =
         , H.button_
             [ HP.type_ "button"
             , HP.class_ "tt-btn tt-btn-secondary tt-md-helper-btn"
+            , textProp "data-keep-editor-focus" "true"
             , HE.onClick EditorIndentMore
             ]
             [ text (ms msgs.mdHelperIndent) ]
         , H.button_
             [ HP.type_ "button"
             , HP.class_ "tt-btn tt-btn-secondary tt-md-helper-btn"
+            , textProp "data-keep-editor-focus" "true"
             , HE.onClick EditorIndentLess
             ]
             [ text (ms msgs.mdHelperOutdent) ]
@@ -1951,6 +2032,7 @@ viewMarkdownHelperBar msgs =
         H.button_
             [ HP.type_ "button"
             , HP.class_ "tt-btn tt-btn-secondary tt-md-helper-btn"
+            , textProp "data-keep-editor-focus" "true"
             , HE.onClick (ApplyMarkdownSnippet prefix suffix isLinePrefix)
             ]
             [ text (ms labelTxt) ]

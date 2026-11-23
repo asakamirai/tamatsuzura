@@ -72,6 +72,7 @@ module TamaTsuzura.Client.OfflineSync
     , noopOfflineStore
     , networkStatusSub
     , tabSyncEventsSub
+    , viewportNarrowSub
     ) where
 
 import           Control.Applicative           ((<|>))
@@ -672,6 +673,8 @@ data OfflineStore = OfflineStore
       -- ^ 保持中のタブ間排他同期ロックを解放する
     , broadcastTabEvent           :: !(TabSyncEvent -> IO ())
       -- ^ 同一オリジンの他タブへ同期・保存イベントを通知する
+    , isViewportNarrow            :: !(IO Bool)
+      -- ^ 現在のビューポートがモバイル狭幅 (@max-width: 899px@) かを判定する
     }
 
 -- | 'CachedAuthProfile' を JSFFI 送信用の UTF-8 JSON テキストへエンコードする。
@@ -1159,6 +1162,7 @@ noopOfflineStore = OfflineStore
     , acquireSyncLock             = \ _ -> pure True
     , releaseSyncLock             = pure ()
     , broadcastTabEvent           = \ _ -> pure ()
+    , isViewportNarrow            = pure False
     }
 
 #ifdef WASM
@@ -1265,6 +1269,14 @@ foreign import javascript unsafe
 foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeTabEvents === 'function') { globalThis.__tamatsuzuraOffline.subscribeTabEvents($1); }"
     jsSubscribeTabEvents :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.isViewportNarrow === 'function') ? globalThis.__tamatsuzuraOffline.isViewportNarrow() : false"
+    jsIsViewportNarrow :: IO Bool
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeViewportNarrow === 'function') { globalThis.__tamatsuzuraOffline.subscribeViewportNarrow($1); }"
+    jsSubscribeViewportNarrow :: JSVal -> IO ()
 #endif
 
 -- | ブラウザの IndexedDB / ネットワーク状態ブリッジを用いる標準 'OfflineStore'。
@@ -1296,6 +1308,7 @@ browserOfflineStore = OfflineStore
     , acquireSyncLock             = acquireSyncLockBrowser
     , releaseSyncLock             = jsReleaseSyncLock
     , broadcastTabEvent           = broadcastTabEventBrowser
+    , isViewportNarrow            = jsIsViewportNarrow
     }
   where
     acquireSyncLockBrowser :: UserId -> IO Bool
@@ -1465,4 +1478,18 @@ tabSyncEventsSub toAction sink _getModel = do
     jsSubscribeTabEvents cb
 #else
 tabSyncEventsSub _toAction _sink _getModel = pure ()
+#endif
+
+-- | モバイル狭幅 (@max-width: 899px@) の変化を購読する Miso Subscription。
+viewportNarrowSub :: (Bool -> action) -> Sub model action
+#ifdef WASM
+viewportNarrowSub toAction sink _getModel = do
+    cb <- asyncCallback1 $ \ rawVal -> do
+        mBool <- fromJSVal rawVal :: IO (Maybe Bool)
+        case mBool of
+            Just isNarrow -> sink (toAction isNarrow)
+            Nothing       -> pure ()
+    jsSubscribeViewportNarrow cb
+#else
+viewportNarrowSub _toAction _sink _getModel = pure ()
 #endif

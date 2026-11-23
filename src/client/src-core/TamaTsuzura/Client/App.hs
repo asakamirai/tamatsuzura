@@ -224,6 +224,7 @@ import           TamaTsuzura.Client.OfflineSync
     , sortDocumentSummaries
     , tabSyncEventsSub
     , toCachedDocumentSummary
+    , viewportNarrowSub
     )
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
@@ -1065,6 +1066,12 @@ data ClientState = ClientState
       -- ^ テーマ・エディタ文字サイズの表示設定
     , displaySettingsOpen          :: !Bool
       -- ^ 表示設定バーを展開中か
+    , headerMenuOpen               :: !Bool
+      -- ^ モバイルヘッダのオーバーフローメニューを展開中か
+    , toolbarMenuOpen              :: !Bool
+      -- ^ モバイルエディタツールバーの「その他」メニューを展開中か
+    , isNarrowViewport             :: !Bool
+      -- ^ モバイル狭幅 (@max-width: 899px@) か (@ModeSplit@ フォールバック判定用)
     , registrationEnabled          :: !Bool
       -- ^ サーバの @GET /api/health@ が報告する新規登録可否フラグ (既定 'True')
     , accountSettings              :: !AccountSettingsState
@@ -1079,6 +1086,14 @@ data ClientAction
       -- ^ 起動時のローカルタイムゾーンオフセットと表示設定の読み込み完了
     | ToggleDisplaySettings
       -- ^ 表示設定バー (ダークモード・文字サイズ) の開閉
+    | ToggleHeaderMenu
+      -- ^ モバイルヘッダのオーバーフローメニュー開閉
+    | ToggleToolbarMenu
+      -- ^ モバイルエディタツールバーの「その他」メニュー開閉
+    | CloseOverflowMenus
+      -- ^ ヘッダ・ツールバーのオーバーフローメニューを閉じる
+    | ViewportNarrowChanged !Bool
+      -- ^ ビューポート幅のモバイル狭幅 (@max-width: 899px@) 変化通知
     | SetThemeMode !ThemeMode
       -- ^ 配色テーマの変更
     | SetEditorFontSize !EditorFontSize
@@ -1477,6 +1492,9 @@ initialClientState exts =
             , tzOffsetMinutes              = 0
             , displaySettings              = defaultDisplaySettings
             , displaySettingsOpen          = False
+            , headerMenuOpen               = False
+            , toolbarMenuOpen              = False
+            , isNarrowViewport             = False
             , registrationEnabled          = True
             , accountSettings              = emptyAccountSettingsState
             }
@@ -1566,6 +1584,8 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , searchPanel                  = emptySearchPanelState
     , revisionHistory              = resetRevisionHistory state.revisionHistory
     , extensionsPanelOpen          = False
+    , headerMenuOpen               = False
+    , toolbarMenuOpen              = False
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
     , pendingNavigation            = Nothing
     , confirmPermanentDelete       = Nothing
@@ -3045,6 +3065,10 @@ mayAffectPreview action = case action of
     FindNextMatch                         -> False
     FindPrevMatch                         -> False
     ToggleDisplaySettings                 -> False
+    ToggleHeaderMenu                      -> False
+    ToggleToolbarMenu                     -> False
+    CloseOverflowMenus                    -> False
+    ViewportNarrowChanged{}               -> False
     SetThemeMode{}                        -> False
     SetEditorFontSize{}                   -> False
     ToggleMetadataPanel                   -> False
@@ -3055,6 +3079,27 @@ mayAffectPreview action = case action of
     UpdateDraftTags{}                     -> False
     DraftStorageEventReceived{}           -> False
     _                                     -> True
+
+shouldCloseOverflowMenus :: ClientAction -> Bool
+shouldCloseOverflowMenus action = case action of
+    ToggleSearchPanel{}    -> True
+    ToggleRevisionHistory  -> True
+    ToggleExtensionsPanel  -> True
+    ToggleAccountSettings  -> True
+    ExportCurrentDocument  -> True
+    SoftDeleteDocument{}   -> True
+    RefreshAll             -> True
+    RequestImportDocument  -> True
+    RequestLogout          -> True
+    RequestCreateDocument  -> True
+    RequestOpenDocument{}  -> True
+    ReturnToList           -> True
+    SaveCurrentDocument    -> True
+    EditorUndoClicked      -> True
+    EditorRedoClicked      -> True
+    ApplyMarkdownSnippet{} -> True
+    RequestStatusFilter{}  -> True
+    _                      -> False
 
 -- | Miso の MVU 更新関数。純粋な状態更新・認証状態管理・API 呼び出し・CodeMirror 6 コマンド送出を調停し、
 -- 未保存変更や保存通信状態の遷移に応じてブラウザの @beforeunload@ 離脱確認ガードを自動同期する。
@@ -3067,6 +3112,8 @@ updateClient env action = do
         then io (PendingBodySynced action <$> env.consumePendingBody)
         else do
             updateClientCore env action
+            when (shouldCloseOverflowMenus action) $
+                modify (\ s -> s { headerMenuOpen = False, toolbarMenuOpen = False })
             stAfter <- get
             case action of
                 EditorEventReceived EvtBodyChanged{}
@@ -3129,6 +3176,7 @@ updateClientCore env action = case action of
             ClientPreferencesLoaded
                 <$> env.offlineStore.getTimezoneOffsetMinutes
                 <*> env.offlineStore.loadDisplaySettings
+        io (ViewportNarrowChanged <$> env.offlineStore.isViewportNarrow)
         triggerSessionBootstrap
     ClientPreferencesLoaded tzOff ds ->
         modify $ \ st -> st
@@ -3138,6 +3186,32 @@ updateClientCore env action = case action of
     ToggleDisplaySettings ->
         modify $ \ st -> st
             { displaySettingsOpen = not st.displaySettingsOpen
+            , headerMenuOpen      = False
+            }
+    ToggleHeaderMenu ->
+        modify $ \ st -> st
+            { headerMenuOpen  = not st.headerMenuOpen
+            , toolbarMenuOpen = False
+            }
+    ToggleToolbarMenu ->
+        modify $ \ st -> st
+            { toolbarMenuOpen = not st.toolbarMenuOpen
+            , headerMenuOpen  = False
+            }
+    CloseOverflowMenus ->
+        modify $ \ st -> st
+            { headerMenuOpen  = False
+            , toolbarMenuOpen = False
+            }
+    ViewportNarrowChanged isNarrow ->
+        modify $ \ st -> st
+            { isNarrowViewport = isNarrow
+            , editorViewMode   =
+                if isNarrow && st.editorViewMode == ModeSplit
+                    then ModeEdit
+                    else st.editorViewMode
+            , headerMenuOpen   = isNarrow && st.headerMenuOpen
+            , toolbarMenuOpen  = isNarrow && st.toolbarMenuOpen
             }
     SetThemeMode nextTheme -> do
         st <- get
@@ -3661,11 +3735,19 @@ updateClientCore env action = case action of
             }
         syncLocalDraftForCurrentState
     ToggleMetadataPanel ->
-        modify (\ st -> st { metadataPanelOpen = not st.metadataPanelOpen })
+        modify (\ st -> st { metadataPanelOpen = not st.metadataPanelOpen, headerMenuOpen = False, toolbarMenuOpen = False })
     SetEditorViewMode mode ->
-        modify $ \ st -> st
-            { editorViewMode = normalizeViewMode st.draft.format mode
-            }
+        modify $ \ st ->
+            let requestedMode :: EditorViewMode
+                requestedMode =
+                    if st.isNarrowViewport && mode == ModeSplit
+                        then ModeEdit
+                        else mode
+            in  st
+                    { editorViewMode  = normalizeViewMode st.draft.format requestedMode
+                    , headerMenuOpen  = False
+                    , toolbarMenuOpen = False
+                    }
     SaveCurrentDocument ->
         triggerSaveCurrentDocument
     DocumentSaved seqNo docId eDoc ->
@@ -3801,6 +3883,8 @@ updateClientCore env action = case action of
             Nothing ->
                 modify (\ s -> s { hasPendingEditorBody = False })
         updateClientCore env nextAction
+        when (shouldCloseOverflowMenus nextAction) $
+            modify (\ s -> s { headerMenuOpen = False, toolbarMenuOpen = False })
     FlushSplitPreview seqNo -> do
         st <- get
         when (st.previewDebounceSeq == seqNo) (modify syncPreviewCache)
@@ -6910,6 +6994,8 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , searchPanel                  = emptySearchPanelState
     , revisionHistory              = resetRevisionHistory state.revisionHistory
     , extensionsPanelOpen          = False
+    , headerMenuOpen               = False
+    , toolbarMenuOpen              = False
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
     , pendingNavigation            = Nothing
     , confirmPermanentDelete       = Nothing
@@ -6991,6 +7077,8 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , searchPanel                  = emptySearchPanelState
     , revisionHistory              = resetRevisionHistory state.revisionHistory
     , extensionsPanelOpen          = False
+    , headerMenuOpen               = False
+    , toolbarMenuOpen              = False
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
     , pendingNavigation            = Nothing
     , confirmPermanentDelete       = Nothing
@@ -7348,5 +7436,6 @@ mkClientComponent env renderView =
             , draftStorageEventsSub DraftStorageEventReceived
             , networkStatusSub NetworkStatusChanged
             , tabSyncEventsSub TabEventReceived
+            , viewportNarrowSub ViewportNarrowChanged
             ]
         }

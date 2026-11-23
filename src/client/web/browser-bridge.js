@@ -45,6 +45,31 @@ function toCachedDocSummary(rec) {
   };
 }
 
+const LIGHT_THEME_COLOR = "#1f5f99";
+const DARK_THEME_COLOR = "#181f29";
+let lastAppliedThemeSetting = "system";
+
+function updateThemeColorMeta(theme) {
+  if (typeof document === "undefined") {
+    return;
+  }
+  const prefersDark =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const isDark = theme === "dark" || (theme === "system" && prefersDark);
+  const color = isDark ? DARK_THEME_COLOR : LIGHT_THEME_COLOR;
+  let meta = document.querySelector('meta[name="theme-color"]');
+  if (!meta && document.head) {
+    meta = document.createElement("meta");
+    meta.setAttribute("name", "theme-color");
+    document.head.appendChild(meta);
+  }
+  if (meta) {
+    meta.setAttribute("content", color);
+  }
+}
+
 function applyDisplaySettingsToDom(settings) {
   if (typeof document === "undefined" || !document.documentElement) {
     return;
@@ -55,8 +80,52 @@ function applyDisplaySettingsToDom(settings) {
   const fontSize = settings && (settings.fontSize === "small" || settings.fontSize === "medium" || settings.fontSize === "large")
     ? settings.fontSize
     : "medium";
+  lastAppliedThemeSetting = theme;
   document.documentElement.dataset.theme = theme;
   document.documentElement.dataset.fontSize = fontSize;
+  updateThemeColorMeta(theme);
+}
+
+function initMobileViewportAndFocusBridge() {
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    try {
+      const darkMq = window.matchMedia("(prefers-color-scheme: dark)");
+      const onSchemeChange = () => updateThemeColorMeta(lastAppliedThemeSetting);
+      if (typeof darkMq.addEventListener === "function") {
+        darkMq.addEventListener("change", onSchemeChange);
+      }
+    } catch (_err) {
+      // Ignore matchMedia errors
+    }
+  }
+
+  // Track visualViewport height so mobile 100dvh layout follows the soft keyboard smoothly
+  if (typeof window !== "undefined" && window.visualViewport && typeof document !== "undefined" && document.documentElement) {
+    const syncViewportHeight = () => {
+      const h = Math.round(window.visualViewport.height);
+      if (h > 100) {
+        document.documentElement.style.setProperty("--tt-viewport-height", `${h}px`);
+      }
+    };
+    syncViewportHeight();
+    window.visualViewport.addEventListener("resize", syncViewportHeight);
+  }
+
+  // Keep CodeMirror editor focused (prevent soft keyboard collapse) on Undo/Redo and MD helper taps
+  if (typeof document !== "undefined") {
+    document.addEventListener(
+      "mousedown",
+      (event) => {
+        const target = event.target && typeof event.target.closest === "function"
+          ? event.target.closest('[data-keep-editor-focus="true"]')
+          : null;
+        if (target && !target.disabled) {
+          event.preventDefault();
+        }
+      },
+      true
+    );
+  }
 }
 
 function readDisplaySettingsFromStorage() {
@@ -84,6 +153,7 @@ function readDisplaySettingsFromStorage() {
 }
 
 applyDisplaySettingsToDom(readDisplaySettingsFromStorage());
+initMobileViewportAndFocusBridge();
 
 let sharedDbPromise = null;
 let resolvedDb = null;
@@ -822,6 +892,32 @@ class TamaTsuzuraOfflineStoreBridge {
         // Ignore release errors
       }
     }
+  }
+
+  isViewportNarrow() {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return false;
+    }
+    return window.matchMedia("(max-width: 899px)").matches;
+  }
+
+  subscribeViewportNarrow(callback) {
+    if (typeof callback !== "function" || typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return () => {};
+    }
+    const mq = window.matchMedia("(max-width: 899px)");
+    const notify = () => {
+      try {
+        callback(Boolean(mq.matches));
+      } catch (err) {
+        console.error("[tamatsuzura] Viewport listener failed:", err);
+      }
+    };
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", notify);
+      return () => mq.removeEventListener("change", notify);
+    }
+    return () => {};
   }
 
   isOnline() {

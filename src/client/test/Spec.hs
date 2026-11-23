@@ -6479,6 +6479,53 @@ spec = do
             (sWokenSync, _) <- runActionQueue envLockTrack [TabEventReceived (TabSyncLockReleased uid)] sLockDenied
             Map.null sWokenSync.pendingSaves `shouldBe` True
 
+        it "supports M16 Phase 1 mobile overflow menus, ModeSplit narrow fallback, and data-keep-editor-focus markers" $ do
+            authBase <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-m16p1" "モバイル執筆"
+            let baseState :: ClientState
+                baseState = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { editorViewMode = ModeSplit
+                    }
+            (env, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentListResponse [] 0))))))
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            -- 1. Narrow viewport falls back ModeSplit -> ModeEdit and blocks re-entering ModeSplit while narrow
+            (sNarrow, _) <- runUpdateStep env (ViewportNarrowChanged True) baseState
+            sNarrow.isNarrowViewport `shouldBe` True
+            sNarrow.editorViewMode `shouldBe` ModeEdit
+            (sBlockedSplit, _) <- runUpdateStep env (SetEditorViewMode ModeSplit) sNarrow
+            sBlockedSplit.editorViewMode `shouldBe` ModeEdit
+
+            -- 2. Header and toolbar overflow menus toggle mutually exclusively and close on CloseOverflowMenus
+            (sHeaderOpen, _) <- runUpdateStep env ToggleHeaderMenu sNarrow
+            sHeaderOpen.headerMenuOpen `shouldBe` True
+            sHeaderOpen.toolbarMenuOpen `shouldBe` False
+            (sToolbarOpen, _) <- runUpdateStep env ToggleToolbarMenu sHeaderOpen
+            sToolbarOpen.headerMenuOpen `shouldBe` False
+            sToolbarOpen.toolbarMenuOpen `shouldBe` True
+            (sClosed, _) <- runUpdateStep env CloseOverflowMenus sToolbarOpen
+            sClosed.headerMenuOpen `shouldBe` False
+            sClosed.toolbarMenuOpen `shouldBe` False
+
+            -- 3. Rendered HTML contains overflow menu buttons and data-keep-editor-focus on Undo/Redo/MD helper buttons
+            let html :: Text
+                html = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sToolbarOpen (viewClient jaMessages sToolbarOpen)))
+            html `shouldSatisfy` Txt.isInfixOf jaMessages.actionHeaderMenu
+            html `shouldSatisfy` Txt.isInfixOf jaMessages.actionToolbarMore
+            html `shouldSatisfy` Txt.isInfixOf "tt-overflow-panel tt-overflow-open"
+            html `shouldSatisfy` Txt.isInfixOf "tt-overflow-backdrop"
+            html `shouldSatisfy` Txt.isInfixOf "data-keep-editor-focus=\"true\""
+
+            -- 4. PendingBodySynced closes overflow menu and ViewportNarrowChanged False closes open mobile menu
+            let pendingOpenState :: ClientState
+                pendingOpenState = sToolbarOpen { hasPendingEditorBody = True }
+            (sAfterPending, _) <- runActionQueue env [ReturnToList] pendingOpenState
+            sAfterPending.toolbarMenuOpen `shouldBe` False
+            (sWideAgain, _) <- runUpdateStep env (ViewportNarrowChanged False) sToolbarOpen
+            sWideAgain.toolbarMenuOpen `shouldBe` False
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse

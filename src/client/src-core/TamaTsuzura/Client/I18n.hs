@@ -479,6 +479,10 @@ data UiMessages = UiMessages
       -- ^ 正規表現エラー時の表示文言
     , actionDisplaySettings      :: !Text
       -- ^ 表示設定パネル開閉ボタンラベル
+    , actionHeaderMenu           :: !Text
+      -- ^ モバイルヘッダのオーバーフローメニュー開閉ボタンラベル
+    , actionToolbarMore          :: !Text
+      -- ^ モバイルエディタツールバーの「その他」メニュー開閉ボタンラベル
     , displayThemeLabel          :: !Text
       -- ^ 配色テーマ設定ラベル
     , displayThemeSystem         :: !Text
@@ -927,6 +931,8 @@ jaMessages = UiMessages
     , searchNoMatches            = "一致なし"
     , searchInvalidRegex         = "正規表現の構文が正しくありません"
     , actionDisplaySettings      = "表示"
+    , actionHeaderMenu           = "メニュー"
+    , actionToolbarMore          = "その他"
     , displayThemeLabel          = "テーマ"
     , displayThemeSystem         = "自動"
     , displayThemeLight          = "ライト"
