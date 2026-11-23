@@ -11,6 +11,10 @@ module TamaTsuzura.Client.OfflineSync
       NetworkStatus(..)
     , CachedAuthProfile(..)
     , CachedDocument(..)
+    , CachedDocumentSummary(..)
+    , toCachedDocumentSummary
+    , maxInMemoryCachedDocs
+    , insertCachedDocumentLru
     , PendingSyncSave(..)
     , ConflictKind(..)
     , SyncConflict(..)
@@ -29,6 +33,8 @@ module TamaTsuzura.Client.OfflineSync
     , decodeCachedAuthProfileJson
     , encodeCachedDocumentJson
     , decodeCachedDocumentListJson
+    , decodeCachedDocumentSummaryListJson
+    , decodeCachedDocumentMaybeJson
     , encodePendingSyncSaveJson
     , decodePendingSyncSaveListJson
     , encodeSyncConflictJson
@@ -49,6 +55,7 @@ module TamaTsuzura.Client.OfflineSync
     , computeSyncStatus
     , filterCachedDocuments
     , filterCachedDocumentsSorted
+    , filterCachedSummariesSorted
     , sortDocumentSummaries
     , isConflictError
     , isMergeableConflict
@@ -171,6 +178,80 @@ instance FromJSON CachedDocument where
             <$> obj Aeson..: "ownerId"
             <*> obj Aeson..: "document"
             <*> obj Aeson..: "cachedAt"
+
+-- | 起動時に IndexedDB から読み込む本文抜きの軽量キャッシュメタデータ。
+-- 32-bit Wasm ヒープ枯渇 (OOM) を防ぐため、一覧表示やフィルタには本型のみをメモリ常駐させ、
+-- 本文が必要な単一文書のみ 'getCachedDocument' でオンデマンド取得する。
+data CachedDocumentSummary = CachedDocumentSummary
+    { ownerId  :: !UserId
+      -- ^ キャッシュ所有者のユーザー ID
+    , summary  :: !DocumentSummary
+      -- ^ 本文を除いた文書サマリ情報
+    , cachedAt :: !UTCTime
+      -- ^ キャッシュ格納日時 (UTC)
+    } deriving (Eq, Show)
+
+instance FromJSON CachedDocumentSummary where
+    parseJSON = Aeson.withObject "CachedDocumentSummary" $ \ obj ->
+        CachedDocumentSummary
+            <$> obj Aeson..: "ownerId"
+            <*> obj Aeson..: "summary"
+            <*> obj Aeson..: "cachedAt"
+
+-- | 'CachedDocument' から本文を除いた 'CachedDocumentSummary' を生成する。
+toCachedDocumentSummary :: CachedDocument -> CachedDocumentSummary
+toCachedDocumentSummary cd = CachedDocumentSummary
+    { ownerId  = cd.ownerId
+    , summary  = toDocumentSummary cd.document
+    , cachedAt = cd.cachedAt
+    }
+
+-- | Wasm クライアントのメモリ上に本文付きで保持する 'CachedDocument' の既定 LRU 上限件数。
+maxInMemoryCachedDocs :: Int
+maxInMemoryCachedDocs = 8
+
+-- | メモリ上の 'cachedDocuments' マップへ 1 件追加しつつ、上限件数を超えた古いエントリを
+-- アクセス順位 (@accessOrder@) の昇順で LRU 退避する。
+-- @protectedIds@（現在選択中文書・未同期保存キュー中など）に含まれる文書は退避対象から保護する。
+insertCachedDocumentLru ::
+       Int
+    -> Set DocumentId
+    -> Map DocumentId Int
+    -> Int
+    -> CachedDocument
+    -> Map DocumentId CachedDocument
+    -> (Map DocumentId CachedDocument, Map DocumentId Int)
+insertCachedDocumentLru maxEntries protectedIds accessOrder nextTick item currentMap =
+    let inserted :: Map DocumentId CachedDocument
+        inserted = Map.insert item.document.id item currentMap
+
+        updatedOrder :: Map DocumentId Int
+        updatedOrder = Map.insert item.document.id nextTick accessOrder
+
+        limit :: Int
+        limit = max 1 maxEntries
+
+        excess :: Int
+        excess = Map.size inserted - limit
+    in  if excess <= 0
+            then (inserted, updatedOrder)
+            else
+                let protectedAll :: Set DocumentId
+                    protectedAll = Set.insert item.document.id protectedIds
+
+                    evictCandidates :: [(Int, UTCTime, DocumentId)]
+                    evictCandidates =
+                        sortOn id
+                            [ (Map.findWithDefault 0 did updatedOrder, cd.cachedAt, did)
+                            | (did, cd) <- Map.toList inserted
+                            , not (Set.member did protectedAll)
+                            ]
+
+                    victims :: [DocumentId]
+                    victims = map (\ (_, _, did) -> did) (take excess evictCandidates)
+                in  ( foldl' (flip Map.delete) inserted victims
+                    , foldl' (flip Map.delete) updatedOrder victims
+                    )
 
 -- | オフライン中またはネットワーク断時に明示的保存された未同期の変更レコード。
 -- 同一文書へ複数回保存された場合は最新内容へ集約しつつ、最初に編集を開始した
@@ -438,43 +519,47 @@ decodeUserExtensionPrefsJson rawJson =
 -- 本番 (Wasm) では IndexedDB ブリッジ ('browserOfflineStore') を使用し、
 -- 自動テストではインメモリモックを注入してオフライン編集・復帰自動同期・競合退避を検証する。
 data OfflineStore = OfflineStore
-    { putCachedAuthProfile     :: !(CachedAuthProfile -> IO ())
+    { putCachedAuthProfile        :: !(CachedAuthProfile -> IO ())
       -- ^ 直近ログイン済みユーザーの公開プロフィールをオフライン起動用にキャッシュする
-    , deleteCachedAuthProfile  :: !(IO ())
+    , deleteCachedAuthProfile     :: !(IO ())
       -- ^ キャッシュ済み認証プロフィールを削除する (ログアウト・401 失効時)
-    , loadCachedAuthProfile    :: !(IO (Either Text (Maybe CachedAuthProfile)))
+    , loadCachedAuthProfile       :: !(IO (Either Text (Maybe CachedAuthProfile)))
       -- ^ キャッシュ済み認証プロフィールを読み込む
-    , putCachedDocument        :: !(CachedDocument -> IO ())
+    , putCachedDocument           :: !(CachedDocument -> IO ())
       -- ^ 取得・保存済み文書をローカルキャッシュへ格納する
-    , deleteCachedDocument     :: !(DocumentId -> IO ())
+    , deleteCachedDocument        :: !(DocumentId -> IO ())
       -- ^ 指定文書をローカルキャッシュから削除する
-    , listCachedDocuments      :: !(IO (Either Text [CachedDocument]))
-      -- ^ キャッシュ済み文書一覧を読み込む
-    , putPendingSave           :: !(PendingSyncSave -> IO (Either Text ()))
+    , listCachedDocuments         :: !(IO (Either Text [CachedDocument]))
+      -- ^ キャッシュ済み文書一覧をフル本文付きで読み込む (オフライン一括エクスポート・テスト用)
+    , listCachedDocumentSummaries :: !(IO (Either Text [CachedDocumentSummary]))
+      -- ^ キャッシュ済み文書の軽量メタデータ一覧のみを読み込む (起動時の Wasm メモリ最適化用)
+    , getCachedDocument           :: !(DocumentId -> IO (Either Text (Maybe CachedDocument)))
+      -- ^ 指定文書のフル本文を IndexedDB からオンデマンドで 1 件取得する
+    , putPendingSave              :: !(PendingSyncSave -> IO (Either Text ()))
       -- ^ 未同期保存キュー項目を格納・更新し、IndexedDB トランザクション完了を保証する
-    , deletePendingSave        :: !(DocumentId -> IO ())
+    , deletePendingSave           :: !(DocumentId -> IO ())
       -- ^ 指定文書の未同期保存キュー項目を削除する
-    , listPendingSaves         :: !(IO (Either Text [PendingSyncSave]))
+    , listPendingSaves            :: !(IO (Either Text [PendingSyncSave]))
       -- ^ 未同期保存キュー一覧を読み込む
-    , putSyncConflict          :: !(SyncConflict -> IO (Either Text ()))
+    , putSyncConflict             :: !(SyncConflict -> IO (Either Text ()))
       -- ^ 競合退避レコードを格納し、IndexedDB トランザクション完了を保証する
-    , deleteSyncConflict       :: !(DocumentId -> IO ())
+    , deleteSyncConflict          :: !(DocumentId -> IO ())
       -- ^ 指定文書の競合退避レコードを削除する
-    , listSyncConflicts        :: !(IO (Either Text [SyncConflict]))
+    , listSyncConflicts           :: !(IO (Either Text [SyncConflict]))
       -- ^ 競合退避レコード一覧を読み込む
-    , isBrowserOnline          :: !(IO Bool)
+    , isBrowserOnline             :: !(IO Bool)
       -- ^ 現在のブラウザオンライン状態 (@navigator.onLine@) を取得する
-    , setBeforeUnloadGuard     :: !(Bool -> IO ())
+    , setBeforeUnloadGuard        :: !(Bool -> IO ())
       -- ^ 未保存変更・保存通信中のブラウザ離脱確認 (@beforeunload@) を有効化/解除する
-    , getTimezoneOffsetMinutes :: !(IO Int)
+    , getTimezoneOffsetMinutes    :: !(IO Int)
       -- ^ ブラウザのローカルタイムゾーンの UTC からのオフセット (分、JST は +540)
-    , loadDisplaySettings      :: !(IO DisplaySettings)
+    , loadDisplaySettings         :: !(IO DisplaySettings)
       -- ^ 永続化済み表示設定を読み込む
-    , saveDisplaySettings      :: !(DisplaySettings -> IO ())
+    , saveDisplaySettings         :: !(DisplaySettings -> IO ())
       -- ^ 表示設定を DOM と localStorage へ保存・反映する
-    , putUserExtensionPrefs    :: !(UserId -> Set ExtensionId -> IO ())
+    , putUserExtensionPrefs       :: !(UserId -> Set ExtensionId -> IO ())
       -- ^ ユーザー別の有効拡張機能設定を IndexedDB へ永続化する
-    , loadUserExtensionPrefs   :: !(UserId -> IO (Either Text (Maybe (Set ExtensionId))))
+    , loadUserExtensionPrefs      :: !(UserId -> IO (Either Text (Maybe (Set ExtensionId))))
       -- ^ ユーザー別の有効拡張機能設定を IndexedDB から読み込む
     }
 
@@ -554,6 +639,36 @@ decodeStoreListJson storeLabel rawJson =
 -- | JSFFI の @listCachedDocuments()@ 応答 JSON をデコードする。
 decodeCachedDocumentListJson :: Text -> Either Text [CachedDocument]
 decodeCachedDocumentListJson = decodeStoreListJson "cached_docs"
+
+-- | JSFFI の @listCachedDocumentSummaries()@ 応答 JSON をデコードする。
+decodeCachedDocumentSummaryListJson :: Text -> Either Text [CachedDocumentSummary]
+decodeCachedDocumentSummaryListJson = decodeStoreListJson "cached_docs_summaries"
+
+data StoreItemPayload a = StoreItemPayload
+    { ok     :: !Bool
+    , item   :: !(Maybe a)
+    , errMsg :: !(Maybe Text)
+    } deriving (Eq, Show)
+
+instance FromJSON a => FromJSON (StoreItemPayload a) where
+    parseJSON = Aeson.withObject "StoreItemPayload" $ \ obj ->
+        StoreItemPayload
+            <$> obj Aeson..:  "ok"
+            <*> obj Aeson..:? "item"
+            <*> obj Aeson..:? "error"
+
+-- | JSFFI の @getCachedDocument(docId)@ 応答 JSON (@{ ok, item, error }@) をデコードする。
+decodeCachedDocumentMaybeJson :: Text -> Either Text (Maybe CachedDocument)
+decodeCachedDocumentMaybeJson rawJson =
+    case ePayload of
+        Left parseErr ->
+            Left ("Malformed IndexedDB cached_docs item payload: " <> Txt.pack parseErr)
+        Right payload
+            | payload.ok -> Right payload.item
+            | otherwise  -> Left (fromMaybe "Failed to read cached_docs item" payload.errMsg)
+  where
+    ePayload :: Either String (StoreItemPayload CachedDocument)
+    ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
 
 -- | JSFFI の @listPendingSaves()@ 応答 JSON をデコードする。
 decodePendingSyncSaveListJson :: Text -> Either Text [PendingSyncSave]
@@ -810,6 +925,55 @@ filterCachedDocumentsSorted uid statusFilter rawSearch mTag mFolder includeSubfo
             Txt.isInfixOf normalizedSearch (Txt.toCaseFold (toText doc.title))
                 || Txt.isInfixOf normalizedSearch (Txt.toCaseFold (toText doc.body))
 
+-- | オフライン時に本文抜きキャッシュメタデータ一覧 ('CachedDocumentSummary') から
+-- 指定フィルタ条件とソート順に一致するサマリ一覧を構築する。
+filterCachedSummariesSorted ::
+       UserId
+    -> DocumentStatusFilter
+    -> Text
+    -> Maybe Tag
+    -> Maybe FolderPath
+    -> Bool
+    -> DocumentSortOrder
+    -> [CachedDocumentSummary]
+    -> [DocumentSummary]
+filterCachedSummariesSorted uid statusFilter rawSearch mTag mFolder includeSubfolders sortOrder summaries =
+    let matched :: [DocumentSummary]
+        matched =
+            [ cs.summary
+            | cs <- summaries
+            , cs.ownerId == uid
+            , matchesDocumentStatus statusFilter cs.summary.deletedAt
+            , matchesTag cs.summary
+            , matchesFolder cs.summary
+            , matchesSearch cs.summary
+            ]
+    in  sortDocumentSummaries sortOrder matched
+  where
+    normalizedSearch :: Text
+    normalizedSearch = Txt.toCaseFold (Txt.strip rawSearch)
+
+    matchesTag :: DocumentSummary -> Bool
+    matchesTag s = case mTag of
+        Nothing -> True
+        Just t  -> memberTag t s.tags
+
+    matchesFolder :: DocumentSummary -> Bool
+    matchesFolder s = case mFolder of
+        Nothing -> True
+        Just targetFolder -> case s.folder of
+            Nothing        -> False
+            Just docFolder ->
+                if includeSubfolders
+                    then isFolderPrefixOf targetFolder docFolder
+                    else docFolder == targetFolder
+
+    matchesSearch :: DocumentSummary -> Bool
+    matchesSearch s
+        | Txt.null normalizedSearch = True
+        | otherwise =
+            Txt.isInfixOf normalizedSearch (Txt.toCaseFold (toText s.title))
+
 -- | エラーが HTTP 409 Conflict (リビジョン競合等) に該当するか判定する。
 isConflictError :: ApiClientError -> Bool
 isConflictError (ClientApiError status apiErr) =
@@ -848,25 +1012,27 @@ isPermanentSyncError _ = False
 -- | 何もしない既定の 'OfflineStore' (テストや非 Wasm ビルド用)。
 noopOfflineStore :: OfflineStore
 noopOfflineStore = OfflineStore
-    { putCachedAuthProfile     = \ _ -> pure ()
-    , deleteCachedAuthProfile  = pure ()
-    , loadCachedAuthProfile    = pure (Right Nothing)
-    , putCachedDocument        = \ _ -> pure ()
-    , deleteCachedDocument     = \ _ -> pure ()
-    , listCachedDocuments      = pure (Right [])
-    , putPendingSave           = \ _ -> pure (Right ())
-    , deletePendingSave        = \ _ -> pure ()
-    , listPendingSaves         = pure (Right [])
-    , putSyncConflict          = \ _ -> pure (Right ())
-    , deleteSyncConflict       = \ _ -> pure ()
-    , listSyncConflicts        = pure (Right [])
-    , isBrowserOnline          = pure True
-    , setBeforeUnloadGuard     = \ _ -> pure ()
-    , getTimezoneOffsetMinutes = pure 0
-    , loadDisplaySettings      = pure defaultDisplaySettings
-    , saveDisplaySettings      = \ _ -> pure ()
-    , putUserExtensionPrefs    = \ _ _ -> pure ()
-    , loadUserExtensionPrefs   = \ _ -> pure (Right Nothing)
+    { putCachedAuthProfile        = \ _ -> pure ()
+    , deleteCachedAuthProfile     = pure ()
+    , loadCachedAuthProfile       = pure (Right Nothing)
+    , putCachedDocument           = \ _ -> pure ()
+    , deleteCachedDocument        = \ _ -> pure ()
+    , listCachedDocuments         = pure (Right [])
+    , listCachedDocumentSummaries = pure (Right [])
+    , getCachedDocument           = \ _ -> pure (Right Nothing)
+    , putPendingSave              = \ _ -> pure (Right ())
+    , deletePendingSave           = \ _ -> pure ()
+    , listPendingSaves            = pure (Right [])
+    , putSyncConflict             = \ _ -> pure (Right ())
+    , deleteSyncConflict          = \ _ -> pure ()
+    , listSyncConflicts           = pure (Right [])
+    , isBrowserOnline             = pure True
+    , setBeforeUnloadGuard        = \ _ -> pure ()
+    , getTimezoneOffsetMinutes    = pure 0
+    , loadDisplaySettings         = pure defaultDisplaySettings
+    , saveDisplaySettings         = \ _ -> pure ()
+    , putUserExtensionPrefs       = \ _ _ -> pure ()
+    , loadUserExtensionPrefs      = \ _ -> pure (Right Nothing)
     }
 
 #ifdef WASM
@@ -893,6 +1059,14 @@ foreign import javascript safe
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listCachedDocuments === 'function') { return await globalThis.__tamatsuzuraOffline.listCachedDocuments(); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
     jsListCachedDocuments :: IO JSVal
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listCachedDocumentSummaries === 'function') { return await globalThis.__tamatsuzuraOffline.listCachedDocumentSummaries(); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    jsListCachedDocumentSummaries :: IO JSVal
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.getCachedDocument === 'function') { return await globalThis.__tamatsuzuraOffline.getCachedDocument($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    jsGetCachedDocument :: JSVal -> IO JSVal
 
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putPendingSave === 'function') { return await globalThis.__tamatsuzuraOffline.putPendingSave($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
@@ -956,25 +1130,27 @@ foreign import javascript safe
 browserOfflineStore :: OfflineStore
 #ifdef WASM
 browserOfflineStore = OfflineStore
-    { putCachedAuthProfile     = putAuthProfileBrowser
-    , deleteCachedAuthProfile  = deleteAuthProfileBrowser
-    , loadCachedAuthProfile    = loadAuthProfileBrowser
-    , putCachedDocument        = putCachedBrowser
-    , deleteCachedDocument     = deleteCachedBrowser
-    , listCachedDocuments      = listCachedBrowser
-    , putPendingSave           = putPendingBrowser
-    , deletePendingSave        = deletePendingBrowser
-    , listPendingSaves         = listPendingBrowser
-    , putSyncConflict          = putConflictBrowser
-    , deleteSyncConflict       = deleteConflictBrowser
-    , listSyncConflicts        = listConflictBrowser
-    , isBrowserOnline          = jsIsBrowserOnline
-    , setBeforeUnloadGuard     = jsSetBeforeUnloadGuard
-    , getTimezoneOffsetMinutes = jsGetTimezoneOffsetMinutes
-    , loadDisplaySettings      = loadDisplaySettingsBrowser
-    , saveDisplaySettings      = saveDisplaySettingsBrowser
-    , putUserExtensionPrefs    = putUserExtPrefsBrowser
-    , loadUserExtensionPrefs   = loadUserExtPrefsBrowser
+    { putCachedAuthProfile        = putAuthProfileBrowser
+    , deleteCachedAuthProfile     = deleteAuthProfileBrowser
+    , loadCachedAuthProfile       = loadAuthProfileBrowser
+    , putCachedDocument           = putCachedBrowser
+    , deleteCachedDocument        = deleteCachedBrowser
+    , listCachedDocuments         = listCachedBrowser
+    , listCachedDocumentSummaries = listCachedSummariesBrowser
+    , getCachedDocument           = getCachedBrowser
+    , putPendingSave              = putPendingBrowser
+    , deletePendingSave           = deletePendingBrowser
+    , listPendingSaves            = listPendingBrowser
+    , putSyncConflict             = putConflictBrowser
+    , deleteSyncConflict          = deleteConflictBrowser
+    , listSyncConflicts           = listConflictBrowser
+    , isBrowserOnline             = jsIsBrowserOnline
+    , setBeforeUnloadGuard        = jsSetBeforeUnloadGuard
+    , getTimezoneOffsetMinutes    = jsGetTimezoneOffsetMinutes
+    , loadDisplaySettings         = loadDisplaySettingsBrowser
+    , saveDisplaySettings         = saveDisplaySettingsBrowser
+    , putUserExtensionPrefs       = putUserExtPrefsBrowser
+    , loadUserExtensionPrefs      = loadUserExtPrefsBrowser
     }
   where
     loadDisplaySettingsBrowser :: IO DisplaySettings
@@ -1047,6 +1223,23 @@ browserOfflineStore = OfflineStore
         pure $ case mRawTxt of
             Nothing     -> Left "JSFFI listCachedDocuments returned a non-string value"
             Just rawTxt -> decodeCachedDocumentListJson rawTxt
+
+    listCachedSummariesBrowser :: IO (Either Text [CachedDocumentSummary])
+    listCachedSummariesBrowser = do
+        rawVal  <- jsListCachedDocumentSummaries
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt of
+            Nothing     -> Left "JSFFI listCachedDocumentSummaries returned a non-string value"
+            Just rawTxt -> decodeCachedDocumentSummaryListJson rawTxt
+
+    getCachedBrowser :: DocumentId -> IO (Either Text (Maybe CachedDocument))
+    getCachedBrowser docId = do
+        idVal   <- toJSVal (toText docId)
+        rawVal  <- jsGetCachedDocument idVal
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt of
+            Nothing     -> Left "JSFFI getCachedDocument returned a non-string value"
+            Just rawTxt -> decodeCachedDocumentMaybeJson rawTxt
 
     putPendingBrowser :: PendingSyncSave -> IO (Either Text ())
     putPendingBrowser ps = do

@@ -186,6 +186,7 @@ import           TamaTsuzura.Client.Markdown     (MarkdownBlock, parseMarkdown)
 import           TamaTsuzura.Client.OfflineSync
     ( CachedAuthProfile(..)
     , CachedDocument(..)
+    , CachedDocumentSummary(..)
     , ConflictKind(..)
     , DisplaySettings(..)
     , EditorFontSize(..)
@@ -201,17 +202,22 @@ import           TamaTsuzura.Client.OfflineSync
     , defaultDisplaySettings
     , enqueuePendingSave
     , filterCachedDocumentsSorted
+    , filterCachedSummariesSorted
     , hasPendingSavePayloadDiff
+    , insertCachedDocumentLru
     , isConflictError
     , isLocalDocumentId
     , isMergeableConflict
     , isNetworkError
     , isNotFoundError
     , isPermanentSyncError
+    , maxInMemoryCachedDocs
     , mergeLoadedPendingSaves
     , mkLocalDocumentId
     , networkStatusSub
     , nextPendingSyncSaveExcluding
+    , sortDocumentSummaries
+    , toCachedDocumentSummary
     )
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
@@ -954,7 +960,13 @@ data ClientState = ClientState
     , orphanedDraft                :: !(Maybe StoredDraft)
       -- ^ サーバ側で 404 だった自動復元対象ドラフト (新規文書として救出可能)
     , cachedDocuments              :: !(Map DocumentId CachedDocument)
-      -- ^ IndexedDB にキャッシュされている現在ログイン中ユーザーの文書 (文書 ID キー)
+      -- ^ メモリ上に LRU 制限付きでキャッシュされている現在ログイン中ユーザーの本文付き文書 (文書 ID キー)
+    , cachedDocSummaries           :: !(Map DocumentId CachedDocumentSummary)
+      -- ^ 起動時に IndexedDB から読み込んだ本文抜きの軽量キャッシュメタデータ一覧 (32-bit Wasm メモリ最適化用)
+    , cacheAccessSeq               :: !Int
+      -- ^ メモリ上本文キャッシュの LRU アクセス順位用単調増加カウンタ
+    , cacheAccessOrder             :: !(Map DocumentId Int)
+      -- ^ メモリ上本文キャッシュの各文書 ID に対する直近アクセス順位
     , pendingSaves                 :: !(Map DocumentId PendingSyncSave)
       -- ^ オフライン中に保存された現在ログイン中ユーザーの未同期保存キュー (文書 ID キー)
     , syncConflicts                :: !(Map DocumentId SyncConflict)
@@ -1253,6 +1265,10 @@ data ClientAction
       -- ^ ブラウザのオンライン / オフライン状態変化通知
     | OfflineStoreLoaded !Int !(Either Text [CachedDocument]) !(Either Text [PendingSyncSave]) !(Either Text [SyncConflict])
       -- ^ IndexedDB オフラインキャッシュ・未同期保存キュー・競合退避レコードの読み込み結果 (認証世代, 各結果)
+    | OfflineSummariesLoaded !Int !(Either Text [CachedDocumentSummary]) !(Either Text [PendingSyncSave]) !(Either Text [SyncConflict])
+      -- ^ 起動時の軽量キャッシュメタデータ・未同期保存キュー・競合退避レコードの読み込み結果 (認証世代, 各結果)
+    | CachedDocumentLoaded !Int !DocumentId !Bool !(Maybe ApiClientError) !(Either Text (Maybe CachedDocument))
+      -- ^ IndexedDB からの単一文書オンデマンド読み込み結果 (認証世代, 文書 ID, 自動復元か, 元ネットワークエラー, 結果)
     | OfflineWriteChecked !(Either Text ())
       -- ^ IndexedDB への重要データ (pending_saves / sync_conflicts) 書き込み完了・失敗通知
     | TriggerSyncQueue
@@ -1367,6 +1383,9 @@ initialClientState exts =
             , staleDraftPrompt             = Nothing
             , orphanedDraft                = Nothing
             , cachedDocuments              = Map.empty
+            , cachedDocSummaries           = Map.empty
+            , cacheAccessSeq               = 0
+            , cacheAccessOrder             = Map.empty
             , pendingSaves                 = Map.empty
             , syncConflicts                = Map.empty
             , syncingDocId                 = Nothing
@@ -1456,6 +1475,9 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , staleDraftPrompt             = Nothing
     , orphanedDraft                = Nothing
     , cachedDocuments              = Map.empty
+    , cachedDocSummaries           = Map.empty
+    , cacheAccessSeq               = 0
+    , cacheAccessOrder             = Map.empty
     , pendingSaves                 = Map.empty
     , syncConflicts                = Map.empty
     , syncingDocId                 = Nothing
@@ -1705,6 +1727,70 @@ isDraftDirty doc currentDraft
     | isTrashed doc = False
     | otherwise     = isDraftBodyDirty doc currentDraft || isDraftMetaDirty doc currentDraft
 
+-- | メモリ上のキャッシュマップへ LRU 上限付きで文書を追加し、軽量メタデータマップおよびアクセス順位も同時更新する。
+insertCachedDocWithLru :: CachedDocument -> ClientState -> ClientState
+insertCachedDocWithLru cd state =
+    let protected :: Set DocumentId
+        protected = maybe
+            (Map.keysSet state.pendingSaves)
+            (\ sel -> Set.insert sel.id (Map.keysSet state.pendingSaves))
+            state.selectedDocument
+
+        nextTick :: Int
+        nextTick = state.cacheAccessSeq + 1
+
+        (nextCached, nextOrder) =
+            insertCachedDocumentLru maxInMemoryCachedDocs protected state.cacheAccessOrder nextTick cd state.cachedDocuments
+    in  state
+            { cachedDocuments    = nextCached
+            , cachedDocSummaries = Map.insert cd.document.id (toCachedDocumentSummary cd) state.cachedDocSummaries
+            , cacheAccessSeq     = nextTick
+            , cacheAccessOrder   = nextOrder
+            }
+
+-- | メモリ上本文キャッシュにヒットした文書の LRU アクセス順位を最新へ更新する。
+touchCachedDoc :: DocumentId -> ClientState -> ClientState
+touchCachedDoc docId state =
+    let nextTick :: Int
+        nextTick = state.cacheAccessSeq + 1
+    in  state
+            { cacheAccessSeq   = nextTick
+            , cacheAccessOrder = Map.insert docId nextTick state.cacheAccessOrder
+            }
+
+-- | 軽量メタデータキャッシュとメモリ上本文キャッシュを統合し、現在のフィルタ・ソート順でオフライン一覧を構築する。
+-- 本文がメモリ上に存在する文書については本文検索も行い、それ以外はメタデータ (タイトル等) 検索で補完する。
+filterOfflineSummariesForState :: UserId -> ClientState -> [DocumentSummary]
+filterOfflineSummariesForState uid state =
+    let bodyMatched :: [DocumentSummary]
+        bodyMatched = filterCachedDocumentsSorted
+            uid
+            state.filterState.status
+            state.filterState.searchInput
+            state.filterState.selectedTag
+            state.filterState.selectedFolder
+            state.filterState.includeSubfolders
+            state.filterState.sortOrder
+            (Map.elems state.cachedDocuments)
+
+        summaryOnly :: [CachedDocumentSummary]
+        summaryOnly = Map.elems (Map.difference state.cachedDocSummaries state.cachedDocuments)
+
+        metaMatched :: [DocumentSummary]
+        metaMatched = filterCachedSummariesSorted
+            uid
+            state.filterState.status
+            state.filterState.searchInput
+            state.filterState.selectedTag
+            state.filterState.selectedFolder
+            state.filterState.includeSubfolders
+            state.filterState.sortOrder
+            summaryOnly
+
+        combined :: Map DocumentId DocumentSummary
+        combined = Map.fromList [ (s.id, s) | s <- metaMatched <> bodyMatched ]
+    in  sortDocumentSummaries state.filterState.sortOrder (Map.elems combined)
+
 -- | 現在選択中の文書に未保存変更があるかどうかを増分管理キャッシュから O(1) で返す。
 isCurrentDocumentDirty :: ClientState -> Bool
 isCurrentDocumentDirty state =
@@ -1921,15 +2007,7 @@ applyDocumentsResult msgs reqSeq result state
         Left err
             | isNetworkError err, Just uid <- currentUserId state ->
                 let cachedSummaries :: [DocumentSummary]
-                    cachedSummaries = filterCachedDocumentsSorted
-                        uid
-                        state.filterState.status
-                        state.filterState.searchInput
-                        state.filterState.selectedTag
-                        state.filterState.selectedFolder
-                        state.filterState.includeSubfolders
-                        state.filterState.sortOrder
-                        (Map.elems state.cachedDocuments)
+                    cachedSummaries = filterOfflineSummariesForState uid state
 
                     nextError :: Maybe Text
                     nextError = case state.connectionStatus of
@@ -2092,9 +2170,41 @@ applyOfflineStoreLoaded eCached ePending eConflicts state = case currentUserId s
                 Left _   -> Map.empty
                 Right xs -> Map.fromList [ (sc.docId, sc) | sc <- xs, sc.ownerId == uid ]
         in  state
-                { cachedDocuments = Map.union state.cachedDocuments loadedCached
-                , pendingSaves    = mergeLoadedPendingSaves state.pendingSaves loadedPending
-                , syncConflicts   = Map.union state.syncConflicts loadedConflicts
+                { cachedDocuments    = Map.union state.cachedDocuments loadedCached
+                , cachedDocSummaries = Map.union state.cachedDocSummaries (Map.map toCachedDocumentSummary loadedCached)
+                , pendingSaves       = mergeLoadedPendingSaves state.pendingSaves loadedPending
+                , syncConflicts      = Map.union state.syncConflicts loadedConflicts
+                }
+
+-- | 起動時の軽量キャッシュメタデータ・未同期保存キュー・競合退避レコードの読み込み結果を状態へ反映する。
+-- 本文をメモリに展開しないため、32-bit Wasm 環境でも多数の大規模文書を安全に起動できる。
+applyOfflineSummariesLoaded ::
+       Either Text [CachedDocumentSummary]
+    -> Either Text [PendingSyncSave]
+    -> Either Text [SyncConflict]
+    -> ClientState
+    -> ClientState
+applyOfflineSummariesLoaded eSummaries ePending eConflicts state = case currentUserId state of
+    Nothing  -> state
+    Just uid ->
+        let loadedSummaries :: Map DocumentId CachedDocumentSummary
+            loadedSummaries = case eSummaries of
+                Left _   -> Map.empty
+                Right xs -> Map.fromList [ (cs.summary.id, cs) | cs <- xs, cs.ownerId == uid ]
+
+            loadedPending :: Map DocumentId PendingSyncSave
+            loadedPending = case ePending of
+                Left _   -> Map.empty
+                Right xs -> Map.fromList [ (ps.docId, ps) | ps <- xs, ps.ownerId == uid ]
+
+            loadedConflicts :: Map DocumentId SyncConflict
+            loadedConflicts = case eConflicts of
+                Left _   -> Map.empty
+                Right xs -> Map.fromList [ (sc.docId, sc) | sc <- xs, sc.ownerId == uid ]
+        in  state
+                { cachedDocSummaries = Map.union state.cachedDocSummaries loadedSummaries
+                , pendingSaves       = mergeLoadedPendingSaves state.pendingSaves loadedPending
+                , syncConflicts      = Map.union state.syncConflicts loadedConflicts
                 }
 
 -- | ブラウザのオンライン / オフライン状態変化を状態へ純粋に反映する。
@@ -3260,12 +3370,20 @@ updateClientCore env action = case action of
                     when shouldCleanRedundant (io_ (env.draftStorage.deleteStoredDraft docId))
                     syncEditorFromCurrentState False
                 Left err
-                    | isNetworkError err, Just cached <- Map.lookup docId stBefore.cachedDocuments -> do
+                    | isNetworkError err, stBefore.openingDocumentId == Just docId, Just cached <- Map.lookup docId stBefore.cachedDocuments -> do
+                        let wasAutoOpen :: Bool
+                            wasAutoOpen = stBefore.autoOpeningDraftId == Just docId
                         modify $ \ s ->
-                            (applyDocumentLoaded env.messages docId (Right cached.document) s)
-                                { statusNotice = Just env.messages.noticeOpenedFromCache
-                                }
+                            let opened :: ClientState
+                                opened = applyDocumentLoaded env.messages docId (Right cached.document) (touchCachedDoc docId s)
+                            in  if wasAutoOpen
+                                    then opened
+                                    else opened { statusNotice = Just env.messages.noticeOpenedFromCache }
                         syncEditorFromCurrentState False
+                    | isNetworkError err, stBefore.openingDocumentId == Just docId, Map.member docId stBefore.cachedDocSummaries ->
+                        let wasAutoOpen :: Bool
+                            wasAutoOpen = stBefore.autoOpeningDraftId == Just docId
+                        in  io (CachedDocumentLoaded seqNo docId wasAutoOpen (Just err) <$> env.offlineStore.getCachedDocument docId)
                     | otherwise -> do
                         modify (applyDocumentLoaded env.messages docId (Left err))
                         syncEditorFromCurrentState False
@@ -3321,25 +3439,17 @@ updateClientCore env action = case action of
                     }
             modify $ \ s ->
                 let base :: ClientState
-                    base = (applyDocumentCreated env.messages (Right localDoc) s)
-                        { pendingListReloadAfterCreate = False
-                        , filterState                  = if fromTrash then defaultFilterState else s.filterState
-                        , cachedDocuments              = Map.insert localDoc.id cachedRec s.cachedDocuments
-                        , pendingSaves                 = enqueuePendingSave pendingItem s.pendingSaves
-                        , statusNotice                 = Just env.messages.noticeCreatedOffline
-                        }
+                    base = insertCachedDocWithLru cachedRec $
+                        (applyDocumentCreated env.messages (Right localDoc) s)
+                            { pendingListReloadAfterCreate = False
+                            , filterState                  = if fromTrash then defaultFilterState else s.filterState
+                            , pendingSaves                 = enqueuePendingSave pendingItem s.pendingSaves
+                            , statusNotice                 = Just env.messages.noticeCreatedOffline
+                            }
                 in  if fromTrash
                         then
                             let activeSummaries :: [DocumentSummary]
-                                activeSummaries = filterCachedDocumentsSorted
-                                    pendingItem.ownerId
-                                    StatusActive
-                                    ""
-                                    Nothing
-                                    Nothing
-                                    True
-                                    base.filterState.sortOrder
-                                    (Map.elems base.cachedDocuments)
+                                activeSummaries = filterOfflineSummariesForState pendingItem.ownerId base
                             in  base
                                     { documentSummaries     = activeSummaries
                                     , totalDocuments        = length activeSummaries
@@ -3440,9 +3550,10 @@ updateClientCore env action = case action of
                         let base :: ClientState
                             base = applyDocumentSaved env.messages docId (Right doc) s
                         in  base
-                                { pendingSaves    = Map.delete docId (Map.delete doc.id base.pendingSaves)
-                                , cachedDocuments = if idChanged then Map.delete docId base.cachedDocuments else base.cachedDocuments
-                                , syncConflicts   = Map.delete docId (Map.delete doc.id base.syncConflicts)
+                                { pendingSaves       = Map.delete docId (Map.delete doc.id base.pendingSaves)
+                                , cachedDocuments    = if idChanged then Map.delete docId base.cachedDocuments else base.cachedDocuments
+                                , cachedDocSummaries = if idChanged then Map.delete docId base.cachedDocSummaries else base.cachedDocSummaries
+                                , syncConflicts      = Map.delete docId (Map.delete doc.id base.syncConflicts)
                                 , openingDocumentId =
                                     if idChanged && base.openingDocumentId == Just docId
                                         then Just doc.id
@@ -3648,9 +3759,10 @@ updateClientCore env action = case action of
             case eUnit of
                 Right () -> do
                     modify $ \ s -> s
-                        { cachedDocuments = Map.delete docId s.cachedDocuments
-                        , pendingSaves    = Map.delete docId s.pendingSaves
-                        , syncConflicts   = Map.delete docId s.syncConflicts
+                        { cachedDocuments    = Map.delete docId s.cachedDocuments
+                        , cachedDocSummaries = Map.delete docId s.cachedDocSummaries
+                        , pendingSaves       = Map.delete docId s.pendingSaves
+                        , syncConflicts      = Map.delete docId s.syncConflicts
                         }
                     io_ (env.offlineStore.deleteCachedDocument docId)
                     io_ (env.offlineStore.deletePendingSave docId)
@@ -3735,23 +3847,42 @@ updateClientCore env action = case action of
                             pure $ BulkExportFinished seqNo $ Right $ case eExport of
                                 Left err -> Left err
                                 Right () -> Right (length docs)
-            _ | isJust (currentUserProfile st) -> do
+            _ | Just uid <- currentUserId st -> do
                 let seqNo :: Int
                     seqNo = st.authSessionSeq
 
-                    localDocs :: [Document]
-                    localDocs = [cd.document | cd <- Map.elems st.cachedDocuments, not (isTrashed cd.document)]
+                    memAll :: Map DocumentId Document
+                    memAll = Map.fromList
+                        [ (cd.document.id, cd.document)
+                        | cd <- Map.elems st.cachedDocuments
+                        , cd.ownerId == uid
+                        ]
                 modify (\ s -> s { isBulkExporting = True, lastError = Nothing, statusNotice = Nothing })
-                io $ case localDocs of
-                    [] -> pure (BulkExportFinished seqNo (Right (Right 0)))
-                    docs -> do
-                        now <- env.getCurrentUtcTime
-                        let spec :: ExportSpec
-                            spec = buildBulkExportSpec now docs
-                        eExport <- env.fileTransfer.exportFile spec
-                        pure $ BulkExportFinished seqNo $ Right $ case eExport of
-                            Left err -> Left err
-                            Right () -> Right (length docs)
+                io $ do
+                    eStored <- env.offlineStore.listCachedDocuments
+                    case eStored of
+                        Left err ->
+                            pure (BulkExportFinished seqNo (Right (Left err)))
+                        Right xs -> do
+                            let storedAll :: Map DocumentId Document
+                                storedAll = Map.fromList
+                                    [ (cd.document.id, cd.document)
+                                    | cd <- xs
+                                    , cd.ownerId == uid
+                                    ]
+
+                                localDocs :: [Document]
+                                localDocs = filter (not . isTrashed) (Map.elems (Map.union memAll storedAll))
+                            case localDocs of
+                                [] -> pure (BulkExportFinished seqNo (Right (Right 0)))
+                                docs -> do
+                                    now <- env.getCurrentUtcTime
+                                    let spec :: ExportSpec
+                                        spec = buildBulkExportSpec now docs
+                                    eExport <- env.fileTransfer.exportFile spec
+                                    pure $ BulkExportFinished seqNo $ Right $ case eExport of
+                                        Left err -> Left err
+                                        Right () -> Right (length docs)
             _ -> pure ()
     BulkExportFinished seqNo eResult -> do
         st <- get
@@ -3881,6 +4012,7 @@ updateClientCore env action = case action of
                         in  base
                                 { isBulkTrashMutating = False
                                 , cachedDocuments     = Map.withoutKeys base.cachedDocuments restoredSet
+                                , cachedDocSummaries  = Map.withoutKeys base.cachedDocSummaries restoredSet
                                 , statusNotice        =
                                     if okCount > 0
                                         then Just (Txt.pack (show okCount) <> env.messages.noticeRestoreAllTrash <> failNote)
@@ -3950,6 +4082,7 @@ updateClientCore env action = case action of
                                 { isBulkTrashMutating    = False
                                 , confirmPermanentDelete = nextConfirmDel
                                 , cachedDocuments        = Map.withoutKeys base.cachedDocuments delSet
+                                , cachedDocSummaries     = Map.withoutKeys base.cachedDocSummaries delSet
                                 , storedDrafts           = Map.withoutKeys base.storedDrafts delSet
                                 , pendingSaves           = Map.withoutKeys base.pendingSaves delSet
                                 , syncConflicts          = Map.withoutKeys base.syncConflicts delSet
@@ -4028,11 +4161,18 @@ updateClientCore env action = case action of
                                     for_ (latestStoredDraft ownedDrafts) $ \ latest -> do
                                         stNow <- get
                                         if stNow.networkStatus == NetworkOffline || isLocalDocumentId latest.docId || isNothing (currentAuthSession stNow)
-                                            then for_ (Map.lookup latest.docId stNow.cachedDocuments) $ \ cached -> do
-                                                modify $ \ s ->
-                                                    applyDocumentLoaded env.messages latest.docId (Right cached.document)
-                                                        (s { openingDocumentId = Just latest.docId, autoOpeningDraftId = Just latest.docId })
-                                                syncEditorFromCurrentState False
+                                            then case Map.lookup latest.docId stNow.cachedDocuments of
+                                                Just cached -> do
+                                                    modify $ \ s ->
+                                                        applyDocumentLoaded env.messages latest.docId (Right cached.document)
+                                                            (s { openingDocumentId = Just latest.docId, autoOpeningDraftId = Just latest.docId })
+                                                    syncEditorFromCurrentState False
+                                                Nothing -> do
+                                                    modify $ \ s -> s
+                                                        { openingDocumentId  = Just latest.docId
+                                                        , autoOpeningDraftId = Just latest.docId
+                                                        }
+                                                    io (CachedDocumentLoaded seqNo latest.docId True Nothing <$> env.offlineStore.getCachedDocument latest.docId)
                                             else do
                                                 modify $ \ s -> s
                                                     { openingDocumentId  = Just latest.docId
@@ -4452,47 +4592,45 @@ updateClientCore env action = case action of
         st <- get
         when (seqNo == st.authSessionSeq && isJust (currentUserProfile st)) $ do
             modify (applyOfflineStoreLoaded eCached ePending eConflicts)
-            stAfter <- get
-            when stAfter.isServingOfflineCache $
-                for_ (currentUserId stAfter) $ \ uid ->
-                    let cachedSummaries :: [DocumentSummary]
-                        cachedSummaries = filterCachedDocumentsSorted
-                            uid
-                            stAfter.filterState.status
-                            stAfter.filterState.searchInput
-                            stAfter.filterState.selectedTag
-                            stAfter.filterState.selectedFolder
-                            stAfter.filterState.includeSubfolders
-                            stAfter.filterState.sortOrder
-                            (Map.elems stAfter.cachedDocuments)
-                    in  modify $ \ s ->
-                            let keepHealthError :: Bool
-                                keepHealthError = case s.connectionStatus of
-                                    ConnError{} -> True
-                                    _           -> False
-                            in  s
-                                    { documentSummaries = cachedSummaries
-                                    , totalDocuments    = length cachedSummaries
-                                    , lastError         = if null cachedSummaries || keepHealthError then s.lastError else Nothing
-                                    }
-            stMid <- get
-            -- DraftsLoaded が先に到着していた場合でも、オフライン／ローカル仮 ID 文書の未保存ドラフトを確実に自動復元する
-            when (isNothing stMid.selectedDocument
-                    && isNothing stMid.openingDocumentId
-                    && not stMid.isCreatingDocument
-                    && not stMid.isImportingDocument) $
-                for_ (latestStoredDraft (Map.elems stMid.storedDrafts)) $ \ latest ->
-                    when (stMid.networkStatus == NetworkOffline
-                            || isLocalDocumentId latest.docId
-                            || isNothing (currentAuthSession stMid)) $
-                        for_ (Map.lookup latest.docId stMid.cachedDocuments) $ \ cached -> do
-                            modify $ \ s ->
-                                applyDocumentLoaded env.messages latest.docId (Right cached.document)
-                                    (s { openingDocumentId = Just latest.docId, autoOpeningDraftId = Just latest.docId })
-                            syncEditorFromCurrentState False
-            stFinal <- get
-            when (stFinal.networkStatus == NetworkOnline && not (Map.null stFinal.pendingSaves))
-                triggerSyncNext
+            postOfflineStoreLoaded seqNo
+    OfflineSummariesLoaded seqNo eSummaries ePending eConflicts -> do
+        st <- get
+        when (seqNo == st.authSessionSeq && isJust (currentUserProfile st)) $ do
+            modify (applyOfflineSummariesLoaded eSummaries ePending eConflicts)
+            postOfflineStoreLoaded seqNo
+    CachedDocumentLoaded seqNo docId isAutoOpen mFallbackErr eCached -> do
+        st <- get
+        when (seqNo == st.authSessionSeq && st.openingDocumentId == Just docId) $
+            case (currentUserId st, eCached) of
+                (Just uid, Right (Just cached)) | cached.ownerId == uid -> do
+                    modify $ \ s ->
+                        let withLru :: ClientState
+                            withLru = insertCachedDocWithLru cached s
+
+                            opened :: ClientState
+                            opened = applyDocumentLoaded env.messages docId (Right cached.document) withLru
+                        in  if isAutoOpen
+                                then opened
+                                else opened { statusNotice = Just env.messages.noticeOpenedFromCache }
+                    syncEditorFromCurrentState False
+                _ -> case mFallbackErr of
+                    Just apiErr -> do
+                        modify (applyDocumentLoaded env.messages docId (Left apiErr))
+                        syncEditorFromCurrentState False
+                    Nothing ->
+                        let errDetail :: Text
+                            errDetail = case eCached of
+                                Left dbErr -> env.messages.errOfflinePersistPrefix <> " (" <> dbErr <> ")"
+                                Right _    -> env.messages.errNotFoundMessage
+                        in  modify $ \ s -> s
+                                { openingDocumentId  = Nothing
+                                , autoOpeningDraftId = Nothing
+                                , mobilePane         = if isAutoOpen then PaneList else s.mobilePane
+                                , lastError          =
+                                    if isAutoOpen
+                                        then s.lastError
+                                        else Just errDetail
+                                }
     OfflineWriteChecked eRes -> case eRes of
         Right () -> pure ()
         Left errMsg ->
@@ -4565,6 +4703,9 @@ updateClientCore env action = case action of
                             nextCached :: Map DocumentId CachedDocument
                             nextCached = if idChanged then Map.delete docId s.cachedDocuments else s.cachedDocuments
 
+                            nextCachedSummaries :: Map DocumentId CachedDocumentSummary
+                            nextCachedSummaries = if idChanged then Map.delete docId s.cachedDocSummaries else s.cachedDocSummaries
+
                             nextStoredDrafts :: Map DocumentId StoredDraft
                             nextStoredDrafts =
                                 let cleanedOld :: Map DocumentId StoredDraft
@@ -4610,6 +4751,7 @@ updateClientCore env action = case action of
                                 , syncSkippedDocIds  = Set.delete docId (Set.delete doc.id s.syncSkippedDocIds)
                                 , pendingSaves       = nextPending
                                 , cachedDocuments    = nextCached
+                                , cachedDocSummaries = nextCachedSummaries
                                 , storedDrafts       = nextStoredDrafts
                                 , syncConflicts      = nextConflicts
                                 , documentSummaries  = nextSummaries
@@ -5208,11 +5350,56 @@ updateClientCore env action = case action of
             let authSeq :: Int
                 authSeq = st.authSessionSeq
             io $ do
-                eCached  <- env.offlineStore.listCachedDocuments
-                ePending <- env.offlineStore.listPendingSaves
-                OfflineStoreLoaded authSeq eCached ePending <$> env.offlineStore.listSyncConflicts
+                eSummaries <- env.offlineStore.listCachedDocumentSummaries
+                ePending   <- env.offlineStore.listPendingSaves
+                OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts
             io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts)
             io (UserExtensionPrefsLoaded authSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+
+    postOfflineStoreLoaded :: Int -> Effect () () ClientState ClientAction
+    postOfflineStoreLoaded seqNo = do
+        stAfter <- get
+        when stAfter.isServingOfflineCache $
+            for_ (currentUserId stAfter) $ \ uid ->
+                let cachedSummaries :: [DocumentSummary]
+                    cachedSummaries = filterOfflineSummariesForState uid stAfter
+                in  modify $ \ s ->
+                        let keepHealthError :: Bool
+                            keepHealthError = case s.connectionStatus of
+                                ConnError{} -> True
+                                _           -> False
+                        in  s
+                                { documentSummaries = cachedSummaries
+                                , totalDocuments    = length cachedSummaries
+                                , lastError         = if null cachedSummaries || keepHealthError then s.lastError else Nothing
+                                }
+        stMid <- get
+        -- DraftsLoaded が先に到着していた場合でも、オフライン／ローカル仮 ID 文書の未保存ドラフトを確実に自動復元する
+        when (isNothing stMid.selectedDocument
+                && isNothing stMid.openingDocumentId
+                && not stMid.isCreatingDocument
+                && not stMid.isImportingDocument) $
+            for_ (latestStoredDraft (Map.elems stMid.storedDrafts)) $ \ latest ->
+                when (stMid.networkStatus == NetworkOffline
+                        || isLocalDocumentId latest.docId
+                        || isNothing (currentAuthSession stMid)) $
+                    case Map.lookup latest.docId stMid.cachedDocuments of
+                        Just cached -> do
+                            modify $ \ s ->
+                                applyDocumentLoaded env.messages latest.docId (Right cached.document)
+                                    (s { openingDocumentId = Just latest.docId, autoOpeningDraftId = Just latest.docId })
+                            syncEditorFromCurrentState False
+                        Nothing
+                            | Map.member latest.docId stMid.cachedDocSummaries -> do
+                                modify $ \ s -> s
+                                    { openingDocumentId  = Just latest.docId
+                                    , autoOpeningDraftId = Just latest.docId
+                                    }
+                                io (CachedDocumentLoaded seqNo latest.docId True Nothing <$> env.offlineStore.getCachedDocument latest.docId)
+                            | otherwise -> pure ()
+        stFinal <- get
+        when (stFinal.networkStatus == NetworkOnline && not (Map.null stFinal.pendingSaves))
+            triggerSyncNext
 
     cacheAuthProfileLocally :: UserProfile -> Effect () () ClientState ClientAction
     cacheAuthProfileLocally profile =
@@ -5304,6 +5491,7 @@ updateClientCore env action = case action of
                     { documentSummaries  = remaining
                     , totalDocuments     = max 0 (s.totalDocuments - removedCount)
                     , cachedDocuments    = Map.delete docId s.cachedDocuments
+                    , cachedDocSummaries = Map.delete docId s.cachedDocSummaries
                     , pendingSaves       = Map.delete docId s.pendingSaves
                     , syncConflicts      = Map.delete docId s.syncConflicts
                     , storedDrafts       = Map.delete docId s.storedDrafts
@@ -5349,9 +5537,9 @@ updateClientCore env action = case action of
                 io (TagsLoaded authSeq <$> listTags env.apiClient)
                 io (FoldersLoaded authSeq <$> listFolders env.apiClient)
                 io $ do
-                    eCached  <- env.offlineStore.listCachedDocuments
-                    ePending <- env.offlineStore.listPendingSaves
-                    OfflineStoreLoaded authSeq eCached ePending <$> env.offlineStore.listSyncConflicts
+                    eSummaries <- env.offlineStore.listCachedDocumentSummaries
+                    ePending   <- env.offlineStore.listPendingSaves
+                    OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts
                 io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts)
                 for_ (currentUserId st) $ \ uid ->
                     io (UserExtensionPrefsLoaded authSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
@@ -5418,15 +5606,7 @@ updateClientCore env action = case action of
         applyLocalCachedList :: UserId -> ClientState -> Effect () () ClientState ClientAction
         applyLocalCachedList uid st =
             let cachedSummaries :: [DocumentSummary]
-                cachedSummaries = filterCachedDocumentsSorted
-                    uid
-                    st.filterState.status
-                    st.filterState.searchInput
-                    st.filterState.selectedTag
-                    st.filterState.selectedFolder
-                    st.filterState.includeSubfolders
-                    st.filterState.sortOrder
-                    (Map.elems st.cachedDocuments)
+                cachedSummaries = filterOfflineSummariesForState uid st
             in  modify $ \ s -> s
                     { listRequestSeq         = s.listRequestSeq + 1
                     , documentSummaries      = cachedSummaries
@@ -5484,28 +5664,38 @@ updateClientCore env action = case action of
         NavOpenDocument docId -> do
             st <- get
             when (isJust (currentUserProfile st)) $
-                case Map.lookup docId st.cachedDocuments of
-                    Just cached
-                        | st.networkStatus == NetworkOffline
+                let isOfflineOrLocal :: Bool
+                    isOfflineOrLocal =
+                        st.networkStatus == NetworkOffline
                             || isLocalDocumentId docId
-                            || isNothing (currentAuthSession st) -> do
+                            || isNothing (currentAuthSession st)
+                in  case Map.lookup docId st.cachedDocuments of
+                        Just cached | isOfflineOrLocal -> do
                             modify $ \ s ->
                                 let opened :: ClientState
                                     opened = applyDocumentLoaded
                                         env.messages
                                         docId
                                         (Right cached.document)
-                                        (s { openingDocumentId = Just docId, autoOpeningDraftId = Nothing })
+                                        ((touchCachedDoc docId s) { openingDocumentId = Just docId, autoOpeningDraftId = Nothing })
                                 in  opened { statusNotice = Just env.messages.noticeOpenedFromCache }
                             syncEditorFromCurrentState False
-                    _ -> when (isJust (currentAuthSession st)) $ do
-                        modify $ \ s -> s
-                            { openingDocumentId  = Just docId
-                            , autoOpeningDraftId = Nothing
-                            , mobilePane         = PaneEditor
-                            , lastError          = Nothing
-                            }
-                        io (DocumentLoaded st.authSessionSeq docId <$> getDocument env.apiClient docId)
+                        _ | isOfflineOrLocal -> do
+                            modify $ \ s -> s
+                                { openingDocumentId  = Just docId
+                                , autoOpeningDraftId = Nothing
+                                , mobilePane         = PaneEditor
+                                , lastError          = Nothing
+                                }
+                            io (CachedDocumentLoaded st.authSessionSeq docId False Nothing <$> env.offlineStore.getCachedDocument docId)
+                        _ -> when (isJust (currentAuthSession st)) $ do
+                            modify $ \ s -> s
+                                { openingDocumentId  = Just docId
+                                , autoOpeningDraftId = Nothing
+                                , mobilePane         = PaneEditor
+                                , lastError          = Nothing
+                                }
+                            io (DocumentLoaded st.authSessionSeq docId <$> getDocument env.apiClient docId)
         NavCreateDocument -> do
             st <- get
             case st.authState of
@@ -5712,7 +5902,7 @@ updateClientCore env action = case action of
                     , document = doc
                     , cachedAt = doc.updatedAt
                     }
-            modify (\ s -> s { cachedDocuments = Map.insert doc.id provisional s.cachedDocuments })
+            modify (insertCachedDocWithLru provisional)
             io_ $ do
                 now <- env.getCurrentUtcTime
                 env.offlineStore.putCachedDocument CachedDocument
@@ -5828,11 +6018,10 @@ updateClientCore env action = case action of
 
                             nextQueue :: Map DocumentId PendingSyncSave
                             nextQueue = enqueuePendingSave pendingItem st.pendingSaves
-                        modify $ \ s -> (if isSameSelected then syncDirtyFlagsKeepPending else id) s
+                        modify $ \ s -> insertCachedDocWithLru nextCached $ (if isSameSelected then syncDirtyFlagsKeepPending else id) s
                             { selectedDocument   = if isSameSelected then Just localDoc else s.selectedDocument
                             , draft              = mergedDraft
                             , documentSummaries  = nextSummaries
-                            , cachedDocuments    = Map.insert doc.id nextCached s.cachedDocuments
                             , pendingSaves       = nextQueue
                             , syncSkippedDocIds  = Set.delete doc.id s.syncSkippedDocIds
                             , storedDrafts       = if stillDirty then s.storedDrafts else Map.delete doc.id s.storedDrafts
@@ -6095,6 +6284,9 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , staleDraftPrompt             = Nothing
     , orphanedDraft                = Nothing
     , cachedDocuments              = Map.empty
+    , cachedDocSummaries           = Map.empty
+    , cacheAccessSeq               = 0
+    , cacheAccessOrder             = Map.empty
     , pendingSaves                 = Map.empty
     , syncConflicts                = Map.empty
     , syncingDocId                 = Nothing
@@ -6166,6 +6358,9 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , staleDraftPrompt             = Nothing
     , orphanedDraft                = Nothing
     , cachedDocuments              = Map.empty
+    , cachedDocSummaries           = Map.empty
+    , cacheAccessSeq               = 0
+    , cacheAccessOrder             = Map.empty
     , pendingSaves                 = Map.empty
     , syncConflicts                = Map.empty
     , syncingDocId                 = Nothing

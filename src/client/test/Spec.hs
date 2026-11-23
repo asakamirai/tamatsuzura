@@ -8,13 +8,14 @@ module Main
     ( main
     ) where
 
+import           Control.Monad                        (foldM)
 import qualified Data.Aeson                           as Aeson
 import           Data.ByteString                      (ByteString)
 import qualified Data.ByteString                      as BS
 import qualified Data.ByteString.Lazy                 as LazyBS
 import           Data.IORef                           (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict                      as Map
-import           Data.Maybe                           (isJust, isNothing)
+import           Data.Maybe                           (fromMaybe, isJust, isNothing)
 import qualified Data.Set                             as Set
 import           Data.Text                            (Text)
 import qualified Data.Text                            as Txt
@@ -187,7 +188,10 @@ import           TamaTsuzura.Client.EditorBridge
 import           TamaTsuzura.Client.ExtensionRegistry (bundledExtensions)
 import           TamaTsuzura.Client.Ffi
     ( RawFetchResult(..)
+    , decodeFetchEnvelope
     , decodeFetchResultJson
+    , defaultFetchTimeoutMs
+    , encodeFetchMetaJson
     , encodeFetchOptionsJson
     )
 import           TamaTsuzura.Client.FileTransfer
@@ -223,6 +227,7 @@ import           TamaTsuzura.Client.I18n
 import           TamaTsuzura.Client.OfflineSync
     ( CachedAuthProfile(..)
     , CachedDocument(..)
+    , CachedDocumentSummary(..)
     , ConflictKind(..)
     , DisplaySettings(..)
     , EditorFontSize(..)
@@ -238,6 +243,8 @@ import           TamaTsuzura.Client.OfflineSync
     , computeSyncStatus
     , decodeCachedAuthProfileJson
     , decodeCachedDocumentListJson
+    , decodeCachedDocumentMaybeJson
+    , decodeCachedDocumentSummaryListJson
     , decodeDisplaySettingsJson
     , decodePendingSyncSaveListJson
     , decodeStoreWriteJson
@@ -252,12 +259,15 @@ import           TamaTsuzura.Client.OfflineSync
     , encodeUserExtensionPrefsJson
     , enqueuePendingSave
     , filterCachedDocuments
+    , filterCachedSummariesSorted
+    , insertCachedDocumentLru
     , isLocalDocumentId
     , isMergeableConflict
     , isPermanentSyncError
     , mergeLoadedPendingSaves
     , mkLocalDocumentId
     , nextPendingSyncSave
+    , toCachedDocumentSummary
     , nextPendingSyncSaveExcluding
     , noopOfflineStore
     )
@@ -4169,10 +4179,12 @@ spec = do
             let env :: ClientEnv
                 env = baseEnv
                     { offlineStore = noopOfflineStore
-                        { loadCachedAuthProfile   = pure (Right (Just cachedProfile))
-                        , deleteCachedAuthProfile = writeIORef authClearedRef True
-                        , listCachedDocuments     = pure (Right [cachedDoc])
-                        , isBrowserOnline         = readIORef onlineRef
+                        { loadCachedAuthProfile       = pure (Right (Just cachedProfile))
+                        , deleteCachedAuthProfile     = writeIORef authClearedRef True
+                        , listCachedDocuments         = pure (Right [cachedDoc])
+                        , listCachedDocumentSummaries = pure (Right [toCachedDocumentSummary cachedDoc])
+                        , getCachedDocument           = \ did -> pure (Right (if did == cachedDoc.document.id then Just cachedDoc else Nothing))
+                        , isBrowserOnline             = readIORef onlineRef
                         }
                     }
 
@@ -4328,9 +4340,11 @@ spec = do
             let envOff :: ClientEnv
                 envOff = envOffBase
                     { offlineStore = noopOfflineStore
-                        { loadCachedAuthProfile = pure (Right (Just cachedAlice))
-                        , listCachedDocuments   = pure (Right [cachedDoc])
-                        , isBrowserOnline       = pure False
+                        { loadCachedAuthProfile       = pure (Right (Just cachedAlice))
+                        , listCachedDocuments         = pure (Right [cachedDoc])
+                        , listCachedDocumentSummaries = pure (Right [toCachedDocumentSummary cachedDoc])
+                        , getCachedDocument           = \ did -> pure (Right (if did == cachedDoc.document.id then Just cachedDoc else Nothing))
+                        , isBrowserOnline             = pure False
                         }
                     }
             (sOffBoot, _) <- runActionQueue envOff [Initialize] (initialClientState [])
@@ -5703,6 +5717,214 @@ spec = do
             (sAfterLatestFlush, _) <- runUpdateStep env (FlushSplitPreview seq2) sAfterStaleFlush
             sAfterLatestFlush.cachedPreviewSource `shouldBe` "# 2回目"
             sAfterLatestFlush.cachedPreviewBlocks `shouldBe` parseMarkdown "# 2回目"
+
+        it "supports M14 Phase 2: fetch envelope without double-JSON, timeout meta, on-demand cached_docs, and LRU eviction" $ do
+            -- 1. Ffi fetch meta + lightweight envelope (no double-JSON escaping of large bodies)
+            let metaJson :: Text
+                metaJson = encodeFetchMetaJson "PUT" [("Content-Type", "application/json")] defaultFetchTimeoutMs
+            metaJson `shouldSatisfy` Txt.isInfixOf "\"method\":\"PUT\""
+            metaJson `shouldSatisfy` Txt.isInfixOf ("\"timeoutMs\":" <> Txt.pack (show defaultFetchTimeoutMs))
+            metaJson `shouldSatisfy` (not . Txt.isInfixOf "\"body\"")
+            decodeFetchEnvelope "OK\n200\n{\"line1\":\"a\\nb\"}\nsecond"
+                `shouldBe` RawFetchOk 200 (TxtEnc.encodeUtf8 "{\"line1\":\"a\\nb\"}\nsecond")
+            decodeFetchEnvelope "OK\n204\n" `shouldBe` RawFetchOk 204 ""
+            decodeFetchEnvelope "OK\n200\n\nbody" `shouldBe` RawFetchOk 200 "\nbody"
+            decodeFetchEnvelope "ERR\nRequest timed out after 30000ms"
+                `shouldBe` RawFetchFailed "Request timed out after 30000ms"
+            decodeFetchEnvelope "ERR\n" `shouldBe` RawFetchFailed "Network request failed"
+            decodeFetchEnvelope "OK\nabc\nbody" `shouldBe` RawFetchFailed "Malformed JSFFI fetch status envelope"
+            decodeFetchEnvelope "BAD"
+                `shouldBe` RawFetchFailed "Malformed JSFFI fetch envelope"
+
+            -- 2. In-memory LRU eviction tracks access order, protects pinned IDs, and handles boundaries
+            uid <- expectRight (mkUserId "user-m14-lru")
+            bobUid <- expectRight (mkUserId "user-m14-bob")
+            doc1 <- mkSampleDocument "doc-lru-1" "LRU 1"
+            doc2 <- mkSampleDocument "doc-lru-2" "LRU 2"
+            doc3 <- mkSampleDocument "doc-lru-3" "LRU 3"
+            let t1 :: UTCTime
+                t1 = UTCTime (fromGregorian 2026 11 20) (secondsToDiffTime 100)
+                t2 :: UTCTime
+                t2 = UTCTime (fromGregorian 2026 11 20) (secondsToDiffTime 200)
+                t3 :: UTCTime
+                t3 = UTCTime (fromGregorian 2026 11 20) (secondsToDiffTime 300)
+                c1 :: CachedDocument
+                c1 = CachedDocument uid doc1 t1
+                c2 :: CachedDocument
+                c2 = CachedDocument uid doc2 t2
+                c3 :: CachedDocument
+                c3 = CachedDocument uid doc3 t3
+                -- Access order: c1 at tick 1, c2 at tick 2, then re-touch c1 at tick 5 -> inserting c3 with limit 2 evicts c2
+                (m1, o1) = insertCachedDocumentLru 2 Set.empty Map.empty 1 c1 Map.empty
+                (m2, o2) = insertCachedDocumentLru 2 Set.empty o1 2 c2 m1
+                (m2t, o2t) = insertCachedDocumentLru 2 Set.empty o2 5 c1 m2
+                (m3, o3) = insertCachedDocumentLru 2 Set.empty o2t 6 c3 m2t
+                -- Protect all existing keys: no eviction occurs even if over limit
+                (mProtected, _) = insertCachedDocumentLru 1 (Set.fromList [doc1.id, doc2.id]) o2 3 c3 m2
+                -- maxEntries <= 0 clamps to 1
+                (mClamped, _) = insertCachedDocumentLru 0 Set.empty o2 3 c3 m2
+            Map.keysSet m3 `shouldBe` Set.fromList [doc1.id, doc3.id]
+            Map.keysSet o3 `shouldBe` Set.fromList [doc1.id, doc3.id]
+            Map.keysSet mProtected `shouldBe` Set.fromList [doc1.id, doc2.id, doc3.id]
+            Map.keysSet mClamped `shouldBe` Set.singleton doc3.id
+
+            -- 3. Decode cached summary list and single item JSON payloads (including error JSON and owner filtering)
+            let cs1 :: CachedDocumentSummary
+                cs1 = CachedDocumentSummary uid (toDocumentSummary doc1) t1
+                sumJson :: Text
+                sumJson = TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode $ Aeson.object
+                    [ "ok"    Aeson..= True
+                    , "items" Aeson..=
+                        [ Aeson.object
+                            [ "ownerId"  Aeson..= cs1.ownerId
+                            , "cachedAt" Aeson..= cs1.cachedAt
+                            , "summary"  Aeson..= cs1.summary
+                            ]
+                        ]
+                    ]
+            decodeCachedDocumentSummaryListJson sumJson `shouldBe` Right [cs1]
+            decodeCachedDocumentSummaryListJson "{\"ok\":false,\"error\":\"idb err\"}" `shouldBe` Left "idb err"
+            map (.id) (filterCachedSummariesSorted uid StatusActive "LRU" Nothing Nothing True SortUpdatedDesc [cs1, toCachedDocumentSummary c2, CachedDocumentSummary bobUid (toDocumentSummary doc3) t3])
+                `shouldBe` [doc1.id, doc2.id]
+            let itemJson :: Text
+                itemJson = TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode $ Aeson.object
+                    [ "ok"   Aeson..= True
+                    , "item" Aeson..= c1
+                    ]
+            decodeCachedDocumentMaybeJson itemJson `shouldBe` Right (Just c1)
+            decodeCachedDocumentMaybeJson "{\"ok\":true,\"item\":null}" `shouldBe` Right Nothing
+            decodeCachedDocumentMaybeJson "{\"ok\":false,\"error\":\"read failed\"}" `shouldBe` Left "read failed"
+
+            -- 4. OfflineSummariesLoaded keeps full cachedDocuments empty and opens documents on-demand via getCachedDocument
+            authBase <- mkAuthenticatedState
+            let authUid :: UserId
+                authUid = fromMaybe uid (currentUserId authBase)
+                cAuth1 :: CachedDocument
+                cAuth1 = CachedDocument authUid (withDocBody (DocumentBody "オンデマンド取得本文") doc1) t1
+                cBob1 :: CachedDocument
+                cBob1 = CachedDocument bobUid (withDocBody (DocumentBody "他ユーザー本文") doc1) t1
+            fetchedIdsRef <- newIORef ([] :: [DocumentId])
+            exportsRef <- newIORef ([] :: [ExportSpec])
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { listCachedDocumentSummaries = pure (Right [toCachedDocumentSummary cAuth1])
+                        , listCachedDocuments = pure (Right [cAuth1, CachedDocument authUid (withDocDeletedAt (Just sampleUtcTime) doc2) t2])
+                        , getCachedDocument = \ did -> do
+                            modifyIORef' fetchedIdsRef (\ xs -> xs <> [did])
+                            pure (Right (if did == doc1.id then Just cAuth1 else Nothing))
+                        }
+                    , fileTransfer = baseEnv.fileTransfer
+                        { exportFile = \ exportSpec -> do
+                            modifyIORef' exportsRef (\ xs -> xs <> [exportSpec])
+                            pure (Right ())
+                        }
+                    }
+                sOffline :: ClientState
+                sOffline = authBase
+                    { networkStatus         = NetworkOffline
+                    , isServingOfflineCache = True
+                    }
+            (sLoadedSum, _) <- runActionQueue env
+                [OfflineSummariesLoaded authBase.authSessionSeq (Right [toCachedDocumentSummary cAuth1]) (Right []) (Right [])]
+                sOffline
+            Map.size sLoadedSum.cachedDocSummaries `shouldBe` 1
+            Map.size sLoadedSum.cachedDocuments `shouldBe` 0
+            map (.id) sLoadedSum.documentSummaries `shouldBe` [doc1.id]
+
+            -- Opening document offline fetches full body on demand via getCachedDocument
+            (sOpened, _) <- runActionQueue env [RequestOpenDocument doc1.id] sLoadedSum
+            readIORef fetchedIdsRef `shouldReturn` [doc1.id]
+            fmap (.body) sOpened.selectedDocument `shouldBe` Just (DocumentBody "オンデマンド取得本文")
+            Map.member doc1.id sOpened.cachedDocuments `shouldBe` True
+
+            -- CachedDocumentLoaded guards: wrong owner, stale openingDocumentId, stale authSessionSeq, missing item
+            (sWrongOwner, _) <- runUpdateStep env
+                (CachedDocumentLoaded authBase.authSessionSeq doc1.id False Nothing (Right (Just cBob1)))
+                (sLoadedSum { openingDocumentId = Just doc1.id })
+            sWrongOwner.selectedDocument `shouldBe` Nothing
+            sWrongOwner.lastError `shouldBe` Just jaMessages.errNotFoundMessage
+
+            (sStaleOpen, _) <- runUpdateStep env
+                (CachedDocumentLoaded authBase.authSessionSeq doc1.id False Nothing (Right (Just cAuth1)))
+                (sLoadedSum { openingDocumentId = Just doc2.id })
+            sStaleOpen.selectedDocument `shouldBe` Nothing
+
+            (sStaleSeq, _) <- runUpdateStep env
+                (CachedDocumentLoaded (authBase.authSessionSeq + 99) doc1.id False Nothing (Right (Just cAuth1)))
+                (sLoadedSum { openingDocumentId = Just doc1.id })
+            sStaleSeq.selectedDocument `shouldBe` Nothing
+
+            (sDbErr, _) <- runUpdateStep env
+                (CachedDocumentLoaded authBase.authSessionSeq doc1.id False Nothing (Left "disk io error"))
+                (sLoadedSum { openingDocumentId = Just doc1.id })
+            sDbErr.lastError `shouldSatisfy` maybe False (Txt.isInfixOf "disk io error")
+
+            -- DraftsLoaded arriving before OfflineSummariesLoaded still auto-restores via getCachedDocument
+            let storedDraft :: StoredDraft
+                storedDraft = StoredDraft
+                    { docId         = doc1.id
+                    , ownerId       = Just authUid
+                    , titleInput    = "復元ドラフト"
+                    , body          = DocumentBody "未保存ドラフト内容"
+                    , format        = FormatMarkdown
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = doc1.updatedAt
+                    , savedAt       = sampleLaterUtcTime
+                    }
+            (sDraftFirst, _) <- runActionQueue env
+                [ DraftsLoaded authBase.authSessionSeq (Right [storedDraft])
+                , OfflineSummariesLoaded authBase.authSessionSeq (Right [toCachedDocumentSummary cAuth1]) (Right []) (Right [])
+                ]
+                sOffline
+            fmap (.id) sDraftFirst.selectedDocument `shouldBe` Just doc1.id
+            sDraftFirst.draft.body `shouldBe` DocumentBody "未保存ドラフト内容"
+
+            -- Offline RequestBulkExport loads active docs on demand and propagates IndexedDB errors
+            (sBulkOk, _) <- runActionQueue env [RequestBulkExport] sLoadedSum
+            sBulkOk.lastError `shouldBe` Nothing
+            bulkExports <- readIORef exportsRef
+            length bulkExports `shouldBe` 1
+
+            let envBulkFail :: ClientEnv
+                envBulkFail = env
+                    { offlineStore = env.offlineStore { listCachedDocuments = pure (Left "idb unavailable") }
+                    }
+            (sBulkErr, _) <- runActionQueue envBulkFail [RequestBulkExport] sLoadedSum
+            sBulkErr.lastError `shouldSatisfy` maybe False (Txt.isInfixOf "idb unavailable")
+
+            -- Online GET network error falls back on-demand to IndexedDB when summary is known
+            writeIORef fetchedIdsRef []
+            let sOnlineWithSummary :: ClientState
+                sOnlineWithSummary = sLoadedSum
+                    { networkStatus         = NetworkOnline
+                    , isServingOfflineCache = False
+                    }
+            (sFallback, _) <- runActionQueue env [RequestOpenDocument doc1.id] sOnlineWithSummary
+            readIORef fetchedIdsRef `shouldReturn` [doc1.id]
+            fmap (.body) sFallback.selectedDocument `shouldBe` Just (DocumentBody "オンデマンド取得本文")
+            sFallback.statusNotice `shouldBe` Just jaMessages.noticeOpenedFromCache
+
+            -- Opening > maxInMemoryCachedDocs documents keeps in-memory cachedDocuments bounded while preserving all summaries
+            manyDocs <- mapM (\ i -> mkSampleDocument ("doc-many-" <> Txt.pack (show i)) ("Many " <> Txt.pack (show i))) ([1 .. 10] :: [Int])
+            let manyCachedMap :: Map.Map DocumentId CachedDocument
+                manyCachedMap = Map.fromList [ (d.id, CachedDocument authUid d t1) | d <- manyDocs ]
+                manySummaries :: [CachedDocumentSummary]
+                manySummaries = map toCachedDocumentSummary (Map.elems manyCachedMap)
+                envMany :: ClientEnv
+                envMany = env
+                    { offlineStore = env.offlineStore
+                        { getCachedDocument = \ did -> pure (Right (Map.lookup did manyCachedMap))
+                        }
+                    }
+            (sManyInit, _) <- runActionQueue envMany
+                [OfflineSummariesLoaded authBase.authSessionSeq (Right manySummaries) (Right []) (Right [])]
+                sOffline
+            sManyFinal <- foldM (\ acc d -> fst <$> runActionQueue envMany [RequestOpenDocument d.id] acc) sManyInit manyDocs
+            Map.size sManyFinal.cachedDocSummaries `shouldBe` 10
+            Map.size sManyFinal.cachedDocuments `shouldSatisfy` (<= 8)
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

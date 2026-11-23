@@ -41,7 +41,7 @@
 
 ### M14: クライアント大規模文書性能・32-bit Wasm メモリ最適化・PWA 安定化
 - [x] Phase 1: 打鍵時の JS↔Wasm 全文往復デバウンス・ダーティ状態増分管理・分割プレビューデバウンス化
-- [ ] Phase 2: `cached_docs` オンデマンド読込＋LRU 制限・`jsFetchRaw` 二重 JSON 解消・`fetchRaw` タイムアウト導入
+- [x] Phase 2: `cached_docs` オンデマンド読込＋LRU 制限・`jsFetchRaw` 二重 JSON 解消・`fetchRaw` タイムアウト導入
 - [ ] Phase 3: Service Worker 更新バナー DOM 競合解消・Navigation キャッシュ整合化・Wasm 二重取得軽減・手動検証更新
 
 ---

@@ -11,6 +11,39 @@ const AUTH_PROFILE_STORE = "auth_profile";
 const AUTH_PROFILE_KEY = "current";
 const USER_EXT_PREFS_STORE = "user_ext_prefs";
 const DISPLAY_SETTINGS_STORAGE_KEY = "tamatsuzura_display_settings";
+const MAX_CACHED_DOCS_COUNT = 200;
+const MAX_CACHED_DOCS_BYTES = 24 * 1024 * 1024;
+
+function estimateCachedDocBytes(rec) {
+  const body = rec && rec.document && typeof rec.document.body === "string" ? rec.document.body : "";
+  // UTF-16 string length * 2 approximates IndexedDB/JS heap footprint; add metadata overhead.
+  return body.length * 2 + 512;
+}
+
+function toCachedDocSummary(rec) {
+  if (!rec || !rec.document || typeof rec.ownerId !== "string" || typeof rec.cachedAt !== "string") {
+    return null;
+  }
+  const d = rec.document;
+  if (typeof d.id !== "string" || typeof d.title !== "string" || typeof d.format !== "string") {
+    return null;
+  }
+  return {
+    ownerId: rec.ownerId,
+    cachedAt: rec.cachedAt,
+    summary: {
+      id: d.id,
+      title: d.title,
+      format: d.format,
+      folder: d.folder === undefined ? null : d.folder,
+      tags: Array.isArray(d.tags) ? d.tags : [],
+      revision: d.revision,
+      created_at: d.created_at,
+      updated_at: d.updated_at,
+      deleted_at: d.deleted_at === undefined ? null : d.deleted_at,
+    },
+  };
+}
 
 function applyDisplaySettingsToDom(settings) {
   if (typeof document === "undefined" || !document.documentElement) {
@@ -709,8 +742,76 @@ class TamaTsuzuraOfflineStoreBridge {
     }
   }
 
-  putCachedDocument(jsonStr) {
-    return this.putStoreRecord(CACHED_DOCS_STORE, jsonStr);
+  async putCachedDocument(jsonStr) {
+    let record;
+    try {
+      record = JSON.parse(jsonStr);
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error("[tamatsuzura] Invalid JSON for cached_docs:", err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+    if (!record || typeof record.docId !== "string" || record.docId.length === 0) {
+      return JSON.stringify({ ok: false, error: "Missing docId for cached_docs" });
+    }
+    const stored = { ...record, lastAccessedAt: new Date().toISOString() };
+    try {
+      const db = await openTamatsuzuraDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction([CACHED_DOCS_STORE, PENDING_SAVES_STORE], "readwrite");
+        const cacheStore = tx.objectStore(CACHED_DOCS_STORE);
+        const pendingStore = tx.objectStore(PENDING_SAVES_STORE);
+        cacheStore.put(stored);
+
+        const pendingKeysReq = pendingStore.getAllKeys();
+        pendingKeysReq.onsuccess = () => {
+          const protectedIds = new Set(Array.isArray(pendingKeysReq.result) ? pendingKeysReq.result : []);
+          protectedIds.add(stored.docId);
+
+          let totalCount = 0;
+          let totalBytes = 0;
+          const evictable = [];
+          const cursorReq = cacheStore.openCursor();
+          cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (cursor) {
+              const item = cursor.value;
+              const sz = estimateCachedDocBytes(item);
+              totalCount += 1;
+              totalBytes += sz;
+              if (item && typeof item.docId === "string" && !protectedIds.has(item.docId)) {
+                const stamp = typeof item.lastAccessedAt === "string"
+                  ? item.lastAccessedAt
+                  : (typeof item.cachedAt === "string" ? item.cachedAt : "");
+                evictable.push({ docId: item.docId, bytes: sz, stamp });
+              }
+              cursor.continue();
+              return;
+            }
+            if (totalCount > MAX_CACHED_DOCS_COUNT || totalBytes > MAX_CACHED_DOCS_BYTES) {
+              evictable.sort((a, b) => (a.stamp < b.stamp ? -1 : a.stamp > b.stamp ? 1 : 0));
+              for (const victim of evictable) {
+                if (totalCount <= MAX_CACHED_DOCS_COUNT && totalBytes <= MAX_CACHED_DOCS_BYTES) {
+                  break;
+                }
+                cacheStore.delete(victim.docId);
+                totalCount -= 1;
+                totalBytes -= victim.bytes;
+              }
+            }
+          };
+        };
+
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error("IndexedDB write failed (cached_docs)"));
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB write aborted (cached_docs)"));
+      });
+      return JSON.stringify({ ok: true });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error("[tamatsuzura] Failed to persist cached_docs:", err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
   }
 
   deleteCachedDocument(docId) {
@@ -719,6 +820,76 @@ class TamaTsuzuraOfflineStoreBridge {
 
   listCachedDocuments() {
     return this.listStoreRecords(CACHED_DOCS_STORE);
+  }
+
+  async listCachedDocumentSummaries() {
+    try {
+      const db = await openTamatsuzuraDb();
+      const items = await new Promise((resolve, reject) => {
+        const tx = db.transaction(CACHED_DOCS_STORE, "readonly");
+        const store = tx.objectStore(CACHED_DOCS_STORE);
+        const summaries = [];
+        const req = store.openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) {
+            resolve(summaries);
+            return;
+          }
+          const summary = toCachedDocSummary(cursor.value);
+          if (summary) {
+            summaries.push(summary);
+          }
+          cursor.continue();
+        };
+        req.onerror = () => reject(req.error || new Error("IndexedDB cursor failed (cached_docs)"));
+        tx.onerror = () => reject(tx.error || new Error("IndexedDB read failed (cached_docs)"));
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB read aborted (cached_docs)"));
+      });
+      return JSON.stringify({ ok: true, items });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
+  async getCachedDocument(docId) {
+    if (typeof docId !== "string" || docId.length === 0) {
+      return JSON.stringify({ ok: true, item: null });
+    }
+    try {
+      const db = await openTamatsuzuraDb();
+      const item = await new Promise((resolve, reject) => {
+        const tx = db.transaction(CACHED_DOCS_STORE, "readwrite");
+        const store = tx.objectStore(CACHED_DOCS_STORE);
+        const req = store.get(docId);
+        let found = null;
+        req.onsuccess = () => {
+          found = req.result || null;
+          if (found) {
+            try {
+              const touchReq = store.put({ ...found, lastAccessedAt: new Date().toISOString() });
+              // Touch failure (e.g. QuotaExceededError) must not abort reading the existing cached document.
+              touchReq.onerror = (ev) => {
+                if (ev && typeof ev.preventDefault === "function") {
+                  ev.preventDefault();
+                }
+              };
+            } catch (_touchErr) {
+              // Ignore non-fatal LRU touch error
+            }
+          }
+        };
+        req.onerror = () => reject(req.error || new Error("IndexedDB read failed (cached_docs)"));
+        tx.oncomplete = () => resolve(found);
+        tx.onerror = () => reject(tx.error || new Error("IndexedDB read failed (cached_docs)"));
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB read aborted (cached_docs)"));
+      });
+      return JSON.stringify({ ok: true, item });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
   }
 
   putPendingSave(jsonStr) {

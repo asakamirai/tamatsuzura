@@ -7,8 +7,11 @@
 module TamaTsuzura.Client.Ffi
     ( -- * Fetch JSFFI 型・純粋エンコード/デコード
       RawFetchResult(..)
+    , defaultFetchTimeoutMs
     , encodeFetchOptionsJson
+    , encodeFetchMetaJson
     , decodeFetchResultJson
+    , decodeFetchEnvelope
       -- * ブラウザ JSFFI エンドポイント
     , fetchRaw
     , readConfiguredApiBaseUrl
@@ -25,6 +28,7 @@ import           Data.Maybe            (fromMaybe)
 import           Data.Text             (Text)
 import qualified Data.Text             as Txt
 import qualified Data.Text.Encoding    as TxtEnc
+import           Text.Read             (readMaybe)
 #ifdef WASM
 import           GHC.Wasm.Prim         (JSVal)
 import           Miso.DSL              (fromJSVal, toJSVal)
@@ -109,10 +113,60 @@ decodeFetchResultJson rawJson =
     ePayload :: Either String FetchJsPayload
     ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
 
+-- | ブラウザ Fetch リクエストの既定タイムアウト時間 (ミリ秒)。
+-- Lie-Fi 環境での起動・保存・同期の永久ハングを防止しつつ、数 MB 文書の送受信に十分な猶予を確保する。
+defaultFetchTimeoutMs :: Int
+defaultFetchTimeoutMs = 30000
+
+-- | ボディを含まない軽量 Fetch メタデータ (二重 JSON エンコード回避用)。
+data FetchJsMeta = FetchJsMeta
+    { method    :: !Text
+    , headers   :: ![(Text, Text)]
+    , timeoutMs :: !Int
+    } deriving (Eq, Show)
+
+instance ToJSON FetchJsMeta where
+    toJSON meta = Aeson.object
+        [ "method"    Aeson..= meta.method
+        , "headers"   Aeson..= Aeson.object
+            [ AesonKey.fromText k Aeson..= v
+            | (k, v) <- meta.headers
+            ]
+        , "timeoutMs" Aeson..= meta.timeoutMs
+        ]
+
+-- | リクエストボディを除いた HTTP メソッド・ヘッダ・タイムアウト設定のみを軽量 JSON へエンコードする。
+-- 数 MB のリクエストボディを JSON 文字列として二重エスケープ・再パースするメモリ負荷を避けるため、
+-- ボディ本体は別引数で直接 JS へ渡す。
+encodeFetchMetaJson :: Text -> [(Text, Text)] -> Int -> Text
+encodeFetchMetaJson methodName reqHeaders timeoutMsVal =
+    TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode FetchJsMeta
+        { method    = methodName
+        , headers   = reqHeaders
+        , timeoutMs = timeoutMsVal
+        }
+
+-- | JSFFI から返却される軽量テキストエンベロープ (@OK\\n<status>\\n<body>@ / @ERR\\n<message>@) を
+-- 'RawFetchResult' へ純粋にデコードする。
+-- レスポンス本文全体を @JSON.stringify@ で二重エスケープせずに受け渡すことで、32-bit Wasm のピークメモリを削減する。
+decodeFetchEnvelope :: Text -> RawFetchResult
+decodeFetchEnvelope rawText
+    | Just rest <- Txt.stripPrefix "OK\n" rawText =
+        let (statusLine, afterStatus) = Txt.breakOn "\n" rest
+        in  case (readMaybe (Txt.unpack statusLine), Txt.stripPrefix "\n" afterStatus) of
+                (Just sc, Just bodyText) ->
+                    RawFetchOk sc (TxtEnc.encodeUtf8 bodyText)
+                _ ->
+                    RawFetchFailed "Malformed JSFFI fetch status envelope"
+    | Just errText <- Txt.stripPrefix "ERR\n" rawText =
+        RawFetchFailed (if Txt.null errText then "Network request failed" else errText)
+    | otherwise =
+        RawFetchFailed "Malformed JSFFI fetch envelope"
+
 #ifdef WASM
 foreign import javascript safe
-    "try { const parsed = JSON.parse($2); const init = { method: parsed.method, headers: parsed.headers, credentials: 'same-origin' }; if (parsed.body !== null && parsed.body !== undefined) { init.body = parsed.body; } const res = await fetch($1, init); const bodyText = await res.text(); return JSON.stringify({ ok: true, status: res.status, body: bodyText }); } catch (err) { const msg = (err && err.message) ? String(err.message) : String(err); return JSON.stringify({ ok: false, error: msg }); }"
-    jsFetchRaw :: JSVal -> JSVal -> IO JSVal
+    "(async () => { const meta = JSON.parse($2); const controller = typeof AbortController !== 'undefined' ? new AbortController() : null; const timeoutMs = typeof meta.timeoutMs === 'number' && meta.timeoutMs > 0 ? meta.timeoutMs : 30000; const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null; try { const init = { method: meta.method, headers: meta.headers, credentials: 'same-origin' }; if (controller) { init.signal = controller.signal; } if ($3) { init.body = $4; } const res = await fetch($1, init); const bodyText = await res.text(); return 'OK\\n' + res.status + '\\n' + bodyText; } catch (err) { const isTimeout = Boolean(err && (err.name === 'AbortError' || err.name === 'TimeoutError')); const msg = isTimeout ? ('Request timed out after ' + timeoutMs + 'ms') : ((err && err.message) ? String(err.message) : String(err)); return 'ERR\\n' + msg; } finally { if (timer !== null) { clearTimeout(timer); } } })()"
+    jsFetchRaw :: JSVal -> JSVal -> Bool -> JSVal -> IO JSVal
 
 foreign import javascript unsafe
     "(() => { if (typeof globalThis.__TAMATSUZURA_API_BASE__ === 'string') { return globalThis.__TAMATSUZURA_API_BASE__; } if (typeof document !== 'undefined' && document.querySelector) { const meta = document.querySelector('meta[name=\"tamatsuzura-api-base\"]'); if (meta && typeof meta.content === 'string') { return meta.content; } } return ''; })()"
@@ -133,15 +187,24 @@ foreign import javascript safe
 fetchRaw :: Text -> Text -> [(Text, Text)] -> Maybe ByteString -> IO RawFetchResult
 #ifdef WASM
 fetchRaw url methodName reqHeaders mBodyBytes = do
-    let optsJson :: Text
-        optsJson = encodeFetchOptionsJson methodName reqHeaders mBodyBytes
+    let metaJson :: Text
+        metaJson = encodeFetchMetaJson methodName reqHeaders defaultFetchTimeoutMs
+
+        hasBody :: Bool
+        hasBody = case mBodyBytes of
+            Nothing -> False
+            Just _  -> True
+
+        bodyText :: Text
+        bodyText = maybe "" TxtEnc.decodeUtf8Lenient mBodyBytes
     urlVal  <- toJSVal url
-    optsVal <- toJSVal optsJson
-    rawVal  <- jsFetchRaw urlVal optsVal
+    metaVal <- toJSVal metaJson
+    bodyVal <- toJSVal bodyText
+    rawVal  <- jsFetchRaw urlVal metaVal hasBody bodyVal
     mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
     pure $ case mRawTxt of
         Nothing     -> RawFetchFailed "JSFFI fetch returned a non-string value"
-        Just rawTxt -> decodeFetchResultJson rawTxt
+        Just rawTxt -> decodeFetchEnvelope rawTxt
 #else
 fetchRaw _url _methodName _reqHeaders _mBodyBytes =
     pure (RawFetchFailed "Browser Fetch API is only available in the WebAssembly runtime")
