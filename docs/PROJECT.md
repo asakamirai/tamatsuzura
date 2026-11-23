@@ -10,7 +10,7 @@
 
 ## 現在地
 
-M0〜M19 完了済み。現在は **M20: セルフホスト本番運用・管理 CLI・サーバ堅牢性の仕上げ** に着手。
+計画済みマイルストーン **M0〜M20 すべて完了済み**。
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
 | --- | --- | --- | --- |
@@ -34,7 +34,7 @@ M0〜M19 完了済み。現在は **M20: セルフホスト本番運用・管理
 | M17 | セルフホスト本番デプロイ・管理 CLI・セキュリティ仕上げ | **完了** | [M17.md](./project/history/M17.md) |
 | M18 | データ保護・オフライン同期・3-way マージの最終堅牢化 | **完了** | [M18.md](./project/history/M18.md) |
 | M19 | モバイル執筆 UX・大容量文書性能・Markdown/拡張・I18n の仕上げ | **完了** | [M19.md](./project/history/M19.md) |
-| M20 | セルフホスト本番運用・管理 CLI・サーバ堅牢性の仕上げ | **進行中** | - |
+| M20 | セルフホスト本番運用・管理 CLI・サーバ堅牢性の仕上げ | **完了** | [M20.md](./project/history/M20.md) |
 
 ※ 各マイルストーンの詳細な目的・完了条件は [project/milestones.md](./project/milestones.md) を参照してください。
 
@@ -42,11 +42,8 @@ M0〜M19 完了済み。現在は **M20: セルフホスト本番運用・管理
 
 ## 次のタスク
 
-**M20: セルフホスト本番運用・管理 CLI・サーバ堅牢性の仕上げ**
-
-- [x] Phase 1: デプロイ・管理 CLI 運用安全性（`GET /api/health` SQLite 疎通/スキーマ検証・`tamatsuzura-admin` ラッパ生成・`PERMISSION_PRESET="other"` 見直し・Warp 既定バインドホスト・`.htaccess` スキーム配慮）
-- [x] Phase 2: サーバ楽観ロック・認証レート制限・運用 CLI 拡充（`updateDocumentAt` 再検査修正・ログインレート制限 Argon2id 前チェック＋ダミーハッシュ正格評価・`unlock-ip` 追加と `--password-stdin` 改善）
-- [ ] Phase 3: プロキシヘッダ・セッション・OpenAPI 整合（`X-Forwarded-*` 優先側整合・極短 TTL スライディング延長閾値修正・`docs/api/openapi.yaml` 差分同期）
+現在、計画済みの残マイルストーンはありません。
+今後の機能追加や改善を行う場合は、[project/backlog.md](./project/backlog.md) を参照のうえスキル `add-milestone` で新しいマイルストーンを計画してください。
 
 ---
 

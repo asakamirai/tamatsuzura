@@ -41,6 +41,7 @@ import           TamaTsuzura.Common.Auth
     , RevokeSessionsResponse(..)
     , UserProfile(..)
     , mkCsrfToken
+    , mkUserId
     )
 import           TamaTsuzura.Common.Document       (Document(..), DocumentSummary(..))
 import           TamaTsuzura.Common.Text           (ToText(..))
@@ -74,6 +75,7 @@ import           TamaTsuzura.Server.Auth.Crypto
 import           TamaTsuzura.Server.Auth.Middleware
     ( csrfHeaderName
     , isRequestHttps
+    , shouldExtendSession
     , slidingExtensionThreshold
     , validateRequestOrigin
     )
@@ -86,7 +88,8 @@ import           TamaTsuzura.Server.Storage
     , withStorage
     )
 import           TamaTsuzura.Server.Storage.Auth
-    ( createSessionWith
+    ( StoredSession(..)
+    , createSessionWith
     , defaultSessionTtlSeconds
     , mkSessionTtlSeconds
     )
@@ -256,8 +259,16 @@ originValidationSpec = describe "Origin / Referer / Sec-Fetch-Site / Proxy HTTPS
         validateRequestOrigin True (mkPost True [(Http.hHost, "example.com:443"), ("Origin", "https://example.com")]) `shouldBe` Right ()
         validateRequestOrigin False (mkPost False [(Http.hHost, "[::1]:8080"), ("Origin", "http://[::1]:8080")]) `shouldBe` Right ()
         validateRequestOrigin False (mkPost False [(Http.hHost, "example.com"), (Http.hReferer, "http://example.com/editor?doc=1")]) `shouldBe` Right ()
-        validateRequestOrigin True (mkPost False [(Http.hHost, "internal:8080"), ("X-Forwarded-Proto", "https, http"), ("X-Forwarded-Host", "notes.example.com"), ("Origin", "https://notes.example.com")]) `shouldBe` Right ()
+        -- リバースプロキシは実接続値を末尾へ追記するため、X-Forwarded-Proto/Host/Port は X-Forwarded-For と同様に最右値を優先する
+        validateRequestOrigin True (mkPost False [(Http.hHost, "internal:8080"), ("X-Forwarded-Proto", "http, https"), ("X-Forwarded-Host", "spoof.example, notes.example.com"), ("Origin", "https://notes.example.com")]) `shouldBe` Right ()
+        validateRequestOrigin True (mkPost False [(Http.hHost, "internal:8080"), ("X-Forwarded-Proto", "https, http"), ("X-Forwarded-Host", "notes.example.com"), ("Origin", "https://notes.example.com")]) `shouldSatisfy` isForbidden
+        validateRequestOrigin True (mkPost False [(Http.hHost, "internal:8080"), ("X-Forwarded-Proto", "https"), ("X-Forwarded-Host", "evil.example, notes.example.com"), ("Origin", "https://evil.example")]) `shouldSatisfy` isForbidden
+        validateRequestOrigin True (mkPost False [(Http.hHost, "internal:8080"), ("X-Forwarded-Proto", "https"), ("X-Forwarded-Host", "notes.example.com"), ("X-Forwarded-Port", "9999, 8443"), ("Origin", "https://notes.example.com:8443")]) `shouldBe` Right ()
+        validateRequestOrigin True (mkPost False [(Http.hHost, "internal:8080"), ("X-Forwarded-Proto", "https"), ("X-Forwarded-Host", "notes.example.com"), ("X-Forwarded-Port", "9999, 8443"), ("Origin", "https://notes.example.com:9999")]) `shouldSatisfy` isForbidden
         isRequestHttps True (mkPost False [("X-Forwarded-Proto", "https")]) `shouldBe` True
+        isRequestHttps True (mkPost False [("X-Forwarded-Proto", "http, https")]) `shouldBe` True
+        isRequestHttps True (mkPost False [("X-Forwarded-Proto", "https, http")]) `shouldBe` False
+        isRequestHttps True (mkPost False [("X-Forwarded-Proto", "https"), ("X-Forwarded-Proto", "http")]) `shouldBe` False
         isRequestHttps False (mkPost False [("X-Forwarded-Proto", "https")]) `shouldBe` False
 
     it "rejects mismatched Origin, opaque null Origin, mismatched Referer, cross-site Sec-Fetch-Site, and untrusted proxy headers" $ do
@@ -557,8 +568,29 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
                 (Just "{\"username\":\"acct_user\",\"password\":\"initial-pass-123\"}")
             assertStatusCode 401 resOldPwLogin
 
-            -- 3. Sliding session extension triggers when last_accessed_at is older than threshold
+            -- 3. Sliding session extension triggers when last_accessed_at is older than threshold (including very short TTLs 60..240s)
             slidingExtensionThreshold defaultSessionTtlSeconds `shouldBe` (7 * 24 * 60 * 60 / 4)
+            ttl60 <- mustRight (mkSessionTtlSeconds 60)
+            ttl120 <- mustRight (mkSessionTtlSeconds 120)
+            ttl240 <- mustRight (mkSessionTtlSeconds 240)
+            slidingExtensionThreshold ttl60 `shouldBe` 15
+            slidingExtensionThreshold ttl120 `shouldBe` 30
+            slidingExtensionThreshold ttl240 `shouldBe` 60
+            baseTime <- getCurrentTime
+            dummyUid <- mustRight (mkUserId "short-ttl-user")
+            dummyTok <- mustRight (mkSessionToken (Txt.replicate 43 "s"))
+            dummyCsrf <- mustRight (mkCsrfToken (Txt.replicate 43 "c"))
+            let shortSession :: StoredSession
+                shortSession = StoredSession
+                    { tokenHash      = hashSessionToken dummyTok
+                    , userId         = dummyUid
+                    , csrfToken      = dummyCsrf
+                    , createdAt      = baseTime
+                    , expiresAt      = addUTCTime 60 baseTime
+                    , lastAccessedAt = baseTime
+                    }
+            shouldExtendSession ttl60 (addUTCTime 14 baseTime) shortSession `shouldBe` False
+            shouldExtendSession ttl60 (addUTCTime 15 baseTime) shortSession `shouldBe` True
             dbStr <- OS.decodeFS dbPath
             SQLite.withConnection dbStr $ \ conn ->
                 SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = '2020-01-01T00:00:00.000000Z'"

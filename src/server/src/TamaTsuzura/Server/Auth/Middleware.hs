@@ -102,7 +102,7 @@ clientIpInternalHeaderName :: Http.HeaderName
 clientIpInternalHeaderName = "X-TamaTsuzura-Client-IP"
 
 -- | リクエストの送信元 IP アドレスを解決する。
--- @trustProxyHeaders@ が 'True' の場合は、最後の @X-Forwarded-For@ ヘッダの**最右**エントリ
+-- @trustProxyHeaders@ が 'True' の場合は、@X-Forwarded-For@ ヘッダ列の**最右**エントリ
 -- （Nginx / Apache / ALB 等のリバースプロキシが実接続元を末尾へ追記するため、クライアント偽装値より安全）を優先し、
 -- それ以外は 'Wai.remoteHost' のホスト部 (ポート番号除去済み) を返す。
 resolveClientIp :: Bool -> Wai.Request -> Text
@@ -119,17 +119,6 @@ resolveClientIp trustProxyHeaders req =
         remoteText = stripSockAddrPort (Txt.pack (show (Wai.remoteHost req)))
     in  fromMaybe "unknown" (mForwarded <|> parseValidatedIp remoteText)
   where
-    lastForwardedValue :: Http.HeaderName -> Http.RequestHeaders -> Maybe ByteString
-    lastForwardedValue hdrName hdrs =
-        case reverse (lookupAll hdrName hdrs) of
-            []        -> Nothing
-            (lastVal : _) ->
-                let parts :: [ByteString]
-                    parts = filter (not . BS.null) (map trimAsciiBS (BS8.split ',' lastVal))
-                in  case reverse parts of
-                        (p : _) -> Just p
-                        []      -> Nothing
-
     stripSockAddrPort :: Text -> Text
     stripSockAddrPort raw
         | Txt.isPrefixOf "[" raw =
@@ -173,12 +162,13 @@ resolveClientIp trustProxyHeaders req =
             && Txt.all (\ c -> Char.isHexDigit c || c == ':' || c == '.') txt
 
 -- | リクエストが HTTPS 経由であるかを判定する。
--- @trustProxyHeaders@ が 'True' の場合に限り @X-Forwarded-Proto@ の先頭要素も参照する。
+-- @trustProxyHeaders@ が 'True' の場合に限り、@X-Forwarded-Proto@ の**最右**エントリ
+-- （リバースプロキシが末尾へ追記する実接続スキーム。'resolveClientIp' と同一優先規則）も参照する。
 isRequestHttps :: Bool -> Wai.Request -> Bool
 isRequestHttps trustProxyHeaders req
     | Wai.isSecure req  = True
     | trustProxyHeaders =
-        case firstForwardedValue "X-Forwarded-Proto" (Wai.requestHeaders req) of
+        case lastForwardedValue "X-Forwarded-Proto" (Wai.requestHeaders req) of
             Just proto -> asciiLowerBS proto == "https"
             Nothing    -> False
     | otherwise         = False
@@ -328,10 +318,11 @@ originCheckMiddleware trustProxyHeaders app req respond =
                     [(Http.hContentType, jsonContentType)]
                     (Aeson.encode apiErr)
 
--- | スライディングセッション延長を発動させる最小経過時間 (TTL の 1/4 または 60 秒の大きい方)。
--- 認証済み GET リクエストのたびに書き込みロックを取得しないようスロットリングする。
+-- | スライディングセッション延長を発動させる最小経過時間 (TTL の 1/4。最小 TTL 60 秒時は 15 秒)。
+-- 認証済み GET リクエストのたびに書き込みロックを取得しないようスロットリングしつつ、
+-- 極短 TTL (60〜240 秒) でも失効前に確実に延長が発動するようにする。
 slidingExtensionThreshold :: SessionTtlSeconds -> NominalDiffTime
-slidingExtensionThreshold ttl = max 60 (sessionTtlDiffTime ttl / 4)
+slidingExtensionThreshold ttl = sessionTtlDiffTime ttl / 4
 
 -- | 最終アクセス時刻からの経過時間が閾値以上に達しているか判定する純粋関数。
 shouldExtendSession :: SessionTtlSeconds -> UTCTime -> StoredSession -> Bool
@@ -536,7 +527,7 @@ resolveTargetOrigin trustProxyHeaders req = do
         mHostRaw :: Maybe ByteString
         mHostRaw =
             if trustProxyHeaders
-                then firstForwardedValue "X-Forwarded-Host" (Wai.requestHeaders req) <|> mDirectHost
+                then lastForwardedValue "X-Forwarded-Host" (Wai.requestHeaders req) <|> mDirectHost
                 else mDirectHost
     case mHostRaw of
         Nothing      -> Left (forbiddenError "Missing Host header for origin verification")
@@ -545,7 +536,7 @@ resolveTargetOrigin trustProxyHeaders req = do
                 trimmedHost = trimAsciiBS hostRaw
             origin <- parseAuthorityOrigin schemeVal trimmedHost
             if trustProxyHeaders && not (authorityHasExplicitPort trimmedHost)
-                then case firstForwardedValue "X-Forwarded-Port" (Wai.requestHeaders req) of
+                then case lastForwardedValue "X-Forwarded-Port" (Wai.requestHeaders req) of
                     Nothing -> Right origin
                     Just rawPort -> case parseForwardedPort rawPort of
                         Nothing   -> Left (forbiddenError "Malformed X-Forwarded-Port header")
@@ -688,16 +679,18 @@ isSafeHttpMethod method =
         || method == Http.methodOptions
         || method == Http.methodTrace
 
-firstForwardedValue :: Http.HeaderName -> Http.RequestHeaders -> Maybe ByteString
-firstForwardedValue hdrName headers =
-    case lookup hdrName headers of
-        Nothing -> Nothing
-        Just rawVal ->
-            let firstEntry :: ByteString
-                firstEntry = trimAsciiBS (BS8.takeWhile (/= ',') rawVal)
-            in  if BS.null firstEntry
-                    then Nothing
-                    else Just firstEntry
+-- | リバースプロキシが末尾へ追記する @X-Forwarded-*@ ヘッダ列から最右の非空エントリを抽出する。
+-- クライアントが左端へ偽装値を挿入していても、直近プロキシが付与した右端の値を優先する。
+lastForwardedValue :: Http.HeaderName -> Http.RequestHeaders -> Maybe ByteString
+lastForwardedValue hdrName hdrs =
+    let allParts :: [ByteString]
+        allParts =
+            concatMap
+                (filter (not . BS.null) . map trimAsciiBS . BS8.split ',')
+                (lookupAll hdrName hdrs)
+    in  case reverse allParts of
+            (p : _) -> Just p
+            []      -> Nothing
 
 lookupAll :: forall k v. Eq k => k -> [(k, v)] -> [v]
 lookupAll key = foldr collect []

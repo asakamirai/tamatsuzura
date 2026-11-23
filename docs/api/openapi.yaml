@@ -4,7 +4,7 @@ info:
   description: |
     TamaTsuzura Web API specification (Document CRUD, CGI-Compatible SQLite Cookie Authentication & Account Management, Revision History & Comparison).
     Designed to run identically on both shared-hosting CGI (wai-extra) and standalone Warp servers.
-  version: 0.6.0
+  version: 0.7.0
 tags:
   - name: health
     description: Server health check
@@ -23,14 +23,19 @@ paths:
       tags:
         - health
       summary: Health check endpoint
+      description: |
+        Performs a lightweight read-only SQLite connectivity and schema compatibility (`PRAGMA user_version`) check
+        and returns the server health status alongside whether user registration is enabled.
       operationId: getHealth
       responses:
         '200':
-          description: Server is healthy
+          description: Server and SQLite storage are healthy
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/HealthStatus'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/auth/register:
     post:
@@ -140,8 +145,8 @@ paths:
         - auth
       summary: Get the currently authenticated user profile and CSRF token
       description: |
-        Inspects the `tamatsuzura_session` cookie against SQLite without acquiring a write lock during normal reads.
-        When the session's `last_accessed_at` exceeds the sliding extension threshold (the greater of 25% of session TTL or 60s),
+        Inspects the session cookie against SQLite without acquiring a write lock during normal reads.
+        When the session's `last_accessed_at` exceeds the sliding extension threshold (25% of session TTL),
         extends `expires_at` in SQLite and emits a refreshed `Set-Cookie` header.
       operationId: getCurrentUser
       security:
@@ -428,8 +433,10 @@ paths:
         Replaces title, body, format, folder, and tags of an active document owned by the authenticated user.
         Appends a new revision only when revision-tracked content (`title`, `format`, or `body`) has changed;
         changes limited to organization metadata (`folder` or `tags`) are persisted without creating a duplicate revision.
-        When `base_revision` is provided, it must match the document's current `revision` or `409 Conflict` is returned.
-        When `base_updated_at` is provided, it must match the document's current `updated_at` or `409 Conflict` is returned (protecting metadata-only `folder`/`tags` updates that do not increment `revision`).
+        When `base_revision` is provided, it must match the document's current `revision` or `409 Conflict` (`field: "base_revision"`) is returned
+        (if `base_updated_at` is omitted, concurrent metadata-only `updated_at` changes do not trigger a false conflict).
+        When `base_updated_at` is provided, it must match the document's current `updated_at` or `409 Conflict` (`field: "base_updated_at"`) is returned
+        (protecting metadata-only `folder`/`tags` updates that do not increment `revision`).
         Returns `409 Conflict` (with `field: "deleted_at"`) if the document is currently in the trash (restore it before editing).
       operationId: updateDocument
       security:
@@ -763,7 +770,7 @@ components:
         The server persists only the SHA-256 hash of the token in SQLite for full CGI stateless compatibility.
         On authenticated API requests (excluding session revocation/rotation endpoints such as `/api/auth/logout`,
         `/api/auth/password`, and `/api/auth/sessions/revoke-all`), when `last_accessed_at` exceeds the sliding
-        extension threshold (`max(60s, TTL / 4)`), the server extends the session TTL on a best-effort basis and
+        extension threshold (`TTL / 4`), the server extends the session TTL on a best-effort basis and
         returns a refreshed `Set-Cookie` header.
     CsrfHeader:
       type: apiKey
@@ -813,7 +820,13 @@ components:
           schema:
             $ref: '#/components/schemas/ApiError'
     Conflict:
-      description: Resource state conflict (e.g. duplicate username, base_revision mismatch, updating a trashed document, or permanently deleting an active document)
+      description: Resource state conflict (e.g. duplicate username, `base_revision` or `base_updated_at` mismatch, updating a trashed document, or permanently deleting an active document)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    InternalServerError:
+      description: Internal server error (e.g. SQLite connectivity or schema incompatibility)
       content:
         application/json:
           schema:
@@ -968,7 +981,7 @@ components:
           type: string
           format: password
           minLength: 1
-          description: Current account password for re-authentication
+          description: Current account password for re-authentication (non-empty, max 128 UTF-8 bytes, no NUL characters)
         new_password:
           type: string
           format: password
