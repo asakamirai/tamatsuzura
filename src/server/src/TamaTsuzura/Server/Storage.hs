@@ -10,6 +10,7 @@ module TamaTsuzura.Server.Storage
     , runStorageWith
     , withStorage
     , withRequestStorage
+    , checkStorageHealth
     , inspectStoragePragmas
     , backupDatabase
       -- * 文書 CRUD (所有者分離)
@@ -128,6 +129,7 @@ import           TamaTsuzura.Server.Storage.Schema
     , asciiToLower
     , backupDatabase
     , catchSqliteErrors
+    , checkStorageHealth
     , configureConnection
     , escapeLikePattern
     , formatSqliteUtcTime

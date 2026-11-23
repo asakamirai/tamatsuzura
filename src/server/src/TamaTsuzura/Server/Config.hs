@@ -130,9 +130,10 @@ envPort = "PORT"
 envBindHost :: String
 envBindHost = "TAMATSUZURA_BIND_HOST"
 
--- | Warp サーバの既定バインドホスト (@*@ = IPv4/IPv6 全インターフェース)。
+-- | Warp サーバの既定バインドホスト (@127.0.0.1@ = ループバック限定)。
+-- コンテナや外部公開が必要な場合は @--host 0.0.0.0@ または @TAMATSUZURA_BIND_HOST=0.0.0.0@ を明示指定する。
 defaultBindHost :: Text
-defaultBindHost = "*"
+defaultBindHost = "127.0.0.1"
 
 -- | CGI/1.1 のスクリプトマウントパスを示す標準環境変数名。
 envScriptName :: String

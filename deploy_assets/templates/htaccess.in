@@ -8,11 +8,11 @@
 RewriteEngine On
 
 # Ensure subdirectory requests without a trailing slash (e.g. /editor -> /editor/)
-# redirect with a trailing slash using mod_rewrite (AllowOverride FileInfo only)
-# so relative asset and API paths resolve under the configured subdirectory.
+# redirect with a trailing slash using the configured PUBLIC_ORIGIN scheme/host
+# so TLS-terminating reverse proxies never downgrade HTTPS redirects to HTTP.
 RewriteCond %{REQUEST_FILENAME} -d
 RewriteCond %{REQUEST_URI} !/$
-RewriteRule "^$" "@PUBLIC_URL_PATH@/" [R=301,L]
+RewriteRule "^$" "@PUBLIC_ORIGIN@@PUBLIC_URL_PATH@/" [R=301,L]
 
 # Defense in depth: deny direct HTTP access to database or backup leftovers (case-insensitive).
 RewriteRule "\.((sqlite|sqlite3|db)(-wal|-shm|-journal)?|bak|swp)$" - [F,NC]

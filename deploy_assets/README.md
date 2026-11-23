@@ -10,7 +10,8 @@ Web 公開ディレクトリ (`PUBLIC_DIR`) と Web ルート外の内部ディ�
 ```text
 <INTERNAL_DIR>/                    (Web ルート外)
 ├── bin/tamatsuzura-cgi            CGI 実行バイナリ
-├── bin/tamatsuzura-admin          管理 CLI バイナリ
+├── bin/tamatsuzura-admin          管理 CLI 環境変数ラッパ (DB パス・ジャーナルモード自動設定)
+├── bin/tamatsuzura-admin.bin      管理 CLI 実体バイナリ
 └── data/tamatsuzura.sqlite3       SQLite データベース (WAL ファイル含む)
 
 <PUBLIC_DIR>/                      (公開 URL: <PUBLIC_ORIGIN><PUBLIC_URL_PATH>/)
@@ -27,6 +28,7 @@ Web 公開ディレクトリ (`PUBLIC_DIR`) と Web ルート外の内部ディ�
 | `setup.sh` | デプロイ先ホスト上で実行するインストーラ (`--dry-run` 対応) |
 | `deploy.conf.example` | 環境固有設定のテンプレート (`deploy.conf` へコピーして使用。`deploy.conf` は `.gitignore` 済み) |
 | `templates/api.cgi.in` | 公開ディレクトリへ生成する `api.cgi` のテンプレート |
+| `templates/admin-wrapper.sh.in` | 内部ディレクトリへ生成する `tamatsuzura-admin` 環境変数ラッパのテンプレート |
 | `templates/htaccess.in` | 公開ディレクトリへ生成する `.htaccess` のテンプレート |
 
 ## デプロイ手順
@@ -96,36 +98,41 @@ curl -i https://example.com/editor/
 
 ## 管理 CLI (`tamatsuzura-admin`) の利用
 
-`<INTERNAL_DIR>/bin/tamatsuzura-admin` を用いてユーザー管理・ロック解除・ゴミ箱掃除・オンラインバックアップを実行できます。パスワード指定時はシェル履歴やプロセス一覧への露出を避けるため **`--password-stdin` の利用を強く推奨** します。
+`setup.sh` は `<INTERNAL_DIR>/bin/tamatsuzura-admin` として `TAMATSUZURA_DB_PATH`・`TAMATSUZURA_DB_BUSY_TIMEOUT_MS`・`TAMATSUZURA_SQLITE_JOURNAL_MODE` を自動適用するラッパを生成します（実体は `tamatsuzura-admin.bin`）。これにより `--db-path` や `TAMATSUZURA_SQLITE_JOURNAL_MODE=delete` の指定忘れによる別 DB 作成や WAL 汚染を防げます。パスワード指定時はシェル履歴やプロセス一覧への露出を避けるため **`--password-stdin` の利用を強く推奨** します。
 
 ```bash
-# ユーザー一覧
-<INTERNAL_DIR>/bin/tamatsuzura-admin --db-path <INTERNAL_DIR>/data/tamatsuzura.sqlite3 list-users
+# ユーザー一覧 (ラッパが DB パスとジャーナルモードを自動設定)
+<INTERNAL_DIR>/bin/tamatsuzura-admin list-users
 
 # 新規ユーザー作成 (--password-stdin 推奨)
-printf '%s\n' 'StrongPassword123!' | <INTERNAL_DIR>/bin/tamatsuzura-admin --db-path <INTERNAL_DIR>/data/tamatsuzura.sqlite3 create-user --username alice --display-name "Alice" --password-stdin
+printf '%s\n' 'StrongPassword123!' | <INTERNAL_DIR>/bin/tamatsuzura-admin create-user --username alice --display-name "Alice" --password-stdin
 
 # パスワード強制リセット (全セッション失効＋レート制限ロック自動解除)
-printf '%s\n' 'NewStrongPassword123!' | <INTERNAL_DIR>/bin/tamatsuzura-admin --db-path <INTERNAL_DIR>/data/tamatsuzura.sqlite3 reset-password --username alice --password-stdin
+printf '%s\n' 'NewStrongPassword123!' | <INTERNAL_DIR>/bin/tamatsuzura-admin reset-password --username alice --password-stdin
 
 # ロック解除 / 期限切れ掃除 / バックアップ (出力ファイルは自動で 0600 に保護)
-<INTERNAL_DIR>/bin/tamatsuzura-admin --db-path <INTERNAL_DIR>/data/tamatsuzura.sqlite3 unlock-user --username alice
-<INTERNAL_DIR>/bin/tamatsuzura-admin --db-path <INTERNAL_DIR>/data/tamatsuzura.sqlite3 purge-sessions
-<INTERNAL_DIR>/bin/tamatsuzura-admin --db-path <INTERNAL_DIR>/data/tamatsuzura.sqlite3 purge-rate-limits
-<INTERNAL_DIR>/bin/tamatsuzura-admin --db-path <INTERNAL_DIR>/data/tamatsuzura.sqlite3 purge-trash --older-than-days 30
-<INTERNAL_DIR>/bin/tamatsuzura-admin --db-path <INTERNAL_DIR>/data/tamatsuzura.sqlite3 backup --output ~/tamatsuzura-backup.sqlite3
+<INTERNAL_DIR>/bin/tamatsuzura-admin unlock-user --username alice
+<INTERNAL_DIR>/bin/tamatsuzura-admin purge-sessions
+<INTERNAL_DIR>/bin/tamatsuzura-admin purge-rate-limits
+<INTERNAL_DIR>/bin/tamatsuzura-admin purge-trash --older-than-days 30
+<INTERNAL_DIR>/bin/tamatsuzura-admin backup --output ~/tamatsuzura-backup.sqlite3
 ```
 
 ### `PERMISSION_PRESET="other"` 時の DB / WAL 権限運用ガイド
 
-Web サーバ（`www-data` 等）と SSH ユーザーが異なる共有環境で `PERMISSION_PRESET="other"` を使用する場合、SQLite の WAL モード（`-wal` / `-shm`）は最初に DB を開いたプロセスの umask でサイドカーファイルを作成するため、別ユーザーからの `tamatsuzura-admin` 実行時に `readonly database` や権限エラーになることがあります。
+`PERMISSION_PRESET="other"` は他ユーザーへ無制限に書き込みを許可する `777`/`666` を既定にせず、**グループ共有の最小権限**（`internal` `750`、`data/` `770`、DB ファイル `660`）を適用します。Web サーバ（`www-data` / `apache` 等）と SSH ユーザーが異なる環境では、以下のいずれかで権限を付与してください。
 
-- 可能な場合は `SQLITE_JOURNAL_MODE="delete"` を指定すると、`-wal` / `-shm` サイドカーが残留せず別ユーザー間でも安全に運用できます。
-- **重要**: `SQLITE_JOURNAL_MODE="delete"` で運用している環境では、`tamatsuzura-admin` 実行時にも必ず `TAMATSUZURA_SQLITE_JOURNAL_MODE=delete` を付与してください（未指定時は既定の WAL へ切り替わり、SSH ユーザー所有の `-wal` / `-shm` が生成されて Web サーバが権限エラーになる恐れがあります）。
+- **グループ共有（推奨）**: Web サーバ実行グループと SSH ユーザーが共有グループに属している場合、`chgrp -R <web-group> <INTERNAL_DIR> && chmod g+s <INTERNAL_DIR>/bin <INTERNAL_DIR>/data` を実行します（`bin/` にも `g+s` を付与することで、以後の `./setup.sh` 更新時に原子置換される `tamatsuzura-cgi` も共有グループを継承します）。
+- **POSIX ACL（共有グループ不可の場合）**: `setfacl` が使える環境では、Web サーバ実行ユーザー（例: `www-data`）へ限定して ACL を付与します（`./setup.sh` でバイナリを更新した際は `tamatsuzura-cgi` の ACL を再適用してください）。
   ```bash
-  TAMATSUZURA_SQLITE_JOURNAL_MODE=delete <INTERNAL_DIR>/bin/tamatsuzura-admin --db-path <INTERNAL_DIR>/data/tamatsuzura.sqlite3 list-users
+  setfacl -m u:www-data:rX <INTERNAL_DIR> <INTERNAL_DIR>/bin
+  setfacl -d -m u:www-data:rx <INTERNAL_DIR>/bin
+  setfacl -m u:www-data:rx <INTERNAL_DIR>/bin/tamatsuzura-cgi
+  setfacl -m u:www-data:rwX -d -m u:www-data:rwX -d -m u:<ssh-user>:rwX <INTERNAL_DIR>/data
+  setfacl -m u:www-data:rw <INTERNAL_DIR>/data/tamatsuzura.sqlite3
   ```
-- WAL モードを維持する場合は、Web サーバと SSH ユーザーが共有グループに属しているか確認し、`tamatsuzura-admin` を実行するユーザーに DB 本体・`-wal`・`-shm` および `data/` ディレクトリの読み書き権限があることを確認してください。
+- **WAL サイドカー対策**: 複数ユーザー間で SQLite の WAL モード（`-wal` / `-shm`）による権限エラーが起きる場合は `SQLITE_JOURNAL_MODE="delete"` を指定して `./setup.sh` を再実行してください（生成された `tamatsuzura-admin` ラッパにも自動的に反映されます）。
+- やむを得ず `777`/`666` 等が必要な特殊な共有ホスティングでのみ、`deploy.conf` の `DATA_DIR_MODE` / `DATA_FILE_MODE` を明示上書きしてください（セキュリティリスクを十分に確認すること）。
 
 ## トラブルシュート
 

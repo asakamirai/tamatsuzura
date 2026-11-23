@@ -73,6 +73,7 @@ import           TamaTsuzura.Server.Auth.Crypto
 import           TamaTsuzura.Server.Storage
     ( JournalMode(..)
     , SqlitePragmas(..)
+    , checkStorageHealth
     , StorageConfig(..)
     , StorageError(..)
     , StorageHandle
@@ -1212,6 +1213,20 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
 
             -- 3. DocumentInTrash maps to ApiError with field = Just "deleted_at"
             (storageErrorToApiError (DocumentInTrash doc0.id)).field `shouldBe` Just "deleted_at"
+
+    it "verifies SQLite health and rejects incompatible PRAGMA user_version via checkStorageHealth" $
+        withTempDbPath "health.sqlite3" $ \ dbPath -> do
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+            eOk <- withStorage cfg checkStorageHealth
+            eOk `shouldBe` Right ()
+
+            -- Simulate future/incompatible schema version on disk
+            dbPathStr <- OS.decodeFS dbPath
+            SQLite.withConnection dbPathStr $ \ conn ->
+                SQLite.execute_ conn "PRAGMA user_version = 99"
+            eMismatch <- withStorage cfg checkStorageHealth
+            eMismatch `shouldBe` Left (UnsupportedSchemaVersion 99 7)
 
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do

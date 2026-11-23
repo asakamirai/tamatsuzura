@@ -140,7 +140,12 @@ esac
 
 case "${PUBLIC_ORIGIN}" in
   */) die "PUBLIC_ORIGIN must not end with a slash: ${PUBLIC_ORIGIN}" ;;
-  http://* | https://*) ;;
+  http://* | https://*)
+    origin_re='^https?://(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(:[0-9]{1,5})?$'
+    if [[ ! "${PUBLIC_ORIGIN}" =~ ${origin_re} ]]; then
+      die "PUBLIC_ORIGIN must be a valid origin (scheme://host[:port]) without path, query, quotes, or whitespace: ${PUBLIC_ORIGIN}"
+    fi
+    ;;
   *) die "PUBLIC_ORIGIN must start with http:// or https://: ${PUBLIC_ORIGIN}" ;;
 esac
 
@@ -212,10 +217,12 @@ case "${PERMISSION_PRESET}" in
     preset_public_exec="755"
     ;;
   other)
-    preset_internal_dir="755"
-    preset_internal_exec="755"
-    preset_data_dir="777"
-    preset_data_file="666"
+    # Least-privilege group-shared defaults (never world-writable 777/666 by default).
+    # Assign the web server group (chgrp) or POSIX ACLs (setfacl) as documented in README.md.
+    preset_internal_dir="750"
+    preset_internal_exec="750"
+    preset_data_dir="770"
+    preset_data_file="660"
     preset_public_dir="755"
     preset_public_file="644"
     preset_public_exec="755"
@@ -245,13 +252,13 @@ for mode_var in \
   esac
 done
 
-if [ "${PERMISSION_PRESET}" != "own" ] \
-  || [[ "${DATA_DIR_MODE}" == *[2367] ]] \
-  || [[ "${DATA_FILE_MODE}" == *[2367] ]]; then
-  warn "Data directory mode is ${DATA_DIR_MODE} and DB file mode is ${DATA_FILE_MODE}; ensure shared-host risk is acceptable."
-  if [ "${PERMISSION_PRESET}" = "other" ]; then
-    warn "PERMISSION_PRESET=other: when SQLite creates -wal/-shm sidecars under the web server user, ensure the web server umask allows group/other read-write or switch to SQLITE_JOURNAL_MODE=delete if cross-user admin CLI access hits permission errors."
-  fi
+if [[ "${DATA_DIR_MODE}" == *[2367] ]] \
+  || [[ "${DATA_FILE_MODE}" == *[2367] ]] \
+  || [[ "${INTERNAL_DIR_MODE}" == *[2367] ]] \
+  || [[ "${INTERNAL_EXEC_MODE}" == *[2367] ]]; then
+  warn "World-writable permissions detected (INTERNAL=${INTERNAL_DIR_MODE}/${INTERNAL_EXEC_MODE}, DATA=${DATA_DIR_MODE}/${DATA_FILE_MODE}). Prefer group sharing (750/770/660) or POSIX ACLs (setfacl) whenever supported by your host."
+elif [ "${PERMISSION_PRESET}" = "other" ]; then
+  warn "PERMISSION_PRESET=other uses group-shared permissions (internal ${INTERNAL_DIR_MODE}/${INTERNAL_EXEC_MODE}, data ${DATA_DIR_MODE}/${DATA_FILE_MODE}). Ensure ${INTERNAL_DIR}, ${INTERNAL_DIR}/bin/tamatsuzura-cgi, and ${INTERNAL_DIR}/data share a group with the web server user (chgrp / chmod g+s) or configure POSIX ACLs (setfacl), and consider SQLITE_JOURNAL_MODE=delete to avoid cross-user -wal/-shm issues."
 fi
 
 internal_dir="$(resolve_abspath "${INTERNAL_DIR}")"
@@ -293,17 +300,20 @@ cgi_src="${bundle_dir}/dist/server/tamatsuzura-cgi"
 admin_src="${bundle_dir}/dist/server/tamatsuzura-admin"
 web_src="${bundle_dir}/dist/web"
 api_cgi_tpl="${bundle_dir}/templates/api.cgi.in"
+admin_wrapper_tpl="${bundle_dir}/templates/admin-wrapper.sh.in"
 htaccess_tpl="${bundle_dir}/templates/htaccess.in"
 
 [ -f "${cgi_src}" ] || die "Missing CGI binary in bundle: ${cgi_src}"
 [ -f "${admin_src}" ] || die "Missing admin CLI binary in bundle: ${admin_src}"
 [ -f "${web_src}/index.html" ] || die "Missing client assets in bundle: ${web_src}/index.html"
 [ -f "${api_cgi_tpl}" ] || die "Missing template: ${api_cgi_tpl}"
+[ -f "${admin_wrapper_tpl}" ] || die "Missing template: ${admin_wrapper_tpl}"
 [ -f "${htaccess_tpl}" ] || die "Missing template: ${htaccess_tpl}"
 
 bin_dir="${internal_dir}/bin"
 cgi_bin_path="${bin_dir}/tamatsuzura-cgi"
-admin_bin_path="${bin_dir}/tamatsuzura-admin"
+admin_bin_path="${bin_dir}/tamatsuzura-admin.bin"
+admin_wrapper_path="${bin_dir}/tamatsuzura-admin"
 data_dir="${internal_dir}/data"
 db_path="${data_dir}/tamatsuzura.sqlite3"
 
@@ -315,7 +325,7 @@ echo "    Registration:       ${ALLOW_REGISTRATION}"
 echo "    Cookie:             ${COOKIE_NAME} (Path=${COOKIE_PATH}, Secure=${cookie_secure}, TTL=${SESSION_TTL_SECONDS}s)"
 echo "    SQLite:             ${db_path} (journal_mode=${SQLITE_JOURNAL_MODE}, busy_timeout=${DB_BUSY_TIMEOUT_MS}ms)"
 echo "    Proxy headers:      TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS}, HSTS_INCLUDE_SUBDOMAINS=${HSTS_INCLUDE_SUBDOMAINS}"
-echo "    Admin CLI:          ${admin_bin_path}"
+echo "    Admin CLI wrapper:  ${admin_wrapper_path} -> ${admin_bin_path}"
 echo "    Permissions:        ${PERMISSION_PRESET} (internal ${INTERNAL_DIR_MODE}/${INTERNAL_EXEC_MODE}, data ${DATA_DIR_MODE}/${DATA_FILE_MODE}, public ${PUBLIC_DIR_MODE}/${PUBLIC_FILE_MODE}/${PUBLIC_EXEC_MODE})"
 
 replace_all_literal() {
@@ -434,7 +444,7 @@ else
   fi
 
   (cd "${web_src}" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) >"${manifest_file}.new"
-  chmod "${DATA_FILE_MODE}" "${manifest_file}.new"
+  chmod 600 "${manifest_file}.new"
   mv "${manifest_file}.new" "${manifest_file}"
   chmod "${PUBLIC_DIR_MODE}" "${public_dir}" || warn "Could not chmod directory: ${public_dir}"
 fi
@@ -449,7 +459,13 @@ else
   hsts_directive='# Strict-Transport-Security disabled (USE_HTTPS=false)'
 fi
 
-info "Generating api.cgi and .htaccess"
+info "Generating admin CLI wrapper, api.cgi, and .htaccess"
+render_template "${admin_wrapper_tpl}" "${admin_wrapper_path}" "${INTERNAL_EXEC_MODE}" \
+  '@DB_PATH@' "${db_path}" \
+  '@DB_BUSY_TIMEOUT_MS@' "${DB_BUSY_TIMEOUT_MS}" \
+  '@SQLITE_JOURNAL_MODE@' "${SQLITE_JOURNAL_MODE}" \
+  '@ADMIN_BIN_PATH@' "${admin_bin_path}"
+
 render_template "${api_cgi_tpl}" "${public_dir}/api.cgi" "${PUBLIC_EXEC_MODE}" \
   '@DB_PATH@' "${db_path}" \
   '@DB_BUSY_TIMEOUT_MS@' "${DB_BUSY_TIMEOUT_MS}" \
@@ -466,6 +482,7 @@ render_template "${api_cgi_tpl}" "${public_dir}/api.cgi" "${PUBLIC_EXEC_MODE}" \
 
 sw_allowed_scope="${PUBLIC_URL_PATH:-/}"
 render_template "${htaccess_tpl}" "${public_dir}/.htaccess" "${PUBLIC_FILE_MODE}" \
+  '@PUBLIC_ORIGIN@' "${PUBLIC_ORIGIN}" \
   '@PUBLIC_URL_PATH@' "${PUBLIC_URL_PATH}" \
   '@SW_ALLOWED_SCOPE@' "${sw_allowed_scope}" \
   '@HSTS_DIRECTIVE@' "${hsts_directive}"

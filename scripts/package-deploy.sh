@@ -35,6 +35,7 @@ for req in \
   "${ASSETS_DIR}/setup.sh" \
   "${ASSETS_DIR}/deploy.conf.example" \
   "${ASSETS_DIR}/templates/api.cgi.in" \
+  "${ASSETS_DIR}/templates/admin-wrapper.sh.in" \
   "${ASSETS_DIR}/templates/htaccess.in"; do
   if [ ! -f "${req}" ]; then
     echo "Error: Required deploy asset missing: ${req}" >&2
@@ -49,6 +50,7 @@ cp "${ASSETS_DIR}/setup.sh" "${STAGE_DIR}/setup.sh"
 chmod 755 "${STAGE_DIR}/setup.sh"
 cp "${ASSETS_DIR}/deploy.conf.example" "${STAGE_DIR}/deploy.conf.example"
 cp "${ASSETS_DIR}/templates/api.cgi.in" "${STAGE_DIR}/templates/api.cgi.in"
+cp "${ASSETS_DIR}/templates/admin-wrapper.sh.in" "${STAGE_DIR}/templates/admin-wrapper.sh.in"
 cp "${ASSETS_DIR}/templates/htaccess.in" "${STAGE_DIR}/templates/htaccess.in"
 
 cp -R "${WEB_DIR}/." "${STAGE_DIR}/dist/web/"

@@ -62,6 +62,9 @@ run_in_docker() {
     fi
     if [ -n "${TAMATSUZURA_BIND_HOST+x}" ]; then
       docker_env_args+=(-e "TAMATSUZURA_BIND_HOST=${TAMATSUZURA_BIND_HOST}")
+    else
+      # Inside Docker, bind all container interfaces so --service-ports forwarding from host works.
+      docker_env_args+=(-e "TAMATSUZURA_BIND_HOST=0.0.0.0")
     fi
     PORT="${PORT}" docker compose -f docker/docker-compose.yml run --rm --service-ports "${docker_env_args[@]}" dev "$@"
   else

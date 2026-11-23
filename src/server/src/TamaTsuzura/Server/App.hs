@@ -154,6 +154,7 @@ import           TamaTsuzura.Server.Storage
     , StorageError(..)
     , StorageHandle
     , StorageRunner
+    , checkStorageHealth
     , runStorageWith
     , storageErrorToApiError
     , withRequestStorage
@@ -458,7 +459,7 @@ jsonErrorResponse status apiErr =
 
 serverHandlers :: AuthConfig -> StorageRunner -> Server TamaTsuzuraApi
 serverHandlers authCfg storageRunner =
-    handleHealth authCfg
+    handleHealth authCfg storageRunner
         :<|> authHandlers authCfg storageRunner
         :<|> documentsHandlers storageRunner
         :<|> handleListTags storageRunner
@@ -500,11 +501,13 @@ documentRevisionByNumberHandlers storageRunner rawId rawRev =
     handleGetDocumentRevision storageRunner rawId rawRev
         :<|> handleRestoreDocumentRevision storageRunner rawId rawRev
 
-handleHealth :: AuthConfig -> Handler HealthStatus
-handleHealth authCfg = pure HealthStatus
-    { status              = healthOk.status
-    , registrationEnabled = authCfg.registrationPolicy == RegistrationOpen
-    }
+handleHealth :: AuthConfig -> StorageRunner -> Handler HealthStatus
+handleHealth authCfg storageRunner = do
+    runStorage storageRunner checkStorageHealth
+    pure HealthStatus
+        { status              = healthOk.status
+        , registrationEnabled = authCfg.registrationPolicy == RegistrationOpen
+        }
 
 handleRegister ::
        AuthConfig

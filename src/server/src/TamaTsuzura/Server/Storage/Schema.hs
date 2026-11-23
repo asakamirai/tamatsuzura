@@ -11,6 +11,7 @@ module TamaTsuzura.Server.Storage.Schema
     , configureConnection
     , synchronousPragmaForJournalMode
     , initializeSchema
+    , checkStorageHealth
     , inspectPragmas
     , backupDatabase
       -- * トランザクション・例外境界
@@ -89,6 +90,23 @@ synchronousPragmaForJournalMode :: Text -> SQLite.Query
 synchronousPragmaForJournalMode effectiveMode
     | Txt.toLower effectiveMode == "wal" = "PRAGMA synchronous = NORMAL"
     | otherwise                          = "PRAGMA synchronous = FULL"
+
+-- | @GET /api/health@ 向けの軽量 SQLite 疎通およびスキーマバージョン互換性検査を行う。
+-- 書き込みロックを取得せず @SELECT 1@ と @PRAGMA user_version@ のみを確認する。
+checkStorageHealth :: StorageHandle -> IO (Either StorageError ())
+checkStorageHealth handle = catchSqliteErrors $ do
+    rows <- SQLite.query_ handle.connection "SELECT 1" :: IO [Only Int]
+    case rows of
+        [Only 1] -> do
+            eVer <- readSingleIntPragma handle.connection "PRAGMA user_version"
+            case eVer of
+                Left err -> pure (Left err)
+                Right ver
+                    | ver == currentSchemaVersion -> pure (Right ())
+                    | otherwise ->
+                        pure (Left (UnsupportedSchemaVersion ver currentSchemaVersion))
+        _ ->
+            pure (Left (SqliteOperationError "SQLite health probe query returned unexpected result"))
 
 -- | 新規に開いた SQLite 接続へ CGI / Warp 運用で必須の PRAGMA 設定を適用する。
 -- ロック競合時に後続 PRAGMA 自体が即座に @SQLITE_BUSY@ とならないよう、

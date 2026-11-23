@@ -199,6 +199,7 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
         eDefault <- resolveWarpConfig [] []
         cfgDefault <- mustRight eDefault
         serverPortValue cfgDefault.port `shouldBe` 8080
+        cfgDefault.bindHost `shouldBe` "127.0.0.1"
         busyTimeoutMsValue cfgDefault.storage.busyTimeoutMs `shouldBe` 5000
         cfgDefault.auth `shouldBe` defaultAuthConfig
 
@@ -315,7 +316,7 @@ queryParserSpec = describe "Query and path parameter validation" $ do
 
 restEndpointSpec :: Spec
 restEndpointSpec = describe "WAI / Servant REST API endpoints" $ do
-    it "serves GET /api/health with 200 OK JSON without authentication" $
+    it "serves GET /api/health with 200 OK JSON without authentication and returns 500 on storage failure" $ do
         withTestApp $ \ app ->
             WaiTest.runSession
                 ( do
@@ -326,6 +327,18 @@ restEndpointSpec = describe "WAI / Servant REST API endpoints" $ do
                     liftEq body healthOk
                 )
                 app
+        badDbPath <- OS.encodeUtf "/dev/null/impossible-tamatsuzura.sqlite3"
+        let failingApp = mkApplicationWithAuth defaultAuthConfig (defaultStorageConfig badDbPath)
+        WaiTest.runSession
+            ( do
+                res <- sendJsonRequest Http.methodGet "/api/health" [] Nothing
+                WaiTest.assertStatus 500 res
+                assertJsonContentType res
+                WaiTest.assertHeader Http.hCacheControl "no-store" res
+                apiErr <- liftDecode res :: WaiTest.Session ApiError
+                liftEq apiErr.code ErrInternalServer
+            )
+            failingApp
 
     it "executes full authenticated CRUD, trash, restore, permanent delete, filtering, and metadata listing" $
         withTestApp $ \ app ->
