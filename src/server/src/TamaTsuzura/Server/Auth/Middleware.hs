@@ -14,6 +14,10 @@ module TamaTsuzura.Server.Auth.Middleware
     , noStoreCacheMiddleware
     , validateRequestOrigin
     , originCheckMiddleware
+      -- * スライディングセッション延長判定
+    , slidingExtensionThreshold
+    , shouldExtendSession
+    , maybeExtendSession
       -- * Servant Cookie セッション＋CSRF 認証ハンドラ
     , sessionAuthHandler
     , sessionAuthHandlerWith
@@ -31,6 +35,7 @@ import qualified Data.Char                        as Char
 import           Data.Text                        (Text)
 import qualified Data.Text.Encoding               as TxtEnc
 import qualified Data.Text.IO                     as TxtIO
+import           Data.Time.Clock                  (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
 import qualified Network.HTTP.Types               as Http
 import qualified Network.Wai                      as Wai
 import           Servant                          (Handler)
@@ -64,8 +69,11 @@ import           TamaTsuzura.Server.Storage
 import qualified TamaTsuzura.Server.Storage       as Storage
 import           TamaTsuzura.Server.Storage.Auth
     ( AuthenticatedSession(..)
+    , SessionTtlSeconds
     , StoredSession(..)
     , lookupValidSession
+    , sessionTtlDiffTime
+    , touchSessionAt
     )
 import           Text.Read                        (readMaybe)
 
@@ -180,6 +188,16 @@ originCheckMiddleware trustProxyHeaders app req respond =
                     [(Http.hContentType, jsonContentType)]
                     (Aeson.encode apiErr)
 
+-- | スライディングセッション延長を発動させる最小経過時間 (TTL の 1/4 または 60 秒の大きい方)。
+-- 認証済み GET リクエストのたびに書き込みロックを取得しないようスロットリングする。
+slidingExtensionThreshold :: SessionTtlSeconds -> NominalDiffTime
+slidingExtensionThreshold ttl = max 60 (sessionTtlDiffTime ttl / 4)
+
+-- | 最終アクセス時刻からの経過時間が閾値以上に達しているか判定する純粋関数。
+shouldExtendSession :: SessionTtlSeconds -> UTCTime -> StoredSession -> Bool
+shouldExtendSession ttl now sess =
+    diffUTCTime now sess.lastAccessedAt >= slidingExtensionThreshold ttl
+
 -- | 読み取り専用エンドポイント向けの既定 Cookie 名 Servant Cookie セッション認証ハンドラ。
 sessionAuthHandler :: StorageConfig -> AuthHandler Wai.Request SessionAuthContext
 sessionAuthHandler = sessionAuthHandlerWith defaultSessionCookieName
@@ -211,7 +229,11 @@ csrfSessionAuthHandlerWith targetCookieName storageCfg = mkAuthHandler $ \ req -
             }
         else Servant.throwError (apiErrorToServerError invalidCsrfError)
 
-authenticateSessionRequest :: CookieName -> StorageConfig -> Wai.Request -> Handler AuthenticatedSession
+authenticateSessionRequest ::
+       CookieName
+    -> StorageConfig
+    -> Wai.Request
+    -> Handler AuthenticatedSession
 authenticateSessionRequest targetCookieName storageCfg req = do
     rawToken <- extractValidSessionToken targetCookieName (Wai.requestHeaders req)
     eLookup <- liftIO (Storage.withStorage storageCfg (`lookupValidSession` rawToken))
@@ -221,6 +243,33 @@ authenticateSessionRequest targetCookieName storageCfg req = do
         Left storageErr       -> do
             logIfInternalError storageErr
             Servant.throwError (apiErrorToServerError (storageErrorToApiError storageErr))
+
+-- | 最終アクセス時刻が閾値以上古い場合にのみベストエフォートで 'touchSessionAt' を実行し、
+-- 延長されたセッションと延長有無フラグを返す。SQLite の一時的なロック競合時は延長をスキップして
+-- 元の有効セッションを維持する (WAL 読み取り可用性を損なわない)。
+maybeExtendSession ::
+       SessionTtlSeconds
+    -> StorageConfig
+    -> AuthenticatedSession
+    -> IO (AuthenticatedSession, Bool)
+maybeExtendSession ttl storageCfg authSess = do
+    now <- getCurrentTime
+    if not (shouldExtendSession ttl now authSess.session)
+        then pure (authSess, False)
+        else do
+            let newExp :: UTCTime
+                newExp = addUTCTime (sessionTtlDiffTime ttl) now
+            eTouched <- Storage.withStorage storageCfg $ \ handle ->
+                touchSessionAt handle authSess.session.tokenHash now (Just newExp)
+            case eTouched of
+                Right True ->
+                    let updatedSess :: StoredSession
+                        updatedSess = authSess.session
+                            { lastAccessedAt = now
+                            , expiresAt      = newExp
+                            }
+                    in  pure (authSess { session = updatedSess }, True)
+                _ -> pure (authSess, False)
 
 extractValidSessionToken :: CookieName -> Http.RequestHeaders -> Handler SessionToken
 extractValidSessionToken targetCookieName headers =

@@ -651,6 +651,44 @@ data UiMessages = UiMessages
       -- ^ 検索語文字数上限超過の説明
     , valSearchControlChar       :: !Text
       -- ^ 検索語制御文字エラーの説明
+    , accountSettingsTitle           :: !Text
+      -- ^ アカウント設定モーダル見出し
+    , accountProfileSectionTitle     :: !Text
+      -- ^ 表示名設定セクション見出し
+    , accountSaveProfile             :: !Text
+      -- ^ 表示名保存ボタンラベル
+    , accountSavingProfile           :: !Text
+      -- ^ 表示名保存中ボタンラベル
+    , accountPasswordSectionTitle    :: !Text
+      -- ^ パスワード変更セクション見出し
+    , accountCurrentPasswordLabel    :: !Text
+      -- ^ 現在のパスワード入力欄ラベル
+    , accountNewPasswordLabel        :: !Text
+      -- ^ 新しいパスワード入力欄ラベル
+    , accountNewPasswordConfirmLabel :: !Text
+      -- ^ 新しいパスワード確認入力欄ラベル
+    , accountChangePassword          :: !Text
+      -- ^ パスワード変更ボタンラベル
+    , accountChangingPassword        :: !Text
+      -- ^ パスワード変更中ボタンラベル
+    , accountSessionsSectionTitle    :: !Text
+      -- ^ セッション管理セクション見出し
+    , accountSessionsHint            :: !Text
+      -- ^ 全端末ログアウトの注意文言
+    , accountRevokeAllSessions       :: !Text
+      -- ^ 全端末からログアウトするボタンラベル
+    , accountConfirmRevokeAll        :: !Text
+      -- ^ 全端末ログアウト確定ボタンラベル
+    , accountRevokingSessions        :: !Text
+      -- ^ 全端末ログアウト処理中ボタンラベル
+    , noticeProfileUpdated           :: !Text
+      -- ^ 表示名更新完了通知
+    , noticePasswordChanged          :: !Text
+      -- ^ パスワード変更完了通知
+    , noticeAllSessionsRevoked       :: !Text
+      -- ^ 全端末セッション失効完了通知
+    , errCurrentPasswordIncorrect    :: !Text
+      -- ^ 現在のパスワード不一致エラー
     } deriving (Eq, Show)
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -967,6 +1005,25 @@ jaMessages = UiMessages
     , valFolderInvalidSegment    = "フォルダパスに空セグメント・'.'・'..'・バックスラッシュは使用できません"
     , valSearchTooLong           = "検索語が文字数上限を超えています"
     , valSearchControlChar       = "検索語に制御文字は使用できません"
+    , accountSettingsTitle           = "アカウント設定"
+    , accountProfileSectionTitle     = "表示名の変更"
+    , accountSaveProfile             = "表示名を保存"
+    , accountSavingProfile           = "保存中..."
+    , accountPasswordSectionTitle    = "パスワードの変更"
+    , accountCurrentPasswordLabel    = "現在のパスワード"
+    , accountNewPasswordLabel        = "新しいパスワード"
+    , accountNewPasswordConfirmLabel = "新しいパスワード（確認）"
+    , accountChangePassword          = "パスワードを変更"
+    , accountChangingPassword        = "変更中..."
+    , accountSessionsSectionTitle    = "全端末のセッション管理"
+    , accountSessionsHint            = "この端末を含むすべての端末から強制的にログアウトします。"
+    , accountRevokeAllSessions       = "全端末からログアウト"
+    , accountConfirmRevokeAll        = "本当に全端末からログアウトする"
+    , accountRevokingSessions        = "失効処理中..."
+    , noticeProfileUpdated           = "表示名を更新しました。"
+    , noticePasswordChanged          = "パスワードを変更し、他端末のセッションを失効させました。"
+    , noticeAllSessionsRevoked       = "すべての端末からログアウトしました。"
+    , errCurrentPasswordIncorrect    = "現在のパスワードが正しくありません。"
     }
 
 -- | 文書フォーマットをユーザー向け表示文字列へ変換する。

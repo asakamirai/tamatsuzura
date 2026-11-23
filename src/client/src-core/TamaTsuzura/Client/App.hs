@@ -11,6 +11,9 @@ module TamaTsuzura.Client.App
     , AuthFormMode(..)
     , AuthFormState(..)
     , emptyAuthFormState
+    , AccountSettingsState(..)
+    , emptyAccountSettingsState
+    , isAccountSettingsBusy
     , AuthState(..)
     , currentAuthSession
     , currentUserProfile
@@ -112,6 +115,7 @@ import           Miso                            (App, Component(..), Effect, Vi
 import           TamaTsuzura.Client.Api
     ( ApiClient
     , ApiClientError(..)
+    , changeUserPassword
     , compareDocumentRevisions
     , createDocument
     , fetchHealth
@@ -129,8 +133,10 @@ import           TamaTsuzura.Client.Api
     , registerUser
     , restoreDocument
     , restoreDocumentRevision
+    , revokeAllSessions
     , softDeleteDocument
     , updateDocument
+    , updateUserProfile
     )
 import           TamaTsuzura.Client.DraftStorage
     ( DraftStorage(..)
@@ -205,7 +211,8 @@ import           TamaTsuzura.Client.OfflineSync
     , nextPendingSyncSaveExcluding
     )
 import           TamaTsuzura.Common.Api
-    ( CreateDocumentRequest(..)
+    ( ApiError(..)
+    , CreateDocumentRequest(..)
     , DocumentListQuery(..)
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
@@ -224,10 +231,13 @@ import           TamaTsuzura.Common.Api
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
+    , ChangePasswordRequest(..)
     , CsrfToken
     , DisplayName
     , LoginRequest(..)
     , RegisterRequest(..)
+    , RevokeSessionsResponse(..)
+    , UpdateProfileRequest(..)
     , UserId
     , UserProfile(..)
     , mkDisplayName
@@ -361,6 +371,69 @@ data AuthFormState = AuthFormState
     , formError            :: !(Maybe Text)
       -- ^ フォーム検証または認証 API 失敗時の日本語エラーメッセージ
     } deriving (Eq, Show)
+
+-- | アカウント設定モーダル (表示名変更・パスワード変更・全端末セッション失効) の状態。
+data AccountSettingsState = AccountSettingsState
+    { accountModalOpen        :: !Bool
+      -- ^ アカウント設定モーダルを表示中か
+    , accountDisplayNameInput :: !Text
+      -- ^ 表示名の編集入力値
+    , currentPasswordInput    :: !Text
+      -- ^ 現在のパスワード入力値
+    , newPasswordInput        :: !Text
+      -- ^ 新しいパスワード入力値
+    , newPasswordConfirmInput :: !Text
+      -- ^ 新しいパスワード確認入力値
+    , isSavingProfile         :: !Bool
+      -- ^ @PUT /api/auth/profile@ 送信中か
+    , isChangingPassword      :: !Bool
+      -- ^ @PUT /api/auth/password@ 送信中か
+    , isRevokingSessions      :: !Bool
+      -- ^ @POST /api/auth/sessions/revoke-all@ 送信中か
+    , confirmRevokeAll        :: !Bool
+      -- ^ 全端末ログアウトの二段階確認表示中か
+    , panelError              :: !(Maybe Text)
+      -- ^ アカウント設定モーダル内のエラーメッセージ
+    } deriving (Eq)
+
+instance Show AccountSettingsState where
+    show acc =
+        "AccountSettingsState {accountModalOpen = "
+            <> show acc.accountModalOpen
+            <> ", accountDisplayNameInput = "
+            <> show acc.accountDisplayNameInput
+            <> ", currentPasswordInput = \"<redacted>\", newPasswordInput = \"<redacted>\", newPasswordConfirmInput = \"<redacted>\""
+            <> ", isSavingProfile = "
+            <> show acc.isSavingProfile
+            <> ", isChangingPassword = "
+            <> show acc.isChangingPassword
+            <> ", isRevokingSessions = "
+            <> show acc.isRevokingSessions
+            <> ", confirmRevokeAll = "
+            <> show acc.confirmRevokeAll
+            <> ", panelError = "
+            <> show acc.panelError
+            <> "}"
+
+-- | 既定の閉じたアカウント設定状態。
+emptyAccountSettingsState :: AccountSettingsState
+emptyAccountSettingsState = AccountSettingsState
+    { accountModalOpen        = False
+    , accountDisplayNameInput = ""
+    , currentPasswordInput    = ""
+    , newPasswordInput        = ""
+    , newPasswordConfirmInput = ""
+    , isSavingProfile         = False
+    , isChangingPassword      = False
+    , isRevokingSessions      = False
+    , confirmRevokeAll        = False
+    , panelError              = Nothing
+    }
+
+-- | アカウント設定モーダル内でいずれかの変更 API リクエストが進行中かを返す。
+isAccountSettingsBusy :: AccountSettingsState -> Bool
+isAccountSettingsBusy acc =
+    acc.isSavingProfile || acc.isChangingPassword || acc.isRevokingSessions
 
 -- | 既定の空ログインフォーム状態。
 emptyAuthFormState :: AuthFormState
@@ -915,6 +988,8 @@ data ClientState = ClientState
       -- ^ 表示設定バーを展開中か
     , registrationEnabled          :: !Bool
       -- ^ サーバの @GET /api/health@ が報告する新規登録可否フラグ (既定 'True')
+    , accountSettings              :: !AccountSettingsState
+      -- ^ アカウント設定モーダル (表示名・パスワード・全端末セッション管理) の状態
     } deriving (Eq, Show)
 
 -- | クライアント MVU ループで処理するアクション。
@@ -1185,6 +1260,32 @@ data ClientAction
       -- ^ 3-way マージ保存の応答受信 (認証世代, 文書 ID, 結果)
     | CloseConflictMerge
       -- ^ 3-way マージ解決モーダルを閉じる
+    | ToggleAccountSettings
+      -- ^ アカウント設定モーダルの開閉
+    | InputAccountDisplayName !Text
+      -- ^ アカウント設定の表示名入力変更
+    | SubmitAccountProfile
+      -- ^ @PUT /api/auth/profile@ の送信
+    | AccountProfileUpdated !Int !(Either ApiClientError UserProfile)
+      -- ^ @PUT /api/auth/profile@ の応答受信 (認証世代, 結果)
+    | InputCurrentPassword !Text
+      -- ^ 現在のパスワード入力変更
+    | InputNewPassword !Text
+      -- ^ 新しいパスワード入力変更
+    | InputNewPasswordConfirm !Text
+      -- ^ 新しいパスワード確認入力変更
+    | SubmitChangePassword
+      -- ^ @PUT /api/auth/password@ の送信
+    | PasswordChanged !Int !(Either ApiClientError AuthSessionResponse)
+      -- ^ @PUT /api/auth/password@ の応答受信 (認証世代, 結果)
+    | RequestRevokeAllSessions
+      -- ^ 全端末セッション失効の確認ステップを開く
+    | CancelRevokeAllSessions
+      -- ^ 全端末セッション失効の確認ステップを閉じる
+    | ConfirmRevokeAllSessions
+      -- ^ @POST /api/auth/sessions/revoke-all@ を実行する
+    | AllSessionsRevoked !Int !(Either ApiClientError RevokeSessionsResponse)
+      -- ^ @POST /api/auth/sessions/revoke-all@ の応答受信 (認証世代, 結果)
     | DismissError
       -- ^ 表示中のエラーバナーを閉じる
     | DismissNotice
@@ -1262,6 +1363,7 @@ initialClientState exts =
             , displaySettings              = defaultDisplaySettings
             , displaySettingsOpen          = False
             , registrationEnabled          = True
+            , accountSettings              = emptyAccountSettingsState
             }
   where
     toCatalogEntry :: Extension -> ExtensionCatalogEntry
@@ -1300,6 +1402,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , isBulkExporting              = False
     , isBulkTrashMutating          = False
     , confirmEmptyTrash            = False
+    , accountSettings              = emptyAccountSettingsState
     , pendingListReloadAfterCreate = False
     , pendingListReloadAfterImport = False
     , openingDocumentId            = Nothing
@@ -4685,6 +4788,187 @@ updateClientCore env action = case action of
         modify dismissError
     DismissNotice ->
         modify dismissNotice
+    ToggleAccountSettings ->
+        modify $ \ s ->
+            if s.accountSettings.accountModalOpen
+                then
+                    if isAccountSettingsBusy s.accountSettings
+                        then s
+                        else s { accountSettings = emptyAccountSettingsState }
+                else case currentAuthSession s of
+                    Just session ->
+                        s
+                            { accountSettings = emptyAccountSettingsState
+                                { accountModalOpen        = True
+                                , accountDisplayNameInput = maybe "" toText session.user.displayName
+                                }
+                            }
+                    Nothing -> s
+    InputAccountDisplayName raw ->
+        modify (\ s -> s { accountSettings = s.accountSettings { accountDisplayNameInput = raw, panelError = Nothing } })
+    SubmitAccountProfile -> do
+        st <- get
+        case currentAuthSession st of
+            Just session | not (isAccountSettingsBusy st.accountSettings) ->
+                case parseDisplayNameInput st.accountSettings.accountDisplayNameInput of
+                    Left vErr ->
+                        modify (\ s -> s { accountSettings = s.accountSettings { panelError = Just (formatValidationError env.messages vErr) } })
+                    Right mDisp -> do
+                        let seqNo :: Int
+                            seqNo = st.authSessionSeq
+
+                            req :: UpdateProfileRequest
+                            req = UpdateProfileRequest { displayName = mDisp }
+                        modify $ \ s -> s
+                            { accountSettings = s.accountSettings
+                                { isSavingProfile = True
+                                , panelError      = Nothing
+                                }
+                            }
+                        io (AccountProfileUpdated seqNo <$> updateUserProfile env.apiClient session.csrfToken req)
+            _ -> pure ()
+    AccountProfileUpdated seqNo eRes ->
+        guardAuthResponse seqNo eRes $
+            case eRes of
+                Left err ->
+                    modify $ \ s -> s
+                        { accountSettings = s.accountSettings
+                            { isSavingProfile = False
+                            , panelError      = Just (formatApiClientError env.messages err)
+                            }
+                        }
+                Right updatedProfile -> do
+                    modify $ \ s ->
+                        let nextAuth :: AuthState
+                            nextAuth = case s.authState of
+                                AuthAuthenticated sess ->
+                                    AuthAuthenticated AuthSessionResponse
+                                        { user      = updatedProfile
+                                        , csrfToken = sess.csrfToken
+                                        }
+                                other -> other
+                        in  s
+                                { authState       = nextAuth
+                                , accountSettings = s.accountSettings
+                                    { isSavingProfile         = False
+                                    , accountDisplayNameInput = maybe "" toText updatedProfile.displayName
+                                    , panelError              = Nothing
+                                    }
+                                , statusNotice    = Just env.messages.noticeProfileUpdated
+                                }
+                    cacheAuthProfileLocally updatedProfile
+    InputCurrentPassword raw ->
+        modify (\ s -> s { accountSettings = s.accountSettings { currentPasswordInput = raw, panelError = Nothing } })
+    InputNewPassword raw ->
+        modify (\ s -> s { accountSettings = s.accountSettings { newPasswordInput = raw, panelError = Nothing } })
+    InputNewPasswordConfirm raw ->
+        modify (\ s -> s { accountSettings = s.accountSettings { newPasswordConfirmInput = raw, panelError = Nothing } })
+    SubmitChangePassword -> do
+        st <- get
+        case currentAuthSession st of
+            Just session | not (isAccountSettingsBusy st.accountSettings) ->
+                let acc :: AccountSettingsState
+                    acc = st.accountSettings
+                in  if acc.newPasswordInput /= acc.newPasswordConfirmInput
+                        then modify (\ s -> s { accountSettings = acc { panelError = Just env.messages.valPasswordMismatch } })
+                        else case mkPassword acc.currentPasswordInput of
+                            Left vErr ->
+                                modify (\ s -> s { accountSettings = acc { panelError = Just (formatValidationError env.messages vErr) } })
+                            Right curPw -> case mkPassword acc.newPasswordInput >>= validateNewPassword of
+                                Left vErr ->
+                                    modify (\ s -> s { accountSettings = acc { panelError = Just (formatValidationError env.messages vErr) } })
+                                Right newPw -> do
+                                    let seqNo :: Int
+                                        seqNo = st.authSessionSeq
+
+                                        req :: ChangePasswordRequest
+                                        req = ChangePasswordRequest
+                                            { currentPassword = curPw
+                                            , newPassword     = newPw
+                                            }
+                                    modify $ \ s -> s
+                                        { accountSettings = acc
+                                            { isChangingPassword = True
+                                            , panelError         = Nothing
+                                            }
+                                        }
+                                    io (PasswordChanged seqNo <$> changeUserPassword env.apiClient session.csrfToken req)
+            _ -> pure ()
+    PasswordChanged seqNo eRes ->
+        case eRes of
+            Left (ClientApiError 401 apiErr)
+                | apiErr.field == Just "current_password" -> do
+                    st <- get
+                    when (seqNo == st.authSessionSeq) $
+                        modify $ \ s -> s
+                            { accountSettings = s.accountSettings
+                                { isChangingPassword   = False
+                                , currentPasswordInput = ""
+                                , panelError           = Just env.messages.errCurrentPasswordIncorrect
+                                }
+                            }
+            _ ->
+                guardAuthResponse seqNo eRes $
+                    case eRes of
+                        Left err ->
+                            modify $ \ s -> s
+                                { accountSettings = s.accountSettings
+                                    { isChangingPassword = False
+                                    , panelError         = Just (formatApiClientError env.messages err)
+                                    }
+                                }
+                        Right newSession -> do
+                            modify $ \ s -> s
+                                { authState       = AuthAuthenticated newSession
+                                , accountSettings = s.accountSettings
+                                    { isChangingPassword      = False
+                                    , currentPasswordInput    = ""
+                                    , newPasswordInput        = ""
+                                    , newPasswordConfirmInput = ""
+                                    , panelError              = Nothing
+                                    }
+                                , statusNotice    = Just env.messages.noticePasswordChanged
+                                }
+                            cacheAuthProfileLocally newSession.user
+    RequestRevokeAllSessions ->
+        modify $ \ s ->
+            if isAccountSettingsBusy s.accountSettings
+                then s
+                else s { accountSettings = s.accountSettings { confirmRevokeAll = True, panelError = Nothing } }
+    CancelRevokeAllSessions ->
+        modify (\ s -> s { accountSettings = s.accountSettings { confirmRevokeAll = False } })
+    ConfirmRevokeAllSessions -> do
+        st <- get
+        case currentAuthSession st of
+            Just session | not (isAccountSettingsBusy st.accountSettings) -> do
+                let seqNo :: Int
+                    seqNo = st.authSessionSeq
+                modify $ \ s -> s
+                    { accountSettings = s.accountSettings
+                        { isRevokingSessions = True
+                        , confirmRevokeAll   = False
+                        , panelError         = Nothing
+                        }
+                    }
+                io (AllSessionsRevoked seqNo <$> revokeAllSessions env.apiClient session.csrfToken)
+            _ -> pure ()
+    AllSessionsRevoked seqNo eRes ->
+        guardAuthResponse seqNo eRes $
+            case eRes of
+                Left err ->
+                    modify $ \ s -> s
+                        { accountSettings = s.accountSettings
+                            { isRevokingSessions = False
+                            , panelError         = Just (formatApiClientError env.messages err)
+                            }
+                        }
+                Right _ -> do
+                    modify $ resetWorkspaceForUnauthenticated
+                        emptyAuthFormState
+                        Nothing
+                        (Just env.messages.noticeAllSessionsRevoked)
+                    io_ env.offlineStore.deleteCachedAuthProfile
+                    io_ (env.sendEditorCmd CmdResetEditor)
   where
     triggerSessionBootstrap :: Effect () () ClientState ClientAction
     triggerSessionBootstrap = do
@@ -5574,6 +5858,7 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , isBulkExporting              = False
     , isBulkTrashMutating          = False
     , confirmEmptyTrash            = False
+    , accountSettings              = emptyAccountSettingsState
     , pendingListReloadAfterCreate = False
     , pendingListReloadAfterImport = False
     , openingDocumentId            = Nothing
@@ -5639,6 +5924,7 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , isBulkExporting              = False
     , isBulkTrashMutating          = False
     , confirmEmptyTrash            = False
+    , accountSettings              = emptyAccountSettingsState
     , pendingListReloadAfterCreate = False
     , pendingListReloadAfterImport = False
     , openingDocumentId            = Nothing

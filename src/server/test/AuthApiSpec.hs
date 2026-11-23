@@ -37,6 +37,7 @@ import           TamaTsuzura.Common.Api
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
+    , RevokeSessionsResponse(..)
     , UserProfile(..)
     , mkCsrfToken
     )
@@ -68,6 +69,7 @@ import           TamaTsuzura.Server.Auth.Crypto
 import           TamaTsuzura.Server.Auth.Middleware
     ( csrfHeaderName
     , isRequestHttps
+    , slidingExtensionThreshold
     , validateRequestOrigin
     )
 import           TamaTsuzura.Server.Storage
@@ -467,6 +469,150 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             assertStatusCode 201 resProxyHttps
             sc <- extractSetCookieHeader resProxyHttps
             sc `shouldSatisfy` Txt.isInfixOf "; Secure"
+
+    it "manages account profile, password change with other-device revocation, revoke-all sessions, and sliding session extension" $
+        withFastTestApp defaultFastAuthConfig $ \ app dbPath -> do
+            -- Register device 1 & login device 2
+            let regPayloadAcct :: LazyBS.ByteString
+                regPayloadAcct = Aeson.encode $ Aeson.object
+                    [ "username"     Aeson..= ("acct_user" :: Text)
+                    , "display_name" Aeson..= ("初期名" :: Text)
+                    , "password"     Aeson..= ("initial-pass-123" :: Text)
+                    ]
+            resReg <- sendRequest app Http.methodPost "/api/auth/register" [] (Just regPayloadAcct)
+            assertStatusCode 201 resReg
+            sess1 <- decodeBody resReg :: IO AuthSessionResponse
+            cookie1 <- extractCookiePair =<< extractSetCookieHeader resReg
+            let csrf1 :: ByteString
+                csrf1 = TxtEnc.encodeUtf8 (toText sess1.csrfToken)
+
+            resLogin2 <- sendRequest app Http.methodPost "/api/auth/login" []
+                (Just "{\"username\":\"acct_user\",\"password\":\"initial-pass-123\"}")
+            assertStatusCode 200 resLogin2
+            cookie2 <- extractCookiePair =<< extractSetCookieHeader resLogin2
+
+            -- 1. PUT /api/auth/profile updates and clears display_name (CSRF required)
+            let updProfPayload :: LazyBS.ByteString
+                updProfPayload = Aeson.encode $ Aeson.object
+                    [ "display_name" Aeson..= ("新しい名前" :: Text)
+                    ]
+            resProfNoCsrf <- sendRequest app Http.methodPut "/api/auth/profile"
+                [(Http.hCookie, cookie1)]
+                (Just updProfPayload)
+            assertStatusCode 403 resProfNoCsrf
+
+            resProfUpd <- sendRequest app Http.methodPut "/api/auth/profile"
+                [(Http.hCookie, cookie1), (csrfHeaderName, csrf1)]
+                (Just updProfPayload)
+            assertStatusCode 200 resProfUpd
+            profUpd <- decodeBody resProfUpd :: IO UserProfile
+            fmap toText profUpd.displayName `shouldBe` Just "新しい名前"
+
+            resProfClear <- sendRequest app Http.methodPut "/api/auth/profile"
+                [(Http.hCookie, cookie1), (csrfHeaderName, csrf1)]
+                (Just "{\"display_name\":null}")
+            assertStatusCode 200 resProfClear
+            profCleared <- decodeBody resProfClear :: IO UserProfile
+            profCleared.displayName `shouldBe` Nothing
+
+            -- 2. PUT /api/auth/password rejects wrong current_password (401 field="current_password") and short new_password (400)
+            resWrongCur <- sendRequest app Http.methodPut "/api/auth/password"
+                [(Http.hCookie, cookie1), (csrfHeaderName, csrf1)]
+                (Just "{\"current_password\":\"wrong-pass\",\"new_password\":\"brand-new-pass-123\"}")
+            assertStatusCode 401 resWrongCur
+            wrongCurErr <- decodeBody resWrongCur :: IO ApiError
+            wrongCurErr.code `shouldBe` ErrUnauthorized
+            wrongCurErr.field `shouldBe` Just "current_password"
+
+            resShortNew <- sendRequest app Http.methodPut "/api/auth/password"
+                [(Http.hCookie, cookie1), (csrfHeaderName, csrf1)]
+                (Just "{\"current_password\":\"initial-pass-123\",\"new_password\":\"short77\"}")
+            assertStatusCode 400 resShortNew
+
+            -- Valid password change rotates current session and revokes device 2
+            resPwChg <- sendRequest app Http.methodPut "/api/auth/password"
+                [(Http.hCookie, cookie1), (csrfHeaderName, csrf1)]
+                (Just "{\"current_password\":\"initial-pass-123\",\"new_password\":\"brand-new-pass-123\"}")
+            assertStatusCode 200 resPwChg
+            sessRotated <- decodeBody resPwChg :: IO AuthSessionResponse
+            (sessRotated.csrfToken /= sess1.csrfToken) `shouldBe` True
+            cookie1New <- extractCookiePair =<< extractSetCookieHeader resPwChg
+            (cookie1New /= cookie1) `shouldBe` True
+
+            -- Old device 1 cookie and device 2 cookie are both revoked; new cookie works without Set-Cookie when recent
+            assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1)] Nothing
+            assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookie2)] Nothing
+            resMeRecent <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1New)] Nothing
+            assertStatusCode 200 resMeRecent
+            lookup Http.hSetCookie (WaiTest.simpleHeaders resMeRecent) `shouldBe` Nothing
+
+            -- Old password is rejected on login
+            resOldPwLogin <- sendRequest app Http.methodPost "/api/auth/login" []
+                (Just "{\"username\":\"acct_user\",\"password\":\"initial-pass-123\"}")
+            assertStatusCode 401 resOldPwLogin
+
+            -- 3. Sliding session extension triggers when last_accessed_at is older than threshold
+            slidingExtensionThreshold defaultSessionTtlSeconds `shouldBe` (7 * 24 * 60 * 60 / 4)
+            dbStr <- OS.decodeFS dbPath
+            SQLite.withConnection dbStr $ \ conn ->
+                SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = '2020-01-01T00:00:00.000000Z'"
+
+            -- Even when SQLite has an active write lock (busy_timeout=0), GET /api/auth/me still returns 200 OK without Set-Cookie
+            lockAcquired <- newEmptyMVar
+            releaseLock <- newEmptyMVar
+            lockDone <- newEmptyMVar
+            _ <- forkIO $
+                SQLite.withConnection dbStr
+                    ( \ conn -> do
+                        SQLite.execute_ conn "BEGIN IMMEDIATE"
+                        putMVar lockAcquired ()
+                        takeMVar releaseLock
+                        _ <- try (SQLite.execute_ conn "ROLLBACK") :: IO (Either SQLite.SQLError ())
+                        pure ()
+                    )
+                    `finally` ( do
+                        _ <- tryPutMVar lockAcquired ()
+                        _ <- tryPutMVar lockDone ()
+                        pure ()
+                    )
+            takeMVar lockAcquired
+            zeroTimeout <- mustRight (mkBusyTimeoutMs 0)
+            let zeroTimeoutApp :: Wai.Application
+                zeroTimeoutApp = mkApplicationWithAuth defaultFastAuthConfig StorageConfig
+                    { target        = StorageFile dbPath
+                    , busyTimeoutMs = zeroTimeout
+                    }
+            resMeLocked <- sendRequest zeroTimeoutApp Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1New)] Nothing
+            putMVar releaseLock ()
+            takeMVar lockDone
+            assertStatusCode 200 resMeLocked
+            lookup Http.hSetCookie (WaiTest.simpleHeaders resMeLocked) `shouldBe` Nothing
+
+            -- Once write lock is released, GET /api/auth/me extends session and emits Set-Cookie
+            resMeExtended <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1New)] Nothing
+            assertStatusCode 200 resMeExtended
+            refreshedSetCookie <- extractSetCookieHeader resMeExtended
+            refreshedSetCookie `shouldSatisfy` Txt.isInfixOf "Max-Age="
+
+            -- 4. POST /api/auth/sessions/revoke-all revokes all sessions across devices
+            resLoginNew2 <- sendRequest app Http.methodPost "/api/auth/login" []
+                (Just "{\"username\":\"acct_user\",\"password\":\"brand-new-pass-123\"}")
+            assertStatusCode 200 resLoginNew2
+            cookieDeviceB <- extractCookiePair =<< extractSetCookieHeader resLoginNew2
+
+            let csrfRotated :: ByteString
+                csrfRotated = TxtEnc.encodeUtf8 (toText sessRotated.csrfToken)
+            resRevokeAll <- sendRequest app Http.methodPost "/api/auth/sessions/revoke-all"
+                [(Http.hCookie, cookie1New), (csrfHeaderName, csrfRotated)]
+                Nothing
+            assertStatusCode 200 resRevokeAll
+            revokedBody <- decodeBody resRevokeAll :: IO RevokeSessionsResponse
+            revokedBody.revokedCount `shouldBe` 2
+            clearAllHdr <- extractSetCookieHeader resRevokeAll
+            clearAllHdr `shouldSatisfy` Txt.isInfixOf "Max-Age=0"
+
+            assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1New)] Nothing
+            assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookieDeviceB)] Nothing
 
 csrfAndIsolationSpec :: Spec
 csrfAndIsolationSpec = describe "CSRF enforcement, Origin check, and multi-user API isolation" $ do

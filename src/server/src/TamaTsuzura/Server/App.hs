@@ -66,10 +66,14 @@ import           TamaTsuzura.Common.Api
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
+    , ChangePasswordRequest(..)
     , LoginRequest(..)
     , RegisterRequest(..)
+    , RevokeSessionsResponse(..)
+    , UpdateProfileRequest(..)
     , UserId
     , UserProfile(..)
+    , validateChangePasswordRequest
     , validateRegisterRequest
     )
 import           TamaTsuzura.Common.Document      (Document, DocumentId, RevisionNumber)
@@ -122,6 +126,7 @@ import           TamaTsuzura.Server.Auth.Crypto
     )
 import           TamaTsuzura.Server.Auth.Middleware
     ( csrfSessionAuthHandlerWith
+    , maybeExtendSession
     , noStoreCacheMiddleware
     , normalizeCookieHeadersMiddleware
     , normalizeRequestSecurityMiddleware
@@ -149,10 +154,14 @@ import           TamaTsuzura.Server.Storage.Auth
     ( AuthenticatedSession(..)
     , StoredSession(..)
     , StoredUser(..)
+    , changeUserPasswordAndRotateSession
+    , deleteUserSessions
+    , getUserById
     , getUserByUsername
     , logoutSession
     , registerUserWithSession
     , rotateLoginSession
+    , updateUserDisplayName
     )
 
 -- | 生の HTTP リクエストボディに対するハード上限 (16 MiB)。
@@ -366,7 +375,10 @@ authHandlers authCfg storageCfg =
     handleRegister authCfg storageCfg
         :<|> handleLogin authCfg storageCfg
         :<|> handleLogout authCfg storageCfg
-        :<|> handleMe
+        :<|> handleMe authCfg storageCfg
+        :<|> handleUpdateProfile storageCfg
+        :<|> handleChangePassword authCfg storageCfg
+        :<|> handleRevokeAllSessions authCfg storageCfg
 
 documentsHandlers :: StorageConfig -> Server DocumentsApi
 documentsHandlers storageCfg =
@@ -502,11 +514,102 @@ handleLogout authCfg storageCfg csrfSession isSec = do
         clearHeader = buildClearSessionCookieHeaderWith authCfg.cookieName authCfg.cookieSecureMode (isSec == Secure)
     pure (Servant.addHeader clearHeader NoContent)
 
-handleMe :: SessionAuthContext -> Handler AuthSessionResponse
-handleMe sessionCtx =
-    pure AuthSessionResponse
-        { user      = sessionCtx.authenticated.user
-        , csrfToken = sessionCtx.authenticated.session.csrfToken
+handleMe ::
+       AuthConfig
+    -> StorageConfig
+    -> SessionAuthContext
+    -> IsSecure
+    -> Maybe RawCookieHeader
+    -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
+handleMe authCfg storageCfg sessionCtx isSec mCookieHdr = do
+    (authSess, wasExtended) <-
+        liftIO (maybeExtendSession authCfg.sessionTtl storageCfg sessionCtx.authenticated)
+    let body :: AuthSessionResponse
+        body = AuthSessionResponse
+            { user      = authSess.user
+            , csrfToken = authSess.session.csrfToken
+            }
+
+        mRefreshedCookie :: Maybe Text
+        mRefreshedCookie
+            | not wasExtended = Nothing
+            | otherwise = do
+                cookieHdr <- mCookieHdr
+                rawText   <- extractSessionTokenFromCookieValueWith authCfg.cookieName cookieHdr.unWrap
+                rawToken  <- either (const Nothing) Just (mkSessionToken rawText)
+                Just (buildSessionCookieHeaderWith authCfg.cookieName authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken)
+    pure $ case mRefreshedCookie of
+        Just hdr -> Servant.addHeader hdr body
+        Nothing  -> Servant.noHeader body
+
+handleUpdateProfile ::
+       StorageConfig
+    -> CsrfVerifiedSession
+    -> UpdateProfileRequest
+    -> Handler UserProfile
+handleUpdateProfile storageCfg csrfSession req =
+    runStorage storageCfg (\ handle -> updateUserDisplayName handle csrfSession.authenticated.user.id req.displayName)
+
+handleChangePassword ::
+       AuthConfig
+    -> StorageConfig
+    -> CsrfVerifiedSession
+    -> IsSecure
+    -> ChangePasswordRequest
+    -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
+handleChangePassword authCfg storageCfg csrfSession isSec req = do
+    validatedReq <-
+        either
+            (Servant.throwError . apiErrorToServerError . validationErrorToApiError)
+            pure
+            (validateChangePasswordRequest req)
+
+    let uid :: UserId
+        uid = csrfSession.authenticated.user.id
+
+    mStoredUser <- runStorage storageCfg (`getUserById` uid)
+    case mStoredUser of
+        Nothing ->
+            Servant.throwError (apiErrorToServerError invalidCredentialsError)
+        Just userRec ->
+            if verifyPassword validatedReq.currentPassword userRec.passwordHash
+                then pure ()
+                else Servant.throwError $ apiErrorToServerError ApiError
+                    { code    = ErrUnauthorized
+                    , message = "Current password is incorrect"
+                    , field   = Just "current_password"
+                    }
+
+    -- Argon2id ハッシュ計算は SQLite トランザクション外で実行する
+    eNewHash <- liftIO (hashPassword authCfg.passwordHashParams validatedReq.newPassword)
+    newHash <- case eNewHash of
+        Right h -> pure h
+        Left cryptoErr -> do
+            logStderrText ("Password hashing failed: " <> toText cryptoErr)
+            Servant.throwError (apiErrorToServerError internalServerError)
+
+    (freshProfile, rawToken, newSession) <- runStorage storageCfg $ \ handle ->
+        changeUserPasswordAndRotateSession handle uid newHash authCfg.sessionTtl
+
+    let cookieHeader :: Text
+        cookieHeader = buildSessionCookieHeaderWith authCfg.cookieName authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken
+    pure $ Servant.addHeader cookieHeader AuthSessionResponse
+        { user      = freshProfile
+        , csrfToken = newSession.csrfToken
+        }
+
+handleRevokeAllSessions ::
+       AuthConfig
+    -> StorageConfig
+    -> CsrfVerifiedSession
+    -> IsSecure
+    -> Handler (Headers '[Header "Set-Cookie" Text] RevokeSessionsResponse)
+handleRevokeAllSessions authCfg storageCfg csrfSession isSec = do
+    count <- runStorage storageCfg (`deleteUserSessions` csrfSession.authenticated.user.id)
+    let clearHeader :: Text
+        clearHeader = buildClearSessionCookieHeaderWith authCfg.cookieName authCfg.cookieSecureMode (isSec == Secure)
+    pure $ Servant.addHeader clearHeader RevokeSessionsResponse
+        { revokedCount = count
         }
 
 handleListDocuments ::

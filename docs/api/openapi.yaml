@@ -2,14 +2,14 @@ openapi: 3.0.3
 info:
   title: TamaTsuzura API
   description: |
-    TamaTsuzura Web API specification (M1 Document CRUD + M3 CGI-Compatible SQLite Cookie Authentication and User Isolation + M4 Revision History + M7 Revision Comparison).
+    TamaTsuzura Web API specification (Document CRUD, CGI-Compatible SQLite Cookie Authentication & Account Management, Revision History & Comparison).
     Designed to run identically on both shared-hosting CGI (wai-extra) and standalone Warp servers.
-  version: 0.5.0
+  version: 0.6.0
 tags:
   - name: health
     description: Server health check
   - name: auth
-    description: User registration, login, logout, and current session inspection
+    description: User registration, login, logout, profile/password management, and session control
   - name: documents
     description: Document CRUD, search/filtering, and soft-delete (trash) lifecycle (scoped to authenticated owner)
   - name: revisions
@@ -132,20 +132,124 @@ paths:
         - auth
       summary: Get the currently authenticated user profile and CSRF token
       description: |
-        Inspects the `tamatsuzura_session` cookie against SQLite without acquiring a write lock.
-        Returns the authenticated user's profile and session-bound `csrf_token` for client state bootstrap.
+        Inspects the `tamatsuzura_session` cookie against SQLite without acquiring a write lock during normal reads.
+        When the session's `last_accessed_at` exceeds the sliding extension threshold (the greater of 25% of session TTL or 60s),
+        extends `expires_at` in SQLite and emits a refreshed `Set-Cookie` header.
       operationId: getCurrentUser
       security:
         - SessionCookie: []
       responses:
         '200':
           description: Active authenticated session
+          headers:
+            Set-Cookie:
+              description: Optional refreshed session cookie emitted when sliding session extension occurs
+              schema:
+                type: string
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthSessionResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+
+  /api/auth/profile:
+    put:
+      tags:
+        - auth
+      summary: Update the authenticated user's display name
+      description: |
+        Updates the authenticated user's optional `display_name` (pass `null` to clear).
+        Requires both a valid session cookie and matching `X-CSRF-Token` header.
+      operationId: updateUserProfile
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateProfileRequest'
+      responses:
+        '200':
+          description: Profile updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/auth/password:
+    put:
+      tags:
+        - auth
+      summary: Change the authenticated user's password and revoke all other sessions
+      description: |
+        Verifies `current_password`, hashes `new_password` with Argon2id, atomically updates the password hash,
+        revokes all existing sessions across all devices, and issues a rotated session cookie + CSRF token for the current device.
+      operationId: changeUserPassword
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangePasswordRequest'
+      responses:
+        '200':
+          description: Password updated and session rotated
+          headers:
+            Set-Cookie:
+              description: Newly rotated session cookie
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSessionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/auth/sessions/revoke-all:
+    post:
+      tags:
+        - auth
+      summary: Revoke all active sessions for the authenticated user across all devices
+      description: |
+        Deletes every session belonging to the authenticated user in SQLite and clears the current session cookie (`Max-Age=0`).
+        Requires both a valid session cookie and matching `X-CSRF-Token` header.
+      operationId: revokeAllSessions
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      responses:
+        '200':
+          description: All sessions revoked
+          headers:
+            Set-Cookie:
+              description: Expired session cookie clearing the current session
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RevokeSessionsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
 
   /api/documents:
     get:
@@ -800,6 +904,40 @@ components:
           minLength: 1
           description: Plaintext password (non-empty, max 128 UTF-8 bytes, no NUL characters)
           example: correct-horse-battery-staple
+
+    UpdateProfileRequest:
+      type: object
+      properties:
+        display_name:
+          $ref: '#/components/schemas/NullableDisplayName'
+
+    ChangePasswordRequest:
+      type: object
+      required:
+        - current_password
+        - new_password
+      properties:
+        current_password:
+          type: string
+          format: password
+          minLength: 1
+          description: Current account password for re-authentication
+        new_password:
+          type: string
+          format: password
+          minLength: 8
+          description: New password (min 8 chars, max 128 UTF-8 bytes, no NUL characters)
+
+    RevokeSessionsResponse:
+      type: object
+      required:
+        - revoked_count
+      properties:
+        revoked_count:
+          type: integer
+          minimum: 0
+          description: Number of invalidated session rows
+          example: 2
 
     AuthSessionResponse:
       type: object

@@ -27,7 +27,8 @@ import qualified Miso.Html.Event                 as HE
 import qualified Miso.Html.Property              as HP
 import           Miso.String                     (MisoString, fromMisoString, ms)
 import           TamaTsuzura.Client.App
-    ( AuthFormMode(..)
+    ( AccountSettingsState(..)
+    , AuthFormMode(..)
     , AuthFormState(..)
     , AuthState(..)
     , ClientAction(..)
@@ -48,6 +49,7 @@ import           TamaTsuzura.Client.App
     , SearchPanelState(..)
     , currentAuthSession
     , hasActiveFilters
+    , isAccountSettingsBusy
     , isCurrentDocumentDirty
     )
 import           TamaTsuzura.Client.DraftStorage (DraftSyncState(..), StoredDraft(..))
@@ -399,11 +401,20 @@ viewHeader msgs state =
 
     workspaceHeaderButtons :: UserProfile -> Bool -> [View () () ClientState ClientAction]
     workspaceHeaderButtons userProf isOfflineAuth =
-        [ H.span_
-            [ HP.class_ "tt-user-pill"
-            , HP.title_ (ms (toText userProf))
-            ]
-            [ text (ms (displayUserLabel userProf)) ]
+        [ if isOfflineAuth
+            then H.span_
+                [ HP.class_ "tt-user-pill"
+                , HP.title_ (ms (toText userProf))
+                ]
+                [ text (ms (displayUserLabel userProf)) ]
+            else H.button_
+                [ HP.type_ "button"
+                , HP.class_ "tt-user-pill tt-user-pill-btn"
+                , HP.title_ (ms (toText userProf <> " - " <> msgs.accountSettingsTitle))
+                , HP.aria_ "expanded" (if state.accountSettings.accountModalOpen then "true" else "false")
+                , HE.onClick ToggleAccountSettings
+                ]
+                [ text (ms (displayUserLabel userProf)) ]
         , H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-primary tt-btn-compact"
@@ -2126,6 +2137,142 @@ viewModals msgs state = case state.authState of
             , case state.conflictMerge of
                 Nothing         -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 Just mergeState -> viewConflictMergeModal msgs state.lastError mergeState
+            , case (state.accountSettings.accountModalOpen, currentAuthSession state) of
+                (True, Just session) -> viewAccountSettingsModal msgs session.user state.accountSettings
+                _                    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+            ]
+
+viewAccountSettingsModal ::
+       UiMessages
+    -> UserProfile
+    -> AccountSettingsState
+    -> View () () ClientState ClientAction
+viewAccountSettingsModal msgs userProf acc =
+    let busy :: Bool
+        busy = isAccountSettingsBusy acc
+    in  H.div_ [ HP.class_ "tt-modal-backdrop", HP.role_ "dialog", HP.aria_ "modal" "true", HP.aria_ "label" (ms msgs.accountSettingsTitle) ]
+            [ H.div_ [ HP.class_ "tt-modal-card tt-account-modal" ]
+                [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms msgs.accountSettingsTitle) ]
+                , H.p_ [ HP.class_ "tt-modal-body" ] [ text (ms ("@" <> toText userProf.username)) ]
+                , case acc.panelError of
+                    Nothing  -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+                    Just err -> H.div_ [ HP.class_ "tt-banner tt-banner-error tt-auth-error", HP.role_ "alert" ]
+                        [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms err) ] ]
+                , H.section_ [ HP.class_ "tt-account-section" ]
+                    [ H.h3_ [] [ text (ms msgs.accountProfileSectionTitle) ]
+                    , H.form_
+                        [ HP.class_ "tt-account-form"
+                        , HE.onSubmit SubmitAccountProfile
+                        ]
+                        [ H.label_ [ HP.class_ "tt-field" ]
+                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.authDisplayNameLabel) ]
+                            , H.input_
+                                ( [ HP.type_ "text"
+                                  , HP.name_ "display_name"
+                                  , HP.class_ "tt-input"
+                                  , HP.value_ (ms acc.accountDisplayNameInput)
+                                  , HP.placeholder_ (ms msgs.authDisplayNamePlaceholder)
+                                  , HE.onInput (InputAccountDisplayName . fromMisoString)
+                                  ] <> disabledAttr busy
+                                )
+                            ]
+                        , H.button_
+                            ( [ HP.type_ "submit"
+                              , HP.class_ "tt-btn tt-btn-primary"
+                              ] <> disabledAttr busy
+                            )
+                            [ text (ms (if acc.isSavingProfile then msgs.accountSavingProfile else msgs.accountSaveProfile)) ]
+                        ]
+                    ]
+                , H.section_ [ HP.class_ "tt-account-section" ]
+                    [ H.h3_ [] [ text (ms msgs.accountPasswordSectionTitle) ]
+                    , H.form_
+                        [ HP.class_ "tt-account-form"
+                        , HE.onSubmit SubmitChangePassword
+                        ]
+                        [ H.label_ [ HP.class_ "tt-field" ]
+                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.accountCurrentPasswordLabel) ]
+                            , H.input_
+                                ( [ HP.type_ "password"
+                                  , HP.name_ "current_password"
+                                  , HP.class_ "tt-input"
+                                  , HP.value_ (ms acc.currentPasswordInput)
+                                  , HP.autocomplete_ "current-password"
+                                  , HE.onInput (InputCurrentPassword . fromMisoString)
+                                  ] <> disabledAttr busy
+                                )
+                            ]
+                        , H.label_ [ HP.class_ "tt-field" ]
+                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.accountNewPasswordLabel) ]
+                            , H.input_
+                                ( [ HP.type_ "password"
+                                  , HP.name_ "new_password"
+                                  , HP.class_ "tt-input"
+                                  , HP.value_ (ms acc.newPasswordInput)
+                                  , HP.autocomplete_ "new-password"
+                                  , HE.onInput (InputNewPassword . fromMisoString)
+                                  ] <> disabledAttr busy
+                                )
+                            ]
+                        , H.span_ [ HP.class_ "tt-auth-hint" ] [ text (ms msgs.authPasswordHint) ]
+                        , H.label_ [ HP.class_ "tt-field" ]
+                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.accountNewPasswordConfirmLabel) ]
+                            , H.input_
+                                ( [ HP.type_ "password"
+                                  , HP.name_ "new_password_confirm"
+                                  , HP.class_ "tt-input"
+                                  , HP.value_ (ms acc.newPasswordConfirmInput)
+                                  , HP.autocomplete_ "new-password"
+                                  , HE.onInput (InputNewPasswordConfirm . fromMisoString)
+                                  ] <> disabledAttr busy
+                                )
+                            ]
+                        , H.button_
+                            ( [ HP.type_ "submit"
+                              , HP.class_ "tt-btn tt-btn-primary"
+                              ] <> disabledAttr busy
+                            )
+                            [ text (ms (if acc.isChangingPassword then msgs.accountChangingPassword else msgs.accountChangePassword)) ]
+                        ]
+                    ]
+                , H.section_ [ HP.class_ "tt-account-section" ]
+                    [ H.h3_ [] [ text (ms msgs.accountSessionsSectionTitle) ]
+                    , H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms msgs.accountSessionsHint) ]
+                    , if acc.confirmRevokeAll
+                        then H.div_ [ HP.class_ "tt-modal-actions" ]
+                            [ H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-danger"
+                                  , HE.onClick ConfirmRevokeAllSessions
+                                  ] <> disabledAttr busy
+                                )
+                                [ text (ms (if acc.isRevokingSessions then msgs.accountRevokingSessions else msgs.accountConfirmRevokeAll)) ]
+                            , H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-secondary"
+                                  , HE.onClick CancelRevokeAllSessions
+                                  ] <> disabledAttr busy
+                                )
+                                [ text (ms msgs.actionCancel) ]
+                            ]
+                        else H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-danger"
+                              , HE.onClick RequestRevokeAllSessions
+                              ] <> disabledAttr busy
+                            )
+                            [ text (ms msgs.accountRevokeAllSessions) ]
+                    ]
+                , H.div_ [ HP.class_ "tt-modal-actions" ]
+                    [ H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-secondary"
+                          , HE.onClick ToggleAccountSettings
+                          ] <> disabledAttr busy
+                        )
+                        [ text (ms msgs.actionDismissError) ]
+                    ]
+                ]
             ]
 
 viewConflictMergeModal ::

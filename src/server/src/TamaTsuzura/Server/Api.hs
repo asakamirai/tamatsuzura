@@ -104,8 +104,12 @@ import           TamaTsuzura.Common.Api
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse
+    , ChangePasswordRequest
     , LoginRequest
     , RegisterRequest
+    , RevokeSessionsResponse
+    , UpdateProfileRequest
+    , UserProfile
     )
 import           TamaTsuzura.Common.Document
     ( Document
@@ -209,7 +213,23 @@ type AuthApi
         :> Verb 'POST 204 '[JSON] (Headers '[Header "Set-Cookie" Text] NoContent)
       :<|> "me"
         :> SessionAuth
-        :> Get '[JSON] AuthSessionResponse
+        :> IsSecure
+        :> Header "Cookie" RawCookieHeader
+        :> Get '[JSON] (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
+      :<|> "profile"
+        :> SessionCsrfAuth
+        :> ReqBody '[JSON] UpdateProfileRequest
+        :> Put '[JSON] UserProfile
+      :<|> "password"
+        :> SessionCsrfAuth
+        :> IsSecure
+        :> ReqBody '[JSON] ChangePasswordRequest
+        :> Put '[JSON] (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
+      :<|> "sessions"
+        :> "revoke-all"
+        :> SessionCsrfAuth
+        :> IsSecure
+        :> Post '[JSON] (Headers '[Header "Set-Cookie" Text] RevokeSessionsResponse)
 
 -- | 文書コレクション配下 (@/api/documents...@) の Servant 型定義。
 type DocumentsApi

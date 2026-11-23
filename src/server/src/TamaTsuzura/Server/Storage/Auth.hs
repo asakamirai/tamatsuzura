@@ -21,7 +21,9 @@ module TamaTsuzura.Server.Storage.Auth
     , createUserWith
     , getUserById
     , getUserByUsername
+    , updateUserDisplayName
     , updateUserPassword
+    , changeUserPasswordAndRotateSession
     , deleteUserById
       -- * セッション永続化操作 (CGI 完全互換 SQLite バックエンド)
     , createSession
@@ -230,6 +232,35 @@ getUserByUsername handle uname =
                 :: IO [UserRow]
             pure (decodeOptionalUserRow ("username=" <> toText uname) rows)
 
+-- | 指定ユーザーの表示名を更新し、更新後の 'UserProfile' を返す。
+updateUserDisplayName ::
+       StorageHandle
+    -> UserId
+    -> Maybe DisplayName
+    -> IO (Either StorageError UserProfile)
+updateUserDisplayName handle uid mDisplayName = do
+    now <- getCurrentTime
+    catchSqliteErrors $
+        withImmediateTransaction handle.connection $ do
+            rows <- SQLite.query
+                handle.connection
+                "SELECT id, username, display_name, password_hash, created_at, updated_at\
+                \ FROM users WHERE id = ?"
+                (Only (toText uid))
+                :: IO [UserRow]
+            case decodeOptionalUserRow ("id=" <> toText uid) rows of
+                Left err            -> pure (Left err)
+                Right Nothing       -> pure (Left (UserNotFound uid))
+                Right (Just stored) -> do
+                    SQLite.execute
+                        handle.connection
+                        "UPDATE users SET display_name = ?, updated_at = ? WHERE id = ?"
+                        ( fmap toText mDisplayName
+                        , formatSqliteUtcTime (truncateToMicros now)
+                        , toText uid
+                        )
+                    pure (Right stored.profile { displayName = mDisplayName })
+
 -- | 指定ユーザーのパスワードハッシュを更新し、同一トランザクション内で全セッションを失効させる。
 updateUserPassword ::
        StorageHandle
@@ -256,6 +287,59 @@ updateUserPassword handle uid newPwHash = do
                         "DELETE FROM sessions WHERE user_id = ?"
                         (Only (toText uid))
                     pure (Right ())
+
+-- | 指定ユーザーのパスワードハッシュを更新し、既存全セッションを失効させたうえで
+-- 現在端末向けの新規セッション・CSRF トークンを単一の @BEGIN IMMEDIATE@ トランザクションで原子的に発行し、
+-- トランザクション内の最新 'UserProfile' と併せて返す。
+changeUserPasswordAndRotateSession ::
+       StorageHandle
+    -> UserId
+    -> PasswordHash
+    -> SessionTtlSeconds
+    -> IO (Either StorageError (UserProfile, SessionToken, StoredSession))
+changeUserPasswordAndRotateSession handle uid newPwHash ttl = do
+    rawToken <- generateSessionToken
+    eCsrf <- generateCsrfToken
+    case eCsrf of
+        Left err ->
+            pure (Left (CorruptedData ("Failed to generate CSRF token: " <> toText err)))
+        Right csrf -> do
+            now <- getCurrentTime
+            let created :: UTCTime
+                created = truncateToMicros now
+
+                expires :: UTCTime
+                expires = truncateToMicros (addUTCTime (sessionTtlDiffTime ttl) now)
+
+                tokenHashVal :: SessionTokenHash
+                tokenHashVal = hashSessionToken rawToken
+            catchSqliteErrors $
+                withImmediateTransaction handle.connection $ do
+                    rows <- SQLite.query
+                        handle.connection
+                        "SELECT id, username, display_name, password_hash, created_at, updated_at\
+                        \ FROM users WHERE id = ?"
+                        (Only (toText uid))
+                        :: IO [UserRow]
+                    case decodeOptionalUserRow ("id=" <> toText uid) rows of
+                        Left err            -> pure (Left err)
+                        Right Nothing       -> pure (Left (UserNotFound uid))
+                        Right (Just stored) -> do
+                            SQLite.execute
+                                handle.connection
+                                "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?"
+                                ( passwordHashToText newPwHash
+                                , formatSqliteUtcTime created
+                                , toText uid
+                                )
+                            SQLite.execute
+                                handle.connection
+                                "DELETE FROM sessions WHERE user_id = ?"
+                                (Only (toText uid))
+                            eSess <- insertSessionInTx handle.connection tokenHashVal uid csrf created expires
+                            pure $ case eSess of
+                                Left err    -> Left err
+                                Right sess  -> Right (stored.profile, rawToken, sess)
 
 -- | 指定ユーザーを削除する (所有文書・タグ・リビジョン・セッションは外部キーの ON DELETE CASCADE で一括削除)。
 deleteUserById ::

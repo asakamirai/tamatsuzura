@@ -1922,3 +1922,44 @@ body {
   background: var(--tt-surface-subtle);
   border-bottom: 1px solid var(--tt-border);
 }
+
+.tt-user-pill-btn {
+  cursor: pointer;
+  border: 1px solid var(--tt-border);
+  background: var(--tt-surface-subtle);
+  color: var(--tt-text);
+  font: inherit;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.tt-user-pill-btn:hover {
+  background: var(--tt-surface-muted);
+  border-color: var(--tt-primary);
+}
+
+.tt-account-modal {
+  max-width: 480px;
+  width: min(92vw, 480px);
+  max-height: 88vh;
+  overflow-y: auto;
+}
+
+.tt-account-section {
+  padding-top: 12px;
+  margin-top: 12px;
+  border-top: 1px solid var(--tt-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tt-account-section h3 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.tt-account-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}

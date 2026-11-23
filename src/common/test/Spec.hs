@@ -47,11 +47,14 @@ import           TamaTsuzura.Common.Api
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
+    , ChangePasswordRequest(..)
     , CsrfToken
     , DisplayName
     , LoginRequest(..)
     , Password
     , RegisterRequest(..)
+    , RevokeSessionsResponse(..)
+    , UpdateProfileRequest(..)
     , UserId
     , UserProfile(..)
     , Username
@@ -63,6 +66,7 @@ import           TamaTsuzura.Common.Auth
     , passwordByteLength
     , passwordCharLength
     , unsafePasswordText
+    , validateChangePasswordRequest
     , validateNewPassword
     , validateRegisterRequest
     )
@@ -272,6 +276,32 @@ spec = do
                 `shouldBe` Just healthOk
             (Aeson.decode "{\"status\":\"ok\",\"registration_enabled\":false}" :: Maybe HealthStatus)
                 `shouldBe` Just HealthStatus { status = "ok", registrationEnabled = False }
+
+    describe "Account management DTOs (UpdateProfileRequest, ChangePasswordRequest, RevokeSessionsResponse)" $ do
+        it "roundtrips UpdateProfileRequest, ChangePasswordRequest, and RevokeSessionsResponse through JSON and validates new password" $ do
+            disp <- either (fail . show) pure (mkDisplayName "アリス")
+            let updSet :: UpdateProfileRequest
+                updSet = UpdateProfileRequest { displayName = Just disp }
+                updClr :: UpdateProfileRequest
+                updClr = UpdateProfileRequest { displayName = Nothing }
+            Aeson.decode (Aeson.encode updSet) `shouldBe` Just updSet
+            Aeson.decode (Aeson.encode updClr) `shouldBe` Just updClr
+            (Aeson.decode "{}" :: Maybe UpdateProfileRequest) `shouldBe` Just updClr
+
+            curPw <- either (fail . show) pure (mkPassword "old-pass")
+            shortPw <- either (fail . show) pure (mkPassword "short77")
+            goodPw <- either (fail . show) pure (mkPassword "new-secret-123")
+            let badReq :: ChangePasswordRequest
+                badReq = ChangePasswordRequest { currentPassword = curPw, newPassword = shortPw }
+                goodReq :: ChangePasswordRequest
+                goodReq = ChangePasswordRequest { currentPassword = curPw, newPassword = goodPw }
+            validateChangePasswordRequest badReq `shouldSatisfy` isLeft
+            validateChangePasswordRequest goodReq `shouldBe` Right goodReq
+            Aeson.decode (Aeson.encode goodReq) `shouldBe` Just goodReq
+
+            let revResp :: RevokeSessionsResponse
+                revResp = RevokeSessionsResponse { revokedCount = 3 }
+            Aeson.decode (Aeson.encode revResp) `shouldBe` Just revResp
 
     describe "DocumentId validation and JSON" $ do
         it "accepts UUIDs and URL-safe ASCII identifiers up to max length" $ do

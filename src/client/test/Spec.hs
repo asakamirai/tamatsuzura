@@ -10,6 +10,7 @@ module Main
 
 import qualified Data.Aeson                           as Aeson
 import           Data.ByteString                      (ByteString)
+import qualified Data.ByteString                      as BS
 import qualified Data.ByteString.Lazy                 as LazyBS
 import           Data.IORef                           (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict                      as Map
@@ -80,7 +81,8 @@ import           TamaTsuzura.Client.Api
     , updateDocument
     )
 import           TamaTsuzura.Client.App
-    ( AuthFormMode(..)
+    ( AccountSettingsState(..)
+    , AuthFormMode(..)
     , AuthFormState(..)
     , AuthState(..)
     , ClientAction(..)
@@ -299,6 +301,7 @@ import           TamaTsuzura.Common.Auth
     , CsrfToken
     , LoginRequest(..)
     , RegisterRequest(..)
+    , RevokeSessionsResponse(..)
     , UserId
     , UserProfile(..)
     , mkCsrfToken
@@ -5437,6 +5440,134 @@ spec = do
             case sCanSwitchReg.authState of
                 AuthUnauthenticated f -> f.mode `shouldBe` AuthModeRegister
                 other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+    describe "M13 account settings modal (profile, password, revoke-all)" $ do
+        it "updates display name, handles password change (including wrong current_password without logout), and revokes all sessions" $ do
+            authBase <- mkAuthenticatedState
+            rotatedSession <- mkSampleAuthSession "user-alice" "alice" (Just "新アリス")
+            newCsrf <- expectRight (mkCsrfToken "99DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuZZ")
+            let rotatedWithNewCsrf :: AuthSessionResponse
+                rotatedWithNewCsrf = rotatedSession { csrfToken = newCsrf }
+            (env, _, _) <- mkMockClientEnv $ \ req ->
+                case (req.method, req.url) of
+                    (MethodPut, "/api/auth/profile") ->
+                        pure (Right (HttpResponse 200 (encodeStrict rotatedSession.user)))
+                    (MethodPut, "/api/auth/password") ->
+                        case req.body of
+                            Just b | BS.isInfixOf "wrong-cur" b ->
+                                pure (Right (HttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "bad current" (Just "current_password")))))
+                            _ ->
+                                pure (Right (HttpResponse 200 (encodeStrict rotatedWithNewCsrf)))
+                    (MethodPost, "/api/auth/sessions/revoke-all") ->
+                        pure (Right (HttpResponse 200 (encodeStrict (RevokeSessionsResponse 2))))
+                    _ -> pure (Left ("unexpected: " <> req.url))
+
+            -- 1. Open modal and verify HTML renders account settings dialog
+            (sOpen, _) <- runUpdateStep env ToggleAccountSettings authBase
+            sOpen.accountSettings.accountModalOpen `shouldBe` True
+            sOpen.accountSettings.accountDisplayNameInput `shouldBe` "アリス"
+            let modalHtml :: Text
+                modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sOpen (viewClient jaMessages sOpen)))
+            modalHtml `shouldSatisfy` Txt.isInfixOf "tt-account-modal"
+
+            -- 2. Update display name
+            (sProf, _) <- runActionQueue env [InputAccountDisplayName "新アリス", SubmitAccountProfile] sOpen
+            fmap (fmap toText . (.user.displayName)) (currentAuthSession sProf) `shouldBe` Just (Just "新アリス")
+            sProf.statusNotice `shouldBe` Just jaMessages.noticeProfileUpdated
+
+            -- 3. Wrong current password returns 401 field="current_password" and does NOT log out
+            (sBadPw, _) <- runActionQueue env
+                [ InputCurrentPassword "wrong-cur"
+                , InputNewPassword "new-secret-pass-1"
+                , InputNewPasswordConfirm "new-secret-pass-1"
+                , SubmitChangePassword
+                ]
+                sProf
+            currentAuthSession sBadPw `shouldSatisfy` isJust
+            sBadPw.accountSettings.panelError `shouldBe` Just jaMessages.errCurrentPasswordIncorrect
+
+            -- 4. Valid password change updates csrfToken and clears password inputs
+            (sGoodPw, _) <- runActionQueue env
+                [ InputCurrentPassword "correct-cur"
+                , InputNewPassword "new-secret-pass-1"
+                , InputNewPasswordConfirm "new-secret-pass-1"
+                , SubmitChangePassword
+                ]
+                sBadPw
+            fmap (.csrfToken) (currentAuthSession sGoodPw) `shouldBe` Just newCsrf
+            sGoodPw.accountSettings.currentPasswordInput `shouldBe` ""
+            sGoodPw.accountSettings.newPasswordInput `shouldBe` ""
+            sGoodPw.statusNotice `shouldBe` Just jaMessages.noticePasswordChanged
+
+            -- 5. ConfirmRevokeAllSessions logs out to AuthUnauthenticated
+            (sRevoked, _) <- runActionQueue env [RequestRevokeAllSessions, ConfirmRevokeAllSessions] sGoodPw
+            case sRevoked.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+            sRevoked.statusNotice `shouldBe` Just jaMessages.noticeAllSessionsRevoked
+
+        it "redacts AccountSettingsState passwords, validates client inputs, blocks close while busy, logs out on true 401, and disables button in AuthOfflineCached" $ do
+            authBase <- mkAuthenticatedState
+            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "session expired" Nothing)))))
+
+            -- Show redacts password inputs
+            (sTyped, _) <- runActionQueue env
+                [ ToggleAccountSettings
+                , InputCurrentPassword "super-secret-cur"
+                , InputNewPassword "super-secret-new"
+                , InputNewPasswordConfirm "different-new"
+                ]
+                authBase
+            let shownAcc :: Text
+                shownAcc = Txt.pack (show sTyped.accountSettings)
+            shownAcc `shouldSatisfy` (not . Txt.isInfixOf "super-secret-cur")
+            shownAcc `shouldSatisfy` (not . Txt.isInfixOf "super-secret-new")
+            shownAcc `shouldSatisfy` (not . Txt.isInfixOf "different-new")
+
+            -- Client-side validation: password mismatch, short password, control-char display name
+            (sMismatch, _) <- runUpdateStep env SubmitChangePassword sTyped
+            sMismatch.accountSettings.panelError `shouldBe` Just jaMessages.valPasswordMismatch
+
+            (sShortPw, _) <- runActionQueue env [InputNewPassword "short77", InputNewPasswordConfirm "short77", SubmitChangePassword] sTyped
+            sShortPw.accountSettings.panelError `shouldSatisfy` isJust
+
+            (sBadDisp, _) <- runActionQueue env [InputAccountDisplayName "bad\nname", SubmitAccountProfile] sTyped
+            sBadDisp.accountSettings.panelError `shouldSatisfy` isJust
+
+            -- Closing modal clears passwords, but closing while busy is blocked
+            let sBusy :: ClientState
+                sBusy = sTyped { accountSettings = sTyped.accountSettings { isSavingProfile = True } }
+            (sStillOpen, _) <- runUpdateStep env ToggleAccountSettings sBusy
+            sStillOpen.accountSettings.accountModalOpen `shouldBe` True
+
+            (sClosed, _) <- runUpdateStep env ToggleAccountSettings sTyped
+            sClosed.accountSettings.accountModalOpen `shouldBe` False
+            sClosed.accountSettings.currentPasswordInput `shouldBe` ""
+
+            -- True session-expired 401 (field = Nothing) on PUT /api/auth/password logs out
+            (sExpired, _) <- runActionQueue env
+                [ ToggleAccountSettings
+                , InputCurrentPassword "valid-cur"
+                , InputNewPassword "valid-new-123"
+                , InputNewPasswordConfirm "valid-new-123"
+                , SubmitChangePassword
+                ]
+                authBase
+            case sExpired.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated on session-expired 401, got: " <> show other)
+
+            -- AuthOfflineCached renders span.tt-user-pill without tt-user-pill-btn
+            let offlineAuthSt :: ClientState
+                offlineAuthSt = authBase
+                    { authState = case authBase.authState of
+                        AuthAuthenticated sess -> AuthOfflineCached sess.user
+                        other                  -> other
+                    }
+                offlineHtml :: Text
+                offlineHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () offlineAuthSt (viewClient jaMessages offlineAuthSt)))
+            offlineHtml `shouldSatisfy` Txt.isInfixOf "tt-user-pill"
+            offlineHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-user-pill-btn")
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

@@ -30,6 +30,9 @@ module TamaTsuzura.Client.Api
     , buildLoginRequest
     , buildLogoutRequest
     , buildGetCurrentUserRequest
+    , buildUpdateProfileRequest
+    , buildChangePasswordRequest
+    , buildRevokeAllSessionsRequest
     , buildListDocumentsRequest
     , buildCreateDocumentRequest
     , buildGetDocumentRequest
@@ -51,6 +54,9 @@ module TamaTsuzura.Client.Api
     , loginUser
     , logoutUser
     , getCurrentUser
+    , updateUserProfile
+    , changeUserPassword
+    , revokeAllSessions
       -- * 文書 REST API クライアント操作
     , fetchHealth
     , listDocuments
@@ -102,9 +108,14 @@ import           TamaTsuzura.Common.Api
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse
+    , ChangePasswordRequest
     , CsrfToken
     , LoginRequest
     , RegisterRequest
+    , RevokeSessionsResponse
+    , UpdateProfileRequest
+    , UserProfile
+    , validateChangePasswordRequest
     , validateRegisterRequest
     )
 import           TamaTsuzura.Common.Document   (Document, DocumentId, RevisionNumber)
@@ -390,6 +401,39 @@ buildGetCurrentUserRequest base = HttpRequest
     , body    = Nothing
     }
 
+-- | @PUT /api/auth/profile@ のリクエストを CSRF ヘッダ付きで構築する。
+buildUpdateProfileRequest :: ApiBaseUrl -> CsrfToken -> UpdateProfileRequest -> HttpRequest
+buildUpdateProfileRequest base csrf req = HttpRequest
+    { method  = MethodPut
+    , url     = endpointUrl base "/api/auth/profile"
+    , headers = withCsrfHeader csrf jsonBodyHeaders
+    , body    = Just (encodeJsonBody req)
+    }
+
+-- | @PUT /api/auth/password@ のリクエストをドメイン検証・CSRF ヘッダ付きで構築する。
+buildChangePasswordRequest ::
+       ApiBaseUrl
+    -> CsrfToken
+    -> ChangePasswordRequest
+    -> Either ValidationError HttpRequest
+buildChangePasswordRequest base csrf req = do
+    validated <- validateChangePasswordRequest req
+    Right HttpRequest
+        { method  = MethodPut
+        , url     = endpointUrl base "/api/auth/password"
+        , headers = withCsrfHeader csrf jsonBodyHeaders
+        , body    = Just (encodeJsonBody validated)
+        }
+
+-- | @POST /api/auth/sessions/revoke-all@ のリクエストを CSRF ヘッダ付きで構築する。
+buildRevokeAllSessionsRequest :: ApiBaseUrl -> CsrfToken -> HttpRequest
+buildRevokeAllSessionsRequest base csrf = HttpRequest
+    { method  = MethodPost
+    , url     = endpointUrl base "/api/auth/sessions/revoke-all"
+    , headers = withCsrfHeader csrf acceptJsonHeaders
+    , body    = Nothing
+    }
+
 -- | @GET /api/documents@ のリクエストを構築する。
 buildListDocumentsRequest :: ApiBaseUrl -> DocumentListQuery -> HttpRequest
 buildListDocumentsRequest base query = HttpRequest
@@ -593,6 +637,23 @@ logoutUser client csrf =
 getCurrentUser :: ApiClient -> IO (Either ApiClientError AuthSessionResponse)
 getCurrentUser client =
     executeRequest client (buildGetCurrentUserRequest client.baseUrl) (parseJsonResponse 200)
+
+-- | 表示名プロフィール更新 (@PUT /api/auth/profile@) を実行する。
+updateUserProfile :: ApiClient -> CsrfToken -> UpdateProfileRequest -> IO (Either ApiClientError UserProfile)
+updateUserProfile client csrf req =
+    executeRequest client (buildUpdateProfileRequest client.baseUrl csrf req) (parseJsonResponse 200)
+
+-- | パスワード変更と他端末セッション失効 (@PUT /api/auth/password@) を実行する。
+changeUserPassword :: ApiClient -> CsrfToken -> ChangePasswordRequest -> IO (Either ApiClientError AuthSessionResponse)
+changeUserPassword client csrf req =
+    case buildChangePasswordRequest client.baseUrl csrf req of
+        Left vErr     -> pure (Left (ClientValidationError vErr))
+        Right httpReq -> executeRequest client httpReq (parseJsonResponse 200)
+
+-- | 全端末セッション強制失効 (@POST /api/auth/sessions/revoke-all@) を実行する。
+revokeAllSessions :: ApiClient -> CsrfToken -> IO (Either ApiClientError RevokeSessionsResponse)
+revokeAllSessions client csrf =
+    executeRequest client (buildRevokeAllSessionsRequest client.baseUrl csrf) (parseJsonResponse 200)
 
 -- | ヘルスチェック (@GET /api/health@) を実行する。
 fetchHealth :: ApiClient -> IO (Either ApiClientError HealthStatus)

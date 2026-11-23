@@ -62,6 +62,7 @@ import           TamaTsuzura.Server.Storage.Auth
     ( AuthenticatedSession(..)
     , StoredSession(..)
     , StoredUser(..)
+    , changeUserPasswordAndRotateSession
     , createSession
     , createSessionWith
     , createUser
@@ -82,6 +83,7 @@ import           TamaTsuzura.Server.Storage.Auth
     , purgeExpiredSessionsAt
     , sessionTtlSecondsValue
     , touchSessionAt
+    , updateUserDisplayName
     , updateUserPassword
     )
 import           TamaTsuzura.Server.Storage.Schema (currentSchemaVersion)
@@ -386,8 +388,26 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             -- Missing user returns UserNotFound
             eMissingUpd <- withStorage cfg (\ h -> updateUserPassword h missingUid h2)
             eMissingUpd `shouldBe` Left (UserNotFound missingUid)
+            eMissingDisp <- withStorage cfg (\ h -> updateUserDisplayName h missingUid Nothing)
+            eMissingDisp `shouldBe` Left (UserNotFound missingUid)
+            eMissingRot <- withStorage cfg (\ h -> changeUserPasswordAndRotateSession h missingUid h2 defaultSessionTtlSeconds)
+            eMissingRot `shouldBe` Left (UserNotFound missingUid)
             eMissingDel <- withStorage cfg (`deleteUserById` missingUid)
             eMissingDel `shouldBe` Left (UserNotFound missingUid)
+
+            -- updateUserDisplayName sets and clears display_name
+            d1 <- mustRight (mkDisplayName "表示名A")
+            profSet <- mustRight =<< withStorage cfg (\ h -> updateUserDisplayName h uid (Just d1))
+            profSet.displayName `shouldBe` Just d1
+            (rotProf, rotTok, _) <- mustRight =<< withStorage cfg (\ h ->
+                changeUserPasswordAndRotateSession h uid h2 defaultSessionTtlSeconds)
+            rotProf.displayName `shouldBe` Just d1
+            mOldAfterRot <- mustRight =<< withStorage cfg (`lookupValidSession` rawTok)
+            mOldAfterRot `shouldBe` Nothing
+            mNewAfterRot <- mustRight =<< withStorage cfg (`lookupValidSession` rotTok)
+            mNewAfterRot `shouldSatisfy` isJust
+            profClr <- mustRight =<< withStorage cfg (\ h -> updateUserDisplayName h uid Nothing)
+            profClr.displayName `shouldBe` Nothing
 
             -- updateUserPassword updates hash and revokes all sessions
             () <- mustRight =<< withStorage cfg (\ h -> updateUserPassword h uid h2)

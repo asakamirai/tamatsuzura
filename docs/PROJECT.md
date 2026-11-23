@@ -37,7 +37,7 @@
 
 ### M13: セルフホスト実運用・アカウント管理・セキュリティ強化
 - [x] Phase 1: クローズド運用向け管理 CLI（ユーザー作成・パスワードリセット・アカウント削除・期限切れセッション掃除）および `/api/health` 登録可否通知＋認証 UI 連動
-- [ ] Phase 2: ユーザー向けアカウント・セッション管理（パスワード変更・表示名変更・全端末セッション強制失効 `deleteUserSessions`・スライディングセッション延長 `touchSessionAt`・OpenAPI/UI 接続）
+- [x] Phase 2: ユーザー向けアカウント・セッション管理（パスワード変更・表示名変更・全端末セッション強制失効 `deleteUserSessions`・スライディングセッション延長 `touchSessionAt`・OpenAPI/UI 接続）
 - [ ] Phase 3: セキュリティ・運用保守強化（認証ボディ上限分離＆ブルートフォース制限、HTTP セキュリティヘッダ、Cookie `Path`/`X-Forwarded-Port`、SQLite オンラインバックアップ＆ジャーナルモード選択、`setup.sh` 掃除＆`&` エスケープ、Warp バインド指定＆ETag、CGI JSON 500 保護）
 
 ※ マイルストーンの新規追加や調整は Antigravity スキル `add-milestone` を利用してください。

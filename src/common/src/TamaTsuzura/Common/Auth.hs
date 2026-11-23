@@ -25,6 +25,10 @@ module TamaTsuzura.Common.Auth
     , RegisterRequest(..)
     , validateRegisterRequest
     , LoginRequest(..)
+    , UpdateProfileRequest(..)
+    , ChangePasswordRequest(..)
+    , validateChangePasswordRequest
+    , RevokeSessionsResponse(..)
     , AuthSessionResponse(..)
     ) where
 
@@ -355,6 +359,65 @@ instance FromJSON AuthSessionResponse where
         AuthSessionResponse
             <$> obj Aeson..: "user"
             <*> obj Aeson..: "csrf_token"
+
+-- | プロフィール更新 API (@PUT /api/auth/profile@) のリクエスト DTO。
+-- @display_name@ を @null@ または省略で送信すると表示名を未設定へ戻す。
+newtype UpdateProfileRequest = UpdateProfileRequest
+    { displayName :: Maybe DisplayName
+      -- ^ 更新後の表示名 ('Nothing' で表示名をクリア)
+    } deriving (Eq, Show)
+
+instance ToJSON UpdateProfileRequest where
+    toJSON req = Aeson.object
+        [ "display_name" Aeson..= req.displayName
+        ]
+
+instance FromJSON UpdateProfileRequest where
+    parseJSON = Aeson.withObject "UpdateProfileRequest" $ \ obj ->
+        UpdateProfileRequest
+            <$> obj Aeson..:? "display_name"
+
+-- | パスワード変更 API (@PUT /api/auth/password@) のリクエスト DTO。
+data ChangePasswordRequest = ChangePasswordRequest
+    { currentPassword :: !Password
+      -- ^ 本人確認用の現在のパスワード
+    , newPassword     :: !Password
+      -- ^ 新しいパスワード ('validateChangePasswordRequest' で最小長を検証する)
+    } deriving (Eq, Show)
+
+instance ToJSON ChangePasswordRequest where
+    toJSON req = Aeson.object
+        [ "current_password" Aeson..= req.currentPassword
+        , "new_password"     Aeson..= req.newPassword
+        ]
+
+instance FromJSON ChangePasswordRequest where
+    parseJSON = Aeson.withObject "ChangePasswordRequest" $ \ obj ->
+        ChangePasswordRequest
+            <$> obj Aeson..: "current_password"
+            <*> obj Aeson..: "new_password"
+
+-- | パスワード変更リクエストの新しいパスワード強度要件 (最小 'minPasswordLength' 文字) を検証する。
+validateChangePasswordRequest :: ChangePasswordRequest -> Either ValidationError ChangePasswordRequest
+validateChangePasswordRequest req = do
+    _ <- validateNewPassword req.newPassword
+    Right req
+
+-- | 全端末セッション強制失効 API (@POST /api/auth/sessions/revoke-all@) のレスポンス DTO。
+newtype RevokeSessionsResponse = RevokeSessionsResponse
+    { revokedCount :: Int
+      -- ^ 失効させたセッション件数
+    } deriving (Eq, Show)
+
+instance ToJSON RevokeSessionsResponse where
+    toJSON res = Aeson.object
+        [ "revoked_count" Aeson..= res.revokedCount
+        ]
+
+instance FromJSON RevokeSessionsResponse where
+    parseJSON = Aeson.withObject "RevokeSessionsResponse" $ \ obj ->
+        RevokeSessionsResponse
+            <$> obj Aeson..: "revoked_count"
 
 isUrlSafeAsc :: Char -> Bool
 isUrlSafeAsc ch =
