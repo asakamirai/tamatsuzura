@@ -73,6 +73,8 @@ import           TamaTsuzura.Server.Storage.Auth
     , changeUserPasswordAndRotateSession
     , checkLoginRateLimit
     , checkLoginRateLimitAt
+    , releaseRateLimitSuccessAt
+    , reserveRateLimitsAt
     , checkRateLimitsAt
     , clearLoginRateLimit
     , createSession
@@ -98,6 +100,7 @@ import           TamaTsuzura.Server.Storage.Auth
     , rateLimitBackoffSecondsWithThreshold
     , recordLoginFailure
     , recordLoginFailureAt
+    , recordRateLimitFailureWithThreshold
     , recordRateLimitFailureWithThresholdAt
     , sessionTtlSecondsValue
     , touchSessionAt
@@ -590,6 +593,9 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                 `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminListUsers }
             parseAdminArgs ["unlock-user", "--username", "alice"]
                 `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminUnlockUser "alice" }
+            parseAdminArgs ["unlock-ip", "--ip", "203.0.113.10"]
+                `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminUnlockIp "203.0.113.10" }
+            parseAdminArgs ["unlock-ip", "--ip", "  "] `shouldSatisfy` isLeft
             parseAdminArgs ["purge-rate-limits"]
                 `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminPurgeRateLimits }
             parseAdminArgs ["purge-trash"]
@@ -624,6 +630,64 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             lockedAfter `shouldBe` Nothing
             otherStillLocked <- mustRight =<< withStorage cfg (`checkLoginRateLimit` otherLikeKey)
             otherStillLocked `shouldSatisfy` isJust
+
+            -- M20 Phase 2: unlock-ip clears exact IP keys (including pwchange and case-insensitive IPv6)
+            -- without wildcard/prefix/suffix collisions against other IPs
+            let ipTarget :: Text
+                ipTarget = "203.0.113.4"
+                ipPrefixCollision :: Text
+                ipPrefixCollision = "203.0.113.42"
+                ipv6Target :: Text
+                ipv6Target = "fe80::1"
+                ipv6SuffixCollision :: Text
+                ipv6SuffixCollision = "2001:db8:fe80::1"
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("login-ip:" <> ipTarget))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("register-ip:" <> ipTarget))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("login:alice:" <> ipTarget))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("pwchange:alice:" <> ipTarget))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("login:alice:" <> ipPrefixCollision))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("login-ip:" <> ipv6Target))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("login:alice:" <> ipv6Target))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("login:alice:" <> ipv6SuffixCollision))
+
+            unlockIpMsg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminUnlockIp ipTarget)
+            unlockIpMsg `shouldSatisfy` Txt.isInfixOf "cleared 4"
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("login-ip:" <> ipTarget))) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("register-ip:" <> ipTarget))) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("login:alice:" <> ipTarget))) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("pwchange:alice:" <> ipTarget))) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("login:alice:" <> ipPrefixCollision))) >>= (`shouldSatisfy` isJust)
+
+            unlockIpv6Msg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminUnlockIp "FE80::1")
+            unlockIpv6Msg `shouldSatisfy` Txt.isInfixOf "cleared 2"
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("login-ip:" <> ipv6Target))) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("login:alice:" <> ipv6Target))) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("login:alice:" <> ipv6SuffixCollision))) >>= (`shouldSatisfy` isJust)
+
+            -- M20 Phase 2: reserveRateLimitsAt enforces pre-Argon2id lockout atomically and releaseRateLimitSuccessAt
+            -- does not leave an IP re-locked when a valid login succeeds after an expired IP lockout
+            let tRes :: UTCTime
+                tRes = utcAt 2026 3 10 14 0 0 0
+                tAfterExpiry :: UTCTime
+                tAfterExpiry = utcAt 2026 3 10 14 1 0 0
+                rUserKey :: Text
+                rUserKey = "login:burst_u:198.51.100.77"
+                rIpKey :: Text
+                rIpKey = "login-ip:198.51.100.77"
+            r1 <- mustRight =<< withStorage cfg (\ h -> reserveRateLimitsAt h [(rUserKey, 2), (rIpKey, 2)] tRes)
+            r1 `shouldBe` Nothing
+            r2 <- mustRight =<< withStorage cfg (\ h -> reserveRateLimitsAt h [(rUserKey, 2), (rIpKey, 2)] tRes)
+            r2 `shouldBe` Nothing
+            r3 <- mustRight =<< withStorage cfg (\ h -> reserveRateLimitsAt h [(rUserKey, 2), (rIpKey, 2)] tRes)
+            r3 `shouldSatisfy` isJust
+            -- After lock expires, next attempt reserves (count 2 -> 3, sets future locked_until), then valid login releases it
+            r4 <- mustRight =<< withStorage cfg (\ h -> reserveRateLimitsAt h [(rUserKey, 2), (rIpKey, 2)] tAfterExpiry)
+            r4 `shouldBe` Nothing
+            () <- mustRight =<< withStorage cfg (\ h -> releaseRateLimitSuccessAt h rUserKey rIpKey tAfterExpiry)
+            rUserAfter <- mustRight =<< withStorage cfg (\ h -> checkLoginRateLimitAt h rUserKey tAfterExpiry)
+            rUserAfter `shouldBe` Nothing
+            rIpAfter <- mustRight =<< withStorage cfg (\ h -> checkLoginRateLimitAt h rIpKey tAfterExpiry)
+            rIpAfter `shouldBe` Nothing
 
             -- reset-password also clears active rate limits
             mapM_ (\ _ -> mustRight =<< withStorage cfg (`recordLoginFailure` lockKey)) ([1 .. 5] :: [Int])

@@ -15,6 +15,7 @@ module TamaTsuzura.Server.Admin
     ) where
 
 import           Control.Exception                (IOException, try)
+import qualified Data.Char                        as Char
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
 import           Data.Time.Format                 (defaultTimeLocale, formatTime)
@@ -46,6 +47,7 @@ import           TamaTsuzura.Server.Storage.Auth
     , listUsers
     , purgeExpiredRateLimits
     , purgeExpiredSessions
+    , unlockIpRateLimits
     , unlockUserRateLimits
     , updateUserPassword
     )
@@ -75,6 +77,8 @@ data AdminCommand
       -- ^ 登録済みユーザー一覧の表示
     | AdminUnlockUser !Text
       -- ^ 指定ユーザーのレート制限ロックを強制解除 (username)
+    | AdminUnlockIp !Text
+      -- ^ 指定 IP アドレスに紐づくレート制限ロックを強制解除 (ip)
     | AdminPurgeSessions
       -- ^ 期限切れセッションの一括掃除
     | AdminPurgeRateLimits
@@ -104,6 +108,7 @@ adminUsageText = Txt.unlines
     , "  reset-password    --username <name> (--password-stdin | --password <pw>)"
     , "  delete-user       --username <name>"
     , "  unlock-user       --username <name>"
+    , "  unlock-ip         --ip <addr>"
     , "  purge-sessions"
     , "  purge-rate-limits"
     , "  purge-trash       [--older-than-days <0..3650>] (default: 30)"
@@ -132,6 +137,9 @@ parseAdminArgs rawArgs = do
             Right AdminOptions { dbPathOverride = mDbPath, command = cmd }
         ("unlock-user" : subArgs) -> do
             cmd <- parseUnlockUser subArgs Nothing
+            Right AdminOptions { dbPathOverride = mDbPath, command = cmd }
+        ("unlock-ip" : subArgs) -> do
+            cmd <- parseUnlockIp subArgs Nothing
             Right AdminOptions { dbPathOverride = mDbPath, command = cmd }
         ["purge-sessions"] ->
             Right AdminOptions { dbPathOverride = mDbPath, command = AdminPurgeSessions }
@@ -239,6 +247,20 @@ parseAdminArgs rawArgs = do
     parseUnlockUser (flag : _) _ =
         Left ("Unknown or incomplete option for unlock-user: " <> Txt.pack flag)
 
+    parseUnlockIp :: [String] -> Maybe Text -> Either Text AdminCommand
+    parseUnlockIp [] (Just ip) = Right (AdminUnlockIp ip)
+    parseUnlockIp [] Nothing   = Left "unlock-ip requires --ip <addr>"
+    parseUnlockIp ("--ip" : _ : _) (Just _) =
+        Left "Duplicate option: --ip"
+    parseUnlockIp ("--ip" : rawIp : xs) Nothing =
+        let trimmed :: Text
+            trimmed = Txt.toLower (Txt.strip (Txt.pack rawIp))
+        in  if Txt.null trimmed || Txt.any (\ c -> Char.isSpace c || Char.isControl c) trimmed
+                then Left "--ip must be a non-empty address without whitespace or control characters"
+                else parseUnlockIp xs (Just trimmed)
+    parseUnlockIp (flag : _) _ =
+        Left ("Unknown or incomplete option for unlock-ip: " <> Txt.pack flag)
+
     parsePurgeTrash :: [String] -> Maybe Int -> Either Text AdminCommand
     parsePurgeTrash [] Nothing     = Right (AdminPurgeTrash 30)
     parsePurgeTrash [] (Just days) = Right (AdminPurgeTrash days)
@@ -341,6 +363,17 @@ runAdminCommand storageCfg hashParams readStdinPw cmd = case cmd of
                     Left storageErr -> Left (formatStorageErr storageErr)
                     Right count ->
                         Right ("Unlocked @" <> toText uname <> " (cleared " <> Txt.pack (show count) <> " rate-limit record(s))")
+    AdminUnlockIp rawIp ->
+        let ip :: Text
+            ip = Txt.toLower (Txt.strip rawIp)
+        in  if Txt.null ip || Txt.any (\ c -> Char.isSpace c || Char.isControl c) ip
+                then pure (Left "--ip must be a non-empty address without whitespace or control characters")
+                else do
+                    eRes <- withStorage storageCfg (`unlockIpRateLimits` ip)
+                    pure $ case eRes of
+                        Left storageErr -> Left (formatStorageErr storageErr)
+                        Right count ->
+                            Right ("Unlocked IP " <> ip <> " (cleared " <> Txt.pack (show count) <> " rate-limit record(s))")
     AdminPurgeSessions -> do
         eRes <- withStorage storageCfg purgeExpiredSessions
         pure $ case eRes of

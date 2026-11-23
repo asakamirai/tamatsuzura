@@ -127,6 +127,7 @@ import           TamaTsuzura.Server.Auth.Crypto
     , hashPasswordWithSalt
     , hashSessionToken
     , mkSessionToken
+    , passwordHashToText
     , verifyPassword
     )
 import           TamaTsuzura.Server.Auth.Middleware
@@ -174,6 +175,8 @@ import           TamaTsuzura.Server.Storage.Auth
     , recordLoginFailure
     , recordRateLimitFailureWithThreshold
     , registerUserWithSession
+    , releaseRateLimitSuccess
+    , reserveRateLimits
     , rotateLoginSession
     , updateUserDisplayName
     )
@@ -596,25 +599,29 @@ handleLogin authCfg storageRunner isSec mCookieHdr mClientIp req = do
 
         ipOnlyKey :: Text
         ipOnlyKey = "login-ip:" <> clientIp
-    enforceRateLimits storageRunner [userIpKey, ipOnlyKey]
+
+    -- CGI 同時バーストによる並列 Argon2id DoS を防ぐため、検証前にレート制限を原子的予約・検査する
+    mRetryAfter <- runStorage storageRunner (\ h -> reserveRateLimits h [(userIpKey, 5), (ipOnlyKey, 20)])
+    case mRetryAfter of
+        Just retryAfterSec ->
+            Servant.throwError (rateLimitedServerError retryAfterSec)
+        Nothing -> pure ()
 
     mStoredUser <- runStorage storageRunner (`getUserByUsername` req.username)
     storedUser <- case mStoredUser of
         Nothing -> do
-            -- 未登録ユーザーでも同一パラメータの Argon2id 計算を実行して応答時間の差によるユーザー列挙を抑制する
-            _ <- liftIO (evaluate (hashPasswordWithSalt authCfg.passwordHashParams dummyTimingSalt req.password))
-            _ <- runStorage storageRunner (`recordLoginFailure` userIpKey)
-            _ <- runStorage storageRunner (\ h -> recordRateLimitFailureWithThreshold h 20 ipOnlyKey)
+            -- 未登録ユーザーでも同一パラメータの Argon2id 計算を正格評価してユーザー列挙を抑制する
+            let dummyHashResult = hashPasswordWithSalt authCfg.passwordHashParams dummyTimingSalt req.password
+            _ <- liftIO $ evaluate $ case dummyHashResult of
+                Right h  -> Txt.length (passwordHashToText h)
+                Left err -> Txt.length (toText err)
             Servant.throwError (apiErrorToServerError invalidCredentialsError)
         Just userRec ->
             if verifyPassword req.password userRec.passwordHash
                 then pure userRec
-                else do
-                    _ <- runStorage storageRunner (`recordLoginFailure` userIpKey)
-                    _ <- runStorage storageRunner (\ h -> recordRateLimitFailureWithThreshold h 20 ipOnlyKey)
-                    Servant.throwError (apiErrorToServerError invalidCredentialsError)
+                else Servant.throwError (apiErrorToServerError invalidCredentialsError)
 
-    () <- runStorage storageRunner (`clearLoginRateLimit` userIpKey)
+    () <- runStorage storageRunner (\ h -> releaseRateLimitSuccess h userIpKey ipOnlyKey)
 
     let mOldSessionHash :: Maybe SessionTokenHash
         mOldSessionHash = extractPreviousSessionHash authCfg.cookieName mCookieHdr
@@ -726,18 +733,21 @@ enforceRateLimits :: StorageRunner -> [Text] -> Handler ()
 enforceRateLimits storageRunner keys = do
     mRetryAfter <- runStorage storageRunner (`checkRateLimits` keys)
     case mRetryAfter of
-        Just retrySec ->
-            let baseErr :: Servant.ServerError
-                baseErr = apiErrorToServerError ApiError
-                    { code    = ErrRateLimited
-                    , message = "Too many attempts. Please retry later."
-                    , field   = Nothing
-                    }
-            in  Servant.throwError baseErr
-                    { Servant.errHeaders =
-                        ("Retry-After", BS8.pack (show retrySec)) : Servant.errHeaders baseErr
-                    }
-        Nothing -> pure ()
+        Just retrySec -> Servant.throwError (rateLimitedServerError retrySec)
+        Nothing       -> pure ()
+
+rateLimitedServerError :: Int -> Servant.ServerError
+rateLimitedServerError retrySec =
+    let baseErr :: Servant.ServerError
+        baseErr = apiErrorToServerError ApiError
+            { code    = ErrRateLimited
+            , message = "Too many attempts. Please retry later."
+            , field   = Nothing
+            }
+    in  baseErr
+            { Servant.errHeaders =
+                ("Retry-After", BS8.pack (show retrySec)) : Servant.errHeaders baseErr
+            }
 
 handleRevokeAllSessions ::
        AuthConfig

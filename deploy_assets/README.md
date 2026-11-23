@@ -110,8 +110,9 @@ printf '%s\n' 'StrongPassword123!' | <INTERNAL_DIR>/bin/tamatsuzura-admin create
 # パスワード強制リセット (全セッション失効＋レート制限ロック自動解除)
 printf '%s\n' 'NewStrongPassword123!' | <INTERNAL_DIR>/bin/tamatsuzura-admin reset-password --username alice --password-stdin
 
-# ロック解除 / 期限切れ掃除 / バックアップ (出力ファイルは自動で 0600 に保護)
+# ロック解除 (ユーザー / IP) / 期限切れ掃除 / バックアップ (出力ファイルは自動で 0600 に保護)
 <INTERNAL_DIR>/bin/tamatsuzura-admin unlock-user --username alice
+<INTERNAL_DIR>/bin/tamatsuzura-admin unlock-ip --ip 203.0.113.10
 <INTERNAL_DIR>/bin/tamatsuzura-admin purge-sessions
 <INTERNAL_DIR>/bin/tamatsuzura-admin purge-rate-limits
 <INTERNAL_DIR>/bin/tamatsuzura-admin purge-trash --older-than-days 30

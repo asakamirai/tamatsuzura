@@ -1007,6 +1007,26 @@
 
 ---
 
+### MT-33: 管理 CLI 対話 `--password-stdin` のエコー抑止と `unlock-ip` 運用（M20 Phase 2）
+
+**目的**: `tamatsuzura-admin` の `--password-stdin` を対話端末（TTY）から直接実行した際にパスワードプロンプトが表示され入力文字がエコーバックされず Enter 1 回で完了すること（およびパイプ入力互換が維持されること）、および `unlock-ip --ip <addr>` で IP ロックを解除できることを確認する。
+
+**前提条件**:
+- `tamatsuzura-admin` バイナリがビルド済みであること。
+
+**手順と確認項目**:
+1. **対話 TTY での `--password-stdin`**:
+   - 端末から `tamatsuzura-admin --db-path ./tmp-mt33.sqlite3 create-user --username ttyuser --password-stdin` を実行する。
+   - 確認項目: 標準エラーへ `Password: ` プロンプトが表示され、パスワード入力中に画面へ文字がエコーバックされず、Enter 1 回でユーザーが作成され、終了後に端末エコーが正常に復元されていること。
+2. **パイプ入力での `--password-stdin` と `unlock-ip`**:
+   - `printf '%s\n' 'NewPass12345!' | tamatsuzura-admin --db-path ./tmp-mt33.sqlite3 reset-password --username ttyuser --password-stdin` がプロンプトを出さずに成功すること。
+   - `tamatsuzura-admin --db-path ./tmp-mt33.sqlite3 unlock-ip --ip 203.0.113.10` が正常終了し、解除件数を表示すること（対象 IP のロックが無い場合は `cleared 0 rate-limit record(s)`）。
+   - 検証完了後、一時ファイル `./tmp-mt33.sqlite3*` を削除する。
+
+**再実施が必要になる変更**: `src/server/app/AdminMain.hs`、`TamaTsuzura.Server.Admin`、`TamaTsuzura.Server.Storage.Auth` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

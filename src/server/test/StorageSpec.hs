@@ -1187,7 +1187,7 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
                 }
             (bobCreated.id /= created1.id) `shouldBe` True
 
-            -- 2. Metadata-only update keeps revision at r1 while advancing updated_at; stale base_updated_at returns RevisionConflict
+            -- 2. Metadata-only update keeps revision at r1 while advancing updated_at; stale base_updated_at returns UpdatedAtConflict
             doc0 <- seedDoc storage aliceId "doc-meta-lock" t1 "メタロック" "本文" (Just "work/a") ["t1"]
             docMetaUpdated <- mustRight =<< updateDocumentAt storage aliceId doc0.id t2 UpdateDocumentRequest
                 { title         = doc0.title
@@ -1209,7 +1209,21 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
                 , baseRevision  = Just doc0.revision
                 , baseUpdatedAt = Just doc0.updatedAt
                 }
-            eStaleMeta `shouldBe` Left (RevisionConflict doc0.id doc0.revision doc0.revision)
+            eStaleMeta `shouldBe` Left (UpdatedAtConflict doc0.id doc0.updatedAt docMetaUpdated.updatedAt)
+            (storageErrorToApiError (UpdatedAtConflict doc0.id doc0.updatedAt docMetaUpdated.updatedAt)).field
+                `shouldBe` Just "base_updated_at"
+
+            -- base_revision-only update succeeds even after a metadata-only update advanced updated_at
+            docRevOnly <- mustRight =<< updateDocumentAt storage aliceId doc0.id t3 UpdateDocumentRequest
+                { title         = doc0.title
+                , body          = DocumentBody "base_revision のみ指定の本文更新"
+                , format        = doc0.format
+                , folder        = Just folder2
+                , tags          = tags2
+                , baseRevision  = Just doc0.revision
+                , baseUpdatedAt = Nothing
+                }
+            revisionNumberValue docRevOnly.revision `shouldBe` 2
 
             -- 3. DocumentInTrash maps to ApiError with field = Just "deleted_at"
             (storageErrorToApiError (DocumentInTrash doc0.id)).field `shouldBe` Just "deleted_at"

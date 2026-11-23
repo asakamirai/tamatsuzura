@@ -45,7 +45,7 @@ M0〜M19 完了済み。現在は **M20: セルフホスト本番運用・管理
 **M20: セルフホスト本番運用・管理 CLI・サーバ堅牢性の仕上げ**
 
 - [x] Phase 1: デプロイ・管理 CLI 運用安全性（`GET /api/health` SQLite 疎通/スキーマ検証・`tamatsuzura-admin` ラッパ生成・`PERMISSION_PRESET="other"` 見直し・Warp 既定バインドホスト・`.htaccess` スキーム配慮）
-- [ ] Phase 2: サーバ楽観ロック・認証レート制限・運用 CLI 拡充（`updateDocumentAt` 再検査修正・ログインレート制限 Argon2id 前チェック＋ダミーハッシュ正格評価・`unlock-ip` 追加と `--password-stdin` 改善）
+- [x] Phase 2: サーバ楽観ロック・認証レート制限・運用 CLI 拡充（`updateDocumentAt` 再検査修正・ログインレート制限 Argon2id 前チェック＋ダミーハッシュ正格評価・`unlock-ip` 追加と `--password-stdin` 改善）
 - [ ] Phase 3: プロキシヘッダ・セッション・OpenAPI 整合（`X-Forwarded-*` 優先側整合・極短 TTL スライディング延長閾値修正・`docs/api/openapi.yaml` 差分同期）
 
 ---

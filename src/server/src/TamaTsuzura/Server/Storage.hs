@@ -581,8 +581,15 @@ updateDocumentAt handle ownerId docId now req =
                                                 <*> parseSqliteUtcTime rawLatestUpdatedAt of
                                                 Left err -> pure (Left err)
                                                 Right (latestRev, latestUpdatedAt)
-                                                    | latestRev /= currentRev || latestUpdatedAt /= currentUpdatedAt ->
+                                                    | latestUpdatedAt /= currentUpdatedAt
+                                                    , Nothing <- validatedReq.baseRevision
+                                                    , Just expectedUpdatedAt <- validatedReq.baseUpdatedAt ->
+                                                        pure (Left (UpdatedAtConflict docId (truncateToMicros expectedUpdatedAt) latestUpdatedAt))
+                                                    | latestRev /= currentRev ->
                                                         pure (Left (RevisionConflict docId (fromMaybe currentRev validatedReq.baseRevision) latestRev))
+                                                    | latestUpdatedAt /= currentUpdatedAt
+                                                    , Just expectedUpdatedAt <- validatedReq.baseUpdatedAt ->
+                                                        pure (Left (UpdatedAtConflict docId (truncateToMicros expectedUpdatedAt) latestUpdatedAt))
                                                     | otherwise -> do
                                                         eNextRev <- case mPrep of
                                                             Nothing -> pure (Right currentRev)
@@ -651,7 +658,7 @@ updateDocumentAt handle ownerId docId now req =
         case validatedReq.baseUpdatedAt of
             Just expectedUpdatedAt
                 | truncateToMicros expectedUpdatedAt /= currentUpdatedAt ->
-                    Left (RevisionConflict docId (fromMaybe currentRev validatedReq.baseRevision) currentRev)
+                    Left (UpdatedAtConflict docId (truncateToMicros expectedUpdatedAt) currentUpdatedAt)
             _ -> Right ()
 
     -- baseRevision == Nothing かつ baseUpdatedAt == Nothing で楽観リトライを使い切った場合のフォールバック (偽の 409 を防ぐ)

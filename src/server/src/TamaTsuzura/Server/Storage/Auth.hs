@@ -47,12 +47,17 @@ module TamaTsuzura.Server.Storage.Auth
     , checkLoginRateLimitAt
     , checkRateLimits
     , checkRateLimitsAt
+    , reserveRateLimits
+    , reserveRateLimitsAt
+    , releaseRateLimitSuccess
+    , releaseRateLimitSuccessAt
     , recordLoginFailure
     , recordLoginFailureAt
     , recordRateLimitFailureWithThreshold
     , recordRateLimitFailureWithThresholdAt
     , clearLoginRateLimit
     , unlockUserRateLimits
+    , unlockIpRateLimits
     , purgeExpiredRateLimits
     , purgeExpiredRateLimitsAt
     ) where
@@ -982,6 +987,161 @@ recordRateLimitFailureWithThresholdAt handle threshold rateKey now =
                     , formatSqliteUtcTime nowTrunc
                     )
                 pure (Right backoffSec)
+
+-- | ログイン検証 (Argon2id) 実行前に複数レート制限キーのロック判定と失敗枠の原子的予約を
+-- 単一 @BEGIN IMMEDIATE@ トランザクションで行う。
+-- いずれかのキーがロック中であれば失敗回数を増やさず @Just retryAfterSeconds@ を返し、
+-- ロック中でなければ全キーの失敗回数を 1 加算・必要に応じ @locked_until@ を設定して @Nothing@ を返す。
+-- これにより CGI 同時バースト攻撃でも Argon2id 計算の並列実行を閾値以内に抑止する。
+reserveRateLimits :: StorageHandle -> [(Text, Int)] -> IO (Either StorageError (Maybe Int))
+reserveRateLimits handle keyThresholds = do
+    now <- getCurrentTime
+    reserveRateLimitsAt handle keyThresholds now
+
+-- | 明示的な現在時刻で複数レート制限キーのロック判定と枠予約を原子的に行う (決定論テスト向け)。
+reserveRateLimitsAt :: StorageHandle -> [(Text, Int)] -> UTCTime -> IO (Either StorageError (Maybe Int))
+reserveRateLimitsAt _      []            _   = pure (Right Nothing)
+reserveRateLimitsAt handle keyThresholds now =
+    let nowTrunc :: UTCTime
+        nowTrunc = truncateToMicros now
+
+        staleCutoff :: Text
+        staleCutoff = formatSqliteUtcTime (addUTCTime (-86400) nowTrunc)
+    in  catchSqliteErrors $
+            withImmediateTransaction handle.connection $ do
+                SQLite.execute
+                    handle.connection
+                    "DELETE FROM auth_rate_limits WHERE updated_at < ? AND locked_until <= ?"
+                    (staleCutoff, formatSqliteUtcTime nowTrunc)
+                eLock <- checkAllLocked nowTrunc Nothing (map fst keyThresholds)
+                case eLock of
+                    Left err            -> pure (Left err)
+                    Right (Just remain) -> pure (Right (Just remain))
+                    Right Nothing -> do
+                        forM_ keyThresholds $ \ (rateKey, threshold) -> do
+                            rows <- SQLite.query
+                                handle.connection
+                                "SELECT failure_count FROM auth_rate_limits WHERE rate_key = ?"
+                                (Only rateKey)
+                                :: IO [Only Int]
+                            let nextCount :: Int
+                                nextCount = case rows of
+                                    [Only prev] -> prev + 1
+                                    _           -> 1
+
+                                backoffSec :: Int
+                                backoffSec = rateLimitBackoffSecondsWithThreshold threshold nextCount
+
+                                lockedUntil :: UTCTime
+                                lockedUntil = addUTCTime (fromIntegral backoffSec) nowTrunc
+                            SQLite.execute
+                                handle.connection
+                                "INSERT INTO auth_rate_limits (rate_key, failure_count, locked_until, updated_at)\
+                                \ VALUES (?, ?, ?, ?)\
+                                \ ON CONFLICT(rate_key) DO UPDATE SET\
+                                \   failure_count = excluded.failure_count,\
+                                \   locked_until  = excluded.locked_until,\
+                                \   updated_at    = excluded.updated_at"
+                                ( rateKey
+                                , nextCount
+                                , formatSqliteUtcTime lockedUntil
+                                , formatSqliteUtcTime nowTrunc
+                                )
+                        pure (Right Nothing)
+  where
+    checkAllLocked :: UTCTime -> Maybe Int -> [Text] -> IO (Either StorageError (Maybe Int))
+    checkAllLocked _        acc []       = pure (Right acc)
+    checkAllLocked nowTrunc acc (k : ks) = do
+        rows <- SQLite.query
+            handle.connection
+            "SELECT locked_until FROM auth_rate_limits WHERE rate_key = ?"
+            (Only k)
+            :: IO [Only Text]
+        case rows of
+            [] -> checkAllLocked nowTrunc acc ks
+            [Only rawLockedUntil] ->
+                case parseSqliteUtcTime rawLockedUntil of
+                    Left err -> pure (Left err)
+                    Right lockedUntil
+                        | lockedUntil > nowTrunc ->
+                            let remaining :: Int
+                                remaining = max 1 (ceiling (diffUTCTime lockedUntil nowTrunc))
+                                nextAcc :: Maybe Int
+                                nextAcc = Just (maybe remaining (max remaining) acc)
+                            in  checkAllLocked nowTrunc nextAcc ks
+                        | otherwise -> checkAllLocked nowTrunc acc ks
+            _ -> pure (Left (CorruptedData ("Duplicate auth_rate_limits key: " <> k)))
+
+-- | ログイン成功時にユーザー別レート制限キーを削除し、IP レート制限キーの事前予約カウントを 1 減算・ロック解除する。
+releaseRateLimitSuccess :: StorageHandle -> Text -> Text -> IO (Either StorageError ())
+releaseRateLimitSuccess handle userIpKey ipOnlyKey = do
+    now <- getCurrentTime
+    releaseRateLimitSuccessAt handle userIpKey ipOnlyKey now
+
+-- | 明示的な現在時刻でログイン成功時のレート制限予約解除を行う (決定論テスト向け)。
+-- 事前予約 ('reserveRateLimits') はロック解除済みリクエストに対してのみ枠を発行するため、
+-- 成功時のロールバックでは @failure_count@ を 1 減算しつつ @locked_until@ を現在時刻へ戻し、
+-- 期限切れ IP ロック後の正規ログインが同一 IP を再ロックする事故を防ぐ。
+releaseRateLimitSuccessAt :: StorageHandle -> Text -> Text -> UTCTime -> IO (Either StorageError ())
+releaseRateLimitSuccessAt handle userIpKey ipOnlyKey now = do
+    let nowText :: Text
+        nowText = formatSqliteUtcTime (truncateToMicros now)
+    catchSqliteErrors $
+        withImmediateTransaction handle.connection $ do
+            SQLite.execute
+                handle.connection
+                "DELETE FROM auth_rate_limits WHERE rate_key = ?"
+                (Only userIpKey)
+            rows <- SQLite.query
+                handle.connection
+                "SELECT failure_count FROM auth_rate_limits WHERE rate_key = ?"
+                (Only ipOnlyKey)
+                :: IO [Only Int]
+            case rows of
+                [Only cnt]
+                    | cnt <= 1 ->
+                        SQLite.execute
+                            handle.connection
+                            "DELETE FROM auth_rate_limits WHERE rate_key = ?"
+                            (Only ipOnlyKey)
+                    | otherwise ->
+                        SQLite.execute
+                            handle.connection
+                            "UPDATE auth_rate_limits SET failure_count = ?, locked_until = ?, updated_at = ? WHERE rate_key = ?"
+                            (cnt - 1, nowText, nowText, ipOnlyKey)
+                _ -> pure ()
+            pure (Right ())
+
+-- | 指定 IP アドレスに紐づくすべてのレート制限レコードを削除する (管理 CLI @unlock-ip@ 向け)。
+-- @Username@ には @:@ が含まれない不変条件を利用し、@LIKE@ ワイルドカードによる部分一致・
+-- IPv6 サフィックス誤一致を避けて第 2 コロン以降の厳密一致（小文字正規化済み）で削除する。
+unlockIpRateLimits :: StorageHandle -> Text -> IO (Either StorageError Int)
+unlockIpRateLimits handle rawIp =
+    let ip :: Text
+        ip = Txt.toLower (Txt.strip rawIp)
+    in  if Txt.null ip
+            then pure (Right 0)
+            else
+                let loginIpKey :: Text
+                    loginIpKey = "login-ip:" <> ip
+
+                    registerIpKey :: Text
+                    registerIpKey = "register-ip:" <> ip
+                in  catchSqliteErrors $
+                        withImmediateTransaction handle.connection $ do
+                            SQLite.execute
+                                handle.connection
+                                "DELETE FROM auth_rate_limits\
+                                \ WHERE rate_key = ?\
+                                \    OR rate_key = ?\
+                                \    OR (substr(rate_key, 1, 6) = 'login:'\
+                                \        AND instr(substr(rate_key, 7), ':') > 0\
+                                \        AND substr(substr(rate_key, 7), instr(substr(rate_key, 7), ':') + 1) = ?)\
+                                \    OR (substr(rate_key, 1, 9) = 'pwchange:'\
+                                \        AND instr(substr(rate_key, 10), ':') > 0\
+                                \        AND substr(substr(rate_key, 10), instr(substr(rate_key, 10), ':') + 1) = ?)"
+                                (loginIpKey, registerIpKey, ip, ip)
+                            Right <$> SQLite.changes handle.connection
 
 -- | ログイン成功時に指定キーの失敗カウンタ・ロック状態をクリアする。
 clearLoginRateLimit :: StorageHandle -> Text -> IO (Either StorageError ())
