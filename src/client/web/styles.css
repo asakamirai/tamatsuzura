@@ -1035,6 +1035,20 @@ body {
   border-radius: 6px;
 }
 
+.tt-md-ext-img-wrap {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.2rem;
+  max-width: 100%;
+}
+
+.tt-md-ext-img-link {
+  font-size: 0.78rem;
+  color: var(--tt-primary-text);
+  word-break: break-all;
+}
+
 /* Revision History Panel (Mobile-First) */
 .tt-history-open .tt-workspace,
 .tt-extensions-open .tt-workspace {
@@ -1547,8 +1561,9 @@ body {
   cursor: pointer;
 }
 
-.tt-command-palette-item:hover:not(:disabled) {
-  background: var(--tt-surface-subtle);
+.tt-command-palette-item:hover:not(:disabled),
+.tt-command-palette-item-active:not(:disabled) {
+  background: var(--tt-primary-soft);
   border-color: var(--tt-primary);
 }
 

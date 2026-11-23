@@ -133,9 +133,11 @@ data EditorSearchParams = EditorSearchParams
 -- | CodeMirror 6 から通知される検索一致状況。
 data EditorSearchStatus = EditorSearchStatus
     { matchCount  :: !Int
-      -- ^ 文書全体での一致件数
+      -- ^ 文書全体での一致件数 (上限超過時は走査上限件数)
     , activeMatch :: !Int
       -- ^ 現在選択中の一致番号 (1 始まり、未選択時は 0)
+    , matchCapped :: !Bool
+      -- ^ 一致件数が走査上限を超過したか ('True' の場合 @10000+@ のように表示)
     , regexError  :: !(Maybe Text)
       -- ^ 正規表現が不正な場合のエラー詳細
     } deriving (Eq, Show)
@@ -145,6 +147,7 @@ emptyEditorSearchStatus :: EditorSearchStatus
 emptyEditorSearchStatus = EditorSearchStatus
     { matchCount  = 0
     , activeMatch = 0
+    , matchCapped = False
     , regexError  = Nothing
     }
 
@@ -280,8 +283,8 @@ data EditorEvent
       -- ^ カーソル・選択範囲が移動した
     | EvtSaveShortcut
       -- ^ 明示的保存ショートカット (@Ctrl+S@ / @Cmd+S@) が押された
-    | EvtOpenSearch !Bool
-      -- ^ 検索 (@Ctrl+F@) または置換 (@Ctrl+H@) ショートカットが押された (置換欄展開フラグ)
+    | EvtOpenSearch !Bool !(Maybe Text)
+      -- ^ 検索 (@Ctrl+F@) または置換 (@Ctrl+H@) ショートカットが押された (置換欄展開フラグ, 選択語からの初期検索語)
     | EvtCloseSearch
       -- ^ 検索パネル内で @Escape@ が押され閉じる要求が発生した
     | EvtSearchStatus !EditorSearchStatus
@@ -315,15 +318,18 @@ instance FromJSON EditorEvent where
             "openSearch" ->
                 EvtOpenSearch
                     <$> obj Aeson..:? "showReplace" Aeson..!= False
+                    <*> obj Aeson..:? "initialQuery"
             "closeSearch" ->
                 pure EvtCloseSearch
             "searchStatus" -> do
-                cnt <- obj Aeson..:  "matchCount"
-                act <- obj Aeson..:  "activeMatch"
-                err <- obj Aeson..:? "regexError"
+                cnt    <- obj Aeson..:  "matchCount"
+                act    <- obj Aeson..:  "activeMatch"
+                capped <- obj Aeson..:? "matchCapped" Aeson..!= False
+                err    <- obj Aeson..:? "regexError"
                 pure $ EvtSearchStatus EditorSearchStatus
                     { matchCount  = cnt
                     , activeMatch = act
+                    , matchCapped = capped
                     , regexError  = err
                     }
             "historyState" ->

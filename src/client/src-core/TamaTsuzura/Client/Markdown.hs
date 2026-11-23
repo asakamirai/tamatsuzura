@@ -33,7 +33,12 @@ import qualified Miso.Html.Element       as H
 import qualified Miso.Html.Property      as HP
 import qualified Miso.Property           as MP
 import           Miso.String             (ms)
-import           TamaTsuzura.Common.Text (ToText(..), assignUniqueSlug)
+import           TamaTsuzura.Common.Text
+    ( ToText(..)
+    , assignUniqueSlug
+    , headingAnchorPrefix
+    , toHeadingAnchorId
+    )
 
 -- | XSS 対策として許可済みスキームまたは安全な相対パスのみを保持する検証済み URL 型。
 -- コンストラクタを非公開とすることで、'javascript:' や 'data:' 等の危険な URI が
@@ -166,8 +171,8 @@ parseBlocks [] = []
 parseBlocks (line : rest)
     | Txt.null (Txt.strip line) =
         parseBlocks rest
-    | isHtmlCommentLine line =
-        parseBlocks rest
+    | Just afterComment <- consumeHtmlCommentBlock line rest =
+        parseBlocks afterComment
     | Just (fenceChar, fenceLen, mLang) <- parseFenceOpen line =
         let (codeLines, afterFence) = collectFencedCode fenceChar fenceLen rest
         in  MdCodeBlock mLang (Txt.intercalate "\n" codeLines) : parseBlocks afterFence
@@ -551,12 +556,13 @@ collectListContinuationLines itemIndent = go []
 
     isListContinuationLine :: Int -> Text -> [Text] -> Bool
     isListContinuationLine baseInd l ls =
-        let (ind, _) = measureIndent l
+        let (ind, stripped) = measureIndent l
         in  ind > baseInd
                 && not (Txt.null (Txt.strip l))
                 && not (isHtmlCommentLine l)
                 && isNothing (parseListLine l)
                 && isNothing (parseFenceOpen l)
+                && not (ind >= baseInd + 2 && isJust (parseFenceOpen stripped))
                 && not (isThematicBreak l)
                 && isNothing (parseAtxHeading l)
                 && not (isBlockQuoteLine l)
@@ -567,9 +573,8 @@ appendListContinuations baseInlines [] = baseInlines
 appendListContinuations baseInlines contLines =
     baseInlines <> [InlineSoftBreak] <> parseParagraphInlines contLines
 
--- | 親項目より 2 スペース以上深くインデントされた後続リストを子ブロックとして再帰収集する。
--- 2 スペース・3 スペース・4 スペースおよびタブインデントのいずれのネスト記法にも対応し、
--- 1 スペースのみの微差は同階層として扱う。
+-- | 親項目より 2 スペース以上深くインデントされた後続リストおよびインデント済みコードブロックを
+-- 子ブロックとして再帰収集する。
 collectChildLists :: Int -> Int -> [Text] -> ([MarkdownBlock], [Text])
 collectChildLists depth parentIndent remainingLines
     | depth >= maxListNestDepth = ([], remainingLines)
@@ -577,13 +582,64 @@ collectChildLists depth parentIndent remainingLines
   where
     go :: [MarkdownBlock] -> [Text] -> ([MarkdownBlock], [Text])
     go acc [] = (reverse acc, [])
-    go acc (l : ls) = case parseListLine l of
-        Just parsed
-            | parsed.indentWidth >= parentIndent + 2 ->
-                let (childBlock, afterChild) = parseListBlock (depth + 1) parsed ls
-                in  go (childBlock : acc) afterChild
-        _ ->
-            (reverse acc, l : ls)
+    go acc (l : ls)
+        | Txt.null (Txt.strip l) =
+            case ls of
+                (nextL : _) | isIndentedChildStart parentIndent nextL ->
+                    go acc ls
+                _ ->
+                    (reverse acc, l : ls)
+        | Just (fenceChar, fenceLen, mLang, strippedIndent) <- parseIndentedFenceOpen parentIndent l =
+            let (codeLines, afterFence) = collectIndentedFencedCode strippedIndent fenceChar fenceLen ls
+                codeBlock :: MarkdownBlock
+                codeBlock = MdCodeBlock mLang (Txt.intercalate "\n" codeLines)
+            in  go (codeBlock : acc) afterFence
+        | otherwise = case parseListLine l of
+            Just parsed
+                | parsed.indentWidth >= parentIndent + 2 ->
+                    let (childBlock, afterChild) = parseListBlock (depth + 1) parsed ls
+                    in  go (childBlock : acc) afterChild
+            _ ->
+                (reverse acc, l : ls)
+
+    isIndentedChildStart :: Int -> Text -> Bool
+    isIndentedChildStart pIndent cand =
+        isJust (parseIndentedFenceOpen pIndent cand)
+            || case parseListLine cand of
+                Just p  -> p.indentWidth >= pIndent + 2
+                Nothing -> False
+
+    parseIndentedFenceOpen :: Int -> Text -> Maybe (Char, Int, Maybe Text, Int)
+    parseIndentedFenceOpen pIndent l =
+        let (ind, stripped) = measureIndent l
+        in  if ind >= pIndent + 2
+                then case parseFenceOpen stripped of
+                    Just (fc, fl, mLang) -> Just (fc, fl, mLang, ind)
+                    Nothing              -> Nothing
+                else Nothing
+
+    collectIndentedFencedCode :: Int -> Char -> Int -> [Text] -> ([Text], [Text])
+    collectIndentedFencedCode baseInd fenceChar fenceLen = goCode []
+      where
+        goCode :: [Text] -> [Text] -> ([Text], [Text])
+        goCode cAcc [] = (reverse cAcc, [])
+        goCode cAcc (cl : cls) =
+            let dedented :: Text
+                dedented = stripIndentColumns baseInd cl
+            in  if isFenceClose fenceChar fenceLen dedented
+                    then (reverse cAcc, cls)
+                    else goCode (dedented : cAcc) cls
+
+    stripIndentColumns :: Int -> Text -> Text
+    stripIndentColumns target = goStrip (0 :: Int)
+      where
+        goStrip :: Int -> Text -> Text
+        goStrip col t
+            | col >= target = t
+            | otherwise = case Txt.uncons t of
+                Just (' ', r)  -> goStrip (col + 1) r
+                Just ('\t', r) -> goStrip (col + (4 - (col `mod` 4))) r
+                _              -> t
 
 isSameListLevel :: Int -> Int -> Int -> Bool
 isSameListLevel depth baseIndent candidateIndent
@@ -617,7 +673,7 @@ collectParagraphLines (first : rest) = go [first] rest
     startsNewBlock :: Text -> [Text] -> Bool
     startsNewBlock l ls =
         Txt.null (Txt.strip l)
-            || isHtmlCommentLine l
+            || startsHtmlComment l
             || isJust (parseFenceOpen l)
             || isThematicBreak l
             || isJust (parseAtxHeading l)
@@ -625,14 +681,30 @@ collectParagraphLines (first : rest) = go [first] rest
             || isJust (parseTableStart l ls)
             || isJust (parseTopLevelListLine l)
 
--- | @<!-- TOC -->@ / @<!-- /TOC -->@ 等の単独 HTML コメント行を判定し、プレビュー出力から除外する。
+-- | @<!-- ... -->@ の単一行および複数行 HTML コメントブロックの開始を判定する。
+startsHtmlComment :: Text -> Bool
+startsHtmlComment line = Txt.isPrefixOf "<!--" (Txt.stripStart line)
+
+-- | 単独行または複数行にわたる HTML コメントブロックを消費し、コメント後の残余行を返す。
+consumeHtmlCommentBlock :: Text -> [Text] -> Maybe [Text]
+consumeHtmlCommentBlock line rest
+    | not (startsHtmlComment line) = Nothing
+    | otherwise =
+        let afterOpen :: Text
+            afterOpen = Txt.drop 4 (Txt.stripStart line)
+        in  if Txt.isInfixOf "-->" afterOpen
+                then Just rest
+                else Just (dropUntilCommentEnd rest)
+  where
+    dropUntilCommentEnd :: [Text] -> [Text]
+    dropUntilCommentEnd []       = []
+    dropUntilCommentEnd (l : ls)
+        | Txt.isInfixOf "-->" l = ls
+        | otherwise             = dropUntilCommentEnd ls
+
+-- | @<!-- TOC -->@ / @<!-- /TOC -->@ 等の単独 HTML コメント行を判定する。
 isHtmlCommentLine :: Text -> Bool
-isHtmlCommentLine line =
-    let trimmed :: Text
-        trimmed = Txt.strip line
-    in  Txt.length trimmed >= 7
-            && Txt.isPrefixOf "<!--" trimmed
-            && Txt.isSuffixOf "-->" trimmed
+isHtmlCommentLine = startsHtmlComment
 
 parseParagraphInlines :: [Text] -> [MarkdownInline]
 parseParagraphInlines [] = []
@@ -750,7 +822,7 @@ parseInlinesWith allowLinks src = mergeAdjacentText (go initScan False 0 src)
                         in  InlineLink safeUrl [InlineText urlTxt] : go scan False (pos + consumed) afterAuto
                     Nothing ->
                         InlineText (Txt.singleton ch) : go scan True (pos + 1) rest
-            | allowLinks && ch == '!' && Txt.isPrefixOf "[" rest ->
+            | ch == '!' && Txt.isPrefixOf "[" rest ->
                 if IntSet.member (pos + 1) scan.unmatchedOpens
                     then InlineText "!" : go scan False (pos + 1) rest
                     else case parseBracketAndParen rest of
@@ -857,7 +929,7 @@ parseInlinesWith allowLinks src = mergeAdjacentText (go initScan False 0 src)
       where
         isBareUrlStop :: Char -> Bool
         isBareUrlStop c =
-            Char.isSpace c || c == '<' || c == '>' || c == '"' || c == '\'' || c == '`'
+            not (Char.isAscii c) || Char.isSpace c || c == '<' || c == '>' || c == '"' || c == '\'' || c == '`'
 
         trimTrailingUrlPunct :: Text -> (Text, Text)
         trimTrailingUrlPunct tok =
@@ -882,8 +954,10 @@ parseInlinesWith allowLinks src = mergeAdjacentText (go initScan False 0 src)
                         goTrim initTxt oP cP oB (cB - 1) (lastCh : acc)
                 _ -> (cur, Txt.pack acc)
 
+    -- ASCII 英数字のみを語中アンダースコア・裸 URL 境界の単語文字として扱い、
+    -- 日本語文中の「日本語の_強調_です」や「詳細はhttps://example.comです」を正しく解釈する。
     isWordChar :: Char -> Bool
-    isWordChar = Char.isAlphaNum
+    isWordChar c = Char.isAscii c && Char.isAlphaNum c
 
     isAsciiPunctuation :: Char -> Bool
     isAsciiPunctuation c =
@@ -985,7 +1059,7 @@ parseDelimitedAfterOpen delim requireWordBoundary afterOpen
                     afterCloseExact :: Text
                     afterCloseExact = Txt.drop delimLen remaining
                     followedByWord :: Text -> Bool
-                    followedByWord remAfter = maybe False (Char.isAlphaNum . fst) (Txt.uncons remAfter)
+                    followedByWord remAfter = maybe False (\ (c, _) -> Char.isAscii c && Char.isAlphaNum c) (Txt.uncons remAfter)
                     canCloseWith :: Text -> Bool
                     canCloseWith remAfter =
                         hasContent
@@ -1163,7 +1237,7 @@ renderBlockWithSlugs used (MdHeading level inlines) =
     let (uniqueSlug, nextUsed) = assignUniqueSlug used (inlinesPlainText inlines)
 
         idAttr :: [Attribute model action]
-        idAttr = [ HP.id_ (ms uniqueSlug) ]
+        idAttr = [ HP.id_ (ms (toHeadingAnchorId uniqueSlug)) ]
 
         children :: [View context props model action]
         children = map renderInline inlines
@@ -1274,36 +1348,74 @@ renderListItem item =
                     )
 
 renderInline :: MarkdownInline -> View context props model action
-renderInline (InlineText txt) =
-    text (ms txt)
-renderInline (InlineCode codeText) =
-    H.code_ [ HP.class_ "tt-md-inline-code" ] [ text (ms codeText) ]
-renderInline (InlineEmph inlines) =
-    H.em_ [] (map renderInline inlines)
-renderInline (InlineStrong inlines) =
-    H.strong_ [] (map renderInline inlines)
-renderInline (InlineStrike inlines) =
-    H.del_ [] (map renderInline inlines)
-renderInline (InlineLink safeUrl labelInlines) =
-    let hrefTxt :: Text
-        hrefTxt = toText safeUrl
+renderInline = renderInlineWith False
 
-        externalAttrs :: [Attribute model action]
-        externalAttrs =
-            if isExternalUrl hrefTxt
+renderInlineWith :: Bool -> MarkdownInline -> View context props model action
+renderInlineWith _ (InlineText txt) =
+    text (ms txt)
+renderInlineWith _ (InlineCode codeText) =
+    H.code_ [ HP.class_ "tt-md-inline-code" ] [ text (ms codeText) ]
+renderInlineWith insideLink (InlineEmph inlines) =
+    H.em_ [] (map (renderInlineWith insideLink) inlines)
+renderInlineWith insideLink (InlineStrong inlines) =
+    H.strong_ [] (map (renderInlineWith insideLink) inlines)
+renderInlineWith insideLink (InlineStrike inlines) =
+    H.del_ [] (map (renderInlineWith insideLink) inlines)
+renderInlineWith _ (InlineLink safeUrl labelInlines) =
+    let rawHref :: Text
+        rawHref = toText safeUrl
+
+        hrefTxt :: Text
+        hrefTxt = case Txt.stripPrefix "#" rawHref of
+            Just frag
+                | not (Txt.null frag) && not (Txt.isPrefixOf headingAnchorPrefix frag) ->
+                    "#" <> toHeadingAnchorId frag
+            _ -> rawHref
+
+        -- フラグメントアンカー (#...) と mailto: 以外はすべて別タブで開き、
+        -- 相対パスリンクによる同一タブ SPA 離脱（未保存状態の喪失等）を防止する。
+        openInNewTab :: Bool
+        openInNewTab =
+            not (Txt.isPrefixOf "#" hrefTxt)
+                && not (Txt.isPrefixOf "mailto:" (Txt.toLower hrefTxt))
+
+        linkTargetAttrs :: [Attribute model action]
+        linkTargetAttrs =
+            if openInNewTab
                 then [ HP.target_ "_blank", HP.rel_ "noopener noreferrer" ]
                 else []
-    in  H.a_ ([ HP.href_ (ms hrefTxt) ] <> externalAttrs) (map renderInline labelInlines)
-renderInline (InlineImage safeUrl altText) =
-    H.img_
-        [ HP.src_ (ms (toText safeUrl))
-        , HP.alt_ (ms altText)
-        , HP.class_ "tt-md-img"
-        , HP.loading_ "lazy"
-        ]
-renderInline InlineSoftBreak =
+    in  H.a_ ([ HP.href_ (ms hrefTxt) ] <> linkTargetAttrs) (map (renderInlineWith True) labelInlines)
+renderInlineWith insideLink (InlineImage safeUrl altText) =
+    let srcTxt :: Text
+        srcTxt = toText safeUrl
+
+        imgNode :: View context props model action
+        imgNode = H.img_
+            [ HP.src_ (ms srcTxt)
+            , HP.alt_ (ms altText)
+            , HP.class_ "tt-md-img"
+            , HP.loading_ "lazy"
+            , MP.textProp "referrerpolicy" "no-referrer"
+            ]
+    in  if isExternalUrl srcTxt && not insideLink
+            then
+                -- 既定 CSP (img-src 'self' data: blob:) で外部画像が遮断される環境でも
+                -- 壊れたアイコンのみにならないよう、別タブで開く安全なフォールバックリンクを併設する。
+                -- リンクラベル内部では HTML5 のネスト <a> 禁止に従いフォールバックリンクを省く。
+                H.span_ [ HP.class_ "tt-md-ext-img-wrap" ]
+                    [ imgNode
+                    , H.a_
+                        [ HP.href_ (ms srcTxt)
+                        , HP.target_ "_blank"
+                        , HP.rel_ "noopener noreferrer"
+                        , HP.class_ "tt-md-ext-img-link"
+                        ]
+                        [ text (ms (if Txt.null altText then srcTxt else altText)) ]
+                    ]
+            else imgNode
+renderInlineWith _ InlineSoftBreak =
     text " "
-renderInline InlineHardBreak =
+renderInlineWith _ InlineHardBreak =
     H.br_ []
 
 isExternalUrl :: Text -> Bool

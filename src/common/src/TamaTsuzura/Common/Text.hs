@@ -5,6 +5,8 @@ module TamaTsuzura.Common.Text
     ( ToText(..)
     , slugifyHeading
     , assignUniqueSlug
+    , headingAnchorPrefix
+    , toHeadingAnchorId
     , stripInlineMarkdownForSlug
     ) where
 
@@ -53,6 +55,18 @@ slugifyHeading raw =
     collapseHyphens :: Text -> Text
     collapseHyphens txt =
         Txt.intercalate "-" (filter (not . Txt.null) (Txt.split (== '-') txt))
+
+-- | Markdown 見出し DOM @id@ 属性および TOC アンカーリンクに付与する共通プレフィックス。
+-- アプリ本体の固定 DOM ID (@tt-cm-editor@, @tt-boot-status@ 等) との衝突を防止する。
+headingAnchorPrefix :: Text
+headingAnchorPrefix = "tt-md-h-"
+
+-- | 一意化済み見出しスラッグへ 'headingAnchorPrefix' を付与して安全な DOM @id@ を返す。
+-- すでにプレフィックスが付いている場合は二重付与しない。
+toHeadingAnchorId :: Text -> Text
+toHeadingAnchorId slug
+    | Txt.isPrefixOf headingAnchorPrefix slug = slug
+    | otherwise                               = headingAnchorPrefix <> slug
 
 -- | 発行済みスラッグ集合 (@Set Text@) を参照し、重複しない一意スラッグを割り当てる。
 -- @# Foo@, @# Foo@, @# Foo 1@ のようにサフィックス同士が衝突するケースも確実に回避する。

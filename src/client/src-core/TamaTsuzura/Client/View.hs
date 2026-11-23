@@ -763,21 +763,38 @@ viewListPane msgs state =
             && isJust (currentAuthSession state)
             && state.networkStatus == NetworkOnline
             then H.div_ [ HP.class_ "tt-trash-bulk-bar" ]
-                [ H.button_
-                    ( [ HP.type_ "button"
-                      , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                      , HE.onClick RequestRestoreAllTrash
-                      ] <> disabledAttr state.isBulkTrashMutating
-                    )
-                    [ text (ms msgs.actionRestoreAllTrash) ]
-                , H.button_
-                    ( [ HP.type_ "button"
-                      , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs"
-                      , HE.onClick RequestEmptyTrash
-                      ] <> disabledAttr state.isBulkTrashMutating
-                    )
-                    [ text (ms msgs.actionEmptyTrash) ]
-                ]
+                ( [ H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                          , HE.onClick RequestRestoreAllTrash
+                          ] <> disabledAttr state.isBulkTrashMutating
+                        )
+                        [ text (ms msgs.actionRestoreAllTrash) ]
+                  , H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs"
+                          , HE.onClick RequestEmptyTrash
+                          ] <> disabledAttr state.isBulkTrashMutating
+                        )
+                        [ text (ms msgs.actionEmptyTrash) ]
+                  ]
+                    <> ( if state.isBulkTrashMutating
+                            then
+                                [ H.span_ [ HP.class_ "tt-count" ]
+                                    [ text (ms (Txt.pack (show doneCnt) <> " / " <> Txt.pack (show totalCnt) <> msgs.documentsCountUnit)) ]
+                                | Just (doneCnt, totalCnt) <- [state.bulkTrashProgress]
+                                , totalCnt > 0
+                                ]
+                                    <> [ H.button_
+                                            [ HP.type_ "button"
+                                            , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
+                                            , HE.onClick CancelBulkTrash
+                                            ]
+                                            [ text (ms msgs.actionCancelBulkTrash) ]
+                                       ]
+                            else []
+                       )
+                )
             else H.div_ [ HP.class_ "tt-slot-empty" ] []
         , viewDocumentListBody msgs state
         ]
@@ -980,8 +997,17 @@ viewDocumentListBody msgs state
         let loadedCount :: Int
             loadedCount = length state.documentSummaries
 
+            localCount :: Int
+            localCount = length (filter (isLocalDocumentId . (.id)) state.documentSummaries)
+
+            serverTotal :: Int
+            serverTotal = max 0 (state.totalDocuments - localCount)
+
             hasMore :: Bool
-            hasMore = not state.isServingOfflineCache && loadedCount < state.totalDocuments
+            hasMore =
+                not state.isServingOfflineCache
+                    && loadedCount < state.totalDocuments
+                    && state.serverListOffset < serverTotal
 
             loadMoreLabel :: Text
             loadMoreLabel =
@@ -1096,7 +1122,7 @@ viewTrashQuickActions msgs state docId =
         ]
   where
     isBusy :: Bool
-    isBusy = isJust state.mutatingDocumentId
+    isBusy = isJust state.mutatingDocumentId || state.isBulkTrashMutating
 
     isOfflineAuth :: Bool
     isOfflineAuth = isNothing (currentAuthSession state) || state.networkStatus == NetworkOffline
@@ -1134,7 +1160,7 @@ viewActiveEditor msgs state doc =
             else H.div_ [ HP.class_ "tt-slot-empty" ] []
         , viewDraftRecoveryBanner msgs state doc readOnly
         , viewTitleAndMetadata msgs state readOnly
-        , if state.searchPanel.isOpen
+        , if state.searchPanel.isOpen && state.editorViewMode /= ModePreview
             then viewSearchPanel msgs state.searchPanel readOnly
             else H.div_ [ HP.class_ "tt-slot-empty" ] []
         , if state.revisionHistory.isHistoryOpen
@@ -1262,10 +1288,11 @@ viewEditorToolbar msgs state doc =
                                ]
                             <> [ H.div_ [ HP.class_ (ms toolbarMenuPanelClass) ]
                                     ( [ H.button_
-                                            [ HP.type_ "button"
-                                            , HP.class_ (ms searchBtnClass)
-                                            , HE.onClick (ToggleSearchPanel False)
-                                            ]
+                                            ( [ HP.type_ "button"
+                                              , HP.class_ (ms searchBtnClass)
+                                              , HE.onClick (ToggleSearchPanel False)
+                                              ] <> disabledAttr (state.editorViewMode == ModePreview)
+                                            )
                                             [ text (ms msgs.actionSearchToggle) ]
                                       , H.button_
                                             [ HP.type_ "button"
@@ -1337,7 +1364,7 @@ viewEditorToolbar msgs state doc =
     isSaving = isJust state.savingDocument || state.syncingDocId == Just doc.id
 
     isBusy :: Bool
-    isBusy = isJust state.mutatingDocumentId || isSaving
+    isBusy = isJust state.mutatingDocumentId || state.isBulkTrashMutating || isSaving
 
     isOfflineAuth :: Bool
     isOfflineAuth = isNothing (currentAuthSession state) || state.networkStatus == NetworkOffline
@@ -2429,6 +2456,17 @@ viewModals msgs state = case state.authState of
                         msgs.actionSaveAndContinue
                         msgs.actionDiscardAndContinue
                         msgs.actionCancel
+            , case state.confirmSoftDelete of
+                Nothing    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+                Just docId ->
+                    viewConfirmModal
+                        msgs.confirmSoftDeleteTitle
+                        msgs.confirmSoftDeleteBody
+                        msgs.actionConfirmSoftDelete
+                        msgs.actionCancel
+                        (ConfirmSoftDeleteDocument docId)
+                        CancelSoftDeleteDocument
+                        "tt-btn tt-btn-danger"
             , case state.confirmPermanentDelete of
                 Nothing    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 Just docId ->
@@ -3151,6 +3189,10 @@ formatSearchMatchCounter msgs sp
     | isJust sp.regexError    = msgs.searchInvalidRegex
     | sp.matchCount == 0      = msgs.searchNoMatches
     | sp.activeMatch > 0      =
-        Txt.pack (show sp.activeMatch) <> " / " <> Txt.pack (show sp.matchCount) <> msgs.documentsCountUnit
+        Txt.pack (show sp.activeMatch) <> " / " <> countText <> msgs.documentsCountUnit
     | otherwise               =
-        Txt.pack (show sp.matchCount) <> msgs.documentsCountUnit
+        countText <> msgs.documentsCountUnit
+  where
+    countText :: Text
+    countText =
+        Txt.pack (show sp.matchCount) <> if sp.matchCapped then "+" else ""

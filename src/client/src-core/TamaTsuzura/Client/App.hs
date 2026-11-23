@@ -700,6 +700,8 @@ data SearchPanelState = SearchPanelState
       -- ^ 一致件数
     , activeMatch   :: !Int
       -- ^ 現在選択中の一致番号 (1 始まり、未選択時は 0)
+    , matchCapped   :: !Bool
+      -- ^ 一致件数が走査上限を超過したか
     , regexError    :: !(Maybe Text)
       -- ^ 正規表現エラー詳細
     } deriving (Eq, Show)
@@ -716,6 +718,7 @@ emptySearchPanelState = SearchPanelState
     , useRegex      = False
     , matchCount    = 0
     , activeMatch   = 0
+    , matchCapped   = False
     , regexError    = Nothing
     }
 
@@ -975,6 +978,8 @@ data ClientState = ClientState
       -- ^ 取得済みの文書サマリ一覧
     , totalDocuments               :: !Int
       -- ^ サーバ側の総一致文書件数
+    , serverListOffset             :: !Int
+      -- ^ サーバ一覧ページネーションの現在取得済みオフセット (重複・削除ずれによる無限取得防止用)
     , listRequestSeq               :: !Int
       -- ^ 文書一覧取得リクエストの世代番号 (古い非同期応答の破棄に使用)
     , isLoadingDocuments           :: !Bool
@@ -995,8 +1000,14 @@ data ClientState = ClientState
       -- ^ 進行中のストリーミング一括エクスポート JS ハンドル (キャンセル・異常終了時の解放用)
     , isBulkTrashMutating          :: !Bool
       -- ^ ゴミ箱一括復元・一括完全削除実行中フラグ
+    , bulkTrashSeq                 :: !Int
+      -- ^ ゴミ箱一括操作のキャンセル・世代管理番号
+    , bulkTrashProgress            :: !(Maybe (Int, Int))
+      -- ^ ゴミ箱一括操作の進捗 (完了件数, 総件数)
     , confirmEmptyTrash            :: !Bool
       -- ^ 「ゴミ箱を空にする」二段階確認ダイアログ表示中か
+    , confirmSoftDelete            :: !(Maybe DocumentId)
+      -- ^ 未保存変更付き文書のゴミ箱移動確認ダイアログ対象文書 ID
     , pendingListReloadAfterCreate :: !Bool
       -- ^ ゴミ箱タブからの新規作成完了後に稼働中一覧を再取得するフラグ (POST/GET レース防止)
     , pendingListReloadAfterImport :: !Bool
@@ -1205,7 +1216,7 @@ data ClientAction
       -- ^ @GET /api/documents@ の結果受信 (認証セッション世代番号, リクエスト世代番号, 結果)
     | LoadMoreDocuments
       -- ^ 文書一覧・ゴミ箱の次ページを追加読み込みする (@offset = length documentSummaries@)
-    | MoreDocumentsLoaded !Int !Int !(Either ApiClientError DocumentListResponse)
+    | MoreDocumentsLoaded !Int !Int !Int !(Either ApiClientError DocumentListResponse)
       -- ^ 次ページ @GET /api/documents@ の結果受信 (認証セッション世代番号, リクエスト世代番号, 結果)
     | SelectSortOrder !DocumentSortOrder
       -- ^ 文書一覧のソート順を切り替える
@@ -1296,7 +1307,11 @@ data ClientAction
     | ReplaceAllMatches
       -- ^ すべて置換
     | SoftDeleteDocument !DocumentId
-      -- ^ 文書をゴミ箱へ移動 (@DELETE /api/documents/{id}@)
+      -- ^ 文書をゴミ箱へ移動 (@DELETE /api/documents/{id}@; 未保存ドラフトがある場合は確認モーダル経由)
+    | ConfirmSoftDeleteDocument !DocumentId
+      -- ^ 未保存ドラフト破棄を承認して指定文書をゴミ箱へ移動する
+    | CancelSoftDeleteDocument
+      -- ^ 未保存ドラフト付き文書のゴミ箱移動確認モーダルを閉じる
     | DocumentSoftDeleted !Int !DocumentId !(Either ApiClientError Document)
       -- ^ 論理削除の結果受信 (認証セッション世代番号, 文書 ID, 結果)
     | RestoreDocument !DocumentId
@@ -1351,6 +1366,12 @@ data ClientAction
       -- ^ 複数ファイル一括インポートの完了結果 (セッション世代番号, 認証エラー / (作成文書一覧, 失敗件数, 先頭エラー))
     | RequestRestoreAllTrash
       -- ^ ゴミ箱内の文書をすべて復元する
+    | CancelBulkTrash
+      -- ^ 実行中のゴミ箱一括操作を中断する
+    | BulkTrashTargetsLoaded !Int !Int !Bool !(Either ApiClientError [DocumentId])
+      -- ^ ゴミ箱一括操作の対象 ID 一覧取得結果 (認証世代, 操作世代, isEmptyTrash, 結果)
+    | BulkTrashStepCompleted !Int !Int !Bool !Int ![DocumentId] ![DocumentId] !Int !(Either ApiClientError DocumentId)
+      -- ^ ゴミ箱一括操作の 1 件完了応答 (認証世代, 操作世代, isEmptyTrash, 総件数, 残 ID, 成功 ID, 失敗数, 結果)
     | BulkRestoreAllTrashFinished !Int !(Either ApiClientError ([DocumentId], Int))
       -- ^ ゴミ箱一括復元の完了結果 (セッション世代番号, 認証エラー / (復元済み ID 一覧, 失敗件数))
     | RequestEmptyTrash
@@ -1540,6 +1561,7 @@ initialClientState exts =
             , availableFolders             = []
             , documentSummaries            = []
             , totalDocuments               = 0
+            , serverListOffset             = 0
             , listRequestSeq               = 0
             , isLoadingDocuments           = False
             , isLoadingMoreDocuments       = False
@@ -1550,7 +1572,10 @@ initialClientState exts =
             , bulkExportProgress           = Nothing
             , bulkExportHandle             = Nothing
             , isBulkTrashMutating          = False
+            , bulkTrashSeq                 = 0
+            , bulkTrashProgress            = Nothing
             , confirmEmptyTrash            = False
+            , confirmSoftDelete            = Nothing
             , pendingListReloadAfterCreate = False
             , pendingListReloadAfterImport = False
             , openingDocumentId            = Nothing
@@ -1655,6 +1680,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , availableFolders             = []
     , documentSummaries            = []
     , totalDocuments               = 0
+    , serverListOffset             = 0
     , listRequestSeq               = state.listRequestSeq + 1
     , isLoadingDocuments           = False
     , isLoadingMoreDocuments       = False
@@ -1665,7 +1691,10 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , bulkExportProgress           = Nothing
     , bulkExportHandle             = Nothing
     , isBulkTrashMutating          = False
+    , bulkTrashSeq                 = state.bulkTrashSeq + 1
+    , bulkTrashProgress            = Nothing
     , confirmEmptyTrash            = False
+    , confirmSoftDelete            = Nothing
     , accountSettings              = emptyAccountSettingsState
     , pendingListReloadAfterCreate = False
     , pendingListReloadAfterImport = False
@@ -2350,6 +2379,7 @@ applyDocumentsResult msgs reqSeq result state
             in  state
                     { documentSummaries      = mergedSummaries
                     , totalDocuments         = res.total + length localPendingSummaries
+                    , serverListOffset       = length res.documents
                     , isLoadingDocuments     = False
                     , isLoadingMoreDocuments = False
                     , isServingOfflineCache  = False
@@ -2372,6 +2402,7 @@ applyDocumentsResult msgs reqSeq result state
                 in  state
                         { documentSummaries      = cachedSummaries
                         , totalDocuments         = length cachedSummaries
+                        , serverListOffset       = 0
                         , availableTags          = if null state.availableTags then cachedTags else state.availableTags
                         , availableFolders       = if null state.availableFolders then cachedFolders else state.availableFolders
                         , isLoadingDocuments     = False
@@ -2391,10 +2422,11 @@ applyDocumentsResult msgs reqSeq result state
 applyMoreDocumentsResult ::
        UiMessages
     -> Int
+    -> Int
     -> Either ApiClientError DocumentListResponse
     -> ClientState
     -> ClientState
-applyMoreDocumentsResult msgs reqSeq result state
+applyMoreDocumentsResult msgs reqSeq sentOffset result state
     | reqSeq /= state.listRequestSeq = state
     | otherwise = case result of
         Right res ->
@@ -2410,9 +2442,16 @@ applyMoreDocumentsResult msgs reqSeq result state
                     _           -> Nothing
                 localCount :: Int
                 localCount = length (filter (isLocalDocumentId . (.id)) state.documentSummaries)
+
+                nextServerOffset :: Int
+                nextServerOffset =
+                    if null res.documents
+                        then res.total
+                        else sentOffset + length res.documents
             in  state
                     { documentSummaries      = state.documentSummaries <> appended
                     , totalDocuments         = res.total + localCount
+                    , serverListOffset       = nextServerOffset
                     , isLoadingMoreDocuments = False
                     , isServingOfflineCache  = False
                     , networkStatus          = NetworkOnline
@@ -2898,10 +2937,19 @@ applyDocumentSoftDeleted msgs targetId result state = case result of
                 StatusTrashed -> toDocumentSummary doc : remaining
                 StatusAll     -> toDocumentSummary doc : remaining
 
+            removedCount :: Int
+            removedCount = length state.documentSummaries - length remaining
+
             nextTotal :: Int
             nextTotal = case state.filterState.status of
-                StatusActive -> max 0 (state.totalDocuments - (length state.documentSummaries - length remaining))
+                StatusActive -> max 0 (state.totalDocuments - removedCount)
                 _            -> state.totalDocuments
+
+            nextServerOffset :: Int
+            nextServerOffset = case state.filterState.status of
+                StatusActive | not (isLocalDocumentId targetId) ->
+                    max 0 (state.serverListOffset - removedCount)
+                _ -> state.serverListOffset
 
             wasSelected :: Bool
             wasSelected = fmap (.id) state.selectedDocument == Just targetId
@@ -2909,6 +2957,7 @@ applyDocumentSoftDeleted msgs targetId result state = case result of
                 { mutatingDocumentId = Nothing
                 , documentSummaries  = nextSummaries
                 , totalDocuments     = nextTotal
+                , serverListOffset   = nextServerOffset
                 , selectedDocument   = if wasSelected then Nothing else state.selectedDocument
                 , draft              = if wasSelected then emptyEditorDraft else state.draft
                 , storedDrafts       = Map.delete targetId state.storedDrafts
@@ -2948,10 +2997,19 @@ applyDocumentRestored msgs targetId result state = case result of
                 StatusActive  -> toDocumentSummary doc : remaining
                 StatusAll     -> toDocumentSummary doc : remaining
 
+            removedCount :: Int
+            removedCount = length state.documentSummaries - length remaining
+
             nextTotal :: Int
             nextTotal = case state.filterState.status of
-                StatusTrashed -> max 0 (state.totalDocuments - (length state.documentSummaries - length remaining))
+                StatusTrashed -> max 0 (state.totalDocuments - removedCount)
                 _             -> state.totalDocuments
+
+            nextServerOffset :: Int
+            nextServerOffset = case state.filterState.status of
+                StatusTrashed | not (isLocalDocumentId targetId) ->
+                    max 0 (state.serverListOffset - removedCount)
+                _ -> state.serverListOffset
 
             wasSelected :: Bool
             wasSelected = fmap (.id) state.selectedDocument == Just targetId
@@ -2959,6 +3017,7 @@ applyDocumentRestored msgs targetId result state = case result of
                 { mutatingDocumentId = Nothing
                 , documentSummaries  = nextSummaries
                 , totalDocuments     = nextTotal
+                , serverListOffset   = nextServerOffset
                 , selectedDocument   = if wasSelected then Just doc else state.selectedDocument
                 , draft              = if wasSelected then draftFromDocument doc else state.draft
                 , editorSyncVersion  = if wasSelected then state.editorSyncVersion + 1 else state.editorSyncVersion
@@ -2986,6 +3045,12 @@ applyDocumentPermanentlyDeleted msgs targetId result state = case result of
             removedCount :: Int
             removedCount = length state.documentSummaries - length remaining
 
+            nextServerOffset :: Int
+            nextServerOffset =
+                if isLocalDocumentId targetId
+                    then state.serverListOffset
+                    else max 0 (state.serverListOffset - removedCount)
+
             wasSelected :: Bool
             wasSelected = fmap (.id) state.selectedDocument == Just targetId
         in  (if wasSelected then clearDirtyFlags else id) state
@@ -2993,6 +3058,7 @@ applyDocumentPermanentlyDeleted msgs targetId result state = case result of
                 , confirmPermanentDelete = Nothing
                 , documentSummaries      = remaining
                 , totalDocuments         = max 0 (state.totalDocuments - removedCount)
+                , serverListOffset       = nextServerOffset
                 , selectedDocument       = if wasSelected then Nothing else state.selectedDocument
                 , draft                  = if wasSelected then emptyEditorDraft else state.draft
                 , storedDrafts           = Map.delete targetId state.storedDrafts
@@ -3258,13 +3324,18 @@ applyEditorEvent evt state = case evt of
         state { editorStats = stats }
     EvtSaveShortcut ->
         state
-    EvtOpenSearch showRep ->
+    EvtOpenSearch showRep mInitQuery ->
         let isEditable :: Bool
             isEditable = maybe False (not . isTrashed) state.selectedDocument
+            nextQuery :: Text
+            nextQuery = case mInitQuery of
+                Just q | not (Txt.null q) -> q
+                _                         -> state.searchPanel.query
         in  state
                 { searchPanel = state.searchPanel
                     { isOpen      = True
                     , showReplace = (showRep && isEditable) || state.searchPanel.showReplace
+                    , query       = nextQuery
                     }
                 }
     EvtCloseSearch ->
@@ -3810,14 +3881,16 @@ updateClientCore env action = case action of
                     && not st.isLoadingMoreDocuments
                     && not st.isServingOfflineCache
                     && st.networkStatus == NetworkOnline
-                    && length st.documentSummaries < st.totalDocuments ->
+                    && st.serverListOffset < max 0 (st.totalDocuments - length (filter (isLocalDocumentId . (.id)) st.documentSummaries)) ->
                     case buildListQueryFromFilter st.filterState of
                         Left vErr ->
                             modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
                         Right baseQuery ->
                             let serverLoadedCount :: Int
                                 serverLoadedCount = length (filter (not . isLocalDocumentId . (.id)) st.documentSummaries)
-                            in  case mkListOffset serverLoadedCount of
+                                effectiveOffset :: Int
+                                effectiveOffset = max serverLoadedCount st.serverListOffset
+                            in  case mkListOffset effectiveOffset of
                                 Left _ -> pure ()
                                 Right nextOffset -> do
                                     let authSeq :: Int
@@ -3833,11 +3906,11 @@ updateClientCore env action = case action of
                                         , isLoadingMoreDocuments = True
                                         , lastError              = Nothing
                                         }
-                                    io (MoreDocumentsLoaded authSeq nextSeq <$> listDocuments env.apiClient pageQuery)
+                                    io (MoreDocumentsLoaded authSeq nextSeq effectiveOffset <$> listDocuments env.apiClient pageQuery)
             _ -> pure ()
-    MoreDocumentsLoaded seqNo reqSeq eDocs ->
+    MoreDocumentsLoaded seqNo reqSeq sentOffset eDocs ->
         guardAuthResponse seqNo eDocs $
-            modify (applyMoreDocumentsResult env.messages reqSeq eDocs)
+            modify (applyMoreDocumentsResult env.messages reqSeq sentOffset eDocs)
     SelectSortOrder nextSort -> do
         st <- get
         when (st.filterState.sortOrder /= nextSort) $ do
@@ -4138,18 +4211,24 @@ updateClientCore env action = case action of
         syncLocalDraftMetaForCurrentState
     ToggleMetadataPanel ->
         modify (\ st -> st { metadataPanelOpen = not st.metadataPanelOpen, headerMenuOpen = False, toolbarMenuOpen = False })
-    SetEditorViewMode mode ->
-        modify $ \ st ->
-            let requestedMode :: EditorViewMode
-                requestedMode =
-                    if st.isNarrowViewport && mode == ModeSplit
-                        then ModeEdit
-                        else mode
-            in  st
-                    { editorViewMode  = normalizeViewMode st.draft.format requestedMode
-                    , headerMenuOpen  = False
-                    , toolbarMenuOpen = False
-                    }
+    SetEditorViewMode mode -> do
+        stBefore <- get
+        let requestedMode :: EditorViewMode
+            requestedMode =
+                if stBefore.isNarrowViewport && mode == ModeSplit
+                    then ModeEdit
+                    else mode
+            nextMode :: EditorViewMode
+            nextMode = normalizeViewMode stBefore.draft.format requestedMode
+            shouldCloseSearch :: Bool
+            shouldCloseSearch = nextMode == ModePreview && stBefore.searchPanel.isOpen
+        modify $ \ st -> st
+            { editorViewMode  = nextMode
+            , searchPanel     = if shouldCloseSearch then st.searchPanel { isOpen = False } else st.searchPanel
+            , headerMenuOpen  = False
+            , toolbarMenuOpen = False
+            }
+        when shouldCloseSearch (io_ (env.sendEditorCmd CmdClearSearch))
     SaveCurrentDocument ->
         triggerSaveCurrentDocument
     DocumentSaved seqNo docId eDoc ->
@@ -4324,19 +4403,20 @@ updateClientCore env action = case action of
         when (st.previewDebounceSeq == seqNo) (modify syncPreviewCache)
     ToggleSearchPanel openReplace -> do
         st <- get
-        if st.searchPanel.isOpen && not openReplace
-            then do
-                modify (\ s -> s { searchPanel = s.searchPanel { isOpen = False } })
-                io_ (env.sendEditorCmd CmdClearSearch)
-            else do
-                modify $ \ s -> s
-                    { searchPanel = s.searchPanel
-                        { isOpen      = True
-                        , showReplace = openReplace || s.searchPanel.showReplace
+        when (st.editorViewMode /= ModePreview) $
+            if st.searchPanel.isOpen && not openReplace
+                then do
+                    modify (\ s -> s { searchPanel = s.searchPanel { isOpen = False } })
+                    io_ (env.sendEditorCmd CmdClearSearch)
+                else do
+                    modify $ \ s -> s
+                        { searchPanel = s.searchPanel
+                            { isOpen      = True
+                            , showReplace = openReplace || s.searchPanel.showReplace
+                            }
                         }
-                    }
-                dispatchCurrentSearch
-                io_ (env.sendEditorCmd CmdFocusSearchInput)
+                    dispatchCurrentSearch
+                    io_ (env.sendEditorCmd CmdFocusSearchInput)
     ToggleReplaceRow ->
         modify $ \ st -> st
             { searchPanel = st.searchPanel { showReplace = not st.searchPanel.showReplace }
@@ -4375,22 +4455,20 @@ updateClientCore env action = case action of
         io_ (env.sendEditorCmd CmdReplaceAll)
     SoftDeleteDocument docId -> do
         st <- get
-        if isLocalDocumentId docId && isJust (currentUserProfile st)
-            then when (isNothing st.savingDocument && st.syncingDocId /= Just docId) $
-                discardLocalUnsyncedDocument docId
-            else case currentAuthSession st of
-                Just session
-                    | st.networkStatus == NetworkOnline
-                        && isNothing st.mutatingDocumentId
-                        && isNothing st.savingDocument
-                        && isNothing st.restoringRevisionDoc
-                        && st.syncingDocId /= Just docId -> do
-                        modify $ \ s -> s
-                            { mutatingDocumentId = Just docId
-                            , lastError          = Nothing
-                            }
-                        io (DocumentSoftDeleted st.authSessionSeq docId <$> softDeleteDocument env.apiClient session.csrfToken docId)
-                _ -> pure ()
+        let hasUnsaved :: Bool
+            hasUnsaved =
+                isLocalDocumentId docId
+                    || Map.member docId st.storedDrafts
+                    || Map.member docId st.pendingSaves
+                    || (fmap (.id) st.selectedDocument == Just docId && isCurrentDocumentDirty st)
+        if hasUnsaved
+            then modify (\ s -> s { confirmSoftDelete = Just docId })
+            else executeSoftDelete docId
+    ConfirmSoftDeleteDocument docId -> do
+        modify (\ s -> s { confirmSoftDelete = Nothing })
+        executeSoftDelete docId
+    CancelSoftDeleteDocument ->
+        modify (\ s -> s { confirmSoftDelete = Nothing })
     DocumentSoftDeleted seqNo docId eDoc ->
         guardAuthResponse seqNo eDoc $ do
             stBefore <- get
@@ -4414,6 +4492,7 @@ updateClientCore env action = case action of
         case currentAuthSession st of
             Just session
                 | st.networkStatus == NetworkOnline
+                    && not st.isBulkTrashMutating
                     && isNothing st.mutatingDocumentId
                     && isNothing st.restoringRevisionDoc -> do
                     modify $ \ s -> s
@@ -4451,6 +4530,7 @@ updateClientCore env action = case action of
             else case currentAuthSession st of
                 Just session
                     | st.networkStatus == NetworkOnline
+                        && not st.isBulkTrashMutating
                         && isNothing st.mutatingDocumentId
                         && isNothing st.restoringRevisionDoc -> do
                         modify $ \ s -> s
@@ -4855,42 +4935,112 @@ updateClientCore env action = case action of
                     when (okCount > 0) $ do
                         reloadDocumentsForCurrentFilter
                         reloadTagsAndFolders
-    RequestRestoreAllTrash -> do
+    RequestRestoreAllTrash ->
+        startBulkTrashOperation False
+    CancelBulkTrash -> do
         st <- get
-        case currentAuthSession st of
-            Just session
-                | st.networkStatus == NetworkOnline
-                    && not st.isBulkTrashMutating
-                    && isNothing st.savingDocument
-                    && isNothing st.mutatingDocumentId
-                    && isNothing st.restoringRevisionDoc -> do
-                    let seqNo :: Int
-                        seqNo = st.authSessionSeq
-                    modify $ \ s -> s
-                        { isBulkTrashMutating = True
-                        , confirmEmptyTrash   = False
-                        , lastError           = Nothing
-                        , statusNotice        = Nothing
-                        }
-                    io (BulkRestoreAllTrashFinished seqNo <$> runBulkRestoreAllTrash env.apiClient session.csrfToken)
-            _ -> pure ()
+        when st.isBulkTrashMutating $ do
+            modify $ \ s -> s
+                { isBulkTrashMutating = False
+                , bulkTrashSeq        = s.bulkTrashSeq + 1
+                , bulkTrashProgress   = Nothing
+                , statusNotice        = Just env.messages.noticeBulkTrashCancelled
+                }
+            reloadDocumentsForCurrentFilter
+            reloadTagsAndFolders
+    BulkTrashTargetsLoaded seqNo trashSeq isEmptyTrash eIds ->
+        guardAuthResponse seqNo eIds $ do
+            st <- get
+            when (st.isBulkTrashMutating && st.bulkTrashSeq == trashSeq) $
+                case eIds of
+                    Left apiErr ->
+                        modify $ \ s -> s
+                            { isBulkTrashMutating = False
+                            , bulkTrashProgress   = Nothing
+                            , lastError           = Just (formatApiClientError env.messages apiErr)
+                            }
+                    Right ids ->
+                        let totalCnt :: Int
+                            totalCnt = length ids
+                        in  if totalCnt == 0
+                                then do
+                                    modify (\ s -> s { isBulkTrashMutating = False, bulkTrashProgress = Nothing })
+                                    if isEmptyTrash
+                                        then io (pure (BulkEmptyTrashFinished seqNo (Right ([], 0))))
+                                        else io (pure (BulkRestoreAllTrashFinished seqNo (Right ([], 0))))
+                                else do
+                                    modify (\ s -> s { bulkTrashProgress = Just (0, totalCnt) })
+                                    stepBulkTrashOperation seqNo trashSeq isEmptyTrash totalCnt ids [] 0
+    BulkTrashStepCompleted seqNo trashSeq isEmptyTrash totalCnt rest okAcc failCnt eOne ->
+        guardAuthResponse seqNo eOne $ do
+            st <- get
+            when (st.isBulkTrashMutating && st.bulkTrashSeq == trashSeq) $ do
+                case eOne of
+                    Right did -> do
+                        let clearSelected :: Bool
+                            clearSelected = fmap (.id) st.selectedDocument == Just did
+                        if isEmptyTrash
+                            then do
+                                modify $ \ s ->
+                                    let base :: ClientState
+                                        base = if clearSelected then clearSelectedDocumentState s else s
+
+                                        nextConfirmDel :: Maybe DocumentId
+                                        nextConfirmDel =
+                                            if base.confirmPermanentDelete == Just did
+                                                then Nothing
+                                                else base.confirmPermanentDelete
+
+                                        nextConfirmSoft :: Maybe DocumentId
+                                        nextConfirmSoft =
+                                            if base.confirmSoftDelete == Just did
+                                                then Nothing
+                                                else base.confirmSoftDelete
+                                    in  base
+                                            { confirmPermanentDelete = nextConfirmDel
+                                            , confirmSoftDelete      = nextConfirmSoft
+                                            , cachedDocuments        = Map.delete did base.cachedDocuments
+                                            , cachedDocSummaries     = Map.delete did base.cachedDocSummaries
+                                            , storedDrafts           = Map.delete did base.storedDrafts
+                                            , orphanedDrafts         = Map.delete did base.orphanedDrafts
+                                            , pendingSaves           = Map.delete did base.pendingSaves
+                                            , syncConflicts          = Map.delete did base.syncConflicts
+                                            , conflictWriteRollbacks = Map.delete did base.conflictWriteRollbacks
+                                            }
+                                io_ (env.offlineStore.deleteCachedDocument did)
+                                io_ (env.offlineStore.deletePendingSave did)
+                                io_ (env.offlineStore.deleteSyncConflict did)
+                                io_ (env.draftStorage.deleteStoredDraft did)
+                                for_ (currentUserId st) $ \ uid ->
+                                    io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid did))
+                            else do
+                                modify $ \ s ->
+                                    let base :: ClientState
+                                        base = if clearSelected then clearSelectedDocumentState s else s
+                                    in  base
+                                            { cachedDocuments    = Map.delete did base.cachedDocuments
+                                            , cachedDocSummaries = Map.delete did base.cachedDocSummaries
+                                            }
+                                for_ (currentUserId st) $ \ uid ->
+                                    io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing did initialRevisionNumber))
+                        when clearSelected (io_ (env.sendEditorCmd CmdResetEditor))
+                    Left _ -> pure ()
+                let (nextOkAcc, nextFailCnt) = case eOne of
+                        Right did -> (did : okAcc, failCnt)
+                        Left _    -> (okAcc, failCnt + 1)
+                stepBulkTrashOperation seqNo trashSeq isEmptyTrash totalCnt rest nextOkAcc nextFailCnt
     BulkRestoreAllTrashFinished seqNo eRes ->
         guardAuthResponse seqNo eRes $ do
             case eRes of
                 Left apiErr ->
                     modify $ \ s -> s
                         { isBulkTrashMutating = False
+                        , bulkTrashProgress   = Nothing
                         , lastError           = Just (formatApiClientError env.messages apiErr)
                         }
                 Right (restoredIds, failCount) -> do
-                    let restoredSet :: Set DocumentId
-                        restoredSet = Set.fromList restoredIds
-
-                        okCount :: Int
+                    let okCount :: Int
                         okCount = length restoredIds
-                    stBefore <- get
-                    let clearSelected :: Bool
-                        clearSelected = maybe False (\ d -> Set.member d.id restoredSet) stBefore.selectedDocument
 
                         failNote :: Text
                         failNote =
@@ -4900,26 +5050,18 @@ updateClientCore env action = case action of
                                     <> env.messages.noticeBulkFailCountSuffix
                                     <> env.messages.noticeBulkFailDetailClose
                                 else ""
-                    modify $ \ s ->
-                        let base :: ClientState
-                            base = if clearSelected then clearSelectedDocumentState s else s
-                        in  base
-                                { isBulkTrashMutating = False
-                                , cachedDocuments     = Map.withoutKeys base.cachedDocuments restoredSet
-                                , cachedDocSummaries  = Map.withoutKeys base.cachedDocSummaries restoredSet
-                                , statusNotice        =
-                                    if okCount > 0
-                                        then Just (Txt.pack (show okCount) <> env.messages.noticeRestoreAllTrash <> failNote)
-                                        else Nothing
-                                , lastError           =
-                                    if okCount == 0 && failCount > 0
-                                        then Just (env.messages.errServerPrefix <> " (" <> Txt.pack (show failCount) <> ")")
-                                        else Nothing
-                                }
-                    when clearSelected (io_ (env.sendEditorCmd CmdResetEditor))
-                    for_ (currentUserId stBefore) $ \ uid ->
-                        for_ restoredIds $ \ docId ->
-                            io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing docId initialRevisionNumber))
+                    modify $ \ s -> s
+                        { isBulkTrashMutating = False
+                        , bulkTrashProgress   = Nothing
+                        , statusNotice        =
+                            if okCount > 0
+                                then Just (Txt.pack (show okCount) <> env.messages.noticeRestoreAllTrash <> failNote)
+                                else Nothing
+                        , lastError           =
+                            if okCount == 0 && failCount > 0
+                                then Just (env.messages.errServerPrefix <> " (" <> Txt.pack (show failCount) <> ")")
+                                else Nothing
+                        }
                     when (okCount > 0) $ do
                         reloadDocumentsForCurrentFilter
                         reloadTagsAndFolders
@@ -4929,42 +5071,20 @@ updateClientCore env action = case action of
             modify (\ s -> s { confirmEmptyTrash = True })
     CancelEmptyTrash ->
         modify (\ s -> s { confirmEmptyTrash = False })
-    ConfirmEmptyTrash -> do
-        st <- get
-        case currentAuthSession st of
-            Just session
-                | st.networkStatus == NetworkOnline
-                    && not st.isBulkTrashMutating
-                    && isNothing st.savingDocument
-                    && isNothing st.mutatingDocumentId
-                    && isNothing st.restoringRevisionDoc -> do
-                    let seqNo :: Int
-                        seqNo = st.authSessionSeq
-                    modify $ \ s -> s
-                        { isBulkTrashMutating = True
-                        , confirmEmptyTrash   = False
-                        , lastError           = Nothing
-                        , statusNotice        = Nothing
-                        }
-                    io (BulkEmptyTrashFinished seqNo <$> runBulkEmptyTrash env.apiClient session.csrfToken)
-            _ -> modify (\ s -> s { confirmEmptyTrash = False })
+    ConfirmEmptyTrash ->
+        startBulkTrashOperation True
     BulkEmptyTrashFinished seqNo eRes ->
         guardAuthResponse seqNo eRes $ do
             case eRes of
                 Left apiErr ->
                     modify $ \ s -> s
                         { isBulkTrashMutating = False
+                        , bulkTrashProgress   = Nothing
                         , lastError           = Just (formatApiClientError env.messages apiErr)
                         }
                 Right (deletedIds, failCount) -> do
-                    let delSet :: Set DocumentId
-                        delSet = Set.fromList deletedIds
-
-                        okCount :: Int
+                    let okCount :: Int
                         okCount = length deletedIds
-                    stBefore <- get
-                    let clearSelected :: Bool
-                        clearSelected = maybe False (\ d -> Set.member d.id delSet) stBefore.selectedDocument
 
                         failNote :: Text
                         failNote =
@@ -4974,41 +5094,18 @@ updateClientCore env action = case action of
                                     <> env.messages.noticeBulkFailCountSuffix
                                     <> env.messages.noticeBulkFailDetailClose
                                 else ""
-                    modify $ \ s ->
-                        let base :: ClientState
-                            base = if clearSelected then clearSelectedDocumentState s else s
-
-                            nextConfirmDel :: Maybe DocumentId
-                            nextConfirmDel = case base.confirmPermanentDelete of
-                                Just cid | Set.member cid delSet -> Nothing
-                                other                            -> other
-                        in  base
-                                { isBulkTrashMutating    = False
-                                , confirmPermanentDelete = nextConfirmDel
-                                , cachedDocuments        = Map.withoutKeys base.cachedDocuments delSet
-                                , cachedDocSummaries     = Map.withoutKeys base.cachedDocSummaries delSet
-                                , storedDrafts           = Map.withoutKeys base.storedDrafts delSet
-                                , orphanedDrafts         = Map.withoutKeys base.orphanedDrafts delSet
-                                , pendingSaves           = Map.withoutKeys base.pendingSaves delSet
-                                , syncConflicts          = Map.withoutKeys base.syncConflicts delSet
-                                , conflictWriteRollbacks = Map.withoutKeys base.conflictWriteRollbacks delSet
-                                , statusNotice           =
-                                    if okCount > 0
-                                        then Just (Txt.pack (show okCount) <> env.messages.noticeEmptyTrash <> failNote)
-                                        else Nothing
-                                , lastError              =
-                                    if okCount == 0 && failCount > 0
-                                        then Just (env.messages.errServerPrefix <> " (" <> Txt.pack (show failCount) <> ")")
-                                        else Nothing
-                                }
-                    for_ deletedIds $ \ docId -> do
-                        io_ (env.offlineStore.deleteCachedDocument docId)
-                        io_ (env.offlineStore.deletePendingSave docId)
-                        io_ (env.offlineStore.deleteSyncConflict docId)
-                        io_ (env.draftStorage.deleteStoredDraft docId)
-                        for_ (currentUserId stBefore) $ \ uid ->
-                            io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId))
-                    when clearSelected (io_ (env.sendEditorCmd CmdResetEditor))
+                    modify $ \ s -> s
+                        { isBulkTrashMutating = False
+                        , bulkTrashProgress   = Nothing
+                        , statusNotice        =
+                            if okCount > 0
+                                then Just (Txt.pack (show okCount) <> env.messages.noticeEmptyTrash <> failNote)
+                                else Nothing
+                        , lastError           =
+                            if okCount == 0 && failCount > 0
+                                then Just (env.messages.errServerPrefix <> " (" <> Txt.pack (show failCount) <> ")")
+                                else Nothing
+                        }
                     when (okCount > 0) $ do
                         reloadDocumentsForCurrentFilter
                         reloadTagsAndFolders
@@ -5877,7 +5974,8 @@ updateClientCore env action = case action of
                 modify $ \ s ->
                     let base :: ClientState
                         base = (if shouldClearLocalSelected then clearDirtyFlags else id) s
-                            { pendingSaves             = Map.delete docId s.pendingSaves
+                            { confirmSoftDelete        = if s.confirmSoftDelete == Just docId then Nothing else s.confirmSoftDelete
+                            , pendingSaves             = Map.delete docId s.pendingSaves
                             , syncSkippedDocIds        = Set.delete docId s.syncSkippedDocIds
                             , syncConflicts            = Map.delete docId s.syncConflicts
                             , failedOfflineWriteDocIds = Set.delete docId s.failedOfflineWriteDocIds
@@ -8314,6 +8412,90 @@ updateClientCore env action = case action of
                 Left err -> pure (Left err)
                 Right () -> appendPendingDocs h pss
 
+    executeSoftDelete :: DocumentId -> Effect () () ClientState ClientAction
+    executeSoftDelete docId = do
+        st <- get
+        if isLocalDocumentId docId && isJust (currentUserProfile st)
+            then when (isNothing st.savingDocument && st.syncingDocId /= Just docId) $
+                discardLocalUnsyncedDocument docId
+            else case currentAuthSession st of
+                Just session
+                    | st.networkStatus == NetworkOnline
+                        && isNothing st.mutatingDocumentId
+                        && isNothing st.savingDocument
+                        && isNothing st.restoringRevisionDoc
+                        && st.syncingDocId /= Just docId -> do
+                        modify $ \ s -> s
+                            { mutatingDocumentId = Just docId
+                            , lastError          = Nothing
+                            }
+                        io (DocumentSoftDeleted st.authSessionSeq docId <$> softDeleteDocument env.apiClient session.csrfToken docId)
+                _ -> pure ()
+
+    startBulkTrashOperation :: Bool -> Effect () () ClientState ClientAction
+    startBulkTrashOperation isEmptyTrash = do
+        st <- get
+        case currentAuthSession st of
+            Just _
+                | st.networkStatus == NetworkOnline
+                    && not st.isBulkTrashMutating
+                    && isNothing st.savingDocument
+                    && isNothing st.mutatingDocumentId
+                    && isNothing st.restoringRevisionDoc ->
+                    case buildListQueryFromFilter (setFilterStatus StatusTrashed st.filterState) of
+                        Left vErr ->
+                            modify (\ s -> s { confirmEmptyTrash = False, lastError = Just (formatValidationError env.messages vErr) })
+                        Right baseQuery -> do
+                            let seqNo :: Int
+                                seqNo = st.authSessionSeq
+                                nextTrashSeq :: Int
+                                nextTrashSeq = st.bulkTrashSeq + 1
+                            modify $ \ s -> s
+                                { isBulkTrashMutating = True
+                                , bulkTrashSeq        = nextTrashSeq
+                                , bulkTrashProgress   = Just (0, 0)
+                                , confirmEmptyTrash   = False
+                                , lastError           = Nothing
+                                , statusNotice        = Nothing
+                                }
+                            io (BulkTrashTargetsLoaded seqNo nextTrashSeq isEmptyTrash <$> collectAllFilteredDocumentIds env.apiClient baseQuery)
+            _ -> modify (\ s -> s { confirmEmptyTrash = False })
+
+    stepBulkTrashOperation ::
+           Int
+        -> Int
+        -> Bool
+        -> Int
+        -> [DocumentId]
+        -> [DocumentId]
+        -> Int
+        -> Effect () () ClientState ClientAction
+    stepBulkTrashOperation seqNo trashSeq isEmptyTrash totalCnt remaining okAcc failCnt = do
+        st <- get
+        when (st.isBulkTrashMutating && st.bulkTrashSeq == trashSeq) $
+            case remaining of
+                [] -> do
+                    modify (\ s -> s { bulkTrashProgress = Just (totalCnt, totalCnt) })
+                    let finalRes = Right (reverse okAcc, failCnt)
+                    if isEmptyTrash
+                        then io (pure (BulkEmptyTrashFinished seqNo finalRes))
+                        else io (pure (BulkRestoreAllTrashFinished seqNo finalRes))
+                (docId : rest) -> do
+                    let doneCnt :: Int
+                        doneCnt = length okAcc + failCnt
+                    modify (\ s -> s { bulkTrashProgress = Just (doneCnt, totalCnt) })
+                    case currentAuthSession st of
+                        Nothing ->
+                            modify (\ s -> s { isBulkTrashMutating = False, bulkTrashProgress = Nothing })
+                        Just session ->
+                            if isEmptyTrash
+                                then io $ do
+                                    eRes <- permanentDeleteDocument env.apiClient session.csrfToken docId
+                                    pure (BulkTrashStepCompleted seqNo trashSeq isEmptyTrash totalCnt rest okAcc failCnt (docId <$ eRes))
+                                else io $ do
+                                    eRes <- restoreDocument env.apiClient session.csrfToken docId
+                                    pure (BulkTrashStepCompleted seqNo trashSeq isEmptyTrash totalCnt rest okAcc failCnt (docId <$ eRes))
+
     syncEditorFromCurrentState :: Bool -> Effect () () ClientState ClientAction
     syncEditorFromCurrentState shouldResetHistory =
         syncEditorWithSelection shouldResetHistory Nothing
@@ -8445,6 +8627,7 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , availableFolders             = []
     , documentSummaries            = []
     , totalDocuments               = 0
+    , serverListOffset             = 0
     , listRequestSeq               = state.listRequestSeq + 1
     , isLoadingDocuments           = False
     , isLoadingMoreDocuments       = False
@@ -8455,7 +8638,10 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , bulkExportProgress           = Nothing
     , bulkExportHandle             = Nothing
     , isBulkTrashMutating          = False
+    , bulkTrashSeq                 = state.bulkTrashSeq + 1
+    , bulkTrashProgress            = Nothing
     , confirmEmptyTrash            = False
+    , confirmSoftDelete            = Nothing
     , accountSettings              = emptyAccountSettingsState
     , pendingListReloadAfterCreate = False
     , pendingListReloadAfterImport = False
@@ -8540,6 +8726,7 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , availableFolders             = []
     , documentSummaries            = []
     , totalDocuments               = 0
+    , serverListOffset             = 0
     , listRequestSeq               = state.listRequestSeq + 1
     , isLoadingDocuments           = False
     , isLoadingMoreDocuments       = False
@@ -8550,7 +8737,10 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , bulkExportProgress           = Nothing
     , bulkExportHandle             = Nothing
     , isBulkTrashMutating          = False
+    , bulkTrashSeq                 = state.bulkTrashSeq + 1
+    , bulkTrashProgress            = Nothing
     , confirmEmptyTrash            = False
+    , confirmSoftDelete            = Nothing
     , accountSettings              = emptyAccountSettingsState
     , pendingListReloadAfterCreate = False
     , pendingListReloadAfterImport = False
@@ -8713,6 +8903,7 @@ setSearchQueryText nextQuery sp = SearchPanelState
     , useRegex      = sp.useRegex
     , matchCount    = sp.matchCount
     , activeMatch   = sp.activeMatch
+    , matchCapped   = sp.matchCapped
     , regexError    = sp.regexError
     }
 
@@ -8727,6 +8918,7 @@ setSearchReplaceText nextReplace sp = SearchPanelState
     , useRegex      = sp.useRegex
     , matchCount    = sp.matchCount
     , activeMatch   = sp.activeMatch
+    , matchCapped   = sp.matchCapped
     , regexError    = sp.regexError
     }
 
@@ -8741,6 +8933,7 @@ toggleSearchCase sp = SearchPanelState
     , useRegex      = sp.useRegex
     , matchCount    = sp.matchCount
     , activeMatch   = sp.activeMatch
+    , matchCapped   = sp.matchCapped
     , regexError    = sp.regexError
     }
 
@@ -8755,6 +8948,7 @@ toggleSearchWholeWord sp = SearchPanelState
     , useRegex      = sp.useRegex
     , matchCount    = sp.matchCount
     , activeMatch   = sp.activeMatch
+    , matchCapped   = sp.matchCapped
     , regexError    = sp.regexError
     }
 
@@ -8769,6 +8963,7 @@ toggleSearchRegexMode sp = SearchPanelState
     , useRegex      = not sp.useRegex
     , matchCount    = sp.matchCount
     , activeMatch   = sp.activeMatch
+    , matchCapped   = sp.matchCapped
     , regexError    = sp.regexError
     }
 
@@ -8783,6 +8978,7 @@ setSearchStatus st sp = SearchPanelState
     , useRegex      = sp.useRegex
     , matchCount    = st.matchCount
     , activeMatch   = st.activeMatch
+    , matchCapped   = st.matchCapped
     , regexError    = st.regexError
     }
 
@@ -8806,44 +9002,6 @@ clearSelectedDocumentState s = clearDirtyFlags s
     , commandPaletteQuery = ""
     , searchPanel         = emptySearchPanelState
     }
-
-collectAllDocumentSummaries ::
-       ApiClient
-    -> DocumentStatusFilter
-    -> IO (Either ApiClientError [DocumentSummary])
-collectAllDocumentSummaries client statusFilter = go 0 Set.empty []
-  where
-    pageLimit = fromRight defaultDocumentListQuery.limit (mkListLimit 200)
-
-    go :: Int -> Set DocumentId -> [DocumentSummary] -> IO (Either ApiClientError [DocumentSummary])
-    go offset seen acc =
-        case mkListOffset offset of
-            Left _ -> pure (Right (reverse acc))
-            Right validOffset -> do
-                let query :: DocumentListQuery
-                    query = defaultDocumentListQuery
-                        { status = statusFilter
-                        , limit  = pageLimit
-                        , offset = validOffset
-                        }
-                ePage <- listDocuments client query
-                case ePage of
-                    Left err -> pure (Left err)
-                    Right page ->
-                        let fresh :: [DocumentSummary]
-                            fresh = filter (\ s -> not (Set.member s.id seen)) page.documents
-
-                            nextSeen :: Set DocumentId
-                            nextSeen = foldr (Set.insert . (.id)) seen fresh
-
-                            nextAcc :: [DocumentSummary]
-                            nextAcc = reverse fresh <> acc
-
-                            nextOffset :: Int
-                            nextOffset = offset + length page.documents
-                        in  if null page.documents || nextOffset >= page.total
-                                then pure (Right (reverse nextAcc))
-                                else go nextOffset nextSeen nextAcc
 
 -- | 所有者一致の未同期保存キューエントリを検索する。
 findOwnedPendingSave :: UserId -> DocumentId -> Map DocumentId PendingSyncSave -> Maybe PendingSyncSave
@@ -8945,47 +9103,40 @@ runMultiImport msgs client csrf folder tags files initialErrors =
                     Right doc ->
                         go rest (doc : acc) failCnt mErr
 
-runBulkRestoreAllTrash ::
+collectAllFilteredDocumentIds ::
        ApiClient
-    -> CsrfToken
-    -> IO (Either ApiClientError ([DocumentId], Int))
-runBulkRestoreAllTrash client csrf = do
-    eSummaries <- collectAllDocumentSummaries client StatusTrashed
-    case eSummaries of
-        Left err        -> pure (Left err)
-        Right summaries -> go (map (.id) summaries) [] 0
+    -> DocumentListQuery
+    -> IO (Either ApiClientError [DocumentId])
+collectAllFilteredDocumentIds client baseQuery = go 0 Set.empty []
   where
-    go :: [DocumentId] -> [DocumentId] -> Int -> IO (Either ApiClientError ([DocumentId], Int))
-    go [] restoredAcc failCnt = pure (Right (reverse restoredAcc, failCnt))
-    go (docId : rest) restoredAcc failCnt = do
-        eRes <- restoreDocument client csrf docId
-        case eRes of
-            Left apiErr
-                | isUnauthorizedError apiErr -> pure (Left apiErr)
-                | otherwise                  -> go rest restoredAcc (failCnt + 1)
-            Right _ ->
-                go rest (docId : restoredAcc) failCnt
+    go :: Int -> Set DocumentId -> [DocumentId] -> IO (Either ApiClientError [DocumentId])
+    go offset seen acc =
+        case mkListOffset offset of
+            Left _ -> pure (Right (reverse acc))
+            Right off -> do
+                let query :: DocumentListQuery
+                    query = baseQuery
+                        { limit  = fromRight defaultListLimitValue (mkListLimit 100)
+                        , offset = off
+                        }
+                ePage <- listDocuments client query
+                case ePage of
+                    Left err -> pure (Left err)
+                    Right page ->
+                        let freshIds :: [DocumentId]
+                            freshIds = [s.id | s <- page.documents, not (Set.member s.id seen)]
 
-runBulkEmptyTrash ::
-       ApiClient
-    -> CsrfToken
-    -> IO (Either ApiClientError ([DocumentId], Int))
-runBulkEmptyTrash client csrf = do
-    eSummaries <- collectAllDocumentSummaries client StatusTrashed
-    case eSummaries of
-        Left err        -> pure (Left err)
-        Right summaries -> go (map (.id) summaries) [] 0
-  where
-    go :: [DocumentId] -> [DocumentId] -> Int -> IO (Either ApiClientError ([DocumentId], Int))
-    go [] deletedAcc failCnt = pure (Right (reverse deletedAcc, failCnt))
-    go (docId : rest) deletedAcc failCnt = do
-        eRes <- permanentDeleteDocument client csrf docId
-        case eRes of
-            Left apiErr
-                | isUnauthorizedError apiErr -> pure (Left apiErr)
-                | otherwise                  -> go rest deletedAcc (failCnt + 1)
-            Right () ->
-                go rest (docId : deletedAcc) failCnt
+                            nextSeen :: Set DocumentId
+                            nextSeen = foldr Set.insert seen freshIds
+
+                            nextAcc :: [DocumentId]
+                            nextAcc = reverse freshIds <> acc
+
+                            nextOffset :: Int
+                            nextOffset = offset + length page.documents
+                        in  if null page.documents || nextOffset >= page.total
+                                then pure (Right (reverse nextAcc))
+                                else go nextOffset nextSeen nextAcc
 
 -- | ビュー関数と依存環境を束ねてトップレベル Miso 'App' コンポーネントを構築する。
 -- マウント直後に 'Initialize' を発火し、CodeMirror 6 ブリッジおよび IndexedDB ストレージブリッジのイベント購読を登録する。

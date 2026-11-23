@@ -15,6 +15,9 @@
        - HTTPS で配信すること（ローカル検証の `localhost` / `127.0.0.1` を除く）。
        - `.wasm` に `application/wasm`、`.webmanifest` に `application/manifest+json; charset=utf-8` の MIME タイプを設定すること。
        - `sw.js`・`index.html`・`manifest.webmanifest` には `Cache-Control: no-cache` を付与し、ブラウザの Service Worker 更新チェックを阻害しないこと。また現行アセット（`.js` / `.css` / `.wasm` 等）はファイル名にコンテンツハッシュを含まないため、更新時のバージョン不整合を防ぐため全静的アセットに `Cache-Control: no-cache`（または ETag による再検証）を設定することを推奨する。
+     - **外部 HTTPS 画像と Content-Security-Policy (CSP) 方針**:
+       - 既定の CSP はプライバシー保護・オフライン整合性のため `img-src 'self' data: blob:` とし、Markdown プレビュー内の外部 `http(s)://` 画像の自動フェッチを遮断します（プレビュー側には別タブで開くフォールバックリンクを併設）。
+       - セルフホスト運用で外部 HTTPS 画像のインライン表示を明示的に許可したい場合は、`.htaccess` またはリバースプロキシの `Content-Security-Policy` の `img-src` へ `https:` を追加してください。
    - SQLite DB ファイルは Web 公開ディレクトリ外に配置し、環境変数で指定する（WAL モード + `busy_timeout` は初回接続時に自動適用）。
    - ルーティング配置は `SCRIPT_NAME=/cgi-bin/tamatsuzura.cgi, PATH_INFO=/api/...` 方式および `ScriptAlias /api /path/to/tamatsuzura-cgi`（`SCRIPT_NAME=/api, PATH_INFO=/...`）方式の双方に対応。
    - 必須・任意環境変数:

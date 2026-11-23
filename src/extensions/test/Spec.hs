@@ -154,9 +154,9 @@ spec = do
                 expected :: DocumentBody
                 expected = DocumentBody $ Txt.unlines
                     [ "<!-- TOC -->"
-                    , "- [第1章](#第1章)"
-                    , "  - [節 1.1](#節-11)"
-                    , "    - [項 1.1.1](#項-111)"
+                    , "- [第1章](#tt-md-h-第1章)"
+                    , "  - [節 1.1](#tt-md-h-節-11)"
+                    , "    - [項 1.1.1](#tt-md-h-項-111)"
                     , "<!-- /TOC -->"
                     , ""
                     , "# 第1章"

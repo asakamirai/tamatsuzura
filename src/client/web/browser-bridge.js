@@ -257,21 +257,144 @@ function initMobileViewportAndFocusBridge() {
       true
     );
 
-    // Close active modal on Escape key via its [data-modal-close="true"] button
+    // Modal Escape close, Tab focus trap, and Command Palette Arrow/Enter keyboard navigation
+    const FOCUSABLE_SELECTOR = [
+      'a[href]',
+      'button:not([disabled])',
+      'input:not([disabled]):not([type="hidden"])',
+      'select:not([disabled])',
+      'textarea:not([disabled])',
+      '[tabindex]:not([tabindex="-1"])',
+    ].join(", ");
+
+    let lastFocusedBeforeModal = null;
+    let wasModalOpen = false;
+
+    const getTopModalBackdrop = () => {
+      const backdrops = document.querySelectorAll(".tt-modal-backdrop");
+      return backdrops.length > 0 ? backdrops[backdrops.length - 1] : null;
+    };
+
+    const getModalFocusables = (backdrop) => {
+      const card = backdrop.querySelector(".tt-modal-card") || backdrop;
+      return Array.from(card.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+        (el) => el.offsetParent !== null || el === document.activeElement
+      );
+    };
+
+    if (typeof MutationObserver === "function" && document.body) {
+      const modalObserver = new MutationObserver(() => {
+        const backdrop = getTopModalBackdrop();
+        const isOpen = Boolean(backdrop);
+        if (isOpen && !wasModalOpen) {
+          wasModalOpen = true;
+          if (document.activeElement && !backdrop.contains(document.activeElement)) {
+            lastFocusedBeforeModal = document.activeElement;
+          }
+          const focusables = getModalFocusables(backdrop);
+          const preferred = backdrop.querySelector("input:not([disabled]), textarea:not([disabled])") || focusables[0];
+          if (preferred && typeof preferred.focus === "function" && !backdrop.contains(document.activeElement)) {
+            preferred.focus();
+          }
+        } else if (!isOpen && wasModalOpen) {
+          wasModalOpen = false;
+          if (
+            lastFocusedBeforeModal &&
+            document.contains(lastFocusedBeforeModal) &&
+            typeof lastFocusedBeforeModal.focus === "function"
+          ) {
+            lastFocusedBeforeModal.focus();
+          }
+          lastFocusedBeforeModal = null;
+        }
+      });
+      modalObserver.observe(document.body, { childList: true, subtree: true });
+    }
+
     document.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) {
+      if (event.isComposing || event.keyCode === 229) {
         return;
       }
-      const backdrops = document.querySelectorAll(".tt-modal-backdrop");
-      const backdrop = backdrops.length > 0 ? backdrops[backdrops.length - 1] : null;
+      const backdrop = getTopModalBackdrop();
       if (!backdrop) {
         return;
       }
-      const closeBtn = backdrop.querySelector('[data-modal-close="true"]:not(:disabled)');
-      if (closeBtn && typeof closeBtn.click === "function") {
-        event.preventDefault();
-        event.stopPropagation();
-        closeBtn.click();
+
+      if (event.key === "Escape") {
+        const closeBtn = backdrop.querySelector('[data-modal-close="true"]:not(:disabled)');
+        if (closeBtn && typeof closeBtn.click === "function") {
+          event.preventDefault();
+          event.stopPropagation();
+          closeBtn.click();
+        }
+        return;
+      }
+
+      // Focus trap inside active modal
+      if (event.key === "Tab") {
+        const focusables = getModalFocusables(backdrop);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (!backdrop.contains(active)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        } else if (event.shiftKey && active === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          first.focus();
+        }
+        return;
+      }
+
+      // Command Palette keyboard navigation (ArrowDown / ArrowUp / Enter)
+      const palette = backdrop.querySelector(".tt-command-palette");
+      if (palette && (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Enter")) {
+        const items = Array.from(palette.querySelectorAll(".tt-command-palette-item:not(:disabled)"));
+        if (items.length === 0) {
+          return;
+        }
+        let activeIdx = items.findIndex((el) => el.classList.contains("tt-command-palette-item-active"));
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault();
+          event.stopPropagation();
+          items.forEach((el) => el.classList.remove("tt-command-palette-item-active"));
+          if (event.key === "ArrowDown") {
+            activeIdx = activeIdx < 0 ? 0 : (activeIdx + 1) % items.length;
+          } else {
+            activeIdx = activeIdx <= 0 ? items.length - 1 : activeIdx - 1;
+          }
+          items[activeIdx].classList.add("tt-command-palette-item-active");
+          if (typeof items[activeIdx].scrollIntoView === "function") {
+            items[activeIdx].scrollIntoView({ block: "nearest" });
+          }
+        } else if (event.key === "Enter" && event.target && event.target.id === "tt-command-palette-input") {
+          event.preventDefault();
+          event.stopPropagation();
+          const chosen = activeIdx >= 0 ? items[activeIdx] : items[0];
+          if (chosen && typeof chosen.click === "function") {
+            chosen.click();
+          }
+        }
+      }
+    });
+
+    // Reset command palette active highlight whenever the filter query changes so VDOM reuse
+    // does not leave the active class stuck on a different filtered item.
+    document.addEventListener("input", (event) => {
+      if (event.target && event.target.id === "tt-command-palette-input") {
+        const palette = document.querySelector(".tt-command-palette");
+        if (palette) {
+          palette
+            .querySelectorAll(".tt-command-palette-item-active")
+            .forEach((el) => el.classList.remove("tt-command-palette-item-active"));
+        }
       }
     });
   }

@@ -77,13 +77,14 @@ function buildSearchQueryObject(params) {
 
 function computeSearchStatus(state, params) {
   if (!params || !params.query) {
-    return { matchCount: 0, activeMatch: 0, regexError: null };
+    return { matchCount: 0, activeMatch: 0, matchCapped: false, regexError: null };
   }
   const sq = buildSearchQueryObject(params);
   if (!sq.valid) {
     return {
       matchCount: 0,
       activeMatch: 0,
+      matchCapped: false,
       regexError: "Invalid regular expression",
     };
   }
@@ -92,7 +93,7 @@ function computeSearchStatus(state, params) {
     cursor = sq.getCursor(state);
   } catch (err) {
     const detail = err && err.message ? String(err.message) : "Invalid regular expression";
-    return { matchCount: 0, activeMatch: 0, regexError: detail };
+    return { matchCount: 0, activeMatch: 0, matchCapped: false, regexError: detail };
   }
 
   const selFrom = state.selection.main.from;
@@ -109,7 +110,7 @@ function computeSearchStatus(state, params) {
     }
     next = cursor.next();
   }
-  return { matchCount, activeMatch, regexError: null };
+  return { matchCount, activeMatch, matchCapped: !next.done, regexError: null };
 }
 
 function isImeComposing(event) {
@@ -482,29 +483,64 @@ class TamaTsuzuraEditorManager {
         }
         return;
       }
-      if (inSearchField && event.key === "Enter" && this.view && this.hasValidActiveSearch()) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (targetId === "tt-replace-input" && !event.shiftKey && !this.currentReadOnly) {
-          replaceNext(this.view);
-        } else if (event.shiftKey) {
-          findPrevious(this.view);
-        } else {
-          findNext(this.view);
+      if (inSearchField && event.key === "Enter" && this.view) {
+        this.flushPendingSearch();
+        if (this.hasValidActiveSearch()) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (targetId === "tt-replace-input" && !event.shiftKey && !this.currentReadOnly) {
+            replaceNext(this.view);
+          } else if (event.shiftKey) {
+            findPrevious(this.view);
+          } else {
+            findNext(this.view);
+          }
+          this.emitSearchStatus(this.view.state);
+          return;
         }
-        this.emitSearchStatus(this.view.state);
-        return;
+      }
+      // F3 / Shift+F3 search navigation across editor & search panel
+      if (event.key === "F3" && !event.ctrlKey && !event.metaKey && !event.altKey && !hasActiveModal) {
+        if (this.view && this.isEditorVisibleForSearch()) {
+          this.flushPendingSearch();
+          if (this.hasValidActiveSearch()) {
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.shiftKey) {
+              findPrevious(this.view);
+            } else {
+              findNext(this.view);
+            }
+            this.emitSearchStatus(this.view.state);
+            return;
+          }
+        }
       }
     }
 
     const key = (event.key || "").toLowerCase();
     const isKeyF = key === "f" || key === "\u0192" || event.code === "KeyF";
+    const initialSelectionQuery = () => {
+      if (!this.view) {
+        return null;
+      }
+      const sel = this.view.state.selection.main;
+      if (sel.empty || sel.to - sel.from > 200) {
+        return null;
+      }
+      const selected = this.view.state.sliceDoc(sel.from, sel.to);
+      if (!selected || selected.includes("\n") || selected.includes("\r")) {
+        return null;
+      }
+      return selected;
+    };
+
     // macOS standard Replace shortcut: Cmd+Option+F (only when editor is visible)
     if (isMacPlatform && event.metaKey && event.altKey && !event.ctrlKey && isKeyF) {
       if (this.isEditorVisibleForSearch()) {
         event.preventDefault();
         event.stopPropagation();
-        this.emit({ type: "openSearch", showReplace: true });
+        this.emit({ type: "openSearch", showReplace: true, initialQuery: initialSelectionQuery() });
       }
       return;
     }
@@ -528,11 +564,28 @@ class TamaTsuzuraEditorManager {
       if (this.isEditorVisibleForSearch()) {
         event.preventDefault();
         event.stopPropagation();
-        this.emit({ type: "openSearch", showReplace: false });
+        this.emit({ type: "openSearch", showReplace: false, initialQuery: initialSelectionQuery() });
+      }
+    } else if (key === "g" && !hasActiveModal && !isImeComposing(event)) {
+      const isModG = isMacPlatform ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey);
+      if (isModG && this.view && this.isEditorVisibleForSearch()) {
+        this.flushPendingSearch();
+        if (this.hasValidActiveSearch()) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (event.shiftKey) {
+            findPrevious(this.view);
+          } else {
+            findNext(this.view);
+          }
+          this.emitSearchStatus(this.view.state);
+        }
       }
     } else if (key === "k" && !event.shiftKey) {
+      // Avoid hijacking macOS standard Ctrl+K (kill to end of line); require Cmd+K on macOS and Ctrl+K elsewhere.
+      const isPaletteShortcut = isMacPlatform ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey);
       const hasEditorShell = Boolean(typeof document !== "undefined" && document.querySelector(".tt-editor-shell"));
-      if (hasEditorShell && !hasActiveModal && !isImeComposing(event)) {
+      if (isPaletteShortcut && hasEditorShell && !hasActiveModal && !isImeComposing(event)) {
         event.preventDefault();
         event.stopPropagation();
         this.emit({ type: "openCommandPalette" });
@@ -541,7 +594,7 @@ class TamaTsuzuraEditorManager {
       if (this.isEditorVisibleForSearch()) {
         event.preventDefault();
         event.stopPropagation();
-        this.emit({ type: "openSearch", showReplace: true });
+        this.emit({ type: "openSearch", showReplace: true, initialQuery: initialSelectionQuery() });
       }
     }
   }
@@ -587,8 +640,44 @@ class TamaTsuzuraEditorManager {
       type: "searchStatus",
       matchCount: status.matchCount,
       activeMatch: status.activeMatch,
+      matchCapped: Boolean(status.matchCapped),
       regexError: status.regexError,
     });
+  }
+
+  scheduleApplySearch(params) {
+    if (this.searchDebounceTimer !== undefined && this.searchDebounceTimer !== null) {
+      clearTimeout(this.searchDebounceTimer);
+      this.searchDebounceTimer = null;
+    }
+    this.pendingSearchParams = params;
+    if (!params || !params.query) {
+      this.flushPendingSearch();
+      return;
+    }
+    this.searchDebounceTimer = setTimeout(() => {
+      this.flushPendingSearch();
+    }, 70);
+  }
+
+  clearPendingSearchDebounce() {
+    if (this.searchDebounceTimer !== undefined && this.searchDebounceTimer !== null) {
+      clearTimeout(this.searchDebounceTimer);
+      this.searchDebounceTimer = null;
+    }
+    this.pendingSearchParams = undefined;
+  }
+
+  flushPendingSearch() {
+    if (this.searchDebounceTimer !== undefined && this.searchDebounceTimer !== null) {
+      clearTimeout(this.searchDebounceTimer);
+      this.searchDebounceTimer = null;
+    }
+    if (this.pendingSearchParams !== undefined) {
+      const next = this.pendingSearchParams;
+      this.pendingSearchParams = undefined;
+      this.applySearchState(next);
+    }
   }
 
   hasValidActiveSearch() {
@@ -808,6 +897,7 @@ class TamaTsuzuraEditorManager {
       return;
     }
     this.clearBodySyncTimer();
+    this.clearPendingSearchDebounce();
     this.pendingCompositionSync = false;
     this.detachEditContextCompositionListener();
     if (this.view) {
@@ -819,6 +909,7 @@ class TamaTsuzuraEditorManager {
 
   resetEditor() {
     this.clearBodySyncTimer();
+    this.clearPendingSearchDebounce();
     this.pendingSync = null;
     this.pendingFocus = false;
     this.pendingCompositionSync = false;
@@ -1011,7 +1102,7 @@ class TamaTsuzuraEditorManager {
         this.resetEditor();
         break;
       case "applySearch":
-        this.applySearchState({
+        this.scheduleApplySearch({
           query: cmd.query || "",
           replacement: cmd.replacement || "",
           caseSensitive: Boolean(cmd.caseSensitive),
@@ -1020,27 +1111,31 @@ class TamaTsuzuraEditorManager {
         });
         break;
       case "clearSearch":
-        this.applySearchState(null);
+        this.scheduleApplySearch(null);
         break;
       case "findNext":
+        this.flushPendingSearch();
         if (this.view && this.hasValidActiveSearch()) {
           findNext(this.view);
           this.emitSearchStatus(this.view.state);
         }
         break;
       case "findPrevious":
+        this.flushPendingSearch();
         if (this.view && this.hasValidActiveSearch()) {
           findPrevious(this.view);
           this.emitSearchStatus(this.view.state);
         }
         break;
       case "replaceNext":
+        this.flushPendingSearch();
         if (this.view && !this.currentReadOnly && this.hasValidActiveSearch()) {
           replaceNext(this.view);
           this.emitSearchStatus(this.view.state);
         }
         break;
       case "replaceAll":
+        this.flushPendingSearch();
         if (this.view && !this.currentReadOnly && this.hasValidActiveSearch()) {
           replaceAll(this.view);
           this.emitSearchStatus(this.view.state);

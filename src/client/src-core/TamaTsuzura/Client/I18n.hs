@@ -569,6 +569,10 @@ data UiMessages = UiMessages
       -- ^ 一括エクスポート実行中ラベル
     , noticeBulkExportCancelled  :: !Text
       -- ^ 一括エクスポートをキャンセルした際の通知文言
+    , noticeBulkTrashCancelled   :: !Text
+      -- ^ ゴミ箱一括操作キャンセル完了通知
+    , actionCancelBulkTrash      :: !Text
+      -- ^ 実行中のゴミ箱一括操作を中断するボタンラベル
     , actionRestoreAllTrash      :: !Text
       -- ^ ゴミ箱内の文書をすべて復元するボタンラベル
     , actionEmptyTrash           :: !Text
@@ -667,6 +671,12 @@ data UiMessages = UiMessages
       -- ^ 未保存変更破棄確認モーダル本文
     , confirmPermanentDelTitle   :: !Text
       -- ^ 完全削除確認モーダル見出し
+    , confirmSoftDeleteTitle     :: !Text
+      -- ^ 未保存変更付き文書のゴミ箱移動確認モーダル見出し
+    , confirmSoftDeleteBody      :: !Text
+      -- ^ 未保存変更付き文書のゴミ箱移動確認モーダル本文
+    , actionConfirmSoftDelete    :: !Text
+      -- ^ 未保存変更を破棄してゴミ箱へ移動する確定ボタンラベル
     , confirmPermanentDelBody    :: !Text
       -- ^ 完全削除確認モーダル本文
     , errNetworkPrefix           :: !Text
@@ -1034,6 +1044,8 @@ jaMessages = UiMessages
     , actionBulkExport           = "一括保存"
     , actionBulkExporting        = "出力中..."
     , noticeBulkExportCancelled  = "一括エクスポートをキャンセルしました。"
+    , noticeBulkTrashCancelled   = "ゴミ箱の一括操作を中断しました。"
+    , actionCancelBulkTrash      = "中断"
     , actionRestoreAllTrash      = "すべて復元"
     , actionEmptyTrash           = "ゴミ箱を空にする"
     , confirmEmptyTrashTitle     = "ゴミ箱を空にしますか？"
@@ -1075,6 +1087,9 @@ jaMessages = UiMessages
     , confirmUnsavedTitle        = "未保存の変更があります"
     , confirmUnsavedBody         = "現在の文書に未保存の変更があります。保存せずに移動すると変更は失われます。"
     , confirmPermanentDelTitle   = "文書を完全に削除しますか？"
+    , confirmSoftDeleteTitle     = "未保存の変更があります。ゴミ箱へ移動しますか？"
+    , confirmSoftDeleteBody      = "この文書には未保存のローカル変更があります。ゴミ箱へ移動すると未保存ドラフトは破棄されます。"
+    , actionConfirmSoftDelete    = "破棄してゴミ箱へ"
     , confirmPermanentDelBody    = "この操作は取り消せません。対象文書はサーバから完全に削除されます。"
     , errNetworkPrefix           = "サーバへ接続できませんでした"
     , errValidationPrefix        = "入力内容に誤りがあります"

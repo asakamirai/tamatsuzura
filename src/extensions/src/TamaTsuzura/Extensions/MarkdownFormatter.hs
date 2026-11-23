@@ -20,7 +20,12 @@ import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           TamaTsuzura.Common.Document     (DocumentBody(..))
-import           TamaTsuzura.Common.Text         (ToText(..), assignUniqueSlug, stripInlineMarkdownForSlug)
+import           TamaTsuzura.Common.Text
+    ( ToText(..)
+    , assignUniqueSlug
+    , stripInlineMarkdownForSlug
+    , toHeadingAnchorId
+    )
 import           TamaTsuzura.ExtensionApi
     ( CommandId(..)
     , CommandName(..)
@@ -308,7 +313,7 @@ insertOrUpdateTocWithDepth maxDepth body =
     formatTocEntry (level, title, slug) =
         let indent :: Text
             indent = Txt.replicate ((level - 1) * 2) " "
-        in  indent <> "- [" <> title <> "](#" <> slug <> ")"
+        in  indent <> "- [" <> title <> "](#" <> toHeadingAnchorId slug <> ")"
 
 -- | CommonMark 準拠のフェンス開始判定 (先頭空白 0〜3 個、長さ 3 以上、バックティックフェンスの info に @`@ を含まない)。
 parseOpeningFence :: Text -> Maybe FenceState

@@ -112,6 +112,7 @@ import           TamaTsuzura.Client.App
     , applyDocumentSaved
     , applyDocumentSoftDeleted
     , applyDocumentsResult
+    , applyMoreDocumentsResult
     , applyDraftStorageEvent
     , applyDraftsLoaded
     , applyNetworkStatusChanged
@@ -1009,10 +1010,10 @@ spec = do
                 afterBody = applyEditorEvent (EvtBodyChanged "新しい本文" stats Nothing Nothing) base
 
                 afterSearchOpen :: ClientState
-                afterSearchOpen = applyEditorEvent (EvtOpenSearch True) afterBody
+                afterSearchOpen = applyEditorEvent (EvtOpenSearch True Nothing) afterBody
 
                 afterSearchStat :: ClientState
-                afterSearchStat = applyEditorEvent (EvtSearchStatus (EditorSearchStatus 4 2 Nothing)) afterSearchOpen
+                afterSearchStat = applyEditorEvent (EvtSearchStatus (EditorSearchStatus 4 2 False Nothing)) afterSearchOpen
 
                 afterHist :: ClientState
                 afterHist = applyEditorEvent (EvtHistoryState True False) afterSearchStat
@@ -1304,12 +1305,15 @@ spec = do
 
         it "decodes all CodeMirror editor events and rejects malformed JSON" $ do
             decodeEditorEventJson "{\"type\":\"saveShortcut\"}" `shouldBe` Right EvtSaveShortcut
-            decodeEditorEventJson "{\"type\":\"openSearch\",\"showReplace\":true}" `shouldBe` Right (EvtOpenSearch True)
+            decodeEditorEventJson "{\"type\":\"openSearch\",\"showReplace\":true}" `shouldBe` Right (EvtOpenSearch True Nothing)
+            decodeEditorEventJson "{\"type\":\"openSearch\",\"showReplace\":false,\"initialQuery\":\"hello\"}" `shouldBe` Right (EvtOpenSearch False (Just "hello"))
             decodeEditorEventJson "{\"type\":\"closeSearch\"}" `shouldBe` Right EvtCloseSearch
             decodeEditorEventJson "{\"type\":\"historyState\",\"canUndo\":true,\"canRedo\":false}"
                 `shouldBe` Right (EvtHistoryState True False)
             decodeEditorEventJson "{\"type\":\"searchStatus\",\"matchCount\":5,\"activeMatch\":2,\"regexError\":null}"
-                `shouldBe` Right (EvtSearchStatus (EditorSearchStatus 5 2 Nothing))
+                `shouldBe` Right (EvtSearchStatus (EditorSearchStatus 5 2 False Nothing))
+            decodeEditorEventJson "{\"type\":\"searchStatus\",\"matchCount\":1000,\"activeMatch\":1,\"matchCapped\":true,\"regexError\":null}"
+                `shouldBe` Right (EvtSearchStatus (EditorSearchStatus 1000 1 True Nothing))
             decodeEditorEventJson
                 "{\"type\":\"bodyChanged\",\"body\":\"abc\",\"stats\":{\"lineCount\":1,\"charCount\":3,\"cursorLine\":1,\"cursorCol\":4}}"
                 `shouldBe` Right (EvtBodyChanged "abc" (EditorStats 1 3 1 4 0 0) Nothing Nothing)
@@ -1390,7 +1394,7 @@ spec = do
             case parseMarkdown "| L | C | R |\n| :--- | :---: | ---: |\n| 1 | 2 | 3 |" of
                 [MdTable [AlignLeft, AlignCenter, AlignRight] _ _] -> pure ()
                 other -> expectationFailure ("Unexpected table AST: " <> show other)
-            renderedHtml `shouldSatisfy` Txt.isInfixOf "<h1 id=\"見出し1\">見出し1</h1>"
+            renderedHtml `shouldSatisfy` Txt.isInfixOf "<h1 id=\"tt-md-h-見出し1\">見出し1</h1>"
             renderedHtml `shouldSatisfy` Txt.isInfixOf "<strong>太字</strong>"
             renderedHtml `shouldSatisfy` Txt.isInfixOf "<em>斜体</em>"
             renderedHtml `shouldSatisfy` Txt.isInfixOf "<del>取消</del>"
@@ -1679,7 +1683,7 @@ spec = do
             s6.cachedPreviewBlocks `shouldBe` parseMarkdown "# 更新後"
 
             writeIORef cmdRef []
-            (s7, _) <- runActionQueue env [EditorEventReceived (EvtOpenSearch True)] s6
+            (s7, _) <- runActionQueue env [SetEditorViewMode ModeSplit, EditorEventReceived (EvtOpenSearch True Nothing)] s6
             s7.searchPanel.isOpen `shouldBe` True
             s7.searchPanel.showReplace `shouldBe` True
             cmds7 <- readIORef cmdRef
@@ -2050,6 +2054,7 @@ spec = do
                             , useRegex      = False
                             , matchCount    = 1
                             , activeMatch   = 1
+                            , matchCapped   = False
                             , regexError    = Nothing
                             }
                         , pendingNavigation      = Just NavReturnToList
@@ -2069,7 +2074,7 @@ spec = do
             onlineHtml `shouldSatisfy` Txt.isInfixOf jaMessages.statusOnline
             onlineHtml `shouldSatisfy` Txt.isInfixOf "設計メモ"
             onlineHtml `shouldSatisfy` Txt.isInfixOf "<tt-codemirror-editor"
-            onlineHtml `shouldSatisfy` Txt.isInfixOf "<h1 id=\"見出し\">見出し</h1>"
+            onlineHtml `shouldSatisfy` Txt.isInfixOf "<h1 id=\"tt-md-h-見出し\">見出し</h1>"
             onlineHtml `shouldSatisfy` Txt.isInfixOf jaMessages.searchReplaceAllLabel
             onlineHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmUnsavedTitle
             onlineHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmPermanentDelTitle
@@ -4313,12 +4318,14 @@ spec = do
             (localId `elem` delPending) `shouldBe` True
             (localId `elem` delCached) `shouldBe` True
 
-            -- Soft-deleting an unsynced local document discards it locally without server calls
+            -- Soft-deleting an unsynced local document prompts confirmation and then discards it locally without server calls
             (sLocal2, _) <- runActionQueue env [RequestCreateDocument] authOffline
             localId2 <- case sLocal2.selectedDocument of
                 Just d  -> pure d.id
                 Nothing -> expectationFailure "Expected second local doc" >> expectRight (mkDocumentId "fallback2")
-            (sDiscarded, _) <- runActionQueue env [SoftDeleteDocument localId2] sLocal2
+            (sConfirmLocal, _) <- runActionQueue env [SoftDeleteDocument localId2] sLocal2
+            sConfirmLocal.confirmSoftDelete `shouldBe` Just localId2
+            (sDiscarded, _) <- runActionQueue env [ConfirmSoftDeleteDocument localId2] sConfirmLocal
             sDiscarded.selectedDocument `shouldBe` Nothing
             Map.member localId2 sDiscarded.pendingSaves `shouldBe` False
             Map.member localId2 sDiscarded.cachedDocuments `shouldBe` False
@@ -5444,7 +5451,7 @@ spec = do
             let staleSeq :: Int
                 staleSeq = sOffSorted.listRequestSeq - 1
             (sIgnoredStale, _) <- runUpdateStep envPg
-                (MoreDocumentsLoaded sOffSorted.authSessionSeq staleSeq (Right (DocumentListResponse [sA] 1)))
+                (MoreDocumentsLoaded sOffSorted.authSessionSeq staleSeq 0 (Right (DocumentListResponse [sA] 1)))
                 sOffSorted
             map (.id) sIgnoredStale.documentSummaries `shouldBe` [docC.id, docA.id, docB.id]
             (sCleared, _) <- runActionQueue envPg [ClearFilters] (sOffSorted { filterState = sOffSorted.filterState { searchInput = "x" } })
@@ -6680,7 +6687,7 @@ spec = do
             let mdSample :: Text
                 mdSample = Txt.unlines
                     [ "<!-- TOC -->"
-                    , "- [見出し](#見出し)"
+                    , "- [見出し](#tt-md-h-見出し)"
                     , "<!-- /TOC -->"
                     , ""
                     , "# 見出し"
@@ -6702,10 +6709,10 @@ spec = do
                 mdHtml :: Text
                 mdHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () () (renderMarkdownView mdSample)))
             mdHtml `shouldSatisfy` (not . Txt.isInfixOf "<!-- TOC -->")
-            mdHtml `shouldSatisfy` Txt.isInfixOf "id=\"見出し\""
-            mdHtml `shouldSatisfy` Txt.isInfixOf "id=\"見出し-1\""
-            mdHtml `shouldSatisfy` Txt.isInfixOf "id=\"見出し-1-1\""
-            mdHtml `shouldSatisfy` Txt.isInfixOf "href=\"#見出し\""
+            mdHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-h-見出し\""
+            mdHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-h-見出し-1\""
+            mdHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-h-見出し-1-1\""
+            mdHtml `shouldSatisfy` Txt.isInfixOf "href=\"#tt-md-h-見出し\""
             mdHtml `shouldSatisfy` Txt.isInfixOf "<table"
             mdHtml `shouldSatisfy` Txt.isInfixOf "<em>italic</em>"
             mdHtml `shouldSatisfy` Txt.isInfixOf "<strong>bold <em>italic</em></strong>"
@@ -7194,7 +7201,7 @@ spec = do
                 (r : _) -> r.url `shouldSatisfy` Txt.isInfixOf "offset=1"
                 []      -> expectationFailure "Expected LoadMoreDocuments HTTP request"
             (sMore, _) <- runActionQueue env0
-                [MoreDocumentsLoaded sPaged.authSessionSeq sPaged.listRequestSeq (Right (DocumentListResponse [toDocumentSummary doc1Tagged] 4))]
+                [MoreDocumentsLoaded sPaged.authSessionSeq sPaged.listRequestSeq 1 (Right (DocumentListResponse [toDocumentSummary doc1Tagged] 4))]
                 sPaged
             sMore.totalDocuments `shouldBe` 5
 
@@ -7703,6 +7710,123 @@ spec = do
                         Left err -> expectationFailure ("Invalid streamed bulk export JSON: " <> err)
                 other -> expectationFailure ("Expected 1 exported bulk file, got: " <> show (length other))
 
+    describe "M19 Phase 3: Markdown syntax/IDs/links, search shortcuts/cap, trash bulk progress/cancel, unsaved delete confirm, and pagination drift" $ do
+        it "prefixes heading DOM ids, opens relative links in new tab, adds fallback link for external images, and fixes Japanese Markdown syntax" $ do
+            -- 1. Heading ID prefix + hash link auto-prefixing + relative link new tab + external image fallback link
+            let mdHtml :: Text
+                mdHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () () (renderMarkdownView "# tt-cm-editor\n\n[jump](#tt-cm-editor)\n[rel](notes/foo.md)\n![logo](https://example.com/logo.png)")))
+            mdHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-h-tt-cm-editor\""
+            mdHtml `shouldSatisfy` Txt.isInfixOf "href=\"#tt-md-h-tt-cm-editor\""
+            mdHtml `shouldSatisfy` Txt.isInfixOf "href=\"notes/foo.md\" target=\"_blank\" rel=\"noopener noreferrer\""
+            mdHtml `shouldSatisfy` Txt.isInfixOf "tt-md-ext-img-wrap"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "referrerpolicy=\"no-referrer\""
+
+            -- 2. Japanese _emphasis_ vs ASCII snake_case, bare URL boundaries, multiline HTML comments, and code block inside list
+            parseInlines "日本語の_強調_です" `shouldBe`
+                [InlineText "日本語の", InlineEmph [InlineText "強調"], InlineText "です"]
+            parseInlines "snake_case_name" `shouldBe` [InlineText "snake_case_name"]
+            case parseInlines "詳細はhttps://example.com/pathをご覧ください" of
+                [InlineText "詳細は", InlineLink u [InlineText "https://example.com/path"], InlineText "をご覧ください"] ->
+                    toText u `shouldBe` "https://example.com/path"
+                other -> expectationFailure ("Unexpected Japanese bare URL parse: " <> show other)
+            parseMarkdown "前文\n<!--\n複数行\nコメント\n-->\n後文" `shouldBe`
+                [MdParagraph [InlineText "前文"], MdParagraph [InlineText "後文"]]
+            case parseMarkdown "- 項目1\n  ```haskell\n  x = 1\n  ```\n- 項目2" of
+                [MdUnorderedList [item1, item2]] -> do
+                    item1.children `shouldBe` [MdCodeBlock (Just "haskell") "x = 1"]
+                    item2.content `shouldBe` [InlineText "項目2"]
+                other -> expectationFailure ("Expected single list with nested code block, got: " <> show other)
+            case parseMarkdown "- 項目1\n    ```haskell\n    y = 2\n    ```\n- 項目2" of
+                [MdUnorderedList [item1, item2]] -> do
+                    item1.children `shouldBe` [MdCodeBlock (Just "haskell") "y = 2"]
+                    item2.content `shouldBe` [InlineText "項目2"]
+                other -> expectationFailure ("Expected 4-space indented code block inside list, got: " <> show other)
+            case parseMarkdown "- 項目1\n\t```haskell\n\tz = 3\n\t```\n- 項目2" of
+                [MdUnorderedList [item1, item2]] -> do
+                    item1.children `shouldBe` [MdCodeBlock (Just "haskell") "z = 3"]
+                    item2.content `shouldBe` [InlineText "項目2"]
+                other -> expectationFailure ("Expected tab-indented code block inside list, got: " <> show other)
+
+            -- 3. External image inside link must not emit nested <a>
+            let imgInLinkHtml :: Text
+                imgInLinkHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () () (renderMarkdownView "[![badge](https://example.com/badge.png)](https://example.com)")))
+            imgInLinkHtml `shouldSatisfy` Txt.isInfixOf "href=\"https://example.com\""
+            imgInLinkHtml `shouldSatisfy` Txt.isInfixOf "src=\"https://example.com/badge.png\""
+            imgInLinkHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-md-ext-img-link")
+
+        it "seeds search query from selection, closes search in ModePreview, formats capped match counts, confirms unsaved delete, and avoids pagination drift" $ do
+            authState0 <- mkAuthenticatedState
+            docId <- expectRight (mkDocumentId "doc-m19-p3")
+            docTitle <- expectRight (mkDocumentTitle "検証文書")
+            let doc :: Document
+                doc = Document
+                    { id        = docId
+                    , title     = docTitle
+                    , body      = DocumentBody "alpha beta gamma"
+                    , format    = FormatMarkdown
+                    , folder    = Nothing
+                    , tags      = emptyTagSet
+                    , revision  = initialRevisionNumber
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleUtcTime
+                    , deletedAt = Nothing
+                    }
+                sOpen :: ClientState
+                sOpen = authState0 { selectedDocument = Just doc, draft = draftFromDocument doc }
+            (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+
+            -- Selection-seeded EvtOpenSearch + matchCapped counter formatting
+            (sSearch, _) <- runActionQueue env0 [EditorEventReceived (EvtOpenSearch False (Just "beta"))] sOpen
+            sSearch.searchPanel.isOpen `shouldBe` True
+            sSearch.searchPanel.query `shouldBe` "beta"
+            let sCapped :: ClientState
+                sCapped = applyEditorEvent (EvtSearchStatus (EditorSearchStatus 10000 3 True Nothing)) sSearch
+            formatSearchMatchCounter jaMessages sCapped.searchPanel `shouldBe` ("3 / 10000+" <> jaMessages.documentsCountUnit)
+
+            -- Switching to ModePreview closes search panel
+            (sPrev, _) <- runActionQueue env0 [SetEditorViewMode ModePreview] sSearch
+            sPrev.searchPanel.isOpen `shouldBe` False
+
+            -- SoftDeleteDocument on dirty doc opens confirmation modal instead of deleting immediately
+            let sDirty :: ClientState
+                sDirty = sOpen { draftMetaDirty = True }
+            (sConfirm, _) <- runActionQueue env0 [SoftDeleteDocument docId] sDirty
+            sConfirm.confirmSoftDelete `shouldBe` Just docId
+            sConfirm.mutatingDocumentId `shouldBe` Nothing
+
+            -- Pagination drift: duplicate page advances serverListOffset and soft-delete decrements it
+            let sPage1 :: ClientState
+                sPage1 = applyDocumentsResult jaMessages 0 (Right (DocumentListResponse [toDocumentSummary doc] 2)) authState0
+            sPage1.serverListOffset `shouldBe` 1
+            let sAfterDel :: ClientState
+                sAfterDel = applyDocumentSoftDeleted jaMessages doc.id (Right (withDocDeletedAt (Just sampleUtcTime) doc)) sPage1
+            sAfterDel.serverListOffset `shouldBe` 0
+            let sPage2 :: ClientState
+                sPage2 = applyMoreDocumentsResult jaMessages 0 1 (Right (DocumentListResponse [toDocumentSummary doc] 2)) sPage1
+            sPage2.serverListOffset `shouldBe` 2
+            length sPage2.documentSummaries `shouldBe` 1
+
+            -- Cancellable bulk trash mutation cleans up already-processed items on partial completion + cancel
+            uidTrash <- mkSampleUserId "user-alice"
+            docId2 <- expectRight (mkDocumentId "doc-m19-p3-2")
+            let sTrashBusy :: ClientState
+                sTrashBusy = authState0
+                    { isBulkTrashMutating = True
+                    , bulkTrashSeq        = 3
+                    , bulkTrashProgress   = Just (0, 2)
+                    , selectedDocument    = Just doc
+                    , draft               = draftFromDocument doc
+                    , cachedDocuments     = Map.singleton doc.id (CachedDocument uidTrash doc sampleUtcTime)
+                    }
+            (sAfterStep1, _) <- runUpdateStep env0 (BulkTrashStepCompleted authState0.authSessionSeq 3 True 2 [docId2] [] 0 (Right doc.id)) sTrashBusy
+            sAfterStep1.selectedDocument `shouldBe` Nothing
+            Map.member doc.id sAfterStep1.cachedDocuments `shouldBe` False
+            (sTrashCancelled, _) <- runActionQueue env0 [CancelBulkTrash] sAfterStep1
+            sTrashCancelled.isBulkTrashMutating `shouldBe` False
+            sTrashCancelled.bulkTrashProgress `shouldBe` Nothing
+            sTrashCancelled.bulkTrashSeq `shouldBe` 4
+            sTrashCancelled.statusNotice `shouldBe` Just jaMessages.noticeBulkTrashCancelled
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -7874,6 +7998,7 @@ mkTestSearchPanel q cnt act err = SearchPanelState
     , useRegex      = False
     , matchCount    = cnt
     , activeMatch   = act
+    , matchCapped   = False
     , regexError    = err
     }
 
