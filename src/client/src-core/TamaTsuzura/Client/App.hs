@@ -69,7 +69,6 @@ module TamaTsuzura.Client.App
     , applyAuthSessionChecked
     , applyAuthSubmitted
     , applySessionExpired
-    , applyExtensionById
     , applyExtensionCommand
     , applyHealthResult
     , applyDocumentsResult
@@ -312,6 +311,7 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionId
     , ExtensionMetadata(..)
     , ExtensionResult(..)
+    , TextSelection(..)
     , runExtensionCommand
     , toExtensionCommandInfo
     )
@@ -1056,6 +1056,12 @@ data ClientState = ClientState
       -- ^ 拡張機能管理・コマンド実行パネルを開いているか
     , enabledExtensions            :: !(Set ExtensionId)
       -- ^ 現在有効化されている拡張機能 ID の集合
+    , extensionParams              :: !(Map (ExtensionId, CommandId) (Map Text Text))
+      -- ^ 拡張コマンドごとのユーザー設定パラメータ値
+    , commandPaletteOpen           :: !Bool
+      -- ^ 拡張コマンドパレットモーダルを開いているか
+    , commandPaletteQuery          :: !Text
+      -- ^ コマンドパレットの絞り込みクエリ
     , pendingNavigation            :: !(Maybe PendingNavigation)
       -- ^ 未保存変更破棄の確認ダイアログ待ち遷移
     , pendingNavAfterSave          :: !(Maybe (DocumentId, PendingNavigation))
@@ -1250,12 +1256,18 @@ data ClientAction
       -- ^ 完全削除を確定実行する (@DELETE /api/documents/{id}/permanent@)
     | DocumentPermanentlyDeleted !Int !DocumentId !(Either ApiClientError ())
       -- ^ 完全削除の結果受信 (認証セッション世代番号, 文書 ID, 結果)
-    | ApplyExtension !ExtensionId
-      -- ^ 指定した拡張機能のプライマリ変換を現在の編集本文へ適用する (互換アクション)
     | ToggleExtensionsPanel
       -- ^ 拡張機能管理パネルの開閉
     | ToggleExtensionEnabled !ExtensionId
       -- ^ 指定した拡張機能の有効・無効を切り替える
+    | UpdateExtensionParam !ExtensionId !CommandId !Text !Text
+      -- ^ 拡張コマンドの設定パラメータを更新する (拡張 ID, コマンド ID, キー, 値)
+    | ToggleCommandPalette
+      -- ^ 拡張コマンドパレットモーダルの開閉
+    | CloseCommandPalette
+      -- ^ 拡張コマンドパレットモーダルを閉じる
+    | UpdateCommandPaletteQuery !Text
+      -- ^ コマンドパレットの検索クエリを更新する
     | UserExtensionPrefsLoaded !Int !UserId !(Either Text (Maybe (Set ExtensionId)))
       -- ^ IndexedDB からユーザー別の拡張機能有効/無効設定を読み込んだ結果
     | RequestBulkExport
@@ -1504,6 +1516,9 @@ initialClientState exts =
             , revisionHistory              = emptyRevisionHistoryState
             , extensionsPanelOpen          = False
             , enabledExtensions            = defaultEnabledExtensions catalog
+            , extensionParams              = Map.empty
+            , commandPaletteOpen           = False
+            , commandPaletteQuery          = ""
             , pendingNavigation            = Nothing
             , pendingNavAfterSave          = Nothing
             , confirmPermanentDelete       = Nothing
@@ -1610,6 +1625,9 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , headerMenuOpen               = False
     , toolbarMenuOpen              = False
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
+    , extensionParams              = Map.empty
+    , commandPaletteOpen           = False
+    , commandPaletteQuery          = ""
     , pendingNavigation            = Nothing
     , pendingNavAfterSave          = Nothing
     , confirmPermanentDelete       = Nothing
@@ -2028,7 +2046,17 @@ hasActiveFilters flt =
 
 -- | 現在のクライアント状態から CodeMirror 6 同期ペイロードを構築する。
 buildEditorSyncPayload :: UiMessages -> Bool -> ClientState -> Maybe EditorSyncPayload
-buildEditorSyncPayload msgs shouldResetHistory state = case state.selectedDocument of
+buildEditorSyncPayload msgs shouldResetHistory =
+    buildEditorSyncPayloadWithSelection msgs shouldResetHistory Nothing
+
+-- | 任意の選択範囲指定付きで CodeMirror 6 同期ペイロードを構築する。
+buildEditorSyncPayloadWithSelection ::
+       UiMessages
+    -> Bool
+    -> Maybe (Int, Int)
+    -> ClientState
+    -> Maybe EditorSyncPayload
+buildEditorSyncPayloadWithSelection msgs shouldResetHistory mSel state = case state.selectedDocument of
     Nothing  -> Nothing
     Just doc -> Just EditorSyncPayload
         { docId        = toText doc.id
@@ -2038,58 +2066,65 @@ buildEditorSyncPayload msgs shouldResetHistory state = case state.selectedDocume
         , readOnly     = isTrashed doc
         , placeholder  = msgs.editorBodyPlaceholder
         , resetHistory = shouldResetHistory
+        , selection    = mSel
         }
-
--- | 指定した ID の拡張を現在の本文へ適用する。
--- 該当拡張が存在しない、またはゴミ箱内の読み取り専用文書を開いている場合は状態を変更しない。
-applyExtensionById :: [Extension] -> ExtensionId -> ClientState -> ClientState
-applyExtensionById exts targetId state
-    | maybe False isTrashed state.selectedDocument = state
-    | otherwise = case find hasTargetId exts of
-        Nothing  -> state
-        Just ext ->
-            let nextBody :: DocumentBody
-                nextBody = ext.transformBuffer state.draft.body
-            in  syncBodyDirtyFlag state
-                    { draft             = setDraftBody nextBody state.draft
-                    , editorSyncVersion = state.editorSyncVersion + 1
-                    , editorStats       = computeTextStats (toText nextBody)
-                    }
-  where
-    hasTargetId :: Extension -> Bool
-    hasTargetId ext = ext.metadata.extensionId == targetId
 
 -- | 拡張レジストリ内の該当コマンドを検索し、フォーマット制約を検証した上で現在の本文へ純粋に適用する。
 -- 有効化状態 ('enabledExtensions') および選択文書・ゴミ箱・通信中ガードの判定は
 -- 'updateClient' の 'RunExtensionCommand' 側で実施する。
 -- コマンド不在・フォーマット不一致・コマンド固有失敗は 'Left' で返し、
--- 正常時は更新後 'ClientState' と任意の実行サマリ文言を返す。
+-- 正常時は更新後 'ClientState'・任意の実行サマリ文言・任意の適用後選択範囲を返す。
 applyExtensionCommand ::
        [Extension]
     -> ExtensionId
     -> CommandId
     -> ClientState
-    -> Either ExtensionError (ClientState, Maybe Text)
+    -> Either ExtensionError (ClientState, Maybe Text, Maybe TextSelection)
 applyExtensionCommand exts targetExtId targetCmdId state =
     case find (\ ext -> ext.metadata.extensionId == targetExtId) exts of
         Nothing ->
             Left (ExtensionCommandNotFound targetExtId targetCmdId)
         Just ext ->
-            let ctx :: ExtensionContext
+            let currentSel :: TextSelection
+                currentSel = TextSelection
+                    { anchor  = state.editorStats.selectionStart
+                    , headPos = state.editorStats.selectionEnd
+                    }
+
+                cmdParams :: Map Text Text
+                cmdParams = Map.findWithDefault Map.empty (targetExtId, targetCmdId) state.extensionParams
+
+                ctx :: ExtensionContext
                 ctx = ExtensionContext
-                    { body   = state.draft.body
-                    , format = state.draft.format
+                    { body      = state.draft.body
+                    , format    = state.draft.format
+                    , selection = Just currentSel
+                    , params    = cmdParams
                     }
             in  case runExtensionCommand ext targetCmdId ctx of
                     Left err -> Left err
                     Right res ->
-                        let nextState :: ClientState
+                        let baseStats :: EditorStats
+                            baseStats = computeTextStats (toText res.nextBody)
+
+                            nextStats :: EditorStats
+                            nextStats = case res.nextSelection of
+                                Just sel -> baseStats
+                                    { selectionStart = max 0 sel.anchor
+                                    , selectionEnd   = max 0 sel.headPos
+                                    }
+                                Nothing -> baseStats
+                                    { selectionStart = min baseStats.charCount state.editorStats.selectionStart
+                                    , selectionEnd   = min baseStats.charCount state.editorStats.selectionEnd
+                                    }
+
+                            nextState :: ClientState
                             nextState = syncBodyDirtyFlag state
                                 { draft             = setDraftBody res.nextBody state.draft
                                 , editorSyncVersion = state.editorSyncVersion + 1
-                                , editorStats       = computeTextStats (toText res.nextBody)
+                                , editorStats       = nextStats
                                 }
-                        in  Right (nextState, res.summary)
+                        in  Right (nextState, res.summary, res.nextSelection)
 
 -- | ヘルスチェック応答をクライアント状態へ純粋に反映する。
 applyHealthResult ::
@@ -2392,6 +2427,8 @@ applyDocumentLoaded msgs reqId result state
                         , canRedo             = False
                         , revisionHistory     = resetRevisionHistory state.revisionHistory
                         , extensionsPanelOpen = False
+                        , commandPaletteOpen  = False
+                        , commandPaletteQuery = ""
                         , mobilePane          = PaneEditor
                         , lastError          = Nothing
                         , statusNotice       = Just msgs.noticeDraftRestored
@@ -2412,6 +2449,8 @@ applyDocumentLoaded msgs reqId result state
                         , canRedo             = False
                         , revisionHistory     = resetRevisionHistory state.revisionHistory
                         , extensionsPanelOpen = False
+                        , commandPaletteOpen  = False
+                        , commandPaletteQuery = ""
                         , mobilePane          = PaneEditor
                         , lastError          = Nothing
                         , statusNotice       = Nothing
@@ -2433,6 +2472,8 @@ applyDocumentLoaded msgs reqId result state
                         , canRedo             = False
                         , revisionHistory     = resetRevisionHistory state.revisionHistory
                         , extensionsPanelOpen = False
+                        , commandPaletteOpen  = False
+                        , commandPaletteQuery = ""
                         , mobilePane          = PaneEditor
                         , lastError          = Nothing
                         , statusNotice       = Nothing
@@ -2453,6 +2494,8 @@ applyDocumentLoaded msgs reqId result state
                         , canRedo             = False
                         , revisionHistory     = resetRevisionHistory state.revisionHistory
                         , extensionsPanelOpen = False
+                        , commandPaletteOpen  = False
+                        , commandPaletteQuery = ""
                         , mobilePane          = PaneEditor
                         , lastError          = Nothing
                         , statusNotice       = Nothing
@@ -2517,6 +2560,8 @@ applyDocumentCreated _ (Right doc) state =
             , canRedo             = False
             , revisionHistory     = resetRevisionHistory state.revisionHistory
             , extensionsPanelOpen = False
+            , commandPaletteOpen  = False
+            , commandPaletteQuery = ""
             , mobilePane          = PaneEditor
             , lastError          = Nothing
             , statusNotice       = Nothing
@@ -3030,6 +3075,8 @@ applyEditorEvent evt state = case evt of
             { canUndo = undoable
             , canRedo = redoable
             }
+    EvtOpenCommandPalette ->
+        state
 
 -- | 表示中のエラーメッセージをクリアする。
 dismissError :: ClientState -> ClientState
@@ -3052,7 +3099,6 @@ requiresPendingBodyFlush action = case action of
     SetEditorViewMode ModeSplit     -> True
     ExportCurrentDocument           -> True
     RunExtensionCommand{}           -> True
-    ApplyExtension{}                -> True
     UpdateDraftFormat{}             -> True
     ConfirmSaveAndNavigate          -> True
     RequestOpenDocument{}           -> True
@@ -3078,6 +3124,7 @@ mayAffectPreview action = case action of
     EditorEventReceived EvtOpenSearch{}   -> False
     EditorEventReceived EvtCloseSearch    -> False
     EditorEventReceived EvtSaveShortcut   -> False
+    EditorEventReceived EvtOpenCommandPalette -> False
     FlushSplitPreview{}                   -> False
     UpdateSearchQuery{}                   -> False
     UpdateReplaceText{}                   -> False
@@ -3098,6 +3145,10 @@ mayAffectPreview action = case action of
     SetEditorFontSize{}                   -> False
     ToggleMetadataPanel                   -> False
     ToggleExtensionsPanel                 -> False
+    UpdateExtensionParam{}                -> False
+    ToggleCommandPalette                  -> False
+    CloseCommandPalette                   -> False
+    UpdateCommandPaletteQuery{}           -> False
     CancelBulkExport                      -> False
     BulkExportPageLoaded{}                -> False
     OfflineBulkExportLoaded{}             -> False
@@ -3111,10 +3162,12 @@ mayAffectPreview action = case action of
 
 shouldCloseOverflowMenus :: ClientAction -> Bool
 shouldCloseOverflowMenus action = case action of
-    ToggleSearchPanel{}    -> True
-    ToggleRevisionHistory  -> True
-    ToggleExtensionsPanel  -> True
-    ToggleAccountSettings  -> True
+    ToggleSearchPanel{}                       -> True
+    ToggleRevisionHistory                     -> True
+    ToggleExtensionsPanel                     -> True
+    ToggleCommandPalette                      -> True
+    EditorEventReceived EvtOpenCommandPalette -> True
+    ToggleAccountSettings                     -> True
     ExportCurrentDocument  -> True
     SoftDeleteDocument{}   -> True
     RefreshAll             -> True
@@ -3933,6 +3986,16 @@ updateClientCore env action = case action of
         io_ (env.sendEditorCmd CmdRedo)
     EditorEventReceived evt -> case evt of
         EvtSaveShortcut -> triggerSaveCurrentDocument
+        EvtOpenCommandPalette -> do
+            st <- get
+            when (isJust st.selectedDocument) $ do
+                let opening :: Bool
+                    opening = not st.commandPaletteOpen
+                modify $ \ s -> s
+                    { commandPaletteOpen  = opening
+                    , commandPaletteQuery = ""
+                    }
+                when opening (io_ (env.sendEditorCmd CmdFocusCommandPaletteInput))
         _ -> do
             modify (applyEditorEvent evt)
             case evt of
@@ -4115,25 +4178,29 @@ updateClientCore env action = case action of
                         io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId))
                     when wasSelected (io_ (env.sendEditorCmd CmdResetEditor))
                 Left _ -> pure ()
-    ApplyExtension extId -> do
+    UpdateExtensionParam extId cmdId paramKey paramVal ->
+        modify $ \ s ->
+            let key :: (ExtensionId, CommandId)
+                key = (extId, cmdId)
+                prevMap :: Map Text Text
+                prevMap = Map.findWithDefault Map.empty key s.extensionParams
+                nextMap :: Map Text Text
+                nextMap = Map.insert paramKey paramVal prevMap
+            in  s { extensionParams = Map.insert key nextMap s.extensionParams }
+    ToggleCommandPalette -> do
         st <- get
-        let hasExt :: Bool
-            hasExt = any (\ ext -> ext.metadata.extensionId == extId) env.extensions
-        case st.selectedDocument of
-            Just doc
-                | not (isTrashed doc)
-                    && hasExt
-                    && Set.member extId st.enabledExtensions
-                    && isNothing st.savingDocument
-                    && isNothing st.mutatingDocumentId
-                    && isNothing st.restoringRevisionDoc -> do
-                modify $ \ s ->
-                    (applyExtensionById env.extensions extId s)
-                        { statusNotice = Just env.messages.noticeExtensionApplied
-                        }
-                syncLocalDraftForCurrentState
-                syncEditorFromCurrentState False
-            _ -> pure ()
+        when (isJust st.selectedDocument) $ do
+            let opening :: Bool
+                opening = not st.commandPaletteOpen
+            modify $ \ s -> s
+                { commandPaletteOpen  = opening
+                , commandPaletteQuery = ""
+                }
+            when opening (io_ (env.sendEditorCmd CmdFocusCommandPaletteInput))
+    CloseCommandPalette ->
+        modify (\ s -> s { commandPaletteOpen = False, commandPaletteQuery = "" })
+    UpdateCommandPaletteQuery q ->
+        modify (\ s -> s { commandPaletteQuery = q })
     ToggleExtensionsPanel -> do
         st <- get
         case st.selectedDocument of
@@ -4349,9 +4416,11 @@ updateClientCore env action = case action of
                         failSuffix
                             | failCount == 0 = ""
                             | otherwise =
-                                "（" <> Txt.pack (show failCount) <> " 件失敗"
+                                env.messages.noticeBulkFailCountPrefix
+                                    <> Txt.pack (show failCount)
+                                    <> env.messages.noticeBulkFailCountSuffix
                                     <> maybe "" (": " <>) mFirstErr
-                                    <> "）"
+                                    <> env.messages.noticeBulkFailDetailClose
 
                         summaryNotice :: Maybe Text
                         summaryNotice
@@ -4418,7 +4487,13 @@ updateClientCore env action = case action of
                         clearSelected = maybe False (\ d -> Set.member d.id restoredSet) stBefore.selectedDocument
 
                         failNote :: Text
-                        failNote = if failCount > 0 then "（" <> Txt.pack (show failCount) <> " 件失敗）" else ""
+                        failNote =
+                            if failCount > 0
+                                then env.messages.noticeBulkFailCountPrefix
+                                    <> Txt.pack (show failCount)
+                                    <> env.messages.noticeBulkFailCountSuffix
+                                    <> env.messages.noticeBulkFailDetailClose
+                                else ""
                     modify $ \ s ->
                         let base :: ClientState
                             base = if clearSelected then clearSelectedDocumentState s else s
@@ -4482,7 +4557,13 @@ updateClientCore env action = case action of
                         clearSelected = maybe False (\ d -> Set.member d.id delSet) stBefore.selectedDocument
 
                         failNote :: Text
-                        failNote = if failCount > 0 then "（" <> Txt.pack (show failCount) <> " 件失敗）" else ""
+                        failNote =
+                            if failCount > 0
+                                then env.messages.noticeBulkFailCountPrefix
+                                    <> Txt.pack (show failCount)
+                                    <> env.messages.noticeBulkFailCountSuffix
+                                    <> env.messages.noticeBulkFailDetailClose
+                                else ""
                     modify $ \ s ->
                         let base :: ClientState
                             base = if clearSelected then clearSelectedDocumentState s else s
@@ -4536,18 +4617,22 @@ updateClientCore env action = case action of
                         else case applyExtensionCommand env.extensions extId cmdId st of
                             Left err ->
                                 modify $ \ s -> s
-                                    { lastError    = Just (formatExtensionError env.messages err)
-                                    , statusNotice = Nothing
+                                    { commandPaletteOpen  = False
+                                    , commandPaletteQuery = ""
+                                    , lastError           = Just (formatExtensionError env.messages err)
+                                    , statusNotice        = Nothing
                                     }
-                            Right (nextState, mSummary) -> do
+                            Right (nextState, mSummary, mNextSel) -> do
                                 let noticeMsg :: Text
                                     noticeMsg = fromMaybe env.messages.noticeExtensionApplied mSummary
                                 modify $ const nextState
-                                    { lastError    = Nothing
-                                    , statusNotice = Just noticeMsg
+                                    { commandPaletteOpen  = False
+                                    , commandPaletteQuery = ""
+                                    , lastError           = Nothing
+                                    , statusNotice        = Just noticeMsg
                                     }
                                 syncLocalDraftForCurrentState
-                                syncEditorFromCurrentState False
+                                syncEditorWithSelection False (fmap (\ sel -> (sel.anchor, sel.headPos)) mNextSel)
             _ -> pure ()
     DraftsLoaded seqNo eDrafts -> do
         stBefore <- get
@@ -4600,6 +4685,8 @@ updateClientCore env action = case action of
                         , editorViewMode     = normalizeViewMode restoredDraft.format s.editorViewMode
                         , canUndo            = False
                         , canRedo            = False
+                        , commandPaletteOpen  = False
+                        , commandPaletteQuery = ""
                         , restoredDraftDocId = Just doc.id
                         , staleDraftPrompt   = Nothing
                         , statusNotice       = Just env.messages.noticeDraftRestored
@@ -6490,6 +6577,8 @@ updateClientCore env action = case action of
                 , canRedo             = False
                 , revisionHistory     = resetRevisionHistory s.revisionHistory
                 , extensionsPanelOpen = False
+                , commandPaletteOpen  = False
+                , commandPaletteQuery = ""
                 , mobilePane          = PaneList
                 , statusNotice       = Nothing
                 }
@@ -6508,6 +6597,8 @@ updateClientCore env action = case action of
                         , editorStats        = computeTextStats (toText resetDraft.body)
                         , canUndo            = False
                         , canRedo            = False
+                        , commandPaletteOpen  = False
+                        , commandPaletteQuery = ""
                         , mobilePane         = PaneList
                         , statusNotice       = Nothing
                         }
@@ -6700,6 +6791,8 @@ updateClientCore env action = case action of
             , canRedo             = False
             , revisionHistory     = resetRevisionHistory s.revisionHistory
             , extensionsPanelOpen = False
+            , commandPaletteOpen  = False
+            , commandPaletteQuery = ""
             , mobilePane          = PaneEditor
             , lastError           = Nothing
             }
@@ -7009,9 +7102,13 @@ updateClientCore env action = case action of
                             io (BulkExportDocLoaded seqNo exportSeq totalCnt rest accDocs <$> getDocument env.apiClient summary.id)
 
     syncEditorFromCurrentState :: Bool -> Effect () () ClientState ClientAction
-    syncEditorFromCurrentState shouldResetHistory = do
+    syncEditorFromCurrentState shouldResetHistory =
+        syncEditorWithSelection shouldResetHistory Nothing
+
+    syncEditorWithSelection :: Bool -> Maybe (Int, Int) -> Effect () () ClientState ClientAction
+    syncEditorWithSelection shouldResetHistory mSel = do
         st <- get
-        case buildEditorSyncPayload env.messages shouldResetHistory st of
+        case buildEditorSyncPayloadWithSelection env.messages shouldResetHistory mSel st of
             Nothing      -> pure ()
             Just payload -> io_ (env.sendEditorCmd (CmdSyncDocument payload))
 
@@ -7197,6 +7294,9 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , headerMenuOpen               = False
     , toolbarMenuOpen              = False
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
+    , extensionParams              = Map.empty
+    , commandPaletteOpen           = False
+    , commandPaletteQuery          = ""
     , pendingNavigation            = Nothing
     , pendingNavAfterSave          = Nothing
     , confirmPermanentDelete       = Nothing
@@ -7283,6 +7383,9 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , headerMenuOpen               = False
     , toolbarMenuOpen              = False
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
+    , extensionParams              = Map.empty
+    , commandPaletteOpen           = False
+    , commandPaletteQuery          = ""
     , pendingNavigation            = Nothing
     , pendingNavAfterSave          = Nothing
     , confirmPermanentDelete       = Nothing
@@ -7474,6 +7577,8 @@ clearSelectedDocumentState s = clearDirtyFlags s
     , staleDraftPrompt    = Nothing
     , revisionHistory     = resetRevisionHistory s.revisionHistory
     , extensionsPanelOpen = False
+    , commandPaletteOpen  = False
+    , commandPaletteQuery = ""
     , searchPanel         = emptySearchPanelState
     }
 

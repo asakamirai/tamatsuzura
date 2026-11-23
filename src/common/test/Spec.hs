@@ -12,6 +12,7 @@ import           Data.Either                   (isLeft)
 import qualified Data.List.NonEmpty            as NE
 import qualified Data.Map.Strict               as Map
 import           Data.Maybe                    (isNothing)
+import qualified Data.Set                      as Set
 import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import           Data.Time.Calendar            (fromGregorian)
@@ -153,7 +154,7 @@ import           TamaTsuzura.Common.Revision
     , revisionContentCanonicalText
     , toRevisionSummary
     )
-import           TamaTsuzura.Common.Text       (ToText(..))
+import           TamaTsuzura.Common.Text       (ToText(..), assignUniqueSlug, slugifyHeading, stripInlineMarkdownForSlug)
 import           TamaTsuzura.Common.Validation
     ( ValidationError(..)
     , contentHashHexLength
@@ -1597,3 +1598,23 @@ spec = do
                         && case (resolveMergeOutcome allOurs outcome, resolveMergeOutcome allTheirs outcome) of
                             (Right _, Right _) -> all checkRegion outcome.regions
                             _                  -> False
+
+    describe "Heading slugification (TamaTsuzura.Common.Text)" $ do
+        it "slugifies ASCII/Japanese headings, deduplicates colliding suffixes, and strips inline link URLs" $ do
+            slugifyHeading "Hello World!" `shouldBe` "hello-world"
+            slugifyHeading "第1章 導入" `shouldBe` "第1章-導入"
+            slugifyHeading "   !!!   " `shouldBe` "section"
+            stripInlineMarkdownForSlug "[Link](https://example.com) and `code`" `shouldBe` "Link and code"
+            let (s1, u1) = assignUniqueSlug Set.empty "Foo"
+                (s2, u2) = assignUniqueSlug u1 "Foo"
+                (s3, _)  = assignUniqueSlug u2 "Foo 1"
+            [s1, s2, s3] `shouldBe` ["foo", "foo-1", "foo-1-1"]
+
+        it "satisfies non-emptiness, safe characters, and idempotency (QuickCheck)" $
+            property $ \ str ->
+                let slug :: Text
+                    slug = slugifyHeading (Txt.pack str)
+                in  not (Txt.null slug)
+                        && not (Txt.any Char.isControl slug)
+                        && not (Txt.any Char.isSpace slug)
+                        && slugifyHeading slug == slug

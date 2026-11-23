@@ -1497,6 +1497,71 @@ body {
   gap: 0.5rem;
 }
 
+.tt-ext-params {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-top: 0.35rem;
+}
+
+.tt-ext-param-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-size: 0.78rem;
+  color: var(--tt-muted);
+}
+
+.tt-command-palette {
+  width: min(560px, 94vw);
+  max-width: 560px;
+  max-height: 78vh;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.tt-command-palette-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  max-height: 50vh;
+}
+
+.tt-command-palette-item {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.15rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--tt-border);
+  border-radius: 6px;
+  background: var(--tt-surface);
+  color: var(--tt-text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.tt-command-palette-item:hover:not(:disabled) {
+  background: var(--tt-surface-subtle);
+  border-color: var(--tt-primary);
+}
+
+.tt-command-palette-item:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.tt-command-palette-meta {
+  font-size: 0.76rem;
+  color: var(--tt-muted);
+}
+
 /* Offline / Sync status badges & conflict cards */
 .tt-badge-offline {
   background: var(--tt-warn-bg);

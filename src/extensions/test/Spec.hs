@@ -6,6 +6,7 @@ module Main
     ) where
 
 import           Data.List                                 (sort)
+import qualified Data.Map.Strict                           as Map
 import qualified Data.Set                                  as Set
 import           Data.Text                                 (Text)
 import qualified Data.Text                                 as Txt
@@ -17,6 +18,8 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionContext(..)
     , ExtensionError(..)
     , ExtensionResult(..)
+    , TextSelection(..)
+    , defaultExtensionContext
     , runExtensionCommand
     , validateExtensionRegistry
     )
@@ -56,7 +59,7 @@ spec = do
                 expected :: DocumentBody
                 expected = DocumentBody "hello\nworld\n"
             trimTrailingSpacesExtension.transformBuffer input `shouldBe` expected
-            fmap (.nextBody) (runExtensionCommand trimTrailingSpacesExtension (CommandId "trim") (ExtensionContext input FormatPlainText))
+            fmap (.nextBody) (runExtensionCommand trimTrailingSpacesExtension (CommandId "trim") (defaultExtensionContext input FormatPlainText))
                 `shouldBe` Right expected
             trimTrailingSpaces (DocumentBody "") `shouldBe` DocumentBody ""
             trimTrailingSpaces (DocumentBody "\n") `shouldBe` DocumentBody "\n"
@@ -64,12 +67,13 @@ spec = do
 
         it "collapses excessive blank lines via normalize-blank-lines command including CRLF" $ do
             let ctx :: ExtensionContext
-                ctx = ExtensionContext
-                    { body   = DocumentBody "a\r\n\r\n\r\n\r\nb\r\n\r\n\r\n"
-                    , format = FormatPlainText
-                    }
+                ctx = defaultExtensionContext (DocumentBody "a\r\n\r\n\r\n\r\nb\r\n\r\n\r\n") FormatPlainText
             fmap (.nextBody) (runExtensionCommand trimTrailingSpacesExtension (CommandId "normalize-blank-lines") ctx)
                 `shouldBe` Right (DocumentBody "a\n\nb\n")
+            let ctxMax2 :: ExtensionContext
+                ctxMax2 = ctx { params = Map.singleton "max_blank_lines" "2" }
+            fmap (.nextBody) (runExtensionCommand trimTrailingSpacesExtension (CommandId "normalize-blank-lines") ctxMax2)
+                `shouldBe` Right (DocumentBody "a\n\n\nb\n")
             normalizeBlankLines (DocumentBody "") `shouldBe` DocumentBody ""
             normalizeBlankLines (DocumentBody "\n\n") `shouldBe` DocumentBody ""
 
@@ -119,21 +123,18 @@ spec = do
                     , "## 末尾見出し"
                     ]
             formatMarkdownBody input `shouldBe` expected
-            fmap (.nextBody) (runExtensionCommand markdownFormatterExtension (CommandId "format-markdown") (ExtensionContext input FormatMarkdown))
+            fmap (.nextBody) (runExtensionCommand markdownFormatterExtension (CommandId "format-markdown") (defaultExtensionContext input FormatMarkdown))
                 `shouldBe` Right expected
 
         it "rejects markdownOnly commands on plain text documents" $ do
             let plainCtx :: ExtensionContext
-                plainCtx = ExtensionContext
-                    { body   = DocumentBody "# heading"
-                    , format = FormatPlainText
-                    }
+                plainCtx = defaultExtensionContext (DocumentBody "# heading") FormatPlainText
             runExtensionCommand markdownFormatterExtension (CommandId "format-markdown") plainCtx
                 `shouldBe` Left (ExtensionUnsupportedFormat FormatMarkdown FormatPlainText)
             runExtensionCommand markdownFormatterExtension (CommandId "insert-toc") plainCtx
                 `shouldBe` Left (ExtensionUnsupportedFormat FormatMarkdown FormatPlainText)
 
-        it "inserts and idempotently updates a TOC block while protecting fenced code and unclosed markers" $ do
+        it "inserts and idempotently updates a TOC block with anchor links while protecting fenced code and unclosed markers" $ do
             let input :: DocumentBody
                 input = DocumentBody $ Txt.unlines
                     [ "<!-- TOC -->"
@@ -153,9 +154,9 @@ spec = do
                 expected :: DocumentBody
                 expected = DocumentBody $ Txt.unlines
                     [ "<!-- TOC -->"
-                    , "- 第1章"
-                    , "  - 節 1.1"
-                    , "    - 項 1.1.1"
+                    , "- [第1章](#第1章)"
+                    , "  - [節 1.1](#節-11)"
+                    , "    - [項 1.1.1](#項-111)"
                     , "<!-- /TOC -->"
                     , ""
                     , "# 第1章"
@@ -170,7 +171,7 @@ spec = do
                     ]
             insertOrUpdateToc input `shouldBe` Right expected
             (insertOrUpdateToc input >>= insertOrUpdateToc) `shouldBe` Right expected
-            fmap (.nextBody) (runExtensionCommand markdownFormatterExtension (CommandId "insert-toc") (ExtensionContext input FormatMarkdown))
+            fmap (.nextBody) (runExtensionCommand markdownFormatterExtension (CommandId "insert-toc") (defaultExtensionContext input FormatMarkdown))
                 `shouldBe` Right expected
 
             -- Unclosed TOC marker must NOT delete following body text
@@ -183,7 +184,7 @@ spec = do
                 Left err -> fail ("Expected Right for unclosed TOC, got: " <> Txt.unpack err)
 
             -- Document without headings returns ExtensionCommandFailed via runExtensionCommand
-            runExtensionCommand markdownFormatterExtension (CommandId "insert-toc") (ExtensionContext (DocumentBody "見出しなしテキスト") FormatMarkdown)
+            runExtensionCommand markdownFormatterExtension (CommandId "insert-toc") (defaultExtensionContext (DocumentBody "見出しなしテキスト") FormatMarkdown)
                 `shouldSatisfy` isCommandFailed
 
         it "formatMarkdownBody and insertOrUpdateToc satisfy idempotency properties" $
@@ -207,15 +208,40 @@ spec = do
                 `shouldBe` DocumentBody "Tama 123ABCテスト"
 
             let sortCtx :: ExtensionContext
-                sortCtx = ExtensionContext (DocumentBody "b\na\n") FormatPlainText
+                sortCtx = defaultExtensionContext (DocumentBody "b\na\n") FormatPlainText
+
+                sortDescCtx :: ExtensionContext
+                sortDescCtx = sortCtx { params = Map.singleton "order" "desc" }
+
+                selSortCtx :: ExtensionContext
+                selSortCtx = (defaultExtensionContext (DocumentBody "header\nc\na\nb\nfooter") FormatPlainText)
+                    { selection = Just (TextSelection 7 12) }
+
+                emojiSelCtx :: ExtensionContext
+                emojiSelCtx = (defaultExtensionContext (DocumentBody "📝\nc\na\n") FormatPlainText)
+                    { selection = Just (TextSelection 3 6) }
 
                 dedupeCtx :: ExtensionContext
-                dedupeCtx = ExtensionContext (DocumentBody "x\ny\nx\n") FormatPlainText
+                dedupeCtx = defaultExtensionContext (DocumentBody "x\ny\nx\n") FormatPlainText
 
                 normCtx :: ExtensionContext
-                normCtx = ExtensionContext (DocumentBody "Ａ１　ｂ２") FormatPlainText
+                normCtx = defaultExtensionContext (DocumentBody "Ａ１　ｂ２") FormatPlainText
             fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "sort-lines") sortCtx)
                 `shouldBe` Right (DocumentBody "a\nb\n")
+            fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "sort-lines") sortDescCtx)
+                `shouldBe` Right (DocumentBody "b\na\n")
+            runExtensionCommand textTransformExtension (CommandId "sort-lines") selSortCtx
+                `shouldBe` Right ExtensionResult
+                    { nextBody      = DocumentBody "header\na\nb\nc\nfooter"
+                    , summary       = Just "行を昇順ソートしました。"
+                    , nextSelection = Just (TextSelection 7 12)
+                    }
+            runExtensionCommand textTransformExtension (CommandId "sort-lines") emojiSelCtx
+                `shouldBe` Right ExtensionResult
+                    { nextBody      = DocumentBody "📝\na\nc\n"
+                    , summary       = Just "行を昇順ソートしました。"
+                    , nextSelection = Just (TextSelection 3 6)
+                    }
             fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "dedupe-lines") dedupeCtx)
                 `shouldBe` Right (DocumentBody "x\ny\n")
             fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "normalize-fullwidth-alnum") normCtx)

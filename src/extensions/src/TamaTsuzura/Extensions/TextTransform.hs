@@ -13,7 +13,9 @@ module TamaTsuzura.Extensions.TextTransform
     ) where
 
 import qualified Data.Char                       as Char
-import           Data.List                       (sort)
+import           Data.List                       (sort, sortBy)
+import qualified Data.Map.Strict                 as Map
+import           Data.Ord                        (Down(..), comparing)
 import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
@@ -30,10 +32,12 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionId(..)
     , ExtensionMetadata(..)
     , ExtensionName(..)
+    , ExtensionParamOption(..)
+    , ExtensionParamSpec(..)
     , ExtensionResult(..)
     , defaultExtensionVersion
     )
-import           TamaTsuzura.Extensions.Internal (mapLinesPreservingEnd)
+import           TamaTsuzura.Extensions.Internal (mapLinesPreservingEnd, transformSelectedRange)
 
 -- | 汎用テキスト変換コマンド群を提供する同梱拡張 (オプトイン既定無効)。
 textTransformExtension :: Extension
@@ -41,7 +45,7 @@ textTransformExtension = Extension
     { metadata = ExtensionMetadata
         { extensionId    = ExtensionId "text-transform"
         , name           = ExtensionName "テキスト変換"
-        , description    = "行の昇順ソート・重複行の除去・全角英数の半角統一を行います。"
+        , description    = "行のソート・重複行の除去・全角英数の半角統一を行います（選択範囲がある場合は選択範囲のみ対象）。"
         , version        = defaultExtensionVersion
         , category       = CategoryTextTransform
         , defaultEnabled = False
@@ -49,36 +53,59 @@ textTransformExtension = Extension
     , commands =
         [ ExtensionCommand
             { commandId    = CommandId "sort-lines"
-            , label        = CommandName "行を昇順ソート"
-            , description  = "本文の全行を辞書順 (昇順) に並び替えます。"
+            , label        = CommandName "行をソート"
+            , description  = "本文または選択範囲の行を辞書順（昇順／降順）に並び替えます。"
             , markdownOnly = False
-            , runCommand   = \ ctx ->
-                Right ExtensionResult
-                    { nextBody = sortDocumentLines ctx.body
-                    , summary  = Just "行を昇順ソートしました。"
+            , paramSpecs   =
+                [ ExtensionParamSpec
+                    { paramKey     = "order"
+                    , label        = "並び順"
+                    , defaultValue = "asc"
+                    , options      =
+                        [ ExtensionParamOption "asc" "昇順 (A → Z)"
+                        , ExtensionParamOption "desc" "降順 (Z → A)"
+                        ]
                     }
+                ]
+            , runCommand   = \ ctx ->
+                let isDesc :: Bool
+                    isDesc = Map.lookup "order" ctx.params == Just "desc"
+                    sortFn :: DocumentBody -> DocumentBody
+                    sortFn = if isDesc then mapLinesPreservingEnd (sortBy (comparing Down)) else sortDocumentLines
+                    (next, nextSel) = transformSelectedRange ctx.selection sortFn ctx.body
+                in  Right ExtensionResult
+                        { nextBody      = next
+                        , summary       = Just (if isDesc then "行を降順ソートしました。" else "行を昇順ソートしました。")
+                        , nextSelection = nextSel
+                        }
             }
         , ExtensionCommand
             { commandId    = CommandId "dedupe-lines"
             , label        = CommandName "重複行を除去"
-            , description  = "初出順を保ったまま重複する行を除去します。"
+            , description  = "初出順を保ったまま重複する行を除去します（選択範囲がある場合は選択範囲のみ）。"
             , markdownOnly = False
+            , paramSpecs   = []
             , runCommand   = \ ctx ->
-                Right ExtensionResult
-                    { nextBody = dedupeDocumentLines ctx.body
-                    , summary  = Just "重複する行を除去しました。"
-                    }
+                let (next, nextSel) = transformSelectedRange ctx.selection dedupeDocumentLines ctx.body
+                in  Right ExtensionResult
+                        { nextBody      = next
+                        , summary       = Just "重複する行を除去しました。"
+                        , nextSelection = nextSel
+                        }
             }
         , ExtensionCommand
             { commandId    = CommandId "normalize-fullwidth-alnum"
             , label        = CommandName "全角英数を半角へ統一"
-            , description  = "全角の英数字 (０-９, Ａ-Ｚ, ａ-ｚ) と全角スペースを半角へ変換します。"
+            , description  = "全角の英数字 (０-９, Ａ-Ｚ, ａ-ｚ) と全角スペースを半角へ変換します（選択範囲対応）。"
             , markdownOnly = False
+            , paramSpecs   = []
             , runCommand   = \ ctx ->
-                Right ExtensionResult
-                    { nextBody = normalizeFullwidthAlnum ctx.body
-                    , summary  = Just "全角英数字を半角へ統一しました。"
-                    }
+                let (next, nextSel) = transformSelectedRange ctx.selection normalizeFullwidthAlnum ctx.body
+                in  Right ExtensionResult
+                        { nextBody      = next
+                        , summary       = Just "全角英数字を半角へ統一しました。"
+                        , nextSelection = nextSel
+                        }
             }
         ]
     , transformBuffer = normalizeFullwidthAlnum

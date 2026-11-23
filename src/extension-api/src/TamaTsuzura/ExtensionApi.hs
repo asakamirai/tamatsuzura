@@ -15,8 +15,13 @@ module TamaTsuzura.ExtensionApi
     , ExtensionCategory(..)
     , CommandId(..)
     , CommandName(..)
-      -- * コマンド実行入出力・エラー型
+      -- * コマンド実行入出力・パラメータ・エラー型
+    , TextSelection(..)
+    , selectionRange
+    , ExtensionParamOption(..)
+    , ExtensionParamSpec(..)
     , ExtensionContext(..)
+    , defaultExtensionContext
     , ExtensionResult(..)
     , ExtensionError(..)
       -- * 拡張メタデータ・コマンド・本体定義
@@ -35,6 +40,8 @@ module TamaTsuzura.ExtensionApi
     ) where
 
 import           Data.List                   (find)
+import           Data.Map.Strict             (Map)
+import qualified Data.Map.Strict             as Map
 import           Data.Set                    (Set)
 import qualified Data.Set                    as Set
 import           Data.String                 (IsString)
@@ -110,21 +117,73 @@ newtype CommandName = CommandName
 instance Show CommandName where
     show = Txt.unpack . toText
 
+-- | エディタ上のカーソル位置および選択範囲 (0 始まりの文字オフセット)。
+data TextSelection = TextSelection
+    { anchor  :: !Int
+      -- ^ 選択開始オフセット (非選択時はカーソル位置と同一)
+    , headPos :: !Int
+      -- ^ 選択終了 / キャレットオフセット
+    } deriving (Eq, Show)
+
+-- | 'TextSelection' を昇順の @(start, end)@ 範囲へ正規化する。
+selectionRange :: TextSelection -> (Int, Int)
+selectionRange sel =
+    let a :: Int
+        a = max 0 sel.anchor
+        h :: Int
+        h = max 0 sel.headPos
+    in  (min a h, max a h)
+
+-- | 拡張コマンドパラメータの選択肢定義。
+data ExtensionParamOption = ExtensionParamOption
+    { value :: !Text
+      -- ^ パラメータ値 (プログラム向けキー)
+    , label :: !Text
+      -- ^ UI 表示用ラベル
+    } deriving (Eq, Show)
+
+-- | 拡張コマンドが受け付ける設定パラメータのスキーマ定義。
+data ExtensionParamSpec = ExtensionParamSpec
+    { paramKey     :: !Text
+      -- ^ パラメータキー (例: @"max_depth"@, @"order"@)
+    , label        :: !Text
+      -- ^ UI 表示用ラベル
+    , defaultValue :: !Text
+      -- ^ 既定値
+    , options      :: ![ExtensionParamOption]
+      -- ^ 選択可能な値一覧 (空の場合は自由入力扱い)
+    } deriving (Eq, Show)
+
 -- | 拡張コマンド実行時にエディタから渡される純粋なコンテキスト。
 -- 将来の外部 Wasm / Web Worker 境界でのシリアライズを想定し、IO 参照を含めない。
 data ExtensionContext = ExtensionContext
-    { body   :: !DocumentBody
+    { body      :: !DocumentBody
       -- ^ 現在のエディタ本文
-    , format :: !DocumentFormat
+    , format    :: !DocumentFormat
       -- ^ 現在の文書フォーマット (Markdown / プレーンテキスト)
+    , selection :: !(Maybe TextSelection)
+      -- ^ 現在のカーソル位置・選択範囲 (未取得時は 'Nothing')
+    , params    :: !(Map Text Text)
+      -- ^ ユーザーが設定したコマンド別パラメータ値マップ
     } deriving (Eq, Show)
+
+-- | 選択範囲なし・パラメータ空の既定 'ExtensionContext' を構築する。
+defaultExtensionContext :: DocumentBody -> DocumentFormat -> ExtensionContext
+defaultExtensionContext docBody docFmt = ExtensionContext
+    { body      = docBody
+    , format    = docFmt
+    , selection = Nothing
+    , params    = Map.empty
+    }
 
 -- | 拡張コマンドの正常実行結果。
 data ExtensionResult = ExtensionResult
-    { nextBody :: !DocumentBody
+    { nextBody      :: !DocumentBody
       -- ^ 変換後のエディタ本文
-    , summary  :: !(Maybe Text)
+    , summary       :: !(Maybe Text)
       -- ^ ユーザー向け通知に表示する任意の実行サマリ (例: @"3 行を整形しました"@)
+    , nextSelection :: !(Maybe TextSelection)
+      -- ^ 適用後に設定する任意のカーソル・選択範囲 ('Nothing' の場合は元の位置を可能な範囲で維持)
     } deriving (Eq, Show)
 
 -- | 拡張コマンド実行時の構造化エラー。
@@ -181,6 +240,8 @@ data ExtensionCommandInfo = ExtensionCommandInfo
       -- ^ コマンドの挙動説明
     , markdownOnly :: !Bool
       -- ^ Markdown 文書でのみ実行を許可する場合は 'True'
+    , paramSpecs   :: ![ExtensionParamSpec]
+      -- ^ コマンドが受け付ける設定パラメータ定義一覧
     } deriving (Eq, Show)
 
 -- | 'ExtensionCommand' から実行関数を除いた 'ExtensionCommandInfo' を抽出する。
@@ -190,6 +251,7 @@ toExtensionCommandInfo cmd = ExtensionCommandInfo
     , label        = cmd.label
     , description  = cmd.description
     , markdownOnly = cmd.markdownOnly
+    , paramSpecs   = cmd.paramSpecs
     }
 
 -- | 拡張機能が提供する単一の実行可能コマンド。
@@ -202,6 +264,8 @@ data ExtensionCommand = ExtensionCommand
       -- ^ コマンドの挙動説明
     , markdownOnly :: !Bool
       -- ^ Markdown 文書でのみ実行を許可する場合は 'True'
+    , paramSpecs   :: ![ExtensionParamSpec]
+      -- ^ コマンドが受け付ける設定パラメータ定義一覧
     , runCommand   :: !(ExtensionContext -> Either ExtensionError ExtensionResult)
       -- ^ 純粋な本文変換処理本体
     }
@@ -233,10 +297,12 @@ mkSimpleExtension meta cmdId isMarkdownOnly fn = Extension
             , label        = CommandName (toText meta.name)
             , description  = meta.description
             , markdownOnly = isMarkdownOnly
+            , paramSpecs   = []
             , runCommand   = \ ctx ->
                 Right ExtensionResult
-                    { nextBody = fn ctx.body
-                    , summary  = Nothing
+                    { nextBody      = fn ctx.body
+                    , summary       = Nothing
+                    , nextSelection = Nothing
                     }
             }
         ]

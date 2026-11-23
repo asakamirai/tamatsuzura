@@ -52,13 +52,16 @@ const BODY_SYNC_DEBOUNCE_MS = 180;
 
 function computeEditorStats(state) {
   const doc = state.doc;
-  const head = state.selection.main.head;
+  const sel = state.selection.main;
+  const head = sel.head;
   const line = doc.lineAt(head);
   return {
     lineCount: doc.lines,
     charCount: doc.length,
     cursorLine: line.number,
     cursorCol: head - line.from + 1,
+    selectionStart: sel.from,
+    selectionEnd: sel.to,
   };
 }
 
@@ -513,6 +516,13 @@ class TamaTsuzuraEditorManager {
         event.stopPropagation();
         this.emit({ type: "openSearch", showReplace: false });
       }
+    } else if (key === "k" && !event.shiftKey) {
+      const hasEditorShell = Boolean(typeof document !== "undefined" && document.querySelector(".tt-editor-shell"));
+      if (hasEditorShell && !hasActiveModal && !isImeComposing(event)) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.emit({ type: "openCommandPalette" });
+      }
     } else if (key === "h" && !isMacPlatform && event.ctrlKey && !event.metaKey) {
       if (this.isEditorVisibleForSearch()) {
         event.preventDefault();
@@ -899,10 +909,23 @@ class TamaTsuzuraEditorManager {
 
     if (shouldReplaceBody || effects.length > 0) {
       const spec = {};
+      const prevScrollTop = this.view.scrollDOM ? this.view.scrollDOM.scrollTop : 0;
+      const prevSel = this.view.state.selection.main;
       if (shouldReplaceBody) {
         this.clearBodySyncTimer();
         this.pendingCompositionSync = false;
-        spec.changes = { from: 0, to: currentText.length, insert: payload.body };
+        const nextBody = payload.body || "";
+        const nextLen = nextBody.length;
+        spec.changes = { from: 0, to: currentText.length, insert: nextBody };
+        if (Array.isArray(payload.selection) && payload.selection.length === 2) {
+          const anchor = Math.max(0, Math.min(nextLen, Number(payload.selection[0]) || 0));
+          const head = Math.max(0, Math.min(nextLen, Number(payload.selection[1]) || 0));
+          spec.selection = { anchor, head };
+        } else {
+          const anchor = Math.max(0, Math.min(nextLen, prevSel.anchor));
+          const head = Math.max(0, Math.min(nextLen, prevSel.head));
+          spec.selection = { anchor, head };
+        }
       }
       if (effects.length > 0) {
         spec.effects = effects;
@@ -910,6 +933,9 @@ class TamaTsuzuraEditorManager {
       this.isApplyingRemote = true;
       try {
         this.view.dispatch(spec);
+        if (shouldReplaceBody && this.view.scrollDOM) {
+          this.view.scrollDOM.scrollTop = prevScrollTop;
+        }
       } finally {
         this.isApplyingRemote = false;
       }
@@ -1044,6 +1070,25 @@ class TamaTsuzuraEditorManager {
             requestAnimationFrame(() => tryFocus(2));
           } else {
             tryFocus(0);
+          }
+        }
+        break;
+      case "focusCommandPaletteInput":
+        if (typeof document !== "undefined") {
+          const tryFocusPalette = (remainingAttempts) => {
+            const el = document.getElementById("tt-command-palette-input");
+            if (el && typeof el.focus === "function") {
+              el.focus();
+              return;
+            }
+            if (remainingAttempts > 0 && typeof requestAnimationFrame === "function") {
+              requestAnimationFrame(() => tryFocusPalette(remainingAttempts - 1));
+            }
+          };
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => tryFocusPalette(2));
+          } else {
+            tryFocusPalette(0);
           }
         }
         break;

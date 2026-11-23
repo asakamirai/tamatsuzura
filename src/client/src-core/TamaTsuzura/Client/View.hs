@@ -115,7 +115,14 @@ import           TamaTsuzura.Common.Revision
     , RevisionSummary(..)
     )
 import           TamaTsuzura.Common.Text         (ToText(..))
-import           TamaTsuzura.ExtensionApi        (ExtensionCommandInfo(..), ExtensionId, ExtensionMetadata(..))
+import           TamaTsuzura.ExtensionApi
+    ( CommandId
+    , ExtensionCommandInfo(..)
+    , ExtensionId
+    , ExtensionMetadata(..)
+    , ExtensionParamOption(..)
+    , ExtensionParamSpec(..)
+    )
 import           Text.Read                       (readMaybe)
 
 -- | モバイルファースト日本語 UI をレンダリングする純粋ビュー関数。
@@ -1259,6 +1266,12 @@ viewEditorToolbar msgs state doc =
                                       , H.button_
                                             [ HP.type_ "button"
                                             , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                            , HE.onClick ToggleCommandPalette
+                                            ]
+                                            [ text (ms msgs.actionCommandPalette) ]
+                                      , H.button_
+                                            [ HP.type_ "button"
+                                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
                                             , HE.onClick ExportCurrentDocument
                                             ]
                                             [ text (ms msgs.actionExport) ]
@@ -1941,7 +1954,7 @@ viewUnifiedDiff msgs diff
                 else
                     [ baseRow
                     , H.div_ [ HP.class_ "tt-diff-line tt-diff-meta" ]
-                        [ text "\\ No newline at end of file" ]
+                        [ text (ms msgs.diffNoTrailingNewline) ]
                     ]
 
 viewExtensionsPanel ::
@@ -2029,16 +2042,50 @@ viewExtensionsPanel msgs state readOnly =
 
             isDisabled :: Bool
             isDisabled = readOnly || isBusy || formatIncompatible
+
+            cmdParamMap :: Map.Map Text Text
+            cmdParamMap = Map.findWithDefault Map.empty (extId, cmd.commandId) state.extensionParams
+
+            renderParamControl :: ExtensionParamSpec -> View () () ClientState ClientAction
+            renderParamControl spec =
+                let currentVal :: Text
+                    currentVal = Map.findWithDefault spec.defaultValue spec.paramKey cmdParamMap
+                in  H.label_ [ HP.class_ "tt-ext-param-field" ]
+                        [ H.span_ [] [ text (ms spec.label) ]
+                        , if null spec.options
+                            then H.input_
+                                [ HP.type_ "text"
+                                , HP.class_ "tt-input tt-input-compact"
+                                , HP.value_ (ms currentVal)
+                                , HE.onInput (UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
+                                ]
+                            else H.select_
+                                [ HP.class_ "tt-select tt-select-compact"
+                                , HP.value_ (ms currentVal)
+                                , HE.onChange (UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
+                                ]
+                                [ H.option_
+                                    [ HP.value_ (ms opt.value)
+                                    , HP.selected_ (opt.value == currentVal)
+                                    ]
+                                    [ text (ms opt.label) ]
+                                | opt <- spec.options
+                                ]
+                        ]
         in  H.div_ [ HP.class_ "tt-ext-cmd-row" ]
                 [ H.div_ [ HP.class_ "tt-ext-cmd-meta" ]
-                    [ H.div_ [ HP.class_ "tt-ext-cmd-title-row" ]
-                        ( H.span_ [ HP.class_ "tt-ext-cmd-label" ] [ text (ms (toText cmd.label)) ]
-                        : [ H.span_ [ HP.class_ "tt-tag-chip" ] [ text (ms msgs.extensionsMarkdownOnly) ]
-                          | cmd.markdownOnly
-                          ]
-                        )
-                    , H.span_ [ HP.class_ "tt-ext-cmd-desc" ] [ text (ms cmd.description) ]
-                    ]
+                    ( [ H.div_ [ HP.class_ "tt-ext-cmd-title-row" ]
+                            ( H.span_ [ HP.class_ "tt-ext-cmd-label" ] [ text (ms (toText cmd.label)) ]
+                            : [ H.span_ [ HP.class_ "tt-tag-chip" ] [ text (ms msgs.extensionsMarkdownOnly) ]
+                              | cmd.markdownOnly
+                              ]
+                            )
+                      , H.span_ [ HP.class_ "tt-ext-cmd-desc" ] [ text (ms cmd.description) ]
+                      ]
+                        <> [ H.div_ [ HP.class_ "tt-ext-params" ] (map renderParamControl cmd.paramSpecs)
+                           | not (null cmd.paramSpecs)
+                           ]
+                    )
                 , H.button_
                     ( [ HP.type_ "button"
                       , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
@@ -2293,6 +2340,90 @@ viewModals msgs state = case state.authState of
             , case (state.accountSettings.accountModalOpen, currentAuthSession state) of
                 (True, Just session) -> viewAccountSettingsModal msgs session.user state.accountSettings
                 _                    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+            , if state.commandPaletteOpen && isJust state.selectedDocument
+                then viewCommandPaletteModal msgs state
+                else H.div_ [ HP.class_ "tt-slot-empty" ] []
+            ]
+
+viewCommandPaletteModal :: UiMessages -> ClientState -> View () () ClientState ClientAction
+viewCommandPaletteModal msgs state =
+    let readOnly :: Bool
+        readOnly = maybe True isTrashed state.selectedDocument
+
+        isBusy :: Bool
+        isBusy = isJust state.savingDocument || isJust state.mutatingDocumentId || isJust state.restoringRevisionDoc
+
+        queryLower :: Text
+        queryLower = Txt.toLower (Txt.strip state.commandPaletteQuery)
+
+        matchesQuery :: ExtensionCatalogEntry -> ExtensionCommandInfo -> Bool
+        matchesQuery entry cmd =
+            Txt.null queryLower
+                || Txt.isInfixOf queryLower (Txt.toLower (toText cmd.label))
+                || Txt.isInfixOf queryLower (Txt.toLower (toText entry.metadata.name))
+                || Txt.isInfixOf queryLower (Txt.toLower cmd.description)
+
+        allCommands :: [(ExtensionCatalogEntry, ExtensionCommandInfo)]
+        allCommands =
+            [ (entry, cmd)
+            | entry <- state.extensionCatalog
+            , Set.member entry.metadata.extensionId state.enabledExtensions
+            , cmd <- entry.commands
+            , matchesQuery entry cmd
+            ]
+
+        renderPaletteItem :: (ExtensionCatalogEntry, ExtensionCommandInfo) -> View () () ClientState ClientAction
+        renderPaletteItem (entry, cmd) =
+            let extId :: ExtensionId
+                extId = entry.metadata.extensionId
+                cmdId :: CommandId
+                cmdId = cmd.commandId
+                formatIncompatible :: Bool
+                formatIncompatible = cmd.markdownOnly && state.draft.format /= FormatMarkdown
+                isDisabled :: Bool
+                isDisabled = readOnly || isBusy || formatIncompatible
+            in  H.li_ []
+                    [ H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-command-palette-item"
+                          , HE.onClick (RunExtensionCommand extId cmdId)
+                          ] <> disabledAttr isDisabled
+                        )
+                        [ H.strong_ [] [ text (ms (toText cmd.label)) ]
+                        , H.span_ [ HP.class_ "tt-command-palette-meta" ]
+                            [ text (ms (toText entry.metadata.name <> " — " <> cmd.description)) ]
+                        ]
+                    ]
+    in  H.div_
+            [ HP.class_ "tt-modal-backdrop"
+            , HP.role_ "dialog"
+            , HP.aria_ "modal" "true"
+            , HP.aria_ "label" (ms msgs.commandPaletteTitle)
+            ]
+            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseCommandPalette ] []
+            , H.div_ [ HP.class_ "tt-modal-card tt-command-palette" ]
+                [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms msgs.commandPaletteTitle) ]
+                , H.input_
+                    [ HP.id_ "tt-command-palette-input"
+                    , HP.type_ "search"
+                    , HP.class_ "tt-input"
+                    , HP.value_ (ms state.commandPaletteQuery)
+                    , HP.placeholder_ (ms msgs.commandPalettePlaceholder)
+                    , HE.onInput (UpdateCommandPaletteQuery . toTextFromMiso)
+                    ]
+                , if null allCommands
+                    then H.p_ [ HP.class_ "tt-modal-body" ] [ text (ms msgs.commandPaletteEmpty) ]
+                    else H.ul_ [ HP.class_ "tt-command-palette-list" ] (map renderPaletteItem allCommands)
+                , H.div_ [ HP.class_ "tt-modal-actions" ]
+                    [ H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-secondary"
+                        , textProp "data-modal-close" "true"
+                        , HE.onClick CloseCommandPalette
+                        ]
+                        [ text (ms msgs.actionCloseExtensions) ]
+                    ]
+                ]
             ]
 
 viewAccountSettingsModal ::

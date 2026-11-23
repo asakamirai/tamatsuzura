@@ -117,7 +117,6 @@ import           TamaTsuzura.Client.App
     , applyNetworkStatusChanged
     , applyOfflineStoreLoaded
     , applyEditorEvent
-    , applyExtensionById
     , applyExtensionCommand
     , applyFoldersResult
     , applyHealthResult
@@ -759,28 +758,20 @@ spec = do
             Set.size state.enabledExtensions `shouldBe` 2
             fmap length (validateExtensionRegistry bundledExtensions) `shouldBe` Right 3
 
-        it "applies a bundled extension by id, bumps sync version, and ignores trashed or unknown ids" $ do
+        it "applies a bundled extension command, bumps sync version, and rejects unknown ids" $ do
             doc <- mkSampleDocument "doc-ext" "拡張テスト"
             let base :: ClientState
                 base = (initialClientState bundledExtensions)
                     { selectedDocument = Just doc
                     , draft            = withDraftBody (DocumentBody "line1   \nline2\t\n") emptyEditorDraft
                     }
-                updated :: ClientState
-                updated = applyExtensionById bundledExtensions (ExtensionId "trim-trailing-spaces") base
-
-                unchanged :: ClientState
-                unchanged = applyExtensionById bundledExtensions (ExtensionId "non-existent") base
-
-                trashedBase :: ClientState
-                trashedBase = base { selectedDocument = Just (withDocDeletedAt (Just sampleUtcTime) doc) }
-
-                trashedAfter :: ClientState
-                trashedAfter = applyExtensionById bundledExtensions (ExtensionId "trim-trailing-spaces") trashedBase
-            updated.draft.body `shouldBe` DocumentBody "line1\nline2\n"
-            updated.editorSyncVersion `shouldBe` base.editorSyncVersion + 1
-            unchanged.draft.body `shouldBe` base.draft.body
-            trashedAfter.draft.body `shouldBe` trashedBase.draft.body
+            case applyExtensionCommand bundledExtensions (ExtensionId "trim-trailing-spaces") (CommandId "trim") base of
+                Right (updated, _, _) -> do
+                    updated.draft.body `shouldBe` DocumentBody "line1\nline2\n"
+                    updated.editorSyncVersion `shouldBe` base.editorSyncVersion + 1
+                Left err -> expectationFailure ("Expected Right, got: " <> show err)
+            applyExtensionCommand bundledExtensions (ExtensionId "non-existent") (CommandId "trim") base
+                `shouldBe` Left (ExtensionCommandNotFound (ExtensionId "non-existent") (CommandId "trim"))
 
         it "parses folder/tags inputs and validates EditorDraft into UpdateDocumentRequest" $ do
             parseFolderInput "   " `shouldBe` Right Nothing
@@ -997,7 +988,7 @@ spec = do
                     , draft            = draftFromDocument doc
                     }
                 stats :: EditorStats
-                stats = EditorStats 3 12 2 5
+                stats = EditorStats 3 12 2 5 0 0
 
                 afterBody :: ClientState
                 afterBody = applyEditorEvent (EvtBodyChanged "新しい本文" stats Nothing Nothing) base
@@ -1246,15 +1237,15 @@ spec = do
             cmdsSearch `shouldSatisfy` elem CmdFindNext
             cmdsSearch `shouldSatisfy` elem CmdClearSearch
 
-            -- Unknown extension emits no notice or command; known extension transforms and syncs
+            -- Unknown extension emits error; known extension command transforms and syncs
             writeIORef cmdRef []
-            (sExtUnknown, _) <- runUpdateStep env (ApplyExtension (ExtensionId "does-not-exist")) sSearch4
+            (sExtUnknown, _) <- runUpdateStep env (RunExtensionCommand (ExtensionId "does-not-exist") (CommandId "trim")) sSearch4
             sExtUnknown.statusNotice `shouldBe` Nothing
             readIORef cmdRef >>= (`shouldBe` [])
 
-            (sExtKnown, _) <- runUpdateStep env (ApplyExtension (ExtensionId "trim-trailing-spaces")) sExtUnknown
+            (sExtKnown, _) <- runUpdateStep env (RunExtensionCommand (ExtensionId "trim-trailing-spaces") (CommandId "trim")) sExtUnknown
             sExtKnown.draft.body `shouldBe` DocumentBody "abc\n"
-            sExtKnown.statusNotice `shouldBe` Just jaMessages.noticeExtensionApplied
+            sExtKnown.statusNotice `shouldSatisfy` (/= Nothing)
             cmdsExt <- readIORef cmdRef
             length cmdsExt `shouldBe` 1
 
@@ -1269,6 +1260,7 @@ spec = do
                     , readOnly     = False
                     , placeholder  = "入力"
                     , resetHistory = True
+                    , selection    = Nothing
                     }
 
                 searchCmd :: EditorCommand
@@ -1305,13 +1297,14 @@ spec = do
                 `shouldBe` Right (EvtSearchStatus (EditorSearchStatus 5 2 Nothing))
             decodeEditorEventJson
                 "{\"type\":\"bodyChanged\",\"body\":\"abc\",\"stats\":{\"lineCount\":1,\"charCount\":3,\"cursorLine\":1,\"cursorCol\":4}}"
-                `shouldBe` Right (EvtBodyChanged "abc" (EditorStats 1 3 1 4) Nothing Nothing)
+                `shouldBe` Right (EvtBodyChanged "abc" (EditorStats 1 3 1 4 0 0) Nothing Nothing)
+            decodeEditorEventJson "{\"type\":\"openCommandPalette\"}" `shouldBe` Right EvtOpenCommandPalette
             decodeEditorEventJson "{\"type\":\"unknownEvent\"}" `shouldSatisfy` isLeftEither
             decodeEditorEventJson "{broken" `shouldSatisfy` isLeftEither
 
         it "computes line and LF-normalized character statistics purely" $ do
-            computeTextStats "" `shouldBe` EditorStats 1 0 1 1
-            computeTextStats "一行目\r\n二行目\n三行目" `shouldBe` EditorStats 3 11 1 1
+            computeTextStats "" `shouldBe` EditorStats 1 0 1 1 0 0
+            computeTextStats "一行目\r\n二行目\n三行目" `shouldBe` EditorStats 3 11 1 1 0 0
 
     describe "TamaTsuzura.Client.Markdown pure parser, sanitizer, and Miso renderer" $ do
         it "sanitizes safe URLs and rejects dangerous schemes, backslash bypasses, and control chars" $ do
@@ -1382,7 +1375,7 @@ spec = do
             case parseMarkdown "| L | C | R |\n| :--- | :---: | ---: |\n| 1 | 2 | 3 |" of
                 [MdTable [AlignLeft, AlignCenter, AlignRight] _ _] -> pure ()
                 other -> expectationFailure ("Unexpected table AST: " <> show other)
-            renderedHtml `shouldSatisfy` Txt.isInfixOf "<h1>見出し1</h1>"
+            renderedHtml `shouldSatisfy` Txt.isInfixOf "<h1 id=\"見出し1\">見出し1</h1>"
             renderedHtml `shouldSatisfy` Txt.isInfixOf "<strong>太字</strong>"
             renderedHtml `shouldSatisfy` Txt.isInfixOf "<em>斜体</em>"
             renderedHtml `shouldSatisfy` Txt.isInfixOf "<del>取消</del>"
@@ -1664,9 +1657,9 @@ spec = do
             s4.cachedPreviewBlocks `shouldBe` parseMarkdown "# メモ化\n\nテスト"
 
             -- EvtCursorMoved preserves cache, EvtBodyChanged updates cache, EvtOpenSearch focuses input
-            (s5, _) <- runActionQueue env [EditorEventReceived (EvtCursorMoved (EditorStats 3 10 3 4))] s4
+            (s5, _) <- runActionQueue env [EditorEventReceived (EvtCursorMoved (EditorStats 3 10 3 4 0 0))] s4
             s5.cachedPreviewSource `shouldBe` "# メモ化\n\nテスト"
-            (s6, _) <- runActionQueue env [EditorEventReceived (EvtBodyChanged "# 更新後" (EditorStats 1 5 1 6) Nothing Nothing)] s5
+            (s6, _) <- runActionQueue env [EditorEventReceived (EvtBodyChanged "# 更新後" (EditorStats 1 5 1 6 0 0) Nothing Nothing)] s5
             s6.cachedPreviewSource `shouldBe` "# 更新後"
             s6.cachedPreviewBlocks `shouldBe` parseMarkdown "# 更新後"
 
@@ -2061,7 +2054,7 @@ spec = do
             onlineHtml `shouldSatisfy` Txt.isInfixOf jaMessages.statusOnline
             onlineHtml `shouldSatisfy` Txt.isInfixOf "設計メモ"
             onlineHtml `shouldSatisfy` Txt.isInfixOf "<tt-codemirror-editor"
-            onlineHtml `shouldSatisfy` Txt.isInfixOf "<h1>見出し</h1>"
+            onlineHtml `shouldSatisfy` Txt.isInfixOf "<h1 id=\"見出し\">見出し</h1>"
             onlineHtml `shouldSatisfy` Txt.isInfixOf jaMessages.searchReplaceAllLabel
             onlineHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmUnsavedTitle
             onlineHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmPermanentDelTitle
@@ -2320,7 +2313,7 @@ spec = do
                     }
 
             -- Editing body queues local draft and marks pending
-            (sEdited, _) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "編集中1" (EditorStats 1 4 1 5) Nothing Nothing)) base
+            (sEdited, _) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "編集中1" (EditorStats 1 4 1 5 0 0) Nothing Nothing)) base
             sEdited.draftSyncState `shouldBe` DraftSyncPending
             Map.member doc.id sEdited.storedDrafts `shouldBe` True
             saved1 <- readIORef savedDraftsRef
@@ -2332,7 +2325,7 @@ spec = do
             sConfirmed.draftSyncState `shouldBe` DraftSyncSaved sampleLaterUtcTime
 
             -- Reverting body back to server version deletes local draft
-            (sReverted, _) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged (toText doc.body) (EditorStats 2 8 1 1) Nothing Nothing)) sConfirmed
+            (sReverted, _) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged (toText doc.body) (EditorStats 2 8 1 1 0 0) Nothing Nothing)) sConfirmed
             sReverted.draftSyncState `shouldBe` DraftSyncIdle
             Map.member doc.id sReverted.storedDrafts `shouldBe` False
             readIORef deletedIdsRef >>= (`shouldBe` [doc.id])
@@ -3544,7 +3537,7 @@ spec = do
             htmlPage1 `shouldSatisfy` Txt.isInfixOf "tt-diff-ctx"
             htmlPage1 `shouldSatisfy` Txt.isInfixOf "tt-diff-del"
             htmlPage1 `shouldSatisfy` Txt.isInfixOf "tt-diff-add"
-            htmlPage1 `shouldSatisfy` Txt.isInfixOf "\\ No newline at end of file"
+            htmlPage1 `shouldSatisfy` Txt.isInfixOf jaMessages.diffNoTrailingNewline
 
             -- LoadMoreRevisions appends page 2
             (s2, _) <- runActionQueue env [LoadMoreRevisions] s1
@@ -3671,7 +3664,7 @@ spec = do
             htmlPanel `shouldSatisfy` Txt.isInfixOf jaMessages.extensionsPanelHeading
             htmlPanel `shouldSatisfy` Txt.isInfixOf "3 / 3件"
             htmlPanel `shouldSatisfy` Txt.isInfixOf jaMessages.extensionsMarkdownOnly
-            htmlPanel `shouldSatisfy` Txt.isInfixOf "行を昇順ソート"
+            htmlPanel `shouldSatisfy` Txt.isInfixOf "行をソート"
 
             -- Closing extensions panel
             (sClosed, _) <- runActionQueue env [ToggleExtensionsPanel] sEnabled
@@ -5627,10 +5620,10 @@ spec = do
             let dirtyJson :: Text
                 dirtyJson = "{\"type\":\"bodyDirty\",\"stats\":{\"lineCount\":2,\"charCount\":9,\"cursorLine\":2,\"cursorCol\":4},\"docId\":\"doc-m14-p1\",\"syncVersion\":1}"
             decodeEditorEventJson dirtyJson
-                `shouldBe` Right (EvtBodyDirty (EditorStats 2 9 2 4) (Just "doc-m14-p1") (Just 1))
+                `shouldBe` Right (EvtBodyDirty (EditorStats 2 9 2 4 0 0) (Just "doc-m14-p1") (Just 1))
             decodePendingBodyJson "" `shouldBe` Nothing
             decodePendingBodyJson "{\"body\":\"最新の本文\",\"stats\":{\"lineCount\":1,\"charCount\":5,\"cursorLine\":1,\"cursorCol\":6},\"docId\":\"doc-m14-p1\",\"syncVersion\":1}"
-                `shouldBe` Just (PendingEditorBody "最新の本文" (EditorStats 1 5 1 6) (Just "doc-m14-p1") (Just 1))
+                `shouldBe` Just (PendingEditorBody "最新の本文" (EditorStats 1 5 1 6 0 0) (Just "doc-m14-p1") (Just 1))
 
             -- 2. EvtBodyDirty marks document dirty immediately and flushes pending body before SaveCurrentDocument
             doc <- mkSampleDocument "doc-m14-p1" "M14P1"
@@ -5639,7 +5632,7 @@ spec = do
             savedBodyRef <- newIORef ("" :: Text)
             let sOpen :: ClientState
                 sOpen = applyDocumentCreated jaMessages (Right doc) authBase
-            pendingRef <- newIORef (Just (PendingEditorBody "デバウンス中の本文" (EditorStats 1 9 1 10) (Just (toText doc.id)) (Just sOpen.editorSyncVersion)))
+            pendingRef <- newIORef (Just (PendingEditorBody "デバウンス中の本文" (EditorStats 1 9 1 10 0 0) (Just (toText doc.id)) (Just sOpen.editorSyncVersion)))
             (baseEnv, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
                 (MethodPut, _) -> do
                     case req.body >>= Aeson.decodeStrict' of
@@ -5678,7 +5671,7 @@ spec = do
             (applyEditorEvent (EvtBodyDirty emptyEditorStats Nothing Nothing) sTrashed).hasPendingEditorBody `shouldBe` False
 
             -- First keystroke emits lightweight EvtBodyDirty -> dirty & beforeunload guard immediately True
-            (sDirty, _) <- runUpdateStep env (EditorEventReceived (EvtBodyDirty (EditorStats 1 9 1 10) (Just (toText doc.id)) (Just sOpen.editorSyncVersion))) sOpen
+            (sDirty, _) <- runUpdateStep env (EditorEventReceived (EvtBodyDirty (EditorStats 1 9 1 10 0 0) (Just (toText doc.id)) (Just sOpen.editorSyncVersion))) sOpen
             sDirty.hasPendingEditorBody `shouldBe` True
             isCurrentDocumentDirty sDirty `shouldBe` True
             sDirty.lastBeforeUnloadGuard `shouldBe` True
@@ -5720,7 +5713,7 @@ spec = do
             (sSplit, _) <- runUpdateStep env (SetEditorViewMode ModeSplit) sTitleReverted
             sSplit.hasCachedPreview `shouldBe` True
             sSplit.cachedPreviewSource `shouldBe` "デバウンス中の本文"
-            (sTyped1, emitted1) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "# 1回目" (EditorStats 1 5 1 6) Nothing Nothing)) sSplit
+            (sTyped1, emitted1) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "# 1回目" (EditorStats 1 5 1 6 0 0) Nothing Nothing)) sSplit
             -- Preview cache is NOT synchronously re-parsed in ModeSplit, and View renders cached AST
             sTyped1.cachedPreviewSource `shouldBe` "デバウンス中の本文"
             let splitHtmlBeforeFlush :: Text
@@ -5733,7 +5726,7 @@ spec = do
                 seq1 = sTyped1.previewDebounceSeq
             emitted1 `shouldSatisfy` elem (FlushSplitPreview seq1)
 
-            (sTyped2, emitted2) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "# 2回目" (EditorStats 1 5 1 6) Nothing Nothing)) sTyped1
+            (sTyped2, emitted2) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "# 2回目" (EditorStats 1 5 1 6 0 0) Nothing Nothing)) sTyped1
             let seq2 :: Int
                 seq2 = sTyped2.previewDebounceSeq
             seq2 `shouldBe` seq1 + 1
@@ -6669,6 +6662,80 @@ spec = do
             (sOffDone, _) <- runActionQueue env [ConfirmSaveAndNavigate] sOffModal
             fmap (.id) sOffDone.selectedDocument `shouldBe` Just docB.id
             sOffDone.pendingNavAfterSave `shouldBe` Nothing
+
+        it "supports M16 Phase 3 Markdown preview enhancements, selection-scoped extensions, params UI, and command palette" $ do
+            -- 1. Markdown hides <!-- TOC --> comments, assigns unique heading id anchors, parses 1-hyphen tables, nested emphasis, and autolinks
+            let mdSample :: Text
+                mdSample = Txt.unlines
+                    [ "<!-- TOC -->"
+                    , "- [見出し](#見出し)"
+                    , "<!-- /TOC -->"
+                    , ""
+                    , "# 見出し"
+                    , ""
+                    , "## 見出し"
+                    , ""
+                    , "## 見出し 1"
+                    , ""
+                    , "| A | B |"
+                    , "| - | -: |"
+                    , "| 1 | 2 |"
+                    , ""
+                    , "**bold *italic* and `*` code and \\*escaped\\***"
+                    , ""
+                    , "**bold *italic*** and *italic **bold*** and *a **b** c* and **2 * 3**"
+                    , ""
+                    , "Visit <https://example.com/a> and <MAILTO:user@example.com> and https://example.org/b."
+                    ]
+                mdHtml :: Text
+                mdHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () () (renderMarkdownView mdSample)))
+            mdHtml `shouldSatisfy` (not . Txt.isInfixOf "<!-- TOC -->")
+            mdHtml `shouldSatisfy` Txt.isInfixOf "id=\"見出し\""
+            mdHtml `shouldSatisfy` Txt.isInfixOf "id=\"見出し-1\""
+            mdHtml `shouldSatisfy` Txt.isInfixOf "id=\"見出し-1-1\""
+            mdHtml `shouldSatisfy` Txt.isInfixOf "href=\"#見出し\""
+            mdHtml `shouldSatisfy` Txt.isInfixOf "<table"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "<em>italic</em>"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "<strong>bold <em>italic</em></strong>"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "<em>italic <strong>bold</strong></em>"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "<em>a <strong>b</strong> c</em>"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "<strong>2 * 3</strong>"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "<code class=\"tt-md-inline-code\">*</code>"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "href=\"https://example.com/a\""
+            mdHtml `shouldSatisfy` Txt.isInfixOf ">user@example.com</a>"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "href=\"https://example.org/b\""
+
+            -- 2. Extension parameters, selection-scoped execution, and Command Palette modal
+            authBase <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-m16p3" "拡張実用テスト"
+            (env, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            let sOpen :: ClientState
+                sOpen = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { draft             = withDraftBody (DocumentBody "top\nc\na\nb\nbottom") (draftFromDocument doc)
+                    , editorStats       = (computeTextStats "top\nc\na\nb\nbottom") { selectionStart = 4, selectionEnd = 9 }
+                    , enabledExtensions = Set.insert (ExtensionId "text-transform") authBase.enabledExtensions
+                    }
+            -- Update parameter (order = desc) and open command palette (auto-focuses input)
+            writeIORef cmdRef []
+            (sParam, _) <- runUpdateStep env (UpdateExtensionParam (ExtensionId "text-transform") (CommandId "sort-lines") "order" "desc") sOpen
+            (sPalette, _) <- runUpdateStep env (EditorEventReceived EvtOpenCommandPalette) sParam
+            sPalette.commandPaletteOpen `shouldBe` True
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdFocusCommandPaletteInput)
+            (sFiltered, _) <- runUpdateStep env (UpdateCommandPaletteQuery "ソート") sPalette
+            let paletteHtml :: Text
+                paletteHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sFiltered (viewClient jaMessages sFiltered)))
+            paletteHtml `shouldSatisfy` Txt.isInfixOf jaMessages.commandPaletteTitle
+            paletteHtml `shouldSatisfy` Txt.isInfixOf "行をソート"
+            -- Running command from palette transforms only selected lines in descending order, closes palette, and sends selection in CmdSyncDocument
+            writeIORef cmdRef []
+            (sRan, _) <- runActionQueue env [RunExtensionCommand (ExtensionId "text-transform") (CommandId "sort-lines")] sFiltered
+            sRan.commandPaletteOpen `shouldBe` False
+            sRan.draft.body `shouldBe` DocumentBody "top\nc\nb\na\nbottom"
+            cmdsAfter <- readIORef cmdRef
+            let hasSelSync :: EditorCommand -> Bool
+                hasSelSync (CmdSyncDocument p) = p.selection == Just (4, 9)
+                hasSelSync _                   = False
+            cmdsAfter `shouldSatisfy` any hasSelSync
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

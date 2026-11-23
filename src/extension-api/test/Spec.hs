@@ -23,10 +23,13 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionName(..)
     , ExtensionRegistryError(..)
     , ExtensionResult(..)
+    , TextSelection(..)
+    , defaultExtensionContext
     , defaultExtensionVersion
     , findExtensionCommand
     , mkSimpleExtension
     , runExtensionCommand
+    , selectionRange
     , toExtensionCommandInfo
     , validateExtensionRegistry
     )
@@ -52,16 +55,15 @@ spec = do
                 ext = mkSimpleExtension meta (CommandId "run") False id
 
                 ctx :: ExtensionContext
-                ctx = ExtensionContext
-                    { body   = DocumentBody "hello"
-                    , format = FormatMarkdown
-                    }
+                ctx = defaultExtensionContext (DocumentBody "hello") FormatMarkdown
             toText ext.metadata `shouldBe` "identity: Identity"
             ext.transformBuffer (DocumentBody "hello") `shouldBe` DocumentBody "hello"
+            selectionRange (TextSelection 5 2) `shouldBe` (2, 5)
             runExtensionCommand ext (CommandId "run") ctx
                 `shouldBe` Right ExtensionResult
-                    { nextBody = DocumentBody "hello"
-                    , summary  = Nothing
+                    { nextBody      = DocumentBody "hello"
+                    , summary       = Nothing
+                    , nextSelection = Nothing
                     }
 
         it "enforces markdownOnly format guard and reports missing command IDs" $ do
@@ -78,16 +80,10 @@ spec = do
                 ext = mkSimpleExtension meta (CommandId "fmt") True id
 
                 plainCtx :: ExtensionContext
-                plainCtx = ExtensionContext
-                    { body   = DocumentBody "plain"
-                    , format = FormatPlainText
-                    }
+                plainCtx = defaultExtensionContext (DocumentBody "plain") FormatPlainText
 
                 mdCtx :: ExtensionContext
-                mdCtx = ExtensionContext
-                    { body   = DocumentBody "# ok"
-                    , format = FormatMarkdown
-                    }
+                mdCtx = defaultExtensionContext (DocumentBody "# ok") FormatMarkdown
 
                 failingExt :: Extension
                 failingExt = Extension
@@ -98,6 +94,7 @@ spec = do
                             , label        = CommandName "Boom"
                             , description  = "Always fails"
                             , markdownOnly = False
+                            , paramSpecs   = []
                             , runCommand   = \ _ -> Left (ExtensionCommandFailed "failed reason")
                             }
                         ]
@@ -106,7 +103,7 @@ spec = do
             runExtensionCommand ext (CommandId "fmt") plainCtx
                 `shouldBe` Left (ExtensionUnsupportedFormat FormatMarkdown FormatPlainText)
             runExtensionCommand ext (CommandId "fmt") mdCtx
-                `shouldBe` Right (ExtensionResult (DocumentBody "# ok") Nothing)
+                `shouldBe` Right (ExtensionResult (DocumentBody "# ok") Nothing Nothing)
             runExtensionCommand ext (CommandId "missing") plainCtx
                 `shouldBe` Left (ExtensionCommandNotFound (ExtensionId "md-only") (CommandId "missing"))
             runExtensionCommand failingExt (CommandId "boom") plainCtx
@@ -117,6 +114,7 @@ spec = do
                     , label        = CommandName "MD Only"
                     , description  = "Markdown-only test"
                     , markdownOnly = True
+                    , paramSpecs   = []
                     }
             fmap toExtensionCommandInfo (findExtensionCommand ext (CommandId "missing"))
                 `shouldBe` Nothing
@@ -148,7 +146,8 @@ spec = do
                     , label        = CommandName "Dup"
                     , description  = "dup"
                     , markdownOnly = False
-                    , runCommand   = \ ctx -> Right (ExtensionResult ctx.body Nothing)
+                    , paramSpecs   = []
+                    , runCommand   = \ ctx -> Right (ExtensionResult ctx.body Nothing Nothing)
                     }
 
                 extDupCmd :: Extension

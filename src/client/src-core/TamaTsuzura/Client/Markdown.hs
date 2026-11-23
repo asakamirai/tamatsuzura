@@ -22,6 +22,8 @@ module TamaTsuzura.Client.Markdown
 
 import qualified Data.Char               as Char
 import           Data.Maybe              (fromMaybe, isJust, isNothing)
+import           Data.Set                (Set)
+import qualified Data.Set                as Set
 import           Data.Text               (Text)
 import qualified Data.Text               as Txt
 import           Miso                    (Attribute, View, text)
@@ -29,7 +31,7 @@ import qualified Miso.Html.Element       as H
 import qualified Miso.Html.Property      as HP
 import qualified Miso.Property           as MP
 import           Miso.String             (ms)
-import           TamaTsuzura.Common.Text (ToText(..))
+import           TamaTsuzura.Common.Text (ToText(..), assignUniqueSlug)
 
 -- | XSS 対策として許可済みスキームまたは安全な相対パスのみを保持する検証済み URL 型。
 -- コンストラクタを非公開とすることで、'javascript:' や 'data:' 等の危険な URI が
@@ -161,6 +163,8 @@ parseBlocks :: [Text] -> [MarkdownBlock]
 parseBlocks [] = []
 parseBlocks (line : rest)
     | Txt.null (Txt.strip line) =
+        parseBlocks rest
+    | isHtmlCommentLine line =
         parseBlocks rest
     | Just (fenceChar, fenceLen, mLang) <- parseFenceOpen line =
         let (codeLines, afterFence) = collectFencedCode fenceChar fenceLen rest
@@ -320,7 +324,7 @@ parseTableSeparator line
                 let afterLeft :: Text
                     afterLeft = if leftColon then Txt.drop 1 cell else cell
                 in  if rightColon then Txt.dropEnd 1 afterLeft else afterLeft
-        in  if Txt.length inner >= 3 && Txt.all (== '-') inner
+        in  if not (Txt.null inner) && Txt.all (== '-') inner
                 then Just $ case (leftColon, rightColon) of
                     (True,  True)  -> AlignCenter
                     (True,  False) -> AlignLeft
@@ -548,6 +552,7 @@ collectListContinuationLines itemIndent = go []
         let (ind, _) = measureIndent l
         in  ind > baseInd
                 && not (Txt.null (Txt.strip l))
+                && not (isHtmlCommentLine l)
                 && isNothing (parseListLine l)
                 && isNothing (parseFenceOpen l)
                 && not (isThematicBreak l)
@@ -610,12 +615,22 @@ collectParagraphLines (first : rest) = go [first] rest
     startsNewBlock :: Text -> [Text] -> Bool
     startsNewBlock l ls =
         Txt.null (Txt.strip l)
+            || isHtmlCommentLine l
             || isJust (parseFenceOpen l)
             || isThematicBreak l
             || isJust (parseAtxHeading l)
             || isBlockQuoteLine l
             || isJust (parseTableStart l ls)
             || isJust (parseTopLevelListLine l)
+
+-- | @<!-- TOC -->@ / @<!-- /TOC -->@ 等の単独 HTML コメント行を判定し、プレビュー出力から除外する。
+isHtmlCommentLine :: Text -> Bool
+isHtmlCommentLine line =
+    let trimmed :: Text
+        trimmed = Txt.strip line
+    in  Txt.length trimmed >= 7
+            && Txt.isPrefixOf "<!--" trimmed
+            && Txt.isSuffixOf "-->" trimmed
 
 parseParagraphInlines :: [Text] -> [MarkdownInline]
 parseParagraphInlines [] = []
@@ -655,6 +670,18 @@ parseInlines = mergeAdjacentText . go False
                     Nothing ->
                         let (ticks, afterTicks) = Txt.span (== '`') txt
                         in  InlineText ticks : go False afterTicks
+            | ch == '<' ->
+                case parseAngleAutolink txt of
+                    Just (safeUrl, labelTxt, afterAuto) ->
+                        InlineLink safeUrl [InlineText labelTxt] : go False afterAuto
+                    Nothing ->
+                        InlineText "<" : go False rest
+            | not prevWord && (Txt.isPrefixOf "https://" txt || Txt.isPrefixOf "http://" txt) ->
+                case parseBareAutolink txt of
+                    Just (safeUrl, urlTxt, afterAuto) ->
+                        InlineLink safeUrl [InlineText urlTxt] : go False afterAuto
+                    Nothing ->
+                        InlineText (Txt.singleton ch) : go True rest
             | ch == '!' && Txt.isPrefixOf "[" rest ->
                 case parseBracketAndParen rest of
                     Just (altText, urlRaw, afterImg) ->
@@ -710,7 +737,62 @@ parseInlines = mergeAdjacentText . go False
 
     isInlineSpecial :: Char -> Bool
     isInlineSpecial c =
-        c == '\\' || c == '`' || c == '*' || c == '_' || c == '~' || c == '[' || c == '!'
+        c == '\\' || c == '`' || c == '*' || c == '_' || c == '~' || c == '[' || c == '!' || c == '<' || c == 'h'
+
+    parseAngleAutolink :: Text -> Maybe (SafeUrl, Text, Text)
+    parseAngleAutolink raw = do
+        afterLt <- Txt.stripPrefix "<" raw
+        let (inside, afterInside) = Txt.break (\ c -> c == '>' || Char.isSpace c) afterLt
+        afterGt <- Txt.stripPrefix ">" afterInside
+        if Txt.isPrefixOf "https://" (Txt.toLower inside)
+            || Txt.isPrefixOf "http://" (Txt.toLower inside)
+            || Txt.isPrefixOf "mailto:" (Txt.toLower inside)
+            then do
+                safe <- mkSafeUrl inside
+                let labelTxt :: Text
+                    labelTxt =
+                        if Txt.isPrefixOf "mailto:" (Txt.toLower inside)
+                            then Txt.drop 7 inside
+                            else inside
+                Just (safe, labelTxt, afterGt)
+            else Nothing
+
+    parseBareAutolink :: Text -> Maybe (SafeUrl, Text, Text)
+    parseBareAutolink raw =
+        let (rawToken, restAfterToken) = Txt.break isBareUrlStop raw
+            (trimmedUrl, trailingPunct) = trimTrailingUrlPunct rawToken
+        in  if Txt.length trimmedUrl <= 8
+                then Nothing
+                else do
+                    safe <- mkSafeUrl trimmedUrl
+                    Just (safe, trimmedUrl, trailingPunct <> restAfterToken)
+      where
+        isBareUrlStop :: Char -> Bool
+        isBareUrlStop c =
+            Char.isSpace c || c == '<' || c == '>' || c == '"' || c == '\'' || c == '`'
+
+        trimTrailingUrlPunct :: Text -> (Text, Text)
+        trimTrailingUrlPunct tok =
+            let initOpenParen :: Int
+                initOpenParen = Txt.count "(" tok
+                initCloseParen :: Int
+                initCloseParen = Txt.count ")" tok
+                initOpenBracket :: Int
+                initOpenBracket = Txt.count "[" tok
+                initCloseBracket :: Int
+                initCloseBracket = Txt.count "]" tok
+            in  goTrim tok initOpenParen initCloseParen initOpenBracket initCloseBracket []
+          where
+            goTrim :: Text -> Int -> Int -> Int -> Int -> [Char] -> (Text, Text)
+            goTrim cur oP cP oB cB acc = case Txt.unsnoc cur of
+                Just (initTxt, lastCh)
+                    | lastCh `elem` (['.', ',', ';', ':', '!', '?'] :: [Char]) ->
+                        goTrim initTxt oP cP oB cB (lastCh : acc)
+                    | lastCh == ')' && cP > oP ->
+                        goTrim initTxt oP (cP - 1) oB cB (lastCh : acc)
+                    | lastCh == ']' && cB > oB ->
+                        goTrim initTxt oP cP oB (cB - 1) (lastCh : acc)
+                _ -> (cur, Txt.pack acc)
 
     isWordChar :: Char -> Bool
     isWordChar = Char.isAlphaNum
@@ -752,6 +834,7 @@ parseInlineCode txt =
         | otherwise = raw
 
 -- | 区切り記号 (例: @**@, @_@) で囲まれたインライン区間を切り出す。
+-- バックスラッシュエスケープ・インラインコードスパン内の記号・ネストされた強調を安全にスキップする。
 -- @requireWordBoundary@ が 'True' の場合 (アンダースコア系)、閉じ記号の直後が英数字であれば
 -- 語中アンダースコア (@snake_case_name@ 等) とみなし強調として解釈しない。
 parseDelimited :: Text -> Bool -> Text -> Maybe (Text, Text)
@@ -759,19 +842,105 @@ parseDelimited delim requireWordBoundary txt = do
     afterOpen <- Txt.stripPrefix delim txt
     if Txt.null afterOpen || Txt.isPrefixOf " " afterOpen
         then Nothing
-        else do
-            let (inner, matchAndRest) = Txt.breakOn delim afterOpen
-                afterClose :: Text
-                afterClose = Txt.drop (Txt.length delim) matchAndRest
+        else findClosingDelim False Nothing [] afterOpen
+  where
+    delimLen :: Int
+    delimLen = Txt.length delim
 
-                followedByWord :: Bool
-                followedByWord = maybe False (Char.isAlphaNum . fst) (Txt.uncons afterClose)
-            if Txt.null matchAndRest
-                || Txt.null inner
-                || Txt.isSuffixOf " " inner
-                || (requireWordBoundary && followedByWord)
+    delimChar :: Char
+    delimChar = maybe '*' fst (Txt.uncons delim)
+
+    -- innerNested tracks whether a complementary-length run of the same char
+    -- (e.g. * inside **, or ** inside *) is currently open so we don't close early.
+    -- fallbackClose records the first valid outer closing candidate seen while
+    -- innerNested is True so inputs like **2 * 3** still close properly if the
+    -- inner single marker never closes.
+    findClosingDelim :: Bool -> Maybe (Text, Text) -> [Text] -> Text -> Maybe (Text, Text)
+    findClosingDelim _           fallback _   remaining | Txt.null remaining = fallback
+    findClosingDelim innerNested fallback acc remaining = case Txt.uncons remaining of
+        Nothing -> fallback
+        Just ('\\', afterSlash) ->
+            case Txt.uncons afterSlash of
+                Nothing -> fallback
+                Just (escCh, rest2) ->
+                    findClosingDelim innerNested fallback (Txt.pack ['\\', escCh] : acc) rest2
+        Just ('`', _) ->
+            let (ticks, afterOpenTicks) = Txt.span (== '`') remaining
+                tLen :: Int
+                tLen = Txt.length ticks
+            in  case skipCodeSpan tLen [] afterOpenTicks of
+                    Just (codeRaw, restAfterCode) ->
+                        findClosingDelim innerNested fallback (codeRaw : ticks : acc) restAfterCode
+                    Nothing ->
+                        findClosingDelim innerNested fallback (ticks : acc) afterOpenTicks
+        Just (ch, rest)
+            | ch == delimChar ->
+                let (run, afterRun) = Txt.span (== delimChar) remaining
+                    runLen :: Int
+                    runLen = Txt.length run
+                    innerSoFar :: Text
+                    innerSoFar = Txt.concat (reverse acc)
+                    endsWithSpace :: Bool
+                    endsWithSpace = Txt.isSuffixOf " " innerSoFar
+                    afterCloseExact :: Text
+                    afterCloseExact = Txt.drop delimLen remaining
+                    followedByWord :: Text -> Bool
+                    followedByWord remAfter = maybe False (Char.isAlphaNum . fst) (Txt.uncons remAfter)
+                    canCloseWith :: Text -> Bool
+                    canCloseWith remAfter =
+                        not (Txt.null innerSoFar)
+                            && not endsWithSpace
+                            && not (requireWordBoundary && followedByWord remAfter)
+                    complementaryLen :: Int
+                    complementaryLen = if delimLen == 1 then 2 else 1
+                    nextFallback :: Maybe (Text, Text)
+                    nextFallback = case fallback of
+                        Just _  -> fallback
+                        Nothing
+                            | runLen == delimLen && canCloseWith afterCloseExact -> Just (innerSoFar, afterRun)
+                            | otherwise                                          -> Nothing
+                in  if runLen == delimLen && not innerNested && canCloseWith afterCloseExact
+                        then Just (innerSoFar, afterRun)
+                        else if innerNested && runLen >= delimLen + complementaryLen && canCloseWith (Txt.drop (delimLen + complementaryLen) remaining)
+                            then
+                                -- 内側のネスト強調 (complementaryLen) と外側 (delimLen) を同時に閉じる
+                                let innerClose :: Text
+                                    innerClose = Txt.take complementaryLen run
+                                    leftover :: Text
+                                    leftover = Txt.drop (delimLen + complementaryLen) run
+                                in  Just (innerSoFar <> innerClose, leftover <> afterRun)
+                            else if delimLen <= 2 && runLen == complementaryLen
+                                then
+                                    let canFlip :: Bool
+                                        canFlip =
+                                            if innerNested
+                                                then not endsWithSpace
+                                                else not (Txt.null afterRun) && not (Txt.isPrefixOf " " afterRun)
+                                        nextNested :: Bool
+                                        nextNested = if canFlip then not innerNested else innerNested
+                                    in  findClosingDelim nextNested nextFallback (run : acc) afterRun
+                                else if not innerNested && runLen > delimLen && canCloseWith afterCloseExact
+                                    then
+                                        let extraRun :: Text
+                                            extraRun = Txt.drop delimLen run
+                                        in  Just (innerSoFar, extraRun <> afterRun)
+                                    else findClosingDelim innerNested nextFallback (run : acc) afterRun
+            | otherwise ->
+                let (plain, nextRem) = Txt.break (\ c -> c == '\\' || c == '`' || c == delimChar) rest
+                in  findClosingDelim innerNested fallback (Txt.cons ch plain : acc) nextRem
+
+    skipCodeSpan :: Int -> [Text] -> Text -> Maybe (Text, Text)
+    skipCodeSpan targetLen acc remTxt =
+        let (plain, rest) = Txt.break (== '`') remTxt
+            acc1 :: [Text]
+            acc1 = if Txt.null plain then acc else plain : acc
+        in  if Txt.null rest
                 then Nothing
-                else Just (inner, afterClose)
+                else
+                    let (run, afterRun) = Txt.span (== '`') rest
+                    in  if Txt.length run == targetLen
+                            then Just (Txt.concat (reverse (run : acc1)), afterRun)
+                            else skipCodeSpan targetLen (run : acc1) afterRun
 
 -- | 先頭 @[@ に対応する最初の @]@ をブラケットのネストを考慮して特定し、
 -- その直後が @(@ であれば対応する閉じ @)@ までを O(n) のスライスで抽出する。
@@ -870,25 +1039,70 @@ stripUpTo3Spaces = go (0 :: Int)
             _                -> s
 
 -- | パース済み Markdown ブロック AST を安全な Miso 'View' ツリーへレンダリングする。
+-- 各見出しへ決定的な @id@ アンカー属性を付与し、TOC リンクと一致させる。
 renderMarkdownBlocks :: [MarkdownBlock] -> View context props model action
 renderMarkdownBlocks blocks =
-    H.div_ [ HP.class_ "tt-md-preview" ] (map renderBlock blocks)
+    H.div_ [ HP.class_ "tt-md-preview" ] (fst (renderBlocksWithSlugs Set.empty blocks))
 
 -- | Markdown テキストを直接安全な Miso 'View' へレンダリングする。
 renderMarkdownView :: Text -> View context props model action
 renderMarkdownView = renderMarkdownBlocks . parseMarkdown
 
+renderBlocksWithSlugs ::
+       Set Text
+    -> [MarkdownBlock]
+    -> ([View context props model action], Set Text)
+renderBlocksWithSlugs used [] = ([], used)
+renderBlocksWithSlugs used (b : bs) =
+    let (v, used1) = renderBlockWithSlugs used b
+        (vs, used2) = renderBlocksWithSlugs used1 bs
+    in  (v : vs, used2)
+
+renderBlockWithSlugs ::
+       Set Text
+    -> MarkdownBlock
+    -> (View context props model action, Set Text)
+renderBlockWithSlugs used (MdHeading level inlines) =
+    let (uniqueSlug, nextUsed) = assignUniqueSlug used (inlinesPlainText inlines)
+
+        idAttr :: [Attribute model action]
+        idAttr = [ HP.id_ (ms uniqueSlug) ]
+
+        children :: [View context props model action]
+        children = map renderInline inlines
+
+        viewNode :: View context props model action
+        viewNode = case level of
+            1 -> H.h1_ idAttr children
+            2 -> H.h2_ idAttr children
+            3 -> H.h3_ idAttr children
+            4 -> H.h4_ idAttr children
+            5 -> H.h5_ idAttr children
+            _ -> H.h6_ idAttr children
+    in  (viewNode, nextUsed)
+renderBlockWithSlugs used (MdBlockQuote innerBlocks) =
+    let (innerViews, nextUsed) = renderBlocksWithSlugs used innerBlocks
+    in  (H.blockquote_ [ HP.class_ "tt-md-quote" ] innerViews, nextUsed)
+renderBlockWithSlugs used other =
+    (renderBlock other, used)
+
+inlinesPlainText :: [MarkdownInline] -> Text
+inlinesPlainText = Txt.concat . map go
+  where
+    go :: MarkdownInline -> Text
+    go (InlineText t)        = t
+    go (InlineCode t)        = t
+    go (InlineEmph xs)       = inlinesPlainText xs
+    go (InlineStrong xs)     = inlinesPlainText xs
+    go (InlineStrike xs)     = inlinesPlainText xs
+    go (InlineLink _ xs)     = inlinesPlainText xs
+    go (InlineImage _ alt)   = alt
+    go InlineSoftBreak       = " "
+    go InlineHardBreak       = " "
+
 renderBlock :: MarkdownBlock -> View context props model action
 renderBlock (MdHeading level inlines) =
-    let children :: [View context props model action]
-        children = map renderInline inlines
-    in  case level of
-            1 -> H.h1_ [] children
-            2 -> H.h2_ [] children
-            3 -> H.h3_ [] children
-            4 -> H.h4_ [] children
-            5 -> H.h5_ [] children
-            _ -> H.h6_ [] children
+    fst (renderBlockWithSlugs Set.empty (MdHeading level inlines))
 renderBlock (MdParagraph inlines) =
     H.p_ [] (map renderInline inlines)
 renderBlock (MdCodeBlock mLang codeBody) =

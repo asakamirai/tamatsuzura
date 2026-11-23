@@ -555,6 +555,12 @@ data UiMessages = UiMessages
       -- ^ ゴミ箱一括復元完了通知の接尾辞
     , noticeEmptyTrash           :: !Text
       -- ^ ゴミ箱一括完全削除完了通知の接尾辞
+    , noticeBulkFailCountPrefix  :: !Text
+      -- ^ 一括操作の部分失敗件数表示の接頭辞
+    , noticeBulkFailCountSuffix  :: !Text
+      -- ^ 一括操作の部分失敗件数表示の接尾辞
+    , noticeBulkFailDetailClose  :: !Text
+      -- ^ 一括操作の部分失敗詳細の閉じ括弧
     , statsLinesUnit             :: !Text
       -- ^ ステータスバー行数単位
     , statsCharsUnit             :: !Text
@@ -563,6 +569,16 @@ data UiMessages = UiMessages
       -- ^ ステータスバーカーソル位置接頭辞
     , extensionsHeading          :: !Text
       -- ^ 登録済み拡張機能ラベル
+    , actionCommandPalette       :: !Text
+      -- ^ 拡張コマンドパレット起動ボタンラベル
+    , commandPaletteTitle        :: !Text
+      -- ^ コマンドパレットモーダル見出し
+    , commandPalettePlaceholder  :: !Text
+      -- ^ コマンドパレット検索欄プレースホルダー
+    , commandPaletteEmpty        :: !Text
+      -- ^ 一致するコマンドがないときの案内文言
+    , diffNoTrailingNewline      :: !Text
+      -- ^ 差分ビューで末尾改行なしを示す注記文言
     , actionExtensionsToggle     :: !Text
       -- ^ 拡張機能管理パネル開閉ボタンラベル
     , actionCloseExtensions      :: !Text
@@ -1051,6 +1067,14 @@ jaMessages = UiMessages
     , noticeAllSessionsRevoked       = "すべての端末からログアウトしました。"
     , errCurrentPasswordIncorrect    = "現在のパスワードが正しくありません。"
     , errRateLimitedMessage          = "ログイン試行回数が上限に達しました。しばらく待ってから再試行してください。"
+    , actionCommandPalette           = "コマンド"
+    , commandPaletteTitle            = "拡張コマンドパレット"
+    , commandPalettePlaceholder      = "コマンド名・拡張機能名で絞り込み..."
+    , commandPaletteEmpty            = "実行可能な拡張コマンドが見つかりません。"
+    , diffNoTrailingNewline          = "末尾に改行なし"
+    , noticeBulkFailCountPrefix      = "（"
+    , noticeBulkFailCountSuffix      = " 件失敗"
+    , noticeBulkFailDetailClose      = "）"
     }
 
 -- | 文書フォーマットをユーザー向け表示文字列へ変換する。

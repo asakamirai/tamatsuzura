@@ -9,13 +9,18 @@
 module TamaTsuzura.Extensions.MarkdownFormatter
     ( markdownFormatterExtension
     , formatMarkdownBody
+    , formatMarkdownBodyWithMarker
     , insertOrUpdateToc
+    , insertOrUpdateTocWithDepth
     ) where
 
+import qualified Data.Map.Strict                 as Map
+import           Data.Set                        (Set)
+import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           TamaTsuzura.Common.Document     (DocumentBody(..))
-import           TamaTsuzura.Common.Text         (ToText(..))
+import           TamaTsuzura.Common.Text         (ToText(..), assignUniqueSlug, stripInlineMarkdownForSlug)
 import           TamaTsuzura.ExtensionApi
     ( CommandId(..)
     , CommandName(..)
@@ -27,6 +32,8 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionId(..)
     , ExtensionMetadata(..)
     , ExtensionName(..)
+    , ExtensionParamOption(..)
+    , ExtensionParamSpec(..)
     , ExtensionResult(..)
     , defaultExtensionVersion
     )
@@ -47,26 +54,60 @@ markdownFormatterExtension = Extension
         [ ExtensionCommand
             { commandId    = CommandId "format-markdown"
             , label        = CommandName "Markdown 書式整形"
-            , description  = "見出しのスペース統一・箇条書き記号の '-' 統一・行末空白除去を行います（コードブロックは保護）。"
+            , description  = "見出しのスペース統一・箇条書き記号の統一・行末空白除去を行います（コードブロックは保護）。"
             , markdownOnly = True
-            , runCommand   = \ ctx ->
-                Right ExtensionResult
-                    { nextBody = formatMarkdownBody ctx.body
-                    , summary  = Just "Markdown の書式を整形しました。"
+            , paramSpecs   =
+                [ ExtensionParamSpec
+                    { paramKey     = "list_marker"
+                    , label        = "箇条書き記号"
+                    , defaultValue = "-"
+                    , options      =
+                        [ ExtensionParamOption "-" "- (ハイフン)"
+                        , ExtensionParamOption "*" "* (アスタリスク)"
+                        ]
                     }
+                ]
+            , runCommand   = \ ctx ->
+                let marker :: Text
+                    marker = case Map.lookup "list_marker" ctx.params of
+                        Just "*" -> "*"
+                        _        -> "-"
+                in  Right ExtensionResult
+                        { nextBody      = formatMarkdownBodyWithMarker marker ctx.body
+                        , summary       = Just "Markdown の書式を整形しました。"
+                        , nextSelection = Nothing
+                        }
             }
         , ExtensionCommand
             { commandId    = CommandId "insert-toc"
             , label        = CommandName "目次 (TOC) を生成・更新"
-            , description  = "文書内の見出し (#〜###) から目次ブロックを先頭へ挿入または更新します。"
+            , description  = "文書内の見出しからリンク付き目次ブロックを先頭へ挿入または更新します。"
             , markdownOnly = True
+            , paramSpecs   =
+                [ ExtensionParamSpec
+                    { paramKey     = "max_depth"
+                    , label        = "対象見出しレベル"
+                    , defaultValue = "3"
+                    , options      =
+                        [ ExtensionParamOption "2" "#〜## (H2 まで)"
+                        , ExtensionParamOption "3" "#〜### (H3 まで)"
+                        , ExtensionParamOption "4" "#〜#### (H4 まで)"
+                        ]
+                    }
+                ]
             , runCommand   = \ ctx ->
-                case insertOrUpdateToc ctx.body of
-                    Left errMsg -> Left (ExtensionCommandFailed errMsg)
-                    Right next  -> Right ExtensionResult
-                        { nextBody = next
-                        , summary  = Just "目次 (TOC) を生成・更新しました。"
-                        }
+                let maxDepth :: Int
+                    maxDepth = case Map.lookup "max_depth" ctx.params of
+                        Just "2" -> 2
+                        Just "4" -> 4
+                        _        -> 3
+                in  case insertOrUpdateTocWithDepth maxDepth ctx.body of
+                        Left errMsg -> Left (ExtensionCommandFailed errMsg)
+                        Right next  -> Right ExtensionResult
+                            { nextBody      = next
+                            , summary       = Just "目次 (TOC) を生成・更新しました。"
+                            , nextSelection = Nothing
+                            }
             }
         ]
     , transformBuffer = formatMarkdownBody
@@ -78,12 +119,16 @@ data FenceState = FenceState
     , fenceLen  :: !Int
     } deriving (Eq, Show)
 
--- | Markdown 本文の書式を純粋に整形する (CRLF は LF へ正規化する)。
--- コードブロック外の行に対して見出しの空白正規化、箇条書きマーカー (@*@ / @+@ -> @-@、水平区切り線は保護) の統一、
--- 行末空白除去、および 2 行以上連続する空行の 1 行圧縮を行う。
+-- | Markdown 本文の書式を純粋に整形する (既定マーカー @-@、CRLF は LF へ正規化する)。
 formatMarkdownBody :: DocumentBody -> DocumentBody
-formatMarkdownBody = mapLinesPreservingEnd (collapseOutsideFence Nothing False)
+formatMarkdownBody = formatMarkdownBodyWithMarker "-"
+
+-- | 指定した箇条書き記号 (@"-"@ または @"*"@) で Markdown 本文の書式を純粋に整形する。
+formatMarkdownBodyWithMarker :: Text -> DocumentBody -> DocumentBody
+formatMarkdownBodyWithMarker listMarker = mapLinesPreservingEnd (collapseOutsideFence Nothing False)
   where
+    targetMarker :: Text
+    targetMarker = if listMarker == "*" then "*" else "-"
     collapseOutsideFence :: Maybe FenceState -> Bool -> [Text] -> [Text]
     collapseOutsideFence _      _         []            = []
     collapseOutsideFence mFence prevBlank (line : rest) = case mFence of
@@ -130,7 +175,7 @@ formatMarkdownBody = mapLinesPreservingEnd (collapseOutsideFence Nothing False)
                     Just (marker, afterMarker)
                         | (marker == '*' || marker == '+' || marker == '-')
                             && hasLeadingHorizontalSpace afterMarker ->
-                            indent <> "- " <> Txt.dropWhile isHorizontalSpace afterMarker
+                            indent <> targetMarker <> " " <> Txt.dropWhile isHorizontalSpace afterMarker
                     _ -> line
 
     -- CommonMark 水平区切り線 (先頭空白 0〜3 個に続き、同一の '*', '-', '_' が 3 個以上と空白のみ) を保護する。
@@ -157,21 +202,28 @@ tocStartMarker = "<!-- TOC -->"
 tocEndMarker :: Text
 tocEndMarker = "<!-- /TOC -->"
 
--- | 文書内の見出し (@#@ 〜 @###@、コードブロック内を除く) から TOC ブロックを生成し、
--- 既存の @<!-- TOC --> ... <!-- /TOC -->@ を置換または先頭へ挿入する (冪等、CRLF は LF へ正規化)。
--- 未閉鎖の @<!-- TOC -->@ やコードブロック内のマーカー例示は破壊せずそのまま保持する。
--- 見出しが 1 つも存在しない場合はエラーメッセージを返す。
+-- | 文書内の見出し (@#@ 〜 @###@、コードブロック内を除く) からリンク付き TOC ブロックを生成・更新する。
 insertOrUpdateToc :: DocumentBody -> Either Text DocumentBody
-insertOrUpdateToc body =
-    let (rawLines, _) = splitLinesPreservingEnd (toText body)
+insertOrUpdateToc = insertOrUpdateTocWithDepth 3
+
+-- | 指定した最大見出しレベル (1〜6) までの見出しからアンカーリンク付き TOC ブロックを生成・更新する。
+insertOrUpdateTocWithDepth :: Int -> DocumentBody -> Either Text DocumentBody
+insertOrUpdateTocWithDepth maxDepth body =
+    let clampedMax :: Int
+        clampedMax = max 1 (min 6 maxDepth)
+
+        (rawLines, _) = splitLinesPreservingEnd (toText body)
 
         cleanedLines :: [Text]
         cleanedLines = stripExistingToc Nothing rawLines
 
-        headings :: [(Int, Text)]
-        headings = extractHeadings Nothing cleanedLines
+        allHeadings :: [(Int, Text, Text)]
+        allHeadings = assignAllSlugs Set.empty (extractAllHeadings Nothing cleanedLines)
+
+        headings :: [(Int, Text, Text)]
+        headings = filter (\ (lvl, _, _) -> lvl <= clampedMax) allHeadings
     in  if null headings
-            then Left "見出し (#〜###) が見つからないため目次を生成できません。"
+            then Left "見出しが見つからないため目次を生成できません。"
             else
                 let tocLines :: [Text]
                     tocLines =
@@ -207,30 +259,56 @@ insertOrUpdateToc body =
                 | otherwise ->
                     line : stripExistingToc Nothing rest
 
-    extractHeadings :: Maybe FenceState -> [Text] -> [(Int, Text)]
-    extractHeadings _      []            = []
-    extractHeadings mFence (line : rest) = case mFence of
+    extractAllHeadings :: Maybe FenceState -> [Text] -> [(Int, Text)]
+    extractAllHeadings _      []            = []
+    extractAllHeadings mFence (line : rest) = case mFence of
         Just fence ->
             let nextFence :: Maybe FenceState
                 nextFence = if isClosingFence fence line then Nothing else Just fence
-            in  extractHeadings nextFence rest
+            in  extractAllHeadings nextFence rest
         Nothing -> case parseOpeningFence line of
-            Just fence -> extractHeadings (Just fence) rest
+            Just fence -> extractAllHeadings (Just fence) rest
             Nothing ->
-                let (hashes, afterHashes) = Txt.span (== '#') line
+                let trimmedLeft :: Text
+                    trimmedLeft = stripUpTo3Spaces line
+                    (hashes, afterHashes) = Txt.span (== '#') trimmedLeft
                     level :: Int
                     level = Txt.length hashes
                     title :: Text
-                    title = Txt.strip afterHashes
-                in  if level >= 1 && level <= 3 && hasLeadingHorizontalSpace afterHashes && not (Txt.null title)
-                        then (level, title) : extractHeadings Nothing rest
-                        else extractHeadings Nothing rest
+                    title = stripClosingHashes (Txt.strip afterHashes)
+                in  if level >= 1 && level <= 6 && hasLeadingHorizontalSpace afterHashes && not (Txt.null title)
+                        then (level, title) : extractAllHeadings Nothing rest
+                        else extractAllHeadings Nothing rest
 
-    formatTocEntry :: (Int, Text) -> Text
-    formatTocEntry (level, title) =
+    stripUpTo3Spaces :: Text -> Text
+    stripUpTo3Spaces s =
+        let (sp, rest) = Txt.span (== ' ') s
+        in  if Txt.length sp <= 3 then rest else s
+
+    stripClosingHashes :: Text -> Text
+    stripClosingHashes txt =
+        let withoutTrailing :: Text
+            withoutTrailing = Txt.dropWhileEnd (== '#') txt
+        in  if Txt.null withoutTrailing
+                then ""
+                else if Txt.length withoutTrailing < Txt.length txt
+                    && maybe False (isHorizontalSpace . snd) (Txt.unsnoc withoutTrailing)
+                    then Txt.stripEnd withoutTrailing
+                    else txt
+
+    assignAllSlugs :: Set Text -> [(Int, Text)] -> [(Int, Text, Text)]
+    assignAllSlugs _    []                  = []
+    assignAllSlugs used ((lvl, ttl) : rest) =
+        let plainTitle :: Text
+            plainTitle = stripInlineMarkdownForSlug ttl
+            (uniqueSlug, nextUsed) = assignUniqueSlug used plainTitle
+        in  (lvl, plainTitle, uniqueSlug) : assignAllSlugs nextUsed rest
+
+    formatTocEntry :: (Int, Text, Text) -> Text
+    formatTocEntry (level, title, slug) =
         let indent :: Text
             indent = Txt.replicate ((level - 1) * 2) " "
-        in  indent <> "- " <> title
+        in  indent <> "- [" <> title <> "](#" <> slug <> ")"
 
 -- | CommonMark 準拠のフェンス開始判定 (先頭空白 0〜3 個、長さ 3 以上、バックティックフェンスの info に @`@ を含まない)。
 parseOpeningFence :: Text -> Maybe FenceState

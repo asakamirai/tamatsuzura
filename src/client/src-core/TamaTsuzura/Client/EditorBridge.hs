@@ -41,33 +41,41 @@ import           GHC.Wasm.Prim               (JSVal)
 import           Miso.DSL                    (asyncCallback1, fromJSVal, toJSVal)
 #endif
 
--- | CodeMirror 6 エディタの文書統計およびカーソル位置。
+-- | CodeMirror 6 エディタの文書統計およびカーソル位置・選択範囲。
 data EditorStats = EditorStats
-    { lineCount  :: !Int
+    { lineCount      :: !Int
       -- ^ 総行数 (1 以上)
-    , charCount  :: !Int
+    , charCount      :: !Int
       -- ^ 総文字数 (0 以上)
-    , cursorLine :: !Int
+    , cursorLine     :: !Int
       -- ^ 現在のカーソル行 (1 始まり)
-    , cursorCol  :: !Int
+    , cursorCol      :: !Int
       -- ^ 現在のカーソル列 (1 始まり)
+    , selectionStart :: !Int
+      -- ^ 現在の選択開始オフセット (0 始まり)
+    , selectionEnd   :: !Int
+      -- ^ 現在の選択終了オフセット (0 始まり)
     } deriving (Eq, Show)
 
 instance FromJSON EditorStats where
     parseJSON = Aeson.withObject "EditorStats" $ \ obj ->
         EditorStats
-            <$> obj Aeson..: "lineCount"
-            <*> obj Aeson..: "charCount"
-            <*> obj Aeson..: "cursorLine"
-            <*> obj Aeson..: "cursorCol"
+            <$> obj Aeson..:  "lineCount"
+            <*> obj Aeson..:  "charCount"
+            <*> obj Aeson..:  "cursorLine"
+            <*> obj Aeson..:  "cursorCol"
+            <*> obj Aeson..:? "selectionStart" Aeson..!= 0
+            <*> obj Aeson..:? "selectionEnd"   Aeson..!= 0
 
 -- | 空文書時の初期エディタ統計。
 emptyEditorStats :: EditorStats
 emptyEditorStats = EditorStats
-    { lineCount  = 1
-    , charCount  = 0
-    , cursorLine = 1
-    , cursorCol  = 1
+    { lineCount      = 1
+    , charCount      = 0
+    , cursorLine     = 1
+    , cursorCol      = 1
+    , selectionStart = 0
+    , selectionEnd   = 0
     }
 
 -- | 生テキストから行数・文字数を純粋に算出する (エディタ未マウント時の初期表示・テスト用)。
@@ -80,10 +88,12 @@ computeTextStats body =
         linesCnt :: Int
         linesCnt = 1 + Txt.count "\n" normalized
     in  EditorStats
-            { lineCount  = linesCnt
-            , charCount  = Txt.length normalized
-            , cursorLine = 1
-            , cursorCol  = 1
+            { lineCount      = linesCnt
+            , charCount      = Txt.length normalized
+            , cursorLine     = 1
+            , cursorCol      = 1
+            , selectionStart = 0
+            , selectionEnd   = 0
             }
 
 -- | CodeMirror 6 へ文書状態を一括同期するためのペイロード。
@@ -102,6 +112,8 @@ data EditorSyncPayload = EditorSyncPayload
       -- ^ 本文が空のときに表示するプレースホルダー文言
     , resetHistory :: !Bool
       -- ^ 同一文書であっても EditorState ごと再構築して Undo/Redo 履歴を破棄するか
+    , selection    :: !(Maybe (Int, Int))
+      -- ^ 同期後に適用する任意の選択範囲 @(anchor, head)@ ('Nothing' の場合は元のカーソル位置を維持)
     } deriving (Eq, Show)
 
 -- | CodeMirror 6 検索・置換パネルへ渡す検索条件。
@@ -164,6 +176,8 @@ data EditorCommand
       -- ^ エディタへ入力フォーカスを移す
     | CmdFocusSearchInput
       -- ^ 検索パネルの検索語入力欄へフォーカスを移し選択状態にする
+    | CmdFocusCommandPaletteInput
+      -- ^ コマンドパレットの検索入力欄へフォーカスを移す
     | CmdInsertMarkdownSnippet !Text !Text !Bool
       -- ^ Markdown 入力補助スニペットを挿入する (前置テキスト, 後置テキスト, 行頭前置モードか)
     | CmdIndentMore
@@ -182,6 +196,7 @@ instance ToJSON EditorCommand where
         , "readOnly"     Aeson..= payload.readOnly
         , "placeholder"  Aeson..= payload.placeholder
         , "resetHistory" Aeson..= payload.resetHistory
+        , "selection"    Aeson..= payload.selection
         ]
     toJSON (CmdRenameDocumentId oldId newId) = Aeson.object
         [ "type"     Aeson..= ("renameDocumentId" :: Text)
@@ -225,6 +240,9 @@ instance ToJSON EditorCommand where
         ]
     toJSON CmdFocusSearchInput = Aeson.object
         [ "type" Aeson..= ("focusSearchInput" :: Text)
+        ]
+    toJSON CmdFocusCommandPaletteInput = Aeson.object
+        [ "type" Aeson..= ("focusCommandPaletteInput" :: Text)
         ]
     toJSON (CmdInsertMarkdownSnippet prefix suffix isLinePrefix) = Aeson.object
         [ "type"         Aeson..= ("insertMarkdownSnippet" :: Text)
@@ -270,6 +288,8 @@ data EditorEvent
       -- ^ 検索一致件数や正規表現エラー状態が更新された
     | EvtHistoryState !Bool !Bool
       -- ^ Undo / Redo 可否が更新された (canUndo, canRedo)
+    | EvtOpenCommandPalette
+      -- ^ コマンドパレット起動ショートカット (@Ctrl+K@ / @Cmd+K@) が押された
     deriving (Eq, Show)
 
 instance FromJSON EditorEvent where
@@ -310,6 +330,8 @@ instance FromJSON EditorEvent where
                 EvtHistoryState
                     <$> obj Aeson..: "canUndo"
                     <*> obj Aeson..: "canRedo"
+            "openCommandPalette" ->
+                pure EvtOpenCommandPalette
             other ->
                 fail ("Unknown editor event type: " <> Txt.unpack other)
 

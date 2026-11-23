@@ -8,8 +8,10 @@ module TamaTsuzura.Extensions.TrimTrailingSpaces
     ( trimTrailingSpacesExtension
     , trimTrailingSpaces
     , normalizeBlankLines
+    , normalizeBlankLinesWithMax
     ) where
 
+import qualified Data.Map.Strict                 as Map
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           TamaTsuzura.Common.Document     (DocumentBody(..))
@@ -23,10 +25,12 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionId(..)
     , ExtensionMetadata(..)
     , ExtensionName(..)
+    , ExtensionParamOption(..)
+    , ExtensionParamSpec(..)
     , ExtensionResult(..)
     , defaultExtensionVersion
     )
-import           TamaTsuzura.Extensions.Internal (mapLinesPreservingEnd)
+import           TamaTsuzura.Extensions.Internal (mapLinesPreservingEnd, transformSelectedRange)
 
 -- | 各行の末尾空白除去および連続空行整理を提供する同梱拡張。
 trimTrailingSpacesExtension :: Extension
@@ -43,27 +47,43 @@ trimTrailingSpacesExtension = Extension
         [ ExtensionCommand
             { commandId    = CommandId "trim"
             , label        = CommandName "行末空白の除去"
-            , description  = "各行の末尾にある半角スペースとタブを除去します。"
+            , description  = "各行の末尾にある半角スペースとタブを除去します（選択範囲がある場合は選択範囲のみ）。"
             , markdownOnly = False
+            , paramSpecs   = []
             , runCommand   = \ ctx ->
-                let next :: DocumentBody
-                    next = trimTrailingSpaces ctx.body
+                let (next, nextSel) = transformSelectedRange ctx.selection trimTrailingSpaces ctx.body
                 in  Right ExtensionResult
-                        { nextBody = next
-                        , summary  = Just "行末の不要な空白を除去しました。"
+                        { nextBody      = next
+                        , summary       = Just "行末の不要な空白を除去しました。"
+                        , nextSelection = nextSel
                         }
             }
         , ExtensionCommand
             { commandId    = CommandId "normalize-blank-lines"
             , label        = CommandName "連続空行の整理"
-            , description  = "2 行以上連続する空行を 1 行へ圧縮し、末尾の余分な空行を整理します。"
+            , description  = "連続する空行を指定行数以下に圧縮し、末尾の余分な空行を整理します。"
             , markdownOnly = False
+            , paramSpecs   =
+                [ ExtensionParamSpec
+                    { paramKey     = "max_blank_lines"
+                    , label        = "許容する連続空行数"
+                    , defaultValue = "1"
+                    , options      =
+                        [ ExtensionParamOption "1" "1 行まで"
+                        , ExtensionParamOption "2" "2 行まで"
+                        ]
+                    }
+                ]
             , runCommand   = \ ctx ->
-                let next :: DocumentBody
-                    next = normalizeBlankLines ctx.body
+                let maxBlanks :: Int
+                    maxBlanks = case Map.lookup "max_blank_lines" ctx.params of
+                        Just "2" -> 2
+                        _        -> 1
+                    (next, nextSel) = transformSelectedRange ctx.selection (normalizeBlankLinesWithMax maxBlanks) ctx.body
                 in  Right ExtensionResult
-                        { nextBody = next
-                        , summary  = Just "連続する空行を整理しました。"
+                        { nextBody      = next
+                        , summary       = Just "連続する空行を整理しました。"
+                        , nextSelection = nextSel
                         }
             }
         ]
@@ -82,22 +102,28 @@ trimTrailingSpaces = mapLinesPreservingEnd (map trimLine)
     isHorizontalSpace ch = ch == ' ' || ch == '\t'
 
 -- | 2 行以上連続する空行を最大 1 行へ圧縮し、末尾の連続空行を取り除く純粋関数 (CRLF は LF へ正規化する)。
--- 空文書は空のまま保持し、非空文書では元の末尾改行の有無を尊重する。
 normalizeBlankLines :: DocumentBody -> DocumentBody
-normalizeBlankLines = mapLinesPreservingEnd (dropTrailingBlanks . collapseBlanks False)
+normalizeBlankLines = normalizeBlankLinesWithMax 1
+
+-- | 連続する空行を指定行数以下に圧縮し、末尾の連続空行を取り除く純粋関数。
+normalizeBlankLinesWithMax :: Int -> DocumentBody -> DocumentBody
+normalizeBlankLinesWithMax maxBlanks = mapLinesPreservingEnd (dropTrailingBlanks . collapseBlanks 0)
   where
+    limit :: Int
+    limit = max 1 maxBlanks
+
     isBlankLine :: Text -> Bool
     isBlankLine = Txt.null . Txt.strip
 
-    collapseBlanks :: Bool -> [Text] -> [Text]
-    collapseBlanks _         []            = []
-    collapseBlanks prevBlank (line : rest)
+    collapseBlanks :: Int -> [Text] -> [Text]
+    collapseBlanks _          []            = []
+    collapseBlanks blankCount (line : rest)
         | isBlankLine line =
-            if prevBlank
-                then collapseBlanks True rest
-                else "" : collapseBlanks True rest
+            if blankCount >= limit
+                then collapseBlanks blankCount rest
+                else "" : collapseBlanks (blankCount + 1) rest
         | otherwise =
-            line : collapseBlanks False rest
+            line : collapseBlanks 0 rest
 
     dropTrailingBlanks :: [Text] -> [Text]
     dropTrailingBlanks = reverse . dropWhile isBlankLine . reverse
