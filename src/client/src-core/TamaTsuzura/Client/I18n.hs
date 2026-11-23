@@ -689,6 +689,8 @@ data UiMessages = UiMessages
       -- ^ 全端末セッション失効完了通知
     , errCurrentPasswordIncorrect    :: !Text
       -- ^ 現在のパスワード不一致エラー
+    , errRateLimitedMessage          :: !Text
+      -- ^ 429 Too Many Requests レート制限エラー
     } deriving (Eq, Show)
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -1024,6 +1026,7 @@ jaMessages = UiMessages
     , noticePasswordChanged          = "パスワードを変更し、他端末のセッションを失効させました。"
     , noticeAllSessionsRevoked       = "すべての端末からログアウトしました。"
     , errCurrentPasswordIncorrect    = "現在のパスワードが正しくありません。"
+    , errRateLimitedMessage          = "ログイン試行回数が上限に達しました。しばらく待ってから再試行してください。"
     }
 
 -- | 文書フォーマットをユーザー向け表示文字列へ変換する。
@@ -1120,6 +1123,7 @@ formatApiClientError msgs (ClientApiError _status apiErr) = case apiErr.code of
     ErrNotFound         -> msgs.errNotFoundMessage
     ErrConflict         -> msgs.errConflictMessage
     ErrPayloadTooLarge  -> msgs.errPayloadTooLarge
+    ErrRateLimited      -> msgs.errRateLimitedMessage
     ErrValidation       -> msgs.errValidationPrefix <> " (" <> apiErr.message <> ")"
     ErrMethodNotAllowed -> msgs.errServerPrefix <> " (" <> apiErr.message <> ")"
     ErrInternalServer   -> msgs.errServerPrefix <> " (" <> apiErr.message <> ")"
@@ -1134,8 +1138,11 @@ formatApiClientError msgs ClientDecodeError{} =
 formatLoginApiError :: UiMessages -> ApiClientError -> Text
 formatLoginApiError msgs (ClientApiError status apiErr)
     | status == 401 || apiErr.code == ErrUnauthorized = msgs.errInvalidCredentials
+    | status == 429 || apiErr.code == ErrRateLimited  = msgs.errRateLimitedMessage
 formatLoginApiError msgs (ClientHttpError 401 _) =
     msgs.errInvalidCredentials
+formatLoginApiError msgs (ClientHttpError 429 _) =
+    msgs.errRateLimitedMessage
 formatLoginApiError msgs err =
     formatApiClientError msgs err
 

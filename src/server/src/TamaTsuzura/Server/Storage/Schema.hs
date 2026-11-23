@@ -11,6 +11,7 @@ module TamaTsuzura.Server.Storage.Schema
     , configureConnection
     , initializeSchema
     , inspectPragmas
+    , backupDatabase
       -- * トランザクション・例外境界
     , withImmediateTransaction
     , withReadTransaction
@@ -38,14 +39,19 @@ import           Data.Time.Clock
 import           Data.Time.Format                 (defaultTimeLocale, formatTime, parseTimeM)
 import           Database.SQLite.Simple           (Only(..))
 import qualified Database.SQLite.Simple           as SQLite
+import qualified System.Directory.OsPath          as DirOS
+import           System.OsPath                    (OsPath)
+import qualified System.OsPath                    as OS
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Common.Validation    (ValidationError)
 import           TamaTsuzura.Server.Storage.Types
-    ( SqlitePragmas(..)
+    ( JournalMode(..)
+    , SqlitePragmas(..)
     , StorageConfig(..)
     , StorageError(..)
     , StorageTarget(..)
     , busyTimeoutMsValue
+    , journalModeToSql
     )
 
 -- | 初期化済み SQLite 接続を内包するストレージハンドル。
@@ -62,14 +68,15 @@ newtype StorageHandle = StorageHandle
 
 -- | 本バイナリが期待・サポートする SQLite スキーマバージョン (@PRAGMA user_version@)。
 -- v4 で @documents.revision@ 列および追記型差分履歴テーブル @document_revisions@ を追加し、
--- v5 でリビジョンチェックポイント用の @document_revisions.snapshot_body@ 列および部分インデックスを追加した。
+-- v5 でリビジョンチェックポイント用の @document_revisions.snapshot_body@ 列および部分インデックスを追加し、
+-- v6 で CGI 互換ブルートフォース防御テーブル @auth_rate_limits@ を追加した。
 currentSchemaVersion :: Int
-currentSchemaVersion = 5
+currentSchemaVersion = 6
 
 -- | 新規に開いた SQLite 接続へ CGI / Warp 運用で必須の PRAGMA 設定を適用する。
 -- ロック競合時に後続 PRAGMA 自体が即座に @SQLITE_BUSY@ とならないよう、
 -- 必ず @busy_timeout@ を最初に設定する。
--- また WAL モードが既に有効なファイル DB に対して毎回 @PRAGMA journal_mode = WAL@ を
+-- また期待ジャーナルモードが既に有効なファイル DB に対して毎回 @PRAGMA journal_mode = ...@ を
 -- 再発行して不要な書き込みロック競合を起こさないよう、現在値を確認してから切替える。
 configureConnection :: StorageConfig -> SQLite.Connection -> IO (Either StorageError ())
 configureConnection cfg conn = catchSqliteErrors $ do
@@ -85,10 +92,22 @@ configureConnection cfg conn = catchSqliteErrors $ do
             case eCurrentMode of
                 Left err -> pure (Left err)
                 Right currentMode -> do
-                    when (Txt.toLower currentMode /= "wal") $ do
-                        _ <- SQLite.query_ conn "PRAGMA journal_mode = WAL" :: IO [Only Text]
+                    let desiredMode :: Text
+                        desiredMode = journalModeToSql cfg.journalMode
+
+                        modePragma :: SQLite.Query
+                        modePragma = case cfg.journalMode of
+                            JournalWal    -> "PRAGMA journal_mode = WAL"
+                            JournalDelete -> "PRAGMA journal_mode = DELETE"
+
+                        syncPragma :: SQLite.Query
+                        syncPragma = case cfg.journalMode of
+                            JournalWal    -> "PRAGMA synchronous = NORMAL"
+                            JournalDelete -> "PRAGMA synchronous = FULL"
+                    when (Txt.toLower currentMode /= desiredMode) $ do
+                        _ <- SQLite.query_ conn modePragma :: IO [Only Text]
                         pure ()
-                    SQLite.execute_ conn "PRAGMA synchronous = NORMAL"
+                    SQLite.execute_ conn syncPragma
                     pure (Right ())
         StorageMemory ->
             pure (Right ())
@@ -96,8 +115,8 @@ configureConnection cfg conn = catchSqliteErrors $ do
 -- | データベーススキーマを冪等に初期化および段階マイグレーションする。
 -- 読み取り専用リクエストが不要な書き込みロックを取らないよう、まずトランザクション外で
 -- @PRAGMA user_version@ を確認する (ダブルチェックロッキング)。
--- 未初期化 (@0@) または移行対象バージョン (@4@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
--- 再確認した上で初期スキーマ作成または v4 → v5 マイグレーションを原子的に適用する。
+-- 未初期化 (@0@) または移行対象バージョン (@4@ / @5@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
+-- 再確認した上で初期スキーマ作成または段階マイグレーションを原子的に適用する。
 initializeSchema :: SQLite.Connection -> IO (Either StorageError ())
 initializeSchema conn = catchSqliteErrors $ do
     eVersion <- readSingleIntPragma conn "PRAGMA user_version"
@@ -106,7 +125,7 @@ initializeSchema conn = catchSqliteErrors $ do
         Right version
             | version == currentSchemaVersion ->
                 pure (Right ())
-            | version == 0 || version == 4 ->
+            | version == 0 || version == 4 || version == 5 ->
                 withImmediateTransaction conn $ do
                     eRechecked <- readSingleIntPragma conn "PRAGMA user_version"
                     case eRechecked of
@@ -117,6 +136,10 @@ initializeSchema conn = catchSqliteErrors $ do
                                 pure (Right ())
                             | rechecked == 4 -> do
                                 migrateV4ToV5 conn
+                                migrateV5ToV6 conn
+                                pure (Right ())
+                            | rechecked == 5 -> do
+                                migrateV5ToV6 conn
                                 pure (Right ())
                             | rechecked == currentSchemaVersion ->
                                 pure (Right ())
@@ -124,6 +147,22 @@ initializeSchema conn = catchSqliteErrors $ do
                                 pure (Left (UnsupportedSchemaVersion rechecked currentSchemaVersion))
             | otherwise ->
                 pure (Left (UnsupportedSchemaVersion version currentSchemaVersion))
+
+-- | SQLite の @VACUUM INTO ?@ を用いて、稼働中の WAL DB から一貫したスナップショットを
+-- 指定先のファイルへ安全にオンラインバックアップする。既存ファイルの上書きは行わない。
+backupDatabase :: StorageHandle -> OsPath -> IO (Either StorageError ())
+backupDatabase handle destPath = do
+    exists <- DirOS.doesFileExist destPath
+    if exists
+        then pure (Left (SqliteOperationError "Backup destination file already exists"))
+        else do
+            -- SQLite の VACUUM INTO バインドパラメータは Text 文字列として渡す必要があるため境界でデコードする
+            eDestStr <- try (OS.decodeFS destPath) :: IO (Either IOException FilePath)
+            case eDestStr of
+                Left ioErr -> pure (Left (SqliteOperationError ("Invalid backup path: " <> Txt.pack (show ioErr))))
+                Right destStr -> catchSqliteErrors $ do
+                    SQLite.execute handle.connection "VACUUM INTO ?" (Only (Txt.pack destStr))
+                    pure (Right ())
 
 -- | 接続中の SQLite における主要 PRAGMA 設定値を読み取る。
 inspectPragmas :: SQLite.Connection -> IO (Either StorageError SqlitePragmas)
@@ -278,6 +317,8 @@ applyInitialSchema conn = do
     SQLite.execute_ conn createRevisionsCheckpointIndexSql
     SQLite.execute_ conn createSessionsUserIndexSql
     SQLite.execute_ conn createSessionsExpiresIndexSql
+    SQLite.execute_ conn createAuthRateLimitsTableSql
+    SQLite.execute_ conn createAuthRateLimitsLockedIndexSql
     SQLite.execute_ conn (SQLite.Query ("PRAGMA user_version = " <> Txt.pack (show currentSchemaVersion)))
 
 -- | v4 スキーマから v5 スキーマへ既存データを無損失で段階マイグレーションする。
@@ -287,7 +328,28 @@ migrateV4ToV5 conn = do
     unless hasSnapshotCol $
         SQLite.execute_ conn "ALTER TABLE document_revisions ADD COLUMN snapshot_body TEXT"
     SQLite.execute_ conn createRevisionsCheckpointIndexSql
+    SQLite.execute_ conn "PRAGMA user_version = 5"
+
+-- | v5 スキーマから v6 スキーマへブルートフォース防御テーブルを追加する。
+migrateV5ToV6 :: SQLite.Connection -> IO ()
+migrateV5ToV6 conn = do
+    SQLite.execute_ conn createAuthRateLimitsTableSql
+    SQLite.execute_ conn createAuthRateLimitsLockedIndexSql
     SQLite.execute_ conn (SQLite.Query ("PRAGMA user_version = " <> Txt.pack (show currentSchemaVersion)))
+
+createAuthRateLimitsTableSql :: SQLite.Query
+createAuthRateLimitsTableSql =
+    "CREATE TABLE IF NOT EXISTS auth_rate_limits (\
+    \ rate_key TEXT PRIMARY KEY NOT NULL,\
+    \ failure_count INTEGER NOT NULL CHECK (failure_count >= 0),\
+    \ locked_until TEXT NOT NULL,\
+    \ updated_at TEXT NOT NULL\
+    \)"
+
+createAuthRateLimitsLockedIndexSql :: SQLite.Query
+createAuthRateLimitsLockedIndexSql =
+    "CREATE INDEX IF NOT EXISTS idx_auth_rate_limits_updated_at\
+    \ ON auth_rate_limits (updated_at)"
 
 hasSnapshotBodyColumn :: SQLite.Connection -> IO Bool
 hasSnapshotBodyColumn conn = do

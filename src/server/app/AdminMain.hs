@@ -18,7 +18,8 @@ import           TamaTsuzura.Server.Auth.Crypto (defaultPasswordHashParams)
 import           TamaTsuzura.Server.Config
     ( envDbBusyTimeoutMs
     , envDbPath
-    , resolveStorageConfig
+    , envSqliteJournalMode
+    , resolveStorageConfigWithJournal
     )
 
 main :: IO ()
@@ -33,7 +34,8 @@ main = do
             Right opts -> do
                 mEnvDb <- lookupEnv envDbPath
                 mEnvTimeout <- lookupEnv envDbBusyTimeoutMs
-                eStorageCfg <- resolveStorageConfig (opts.dbPathOverride <|> mEnvDb) mEnvTimeout
+                mEnvJournal <- lookupEnv envSqliteJournalMode
+                eStorageCfg <- resolveStorageConfigWithJournal (opts.dbPathOverride <|> mEnvDb) mEnvTimeout mEnvJournal
                 case eStorageCfg of
                     Left cfgErr -> do
                         TxtIO.hPutStrLn stderr ("Error: " <> cfgErr)

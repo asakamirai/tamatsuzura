@@ -111,8 +111,8 @@ import           TamaTsuzura.Server.Auth.Cookie
     ( AuthConfig(..)
     , CookieName
     , RegistrationPolicy(..)
-    , buildClearSessionCookieHeaderWith
-    , buildSessionCookieHeaderWith
+    , buildClearSessionCookieHeaderWithPath
+    , buildSessionCookieHeaderWithPath
     , defaultAuthConfig
     , extractSessionTokenFromCookieValueWith
     )
@@ -131,6 +131,7 @@ import           TamaTsuzura.Server.Auth.Middleware
     , normalizeCookieHeadersMiddleware
     , normalizeRequestSecurityMiddleware
     , originCheckMiddleware
+    , securityHeadersMiddleware
     , sessionAuthHandlerWith
     )
 import           TamaTsuzura.Server.Config
@@ -155,10 +156,13 @@ import           TamaTsuzura.Server.Storage.Auth
     , StoredSession(..)
     , StoredUser(..)
     , changeUserPasswordAndRotateSession
+    , checkLoginRateLimit
+    , clearLoginRateLimit
     , deleteUserSessions
     , getUserById
     , getUserByUsername
     , logoutSession
+    , recordLoginFailure
     , registerUserWithSession
     , rotateLoginSession
     , updateUserDisplayName
@@ -169,6 +173,11 @@ import           TamaTsuzura.Server.Storage.Auth
 -- 過大なリクエストによるメモリ枯渇 (OOM) を JSON パース前に遮断する。
 maxRawRequestBodyBytes :: Int
 maxRawRequestBodyBytes = 16 * 1024 * 1024
+
+-- | 認証系エンドポイント (@/api/auth/*@) に対するリクエストボディ上限 (16 KiB)。
+-- 認証ペイロードに不要な巨大ボディを早期遮断し DoS 攻撃面を縮小する。
+maxAuthRequestBodyBytes :: Int
+maxAuthRequestBodyBytes = 16 * 1024
 
 data RequestBodyTooLarge = RequestBodyTooLarge
     deriving (Show)
@@ -184,11 +193,12 @@ mkApplication = mkApplicationWithAuth defaultAuthConfig
 -- CGI と Warp の双方で共有される完全ステートレスな WAI / Servant アプリケーションを構築する。
 mkApplicationWithAuth :: AuthConfig -> StorageConfig -> Wai.Application
 mkApplicationWithAuth authCfg storageCfg =
-    noStoreCacheMiddleware
-        . limitRequestBodyMiddleware maxRawRequestBodyBytes
+    normalizeRequestSecurityMiddleware authCfg.trustProxyHeaders
+        . securityHeadersMiddleware
+        . noStoreCacheMiddleware
+        . limitRequestBodyMiddleware maxRawRequestBodyBytes maxAuthRequestBodyBytes
         . normalizeErrorResponseMiddleware
         . normalizeCookieHeadersMiddleware
-        . normalizeRequestSecurityMiddleware authCfg.trustProxyHeaders
         . originCheckMiddleware authCfg.trustProxyHeaders
         $ Servant.serveWithContext
             tamaTsuzuraApiProxy
@@ -209,7 +219,9 @@ mkWarpApplicationWithAuth :: Maybe OsPath -> AuthConfig -> StorageConfig -> Wai.
 mkWarpApplicationWithAuth Nothing authCfg storageCfg =
     mkApplicationWithAuth authCfg storageCfg
 mkWarpApplicationWithAuth (Just dir) authCfg storageCfg =
-    staticFilesMiddleware dir (mkApplicationWithAuth authCfg storageCfg)
+    normalizeRequestSecurityMiddleware authCfg.trustProxyHeaders
+        . securityHeadersMiddleware
+        $ staticFilesMiddleware dir (mkApplicationWithAuth authCfg storageCfg)
 
 -- | CGI 環境 (@SCRIPT_NAME@ による @/api@ マウント差分および @HTTPS@ 環境変数の吸収を含む) 向けの
 -- WAI アプリケーションを構築する。
@@ -220,12 +232,13 @@ mkCgiApplication cgiCfg =
 -- | CGI 起動時の設定エラー発生時に、クライアントへ内部詳細を漏らさず
 -- 構造化 JSON の HTTP 500 レスポンスを返すフォールバックアプリケーション。
 configErrorApplication :: Wai.Application
-configErrorApplication _ respond =
-    respond $ jsonErrorResponse Http.status500 ApiError
-        { code    = ErrInternalServer
-        , message = "Internal server error"
-        , field   = Nothing
-        }
+configErrorApplication =
+    noStoreCacheMiddleware . securityHeadersMiddleware $ \ _ respond ->
+        respond $ jsonErrorResponse Http.status500 ApiError
+            { code    = ErrInternalServer
+            , message = "Internal server error"
+            , field   = Nothing
+            }
 
 -- | Apache の @ScriptAlias /api /path/to/tamatsuzura-cgi@ 等のように
 -- @SCRIPT_NAME@ 側が @/api@ を消費し @PATH_INFO@ が @/documents@ となる配置でも
@@ -270,20 +283,24 @@ cgiRequestMiddleware mScriptName cgiHttps app req =
             }
     in  app normalizedReq
 
-limitRequestBodyMiddleware :: Int -> Wai.Middleware
-limitRequestBodyMiddleware maxBytes app req respond =
-    case Wai.requestBodyLength req of
-        Wai.KnownLength len
-            | len > fromIntegral maxBytes ->
-                respond payloadTooLargeResponse
-        _ -> do
-            bytesReadRef <- newIORef (0 :: Int)
-            let guardedReq :: Wai.Request
-                guardedReq = Wai.setRequestBodyChunks (readLimitedChunk bytesReadRef) req
-            app guardedReq respond `catch` handleTooLarge
+limitRequestBodyMiddleware :: Int -> Int -> Wai.Middleware
+limitRequestBodyMiddleware defaultMaxBytes authMaxBytes app req respond =
+    let maxBytes :: Int
+        maxBytes = case Wai.pathInfo req of
+            ("api" : "auth" : _) -> authMaxBytes
+            _                    -> defaultMaxBytes
+    in  case Wai.requestBodyLength req of
+            Wai.KnownLength len
+                | len > fromIntegral maxBytes ->
+                    respond (payloadTooLargeResponse maxBytes)
+            _ -> do
+                bytesReadRef <- newIORef (0 :: Int)
+                let guardedReq :: Wai.Request
+                    guardedReq = Wai.setRequestBodyChunks (readLimitedChunk maxBytes bytesReadRef) req
+                app guardedReq respond `catch` handleTooLarge maxBytes
   where
-    readLimitedChunk :: IORef Int -> IO ByteString
-    readLimitedChunk bytesReadRef = do
+    readLimitedChunk :: Int -> IORef Int -> IO ByteString
+    readLimitedChunk maxBytes bytesReadRef = do
         chunk <- Wai.getRequestBodyChunk req
         if BS.null chunk
             then pure chunk
@@ -296,11 +313,11 @@ limitRequestBodyMiddleware maxBytes app req respond =
                     then throwIO RequestBodyTooLarge
                     else pure chunk
 
-    handleTooLarge :: RequestBodyTooLarge -> IO Wai.ResponseReceived
-    handleTooLarge RequestBodyTooLarge = respond payloadTooLargeResponse
+    handleTooLarge :: Int -> RequestBodyTooLarge -> IO Wai.ResponseReceived
+    handleTooLarge maxBytes RequestBodyTooLarge = respond (payloadTooLargeResponse maxBytes)
 
-    payloadTooLargeResponse :: Wai.Response
-    payloadTooLargeResponse = jsonErrorResponse Http.status413 ApiError
+    payloadTooLargeResponse :: Int -> Wai.Response
+    payloadTooLargeResponse maxBytes = jsonErrorResponse Http.status413 ApiError
         { code    = ErrPayloadTooLarge
         , message = "Request body exceeds maximum allowed size (" <> Txt.pack (show maxBytes) <> " bytes)"
         , field   = Nothing
@@ -464,7 +481,7 @@ handleRegister authCfg storageCfg isSec mCookieHdr req = do
             mOldSessionHash
 
     let cookieHeader :: Text
-        cookieHeader = buildSessionCookieHeaderWith authCfg.cookieName authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken
+        cookieHeader = buildSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken
     pure $ Servant.addHeader cookieHeader AuthSessionResponse
         { user      = storedUser.profile
         , csrfToken = storedSession.csrfToken
@@ -478,16 +495,38 @@ handleLogin ::
     -> LoginRequest
     -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
 handleLogin authCfg storageCfg isSec mCookieHdr req = do
+    let rateKey :: Text
+        rateKey = "login:" <> toText req.username
+    mRetryAfter <- runStorage storageCfg (`checkLoginRateLimit` rateKey)
+    case mRetryAfter of
+        Just retrySec ->
+            let baseErr :: Servant.ServerError
+                baseErr = apiErrorToServerError ApiError
+                    { code    = ErrRateLimited
+                    , message = "Too many failed login attempts. Please retry later."
+                    , field   = Nothing
+                    }
+            in  Servant.throwError baseErr
+                    { Servant.errHeaders =
+                        ("Retry-After", BS8.pack (show retrySec)) : Servant.errHeaders baseErr
+                    }
+        Nothing -> pure ()
+
     mStoredUser <- runStorage storageCfg (`getUserByUsername` req.username)
     storedUser <- case mStoredUser of
         Nothing -> do
             -- 未登録ユーザーでも同一パラメータの Argon2id 計算を実行して応答時間の差によるユーザー列挙を抑制する
             _ <- liftIO (evaluate (hashPasswordWithSalt authCfg.passwordHashParams dummyTimingSalt req.password))
+            _ <- runStorage storageCfg (`recordLoginFailure` rateKey)
             Servant.throwError (apiErrorToServerError invalidCredentialsError)
         Just userRec ->
             if verifyPassword req.password userRec.passwordHash
                 then pure userRec
-                else Servant.throwError (apiErrorToServerError invalidCredentialsError)
+                else do
+                    _ <- runStorage storageCfg (`recordLoginFailure` rateKey)
+                    Servant.throwError (apiErrorToServerError invalidCredentialsError)
+
+    () <- runStorage storageCfg (`clearLoginRateLimit` rateKey)
 
     let mOldSessionHash :: Maybe SessionTokenHash
         mOldSessionHash = extractPreviousSessionHash authCfg.cookieName mCookieHdr
@@ -496,7 +535,7 @@ handleLogin authCfg storageCfg isSec mCookieHdr req = do
         rotateLoginSession handle storedUser.profile.id authCfg.sessionTtl mOldSessionHash
 
     let cookieHeader :: Text
-        cookieHeader = buildSessionCookieHeaderWith authCfg.cookieName authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken
+        cookieHeader = buildSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken
     pure $ Servant.addHeader cookieHeader AuthSessionResponse
         { user      = storedUser.profile
         , csrfToken = storedSession.csrfToken
@@ -511,7 +550,7 @@ handleLogout ::
 handleLogout authCfg storageCfg csrfSession isSec = do
     () <- runStorage storageCfg (`logoutSession` csrfSession.authenticated.session.tokenHash)
     let clearHeader :: Text
-        clearHeader = buildClearSessionCookieHeaderWith authCfg.cookieName authCfg.cookieSecureMode (isSec == Secure)
+        clearHeader = buildClearSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure)
     pure (Servant.addHeader clearHeader NoContent)
 
 handleMe ::
@@ -537,7 +576,7 @@ handleMe authCfg storageCfg sessionCtx isSec mCookieHdr = do
                 cookieHdr <- mCookieHdr
                 rawText   <- extractSessionTokenFromCookieValueWith authCfg.cookieName cookieHdr.unWrap
                 rawToken  <- either (const Nothing) Just (mkSessionToken rawText)
-                Just (buildSessionCookieHeaderWith authCfg.cookieName authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken)
+                Just (buildSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken)
     pure $ case mRefreshedCookie of
         Just hdr -> Servant.addHeader hdr body
         Nothing  -> Servant.noHeader body
@@ -592,7 +631,7 @@ handleChangePassword authCfg storageCfg csrfSession isSec req = do
         changeUserPasswordAndRotateSession handle uid newHash authCfg.sessionTtl
 
     let cookieHeader :: Text
-        cookieHeader = buildSessionCookieHeaderWith authCfg.cookieName authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken
+        cookieHeader = buildSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken
     pure $ Servant.addHeader cookieHeader AuthSessionResponse
         { user      = freshProfile
         , csrfToken = newSession.csrfToken
@@ -607,7 +646,7 @@ handleRevokeAllSessions ::
 handleRevokeAllSessions authCfg storageCfg csrfSession isSec = do
     count <- runStorage storageCfg (`deleteUserSessions` csrfSession.authenticated.user.id)
     let clearHeader :: Text
-        clearHeader = buildClearSessionCookieHeaderWith authCfg.cookieName authCfg.cookieSecureMode (isSec == Secure)
+        clearHeader = buildClearSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure)
     pure $ Servant.addHeader clearHeader RevokeSessionsResponse
         { revokedCount = count
         }

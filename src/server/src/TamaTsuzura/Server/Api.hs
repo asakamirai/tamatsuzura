@@ -525,6 +525,7 @@ apiErrorHttpStatus ErrForbidden        = Http.status403
 apiErrorHttpStatus ErrNotFound         = Http.status404
 apiErrorHttpStatus ErrConflict         = Http.status409
 apiErrorHttpStatus ErrPayloadTooLarge  = Http.status413
+apiErrorHttpStatus ErrRateLimited      = Http.status429
 apiErrorHttpStatus ErrMethodNotAllowed = Http.status405
 apiErrorHttpStatus ErrInternalServer   = Http.status500
 

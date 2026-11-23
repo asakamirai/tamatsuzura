@@ -302,6 +302,8 @@ spec = do
             let revResp :: RevokeSessionsResponse
                 revResp = RevokeSessionsResponse { revokedCount = 3 }
             Aeson.decode (Aeson.encode revResp) `shouldBe` Just revResp
+            parseApiErrorCode (toText ErrRateLimited) `shouldBe` Right ErrRateLimited
+            (Aeson.decode "\"rate_limited\"" :: Maybe ApiErrorCode) `shouldBe` Just ErrRateLimited
 
     describe "DocumentId validation and JSON" $ do
         it "accepts UUIDs and URL-safe ASCII identifiers up to max length" $ do

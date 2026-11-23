@@ -33,13 +33,21 @@ ALLOW_REGISTRATION=true
 # Customize this when hosting multiple apps on the same origin.
 COOKIE_NAME="tamatsuzura_session"
 
+# Session cookie Path attribute (default: "/").
+# Must be "/" when COOKIE_NAME uses the __Host- prefix.
+COOKIE_PATH="/"
+
 # Session lifetime in seconds (60..31536000; default: 604800 = 7 days).
 SESSION_TTL_SECONDS=604800
 
 # SQLite busy_timeout in milliseconds (0..300000; default: 5000).
 DB_BUSY_TIMEOUT_MS=5000
 
-# Trust X-Forwarded-Proto / X-Forwarded-Host headers from a reverse proxy (true / false).
+# SQLite journal mode ("wal" or "delete"; default: "wal").
+# Use "delete" on NFS / shared filesystems that do not support WAL -shm files.
+SQLITE_JOURNAL_MODE="wal"
+
+# Trust X-Forwarded-Proto / X-Forwarded-Host / X-Forwarded-Port headers from a reverse proxy (true / false).
 TRUST_PROXY_HEADERS=false
 
 # Permission preset for the hosting environment:

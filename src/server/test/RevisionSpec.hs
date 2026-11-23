@@ -98,6 +98,7 @@ import           TamaTsuzura.Server.Storage
     , StorageTarget(..)
     , compareDocumentRevisions
     , createDocumentWith
+    , defaultJournalMode
     , defaultStorageConfig
     , getDocument
     , getDocumentRevision
@@ -619,6 +620,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 noWaitCfg = StorageConfig
                     { target        = StorageFile dbPath
                     , busyTimeoutMs = zeroTimeout
+                    , journalMode   = defaultJournalMode
                     }
             eListDuringLock <- withStorage noWaitCfg (\ h -> listDocumentRevisions h ownerId docId defaultListLimitValue defaultListOffsetValue)
             eDetailDuringLock <- withStorage noWaitCfg (\ h -> getDocumentRevision h ownerId docId initialRevisionNumber)

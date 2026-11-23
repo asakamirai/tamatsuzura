@@ -66,6 +66,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '409':
           $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
 
   /api/auth/login:
     post:
@@ -100,6 +102,10 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
 
   /api/auth/logout:
     post:
@@ -184,6 +190,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
 
   /api/auth/password:
     put:
@@ -221,6 +229,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
 
   /api/auth/sessions/revoke-all:
     post:
@@ -784,7 +794,19 @@ components:
           schema:
             $ref: '#/components/schemas/ApiError'
     PayloadTooLarge:
-      description: Document body exceeds the maximum allowed UTF-8 size (5 MiB)
+      description: Request payload exceeds the maximum allowed size (16 KiB for auth endpoints, 5 MiB body / 16 MiB raw for documents)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+
+    TooManyRequests:
+      description: Too many consecutive failed authentication attempts; retry after the indicated backoff window
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying
+          schema:
+            type: integer
       content:
         application/json:
           schema:
@@ -1357,6 +1379,7 @@ components:
         - not_found
         - conflict
         - payload_too_large
+        - rate_limited
         - method_not_allowed
         - internal_error
 

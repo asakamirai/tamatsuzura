@@ -4,6 +4,8 @@ module Main
     ( main
     ) where
 
+import           Data.String               (fromString)
+import qualified Data.Text                 as Txt
 import qualified Data.Text.IO              as TxtIO
 import qualified Network.Wai.Handler.Warp  as Warp
 import qualified System.Exit               as Exit
@@ -19,5 +21,10 @@ main = do
         Left errMsg -> do
             TxtIO.hPutStrLn Sys.stderr errMsg
             Exit.exitFailure
-        Right cfg   ->
-            Warp.run (serverPortValue cfg.port) (mkWarpApplicationWithAuth cfg.staticDir cfg.auth cfg.storage)
+        Right cfg ->
+            let settings :: Warp.Settings
+                settings =
+                    Warp.setHost (fromString (Txt.unpack cfg.bindHost))
+                        . Warp.setPort (serverPortValue cfg.port)
+                        $ Warp.defaultSettings
+            in  Warp.runSettings settings (mkWarpApplicationWithAuth cfg.staticDir cfg.auth cfg.storage)

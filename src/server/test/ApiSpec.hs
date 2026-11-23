@@ -139,13 +139,15 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
         parsePortArgs ["--foo"] `shouldBe` Left "Usage: tamatsuzura-server [--port PORT]"
 
     it "parses extended Warp CLI flags and rejects duplicates or malformed flags" $ do
-        parseWarpArgs ["--port", "9090", "--db-path", "tmp/app.sqlite3", "--busy-timeout-ms", "2500"]
+        parseWarpArgs ["--port", "9090", "--host", "127.0.0.1", "--db-path", "tmp/app.sqlite3", "--busy-timeout-ms", "2500"]
             `shouldBe` Right RawWarpOptions
                 { rawPort          = Just "9090"
+                , rawBindHost      = Just "127.0.0.1"
                 , rawDbPath        = Just "tmp/app.sqlite3"
                 , rawBusyTimeoutMs = Just "2500"
                 , rawStaticDir     = Nothing
                 }
+        parseWarpArgs ["--host", "127.0.0.1", "--host", "0.0.0.0"] `shouldSatisfy` isLeft
         parseWarpArgs ["--port", "8080", "--port", "9090"] `shouldSatisfy` isLeft
         parseWarpArgs ["--db-path"] `shouldSatisfy` isLeft
         parseWarpArgs ["--unknown", "1"] `shouldSatisfy` isLeft
@@ -153,6 +155,12 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
     it "resolves AuthConfig environment variables and rejects invalid values" $ do
         defaultResolved <- mustRight (resolveAuthConfig [])
         defaultResolved `shouldBe` defaultAuthConfig
+
+        resolveAuthConfig
+            [ ("TAMATSUZURA_COOKIE_NAME", "__Host-sess")
+            , ("TAMATSUZURA_COOKIE_PATH", "/editor")
+            , ("TAMATSUZURA_COOKIE_SECURE", "always")
+            ] `shouldSatisfy` isLeft
 
         customResolved <- mustRight $ resolveAuthConfig
             [ (envAllowRegistration, "false")

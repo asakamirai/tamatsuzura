@@ -80,6 +80,7 @@ import           TamaTsuzura.Server.Storage
     , createDocument
     , createDocumentWith
     , defaultBusyTimeoutMs
+    , defaultJournalMode
     , defaultStorageConfig
     , getDocument
     , inMemoryStorageConfig
@@ -204,6 +205,7 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
                 cfg = StorageConfig
                     { target        = StorageFile dbPath
                     , busyTimeoutMs = customTimeout
+                    , journalMode   = defaultJournalMode
                     }
             pragmas <- mustRight =<< withStorage cfg inspectStoragePragmas
             pragmas.journalMode `shouldBe` "wal"
@@ -371,6 +373,7 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
                 waitCfg = StorageConfig
                     { target        = StorageFile dbPath
                     , busyTimeoutMs = waitTimeout
+                    , journalMode   = defaultJournalMode
                     }
             waitedDoc <- mustRight =<< withStorage waitCfg (\ h -> createDocument h ownerId defaultCreateDocumentRequest)
             takeMVar lockReleased
@@ -401,6 +404,7 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
                 noWaitCfg = StorageConfig
                     { target        = StorageFile dbPath
                     , busyTimeoutMs = zeroTimeout
+                    , journalMode   = defaultJournalMode
                     }
             readDuringLock <- withStorage noWaitCfg (\ h -> getDocument h ownerId seeded.id)
             listDuringLock <- withStorage noWaitCfg (\ h -> listDocuments h ownerId defaultDocumentListQuery)

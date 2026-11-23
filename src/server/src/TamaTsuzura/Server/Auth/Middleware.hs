@@ -7,11 +7,13 @@
 module TamaTsuzura.Server.Auth.Middleware
     ( -- * 定数
       csrfHeaderName
-      -- * HTTPS・Cookie・キャッシュ・Origin 検証ミドルウェア
+      -- * HTTPS・Cookie・キャッシュ・Origin・セキュリティヘッダ検証ミドルウェア
     , isRequestHttps
     , normalizeCookieHeadersMiddleware
     , normalizeRequestSecurityMiddleware
     , noStoreCacheMiddleware
+    , securityHeadersMiddleware
+    , defaultContentSecurityPolicy
     , validateRequestOrigin
     , originCheckMiddleware
       -- * スライディングセッション延長判定
@@ -129,6 +131,37 @@ noStoreCacheMiddleware app req respond =
         in  case lookup Http.hCacheControl headers of
                 Just _  -> respond res
                 Nothing -> respond (Wai.mapResponseHeaders (("Cache-Control", "no-store") :) res)
+
+-- | 既定の Content-Security-Policy (GHC Wasm 実行に必要な @'wasm-unsafe-eval'@ を許可しつつ
+-- 外部スクリプト・フレーム埋め込み・プラグインを遮断する)。
+defaultContentSecurityPolicy :: ByteString
+defaultContentSecurityPolicy =
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+
+-- | すべての HTTP レスポンスへ基本的なセキュリティヘッダ (CSP, X-Content-Type-Options,
+-- X-Frame-Options, Referrer-Policy、および HTTPS 時の Strict-Transport-Security) を付与する。
+securityHeadersMiddleware :: Wai.Middleware
+securityHeadersMiddleware app req respond =
+    app req $ \ res ->
+        respond (Wai.mapResponseHeaders addMissingHeaders res)
+  where
+    baseHeaders :: Http.ResponseHeaders
+    baseHeaders =
+        [ ("Content-Security-Policy", defaultContentSecurityPolicy)
+        , ("X-Content-Type-Options", "nosniff")
+        , ("X-Frame-Options", "DENY")
+        , ("Referrer-Policy", "no-referrer")
+        ] <> [("Strict-Transport-Security", "max-age=31536000; includeSubDomains") | Wai.isSecure req]
+
+    addMissingHeaders :: Http.ResponseHeaders -> Http.ResponseHeaders
+    addMissingHeaders existing =
+        foldr
+            (\ hdr@(name, _) acc -> case lookup name acc of
+                Just _  -> acc
+                Nothing -> hdr : acc
+            )
+            existing
+            baseHeaders
 
 -- | 状態変更メソッド (@POST@ / @PUT@ / @DELETE@ / @PATCH@ 等) に対する
 -- @Origin@ / @Referer@ / @Sec-Fetch-Site@ 検証を行う純粋関数。
@@ -312,7 +345,35 @@ resolveTargetOrigin trustProxyHeaders req = do
                 else mDirectHost
     case mHostRaw of
         Nothing      -> Left (forbiddenError "Missing Host header for origin verification")
-        Just hostRaw -> parseAuthorityOrigin schemeVal (trimAsciiBS hostRaw)
+        Just hostRaw -> do
+            let trimmedHost :: ByteString
+                trimmedHost = trimAsciiBS hostRaw
+            origin <- parseAuthorityOrigin schemeVal trimmedHost
+            if trustProxyHeaders && not (authorityHasExplicitPort trimmedHost)
+                then case firstForwardedValue "X-Forwarded-Port" (Wai.requestHeaders req) of
+                    Nothing -> Right origin
+                    Just rawPort -> case parseForwardedPort rawPort of
+                        Nothing   -> Left (forbiddenError "Malformed X-Forwarded-Port header")
+                        Just port -> Right origin { port = port }
+                else Right origin
+  where
+    authorityHasExplicitPort :: ByteString -> Bool
+    authorityHasExplicitPort auth =
+        case BS8.uncons auth of
+            Just ('[', _) ->
+                let (_, rest) = BS8.break (== ']') auth
+                in  BS8.isPrefixOf "]:" rest
+            _ -> BS8.elem ':' auth
+
+    parseForwardedPort :: ByteString -> Maybe Int
+    parseForwardedPort raw =
+        let trimmed :: ByteString
+            trimmed = trimAsciiBS raw
+        in  if BS.null trimmed || BS.length trimmed > 5 || not (BS8.all Char.isDigit trimmed)
+                then Nothing
+                else case readMaybe (BS8.unpack trimmed) :: Maybe Integer of
+                    Just p | p >= 1 && p <= 65535 -> Just (fromIntegral p)
+                    _                             -> Nothing
 
 parseOriginHeader :: ByteString -> Either ApiError NormalizedOrigin
 parseOriginHeader raw =

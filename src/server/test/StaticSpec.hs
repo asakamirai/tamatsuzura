@@ -133,10 +133,23 @@ staticSpec = describe "Warp development static asset serving" $ do
             lookup Http.hContentType (WaiTest.simpleHeaders resPng)
                 `shouldBe` Just "image/png"
 
-            -- 3. HEAD returns headers with empty body
+            -- 3. HEAD returns headers with empty body, plus ETag / If-None-Match 304 and security headers
             resHead <- runWaiRequest app Http.methodHead "/index.js"
             WaiTest.simpleStatus resHead `shouldBe` Http.status200
             WaiTest.simpleBody resHead `shouldBe` LazyBS.empty
+            lookup "X-Frame-Options" (WaiTest.simpleHeaders resHead) `shouldBe` Just "DENY"
+            case lookup "ETag" (WaiTest.simpleHeaders resHead) of
+                Nothing -> expectationFailure "Expected ETag header on static asset"
+                Just etagVal -> do
+                    let req304 :: Wai.Request
+                        req304 = (WaiTest.setPath WaiTest.defaultRequest "/index.js")
+                            { Wai.requestMethod  = Http.methodGet
+                            , Wai.requestHeaders = [(Http.hIfNoneMatch, etagVal)]
+                            }
+                    res304 <- WaiTest.runSession (WaiTest.request req304) app
+                    WaiTest.simpleStatus res304 `shouldBe` Http.status304
+                    WaiTest.simpleBody res304 `shouldBe` LazyBS.empty
+                    lookup Http.hCacheControl (WaiTest.simpleHeaders res304) `shouldBe` Just "no-cache"
 
             -- 4. /api/health passes through untouched to REST API
             resApi <- runWaiRequest app Http.methodGet "/api/health"

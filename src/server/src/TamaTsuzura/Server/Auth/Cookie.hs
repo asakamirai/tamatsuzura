@@ -13,6 +13,11 @@ module TamaTsuzura.Server.Auth.Cookie
     , mkCookieName
     , cookieNameBytes
     , cookieNameText
+    , CookiePath
+    , maxCookiePathLength
+    , defaultCookiePath
+    , mkCookiePath
+    , cookiePathText
     , AuthConfig(..)
     , defaultAuthConfig
       -- * セッション Cookie 定数・判定
@@ -26,8 +31,10 @@ module TamaTsuzura.Server.Auth.Cookie
     , extractSessionTokenFromCookieValueWith
     , buildSessionCookieHeader
     , buildSessionCookieHeaderWith
+    , buildSessionCookieHeaderWithPath
     , buildClearSessionCookieHeader
     , buildClearSessionCookieHeaderWith
+    , buildClearSessionCookieHeaderWithPath
     ) where
 
 import           Data.ByteString                (ByteString)
@@ -124,6 +131,52 @@ cookieNameBytes name = name.unWrap
 cookieNameText :: CookieName -> Text
 cookieNameText name = TxtEnc.decodeLatin1 name.unWrap
 
+-- | 検証済みのセッション Cookie @Path@ 属性。
+-- サブディレクトリ運用 (例: @/editor@) で同一ドメイン上の他アプリへ Cookie が送信されるのを防ぐ。
+newtype CookiePath = CookiePath
+    { unWrap :: Text
+    } deriving (Eq, Ord)
+
+instance ToText CookiePath where
+    toText = cookiePathText
+
+instance Show CookiePath where
+    show = Txt.unpack . toText
+
+-- | Cookie @Path@ 属性の最大文字数 (128 文字)。
+maxCookiePathLength :: Int
+maxCookiePathLength = 128
+
+-- | 既定の Cookie @Path@ (@/@)。
+defaultCookiePath :: CookiePath
+defaultCookiePath = CookiePath "/"
+
+-- | 文字列を検証して 'CookiePath' を構築するスマートコンストラクタ。
+-- @/@ で始まり、制御文字・空白・セミコロンを含まない 1〜'maxCookiePathLength' 文字の ASCII パスのみを許可する。
+mkCookiePath :: Text -> Either Text CookiePath
+mkCookiePath raw
+    | Txt.null trimmed =
+        Left "Cookie path must not be empty"
+    | Txt.length trimmed > maxCookiePathLength =
+        Left ("Cookie path must be at most " <> Txt.pack (show maxCookiePathLength) <> " characters")
+    | not ("/" `Txt.isPrefixOf` trimmed) =
+        Left ("Cookie path must start with '/': " <> trimmed)
+    | Txt.any isForbiddenPathChar trimmed =
+        Left ("Cookie path contains disallowed characters: " <> trimmed)
+    | otherwise =
+        Right (CookiePath trimmed)
+  where
+    trimmed :: Text
+    trimmed = Txt.strip raw
+
+    isForbiddenPathChar :: Char -> Bool
+    isForbiddenPathChar ch =
+        not (Char.isAscii ch) || Char.isControl ch || Char.isSpace ch || ch == ';'
+
+-- | 検証済み 'CookiePath' から 'Text' を取り出す。
+cookiePathText :: CookiePath -> Text
+cookiePathText p = p.unWrap
+
 -- | 認証・セッション・CSRF・登録ポリシーを束ねるサーバ認証設定。
 data AuthConfig = AuthConfig
     { registrationPolicy :: !RegistrationPolicy
@@ -134,10 +187,12 @@ data AuthConfig = AuthConfig
       -- ^ Cookie @Secure@ 属性の付与モード
     , cookieName         :: !CookieName
       -- ^ セッション Cookie の名称 (既定値: @tamatsuzura_session@)
+    , cookiePath         :: !CookiePath
+      -- ^ セッション Cookie の @Path@ 属性 (既定値: @/@)
     , passwordHashParams :: !PasswordHashParams
       -- ^ Argon2id パスワードハッシュ化コストパラメータ
     , trustProxyHeaders  :: !Bool
-      -- ^ リバースプロキシの @X-Forwarded-Proto@ / @X-Forwarded-Host@ を信頼するか (安全側既定値: 'False')
+      -- ^ リバースプロキシの @X-Forwarded-Proto@ / @X-Forwarded-Host@ / @X-Forwarded-Port@ を信頼するか (安全側既定値: 'False')
     } deriving (Eq, Show)
 
 -- | 本番環境向けの安全な既定認証設定。
@@ -147,6 +202,7 @@ defaultAuthConfig = AuthConfig
     , sessionTtl         = defaultSessionTtlSeconds
     , cookieSecureMode   = CookieSecureAuto
     , cookieName         = defaultSessionCookieName
+    , cookiePath         = defaultCookiePath
     , passwordHashParams = defaultPasswordHashParams
     , trustProxyHeaders  = False
     }
@@ -240,31 +296,46 @@ buildSessionCookieHeaderWith ::
     -> SessionTtlSeconds
     -> SessionToken
     -> Text
-buildSessionCookieHeaderWith targetName secureMode isHttps ttl rawToken =
+buildSessionCookieHeaderWith targetName =
+    buildSessionCookieHeaderWithPath targetName defaultCookiePath
+
+-- | ログイン・新規登録成功時に返却する指定 Cookie 名・@Path@ の @Set-Cookie@ ヘッダ値を生成する。
+buildSessionCookieHeaderWithPath ::
+       CookieName
+    -> CookiePath
+    -> CookieSecureMode
+    -> Bool
+    -> SessionTtlSeconds
+    -> SessionToken
+    -> Text
+buildSessionCookieHeaderWithPath targetName targetPath secureMode isHttps ttl rawToken =
     Txt.intercalate "; " $
         [ cookieNameText targetName <> "=" <> sessionTokenRawText rawToken
-        , "Path=/"
+        , "Path=" <> cookiePathText targetPath
         , "HttpOnly"
         , "SameSite=Lax"
         , "Max-Age=" <> Txt.pack (show (sessionTtlSecondsValue ttl))
         ] <> secureAttrs
   where
     secureAttrs :: [Text]
-    secureAttrs
-        | shouldSetSecureCookie secureMode isHttps = ["Secure"]
-        | otherwise                                = []
+    secureAttrs =
+        ["Secure" | shouldSetSecureCookie secureMode isHttps]
 
--- | ログアウト時に既定セッション Cookie を即時削除するための @Set-Cookie@ ヘッダ値を生成する。
+-- | ログアウト時にブラウザ側の既定セッション Cookie を即時削除するための @Set-Cookie@ ヘッダ値を生成する。
 buildClearSessionCookieHeader :: CookieSecureMode -> Bool -> Text
 buildClearSessionCookieHeader = buildClearSessionCookieHeaderWith defaultSessionCookieName
 
--- | ログアウト時に指定セッション Cookie を即時削除するための @Set-Cookie@ ヘッダ値を生成する。
--- ブラウザ互換性のため @Max-Age=0@ と @Expires=Thu, 01 Jan 1970 00:00:00 GMT@ の双方を設定する。
+-- | ログアウト時にブラウザ側の指定セッション Cookie を即時削除するための @Set-Cookie@ ヘッダ値を生成する。
 buildClearSessionCookieHeaderWith :: CookieName -> CookieSecureMode -> Bool -> Text
-buildClearSessionCookieHeaderWith targetName secureMode isHttps =
+buildClearSessionCookieHeaderWith targetName =
+    buildClearSessionCookieHeaderWithPath targetName defaultCookiePath
+
+-- | ログアウト時にブラウザ側の指定セッション Cookie・@Path@ を即時削除するための @Set-Cookie@ ヘッダ値を生成する。
+buildClearSessionCookieHeaderWithPath :: CookieName -> CookiePath -> CookieSecureMode -> Bool -> Text
+buildClearSessionCookieHeaderWithPath targetName targetPath secureMode isHttps =
     Txt.intercalate "; " $
         [ cookieNameText targetName <> "="
-        , "Path=/"
+        , "Path=" <> cookiePathText targetPath
         , "HttpOnly"
         , "SameSite=Lax"
         , "Max-Age=0"

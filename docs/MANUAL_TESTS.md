@@ -613,6 +613,28 @@
 
 ---
 
+### MT-18: セキュリティヘッダ・ブルートフォース制限・オンラインバックアップ・Warp バインド／ETag・NFS ジャーナルモード
+
+**確認したいこと**: HTTP セキュリティヘッダ（CSP / `X-Content-Type-Options` / `X-Frame-Options` / `Referrer-Policy`）、ログイン連続失敗時の 429 バックオフ、`tamatsuzura-admin backup` による稼働中オンラインバックアップ、`TAMATSUZURA_SQLITE_JOURNAL_MODE=delete`、Warp の `--host` 指定および静的配信 `ETag`/`304` がすべて正常に機能すること。
+
+**手順**:
+1. ループバック限定バインドで Warp サーバを起動する:
+   ```bash
+   TAMATSUZURA_DB_PATH=./tmp-mt18.sqlite3 TAMATSUZURA_BIND_HOST=127.0.0.1 PORT=18081 scripts/run-server.sh
+   ```
+2. `curl -i http://127.0.0.1:18081/api/health` と `curl -i http://127.0.0.1:18081/` を実行し、`Content-Security-Policy`（`'wasm-unsafe-eval'` 含む）・`X-Content-Type-Options: nosniff`・`X-Frame-Options: DENY`・`Referrer-Policy: no-referrer` が付与されること、および静的アセットの `ETag` を `If-None-Match` に渡すと `304 Not Modified` が返ることを確認する。
+3. 同一ユーザー名に対して誤ったパスワードで `POST /api/auth/login` を 5 回連続実行し、6 回目で HTTP `429 Too Many Requests`（`Retry-After` ヘッダ付き・`error: "rate_limited"`）が返ることを確認する。
+4. サーバ起動中に別ターミナルでオンラインバックアップを取得する:
+   ```bash
+   stack exec tamatsuzura-admin -- --db-path ./tmp-mt18.sqlite3 backup --output ./tmp-mt18-backup.sqlite3
+   ```
+   - 確認項目: `Backed up database to ./tmp-mt18-backup.sqlite3` が出力され、`sqlite3 ./tmp-mt18-backup.sqlite3 "PRAGMA integrity_check;"` が `ok` を返すこと。
+5. `TAMATSUZURA_SQLITE_JOURNAL_MODE=delete` で別 DB (`./tmp-mt18-del.sqlite3`) を起動し、`PRAGMA journal_mode;` が `delete` になることを確認した後、一時ファイル (`./tmp-mt18*`) を削除する。
+
+**再実施が必要になる変更**: `TamaTsuzura.Server.{Admin,App,Auth.Cookie,Auth.Middleware,Config,Static,Storage.Auth,Storage.Schema,Storage.Types}`、`app/{CgiMain,WarpMain,AdminMain}.hs`、`deploy_assets/{setup.sh,templates/htaccess.in,templates/api.cgi.in}` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

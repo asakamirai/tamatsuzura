@@ -14,8 +14,10 @@ module TamaTsuzura.Server.Admin
     , runAdminCommand
     ) where
 
+import           Control.Exception                (IOException, try)
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
+import qualified System.OsPath                    as OS
 import           TamaTsuzura.Common.Auth
     ( DisplayName
     , Password
@@ -28,7 +30,7 @@ import           TamaTsuzura.Common.Auth
     )
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Auth.Crypto   (PasswordHashParams, hashPassword)
-import           TamaTsuzura.Server.Storage       (StorageConfig, StorageError(..), withStorage)
+import           TamaTsuzura.Server.Storage       (StorageConfig, StorageError(..), backupDatabase, withStorage)
 import           TamaTsuzura.Server.Storage.Auth
     ( StoredUser(..)
     , createUser
@@ -60,6 +62,8 @@ data AdminCommand
       -- ^ ユーザーアカウントおよび全所有データの削除 (username)
     | AdminPurgeSessions
       -- ^ 期限切れセッションの一括掃除
+    | AdminBackup !String
+      -- ^ SQLite @VACUUM INTO@ によるオンラインバックアップ出力先ファイルパス
     deriving (Eq, Show)
 
 -- | パース済みの管理 CLI オプション。
@@ -80,6 +84,7 @@ adminUsageText = Txt.unlines
     , "  reset-password --username <name> (--password <pw> | --password-stdin)"
     , "  delete-user    --username <name>"
     , "  purge-sessions"
+    , "  backup         --output <path>"
     ]
 
 -- | コマンドライン引数を純粋にパースする。
@@ -100,6 +105,9 @@ parseAdminArgs rawArgs = do
             Right AdminOptions { dbPathOverride = mDbPath, command = AdminPurgeSessions }
         ("purge-sessions" : extra : _) ->
             Left ("Unexpected argument for purge-sessions: " <> Txt.pack extra)
+        ("backup" : subArgs) -> do
+            cmd <- parseBackup subArgs Nothing
+            Right AdminOptions { dbPathOverride = mDbPath, command = cmd }
         [] ->
             Left ("Missing command.\n" <> adminUsageText)
         (unknown : _) ->
@@ -182,6 +190,17 @@ parseAdminArgs rawArgs = do
     parseDeleteUser (flag : _) _ =
         Left ("Unknown or incomplete option for delete-user: " <> Txt.pack flag)
 
+    parseBackup :: [String] -> Maybe String -> Either Text AdminCommand
+    parseBackup [] (Just outPath) = Right (AdminBackup outPath)
+    parseBackup [] Nothing        = Left "backup requires --output <path>"
+    parseBackup ("--output" : _ : _) (Just _) =
+        Left "Duplicate option: --output"
+    parseBackup ("--output" : p : xs) Nothing
+        | Txt.null (Txt.strip (Txt.pack p)) = Left "--output must not be empty"
+        | otherwise                         = parseBackup xs (Just p)
+    parseBackup (flag : _) _ =
+        Left ("Unknown or incomplete option for backup: " <> Txt.pack flag)
+
 -- | 管理 CLI コマンドを実行し、成功メッセージまたはエラーメッセージを返す。
 -- パスワード標準入力取得関数 (@readPasswordFromStdin@) を外部注入可能とすることで単体テストを容易にする。
 runAdminCommand ::
@@ -252,6 +271,16 @@ runAdminCommand storageCfg hashParams readStdinPw cmd = case cmd of
             Left storageErr -> Left (formatStorageErr storageErr)
             Right count ->
                 Right ("Purged " <> Txt.pack (show count) <> " expired session(s)")
+    AdminBackup rawOutPath -> do
+        -- CLI 引数は base が String で返すため、境界で OsPath へエンコードする
+        eOutPath <- try (OS.encodeFS rawOutPath) :: IO (Either IOException OS.OsPath)
+        case eOutPath of
+            Left ioErr -> pure (Left ("Invalid backup output path: " <> Txt.pack (show ioErr)))
+            Right outOsPath -> do
+                eRes <- withStorage storageCfg (`backupDatabase` outOsPath)
+                pure $ case eRes of
+                    Left storageErr -> Left (formatStorageErr storageErr)
+                    Right ()        -> Right ("Backed up database to " <> Txt.pack rawOutPath)
   where
     resolvePassword :: IO Text -> PasswordInputSource -> IO (Either Text Text)
     resolvePassword _         (PasswordLiteral pw) = pure (Right pw)

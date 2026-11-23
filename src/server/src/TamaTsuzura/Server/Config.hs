@@ -13,17 +13,21 @@ module TamaTsuzura.Server.Config
       -- * 環境変数・既定値定数
     , envDbPath
     , envDbBusyTimeoutMs
+    , envSqliteJournalMode
     , envPort
+    , envBindHost
     , envScriptName
     , envStaticDir
     , envAllowRegistration
     , envSessionTtlSeconds
     , envCookieSecure
     , envCookieName
+    , envCookiePath
     , envTrustProxyHeaders
     , envHttps
     , envRequestScheme
     , defaultDbRelativePath
+    , defaultBindHost
       -- * Warp / CGI ランタイム設定
     , RawWarpOptions(..)
     , emptyRawWarpOptions
@@ -31,6 +35,7 @@ module TamaTsuzura.Server.Config
     , CgiConfig(..)
     , parseWarpArgs
     , resolveStorageConfig
+    , resolveStorageConfigWithJournal
     , resolveAuthConfig
     , resolveWarpConfig
     , resolveCgiConfig
@@ -48,12 +53,15 @@ import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Auth.Cookie
     ( AuthConfig(..)
     , CookieName
+    , CookiePath
     , CookieSecureMode(..)
     , RegistrationPolicy(..)
     , cookieNameText
     , defaultAuthConfig
+    , defaultCookiePath
     , defaultSessionCookieName
     , mkCookieName
+    , mkCookiePath
     )
 import           TamaTsuzura.Server.Auth.Crypto   (defaultPasswordHashParams)
 import           TamaTsuzura.Server.Storage.Auth
@@ -65,11 +73,14 @@ import           TamaTsuzura.Server.Storage.Auth
     )
 import           TamaTsuzura.Server.Storage.Types
     ( BusyTimeoutMs
+    , JournalMode(..)
     , StorageConfig(..)
     , StorageTarget(..)
     , defaultBusyTimeoutMs
+    , defaultJournalMode
     , maxBusyTimeoutMs
     , mkBusyTimeoutMs
+    , parseJournalMode
     )
 import           Text.Read                        (readMaybe)
 
@@ -106,9 +117,21 @@ envDbPath = "TAMATSUZURA_DB_PATH"
 envDbBusyTimeoutMs :: String
 envDbBusyTimeoutMs = "TAMATSUZURA_DB_BUSY_TIMEOUT_MS"
 
+-- | SQLite ジャーナルモード (@wal@ / @delete@、既定 @wal@) を指定する環境変数名。
+envSqliteJournalMode :: String
+envSqliteJournalMode = "TAMATSUZURA_SQLITE_JOURNAL_MODE"
+
 -- | Warp サーバの待受ポートを指定する環境変数名。
 envPort :: String
 envPort = "PORT"
+
+-- | Warp サーバのバインドホストを指定する環境変数名 (例: @127.0.0.1@, @*@)。
+envBindHost :: String
+envBindHost = "TAMATSUZURA_BIND_HOST"
+
+-- | Warp サーバの既定バインドホスト (@*@ = IPv4/IPv6 全インターフェース)。
+defaultBindHost :: Text
+defaultBindHost = "*"
 
 -- | CGI/1.1 のスクリプトマウントパスを示す標準環境変数名。
 envScriptName :: String
@@ -134,7 +157,11 @@ envCookieSecure = "TAMATSUZURA_COOKIE_SECURE"
 envCookieName :: String
 envCookieName = "TAMATSUZURA_COOKIE_NAME"
 
--- | リバースプロキシの @X-Forwarded-Proto@ / @X-Forwarded-Host@ を信頼するか (@true@ / @false@、既定 @false@) を指定する環境変数名。
+-- | セッション Cookie の @Path@ 属性 (既定 @/@) を指定する環境変数名。
+envCookiePath :: String
+envCookiePath = "TAMATSUZURA_COOKIE_PATH"
+
+-- | リバースプロキシの @X-Forwarded-Proto@ / @X-Forwarded-Host@ / @X-Forwarded-Port@ を信頼するか (@true@ / @false@、既定 @false@) を指定する環境変数名。
 envTrustProxyHeaders :: String
 envTrustProxyHeaders = "TAMATSUZURA_TRUST_PROXY_HEADERS"
 
@@ -154,6 +181,8 @@ defaultDbRelativePath = "data/tamatsuzura.sqlite3"
 data RawWarpOptions = RawWarpOptions
     { rawPort          :: !(Maybe String)
       -- ^ @--port@ 引数の生文字列
+    , rawBindHost      :: !(Maybe String)
+      -- ^ @--host@ 引数の生文字列
     , rawDbPath        :: !(Maybe String)
       -- ^ @--db-path@ 引数の生文字列
     , rawBusyTimeoutMs :: !(Maybe String)
@@ -166,6 +195,7 @@ data RawWarpOptions = RawWarpOptions
 emptyRawWarpOptions :: RawWarpOptions
 emptyRawWarpOptions = RawWarpOptions
     { rawPort          = Nothing
+    , rawBindHost      = Nothing
     , rawDbPath        = Nothing
     , rawBusyTimeoutMs = Nothing
     , rawStaticDir     = Nothing
@@ -175,6 +205,8 @@ emptyRawWarpOptions = RawWarpOptions
 data WarpConfig = WarpConfig
     { port      :: !ServerPort
       -- ^ 待受ポート番号
+    , bindHost  :: !Text
+      -- ^ 待受バインドホスト (@*@ / @127.0.0.1@ 等)
     , storage   :: !StorageConfig
       -- ^ SQLite ストレージ設定
     , staticDir :: !(Maybe OS.OsPath)
@@ -208,7 +240,7 @@ parseWarpArgs :: [String] -> Either Text RawWarpOptions
 parseWarpArgs = go emptyRawWarpOptions
   where
     usageMsg :: Text
-    usageMsg = "Usage: tamatsuzura-server [--port PORT] [--db-path PATH] [--busy-timeout-ms MS] [--static-dir DIR]"
+    usageMsg = "Usage: tamatsuzura-server [--port PORT] [--host HOST] [--db-path PATH] [--busy-timeout-ms MS] [--static-dir DIR]"
 
     go :: RawWarpOptions -> [String] -> Either Text RawWarpOptions
     go opts [] = Right opts
@@ -216,6 +248,10 @@ parseWarpArgs = go emptyRawWarpOptions
         case opts.rawPort of
             Just _  -> Left "Duplicate option: --port"
             Nothing -> go opts { rawPort = Just val } rest
+    go opts ("--host" : val : rest) =
+        case opts.rawBindHost of
+            Just _  -> Left "Duplicate option: --host"
+            Nothing -> go opts { rawBindHost = Just val } rest
     go opts ("--db-path" : val : rest) =
         case opts.rawDbPath of
             Just _  -> Left "Duplicate option: --db-path"
@@ -230,16 +266,26 @@ parseWarpArgs = go emptyRawWarpOptions
             Nothing -> go opts { rawStaticDir = Just val } rest
     go _ _ = Left usageMsg
 
--- | 生の DB パス文字列と @busy_timeout@ 文字列から 'StorageConfig' を構築する。
--- DB パス未指定時は 'defaultDbRelativePath' を使用し、空文字列の明示指定は設定ミスとして拒否する。
+-- | 生の DB パス文字列と @busy_timeout@ 文字列から既定ジャーナルモード ('JournalWal') の 'StorageConfig' を構築する。
 resolveStorageConfig ::
        Maybe String
     -> Maybe String
     -> IO (Either Text StorageConfig)
 resolveStorageConfig mRawDbPath mRawTimeout =
-    case resolveTimeout mRawTimeout of
-        Left err -> pure (Left err)
-        Right timeout ->
+    resolveStorageConfigWithJournal mRawDbPath mRawTimeout Nothing
+
+-- | 生の DB パス文字列・@busy_timeout@ 文字列・ジャーナルモード文字列から 'StorageConfig' を構築する。
+-- DB パス未指定時は 'defaultDbRelativePath' を使用し、空文字列の明示指定は設定ミスとして拒否する。
+resolveStorageConfigWithJournal ::
+       Maybe String
+    -> Maybe String
+    -> Maybe String
+    -> IO (Either Text StorageConfig)
+resolveStorageConfigWithJournal mRawDbPath mRawTimeout mRawJournal =
+    case (resolveTimeout mRawTimeout, resolveJournal mRawJournal) of
+        (Left err, _) -> pure (Left err)
+        (_, Left err) -> pure (Left err)
+        (Right timeout, Right jMode) ->
             case resolvePathString mRawDbPath of
                 Left err -> pure (Left err)
                 Right rawPath -> do
@@ -250,6 +296,7 @@ resolveStorageConfig mRawDbPath mRawTimeout =
                         Right osPath -> Right StorageConfig
                             { target        = StorageFile osPath
                             , busyTimeoutMs = timeout
+                            , journalMode   = jMode
                             }
   where
     resolvePathString :: Maybe String -> Either Text String
@@ -262,6 +309,10 @@ resolveStorageConfig mRawDbPath mRawTimeout =
     resolveTimeout Nothing    = Right defaultBusyTimeoutMs
     resolveTimeout (Just raw) = parseBusyTimeoutString raw
 
+    resolveJournal :: Maybe String -> Either Text JournalMode
+    resolveJournal Nothing    = Right defaultJournalMode
+    resolveJournal (Just raw) = parseJournalMode (Txt.pack raw)
+
 -- | 環境変数一覧から認証・セッション・登録ポリシー設定 ('AuthConfig') を解決する。
 -- Warp と CGI の双方で完全に同一の環境変数名・検証ルールを共有する。
 resolveAuthConfig :: [(String, String)] -> Either Text AuthConfig
@@ -270,20 +321,22 @@ resolveAuthConfig envList = do
     ttl       <- resolveSessionTtl (lookup envSessionTtlSeconds envList)
     secMode   <- resolveCookieSecure (lookup envCookieSecure envList)
     ckName    <- resolveCookieName (lookup envCookieName envList)
-    validateCookiePrefixCompatibility secMode ckName
+    ckPath    <- resolveCookiePath (lookup envCookiePath envList)
+    validateCookiePrefixCompatibility secMode ckName ckPath
     trustHdrs <- resolveTrustProxy (lookup envTrustProxyHeaders envList)
     Right AuthConfig
         { registrationPolicy = regPolicy
         , sessionTtl         = ttl
         , cookieSecureMode   = secMode
         , cookieName         = ckName
+        , cookiePath         = ckPath
         , passwordHashParams = defaultPasswordHashParams
         , trustProxyHeaders  = trustHdrs
         }
   where
-    validateCookiePrefixCompatibility :: CookieSecureMode -> CookieName -> Either Text ()
-    validateCookiePrefixCompatibility CookieSecureNever name
-        | requiresSecurePrefix (cookieNameText name) =
+    validateCookiePrefixCompatibility :: CookieSecureMode -> CookieName -> CookiePath -> Either Text ()
+    validateCookiePrefixCompatibility secMode name path
+        | secMode == CookieSecureNever && requiresSecurePrefix (cookieNameText name) =
             Left
                 ( "Invalid combination: "
                     <> Txt.pack envCookieName
@@ -291,14 +344,31 @@ resolveAuthConfig envList = do
                     <> Txt.pack envCookieSecure
                     <> "=never"
                 )
+        | isHostPrefix (cookieNameText name) && path /= defaultCookiePath =
+            Left
+                ( "Invalid combination: "
+                    <> Txt.pack envCookieName
+                    <> " with __Host- prefix requires "
+                    <> Txt.pack envCookiePath
+                    <> "=/"
+                )
         | otherwise = Right ()
-    validateCookiePrefixCompatibility _ _ = Right ()
+
+    isHostPrefix :: Text -> Bool
+    isHostPrefix rawName = Txt.isPrefixOf "__host-" (Txt.toLower rawName)
 
     requiresSecurePrefix :: Text -> Bool
     requiresSecurePrefix rawName =
         let lowered :: Text
             lowered = Txt.toLower rawName
         in  Txt.isPrefixOf "__host-" lowered || Txt.isPrefixOf "__secure-" lowered
+
+    resolveCookiePath :: Maybe String -> Either Text CookiePath
+    resolveCookiePath Nothing    = Right defaultCookiePath
+    resolveCookiePath (Just raw) =
+        case mkCookiePath (Txt.pack raw) of
+            Right p  -> Right p
+            Left err -> Left ("Invalid " <> Txt.pack envCookiePath <> " value: " <> err)
     resolveRegistrationPolicy :: Maybe String -> Either Text RegistrationPolicy
     resolveRegistrationPolicy Nothing    = Right defaultAuthConfig.registrationPolicy
     resolveRegistrationPolicy (Just raw) = do
@@ -365,25 +435,42 @@ resolveWarpConfig args envList =
 
                                 mStaticDir :: Maybe String
                                 mStaticDir = firstJust rawOpts.rawStaticDir (lookup envStaticDir envList)
-                            eStorage <- resolveStorageConfig mDbPath mTimeout
-                            case eStorage of
-                                Left err         -> pure (Left err)
-                                Right storageCfg -> do
-                                    eStatic <- resolveStaticDir mStaticDir
-                                    pure $ fmap
-                                        (\ mDir -> WarpConfig
-                                            { port      = port
-                                            , storage   = storageCfg
-                                            , staticDir = mDir
-                                            , auth      = authCfg
-                                            }
-                                        )
-                                        eStatic
+
+                                mJournal :: Maybe String
+                                mJournal = lookup envSqliteJournalMode envList
+                            case resolveBindHost rawOpts.rawBindHost (lookup envBindHost envList) of
+                                Left err -> pure (Left err)
+                                Right bindHostVal -> do
+                                    eStorage <- resolveStorageConfigWithJournal mDbPath mTimeout mJournal
+                                    case eStorage of
+                                        Left err         -> pure (Left err)
+                                        Right storageCfg -> do
+                                            eStatic <- resolveStaticDir mStaticDir
+                                            pure $ fmap
+                                                (\ mDir -> WarpConfig
+                                                    { port      = port
+                                                    , bindHost  = bindHostVal
+                                                    , storage   = storageCfg
+                                                    , staticDir = mDir
+                                                    , auth      = authCfg
+                                                    }
+                                                )
+                                                eStatic
   where
     resolvePort :: Maybe String -> Maybe String -> Either Text ServerPort
     resolvePort mCli mEnv = case firstJust mCli mEnv of
         Nothing  -> Right defaultServerPort
         Just raw -> parsePortString raw
+
+    resolveBindHost :: Maybe String -> Maybe String -> Either Text Text
+    resolveBindHost mCli mEnv = case firstJust mCli mEnv of
+        Nothing  -> Right defaultBindHost
+        Just raw ->
+            let trimmed :: Text
+                trimmed = Txt.strip (Txt.pack raw)
+            in  if Txt.null trimmed || Txt.any Char.isControl trimmed || Txt.any Char.isSpace trimmed
+                    then Left ("Invalid bind host: " <> Txt.pack raw)
+                    else Right trimmed
 
     resolveStaticDir :: Maybe String -> IO (Either Text (Maybe OS.OsPath))
     resolveStaticDir Nothing = pure (Right Nothing)
@@ -408,12 +495,15 @@ resolveCgiConfig envList =
                 mTimeout :: Maybe String
                 mTimeout = lookup envDbBusyTimeoutMs envList
 
+                mJournal :: Maybe String
+                mJournal = lookup envSqliteJournalMode envList
+
                 mScriptName :: Maybe Text
                 mScriptName = fmap Txt.pack (lookup envScriptName envList)
 
                 httpsFlag :: Bool
                 httpsFlag = detectCgiHttps envList
-            eStorage <- resolveStorageConfig mDbPath mTimeout
+            eStorage <- resolveStorageConfigWithJournal mDbPath mTimeout mJournal
             pure $ fmap
                 (\ storageCfg -> CgiConfig
                     { scriptName = mScriptName

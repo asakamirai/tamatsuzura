@@ -47,14 +47,19 @@ import           TamaTsuzura.Server.Auth.Crypto
     , verifyPassword
     )
 import           TamaTsuzura.Server.Storage
-    ( StorageConfig(..)
+    ( JournalMode(..)
+    , SqlitePragmas(..)
+    , StorageConfig(..)
     , StorageError(..)
     , StorageHandle
     , StorageTarget(..)
     , createDocument
+    , defaultBusyTimeoutMs
+    , defaultJournalMode
     , defaultStorageConfig
     , getDocument
     , inMemoryStorageConfig
+    , inspectStoragePragmas
     , mkBusyTimeoutMs
     , withStorage
     )
@@ -63,6 +68,8 @@ import           TamaTsuzura.Server.Storage.Auth
     , StoredSession(..)
     , StoredUser(..)
     , changeUserPasswordAndRotateSession
+    , checkLoginRateLimitAt
+    , clearLoginRateLimit
     , createSession
     , createSessionWith
     , createUser
@@ -74,6 +81,7 @@ import           TamaTsuzura.Server.Storage.Auth
     , deleteUserSessions
     , getUserById
     , getUserByUsername
+    , loginRateLimitBackoffSeconds
     , lookupValidSession
     , lookupValidSessionAt
     , maxSessionTtlSeconds
@@ -81,6 +89,7 @@ import           TamaTsuzura.Server.Storage.Auth
     , mkSessionTtlSeconds
     , purgeExpiredSessions
     , purgeExpiredSessionsAt
+    , recordLoginFailureAt
     , sessionTtlSecondsValue
     , touchSessionAt
     , updateUserDisplayName
@@ -287,6 +296,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                 noWaitCfg = StorageConfig
                     { target        = StorageFile dbPath
                     , busyTimeoutMs = zeroTimeout
+                    , journalMode   = defaultJournalMode
                     }
             eLookup <- withStorage noWaitCfg (`lookupValidSession` rawToken)
             putMVar releaseSignal ()
@@ -548,6 +558,71 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             mLiveAfterDel `shouldBe` Nothing
             eAdminDocAfterDel <- withStorage cfg (\ h -> getDocument h stored.profile.id adminDoc.id)
             eAdminDocAfterDel `shouldBe` Left (DocumentNotFound adminDoc.id)
+
+            -- 5. backup creates a readable SQLite snapshot and refuses to overwrite an existing file
+            withTempDbPath "auth-admin-backup.sqlite3" $ \ backupOsPath -> do
+                backupStr <- OS.decodeFS backupOsPath
+                parseAdminArgs ["backup", "--output", backupStr]
+                    `shouldBe` Right AdminOptions { dbPathOverride = Nothing, command = AdminBackup backupStr }
+                eBak <- runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminBackup backupStr)
+                _ <- mustRight eBak
+                pragmasBak <- mustRight =<< withStorage (defaultStorageConfig backupOsPath) inspectStoragePragmas
+                pragmasBak.userVersion `shouldBe` currentSchemaVersion
+                SQLite.withConnection backupStr $ \ conn -> do
+                    chk <- SQLite.query_ conn "PRAGMA integrity_check" :: IO [Only Text]
+                    chk `shouldBe` [Only "ok"]
+                eBakDup <- runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminBackup backupStr)
+                eBakDup `shouldSatisfy` isLeft
+
+    it "supports DELETE journal mode, v5-to-v6 migration, and SQLite login rate-limit backoff" $
+        withTempDbPath "auth-m13-p3.sqlite3" $ \ dbPath -> do
+            -- Direct v5 -> v6 migration test: drop auth_rate_limits and set user_version = 5
+            let baseCfg :: StorageConfig
+                baseCfg = defaultStorageConfig dbPath
+            unameV5 <- mustRight (mkUsername "v5_survivor")
+            pwV5 <- mustRight (mkPassword "v5-secret-pass-1")
+            hV5 <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "1234567890abcdef" pwV5)
+            createdV5 <- mustRight =<< withStorage baseCfg (\ h -> createUser h unameV5 Nothing hV5)
+            dbStr <- OS.decodeFS dbPath
+            SQLite.withConnection dbStr $ \ conn -> do
+                SQLite.execute_ conn "DROP TABLE auth_rate_limits"
+                SQLite.execute_ conn "PRAGMA user_version = 5"
+
+            -- Reopen in DELETE journal mode: migrates v5 -> v6, preserves v5 user, creates auth_rate_limits
+            let delCfg :: StorageConfig
+                delCfg = StorageConfig
+                    { target        = StorageFile dbPath
+                    , busyTimeoutMs = defaultBusyTimeoutMs
+                    , journalMode   = JournalDelete
+                    }
+            pragmas <- mustRight =<< withStorage delCfg inspectStoragePragmas
+            pragmas.journalMode `shouldBe` "delete"
+            pragmas.userVersion `shouldBe` currentSchemaVersion
+            mSurvivor <- mustRight =<< withStorage delCfg (`getUserById` createdV5.profile.id)
+            mSurvivor `shouldBe` Just createdV5
+
+            -- Backoff progression: 1..4 -> 0s, 5 -> 15s, 6 -> 30s, 11+ -> 900s
+            loginRateLimitBackoffSeconds 4 `shouldBe` 0
+            loginRateLimitBackoffSeconds 5 `shouldBe` 15
+            loginRateLimitBackoffSeconds 6 `shouldBe` 30
+            loginRateLimitBackoffSeconds 15 `shouldBe` 900
+
+            let t0 :: UTCTime
+                t0 = utcAt 2026 11 23 10 0 0 0
+            mapM_ (\ _ -> mustRight =<< withStorage delCfg (\ h -> recordLoginFailureAt h "login:bob" t0)) ([1 .. 4] :: [Int])
+            mBeforeLock <- mustRight =<< withStorage delCfg (\ h -> checkLoginRateLimitAt h "login:bob" t0)
+            mBeforeLock `shouldBe` Nothing
+
+            b5 <- mustRight =<< withStorage delCfg (\ h -> recordLoginFailureAt h "login:bob" t0)
+            b5 `shouldBe` 15
+            mLocked <- mustRight =<< withStorage delCfg (\ h -> checkLoginRateLimitAt h "login:bob" (addUTCTime 5 t0))
+            mLocked `shouldBe` Just 10
+            mAfterExp <- mustRight =<< withStorage delCfg (\ h -> checkLoginRateLimitAt h "login:bob" (addUTCTime 16 t0))
+            mAfterExp `shouldBe` Nothing
+
+            () <- mustRight =<< withStorage delCfg (`clearLoginRateLimit` "login:bob")
+            mCleared <- mustRight =<< withStorage delCfg (\ h -> checkLoginRateLimitAt h "login:bob" t0)
+            mCleared `shouldBe` Nothing
 
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do

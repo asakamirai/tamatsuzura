@@ -8,6 +8,7 @@ module TamaTsuzura.Server.Storage
       StorageHandle
     , withStorage
     , inspectStoragePragmas
+    , backupDatabase
       -- * 文書 CRUD (所有者分離)
     , createDocument
     , createDocumentWith
@@ -31,6 +32,10 @@ module TamaTsuzura.Server.Storage
     , restoreDocumentRevisionAt
       -- re-export
     , StorageTarget(..)
+    , JournalMode(..)
+    , defaultJournalMode
+    , journalModeToSql
+    , parseJournalMode
     , BusyTimeoutMs
     , maxBusyTimeoutMs
     , mkBusyTimeoutMs
@@ -113,6 +118,7 @@ import           TamaTsuzura.Server.Storage.Revision
 import           TamaTsuzura.Server.Storage.Schema
     ( StorageHandle(..)
     , asciiToLower
+    , backupDatabase
     , catchSqliteErrors
     , configureConnection
     , escapeLikePattern
@@ -127,16 +133,20 @@ import           TamaTsuzura.Server.Storage.Schema
     )
 import           TamaTsuzura.Server.Storage.Types
     ( BusyTimeoutMs
+    , JournalMode(..)
     , SqlitePragmas(..)
     , StorageConfig(..)
     , StorageError(..)
     , StorageTarget(..)
     , busyTimeoutMsValue
     , defaultBusyTimeoutMs
+    , defaultJournalMode
     , defaultStorageConfig
     , inMemoryStorageConfig
+    , journalModeToSql
     , maxBusyTimeoutMs
     , mkBusyTimeoutMs
+    , parseJournalMode
     , storageErrorToApiError
     )
 

@@ -20,16 +20,20 @@
    - 必須・任意環境変数:
      - `TAMATSUZURA_DB_PATH`: SQLite DB ファイルパス（例: `/var/lib/tamatsuzura/tamatsuzura.sqlite3`、未指定時は `data/tamatsuzura.sqlite3`）。
      - `TAMATSUZURA_DB_BUSY_TIMEOUT_MS`: SQLite ロック待機時間ミリ秒（`0..300000`、既定値 `5000`）。
+     - `TAMATSUZURA_SQLITE_JOURNAL_MODE`: SQLite ジャーナルモード（`wal` / `delete`、既定値 `wal`。WAL 共有メモリ非対応の NFS 共有ホスティングでは `delete` を指定）。
      - `TAMATSUZURA_ALLOW_REGISTRATION`: ブラウザからの新規ユーザー登録許可（`true` / `false`、既定値 `true`。クローズド運用時は `false`）。
      - `TAMATSUZURA_SESSION_TTL_SECONDS`: SQLite セッションおよび Cookie `Max-Age` 有効期間秒数（`60..31536000`、既定値 `604800` = 7 日）。
      - `TAMATSUZURA_COOKIE_SECURE`: セッション Cookie の `Secure` 属性方針（`auto` / `always` / `never`、既定値 `auto`。CGI の `HTTPS=on` / `REQUEST_SCHEME=https` を自動検出）。
      - `TAMATSUZURA_COOKIE_NAME`: セッション Cookie 名（1〜64 文字、`[A-Za-z0-9._-]`、既定値 `tamatsuzura_session`。同一オリジンに複数アプリを配置する場合に変更。`__Host-` / `__Secure-` プレフィックスは `never` と併用不可）。
-     - `TAMATSUZURA_TRUST_PROXY_HEADERS`: リバースプロキシ配下で `X-Forwarded-Proto` / `X-Forwarded-Host` を信頼するか（`true` / `false`、既定値 `false`）。
+     - `TAMATSUZURA_COOKIE_PATH`: セッション Cookie の `Path` 属性（`/` 始まり最大 128 文字、既定値 `/`。「`__Host-`」プレフィックス使用時は `/` 固定必須）。
+     - `TAMATSUZURA_TRUST_PROXY_HEADERS`: リバースプロキシ配下で `X-Forwarded-Proto` / `X-Forwarded-Host` / `X-Forwarded-Port` を信頼するか（`true` / `false`、既定値 `false`）。
+   - **オンラインバックアップ**:
+     - 稼働中の SQLite DB は `tamatsuzura-admin --db-path /path/to/tamatsuzura.sqlite3 backup --output /path/to/backup.sqlite3`（内部で `VACUUM INTO` を実行）で安全にスナップショット取得できます（`DELETE` モード運用時は `TAMATSUZURA_SQLITE_JOURNAL_MODE=delete` を付与して実行してください）。
    - **サブディレクトリ配置時のクライアント API ベース自動解決**:
      - `<meta name="tamatsuzura-api-base">`（または `globalThis.__TAMATSUZURA_API_BASE__`）が空の場合、クライアントは `window.location.pathname` のディレクトリ部分から自動的に API ベース URL を解決します（例: `/editor/` または `/editor/index.html` → `/editor/api/...`）。明示値を設定した場合は明示値が優先されます。
 2. **スタンドアロン HTTP サーバ / Docker コンテナ**:
    - Warp HTTP サーバ（`tamatsuzura-server`、`warp` ベース）と静的アセットを同梱した構成。ローカル開発や VPS / リバースプロキシ（Nginx / Cloudflare 等）背後での常駐運用に使用。
-   - 起動例: `tamatsuzura-server --port 8080 --db-path /var/lib/tamatsuzura/tamatsuzura.sqlite3 --busy-timeout-ms 5000`（環境変数 `PORT` / `TAMATSUZURA_DB_PATH` / `TAMATSUZURA_DB_BUSY_TIMEOUT_MS` も使用可能）。
+   - 起動例: `tamatsuzura-server --host 127.0.0.1 --port 8080 --db-path /var/lib/tamatsuzura/tamatsuzura.sqlite3 --busy-timeout-ms 5000`（環境変数 `PORT` / `TAMATSUZURA_BIND_HOST` / `TAMATSUZURA_DB_PATH` / `TAMATSUZURA_DB_BUSY_TIMEOUT_MS` / `TAMATSUZURA_SQLITE_JOURNAL_MODE` も使用可能）。
 
 ---
 

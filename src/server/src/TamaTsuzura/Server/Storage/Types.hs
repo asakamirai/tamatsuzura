@@ -6,6 +6,10 @@
 module TamaTsuzura.Server.Storage.Types
     ( -- * ストレージ接続設定
       StorageTarget(..)
+    , JournalMode(..)
+    , defaultJournalMode
+    , journalModeToSql
+    , parseJournalMode
     , BusyTimeoutMs
     , maxBusyTimeoutMs
     , mkBusyTimeoutMs
@@ -40,10 +44,36 @@ import           TamaTsuzura.Common.Validation (ValidationError)
 -- 単体テスト用途に限りプロセス内限定のインメモリ DB を選択できるようにする。
 data StorageTarget
     = StorageFile !OsPath
-      -- ^ ファイルベース SQLite データベース (WAL モード適用対象)
+      -- ^ ファイルベース SQLite データベース
     | StorageMemory
       -- ^ インメモリ SQLite データベース (@:memory:@、接続単位で揮発)
     deriving (Eq, Show)
+
+-- | SQLite ファイル DB のジャーナルモード。
+-- 通常運用では高い読み取り並行性を持つ 'JournalWal' を既定とし、
+-- WAL 共有メモリ (-shm) が使えない NFS 等の共有レンタルサーバ向けに 'JournalDelete' を選択できる。
+data JournalMode
+    = JournalWal
+      -- ^ Write-Ahead Logging モード (既定値)
+    | JournalDelete
+      -- ^ 従来型ロールバックジャーナルモード (NFS 互換)
+    deriving (Eq, Show)
+
+-- | 既定の SQLite ジャーナルモード ('JournalWal')。
+defaultJournalMode :: JournalMode
+defaultJournalMode = JournalWal
+
+-- | 'JournalMode' を SQLite PRAGMA 用の小文字トークンへ変換する。
+journalModeToSql :: JournalMode -> Text
+journalModeToSql JournalWal    = "wal"
+journalModeToSql JournalDelete = "delete"
+
+-- | 環境変数文字列から 'JournalMode' を解釈する (大文字小文字不問)。
+parseJournalMode :: Text -> Either Text JournalMode
+parseJournalMode raw = case Txt.toLower (Txt.strip raw) of
+    "wal"    -> Right JournalWal
+    "delete" -> Right JournalDelete
+    other    -> Left ("Invalid SQLite journal mode (expected 'wal' or 'delete'): " <> other)
 
 -- | SQLite の @PRAGMA busy_timeout@ に設定するロック待機時間 (ミリ秒、0〜'maxBusyTimeoutMs')。
 -- 負数や極端に長い待機時間による CGI プロセス滞留を防ぐためコンストラクタを非公開とする。
@@ -88,13 +118,16 @@ data StorageConfig = StorageConfig
       -- ^ SQLite データベースの接続先 (ファイルまたはインメモリ)
     , busyTimeoutMs :: !BusyTimeoutMs
       -- ^ ロック競合時の最大待機時間 (ミリ秒)
+    , journalMode   :: !JournalMode
+      -- ^ ファイル DB 適用時の @PRAGMA journal_mode@ (既定: 'JournalWal')
     } deriving (Eq, Show)
 
--- | 指定した 'OsPath' を対象とし、既定の 'defaultBusyTimeoutMs' を用いるストレージ設定を生成する。
+-- | 指定した 'OsPath' を対象とし、既定の 'defaultBusyTimeoutMs' と 'defaultJournalMode' を用いるストレージ設定を生成する。
 defaultStorageConfig :: OsPath -> StorageConfig
 defaultStorageConfig path = StorageConfig
     { target        = StorageFile path
     , busyTimeoutMs = defaultBusyTimeoutMs
+    , journalMode   = defaultJournalMode
     }
 
 -- | テスト用のインメモリ SQLite ストレージ設定を生成する。
@@ -102,6 +135,7 @@ inMemoryStorageConfig :: StorageConfig
 inMemoryStorageConfig = StorageConfig
     { target        = StorageMemory
     , busyTimeoutMs = defaultBusyTimeoutMs
+    , journalMode   = defaultJournalMode
     }
 
 -- | 接続中の SQLite に対して適用されている主要 PRAGMA 設定のスナップショット。

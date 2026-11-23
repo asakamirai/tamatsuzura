@@ -528,6 +528,8 @@ data ApiErrorCode
       -- ^ リソース状態との競合 (ゴミ箱内文書の編集、稼働中文書の完全削除、ユーザー名重複など、HTTP 409)
     | ErrPayloadTooLarge
       -- ^ 本文またはリクエストサイズが上限を超過 (HTTP 413)
+    | ErrRateLimited
+      -- ^ 短時間の認証試行超過によるレート制限・バックオフ (HTTP 429)
     | ErrMethodNotAllowed
       -- ^ 未許可の HTTP メソッド (HTTP 405)
     | ErrInternalServer
@@ -541,6 +543,7 @@ instance ToText ApiErrorCode where
     toText ErrNotFound         = "not_found"
     toText ErrConflict         = "conflict"
     toText ErrPayloadTooLarge  = "payload_too_large"
+    toText ErrRateLimited      = "rate_limited"
     toText ErrMethodNotAllowed = "method_not_allowed"
     toText ErrInternalServer   = "internal_error"
 
@@ -563,6 +566,7 @@ parseApiErrorCode "forbidden"          = Right ErrForbidden
 parseApiErrorCode "not_found"          = Right ErrNotFound
 parseApiErrorCode "conflict"           = Right ErrConflict
 parseApiErrorCode "payload_too_large"  = Right ErrPayloadTooLarge
+parseApiErrorCode "rate_limited"       = Right ErrRateLimited
 parseApiErrorCode "method_not_allowed" = Right ErrMethodNotAllowed
 parseApiErrorCode "internal_error"     = Right ErrInternalServer
 parseApiErrorCode raw                  = Left ("Unknown API error code: " <> raw)

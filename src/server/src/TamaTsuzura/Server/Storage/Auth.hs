@@ -39,13 +39,20 @@ module TamaTsuzura.Server.Storage.Auth
     , deleteUserSessions
     , purgeExpiredSessions
     , purgeExpiredSessionsAt
+      -- * ブルートフォース防御 (CGI 互換 SQLite レート制限)
+    , loginRateLimitBackoffSeconds
+    , checkLoginRateLimit
+    , checkLoginRateLimitAt
+    , recordLoginFailure
+    , recordLoginFailureAt
+    , clearLoginRateLimit
     ) where
 
 import           Control.Monad                     (forM_)
 import           Data.Bifunctor                    (first)
 import           Data.Text                         (Text)
 import qualified Data.Text                         as Txt
-import           Data.Time.Clock                   (NominalDiffTime, UTCTime, addUTCTime, getCurrentTime)
+import           Data.Time.Clock                   (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
 import qualified Data.UUID                         as UUID
 import qualified Data.UUID.V4                      as UUID4
 import           Database.SQLite.Simple            (Only(..))
@@ -818,3 +825,105 @@ decodeCanonicalUsername rawUsername = do
 mapValidationToCorrupted :: Text -> Either ValidationError a -> Either StorageError a
 mapValidationToCorrupted columnName =
     first (\ err -> CorruptedData ("Invalid " <> columnName <> " in database: " <> toText err))
+
+-- | 連続ログイン失敗回数に対する指数バックオフ待機時間 (秒) を返す純粋関数。
+-- 4 回目までは 0 秒、5 回目で 15 秒、以降倍増し最大 900 秒 (15 分) で頭打ちにする。
+loginRateLimitBackoffSeconds :: Int -> Int
+loginRateLimitBackoffSeconds failures
+    | failures < 5 = 0
+    | otherwise    =
+        let exponentVal :: Int
+            exponentVal = min 6 (failures - 5)
+        in  min 900 (15 * (2 ^ exponentVal))
+
+-- | 現在時刻で指定キーのログインレート制限ロック状態を確認する。
+-- ロック中の場合は残り秒数 (@Just retryAfterSeconds@、最小 1 秒) を返す。
+checkLoginRateLimit :: StorageHandle -> Text -> IO (Either StorageError (Maybe Int))
+checkLoginRateLimit handle rateKey = do
+    now <- getCurrentTime
+    checkLoginRateLimitAt handle rateKey now
+
+-- | 明示的な現在時刻で指定キーのログインレート制限ロック状態を確認する (決定論テスト向け)。
+checkLoginRateLimitAt :: StorageHandle -> Text -> UTCTime -> IO (Either StorageError (Maybe Int))
+checkLoginRateLimitAt handle rateKey now =
+    catchSqliteErrors $
+        withReadTransaction handle.connection $ do
+            rows <- SQLite.query
+                handle.connection
+                "SELECT locked_until FROM auth_rate_limits WHERE rate_key = ?"
+                (Only rateKey)
+                :: IO [Only Text]
+            pure $ case rows of
+                [] -> Right Nothing
+                [Only rawLockedUntil] ->
+                    case parseSqliteUtcTime rawLockedUntil of
+                        Left err -> Left err
+                        Right lockedUntil
+                            | lockedUntil > now ->
+                                let remaining :: Int
+                                    remaining = max 1 (ceiling (diffUTCTime lockedUntil now))
+                                in  Right (Just remaining)
+                            | otherwise -> Right Nothing
+                _ -> Left (CorruptedData ("Duplicate auth_rate_limits key: " <> rateKey))
+
+-- | ログイン失敗を記録し、最新の連続失敗回数と指数バックオフを SQLite へ永続化する。
+-- 24 時間以上更新のない古いレート制限レコードも同一トランザクション内で掃除する。
+recordLoginFailure :: StorageHandle -> Text -> IO (Either StorageError Int)
+recordLoginFailure handle rateKey = do
+    now <- getCurrentTime
+    recordLoginFailureAt handle rateKey now
+
+-- | 明示的な現在時刻でログイン失敗を記録する (決定論テスト向け)。
+recordLoginFailureAt :: StorageHandle -> Text -> UTCTime -> IO (Either StorageError Int)
+recordLoginFailureAt handle rateKey now =
+    let nowTrunc :: UTCTime
+        nowTrunc = truncateToMicros now
+
+        staleCutoff :: Text
+        staleCutoff = formatSqliteUtcTime (addUTCTime (-86400) nowTrunc)
+    in  catchSqliteErrors $
+            withImmediateTransaction handle.connection $ do
+                SQLite.execute
+                    handle.connection
+                    "DELETE FROM auth_rate_limits WHERE updated_at < ?"
+                    (Only staleCutoff)
+                rows <- SQLite.query
+                    handle.connection
+                    "SELECT failure_count FROM auth_rate_limits WHERE rate_key = ?"
+                    (Only rateKey)
+                    :: IO [Only Int]
+                let nextCount :: Int
+                    nextCount = case rows of
+                        [Only prev] -> prev + 1
+                        _           -> 1
+
+                    backoffSec :: Int
+                    backoffSec = loginRateLimitBackoffSeconds nextCount
+
+                    lockedUntil :: UTCTime
+                    lockedUntil = addUTCTime (fromIntegral backoffSec) nowTrunc
+                SQLite.execute
+                    handle.connection
+                    "INSERT INTO auth_rate_limits (rate_key, failure_count, locked_until, updated_at)\
+                    \ VALUES (?, ?, ?, ?)\
+                    \ ON CONFLICT(rate_key) DO UPDATE SET\
+                    \   failure_count = excluded.failure_count,\
+                    \   locked_until  = excluded.locked_until,\
+                    \   updated_at    = excluded.updated_at"
+                    ( rateKey
+                    , nextCount
+                    , formatSqliteUtcTime lockedUntil
+                    , formatSqliteUtcTime nowTrunc
+                    )
+                pure (Right backoffSec)
+
+-- | ログイン成功時に指定キーの失敗カウンタ・ロック状態をクリアする。
+clearLoginRateLimit :: StorageHandle -> Text -> IO (Either StorageError ())
+clearLoginRateLimit handle rateKey =
+    catchSqliteErrors $
+        withImmediateTransaction handle.connection $ do
+            SQLite.execute
+                handle.connection
+                "DELETE FROM auth_rate_limits WHERE rate_key = ?"
+                (Only rateKey)
+            pure (Right ())

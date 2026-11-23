@@ -5,13 +5,18 @@ module TamaTsuzura.Server.Static
     , resolveStaticAssetPath
     , contentTypeForOsPath
     , cacheControlForOsPath
+    , formatWeakETag
+    , matchesIfNoneMatch
     ) where
 
 import           Control.Exception               (IOException, try)
 import           Data.ByteString                 (ByteString)
+import qualified Data.ByteString.Char8           as BS8
 import qualified Data.Char                       as Char
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
+import           Data.Time.Clock                 (UTCTime)
+import           Data.Time.Clock.POSIX           (utcTimeToPOSIXSeconds)
 import qualified Network.HTTP.Types              as Http
 import qualified Network.Wai                     as Wai
 import qualified System.Directory.OsPath         as Dir
@@ -19,7 +24,8 @@ import qualified System.OsPath                   as OS
 
 -- | Warp 開発・スタンドアロン運用時に静的アセット (@dist/web/@ 等) を配信するミドルウェア。
 -- @/api@ および @/api/...@ へのリクエストは一切介入せず内側の REST API アプリへ委譲する。
--- パストラバーサルおよびシンボリックリンクによるルート外脱出を厳格に拒否する。
+-- パストラバーサルおよびシンボリックリンクによるルート外脱出を厳格に拒否し、
+-- @ETag@ / @If-None-Match@ による @304 Not Modified@ 条件付き応答に対応する。
 staticFilesMiddleware :: OS.OsPath -> Wai.Middleware
 staticFilesMiddleware rootDir apiApp req respond
     | isApiPath (Wai.pathInfo req) = apiApp req respond
@@ -31,27 +37,50 @@ staticFilesMiddleware rootDir apiApp req respond
             Nothing ->
                 respond notFoundResponse
             Just filePath -> do
+                mEtag <- computeFileETag filePath
                 let mime :: ByteString
                     mime = contentTypeForOsPath filePath
 
                     cacheControl :: ByteString
                     cacheControl = cacheControlForOsPath filePath
 
+                    etagHeaders :: Http.ResponseHeaders
+                    etagHeaders = case mEtag of
+                        Just etag -> [("ETag", etag)]
+                        Nothing   -> []
+
                     headers :: Http.ResponseHeaders
                     headers =
                         [ (Http.hContentType, mime)
                         , (Http.hCacheControl, cacheControl)
                         , ("X-Content-Type-Options", "nosniff")
-                        ]
-                if method == Http.methodHead
-                    then respond (Wai.responseLBS Http.status200 headers "")
-                    else do
-                        -- Wai.responseFile は String ベースの FilePath のみ受け付けるため境界でデコードする
-                        eFilePath <- try (OS.decodeFS filePath) :: IO (Either IOException FilePath)
-                        case eFilePath of
-                            Left _        -> respond notFoundResponse
-                            Right rawPath -> respond (Wai.responseFile Http.status200 headers rawPath Nothing)
+                        ] <> etagHeaders
+
+                    isNotModified :: Bool
+                    isNotModified = case (mEtag, lookup Http.hIfNoneMatch (Wai.requestHeaders req)) of
+                        (Just etag, Just inm) -> matchesIfNoneMatch etag inm
+                        _                     -> False
+                if isNotModified
+                    then respond (Wai.responseLBS Http.status304 ((Http.hCacheControl, cacheControl) : etagHeaders) "")
+                    else if method == Http.methodHead
+                        then respond (Wai.responseLBS Http.status200 headers "")
+                        else do
+                            -- Wai.responseFile は String ベースの FilePath のみ受け付けるため境界でデコードする
+                            eFilePath <- try (OS.decodeFS filePath) :: IO (Either IOException FilePath)
+                            case eFilePath of
+                                Left _        -> respond notFoundResponse
+                                Right rawPath -> respond (Wai.responseFile Http.status200 headers rawPath Nothing)
   where
+    computeFileETag :: OS.OsPath -> IO (Maybe ByteString)
+    computeFileETag path = do
+        eMeta <- try ((,) <$> Dir.getFileSize path <*> Dir.getModificationTime path)
+            :: IO (Either IOException (Integer, UTCTime))
+        pure $ case eMeta of
+            Left _            -> Nothing
+            Right (sz, mtime) ->
+                let micros :: Integer
+                    micros = floor (utcTimeToPOSIXSeconds mtime * 1000000)
+                in  Just (formatWeakETag sz micros)
     method :: Http.Method
     method = Wai.requestMethod req
 
@@ -173,3 +202,26 @@ cacheControlForOsPath path =
                 ".webmanifest" -> "no-cache"
                 _              -> "no-cache"
             Left _    -> "no-cache"
+
+-- | ファイルサイズと更新日時 (マイクロ秒) から Weak @ETag@ ヘッダ値を生成する。
+formatWeakETag :: Integer -> Integer -> ByteString
+formatWeakETag fileSize mtimeMicros =
+    BS8.pack ("W/\"" <> show fileSize <> "-" <> show mtimeMicros <> "\"")
+
+-- | @If-None-Match@ ヘッダ値が指定した @ETag@ と一致するかを RFC 9110 の弱比較で判定する。
+matchesIfNoneMatch :: ByteString -> ByteString -> Bool
+matchesIfNoneMatch targetEtag rawHeader =
+    let normalizedTarget :: ByteString
+        normalizedTarget = stripWeakPrefix (trimSpace targetEtag)
+
+        candidates :: [ByteString]
+        candidates = map trimSpace (BS8.split ',' rawHeader)
+    in  any (\ cand -> cand == "*" || stripWeakPrefix cand == normalizedTarget) candidates
+  where
+    trimSpace :: ByteString -> ByteString
+    trimSpace = BS8.dropWhileEnd Char.isSpace . BS8.dropWhile Char.isSpace
+
+    stripWeakPrefix :: ByteString -> ByteString
+    stripWeakPrefix bs
+        | BS8.isPrefixOf "W/" bs = BS8.drop 2 bs
+        | otherwise              = bs

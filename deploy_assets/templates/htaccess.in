@@ -30,6 +30,11 @@ RewriteRule "^api(/.*)?$" "@PUBLIC_URL_PATH@/api.cgi/api$1" [PT,L]
 # Ensure browsers revalidate the PWA Service Worker and non-hashed app-shell assets
 # so stale JS/HTML is never mixed with a newly deployed Wasm binary.
 <IfModule mod_headers.c>
+  Header always set X-Content-Type-Options "nosniff"
+  Header always set X-Frame-Options "DENY"
+  Header always set Referrer-Policy "no-referrer"
+  Header always set Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+
   <FilesMatch "^(sw\.js|.*\.(html|js|css|wasm|webmanifest))$">
     Header set Cache-Control "no-cache"
   </FilesMatch>

@@ -13,6 +13,7 @@ import qualified Data.Aeson                        as Aeson
 import           Data.ByteString                   (ByteString)
 import qualified Data.ByteString.Char8             as BS8
 import qualified Data.ByteString.Lazy              as LazyBS
+import           Data.Either                       (isLeft)
 import           Data.Maybe                        (fromMaybe)
 import           Data.Text                         (Text)
 import qualified Data.Text                         as Txt
@@ -50,14 +51,18 @@ import           TamaTsuzura.Server.Auth.Cookie
     , RegistrationPolicy(..)
     , buildClearSessionCookieHeader
     , buildClearSessionCookieHeaderWith
+    , buildClearSessionCookieHeaderWithPath
     , buildSessionCookieHeader
     , buildSessionCookieHeaderWith
+    , buildSessionCookieHeaderWithPath
     , cookieNameText
+    , cookiePathText
     , defaultAuthConfig
     , extractSessionTokenFromHeaders
     , extractSessionTokenFromHeadersWith
     , maxCookieNameLength
     , mkCookieName
+    , mkCookiePath
     , parseCookieHeader
     , sessionCookieName
     )
@@ -75,6 +80,7 @@ import           TamaTsuzura.Server.Auth.Middleware
 import           TamaTsuzura.Server.Storage
     ( StorageConfig(..)
     , StorageTarget(..)
+    , defaultJournalMode
     , defaultStorageConfig
     , mkBusyTimeoutMs
     , withStorage
@@ -581,6 +587,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
                 zeroTimeoutApp = mkApplicationWithAuth defaultFastAuthConfig StorageConfig
                     { target        = StorageFile dbPath
                     , busyTimeoutMs = zeroTimeout
+                    , journalMode   = defaultJournalMode
                     }
             resMeLocked <- sendRequest zeroTimeoutApp Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1New)] Nothing
             putMVar releaseLock ()
@@ -613,6 +620,84 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
 
             assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1New)] Nothing
             assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookieDeviceB)] Nothing
+
+    it "enforces auth 16 KiB body limit, login 429 rate-limiting, security headers, CookiePath, and X-Forwarded-Port" $ do
+        -- CookiePath validation & formatting
+        customPath <- mustRight (mkCookiePath "/editor")
+        cookiePathText customPath `shouldBe` "/editor"
+        mkCookiePath "no-leading-slash" `shouldSatisfy` isLeft
+        mkCookiePath "/bad;path" `shouldSatisfy` isLeft
+        tok <- mustRight (mkSessionToken (Txt.replicate 43 "p"))
+        ttl <- mustRight (mkSessionTtlSeconds 600)
+        buildSessionCookieHeaderWithPath defaultAuthConfig.cookieName customPath CookieSecureNever False ttl tok
+            `shouldSatisfy` Txt.isInfixOf "Path=/editor;"
+        buildClearSessionCookieHeaderWithPath defaultAuthConfig.cookieName customPath CookieSecureNever False
+            `shouldSatisfy` Txt.isInfixOf "Path=/editor;"
+
+        -- X-Forwarded-Port origin check
+        let mkPost :: Http.RequestHeaders -> Wai.Request
+            mkPost hdrs =
+                (WaiTest.setPath WaiTest.defaultRequest "/api/documents")
+                    { Wai.requestMethod  = Http.methodPost
+                    , Wai.requestHeaders = hdrs
+                    }
+        validateRequestOrigin True (mkPost
+            [ (Http.hHost, "internal")
+            , ("X-Forwarded-Proto", "https")
+            , ("X-Forwarded-Host", "notes.example.com")
+            , ("X-Forwarded-Port", "8443")
+            , ("Origin", "https://notes.example.com:8443")
+            ]) `shouldBe` Right ()
+        validateRequestOrigin True (mkPost
+            [ (Http.hHost, "internal")
+            , ("X-Forwarded-Proto", "https")
+            , ("X-Forwarded-Host", "notes.example.com")
+            , ("X-Forwarded-Port", "8443")
+            , ("Origin", "https://notes.example.com")
+            ]) `shouldSatisfy` isForbidden
+        -- Reject out-of-range and 64-bit Int wraparound X-Forwarded-Port values (2^64 + 443)
+        validateRequestOrigin True (mkPost
+            [ (Http.hHost, "internal")
+            , ("X-Forwarded-Proto", "https")
+            , ("X-Forwarded-Host", "notes.example.com")
+            , ("X-Forwarded-Port", "18446744073709552059")
+            , ("Origin", "https://notes.example.com")
+            ]) `shouldSatisfy` isForbidden
+        validateRequestOrigin True (mkPost
+            [ (Http.hHost, "internal")
+            , ("X-Forwarded-Proto", "https")
+            , ("X-Forwarded-Host", "notes.example.com")
+            , ("X-Forwarded-Port", "65536")
+            , ("Origin", "https://notes.example.com")
+            ]) `shouldSatisfy` isForbidden
+
+        -- Security headers, 16 KiB auth body limit, and 429 brute-force backoff
+        withFastTestApp defaultFastAuthConfig { trustProxyHeaders = True, cookiePath = customPath } $ \ app _ -> do
+            resHealthHttps <- sendRequest app Http.methodGet "/api/health" [("X-Forwarded-Proto", "https")] Nothing
+            assertStatusCode 200 resHealthHttps
+            let hdrs = WaiTest.simpleHeaders resHealthHttps
+            lookup "X-Content-Type-Options" hdrs `shouldBe` Just "nosniff"
+            lookup "X-Frame-Options" hdrs `shouldBe` Just "DENY"
+            lookup "Referrer-Policy" hdrs `shouldBe` Just "no-referrer"
+            lookup "Content-Security-Policy" hdrs `shouldSatisfy` maybe False (BS8.isInfixOf "'wasm-unsafe-eval'")
+            lookup "Strict-Transport-Security" hdrs `shouldSatisfy` maybe False (BS8.isInfixOf "max-age=")
+
+            -- Oversized auth body (>16 KiB) rejected with 413
+            let hugeAuthBody :: LazyBS.ByteString
+                hugeAuthBody = "{\"username\":\"alice\",\"password\":\"" <> LazyBS.replicate 20000 97 <> "\"}"
+            resHuge <- sendRequest app Http.methodPost "/api/auth/login" [] (Just hugeAuthBody)
+            assertStatusCode 413 resHuge
+
+            -- 5 failed logins -> 6th returns 429 Too Many Requests with Retry-After
+            mapM_ (\ _ -> do
+                r <- sendRequest app Http.methodPost "/api/auth/login" [] (Just "{\"username\":\"brute_user\",\"password\":\"wrong-pass\"}")
+                assertStatusCode 401 r
+                ) ([1 .. 5] :: [Int])
+            resLocked <- sendRequest app Http.methodPost "/api/auth/login" [] (Just "{\"username\":\"brute_user\",\"password\":\"wrong-pass\"}")
+            assertStatusCode 429 resLocked
+            lookup "Retry-After" (WaiTest.simpleHeaders resLocked) `shouldSatisfy` maybe False (not . BS8.null)
+            lockedErr <- decodeBody resLocked :: IO ApiError
+            lockedErr.code `shouldBe` ErrRateLimited
 
 csrfAndIsolationSpec :: Spec
 csrfAndIsolationSpec = describe "CSRF enforcement, Origin check, and multi-user API isolation" $ do
@@ -763,6 +848,7 @@ walNonBlockingMeSpec = describe "CGI/WAL non-blocking read on authenticated GET 
                 noWaitCfg = StorageConfig
                     { target        = StorageFile dbPath
                     , busyTimeoutMs = zeroTimeout
+                    , journalMode   = defaultJournalMode
                     }
 
                 noWaitApp :: Wai.Application

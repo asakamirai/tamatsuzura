@@ -159,6 +159,29 @@ if [ "${#COOKIE_NAME}" -gt 64 ]; then
   die "COOKIE_NAME must be at most 64 characters (got length ${#COOKIE_NAME})"
 fi
 
+COOKIE_PATH="${COOKIE_PATH:-/}"
+validate_no_single_quote_or_newline "COOKIE_PATH" "${COOKIE_PATH}"
+if [ "${#COOKIE_PATH}" -gt 128 ]; then
+  die "COOKIE_PATH must be at most 128 characters (got length ${#COOKIE_PATH})"
+fi
+if [[ ! "${COOKIE_PATH}" =~ ^/[[:graph:]]*$ ]] || [[ "${COOKIE_PATH}" == *';'* ]] || [[ "${COOKIE_PATH}" == *"'"* ]]; then
+  die "COOKIE_PATH must start with '/' and contain only printable ASCII characters without whitespace, semicolons, or single quotes (got: ${COOKIE_PATH})"
+fi
+lower_cookie_name="$(printf '%s' "${COOKIE_NAME}" | tr '[:upper:]' '[:lower:]')"
+case "${lower_cookie_name}" in
+  __host-*)
+    if [ "${COOKIE_PATH}" != "/" ]; then
+      die "COOKIE_NAME with __Host- prefix requires COOKIE_PATH=\"/\" (got: ${COOKIE_PATH})"
+    fi
+    ;;
+esac
+
+SQLITE_JOURNAL_MODE="${SQLITE_JOURNAL_MODE:-wal}"
+case "${SQLITE_JOURNAL_MODE}" in
+  wal | delete) ;;
+  *) die "SQLITE_JOURNAL_MODE must be 'wal' or 'delete' (got: ${SQLITE_JOURNAL_MODE})" ;;
+esac
+
 if [ "${USE_HTTPS}" = "true" ]; then
   cookie_secure="always"
   case "${PUBLIC_ORIGIN}" in
@@ -167,7 +190,6 @@ if [ "${USE_HTTPS}" = "true" ]; then
   esac
 else
   cookie_secure="never"
-  lower_cookie_name="$(printf '%s' "${COOKIE_NAME}" | tr '[:upper:]' '[:lower:]')"
   case "${lower_cookie_name}" in
     __host-* | __secure-*)
       die "COOKIE_NAME with __Host- or __Secure- prefix cannot be used when USE_HTTPS=false"
@@ -285,6 +307,20 @@ echo "    Registration:       ${ALLOW_REGISTRATION}"
 echo "    Cookie:             ${COOKIE_NAME} (Secure=${cookie_secure}, TTL=${SESSION_TTL_SECONDS}s)"
 echo "    Permissions:        ${PERMISSION_PRESET} (internal ${INTERNAL_DIR_MODE}/${INTERNAL_EXEC_MODE}, data ${DATA_DIR_MODE}/${DATA_FILE_MODE}, public ${PUBLIC_DIR_MODE}/${PUBLIC_FILE_MODE}/${PUBLIC_EXEC_MODE})"
 
+replace_all_literal() {
+  local haystack="$1"
+  local needle="$2"
+  local replacement="$3"
+  [ -n "${needle}" ] || { printf '%s' "${haystack}"; return; }
+  local result=""
+  local rest="${haystack}"
+  while [[ "${rest}" == *"${needle}"* ]]; do
+    result+="${rest%%"${needle}"*}${replacement}"
+    rest="${rest#*"${needle}"}"
+  done
+  printf '%s' "${result}${rest}"
+}
+
 render_template() {
   local tpl="$1"
   local dest="$2"
@@ -294,7 +330,7 @@ render_template() {
   local content
   content="$(cat "${tpl}")"
   while [ "$#" -gt 0 ]; do
-    content="${content//"$1"/"$2"}"
+    content="$(replace_all_literal "${content}" "$1" "$2")"
     shift 2
   done
 
@@ -339,17 +375,35 @@ fi
 
 info "Installing static client assets"
 run mkdir -p "${public_dir}"
+manifest_file="${internal_dir}/.tamatsuzura-assets.manifest"
+if [ -f "${manifest_file}" ]; then
+  info "Cleaning up stale managed static assets from previous deployment"
+  while IFS= read -r prev_asset; do
+    [ -n "${prev_asset}" ] || continue
+    case "${prev_asset}" in
+      /* | *..* | .htaccess | api.cgi) continue ;;
+    esac
+    if [ ! -e "${web_src}/${prev_asset}" ] && [ -f "${public_dir}/${prev_asset}" ]; then
+      run rm -f -- "${public_dir}/${prev_asset}"
+    fi
+  done <"${manifest_file}"
+fi
 run cp -R "${web_src}/." "${public_dir}/"
 
 info "Applying permissions to installed public assets"
 run chmod "${PUBLIC_DIR_MODE}" "${public_dir}"
 if [ "${DRY_RUN}" = "1" ]; then
   echo "    [dry-run] chmod ${PUBLIC_DIR_MODE} (dirs) / ${PUBLIC_FILE_MODE} (files) for copied client assets under ${public_dir}"
+  echo "    [dry-run] write asset manifest ${manifest_file}"
 else
   while IFS= read -r rel_dir; do
     chmod "${PUBLIC_DIR_MODE}" "${public_dir}/${rel_dir#./}" ||
       warn "Could not chmod directory: ${public_dir}/${rel_dir#./}"
   done < <(cd "${web_src}" && find . -mindepth 1 -type d)
+
+  (cd "${web_src}" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) >"${manifest_file}.new"
+  chmod "${DATA_FILE_MODE}" "${manifest_file}.new"
+  mv "${manifest_file}.new" "${manifest_file}"
 
   while IFS= read -r rel_file; do
     chmod "${PUBLIC_FILE_MODE}" "${public_dir}/${rel_file#./}" ||
@@ -361,10 +415,12 @@ info "Generating api.cgi and .htaccess"
 render_template "${api_cgi_tpl}" "${public_dir}/api.cgi" "${PUBLIC_EXEC_MODE}" \
   '@DB_PATH@' "${db_path}" \
   '@DB_BUSY_TIMEOUT_MS@' "${DB_BUSY_TIMEOUT_MS}" \
+  '@SQLITE_JOURNAL_MODE@' "${SQLITE_JOURNAL_MODE}" \
   '@ALLOW_REGISTRATION@' "${ALLOW_REGISTRATION}" \
   '@SESSION_TTL_SECONDS@' "${SESSION_TTL_SECONDS}" \
   '@COOKIE_SECURE@' "${cookie_secure}" \
   '@COOKIE_NAME@' "${COOKIE_NAME}" \
+  '@COOKIE_PATH@' "${COOKIE_PATH}" \
   '@TRUST_PROXY_HEADERS@' "${TRUST_PROXY_HEADERS}" \
   '@INTERNAL_DIR@' "${internal_dir}" \
   '@CGI_BIN_PATH@' "${cgi_bin_path}"
