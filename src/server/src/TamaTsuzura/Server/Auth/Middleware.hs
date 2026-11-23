@@ -7,12 +7,15 @@
 module TamaTsuzura.Server.Auth.Middleware
     ( -- * 定数
       csrfHeaderName
+    , clientIpInternalHeaderName
       -- * HTTPS・Cookie・キャッシュ・Origin・セキュリティヘッダ検証ミドルウェア
     , isRequestHttps
+    , resolveClientIp
     , normalizeCookieHeadersMiddleware
     , normalizeRequestSecurityMiddleware
     , noStoreCacheMiddleware
     , securityHeadersMiddleware
+    , securityHeadersMiddlewareWith
     , defaultContentSecurityPolicy
     , validateRequestOrigin
     , originCheckMiddleware
@@ -34,7 +37,9 @@ import           Data.ByteString                  (ByteString)
 import qualified Data.ByteString                  as BS
 import qualified Data.ByteString.Char8            as BS8
 import qualified Data.Char                        as Char
+import           Data.Maybe                       (fromMaybe)
 import           Data.Text                        (Text)
+import qualified Data.Text                        as Txt
 import qualified Data.Text.Encoding               as TxtEnc
 import qualified Data.Text.IO                     as TxtIO
 import           Data.Time.Clock                  (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
@@ -83,6 +88,82 @@ import           Text.Read                        (readMaybe)
 csrfHeaderName :: Http.HeaderName
 csrfHeaderName = "X-CSRF-Token"
 
+-- | ミドルウェアで正規化したクライアント IP を Servant ハンドラへ渡すための内部ヘッダ名。
+-- 'normalizeRequestSecurityMiddleware' がクライアント送信値を必ず除去して上書きするため、スプーフィング不可。
+clientIpInternalHeaderName :: Http.HeaderName
+clientIpInternalHeaderName = "X-TamaTsuzura-Client-IP"
+
+-- | リクエストの送信元 IP アドレスを解決する。
+-- @trustProxyHeaders@ が 'True' の場合は、最後の @X-Forwarded-For@ ヘッダの**最右**エントリ
+-- （Nginx / Apache / ALB 等のリバースプロキシが実接続元を末尾へ追記するため、クライアント偽装値より安全）を優先し、
+-- それ以外は 'Wai.remoteHost' のホスト部 (ポート番号除去済み) を返す。
+resolveClientIp :: Bool -> Wai.Request -> Text
+resolveClientIp trustProxyHeaders req =
+    let mForwarded :: Maybe Text
+        mForwarded
+            | trustProxyHeaders =
+                case lastForwardedValue "X-Forwarded-For" (Wai.requestHeaders req) of
+                    Just raw -> parseValidatedIp (TxtEnc.decodeLatin1 raw)
+                    Nothing  -> Nothing
+            | otherwise = Nothing
+
+        remoteText :: Text
+        remoteText = stripSockAddrPort (Txt.pack (show (Wai.remoteHost req)))
+    in  fromMaybe "unknown" (mForwarded <|> parseValidatedIp remoteText)
+  where
+    lastForwardedValue :: Http.HeaderName -> Http.RequestHeaders -> Maybe ByteString
+    lastForwardedValue hdrName hdrs =
+        case reverse (lookupAll hdrName hdrs) of
+            []        -> Nothing
+            (lastVal : _) ->
+                let parts :: [ByteString]
+                    parts = filter (not . BS.null) (map trimAsciiBS (BS8.split ',' lastVal))
+                in  case reverse parts of
+                        (p : _) -> Just p
+                        []      -> Nothing
+
+    stripSockAddrPort :: Text -> Text
+    stripSockAddrPort raw
+        | Txt.isPrefixOf "[" raw =
+            -- IPv6: "[::1]:12345" -> "::1"
+            let inner :: Text
+                inner = Txt.drop 1 raw
+            in  fst (Txt.breakOn "]" inner)
+        | Txt.count ":" raw == 1 =
+            -- IPv4:port: "127.0.0.1:12345" -> "127.0.0.1"
+            fst (Txt.breakOn ":" raw)
+        | otherwise =
+            -- Bare IPv4 or bare IPv6 (e.g. "2001:db8::1")
+            raw
+
+    parseValidatedIp :: Text -> Maybe Text
+    parseValidatedIp raw =
+        let host :: Text
+            host = Txt.toLower (Txt.strip (stripSockAddrPort (Txt.strip raw)))
+        in  if not (Txt.null host) && Txt.length host <= 64 && (isLikelyIpv4 host || isLikelyIpv6 host)
+                then Just host
+                else Nothing
+
+    isLikelyIpv4 :: Text -> Bool
+    isLikelyIpv4 txt =
+        let octets :: [Text]
+            octets = Txt.splitOn "." txt
+        in  length octets == 4 && all isValidOctet octets
+      where
+        isValidOctet :: Text -> Bool
+        isValidOctet o =
+            not (Txt.null o)
+                && Txt.length o <= 3
+                && Txt.all Char.isDigit o
+                && case readMaybe (Txt.unpack o) :: Maybe Int of
+                    Just n  -> n >= 0 && n <= 255
+                    Nothing -> False
+
+    isLikelyIpv6 :: Text -> Bool
+    isLikelyIpv6 txt =
+        Txt.count ":" txt >= 2
+            && Txt.all (\ c -> Char.isHexDigit c || c == ':' || c == '.') txt
+
 -- | リクエストが HTTPS 経由であるかを判定する。
 -- @trustProxyHeaders@ が 'True' の場合に限り @X-Forwarded-Proto@ の先頭要素も参照する。
 isRequestHttps :: Bool -> Wai.Request -> Bool
@@ -113,12 +194,19 @@ normalizeCookieHeadersMiddleware app req =
     origHeaders :: Http.RequestHeaders
     origHeaders = Wai.requestHeaders req
 
--- | リバースプロキシ設定を考慮した HTTPS 判定結果を 'Wai.isSecure' へ正規化するミドルウェア。
--- Servant の 'Servant.IsSecure' 結合子が Warp / CGI / プロキシ配下のいずれでも
--- 一貫した HTTPS 判定を得られるようにする。
+-- | リバースプロキシ設定を考慮した HTTPS 判定結果と信頼済みクライアント IP を
+-- リクエストへ正規化するミドルウェア。クライアントから偽装送信された内部 IP ヘッダは必ず除去する。
 normalizeRequestSecurityMiddleware :: Bool -> Wai.Middleware
 normalizeRequestSecurityMiddleware trustProxyHeaders app req =
-    app req { Wai.isSecure = isRequestHttps trustProxyHeaders req }
+    let clientIpBytes :: ByteString
+        clientIpBytes = TxtEnc.encodeUtf8 (resolveClientIp trustProxyHeaders req)
+
+        strippedHeaders :: Http.RequestHeaders
+        strippedHeaders = filter (\ (name, _) -> name /= clientIpInternalHeaderName) (Wai.requestHeaders req)
+    in  app req
+            { Wai.isSecure       = isRequestHttps trustProxyHeaders req
+            , Wai.requestHeaders = (clientIpInternalHeaderName, clientIpBytes) : strippedHeaders
+            }
 
 -- | すべての API レスポンスへ @Cache-Control: no-store@ を付与するミドルウェア。
 -- セッション Cookie・CSRF トークンおよび認証済みユーザーの個人文書が中間プロキシや
@@ -136,22 +224,33 @@ noStoreCacheMiddleware app req respond =
 -- 外部スクリプト・フレーム埋め込み・プラグインを遮断する)。
 defaultContentSecurityPolicy :: ByteString
 defaultContentSecurityPolicy =
-    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+
+-- | 既定設定 (@includeSubDomains@ 無効) で基本的なセキュリティヘッダを付与するミドルウェア。
+securityHeadersMiddleware :: Wai.Middleware
+securityHeadersMiddleware = securityHeadersMiddlewareWith False
 
 -- | すべての HTTP レスポンスへ基本的なセキュリティヘッダ (CSP, X-Content-Type-Options,
 -- X-Frame-Options, Referrer-Policy、および HTTPS 時の Strict-Transport-Security) を付与する。
-securityHeadersMiddleware :: Wai.Middleware
-securityHeadersMiddleware app req respond =
+-- 共有ホスティングでの他サブドメイン副作用を防ぐため、@includeSubDomains@ は明示指定時のみ付与する。
+securityHeadersMiddlewareWith :: Bool -> Wai.Middleware
+securityHeadersMiddlewareWith includeSubDomains app req respond =
     app req $ \ res ->
         respond (Wai.mapResponseHeaders addMissingHeaders res)
   where
+    hstsValue :: ByteString
+    hstsValue =
+        if includeSubDomains
+            then "max-age=31536000; includeSubDomains"
+            else "max-age=31536000"
+
     baseHeaders :: Http.ResponseHeaders
     baseHeaders =
         [ ("Content-Security-Policy", defaultContentSecurityPolicy)
         , ("X-Content-Type-Options", "nosniff")
         , ("X-Frame-Options", "DENY")
         , ("Referrer-Policy", "no-referrer")
-        ] <> [("Strict-Transport-Security", "max-age=31536000; includeSubDomains") | Wai.isSecure req]
+        ] <> [("Strict-Transport-Security", hstsValue) | Wai.isSecure req]
 
     addMissingHeaders :: Http.ResponseHeaders -> Http.ResponseHeaders
     addMissingHeaders existing =

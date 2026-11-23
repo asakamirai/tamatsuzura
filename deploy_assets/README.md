@@ -54,6 +54,7 @@ vi deploy_assets/deploy.conf
 | `DB_BUSY_TIMEOUT_MS` | SQLite `busy_timeout` ミリ秒（`0..300000`、既定 `5000`） |
 | `SQLITE_JOURNAL_MODE` | SQLite ジャーナルモード（`wal` または `delete`、既定 `wal`。WAL 非対応 NFS 等では `delete`） |
 | `TRUST_PROXY_HEADERS` | リバースプロキシの `X-Forwarded-*` ヘッダ信頼（`true` / `false`） |
+| `HSTS_INCLUDE_SUBDOMAINS` | HTTPS 時の HSTS へ `includeSubDomains` を付与するか（`true` / `false`、共有ドメイン副作用防止のため既定 `false`） |
 | `PERMISSION_PRESET` | `own`（suexec 等で自アカウント実行、既定）または `other`（Web サーバ別ユーザ実行） |
 
 ### 2. ビルドとバンドル作成 (開発環境)

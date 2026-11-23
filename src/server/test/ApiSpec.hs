@@ -88,6 +88,7 @@ import           TamaTsuzura.Server.Config
     , envCookieSecure
     , envDbBusyTimeoutMs
     , envDbPath
+    , envHstsIncludeSubDomains
     , envHttps
     , envPort
     , envRequestScheme
@@ -168,12 +169,16 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
             , (envCookieSecure, "always")
             , (envCookieName, "editor_prod_session")
             , (envTrustProxyHeaders, "true")
+            , (envHstsIncludeSubDomains, "true")
             ]
         customResolved.registrationPolicy `shouldBe` RegistrationClosed
         sessionTtlSecondsValue customResolved.sessionTtl `shouldBe` 3600
         customResolved.cookieSecureMode `shouldBe` CookieSecureAlways
         cookieNameText customResolved.cookieName `shouldBe` "editor_prod_session"
         customResolved.trustProxyHeaders `shouldBe` True
+        customResolved.hstsIncludeSubDomains `shouldBe` True
+        defaultAuthConfig.hstsIncludeSubDomains `shouldBe` False
+        resolveAuthConfig [(envHstsIncludeSubDomains, "invalid")] `shouldSatisfy` isLeft
 
         neverResolved <- mustRight $ resolveAuthConfig [(envCookieSecure, "never")]
         neverResolved.cookieSecureMode `shouldBe` CookieSecureNever

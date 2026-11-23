@@ -51,6 +51,9 @@ run_in_docker() {
     if [ -n "${TAMATSUZURA_TRUST_PROXY_HEADERS+x}" ]; then
       docker_env_args+=(-e "TAMATSUZURA_TRUST_PROXY_HEADERS=${TAMATSUZURA_TRUST_PROXY_HEADERS}")
     fi
+    if [ -n "${TAMATSUZURA_HSTS_INCLUDE_SUBDOMAINS+x}" ]; then
+      docker_env_args+=(-e "TAMATSUZURA_HSTS_INCLUDE_SUBDOMAINS=${TAMATSUZURA_HSTS_INCLUDE_SUBDOMAINS}")
+    fi
     if [ -n "${TAMATSUZURA_SQLITE_JOURNAL_MODE+x}" ]; then
       docker_env_args+=(-e "TAMATSUZURA_SQLITE_JOURNAL_MODE=${TAMATSUZURA_SQLITE_JOURNAL_MODE}")
     fi

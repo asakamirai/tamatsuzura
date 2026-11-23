@@ -47,8 +47,12 @@ DB_BUSY_TIMEOUT_MS=5000
 # Use "delete" on NFS / shared filesystems that do not support WAL -shm files.
 SQLITE_JOURNAL_MODE="wal"
 
-# Trust X-Forwarded-Proto / X-Forwarded-Host / X-Forwarded-Port headers from a reverse proxy (true / false).
+# Trust X-Forwarded-Proto / X-Forwarded-Host / X-Forwarded-Port / X-Forwarded-For headers from a reverse proxy (true / false).
 TRUST_PROXY_HEADERS=false
+
+# Include "; includeSubDomains" in Strict-Transport-Security when USE_HTTPS=true (true / false; default: false).
+# Keep false on shared hosting unless every subdomain under your domain supports HTTPS.
+HSTS_INCLUDE_SUBDOMAINS=false
 
 # Permission preset for the hosting environment:
 #   own   : CGI runs as your own account (e.g. suexec). Tightest permissions (default).

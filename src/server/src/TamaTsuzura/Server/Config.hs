@@ -24,6 +24,7 @@ module TamaTsuzura.Server.Config
     , envCookieName
     , envCookiePath
     , envTrustProxyHeaders
+    , envHstsIncludeSubDomains
     , envHttps
     , envRequestScheme
     , defaultDbRelativePath
@@ -161,9 +162,13 @@ envCookieName = "TAMATSUZURA_COOKIE_NAME"
 envCookiePath :: String
 envCookiePath = "TAMATSUZURA_COOKIE_PATH"
 
--- | リバースプロキシの @X-Forwarded-Proto@ / @X-Forwarded-Host@ / @X-Forwarded-Port@ を信頼するか (@true@ / @false@、既定 @false@) を指定する環境変数名。
+-- | リバースプロキシの @X-Forwarded-Proto@ / @X-Forwarded-Host@ / @X-Forwarded-Port@ / @X-Forwarded-For@ を信頼するか (@true@ / @false@、既定 @false@) を指定する環境変数名。
 envTrustProxyHeaders :: String
 envTrustProxyHeaders = "TAMATSUZURA_TRUST_PROXY_HEADERS"
+
+-- | HSTS ヘッダへ @includeSubDomains@ を付与するか (@true@ / @false@、既定 @false@) を指定する環境変数名。
+envHstsIncludeSubDomains :: String
+envHstsIncludeSubDomains = "TAMATSUZURA_HSTS_INCLUDE_SUBDOMAINS"
 
 -- | CGI/1.1 環境で HTTPS 接続を示す標準環境変数名 (@on@ / @1@)。
 envHttps :: String
@@ -324,14 +329,16 @@ resolveAuthConfig envList = do
     ckPath    <- resolveCookiePath (lookup envCookiePath envList)
     validateCookiePrefixCompatibility secMode ckName ckPath
     trustHdrs <- resolveTrustProxy (lookup envTrustProxyHeaders envList)
+    hstsSub   <- resolveHstsSubDomains (lookup envHstsIncludeSubDomains envList)
     Right AuthConfig
-        { registrationPolicy = regPolicy
-        , sessionTtl         = ttl
-        , cookieSecureMode   = secMode
-        , cookieName         = ckName
-        , cookiePath         = ckPath
-        , passwordHashParams = defaultPasswordHashParams
-        , trustProxyHeaders  = trustHdrs
+        { registrationPolicy    = regPolicy
+        , sessionTtl            = ttl
+        , cookieSecureMode      = secMode
+        , cookieName            = ckName
+        , cookiePath            = ckPath
+        , passwordHashParams    = defaultPasswordHashParams
+        , trustProxyHeaders     = trustHdrs
+        , hstsIncludeSubDomains = hstsSub
         }
   where
     validateCookiePrefixCompatibility :: CookieSecureMode -> CookieName -> CookiePath -> Either Text ()
@@ -410,6 +417,10 @@ resolveAuthConfig envList = do
     resolveTrustProxy :: Maybe String -> Either Text Bool
     resolveTrustProxy Nothing    = Right defaultAuthConfig.trustProxyHeaders
     resolveTrustProxy (Just raw) = parseBoolEnv envTrustProxyHeaders raw
+
+    resolveHstsSubDomains :: Maybe String -> Either Text Bool
+    resolveHstsSubDomains Nothing    = Right defaultAuthConfig.hstsIncludeSubDomains
+    resolveHstsSubDomains (Just raw) = parseBoolEnv envHstsIncludeSubDomains raw
 
 -- | CLI 引数と環境変数一覧から Warp サーバ設定を解決する。
 -- 同一項目が双方にある場合は CLI 引数を優先し、未指定項目は安全な既定値を用いる。

@@ -73,6 +73,7 @@ import           TamaTsuzura.Server.Storage.Auth
     , changeUserPasswordAndRotateSession
     , checkLoginRateLimit
     , checkLoginRateLimitAt
+    , checkRateLimitsAt
     , clearLoginRateLimit
     , createSession
     , createSessionWith
@@ -94,8 +95,10 @@ import           TamaTsuzura.Server.Storage.Auth
     , purgeExpiredRateLimitsAt
     , purgeExpiredSessions
     , purgeExpiredSessionsAt
+    , rateLimitBackoffSecondsWithThreshold
     , recordLoginFailure
     , recordLoginFailureAt
+    , recordRateLimitFailureWithThresholdAt
     , sessionTtlSecondsValue
     , touchSessionAt
     , updateUserDisplayName
@@ -644,6 +647,14 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             mapM_ (\ _ -> mustRight =<< withStorage cfg (\ h -> recordLoginFailureAt h "login:recent_u" tBase)) ([1 .. 4] :: [Int])
             recentLocked <- mustRight =<< withStorage cfg (\ h -> checkLoginRateLimitAt h "login:recent_u" tBase)
             recentLocked `shouldSatisfy` isJust
+            -- checkRateLimitsAt returns the maximum retry-after across multiple keys and supports custom thresholds
+            rateLimitBackoffSecondsWithThreshold 20 19 `shouldBe` 0
+            rateLimitBackoffSecondsWithThreshold 20 20 `shouldBe` 15
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThresholdAt h 1 "login:multi_a" tBase)
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThresholdAt h 1 "login:multi_b" tBase)
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThresholdAt h 1 "login:multi_b" tBase)
+            maxRetry <- mustRight =<< withStorage cfg (\ h -> checkRateLimitsAt h ["login:multi_a", "login:multi_b"] tBase)
+            maxRetry `shouldBe` Just 30
 
             -- purge-trash removes old trashed docs while keeping recent trashed and active docs
             mU17 <- mustRight =<< withStorage cfg (\ h -> getUserByUsername h =<< either (fail . show) pure (mkUsername "m17_admin_u"))

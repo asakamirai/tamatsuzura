@@ -200,11 +200,13 @@ type AuthApi
     =      "register"
         :> IsSecure
         :> Header "Cookie" RawCookieHeader
+        :> Header "X-TamaTsuzura-Client-IP" Text
         :> ReqBody '[JSON] RegisterRequest
         :> PostCreated '[JSON] (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
       :<|> "login"
         :> IsSecure
         :> Header "Cookie" RawCookieHeader
+        :> Header "X-TamaTsuzura-Client-IP" Text
         :> ReqBody '[JSON] LoginRequest
         :> Post '[JSON] (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
       :<|> "logout"
@@ -223,6 +225,7 @@ type AuthApi
       :<|> "password"
         :> SessionCsrfAuth
         :> IsSecure
+        :> Header "X-TamaTsuzura-Client-IP" Text
         :> ReqBody '[JSON] ChangePasswordRequest
         :> Put '[JSON] (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
       :<|> "sessions"

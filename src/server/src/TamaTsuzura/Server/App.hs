@@ -32,6 +32,7 @@ import qualified Data.ByteString                  as BS
 import qualified Data.ByteString.Char8            as BS8
 import qualified Data.Char                        as Char
 import           Data.IORef                       (IORef, atomicModifyIORef', newIORef)
+import           Data.Maybe                       (fromMaybe)
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
 import qualified Data.Text.IO                     as TxtIO
@@ -132,6 +133,7 @@ import           TamaTsuzura.Server.Auth.Middleware
     , normalizeRequestSecurityMiddleware
     , originCheckMiddleware
     , securityHeadersMiddleware
+    , securityHeadersMiddlewareWith
     , sessionAuthHandlerWith
     )
 import           TamaTsuzura.Server.Config
@@ -156,13 +158,14 @@ import           TamaTsuzura.Server.Storage.Auth
     , StoredSession(..)
     , StoredUser(..)
     , changeUserPasswordAndRotateSession
-    , checkLoginRateLimit
+    , checkRateLimits
     , clearLoginRateLimit
     , deleteUserSessions
     , getUserById
     , getUserByUsername
     , logoutSession
     , recordLoginFailure
+    , recordRateLimitFailureWithThreshold
     , registerUserWithSession
     , rotateLoginSession
     , updateUserDisplayName
@@ -194,7 +197,7 @@ mkApplication = mkApplicationWithAuth defaultAuthConfig
 mkApplicationWithAuth :: AuthConfig -> StorageConfig -> Wai.Application
 mkApplicationWithAuth authCfg storageCfg =
     normalizeRequestSecurityMiddleware authCfg.trustProxyHeaders
-        . securityHeadersMiddleware
+        . securityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
         . noStoreCacheMiddleware
         . limitRequestBodyMiddleware maxRawRequestBodyBytes maxAuthRequestBodyBytes
         . normalizeErrorResponseMiddleware
@@ -220,7 +223,7 @@ mkWarpApplicationWithAuth Nothing authCfg storageCfg =
     mkApplicationWithAuth authCfg storageCfg
 mkWarpApplicationWithAuth (Just dir) authCfg storageCfg =
     normalizeRequestSecurityMiddleware authCfg.trustProxyHeaders
-        . securityHeadersMiddleware
+        . securityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
         $ staticFilesMiddleware dir (mkApplicationWithAuth authCfg storageCfg)
 
 -- | CGI 環境 (@SCRIPT_NAME@ による @/api@ マウント差分および @HTTPS@ 環境変数の吸収を含む) 向けの
@@ -434,9 +437,10 @@ handleRegister ::
     -> StorageConfig
     -> IsSecure
     -> Maybe RawCookieHeader
+    -> Maybe Text
     -> RegisterRequest
     -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
-handleRegister authCfg storageCfg isSec mCookieHdr req = do
+handleRegister authCfg storageCfg isSec mCookieHdr mClientIp req = do
     case authCfg.registrationPolicy of
         RegistrationClosed ->
             Servant.throwError $ apiErrorToServerError ApiError
@@ -445,6 +449,13 @@ handleRegister authCfg storageCfg isSec mCookieHdr req = do
                 , field   = Nothing
                 }
         RegistrationOpen -> pure ()
+
+    let clientIp :: Text
+        clientIp = fromMaybe "unknown" mClientIp
+
+        registerIpKey :: Text
+        registerIpKey = "register-ip:" <> clientIp
+    enforceRateLimits storageCfg [registerIpKey]
 
     validatedReq <-
         either
@@ -456,9 +467,13 @@ handleRegister authCfg storageCfg isSec mCookieHdr req = do
     -- (レースコンディション時は createUser の BEGIN IMMEDIATE が原子的重複検査を保証する)
     mExisting <- runStorage storageCfg (`getUserByUsername` validatedReq.username)
     case mExisting of
-        Just _ ->
+        Just _ -> do
+            _ <- runStorage storageCfg (\ h -> recordRateLimitFailureWithThreshold h 5 registerIpKey)
             Servant.throwError (apiErrorToServerError (storageErrorToApiError (UsernameAlreadyExists validatedReq.username)))
         Nothing -> pure ()
+
+    -- 新規登録試行を記録し、同一 IP からの Argon2id CPU 枯渇や大量アカウント作成を抑止する
+    _ <- runStorage storageCfg (\ h -> recordRateLimitFailureWithThreshold h 5 registerIpKey)
 
     -- Argon2id 計算中は SQLite 接続・トランザクションを一切保持しない
     ePwHash <- liftIO (hashPassword authCfg.passwordHashParams validatedReq.password)
@@ -492,41 +507,37 @@ handleLogin ::
     -> StorageConfig
     -> IsSecure
     -> Maybe RawCookieHeader
+    -> Maybe Text
     -> LoginRequest
     -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
-handleLogin authCfg storageCfg isSec mCookieHdr req = do
-    let rateKey :: Text
-        rateKey = "login:" <> toText req.username
-    mRetryAfter <- runStorage storageCfg (`checkLoginRateLimit` rateKey)
-    case mRetryAfter of
-        Just retrySec ->
-            let baseErr :: Servant.ServerError
-                baseErr = apiErrorToServerError ApiError
-                    { code    = ErrRateLimited
-                    , message = "Too many failed login attempts. Please retry later."
-                    , field   = Nothing
-                    }
-            in  Servant.throwError baseErr
-                    { Servant.errHeaders =
-                        ("Retry-After", BS8.pack (show retrySec)) : Servant.errHeaders baseErr
-                    }
-        Nothing -> pure ()
+handleLogin authCfg storageCfg isSec mCookieHdr mClientIp req = do
+    let clientIp :: Text
+        clientIp = fromMaybe "unknown" mClientIp
+
+        userIpKey :: Text
+        userIpKey = "login:" <> toText req.username <> ":" <> clientIp
+
+        ipOnlyKey :: Text
+        ipOnlyKey = "login-ip:" <> clientIp
+    enforceRateLimits storageCfg [userIpKey, ipOnlyKey]
 
     mStoredUser <- runStorage storageCfg (`getUserByUsername` req.username)
     storedUser <- case mStoredUser of
         Nothing -> do
             -- 未登録ユーザーでも同一パラメータの Argon2id 計算を実行して応答時間の差によるユーザー列挙を抑制する
             _ <- liftIO (evaluate (hashPasswordWithSalt authCfg.passwordHashParams dummyTimingSalt req.password))
-            _ <- runStorage storageCfg (`recordLoginFailure` rateKey)
+            _ <- runStorage storageCfg (`recordLoginFailure` userIpKey)
+            _ <- runStorage storageCfg (\ h -> recordRateLimitFailureWithThreshold h 20 ipOnlyKey)
             Servant.throwError (apiErrorToServerError invalidCredentialsError)
         Just userRec ->
             if verifyPassword req.password userRec.passwordHash
                 then pure userRec
                 else do
-                    _ <- runStorage storageCfg (`recordLoginFailure` rateKey)
+                    _ <- runStorage storageCfg (`recordLoginFailure` userIpKey)
+                    _ <- runStorage storageCfg (\ h -> recordRateLimitFailureWithThreshold h 20 ipOnlyKey)
                     Servant.throwError (apiErrorToServerError invalidCredentialsError)
 
-    () <- runStorage storageCfg (`clearLoginRateLimit` rateKey)
+    () <- runStorage storageCfg (`clearLoginRateLimit` userIpKey)
 
     let mOldSessionHash :: Maybe SessionTokenHash
         mOldSessionHash = extractPreviousSessionHash authCfg.cookieName mCookieHdr
@@ -594,17 +605,25 @@ handleChangePassword ::
     -> StorageConfig
     -> CsrfVerifiedSession
     -> IsSecure
+    -> Maybe Text
     -> ChangePasswordRequest
     -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
-handleChangePassword authCfg storageCfg csrfSession isSec req = do
+handleChangePassword authCfg storageCfg csrfSession isSec mClientIp req = do
+    let uid :: UserId
+        uid = csrfSession.authenticated.user.id
+
+        clientIp :: Text
+        clientIp = fromMaybe "unknown" mClientIp
+
+        pwRateKey :: Text
+        pwRateKey = "pwchange:" <> toText csrfSession.authenticated.user.username <> ":" <> clientIp
+    enforceRateLimits storageCfg [pwRateKey]
+
     validatedReq <-
         either
             (Servant.throwError . apiErrorToServerError . validationErrorToApiError)
             pure
             (validateChangePasswordRequest req)
-
-    let uid :: UserId
-        uid = csrfSession.authenticated.user.id
 
     mStoredUser <- runStorage storageCfg (`getUserById` uid)
     case mStoredUser of
@@ -613,11 +632,15 @@ handleChangePassword authCfg storageCfg csrfSession isSec req = do
         Just userRec ->
             if verifyPassword validatedReq.currentPassword userRec.passwordHash
                 then pure ()
-                else Servant.throwError $ apiErrorToServerError ApiError
-                    { code    = ErrUnauthorized
-                    , message = "Current password is incorrect"
-                    , field   = Just "current_password"
-                    }
+                else do
+                    _ <- runStorage storageCfg (`recordLoginFailure` pwRateKey)
+                    Servant.throwError $ apiErrorToServerError ApiError
+                        { code    = ErrUnauthorized
+                        , message = "Current password is incorrect"
+                        , field   = Just "current_password"
+                        }
+
+    () <- runStorage storageCfg (`clearLoginRateLimit` pwRateKey)
 
     -- Argon2id ハッシュ計算は SQLite トランザクション外で実行する
     eNewHash <- liftIO (hashPassword authCfg.passwordHashParams validatedReq.newPassword)
@@ -636,6 +659,23 @@ handleChangePassword authCfg storageCfg csrfSession isSec req = do
         { user      = freshProfile
         , csrfToken = newSession.csrfToken
         }
+
+enforceRateLimits :: StorageConfig -> [Text] -> Handler ()
+enforceRateLimits storageCfg keys = do
+    mRetryAfter <- runStorage storageCfg (`checkRateLimits` keys)
+    case mRetryAfter of
+        Just retrySec ->
+            let baseErr :: Servant.ServerError
+                baseErr = apiErrorToServerError ApiError
+                    { code    = ErrRateLimited
+                    , message = "Too many attempts. Please retry later."
+                    , field   = Nothing
+                    }
+            in  Servant.throwError baseErr
+                    { Servant.errHeaders =
+                        ("Retry-After", BS8.pack (show retrySec)) : Servant.errHeaders baseErr
+                    }
+        Nothing -> pure ()
 
 handleRevokeAllSessions ::
        AuthConfig

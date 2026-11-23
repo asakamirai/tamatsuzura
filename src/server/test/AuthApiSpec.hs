@@ -680,7 +680,8 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             lookup "X-Frame-Options" hdrs `shouldBe` Just "DENY"
             lookup "Referrer-Policy" hdrs `shouldBe` Just "no-referrer"
             lookup "Content-Security-Policy" hdrs `shouldSatisfy` maybe False (BS8.isInfixOf "'wasm-unsafe-eval'")
-            lookup "Strict-Transport-Security" hdrs `shouldSatisfy` maybe False (BS8.isInfixOf "max-age=")
+            lookup "Content-Security-Policy" hdrs `shouldSatisfy` maybe False (BS8.isInfixOf "form-action 'self'")
+            lookup "Strict-Transport-Security" hdrs `shouldBe` Just "max-age=31536000"
 
             -- Oversized auth body (>16 KiB) rejected with 413
             let hugeAuthBody :: LazyBS.ByteString
@@ -688,16 +689,111 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             resHuge <- sendRequest app Http.methodPost "/api/auth/login" [] (Just hugeAuthBody)
             assertStatusCode 413 resHuge
 
-            -- 5 failed logins -> 6th returns 429 Too Many Requests with Retry-After
+            -- 5 failed logins from IP A -> 6th from IP A returns 429; IP B is NOT locked out (no account lockout DoS)
             mapM_ (\ _ -> do
-                r <- sendRequest app Http.methodPost "/api/auth/login" [] (Just "{\"username\":\"brute_user\",\"password\":\"wrong-pass\"}")
+                r <- sendRequest app Http.methodPost "/api/auth/login" [("X-Forwarded-For", "203.0.113.10")] (Just "{\"username\":\"brute_user\",\"password\":\"wrong-pass\"}")
                 assertStatusCode 401 r
                 ) ([1 .. 5] :: [Int])
-            resLocked <- sendRequest app Http.methodPost "/api/auth/login" [] (Just "{\"username\":\"brute_user\",\"password\":\"wrong-pass\"}")
+            resLocked <- sendRequest app Http.methodPost "/api/auth/login" [("X-Forwarded-For", "203.0.113.10")] (Just "{\"username\":\"brute_user\",\"password\":\"wrong-pass\"}")
             assertStatusCode 429 resLocked
             lookup "Retry-After" (WaiTest.simpleHeaders resLocked) `shouldSatisfy` maybe False (not . BS8.null)
             lockedErr <- decodeBody resLocked :: IO ApiError
             lockedErr.code `shouldBe` ErrRateLimited
+            -- Spoofing internal client IP header cannot bypass lockout
+            resSpoofed <- sendRequest app Http.methodPost "/api/auth/login"
+                [("X-Forwarded-For", "203.0.113.10"), ("X-TamaTsuzura-Client-IP", "198.51.100.99")]
+                (Just "{\"username\":\"brute_user\",\"password\":\"wrong-pass\"}")
+            assertStatusCode 429 resSpoofed
+            -- Spoofing X-Forwarded-For left side cannot bypass rightmost real peer IP
+            resXffSpoof <- sendRequest app Http.methodPost "/api/auth/login"
+                [("X-Forwarded-For", "198.51.100.77, 203.0.113.10")]
+                (Just "{\"username\":\"brute_user\",\"password\":\"wrong-pass\"}")
+            assertStatusCode 429 resXffSpoof
+            -- Different IP can still attempt login without lockout DoS
+            resOtherIp <- sendRequest app Http.methodPost "/api/auth/login" [("X-Forwarded-For", "203.0.113.20")] (Just "{\"username\":\"brute_user\",\"password\":\"wrong-pass\"}")
+            assertStatusCode 401 resOtherIp
+
+            -- Password spraying across 20 distinct usernames from same IP -> 21st triggers IP-level 429
+            mapM_ (\ i -> do
+                let body :: LazyBS.ByteString
+                    body = "{\"username\":\"spray_u_" <> LazyBS.fromStrict (BS8.pack (show i)) <> "\",\"password\":\"wrong-pass\"}"
+                r <- sendRequest app Http.methodPost "/api/auth/login" [("X-Forwarded-For", "203.0.113.55")] (Just body)
+                assertStatusCode 401 r
+                ) ([1 .. 20] :: [Int])
+            resSprayLocked <- sendRequest app Http.methodPost "/api/auth/login" [("X-Forwarded-For", "203.0.113.55")]
+                (Just "{\"username\":\"spray_u_21\",\"password\":\"wrong-pass\"}")
+            assertStatusCode 429 resSprayLocked
+
+            -- Registration IP rate limit: 5 attempts (including 409 conflicts) from same IP -> 6th returns 429
+            mapM_ (\ i -> do
+                let body :: LazyBS.ByteString
+                    body = "{\"username\":\"reg_rl_" <> LazyBS.fromStrict (BS8.pack (show i)) <> "\",\"password\":\"valid-pass-1234\"}"
+                r <- sendRequest app Http.methodPost "/api/auth/register" [("X-Forwarded-For", "198.51.100.5")] (Just body)
+                assertStatusCode 201 r
+                ) ([1 .. 4] :: [Int])
+            resRegConflict <- sendRequest app Http.methodPost "/api/auth/register" [("X-Forwarded-For", "198.51.100.5")]
+                (Just "{\"username\":\"reg_rl_1\",\"password\":\"valid-pass-1234\"}")
+            assertStatusCode 409 resRegConflict
+            resRegLocked <- sendRequest app Http.methodPost "/api/auth/register" [("X-Forwarded-For", "198.51.100.5")]
+                (Just "{\"username\":\"reg_rl_6\",\"password\":\"valid-pass-1234\"}")
+            assertStatusCode 429 resRegLocked
+
+            -- Password change composite rate limit: 4 failures -> success clears counter; 5 failures -> 6th returns 429
+            resPwUser <- sendRequest app Http.methodPost "/api/auth/register" [("X-Forwarded-For", "198.51.100.6")]
+                (Just "{\"username\":\"pw_rl_user\",\"password\":\"correct-pass-123\"}")
+            assertStatusCode 201 resPwUser
+            pwSession <- decodeBody resPwUser :: IO AuthSessionResponse
+            pwCookie <- extractSetCookieHeader resPwUser >>= extractCookiePair
+            let pwHeaders :: Http.RequestHeaders
+                pwHeaders =
+                    [ (Http.hCookie, pwCookie)
+                    , (csrfHeaderName, TxtEnc.encodeUtf8 (toText pwSession.csrfToken))
+                    , ("X-Forwarded-For", "198.51.100.6")
+                    ]
+            mapM_ (\ _ -> do
+                r <- sendRequest app Http.methodPut "/api/auth/password" pwHeaders
+                    (Just "{\"current_password\":\"wrong-current-pass\",\"new_password\":\"new-strong-pass-1\"}")
+                assertStatusCode 401 r
+                ) ([1 .. 4] :: [Int])
+            resPwOk <- sendRequest app Http.methodPut "/api/auth/password" pwHeaders
+                (Just "{\"current_password\":\"correct-pass-123\",\"new_password\":\"rotated-pass-123\"}")
+            assertStatusCode 200 resPwOk
+            pwSession2 <- decodeBody resPwOk :: IO AuthSessionResponse
+            pwCookie2 <- extractSetCookieHeader resPwOk >>= extractCookiePair
+            let pwHeaders2 :: Http.RequestHeaders
+                pwHeaders2 =
+                    [ (Http.hCookie, pwCookie2)
+                    , (csrfHeaderName, TxtEnc.encodeUtf8 (toText pwSession2.csrfToken))
+                    , ("X-Forwarded-For", "198.51.100.6")
+                    ]
+            mapM_ (\ _ -> do
+                r <- sendRequest app Http.methodPut "/api/auth/password" pwHeaders2
+                    (Just "{\"current_password\":\"wrong-current-pass\",\"new_password\":\"new-strong-pass-2\"}")
+                assertStatusCode 401 r
+                ) ([1 .. 5] :: [Int])
+            resPwLocked <- sendRequest app Http.methodPut "/api/auth/password" pwHeaders2
+                (Just "{\"current_password\":\"wrong-current-pass\",\"new_password\":\"new-strong-pass-2\"}")
+            assertStatusCode 429 resPwLocked
+
+        -- When trustProxyHeaders = False, spoofed X-Forwarded-For is ignored for rate limiting
+        withFastTestApp defaultFastAuthConfig { trustProxyHeaders = False } $ \ appNoProxy _ -> do
+            mapM_ (\ i -> do
+                let fakeIp :: ByteString
+                    fakeIp = "203.0.113." <> BS8.pack (show i)
+                r <- sendRequest appNoProxy Http.methodPost "/api/auth/login" [("X-Forwarded-For", fakeIp)]
+                    (Just "{\"username\":\"noproxy_user\",\"password\":\"wrong-pass\"}")
+                assertStatusCode 401 r
+                ) ([1 .. 5] :: [Int])
+            resNoProxyLocked <- sendRequest appNoProxy Http.methodPost "/api/auth/login" [("X-Forwarded-For", "203.0.113.99")]
+                (Just "{\"username\":\"noproxy_user\",\"password\":\"wrong-pass\"}")
+            assertStatusCode 429 resNoProxyLocked
+
+        -- HSTS includeSubDomains is opt-in via hstsIncludeSubDomains = True
+        withFastTestApp defaultFastAuthConfig { trustProxyHeaders = True, hstsIncludeSubDomains = True } $ \ appSub _ -> do
+            resSub <- sendRequest appSub Http.methodGet "/api/health" [("X-Forwarded-Proto", "https")] Nothing
+            assertStatusCode 200 resSub
+            lookup "Strict-Transport-Security" (WaiTest.simpleHeaders resSub)
+                `shouldBe` Just "max-age=31536000; includeSubDomains"
 
 csrfAndIsolationSpec :: Spec
 csrfAndIsolationSpec = describe "CSRF enforcement, Origin check, and multi-user API isolation" $ do

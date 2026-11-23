@@ -147,6 +147,8 @@ esac
 validate_bool "USE_HTTPS" "${USE_HTTPS}"
 validate_bool "ALLOW_REGISTRATION" "${ALLOW_REGISTRATION}"
 validate_bool "TRUST_PROXY_HEADERS" "${TRUST_PROXY_HEADERS}"
+HSTS_INCLUDE_SUBDOMAINS="${HSTS_INCLUDE_SUBDOMAINS:-false}"
+validate_bool "HSTS_INCLUDE_SUBDOMAINS" "${HSTS_INCLUDE_SUBDOMAINS}"
 validate_uint_range "SESSION_TTL_SECONDS" "${SESSION_TTL_SECONDS}" 60 31536000
 validate_uint_range "DB_BUSY_TIMEOUT_MS" "${DB_BUSY_TIMEOUT_MS}" 0 300000
 
@@ -312,7 +314,7 @@ echo "    Public URL:         ${PUBLIC_ORIGIN}${PUBLIC_URL_PATH}/"
 echo "    Registration:       ${ALLOW_REGISTRATION}"
 echo "    Cookie:             ${COOKIE_NAME} (Path=${COOKIE_PATH}, Secure=${cookie_secure}, TTL=${SESSION_TTL_SECONDS}s)"
 echo "    SQLite:             ${db_path} (journal_mode=${SQLITE_JOURNAL_MODE}, busy_timeout=${DB_BUSY_TIMEOUT_MS}ms)"
-echo "    Proxy headers:      TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS}"
+echo "    Proxy headers:      TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS}, HSTS_INCLUDE_SUBDOMAINS=${HSTS_INCLUDE_SUBDOMAINS}"
 echo "    Admin CLI:          ${admin_bin_path}"
 echo "    Permissions:        ${PERMISSION_PRESET} (internal ${INTERNAL_DIR_MODE}/${INTERNAL_EXEC_MODE}, data ${DATA_DIR_MODE}/${DATA_FILE_MODE}, public ${PUBLIC_DIR_MODE}/${PUBLIC_FILE_MODE}/${PUBLIC_EXEC_MODE})"
 
@@ -437,6 +439,16 @@ else
   chmod "${PUBLIC_DIR_MODE}" "${public_dir}" || warn "Could not chmod directory: ${public_dir}"
 fi
 
+if [ "${USE_HTTPS}" = "true" ]; then
+  if [ "${HSTS_INCLUDE_SUBDOMAINS}" = "true" ]; then
+    hsts_directive='Header always set Strict-Transport-Security "max-age=31536000; includeSubDomains"'
+  else
+    hsts_directive='Header always set Strict-Transport-Security "max-age=31536000"'
+  fi
+else
+  hsts_directive='# Strict-Transport-Security disabled (USE_HTTPS=false)'
+fi
+
 info "Generating api.cgi and .htaccess"
 render_template "${api_cgi_tpl}" "${public_dir}/api.cgi" "${PUBLIC_EXEC_MODE}" \
   '@DB_PATH@' "${db_path}" \
@@ -448,11 +460,13 @@ render_template "${api_cgi_tpl}" "${public_dir}/api.cgi" "${PUBLIC_EXEC_MODE}" \
   '@COOKIE_NAME@' "${COOKIE_NAME}" \
   '@COOKIE_PATH@' "${COOKIE_PATH}" \
   '@TRUST_PROXY_HEADERS@' "${TRUST_PROXY_HEADERS}" \
+  '@HSTS_INCLUDE_SUBDOMAINS@' "${HSTS_INCLUDE_SUBDOMAINS}" \
   '@INTERNAL_DIR@' "${internal_dir}" \
   '@CGI_BIN_PATH@' "${cgi_bin_path}"
 
 render_template "${htaccess_tpl}" "${public_dir}/.htaccess" "${PUBLIC_FILE_MODE}" \
-  '@PUBLIC_URL_PATH@' "${PUBLIC_URL_PATH}"
+  '@PUBLIC_URL_PATH@' "${PUBLIC_URL_PATH}" \
+  '@HSTS_DIRECTIVE@' "${hsts_directive}"
 
 echo
 info "Installation complete. Verify with:"

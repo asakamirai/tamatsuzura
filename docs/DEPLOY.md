@@ -26,7 +26,8 @@
      - `TAMATSUZURA_COOKIE_SECURE`: セッション Cookie の `Secure` 属性方針（`auto` / `always` / `never`、既定値 `auto`。CGI の `HTTPS=on` / `REQUEST_SCHEME=https` を自動検出）。
      - `TAMATSUZURA_COOKIE_NAME`: セッション Cookie 名（1〜64 文字、`[A-Za-z0-9._-]`、既定値 `tamatsuzura_session`。同一オリジンに複数アプリを配置する場合に変更。`__Host-` / `__Secure-` プレフィックスは `never` と併用不可）。
      - `TAMATSUZURA_COOKIE_PATH`: セッション Cookie の `Path` 属性（`/` 始まり最大 128 文字、既定値 `/`。「`__Host-`」プレフィックス使用時は `/` 固定必須）。
-     - `TAMATSUZURA_TRUST_PROXY_HEADERS`: リバースプロキシ配下で `X-Forwarded-Proto` / `X-Forwarded-Host` / `X-Forwarded-Port` を信頼するか（`true` / `false`、既定値 `false`）。
+     - `TAMATSUZURA_TRUST_PROXY_HEADERS`: リバースプロキシ配下で `X-Forwarded-Proto` / `X-Forwarded-Host` / `X-Forwarded-Port` / `X-Forwarded-For`（最右エントリ）を信頼するか（`true` / `false`、既定値 `false`）。
+     - `TAMATSUZURA_HSTS_INCLUDE_SUBDOMAINS`: HTTPS 応答の `Strict-Transport-Security` へ `; includeSubDomains` を付加するか（`true` / `false`、既定値 `false`。共有ホスティングでの他サブドメインへの副作用防止のため明示オプトイン）。
    - **オンラインバックアップ**:
      - 稼働中の SQLite DB は `tamatsuzura-admin --db-path /path/to/tamatsuzura.sqlite3 backup --output /path/to/backup.sqlite3`（内部で `VACUUM INTO` を実行）で安全にスナップショット取得できます（`DELETE` モード運用時は `TAMATSUZURA_SQLITE_JOURNAL_MODE=delete` を付与して実行してください）。
    - **サブディレクトリ配置時のクライアント API ベース自動解決**:
