@@ -3985,7 +3985,7 @@ spec = do
 
             -- 1. Save while offline enqueues without making HTTP requests
             (sQueued, actsOffline) <- runUpdateStep env SaveCurrentDocument offlineState
-            actsOffline `shouldBe` [OfflineWriteChecked (Right ())]
+            actsOffline `shouldBe` [PendingSavePersisted authBase.authSessionSeq doc.id sampleLaterUtcTime (Right ())]
             readIORef reqRef >>= (`shouldBe` [])
             Map.member doc.id sQueued.pendingSaves `shouldBe` True
             fmap (.revision) sQueued.selectedDocument `shouldBe` Just doc.revision
@@ -5925,6 +5925,209 @@ spec = do
             sManyFinal <- foldM (\ acc d -> fst <$> runActionQueue envMany [RequestOpenDocument d.id] acc) sManyInit manyDocs
             Map.size sManyFinal.cachedDocSummaries `shouldBe` 10
             Map.size sManyFinal.cachedDocuments `shouldSatisfy` (<= 8)
+
+        it "supports M15 Phase 1: pendingSaves protection on online open, startup barrier sync, CmdRenameDocumentId, and unified queuedAt" $ do
+            -- 1. EditorBridge encodes CmdRenameDocumentId
+            let renameJson :: Text
+                renameJson = encodeEditorCommandJson (CmdRenameDocumentId "local-1-1" "doc-server-1")
+            renameJson `shouldSatisfy` Txt.isInfixOf "\"type\":\"renameDocumentId\""
+            renameJson `shouldSatisfy` Txt.isInfixOf "\"oldDocId\":\"local-1-1\""
+            renameJson `shouldSatisfy` Txt.isInfixOf "\"newDocId\":\"doc-server-1\""
+
+            -- 2. Opening a document with pendingSaves online prefers local unsynced copy and never overwrites with stale server body
+            doc <- mkSampleDocument "doc-m15-pend" "M15 Pending"
+            authBase <- mkAuthenticatedState
+            uid <- case currentUserId authBase of
+                Just u  -> pure u
+                Nothing -> expectRight (mkUserId "user-m15-fallback")
+            let pending :: PendingSyncSave
+                pending = PendingSyncSave
+                    { docId         = doc.id
+                    , ownerId       = uid
+                    , title         = doc.title
+                    , body          = DocumentBody "未同期ローカル最新版"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , baseRevision  = doc.revision
+                    , isLocalCreate = False
+                    , queuedAt      = sampleLaterUtcTime
+                    }
+            getCalledRef <- newIORef False
+            (envOnline, _, cmdRef) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodGet, _) -> do
+                    writeIORef getCalledRef True
+                    pure (Right (HttpResponse 200 (encodeStrict (withDocBody (DocumentBody "サーバ旧版") doc))))
+                _ -> pure (Right (HttpResponse 200 "{}"))
+            let sWithPending :: ClientState
+                sWithPending = authBase
+                    { networkStatus = NetworkOnline
+                    , pendingSaves  = Map.singleton doc.id pending
+                    }
+            (sOpenedPending, _) <- runActionQueue envOnline [RequestOpenDocument doc.id] sWithPending
+            readIORef getCalledRef `shouldReturn` False
+            fmap (.body) sOpenedPending.selectedDocument `shouldBe` Just (DocumentBody "未同期ローカル最新版")
+
+            -- Even if an in-flight GET response arrives while pendingSaves exists, DocumentLoaded protects local unsynced body
+            (sDocLoadedWithPending, _) <- runUpdateStep envOnline
+                (DocumentLoaded authBase.authSessionSeq doc.id (Right (withDocBody (DocumentBody "サーバ旧版") doc)))
+                (sWithPending { openingDocumentId = Just doc.id })
+            fmap (.body) sDocLoadedWithPending.selectedDocument `shouldBe` Just (DocumentBody "未同期ローカル最新版")
+
+            -- 3. Startup race barrier: OfflineSummariesLoaded waits for DraftsLoaded during bootstrap so local-create drafts are not orphaned
+            localId <- expectRight (mkLocalDocumentId sampleUtcTime 1)
+            let localDoc :: Document
+                localDoc = Document
+                    { id        = localId
+                    , title     = doc.title
+                    , body      = DocumentBody "オフライン作成本文"
+                    , format    = FormatMarkdown
+                    , folder    = Nothing
+                    , tags      = emptyTagSet
+                    , revision  = initialRevisionNumber
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleUtcTime
+                    , deletedAt = Nothing
+                    }
+                localPending :: PendingSyncSave
+                localPending = PendingSyncSave
+                    { docId         = localId
+                    , ownerId       = uid
+                    , title         = doc.title
+                    , body          = DocumentBody "オフライン作成本文"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , baseRevision  = initialRevisionNumber
+                    , isLocalCreate = True
+                    , queuedAt      = sampleUtcTime
+                    }
+                localDraft :: StoredDraft
+                localDraft = StoredDraft
+                    { docId         = localId
+                    , ownerId       = Just uid
+                    , titleInput    = toText doc.title
+                    , body          = DocumentBody "オフライン作成後の追記ドラフト"
+                    , format        = FormatMarkdown
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = sampleUtcTime
+                    , savedAt       = sampleLaterUtcTime
+                    }
+                promotedDoc :: Document
+                promotedDoc = Document
+                    { id        = doc.id
+                    , title     = localDoc.title
+                    , body      = localDoc.body
+                    , format    = localDoc.format
+                    , folder    = localDoc.folder
+                    , tags      = localDoc.tags
+                    , revision  = localDoc.revision
+                    , createdAt = localDoc.createdAt
+                    , updatedAt = localDoc.updatedAt
+                    , deletedAt = localDoc.deletedAt
+                    }
+            (envPromoBase, _, cmdRefPromo) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodPost, "/api/documents") -> pure (Right (HttpResponse 201 (encodeStrict promotedDoc)))
+                (MethodGet, url)
+                    | url == "/api/documents/" <> toText doc.id ->
+                        pure (Right (HttpResponse 200 (encodeStrict (withDocBody (DocumentBody "サーバ確定最新版") promotedDoc))))
+                    | otherwise ->
+                        pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                _ -> pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+            let envPromo :: ClientEnv
+                envPromo = envPromoBase
+                    { offlineStore = envPromoBase.offlineStore
+                        { getCachedDocument = \ did -> pure (Right (if did == localId then Just (CachedDocument uid localDoc sampleUtcTime) else Nothing))
+                        }
+                    }
+                sBooting :: ClientState
+                sBooting = authBase
+                    { offlineStoreLoading = True
+                    , draftsLoading       = True
+                    }
+            -- OfflineSummariesLoaded arrives first: must NOT start POST sync before DraftsLoaded arrives
+            -- (even if HealthChecked arrives in between!)
+            (sMid0, midActs) <- runUpdateStep envPromo
+                (OfflineSummariesLoaded authBase.authSessionSeq (Right [toCachedDocumentSummary (CachedDocument uid localDoc sampleUtcTime)]) (Right [localPending]) (Right []))
+                sBooting
+            sMid0.offlineStoreLoading `shouldBe` False
+            sMid0.syncingDocId `shouldBe` Nothing
+            midActs `shouldBe` []
+            (sMid, healthActs) <- runUpdateStep envPromo (HealthChecked (Right healthOk)) sMid0
+            sMid.syncingDocId `shouldBe` Nothing
+            healthActs `shouldBe` []
+
+            -- Once DraftsLoaded arrives, draft is restored and ID promotion sends CmdRenameDocumentId preserving Undo history
+            (sPromoted, _) <- runActionQueue envPromo [DraftsLoaded authBase.authSessionSeq (Right [localDraft])] sMid
+            fmap (.id) sPromoted.selectedDocument `shouldBe` Just doc.id
+            sPromoted.draft.body `shouldBe` DocumentBody "オフライン作成後の追記ドラフト"
+            promoCmds <- readIORef cmdRefPromo
+            promoCmds `shouldSatisfy` elem (CmdRenameDocumentId (toText localId) (toText doc.id))
+
+            -- Post-promotion EvtBodyChanged with new docId and current editorSyncVersion passes matchesEditorOrigin
+            (sEditedAfterPromo, _) <- runUpdateStep envPromo
+                (EditorEventReceived (EvtBodyChanged "昇格後の追加入力" emptyEditorStats (Just (toText doc.id)) (Just sPromoted.editorSyncVersion)))
+                sPromoted
+            sEditedAfterPromo.draft.body `shouldBe` DocumentBody "昇格後の追加入力"
+
+            -- Reverse startup order (DraftsLoaded before OfflineSummariesLoaded) and error non-deadlock
+            (sRev1, revActs1) <- runUpdateStep envPromo (DraftsLoaded authBase.authSessionSeq (Right [localDraft])) sBooting
+            sRev1.draftsLoading `shouldBe` False
+            revActs1 `shouldBe` []
+            (sRev2, _) <- runActionQueue envPromo
+                [OfflineSummariesLoaded authBase.authSessionSeq (Left "idb err") (Right []) (Right [])]
+                sRev1
+            sRev2.offlineStoreLoading `shouldBe` False
+
+            -- After pendingSaves clears, online RequestOpenDocument fetches fresh server version normally
+            (sReopened, _) <- runActionQueue envPromo [RequestOpenDocument doc.id] (sPromoted { selectedDocument = Nothing, draft = emptyEditorDraft, draftBodyDirty = False, draftMetaDirty = False })
+            fmap (.body) sReopened.selectedDocument `shouldBe` Just (DocumentBody "サーバ確定最新版")
+
+            -- Manual SaveCurrentDocument on local-created doc sends CmdRenameDocumentId
+            writeIORef cmdRefPromo []
+            let sLocalSelected :: ClientState
+                sLocalSelected = (applyDocumentCreated jaMessages (Right localDoc) authBase)
+                    { pendingSaves = Map.singleton localId localPending
+                    }
+            (sManualPromoted, _) <- runActionQueue envPromo [SaveCurrentDocument] sLocalSelected
+            fmap (.id) sManualPromoted.selectedDocument `shouldBe` Just doc.id
+            manualCmds <- readIORef cmdRefPromo
+            manualCmds `shouldSatisfy` elem (CmdRenameDocumentId (toText localId) (toText doc.id))
+
+            -- applyPendingSaveToDocument preserves cached revision while overriding body
+            let cachedOlder :: CachedDocument
+                cachedOlder = CachedDocument uid (withDocBody (DocumentBody "キャッシュ旧版") doc) sampleUtcTime
+                sWithCacheAndPending :: ClientState
+                sWithCacheAndPending = sWithPending
+                    { cachedDocuments = Map.singleton doc.id cachedOlder
+                    }
+            (sMergedOpen, _) <- runActionQueue envOnline [RequestOpenDocument doc.id] sWithCacheAndPending
+            fmap (.body) sMergedOpen.selectedDocument `shouldBe` Just (DocumentBody "未同期ローカル最新版")
+            fmap (.revision) sMergedOpen.selectedDocument `shouldBe` Just doc.revision
+
+            -- 4. Offline save unifies in-memory pendingSaves.queuedAt with getCurrentUtcTime (sampleLaterUtcTime)
+            writeIORef cmdRef []
+            let sCleanOffline :: ClientState
+                sCleanOffline = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { networkStatus = NetworkOffline
+                    }
+            (sQueued, _) <- runActionQueue envOnline
+                [ EditorEventReceived (EvtBodyChanged "オフライン保存で時刻統一" emptyEditorStats Nothing Nothing)
+                , SaveCurrentDocument
+                ]
+                sCleanOffline
+            fmap (.queuedAt) (Map.lookup doc.id sQueued.pendingSaves) `shouldBe` Just sampleLaterUtcTime
+
+            -- PendingSavePersisted reports write error and ignores stale authSessionSeq
+            (sPersistErr, _) <- runUpdateStep envOnline
+                (PendingSavePersisted authBase.authSessionSeq doc.id sampleLaterUtcTime (Left "quota exceeded"))
+                sQueued
+            sPersistErr.lastError `shouldSatisfy` maybe False (Txt.isInfixOf "quota exceeded")
+            (sPersistStale, _) <- runUpdateStep envOnline
+                (PendingSavePersisted (authBase.authSessionSeq + 99) doc.id sampleUtcTime (Left "ignored"))
+                sQueued
+            sPersistStale.lastError `shouldBe` Nothing
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

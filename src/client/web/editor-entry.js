@@ -671,6 +671,19 @@ class TamaTsuzuraEditorManager {
     }
   }
 
+  renameDocumentId(oldDocId, newDocId) {
+    if (typeof oldDocId !== "string" || typeof newDocId !== "string" || !newDocId) {
+      return;
+    }
+    // Preserve EditorState (Undo/Redo history, cursor, selection, scroll) while promoting local ID to server ID.
+    if (this.currentDocId === oldDocId) {
+      this.currentDocId = newDocId;
+    }
+    if (this.pendingSync && this.pendingSync.docId === oldDocId) {
+      this.pendingSync = { ...this.pendingSync, docId: newDocId };
+    }
+  }
+
   syncDocument(payload) {
     this.pendingSync = payload;
     if (!this.view) {
@@ -804,6 +817,9 @@ class TamaTsuzuraEditorManager {
     switch (cmd.type) {
       case "syncDocument":
         this.syncDocument(cmd);
+        break;
+      case "renameDocumentId":
+        this.renameDocumentId(cmd.oldDocId, cmd.newDocId);
         break;
       case "resetEditor":
         this.resetEditor();

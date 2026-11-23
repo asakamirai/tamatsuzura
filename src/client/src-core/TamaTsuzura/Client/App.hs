@@ -98,7 +98,7 @@ module TamaTsuzura.Client.App
     ) where
 
 import           Control.Applicative             ((<|>))
-import           Control.Monad                   (when)
+import           Control.Monad                   (unless, when)
 import           Control.Monad.State.Class       (get)
 import           Data.Either                     (fromRight, isRight)
 import           Data.Foldable                   (for_)
@@ -979,6 +979,10 @@ data ClientState = ClientState
       -- ^ 現在の同期パス内で一時エラー (5xx 等) となった文書 ID (Head-of-line blocking 回避用)
     , isServingOfflineCache        :: !Bool
       -- ^ 現在の文書一覧がオフラインキャッシュから表示されているか
+    , offlineStoreLoading          :: !Bool
+      -- ^ 起動時の IndexedDB オフラインストア読み込み (@OfflineSummariesLoaded@) 完了待ちか
+    , draftsLoading                :: !Bool
+      -- ^ 起動時の IndexedDB ドラフト一覧読み込み (@DraftsLoaded@) 完了待ちか
     , localDocSeq                  :: !Int
       -- ^ オフライン新規文書作成時のローカル仮 ID 生成用単調増加連番
     , conflictMerge                :: !(Maybe ConflictMergeState)
@@ -1271,6 +1275,8 @@ data ClientAction
       -- ^ IndexedDB からの単一文書オンデマンド読み込み結果 (認証世代, 文書 ID, 自動復元か, 元ネットワークエラー, 結果)
     | OfflineWriteChecked !(Either Text ())
       -- ^ IndexedDB への重要データ (pending_saves / sync_conflicts) 書き込み完了・失敗通知
+    | PendingSavePersisted !Int !DocumentId !UTCTime !(Either Text ())
+      -- ^ オフライン保存キュー項目の IndexedDB 書き込み完了と @queuedAt@ 基準時刻同期 (認証世代, 文書 ID, 確定 queuedAt, 書き込み結果)
     | TriggerSyncQueue
       -- ^ 未同期保存キューの同期を手動または自動で開始する
     | SyncItemCompleted !Int !DocumentId !(Either ApiClientError Document)
@@ -1392,6 +1398,8 @@ initialClientState exts =
             , syncingItem                  = Nothing
             , syncSkippedDocIds            = Set.empty
             , isServingOfflineCache        = False
+            , offlineStoreLoading          = False
+            , draftsLoading                = False
             , localDocSeq                  = 0
             , conflictMerge                = Nothing
             , mergeRequestSeq              = 0
@@ -1484,6 +1492,8 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , syncingItem                  = Nothing
     , syncSkippedDocIds            = Set.empty
     , isServingOfflineCache        = False
+    , offlineStoreLoading          = False
+    , draftsLoading                = False
     , conflictMerge                = Nothing
     , mergeRequestSeq              = state.mergeRequestSeq + 1
     , editorSyncVersion            = state.editorSyncVersion + 1
@@ -1726,6 +1736,37 @@ isDraftDirty :: Document -> EditorDraft -> Bool
 isDraftDirty doc currentDraft
     | isTrashed doc = False
     | otherwise     = isDraftBodyDirty doc currentDraft || isDraftMetaDirty doc currentDraft
+
+-- | サーバまたはキャッシュの 'Document' へ未同期保存キュー ('PendingSyncSave') の最新内容を上書き適用する。
+-- 未同期のオフライン保存がある文書をオンラインで開いた際、サーバ旧版でローカル変更が巻き戻るのを防ぐ。
+applyPendingSaveToDocument :: PendingSyncSave -> Document -> Document
+applyPendingSaveToDocument ps doc = Document
+    { id        = doc.id
+    , title     = ps.title
+    , body      = ps.body
+    , format    = ps.format
+    , folder    = ps.folder
+    , tags      = ps.tags
+    , revision  = doc.revision
+    , createdAt = doc.createdAt
+    , updatedAt = doc.updatedAt
+    , deletedAt = doc.deletedAt
+    }
+
+-- | キャッシュから LRU 退避された場合でも未同期保存キュー ('PendingSyncSave') 単体から閲覧・編集用の 'Document' を復元する。
+documentFromPendingSave :: PendingSyncSave -> Document
+documentFromPendingSave ps = Document
+    { id        = ps.docId
+    , title     = ps.title
+    , body      = ps.body
+    , format    = ps.format
+    , folder    = ps.folder
+    , tags      = ps.tags
+    , revision  = ps.baseRevision
+    , createdAt = ps.queuedAt
+    , updatedAt = ps.queuedAt
+    , deletedAt = Nothing
+    }
 
 -- | メモリ上のキャッシュマップへ LRU 上限付きで文書を追加し、軽量メタデータマップおよびアクセス順位も同時更新する。
 insertCachedDocWithLru :: CachedDocument -> ClientState -> ClientState
@@ -3356,8 +3397,14 @@ updateClientCore env action = case action of
         guardAuthResponse seqNo eDoc $ do
             stBefore <- get
             case eDoc of
-                Right doc -> do
-                    let shouldCleanRedundant :: Bool
+                Right serverDoc -> do
+                    let mPending :: Maybe PendingSyncSave
+                        mPending = Map.lookup docId stBefore.pendingSaves
+
+                        doc :: Document
+                        doc = maybe serverDoc (`applyPendingSaveToDocument` serverDoc) mPending
+
+                        shouldCleanRedundant :: Bool
                         shouldCleanRedundant =
                             stBefore.openingDocumentId == Just docId
                                 && reconcileDocumentWithDraft doc (Map.lookup doc.id stBefore.storedDrafts) == RedundantLocalDraft
@@ -3366,21 +3413,26 @@ updateClientCore env action = case action of
                             { connectionStatus = ConnOnline
                             , networkStatus    = NetworkOnline
                             }
-                    cacheDocumentLocally doc
+                    when (isNothing mPending) (cacheDocumentLocally doc)
                     when shouldCleanRedundant (io_ (env.draftStorage.deleteStoredDraft docId))
                     syncEditorFromCurrentState False
                 Left err
                     | isNetworkError err, stBefore.openingDocumentId == Just docId, Just cached <- Map.lookup docId stBefore.cachedDocuments -> do
                         let wasAutoOpen :: Bool
                             wasAutoOpen = stBefore.autoOpeningDraftId == Just docId
+
+                            effectiveDoc :: Document
+                            effectiveDoc = maybe cached.document (`applyPendingSaveToDocument` cached.document) (Map.lookup docId stBefore.pendingSaves)
                         modify $ \ s ->
                             let opened :: ClientState
-                                opened = applyDocumentLoaded env.messages docId (Right cached.document) (touchCachedDoc docId s)
+                                opened = applyDocumentLoaded env.messages docId (Right effectiveDoc) (touchCachedDoc docId s)
                             in  if wasAutoOpen
                                     then opened
                                     else opened { statusNotice = Just env.messages.noticeOpenedFromCache }
                         syncEditorFromCurrentState False
-                    | isNetworkError err, stBefore.openingDocumentId == Just docId, Map.member docId stBefore.cachedDocSummaries ->
+                    | isNetworkError err
+                        , stBefore.openingDocumentId == Just docId
+                        , Map.member docId stBefore.cachedDocSummaries || Map.member docId stBefore.pendingSaves ->
                         let wasAutoOpen :: Bool
                             wasAutoOpen = stBefore.autoOpeningDraftId == Just docId
                         in  io (CachedDocumentLoaded seqNo docId wasAutoOpen (Just err) <$> env.offlineStore.getCachedDocument docId)
@@ -3577,7 +3629,7 @@ updateClientCore env action = case action of
                         for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                     if fmap (.id) stAfter.selectedDocument == Just doc.id
                         then do
-                            when idChanged (syncEditorFromCurrentState False)
+                            when idChanged (io_ (env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id))))
                             if isDraftDirty doc stAfter.draft
                                 then syncLocalDraftForCurrentState
                                 else io_ (env.draftStorage.deleteStoredDraft doc.id)
@@ -4137,7 +4189,7 @@ updateClientCore env action = case action of
         stBefore <- get
         case currentUserId stBefore of
             Just uid | seqNo == stBefore.authSessionSeq -> do
-                modify (applyDraftsLoaded env.messages eDrafts)
+                modify (\ s -> (applyDraftsLoaded env.messages eDrafts s) { draftsLoading = False })
                 case eDrafts of
                     Left _ -> pure ()
                     Right drafts -> do
@@ -4154,33 +4206,17 @@ updateClientCore env action = case action of
                                     RestoreLocalDraft{} ->
                                         syncEditorFromCurrentState False
                                     _ -> pure ()
-                            Nothing
-                                | isNothing stBefore.openingDocumentId
-                                    && not stBefore.isCreatingDocument
-                                    && not stBefore.isImportingDocument ->
-                                    for_ (latestStoredDraft ownedDrafts) $ \ latest -> do
-                                        stNow <- get
-                                        if stNow.networkStatus == NetworkOffline || isLocalDocumentId latest.docId || isNothing (currentAuthSession stNow)
-                                            then case Map.lookup latest.docId stNow.cachedDocuments of
-                                                Just cached -> do
-                                                    modify $ \ s ->
-                                                        applyDocumentLoaded env.messages latest.docId (Right cached.document)
-                                                            (s { openingDocumentId = Just latest.docId, autoOpeningDraftId = Just latest.docId })
-                                                    syncEditorFromCurrentState False
-                                                Nothing -> do
-                                                    modify $ \ s -> s
-                                                        { openingDocumentId  = Just latest.docId
-                                                        , autoOpeningDraftId = Just latest.docId
-                                                        }
-                                                    io (CachedDocumentLoaded seqNo latest.docId True Nothing <$> env.offlineStore.getCachedDocument latest.docId)
-                                            else do
-                                                modify $ \ s -> s
-                                                    { openingDocumentId  = Just latest.docId
-                                                    , autoOpeningDraftId = Just latest.docId
-                                                    , mobilePane         = PaneEditor
-                                                    }
-                                                io (DocumentLoaded seqNo latest.docId <$> getDocument env.apiClient latest.docId)
+                            Nothing -> do
+                                stNow <- get
+                                -- 起動時の OfflineSummariesLoaded 完了前はペンディング保存やローカルキャッシュ情報が未到着のため
+                                -- 自動復元を保留し、postOfflineStoreLoaded 側で合流してから決定的に実行する。
+                                unless stNow.offlineStoreLoading (maybeAutoOpenLatestDraft seqNo)
                             _ -> pure ()
+                stAfterDrafts <- get
+                when (not stAfterDrafts.offlineStoreLoading
+                        && stAfterDrafts.networkStatus == NetworkOnline
+                        && not (Map.null stAfterDrafts.pendingSaves))
+                    triggerSyncNext
             _ -> pure ()
     DraftStorageEventReceived evt ->
         modify (applyDraftStorageEvent evt)
@@ -4601,36 +4637,50 @@ updateClientCore env action = case action of
     CachedDocumentLoaded seqNo docId isAutoOpen mFallbackErr eCached -> do
         st <- get
         when (seqNo == st.authSessionSeq && st.openingDocumentId == Just docId) $
-            case (currentUserId st, eCached) of
-                (Just uid, Right (Just cached)) | cached.ownerId == uid -> do
-                    modify $ \ s ->
-                        let withLru :: ClientState
-                            withLru = insertCachedDocWithLru cached s
+            let mPending :: Maybe PendingSyncSave
+                mPending = Map.lookup docId st.pendingSaves
+            in  case (currentUserId st, eCached) of
+                    (Just uid, Right (Just cached)) | cached.ownerId == uid -> do
+                        let effectiveDoc :: Document
+                            effectiveDoc = maybe cached.document (`applyPendingSaveToDocument` cached.document) mPending
+                        modify $ \ s ->
+                            let withLru :: ClientState
+                                withLru = insertCachedDocWithLru (cached { document = effectiveDoc }) s
 
-                            opened :: ClientState
-                            opened = applyDocumentLoaded env.messages docId (Right cached.document) withLru
-                        in  if isAutoOpen
-                                then opened
-                                else opened { statusNotice = Just env.messages.noticeOpenedFromCache }
-                    syncEditorFromCurrentState False
-                _ -> case mFallbackErr of
-                    Just apiErr -> do
-                        modify (applyDocumentLoaded env.messages docId (Left apiErr))
+                                opened :: ClientState
+                                opened = applyDocumentLoaded env.messages docId (Right effectiveDoc) withLru
+                            in  if isAutoOpen
+                                    then opened
+                                    else opened { statusNotice = Just env.messages.noticeOpenedFromCache }
                         syncEditorFromCurrentState False
-                    Nothing ->
-                        let errDetail :: Text
-                            errDetail = case eCached of
-                                Left dbErr -> env.messages.errOfflinePersistPrefix <> " (" <> dbErr <> ")"
-                                Right _    -> env.messages.errNotFoundMessage
-                        in  modify $ \ s -> s
-                                { openingDocumentId  = Nothing
-                                , autoOpeningDraftId = Nothing
-                                , mobilePane         = if isAutoOpen then PaneList else s.mobilePane
-                                , lastError          =
-                                    if isAutoOpen
-                                        then s.lastError
-                                        else Just errDetail
-                                }
+                    (Just uid, _) | Just ps <- mPending, ps.ownerId == uid -> do
+                        let fallbackDoc :: Document
+                            fallbackDoc = documentFromPendingSave ps
+                        modify $ \ s ->
+                            let opened :: ClientState
+                                opened = applyDocumentLoaded env.messages docId (Right fallbackDoc) s
+                            in  if isAutoOpen
+                                    then opened
+                                    else opened { statusNotice = Just env.messages.noticeOpenedFromCache }
+                        syncEditorFromCurrentState False
+                    _ -> case mFallbackErr of
+                        Just apiErr -> do
+                            modify (applyDocumentLoaded env.messages docId (Left apiErr))
+                            syncEditorFromCurrentState False
+                        Nothing ->
+                            let errDetail :: Text
+                                errDetail = case eCached of
+                                    Left dbErr -> env.messages.errOfflinePersistPrefix <> " (" <> dbErr <> ")"
+                                    Right _    -> env.messages.errNotFoundMessage
+                            in  modify $ \ s -> s
+                                    { openingDocumentId  = Nothing
+                                    , autoOpeningDraftId = Nothing
+                                    , mobilePane         = if isAutoOpen then PaneList else s.mobilePane
+                                    , lastError          =
+                                        if isAutoOpen
+                                            then s.lastError
+                                            else Just errDetail
+                                    }
     OfflineWriteChecked eRes -> case eRes of
         Right () -> pure ()
         Left errMsg ->
@@ -4638,6 +4688,19 @@ updateClientCore env action = case action of
                 { lastError    = Just (env.messages.errOfflinePersistPrefix <> " (" <> errMsg <> ")")
                 , statusNotice = Nothing
                 }
+    PendingSavePersisted seqNo docId persistedAt eRes -> do
+        st <- get
+        when (seqNo == st.authSessionSeq) $ do
+            modify $ \ s -> s
+                { pendingSaves = Map.adjust (\ ps -> ps { queuedAt = persistedAt }) docId s.pendingSaves
+                }
+            case eRes of
+                Right () -> pure ()
+                Left errMsg ->
+                    modify $ \ s -> s
+                        { lastError    = Just (env.messages.errOfflinePersistPrefix <> " (" <> errMsg <> ")")
+                        , statusNotice = Nothing
+                        }
     TriggerSyncQueue -> do
         modify (\ s -> s { syncSkippedDocIds = Set.empty })
         st <- get
@@ -4799,10 +4862,19 @@ updateClientCore env action = case action of
                         for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                         when (isSameSelected && not stillDirty) (env.draftStorage.deleteStoredDraft doc.id)
                         pure (OfflineWriteChecked eWrite)
-                    when isSameSelected $
+                    when isSameSelected $ do
+                        when idChanged (io_ (env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id))))
                         if stillDirty
                             then syncLocalDraftForCurrentState
                             else syncEditorFromCurrentState False
+                    -- 同期中に別経路 (自動ドラフト復元・一覧クリック) で同文書を開き始めていた場合、
+                    -- 後着の古い CachedDocumentLoaded を待たず最新サーバ確定版で即座に開き切る。
+                    when (not isSameSelected && stBefore.openingDocumentId == Just docId) $ do
+                        let effectiveDoc :: Document
+                            effectiveDoc = maybe doc (`applyPendingSaveToDocument` doc) mSupersededPending
+                        modify $ \ s ->
+                            applyDocumentLoaded env.messages doc.id (Right effectiveDoc) (s { openingDocumentId = Just doc.id })
+                        syncEditorFromCurrentState False
                     stAfter <- get
                     if Map.null stAfter.pendingSaves
                         then do
@@ -5349,6 +5421,7 @@ updateClientCore env action = case action of
         for_ (currentUserId st) $ \ uid -> do
             let authSeq :: Int
                 authSeq = st.authSessionSeq
+            modify (\ s -> s { offlineStoreLoading = True, draftsLoading = True })
             io $ do
                 eSummaries <- env.offlineStore.listCachedDocumentSummaries
                 ePending   <- env.offlineStore.listPendingSaves
@@ -5356,8 +5429,48 @@ updateClientCore env action = case action of
             io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts)
             io (UserExtensionPrefsLoaded authSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
 
+    maybeAutoOpenLatestDraft :: Int -> Effect () () ClientState ClientAction
+    maybeAutoOpenLatestDraft seqNo = do
+        stMid <- get
+        when (isNothing stMid.selectedDocument
+                && isNothing stMid.openingDocumentId
+                && not stMid.isCreatingDocument
+                && not stMid.isImportingDocument) $
+            for_ (latestStoredDraft (Map.elems stMid.storedDrafts)) $ \ latest -> do
+                let useLocal :: Bool
+                    useLocal =
+                        stMid.networkStatus == NetworkOffline
+                            || isLocalDocumentId latest.docId
+                            || isNothing (currentAuthSession stMid)
+                            || Map.member latest.docId stMid.pendingSaves
+                if useLocal
+                    then case Map.lookup latest.docId stMid.cachedDocuments of
+                        Just cached -> do
+                            let effectiveDoc :: Document
+                                effectiveDoc = maybe cached.document (`applyPendingSaveToDocument` cached.document) (Map.lookup latest.docId stMid.pendingSaves)
+                            modify $ \ s ->
+                                applyDocumentLoaded env.messages latest.docId (Right effectiveDoc)
+                                    (s { openingDocumentId = Just latest.docId, autoOpeningDraftId = Just latest.docId })
+                            syncEditorFromCurrentState False
+                        Nothing
+                            | Map.member latest.docId stMid.cachedDocSummaries || Map.member latest.docId stMid.pendingSaves -> do
+                                modify $ \ s -> s
+                                    { openingDocumentId  = Just latest.docId
+                                    , autoOpeningDraftId = Just latest.docId
+                                    }
+                                io (CachedDocumentLoaded seqNo latest.docId True Nothing <$> env.offlineStore.getCachedDocument latest.docId)
+                            | otherwise -> pure ()
+                    else do
+                        modify $ \ s -> s
+                            { openingDocumentId  = Just latest.docId
+                            , autoOpeningDraftId = Just latest.docId
+                            , mobilePane         = PaneEditor
+                            }
+                        io (DocumentLoaded seqNo latest.docId <$> getDocument env.apiClient latest.docId)
+
     postOfflineStoreLoaded :: Int -> Effect () () ClientState ClientAction
     postOfflineStoreLoaded seqNo = do
+        modify (\ s -> s { offlineStoreLoading = False })
         stAfter <- get
         when stAfter.isServingOfflineCache $
             for_ (currentUserId stAfter) $ \ uid ->
@@ -5374,32 +5487,13 @@ updateClientCore env action = case action of
                                 , lastError         = if null cachedSummaries || keepHealthError then s.lastError else Nothing
                                 }
         stMid <- get
-        -- DraftsLoaded が先に到着していた場合でも、オフライン／ローカル仮 ID 文書の未保存ドラフトを確実に自動復元する
-        when (isNothing stMid.selectedDocument
-                && isNothing stMid.openingDocumentId
-                && not stMid.isCreatingDocument
-                && not stMid.isImportingDocument) $
-            for_ (latestStoredDraft (Map.elems stMid.storedDrafts)) $ \ latest ->
-                when (stMid.networkStatus == NetworkOffline
-                        || isLocalDocumentId latest.docId
-                        || isNothing (currentAuthSession stMid)) $
-                    case Map.lookup latest.docId stMid.cachedDocuments of
-                        Just cached -> do
-                            modify $ \ s ->
-                                applyDocumentLoaded env.messages latest.docId (Right cached.document)
-                                    (s { openingDocumentId = Just latest.docId, autoOpeningDraftId = Just latest.docId })
-                            syncEditorFromCurrentState False
-                        Nothing
-                            | Map.member latest.docId stMid.cachedDocSummaries -> do
-                                modify $ \ s -> s
-                                    { openingDocumentId  = Just latest.docId
-                                    , autoOpeningDraftId = Just latest.docId
-                                    }
-                                io (CachedDocumentLoaded seqNo latest.docId True Nothing <$> env.offlineStore.getCachedDocument latest.docId)
-                            | otherwise -> pure ()
-        stFinal <- get
-        when (stFinal.networkStatus == NetworkOnline && not (Map.null stFinal.pendingSaves))
-            triggerSyncNext
+        -- 起動ブートストラップ中は DraftsLoaded と合流してから自動復元および同期を開始することで、
+        -- オフライン新規作成文書の ID 昇格前にドラフトが取り残されるレースを構造的に防止する。
+        unless stMid.draftsLoading $ do
+            maybeAutoOpenLatestDraft seqNo
+            stFinal <- get
+            when (stFinal.networkStatus == NetworkOnline && not (Map.null stFinal.pendingSaves))
+                triggerSyncNext
 
     cacheAuthProfileLocally :: UserProfile -> Effect () () ClientState ClientAction
     cacheAuthProfileLocally profile =
@@ -5530,8 +5624,10 @@ updateClientCore env action = case action of
                     nextListSeq :: Int
                     nextListSeq = st.listRequestSeq + 1
                 modify $ \ s -> s
-                    { listRequestSeq     = nextListSeq
-                    , isLoadingDocuments = True
+                    { listRequestSeq      = nextListSeq
+                    , isLoadingDocuments  = True
+                    , offlineStoreLoading = True
+                    , draftsLoading       = True
                     }
                 io (DocumentsLoaded authSeq nextListSeq <$> listDocuments env.apiClient defaultDocumentListQuery)
                 io (TagsLoaded authSeq <$> listTags env.apiClient)
@@ -5664,23 +5760,29 @@ updateClientCore env action = case action of
         NavOpenDocument docId -> do
             st <- get
             when (isJust (currentUserProfile st)) $
-                let isOfflineOrLocal :: Bool
-                    isOfflineOrLocal =
+                let mPending :: Maybe PendingSyncSave
+                    mPending = Map.lookup docId st.pendingSaves
+
+                    preferLocal :: Bool
+                    preferLocal =
                         st.networkStatus == NetworkOffline
                             || isLocalDocumentId docId
                             || isNothing (currentAuthSession st)
+                            || isJust mPending
                 in  case Map.lookup docId st.cachedDocuments of
-                        Just cached | isOfflineOrLocal -> do
+                        Just cached | preferLocal -> do
+                            let effectiveDoc :: Document
+                                effectiveDoc = maybe cached.document (`applyPendingSaveToDocument` cached.document) mPending
                             modify $ \ s ->
                                 let opened :: ClientState
                                     opened = applyDocumentLoaded
                                         env.messages
                                         docId
-                                        (Right cached.document)
+                                        (Right effectiveDoc)
                                         ((touchCachedDoc docId s) { openingDocumentId = Just docId, autoOpeningDraftId = Nothing })
                                 in  opened { statusNotice = Just env.messages.noticeOpenedFromCache }
                             syncEditorFromCurrentState False
-                        _ | isOfflineOrLocal -> do
+                        _ | preferLocal -> do
                             modify $ \ s -> s
                                 { openingDocumentId  = Just docId
                                 , autoOpeningDraftId = Nothing
@@ -6042,7 +6144,7 @@ updateClientCore env action = case action of
                                 , cachedAt = now
                                 }
                             when (isRight eWrite && not stillDirty) (env.draftStorage.deleteStoredDraft doc.id)
-                            pure (OfflineWriteChecked eWrite)
+                            pure (PendingSavePersisted st.authSessionSeq doc.id now eWrite)
                         when stillDirty syncLocalDraftForCurrentState
             _ -> pure ()
 
@@ -6109,6 +6211,8 @@ updateClientCore env action = case action of
         case st.authState of
             AuthAuthenticated session
                 | st.networkStatus == NetworkOnline
+                    && not st.offlineStoreLoading
+                    && not st.draftsLoading
                     && isNothing st.syncingDocId
                     && isNothing st.savingDocument ->
                     case nextPendingSyncSaveExcluding st.syncSkippedDocIds st.pendingSaves of
@@ -6293,6 +6397,8 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , syncingItem                  = Nothing
     , syncSkippedDocIds            = Set.empty
     , isServingOfflineCache        = True
+    , offlineStoreLoading          = False
+    , draftsLoading                = False
     , conflictMerge                = Nothing
     , mergeRequestSeq              = state.mergeRequestSeq + 1
     , editorSyncVersion            = state.editorSyncVersion + 1
@@ -6367,6 +6473,8 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , syncingItem                  = Nothing
     , syncSkippedDocIds            = Set.empty
     , isServingOfflineCache        = False
+    , offlineStoreLoading          = False
+    , draftsLoading                = False
     , conflictMerge                = Nothing
     , mergeRequestSeq              = state.mergeRequestSeq + 1
     , editorSyncVersion            = state.editorSyncVersion + 1

@@ -140,6 +140,8 @@ emptyEditorSearchStatus = EditorSearchStatus
 data EditorCommand
     = CmdSyncDocument !EditorSyncPayload
       -- ^ 文書内容・フォーマット・読み取り専用設定を同期する
+    | CmdRenameDocumentId !Text !Text
+      -- ^ オフライン作成文書の ID 昇格時に Undo 履歴やカーソル位置を壊さずエディタ内部の文書 ID のみを付け替える (旧 ID, 新 ID)
     | CmdResetEditor
       -- ^ 文書選択解除時にエディタ内部の保留状態・検索・Undo 履歴を初期化する
     | CmdApplySearch !EditorSearchParams
@@ -180,6 +182,11 @@ instance ToJSON EditorCommand where
         , "readOnly"     Aeson..= payload.readOnly
         , "placeholder"  Aeson..= payload.placeholder
         , "resetHistory" Aeson..= payload.resetHistory
+        ]
+    toJSON (CmdRenameDocumentId oldId newId) = Aeson.object
+        [ "type"     Aeson..= ("renameDocumentId" :: Text)
+        , "oldDocId" Aeson..= oldId
+        , "newDocId" Aeson..= newId
         ]
     toJSON CmdResetEditor = Aeson.object
         [ "type" Aeson..= ("resetEditor" :: Text)
