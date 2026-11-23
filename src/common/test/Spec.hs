@@ -1479,6 +1479,17 @@ spec = do
                 `shouldBe` Right "header\nserver-change\nlocal-change\nfooter\n"
             resolveMergeOutcome (Map.singleton 0 (ChooseCustom "manual-merge\n")) outcome
                 `shouldBe` Right "header\nmanual-merge\nfooter\n"
+            -- ChooseCustom without trailing newline before following lines automatically inserts '\n' to prevent line-join corruption
+            resolveMergeOutcome (Map.singleton 0 (ChooseCustom "manual-merge-no-nl")) outcome
+                `shouldBe` Right "header\nmanual-merge-no-nl\nfooter\n"
+            -- ChooseCustom empty (deletion) does not inject a spurious blank line
+            resolveMergeOutcome (Map.singleton 0 (ChooseCustom "")) outcome
+                `shouldBe` Right "header\nfooter\n"
+            -- ChooseCustom at EOF preserves absence of trailing newline
+            let eofOutcome :: MergeOutcome
+                eofOutcome = mergeThreeWay "top\nbase-eof" "top\nours-eof" "top\ntheirs-eof"
+            resolveMergeOutcome (Map.singleton 0 (ChooseCustom "custom-eof")) eofOutcome
+                `shouldBe` Right "top\ncustom-eof"
             let rendered :: Text
                 rendered = renderMergedText defaultConflictMarkerLabels outcome
             Txt.isInfixOf "<<<<<<< LOCAL\nlocal-change\n=======\nserver-change\n>>>>>>> SERVER\n" rendered

@@ -5108,17 +5108,18 @@ spec = do
             (sIgnoredLate, _) <- runUpdateStep envClean (ConflictMergeLoaded 1 1 doc.id (Right serverCleanDoc) (Right baseDet)) sClosed
             sIgnoredLate.conflictMerge `shouldBe` Nothing
 
-            -- Load clean merge -> Save -> 409 re-conflict keeps modal open with error rendered inside modal
+            -- Load clean merge -> Save -> 409 re-conflict reloads latest server doc & keeps modal open with notice rendered inside modal (M18 Phase 3)
             (sAutoReady, _) <- runActionQueue envClean [OpenConflictMerge doc.id] initConflict
             (sAfter409, _) <- runActionQueue envClean [SaveResolvedMerge] sAutoReady
             case sAfter409.conflictMerge of
                 Just (MergeReady ms) -> ms.isSavingMerge `shouldBe` False
                 other                -> expectationFailure ("Expected MergeReady after 409, got: " <> show other)
-            sAfter409.lastError `shouldSatisfy` isJust
+            sAfter409.lastError `shouldBe` Nothing
+            sAfter409.statusNotice `shouldBe` Just jaMessages.noticeMergeReloaded
             let htmlErrModal :: Text
                 htmlErrModal = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sAfter409 (viewClient jaMessages sAfter409)))
             htmlErrModal `shouldSatisfy` Txt.isInfixOf "tt-merge-modal"
-            htmlErrModal `shouldSatisfy` Txt.isInfixOf jaMessages.errConflictMessage
+            htmlErrModal `shouldSatisfy` Txt.isInfixOf jaMessages.noticeMergeReloaded
 
             -- CloseConflictMerge is blocked while isSavingMerge == True
             let savingModalState :: ClientState
@@ -7224,6 +7225,196 @@ spec = do
             (sDismissed, _) <- runActionQueue env0 [DismissSyncConflict doc2.id, SyncConflictPersisted sWithRollback.authSessionSeq doc2.id (Left "late-err")] sWithRollback
             Map.member doc2.id sDismissed.syncConflicts `shouldBe` False
             Map.member doc2.id sDismissed.pendingSaves `shouldBe` False
+
+        it "M18 Phase 3: normalizes CRLF on import, reloads on consecutive 409 preserving edits, sync-deletes draft on dismiss, skips redundant confirm on recover, blocks trashed conflict merge/apply, and shows BASE + protects unmodified metadata" $ do
+            -- 1. CRLF / CR normalization on import prevents full-file 3-way merge conflicts
+            impReq <- expectRight (prepareImportedDocumentRequest (ImportedFile "win.md" "\xFEFFline1\r\nline2\rline3\r\n") Nothing emptyTagSet)
+            impReq.body `shouldBe` DocumentBody "line1\nline2\nline3\n"
+
+            -- 2. DismissSyncConflict deletes storedDrafts & calls deleteStoredDraft when not dirty-selected
+            authBase <- mkAuthenticatedState
+            uid <- expectRight (maybe (Left ("missing uid" :: Text)) Right (currentUserId authBase))
+            docBase <- mkSampleDocument "doc-m18p3" "元タイトル"
+            tagBase <- expectRight (mkTag "base-tag")
+            tagSrv  <- expectRight (mkTag "srv-tag")
+            folderSrv <- expectRight (mkFolderPath "server-folder")
+            revId1 <- expectRight (mkRevisionId "rev-m18p3-1")
+            revHash1 <- expectRight (mkContentHash (Txt.replicate 64 "a"))
+            srvTitle <- expectRight (mkDocumentTitle "サーバ変更タイトル")
+            let baseRevDetail :: RevisionDetail
+                baseRevDetail = RevisionDetail
+                    { id               = revId1
+                    , documentId       = docBase.id
+                    , revision         = initialRevisionNumber
+                    , parentRevisionId = Nothing
+                    , title            = docBase.title
+                    , body             = DocumentBody "header\noriginal\nfooter\n"
+                    , format           = FormatMarkdown
+                    , diff             = UnifiedDiff ""
+                    , contentHash      = revHash1
+                    , createdAt        = sampleUtcTime
+                    }
+                serverDoc1 :: Document
+                serverDoc1 = Document
+                    { id        = docBase.id
+                    , title     = srvTitle
+                    , body      = DocumentBody "header\nserver-v2\nfooter\n"
+                    , format    = FormatMarkdown
+                    , folder    = Just folderSrv
+                    , tags      = expectPureTagSet tagSrv
+                    , revision  = nextRevisionNumber initialRevisionNumber
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+                serverDoc2 :: Document
+                serverDoc2 = Document
+                    { id        = docBase.id
+                    , title     = srvTitle
+                    , body      = DocumentBody "header\nserver-v2\nfooter\nserver-v3-tail\n"
+                    , format    = FormatMarkdown
+                    , folder    = Just folderSrv
+                    , tags      = expectPureTagSet tagSrv
+                    , revision  = nextRevisionNumber serverDoc1.revision
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+                localPs :: PendingSyncSave
+                localPs = PendingSyncSave
+                    { docId         = docBase.id
+                    , ownerId       = uid
+                    , title         = docBase.title -- unmodified locally vs base!
+                    , body          = DocumentBody "header\nlocal-v2\nfooter\n"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing -- unmodified locally vs base!
+                    , tags          = expectPureTagSet tagBase -- unmodified locally vs base!
+                    , baseRevision  = initialRevisionNumber
+                    , baseUpdatedAt = Just sampleUtcTime
+                    , baseMetadata  = Just (BaseMetadataSnapshot Nothing (expectPureTagSet tagBase))
+                    , isLocalCreate = False
+                    , queuedAt      = sampleLaterUtcTime
+                    }
+                sc :: SyncConflict
+                sc = SyncConflict docBase.id uid localPs sampleLaterUtcTime "conflict" ConflictRevisionMismatch
+                sd :: StoredDraft
+                sd = StoredDraft docBase.id (Just uid) "元タイトル" localPs.body FormatMarkdown "" "" sampleUtcTime sampleLaterUtcTime
+
+            serverStepRef <- newIORef (0 :: Int)
+            (envM, _, _, _, deletedIdsRef, _) <-
+                mkFullMockClientEnv
+                    (\ req ->
+                        if req.method == MethodGet && Txt.isInfixOf "/revisions/" req.url
+                            then pure (Right (HttpResponse 200 (encodeStrict baseRevDetail)))
+                            else if req.method == MethodGet
+                                then do
+                                    step <- readIORef serverStepRef
+                                    if step == 0
+                                        then pure (Right (HttpResponse 200 (encodeStrict serverDoc1)))
+                                        else pure (Right (HttpResponse 200 (encodeStrict serverDoc2)))
+                                else if req.method == MethodPut
+                                    then do
+                                        step <- readIORef serverStepRef
+                                        writeIORef serverStepRef (step + 1)
+                                        if step == 0
+                                            then pure (Right (HttpResponse 409 "{\"error\":\"conflict\",\"message\":\"Revision mismatch\"}"))
+                                            else pure (Right (HttpResponse 200 (encodeStrict serverDoc2)))
+                                    else pure (Right (HttpResponse 201 (encodeStrict docBase)))
+                    )
+                    (pure (Right []))
+                    (pure FilePickCancelled)
+
+            let sWithConflict :: ClientState
+                sWithConflict = authBase
+                    { syncConflicts = Map.singleton docBase.id sc
+                    , storedDrafts  = Map.singleton docBase.id sd
+                    }
+            -- DismissSyncConflict clears storedDrafts + calls deleteStoredDraft
+            writeIORef deletedIdsRef []
+            (sDismissed, _) <- runActionQueue envM [DismissSyncConflict docBase.id] sWithConflict
+            Map.member docBase.id sDismissed.storedDrafts `shouldBe` False
+            readIORef deletedIdsRef >>= (`shouldSatisfy` elem docBase.id)
+
+            -- 3. RecoverConflictAsNewDocument on currently selected same doc skips confirm ONLY when draft matches conflict.localSave;
+            --    if user edited further after conflict, unsaved confirmation modal is still shown to prevent data loss.
+            let sDirtySameMatches :: ClientState
+                sDirtySameMatches = (applyDocumentCreated jaMessages (Right docBase) sWithConflict)
+                    { draft = EditorDraft
+                        { titleInput  = toText localPs.title
+                        , body        = localPs.body
+                        , format      = localPs.format
+                        , folderInput = ""
+                        , tagsInput   = formatTagsInput localPs.tags
+                        }
+                    , draftBodyDirty = True
+                    }
+            (sRecovered, _) <- runActionQueue envM [RecoverConflictAsNewDocument docBase.id] sDirtySameMatches
+            sRecovered.pendingNavigation `shouldBe` Nothing
+            Map.member docBase.id sRecovered.syncConflicts `shouldBe` False
+
+            let sDirtySameExtraEdit :: ClientState
+                sDirtySameExtraEdit = sDirtySameMatches
+                    { draft = withDraftBody (DocumentBody "さらに追記した未保存内容") sDirtySameMatches.draft
+                    }
+            (sMustConfirm, _) <- runActionQueue envM [RecoverConflictAsNewDocument docBase.id] sDirtySameExtraEdit
+            sMustConfirm.pendingNavigation `shouldBe` Just (NavRecoverConflictAsNew docBase.id)
+
+            -- DismissSyncConflict preserves storedDraft when doc is currently dirty-selected
+            writeIORef deletedIdsRef []
+            (sDismissDirty, _) <- runActionQueue envM [DismissSyncConflict docBase.id] sDirtySameExtraEdit
+            Map.member docBase.id sDismissDirty.storedDrafts `shouldBe` True
+            readIORef deletedIdsRef >>= (`shouldBe` [])
+
+            -- 4. OpenConflictMerge -> BASE displayed in metadata UI, SelectAllMergeChoices ChooseOurs preserves unmodified server metadata,
+            --    and consecutive 409 advances BASE to prevMs.serverDocument so already-resolved conflict does not resurface and re-save succeeds cleanly!
+            (sMergeOpen, _) <- runActionQueue envM [OpenConflictMerge docBase.id] sWithConflict
+            let modalHtml :: Text
+                modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sMergeOpen (viewClient jaMessages sMergeOpen)))
+            modalHtml `shouldSatisfy` Txt.isInfixOf (jaMessages.mergeLabelBase <> ": 元タイトル")
+            -- SelectAllMergeChoices ChooseOurs must keep MetaChooseTheirs for title/folder/tags that were unmodified locally
+            (sAllOurs, _) <- runActionQueue envM [SelectAllMergeChoices ChooseOurs] sMergeOpen
+            case sAllOurs.conflictMerge of
+                Just (MergeReady ms) -> do
+                    Map.lookup MetaFieldTitle ms.metadataChoices `shouldBe` Just MetaChooseTheirs
+                    Map.lookup MetaFieldFolder ms.metadataChoices `shouldBe` Just MetaChooseTheirs
+                    Map.lookup MetaFieldTags ms.metadataChoices `shouldBe` Just MetaChooseTheirs
+                other -> expectationFailure ("Expected MergeReady, got: " <> show other)
+            -- Edit conflict with ChooseCustom (without trailing newline!) and save -> hits 409 -> reloads serverDoc2 with BASE=serverDoc1 (r2),
+            -- resulting in 0 conflicts (auto-merged with server-v3-tail!) and allowing immediate SaveResolvedMerge to succeed!
+            (sCustomChosen, _) <- runActionQueue envM [SelectMergeChoice 0 (ChooseCustom "hand-edited-line")] sAllOurs
+            (sAfter409Reload, _) <- runActionQueue envM [SaveResolvedMerge] sCustomChosen
+            sAfter409Reload.lastError `shouldBe` Nothing
+            sAfter409Reload.statusNotice `shouldBe` Just jaMessages.noticeMergeReloaded
+            case sAfter409Reload.conflictMerge of
+                Just (MergeReady reloadedMs) -> do
+                    reloadedMs.baseRevision `shouldBe` serverDoc1.revision
+                    reloadedMs.serverDocument.revision `shouldBe` serverDoc2.revision
+                    reloadedMs.localSave.body `shouldBe` DocumentBody "header\nhand-edited-line\nfooter\n"
+                    reloadedMs.mergeOutcome.hasConflicts `shouldBe` False
+                    reloadedMs.isSavingMerge `shouldBe` False
+                other -> expectationFailure ("Expected MergeReady after consecutive 409 reload, got: " <> show other)
+            (sFinalMerged, _) <- runActionQueue envM [SaveResolvedMerge] sAfter409Reload
+            sFinalMerged.conflictMerge `shouldBe` Nothing
+            sFinalMerged.statusNotice `shouldBe` Just jaMessages.noticeMergeSaved
+
+            -- 5. Trashed document blocks ConflictMergeLoaded and ConflictLocalApplyLoaded, upgrading conflict to ConflictInTrash
+            let trashedDoc :: Document
+                trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) serverDoc1
+            (envTrashed, _, _, _, _, _) <-
+                mkFullMockClientEnv
+                    (\ req ->
+                        if req.method == MethodGet && Txt.isInfixOf "/revisions/" req.url
+                            then pure (Right (HttpResponse 200 (encodeStrict baseRevDetail)))
+                            else pure (Right (HttpResponse 200 (encodeStrict trashedDoc)))
+                    )
+                    (pure (Right []))
+                    (pure FilePickCancelled)
+            (sMergeTrashed, _) <- runActionQueue envTrashed [OpenConflictMerge docBase.id] sWithConflict
+            sMergeTrashed.conflictMerge `shouldBe` Nothing
+            fmap (.kind) (Map.lookup docBase.id sMergeTrashed.syncConflicts) `shouldBe` Just ConflictInTrash
+            (sApplyTrashed, _) <- runActionQueue envTrashed [ApplyConflictLocalCopy docBase.id] sWithConflict
+            sApplyTrashed.selectedDocument `shouldBe` Nothing
+            fmap (.kind) (Map.lookup docBase.id sApplyTrashed.syncConflicts) `shouldBe` Just ConflictInTrash
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

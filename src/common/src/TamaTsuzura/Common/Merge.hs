@@ -200,15 +200,38 @@ resolveConflictBlock choice cb = case choice of
 
 -- | 競合ブロックごとの選択マップを用いて 'MergeOutcome' 全体を最終テキストへ解決する。
 -- 1 件でも未選択の競合ブロックが残っている場合は、最初の未解決競合インデックスを 'Left' で返す。
+-- また、後続に非空リージョンが続く位置で 'ChooseCustom' が末尾改行なしで与えられた場合、
+-- 直後のクリーン行と 1 行に結合破壊されるのを防ぐため自動的に @\\n@ を補完する。
 resolveMergeOutcome :: Map Int ConflictChoice -> MergeOutcome -> Either Int Text
 resolveMergeOutcome choices outcome =
-    Txt.concat <$> traverse resolveRegion outcome.regions
+    Txt.concat . snd <$> go outcome.regions
   where
-    resolveRegion :: MergeRegion -> Either Int Text
-    resolveRegion (MergeClean ls)    = Right (Txt.concat ls)
-    resolveRegion (MergeConflict cb) = case Map.lookup cb.conflictIndex choices of
+    go :: [MergeRegion] -> Either Int (Bool, [Text])
+    go [] = Right (False, [])
+    go (region : rest) = do
+        (hasFollowingContent, restChunks) <- go rest
+        chunk <- resolveRegion hasFollowingContent region
+        let hasAny :: Bool
+            hasAny = not (Txt.null chunk) || hasFollowingContent
+        Right (hasAny, chunk : restChunks)
+
+    resolveRegion :: Bool -> MergeRegion -> Either Int Text
+    resolveRegion _                   (MergeClean ls)    = Right (Txt.concat ls)
+    resolveRegion hasFollowingContent (MergeConflict cb) = case Map.lookup cb.conflictIndex choices of
         Nothing     -> Left cb.conflictIndex
-        Just choice -> Right (resolveConflictBlock choice cb)
+        Just choice ->
+            let raw :: Text
+                raw = resolveConflictBlock choice cb
+
+                adjusted :: Text
+                adjusted = case choice of
+                    ChooseCustom _
+                        | hasFollowingContent
+                            && not (Txt.null raw)
+                            && not (Txt.isSuffixOf "\n" raw) ->
+                            raw <> "\n"
+                    _ -> raw
+            in  Right adjusted
 
 -- | @base@ 上の 0 始まり半開区間 @[baseStart, baseEnd)@ に対する置換スパン。
 data EditSpan = EditSpan

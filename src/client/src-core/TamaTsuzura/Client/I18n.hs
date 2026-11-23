@@ -241,6 +241,8 @@ data UiMessages = UiMessages
       -- ^ マージ結果保存中のボタンラベル
     , noticeMergeSaved           :: !Text
       -- ^ 3-way マージ保存完了通知
+    , noticeMergeReloaded        :: !Text
+      -- ^ マージ保存時の連続 409 を受けて最新版で再マージした際の案内通知
     , errMergeUnresolved         :: !Text
       -- ^ 未解決の競合ブロックが残っている場合のエラー文言
     , historyDiffEmpty           :: !Text
@@ -848,6 +850,7 @@ jaMessages = UiMessages
     , actionSaveMerged           = "マージ結果を保存"
     , actionSavingMerged         = "マージ保存中..."
     , noticeMergeSaved           = "競合を 3-way マージして保存しました。"
+    , noticeMergeReloaded        = "マージ中にサーバ側で別の更新がありました。編集内容を保持したまま最新版で再マージしました。内容を確認して再度保存してください。"
     , errMergeUnresolved         = "未解決の競合箇所が残っています。すべての競合ブロックで採用方針を選択してください。"
     , historyDiffEmpty           = "前の版からの本文差分はありません（タイトル・形式のみの変更、または空本文です）。"
     , historyTrashedRestoreHint  = "ゴミ箱内の文書は過去リビジョンへ復元できません。先に文書を復元してください。"

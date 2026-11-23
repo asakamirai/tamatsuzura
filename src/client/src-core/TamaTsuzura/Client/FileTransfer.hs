@@ -21,6 +21,7 @@ module TamaTsuzura.Client.FileTransfer
     , inferDocumentFormatFromFileName
     , deriveTitleFromFileName
     , stripUtf8Bom
+    , normalizeLineEndings
     , prepareImportedDocumentRequest
       -- * 純粋な JSFFI 応答デコード関数
     , decodeExportResultJson
@@ -253,6 +254,12 @@ deriveTitleFromFileName rawName =
 stripUtf8Bom :: Text -> Text
 stripUtf8Bom txt = fromMaybe txt (Txt.stripPrefix "\xFEFF" txt)
 
+-- | 改行コード (@CRLF@ / 単独 @CR@) を @LF@ へ正規化する。
+-- Windows 等で作成されたファイルを取り込んだ後、CodeMirror 6 (@LF@ 基準) で編集した際に
+-- 全行が改行差分による偽競合になるのを防ぐ。
+normalizeLineEndings :: Text -> Text
+normalizeLineEndings = Txt.replace "\r" "\n" . Txt.replace "\r\n" "\n"
+
 -- | 読み込まれたファイルと現在のフォルダ・タグ選択から、
 -- ドメイン検証済みの @POST /api/documents@ 用 'CreateDocumentRequest' を構築する。
 prepareImportedDocumentRequest ::
@@ -265,7 +272,7 @@ prepareImportedDocumentRequest imported mFolder tags = do
         derivedTitle = deriveTitleFromFileName imported.fileName
 
         cleanBody :: DocumentBody
-        cleanBody = DocumentBody (stripUtf8Bom imported.content)
+        cleanBody = DocumentBody (normalizeLineEndings (stripUtf8Bom imported.content))
 
         inferredFormat :: DocumentFormat
         inferredFormat = inferDocumentFormatFromFileName imported.fileName

@@ -57,7 +57,8 @@ import           TamaTsuzura.Client.EditorBridge (EditorStats(..))
 import           TamaTsuzura.Client.I18n         (UiMessages(..), formatDocumentFormat, formatExtensionCategory)
 import           TamaTsuzura.Client.Markdown     (MarkdownBlock, parseMarkdown, renderMarkdownBlocks)
 import           TamaTsuzura.Client.OfflineSync
-    ( ConflictKind(..)
+    ( BaseMetadataSnapshot(..)
+    , ConflictKind(..)
     , DisplaySettings(..)
     , EditorFontSize(..)
     , NetworkStatus(..)
@@ -599,7 +600,9 @@ viewNotifications msgs state =
         ( [ if isJust state.conflictMerge
                 then H.div_ [ HP.class_ "tt-slot-empty" ] []
                 else viewErrorBanner msgs state.lastError
-          , viewNoticeBanner msgs state.statusNotice
+          , if isJust state.conflictMerge
+                then H.div_ [ HP.class_ "tt-slot-empty" ] []
+                else viewNoticeBanner msgs state.statusNotice
           , viewOfflineCacheBanner msgs state
           ]
             <> case state.authState of
@@ -2370,7 +2373,7 @@ viewModals msgs state = case state.authState of
                         "tt-btn tt-btn-primary"
             , case state.conflictMerge of
                 Nothing         -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-                Just mergeState -> viewConflictMergeModal msgs state.lastError mergeState
+                Just mergeState -> viewConflictMergeModal msgs state.lastError state.statusNotice mergeState
             , case (state.accountSettings.accountModalOpen, currentAuthSession state) of
                 (True, Just session) -> viewAccountSettingsModal msgs session.user state.accountSettings
                 _                    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
@@ -2599,9 +2602,10 @@ viewAccountSettingsModal msgs userProf acc =
 viewConflictMergeModal ::
        UiMessages
     -> Maybe Text
+    -> Maybe Text
     -> ConflictMergeState
     -> View () () ClientState ClientAction
-viewConflictMergeModal msgs mErr mergeState =
+viewConflictMergeModal msgs mErr mNotice mergeState =
     let isSaving :: Bool
         isSaving = case mergeState of
             MergeReady mSess -> mSess.isSavingMerge
@@ -2653,6 +2657,7 @@ viewConflictMergeModal msgs mErr mergeState =
                         [ H.h2_ [ HP.class_ "tt-modal-title" ]
                             [ text (ms (msgs.mergeModalTitle <> " — " <> displayTitle msgs mSess.localSave.title)) ]
                         , viewErrorBanner msgs mErr
+                        , viewNoticeBanner msgs mNotice
                         , H.div_ [ HP.class_ "tt-merge-summary" ]
                             [ H.span_ []
                                 [ text (ms ("BASE r" <> toText mSess.baseRevision <> " / SERVER r" <> toText mSess.serverDocument.revision <> " — " <> summaryText)) ]
@@ -2710,21 +2715,25 @@ viewConflictMergeModal msgs mErr mergeState =
         let rows :: [View () () ClientState ClientAction]
             rows =
                 [ metaRow MetaFieldTitle msgs.mergeMetaTitleLabel
+                    (Just (displayTitle msgs mSess.baseTitle))
                     (displayTitle msgs mSess.localSave.title)
                     (displayTitle msgs mSess.serverDocument.title)
                 | mSess.localSave.title /= mSess.serverDocument.title
                 ]
                 <> [ metaRow MetaFieldFormat msgs.mergeMetaFormatLabel
+                       (Just (formatDocumentFormat msgs mSess.baseFormat))
                        (formatDocumentFormat msgs mSess.localSave.format)
                        (formatDocumentFormat msgs mSess.serverDocument.format)
                    | mSess.localSave.format /= mSess.serverDocument.format
                    ]
                 <> [ metaRow MetaFieldFolder msgs.mergeMetaFolderLabel
+                       (fmap (maybe msgs.mergeMetaUnsetHint toText . (.folder)) mSess.localSave.baseMetadata)
                        (maybe msgs.mergeMetaUnsetHint toText mSess.localSave.folder)
                        (maybe msgs.mergeMetaUnsetHint toText mSess.serverDocument.folder)
                    | mSess.localSave.folder /= mSess.serverDocument.folder
                    ]
                 <> [ metaRow MetaFieldTags msgs.mergeMetaTagsLabel
+                       (fmap (formatTagsLabel . (.tags)) mSess.localSave.baseMetadata)
                        (formatTagsLabel mSess.localSave.tags)
                        (formatTagsLabel mSess.serverDocument.tags)
                    | mSess.localSave.tags /= mSess.serverDocument.tags
@@ -2741,8 +2750,8 @@ viewConflictMergeModal msgs mErr mergeState =
             [] -> msgs.mergeMetaUnsetHint
             xs -> Txt.intercalate ", " (map toText xs)
 
-        metaRow :: MetadataField -> Text -> Text -> Text -> View () () ClientState ClientAction
-        metaRow field labelText oursVal theirsVal =
+        metaRow :: MetadataField -> Text -> Maybe Text -> Text -> Text -> View () () ClientState ClientAction
+        metaRow field labelText mBaseVal oursVal theirsVal =
             let currentChoice :: MetadataChoice
                 currentChoice = Map.findWithDefault MetaChooseOurs field mSess.metadataChoices
 
@@ -2763,11 +2772,16 @@ viewConflictMergeModal msgs mErr mergeState =
             in  H.div_ [ HP.class_ "tt-merge-meta-row" ]
                     [ H.div_ [ HP.class_ "tt-merge-meta-name" ] [ text (ms labelText) ]
                     , H.div_ [ HP.class_ "tt-merge-meta-values" ]
-                        [ H.span_ [ HP.class_ "tt-merge-meta-ours" ]
-                            [ text (ms (msgs.mergeLabelOurs <> ": " <> oursVal)) ]
-                        , H.span_ [ HP.class_ "tt-merge-meta-theirs" ]
-                            [ text (ms (msgs.mergeLabelTheirs <> ": " <> theirsVal)) ]
-                        ]
+                        ( [ H.span_ [ HP.class_ "tt-merge-meta-base" ]
+                                [ text (ms (msgs.mergeLabelBase <> ": " <> baseVal)) ]
+                          | Just baseVal <- [mBaseVal]
+                          ]
+                            <> [ H.span_ [ HP.class_ "tt-merge-meta-ours" ]
+                                    [ text (ms (msgs.mergeLabelOurs <> ": " <> oursVal)) ]
+                               , H.span_ [ HP.class_ "tt-merge-meta-theirs" ]
+                                    [ text (ms (msgs.mergeLabelTheirs <> ": " <> theirsVal)) ]
+                               ]
+                        )
                     , H.div_ [ HP.class_ "tt-merge-choices" ]
                         [ metaBtn MetaChooseOurs   msgs.mergeChoiceOurs
                         , metaBtn MetaChooseTheirs msgs.mergeChoiceTheirs

@@ -823,6 +823,10 @@ data MergeSession = MergeSession
       -- ^ マージ対象文書 ID
     , baseRevision    :: !RevisionNumber
       -- ^ 共通祖先リビジョン番号
+    , baseTitle       :: !DocumentTitle
+      -- ^ 共通祖先リビジョンのタイトル (メタデータ競合 UI の BASE 表示および一括選択時の未変更保護用)
+    , baseFormat      :: !DocumentFormat
+      -- ^ 共通祖先リビジョンのフォーマット種別 (メタデータ競合 UI の BASE 表示および一括選択時の未変更保護用)
     , serverDocument  :: !Document
       -- ^ サーバ側の最新文書スナップショット (@base_revision@ 基準)
     , localSave       :: !PendingSyncSave
@@ -848,10 +852,19 @@ initialMergeMetadataChoices ::
     -> PendingSyncSave
     -> Document
     -> Map MetadataField MetadataChoice
-initialMergeMetadataChoices baseDetail localSave serverDoc =
+initialMergeMetadataChoices baseDetail =
+    initialMergeMetadataChoicesFromBase baseDetail.title baseDetail.format
+
+initialMergeMetadataChoicesFromBase ::
+       DocumentTitle
+    -> DocumentFormat
+    -> PendingSyncSave
+    -> Document
+    -> Map MetadataField MetadataChoice
+initialMergeMetadataChoicesFromBase baseTitleVal baseFormatVal localSave serverDoc =
     Map.fromList $
-        [ (MetaFieldTitle,  choose3 baseDetail.title  localSave.title  serverDoc.title)
-        , (MetaFieldFormat, choose3 baseDetail.format localSave.format serverDoc.format)
+        [ (MetaFieldTitle,  choose3 baseTitleVal  localSave.title  serverDoc.title)
+        , (MetaFieldFormat, choose3 baseFormatVal localSave.format serverDoc.format)
         ]
             <> case localSave.baseMetadata of
                 Nothing -> []
@@ -1421,6 +1434,8 @@ data ClientAction
       -- ^ 3-way マージ結果をサーバへ保存 (@PUT /api/documents/{id}@ with @base_revision@) する
     | ConflictMergeSaved !Int !DocumentId !(Either ApiClientError Document)
       -- ^ 3-way マージ保存の応答受信 (認証世代, 文書 ID, 結果)
+    | ConflictMergeReloaded !Int !Int !DocumentId !PendingSyncSave !(Either ApiClientError Document)
+      -- ^ 連続 409 時の最新サーバ版再取得応答 (認証世代, マージ世代, 文書 ID, 編集維持済みローカル案, 最新サーバ文書)
     | CloseConflictMerge
       -- ^ 3-way マージ解決モーダルを閉じる
     | ToggleAccountSettings
@@ -6200,23 +6215,42 @@ updateClientCore env action = case action of
             case Map.lookup docId st.syncConflicts of
                 Nothing -> pure ()
                 Just conflict -> case eDoc of
-                    Right serverDoc -> do
-                        cacheDocumentLocally serverDoc
-                        applyConflictToEditor serverDoc conflict
+                    Right serverDoc
+                        | isTrashed serverDoc ->
+                            markConflictInTrash docId conflict
+                        | otherwise -> do
+                            cacheDocumentLocally serverDoc
+                            applyConflictToEditor serverDoc conflict
                     Left _ ->
                         case fmap (.document) (Map.lookup docId st.cachedDocuments) of
-                            Just cachedDoc -> applyConflictToEditor cachedDoc conflict
-                            Nothing        -> pure ()
+                            Just cachedDoc
+                                | isTrashed cachedDoc -> markConflictInTrash docId conflict
+                                | otherwise           -> applyConflictToEditor cachedDoc conflict
+                            Nothing -> pure ()
     RecoverConflictAsNewDocument docId -> do
         st <- get
         case (currentAuthSession st, Map.lookup docId st.syncConflicts) of
-            (Just _, Just _)
+            (Just _, Just conflict)
                 | st.networkStatus == NetworkOnline
                     && not st.isCreatingDocument
                     && not st.isImportingDocument ->
-                    if isCurrentDocumentDirty st
-                        then modify (\ s -> s { pendingNavigation = Just (NavRecoverConflictAsNew docId) })
-                        else executeNavigation (NavRecoverConflictAsNew docId)
+                    -- 同一文書を開いており、かつ現在のドラフトが退避済みの conflict.localSave と完全一致している場合のみ
+                    -- 不要な未保存確認モーダルをスキップする (退避後に追記編集がある場合は確認モーダルで保護する)。
+                    let isUnmodifiedSameConflictDraft :: Bool
+                        isUnmodifiedSameConflictDraft =
+                            fmap (.id) st.selectedDocument == Just docId
+                                && not st.hasPendingEditorBody
+                                && case validateEditorDraft st.draft of
+                                    Right req ->
+                                        req.title == conflict.localSave.title
+                                            && req.body == conflict.localSave.body
+                                            && req.format == conflict.localSave.format
+                                            && req.folder == conflict.localSave.folder
+                                            && req.tags == conflict.localSave.tags
+                                    Left _ -> False
+                    in  if isCurrentDocumentDirty st && not isUnmodifiedSameConflictDraft
+                            then modify (\ s -> s { pendingNavigation = Just (NavRecoverConflictAsNew docId) })
+                            else executeNavigation (NavRecoverConflictAsNew docId)
             _ -> pure ()
     ConflictRecoveredAsNew seqNo oldDocId eDoc ->
         guardAuthResponse seqNo eDoc $ do
@@ -6232,6 +6266,7 @@ updateClientCore env action = case action of
                         Right _ -> base
                             { syncConflicts          = Map.delete oldDocId base.syncConflicts
                             , conflictWriteRollbacks = Map.delete oldDocId base.conflictWriteRollbacks
+                            , storedDrafts           = Map.delete oldDocId base.storedDrafts
                             , filterState            = if shouldReloadList then defaultFilterState else base.filterState
                             , statusNotice           = Just env.messages.noticeConflictRecovered
                             }
@@ -6240,7 +6275,9 @@ updateClientCore env action = case action of
             case eDoc of
                 Right doc -> do
                     cacheDocumentLocally doc
-                    io_ (env.offlineStore.deleteSyncConflict oldDocId)
+                    io_ $ do
+                        env.offlineStore.deleteSyncConflict oldDocId
+                        env.draftStorage.deleteStoredDraft oldDocId
                     for_ (currentUserId stBefore) $ \ uid ->
                         io_ $ do
                             env.offlineStore.broadcastTabEvent (TabPendingUpdated uid)
@@ -6252,10 +6289,18 @@ updateClientCore env action = case action of
                 Left _ -> pure ()
     DismissSyncConflict docId -> do
         st <- get
+        let shouldDeleteDraft :: Bool
+            shouldDeleteDraft =
+                fmap (.id) st.selectedDocument /= Just docId || not (isCurrentDocumentDirty st)
         modify $ \ s -> s
             { syncConflicts            = Map.delete docId s.syncConflicts
             , failedOfflineWriteDocIds = Set.delete docId s.failedOfflineWriteDocIds
             , conflictWriteRollbacks   = Map.delete docId s.conflictWriteRollbacks
+            , storedDrafts             = if shouldDeleteDraft then Map.delete docId s.storedDrafts else s.storedDrafts
+            , restoredDraftDocId       = if shouldDeleteDraft && s.restoredDraftDocId == Just docId then Nothing else s.restoredDraftDocId
+            , staleDraftPrompt         = case s.staleDraftPrompt of
+                Just sd | shouldDeleteDraft && sd.docId == docId -> Nothing
+                other                                            -> other
             , conflictMerge            = case s.conflictMerge of
                 Just (MergeLoading _ mid) | mid == docId      -> Nothing
                 Just (MergeReady ms)      | ms.docId == docId -> Nothing
@@ -6264,6 +6309,7 @@ updateClientCore env action = case action of
             }
         io_ $ do
             env.offlineStore.deleteSyncConflict docId
+            when shouldDeleteDraft (env.draftStorage.deleteStoredDraft docId)
             for_ (currentUserId st) (env.offlineStore.broadcastTabEvent . TabPendingUpdated)
     OpenConflictMerge docId -> do
         st <- get
@@ -6299,6 +6345,8 @@ updateClientCore env action = case action of
                 (Just (MergeLoading activeSeq activeDocId), Just conflict)
                     | activeSeq == reqSeq && activeDocId == docId ->
                         case (eServerDoc, eBaseRev) of
+                            (Right serverDoc, _) | isTrashed serverDoc ->
+                                markConflictInTrash docId conflict
                             (Right serverDoc, Right baseDetail) -> do
                                 let outcome :: MergeOutcome
                                     outcome = mergeThreeWay
@@ -6310,6 +6358,8 @@ updateClientCore env action = case action of
                                     session = MergeSession
                                         { docId           = docId
                                         , baseRevision    = conflict.localSave.baseRevision
+                                        , baseTitle       = baseDetail.title
+                                        , baseFormat      = baseDetail.format
                                         , serverDocument  = serverDoc
                                         , localSave       = conflict.localSave
                                         , baseBody        = baseDetail.body
@@ -6357,12 +6407,18 @@ updateClientCore env action = case action of
 
                     nextMeta :: Map MetadataField MetadataChoice
                     nextMeta = case choice of
-                        ChooseOurs -> Map.fromList
-                            [ (MetaFieldTitle,  MetaChooseOurs)
-                            , (MetaFieldFormat, MetaChooseOurs)
-                            , (MetaFieldFolder, MetaChooseOurs)
-                            , (MetaFieldTags,   MetaChooseOurs)
-                            ]
+                        ChooseOurs ->
+                            -- 一括「自分の変更を採用」でも、ローカル未変更・サーバ側のみ変更されたメタデータは保護する。
+                            let pickOursProtected :: Eq a => Maybe a -> a -> a -> MetadataChoice
+                                pickOursProtected (Just baseVal) oursVal theirsVal
+                                    | oursVal == baseVal && theirsVal /= baseVal = MetaChooseTheirs
+                                pickOursProtected _ _ _ = MetaChooseOurs
+                            in  Map.fromList
+                                    [ (MetaFieldTitle,  pickOursProtected (Just ms.baseTitle)  ms.localSave.title  ms.serverDocument.title)
+                                    , (MetaFieldFormat, pickOursProtected (Just ms.baseFormat) ms.localSave.format ms.serverDocument.format)
+                                    , (MetaFieldFolder, pickOursProtected (fmap (.folder) ms.localSave.baseMetadata) ms.localSave.folder ms.serverDocument.folder)
+                                    , (MetaFieldTags,   pickOursProtected (fmap (.tags)   ms.localSave.baseMetadata) ms.localSave.tags   ms.serverDocument.tags)
+                                    ]
                         ChooseTheirs -> Map.fromList
                             [ (MetaFieldTitle,  MetaChooseTheirs)
                             , (MetaFieldFormat, MetaChooseTheirs)
@@ -6463,12 +6519,107 @@ updateClientCore env action = case action of
                     io (TagsLoaded seqNo <$> listTags env.apiClient)
                     io (FoldersLoaded seqNo <$> listFolders env.apiClient)
                 Left err ->
+                    case stBefore.conflictMerge of
+                        Just (MergeReady ms) | ms.docId == docId && isDocumentInTrashError err ->
+                            case Map.lookup docId stBefore.syncConflicts of
+                                Just conflict -> markConflictInTrash docId conflict
+                                Nothing ->
+                                    modify $ \ s -> s
+                                        { conflictMerge = Nothing
+                                        , lastError     = Just env.messages.errSyncInTrashReason
+                                        }
+                        Just (MergeReady ms) | ms.docId == docId && isConflictError err -> do
+                            -- 連続 409 時はユーザーが手動解決・編集済みだった本文とメタデータを保持したまま
+                            -- 最新サーバ版を再取得し、再マージセッションへ引き継ぐ。
+                            let (resolvedTitle, resolvedFormat, resolvedFolder, resolvedTags) = resolveMergeMetadata ms
+
+                                resolvedBody :: DocumentBody
+                                resolvedBody = case resolveMergeOutcome ms.choices ms.mergeOutcome of
+                                    Right mergedTxt -> DocumentBody mergedTxt
+                                    Left _          -> ms.localSave.body
+
+                                preservedLocal :: PendingSyncSave
+                                preservedLocal = PendingSyncSave
+                                    { docId         = ms.localSave.docId
+                                    , ownerId       = ms.localSave.ownerId
+                                    , title         = resolvedTitle
+                                    , body          = resolvedBody
+                                    , format        = resolvedFormat
+                                    , folder        = resolvedFolder
+                                    , tags          = resolvedTags
+                                    , baseRevision  = ms.serverDocument.revision
+                                    , baseUpdatedAt = Just ms.serverDocument.updatedAt
+                                    , baseMetadata  = Just (BaseMetadataSnapshot ms.serverDocument.folder ms.serverDocument.tags)
+                                    , isLocalCreate = False
+                                    , queuedAt      = ms.localSave.queuedAt
+                                    }
+
+                                nextReqSeq :: Int
+                                nextReqSeq = stBefore.mergeRequestSeq + 1
+                            modify $ \ s -> s
+                                { mergeRequestSeq = nextReqSeq
+                                , conflictMerge   = Just (MergeReady ms { isSavingMerge = True })
+                                , lastError       = Nothing
+                                }
+                            io (ConflictMergeReloaded seqNo nextReqSeq docId preservedLocal <$> getDocument env.apiClient docId)
+                        _ ->
+                            modify $ \ s -> s
+                                { conflictMerge = case s.conflictMerge of
+                                    Just (MergeReady ms) | ms.docId == docId -> Just (MergeReady ms { isSavingMerge = False })
+                                    other                                    -> other
+                                , lastError     = Just (formatApiClientError env.messages err)
+                                }
+    ConflictMergeReloaded seqNo reqSeq docId preservedLocal eNewServerDoc ->
+        guardAuthResponse seqNo eNewServerDoc $ do
+            st <- get
+            when (st.mergeRequestSeq == reqSeq) $ case (st.conflictMerge, eNewServerDoc) of
+                (Just (MergeReady prevMs), Right newServerDoc) | prevMs.docId == docId ->
+                    if isTrashed newServerDoc
+                        then case Map.lookup docId st.syncConflicts of
+                            Just conflict -> markConflictInTrash docId conflict
+                            Nothing ->
+                                modify $ \ s -> s
+                                    { conflictMerge = Nothing
+                                    , lastError     = Just env.messages.errSyncInTrashReason
+                                    }
+                        else do
+                            -- 直前のマージ済み内容 (preservedLocal) は prevMs.serverDocument の変更を統合済みのため、
+                            -- 新しい共通祖先 (BASE) を prevMs.serverDocument へ進めて再マージすることで、
+                            -- 既解決競合の再燃や前回サーバ側メタデータ変更による最新版巻き戻りを防ぐ。
+                            let prevSrv :: Document
+                                prevSrv = prevMs.serverDocument
+
+                                nextOutcome :: MergeOutcome
+                                nextOutcome = mergeThreeWay
+                                    (toText prevSrv.body)
+                                    (toText preservedLocal.body)
+                                    (toText newServerDoc.body)
+
+                                nextSession :: MergeSession
+                                nextSession = MergeSession
+                                    { docId           = docId
+                                    , baseRevision    = prevSrv.revision
+                                    , baseTitle       = prevSrv.title
+                                    , baseFormat      = prevSrv.format
+                                    , serverDocument  = newServerDoc
+                                    , localSave       = preservedLocal
+                                    , baseBody        = prevSrv.body
+                                    , mergeOutcome    = nextOutcome
+                                    , choices         = Map.empty
+                                    , metadataChoices = initialMergeMetadataChoicesFromBase prevSrv.title prevSrv.format preservedLocal newServerDoc
+                                    , isSavingMerge   = False
+                                    }
+                            modify $ \ s -> s
+                                { conflictMerge = Just (MergeReady nextSession)
+                                , lastError     = Nothing
+                                , statusNotice  = Just env.messages.noticeMergeReloaded
+                                }
+                (Just (MergeReady prevMs), Left err) | prevMs.docId == docId ->
                     modify $ \ s -> s
-                        { conflictMerge = case s.conflictMerge of
-                            Just (MergeReady ms) | ms.docId == docId -> Just (MergeReady ms { isSavingMerge = False })
-                            other                                    -> other
+                        { conflictMerge = Just (MergeReady prevMs { isSavingMerge = False })
                         , lastError     = Just (formatApiClientError env.messages err)
                         }
+                _ -> pure ()
     CloseConflictMerge ->
         modify $ \ s -> case s.conflictMerge of
             Just (MergeReady ms) | ms.isSavingMerge -> s
@@ -7234,11 +7385,17 @@ updateClientCore env action = case action of
                         if st.networkStatus == NetworkOnline
                             then io (ConflictLocalApplyLoaded st.authSessionSeq docId <$> getDocument env.apiClient docId)
                             else case fmap (.document) (Map.lookup docId st.cachedDocuments) of
-                                Just cachedDoc -> applyConflictToEditor cachedDoc conflict
+                                Just cachedDoc
+                                    | isTrashed cachedDoc -> markConflictInTrash docId conflict
+                                    | otherwise           -> applyConflictToEditor cachedDoc conflict
                                 Nothing ->
                                     case st.selectedDocument of
-                                        Just selDoc | selDoc.id == docId -> applyConflictToEditor selDoc conflict
-                                        _                                -> pure ()
+                                        Just selDoc
+                                            | selDoc.id == docId ->
+                                                if isTrashed selDoc
+                                                    then markConflictInTrash docId conflict
+                                                    else applyConflictToEditor selDoc conflict
+                                        _ -> pure ()
                 _ -> pure ()
         NavRecoverConflictAsNew docId -> do
             st <- get
@@ -7375,6 +7532,29 @@ updateClientCore env action = case action of
                     , document = provisional.document
                     , cachedAt = now
                     }
+
+    markConflictInTrash :: DocumentId -> SyncConflict -> Effect () () ClientState ClientAction
+    markConflictInTrash docId conflict = do
+        st <- get
+        let updatedConflict :: SyncConflict
+            updatedConflict = conflict
+                { kind   = ConflictInTrash
+                , reason = env.messages.errSyncInTrashReason
+                }
+        modify $ \ s -> s
+            { conflictMerge = case s.conflictMerge of
+                Just (MergeLoading _ mid) | mid == docId      -> Nothing
+                Just (MergeReady ms)      | ms.docId == docId -> Nothing
+                other                                         -> other
+            , syncConflicts        = Map.insert docId updatedConflict s.syncConflicts
+            , pendingOfflineWrites = s.pendingOfflineWrites + 1
+            , lastError            = Just env.messages.errSyncInTrashReason
+            }
+        io $ do
+            eWrite <- env.offlineStore.putSyncConflict updatedConflict
+            when (isRight eWrite) $
+                for_ (currentUserId st) (env.offlineStore.broadcastTabEvent . TabPendingUpdated)
+            pure (OfflineWriteChecked st.authSessionSeq (Just docId) eWrite)
 
     applyConflictToEditor :: Document -> SyncConflict -> Effect () () ClientState ClientAction
     applyConflictToEditor baseDoc conflict = do
