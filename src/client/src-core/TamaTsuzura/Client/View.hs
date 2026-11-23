@@ -55,7 +55,17 @@ import           TamaTsuzura.Client.App
     )
 import           TamaTsuzura.Client.DraftStorage (DraftSyncState(..), StoredDraft(..))
 import           TamaTsuzura.Client.EditorBridge (EditorStats(..))
-import           TamaTsuzura.Client.I18n         (UiMessages(..), formatDocumentFormat, formatExtensionCategory)
+import           TamaTsuzura.Client.I18n
+    ( UiMessages(..)
+    , formatDocumentFormat
+    , formatExtensionCategory
+    , localizeCommandDescription
+    , localizeCommandLabel
+    , localizeExtensionDescription
+    , localizeExtensionName
+    , localizeParamLabel
+    , localizeParamOptionLabel
+    )
 import           TamaTsuzura.Client.Markdown     (MarkdownBlock, parseMarkdown, renderMarkdownBlocks)
 import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
@@ -476,6 +486,13 @@ viewHeader msgs state =
                 , HE.onClick ToggleAccountSettings
                 ]
                 [ text (ms (displayUserLabel userProf)) ]
+        , H.button_
+            [ HP.type_ "button"
+            , HP.class_ (if state.extensionsPanelOpen then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact")
+            , HP.aria_ "expanded" (if state.extensionsPanelOpen then "true" else "false")
+            , HE.onClick ToggleExtensionsPanel
+            ]
+            [ text (ms msgs.actionExtensionsToggle) ]
         , H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
@@ -1135,16 +1152,26 @@ viewEditorPane msgs state =
                 | isJust state.openingDocumentId ->
                     H.div_ [ HP.class_ "tt-editor-empty" ]
                         [ H.p_ [] [ text (ms msgs.loadingDocumentBody) ] ]
+                | state.extensionsPanelOpen ->
+                    viewExtensionsPanel msgs state True
                 | otherwise ->
                     H.div_ [ HP.class_ "tt-editor-empty" ]
                         [ H.p_ [] [ text (ms msgs.emptyEditorPrompt) ]
-                        , H.button_
-                            ( [ HP.type_ "button"
-                              , HP.class_ "tt-btn tt-btn-primary"
-                              , HE.onClick RequestCreateDocument
-                              ] <> disabledAttr (state.isCreatingDocument || state.isImportingDocument)
-                            )
-                            [ text (ms msgs.actionNewDocument) ]
+                        , H.div_ [ HP.class_ "tt-modal-actions" ]
+                            [ H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-primary"
+                                  , HE.onClick RequestCreateDocument
+                                  ] <> disabledAttr (state.isCreatingDocument || state.isImportingDocument)
+                                )
+                                [ text (ms msgs.actionNewDocument) ]
+                            , H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-secondary"
+                                , HE.onClick ToggleExtensionsPanel
+                                ]
+                                [ text (ms msgs.actionExtensionsToggle) ]
+                            ]
                         ]
             Just doc ->
                 viewActiveEditor msgs state doc
@@ -2091,10 +2118,13 @@ viewExtensionsPanel msgs state readOnly =
                 ]
                 [ text (ms msgs.actionCloseExtensions) ]
             ]
-        , if readOnly
-            then H.div_ [ HP.class_ "tt-banner tt-banner-warn", HP.role_ "status" ]
-                [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms msgs.extensionsTrashedHint) ] ]
-            else H.div_ [ HP.class_ "tt-slot-empty" ] []
+        , if isNothing state.selectedDocument
+            then H.div_ [ HP.class_ "tt-banner tt-banner-info", HP.role_ "status" ]
+                [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms msgs.extensionsNoDocHint) ] ]
+            else if readOnly
+                then H.div_ [ HP.class_ "tt-banner tt-banner-warn", HP.role_ "status" ]
+                    [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms msgs.extensionsTrashedHint) ] ]
+                else H.div_ [ HP.class_ "tt-slot-empty" ] []
         , H.div_ [ HP.class_ "tt-ext-panel-body" ]
             [ H.ul_ [ HP.class_ "tt-ext-list" ]
                 (map viewExtensionCard state.extensionCatalog)
@@ -2125,14 +2155,14 @@ viewExtensionsPanel msgs state readOnly =
                     [ H.div_ [ HP.class_ "tt-ext-card-info" ]
                         [ H.div_ [ HP.class_ "tt-ext-card-title-row" ]
                             [ H.span_ [ HP.class_ "tt-ext-card-name" ]
-                                [ text (ms (toText entry.metadata.name)) ]
+                                [ text (ms (localizeExtensionName msgs entry.metadata)) ]
                             , H.span_ [ HP.class_ "tt-doc-format" ]
                                 [ text (ms (formatExtensionCategory msgs entry.metadata.category)) ]
                             , H.span_ [ HP.class_ "tt-ext-version" ]
                                 [ text (ms ("v" <> toText entry.metadata.version)) ]
                             ]
                         , H.p_ [ HP.class_ "tt-ext-card-desc" ]
-                            [ text (ms entry.metadata.description) ]
+                            [ text (ms (localizeExtensionDescription msgs entry.metadata)) ]
                         ]
                     , H.label_ [ HP.class_ "tt-checkbox-label tt-ext-toggle" ]
                         [ H.input_
@@ -2165,7 +2195,7 @@ viewExtensionsPanel msgs state readOnly =
                 let currentVal :: Text
                     currentVal = Map.findWithDefault spec.defaultValue spec.paramKey cmdParamMap
                 in  H.label_ [ HP.class_ "tt-ext-param-field" ]
-                        [ H.span_ [] [ text (ms spec.label) ]
+                        [ H.span_ [] [ text (ms (localizeParamLabel msgs extId cmd.commandId spec)) ]
                         , if null spec.options
                             then H.input_
                                 [ HP.type_ "text"
@@ -2182,19 +2212,25 @@ viewExtensionsPanel msgs state readOnly =
                                     [ HP.value_ (ms opt.value)
                                     , HP.selected_ (opt.value == currentVal)
                                     ]
-                                    [ text (ms opt.label) ]
+                                    [ text (ms (localizeParamOptionLabel msgs extId cmd.commandId spec.paramKey opt)) ]
                                 | opt <- spec.options
                                 ]
                         ]
+
+            cmdLabel :: Text
+            cmdLabel = localizeCommandLabel msgs extId cmd
+
+            cmdDesc :: Text
+            cmdDesc = localizeCommandDescription msgs extId cmd
         in  H.div_ [ HP.class_ "tt-ext-cmd-row" ]
                 [ H.div_ [ HP.class_ "tt-ext-cmd-meta" ]
                     ( [ H.div_ [ HP.class_ "tt-ext-cmd-title-row" ]
-                            ( H.span_ [ HP.class_ "tt-ext-cmd-label" ] [ text (ms (toText cmd.label)) ]
+                            ( H.span_ [ HP.class_ "tt-ext-cmd-label" ] [ text (ms cmdLabel) ]
                             : [ H.span_ [ HP.class_ "tt-tag-chip" ] [ text (ms msgs.extensionsMarkdownOnly) ]
                               | cmd.markdownOnly
                               ]
                             )
-                      , H.span_ [ HP.class_ "tt-ext-cmd-desc" ] [ text (ms cmd.description) ]
+                      , H.span_ [ HP.class_ "tt-ext-cmd-desc" ] [ text (ms cmdDesc) ]
                       ]
                         <> [ H.div_ [ HP.class_ "tt-ext-params" ] (map renderParamControl cmd.paramSpecs)
                            | not (null cmd.paramSpecs)
@@ -2206,7 +2242,7 @@ viewExtensionsPanel msgs state readOnly =
                       , HE.onClick (RunExtensionCommand extId cmd.commandId)
                       ] <> disabledAttr isDisabled
                     )
-                    [ text (ms (toText cmd.label)) ]
+                    [ text (ms cmdLabel) ]
                 ]
 
 viewMarkdownHelperBar :: UiMessages -> View () () ClientState ClientAction
@@ -2410,11 +2446,11 @@ viewExtensionQuickActions msgs state readOnly =
         H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-              , HP.title_ (ms cmd.description)
+              , HP.title_ (ms (localizeCommandDescription msgs entry.metadata.extensionId cmd))
               , HE.onClick (RunExtensionCommand entry.metadata.extensionId cmd.commandId)
               ] <> disabledAttr (readOnly || isBusy)
             )
-            [ text (ms (toText cmd.label)) ]
+            [ text (ms (localizeCommandLabel msgs entry.metadata.extensionId cmd)) ]
 
 viewModals :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewModals msgs state = case state.authState of
@@ -2523,10 +2559,18 @@ viewCommandPaletteModal msgs state =
 
         matchesQuery :: ExtensionCatalogEntry -> ExtensionCommandInfo -> Bool
         matchesQuery entry cmd =
-            Txt.null queryLower
-                || Txt.isInfixOf queryLower (Txt.toLower (toText cmd.label))
-                || Txt.isInfixOf queryLower (Txt.toLower (toText entry.metadata.name))
-                || Txt.isInfixOf queryLower (Txt.toLower cmd.description)
+            let extId :: ExtensionId
+                extId = entry.metadata.extensionId
+                lbl :: Text
+                lbl = localizeCommandLabel msgs extId cmd
+                extName :: Text
+                extName = localizeExtensionName msgs entry.metadata
+                desc :: Text
+                desc = localizeCommandDescription msgs extId cmd
+            in  Txt.null queryLower
+                    || Txt.isInfixOf queryLower (Txt.toLower lbl)
+                    || Txt.isInfixOf queryLower (Txt.toLower extName)
+                    || Txt.isInfixOf queryLower (Txt.toLower desc)
 
         allCommands :: [(ExtensionCatalogEntry, ExtensionCommandInfo)]
         allCommands =
@@ -2547,6 +2591,12 @@ viewCommandPaletteModal msgs state =
                 formatIncompatible = cmd.markdownOnly && state.draft.format /= FormatMarkdown
                 isDisabled :: Bool
                 isDisabled = readOnly || isBusy || formatIncompatible
+                lbl :: Text
+                lbl = localizeCommandLabel msgs extId cmd
+                extName :: Text
+                extName = localizeExtensionName msgs entry.metadata
+                desc :: Text
+                desc = localizeCommandDescription msgs extId cmd
             in  H.li_ []
                     [ H.button_
                         ( [ HP.type_ "button"
@@ -2554,9 +2604,9 @@ viewCommandPaletteModal msgs state =
                           , HE.onClick (RunExtensionCommand extId cmdId)
                           ] <> disabledAttr isDisabled
                         )
-                        [ H.strong_ [] [ text (ms (toText cmd.label)) ]
+                        [ H.strong_ [] [ text (ms lbl) ]
                         , H.span_ [ HP.class_ "tt-command-palette-meta" ]
-                            [ text (ms (toText entry.metadata.name <> " — " <> cmd.description)) ]
+                            [ text (ms (extName <> " — " <> desc)) ]
                         ]
                     ]
     in  H.div_

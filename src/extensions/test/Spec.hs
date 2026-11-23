@@ -77,6 +77,19 @@ spec = do
             normalizeBlankLines (DocumentBody "") `shouldBe` DocumentBody ""
             normalizeBlankLines (DocumentBody "\n\n") `shouldBe` DocumentBody ""
 
+            -- Blank lines inside fenced code blocks (including indented list code fences) are preserved
+            let codeBlankInput :: DocumentBody
+                codeBlankInput = DocumentBody "a\n\n\n```text\nline1\n\n\nline2\n```\n\n\n- item\n    ```text\n    c1\n\n\n    c2\n    ```\n\n\nb\n"
+            normalizeBlankLines codeBlankInput
+                `shouldBe` DocumentBody "a\n\n```text\nline1\n\n\nline2\n```\n\n- item\n    ```text\n    c1\n\n\n    c2\n    ```\n\nb\n"
+
+            -- Selection-scoped normalize-blank-lines preserves trailing blank line so it does not glue onto next paragraph
+            let selBlankCtx :: ExtensionContext
+                selBlankCtx = (defaultExtensionContext (DocumentBody "p1\n\n\n\np2\n") FormatPlainText)
+                    { selection = Just (TextSelection 0 6) }
+            fmap (.nextBody) (runExtensionCommand trimTrailingSpacesExtension (CommandId "normalize-blank-lines") selBlankCtx)
+                `shouldBe` Right (DocumentBody "p1\n\np2\n")
+
         it "is idempotent for arbitrary text" $
             property $ \ str ->
                 let body :: DocumentBody
@@ -85,16 +98,22 @@ spec = do
                         && normalizeBlankLines (normalizeBlankLines body) == normalizeBlankLines body
 
     describe "markdownFormatterExtension" $ do
-        it "normalizes headings and list markers while preserving thematic breaks, inline backticks, and fenced code blocks" $ do
+        it "normalizes headings and list markers while preserving #define/#tags, thematic breaks, inline backticks, and fenced code blocks" $ do
             let input :: DocumentBody
                 input = DocumentBody $ Txt.intercalate "\r\n"
-                    [ "#見出し1   "
+                    [ "#   見出し1   "
+                    , "#define MAX_SIZE 100"
+                    , "#タグ"
                     , ""
                     , ""
                     , "* * *"
                     , "  - - -"
                     , "```inline```"
                     , "*   項目A"
+                    , "    ```c"
+                    , "    #define INSIDE_LIST 1"
+                    , "    * not a list"
+                    , "    ```"
                     , "  + 項目B"
                     , "-   項目C"
                     , "```markdown   "
@@ -102,17 +121,23 @@ spec = do
                     , "    ```"
                     , "* これもそのまま"
                     , "```   "
-                    , "##末尾見出し"
+                    , "##\t末尾見出し"
                     , ""
                     ]
                 expected :: DocumentBody
                 expected = DocumentBody $ Txt.unlines
                     [ "# 見出し1"
+                    , "#define MAX_SIZE 100"
+                    , "#タグ"
                     , ""
                     , "* * *"
                     , "  - - -"
                     , "```inline```"
                     , "- 項目A"
+                    , "    ```c"
+                    , "    #define INSIDE_LIST 1"
+                    , "    * not a list"
+                    , "    ```"
                     , "  - 項目B"
                     , "- 項目C"
                     , "```markdown"
@@ -186,6 +211,69 @@ spec = do
             -- Document without headings returns ExtensionCommandFailed via runExtensionCommand
             runExtensionCommand markdownFormatterExtension (CommandId "insert-toc") (defaultExtensionContext (DocumentBody "見出しなしテキスト") FormatMarkdown)
                 `shouldSatisfy` isCommandFailed
+
+            -- In-place TOC update preserves placement under H1 and matches inline-formatted heading slugs
+            let inPlaceInput :: DocumentBody
+                inPlaceInput = DocumentBody $ Txt.unlines
+                    [ "# **タイトル** _強調_"
+                    , ""
+                    , "<!-- TOC -->"
+                    , "- old"
+                    , "<!-- /TOC -->"
+                    , ""
+                    , "## `code` セクション"
+                    ]
+                inPlaceExpected :: DocumentBody
+                inPlaceExpected = DocumentBody $ Txt.unlines
+                    [ "# **タイトル** _強調_"
+                    , ""
+                    , "<!-- TOC -->"
+                    , "- [タイトル 強調](#tt-md-h-タイトル-強調)"
+                    , "  - [code セクション](#tt-md-h-code-セクション)"
+                    , "<!-- /TOC -->"
+                    , ""
+                    , "## `code` セクション"
+                    ]
+            insertOrUpdateToc inPlaceInput `shouldBe` Right inPlaceExpected
+
+            -- New TOC insertion preserves leading YAML frontmatter
+            let fmInput :: DocumentBody
+                fmInput = DocumentBody $ Txt.unlines
+                    [ "---"
+                    , "title: sample"
+                    , "---"
+                    , ""
+                    , "# 章1"
+                    ]
+                fmExpected :: DocumentBody
+                fmExpected = DocumentBody $ Txt.unlines
+                    [ "---"
+                    , "title: sample"
+                    , "---"
+                    , ""
+                    , "<!-- TOC -->"
+                    , "- [章1](#tt-md-h-章1)"
+                    , "<!-- /TOC -->"
+                    , ""
+                    , "# 章1"
+                    ]
+            insertOrUpdateToc fmInput `shouldBe` Right fmExpected
+
+            -- Leading thematic break + code fence must NOT be misparsed as frontmatter (idempotency counterexample)
+            let trickyInput :: DocumentBody
+                trickyInput = DocumentBody "---\n# a\n```\n---\n"
+            case insertOrUpdateToc trickyInput of
+                Right res -> insertOrUpdateToc res `shouldBe` Right res
+                Left err  -> fail ("Expected Right for trickyInput, got: " <> Txt.unpack err)
+
+            -- Unclosed <!-- TOC --> before a fenced block containing <!-- /TOC --> must NOT corrupt the fence
+            let fenceTocInput :: DocumentBody
+                fenceTocInput = DocumentBody "# H1\n\n<!-- TOC -->\n\n```markdown\n<!-- /TOC -->\n```\n"
+            case insertOrUpdateToc fenceTocInput of
+                Right (DocumentBody out) -> do
+                    out `shouldSatisfy` Txt.isInfixOf "```markdown\n<!-- /TOC -->\n```"
+                    insertOrUpdateToc (DocumentBody out) `shouldBe` Right (DocumentBody out)
+                Left err -> fail ("Expected Right for fenceTocInput, got: " <> Txt.unpack err)
 
         it "formatMarkdownBody and insertOrUpdateToc satisfy idempotency properties" $
             property $ \ str ->

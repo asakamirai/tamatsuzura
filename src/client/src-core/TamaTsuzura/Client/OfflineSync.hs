@@ -25,6 +25,7 @@ module TamaTsuzura.Client.OfflineSync
     , EditorFontSize(..)
     , DisplaySettings(..)
     , defaultDisplaySettings
+    , UserExtensionPrefs(..)
     , OfflineStore(..)
       -- * 純粋な JSON シリアライズ / デシリアライズ
     , encodeDisplaySettingsJson
@@ -128,7 +129,7 @@ import           TamaTsuzura.Common.Document
     )
 import           TamaTsuzura.Common.Text       (ToText(..))
 import           TamaTsuzura.Common.Validation (ValidationError, maxDocumentTitleLength)
-import           TamaTsuzura.ExtensionApi      (ExtensionId(..))
+import           TamaTsuzura.ExtensionApi      (CommandId(..), ExtensionId(..))
 #ifdef WASM
 import           GHC.Wasm.Prim                 (JSVal)
 import           Miso.DSL                      (asyncCallback1, fromJSVal, toJSVal)
@@ -576,21 +577,40 @@ decodeDisplaySettingsJson :: Text -> DisplaySettings
 decodeDisplaySettingsJson rawJson =
     fromRight defaultDisplaySettings (Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson))
 
--- | ユーザー別の有効拡張機能 ID 集合を IndexedDB 保存用 JSON へエンコードする。
-encodeUserExtensionPrefsJson :: UserId -> Set ExtensionId -> Text
-encodeUserExtensionPrefsJson uid enabledSet =
+-- | ユーザー別に永続化する拡張機能設定（有効化集合およびコマンド別パラメータマップ）。
+data UserExtensionPrefs = UserExtensionPrefs
+    { enabledIds    :: !(Set ExtensionId)
+      -- ^ 有効化された拡張機能 ID 集合
+    , commandParams :: !(Map (ExtensionId, CommandId) (Map Text Text))
+      -- ^ コマンド別パラメータ設定マップ
+    } deriving (Eq, Show)
+
+-- | ユーザー別の拡張機能設定を IndexedDB 保存用 JSON へエンコードする。
+encodeUserExtensionPrefsJson :: UserId -> UserExtensionPrefs -> Text
+encodeUserExtensionPrefsJson uid prefs =
     TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode $ Aeson.object
         [ "ownerId"           Aeson..= uid
-        , "enabledExtensions" Aeson..= map toText (Set.toList enabledSet)
+        , "enabledExtensions" Aeson..= map toText (Set.toList prefs.enabledIds)
+        , "extensionParams"   Aeson..= encodedParams
+        ]
+  where
+    encodedParams :: Map Text (Map Text Text)
+    encodedParams = Map.fromList
+        [ (toText extId <> "/" <> toText cmdId, pMap)
+        | ((extId, cmdId), pMap) <- Map.toList prefs.commandParams
+        , not (Map.null pMap)
         ]
 
-newtype UserExtPrefsRecord = UserExtPrefsRecord
-    { enabledRaw :: [Text]
+data UserExtPrefsRecord = UserExtPrefsRecord
+    { enabledRaw :: ![Text]
+    , paramsRaw  :: !(Map Text (Map Text Text))
     } deriving (Eq, Show)
 
 instance FromJSON UserExtPrefsRecord where
     parseJSON = Aeson.withObject "UserExtPrefsRecord" $ \ obj ->
-        UserExtPrefsRecord <$> obj Aeson..:? "enabledExtensions" Aeson..!= []
+        UserExtPrefsRecord
+            <$> obj Aeson..:? "enabledExtensions" Aeson..!= []
+            <*> obj Aeson..:? "extensionParams"   Aeson..!= Map.empty
 
 data UserExtPrefsPayload = UserExtPrefsPayload
     { ok     :: !Bool
@@ -606,23 +626,34 @@ instance FromJSON UserExtPrefsPayload where
             <*> obj Aeson..:? "error"
 
 -- | JSFFI の @loadUserExtPrefs()@ 応答 JSON をデコードする。
-decodeUserExtensionPrefsJson :: Text -> Either Text (Maybe (Set ExtensionId))
+-- 旧形式（@extensionParams@ フィールド無し）のレコードも空マップとして後方互換デコードする。
+decodeUserExtensionPrefsJson :: Text -> Either Text (Maybe UserExtensionPrefs)
 decodeUserExtensionPrefsJson rawJson =
     case ePayload of
         Left parseErr ->
             Left ("Malformed IndexedDB user_ext_prefs payload: " <> Txt.pack parseErr)
         Right payload
             | payload.ok ->
-                Right (fmap toExtSet payload.prefs)
+                Right (fmap toPrefs payload.prefs)
             | otherwise ->
                 Left (fromMaybe "Failed to read user_ext_prefs" payload.errMsg)
   where
     ePayload :: Either String UserExtPrefsPayload
     ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
 
-    toExtSet :: UserExtPrefsRecord -> Set ExtensionId
-    toExtSet rec =
-        Set.fromList [ExtensionId rawId | rawId <- rec.enabledRaw, not (Txt.null (Txt.strip rawId))]
+    toPrefs :: UserExtPrefsRecord -> UserExtensionPrefs
+    toPrefs rec = UserExtensionPrefs
+        { enabledIds    = Set.fromList [ExtensionId rawId | rawId <- rec.enabledRaw, not (Txt.null (Txt.strip rawId))]
+        , commandParams = Map.fromList
+            [ ((ExtensionId extRaw, CommandId cmdRaw), pMap)
+            | (keyTxt, pMap) <- Map.toList rec.paramsRaw
+            , let (extRaw, afterSlash) = Txt.breakOn "/" keyTxt
+            , not (Txt.null (Txt.strip extRaw))
+            , Just cmdRaw <- [Txt.stripPrefix "/" afterSlash]
+            , not (Txt.null (Txt.strip cmdRaw))
+            , not (Map.null pMap)
+            ]
+        }
 
 -- | 差し替え可能なオフラインキャッシュ・未同期保存キュー・競合退避ストア抽象。
 -- 本番 (Wasm) では IndexedDB ブリッジ ('browserOfflineStore') を使用し、
@@ -668,10 +699,10 @@ data OfflineStore = OfflineStore
       -- ^ 永続化済み表示設定を読み込む
     , saveDisplaySettings         :: !(DisplaySettings -> IO ())
       -- ^ 表示設定を DOM と localStorage へ保存・反映する
-    , putUserExtensionPrefs       :: !(UserId -> Set ExtensionId -> IO ())
-      -- ^ ユーザー別の有効拡張機能設定を IndexedDB へ永続化する
-    , loadUserExtensionPrefs      :: !(UserId -> IO (Either Text (Maybe (Set ExtensionId))))
-      -- ^ ユーザー別の有効拡張機能設定を IndexedDB から読み込む
+    , putUserExtensionPrefs       :: !(UserId -> UserExtensionPrefs -> IO ())
+      -- ^ ユーザー別の拡張機能設定（有効化状態・コマンドパラメータ）を IndexedDB へ永続化する
+    , loadUserExtensionPrefs      :: !(UserId -> IO (Either Text (Maybe UserExtensionPrefs)))
+      -- ^ ユーザー別の拡張機能設定を IndexedDB から読み込む
     , acquireSyncLock             :: !(UserId -> IO Bool)
       -- ^ タブ間の排他同期ロック取得を試みる (@True@ なら本タブが同期を実行可能)
     , releaseSyncLock             :: !(IO ())
@@ -1368,13 +1399,13 @@ browserOfflineStore = OfflineStore
         val <- toJSVal (encodeDisplaySettingsJson ds)
         jsSaveDisplaySettings val
 
-    putUserExtPrefsBrowser :: UserId -> Set ExtensionId -> IO ()
-    putUserExtPrefsBrowser uid enabledSet = do
-        val <- toJSVal (encodeUserExtensionPrefsJson uid enabledSet)
+    putUserExtPrefsBrowser :: UserId -> UserExtensionPrefs -> IO ()
+    putUserExtPrefsBrowser uid prefs = do
+        val <- toJSVal (encodeUserExtensionPrefsJson uid prefs)
         _   <- jsPutUserExtPrefs val
         pure ()
 
-    loadUserExtPrefsBrowser :: UserId -> IO (Either Text (Maybe (Set ExtensionId)))
+    loadUserExtPrefsBrowser :: UserId -> IO (Either Text (Maybe UserExtensionPrefs))
     loadUserExtPrefsBrowser uid = do
         uidVal  <- toJSVal (toText uid)
         rawVal  <- jsLoadUserExtPrefs uidVal

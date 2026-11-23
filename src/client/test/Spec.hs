@@ -250,6 +250,7 @@ import           TamaTsuzura.Client.OfflineSync
     , SyncStatus(..)
     , TabSyncEvent(..)
     , ThemeMode(..)
+    , UserExtensionPrefs(..)
     , buildConflictRecoveryRequest
     , buildSyncCreateRequest
     , buildSyncUpdateRequest
@@ -1841,15 +1842,26 @@ spec = do
             uidBob <- mkSampleUserId "user-bob"
             let extId1 :: ExtensionId
                 extId1 = ExtensionId "markdown-formatter"
+                samplePrefs :: UserExtensionPrefs
+                samplePrefs = UserExtensionPrefs
+                    { enabledIds    = Set.singleton extId1
+                    , commandParams = Map.singleton (extId1, CommandId "insert-toc") (Map.singleton "max_depth" "2")
+                    }
                 prefsJson :: Text
-                prefsJson = encodeUserExtensionPrefsJson uidAlice (Set.singleton extId1)
+                prefsJson = encodeUserExtensionPrefsJson uidAlice samplePrefs
                 wrappedPrefs :: Text
                 wrappedPrefs = "{\"ok\":true,\"prefs\":" <> prefsJson <> "}"
-            decodeUserExtensionPrefsJson wrappedPrefs `shouldBe` Right (Just (Set.singleton extId1))
+            decodeUserExtensionPrefsJson wrappedPrefs `shouldBe` Right (Just samplePrefs)
+
+            -- Legacy JSON without extensionParams decodes cleanly with empty params map
+            let legacyPrefsJson :: Text
+                legacyPrefsJson = "{\"ok\":true,\"prefs\":{\"ownerId\":\"user-alice\",\"enabledExtensions\":[\"markdown-formatter\"]}}"
+            decodeUserExtensionPrefsJson legacyPrefsJson
+                `shouldBe` Right (Just (UserExtensionPrefs (Set.singleton extId1) Map.empty))
 
             -- 2. Per-user extension prefs persistence & cross-user guard
             authBase <- mkAuthenticatedState
-            savedExtPrefsRef <- newIORef ([] :: [(UserId, Set.Set ExtensionId)])
+            savedExtPrefsRef <- newIORef ([] :: [(UserId, UserExtensionPrefs)])
             let trashedDoc1 :: Document
                 trashedDoc1 = Document
                     { id        = doc1.id
@@ -1912,15 +1924,39 @@ spec = do
             (sExt1, _) <- runActionQueue env [ToggleExtensionEnabled extDisabledDefault] authBase
             Set.member extDisabledDefault sExt1.enabledExtensions `shouldBe` True
             savedExt <- readIORef savedExtPrefsRef
-            savedExt `shouldBe` [(uidAlice, sExt1.enabledExtensions)]
+            savedExt `shouldBe` [(uidAlice, UserExtensionPrefs sExt1.enabledExtensions Map.empty)]
 
-            (sExtWrongUser, _) <- runActionQueue env [UserExtensionPrefsLoaded 1 uidBob (Right (Just (Set.singleton extId1)))] sExt1
+            -- UpdateExtensionParam persists extensionParams per user
+            let tocKey :: (ExtensionId, CommandId)
+                tocKey = (extId1, CommandId "insert-toc")
+            (sExtParam, _) <- runActionQueue env [UpdateExtensionParam extId1 (CommandId "insert-toc") "max_depth" "2"] sExt1
+            Map.lookup tocKey sExtParam.extensionParams `shouldBe` Just (Map.singleton "max_depth" "2")
+            savedAfterParam <- readIORef savedExtPrefsRef
+            length savedAfterParam `shouldBe` 2
+            case reverse savedAfterParam of
+                ((u, prefs) : _) -> do
+                    u `shouldBe` uidAlice
+                    prefs.commandParams `shouldBe` Map.singleton tocKey (Map.singleton "max_depth" "2")
+                [] -> expectationFailure "Expected persisted extensionParams"
+
+            (sExtWrongUser, _) <- runActionQueue env [UserExtensionPrefsLoaded 1 uidBob (Right (Just (UserExtensionPrefs (Set.singleton extId1) Map.empty)))] sExt1
             sExtWrongUser.enabledExtensions `shouldBe` sExt1.enabledExtensions
 
+            let unknownCmdKey :: (ExtensionId, CommandId)
+                unknownCmdKey = (extUnknown, CommandId "nope")
+                loadedPrefsWithUnknown :: UserExtensionPrefs
+                loadedPrefsWithUnknown = UserExtensionPrefs
+                    { enabledIds    = Set.fromList [extDisabledDefault, extUnknown]
+                    , commandParams = Map.fromList
+                        [ (tocKey, Map.singleton "max_depth" "4")
+                        , (unknownCmdKey, Map.singleton "k" "v")
+                        ]
+                    }
             (sExtLoaded, _) <- runActionQueue env
-                [ UserExtensionPrefsLoaded 1 uidAlice (Right (Just (Set.fromList [extDisabledDefault, extUnknown]))) ]
+                [ UserExtensionPrefsLoaded 1 uidAlice (Right (Just loadedPrefsWithUnknown)) ]
                 authBase
             sExtLoaded.enabledExtensions `shouldBe` Set.singleton extDisabledDefault
+            sExtLoaded.extensionParams `shouldBe` Map.singleton tocKey (Map.singleton "max_depth" "4")
 
             -- 3. Bulk export online & in AuthOfflineCached mode (including 0-doc export)
             (sBulkExp, _) <- runActionQueue env [RequestBulkExport] authBase
@@ -3698,7 +3734,7 @@ spec = do
             let s0 :: ClientState
                 s0 = baseState
                     { selectedDocument  = Just doc
-                    , draft             = withDraftBody (DocumentBody "#見出し   \n* 項目\nＴａｍａ　１２３\n") (draftFromDocument doc)
+                    , draft             = withDraftBody (DocumentBody "#   見出し   \n* 項目\nＴａｍａ　１２３\n") (draftFromDocument doc)
                     , enabledExtensions = Set.insert (ExtensionId "text-transform") baseState.enabledExtensions
                     }
             (s1, _) <- runActionQueue env
@@ -7826,6 +7862,47 @@ spec = do
             sTrashCancelled.bulkTrashProgress `shouldBe` Nothing
             sTrashCancelled.bulkTrashSeq `shouldBe` 4
             sTrashCancelled.statusNotice `shouldBe` Just jaMessages.noticeBulkTrashCancelled
+
+    describe "M19 Phase 4: Extension params persistence, no-doc extension settings, and I18n localization" $ do
+        it "allows opening extension settings without a selected document and localizes extension error/summary via UiMessages" $ do
+            authBase <- mkAuthenticatedState
+            (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+
+            -- ToggleExtensionsPanel works when selectedDocument == Nothing and renders extensionsNoDocHint
+            (sNoDocOpen, _) <- runActionQueue env0 [ToggleExtensionsPanel] authBase
+            sNoDocOpen.extensionsPanelOpen `shouldBe` True
+            sNoDocOpen.mobilePane `shouldBe` PaneEditor
+            let noDocHtml :: Text
+                noDocHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sNoDocOpen (viewClient jaMessages sNoDocOpen)))
+            noDocHtml `shouldSatisfy` Txt.isInfixOf jaMessages.extensionsNoDocHint
+
+            -- Closing returns mobilePane to PaneList when no doc is selected
+            (sNoDocClosed, _) <- runActionQueue env0 [ToggleExtensionsPanel] sNoDocOpen
+            sNoDocClosed.extensionsPanelOpen `shouldBe` False
+            sNoDocClosed.mobilePane `shouldBe` PaneList
+
+            -- formatExtensionError translates "no_headings" via UiMessages, and custom UiMessages localizes panel UI
+            let customMsgs :: UiMessages
+                customMsgs = jaMessages
+                    { errExtensionTocNoHeadings = "No headings found."
+                    , extMdName                 = "Custom MD Formatter"
+                    , extMdCmdTocLabel          = "Generate TOC"
+                    }
+            formatExtensionError customMsgs (ExtensionCommandFailed "no_headings")
+                `shouldBe` (customMsgs.errExtensionFailedPrefix <> " (No headings found.)")
+            let customPanelHtml :: Text
+                customPanelHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sNoDocOpen (viewClient customMsgs sNoDocOpen)))
+            customPanelHtml `shouldSatisfy` Txt.isInfixOf "Custom MD Formatter"
+            customPanelHtml `shouldSatisfy` Txt.isInfixOf "Generate TOC"
+            customPanelHtml `shouldSatisfy` Txt.isInfixOf "disabled"
+
+            -- Opening extensions panel from mobile list view while a doc is selected switches mobilePane to PaneEditor
+            docMob <- mkSampleDocument "doc-mob-ext" "モバイル文書"
+            let sMobList :: ClientState
+                sMobList = authBase { selectedDocument = Just docMob, draft = draftFromDocument docMob, mobilePane = PaneList }
+            (sMobOpen, _) <- runActionQueue env0 [ToggleExtensionsPanel] sMobList
+            sMobOpen.extensionsPanelOpen `shouldBe` True
+            sMobOpen.mobilePane `shouldBe` PaneEditor
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

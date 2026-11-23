@@ -9,6 +9,13 @@ module TamaTsuzura.Client.I18n
     , formatDocumentFormat
     , formatExtensionCategory
     , formatExtensionError
+    , localizeExtensionName
+    , localizeExtensionDescription
+    , localizeCommandLabel
+    , localizeCommandDescription
+    , localizeParamLabel
+    , localizeParamOptionLabel
+    , localizeExtensionSummary
     , formatApiClientError
     , formatLoginApiError
     , formatRegisterApiError
@@ -16,14 +23,27 @@ module TamaTsuzura.Client.I18n
     , formatFileImportError
     ) where
 
+import           Data.Map.Strict                 (Map)
+import qualified Data.Map.Strict                 as Map
+import           Data.Maybe                      (fromMaybe)
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           TamaTsuzura.Client.Api          (ApiClientError(..))
 import           TamaTsuzura.Client.FileTransfer (FileImportError(..))
 import           TamaTsuzura.Common.Api          (ApiError(..), ApiErrorCode(..))
 import           TamaTsuzura.Common.Document     (DocumentFormat(..))
+import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Common.Validation   (ValidationError(..))
-import           TamaTsuzura.ExtensionApi        (ExtensionCategory(..), ExtensionError(..))
+import           TamaTsuzura.ExtensionApi
+    ( CommandId(..)
+    , ExtensionCategory(..)
+    , ExtensionCommandInfo(..)
+    , ExtensionError(..)
+    , ExtensionId(..)
+    , ExtensionMetadata(..)
+    , ExtensionParamOption(..)
+    , ExtensionParamSpec(..)
+    )
 
 -- | クライアント UI の全表示文言を集約するメッセージカタログ。
 -- 将来の多言語化 (英語リソース追加や UI 言語切替) に備え、
@@ -639,6 +659,8 @@ data UiMessages = UiMessages
       -- ^ テキスト変換カテゴリ名
     , extensionsTrashedHint      :: !Text
       -- ^ ゴミ箱内文書で拡張実行不可である旨の案内
+    , extensionsNoDocHint        :: !Text
+      -- ^ 文書未選択時に拡張設定パネルを開いた際の案内
     , errExtensionNotEnabled     :: !Text
       -- ^ 無効な拡張を実行しようとしたときのエラー
     , errExtensionUnsupportedFmt :: !Text
@@ -647,6 +669,90 @@ data UiMessages = UiMessages
       -- ^ 拡張コマンドが見つからないときのエラー
     , errExtensionFailedPrefix   :: !Text
       -- ^ 拡張コマンド実行失敗時の接頭辞
+    , errExtensionTocNoHeadings  :: !Text
+      -- ^ 目次 (TOC) 生成で見出しが見つからない際のエラー
+    , extTrimName                :: !Text
+      -- ^ 同梱拡張 trim-trailing-spaces の表示名
+    , extTrimDesc                :: !Text
+      -- ^ 同梱拡張 trim-trailing-spaces の説明
+    , extTrimCmdTrimLabel        :: !Text
+      -- ^ trim コマンドのラベル
+    , extTrimCmdTrimDesc         :: !Text
+      -- ^ trim コマンドの説明
+    , extTrimCmdTrimSummary      :: !Text
+      -- ^ trim コマンドの完了通知
+    , extTrimCmdBlankLabel       :: !Text
+      -- ^ normalize-blank-lines コマンドのラベル
+    , extTrimCmdBlankDesc        :: !Text
+      -- ^ normalize-blank-lines コマンドの説明
+    , extTrimCmdBlankSummary     :: !Text
+      -- ^ normalize-blank-lines コマンドの完了通知
+    , extTrimParamMaxBlanks      :: !Text
+      -- ^ max_blank_lines パラメータのラベル
+    , extTrimOptBlank1           :: !Text
+      -- ^ max_blank_lines=1 の選択肢ラベル
+    , extTrimOptBlank2           :: !Text
+      -- ^ max_blank_lines=2 の選択肢ラベル
+    , extMdName                  :: !Text
+      -- ^ 同梱拡張 markdown-formatter の表示名
+    , extMdDesc                  :: !Text
+      -- ^ 同梱拡張 markdown-formatter の説明
+    , extMdCmdFormatLabel        :: !Text
+      -- ^ format-markdown コマンドのラベル
+    , extMdCmdFormatDesc         :: !Text
+      -- ^ format-markdown コマンドの説明
+    , extMdCmdFormatSummary      :: !Text
+      -- ^ format-markdown コマンドの完了通知
+    , extMdParamMarker           :: !Text
+      -- ^ list_marker パラメータのラベル
+    , extMdOptHyphen             :: !Text
+      -- ^ list_marker=- の選択肢ラベル
+    , extMdOptAsterisk           :: !Text
+      -- ^ list_marker=* の選択肢ラベル
+    , extMdCmdTocLabel           :: !Text
+      -- ^ insert-toc コマンドのラベル
+    , extMdCmdTocDesc            :: !Text
+      -- ^ insert-toc コマンドの説明
+    , extMdCmdTocSummary         :: !Text
+      -- ^ insert-toc コマンドの完了通知
+    , extMdParamMaxDepth         :: !Text
+      -- ^ max_depth パラメータのラベル
+    , extMdOptDepth2             :: !Text
+      -- ^ max_depth=2 の選択肢ラベル
+    , extMdOptDepth3             :: !Text
+      -- ^ max_depth=3 の選択肢ラベル
+    , extMdOptDepth4             :: !Text
+      -- ^ max_depth=4 の選択肢ラベル
+    , extTransformName           :: !Text
+      -- ^ 同梱拡張 text-transform の表示名
+    , extTransformDesc           :: !Text
+      -- ^ 同梱拡張 text-transform の説明
+    , extTransformCmdSortLabel   :: !Text
+      -- ^ sort-lines コマンドのラベル
+    , extTransformCmdSortDesc    :: !Text
+      -- ^ sort-lines コマンドの説明
+    , extTransformCmdSortAscSummary :: !Text
+      -- ^ sort-lines (昇順) の完了通知
+    , extTransformCmdSortDescSummary :: !Text
+      -- ^ sort-lines (降順) の完了通知
+    , extTransformParamOrder     :: !Text
+      -- ^ order パラメータのラベル
+    , extTransformOptAsc         :: !Text
+      -- ^ order=asc の選択肢ラベル
+    , extTransformOptDesc        :: !Text
+      -- ^ order=desc の選択肢ラベル
+    , extTransformCmdDedupeLabel :: !Text
+      -- ^ dedupe-lines コマンドのラベル
+    , extTransformCmdDedupeDesc  :: !Text
+      -- ^ dedupe-lines コマンドの説明
+    , extTransformCmdDedupeSummary :: !Text
+      -- ^ dedupe-lines コマンドの完了通知
+    , extTransformCmdAlnumLabel  :: !Text
+      -- ^ normalize-fullwidth-alnum コマンドのラベル
+    , extTransformCmdAlnumDesc   :: !Text
+      -- ^ normalize-fullwidth-alnum コマンドの説明
+    , extTransformCmdAlnumSummary :: !Text
+      -- ^ normalize-fullwidth-alnum コマンドの完了通知
     , noticeSaved                :: !Text
       -- ^ 保存完了通知
     , noticeMovedToTrash         :: !Text
@@ -1071,10 +1177,53 @@ jaMessages = UiMessages
     , extensionsCatMarkdown      = "Markdown"
     , extensionsCatTextTransform = "テキスト変換"
     , extensionsTrashedHint      = "ゴミ箱内の文書では拡張コマンドを実行できません。"
+    , extensionsNoDocHint        = "文書を開くと拡張コマンドを実行できます（有効化・パラメータ設定は文書未選択でも変更可能です）。"
     , errExtensionNotEnabled     = "この拡張機能は現在無効です。拡張機能管理から有効化してください。"
     , errExtensionUnsupportedFmt = "このコマンドは Markdown 形式の文書でのみ実行できます。"
     , errExtensionNotFound       = "指定された拡張コマンドが見つかりませんでした。"
     , errExtensionFailedPrefix   = "拡張コマンドを実行できませんでした"
+    , errExtensionTocNoHeadings  = "見出しが見つからないため目次を生成できません。"
+    , extTrimName                = "空白・改行の整形"
+    , extTrimDesc                = "各行末の不要な空白や過剰な連続空行を整理します。"
+    , extTrimCmdTrimLabel        = "行末空白の除去"
+    , extTrimCmdTrimDesc         = "各行の末尾にある半角スペースとタブを除去します（選択範囲がある場合は選択範囲のみ）。"
+    , extTrimCmdTrimSummary      = "行末の不要な空白を除去しました。"
+    , extTrimCmdBlankLabel       = "連続空行の整理"
+    , extTrimCmdBlankDesc        = "連続する空行を指定行数以下に圧縮し、末尾の余分な空行を整理します（コードブロック内は保護）。"
+    , extTrimCmdBlankSummary     = "連続する空行を整理しました。"
+    , extTrimParamMaxBlanks      = "許容する連続空行数"
+    , extTrimOptBlank1           = "1 行まで"
+    , extTrimOptBlank2           = "2 行まで"
+    , extMdName                  = "Markdown 整形"
+    , extMdDesc                  = "見出し・箇条書きの書式統一と目次 (TOC) の自動生成を行います。"
+    , extMdCmdFormatLabel        = "Markdown 書式整形"
+    , extMdCmdFormatDesc         = "見出しのスペース統一・箇条書き記号の統一・行末空白除去を行います（コードブロックは保護）。"
+    , extMdCmdFormatSummary      = "Markdown の書式を整形しました。"
+    , extMdParamMarker           = "箇条書き記号"
+    , extMdOptHyphen             = "- (ハイフン)"
+    , extMdOptAsterisk           = "* (アスタリスク)"
+    , extMdCmdTocLabel           = "目次 (TOC) を生成・更新"
+    , extMdCmdTocDesc            = "文書内の見出しからリンク付き目次ブロックを生成または元の位置で更新します。"
+    , extMdCmdTocSummary         = "目次 (TOC) を生成・更新しました。"
+    , extMdParamMaxDepth         = "対象見出しレベル"
+    , extMdOptDepth2             = "#〜## (H2 まで)"
+    , extMdOptDepth3             = "#〜### (H3 まで)"
+    , extMdOptDepth4             = "#〜#### (H4 まで)"
+    , extTransformName           = "テキスト変換"
+    , extTransformDesc           = "行のソート・重複行の除去・全角英数の半角統一を行います（選択範囲がある場合は選択範囲のみ対象）。"
+    , extTransformCmdSortLabel   = "行をソート"
+    , extTransformCmdSortDesc    = "本文または選択範囲の行を辞書順（昇順／降順）に並び替えます。"
+    , extTransformCmdSortAscSummary  = "行を昇順ソートしました。"
+    , extTransformCmdSortDescSummary = "行を降順ソートしました。"
+    , extTransformParamOrder     = "並び順"
+    , extTransformOptAsc         = "昇順 (A → Z)"
+    , extTransformOptDesc        = "降順 (Z → A)"
+    , extTransformCmdDedupeLabel = "重複行を除去"
+    , extTransformCmdDedupeDesc  = "初出順を保ったまま重複する行を除去します（選択範囲がある場合は選択範囲のみ）。"
+    , extTransformCmdDedupeSummary = "重複する行を除去しました。"
+    , extTransformCmdAlnumLabel  = "全角英数を半角へ統一"
+    , extTransformCmdAlnumDesc   = "全角の英数字 (０-９, Ａ-Ｚ, ａ-ｚ) と全角スペースを半角へ変換します（選択範囲対応）。"
+    , extTransformCmdAlnumSummary = "全角英数字を半角へ統一しました。"
     , noticeSaved                = "文書を保存しました。"
     , noticeMovedToTrash         = "文書をゴミ箱へ移動しました。"
     , noticeRestored             = "文書をゴミ箱から復元しました。"
@@ -1162,10 +1311,91 @@ formatExtensionError :: UiMessages -> ExtensionError -> Text
 formatExtensionError msgs err = case err of
     ExtensionUnsupportedFormat{} ->
         msgs.errExtensionUnsupportedFmt
-    ExtensionCommandFailed detail ->
-        msgs.errExtensionFailedPrefix <> " (" <> detail <> ")"
+    ExtensionCommandFailed detail
+        | detail == "no_headings" ->
+            msgs.errExtensionFailedPrefix <> " (" <> msgs.errExtensionTocNoHeadings <> ")"
+        | otherwise ->
+            msgs.errExtensionFailedPrefix <> " (" <> detail <> ")"
     ExtensionCommandNotFound{} ->
         msgs.errExtensionNotFound
+
+-- | 同梱拡張の表示名を 'UiMessages' から解決する (未知の拡張は既定メタデータへフォールバック)。
+localizeExtensionName :: UiMessages -> ExtensionMetadata -> Text
+localizeExtensionName msgs meta = case meta.extensionId of
+    ExtensionId "trim-trailing-spaces" -> msgs.extTrimName
+    ExtensionId "markdown-formatter"   -> msgs.extMdName
+    ExtensionId "text-transform"       -> msgs.extTransformName
+    _                                  -> toText meta.name
+
+-- | 同梱拡張の説明文を 'UiMessages' から解決する (未知の拡張は既定メタデータへフォールバック)。
+localizeExtensionDescription :: UiMessages -> ExtensionMetadata -> Text
+localizeExtensionDescription msgs meta = case meta.extensionId of
+    ExtensionId "trim-trailing-spaces" -> msgs.extTrimDesc
+    ExtensionId "markdown-formatter"   -> msgs.extMdDesc
+    ExtensionId "text-transform"       -> msgs.extTransformDesc
+    _                                  -> meta.description
+
+-- | 同梱拡張コマンドの表示ラベルを 'UiMessages' から解決する。
+localizeCommandLabel :: UiMessages -> ExtensionId -> ExtensionCommandInfo -> Text
+localizeCommandLabel msgs extId cmd = case (extId, cmd.commandId) of
+    (ExtensionId "trim-trailing-spaces", CommandId "trim")                      -> msgs.extTrimCmdTrimLabel
+    (ExtensionId "trim-trailing-spaces", CommandId "normalize-blank-lines")     -> msgs.extTrimCmdBlankLabel
+    (ExtensionId "markdown-formatter",   CommandId "format-markdown")           -> msgs.extMdCmdFormatLabel
+    (ExtensionId "markdown-formatter",   CommandId "insert-toc")                -> msgs.extMdCmdTocLabel
+    (ExtensionId "text-transform",       CommandId "sort-lines")                -> msgs.extTransformCmdSortLabel
+    (ExtensionId "text-transform",       CommandId "dedupe-lines")              -> msgs.extTransformCmdDedupeLabel
+    (ExtensionId "text-transform",       CommandId "normalize-fullwidth-alnum") -> msgs.extTransformCmdAlnumLabel
+    _                                                                           -> toText cmd.label
+
+-- | 同梱拡張コマンドの説明文を 'UiMessages' から解決する。
+localizeCommandDescription :: UiMessages -> ExtensionId -> ExtensionCommandInfo -> Text
+localizeCommandDescription msgs extId cmd = case (extId, cmd.commandId) of
+    (ExtensionId "trim-trailing-spaces", CommandId "trim")                      -> msgs.extTrimCmdTrimDesc
+    (ExtensionId "trim-trailing-spaces", CommandId "normalize-blank-lines")     -> msgs.extTrimCmdBlankDesc
+    (ExtensionId "markdown-formatter",   CommandId "format-markdown")           -> msgs.extMdCmdFormatDesc
+    (ExtensionId "markdown-formatter",   CommandId "insert-toc")                -> msgs.extMdCmdTocDesc
+    (ExtensionId "text-transform",       CommandId "sort-lines")                -> msgs.extTransformCmdSortDesc
+    (ExtensionId "text-transform",       CommandId "dedupe-lines")              -> msgs.extTransformCmdDedupeDesc
+    (ExtensionId "text-transform",       CommandId "normalize-fullwidth-alnum") -> msgs.extTransformCmdAlnumDesc
+    _                                                                           -> cmd.description
+
+-- | 同梱拡張パラメータの表示ラベルを 'UiMessages' から解決する。
+localizeParamLabel :: UiMessages -> ExtensionId -> CommandId -> ExtensionParamSpec -> Text
+localizeParamLabel msgs extId cmdId spec = case (extId, cmdId, spec.paramKey) of
+    (ExtensionId "trim-trailing-spaces", CommandId "normalize-blank-lines", "max_blank_lines") -> msgs.extTrimParamMaxBlanks
+    (ExtensionId "markdown-formatter",   CommandId "format-markdown",       "list_marker")     -> msgs.extMdParamMarker
+    (ExtensionId "markdown-formatter",   CommandId "insert-toc",            "max_depth")       -> msgs.extMdParamMaxDepth
+    (ExtensionId "text-transform",       CommandId "sort-lines",            "order")           -> msgs.extTransformParamOrder
+    _                                                                                          -> spec.label
+
+-- | 同梱拡張パラメータ選択肢の表示ラベルを 'UiMessages' から解決する。
+localizeParamOptionLabel :: UiMessages -> ExtensionId -> CommandId -> Text -> ExtensionParamOption -> Text
+localizeParamOptionLabel msgs extId cmdId pKey opt = case (extId, cmdId, pKey, opt.value) of
+    (ExtensionId "trim-trailing-spaces", CommandId "normalize-blank-lines", "max_blank_lines", "1")    -> msgs.extTrimOptBlank1
+    (ExtensionId "trim-trailing-spaces", CommandId "normalize-blank-lines", "max_blank_lines", "2")    -> msgs.extTrimOptBlank2
+    (ExtensionId "markdown-formatter",   CommandId "format-markdown",       "list_marker",     "-")    -> msgs.extMdOptHyphen
+    (ExtensionId "markdown-formatter",   CommandId "format-markdown",       "list_marker",     "*")    -> msgs.extMdOptAsterisk
+    (ExtensionId "markdown-formatter",   CommandId "insert-toc",            "max_depth",       "2")    -> msgs.extMdOptDepth2
+    (ExtensionId "markdown-formatter",   CommandId "insert-toc",            "max_depth",       "3")    -> msgs.extMdOptDepth3
+    (ExtensionId "markdown-formatter",   CommandId "insert-toc",            "max_depth",       "4")    -> msgs.extMdOptDepth4
+    (ExtensionId "text-transform",       CommandId "sort-lines",            "order",           "asc")  -> msgs.extTransformOptAsc
+    (ExtensionId "text-transform",       CommandId "sort-lines",            "order",           "desc") -> msgs.extTransformOptDesc
+    _                                                                                                  -> opt.label
+
+-- | 同梱拡張コマンドの実行完了サマリを 'UiMessages' から解決する。
+localizeExtensionSummary :: UiMessages -> ExtensionId -> CommandId -> Map Text Text -> Maybe Text -> Text
+localizeExtensionSummary msgs extId cmdId cmdParams mFallback = case (extId, cmdId) of
+    (ExtensionId "trim-trailing-spaces", CommandId "trim")                      -> msgs.extTrimCmdTrimSummary
+    (ExtensionId "trim-trailing-spaces", CommandId "normalize-blank-lines")     -> msgs.extTrimCmdBlankSummary
+    (ExtensionId "markdown-formatter",   CommandId "format-markdown")           -> msgs.extMdCmdFormatSummary
+    (ExtensionId "markdown-formatter",   CommandId "insert-toc")                -> msgs.extMdCmdTocSummary
+    (ExtensionId "text-transform",       CommandId "sort-lines") ->
+        if Map.lookup "order" cmdParams == Just "desc"
+            then msgs.extTransformCmdSortDescSummary
+            else msgs.extTransformCmdSortAscSummary
+    (ExtensionId "text-transform",       CommandId "dedupe-lines")              -> msgs.extTransformCmdDedupeSummary
+    (ExtensionId "text-transform",       CommandId "normalize-fullwidth-alnum") -> msgs.extTransformCmdAlnumSummary
+    _                                                                           -> fromMaybe msgs.noticeExtensionApplied mFallback
 
 -- | ドメイン検証エラーをユーザー向けの表示文言へ整形する。
 formatValidationError :: UiMessages -> ValidationError -> Text

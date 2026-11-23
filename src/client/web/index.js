@@ -2,8 +2,10 @@ import "./editor-bridge.js";
 import "./browser-bridge.js";
 import { BrowserWasiShim } from "./wasi-shim.js";
 import ghcWasmJsffi from "./ghc_wasm_jsffi.js";
+import { getBootMessages } from "./messages.js";
 
 function renderBootError(error) {
+  const msgs = getBootMessages();
   const detail = error && error.message ? error.message : String(error);
   console.error("[tamatsuzura] Failed to boot Wasm client:", error);
 
@@ -14,10 +16,10 @@ function renderBootError(error) {
   box.className = "tt-boot-screen tt-boot-error";
 
   const heading = document.createElement("h1");
-  heading.textContent = "TamaTsuzura の起動に失敗しました";
+  heading.textContent = msgs.bootErrorHeading;
 
   const body = document.createElement("p");
-  body.textContent = `WebAssembly モジュールの読み込み中にエラーが発生しました: ${detail}`;
+  body.textContent = `${msgs.bootErrorBodyPrefix}${detail}`;
 
   box.appendChild(heading);
   box.appendChild(body);
@@ -57,6 +59,7 @@ function showSwUpdateBanner(waitingWorker, onRequestUpdate) {
   if (!waitingWorker || typeof document === "undefined") {
     return;
   }
+  const msgs = getBootMessages();
   const existing = document.getElementById("tt-sw-update-banner");
   if (existing && existing._waitingWorker === waitingWorker) {
     return;
@@ -70,7 +73,7 @@ function showSwUpdateBanner(waitingWorker, onRequestUpdate) {
 
   const label = document.createElement("span");
   label.className = "tt-banner-text";
-  label.textContent = "新しいバージョンが利用可能です。再読み込みして更新してください。";
+  label.textContent = msgs.swUpdateAvailable;
 
   const actions = document.createElement("div");
   actions.className = "tt-banner-actions";
@@ -78,7 +81,7 @@ function showSwUpdateBanner(waitingWorker, onRequestUpdate) {
   const reloadBtn = document.createElement("button");
   reloadBtn.type = "button";
   reloadBtn.className = "tt-btn tt-btn-primary tt-btn-xs";
-  reloadBtn.textContent = "今すぐ更新";
+  reloadBtn.textContent = msgs.swUpdateNow;
   reloadBtn.addEventListener("click", () => {
     const hasUnsavedWork = Boolean(
       typeof globalThis !== "undefined" &&
@@ -89,9 +92,7 @@ function showSwUpdateBanner(waitingWorker, onRequestUpdate) {
       hasUnsavedWork &&
       typeof window !== "undefined" &&
       typeof window.confirm === "function" &&
-      !window.confirm(
-        "未保存の変更または処理中の保存があります。このまま新しいバージョンへ更新して再読み込みしますか？"
-      )
+      !window.confirm(msgs.swUpdateUnsavedConfirm)
     ) {
       return;
     }
@@ -105,7 +106,7 @@ function showSwUpdateBanner(waitingWorker, onRequestUpdate) {
   const closeBtn = document.createElement("button");
   closeBtn.type = "button";
   closeBtn.className = "tt-btn tt-btn-ghost tt-btn-xs";
-  closeBtn.textContent = "あとで";
+  closeBtn.textContent = msgs.swUpdateLater;
   closeBtn.addEventListener("click", () => {
     banner.remove();
   });
@@ -121,6 +122,7 @@ function showSwReloadRequiredBanner(isSameTabReloadCancelled) {
   if (typeof document === "undefined") {
     return;
   }
+  const msgs = getBootMessages();
   const banner = document.createElement("div");
   banner.id = "tt-sw-update-banner";
   banner.className = "tt-banner tt-banner-info tt-sw-update-banner";
@@ -129,8 +131,8 @@ function showSwReloadRequiredBanner(isSameTabReloadCancelled) {
   const label = document.createElement("span");
   label.className = "tt-banner-text";
   label.textContent = isSameTabReloadCancelled
-    ? "新しいバージョンが有効化されました。編集中の内容を保存した後に再読み込みしてください。"
-    : "別タブで新しいバージョンへ更新されました。編集中の内容を保存した後に再読み込みしてください。";
+    ? msgs.swReloadSameTab
+    : msgs.swReloadOtherTab;
 
   const actions = document.createElement("div");
   actions.className = "tt-banner-actions";
@@ -138,7 +140,7 @@ function showSwReloadRequiredBanner(isSameTabReloadCancelled) {
   const reloadBtn = document.createElement("button");
   reloadBtn.type = "button";
   reloadBtn.className = "tt-btn tt-btn-primary tt-btn-xs";
-  reloadBtn.textContent = "再読み込み";
+  reloadBtn.textContent = msgs.swReloadNow;
   reloadBtn.addEventListener("click", () => {
     window.location.reload();
   });
@@ -146,7 +148,7 @@ function showSwReloadRequiredBanner(isSameTabReloadCancelled) {
   const closeBtn = document.createElement("button");
   closeBtn.type = "button";
   closeBtn.className = "tt-btn tt-btn-ghost tt-btn-xs";
-  closeBtn.textContent = "あとで";
+  closeBtn.textContent = msgs.swUpdateLater;
   closeBtn.addEventListener("click", () => {
     banner.remove();
   });

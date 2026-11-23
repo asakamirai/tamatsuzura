@@ -15,6 +15,7 @@ module TamaTsuzura.Extensions.MarkdownFormatter
     ) where
 
 import qualified Data.Map.Strict                 as Map
+import           Data.Maybe                      (isNothing)
 import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
@@ -42,7 +43,15 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionResult(..)
     , defaultExtensionVersion
     )
-import           TamaTsuzura.Extensions.Internal (mapLinesPreservingEnd, splitLinesPreservingEnd)
+import           TamaTsuzura.Extensions.Internal
+    ( FenceState(..)
+    , hasLeadingHorizontalSpace
+    , isClosingFence
+    , isHorizontalSpace
+    , mapLinesPreservingEnd
+    , parseOpeningFence
+    , splitLinesPreservingEnd
+    )
 
 -- | Markdown の見出し・箇条書き整形および目次 (TOC) 生成を提供する同梱拡張。
 markdownFormatterExtension :: Extension
@@ -118,12 +127,6 @@ markdownFormatterExtension = Extension
     , transformBuffer = formatMarkdownBody
     }
 
--- | フェンスドコードブロックの開始記号 (バッククォートまたはチルダ) と長さ。
-data FenceState = FenceState
-    { fenceChar :: !Char
-    , fenceLen  :: !Int
-    } deriving (Eq, Show)
-
 -- | Markdown 本文の書式を純粋に整形する (既定マーカー @-@、CRLF は LF へ正規化する)。
 formatMarkdownBody :: DocumentBody -> DocumentBody
 formatMarkdownBody = formatMarkdownBodyWithMarker "-"
@@ -162,12 +165,14 @@ formatMarkdownBodyWithMarker listMarker = mapLinesPreservingEnd (collapseOutside
             trimmedEnd = trimTrailing line
         in  normalizeListMarker (normalizeHeading trimmedEnd)
 
+    -- CommonMark ATX 見出し (@#@ 1〜6 個の直後に水平空白がある場合のみ) のスペースを単一スペースへ統一する。
+    -- @#define@ や @#タグ@ のような非見出し行を誤変換しないよう、空白なし行はそのまま保持する。
     normalizeHeading :: Text -> Text
     normalizeHeading line =
         let (hashes, rest) = Txt.span (== '#') line
             level :: Int
             level = Txt.length hashes
-        in  if level >= 1 && level <= 6 && not (Txt.null (Txt.strip rest))
+        in  if level >= 1 && level <= 6 && hasLeadingHorizontalSpace rest && not (Txt.null (Txt.strip rest))
                 then hashes <> " " <> Txt.strip rest
                 else line
 
@@ -212,6 +217,8 @@ insertOrUpdateToc :: DocumentBody -> Either Text DocumentBody
 insertOrUpdateToc = insertOrUpdateTocWithDepth 3
 
 -- | 指定した最大見出しレベル (1〜6) までの見出しからアンカーリンク付き TOC ブロックを生成・更新する。
+-- 既存の閉じた TOC ブロックが存在する場合は元の挿入位置を保ったままインプレース更新し、
+-- 新規挿入時は先頭に YAML Frontmatter (@--- ... ---@) があればその直後へ、無ければ文書先頭へ挿入する。
 insertOrUpdateTocWithDepth :: Int -> DocumentBody -> Either Text DocumentBody
 insertOrUpdateTocWithDepth maxDepth body =
     let clampedMax :: Int
@@ -228,7 +235,7 @@ insertOrUpdateTocWithDepth maxDepth body =
         headings :: [(Int, Text, Text)]
         headings = filter (\ (lvl, _, _) -> lvl <= clampedMax) allHeadings
     in  if null headings
-            then Left "見出しが見つからないため目次を生成できません。"
+            then Left "no_headings"
             else
                 let tocLines :: [Text]
                     tocLines =
@@ -237,12 +244,97 @@ insertOrUpdateTocWithDepth maxDepth body =
                             <> [tocEndMarker]
 
                     mergedLines :: [Text]
-                    mergedLines =
-                        case dropWhile (Txt.null . Txt.strip) cleanedLines of
-                            []   -> tocLines
-                            rest -> tocLines <> [""] <> rest
+                    mergedLines = case replaceFirstTocInPlace Nothing tocLines rawLines of
+                        Just updated -> updated
+                        Nothing      -> insertTocAtDefaultPos tocLines cleanedLines
                 in  Right (DocumentBody (Txt.intercalate "\n" mergedLines <> "\n"))
   where
+    -- コードフェンス外の閉鎖マーカー (<!-- /TOC -->) のみを探索し、
+    -- 閉鎖マーカーの直後以降の残余行を返す（コードブロック内の例示 <!-- /TOC --> は無視する）。
+    findAfterTocEnd :: Maybe FenceState -> [Text] -> Maybe [Text]
+    findAfterTocEnd _      []       = Nothing
+    findAfterTocEnd mFence (l : ls) = case mFence of
+        Just fence ->
+            let nextFence :: Maybe FenceState
+                nextFence = if isClosingFence fence l then Nothing else Just fence
+            in  findAfterTocEnd nextFence ls
+        Nothing -> case parseOpeningFence l of
+            Just fence ->
+                findAfterTocEnd (Just fence) ls
+            Nothing
+                | Txt.strip l == tocEndMarker -> Just ls
+                | otherwise                   -> findAfterTocEnd Nothing ls
+
+    replaceFirstTocInPlace :: Maybe FenceState -> [Text] -> [Text] -> Maybe [Text]
+    replaceFirstTocInPlace _      _        []            = Nothing
+    replaceFirstTocInPlace mFence tocLines (line : rest) = case mFence of
+        Just fence ->
+            let nextFence :: Maybe FenceState
+                nextFence = if isClosingFence fence line then Nothing else Just fence
+            in  fmap (line :) (replaceFirstTocInPlace nextFence tocLines rest)
+        Nothing -> case parseOpeningFence line of
+            Just fence ->
+                fmap (line :) (replaceFirstTocInPlace (Just fence) tocLines rest)
+            Nothing
+                | Txt.strip line == tocStartMarker ->
+                    case findAfterTocEnd Nothing rest of
+                        Just afterEnd ->
+                            let tailClean :: [Text]
+                                tailClean = stripExistingToc Nothing afterEnd
+                            in  Just (tocLines <> tailClean)
+                        Nothing ->
+                            fmap (line :) (replaceFirstTocInPlace Nothing tocLines rest)
+                | otherwise ->
+                    fmap (line :) (replaceFirstTocInPlace Nothing tocLines rest)
+
+    insertTocAtDefaultPos :: [Text] -> [Text] -> [Text]
+    insertTocAtDefaultPos tocLines ls =
+        case splitLeadingFrontmatter ls of
+            Just (fmLines, restLines) ->
+                case dropWhile (Txt.null . Txt.strip) restLines of
+                    []    -> fmLines <> [""] <> tocLines
+                    body' -> fmLines <> [""] <> tocLines <> [""] <> body'
+            Nothing ->
+                case dropWhile (Txt.null . Txt.strip) ls of
+                    []    -> tocLines
+                    body' -> tocLines <> [""] <> body'
+
+    -- 先頭 YAML Frontmatter (行頭の "---" から始まり、コードフェンスや Markdown 見出しを跨がず
+    -- YAML キー値 / リスト / インデント行のみで構成され、行頭の "---" または "..." で閉じるブロック)
+    -- のみを厳密に認識する。水平区切り線や未閉鎖フェンスを誤認識してべき等性を壊さない。
+    splitLeadingFrontmatter :: [Text] -> Maybe ([Text], [Text])
+    splitLeadingFrontmatter (firstLine : rest)
+        | firstLine == "---" =
+            case break isFrontmatterClose rest of
+                (fmBody, closeLine : afterFm)
+                    | not (null fmBody)
+                        && any hasYamlKeyValue fmBody
+                        && all isYamlFrontmatterLine fmBody ->
+                            Just (firstLine : fmBody <> [closeLine], afterFm)
+                _ -> Nothing
+    splitLeadingFrontmatter _ = Nothing
+
+    isFrontmatterClose :: Text -> Bool
+    isFrontmatterClose l = l == "---" || l == "..."
+
+    hasYamlKeyValue :: Text -> Bool
+    hasYamlKeyValue l =
+        let trimmed :: Text
+            trimmed = Txt.stripStart l
+        in  not (Txt.null trimmed)
+                && not (Txt.isPrefixOf "#" trimmed)
+                && not (Txt.isPrefixOf "-" trimmed)
+                && Txt.isInfixOf ":" trimmed
+
+    isYamlFrontmatterLine :: Text -> Bool
+    isYamlFrontmatterLine l =
+        isNothing (parseOpeningFence l)
+            && ( Txt.null (Txt.strip l)
+                    || hasLeadingHorizontalSpace l
+                    || Txt.isPrefixOf "- " l
+                    || hasYamlKeyValue l
+               )
+
     stripExistingToc :: Maybe FenceState -> [Text] -> [Text]
     stripExistingToc _      []            = []
     stripExistingToc mFence (line : rest) = case mFence of
@@ -255,10 +347,10 @@ insertOrUpdateTocWithDepth maxDepth body =
                 line : stripExistingToc (Just fence) rest
             Nothing
                 | Txt.strip line == tocStartMarker ->
-                    case break (\ l -> Txt.strip l == tocEndMarker) rest of
-                        (_, _ : afterEnd) ->
+                    case findAfterTocEnd Nothing rest of
+                        Just afterEnd ->
                             stripExistingToc Nothing (dropWhile (Txt.null . Txt.strip) afterEnd)
-                        (_, []) ->
+                        Nothing ->
                             -- 閉じマーカーが無い未閉鎖 TOC マーカーでは後続本文を消さずそのまま残す
                             line : stripExistingToc Nothing rest
                 | otherwise ->
@@ -314,36 +406,3 @@ insertOrUpdateTocWithDepth maxDepth body =
         let indent :: Text
             indent = Txt.replicate ((level - 1) * 2) " "
         in  indent <> "- [" <> title <> "](#" <> toHeadingAnchorId slug <> ")"
-
--- | CommonMark 準拠のフェンス開始判定 (先頭空白 0〜3 個、長さ 3 以上、バックティックフェンスの info に @`@ を含まない)。
-parseOpeningFence :: Text -> Maybe FenceState
-parseOpeningFence line =
-    let (leadingSpaces, stripped) = Txt.span (== ' ') line
-    in  if Txt.length leadingSpaces > 3
-            then Nothing
-            else case Txt.uncons stripped of
-                Just (ch, _) | ch == '`' || ch == '~' ->
-                    let (ticks, info) = Txt.span (== ch) stripped
-                        len :: Int
-                        len = Txt.length ticks
-                    in  if len >= 3 && not (ch == '`' && Txt.any (== '`') info)
-                            then Just FenceState { fenceChar = ch, fenceLen = len }
-                            else Nothing
-                _ -> Nothing
-
--- | CommonMark 準拠のフェンス終了判定 (先頭空白 0〜3 個、開始長以上の同種記号、後続は水平空白のみ)。
-isClosingFence :: FenceState -> Text -> Bool
-isClosingFence fence line =
-    let (leadingSpaces, stripped) = Txt.span (== ' ') line
-        (ticks, rest) = Txt.span (== fence.fenceChar) stripped
-    in  Txt.length leadingSpaces <= 3
-            && Txt.length ticks >= fence.fenceLen
-            && Txt.all isHorizontalSpace rest
-
-isHorizontalSpace :: Char -> Bool
-isHorizontalSpace ch = ch == ' ' || ch == '\t'
-
-hasLeadingHorizontalSpace :: Text -> Bool
-hasLeadingHorizontalSpace txt = case Txt.uncons txt of
-    Just (ch, _) -> isHorizontalSpace ch
-    Nothing      -> False

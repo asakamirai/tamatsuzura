@@ -9,6 +9,7 @@ module TamaTsuzura.Extensions.TrimTrailingSpaces
     , trimTrailingSpaces
     , normalizeBlankLines
     , normalizeBlankLinesWithMax
+    , normalizeBlankLinesPreservingTrailing
     ) where
 
 import qualified Data.Map.Strict                 as Map
@@ -30,7 +31,14 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionResult(..)
     , defaultExtensionVersion
     )
-import           TamaTsuzura.Extensions.Internal (mapLinesPreservingEnd, transformSelectedRange)
+import           TamaTsuzura.Extensions.Internal
+    ( FenceState
+    , isClosingFence
+    , mapLinesPreservingEnd
+    , parseOpeningFence
+    , transformSelectedRange
+    , transformSelectedRangeWith
+    )
 
 -- | 各行の末尾空白除去および連続空行整理を提供する同梱拡張。
 trimTrailingSpacesExtension :: Extension
@@ -79,7 +87,12 @@ trimTrailingSpacesExtension = Extension
                     maxBlanks = case Map.lookup "max_blank_lines" ctx.params of
                         Just "2" -> 2
                         _        -> 1
-                    (next, nextSel) = transformSelectedRange ctx.selection (normalizeBlankLinesWithMax maxBlanks) ctx.body
+                    (next, nextSel) =
+                        transformSelectedRangeWith
+                            ctx.selection
+                            (normalizeBlankLinesWithMax maxBlanks)
+                            (normalizeBlankLinesPreservingTrailing maxBlanks)
+                            ctx.body
                 in  Right ExtensionResult
                         { nextBody      = next
                         , summary       = Just "連続する空行を整理しました。"
@@ -105,9 +118,17 @@ trimTrailingSpaces = mapLinesPreservingEnd (map trimLine)
 normalizeBlankLines :: DocumentBody -> DocumentBody
 normalizeBlankLines = normalizeBlankLinesWithMax 1
 
--- | 連続する空行を指定行数以下に圧縮し、末尾の連続空行を取り除く純粋関数。
+-- | 連続する空行を指定行数以下に圧縮し、末尾の連続空行を取り除く純粋関数 (コードブロック内の空行は保護)。
 normalizeBlankLinesWithMax :: Int -> DocumentBody -> DocumentBody
-normalizeBlankLinesWithMax maxBlanks = mapLinesPreservingEnd (dropTrailingBlanks . collapseBlanks 0)
+normalizeBlankLinesWithMax = normalizeBlankLinesInternal True
+
+-- | 連続する空行を指定行数以下に圧縮する純粋関数 (選択範囲実行向けに末尾空行を保持し、コードブロック内の空行も保護)。
+normalizeBlankLinesPreservingTrailing :: Int -> DocumentBody -> DocumentBody
+normalizeBlankLinesPreservingTrailing = normalizeBlankLinesInternal False
+
+normalizeBlankLinesInternal :: Bool -> Int -> DocumentBody -> DocumentBody
+normalizeBlankLinesInternal shouldDropTrailing maxBlanks =
+    mapLinesPreservingEnd ((if shouldDropTrailing then dropTrailingBlanks else id) . collapseBlanks Nothing 0)
   where
     limit :: Int
     limit = max 1 maxBlanks
@@ -115,15 +136,24 @@ normalizeBlankLinesWithMax maxBlanks = mapLinesPreservingEnd (dropTrailingBlanks
     isBlankLine :: Text -> Bool
     isBlankLine = Txt.null . Txt.strip
 
-    collapseBlanks :: Int -> [Text] -> [Text]
-    collapseBlanks _          []            = []
-    collapseBlanks blankCount (line : rest)
-        | isBlankLine line =
-            if blankCount >= limit
-                then collapseBlanks blankCount rest
-                else "" : collapseBlanks (blankCount + 1) rest
-        | otherwise =
-            line : collapseBlanks 0 rest
+    collapseBlanks :: Maybe FenceState -> Int -> [Text] -> [Text]
+    collapseBlanks _      _          []            = []
+    collapseBlanks mFence blankCount (line : rest) = case mFence of
+        Just fence
+            | isClosingFence fence line ->
+                line : collapseBlanks Nothing 0 rest
+            | otherwise ->
+                line : collapseBlanks (Just fence) 0 rest
+        Nothing -> case parseOpeningFence line of
+            Just fence ->
+                line : collapseBlanks (Just fence) 0 rest
+            Nothing
+                | isBlankLine line ->
+                    if blankCount >= limit
+                        then collapseBlanks Nothing blankCount rest
+                        else "" : collapseBlanks Nothing (blankCount + 1) rest
+                | otherwise ->
+                    line : collapseBlanks Nothing 0 rest
 
     dropTrailingBlanks :: [Text] -> [Text]
     dropTrailingBlanks = reverse . dropWhile isBlankLine . reverse

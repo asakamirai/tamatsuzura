@@ -86,7 +86,7 @@ bundle_wasm_assets() {
   node "${post_link}" -i "${dist_dir}/tamatsuzura-client.wasm" -o "${dist_dir}/ghc_wasm_jsffi.js"
 
   if [ -d "src/client/web" ]; then
-    cp src/client/web/index.html src/client/web/index.js src/client/web/browser-bridge.js src/client/web/wasi-shim.js src/client/web/styles.css src/client/web/manifest.webmanifest "${dist_dir}/"
+    cp src/client/web/index.html src/client/web/index.js src/client/web/messages.js src/client/web/browser-bridge.js src/client/web/wasi-shim.js src/client/web/styles.css src/client/web/manifest.webmanifest "${dist_dir}/"
     mkdir -p "${dist_dir}/icons"
     cp src/client/web/icons/icon.svg src/client/web/icons/icon-192.png src/client/web/icons/icon-512.png "${dist_dir}/icons/"
     if [ -f "src/client/web/package.json" ]; then
@@ -140,6 +140,7 @@ bundle_wasm_assets() {
     const shellFiles = [
       "index.html",
       "index.js",
+      "messages.js",
       "editor-bridge.js",
       "browser-bridge.js",
       "wasi-shim.js",
@@ -178,6 +179,7 @@ bundle_wasm_assets() {
 
   node --check "${dist_dir}/editor-bridge.js"
   node --check "${dist_dir}/browser-bridge.js"
+  node --check "${dist_dir}/messages.js"
   node --check "${dist_dir}/index.js"
   node --check "${dist_dir}/sw.js"
 

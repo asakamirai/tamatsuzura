@@ -10,7 +10,7 @@
 
 ## 現在地
 
-M0〜M18 完了済み。現在は **M19: モバイル執筆 UX・大容量文書性能・Markdown/拡張・I18n の仕上げ** に着手。
+M0〜M19 完了済み。現在は **M20: セルフホスト本番運用・管理 CLI・サーバ堅牢性の仕上げ** に着手。
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
 | --- | --- | --- | --- |
@@ -33,8 +33,8 @@ M0〜M18 完了済み。現在は **M19: モバイル執筆 UX・大容量文書
 | M16 | モバイルファースト UI・日常執筆 UX・Haskell 拡張の実用化 | **完了** | [M16.md](./project/history/M16.md) |
 | M17 | セルフホスト本番デプロイ・管理 CLI・セキュリティ仕上げ | **完了** | [M17.md](./project/history/M17.md) |
 | M18 | データ保護・オフライン同期・3-way マージの最終堅牢化 | **完了** | [M18.md](./project/history/M18.md) |
-| M19 | モバイル執筆 UX・大容量文書性能・Markdown/拡張・I18n の仕上げ | **進行中** | - |
-| M20 | セルフホスト本番運用・管理 CLI・サーバ堅牢性の仕上げ | 未着手 | - |
+| M19 | モバイル執筆 UX・大容量文書性能・Markdown/拡張・I18n の仕上げ | **完了** | [M19.md](./project/history/M19.md) |
+| M20 | セルフホスト本番運用・管理 CLI・サーバ堅牢性の仕上げ | **進行中** | - |
 
 ※ 各マイルストーンの詳細な目的・完了条件は [project/milestones.md](./project/milestones.md) を参照してください。
 
@@ -42,12 +42,11 @@ M0〜M18 完了済み。現在は **M19: モバイル執筆 UX・大容量文書
 
 ## 次のタスク
 
-**M19: モバイル執筆 UX・大容量文書性能・Markdown/拡張・I18n の仕上げ**
+**M20: セルフホスト本番運用・管理 CLI・サーバ堅牢性の仕上げ**
 
-- [x] Phase 1: モバイル幅 (`<900px`) ソフトキーボード展開時の `.tt-editor-shell` レイアウト修正・iOS `visualViewport.offsetTop` 対応・Safari/iOS 既知制約ドキュメント整備
-- [x] Phase 2: 大容量文書・一括処理の性能最適化（メタデータ入力時シリアライズ解消・Markdown インライン $O(N^2)$ 解消・VDOM 再描画軽減・一括エクスポート省メモリ化＋未同期反映）
-- [x] Phase 3: Markdown・検索ショートカット・UX・アクセシビリティ修正（見出し ID 衝突防止・CSP/相対リンク・日本語 Markdown 構文・検索ショートカット/上限表示・ゴミ箱/削除確認/ページネーション/モーダルフォーカス）
-- [ ] Phase 4: Haskell 拡張機構・I18n 仕上げ（`extensionParams` ユーザー別永続化・文書未選択時設定アクセス・`MarkdownFormatter`/`TrimTrailingSpaces` 修正・`index.js`/`src/extensions/` ハードコード文言の I18n 分離）
+- [ ] Phase 1: デプロイ・管理 CLI 運用安全性（`GET /api/health` SQLite 疎通/スキーマ検証・`tamatsuzura-admin` ラッパ生成・`PERMISSION_PRESET="other"` 見直し・Warp 既定バインドホスト・`.htaccess` スキーム配慮）
+- [ ] Phase 2: サーバ楽観ロック・認証レート制限・運用 CLI 拡充（`updateDocumentAt` 再検査修正・ログインレート制限 Argon2id 前チェック＋ダミーハッシュ正格評価・`unlock-ip` 追加と `--password-stdin` 改善）
+- [ ] Phase 3: プロキシヘッダ・セッション・OpenAPI 整合（`X-Forwarded-*` 優先側整合・極短 TTL スライディング延長閾値修正・`docs/api/openapi.yaml` 差分同期）
 
 ---
 

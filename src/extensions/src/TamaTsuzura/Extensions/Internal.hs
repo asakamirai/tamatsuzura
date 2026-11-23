@@ -1,12 +1,22 @@
-{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
 
--- | 同梱拡張モジュール間で共有する非公開の改行正規化・行分割ヘルパ。
+-- | 同梱拡張モジュール間で共有する非公開の改行正規化・行分割・コードフェンス判定ヘルパ。
 module TamaTsuzura.Extensions.Internal
     ( normalizeLineEndings
     , splitLinesPreservingEnd
     , joinLinesPreservingEnd
     , mapLinesPreservingEnd
     , transformSelectedRange
+    , transformSelectedRangeWith
+    , FenceState(..)
+    , isHorizontalSpace
+    , hasLeadingHorizontalSpace
+    , measureIndent
+    , parseOpeningFence
+    , isClosingFence
     ) where
 
 import qualified Data.Char                   as Char
@@ -56,7 +66,17 @@ transformSelectedRange ::
     -> (DocumentBody -> DocumentBody)
     -> DocumentBody
     -> (DocumentBody, Maybe TextSelection)
-transformSelectedRange mSel fn body = case mSel of
+transformSelectedRange mSel fn = transformSelectedRangeWith mSel fn fn
+
+-- | 本文全体適用時の変換関数 (@wholeFn@) と非空選択範囲適用時の変換関数 (@selectedFn@) を
+-- 選択範囲クランプ結果に応じて安全に切り替えるヘルパ。
+transformSelectedRangeWith ::
+       Maybe TextSelection
+    -> (DocumentBody -> DocumentBody)
+    -> (DocumentBody -> DocumentBody)
+    -> DocumentBody
+    -> (DocumentBody, Maybe TextSelection)
+transformSelectedRangeWith mSel wholeFn selectedFn body = case mSel of
     Just sel ->
         let raw :: Text
             raw = normalizeLineEndings (toText body)
@@ -76,16 +96,16 @@ transformSelectedRange mSel fn body = case mSel of
                     let (before, rest) = splitAtUtf16 startU16 raw
                         (selected, after) = splitAtUtf16 (endU16 - startU16) rest
                         replaced :: Text
-                        replaced = toText (fn (DocumentBody selected))
+                        replaced = toText (selectedFn (DocumentBody selected))
                         nextStart :: Int
                         nextStart = utf16Length before
                         nextEnd :: Int
                         nextEnd = nextStart + utf16Length replaced
                     in  (DocumentBody (before <> replaced <> after), Just (TextSelection nextStart nextEnd))
                 else
-                    (fn body, Nothing)
+                    (wholeFn body, Nothing)
     Nothing ->
-        (fn body, Nothing)
+        (wholeFn body, Nothing)
   where
     charUtf16Units :: Char -> Int
     charUtf16Units ch = if Char.ord ch > 0xFFFF then 2 else 1
@@ -110,3 +130,56 @@ transformSelectedRange mSel fn body = case mSel of
                     in  if nextU16 > targetUnits
                             then cpAcc
                             else go nextU16 (cpAcc + 1) restTxt
+
+-- | フェンスドコードブロックの開始記号・長さ・開始インデント幅。
+-- リスト項目内の 4 スペース／タブ字下げフェンスも保護しつつ、
+-- 0 インデントの外部フェンス内で 4 スペース字下げの閉鎖記号を誤検出しないよう 'fenceIndent' を保持する。
+data FenceState = FenceState
+    { fenceChar   :: !Char
+    , fenceLen    :: !Int
+    , fenceIndent :: !Int
+    } deriving (Eq, Show)
+
+-- | 半角スペースまたはタブか判定する。
+isHorizontalSpace :: Char -> Bool
+isHorizontalSpace ch = ch == ' ' || ch == '\t'
+
+-- | 先頭が水平空白 (半角スペースまたはタブ) か判定する。
+hasLeadingHorizontalSpace :: Text -> Bool
+hasLeadingHorizontalSpace txt = case Txt.uncons txt of
+    Just (ch, _) -> isHorizontalSpace ch
+    Nothing      -> False
+
+-- | 行頭のインデント幅 (スペース=1, タブ=4 列タブストップ) と、インデントを除いた残余文字列を返す。
+measureIndent :: Text -> (Int, Text)
+measureIndent = go 0
+  where
+    go :: Int -> Text -> (Int, Text)
+    go acc s = case Txt.uncons s of
+        Just (' ', rest)  -> go (acc + 1) rest
+        Just ('\t', rest) -> go (acc + (4 - (acc `mod` 4))) rest
+        _                 -> (acc, s)
+
+-- | フェンスドコードブロック開始行を判定する (トップレベルおよびリスト内インデント済みフェンスの両対応)。
+parseOpeningFence :: Text -> Maybe FenceState
+parseOpeningFence line =
+    let (ind, stripped) = measureIndent line
+    in  case Txt.uncons stripped of
+            Just (ch, _) | ch == '`' || ch == '~' ->
+                let (ticks, info) = Txt.span (== ch) stripped
+                    len :: Int
+                    len = Txt.length ticks
+                in  if len >= 3 && not (ch == '`' && Txt.any (== '`') info)
+                        then Just FenceState { fenceChar = ch, fenceLen = len, fenceIndent = ind }
+                        else Nothing
+            _ -> Nothing
+
+-- | フェンスドコードブロック終了行を判定する。
+-- 開始フェンスのインデント + 3 以下で同種記号が開始長以上かつ後続が水平空白のみの場合に閉じる。
+isClosingFence :: FenceState -> Text -> Bool
+isClosingFence fence line =
+    let (ind, stripped) = measureIndent line
+        (ticks, rest) = Txt.span (== fence.fenceChar) stripped
+    in  ind <= fence.fenceIndent + 3
+            && Txt.length ticks >= fence.fenceLen
+            && Txt.all isHorizontalSpace rest

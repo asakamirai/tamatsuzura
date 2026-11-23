@@ -959,6 +959,31 @@
 
 ---
 
+### MT-31: 拡張パラメータのユーザー別永続化・文書未選択時の拡張設定・MarkdownFormatter/TrimTrailingSpaces・I18n 分離（M19 Phase 4）
+
+**目的**: 拡張コマンドのパラメータ設定 (`extensionParams`) がユーザー別に IndexedDB へ永続化・復元されること、文書未選択状態からヘッダ／空エディタ画面の「拡張機能」ボタンで設定パネルを開閉できること、`MarkdownFormatter`・`TrimTrailingSpaces` のエッジケース保護、および `src/client/web/messages.js` による起動／SW 更新バナー文言の上書き確認を行う。
+
+**前提条件**:
+- Wasm クライアントとサーバが起動しており、ログイン済みであること。
+
+**手順と確認項目**:
+1. **文書未選択時の拡張設定アクセスと `extensionParams` 永続化**:
+   - 文書を選択していない状態で、ヘッダ（モバイル狭幅時は「メニュー」→「拡張機能」）またはエディタ空状態（「左の一覧から文書を選ぶか、「新規作成」から執筆を始めてください。」）の「拡張機能」ボタンをクリックする。
+   - 確認項目: 拡張機能管理パネルが開き、「文書を開くと拡張コマンドを実行できます（有効化・パラメータ設定は文書未選択でも変更可能です）。」バナーが表示され、コマンド実行ボタンは無効のまま拡張機能の有効／無効トグルおよびパラメータ選択（例: 「対象見出しレベル」を `#〜## (H2 まで)`、「箇条書き記号」を `* (アスタリスク)`）を変更できること。
+   - ページをリロードし、再度拡張機能管理パネルを開く。
+   - 確認項目: 変更した有効状態およびパラメータ設定がリロード後も復元されていること（別ユーザーでログインした場合は別ユーザーの設定が適用され混線しないこと）。
+2. **`MarkdownFormatter` と `TrimTrailingSpaces` の保護挙動**:
+   - `#define MAX 10`・`#タグ`・リスト内インデント済みコードブロック・YAML Frontmatter（`---`）・インライン装飾付き見出し（`# **第1章**`）を含む Markdown 文書で「Markdown 書式整形」および「目次 (TOC) を生成・更新」を実行する。
+   - 確認項目: `#define MAX 10`・`#タグ`・リスト内コードブロックが破壊されず、TOC が Frontmatter の直後へ挿入され、位置移動後も元の `<!-- TOC --> ... <!-- /TOC -->` の位置でインプレース更新され、プレビュー見出しへ正しくジャンプできること。
+   - コードブロック内に複数空行を含む文書で「連続空行の整理」を実行した際、コードブロック内の空行が保持され、選択範囲実行時は選択末尾の空行が消えて次段落と結合しないこと。
+3. **起動／SW バナー文言の分離・上書き確認**:
+   - ブラウザ DevTools で `dist/web/messages.js` が配信・Service Worker プリキャッシュされていること、および `index.js` にハードコード日本語文言が残っていないことを確認する。
+   - ブラウザコンソールで `globalThis.__TAMATSUZURA_BOOT_MESSAGES__ = { swUpdateNow: "Update Now" }` を設定して `import("./messages.js").then(m => console.log(m.getBootMessages().swUpdateNow))` を実行し、上書き値 `"Update Now"` が返ること（他の未指定キーは既定値にフォールバックすること）を確認する。
+
+**再実施が必要になる変更**: `TamaTsuzura.Common.Text`、`TamaTsuzura.Extensions.{Internal,MarkdownFormatter,TrimTrailingSpaces}`、`TamaTsuzura.Client.{App,I18n,OfflineSync,View}`、`src/client/web/{index.js,messages.js}`、`scripts/build-wasm.sh` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

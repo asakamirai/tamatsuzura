@@ -109,7 +109,7 @@ import           Data.Foldable                   (for_)
 import           Data.List                       (find)
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
-import           Data.Maybe                      (fromMaybe, isJust, isNothing)
+import           Data.Maybe                      (isJust, isNothing)
 import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
@@ -185,6 +185,7 @@ import           TamaTsuzura.Client.I18n
     , formatLoginApiError
     , formatRegisterApiError
     , formatValidationError
+    , localizeExtensionSummary
     )
 import           TamaTsuzura.Client.Markdown     (MarkdownBlock, parseMarkdown)
 import           TamaTsuzura.Client.OfflineSync
@@ -201,6 +202,7 @@ import           TamaTsuzura.Client.OfflineSync
     , SyncConflict(..)
     , TabSyncEvent(..)
     , ThemeMode(..)
+    , UserExtensionPrefs(..)
     , browserOfflineStore
     , buildConflictRecoveryRequest
     , buildSyncCreateRequest
@@ -311,7 +313,7 @@ import           TamaTsuzura.Common.Validation   (ValidationError)
 import           TamaTsuzura.ExtensionApi
     ( CommandId
     , Extension(..)
-    , ExtensionCommandInfo
+    , ExtensionCommandInfo(..)
     , ExtensionContext(..)
     , ExtensionError(..)
     , ExtensionId
@@ -1338,8 +1340,8 @@ data ClientAction
       -- ^ 拡張コマンドパレットモーダルを閉じる
     | UpdateCommandPaletteQuery !Text
       -- ^ コマンドパレットの検索クエリを更新する
-    | UserExtensionPrefsLoaded !Int !UserId !(Either Text (Maybe (Set ExtensionId)))
-      -- ^ IndexedDB からユーザー別の拡張機能有効/無効設定を読み込んだ結果
+    | UserExtensionPrefsLoaded !Int !UserId !(Either Text (Maybe UserExtensionPrefs))
+      -- ^ IndexedDB からユーザー別の拡張機能設定（有効化状態・コマンドパラメータ）を読み込んだ結果
     | RequestBulkExport
       -- ^ 稼働中文書を JSON バックアップとして一括エクスポートする
     | CancelBulkExport
@@ -4567,15 +4569,22 @@ updateClientCore env action = case action of
                         io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId))
                     when wasSelected (io_ (env.sendEditorCmd CmdResetEditor))
                 Left _ -> pure ()
-    UpdateExtensionParam extId cmdId paramKey paramVal ->
-        modify $ \ s ->
+    UpdateExtensionParam extId cmdId paramKey paramVal -> do
+        stBefore <- get
+        let knownCmd :: Bool
+            knownCmd = any (\ entry -> entry.metadata.extensionId == extId && any (\ c -> c.commandId == cmdId) entry.commands) stBefore.extensionCatalog
+        when knownCmd $ do
             let key :: (ExtensionId, CommandId)
                 key = (extId, cmdId)
                 prevMap :: Map Text Text
-                prevMap = Map.findWithDefault Map.empty key s.extensionParams
+                prevMap = Map.findWithDefault Map.empty key stBefore.extensionParams
                 nextMap :: Map Text Text
                 nextMap = Map.insert paramKey paramVal prevMap
-            in  s { extensionParams = Map.insert key nextMap s.extensionParams }
+                nextParams :: Map (ExtensionId, CommandId) (Map Text Text)
+                nextParams = Map.insert key nextMap stBefore.extensionParams
+            modify (\ s -> s { extensionParams = nextParams })
+            for_ (currentUserId stBefore) $ \ uid ->
+                io_ (env.offlineStore.putUserExtensionPrefs uid (UserExtensionPrefs stBefore.enabledExtensions nextParams))
     ToggleCommandPalette -> do
         st <- get
         when (isJust st.selectedDocument) $ do
@@ -4592,15 +4601,19 @@ updateClientCore env action = case action of
         modify (\ s -> s { commandPaletteQuery = q })
     ToggleExtensionsPanel -> do
         st <- get
-        case st.selectedDocument of
-            Nothing -> pure ()
-            Just _ ->
-                if st.extensionsPanelOpen
-                    then modify (\ s -> s { extensionsPanelOpen = False })
-                    else modify $ \ s -> s
-                        { extensionsPanelOpen = True
-                        , revisionHistory     = resetRevisionHistory s.revisionHistory
-                        }
+        when (isJust (currentUserProfile st)) $
+            if st.extensionsPanelOpen
+                then modify $ \ s -> s
+                    { extensionsPanelOpen = False
+                    , mobilePane          = if isNothing s.selectedDocument then PaneList else s.mobilePane
+                    }
+                else modify $ \ s -> s
+                    { extensionsPanelOpen = True
+                    , headerMenuOpen      = False
+                    , toolbarMenuOpen     = False
+                    , revisionHistory     = resetRevisionHistory s.revisionHistory
+                    , mobilePane          = PaneEditor
+                    }
     ToggleExtensionEnabled extId -> do
         stBefore <- get
         let known :: Bool
@@ -4614,16 +4627,29 @@ updateClientCore env action = case action of
         modify (\ s -> s { enabledExtensions = nextEnabled })
         when known $
             for_ (currentUserId stBefore) $ \ uid ->
-                io_ (env.offlineStore.putUserExtensionPrefs uid nextEnabled)
+                io_ (env.offlineStore.putUserExtensionPrefs uid (UserExtensionPrefs nextEnabled stBefore.extensionParams))
     UserExtensionPrefsLoaded seqNo uid ePrefs ->
         modify $ \ s ->
             if s.authSessionSeq /= seqNo || currentUserId s /= Just uid
                 then s
                 else case ePrefs of
-                    Right (Just loadedSet) ->
+                    Right (Just loadedPrefs) ->
                         let allCatalogIds :: Set ExtensionId
                             allCatalogIds = Set.fromList (map (\ entry -> entry.metadata.extensionId) s.extensionCatalog)
-                        in  s { enabledExtensions = Set.intersection loadedSet allCatalogIds }
+
+                            knownCmdKeys :: Set (ExtensionId, CommandId)
+                            knownCmdKeys = Set.fromList
+                                [ (entry.metadata.extensionId, cmd.commandId)
+                                | entry <- s.extensionCatalog
+                                , cmd <- entry.commands
+                                ]
+
+                            sanitizedParams :: Map (ExtensionId, CommandId) (Map Text Text)
+                            sanitizedParams = Map.restrictKeys loadedPrefs.commandParams knownCmdKeys
+                        in  s
+                                { enabledExtensions = Set.intersection loadedPrefs.enabledIds allCatalogIds
+                                , extensionParams   = sanitizedParams
+                                }
                     _ -> s
     RequestBulkExport -> do
         st <- get
@@ -5131,8 +5157,11 @@ updateClientCore env action = case action of
                                     , statusNotice        = Nothing
                                     }
                             Right (nextState, mSummary, mNextSel) -> do
-                                let noticeMsg :: Text
-                                    noticeMsg = fromMaybe env.messages.noticeExtensionApplied mSummary
+                                let cmdParams :: Map Text Text
+                                    cmdParams = Map.findWithDefault Map.empty (extId, cmdId) st.extensionParams
+
+                                    noticeMsg :: Text
+                                    noticeMsg = localizeExtensionSummary env.messages extId cmdId cmdParams mSummary
                                 modify $ const nextState
                                     { commandPaletteOpen  = False
                                     , commandPaletteQuery = ""
@@ -5988,6 +6017,7 @@ updateClientCore env action = case action of
                             , selectedDocument         = if shouldClearLocalSelected then Nothing else s.selectedDocument
                             , draft                    = if shouldClearLocalSelected then emptyEditorDraft else s.draft
                             , editorStats              = if shouldClearLocalSelected then emptyEditorStats else s.editorStats
+                            , extensionsPanelOpen      = not shouldClearLocalSelected && s.extensionsPanelOpen
                             , mobilePane               = if shouldClearLocalSelected then PaneList else s.mobilePane
                             , statusNotice             =
                                 if matchSelected
@@ -6054,11 +6084,12 @@ updateClientCore env action = case action of
                                 when (not bodyUnchanged || editorConfigChanged) (syncEditorFromCurrentState False)
                     Left err | fromDelete && isNotFoundError err -> do
                         modify $ \ s -> clearDirtyFlags s
-                            { selectedDocument = Nothing
-                            , draft            = emptyEditorDraft
-                            , editorStats      = emptyEditorStats
-                            , mobilePane       = PaneList
-                            , statusNotice     = Just env.messages.noticeOtherTabDeleted
+                            { selectedDocument    = Nothing
+                            , draft               = emptyEditorDraft
+                            , editorStats         = emptyEditorStats
+                            , extensionsPanelOpen = False
+                            , mobilePane          = PaneList
+                            , statusNotice        = Just env.messages.noticeOtherTabDeleted
                             }
                         io_ (env.sendEditorCmd CmdResetEditor)
                     Left _ -> pure ()
