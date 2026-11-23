@@ -343,6 +343,20 @@ data UiMessages = UiMessages
       -- ^ ログアウト完了通知
     , confirmUnsavedLogoutBody   :: !Text
       -- ^ 未保存変更がある状態でログアウトする際の確認ダイアログ本文
+    , confirmLogoutPendingTitle  :: !Text
+      -- ^ 未同期保存または未解決競合が残っている状態でログアウトする際の確認ダイアログ見出し
+    , confirmUnsavedLogoutPendingBody :: !Text
+      -- ^ 未保存変更に加えて未同期保存・競合がある状態でログアウトする際の確認ダイアログ本文
+    , confirmLogoutPendingOnlyBody    :: !Text
+      -- ^ 未同期保存または未解決競合が残っている状態でログアウトする際の確認ダイアログ本文
+    , actionLogoutAnyway         :: !Text
+      -- ^ 未同期・競合が残っていてもそのままログアウトする確定ボタンラベル
+    , errLogoutOfflineDisabled   :: !Text
+      -- ^ オフライン中にログアウトしようとした際の抑止エラーメッセージ
+    , tooltipLogoutOfflineDisabled :: !Text
+      -- ^ オフライン中のログアウトボタン無効理由ツールチップ
+    , noticeSavedRetryImport     :: !Text
+      -- ^ 保存後にインポートボタン再押下を案内する通知 (ユーザージェスチャ制限対策)
     , errInvalidCredentials      :: !Text
       -- ^ ログイン時のユーザー名・パスワード不一致エラー
     , errUsernameAlreadyExists   :: !Text
@@ -885,6 +899,13 @@ jaMessages = UiMessages
     , noticeRegistered           = "アカウントを作成してログインしました。"
     , noticeLoggedOut            = "ログアウトしました。"
     , confirmUnsavedLogoutBody   = "現在の文書に未保存の変更があります。保存せずにログアウトすると現在の未保存ドラフトは破棄されます。"
+    , confirmLogoutPendingTitle  = "ログアウトの確認"
+    , confirmUnsavedLogoutPendingBody = "未保存の変更に加え、未同期の保存または未解決の競合が残っています。同期完了前にログアウトすると、同じアカウントで再ログインするまで同期できず、現在の未保存ドラフトは破棄されます。"
+    , confirmLogoutPendingOnlyBody    = "未同期の保存または未解決の競合が残っています。同期が完了する前にログアウトしてもよろしいですか？（同じアカウントで再ログインすると再開できます）"
+    , actionLogoutAnyway         = "このままログアウト"
+    , errLogoutOfflineDisabled   = "オフライン中はログアウトできません（再ログインできなくなるため）。オンライン復帰後にログアウトしてください。"
+    , tooltipLogoutOfflineDisabled = "オフライン中は再ログインできなくなるためログアウトできません"
+    , noticeSavedRetryImport     = "保存しました。続けて「インポート」ボタンを押してファイルを選択してください。"
     , errInvalidCredentials      = "ユーザー名またはパスワードが正しくありません。"
     , errUsernameAlreadyExists   = "このユーザー名はすでに使用されています。別のユーザー名をお試しください。"
     , errRegistrationDisabled    = "現在、新規ユーザー登録は利用できません。"

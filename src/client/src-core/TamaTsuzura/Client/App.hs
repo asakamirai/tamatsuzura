@@ -964,6 +964,8 @@ data ClientState = ClientState
       -- ^ 起動時の自動ドラフト復元で GET 中の文書 ID
     , savingDocument               :: !(Maybe (DocumentId, EditorDraft))
       -- ^ 現在 PUT 保存中の (文書 ID, 送信時点のドラフト) (二重送信防止および保存中追加入力の保持)
+    , savingBaseDocument           :: !(Maybe Document)
+      -- ^ 保存送信開始時点のベース文書スナップショット (LRU 追い出し後の保存失敗時でも退避・キュー投入を保証)
     , mutatingDocumentId           :: !(Maybe DocumentId)
       -- ^ 現在ゴミ箱移動・復元・完全削除中の文書 ID
     , restoringRevisionDoc         :: !(Maybe DocumentId)
@@ -980,6 +982,8 @@ data ClientState = ClientState
       -- ^ CodeMirror 6 側でデバウンス待ちの未同期本文変更があるか
     , lastBeforeUnloadGuard        :: !Bool
       -- ^ 直近ブラウザ側へ同期した @beforeunload@ 離脱確認ガード値
+    , lastSyncedDraftContextKey    :: !(Maybe (DocumentId, UserId, Text, DocumentFormat, Text, Text, UTCTime))
+      -- ^ 直近ブラウザ側ドラフトブリッジへ同期した軽量ドラフト文脈キー (本文コピーなしで離脱時 180ms 未送信分を同期フラッシュするため)
     , previewDebounceSeq           :: !Int
       -- ^ 分割プレビュー更新デバウンスの世代番号 (古いタイマー応答を無視する)
     , hasCachedPreview             :: !Bool
@@ -1066,6 +1070,8 @@ data ClientState = ClientState
       -- ^ 未保存変更破棄の確認ダイアログ待ち遷移
     , pendingNavAfterSave          :: !(Maybe (DocumentId, PendingNavigation))
       -- ^ 「保存して移動」選択後、対象文書の保存完了時に実行する遷移先
+    , pendingImportDiscardDocId    :: !(Maybe DocumentId)
+      -- ^ 未保存確認モーダルでインポート続行を選んだ際に、実際のインポート成功時のみ破棄する旧文書 ID
     , confirmPermanentDelete       :: !(Maybe DocumentId)
       -- ^ 完全削除の二段階確認対象文書 ID
     , lastError                    :: !(Maybe Text)
@@ -1470,6 +1476,7 @@ initialClientState exts =
             , openingDocumentId            = Nothing
             , autoOpeningDraftId           = Nothing
             , savingDocument               = Nothing
+            , savingBaseDocument           = Nothing
             , mutatingDocumentId           = Nothing
             , restoringRevisionDoc         = Nothing
             , selectedDocument             = Nothing
@@ -1478,6 +1485,7 @@ initialClientState exts =
             , draftMetaDirty               = False
             , hasPendingEditorBody         = False
             , lastBeforeUnloadGuard        = False
+            , lastSyncedDraftContextKey    = Nothing
             , previewDebounceSeq           = 0
             , hasCachedPreview             = False
             , cachedPreviewSource          = ""
@@ -1521,6 +1529,7 @@ initialClientState exts =
             , commandPaletteQuery          = ""
             , pendingNavigation            = Nothing
             , pendingNavAfterSave          = Nothing
+            , pendingImportDiscardDocId    = Nothing
             , confirmPermanentDelete       = Nothing
             , lastError                    = Nothing
             , statusNotice                 = Nothing
@@ -1579,6 +1588,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , openingDocumentId            = Nothing
     , autoOpeningDraftId           = Nothing
     , savingDocument               = Nothing
+    , savingBaseDocument           = Nothing
     , mutatingDocumentId           = Nothing
     , restoringRevisionDoc         = Nothing
     , selectedDocument             = Nothing
@@ -1630,6 +1640,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , commandPaletteQuery          = ""
     , pendingNavigation            = Nothing
     , pendingNavAfterSave          = Nothing
+    , pendingImportDiscardDocId    = Nothing
     , confirmPermanentDelete       = Nothing
     , lastError                    = mErr
     , statusNotice                 = mNotice
@@ -1896,11 +1907,17 @@ documentFromPendingSave ps = Document
 -- | メモリ上のキャッシュマップへ LRU 上限付きで文書を追加し、軽量メタデータマップおよびアクセス順位も同時更新する。
 insertCachedDocWithLru :: CachedDocument -> ClientState -> ClientState
 insertCachedDocWithLru cd state =
-    let protected :: Set DocumentId
-        protected = maybe
+    let baseProtected :: Set DocumentId
+        baseProtected = maybe
             (Map.keysSet state.pendingSaves)
             (\ sel -> Set.insert sel.id (Map.keysSet state.pendingSaves))
             state.selectedDocument
+
+        protected :: Set DocumentId
+        protected = maybe
+            baseProtected
+            (\ (savingId, _) -> Set.insert savingId baseProtected)
+            state.savingDocument
 
         nextTick :: Int
         nextTick = state.cacheAccessSeq + 1
@@ -2660,6 +2677,7 @@ applyDocumentSaved msgs savedId result state = case state.savingDocument of
                         if isSameSelected then Nothing else state.staleDraftPrompt
                 in  (if isSameSelected then syncDirtyFlagsKeepPending else id) state
                         { savingDocument     = Nothing
+                        , savingBaseDocument = Nothing
                         , documentSummaries  = nextSummaries
                         , selectedDocument   = if isSameSelected then Just doc else state.selectedDocument
                         , draft              = nextDraft
@@ -2674,8 +2692,9 @@ applyDocumentSaved msgs savedId result state = case state.savingDocument of
                         }
             Left err ->
                 state
-                    { savingDocument = Nothing
-                    , lastError      = Just (formatApiClientError msgs err)
+                    { savingDocument     = Nothing
+                    , savingBaseDocument = Nothing
+                    , lastError          = Just (formatApiClientError msgs err)
                     }
     _ -> state
 
@@ -3216,6 +3235,37 @@ updateClient env action = do
     when (prevGuard /= nextGuard) $ do
         modify (\ s -> s { lastBeforeUnloadGuard = nextGuard })
         io_ (env.offlineStore.setBeforeUnloadGuard nextGuard)
+    let nextDraftCtxKey :: Maybe (DocumentId, UserId, Text, DocumentFormat, Text, Text, UTCTime)
+        nextDraftCtxKey = case (currentUserId stFinal, stFinal.selectedDocument) of
+            (Just uid, Just doc) | not (isTrashed doc) ->
+                Just
+                    ( doc.id
+                    , uid
+                    , stFinal.draft.titleInput
+                    , stFinal.draft.format
+                    , stFinal.draft.folderInput
+                    , stFinal.draft.tagsInput
+                    , doc.updatedAt
+                    )
+            _ -> Nothing
+    when (stFinal.lastSyncedDraftContextKey /= nextDraftCtxKey) $ do
+        modify (\ s -> s { lastSyncedDraftContextKey = nextDraftCtxKey })
+        let mLightDraft :: Maybe StoredDraft
+            mLightDraft = fmap
+                (\ (docId, uid, titleIn, fmt, folderIn, tagsIn, baseUpd) -> StoredDraft
+                    { docId         = docId
+                    , ownerId       = Just uid
+                    , titleInput    = titleIn
+                    , body          = DocumentBody ""
+                    , format        = fmt
+                    , folderInput   = folderIn
+                    , tagsInput     = tagsIn
+                    , baseUpdatedAt = baseUpd
+                    , savedAt       = baseUpd
+                    }
+                )
+                nextDraftCtxKey
+        io_ (env.draftStorage.setActiveDraftContext mLightDraft)
 
 -- | プレビュー表示中かつ本文が変更された場合のみ Markdown パース結果をキャッシュ更新する。
 -- 文書未選択時は旧文書の AST を解放してメモリ残留を防ぐ。
@@ -3411,11 +3461,8 @@ updateClientCore env action = case action of
                         io_ (env.sendEditorCmd CmdResetEditor)
                         loadAuthenticatedWorkspace
                 Left err
-                    | isUnauthorizedError err -> do
-                        releaseSyncLockIfHeld
-                        modify (applySessionExpired env.messages)
-                        io_ env.offlineStore.deleteCachedAuthProfile
-                        io_ (env.sendEditorCmd CmdResetEditor)
+                    | isUnauthorizedError err ->
+                        handleSessionExpired
                     | otherwise ->
                         modify $ \ s -> s
                             { isRevalidatingAuth = False
@@ -3505,14 +3552,20 @@ updateClientCore env action = case action of
         case st.authState of
             AuthAuthenticated{}
                 | not st.isLoggingOut ->
-                    if isCurrentDocumentDirty st
-                        then modify (\ s -> s { pendingNavigation = Just NavLogout })
-                        else executeLogout
+                    if st.networkStatus == NetworkOffline
+                        then modify (\ s -> s { lastError = Just env.messages.errLogoutOfflineDisabled })
+                        else
+                            let hasLogoutBlockers :: Bool
+                                hasLogoutBlockers =
+                                    isCurrentDocumentDirty st
+                                        || not (Map.null st.pendingSaves)
+                                        || not (Map.null st.syncConflicts)
+                            in  if hasLogoutBlockers
+                                    then modify (\ s -> s { pendingNavigation = Just NavLogout })
+                                    else executeLogout
             AuthOfflineCached{}
                 | not st.isLoggingOut ->
-                    if isCurrentDocumentDirty st
-                        then modify (\ s -> s { pendingNavigation = Just NavLogout })
-                        else executeLogout
+                    modify (\ s -> s { lastError = Just env.messages.errLogoutOfflineDisabled })
             _ -> pure ()
     LoggedOut seqNo eUnit -> do
         st <- get
@@ -3760,42 +3813,65 @@ updateClientCore env action = case action of
             else modify (\ s -> s { mobilePane = PaneList })
     ConfirmDiscardNavigation -> do
         st <- get
-        let mDiscardDocId :: Maybe DocumentId
-            mDiscardDocId = fmap (.id) st.selectedDocument
-
-            shouldRevertDraft :: Bool
-            shouldRevertDraft = case st.pendingNavigation of
-                Just NavImportDocument       -> True
-                Just NavRecoverOrphanedDraft{} -> True
-                Just NavApplyConflictLocal{} -> True
-                Just NavRecoverConflictAsNew{} -> True
-                Just NavLogout               -> True
-                _                            -> False
-        modify $ \ s ->
-            let base :: ClientState
-                base = s
-                    { pendingNavigation   = Nothing
-                    , pendingNavAfterSave = Nothing
-                    , storedDrafts        = maybe s.storedDrafts (`Map.delete` s.storedDrafts) mDiscardDocId
-                    , draftSyncState      = DraftSyncIdle
-                    , restoredDraftDocId  = Nothing
-                    , staleDraftPrompt    = Nothing
+        case st.pendingNavigation of
+            Just NavImportDocument -> do
+                -- インポートはファイルピッカーでキャンセルされ得るため、この時点ではドラフトと
+                -- Undo 履歴を破棄せず、実際にインポートが成功して新規文書へ切り替わるときに破棄する。
+                let mDiscardDocId :: Maybe DocumentId
+                    mDiscardDocId = fmap (.id) st.selectedDocument
+                modify $ \ s -> s
+                    { pendingNavigation         = Nothing
+                    , pendingNavAfterSave       = Nothing
+                    , pendingImportDiscardDocId = mDiscardDocId
                     }
-            in  if shouldRevertDraft
-                    then
-                        let resetDraft :: EditorDraft
-                            resetDraft = maybe emptyEditorDraft draftFromDocument s.selectedDocument
-                        in  clearDirtyFlags base
-                                { draft             = resetDraft
-                                , editorSyncVersion = s.editorSyncVersion + 1
-                                , editorStats       = computeTextStats (toText resetDraft.body)
-                                , canUndo           = False
-                                , canRedo           = False
-                                }
-                    else base
-        for_ mDiscardDocId (io_ . env.draftStorage.deleteStoredDraft)
-        when shouldRevertDraft (syncEditorFromCurrentState True)
-        for_ st.pendingNavigation executeNavigation
+                executeNavigation NavImportDocument
+            Just NavLogout
+                | isNothing (currentAuthSession st) || st.networkStatus == NetworkOffline ->
+                    -- モーダル表示後にオフラインへ遷移した場合は、ドラフトや Undo 履歴を破棄する前に
+                    -- ログアウトを抑止してデータ消失を防ぐ。
+                    modify $ \ s -> s
+                        { pendingNavigation         = Nothing
+                        , pendingNavAfterSave       = Nothing
+                        , pendingImportDiscardDocId = Nothing
+                        , lastError                 = Just env.messages.errLogoutOfflineDisabled
+                        }
+            mNav -> do
+                let mDiscardDocId :: Maybe DocumentId
+                    mDiscardDocId = fmap (.id) st.selectedDocument
+
+                    shouldRevertDraft :: Bool
+                    shouldRevertDraft = case mNav of
+                        Just NavRecoverOrphanedDraft{} -> True
+                        Just NavApplyConflictLocal{}   -> True
+                        Just NavRecoverConflictAsNew{} -> True
+                        Just NavLogout                 -> True
+                        _                              -> False
+                modify $ \ s ->
+                    let base :: ClientState
+                        base = s
+                            { pendingNavigation         = Nothing
+                            , pendingNavAfterSave       = Nothing
+                            , pendingImportDiscardDocId = Nothing
+                            , storedDrafts              = maybe s.storedDrafts (`Map.delete` s.storedDrafts) mDiscardDocId
+                            , draftSyncState            = DraftSyncIdle
+                            , restoredDraftDocId        = Nothing
+                            , staleDraftPrompt          = Nothing
+                            }
+                    in  if shouldRevertDraft
+                            then
+                                let resetDraft :: EditorDraft
+                                    resetDraft = maybe emptyEditorDraft draftFromDocument s.selectedDocument
+                                in  clearDirtyFlags base
+                                        { draft             = resetDraft
+                                        , editorSyncVersion = s.editorSyncVersion + 1
+                                        , editorStats       = computeTextStats (toText resetDraft.body)
+                                        , canUndo           = False
+                                        , canRedo           = False
+                                        }
+                            else base
+                for_ mDiscardDocId (io_ . env.draftStorage.deleteStoredDraft)
+                when shouldRevertDraft (syncEditorFromCurrentState True)
+                for_ mNav executeNavigation
     CancelPendingNavigation ->
         modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing })
     ConfirmSaveAndNavigate -> do
@@ -3812,12 +3888,12 @@ updateClientCore env action = case action of
                                 && isNothing st.conflictMerge
                                 && st.syncingDocId /= Just doc.id
                                 then do
-                                    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Just (doc.id, nav) })
+                                    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Just (doc.id, nav), pendingImportDiscardDocId = Nothing })
                                     triggerSaveCurrentDocument
                                 else
-                                    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing })
+                                    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, pendingImportDiscardDocId = Nothing })
                     _ -> do
-                        modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing })
+                        modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, pendingImportDiscardDocId = Nothing })
                         executeNavigation nav
     UpdateDraftTitle txt -> do
         modify $ \ st -> syncMetaDirtyFlag st
@@ -3889,6 +3965,7 @@ updateClientCore env action = case action of
                             modify $ \ s ->
                                 let nextS = s
                                         { savingDocument           = Nothing
+                                        , savingBaseDocument       = Nothing
                                         , selectedDocument         = if fmap (.id) s.selectedDocument == Just docId then Just doc else s.selectedDocument
                                         , storedDrafts             = Map.delete docId s.storedDrafts
                                         , pendingSaves             = Map.delete docId (Map.delete doc.id s.pendingSaves)
@@ -3959,7 +4036,12 @@ updateClientCore env action = case action of
                                 (Just (inFlightId, _), Just (navDocId, nav))
                                     | inFlightId == docId && navDocId == docId -> do
                                         modify (\ s -> s { pendingNavAfterSave = Nothing })
-                                        unless (isCurrentDocumentDirty stAfter) (executeNavigation nav)
+                                        unless (isCurrentDocumentDirty stAfter) $ case nav of
+                                            NavImportDocument ->
+                                                -- 非同期保存後はブラウザのユーザージェスチャ期限切れで input.click() が
+                                                -- ブロックされ得るため、保存完了を通知して再押下を案内する。
+                                                modify (\ s -> s { statusNotice = Just env.messages.noticeSavedRetryImport })
+                                            _ -> executeNavigation nav
                                 (_, Just (navDocId, _))
                                     | navDocId == docId ->
                                         modify (\ s -> s { pendingNavAfterSave = Nothing })
@@ -3967,17 +4049,21 @@ updateClientCore env action = case action of
                 Left err
                     | isNetworkError err, Just (inFlightId, sentDraft) <- stBefore.savingDocument, inFlightId == docId -> do
                         modify $ \ s -> s
-                            { savingDocument = Nothing
-                            , networkStatus  = NetworkOffline
+                            { savingDocument     = Nothing
+                            , savingBaseDocument = Nothing
+                            , networkStatus      = NetworkOffline
                             }
-                        queueOfflineDraftSave docId sentDraft
+                        queueOfflineDraftSave docId stBefore.savingBaseDocument sentDraft
                     | isConflictError err, Just (inFlightId, sentDraft) <- stBefore.savingDocument, inFlightId == docId -> do
                         let (conflictKind, reasonText) =
                                 if isDocumentInTrashError err
                                     then (ConflictInTrash, env.messages.errSyncInTrashReason)
                                     else (ConflictRevisionMismatch, env.messages.errSyncConflictReason)
-                        modify (\ s -> s { savingDocument = Nothing, pendingNavAfterSave = Nothing, lastError = Nothing })
-                        stashSaveConflictFromDraft docId sentDraft conflictKind reasonText
+                        modify (\ s -> s { savingDocument = Nothing, savingBaseDocument = Nothing, pendingNavAfterSave = Nothing, lastError = Nothing })
+                        stashSaveConflictFromDraft docId stBefore.savingBaseDocument sentDraft conflictKind reasonText
+                    | isNotFoundError err, Just (inFlightId, sentDraft) <- stBefore.savingDocument, inFlightId == docId -> do
+                        modify (\ s -> s { savingDocument = Nothing, savingBaseDocument = Nothing, pendingNavAfterSave = Nothing, lastError = Nothing })
+                        stashSaveConflictFromDraft docId stBefore.savingBaseDocument sentDraft ConflictServerNotFound env.messages.errSyncNotFoundReason
                     | otherwise ->
                         modify (\ s -> (applyDocumentSaved env.messages docId (Left err) s) { pendingNavAfterSave = Nothing })
     EditorUndoClicked ->
@@ -4367,10 +4453,8 @@ updateClientCore env action = case action of
         st <- get
         when (st.authSessionSeq == seqNo && isJust (currentUserProfile st)) $
             case eResult of
-                Left apiErr | isUnauthorizedError apiErr && isJust (currentAuthSession st) -> do
-                    modify (applySessionExpired env.messages)
-                    io_ env.offlineStore.deleteCachedAuthProfile
-                    io_ (env.sendEditorCmd CmdResetEditor)
+                Left apiErr | isUnauthorizedError apiErr && isJust (currentAuthSession st) ->
+                    handleSessionExpired
                 _ | st.isBulkExporting ->
                     modify $ \ s ->
                         let base :: ClientState
@@ -4401,6 +4485,7 @@ updateClientCore env action = case action of
                     modify $ \ s -> s
                         { isImportingDocument          = False
                         , pendingListReloadAfterImport = False
+                        , pendingImportDiscardDocId    = Nothing
                         , lastError                    = Just (formatApiClientError env.messages apiErr)
                         }
                 Right (createdDocs, failCount, mFirstErr) -> do
@@ -4411,6 +4496,9 @@ updateClientCore env action = case action of
 
                         okCount :: Int
                         okCount = length createdDocs
+
+                        mDiscardOldId :: Maybe DocumentId
+                        mDiscardOldId = if okCount > 0 then stBefore.pendingImportDiscardDocId else Nothing
 
                         failSuffix :: Text
                         failSuffix
@@ -4441,10 +4529,13 @@ updateClientCore env action = case action of
                         in  base
                                 { isImportingDocument          = False
                                 , pendingListReloadAfterImport = False
+                                , pendingImportDiscardDocId    = Nothing
+                                , storedDrafts                 = maybe base.storedDrafts (`Map.delete` base.storedDrafts) mDiscardOldId
                                 , filterState                  = if shouldReloadList && okCount > 0 then defaultFilterState else base.filterState
                                 , statusNotice                 = summaryNotice
                                 , lastError                    = summaryErr
                                 }
+                    for_ mDiscardOldId (io_ . env.draftStorage.deleteStoredDraft)
                     when (isJust lastCreated) (syncEditorFromCurrentState False)
                     for_ createdDocs cacheDocumentLocally
                     when (okCount > 0) $ do
@@ -4797,11 +4888,14 @@ updateClientCore env action = case action of
             then pure ()
             else if isCurrentDocumentDirty st
                 then modify (\ s -> s { pendingNavigation = Just NavImportDocument })
-                else executeNavigation NavImportDocument
+                else do
+                    modify (\ s -> s { pendingImportDiscardDocId = Nothing })
+                    executeNavigation NavImportDocument
     ImportFilePicked pickRes -> case pickRes of
-        FilePickCancelled -> pure ()
+        FilePickCancelled ->
+            modify (\ s -> s { pendingImportDiscardDocId = Nothing })
         FilePickError err ->
-            modify (\ s -> s { lastError = Just (formatFileImportError env.messages err) })
+            modify (\ s -> s { pendingImportDiscardDocId = Nothing, lastError = Just (formatFileImportError env.messages err) })
         FilePickSelectedMany importedFiles readErrors -> do
             st <- get
             case currentAuthSession st of
@@ -4831,7 +4925,7 @@ updateClientCore env action = case action of
                             }
                         io $ MultiImportFinished seqNo <$>
                             runMultiImport env.messages env.apiClient session.csrfToken targetFolder targetTags importedFiles readErrors
-                _ -> pure ()
+                _ -> modify (\ s -> s { pendingImportDiscardDocId = Nothing })
         FilePickSelected imported -> do
             st <- get
             case currentAuthSession st of
@@ -4852,7 +4946,7 @@ updateClientCore env action = case action of
                                         Just t  -> fromRight emptyTagSet (mkTagSetFromTexts [toText t])
                         case prepareImportedDocumentRequest imported targetFolder targetTags of
                             Left err ->
-                                modify (\ s -> s { lastError = Just (formatFileImportError env.messages err) })
+                                modify (\ s -> s { pendingImportDiscardDocId = Nothing, lastError = Just (formatFileImportError env.messages err) })
                             Right createReq -> do
                                 modify $ \ s -> s
                                     { isImportingDocument          = True
@@ -4861,17 +4955,24 @@ updateClientCore env action = case action of
                                     , statusNotice                 = Nothing
                                     }
                                 io (DocumentImported st.authSessionSeq imported.fileName <$> createDocument env.apiClient session.csrfToken createReq)
-                _ -> pure ()
+                _ -> modify (\ s -> s { pendingImportDiscardDocId = Nothing })
     DocumentImported seqNo fileName eDoc ->
         guardAuthResponse seqNo eDoc $ do
             stBefore <- get
             let shouldReloadList :: Bool
                 shouldReloadList = stBefore.pendingListReloadAfterImport
+
+                mDiscardOldId :: Maybe DocumentId
+                mDiscardOldId = case eDoc of
+                    Right _ -> stBefore.pendingImportDiscardDocId
+                    Left _  -> Nothing
             modify $ \ s ->
                 let base :: ClientState
                     base = (applyDocumentCreated env.messages eDoc s)
                         { isImportingDocument          = False
                         , pendingListReloadAfterImport = False
+                        , pendingImportDiscardDocId    = Nothing
+                        , storedDrafts                 = maybe s.storedDrafts (`Map.delete` s.storedDrafts) mDiscardOldId
                         }
                 in  case eDoc of
                         Right _ -> base
@@ -4879,6 +4980,7 @@ updateClientCore env action = case action of
                             , statusNotice = Just (env.messages.noticeImportedPrefix <> fileName)
                             }
                         Left _ -> base
+            for_ mDiscardOldId (io_ . env.draftStorage.deleteStoredDraft)
             syncEditorFromCurrentState False
             case eDoc of
                 Right doc -> do
@@ -5167,7 +5269,10 @@ updateClientCore env action = case action of
                 case stAfter.pendingNavAfterSave of
                     Just (navDocId, nav) | navDocId == docId -> do
                         modify (\ s -> s { pendingNavAfterSave = Nothing })
-                        unless (isCurrentDocumentDirty stAfter) (executeNavigation nav)
+                        unless (isCurrentDocumentDirty stAfter) $ case nav of
+                            NavImportDocument ->
+                                modify (\ s -> s { statusNotice = Just env.messages.noticeSavedRetryImport })
+                            _ -> executeNavigation nav
                     _ -> pure ()
             Left errMsg ->
                 modify $ \ s ->
@@ -6453,6 +6558,40 @@ updateClientCore env action = case action of
                     , lastError              = Nothing
                     }
 
+    handleSessionExpired :: Effect () () ClientState ClientAction
+    handleSessionExpired = do
+        st <- get
+        releaseSyncLockIfHeld
+        modify (applySessionExpired env.messages)
+        case (currentUserId st, st.selectedDocument) of
+            (Just uid, Just doc) | not (isTrashed doc) ->
+                io_ $ do
+                    mPending <- env.consumePendingBody
+                    let finalDraft :: EditorDraft
+                        finalDraft = case mPending of
+                            Just p
+                                | p.docId == Just (toText doc.id)
+                                    && p.syncVersion == Just st.editorSyncVersion ->
+                                    EditorDraft
+                                        { titleInput  = st.draft.titleInput
+                                        , body        = DocumentBody p.body
+                                        , format      = st.draft.format
+                                        , folderInput = st.draft.folderInput
+                                        , tagsInput   = st.draft.tagsInput
+                                        }
+                            _ -> st.draft
+                    when (isDraftDirty doc finalDraft) $ do
+                        now <- env.getCurrentUtcTime
+                        env.draftStorage.saveDraftImmediately (toStoredDraft uid doc finalDraft now)
+                    env.draftStorage.setActiveDraftContext Nothing
+                    env.offlineStore.deleteCachedAuthProfile
+                    env.sendEditorCmd CmdResetEditor
+            _ ->
+                io_ $ do
+                    env.draftStorage.setActiveDraftContext Nothing
+                    env.offlineStore.deleteCachedAuthProfile
+                    env.sendEditorCmd CmdResetEditor
+
     guardAuthResponse ::
            Int
         -> Either ApiClientError a
@@ -6463,12 +6602,8 @@ updateClientCore env action = case action of
         case st.authState of
             AuthAuthenticated{}
                 | seqNo == st.authSessionSeq -> case eRes of
-                    Left err | isUnauthorizedError err -> do
-                        releaseSyncLockIfHeld
-                        modify (applySessionExpired env.messages)
-                        io_ env.offlineStore.deleteCachedAuthProfile
-                        io_ (env.sendEditorCmd CmdResetEditor)
-                    _ -> onAuthorized
+                    Left err | isUnauthorizedError err -> handleSessionExpired
+                    _                                  -> onAuthorized
             _ -> pure ()
 
     updateAuthFormField :: (AuthFormState -> AuthFormState) -> Effect () () ClientState ClientAction
@@ -6482,19 +6617,19 @@ updateClientCore env action = case action of
         st <- get
         case st.authState of
             AuthAuthenticated session
-                | not st.isLoggingOut -> do
-                    modify $ \ s -> s
-                        { isLoggingOut = True
-                        , lastError    = Nothing
-                        , statusNotice = Nothing
-                        }
-                    io (LoggedOut st.authSessionSeq <$> logoutUser env.apiClient session.csrfToken)
+                | not st.isLoggingOut ->
+                    if st.networkStatus == NetworkOffline
+                        then modify (\ s -> s { lastError = Just env.messages.errLogoutOfflineDisabled })
+                        else do
+                            modify $ \ s -> s
+                                { isLoggingOut = True
+                                , lastError    = Nothing
+                                , statusNotice = Nothing
+                                }
+                            io (LoggedOut st.authSessionSeq <$> logoutUser env.apiClient session.csrfToken)
             AuthOfflineCached{}
-                | not st.isLoggingOut -> do
-                    releaseSyncLockIfHeld
-                    modify (resetWorkspaceForUnauthenticated emptyAuthFormState Nothing (Just env.messages.noticeLoggedOut))
-                    io_ env.offlineStore.deleteCachedAuthProfile
-                    io_ (env.sendEditorCmd CmdResetEditor)
+                | not st.isLoggingOut ->
+                    modify (\ s -> s { lastError = Just env.messages.errLogoutOfflineDisabled })
             _ -> pure ()
 
     executeNavigation :: PendingNavigation -> Effect () () ClientState ClientAction
@@ -6714,9 +6849,10 @@ updateClientCore env action = case action of
                                             isLocalDocumentId doc.id
                                                 || maybe False (.isLocalCreate) (Map.lookup doc.id st.pendingSaves)
                                     modify $ \ s -> s
-                                        { savingDocument = Just (doc.id, st.draft)
-                                        , lastError      = Nothing
-                                        , statusNotice   = Nothing
+                                        { savingDocument     = Just (doc.id, st.draft)
+                                        , savingBaseDocument = Just doc
+                                        , lastError          = Nothing
+                                        , statusNotice       = Nothing
                                         }
                                     if isLocalNew
                                         then
@@ -6751,7 +6887,7 @@ updateClientCore env action = case action of
                                                     , baseUpdatedAt = expectedUpdatedAt
                                                     }
                                             in  io (DocumentSaved st.authSessionSeq doc.id <$> updateDocument env.apiClient session.csrfToken doc.id reqWithRev)
-                                _ -> queueOfflineDraftSave doc.id st.draft
+                                _ -> queueOfflineDraftSave doc.id (Just doc) st.draft
             _ -> modify (\ s -> s { pendingNavAfterSave = Nothing })
 
     cacheDocumentLocally :: Document -> Effect () () ClientState ClientAction
@@ -6799,16 +6935,20 @@ updateClientCore env action = case action of
         syncEditorFromCurrentState True
         syncLocalDraftForCurrentState
 
-    resolveDocumentForOfflineOp :: DocumentId -> ClientState -> Maybe Document
-    resolveDocumentForOfflineOp docId st =
+    resolveDocumentForOfflineOp :: DocumentId -> Maybe Document -> ClientState -> Maybe Document
+    resolveDocumentForOfflineOp docId mFallbackDoc st =
         case st.selectedDocument of
             Just selDoc | selDoc.id == docId -> Just selDoc
-            _                                -> fmap (.document) (Map.lookup docId st.cachedDocuments)
+            _ -> case fmap (.document) (Map.lookup docId st.cachedDocuments) of
+                Just cachedDoc -> Just cachedDoc
+                Nothing        -> case mFallbackDoc of
+                    Just fbDoc | fbDoc.id == docId -> Just fbDoc
+                    _                              -> Nothing
 
-    queueOfflineDraftSave :: DocumentId -> EditorDraft -> Effect () () ClientState ClientAction
-    queueOfflineDraftSave docId targetDraft = do
+    queueOfflineDraftSave :: DocumentId -> Maybe Document -> EditorDraft -> Effect () () ClientState ClientAction
+    queueOfflineDraftSave docId mFallbackDoc targetDraft = do
         st <- get
-        case (currentUserId st, resolveDocumentForOfflineOp docId st) of
+        case (currentUserId st, resolveDocumentForOfflineOp docId mFallbackDoc st) of
             (Just uid, Just doc) ->
                 case validateEditorDraft targetDraft of
                     Left vErr ->
@@ -6928,10 +7068,10 @@ updateClientCore env action = case action of
                         when stillDirty syncLocalDraftForCurrentState
             _ -> modify (\ s -> s { pendingNavAfterSave = Nothing })
 
-    stashSaveConflictFromDraft :: DocumentId -> EditorDraft -> ConflictKind -> Text -> Effect () () ClientState ClientAction
-    stashSaveConflictFromDraft docId targetDraft conflictKind reasonText = do
+    stashSaveConflictFromDraft :: DocumentId -> Maybe Document -> EditorDraft -> ConflictKind -> Text -> Effect () () ClientState ClientAction
+    stashSaveConflictFromDraft docId mFallbackDoc targetDraft conflictKind reasonText = do
         st <- get
-        case (currentUserId st, resolveDocumentForOfflineOp docId st) of
+        case (currentUserId st, resolveDocumentForOfflineOp docId mFallbackDoc st) of
             (Just uid, Just doc) ->
                 case validateEditorDraft targetDraft of
                     Left _ -> pure ()
@@ -7248,6 +7388,7 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , openingDocumentId            = Nothing
     , autoOpeningDraftId           = Nothing
     , savingDocument               = Nothing
+    , savingBaseDocument           = Nothing
     , mutatingDocumentId           = Nothing
     , restoringRevisionDoc         = Nothing
     , selectedDocument             = Nothing
@@ -7299,6 +7440,7 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , commandPaletteQuery          = ""
     , pendingNavigation            = Nothing
     , pendingNavAfterSave          = Nothing
+    , pendingImportDiscardDocId    = Nothing
     , confirmPermanentDelete       = Nothing
     , lastError                    = Nothing
     , statusNotice                 = mNotice
@@ -7337,6 +7479,7 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , openingDocumentId            = Nothing
     , autoOpeningDraftId           = Nothing
     , savingDocument               = Nothing
+    , savingBaseDocument           = Nothing
     , mutatingDocumentId           = Nothing
     , restoringRevisionDoc         = Nothing
     , selectedDocument             = Nothing
@@ -7388,6 +7531,7 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , commandPaletteQuery          = ""
     , pendingNavigation            = Nothing
     , pendingNavAfterSave          = Nothing
+    , pendingImportDiscardDocId    = Nothing
     , confirmPermanentDelete       = Nothing
     , lastError                    = Nothing
     , statusNotice                 = mNotice

@@ -253,6 +253,7 @@ class TamaTsuzuraDraftStorageBridge {
     this.listeners = new Set();
     this.pendingTimers = new Map();
     this.pendingRecords = new Map();
+    this.activeDraftContext = null;
     this.shouldGuardUnload = false;
 
     this.handleLifecycleFlush = this.handleLifecycleFlush.bind(this);
@@ -270,6 +271,59 @@ class TamaTsuzuraDraftStorageBridge {
 
   setBeforeUnloadGuard(enabled) {
     this.shouldGuardUnload = Boolean(enabled);
+  }
+
+  setActiveDraftContext(draftJson) {
+    if (typeof draftJson !== "string" || draftJson.length === 0) {
+      this.activeDraftContext = null;
+      return;
+    }
+    try {
+      const record = JSON.parse(draftJson);
+      if (record && typeof record.docId === "string" && record.docId.length > 0) {
+        this.activeDraftContext = record;
+      } else {
+        this.activeDraftContext = null;
+      }
+    } catch (_err) {
+      this.activeDraftContext = null;
+    }
+  }
+
+  // Synchronously pull any unsent CodeMirror 6 body (within the 180ms editor debounce window)
+  // directly into pendingRecords so pagehide/beforeunload/visibilitychange can flush it to
+  // IndexedDB in the same synchronous turn without waiting for an async JS -> Wasm -> JS roundtrip.
+  capturePendingEditorBody() {
+    const editor =
+      typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
+    if (
+      !editor ||
+      !(editor.hasPendingBodySync || editor.pendingCompositionSync) ||
+      !editor.view ||
+      typeof editor.currentDocId !== "string" ||
+      editor.currentDocId.length === 0
+    ) {
+      return;
+    }
+    const docId = editor.currentDocId;
+    const baseRecord =
+      this.pendingRecords.get(docId) ||
+      (this.activeDraftContext && this.activeDraftContext.docId === docId
+        ? this.activeDraftContext
+        : null);
+    if (!baseRecord) {
+      return;
+    }
+    try {
+      const liveBody = editor.view.state.doc.toString();
+      this.pendingRecords.set(docId, {
+        ...baseRecord,
+        body: liveBody,
+        savedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.error("[tamatsuzura] Failed to capture pending editor body:", err);
+    }
   }
 
   handleLifecycleFlush() {
@@ -389,7 +443,7 @@ class TamaTsuzuraDraftStorageBridge {
     };
 
     if (delay === 0) {
-      executeWrite();
+      this.flushPending();
     } else {
       const timer = setTimeout(executeWrite, delay);
       this.pendingTimers.set(docId, timer);
@@ -397,6 +451,7 @@ class TamaTsuzuraDraftStorageBridge {
   }
 
   flushPending() {
+    this.capturePendingEditorBody();
     if (this.pendingRecords.size === 0) {
       return;
     }

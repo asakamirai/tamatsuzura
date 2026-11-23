@@ -2621,12 +2621,12 @@ spec = do
             (sImportGuard, _) <- runUpdateStep env RequestImportDocument activeState
             sImportGuard.pendingNavigation `shouldBe` Just NavImportDocument
 
-            -- ConfirmDiscardNavigation reverts draft before launching file picker so cancelling never leaves unsaved orphan edits
+            -- ConfirmDiscardNavigation defers draft discard until import actually succeeds (M18 Phase 1)
             writeIORef reqRef []
             writeIORef cmdRef []
             (sAfterConfirm, pickActs) <- runUpdateStep env ConfirmDiscardNavigation sImportGuard
-            isCurrentDocumentDirty sAfterConfirm `shouldBe` False
-            sAfterConfirm.draft `shouldBe` draftFromDocument doc
+            isCurrentDocumentDirty sAfterConfirm `shouldBe` True
+            sAfterConfirm.pendingImportDiscardDocId `shouldBe` Just doc.id
             (sImporting, createActs) <- case pickActs of
                 (act : _) -> runUpdateStep env act sAfterConfirm
                 []        -> expectationFailure "Expected ImportFilePicked action" >> pure (sAfterConfirm, [])
@@ -2637,6 +2637,7 @@ spec = do
                 (act : _) -> runUpdateStep env act sImporting
                 []        -> expectationFailure "Expected DocumentImported action" >> pure (sImporting, [])
             sImported.isImportingDocument `shouldBe` False
+            sImported.pendingImportDiscardDocId `shouldBe` Nothing
             sImported.selectedDocument `shouldBe` Just importedDoc
             sImported.statusNotice `shouldBe` Just (jaMessages.noticeImportedPrefix <> "取り込みメモ.md")
             cmdsAfterImport <- readIORef cmdRef
@@ -4371,7 +4372,7 @@ spec = do
             cmdsOff <- readIORef cmdRefOff
             (CmdResetEditor `elem` cmdsOff) `shouldBe` True
 
-            -- Offline logout clears cached auth profile
+            -- Offline logout is blocked to prevent locking the user out of local offline data (M18 Phase 1)
             clearedRef <- newIORef False
             let envOffLogout :: ClientEnv
                 envOffLogout = envOff
@@ -4379,11 +4380,12 @@ spec = do
                         { deleteCachedAuthProfile = writeIORef clearedRef True
                         }
                     }
-            (sLoggedOut, _) <- runActionQueue envOffLogout [RequestLogout, ConfirmDiscardNavigation] sOffBoot
+            (sLoggedOut, _) <- runActionQueue envOffLogout [RequestLogout] sOffBoot
             case sLoggedOut.authState of
-                AuthUnauthenticated{} -> pure ()
-                other                 -> expectationFailure ("Expected AuthUnauthenticated on offline logout, got: " <> show other)
-            readIORef clearedRef `shouldReturn` True
+                AuthOfflineCached{} -> pure ()
+                other               -> expectationFailure ("Expected AuthOfflineCached to remain on offline logout, got: " <> show other)
+            sLoggedOut.lastError `shouldBe` Just jaMessages.errLogoutOfflineDisabled
+            readIORef clearedRef `shouldReturn` False
 
             -- 3. Non-selected local document with stored draft migrates draft to server ID on SyncItemCompleted
             localId <- expectRight (mkLocalDocumentId sampleUtcTime 9)
@@ -6737,6 +6739,268 @@ spec = do
                 hasSelSync _                   = False
             cmdsAfter `shouldSatisfy` any hasSelSync
 
+        it "M18 Phase 1: preserves draft/undo on cancelled unsaved import, blocks offline logout, warns on pending logout, handles 404/LRU save failures, and protects 180ms input on 401" $ do
+            -- 1. Unsaved import modal -> discard -> cancel file picker preserves draft, storedDrafts, and undo state
+            authBase <- mkAuthenticatedState
+            docA <- mkSampleDocument "doc-m18p1-a" "編集中文書"
+            docImported <- mkSampleDocument "doc-m18p1-imp" "取り込み文書"
+            pickRef <- newIORef FilePickCancelled
+            (env0, _, cmdRef, savedDraftsRef, deletedIdsRef, _) <-
+                mkFullMockClientEnv
+                    (\ req ->
+                        if req.method == MethodPost && Txt.isSuffixOf "/api/documents" req.url
+                            then pure (Right (HttpResponse 201 (encodeStrict docImported)))
+                            else if req.method == MethodPut
+                                then pure (Right (HttpResponse 200 (encodeStrict docA)))
+                                else pure (Right (HttpResponse 200 "[]"))
+                    )
+                    (pure (Right []))
+                    (readIORef pickRef)
+            uid <- expectRight (maybe (Left ("missing uid" :: Text)) Right (currentUserId authBase))
+            let editedDraft :: EditorDraft
+                editedDraft = withDraftBody (DocumentBody "未保存の大切な文章") (draftFromDocument docA)
+
+                existingStored :: StoredDraft
+                existingStored = StoredDraft
+                    { docId         = docA.id
+                    , ownerId       = Just uid
+                    , titleInput    = editedDraft.titleInput
+                    , body          = editedDraft.body
+                    , format        = editedDraft.format
+                    , folderInput   = editedDraft.folderInput
+                    , tagsInput     = editedDraft.tagsInput
+                    , baseUpdatedAt = docA.updatedAt
+                    , savedAt       = sampleLaterUtcTime
+                    }
+
+                sDirty :: ClientState
+                sDirty = (applyDocumentCreated jaMessages (Right docA) authBase)
+                    { draft          = editedDraft
+                    , draftBodyDirty = True
+                    , canUndo        = True
+                    , storedDrafts   = Map.singleton docA.id existingStored
+                    }
+            -- Request import -> opens unsaved modal
+            (sImpModal, _) <- runActionQueue env0 [RequestImportDocument] sDirty
+            sImpModal.pendingNavigation `shouldBe` Just NavImportDocument
+            -- Confirm discard -> file picker cancels -> draft, storedDrafts, and canUndo remain intact
+            writeIORef deletedIdsRef []
+            (sImpCancelled, _) <- runActionQueue env0 [ConfirmDiscardNavigation] sImpModal
+            sImpCancelled.draft.body `shouldBe` DocumentBody "未保存の大切な文章"
+            sImpCancelled.canUndo `shouldBe` True
+            Map.member docA.id sImpCancelled.storedDrafts `shouldBe` True
+            readIORef deletedIdsRef >>= (`shouldBe` [])
+            sImpCancelled.pendingImportDiscardDocId `shouldBe` Nothing
+            -- Now pick an actual file -> import succeeds -> old draft is deleted
+            writeIORef pickRef (FilePickSelected (ImportedFile "imported.md" "hello"))
+            (sImpModal2, _) <- runActionQueue env0 [RequestImportDocument] sImpCancelled
+            (sImpDone, _) <- runActionQueue env0 [ConfirmDiscardNavigation] sImpModal2
+            fmap (.id) sImpDone.selectedDocument `shouldBe` Just docImported.id
+            Map.member docA.id sImpDone.storedDrafts `shouldBe` False
+            readIORef deletedIdsRef >>= (`shouldSatisfy` elem docA.id)
+
+            -- 2. Save-and-import notifies user to retry click instead of calling async pickImportFile
+            pickCalledRef <- newIORef (0 :: Int)
+            let envCountPick :: ClientEnv
+                envCountPick = env0
+                    { fileTransfer = env0.fileTransfer
+                        { pickImportFile = do
+                            modifyIORef' pickCalledRef (+ 1)
+                            pure FilePickCancelled
+                        }
+                    }
+            (sSaveImpModal, _) <- runActionQueue envCountPick [RequestImportDocument] sDirty
+            (sSaveImpDone, _) <- runActionQueue envCountPick [ConfirmSaveAndNavigate] sSaveImpModal
+            readIORef pickCalledRef >>= (`shouldBe` 0)
+            sSaveImpDone.statusNotice `shouldBe` Just jaMessages.noticeSavedRetryImport
+
+            -- 3. Offline logout is blocked; online logout with pendingSaves opens confirmation modal
+            let sOfflineAuth :: ClientState
+                sOfflineAuth = case authBase.authState of
+                    AuthAuthenticated sess -> resetWorkspaceForOfflineCached sess.user Nothing authBase
+                    _                      -> authBase
+            (sOffLogout, _) <- runActionQueue env0 [RequestLogout] sOfflineAuth
+            case sOffLogout.authState of
+                AuthOfflineCached{} -> pure ()
+                other               -> expectationFailure ("Expected AuthOfflineCached to remain, got: " <> show other)
+            sOffLogout.lastError `shouldBe` Just jaMessages.errLogoutOfflineDisabled
+
+            let sOnlineOfflineNet :: ClientState
+                sOnlineOfflineNet = authBase { networkStatus = NetworkOffline }
+            (sNetOffLogout, _) <- runActionQueue env0 [RequestLogout] sOnlineOfflineNet
+            sNetOffLogout.lastError `shouldBe` Just jaMessages.errLogoutOfflineDisabled
+            sNetOffLogout.isLoggingOut `shouldBe` False
+
+            let samplePending :: PendingSyncSave
+                samplePending = PendingSyncSave
+                    { docId         = docA.id
+                    , ownerId       = uid
+                    , title         = docA.title
+                    , body          = docA.body
+                    , format        = docA.format
+                    , folder        = docA.folder
+                    , tags          = docA.tags
+                    , baseRevision  = docA.revision
+                    , baseUpdatedAt = Just docA.updatedAt
+                    , baseMetadata  = Just (BaseMetadataSnapshot docA.folder docA.tags)
+                    , isLocalCreate = False
+                    , queuedAt      = sampleLaterUtcTime
+                    }
+                sCleanWithPending :: ClientState
+                sCleanWithPending = authBase
+                    { pendingSaves = Map.singleton docA.id samplePending
+                    }
+            (sWarnLogout, _) <- runActionQueue env0 [RequestLogout] sCleanWithPending
+            sWarnLogout.pendingNavigation `shouldBe` Just NavLogout
+            let warnModalHtml :: Text
+                warnModalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sWarnLogout (viewClient jaMessages sWarnLogout)))
+            warnModalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmLogoutPendingOnlyBody
+
+            -- 4. Explicit save (DocumentSaved) 404 -> stashed as ConflictServerNotFound
+            docB <- mkSampleDocument "doc-m18p1-b" "他端末削除文書"
+            let notFoundErr :: ApiClientError
+                notFoundErr = ClientApiError 404 (ApiError ErrNotFound "not found" Nothing)
+
+                sSaving404 :: ClientState
+                sSaving404 = (applyDocumentCreated jaMessages (Right docB) authBase)
+                    { savingDocument     = Just (docB.id, withDraftBody (DocumentBody "404保存内容") (draftFromDocument docB))
+                    , savingBaseDocument = Just docB
+                    }
+            (sAfter404, _) <- runActionQueue env0 [DocumentSaved sSaving404.authSessionSeq docB.id (Left notFoundErr)] sSaving404
+            case Map.lookup docB.id sAfter404.syncConflicts of
+                Just c -> do
+                    c.kind `shouldBe` ConflictServerNotFound
+                    c.localSave.body `shouldBe` DocumentBody "404保存内容"
+                Nothing -> expectationFailure "Expected ConflictServerNotFound to be stashed on 404 save"
+
+            -- 5. Save failure after LRU eviction (doc not in selectedDocument or cachedDocuments) still preserves sentDraft
+            docOther <- mkSampleDocument "doc-m18p1-other" "移動先文書"
+            let sEvictedSaving :: ClientState
+                sEvictedSaving = (applyDocumentCreated jaMessages (Right docOther) authBase)
+                    { cachedDocuments    = Map.empty
+                    , savingDocument     = Just (docB.id, withDraftBody (DocumentBody "LRU追い出し後保存内容") (draftFromDocument docB))
+                    , savingBaseDocument = Just docB
+                    }
+            (sAfterEvictedNetErr, _) <- runActionQueue env0
+                [DocumentSaved sEvictedSaving.authSessionSeq docB.id (Left (ClientNetworkError "timeout"))]
+                sEvictedSaving
+            case Map.lookup docB.id sAfterEvictedNetErr.pendingSaves of
+                Just ps -> ps.body `shouldBe` DocumentBody "LRU追い出し後保存内容"
+                Nothing -> expectationFailure "Expected sentDraft to be queued even after LRU eviction"
+
+            -- 6. Background API 401 recovers unsent 180ms editor body via consumePendingBody and saves draft immediately
+            writeIORef savedDraftsRef []
+            writeIORef cmdRef []
+            let pending180 :: PendingEditorBody
+                pending180 = PendingEditorBody
+                    { body        = "直近180ms以内の未送信テキスト"
+                    , stats       = computeTextStats "直近180ms以内の未送信テキスト"
+                    , docId       = Just (toText docA.id)
+                    , syncVersion = Just sDirty.editorSyncVersion
+                    }
+                envWithPending :: ClientEnv
+                envWithPending = env0 { consumePendingBody = pure (Just pending180) }
+                sWith180 :: ClientState
+                sWith180 = sDirty { hasPendingEditorBody = True }
+                unauthErr :: ApiClientError
+                unauthErr = ClientApiError 401 (ApiError ErrUnauthorized "unauthorized" Nothing)
+            (sAfter401, _) <- runActionQueue envWithPending [TagsLoaded sWith180.authSessionSeq (Left unauthErr)] sWith180
+            case sAfter401.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated after 401, got: " <> show other)
+            savedAfter401 <- readIORef savedDraftsRef
+            savedAfter401 `shouldSatisfy` any (\ sd -> sd.docId == docA.id && sd.body == DocumentBody "直近180ms以内の未送信テキスト")
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+
+            -- 7. Additional edge cases: import failure clears pendingImportDiscardDocId without discarding draft,
+            --    offline transition while NavLogout modal is open protects draft/undo on ConfirmDiscardNavigation,
+            --    LRU protects savingDocument across 9+ docs, View renders disabled offline logout & dirty+pending modal,
+            --    and setActiveDraftContext syncs only on metadata/doc/auth changes (not body-only edits).
+            -- (a) MultiImportFinished with 0 successes & prepareImportedDocumentRequest failure keep draft and clear pendingImportDiscardDocId
+            (sImpFailModal, _) <- runActionQueue env0 [RequestImportDocument] sDirty
+            writeIORef deletedIdsRef []
+            let sPendingImp :: ClientState
+                sPendingImp = sImpFailModal { pendingNavigation = Nothing, pendingImportDiscardDocId = Just docA.id }
+            (sMultiZero, _) <- runActionQueue env0 [MultiImportFinished sPendingImp.authSessionSeq (Right ([], 1, Just "bad"))] sPendingImp
+            sMultiZero.pendingImportDiscardDocId `shouldBe` Nothing
+            Map.member docA.id sMultiZero.storedDrafts `shouldBe` True
+            readIORef deletedIdsRef >>= (`shouldBe` [])
+            (sPrepFail, _) <- runActionQueue env0 [ImportFilePicked (FilePickSelected (ImportedFile "too-big.md" (Txt.replicate (maxDocumentBodyBytes + 1) "a")))] sPendingImp
+            sPrepFail.pendingImportDiscardDocId `shouldBe` Nothing
+            sPrepFail.lastError `shouldSatisfy` isJust
+            Map.member docA.id sPrepFail.storedDrafts `shouldBe` True
+
+            -- (b) NavLogout modal open -> network drops to offline -> ConfirmDiscardNavigation preserves draft & undo
+            let sLogoutModalOffline :: ClientState
+                sLogoutModalOffline = sDirty
+                    { pendingNavigation = Just NavLogout
+                    , networkStatus     = NetworkOffline
+                    }
+            writeIORef deletedIdsRef []
+            (sAfterOffDiscard, _) <- runActionQueue env0 [ConfirmDiscardNavigation] sLogoutModalOffline
+            sAfterOffDiscard.pendingNavigation `shouldBe` Nothing
+            sAfterOffDiscard.lastError `shouldBe` Just jaMessages.errLogoutOfflineDisabled
+            sAfterOffDiscard.draft.body `shouldBe` DocumentBody "未保存の大切な文章"
+            sAfterOffDiscard.canUndo `shouldBe` True
+            Map.member docA.id sAfterOffDiscard.storedDrafts `shouldBe` True
+            readIORef deletedIdsRef >>= (`shouldBe` [])
+
+            -- (c) View renders disabled logout + tooltip when offline, and dirty+pending logout modal text
+            let offBtnHtml :: Text
+                offBtnHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sOnlineOfflineNet (viewClient jaMessages sOnlineOfflineNet)))
+            offBtnHtml `shouldSatisfy` Txt.isInfixOf jaMessages.tooltipLogoutOfflineDisabled
+            let sDirtyAndPendingLogout :: ClientState
+                sDirtyAndPendingLogout = sDirty
+                    { pendingSaves      = Map.singleton docA.id samplePending
+                    , pendingNavigation = Just NavLogout
+                    }
+                dirtyPendingHtml :: Text
+                dirtyPendingHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sDirtyAndPendingLogout (viewClient jaMessages sDirtyAndPendingLogout)))
+            dirtyPendingHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmUnsavedLogoutPendingBody
+
+            -- (d) insertCachedDocWithLru protects savingDocument even when 10 other docs are cached
+            let sWithSaving :: ClientState
+                sWithSaving = authBase
+                    { savingDocument     = Just (docA.id, draftFromDocument docA)
+                    , savingBaseDocument = Just docA
+                    , cachedDocuments    = Map.singleton docA.id (CachedDocument uid docA sampleUtcTime)
+                    , cacheAccessSeq     = 1
+                    , cacheAccessOrder   = Map.singleton docA.id 1
+                    }
+            extraDocs <- mapM (\ idx -> mkSampleDocument ("doc-lru-extra-" <> Txt.pack (show (idx :: Int))) ("文書" <> Txt.pack (show idx))) [1 .. 10]
+            sAfterManyCache <- foldM
+                (\ acc d -> do
+                    let accOpening = acc { openingDocumentId = Just d.id }
+                    (nextAcc, _) <- runActionQueue env0 [DocumentLoaded acc.authSessionSeq d.id (Right d)] accOpening
+                    pure nextAcc
+                )
+                sWithSaving
+                extraDocs
+            Map.member docA.id sAfterManyCache.cachedDocuments `shouldBe` True
+
+            -- (e) setActiveDraftContext tracks doc/metadata/auth transitions without firing on body-only edits
+            ctxLogRef <- newIORef ([] :: [Maybe StoredDraft])
+            let envTrackCtx :: ClientEnv
+                envTrackCtx = env0
+                    { draftStorage = env0.draftStorage
+                        { setActiveDraftContext = \ mSd -> modifyIORef' ctxLogRef (\ xs -> xs <> [mSd])
+                        }
+                    }
+            (sCtx1, _) <- runActionQueue envTrackCtx [UpdateDraftTitle "新しいタイトル"] sDirty
+            ctx1 <- readIORef ctxLogRef
+            length ctx1 `shouldBe` 1
+            fmap (.titleInput) (case ctx1 of { [x] -> x; _ -> Nothing }) `shouldBe` Just "新しいタイトル"
+            -- Body-only edit must not re-sync activeDraftContext
+            writeIORef ctxLogRef []
+            let bodyEvt :: EditorEvent
+                bodyEvt = EvtBodyChanged "本文だけ更新" (computeTextStats "本文だけ更新") (Just (toText docA.id)) (Just sCtx1.editorSyncVersion)
+            (sCtx2, _) <- runActionQueue envTrackCtx [EditorEventReceived bodyEvt] sCtx1
+            readIORef ctxLogRef >>= (`shouldBe` [])
+            -- Session expiry clears activeDraftContext with Nothing
+            (_, _) <- runActionQueue envTrackCtx [TagsLoaded sCtx2.authSessionSeq (Left unauthErr)] sCtx2
+            ctx3 <- readIORef ctxLogRef
+            ctx3 `shouldSatisfy` elem Nothing
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -6949,9 +7213,11 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
 
         storage :: DraftStorage
         storage = DraftStorage
-            { scheduleSaveDraft = \ sd -> modifyIORef' savedDraftsRef (\ xs -> xs <> [sd])
-            , deleteStoredDraft = \ did -> modifyIORef' deletedIdsRef (\ xs -> xs <> [did])
-            , listStoredDrafts  = listDraftsIo
+            { scheduleSaveDraft     = \ sd -> modifyIORef' savedDraftsRef (\ xs -> xs <> [sd])
+            , saveDraftImmediately  = \ sd -> modifyIORef' savedDraftsRef (\ xs -> xs <> [sd])
+            , setActiveDraftContext = \ _ -> pure ()
+            , deleteStoredDraft     = \ did -> modifyIORef' deletedIdsRef (\ xs -> xs <> [did])
+            , listStoredDrafts      = listDraftsIo
             }
 
         transfer :: FileTransferClient

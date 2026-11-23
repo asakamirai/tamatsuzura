@@ -286,11 +286,25 @@ class TamaTsuzuraEditorManager {
   }
 
   handleLifecycleFlush() {
+    if (
+      typeof globalThis !== "undefined" &&
+      globalThis.__tamatsuzuraStorage &&
+      typeof globalThis.__tamatsuzuraStorage.capturePendingEditorBody === "function"
+    ) {
+      globalThis.__tamatsuzuraStorage.capturePendingEditorBody();
+    }
     this.flushPendingBodySync();
   }
 
   handleVisibilityChange() {
     if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      if (
+        typeof globalThis !== "undefined" &&
+        globalThis.__tamatsuzuraStorage &&
+        typeof globalThis.__tamatsuzuraStorage.capturePendingEditorBody === "function"
+      ) {
+        globalThis.__tamatsuzuraStorage.capturePendingEditorBody();
+      }
       this.flushPendingBodySync();
     }
   }
@@ -331,7 +345,7 @@ class TamaTsuzuraEditorManager {
       clearTimeout(this.bodySyncTimer);
       this.bodySyncTimer = null;
     }
-    if (!this.hasPendingBodySync || !this.view) {
+    if (!(this.hasPendingBodySync || this.pendingCompositionSync) || !this.view) {
       this.hasPendingBodySync = false;
       this.pendingCompositionSync = false;
       return;

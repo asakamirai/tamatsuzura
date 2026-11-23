@@ -492,10 +492,15 @@ viewHeader msgs state =
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
               , HE.onClick RequestLogout
-              ] <> disabledAttr state.isLoggingOut
+              ]
+                <> [ HP.title_ (ms msgs.tooltipLogoutOfflineDisabled) | isOfflineLogoutBlocked ]
+                <> disabledAttr (state.isLoggingOut || isOfflineLogoutBlocked)
             )
             [ text (ms logoutLabel) ]
         ]
+      where
+        isOfflineLogoutBlocked :: Bool
+        isOfflineLogoutBlocked = isOfflineAuth || state.networkStatus == NetworkOffline
 
     reloadOnlyButton :: Bool -> View () () ClientState ClientAction
     reloadOnlyButton isDisabled =
@@ -2289,12 +2294,27 @@ viewModals msgs state = case state.authState of
             [ case state.pendingNavigation of
                 Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 Just NavLogout ->
-                    viewUnsavedNavModal
-                        msgs.confirmUnsavedTitle
-                        msgs.confirmUnsavedLogoutBody
-                        msgs.actionSaveAndLogout
-                        msgs.actionDiscardAndLogout
-                        msgs.actionCancel
+                    let hasPendingOrConflicts :: Bool
+                        hasPendingOrConflicts =
+                            not (Map.null state.pendingSaves) || not (Map.null state.syncConflicts)
+
+                        isDirty :: Bool
+                        isDirty = isCurrentDocumentDirty state
+                    in  if not isDirty && hasPendingOrConflicts
+                            then viewConfirmModal
+                                msgs.confirmLogoutPendingTitle
+                                msgs.confirmLogoutPendingOnlyBody
+                                msgs.actionLogoutAnyway
+                                msgs.actionCancel
+                                ConfirmDiscardNavigation
+                                CancelPendingNavigation
+                                "tt-btn tt-btn-danger"
+                            else viewUnsavedNavModal
+                                msgs.confirmUnsavedTitle
+                                (if hasPendingOrConflicts then msgs.confirmUnsavedLogoutPendingBody else msgs.confirmUnsavedLogoutBody)
+                                msgs.actionSaveAndLogout
+                                msgs.actionDiscardAndLogout
+                                msgs.actionCancel
                 Just _ ->
                     viewUnsavedNavModal
                         msgs.confirmUnsavedTitle

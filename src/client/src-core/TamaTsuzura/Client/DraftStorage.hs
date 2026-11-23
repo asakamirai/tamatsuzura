@@ -137,11 +137,15 @@ instance FromJSON DraftStorageEvent where
 -- 本番 (Wasm) では IndexedDB ブリッジ ('browserDraftStorage') を使用し、
 -- 自動テストではインメモリモックを注入して全状態遷移を決定的に検証する。
 data DraftStorage = DraftStorage
-    { scheduleSaveDraft :: !(StoredDraft -> IO ())
+    { scheduleSaveDraft     :: !(StoredDraft -> IO ())
       -- ^ 未保存ドラフトの自動退避を予約する (ブラウザ側でデバウンス＋離脱時即時フラッシュ)
-    , deleteStoredDraft :: !(DocumentId -> IO ())
+    , saveDraftImmediately  :: !(StoredDraft -> IO ())
+      -- ^ 未保存ドラフトをデバウンスなしで即時退避する (401 セッション失効時等の直前入力保護用)
+    , setActiveDraftContext :: !(Maybe StoredDraft -> IO ())
+      -- ^ 現在編集中のドラフトメタデータ文脈を JS ブリッジへ同期する (離脱時の 180ms＋400ms 二段デバウンス間取りこぼし防止用)
+    , deleteStoredDraft     :: !(DocumentId -> IO ())
       -- ^ 指定文書の未保存ドラフトを保留タイマーごと破棄・削除する
-    , listStoredDrafts  :: !(IO (Either Text [StoredDraft]))
+    , listStoredDrafts      :: !(IO (Either Text [StoredDraft]))
       -- ^ 保存済みの全未保存ドラフトを読み込む
     }
 
@@ -210,6 +214,10 @@ foreign import javascript unsafe
     jsScheduleSaveDraft :: JSVal -> Int -> IO ()
 
 foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraStorage && typeof globalThis.__tamatsuzuraStorage.setActiveDraftContext === 'function') { globalThis.__tamatsuzuraStorage.setActiveDraftContext($1); }"
+    jsSetActiveDraftContext :: JSVal -> IO ()
+
+foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraStorage && typeof globalThis.__tamatsuzuraStorage.deleteDraft === 'function') { globalThis.__tamatsuzuraStorage.deleteDraft($1); }"
     jsDeleteDraft :: JSVal -> IO ()
 
@@ -226,9 +234,11 @@ foreign import javascript unsafe
 -- ネイティブ (非 Wasm) ビルド時は安全なフォールバック実装を返す。
 browserDraftStorage :: DraftStorage
 browserDraftStorage = DraftStorage
-    { scheduleSaveDraft = scheduleSaveBrowser
-    , deleteStoredDraft = deleteDraftBrowser
-    , listStoredDrafts  = listDraftsBrowser
+    { scheduleSaveDraft     = scheduleSaveBrowser
+    , saveDraftImmediately  = saveDraftImmediatelyBrowser
+    , setActiveDraftContext = setActiveDraftContextBrowser
+    , deleteStoredDraft     = deleteDraftBrowser
+    , listStoredDrafts      = listDraftsBrowser
     }
 
 scheduleSaveBrowser :: StoredDraft -> IO ()
@@ -238,6 +248,24 @@ scheduleSaveBrowser sd = do
     jsScheduleSaveDraft payloadVal defaultDraftDebounceMs
 #else
 scheduleSaveBrowser _sd = pure ()
+#endif
+
+saveDraftImmediatelyBrowser :: StoredDraft -> IO ()
+#ifdef WASM
+saveDraftImmediatelyBrowser sd = do
+    payloadVal <- toJSVal (encodeStoredDraftJson sd)
+    jsScheduleSaveDraft payloadVal 0
+#else
+saveDraftImmediatelyBrowser _sd = pure ()
+#endif
+
+setActiveDraftContextBrowser :: Maybe StoredDraft -> IO ()
+#ifdef WASM
+setActiveDraftContextBrowser mSd = do
+    payloadVal <- toJSVal (maybe "" encodeStoredDraftJson mSd)
+    jsSetActiveDraftContext payloadVal
+#else
+setActiveDraftContextBrowser _mSd = pure ()
 #endif
 
 deleteDraftBrowser :: DocumentId -> IO ()
