@@ -240,3 +240,22 @@
   - サーバ楽観ロック・認証レート制限・運用 CLI 拡充：`updateDocumentAt` の楽観ロック再検査修正（`base_revision` のみ指定時のメタデータ並行更新による誤 409 解消、`base_updated_at` 不一致時のエラーフィールド正確化）、ログインレート制限の Argon2id 計算前チェックによる CGI 同時バースト DoS 防御とダミーハッシュ正格評価の確実化、`tamatsuzura-admin` への IP レート制限解除コマンド (`unlock-ip` 等) 追加と `--password-stdin` 対話利用時の改善
   - プロキシヘッダ・セッション・OpenAPI 整合：リバースプロキシヘッダ (`X-Forwarded-Proto/Host/Port` と `X-Forwarded-For`) の優先側整合、極短セッション TTL (`60..240` 秒) でのスライディング延長閾値修正、OpenAPI 仕様 (`docs/api/openapi.yaml`) と実装バリデーション・エラー応答間の軽微な差分同期
 - **完了条件**: `/api/health` が DB 障害を正しく検知し、ラッパ経由の `tamatsuzura-admin` 実行で DB/WAL 事故が起きず、楽観ロック誤 409・ログイン同時バースト・過大権限・OpenAPI 差分が解消されていること。
+
+---
+
+## M21: クライアントデータ保護・オフライン整合性・拡張/Markdown UX の修正
+- **目的**: 実利用時にデータ消失・表示崩れ・文書取りこぼしを引き起こすクライアント側の残存不具合（未同期ローカル削除・拡張カーソル/UTF-16・ページネーション・画面回転キーボード検知・マルチタブ/冪等性・Markdown/TOC 整合）を解消する。
+- **作業項目**:
+  - オフラインデータ保護と同期・マルチタブ整合性：未同期 `local-*` 文書削除時の「ゴミ箱へ」誤認防止（復元不可のローカル削除である旨の明示・確認文言と導線の分離、またはオフラインゴミ箱対応）、冪等リプレイ不一致 (`idempotencyReplayMismatch`) 時のサイドバー `local-*` ゴースト行除去、マルチタブ `TabDocDeleted` での論理削除/完全削除区別（他タブの `syncConflicts`・オフラインゴミ箱キャッシュ誤消去防止）
+  - 一覧・モバイル・拡張 UX 修正：非 `UpdatedDesc` ソート時の新規作成後ページネーション (`LoadMoreDocuments`) のオフセットずれ・サーバ文書取りこぼし修正、モバイル画面回転時の `data-keyboard-open` ベースライン誤計測修正（フォーカス中の縮小高さ誤記録防止）、拡張コマンド実行時の無変更ケースでのカーソル `1:1` リセット防止および UTF-16/コードポイント混在による選択範囲ずれ修正、`NavOpenDocument` でのドラフト復元通知上書き解消および一覧フィルタ 3 セレクトのレイアウト調整
+  - Markdown プレビュー・TOC スラッグ整合性修正：未閉じ `<!--` HTML コメントによるプレビュー後半全消失の防止、CommonMark の loose list（空行区切りリスト）・複数段落リスト項目の描画修正、`Common.Text.stripInlineMarkdownForSlug` と `Client.Markdown.inlinesPlainText` のパーサ仕様統一（無効リンク先・ネストリンク・未閉じ `***`/`___`・`\t`・angle autolink）および引用内見出し (`> # Title`) を含む TOC アンカー ID 一致の保証
+- **完了条件**: 未同期ローカル文書の誤完全削除・ソート切替後のページネーション欠落・画面回転時のモバイルキーボード崩壊・拡張実行時のカーソル/選択範囲ずれ・マルチタブ/冪等リプレイ不整合・Markdown プレビュー消失および TOC リンク不一致がいずれも解消され、自動テストおよび `docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M22: サーバ運用安全性・認証バースト防御と大容量差分/マージ省メモリ化
+- **目的**: セルフホスト本番運用における認証同時バースト DoS・SQLite 権限露出・管理 CLI 誤操作リスクを解消し、32-bit Wasm 環境を含む数 MB 文書の差分・3-way マージ時のメモリ消費と `src/common/` テスト網羅性を引き上げる。
+- **作業項目**:
+  - 認証レート制限と SQLite/管理 CLI の運用安全性強化：`POST /api/auth/register` および `PUT /api/auth/password` のレート制限を `handleLogin` 同様の Argon2id 計算前原子的予約 (`BEGIN IMMEDIATE`) へ統一し同時バーストによる CPU/RAM 枯渇を防止、スタンドアロン Warp・管理 CLI 初期化時の新規 SQLite DB ファイル権限の `0600` 保護（既存グループ共有 DB 権限は維持）、`tamatsuzura-admin` の `create-user` 以外のサブコマンド（`backup` / `list-users` / `purge-*` / `unlock-*` 等）で未存在 `--db-path` へのサイレント新規 DB 作成を防止し明示エラー終了化、IPv6 正規化対応 (`unlock-ip`)・`tamatsuzura-server --help` 終了コード・Warp 例外フォールバック CSP・`docs/api/openapi.yaml` 軽微差分同期
+  - 大容量文書向け差分・3-way マージ省メモリ最適化と `src/common/` 検証強化：`Diff.computeEditScript` での `internLines` 実行前の共通接頭辞/接尾辞トリミング、`buildHunks` での等価行全量走査削減および大コンテキスト値オーバーフロー対策、`Merge.mergeThreeWay` での同一テキスト短絡および `baseText` 行分割重複の解消（32-bit Wasm での数 MB・短行文書ピークメモリ削減）、`RevokeSessionsResponse` の非負検証統一および `src/common/test/Spec.hs` の境界・QuickCheck カバレッジ拡充（`base_updated_at`・`toHeadingAnchorId`・TOC/Markdown パーサ一致・Unicode/Myers 上限到達ケース）
+- **完了条件**: 登録/パスワード変更の同時バーストで Argon2id 並列実行が抑止され、新規 DB の過大権限や管理 CLI のパス誤指定による空バックアップ事故が起きず、数 MB 文書の差分/3-way マージの不要アロケーション削減と追加テスト・OpenAPI 整合が確認できること。
