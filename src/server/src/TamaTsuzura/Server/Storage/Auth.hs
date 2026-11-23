@@ -21,6 +21,8 @@ module TamaTsuzura.Server.Storage.Auth
     , createUserWith
     , getUserById
     , getUserByUsername
+    , updateUserPassword
+    , deleteUserById
       -- * セッション永続化操作 (CGI 完全互換 SQLite バックエンド)
     , createSession
     , createSessionWith
@@ -227,6 +229,51 @@ getUserByUsername handle uname =
                 (Only (toText uname))
                 :: IO [UserRow]
             pure (decodeOptionalUserRow ("username=" <> toText uname) rows)
+
+-- | 指定ユーザーのパスワードハッシュを更新し、同一トランザクション内で全セッションを失効させる。
+updateUserPassword ::
+       StorageHandle
+    -> UserId
+    -> PasswordHash
+    -> IO (Either StorageError ())
+updateUserPassword handle uid newPwHash = do
+    now <- getCurrentTime
+    catchSqliteErrors $
+        withImmediateTransaction handle.connection $ do
+            present <- userIdExists handle.connection uid
+            if not present
+                then pure (Left (UserNotFound uid))
+                else do
+                    SQLite.execute
+                        handle.connection
+                        "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?"
+                        ( passwordHashToText newPwHash
+                        , formatSqliteUtcTime (truncateToMicros now)
+                        , toText uid
+                        )
+                    SQLite.execute
+                        handle.connection
+                        "DELETE FROM sessions WHERE user_id = ?"
+                        (Only (toText uid))
+                    pure (Right ())
+
+-- | 指定ユーザーを削除する (所有文書・タグ・リビジョン・セッションは外部キーの ON DELETE CASCADE で一括削除)。
+deleteUserById ::
+       StorageHandle
+    -> UserId
+    -> IO (Either StorageError ())
+deleteUserById handle uid =
+    catchSqliteErrors $
+        withImmediateTransaction handle.connection $ do
+            present <- userIdExists handle.connection uid
+            if not present
+                then pure (Left (UserNotFound uid))
+                else do
+                    SQLite.execute
+                        handle.connection
+                        "DELETE FROM users WHERE id = ?"
+                        (Only (toText uid))
+                    pure (Right ())
 
 -- | 暗号乱数による生 'SessionToken' と 'CsrfToken' を発行し、
 -- トークンの SHA-256 ダイジェストを SQLite へ永続化する。

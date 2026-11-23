@@ -284,6 +284,7 @@ import           TamaTsuzura.Common.Api
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
+    , HealthStatus(..)
     , TagListResponse(..)
     , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
@@ -5382,6 +5383,60 @@ spec = do
             (sCleared, _) <- runActionQueue envPg [ClearFilters] (sOffSorted { filterState = sOffSorted.filterState { searchInput = "x" } })
             sCleared.filterState.sortOrder `shouldBe` SortTitleDesc
             sCleared.filterState.searchInput `shouldBe` ""
+
+    describe "M13 closed registration health sync" $ do
+        it "forces AuthModeLogin, blocks SwitchAuthMode AuthModeRegister, and hides register tab when registration_enabled is false" $ do
+            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Left "unexpected"))
+            let baseState :: ClientState
+                baseState = (initialClientState bundledExtensions)
+                    { authState = AuthUnauthenticated (emptyAuthFormState { mode = AuthModeRegister })
+                    }
+
+                closedHealth :: HealthStatus
+                closedHealth = HealthStatus
+                    { status              = "ok"
+                    , registrationEnabled = False
+                    }
+            (sClosed, _) <- runUpdateStep env (HealthChecked (Right closedHealth)) baseState
+            sClosed.registrationEnabled `shouldBe` False
+            case sClosed.authState of
+                AuthUnauthenticated f -> f.mode `shouldBe` AuthModeLogin
+                other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            (sStillLogin, _) <- runUpdateStep env (SwitchAuthMode AuthModeRegister) sClosed
+            case sStillLogin.authState of
+                AuthUnauthenticated f -> f.mode `shouldBe` AuthModeLogin
+                other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            let htmlClosed :: Text
+                htmlClosed = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sStillLogin (viewClient jaMessages sStillLogin)))
+            htmlClosed `shouldSatisfy` (not . Txt.isInfixOf "role=\"tablist\"")
+
+            let htmlOpen :: Text
+                htmlOpen = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () baseState (viewClient jaMessages baseState)))
+            htmlOpen `shouldSatisfy` Txt.isInfixOf "role=\"tablist\""
+
+            -- HealthChecked (Left ...) preserves registrationEnabled (both True and False)
+            (sErrFromTrue, _) <- runUpdateStep env (HealthChecked (Left (ClientNetworkError "offline"))) baseState
+            sErrFromTrue.registrationEnabled `shouldBe` True
+            (sErrFromFalse, _) <- runUpdateStep env (HealthChecked (Left (ClientNetworkError "offline"))) sStillLogin
+            sErrFromFalse.registrationEnabled `shouldBe` False
+
+            -- registrationEnabled = False survives AuthSessionChecked (Left 401) and LoggedOut
+            let unauthErr :: ApiClientError
+                unauthErr = ClientApiError 401 (ApiError ErrUnauthorized "unauth" Nothing)
+            (sAfter401, _) <- runUpdateStep env (AuthSessionChecked sStillLogin.authSessionSeq (Left unauthErr)) sStillLogin
+            sAfter401.registrationEnabled `shouldBe` False
+            (sAfterLogout, _) <- runUpdateStep env (LoggedOut sStillLogin.authSessionSeq (Right ())) sStillLogin
+            sAfterLogout.registrationEnabled `shouldBe` False
+
+            -- HealthChecked (Right healthOk) re-enables register tab
+            (sReopened, _) <- runUpdateStep env (HealthChecked (Right healthOk)) sAfterLogout
+            sReopened.registrationEnabled `shouldBe` True
+            (sCanSwitchReg, _) <- runUpdateStep env (SwitchAuthMode AuthModeRegister) sReopened
+            case sCanSwitchReg.authState of
+                AuthUnauthenticated f -> f.mode `shouldBe` AuthModeRegister
+                other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

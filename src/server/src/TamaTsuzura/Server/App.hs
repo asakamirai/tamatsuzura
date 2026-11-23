@@ -56,7 +56,7 @@ import           TamaTsuzura.Common.Api
     , CreateDocumentRequest
     , DocumentListResponse
     , FolderListResponse
-    , HealthStatus
+    , HealthStatus(..)
     , TagListResponse
     , UpdateDocumentRequest
     , healthOk
@@ -355,7 +355,7 @@ jsonErrorResponse status apiErr =
 
 serverHandlers :: AuthConfig -> StorageConfig -> Server TamaTsuzuraApi
 serverHandlers authCfg storageCfg =
-    handleHealth
+    handleHealth authCfg
         :<|> authHandlers authCfg storageCfg
         :<|> documentsHandlers storageCfg
         :<|> handleListTags storageCfg
@@ -394,8 +394,11 @@ documentRevisionByNumberHandlers storageCfg rawId rawRev =
     handleGetDocumentRevision storageCfg rawId rawRev
         :<|> handleRestoreDocumentRevision storageCfg rawId rawRev
 
-handleHealth :: Handler HealthStatus
-handleHealth = pure healthOk
+handleHealth :: AuthConfig -> Handler HealthStatus
+handleHealth authCfg = pure HealthStatus
+    { status              = healthOk.status
+    , registrationEnabled = authCfg.registrationPolicy == RegistrationOpen
+    }
 
 handleRegister ::
        AuthConfig

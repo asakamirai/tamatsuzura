@@ -148,7 +148,7 @@ viewMainBody msgs state = case state.authState of
                 [ H.p_ [] [ text (ms msgs.authCheckingMessage) ] ]
             ]
     AuthUnauthenticated form ->
-        viewAuthScreen msgs form
+        viewAuthScreen msgs state.registrationEnabled form
     AuthAuthenticated{} ->
         H.div_ [ HP.class_ "tt-shell" ]
             [ viewListPane msgs state
@@ -160,14 +160,16 @@ viewMainBody msgs state = case state.authState of
             , viewEditorPane msgs state
             ]
 
-viewAuthScreen :: UiMessages -> AuthFormState -> View () () ClientState ClientAction
-viewAuthScreen msgs form =
+viewAuthScreen :: UiMessages -> Bool -> AuthFormState -> View () () ClientState ClientAction
+viewAuthScreen msgs allowReg form =
     H.main_ [ HP.class_ "tt-auth-shell" ]
         [ H.section_ [ HP.class_ "tt-auth-card", HP.aria_ "label" (ms headingText) ]
-            [ H.div_ [ HP.class_ "tt-segmented", HP.role_ "tablist" ]
-                [ modeTab AuthModeLogin    msgs.authTabLogin
-                , modeTab AuthModeRegister msgs.authTabRegister
-                ]
+            [ if allowReg
+                then H.div_ [ HP.class_ "tt-segmented", HP.role_ "tablist" ]
+                    [ modeTab AuthModeLogin    msgs.authTabLogin
+                    , modeTab AuthModeRegister msgs.authTabRegister
+                    ]
+                else H.div_ [ HP.class_ "tt-slot-empty" ] []
             , H.h2_ [ HP.class_ "tt-auth-heading" ] [ text (ms headingText) ]
             , H.p_ [ HP.class_ "tt-auth-lead" ] [ text (ms leadText) ]
             , viewFormError form.formError
@@ -221,7 +223,7 @@ viewAuthScreen msgs form =
         ]
   where
     isRegister :: Bool
-    isRegister = form.mode == AuthModeRegister
+    isRegister = allowReg && form.mode == AuthModeRegister
 
     headingText :: Text
     headingText =

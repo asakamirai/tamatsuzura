@@ -22,6 +22,7 @@ import qualified Database.SQLite.Simple            as SQLite
 import qualified System.Directory.OsPath           as DirOS
 import           System.OsPath                     (OsPath)
 import qualified System.OsPath                     as OS
+import           TamaTsuzura.Common.Api            (defaultCreateDocumentRequest)
 import           TamaTsuzura.Common.Auth
     ( UserProfile(..)
     , mkCsrfToken
@@ -30,7 +31,15 @@ import           TamaTsuzura.Common.Auth
     , mkUserId
     , mkUsername
     )
+import           TamaTsuzura.Common.Document       (Document(..))
 import           TamaTsuzura.Common.Text           (ToText(..))
+import           TamaTsuzura.Server.Admin
+    ( AdminCommand(..)
+    , AdminOptions(..)
+    , PasswordInputSource(..)
+    , parseAdminArgs
+    , runAdminCommand
+    )
 import           TamaTsuzura.Server.Auth.Crypto
     ( fastTestPasswordHashParams
     , hashPasswordWithSalt
@@ -42,7 +51,9 @@ import           TamaTsuzura.Server.Storage
     , StorageError(..)
     , StorageHandle
     , StorageTarget(..)
+    , createDocument
     , defaultStorageConfig
+    , getDocument
     , inMemoryStorageConfig
     , mkBusyTimeoutMs
     , withStorage
@@ -58,6 +69,7 @@ import           TamaTsuzura.Server.Storage.Auth
     , defaultSessionTtlSeconds
     , deleteSession
     , deleteSessionByHash
+    , deleteUserById
     , deleteUserSessions
     , getUserById
     , getUserByUsername
@@ -70,6 +82,7 @@ import           TamaTsuzura.Server.Storage.Auth
     , purgeExpiredSessionsAt
     , sessionTtlSecondsValue
     , touchSessionAt
+    , updateUserPassword
     )
 import           TamaTsuzura.Server.Storage.Schema (currentSchemaVersion)
 import           Test.Hspec                        (Spec, describe, expectationFailure, it, shouldBe, shouldSatisfy)
@@ -355,6 +368,166 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             eBadCreate `shouldSatisfy` isCorruptedData
             eBadTouch <- touchSessionAt storage (hashSessionToken rawToken) t0 (Just t0)
             eBadTouch `shouldSatisfy` isCorruptedData
+
+    it "updates user password with session revocation and deletes user via storage helpers" $
+        withTempDbPath "auth-admin-storage.sqlite3" $ \ dbPath -> do
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+            uid <- mustRight (mkUserId "user-pw-upd")
+            missingUid <- mustRight (mkUserId "user-pw-missing")
+            uname <- mustRight (mkUsername "pw_user")
+            pw1 <- mustRight (mkPassword "old-password-123")
+            pw2 <- mustRight (mkPassword "new-password-456")
+            h1 <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "1234567890abcdef" pw1)
+            h2 <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "fedcba0987654321" pw2)
+            _ <- mustRight =<< withStorage cfg (\ h -> createUserWith h uid (utcAt 2026 11 20 8 0 0 0) uname Nothing h1)
+            (rawTok, _) <- mustRight =<< withStorage cfg (\ h -> createSession h uid defaultSessionTtlSeconds)
+
+            -- Missing user returns UserNotFound
+            eMissingUpd <- withStorage cfg (\ h -> updateUserPassword h missingUid h2)
+            eMissingUpd `shouldBe` Left (UserNotFound missingUid)
+            eMissingDel <- withStorage cfg (`deleteUserById` missingUid)
+            eMissingDel `shouldBe` Left (UserNotFound missingUid)
+
+            -- updateUserPassword updates hash and revokes all sessions
+            () <- mustRight =<< withStorage cfg (\ h -> updateUserPassword h uid h2)
+            mUser <- mustRight =<< withStorage cfg (`getUserById` uid)
+            case mUser of
+                Nothing -> expectationFailure "Expected user after password update"
+                Just u  -> do
+                    verifyPassword pw2 u.passwordHash `shouldBe` True
+                    verifyPassword pw1 u.passwordHash `shouldBe` False
+            mSessAfterReset <- mustRight =<< withStorage cfg (`lookupValidSession` rawTok)
+            mSessAfterReset `shouldBe` Nothing
+
+            -- deleteUserById removes user and cascades active sessions + documents
+            (rawTok2, _) <- mustRight =<< withStorage cfg (\ h -> createSession h uid defaultSessionTtlSeconds)
+            createdDoc <- mustRight =<< withStorage cfg (\ h ->
+                createDocument h uid defaultCreateDocumentRequest)
+            () <- mustRight =<< withStorage cfg (`deleteUserById` uid)
+            mAfterDel <- mustRight =<< withStorage cfg (`getUserById` uid)
+            mAfterDel `shouldBe` Nothing
+            mSessAfterDel <- mustRight =<< withStorage cfg (`lookupValidSession` rawTok2)
+            mSessAfterDel `shouldBe` Nothing
+            eDocAfterDel <- withStorage cfg (\ h -> getDocument h uid createdDoc.id)
+            eDocAfterDel `shouldBe` Left (DocumentNotFound createdDoc.id)
+
+    it "parses and executes tamatsuzura-admin CLI commands (create-user, reset-password, delete-user, purge-sessions)" $
+        withTempDbPath "auth-admin-cli.sqlite3" $ \ dbPath -> do
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+            -- PasswordLiteral Show redacts plaintext
+            show (PasswordLiteral "super-secret-pw") `shouldBe` "PasswordLiteral \"<redacted>\""
+            parseAdminArgs ["--db-path", "/tmp/a.db", "create-user", "--username", "alice", "--display-name", "Alice", "--password-stdin"]
+                `shouldBe` Right AdminOptions
+                    { dbPathOverride = Just "/tmp/a.db"
+                    , command        = AdminCreateUser "alice" (Just "Alice") PasswordFromStdin
+                    }
+            parseAdminArgs ["reset-password", "--username", "alice", "--password", "newpass1234"]
+                `shouldBe` Right AdminOptions
+                    { dbPathOverride = Nothing
+                    , command        = AdminResetPassword "alice" (PasswordLiteral "newpass1234")
+                    }
+            parseAdminArgs ["delete-user", "--username", "alice"]
+                `shouldBe` Right AdminOptions
+                    { dbPathOverride = Nothing
+                    , command        = AdminDeleteUser "alice"
+                    }
+            parseAdminArgs ["purge-sessions"]
+                `shouldBe` Right AdminOptions
+                    { dbPathOverride = Nothing
+                    , command        = AdminPurgeSessions
+                    }
+            parseAdminArgs [] `shouldSatisfy` isLeft
+            parseAdminArgs ["--db-path"] `shouldSatisfy` isLeft
+            parseAdminArgs ["--db-path", "   ", "purge-sessions"] `shouldSatisfy` isLeft
+            parseAdminArgs ["--db-path", "/a.db", "--db-path", "/b.db", "purge-sessions"] `shouldSatisfy` isLeft
+            parseAdminArgs ["purge-sessions", "--extra"] `shouldSatisfy` isLeft
+            parseAdminArgs ["create-user", "--username", "alice"] `shouldSatisfy` isLeft
+            parseAdminArgs ["create-user", "--username", "alice", "--password", "a", "--password-stdin"] `shouldSatisfy` isLeft
+            parseAdminArgs ["create-user", "--username", "alice", "--username", "bob", "--password-stdin"] `shouldSatisfy` isLeft
+            parseAdminArgs ["unknown-cmd"] `shouldSatisfy` isLeft
+
+            -- Validation & stdin error paths
+            eShortPw <- runAdminCommand cfg fastTestPasswordHashParams (pure "")
+                (AdminCreateUser "valid_u" Nothing (PasswordLiteral "short77"))
+            eShortPw `shouldSatisfy` isLeft
+            eBadUname <- runAdminCommand cfg fastTestPasswordHashParams (pure "")
+                (AdminCreateUser "a" Nothing (PasswordLiteral "valid-pass-123"))
+            eBadUname `shouldSatisfy` isLeft
+            eEmptyStdin <- runAdminCommand cfg fastTestPasswordHashParams (pure "")
+                (AdminCreateUser "valid_u" Nothing PasswordFromStdin)
+            eEmptyStdin `shouldSatisfy` isLeft
+            eMultiLineStdin <- runAdminCommand cfg fastTestPasswordHashParams (pure "line1\nline2\n")
+                (AdminCreateUser "valid_u" Nothing PasswordFromStdin)
+            eMultiLineStdin `shouldSatisfy` isLeft
+            eCtrlDisp <- runAdminCommand cfg fastTestPasswordHashParams (pure "")
+                (AdminCreateUser "valid_u" (Just "bad\nname") (PasswordLiteral "valid-pass-123"))
+            eCtrlDisp `shouldSatisfy` isLeft
+            eResetMissing <- runAdminCommand cfg fastTestPasswordHashParams (pure "")
+                (AdminResetPassword "nobody_here" (PasswordLiteral "valid-pass-123"))
+            eResetMissing `shouldSatisfy` isLeft
+            eDelMissing <- runAdminCommand cfg fastTestPasswordHashParams (pure "")
+                (AdminDeleteUser "nobody_here")
+            eDelMissing `shouldSatisfy` isLeft
+
+            -- 1. create-user via stdin (strips trailing CRLF) & whitespace-only display-name becomes Nothing
+            eCreated <- runAdminCommand cfg fastTestPasswordHashParams (pure "initial-secret-1\r\n")
+                (AdminCreateUser "Admin_User" (Just "   ") PasswordFromStdin)
+            createdMsg <- mustRight eCreated
+            createdMsg `shouldSatisfy` Txt.isInfixOf "@admin_user"
+
+            -- Duplicate username fails
+            eDup <- runAdminCommand cfg fastTestPasswordHashParams (pure "")
+                (AdminCreateUser "admin_user" Nothing (PasswordLiteral "another-secret-2"))
+            eDup `shouldSatisfy` isLeft
+
+            uname <- mustRight (mkUsername "admin_user")
+            mStored <- mustRight =<< withStorage cfg (`getUserByUsername` uname)
+            stored <- case mStored of
+                Nothing -> fail "Expected admin_user to exist"
+                Just u  -> pure u
+            stored.profile.displayName `shouldBe` Nothing
+            pwInit <- mustRight (mkPassword "initial-secret-1")
+            verifyPassword pwInit stored.passwordHash `shouldBe` True
+            (rawTok, _) <- mustRight =<< withStorage cfg (\ h -> createSession h stored.profile.id defaultSessionTtlSeconds)
+
+            -- 2. reset-password updates hash and revokes active session
+            eReset <- runAdminCommand cfg fastTestPasswordHashParams (pure "")
+                (AdminResetPassword "admin_user" (PasswordLiteral "reset-secret-999"))
+            _ <- mustRight eReset
+            mAfterReset <- mustRight =<< withStorage cfg (`getUserByUsername` uname)
+            case mAfterReset of
+                Nothing -> expectationFailure "Expected admin_user after reset"
+                Just u  -> do
+                    pwNew <- mustRight (mkPassword "reset-secret-999")
+                    verifyPassword pwNew u.passwordHash `shouldBe` True
+            mSessRevoked <- mustRight =<< withStorage cfg (`lookupValidSession` rawTok)
+            mSessRevoked `shouldBe` Nothing
+
+            -- 3. purge-sessions removes expired session
+            expiredTok <- mustRight (mkCsrfToken (Txt.replicate 43 "x"))
+            let oldCreated :: UTCTime
+                oldCreated = utcAt 2020 1 1 0 0 0 0
+                oldExpiry :: UTCTime
+                oldExpiry = utcAt 2020 1 2 0 0 0 0
+            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWith h (hashSessionToken rawTok) stored.profile.id expiredTok oldCreated oldExpiry)
+            ePurge <- runAdminCommand cfg fastTestPasswordHashParams (pure "") AdminPurgeSessions
+            purgeMsg <- mustRight ePurge
+            purgeMsg `shouldBe` "Purged 1 expired session(s)"
+
+            -- 4. delete-user removes user and cascades active session + document
+            (liveTok, _) <- mustRight =<< withStorage cfg (\ h -> createSession h stored.profile.id defaultSessionTtlSeconds)
+            adminDoc <- mustRight =<< withStorage cfg (\ h ->
+                createDocument h stored.profile.id defaultCreateDocumentRequest)
+            eDel <- runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminDeleteUser "admin_user")
+            _ <- mustRight eDel
+            mDeleted <- mustRight =<< withStorage cfg (`getUserByUsername` uname)
+            mDeleted `shouldBe` Nothing
+            mLiveAfterDel <- mustRight =<< withStorage cfg (`lookupValidSession` liveTok)
+            mLiveAfterDel `shouldBe` Nothing
+            eAdminDocAfterDel <- withStorage cfg (\ h -> getDocument h stored.profile.id adminDoc.id)
+            eAdminDocAfterDel `shouldBe` Left (DocumentNotFound adminDoc.id)
 
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do

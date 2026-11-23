@@ -691,10 +691,15 @@ components:
       type: object
       required:
         - status
+        - registration_enabled
       properties:
         status:
           type: string
           example: ok
+        registration_enabled:
+          type: boolean
+          description: Whether new user registration (POST /api/auth/register) is allowed by server configuration.
+          example: true
 
     UserId:
       type: string

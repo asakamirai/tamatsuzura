@@ -25,7 +25,7 @@ import           TamaTsuzura.Common.Api
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
-    , HealthStatus
+    , HealthStatus(..)
     , TagListResponse(..)
     , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
@@ -259,11 +259,19 @@ isStrictlyAscending (x : y : rest) = x < y && isStrictlyAscending (y : rest)
 spec :: Spec
 spec = do
     describe "HealthStatus JSON serialization" $ do
-        it "roundtrips healthOk through JSON" $
+        it "roundtrips healthOk and closed registration status through JSON" $ do
             (Aeson.decode (Aeson.encode healthOk) :: Maybe HealthStatus) `shouldBe` Just healthOk
+            let closedHealth :: HealthStatus
+                closedHealth = HealthStatus { status = "ok", registrationEnabled = False }
+            (Aeson.decode (Aeson.encode closedHealth) :: Maybe HealthStatus) `shouldBe` Just closedHealth
 
-        it "encodes status field matching OpenAPI schema" $
-            Aeson.encode healthOk `shouldBe` "{\"status\":\"ok\"}"
+        it "encodes status and registration_enabled fields matching OpenAPI schema" $ do
+            Aeson.decode (Aeson.encode healthOk)
+                `shouldBe` Just (Aeson.object ["status" Aeson..= ("ok" :: Text), "registration_enabled" Aeson..= True])
+            (Aeson.decode "{\"status\":\"ok\"}" :: Maybe HealthStatus)
+                `shouldBe` Just healthOk
+            (Aeson.decode "{\"status\":\"ok\",\"registration_enabled\":false}" :: Maybe HealthStatus)
+                `shouldBe` Just HealthStatus { status = "ok", registrationEnabled = False }
 
     describe "DocumentId validation and JSON" $ do
         it "accepts UUIDs and URL-safe ASCII identifiers up to max length" $ do

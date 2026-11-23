@@ -1,0 +1,291 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
+
+module TamaTsuzura.Server.Admin
+    ( -- * 管理 CLI コマンド型
+      PasswordInputSource(..)
+    , AdminCommand(..)
+    , AdminOptions(..)
+      -- * CLI 引数パース・実行
+    , parseAdminArgs
+    , adminUsageText
+    , runAdminCommand
+    ) where
+
+import           Data.Text                        (Text)
+import qualified Data.Text                        as Txt
+import           TamaTsuzura.Common.Auth
+    ( DisplayName
+    , Password
+    , UserProfile(..)
+    , Username
+    , mkDisplayName
+    , mkPassword
+    , mkUsername
+    , validateNewPassword
+    )
+import           TamaTsuzura.Common.Text          (ToText(..))
+import           TamaTsuzura.Server.Auth.Crypto   (PasswordHashParams, hashPassword)
+import           TamaTsuzura.Server.Storage       (StorageConfig, StorageError(..), withStorage)
+import           TamaTsuzura.Server.Storage.Auth
+    ( StoredUser(..)
+    , createUser
+    , deleteUserById
+    , getUserByUsername
+    , purgeExpiredSessions
+    , updateUserPassword
+    )
+
+-- | 管理 CLI でのパスワード受け取り方式。
+data PasswordInputSource
+    = PasswordLiteral !Text
+      -- ^ @--password <pw>@ による直接指定
+    | PasswordFromStdin
+      -- ^ @--password-stdin@ による標準入力からの読み込み (シェル履歴への残留を回避)
+    deriving (Eq)
+
+instance Show PasswordInputSource where
+    show (PasswordLiteral _) = "PasswordLiteral \"<redacted>\""
+    show PasswordFromStdin   = "PasswordFromStdin"
+
+-- | 管理 CLI のサブコマンド。
+data AdminCommand
+    = AdminCreateUser !Text !(Maybe Text) !PasswordInputSource
+      -- ^ 新規ユーザー作成 (username, displayName, passwordSource)
+    | AdminResetPassword !Text !PasswordInputSource
+      -- ^ 既存ユーザーのパスワード強制リセットおよび全セッション失効 (username, passwordSource)
+    | AdminDeleteUser !Text
+      -- ^ ユーザーアカウントおよび全所有データの削除 (username)
+    | AdminPurgeSessions
+      -- ^ 期限切れセッションの一括掃除
+    deriving (Eq, Show)
+
+-- | パース済みの管理 CLI オプション。
+data AdminOptions = AdminOptions
+    { dbPathOverride :: !(Maybe String)
+      -- ^ @--db-path <path>@ による SQLite ファイルパス上書き
+    , command        :: !AdminCommand
+      -- ^ 実行対象サブコマンド
+    } deriving (Eq, Show)
+
+-- | 管理 CLI の使い方ガイドテキスト。
+adminUsageText :: Text
+adminUsageText = Txt.unlines
+    [ "Usage: tamatsuzura-admin [--db-path <path>] <command> [options]"
+    , ""
+    , "Commands:"
+    , "  create-user    --username <name> [--display-name <name>] (--password <pw> | --password-stdin)"
+    , "  reset-password --username <name> (--password <pw> | --password-stdin)"
+    , "  delete-user    --username <name>"
+    , "  purge-sessions"
+    ]
+
+-- | コマンドライン引数を純粋にパースする。
+parseAdminArgs :: [String] -> Either Text AdminOptions
+parseAdminArgs rawArgs = do
+    (mDbPath, rest) <- extractGlobalDbPath Nothing rawArgs
+    case rest of
+        ("create-user" : subArgs) -> do
+            cmd <- parseCreateUser subArgs Nothing Nothing Nothing
+            Right AdminOptions { dbPathOverride = mDbPath, command = cmd }
+        ("reset-password" : subArgs) -> do
+            cmd <- parseResetPassword subArgs Nothing Nothing
+            Right AdminOptions { dbPathOverride = mDbPath, command = cmd }
+        ("delete-user" : subArgs) -> do
+            cmd <- parseDeleteUser subArgs Nothing
+            Right AdminOptions { dbPathOverride = mDbPath, command = cmd }
+        ["purge-sessions"] ->
+            Right AdminOptions { dbPathOverride = mDbPath, command = AdminPurgeSessions }
+        ("purge-sessions" : extra : _) ->
+            Left ("Unexpected argument for purge-sessions: " <> Txt.pack extra)
+        [] ->
+            Left ("Missing command.\n" <> adminUsageText)
+        (unknown : _) ->
+            Left ("Unknown command: " <> Txt.pack unknown <> "\n" <> adminUsageText)
+  where
+    extractGlobalDbPath :: Maybe String -> [String] -> Either Text (Maybe String, [String])
+    extractGlobalDbPath (Just _) ("--db-path" : _) =
+        Left "Duplicate option: --db-path"
+    extractGlobalDbPath Nothing ("--db-path" : p : xs)
+        | Txt.null (Txt.strip (Txt.pack p)) = Left "--db-path must not be empty"
+        | otherwise                         = extractGlobalDbPath (Just p) xs
+    extractGlobalDbPath Nothing ["--db-path"] =
+        Left "--db-path requires a file path argument"
+    extractGlobalDbPath mDb xs = Right (mDb, xs)
+
+    parseCreateUser ::
+           [String]
+        -> Maybe Text
+        -> Maybe Text
+        -> Maybe PasswordInputSource
+        -> Either Text AdminCommand
+    parseCreateUser [] (Just uname) mDisp (Just pwSrc) =
+        Right (AdminCreateUser uname mDisp pwSrc)
+    parseCreateUser [] Nothing _ _ =
+        Left "create-user requires --username <name>"
+    parseCreateUser [] _ _ Nothing =
+        Left "create-user requires --password <pw> or --password-stdin"
+    parseCreateUser ("--username" : _ : _) (Just _) _ _ =
+        Left "Duplicate option: --username"
+    parseCreateUser ("--username" : u : xs) Nothing mDisp mPw =
+        parseCreateUser xs (Just (Txt.pack u)) mDisp mPw
+    parseCreateUser ("--display-name" : _ : _) _ (Just _) _ =
+        Left "Duplicate option: --display-name"
+    parseCreateUser ("--display-name" : d : xs) mU Nothing mPw =
+        parseCreateUser xs mU (Just (Txt.pack d)) mPw
+    parseCreateUser ("--password" : _ : _) _ _ (Just _) =
+        Left "Duplicate or conflicting password option (--password / --password-stdin)"
+    parseCreateUser ("--password" : p : xs) mU mDisp Nothing =
+        parseCreateUser xs mU mDisp (Just (PasswordLiteral (Txt.pack p)))
+    parseCreateUser ("--password-stdin" : _) _ _ (Just _) =
+        Left "Duplicate or conflicting password option (--password / --password-stdin)"
+    parseCreateUser ("--password-stdin" : xs) mU mDisp Nothing =
+        parseCreateUser xs mU mDisp (Just PasswordFromStdin)
+    parseCreateUser (flag : _) _ _ _ =
+        Left ("Unknown or incomplete option for create-user: " <> Txt.pack flag)
+
+    parseResetPassword ::
+           [String]
+        -> Maybe Text
+        -> Maybe PasswordInputSource
+        -> Either Text AdminCommand
+    parseResetPassword [] (Just uname) (Just pwSrc) =
+        Right (AdminResetPassword uname pwSrc)
+    parseResetPassword [] Nothing _ =
+        Left "reset-password requires --username <name>"
+    parseResetPassword [] _ Nothing =
+        Left "reset-password requires --password <pw> or --password-stdin"
+    parseResetPassword ("--username" : _ : _) (Just _) _ =
+        Left "Duplicate option: --username"
+    parseResetPassword ("--username" : u : xs) Nothing mPw =
+        parseResetPassword xs (Just (Txt.pack u)) mPw
+    parseResetPassword ("--password" : _ : _) _ (Just _) =
+        Left "Duplicate or conflicting password option (--password / --password-stdin)"
+    parseResetPassword ("--password" : p : xs) mU Nothing =
+        parseResetPassword xs mU (Just (PasswordLiteral (Txt.pack p)))
+    parseResetPassword ("--password-stdin" : _) _ (Just _) =
+        Left "Duplicate or conflicting password option (--password / --password-stdin)"
+    parseResetPassword ("--password-stdin" : xs) mU Nothing =
+        parseResetPassword xs mU (Just PasswordFromStdin)
+    parseResetPassword (flag : _) _ _ =
+        Left ("Unknown or incomplete option for reset-password: " <> Txt.pack flag)
+
+    parseDeleteUser :: [String] -> Maybe Text -> Either Text AdminCommand
+    parseDeleteUser [] (Just uname) = Right (AdminDeleteUser uname)
+    parseDeleteUser [] Nothing      = Left "delete-user requires --username <name>"
+    parseDeleteUser ("--username" : _ : _) (Just _) =
+        Left "Duplicate option: --username"
+    parseDeleteUser ("--username" : u : xs) Nothing =
+        parseDeleteUser xs (Just (Txt.pack u))
+    parseDeleteUser (flag : _) _ =
+        Left ("Unknown or incomplete option for delete-user: " <> Txt.pack flag)
+
+-- | 管理 CLI コマンドを実行し、成功メッセージまたはエラーメッセージを返す。
+-- パスワード標準入力取得関数 (@readPasswordFromStdin@) を外部注入可能とすることで単体テストを容易にする。
+runAdminCommand ::
+       StorageConfig
+    -> PasswordHashParams
+    -> IO Text
+    -> AdminCommand
+    -> IO (Either Text Text)
+runAdminCommand storageCfg hashParams readStdinPw cmd = case cmd of
+    AdminCreateUser rawUname mRawDisp pwSrc -> do
+        eRawPw <- resolvePassword readStdinPw pwSrc
+        case eRawPw >>= validateCreateInputs rawUname mRawDisp of
+            Left err -> pure (Left err)
+            Right (uname, mDisp, pw) -> do
+                eHash <- hashPassword hashParams pw
+                case eHash of
+                    Left hashErr -> pure (Left ("Failed to hash password: " <> Txt.pack (show hashErr)))
+                    Right pwHash -> do
+                        eCreated <- withStorage storageCfg (\ h -> createUser h uname mDisp pwHash)
+                        pure $ case eCreated of
+                            Left storageErr -> Left (formatStorageErr storageErr)
+                            Right stored ->
+                                Right
+                                    ( "Created user @"
+                                        <> toText stored.profile.username
+                                        <> " (id="
+                                        <> toText stored.profile.id
+                                        <> ")"
+                                    )
+    AdminResetPassword rawUname pwSrc -> do
+        eRawPw <- resolvePassword readStdinPw pwSrc
+        case eRawPw >>= validateResetInputs rawUname of
+            Left err -> pure (Left err)
+            Right (uname, pw) -> do
+                eHash <- hashPassword hashParams pw
+                case eHash of
+                    Left hashErr -> pure (Left ("Failed to hash password: " <> Txt.pack (show hashErr)))
+                    Right pwHash -> do
+                        eRes <- withStorage storageCfg $ \ h -> do
+                            eUser <- getUserByUsername h uname
+                            case eUser of
+                                Left err            -> pure (Left err)
+                                Right Nothing       -> pure (Right (Left ("User not found: @" <> toText uname)))
+                                Right (Just stored) -> fmap Right <$> updateUserPassword h stored.profile.id pwHash
+                        pure $ case eRes of
+                            Left storageErr    -> Left (formatStorageErr storageErr)
+                            Right (Left err)   -> Left err
+                            Right (Right ())   ->
+                                Right ("Password reset and all sessions revoked for @" <> toText uname)
+    AdminDeleteUser rawUname ->
+        case mkUsername rawUname of
+            Left vErr -> pure (Left (toText vErr))
+            Right uname -> do
+                eRes <- withStorage storageCfg $ \ h -> do
+                    eUser <- getUserByUsername h uname
+                    case eUser of
+                        Left err            -> pure (Left err)
+                        Right Nothing       -> pure (Right (Left ("User not found: @" <> toText uname)))
+                        Right (Just stored) -> fmap Right <$> deleteUserById h stored.profile.id
+                pure $ case eRes of
+                    Left storageErr    -> Left (formatStorageErr storageErr)
+                    Right (Left err)   -> Left err
+                    Right (Right ())   ->
+                        Right ("Deleted user @" <> toText uname <> " and all owned data")
+    AdminPurgeSessions -> do
+        eRes <- withStorage storageCfg purgeExpiredSessions
+        pure $ case eRes of
+            Left storageErr -> Left (formatStorageErr storageErr)
+            Right count ->
+                Right ("Purged " <> Txt.pack (show count) <> " expired session(s)")
+  where
+    resolvePassword :: IO Text -> PasswordInputSource -> IO (Either Text Text)
+    resolvePassword _         (PasswordLiteral pw) = pure (Right pw)
+    resolvePassword readStdin PasswordFromStdin    = do
+        stripped <- stripTrailingLineBreaks <$> readStdin
+        if Txt.any (\ ch -> ch == '\n' || ch == '\r') stripped
+            then pure (Left "Password read from stdin must be a single line without embedded line breaks")
+            else pure (Right stripped)
+
+    stripTrailingLineBreaks :: Text -> Text
+    stripTrailingLineBreaks = Txt.dropWhileEnd (\ ch -> ch == '\n' || ch == '\r')
+
+    validateCreateInputs :: Text -> Maybe Text -> Text -> Either Text (Username, Maybe DisplayName, Password)
+    validateCreateInputs rawU mRawD rawP = do
+        u <- mapVal (mkUsername rawU)
+        d <- case mRawD of
+            Nothing -> Right Nothing
+            Just rawD
+                | Txt.null (Txt.strip rawD) -> Right Nothing
+                | otherwise                 -> Just <$> mapVal (mkDisplayName (Txt.strip rawD))
+        p <- mapVal (mkPassword rawP >>= validateNewPassword)
+        Right (u, d, p)
+
+    validateResetInputs :: Text -> Text -> Either Text (Username, Password)
+    validateResetInputs rawU rawP = do
+        u <- mapVal (mkUsername rawU)
+        p <- mapVal (mkPassword rawP >>= validateNewPassword)
+        Right (u, p)
+
+    mapVal :: ToText e => Either e a -> Either Text a
+    mapVal (Left err)  = Left (toText err)
+    mapVal (Right val) = Right val
+
+    formatStorageErr :: StorageError -> Text
+    formatStorageErr (UsernameAlreadyExists u)  = "Username already exists: @" <> toText u
+    formatStorageErr (SqliteOperationError msg) = msg
+    formatStorageErr other                      = Txt.pack (show other)

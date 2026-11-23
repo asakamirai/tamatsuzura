@@ -562,6 +562,40 @@
 
 ---
 
+### MT-16: クローズド運用管理 CLI (`tamatsuzura-admin`) と新規登録無効化 UI 連動
+
+**確認したいこと**: `TAMATSUZURA_ALLOW_REGISTRATION=false` で新規登録を閉じた状態でも、`tamatsuzura-admin` CLI からユーザー作成・パスワードリセット（既存セッション強制失効）・アカウント削除・期限切れセッション掃除が行え、かつブラウザのログイン画面では `/api/health` の `registration_enabled: false` に連動して **新規登録** タブが非表示になること。
+
+**手順**:
+1. `scripts/build.sh` で `tamatsuzura-admin` およびサーバ・クライアントをビルドする。
+2. 一時 DB (`./tmp-mt16.sqlite3`) に対して `tamatsuzura-admin` でユーザーを作成する:
+   ```bash
+   printf '%s\n' 'admin-secret-pass-123' | stack exec tamatsuzura-admin -- --db-path ./tmp-mt16.sqlite3 create-user --username closed_user --display-name '管理作成ユーザー' --password-stdin
+   ```
+   - 確認項目: `Created user @closed_user (id=...)` と表示され終了コード 0 で完了すること。
+3. 新規登録を無効化して Warp サーバを起動する:
+   ```bash
+   TAMATSUZURA_DB_PATH=./tmp-mt16.sqlite3 TAMATSUZURA_ALLOW_REGISTRATION=false PORT=18080 scripts/run-server.sh
+   ```
+4. ブラウザで `http://127.0.0.1:18080/` を開き、`GET /api/health` の応答と認証画面を確認する。
+   - 確認項目: `/api/health` が `{"registration_enabled":false,"status":"ok"}` を返し、ログイン画面に **新規登録** タブが表示されないこと。
+   - 確認項目: `closed_user` / `admin-secret-pass-123` でログインできること。
+5. 別ターミナルで `tamatsuzura-admin reset-password` を実行してパスワードを変更し、ブラウザ側で **再読込** を押す:
+   ```bash
+   printf '%s\n' 'admin-reset-pass-456' | stack exec tamatsuzura-admin -- --db-path ./tmp-mt16.sqlite3 reset-password --username closed_user --password-stdin
+   ```
+   - 確認項目: 既存セッションが失効してログイン画面へ戻り、新しいパスワード (`admin-reset-pass-456`) で再ログインできること。
+6. 期限切れセッション掃除とアカウント削除を実行し、検証終了後に一時 DB (`./tmp-mt16.sqlite3*`) を削除する:
+   ```bash
+   stack exec tamatsuzura-admin -- --db-path ./tmp-mt16.sqlite3 purge-sessions
+   stack exec tamatsuzura-admin -- --db-path ./tmp-mt16.sqlite3 delete-user --username closed_user
+   rm -f ./tmp-mt16.sqlite3 ./tmp-mt16.sqlite3-wal ./tmp-mt16.sqlite3-shm
+   ```
+
+**再実施が必要になる変更**: `TamaTsuzura.Common.Api`、`TamaTsuzura.Server.{Admin,App,Storage.Auth}`、`TamaTsuzura.Client.{App,View}`、`docs/api/openapi.yaml` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

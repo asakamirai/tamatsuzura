@@ -32,6 +32,7 @@ import           TamaTsuzura.Common.Api
     , ApiErrorCode(..)
     , DocumentListResponse(..)
     , FolderListResponse(..)
+    , HealthStatus(..)
     , TagListResponse(..)
     )
 import           TamaTsuzura.Common.Auth
@@ -443,8 +444,13 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
                     assertStatusCode 401 resExp
                 _ -> expectationFailure "Expected alice_01 row in database"
 
-    it "rejects registration with 403 Forbidden when RegistrationClosed policy is configured" $
+    it "rejects registration with 403 Forbidden and reports registration_enabled=false on /api/health when RegistrationClosed" $
         withFastTestApp defaultFastAuthConfig { registrationPolicy = RegistrationClosed } $ \ app _ -> do
+            resHealth <- sendRequest app Http.methodGet "/api/health" [] Nothing
+            assertStatusCode 200 resHealth
+            healthBody <- decodeBody resHealth :: IO HealthStatus
+            healthBody `shouldBe` HealthStatus { status = "ok", registrationEnabled = False }
+
             res <- sendRequest app Http.methodPost "/api/auth/register" [] (Just "{\"username\":\"closed_user\",\"password\":\"valid-password-123\"}")
             assertStatusCode 403 res
             err <- decodeBody res :: IO ApiError

@@ -9,6 +9,7 @@ module StaticSpec
 
 import           Control.Exception         (bracket)
 import           Control.Monad             (when)
+import qualified Data.Aeson                as Aeson
 import qualified Data.ByteString           as BS
 import qualified Data.ByteString.Lazy      as LazyBS
 import           Data.Text                 (Text)
@@ -21,6 +22,7 @@ import qualified Network.Wai.Test          as WaiTest
 import qualified System.Directory.OsPath   as DirOS
 import           System.OsPath             (OsPath)
 import qualified System.OsPath             as OS
+import           TamaTsuzura.Common.Api    (HealthStatus(..), healthOk)
 import           TamaTsuzura.Server.App    (mkWarpApplication)
 import           TamaTsuzura.Server.Config
     ( WarpConfig(..)
@@ -139,7 +141,7 @@ staticSpec = describe "Warp development static asset serving" $ do
             -- 4. /api/health passes through untouched to REST API
             resApi <- runWaiRequest app Http.methodGet "/api/health"
             WaiTest.simpleStatus resApi `shouldBe` Http.status200
-            WaiTest.simpleBody resApi `shouldBe` "{\"status\":\"ok\"}"
+            (Aeson.decode (WaiTest.simpleBody resApi) :: Maybe HealthStatus) `shouldBe` Just healthOk
 
             -- 5. Traversal attempts are rejected
             mTraversal <- resolveStaticAssetPath rootDir ["..", "etc", "passwd"]

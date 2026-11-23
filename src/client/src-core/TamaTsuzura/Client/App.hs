@@ -211,7 +211,7 @@ import           TamaTsuzura.Common.Api
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
-    , HealthStatus
+    , HealthStatus(..)
     , ListOffset
     , TagListResponse(..)
     , UpdateDocumentRequest(..)
@@ -913,6 +913,8 @@ data ClientState = ClientState
       -- ^ テーマ・エディタ文字サイズの表示設定
     , displaySettingsOpen          :: !Bool
       -- ^ 表示設定バーを展開中か
+    , registrationEnabled          :: !Bool
+      -- ^ サーバの @GET /api/health@ が報告する新規登録可否フラグ (既定 'True')
     } deriving (Eq, Show)
 
 -- | クライアント MVU ループで処理するアクション。
@@ -1259,6 +1261,7 @@ initialClientState exts =
             , tzOffsetMinutes              = 0
             , displaySettings              = defaultDisplaySettings
             , displaySettingsOpen          = False
+            , registrationEnabled          = True
             }
   where
     toCatalogEntry :: Extension -> ExtensionCatalogEntry
@@ -1434,10 +1437,15 @@ applyAuthSubmitted msgs seqNo submittedMode result state
 
                 nextForm :: AuthFormState
                 nextForm = case state.authState of
-                    AuthUnauthenticated form -> form
-                        { isSubmitting = False
-                        , formError    = Just errText
-                        }
+                    AuthUnauthenticated form ->
+                        let forceLogin :: Bool
+                            forceLogin = not state.registrationEnabled && form.mode == AuthModeRegister
+                        in  form
+                                { mode                 = if forceLogin then AuthModeLogin else form.mode
+                                , passwordConfirmInput = if forceLogin then "" else form.passwordConfirmInput
+                                , isSubmitting         = False
+                                , formError            = Just errText
+                                }
                     _ -> emptyAuthFormState
                         { mode      = submittedMode
                         , formError = Just errText
@@ -1659,11 +1667,25 @@ applyHealthResult ::
     -> Either ApiClientError HealthStatus
     -> ClientState
     -> ClientState
-applyHealthResult _ (Right _health) state =
-    state
-        { connectionStatus = ConnOnline
-        , networkStatus    = NetworkOnline
-        }
+applyHealthResult _ (Right health) state =
+    let nextAuthState :: AuthState
+        nextAuthState = case state.authState of
+            AuthUnauthenticated form
+                | not form.isSubmitting
+                    && not health.registrationEnabled
+                    && form.mode == AuthModeRegister ->
+                    AuthUnauthenticated form
+                        { mode                 = AuthModeLogin
+                        , passwordConfirmInput = ""
+                        , formError            = Nothing
+                        }
+            other -> other
+    in  state
+            { connectionStatus    = ConnOnline
+            , networkStatus       = NetworkOnline
+            , registrationEnabled = health.registrationEnabled
+            , authState           = nextAuthState
+            }
 applyHealthResult msgs (Left err) state =
     let formatted :: Text
         formatted = formatApiClientError msgs err
@@ -2724,7 +2746,8 @@ updateClientCore env action = case action of
     SwitchAuthMode nextMode ->
         modify $ \ st -> case st.authState of
             AuthUnauthenticated form
-                | not form.isSubmitting ->
+                | not form.isSubmitting
+                    && (nextMode /= AuthModeRegister || st.registrationEnabled) ->
                     st
                         { authState = AuthUnauthenticated form
                             { mode                 = nextMode
@@ -2762,8 +2785,15 @@ updateClientCore env action = case action of
                                     , statusNotice = Nothing
                                     }
                                 io (AuthSubmitted seqNo AuthModeLogin <$> loginUser env.apiClient loginReq)
-                    AuthModeRegister ->
-                        case validateRegisterForm env.messages form of
+                    AuthModeRegister
+                        | not st.registrationEnabled ->
+                            updateAuthFormField $ \ f -> f
+                                { mode                 = AuthModeLogin
+                                , passwordConfirmInput = ""
+                                , formError            = Nothing
+                                }
+                        | otherwise ->
+                            case validateRegisterForm env.messages form of
                             Left errMsg ->
                                 updateAuthFormField (\ f -> f { formError = Just errMsg })
                             Right regReq -> do

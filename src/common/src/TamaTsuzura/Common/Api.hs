@@ -79,30 +79,33 @@ import           TamaTsuzura.Common.Validation
 
 -- | ヘルスチェック API (@GET /api/health@) のレスポンス表現。
 -- OpenAPI 仕様 (@docs/api/openapi.yaml@) と一致する JSON 形式を保証する。
-newtype HealthStatus = HealthStatus
-    { status :: Text
+data HealthStatus = HealthStatus
+    { status              :: !Text
       -- ^ サーバ稼働状態を示すステータス文字列 (正常時は @"ok"@)
-    } deriving (Eq)
+    , registrationEnabled :: !Bool
+      -- ^ 新規ユーザー登録 (@POST /api/auth/register@) が許可されているか
+    } deriving (Eq, Show)
 
 instance ToText HealthStatus where
     toText health = health.status
 
-instance Show HealthStatus where
-    show = Txt.unpack . toText
-
 instance ToJSON HealthStatus where
     toJSON health = Aeson.object
-        [ "status" Aeson..= health.status
+        [ "status"               Aeson..= health.status
+        , "registration_enabled" Aeson..= health.registrationEnabled
         ]
 
 instance FromJSON HealthStatus where
     parseJSON = Aeson.withObject "HealthStatus" $ \ obj ->
-        HealthStatus <$> obj Aeson..: "status"
+        HealthStatus
+            <$> obj Aeson..:  "status"
+            <*> obj Aeson..:? "registration_enabled" Aeson..!= True
 
--- | 正常稼働時の標準ヘルスチェック値。
+-- | 正常稼働時の標準ヘルスチェック値 (新規登録許可)。
 healthOk :: HealthStatus
 healthOk = HealthStatus
-    { status = "ok"
+    { status              = "ok"
+    , registrationEnabled = True
     }
 
 -- | 文書一覧 API (@GET /api/documents@) の論理削除ステータスフィルタ。
