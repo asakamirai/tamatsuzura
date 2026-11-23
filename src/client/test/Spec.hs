@@ -147,6 +147,10 @@ import           TamaTsuzura.Client.App
     , isCurrentDocumentDirty
     , isDraftDirty
     , shouldGuardUnload
+    , applyPendingSavesToBulkDocs
+    , defaultDiffLineLimit
+    , defaultPreviewRenderLimit
+    , defaultRevBodyDisplayLimit
     , mergeDraftAfterSave
     , parseDisplayNameInput
     , parseFolderInput
@@ -169,6 +173,7 @@ import           TamaTsuzura.Client.DraftStorage
     , decodeDraftStorageEventJson
     , decodeStoredDraftListJson
     , encodeStoredDraftJson
+    , encodeStoredDraftMetaJson
     , latestStoredDraft
     )
 import           TamaTsuzura.Client.EditorBridge
@@ -200,12 +205,17 @@ import           TamaTsuzura.Client.FileTransfer
     , FilePickResult(..)
     , FileTransferClient(..)
     , ImportedFile(..)
-    , buildExportFileName
+    , buildBulkExportFileName
     , buildBulkExportSpec
+    , buildExportFileName
     , buildExportSpec
+    , decodeBulkBeginJson
     , decodeExportResultJson
     , decodeFilePickResultJson
     , deriveTitleFromFileName
+    , encodeBulkExportDocJson
+    , encodeBulkExportFooter
+    , encodeBulkExportHeader
     , exportMimeType
     , inferDocumentFormatFromFileName
     , prepareImportedDocumentRequest
@@ -347,7 +357,12 @@ import           TamaTsuzura.Common.Document
     , nextRevisionNumber
     , toDocumentSummary
     )
-import           TamaTsuzura.Common.Merge        (ConflictChoice(..), MergeOutcome(..))
+import           TamaTsuzura.Common.Merge
+    ( ConflictBlock(..)
+    , ConflictChoice(..)
+    , MergeOutcome(..)
+    , MergeRegion(..)
+    )
 import           TamaTsuzura.Common.Revision
     ( RestoreRevisionRequest(..)
     , RevisionCompareResponse(..)
@@ -1831,7 +1846,6 @@ spec = do
             -- 2. Per-user extension prefs persistence & cross-user guard
             authBase <- mkAuthenticatedState
             savedExtPrefsRef <- newIORef ([] :: [(UserId, Set.Set ExtensionId)])
-            exportedRef <- newIORef ([] :: [ExportSpec])
             let trashedDoc1 :: Document
                 trashedDoc1 = Document
                     { id        = doc1.id
@@ -1845,42 +1859,43 @@ spec = do
                     , updatedAt = doc1.updatedAt
                     , deletedAt = Just sampleUtcTime
                     }
-            (baseEnv, reqRef, _) <- mkMockClientEnv $ \ req ->
-                case (req.method, req.url) of
-                    (MethodGet, u) | Txt.isInfixOf "status=trashed" u ->
-                        pure $ Right $ HttpResponse 200 $ LazyBS.toStrict $ Aeson.encode DocumentListResponse
-                            { documents = [toDocumentSummary trashedDoc1]
-                            , total     = 1
-                            }
-                    (MethodGet, u) | u == "/api/documents" || Txt.isPrefixOf "/api/documents?" u ->
-                        pure $ Right $ HttpResponse 200 $ LazyBS.toStrict $ Aeson.encode DocumentListResponse
-                            { documents = [toDocumentSummary doc1, toDocumentSummary doc2]
-                            , total     = 2
-                            }
-                    (MethodGet, u) | Txt.isInfixOf "/api/documents/doc-bulk-1" u ->
-                        pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode doc1))))
-                    (MethodGet, u) | Txt.isInfixOf "/api/documents/doc-bulk-2" u ->
-                        pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode doc2))))
-                    (MethodPost, u) | Txt.isSuffixOf "/restore" u ->
-                        pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode doc1))))
-                    (MethodDelete, u) | Txt.isSuffixOf "/permanent" u ->
-                        pure (Right (HttpResponse 204 ""))
-                    (MethodPost, u) | Txt.isSuffixOf "/api/documents" u ->
-                        pure (Right (HttpResponse 201 (LazyBS.toStrict (Aeson.encode doc1))))
-                    (MethodGet, u) | Txt.isInfixOf "/api/tags" u ->
-                        pure (Right (HttpResponse 200 "{\"tags\":[]}"))
-                    (MethodGet, u) | Txt.isInfixOf "/api/folders" u ->
-                        pure (Right (HttpResponse 200 "{\"folders\":[]}"))
-                    _ ->
-                        pure (Right (HttpResponse 200 "{}"))
+            (baseEnv, reqRef, _, _, _, exportedRef) <- mkFullMockClientEnv
+                (\ req ->
+                    case (req.method, req.url) of
+                        (MethodGet, u) | Txt.isInfixOf "status=trashed" u ->
+                            pure $ Right $ HttpResponse 200 $ LazyBS.toStrict $ Aeson.encode DocumentListResponse
+                                { documents = [toDocumentSummary trashedDoc1]
+                                , total     = 1
+                                }
+                        (MethodGet, u) | u == "/api/documents" || Txt.isPrefixOf "/api/documents?" u ->
+                            pure $ Right $ HttpResponse 200 $ LazyBS.toStrict $ Aeson.encode DocumentListResponse
+                                { documents = [toDocumentSummary doc1, toDocumentSummary doc2]
+                                , total     = 2
+                                }
+                        (MethodGet, u) | Txt.isInfixOf "/api/documents/doc-bulk-1" u ->
+                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode doc1))))
+                        (MethodGet, u) | Txt.isInfixOf "/api/documents/doc-bulk-2" u ->
+                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode doc2))))
+                        (MethodPost, u) | Txt.isSuffixOf "/restore" u ->
+                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode doc1))))
+                        (MethodDelete, u) | Txt.isSuffixOf "/permanent" u ->
+                            pure (Right (HttpResponse 204 ""))
+                        (MethodPost, u) | Txt.isSuffixOf "/api/documents" u ->
+                            pure (Right (HttpResponse 201 (LazyBS.toStrict (Aeson.encode doc1))))
+                        (MethodGet, u) | Txt.isInfixOf "/api/tags" u ->
+                            pure (Right (HttpResponse 200 "{\"tags\":[]}"))
+                        (MethodGet, u) | Txt.isInfixOf "/api/folders" u ->
+                            pure (Right (HttpResponse 200 "{\"folders\":[]}"))
+                        _ ->
+                            pure (Right (HttpResponse 200 "{}"))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
 
             let env :: ClientEnv
                 env = baseEnv
                     { offlineStore = baseEnv.offlineStore
                         { putUserExtensionPrefs = \ uid s -> modifyIORef' savedExtPrefsRef (<> [(uid, s)])
-                        }
-                    , fileTransfer = baseEnv.fileTransfer
-                        { exportFile = \ sp -> modifyIORef' exportedRef (<> [sp]) >> pure (Right ())
                         }
                     }
 
@@ -5830,8 +5845,7 @@ spec = do
                 cBob1 :: CachedDocument
                 cBob1 = CachedDocument bobUid (withDocBody (DocumentBody "他ユーザー本文") doc1) t1
             fetchedIdsRef <- newIORef ([] :: [DocumentId])
-            exportsRef <- newIORef ([] :: [ExportSpec])
-            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
+            (baseEnv, _, _, _, _, exportsRef) <- mkFullMockClientEnv (\ _ -> pure (Left "offline")) (pure (Right [])) (pure FilePickCancelled)
             let env :: ClientEnv
                 env = baseEnv
                     { offlineStore = baseEnv.offlineStore
@@ -5840,11 +5854,6 @@ spec = do
                         , getCachedDocument = \ did -> do
                             modifyIORef' fetchedIdsRef (\ xs -> xs <> [did])
                             pure (Right (if did == doc1.id then Just cAuth1 else Nothing))
-                        }
-                    , fileTransfer = baseEnv.fileTransfer
-                        { exportFile = \ exportSpec -> do
-                            modifyIORef' exportsRef (\ xs -> xs <> [exportSpec])
-                            pure (Right ())
                         }
                     }
                 sOffline :: ClientState
@@ -5916,7 +5925,7 @@ spec = do
 
             let envBulkFail :: ClientEnv
                 envBulkFail = env
-                    { offlineStore = env.offlineStore { listCachedDocuments = pure (Left "idb unavailable") }
+                    { offlineStore = env.offlineStore { listCachedDocumentSummaries = pure (Left "idb unavailable") }
                     }
             (sBulkErr, _) <- runActionQueue envBulkFail [RequestBulkExport] sLoadedSum
             sBulkErr.lastError `shouldSatisfy` maybe False (Txt.isInfixOf "idb unavailable")
@@ -7416,6 +7425,284 @@ spec = do
             sApplyTrashed.selectedDocument `shouldBe` Nothing
             fmap (.kind) (Map.lookup docBase.id sApplyTrashed.syncConflicts) `shouldBe` Just ConflictInTrash
 
+    describe "M19 Phase 2: large-doc metadata save, O(N) Markdown inline parser, VDOM pagination/folding, and streaming bulk export" $ do
+        it "encodes metadata-only draft JSON without body and routes metadata edits through scheduleSaveDraftMeta" $ do
+            authState0 <- mkAuthenticatedState
+            uid <- mkSampleUserId "user-alice"
+            docId <- expectRight (mkDocumentId "doc-meta-large")
+            docTitle <- expectRight (mkDocumentTitle "元タイトル")
+            let doc :: Document
+                doc = Document
+                    { id        = docId
+                    , title     = docTitle
+                    , body      = DocumentBody (Txt.replicate 2000 "長い本文テキスト\n")
+                    , format    = FormatMarkdown
+                    , folder    = Nothing
+                    , tags      = emptyTagSet
+                    , revision  = initialRevisionNumber
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleUtcTime
+                    , deletedAt = Nothing
+                    }
+                sd :: StoredDraft
+                sd = toStoredDraft uid doc (draftFromDocument doc) sampleUtcTime
+                metaJson :: Text
+                metaJson = encodeStoredDraftMetaJson sd
+            metaJson `shouldSatisfy` (not . Txt.isInfixOf "\"body\"")
+            metaJson `shouldSatisfy` Txt.isInfixOf "\"titleInput\":\"元タイトル\""
+
+            metaCallsRef <- newIORef (0 :: Int)
+            fullCallsRef <- newIORef (0 :: Int)
+            (envBase, _, _, _, _, _) <- mkFullMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}"))) (pure (Right [])) (pure FilePickCancelled)
+            let envSplit :: ClientEnv
+                envSplit = envBase
+                    { draftStorage = envBase.draftStorage
+                        { scheduleSaveDraft     = \ _ -> modifyIORef' fullCallsRef (+ 1)
+                        , scheduleSaveDraftMeta = \ _ -> modifyIORef' metaCallsRef (+ 1)
+                        }
+                    }
+                sInit :: ClientState
+                sInit = authState0
+                    { selectedDocument = Just doc
+                    , draft            = draftFromDocument doc
+                    }
+            (s1, _) <- runActionQueue envSplit [UpdateDraftTitle "新タイトル", UpdateDraftFolder "notes", UpdateDraftTags "tag1"] sInit
+            s1.draftMetaDirty `shouldBe` True
+            readIORef metaCallsRef >>= (`shouldBe` 3)
+            readIORef fullCallsRef >>= (`shouldBe` 0)
+
+        it "handles adversarial unclosed backticks, delimiters, brackets, and angle brackets in linear time without dropping valid links" $ do
+            let manyTicks :: Text
+                manyTicks = Txt.concat ["a" <> Txt.replicate k "`" | k <- [1 :: Int .. 80]]
+                manyStars :: Text
+                manyStars = Txt.replicate 1500 "* a "
+                manyOpenBrackets :: Text
+                manyOpenBrackets = Txt.replicate 1500 "[" <> "tail"
+                manyNestedBrackets :: Text
+                manyNestedBrackets = Txt.replicate 1500 "[" <> "a](https://example.com)"
+                manyAngles :: Text
+                manyAngles = Txt.replicate 3000 "<"
+                nestedLinks :: Text
+                nestedLinks = Txt.replicate 200 "[" <> "x](https://example.com)" <> Txt.replicate 199 "](https://example.com)"
+            parseInlines manyTicks `shouldBe` [InlineText manyTicks]
+            parseInlines manyStars `shouldBe` [InlineText manyStars]
+            parseInlines manyOpenBrackets `shouldBe` [InlineText manyOpenBrackets]
+            parseInlines manyAngles `shouldBe` [InlineText manyAngles]
+            -- Trailing valid link after many unclosed '[' MUST still parse as InlineLink (no false negatives)
+            [() | InlineLink{} <- parseInlines manyNestedBrackets] `shouldSatisfy` (not . null)
+            -- Nested links stay linear and produce valid output
+            parseInlines nestedLinks `shouldSatisfy` (not . null)
+            parseInlines "**bold *nested*** and `code` and [link](https://example.com)" `shouldSatisfy` (not . null)
+
+        it "folds long MergeClean regions, cycles JumpToNextUnresolvedConflict, and expands preview/revision/diff limits" $ do
+            authState0 <- mkAuthenticatedState
+            uid <- mkSampleUserId "user-alice"
+            docId <- expectRight (mkDocumentId "doc-merge-fold")
+            docTitle <- expectRight (mkDocumentTitle "タイトル")
+            let cleanBlock :: [Text]
+                cleanBlock = map (\ i -> "line-" <> Txt.pack (show i) <> "\n") [1 :: Int .. 20]
+                cb0 :: ConflictBlock
+                cb0 = ConflictBlock 0 ["b0\n"] ["o0\n"] ["t0\n"]
+                cb1 :: ConflictBlock
+                cb1 = ConflictBlock 1 ["b1\n"] ["o1\n"] ["t1\n"]
+                outcome :: MergeOutcome
+                outcome = MergeOutcome
+                    { regions       = [MergeClean cleanBlock, MergeConflict cb0, MergeClean cleanBlock, MergeConflict cb1]
+                    , hasConflicts  = True
+                    , conflictCount = 2
+                    }
+                docSrv :: Document
+                docSrv = Document
+                    { id        = docId
+                    , title     = docTitle
+                    , body      = DocumentBody "body"
+                    , format    = FormatMarkdown
+                    , folder    = Nothing
+                    , tags      = emptyTagSet
+                    , revision  = initialRevisionNumber
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleUtcTime
+                    , deletedAt = Nothing
+                    }
+                ps :: PendingSyncSave
+                ps = PendingSyncSave
+                    { docId         = docSrv.id
+                    , ownerId       = uid
+                    , isLocalCreate = False
+                    , title         = docSrv.title
+                    , body          = docSrv.body
+                    , format        = docSrv.format
+                    , folder        = docSrv.folder
+                    , tags          = docSrv.tags
+                    , baseRevision  = docSrv.revision
+                    , baseUpdatedAt = Just docSrv.updatedAt
+                    , baseMetadata  = Nothing
+                    , queuedAt      = sampleLaterUtcTime
+                    }
+                ms :: MergeSession
+                ms = MergeSession
+                    { docId                 = docSrv.id
+                    , baseRevision          = docSrv.revision
+                    , baseTitle             = docSrv.title
+                    , baseFormat            = docSrv.format
+                    , serverDocument        = docSrv
+                    , localSave             = ps
+                    , baseBody              = docSrv.body
+                    , mergeOutcome          = outcome
+                    , choices               = Map.empty
+                    , metadataChoices       = Map.empty
+                    , isSavingMerge         = False
+                    , expandedCleanRegions  = Set.empty
+                    , lastJumpedConflictIdx = Nothing
+                    }
+                sMerge :: ClientState
+                sMerge = authState0 { conflictMerge = Just (MergeReady ms) }
+            (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            let htmlFolded :: Text
+                htmlFolded = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sMerge (viewClient jaMessages sMerge)))
+            htmlFolded `shouldSatisfy` Txt.isInfixOf (jaMessages.mergeCleanFoldedPrefix <> "14" <> jaMessages.mergeCleanFoldedSuffix)
+            htmlFolded `shouldSatisfy` Txt.isInfixOf jaMessages.mergeActionNextConflict
+
+            (sExp, _) <- runActionQueue env0 [ToggleMergeCleanRegion 0] sMerge
+            case sExp.conflictMerge of
+                Just (MergeReady msExp) -> Set.member 0 msExp.expandedCleanRegions `shouldBe` True
+                other -> expectationFailure ("Expected MergeReady, got: " <> show other)
+            (sJump1, _) <- runActionQueue env0 [JumpToNextUnresolvedConflict] sExp
+            (sJump2, _) <- runActionQueue env0 [JumpToNextUnresolvedConflict] sJump1
+            (sJump3, _) <- runActionQueue env0 [JumpToNextUnresolvedConflict] sJump2
+            case (sJump1.conflictMerge, sJump2.conflictMerge, sJump3.conflictMerge) of
+                (Just (MergeReady m1), Just (MergeReady m2), Just (MergeReady m3)) -> do
+                    m1.lastJumpedConflictIdx `shouldBe` Just 0
+                    m2.lastJumpedConflictIdx `shouldBe` Just 1
+                    m3.lastJumpedConflictIdx `shouldBe` Just 0
+                _ -> expectationFailure "Expected MergeReady for jump sequence"
+
+            (sExpanded, _) <- runActionQueue env0
+                [ ExpandPreviewBlocks False
+                , ExpandRevisionBody False
+                , ExpandRevisionDiff False
+                ]
+                sMerge
+            sExpanded.previewRenderLimit `shouldBe` (defaultPreviewRenderLimit * 2)
+            sExpanded.revisionHistory.bodyDisplayLimit `shouldBe` (defaultRevBodyDisplayLimit * 2)
+            sExpanded.revisionHistory.diffLineLimit `shouldBe` (defaultDiffLineLimit * 2)
+
+            (sAllExpanded, _) <- runActionQueue env0
+                [ ExpandPreviewBlocks True
+                , ExpandRevisionBody True
+                , ExpandRevisionDiff True
+                ]
+                sExpanded
+            sAllExpanded.previewRenderLimit `shouldBe` maxBound
+            sAllExpanded.revisionHistory.bodyDisplayLimit `shouldBe` maxBound
+            sAllExpanded.revisionHistory.diffLineLimit `shouldBe` maxBound
+
+            -- CancelBulkExport and 401 session expiry both invoke abortBulkExport on active handle
+            abortedRef <- newIORef ([] :: [Int])
+            let envAbort :: ClientEnv
+                envAbort = env0
+                    { fileTransfer = env0.fileTransfer
+                        { abortBulkExport = \ h -> modifyIORef' abortedRef (<> [h])
+                        }
+                    }
+                sExporting :: ClientState
+                sExporting = authState0 { isBulkExporting = True, bulkExportHandle = Just 42 }
+            (sCancelled, _) <- runActionQueue envAbort [CancelBulkExport] sExporting
+            sCancelled.bulkExportHandle `shouldBe` Nothing
+            readIORef abortedRef >>= (`shouldBe` [42])
+            (sExpired, _) <- runActionQueue envAbort [BulkExportDocLoaded 1 0 99 0 1 [] [] (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing)))] (authState0 { isBulkExporting = True, bulkExportHandle = Just 99 })
+            sExpired.bulkExportHandle `shouldBe` Nothing
+            readIORef abortedRef >>= (`shouldBe` [42, 99])
+
+        it "streams bulk export JSON with pendingSaves overlaid and local-* documents included" $ do
+            decodeBulkBeginJson "{\"ok\":true,\"handle\":7}" `shouldBe` Right 7
+            decodeBulkBeginJson "{\"ok\":false,\"error\":\"boom\"}" `shouldBe` Left "boom"
+
+            authState0 <- mkAuthenticatedState
+            uid <- mkSampleUserId "user-alice"
+            srvId <- expectRight (mkDocumentId "doc-bulk-srv")
+            srvTitle <- expectRight (mkDocumentTitle "サーバ旧題")
+            pendingTitle <- expectRight (mkDocumentTitle "未同期新題")
+            localId <- expectRight (mkDocumentId "local-unsynced-1")
+            localTitle <- expectRight (mkDocumentTitle "ローカル新規文書")
+            let srvDoc :: Document
+                srvDoc = Document
+                    { id        = srvId
+                    , title     = srvTitle
+                    , body      = DocumentBody "server-old-body"
+                    , format    = FormatMarkdown
+                    , folder    = Nothing
+                    , tags      = emptyTagSet
+                    , revision  = initialRevisionNumber
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleUtcTime
+                    , deletedAt = Nothing
+                    }
+                pendingOverlay :: PendingSyncSave
+                pendingOverlay = PendingSyncSave
+                    { docId         = srvDoc.id
+                    , ownerId       = uid
+                    , isLocalCreate = False
+                    , title         = pendingTitle
+                    , body          = DocumentBody "unsynced-updated-body"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , baseRevision  = srvDoc.revision
+                    , baseUpdatedAt = Just srvDoc.updatedAt
+                    , baseMetadata  = Nothing
+                    , queuedAt      = sampleLaterUtcTime
+                    }
+                pendingLocal :: PendingSyncSave
+                pendingLocal = PendingSyncSave
+                    { docId         = localId
+                    , ownerId       = uid
+                    , isLocalCreate = True
+                    , title         = localTitle
+                    , body          = DocumentBody "local-only-body"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , baseRevision  = initialRevisionNumber
+                    , baseUpdatedAt = Nothing
+                    , baseMetadata  = Nothing
+                    , queuedAt      = sampleLaterUtcTime
+                    }
+                pendingMap :: Map.Map DocumentId PendingSyncSave
+                pendingMap = Map.fromList [(srvDoc.id, pendingOverlay), (localId, pendingLocal)]
+                mergedDocs :: [Document]
+                mergedDocs = applyPendingSavesToBulkDocs uid pendingMap [srvDoc]
+            length mergedDocs `shouldBe` 2
+            any (\ d -> d.id == srvDoc.id && d.body == DocumentBody "unsynced-updated-body") mergedDocs `shouldBe` True
+            any (\ d -> d.id == localId && d.body == DocumentBody "local-only-body") mergedDocs `shouldBe` True
+
+            let pageResp :: DocumentListResponse
+                pageResp = DocumentListResponse [toDocumentSummary srvDoc] 1
+            (envBulk, _, _, _, _, exportsRef) <-
+                mkFullMockClientEnv
+                    (\ req ->
+                        if Txt.isInfixOf "/api/documents?" req.url
+                            then pure (Right (HttpResponse 200 (encodeStrict pageResp)))
+                            else pure (Right (HttpResponse 200 (encodeStrict srvDoc)))
+                    )
+                    (pure (Right []))
+                    (pure FilePickCancelled)
+            let sBulk :: ClientState
+                sBulk = authState0 { pendingSaves = pendingMap }
+            (sDone, _) <- runActionQueue envBulk [RequestBulkExport] sBulk
+            sDone.isBulkExporting `shouldBe` False
+            sDone.lastError `shouldBe` Nothing
+            exports <- readIORef exportsRef
+            case exports of
+                [exportedSpec] -> do
+                    exportedSpec.content `shouldSatisfy` Txt.isInfixOf "unsynced-updated-body"
+                    exportedSpec.content `shouldSatisfy` Txt.isInfixOf "local-only-body"
+                    exportedSpec.content `shouldSatisfy` Txt.isInfixOf "\"document_count\":2"
+                    case Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 exportedSpec.content) :: Either String Aeson.Value of
+                        Right _  -> pure ()
+                        Left err -> expectationFailure ("Invalid streamed bulk export JSON: " <> err)
+                other -> expectationFailure ("Expected 1 exported bulk file, got: " <> show (length other))
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -7615,6 +7902,7 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
     savedDraftsRef <- newIORef []
     deletedIdsRef <- newIORef []
     exportsRef <- newIORef []
+    bulkStreamRef <- newIORef (1 :: Int, Map.empty :: Map.Map Int (Text, [Text], Int))
     let transport :: HttpTransport
         transport = HttpTransport $ \ req -> do
             modifyIORef' reqRef (\ xs -> xs <> [req])
@@ -7629,6 +7917,7 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
         storage :: DraftStorage
         storage = DraftStorage
             { scheduleSaveDraft     = \ sd -> modifyIORef' savedDraftsRef (\ xs -> xs <> [sd])
+            , scheduleSaveDraftMeta = \ sd -> modifyIORef' savedDraftsRef (\ xs -> xs <> [sd])
             , saveDraftImmediately  = \ sd -> modifyIORef' savedDraftsRef (\ xs -> xs <> [sd])
             , setActiveDraftContext = \ _ -> pure ()
             , deleteStoredDraft     = \ did -> modifyIORef' deletedIdsRef (\ xs -> xs <> [did])
@@ -7641,6 +7930,38 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
                 modifyIORef' exportsRef (\ xs -> xs <> [exportSpec])
                 pure (Right ())
             , pickImportFile = pickFileIo
+            , beginBulkExport = \ exportedAt -> do
+                (nextH, active) <- readIORef bulkStreamRef
+                let fName :: Text
+                    fName = buildBulkExportFileName exportedAt
+                    hdr :: Text
+                    hdr = encodeBulkExportHeader exportedAt
+                writeIORef bulkStreamRef (nextH + 1, Map.insert nextH (fName, [hdr], 0) active)
+                pure (Right nextH)
+            , appendBulkExportDoc = \ h doc -> do
+                (nextH, active) <- readIORef bulkStreamRef
+                case Map.lookup h active of
+                    Nothing -> pure (Left "Bulk export session not found")
+                    Just (fName, chunks, cnt) -> do
+                        let sep :: [Text]
+                            sep = ["," | cnt > 0]
+                            nextChunks :: [Text]
+                            nextChunks = chunks <> sep <> [encodeBulkExportDocJson doc]
+                        writeIORef bulkStreamRef (nextH, Map.insert h (fName, nextChunks, cnt + 1) active)
+                        pure (Right ())
+            , finishBulkExport = \ h docCnt -> do
+                (nextH, active) <- readIORef bulkStreamRef
+                case Map.lookup h active of
+                    Nothing -> pure (Left "Bulk export session not found")
+                    Just (fName, chunks, _) -> do
+                        writeIORef bulkStreamRef (nextH, Map.delete h active)
+                        let fullJson :: Text
+                            fullJson = Txt.concat (chunks <> [encodeBulkExportFooter docCnt])
+                        modifyIORef' exportsRef (\ xs -> xs <> [ExportSpec fName "application/json;charset=utf-8" fullJson])
+                        pure (Right ())
+            , abortBulkExport = \ h -> do
+                (nextH, active) <- readIORef bulkStreamRef
+                writeIORef bulkStreamRef (nextH, Map.delete h active)
             }
 
         env :: ClientEnv

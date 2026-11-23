@@ -201,6 +201,16 @@ data UiMessages = UiMessages
       -- ^ 全競合へローカル採用を一括設定するボタンラベル
     , mergeActionAllTheirs       :: !Text
       -- ^ 全競合へサーバ採用を一括設定するボタンラベル
+    , mergeActionNextConflict    :: !Text
+      -- ^ 次の未解決競合カードへスクロール移動するボタンラベル
+    , mergeCleanFoldedPrefix     :: !Text
+      -- ^ 折りたたみ中の無競合行ブロック表示の接頭辞
+    , mergeCleanFoldedSuffix     :: !Text
+      -- ^ 折りたたみ中の無競合行ブロック表示の接尾辞
+    , mergeActionExpandClean     :: !Text
+      -- ^ 折りたたみ中の無競合ブロックを展開するボタンラベル
+    , mergeActionCollapseClean   :: !Text
+      -- ^ 展開済みの無競合ブロックを折りたたむボタンラベル
     , mergeChoiceOurs            :: !Text
       -- ^ 競合ブロックでローカルを採用するボタンラベル
     , mergeChoiceTheirs          :: !Text
@@ -247,6 +257,16 @@ data UiMessages = UiMessages
       -- ^ 未解決の競合ブロックが残っている場合のエラー文言
     , historyDiffEmpty           :: !Text
       -- ^ 親リビジョンからの本文差分が空のときの案内文言
+    , revBodyTruncatedNotice     :: !Text
+      -- ^ 大容量リビジョン本文の先頭表示制限案内
+    , diffTruncatedNotice        :: !Text
+      -- ^ 大容量差分の表示行数制限案内
+    , previewTruncatedNotice     :: !Text
+      -- ^ 大容量 Markdown プレビューのブロック表示制限案内
+    , actionShowMoreContent      :: !Text
+      -- ^ 制限中のコンテンツをさらに表示するボタンラベル
+    , actionShowAllContent       :: !Text
+      -- ^ 制限中のコンテンツをすべて表示するボタンラベル
     , historyTrashedRestoreHint  :: !Text
       -- ^ ゴミ箱内文書でリビジョン復元が不可である旨の案内
     , historyCurrentVersionHint  :: !Text
@@ -830,6 +850,11 @@ jaMessages = UiMessages
     , mergeUnresolvedPrefix      = "未解決の競合: "
     , mergeActionAllOurs         = "すべてローカルを採用"
     , mergeActionAllTheirs       = "すべてサーバを採用"
+    , mergeActionNextConflict    = "次の未解決競合へ"
+    , mergeCleanFoldedPrefix     = "… 他 "
+    , mergeCleanFoldedSuffix     = " 行を折りたたみ中"
+    , mergeActionExpandClean     = "展開"
+    , mergeActionCollapseClean   = "折りたたむ"
     , mergeChoiceOurs            = "ローカルを採用"
     , mergeChoiceTheirs          = "サーバを採用"
     , mergeChoiceBothOursFirst   = "両方 (ローカル→サーバ)"
@@ -853,6 +878,11 @@ jaMessages = UiMessages
     , noticeMergeReloaded        = "マージ中にサーバ側で別の更新がありました。編集内容を保持したまま最新版で再マージしました。内容を確認して再度保存してください。"
     , errMergeUnresolved         = "未解決の競合箇所が残っています。すべての競合ブロックで採用方針を選択してください。"
     , historyDiffEmpty           = "前の版からの本文差分はありません（タイトル・形式のみの変更、または空本文です）。"
+    , revBodyTruncatedNotice     = "大容量本文のため先頭のみ表示しています。"
+    , diffTruncatedNotice        = "大容量差分のため先頭の一部行のみ表示しています。"
+    , previewTruncatedNotice     = "大容量文書のため先頭ブロックのみ描画しています。"
+    , actionShowMoreContent      = "さらに表示"
+    , actionShowAllContent       = "すべて表示"
     , historyTrashedRestoreHint  = "ゴミ箱内の文書は過去リビジョンへ復元できません。先に文書を復元してください。"
     , historyCurrentVersionHint  = "現在表示中の最新リビジョンです。"
     , confirmRestoreRevTitle     = "過去のリビジョンへ復元しますか？"

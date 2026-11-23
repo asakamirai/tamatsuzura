@@ -384,6 +384,7 @@ class TamaTsuzuraDraftStorageBridge {
     this.listeners = new Set();
     this.pendingTimers = new Map();
     this.pendingRecords = new Map();
+    this.docWriteGen = new Map();
     this.activeDraftContext = null;
     this.shouldGuardUnload = false;
 
@@ -523,6 +524,169 @@ class TamaTsuzuraDraftStorageBridge {
     );
   }
 
+  bumpDocWriteGen(docId) {
+    const next = (this.docWriteGen.get(docId) || 0) + 1;
+    this.docWriteGen.set(docId, next);
+    return next;
+  }
+
+  resolveBodyForMetaSave(docId) {
+    const pending = this.pendingRecords.get(docId);
+    if (pending && !pending.__needsBodyLookup && typeof pending.body === "string") {
+      return pending.body;
+    }
+    const editor =
+      typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
+    if (editor && editor.view && editor.currentDocId === docId) {
+      try {
+        return editor.view.state.doc.toString();
+      } catch (_err) {
+        // Fall through to pendingSync
+      }
+    }
+    if (
+      editor &&
+      editor.pendingSync &&
+      editor.pendingSync.docId === docId &&
+      typeof editor.pendingSync.body === "string"
+    ) {
+      return editor.pendingSync.body;
+    }
+    return null;
+  }
+
+  readExistingDraftBody(docId) {
+    return this.openDb()
+      .then(
+        (db) =>
+          new Promise((resolve) => {
+            const tx = db.transaction([DRAFTS_STORE, CACHED_DOCS_STORE], "readonly");
+            const draftReq = tx.objectStore(DRAFTS_STORE).get(docId);
+            draftReq.onsuccess = () => {
+              const row = draftReq.result;
+              if (row && typeof row.body === "string") {
+                resolve(row.body);
+                return;
+              }
+              const cacheReq = tx.objectStore(CACHED_DOCS_STORE).get(docId);
+              cacheReq.onsuccess = () => {
+                const cached = cacheReq.result;
+                if (cached && cached.document && typeof cached.document.body === "string") {
+                  resolve(cached.document.body);
+                } else {
+                  resolve(null);
+                }
+              };
+              cacheReq.onerror = () => resolve(null);
+            };
+            draftReq.onerror = () => resolve(null);
+          })
+      )
+      .catch(() => null);
+  }
+
+  scheduleSaveMeta(metaJson, debounceMs) {
+    let meta;
+    try {
+      meta = JSON.parse(metaJson);
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error("[tamatsuzura] Invalid draft metadata JSON:", err);
+      this.emit({ type: "draftSaveFailed", docId: "", error: msg });
+      return;
+    }
+
+    if (!meta || typeof meta.docId !== "string" || meta.docId.length === 0) {
+      return;
+    }
+
+    const docId = meta.docId;
+    const myGen = this.bumpDocWriteGen(docId);
+    const resolvedBody = this.resolveBodyForMetaSave(docId);
+    if (this.activeDraftContext && this.activeDraftContext.docId === docId) {
+      this.activeDraftContext = {
+        ...this.activeDraftContext,
+        ...meta,
+      };
+    }
+
+    const record = {
+      ...meta,
+      body: resolvedBody !== null ? resolvedBody : "",
+      __needsBodyLookup: resolvedBody === null,
+    };
+
+    this.cancelPending(docId);
+    this.pendingRecords.set(docId, record);
+
+    const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+    const delay = !isHidden && typeof debounceMs === "number" && debounceMs > 0 ? debounceMs : 0;
+    const executeWrite = () => {
+      this.pendingTimers.delete(docId);
+      const latest = this.pendingRecords.get(docId);
+      if (!latest || this.docWriteGen.get(docId) !== myGen) {
+        return;
+      }
+      this.pendingRecords.delete(docId);
+      const finalizeRecord = async () => {
+        const cleanRecord = { ...latest };
+        const needsLookup = Boolean(cleanRecord.__needsBodyLookup);
+        delete cleanRecord.__needsBodyLookup;
+        if (needsLookup) {
+          const liveNow = this.resolveBodyForMetaSave(docId);
+          if (liveNow !== null) {
+            cleanRecord.body = liveNow;
+          } else {
+            const storedBody = await this.readExistingDraftBody(docId);
+            if (storedBody === null) {
+              return null;
+            }
+            cleanRecord.body = storedBody;
+          }
+        }
+        if (this.docWriteGen.get(docId) !== myGen) {
+          return null;
+        }
+        return cleanRecord;
+      };
+      finalizeRecord()
+        .then((cleanRecord) => {
+          if (!cleanRecord) {
+            return false;
+          }
+          return this.writeRecord(cleanRecord).then(() => true);
+        })
+        .then((didWrite) => {
+          if (didWrite && this.docWriteGen.get(docId) === myGen && !this.pendingRecords.has(docId)) {
+            this.emit({
+              type: "draftSaved",
+              docId,
+              savedAt: latest.savedAt,
+            });
+          }
+        })
+        .catch((err) => {
+          if (this.docWriteGen.get(docId) !== myGen) {
+            return;
+          }
+          const msg = err && err.message ? String(err.message) : String(err);
+          console.error("[tamatsuzura] Failed to persist draft metadata:", err);
+          this.emit({
+            type: "draftSaveFailed",
+            docId,
+            error: msg,
+          });
+        });
+    };
+
+    if (delay === 0) {
+      this.flushPending();
+    } else {
+      const timer = setTimeout(executeWrite, delay);
+      this.pendingTimers.set(docId, timer);
+    }
+  }
+
   scheduleSave(draftJson, debounceMs) {
     let record;
     try {
@@ -539,6 +703,7 @@ class TamaTsuzuraDraftStorageBridge {
     }
 
     const docId = record.docId;
+    this.bumpDocWriteGen(docId);
     this.cancelPending(docId);
     this.pendingRecords.set(docId, record);
 
@@ -587,6 +752,9 @@ class TamaTsuzuraDraftStorageBridge {
       return;
     }
     const records = Array.from(this.pendingRecords.values());
+    for (const record of records) {
+      this.bumpDocWriteGen(record.docId);
+    }
     for (const timer of this.pendingTimers.values()) {
       clearTimeout(timer);
     }
@@ -616,10 +784,40 @@ class TamaTsuzuraDraftStorageBridge {
         settled = true;
         emitFlushFailed(err);
       };
-      const tx = db.transaction(DRAFTS_STORE, "readwrite");
+      const tx = db.transaction([DRAFTS_STORE, CACHED_DOCS_STORE], "readwrite");
       const store = tx.objectStore(DRAFTS_STORE);
+      const cacheStore = tx.objectStore(CACHED_DOCS_STORE);
       for (const record of records) {
-        store.put(record);
+        const cleanRecord = { ...record };
+        const needsLookup = Boolean(cleanRecord.__needsBodyLookup);
+        delete cleanRecord.__needsBodyLookup;
+        if (!needsLookup) {
+          store.put(cleanRecord);
+        } else {
+          const liveNow = this.resolveBodyForMetaSave(cleanRecord.docId);
+          if (liveNow !== null) {
+            cleanRecord.body = liveNow;
+            store.put(cleanRecord);
+          } else {
+            const draftReq = store.get(cleanRecord.docId);
+            draftReq.onsuccess = () => {
+              const existing = draftReq.result;
+              if (existing && typeof existing.body === "string") {
+                cleanRecord.body = existing.body;
+                store.put(cleanRecord);
+                return;
+              }
+              const cacheReq = cacheStore.get(cleanRecord.docId);
+              cacheReq.onsuccess = () => {
+                const cached = cacheReq.result;
+                if (cached && cached.document && typeof cached.document.body === "string") {
+                  cleanRecord.body = cached.document.body;
+                  store.put(cleanRecord);
+                }
+              };
+            };
+          }
+        }
       }
       tx.oncomplete = () => {
         if (settled) {
@@ -661,6 +859,7 @@ class TamaTsuzuraDraftStorageBridge {
     if (typeof docId !== "string" || docId.length === 0) {
       return Promise.resolve();
     }
+    this.bumpDocWriteGen(docId);
     this.cancelPending(docId);
     return this.openDb()
       .then(
@@ -698,6 +897,87 @@ class TamaTsuzuraDraftStorageBridge {
 }
 
 class TamaTsuzuraFileTransferBridge {
+  constructor() {
+    this.bulkExports = new Map();
+    this.nextBulkHandle = 1;
+  }
+
+  beginBulkExport(fileName, headerChunk) {
+    try {
+      if (typeof Blob === "undefined" || typeof URL === "undefined" || typeof document === "undefined") {
+        return JSON.stringify({ ok: false, error: "Browser download API is unavailable" });
+      }
+      const handle = this.nextBulkHandle++;
+      this.bulkExports.set(handle, {
+        fileName: fileName || "tamatsuzura-backup.json",
+        chunks: [typeof headerChunk === "string" ? headerChunk : ""],
+        docCount: 0,
+      });
+      return JSON.stringify({ ok: true, handle });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
+  appendBulkExportChunk(handle, docJson) {
+    try {
+      const entry = this.bulkExports.get(handle);
+      if (!entry) {
+        return JSON.stringify({ ok: false, error: "Bulk export session not found" });
+      }
+      if (entry.docCount > 0) {
+        entry.chunks.push(",");
+      }
+      entry.chunks.push(typeof docJson === "string" ? docJson : "null");
+      entry.docCount += 1;
+      return JSON.stringify({ ok: true });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
+  finishBulkExport(handle, footerChunk) {
+    const entry = this.bulkExports.get(handle);
+    this.bulkExports.delete(handle);
+    if (!entry) {
+      return JSON.stringify({ ok: false, error: "Bulk export session not found" });
+    }
+    try {
+      entry.chunks.push(typeof footerChunk === "string" ? footerChunk : "]}");
+      const blob = new Blob(entry.chunks, { type: "application/json;charset=utf-8" });
+      entry.chunks.length = 0;
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = objectUrl;
+      anchor.download = entry.fileName;
+      anchor.style.display = "none";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL(objectUrl);
+        } catch (_err) {
+          // Ignore cleanup failure
+        }
+      }, 1000);
+      return JSON.stringify({ ok: true });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
+  abortBulkExport(handle) {
+    const entry = this.bulkExports.get(handle);
+    if (entry) {
+      entry.chunks.length = 0;
+      this.bulkExports.delete(handle);
+    }
+  }
+
   exportTextFile(fileName, mimeType, content) {
     try {
       if (typeof Blob === "undefined" || typeof URL === "undefined" || typeof document === "undefined") {

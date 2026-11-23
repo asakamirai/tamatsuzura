@@ -40,6 +40,10 @@ module TamaTsuzura.Client.App
     , MetadataField(..)
     , MetadataChoice(..)
     , MergeSession(..)
+    , defaultPreviewRenderLimit
+    , defaultRevBodyDisplayLimit
+    , defaultDiffLineLimit
+    , applyPendingSavesToBulkDocs
     , initialMergeMetadataChoices
     , resolveMergeMetadata
     , ConflictMergeState(..)
@@ -170,7 +174,6 @@ import           TamaTsuzura.Client.FileTransfer
     , FileTransferClient(..)
     , ImportedFile(..)
     , browserFileTransferClient
-    , buildBulkExportSpec
     , buildExportSpec
     , prepareImportedDocumentRequest
     )
@@ -289,8 +292,10 @@ import           TamaTsuzura.Common.Document
     , validateDocumentBody
     )
 import           TamaTsuzura.Common.Merge
-    ( ConflictChoice(..)
+    ( ConflictBlock(..)
+    , ConflictChoice(..)
     , MergeOutcome(..)
+    , MergeRegion(..)
     , mergeThreeWay
     , resolveMergeOutcome
     )
@@ -764,7 +769,23 @@ data RevisionHistoryState = RevisionHistoryState
       -- ^ 取得済みの任意 2 版比較レスポンス
     , confirmRestoreRev :: !(Maybe RevisionNumber)
       -- ^ 復元確認モーダル表示中の対象リビジョン番号
+    , bodyDisplayLimit  :: !Int
+      -- ^ 大容量リビジョン本文の初期表示文字数上限 (VDOM 負荷軽減用)
+    , diffLineLimit     :: !Int
+      -- ^ 大容量差分の初期表示行数上限 (VDOM 負荷軽減用)
     } deriving (Eq, Show)
+
+-- | 大容量 Markdown プレビューの既定初期描画ブロック数上限。
+defaultPreviewRenderLimit :: Int
+defaultPreviewRenderLimit = 250
+
+-- | 大容量リビジョン本文の既定初期表示文字数上限。
+defaultRevBodyDisplayLimit :: Int
+defaultRevBodyDisplayLimit = 50000
+
+-- | 大容量統一差分の既定初期表示行数上限。
+defaultDiffLineLimit :: Int
+defaultDiffLineLimit = 400
 
 -- | 閉じた状態の初期リビジョン履歴状態。
 emptyRevisionHistoryState :: RevisionHistoryState
@@ -787,6 +808,8 @@ emptyRevisionHistoryState = RevisionHistoryState
     , isLoadingCompare  = False
     , compareResult     = Nothing
     , confirmRestoreRev = Nothing
+    , bodyDisplayLimit  = defaultRevBodyDisplayLimit
+    , diffLineLimit     = defaultDiffLineLimit
     }
 
 -- | 履歴パネルを閉じ、進行中の非同期応答を無効化するよう世代番号を進めて初期化する。
@@ -819,28 +842,32 @@ data MetadataChoice
 
 -- | 3-way マージ手動解決セッションの確定状態。
 data MergeSession = MergeSession
-    { docId           :: !DocumentId
+    { docId                 :: !DocumentId
       -- ^ マージ対象文書 ID
-    , baseRevision    :: !RevisionNumber
+    , baseRevision          :: !RevisionNumber
       -- ^ 共通祖先リビジョン番号
-    , baseTitle       :: !DocumentTitle
+    , baseTitle             :: !DocumentTitle
       -- ^ 共通祖先リビジョンのタイトル (メタデータ競合 UI の BASE 表示および一括選択時の未変更保護用)
-    , baseFormat      :: !DocumentFormat
+    , baseFormat            :: !DocumentFormat
       -- ^ 共通祖先リビジョンのフォーマット種別 (メタデータ競合 UI の BASE 表示および一括選択時の未変更保護用)
-    , serverDocument  :: !Document
+    , serverDocument        :: !Document
       -- ^ サーバ側の最新文書スナップショット (@base_revision@ 基準)
-    , localSave       :: !PendingSyncSave
+    , localSave             :: !PendingSyncSave
       -- ^ 競合退避されたローカル変更
-    , baseBody        :: !DocumentBody
+    , baseBody              :: !DocumentBody
       -- ^ 共通祖先リビジョンの再構成済み本文
-    , mergeOutcome    :: !MergeOutcome
+    , mergeOutcome          :: !MergeOutcome
       -- ^ 純粋 3-way マージ ('mergeThreeWay') の構造化結果
-    , choices         :: !(Map Int ConflictChoice)
+    , choices               :: !(Map Int ConflictChoice)
       -- ^ 競合ブロックインデックスごとの選択済み解決方針
-    , metadataChoices :: !(Map MetadataField MetadataChoice)
+    , metadataChoices       :: !(Map MetadataField MetadataChoice)
       -- ^ メタデータ項目ごとの採用方針 (未選択項目は既定でローカル側を採用)
-    , isSavingMerge   :: !Bool
+    , isSavingMerge         :: !Bool
       -- ^ マージ結果保存 (@PUT@) 実行中フラグ
+    , expandedCleanRegions  :: !(Set Int)
+      -- ^ 展開表示している無競合 ('MergeClean') 領域のインデックス集合
+    , lastJumpedConflictIdx :: !(Maybe Int)
+      -- ^ 「次の未解決競合へ」で直近ジャンプした競合ブロック番号
     } deriving (Eq, Show)
 
 -- | 共通祖先リビジョン ('RevisionDetail') とローカル編集開始時のメタデータスナップショットから、
@@ -964,6 +991,8 @@ data ClientState = ClientState
       -- ^ 一括エクスポートのキャンセル・世代管理用単調増加番号
     , bulkExportProgress           :: !(Maybe (Int, Int))
       -- ^ 一括エクスポートの進捗 (完了件数, 総件数)
+    , bulkExportHandle             :: !(Maybe Int)
+      -- ^ 進行中のストリーミング一括エクスポート JS ハンドル (キャンセル・異常終了時の解放用)
     , isBulkTrashMutating          :: !Bool
       -- ^ ゴミ箱一括復元・一括完全削除実行中フラグ
     , confirmEmptyTrash            :: !Bool
@@ -1006,6 +1035,8 @@ data ClientState = ClientState
       -- ^ メモ化済み Markdown プレビューの元本文テキスト
     , cachedPreviewBlocks          :: ![MarkdownBlock]
       -- ^ メモ化済み Markdown プレビュー AST (プレビュー表示中かつ本文変更時のみ再パース)
+    , previewRenderLimit           :: !Int
+      -- ^ 大容量 Markdown プレビューの描画ブロック上限数 (VDOM 再描画負荷軽減用)
     , storedDrafts                 :: !(Map DocumentId StoredDraft)
       -- ^ IndexedDB に退避されている現在ログイン中ユーザーの未保存ドラフト (文書 ID キー)
     , draftSyncState               :: !DraftSyncState
@@ -1300,10 +1331,20 @@ data ClientAction
       -- ^ 実行中の一括エクスポートをキャンセルする
     | BulkExportPageLoaded !Int !Int ![DocumentSummary] !(Either ApiClientError DocumentListResponse)
       -- ^ 一括エクスポート用の文書一覧ページ取得結果 (認証世代, 出力世代, 収集済みサマリ, 結果)
-    | BulkExportDocLoaded !Int !Int !Int ![DocumentSummary] ![Document] !(Either ApiClientError Document)
-      -- ^ 一括エクスポート用の単一文書本文取得結果 (認証世代, 出力世代, 総件数, 残サマリ, 収集済み文書, 結果)
-    | OfflineBulkExportLoaded !Int !Int !(Either Text [CachedDocument])
-      -- ^ オフライン一括エクスポート用のキャッシュ読込結果 (認証世代, 出力世代, 結果)
+    | BulkExportDocLoaded !Int !Int !Int !Int !Int ![DocumentSummary] ![PendingSyncSave] !(Either ApiClientError Document)
+      -- ^ 一括エクスポート用の単一文書本文取得結果 (認証世代, 出力世代, JSハンドル, 完了件数, 総件数, 残サマリ, 未同期ローカル専用文書, 結果)
+    | BulkExportDocAppended !Int !Int !Int !Int !Int ![DocumentSummary] ![PendingSyncSave] !(Either Text ())
+      -- ^ 一括エクスポート用の単一文書ストリーム追記結果 (認証世代, 出力世代, JSハンドル, 完了件数, 総件数, 残サマリ, 未同期ローカル専用文書, 結果)
+    | BulkExportStreamStarted !Int !Int ![DocumentSummary] ![PendingSyncSave] !(Either Text Int)
+      -- ^ ストリーミング一括エクスポート開始結果 (認証世代, 出力世代, サーバサマリ, 未同期ローカル専用文書, ハンドル結果)
+    | OfflineBulkExportLoaded !Int !Int !(Either Text [CachedDocumentSummary])
+      -- ^ オフライン一括エクスポート用のキャッシュサマリ一覧読込結果 (認証世代, 出力世代, 結果)
+    | OfflineBulkExportStreamStarted !Int !Int ![DocumentId] ![PendingSyncSave] !(Either Text Int)
+      -- ^ オフラインストリーミング一括エクスポート開始結果 (認証世代, 出力世代, 対象ID一覧, ローカル専用未同期, ハンドル結果)
+    | OfflineBulkExportDocLoaded !Int !Int !Int !Int !Int !DocumentId ![DocumentId] ![PendingSyncSave] !(Either Text (Maybe CachedDocument))
+      -- ^ オフライン一括エクスポート用の単一キャッシュ文書読込結果
+    | OfflineBulkExportDocAppended !Int !Int !Int !Int !Int ![DocumentId] ![PendingSyncSave] !(Either Text ())
+      -- ^ オフライン一括エクスポート用の単一文書ストリーム追記結果
     | BulkExportFinished !Int !(Either ApiClientError (Either Text Int))
       -- ^ 全文書一括エクスポートの完了結果 (セッション世代番号, 認証エラー / 実行結果件数)
     | MultiImportFinished !Int !(Either ApiClientError ([Document], Int, Maybe Text))
@@ -1430,6 +1471,16 @@ data ClientAction
       -- ^ 3-way マージ内の特定メタデータ項目 (タイトル・形式・フォルダ・タグ) の採用方針を選択する
     | SelectAllMergeChoices !ConflictChoice
       -- ^ 3-way マージ内の全競合ブロックへ一括で解決方針を設定する
+    | ToggleMergeCleanRegion !Int
+      -- ^ 3-way マージ内の折りたたまれた無競合 ('MergeClean') ブロックを開閉する
+    | JumpToNextUnresolvedConflict
+      -- ^ 3-way マージ内の次の未解決競合カードへスクロール移動する
+    | ExpandPreviewBlocks !Bool
+      -- ^ 大容量 Markdown プレビューの描画ブロック上限を拡張する ('True' で全表示)
+    | ExpandRevisionBody !Bool
+      -- ^ 大容量リビジョン本文の表示文字数上限を拡張する ('True' で全表示)
+    | ExpandRevisionDiff !Bool
+      -- ^ 大容量リビジョン差分の表示行数上限を拡張する ('True' で全表示)
     | SaveResolvedMerge
       -- ^ 3-way マージ結果をサーバへ保存 (@PUT /api/documents/{id}@ with @base_revision@) する
     | ConflictMergeSaved !Int !DocumentId !(Either ApiClientError Document)
@@ -1497,6 +1548,7 @@ initialClientState exts =
             , isBulkExporting              = False
             , bulkExportSeq                = 0
             , bulkExportProgress           = Nothing
+            , bulkExportHandle             = Nothing
             , isBulkTrashMutating          = False
             , confirmEmptyTrash            = False
             , pendingListReloadAfterCreate = False
@@ -1518,6 +1570,7 @@ initialClientState exts =
             , hasCachedPreview             = False
             , cachedPreviewSource          = ""
             , cachedPreviewBlocks          = []
+            , previewRenderLimit           = defaultPreviewRenderLimit
             , storedDrafts                 = Map.empty
             , draftSyncState               = DraftSyncIdle
             , restoredDraftDocId           = Nothing
@@ -1610,6 +1663,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , isBulkExporting              = False
     , bulkExportSeq                = state.bulkExportSeq + 1
     , bulkExportProgress           = Nothing
+    , bulkExportHandle             = Nothing
     , isBulkTrashMutating          = False
     , confirmEmptyTrash            = False
     , accountSettings              = emptyAccountSettingsState
@@ -1630,6 +1684,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , hasCachedPreview             = False
     , cachedPreviewSource          = ""
     , cachedPreviewBlocks          = []
+    , previewRenderLimit           = defaultPreviewRenderLimit
     , storedDrafts                 = Map.empty
     , draftSyncState               = DraftSyncIdle
     , restoredDraftDocId           = Nothing
@@ -3044,8 +3099,10 @@ applyRevisionDetailLoaded msgs reqSeq docId revNo result state
         Right detail ->
             state
                 { revisionHistory = state.revisionHistory
-                    { isLoadingDetail = False
-                    , revisionDetail  = Just detail
+                    { isLoadingDetail  = False
+                    , revisionDetail   = Just detail
+                    , bodyDisplayLimit = defaultRevBodyDisplayLimit
+                    , diffLineLimit    = defaultDiffLineLimit
                     }
                 , lastError = Nothing
                 }
@@ -3077,6 +3134,7 @@ applyRevisionCompareLoaded msgs reqSeq docId result state
                 { revisionHistory = state.revisionHistory
                     { isLoadingCompare = False
                     , compareResult    = Just cmpRes
+                    , diffLineLimit    = defaultDiffLineLimit
                     }
                 , lastError = Nothing
                 }
@@ -3299,7 +3357,17 @@ mayAffectPreview action = case action of
     CancelBulkExport                      -> False
     BulkExportPageLoaded{}                -> False
     OfflineBulkExportLoaded{}             -> False
+    OfflineBulkExportStreamStarted{}      -> False
+    OfflineBulkExportDocLoaded{}          -> False
+    OfflineBulkExportDocAppended{}        -> False
+    BulkExportStreamStarted{}             -> False
     BulkExportDocLoaded{}                 -> False
+    BulkExportDocAppended{}               -> False
+    ToggleMergeCleanRegion{}              -> False
+    JumpToNextUnresolvedConflict          -> False
+    ExpandPreviewBlocks{}                 -> False
+    ExpandRevisionBody{}                  -> False
+    ExpandRevisionDiff{}                  -> False
     UpdateListSearchInput{}               -> False
     UpdateDraftTitle{}                    -> False
     UpdateDraftFolder{}                   -> False
@@ -3346,6 +3414,9 @@ updateClient env action = do
             updateClientCore env action
             when (shouldCloseOverflowMenus action) $
                 modify (\ s -> s { headerMenuOpen = False, toolbarMenuOpen = False })
+            stAfterDocCheck <- get
+            when (fmap (.id) stAfterDocCheck.selectedDocument /= fmap (.id) st0.selectedDocument) $
+                modify (\ s -> s { previewRenderLimit = defaultPreviewRenderLimit })
             stAfter <- get
             case action of
                 EditorEventReceived EvtBodyChanged{}
@@ -3582,6 +3653,8 @@ updateClientCore env action = case action of
                                 io (TagsLoaded stAfter.authSessionSeq <$> listTags env.apiClient)
                                 io (FoldersLoaded stAfter.authSessionSeq <$> listFolders env.apiClient)
                     | otherwise -> do
+                        stCur <- get
+                        maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) stCur.bulkExportHandle
                         releaseSyncLockIfHeld
                         modify $ \ s ->
                             (resetWorkspaceForAuthenticated session (Just env.messages.noticeLoggedIn) s)
@@ -3702,12 +3775,14 @@ updateClientCore env action = case action of
         st <- get
         when (seqNo == st.authSessionSeq) $ case eUnit of
             Right () -> do
+                maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
                 releaseSyncLockIfHeld
                 modify (resetWorkspaceForUnauthenticated emptyAuthFormState Nothing (Just env.messages.noticeLoggedOut))
                 io_ env.offlineStore.deleteCachedAuthProfile
                 io_ (env.sendEditorCmd CmdResetEditor)
             Left err
                 | isUnauthorizedError err -> do
+                    maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
                     releaseSyncLockIfHeld
                     modify (resetWorkspaceForUnauthenticated emptyAuthFormState Nothing (Just env.messages.noticeLoggedOut))
                     io_ env.offlineStore.deleteCachedAuthProfile
@@ -4040,27 +4115,27 @@ updateClientCore env action = case action of
             { draft        = setDraftTitle txt st.draft
             , statusNotice = Nothing
             }
-        syncLocalDraftForCurrentState
+        syncLocalDraftMetaForCurrentState
     UpdateDraftFormat nextFmt -> do
         modify $ \ st -> syncMetaDirtyFlag st
             { draft          = setDraftFormat nextFmt st.draft
             , editorViewMode = normalizeViewMode nextFmt st.editorViewMode
             , statusNotice   = Nothing
             }
-        syncLocalDraftForCurrentState
+        syncLocalDraftMetaForCurrentState
         syncEditorFromCurrentState False
     UpdateDraftFolder txt -> do
         modify $ \ st -> syncMetaDirtyFlag st
             { draft        = setDraftFolder txt st.draft
             , statusNotice = Nothing
             }
-        syncLocalDraftForCurrentState
+        syncLocalDraftMetaForCurrentState
     UpdateDraftTags txt -> do
         modify $ \ st -> syncMetaDirtyFlag st
             { draft        = setDraftTags txt st.draft
             , statusNotice = Nothing
             }
-        syncLocalDraftForCurrentState
+        syncLocalDraftMetaForCurrentState
     ToggleMetadataPanel ->
         modify (\ st -> st { metadataPanelOpen = not st.metadataPanelOpen, headerMenuOpen = False, toolbarMenuOpen = False })
     SetEditorViewMode mode ->
@@ -4507,7 +4582,7 @@ updateClientCore env action = case action of
                     , lastError          = Nothing
                     , statusNotice       = Nothing
                     }
-                io (OfflineBulkExportLoaded seqNo nextExportSeq <$> env.offlineStore.listCachedDocuments)
+                io (OfflineBulkExportLoaded seqNo nextExportSeq <$> env.offlineStore.listCachedDocumentSummaries)
             _ -> pure ()
     OfflineBulkExportLoaded seqNo exportSeq eStored -> do
         st <- get
@@ -4517,42 +4592,113 @@ updateClientCore env action = case action of
                 Just uid -> case eStored of
                     Left err ->
                         io (pure (BulkExportFinished seqNo (Right (Left err))))
-                    Right xs -> do
-                        let memAll :: Map DocumentId Document
-                            memAll = Map.fromList
-                                [ (cd.document.id, cd.document)
+                    Right summaries -> do
+                        let memActiveIds :: Set DocumentId
+                            memActiveIds = Set.fromList
+                                [ cd.document.id
                                 | cd <- Map.elems st.cachedDocuments
                                 , cd.ownerId == uid
+                                , not (isTrashed cd.document)
                                 ]
 
-                            storedAll :: Map DocumentId Document
-                            storedAll = Map.fromList
-                                [ (cd.document.id, cd.document)
-                                | cd <- xs
-                                , cd.ownerId == uid
+                            storedActiveIds :: Set DocumentId
+                            storedActiveIds = Set.fromList
+                                [ cs.summary.id
+                                | cs <- summaries
+                                , cs.ownerId == uid
+                                , isNothing cs.summary.deletedAt
                                 ]
 
-                            localDocs :: [Document]
-                            localDocs = filter (not . isTrashed) (Map.elems (Map.union memAll storedAll))
-                        case localDocs of
-                            [] -> io (pure (BulkExportFinished seqNo (Right (Right 0))))
-                            docs -> io $ do
-                                now <- env.getCurrentUtcTime
-                                let spec :: ExportSpec
-                                    spec = buildBulkExportSpec now docs
-                                eExport <- env.fileTransfer.exportFile spec
-                                pure $ BulkExportFinished seqNo $ Right $ case eExport of
-                                    Left err -> Left err
-                                    Right () -> Right (length docs)
+                            cachedIdSet :: Set DocumentId
+                            cachedIdSet = Set.union memActiveIds storedActiveIds
+
+                            cachedIds :: [DocumentId]
+                            cachedIds = Set.toList cachedIdSet
+
+                            localOnlyPending :: [PendingSyncSave]
+                            localOnlyPending =
+                                [ ps
+                                | ps <- Map.elems st.pendingSaves
+                                , ps.ownerId == uid
+                                , not (Set.member ps.docId cachedIdSet)
+                                ]
+
+                            totalCnt :: Int
+                            totalCnt = length cachedIds + length localOnlyPending
+                        if totalCnt == 0
+                            then io (pure (BulkExportFinished seqNo (Right (Right 0))))
+                            else do
+                                modify (\ s -> s { bulkExportProgress = Just (0, totalCnt) })
+                                io $ do
+                                    now <- env.getCurrentUtcTime
+                                    eHandle <- env.fileTransfer.beginBulkExport now
+                                    pure (OfflineBulkExportStreamStarted seqNo exportSeq cachedIds localOnlyPending eHandle)
+    OfflineBulkExportStreamStarted seqNo exportSeq cachedIds localOnlyPending eHandle -> do
+        st <- get
+        if not (st.authSessionSeq == seqNo && st.isBulkExporting && st.bulkExportSeq == exportSeq)
+            then case eHandle of
+                Right h -> io_ (env.fileTransfer.abortBulkExport h)
+                Left _  -> pure ()
+            else case eHandle of
+                Left err ->
+                    io (pure (BulkExportFinished seqNo (Right (Left err))))
+                Right handle -> do
+                    let totalCnt :: Int
+                        totalCnt = length cachedIds + length localOnlyPending
+                    modify (\ s -> s { bulkExportHandle = Just handle })
+                    stepOfflineBulkExport seqNo exportSeq handle 0 totalCnt cachedIds localOnlyPending
+    OfflineBulkExportDocLoaded seqNo exportSeq handle doneCnt totalCnt targetId rest localOnlyPending eCached -> do
+        st <- get
+        if not (st.authSessionSeq == seqNo && st.isBulkExporting && st.bulkExportSeq == exportSeq)
+            then io_ (env.fileTransfer.abortBulkExport handle)
+            else case eCached of
+                Left err -> do
+                    io_ (env.fileTransfer.abortBulkExport handle)
+                    io (pure (BulkExportFinished seqNo (Right (Left err))))
+                Right (Just cd) | not (isTrashed cd.document) -> do
+                    let effectiveDoc :: Document
+                        effectiveDoc = case currentUserId st >>= \ uid -> findOwnedPendingSave uid targetId st.pendingSaves of
+                            Just ps -> overlayPendingSaveOnDocument ps cd.document
+                            Nothing -> cd.document
+                    io (OfflineBulkExportDocAppended seqNo exportSeq handle (doneCnt + 1) totalCnt rest localOnlyPending <$> env.fileTransfer.appendBulkExportDoc handle effectiveDoc)
+                Right _ ->
+                    -- 削除済みまたはキャッシュ消失済みの場合は総件数から除外して次へ進む
+                    stepOfflineBulkExport seqNo exportSeq handle doneCnt (max doneCnt (totalCnt - 1)) rest localOnlyPending
+    OfflineBulkExportDocAppended seqNo exportSeq handle doneCnt totalCnt rest localOnlyPending eAppend -> do
+        st <- get
+        if not (st.authSessionSeq == seqNo && st.isBulkExporting && st.bulkExportSeq == exportSeq)
+            then io_ (env.fileTransfer.abortBulkExport handle)
+            else case eAppend of
+                Left err -> do
+                    io_ (env.fileTransfer.abortBulkExport handle)
+                    io (pure (BulkExportFinished seqNo (Right (Left err))))
+                Right () ->
+                    stepOfflineBulkExport seqNo exportSeq handle doneCnt totalCnt rest localOnlyPending
     CancelBulkExport -> do
         st <- get
-        when st.isBulkExporting $
+        when st.isBulkExporting $ do
             modify $ \ s -> s
                 { isBulkExporting    = False
                 , bulkExportSeq      = s.bulkExportSeq + 1
                 , bulkExportProgress = Nothing
+                , bulkExportHandle   = Nothing
                 , statusNotice       = Just env.messages.noticeBulkExportCancelled
                 }
+            maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
+    BulkExportStreamStarted seqNo exportSeq deduped localOnlyPending eHandle -> do
+        st <- get
+        if not (st.authSessionSeq == seqNo && st.isBulkExporting && st.bulkExportSeq == exportSeq)
+            then case eHandle of
+                Right h -> io_ (env.fileTransfer.abortBulkExport h)
+                Left _  -> pure ()
+            else case eHandle of
+                Left err ->
+                    io (pure (BulkExportFinished seqNo (Right (Left err))))
+                Right handle -> do
+                    let totalCnt :: Int
+                        totalCnt = length deduped + length localOnlyPending
+                    modify (\ s -> s { bulkExportHandle = Just handle })
+                    stepBulkExportBodyFetch seqNo exportSeq handle 0 totalCnt deduped localOnlyPending
     BulkExportPageLoaded seqNo exportSeq accSummaries ePage ->
         guardAuthResponse seqNo ePage $ do
             st <- get
@@ -4562,6 +4708,7 @@ updateClientCore env action = case action of
                         modify $ \ s -> s
                             { isBulkExporting    = False
                             , bulkExportProgress = Nothing
+                            , bulkExportHandle   = Nothing
                             , lastError          = Just (formatApiClientError env.messages apiErr)
                             }
                     Right page ->
@@ -4582,31 +4729,50 @@ updateClientCore env action = case action of
                                                 }
                                         in  io (BulkExportPageLoaded seqNo exportSeq merged <$> listDocuments env.apiClient nextQuery)
                                 else startBulkExportBodyFetch seqNo exportSeq merged
-    BulkExportDocLoaded seqNo exportSeq totalCnt remaining accDocs eDoc ->
+    BulkExportDocLoaded seqNo exportSeq handle doneCnt totalCnt remaining localOnlyPending eDoc ->
         guardAuthResponse seqNo eDoc $ do
             st <- get
-            when (st.isBulkExporting && st.bulkExportSeq == exportSeq) $
-                case eDoc of
-                    Left apiErr ->
+            if not (st.isBulkExporting && st.bulkExportSeq == exportSeq)
+                then io_ (env.fileTransfer.abortBulkExport handle)
+                else case eDoc of
+                    Left apiErr -> do
                         modify $ \ s -> s
                             { isBulkExporting    = False
                             , bulkExportProgress = Nothing
+                            , bulkExportHandle   = Nothing
                             , lastError          = Just (formatApiClientError env.messages apiErr)
                             }
-                    Right doc ->
-                        let nextAcc :: [Document]
-                            nextAcc = doc : accDocs
-                        in  stepBulkExportBodyFetch seqNo exportSeq totalCnt remaining nextAcc
+                        io_ (env.fileTransfer.abortBulkExport handle)
+                    Right doc -> do
+                        let uidMay :: Maybe UserId
+                            uidMay = currentUserId st
+
+                            effectiveDoc :: Document
+                            effectiveDoc = case uidMay >>= \ uid -> findOwnedPendingSave uid doc.id st.pendingSaves of
+                                Just ps -> overlayPendingSaveOnDocument ps doc
+                                Nothing -> doc
+                        io (BulkExportDocAppended seqNo exportSeq handle (doneCnt + 1) totalCnt remaining localOnlyPending <$> env.fileTransfer.appendBulkExportDoc handle effectiveDoc)
+    BulkExportDocAppended seqNo exportSeq handle doneCnt totalCnt remaining localOnlyPending eAppend -> do
+        st <- get
+        if not (st.authSessionSeq == seqNo && st.isBulkExporting && st.bulkExportSeq == exportSeq)
+            then io_ (env.fileTransfer.abortBulkExport handle)
+            else case eAppend of
+                Left err -> do
+                    io_ (env.fileTransfer.abortBulkExport handle)
+                    io (pure (BulkExportFinished seqNo (Right (Left err))))
+                Right () ->
+                    stepBulkExportBodyFetch seqNo exportSeq handle doneCnt totalCnt remaining localOnlyPending
     BulkExportFinished seqNo eResult -> do
         st <- get
         when (st.authSessionSeq == seqNo && isJust (currentUserProfile st)) $
             case eResult of
-                Left apiErr | isUnauthorizedError apiErr && isJust (currentAuthSession st) ->
+                Left apiErr | isUnauthorizedError apiErr && isJust (currentAuthSession st) -> do
+                    maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
                     handleSessionExpired
                 _ | st.isBulkExporting ->
                     modify $ \ s ->
                         let base :: ClientState
-                            base = s { isBulkExporting = False, bulkExportProgress = Nothing }
+                            base = s { isBulkExporting = False, bulkExportProgress = Nothing, bulkExportHandle = Nothing }
                         in  case eResult of
                                 Left apiErr ->
                                     base { lastError = Just (formatApiClientError env.messages apiErr) }
@@ -5344,7 +5510,10 @@ updateClientCore env action = case action of
                     _ -> pure ()
             _ ->
                 modify $ \ s -> s
-                    { revisionHistory = s.revisionHistory { activeTab = nextTab }
+                    { revisionHistory = s.revisionHistory
+                        { activeTab     = nextTab
+                        , diffLineLimit = defaultDiffLineLimit
+                        }
                     }
     SetCompareFromRevision revNo ->
         modify $ \ s -> s
@@ -6356,17 +6525,19 @@ updateClientCore env action = case action of
 
                                     session :: MergeSession
                                     session = MergeSession
-                                        { docId           = docId
-                                        , baseRevision    = conflict.localSave.baseRevision
-                                        , baseTitle       = baseDetail.title
-                                        , baseFormat      = baseDetail.format
-                                        , serverDocument  = serverDoc
-                                        , localSave       = conflict.localSave
-                                        , baseBody        = baseDetail.body
-                                        , mergeOutcome    = outcome
-                                        , choices         = Map.empty
-                                        , metadataChoices = initialMergeMetadataChoices baseDetail conflict.localSave serverDoc
-                                        , isSavingMerge   = False
+                                        { docId                 = docId
+                                        , baseRevision          = conflict.localSave.baseRevision
+                                        , baseTitle             = baseDetail.title
+                                        , baseFormat            = baseDetail.format
+                                        , serverDocument        = serverDoc
+                                        , localSave             = conflict.localSave
+                                        , baseBody              = baseDetail.body
+                                        , mergeOutcome          = outcome
+                                        , choices               = Map.empty
+                                        , metadataChoices       = initialMergeMetadataChoices baseDetail conflict.localSave serverDoc
+                                        , isSavingMerge         = False
+                                        , expandedCleanRegions  = Set.empty
+                                        , lastJumpedConflictIdx = Nothing
                                         }
                                 modify $ \ s -> s
                                     { conflictMerge = Just (MergeReady session)
@@ -6597,17 +6768,19 @@ updateClientCore env action = case action of
 
                                 nextSession :: MergeSession
                                 nextSession = MergeSession
-                                    { docId           = docId
-                                    , baseRevision    = prevSrv.revision
-                                    , baseTitle       = prevSrv.title
-                                    , baseFormat      = prevSrv.format
-                                    , serverDocument  = newServerDoc
-                                    , localSave       = preservedLocal
-                                    , baseBody        = prevSrv.body
-                                    , mergeOutcome    = nextOutcome
-                                    , choices         = Map.empty
-                                    , metadataChoices = initialMergeMetadataChoicesFromBase prevSrv.title prevSrv.format preservedLocal newServerDoc
-                                    , isSavingMerge   = False
+                                    { docId                 = docId
+                                    , baseRevision          = prevSrv.revision
+                                    , baseTitle             = prevSrv.title
+                                    , baseFormat            = prevSrv.format
+                                    , serverDocument        = newServerDoc
+                                    , localSave             = preservedLocal
+                                    , baseBody              = prevSrv.body
+                                    , mergeOutcome          = nextOutcome
+                                    , choices               = Map.empty
+                                    , metadataChoices       = initialMergeMetadataChoicesFromBase prevSrv.title prevSrv.format preservedLocal newServerDoc
+                                    , isSavingMerge         = False
+                                    , expandedCleanRegions  = Set.empty
+                                    , lastJumpedConflictIdx = Nothing
                                     }
                             modify $ \ s -> s
                                 { conflictMerge = Just (MergeReady nextSession)
@@ -6627,6 +6800,67 @@ updateClientCore env action = case action of
                 { conflictMerge   = Nothing
                 , mergeRequestSeq = s.mergeRequestSeq + 1
                 }
+    ToggleMergeCleanRegion regionIdx ->
+        modify $ \ s -> case s.conflictMerge of
+            Just (MergeReady ms) ->
+                let nextExpanded :: Set Int
+                    nextExpanded =
+                        if Set.member regionIdx ms.expandedCleanRegions
+                            then Set.delete regionIdx ms.expandedCleanRegions
+                            else Set.insert regionIdx ms.expandedCleanRegions
+                in  s { conflictMerge = Just (MergeReady ms { expandedCleanRegions = nextExpanded }) }
+            _ -> s
+    JumpToNextUnresolvedConflict -> do
+        st <- get
+        case st.conflictMerge of
+            Just (MergeReady ms) ->
+                let unresolvedIndices :: [Int]
+                    unresolvedIndices =
+                        [ cb.conflictIndex
+                        | MergeConflict cb <- ms.mergeOutcome.regions
+                        , not (Map.member cb.conflictIndex ms.choices)
+                        ]
+                in  case unresolvedIndices of
+                        [] -> pure ()
+                        (firstIdx : _) ->
+                            let nextIdx :: Int
+                                nextIdx = case ms.lastJumpedConflictIdx of
+                                    Nothing -> firstIdx
+                                    Just prevIdx ->
+                                        case filter (> prevIdx) unresolvedIndices of
+                                            (x : _) -> x
+                                            []      -> firstIdx
+                            in  do
+                                modify (\ s -> s { conflictMerge = Just (MergeReady ms { lastJumpedConflictIdx = Just nextIdx }) })
+                                io_ (Ffi.scrollElementIntoViewById ("tt-merge-conflict-" <> Txt.pack (show nextIdx)))
+            _ -> pure ()
+    ExpandPreviewBlocks showAll ->
+        modify $ \ s -> s
+            { previewRenderLimit =
+                if showAll || s.previewRenderLimit > maxBound - defaultPreviewRenderLimit
+                    then maxBound
+                    else s.previewRenderLimit + defaultPreviewRenderLimit
+            }
+    ExpandRevisionBody showAll ->
+        modify $ \ s ->
+            let cur :: Int
+                cur = s.revisionHistory.bodyDisplayLimit
+                nextLim :: Int
+                nextLim
+                    | showAll = maxBound
+                    | cur > maxBound - defaultRevBodyDisplayLimit = maxBound
+                    | otherwise = cur + defaultRevBodyDisplayLimit
+            in  s { revisionHistory = s.revisionHistory { bodyDisplayLimit = nextLim } }
+    ExpandRevisionDiff showAll ->
+        modify $ \ s ->
+            let cur :: Int
+                cur = s.revisionHistory.diffLineLimit
+                nextLim :: Int
+                nextLim
+                    | showAll = maxBound
+                    | cur > maxBound - defaultDiffLineLimit = maxBound
+                    | otherwise = cur + defaultDiffLineLimit
+            in  s { revisionHistory = s.revisionHistory { diffLineLimit = nextLim } }
     DismissError ->
         modify dismissError
     DismissNotice ->
@@ -6807,6 +7041,8 @@ updateClientCore env action = case action of
                             }
                         }
                 Right _ -> do
+                    stCur <- get
+                    maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) stCur.bulkExportHandle
                     releaseSyncLockIfHeld
                     modify $ resetWorkspaceForUnauthenticated
                         emptyAuthFormState
@@ -7179,6 +7415,7 @@ updateClientCore env action = case action of
     handleSessionExpired :: Effect () () ClientState ClientAction
     handleSessionExpired = do
         st <- get
+        maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
         releaseSyncLockIfHeld
         modify (applySessionExpired env.messages)
         case (currentUserId st, st.selectedDocument) of
@@ -7420,7 +7657,15 @@ updateClientCore env action = case action of
             executeLogout
 
     syncLocalDraftForCurrentState :: Effect () () ClientState ClientAction
-    syncLocalDraftForCurrentState = do
+    syncLocalDraftForCurrentState = syncLocalDraftWith False
+
+    -- | タイトル・形式・フォルダ・タグ等のメタデータ入力時は、5 MiB 本文の毎打鍵 JSON 化を避けて
+    -- 軽量メタデータパッチ ('scheduleSaveDraftMeta') のみを JS ドラフトブリッジへ送る。
+    syncLocalDraftMetaForCurrentState :: Effect () () ClientState ClientAction
+    syncLocalDraftMetaForCurrentState = syncLocalDraftWith True
+
+    syncLocalDraftWith :: Bool -> Effect () () ClientState ClientAction
+    syncLocalDraftWith isMetaOnly = do
         st <- get
         case (currentUserId st, st.selectedDocument) of
             (Just uid, Just doc) | not (isTrashed doc) ->
@@ -7435,7 +7680,10 @@ updateClientCore env action = case action of
                             }
                         io_ $ do
                             now <- env.getCurrentUtcTime
-                            env.draftStorage.scheduleSaveDraft (toStoredDraft uid doc st.draft now)
+                            let sd = toStoredDraft uid doc st.draft now
+                            if isMetaOnly
+                                then env.draftStorage.scheduleSaveDraftMeta sd
+                                else env.draftStorage.scheduleSaveDraft sd
                     else do
                         modify $ \ s -> s
                             { storedDrafts       = Map.delete doc.id s.storedDrafts
@@ -7930,7 +8178,8 @@ updateClientCore env action = case action of
             _ -> releaseSyncLockIfHeld
 
     startBulkExportBodyFetch :: Int -> Int -> [DocumentSummary] -> Effect () () ClientState ClientAction
-    startBulkExportBodyFetch seqNo exportSeq summaries =
+    startBulkExportBodyFetch seqNo exportSeq summaries = do
+        st <- get
         let deduped :: [DocumentSummary]
             deduped = go Set.empty summaries
               where
@@ -7940,41 +8189,130 @@ updateClientCore env action = case action of
                     | Set.member x.id seen = go seen xs
                     | otherwise            = x : go (Set.insert x.id seen) xs
 
-            totalCnt :: Int
-            totalCnt = length deduped
-        in  if totalCnt == 0
-                then io (pure (BulkExportFinished seqNo (Right (Right 0))))
-                else stepBulkExportBodyFetch seqNo exportSeq totalCnt deduped []
+            seenServerIds :: Set DocumentId
+            seenServerIds = Set.fromList (map (.id) deduped)
 
-    stepBulkExportBodyFetch :: Int -> Int -> Int -> [DocumentSummary] -> [Document] -> Effect () () ClientState ClientAction
-    stepBulkExportBodyFetch seqNo exportSeq totalCnt remaining accDocs = do
+            localOnlyPending :: [PendingSyncSave]
+            localOnlyPending = case currentUserId st of
+                Nothing  -> []
+                Just uid ->
+                    [ ps
+                    | ps <- Map.elems st.pendingSaves
+                    , ps.ownerId == uid
+                    , not (Set.member ps.docId seenServerIds)
+                    ]
+
+            totalCnt :: Int
+            totalCnt = length deduped + length localOnlyPending
+        if totalCnt == 0
+            then io (pure (BulkExportFinished seqNo (Right (Right 0))))
+            else do
+                modify (\ s -> s { bulkExportProgress = Just (0, totalCnt) })
+                io $ do
+                    now <- env.getCurrentUtcTime
+                    eHandle <- env.fileTransfer.beginBulkExport now
+                    pure (BulkExportStreamStarted seqNo exportSeq deduped localOnlyPending eHandle)
+
+    stepBulkExportBodyFetch ::
+           Int
+        -> Int
+        -> Int
+        -> Int
+        -> Int
+        -> [DocumentSummary]
+        -> [PendingSyncSave]
+        -> Effect () () ClientState ClientAction
+    stepBulkExportBodyFetch seqNo exportSeq handle doneCnt totalCnt remaining localOnlyPending = do
         st <- get
         when (st.isBulkExporting && st.bulkExportSeq == exportSeq) $
             case remaining of
                 [] -> do
                     modify (\ s -> s { bulkExportProgress = Just (totalCnt, totalCnt) })
-                    let docs :: [Document]
-                        docs = reverse accDocs
                     io $ do
-                        now <- env.getCurrentUtcTime
-                        let spec :: ExportSpec
-                            spec = buildBulkExportSpec now docs
-                        eExport <- env.fileTransfer.exportFile spec
-                        pure $ BulkExportFinished seqNo $ Right $ case eExport of
-                            Left err -> Left err
-                            Right () -> Right (length docs)
+                        eRest <- appendPendingDocs handle localOnlyPending
+                        case eRest of
+                            Left err -> do
+                                env.fileTransfer.abortBulkExport handle
+                                pure (BulkExportFinished seqNo (Right (Left err)))
+                            Right () -> do
+                                eFinish <- env.fileTransfer.finishBulkExport handle totalCnt
+                                pure $ BulkExportFinished seqNo $ Right $ case eFinish of
+                                    Left err -> Left err
+                                    Right () -> Right totalCnt
                 (summary : rest) -> do
-                    let doneCnt :: Int
-                        doneCnt = length accDocs
                     modify (\ s -> s { bulkExportProgress = Just (doneCnt, totalCnt) })
+                    let uidMay :: Maybe UserId
+                        uidMay = currentUserId st
+
+                        mPending :: Maybe PendingSyncSave
+                        mPending = uidMay >>= \ uid -> findOwnedPendingSave uid summary.id st.pendingSaves
                     case Map.lookup summary.id st.cachedDocuments of
                         Just cd
                             | cd.document.revision == summary.revision
                                 && cd.document.updatedAt == summary.updatedAt
                                 && cd.document.deletedAt == summary.deletedAt ->
-                                stepBulkExportBodyFetch seqNo exportSeq totalCnt rest (cd.document : accDocs)
+                                let effectiveDoc :: Document
+                                    effectiveDoc = maybe cd.document (`overlayPendingSaveOnDocument` cd.document) mPending
+                                in  io (BulkExportDocAppended seqNo exportSeq handle (doneCnt + 1) totalCnt rest localOnlyPending <$> env.fileTransfer.appendBulkExportDoc handle effectiveDoc)
                         _ ->
-                            io (BulkExportDocLoaded seqNo exportSeq totalCnt rest accDocs <$> getDocument env.apiClient summary.id)
+                            io (BulkExportDocLoaded seqNo exportSeq handle doneCnt totalCnt rest localOnlyPending <$> getDocument env.apiClient summary.id)
+      where
+        appendPendingDocs :: Int -> [PendingSyncSave] -> IO (Either Text ())
+        appendPendingDocs _ [] = pure (Right ())
+        appendPendingDocs h (ps : pss) = do
+            eRes <- env.fileTransfer.appendBulkExportDoc h (pendingSaveToDocument ps)
+            case eRes of
+                Left err -> pure (Left err)
+                Right () -> appendPendingDocs h pss
+
+    stepOfflineBulkExport ::
+           Int
+        -> Int
+        -> Int
+        -> Int
+        -> Int
+        -> [DocumentId]
+        -> [PendingSyncSave]
+        -> Effect () () ClientState ClientAction
+    stepOfflineBulkExport seqNo exportSeq handle doneCnt totalCnt remaining localOnlyPending = do
+        st <- get
+        when (st.isBulkExporting && st.bulkExportSeq == exportSeq) $
+            case remaining of
+                [] -> do
+                    modify (\ s -> s { bulkExportProgress = Just (totalCnt, totalCnt) })
+                    io $ do
+                        eRest <- appendPendingDocs handle localOnlyPending
+                        case eRest of
+                            Left err -> do
+                                env.fileTransfer.abortBulkExport handle
+                                pure (BulkExportFinished seqNo (Right (Left err)))
+                            Right () -> do
+                                eFinish <- env.fileTransfer.finishBulkExport handle totalCnt
+                                pure $ BulkExportFinished seqNo $ Right $ case eFinish of
+                                    Left err -> Left err
+                                    Right () -> Right totalCnt
+                (targetId : rest) -> do
+                    modify (\ s -> s { bulkExportProgress = Just (doneCnt, totalCnt) })
+                    let uidMay :: Maybe UserId
+                        uidMay = currentUserId st
+
+                        mPending :: Maybe PendingSyncSave
+                        mPending = uidMay >>= \ uid -> findOwnedPendingSave uid targetId st.pendingSaves
+                    case Map.lookup targetId st.cachedDocuments of
+                        Just cd | not (isTrashed cd.document) ->
+                            let effectiveDoc :: Document
+                                effectiveDoc = maybe cd.document (`overlayPendingSaveOnDocument` cd.document) mPending
+                            in  io (OfflineBulkExportDocAppended seqNo exportSeq handle (doneCnt + 1) totalCnt rest localOnlyPending <$> env.fileTransfer.appendBulkExportDoc handle effectiveDoc)
+                        _ ->
+                            io (OfflineBulkExportDocLoaded seqNo exportSeq handle doneCnt totalCnt targetId rest localOnlyPending <$> env.offlineStore.getCachedDocument targetId)
+      where
+        appendPendingDocs :: Int -> [PendingSyncSave] -> IO (Either Text ())
+        appendPendingDocs _ [] = pure (Right ())
+        appendPendingDocs h (ps : pss) = do
+            eRes <- env.fileTransfer.appendBulkExportDoc h (pendingSaveToDocument ps)
+            case eRes of
+                Left err -> pure (Left err)
+                Right () -> appendPendingDocs h pss
 
     syncEditorFromCurrentState :: Bool -> Effect () () ClientState ClientAction
     syncEditorFromCurrentState shouldResetHistory =
@@ -8115,6 +8453,7 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , isBulkExporting              = False
     , bulkExportSeq                = state.bulkExportSeq + 1
     , bulkExportProgress           = Nothing
+    , bulkExportHandle             = Nothing
     , isBulkTrashMutating          = False
     , confirmEmptyTrash            = False
     , accountSettings              = emptyAccountSettingsState
@@ -8135,6 +8474,7 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , hasCachedPreview             = False
     , cachedPreviewSource          = ""
     , cachedPreviewBlocks          = []
+    , previewRenderLimit           = defaultPreviewRenderLimit
     , storedDrafts                 = Map.empty
     , draftSyncState               = DraftSyncIdle
     , restoredDraftDocId           = Nothing
@@ -8208,6 +8548,7 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , isBulkExporting              = False
     , bulkExportSeq                = state.bulkExportSeq + 1
     , bulkExportProgress           = Nothing
+    , bulkExportHandle             = Nothing
     , isBulkTrashMutating          = False
     , confirmEmptyTrash            = False
     , accountSettings              = emptyAccountSettingsState
@@ -8228,6 +8569,7 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , hasCachedPreview             = False
     , cachedPreviewSource          = ""
     , cachedPreviewBlocks          = []
+    , previewRenderLimit           = defaultPreviewRenderLimit
     , storedDrafts                 = Map.empty
     , draftSyncState               = DraftSyncIdle
     , restoredDraftDocId           = Nothing
@@ -8502,6 +8844,62 @@ collectAllDocumentSummaries client statusFilter = go 0 Set.empty []
                         in  if null page.documents || nextOffset >= page.total
                                 then pure (Right (reverse nextAcc))
                                 else go nextOffset nextSeen nextAcc
+
+-- | 所有者一致の未同期保存キューエントリを検索する。
+findOwnedPendingSave :: UserId -> DocumentId -> Map DocumentId PendingSyncSave -> Maybe PendingSyncSave
+findOwnedPendingSave uid targetId pendingMap =
+    case Map.lookup targetId pendingMap of
+        Just ps | ps.ownerId == uid -> Just ps
+        _                           -> Nothing
+
+-- | 未同期保存キュー ('PendingSyncSave') の最新内容を既存 'Document' へ上書き合成する。
+overlayPendingSaveOnDocument :: PendingSyncSave -> Document -> Document
+overlayPendingSaveOnDocument ps doc = Document
+    { id        = doc.id
+    , title     = ps.title
+    , body      = ps.body
+    , format    = ps.format
+    , folder    = ps.folder
+    , tags      = ps.tags
+    , revision  = doc.revision
+    , createdAt = doc.createdAt
+    , updatedAt = ps.queuedAt
+    , deletedAt = doc.deletedAt
+    }
+
+-- | サーバ未同期のローカル新規文書 ('PendingSyncSave') をエクスポート用 'Document' へ変換する。
+pendingSaveToDocument :: PendingSyncSave -> Document
+pendingSaveToDocument ps = Document
+    { id        = ps.docId
+    , title     = ps.title
+    , body      = ps.body
+    , format    = ps.format
+    , folder    = ps.folder
+    , tags      = ps.tags
+    , revision  = ps.baseRevision
+    , createdAt = ps.queuedAt
+    , updatedAt = ps.queuedAt
+    , deletedAt = Nothing
+    }
+
+-- | 一括エクスポート対象文書一覧へ、該当ユーザーの未同期保存キュー ('pendingSaves') を
+-- 上書き合成およびローカル新規文書の追加として反映する。
+applyPendingSavesToBulkDocs :: UserId -> Map DocumentId PendingSyncSave -> [Document] -> [Document]
+applyPendingSavesToBulkDocs uid pendingMap baseDocs =
+    let baseMap :: Map DocumentId Document
+        baseMap = Map.fromList [(d.id, d) | d <- baseDocs]
+
+        ownedPending :: [PendingSyncSave]
+        ownedPending = [ps | ps <- Map.elems pendingMap, ps.ownerId == uid]
+
+        mergedMap :: Map DocumentId Document
+        mergedMap = foldl' applyOne baseMap ownedPending
+    in  Map.elems mergedMap
+  where
+    applyOne :: Map DocumentId Document -> PendingSyncSave -> Map DocumentId Document
+    applyOne acc ps = case Map.lookup ps.docId acc of
+        Just existing -> Map.insert ps.docId (overlayPendingSaveOnDocument ps existing) acc
+        Nothing       -> Map.insert ps.docId (pendingSaveToDocument ps) acc
 
 runMultiImport ::
        UiMessages

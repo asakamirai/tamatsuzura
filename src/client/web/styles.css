@@ -1699,6 +1699,37 @@ body {
   word-break: break-word;
 }
 
+.tt-merge-clean-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.tt-merge-clean-fold-bar,
+.tt-truncate-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  padding: 0.4rem 0.65rem;
+  background: var(--tt-surface-muted);
+  border: 1px solid var(--tt-border);
+  border-radius: 6px;
+  font-size: 0.8rem;
+  color: var(--tt-muted);
+}
+
+.tt-truncate-bar {
+  margin-top: 0.75rem;
+}
+
+.tt-truncate-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
 .tt-merge-conflict-card {
   border: 1px solid var(--tt-err-text);
   border-radius: 8px;

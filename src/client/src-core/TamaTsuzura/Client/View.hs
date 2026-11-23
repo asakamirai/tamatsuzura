@@ -48,6 +48,7 @@ import           TamaTsuzura.Client.App
     , RevisionHistoryState(..)
     , SearchPanelState(..)
     , currentAuthSession
+    , defaultRevBodyDisplayLimit
     , hasActiveFilters
     , isAccountSettingsBusy
     , isCurrentDocumentDirty
@@ -1804,10 +1805,9 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                         , H.div_ [ HP.class_ "tt-rev-content" ]
                             [ case rh.activeTab of
                                 RevTabBody ->
-                                    H.pre_ [ HP.class_ "tt-rev-body-pre" ]
-                                        [ text (ms (toText detail.body)) ]
+                                    viewRevisionBodyPre msgs rh.bodyDisplayLimit (toText detail.body)
                                 RevTabDiff ->
-                                    viewUnifiedDiff msgs detail.diff
+                                    viewUnifiedDiff msgs rh.diffLineLimit detail.diff
                                 RevTabCompare ->
                                     viewRevisionCompareTab
                             ]
@@ -1885,7 +1885,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                                    | cmp.formatChanged
                                    ]
                             )
-                        , viewUnifiedDiff msgs cmp.bodyDiff
+                        , viewUnifiedDiff msgs rh.diffLineLimit cmp.bodyDiff
                         ]
 
     viewRestoreActionBar ::
@@ -1925,22 +1925,87 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                 ]
                 [ text (ms labelText) ]
 
-viewUnifiedDiff :: UiMessages -> UnifiedDiff -> View () () ClientState ClientAction
-viewUnifiedDiff msgs diff
+viewRevisionBodyPre :: UiMessages -> Int -> Text -> View () () ClientState ClientAction
+viewRevisionBodyPre msgs charLimit rawBody =
+    let (visibleBody, remainder) = Txt.splitAt charLimit rawBody
+        isTruncated :: Bool
+        isTruncated = not (Txt.null remainder)
+    in  H.div_ []
+            ( H.pre_ [ HP.class_ "tt-rev-body-pre" ] [ text (ms visibleBody) ]
+            : [ H.div_ [ HP.class_ "tt-truncate-bar" ]
+                    [ H.span_ [] [ text (ms msgs.revBodyTruncatedNotice) ]
+                    , H.div_ [ HP.class_ "tt-truncate-actions" ]
+                        [ H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                            , HE.onClick (ExpandRevisionBody False)
+                            ]
+                            [ text (ms msgs.actionShowMoreContent) ]
+                        , H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                            , HE.onClick (ExpandRevisionBody True)
+                            ]
+                            [ text (ms msgs.actionShowAllContent) ]
+                        ]
+                    ]
+              | isTruncated
+              ]
+            )
+
+viewUnifiedDiff :: UiMessages -> Int -> UnifiedDiff -> View () () ClientState ClientAction
+viewUnifiedDiff msgs lineLimit diff
     | Txt.null (toText diff) =
         H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.historyDiffEmpty) ]
     | otherwise = case parseUnifiedDiff diff of
         Left _ ->
-            H.pre_ [ HP.class_ "tt-diff-raw" ] [ text (ms (toText diff)) ]
+            H.pre_ [ HP.class_ "tt-diff-raw" ] [ text (ms (Txt.take defaultRevBodyDisplayLimit (toText diff))) ]
         Right parsed
             | null parsed.hunks ->
                 H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.historyDiffEmpty) ]
             | otherwise ->
-                H.div_ [ HP.class_ "tt-diff-view" ]
-                    (map viewDiffHunk parsed.hunks)
+                let (hunkViews, isTruncated) = takeHunkViews lineLimit parsed.hunks
+                in  H.div_ []
+                        ( H.div_ [ HP.class_ "tt-diff-view" ] hunkViews
+                        : [ H.div_ [ HP.class_ "tt-truncate-bar" ]
+                                [ H.span_ [] [ text (ms msgs.diffTruncatedNotice) ]
+                                , H.div_ [ HP.class_ "tt-truncate-actions" ]
+                                    [ H.button_
+                                        [ HP.type_ "button"
+                                        , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                                        , HE.onClick (ExpandRevisionDiff False)
+                                        ]
+                                        [ text (ms msgs.actionShowMoreContent) ]
+                                    , H.button_
+                                        [ HP.type_ "button"
+                                        , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                                        , HE.onClick (ExpandRevisionDiff True)
+                                        ]
+                                        [ text (ms msgs.actionShowAllContent) ]
+                                    ]
+                                ]
+                          | isTruncated
+                          ]
+                        )
   where
-    viewDiffHunk :: DiffHunk -> View () () ClientState ClientAction
-    viewDiffHunk hunk =
+    takeHunkViews :: Int -> [DiffHunk] -> ([View () () ClientState ClientAction], Bool)
+    takeHunkViews _ [] = ([], False)
+    takeHunkViews budget (h : hs)
+        | budget <= 0 = ([], True)
+        | otherwise =
+            let (visibleLines, restLines) = splitAt budget h.lines
+                used :: Int
+                used = length visibleLines
+                hunkView :: View () () ClientState ClientAction
+                hunkView = viewDiffHunk h visibleLines
+            in  if not (null restLines)
+                    then ([hunkView], True)
+                    else
+                        let (moreViews, moreTrunc) = takeHunkViews (budget - used) hs
+                        in  (hunkView : moreViews, moreTrunc)
+
+    viewDiffHunk :: DiffHunk -> [DiffLine] -> View () () ClientState ClientAction
+    viewDiffHunk hunk visibleLines =
         let headerText :: Text
             headerText =
                 "@@ -"
@@ -1950,7 +2015,7 @@ viewUnifiedDiff msgs diff
                     <> " @@"
         in  H.div_ [ HP.class_ "tt-diff-hunk" ]
                 ( H.div_ [ HP.class_ "tt-diff-hunk-header" ] [ text (ms headerText) ]
-                : concatMap viewDiffLine hunk.lines
+                : concatMap viewDiffLine visibleLines
                 )
 
     formatRange :: Int -> Int -> Text
@@ -2207,7 +2272,32 @@ viewEditorWorkspace msgs state =
                     | otherwise                            -> parseMarkdown rawBody
         in  if null blocks && Txt.null (Txt.strip rawBody)
                 then H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.previewEmptyHint) ]
-                else renderMarkdownBlocks blocks
+                else
+                    let (visibleBlocks, remainingBlocks) = splitAt state.previewRenderLimit blocks
+                        isTruncated :: Bool
+                        isTruncated = not (null remainingBlocks)
+                    in  H.div_ []
+                            ( renderMarkdownBlocks visibleBlocks
+                            : [ H.div_ [ HP.class_ "tt-truncate-bar" ]
+                                    [ H.span_ [] [ text (ms msgs.previewTruncatedNotice) ]
+                                    , H.div_ [ HP.class_ "tt-truncate-actions" ]
+                                        [ H.button_
+                                            [ HP.type_ "button"
+                                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                                            , HE.onClick (ExpandPreviewBlocks False)
+                                            ]
+                                            [ text (ms msgs.actionShowMoreContent) ]
+                                        , H.button_
+                                            [ HP.type_ "button"
+                                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                                            , HE.onClick (ExpandPreviewBlocks True)
+                                            ]
+                                            [ text (ms msgs.actionShowAllContent) ]
+                                        ]
+                                    ]
+                              | isTruncated
+                              ]
+                            )
 
 viewEditorStatusBar :: UiMessages -> ClientState -> Bool -> View () () ClientState ClientAction
 viewEditorStatusBar msgs state readOnly =
@@ -2666,6 +2756,13 @@ viewConflictMergeModal msgs mErr mNotice mergeState =
                                     [ H.button_
                                         ( [ HP.type_ "button"
                                           , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                                          , HE.onClick JumpToNextUnresolvedConflict
+                                          ] <> disabledAttr (mSess.isSavingMerge || unresolvedCount == 0)
+                                        )
+                                        [ text (ms msgs.mergeActionNextConflict) ]
+                                    , H.button_
+                                        ( [ HP.type_ "button"
+                                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
                                           , HE.onClick (SelectAllMergeChoices ChooseOurs)
                                           ] <> disabledAttr mSess.isSavingMerge
                                         )
@@ -2681,7 +2778,7 @@ viewConflictMergeModal msgs mErr mNotice mergeState =
                                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
                             ]
                         , H.div_ [ HP.class_ "tt-merge-regions" ]
-                            (viewMergeMetadataSection mSess : map (viewMergeRegion mSess) mSess.mergeOutcome.regions)
+                            (viewMergeMetadataSection mSess : zipWith (viewMergeRegion mSess) [0 :: Int ..] mSess.mergeOutcome.regions)
                         , H.div_ [ HP.class_ "tt-modal-actions" ]
                             [ H.button_
                                 ( [ HP.type_ "button"
@@ -2788,10 +2885,58 @@ viewConflictMergeModal msgs mErr mNotice mergeState =
                         ]
                     ]
 
-    viewMergeRegion :: MergeSession -> MergeRegion -> View () () ClientState ClientAction
-    viewMergeRegion _ (MergeClean ls) =
-        H.pre_ [ HP.class_ "tt-merge-clean" ] [ text (ms (Txt.concat ls)) ]
-    viewMergeRegion mSess (MergeConflict cb) =
+    viewMergeRegion :: MergeSession -> Int -> MergeRegion -> View () () ClientState ClientAction
+    viewMergeRegion mSess regionIdx (MergeClean ls) =
+        let totalLines :: Int
+            totalLines = length ls
+
+            contextLines :: Int
+            contextLines = 3
+
+            isFoldable :: Bool
+            isFoldable = totalLines > (contextLines * 2 + 2)
+
+            isExpanded :: Bool
+            isExpanded = Set.member regionIdx mSess.expandedCleanRegions
+        in  if not isFoldable
+                then H.pre_ [ HP.class_ "tt-merge-clean" ] [ text (ms (Txt.concat ls)) ]
+                else if isExpanded
+                    then H.div_ [ HP.class_ "tt-merge-clean-wrap" ]
+                            [ H.div_ [ HP.class_ "tt-merge-clean-fold-bar" ]
+                                [ H.span_ [] [ text (ms (Txt.pack (show totalLines) <> msgs.statsLinesUnit)) ]
+                                , H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                                    , HE.onClick (ToggleMergeCleanRegion regionIdx)
+                                    ]
+                                    [ text (ms msgs.mergeActionCollapseClean) ]
+                                ]
+                            , H.pre_ [ HP.class_ "tt-merge-clean" ] [ text (ms (Txt.concat ls)) ]
+                            ]
+                    else
+                        let headLines :: [Text]
+                            headLines = take contextLines ls
+
+                            tailLines :: [Text]
+                            tailLines = drop (totalLines - contextLines) ls
+
+                            hiddenCount :: Int
+                            hiddenCount = totalLines - (contextLines * 2)
+                        in  H.div_ [ HP.class_ "tt-merge-clean-wrap" ]
+                                [ H.pre_ [ HP.class_ "tt-merge-clean" ] [ text (ms (Txt.concat headLines)) ]
+                                , H.div_ [ HP.class_ "tt-merge-clean-fold-bar" ]
+                                    [ H.span_ []
+                                        [ text (ms (msgs.mergeCleanFoldedPrefix <> Txt.pack (show hiddenCount) <> msgs.mergeCleanFoldedSuffix)) ]
+                                    , H.button_
+                                        [ HP.type_ "button"
+                                        , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                                        , HE.onClick (ToggleMergeCleanRegion regionIdx)
+                                        ]
+                                        [ text (ms msgs.mergeActionExpandClean) ]
+                                    ]
+                                , H.pre_ [ HP.class_ "tt-merge-clean" ] [ text (ms (Txt.concat tailLines)) ]
+                                ]
+    viewMergeRegion mSess _regionIdx (MergeConflict cb) =
         let mSelected :: Maybe ConflictChoice
             mSelected = Map.lookup cb.conflictIndex mSess.choices
 
@@ -2839,7 +2984,10 @@ viewConflictMergeModal msgs mErr mNotice mergeState =
                 if isCustomSelected
                     then "tt-btn tt-btn-primary tt-btn-xs"
                     else "tt-btn tt-btn-secondary tt-btn-xs"
-        in  H.div_ [ HP.class_ (ms cardClass) ]
+        in  H.div_
+                [ HP.id_ (ms ("tt-merge-conflict-" <> Txt.pack (show cb.conflictIndex)))
+                , HP.class_ (ms cardClass)
+                ]
                 [ H.div_ [ HP.class_ "tt-merge-sides" ]
                     [ H.div_ [ HP.class_ "tt-merge-side tt-merge-side-ours" ]
                         [ H.div_ [ HP.class_ "tt-merge-side-label" ] [ text (ms msgs.mergeLabelOurs) ]

@@ -17,6 +17,7 @@ module TamaTsuzura.Client.Ffi
     , readConfiguredApiBaseUrl
     , readLocationPathname
     , delayMs
+    , scrollElementIntoViewById
     ) where
 
 import           Data.Aeson            (FromJSON(..), ToJSON(..))
@@ -179,6 +180,10 @@ foreign import javascript unsafe
 foreign import javascript safe
     "new Promise((resolve) => setTimeout(resolve, Math.max(0, $1)))"
     jsDelayMs :: Int -> IO ()
+
+foreign import javascript unsafe
+    "(() => { if (typeof document !== 'undefined' && typeof document.getElementById === 'function') { const el = document.getElementById($1); if (el && typeof el.scrollIntoView === 'function') { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } } })()"
+    jsScrollElementIntoViewById :: JSVal -> IO ()
 #endif
 
 -- | ブラウザの Fetch API 経由で生 HTTP リクエストを実行する。
@@ -245,4 +250,14 @@ delayMs :: Int -> IO ()
 delayMs = jsDelayMs
 #else
 delayMs _ms = pure ()
+#endif
+
+-- | 指定 ID の DOM 要素を画面中央付近へスムーズスクロールする (3-way マージの次競合ジャンプ等)。
+scrollElementIntoViewById :: Text -> IO ()
+#ifdef WASM
+scrollElementIntoViewById elemId = do
+    idVal <- toJSVal elemId
+    jsScrollElementIntoViewById idVal
+#else
+scrollElementIntoViewById _elemId = pure ()
 #endif

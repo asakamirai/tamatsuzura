@@ -17,6 +17,10 @@ module TamaTsuzura.Client.FileTransfer
     , sanitizeExportBaseName
     , buildExportFileName
     , buildExportSpec
+    , buildBulkExportFileName
+    , encodeBulkExportHeader
+    , encodeBulkExportDocJson
+    , encodeBulkExportFooter
     , buildBulkExportSpec
     , inferDocumentFormatFromFileName
     , deriveTitleFromFileName
@@ -25,6 +29,7 @@ module TamaTsuzura.Client.FileTransfer
     , prepareImportedDocumentRequest
       -- * 純粋な JSFFI 応答デコード関数
     , decodeExportResultJson
+    , decodeBulkBeginJson
     , decodeFilePickResultJson
       -- * ブラウザ実装
     , browserFileTransferClient
@@ -106,10 +111,18 @@ data FilePickResult
 
 -- | 差し替え可能なローカルファイル入出力クライアント抽象。
 data FileTransferClient = FileTransferClient
-    { exportFile     :: !(ExportSpec -> IO (Either Text ()))
+    { exportFile          :: !(ExportSpec -> IO (Either Text ()))
       -- ^ テキストファイルをブラウザからダウンロードする
-    , pickImportFile :: !(IO FilePickResult)
+    , pickImportFile      :: !(IO FilePickResult)
       -- ^ ファイル選択ダイアログを開き、選択されたテキストファイルを読み込む
+    , beginBulkExport     :: !(UTCTime -> IO (Either Text Int))
+      -- ^ 32-bit Wasm メモリ負荷を抑えるためのストリーミング一括エクスポートを開始し、チャンクハンドルを返す
+    , appendBulkExportDoc :: !(Int -> Document -> IO (Either Text ()))
+      -- ^ 進行中の一括エクスポートへ文書 1 件を JSON エンコードして逐次追記する
+    , finishBulkExport    :: !(Int -> Int -> IO (Either Text ()))
+      -- ^ 進行中の一括エクスポートを完結させ、Blob ダウンロードを実行する (ハンドル, 総件数)
+    , abortBulkExport     :: !(Int -> IO ())
+      -- ^ キャンセル・エラー時に進行中の一括エクスポートチャンクを解放する
     }
 
 -- | ファイル選択ダイアログの @accept@ 属性値。
@@ -186,13 +199,34 @@ buildExportSpec titleInput body fmt = ExportSpec
     , content  = toText body
     }
 
+-- | 一括エクスポート用の日付付き JSON ファイル名を生成する。
+buildBulkExportFileName :: UTCTime -> Text
+buildBulkExportFileName exportedAt =
+    let dateSuffix :: Text
+        dateSuffix = Txt.pack (formatTime defaultTimeLocale "%Y-%m-%d" exportedAt)
+    in  "tamatsuzura-backup-" <> dateSuffix <> ".json"
+
+-- | ストリーミング一括エクスポートの JSON ヘッダ部を生成する。
+encodeBulkExportHeader :: UTCTime -> Text
+encodeBulkExportHeader exportedAt =
+    let tsJson :: Text
+        tsJson = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (Aeson.encode exportedAt))
+    in  "{\"version\":1,\"exported_at\":" <> tsJson <> ",\"documents\":["
+
+-- | ストリーミング一括エクスポートの 1 文書分 JSON 断片を生成する。
+encodeBulkExportDocJson :: Document -> Text
+encodeBulkExportDocJson =
+    TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode
+
+-- | ストリーミング一括エクスポートの JSON フッタ部を生成する。
+encodeBulkExportFooter :: Int -> Text
+encodeBulkExportFooter docCount =
+    "],\"document_count\":" <> Txt.pack (show docCount) <> "}"
+
 -- | 複数文書を JSON バックアップバンドルとして一括エクスポートするための 'ExportSpec' を構築する。
 buildBulkExportSpec :: UTCTime -> [Document] -> ExportSpec
 buildBulkExportSpec exportedAt docs =
-    let dateSuffix :: Text
-        dateSuffix = Txt.pack (formatTime defaultTimeLocale "%Y-%m-%d" exportedAt)
-
-        payload :: Aeson.Value
+    let payload :: Aeson.Value
         payload = Aeson.object
             [ "version"        Aeson..= (1 :: Int)
             , "exported_at"    Aeson..= exportedAt
@@ -200,7 +234,7 @@ buildBulkExportSpec exportedAt docs =
             , "documents"      Aeson..= docs
             ]
     in  ExportSpec
-            { fileName = "tamatsuzura-backup-" <> dateSuffix <> ".json"
+            { fileName = buildBulkExportFileName exportedAt
             , mimeType = "application/json;charset=utf-8"
             , content  = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (Aeson.encode payload))
             }
@@ -391,15 +425,108 @@ foreign import javascript unsafe
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.pickTextFile === 'function') { return await globalThis.__tamatsuzuraFiles.pickTextFile($1, $2); } return JSON.stringify({ status: 'error', code: 'read_failed', message: 'File transfer bridge is unavailable' }); })()"
     jsPickTextFile :: JSVal -> Int -> IO JSVal
+
+foreign import javascript unsafe
+    "(() => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.beginBulkExport === 'function') { return globalThis.__tamatsuzuraFiles.beginBulkExport($1, $2); } return JSON.stringify({ ok: false, error: 'File transfer bridge is unavailable' }); })()"
+    jsBeginBulkExport :: JSVal -> JSVal -> IO JSVal
+
+foreign import javascript unsafe
+    "(() => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.appendBulkExportChunk === 'function') { return globalThis.__tamatsuzuraFiles.appendBulkExportChunk($1, $2); } return JSON.stringify({ ok: false, error: 'File transfer bridge is unavailable' }); })()"
+    jsAppendBulkExportChunk :: Int -> JSVal -> IO JSVal
+
+foreign import javascript unsafe
+    "(() => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.finishBulkExport === 'function') { return globalThis.__tamatsuzuraFiles.finishBulkExport($1, $2); } return JSON.stringify({ ok: false, error: 'File transfer bridge is unavailable' }); })()"
+    jsFinishBulkExport :: Int -> JSVal -> IO JSVal
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.abortBulkExport === 'function') { globalThis.__tamatsuzuraFiles.abortBulkExport($1); }"
+    jsAbortBulkExport :: Int -> IO ()
 #endif
 
 -- | ブラウザの Blob / File API ブリッジを用いる標準 'FileTransferClient'。
 -- ネイティブ (非 Wasm) ビルド時は安全なフォールバック実装を返す。
 browserFileTransferClient :: FileTransferClient
 browserFileTransferClient = FileTransferClient
-    { exportFile     = exportFileBrowser
-    , pickImportFile = pickImportFileBrowser
+    { exportFile          = exportFileBrowser
+    , pickImportFile      = pickImportFileBrowser
+    , beginBulkExport     = beginBulkExportBrowser
+    , appendBulkExportDoc = appendBulkExportDocBrowser
+    , finishBulkExport    = finishBulkExportBrowser
+    , abortBulkExport     = abortBulkExportBrowser
     }
+
+data BulkBeginJsPayload = BulkBeginJsPayload
+    { ok     :: !Bool
+    , handle :: !(Maybe Int)
+    , errMsg :: !(Maybe Text)
+    } deriving (Eq, Show)
+
+instance FromJSON BulkBeginJsPayload where
+    parseJSON = Aeson.withObject "BulkBeginJsPayload" $ \ obj ->
+        BulkBeginJsPayload
+            <$> obj Aeson..:  "ok"
+            <*> obj Aeson..:? "handle"
+            <*> obj Aeson..:? "error"
+
+-- | JSFFI の @beginBulkExport()@ 応答 JSON をデコードし、ストリーミングハンドル番号を返す。
+decodeBulkBeginJson :: Text -> Either Text Int
+decodeBulkBeginJson rawJson =
+    case (Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson) :: Either String BulkBeginJsPayload) of
+        Left parseErr ->
+            Left ("Malformed JSFFI bulk export begin payload: " <> Txt.pack parseErr)
+        Right payload
+            | payload.ok, Just h <- payload.handle -> Right h
+            | otherwise -> Left (fromMaybe "Failed to start bulk export" payload.errMsg)
+
+beginBulkExportBrowser :: UTCTime -> IO (Either Text Int)
+#ifdef WASM
+beginBulkExportBrowser exportedAt = do
+    nameVal   <- toJSVal (buildBulkExportFileName exportedAt)
+    headerVal <- toJSVal (encodeBulkExportHeader exportedAt)
+    rawVal    <- jsBeginBulkExport nameVal headerVal
+    mRawTxt   <- fromJSVal rawVal :: IO (Maybe Text)
+    pure $ case mRawTxt of
+        Nothing     -> Left "JSFFI beginBulkExport returned a non-string value"
+        Just rawTxt -> decodeBulkBeginJson rawTxt
+#else
+beginBulkExportBrowser _exportedAt =
+    pure (Left "Browser bulk export is only available in the WebAssembly runtime")
+#endif
+
+appendBulkExportDocBrowser :: Int -> Document -> IO (Either Text ())
+#ifdef WASM
+appendBulkExportDocBrowser handle doc = do
+    docVal  <- toJSVal (encodeBulkExportDocJson doc)
+    rawVal  <- jsAppendBulkExportChunk handle docVal
+    mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+    pure $ case mRawTxt of
+        Nothing     -> Left "JSFFI appendBulkExportChunk returned a non-string value"
+        Just rawTxt -> decodeExportResultJson rawTxt
+#else
+appendBulkExportDocBrowser _handle _doc =
+    pure (Left "Browser bulk export is only available in the WebAssembly runtime")
+#endif
+
+finishBulkExportBrowser :: Int -> Int -> IO (Either Text ())
+#ifdef WASM
+finishBulkExportBrowser handle docCount = do
+    footerVal <- toJSVal (encodeBulkExportFooter docCount)
+    rawVal    <- jsFinishBulkExport handle footerVal
+    mRawTxt   <- fromJSVal rawVal :: IO (Maybe Text)
+    pure $ case mRawTxt of
+        Nothing     -> Left "JSFFI finishBulkExport returned a non-string value"
+        Just rawTxt -> decodeExportResultJson rawTxt
+#else
+finishBulkExportBrowser _handle _docCount =
+    pure (Left "Browser bulk export is only available in the WebAssembly runtime")
+#endif
+
+abortBulkExportBrowser :: Int -> IO ()
+#ifdef WASM
+abortBulkExportBrowser = jsAbortBulkExport
+#else
+abortBulkExportBrowser _handle = pure ()
+#endif
 
 exportFileBrowser :: ExportSpec -> IO (Either Text ())
 #ifdef WASM

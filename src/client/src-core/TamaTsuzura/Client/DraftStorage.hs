@@ -13,6 +13,7 @@ module TamaTsuzura.Client.DraftStorage
     , defaultDraftDebounceMs
       -- * 純粋な JSON シリアライズ / デシリアライズ・補助関数
     , encodeStoredDraftJson
+    , encodeStoredDraftMetaJson
     , decodeStoredDraftListJson
     , decodeDraftStorageEventJson
     , latestStoredDraft
@@ -139,6 +140,8 @@ instance FromJSON DraftStorageEvent where
 data DraftStorage = DraftStorage
     { scheduleSaveDraft     :: !(StoredDraft -> IO ())
       -- ^ 未保存ドラフトの自動退避を予約する (ブラウザ側でデバウンス＋離脱時即時フラッシュ)
+    , scheduleSaveDraftMeta :: !(StoredDraft -> IO ())
+      -- ^ タイトル・形式・フォルダ・タグ等のメタデータ変更のみを軽量退避予約する (大容量本文の毎打鍵 JSON 化を回避)
     , saveDraftImmediately  :: !(StoredDraft -> IO ())
       -- ^ 未保存ドラフトをデバウンスなしで即時退避する (401 セッション失効時等の直前入力保護用)
     , setActiveDraftContext :: !(Maybe StoredDraft -> IO ())
@@ -159,6 +162,21 @@ defaultDraftDebounceMs = 400
 encodeStoredDraftJson :: StoredDraft -> Text
 encodeStoredDraftJson =
     TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode
+
+-- | 'StoredDraft' のメタデータ項目のみ (@body@ を除外) を軽量 JSON へエンコードする。
+-- 5 MiB 近い本文を保持した状態でタイトル・フォルダ・タグを編集しても毎打鍵で本文をシリアライズしない。
+encodeStoredDraftMetaJson :: StoredDraft -> Text
+encodeStoredDraftMetaJson sd =
+    TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode $ Aeson.object
+        [ "docId"         Aeson..= sd.docId
+        , "ownerId"       Aeson..= sd.ownerId
+        , "titleInput"    Aeson..= sd.titleInput
+        , "format"        Aeson..= sd.format
+        , "folderInput"   Aeson..= sd.folderInput
+        , "tagsInput"     Aeson..= sd.tagsInput
+        , "baseUpdatedAt" Aeson..= sd.baseUpdatedAt
+        , "savedAt"       Aeson..= sd.savedAt
+        ]
 
 -- | JSFFI から返却されたドラフト一覧 JSON ラッパー。
 data DraftListJsPayload = DraftListJsPayload
@@ -214,6 +232,10 @@ foreign import javascript unsafe
     jsScheduleSaveDraft :: JSVal -> Int -> IO ()
 
 foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraStorage && typeof globalThis.__tamatsuzuraStorage.scheduleSaveMeta === 'function') { globalThis.__tamatsuzuraStorage.scheduleSaveMeta($1, $2); }"
+    jsScheduleSaveDraftMeta :: JSVal -> Int -> IO ()
+
+foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraStorage && typeof globalThis.__tamatsuzuraStorage.setActiveDraftContext === 'function') { globalThis.__tamatsuzuraStorage.setActiveDraftContext($1); }"
     jsSetActiveDraftContext :: JSVal -> IO ()
 
@@ -235,6 +257,7 @@ foreign import javascript unsafe
 browserDraftStorage :: DraftStorage
 browserDraftStorage = DraftStorage
     { scheduleSaveDraft     = scheduleSaveBrowser
+    , scheduleSaveDraftMeta = scheduleSaveMetaBrowser
     , saveDraftImmediately  = saveDraftImmediatelyBrowser
     , setActiveDraftContext = setActiveDraftContextBrowser
     , deleteStoredDraft     = deleteDraftBrowser
@@ -248,6 +271,15 @@ scheduleSaveBrowser sd = do
     jsScheduleSaveDraft payloadVal defaultDraftDebounceMs
 #else
 scheduleSaveBrowser _sd = pure ()
+#endif
+
+scheduleSaveMetaBrowser :: StoredDraft -> IO ()
+#ifdef WASM
+scheduleSaveMetaBrowser sd = do
+    payloadVal <- toJSVal (encodeStoredDraftMetaJson sd)
+    jsScheduleSaveDraftMeta payloadVal defaultDraftDebounceMs
+#else
+scheduleSaveMetaBrowser _sd = pure ()
 #endif
 
 saveDraftImmediatelyBrowser :: StoredDraft -> IO ()
