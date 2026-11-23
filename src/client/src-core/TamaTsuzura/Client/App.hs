@@ -200,6 +200,7 @@ import           TamaTsuzura.Client.OfflineSync
     , OfflineStore(..)
     , PendingSyncSave(..)
     , SyncConflict(..)
+    , TabDeleteKind(..)
     , TabSyncEvent(..)
     , ThemeMode(..)
     , UserExtensionPrefs(..)
@@ -3459,8 +3460,9 @@ shouldCloseOverflowMenus action = case action of
     ToggleCommandPalette                      -> True
     EditorEventReceived EvtOpenCommandPalette -> True
     ToggleAccountSettings                     -> True
-    ExportCurrentDocument  -> True
-    SoftDeleteDocument{}   -> True
+    ExportCurrentDocument    -> True
+    SoftDeleteDocument{}     -> True
+    RequestPermanentDelete{} -> True
     RefreshAll             -> True
     RequestImportDocument  -> True
     RequestLogout          -> True
@@ -4258,12 +4260,75 @@ updateClientCore env action = case action of
                                 _ -> False
                     if idempotencyReplayMismatch
                         then do
+                            let wasSelectedBefore :: Bool
+                                wasSelectedBefore =
+                                    fmap (.id) stBefore.selectedDocument == Just docId
+                                        || fmap (.id) stBefore.selectedDocument == Just doc.id
                             modify $ \ s ->
-                                let nextS = s
+                                let hadLocal :: Bool
+                                    hadLocal = any (\ item -> item.id == docId) s.documentSummaries
+
+                                    hadServer :: Bool
+                                    hadServer = any (\ item -> item.id == doc.id) s.documentSummaries
+
+                                    isSameSelected :: Bool
+                                    isSameSelected =
+                                        fmap (.id) s.selectedDocument == Just docId
+                                            || fmap (.id) s.selectedDocument == Just doc.id
+
+                                    nextSummaries :: [DocumentSummary]
+                                    nextSummaries = case s.filterState.status of
+                                        StatusTrashed -> filter (\ item -> item.id /= docId) s.documentSummaries
+                                        _ ->
+                                            if hadLocal || hadServer
+                                                then sortDocumentSummaries s.filterState.sortOrder
+                                                    (toDocumentSummary doc : filter (\ item -> item.id /= docId && item.id /= doc.id) s.documentSummaries)
+                                                else s.documentSummaries
+
+                                    nextTotal :: Int
+                                    nextTotal = case s.filterState.status of
+                                        StatusTrashed
+                                            | hadLocal -> max 0 (s.totalDocuments - 1)
+                                            | otherwise -> s.totalDocuments
+                                        _
+                                            | hadLocal && hadServer -> max 0 (s.totalDocuments - 1)
+                                            | otherwise -> s.totalDocuments
+
+                                    nextStoredDrafts :: Map DocumentId StoredDraft
+                                    nextStoredDrafts =
+                                        let withoutOld :: Map DocumentId StoredDraft
+                                            withoutOld = Map.delete docId s.storedDrafts
+                                        in  if isSameSelected
+                                                then withoutOld
+                                                else case Map.lookup docId s.storedDrafts of
+                                                    Just oldSd ->
+                                                        let migrated :: StoredDraft
+                                                            migrated = StoredDraft
+                                                                { docId         = doc.id
+                                                                , ownerId       = oldSd.ownerId
+                                                                , titleInput    = oldSd.titleInput
+                                                                , body          = oldSd.body
+                                                                , format        = oldSd.format
+                                                                , folderInput   = oldSd.folderInput
+                                                                , tagsInput     = oldSd.tagsInput
+                                                                , baseUpdatedAt = doc.updatedAt
+                                                                , savedAt       = oldSd.savedAt
+                                                                }
+                                                        in  Map.insert doc.id migrated withoutOld
+                                                    Nothing -> withoutOld
+
+                                    nextS :: ClientState
+                                    nextS = s
                                         { savingDocument           = Nothing
                                         , savingBaseDocument       = Nothing
-                                        , selectedDocument         = if fmap (.id) s.selectedDocument == Just docId then Just doc else s.selectedDocument
-                                        , storedDrafts             = Map.delete docId s.storedDrafts
+                                        , documentSummaries        = nextSummaries
+                                        , totalDocuments           = nextTotal
+                                        , selectedDocument         = if isSameSelected then Just doc else s.selectedDocument
+                                        , openingDocumentId        = if s.openingDocumentId == Just docId then Just doc.id else s.openingDocumentId
+                                        , restoredDraftDocId       = if s.restoredDraftDocId == Just docId then Just doc.id else s.restoredDraftDocId
+                                        , confirmSoftDelete        = if s.confirmSoftDelete == Just docId then Nothing else s.confirmSoftDelete
+                                        , confirmPermanentDelete   = if s.confirmPermanentDelete == Just docId then Nothing else s.confirmPermanentDelete
+                                        , storedDrafts             = nextStoredDrafts
                                         , pendingSaves             = Map.delete docId (Map.delete doc.id s.pendingSaves)
                                         , cachedDocuments          = Map.delete docId s.cachedDocuments
                                         , cachedDocSummaries       = Map.delete docId s.cachedDocSummaries
@@ -4274,16 +4339,27 @@ updateClientCore env action = case action of
                                         , pendingNavAfterSave      = Nothing
                                         , statusNotice             = Just env.messages.noticeOtherTabUpdated
                                         }
-                                in  if fmap (.id) nextS.selectedDocument == Just doc.id
-                                        then syncAllDirtyFlags nextS
+                                in  if isSameSelected
+                                        then syncDirtyFlagsKeepPending nextS
                                         else nextS
                             cacheDocumentLocally doc
+                            stAfter <- get
+                            let mMigratedDraft :: Maybe StoredDraft
+                                mMigratedDraft =
+                                    if not wasSelectedBefore
+                                        then Map.lookup doc.id stAfter.storedDrafts
+                                        else Nothing
                             io_ $ do
                                 env.offlineStore.deletePendingSave docId
+                                env.offlineStore.deletePendingSave doc.id
                                 env.offlineStore.deleteCachedDocument docId
+                                env.offlineStore.deleteSyncConflict docId
+                                env.offlineStore.deleteSyncConflict doc.id
                                 env.draftStorage.deleteStoredDraft docId
-                                env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id))
-                            syncLocalDraftForCurrentState
+                                for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
+                                when (fmap (.id) stBefore.selectedDocument == Just docId) $
+                                    env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id))
+                            when wasSelectedBefore syncLocalDraftForCurrentState
                         else do
                             modify $ \ s ->
                                 let base :: ClientState
@@ -4484,7 +4560,7 @@ updateClientCore env action = case action of
                     io_ (env.offlineStore.deletePendingSave docId)
                     io_ (env.draftStorage.deleteStoredDraft docId)
                     for_ (currentUserId stBefore) $ \ uid ->
-                        io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId))
+                        io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId (TabSoftDelete doc.deletedAt)))
                     when wasSelected (io_ (env.sendEditorCmd CmdResetEditor))
                     io (TagsLoaded seqNo <$> listTags env.apiClient)
                     io (FoldersLoaded seqNo <$> listFolders env.apiClient)
@@ -4566,7 +4642,7 @@ updateClientCore env action = case action of
                     io_ (env.offlineStore.deleteSyncConflict docId)
                     io_ (env.draftStorage.deleteStoredDraft docId)
                     for_ (currentUserId stBefore) $ \ uid ->
-                        io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId))
+                        io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId TabPermanentDelete))
                     when wasSelected (io_ (env.sendEditorCmd CmdResetEditor))
                 Left _ -> pure ()
     UpdateExtensionParam extId cmdId paramKey paramVal -> do
@@ -5038,7 +5114,7 @@ updateClientCore env action = case action of
                                 io_ (env.offlineStore.deleteSyncConflict did)
                                 io_ (env.draftStorage.deleteStoredDraft did)
                                 for_ (currentUserId st) $ \ uid ->
-                                    io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid did))
+                                    io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid did TabPermanentDelete))
                             else do
                                 modify $ \ s ->
                                     let base :: ClientState
@@ -5988,33 +6064,103 @@ updateClientCore env action = case action of
                     when (matchSelected && not isDirtySelected && isNothing st.savingDocument) $
                         io (TabDocReloaded authSeq newDocId False <$> getDocument env.apiClient newDocId)
                     when (isNothing st.savingDocument && isNothing st.syncingDocId) reloadDocumentsForCurrentFilter
-            (Just uid, TabDocDeleted evUid docId) | uid == evUid -> do
+            (Just uid, TabDocDeleted evUid docId deleteKind) | uid == evUid -> do
                 let matchSelected :: Bool
                     matchSelected = fmap (.id) st.selectedDocument == Just docId
 
                     isDirtySelected :: Bool
                     isDirtySelected = matchSelected && isCurrentDocumentDirty st
 
+                    isPermanent :: Bool
+                    isPermanent = case deleteKind of
+                        TabPermanentDelete -> True
+                        TabSoftDelete{}    -> False
+
                     shouldClearLocalSelected :: Bool
                     shouldClearLocalSelected =
-                        matchSelected
+                        isPermanent
+                            && matchSelected
                             && not isDirtySelected
                             && (isLocalDocumentId docId || st.networkStatus == NetworkOffline || isNothing (currentAuthSession st))
+
+                    becameTrashedOffline :: Bool
+                    becameTrashedOffline =
+                        not shouldClearLocalSelected
+                            && matchSelected
+                            && not isDirtySelected
+                            && (st.networkStatus == NetworkOffline || isNothing (currentAuthSession st))
+                            && case (deleteKind, st.selectedDocument) of
+                                (TabSoftDelete (Just _), Just selDoc) -> isNothing selDoc.deletedAt
+                                _                                     -> False
+
+                    markDocTrashed :: Maybe UTCTime -> Document -> Document
+                    markDocTrashed mTs d = Document
+                        { id        = d.id
+                        , title     = d.title
+                        , body      = d.body
+                        , format    = d.format
+                        , folder    = d.folder
+                        , tags      = d.tags
+                        , revision  = d.revision
+                        , createdAt = d.createdAt
+                        , updatedAt = d.updatedAt
+                        , deletedAt = mTs <|> d.deletedAt
+                        }
+
+                    markSummaryTrashed :: Maybe UTCTime -> DocumentSummary -> DocumentSummary
+                    markSummaryTrashed mTs ds = DocumentSummary
+                        { id        = ds.id
+                        , title     = ds.title
+                        , format    = ds.format
+                        , folder    = ds.folder
+                        , tags      = ds.tags
+                        , revision  = ds.revision
+                        , createdAt = ds.createdAt
+                        , updatedAt = ds.updatedAt
+                        , deletedAt = mTs <|> ds.deletedAt
+                        }
                 modify $ \ s ->
-                    let base :: ClientState
+                    let nextCachedDocs :: Map DocumentId CachedDocument
+                        nextCachedDocs = case deleteKind of
+                            TabPermanentDelete -> Map.delete docId s.cachedDocuments
+                            TabSoftDelete mTs  -> Map.adjust (\ cd -> cd { document = markDocTrashed mTs cd.document }) docId s.cachedDocuments
+
+                        nextCachedSummaries :: Map DocumentId CachedDocumentSummary
+                        nextCachedSummaries = case deleteKind of
+                            TabPermanentDelete -> Map.delete docId s.cachedDocSummaries
+                            TabSoftDelete mTs  -> Map.adjust (\ cs -> CachedDocumentSummary cs.ownerId (markSummaryTrashed mTs cs.summary) cs.cachedAt) docId s.cachedDocSummaries
+
+                        nextSelectedDoc :: Maybe Document
+                        nextSelectedDoc
+                            | shouldClearLocalSelected = Nothing
+                            | matchSelected && not isDirtySelected = case deleteKind of
+                                TabSoftDelete mTs | st.networkStatus == NetworkOffline || isNothing (currentAuthSession st) ->
+                                    fmap (markDocTrashed mTs) s.selectedDocument
+                                _ -> s.selectedDocument
+                            | otherwise = s.selectedDocument
+
+                        base :: ClientState
                         base = (if shouldClearLocalSelected then clearDirtyFlags else id) s
                             { confirmSoftDelete        = if s.confirmSoftDelete == Just docId then Nothing else s.confirmSoftDelete
+                            , confirmPermanentDelete   = if isPermanent && s.confirmPermanentDelete == Just docId then Nothing else s.confirmPermanentDelete
                             , pendingSaves             = Map.delete docId s.pendingSaves
                             , syncSkippedDocIds        = Set.delete docId s.syncSkippedDocIds
-                            , syncConflicts            = Map.delete docId s.syncConflicts
+                            , syncConflicts            = if isPermanent then Map.delete docId s.syncConflicts else s.syncConflicts
                             , failedOfflineWriteDocIds = Set.delete docId s.failedOfflineWriteDocIds
                             , pendingSaveRollbacks     = Map.delete docId s.pendingSaveRollbacks
-                            , conflictWriteRollbacks   = Map.delete docId s.conflictWriteRollbacks
+                            , conflictWriteRollbacks   = if isPermanent then Map.delete docId s.conflictWriteRollbacks else s.conflictWriteRollbacks
                             , storedDrafts             = if isDirtySelected then s.storedDrafts else Map.delete docId s.storedDrafts
-                            , orphanedDrafts           = Map.delete docId s.orphanedDrafts
-                            , cachedDocuments          = Map.delete docId s.cachedDocuments
-                            , cachedDocSummaries       = Map.delete docId s.cachedDocSummaries
-                            , selectedDocument         = if shouldClearLocalSelected then Nothing else s.selectedDocument
+                            , orphanedDrafts           = if isPermanent then Map.delete docId s.orphanedDrafts else s.orphanedDrafts
+                            , cachedDocuments          = nextCachedDocs
+                            , cachedDocSummaries       = nextCachedSummaries
+                            , selectedDocument         = nextSelectedDoc
+                            , editorSyncVersion        = if becameTrashedOffline then s.editorSyncVersion + 1 else s.editorSyncVersion
+                            , openingDocumentId        = if shouldClearLocalSelected && s.openingDocumentId == Just docId then Nothing else s.openingDocumentId
+                            , restoredDraftDocId       = if shouldClearLocalSelected && s.restoredDraftDocId == Just docId then Nothing else s.restoredDraftDocId
+                            , staleDraftPrompt         = if shouldClearLocalSelected then case s.staleDraftPrompt of
+                                Just sd | sd.docId == docId -> Nothing
+                                other                       -> other
+                                else s.staleDraftPrompt
                             , draft                    = if shouldClearLocalSelected then emptyEditorDraft else s.draft
                             , editorStats              = if shouldClearLocalSelected then emptyEditorStats else s.editorStats
                             , extensionsPanelOpen      = not shouldClearLocalSelected && s.extensionsPanelOpen
@@ -6038,6 +6184,7 @@ updateClientCore env action = case action of
                                         }
                             else base
                 when shouldClearLocalSelected (io_ (env.sendEditorCmd CmdResetEditor))
+                when becameTrashedOffline (syncEditorFromCurrentState False)
                 when (st.networkStatus == NetworkOnline && isJust (currentAuthSession st)) $ do
                     when (matchSelected && not isDirtySelected && isNothing st.savingDocument && not (isLocalDocumentId docId)) $
                         io (TabDocReloaded authSeq docId True <$> getDocument env.apiClient docId)
@@ -7425,7 +7572,7 @@ updateClientCore env action = case action of
             env.offlineStore.deleteSyncConflict docId
             env.draftStorage.deleteStoredDraft docId
             for_ (currentUserId stBefore) $ \ uid ->
-                env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId)
+                env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId TabPermanentDelete)
         when wasSelected (io_ (env.sendEditorCmd CmdResetEditor))
 
     loadAuthenticatedWorkspace :: Effect () () ClientState ClientAction

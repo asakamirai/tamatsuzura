@@ -248,6 +248,7 @@ import           TamaTsuzura.Client.OfflineSync
     , PendingSyncSave(..)
     , SyncConflict(..)
     , SyncStatus(..)
+    , TabDeleteKind(..)
     , TabSyncEvent(..)
     , ThemeMode(..)
     , UserExtensionPrefs(..)
@@ -263,6 +264,7 @@ import           TamaTsuzura.Client.OfflineSync
     , decodePendingSyncSaveListJson
     , decodeStoreWriteJson
     , decodeSyncConflictListJson
+    , decodeTabSyncEventJson
     , decodeUserExtensionPrefsJson
     , defaultDisplaySettings
     , encodeCachedAuthProfileJson
@@ -270,6 +272,7 @@ import           TamaTsuzura.Client.OfflineSync
     , encodeDisplaySettingsJson
     , encodePendingSyncSaveJson
     , encodeSyncConflictJson
+    , encodeTabSyncEventJson
     , encodeUserExtensionPrefsJson
     , enqueuePendingSave
     , filterCachedDocuments
@@ -378,7 +381,7 @@ import           TamaTsuzura.Common.Revision
 import           TamaTsuzura.Common.Text              (ToText(..))
 import           TamaTsuzura.Common.Validation        (ValidationError(..), maxDocumentBodyBytes)
 import           TamaTsuzura.ExtensionApi             (CommandId(..), ExtensionCategory(..), ExtensionError(..), ExtensionId(..), validateExtensionRegistry)
-import           Test.Hspec                           (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldReturn, shouldSatisfy)
+import           Test.Hspec                           (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldNotSatisfy, shouldReturn, shouldSatisfy)
 import           Test.QuickCheck                      (property)
 
 main :: IO ()
@@ -7253,7 +7256,7 @@ spec = do
                     , documentSummaries     = [toDocumentSummary localDoc]
                     , totalDocuments        = 1
                     }
-            (sAfterTabDel, _) <- runActionQueue env0 [TabEventReceived (TabDocDeleted uid localId)] sOffSelectedLocal
+            (sAfterTabDel, _) <- runActionQueue env0 [TabEventReceived (TabDocDeleted uid localId TabPermanentDelete)] sOffSelectedLocal
             sAfterTabDel.selectedDocument `shouldBe` Nothing
             sAfterTabDel.documentSummaries `shouldBe` []
 
@@ -7903,6 +7906,186 @@ spec = do
             (sMobOpen, _) <- runActionQueue env0 [ToggleExtensionsPanel] sMobList
             sMobOpen.extensionsPanelOpen `shouldBe` True
             sMobOpen.mobilePane `shouldBe` PaneEditor
+
+    describe "M21 Phase 1: Local delete clarity, idempotency replay ghost removal, and TabDocDeleted kind distinction" $ do
+        it "labels local-* delete button and confirmation modals clearly as permanent local deletion and closes toolbar menu" $ do
+            authBase <- mkAuthenticatedState
+            (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            localDoc <- mkSampleDocument "local-m21-del-1" "ローカル文書"
+            let sLocal :: ClientState
+                sLocal = (applyDocumentCreated jaMessages (Right localDoc) authBase)
+                    { confirmSoftDelete = Just localDoc.id }
+                htmlSoft :: Text
+                htmlSoft = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sLocal (viewClient jaMessages sLocal)))
+            htmlSoft `shouldSatisfy` Txt.isInfixOf jaMessages.actionDeleteLocalDoc
+            htmlSoft `shouldSatisfy` Txt.isInfixOf jaMessages.confirmLocalDeleteTitle
+            htmlSoft `shouldSatisfy` Txt.isInfixOf jaMessages.confirmLocalDeleteBody
+            htmlSoft `shouldSatisfy` Txt.isInfixOf jaMessages.actionConfirmLocalDelete
+            htmlSoft `shouldNotSatisfy` Txt.isInfixOf jaMessages.confirmSoftDeleteTitle
+
+            let sLocalPerm :: ClientState
+                sLocalPerm = sLocal { confirmSoftDelete = Nothing, confirmPermanentDelete = Just localDoc.id }
+                htmlPerm :: Text
+                htmlPerm = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sLocalPerm (viewClient jaMessages sLocalPerm)))
+            htmlPerm `shouldSatisfy` Txt.isInfixOf jaMessages.confirmLocalDeleteTitle
+            htmlPerm `shouldSatisfy` Txt.isInfixOf jaMessages.confirmLocalDeleteBody
+            htmlPerm `shouldNotSatisfy` Txt.isInfixOf jaMessages.confirmPermanentDelBody
+
+            -- RequestPermanentDelete closes toolbarMenuOpen and ConfirmPermanentDelete discards with noticeLocalDocDiscarded
+            let sMenuOpen :: ClientState
+                sMenuOpen = (applyDocumentCreated jaMessages (Right localDoc) authBase) { toolbarMenuOpen = True }
+            (sReqPerm, _) <- runActionQueue env0 [RequestPermanentDelete localDoc.id] sMenuOpen
+            sReqPerm.toolbarMenuOpen `shouldBe` False
+            sReqPerm.confirmPermanentDelete `shouldBe` Just localDoc.id
+            (sDiscarded, _) <- runActionQueue env0 [ConfirmPermanentDelete localDoc.id] sReqPerm
+            sDiscarded.selectedDocument `shouldBe` Nothing
+            sDiscarded.statusNotice `shouldBe` Just jaMessages.noticeLocalDocDiscarded
+
+        it "removes local-* ghost row, deduplicates totalDocuments, preserves pending body flag, and cleans IndexedDB on idempotencyReplayMismatch" $ do
+            authBase <- mkAuthenticatedState
+            deletedConflictsRef <- newIORef ([] :: [DocumentId])
+            deletedPendingRef <- newIORef ([] :: [DocumentId])
+            (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            let envRec :: ClientEnv
+                envRec = env0
+                    { offlineStore = env0.offlineStore
+                        { deleteSyncConflict = \ did -> modifyIORef' deletedConflictsRef (did :)
+                        , deletePendingSave  = \ did -> modifyIORef' deletedPendingRef (did :)
+                        }
+                    }
+            localDoc <- mkSampleDocument "local-m21-ghost-1" "ローカル初稿"
+            serverDoc <- mkSampleDocument "doc-m21-server-1" "別タブ保存済み"
+            let baseDraft :: EditorDraft
+                baseDraft = draftFromDocument localDoc
+                localDraft :: EditorDraft
+                localDraft = EditorDraft baseDraft.titleInput (DocumentBody "最新ローカル本文") baseDraft.format baseDraft.folderInput baseDraft.tagsInput
+                -- Both local-* and serverDoc exist in documentSummaries (duplicate ghost state)
+                sSaving :: ClientState
+                sSaving = (applyDocumentCreated jaMessages (Right localDoc) authBase)
+                    { draft                = localDraft
+                    , savingDocument       = Just (localDoc.id, localDraft)
+                    , hasPendingEditorBody = True
+                    , openingDocumentId    = Just localDoc.id
+                    , restoredDraftDocId   = Just localDoc.id
+                    , documentSummaries    = [toDocumentSummary localDoc, toDocumentSummary serverDoc]
+                    , totalDocuments       = 2
+                    }
+            (sAfter, _) <- runActionQueue envRec [DocumentSaved sSaving.authSessionSeq localDoc.id (Right serverDoc)] sSaving
+            map (.id) sAfter.documentSummaries `shouldBe` [serverDoc.id]
+            sAfter.totalDocuments `shouldBe` 1
+            fmap (.id) sAfter.selectedDocument `shouldBe` Just serverDoc.id
+            sAfter.openingDocumentId `shouldBe` Just serverDoc.id
+            sAfter.restoredDraftDocId `shouldBe` Just serverDoc.id
+            sAfter.hasPendingEditorBody `shouldBe` True
+            sAfter.draft.body `shouldBe` DocumentBody "最新ローカル本文"
+            delConflicts <- readIORef deletedConflictsRef
+            delPending <- readIORef deletedPendingRef
+            (localDoc.id `elem` delConflicts && serverDoc.id `elem` delConflicts) `shouldBe` True
+            (localDoc.id `elem` delPending && serverDoc.id `elem` delPending) `shouldBe` True
+
+        it "distinguishes TabSoftDelete from TabPermanentDelete, preserves syncConflicts/offline trash, and syncs read-only editor" $ do
+            authBase <- mkAuthenticatedState
+            uid <- mkSampleUserId "user-alice"
+            broadcastRef <- newIORef ([] :: [TabSyncEvent])
+            (env0, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            let envRec :: ClientEnv
+                envRec = env0
+                    { offlineStore = env0.offlineStore
+                        { broadcastTabEvent = \ ev -> modifyIORef' broadcastRef (ev :)
+                        }
+                    }
+            doc <- mkSampleDocument "doc-m21-tab-1" "共有文書"
+
+            -- Round-trip JSON for both delete kinds, legacy JSON without deleteKind, and invalid deleteKind rejection
+            let softEv :: TabSyncEvent
+                softEv = TabDocDeleted uid doc.id (TabSoftDelete (Just sampleLaterUtcTime))
+                permEv :: TabSyncEvent
+                permEv = TabDocDeleted uid doc.id TabPermanentDelete
+            decodeTabSyncEventJson (encodeTabSyncEventJson softEv) `shouldBe` Just softEv
+            decodeTabSyncEventJson (encodeTabSyncEventJson permEv) `shouldBe` Just permEv
+            let legacyDeletedJson :: Text
+                legacyDeletedJson = "{\"type\":\"doc_deleted\",\"ownerId\":\"user-alice\",\"docId\":\"doc-m21-tab-1\"}"
+            decodeTabSyncEventJson legacyDeletedJson `shouldBe` Just permEv
+            let invalidDeletedJson :: Text
+                invalidDeletedJson = "{\"type\":\"doc_deleted\",\"ownerId\":\"user-alice\",\"docId\":\"doc-m21-tab-1\",\"deleteKind\":\"bogus\"}"
+            decodeTabSyncEventJson invalidDeletedJson `shouldBe` Nothing
+
+            -- DocumentSoftDeleted broadcasts TabSoftDelete with deletedAt
+            let trashedDoc :: Document
+                trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) doc
+            (_, _) <- runActionQueue envRec [DocumentSoftDeleted authBase.authSessionSeq doc.id (Right trashedDoc)] authBase
+            broadcasts <- readIORef broadcastRef
+            broadcasts `shouldSatisfy` elem softEv
+
+            -- TabSoftDelete preserves syncConflicts, marks cached doc/summary trashed, and syncs clean selected doc to read-only
+            let conflictSave :: PendingSyncSave
+                conflictSave = PendingSyncSave
+                    { docId         = doc.id
+                    , ownerId       = uid
+                    , title         = doc.title
+                    , body          = DocumentBody "退避本文"
+                    , format        = doc.format
+                    , folder        = doc.folder
+                    , tags          = doc.tags
+                    , baseRevision  = doc.revision
+                    , baseUpdatedAt = Just doc.updatedAt
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = False
+                    , queuedAt      = sampleUtcTime
+                    }
+                conflict :: SyncConflict
+                conflict = SyncConflict
+                    { docId      = doc.id
+                    , ownerId    = uid
+                    , localSave  = conflictSave
+                    , detectedAt = sampleUtcTime
+                    , reason     = "conflict"
+                    , kind       = ConflictRevisionMismatch
+                    }
+                cachedDoc :: CachedDocument
+                cachedDoc = CachedDocument uid doc sampleUtcTime
+                sWithConflict :: ClientState
+                sWithConflict = authBase
+                    { networkStatus         = NetworkOffline
+                    , isServingOfflineCache = True
+                    , selectedDocument      = Just doc
+                    , draft                 = draftFromDocument doc
+                    , cachedDocuments       = Map.singleton doc.id cachedDoc
+                    , cachedDocSummaries    = Map.singleton doc.id (toCachedDocumentSummary cachedDoc)
+                    , syncConflicts         = Map.singleton doc.id conflict
+                    , documentSummaries     = [toDocumentSummary doc]
+                    , totalDocuments        = 1
+                    }
+            writeIORef cmdRef []
+            (sSoft, _) <- runActionQueue envRec [TabEventReceived softEv] sWithConflict
+            Map.member doc.id sSoft.syncConflicts `shouldBe` True
+            Map.member doc.id sSoft.cachedDocuments `shouldBe` True
+            Map.member doc.id sSoft.cachedDocSummaries `shouldBe` True
+            fmap (\ cd -> cd.document.deletedAt) (Map.lookup doc.id sSoft.cachedDocuments) `shouldBe` Just (Just sampleLaterUtcTime)
+            fmap (\ cs -> cs.summary.deletedAt) (Map.lookup doc.id sSoft.cachedDocSummaries) `shouldBe` Just (Just sampleLaterUtcTime)
+            fmap (.deletedAt) sSoft.selectedDocument `shouldBe` Just (Just sampleLaterUtcTime)
+            sSoft.editorSyncVersion `shouldBe` (sWithConflict.editorSyncVersion + 1)
+            cmdsAfterSoft <- readIORef cmdRef
+            let hasReadOnlySet :: EditorCommand -> Bool
+                hasReadOnlySet (CmdSyncDocument payload) = payload.readOnly
+                hasReadOnlySet _                         = False
+            cmdsAfterSoft `shouldSatisfy` any hasReadOnlySet
+            -- Active filter hides trashed summary, while trashed filter displays it from offline cache
+            sSoft.documentSummaries `shouldBe` []
+            (sTrashView, _) <- runActionQueue envRec [RequestStatusFilter StatusTrashed] sSoft
+            map (.id) sTrashView.documentSummaries `shouldBe` [doc.id]
+
+            -- Dirty selected document is protected from overwriting deletedAt on TabSoftDelete
+            let sDirtyOffline :: ClientState
+                sDirtyOffline = sWithConflict { draftMetaDirty = True }
+            (sSoftDirty, _) <- runActionQueue envRec [TabEventReceived softEv] sDirtyOffline
+            fmap (.deletedAt) sSoftDirty.selectedDocument `shouldBe` Just Nothing
+
+            -- TabPermanentDelete removes syncConflicts and cached entries
+            (sPerm, _) <- runActionQueue envRec [TabEventReceived permEv] sSoft
+            Map.member doc.id sPerm.syncConflicts `shouldBe` False
+            Map.member doc.id sPerm.cachedDocuments `shouldBe` False
+            Map.member doc.id sPerm.cachedDocSummaries `shouldBe` False
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

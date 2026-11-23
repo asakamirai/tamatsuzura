@@ -1356,10 +1356,10 @@ viewEditorToolbar msgs state doc =
                                         <> [ H.button_
                                                 ( [ HP.type_ "button"
                                                   , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact"
-                                                  , HE.onClick (SoftDeleteDocument doc.id)
+                                                  , HE.onClick (if isLocalDocumentId doc.id then RequestPermanentDelete doc.id else SoftDeleteDocument doc.id)
                                                   ] <> disabledAttr (isBusy || (isOfflineAuth && not (isLocalDocumentId doc.id)))
                                                 )
-                                                [ text (ms msgs.actionMoveToTrash) ]
+                                                [ text (ms (if isLocalDocumentId doc.id then msgs.actionDeleteLocalDoc else msgs.actionMoveToTrash)) ]
                                            | not readOnly
                                            ]
                                     )
@@ -2495,25 +2495,43 @@ viewModals msgs state = case state.authState of
             , case state.confirmSoftDelete of
                 Nothing    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 Just docId ->
-                    viewConfirmModal
-                        msgs.confirmSoftDeleteTitle
-                        msgs.confirmSoftDeleteBody
-                        msgs.actionConfirmSoftDelete
-                        msgs.actionCancel
-                        (ConfirmSoftDeleteDocument docId)
-                        CancelSoftDeleteDocument
-                        "tt-btn tt-btn-danger"
+                    if isLocalDocumentId docId
+                        then viewConfirmModal
+                            msgs.confirmLocalDeleteTitle
+                            msgs.confirmLocalDeleteBody
+                            msgs.actionConfirmLocalDelete
+                            msgs.actionCancel
+                            (ConfirmSoftDeleteDocument docId)
+                            CancelSoftDeleteDocument
+                            "tt-btn tt-btn-danger"
+                        else viewConfirmModal
+                            msgs.confirmSoftDeleteTitle
+                            msgs.confirmSoftDeleteBody
+                            msgs.actionConfirmSoftDelete
+                            msgs.actionCancel
+                            (ConfirmSoftDeleteDocument docId)
+                            CancelSoftDeleteDocument
+                            "tt-btn tt-btn-danger"
             , case state.confirmPermanentDelete of
                 Nothing    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 Just docId ->
-                    viewConfirmModal
-                        msgs.confirmPermanentDelTitle
-                        msgs.confirmPermanentDelBody
-                        msgs.actionConfirmPermanentDel
-                        msgs.actionCancel
-                        (ConfirmPermanentDelete docId)
-                        CancelPermanentDelete
-                        "tt-btn tt-btn-danger"
+                    if isLocalDocumentId docId
+                        then viewConfirmModal
+                            msgs.confirmLocalDeleteTitle
+                            msgs.confirmLocalDeleteBody
+                            msgs.actionConfirmLocalDelete
+                            msgs.actionCancel
+                            (ConfirmPermanentDelete docId)
+                            CancelPermanentDelete
+                            "tt-btn tt-btn-danger"
+                        else viewConfirmModal
+                            msgs.confirmPermanentDelTitle
+                            msgs.confirmPermanentDelBody
+                            msgs.actionConfirmPermanentDel
+                            msgs.actionCancel
+                            (ConfirmPermanentDelete docId)
+                            CancelPermanentDelete
+                            "tt-btn tt-btn-danger"
             , if state.confirmEmptyTrash
                 then viewConfirmModal
                     msgs.confirmEmptyTrashTitle

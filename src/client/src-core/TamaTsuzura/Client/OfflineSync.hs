@@ -20,6 +20,7 @@ module TamaTsuzura.Client.OfflineSync
     , ConflictKind(..)
     , SyncConflict(..)
     , SyncStatus(..)
+    , TabDeleteKind(..)
     , TabSyncEvent(..)
     , ThemeMode(..)
     , EditorFontSize(..)
@@ -431,13 +432,23 @@ data SyncStatus
       -- ^ 競合退避された変更が存在する (件数)
     deriving (Eq, Show)
 
+-- | マルチタブ削除イベントの削除種別。
+-- 論理削除 (ゴミ箱移動) と完全削除 (復元不可) を区別し、
+-- 論理削除時に他タブの競合退避データやオフラインゴミ箱キャッシュを誤消去しないようにする。
+data TabDeleteKind
+    = TabSoftDelete !(Maybe UTCTime)
+      -- ^ ゴミ箱移動 (論理削除・削除日時)
+    | TabPermanentDelete
+      -- ^ 完全削除または未同期ローカル文書の破棄
+    deriving (Eq, Show)
+
 -- | 同一ブラウザ上の他タブ間で @BroadcastChannel@ を介して交換する同期イベント。
 -- オンライン復帰時の重複 @POST@・偽 409・同時編集時の無警告上書きを防止する。
 data TabSyncEvent
     = TabDocSaved !UserId !(Maybe DocumentId) !DocumentId !RevisionNumber
       -- ^ 他タブが文書をサーバへ保存・同期完了した (所有者, 昇格前ローカル ID, 確定文書 ID, 確定リビジョン)
-    | TabDocDeleted !UserId !DocumentId
-      -- ^ 他タブが文書をゴミ箱移動または完全削除した (所有者, 文書 ID)
+    | TabDocDeleted !UserId !DocumentId !TabDeleteKind
+      -- ^ 他タブが文書をゴミ箱移動または完全削除した (所有者, 文書 ID, 削除種別)
     | TabPendingUpdated !UserId
       -- ^ 他タブが未同期キューまたは競合退避を更新した (所有者)
     | TabSyncLockReleased !UserId
@@ -452,11 +463,16 @@ instance ToJSON TabSyncEvent where
         , "docId"     Aeson..= docId
         , "revision"  Aeson..= rev
         ]
-    toJSON (TabDocDeleted uid docId) = Aeson.object
-        [ "type"    Aeson..= ("doc_deleted" :: Text)
-        , "ownerId" Aeson..= uid
-        , "docId"   Aeson..= docId
-        ]
+    toJSON (TabDocDeleted uid docId deleteKind) = Aeson.object $
+        [ "type"       Aeson..= ("doc_deleted" :: Text)
+        , "ownerId"    Aeson..= uid
+        , "docId"      Aeson..= docId
+        , "deleteKind" Aeson..= case deleteKind of
+            TabSoftDelete{}    -> ("soft" :: Text)
+            TabPermanentDelete -> "permanent"
+        ] <> case deleteKind of
+            TabSoftDelete (Just ts) -> [ "deletedAt" Aeson..= ts ]
+            _                       -> []
     toJSON (TabPendingUpdated uid) = Aeson.object
         [ "type"    Aeson..= ("pending_updated" :: Text)
         , "ownerId" Aeson..= uid
@@ -476,10 +492,16 @@ instance FromJSON TabSyncEvent where
                     <*> obj Aeson..:? "oldDocId"
                     <*> obj Aeson..:  "docId"
                     <*> obj Aeson..:  "revision"
-            "doc_deleted" ->
-                TabDocDeleted
-                    <$> obj Aeson..: "ownerId"
-                    <*> obj Aeson..: "docId"
+            "doc_deleted" -> do
+                uid <- obj Aeson..: "ownerId"
+                docId <- obj Aeson..: "docId"
+                mKind <- obj Aeson..:? ("deleteKind" :: Aeson.Key)
+                deleteKind <- case (mKind :: Maybe Text) of
+                    Just "soft"      -> TabSoftDelete <$> obj Aeson..:? ("deletedAt" :: Aeson.Key)
+                    Just "permanent" -> pure TabPermanentDelete
+                    Nothing          -> pure TabPermanentDelete
+                    Just other       -> fail ("Unknown TabDeleteKind: " <> Txt.unpack other)
+                pure (TabDocDeleted uid docId deleteKind)
             "pending_updated" ->
                 TabPendingUpdated <$> obj Aeson..: "ownerId"
             "sync_lock_released" ->

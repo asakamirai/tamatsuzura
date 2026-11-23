@@ -299,6 +299,8 @@ data UiMessages = UiMessages
       -- ^ 過去リビジョン復元完了通知
     , actionMoveToTrash          :: !Text
       -- ^ ゴミ箱へ移動ボタンラベル
+    , actionDeleteLocalDoc       :: !Text
+      -- ^ 未同期ローカル文書の完全削除ボタンラベル
     , actionRestore              :: !Text
       -- ^ ゴミ箱から復元ボタンラベル
     , actionPermanentDelete      :: !Text
@@ -783,6 +785,12 @@ data UiMessages = UiMessages
       -- ^ 未保存変更付き文書のゴミ箱移動確認モーダル本文
     , actionConfirmSoftDelete    :: !Text
       -- ^ 未保存変更を破棄してゴミ箱へ移動する確定ボタンラベル
+    , confirmLocalDeleteTitle    :: !Text
+      -- ^ 未同期ローカル文書の完全削除確認モーダル見出し
+    , confirmLocalDeleteBody     :: !Text
+      -- ^ 未同期ローカル文書の完全削除確認モーダル本文
+    , actionConfirmLocalDelete   :: !Text
+      -- ^ 未同期ローカル文書の完全削除確定ボタンラベル
     , confirmPermanentDelBody    :: !Text
       -- ^ 完全削除確認モーダル本文
     , errNetworkPrefix           :: !Text
@@ -1005,6 +1013,7 @@ jaMessages = UiMessages
     , confirmRestoreRevBody      = "選択したリビジョンのタイトル・形式・本文を最新の内容として復元します（履歴は追記保存されます）。現在の未保存変更がある場合は破棄されます。"
     , noticeRevisionRestored     = "選択したリビジョンへ復元しました。"
     , actionMoveToTrash          = "ゴミ箱へ"
+    , actionDeleteLocalDoc       = "ローカル削除"
     , actionRestore              = "復元"
     , actionPermanentDelete      = "完全削除"
     , actionCancel               = "キャンセル"
@@ -1239,6 +1248,9 @@ jaMessages = UiMessages
     , confirmSoftDeleteTitle     = "未保存の変更があります。ゴミ箱へ移動しますか？"
     , confirmSoftDeleteBody      = "この文書には未保存のローカル変更があります。ゴミ箱へ移動すると未保存ドラフトは破棄されます。"
     , actionConfirmSoftDelete    = "破棄してゴミ箱へ"
+    , confirmLocalDeleteTitle    = "未同期のローカル文書を削除しますか？"
+    , confirmLocalDeleteBody     = "この文書はまだサーバへ同期されていないためゴミ箱へは移動せず、この端末から完全に削除されます。この操作は取り消せません。"
+    , actionConfirmLocalDelete   = "ローカルから完全削除"
     , confirmPermanentDelBody    = "この操作は取り消せません。対象文書はサーバから完全に削除されます。"
     , errNetworkPrefix           = "サーバへ接続できませんでした"
     , errValidationPrefix        = "入力内容に誤りがあります"

@@ -35,7 +35,7 @@
 | M18 | データ保護・オフライン同期・3-way マージの最終堅牢化 | **完了** | [M18.md](./project/history/M18.md) |
 | M19 | モバイル執筆 UX・大容量文書性能・Markdown/拡張・I18n の仕上げ | **完了** | [M19.md](./project/history/M19.md) |
 | M20 | セルフホスト本番運用・管理 CLI・サーバ堅牢性の仕上げ | **完了** | [M20.md](./project/history/M20.md) |
-| M21 | クライアントデータ保護・オフライン整合性・拡張/Markdown UX の修正 | **未着手** | - |
+| M21 | クライアントデータ保護・オフライン整合性・拡張/Markdown UX の修正 | **進行中** | - |
 | M22 | サーバ運用安全性・認証バースト防御と大容量差分/マージ省メモリ化 | **未着手** | - |
 
 ※ 各マイルストーンの詳細な目的・完了条件は [project/milestones.md](./project/milestones.md) を参照してください。
@@ -45,7 +45,7 @@
 ## 次のタスク
 
 **M21: クライアントデータ保護・オフライン整合性・拡張/Markdown UX の修正**
-- [ ] Phase 1: 未同期 `local-*` 削除の誤認防止・冪等リプレイゴースト行修正・マルチタブ `TabDocDeleted` 整合
+- [x] Phase 1: 未同期 `local-*` 削除の誤認防止・冪等リプレイゴースト行修正・マルチタブ `TabDocDeleted` 整合
 - [ ] Phase 2: ページネーション取りこぼし・モバイル画面回転キーボード検知・拡張カーソル/UTF-16 修正・一覧 UI 調整
 - [ ] Phase 3: Markdown 未閉じコメント/loose list 修正・`Common.Text` と `Client.Markdown` の TOC スラッグ統一・M21 完了アーカイブ
 
