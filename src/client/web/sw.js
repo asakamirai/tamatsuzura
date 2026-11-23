@@ -8,17 +8,24 @@ const CACHE_NAME = `${CACHE_PREFIX}${CACHE_VERSION}`;
 
 const APP_SHELL_ASSETS = __TAMATSUZURA_APP_SHELL_ASSETS__;
 
+function getScopeBasePath() {
+  try {
+    const scopeUrl = new URL(self.registration.scope);
+    return scopeUrl.pathname.endsWith("/") ? scopeUrl.pathname : `${scopeUrl.pathname}/`;
+  } catch (_err) {
+    return "/";
+  }
+}
+
 function isApiPathname(pathname) {
-  return (
-    pathname === "/api" ||
-    pathname.startsWith("/api/") ||
-    pathname.includes("/api/") ||
-    pathname.endsWith("/api")
-  );
+  const base = getScopeBasePath();
+  const apiPrefix = `${base}api`;
+  return pathname === apiPrefix || pathname.startsWith(`${apiPrefix}/`);
 }
 
 function isServiceWorkerScript(url) {
-  return url.pathname.endsWith("/sw.js");
+  const base = getScopeBasePath();
+  return url.pathname === `${base}sw.js`;
 }
 
 function isCacheableShellResponse(response) {
@@ -33,11 +40,14 @@ function isHtmlResponse(response) {
   return contentType.includes("text/html");
 }
 
-async function precacheAppShell(cache) {
+async function precacheAppShell(cache, isInitialInstall) {
+  // On first visit (no previous shell cache), allow reusing the HTTP cache populated
+  // moments earlier by index.js to avoid downloading the multi-megabyte Wasm binary twice.
+  // On subsequent updates, force cache revalidation so old/new Wasm+JS are never mixed.
+  const fetchCacheMode = isInitialInstall ? "default" : "no-cache";
   await Promise.all(
     APP_SHELL_ASSETS.map(async (asset) => {
-      // Bypass heuristic HTTP caches during SW install so versioned caches never mix old/new Wasm+JS.
-      const response = await fetch(asset, { cache: "no-cache" });
+      const response = await fetch(asset, { cache: fetchCacheMode });
       if (!isCacheableShellResponse(response)) {
         throw new Error(`Failed to precache ${asset}: HTTP ${response.status}`);
       }
@@ -51,7 +61,14 @@ self.addEventListener("install", (event) => {
   // confirms the update banner (which posts SKIP_WAITING) so open tabs never
   // mix old HTML/JS with newly cached Wasm assets.
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => precacheAppShell(cache))
+    caches.keys().then((keys) => {
+      const hasExistingShellCache = keys.some(
+        (key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME
+      );
+      return caches
+        .open(CACHE_NAME)
+        .then((cache) => precacheAppShell(cache, !hasExistingShellCache));
+    })
   );
 });
 
@@ -87,28 +104,38 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Never intercept or cache REST API calls or the Service Worker script itself.
-  if (isApiPathname(url.pathname) || isServiceWorkerScript(url)) {
+  // Never intercept requests outside this Service Worker's scope (e.g. custom tamatsuzura-api-base
+  // at origin root or sibling apps), REST API calls, or the Service Worker script itself.
+  const scopeBase = getScopeBasePath();
+  if (!url.pathname.startsWith(scopeBase) || isApiPathname(url.pathname) || isServiceWorkerScript(url)) {
     return;
   }
 
-  // Navigation requests: Network-First so online users receive updated HTML,
-  // falling back to the precached App Shell when offline.
+  // Navigation requests: version-consistent Cache-First so an active older SW never mixes
+  // newly fetched HTML with its versioned Wasm/JS cache or pollutes CACHE_NAME.
+  // Falls back to network on cache miss without caching non-HTML / 5xx responses.
   if (request.mode === "navigate") {
     event.respondWith(
-      fetch(request)
-        .then((response) => {
-          if (isHtmlResponse(response)) {
-            const copy = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put("./index.html", copy)).catch(() => {});
-          }
-          return response;
-        })
-        .catch(() =>
-          caches.open(CACHE_NAME).then((cache) =>
-            cache.match("./index.html").then((cached) => cached || cache.match("./"))
-          )
-        )
+      caches.open(CACHE_NAME).then((cache) =>
+        cache
+          .match("./index.html")
+          .then((cached) => cached || cache.match("./"))
+          .then((cached) => {
+            if (cached) {
+              return cached;
+            }
+            return fetch(request)
+              .then((response) => {
+                if (isHtmlResponse(response)) {
+                  cache.put("./index.html", response.clone()).catch(() => {});
+                }
+                return response;
+              })
+              .catch(() =>
+                cache.match("./index.html").then((fallback) => fallback || cache.match("./"))
+              );
+          })
+      )
     );
     return;
   }

@@ -10,7 +10,7 @@
 
 ## 現在地
 
-**M0〜M13 完了済み。現在は M14（クライアント大規模文書性能・32-bit Wasm メモリ最適化・PWA 安定化）から着手予定です。**
+**M0〜M14 完了済み。現在は M15（オフライン同期・データ整合性・マルチタブ競合の完全解消）から着手予定です。**
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
 | --- | --- | --- | --- |
@@ -28,8 +28,8 @@
 | M11 | 日常執筆の実用性向上（ページネーション・UX・Markdown・モバイル） | **完了** | [M11.md](./project/history/M11.md) |
 | M12 | 数 MB 文書・長期運用向け差分エンジンとストレージ性能最適化 | **完了** | [M12.md](./project/history/M12.md) |
 | M13 | セルフホスト実運用・アカウント管理・セキュリティ強化 | **完了** | [M13.md](./project/history/M13.md) |
-| M14 | クライアント大規模文書性能・32-bit Wasm メモリ最適化・PWA 安定化 | **未着手** | — |
-| M15 | オフライン同期・データ整合性・マルチタブ競合の完全解消 | **未着手** | — |
+| M14 | クライアント大規模文書性能・32-bit Wasm メモリ最適化・PWA 安定化 | **完了** | [M14.md](./project/history/M14.md) |
+| M15 | オフライン同期・データ整合性・マルチタブ競合の完全解消 | **進行中** | — |
 | M16 | モバイルファースト UI・日常執筆 UX・Haskell 拡張の実用化 | **未着手** | — |
 | M17 | セルフホスト本番デプロイ・管理 CLI・セキュリティ仕上げ | **未着手** | — |
 
@@ -39,10 +39,10 @@
 
 ## 次のタスク
 
-### M14: クライアント大規模文書性能・32-bit Wasm メモリ最適化・PWA 安定化
-- [x] Phase 1: 打鍵時の JS↔Wasm 全文往復デバウンス・ダーティ状態増分管理・分割プレビューデバウンス化
-- [x] Phase 2: `cached_docs` オンデマンド読込＋LRU 制限・`jsFetchRaw` 二重 JSON 解消・`fetchRaw` タイムアウト導入
-- [ ] Phase 3: Service Worker 更新バナー DOM 競合解消・Navigation キャッシュ整合化・Wasm 二重取得軽減・手動検証更新
+### M15: オフライン同期・データ整合性・マルチタブ競合の完全解消
+- [ ] Phase 1: 未同期 `pendingSaves` 上書き防止・起動時 `OfflineStoreLoaded`/`DraftsLoaded` レース解消・オフライン作成 ID 昇格時の `currentDocId`/Undo 維持・`queuedAt` 基準統一
+- [ ] Phase 2: IndexedDB 障害耐性（書き込み完了待ち・`beforeunload` 保護・`putCachedDocument` 失敗処理・`pagehide` 同期フラッシュ）および `AuthOfflineCached` 時 UI 制御・モーダルスタック解消
+- [ ] Phase 3: マルチタブ調停（`BroadcastChannel`/排他通知）・オフライン作成冪等キー・フォルダ/タグ楽観ロック・3-way メタデータ `baseDetail` 自動解決・`DocumentInTrash` 409 専用分類・404 孤立ドラフト救出改善・手動検証更新
 
 ---
 
