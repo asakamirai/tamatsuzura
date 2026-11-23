@@ -76,7 +76,7 @@
   - CodeMirror 6、IndexedDB、Service Worker 等のブラウザ固有 API のみを最小限の薄い JSFFI グルー層に局所化する。
 - **対象ブラウザ**:
   - スマートフォンおよび PC のメジャーなモダンブラウザ（Chromium 系、Firefox 等）を対象とする。
-  - Apple 系ブラウザ（Safari / iOS 系）の固有制約については制限事項としての対応を許容するが、モバイルファーストの観点から既知の制約は都度文書化する。
+  - Apple 系ブラウザ（Safari / iOS 系）の固有制約については制限事項としての対応を許容するが、モバイルファーストの観点から既知の制約は都度文書化する（[BROWSER_COMPATIBILITY.md](./BROWSER_COMPATIBILITY.md) 参照）。
 - **オフライン動作と PWA（M6）**:
   - オフライン時でも文書の閲覧・作成・編集（IndexedDB ドラフト保持）が可能であり、オンライン復帰時にサーバと安全に同期できること。
   - PWA（Service Worker + Web App Manifest）としてホーム画面へインストール可能とし、Wasm バイナリ等の静的アセットをキャッシュして 2 回目以降の起動を高速化する。

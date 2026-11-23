@@ -879,6 +879,29 @@
 
 ---
 
+### MT-28: モバイル幅 (`<900px`) ソフトキーボード展開時の編集領域・iOS `visualViewport.offsetTop` 追従（M19 Phase 1）
+
+**目的**: モバイル幅（`<900px`）でソフトキーボードを展開した際、およびメタデータパネル・検索パネルを同時展開した際に `.tt-editor-shell` と編集領域（`.tt-workspace`）が圧迫・崩壊せず快適に執筆できること、および iOS Safari の `visualViewport.offsetTop` パンに追従することを確認する。
+
+**前提条件**:
+- スマートフォン実機（Android Chrome / iOS Safari）または iOS Simulator（画面幅 360px〜430px）。※ ソフトキーボードによる `visualViewport` 縮小および手順 3 の iOS ビューポートパンは PC ブラウザの DevTools エミュレーションだけでは再現できないため、実機または Simulator での確認を前提とする。
+
+**手順と確認項目**:
+1. **ソフトキーボード展開時の編集領域確保**:
+   - モバイル幅で Markdown 文書を開き、本文エディタをタップしてソフトキーボードを表示する。
+   - 確認項目: `:root[data-keyboard-open="true"]` が付与され、ヘッダ（`.tt-header`）・表示設定バー（`.tt-display-settings-bar`）・ステータスバー（`.tt-statusbar`）が一時的に折りたたまれ、ツールバー・Markdown 補助バー（Markdown 文書時）・本文エディタ（`.tt-workspace` / `.tt-cm-pane`）が十分な高さ（本文エディタ最小 140px 以上）で表示されること。
+2. **「整理」・「検索・置換」パネル同時展開時のスクロール耐性**:
+   - ソフトキーボード展開状態でツールバー「その他」から「整理」または「検索・置換」パネルを開く。
+   - 確認項目: パネル自体が縦スクロール可能な上限高さに収まり、本文エディタが 0px に潰れず `.tt-editor-shell` の縦スクロールでエディタへ到達・入力できること。
+3. **iOS Safari での `visualViewport` 追従・モーダル表示・キーボード収納時の復帰**:
+   - iOS Safari で本文下部やタイトル欄をタップしてキーボードを表示・上下スクロールした際、ツールバーが画面外へ消えずに追従すること（`--tt-viewport-offset-top` / `data-vv-offset="true"` 反映）。
+   - ソフトキーボード展開状態でコマンドパレット等のモーダルを開いた際、モーダル上下がクリッピングされずスクロールで到達できること。
+   - キーボードを閉じた際、`data-keyboard-open` が解除されヘッダおよびステータスバーが元の状態へ復帰すること。
+
+**再実施が必要になる変更**: `src/client/web/browser-bridge.js`、`src/client/web/styles.css`、`docs/BROWSER_COMPATIBILITY.md` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

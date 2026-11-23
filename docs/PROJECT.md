@@ -44,7 +44,7 @@ M0〜M18 完了済み。現在は **M19: モバイル執筆 UX・大容量文書
 
 **M19: モバイル執筆 UX・大容量文書性能・Markdown/拡張・I18n の仕上げ**
 
-- [ ] Phase 1: モバイル幅 (`<900px`) ソフトキーボード展開時の `.tt-editor-shell` レイアウト修正・iOS `visualViewport.offsetTop` 対応・Safari/iOS 既知制約ドキュメント整備
+- [x] Phase 1: モバイル幅 (`<900px`) ソフトキーボード展開時の `.tt-editor-shell` レイアウト修正・iOS `visualViewport.offsetTop` 対応・Safari/iOS 既知制約ドキュメント整備
 - [ ] Phase 2: 大容量文書・一括処理の性能最適化（メタデータ入力時シリアライズ解消・Markdown インライン $O(N^2)$ 解消・VDOM 再描画軽減・一括エクスポート省メモリ化＋未同期反映）
 - [ ] Phase 3: Markdown・検索ショートカット・UX・アクセシビリティ修正（見出し ID 衝突防止・CSP/相対リンク・日本語 Markdown 構文・検索ショートカット/上限表示・ゴミ箱/削除確認/ページネーション/モーダルフォーカス）
 - [ ] Phase 4: Haskell 拡張機構・I18n 仕上げ（`extensionParams` ユーザー別永続化・文書未選択時設定アクセス・`MarkdownFormatter`/`TrimTrailingSpaces` 修正・`index.js`/`src/extensions/` ハードコード文言の I18n 分離）

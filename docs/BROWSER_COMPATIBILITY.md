@@ -1,0 +1,53 @@
+# BROWSER_COMPATIBILITY.md — 対象ブラウザおよび Safari / iOS 既知制約
+
+本ドキュメントは、[REQUIREMENTS.md](./REQUIREMENTS.md)（3-2. クライアント環境）に基づき、TamaTsuzura の対象ブラウザ方針および Apple 系ブラウザ（Safari / iOS WebKit）における既知制約・回避策をまとめたものです。
+
+---
+
+## 1. 対象ブラウザとサポート方針
+
+| カテゴリ | 対象ブラウザ | サポート位置づけ |
+| --- | --- | --- |
+| 主要対象 | Chromium 系（Chrome / Edge / Android Chrome 等）、Firefox（PC / Android） | フルサポート対象 |
+| 制約付き対応 | Safari（macOS）、Safari / WebKit 系ブラウザ（iOS / iPadOS） | 日常利用できるよう配慮しつつ、OS・エンジン固有制約は下記「既知制約」として明示 |
+
+### 最低要件（共通）
+- WebAssembly（JS BigInt Integration 対応）・ES Modules・IndexedDB・CSS `100dvh` 対応バージョン（目安: Chrome / Edge 108+、Firefox 101+、Safari / iOS 16.4+）。
+- PWA / Service Worker のオフライン機能を利用する場合は HTTPS 配信（ローカル検証の `localhost` / `127.0.0.1` を除く）が必要。
+
+---
+
+## 2. Safari / iOS 固有の既知制約と回避策
+
+### 2-1. ソフトキーボード展開時のビューポート挙動（`interactive-widget=resizes-content` 非対応・`visualViewport.offsetTop`）
+- **現象**: iOS Safari は `<meta name="viewport" content="..., interactive-widget=resizes-content">` をサポートしておらず、ソフトキーボード展開時にレイアウトビューポートを縮小せず、ビジュアルビューポートのみを縮小・パンします（`window.visualViewport.offsetTop > 0` が発生）。
+- **実装上の配慮**:
+  - `src/client/web/browser-bridge.js` で `window.visualViewport` の `resize` / `scroll` イベントを監視し、`--tt-viewport-height`・`--tt-viewport-offset-top`・`data-vv-offset`・`data-keyboard-open` を追従更新しています。
+  - モバイル幅（`<900px`）の編集画面でソフトキーボード展開中は、ヘッダおよびステータスバーを一時的に折りたたみ、編集領域（`.tt-workspace`）の最小高さを確保しつつ `.tt-editor-shell` を縦スクロール可能とすることで領域崩壊を防いでいます。
+- **残存する制約**: ピンチズーム操作直後やキーボードの高速な開閉時に、OS 側のビューポート通知タイミングにより 1〜数フレーム程度のレイアウト追従遅延が生じる場合があります。
+
+### 2-2. IndexedDB / Cache Storage の 7 日間自動削除（ITP / Script-Writable Storage Eviction）
+- **現象**: Safari（特に通常ブラウザタブでの利用時）では、7 日間以上ユーザーが当該サイトへ直接操作を行わない場合、IndexedDB（未保存ドラフト・オフライン文書キャッシュ・未同期保存キュー `pendingSaves`）および Service Worker のキャッシュが OS 側で自動削除されることがあります。
+- **回避策・推奨運用**:
+  - オンライン時にこまめに明示保存（`Ctrl+S` / `Cmd+S` または「保存」ボタン）を行い、未同期キューを長期放置しないでください。
+  - iOS でオフライン利用を頻繁に行う場合は、Safari の共有メニューから「ホーム画面に追加」して PWA スタンドアロンモードとして起動すると削除対象外となりやすくなります。
+
+### 2-3. バックグラウンド同期（Background Sync API）非対応
+- **現象**: Safari / iOS は Service Worker の `SyncManager`（Background Sync API）に非対応です。
+- **実装上の配慮**: アプリを完全にバックグラウンド終了した状態での自動同期には依存せず、次回起動時・オンライン復帰時（`online` イベント）・他タブ同期ロック解放時および手動「今すぐ同期」ボタンから未同期キューを安全に再送する設計としています（`visibilitychange` はタブ非表示時のドラフト即時退避と復帰時の Service Worker 更新確認に使用しています）。
+
+### 2-4. 非同期確認モーダル経由でのファイルインポート制約
+- **現象**: iOS Safari は、ユーザータップの同期コールスタックを外れた非同期処理（未保存確認モーダルで「変更を破棄して移動」を押した後のコールバック等）からの `input[type="file"].click()` をセキュリティ制限でブロックする場合があります。
+- **回避策**: 未保存確認モーダルで「変更を破棄して移動」を選んでもファイルピッカーが開かない場合は、通知案内に従い「インポート」ボタンを直接タップしてください。また「保存して移動」を選んだ場合は、非同期保存完了後に自動起動せず、再タップを促す通知を表示する設計としています。
+
+### 2-5. `beforeunload` ダイアログ非表示とタブ離脱時の保護
+- **現象**: iOS Safari では `beforeunload` の離脱確認ダイアログが表示されません。
+- **実装上の配慮**: `pagehide` および `visibilitychange`（`hidden`）イベント発火時に、デバウンス待ちの本文変更および IME 変換中の入力を含めて即座に IndexedDB ドラフトへ退避する設計としています。
+
+### 2-6. 32-bit Wasm メモリ上限と大容量文書・一括エクスポート
+- **現象**: iOS WebKit は単一タブあたりのメモリ制限がデスクトップブラウザより厳しく、数 MB クラスの文書を複数同時に扱う一括エクスポートや、複数タブでの同時起動時にタブが強制リロードされる場合があります。
+- **回避策**: 大容量文書を扱う際は不要なタブを閉じ、一括エクスポートでメモリ不足が生じる場合は文書単位のエクスポートを利用してください。
+
+### 2-7. macOS / iPadOS のキーボードショートカット
+- **現象**: macOS / iPadOS では `Ctrl+K` がシステム標準の「カーソルから行末まで削除」として使われる一方、ブラウザ予約キーと `Cmd` ショートカットが競合する場合があります。
+- **実装上の配慮**: コマンドパレット等は `Cmd+K`（M19 Phase 3 にて macOS 上での `Ctrl+K` 衝突回避を適用予定）に加え、ツールバー「コマンド」ボタンからも実行できるよう配慮しています。

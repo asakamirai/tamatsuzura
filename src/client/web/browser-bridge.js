@@ -99,16 +99,147 @@ function initMobileViewportAndFocusBridge() {
     }
   }
 
-  // Track visualViewport height so mobile 100dvh layout follows the soft keyboard smoothly
-  if (typeof window !== "undefined" && window.visualViewport && typeof document !== "undefined" && document.documentElement) {
-    const syncViewportHeight = () => {
-      const h = Math.round(window.visualViewport.height);
-      if (h > 100) {
-        document.documentElement.style.setProperty("--tt-viewport-height", `${h}px`);
+  // Track visualViewport height/pageTop and soft-keyboard state so mobile (<900px) layout
+  // follows the soft keyboard smoothly on both Android (resizes-content) and iOS Safari (visual viewport pan).
+  if (typeof window !== "undefined" && typeof document !== "undefined" && document.documentElement) {
+    const rootEl = document.documentElement;
+    const NON_TEXT_INPUT_TYPES = new Set([
+      "button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit",
+    ]);
+    const baselineHeights = { portrait: 0, landscape: 0 };
+    let viewportSyncRaf = 0;
+
+    const getOrientationKey = () => {
+      try {
+        if (window.screen && window.screen.orientation && typeof window.screen.orientation.type === "string") {
+          return window.screen.orientation.type.startsWith("landscape") ? "landscape" : "portrait";
+        }
+      } catch (_err) {
+        // Ignore screen.orientation access errors
+      }
+      if (typeof window.orientation === "number") {
+        return Math.abs(window.orientation) === 90 ? "landscape" : "portrait";
+      }
+      if (window.screen && typeof window.screen.width === "number" && typeof window.screen.height === "number") {
+        return window.screen.width > window.screen.height ? "landscape" : "portrait";
+      }
+      return window.innerWidth > window.innerHeight ? "landscape" : "portrait";
+    };
+
+    const isEditableElement = (el) => {
+      if (!el || el === document.body || el === rootEl) {
+        return false;
+      }
+      const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+      if (tag === "TEXTAREA") {
+        return !el.readOnly && !el.disabled;
+      }
+      if (tag === "INPUT") {
+        const inputType = typeof el.type === "string" ? el.type.toLowerCase() : "text";
+        return !NON_TEXT_INPUT_TYPES.has(inputType) && !el.readOnly && !el.disabled;
+      }
+      if (el.isContentEditable) {
+        return true;
+      }
+      if (typeof el.closest === "function") {
+        const cmContent = el.closest(".cm-content");
+        return Boolean(cmContent && cmContent.getAttribute("contenteditable") !== "false");
+      }
+      return false;
+    };
+
+    const syncViewportMetrics = () => {
+      viewportSyncRaf = 0;
+      const vv = window.visualViewport;
+      const isPinchZoomed = Boolean(vv && typeof vv.scale === "number" && Number.isFinite(vv.scale) && vv.scale > 1.05);
+      const isNarrow = window.innerWidth < 900;
+
+      if (isPinchZoomed) {
+        rootEl.style.removeProperty("--tt-viewport-height");
+        rootEl.style.setProperty("--tt-viewport-offset-top", "0px");
+        delete rootEl.dataset.vvOffset;
+        delete rootEl.dataset.keyboardOpen;
+        return;
+      }
+
+      const height = vv && typeof vv.height === "number" && vv.height > 0 ? Math.round(vv.height) : window.innerHeight;
+      const rawTop = vv && typeof vv.pageTop === "number" && Number.isFinite(vv.pageTop)
+        ? Math.round(vv.pageTop)
+        : (vv && typeof vv.offsetTop === "number" && Number.isFinite(vv.offsetTop) ? Math.round(vv.offsetTop) : 0);
+      const offsetTop = rawTop > 0 ? rawTop : 0;
+
+      if (height > 100) {
+        rootEl.style.setProperty("--tt-viewport-height", `${height}px`);
+      }
+      rootEl.style.setProperty("--tt-viewport-offset-top", `${offsetTop}px`);
+      if (offsetTop > 0 && isNarrow) {
+        rootEl.dataset.vvOffset = "true";
+      } else {
+        delete rootEl.dataset.vvOffset;
+      }
+
+      const orientationKey = getOrientationKey();
+      const editableFocused = isEditableElement(document.activeElement);
+      const candidateFullHeight = Math.max(window.innerHeight || 0, height || 0);
+      if (!editableFocused && offsetTop === 0) {
+        baselineHeights[orientationKey] = candidateFullHeight;
+      } else if (candidateFullHeight > baselineHeights[orientationKey]) {
+        baselineHeights[orientationKey] = candidateFullHeight;
+      }
+
+      const heightDrop = baselineHeights[orientationKey] - height;
+      const keyboardLikelyOpen =
+        isNarrow &&
+        editableFocused &&
+        (heightDrop >= 120 || (height > 100 && height < 480 && baselineHeights[orientationKey] >= 540));
+
+      if (keyboardLikelyOpen) {
+        rootEl.dataset.keyboardOpen = "true";
+      } else {
+        delete rootEl.dataset.keyboardOpen;
       }
     };
-    syncViewportHeight();
-    window.visualViewport.addEventListener("resize", syncViewportHeight);
+
+    const scheduleViewportSync = () => {
+      if (viewportSyncRaf !== 0) {
+        return;
+      }
+      if (typeof window.requestAnimationFrame === "function") {
+        viewportSyncRaf = window.requestAnimationFrame(syncViewportMetrics);
+      } else {
+        syncViewportMetrics();
+      }
+    };
+
+    const resetBaselinesAndSync = () => {
+      baselineHeights.portrait = 0;
+      baselineHeights.landscape = 0;
+      scheduleViewportSync();
+      window.setTimeout(() => {
+        baselineHeights.portrait = 0;
+        baselineHeights.landscape = 0;
+        scheduleViewportSync();
+      }, 150);
+    };
+
+    syncViewportMetrics();
+    if (window.visualViewport && typeof window.visualViewport.addEventListener === "function") {
+      window.visualViewport.addEventListener("resize", scheduleViewportSync);
+      window.visualViewport.addEventListener("scroll", scheduleViewportSync);
+    }
+    window.addEventListener("resize", scheduleViewportSync);
+    window.addEventListener("orientationchange", resetBaselinesAndSync);
+    try {
+      if (window.screen && window.screen.orientation && typeof window.screen.orientation.addEventListener === "function") {
+        window.screen.orientation.addEventListener("change", resetBaselinesAndSync);
+      }
+    } catch (_err) {
+      // Ignore screen.orientation listener errors
+    }
+    document.addEventListener("focusin", scheduleViewportSync, true);
+    document.addEventListener("focusout", () => {
+      window.setTimeout(scheduleViewportSync, 80);
+    }, true);
   }
 
   // Keep CodeMirror editor focused (prevent soft keyboard collapse) on Undo/Redo and MD helper taps
