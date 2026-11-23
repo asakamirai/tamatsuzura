@@ -183,15 +183,34 @@ function initMobileViewportAndFocusBridge() {
       const candidateFullHeight = Math.max(window.innerHeight || 0, height || 0);
       if (!editableFocused && offsetTop === 0) {
         baselineHeights[orientationKey] = candidateFullHeight;
-      } else if (candidateFullHeight > baselineHeights[orientationKey]) {
+      } else if (baselineHeights[orientationKey] > 0 && candidateFullHeight > baselineHeights[orientationKey]) {
         baselineHeights[orientationKey] = candidateFullHeight;
       }
 
-      const heightDrop = baselineHeights[orientationKey] - height;
-      const keyboardLikelyOpen =
-        isNarrow &&
-        editableFocused &&
-        (heightDrop >= 120 || (height > 100 && height < 480 && baselineHeights[orientationKey] >= 540));
+      const recordedBaseline = baselineHeights[orientationKey];
+      let keyboardLikelyOpen = false;
+      if (isNarrow && editableFocused) {
+        if (recordedBaseline > 0) {
+          const heightDrop = recordedBaseline - height;
+          keyboardLikelyOpen =
+            heightDrop >= 120 || (height > 100 && height < 480 && recordedBaseline >= 540);
+        } else {
+          // Focus held across orientation change before an unfocused baseline was measured:
+          // do not record the shrunk height as baseline; infer keyboard state from innerHeight/screen.
+          const innerDrop = (window.innerHeight || 0) - height;
+          const screenW = window.screen ? (window.screen.availWidth || window.screen.width || 0) : 0;
+          const screenH = window.screen ? (window.screen.availHeight || window.screen.height || 0) : 0;
+          const screenOrientationHeight = orientationKey === "landscape"
+            ? Math.min(screenW, screenH)
+            : Math.max(screenW, screenH);
+          const screenDrop = screenOrientationHeight - height;
+          keyboardLikelyOpen =
+            innerDrop >= 120 ||
+            (orientationKey === "landscape"
+              ? (height > 80 && screenOrientationHeight > 0 && screenDrop >= 120)
+              : (height > 100 && height < 480 && screenOrientationHeight >= 540 && screenDrop >= 160));
+        }
+      }
 
       if (keyboardLikelyOpen) {
         rootEl.dataset.keyboardOpen = "true";
@@ -212,12 +231,16 @@ function initMobileViewportAndFocusBridge() {
     };
 
     const resetBaselinesAndSync = () => {
-      baselineHeights.portrait = 0;
-      baselineHeights.landscape = 0;
-      scheduleViewportSync();
-      window.setTimeout(() => {
+      if (!isEditableElement(document.activeElement)) {
         baselineHeights.portrait = 0;
         baselineHeights.landscape = 0;
+      }
+      scheduleViewportSync();
+      window.setTimeout(() => {
+        if (!isEditableElement(document.activeElement)) {
+          baselineHeights.portrait = 0;
+          baselineHeights.landscape = 0;
+        }
         scheduleViewportSync();
       }, 150);
     };

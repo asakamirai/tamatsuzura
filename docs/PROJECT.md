@@ -46,7 +46,7 @@
 
 **M21: クライアントデータ保護・オフライン整合性・拡張/Markdown UX の修正**
 - [x] Phase 1: 未同期 `local-*` 削除の誤認防止・冪等リプレイゴースト行修正・マルチタブ `TabDocDeleted` 整合
-- [ ] Phase 2: ページネーション取りこぼし・モバイル画面回転キーボード検知・拡張カーソル/UTF-16 修正・一覧 UI 調整
+- [x] Phase 2: ページネーション取りこぼし・モバイル画面回転キーボード検知・拡張カーソル/UTF-16 修正・一覧 UI 調整
 - [ ] Phase 3: Markdown 未閉じコメント/loose list 修正・`Common.Text` と `Client.Markdown` の TOC スラッグ統一・M21 完了アーカイブ
 
 ---

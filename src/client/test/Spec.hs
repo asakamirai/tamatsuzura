@@ -5453,6 +5453,7 @@ spec = do
                 page1State = authBase
                     { documentSummaries = [sA, sB]
                     , totalDocuments    = 3
+                    , serverListOffset  = 2
                     }
             -- View renders Load More button when loaded < total
             let htmlPage1 :: Text
@@ -8086,6 +8087,163 @@ spec = do
             Map.member doc.id sPerm.syncConflicts `shouldBe` False
             Map.member doc.id sPerm.cachedDocuments `shouldBe` False
             Map.member doc.id sPerm.cachedDocSummaries `shouldBe` False
+
+    describe "M21 Phase 2: Pagination offset on non-UpdatedDesc create, extension cursor/UTF-16, and NavOpenDocument draft notice" $ do
+        it "does not skip server documents on LoadMoreDocuments after creating a doc under non-UpdatedDesc sort" $ do
+            doc1 <- mkSampleDocument "doc-p2-1" "Alpha"
+            doc2 <- mkSampleDocument "doc-p2-2" "Bravo"
+            docNew <- mkSampleDocument "doc-p2-new" "Charlie"
+            let s1 = toDocumentSummary doc1
+                s2 = toDocumentSummary doc2
+            reqUrlsRef <- newIORef ([] :: [Text])
+            (envPg, _, _) <- mkMockClientEnv $ \ req -> do
+                modifyIORef' reqUrlsRef (\ xs -> xs <> [req.url])
+                pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [s2] 3))))
+            authBase <- mkAuthenticatedState
+            let sTitleAsc :: ClientState
+                sTitleAsc = (applyDocumentsResult jaMessages 0 (Right (DocumentListResponse [s1] 2)) authBase)
+                    { filterState = defaultFilterState { sortOrder = SortTitleAsc } }
+            sTitleAsc.serverListOffset `shouldBe` 1
+
+            -- Creating a new document under SortTitleAsc with unread pages must NOT advance serverListOffset
+            let sAfterCreate :: ClientState
+                sAfterCreate = applyDocumentCreated jaMessages (Right docNew) sTitleAsc
+            sAfterCreate.serverListOffset `shouldBe` 1
+            sAfterCreate.totalDocuments `shouldBe` 3
+            map (.id) sAfterCreate.documentSummaries `shouldBe` [doc1.id, docNew.id]
+
+            -- LoadMoreDocuments requests offset=1 (not offset=2), avoiding skipping doc2, and re-sorts [Alpha, Bravo, Charlie]
+            (sAfterMore, _) <- runActionQueue envPg [LoadMoreDocuments] sAfterCreate
+            urls <- readIORef reqUrlsRef
+            urls `shouldBe` ["/api/documents?sort=title_asc&offset=1"]
+            map (.id) sAfterMore.documentSummaries `shouldBe` [doc1.id, doc2.id, docNew.id]
+            sAfterMore.serverListOffset `shouldBe` 2
+
+            -- Creating a document when all server docs are already loaded DOES advance serverListOffset
+            let sAllLoaded :: ClientState
+                sAllLoaded = (applyDocumentsResult jaMessages 0 (Right (DocumentListResponse [s1] 1)) authBase)
+                    { filterState = defaultFilterState { sortOrder = SortTitleAsc } }
+                sAllAfterCreate :: ClientState
+                sAllAfterCreate = applyDocumentCreated jaMessages (Right docNew) sAllLoaded
+            sAllAfterCreate.serverListOffset `shouldBe` 2
+            sAllAfterCreate.totalDocuments `shouldBe` 2
+
+        it "preserves cursor position on no-op extension command and clamps selection in UTF-16 units for surrogate pairs" $ do
+            authBase <- mkAuthenticatedState
+            (env0, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            -- Surrogate-pair emoji (🎉 = 2 UTF-16 code units, 1 code point)
+            let emojiBody :: Text
+                emojiBody = "🎉🎉\nabc"
+            computeTextStats emojiBody `shouldBe` EditorStats 2 8 1 1 0 0
+
+            docEmoji <- do
+                d <- mkSampleDocument "doc-p2-emoji" "絵文字"
+                pure (Document d.id d.title (DocumentBody emojiBody) d.format d.folder d.tags d.revision d.createdAt d.updatedAt d.deletedAt)
+            let trimExtId :: ExtensionId
+                trimExtId = ExtensionId "trim-trailing-spaces"
+                sAtCursor :: ClientState
+                sAtCursor = (applyDocumentCreated jaMessages (Right docEmoji) authBase)
+                    { enabledExtensions = Set.singleton trimExtId
+                    , editorStats       = EditorStats
+                        { lineCount      = 2
+                        , charCount      = 8
+                        , cursorLine     = 2
+                        , cursorCol      = 4
+                        , selectionStart = 8
+                        , selectionEnd   = 8
+                        }
+                    }
+            -- No-op TrimTrailingSpaces must keep cursorLine=2, cursorCol=4, selectionEnd=8 and avoid editor sync
+            writeIORef cmdRef []
+            (sNoop, _) <- runActionQueue env0
+                [RunExtensionCommand trimExtId (CommandId "trim")]
+                sAtCursor
+            sNoop.lastError `shouldBe` Nothing
+            sNoop.editorStats.cursorLine `shouldBe` 2
+            sNoop.editorStats.cursorCol `shouldBe` 4
+            sNoop.editorStats.selectionStart `shouldBe` 8
+            sNoop.editorStats.selectionEnd `shouldBe` 8
+            sNoop.editorSyncVersion `shouldBe` sAtCursor.editorSyncVersion
+            cmdsNoop <- readIORef cmdRef
+            cmdsNoop `shouldBe` []
+
+            -- Changing body with emoji keeps UTF-16 selection offset without truncating to codepoint count (6)
+            docEmojiTrail <- do
+                d <- mkSampleDocument "doc-p2-emoji-2" "絵文字2"
+                pure (Document d.id d.title (DocumentBody "🎉🎉\nabc   ") d.format d.folder d.tags d.revision d.createdAt d.updatedAt d.deletedAt)
+            let sEmojiTrail :: ClientState
+                sEmojiTrail = (applyDocumentCreated jaMessages (Right docEmojiTrail) authBase)
+                    { enabledExtensions = Set.singleton trimExtId
+                    , editorStats       = EditorStats
+                        { lineCount      = 2
+                        , charCount      = 11
+                        , cursorLine     = 2
+                        , cursorCol      = 4
+                        , selectionStart = 8
+                        , selectionEnd   = 8
+                        }
+                    }
+            (sTrimmed, _) <- runActionQueue env0
+                [RunExtensionCommand trimExtId (CommandId "trim")]
+                sEmojiTrail
+            sTrimmed.lastError `shouldBe` Nothing
+            sTrimmed.draft.body `shouldBe` DocumentBody "🎉🎉\nabc"
+            sTrimmed.editorStats.charCount `shouldBe` 8
+            sTrimmed.editorStats.selectionStart `shouldBe` 8
+            sTrimmed.editorStats.selectionEnd `shouldBe` 8
+
+            -- No-op command with non-empty selection returns Just nextSelection and dispatches CmdSyncDocument with selection
+            let tfExtId :: ExtensionId
+                tfExtId = ExtensionId "text-transform"
+                sSelNoop :: ClientState
+                sSelNoop = sAtCursor
+                    { enabledExtensions = Set.singleton tfExtId
+                    , editorStats       = sAtCursor.editorStats { selectionStart = 5, selectionEnd = 8 }
+                    }
+            writeIORef cmdRef []
+            (sSelAfter, _) <- runActionQueue env0
+                [RunExtensionCommand tfExtId (CommandId "normalize-fullwidth-alnum")]
+                sSelNoop
+            sSelAfter.lastError `shouldBe` Nothing
+            sSelAfter.editorSyncVersion `shouldBe` (sSelNoop.editorSyncVersion + 1)
+            sSelAfter.editorStats.selectionStart `shouldBe` 5
+            sSelAfter.editorStats.selectionEnd `shouldBe` 8
+            cmdsSelNoop <- readIORef cmdRef
+            let hasSelSync :: EditorCommand -> Bool
+                hasSelSync (CmdSyncDocument payload) = payload.selection == Just (5, 8)
+                hasSelSync _                         = False
+            cmdsSelNoop `shouldSatisfy` any hasSelSync
+
+        it "preserves noticeDraftRestored instead of overwriting with noticeOpenedFromCache on NavOpenDocument" $ do
+            authBase <- mkAuthenticatedState
+            uid <- mkSampleUserId "user-alice"
+            (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            doc <- mkSampleDocument "doc-p2-nav-1" "キャッシュ文書"
+            let stored :: StoredDraft
+                stored = StoredDraft
+                    { docId         = doc.id
+                    , ownerId       = Just uid
+                    , titleInput    = toText doc.title
+                    , body          = DocumentBody "復元される未保存ドラフト"
+                    , format        = doc.format
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = doc.updatedAt
+                    , savedAt       = sampleLaterUtcTime
+                    }
+                cached :: CachedDocument
+                cached = CachedDocument uid doc sampleUtcTime
+                sOffline :: ClientState
+                sOffline = authBase
+                    { networkStatus         = NetworkOffline
+                    , isServingOfflineCache = True
+                    , cachedDocuments       = Map.singleton doc.id cached
+                    , cachedDocSummaries    = Map.singleton doc.id (toCachedDocumentSummary cached)
+                    , storedDrafts          = Map.singleton doc.id stored
+                    }
+            (sOpened, _) <- runActionQueue env0 [RequestOpenDocument doc.id] sOffline
+            sOpened.statusNotice `shouldBe` Just jaMessages.noticeDraftRestored
+            sOpened.draft.body `shouldBe` DocumentBody "復元される未保存ドラフト"
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

@@ -2240,24 +2240,44 @@ applyExtensionCommand exts targetExtId targetCmdId state =
             in  case runExtensionCommand ext targetCmdId ctx of
                     Left err -> Left err
                     Right res ->
-                        let baseStats :: EditorStats
+                        let bodyUnchanged :: Bool
+                            bodyUnchanged = res.nextBody == state.draft.body
+
+                            baseStats :: EditorStats
                             baseStats = computeTextStats (toText res.nextBody)
+
+                            -- CodeMirror 6 および拡張 API の選択範囲は UTF-16 コード単位であり、
+                            -- computeTextStats が LF 正規化後の UTF-16 長を charCount に算出しているため再利用する。
+                            maxUtf16 :: Int
+                            maxUtf16 = baseStats.charCount
 
                             nextStats :: EditorStats
                             nextStats = case res.nextSelection of
-                                Just sel -> baseStats
-                                    { selectionStart = max 0 sel.anchor
-                                    , selectionEnd   = max 0 sel.headPos
-                                    }
-                                Nothing -> baseStats
-                                    { selectionStart = min baseStats.charCount state.editorStats.selectionStart
-                                    , selectionEnd   = min baseStats.charCount state.editorStats.selectionEnd
-                                    }
+                                Just sel ->
+                                    let anchorU16 :: Int
+                                        anchorU16 = max 0 (min maxUtf16 sel.anchor)
+                                        headU16 :: Int
+                                        headU16 = max 0 (min maxUtf16 sel.headPos)
+                                        template :: EditorStats
+                                        template = if bodyUnchanged then state.editorStats else baseStats
+                                    in  template
+                                            { selectionStart = anchorU16
+                                            , selectionEnd   = headU16
+                                            }
+                                Nothing
+                                    | bodyUnchanged -> state.editorStats
+                                    | otherwise     -> baseStats
+                                        { selectionStart = min maxUtf16 state.editorStats.selectionStart
+                                        , selectionEnd   = min maxUtf16 state.editorStats.selectionEnd
+                                        }
+
+                            shouldSyncEditor :: Bool
+                            shouldSyncEditor = not bodyUnchanged || isJust res.nextSelection
 
                             nextState :: ClientState
                             nextState = syncBodyDirtyFlag state
                                 { draft             = setDraftBody res.nextBody state.draft
-                                , editorSyncVersion = state.editorSyncVersion + 1
+                                , editorSyncVersion = if shouldSyncEditor then state.editorSyncVersion + 1 else state.editorSyncVersion
                                 , editorStats       = nextStats
                                 }
                         in  Right (nextState, res.summary, res.nextSelection)
@@ -2452,7 +2472,7 @@ applyMoreDocumentsResult msgs reqSeq sentOffset result state
                         then res.total
                         else sentOffset + length res.documents
             in  state
-                    { documentSummaries      = state.documentSummaries <> appended
+                    { documentSummaries      = sortDocumentSummaries state.filterState.sortOrder (state.documentSummaries <> appended)
                     , totalDocuments         = res.total + localCount
                     , serverListOffset       = nextServerOffset
                     , isLoadingMoreDocuments = False
@@ -2778,14 +2798,37 @@ applyDocumentCreated _ (Right doc) state =
         remaining :: [DocumentSummary]
         remaining = filter (\ item -> item.id /= doc.id) state.documentSummaries
 
+        isNewDoc :: Bool
+        isNewDoc = length remaining == length state.documentSummaries
+
         nextTotal :: Int
         nextTotal =
-            if length remaining == length state.documentSummaries
+            if isNewDoc
                 then state.totalDocuments + 1
                 else state.totalDocuments
+
+        localCount :: Int
+        localCount = length (filter (isLocalDocumentId . (.id)) state.documentSummaries)
+
+        prevServerTotal :: Int
+        prevServerTotal = max 0 (state.totalDocuments - localCount)
+
+        -- 未読ページが残っている状態で非 UpdatedDesc/CreatedDesc ソート時に新規作成すると、
+        -- 新規文書はサーバ側の未読ページ末尾側に位置し得るため serverListOffset を進めない
+        -- (進めると 1 件スキップして取りこぼす)。全件読込済みか先頭挿入ソート時のみ +1 する。
+        nextServerOffset :: Int
+        nextServerOffset =
+            if isNewDoc
+                && not (isLocalDocumentId doc.id)
+                && (state.serverListOffset >= prevServerTotal
+                    || state.filterState.sortOrder == SortUpdatedDesc
+                    || state.filterState.sortOrder == SortCreatedDesc)
+                then state.serverListOffset + 1
+                else state.serverListOffset
     in  clearDirtyFlags state
             { documentSummaries  = sortDocumentSummaries state.filterState.sortOrder (summary : remaining)
             , totalDocuments     = nextTotal
+            , serverListOffset   = nextServerOffset
             , isCreatingDocument = False
             , openingDocumentId  = Nothing
             , autoOpeningDraftId = Nothing
@@ -3890,10 +3933,8 @@ updateClientCore env action = case action of
                         Left vErr ->
                             modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
                         Right baseQuery ->
-                            let serverLoadedCount :: Int
-                                serverLoadedCount = length (filter (not . isLocalDocumentId . (.id)) st.documentSummaries)
-                                effectiveOffset :: Int
-                                effectiveOffset = max serverLoadedCount st.serverListOffset
+                            let effectiveOffset :: Int
+                                effectiveOffset = st.serverListOffset
                             in  case mkListOffset effectiveOffset of
                                 Left _ -> pure ()
                                 Right nextOffset -> do
@@ -4008,7 +4049,7 @@ updateClientCore env action = case action of
                                 opened = applyDocumentLoaded env.messages docId (Right effectiveDoc) (touchCachedDoc docId s)
                             in  if wasAutoOpen
                                     then opened
-                                    else opened { statusNotice = Just env.messages.noticeOpenedFromCache }
+                                    else opened { statusNotice = opened.statusNotice <|> Just env.messages.noticeOpenedFromCache }
                         syncEditorFromCurrentState False
                     | isNetworkError err
                         , stBefore.openingDocumentId == Just docId
@@ -5238,14 +5279,18 @@ updateClientCore env action = case action of
 
                                     noticeMsg :: Text
                                     noticeMsg = localizeExtensionSummary env.messages extId cmdId cmdParams mSummary
+
+                                    bodyChanged :: Bool
+                                    bodyChanged = nextState.draft.body /= st.draft.body
                                 modify $ const nextState
                                     { commandPaletteOpen  = False
                                     , commandPaletteQuery = ""
                                     , lastError           = Nothing
                                     , statusNotice        = Just noticeMsg
                                     }
-                                syncLocalDraftForCurrentState
-                                syncEditorWithSelection False (fmap (\ sel -> (sel.anchor, sel.headPos)) mNextSel)
+                                when bodyChanged syncLocalDraftForCurrentState
+                                when (bodyChanged || isJust mNextSel) $
+                                    syncEditorWithSelection False (fmap (\ sel -> (sel.anchor, sel.headPos)) mNextSel)
             _ -> pure ()
     DraftsLoaded seqNo eDrafts -> do
         stBefore <- get
@@ -5837,7 +5882,7 @@ updateClientCore env action = case action of
                                 opened = applyDocumentLoaded env.messages docId (Right effectiveDoc) withLru
                             in  if isAutoOpen
                                     then opened
-                                    else opened { statusNotice = Just env.messages.noticeOpenedFromCache }
+                                    else opened { statusNotice = opened.statusNotice <|> Just env.messages.noticeOpenedFromCache }
                         syncEditorFromCurrentState False
                     (Just uid, _) | Just ps <- mPending, ps.ownerId == uid -> do
                         let fallbackDoc :: Document
@@ -5847,7 +5892,7 @@ updateClientCore env action = case action of
                                 opened = applyDocumentLoaded env.messages docId (Right fallbackDoc) s
                             in  if isAutoOpen
                                     then opened
-                                    else opened { statusNotice = Just env.messages.noticeOpenedFromCache }
+                                    else opened { statusNotice = opened.statusNotice <|> Just env.messages.noticeOpenedFromCache }
                         syncEditorFromCurrentState False
                     _ -> case mFallbackErr of
                         Just apiErr -> do
@@ -7788,7 +7833,7 @@ updateClientCore env action = case action of
                                         docId
                                         (Right effectiveDoc)
                                         ((touchCachedDoc docId s) { openingDocumentId = Just docId, autoOpeningDraftId = Nothing })
-                                in  opened { statusNotice = Just env.messages.noticeOpenedFromCache }
+                                in  opened { statusNotice = opened.statusNotice <|> Just env.messages.noticeOpenedFromCache }
                             syncEditorFromCurrentState False
                         _ | preferLocal -> do
                             modify $ \ s -> s

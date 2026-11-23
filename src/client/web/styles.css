@@ -589,8 +589,18 @@ body {
 
 .tt-filter-selects {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 0.4rem;
+}
+
+.tt-filter-selects .tt-select {
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+
+.tt-filter-selects > :nth-child(3) {
+  grid-column: 1 / -1;
 }
 
 .tt-filter-subrow {
@@ -1947,10 +1957,6 @@ body {
 .tt-list-page-meta {
   font-size: 0.8rem;
   color: var(--tt-muted);
-}
-
-.tt-filter-selects > :nth-child(3) {
-  grid-column: 1 / -1;
 }
 
 /* Display settings bar (theme & editor font size) */

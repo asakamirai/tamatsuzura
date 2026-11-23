@@ -1010,9 +1010,11 @@ class TamaTsuzuraEditorManager {
     const versionChanged = payload.version !== this.currentSyncVersion;
     const currentText = versionChanged ? this.view.state.doc.toString() : null;
     const shouldReplaceBody = versionChanged && currentText !== payload.body;
+    const hasExplicitSelection =
+      versionChanged && Array.isArray(payload.selection) && payload.selection.length === 2;
     this.currentSyncVersion = payload.version;
 
-    if (shouldReplaceBody || effects.length > 0) {
+    if (shouldReplaceBody || hasExplicitSelection || effects.length > 0) {
       const spec = {};
       const prevScrollTop = this.view.scrollDOM ? this.view.scrollDOM.scrollTop : 0;
       const prevSel = this.view.state.selection.main;
@@ -1022,7 +1024,7 @@ class TamaTsuzuraEditorManager {
         const nextBody = payload.body || "";
         const nextLen = nextBody.length;
         spec.changes = { from: 0, to: currentText.length, insert: nextBody };
-        if (Array.isArray(payload.selection) && payload.selection.length === 2) {
+        if (hasExplicitSelection) {
           const anchor = Math.max(0, Math.min(nextLen, Number(payload.selection[0]) || 0));
           const head = Math.max(0, Math.min(nextLen, Number(payload.selection[1]) || 0));
           spec.selection = { anchor, head };
@@ -1031,6 +1033,11 @@ class TamaTsuzuraEditorManager {
           const head = Math.max(0, Math.min(nextLen, prevSel.head));
           spec.selection = { anchor, head };
         }
+      } else if (hasExplicitSelection) {
+        const docLen = this.view.state.doc.length;
+        const anchor = Math.max(0, Math.min(docLen, Number(payload.selection[0]) || 0));
+        const head = Math.max(0, Math.min(docLen, Number(payload.selection[1]) || 0));
+        spec.selection = { anchor, head };
       }
       if (effects.length > 0) {
         spec.effects = effects;
@@ -1044,14 +1051,16 @@ class TamaTsuzuraEditorManager {
       } finally {
         this.isApplyingRemote = false;
       }
-      if (shouldReplaceBody) {
+      if (shouldReplaceBody || hasExplicitSelection) {
         this.emit({
           type: "cursorMoved",
           stats: computeEditorStats(this.view.state),
         });
-        this.emitHistory(this.view.state);
-        if (this.activeSearch) {
-          this.emitSearchStatus(this.view.state);
+        if (shouldReplaceBody) {
+          this.emitHistory(this.view.state);
+          if (this.activeSearch) {
+            this.emitSearchStatus(this.view.state);
+          }
         }
       }
     }

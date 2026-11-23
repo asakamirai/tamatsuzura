@@ -9,6 +9,7 @@ module TamaTsuzura.Client.EditorBridge
       EditorStats(..)
     , emptyEditorStats
     , computeTextStats
+    , utf16TextLength
     , EditorSyncPayload(..)
     , EditorSearchParams(..)
     , EditorSearchStatus(..)
@@ -30,6 +31,7 @@ import           Data.Aeson                  (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson                  as Aeson
 import           Data.Aeson.Types            (Parser, parseMaybe)
 import qualified Data.ByteString.Lazy        as LazyBS
+import qualified Data.Char                   as Char
 import           Data.Text                   (Text)
 import qualified Data.Text                   as Txt
 import qualified Data.Text.Encoding          as TxtEnc
@@ -78,8 +80,13 @@ emptyEditorStats = EditorStats
     , selectionEnd   = 0
     }
 
+-- | テキストの UTF-16 コード単位長を算出する (CodeMirror 6 の @doc.length@・選択オフセットと一致)。
+-- BMP 外の文字 (絵文字等のサロゲートペア) は 2 単位として数える。
+utf16TextLength :: Text -> Int
+utf16TextLength = Txt.foldl' (\ acc ch -> acc + if Char.ord ch > 0xFFFF then 2 else 1) 0
+
 -- | 生テキストから行数・文字数を純粋に算出する (エディタ未マウント時の初期表示・テスト用)。
--- CodeMirror 6 の @doc.length@ と一致するよう改行コードを LF へ正規化した文字数を返す。
+-- CodeMirror 6 の @doc.length@ と一致するよう改行コードを LF へ正規化した UTF-16 長を返す。
 computeTextStats :: Text -> EditorStats
 computeTextStats body =
     let normalized :: Text
@@ -89,7 +96,7 @@ computeTextStats body =
         linesCnt = 1 + Txt.count "\n" normalized
     in  EditorStats
             { lineCount      = linesCnt
-            , charCount      = Txt.length normalized
+            , charCount      = utf16TextLength normalized
             , cursorLine     = 1
             , cursorCol      = 1
             , selectionStart = 0
