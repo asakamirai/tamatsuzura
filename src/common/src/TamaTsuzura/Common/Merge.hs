@@ -30,7 +30,9 @@ import           TamaTsuzura.Common.Diff
     , DiffLine(..)
     , DiffLineKind(..)
     , ParsedDiff(..)
-    , generateDiffWithContext
+    , TextLine(..)
+    , generateDiffFromLinesWithContext
+    , splitTextLines
     )
 
 -- | 3-way マージで自動統合できなかった 1 箇所分の競合ブロック。
@@ -120,35 +122,54 @@ splitLinesPreserveNewlines raw
 -- 片側のみの変更および両側で同一内容へ収束した変更は自動でクリーン統合し、
 -- 同一基準範囲に対する異なる変更のみを 'MergeConflict' として抽出する。
 mergeThreeWay :: Text -> Text -> Text -> MergeOutcome
-mergeThreeWay baseText oursText theirsText =
-    let baseList :: [Text]
-        baseList = splitLinesPreserveNewlines baseText
+mergeThreeWay baseText oursText theirsText
+    | oursText == theirsText = cleanMergeOutcome oursText
+    | baseText == oursText   = cleanMergeOutcome theirsText
+    | baseText == theirsText = cleanMergeOutcome oursText
+    | otherwise              =
+        let baseLinesList :: [TextLine]
+            baseLinesList = splitTextLines baseText
 
-        baseLen :: Int
-        baseLen = length baseList
+            oursLinesList :: [TextLine]
+            oursLinesList = splitTextLines oursText
 
-        baseArr :: Array Int Text
-        baseArr = Arr.listArray (0, baseLen - 1) baseList
+            theirsLinesList :: [TextLine]
+            theirsLinesList = splitTextLines theirsText
 
-        oursSpans :: [EditSpan]
-        oursSpans = extractEditSpans baseText oursText
+            baseLen :: Int
+            baseLen = length baseLinesList
 
-        theirsSpans :: [EditSpan]
-        theirsSpans = extractEditSpans baseText theirsText
+            baseArr :: Array Int TextLine
+            baseArr = Arr.listArray (0, baseLen - 1) baseLinesList
 
-        rawRegions :: [MergeRegion]
-        rawRegions = mergeSpanStreams baseArr baseLen 0 0 oursSpans theirsSpans
+            oursSpans :: [EditSpan]
+            oursSpans = extractEditSpans baseLinesList oursLinesList
 
-        normalized :: [MergeRegion]
-        normalized = coalesceCleanRegions rawRegions
+            theirsSpans :: [EditSpan]
+            theirsSpans = extractEditSpans baseLinesList theirsLinesList
 
-        conflicts :: Int
-        conflicts = length [ () | MergeConflict{} <- normalized ]
-    in  MergeOutcome
-            { regions       = normalized
-            , conflictCount = conflicts
-            , hasConflicts  = conflicts > 0
-            }
+            rawRegions :: [MergeRegion]
+            rawRegions = mergeSpanStreams baseArr baseLen 0 0 oursSpans theirsSpans
+
+            normalized :: [MergeRegion]
+            normalized = coalesceCleanRegions rawRegions
+
+            conflicts :: Int
+            conflicts = length [ () | MergeConflict{} <- normalized ]
+        in  MergeOutcome
+                { regions       = normalized
+                , conflictCount = conflicts
+                , hasConflicts  = conflicts > 0
+                }
+  where
+    cleanMergeOutcome :: Text -> MergeOutcome
+    cleanMergeOutcome resultText = MergeOutcome
+        { regions       = case splitLinesPreserveNewlines resultText of
+              [] -> []
+              ls -> [MergeClean ls]
+        , conflictCount = 0
+        , hasConflicts  = False
+        }
 
 -- | 'MergeOutcome' を単一の 'Text' へレンダリングする。
 -- 競合がない場合はそのままクリーン統合テキストを返し、競合がある箇所には
@@ -240,10 +261,10 @@ data EditSpan = EditSpan
     , replacement :: ![Text]
     } deriving (Eq, Show)
 
-extractEditSpans :: Text -> Text -> [EditSpan]
-extractEditSpans baseText sideText =
+extractEditSpans :: [TextLine] -> [TextLine] -> [EditSpan]
+extractEditSpans baseLinesList sideLinesList =
     let parsed :: ParsedDiff
-        parsed = generateDiffWithContext 0 baseText sideText
+        parsed = generateDiffFromLinesWithContext 0 baseLinesList sideLinesList
     in  map hunkToSpan parsed.hunks
   where
     hunkToSpan :: DiffHunk -> EditSpan
@@ -274,7 +295,7 @@ extractEditSpans baseText sideText =
         | dl.hasNewline = dl.content <> "\n"
         | otherwise     = dl.content
 
-mergeSpanStreams :: Array Int Text -> Int -> Int -> Int -> [EditSpan] -> [EditSpan] -> [MergeRegion]
+mergeSpanStreams :: Array Int TextLine -> Int -> Int -> Int -> [EditSpan] -> [EditSpan] -> [MergeRegion]
 mergeSpanStreams baseArr baseLen !pos !_ [] [] =
     emitCleanSlice baseArr pos baseLen []
 mergeSpanStreams baseArr baseLen !pos !nextIdx os ts =
@@ -352,7 +373,7 @@ collectCluster cStart cEnd = go cEnd [] []
         | sp.baseStart == sp.baseEnd = sp.baseStart >= startBound && sp.baseStart <= endBound
         | otherwise                  = sp.baseStart < endBound
 
-applyClusterSpans :: Array Int Text -> Int -> Int -> [EditSpan] -> [Text]
+applyClusterSpans :: Array Int TextLine -> Int -> Int -> [EditSpan] -> [Text]
 applyClusterSpans baseArr startPos endPos = go startPos
   where
     go :: Int -> [EditSpan] -> [Text]
@@ -362,12 +383,17 @@ applyClusterSpans baseArr startPos endPos = go startPos
             <> sp.replacement
             <> go sp.baseEnd rest
 
-sliceArr :: Array Int Text -> Int -> Int -> [Text]
+sliceArr :: Array Int TextLine -> Int -> Int -> [Text]
 sliceArr arr fromIdx toIdx
     | toIdx <= fromIdx = []
-    | otherwise        = [arr Arr.! i | i <- [fromIdx .. toIdx - 1]]
+    | otherwise        = [textLineToToken (arr Arr.! i) | i <- [fromIdx .. toIdx - 1]]
 
-emitCleanSlice :: Array Int Text -> Int -> Int -> [MergeRegion] -> [MergeRegion]
+textLineToToken :: TextLine -> Text
+textLineToToken tl
+    | tl.hasNewline = tl.content <> "\n"
+    | otherwise     = tl.content
+
+emitCleanSlice :: Array Int TextLine -> Int -> Int -> [MergeRegion] -> [MergeRegion]
 emitCleanSlice baseArr fromIdx toIdx rest =
     case sliceArr baseArr fromIdx toIdx of
         [] -> rest

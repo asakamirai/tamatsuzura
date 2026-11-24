@@ -9,6 +9,7 @@ module TamaTsuzura.Common.Diff
     ( -- * 差分データ型
       UnifiedDiff(..)
     , emptyUnifiedDiff
+    , TextLine(..)
     , DiffLineKind(..)
     , DiffLine(..)
     , DiffHunk(..)
@@ -16,8 +17,10 @@ module TamaTsuzura.Common.Diff
     , DiffError(..)
       -- * 差分生成・シリアライズ・パース
     , defaultContextLines
+    , splitTextLines
     , generateDiff
     , generateDiffWithContext
+    , generateDiffFromLinesWithContext
     , generateUnifiedDiff
     , generateUnifiedDiffWithContext
     , renderUnifiedDiff
@@ -174,11 +177,20 @@ maxMyersTotalWorkSteps = 2000000
 noNewlineMarker :: Text
 noNewlineMarker = "\\ No newline at end of file"
 
--- | 改行終端フラグ付きの内部行表現。
+-- | 改行終端フラグ付きの行表現。
+-- 末尾 @\n@ を除いた行内容と改行の有無を分離保持することで、元テキストのゼロコピー参照を保ちつつ
+-- 末尾改行の有無のみが異なる行も厳密に区別する。
 data TextLine = TextLine
     { content    :: !Text
+      -- ^ 末尾 @\n@ を除いた行内容 (@\r@ はそのまま保持)
     , hasNewline :: !Bool
+      -- ^ この行が @\n@ で終端されているか
     } deriving (Eq, Ord, Show)
+
+-- | テキストを末尾改行フラグ付きの 'TextLine' 列へ分解する。
+-- 同一テキストに対して複数回差分計算を行う場合（3-way マージ等）に事前分割して再利用できる。
+splitTextLines :: Text -> [TextLine]
+splitTextLines = splitLinesWithNewline
 
 -- | 内部編集スクリプトの各操作。
 data EditOp
@@ -198,18 +210,21 @@ generateDiffWithContext :: Int -> Text -> Text -> ParsedDiff
 generateDiffWithContext rawContext oldText newText
     | oldText == newText = ParsedDiff []
     | otherwise          =
-        let ctx :: Int
-            ctx = max 0 rawContext
+        generateDiffFromLinesWithContext
+            rawContext
+            (splitLinesWithNewline oldText)
+            (splitLinesWithNewline newText)
 
-            oldLines :: [TextLine]
-            oldLines = splitLinesWithNewline oldText
+-- | 事前に 'splitTextLines' で行分割済みの行リストから構造化差分を生成する。
+-- 同一の基準テキストに対して複数回の差分計算を行う 3-way マージ等で重複した行分割を回避するために用いる。
+generateDiffFromLinesWithContext :: Int -> [TextLine] -> [TextLine] -> ParsedDiff
+generateDiffFromLinesWithContext rawContext oldLines newLines =
+    let ctx :: Int
+        ctx = max 0 rawContext
 
-            newLines :: [TextLine]
-            newLines = splitLinesWithNewline newText
-
-            editOps :: [EditOp]
-            editOps = normalizeEditBlocks (computeEditScript oldLines newLines)
-        in  ParsedDiff (buildHunks ctx editOps)
+        editOps :: [EditOp]
+        editOps = normalizeEditBlocks (computeEditScript oldLines newLines)
+    in  ParsedDiff (buildHunks ctx editOps)
 
 -- | 既定コンテキスト行数 ('defaultContextLines') を用いて unified diff テキストを生成する。
 generateUnifiedDiff :: Text -> Text -> UnifiedDiff
@@ -597,25 +612,52 @@ data MiddleSplit = MiddleSplit
     }
 
 computeEditScript :: [TextLine] -> [TextLine] -> [EditOp]
-computeEditScript oldLines newLines
-    | null oldLines && null newLines = []
-    | null oldLines                  = map EditAdd newLines
-    | null newLines                  = map EditRemove oldLines
-    | otherwise                      =
-        let (n, m, oldArr, newArr, oldIds, newIds) = internLines oldLines newLines
-            maxHalf :: Int
-            maxHalf = min maxMyersHalfDistance ((n + m + 1) `div` 2)
+computeEditScript oldLines newLines =
+    let (revPrefix, oldAfterPrefix, newAfterPrefix) = stripCommonPrefix [] oldLines newLines
+        (oldMid, newMid, suffixLines) = stripCommonSuffix oldAfterPrefix newAfterPrefix
+        suffixOps :: [EditOp]
+        suffixOps = map EditEqual suffixLines
 
-            offset :: Int
-            offset = maxHalf + 1
+        midAndSuffix :: [EditOp]
+        midAndSuffix
+            | null oldMid && null newMid = suffixOps
+            | null oldMid                = foldr ((:) . EditAdd) suffixOps newMid
+            | null newMid                = foldr ((:) . EditRemove) suffixOps oldMid
+            | otherwise                  =
+                let (n, m, oldArr, newArr, oldIds, newIds) = internLines oldMid newMid
+                    maxHalf :: Int
+                    maxHalf = min maxMyersHalfDistance ((n + m + 1) `div` 2)
 
-            bufLen :: Int
-            bufLen = 2 * maxHalf + 3
-        in  runST $ do
-                vFwd <- STArr.newArray (0, bufLen - 1) 0 :: ST s (STUArray s Int Int)
-                vBwd <- STArr.newArray (0, bufLen - 1) 0 :: ST s (STUArray s Int Int)
-                budgetRef <- newSTRef maxMyersTotalWorkSteps
-                diffRange oldArr newArr oldIds newIds vFwd vBwd offset maxHalf budgetRef 0 n 0 m []
+                    offset :: Int
+                    offset = maxHalf + 1
+
+                    bufLen :: Int
+                    bufLen = 2 * maxHalf + 3
+                in  runST $ do
+                        vFwd <- STArr.newArray (0, bufLen - 1) 0 :: ST s (STUArray s Int Int)
+                        vBwd <- STArr.newArray (0, bufLen - 1) 0 :: ST s (STUArray s Int Int)
+                        budgetRef <- newSTRef maxMyersTotalWorkSteps
+                        diffRange oldArr newArr oldIds newIds vFwd vBwd offset maxHalf budgetRef 0 n 0 m suffixOps
+    in  prependRevEqual revPrefix midAndSuffix
+  where
+    stripCommonPrefix :: [TextLine] -> [TextLine] -> [TextLine] -> ([TextLine], [TextLine], [TextLine])
+    stripCommonPrefix acc (o : os) (n : ns)
+        | o == n    = stripCommonPrefix (o : acc) os ns
+    stripCommonPrefix acc os ns = (acc, os, ns)
+
+    stripCommonSuffix :: [TextLine] -> [TextLine] -> ([TextLine], [TextLine], [TextLine])
+    stripCommonSuffix [] ns = ([], ns, [])
+    stripCommonSuffix os [] = (os, [], [])
+    stripCommonSuffix os ns = goSuffix [] (reverse os) (reverse ns)
+
+    goSuffix :: [TextLine] -> [TextLine] -> [TextLine] -> ([TextLine], [TextLine], [TextLine])
+    goSuffix acc (o : os) (n : ns)
+        | o == n    = goSuffix (o : acc) os ns
+    goSuffix acc os ns = (reverse os, reverse ns, acc)
+
+    prependRevEqual :: [TextLine] -> [EditOp] -> [EditOp]
+    prependRevEqual revPrefix tailOps =
+        foldl' (\ acc tl -> EditEqual tl : acc) tailOps revPrefix
 
 diffRange ::
        Array Int TextLine
@@ -936,58 +978,85 @@ data IndexedEdit = IndexedEdit
     , op     :: !EditOp
     }
 
+-- | 末尾最大 @cap@ 件のみを O(cap) 空間・償却 O(1) で保持する有界 FIFO キュー。
+-- 大規模文書の未変更区間走査時に全等価行をメモリへ蓄積しないために用いる。
+data BoundedQueue a = BoundedQueue !Int ![a] ![a]
+
+emptyBQ :: BoundedQueue a
+emptyBQ = BoundedQueue 0 [] []
+
+fromListBQ :: [a] -> BoundedQueue a
+fromListBQ xs = BoundedQueue (length xs) xs []
+
+pushBQ :: Int -> a -> BoundedQueue a -> BoundedQueue a
+pushBQ cap x (BoundedQueue sz front back)
+    | cap <= 0  = BoundedQueue 0 [] []
+    | sz < cap  = BoundedQueue (sz + 1) front (x : back)
+    | otherwise = case front of
+        _ : fs -> BoundedQueue sz fs (x : back)
+        []     -> case reverse (x : back) of
+            []     -> BoundedQueue 0 [] []
+            _ : fs -> BoundedQueue sz fs []
+
+toListBQ :: BoundedQueue a -> [a]
+toListBQ (BoundedQueue _ front back) = front <> reverse back
+
 buildHunks :: Int -> [EditOp] -> [DiffHunk]
-buildHunks ctx ops =
-    let indexed :: [IndexedEdit]
-        indexed = indexEdits 0 0 ops
-    in  groupFromLeading indexed
+buildHunks ctx = scanLeading 0 0 emptyBQ
   where
-    indexEdits :: Int -> Int -> [EditOp] -> [IndexedEdit]
-    indexEdits _      _      []          = []
-    indexEdits !oIdx  !nIdx  (op : rest) = case op of
-        EditEqual{}  -> IndexedEdit oIdx nIdx op : indexEdits (oIdx + 1) (nIdx + 1) rest
-        EditRemove{} -> IndexedEdit oIdx nIdx op : indexEdits (oIdx + 1) nIdx rest
-        EditAdd{}    -> IndexedEdit oIdx nIdx op : indexEdits oIdx (nIdx + 1) rest
+    -- 2 * ctx の Int オーバーフローを防止しつつ、ハンク連結閾値を算出する
+    maxGap :: Int
+    maxGap
+        | ctx > maxBound `div` 2 = maxBound
+        | otherwise              = ctx * 2
 
-    isEqualIndexed :: IndexedEdit -> Bool
-    isEqualIndexed ie = case ie.op of
-        EditEqual{} -> True
-        _           -> False
-
-    groupFromLeading :: [IndexedEdit] -> [DiffHunk]
-    groupFromLeading items =
-        let (leadingEq, afterEq) = span isEqualIndexed items
-        in  case afterEq of
-                [] -> []
-                _  ->
-                    let leadCtx :: [IndexedEdit]
-                        leadCtx = takeLast ctx leadingEq
-                    in  collectHunk [leadCtx] afterEq
+    scanLeading :: Int -> Int -> BoundedQueue IndexedEdit -> [EditOp] -> [DiffHunk]
+    scanLeading _     _     _   [] = []
+    scanLeading !oIdx !nIdx !bq (op@EditEqual{} : rest) =
+        let !nextBq =
+                if ctx <= 0
+                    then bq
+                    else pushBQ ctx (IndexedEdit oIdx nIdx op) bq
+        in  scanLeading (oIdx + 1) (nIdx + 1) nextBq rest
+    scanLeading !oIdx !nIdx !bq rest =
+        collectChanges oIdx nIdx [toListBQ bq] [] rest
 
     -- チャンクを逆順リストで O(1) 蓄積し、密集変更時の O(K^2) リスト連結を回避する
-    collectHunk :: [[IndexedEdit]] -> [IndexedEdit] -> [DiffHunk]
-    collectHunk revChunks restItems =
-        let (changes, afterChanges) = break isEqualIndexed restItems
-            (midEq, afterMidEq) = span isEqualIndexed afterChanges
-        in  case afterMidEq of
-                [] ->
-                    let trailCtx :: [IndexedEdit]
-                        trailCtx = take ctx midEq
-                    in  [finalizeHunk (concat (reverse (trailCtx : changes : revChunks)))]
-                _
-                    | length midEq <= ctx * 2 ->
-                        -- 次の変更までの間隔が 2 * ctx 以下なら同一 hunk として連結する
-                        collectHunk (midEq : changes : revChunks) afterMidEq
-                    | otherwise ->
-                        let trailCtx :: [IndexedEdit]
-                            trailCtx = take ctx midEq
+    collectChanges :: Int -> Int -> [[IndexedEdit]] -> [IndexedEdit] -> [EditOp] -> [DiffHunk]
+    collectChanges _     _     revChunks revBlock [] =
+        [finalizeHunk (concat (reverse (reverse revBlock : revChunks)))]
+    collectChanges !oIdx !nIdx revChunks revBlock (op : rest) = case op of
+        EditRemove{} ->
+            collectChanges (oIdx + 1) nIdx revChunks (IndexedEdit oIdx nIdx op : revBlock) rest
+        EditAdd{} ->
+            collectChanges oIdx (nIdx + 1) revChunks (IndexedEdit oIdx nIdx op : revBlock) rest
+        EditEqual{} ->
+            scanMidEqual oIdx nIdx (reverse revBlock : revChunks) 0 [] (op : rest)
 
-                            nextLeadCtx :: [IndexedEdit]
-                            nextLeadCtx = takeLast ctx midEq
+    -- 変更直後の等価行ランを走査し、長さが maxGap 以下なら同一 hunk へ連結、
+    -- 超過した場合は即座に前 hunk を確定して残余を O(ctx) 空間でスキップする。
+    scanMidEqual :: Int -> Int -> [[IndexedEdit]] -> Int -> [IndexedEdit] -> [EditOp] -> [DiffHunk]
+    scanMidEqual _     _     revChunks _     revKept [] =
+        let trailCtx :: [IndexedEdit]
+            trailCtx = take ctx (reverse revKept)
+        in  [finalizeHunk (concat (reverse (trailCtx : revChunks)))]
+    scanMidEqual !oIdx !nIdx revChunks !seen revKept (op@EditEqual{} : rest)
+        | seen < maxGap =
+            let ie :: IndexedEdit
+                ie = IndexedEdit oIdx nIdx op
+            in  scanMidEqual (oIdx + 1) (nIdx + 1) revChunks (seen + 1) (ie : revKept) rest
+        | otherwise =
+            let (trailCtx, secondHalf) = splitAt ctx (reverse revKept)
+                hunk :: DiffHunk
+                hunk = finalizeHunk (concat (reverse (trailCtx : revChunks)))
 
-                            hunk :: DiffHunk
-                            hunk = finalizeHunk (concat (reverse (trailCtx : changes : revChunks)))
-                        in  hunk : collectHunk [nextLeadCtx] afterMidEq
+                !nextBq =
+                    if ctx <= 0
+                        then emptyBQ
+                        else pushBQ ctx (IndexedEdit oIdx nIdx op) (fromListBQ secondHalf)
+            in  hunk : scanLeading (oIdx + 1) (nIdx + 1) nextBq rest
+    scanMidEqual !oIdx !nIdx revChunks _     revKept rest =
+        collectChanges oIdx nIdx (reverse revKept : revChunks) [] rest
 
     finalizeHunk :: [IndexedEdit] -> DiffHunk
     finalizeHunk items =
@@ -1022,11 +1091,6 @@ buildHunks ctx ops =
         EditEqual tl  -> DiffLine ContextLine tl.content tl.hasNewline
         EditRemove tl -> DiffLine RemovedLine tl.content tl.hasNewline
         EditAdd tl    -> DiffLine AddedLine tl.content tl.hasNewline
-
-takeLast :: Int -> [a] -> [a]
-takeLast k xs
-    | k <= 0    = []
-    | otherwise = drop (max 0 (length xs - k)) xs
 
 -- ---------------------------------------------------------------------------
 -- 内部実装: Hunk ヘッダ解析・共通ヘルパ

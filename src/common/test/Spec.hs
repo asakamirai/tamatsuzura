@@ -81,6 +81,7 @@ import           TamaTsuzura.Common.Diff
     , defaultContextLines
     , emptyUnifiedDiff
     , generateDiff
+    , generateDiffFromLinesWithContext
     , generateDiffWithContext
     , generateUnifiedDiff
     , generateUnifiedDiffWithContext
@@ -88,6 +89,7 @@ import           TamaTsuzura.Common.Diff
     , renderUnifiedDiff
     , reverseParsedDiff
     , reverseUnifiedDiff
+    , splitTextLines
     )
 import           TamaTsuzura.Common.Document
     ( Document(..)
@@ -154,7 +156,14 @@ import           TamaTsuzura.Common.Revision
     , revisionContentCanonicalText
     , toRevisionSummary
     )
-import           TamaTsuzura.Common.Text       (ToText(..), assignUniqueSlug, slugifyHeading, stripInlineMarkdownForSlug)
+import           TamaTsuzura.Common.Text
+    ( ToText(..)
+    , assignUniqueSlug
+    , headingAnchorPrefix
+    , slugifyHeading
+    , stripInlineMarkdownForSlug
+    , toHeadingAnchorId
+    )
 import           TamaTsuzura.Common.Validation
     ( ValidationError(..)
     , contentHashHexLength
@@ -302,7 +311,11 @@ spec = do
 
             let revResp :: RevokeSessionsResponse
                 revResp = RevokeSessionsResponse { revokedCount = 3 }
+                zeroRevResp :: RevokeSessionsResponse
+                zeroRevResp = RevokeSessionsResponse { revokedCount = 0 }
             Aeson.decode (Aeson.encode revResp) `shouldBe` Just revResp
+            Aeson.decode (Aeson.encode zeroRevResp) `shouldBe` Just zeroRevResp
+            (Aeson.decode "{\"revoked_count\":-1}" :: Maybe RevokeSessionsResponse) `shouldBe` Nothing
             parseApiErrorCode (toText ErrRateLimited) `shouldBe` Right ErrRateLimited
             (Aeson.decode "\"rate_limited\"" :: Maybe ApiErrorCode) `shouldBe` Just ErrRateLimited
 
@@ -685,6 +698,7 @@ spec = do
                 Just req -> do
                     req.folder `shouldSatisfy` isNothing
                     req.baseRevision `shouldSatisfy` isNothing
+                    req.baseUpdatedAt `shouldSatisfy` isNothing
                     validateUpdateDocumentRequest req `shouldBe` Right req
                     Aeson.decode (Aeson.encode req) `shouldBe` Just req
                     Aeson.toJSON req `shouldBe` Aeson.object
@@ -703,6 +717,43 @@ spec = do
             (Aeson.decode "{\"title\":\"\",\"body\":\"updated\",\"format\":\"plain_text\",\"tags\":[],\"base_revision\":0}" :: Maybe UpdateDocumentRequest)
                 `shouldBe` Nothing
             (Aeson.decode "{\"title\":\"only-title\"}" :: Maybe UpdateDocumentRequest) `shouldBe` Nothing
+
+            -- base_updated_at roundtrip (with and without base_revision), null omission, and invalid timestamp rejection
+            let withBaseUpdatedOnlyJson :: Maybe UpdateDocumentRequest
+                withBaseUpdatedOnlyJson = Aeson.decode (Aeson.encode (Aeson.object
+                    [ "title"           Aeson..= ("" :: Text)
+                    , "body"            Aeson..= ("updated" :: Text)
+                    , "format"          Aeson..= ("plain_text" :: Text)
+                    , "tags"            Aeson..= (["work"] :: [Text])
+                    , "base_updated_at" Aeson..= sampleLaterTime
+                    ]))
+                withBaseUpdatedJson :: Maybe UpdateDocumentRequest
+                withBaseUpdatedJson = Aeson.decode (Aeson.encode (Aeson.object
+                    [ "title"           Aeson..= ("" :: Text)
+                    , "body"            Aeson..= ("updated" :: Text)
+                    , "format"          Aeson..= ("plain_text" :: Text)
+                    , "tags"            Aeson..= (["work"] :: [Text])
+                    , "base_revision"   Aeson..= (3 :: Int)
+                    , "base_updated_at" Aeson..= sampleLaterTime
+                    ]))
+                nullBaseUpdatedJson :: Maybe UpdateDocumentRequest
+                nullBaseUpdatedJson = Aeson.decode
+                    "{\"title\":\"\",\"body\":\"updated\",\"format\":\"plain_text\",\"tags\":[\"work\"],\"base_updated_at\":null}"
+            case withBaseUpdatedOnlyJson of
+                Nothing  -> expectationFailure "Expected metadata-only UpdateDocumentRequest with base_updated_at to decode"
+                Just req -> do
+                    req.baseRevision `shouldSatisfy` isNothing
+                    req.baseUpdatedAt `shouldBe` Just sampleLaterTime
+                    Aeson.decode (Aeson.encode req) `shouldBe` Just req
+            case withBaseUpdatedJson of
+                Nothing  -> expectationFailure "Expected UpdateDocumentRequest with base_updated_at to decode"
+                Just req -> do
+                    req.baseUpdatedAt `shouldBe` Just sampleLaterTime
+                    fmap revisionNumberValue req.baseRevision `shouldBe` Just 3
+                    Aeson.decode (Aeson.encode req) `shouldBe` Just req
+            nullBaseUpdatedJson `shouldBe` validJson
+            (Aeson.decode "{\"title\":\"\",\"body\":\"updated\",\"format\":\"plain_text\",\"tags\":[],\"base_updated_at\":\"not-a-timestamp\"}" :: Maybe UpdateDocumentRequest)
+                `shouldBe` Nothing
 
         it "roundtrips DocumentListResponse, TagListResponse, and FolderListResponse and rejects negative total" $ do
             let emptyListRes :: DocumentListResponse
@@ -1231,6 +1282,85 @@ spec = do
             Txt.isInfixOf "[ours]" (renderMergedText defaultConflictMarkerLabels largeMerge) `shouldBe` True
             Txt.isInfixOf "[theirs]" (renderMergedText defaultConflictMarkerLabels largeMerge) `shouldBe` True
 
+        it "handles huge context values without overflow, Unicode/emoji lines, pre-split parity, and >2*maxMyersHalfDistance fallback" $ do
+            let oldText :: Text
+                oldText = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n"
+                newText :: Text
+                newText = "a\nB\nc\nd\ne\nf\ng\nh\nI\nj\n"
+                hugeCtxParsed :: ParsedDiff
+                hugeCtxParsed = generateDiffWithContext (maxBound :: Int) oldText newText
+                halfOverflowParsed :: ParsedDiff
+                halfOverflowParsed = generateDiffWithContext ((maxBound :: Int) `div` 2 + 1) oldText newText
+                negCtxParsed :: ParsedDiff
+                negCtxParsed = generateDiffWithContext (-5) oldText newText
+                zeroCtxParsed :: ParsedDiff
+                zeroCtxParsed = generateDiffWithContext 0 oldText newText
+            length hugeCtxParsed.hunks `shouldBe` 1
+            length halfOverflowParsed.hunks `shouldBe` 1
+            applyParsedDiff oldText hugeCtxParsed `shouldBe` Right newText
+            applyParsedDiff newText (reverseParsedDiff hugeCtxParsed) `shouldBe` Right oldText
+            applyParsedDiff oldText halfOverflowParsed `shouldBe` Right newText
+            negCtxParsed `shouldBe` zeroCtxParsed
+            generateDiffFromLinesWithContext 3 (splitTextLines oldText) (splitTextLines newText)
+                `shouldBe` generateDiffWithContext 3 oldText newText
+            generateDiffFromLinesWithContext 3 (splitTextLines oldText) (splitTextLines oldText)
+                `shouldBe` ParsedDiff []
+
+            -- Exact hunk-gap boundary: gap == 2 * ctx (6) merges into 1 hunk; gap == 2 * ctx + 1 (7) splits into 2 hunks;
+            -- ctx == 0 with gap == 1 splits into 2 hunks; trailing equal run > 2 * ctx before EOF emits 1 hunk
+            let gap6Old :: Text
+                gap6Old = "a\ne1\ne2\ne3\ne4\ne5\ne6\nb\n"
+                gap6New :: Text
+                gap6New = "A\ne1\ne2\ne3\ne4\ne5\ne6\nB\n"
+                gap7Old :: Text
+                gap7Old = "a\ne1\ne2\ne3\ne4\ne5\ne6\ne7\nb\n"
+                gap7New :: Text
+                gap7New = "A\ne1\ne2\ne3\ne4\ne5\ne6\ne7\nB\n"
+                gap1Old :: Text
+                gap1Old = "a\nmid\nb\n"
+                gap1New :: Text
+                gap1New = "A\nmid\nB\n"
+                trailLongOld :: Text
+                trailLongOld = "a\n" <> Txt.unlines ["tail-" <> Txt.pack (show i) | i <- [1 .. 20 :: Int]]
+                trailLongNew :: Text
+                trailLongNew = "A\n" <> Txt.unlines ["tail-" <> Txt.pack (show i) | i <- [1 .. 20 :: Int]]
+                gap6Diff :: ParsedDiff
+                gap6Diff = generateDiffWithContext 3 gap6Old gap6New
+                gap7Diff :: ParsedDiff
+                gap7Diff = generateDiffWithContext 3 gap7Old gap7New
+                gap1ZeroDiff :: ParsedDiff
+                gap1ZeroDiff = generateDiffWithContext 0 gap1Old gap1New
+                trailLongDiff :: ParsedDiff
+                trailLongDiff = generateDiffWithContext 3 trailLongOld trailLongNew
+            length gap6Diff.hunks `shouldBe` 1
+            length gap7Diff.hunks `shouldBe` 2
+            length gap1ZeroDiff.hunks `shouldBe` 2
+            length trailLongDiff.hunks `shouldBe` 1
+            applyParsedDiff gap6Old gap6Diff `shouldBe` Right gap6New
+            applyParsedDiff gap7Old gap7Diff `shouldBe` Right gap7New
+            applyParsedDiff gap1Old gap1ZeroDiff `shouldBe` Right gap1New
+            applyParsedDiff trailLongOld trailLongDiff `shouldBe` Right trailLongNew
+
+            -- Unicode multibyte, emoji, combining marks, and no-trailing-newline roundtrip
+            let uniOld :: Text
+                uniOld = "見出し🌸\n日本語の本文 e\x0301\n変わらない行\n末尾改行なし📝"
+                uniNew :: Text
+                uniNew = "見出し🌺\n日本語の本文 e\x0301\n追加行✨\n変わらない行\n末尾改行なし📝"
+                uniDiff :: UnifiedDiff
+                uniDiff = generateUnifiedDiff uniOld uniNew
+            applyUnifiedDiff uniOld uniDiff `shouldBe` Right uniNew
+            applyUnifiedDiffReverse uniNew uniDiff `shouldBe` Right uniOld
+
+            -- Disjoint > 2 * maxMyersHalfDistance (8192) lines triggers Myers fallback safely
+            let overLimitOld :: Text
+                overLimitOld = Txt.unlines ["left-only-" <> Txt.pack (show i) | i <- [1 .. 8500 :: Int]]
+                overLimitNew :: Text
+                overLimitNew = Txt.unlines ["right-only-" <> Txt.pack (show i) | i <- [1 .. 8500 :: Int]]
+                overLimitDiff :: UnifiedDiff
+                overLimitDiff = generateUnifiedDiff overLimitOld overLimitNew
+            applyUnifiedDiff overLimitOld overLimitDiff `shouldBe` Right overLimitNew
+            applyUnifiedDiffReverse overLimitNew overLimitDiff `shouldBe` Right overLimitOld
+
     describe "Revision domain types and DTOs" $ do
         it "validates RevisionId, RevisionNumber, and ContentHash boundaries and JSON" $ do
             fmap toText (mkRevisionId "rev_01-abc") `shouldBe` Right "rev_01-abc"
@@ -1439,6 +1569,18 @@ spec = do
                         && renderMergedText defaultConflictMarkerLabels mConv == s
 
         it "auto-merges non-overlapping edits on opposite ends without conflicts" $ do
+            -- Short-circuit structural invariants for empty, identical, one-sided, and convergent inputs
+            mergeThreeWay "" "" "" `shouldBe` MergeOutcome { regions = [], conflictCount = 0, hasConflicts = False }
+            mergeThreeWay "a\nb\n" "" "" `shouldBe` MergeOutcome { regions = [], conflictCount = 0, hasConflicts = False }
+            mergeThreeWay "a\nb\n" "a\nb\n" "a\nb\n"
+                `shouldBe` MergeOutcome { regions = [MergeClean ["a\n", "b\n"]], conflictCount = 0, hasConflicts = False }
+            mergeThreeWay "a\nb\n" "x\n" "a\nb\n"
+                `shouldBe` MergeOutcome { regions = [MergeClean ["x\n"]], conflictCount = 0, hasConflicts = False }
+            mergeThreeWay "a\nb\n" "a\nb\n" "y\n"
+                `shouldBe` MergeOutcome { regions = [MergeClean ["y\n"]], conflictCount = 0, hasConflicts = False }
+            mergeThreeWay "a\nb\n" "z" "z"
+                `shouldBe` MergeOutcome { regions = [MergeClean ["z"]], conflictCount = 0, hasConflicts = False }
+
             let base :: Text
                 base = "line1\nline2\nline3\nline4\n"
 
@@ -1642,3 +1784,28 @@ spec = do
                         && not (Txt.any Char.isControl slug)
                         && not (Txt.any Char.isSpace slug)
                         && slugifyHeading slug == slug
+
+        it "prefixes heading anchor IDs idempotently and handles bare autolinks, escapes, and arbitrary markdown syntax" $ do
+            toHeadingAnchorId "intro" `shouldBe` headingAnchorPrefix <> "intro"
+            toHeadingAnchorId (headingAnchorPrefix <> "intro") `shouldBe` headingAnchorPrefix <> "intro"
+            toHeadingAnchorId (toHeadingAnchorId "第1章-導入") `shouldBe` headingAnchorPrefix <> "第1章-導入"
+            stripInlineMarkdownForSlug "See https://example.com/path_(1). and \\*lit\\* and `` `code` ``"
+                `shouldBe` "See https://example.com/path_(1). and *lit* and `code`"
+            stripInlineMarkdownForSlug "日本語_テスト_文字列 と foo_bar_baz"
+                `shouldBe` "日本語テスト文字列 と foo_bar_baz"
+
+        it "satisfies toHeadingAnchorId idempotency and stripInlineMarkdownForSlug safety (QuickCheck)" $
+            forAll (listOf (elements ("abc日本語 123*_~`[]()<>\\!:/.-" :: [Char]))) $ \ rawChars ->
+                let rawTxt :: Text
+                    rawTxt = Txt.pack rawChars
+                    stripped :: Text
+                    stripped = stripInlineMarkdownForSlug rawTxt
+                    slug :: Text
+                    slug = slugifyHeading stripped
+                    anchorId :: Text
+                    anchorId = toHeadingAnchorId slug
+                in  Txt.isPrefixOf headingAnchorPrefix anchorId
+                        && toHeadingAnchorId anchorId == anchorId
+                        && not (Txt.null slug)
+                        && not (Txt.any Char.isControl anchorId)
+                        && not (Txt.any Char.isSpace anchorId)

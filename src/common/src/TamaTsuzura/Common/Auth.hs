@@ -406,7 +406,7 @@ validateChangePasswordRequest req = do
 -- | 全端末セッション強制失効 API (@POST /api/auth/sessions/revoke-all@) のレスポンス DTO。
 newtype RevokeSessionsResponse = RevokeSessionsResponse
     { revokedCount :: Int
-      -- ^ 失効させたセッション件数
+      -- ^ 失効させたセッション件数 (0 以上)
     } deriving (Eq, Show)
 
 instance ToJSON RevokeSessionsResponse where
@@ -415,9 +415,13 @@ instance ToJSON RevokeSessionsResponse where
         ]
 
 instance FromJSON RevokeSessionsResponse where
-    parseJSON = Aeson.withObject "RevokeSessionsResponse" $ \ obj ->
-        RevokeSessionsResponse
-            <$> obj Aeson..: "revoked_count"
+    parseJSON = Aeson.withObject "RevokeSessionsResponse" $ \ obj -> do
+        cnt <- obj Aeson..: "revoked_count"
+        if cnt < 0
+            then fail "revoked_count must be non-negative"
+            else pure RevokeSessionsResponse
+                { revokedCount = cnt
+                }
 
 isUrlSafeAsc :: Char -> Bool
 isUrlSafeAsc ch =
