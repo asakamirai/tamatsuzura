@@ -259,3 +259,14 @@
   - 認証レート制限と SQLite/管理 CLI の運用安全性強化：`POST /api/auth/register` および `PUT /api/auth/password` のレート制限を `handleLogin` 同様の Argon2id 計算前原子的予約 (`BEGIN IMMEDIATE`) へ統一し同時バーストによる CPU/RAM 枯渇を防止、スタンドアロン Warp・管理 CLI 初期化時の新規 SQLite DB ファイル権限の `0600` 保護（既存グループ共有 DB 権限は維持）、`tamatsuzura-admin` の `create-user` 以外のサブコマンド（`backup` / `list-users` / `purge-*` / `unlock-*` 等）で未存在 `--db-path` へのサイレント新規 DB 作成を防止し明示エラー終了化、IPv6 正規化対応 (`unlock-ip`)・`tamatsuzura-server --help` 終了コード・Warp 例外フォールバック CSP・`docs/api/openapi.yaml` 軽微差分同期
   - 大容量文書向け差分・3-way マージ省メモリ最適化と `src/common/` 検証強化：`Diff.computeEditScript` での `internLines` 実行前の共通接頭辞/接尾辞トリミング、`buildHunks` での等価行全量走査削減および大コンテキスト値オーバーフロー対策、`Merge.mergeThreeWay` での同一テキスト短絡および `baseText` 行分割重複の解消（32-bit Wasm での数 MB・短行文書ピークメモリ削減）、`RevokeSessionsResponse` の非負検証統一および `src/common/test/Spec.hs` の境界・QuickCheck カバレッジ拡充（`base_updated_at`・`toHeadingAnchorId`・TOC/Markdown パーサ一致・Unicode/Myers 上限到達ケース）
 - **完了条件**: 登録/パスワード変更の同時バーストで Argon2id 並列実行が抑止され、新規 DB の過大権限や管理 CLI のパス誤指定による空バックアップ事故が起きず、数 MB 文書の差分/3-way マージの不要アロケーション削減と追加テスト・OpenAPI 整合が確認できること。
+
+---
+
+## M23: 実稼働サーバ向け外部自動テスト基盤とテストユーザー削除ツール
+- **目的**: デプロイ済みの実稼働サーバ（サブディレクトリ配置・HTTPS・CGI/Warp 問わず）の URL を指定し、`docs/MANUAL_TESTS.md` のうち外部から API またはブラウザ経由で検証可能な項目を一通り自動検証できるテストスクリプト群と、テスト用に作成したユーザーおよび全所有データを安全に一括削除する運用ツールを整備する。
+- **作業項目**:
+  - テストユーザー＆データ一括削除ツール（`scripts/cleanup-live-test-users.sh`）の作成：既存稼働サーバの再デプロイを不要とするため既存の `tamatsuzura-admin`（`list-users` / `delete-user`）を利用し、プレフィックス一致による一括削除・`--dry-run`・最小プレフィックス長ガード・SSH 経由リモート実行に対応
+  - 実稼働サーバ向け外部 API 自動テスト（`scripts/test-live-api.py` / ラッパ）の作成：Python 3 標準ライブラリのみ（外部依存ゼロ）で、ヘルスチェック・認証・CSRF・所有者分離・文書 CRUD/ゴミ箱・リビジョン履歴/2 版比較/復元・楽観ロック 409・ページネーション/ソート・アカウント設定・セキュリティヘッダ/ETag・`.sqlite3` 直接アクセス遮断を検証（`ALLOW_REGISTRATION=false` サーバ向け既存テストユーザー指定オプション、およびオプトインのレート制限検証を含む）
+  - 実稼働サーバ向けブラウザ E2E 自動テスト（`e2e/` — Node.js + Playwright + `scripts/test-live-e2e.sh`）の作成：Wasm 起動・認証/分離・CodeMirror 6 編集/検索置換・Markdown プレビュー/TOC・IndexedDB ドラフト復元/404 救出・エクスポート/インポート・リビジョン履歴/比較・同梱 Haskell 拡張・PWA/SW・オフライン作成/同期・409 競合/3-way マージ・マルチタブ・アカウント設定・モバイル幅レイアウト/表示設定を自動検証
+  - `docs/MANUAL_TESTS.md` との自動化カバレッジ対応表（外部自動検証可能／対象外）および実行・クリーンアップ手順のドキュメント整備
+- **完了条件**: ローカル起動した Warp サーバ（およびサブディレクトリ相当構成）に対して外部 API テストと Playwright ブラウザ E2E がパスし、テストで作成したプレフィックス付きユーザーおよび全所有データ（文書・リビジョン・セッション・レート制限）を `scripts/cleanup-live-test-users.sh` の `--dry-run` および本実行で安全・確実に削除できること。
