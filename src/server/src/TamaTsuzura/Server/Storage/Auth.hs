@@ -58,19 +58,24 @@ module TamaTsuzura.Server.Storage.Auth
     , clearLoginRateLimit
     , unlockUserRateLimits
     , unlockIpRateLimits
+    , normalizeIpAddress
     , purgeExpiredRateLimits
     , purgeExpiredRateLimitsAt
     ) where
 
 import           Control.Monad                     (forM_)
 import           Data.Bifunctor                    (first)
+import qualified Data.Char                         as Char
+import           Data.Maybe                        (fromMaybe)
 import           Data.Text                         (Text)
 import qualified Data.Text                         as Txt
 import           Data.Time.Clock                   (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
 import qualified Data.UUID                         as UUID
 import qualified Data.UUID.V4                      as UUID4
+import           Data.Word                         (Word16)
 import           Database.SQLite.Simple            (Only(..))
 import qualified Database.SQLite.Simple            as SQLite
+import           Numeric                           (readHex, showHex)
 import           TamaTsuzura.Common.Auth
     ( CsrfToken
     , DisplayName
@@ -1112,13 +1117,123 @@ releaseRateLimitSuccessAt handle userIpKey ipOnlyKey now = do
                 _ -> pure ()
             pure (Right ())
 
+-- | IP アドレス文字列を正規化する。
+-- IPv6 アドレス（角括弧 @[...]@・先頭ゼロ・展開表記・IPv4 埋め込み表記を含む）は
+-- RFC 5952 の正規表現（小文字 16 進数・先頭ゼロ除去・最長連続ゼロ列 (長さ 2 以上) の @::@ 圧縮）へ統一する。
+-- これにより @resolveClientIp@ で記録したレート制限キーと管理 CLI @unlock-ip@ 入力の表記ゆれを解消する。
+normalizeIpAddress :: Text -> Text
+normalizeIpAddress raw =
+    let stripped :: Text
+        stripped = Txt.toLower (Txt.strip raw)
+
+        unbracketed :: Text
+        unbracketed = case Txt.stripPrefix "[" stripped of
+            Just rest -> fromMaybe stripped (Txt.stripSuffix "]" rest)
+            Nothing   -> stripped
+    in  fromMaybe unbracketed (normalizeIpv6 unbracketed)
+  where
+    normalizeIpv6 :: Text -> Maybe Text
+    normalizeIpv6 txt
+        | Txt.count ":" txt < 2 = Nothing
+        | otherwise = do
+            groups <- parseIpv6Groups txt
+            pure (formatRfc5952 groups)
+
+    parseIpv6Groups :: Text -> Maybe [Word16]
+    parseIpv6Groups txt = case Txt.splitOn "::" txt of
+        [single] -> do
+            gs <- parsePartGroups True single
+            if length gs == 8 then Just gs else Nothing
+        [leftTxt, rightTxt] -> do
+            leftGs <- if Txt.null leftTxt then Just [] else parsePartGroups False leftTxt
+            rightGs <- if Txt.null rightTxt then Just [] else parsePartGroups True rightTxt
+            let missing :: Int
+                missing = 8 - length leftGs - length rightGs
+            if missing >= 1
+                then Just (leftGs <> replicate missing 0 <> rightGs)
+                else Nothing
+        _ -> Nothing
+
+    parsePartGroups :: Bool -> Text -> Maybe [Word16]
+    parsePartGroups allowIpv4 part = go (Txt.splitOn ":" part)
+      where
+        go :: [Text] -> Maybe [Word16]
+        go [] = Just []
+        go [lastSeg]
+            | allowIpv4 && Txt.any (== '.') lastSeg = parseEmbeddedIpv4 lastSeg
+        go (seg : rest) = do
+            w <- parseHexGroup seg
+            ws <- go rest
+            Just (w : ws)
+
+    parseHexGroup :: Text -> Maybe Word16
+    parseHexGroup seg
+        | Txt.null seg || Txt.length seg > 4 || not (Txt.all Char.isHexDigit seg) = Nothing
+        | otherwise = case readHex (Txt.unpack seg) of
+            [(val, "")] | val <= (0xFFFF :: Int) -> Just (fromIntegral val)
+            _                                    -> Nothing
+
+    parseEmbeddedIpv4 :: Text -> Maybe [Word16]
+    parseEmbeddedIpv4 raw4 = case Txt.splitOn "." raw4 of
+        [a, b, c, d] -> do
+            oa <- parseOctet a
+            ob <- parseOctet b
+            oc <- parseOctet c
+            od <- parseOctet d
+            Just [fromIntegral (oa * 256 + ob), fromIntegral (oc * 256 + od)]
+        _ -> Nothing
+      where
+        parseOctet :: Text -> Maybe Int
+        parseOctet o
+            | Txt.null o || Txt.length o > 3 || not (Txt.all Char.isDigit o) = Nothing
+            | otherwise =
+                let val :: Int
+                    val = Txt.foldl' (\ acc ch -> acc * 10 + Char.digitToInt ch) 0 o
+                in  if val <= 255 then Just val else Nothing
+
+    formatRfc5952 :: [Word16] -> Text
+    formatRfc5952 groups =
+        let (bestStart, bestLen) = findLongestZeroRun groups
+        in  if bestLen < 2
+                then Txt.intercalate ":" (map formatHex groups)
+                else
+                    let prefix :: [Text]
+                        prefix = map formatHex (take bestStart groups)
+                        suffix :: [Text]
+                        suffix = map formatHex (drop (bestStart + bestLen) groups)
+                    in  Txt.intercalate ":" prefix <> "::" <> Txt.intercalate ":" suffix
+
+    formatHex :: Word16 -> Text
+    formatHex w = Txt.pack (showHex w "")
+
+    findLongestZeroRun :: [Word16] -> (Int, Int)
+    findLongestZeroRun = go (0 :: Int) Nothing (0 :: Int, 0 :: Int)
+      where
+        go :: Int -> Maybe (Int, Int) -> (Int, Int) -> [Word16] -> (Int, Int)
+        go _ mCur best [] = pickBest mCur best
+        go idx mCur best (g : gs)
+            | g == 0 =
+                let nextCur :: (Int, Int)
+                    nextCur = case mCur of
+                        Nothing           -> (idx, 1)
+                        Just (start, len) -> (start, len + 1)
+                in  go (idx + 1) (Just nextCur) best gs
+            | otherwise =
+                go (idx + 1) Nothing (pickBest mCur best) gs
+
+        pickBest :: Maybe (Int, Int) -> (Int, Int) -> (Int, Int)
+        pickBest Nothing best = best
+        pickBest (Just (cStart, cLen)) best@(_, bLen)
+            | cLen > bLen = (cStart, cLen)
+            | otherwise   = best
+
 -- | 指定 IP アドレスに紐づくすべてのレート制限レコードを削除する (管理 CLI @unlock-ip@ 向け)。
 -- @Username@ には @:@ が含まれない不変条件を利用し、@LIKE@ ワイルドカードによる部分一致・
--- IPv6 サフィックス誤一致を避けて第 2 コロン以降の厳密一致（小文字正規化済み）で削除する。
+-- IPv6 サフィックス誤一致を避けて第 2 コロン以降の厳密一致（RFC 5952 正規化済み）で削除する。
 unlockIpRateLimits :: StorageHandle -> Text -> IO (Either StorageError Int)
 unlockIpRateLimits handle rawIp =
     let ip :: Text
-        ip = Txt.toLower (Txt.strip rawIp)
+        ip = normalizeIpAddress rawIp
     in  if Txt.null ip
             then pure (Right 0)
             else

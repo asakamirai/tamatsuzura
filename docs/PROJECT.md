@@ -36,7 +36,7 @@
 | M19 | モバイル執筆 UX・大容量文書性能・Markdown/拡張・I18n の仕上げ | **完了** | [M19.md](./project/history/M19.md) |
 | M20 | セルフホスト本番運用・管理 CLI・サーバ堅牢性の仕上げ | **完了** | [M20.md](./project/history/M20.md) |
 | M21 | クライアントデータ保護・オフライン整合性・拡張/Markdown UX の修正 | **完了** | [M21.md](./project/history/M21.md) |
-| M22 | サーバ運用安全性・認証バースト防御と大容量差分/マージ省メモリ化 | **未着手** | - |
+| M22 | サーバ運用安全性・認証バースト防御と大容量差分/マージ省メモリ化 | **進行中** | - |
 
 ※ 各マイルストーンの詳細な目的・完了条件は [project/milestones.md](./project/milestones.md) を参照してください。
 
@@ -45,7 +45,7 @@
 ## 次のタスク
 
 **M22: サーバ運用安全性・認証バースト防御と大容量差分/マージ省メモリ化**
-- [ ] Phase 1: 登録/パスワード変更の Argon2id 計算前レート制限予約・新規 SQLite DB `0600` 保護・管理 CLI 未存在 DB 作成防止・IPv6 正規化/`--help`/Warp 例外 CSP/OpenAPI 同期
+- [x] Phase 1: 登録/パスワード変更の Argon2id 計算前レート制限予約・新規 SQLite DB `0600` 保護・管理 CLI 未存在 DB 作成防止・IPv6 正規化/`--help`/Warp 例外 CSP/OpenAPI 同期
 - [ ] Phase 2: `Diff`/`Merge` 省メモリ最適化・`RevokeSessionsResponse` 非負検証統一・`src/common/` テスト網羅性拡充・M22 完了アーカイブ
 
 ---

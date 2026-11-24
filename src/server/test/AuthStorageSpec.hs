@@ -17,12 +17,15 @@ import           Data.Time.Calendar                (fromGregorian)
 import           Data.Time.Clock                   (UTCTime(..), addUTCTime, picosecondsToDiffTime)
 import qualified Data.UUID                         as UUID
 import qualified Data.UUID.V4                      as UUID4
-import           Database.SQLite.Simple            (Only(..))
-import qualified Database.SQLite.Simple            as SQLite
+import           Database.SQLite.Simple              (Only(..))
+import qualified Database.SQLite.Simple              as SQLite
+import qualified Network.Wai                         as Wai
 import qualified System.Directory.OsPath             as DirOS
 import           System.OsPath                       (OsPath)
 import qualified System.OsPath                       as OS
-import           TamaTsuzura.Server.Storage.FileMode (getPosixPermissionBits)
+import           TamaTsuzura.Server.Auth.Middleware  (resolveClientIp)
+import           TamaTsuzura.Server.Config           (parseWarpArgs, warpUsageText)
+import           TamaTsuzura.Server.Storage.FileMode (getPosixPermissionBits, setPosixPermissionBits)
 import           TamaTsuzura.Common.Api            (defaultCreateDocumentRequest)
 import           TamaTsuzura.Common.Auth
     ( UserProfile(..)
@@ -63,7 +66,9 @@ import           TamaTsuzura.Server.Storage
     , inspectStoragePragmas
     , mkBusyTimeoutMs
     , purgeTrashedDocumentsAt
+    , runStorageWith
     , softDeleteDocumentAt
+    , withRequestStorage
     , withStorage
     )
 import           TamaTsuzura.Server.Storage.Auth
@@ -94,6 +99,7 @@ import           TamaTsuzura.Server.Storage.Auth
     , maxSessionTtlSeconds
     , minSessionTtlSeconds
     , mkSessionTtlSeconds
+    , normalizeIpAddress
     , purgeExpiredRateLimitsAt
     , purgeExpiredSessions
     , purgeExpiredSessionsAt
@@ -798,6 +804,95 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             () <- mustRight =<< withStorage delCfg (`clearLoginRateLimit` "login:bob")
             mCleared <- mustRight =<< withStorage delCfg (\ h -> checkLoginRateLimitAt h "login:bob" t0)
             mCleared `shouldBe` Nothing
+
+    it "M22 Phase 1: protects newly created SQLite DBs with 0600 (preserving existing mode), rejects non-existent DBs in non-create admin commands, and normalizes IPv6" $
+        withTempDbPath "m22-p1.sqlite3" $ \ dbPath -> do
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+
+            -- Non-create-user admin commands (including backup) reject missing DB without silently creating files
+            eMissingList <- runAdminCommand cfg fastTestPasswordHashParams (pure "") AdminListUsers
+            eMissingList `shouldSatisfy` isLeft
+            existsAfterList <- DirOS.doesFileExist dbPath
+            existsAfterList `shouldBe` False
+
+            eMissingUnlock <- runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminUnlockIp "198.51.100.1")
+            eMissingUnlock `shouldSatisfy` isLeft
+            existsAfterUnlock <- DirOS.doesFileExist dbPath
+            existsAfterUnlock `shouldBe` False
+
+            -- backup 出力パスも OsPath から境界で String へデコードして渡す
+            backupPath <- (OS.takeDirectory dbPath OS.</>) <$> OS.encodeFS "m22-missing-backup.sqlite3"
+            backupPathStr <- OS.decodeFS backupPath
+            eMissingBackup <- runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminBackup backupPathStr)
+            eMissingBackup `shouldSatisfy` isLeft
+            existsAfterBackup <- DirOS.doesFileExist dbPath
+            existsAfterBackup `shouldBe` False
+            backupExists <- DirOS.doesFileExist backupPath
+            backupExists `shouldBe` False
+
+            -- create-user (withStorage path) initializes the new DB and protects it with 0600 on POSIX
+            _ <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "m22-secret-pass!\n")
+                (AdminCreateUser "m22_user" (Just "M22") PasswordFromStdin)
+            -- getPosixPermissionBits / setPosixPermissionBits は FilePath を取るため境界で String へデコードする
+            dbPathStr <- OS.decodeFS dbPath
+            mMode <- getPosixPermissionBits dbPathStr
+            case mMode of
+                Nothing   -> pure ()
+                Just bits -> do
+                    bits `shouldBe` 0o600
+                    -- Existing shared-group DB permissions (e.g. 0660) must be preserved across reopen
+                    setPosixPermissionBits dbPathStr 0o660
+                    _ <- mustRight =<< withStorage cfg (`checkLoginRateLimit` "login-ip:198.51.100.99")
+                    mAfterWithStorage <- getPosixPermissionBits dbPathStr
+                    mAfterWithStorage `shouldBe` Just 0o660
+                    _ <- withRequestStorage cfg (\ runner -> mustRight =<< runStorageWith runner (`checkLoginRateLimit` "login-ip:198.51.100.99"))
+                    mAfterReqStorage <- getPosixPermissionBits dbPathStr
+                    mAfterReqStorage `shouldBe` Just 0o660
+
+            -- withRequestStorage path also protects a newly created DB with 0600 on POSIX
+            reqDbPath <- (OS.takeDirectory dbPath OS.</>) <$> OS.encodeFS "m22-req.sqlite3"
+            let reqCfg :: StorageConfig
+                reqCfg = defaultStorageConfig reqDbPath
+            _ <- withRequestStorage reqCfg (\ runner -> mustRight =<< runStorageWith runner (`checkLoginRateLimit` "login-ip:198.51.100.99"))
+            reqDbPathStr <- OS.decodeFS reqDbPath
+            mReqMode <- getPosixPermissionBits reqDbPathStr
+            case mReqMode of
+                Nothing   -> pure ()
+                Just bits -> bits `shouldBe` 0o600
+
+            -- RFC 5952 IPv6 normalization: expanded, bracketed, uppercase, tie-break, all-zero, single-zero, and invalid forms
+            normalizeIpAddress "2001:0DB8:0000:0000:0000:0000:0000:0001" `shouldBe` "2001:db8::1"
+            normalizeIpAddress "[FE80:0:0:0::0001]" `shouldBe` "fe80::1"
+            normalizeIpAddress "2001:db8:0:0:1:0:0:1" `shouldBe` "2001:db8::1:0:0:1"
+            normalizeIpAddress "0:0:0:0:0:0:0:0" `shouldBe` "::"
+            normalizeIpAddress "2001:db8::1:1:1:1:1" `shouldBe` "2001:db8:0:1:1:1:1:1"
+            normalizeIpAddress "2001:db8:0:1:1:1:1:1" `shouldBe` "2001:db8:0:1:1:1:1:1"
+            normalizeIpAddress "::ffff:192.0.2.1" `shouldBe` "::ffff:c000:201"
+            normalizeIpAddress "198.51.100.5" `shouldBe` "198.51.100.5"
+            -- Invalid IPv6 forms (IPv4 left of ::, triple colon) must not be rewritten into another valid address
+            normalizeIpAddress "192.0.2.1::1" `shouldBe` "192.0.2.1::1"
+            normalizeIpAddress ":::" `shouldBe` ":::"
+
+            -- resolveClientIp normalizes X-Forwarded-For IPv6 addresses to the same RFC 5952 canonical form
+            let ipv6Req :: Wai.Request
+                ipv6Req = Wai.defaultRequest
+                    { Wai.requestHeaders = [("X-Forwarded-For", "[2001:0DB8:0000:0000:0000:0000:0000:0001]:44321")] }
+            resolveClientIp True ipv6Req `shouldBe` "2001:db8::1"
+
+            -- parseAdminArgs normalizes --ip on unlock-ip, and parseWarpArgs returns warpUsageText on unknown flag
+            case parseAdminArgs ["unlock-ip", "--ip", "[2001:0DB8:0000:0000:0000:0000:0000:0001]"] of
+                Right opts -> opts.command `shouldBe` AdminUnlockIp "2001:db8::1"
+                Left err   -> expectationFailure ("Unexpected parseAdminArgs error: " <> Txt.unpack err)
+            parseWarpArgs ["--unknown"] `shouldBe` Left warpUsageText
+
+            -- unlock-ip matches normalized IPv6 records regardless of input representation
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 "login-ip:2001:db8::1")
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 "login:m22_user:2001:db8::1")
+            unlockMsg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "")
+                (AdminUnlockIp "[2001:0DB8:0000:0000:0000:0000:0000:0001]")
+            unlockMsg `shouldSatisfy` Txt.isInfixOf "cleared 2"
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` "login-ip:2001:db8::1")) >>= (`shouldBe` Nothing)
 
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do

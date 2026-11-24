@@ -87,6 +87,7 @@ import           TamaTsuzura.Server.Storage.Auth
     , SessionTtlSeconds
     , StoredSession(..)
     , lookupValidSession
+    , normalizeIpAddress
     , sessionTtlDiffTime
     , touchSessionAt
     )
@@ -136,7 +137,7 @@ resolveClientIp trustProxyHeaders req =
     parseValidatedIp :: Text -> Maybe Text
     parseValidatedIp raw =
         let host :: Text
-            host = Txt.toLower (Txt.strip (stripSockAddrPort (Txt.strip raw)))
+            host = normalizeIpAddress (stripSockAddrPort (Txt.strip raw))
         in  if not (Txt.null host) && Txt.length host <= 64 && (isLikelyIpv4 host || isLikelyIpv6 host)
                 then Just host
                 else Nothing

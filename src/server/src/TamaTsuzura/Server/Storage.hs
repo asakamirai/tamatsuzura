@@ -113,6 +113,7 @@ import           TamaTsuzura.Common.Document
     )
 import           TamaTsuzura.Common.Revision         (RestoreRevisionRequest(..), RevisionSummary(..))
 import           TamaTsuzura.Common.Text             (ToText(..))
+import           TamaTsuzura.Server.Storage.FileMode (setOwnerOnlyFileMode)
 import           TamaTsuzura.Server.Storage.Revision
     ( appendRevisionInTx
     , compareDocumentRevisions
@@ -177,8 +178,9 @@ withStorage ::
     -> (StorageHandle -> IO (Either StorageError a))
     -> IO (Either StorageError a)
 withStorage cfg action = catchSqliteErrors $ do
-    dbTargetStr <- prepareTargetPath cfg.target
+    (dbTargetStr, existedBefore) <- prepareTargetPath cfg.target
     bracket (SQLite.open dbTargetStr) SQLite.close $ \ conn -> do
+        unless existedBefore (setOwnerOnlyFileMode dbTargetStr)
         eConfigured <- configureConnection cfg conn
         case eConfigured of
             Left err -> pure (Left err)
@@ -229,8 +231,10 @@ withRequestStorage cfg body = do
 
         openAndCache :: IO (Either StorageError StorageHandle)
         openAndCache = catchSqliteErrors $ mask $ \ restore -> do
-            dbTargetStr <- restore (prepareTargetPath cfg.target)
+            (dbTargetStr, existedBefore) <- restore (prepareTargetPath cfg.target)
             conn <- SQLite.open dbTargetStr
+            unless existedBefore $
+                restore (setOwnerOnlyFileMode dbTargetStr) `onException` SQLite.close conn
             eRes <- restore (initConn conn) `onException` SQLite.close conn
             case eRes of
                 Left err -> do
@@ -1064,15 +1068,17 @@ listFolders handle ownerId = catchSqliteErrors $ do
     decodeFolder :: Only Text -> Either StorageError FolderPath
     decodeFolder (Only rawFolder) = mapValidationToCorrupted "folder" (mkFolderPath rawFolder)
 
-prepareTargetPath :: StorageTarget -> IO String
-prepareTargetPath StorageMemory      = pure ":memory:"
+prepareTargetPath :: StorageTarget -> IO (String, Bool)
+prepareTargetPath StorageMemory      = pure (":memory:", True)
 prepareTargetPath (StorageFile path) = do
     let parentDir :: OS.OsPath
         parentDir = OS.takeDirectory path
     unless (parentDir == mempty) $
         DirOS.createDirectoryIfMissing True parentDir
+    existedBefore <- DirOS.doesFileExist path
     -- sqlite-simple の open には OsPath 版が存在しないため、境界でのみ String へ変換する
-    OS.decodeFS path
+    decoded <- OS.decodeFS path
+    pure (decoded, existedBefore)
 
 ownerExists :: SQLite.Connection -> UserId -> IO Bool
 ownerExists conn ownerId = do

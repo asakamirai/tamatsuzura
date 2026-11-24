@@ -634,6 +634,7 @@ cgiIntegrationSpec = describe "CGI/1.1 handler end-to-end integration" $ do
             Http.statusCode (HttpClient.responseStatus resBoom) `shouldBe` 500
             lookup "Server" (HttpClient.responseHeaders resBoom) `shouldBe` Nothing
             lookup "Cache-Control" (HttpClient.responseHeaders resBoom) `shouldBe` Just "no-store"
+            lookup "Content-Security-Policy" (HttpClient.responseHeaders resBoom) `shouldBe` Just "default-src 'none'; frame-ancestors 'none'"
             lookup "X-Content-Type-Options" (HttpClient.responseHeaders resBoom) `shouldBe` Just "nosniff"
             boomErr <- decodeJson (HttpClient.responseBody resBoom) :: IO ApiError
             boomErr.code `shouldBe` ErrInternalServer
@@ -642,6 +643,7 @@ cgiIntegrationSpec = describe "CGI/1.1 handler end-to-end integration" $ do
         -- warpBadRequestResponse returns structured JSON 400
         Http.statusCode (Wai.responseStatus warpBadRequestResponse) `shouldBe` 400
         lookup "Cache-Control" (Wai.responseHeaders warpBadRequestResponse) `shouldBe` Just "no-store"
+        lookup "Content-Security-Policy" (Wai.responseHeaders warpBadRequestResponse) `shouldBe` Just "default-src 'none'; frame-ancestors 'none'"
 
 warpRegister ::
        HttpClient.Manager

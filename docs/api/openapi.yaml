@@ -44,6 +44,7 @@ paths:
       summary: Register a new user account and start a session
       description: |
         Creates a new user account with a normalized lowercase ASCII username, optional display name, and Argon2id-hashed password.
+        Rate-limit slots are atomically reserved before Argon2id hashing to prevent concurrent burst CPU/RAM exhaustion.
         On success, issues a persistent SQLite session stored in an `HttpOnly; SameSite=Lax; Path=/` cookie (`Secure` over HTTPS)
         and returns the user profile alongside a session-bound `csrf_token`.
       operationId: registerUser
@@ -206,8 +207,9 @@ paths:
         - auth
       summary: Change the authenticated user's password and revoke all other sessions
       description: |
-        Verifies `current_password`, hashes `new_password` with Argon2id, atomically updates the password hash,
-        revokes all existing sessions across all devices, and issues a rotated session cookie + CSRF token for the current device.
+        Atomically reserves a per-user/IP rate-limit slot before verifying `current_password`, hashes `new_password`
+        with Argon2id, atomically updates the password hash, revokes all existing sessions across all devices,
+        and issues a rotated session cookie + CSRF token for the current device.
       operationId: changeUserPassword
       security:
         - SessionCookie: []

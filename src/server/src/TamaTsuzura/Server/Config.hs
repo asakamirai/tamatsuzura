@@ -35,6 +35,7 @@ module TamaTsuzura.Server.Config
     , WarpConfig(..)
     , CgiConfig(..)
     , parseWarpArgs
+    , warpUsageText
     , resolveStorageConfig
     , resolveStorageConfigWithJournal
     , resolveAuthConfig
@@ -240,13 +241,17 @@ parsePortArgs []              = Right defaultServerPort
 parsePortArgs ["--port", raw] = parsePortString raw
 parsePortArgs _               = Left "Usage: tamatsuzura-server [--port PORT]"
 
+-- | Warp スタンドアロンサーバの利用法メッセージ (@--help@ / @-h@ および引数エラー時に出力)。
+warpUsageText :: Text
+warpUsageText = "Usage: tamatsuzura-server [--port PORT] [--host HOST] [--db-path PATH] [--busy-timeout-ms MS] [--static-dir DIR]"
+
 -- | Warp サーバの全コマンドライン引数を検証・解釈する。
 -- 重複フラグ・値欠落・未知フラグは利用法メッセージ付きのエラーとして拒否する。
 parseWarpArgs :: [String] -> Either Text RawWarpOptions
 parseWarpArgs = go emptyRawWarpOptions
   where
     usageMsg :: Text
-    usageMsg = "Usage: tamatsuzura-server [--port PORT] [--host HOST] [--db-path PATH] [--busy-timeout-ms MS] [--static-dir DIR]"
+    usageMsg = warpUsageText
 
     go :: RawWarpOptions -> [String] -> Either Text RawWarpOptions
     go opts [] = Right opts

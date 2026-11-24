@@ -19,6 +19,7 @@ import qualified Data.Char                        as Char
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
 import           Data.Time.Format                 (defaultTimeLocale, formatTime)
+import qualified System.Directory.OsPath          as DirOS
 import qualified System.OsPath                    as OS
 import           TamaTsuzura.Common.Auth
     ( DisplayName
@@ -33,8 +34,9 @@ import           TamaTsuzura.Common.Auth
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Auth.Crypto   (PasswordHashParams, hashPassword)
 import           TamaTsuzura.Server.Storage
-    ( StorageConfig
+    ( StorageConfig(..)
     , StorageError(..)
+    , StorageTarget(..)
     , backupDatabase
     , purgeTrashedDocuments
     , withStorage
@@ -45,6 +47,7 @@ import           TamaTsuzura.Server.Storage.Auth
     , deleteUserById
     , getUserByUsername
     , listUsers
+    , normalizeIpAddress
     , purgeExpiredRateLimits
     , purgeExpiredSessions
     , unlockIpRateLimits
@@ -253,11 +256,11 @@ parseAdminArgs rawArgs = do
     parseUnlockIp ("--ip" : _ : _) (Just _) =
         Left "Duplicate option: --ip"
     parseUnlockIp ("--ip" : rawIp : xs) Nothing =
-        let trimmed :: Text
-            trimmed = Txt.toLower (Txt.strip (Txt.pack rawIp))
-        in  if Txt.null trimmed || Txt.any (\ c -> Char.isSpace c || Char.isControl c) trimmed
+        let normalized :: Text
+            normalized = normalizeIpAddress (Txt.pack rawIp)
+        in  if Txt.null normalized || Txt.any (\ c -> Char.isSpace c || Char.isControl c) normalized
                 then Left "--ip must be a non-empty address without whitespace or control characters"
-                else parseUnlockIp xs (Just trimmed)
+                else parseUnlockIp xs (Just normalized)
     parseUnlockIp (flag : _) _ =
         Left ("Unknown or incomplete option for unlock-ip: " <> Txt.pack flag)
 
@@ -286,6 +289,7 @@ parseAdminArgs rawArgs = do
 
 -- | 管理 CLI コマンドを実行し、成功メッセージまたはエラーメッセージを返す。
 -- パスワード標準入力取得関数 (@readPasswordFromStdin@) を外部注入可能とすることで単体テストを容易にする。
+-- @create-user@ 以外のサブコマンドでは未存在の @--db-path@ に対するサイレント新規 DB 作成を防止する。
 runAdminCommand ::
        StorageConfig
     -> PasswordHashParams
@@ -313,102 +317,124 @@ runAdminCommand storageCfg hashParams readStdinPw cmd = case cmd of
                                         <> toText stored.profile.id
                                         <> ")"
                                     )
-    AdminResetPassword rawUname pwSrc -> do
-        eRawPw <- resolvePassword readStdinPw pwSrc
-        case eRawPw >>= validateResetInputs rawUname of
+    _ -> do
+        eDbOk <- ensureExistingDatabase storageCfg.target
+        case eDbOk of
             Left err -> pure (Left err)
-            Right (uname, pw) -> do
-                eHash <- hashPassword hashParams pw
-                case eHash of
-                    Left hashErr -> pure (Left ("Failed to hash password: " <> Txt.pack (show hashErr)))
-                    Right pwHash -> do
-                        eRes <- withStorage storageCfg $ \ h -> do
-                            eUser <- getUserByUsername h uname
-                            case eUser of
-                                Left err            -> pure (Left err)
-                                Right Nothing       -> pure (Right (Left ("User not found: @" <> toText uname)))
-                                Right (Just stored) -> fmap Right <$> updateUserPassword h stored.profile.id pwHash
-                        pure $ case eRes of
-                            Left storageErr    -> Left (formatStorageErr storageErr)
-                            Right (Left err)   -> Left err
-                            Right (Right ())   ->
-                                Right ("Password reset and all sessions revoked for @" <> toText uname)
-    AdminDeleteUser rawUname ->
-        case mkUsername rawUname of
-            Left vErr -> pure (Left (toText vErr))
-            Right uname -> do
-                eRes <- withStorage storageCfg $ \ h -> do
-                    eUser <- getUserByUsername h uname
-                    case eUser of
-                        Left err            -> pure (Left err)
-                        Right Nothing       -> pure (Right (Left ("User not found: @" <> toText uname)))
-                        Right (Just stored) -> fmap Right <$> deleteUserById h stored.profile.id
-                pure $ case eRes of
-                    Left storageErr    -> Left (formatStorageErr storageErr)
-                    Right (Left err)   -> Left err
-                    Right (Right ())   ->
-                        Right ("Deleted user @" <> toText uname <> " and all owned data")
-    AdminListUsers -> do
-        eRes <- withStorage storageCfg listUsers
-        pure $ case eRes of
-            Left storageErr -> Left (formatStorageErr storageErr)
-            Right []        -> Right "No users found."
-            Right users     -> Right (Txt.intercalate "\n" (map formatUserLine users))
-    AdminUnlockUser rawUname ->
-        case mkUsername rawUname of
-            Left vErr -> pure (Left (toText vErr))
-            Right uname -> do
-                eRes <- withStorage storageCfg (`unlockUserRateLimits` uname)
-                pure $ case eRes of
-                    Left storageErr -> Left (formatStorageErr storageErr)
-                    Right count ->
-                        Right ("Unlocked @" <> toText uname <> " (cleared " <> Txt.pack (show count) <> " rate-limit record(s))")
-    AdminUnlockIp rawIp ->
-        let ip :: Text
-            ip = Txt.toLower (Txt.strip rawIp)
-        in  if Txt.null ip || Txt.any (\ c -> Char.isSpace c || Char.isControl c) ip
-                then pure (Left "--ip must be a non-empty address without whitespace or control characters")
-                else do
-                    eRes <- withStorage storageCfg (`unlockIpRateLimits` ip)
+            Right () -> runExistingDbCommand
+  where
+    ensureExistingDatabase :: StorageTarget -> IO (Either Text ())
+    ensureExistingDatabase StorageMemory = pure (Right ())
+    ensureExistingDatabase (StorageFile dbPath) = do
+        exists <- DirOS.doesFileExist dbPath
+        if exists
+            then pure (Right ())
+            else do
+                -- エラー表示向けに OsPath を境界で String へデコードする
+                eDecoded <- try (OS.decodeFS dbPath) :: IO (Either IOException FilePath)
+                let pathLabel :: Text
+                    pathLabel = either (const "<invalid-path>") Txt.pack eDecoded
+                pure (Left ("Database file does not exist: " <> pathLabel))
+
+    runExistingDbCommand :: IO (Either Text Text)
+    runExistingDbCommand = case cmd of
+        AdminCreateUser{} -> pure (Left "Unexpected create-user command")
+        AdminResetPassword rawUname pwSrc -> do
+            eRawPw <- resolvePassword readStdinPw pwSrc
+            case eRawPw >>= validateResetInputs rawUname of
+                Left err -> pure (Left err)
+                Right (uname, pw) -> do
+                    eHash <- hashPassword hashParams pw
+                    case eHash of
+                        Left hashErr -> pure (Left ("Failed to hash password: " <> Txt.pack (show hashErr)))
+                        Right pwHash -> do
+                            eRes <- withStorage storageCfg $ \ h -> do
+                                eUser <- getUserByUsername h uname
+                                case eUser of
+                                    Left err            -> pure (Left err)
+                                    Right Nothing       -> pure (Right (Left ("User not found: @" <> toText uname)))
+                                    Right (Just stored) -> fmap Right <$> updateUserPassword h stored.profile.id pwHash
+                            pure $ case eRes of
+                                Left storageErr    -> Left (formatStorageErr storageErr)
+                                Right (Left err)   -> Left err
+                                Right (Right ())   ->
+                                    Right ("Password reset and all sessions revoked for @" <> toText uname)
+        AdminDeleteUser rawUname ->
+            case mkUsername rawUname of
+                Left vErr -> pure (Left (toText vErr))
+                Right uname -> do
+                    eRes <- withStorage storageCfg $ \ h -> do
+                        eUser <- getUserByUsername h uname
+                        case eUser of
+                            Left err            -> pure (Left err)
+                            Right Nothing       -> pure (Right (Left ("User not found: @" <> toText uname)))
+                            Right (Just stored) -> fmap Right <$> deleteUserById h stored.profile.id
+                    pure $ case eRes of
+                        Left storageErr    -> Left (formatStorageErr storageErr)
+                        Right (Left err)   -> Left err
+                        Right (Right ())   ->
+                            Right ("Deleted user @" <> toText uname <> " and all owned data")
+        AdminListUsers -> do
+            eRes <- withStorage storageCfg listUsers
+            pure $ case eRes of
+                Left storageErr -> Left (formatStorageErr storageErr)
+                Right []        -> Right "No users found."
+                Right users     -> Right (Txt.intercalate "\n" (map formatUserLine users))
+        AdminUnlockUser rawUname ->
+            case mkUsername rawUname of
+                Left vErr -> pure (Left (toText vErr))
+                Right uname -> do
+                    eRes <- withStorage storageCfg (`unlockUserRateLimits` uname)
                     pure $ case eRes of
                         Left storageErr -> Left (formatStorageErr storageErr)
                         Right count ->
-                            Right ("Unlocked IP " <> ip <> " (cleared " <> Txt.pack (show count) <> " rate-limit record(s))")
-    AdminPurgeSessions -> do
-        eRes <- withStorage storageCfg purgeExpiredSessions
-        pure $ case eRes of
-            Left storageErr -> Left (formatStorageErr storageErr)
-            Right count ->
-                Right ("Purged " <> Txt.pack (show count) <> " expired session(s)")
-    AdminPurgeRateLimits -> do
-        eRes <- withStorage storageCfg purgeExpiredRateLimits
-        pure $ case eRes of
-            Left storageErr -> Left (formatStorageErr storageErr)
-            Right count ->
-                Right ("Purged " <> Txt.pack (show count) <> " expired rate-limit record(s)")
-    AdminPurgeTrash olderThanDays -> do
-        eRes <- withStorage storageCfg (`purgeTrashedDocuments` olderThanDays)
-        pure $ case eRes of
-            Left storageErr -> Left (formatStorageErr storageErr)
-            Right count ->
-                Right
-                    ( "Purged "
-                        <> Txt.pack (show count)
-                        <> " trashed document(s) (older-than-days="
-                        <> Txt.pack (show olderThanDays)
-                        <> ")"
-                    )
-    AdminBackup rawOutPath -> do
-        -- CLI 引数は base が String で返すため、境界で OsPath へエンコードする
-        eOutPath <- try (OS.encodeFS rawOutPath) :: IO (Either IOException OS.OsPath)
-        case eOutPath of
-            Left ioErr -> pure (Left ("Invalid backup output path: " <> Txt.pack (show ioErr)))
-            Right outOsPath -> do
-                eRes <- withStorage storageCfg (`backupDatabase` outOsPath)
-                pure $ case eRes of
-                    Left storageErr -> Left (formatStorageErr storageErr)
-                    Right ()        -> Right ("Backed up database to " <> Txt.pack rawOutPath)
-  where
+                            Right ("Unlocked @" <> toText uname <> " (cleared " <> Txt.pack (show count) <> " rate-limit record(s))")
+        AdminUnlockIp rawIp ->
+            let ip :: Text
+                ip = normalizeIpAddress rawIp
+            in  if Txt.null ip || Txt.any (\ c -> Char.isSpace c || Char.isControl c) ip
+                    then pure (Left "--ip must be a non-empty address without whitespace or control characters")
+                    else do
+                        eRes <- withStorage storageCfg (`unlockIpRateLimits` ip)
+                        pure $ case eRes of
+                            Left storageErr -> Left (formatStorageErr storageErr)
+                            Right count ->
+                                Right ("Unlocked IP " <> ip <> " (cleared " <> Txt.pack (show count) <> " rate-limit record(s))")
+        AdminPurgeSessions -> do
+            eRes <- withStorage storageCfg purgeExpiredSessions
+            pure $ case eRes of
+                Left storageErr -> Left (formatStorageErr storageErr)
+                Right count ->
+                    Right ("Purged " <> Txt.pack (show count) <> " expired session(s)")
+        AdminPurgeRateLimits -> do
+            eRes <- withStorage storageCfg purgeExpiredRateLimits
+            pure $ case eRes of
+                Left storageErr -> Left (formatStorageErr storageErr)
+                Right count ->
+                    Right ("Purged " <> Txt.pack (show count) <> " expired rate-limit record(s)")
+        AdminPurgeTrash olderThanDays -> do
+            eRes <- withStorage storageCfg (`purgeTrashedDocuments` olderThanDays)
+            pure $ case eRes of
+                Left storageErr -> Left (formatStorageErr storageErr)
+                Right count ->
+                    Right
+                        ( "Purged "
+                            <> Txt.pack (show count)
+                            <> " trashed document(s) (older-than-days="
+                            <> Txt.pack (show olderThanDays)
+                            <> ")"
+                        )
+        AdminBackup rawOutPath -> do
+            -- CLI 引数は base が String で返すため、境界で OsPath へエンコードする
+            eOutPath <- try (OS.encodeFS rawOutPath) :: IO (Either IOException OS.OsPath)
+            case eOutPath of
+                Left ioErr -> pure (Left ("Invalid backup output path: " <> Txt.pack (show ioErr)))
+                Right outOsPath -> do
+                    eRes <- withStorage storageCfg (`backupDatabase` outOsPath)
+                    pure $ case eRes of
+                        Left storageErr -> Left (formatStorageErr storageErr)
+                        Right ()        -> Right ("Backed up database to " <> Txt.pack rawOutPath)
+
     resolvePassword :: IO Text -> PasswordInputSource -> IO (Either Text Text)
     resolvePassword _         (PasswordLiteral pw) = pure (Right pw)
     resolvePassword readStdin PasswordFromStdin    = do

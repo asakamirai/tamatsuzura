@@ -5,6 +5,7 @@
 module TamaTsuzura.Server.Storage.FileMode
     ( setOwnerOnlyFileMode
     , setOwnerOnlyDirMode
+    , setPosixPermissionBits
     , getPosixPermissionBits
     ) where
 
@@ -29,6 +30,15 @@ setOwnerOnlyDirMode path =
     PosixFiles.setFileMode path PosixFiles.ownerModes
 #else
 setOwnerOnlyDirMode _ = pure ()
+#endif
+
+-- | POSIX 環境でファイルのパーミッションビット (@0o777@ マスク) を設定する。Windows では no-op。
+setPosixPermissionBits :: FilePath -> Word -> IO ()
+#ifndef mingw32_HOST_OS
+setPosixPermissionBits path bits =
+    PosixFiles.setFileMode path (fromIntegral (bits .&. 0o777))
+#else
+setPosixPermissionBits _ _ = pure ()
 #endif
 
 -- | POSIX 環境でファイルの下位 9 ビット権限 (@0o777@ マスク) を返す。Windows では 'Nothing'。

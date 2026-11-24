@@ -166,14 +166,11 @@ import           TamaTsuzura.Server.Storage.Auth
     , StoredSession(..)
     , StoredUser(..)
     , changeUserPasswordAndRotateSession
-    , checkRateLimits
     , clearLoginRateLimit
     , deleteUserSessions
     , getUserById
     , getUserByUsername
     , logoutSession
-    , recordLoginFailure
-    , recordRateLimitFailureWithThreshold
     , registerUserWithSession
     , releaseRateLimitSuccess
     , reserveRateLimits
@@ -316,6 +313,7 @@ hardenedErrorHeaders :: Http.ResponseHeaders
 hardenedErrorHeaders =
     [ (Http.hContentType, jsonContentType)
     , ("Cache-Control", "no-store")
+    , ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
     , ("X-Content-Type-Options", "nosniff")
     , ("X-Frame-Options", "DENY")
     , ("Referrer-Policy", "no-referrer")
@@ -535,7 +533,6 @@ handleRegister authCfg storageRunner isSec mCookieHdr mClientIp req = do
 
         registerIpKey :: Text
         registerIpKey = "register-ip:" <> clientIp
-    enforceRateLimits storageRunner [registerIpKey]
 
     validatedReq <-
         either
@@ -543,17 +540,21 @@ handleRegister authCfg storageRunner isSec mCookieHdr mClientIp req = do
             pure
             (validateRegisterRequest req)
 
+    -- 同時バーストによる並列 Argon2id CPU/RAM 枯渇を防ぐため、検証・ハッシュ計算前に
+    -- BEGIN IMMEDIATE でレート制限枠を原子的に予約・検査する
+    mRetryAfter <- runStorage storageRunner (\ h -> reserveRateLimits h [(registerIpKey, 5)])
+    case mRetryAfter of
+        Just retryAfterSec ->
+            Servant.throwError (rateLimitedServerError retryAfterSec)
+        Nothing -> pure ()
+
     -- 重複ユーザー名の場合は高コストな Argon2id 計算を省略して即時 409 を返す
     -- (レースコンディション時は createUser の BEGIN IMMEDIATE が原子的重複検査を保証する)
     mExisting <- runStorage storageRunner (`getUserByUsername` validatedReq.username)
     case mExisting of
-        Just _ -> do
-            _ <- runStorage storageRunner (\ h -> recordRateLimitFailureWithThreshold h 5 registerIpKey)
+        Just _ ->
             Servant.throwError (apiErrorToServerError (storageErrorToApiError (UsernameAlreadyExists validatedReq.username)))
         Nothing -> pure ()
-
-    -- 新規登録試行を記録し、同一 IP からの Argon2id CPU 枯渇や大量アカウント作成を抑止する
-    _ <- runStorage storageRunner (\ h -> recordRateLimitFailureWithThreshold h 5 registerIpKey)
 
     -- Argon2id 計算中は SQLite トランザクションを一切保持しない
     ePwHash <- liftIO (hashPassword authCfg.passwordHashParams validatedReq.password)
@@ -686,13 +687,19 @@ handleChangePassword authCfg storageRunner csrfSession isSec mClientIp req = do
 
         pwRateKey :: Text
         pwRateKey = "pwchange:" <> toText csrfSession.authenticated.user.username <> ":" <> clientIp
-    enforceRateLimits storageRunner [pwRateKey]
 
     validatedReq <-
         either
             (Servant.throwError . apiErrorToServerError . validationErrorToApiError)
             pure
             (validateChangePasswordRequest req)
+
+    -- 同時バーストによる並列 Argon2id 検証 DoS を防ぐため、検証前にレート制限枠を原子的予約・検査する
+    mRetryAfter <- runStorage storageRunner (\ h -> reserveRateLimits h [(pwRateKey, 5)])
+    case mRetryAfter of
+        Just retryAfterSec ->
+            Servant.throwError (rateLimitedServerError retryAfterSec)
+        Nothing -> pure ()
 
     mStoredUser <- runStorage storageRunner (`getUserById` uid)
     case mStoredUser of
@@ -701,8 +708,7 @@ handleChangePassword authCfg storageRunner csrfSession isSec mClientIp req = do
         Just userRec ->
             if verifyPassword validatedReq.currentPassword userRec.passwordHash
                 then pure ()
-                else do
-                    _ <- runStorage storageRunner (`recordLoginFailure` pwRateKey)
+                else
                     Servant.throwError $ apiErrorToServerError ApiError
                         { code    = ErrUnauthorized
                         , message = "Current password is incorrect"
@@ -728,13 +734,6 @@ handleChangePassword authCfg storageRunner csrfSession isSec mClientIp req = do
         { user      = freshProfile
         , csrfToken = newSession.csrfToken
         }
-
-enforceRateLimits :: StorageRunner -> [Text] -> Handler ()
-enforceRateLimits storageRunner keys = do
-    mRetryAfter <- runStorage storageRunner (`checkRateLimits` keys)
-    case mRetryAfter of
-        Just retrySec -> Servant.throwError (rateLimitedServerError retrySec)
-        Nothing       -> pure ()
 
 rateLimitedServerError :: Int -> Servant.ServerError
 rateLimitedServerError retrySec =
