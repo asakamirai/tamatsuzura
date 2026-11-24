@@ -57,7 +57,7 @@ vi deploy_assets/deploy.conf
 | `SQLITE_JOURNAL_MODE` | SQLite ジャーナルモード（`wal` または `delete`、既定 `wal`。WAL 非対応 NFS 等では `delete`） |
 | `TRUST_PROXY_HEADERS` | リバースプロキシの `X-Forwarded-*` ヘッダ信頼（`true` / `false`） |
 | `HSTS_INCLUDE_SUBDOMAINS` | HTTPS 時の HSTS へ `includeSubDomains` を付与するか（`true` / `false`、共有ドメイン副作用防止のため既定 `false`） |
-| `PERMISSION_PRESET` | `own`（suexec 等で自アカウント実行、既定）または `other`（Web サーバ別ユーザ実行） |
+| `PERMISSION_PRESET` | `own`（suexec 等で自アカウント実行、既定）・`group`（Web サーバと共有グループ/ACL で実行）・`other`（共有グループ/ACL 不可の別ユーザー環境向け） |
 
 ### 2. ビルドとバンドル作成 (開発環境)
 
@@ -119,12 +119,12 @@ printf '%s\n' 'NewStrongPassword123!' | <INTERNAL_DIR>/bin/tamatsuzura-admin res
 <INTERNAL_DIR>/bin/tamatsuzura-admin backup --output ~/tamatsuzura-backup.sqlite3
 ```
 
-### `PERMISSION_PRESET="other"` 時の DB / WAL 権限運用ガイド
+### `PERMISSION_PRESET="group"` / `"other"` 時の DB / WAL 権限運用ガイド
 
-`PERMISSION_PRESET="other"` は他ユーザーへ無制限に書き込みを許可する `777`/`666` を既定にせず、**グループ共有の最小権限**（`internal` `750`、`data/` `770`、DB ファイル `660`）を適用します。Web サーバ（`www-data` / `apache` 等）と SSH ユーザーが異なる環境では、以下のいずれかで権限を付与してください。
+Web サーバ（`www-data` / `apache` / `nobody` 等）と SSH ユーザーが異なる環境では、まず最小権限の **`PERMISSION_PRESET="group"`**（`internal` `750`、`data/` `770`、DB ファイル `660`）の使用を検討してください。
 
-- **グループ共有（推奨）**: Web サーバ実行グループと SSH ユーザーが共有グループに属している場合、`chgrp -R <web-group> <INTERNAL_DIR> && chmod g+s <INTERNAL_DIR>/bin <INTERNAL_DIR>/data` を実行します（`bin/` にも `g+s` を付与することで、以後の `./setup.sh` 更新時に原子置換される `tamatsuzura-cgi` も共有グループを継承します）。
-- **POSIX ACL（共有グループ不可の場合）**: `setfacl` が使える環境では、Web サーバ実行ユーザー（例: `www-data`）へ限定して ACL を付与します（`./setup.sh` でバイナリを更新した際は `tamatsuzura-cgi` の ACL を再適用してください）。
+- **グループ共有（`PERMISSION_PRESET="group"`、推奨）**: Web サーバ実行グループと SSH ユーザーが共有グループに属している場合、`chgrp -R <web-group> <INTERNAL_DIR> && chmod g+s <INTERNAL_DIR>/bin <INTERNAL_DIR>/data` を実行します（`bin/` にも `g+s` を付与することで、以後の `./setup.sh` 更新時に原子置換される `tamatsuzura-cgi` も共有グループを継承します）。
+- **POSIX ACL（`PERMISSION_PRESET="group"`、共有グループ不可の場合）**: `setfacl` が使える環境では、Web サーバ実行ユーザー（例: `www-data`）へ限定して ACL を付与します（`./setup.sh` でバイナリを更新した際は `tamatsuzura-cgi` の ACL を再適用してください）。
   ```bash
   setfacl -m u:www-data:rX <INTERNAL_DIR> <INTERNAL_DIR>/bin
   setfacl -d -m u:www-data:rx <INTERNAL_DIR>/bin
@@ -132,15 +132,15 @@ printf '%s\n' 'NewStrongPassword123!' | <INTERNAL_DIR>/bin/tamatsuzura-admin res
   setfacl -m u:www-data:rwX -d -m u:www-data:rwX -d -m u:<ssh-user>:rwX <INTERNAL_DIR>/data
   setfacl -m u:www-data:rw <INTERNAL_DIR>/data/tamatsuzura.sqlite3
   ```
+- **その他ユーザー許可（`PERMISSION_PRESET="other"`、共有ホスティング向けフォールバック）**: `chgrp` や `setfacl` が利用できず、`group` では Web サーバから `500` エラーとなる共有ホスティング環境では `PERMISSION_PRESET="other"`（`internal` `755`、`data/` `777`、DB ファイル `666`）を指定してください。他ローカルユーザーから参照・書き込み可能になるリスクを把握したうえで使用し、必要に応じて `deploy.conf` の個別モード上書き（`INTERNAL_DIR_MODE` / `DATA_DIR_MODE` 等）で最小限に絞ってください。
 - **WAL サイドカー対策**: 複数ユーザー間で SQLite の WAL モード（`-wal` / `-shm`）による権限エラーが起きる場合は `SQLITE_JOURNAL_MODE="delete"` を指定して `./setup.sh` を再実行してください（生成された `tamatsuzura-admin` ラッパにも自動的に反映されます）。
-- やむを得ず `777`/`666` 等が必要な特殊な共有ホスティングでのみ、`deploy.conf` の `DATA_DIR_MODE` / `DATA_FILE_MODE` を明示上書きしてください（セキュリティリスクを十分に確認すること）。
 
 ## トラブルシュート
 
 | 症状 | 原因と対処 |
 | --- | --- |
 | `/api/health` が `404` または `api.cgi` の中身がそのまま表示される | ホスト側で `.cgi` 実行が許可されていないか `.htaccess` の `AllowOverride` が制限されています。Apache 設定で `ExecCGI` および `AddHandler cgi-script .cgi` が有効か確認してください。 |
-| `/api/health` が `500` でエラーログに `unable to open database file` や権限エラーが出る | Web サーバが別ユーザで動作している可能性があります。`deploy.conf` の `PERMISSION_PRESET="other"` に変更して `./setup.sh` を再実行してください。 |
+| `/api/health` が `500` でエラーログに `unable to open database file` や権限エラーが出る | Web サーバが別ユーザーで動作している可能性があります。共有グループまたは `setfacl` が使える環境では `PERMISSION_PRESET="group"` に変更して `./setup.sh` を再実行し上記ガイド通り `chgrp` / `setfacl` を付与してください。利用できない共有ホスティングでは `PERMISSION_PRESET="other"` に変更して再実行してください（`-wal` / `-shm` 権限エラー時は `SQLITE_JOURNAL_MODE="delete"` も併用）。 |
 | `/api/health` が `500` で共有ライブラリエラー (`GLIBC_*` / `libgmp.so.10` 等) が出る | 開発環境とデプロイ先ホストの OS・アーキテクチャ（`x86_64` Linux）・`glibc` / `libgmp` 互換性が一致していません。ターゲットホストと互換性のある環境（Docker コンテナ等）で `scripts/build-server.sh` をビルドしてください。 |
 | ログインや保存など状態変更 API が `403` (`Origin` 不一致) になる | リバースプロキシ配下で TLS 終端されており、CGI 側に `HTTPS=on` が渡っていない可能性があります。`deploy.conf` で `TRUST_PROXY_HEADERS=true` を設定して再実行してください。 |
 | サブディレクトリ配置で画面や API 接続が壊れる | `.htaccess` の `mod_rewrite` リダイレクトが効かず末尾スラッシュなし（例: `/editor`）のまま配信されている可能性があります。`AllowOverride FileInfo` を確認するか、末尾スラッシュ付き（`/editor/`）でアクセスしてください。 |

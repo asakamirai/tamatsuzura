@@ -44,7 +44,8 @@ SESSION_TTL_SECONDS=604800
 DB_BUSY_TIMEOUT_MS=5000
 
 # SQLite journal mode ("wal" or "delete"; default: "wal").
-# Use "delete" on NFS / shared filesystems that do not support WAL -shm files.
+# Use "delete" on NFS / shared filesystems that do not support WAL -shm files,
+# or when cross-user -wal/-shm permission errors occur under group/other presets.
 SQLITE_JOURNAL_MODE="wal"
 
 # Trust X-Forwarded-Proto / X-Forwarded-Host / X-Forwarded-Port / X-Forwarded-For headers from a reverse proxy (true / false).
@@ -56,19 +57,21 @@ HSTS_INCLUDE_SUBDOMAINS=false
 
 # Permission preset for the hosting environment:
 #   own   : CGI runs as your own account (e.g. suexec). Tightest permissions (default).
-#   other : Web server / CGI runs as a separate user (group-shared least privilege; never 777/666 by default).
+#   group : Web server / CGI runs as a separate user sharing a group or POSIX ACLs (750/750/770/660).
 #           Assign the web server group (chgrp / chmod g+s) or POSIX ACLs (setfacl) per deploy_assets/README.md.
+#   other : Web server / CGI runs as an unrelated user/group on shared hosting where chgrp/setfacl
+#           are unavailable (755/755/777/666; use only when own/group cannot work).
 PERMISSION_PRESET="own"
 
 # Optional per-category octal mode overrides (3 or 4 octal digits):
-#                        own   other
-#   INTERNAL_DIR_MODE    700   750   (INTERNAL_DIR and bin/)
-#   INTERNAL_EXEC_MODE   700   750   (tamatsuzura-cgi / tamatsuzura-admin)
-#   DATA_DIR_MODE        700   770   (data/ directory for SQLite -wal/-shm)
-#   DATA_FILE_MODE       600   660   (tamatsuzura.sqlite3 and sidecar files)
-#   PUBLIC_DIR_MODE      755   755   (PUBLIC_DIR and subdirectories)
-#   PUBLIC_FILE_MODE     644   644   (static client assets and .htaccess)
-#   PUBLIC_EXEC_MODE     755   755   (api.cgi wrapper)
+#                        own   group other
+#   INTERNAL_DIR_MODE    700   750   755   (INTERNAL_DIR and bin/)
+#   INTERNAL_EXEC_MODE   700   750   755   (tamatsuzura-cgi / tamatsuzura-admin)
+#   DATA_DIR_MODE        700   770   777   (data/ directory for SQLite -wal/-shm)
+#   DATA_FILE_MODE       600   660   666   (tamatsuzura.sqlite3 and sidecar files)
+#   PUBLIC_DIR_MODE      755   755   755   (PUBLIC_DIR and subdirectories)
+#   PUBLIC_FILE_MODE     644   644   644   (static client assets and .htaccess)
+#   PUBLIC_EXEC_MODE     755   755   755   (api.cgi wrapper)
 #
 # INTERNAL_DIR_MODE=700
 # INTERNAL_EXEC_MODE=700

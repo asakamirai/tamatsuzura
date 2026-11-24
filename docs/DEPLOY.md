@@ -81,7 +81,7 @@ cd deploy
 - `deploy.conf` の全項目・HTTPS 整合・`INTERNAL_DIR` の公開領域外チェック
 - `INTERNAL_DIR/bin/tamatsuzura-cgi` へのアトミック配置と `INTERNAL_DIR/data/tamatsuzura.sqlite3` の初回準備（既存 DB は保持）
 - `PUBLIC_DIR/` へのクライアント資産コピー、`api.cgi`（環境変数設定 + `cd` + `exec`）および `.htaccess`（`/api/*` リライト・MIME・`Cache-Control: no-cache`・DB 直接配信遮断）の生成
-- `PERMISSION_PRESET` (`own` / `other`) または個別上書きモードに応じたパーミッション設定
+- `PERMISSION_PRESET` (`own` / `group` / `other`) または個別上書きモードに応じたパーミッション設定
 
 ---
 

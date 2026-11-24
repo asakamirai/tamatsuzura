@@ -216,9 +216,9 @@ case "${PERMISSION_PRESET}" in
     preset_public_file="644"
     preset_public_exec="755"
     ;;
-  other)
-    # Least-privilege group-shared defaults (never world-writable 777/666 by default).
-    # Assign the web server group (chgrp) or POSIX ACLs (setfacl) as documented in README.md.
+  group)
+    # Least-privilege group-shared defaults (never world-writable 777/666).
+    # Assign the web server group (chgrp / chmod g+s) or POSIX ACLs (setfacl) as documented in README.md.
     preset_internal_dir="750"
     preset_internal_exec="750"
     preset_data_dir="770"
@@ -227,7 +227,18 @@ case "${PERMISSION_PRESET}" in
     preset_public_file="644"
     preset_public_exec="755"
     ;;
-  *) die "PERMISSION_PRESET must be 'own' or 'other' (got: ${PERMISSION_PRESET})" ;;
+  other)
+    # Fallback for shared-hosting environments where the web server runs as an
+    # unrelated user/group and chgrp / POSIX ACLs (setfacl) are unavailable.
+    preset_internal_dir="755"
+    preset_internal_exec="755"
+    preset_data_dir="777"
+    preset_data_file="666"
+    preset_public_dir="755"
+    preset_public_file="644"
+    preset_public_exec="755"
+    ;;
+  *) die "PERMISSION_PRESET must be 'own', 'group', or 'other' (got: ${PERMISSION_PRESET})" ;;
 esac
 
 INTERNAL_DIR_MODE="${INTERNAL_DIR_MODE:-${preset_internal_dir}}"
@@ -252,13 +263,21 @@ for mode_var in \
   esac
 done
 
+journal_hint=""
+if [ "${SQLITE_JOURNAL_MODE}" != "delete" ]; then
+  journal_hint=" Also consider SQLITE_JOURNAL_MODE=delete to avoid cross-user -wal/-shm issues."
+fi
+
 if [[ "${DATA_DIR_MODE}" == *[2367] ]] \
   || [[ "${DATA_FILE_MODE}" == *[2367] ]] \
   || [[ "${INTERNAL_DIR_MODE}" == *[2367] ]] \
-  || [[ "${INTERNAL_EXEC_MODE}" == *[2367] ]]; then
-  warn "World-writable permissions detected (INTERNAL=${INTERNAL_DIR_MODE}/${INTERNAL_EXEC_MODE}, DATA=${DATA_DIR_MODE}/${DATA_FILE_MODE}). Prefer group sharing (750/770/660) or POSIX ACLs (setfacl) whenever supported by your host."
-elif [ "${PERMISSION_PRESET}" = "other" ]; then
-  warn "PERMISSION_PRESET=other uses group-shared permissions (internal ${INTERNAL_DIR_MODE}/${INTERNAL_EXEC_MODE}, data ${DATA_DIR_MODE}/${DATA_FILE_MODE}). Ensure ${INTERNAL_DIR}, ${INTERNAL_DIR}/bin/tamatsuzura-cgi, and ${INTERNAL_DIR}/data share a group with the web server user (chgrp / chmod g+s) or configure POSIX ACLs (setfacl), and consider SQLITE_JOURNAL_MODE=delete to avoid cross-user -wal/-shm issues."
+  || [[ "${INTERNAL_EXEC_MODE}" == *[2367] ]] \
+  || [[ "${PUBLIC_DIR_MODE}" == *[2367] ]] \
+  || [[ "${PUBLIC_FILE_MODE}" == *[2367] ]] \
+  || [[ "${PUBLIC_EXEC_MODE}" == *[2367] ]]; then
+  warn "World-writable permissions detected (INTERNAL=${INTERNAL_DIR_MODE}/${INTERNAL_EXEC_MODE}, DATA=${DATA_DIR_MODE}/${DATA_FILE_MODE}, PUBLIC=${PUBLIC_DIR_MODE}/${PUBLIC_FILE_MODE}/${PUBLIC_EXEC_MODE}). Prefer PERMISSION_PRESET=group (750/750/770/660) or POSIX ACLs (setfacl) whenever supported by your host.${journal_hint}"
+elif [ "${PERMISSION_PRESET}" = "group" ]; then
+  warn "PERMISSION_PRESET=group uses group-shared permissions (internal ${INTERNAL_DIR_MODE}/${INTERNAL_EXEC_MODE}, data ${DATA_DIR_MODE}/${DATA_FILE_MODE}). Ensure ${INTERNAL_DIR}, ${INTERNAL_DIR}/bin, ${INTERNAL_DIR}/bin/tamatsuzura-cgi, ${INTERNAL_DIR}/data, and ${INTERNAL_DIR}/data/tamatsuzura.sqlite3 share a group with the web server user (chgrp / chmod g+s) or configure POSIX ACLs (setfacl).${journal_hint}"
 fi
 
 internal_dir="$(resolve_abspath "${INTERNAL_DIR}")"

@@ -984,19 +984,20 @@
 
 ---
 
-### MT-32: デプロイ・管理 CLI 運用安全性（`/api/health` DB 検証・`tamatsuzura-admin` ラッパ・`PERMISSION_PRESET="other"`・Warp 既定バインド・`.htaccess` スキーム保持）（M20 Phase 1）
+### MT-32: デプロイ・管理 CLI 運用安全性（`/api/health` DB 検証・`tamatsuzura-admin` ラッパ・`PERMISSION_PRESET="group"` / `"other"`・Warp 既定バインド・`.htaccess` スキーム保持）（M20 Phase 1）
 
-**目的**: `GET /api/health` が SQLite 疎通・スキーマ互換性を検証すること、`deploy_assets/setup.sh` が `tamatsuzura-admin` 環境変数ラッパを生成し `PERMISSION_PRESET="other"` でも `777`/`666` や `.tamatsuzura-assets.manifest` の過大権限を付与しないこと、`.htaccess` の末尾スラッシュ補正が `PUBLIC_ORIGIN` のスキームを保持すること、および `tamatsuzura-server` の既定バインドが `127.0.0.1` であることを確認する。
+**目的**: `GET /api/health` が SQLite 疎通・スキーマ互換性を検証すること、`deploy_assets/setup.sh` が `tamatsuzura-admin` 環境変数ラッパを生成し `PERMISSION_PRESET="group"`（最小権限のグループ共有 `750`/`770`/`660`）および `PERMISSION_PRESET="other"`（共有ホスティング向け `755`/`777`/`666`＋警告）を適切に切り替えつつ `.tamatsuzura-assets.manifest` を常に `600` に保護すること、`.htaccess` の末尾スラッシュ補正が `PUBLIC_ORIGIN` のスキームを保持すること、および `tamatsuzura-server` の既定バインドが `127.0.0.1` であることを確認する。
 
 **前提条件**:
 - `scripts/build-server.sh`、`scripts/build-client.sh`、`scripts/package-deploy.sh` が完了していること。
 
 **手順と確認項目**:
 1. **デプロイバンドル展開・`setup.sh` 検証**:
-   - 一時ディレクトリへ `dist/tamatsuzura-deploy.tar.gz` を展開し、`deploy.conf` に `PERMISSION_PRESET="other"`, `USE_HTTPS=true`, `PUBLIC_ORIGIN="https://example.com"`, `PUBLIC_URL_PATH="/editor"`, `SQLITE_JOURNAL_MODE="delete"` を設定して `./setup.sh` を実行する。
+   - 一時ディレクトリへ `dist/tamatsuzura-deploy.tar.gz` を展開し、`deploy.conf` に `PERMISSION_PRESET="group"`, `USE_HTTPS=true`, `PUBLIC_ORIGIN="https://example.com"`, `PUBLIC_URL_PATH="/editor"`, `SQLITE_JOURNAL_MODE="delete"` を設定して `./setup.sh` を実行する。
    - 確認項目:
      - `<INTERNAL_DIR>/bin/tamatsuzura-admin` が環境変数ラッパ（`TAMATSUZURA_DB_PATH`・`TAMATSUZURA_DB_BUSY_TIMEOUT_MS`・`TAMATSUZURA_SQLITE_JOURNAL_MODE=delete` を export し `tamatsuzura-admin.bin` を exec）として生成され、引数なしの `<INTERNAL_DIR>/bin/tamatsuzura-admin list-users` で対象 DB を正しく参照でき、任意の作業ディレクトリから `<INTERNAL_DIR>/bin/tamatsuzura-admin backup --output ./tmp-bak.sqlite3` を実行した際にカレントディレクトリへバックアップが出力されること。
-     - 権限が `<INTERNAL_DIR>` `750`、`data/` `770`、`tamatsuzura.sqlite3` `660`、`.tamatsuzura-assets.manifest` `600` であり、`777`/`666` が付与されていないこと。
+     - `PERMISSION_PRESET="group"` で権限が `<INTERNAL_DIR>` `750`、`bin/tamatsuzura-cgi` `750`、`data/` `770`、`tamatsuzura.sqlite3` `660`、`.tamatsuzura-assets.manifest` `600` となり、`chgrp` / `setfacl` 案内警告が出力されること。
+     - 続けて `PERMISSION_PRESET="other"` に変更して `./setup.sh` を再実行した場合、ワールド書き込み警告が出力され、権限が `<INTERNAL_DIR>` `755`、`bin/tamatsuzura-cgi` `755`、`data/` `777`、`tamatsuzura.sqlite3` `666` となり、`.tamatsuzura-assets.manifest` は `600` のまま維持されること。
      - `<PUBLIC_DIR>/.htaccess` の末尾スラッシュ補正ルールが `RewriteRule "^$" "https://example.com/editor/" [R=301,L]` になっていること。
 2. **`GET /api/health` SQLite 疎通検証**:
    - 正常な DB では `GET /api/health` が `200 OK` を返し、`chmod 000 <DB>` や `sqlite3 <DB> 'PRAGMA user_version = 99;'` で読み取り不可／不正スキーマとした場合は `500 Internal Server Error`（JSON `internal_error`）を返すこと。
