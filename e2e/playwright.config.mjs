@@ -1,7 +1,9 @@
 import { defineConfig } from '@playwright/test';
+import { getExtraHeaders } from './helpers/live.mjs';
 
 const baseURL = (process.env.TT_BASE_URL || '').trim().replace(/\/+$/, '');
 const insecure = process.env.TT_INSECURE === '1';
+const extraHTTPHeaders = getExtraHeaders();
 
 export default defineConfig({
   testDir: './tests',
@@ -16,6 +18,7 @@ export default defineConfig({
   use: {
     baseURL: baseURL || 'http://127.0.0.1:8080',
     ignoreHTTPSErrors: insecure,
+    extraHTTPHeaders,
     viewport: { width: 1280, height: 800 },
     locale: 'ja-JP',
     timezoneId: 'Asia/Tokyo',

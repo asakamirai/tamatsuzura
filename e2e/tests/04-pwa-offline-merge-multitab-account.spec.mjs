@@ -4,6 +4,7 @@ import {
   attachErrorCollectors,
   createNewDocumentViaUi,
   getEditorBody,
+  getExtraHeaders,
   loginOrRegisterShared,
   loginViaUi,
   openApp,
@@ -212,7 +213,11 @@ test.describe('MT-8 / MT-9 / MT-10 / MT-12 / MT-17 / MT-20 / MT-25 / MT-27 / MT-
     const { creds, usingExisting } = await loginOrRegisterShared(page, api, 'ui4');
     test.skip(!creds || usingExisting, 'skipped in existing-account mode to avoid mutating supplied credentials');
 
-    const ctxOther = await browser.newContext({ ignoreHTTPSErrors: process.env.TT_INSECURE === '1' });
+    const ctxOther = await browser.newContext({
+      ignoreHTTPSErrors: process.env.TT_INSECURE === '1',
+      locale: 'ja-JP',
+      extraHTTPHeaders: getExtraHeaders(),
+    });
     const pageOther = await ctxOther.newPage();
     try {
       await openApp(pageOther);

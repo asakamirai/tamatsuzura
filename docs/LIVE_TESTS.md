@@ -33,6 +33,9 @@ scripts/test-live-api.sh https://example.com/editor \
 TT_TEST_USERNAME=e2e_tester TT_TEST_PASSWORD='...' \
   scripts/test-live-api.sh https://example.com/editor
 
+# 任意の追加 HTTP ヘッダを送出する場合（既定で Accept-Language: ja,ja-JP;q=0.9,en;q=0.8 を送出済み）
+scripts/test-live-api.sh https://example.com/editor --header "Accept-Language: ja"
+
 # ブルートフォース 429 検証も含める場合（※実行元 IP が一時ロックされる点に注意）
 scripts/test-live-api.sh https://example.com/editor --include-rate-limit
 ```
@@ -41,7 +44,7 @@ scripts/test-live-api.sh https://example.com/editor --include-rate-limit
 
 ## 1-2. ブラウザ E2E 自動テストの実行手順
 
-Node.js がローカルにあればそのまま、未導入環境（または `--docker` 指定時）は公式 Playwright Docker イメージ (`mcr.microsoft.com/playwright:v1.52.0-noble`) を用いて実行します。
+Node.js がローカルにあればそのまま、未導入環境（または `--docker` 指定時）は公式 Playwright Docker イメージ (`mcr.microsoft.com/playwright:v1.52.0-noble`) を用いて実行します。既定で `Accept-Language: ja,ja-JP;q=0.9,en;q=0.8` を送出します（`--header "Name: Value"` で上書き・追加可能）。
 
 ```bash
 # 基本実行

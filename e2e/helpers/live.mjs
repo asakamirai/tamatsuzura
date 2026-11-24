@@ -113,6 +113,29 @@ export function makeTestUser(suffix) {
   return { username, password };
 }
 
+export function getExtraHeaders() {
+  const headers = {
+    'Accept-Language': 'ja,ja-JP;q=0.9,en;q=0.8',
+  };
+  const raw = (process.env.TT_EXTRA_HEADERS || '').trim();
+  if (raw) {
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new Error(`Invalid TT_EXTRA_HEADERS JSON: ${err.message}`);
+    }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed)) {
+        if (k && typeof v === 'string') {
+          headers[k] = v;
+        }
+      }
+    }
+  }
+  return headers;
+}
+
 export function getExistingCredentials() {
   const username = (process.env.TT_TEST_USERNAME || '').trim();
   const password = process.env.TT_TEST_PASSWORD || '';
@@ -162,6 +185,7 @@ export class LiveApiClient {
     const url = this.baseUrl + (apiPath.startsWith('/') ? apiPath : `/${apiPath}`);
     const reqHeaders = {
       Accept: 'application/json',
+      ...getExtraHeaders(),
       ...headers,
     };
     const cookie = this._cookieHeader();

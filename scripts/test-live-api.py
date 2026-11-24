@@ -59,9 +59,16 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 class ApiClient:
     """Stateful HTTP client with an isolated CookieJar and optional CSRF token."""
 
-    def __init__(self, base_url: str, timeout: float, ssl_context: Optional[ssl.SSLContext]) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float,
+        ssl_context: Optional[ssl.SSLContext],
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.extra_headers: Dict[str, str] = dict(extra_headers or {})
         self.cookie_jar = http.cookiejar.CookieJar()
         handlers: List[Any] = [
             urllib.request.HTTPCookieProcessor(self.cookie_jar),
@@ -87,8 +94,11 @@ class ApiClient:
         url = self.base_url + path
         req_headers: Dict[str, str] = {
             "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
+            "Accept-Language": "ja,ja-JP;q=0.9,en;q=0.8",
             "User-Agent": "TamaTsuzura-LiveApiTest/1.0",
         }
+        if self.extra_headers:
+            req_headers.update(self.extra_headers)
         if headers:
             req_headers.update(headers)
 
@@ -167,13 +177,14 @@ class SuiteContext:
     include_rate_limit: bool
     skip_pagination: bool
     keep_docs: bool
+    extra_headers: Dict[str, str] = field(default_factory=dict)
     created_users: List[str] = field(default_factory=list)
     existing_user_created_doc_ids: List[str] = field(default_factory=list)
     registration_enabled: bool = True
     results: List[TestResult] = field(default_factory=list)
 
     def new_client(self) -> ApiClient:
-        return ApiClient(self.base_url, self.timeout, self.ssl_context)
+        return ApiClient(self.base_url, self.timeout, self.ssl_context, self.extra_headers)
 
 
 def run_step(ctx: SuiteContext, name: str, fn: Callable[[], Optional[str]]) -> bool:
@@ -859,7 +870,23 @@ def main() -> int:
     parser.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification (staging/self-signed only)")
     parser.add_argument("--timeout", type=float, default=30.0, help="HTTP request timeout in seconds (default: 30)")
     parser.add_argument("--keep-docs", action="store_true", help="In existing-account mode, keep created test documents")
+    parser.add_argument(
+        "--header",
+        action="append",
+        default=[],
+        help="Extra HTTP header in 'Name: Value' format (repeatable; default includes Accept-Language: ja,ja-JP;q=0.9,en;q=0.8)",
+    )
     args = parser.parse_args()
+
+    extra_headers: Dict[str, str] = {}
+    for raw_hdr in args.header:
+        if ":" not in raw_hdr:
+            raise SystemExit(f"Error: --header must be in 'Name: Value' format (got: {raw_hdr!r})")
+        k, v = raw_hdr.split(":", 1)
+        k = k.strip()
+        if not k:
+            raise SystemExit(f"Error: --header name must not be empty (got: {raw_hdr!r})")
+        extra_headers[k] = v.strip()
 
     if bool(args.username) ^ bool(args.password):
         raise SystemExit("Error: --username and --password must be specified together.")
@@ -889,6 +916,7 @@ def main() -> int:
         include_rate_limit=args.include_rate_limit,
         skip_pagination=args.skip_pagination,
         keep_docs=args.keep_docs,
+        extra_headers=extra_headers,
     )
 
     print(f"TamaTsuzura Live API Test Suite")

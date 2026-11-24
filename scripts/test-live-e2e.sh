@@ -17,6 +17,7 @@ TEST_PASSWORD="${TT_TEST_PASSWORD:-}"
 INSECURE=0
 USE_DOCKER="${USE_DOCKER:-0}"
 PLAYWRIGHT_IMAGE="${PLAYWRIGHT_IMAGE:-mcr.microsoft.com/playwright:v1.52.0-noble}"
+EXTRA_HEADERS=()
 EXTRA_PW_ARGS=()
 
 usage() {
@@ -30,6 +31,8 @@ Options:
   --user-prefix <prefix>   Prefix for newly registered test users (default: tt_e2e_)
   --username <name>        Existing test username (for ALLOW_REGISTRATION=false servers)
   --password <pw>          Existing test password
+  --header "Name: Value"   Extra HTTP header sent on all requests (repeatable;
+                           default includes Accept-Language: ja,ja-JP;q=0.9,en;q=0.8)
   --insecure               Ignore TLS certificate errors (staging/self-signed only)
   --docker                 Force running inside the official Playwright Docker image
   --help, -h               Show this help message
@@ -61,6 +64,11 @@ while [ "$#" -gt 0 ]; do
     --password)
       [ "$#" -ge 2 ] || die "--password requires an argument"
       TEST_PASSWORD="$2"
+      shift 2
+      ;;
+    --header)
+      [ "$#" -ge 2 ] || die "--header requires an argument in 'Name: Value' format"
+      EXTRA_HEADERS+=("$2")
       shift 2
       ;;
     --insecure)
@@ -132,6 +140,23 @@ echo "  Target URL : ${BASE_URL}"
 echo "  Run Prefix : ${RUN_PREFIX}"
 echo ""
 
+if [ "${#EXTRA_HEADERS[@]}" -gt 0 ]; then
+  TT_EXTRA_HEADERS_JSON="$(python3 -c '
+import json, sys
+out = {}
+for raw in sys.argv[1:]:
+    if ":" not in raw:
+        sys.exit(f"Error: --header must be in \"Name: Value\" format (got: {raw!r})")
+    k, v = raw.split(":", 1)
+    k = k.strip()
+    if not k:
+        sys.exit(f"Error: --header name must not be empty (got: {raw!r})")
+    out[k] = v.strip()
+print(json.dumps(out))
+' "${EXTRA_HEADERS[@]}")"
+  export TT_EXTRA_HEADERS="${TT_EXTRA_HEADERS_JSON}"
+fi
+
 export TT_BASE_URL="${BASE_URL}"
 export TT_USER_PREFIX="${USER_PREFIX}"
 export TT_RUN_PREFIX="${RUN_PREFIX}"
@@ -166,6 +191,9 @@ run_docker() {
   )
   if [ "${INSECURE}" = "1" ]; then
     docker_env+=(-e "NODE_TLS_REJECT_UNAUTHORIZED=0")
+  fi
+  if [ -n "${TT_EXTRA_HEADERS:-}" ]; then
+    docker_env+=(-e "TT_EXTRA_HEADERS=${TT_EXTRA_HEADERS}")
   fi
   if [ -n "${TEST_USERNAME}" ]; then
     docker_env+=(-e "TT_TEST_USERNAME=${TEST_USERNAME}")
