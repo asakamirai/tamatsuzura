@@ -18,6 +18,14 @@ node_modules/
 dist/
 .pnpm-store/
 
+# Live E2E test artifacts
+e2e/.last-run-users.json
+e2e/package-lock.json
+e2e/test-results/
+e2e/playwright-report/
+__pycache__/
+*.pyc
+
 # Local databases / runtime artifacts
 *.sqlite
 *.sqlite-wal

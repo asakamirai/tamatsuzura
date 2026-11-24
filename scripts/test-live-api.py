@@ -1,0 +1,925 @@
+#!/usr/bin/env python3
+"""
+External API automated test suite for a live TamaTsuzura server.
+
+Uses only the Python 3 standard library (zero external dependencies) so it can
+be executed against any live deployment URL (root or subdirectory, HTTP or
+HTTPS, Apache CGI or standalone Warp).
+
+All test users created by this script share a unique prefix (default:
+`tt_e2e_<run_id>_`) so they and all of their owned data can be removed safely
+with `scripts/cleanup-live-test-users.sh`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.cookiejar
+import json
+import os
+import re
+import secrets
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+
+class TestFailure(AssertionError):
+    """Raised when a test assertion fails."""
+
+
+@dataclass
+class HttpResponse:
+    status: int
+    headers: Dict[str, str]
+    set_cookies: List[str]
+    body: bytes
+
+    def json(self) -> Any:
+        try:
+            return json.loads(self.body.decode("utf-8"))
+        except Exception as exc:
+            snippet = self.body[:300].decode("utf-8", errors="replace")
+            raise TestFailure(f"Expected JSON response (status={self.status}), got: {snippet!r}") from exc
+
+    def text(self) -> str:
+        return self.body.decode("utf-8", errors="replace")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class ApiClient:
+    """Stateful HTTP client with an isolated CookieJar and optional CSRF token."""
+
+    def __init__(self, base_url: str, timeout: float, ssl_context: Optional[ssl.SSLContext]) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self.cookie_jar = http.cookiejar.CookieJar()
+        handlers: List[Any] = [
+            urllib.request.HTTPCookieProcessor(self.cookie_jar),
+            _NoRedirectHandler(),
+        ]
+        if ssl_context is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
+        self.opener = urllib.request.build_opener(*handlers)
+        self.csrf_token: Optional[str] = None
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Any = None,
+        headers: Optional[Dict[str, str]] = None,
+        include_csrf: bool = False,
+        csrf_override: Optional[str] = None,
+    ) -> HttpResponse:
+        if not path.startswith("/"):
+            path = "/" + path
+        url = self.base_url + path
+        req_headers: Dict[str, str] = {
+            "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
+            "User-Agent": "TamaTsuzura-LiveApiTest/1.0",
+        }
+        if headers:
+            req_headers.update(headers)
+
+        data: Optional[bytes] = None
+        if json_body is not None:
+            data = json.dumps(json_body).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+
+        token = csrf_override if csrf_override is not None else (self.csrf_token if include_csrf else None)
+        if token is not None:
+            req_headers["X-CSRF-Token"] = token
+
+        req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+        try:
+            with self.opener.open(req, timeout=self.timeout) as resp:
+                raw_headers = resp.headers
+                body = resp.read()
+                return self._build_response(resp.status, raw_headers, body)
+        except urllib.error.HTTPError as err:
+            body = err.read() if err.fp is not None else b""
+            return self._build_response(err.code, err.headers, body)
+        except urllib.error.URLError as exc:
+            raise TestFailure(f"Network error on {method} {url}: {exc}") from exc
+
+    @staticmethod
+    def _build_response(status: int, raw_headers: Any, body: bytes) -> HttpResponse:
+        lower_headers: Dict[str, str] = {}
+        set_cookies: List[str] = []
+        if raw_headers is not None:
+            for k, v in raw_headers.items():
+                lk = k.lower()
+                if lk == "set-cookie":
+                    set_cookies.append(v)
+                lower_headers[lk] = v
+            if hasattr(raw_headers, "get_all"):
+                all_sc = raw_headers.get_all("Set-Cookie")
+                if all_sc:
+                    set_cookies = list(all_sc)
+        return HttpResponse(status=status, headers=lower_headers, set_cookies=set_cookies, body=body)
+
+    def clear_cookies(self) -> None:
+        self.cookie_jar.clear()
+        self.csrf_token = None
+
+
+def expect(condition: bool, message: str) -> None:
+    if not condition:
+        raise TestFailure(message)
+
+
+def expect_status(resp: HttpResponse, expected: int, context: str = "") -> None:
+    if resp.status != expected:
+        prefix = f"{context}: " if context else ""
+        snippet = resp.text()[:300]
+        raise TestFailure(f"{prefix}expected HTTP {expected}, got {resp.status} (body={snippet!r})")
+
+
+@dataclass
+class TestResult:
+    name: str
+    status: str  # PASS, FAIL, SKIP
+    detail: str = ""
+    duration_ms: int = 0
+
+
+@dataclass
+class SuiteContext:
+    base_url: str
+    is_https: bool
+    timeout: float
+    ssl_context: Optional[ssl.SSLContext]
+    run_prefix: str
+    cookie_name: Optional[str]
+    existing_username: Optional[str]
+    existing_password: Optional[str]
+    include_rate_limit: bool
+    skip_pagination: bool
+    keep_docs: bool
+    created_users: List[str] = field(default_factory=list)
+    existing_user_created_doc_ids: List[str] = field(default_factory=list)
+    registration_enabled: bool = True
+    results: List[TestResult] = field(default_factory=list)
+
+    def new_client(self) -> ApiClient:
+        return ApiClient(self.base_url, self.timeout, self.ssl_context)
+
+
+def run_step(ctx: SuiteContext, name: str, fn: Callable[[], Optional[str]]) -> bool:
+    t0 = time.monotonic()
+    try:
+        note = fn()
+        elapsed = int((time.monotonic() - t0) * 1000)
+        ctx.results.append(TestResult(name=name, status="PASS", detail=note or "", duration_ms=elapsed))
+        suffix = f" ({note})" if note else ""
+        print(f"  [PASS] {name} [{elapsed}ms]{suffix}")
+        return True
+    except TestFailure as exc:
+        elapsed = int((time.monotonic() - t0) * 1000)
+        ctx.results.append(TestResult(name=name, status="FAIL", detail=str(exc), duration_ms=elapsed))
+        print(f"  [FAIL] {name} [{elapsed}ms]: {exc}", file=sys.stderr)
+        return False
+    except Exception as exc:
+        elapsed = int((time.monotonic() - t0) * 1000)
+        ctx.results.append(TestResult(name=name, status="FAIL", detail=f"Unexpected error: {exc}", duration_ms=elapsed))
+        print(f"  [FAIL] {name} [{elapsed}ms]: Unexpected error: {exc}", file=sys.stderr)
+        return False
+
+
+def skip_step(ctx: SuiteContext, name: str, reason: str) -> None:
+    ctx.results.append(TestResult(name=name, status="SKIP", detail=reason))
+    print(f"  [SKIP] {name}: {reason}")
+
+
+def validate_prefix(raw: str) -> str:
+    prefix = raw.strip().lower()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{3,17}", prefix):
+        raise SystemExit(
+            f"Error: --user-prefix must be 4..18 characters of [a-z0-9_-] starting with [a-z0-9] (got: {raw!r})"
+        )
+    return prefix
+
+
+def normalize_base_url(raw: str) -> Tuple[str, bool]:
+    parsed = urllib.parse.urlparse(raw.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise SystemExit(f"Error: BASE_URL must be a valid http:// or https:// URL (got: {raw!r})")
+    clean_path = parsed.path.rstrip("/")
+    normalized = urllib.parse.urlunparse((parsed.scheme, parsed.netloc, clean_path, "", "", ""))
+    return normalized, (parsed.scheme == "https")
+
+
+def check_cookie_attributes(ctx: SuiteContext, set_cookies: List[str], label: str) -> None:
+    expect(len(set_cookies) > 0, f"{label}: expected Set-Cookie header")
+    joined = " | ".join(set_cookies)
+    if ctx.cookie_name:
+        expect(
+            any(sc.startswith(f"{ctx.cookie_name}=") for sc in set_cookies),
+            f"{label}: expected cookie named {ctx.cookie_name!r} in Set-Cookie ({joined})",
+        )
+    expect("httponly" in joined.lower(), f"{label}: Set-Cookie missing HttpOnly ({joined})")
+    expect("samesite=lax" in joined.lower(), f"{label}: Set-Cookie missing SameSite=Lax ({joined})")
+    if ctx.is_https:
+        expect("secure" in joined.lower(), f"{label}: Set-Cookie missing Secure on HTTPS ({joined})")
+
+
+def register_user(ctx: SuiteContext, client: ApiClient, username: str, password: str, display_name: Optional[str]) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {"username": username, "password": password}
+    if display_name is not None:
+        payload["display_name"] = display_name
+    resp = client.request("POST", "/api/auth/register", json_body=payload)
+    expect_status(resp, 201, f"register @{username}")
+    ctx.created_users.append(username)
+    check_cookie_attributes(ctx, resp.set_cookies, f"register @{username}")
+    data = resp.json()
+    expect(isinstance(data.get("csrf_token"), str) and len(data["csrf_token"]) > 0, "register response missing csrf_token")
+    client.csrf_token = data["csrf_token"]
+    return data
+
+
+def login_user(ctx: SuiteContext, client: ApiClient, username: str, password: str) -> Dict[str, Any]:
+    resp = client.request("POST", "/api/auth/login", json_body={"username": username, "password": password})
+    expect_status(resp, 200, f"login @{username}")
+    check_cookie_attributes(ctx, resp.set_cookies, f"login @{username}")
+    data = resp.json()
+    expect(isinstance(data.get("csrf_token"), str) and len(data["csrf_token"]) > 0, "login response missing csrf_token")
+    client.csrf_token = data["csrf_token"]
+    return data
+
+
+def cleanup_doc_best_effort(client: ApiClient, doc_id: str) -> None:
+    try:
+        client.request("DELETE", f"/api/documents/{doc_id}", include_csrf=True)
+        client.request("DELETE", f"/api/documents/{doc_id}/permanent", include_csrf=True)
+    except Exception:
+        pass
+
+
+def run_suite(ctx: SuiteContext) -> int:
+    anon = ctx.new_client()
+
+    # 1. Health check & security headers (MT-2, MT-11, MT-18, MT-24)
+    def test_health_and_headers() -> str:
+        resp = anon.request("GET", "/api/health")
+        expect_status(resp, 200, "GET /api/health")
+        body = resp.json()
+        expect(body.get("status") == "ok", f"unexpected health status: {body}")
+        reg = body.get("registration_enabled")
+        expect(isinstance(reg, bool), f"registration_enabled must be bool: {body}")
+        ctx.registration_enabled = reg
+
+        csp = resp.headers.get("content-security-policy", "")
+        expect("'wasm-unsafe-eval'" in csp, f"CSP missing 'wasm-unsafe-eval': {csp!r}")
+        expect("form-action 'self'" in csp, f"CSP missing form-action 'self': {csp!r}")
+        expect(
+            resp.headers.get("x-content-type-options", "").lower() == "nosniff",
+            f"missing X-Content-Type-Options: nosniff ({resp.headers.get('x-content-type-options')!r})",
+        )
+        expect(
+            resp.headers.get("x-frame-options", "").upper() == "DENY",
+            f"missing X-Frame-Options: DENY ({resp.headers.get('x-frame-options')!r})",
+        )
+        expect(
+            resp.headers.get("referrer-policy", "").lower() == "no-referrer",
+            f"missing Referrer-Policy: no-referrer ({resp.headers.get('referrer-policy')!r})",
+        )
+        expect(
+            "no-store" in resp.headers.get("cache-control", "").lower(),
+            f"API response missing Cache-Control: no-store ({resp.headers.get('cache-control')!r})",
+        )
+        return f"registration_enabled={reg}"
+
+    if not run_step(ctx, "Health check & security headers (MT-2/MT-18/MT-24)", test_health_and_headers):
+        return 1
+
+    # 2. Static assets, ETag 304, .sqlite3 block, unauthenticated 401 (MT-2, MT-11, MT-18)
+    def test_static_and_unauth() -> str:
+        root_resp = anon.request("GET", "/")
+        expect_status(root_resp, 200, "GET /")
+        html = root_resp.text()
+        expect("tamatsuzura" in html.lower(), "GET / did not look like TamaTsuzura HTML")
+
+        etag = root_resp.headers.get("etag")
+        etag_note = "no-etag"
+        if etag:
+            cond = anon.request("GET", "/", headers={"If-None-Match": etag})
+            expect_status(cond, 304, "GET / with If-None-Match")
+            etag_note = "304-ok"
+
+        # Manifest and messages.js (MT-8, MT-31)
+        mf = anon.request("GET", "/manifest.webmanifest")
+        expect_status(mf, 200, "GET /manifest.webmanifest")
+        mf_json = mf.json()
+        expect(mf_json.get("name") == "TamaTsuzura", f"unexpected manifest name: {mf_json.get('name')!r}")
+
+        msg_js = anon.request("GET", "/messages.js")
+        expect_status(msg_js, 200, "GET /messages.js")
+
+        # Direct DB exposure block (MT-11)
+        db_probe = anon.request("GET", "/tamatsuzura.sqlite3")
+        expect(
+            db_probe.status in (403, 404),
+            f"GET /tamatsuzura.sqlite3 should be blocked (403/404), got {db_probe.status}",
+        )
+
+        # Unauthenticated API rejection (MT-2)
+        unauth = anon.request("GET", "/api/documents")
+        expect_status(unauth, 401, "unauthenticated GET /api/documents")
+        return f"etag={etag_note}, sqlite_block={db_probe.status}"
+
+    run_step(ctx, "Static assets, ETag 304, DB access block & unauth 401 (MT-2/MT-11/MT-18/MT-31)", test_static_and_unauth)
+
+    # Decide authentication mode
+    alice = ctx.new_client()
+    bob = ctx.new_client()
+    using_existing_account = False
+    alice_username = f"{ctx.run_prefix}a"
+    bob_username = f"{ctx.run_prefix}b"
+    alice_password = f"LiveApi-{secrets.token_hex(8)}!"
+    bob_password = f"LiveApi-{secrets.token_hex(8)}!"
+
+    if not ctx.registration_enabled:
+        def test_registration_disabled() -> None:
+            r = anon.request(
+                "POST",
+                "/api/auth/register",
+                json_body={"username": alice_username, "password": alice_password},
+            )
+            expect_status(r, 403, "POST /api/auth/register when registration is disabled")
+
+        run_step(ctx, "Registration disabled enforcement (MT-11/MT-16)", test_registration_disabled)
+
+        if ctx.existing_username and ctx.existing_password:
+            using_existing_account = True
+            alice_username = ctx.existing_username
+            alice_password = ctx.existing_password
+            if not run_step(
+                ctx,
+                "Login with existing test account (closed registration mode)",
+                lambda: (login_user(ctx, alice, alice_username, alice_password), None)[1],
+            ):
+                return 1
+        else:
+            skip_step(
+                ctx,
+                "Authenticated API tests",
+                "registration_enabled=false and no --username/--password supplied",
+            )
+            return 0
+    elif ctx.existing_username and ctx.existing_password:
+        using_existing_account = True
+        alice_username = ctx.existing_username
+        alice_password = ctx.existing_password
+        if not run_step(
+            ctx,
+            "Login with supplied existing test account",
+            lambda: (login_user(ctx, alice, alice_username, alice_password), None)[1],
+        ):
+            return 1
+    else:
+        # Standard open-registration mode: register Alice and Bob
+        def test_register_and_auth_me() -> str:
+            reg_a = register_user(ctx, alice, alice_username, alice_password, "API Test Alice")
+            expect(reg_a["user"]["username"] == alice_username, "registered username mismatch")
+
+            me_resp = alice.request("GET", "/api/auth/me")
+            expect_status(me_resp, 200, "GET /api/auth/me")
+            me_data = me_resp.json()
+            expect(me_data["user"]["username"] == alice_username, "/api/auth/me username mismatch")
+            expect(me_data["csrf_token"] == alice.csrf_token, "/api/auth/me csrf_token mismatch")
+
+            # Wrong password must fail with 401
+            bad_client = ctx.new_client()
+            bad_login = bad_client.request(
+                "POST",
+                "/api/auth/login",
+                json_body={"username": alice_username, "password": "wrong-password-123"},
+            )
+            expect_status(bad_login, 401, "login with wrong password")
+
+            register_user(ctx, bob, bob_username, bob_password, None)
+            return f"alice=@{alice_username}, bob=@{bob_username}"
+
+        if not run_step(ctx, "User registration, Cookie flags, /api/auth/me & bad login 401 (MT-1/MT-2)", test_register_and_auth_me):
+            return 1
+
+    # 3. CSRF protection, CRUD, idempotency, search/filter, trash lifecycle & owner isolation (MT-2, MT-4, MT-20)
+    primary_doc: Dict[str, Any] = {}
+    try:
+        return _run_authenticated_steps(
+            ctx,
+            alice,
+            bob,
+            using_existing_account,
+            alice_username,
+            alice_password,
+            primary_doc,
+        )
+    finally:
+        if using_existing_account and not ctx.keep_docs:
+            for did in list(ctx.existing_user_created_doc_ids):
+                cleanup_doc_best_effort(alice, did)
+
+
+def _run_authenticated_steps(
+    ctx: SuiteContext,
+    alice: ApiClient,
+    bob: ApiClient,
+    using_existing_account: bool,
+    alice_username: str,
+    alice_password: str,
+    primary_doc: Dict[str, Any],
+) -> int:
+
+    def test_crud_csrf_and_isolation() -> str:
+        # Missing CSRF -> 403
+        no_csrf = alice.request("POST", "/api/documents", json_body={"title": "No CSRF"}, include_csrf=False)
+        expect_status(no_csrf, 403, "POST /api/documents without X-CSRF-Token")
+
+        # Create with Idempotency-Key
+        idem_key = f"liveapi-{secrets.token_hex(8)}"
+        create_payload = {
+            "title": "Live API テスト文書",
+            "body": "# 初期見出し\n\nテスト本文行1\n共通の2行目\nテスト本文行3",
+            "format": "markdown",
+            "folder": "live/api",
+            "tags": ["e2e", "api"],
+        }
+        c1 = alice.request(
+            "POST",
+            "/api/documents",
+            json_body=create_payload,
+            include_csrf=True,
+            headers={"Idempotency-Key": idem_key},
+        )
+        expect_status(c1, 201, "POST /api/documents")
+        doc = c1.json()
+        doc_id = doc["id"]
+        if using_existing_account:
+            ctx.existing_user_created_doc_ids.append(doc_id)
+        expect(doc["revision"] == 1, f"expected initial revision 1, got {doc['revision']}")
+
+        # Replay with identical Idempotency-Key must not duplicate
+        c2 = alice.request(
+            "POST",
+            "/api/documents",
+            json_body=create_payload,
+            include_csrf=True,
+            headers={"Idempotency-Key": idem_key},
+        )
+        expect(c2.status in (200, 201), f"idempotent replay expected 200/201, got {c2.status}")
+        expect(c2.json()["id"] == doc_id, "idempotent replay created a duplicate document")
+
+        # Owner isolation (only when Bob was registered)
+        if not using_existing_account:
+            bob_list = bob.request("GET", "/api/documents")
+            expect_status(bob_list, 200, "Bob GET /api/documents")
+            expect(bob_list.json()["total"] == 0, "Bob should see 0 documents")
+            bob_get = bob.request("GET", f"/api/documents/{doc_id}")
+            expect_status(bob_get, 404, "Bob GET Alice's document must be 404")
+
+        # Search, folder/tag filters, metadata endpoints
+        q_resp = alice.request("GET", "/api/documents?" + urllib.parse.urlencode({"q": "共通の2行目", "folder": "live", "include_subfolders": "true", "tag": "e2e"}))
+        expect_status(q_resp, 200, "GET /api/documents with filters")
+        expect(any(d["id"] == doc_id for d in q_resp.json()["documents"]), "created document not found via filtered search")
+
+        tags_resp = alice.request("GET", "/api/tags")
+        expect_status(tags_resp, 200, "GET /api/tags")
+        expect("e2e" in tags_resp.json().get("tags", []), "tag 'e2e' missing from /api/tags")
+
+        folders_resp = alice.request("GET", "/api/folders")
+        expect_status(folders_resp, 200, "GET /api/folders")
+        expect("live/api" in folders_resp.json().get("folders", []), "folder 'live/api' missing from /api/folders")
+
+        # Active doc cannot be permanently deleted directly (409)
+        perm_active = alice.request("DELETE", f"/api/documents/{doc_id}/permanent", include_csrf=True)
+        expect_status(perm_active, 409, "permanent delete of active doc must return 409")
+
+        # Soft delete -> trash guard 409 on PUT -> restore
+        soft = alice.request("DELETE", f"/api/documents/{doc_id}", include_csrf=True)
+        expect_status(soft, 200, "soft delete")
+        expect(soft.json().get("deleted_at") is not None, "soft-deleted doc must have deleted_at")
+
+        put_trashed = alice.request(
+            "PUT",
+            f"/api/documents/{doc_id}",
+            json_body={
+                "title": "Should Fail",
+                "body": "blocked",
+                "format": "markdown",
+                "folder": "live/api",
+                "tags": ["e2e"],
+            },
+            include_csrf=True,
+        )
+        expect_status(put_trashed, 409, "PUT on trashed doc must return 409")
+        expect(put_trashed.json().get("field") == "deleted_at", f"expected field=deleted_at on trashed 409, got {put_trashed.json()}")
+
+        restored = alice.request("POST", f"/api/documents/{doc_id}/restore", include_csrf=True)
+        expect_status(restored, 200, "restore from trash")
+        expect(restored.json().get("deleted_at") is None, "restored doc must have deleted_at=null")
+
+        primary_doc.update(restored.json())
+        return f"doc_id={doc_id}"
+
+    if not run_step(ctx, "CSRF 403, CRUD, Idempotency-Key, filters, trash 409 & isolation (MT-2/MT-4/MT-20)", test_crud_csrf_and_isolation):
+        return 1
+
+    # 4. Revisions, 2-revision compare, rollback & optimistic locking (MT-6, MT-10, MT-20)
+    def test_revisions_and_optimistic_lock() -> str:
+        doc_id = primary_doc["id"]
+
+        # Update to r2
+        u2 = alice.request(
+            "PUT",
+            f"/api/documents/{doc_id}",
+            json_body={
+                "title": "Live API テスト文書 v2",
+                "body": "# 初期見出し\n\nテスト本文行1\n第2版の2行目\nテスト本文行3",
+                "format": "markdown",
+                "folder": "live/api",
+                "tags": ["e2e", "api"],
+                "base_revision": 1,
+            },
+            include_csrf=True,
+        )
+        expect_status(u2, 200, "PUT doc to r2")
+        doc_r2 = u2.json()
+        expect(doc_r2["revision"] == 2, f"expected revision 2, got {doc_r2['revision']}")
+
+        # Update to r3
+        u3 = alice.request(
+            "PUT",
+            f"/api/documents/{doc_id}",
+            json_body={
+                "title": "Live API テスト文書 v3",
+                "body": "# 初期見出し\n\nテスト本文行1\n第3版の2行目\nテスト本文行3",
+                "format": "markdown",
+                "folder": "live/api",
+                "tags": ["e2e", "api"],
+                "base_revision": 2,
+            },
+            include_csrf=True,
+        )
+        expect_status(u3, 200, "PUT doc to r3")
+        doc_r3 = u3.json()
+        expect(doc_r3["revision"] == 3, f"expected revision 3, got {doc_r3['revision']}")
+
+        # Stale base_revision -> 409 (field=base_revision)
+        stale_rev = alice.request(
+            "PUT",
+            f"/api/documents/{doc_id}",
+            json_body={
+                "title": "Stale",
+                "body": "stale",
+                "format": "markdown",
+                "folder": "live/api",
+                "tags": ["e2e"],
+                "base_revision": 1,
+            },
+            include_csrf=True,
+        )
+        expect_status(stale_rev, 409, "stale base_revision PUT")
+        expect(stale_rev.json().get("field") == "base_revision", f"expected field=base_revision, got {stale_rev.json()}")
+
+        # Metadata-only update (revision remains 3, updated_at advances)
+        old_updated_at = doc_r3["updated_at"]
+        time.sleep(0.02)
+        meta_upd = alice.request(
+            "PUT",
+            f"/api/documents/{doc_id}",
+            json_body={
+                "title": doc_r3["title"],
+                "body": doc_r3["body"],
+                "format": doc_r3["format"],
+                "folder": "live/api/moved",
+                "tags": ["e2e", "meta"],
+                "base_revision": 3,
+                "base_updated_at": old_updated_at,
+            },
+            include_csrf=True,
+        )
+        expect_status(meta_upd, 200, "metadata-only PUT")
+        doc_meta = meta_upd.json()
+        expect(doc_meta["revision"] == 3, "metadata-only update should keep revision=3")
+        expect(doc_meta["updated_at"] != old_updated_at, "metadata-only update should advance updated_at")
+
+        # Stale base_updated_at -> 409 (field=base_updated_at)
+        stale_ts = alice.request(
+            "PUT",
+            f"/api/documents/{doc_id}",
+            json_body={
+                "title": doc_r3["title"],
+                "body": doc_r3["body"] + "\nappend",
+                "format": doc_r3["format"],
+                "folder": "live/api",
+                "tags": ["e2e"],
+                "base_revision": 3,
+                "base_updated_at": old_updated_at,
+            },
+            include_csrf=True,
+        )
+        expect_status(stale_ts, 409, "stale base_updated_at PUT")
+        expect(stale_ts.json().get("field") == "base_updated_at", f"expected field=base_updated_at, got {stale_ts.json()}")
+
+        # Revision list, detail, compare, restore
+        revs = alice.request("GET", f"/api/documents/{doc_id}/revisions")
+        expect_status(revs, 200, "GET revisions")
+        rev_list = revs.json()
+        expect(rev_list["total"] == 3, f"expected 3 revisions, got {rev_list['total']}")
+        expect([r["revision"] for r in rev_list["revisions"]] == [3, 2, 1], "revisions should be descending [3, 2, 1]")
+
+        rev2 = alice.request("GET", f"/api/documents/{doc_id}/revisions/2")
+        expect_status(rev2, 200, "GET revision 2")
+        expect("第2版の2行目" in rev2.json()["body"], "revision 2 body mismatch")
+
+        cmp_resp = alice.request("GET", f"/api/documents/{doc_id}/revisions/compare?from=1&to=3")
+        expect_status(cmp_resp, 200, "GET revisions compare 1..3")
+        cmp_data = cmp_resp.json()
+        expect(cmp_data["title_changed"] is True, "expected title_changed=True between r1 and r3")
+        expect("-共通の2行目" in cmp_data["body_diff"] and "+第3版の2行目" in cmp_data["body_diff"], "compare body_diff mismatch")
+
+        rest = alice.request(
+            "POST",
+            f"/api/documents/{doc_id}/revisions/2/restore",
+            json_body={"base_revision": 3},
+            include_csrf=True,
+        )
+        expect_status(rest, 200, "POST restore revision 2")
+        rest_doc = rest.json()
+        expect(rest_doc["revision"] == 4, f"expected revision 4 after restore, got {rest_doc['revision']}")
+        expect(rest_doc["title"] == "Live API テスト文書 v2", "restored title mismatch")
+        expect("第2版の2行目" in rest_doc["body"], "restored body mismatch")
+        return "r1->r3, compare, restore->r4, 409 locks ok"
+
+    run_step(ctx, "Revisions, 2-way compare, rollback & optimistic locks (MT-6/MT-10/MT-20)", test_revisions_and_optimistic_lock)
+
+    # 5. Pagination (>50 docs) & sort orders (MT-12)
+    if ctx.skip_pagination:
+        skip_step(ctx, "Pagination (>50 docs) & sort order (MT-12)", "--skip-pagination specified")
+    else:
+        def test_pagination_and_sort() -> str:
+            target_client = bob if not using_existing_account else alice
+            created_ids: List[str] = []
+            tag_marker = f"pg-{secrets.token_hex(4)}"
+            try:
+                for idx in range(1, 56):
+                    r = target_client.request(
+                        "POST",
+                        "/api/documents",
+                        json_body={
+                            "title": f"PageDoc-{idx:02d}",
+                            "body": f"Pagination body {idx}",
+                            "format": "plain_text",
+                            "tags": [tag_marker],
+                        },
+                        include_csrf=True,
+                    )
+                    expect_status(r, 201, f"create pagination doc {idx}")
+                    created_ids.append(r.json()["id"])
+
+                p1 = target_client.request(
+                    "GET",
+                    "/api/documents?" + urllib.parse.urlencode({"tag": tag_marker, "limit": 50, "offset": 0, "sort": "title_asc"}),
+                )
+                expect_status(p1, 200, "pagination page 1")
+                d1 = p1.json()
+                expect(d1["total"] == 55, f"expected total=55, got {d1['total']}")
+                expect(len(d1["documents"]) == 50, f"expected 50 docs on page 1, got {len(d1['documents'])}")
+                expect(d1["documents"][0]["title"] == "PageDoc-01", f"expected PageDoc-01 first, got {d1['documents'][0]['title']}")
+
+                p2 = target_client.request(
+                    "GET",
+                    "/api/documents?" + urllib.parse.urlencode({"tag": tag_marker, "limit": 50, "offset": 50, "sort": "title_asc"}),
+                )
+                expect_status(p2, 200, "pagination page 2")
+                d2 = p2.json()
+                expect(len(d2["documents"]) == 5, f"expected 5 docs on page 2, got {len(d2['documents'])}")
+                ids1 = {d["id"] for d in d1["documents"]}
+                ids2 = {d["id"] for d in d2["documents"]}
+                expect(len(ids1 & ids2) == 0, "duplicate document IDs across pagination pages")
+                expect(d2["documents"][-1]["title"] == "PageDoc-55", f"expected PageDoc-55 last, got {d2['documents'][-1]['title']}")
+
+                desc = target_client.request(
+                    "GET",
+                    "/api/documents?" + urllib.parse.urlencode({"tag": tag_marker, "limit": 5, "offset": 0, "sort": "title_desc"}),
+                )
+                expect_status(desc, 200, "sort title_desc")
+                expect(desc.json()["documents"][0]["title"] == "PageDoc-55", "title_desc ordering mismatch")
+                return "55 docs paginated (50+5) & sorted"
+            finally:
+                if using_existing_account and not ctx.keep_docs:
+                    for did in created_ids:
+                        cleanup_doc_best_effort(target_client, did)
+
+        run_step(ctx, "Pagination (>50 docs) & sort orders (MT-12)", test_pagination_and_sort)
+
+    # 6. Permanent delete of primary doc (verify 204 -> 404)
+    def test_permanent_delete() -> None:
+        doc_id = primary_doc["id"]
+        s = alice.request("DELETE", f"/api/documents/{doc_id}", include_csrf=True)
+        expect_status(s, 200, "soft delete before permanent delete")
+        p = alice.request("DELETE", f"/api/documents/{doc_id}/permanent", include_csrf=True)
+        expect_status(p, 204, "permanent delete")
+        g = alice.request("GET", f"/api/documents/{doc_id}")
+        expect_status(g, 404, "GET after permanent delete")
+        if doc_id in ctx.existing_user_created_doc_ids:
+            ctx.existing_user_created_doc_ids.remove(doc_id)
+
+    if not (using_existing_account and ctx.keep_docs):
+        run_step(ctx, "Permanent delete lifecycle (MT-2/MT-4)", test_permanent_delete)
+
+    # 7. Account profile, password change (other-session revocation), revoke-all & logout (MT-17)
+    if using_existing_account:
+        skip_step(
+            ctx,
+            "Account profile/password change & revoke-all sessions (MT-17)",
+            "skipped in existing-account mode to avoid mutating supplied credentials",
+        )
+    else:
+        def test_account_management() -> str:
+            # Update display name
+            prof = alice.request(
+                "PUT",
+                "/api/auth/profile",
+                json_body={"display_name": "Updated Alice"},
+                include_csrf=True,
+            )
+            expect_status(prof, 200, "PUT /api/auth/profile")
+            expect(prof.json().get("display_name") == "Updated Alice", "display_name not updated")
+
+            # Open second session for Alice
+            alice_b = ctx.new_client()
+            login_user(ctx, alice_b, alice_username, alice_password)
+
+            # Change password on session A -> session A rotates and stays valid, session B is revoked
+            new_pw = f"LiveApiNew-{secrets.token_hex(8)}!"
+            pw_resp = alice.request(
+                "PUT",
+                "/api/auth/password",
+                json_body={"current_password": alice_password, "new_password": new_pw},
+                include_csrf=True,
+            )
+            expect_status(pw_resp, 200, "PUT /api/auth/password")
+            alice.csrf_token = pw_resp.json()["csrf_token"]
+
+            expect_status(alice.request("GET", "/api/auth/me"), 200, "session A after password change")
+            expect_status(alice_b.request("GET", "/api/auth/me"), 401, "session B must be revoked after password change")
+
+            # Re-login session B with new password, then revoke-all from session A
+            login_user(ctx, alice_b, alice_username, new_pw)
+            rev_all = alice.request("POST", "/api/auth/sessions/revoke-all", include_csrf=True)
+            expect_status(rev_all, 200, "POST /api/auth/sessions/revoke-all")
+            expect(rev_all.json().get("revoked_count", 0) >= 2, f"expected >=2 revoked sessions, got {rev_all.json()}")
+
+            expect_status(alice.request("GET", "/api/auth/me"), 401, "session A after revoke-all")
+            expect_status(alice_b.request("GET", "/api/auth/me"), 401, "session B after revoke-all")
+
+            # Standard logout on Bob
+            lo = bob.request("POST", "/api/auth/logout", include_csrf=True)
+            expect_status(lo, 204, "Bob POST /api/auth/logout")
+            expect_status(bob.request("GET", "/api/auth/me"), 401, "Bob after logout")
+            return "profile, password rotation, revoke-all, logout ok"
+
+        run_step(ctx, "Account profile, password change, revoke-all & logout (MT-17)", test_account_management)
+
+    # 8. Optional opt-in brute-force rate limit check (MT-18)
+    if ctx.include_rate_limit:
+        def test_rate_limit() -> str:
+            rl_client = ctx.new_client()
+            fake_user = f"{ctx.run_prefix}rl"
+            got_429 = False
+            retry_after = ""
+            for _ in range(10):
+                r = rl_client.request(
+                    "POST",
+                    "/api/auth/login",
+                    json_body={"username": fake_user, "password": "wrong-password-123"},
+                )
+                if r.status == 429:
+                    got_429 = True
+                    retry_after = r.headers.get("retry-after", "")
+                    break
+                expect_status(r, 401, "login attempt before 429")
+            expect(got_429, "expected HTTP 429 Too Many Requests after repeated failed logins")
+            expect(bool(retry_after), "HTTP 429 response missing Retry-After header")
+            return f"429 received (Retry-After={retry_after}s)"
+
+        run_step(ctx, "Login brute-force rate limit 429 (MT-18, opt-in)", test_rate_limit)
+    else:
+        skip_step(
+            ctx,
+            "Login brute-force rate limit 429 (MT-18)",
+            "opt-in via --include-rate-limit (avoids locking caller IP on live servers)",
+        )
+
+    # Cleanup of leftover docs is handled in the caller's finally block.
+    failed = sum(1 for r in ctx.results if r.status == "FAIL")
+    return 1 if failed > 0 else 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Run external REST API automated tests against a live TamaTsuzura server."
+    )
+    parser.add_argument("base_url", help="Target server base URL (e.g. https://example.com/editor or http://127.0.0.1:18080)")
+    parser.add_argument(
+        "--user-prefix",
+        default="tt_e2e_",
+        help="Prefix for newly registered test users (4..18 chars [a-z0-9_-], default: tt_e2e_)",
+    )
+    parser.add_argument(
+        "--username",
+        default=os.environ.get("TT_TEST_USERNAME"),
+        help="Existing test username (for servers with ALLOW_REGISTRATION=false; env: TT_TEST_USERNAME)",
+    )
+    parser.add_argument(
+        "--password",
+        default=os.environ.get("TT_TEST_PASSWORD"),
+        help="Existing test password (env: TT_TEST_PASSWORD)",
+    )
+    parser.add_argument("--cookie-name", default=None, help="Expected custom session cookie name (optional)")
+    parser.add_argument(
+        "--include-rate-limit",
+        action="store_true",
+        help="Enable brute-force 429 test (warning: may temporarily rate-limit your caller IP)",
+    )
+    parser.add_argument("--skip-pagination", action="store_true", help="Skip creating 55 docs for pagination check")
+    parser.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification (staging/self-signed only)")
+    parser.add_argument("--timeout", type=float, default=30.0, help="HTTP request timeout in seconds (default: 30)")
+    parser.add_argument("--keep-docs", action="store_true", help="In existing-account mode, keep created test documents")
+    args = parser.parse_args()
+
+    if bool(args.username) ^ bool(args.password):
+        raise SystemExit("Error: --username and --password must be specified together.")
+
+    base_url, is_https = normalize_base_url(args.base_url)
+    base_prefix = validate_prefix(args.user_prefix)
+    run_id = secrets.token_hex(3)  # 6 hex chars
+    run_prefix = f"{base_prefix}{run_id}_"
+    if len(run_prefix) + 2 > 32:
+        raise SystemExit(f"Error: computed run prefix {run_prefix!r} is too long; shorten --user-prefix")
+
+    ssl_ctx: Optional[ssl.SSLContext] = None
+    if is_https and args.insecure:
+        ssl_ctx = ssl.create_default_context()
+        ssl_ctx.check_hostname = False
+        ssl_ctx.verify_mode = ssl.CERT_NONE
+
+    ctx = SuiteContext(
+        base_url=base_url,
+        is_https=is_https,
+        timeout=args.timeout,
+        ssl_context=ssl_ctx,
+        run_prefix=run_prefix,
+        cookie_name=args.cookie_name,
+        existing_username=args.username,
+        existing_password=args.password,
+        include_rate_limit=args.include_rate_limit,
+        skip_pagination=args.skip_pagination,
+        keep_docs=args.keep_docs,
+    )
+
+    print(f"TamaTsuzura Live API Test Suite")
+    print(f"  Target URL : {ctx.base_url}")
+    print(f"  Run Prefix : {ctx.run_prefix}")
+    print("")
+
+    exit_code = run_suite(ctx)
+
+    passed = sum(1 for r in ctx.results if r.status == "PASS")
+    failed = sum(1 for r in ctx.results if r.status == "FAIL")
+    skipped = sum(1 for r in ctx.results if r.status == "SKIP")
+    print("")
+    print(f"Summary: passed={passed}, failed={failed}, skipped={skipped}")
+
+    if ctx.created_users:
+        print("")
+        print("Created test user(s) on target server:")
+        for u in ctx.created_users:
+            print(f"  @{u}")
+        print("")
+        print("To remove these test users and all of their data, run on the server (pass --admin-bin <path> or --db-path <path>, or add --ssh user@host):")
+        print(
+            f"  scripts/cleanup-live-test-users.sh --prefix {ctx.run_prefix} --dry-run"
+        )
+        print(
+            f"  scripts/cleanup-live-test-users.sh --prefix {ctx.run_prefix} --yes"
+        )
+
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

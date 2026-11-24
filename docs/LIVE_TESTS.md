@@ -1,0 +1,159 @@
+# LIVE_TESTS.md — 実稼働サーバ向け外部自動テスト＆クリーンアップ手順
+
+本ドキュメントは、デプロイ済みの実稼働サーバ（共有ホスティング Apache CGI / サブディレクトリ配置 / HTTPS / スタンドアロン Warp 問わず）に対し、外部から URL を指定して自動テストを実行し、テスト用に作成したユーザーおよび全所有データを安全に削除する手順をまとめたものです。
+
+---
+
+## 1. 構成概要
+
+外部自動テストは以下の 2 層＋クリーンアップツールで構成されます。
+
+| ツール | 役割 | 必要なランタイム |
+| --- | --- | --- |
+| `scripts/test-live-api.sh` (`scripts/test-live-api.py`) | **API 自動テスト**: HTTP / REST API・認証・CSRF・所有者分離・CRUD・履歴/比較/復元・楽観ロック・ページネーション・セキュリティヘッダ・DB 遮断を検証 | Python 3（標準ライブラリのみ、追加依存ゼロ） |
+| `scripts/test-live-e2e.sh` (`e2e/`) | **ブラウザ E2E 自動テスト**: Playwright (Chromium) で実ブラウザ上の Wasm 起動・編集・プレビュー・検索/置換・IndexedDB・拡張機能・PWA/SW・オフライン同期・3-way マージ・マルチタブ・モバイル UI を検証 | Node.js + Playwright（または Playwright Docker イメージ） |
+| `scripts/cleanup-live-test-users.sh` | **テストユーザー一括削除ツール**: 既存 `tamatsuzura-admin`（`list-users` / `delete-user`）を用いてプレフィックス一致のテストユーザーと全所有データ（文書・タグ・リビジョン・セッション・レート制限）を安全に削除 | bash + 既存 `tamatsuzura-admin`（SSH 経由リモート実行対応・サーバ再デプロイ不要） |
+
+---
+
+## 1-1. 外部 API 自動テストの実行手順
+
+Python 3 標準ライブラリのみで動作します。対象サーバのベース URL（ルートまたはサブディレクトリ）を渡して実行します。
+
+```bash
+# 基本実行（新規登録有効なサーバ）
+scripts/test-live-api.sh https://example.com/editor
+
+# プレフィックス・カスタム Cookie 名を指定する場合
+scripts/test-live-api.sh https://example.com/editor \
+  --user-prefix tt_smoke_ \
+  --cookie-name my_editor_session
+
+# 新規登録無効 (ALLOW_REGISTRATION=false) なサーバへ既存テストアカウントで実行する場合
+TT_TEST_USERNAME=e2e_tester TT_TEST_PASSWORD='...' \
+  scripts/test-live-api.sh https://example.com/editor
+
+# ブルートフォース 429 検証も含める場合（※実行元 IP が一時ロックされる点に注意）
+scripts/test-live-api.sh https://example.com/editor --include-rate-limit
+```
+
+実行終了時に、作成されたテストユーザー一覧と削除コマンド（`scripts/cleanup-live-test-users.sh --prefix ...`）が自動で案内されます。
+
+## 1-2. ブラウザ E2E 自動テストの実行手順
+
+Node.js がローカルにあればそのまま、未導入環境（または `--docker` 指定時）は公式 Playwright Docker イメージ (`mcr.microsoft.com/playwright:v1.52.0-noble`) を用いて実行します。
+
+```bash
+# 基本実行
+scripts/test-live-e2e.sh https://example.com/editor
+
+# 特定テストのみ絞り込んで実行
+scripts/test-live-e2e.sh https://example.com/editor -- --grep "MT-4"
+
+# 新規登録無効サーバへ既存テストアカウントで実行
+TT_TEST_USERNAME=e2e_tester TT_TEST_PASSWORD='...' \
+  scripts/test-live-e2e.sh https://example.com/editor
+```
+
+---
+
+## 2. テストユーザーの命名規則とクリーンアップ
+
+外部自動テストは既定でプレフィックス `tt_e2e_`（例: `tt_e2e_<run_id>_a`, `tt_e2e_<run_id>_b`）を付けた新規ユーザーを作成します。プレフィックスは `--user-prefix` オプションで変更できます。
+
+### 2-1. サーバ側へ SSH ログインして削除する場合
+
+デプロイ済みの環境変数ラッパ（例: `~/tamatsuzura-internal/bin/tamatsuzura-admin`）を指定して実行します。
+
+```bash
+# まず --dry-run で削除対象を確認
+./cleanup-live-test-users.sh \
+  --admin-bin ~/tamatsuzura-internal/bin/tamatsuzura-admin \
+  --prefix tt_e2e_ \
+  --dry-run
+
+# 問題なければ削除実行（--yes を省略すると対話確認）
+./cleanup-live-test-users.sh \
+  --admin-bin ~/tamatsuzura-internal/bin/tamatsuzura-admin \
+  --prefix tt_e2e_ \
+  --yes
+```
+
+※ `scripts/cleanup-live-test-users.sh` は単一ファイルで完結しており、サーバ側へコピーするだけでそのまま動作します。
+
+### 2-2. ローカル端末から SSH 経由でリモート削除する場合
+
+```bash
+scripts/cleanup-live-test-users.sh \
+  --ssh user@example.com \
+  --admin-bin /home/user/tamatsuzura-internal/bin/tamatsuzura-admin \
+  --prefix tt_e2e_ \
+  --dry-run
+```
+
+### 2-3. ローカル検証用 DB に対して削除する場合
+
+```bash
+scripts/cleanup-live-test-users.sh \
+  --db-path ./tmp-live-test.sqlite3 \
+  --prefix tt_e2e_ \
+  --yes
+```
+
+### 安全ガードとレート制限への注意
+- `--prefix` は **4〜32 文字の英小文字・数字・`_`・`-`（先頭は英数字）** のみ許可（短いプレフィックスによる誤削除防止）。
+- 削除時は SQLite の `ON DELETE CASCADE` および `deleteUserById` により、対象ユーザーの **文書・タグ・リビジョン・セッション・ユーザー単位のレート制限レコード** がすべて削除されます。
+- 非対話環境では `--yes`（または `--dry-run`）を明示しない限り削除を実行しません。
+- **新規登録の IP レート制限 (`register-ip:<ip>`)**: サーバ側はブルートフォース防御のため、同一 IP からの新規登録を 24 時間あたり 5 回で一時バックオフ（HTTP 429）します。本テストスイートは 1 回の実行あたり最大 2 名（API テスト 2 名 / E2E テスト 2 名、合計 4 名）のみ登録するよう抑制していますが、短時間にテストを繰り返し実行して 429 になった場合は、サーバ側で以下を実行して実行元 IP のレート制限を解除してください:
+  ```bash
+  ~/tamatsuzura-internal/bin/tamatsuzura-admin unlock-ip --ip <実行元IPアドレス>
+  ```
+
+---
+
+## 3. `docs/MANUAL_TESTS.md` との自動化カバレッジ対応表
+
+`docs/MANUAL_TESTS.md`（MT-1〜MT-36）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
+
+### 外部から自動検証可能（本スイートでカバー）
+
+| MT 番号 | 検証領域 | カバー層 | 備考 |
+| --- | --- | --- | --- |
+| MT-1 | 新規登録・ログイン・ログアウト・ユーザー間分離・未保存ログアウト確認 | API + E2E | DB 直接操作による 401 失効は MT-17 の全端末ログアウトで代替 |
+| MT-2 | REST API 認証・CSRF 403・所有者分離 404・文書 CRUD・ゴミ箱・復元・完全削除・ログアウト | API | CGI バイナリ直接起動は対象外（実稼働 CGI への HTTP 疎通で代替） |
+| MT-3 | Wasm 起動・コンソールエラーゼロ・新規作成・リロード復元 | E2E | サーバ停止時の接続エラーは対象外 |
+| MT-4 | CodeMirror 6 編集・Undo/Redo・明示的保存・Markdown プレビュー・検索/置換・整理フィルタ・ゴミ箱 | E2E | 日本語 IME 変換途中挙動は実機確認（手動） |
+| MT-5 | IndexedDB 未保存ドラフト退避/復元/破棄・サーバ側更新競合保護・404 孤立ドラフト救出・エクスポート/インポート・非 UTF-8 拒否 | E2E | — |
+| MT-6 | リビジョン履歴閲覧・過去版復元 | API + E2E | ゴミ箱内文書の履歴パネル復元抑止は一部手動 |
+| MT-7 | 同梱 Haskell 拡張の有効/無効・Markdown 整形・TOC・テキスト変換 | E2E | テキスト形式切替時の Markdown 専用ボタン無効化ガードは一部手動 |
+| MT-8 | PWA Manifest・Service Worker 登録・アプリシェルキャッシュ（`/api/*` 非キャッシュ） | E2E | オフライン再読み込み起動・ソース改変を伴う SW 更新バナーは一部手動 |
+| MT-9 | オフライン遷移・未同期保存キュー・オンライン復帰同期・409 競合退避 | E2E | オフライン再読み込み (`AuthOfflineCached`)・別文書救出ボタンは一部手動 |
+| MT-10 | 任意 2 リビジョン比較 UI・競合時の 3-way マージ手動解決（`ChooseCustom` 含む） | API + E2E | — |
+| MT-11 | サブディレクトリ配置 URL 疎通・`.sqlite3` 直接アクセス遮断・`ALLOW_REGISTRATION=false` 確認 | API + E2E | バンドル生成・`setup.sh` 展開自体は対象外 |
+| MT-12 | 51 件超のページネーション（「さらに読み込む」）・ソート順切替 | API + E2E | ソート順切替は API 層で検証（UI ソートセレクト切替は一部手動） |
+| MT-13 | 表示設定（ダークモード・文字サイズ永続化） | E2E | Markdown 入力補助バー・ローカル日時表示は一部手動 |
+| MT-14 | 全文書一括エクスポート・複数ファイルインポート・拡張設定永続化 | E2E | フォルダ/タグ補完 (`datalist`)・ゴミ箱一括操作は一部手動 |
+| MT-16 | `/api/health` の `registration_enabled` とログイン画面タブ連動 | API + E2E | クローズド運用時の管理 CLI 操作は対象外 |
+| MT-17 | アカウント設定（表示名変更・パスワード変更と他端末失効・全端末ログアウト） | API + E2E | 既存アカウントモード時はパスワード保護のためスキップ |
+| MT-18 | セキュリティヘッダ（CSP / `X-Content-Type-Options` / `X-Frame-Options` / `Referrer-Policy`）・ETag 304・レート制限 429 | API | 429 検証は `--include-rate-limit` でオプトイン。バックアップ/`journal_mode` は対象外 |
+| MT-20 | マルチタブ同時編集通知・`Idempotency-Key` 冪等作成・`base_updated_at` 楽観ロック・ゴミ箱 409 | API + E2E | 複数 404 孤立ドラフト・オフライン認証 UI 制御は一部手動 |
+| MT-21 | モバイルオーバーフローメニュー・狭幅 `ModeSplit` フォールバック・ダークモード `theme-color` 動的更新 | E2E | 実機ソフトキーボードのフォーカス維持は対象外 |
+| MT-22 | 未変更時 `Ctrl+S` ガード・フィルタ解除 | E2E | 括弧自動閉じ・モーダル `Escape`・保存して移動・検索クリア自動再検索は一部手動 |
+| MT-23 | TOC アンカーリンク・GFM 1 ハイフンテーブル・オートリンク・コマンドパレット実行 | E2E | 選択範囲限定実行・スクロール位置維持は一部手動 |
+| MT-24 | `CSP form-action 'self'` 確認 | API | HSTS 設定・バンドル・管理 CLI・不正生 TCP 送信は対象外 |
+| MT-25 | オフラインログアウト抑止 | E2E | 未保存インポート保護・二段デバウンス離脱フラッシュは一部手動 |
+| MT-26 | オフライン遷移時の認証 UI 制御（一部） | E2E | オフラインインポート (`local-*`)・9 件超キャッシュ検索・SW 更新キャンセルは一部手動 |
+| MT-27 | 3-way マージ (`ChooseCustom` 末尾改行補完・メタデータ BASE 表示) | E2E | 連続 409 再マージ・ゴミ箱化済み文書へのマージ抑止は一部手動 |
+| MT-30 | 見出し `tt-md-h-` プレフィックス・相対リンク別タブ・日本語 Markdown・未保存削除確認・コマンドパレット操作 | E2E | 検索ショートカット (`F3`/`Cmd+G`)・上限 `10000+`・フォーカストラップは一部手動 |
+| MT-31 | 文書未選択時の拡張設定・永続化・`MarkdownFormatter` (`#タグ` 保護)・`messages.js` 配信確認 | API + E2E | 選択末尾空行保護・`__TAMATSUZURA_BOOT_MESSAGES__` 上書きは一部手動 |
+| MT-34 | 未同期ローカル文書削除表示・確認モーダル | E2E | マルチタブ論理削除時の競合保護は一部手動 |
+| MT-35 | 一覧フィルタ 3 セレクトの横はみ出し確認 | E2E | 無変更拡張実行時のカーソル維持・実機画面回転キーボード検知は一部手動 |
+| MT-36 | 未閉じ `<!--` 保護・loose リスト描画・引用内見出し含む TOC リンク一致 | E2E | — |
+
+### 外部からの自動化対象外（引き続き手動検証またはローカル検証）
+
+| MT 番号 | 対象外の理由 |
+| --- | --- |
+| MT-15, MT-19（一部）, MT-29（一部） | 数 MB 大容量文書の負荷テスト・メモリ計測・`pkill -STOP` によるサーバ無応答（Lie-Fi）は実稼働サーバへの負荷・停止操作を伴うため既定対象外 |
+| MT-28 | iOS Safari / Android Chrome 実機のソフトキーボード展開および `visualViewport.offsetTop` パンはデスクトップ Headless ブラウザでは再現不可 |
+| MT-32, MT-33 | サーバ側ファイル権限 (`setup.sh` / `chmod 000`)・`PRAGMA user_version` 改変・対話 TTY パスワード入力など、サーバローカル操作が前提 |
