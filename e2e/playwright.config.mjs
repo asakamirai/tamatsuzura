@@ -33,13 +33,13 @@ export default defineConfig({
       name: 'chromium',
       use: {
         browserName: 'chromium',
-        ...(insecure
-          ? {
-              launchOptions: {
-                args: ['--ignore-certificate-errors'],
-              },
-            }
-          : {}),
+        launchOptions: {
+          args: [
+            '--lang=ja-JP',
+            '--accept-lang=ja,ja-JP',
+            ...(insecure ? ['--ignore-certificate-errors'] : []),
+          ],
+        },
       },
     },
   ],

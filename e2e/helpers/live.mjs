@@ -334,8 +334,25 @@ export async function loginViaUi(page, username, password) {
 }
 
 export async function createNewDocumentViaUi(page) {
-  await page.locator('.tt-header').getByRole('button', { name: '新規作成' }).click();
+  const newBtn = page.locator('.tt-header').getByRole('button', { name: '新規作成' });
+  const isOffline = await page.locator('.tt-badge-offline').isVisible().catch(() => false);
+  if (isOffline) {
+    await newBtn.click();
+    await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'ローカル削除' }).waitFor({
+      state: 'visible',
+      timeout: 15_000,
+    });
+  } else {
+    await Promise.all([
+      page.waitForResponse(
+        (res) => res.request().method() === 'POST' && res.url().includes('/api/documents') && res.status() === 201,
+        { timeout: 20_000 }
+      ),
+      newBtn.click(),
+    ]);
+  }
   await page.locator('.tt-title-input').waitFor({ state: 'visible', timeout: 15_000 });
+  await expect(page.locator('.tt-title-input')).toHaveValue('', { timeout: 15_000 });
   await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 15_000 });
 }
 
