@@ -201,18 +201,24 @@ import           TamaTsuzura.Client.Ffi
     , encodeFetchOptionsJson
     )
 import           TamaTsuzura.Client.FileTransfer
-    ( ExportSpec(..)
+    ( ExportBoutenOption(..)
+    , ExportConversionOptions(..)
+    , ExportSpec(..)
+    , ExportTarget(..)
     , FileImportError(..)
     , FilePickResult(..)
     , FileTransferClient(..)
     , ImportedFile(..)
     , buildBulkExportFileName
     , buildBulkExportSpec
+    , buildConvertedExportFileName
+    , buildConvertedExportSpec
     , buildExportFileName
     , buildExportSpec
     , decodeBulkBeginJson
     , decodeExportResultJson
     , decodeFilePickResultJson
+    , defaultExportConversionOptions
     , deriveTitleFromFileName
     , encodeBulkExportDocJson
     , encodeBulkExportFooter
@@ -220,6 +226,7 @@ import           TamaTsuzura.Client.FileTransfer
     , exportMimeType
     , inferDocumentFormatFromFileName
     , prepareImportedDocumentRequest
+    , resolveEffectiveBoutenMode
     , sanitizeExportBaseName
     , stripUtf8Bom
     )
@@ -234,6 +241,7 @@ import           TamaTsuzura.Client.I18n
     , formatRegisterApiError
     , formatValidationError
     , jaMessages
+    , localizeExtensionSummary
     )
 import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
@@ -289,15 +297,19 @@ import           TamaTsuzura.Client.OfflineSync
     , noopOfflineStore
     )
 import           TamaTsuzura.Client.Markdown
-    ( ListItem(..)
+    ( HtmlBoutenStyle(..)
+    , ListItem(..)
     , MarkdownBlock(..)
     , MarkdownInline(..)
     , TableAlign(..)
+    , escapeHtmlText
     , inlinesPlainText
     , mkSafeUrl
     , parseInlines
     , parseMarkdown
+    , renderBlocksAsNovelPlainText
     , renderMarkdownView
+    , renderStandaloneHtmlDocument
     )
 import           TamaTsuzura.Client.View
     ( displayTitle
@@ -379,6 +391,7 @@ import           TamaTsuzura.Common.Revision
     , mkRevisionId
     , toRevisionSummary
     )
+import           TamaTsuzura.Common.Ruby              (BoutenConvertMode(..), RubyStyle(..))
 import           TamaTsuzura.Common.Text              (ToText(..), stripInlineMarkdownForSlug)
 import           TamaTsuzura.Common.Validation        (ValidationError(..), maxDocumentBodyBytes)
 import           TamaTsuzura.ExtensionApi             (CommandId(..), ExtensionCategory(..), ExtensionError(..), ExtensionId(..), validateExtensionRegistry)
@@ -775,9 +788,9 @@ spec = do
             state.mobilePane `shouldBe` PaneList
             state.editorViewMode `shouldBe` ModeEdit
             state.draft `shouldBe` emptyEditorDraft
-            length state.extensionCatalog `shouldBe` 3
-            Set.size state.enabledExtensions `shouldBe` 2
-            fmap length (validateExtensionRegistry bundledExtensions) `shouldBe` Right 3
+            length state.extensionCatalog `shouldBe` 4
+            Set.size state.enabledExtensions `shouldBe` 3
+            fmap length (validateExtensionRegistry bundledExtensions) `shouldBe` Right 4
 
         it "applies a bundled extension command, bumps sync version, and rejects unknown ids" $ do
             doc <- mkSampleDocument "doc-ext" "拡張テスト"
@@ -3723,7 +3736,7 @@ spec = do
             let htmlPanel :: Text
                 htmlPanel = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sEnabled (viewClient jaMessages sEnabled)))
             htmlPanel `shouldSatisfy` Txt.isInfixOf jaMessages.extensionsPanelHeading
-            htmlPanel `shouldSatisfy` Txt.isInfixOf "3 / 3件"
+            htmlPanel `shouldSatisfy` Txt.isInfixOf "4 / 4件"
             htmlPanel `shouldSatisfy` Txt.isInfixOf jaMessages.extensionsMarkdownOnly
             htmlPanel `shouldSatisfy` Txt.isInfixOf "行をソート"
 
@@ -3821,7 +3834,7 @@ spec = do
             sAfterSoftDel.extensionsPanelOpen `shouldBe` False
             sAfterPermDel.extensionsPanelOpen `shouldBe` False
             sExpired.extensionsPanelOpen `shouldBe` False
-            Set.size sExpired.enabledExtensions `shouldBe` 2
+            Set.size sExpired.enabledExtensions `shouldBe` 3
 
             (sSwitchedTab, _) <- runActionQueue env [RequestStatusFilter StatusTrashed] sOpen
             sSwitchedTab.extensionsPanelOpen `shouldBe` False
@@ -8468,6 +8481,227 @@ spec = do
                     , InlineText ("{" <> Txt.replicate 70 "b")
                     , InlineRuby "東京" "とうきょう"
                     ]
+
+    describe "M24 Phase 3: ruby-tools bundled extension, helper bar ruby/bouten snippets, and HTML/novel-site exports" $ do
+        it "encodes CmdInsertRubySnippet, renders helper bar ruby/bouten buttons, and runs ruby-tools via MVU with I18n summaries" $ do
+            encodeEditorCommandJson (CmdInsertRubySnippet "｜" "《" "》")
+                `shouldSatisfy` \ j ->
+                    Txt.isInfixOf "\"insertRubySnippet\"" j
+                        && Txt.isInfixOf "\"opener\":\"｜\"" j
+                        && Txt.isInfixOf "\"readOpen\":\"《\"" j
+                        && Txt.isInfixOf "\"readClose\":\"》\"" j
+
+            (env, _reqRef, cmdRef) <- mkMockClientEnv (const (pure (Left "unused")))
+            doc <- mkSampleDocument "doc-ruby-m24" "ルビ執筆"
+            authBase <- mkAuthenticatedState
+            let activeState :: ClientState
+                activeState = authBase
+                    { selectedDocument = Just doc
+                    , draft            = withDraftBody (DocumentBody "{漢字|かんじ}と《《強調》》") (draftFromDocument doc)
+                    }
+
+            -- Helper bar includes both Ruby and Bouten buttons with data-keep-editor-focus="true"
+            let htmlActive :: Text
+                htmlActive = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () activeState (viewClient jaMessages activeState)))
+            htmlActive `shouldSatisfy` Txt.isInfixOf jaMessages.mdHelperRuby
+            htmlActive `shouldSatisfy` Txt.isInfixOf jaMessages.mdHelperBouten
+            htmlActive `shouldSatisfy` Txt.isInfixOf jaMessages.actionExportConverted
+
+            -- ApplyRubySnippet dispatches CmdInsertRubySnippet
+            (_, _) <- runUpdateStep env (ApplyRubySnippet "｜" "《" "》") activeState
+            cmds <- readIORef cmdRef
+            cmds `shouldSatisfy` elem (CmdInsertRubySnippet "｜" "《" "》")
+
+            -- Run bundled ruby-tools normalize-ruby command (enabled by default)
+            Set.member (ExtensionId "ruby-tools") activeState.enabledExtensions `shouldBe` True
+            (sNorm, _) <- runActionQueue env
+                [ UpdateExtensionParam (ExtensionId "ruby-tools") (CommandId "normalize-ruby") "bouten_mode" "ruby_dots"
+                , RunExtensionCommand (ExtensionId "ruby-tools") (CommandId "normalize-ruby")
+                ]
+                activeState
+            sNorm.draft.body `shouldBe` DocumentBody "漢字《かんじ》と強《・》調《・》"
+            sNorm.statusNotice `shouldBe` Just jaMessages.extRubyCmdNormSummary
+            localizeExtensionSummary jaMessages (ExtensionId "ruby-tools") (CommandId "strip-ruby") (Map.singleton "strip_bouten" "true") Nothing
+                `shouldBe` jaMessages.extRubyCmdStripAllSummary
+
+        it "builds standalone HTML exports with strict XSS escaping, TOC anchor alignment, and all three HTML bouten styles" $ do
+            let rawTitle :: Text
+                rawTitle = "第一章 <script>\"'&"
+                mdBody :: DocumentBody
+                mdBody = DocumentBody $ Txt.unlines
+                    [ "# 序章 ｜幕開け《プロローグ》"
+                    , ""
+                    , "- [序章へ](#序章-幕開け)"
+                    , ""
+                    , "｜<script>《alert(\"x\")》 と 《《強調》》 と [Link](https://example.com/?a=1&b=\"2\")"
+                    , ""
+                    , "```hs\" onclick=alert(1)"
+                    , "main = putStrLn \"<tag>\""
+                    , "```"
+                    ]
+
+                cssSpec :: ExportSpec
+                cssSpec = buildConvertedExportSpec rawTitle mdBody FormatMarkdown defaultExportConversionOptions
+
+                dotSpec :: ExportSpec
+                dotSpec = buildConvertedExportSpec rawTitle mdBody FormatMarkdown
+                    (defaultExportConversionOptions { htmlBoutenStyle = HtmlBoutenRubyDots })
+
+                stripSpec :: ExportSpec
+                stripSpec = buildConvertedExportSpec rawTitle mdBody FormatMarkdown
+                    (defaultExportConversionOptions { htmlBoutenStyle = HtmlBoutenStrip })
+
+            cssSpec.mimeType `shouldBe` "text/html;charset=utf-8"
+            cssSpec.fileName `shouldSatisfy` Txt.isSuffixOf ".html"
+            -- Strict HTML escaping on title, ruby, link attributes, and code block class/body
+            cssSpec.content `shouldSatisfy` Txt.isInfixOf "<title>第一章 &lt;script&gt;&quot;&#39;&amp;</title>"
+            cssSpec.content `shouldSatisfy` Txt.isInfixOf "<h1 id=\"tt-md-h-序章-幕開け\">"
+            cssSpec.content `shouldSatisfy` Txt.isInfixOf "href=\"#tt-md-h-序章-幕開け\""
+            cssSpec.content `shouldSatisfy` Txt.isInfixOf "<ruby class=\"tt-md-ruby\">&lt;script&gt;<rp>（</rp><rt>alert(&quot;x&quot;)</rt><rp>）</rp></ruby>"
+            cssSpec.content `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-bouten\">強調</span>"
+            cssSpec.content `shouldSatisfy` Txt.isInfixOf "href=\"https://example.com/?a=1&amp;b=&quot;2&quot;\""
+            cssSpec.content `shouldSatisfy` Txt.isInfixOf "<code class=\"language-hs\">"
+            cssSpec.content `shouldSatisfy` (not . Txt.isInfixOf "onclick=")
+            cssSpec.content `shouldSatisfy` (not . Txt.isInfixOf "<script>")
+            escapeHtmlText "<&>\"'" `shouldBe` "&lt;&amp;&gt;&quot;&#39;"
+
+            -- HTML bouten alternatives
+            dotSpec.content `shouldSatisfy` Txt.isInfixOf "<ruby class=\"tt-md-ruby\">強<rp>（</rp><rt>・</rt><rp>）</rp></ruby><ruby class=\"tt-md-ruby\">調<rp>（</rp><rt>・</rt><rp>）</rp></ruby>"
+            stripSpec.content `shouldSatisfy` (not . Txt.isInfixOf "<span class=\"tt-md-bouten\">")
+            stripSpec.content `shouldSatisfy` Txt.isInfixOf "と 強調 と"
+
+            -- PlainText to HTML also converts ruby/bouten and escapes safely
+            let plainHtmlSpec :: ExportSpec
+                plainHtmlSpec = buildConvertedExportSpec "小説.txt" (DocumentBody "｜漢字《かんじ》\n《《傍点》》 & <b>") FormatPlainText defaultExportConversionOptions
+            plainHtmlSpec.fileName `shouldBe` "小説.html"
+            plainHtmlSpec.content `shouldSatisfy` Txt.isInfixOf "<ruby class=\"tt-md-ruby\">漢字<rp>（</rp><rt>かんじ</rt><rp>）</rp></ruby><br>"
+            plainHtmlSpec.content `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-bouten\">傍点</span> &amp; &lt;b&gt;"
+
+            -- Direct renderStandaloneHtmlDocument sanity check
+            renderStandaloneHtmlDocument "" HtmlBoutenCss (parseMarkdown "{漢|かん}")
+                `shouldSatisfy` Txt.isInfixOf "<title>Untitled</title>"
+
+        it "converts external novel-site exports across presets, bouten overrides, and AST-based Markdown stripping" $ do
+            let novelMd :: DocumentBody
+                novelMd = DocumentBody $ Txt.unlines
+                    [ "# 第一章"
+                    , ""
+                    , "**漢字**《かんじ》 と {東京|とうきょう} と 《《強調》》 と 漢字\\《カッコ》 と `{保護|ほご}`"
+                    , ""
+                    , "```"
+                    , "{コード保護|こーどほご} 《《保護》》"
+                    , "```"
+                    ]
+
+                narouSpec :: ExportSpec
+                narouSpec = buildConvertedExportSpec "物語.md" novelMd FormatMarkdown
+                    (defaultExportConversionOptions { target = ExportNarou })
+
+                kakuyomuSpec :: ExportSpec
+                kakuyomuSpec = buildConvertedExportSpec "物語.md" novelMd FormatMarkdown
+                    (defaultExportConversionOptions { target = ExportKakuyomu })
+
+                aozoraSpec :: ExportSpec
+                aozoraSpec = buildConvertedExportSpec "物語.md" novelMd FormatMarkdown
+                    (defaultExportConversionOptions { target = ExportAozora })
+
+                noBoutenSpec :: ExportSpec
+                noBoutenSpec = buildConvertedExportSpec "物語.md" novelMd FormatMarkdown
+                    (defaultExportConversionOptions { target = ExportPlainNoBouten })
+
+                -- Override preset (e.g., Kakuyomu target but explicitly strip bouten)
+                overrideStripSpec :: ExportSpec
+                overrideStripSpec = buildConvertedExportSpec "物語.md" novelMd FormatMarkdown
+                    (defaultExportConversionOptions { target = ExportKakuyomu, boutenOption = ExportBoutenStrip })
+
+                -- AST-based Markdown strip ON: removes `# ` and `**`, keeps code spans/blocks verbatim, does NOT attach `**漢字**《かんじ》`
+                strippedNarouSpec :: ExportSpec
+                strippedNarouSpec = buildConvertedExportSpec "物語.md" novelMd FormatMarkdown
+                    (defaultExportConversionOptions { target = ExportNarou, stripMarkdown = True })
+
+            narouSpec.fileName `shouldBe` "物語-narou.txt"
+            narouSpec.content `shouldSatisfy` Txt.isInfixOf "東京《とうきょう》 と 強《・》調《・》 と 漢字｜《カッコ》 と `{保護|ほご}`"
+            narouSpec.content `shouldSatisfy` Txt.isInfixOf "{コード保護|こーどほご} 《《保護》》"
+
+            kakuyomuSpec.fileName `shouldBe` "物語-kakuyomu.txt"
+            kakuyomuSpec.content `shouldSatisfy` Txt.isInfixOf "東京《とうきょう》 と 《《強調》》"
+
+            aozoraSpec.fileName `shouldBe` "物語-aozora.txt"
+            aozoraSpec.content `shouldSatisfy` Txt.isInfixOf "東京《とうきょう》 と 強調［＃「強調」に傍点］"
+
+            noBoutenSpec.fileName `shouldBe` "物語-plain.txt"
+            noBoutenSpec.content `shouldSatisfy` Txt.isInfixOf "東京《とうきょう》 と 強調 と"
+
+            overrideStripSpec.content `shouldSatisfy` Txt.isInfixOf "東京《とうきょう》 と 強調 と"
+
+            -- AST-based strip removes Markdown syntax while protecting code and keeping `**漢字**《かんじ》` / `漢字\《カッコ》` non-ruby
+            strippedNarouSpec.content `shouldSatisfy` (not . Txt.isInfixOf "# 第一章")
+            strippedNarouSpec.content `shouldSatisfy` Txt.isInfixOf "第一章\n\n漢字｜《かんじ》 と 東京《とうきょう》 と 強《・》調《・》 と 漢字｜《カッコ》"
+            strippedNarouSpec.content `shouldSatisfy` Txt.isInfixOf "{保護|ほご}"
+            strippedNarouSpec.content `shouldSatisfy` Txt.isInfixOf "{コード保護|こーどほご} 《《保護》》"
+
+            -- Direct renderBlocksAsNovelPlainText edge cases: open pipes, escaped angles/bouten, code boundary, incompatible base fallback
+            resolveEffectiveBoutenMode ExportNarou ExportBoutenPreset `shouldBe` BoutenToRubyDots
+            resolveEffectiveBoutenMode ExportPlainNoBouten ExportBoutenPreset `shouldBe` BoutenStrip
+            buildConvertedExportFileName "sample.md" FormatMarkdown ExportOriginal `shouldBe` "sample.md"
+            renderBlocksAsNovelPlainText RubyAozoraAuto BoutenStrip (parseMarkdown "**昨日**｜今日《きょう》")
+                `shouldBe` "昨日｜今日《きょう》\n"
+            renderBlocksAsNovelPlainText RubyAozoraAuto BoutenKeepKakuyomu (parseMarkdown "｜あ{漢|かん}")
+                `shouldBe` "｜あ｜漢《かん》\n"
+            renderBlocksAsNovelPlainText RubyAozoraAuto BoutenToRubyDots (parseMarkdown "｜あ《《強調》》")
+                `shouldBe` "｜あ｜強《・》調《・》\n"
+            renderBlocksAsNovelPlainText RubyAozoraAuto BoutenKeepKakuyomu (parseMarkdown "｜《《非傍点》》 と `漢字`《かんじ》 と {a｜b|r}")
+                `shouldBe` "｜《《非傍点》》 と 漢字｜《かんじ》 と a｜b（r）\n"
+
+        it "drives the export conversion modal through MVU actions and triggers converted file downloads" $ do
+            (env, _reqRef, _cmdRef, _draftsRef, _delRef, exportsRef) <-
+                mkFullMockClientEnv (const (pure (Left "unused"))) (pure (Right [])) (pure FilePickCancelled)
+            doc <- mkSampleDocument "doc-export-modal" "小説原稿"
+            authBase <- mkAuthenticatedState
+            let activeState :: ClientState
+                activeState = authBase
+                    { selectedDocument = Just doc
+                    , draft            = withDraftBody (DocumentBody "{漢字|かんじ}と《《強調》》") (draftFromDocument doc)
+                    }
+
+            (sOpen, _) <- runUpdateStep env OpenExportModal activeState
+            sOpen.exportModalOpen `shouldBe` True
+            let modalHtml :: Text
+                modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sOpen (viewClient jaMessages sOpen)))
+            modalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.exportModalTitle
+            modalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.exportHtmlBoutenLabel
+
+            (sNarou, _) <- runActionQueue env
+                [ SetExportTarget ExportNarou
+                , SetExportBoutenOption ExportBoutenStrip
+                , ToggleExportStripMarkdown
+                ]
+                sOpen
+            let narouModalHtml :: Text
+                narouModalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sNarou (viewClient jaMessages sNarou)))
+            narouModalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.exportBoutenLabel
+            narouModalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.exportStripMarkdownLabel
+
+            (sDone, _) <- runActionQueue env [ExecuteConvertedExport] sNarou
+            sDone.exportModalOpen `shouldBe` False
+            exports <- readIORef exportsRef
+            exports `shouldBe`
+                [ ExportSpec
+                    { fileName = "小説原稿-narou.txt"
+                    , mimeType = "text/plain;charset=utf-8"
+                    , content  = "漢字《かんじ》と強調\n"
+                    }
+                ]
+            sDone.statusNotice `shouldBe` Just (jaMessages.noticeExportedPrefix <> "小説原稿-narou.txt")
+
+            -- CloseExportModal and document navigation lifecycle reset exportModalOpen cleanly
+            (sReopen, _) <- runUpdateStep env OpenExportModal sDone
+            sReopen.exportModalOpen `shouldBe` True
+            (sClosed, _) <- runUpdateStep env CloseExportModal sReopen
+            sClosed.exportModalOpen `shouldBe` False
+            (sReopen2, _) <- runUpdateStep env OpenExportModal sClosed
+            (sReturned, _) <- runActionQueue env [ReturnToList, ConfirmDiscardNavigation] sReopen2
+            sReturned.exportModalOpen `shouldBe` False
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

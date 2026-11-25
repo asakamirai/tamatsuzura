@@ -19,6 +19,12 @@ module TamaTsuzura.Client.Markdown
     , inlinesPlainText
     , renderMarkdownBlocks
     , renderMarkdownView
+      -- * スタンドアロン HTML / 小説サイト向け AST シリアライザ
+    , HtmlBoutenStyle(..)
+    , escapeHtmlText
+    , renderStandaloneHtmlDocument
+    , renderPlainTextAsHtmlDocument
+    , renderBlocksAsNovelPlainText
     ) where
 
 import qualified Data.Char               as Char
@@ -35,8 +41,14 @@ import qualified Miso.Html.Property      as HP
 import qualified Miso.Property           as MP
 import           Miso.String             (ms)
 import           TamaTsuzura.Common.Ruby
-    ( MatchOutcome(..)
+    ( BoutenConvertMode(..)
+    , MatchOutcome(..)
+    , RubyStyle(..)
+    , canFormatRubyInStyle
+    , formatBoutenTokenWith
+    , formatRubyTokenWith
     , isRubyEscapeChar
+    , isRubyKanjiChar
     , matchAozoraEscapeAt
     , matchBoutenAt
     , matchBraceRubyAt
@@ -1677,3 +1689,462 @@ isExternalUrl :: Text -> Bool
 isExternalUrl url =
     Txt.isPrefixOf "http://" (Txt.toLower url)
         || Txt.isPrefixOf "https://" (Txt.toLower url)
+
+-- | スタンドアロン HTML 出力時の傍点表現スタイル。
+data HtmlBoutenStyle
+    = HtmlBoutenCss
+      -- ^ CSS @text-emphasis@ 付き @<span class="tt-md-bouten">@ で描画 (既定)
+    | HtmlBoutenRubyDots
+      -- ^ 傍点 CSS 非対応ビューア向けに 1 文字ずつ @<ruby>字<rp>（</rp><rt>・</rt><rp>）</rp></ruby>@ で描画
+    | HtmlBoutenStrip
+      -- ^ 傍点装飾を除去し本文テキストのみ描画
+    deriving (Eq, Ord, Enum, Bounded, Show)
+
+-- | HTML テキストノードおよび属性値向けに @&@, @<@, @>@, @"@, @'@ を厳格にエスケープする。
+escapeHtmlText :: Text -> Text
+escapeHtmlText = Txt.concatMap escapeChar
+  where
+    escapeChar :: Char -> Text
+    escapeChar '&'  = "&amp;"
+    escapeChar '<'  = "&lt;"
+    escapeChar '>'  = "&gt;"
+    escapeChar '"'  = "&quot;"
+    escapeChar '\'' = "&#39;"
+    escapeChar ch   = Txt.singleton ch
+
+-- | コードブロック言語名クラス (@language-<lang>@) に安全な ASCII 文字のみを残す。
+sanitizeHtmlLangClass :: Text -> Text
+sanitizeHtmlLangClass =
+    Txt.filter (\ ch -> (Char.isAscii ch && Char.isAlphaNum ch) || ch == '-' || ch == '_')
+
+-- | パース済み Markdown ブロック AST を外部リソース依存のない安全なスタンドアロン HTML5 文書へシリアライズする。
+-- テキスト・属性値・見出し ID・言語クラス名をすべて厳格にエスケープし、TOC アンカー ID をプレビューと一致させる。
+renderStandaloneHtmlDocument :: Text -> HtmlBoutenStyle -> [MarkdownBlock] -> Text
+renderStandaloneHtmlDocument docTitle boutenStyle blocks =
+    let bodyHtml :: Text
+        bodyHtml = Txt.concat (fst (renderHtmlBlocksWithSlugs boutenStyle Set.empty blocks))
+    in  wrapStandaloneHtmlDocument docTitle bodyHtml
+
+-- | プレーンテキスト文書内のルビ・傍点記法のみを解釈し、安全なスタンドアロン HTML5 文書へ変換する。
+-- 空行で段落を分割し、段落内の改行は @<br>@ として保持する。
+renderPlainTextAsHtmlDocument :: Text -> HtmlBoutenStyle -> Text -> Text
+renderPlainTextAsHtmlDocument docTitle boutenStyle rawBody =
+    let normalized :: Text
+        normalized = Txt.replace "\r" "\n" (Txt.replace "\r\n" "\n" rawBody)
+
+        paragraphs :: [[Text]]
+        paragraphs = splitNonEmptyParagraphs (Txt.splitOn "\n" normalized)
+
+        renderParagraph :: [Text] -> Text
+        renderParagraph pLines =
+            "<p>" <> Txt.intercalate "<br>\n" (map (renderPlainLineAsHtml boutenStyle) pLines) <> "</p>\n"
+
+        bodyHtml :: Text
+        bodyHtml = Txt.concat (map renderParagraph paragraphs)
+    in  wrapStandaloneHtmlDocument docTitle bodyHtml
+  where
+    splitNonEmptyParagraphs :: [Text] -> [[Text]]
+    splitNonEmptyParagraphs [] = []
+    splitNonEmptyParagraphs ls =
+        let restAfterBlanks :: [Text]
+            restAfterBlanks = dropWhile (Txt.null . Txt.strip) ls
+        in  case break (Txt.null . Txt.strip) restAfterBlanks of
+                ([], _)        -> []
+                (chunk, later) -> chunk : splitNonEmptyParagraphs later
+
+renderPlainLineAsHtml :: HtmlBoutenStyle -> Text -> Text
+renderPlainLineAsHtml boutenStyle src =
+    Txt.concat (go False False False "" src)
+  where
+    flushPlain :: Text -> [Text] -> [Text]
+    flushPlain pending restOut
+        | Txt.null pending = restOut
+        | otherwise        = escapeHtmlText pending : restOut
+
+    go :: Bool -> Bool -> Bool -> Text -> Text -> [Text]
+    go _ _ _ pending txt | Txt.null txt = flushPlain pending []
+    go noBouten noAngle noBrace pending txt = case Txt.uncons txt of
+        Nothing -> flushPlain pending []
+        Just ('\\', rest) ->
+            case Txt.uncons rest of
+                Just (ch, afterEsc) | isRubyEscapeChar ch || ch == '\\' || ch == '|' || ch == '{' || ch == '}' ->
+                    flushPlain pending (escapeHtmlText (Txt.singleton ch) : go noBouten noAngle noBrace "" afterEsc)
+                _ ->
+                    flushPlain pending ("\\" : go noBouten noAngle noBrace "" rest)
+        Just ('《', _)
+            | Txt.isPrefixOf "《《" txt ->
+                if noBouten
+                    then flushPlain pending ("《《" : go True noAngle noBrace "" (Txt.drop 2 txt))
+                    else case matchBoutenAt txt of
+                        MatchFound body afterClose ->
+                            flushPlain pending (renderHtmlBouten boutenStyle body : go noBouten noAngle noBrace "" afterClose)
+                        MatchRejected ->
+                            flushPlain pending ("《《" : go noBouten noAngle noBrace "" (Txt.drop 2 txt))
+                        MatchUnclosedEof ->
+                            flushPlain pending ("《《" : go True noAngle noBrace "" (Txt.drop 2 txt))
+            | otherwise ->
+                if noAngle
+                    then flushPlain pending ("《" : go noBouten True noBrace "" (Txt.drop 1 txt))
+                    else case matchKanjiShorthandRubyAt pending txt of
+                        MatchFound (prefixBeforeKanji, kanjiBase, reading) afterClose ->
+                            flushPlain prefixBeforeKanji (renderHtmlRuby kanjiBase reading : go noBouten noAngle noBrace "" afterClose)
+                        MatchRejected ->
+                            flushPlain pending ("《" : go noBouten noAngle noBrace "" (Txt.drop 1 txt))
+                        MatchUnclosedEof ->
+                            flushPlain pending ("《" : go noBouten True noBrace "" (Txt.drop 1 txt))
+        Just (opener, restAfterOpener)
+            | opener == '｜' || opener == '|' ->
+                case matchAozoraEscapeAt txt of
+                    Just (literalAngle, afterEsc) ->
+                        flushPlain pending (escapeHtmlText literalAngle : go noBouten noAngle noBrace "" afterEsc)
+                    Nothing
+                        | noAngle ->
+                            flushPlain pending (escapeHtmlText (Txt.singleton opener) : go noBouten True noBrace "" restAfterOpener)
+                        | otherwise ->
+                            case matchExplicitAozoraRubyAt txt of
+                                MatchFound (base, reading) afterClose ->
+                                    flushPlain pending (renderHtmlRuby base reading : go noBouten noAngle noBrace "" afterClose)
+                                MatchRejected ->
+                                    flushPlain pending (escapeHtmlText (Txt.singleton opener) : go noBouten noAngle noBrace "" restAfterOpener)
+                                MatchUnclosedEof ->
+                                    flushPlain pending (escapeHtmlText (Txt.singleton opener) : go noBouten True noBrace "" restAfterOpener)
+        Just ('{', restAfterBrace) ->
+            if noBrace
+                then flushPlain pending ("{" : go noBouten noAngle True "" restAfterBrace)
+                else case matchBraceRubyAt txt of
+                    MatchFound (base, reading) afterClose ->
+                        flushPlain pending (renderHtmlRuby base reading : go noBouten noAngle noBrace "" afterClose)
+                    MatchRejected ->
+                        flushPlain pending ("{" : go noBouten noAngle noBrace "" restAfterBrace)
+                    MatchUnclosedEof ->
+                        flushPlain pending ("{" : go noBouten noAngle True "" restAfterBrace)
+        Just (ch, rest) ->
+            let (plain, remTxt) = Txt.break isPlainSpecial rest
+                chunk :: Text
+                chunk = Txt.cons ch plain
+                nextPending :: Text
+                nextPending = pending <> chunk
+                keepLen :: Int
+                keepLen = maxRubyBaseLength + 1
+            in  if Txt.compareLength nextPending 256 == GT
+                    then
+                        let keepTail :: Text
+                            keepTail = Txt.takeEnd keepLen nextPending
+                            flushHead :: Text
+                            flushHead = Txt.dropEnd keepLen nextPending
+                        in  escapeHtmlText flushHead : go noBouten noAngle noBrace keepTail remTxt
+                    else
+                        go noBouten noAngle noBrace nextPending remTxt
+
+    isPlainSpecial :: Char -> Bool
+    isPlainSpecial c = c == '\\' || c == '《' || c == '｜' || c == '|' || c == '{'
+
+wrapStandaloneHtmlDocument :: Text -> Text -> Text
+wrapStandaloneHtmlDocument docTitle bodyHtml =
+    let safeTitle :: Text
+        safeTitle = escapeHtmlText (if Txt.null (Txt.strip docTitle) then "Untitled" else Txt.strip docTitle)
+    in  Txt.concat
+            [ "<!DOCTYPE html>\n<html lang=\"ja\">\n<head>\n<meta charset=\"utf-8\">\n"
+            , "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+            , "<title>", safeTitle, "</title>\n"
+            , "<style>\n"
+            , ":root { color-scheme: light dark; }\n"
+            , "body { max-width: 48rem; margin: 2rem auto; padding: 0 1.25rem; line-height: 1.9; font-family: system-ui, -apple-system, sans-serif; color: #1f2937; background: #ffffff; }\n"
+            , "@media (prefers-color-scheme: dark) { body { color: #e5e7eb; background: #111827; } a { color: #93c5fd; } pre, code { background: #1f2937; } blockquote { border-color: #4b5563; color: #d1d5db; } th, td { border-color: #374151; } }\n"
+            , "h1, h2, h3, h4, h5, h6 { line-height: 1.4; margin-top: 1.6em; }\n"
+            , "p { margin: 0.9em 0; }\n"
+            , "pre { overflow-x: auto; padding: 0.85rem 1rem; border-radius: 6px; background: #f3f4f6; }\n"
+            , "code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; padding: 0.1em 0.3em; border-radius: 4px; background: #f3f4f6; }\n"
+            , "pre code { padding: 0; background: transparent; }\n"
+            , "blockquote { margin: 1em 0; padding: 0.25rem 1rem; border-left: 3px solid #cbd5e1; color: #4b5563; }\n"
+            , "table { border-collapse: collapse; width: 100%; margin: 1em 0; }\n"
+            , "th, td { border: 1px solid #d1d5db; padding: 0.45rem 0.65rem; }\n"
+            , "img { max-width: 100%; height: auto; }\n"
+            , ".tt-md-ruby { ruby-position: over; }\n"
+            , ".tt-md-ruby rt { font-size: 0.58em; line-height: 1.1; }\n"
+            , ".tt-md-bouten { -webkit-text-emphasis: filled dot; text-emphasis: filled dot; -webkit-text-emphasis-position: over right; text-emphasis-position: over right; -webkit-text-emphasis-color: currentColor; text-emphasis-color: currentColor; }\n"
+            , "</style>\n</head>\n<body>\n<main class=\"tt-md-preview\">\n"
+            , bodyHtml
+            , "</main>\n</body>\n</html>\n"
+            ]
+
+renderHtmlRuby :: Text -> Text -> Text
+renderHtmlRuby base reading =
+    "<ruby class=\"tt-md-ruby\">"
+        <> escapeHtmlText base
+        <> "<rp>（</rp><rt>"
+        <> escapeHtmlText reading
+        <> "</rt><rp>）</rp></ruby>"
+
+renderHtmlBouten :: HtmlBoutenStyle -> Text -> Text
+renderHtmlBouten HtmlBoutenCss body =
+    "<span class=\"tt-md-bouten\">" <> escapeHtmlText body <> "</span>"
+renderHtmlBouten HtmlBoutenStrip body =
+    escapeHtmlText body
+renderHtmlBouten HtmlBoutenRubyDots body =
+    Txt.concatMap renderChar body
+  where
+    renderChar :: Char -> Text
+    renderChar ch
+        | Char.isSpace ch = escapeHtmlText (Txt.singleton ch)
+        | otherwise       = renderHtmlRuby (Txt.singleton ch) "・"
+
+renderHtmlBlocksWithSlugs :: HtmlBoutenStyle -> Set Text -> [MarkdownBlock] -> ([Text], Set Text)
+renderHtmlBlocksWithSlugs _ used [] = ([], used)
+renderHtmlBlocksWithSlugs bStyle used (b : bs) =
+    let (h, used1) = renderHtmlBlockWithSlugs bStyle used b
+        (hs, used2) = renderHtmlBlocksWithSlugs bStyle used1 bs
+    in  (h : hs, used2)
+
+renderHtmlBlockWithSlugs :: HtmlBoutenStyle -> Set Text -> MarkdownBlock -> (Text, Set Text)
+renderHtmlBlockWithSlugs bStyle used (MdHeading level inlines) =
+    let (uniqueSlug, nextUsed) = assignUniqueSlug used (inlinesPlainText inlines)
+        safeId :: Text
+        safeId = escapeHtmlText (toHeadingAnchorId uniqueSlug)
+        tagNum :: Text
+        tagNum = Txt.pack (show (max 1 (min 6 level)))
+        inner :: Text
+        inner = Txt.concat (map (renderHtmlInline bStyle) inlines)
+    in  ("<h" <> tagNum <> " id=\"" <> safeId <> "\">" <> inner <> "</h" <> tagNum <> ">\n", nextUsed)
+renderHtmlBlockWithSlugs bStyle used (MdBlockQuote innerBlocks) =
+    let (innerHtmls, nextUsed) = renderHtmlBlocksWithSlugs bStyle used innerBlocks
+    in  ("<blockquote>\n" <> Txt.concat innerHtmls <> "</blockquote>\n", nextUsed)
+renderHtmlBlockWithSlugs bStyle used other =
+    (renderHtmlBlock bStyle other, used)
+
+renderHtmlBlock :: HtmlBoutenStyle -> MarkdownBlock -> Text
+renderHtmlBlock bStyle (MdHeading level inlines) =
+    fst (renderHtmlBlockWithSlugs bStyle Set.empty (MdHeading level inlines))
+renderHtmlBlock bStyle (MdParagraph inlines) =
+    "<p>" <> Txt.concat (map (renderHtmlInline bStyle) inlines) <> "</p>\n"
+renderHtmlBlock _ (MdCodeBlock mLang codeBody) =
+    let langAttr :: Text
+        langAttr = case fmap sanitizeHtmlLangClass mLang of
+            Just cleaned | not (Txt.null cleaned) -> " class=\"language-" <> escapeHtmlText cleaned <> "\""
+            _                                     -> ""
+    in  "<pre><code" <> langAttr <> ">" <> escapeHtmlText codeBody <> "</code></pre>\n"
+renderHtmlBlock bStyle (MdBlockQuote innerBlocks) =
+    "<blockquote>\n" <> Txt.concat (map (renderHtmlBlock bStyle) innerBlocks) <> "</blockquote>\n"
+renderHtmlBlock bStyle (MdUnorderedList items) =
+    "<ul>\n" <> Txt.concat (map (renderHtmlListItem bStyle) items) <> "</ul>\n"
+renderHtmlBlock bStyle (MdOrderedList startNum items) =
+    let startAttr :: Text
+        startAttr = if startNum /= 1 then " start=\"" <> Txt.pack (show startNum) <> "\"" else ""
+    in  "<ol" <> startAttr <> ">\n" <> Txt.concat (map (renderHtmlListItem bStyle) items) <> "</ol>\n"
+renderHtmlBlock bStyle (MdTable aligns headers rows) =
+    let paddedAligns :: [TableAlign]
+        paddedAligns = aligns <> repeat AlignDefault
+
+        alignAttr :: TableAlign -> Text
+        alignAttr AlignDefault = ""
+        alignAttr AlignLeft    = " style=\"text-align:left\""
+        alignAttr AlignCenter  = " style=\"text-align:center\""
+        alignAttr AlignRight   = " style=\"text-align:right\""
+
+        renderCell :: Text -> TableAlign -> [MarkdownInline] -> Text
+        renderCell tag align cellInlines =
+            "<" <> tag <> alignAttr align <> ">"
+                <> Txt.concat (map (renderHtmlInline bStyle) cellInlines)
+                <> "</" <> tag <> ">"
+
+        headerRow :: Text
+        headerRow = "<tr>" <> Txt.concat (zipWith (renderCell "th") paddedAligns headers) <> "</tr>\n"
+
+        bodyRows :: Text
+        bodyRows = Txt.concat
+            [ "<tr>" <> Txt.concat (zipWith (renderCell "td") paddedAligns rowCells) <> "</tr>\n"
+            | rowCells <- rows
+            ]
+    in  "<table>\n<thead>\n" <> headerRow <> "</thead>\n<tbody>\n" <> bodyRows <> "</tbody>\n</table>\n"
+renderHtmlBlock _ MdThematicBreak =
+    "<hr>\n"
+
+renderHtmlListItem :: HtmlBoutenStyle -> ListItem -> Text
+renderHtmlListItem bStyle item =
+    let checkHtml :: Text
+        checkHtml = case item.taskChecked of
+            Nothing    -> ""
+            Just True  -> "<input type=\"checkbox\" checked disabled> "
+            Just False -> "<input type=\"checkbox\" disabled> "
+        inlinesHtml :: Text
+        inlinesHtml = Txt.concat (map (renderHtmlInline bStyle) item.content)
+        childrenHtml :: Text
+        childrenHtml = Txt.concat (map (renderHtmlBlock bStyle) item.children)
+    in  "<li>" <> checkHtml <> inlinesHtml <> childrenHtml <> "</li>\n"
+
+renderHtmlInline :: HtmlBoutenStyle -> MarkdownInline -> Text
+renderHtmlInline _ (InlineText txt) =
+    escapeHtmlText txt
+renderHtmlInline _ (InlineCode codeText) =
+    "<code>" <> escapeHtmlText codeText <> "</code>"
+renderHtmlInline bStyle (InlineEmph inlines) =
+    "<em>" <> Txt.concat (map (renderHtmlInline bStyle) inlines) <> "</em>"
+renderHtmlInline bStyle (InlineStrong inlines) =
+    "<strong>" <> Txt.concat (map (renderHtmlInline bStyle) inlines) <> "</strong>"
+renderHtmlInline bStyle (InlineStrike inlines) =
+    "<del>" <> Txt.concat (map (renderHtmlInline bStyle) inlines) <> "</del>"
+renderHtmlInline bStyle (InlineLink safeUrl labelInlines) =
+    let rawHref :: Text
+        rawHref = toText safeUrl
+        hrefTxt :: Text
+        hrefTxt = case Txt.stripPrefix "#" rawHref of
+            Just frag
+                | not (Txt.null frag) && not (Txt.isPrefixOf headingAnchorPrefix frag) ->
+                    "#" <> toHeadingAnchorId frag
+            _ -> rawHref
+        safeHref :: Text
+        safeHref = escapeHtmlText hrefTxt
+        targetAttrs :: Text
+        targetAttrs =
+            if not (Txt.isPrefixOf "#" hrefTxt) && not (Txt.isPrefixOf "mailto:" (Txt.toLower hrefTxt))
+                then " target=\"_blank\" rel=\"noopener noreferrer\""
+                else ""
+    in  "<a href=\"" <> safeHref <> "\"" <> targetAttrs <> ">"
+            <> Txt.concat (map (renderHtmlInline bStyle) labelInlines)
+            <> "</a>"
+renderHtmlInline _ (InlineImage safeUrl altText) =
+    "<img src=\"" <> escapeHtmlText (toText safeUrl) <> "\" alt=\"" <> escapeHtmlText altText <> "\" referrerpolicy=\"no-referrer\">"
+renderHtmlInline _ (InlineRuby base reading) =
+    renderHtmlRuby base reading
+renderHtmlInline bStyle (InlineBouten body) =
+    renderHtmlBouten bStyle body
+renderHtmlInline _ InlineSoftBreak =
+    " "
+renderHtmlInline _ InlineHardBreak =
+    "<br>\n"
+
+-- | パース済み Markdown AST を外部小説サイト投稿向けのプレーンテキストへ直接シリアライズする。
+-- 見出し記号・強調・リンク URL 等の Markdown 装飾を除去しつつ、
+-- 'MdCodeBlock' / 'InlineCode' 内部の記号は保護し、'InlineRuby' / 'InlineBouten' のみを
+-- 指定 'RubyStyle' および 'BoutenConvertMode' へ変換する。
+renderBlocksAsNovelPlainText :: RubyStyle -> BoutenConvertMode -> [MarkdownBlock] -> Text
+renderBlocksAsNovelPlainText rubyStyle boutenMode blocks =
+    let renderedBlocks :: [Text]
+        renderedBlocks = filter (not . Txt.null) (map renderNovelBlock blocks)
+    in  if null renderedBlocks
+            then ""
+            else Txt.intercalate "\n\n" renderedBlocks <> "\n"
+  where
+    renderNovelBlock :: MarkdownBlock -> Text
+    renderNovelBlock (MdHeading _ inlines)      = renderNovelInlines inlines
+    renderNovelBlock (MdParagraph inlines)      = renderNovelInlines inlines
+    renderNovelBlock (MdCodeBlock _ codeBody)   = codeBody
+    renderNovelBlock (MdBlockQuote innerBlocks) = Txt.intercalate "\n\n" (filter (not . Txt.null) (map renderNovelBlock innerBlocks))
+    renderNovelBlock (MdUnorderedList items)    = Txt.intercalate "\n" (map renderNovelListItem items)
+    renderNovelBlock (MdOrderedList _ items)    = Txt.intercalate "\n" (map renderNovelListItem items)
+    renderNovelBlock (MdTable _ headers rows)   =
+        let renderRow :: [[MarkdownInline]] -> Text
+            renderRow cells = Txt.intercalate "\t" (map renderNovelInlines cells)
+        in  Txt.intercalate "\n" (renderRow headers : map renderRow rows)
+    renderNovelBlock MdThematicBreak            = "―――"
+
+    renderNovelListItem :: ListItem -> Text
+    renderNovelListItem item =
+        let mainTxt :: Text
+            mainTxt = renderNovelInlines item.content
+            childTxt :: Text
+            childTxt = Txt.intercalate "\n" (filter (not . Txt.null) (map renderNovelBlock item.children))
+        in  if Txt.null mainTxt
+                then childTxt
+                else if Txt.null childTxt
+                    then mainTxt
+                    else mainTxt <> "\n" <> childTxt
+
+    isAozoraFamily :: Bool
+    isAozoraFamily = case rubyStyle of
+        RubyMarkdownBrace -> False
+        _                 -> True
+
+    updateOpenPipeForRaw :: Bool -> Text -> Bool
+    updateOpenPipeForRaw = Txt.foldl' stepPipe
+      where
+        stepPipe :: Bool -> Char -> Bool
+        stepPipe cur ch
+            | ch == '｜' || ch == '|' = True
+            | ch == '\n' || ch == '\r' || ch == '《' || ch == '》' || ch == '`' = False
+            | otherwise = cur
+
+    -- 青空系テキスト出力時に、AST 上でリテラルと確定している '《' / '《《' が
+    -- 外部小説サイトで意図せずルビ・傍点化されないよう '｜《' / '｜《《' へ安全にエスケープする。
+    emitEscapedNovelText :: Bool -> Maybe Char -> Text -> (Text, Maybe Char, Bool)
+    emitEscapedNovelText openPipe0 mPrev0 rawTxt
+        | not isAozoraFamily =
+            (rawTxt, maybe mPrev0 (Just . snd) (Txt.unsnoc rawTxt), updateOpenPipeForRaw openPipe0 rawTxt)
+        | otherwise =
+            let (revChunks, finalPrev, finalPipe) = goEsc [] mPrev0 openPipe0 rawTxt
+            in  (Txt.concat (reverse revChunks), finalPrev, finalPipe)
+      where
+        goEsc :: [Text] -> Maybe Char -> Bool -> Text -> ([Text], Maybe Char, Bool)
+        goEsc acc mPrev openPipe remTxt
+            | Txt.null remTxt = (acc, mPrev, openPipe)
+            | otherwise =
+                let (plain, rest) = Txt.break (== '《') remTxt
+                    acc1 :: [Text]
+                    acc1 = if Txt.null plain then acc else plain : acc
+                    mPrev1 :: Maybe Char
+                    mPrev1 = maybe mPrev (Just . snd) (Txt.unsnoc plain)
+                    openPipe1 :: Bool
+                    openPipe1 = updateOpenPipeForRaw openPipe plain
+                in  if Txt.null rest
+                        then (acc1, mPrev1, openPipe1)
+                        else if Txt.isPrefixOf "《《" rest
+                            then goEsc ("｜《《" : acc1) (Just '《') False (Txt.drop 2 rest)
+                            else
+                                let needsEscape :: Bool
+                                    needsEscape = openPipe1 || maybe False isRubyKanjiChar mPrev1
+                                    outAngle :: Text
+                                    outAngle = if needsEscape then "｜《" else "《"
+                                in  goEsc (outAngle : acc1) (Just '《') False (Txt.drop 1 rest)
+
+    renderNovelInlines :: [MarkdownInline] -> Text
+    renderNovelInlines inlines =
+        let (revChunks, _, _) = goInlines inlines ([], Nothing, False)
+        in  Txt.concat (reverse revChunks)
+
+    goInlines :: [MarkdownInline] -> ([Text], Maybe Char, Bool) -> ([Text], Maybe Char, Bool)
+    goInlines [] st = st
+    goInlines (node : rest) (acc, mPrev, openPipe) =
+        let nextSt :: ([Text], Maybe Char, Bool)
+            nextSt = case node of
+                InlineText txt ->
+                    let (outTxt, mPrev', openPipe') = emitEscapedNovelText openPipe mPrev txt
+                    in  (outTxt : acc, mPrev', openPipe')
+                InlineCode codeTxt ->
+                    (codeTxt : acc, maybe mPrev (Just . snd) (Txt.unsnoc codeTxt), updateOpenPipeForRaw openPipe codeTxt)
+                InlineEmph inner ->
+                    goInlines inner (acc, mPrev, openPipe)
+                InlineStrong inner ->
+                    goInlines inner (acc, mPrev, openPipe)
+                InlineStrike inner ->
+                    goInlines inner (acc, mPrev, openPipe)
+                InlineLink _ inner ->
+                    goInlines inner (acc, mPrev, openPipe)
+                InlineImage _ altTxt ->
+                    let (outTxt, mPrev', openPipe') = emitEscapedNovelText openPipe mPrev altTxt
+                    in  (outTxt : acc, mPrev', openPipe')
+                InlineRuby base reading ->
+                    if canFormatRubyInStyle rubyStyle base reading
+                        then
+                            -- 外部小説サイト向けプレーンテキストでは '\' はエスケープ記号ではないため、
+                            -- 直前が '\' であっても通常通りターゲット記法へ変換する
+                            let mPrevForFmt :: Maybe Char
+                                mPrevForFmt = if mPrev == Just '\\' then Nothing else mPrev
+                                outTxt :: Text
+                                outTxt = fromMaybe (base <> "（" <> reading <> "）")
+                                    (formatRubyTokenWith rubyStyle openPipe mPrevForFmt base reading)
+                            in  (outTxt : acc, maybe mPrev (Just . snd) (Txt.unsnoc outTxt), False)
+                        else
+                            -- ターゲット記法で表現不能な禁止文字を含む親文字/読みは壊れた構文を避け安全な括弧表現へ退避する
+                            let (outTxt, mPrev', openPipe') = emitEscapedNovelText openPipe mPrev (base <> "（" <> reading <> "）")
+                            in  (outTxt : acc, mPrev', openPipe')
+                InlineBouten body ->
+                    let mPrevForFmt :: Maybe Char
+                        mPrevForFmt = if mPrev == Just '\\' then Nothing else mPrev
+                        outTxt :: Text
+                        outTxt = formatBoutenTokenWith rubyStyle boutenMode openPipe mPrevForFmt body
+                    in  (outTxt : acc, maybe mPrev (Just . snd) (Txt.unsnoc outTxt), updateOpenPipeForRaw openPipe outTxt)
+                InlineSoftBreak ->
+                    ("\n" : acc, Just '\n', False)
+                InlineHardBreak ->
+                    ("\n" : acc, Just '\n', False)
+        in  goInlines rest nextSt

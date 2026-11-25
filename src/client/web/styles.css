@@ -1078,6 +1078,39 @@ body {
   text-emphasis-color: currentColor;
 }
 
+.tt-export-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.tt-export-checkbox-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.tt-checkbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.tt-checkbox-row input[type="checkbox"] {
+  margin-top: 0.2rem;
+  flex-shrink: 0;
+}
+
+.tt-field-hint {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--tt-muted);
+  line-height: 1.4;
+}
+
 /* Revision History Panel (Mobile-First) */
 .tt-history-open .tt-workspace,
 .tt-extensions-open .tt-workspace {
@@ -2064,6 +2097,7 @@ body {
 
   .tt-modal-card.tt-command-palette,
   .tt-modal-card.tt-account-modal,
+  .tt-modal-card.tt-export-modal,
   .tt-modal-card.tt-merge-modal {
     max-height: calc(var(--tt-viewport-height, 100dvh) - 2rem);
   }

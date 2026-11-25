@@ -190,6 +190,8 @@ data EditorCommand
       -- ^ コマンドパレットの検索入力欄へフォーカスを移す
     | CmdInsertMarkdownSnippet !Text !Text !Bool
       -- ^ Markdown 入力補助スニペットを挿入する (前置テキスト, 後置テキスト, 行頭前置モードか)
+    | CmdInsertRubySnippet !Text !Text !Text
+      -- ^ ルビ入力補助スニペットを挿入する (親文字開始記号, 読み開始記号, 読み終了記号)
     | CmdIndentMore
       -- ^ 選択行のインデントを 1 段深くする
     | CmdIndentLess
@@ -259,6 +261,12 @@ instance ToJSON EditorCommand where
         , "prefix"       Aeson..= prefix
         , "suffix"       Aeson..= suffix
         , "isLinePrefix" Aeson..= isLinePrefix
+        ]
+    toJSON (CmdInsertRubySnippet opener readOpen readClose) = Aeson.object
+        [ "type"      Aeson..= ("insertRubySnippet" :: Text)
+        , "opener"    Aeson..= opener
+        , "readOpen"  Aeson..= readOpen
+        , "readClose" Aeson..= readClose
         ]
     toJSON CmdIndentMore = Aeson.object
         [ "type" Aeson..= ("indentMore" :: Text)

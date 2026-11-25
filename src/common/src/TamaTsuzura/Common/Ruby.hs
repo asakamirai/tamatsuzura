@@ -36,7 +36,9 @@ module TamaTsuzura.Common.Ruby
     , defaultRubyConvertOptions
     , canFormatRubyInStyle
     , formatRubyToken
+    , formatRubyTokenWith
     , formatBoutenToken
+    , formatBoutenTokenWith
     , normalizeRubyText
     , normalizeRubyTextInUtf16Range
     , stripRubyText
@@ -385,6 +387,7 @@ formatRubyTokenWith style hasOpenPipe mPrevChar base reading
 formatBoutenToken :: RubyStyle -> BoutenConvertMode -> Maybe Char -> Text -> Text
 formatBoutenToken rubyStyle' mode = formatBoutenTokenWith rubyStyle' mode False
 
+-- | 先行する未閉鎖パイプ (@hasOpenPipe@) も考慮して傍点本文を指定スタイルへ整形する。
 formatBoutenTokenWith :: RubyStyle -> BoutenConvertMode -> Bool -> Maybe Char -> Text -> Text
 formatBoutenTokenWith rubyStyle' mode initialOpenPipe mPrevChar body = case mode of
     BoutenKeepKakuyomu ->

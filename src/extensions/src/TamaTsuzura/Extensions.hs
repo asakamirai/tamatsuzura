@@ -5,13 +5,15 @@ module TamaTsuzura.Extensions
 
 import           TamaTsuzura.ExtensionApi                  (Extension)
 import           TamaTsuzura.Extensions.MarkdownFormatter  (markdownFormatterExtension)
+import           TamaTsuzura.Extensions.RubyTools          (rubyToolsExtension)
 import           TamaTsuzura.Extensions.TextTransform      (textTransformExtension)
 import           TamaTsuzura.Extensions.TrimTrailingSpaces (trimTrailingSpacesExtension)
 
--- | M5 でクライアントへ同梱提供するすべての標準拡張一覧。
+-- | クライアントへ同梱提供するすべての標準拡張一覧。
 allBundledExtensions :: [Extension]
 allBundledExtensions =
     [ trimTrailingSpacesExtension
     , markdownFormatterExtension
     , textTransformExtension
+    , rubyToolsExtension
     ]

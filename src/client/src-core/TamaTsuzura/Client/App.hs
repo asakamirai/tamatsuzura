@@ -168,13 +168,18 @@ import           TamaTsuzura.Client.EditorBridge
     )
 import qualified TamaTsuzura.Client.Ffi          as Ffi
 import           TamaTsuzura.Client.FileTransfer
-    ( ExportSpec(..)
+    ( ExportBoutenOption(..)
+    , ExportConversionOptions(..)
+    , ExportSpec(..)
+    , ExportTarget(..)
     , FileImportError(..)
     , FilePickResult(..)
     , FileTransferClient(..)
     , ImportedFile(..)
     , browserFileTransferClient
+    , buildConvertedExportSpec
     , buildExportSpec
+    , defaultExportConversionOptions
     , prepareImportedDocumentRequest
     )
 import           TamaTsuzura.Client.I18n
@@ -187,7 +192,7 @@ import           TamaTsuzura.Client.I18n
     , formatValidationError
     , localizeExtensionSummary
     )
-import           TamaTsuzura.Client.Markdown     (MarkdownBlock, parseMarkdown)
+import           TamaTsuzura.Client.Markdown     (HtmlBoutenStyle(..), MarkdownBlock, parseMarkdown)
 import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
     , CachedAuthProfile(..)
@@ -1159,6 +1164,10 @@ data ClientState = ClientState
       -- ^ サーバの @GET /api/health@ が報告する新規登録可否フラグ (既定 'True')
     , accountSettings              :: !AccountSettingsState
       -- ^ アカウント設定モーダル (表示名・パスワード・全端末セッション管理) の状態
+    , exportModalOpen              :: !Bool
+      -- ^ 形式変換エクスポートモーダルを開いているか
+    , exportOptions                :: !ExportConversionOptions
+      -- ^ 形式変換エクスポートモーダルで選択中の出力オプション
     } deriving (Eq, Show)
 
 -- | クライアント MVU ループで処理するアクション。
@@ -1183,6 +1192,8 @@ data ClientAction
       -- ^ エディタ文字サイズの変更
     | ApplyMarkdownSnippet !Text !Text !Bool
       -- ^ Markdown 入力補助バーからスニペット挿入を実行 (前置, 後置, 行頭前置か)
+    | ApplyRubySnippet !Text !Text !Text
+      -- ^ Markdown 入力補助バーからルビスニペット挿入を実行 (親文字開始記号, 読み開始記号, 読み終了記号)
     | EditorIndentMore
       -- ^ 選択行のインデントを 1 段深くする
     | EditorIndentLess
@@ -1403,6 +1414,20 @@ data ClientAction
       -- ^ 孤立ドラフトをローカルから破棄する
     | ExportCurrentDocument
       -- ^ 現在編集中の文書を Markdown またはプレーンテキストとしてダウンロードする
+    | OpenExportModal
+      -- ^ 形式変換エクスポートモーダルを開く
+    | CloseExportModal
+      -- ^ 形式変換エクスポートモーダルを閉じる
+    | SetExportTarget !ExportTarget
+      -- ^ 形式変換エクスポートの出力形式ターゲットを変更する
+    | SetExportBoutenOption !ExportBoutenOption
+      -- ^ 外部小説サイト向けテキスト出力時の傍点変換オプションを変更する
+    | SetExportHtmlBoutenStyle !HtmlBoutenStyle
+      -- ^ HTML 出力時の傍点表現スタイルを変更する
+    | ToggleExportStripMarkdown
+      -- ^ 外部テキスト出力時の Markdown 装飾除去チェックを切り替える
+    | ExecuteConvertedExport
+      -- ^ 形式変換エクスポートモーダルで選択した設定でファイルをダウンロードする
     | ExportFinished !Text !(Either Text ())
       -- ^ エクスポート処理の結果受信 (ファイル名, 成否)
     | RequestImportDocument
@@ -1653,6 +1678,8 @@ initialClientState exts =
             , isNarrowViewport             = False
             , registrationEnabled          = True
             , accountSettings              = emptyAccountSettingsState
+            , exportModalOpen              = False
+            , exportOptions                = defaultExportConversionOptions
             }
   where
     toCatalogEntry :: Extension -> ExtensionCatalogEntry
@@ -1757,6 +1784,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , extensionParams              = Map.empty
     , commandPaletteOpen           = False
     , commandPaletteQuery          = ""
+    , exportModalOpen              = False
     , pendingNavigation            = Nothing
     , pendingNavAfterSave          = Nothing
     , pendingImportDiscardDocId    = Nothing
@@ -2690,6 +2718,7 @@ applyDocumentLoaded msgs reqId result state
                         , extensionsPanelOpen = False
                         , commandPaletteOpen  = False
                         , commandPaletteQuery = ""
+                        , exportModalOpen     = False
                         , mobilePane          = PaneEditor
                         , lastError          = Nothing
                         , statusNotice       = Just msgs.noticeDraftRestored
@@ -2712,6 +2741,7 @@ applyDocumentLoaded msgs reqId result state
                         , extensionsPanelOpen = False
                         , commandPaletteOpen  = False
                         , commandPaletteQuery = ""
+                        , exportModalOpen     = False
                         , mobilePane          = PaneEditor
                         , lastError          = Nothing
                         , statusNotice       = Nothing
@@ -2735,6 +2765,7 @@ applyDocumentLoaded msgs reqId result state
                         , extensionsPanelOpen = False
                         , commandPaletteOpen  = False
                         , commandPaletteQuery = ""
+                        , exportModalOpen     = False
                         , mobilePane          = PaneEditor
                         , lastError          = Nothing
                         , statusNotice       = Nothing
@@ -2757,6 +2788,7 @@ applyDocumentLoaded msgs reqId result state
                         , extensionsPanelOpen = False
                         , commandPaletteOpen  = False
                         , commandPaletteQuery = ""
+                        , exportModalOpen     = False
                         , mobilePane          = PaneEditor
                         , lastError          = Nothing
                         , statusNotice       = Nothing
@@ -2846,6 +2878,7 @@ applyDocumentCreated _ (Right doc) state =
             , extensionsPanelOpen = False
             , commandPaletteOpen  = False
             , commandPaletteQuery = ""
+            , exportModalOpen     = False
             , mobilePane          = PaneEditor
             , lastError          = Nothing
             , statusNotice       = Nothing
@@ -3420,6 +3453,8 @@ requiresPendingBodyFlush action = case action of
     SetEditorViewMode ModePreview   -> True
     SetEditorViewMode ModeSplit     -> True
     ExportCurrentDocument           -> True
+    OpenExportModal                 -> True
+    ExecuteConvertedExport          -> True
     RunExtensionCommand{}           -> True
     UpdateDraftFormat{}             -> True
     ConfirmSaveAndNavigate          -> True
@@ -3471,6 +3506,13 @@ mayAffectPreview action = case action of
     ToggleCommandPalette                  -> False
     CloseCommandPalette                   -> False
     UpdateCommandPaletteQuery{}           -> False
+    OpenExportModal                       -> False
+    CloseExportModal                      -> False
+    SetExportTarget{}                     -> False
+    SetExportBoutenOption{}               -> False
+    SetExportHtmlBoutenStyle{}            -> False
+    ToggleExportStripMarkdown             -> False
+    ExecuteConvertedExport                -> False
     CancelBulkExport                      -> False
     BulkExportPageLoaded{}                -> False
     OfflineBulkExportLoaded{}             -> False
@@ -3504,6 +3546,7 @@ shouldCloseOverflowMenus action = case action of
     EditorEventReceived EvtOpenCommandPalette -> True
     ToggleAccountSettings                     -> True
     ExportCurrentDocument    -> True
+    OpenExportModal          -> True
     SoftDeleteDocument{}     -> True
     RequestPermanentDelete{} -> True
     RefreshAll             -> True
@@ -3516,6 +3559,7 @@ shouldCloseOverflowMenus action = case action of
     EditorUndoClicked      -> True
     EditorRedoClicked      -> True
     ApplyMarkdownSnippet{} -> True
+    ApplyRubySnippet{}     -> True
     RequestStatusFilter{}  -> True
     _                      -> False
 
@@ -3687,6 +3731,10 @@ updateClientCore env action = case action of
         st <- get
         when (canRunMarkdownHelper st) $
             io_ (env.sendEditorCmd (CmdInsertMarkdownSnippet prefix suffix isLinePrefix))
+    ApplyRubySnippet opener readOpen readClose -> do
+        st <- get
+        when (canRunMarkdownHelper st) $
+            io_ (env.sendEditorCmd (CmdInsertRubySnippet opener readOpen readClose))
     EditorIndentMore -> do
         st <- get
         when (canRunMarkdownHelper st) $
@@ -4143,7 +4191,7 @@ updateClientCore env action = case action of
         st <- get
         if isCurrentDocumentDirty st
             then modify (\ s -> s { pendingNavigation = Just NavReturnToList })
-            else modify (\ s -> s { mobilePane = PaneList })
+            else modify (\ s -> s { mobilePane = PaneList, exportModalOpen = False, commandPaletteOpen = False })
     ConfirmDiscardNavigation -> do
         st <- get
         case st.pendingNavigation of
@@ -4495,6 +4543,7 @@ updateClientCore env action = case action of
                 modify $ \ s -> s
                     { commandPaletteOpen  = opening
                     , commandPaletteQuery = ""
+                    , exportModalOpen     = not opening && s.exportModalOpen
                     }
                 when opening (io_ (env.sendEditorCmd CmdFocusCommandPaletteInput))
         _ -> do
@@ -4710,6 +4759,7 @@ updateClientCore env action = case action of
             modify $ \ s -> s
                 { commandPaletteOpen  = opening
                 , commandPaletteQuery = ""
+                , exportModalOpen     = not opening && s.exportModalOpen
                 }
             when opening (io_ (env.sendEditorCmd CmdFocusCommandPaletteInput))
     CloseCommandPalette ->
@@ -5345,6 +5395,7 @@ updateClientCore env action = case action of
                         , canRedo            = False
                         , commandPaletteOpen  = False
                         , commandPaletteQuery = ""
+                        , exportModalOpen     = False
                         , restoredDraftDocId = Just doc.id
                         , staleDraftPrompt   = Nothing
                         , statusNotice       = Just env.messages.noticeDraftRestored
@@ -5438,6 +5489,34 @@ updateClientCore env action = case action of
             Just _  -> do
                 let spec :: ExportSpec
                     spec = buildExportSpec st.draft.titleInput st.draft.body st.draft.format
+                io (ExportFinished spec.fileName <$> env.fileTransfer.exportFile spec)
+    OpenExportModal ->
+        modify $ \ s ->
+            if isJust s.selectedDocument
+                then s
+                    { exportModalOpen     = True
+                    , commandPaletteOpen  = False
+                    , commandPaletteQuery = ""
+                    }
+                else s
+    CloseExportModal ->
+        modify (\ s -> s { exportModalOpen = False })
+    SetExportTarget tgt ->
+        modify (\ s -> s { exportOptions = s.exportOptions { target = tgt } })
+    SetExportBoutenOption bOpt ->
+        modify (\ s -> s { exportOptions = s.exportOptions { boutenOption = bOpt } })
+    SetExportHtmlBoutenStyle hStyle ->
+        modify (\ s -> s { exportOptions = s.exportOptions { htmlBoutenStyle = hStyle } })
+    ToggleExportStripMarkdown ->
+        modify (\ s -> s { exportOptions = s.exportOptions { stripMarkdown = not s.exportOptions.stripMarkdown } })
+    ExecuteConvertedExport -> do
+        st <- get
+        case st.selectedDocument of
+            Nothing -> pure ()
+            Just _  -> do
+                let spec :: ExportSpec
+                    spec = buildConvertedExportSpec st.draft.titleInput st.draft.body st.draft.format st.exportOptions
+                modify (\ s -> s { exportModalOpen = False })
                 io (ExportFinished spec.fileName <$> env.fileTransfer.exportFile spec)
     ExportFinished fileName eRes -> case eRes of
         Right () ->
@@ -7890,6 +7969,7 @@ updateClientCore env action = case action of
                 , extensionsPanelOpen = False
                 , commandPaletteOpen  = False
                 , commandPaletteQuery = ""
+                , exportModalOpen     = False
                 , mobilePane          = PaneList
                 , statusNotice       = Nothing
                 }
@@ -7910,6 +7990,7 @@ updateClientCore env action = case action of
                         , canRedo            = False
                         , commandPaletteOpen  = False
                         , commandPaletteQuery = ""
+                        , exportModalOpen     = False
                         , mobilePane         = PaneList
                         , statusNotice       = Nothing
                         }
@@ -8145,6 +8226,7 @@ updateClientCore env action = case action of
             , extensionsPanelOpen = False
             , commandPaletteOpen  = False
             , commandPaletteQuery = ""
+            , exportModalOpen     = False
             , mobilePane          = PaneEditor
             , lastError           = Nothing
             }
@@ -8924,6 +9006,7 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , extensionParams              = Map.empty
     , commandPaletteOpen           = False
     , commandPaletteQuery          = ""
+    , exportModalOpen              = False
     , pendingNavigation            = Nothing
     , pendingNavAfterSave          = Nothing
     , pendingImportDiscardDocId    = Nothing
@@ -9023,6 +9106,7 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , extensionParams              = Map.empty
     , commandPaletteOpen           = False
     , commandPaletteQuery          = ""
+    , exportModalOpen              = False
     , pendingNavigation            = Nothing
     , pendingNavAfterSave          = Nothing
     , pendingImportDiscardDocId    = Nothing
@@ -9223,6 +9307,7 @@ clearSelectedDocumentState s = clearDirtyFlags s
     , extensionsPanelOpen = False
     , commandPaletteOpen  = False
     , commandPaletteQuery = ""
+    , exportModalOpen     = False
     , searchPanel         = emptySearchPanelState
     }
 

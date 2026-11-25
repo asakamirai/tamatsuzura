@@ -55,6 +55,11 @@ import           TamaTsuzura.Client.App
     )
 import           TamaTsuzura.Client.DraftStorage (DraftSyncState(..), StoredDraft(..))
 import           TamaTsuzura.Client.EditorBridge (EditorStats(..))
+import           TamaTsuzura.Client.FileTransfer
+    ( ExportBoutenOption(..)
+    , ExportConversionOptions(..)
+    , ExportTarget(..)
+    )
 import           TamaTsuzura.Client.I18n
     ( UiMessages(..)
     , formatDocumentFormat
@@ -66,7 +71,7 @@ import           TamaTsuzura.Client.I18n
     , localizeParamLabel
     , localizeParamOptionLabel
     )
-import           TamaTsuzura.Client.Markdown     (MarkdownBlock, parseMarkdown, renderMarkdownBlocks)
+import           TamaTsuzura.Client.Markdown     (HtmlBoutenStyle(..), MarkdownBlock, parseMarkdown, renderMarkdownBlocks)
 import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
     , ConflictKind(..)
@@ -1352,6 +1357,12 @@ viewEditorToolbar msgs state doc =
                                             , HE.onClick ExportCurrentDocument
                                             ]
                                             [ text (ms msgs.actionExport) ]
+                                      , H.button_
+                                            [ HP.type_ "button"
+                                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                            , HE.onClick OpenExportModal
+                                            ]
+                                            [ text (ms msgs.actionExportConverted) ]
                                       ]
                                         <> [ H.button_
                                                 ( [ HP.type_ "button"
@@ -2265,6 +2276,14 @@ viewMarkdownHelperBar msgs =
             [ HP.type_ "button"
             , HP.class_ "tt-btn tt-btn-secondary tt-md-helper-btn"
             , textProp "data-keep-editor-focus" "true"
+            , HE.onClick (ApplyRubySnippet "｜" "《" "》")
+            ]
+            [ text (ms msgs.mdHelperRuby) ]
+        , snippetBtn msgs.mdHelperBouten "《《"   "》》" False
+        , H.button_
+            [ HP.type_ "button"
+            , HP.class_ "tt-btn tt-btn-secondary tt-md-helper-btn"
+            , textProp "data-keep-editor-focus" "true"
             , HE.onClick EditorIndentMore
             ]
             [ text (ms msgs.mdHelperIndent) ]
@@ -2562,7 +2581,175 @@ viewModals msgs state = case state.authState of
             , if state.commandPaletteOpen && isJust state.selectedDocument
                 then viewCommandPaletteModal msgs state
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
+            , if state.exportModalOpen && isJust state.selectedDocument
+                then viewExportModal msgs state.draft.format state.exportOptions
+                else H.div_ [ HP.class_ "tt-slot-empty" ] []
             ]
+
+viewExportModal ::
+       UiMessages
+    -> DocumentFormat
+    -> ExportConversionOptions
+    -> View () () ClientState ClientAction
+viewExportModal msgs docFmt opts =
+    H.div_
+        [ HP.class_ "tt-modal-backdrop"
+        , HP.role_ "dialog"
+        , HP.aria_ "modal" "true"
+        , HP.aria_ "label" (ms msgs.exportModalTitle)
+        ]
+        [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseExportModal ] []
+        , H.div_ [ HP.class_ "tt-modal-card tt-export-modal" ]
+            [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms msgs.exportModalTitle) ]
+            , H.p_ [ HP.class_ "tt-modal-body" ] [ text (ms msgs.exportModalDesc) ]
+            , H.div_ [ HP.class_ "tt-export-form" ]
+                ( [ H.label_ [ HP.class_ "tt-field" ]
+                        [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.exportTargetLabel) ]
+                        , H.select_
+                            [ HP.class_ "tt-select"
+                            , HP.value_ (ms (encodeExportTarget opts.target))
+                            , HE.onChange (SetExportTarget . decodeExportTarget . fromMisoString)
+                            ]
+                            [ targetOpt ExportOriginal      msgs.exportTargetOriginal
+                            , targetOpt ExportHtml          msgs.exportTargetHtml
+                            , targetOpt ExportNarou         msgs.exportTargetNarou
+                            , targetOpt ExportKakuyomu      msgs.exportTargetKakuyomu
+                            , targetOpt ExportAozora        msgs.exportTargetAozora
+                            , targetOpt ExportPlainNoBouten msgs.exportTargetPlainNoBouten
+                            ]
+                        ]
+                  ]
+                    <> [ H.label_ [ HP.class_ "tt-field" ]
+                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.exportHtmlBoutenLabel) ]
+                            , H.select_
+                                [ HP.class_ "tt-select"
+                                , HP.value_ (ms (encodeHtmlBouten opts.htmlBoutenStyle))
+                                , HE.onChange (SetExportHtmlBoutenStyle . decodeHtmlBouten . fromMisoString)
+                                ]
+                                [ htmlBoutenOpt HtmlBoutenCss      msgs.exportHtmlBoutenCss
+                                , htmlBoutenOpt HtmlBoutenRubyDots msgs.exportHtmlBoutenRubyDots
+                                , htmlBoutenOpt HtmlBoutenStrip    msgs.exportHtmlBoutenStrip
+                                ]
+                            ]
+                       | opts.target == ExportHtml
+                       ]
+                    <> [ H.label_ [ HP.class_ "tt-field" ]
+                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.exportBoutenLabel) ]
+                            , H.select_
+                                [ HP.class_ "tt-select"
+                                , HP.value_ (ms (encodeBoutenOption opts.boutenOption))
+                                , HE.onChange (SetExportBoutenOption . decodeBoutenOption . fromMisoString)
+                                ]
+                                [ boutenOpt ExportBoutenPreset     msgs.exportBoutenPreset
+                                , boutenOpt ExportBoutenKakuyomu   msgs.exportBoutenKakuyomu
+                                , boutenOpt ExportBoutenRubyDots   msgs.exportBoutenRubyDots
+                                , boutenOpt ExportBoutenAozoraNote msgs.exportBoutenAozoraNote
+                                , boutenOpt ExportBoutenStrip      msgs.exportBoutenStrip
+                                ]
+                            ]
+                       | isExternalTextTarget opts.target
+                       ]
+                    <> [ H.div_ [ HP.class_ "tt-export-checkbox-wrap" ]
+                            [ H.label_ [ HP.class_ "tt-checkbox-row" ]
+                                [ H.input_
+                                    [ HP.type_ "checkbox"
+                                    , HP.checked_ opts.stripMarkdown
+                                    , HE.onChecked (const ToggleExportStripMarkdown)
+                                    ]
+                                , H.span_ [] [ text (ms msgs.exportStripMarkdownLabel) ]
+                                ]
+                            , H.p_ [ HP.class_ "tt-field-hint" ] [ text (ms msgs.exportStripMarkdownHint) ]
+                            ]
+                       | isExternalTextTarget opts.target && docFmt == FormatMarkdown
+                       ]
+                )
+            , H.div_ [ HP.class_ "tt-modal-actions" ]
+                [ H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ "tt-btn tt-btn-secondary"
+                    , textProp "data-modal-close" "true"
+                    , HE.onClick CloseExportModal
+                    ]
+                    [ text (ms msgs.actionCancel) ]
+                , H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ "tt-btn tt-btn-primary"
+                    , HE.onClick ExecuteConvertedExport
+                    ]
+                    [ text (ms msgs.actionExecuteExport) ]
+                ]
+            ]
+        ]
+  where
+    isExternalTextTarget :: ExportTarget -> Bool
+    isExternalTextTarget ExportOriginal = False
+    isExternalTextTarget ExportHtml     = False
+    isExternalTextTarget _              = True
+
+    targetOpt :: ExportTarget -> Text -> View () () ClientState ClientAction
+    targetOpt tgt lbl =
+        H.option_
+            [ HP.value_ (ms (encodeExportTarget tgt))
+            , HP.selected_ (opts.target == tgt)
+            ]
+            [ text (ms lbl) ]
+
+    htmlBoutenOpt :: HtmlBoutenStyle -> Text -> View () () ClientState ClientAction
+    htmlBoutenOpt st lbl =
+        H.option_
+            [ HP.value_ (ms (encodeHtmlBouten st))
+            , HP.selected_ (opts.htmlBoutenStyle == st)
+            ]
+            [ text (ms lbl) ]
+
+    boutenOpt :: ExportBoutenOption -> Text -> View () () ClientState ClientAction
+    boutenOpt bo lbl =
+        H.option_
+            [ HP.value_ (ms (encodeBoutenOption bo))
+            , HP.selected_ (opts.boutenOption == bo)
+            ]
+            [ text (ms lbl) ]
+
+    encodeExportTarget :: ExportTarget -> Text
+    encodeExportTarget ExportOriginal      = "original"
+    encodeExportTarget ExportHtml          = "html"
+    encodeExportTarget ExportNarou         = "narou"
+    encodeExportTarget ExportKakuyomu      = "kakuyomu"
+    encodeExportTarget ExportAozora        = "aozora"
+    encodeExportTarget ExportPlainNoBouten = "plain_no_bouten"
+
+    decodeExportTarget :: Text -> ExportTarget
+    decodeExportTarget "original"        = ExportOriginal
+    decodeExportTarget "html"            = ExportHtml
+    decodeExportTarget "narou"           = ExportNarou
+    decodeExportTarget "kakuyomu"        = ExportKakuyomu
+    decodeExportTarget "aozora"          = ExportAozora
+    decodeExportTarget "plain_no_bouten" = ExportPlainNoBouten
+    decodeExportTarget _                 = ExportHtml
+
+    encodeHtmlBouten :: HtmlBoutenStyle -> Text
+    encodeHtmlBouten HtmlBoutenCss      = "css"
+    encodeHtmlBouten HtmlBoutenRubyDots = "ruby_dots"
+    encodeHtmlBouten HtmlBoutenStrip    = "strip"
+
+    decodeHtmlBouten :: Text -> HtmlBoutenStyle
+    decodeHtmlBouten "ruby_dots" = HtmlBoutenRubyDots
+    decodeHtmlBouten "strip"     = HtmlBoutenStrip
+    decodeHtmlBouten _           = HtmlBoutenCss
+
+    encodeBoutenOption :: ExportBoutenOption -> Text
+    encodeBoutenOption ExportBoutenPreset     = "preset"
+    encodeBoutenOption ExportBoutenKakuyomu   = "kakuyomu"
+    encodeBoutenOption ExportBoutenRubyDots   = "ruby_dots"
+    encodeBoutenOption ExportBoutenAozoraNote = "aozora_note"
+    encodeBoutenOption ExportBoutenStrip      = "strip"
+
+    decodeBoutenOption :: Text -> ExportBoutenOption
+    decodeBoutenOption "kakuyomu"    = ExportBoutenKakuyomu
+    decodeBoutenOption "ruby_dots"   = ExportBoutenRubyDots
+    decodeBoutenOption "aozora_note" = ExportBoutenAozoraNote
+    decodeBoutenOption "strip"       = ExportBoutenStrip
+    decodeBoutenOption _             = ExportBoutenPreset
 
 viewCommandPaletteModal :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewCommandPaletteModal msgs state =

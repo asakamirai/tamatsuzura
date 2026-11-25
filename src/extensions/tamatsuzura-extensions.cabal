@@ -23,6 +23,7 @@ library
   exposed-modules:
     TamaTsuzura.Extensions
     TamaTsuzura.Extensions.MarkdownFormatter
+    TamaTsuzura.Extensions.RubyTools
     TamaTsuzura.Extensions.TextTransform
     TamaTsuzura.Extensions.TrimTrailingSpaces
   other-modules:

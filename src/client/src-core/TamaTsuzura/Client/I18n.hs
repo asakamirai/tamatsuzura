@@ -323,6 +323,52 @@ data UiMessages = UiMessages
       -- ^ ファイルインポート中ボタンラベル
     , actionExport               :: !Text
       -- ^ ファイルエクスポートボタンラベル
+    , actionExportConverted      :: !Text
+      -- ^ 形式変換エクスポートモーダルを開くボタン
+    , exportModalTitle           :: !Text
+      -- ^ 形式変換エクスポートモーダルの見出し
+    , exportModalDesc            :: !Text
+      -- ^ 形式変換エクスポートモーダルの説明
+    , exportTargetLabel          :: !Text
+      -- ^ 出力形式選択ラベル
+    , exportTargetOriginal       :: !Text
+      -- ^ 原本そのまま出力選択肢
+    , exportTargetHtml           :: !Text
+      -- ^ スタンドアロン HTML 出力選択肢
+    , exportTargetNarou          :: !Text
+      -- ^ 小説家になろう向け出力選択肢
+    , exportTargetKakuyomu       :: !Text
+      -- ^ カクヨム向け出力選択肢
+    , exportTargetAozora         :: !Text
+      -- ^ 青空文庫向け出力選択肢
+    , exportTargetPlainNoBouten  :: !Text
+      -- ^ 汎用テキスト（傍点非対応）出力選択肢
+    , exportBoutenLabel          :: !Text
+      -- ^ テキスト出力時の傍点変換モード選択ラベル
+    , exportBoutenPreset         :: !Text
+      -- ^ 出力先の既定に従う選択肢
+    , exportBoutenKakuyomu       :: !Text
+      -- ^ カクヨム専用傍点記法選択肢
+    , exportBoutenRubyDots       :: !Text
+      -- ^ 1 文字ルビ展開選択肢
+    , exportBoutenAozoraNote     :: !Text
+      -- ^ 青空文庫注記選択肢
+    , exportBoutenStrip          :: !Text
+      -- ^ 傍点除去選択肢
+    , exportHtmlBoutenLabel      :: !Text
+      -- ^ HTML 出力時の傍点表現ラベル
+    , exportHtmlBoutenCss        :: !Text
+      -- ^ CSS 傍点描画選択肢
+    , exportHtmlBoutenRubyDots   :: !Text
+      -- ^ HTML 1 文字ルビ描画選択肢
+    , exportHtmlBoutenStrip      :: !Text
+      -- ^ HTML 傍点除去選択肢
+    , exportStripMarkdownLabel   :: !Text
+      -- ^ Markdown 装飾除去チェックボックスラベル
+    , exportStripMarkdownHint    :: !Text
+      -- ^ Markdown 装飾除去チェックボックス補足
+    , actionExecuteExport        :: !Text
+      -- ^ 変換エクスポート実行ボタン
     , actionDiscardDraft         :: !Text
       -- ^ ローカル未保存ドラフト破棄ボタンラベル
     , actionApplyDraft           :: !Text
@@ -581,6 +627,10 @@ data UiMessages = UiMessages
       -- ^ 引用 入力補助ボタン
     , mdHelperLink               :: !Text
       -- ^ リンク 入力補助ボタン
+    , mdHelperRuby               :: !Text
+      -- ^ ルビ 入力補助ボタン
+    , mdHelperBouten             :: !Text
+      -- ^ 傍点 入力補助ボタン
     , mdHelperIndent             :: !Text
       -- ^ 字下げ 入力補助ボタン
     , mdHelperOutdent            :: !Text
@@ -755,6 +805,50 @@ data UiMessages = UiMessages
       -- ^ normalize-fullwidth-alnum コマンドの説明
     , extTransformCmdAlnumSummary :: !Text
       -- ^ normalize-fullwidth-alnum コマンドの完了通知
+    , extRubyName                 :: !Text
+      -- ^ ルビ・傍点変換拡張: 名称
+    , extRubyDesc                 :: !Text
+      -- ^ ルビ・傍点変換拡張: 説明
+    , extRubyCmdNormLabel         :: !Text
+      -- ^ ルビ・傍点変換拡張: 統一コマンド名
+    , extRubyCmdNormDesc          :: !Text
+      -- ^ ルビ・傍点変換拡張: 統一コマンド説明
+    , extRubyCmdNormSummary       :: !Text
+      -- ^ ルビ・傍点変換拡張: 統一コマンド完了サマリ
+    , extRubyParamStyle           :: !Text
+      -- ^ ルビ・傍点変換拡張: ルビ記法パラメータラベル
+    , extRubyOptAozoraAuto        :: !Text
+      -- ^ ルビ・傍点変換拡張: 青空標準選択肢
+    , extRubyOptAozoraExplicit    :: !Text
+      -- ^ ルビ・傍点変換拡張: 青空明示選択肢
+    , extRubyOptHalfPipe          :: !Text
+      -- ^ ルビ・傍点変換拡張: 半角パイプ選択肢
+    , extRubyOptBrace             :: !Text
+      -- ^ ルビ・傍点変換拡張: Markdown 拡張選択肢
+    , extRubyParamBouten          :: !Text
+      -- ^ ルビ・傍点変換拡張: 傍点変換パラメータラベル
+    , extRubyOptBoutenKeep        :: !Text
+      -- ^ ルビ・傍点変換拡張: カクヨム傍点維持選択肢
+    , extRubyOptBoutenDots        :: !Text
+      -- ^ ルビ・傍点変換拡張: 1 文字ルビ展開選択肢
+    , extRubyOptBoutenNote        :: !Text
+      -- ^ ルビ・傍点変換拡張: 青空傍点注記選択肢
+    , extRubyOptBoutenStrip       :: !Text
+      -- ^ ルビ・傍点変換拡張: 傍点除去選択肢
+    , extRubyCmdStripLabel        :: !Text
+      -- ^ ルビ・傍点変換拡張: 除去コマンド名
+    , extRubyCmdStripDesc         :: !Text
+      -- ^ ルビ・傍点変換拡張: 除去コマンド説明
+    , extRubyCmdStripRubySummary  :: !Text
+      -- ^ ルビ・傍点変換拡張: ルビのみ除去サマリ
+    , extRubyCmdStripAllSummary   :: !Text
+      -- ^ ルビ・傍点変換拡張: ルビ・傍点除去サマリ
+    , extRubyParamStripBouten     :: !Text
+      -- ^ ルビ・傍点変換拡張: 傍点除去パラメータラベル
+    , extRubyOptKeepBouten        :: !Text
+      -- ^ ルビ・傍点変換拡張: 傍点維持選択肢
+    , extRubyOptStripBouten       :: !Text
+      -- ^ ルビ・傍点変換拡張: 傍点も除去選択肢
     , noticeSaved                :: !Text
       -- ^ 保存完了通知
     , noticeMovedToTrash         :: !Text
@@ -1025,6 +1119,29 @@ jaMessages = UiMessages
     , actionImport               = "インポート"
     , actionImporting            = "インポート中..."
     , actionExport               = "エクスポート"
+    , actionExportConverted      = "形式変換出力"
+    , exportModalTitle           = "形式変換エクスポート"
+    , exportModalDesc            = "HTML（ルビ・傍点付き単体ファイル）や小説投稿サイト向けテキストへ変換してダウンロードします。"
+    , exportTargetLabel          = "出力形式"
+    , exportTargetOriginal       = "原本のまま (.md / .txt)"
+    , exportTargetHtml           = "スタンドアロン HTML (.html / ルビ・傍点対応)"
+    , exportTargetNarou          = "小説家になろう向けテキスト (.txt)"
+    , exportTargetKakuyomu       = "カクヨム向けテキスト (.txt)"
+    , exportTargetAozora         = "青空文庫向けテキスト (.txt)"
+    , exportTargetPlainNoBouten  = "汎用テキスト・傍点非対応サイト向け (.txt)"
+    , exportBoutenLabel          = "傍点の出力方法（傍点記法の有無）"
+    , exportBoutenPreset         = "出力先の標準既定に従う"
+    , exportBoutenKakuyomu       = "カクヨム専用記法を維持（《《強調》》）"
+    , exportBoutenRubyDots       = "傍点非対応向け：1文字ずつルビ展開（｜文《・》）"
+    , exportBoutenAozoraNote     = "青空文庫注記へ変換（［＃「…」に傍点］）"
+    , exportBoutenStrip          = "傍点記法を除去して本文のみ出力"
+    , exportHtmlBoutenLabel      = "HTML 傍点の表現方法"
+    , exportHtmlBoutenCss        = "CSS 傍点表示（text-emphasis・推奨）"
+    , exportHtmlBoutenRubyDots   = "1文字ずつルビ要素（<ruby>・</ruby>）"
+    , exportHtmlBoutenStrip      = "傍点装飾なしで本文のみ出力"
+    , exportStripMarkdownLabel   = "Markdown 装飾記号（見出し #・太字 ** 等）を除去してプレーン化する"
+    , exportStripMarkdownHint    = "オフの場合はルビ・傍点記法のみ変換し、他の本文テキストは維持します（コード領域は常に保護）。"
+    , actionExecuteExport        = "変換してダウンロード"
     , actionDiscardDraft         = "ドラフトを破棄"
     , actionApplyDraft           = "ドラフトを適用"
     , actionRecoverOrphanDraft   = "新規文書として復元"
@@ -1154,6 +1271,8 @@ jaMessages = UiMessages
     , mdHelperCode               = "`code`"
     , mdHelperQuote              = "> 引用"
     , mdHelperLink               = "リンク"
+    , mdHelperRuby               = "ルビ"
+    , mdHelperBouten             = "傍点"
     , mdHelperIndent             = "⇥ 字下げ"
     , mdHelperOutdent            = "⇤ 字上げ"
     , actionBulkExport           = "一括保存"
@@ -1233,6 +1352,28 @@ jaMessages = UiMessages
     , extTransformCmdAlnumLabel  = "全角英数を半角へ統一"
     , extTransformCmdAlnumDesc   = "全角の英数字 (０-９, Ａ-Ｚ, ａ-ｚ) と全角スペースを半角へ変換します（選択範囲対応）。"
     , extTransformCmdAlnumSummary = "全角英数字を半角へ統一しました。"
+    , extRubyName                 = "ルビ・傍点変換"
+    , extRubyDesc                 = "ルビ・傍点記法の統一変換や一括除去を行います（コードブロック保護・選択範囲対応）。"
+    , extRubyCmdNormLabel         = "ルビ・傍点記法を統一"
+    , extRubyCmdNormDesc          = "文書または選択範囲内のルビ・傍点記法を指定スタイルへ統一します（コード内は保護）。"
+    , extRubyCmdNormSummary       = "ルビ・傍点記法を統一しました。"
+    , extRubyParamStyle           = "ルビ記法"
+    , extRubyOptAozoraAuto        = "青空標準（漢字省略）"
+    , extRubyOptAozoraExplicit    = "青空明示（常に｜）"
+    , extRubyOptHalfPipe          = "半角パイプ（|親《ルビ》）"
+    , extRubyOptBrace             = "Markdown 拡張（{親|ルビ}）"
+    , extRubyParamBouten          = "傍点の変換"
+    , extRubyOptBoutenKeep        = "カクヨム形式を維持（《《》》）"
+    , extRubyOptBoutenDots        = "1文字ずつルビ化（・）"
+    , extRubyOptBoutenNote        = "青空文庫注記へ変換"
+    , extRubyOptBoutenStrip       = "傍点を除去"
+    , extRubyCmdStripLabel        = "ルビを一括除去"
+    , extRubyCmdStripDesc         = "ルビ記法から読みを取り除き親文字のみ残します（任意で傍点も除去・コード内は保護）。"
+    , extRubyCmdStripRubySummary  = "ルビを除去しました。"
+    , extRubyCmdStripAllSummary   = "ルビと傍点を除去しました。"
+    , extRubyParamStripBouten     = "傍点も除去"
+    , extRubyOptKeepBouten        = "傍点は維持する"
+    , extRubyOptStripBouten       = "傍点も除去する"
     , noticeSaved                = "文書を保存しました。"
     , noticeMovedToTrash         = "文書をゴミ箱へ移動しました。"
     , noticeRestored             = "文書をゴミ箱から復元しました。"
@@ -1337,6 +1478,7 @@ localizeExtensionName msgs meta = case meta.extensionId of
     ExtensionId "trim-trailing-spaces" -> msgs.extTrimName
     ExtensionId "markdown-formatter"   -> msgs.extMdName
     ExtensionId "text-transform"       -> msgs.extTransformName
+    ExtensionId "ruby-tools"           -> msgs.extRubyName
     _                                  -> toText meta.name
 
 -- | 同梱拡張の説明文を 'UiMessages' から解決する (未知の拡張は既定メタデータへフォールバック)。
@@ -1345,6 +1487,7 @@ localizeExtensionDescription msgs meta = case meta.extensionId of
     ExtensionId "trim-trailing-spaces" -> msgs.extTrimDesc
     ExtensionId "markdown-formatter"   -> msgs.extMdDesc
     ExtensionId "text-transform"       -> msgs.extTransformDesc
+    ExtensionId "ruby-tools"           -> msgs.extRubyDesc
     _                                  -> meta.description
 
 -- | 同梱拡張コマンドの表示ラベルを 'UiMessages' から解決する。
@@ -1357,6 +1500,8 @@ localizeCommandLabel msgs extId cmd = case (extId, cmd.commandId) of
     (ExtensionId "text-transform",       CommandId "sort-lines")                -> msgs.extTransformCmdSortLabel
     (ExtensionId "text-transform",       CommandId "dedupe-lines")              -> msgs.extTransformCmdDedupeLabel
     (ExtensionId "text-transform",       CommandId "normalize-fullwidth-alnum") -> msgs.extTransformCmdAlnumLabel
+    (ExtensionId "ruby-tools",           CommandId "normalize-ruby")            -> msgs.extRubyCmdNormLabel
+    (ExtensionId "ruby-tools",           CommandId "strip-ruby")                -> msgs.extRubyCmdStripLabel
     _                                                                           -> toText cmd.label
 
 -- | 同梱拡張コマンドの説明文を 'UiMessages' から解決する。
@@ -1369,6 +1514,8 @@ localizeCommandDescription msgs extId cmd = case (extId, cmd.commandId) of
     (ExtensionId "text-transform",       CommandId "sort-lines")                -> msgs.extTransformCmdSortDesc
     (ExtensionId "text-transform",       CommandId "dedupe-lines")              -> msgs.extTransformCmdDedupeDesc
     (ExtensionId "text-transform",       CommandId "normalize-fullwidth-alnum") -> msgs.extTransformCmdAlnumDesc
+    (ExtensionId "ruby-tools",           CommandId "normalize-ruby")            -> msgs.extRubyCmdNormDesc
+    (ExtensionId "ruby-tools",           CommandId "strip-ruby")                -> msgs.extRubyCmdStripDesc
     _                                                                           -> cmd.description
 
 -- | 同梱拡張パラメータの表示ラベルを 'UiMessages' から解決する。
@@ -1378,21 +1525,34 @@ localizeParamLabel msgs extId cmdId spec = case (extId, cmdId, spec.paramKey) of
     (ExtensionId "markdown-formatter",   CommandId "format-markdown",       "list_marker")     -> msgs.extMdParamMarker
     (ExtensionId "markdown-formatter",   CommandId "insert-toc",            "max_depth")       -> msgs.extMdParamMaxDepth
     (ExtensionId "text-transform",       CommandId "sort-lines",            "order")           -> msgs.extTransformParamOrder
+    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "ruby_style")      -> msgs.extRubyParamStyle
+    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "bouten_mode")     -> msgs.extRubyParamBouten
+    (ExtensionId "ruby-tools",           CommandId "strip-ruby",            "strip_bouten")    -> msgs.extRubyParamStripBouten
     _                                                                                          -> spec.label
 
 -- | 同梱拡張パラメータ選択肢の表示ラベルを 'UiMessages' から解決する。
 localizeParamOptionLabel :: UiMessages -> ExtensionId -> CommandId -> Text -> ExtensionParamOption -> Text
 localizeParamOptionLabel msgs extId cmdId pKey opt = case (extId, cmdId, pKey, opt.value) of
-    (ExtensionId "trim-trailing-spaces", CommandId "normalize-blank-lines", "max_blank_lines", "1")    -> msgs.extTrimOptBlank1
-    (ExtensionId "trim-trailing-spaces", CommandId "normalize-blank-lines", "max_blank_lines", "2")    -> msgs.extTrimOptBlank2
-    (ExtensionId "markdown-formatter",   CommandId "format-markdown",       "list_marker",     "-")    -> msgs.extMdOptHyphen
-    (ExtensionId "markdown-formatter",   CommandId "format-markdown",       "list_marker",     "*")    -> msgs.extMdOptAsterisk
-    (ExtensionId "markdown-formatter",   CommandId "insert-toc",            "max_depth",       "2")    -> msgs.extMdOptDepth2
-    (ExtensionId "markdown-formatter",   CommandId "insert-toc",            "max_depth",       "3")    -> msgs.extMdOptDepth3
-    (ExtensionId "markdown-formatter",   CommandId "insert-toc",            "max_depth",       "4")    -> msgs.extMdOptDepth4
-    (ExtensionId "text-transform",       CommandId "sort-lines",            "order",           "asc")  -> msgs.extTransformOptAsc
-    (ExtensionId "text-transform",       CommandId "sort-lines",            "order",           "desc") -> msgs.extTransformOptDesc
-    _                                                                                                  -> opt.label
+    (ExtensionId "trim-trailing-spaces", CommandId "normalize-blank-lines", "max_blank_lines", "1")                -> msgs.extTrimOptBlank1
+    (ExtensionId "trim-trailing-spaces", CommandId "normalize-blank-lines", "max_blank_lines", "2")                -> msgs.extTrimOptBlank2
+    (ExtensionId "markdown-formatter",   CommandId "format-markdown",       "list_marker",     "-")                -> msgs.extMdOptHyphen
+    (ExtensionId "markdown-formatter",   CommandId "format-markdown",       "list_marker",     "*")                -> msgs.extMdOptAsterisk
+    (ExtensionId "markdown-formatter",   CommandId "insert-toc",            "max_depth",       "2")                -> msgs.extMdOptDepth2
+    (ExtensionId "markdown-formatter",   CommandId "insert-toc",            "max_depth",       "3")                -> msgs.extMdOptDepth3
+    (ExtensionId "markdown-formatter",   CommandId "insert-toc",            "max_depth",       "4")                -> msgs.extMdOptDepth4
+    (ExtensionId "text-transform",       CommandId "sort-lines",            "order",           "asc")              -> msgs.extTransformOptAsc
+    (ExtensionId "text-transform",       CommandId "sort-lines",            "order",           "desc")             -> msgs.extTransformOptDesc
+    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "ruby_style",      "aozora_auto")      -> msgs.extRubyOptAozoraAuto
+    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "ruby_style",      "aozora_explicit")  -> msgs.extRubyOptAozoraExplicit
+    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "ruby_style",      "half_pipe_aozora") -> msgs.extRubyOptHalfPipe
+    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "ruby_style",      "markdown_brace")   -> msgs.extRubyOptBrace
+    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "bouten_mode",     "keep_kakuyomu")    -> msgs.extRubyOptBoutenKeep
+    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "bouten_mode",     "ruby_dots")        -> msgs.extRubyOptBoutenDots
+    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "bouten_mode",     "aozora_note")      -> msgs.extRubyOptBoutenNote
+    (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "bouten_mode",     "strip")            -> msgs.extRubyOptBoutenStrip
+    (ExtensionId "ruby-tools",           CommandId "strip-ruby",            "strip_bouten",    "false")            -> msgs.extRubyOptKeepBouten
+    (ExtensionId "ruby-tools",           CommandId "strip-ruby",            "strip_bouten",    "true")             -> msgs.extRubyOptStripBouten
+    _                                                                                                              -> opt.label
 
 -- | 同梱拡張コマンドの実行完了サマリを 'UiMessages' から解決する。
 localizeExtensionSummary :: UiMessages -> ExtensionId -> CommandId -> Map Text Text -> Maybe Text -> Text
@@ -1407,6 +1567,11 @@ localizeExtensionSummary msgs extId cmdId cmdParams mFallback = case (extId, cmd
             else msgs.extTransformCmdSortAscSummary
     (ExtensionId "text-transform",       CommandId "dedupe-lines")              -> msgs.extTransformCmdDedupeSummary
     (ExtensionId "text-transform",       CommandId "normalize-fullwidth-alnum") -> msgs.extTransformCmdAlnumSummary
+    (ExtensionId "ruby-tools",           CommandId "normalize-ruby")            -> msgs.extRubyCmdNormSummary
+    (ExtensionId "ruby-tools",           CommandId "strip-ruby") ->
+        if Map.lookup "strip_bouten" cmdParams == Just "true"
+            then msgs.extRubyCmdStripAllSummary
+            else msgs.extRubyCmdStripRubySummary
     _                                                                           -> fromMaybe msgs.noticeExtensionApplied mFallback
 
 -- | ドメイン検証エラーをユーザー向けの表示文言へ整形する。

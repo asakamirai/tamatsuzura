@@ -7,6 +7,10 @@
 module TamaTsuzura.Client.FileTransfer
     ( -- * エクスポート・インポート型
       ExportSpec(..)
+    , ExportTarget(..)
+    , ExportBoutenOption(..)
+    , ExportConversionOptions(..)
+    , defaultExportConversionOptions
     , ImportedFile(..)
     , FileImportError(..)
     , FilePickResult(..)
@@ -17,6 +21,9 @@ module TamaTsuzura.Client.FileTransfer
     , sanitizeExportBaseName
     , buildExportFileName
     , buildExportSpec
+    , resolveEffectiveBoutenMode
+    , buildConvertedExportFileName
+    , buildConvertedExportSpec
     , buildBulkExportFileName
     , encodeBulkExportHeader
     , encodeBulkExportDocJson
@@ -46,6 +53,13 @@ import qualified Data.Text                     as Txt
 import qualified Data.Text.Encoding            as TxtEnc
 import           Data.Time.Clock               (UTCTime)
 import           Data.Time.Format              (defaultTimeLocale, formatTime)
+import           TamaTsuzura.Client.Markdown
+    ( HtmlBoutenStyle(..)
+    , parseMarkdown
+    , renderBlocksAsNovelPlainText
+    , renderPlainTextAsHtmlDocument
+    , renderStandaloneHtmlDocument
+    )
 import           TamaTsuzura.Common.Api        (CreateDocumentRequest(..))
 import           TamaTsuzura.Common.Document
     ( Document
@@ -55,6 +69,12 @@ import           TamaTsuzura.Common.Document
     , TagSet
     , mkDocumentTitle
     , validateDocumentBody
+    )
+import           TamaTsuzura.Common.Ruby
+    ( BoutenConvertMode(..)
+    , RubyConvertOptions(..)
+    , RubyStyle(..)
+    , normalizeRubyText
     )
 import           TamaTsuzura.Common.Text       (ToText(..))
 import           TamaTsuzura.Common.Validation
@@ -76,6 +96,57 @@ data ExportSpec = ExportSpec
     , content  :: !Text
       -- ^ UTF-8 本文テキスト
     } deriving (Eq, Show)
+
+-- | 形式変換エクスポートの出力先ターゲット種別。
+data ExportTarget
+    = ExportOriginal
+      -- ^ 原本そのまま (@.md@ / @.txt@)
+    | ExportHtml
+      -- ^ スタンドアロン HTML (@.html@、ルビ・傍点対応)
+    | ExportNarou
+      -- ^ 小説家になろう向けテキスト (@.txt@、既定で傍点を 1 文字ルビ展開)
+    | ExportKakuyomu
+      -- ^ カクヨム向けテキスト (@.txt@、既定で @《《》》@ 維持)
+    | ExportAozora
+      -- ^ 青空文庫向けテキスト (@.txt@、既定で青空傍点注記)
+    | ExportPlainNoBouten
+      -- ^ 傍点記法非対応サイト向け汎用テキスト (@.txt@、既定で傍点除去)
+    deriving (Eq, Ord, Enum, Bounded, Show)
+
+-- | 外部小説サイト向けテキスト出力時の傍点変換オプション。
+data ExportBoutenOption
+    = ExportBoutenPreset
+      -- ^ 選択した出力ターゲットの標準既定に従う
+    | ExportBoutenKakuyomu
+      -- ^ カクヨム専用傍点記法 (@《《強調》》@) を出力
+    | ExportBoutenRubyDots
+      -- ^ 傍点記法非対応サイト向けに 1 文字ずつルビ @・@ へ展開
+    | ExportBoutenAozoraNote
+      -- ^ 青空文庫注記 (@強調［＃「強調」に傍点］@) へ変換
+    | ExportBoutenStrip
+      -- ^ 傍点記法を除去して本文のみ出力 (傍点非対応サイト向け)
+    deriving (Eq, Ord, Enum, Bounded, Show)
+
+-- | 形式変換エクスポートの選択オプション一式。
+data ExportConversionOptions = ExportConversionOptions
+    { target          :: !ExportTarget
+      -- ^ 出力先ターゲット形式
+    , boutenOption    :: !ExportBoutenOption
+      -- ^ テキスト出力時の傍点変換モード (傍点記法の有無へ対応)
+    , htmlBoutenStyle :: !HtmlBoutenStyle
+      -- ^ HTML 出力時の傍点表現スタイル
+    , stripMarkdown   :: !Bool
+      -- ^ 外部テキスト出力時に Markdown 装飾記号を除去するか ('FormatMarkdown' 時のみ有効)
+    } deriving (Eq, Show)
+
+-- | 形式変換エクスポートの既定オプション (HTML スタンドアロン出力・既定傍点・装飾保持)。
+defaultExportConversionOptions :: ExportConversionOptions
+defaultExportConversionOptions = ExportConversionOptions
+    { target          = ExportHtml
+    , boutenOption    = ExportBoutenPreset
+    , htmlBoutenStyle = HtmlBoutenCss
+    , stripMarkdown   = False
+    }
 
 -- | ブラウザのファイル選択から読み込まれたテキストファイル。
 data ImportedFile = ImportedFile
@@ -198,6 +269,95 @@ buildExportSpec titleInput body fmt = ExportSpec
     , mimeType = exportMimeType fmt
     , content  = toText body
     }
+
+-- | 出力ターゲットとユーザー指定の 'ExportBoutenOption' から実効的な 'BoutenConvertMode' を解決する。
+resolveEffectiveBoutenMode :: ExportTarget -> ExportBoutenOption -> BoutenConvertMode
+resolveEffectiveBoutenMode tgt opt = case opt of
+    ExportBoutenKakuyomu   -> BoutenKeepKakuyomu
+    ExportBoutenRubyDots   -> BoutenToRubyDots
+    ExportBoutenAozoraNote -> BoutenToAozoraNote
+    ExportBoutenStrip      -> BoutenStrip
+    ExportBoutenPreset     -> case tgt of
+        ExportNarou         -> BoutenToRubyDots
+        ExportKakuyomu      -> BoutenKeepKakuyomu
+        ExportAozora        -> BoutenToAozoraNote
+        ExportPlainNoBouten -> BoutenStrip
+        ExportOriginal      -> BoutenKeepKakuyomu
+        ExportHtml          -> BoutenKeepKakuyomu
+
+-- | 形式変換エクスポート向けのダウンロードファイル名を生成する。
+buildConvertedExportFileName :: Text -> DocumentFormat -> ExportTarget -> Text
+buildConvertedExportFileName titleInput fmt tgt = case tgt of
+    ExportOriginal ->
+        buildExportFileName titleInput fmt
+    ExportHtml ->
+        base <> ".html"
+    ExportNarou ->
+        base <> "-narou.txt"
+    ExportKakuyomu ->
+        base <> "-kakuyomu.txt"
+    ExportAozora ->
+        base <> "-aozora.txt"
+    ExportPlainNoBouten ->
+        base <> "-plain.txt"
+  where
+    base :: Text
+    base = stripKnownExportSuffix (sanitizeExportBaseName titleInput)
+
+stripKnownExportSuffix :: Text -> Text
+stripKnownExportSuffix name =
+    let lower :: Text
+        lower = Txt.toLower name
+        exts :: [Text]
+        exts = [".markdown", ".md", ".txt", ".html", ".htm"]
+    in  case filter (`Txt.isSuffixOf` lower) exts of
+            (ext : _) ->
+                let trimmed :: Text
+                    trimmed = Txt.take (Txt.length name - Txt.length ext) name
+                in  if Txt.null trimmed then "untitled" else trimmed
+            [] -> name
+
+-- | 指定した 'ExportConversionOptions' に従い、原本・HTML・外部小説サイト向けテキストの 'ExportSpec' を構築する。
+buildConvertedExportSpec ::
+       Text
+    -> DocumentBody
+    -> DocumentFormat
+    -> ExportConversionOptions
+    -> ExportSpec
+buildConvertedExportSpec titleInput body fmt opts = case opts.target of
+    ExportOriginal ->
+        buildExportSpec titleInput body fmt
+    ExportHtml ->
+        let htmlContent :: Text
+            htmlContent = case fmt of
+                FormatMarkdown  -> renderStandaloneHtmlDocument titleInput opts.htmlBoutenStyle (parseMarkdown (toText body))
+                FormatPlainText -> renderPlainTextAsHtmlDocument titleInput opts.htmlBoutenStyle (toText body)
+        in  ExportSpec
+                { fileName = buildConvertedExportFileName titleInput fmt ExportHtml
+                , mimeType = "text/html;charset=utf-8"
+                , content  = htmlContent
+                }
+    tgt ->
+        let effectiveBouten :: BoutenConvertMode
+            effectiveBouten = resolveEffectiveBoutenMode tgt opts.boutenOption
+
+            convertedText :: Text
+            convertedText
+                | opts.stripMarkdown && fmt == FormatMarkdown =
+                    renderBlocksAsNovelPlainText RubyAozoraAuto effectiveBouten (parseMarkdown (toText body))
+                | otherwise =
+                    let convertOpts :: RubyConvertOptions
+                        convertOpts = RubyConvertOptions
+                            { rubyStyle             = RubyAozoraAuto
+                            , boutenMode            = effectiveBouten
+                            , convertBackslashAngle = True
+                            }
+                    in  normalizeRubyText convertOpts (toText body)
+        in  ExportSpec
+                { fileName = buildConvertedExportFileName titleInput fmt tgt
+                , mimeType = "text/plain;charset=utf-8"
+                , content  = convertedText
+                }
 
 -- | 一括エクスポート用の日付付き JSON ファイル名を生成する。
 buildBulkExportFileName :: UTCTime -> Text

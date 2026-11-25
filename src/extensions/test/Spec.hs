@@ -11,6 +11,7 @@ import qualified Data.Set                                  as Set
 import           Data.Text                                 (Text)
 import qualified Data.Text                                 as Txt
 import           TamaTsuzura.Common.Document               (DocumentBody(..), DocumentFormat(..))
+import           TamaTsuzura.Common.Ruby                   (defaultRubyConvertOptions)
 import           TamaTsuzura.Common.Text                   (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId(..)
@@ -28,6 +29,11 @@ import           TamaTsuzura.Extensions.MarkdownFormatter
     ( formatMarkdownBody
     , insertOrUpdateToc
     , markdownFormatterExtension
+    )
+import           TamaTsuzura.Extensions.RubyTools
+    ( normalizeRubyBody
+    , rubyToolsExtension
+    , stripRubyBody
     )
 import           TamaTsuzura.Extensions.TextTransform
     ( dedupeDocumentLines
@@ -50,7 +56,7 @@ spec :: Spec
 spec = do
     describe "allBundledExtensions registry invariants" $
         it "passes validateExtensionRegistry with unique IDs and non-empty commands" $
-            fmap length (validateExtensionRegistry allBundledExtensions) `shouldBe` Right 3
+            fmap length (validateExtensionRegistry allBundledExtensions) `shouldBe` Right 4
 
     describe "trimTrailingSpacesExtension" $ do
         it "removes trailing spaces and tabs, normalizes CRLF, and handles empty/newline boundaries" $ do
@@ -406,6 +412,72 @@ spec = do
                         && sortDocumentLines (sortDocumentLines body) == sortDocumentLines body
                         && dedupeDocumentLines (dedupeDocumentLines body) == dedupeDocumentLines body
                         && normalizeFullwidthAlnum (normalizeFullwidthAlnum body) == normalizeFullwidthAlnum body
+
+    describe "rubyToolsExtension" $ do
+        it "normalizes mixed ruby/bouten styles across both Markdown and PlainText while preserving selection context and code fences" $ do
+            let sample :: DocumentBody
+                sample = DocumentBody "昨日{今日|きょう}と|魔法《マジック》と《《強調》》と`{保護|ほご}`\n```\n{コード|こーど}\n```\n"
+
+                ctxAuto :: ExtensionContext
+                ctxAuto = defaultExtensionContext sample FormatPlainText
+
+                ctxBrace :: ExtensionContext
+                ctxBrace = ctxAuto { params = Map.fromList [("ruby_style", "markdown_brace"), ("bouten_mode", "strip")] }
+
+                ctxNarou :: ExtensionContext
+                ctxNarou = ctxAuto { params = Map.fromList [("ruby_style", "aozora_auto"), ("bouten_mode", "ruby_dots")] }
+
+                ctxAozoraNote :: ExtensionContext
+                ctxAozoraNote = ctxAuto { params = Map.fromList [("ruby_style", "aozora_explicit"), ("bouten_mode", "aozora_note")] }
+
+                ctxHalfPipe :: ExtensionContext
+                ctxHalfPipe = ctxAuto { params = Map.fromList [("ruby_style", "half_pipe_aozora"), ("bouten_mode", "keep_kakuyomu")] }
+
+                ctxIncompat :: ExtensionContext
+                ctxIncompat = (defaultExtensionContext (DocumentBody "｜a{b}《r》") FormatMarkdown)
+                    { params = Map.singleton "ruby_style" "markdown_brace" }
+
+                -- Select only "{今日|きょう}" immediately after kanji "昨日" -> must keep explicit '｜'
+                ctxSel :: ExtensionContext
+                ctxSel = (defaultExtensionContext (DocumentBody "昨日{今日|きょう}と{明日|あした}") FormatMarkdown)
+                    { selection = Just (TextSelection 2 10) }
+
+            fmap (.nextBody) (runExtensionCommand rubyToolsExtension (CommandId "normalize-ruby") ctxAuto)
+                `shouldBe` Right (DocumentBody "昨日｜今日《きょう》と魔法《マジック》と《《強調》》と`{保護|ほご}`\n```\n{コード|こーど}\n```\n")
+            fmap (.nextBody) (runExtensionCommand rubyToolsExtension (CommandId "normalize-ruby") ctxBrace)
+                `shouldBe` Right (DocumentBody "昨日{今日|きょう}と{魔法|マジック}と強調と`{保護|ほご}`\n```\n{コード|こーど}\n```\n")
+            fmap (.nextBody) (runExtensionCommand rubyToolsExtension (CommandId "normalize-ruby") ctxNarou)
+                `shouldBe` Right (DocumentBody "昨日｜今日《きょう》と魔法《マジック》と強《・》調《・》と`{保護|ほご}`\n```\n{コード|こーど}\n```\n")
+            fmap (.nextBody) (runExtensionCommand rubyToolsExtension (CommandId "normalize-ruby") ctxAozoraNote)
+                `shouldBe` Right (DocumentBody "昨日｜今日《きょう》と｜魔法《マジック》と強調［＃「強調」に傍点］と`{保護|ほご}`\n```\n{コード|こーど}\n```\n")
+            fmap (.nextBody) (runExtensionCommand rubyToolsExtension (CommandId "normalize-ruby") ctxHalfPipe)
+                `shouldBe` Right (DocumentBody "昨日|今日《きょう》と|魔法《マジック》と《《強調》》と`{保護|ほご}`\n```\n{コード|こーど}\n```\n")
+            fmap (.nextBody) (runExtensionCommand rubyToolsExtension (CommandId "normalize-ruby") ctxIncompat)
+                `shouldBe` Right (DocumentBody "｜a{b}《r》")
+            runExtensionCommand rubyToolsExtension (CommandId "normalize-ruby") ctxSel
+                `shouldBe` Right ExtensionResult
+                    { nextBody      = DocumentBody "昨日｜今日《きょう》と{明日|あした}"
+                    , summary       = Just "ルビ・傍点記法を統一しました。"
+                    , nextSelection = Just (TextSelection 2 10)
+                    }
+
+        it "strips ruby with optional bouten stripping while keeping code spans protected" $ do
+            let input :: DocumentBody
+                input = DocumentBody "｜漢字《かんじ》と{東京|とうきょう}と《《強調》》と`{保護|ほご}`"
+
+                ctxKeepBouten :: ExtensionContext
+                ctxKeepBouten = defaultExtensionContext input FormatMarkdown
+
+                ctxStripAll :: ExtensionContext
+                ctxStripAll = ctxKeepBouten { params = Map.singleton "strip_bouten" "true" }
+
+            fmap (.nextBody) (runExtensionCommand rubyToolsExtension (CommandId "strip-ruby") ctxKeepBouten)
+                `shouldBe` Right (DocumentBody "漢字と東京と《《強調》》と`{保護|ほご}`")
+            fmap (.nextBody) (runExtensionCommand rubyToolsExtension (CommandId "strip-ruby") ctxStripAll)
+                `shouldBe` Right (DocumentBody "漢字と東京と強調と`{保護|ほご}`")
+            fst (stripRubyBody True Nothing input) `shouldBe` DocumentBody "漢字と東京と強調と`{保護|ほご}`"
+            fst (normalizeRubyBody defaultRubyConvertOptions Nothing (DocumentBody "{東京|とうきょう}"))
+                `shouldBe` DocumentBody "東京《とうきょう》"
 
 isCommandFailed :: Either ExtensionError ExtensionResult -> Bool
 isCommandFailed (Left ExtensionCommandFailed{}) = True

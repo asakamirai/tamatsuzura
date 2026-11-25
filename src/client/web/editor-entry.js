@@ -1246,6 +1246,26 @@ class TamaTsuzuraEditorManager {
           this.view.focus();
         }
         break;
+      case "insertRubySnippet":
+        if (this.view && !this.currentReadOnly) {
+          const opener = typeof cmd.opener === "string" ? cmd.opener : "｜";
+          const readOpen = typeof cmd.readOpen === "string" ? cmd.readOpen : "《";
+          const readClose = typeof cmd.readClose === "string" ? cmd.readClose : "》";
+          const state = this.view.state;
+          const sel = state.selection.main;
+          const selectedText = state.sliceDoc(sel.from, sel.to);
+          const insertText = opener + selectedText + readOpen + readClose;
+          const caretPos = selectedText.length > 0
+            ? sel.from + opener.length + selectedText.length + readOpen.length
+            : sel.from + opener.length;
+          this.view.dispatch({
+            changes: { from: sel.from, to: sel.to, insert: insertText },
+            selection: { anchor: caretPos, head: caretPos },
+            scrollIntoView: true,
+          });
+          this.view.focus();
+        }
+        break;
       case "indentMore":
         if (this.view && !this.currentReadOnly) {
           indentMore(this.view);
