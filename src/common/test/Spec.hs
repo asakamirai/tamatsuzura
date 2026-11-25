@@ -156,6 +156,25 @@ import           TamaTsuzura.Common.Revision
     , revisionContentCanonicalText
     , toRevisionSummary
     )
+import           TamaTsuzura.Common.Ruby
+    ( BoutenConvertMode(..)
+    , MatchOutcome(..)
+    , RubyConvertOptions(..)
+    , RubyStyle(..)
+    , defaultRubyConvertOptions
+    , formatBoutenToken
+    , formatRubyToken
+    , isRubyKanjiChar
+    , matchAozoraEscapeAt
+    , matchBoutenAt
+    , matchBraceRubyAt
+    , matchExplicitAozoraRubyAt
+    , matchKanjiShorthandRubyAt
+    , normalizeRubyText
+    , normalizeRubyTextInUtf16Range
+    , stripRubyText
+    , stripRubyTextInUtf16Range
+    )
 import           TamaTsuzura.Common.Text
     ( ToText(..)
     , assignUniqueSlug
@@ -1793,9 +1812,13 @@ spec = do
                 `shouldBe` "See https://example.com/path_(1). and *lit* and `code`"
             stripInlineMarkdownForSlug "日本語_テスト_文字列 と foo_bar_baz"
                 `shouldBe` "日本語テスト文字列 と foo_bar_baz"
+            stripInlineMarkdownForSlug "第一章 ｜序曲《プロローグ》 と 漢字《かんじ》 と {東京|とうきょう} と 《《強調》》"
+                `shouldBe` "第一章 序曲 と 漢字 と 東京 と 強調"
+            stripInlineMarkdownForSlug "漢字｜《カッコ》 と ｜《《非傍点》》 と 漢字\\《抑止》"
+                `shouldBe` "漢字《カッコ》 と 《《非傍点》》 と 漢字《抑止》"
 
         it "satisfies toHeadingAnchorId idempotency and stripInlineMarkdownForSlug safety (QuickCheck)" $
-            forAll (listOf (elements ("abc日本語 123*_~`[]()<>\\!:/.-" :: [Char]))) $ \ rawChars ->
+            forAll (listOf (elements ("abc日本語漢字々 123*_~`[]()<>\\!:/.-｜|《》{}" :: [Char]))) $ \ rawChars ->
                 let rawTxt :: Text
                     rawTxt = Txt.pack rawChars
                     stripped :: Text
@@ -1809,3 +1832,182 @@ spec = do
                         && not (Txt.null slug)
                         && not (Txt.any Char.isControl anchorId)
                         && not (Txt.any Char.isSpace anchorId)
+
+    describe "Ruby and bouten pure core (TamaTsuzura.Common.Ruby)" $ do
+        it "classifies BMP, supplementary CJK kanji, and idiomatic symbols accurately" $ do
+            isRubyKanjiChar '漢' `shouldBe` True
+            isRubyKanjiChar '々' `shouldBe` True
+            isRubyKanjiChar '〆' `shouldBe` True
+            isRubyKanjiChar '〇' `shouldBe` True
+            isRubyKanjiChar 'ヶ' `shouldBe` True
+            isRubyKanjiChar 'ヵ' `shouldBe` True
+            isRubyKanjiChar '\x2000B' `shouldBe` True  -- CJK Ext B
+            isRubyKanjiChar '\x2EBF0' `shouldBe` True  -- CJK Ext I
+            isRubyKanjiChar '\x30000' `shouldBe` True  -- CJK Ext G
+            isRubyKanjiChar 'あ' `shouldBe` False
+            isRubyKanjiChar 'ア' `shouldBe` False
+            isRubyKanjiChar 'A' `shouldBe` False
+
+        it "validates low-level bouten, escape, explicit ruby, brace ruby, and kanji shorthand matchers" $ do
+            matchBoutenAt "《《強調》》後" `shouldBe` MatchFound "強調" "後"
+            matchBoutenAt "《《   》》" `shouldBe` MatchRejected
+            matchBoutenAt "《《《強調》》》" `shouldBe` MatchRejected
+            matchBoutenAt "《《未閉鎖" `shouldBe` MatchUnclosedEof
+
+            matchAozoraEscapeAt "｜《カッコ》" `shouldBe` Just ("《", "カッコ》")
+            matchAozoraEscapeAt "|《《傍点抑止》》" `shouldBe` Just ("《《", "傍点抑止》》")
+            matchAozoraEscapeAt "｜《未閉鎖" `shouldBe` Just ("《", "未閉鎖")
+
+            matchExplicitAozoraRubyAt "｜親文字《ルビ》後" `shouldBe` MatchFound ("親文字", "ルビ") "後"
+            matchExplicitAozoraRubyAt "|親文字《ルビ》後" `shouldBe` MatchFound ("親文字", "ルビ") "後"
+            matchExplicitAozoraRubyAt "| 《注記》" `shouldBe` MatchRejected
+            matchExplicitAozoraRubyAt ("｜" <> Txt.replicate 64 "漢" <> "《" <> Txt.replicate 128 "あ" <> "》")
+                `shouldBe` MatchFound (Txt.replicate 64 "漢", Txt.replicate 128 "あ") ""
+            matchExplicitAozoraRubyAt ("｜" <> Txt.replicate 65 "漢" <> "《r》") `shouldBe` MatchRejected
+            matchExplicitAozoraRubyAt ("｜漢《" <> Txt.replicate 129 "あ" <> "》") `shouldBe` MatchRejected
+
+            matchBraceRubyAt "{東京|とうきょう}後" `shouldBe` MatchFound ("東京", "とうきょう") "後"
+            matchBraceRubyAt "{a|b|c}" `shouldBe` MatchRejected
+            matchBraceRubyAt "{ |r}" `shouldBe` MatchRejected
+            matchBraceRubyAt "{b| }" `shouldBe` MatchRejected
+
+            matchKanjiShorthandRubyAt "これは漢字" "《かんじ》です"
+                `shouldBe` MatchFound ("これは", "漢字", "かんじ") "です"
+            matchKanjiShorthandRubyAt "これはかな" "《ルビ》"
+                `shouldBe` MatchRejected
+            matchKanjiShorthandRubyAt (Txt.replicate 65 "漢") "《かん》"
+                `shouldBe` MatchRejected
+
+        it "normalizes mixed ruby/bouten styles, falls back on incompatible characters, and converts backslash escapes on request" $ do
+            let sample :: Text
+                sample = "｜漢字《かんじ》と|魔法《マジック》と{超電磁砲|レールガン}と昨日｜今日《きょう》と《《強調》》"
+            normalizeRubyText defaultRubyConvertOptions sample
+                `shouldBe` "漢字《かんじ》と魔法《マジック》と超電磁砲《レールガン》と昨日｜今日《きょう》と《《強調》》"
+            normalizeRubyText (defaultRubyConvertOptions { rubyStyle = RubyAozoraExplicit }) sample
+                `shouldBe` "｜漢字《かんじ》と｜魔法《マジック》と｜超電磁砲《レールガン》と昨日｜今日《きょう》と《《強調》》"
+            normalizeRubyText (defaultRubyConvertOptions { rubyStyle = RubyHalfPipeAozora }) sample
+                `shouldBe` "|漢字《かんじ》と|魔法《マジック》と|超電磁砲《レールガン》と昨日|今日《きょう》と《《強調》》"
+            normalizeRubyText (defaultRubyConvertOptions { rubyStyle = RubyMarkdownBrace }) sample
+                `shouldBe` "{漢字|かんじ}と{魔法|マジック}と{超電磁砲|レールガン}と昨日{今日|きょう}と《《強調》》"
+
+            -- Bouten modes (including idempotent RubyAozoraAuto + BoutenToRubyDots)
+            let narouOpts :: RubyConvertOptions
+                narouOpts = RubyConvertOptions RubyAozoraAuto BoutenToRubyDots True
+            normalizeRubyText narouOpts "前《《強調》》と漢字\\《カッコ》"
+                `shouldBe` "前｜強《・》調《・》と漢字｜《カッコ》"
+            normalizeRubyText narouOpts (normalizeRubyText narouOpts "前《《強調》》と漢字\\《カッコ》")
+                `shouldBe` "前｜強《・》調《・》と漢字｜《カッコ》"
+
+            normalizeRubyText (defaultRubyConvertOptions { boutenMode = BoutenToAozoraNote }) "これは《《強調》》です"
+                `shouldBe` "これは強調［＃「強調」に傍点］です"
+            normalizeRubyText (defaultRubyConvertOptions { boutenMode = BoutenStrip }) "これは《《強調》》です"
+                `shouldBe` "これは強調です"
+
+            -- Incompatible characters fall back safely instead of producing invalid syntax
+            normalizeRubyText (defaultRubyConvertOptions { rubyStyle = RubyMarkdownBrace }) "｜a{b}《r》"
+                `shouldBe` "｜a{b}《r》"
+            normalizeRubyText (defaultRubyConvertOptions { rubyStyle = RubyAozoraExplicit }) "{a｜b|r}"
+                `shouldBe` "{a｜b|r}"
+            -- BoutenToRubyDots skips spaces and forbidden base characters for target style
+            formatBoutenToken RubyMarkdownBrace BoutenToRubyDots Nothing "a b|"
+                `shouldBe` "{a|・} {b|・}|"
+            formatRubyToken RubyAozoraAuto (Just '昨') "今日" "きょう"
+                `shouldBe` Just "｜今日《きょう》"
+
+            -- Code fences and inline code spans are strictly protected
+            let withCode :: Text
+                withCode = Txt.unlines
+                    [ "本文 {漢字|かんじ} と `{保護|ほご}`"
+                    , "```"
+                    , "{コード内|こーどない} 《《保護》》 漢字\\《保護》"
+                    , "```"
+                    , "後続 {東京|とうきょう}"
+                    ]
+            normalizeRubyText narouOpts withCode
+                `shouldBe` Txt.unlines
+                    [ "本文 漢字《かんじ》 と `{保護|ほご}`"
+                    , "```"
+                    , "{コード内|こーどない} 《《保護》》 漢字\\《保護》"
+                    , "```"
+                    , "後続 東京《とうきょう》"
+                    ]
+
+        it "preserves full-document context (preceding kanji, UTF-16 offsets, code fences) for selection-range transforms and stripping" $ do
+            -- Selecting only "{今日|きょう}" immediately after kanji "昨日" preserves explicit "｜" under RubyAozoraAuto
+            let txt1 :: Text
+                txt1 = "昨日{今日|きょう}と{明日|あした}"
+                (res1, mNextSel1) = normalizeRubyTextInUtf16Range defaultRubyConvertOptions (Just (2, 10)) txt1
+            res1 `shouldBe` "昨日｜今日《きょう》と{明日|あした}"
+            mNextSel1 `shouldBe` Just (2, 10)
+
+            -- UTF-16 surrogate pair (emoji = 2 code units) before selection
+            let txtEmoji :: Text
+                txtEmoji = "📝{漢字|かんじ}"
+                (resEmoji, mSelEmoji) = normalizeRubyTextInUtf16Range defaultRubyConvertOptions (Just (2, 10)) txtEmoji
+            resEmoji `shouldBe` "📝漢字《かんじ》"
+            mSelEmoji `shouldBe` Just (2, 9)
+
+            -- Selection inside fenced code block stays protected
+            let fenced :: Text
+                fenced = "```\n{保護|ほご}\n```\n"
+                (resFenced, _) = normalizeRubyTextInUtf16Range defaultRubyConvertOptions (Just (4, 11)) fenced
+            resFenced `shouldBe` fenced
+
+            -- Stripping ruby with/without bouten
+            stripRubyText False "｜漢字《かんじ》と{東京|とうきょう}と《《強調》》と`{残す|のこす}`"
+                `shouldBe` "漢字と東京と《《強調》》と`{残す|のこす}`"
+            stripRubyText True "｜漢字《かんじ》と{東京|とうきょう}と《《強調》》"
+                `shouldBe` "漢字と東京と強調"
+            let (strippedSel, mStrippedRange) = stripRubyTextInUtf16Range False (Just (0, 8)) "{漢字|かんじ}{東京|とうきょう}"
+            strippedSel `shouldBe` "漢字{東京|とうきょう}"
+            mStrippedRange `shouldBe` Just (0, 2)
+
+        it "preserves meaning and idempotency after open pipes, escaped backslash pairs, and over-64-char unclosed openers" $ do
+            -- Preceding unclosed pipe must prevent RubyAozoraAuto from omitting explicit '｜'
+            normalizeRubyText defaultRubyConvertOptions "|あ{漢字|かんじ}"
+                `shouldBe` "|あ｜漢字《かんじ》"
+            normalizeRubyText defaultRubyConvertOptions "|あ｜漢字《かんじ》"
+                `shouldBe` "|あ｜漢字《かんじ》"
+            let dotOpts :: RubyConvertOptions
+                dotOpts = defaultRubyConvertOptions { boutenMode = BoutenToRubyDots }
+            normalizeRubyText dotOpts "|あ《《強》》" `shouldBe` "|あ｜強《・》"
+            normalizeRubyText dotOpts "《《| 漢》》" `shouldBe` "| ｜漢《・》"
+            formatBoutenToken RubyAozoraAuto BoutenToRubyDots Nothing "| 漢" `shouldBe` "| ｜漢《・》"
+
+            -- Self-contained escaped backslash pair "\\" must not suppress following ruby/bouten formatting
+            normalizeRubyText dotOpts "\\\\《《あ》》" `shouldBe` "\\\\｜あ《・》"
+            normalizeRubyText (dotOpts { rubyStyle = RubyAozoraExplicit }) "\\\\《《強調》》"
+                `shouldBe` "\\\\｜強《・》｜調《・》"
+            normalizeRubyText (defaultRubyConvertOptions { rubyStyle = RubyMarkdownBrace }) "\\\\｜漢字《かんじ》"
+                `shouldBe` "\\\\{漢字|かんじ}"
+
+            -- Over-64-char unclosed openers must not suppress subsequent valid ruby tokens
+            let longPrefixPipe :: Text
+                longPrefixPipe = "｜" <> Txt.replicate 70 "a" <> "{漢字|かんじ}"
+                longPrefixBrace :: Text
+                longPrefixBrace = "{" <> Txt.replicate 70 "a" <> "{漢字|かんじ}"
+            normalizeRubyText defaultRubyConvertOptions longPrefixPipe
+                `shouldBe` ("｜" <> Txt.replicate 70 "a" <> "｜漢字《かんじ》")
+            normalizeRubyText defaultRubyConvertOptions longPrefixBrace
+                `shouldBe` ("{" <> Txt.replicate 70 "a" <> "漢字《かんじ》")
+
+            -- Linear-time stress check on hostile long unclosed pipe runs and dense ruby lines
+            let hostilePipes :: Text
+                hostilePipes = Txt.replicate 500 ("｜" <> Txt.replicate 70 "a")
+                denseRuby :: Text
+                denseRuby = Txt.replicate 1000 "{漢|a}"
+            normalizeRubyText defaultRubyConvertOptions hostilePipes `shouldBe` hostilePipes
+            normalizeRubyText defaultRubyConvertOptions denseRuby `shouldBe` Txt.replicate 1000 "漢《a》"
+
+        it "satisfies strict idempotency for normalizeRubyText across all RubyStyle, BoutenConvertMode, and backslash-escape combinations (QuickCheck)" $
+            forAll (listOf (elements ("漢字々あa 1｜|《》{}\\_`*\n" :: [Char]))) $ \ rawChars ->
+                let txt :: Text
+                    txt = Txt.pack rawChars
+                    allOpts :: [RubyConvertOptions]
+                    allOpts =
+                        [ RubyConvertOptions st bm convBs
+                        | st     <- [minBound .. maxBound]
+                        , bm     <- [minBound .. maxBound]
+                        , convBs <- [False, True]
+                        ]
+                in  all (\ opts -> let once = normalizeRubyText opts txt in normalizeRubyText opts once == once) allOpts

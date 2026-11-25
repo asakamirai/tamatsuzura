@@ -34,6 +34,16 @@ import qualified Miso.Html.Element       as H
 import qualified Miso.Html.Property      as HP
 import qualified Miso.Property           as MP
 import           Miso.String             (ms)
+import           TamaTsuzura.Common.Ruby
+    ( MatchOutcome(..)
+    , isRubyEscapeChar
+    , matchAozoraEscapeAt
+    , matchBoutenAt
+    , matchBraceRubyAt
+    , matchExplicitAozoraRubyAt
+    , matchKanjiShorthandRubyAt
+    , maxRubyBaseLength
+    )
 import           TamaTsuzura.Common.Text
     ( ToText(..)
     , assignUniqueSlug
@@ -126,6 +136,10 @@ data MarkdownInline
       -- ^ 安全なハイパーリンク
     | InlineImage !SafeUrl !Text
       -- ^ 安全な画像 (URL, 代替テキスト)
+    | InlineRuby !Text !Text
+      -- ^ ルビ (親文字, ルビ読み)
+    | InlineBouten !Text
+      -- ^ 傍点 (強調本文)
     | InlineSoftBreak
       -- ^ 段落内の通常改行
     | InlineHardBreak
@@ -308,7 +322,7 @@ stripQuotePrefix line =
 parseTableStart :: Text -> [Text] -> Maybe ([[MarkdownInline]], [TableAlign], [Text])
 parseTableStart _ [] = Nothing
 parseTableStart headerLine (sepLine : rest)
-    | not (Txt.any (== '|') headerLine) = Nothing
+    | not (hasUnescapedTablePipe headerLine) = Nothing
     | otherwise = do
         aligns <- parseTableSeparator sepLine
         let headerCellsRaw :: [Text]
@@ -356,9 +370,51 @@ isTableRowLine line =
     let trimmed :: Text
         trimmed = Txt.strip line
     in  not (Txt.null trimmed)
-            && Txt.any (== '|') trimmed
+            && hasUnescapedTablePipe trimmed
             && not (isThematicBreak line)
             && not (isBlockQuoteLine line)
+
+-- | コードスパンおよび有効な @{親文字|ルビ}@ の外側に未エスケープの半角 @|@ が存在するか判定する。
+-- GFM テーブル直後に空行なしで @{東京|とうきょう}です@ 等が続いた場合の誤吸収を防止する。
+hasUnescapedTablePipe :: Text -> Bool
+hasUnescapedTablePipe = go 0
+  where
+    go :: Int -> Text -> Bool
+    go codeTicks remaining =
+        let (_, rest) = Txt.break isTableSpecial remaining
+        in  case Txt.uncons rest of
+                Nothing -> False
+                Just ('`', _) ->
+                    let (ticks, afterTicks) = Txt.span (== '`') rest
+                        tLen :: Int
+                        tLen = Txt.length ticks
+                        nextTicks :: Int
+                        nextTicks
+                            | codeTicks == 0    = tLen
+                            | tLen == codeTicks = 0
+                            | otherwise         = codeTicks
+                    in  go nextTicks afterTicks
+                Just ('|', afterPipe)
+                    | codeTicks == 0 -> True
+                    | otherwise      -> go codeTicks afterPipe
+                Just ('{', afterBrace)
+                    | codeTicks == 0 ->
+                        case matchBraceRubyAt rest of
+                            MatchFound _ afterClose -> go codeTicks afterClose
+                            _                       -> go codeTicks afterBrace
+                    | otherwise ->
+                        go codeTicks afterBrace
+                Just ('\\', afterSlash)
+                    | codeTicks > 0 -> go codeTicks afterSlash
+                    | otherwise ->
+                        case Txt.uncons afterSlash of
+                            Nothing         -> False
+                            Just (_, rest2) -> go codeTicks rest2
+                Just (_, afterCh) ->
+                    go codeTicks afterCh
+
+    isTableSpecial :: Char -> Bool
+    isTableSpecial c = c == '|' || c == '\\' || c == '`' || c == '{'
 
 splitTableRow :: Text -> [Text]
 splitTableRow line =
@@ -372,8 +428,10 @@ splitTableRow line =
         withoutTrailing = fromMaybe withoutLeading (Txt.stripSuffix "|" withoutLeading)
     in  map Txt.strip (splitUnescapedPipe withoutTrailing)
 
--- | O(n) で未エスケープかつコードスパン外の @|@ によりテーブル行を分割する。
--- バッククォートで囲まれたインラインコード内の @|@ はセル区切りとして扱わない。
+-- | O(n) で未エスケープかつコードスパン・@{親文字|ルビ}@ 外の @|@ によりテーブル行を分割する。
+-- バッククォートで囲まれたインラインコード内および有効な @{親文字|ルビ}@ 内の @|@ はセル区切りとして扱わない。
+-- また、コードスパン外の @\\|@ はバックスラッシュを保持したまま 'parseInlines' へ渡し、
+-- テーブル内でのエスケープされた @\\|親《ルビ》@ 等の誤ルビ化を防ぐ。
 splitUnescapedPipe :: Text -> [Text]
 splitUnescapedPipe = go 0 []
   where
@@ -396,6 +454,17 @@ splitUnescapedPipe = go 0 []
                             | tLen == codeTicks = 0
                             | otherwise         = codeTicks
                     in  go nextTicks (ticks : chunks1) afterTicks
+                Just ('{', afterBrace)
+                    | codeTicks == 0 ->
+                        case matchBraceRubyAt rest of
+                            MatchFound (base, reading) afterClose ->
+                                let rawRuby :: Text
+                                    rawRuby = "{" <> base <> "|" <> reading <> "}"
+                                in  go codeTicks (rawRuby : chunks1) afterClose
+                            _ ->
+                                go codeTicks ("{" : chunks1) afterBrace
+                    | otherwise ->
+                        go codeTicks ("{" : chunks1) afterBrace
                 Just ('|', afterPipe)
                     | codeTicks == 0 ->
                         Txt.concat (reverse chunks1) : go 0 [] afterPipe
@@ -408,15 +477,13 @@ splitUnescapedPipe = go 0 []
                         case Txt.uncons afterSlash of
                             Nothing ->
                                 [Txt.concat (reverse ("\\" : chunks1))]
-                            Just ('|', afterEsc) ->
-                                go codeTicks ("|" : chunks1) afterEsc
                             Just (other, afterEsc) ->
                                 go codeTicks (Txt.pack ['\\', other] : chunks1) afterEsc
                 Just (ch, afterCh) ->
                     go codeTicks (Txt.singleton ch : chunks1) afterCh
 
     isSpecial :: Char -> Bool
-    isSpecial c = c == '|' || c == '\\' || c == '`'
+    isSpecial c = c == '|' || c == '\\' || c == '`' || c == '{'
 
 parseTableCells :: Int -> Text -> [[MarkdownInline]]
 parseTableCells colCount line =
@@ -801,9 +868,12 @@ parseParagraphInlines (l : ls) =
 -- | インラインスキャン中に終端まで未閉鎖と確定した記号および未閉鎖 '[' 位置を記録し、
 -- 最悪 O(N^2) の再スキャン（連続バッククォート・未閉鎖強調・大量の未閉鎖 '[' 等）を O(N) へ抑える状態。
 data InlineScanState = InlineScanState
-    { failedTicks    :: !IntSet
-    , failedDelims   :: !(Set Text)
-    , unmatchedOpens :: !IntSet
+    { failedTicks          :: !IntSet
+    , failedDelims         :: !(Set Text)
+    , unmatchedOpens       :: !IntSet
+    , noMoreCloseBouten    :: !Bool
+    , noMoreCloseRubyAngle :: !Bool
+    , noMoreCloseBrace     :: !Bool
     }
 
 data DelimScanResult
@@ -847,71 +917,79 @@ parseInlines :: Text -> [MarkdownInline]
 parseInlines = parseInlinesWith True
 
 parseInlinesWith :: Bool -> Text -> [MarkdownInline]
-parseInlinesWith allowLinks src = mergeAdjacentText (go initScan False 0 src)
+parseInlinesWith allowLinks src = mergeAdjacentText (go initScan False 0 "" src)
   where
     initScan :: InlineScanState
     initScan = InlineScanState
-        { failedTicks    = IntSet.empty
-        , failedDelims   = Set.empty
-        , unmatchedOpens = if allowLinks then computeUnmatchedOpenBrackets src else IntSet.empty
+        { failedTicks          = IntSet.empty
+        , failedDelims         = Set.empty
+        , unmatchedOpens       = if allowLinks then computeUnmatchedOpenBrackets src else IntSet.empty
+        , noMoreCloseBouten    = False
+        , noMoreCloseRubyAngle = False
+        , noMoreCloseBrace     = False
         }
 
-    go :: InlineScanState -> Bool -> Int -> Text -> [MarkdownInline]
-    go _    _        _   txt | Txt.null txt = []
-    go scan prevWord pos txt = case Txt.uncons txt of
-        Nothing -> []
+    flushPending :: Text -> [MarkdownInline] -> [MarkdownInline]
+    flushPending pending restNodes
+        | Txt.null pending = restNodes
+        | otherwise        = InlineText pending : restNodes
+
+    go :: InlineScanState -> Bool -> Int -> Text -> Text -> [MarkdownInline]
+    go _    _        _   pending txt | Txt.null txt = flushPending pending []
+    go scan prevWord pos pending txt = case Txt.uncons txt of
+        Nothing -> flushPending pending []
         Just (ch, rest)
             | ch == '\\' ->
                 case Txt.uncons rest of
-                    Just (escaped, afterEsc) | isAsciiPunctuation escaped ->
-                        InlineText (Txt.singleton escaped) : go scan False (pos + 2) afterEsc
+                    Just (escaped, afterEsc) | isEscapableChar escaped ->
+                        flushPending pending (InlineText (Txt.singleton escaped) : go scan False (pos + 2) "" afterEsc)
                     _ ->
-                        InlineText "\\" : go scan False (pos + 1) rest
+                        flushPending pending (InlineText "\\" : go scan False (pos + 1) "" rest)
             | ch == '`' ->
                 let (ticks, afterTicks) = Txt.span (== '`') txt
                     tickLen :: Int
                     tickLen = Txt.length ticks
                 in  if IntSet.member tickLen scan.failedTicks
-                        then InlineText ticks : go scan False (pos + tickLen) afterTicks
+                        then flushPending pending (InlineText ticks : go scan False (pos + tickLen) "" afterTicks)
                         else case parseInlineCodeRun tickLen afterTicks of
                             Just (codeText, afterCode) ->
                                 let consumed :: Int
                                     consumed = Txt.length txt - Txt.length afterCode
-                                in  InlineCode codeText : go scan False (pos + consumed) afterCode
+                                in  flushPending pending (InlineCode codeText : go scan False (pos + consumed) "" afterCode)
                             Nothing ->
                                 let scan' = scan { failedTicks = IntSet.insert tickLen scan.failedTicks }
-                                in  InlineText ticks : go scan' False (pos + tickLen) afterTicks
+                                in  flushPending pending (InlineText ticks : go scan' False (pos + tickLen) "" afterTicks)
             | ch == '<' ->
                 case parseAngleAutolink txt of
                     Just (safeUrl, labelTxt, afterAuto) ->
                         let consumed :: Int
                             consumed = Txt.length txt - Txt.length afterAuto
-                        in  InlineLink safeUrl [InlineText labelTxt] : go scan False (pos + consumed) afterAuto
+                        in  flushPending pending (InlineLink safeUrl [InlineText labelTxt] : go scan False (pos + consumed) "" afterAuto)
                     Nothing ->
-                        InlineText "<" : go scan False (pos + 1) rest
+                        flushPending pending (InlineText "<" : go scan False (pos + 1) "" rest)
             | not prevWord && (Txt.isPrefixOf "https://" txt || Txt.isPrefixOf "http://" txt) ->
                 case parseBareAutolink txt of
                     Just (safeUrl, urlTxt, afterAuto) ->
                         let consumed :: Int
                             consumed = Txt.length txt - Txt.length afterAuto
-                        in  InlineLink safeUrl [InlineText urlTxt] : go scan False (pos + consumed) afterAuto
+                        in  flushPending pending (InlineLink safeUrl [InlineText urlTxt] : go scan False (pos + consumed) "" afterAuto)
                     Nothing ->
-                        InlineText (Txt.singleton ch) : go scan True (pos + 1) rest
+                        flushPending pending (InlineText (Txt.singleton ch) : go scan True (pos + 1) "" rest)
             | ch == '!' && Txt.isPrefixOf "[" rest ->
                 if IntSet.member (pos + 1) scan.unmatchedOpens
-                    then InlineText "!" : go scan False (pos + 1) rest
+                    then flushPending pending (InlineText "!" : go scan False (pos + 1) "" rest)
                     else case parseBracketAndParen rest of
                         Just (altText, urlRaw, afterImg) ->
                             let consumed :: Int
                                 consumed = Txt.length txt - Txt.length afterImg
                             in  case mkSafeUrl urlRaw of
-                                    Just safeUrl -> InlineImage safeUrl altText : go scan False (pos + consumed) afterImg
-                                    Nothing      -> InlineText altText : go scan False (pos + consumed) afterImg
+                                    Just safeUrl -> flushPending pending (InlineImage safeUrl altText : go scan False (pos + consumed) "" afterImg)
+                                    Nothing      -> flushPending pending (InlineText altText : go scan False (pos + consumed) "" afterImg)
                         Nothing ->
-                            InlineText "!" : go scan False (pos + 1) rest
+                            flushPending pending (InlineText "!" : go scan False (pos + 1) "" rest)
             | allowLinks && ch == '[' ->
                 if IntSet.member pos scan.unmatchedOpens
-                    then InlineText "[" : go scan False (pos + 1) rest
+                    then flushPending pending (InlineText "[" : go scan False (pos + 1) "" rest)
                     else case parseBracketAndParen txt of
                         Just (labelText, urlRaw, afterLink) ->
                             let consumed :: Int
@@ -919,24 +997,83 @@ parseInlinesWith allowLinks src = mergeAdjacentText (go initScan False 0 src)
                                 labelNodes :: [MarkdownInline]
                                 labelNodes = parseInlinesWith False labelText
                             in  case mkSafeUrl urlRaw of
-                                    Just safeUrl -> InlineLink safeUrl labelNodes : go scan False (pos + consumed) afterLink
-                                    Nothing      -> labelNodes <> go scan False (pos + consumed) afterLink
+                                    Just safeUrl -> flushPending pending (InlineLink safeUrl labelNodes : go scan False (pos + consumed) "" afterLink)
+                                    Nothing      -> flushPending pending (labelNodes <> go scan False (pos + consumed) "" afterLink)
                         Nothing ->
-                            InlineText "[" : go scan False (pos + 1) rest
+                            flushPending pending (InlineText "[" : go scan False (pos + 1) "" rest)
             | Txt.isPrefixOf "***" txt ->
-                handleDelim scan pos "***" False (Txt.drop 3 txt) (\ inner -> InlineStrong [InlineEmph (parseInlinesWith allowLinks inner)])
+                flushPending pending (handleDelim scan pos "***" False (Txt.drop 3 txt) (\ inner -> InlineStrong [InlineEmph (parseInlinesWith allowLinks inner)]))
             | Txt.isPrefixOf "___" txt && not prevWord ->
-                handleDelim scan pos "___" True (Txt.drop 3 txt) (\ inner -> InlineStrong [InlineEmph (parseInlinesWith allowLinks inner)])
+                flushPending pending (handleDelim scan pos "___" True (Txt.drop 3 txt) (\ inner -> InlineStrong [InlineEmph (parseInlinesWith allowLinks inner)]))
             | Txt.isPrefixOf "**" txt ->
-                handleDelim scan pos "**" False (Txt.drop 2 txt) (InlineStrong . parseInlinesWith allowLinks)
+                flushPending pending (handleDelim scan pos "**" False (Txt.drop 2 txt) (InlineStrong . parseInlinesWith allowLinks))
             | Txt.isPrefixOf "__" txt && not prevWord ->
-                handleDelim scan pos "__" True (Txt.drop 2 txt) (InlineStrong . parseInlinesWith allowLinks)
+                flushPending pending (handleDelim scan pos "__" True (Txt.drop 2 txt) (InlineStrong . parseInlinesWith allowLinks))
             | Txt.isPrefixOf "~~" txt ->
-                handleDelim scan pos "~~" False (Txt.drop 2 txt) (InlineStrike . parseInlinesWith allowLinks)
+                flushPending pending (handleDelim scan pos "~~" False (Txt.drop 2 txt) (InlineStrike . parseInlinesWith allowLinks))
             | ch == '*' ->
-                handleDelim scan pos "*" False rest (InlineEmph . parseInlinesWith allowLinks)
+                flushPending pending (handleDelim scan pos "*" False rest (InlineEmph . parseInlinesWith allowLinks))
             | ch == '_' && not prevWord ->
-                handleDelim scan pos "_" True rest (InlineEmph . parseInlinesWith allowLinks)
+                flushPending pending (handleDelim scan pos "_" True rest (InlineEmph . parseInlinesWith allowLinks))
+            | ch == '《' && Txt.isPrefixOf "《《" txt ->
+                if scan.noMoreCloseBouten
+                    then flushPending pending (InlineText "《《" : go scan False (pos + 2) "" (Txt.drop 2 txt))
+                    else case matchBoutenAt txt of
+                        MatchFound body afterClose ->
+                            let consumed :: Int
+                                consumed = Txt.length body + 4
+                            in  flushPending pending (InlineBouten body : go scan False (pos + consumed) "" afterClose)
+                        MatchRejected ->
+                            flushPending pending (InlineText "《《" : go scan False (pos + 2) "" (Txt.drop 2 txt))
+                        MatchUnclosedEof ->
+                            let scan' = scan { noMoreCloseBouten = True }
+                            in  flushPending pending (InlineText "《《" : go scan' False (pos + 2) "" (Txt.drop 2 txt))
+            | ch == '《' ->
+                if scan.noMoreCloseRubyAngle
+                    then flushPending pending (InlineText "《" : go scan False (pos + 1) "" rest)
+                    else case matchKanjiShorthandRubyAt pending txt of
+                        MatchFound (prefixBeforeKanji, kanjiBase, reading) afterClose ->
+                            let consumed :: Int
+                                consumed = Txt.length reading + 2
+                            in  flushPending prefixBeforeKanji (InlineRuby kanjiBase reading : go scan False (pos + consumed) "" afterClose)
+                        MatchRejected ->
+                            flushPending pending (InlineText "《" : go scan False (pos + 1) "" rest)
+                        MatchUnclosedEof ->
+                            let scan' = scan { noMoreCloseRubyAngle = True }
+                            in  flushPending pending (InlineText "《" : go scan' False (pos + 1) "" rest)
+            | ch == '｜' || ch == '|' ->
+                case matchAozoraEscapeAt txt of
+                    Just (literalAngle, afterEsc) ->
+                        let consumed :: Int
+                            consumed = Txt.length literalAngle + 1
+                        in  flushPending pending (InlineText literalAngle : go scan False (pos + consumed) "" afterEsc)
+                    Nothing
+                        | scan.noMoreCloseRubyAngle ->
+                            flushPending pending (InlineText (Txt.singleton ch) : go scan False (pos + 1) "" rest)
+                        | otherwise ->
+                            case matchExplicitAozoraRubyAt txt of
+                                MatchFound (base, reading) afterClose ->
+                                    let consumed :: Int
+                                        consumed = Txt.length base + Txt.length reading + 3
+                                    in  flushPending pending (InlineRuby base reading : go scan False (pos + consumed) "" afterClose)
+                                MatchRejected ->
+                                    flushPending pending (InlineText (Txt.singleton ch) : go scan False (pos + 1) "" rest)
+                                MatchUnclosedEof ->
+                                    let scan' = scan { noMoreCloseRubyAngle = True }
+                                    in  flushPending pending (InlineText (Txt.singleton ch) : go scan' False (pos + 1) "" rest)
+            | ch == '{' ->
+                if scan.noMoreCloseBrace
+                    then flushPending pending (InlineText "{" : go scan False (pos + 1) "" rest)
+                    else case matchBraceRubyAt txt of
+                        MatchFound (base, reading) afterClose ->
+                            let consumed :: Int
+                                consumed = Txt.length base + Txt.length reading + 3
+                            in  flushPending pending (InlineRuby base reading : go scan False (pos + consumed) "" afterClose)
+                        MatchRejected ->
+                            flushPending pending (InlineText "{" : go scan False (pos + 1) "" rest)
+                        MatchUnclosedEof ->
+                            let scan' = scan { noMoreCloseBrace = True }
+                            in  flushPending pending (InlineText "{" : go scan' False (pos + 1) "" rest)
             | otherwise ->
                 let (plain, remaining) = Txt.break isInlineSpecial rest
                     chunk :: Text
@@ -944,7 +1081,21 @@ parseInlinesWith allowLinks src = mergeAdjacentText (go initScan False 0 src)
 
                     endsWithWord :: Bool
                     endsWithWord = maybe False (isWordChar . snd) (Txt.unsnoc chunk)
-                in  InlineText chunk : go scan endsWithWord (pos + Txt.length chunk) remaining
+
+                    nextPending :: Text
+                    nextPending = pending <> chunk
+
+                    keepLen :: Int
+                    keepLen = maxRubyBaseLength + 1
+                in  if Txt.compareLength nextPending 256 == GT
+                        then
+                            let keepTail :: Text
+                                keepTail = Txt.takeEnd keepLen nextPending
+                                flushHead :: Text
+                                flushHead = Txt.dropEnd keepLen nextPending
+                            in  InlineText flushHead : go scan endsWithWord (pos + Txt.length chunk) keepTail remaining
+                        else
+                            go scan endsWithWord (pos + Txt.length chunk) nextPending remaining
 
     handleDelim ::
            InlineScanState
@@ -958,21 +1109,33 @@ parseInlinesWith allowLinks src = mergeAdjacentText (go initScan False 0 src)
         let dLen :: Int
             dLen = Txt.length delim
         in  if Set.member delim scan.failedDelims
-                then InlineText delim : go scan False (pos + dLen) afterOpen
+                then InlineText delim : go scan False (pos + dLen) "" afterOpen
                 else case parseDelimitedAfterOpen delim reqWord afterOpen of
                     DelimMatched inner after ->
                         let consumed :: Int
                             consumed = dLen + (Txt.length afterOpen - Txt.length after)
-                        in  buildNode inner : go scan False (pos + consumed) after
+                        in  buildNode inner : go scan False (pos + consumed) "" after
                     DelimRejectedEarly ->
-                        InlineText delim : go scan False (pos + dLen) afterOpen
+                        InlineText delim : go scan False (pos + dLen) "" afterOpen
                     DelimUnclosedEof ->
                         let scan' = scan { failedDelims = Set.insert delim scan.failedDelims }
-                        in  InlineText delim : go scan' False (pos + dLen) afterOpen
+                        in  InlineText delim : go scan' False (pos + dLen) "" afterOpen
 
     isInlineSpecial :: Char -> Bool
     isInlineSpecial c =
-        c == '\\' || c == '`' || c == '*' || c == '_' || c == '~' || c == '[' || c == '!' || c == '<' || c == 'h'
+        c == '\\'
+            || c == '`'
+            || c == '*'
+            || c == '_'
+            || c == '~'
+            || c == '['
+            || c == '!'
+            || c == '<'
+            || c == 'h'
+            || c == '《'
+            || c == '｜'
+            || c == '|'
+            || c == '{'
 
     parseAngleAutolink :: Text -> Maybe (SafeUrl, Text, Text)
     parseAngleAutolink raw = do
@@ -1037,9 +1200,9 @@ parseInlinesWith allowLinks src = mergeAdjacentText (go initScan False 0 src)
     isWordChar :: Char -> Bool
     isWordChar c = Char.isAscii c && Char.isAlphaNum c
 
-    isAsciiPunctuation :: Char -> Bool
-    isAsciiPunctuation c =
-        Char.isAscii c && (Char.isPunctuation c || Char.isSymbol c)
+    isEscapableChar :: Char -> Bool
+    isEscapableChar c =
+        (Char.isAscii c && (Char.isPunctuation c || Char.isSymbol c)) || isRubyEscapeChar c
 
 parseInlineCodeRun :: Int -> Text -> Maybe (Text, Text)
 parseInlineCodeRun tickLen afterOpen
@@ -1349,6 +1512,8 @@ inlinesPlainText = Txt.concat . map go
     go (InlineStrike xs)     = inlinesPlainText xs
     go (InlineLink _ xs)     = inlinesPlainText xs
     go (InlineImage _ alt)   = alt
+    go (InlineRuby base _)   = base
+    go (InlineBouten body)   = body
     go InlineSoftBreak       = " "
     go InlineHardBreak       = " "
 
@@ -1494,6 +1659,15 @@ renderInlineWith insideLink (InlineImage safeUrl altText) =
                         [ text (ms (if Txt.null altText then srcTxt else altText)) ]
                     ]
             else imgNode
+renderInlineWith _ (InlineRuby base reading) =
+    H.nodeHtml "ruby" [ HP.class_ "tt-md-ruby" ]
+        [ text (ms base)
+        , H.nodeHtml "rp" [] [ text "（" ]
+        , H.nodeHtml "rt" [] [ text (ms reading) ]
+        , H.nodeHtml "rp" [] [ text "）" ]
+        ]
+renderInlineWith _ (InlineBouten body) =
+    H.span_ [ HP.class_ "tt-md-bouten" ] [ text (ms body) ]
 renderInlineWith _ InlineSoftBreak =
     text " "
 renderInlineWith _ InlineHardBreak =

@@ -27,6 +27,7 @@ library
     TamaTsuzura.Common.Document
     TamaTsuzura.Common.Merge
     TamaTsuzura.Common.Revision
+    TamaTsuzura.Common.Ruby
     TamaTsuzura.Common.Text
     TamaTsuzura.Common.Validation
   build-depends:

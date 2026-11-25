@@ -383,7 +383,7 @@ import           TamaTsuzura.Common.Text              (ToText(..), stripInlineMa
 import           TamaTsuzura.Common.Validation        (ValidationError(..), maxDocumentBodyBytes)
 import           TamaTsuzura.ExtensionApi             (CommandId(..), ExtensionCategory(..), ExtensionError(..), ExtensionId(..), validateExtensionRegistry)
 import           Test.Hspec                           (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldNotSatisfy, shouldReturn, shouldSatisfy)
-import           Test.QuickCheck                      (property)
+import           Test.QuickCheck                      (elements, forAll, listOf, property)
 
 main :: IO ()
 main = hspec spec
@@ -8347,6 +8347,127 @@ spec = do
                 let singleLine :: Text
                     singleLine = Txt.replace "\r" "" (Txt.replace "\n" "" (Txt.pack str))
                 in  stripInlineMarkdownForSlug singleLine == inlinesPlainText (parseInlines singleLine)
+
+    describe "M24 Phase 2: Ruby & bouten Markdown parsing, preview rendering, table interaction, and TOC parity" $ do
+        it "parses all four ruby notations and Kakuyomu bouten with strict boundary, escape, and code-protection rules" $ do
+            parseInlines "｜親文字《ルビ》と|半角《はんかく》と漢字《かんじ》と{東京|とうきょう}と《《強調》》"
+                `shouldBe`
+                    [ InlineRuby "親文字" "ルビ"
+                    , InlineText "と"
+                    , InlineRuby "半角" "はんかく"
+                    , InlineText "と"
+                    , InlineRuby "漢字" "かんじ"
+                    , InlineText "と"
+                    , InlineRuby "東京" "とうきょう"
+                    , InlineText "と"
+                    , InlineBouten "強調"
+                    ]
+
+            -- Precedence, fallbacks, escapes, and non-plain backward boundaries
+            parseInlines "《《《強調》》》" `shouldBe` [InlineText "《《《強調》》》"]
+            parseInlines "｜《《テキスト》》" `shouldBe` [InlineText "《《テキスト》》"]
+            parseInlines "漢字｜《カッコ》" `shouldBe` [InlineText "漢字《カッコ》"]
+            parseInlines "｜《未閉鎖" `shouldBe` [InlineText "《未閉鎖"]
+            parseInlines "| 《注記》" `shouldBe` [InlineText "| 《注記》"]
+            parseInlines "{a|b|c} と { |r} と {b| }" `shouldBe` [InlineText "{a|b|c} と { |r} と {b| }"]
+            parseInlines "**漢字**《かんじ》" `shouldBe` [InlineStrong [InlineText "漢字"], InlineText "《かんじ》"]
+            parseInlines "`漢字`《かんじ》" `shouldBe` [InlineCode "漢字", InlineText "《かんじ》"]
+            parseInlines "漢字《a》《b》" `shouldBe` [InlineRuby "漢字" "a", InlineText "《b》"]
+            parseInlines "《《漢字》》《かんじ》" `shouldBe` [InlineBouten "漢字", InlineText "《かんじ》"]
+            parseInlines "![漢字](javascript:alert(1))《かんじ》" `shouldBe` [InlineText "漢字《かんじ》"]
+            parseInlines "漢字\\《抑止》 \\｜a《b》 \\|かな《b》 \\{a|b}"
+                `shouldBe` [InlineText "漢字《抑止》 ｜a《b》 |かな《b》 {a|b}"]
+            parseInlines "昨日｜今日《きょう》"
+                `shouldBe` [InlineText "昨日", InlineRuby "今日" "きょう"]
+
+            -- Nesting inside emphasis and links
+            parseInlines "**｜重要《じゅうよう》** と **《《強調》》** と [｜序章《プロローグ》](#ch1)"
+                `shouldSatisfy` \ nodes ->
+                    any (\ n -> n == InlineStrong [InlineRuby "重要" "じゅうよう"]) nodes
+                        && any (\ n -> n == InlineStrong [InlineBouten "強調"]) nodes
+
+            -- Code spans and fenced code blocks stay completely untouched
+            parseInlines "`｜保護《ほご》 {保護|ほご} 《《保護》》`"
+                `shouldBe` [InlineCode "｜保護《ほご》 {保護|ほご} 《《保護》》"]
+
+        it "handles GFM tables with brace ruby, full-width Aozora ruby, escaped pipes, and post-table brace ruby safely" $ do
+            let rubyTableMd :: Text
+                rubyTableMd = Txt.unlines
+                    [ "| 用語 | 読み |"
+                    , "| --- | --- |"
+                    , "| {東京|とうきょう} | ｜京都《きょうと》 |"
+                    , "| \\|かな《ルビ》 | \\{a\\|b} |"
+                    , "{大阪|おおさか}です"
+                    ]
+            case parseMarkdown rubyTableMd of
+                [ MdTable _ _
+                    [ [ [InlineRuby "東京" "とうきょう"], [InlineRuby "京都" "きょうと"] ]
+                    , [ [InlineText "|かな《ルビ》"], [InlineText "{a|b}"] ]
+                    ]
+                  , MdParagraph [InlineRuby "大阪" "おおさか", InlineText "です"]
+                  ] -> pure ()
+                other -> expectationFailure ("Unexpected ruby table AST: " <> show other)
+
+        it "renders ruby and bouten safely to Miso DOM with TOC heading anchor parity and preserves HTML-like payloads as plain text AST" $ do
+            let md :: Text
+                md = Txt.unlines
+                    [ "# 第一章 ｜序曲《プロローグ》 《《開始》》"
+                    , ""
+                    , "｜<script>《alert(1)》 と 《《<b>強調</b>》》"
+                    ]
+                blocks :: [MarkdownBlock]
+                blocks = parseMarkdown md
+                rendered :: Text
+                rendered = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () () (renderMarkdownView md)))
+            blocks `shouldBe`
+                [ MdHeading 1
+                    [ InlineText "第一章 "
+                    , InlineRuby "序曲" "プロローグ"
+                    , InlineText " "
+                    , InlineBouten "開始"
+                    ]
+                , MdParagraph
+                    [ InlineRuby "<script>" "alert(1)"
+                    , InlineText " と "
+                    , InlineBouten "<b>強調</b>"
+                    ]
+                ]
+            rendered `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-h-第一章-序曲-開始\""
+            rendered `shouldSatisfy` Txt.isInfixOf "<ruby class=\"tt-md-ruby\">"
+            rendered `shouldSatisfy` Txt.isInfixOf "<rp>（</rp><rt>プロローグ</rt><rp>）</rp></ruby>"
+            rendered `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-bouten\">開始</span>"
+
+        it "matches Common.Text.stripInlineMarkdownForSlug with Client.Markdown.inlinesPlainText on ruby/bouten-dense inputs (QuickCheck)" $
+            forAll (listOf (elements ("漢字々あa1 ｜|《》{}\\_*~`[]()<>!:/." :: [Char]))) $ \ rawChars ->
+                let singleLine :: Text
+                    singleLine = Txt.pack rawChars
+                in  stripInlineMarkdownForSlug singleLine == inlinesPlainText (parseInlines singleLine)
+
+        it "handles hostile unclosed ruby/bouten markers, over-64-char unclosed openers, and long kanji runs in linear time" $ do
+            let manyOpenAngle :: Text
+                manyOpenAngle = Txt.replicate 3000 "《"
+                manyOpenBouten :: Text
+                manyOpenBouten = Txt.replicate 1500 "《《"
+                manyOpenBrace :: Text
+                manyOpenBrace = Txt.replicate 3000 "{"
+                manyKanji :: Text
+                manyKanji = Txt.replicate 2000 "漢" <> "《かん》"
+                overLimitThenValid :: Text
+                overLimitThenValid = "｜" <> Txt.replicate 70 "a" <> "｜漢字《かんじ》" <> "{" <> Txt.replicate 70 "b" <> "{東京|とうきょう}"
+                hostileUnclosedPipes :: Text
+                hostileUnclosedPipes = Txt.replicate 1000 ("｜" <> Txt.replicate 70 "a")
+            parseInlines manyOpenAngle `shouldBe` [InlineText manyOpenAngle]
+            parseInlines manyOpenBouten `shouldBe` [InlineText manyOpenBouten]
+            parseInlines manyOpenBrace `shouldBe` [InlineText manyOpenBrace]
+            parseInlines manyKanji `shouldBe` [InlineText manyKanji]
+            parseInlines hostileUnclosedPipes `shouldBe` [InlineText hostileUnclosedPipes]
+            parseInlines overLimitThenValid
+                `shouldBe`
+                    [ InlineText ("｜" <> Txt.replicate 70 "a")
+                    , InlineRuby "漢字" "かんじ"
+                    , InlineText ("{" <> Txt.replicate 70 "b")
+                    , InlineRuby "東京" "とうきょう"
+                    ]
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

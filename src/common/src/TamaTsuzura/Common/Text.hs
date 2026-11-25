@@ -10,12 +10,22 @@ module TamaTsuzura.Common.Text
     , stripInlineMarkdownForSlug
     ) where
 
-import qualified Data.Char   as Char
-import           Data.Coerce (Coercible, coerce)
-import           Data.Set    (Set)
-import qualified Data.Set    as Set
-import           Data.Text   (Text)
-import qualified Data.Text   as Txt
+import qualified Data.Char               as Char
+import           Data.Coerce             (Coercible, coerce)
+import           Data.Set                (Set)
+import qualified Data.Set                as Set
+import           Data.Text               (Text)
+import qualified Data.Text               as Txt
+import           TamaTsuzura.Common.Ruby
+    ( MatchOutcome(..)
+    , isRubyEscapeChar
+    , matchAozoraEscapeAt
+    , matchBoutenAt
+    , matchBraceRubyAt
+    , matchExplicitAozoraRubyAt
+    , matchKanjiShorthandRubyAt
+    , maxRubyBaseLength
+    )
 
 -- | 値を表示・シリアライズ用の 'Text' へ変換するための型クラス。
 -- newtype に対する変換定義の重複を避けるため、'Coercible' による既定実装を提供する。
@@ -87,57 +97,57 @@ assignUniqueSlug used baseRaw =
                 else (candidate, Set.insert candidate used)
 
 -- | Markdown 見出し文字列からリンク (@[label](url)@)・画像 (@![alt](url)@)・自動リンク
--- (@<https://...>@ / @<mailto:...>@)・インラインコード・強調・取り消し線・バックスラッシュエスケープを
+-- (@<https://...>@ / @<mailto:...>@)・インラインコード・強調・取り消し線・ルビ・傍点・バックスラッシュエスケープを
 -- 取り除き、プレーンな表示テキストを抽出する。
 -- クライアントの 'inlinesPlainText' と同一のテキスト・スラッグを生成するために用いる。
 stripInlineMarkdownForSlug :: Text -> Text
-stripInlineMarkdownForSlug = go True False
+stripInlineMarkdownForSlug = go True False False False False ""
   where
-    go :: Bool -> Bool -> Text -> Text
-    go _ _ txt | Txt.null txt = ""
-    go allowLinks prevAsciiAlnum txt = case Txt.uncons txt of
-        Nothing -> ""
+    go :: Bool -> Bool -> Bool -> Bool -> Bool -> Text -> Text -> Text
+    go _ _ _ _ _ pending txt | Txt.null txt = pending
+    go allowLinks prevAsciiAlnum noBouten noAngle noBrace pending txt = case Txt.uncons txt of
+        Nothing -> pending
         Just ('\\', rest) ->
             case Txt.uncons rest of
-                Just (ch, rest2) | Char.isAscii ch && (Char.isPunctuation ch || Char.isSymbol ch) ->
-                    Txt.singleton ch <> go allowLinks False rest2
+                Just (ch, rest2) | isEscapableChar ch ->
+                    pending <> Txt.singleton ch <> go allowLinks False noBouten noAngle noBrace "" rest2
                 _ ->
-                    "\\" <> go allowLinks False rest
+                    pending <> "\\" <> go allowLinks False noBouten noAngle noBrace "" rest
         Just ('<', rest) ->
             case parseAngleAutolink rest of
                 Just (displayTxt, after) ->
-                    displayTxt <> go allowLinks False after
+                    pending <> displayTxt <> go allowLinks False noBouten noAngle noBrace "" after
                 Nothing ->
-                    "<" <> go allowLinks False rest
+                    pending <> "<" <> go allowLinks False noBouten noAngle noBrace "" rest
         Just (ch, rest)
             | not prevAsciiAlnum && (Txt.isPrefixOf "https://" txt || Txt.isPrefixOf "http://" txt) ->
                 case parseBareAutolink txt of
                     Just (urlTxt, afterAuto) ->
-                        urlTxt <> go allowLinks False afterAuto
+                        pending <> urlTxt <> go allowLinks False noBouten noAngle noBrace "" afterAuto
                     Nothing ->
-                        Txt.singleton ch <> go allowLinks True rest
+                        pending <> Txt.singleton ch <> go allowLinks True noBouten noAngle noBrace "" rest
         Just ('!', rest)
             | Txt.isPrefixOf "[" rest ->
                 case parseBracketAndParen rest of
-                    Just (altTxt, after) -> altTxt <> go allowLinks False after
-                    Nothing              -> "!" <> go allowLinks False rest
+                    Just (altTxt, after) -> pending <> altTxt <> go allowLinks False noBouten noAngle noBrace "" after
+                    Nothing              -> pending <> "!" <> go allowLinks False noBouten noAngle noBrace "" rest
         Just ('[', _)
             | allowLinks ->
                 case parseBracketAndParen txt of
                     Just (labelTxt, after) ->
                         let rendered :: Text
-                            rendered = go False False labelTxt
-                        in  rendered <> go allowLinks False after
-                    Nothing -> "[" <> go allowLinks False (Txt.drop 1 txt)
+                            rendered = go False False False False False "" labelTxt
+                        in  pending <> rendered <> go allowLinks False noBouten noAngle noBrace "" after
+                    Nothing -> pending <> "[" <> go allowLinks False noBouten noAngle noBrace "" (Txt.drop 1 txt)
         Just ('`', _) ->
             let (ticks, afterTicks) = Txt.span (== '`') txt
             in  case findClosingTicks ticks afterTicks of
                     Just (inside, afterClose) ->
                         let cleaned :: Text
                             cleaned = stripSingleCodePadding inside
-                        in  cleaned <> go allowLinks False afterClose
+                        in  pending <> cleaned <> go allowLinks False noBouten noAngle noBrace "" afterClose
                     Nothing ->
-                        ticks <> go allowLinks False afterTicks
+                        pending <> ticks <> go allowLinks False noBouten noAngle noBrace "" afterTicks
         Just (ch, _)
             | ch == '*' || ch == '_' || ch == '~' ->
                 case nextDelimCandidate prevAsciiAlnum txt of
@@ -145,21 +155,96 @@ stripInlineMarkdownForSlug = go True False
                         case matchDelim delim isUnderscore afterOpen of
                             Just (inner, afterClose) ->
                                 let renderedInner :: Text
-                                    renderedInner = go allowLinks False inner
-                                in  renderedInner <> go allowLinks False afterClose
+                                    renderedInner = go allowLinks False False False False "" inner
+                                in  pending <> renderedInner <> go allowLinks False noBouten noAngle noBrace "" afterClose
                             Nothing ->
-                                delim <> go allowLinks False afterOpen
+                                pending <> delim <> go allowLinks False noBouten noAngle noBrace "" afterOpen
                     Nothing ->
-                        Txt.singleton ch <> go allowLinks False (Txt.drop 1 txt)
+                        pending <> Txt.singleton ch <> go allowLinks False noBouten noAngle noBrace "" (Txt.drop 1 txt)
+        Just ('《', _)
+            | Txt.isPrefixOf "《《" txt ->
+                if noBouten
+                    then pending <> "《《" <> go allowLinks False True noAngle noBrace "" (Txt.drop 2 txt)
+                    else case matchBoutenAt txt of
+                        MatchFound body afterClose ->
+                            pending <> body <> go allowLinks False noBouten noAngle noBrace "" afterClose
+                        MatchRejected ->
+                            pending <> "《《" <> go allowLinks False noBouten noAngle noBrace "" (Txt.drop 2 txt)
+                        MatchUnclosedEof ->
+                            pending <> "《《" <> go allowLinks False True noAngle noBrace "" (Txt.drop 2 txt)
+            | otherwise ->
+                if noAngle
+                    then pending <> "《" <> go allowLinks False noBouten True noBrace "" (Txt.drop 1 txt)
+                    else case matchKanjiShorthandRubyAt pending txt of
+                        MatchFound (prefixBeforeKanji, kanjiBase, _reading) afterClose ->
+                            prefixBeforeKanji <> kanjiBase <> go allowLinks False noBouten noAngle noBrace "" afterClose
+                        MatchRejected ->
+                            pending <> "《" <> go allowLinks False noBouten noAngle noBrace "" (Txt.drop 1 txt)
+                        MatchUnclosedEof ->
+                            pending <> "《" <> go allowLinks False noBouten True noBrace "" (Txt.drop 1 txt)
+        Just (opener, restAfterOpener)
+            | opener == '｜' || opener == '|' ->
+                case matchAozoraEscapeAt txt of
+                    Just (literalAngle, afterEsc) ->
+                        pending <> literalAngle <> go allowLinks False noBouten noAngle noBrace "" afterEsc
+                    Nothing
+                        | noAngle ->
+                            pending <> Txt.singleton opener <> go allowLinks False noBouten True noBrace "" restAfterOpener
+                        | otherwise ->
+                            case matchExplicitAozoraRubyAt txt of
+                                MatchFound (base, _reading) afterClose ->
+                                    pending <> base <> go allowLinks False noBouten noAngle noBrace "" afterClose
+                                MatchRejected ->
+                                    pending <> Txt.singleton opener <> go allowLinks False noBouten noAngle noBrace "" restAfterOpener
+                                MatchUnclosedEof ->
+                                    pending <> Txt.singleton opener <> go allowLinks False noBouten True noBrace "" restAfterOpener
+        Just ('{', restAfterBrace) ->
+            if noBrace
+                then pending <> "{" <> go allowLinks False noBouten noAngle True "" restAfterBrace
+                else case matchBraceRubyAt txt of
+                    MatchFound (base, _reading) afterClose ->
+                        pending <> base <> go allowLinks False noBouten noAngle noBrace "" afterClose
+                    MatchRejected ->
+                        pending <> "{" <> go allowLinks False noBouten noAngle noBrace "" restAfterBrace
+                    MatchUnclosedEof ->
+                        pending <> "{" <> go allowLinks False noBouten noAngle True "" restAfterBrace
         Just (ch, rest) ->
             let (plain, remTxt) = Txt.break isSpecial rest
                 seg :: Text
                 seg = Txt.cons ch plain
-            in  seg <> go allowLinks (endsWithAsciiAlnum seg) remTxt
+                nextPending :: Text
+                nextPending = pending <> seg
+                keepLen :: Int
+                keepLen = maxRubyBaseLength + 1
+            in  if Txt.compareLength nextPending 256 == GT
+                    then
+                        let keepTail :: Text
+                            keepTail = Txt.takeEnd keepLen nextPending
+                            flushHead :: Text
+                            flushHead = Txt.dropEnd keepLen nextPending
+                        in  flushHead <> go allowLinks (endsWithAsciiAlnum seg) noBouten noAngle noBrace keepTail remTxt
+                    else
+                        go allowLinks (endsWithAsciiAlnum seg) noBouten noAngle noBrace nextPending remTxt
 
     isSpecial :: Char -> Bool
     isSpecial c =
-        c == '\\' || c == '<' || c == 'h' || c == '!' || c == '[' || c == '`' || c == '*' || c == '_' || c == '~'
+        c == '\\'
+            || c == '<'
+            || c == 'h'
+            || c == '!'
+            || c == '['
+            || c == '`'
+            || c == '*'
+            || c == '_'
+            || c == '~'
+            || c == '《'
+            || c == '｜'
+            || c == '|'
+            || c == '{'
+
+    isEscapableChar :: Char -> Bool
+    isEscapableChar c =
+        (Char.isAscii c && (Char.isPunctuation c || Char.isSymbol c)) || isRubyEscapeChar c
 
     isAsciiAlnum :: Char -> Bool
     isAsciiAlnum c = Char.isAscii c && Char.isAlphaNum c

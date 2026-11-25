@@ -1059,6 +1059,25 @@ body {
   word-break: break-all;
 }
 
+.tt-md-ruby {
+  ruby-position: over;
+}
+
+.tt-md-ruby rt {
+  font-size: 0.58em;
+  line-height: 1.1;
+  color: inherit;
+}
+
+.tt-md-bouten {
+  -webkit-text-emphasis: filled dot;
+  text-emphasis: filled dot;
+  -webkit-text-emphasis-position: over right;
+  text-emphasis-position: over right;
+  -webkit-text-emphasis-color: currentColor;
+  text-emphasis-color: currentColor;
+}
+
 /* Revision History Panel (Mobile-First) */
 .tt-history-open .tt-workspace,
 .tt-extensions-open .tt-workspace {
