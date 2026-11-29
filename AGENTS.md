@@ -9,8 +9,8 @@ TamaTsuzura リポジトリで作業する Antigravity AI エージェントお�
 
 | ドキュメント | 用途・タイミング |
 | --- | --- |
-| [docs/PROJECT.md](docs/PROJECT.md) | 現在地・進行中のマイルストーン・次の Phase。**毎回最初に必ず読むこと** |
-| [docs/CODING_RULES.md](docs/CODING_RULES.md) | 規約の案内（[プロジェクト規約](docs/coding_rules_project.md) / [Haskell規約](docs/coding_rules_haskell.md)）。**コード変更前に読むこと**（`src/` 配下の作業時は [src/AGENTS.md](src/AGENTS.md) も自動適用される） |
+| [docs/PROJECT.md](docs/PROJECT.md) | 現在地・進行中のマイルストーン・次の Phase。`SessionStart` フックの自動通知で不足する場合や、**開発タスク（実装・マイルストーン作業）に着手するときに読むこと** |
+| [docs/CODING_RULES.md](docs/CODING_RULES.md) | 規約の目次（[プロジェクト規約](docs/coding_rules_project.md) / [Haskell規約](docs/coding_rules_haskell.md)）。**コード変更前に読むこと**（`src/` 配下編集時は [src/AGENTS.md](src/AGENTS.md) も自動適用） |
 
 ---
 
@@ -27,6 +27,8 @@ TamaTsuzura リポジトリで作業する Antigravity AI エージェントお�
 | [docs/project/features.md](docs/project/features.md) | 各機能の設計方針・データ構造を確認・改定するとき |
 | [docs/project/tech_stack.md](docs/project/tech_stack.md) | 採用技術や選定理由を確認するとき |
 | [docs/MANUAL_TESTS.md](docs/MANUAL_TESTS.md) | 自動テスト不可領域（UI/Wasm/オフライン/デプロイ等）を検証・手順化するとき |
+| [docs/LIVE_TESTS.md](docs/LIVE_TESTS.md) | 実稼働サーバ向け外部 API / Playwright E2E テストおよびテストユーザー削除を実行するとき |
+| [docs/BROWSER_COMPATIBILITY.md](docs/BROWSER_COMPATIBILITY.md) | 対象ブラウザ方針および Safari / iOS 固有の既知制約・回避策を確認するとき |
 | [docs/DEV.md](docs/DEV.md) / [docs/DEPLOY.md](docs/DEPLOY.md) | 開発環境・ビルド実行・デプロイ手順を確認するとき |
 | `git log` | 過去の設計意図やトレードオフを調査するとき |
 
@@ -45,6 +47,8 @@ TamaTsuzura リポジトリで作業する Antigravity AI エージェントお�
 | `scripts/lint.sh` | 静的解析 (`hlint`) の実行 |
 | `scripts/run-server.sh` | 開発用サーバの起動 |
 
+※ 本番ビルド・デプロイ梱包（`scripts/build-server.sh`, `scripts/build-client.sh`, `scripts/package-deploy.sh`）は [docs/DEV.md](docs/DEV.md)、実稼働テスト・掃除（`scripts/test-live-api.sh`, `scripts/test-live-e2e.sh`, `scripts/cleanup-live-test-users.sh`）は [docs/LIVE_TESTS.md](docs/LIVE_TESTS.md) を参照してください。
+
 ### サンドボックス / Docker 実行方針
 - 各スクリプトはホストに `stack` / `hlint` / `wasm32-wasi-cabal` がある場合はホスト側ツールを優先し、未導入環境または `USE_DOCKER=1` 指定時に Docker Compose (`docker/docker-compose.yml`) へフォールバックします。
 - まず標準サンドボックス (`BypassSandbox: false`) で実行し、Docker ソケット (`/var/run/docker.sock`) へのアクセスや依存取得でブロックされた場合のみ最小範囲で `BypassSandbox: true` を使用します。
@@ -53,20 +57,12 @@ TamaTsuzura リポジトリで作業する Antigravity AI エージェントお�
 
 ## 4. ディレクトリ構造
 
-M0 にて確定した構成です（パッケージ間依存の詳細は [docs/project/architecture.md](docs/project/architecture.md) および [docs/coding_rules_project.md](docs/coding_rules_project.md) を参照）。
+主要ルート構成（パッケージ依存境界は [docs/project/architecture.md](docs/project/architecture.md)・[src/AGENTS.md](src/AGENTS.md)、ビルド・開発手順は [docs/DEV.md](docs/DEV.md)、技術・ツール構成は [docs/project/tech_stack.md](docs/project/tech_stack.md) を参照）。
 
-- `stack.yaml` / `stack.yaml.lock` / `cabal.project`: ネイティブ Haskell（Stack LTS 24.67 / GHC 9.10.3 + Cabal）設定
-- `cabal.project.wasm`: GHC Wasm クライアント（`wasm32-wasi-cabal`）設定
-- `.hlint.yaml`: プロジェクト共通 HLint ルール
-- `src/common/`: クライアント・サーバ共通の純粋データ型、差分計算、バリデーション (`tamatsuzura-common`)
-- `src/server/`: バックエンド HTTP サーバ（WAI: CGI `tamatsuzura-cgi` / Warp `tamatsuzura-server`）、SQLite 永続化、認証 (`tamatsuzura-server`)
-- `src/client/`: フロントエンド UI（`src-core/` 内部サブライブラリ＋`src/` 同梱拡張結線層＋`app/` Wasm リアクタ、`tamatsuzura-client`）
-- `src/extension-api/`: 拡張機能開発者向けの公開インターフェース型定義 (`tamatsuzura-extension-api`)
-- `src/extensions/`: 同梱・サンプル拡張機能の実装 (`tamatsuzura-extensions`)
-- `src/AGENTS.md`: `src/` 配下編集時に自動適用される実装ガードレール
-- `docs/`: 要件・計画・コーディング規約・API 仕様・手動検証手順・マイルストーン完了記録 (`docs/project/history/`)
-- `scripts/`: ビルド・テスト・Lint・Wasm ビルド・開発サーバ起動の共通ラッパースクリプト
-- `docker/`: 開発用 `Dockerfile`（Stack + HLint + GHC 9.12 Wasm + Node.js/pnpm）および `docker-compose.yml`
+- `src/`: Haskell パッケージ群（`common` / `server` / `client` / `extension-api` / `extensions`）および `src/AGENTS.md`
+- `docs/`: 要件・設計・規約・OpenAPI 仕様・手動/実稼働テスト手順・完了記録 (`docs/project/history/`)
+- `scripts/`: ビルド・テスト・Lint・デプロイ梱包・実稼働テストのラッパースクリプト
+- `docker/` / `e2e/` / `deploy_assets/`: 開発用コンテナ、Playwright E2E テスト、CGI デプロイ資産
 - `.agents/`: Antigravity カスタマイズ（`skills/`, `hooks.json`, `hooks/`）
 
 ---
@@ -94,9 +90,9 @@ M0 にて確定した構成です（パッケージ間依存の詳細は [docs/p
 5. **ドキュメント同期**:
    - Web API 変更時: [docs/api/openapi.yaml](docs/api/openapi.yaml) を同期更新。
    - 先送り課題・技術的負債発生時: [docs/project/backlog.md](docs/project/backlog.md) に追記。
-   - 自動テスト不可の挙動を追加・変更・廃止時: [docs/MANUAL_TESTS.md](docs/MANUAL_TESTS.md) を同一コミットで同期更新。
+   - 自動テスト不可の挙動（UI / Wasm / オフライン同期 / デプロイ等）を追加・変更・廃止時: 「目視確認が必要」と放置せず、第三者が再現できる手順を [docs/MANUAL_TESTS.md](docs/MANUAL_TESTS.md) に**同一コミット**で同期更新・削除（エージェントが実機確認できない場合も手順更新までを責務とする）。
    - タスク進捗: [docs/PROJECT.md](docs/PROJECT.md) を更新。
-6. **コミット**: 下記「8. コミット規約」に従って作成すること。
+6. **コミット**: 下記「7. コミット規約」に従って作成すること。
 
 ### 6-2. 実装以外の成果物（設計・仕様書・手順書・設定等）
 
@@ -107,16 +103,7 @@ M0 にて確定した構成です（パッケージ間依存の詳細は [docs/p
 
 ---
 
-## 7. 手動検証の原則
-
-ブラウザ UI・Wasm 実行・オフライン同期・実デプロイなど自動テストで網羅できない挙動は、[docs/MANUAL_TESTS.md](docs/MANUAL_TESTS.md) に第三者がそのまま再現できる手順として保守します。
-
-- 「目視確認が必要」とだけ書いて放置することは禁止。
-- 追加・更新（変更と**同一コミット**）・廃止時削除を徹底する。エージェントが実機確認できない場合でも、正確な手順書の作成・更新までを責務とする。
-
----
-
-## 8. コミット規約
+## 7. コミット規約
 
 - **粒度**: 原則として Phase 単位（または独立した 1 タスク単位）。
 - **Subject**: 英語 1 行で簡潔に記述し、先頭に対象マイルストーンまたは領域を明記する。
@@ -127,7 +114,7 @@ M0 にて確定した構成です（パッケージ間依存の詳細は [docs/p
 
 ---
 
-## 9. Antigravity カスタマイズ
+## 8. Antigravity カスタマイズ
 
 - **スキル (`.agents/skills/`)**:
   - `deliverable-review`: 実装・設計・ドキュメント・設定成果物の体系的な客観レビュー手順と共通ルール。
