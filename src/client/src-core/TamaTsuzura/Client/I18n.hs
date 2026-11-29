@@ -607,6 +607,42 @@ data UiMessages = UiMessages
       -- ^ 文字サイズ標準ラベル
     , displayFontLarge           :: !Text
       -- ^ 文字サイズ大ラベル
+    , displayLayoutDensityLabel  :: !Text
+      -- ^ レイアウト密度設定ラベル
+    , displayDensityAuto         :: !Text
+      -- ^ レイアウト密度「自動」ラベル
+    , displayDensityStandard     :: !Text
+      -- ^ レイアウト密度「標準」ラベル
+    , displayDensityCompact      :: !Text
+      -- ^ レイアウト密度「コンパクト」ラベル
+    , actionToggleMdHelper       :: !Text
+      -- ^ Markdown 入力補助バー開閉ボタンの通常ラベル
+    , actionShowMdHelper         :: !Text
+      -- ^ Markdown 入力補助バーを表示する操作の aria-label / title
+    , actionHideMdHelper         :: !Text
+      -- ^ Markdown 入力補助バーを折りたたむ操作の aria-label / title
+    , actionToggleMdHelperCompact :: !Text
+      -- ^ Markdown 入力補助バー開閉ボタンのコンパクト記号ラベル
+    , actionNewDocumentCompact   :: !Text
+      -- ^ 新規作成ボタンのコンパクト記号ラベル
+    , actionCreatingCompact      :: !Text
+      -- ^ 新規作成中のコンパクト記号ラベル
+    , actionHeaderMenuCompact    :: !Text
+      -- ^ ヘッダメニューボタンのコンパクト記号ラベル
+    , actionBackToListCompact    :: !Text
+      -- ^ 一覧へ戻るボタンのコンパクト記号ラベル
+    , actionUndoCompact          :: !Text
+      -- ^ 元に戻すボタンのコンパクト記号ラベル
+    , actionRedoCompact          :: !Text
+      -- ^ やり直すボタンのコンパクト記号ラベル
+    , actionToolbarMoreCompact   :: !Text
+      -- ^ ツールバー「その他」ボタンのコンパクト記号ラベル
+    , modePreviewCompact         :: !Text
+      -- ^ プレビュータブのコンパクト短縮ラベル
+    , actionRestoreCompact       :: !Text
+      -- ^ ゴミ箱文書復元ボタンのコンパクトラベル
+    , actionPermanentDeleteCompact :: !Text
+      -- ^ ゴミ箱文書完全削除ボタンのコンパクト短縮ラベル
     , mdHelperBarAriaLabel       :: !Text
       -- ^ Markdown 入力補助バーの aria-label
     , mdHelperH1                 :: !Text
@@ -1267,6 +1303,24 @@ jaMessages = UiMessages
     , displayFontSmall           = "小"
     , displayFontMedium          = "標準"
     , displayFontLarge           = "大"
+    , displayLayoutDensityLabel  = "レイアウト"
+    , displayDensityAuto         = "自動"
+    , displayDensityStandard     = "標準"
+    , displayDensityCompact      = "コンパクト"
+    , actionToggleMdHelper       = "補助"
+    , actionShowMdHelper         = "Markdown 入力補助を表示"
+    , actionHideMdHelper         = "Markdown 入力補助を折りたたむ"
+    , actionToggleMdHelperCompact = "¶"
+    , actionNewDocumentCompact   = "＋"
+    , actionCreatingCompact      = "…"
+    , actionHeaderMenuCompact    = "≡"
+    , actionBackToListCompact    = "←"
+    , actionUndoCompact          = "↶"
+    , actionRedoCompact          = "↷"
+    , actionToolbarMoreCompact   = "⋯"
+    , modePreviewCompact         = "閲覧"
+    , actionRestoreCompact       = "復元"
+    , actionPermanentDeleteCompact = "削除"
     , mdHelperBarAriaLabel       = "Markdown 入力補助"
     , mdHelperH1                 = "H1"
     , mdHelperH2                 = "H2"

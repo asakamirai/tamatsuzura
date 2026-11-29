@@ -257,6 +257,7 @@ import           TamaTsuzura.Client.OfflineSync
     , ConflictKind(..)
     , DisplaySettings(..)
     , EditorFontSize(..)
+    , LayoutDensity(..)
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
@@ -1792,10 +1793,30 @@ spec = do
 
         it "persists DisplaySettings, loads preferences on Initialize, guards Markdown helper commands, and renders local timestamps" $ do
             let darkLarge :: DisplaySettings
-                darkLarge = DisplaySettings { theme = ThemeDark, fontSize = FontLarge }
+                darkLarge = DisplaySettings
+                    { theme             = ThemeDark
+                    , fontSize          = FontLarge
+                    , layoutDensity     = DensityAuto
+                    , mdHelperCollapsed = False
+                    }
+                compactCollapsed :: DisplaySettings
+                compactCollapsed = DisplaySettings
+                    { theme             = ThemeDark
+                    , fontSize          = FontLarge
+                    , layoutDensity     = DensityCompact
+                    , mdHelperCollapsed = True
+                    }
             decodeDisplaySettingsJson (encodeDisplaySettingsJson darkLarge) `shouldBe` darkLarge
+            decodeDisplaySettingsJson (encodeDisplaySettingsJson compactCollapsed) `shouldBe` compactCollapsed
+            let standardDs :: DisplaySettings
+                standardDs = defaultDisplaySettings { layoutDensity = DensityStandard }
+            decodeDisplaySettingsJson (encodeDisplaySettingsJson standardDs) `shouldBe` standardDs
+            -- Legacy JSON without layoutDensity / mdHelperCollapsed falls back to defaults
+            decodeDisplaySettingsJson "{\"theme\":\"dark\",\"fontSize\":\"large\"}" `shouldBe` darkLarge
+            -- Unknown layoutDensity falls back only for layoutDensity while preserving valid fields
+            decodeDisplaySettingsJson "{\"theme\":\"dark\",\"fontSize\":\"large\",\"layoutDensity\":\"invalid\"}" `shouldBe` darkLarge
             decodeDisplaySettingsJson "{}" `shouldBe` defaultDisplaySettings
-            decodeDisplaySettingsJson "{\"theme\":\"unknown\",\"fontSize\":\"bad\"}" `shouldBe` defaultDisplaySettings
+            decodeDisplaySettingsJson "{\"theme\":\"unknown\",\"fontSize\":\"bad\",\"layoutDensity\":\"invalid\"}" `shouldBe` defaultDisplaySettings
             decodeDisplaySettingsJson "not-json" `shouldBe` defaultDisplaySettings
             encodeEditorCommandJson (CmdInsertMarkdownSnippet "**" "**" False)
                 `shouldSatisfy` Txt.isInfixOf "\"isLinePrefix\":false"
@@ -1831,17 +1852,21 @@ spec = do
                 [ ToggleDisplaySettings
                 , SetThemeMode ThemeDark
                 , SetEditorFontSize FontLarge
+                , SetLayoutDensity DensityCompact
+                , ToggleMdHelperBar
                 , ApplyMarkdownSnippet "**" "**" False
                 , EditorIndentMore
                 , EditorIndentLess
                 ]
                 startState
             s1.displaySettingsOpen `shouldBe` True
-            s1.displaySettings `shouldBe` darkLarge
+            s1.displaySettings `shouldBe` compactCollapsed
             savedList <- readIORef savedDsRef
             savedList `shouldBe`
-                [ DisplaySettings { theme = ThemeDark, fontSize = FontMedium }
+                [ defaultDisplaySettings { theme = ThemeDark }
                 , darkLarge
+                , darkLarge { layoutDensity = DensityCompact }
+                , compactCollapsed
                 ]
             cmds <- readIORef cmdRef
             cmds `shouldSatisfy` elem (CmdInsertMarkdownSnippet "**" "**" False)
@@ -1852,6 +1877,12 @@ spec = do
                 htmlActive = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s1 (viewClient jaMessages s1)))
             htmlActive `shouldSatisfy` Txt.isInfixOf "tt-display-settings-bar"
             htmlActive `shouldSatisfy` Txt.isInfixOf "tt-display-segmented"
+            htmlActive `shouldSatisfy` Txt.isInfixOf "role=\"group\""
+            htmlActive `shouldSatisfy` Txt.isInfixOf "aria-label=\"レイアウト\""
+            htmlActive `shouldSatisfy` Txt.isInfixOf "コンパクト"
+            -- ToggleMdHelperBar toggles back to expanded and persists
+            (s2, _) <- runActionQueue env [ToggleMdHelperBar, SetLayoutDensity DensityStandard] s1
+            s2.displaySettings `shouldBe` darkLarge { layoutDensity = DensityStandard, mdHelperCollapsed = False }
             htmlActive `shouldSatisfy` Txt.isInfixOf "tt-md-helper-bar"
             htmlActive `shouldSatisfy` Txt.isInfixOf "2026-11-20 18:30"
 

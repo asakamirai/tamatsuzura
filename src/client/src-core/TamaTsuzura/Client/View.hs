@@ -77,6 +77,7 @@ import           TamaTsuzura.Client.OfflineSync
     , ConflictKind(..)
     , DisplaySettings(..)
     , EditorFontSize(..)
+    , LayoutDensity(..)
     , NetworkStatus(..)
     , PendingSyncSave(..)
     , SyncConflict(..)
@@ -339,7 +340,7 @@ viewDisplaySettingsBar ::
     -> View () () ClientState ClientAction
 viewDisplaySettingsBar msgs ds =
     H.div_ [ HP.class_ "tt-display-settings-bar", HP.role_ "region", HP.aria_ "label" (ms msgs.actionDisplaySettings) ]
-        [ H.div_ [ HP.class_ "tt-display-setting-group" ]
+        [ H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayThemeLabel) ]
             [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayThemeLabel) ]
             , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
                 [ themeBtn ThemeSystem msgs.displayThemeSystem
@@ -347,12 +348,20 @@ viewDisplaySettingsBar msgs ds =
                 , themeBtn ThemeDark   msgs.displayThemeDark
                 ]
             ]
-        , H.div_ [ HP.class_ "tt-display-setting-group" ]
+        , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayFontSizeLabel) ]
             [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayFontSizeLabel) ]
             , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
                 [ sizeBtn FontSmall  msgs.displayFontSmall
                 , sizeBtn FontMedium msgs.displayFontMedium
                 , sizeBtn FontLarge  msgs.displayFontLarge
+                ]
+            ]
+        , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayLayoutDensityLabel) ]
+            [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayLayoutDensityLabel) ]
+            , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                [ densityBtn DensityAuto     msgs.displayDensityAuto
+                , densityBtn DensityStandard msgs.displayDensityStandard
+                , densityBtn DensityCompact  msgs.displayDensityCompact
                 ]
             ]
         ]
@@ -382,6 +391,20 @@ viewDisplaySettingsBar msgs ds =
                 , HP.class_ (ms cls)
                 , HP.aria_ "pressed" (if active then "true" else "false")
                 , HE.onClick (SetEditorFontSize sz)
+                ]
+                [ text (ms labelTxt) ]
+
+    densityBtn :: LayoutDensity -> Text -> View () () ClientState ClientAction
+    densityBtn density labelTxt =
+        let active :: Bool
+            active = ds.layoutDensity == density
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.aria_ "pressed" (if active then "true" else "false")
+                , HE.onClick (SetLayoutDensity density)
                 ]
                 [ text (ms labelTxt) ]
 

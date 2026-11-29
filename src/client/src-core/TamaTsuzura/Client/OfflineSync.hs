@@ -24,6 +24,7 @@ module TamaTsuzura.Client.OfflineSync
     , TabSyncEvent(..)
     , ThemeMode(..)
     , EditorFontSize(..)
+    , LayoutDensity(..)
     , DisplaySettings(..)
     , defaultDisplaySettings
     , UserExtensionPrefs(..)
@@ -562,32 +563,64 @@ instance FromJSON EditorFontSize where
         "large"  -> pure FontLarge
         _        -> pure FontMedium
 
--- | ブラウザ単位で永続化する表示設定 (テーマ・エディタ文字サイズ)。
+-- | UI レイアウト密度設定 (小型画面向け上部メニューのコンパクト化制御)。
+data LayoutDensity
+    = DensityAuto
+      -- ^ 狭い画面幅 (600px 以下) のみコンパクト表示、広幅は標準表示
+    | DensityStandard
+      -- ^ 画面幅を問わず標準レイアウトを維持
+    | DensityCompact
+      -- ^ 画面幅を問わずコンパクトレイアウトを適用
+    deriving (Eq, Show)
+
+instance ToJSON LayoutDensity where
+    toJSON DensityAuto     = Aeson.String "auto"
+    toJSON DensityStandard = Aeson.String "standard"
+    toJSON DensityCompact  = Aeson.String "compact"
+
+instance FromJSON LayoutDensity where
+    parseJSON = Aeson.withText "LayoutDensity" $ \case
+        "auto"     -> pure DensityAuto
+        "standard" -> pure DensityStandard
+        "compact"  -> pure DensityCompact
+        _          -> pure DensityAuto
+
+-- | ブラウザ単位で永続化する表示設定 (テーマ・エディタ文字サイズ・レイアウト密度・補助バー開閉)。
 data DisplaySettings = DisplaySettings
-    { theme    :: !ThemeMode
+    { theme             :: !ThemeMode
       -- ^ 配色テーマ
-    , fontSize :: !EditorFontSize
+    , fontSize          :: !EditorFontSize
       -- ^ エディタ文字サイズ
+    , layoutDensity     :: !LayoutDensity
+      -- ^ UI レイアウト密度 (小型画面向けコンパクト化)
+    , mdHelperCollapsed :: !Bool
+      -- ^ Markdown 入力補助バーを折りたたんでいるか
     } deriving (Eq, Show)
 
--- | 既定の表示設定 (システム追従・標準文字サイズ)。
+-- | 既定の表示設定 (システム追従・標準文字サイズ・自動レイアウト密度・補助バー展開)。
 defaultDisplaySettings :: DisplaySettings
 defaultDisplaySettings = DisplaySettings
-    { theme    = ThemeSystem
-    , fontSize = FontMedium
+    { theme             = ThemeSystem
+    , fontSize          = FontMedium
+    , layoutDensity     = DensityAuto
+    , mdHelperCollapsed = False
     }
 
 instance ToJSON DisplaySettings where
     toJSON ds = Aeson.object
-        [ "theme"    Aeson..= ds.theme
-        , "fontSize" Aeson..= ds.fontSize
+        [ "theme"             Aeson..= ds.theme
+        , "fontSize"          Aeson..= ds.fontSize
+        , "layoutDensity"     Aeson..= ds.layoutDensity
+        , "mdHelperCollapsed" Aeson..= ds.mdHelperCollapsed
         ]
 
 instance FromJSON DisplaySettings where
     parseJSON = Aeson.withObject "DisplaySettings" $ \ obj ->
         DisplaySettings
-            <$> obj Aeson..:? "theme"    Aeson..!= ThemeSystem
-            <*> obj Aeson..:? "fontSize" Aeson..!= FontMedium
+            <$> obj Aeson..:? "theme"             Aeson..!= ThemeSystem
+            <*> obj Aeson..:? "fontSize"          Aeson..!= FontMedium
+            <*> obj Aeson..:? "layoutDensity"     Aeson..!= DensityAuto
+            <*> obj Aeson..:? "mdHelperCollapsed" Aeson..!= False
 
 -- | 'DisplaySettings' を JSON 文字列へエンコードする。
 encodeDisplaySettingsJson :: DisplaySettings -> Text
@@ -1328,7 +1361,7 @@ foreign import javascript unsafe
     jsGetTimezoneOffsetMinutes :: IO Int
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium' })"
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', layoutDensity: 'auto', mdHelperCollapsed: false })"
     jsLoadDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe

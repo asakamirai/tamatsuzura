@@ -70,20 +70,30 @@ function updateThemeColorMeta(theme) {
   }
 }
 
+function normalizeDisplaySettings(raw) {
+  const theme = raw && (raw.theme === "light" || raw.theme === "dark" || raw.theme === "system")
+    ? raw.theme
+    : "system";
+  const fontSize = raw && (raw.fontSize === "small" || raw.fontSize === "medium" || raw.fontSize === "large")
+    ? raw.fontSize
+    : "medium";
+  const layoutDensity = raw && (raw.layoutDensity === "auto" || raw.layoutDensity === "standard" || raw.layoutDensity === "compact")
+    ? raw.layoutDensity
+    : "auto";
+  const mdHelperCollapsed = Boolean(raw && raw.mdHelperCollapsed === true);
+  return { theme, fontSize, layoutDensity, mdHelperCollapsed };
+}
+
 function applyDisplaySettingsToDom(settings) {
   if (typeof document === "undefined" || !document.documentElement) {
     return;
   }
-  const theme = settings && (settings.theme === "light" || settings.theme === "dark" || settings.theme === "system")
-    ? settings.theme
-    : "system";
-  const fontSize = settings && (settings.fontSize === "small" || settings.fontSize === "medium" || settings.fontSize === "large")
-    ? settings.fontSize
-    : "medium";
-  lastAppliedThemeSetting = theme;
-  document.documentElement.dataset.theme = theme;
-  document.documentElement.dataset.fontSize = fontSize;
-  updateThemeColorMeta(theme);
+  const normalized = normalizeDisplaySettings(settings);
+  lastAppliedThemeSetting = normalized.theme;
+  document.documentElement.dataset.theme = normalized.theme;
+  document.documentElement.dataset.fontSize = normalized.fontSize;
+  document.documentElement.dataset.layoutDensity = normalized.layoutDensity;
+  updateThemeColorMeta(normalized.theme);
 }
 
 function initMobileViewportAndFocusBridge() {
@@ -424,7 +434,7 @@ function initMobileViewportAndFocusBridge() {
 }
 
 function readDisplaySettingsFromStorage() {
-  const fallback = { theme: "system", fontSize: "medium" };
+  const fallback = normalizeDisplaySettings(null);
   try {
     if (typeof localStorage === "undefined") {
       return fallback;
@@ -433,15 +443,7 @@ function readDisplaySettingsFromStorage() {
     if (!raw) {
       return fallback;
     }
-    const parsed = JSON.parse(raw);
-    return {
-      theme: parsed && (parsed.theme === "light" || parsed.theme === "dark" || parsed.theme === "system")
-        ? parsed.theme
-        : "system",
-      fontSize: parsed && (parsed.fontSize === "small" || parsed.fontSize === "medium" || parsed.fontSize === "large")
-        ? parsed.fontSize
-        : "medium",
-    };
+    return normalizeDisplaySettings(JSON.parse(raw));
   } catch (_err) {
     return fallback;
   }
@@ -1594,15 +1596,7 @@ class TamaTsuzuraOfflineStoreBridge {
 
   saveDisplaySettings(jsonStr) {
     try {
-      const parsed = JSON.parse(jsonStr);
-      const settings = {
-        theme: parsed && (parsed.theme === "light" || parsed.theme === "dark" || parsed.theme === "system")
-          ? parsed.theme
-          : "system",
-        fontSize: parsed && (parsed.fontSize === "small" || parsed.fontSize === "medium" || parsed.fontSize === "large")
-          ? parsed.fontSize
-          : "medium",
-      };
+      const settings = normalizeDisplaySettings(JSON.parse(jsonStr));
       applyDisplaySettingsToDom(settings);
       if (typeof localStorage !== "undefined") {
         localStorage.setItem(DISPLAY_SETTINGS_STORAGE_KEY, JSON.stringify(settings));

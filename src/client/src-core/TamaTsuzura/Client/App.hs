@@ -204,6 +204,7 @@ import           TamaTsuzura.Client.OfflineSync
     , ConflictKind(..)
     , DisplaySettings(..)
     , EditorFontSize(..)
+    , LayoutDensity(..)
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
@@ -1228,6 +1229,10 @@ data ClientAction
       -- ^ 配色テーマの変更
     | SetEditorFontSize !EditorFontSize
       -- ^ エディタ文字サイズの変更
+    | SetLayoutDensity !LayoutDensity
+      -- ^ UI レイアウト密度 (自動・標準・コンパクト) の変更
+    | ToggleMdHelperBar
+      -- ^ Markdown 入力補助バーの展開・折りたたみ切替
     | ApplyMarkdownSnippet !Text !Text !Bool
       -- ^ Markdown 入力補助バーからスニペット挿入を実行 (前置, 後置, 行頭前置か)
     | ApplyRubySnippet !Text !Text !Text
@@ -3569,6 +3574,8 @@ mayAffectPreview action = case action of
     ViewportNarrowChanged{}               -> False
     SetThemeMode{}                        -> False
     SetEditorFontSize{}                   -> False
+    SetLayoutDensity{}                    -> False
+    ToggleMdHelperBar                     -> False
     ToggleMetadataPanel                   -> False
     ToggleExtensionsPanel                 -> False
     UpdateExtensionParam{}                -> False
@@ -3875,18 +3882,26 @@ updateClientCore env action = case action of
     SetThemeMode nextTheme -> do
         st <- get
         let nextDs :: DisplaySettings
-            nextDs = DisplaySettings
-                { theme    = nextTheme
-                , fontSize = st.displaySettings.fontSize
-                }
+            nextDs = st.displaySettings { theme = nextTheme }
         modify (\ s -> s { displaySettings = nextDs })
         io_ (env.offlineStore.saveDisplaySettings nextDs)
     SetEditorFontSize nextSize -> do
         st <- get
         let nextDs :: DisplaySettings
-            nextDs = DisplaySettings
-                { theme    = st.displaySettings.theme
-                , fontSize = nextSize
+            nextDs = st.displaySettings { fontSize = nextSize }
+        modify (\ s -> s { displaySettings = nextDs })
+        io_ (env.offlineStore.saveDisplaySettings nextDs)
+    SetLayoutDensity nextDensity -> do
+        st <- get
+        let nextDs :: DisplaySettings
+            nextDs = st.displaySettings { layoutDensity = nextDensity }
+        modify (\ s -> s { displaySettings = nextDs })
+        io_ (env.offlineStore.saveDisplaySettings nextDs)
+    ToggleMdHelperBar -> do
+        st <- get
+        let nextDs :: DisplaySettings
+            nextDs = st.displaySettings
+                { mdHelperCollapsed = not st.displaySettings.mdHelperCollapsed
                 }
         modify (\ s -> s { displaySettings = nextDs })
         io_ (env.offlineStore.saveDisplaySettings nextDs)
