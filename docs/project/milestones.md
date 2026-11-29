@@ -296,3 +296,29 @@
     - HTML 出力（`<ruby>` 要素付き）や外部小説サイト向け形式（Phase 1 で確定した対象、傍点採用時は確定仕様に従う）へのエクスポート変換機能
     - 自動テストおよび `docs/MANUAL_TESTS.md`・関連設計ドキュメント（必要に応じ `docs/REQUIREMENTS.md`・`docs/project/features.md`）の同期更新
 - **完了条件**: Phase 1 の方式比較に基づき採用方式が確定し、決定方式によるルビ（および採用時の傍点）のプレビュー表示・コードブロックや既存 Markdown 記法との非衝突・同梱 Haskell 拡張による記法統一/変換・モバイル入力補助からのルビ付与・HTML/外部形式エクスポート変換が自動テストおよび `docs/MANUAL_TESTS.md` で一貫して検証できること（なお、Phase 1 で対応見送りまたはスコープ変更に合意した場合は、検討結果・理由の文書化とマイルストーン再調整に従う）。
+
+---
+
+## M25: 文書ごとの一意 URL（ディープリンク）と履歴ナビゲーション対応
+- **目的**: 各文書に一意の URL パス（`<PUBLIC_URL_PATH>/documents/<docId>`、ルート配置時は `/documents/<docId>`）を割り当て、文書オープン時のブラウザ URL 同期、URL 直接アクセス時の初期文書オープン（所有者一致検証および未ログイン時のログイン後自動オープンを含む）、およびブラウザの戻る／進む（History API）に対応する。あわせて CGI 実体パス（`api.cgi`）を変えずに配下パスでも静的アセット・API・PWA が正しく動作するようデプロイ資材・サーバ静的配信・Service Worker を整備する。
+- **前提・制約**:
+  - URL 表現はパス方式（`<base>/documents/<docId>`）を採用する（既存の `DocumentId` は URL パス安全な ASCII 識別子であり、Markdown プレビューの見出し TOC アンカー `#tt-md-heading-...` とも衝突しない）。
+  - CGI バイナリおよび公開 `api.cgi` の実体パスは変更せず、`deploy_assets/templates/htaccess.in`・`deploy_assets/setup.sh` および Warp 静的配信 (`TamaTsuzura.Server.Static`) で配下パスのフォールバックとアセット／ベースパス解決を担う（既存 CGI 環境への適用時は `setup.sh` の再実行を案内し、`setup.sh` を経由しない手動サブディレクトリ配置時の注意点も `docs/DEPLOY.md` に明記する）。
+  - `<base href>` はページ内 `#` アンカーリンクの遷移先をアプリルートへ飛ばす HTML 仕様上の副作用があるため採用せず、現行 CSP（インラインスクリプト禁止）を維持したままアセットパスおよびベースパスを解決する。
+  - 所有者一致の確認は、オンライン時はサーバ API の `owner_id` 検証（他ユーザー所有・不存在は 404 で秘匿）に依拠し、オフライン時（`AuthOfflineCached` / IndexedDB キャッシュ参照）でも `ownerId == currentUserId` を厳格に照合する。
+- **作業項目**:
+  - **Phase 1（サーバ・デプロイ資材・アセット／SW ベースパス解決基盤）**:
+    - `deploy_assets/templates/htaccess.in` へ文書 URL（`GET`/`HEAD` かつ `^documents/[A-Za-z0-9_-]{1,64}/?$` 等、`Common.Document.mkDocumentId` と整合する範囲）の `index.html` 内部フォールバックを追加（`/api/*`・`.sqlite3` 遮断・存在しない静的アセットの 404 および非 `GET`/`HEAD` の扱いは維持）
+    - `src/server/src/TamaTsuzura/Server/Static.hs` へ Warp 側の文書 URL パス（`GET`/`HEAD` のみ、末尾スラッシュおよび ID 文字種・長さ上限の受理境界を `.htaccess` と統一）→ `index.html` フォールバックを追加
+    - `src/client/web/index.html`・`src/client/web/index.js`・`src/client/web/sw.js`・`deploy_assets/setup.sh`・`scripts/build-wasm.sh` を更新し、配下パス `/documents/<docId>` からでも CSS/JS/manifest/icons/Wasm/SW がアプリルート基準で正しく読み込まれるよう整備（`index.html` の既定アセットパスは Warp ルート配信向けに `/` 基準とし、`setup.sh` で `PUBLIC_URL_PATH` プレフィックスおよびベースパス `<meta>` へ展開、`index.js` 内は `import.meta.url` 基準で `.wasm`/`sw.js` を解決、`setup.sh` の純粋 bash 制約を守りつつデプロイパス変更時の SW キャッシュ整合およびオフライン直接起動へ対応）
+    - `TamaTsuzura.Client.Api` の `ApiBaseUrl` 解決（外部オリジン許容を維持しつつ `/documents/<docId>` 配下でも正しいアプリルートを導出）と、それとは独立した同一オリジン専用のルーティング用アプリベースパス導出（`history.pushState`/`replaceState` のクロスオリジン `SecurityError` 防止）を整備し、サーバ単体テストおよび `setup.sh --dry-run` / 疑似環境で検証
+  - **Phase 2（クライアント URL ルーティング・ディープリンク・History API 実装）**:
+    - ブラウザ URL 読み取りおよび History API（`pushState` / `replaceState` / `popstate` 購読）の薄い JSFFI ブリッジと、純粋な文書 URL パース／生成ロジックを実装
+    - 起動時ディープリンク処理の実装：URL に文書 ID が含まれる場合、既存の起動時最新未保存ドラフト自動復元 (`maybeAutoOpenLatestDraft`) よりディープリンク対象を優先して抑止し、認証済み（オンライン）なら対象文書を初期オープン、未ログインならログイン画面を表示しログイン成功後に自動オープン、ユーザー不一致・不存在（404）・不正 ID の場合はエラー通知を表示して `replaceState` でアプリルート URL へ復帰（ルート URL 起動時の自動ドラフト復元時は `replaceState` で URL 同期）
+    - オフライン認証（`AuthOfflineCached`）時のディープリンク対応（IndexedDB キャッシュ／ドラフト参照時の `ownerId == currentUserId` 厳格検証、不一致・未キャッシュ時は通知してルートへ復帰）およびゴミ箱内文書 URL 直接アクセス時の安全な整合
+    - URL 同期・履歴管理の網羅対応：文書切替・新規文書作成（オンライン／オフライン `local-*`）・インポート時の `pushState` 更新（同一 URL への重複 `pushState` 抑止）、ブラウザの戻る／進む（`popstate`）追従と未保存変更確認モーダル連携（キャンセル時は元の文書 URL へ復帰）、オフライン仮 ID（`local-*`）のオンライン昇格時およびマルチタブ同期（`TabDocDeleted` による表示中文書削除・他タブでの `local-*` 昇格）時の `replaceState` 追従、文書未選択・削除・ログアウト・セッション失効（背景 401）・未ログイン直リンク後の新規登録（Sign up）完了時の保留ディープリンク整理およびルート URL 復帰、ならびに Markdown TOC アンカーリンクとの非衝突確認
+  - **Phase 3（自動テスト拡充とドキュメント同期）**:
+    - `src/server/test/StaticSpec.hs`（および必要に応じ関連 Spec）・`src/client/test/Spec.hs` の境界テスト拡充（サブディレクトリ配置、不正 ID／HTTP メソッド境界、未ログイン→ログイン後オープン、ユーザー不一致、既存ドラフト自動復元との優先順位、オフライン所有者一致、`local-*` 昇格・マルチタブ追従、`popstate`＋未保存キャンセル、TOC ハッシュ非衝突）
+    - `scripts/test-live-api.py`（配下パス SPA フォールバック・アセット参照・404/405 境界）および `e2e/` Playwright テスト（URL 変化・直リンク再読み込み・未ログイン→ログイン後自動オープン・別ユーザーアクセス拒否・戻る／進む）の追加
+    - `docs/DEPLOY.md`・`deploy_assets/README.md`・`docs/MANUAL_TESTS.md`・`docs/project/features.md` の同期更新
+- **完了条件**: ルート配置（Warp 等）およびサブディレクトリ CGI 配置（Apache + `setup.sh`）の双方で、文書を開くとブラウザ URL が `<base>/documents/<docId>` へ更新され、その URL への直接アクセス（オンライン／オフライン・未ログイン後のログイン遷移を含む）で所有者一致の検証を経て対象文書が開かれ、別ユーザー・不存在文書は拒否されてルートへ戻り、戻る／進む（未保存変更保護含む）および Markdown TOC リンク・PWA オフライン起動が自動テストおよび `docs/MANUAL_TESTS.md` で一貫して検証できること。
