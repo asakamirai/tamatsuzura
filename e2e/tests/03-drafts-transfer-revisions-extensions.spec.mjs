@@ -33,12 +33,16 @@ test.describe('MT-5 / MT-6 / MT-7 / MT-10 / MT-14 / MT-23 / MT-31: Drafts, Trans
       await page.locator('.tt-header').getByRole('button', { name: '拡張機能' }).click();
       await expect(page.locator('.tt-ext-panel')).toContainText('文書を開くと拡張コマンドを実行できます');
       // Enable "テキスト変換" extension
-      const transformCard = page.locator('.tt-ext-card', { hasText: 'テキスト変換' });
+      const transformCard = page.locator('.tt-ext-card', {
+        has: page.locator('.tt-ext-card-name', { hasText: 'テキスト変換' }),
+      });
       await transformCard.locator('input[type="checkbox"]').check();
       await page.reload({ waitUntil: 'domcontentloaded' });
       await page.locator('.tt-shell').waitFor({ state: 'visible', timeout: 30_000 });
       await page.locator('.tt-header').getByRole('button', { name: '拡張機能' }).click();
-      await expect(page.locator('.tt-ext-card', { hasText: 'テキスト変換' }).locator('input[type="checkbox"]')).toBeChecked();
+      await expect(
+        page.locator('.tt-ext-card', { has: page.locator('.tt-ext-card-name', { hasText: 'テキスト変換' }) }).locator('input[type="checkbox"]')
+      ).toBeChecked();
       await page.locator('.tt-ext-panel').getByRole('button', { name: '閉じる' }).click();
 
       // MT-5: IndexedDB draft auto-save, reload restore, discard
