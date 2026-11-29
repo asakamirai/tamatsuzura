@@ -408,6 +408,15 @@ viewDisplaySettingsBar msgs ds =
                 ]
                 [ text (ms labelTxt) ]
 
+-- | 標準表示用の通常ラベルとコンパクト表示用の短縮／記号ラベルを併置する。
+-- CSS メディアクエリおよび @data-layout-density@ だけで即座に切り替えるため両方を描画し、
+-- コンパクト記号側へ @aria-hidden=\"true\"@ を付与してボタン本体の @aria-label@ と整合させる。
+viewAdaptiveLabel :: Text -> Text -> [View () () ClientState ClientAction]
+viewAdaptiveLabel fullTxt compactTxt =
+    [ H.span_ [ HP.class_ "tt-label-full" ] [ text (ms fullTxt) ]
+    , H.span_ [ HP.class_ "tt-label-compact", HP.aria_ "hidden" "true" ] [ text (ms compactTxt) ]
+    ]
+
 viewHeader :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewHeader msgs state =
     H.header_ [ HP.class_ "tt-header" ]
@@ -416,17 +425,22 @@ viewHeader msgs state =
             , H.p_ [ HP.class_ "tt-subtitle" ] [ text (ms msgs.appSubtitle) ]
             ]
         , H.div_ [ HP.class_ "tt-header-actions" ]
-            ( [ viewConnectionBadge msgs state.networkStatus state.connectionStatus ]
-                <> viewSyncStatusIndicator msgs state
+            ( [ H.div_ [ HP.class_ "tt-header-status-strip" ]
+                    ( viewConnectionBadge msgs state.networkStatus state.connectionStatus
+                    : viewSyncStatusIndicator msgs state
+                    )
+              ]
                 <> headerPrimaryActions
                 <> [ H.div_ [ HP.class_ "tt-overflow-wrap" ]
                         ( [ H.button_
                                 [ HP.type_ "button"
                                 , HP.class_ (ms headerMenuBtnClass)
+                                , HP.aria_ "label" (ms msgs.actionHeaderMenu)
+                                , HP.title_ (ms msgs.actionHeaderMenu)
                                 , HP.aria_ "expanded" (if state.headerMenuOpen then "true" else "false")
                                 , HE.onClick ToggleHeaderMenu
                                 ]
-                                [ text (ms msgs.actionHeaderMenu) ]
+                                (viewAdaptiveLabel msgs.actionHeaderMenu msgs.actionHeaderMenuCompact)
                           ]
                             <> [ H.div_
                                     [ HP.class_ "tt-overflow-backdrop"
@@ -448,8 +462,8 @@ viewHeader msgs state =
     headerMenuBtnClass :: Text
     headerMenuBtnClass =
         if state.headerMenuOpen
-            then "tt-btn tt-btn-secondary tt-btn-compact tt-mobile-only tt-btn-active"
-            else "tt-btn tt-btn-secondary tt-btn-compact tt-mobile-only"
+            then "tt-btn tt-btn-secondary tt-btn-compact tt-mobile-only tt-compact-icon-btn tt-btn-active"
+            else "tt-btn tt-btn-secondary tt-btn-compact tt-mobile-only tt-compact-icon-btn"
 
     headerMenuPanelClass :: Text
     headerMenuPanelClass =
@@ -492,11 +506,13 @@ viewHeader msgs state =
     createDocButton =
         H.button_
             ( [ HP.type_ "button"
-              , HP.class_ "tt-btn tt-btn-primary tt-btn-compact"
+              , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-compact-icon-btn"
+              , HP.aria_ "label" (ms createLabel)
+              , HP.title_ (ms createLabel)
               , HE.onClick RequestCreateDocument
               ] <> disabledAttr isCreatingOrImporting
             )
-            [ text (ms createLabel) ]
+            (viewAdaptiveLabel createLabel createCompactLabel)
 
     workspaceHeaderSecondaryButtons :: UserProfile -> Bool -> [View () () ClientState ClientAction]
     workspaceHeaderSecondaryButtons userProf isOfflineAuth =
@@ -565,6 +581,12 @@ viewHeader msgs state =
             then msgs.actionCreating
             else msgs.actionNewDocument
 
+    createCompactLabel :: Text
+    createCompactLabel =
+        if state.isCreatingDocument
+            then msgs.actionCreatingCompact
+            else msgs.actionNewDocumentCompact
+
     importLabel :: Text
     importLabel =
         if state.isImportingDocument
@@ -595,8 +617,13 @@ viewConnectionBadge msgs netStatus connStatus =
                 ConnChecking -> ("tt-badge tt-badge-checking", msgs.statusChecking)
                 ConnOnline   -> ("tt-badge tt-badge-online",   msgs.statusOnline)
                 ConnError{}  -> ("tt-badge tt-badge-error",    msgs.statusError)
-    in  H.span_ [ HP.class_ badgeClass, HP.role_ "status" ]
-            [ text (ms labelText) ]
+    in  H.span_
+            [ HP.class_ badgeClass
+            , HP.role_ "status"
+            , HP.aria_ "label" (ms labelText)
+            , HP.title_ (ms labelText)
+            ]
+            [ H.span_ [ HP.class_ "tt-badge-label" ] [ text (ms labelText) ] ]
 
 viewSyncStatusIndicator :: UiMessages -> ClientState -> [View () () ClientState ClientAction]
 viewSyncStatusIndicator msgs state = case state.authState of
@@ -1205,6 +1232,15 @@ viewEditorPane msgs state =
                 viewActiveEditor msgs state doc
         ]
 
+-- | Markdown 入力補助バーおよび開閉トグルを表示できる編集コンテキストか判定する。
+canShowMarkdownHelper :: ClientState -> Bool -> Bool
+canShowMarkdownHelper state readOnly =
+    not readOnly
+        && state.draft.format == FormatMarkdown
+        && state.editorViewMode /= ModePreview
+        && not state.revisionHistory.isHistoryOpen
+        && not state.extensionsPanelOpen
+
 viewActiveEditor :: UiMessages -> ClientState -> Document -> View () () ClientState ClientAction
 viewActiveEditor msgs state doc =
     H.div_ [ HP.class_ (ms shellClass) ]
@@ -1224,11 +1260,8 @@ viewActiveEditor msgs state doc =
         , if state.extensionsPanelOpen
             then viewExtensionsPanel msgs state readOnly
             else H.div_ [ HP.class_ "tt-slot-empty" ] []
-        , if not readOnly
-            && state.draft.format == FormatMarkdown
-            && state.editorViewMode /= ModePreview
-            && not state.revisionHistory.isHistoryOpen
-            && not state.extensionsPanelOpen
+        , if canShowMarkdownHelper state readOnly
+            && not state.displaySettings.mdHelperCollapsed
             then viewMarkdownHelperBar msgs
             else H.div_ [ HP.class_ "tt-slot-empty" ] []
         , viewEditorWorkspace msgs state
@@ -1297,42 +1330,52 @@ viewDraftRecoveryBanner msgs state doc readOnly =
 
 viewEditorToolbar :: UiMessages -> ClientState -> Document -> View () () ClientState ClientAction
 viewEditorToolbar msgs state doc =
-    H.div_ [ HP.class_ "tt-editor-toolbar" ]
-        [ H.div_ [ HP.class_ "tt-toolbar-group" ]
+    H.div_ [ HP.class_ (ms toolbarClass) ]
+        [ H.div_ [ HP.class_ "tt-toolbar-group tt-toolbar-group-primary" ]
             [ H.button_
                 [ HP.type_ "button"
-                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-mobile-only"
+                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-mobile-only tt-compact-icon-btn"
+                , HP.aria_ "label" (ms msgs.actionBackToList)
+                , HP.title_ (ms msgs.actionBackToList)
                 , HE.onClick ReturnToList
                 ]
-                [ text (ms msgs.actionBackToList) ]
+                (viewAdaptiveLabel msgs.actionBackToList msgs.actionBackToListCompact)
             , viewSaveOrTrashPrimaryActions
             ]
-        , H.div_ [ HP.class_ "tt-toolbar-group" ]
+        , H.div_ [ HP.class_ "tt-toolbar-group tt-toolbar-group-secondary" ]
             ( viewModeButtons
                 <> [ H.button_
                         ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-undo-redo-btn"
+                          , HP.aria_ "label" (ms msgs.actionUndo)
+                          , HP.title_ (ms msgs.actionUndo)
                           , textProp "data-keep-editor-focus" "true"
                           , HE.onClick EditorUndoClicked
                           ] <> disabledAttr (readOnly || not state.canUndo)
                         )
-                        [ text (ms msgs.actionUndo) ]
+                        (viewAdaptiveLabel msgs.actionUndo msgs.actionUndoCompact)
                    , H.button_
                         ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-undo-redo-btn"
+                          , HP.aria_ "label" (ms msgs.actionRedo)
+                          , HP.title_ (ms msgs.actionRedo)
                           , textProp "data-keep-editor-focus" "true"
                           , HE.onClick EditorRedoClicked
                           ] <> disabledAttr (readOnly || not state.canRedo)
                         )
-                        [ text (ms msgs.actionRedo) ]
-                   , H.div_ [ HP.class_ "tt-overflow-wrap" ]
+                        (viewAdaptiveLabel msgs.actionRedo msgs.actionRedoCompact)
+                   ]
+                <> mdHelperToggleButton
+                <> [ H.div_ [ HP.class_ "tt-overflow-wrap" ]
                         ( [ H.button_
                                 [ HP.type_ "button"
                                 , HP.class_ (ms toolbarMenuBtnClass)
+                                , HP.aria_ "label" (ms msgs.actionToolbarMore)
+                                , HP.title_ (ms msgs.actionToolbarMore)
                                 , HP.aria_ "expanded" (if state.toolbarMenuOpen then "true" else "false")
                                 , HE.onClick ToggleToolbarMenu
                                 ]
-                                [ text (ms msgs.actionToolbarMore) ]
+                                (viewAdaptiveLabel msgs.actionToolbarMore msgs.actionToolbarMoreCompact)
                           ]
                             <> [ H.div_
                                     [ HP.class_ "tt-overflow-backdrop"
@@ -1403,11 +1446,45 @@ viewEditorToolbar msgs state doc =
             )
         ]
   where
+    toolbarClass :: Text
+    toolbarClass =
+        if readOnly
+            then "tt-editor-toolbar tt-editor-toolbar-readonly"
+            else "tt-editor-toolbar"
+
     toolbarMenuBtnClass :: Text
     toolbarMenuBtnClass =
         if state.toolbarMenuOpen
-            then "tt-btn tt-btn-secondary tt-btn-compact tt-mobile-only tt-btn-active"
-            else "tt-btn tt-btn-secondary tt-btn-compact tt-mobile-only"
+            then "tt-btn tt-btn-secondary tt-btn-compact tt-mobile-only tt-compact-icon-btn tt-btn-active"
+            else "tt-btn tt-btn-secondary tt-btn-compact tt-mobile-only tt-compact-icon-btn"
+
+    mdHelperToggleButton :: [View () () ClientState ClientAction]
+    mdHelperToggleButton
+        | canShowMarkdownHelper state readOnly =
+            let isExpanded :: Bool
+                isExpanded = not state.displaySettings.mdHelperCollapsed
+
+                ariaLabelText :: Text
+                ariaLabelText =
+                    if isExpanded then msgs.actionHideMdHelper else msgs.actionShowMdHelper
+
+                btnClass :: Text
+                btnClass =
+                    if isExpanded
+                        then "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-md-helper-toggle-btn tt-btn-active"
+                        else "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-md-helper-toggle-btn"
+            in  [ H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ (ms btnClass)
+                    , HP.aria_ "label" (ms ariaLabelText)
+                    , HP.title_ (ms ariaLabelText)
+                    , HP.aria_ "expanded" (if isExpanded then "true" else "false")
+                    , textProp "data-keep-editor-focus" "true"
+                    , HE.onClick ToggleMdHelperBar
+                    ]
+                    (viewAdaptiveLabel msgs.actionToggleMdHelper msgs.actionToggleMdHelperCompact)
+                ]
+        | otherwise = []
 
     toolbarMenuPanelClass :: Text
     toolbarMenuPanelClass =
@@ -1458,22 +1535,31 @@ viewEditorToolbar msgs state doc =
     viewSaveOrTrashPrimaryActions
         | readOnly =
             H.div_ [ HP.class_ "tt-toolbar-inline" ]
-                [ H.span_ [ HP.class_ "tt-state-pill tt-state-readonly" ]
-                    [ text (ms msgs.stateReadOnlyLabel) ]
+                [ H.span_
+                    [ HP.class_ "tt-state-pill tt-state-readonly"
+                    , HP.role_ "status"
+                    , HP.aria_ "label" (ms msgs.stateReadOnlyLabel)
+                    , HP.title_ (ms msgs.stateReadOnlyLabel)
+                    ]
+                    [ H.span_ [ HP.class_ "tt-state-pill-text" ] [ text (ms msgs.stateReadOnlyLabel) ] ]
                 , H.button_
                     ( [ HP.type_ "button"
-                      , HP.class_ "tt-btn tt-btn-primary tt-btn-compact"
+                      , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-toolbar-action-btn"
+                      , HP.aria_ "label" (ms msgs.actionRestore)
+                      , HP.title_ (ms msgs.actionRestore)
                       , HE.onClick (RestoreDocument doc.id)
                       ] <> disabledAttr (isBusy || isOfflineAuth)
                     )
-                    [ text (ms msgs.actionRestore) ]
+                    (viewAdaptiveLabel msgs.actionRestore msgs.actionRestoreCompact)
                 , H.button_
                     ( [ HP.type_ "button"
-                      , HP.class_ "tt-btn tt-btn-danger tt-btn-compact"
+                      , HP.class_ "tt-btn tt-btn-danger tt-btn-compact tt-toolbar-action-btn"
+                      , HP.aria_ "label" (ms msgs.actionPermanentDelete)
+                      , HP.title_ (ms msgs.actionPermanentDelete)
                       , HE.onClick (RequestPermanentDelete doc.id)
                       ] <> disabledAttr (isBusy || isOfflineAuth)
                     )
-                    [ text (ms msgs.actionPermanentDelete) ]
+                    (viewAdaptiveLabel msgs.actionPermanentDelete msgs.actionPermanentDeleteCompact)
                 ]
         | otherwise =
             let saveLabel :: Text
@@ -1493,12 +1579,20 @@ viewEditorToolbar msgs state doc =
             in  H.div_ [ HP.class_ "tt-toolbar-inline" ]
                     [ H.button_
                         ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-primary tt-btn-compact"
+                          , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-save-btn"
+                          , HP.aria_ "label" (ms saveLabel)
+                          , HP.title_ (ms saveLabel)
                           , HE.onClick SaveCurrentDocument
                           ] <> disabledAttr (isSaving || not isDirty)
                         )
                         [ text (ms saveLabel) ]
-                    , H.span_ [ HP.class_ (ms stateClass) ] [ text (ms stateLabel) ]
+                    , H.span_
+                        [ HP.class_ (ms stateClass)
+                        , HP.role_ "status"
+                        , HP.aria_ "label" (ms stateLabel)
+                        , HP.title_ (ms stateLabel)
+                        ]
+                        [ H.span_ [ HP.class_ "tt-state-pill-text" ] [ text (ms stateLabel) ] ]
                     ]
 
     viewModeButtons :: [View () () ClientState ClientAction]
@@ -1506,24 +1600,31 @@ viewEditorToolbar msgs state doc =
         FormatPlainText -> []
         FormatMarkdown  ->
             [ H.div_ [ HP.class_ "tt-mode-switch", HP.role_ "tablist" ]
-                [ modeBtn ModeEdit    msgs.modeEditLabel    ""
-                , modeBtn ModeSplit   msgs.modeSplitLabel   " tt-desktop-only"
-                , modeBtn ModePreview msgs.modePreviewLabel ""
+                [ modeBtn ModeEdit    msgs.modeEditLabel    Nothing                      ""
+                , modeBtn ModeSplit   msgs.modeSplitLabel   Nothing                      " tt-desktop-only"
+                , modeBtn ModePreview msgs.modePreviewLabel (Just msgs.modePreviewCompact) ""
                 ]
             ]
 
-    modeBtn :: EditorViewMode -> Text -> Text -> View () () ClientState ClientAction
-    modeBtn mode labelText extraClass =
+    modeBtn :: EditorViewMode -> Text -> Maybe Text -> Text -> View () () ClientState ClientAction
+    modeBtn mode labelText mCompactLabel extraClass =
         let activeClass :: Text
             activeClass = if state.editorViewMode == mode then " tt-mode-btn-active" else ""
+
+            btnContent :: [View () () ClientState ClientAction]
+            btnContent = case mCompactLabel of
+                Nothing         -> [ text (ms labelText) ]
+                Just compactTxt -> viewAdaptiveLabel labelText compactTxt
         in  H.button_
                 [ HP.type_ "button"
                 , HP.class_ (ms ("tt-mode-btn" <> activeClass <> extraClass))
                 , HP.role_ "tab"
+                , HP.aria_ "label" (ms labelText)
+                , HP.title_ (ms labelText)
                 , HP.aria_ "selected" (if state.editorViewMode == mode then "true" else "false")
                 , HE.onClick (SetEditorViewMode mode)
                 ]
-                [ text (ms labelText) ]
+                btnContent
 
 viewTitleAndMetadata :: UiMessages -> ClientState -> Bool -> View () () ClientState ClientAction
 viewTitleAndMetadata msgs state readOnly =

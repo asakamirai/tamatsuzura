@@ -235,6 +235,18 @@ body {
   gap: 0.45rem;
 }
 
+.tt-header-status-strip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.tt-label-compact {
+  display: none;
+}
+
 /* Badges & Pills */
 .tt-badge,
 .tt-state-pill {
@@ -2437,4 +2449,555 @@ body {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+/* ============================================================================
+ * Compact Layout Density (M26)
+ * Placed after @media (max-width: 899px) and @media (pointer: coarse) so
+ * compact sizing intentionally overrides the 44px touch target floor while
+ * Standard mode preserves full 44px targets.
+ * ============================================================================ */
+
+/* 1. Size compression: always active when layoutDensity="compact" (all widths) */
+:root[data-layout-density="compact"] .tt-header {
+  padding: calc(0.22rem + env(safe-area-inset-top, 0px)) 0.45rem 0.22rem;
+  gap: 0.22rem 0.35rem;
+}
+
+:root[data-layout-density="compact"] .tt-subtitle {
+  display: none;
+}
+
+:root[data-layout-density="compact"] .tt-title {
+  font-size: 0.86rem;
+}
+
+:root[data-layout-density="compact"] .tt-header .tt-btn,
+:root[data-layout-density="compact"] .tt-header .tt-btn-compact,
+:root[data-layout-density="compact"] .tt-header .tt-user-pill-btn {
+  min-height: 30px;
+  min-width: 30px;
+  padding: 0.14rem 0.5rem;
+  font-size: 0.78rem;
+  border-radius: 6px;
+}
+
+:root[data-layout-density="compact"] .tt-header .tt-badge {
+  font-size: 0.7rem;
+  padding: 0.1rem 0.4rem;
+}
+
+:root[data-layout-density="compact"] .tt-editor-shell .tt-editor-toolbar {
+  padding: 0.2rem 0.4rem;
+  gap: 0.22rem 0.3rem;
+}
+
+:root[data-layout-density="compact"] .tt-editor-toolbar .tt-toolbar-group,
+:root[data-layout-density="compact"] .tt-editor-toolbar .tt-toolbar-inline {
+  gap: 0.22rem;
+}
+
+:root[data-layout-density="compact"] .tt-editor-toolbar .tt-btn,
+:root[data-layout-density="compact"] .tt-editor-toolbar .tt-btn-compact {
+  min-height: 30px;
+  min-width: 30px;
+  padding: 0.14rem 0.45rem;
+  font-size: 0.76rem;
+  border-radius: 6px;
+}
+
+:root[data-layout-density="compact"] .tt-editor-toolbar .tt-mode-switch {
+  border-radius: 6px;
+}
+
+:root[data-layout-density="compact"] .tt-editor-toolbar .tt-mode-btn {
+  min-height: 28px;
+  min-width: 32px;
+  padding: 0.1rem 0.4rem;
+  font-size: 0.74rem;
+}
+
+:root[data-layout-density="compact"] .tt-editor-shell .tt-doc-header-fields {
+  padding: 0.18rem 0.45rem;
+  gap: 0.2rem;
+}
+
+:root[data-layout-density="compact"] .tt-doc-header-fields .tt-title-input {
+  min-height: 30px;
+  padding: 0.14rem 0.35rem;
+  font-size: 0.94rem;
+}
+
+:root[data-layout-density="compact"] .tt-md-helper-bar {
+  padding: 0.18rem 0.4rem;
+  gap: 0.2rem;
+}
+
+:root[data-layout-density="compact"] .tt-md-helper-bar .tt-md-helper-btn {
+  min-height: 28px;
+  min-width: 28px;
+  padding: 0.12rem 0.42rem;
+  font-size: 0.74rem;
+  border-radius: 6px;
+}
+
+:root[data-layout-density="compact"] .tt-display-settings-bar {
+  padding: 0.24rem 0.45rem;
+  gap: 0.25rem 0.55rem;
+  font-size: 0.76rem;
+}
+
+:root[data-layout-density="compact"] .tt-display-settings-bar .tt-segmented {
+  padding: 0.16rem;
+  border-radius: 8px;
+}
+
+:root[data-layout-density="compact"] .tt-display-settings-bar .tt-seg-btn {
+  min-height: 28px;
+  min-width: 32px;
+  padding: 0.12rem 0.42rem;
+  font-size: 0.74rem;
+  border-radius: 6px;
+}
+
+/* 2. Narrow single-row compression + icon/dot condensation for manual compact (< 900px) */
+@media (max-width: 899px) {
+  :root[data-layout-density="compact"] .tt-header {
+    flex-wrap: nowrap;
+    align-items: center;
+  }
+
+  :root[data-layout-density="compact"] .tt-brand {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  :root[data-layout-density="compact"] .tt-header-actions {
+    flex: 0 1 auto;
+    flex-wrap: nowrap;
+    min-width: 0;
+    gap: 0.22rem;
+  }
+
+  :root[data-layout-density="compact"] .tt-header-status-strip {
+    flex: 0 1 auto;
+    flex-wrap: nowrap;
+    min-width: 0;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 0.2rem;
+  }
+
+  :root[data-layout-density="compact"] .tt-header-status-strip::-webkit-scrollbar {
+    display: none;
+  }
+
+  :root[data-layout-density="compact"] .tt-header-status-strip .tt-badge {
+    font-size: 0.68rem;
+    padding: 0.1rem 0.36rem;
+    flex-shrink: 0;
+  }
+
+  :root[data-layout-density="compact"] .tt-header-status-strip .tt-btn {
+    min-height: 26px;
+    min-width: auto;
+    padding: 0.1rem 0.4rem;
+    font-size: 0.7rem;
+    flex-shrink: 0;
+  }
+
+  :root[data-layout-density="compact"] .tt-header .tt-badge-online {
+    width: 10px;
+    height: 10px;
+    min-width: 10px;
+    padding: 0;
+    border-radius: 999px;
+    background: var(--tt-ok-text);
+    border: 2px solid var(--tt-ok-bg);
+  }
+
+  :root[data-layout-density="compact"] .tt-header .tt-badge-online .tt-badge-label {
+    display: none;
+  }
+
+  :root[data-layout-density="compact"] .tt-header .tt-overflow-wrap,
+  :root[data-layout-density="compact"] .tt-editor-toolbar .tt-overflow-wrap {
+    flex-shrink: 0;
+  }
+
+  :root[data-layout-density="compact"] .tt-editor-shell .tt-editor-toolbar {
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 0.2rem;
+    overflow: visible;
+  }
+
+  :root[data-layout-density="compact"] .tt-editor-toolbar .tt-toolbar-group,
+  :root[data-layout-density="compact"] .tt-editor-toolbar .tt-toolbar-inline {
+    flex-wrap: nowrap;
+    gap: 0.2rem;
+    min-width: 0;
+  }
+
+  :root[data-layout-density="compact"] .tt-header .tt-compact-icon-btn,
+  :root[data-layout-density="compact"] .tt-editor-toolbar .tt-compact-icon-btn {
+    min-width: 30px;
+    padding-left: 0.3rem;
+    padding-right: 0.3rem;
+    flex-shrink: 0;
+  }
+
+  :root[data-layout-density="compact"] .tt-compact-icon-btn .tt-label-full,
+  :root[data-layout-density="compact"] .tt-toolbar-action-btn .tt-label-full,
+  :root[data-layout-density="compact"] .tt-mode-btn .tt-label-full {
+    display: none;
+  }
+
+  :root[data-layout-density="compact"] .tt-compact-icon-btn .tt-label-compact {
+    display: inline;
+    font-size: 0.92rem;
+    line-height: 1;
+  }
+
+  :root[data-layout-density="compact"] .tt-toolbar-action-btn .tt-label-compact,
+  :root[data-layout-density="compact"] .tt-mode-btn .tt-label-compact {
+    display: inline;
+  }
+
+  :root[data-layout-density="compact"] .tt-editor-toolbar .tt-save-btn,
+  :root[data-layout-density="compact"] .tt-editor-toolbar .tt-toolbar-action-btn {
+    min-width: auto;
+    padding: 0.14rem 0.42rem;
+    flex-shrink: 0;
+  }
+
+  :root[data-layout-density="compact"] .tt-editor-toolbar .tt-state-pill {
+    position: relative;
+    width: 9px;
+    height: 9px;
+    min-width: 9px;
+    padding: 0;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+
+  :root[data-layout-density="compact"] .tt-editor-toolbar .tt-state-saved {
+    background: var(--tt-ok-text);
+    border: 2px solid var(--tt-ok-bg);
+  }
+
+  :root[data-layout-density="compact"] .tt-editor-toolbar .tt-state-unsaved {
+    background: var(--tt-warn-text);
+    border: 2px solid var(--tt-warn-bg);
+  }
+
+  :root[data-layout-density="compact"] .tt-editor-toolbar .tt-state-readonly {
+    background: var(--tt-muted);
+    border: 2px solid var(--tt-surface-muted);
+  }
+
+  :root[data-layout-density="compact"] .tt-editor-toolbar .tt-state-pill-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  :root[data-layout-density="compact"] .tt-editor-toolbar-readonly .tt-undo-redo-btn {
+    display: none;
+  }
+
+  /* Keep comfortable tap height inside expanded mobile dropdown menus */
+  :root[data-layout-density="compact"] .tt-header .tt-overflow-panel .tt-btn,
+  :root[data-layout-density="compact"] .tt-header .tt-overflow-panel .tt-user-pill-btn,
+  :root[data-layout-density="compact"] .tt-editor-toolbar .tt-overflow-panel .tt-btn {
+    min-height: 36px;
+    padding: 0.24rem 0.6rem;
+    font-size: 0.82rem;
+  }
+}
+
+/* 3. Auto compact mode on small smartphone viewports (<= 600px) */
+@media (max-width: 600px) {
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-header {
+    flex-wrap: nowrap;
+    align-items: center;
+    padding: calc(0.22rem + env(safe-area-inset-top, 0px)) 0.45rem 0.22rem;
+    gap: 0.22rem 0.35rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-brand {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-subtitle {
+    display: none;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-title {
+    font-size: 0.86rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-header-actions {
+    flex: 0 1 auto;
+    flex-wrap: nowrap;
+    min-width: 0;
+    gap: 0.22rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-header-status-strip {
+    flex: 0 1 auto;
+    flex-wrap: nowrap;
+    min-width: 0;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 0.2rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-header-status-strip::-webkit-scrollbar {
+    display: none;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-header .tt-btn,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-header .tt-btn-compact,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-header .tt-user-pill-btn {
+    min-height: 30px;
+    min-width: 30px;
+    padding: 0.14rem 0.5rem;
+    font-size: 0.78rem;
+    border-radius: 6px;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-header-status-strip .tt-badge {
+    font-size: 0.68rem;
+    padding: 0.1rem 0.36rem;
+    flex-shrink: 0;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-header-status-strip .tt-btn {
+    min-height: 26px;
+    min-width: auto;
+    padding: 0.1rem 0.4rem;
+    font-size: 0.7rem;
+    flex-shrink: 0;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-header .tt-badge-online {
+    width: 10px;
+    height: 10px;
+    min-width: 10px;
+    padding: 0;
+    border-radius: 999px;
+    background: var(--tt-ok-text);
+    border: 2px solid var(--tt-ok-bg);
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-header .tt-badge-online .tt-badge-label {
+    display: none;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-header .tt-overflow-wrap,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-overflow-wrap {
+    flex-shrink: 0;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-shell .tt-editor-toolbar {
+    flex-wrap: nowrap;
+    align-items: center;
+    padding: 0.2rem 0.4rem;
+    gap: 0.2rem;
+    overflow: visible;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-toolbar-group,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-toolbar-inline {
+    flex-wrap: nowrap;
+    gap: 0.2rem;
+    min-width: 0;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-btn,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-btn-compact {
+    min-height: 30px;
+    min-width: 30px;
+    padding: 0.14rem 0.45rem;
+    font-size: 0.76rem;
+    border-radius: 6px;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-header .tt-compact-icon-btn,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-compact-icon-btn {
+    min-width: 30px;
+    padding-left: 0.3rem;
+    padding-right: 0.3rem;
+    flex-shrink: 0;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-compact-icon-btn .tt-label-full,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-toolbar-action-btn .tt-label-full,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-mode-btn .tt-label-full {
+    display: none;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-compact-icon-btn .tt-label-compact {
+    display: inline;
+    font-size: 0.92rem;
+    line-height: 1;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-toolbar-action-btn .tt-label-compact,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-mode-btn .tt-label-compact {
+    display: inline;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-save-btn,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-toolbar-action-btn {
+    min-width: auto;
+    padding: 0.14rem 0.42rem;
+    flex-shrink: 0;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-mode-switch {
+    border-radius: 6px;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-mode-btn {
+    min-height: 28px;
+    min-width: 32px;
+    padding: 0.1rem 0.4rem;
+    font-size: 0.74rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-state-pill {
+    position: relative;
+    width: 9px;
+    height: 9px;
+    min-width: 9px;
+    padding: 0;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-state-saved {
+    background: var(--tt-ok-text);
+    border: 2px solid var(--tt-ok-bg);
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-state-unsaved {
+    background: var(--tt-warn-text);
+    border: 2px solid var(--tt-warn-bg);
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-state-readonly {
+    background: var(--tt-muted);
+    border: 2px solid var(--tt-surface-muted);
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-state-pill-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar-readonly .tt-undo-redo-btn {
+    display: none;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-shell .tt-doc-header-fields {
+    padding: 0.18rem 0.45rem;
+    gap: 0.2rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-doc-header-fields .tt-title-input {
+    min-height: 30px;
+    padding: 0.14rem 0.35rem;
+    font-size: 0.94rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-md-helper-bar {
+    padding: 0.18rem 0.4rem;
+    gap: 0.2rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-md-helper-bar .tt-md-helper-btn {
+    min-height: 28px;
+    min-width: 28px;
+    padding: 0.12rem 0.42rem;
+    font-size: 0.74rem;
+    border-radius: 6px;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-display-settings-bar {
+    padding: 0.24rem 0.45rem;
+    gap: 0.25rem 0.55rem;
+    font-size: 0.76rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-display-settings-bar .tt-segmented {
+    padding: 0.16rem;
+    border-radius: 8px;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-display-settings-bar .tt-seg-btn {
+    min-height: 28px;
+    min-width: 32px;
+    padding: 0.12rem 0.42rem;
+    font-size: 0.74rem;
+    border-radius: 6px;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-header .tt-overflow-panel .tt-btn,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-header .tt-overflow-panel .tt-user-pill-btn,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-overflow-panel .tt-btn {
+    min-height: 36px;
+    padding: 0.24rem 0.6rem;
+    font-size: 0.82rem;
+  }
+}
+
+/* Extra-narrow viewport safeguard (320px-359px) so 1-row toolbar never clips */
+@media (max-width: 359px) {
+  :root:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])) .tt-editor-shell .tt-editor-toolbar {
+    padding: 0.18rem 0.3rem;
+    gap: 0.14rem;
+  }
+
+  :root:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-toolbar-group,
+  :root:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-toolbar-inline {
+    gap: 0.14rem;
+  }
+
+  :root:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-compact-icon-btn {
+    min-width: 26px;
+    padding-left: 0.2rem;
+    padding-right: 0.2rem;
+  }
+
+  :root:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-save-btn,
+  :root:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-toolbar-action-btn {
+    padding: 0.12rem 0.32rem;
+    font-size: 0.72rem;
+  }
+
+  :root:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])) .tt-editor-toolbar .tt-mode-btn {
+    min-width: 28px;
+    padding: 0.1rem 0.3rem;
+    font-size: 0.72rem;
+  }
 }

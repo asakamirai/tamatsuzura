@@ -1880,15 +1880,26 @@ spec = do
             htmlActive `shouldSatisfy` Txt.isInfixOf "role=\"group\""
             htmlActive `shouldSatisfy` Txt.isInfixOf "aria-label=\"レイアウト\""
             htmlActive `shouldSatisfy` Txt.isInfixOf "コンパクト"
+            -- When mdHelperCollapsed is True, the helper bar is hidden and the toolbar toggle exposes expand aria-label
+            htmlActive `shouldSatisfy` (not . Txt.isInfixOf "tt-md-helper-bar")
+            htmlActive `shouldSatisfy` Txt.isInfixOf "aria-label=\"Markdown 入力補助を表示\""
+            htmlActive `shouldSatisfy` Txt.isInfixOf "aria-label=\"一覧へ\""
+            htmlActive `shouldSatisfy` Txt.isInfixOf "aria-label=\"戻す\""
+            htmlActive `shouldSatisfy` Txt.isInfixOf "aria-label=\"やり直す\""
+            htmlActive `shouldSatisfy` Txt.isInfixOf "aria-label=\"その他\""
+            htmlActive `shouldSatisfy` Txt.isInfixOf "2026-11-20 18:30"
+
             -- ToggleMdHelperBar toggles back to expanded and persists
             (s2, _) <- runActionQueue env [ToggleMdHelperBar, SetLayoutDensity DensityStandard] s1
             s2.displaySettings `shouldBe` darkLarge { layoutDensity = DensityStandard, mdHelperCollapsed = False }
-            htmlActive `shouldSatisfy` Txt.isInfixOf "tt-md-helper-bar"
-            htmlActive `shouldSatisfy` Txt.isInfixOf "2026-11-20 18:30"
+            let htmlExpanded :: Text
+                htmlExpanded = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s2 (viewClient jaMessages s2)))
+            htmlExpanded `shouldSatisfy` Txt.isInfixOf "tt-md-helper-bar"
+            htmlExpanded `shouldSatisfy` Txt.isInfixOf "aria-label=\"Markdown 入力補助を折りたたむ\""
 
             -- Guards: trashed (readOnly), PlainText, ModePreview, and open History/Extensions panels block helper commands & hide bar
             let plainState :: ClientState
-                plainState = s1 { draft = withDraftFormat FormatPlainText s1.draft }
+                plainState = s2 { draft = withDraftFormat FormatPlainText s2.draft }
                 trashedDoc :: Document
                 trashedDoc = Document
                     { id        = doc.id
@@ -1903,11 +1914,11 @@ spec = do
                     , deletedAt = Just sampleUtcTime
                     }
                 trashedState :: ClientState
-                trashedState = s1 { selectedDocument = Just trashedDoc }
+                trashedState = s2 { selectedDocument = Just trashedDoc }
                 previewState :: ClientState
-                previewState = s1 { editorViewMode = ModePreview }
+                previewState = s2 { editorViewMode = ModePreview }
                 historyOpenState :: ClientState
-                historyOpenState = s1 { revisionHistory = s1.revisionHistory { isHistoryOpen = True } }
+                historyOpenState = s2 { revisionHistory = s2.revisionHistory { isHistoryOpen = True } }
             mapM_
                 ( \ blockedSt -> do
                     writeIORef cmdRef []
@@ -1917,6 +1928,7 @@ spec = do
                     let blockedHtml :: Text
                         blockedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () blockedSt (viewClient jaMessages blockedSt)))
                     blockedHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-md-helper-bar")
+                    blockedHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-md-helper-toggle-btn")
                 )
                 [plainState, trashedState, previewState, historyOpenState]
 
