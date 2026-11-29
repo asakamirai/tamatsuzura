@@ -1932,6 +1932,90 @@ spec = do
                 )
                 [plainState, trashedState, previewState, historyOpenState]
 
+        it "supports M26 compact layout settings, adaptive labels, ARIA status roles, and Markdown helper collapse" $ do
+            -- 1. Exhaustive LayoutDensity x mdHelperCollapsed JSON roundtrips and legacy fallback
+            let allCombinations :: [DisplaySettings]
+                allCombinations =
+                    [ DisplaySettings
+                        { theme             = tm
+                        , fontSize          = fs
+                        , layoutDensity     = ld
+                        , mdHelperCollapsed = collapsed
+                        }
+                    | tm        <- [ThemeSystem, ThemeLight, ThemeDark]
+                    , fs        <- [FontSmall, FontMedium, FontLarge]
+                    , ld        <- [DensityAuto, DensityStandard, DensityCompact]
+                    , collapsed <- [False, True]
+                    ]
+            mapM_
+                (\ ds -> decodeDisplaySettingsJson (encodeDisplaySettingsJson ds) `shouldBe` ds)
+                allCombinations
+            decodeDisplaySettingsJson "{\"theme\":\"light\",\"fontSize\":\"small\"}"
+                `shouldBe` DisplaySettings
+                    { theme             = ThemeLight
+                    , fontSize          = FontSmall
+                    , layoutDensity     = DensityAuto
+                    , mdHelperCollapsed = False
+                    }
+
+            -- 2. Rendered View checks: adaptive labels, aria-label, role="status", helper toggle, and trashed read-only toolbar
+            doc <- mkSampleDocument "doc-m26-view" "コンパクト確認"
+            authBase <- mkAuthenticatedState
+            let activeSt :: ClientState
+                activeSt = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { displaySettingsOpen = True
+                    , displaySettings     = defaultDisplaySettings
+                        { layoutDensity     = DensityCompact
+                        , mdHelperCollapsed = False
+                        }
+                    }
+                activeHtml :: Text
+                activeHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () activeSt (viewClient jaMessages activeSt)))
+            activeHtml `shouldSatisfy` Txt.isInfixOf "tt-header-status-strip"
+            activeHtml `shouldSatisfy` Txt.isInfixOf "tt-badge-label"
+            activeHtml `shouldSatisfy` Txt.isInfixOf "tt-compact-icon-btn"
+            activeHtml `shouldSatisfy` Txt.isInfixOf "tt-label-compact"
+            activeHtml `shouldSatisfy` Txt.isInfixOf "aria-hidden=\"true\""
+            activeHtml `shouldSatisfy` Txt.isInfixOf "＋"
+            activeHtml `shouldSatisfy` Txt.isInfixOf "≡"
+            activeHtml `shouldSatisfy` Txt.isInfixOf "←"
+            activeHtml `shouldSatisfy` Txt.isInfixOf "↶"
+            activeHtml `shouldSatisfy` Txt.isInfixOf "↷"
+            activeHtml `shouldSatisfy` Txt.isInfixOf "¶"
+            activeHtml `shouldSatisfy` Txt.isInfixOf "⋯"
+            activeHtml `shouldSatisfy` Txt.isInfixOf "閲覧"
+            activeHtml `shouldSatisfy` Txt.isInfixOf "aria-label=\"プレビュー\""
+            activeHtml `shouldSatisfy` Txt.isInfixOf "data-keep-editor-focus=\"true\""
+            activeHtml `shouldSatisfy` Txt.isInfixOf "tt-state-pill tt-state-saved\" role=\"status\""
+            activeHtml `shouldSatisfy` Txt.isInfixOf "tt-state-pill-text"
+
+            -- Trashed (read-only) document renders tt-editor-toolbar-readonly, status role, and compact delete label
+            let trashedDoc :: Document
+                trashedDoc = Document
+                    { id        = doc.id
+                    , title     = doc.title
+                    , body      = doc.body
+                    , format    = doc.format
+                    , folder    = doc.folder
+                    , tags      = doc.tags
+                    , revision  = doc.revision
+                    , createdAt = doc.createdAt
+                    , updatedAt = doc.updatedAt
+                    , deletedAt = Just sampleUtcTime
+                    }
+                trashedSt :: ClientState
+                trashedSt = activeSt { selectedDocument = Just trashedDoc }
+                trashedHtml :: Text
+                trashedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () trashedSt (viewClient jaMessages trashedSt)))
+            trashedHtml `shouldSatisfy` Txt.isInfixOf "tt-editor-toolbar-readonly"
+            trashedHtml `shouldSatisfy` Txt.isInfixOf "tt-state-pill tt-state-readonly\" role=\"status\""
+            trashedHtml `shouldSatisfy` Txt.isInfixOf "aria-label=\"復元\""
+            trashedHtml `shouldSatisfy` Txt.isInfixOf "aria-label=\"完全削除\""
+            trashedHtml `shouldSatisfy` Txt.isInfixOf ">削除<"
+            trashedHtml `shouldSatisfy` Txt.isInfixOf "tt-toolbar-action-btn"
+            trashedHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-md-helper-toggle-btn")
+            trashedHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-md-helper-bar")
+
         it "supports M11 Phase 3b: datalist autocomplete, bulk export, multi-file import, trash bulk ops, and per-user extension prefs" $ do
             -- 1. Pure codecs: buildBulkExportSpec, selected_many decode, UserExtensionPrefs JSON roundtrip
             doc1 <- mkSampleDocument "doc-bulk-1" "一括テスト1"

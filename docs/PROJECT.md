@@ -52,7 +52,7 @@
 
 - [x] Phase 1: レイアウト密度（自動／標準／コンパクト）および補助バー開閉設定の永続化・DOM 反映・表示設定 UI・I18n 拡張
 - [x] Phase 2: アプリヘッダー・エディタツールバー各 1 行圧縮・集約、小型記号 Undo/Redo、タイトル欄圧縮・補助バー折りたたみ実装
-- [ ] Phase 3: Haskell 単体テスト・Playwright 狭幅モバイル E2E テスト拡充および `MANUAL_TESTS.md` 等ドキュメント同期
+- [x] Phase 3: Haskell 単体テスト・Playwright 狭幅モバイル E2E テスト拡充および `MANUAL_TESTS.md` 等ドキュメント同期
 
 ---
 
