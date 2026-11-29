@@ -1,15 +1,16 @@
 ---
-name: code-review
+name: deliverable-review
 description: >-
-  Performs an objective, systematic review of code changes or design/documentation
-  deliverables in TamaTsuzura using an independent read-only subagent. Use before
-  completing any implementation Phase, after fixing review feedback, or when
-  verifying significant design, architecture, or rule documents.
+  Performs an objective, systematic review of code changes, designs,
+  documentation, or configuration deliverables in TamaTsuzura using an
+  independent read-only subagent. Use before completing any implementation
+  Phase, after fixing review feedback, or when verifying significant design,
+  architecture, rule, or skill documents.
 ---
 
-# Code & Deliverable Review
+# Deliverable Review
 
-実装タスク（Phase）および設計・ドキュメント成果物の完了条件を満たすため、独立コンテキストの読み取り専用サブエージェントによる客観レビューを実施する手順です。
+実装タスク（Phase）および設計・ドキュメント・設定成果物の完了条件を満たすため、独立コンテキストの読み取り専用サブエージェントによる客観レビューを実施する手順および共通ルールです。
 
 ## 手順
 
@@ -18,15 +19,15 @@ description: >-
 1. `git status` および `git diff`（未追跡ファイルがある場合はその一覧）で変更範囲を特定する。
 2. コード変更を含む場合は、事前に `scripts/check.sh` がエラーゼロ・警告ゼロで通過していることを確認する（未実行なら先に実行する）。
 
-### 2. 読み取り専用サブエージェントによるレビュー実行
+### 2. 読み取り専用サブエージェントによるレビュー実行（共通ルール）
 
-作成者バイアスを排除するため、`invoke_subagent` で独立した読み取り専用サブエージェントを起動する。
+作成者バイアスを排除するため、`invoke_subagent` で独立したコンテキストを持つ読み取り専用サブエージェントを起動する。
 
 - **種別 (`TypeName`)**: 組み込みの `research`（読み取り専用）、または `define_subagent` で `EnableWriteTools: false` を指定した専用レビュアーを使用する。
-- **モデル (`Model`)**: 利用可能な選択肢の中に現在より高度な思考を得意とするモデルがある場合はそちらを指定し、それ以外は既定の `inherit` を使用する（クォータ制限等で使用できない場合は利用可能な範囲で最適なモデルを使用する）。
+- **モデル (`Model`)**: 論理矛盾・エッジケース・潜在的欠陥を見抜くため、利用可能な選択肢の中に現在より高度な思考を得意とするモデルがある場合はそちらを指定し、それ以外は既定の `inherit` を使用する（クォータ制限等で使用できない場合は利用可能な範囲で最適なモデルを使用する）。
 - **プロンプトに含める情報**:
-  - 変更の目的（対象マイルストーン / Phase）
-  - 変更・追加されたファイルパス一覧と `git diff` 要約
+  - 変更の目的（対象マイルストーン / Phase またはタスク概要）
+  - 変更・追加・削除されたファイルパス一覧と `git diff` 要約
   - 参照すべき規約ファイル（コード変更時: `docs/coding_rules_project.md`, `docs/coding_rules_haskell.md`, `src/AGENTS.md` / 非コード時: `AGENTS.md`, `docs/PROJECT.md`, 関連設計書）
   - 下記のチェックリストと重要度分類（`Critical` / `Major` / `Minor`）での報告形式
 
@@ -44,8 +45,8 @@ description: >-
 - **同期更新**: Web API 変更時の `docs/api/openapi.yaml`、手動確認項目がある場合の `docs/MANUAL_TESTS.md`、先送り課題の `docs/project/backlog.md`、`docs/PROJECT.md`。
 
 #### 設計・ドキュメント・設定変更時
-- **整合性**: 既存要件 (`docs/REQUIREMENTS.md`)、アーキテクチャ、関連ドキュメントおよびスクリプトとの矛盾がないか。
-- **正確性**: リンク切れ、プロジェクト名表記ゆれ（正: `TamaTsuzura`）、未存在ファイル・ツールへの誤参照がないか。
+- **整合性**: 既存要件 (`docs/REQUIREMENTS.md`)、アーキテクチャ、関連ドキュメントおよびスクリプト・スキル定義との矛盾がないか。
+- **正確性**: リンク切れ、プロジェクト名表記ゆれ（正: `TamaTsuzura`）、未存在ファイル・スキル・ツールへの誤参照がないか。
 - **明瞭さ・実現可能性**: 第三者や後続セッションのエージェントが誤解なく実行できるか。
 
 ### 4. 指摘の分類と対応
