@@ -52,6 +52,7 @@ import           TamaTsuzura.Client.App
     , hasActiveFilters
     , isAccountSettingsBusy
     , isCurrentDocumentDirty
+    , isExtQuickBarExpanded
     )
 import           TamaTsuzura.Client.DraftStorage (DraftSyncState(..), StoredDraft(..))
 import           TamaTsuzura.Client.EditorBridge (EditorStats(..))
@@ -2507,19 +2508,24 @@ viewEditorWorkspace msgs state =
 
 viewEditorStatusBar :: UiMessages -> ClientState -> Bool -> View () () ClientState ClientAction
 viewEditorStatusBar msgs state readOnly =
-    H.footer_ [ HP.class_ "tt-statusbar" ]
+    H.footer_ [ HP.class_ (ms statusBarClass) ]
         [ H.div_ [ HP.class_ "tt-status-metrics" ]
             ( revisionBadge
-                <> [ H.span_ []
+                <> [ H.span_ [ HP.class_ "tt-status-metric" ]
                         [ text (ms (showInt stats.lineCount <> msgs.statsLinesUnit)) ]
-                   , H.span_ []
+                   , H.span_ [ HP.class_ "tt-status-metric" ]
                         [ text (ms (showInt stats.charCount <> msgs.statsCharsUnit)) ]
-                   , H.span_ []
-                        [ text (ms (msgs.statsCursorPrefix <> " " <> showInt stats.cursorLine <> ":" <> showInt stats.cursorCol)) ]
+                   , H.span_
+                        [ HP.class_ "tt-status-metric tt-status-cursor"
+                        , HP.title_ (ms cursorFullText)
+                        ]
+                        [ H.span_ [ HP.class_ "tt-label-full" ] [ text (ms (msgs.statsCursorPrefix <> " ")) ]
+                        , text (ms cursorCoordText)
+                        ]
                    ]
                 <> draftSyncIndicator
             )
-        , viewExtensionQuickActions msgs state readOnly
+        , viewExtensionQuickActions msgs state readOnly enabledCommands extExpanded
         ]
   where
     stats :: EditorStats
@@ -2527,6 +2533,24 @@ viewEditorStatusBar msgs state readOnly =
 
     showInt :: Int -> Text
     showInt = Txt.pack . show
+
+    cursorCoordText :: Text
+    cursorCoordText = showInt stats.cursorLine <> ":" <> showInt stats.cursorCol
+
+    cursorFullText :: Text
+    cursorFullText = msgs.statsCursorPrefix <> " " <> cursorCoordText
+
+    enabledCommands :: [(ExtensionCatalogEntry, ExtensionCommandInfo)]
+    enabledCommands = visibleExtensionQuickCommands state
+
+    extExpanded :: Bool
+    extExpanded = isExtQuickBarExpanded state
+
+    statusBarClass :: Text
+    statusBarClass
+        | null enabledCommands = "tt-statusbar tt-statusbar-no-ext"
+        | extExpanded          = "tt-statusbar tt-statusbar-ext-expanded"
+        | otherwise            = "tt-statusbar tt-statusbar-ext-collapsed"
 
     revisionBadge :: [View () () ClientState ClientAction]
     revisionBadge = case state.selectedDocument of
@@ -2558,37 +2582,78 @@ viewEditorStatusBar msgs state readOnly =
                     [ text (ms msgs.draftStateFailed) ]
                 ]
 
+visibleExtensionQuickCommands :: ClientState -> [(ExtensionCatalogEntry, ExtensionCommandInfo)]
+visibleExtensionQuickCommands state =
+    [ (entry, cmd)
+    | entry <- state.extensionCatalog
+    , Set.member entry.metadata.extensionId state.enabledExtensions
+    , cmd <- take 1 entry.commands
+    , not cmd.markdownOnly || state.draft.format == FormatMarkdown
+    ]
+
 viewExtensionQuickActions ::
        UiMessages
     -> ClientState
     -> Bool
+    -> [(ExtensionCatalogEntry, ExtensionCommandInfo)]
+    -> Bool
     -> View () () ClientState ClientAction
-viewExtensionQuickActions msgs state readOnly =
+viewExtensionQuickActions msgs state readOnly enabledCommands isExpanded =
     case enabledCommands of
-        [] -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+        []   -> H.div_ [ HP.class_ "tt-slot-empty" ] []
         cmds ->
-            H.div_ [ HP.class_ "tt-ext-bar" ]
-                ( H.span_ [ HP.class_ "tt-ext-label" ] [ text (ms (msgs.extensionsHeading <> ":")) ]
-                : map cmdButton cmds
+            H.div_ [ HP.class_ (ms barClass) ]
+                ( toggleButton
+                : [ H.div_ [ HP.class_ "tt-ext-bar-actions" ] (map cmdButton cmds)
+                  | isExpanded
+                  ]
                 )
   where
     isBusy :: Bool
     isBusy = isJust state.savingDocument || isJust state.mutatingDocumentId || isJust state.restoringRevisionDoc
 
-    enabledCommands :: [(ExtensionCatalogEntry, ExtensionCommandInfo)]
-    enabledCommands =
-        [ (entry, cmd)
-        | entry <- state.extensionCatalog
-        , Set.member entry.metadata.extensionId state.enabledExtensions
-        , cmd <- take 1 entry.commands
-        , not cmd.markdownOnly || state.draft.format == FormatMarkdown
-        ]
+    barClass :: Text
+    barClass =
+        if isExpanded
+            then "tt-ext-bar tt-ext-bar-expanded"
+            else "tt-ext-bar tt-ext-bar-collapsed"
+
+    toggleAriaLabel :: Text
+    toggleAriaLabel =
+        if isExpanded then msgs.actionHideExtQuickBar else msgs.actionShowExtQuickBar
+
+    toggleIcon :: Text
+    toggleIcon =
+        if isExpanded then msgs.extQuickBarToggleOpenIcon else msgs.extQuickBarToggleClosedIcon
+
+    toggleBtnClass :: Text
+    toggleBtnClass =
+        if isExpanded
+            then "tt-btn tt-btn-ghost tt-btn-xs tt-ext-bar-toggle tt-btn-active"
+            else "tt-btn tt-btn-ghost tt-btn-xs tt-ext-bar-toggle"
+
+    toggleButton :: View () () ClientState ClientAction
+    toggleButton =
+        H.button_
+            [ HP.type_ "button"
+            , HP.class_ (ms toggleBtnClass)
+            , HP.aria_ "label" (ms toggleAriaLabel)
+            , HP.title_ (ms toggleAriaLabel)
+            , HP.aria_ "expanded" (if isExpanded then "true" else "false")
+            , textProp "data-keep-editor-focus" "true"
+            , HE.onClick ToggleExtQuickBar
+            ]
+            ( viewAdaptiveLabel msgs.extensionsHeading msgs.extensionsHeadingCompact
+                <> [ H.span_ [ HP.class_ "tt-ext-toggle-icon", HP.aria_ "hidden" "true" ]
+                        [ text (ms toggleIcon) ]
+                   ]
+            )
 
     cmdButton :: (ExtensionCatalogEntry, ExtensionCommandInfo) -> View () () ClientState ClientAction
     cmdButton (entry, cmd) =
         H.button_
             ( [ HP.type_ "button"
-              , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
+              , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-ext-cmd-btn"
               , HP.title_ (ms (localizeCommandDescription msgs entry.metadata.extensionId cmd))
               , HE.onClick (RunExtensionCommand entry.metadata.extensionId cmd.commandId)
               ] <> disabledAttr (readOnly || isBusy)

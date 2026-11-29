@@ -3913,6 +3913,10 @@ updateClientCore env action = case action of
         modify $ \ st -> st
             { isCompactViewport = isCompact
             , isNarrowViewport  = st.isNarrowViewport || isCompact
+            , editorViewMode    =
+                if isCompact && st.editorViewMode == ModeSplit
+                    then ModeEdit
+                    else st.editorViewMode
             }
     SetThemeMode nextTheme -> do
         st <- get

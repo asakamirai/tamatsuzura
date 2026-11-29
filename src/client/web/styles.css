@@ -1514,8 +1514,33 @@ body {
   gap: 0.6rem;
 }
 
-.tt-ext-label {
+.tt-ext-bar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.tt-ext-bar-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
   font-weight: 600;
+  border-color: var(--tt-border);
+  background: var(--tt-surface);
+  color: var(--tt-text);
+}
+
+.tt-ext-bar-toggle.tt-btn-active {
+  background: var(--tt-primary-soft);
+  border-color: var(--tt-primary-border);
+  color: var(--tt-primary-text);
+}
+
+.tt-ext-toggle-icon {
+  font-size: 0.72em;
+  line-height: 1;
+  opacity: 0.85;
 }
 
 .tt-draft-status {
@@ -2560,6 +2585,34 @@ body {
   border-radius: 6px;
 }
 
+/* M27: Editor bottom statusbar & extension quick bar size compression (all widths) */
+/* NOTE: Do not set display on .tt-statusbar so data-keyboard-open="true" display: none remains intact. */
+:root[data-layout-density="compact"] .tt-statusbar {
+  padding: 0.2rem 0.5rem calc(0.2rem + env(safe-area-inset-bottom, 0px));
+  gap: 0.22rem 0.4rem;
+  font-size: 0.74rem;
+}
+
+:root[data-layout-density="compact"] .tt-statusbar .tt-status-metrics,
+:root[data-layout-density="compact"] .tt-statusbar .tt-ext-bar,
+:root[data-layout-density="compact"] .tt-statusbar .tt-ext-bar-actions {
+  gap: 0.3rem;
+}
+
+:root[data-layout-density="compact"] .tt-statusbar .tt-ext-bar .tt-btn,
+:root[data-layout-density="compact"] .tt-statusbar .tt-ext-bar .tt-btn-xs {
+  min-height: 26px;
+  min-width: auto;
+  padding: 0.1rem 0.42rem;
+  font-size: 0.72rem;
+  border-radius: 6px;
+}
+
+:root[data-layout-density="compact"] .tt-statusbar .tt-draft-status {
+  padding: 0.05rem 0.35rem;
+  font-size: 0.68rem;
+}
+
 /* 2. Narrow single-row compression + icon/dot condensation for manual compact (< 900px) */
 @media (max-width: 899px) {
   :root[data-layout-density="compact"] .tt-header {
@@ -2721,6 +2774,102 @@ body {
     min-height: 36px;
     padding: 0.24rem 0.6rem;
     font-size: 0.82rem;
+  }
+
+  /* M27: Narrow compact statusbar & collapsible 1-row horizontal-scroll extension quick bar */
+  :root[data-layout-density="compact"] .tt-statusbar.tt-statusbar-ext-collapsed,
+  :root[data-layout-density="compact"] .tt-statusbar.tt-statusbar-no-ext {
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.28rem;
+    padding: 0.16rem 0.45rem calc(0.16rem + env(safe-area-inset-bottom, 0px));
+    font-size: 0.72rem;
+  }
+
+  :root[data-layout-density="compact"] .tt-statusbar.tt-statusbar-ext-expanded {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.18rem;
+    padding: 0.18rem 0.45rem calc(0.2rem + env(safe-area-inset-bottom, 0px));
+    font-size: 0.72rem;
+  }
+
+  :root[data-layout-density="compact"] .tt-statusbar .tt-status-metrics {
+    flex: 1 1 auto;
+    min-width: 0;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 0.32rem;
+    white-space: nowrap;
+  }
+
+  :root[data-layout-density="compact"] .tt-statusbar .tt-status-metrics::-webkit-scrollbar,
+  :root[data-layout-density="compact"] .tt-statusbar .tt-ext-bar-actions::-webkit-scrollbar {
+    display: none;
+  }
+
+  :root[data-layout-density="compact"] .tt-statusbar .tt-status-metric,
+  :root[data-layout-density="compact"] .tt-statusbar .tt-rev-status-badge,
+  :root[data-layout-density="compact"] .tt-statusbar .tt-draft-status {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  :root[data-layout-density="compact"] .tt-statusbar .tt-status-cursor {
+    position: relative;
+  }
+
+  :root[data-layout-density="compact"] .tt-statusbar .tt-status-cursor .tt-label-full {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  :root[data-layout-density="compact"] .tt-statusbar .tt-ext-bar-toggle .tt-label-full {
+    display: none;
+  }
+
+  :root[data-layout-density="compact"] .tt-statusbar .tt-ext-bar-toggle .tt-label-compact {
+    display: inline;
+  }
+
+  :root[data-layout-density="compact"] .tt-statusbar .tt-ext-bar {
+    flex-wrap: nowrap;
+    align-items: center;
+    min-width: 0;
+    gap: 0.22rem;
+  }
+
+  :root[data-layout-density="compact"] .tt-statusbar .tt-ext-bar.tt-ext-bar-collapsed {
+    flex: 0 0 auto;
+  }
+
+  :root[data-layout-density="compact"] .tt-statusbar .tt-ext-bar.tt-ext-bar-expanded {
+    width: 100%;
+  }
+
+  :root[data-layout-density="compact"] .tt-statusbar .tt-ext-bar-actions {
+    flex: 1 1 auto;
+    min-width: 0;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 0.22rem;
+  }
+
+  :root[data-layout-density="compact"] .tt-statusbar .tt-ext-bar .tt-btn-xs {
+    flex-shrink: 0;
+    white-space: nowrap;
   }
 }
 
@@ -2969,6 +3118,113 @@ body {
     padding: 0.24rem 0.6rem;
     font-size: 0.82rem;
   }
+
+  /* M27: Auto compact statusbar & collapsible 1-row horizontal-scroll extension quick bar (<= 600px) */
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar.tt-statusbar-ext-collapsed,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar.tt-statusbar-no-ext {
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.28rem;
+    padding: 0.16rem 0.45rem calc(0.16rem + env(safe-area-inset-bottom, 0px));
+    font-size: 0.72rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar.tt-statusbar-ext-expanded {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.18rem;
+    padding: 0.18rem 0.45rem calc(0.2rem + env(safe-area-inset-bottom, 0px));
+    font-size: 0.72rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-status-metrics {
+    flex: 1 1 auto;
+    min-width: 0;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 0.32rem;
+    white-space: nowrap;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-status-metrics::-webkit-scrollbar,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-ext-bar-actions::-webkit-scrollbar {
+    display: none;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-status-metric,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-rev-status-badge,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-draft-status {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-draft-status {
+    padding: 0.05rem 0.35rem;
+    font-size: 0.68rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-status-cursor {
+    position: relative;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-status-cursor .tt-label-full {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-ext-bar-toggle .tt-label-full {
+    display: none;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-ext-bar-toggle .tt-label-compact {
+    display: inline;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-ext-bar {
+    flex-wrap: nowrap;
+    align-items: center;
+    min-width: 0;
+    gap: 0.22rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-ext-bar.tt-ext-bar-collapsed {
+    flex: 0 0 auto;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-ext-bar.tt-ext-bar-expanded {
+    width: 100%;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-ext-bar-actions {
+    flex: 1 1 auto;
+    min-width: 0;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 0.22rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-ext-bar .tt-btn,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-ext-bar .tt-btn-xs {
+    min-height: 26px;
+    min-width: auto;
+    padding: 0.1rem 0.42rem;
+    font-size: 0.72rem;
+    border-radius: 6px;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
 }
 
 /* Extra-narrow viewport safeguard (320px-359px) so 1-row toolbar never clips */
@@ -2999,5 +3255,22 @@ body {
     min-width: 28px;
     padding: 0.1rem 0.3rem;
     font-size: 0.72rem;
+  }
+
+  :root:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar.tt-statusbar-ext-collapsed,
+  :root:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar.tt-statusbar-no-ext,
+  :root:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar.tt-statusbar-ext-expanded {
+    padding-left: 0.35rem;
+    padding-right: 0.35rem;
+    gap: 0.16rem 0.2rem;
+  }
+
+  :root:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-status-metrics {
+    gap: 0.24rem;
+  }
+
+  :root:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-ext-bar .tt-btn-xs {
+    padding: 0.08rem 0.36rem;
+    font-size: 0.7rem;
   }
 }

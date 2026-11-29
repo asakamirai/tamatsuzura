@@ -2131,6 +2131,140 @@ spec = do
             savedDs <- readIORef savedDsRef
             map (.extQuickBarMode) savedDs `shouldBe` [ExtQuickBarExpanded, ExtQuickBarCollapsed, ExtQuickBarCollapsed]
 
+            -- 5. Switching to Standard while ExtQuickBarAuto expands automatically without mutating extQuickBarMode;
+            --    resetWorkspaceForUnauthenticated preserves extQuickBarMode and isCompactViewport;
+            --    ViewportCompactChanged True alone also falls back ModeSplit -> ModeEdit.
+            (stStandardFromAuto, _) <- runActionQueue env [SetLayoutDensity DensityStandard] stInit
+            stStandardFromAuto.displaySettings.extQuickBarMode `shouldBe` ExtQuickBarAuto
+            isExtQuickBarExpanded stStandardFromAuto `shouldBe` True
+            let stReset :: ClientState
+                stReset = resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing stToggled2
+            stReset.displaySettings.extQuickBarMode `shouldBe` ExtQuickBarCollapsed
+            stReset.isCompactViewport `shouldBe` True
+            let stSplitWide :: ClientState
+                stSplitWide = stWide { editorViewMode = ModeSplit }
+            (stSplitToCompact, _) <- runActionQueue env [ViewportCompactChanged True] stSplitWide
+            stSplitToCompact.isCompactViewport `shouldBe` True
+            stSplitToCompact.isNarrowViewport `shouldBe` True
+            stSplitToCompact.editorViewMode `shouldBe` ModeEdit
+
+        it "supports M27 Phase 2: renders collapsible compact extension quick bar, adaptive labels, zero-command hiding, and read-only button guards" $ do
+            doc <- mkSampleDocument "doc-m27-view" "下段コンパクト検証"
+            authBase <- mkAuthenticatedState
+            let renderHtml :: ClientState -> Text
+                renderHtml st =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st (viewClient jaMessages st)))
+                extractStatusBar :: Text -> Text
+                extractStatusBar fullHtml =
+                    let (_, afterFooter) = Txt.breakOn "<footer class=\"tt-statusbar" fullHtml
+                        (footerSlice, _) = Txt.breakOn "</footer>" afterFooter
+                    in  footerSlice
+                baseActive :: ClientState
+                baseActive = applyDocumentCreated jaMessages (Right doc) authBase
+
+            -- 1. Narrow compact viewport (Auto + <=600px): collapsed by default with toggle and cursor adaptive label
+            let compactAutoSt :: ClientState
+                compactAutoSt = baseActive
+                    { isNarrowViewport  = True
+                    , isCompactViewport = True
+                    , displaySettings   = defaultDisplaySettings
+                        { layoutDensity   = DensityAuto
+                        , extQuickBarMode = ExtQuickBarAuto
+                        }
+                    }
+                compactAutoFooter :: Text
+                compactAutoFooter = extractStatusBar (renderHtml compactAutoSt)
+            compactAutoFooter `shouldSatisfy` Txt.isInfixOf "tt-statusbar tt-statusbar-ext-collapsed"
+            compactAutoFooter `shouldSatisfy` Txt.isInfixOf "tt-ext-bar tt-ext-bar-collapsed"
+            compactAutoFooter `shouldSatisfy` Txt.isInfixOf "tt-ext-bar-toggle"
+            compactAutoFooter `shouldSatisfy` Txt.isInfixOf "aria-expanded=\"false\""
+            compactAutoFooter `shouldSatisfy` Txt.isInfixOf "aria-label=\"拡張クイックバーを表示\""
+            compactAutoFooter `shouldSatisfy` Txt.isInfixOf "title=\"拡張クイックバーを表示\""
+            compactAutoFooter `shouldSatisfy` Txt.isInfixOf "data-keep-editor-focus=\"true\""
+            compactAutoFooter `shouldSatisfy` Txt.isInfixOf ">拡張<"
+            compactAutoFooter `shouldSatisfy` Txt.isInfixOf "▸"
+            compactAutoFooter `shouldSatisfy` Txt.isInfixOf "tt-status-cursor"
+            compactAutoFooter `shouldSatisfy` Txt.isInfixOf "title=\"カーソル 1:1\""
+            compactAutoFooter `shouldSatisfy` (not . Txt.isInfixOf "aria-label=\"カーソル 1:1\"")
+            compactAutoFooter `shouldSatisfy` (not . Txt.isInfixOf "tt-ext-bar-actions")
+            compactAutoFooter `shouldSatisfy` (not . Txt.isInfixOf "tt-ext-cmd-btn")
+
+            -- 2. Expanded state on compact viewport renders enabled quick command buttons & collapse aria-label
+            let compactExpandedSt :: ClientState
+                compactExpandedSt = compactAutoSt
+                    { displaySettings = compactAutoSt.displaySettings
+                        { extQuickBarMode = ExtQuickBarExpanded
+                        }
+                    }
+                compactExpandedFooter :: Text
+                compactExpandedFooter = extractStatusBar (renderHtml compactExpandedSt)
+                (activeToggleSlice, activeActionsSlice) = Txt.breakOn "tt-ext-bar-actions" compactExpandedFooter
+            compactExpandedFooter `shouldSatisfy` Txt.isInfixOf "tt-statusbar tt-statusbar-ext-expanded"
+            compactExpandedFooter `shouldSatisfy` Txt.isInfixOf "tt-ext-bar tt-ext-bar-expanded"
+            activeToggleSlice `shouldSatisfy` Txt.isInfixOf "tt-ext-bar-toggle"
+            activeToggleSlice `shouldSatisfy` Txt.isInfixOf "aria-expanded=\"true\""
+            activeToggleSlice `shouldSatisfy` Txt.isInfixOf "aria-label=\"拡張クイックバーを折りたたむ\""
+            activeToggleSlice `shouldSatisfy` Txt.isInfixOf "▾"
+            activeToggleSlice `shouldSatisfy` (not . Txt.isInfixOf "disabled")
+            activeActionsSlice `shouldSatisfy` Txt.isInfixOf "tt-ext-bar-actions"
+            activeActionsSlice `shouldSatisfy` Txt.isInfixOf "tt-ext-cmd-btn"
+            activeActionsSlice `shouldSatisfy` (not . Txt.isInfixOf "disabled")
+            activeActionsSlice `shouldSatisfy` Txt.isInfixOf "行末空白の除去"
+            activeActionsSlice `shouldSatisfy` Txt.isInfixOf "Markdown 書式整形"
+            activeActionsSlice `shouldSatisfy` Txt.isInfixOf "ルビ・傍点記法を統一"
+
+            -- 3. Standard density on narrow viewport and wide desktop Auto both default to expanded
+            let standardNarrowFooter :: Text
+                standardNarrowFooter = extractStatusBar $ renderHtml compactAutoSt
+                    { displaySettings = compactAutoSt.displaySettings { layoutDensity = DensityStandard }
+                    }
+                wideDesktopFooter :: Text
+                wideDesktopFooter = extractStatusBar $ renderHtml baseActive
+                    { isNarrowViewport  = False
+                    , isCompactViewport = False
+                    }
+            standardNarrowFooter `shouldSatisfy` Txt.isInfixOf "tt-statusbar tt-statusbar-ext-expanded"
+            standardNarrowFooter `shouldSatisfy` Txt.isInfixOf "tt-ext-cmd-btn"
+            wideDesktopFooter `shouldSatisfy` Txt.isInfixOf "tt-statusbar tt-statusbar-ext-expanded"
+            wideDesktopFooter `shouldSatisfy` Txt.isInfixOf "tt-ext-cmd-btn"
+
+            -- 4. Zero visible commands (no enabled extensions OR PlainText with only markdownOnly extension) hides bar & toggle
+            let noExtFooter :: Text
+                noExtFooter = extractStatusBar (renderHtml baseActive { enabledExtensions = Set.empty })
+                plainMdOnlyFooter :: Text
+                plainMdOnlyFooter = extractStatusBar $ renderHtml baseActive
+                    { enabledExtensions = Set.singleton (ExtensionId "markdown-formatter")
+                    , draft             = withDraftFormat FormatPlainText baseActive.draft
+                    }
+            noExtFooter `shouldSatisfy` Txt.isInfixOf "tt-statusbar tt-statusbar-no-ext"
+            noExtFooter `shouldSatisfy` (not . Txt.isInfixOf "tt-ext-bar-toggle")
+            noExtFooter `shouldSatisfy` (not . Txt.isInfixOf "tt-ext-bar-actions")
+            plainMdOnlyFooter `shouldSatisfy` Txt.isInfixOf "tt-statusbar tt-statusbar-no-ext"
+            plainMdOnlyFooter `shouldSatisfy` (not . Txt.isInfixOf "tt-ext-bar-toggle")
+            plainMdOnlyFooter `shouldSatisfy` (not . Txt.isInfixOf "tt-ext-bar-actions")
+
+            -- 5. Trashed (read-only) document keeps toggle interactive while disabling command buttons
+            let trashedDoc :: Document
+                trashedDoc = Document
+                    { id        = doc.id
+                    , title     = doc.title
+                    , body      = doc.body
+                    , format    = doc.format
+                    , folder    = doc.folder
+                    , tags      = doc.tags
+                    , revision  = doc.revision
+                    , createdAt = doc.createdAt
+                    , updatedAt = doc.updatedAt
+                    , deletedAt = Just sampleUtcTime
+                    }
+                trashedExpandedFooter :: Text
+                trashedExpandedFooter = extractStatusBar (renderHtml compactExpandedSt { selectedDocument = Just trashedDoc })
+                (trashedToggleSlice, trashedActionsSlice) = Txt.breakOn "tt-ext-bar-actions" trashedExpandedFooter
+            trashedToggleSlice `shouldSatisfy` Txt.isInfixOf "tt-ext-bar-toggle"
+            trashedToggleSlice `shouldSatisfy` (not . Txt.isInfixOf "disabled")
+            trashedActionsSlice `shouldSatisfy` Txt.isInfixOf "tt-ext-cmd-btn"
+            trashedActionsSlice `shouldSatisfy` Txt.isInfixOf "disabled"
+
         it "supports M11 Phase 3b: datalist autocomplete, bulk export, multi-file import, trash bulk ops, and per-user extension prefs" $ do
             -- 1. Pure codecs: buildBulkExportSpec, selected_many decode, UserExtensionPrefs JSON roundtrip
             doc1 <- mkSampleDocument "doc-bulk-1" "一括テスト1"
