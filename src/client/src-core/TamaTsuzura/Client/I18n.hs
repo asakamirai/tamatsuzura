@@ -895,8 +895,14 @@ data UiMessages = UiMessages
       -- ^ 401 未認証エラーの日本語説明
     , errForbiddenMessage        :: !Text
       -- ^ 403 認可・CSRF エラーの日本語説明
-    , errNotFoundMessage         :: !Text
+    , errNotFoundMessage            :: !Text
       -- ^ 404 エラーの日本語説明
+    , errInvalidDocumentUrl         :: !Text
+      -- ^ 不正な文書 URL へ直接アクセスされた際のエラー文言
+    , errDeepLinkUnavailable        :: !Text
+      -- ^ 指定 URL の文書が見つからないか現在ユーザーに閲覧権限がない際のエラー文言
+    , errDeepLinkOfflineUnavailable :: !Text
+      -- ^ オフライン状態で指定 URL の文書がローカルキャッシュに存在しない際のエラー文言
     , errConflictMessage         :: !Text
       -- ^ 409 エラーの日本語説明
     , errPayloadTooLarge         :: !Text
@@ -1397,7 +1403,10 @@ jaMessages = UiMessages
     , errValidationPrefix        = "入力内容に誤りがあります"
     , errUnauthorizedMessage     = "ログインが必要です。再度ログインしてください。"
     , errForbiddenMessage        = "この操作は許可されていません。画面を再読込して再度お試しください。"
-    , errNotFoundMessage         = "対象の文書または API が見つかりませんでした。"
+    , errNotFoundMessage            = "対象の文書または API が見つかりませんでした。"
+    , errInvalidDocumentUrl         = "指定された文書 URL の形式が正しくないため、一覧画面へ戻りました。"
+    , errDeepLinkUnavailable        = "指定された URL の文書が見つからないか、現在のアカウントでは閲覧できません。"
+    , errDeepLinkOfflineUnavailable = "オフラインのため指定された URL の文書を開けませんでした（端末にキャッシュされていません）。"
     , errConflictMessage         = "文書の現在状態と競合しました。一覧を再読込してください。"
     , errPayloadTooLarge         = "文書サイズが上限 (5 MiB) を超えています。"
     , errServerPrefix            = "サーバエラーが発生しました"

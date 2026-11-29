@@ -317,6 +317,15 @@ import           TamaTsuzura.Client.Markdown
     , renderMarkdownView
     , renderStandaloneHtmlDocument
     )
+import           TamaTsuzura.Client.Routing
+    ( AppRoute(..)
+    , BrowserRouter(..)
+    , HistoryMode(..)
+    , RouteParseResult(..)
+    , formatAppRoute
+    , noopBrowserRouter
+    , parseAppRoute
+    )
 import           TamaTsuzura.Client.View
     ( displayTitle
     , displayUserLabel
@@ -371,6 +380,7 @@ import           TamaTsuzura.Common.Document
     , emptyDocumentTitle
     , emptyTagSet
     , initialRevisionNumber
+    , isTrashed
     , mkDocumentId
     , mkDocumentTitle
     , mkFolderPath
@@ -8747,6 +8757,512 @@ spec = do
             (sReturned, _) <- runActionQueue env [ReturnToList, ConfirmDiscardNavigation] sReopen2
             sReturned.exportModalOpen `shouldBe` False
 
+    describe "M25 per-document URL routing, deep-linking, and History API" $ do
+        it "parses and formats root and subdirectory document URLs accurately" $ do
+            docId <- expectRight (mkDocumentId "550e8400-e29b-41d4-a716-446655440000")
+            let subBase :: AppBasePath
+                subBase = resolveAppBasePath "/editor/" "" "/"
+            formatAppRoute defaultAppBasePath RouteHome `shouldBe` "/"
+            formatAppRoute defaultAppBasePath (RouteDocument docId) `shouldBe` "/documents/550e8400-e29b-41d4-a716-446655440000"
+            formatAppRoute subBase RouteHome `shouldBe` "/editor/"
+            formatAppRoute subBase (RouteDocument docId) `shouldBe` "/editor/documents/550e8400-e29b-41d4-a716-446655440000"
+
+            parseAppRoute defaultAppBasePath "/" `shouldBe` ParsedRoute RouteHome
+            parseAppRoute defaultAppBasePath "/index.html" `shouldBe` ParsedRoute RouteHome
+            parseAppRoute defaultAppBasePath "/documents/550e8400-e29b-41d4-a716-446655440000" `shouldBe` ParsedRoute (RouteDocument docId)
+            parseAppRoute defaultAppBasePath "/documents/550e8400-e29b-41d4-a716-446655440000/?foo=1#tt-md-heading-1" `shouldBe` ParsedRoute (RouteDocument docId)
+            parseAppRoute subBase "/editor" `shouldBe` ParsedRoute RouteHome
+            parseAppRoute subBase "/editor/" `shouldBe` ParsedRoute RouteHome
+            parseAppRoute subBase "/editor/documents/550e8400-e29b-41d4-a716-446655440000/" `shouldBe` ParsedRoute (RouteDocument docId)
+
+            -- Invalid document routes (empty ID, over 64 chars, disallowed char, extra segment)
+            parseAppRoute defaultAppBasePath "/documents" `shouldBe` InvalidDocumentRoute ""
+            parseAppRoute defaultAppBasePath "/documents/" `shouldBe` InvalidDocumentRoute ""
+            parseAppRoute defaultAppBasePath "/documents/bad.js" `shouldBe` InvalidDocumentRoute "bad.js"
+            parseAppRoute defaultAppBasePath ("/documents/" <> Txt.replicate 65 "a") `shouldBe` InvalidDocumentRoute (Txt.replicate 65 "a")
+            parseAppRoute subBase "/editor/documents/doc-1/extra" `shouldBe` InvalidDocumentRoute "doc-1/extra"
+
+        it "prioritizes startup deep-link over stored draft auto-open and syncs URL via replaceState" $ do
+            session <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docA <- mkSampleDocument "doc-a" "ドラフトA"
+            docB <- mkSampleDocument "doc-b" "ディープリンクB"
+            let subBase :: AppBasePath
+                subBase = resolveAppBasePath "/editor" "" "/editor/documents/doc-b"
+
+                draftA :: StoredDraft
+                draftA = StoredDraft
+                    { docId         = docA.id
+                    , ownerId       = Just session.user.id
+                    , titleInput    = "ドラフトA"
+                    , body          = DocumentBody "未保存ドラフト"
+                    , format        = FormatMarkdown
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = docA.updatedAt
+                    , savedAt       = sampleLaterUtcTime
+                    }
+            navLogRef <- newIORef ([] :: [(HistoryMode, Text)])
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodGet, "/api/health")          -> pure (Right (HttpResponse 200 (encodeStrict healthOk)))
+                    (MethodGet, "/api/auth/me")         -> pure (Right (HttpResponse 200 (encodeStrict session)))
+                    (MethodGet, "/api/tags")            -> pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                    (MethodGet, "/api/folders")         -> pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                    (MethodGet, "/api/documents/doc-a") -> pure (Right (HttpResponse 200 (encodeStrict docA)))
+                    (MethodGet, "/api/documents/doc-b") -> pure (Right (HttpResponse 200 (encodeStrict docB)))
+                    (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
+                        pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
+                    _ -> pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                )
+                (pure (Right [draftA]))
+                (pure FilePickCancelled)
+            let envDeep :: ClientEnv
+                envDeep = baseEnv
+                    { router = BrowserRouter
+                        { appBasePath       = subBase
+                        , readPathname      = pure "/editor/documents/doc-b/"
+                        , updateBrowserPath = \ mode path -> modifyIORef' navLogRef (\ xs -> xs <> [(mode, path)])
+                        }
+                    }
+            (stDeep, _) <- runActionQueue envDeep [Initialize] (initialClientState bundledExtensions)
+            fmap (.id) stDeep.selectedDocument `shouldBe` Just docB.id
+            stDeep.pendingDeepLinkDocId `shouldBe` Nothing
+            deepLog <- readIORef navLogRef
+            deepLog `shouldBe` [(HistoryReplace, "/editor/documents/doc-b")]
+
+            -- Launching at app root auto-opens latest draft and replaces URL
+            writeIORef navLogRef []
+            let envRoot :: ClientEnv
+                envRoot = envDeep
+                    { router = envDeep.router { readPathname = pure "/editor/" }
+                    }
+            (stRoot, _) <- runActionQueue envRoot [Initialize] (initialClientState bundledExtensions)
+            fmap (.id) stRoot.selectedDocument `shouldBe` Just docA.id
+            rootLog <- readIORef navLogRef
+            rootLog `shouldBe` [(HistoryReplace, "/editor/documents/doc-a")]
+
+        it "preserves deep-link across login, rejects unauthorized/missing docs to root, and clears on register or invalid URL" $ do
+            aliceSession <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            bobSession   <- mkSampleAuthSession "user-bob" "bob" (Just "ボブ")
+            aliceDoc     <- mkSampleDocument "doc-alice-1" "アリスの文書"
+            trashedDoc   <- withDocDeletedAt (Just sampleLaterUtcTime) <$> mkSampleDocument "doc-alice-trash" "ゴミ箱文書"
+            loggedInRef  <- newIORef (Nothing :: Maybe AuthSessionResponse)
+            navLogRef    <- newIORef ([] :: [(HistoryMode, Text)])
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> do
+                    mSess <- readIORef loggedInRef
+                    case (req.method, req.url) of
+                        (MethodGet, "/api/health") ->
+                            pure (Right (HttpResponse 200 (encodeStrict healthOk)))
+                        (MethodGet, "/api/auth/me") -> case mSess of
+                            Nothing -> pure (Right (HttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "unauth" Nothing))))
+                            Just s  -> pure (Right (HttpResponse 200 (encodeStrict s)))
+                        (MethodPost, "/api/auth/login") ->
+                            if "\"bob\"" `Txt.isInfixOf` maybe "" TxtEnc.decodeUtf8Lenient req.body
+                                then do
+                                    writeIORef loggedInRef (Just bobSession)
+                                    pure (Right (HttpResponse 200 (encodeStrict bobSession)))
+                                else do
+                                    writeIORef loggedInRef (Just aliceSession)
+                                    pure (Right (HttpResponse 200 (encodeStrict aliceSession)))
+                        (MethodPost, "/api/auth/register") -> do
+                            writeIORef loggedInRef (Just bobSession)
+                            pure (Right (HttpResponse 201 (encodeStrict bobSession)))
+                        (MethodGet, "/api/tags") ->
+                            pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                        (MethodGet, "/api/folders") ->
+                            pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                        (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
+                            pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                        (MethodGet, "/api/documents/doc-alice-1") ->
+                            case mSess of
+                                Just s | s.user.id == aliceSession.user.id ->
+                                    pure (Right (HttpResponse 200 (encodeStrict aliceDoc)))
+                                _ ->
+                                    pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                        (MethodGet, "/api/documents/doc-alice-trash") ->
+                            case mSess of
+                                Just s | s.user.id == aliceSession.user.id ->
+                                    pure (Right (HttpResponse 200 (encodeStrict trashedDoc)))
+                                _ ->
+                                    pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                        _ -> pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let mkEnvAt :: Text -> ClientEnv
+                mkEnvAt initialPath = baseEnv
+                    { router = BrowserRouter
+                        { appBasePath       = defaultAppBasePath
+                        , readPathname      = pure initialPath
+                        , updateBrowserPath = \ mode path -> modifyIORef' navLogRef (\ xs -> xs <> [(mode, path)])
+                        }
+                    }
+
+            -- 1. Unauthenticated deep-link -> login as owner -> opens target document automatically
+            let envAlice :: ClientEnv
+                envAlice = mkEnvAt "/documents/doc-alice-1"
+            (stUnauth, _) <- runActionQueue envAlice [Initialize] (initialClientState bundledExtensions)
+            stUnauth.pendingDeepLinkDocId `shouldBe` Just aliceDoc.id
+            (stAuthedAlice, _) <- runActionQueue envAlice
+                [ UpdateAuthUsername "alice"
+                , UpdateAuthPassword "alice-secret-123"
+                , SubmitAuthForm
+                ]
+                stUnauth
+            fmap (.id) stAuthedAlice.selectedDocument `shouldBe` Just aliceDoc.id
+            stAuthedAlice.pendingDeepLinkDocId `shouldBe` Nothing
+
+            -- 2. Unauthenticated deep-link -> login as different user (Bob) -> 404 rejected, URL reset to root
+            writeIORef loggedInRef Nothing
+            writeIORef navLogRef []
+            (stUnauth2, _) <- runActionQueue envAlice [Initialize] (initialClientState bundledExtensions)
+            (stAuthedBob, _) <- runActionQueue envAlice
+                [ UpdateAuthUsername "bob"
+                , UpdateAuthPassword "bob-secret-123"
+                , SubmitAuthForm
+                ]
+                stUnauth2
+            stAuthedBob.selectedDocument `shouldBe` Nothing
+            stAuthedBob.lastError `shouldBe` Just jaMessages.errDeepLinkUnavailable
+            stAuthedBob.mobilePane `shouldBe` PaneList
+            bobLog <- readIORef navLogRef
+            bobLog `shouldBe` [(HistoryReplace, "/")]
+
+            -- 3. Unauthenticated deep-link -> register new account -> pending deep-link cleared, URL reset to root
+            writeIORef loggedInRef Nothing
+            writeIORef navLogRef []
+            (stUnauth3, _) <- runActionQueue envAlice [Initialize] (initialClientState bundledExtensions)
+            (stReg, _) <- runActionQueue envAlice
+                [ SwitchAuthMode AuthModeRegister
+                , UpdateAuthUsername "newbob"
+                , UpdateAuthPassword "newbob-secret-123"
+                , UpdateAuthPasswordConfirm "newbob-secret-123"
+                , SubmitAuthForm
+                ]
+                stUnauth3
+            stReg.selectedDocument `shouldBe` Nothing
+            stReg.pendingDeepLinkDocId `shouldBe` Nothing
+            stReg.lastError `shouldBe` Nothing
+            regLog <- readIORef navLogRef
+            regLog `shouldBe` [(HistoryReplace, "/")]
+
+            -- 4. Trashed document deep-link owned by user opens cleanly as read-only trashed document
+            writeIORef loggedInRef (Just aliceSession)
+            writeIORef navLogRef []
+            (stTrash, _) <- runActionQueue (mkEnvAt "/documents/doc-alice-trash") [Initialize] (initialClientState bundledExtensions)
+            fmap (.id) stTrash.selectedDocument `shouldBe` Just trashedDoc.id
+            fmap isTrashed stTrash.selectedDocument `shouldBe` Just True
+
+            -- 5. Invalid document URL resets immediately to root with error banner
+            writeIORef navLogRef []
+            (stInvalid, _) <- runActionQueue (mkEnvAt "/documents/bad.id") [Initialize] (initialClientState bundledExtensions)
+            stInvalid.lastError `shouldBe` Just jaMessages.errInvalidDocumentUrl
+            stInvalid.pendingDeepLinkDocId `shouldBe` Nothing
+            invalidLog <- readIORef navLogRef
+            invalidLog `shouldBe` [(HistoryReplace, "/")]
+
+        it "enforces strict owner matching for offline deep-links and rejects uncached or foreign docs" $ do
+            aliceSession <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            bobSession   <- mkSampleAuthSession "user-bob" "bob" (Just "ボブ")
+            aliceDoc     <- mkSampleDocument "doc-off-alice" "オフラインアリス"
+            bobDoc       <- mkSampleDocument "doc-off-bob" "オフラインボブ"
+            navLogRef    <- newIORef ([] :: [(HistoryMode, Text)])
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Left "offline"))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let offlineStoreWithDocs :: OfflineStore
+                offlineStoreWithDocs = noopOfflineStore
+                    { isBrowserOnline      = pure False
+                    , loadCachedAuthProfile = pure (Right (Just (CachedAuthProfile aliceSession.user sampleUtcTime)))
+                    , listCachedDocumentSummaries = pure (Right
+                        [ CachedDocumentSummary aliceSession.user.id (toDocumentSummary aliceDoc) sampleUtcTime
+                        , CachedDocumentSummary bobSession.user.id (toDocumentSummary bobDoc) sampleUtcTime
+                        ])
+                    , getCachedDocument = \ did ->
+                        if did == aliceDoc.id
+                            then pure (Right (Just (CachedDocument aliceSession.user.id aliceDoc sampleUtcTime)))
+                            else if did == bobDoc.id
+                                then pure (Right (Just (CachedDocument bobSession.user.id bobDoc sampleUtcTime)))
+                                else pure (Right Nothing)
+                    }
+
+                mkOfflineEnv :: Text -> ClientEnv
+                mkOfflineEnv initialPath = baseEnv
+                    { offlineStore = offlineStoreWithDocs
+                    , router       = BrowserRouter
+                        { appBasePath       = defaultAppBasePath
+                        , readPathname      = pure initialPath
+                        , updateBrowserPath = \ mode path -> modifyIORef' navLogRef (\ xs -> xs <> [(mode, path)])
+                        }
+                    }
+
+            -- Own cached document opens offline
+            (stOwn, _) <- runActionQueue (mkOfflineEnv "/documents/doc-off-alice") [Initialize] (initialClientState bundledExtensions)
+            fmap (.id) stOwn.selectedDocument `shouldBe` Just aliceDoc.id
+            ownLog <- readIORef navLogRef
+            ownLog `shouldBe` [(HistoryReplace, "/documents/doc-off-alice")]
+
+            -- Foreign user's cached document is rejected and URL reverts to root
+            writeIORef navLogRef []
+            (stForeign, _) <- runActionQueue (mkOfflineEnv "/documents/doc-off-bob") [Initialize] (initialClientState bundledExtensions)
+            stForeign.selectedDocument `shouldBe` Nothing
+            stForeign.lastError `shouldBe` Just jaMessages.errDeepLinkOfflineUnavailable
+            stForeign.mobilePane `shouldBe` PaneList
+            foreignLog <- readIORef navLogRef
+            foreignLog `shouldBe` [(HistoryReplace, "/")]
+
+        it "synchronizes pushState/replaceState across navigation, popstate with unsaved guard, TOC hash, local-* promotion, and multi-tab events" $ do
+            session <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docA    <- mkSampleDocument "doc-a" "文書A"
+            docB    <- mkSampleDocument "doc-b" "文書B"
+            docC    <- mkSampleDocument "doc-c" "新規文書C"
+            localDoc <- mkSampleDocument "local-20261129-1" "新規文書C"
+            let localId :: DocumentId
+                localId = localDoc.id
+            navLogRef <- newIORef ([] :: [(HistoryMode, Text)])
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodGet, "/api/documents/doc-a") -> pure (Right (HttpResponse 200 (encodeStrict docA)))
+                    (MethodGet, "/api/documents/doc-b") -> pure (Right (HttpResponse 200 (encodeStrict docB)))
+                    (MethodPost, "/api/documents")      -> pure (Right (HttpResponse 201 (encodeStrict docC)))
+                    (MethodDelete, "/api/documents/doc-a") -> pure (Right (HttpResponse 200 (encodeStrict (withDocDeletedAt (Just sampleLaterUtcTime) docA))))
+                    (MethodPost, "/api/auth/logout")    -> pure (Right (HttpResponse 204 ""))
+                    (MethodGet, "/api/tags")            -> pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                    (MethodGet, "/api/folders")         -> pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                    (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
+                        pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
+                    _ -> pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { router = BrowserRouter
+                        { appBasePath       = defaultAppBasePath
+                        , readPathname      = pure "/"
+                        , updateBrowserPath = \ mode path -> modifyIORef' navLogRef (\ xs -> xs <> [(mode, path)])
+                        }
+                    }
+
+            -- 1. Open A -> Open B -> Create C push history entries
+            let s0 :: ClientState
+                s0 = mkAuthenticatedStateFor session
+            (sA, _) <- runActionQueue env [RequestOpenDocument docA.id] s0
+            (sB, _) <- runActionQueue env [RequestOpenDocument docB.id] sA
+            (sC, _) <- runActionQueue env [RequestCreateDocument] sB
+            fmap (.id) sC.selectedDocument `shouldBe` Just docC.id
+            log1 <- readIORef navLogRef
+            log1 `shouldBe`
+                [ (HistoryPush, "/documents/doc-a")
+                , (HistoryPush, "/documents/doc-b")
+                , (HistoryPush, "/documents/doc-c")
+                ]
+
+            -- 2. Dirty edit on docC + same-path popstate (from Markdown TOC #heading click) does NOT trigger modal or URL rewrite
+            writeIORef navLogRef []
+            (sDirty, _) <- runActionQueue env [UpdateDraftTitle "未保存タイトル"] sC
+            (sAfterTocPop, _) <- runActionQueue env [BrowserPopState "/documents/doc-c"] sDirty
+            sAfterTocPop.pendingNavigation `shouldBe` Nothing
+            tocLog <- readIORef navLogRef
+            tocLog `shouldBe` []
+
+            -- 3. popstate to docA while dirty restores docC URL via replaceState and opens unsaved modal; cancel keeps docC
+            (sPopModal, _) <- runActionQueue env [BrowserPopState "/documents/doc-a"] sAfterTocPop
+            sPopModal.pendingNavigation `shouldBe` Just (NavPopStateRoute (RouteDocument docA.id))
+            popModalLog <- readIORef navLogRef
+            popModalLog `shouldBe` [(HistoryReplace, "/documents/doc-c")]
+
+            writeIORef navLogRef []
+            (sCancelled, _) <- runActionQueue env [CancelPendingNavigation] sPopModal
+            sCancelled.pendingNavigation `shouldBe` Nothing
+            fmap (.id) sCancelled.selectedDocument `shouldBe` Just docC.id
+
+            -- 4. Confirming discard navigates to docA and syncs URL via replaceState
+            (sPopModal2, _) <- runActionQueue env [BrowserPopState "/documents/doc-a"] sCancelled
+            writeIORef navLogRef []
+            (sConfirmedA, _) <- runActionQueue env [ConfirmDiscardNavigation] sPopModal2
+            fmap (.id) sConfirmedA.selectedDocument `shouldBe` Just docA.id
+            confirmLog <- readIORef navLogRef
+            confirmLog `shouldBe` [(HistoryReplace, "/documents/doc-a")]
+
+            -- 5. Clean popstate to root clears selection without pushing extra history
+            writeIORef navLogRef []
+            (sHome, _) <- runActionQueue env [BrowserPopState "/"] sConfirmedA
+            sHome.selectedDocument `shouldBe` Nothing
+            sHome.mobilePane `shouldBe` PaneList
+            homeLog <- readIORef navLogRef
+            homeLog `shouldBe` []
+
+            -- 6. Soft-deleting selected document replaces URL back to root
+            (sReopenA, _) <- runActionQueue env [RequestOpenDocument docA.id] sHome
+            writeIORef navLogRef []
+            (sDeleted, _) <- runActionQueue env [SoftDeleteDocument docA.id] sReopenA
+            sDeleted.selectedDocument `shouldBe` Nothing
+            delLog <- readIORef navLogRef
+            delLog `shouldBe` [(HistoryReplace, "/")]
+
+            -- 7. Multi-tab promotion of local-* document updates URL via replaceState, and logout resets URL to root
+            let sLocal :: ClientState
+                sLocal = sDeleted
+                    { selectedDocument = Just localDoc
+                    , draft            = draftFromDocument localDoc
+                    , mobilePane       = PaneEditor
+                    }
+            writeIORef navLogRef []
+            (sPromoted, _) <- runActionQueue env [TabEventReceived (TabDocSaved session.user.id (Just localId) docC.id initialRevisionNumber)] sLocal
+            fmap (.id) sPromoted.selectedDocument `shouldBe` Just docC.id
+            promoLog <- readIORef navLogRef
+            promoLog `shouldBe` [(HistoryReplace, "/documents/doc-c")]
+
+            writeIORef navLogRef []
+            (sLoggedOut, _) <- runActionQueue env [RequestLogout] sPromoted
+            sLoggedOut.selectedDocument `shouldBe` Nothing
+            logoutLog <- readIORef navLogRef
+            logoutLog `shouldBe` [(HistoryReplace, "/")]
+
+        it "covers DocumentSaved local-* promotion, popstate 404/invalid reconciliation, conflict/merge URL sync, DraftsLoaded error, and invalid URL with existing draft" $ do
+            session  <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docA     <- mkSampleDocument "doc-a" "文書A"
+            docB     <- mkSampleDocument "doc-b" "文書B"
+            localDoc <- mkSampleDocument "local-20261129-2" "文書B"
+            navLogRef <- newIORef ([] :: [(HistoryMode, Text)])
+            let draftA :: StoredDraft
+                draftA = StoredDraft
+                    { docId         = docA.id
+                    , ownerId       = Just session.user.id
+                    , titleInput    = "文書A"
+                    , body          = DocumentBody "未保存ドラフト"
+                    , format        = FormatMarkdown
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = docA.updatedAt
+                    , savedAt       = sampleLaterUtcTime
+                    }
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodGet, "/api/health")          -> pure (Right (HttpResponse 200 (encodeStrict healthOk)))
+                    (MethodGet, "/api/auth/me")         -> pure (Right (HttpResponse 200 (encodeStrict session)))
+                    (MethodGet, "/api/tags")            -> pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                    (MethodGet, "/api/folders")         -> pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                    (MethodGet, "/api/documents/doc-a") -> pure (Right (HttpResponse 200 (encodeStrict docA)))
+                    (MethodGet, "/api/documents/doc-b") -> pure (Right (HttpResponse 200 (encodeStrict docB)))
+                    (MethodPost, "/api/documents")      -> pure (Right (HttpResponse 201 (encodeStrict docB)))
+                    (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
+                        pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
+                    _ -> pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                )
+                (pure (Right [draftA]))
+                (pure FilePickCancelled)
+
+            let mkEnv :: Text -> ClientEnv
+                mkEnv p = baseEnv
+                    { router = BrowserRouter
+                        { appBasePath       = defaultAppBasePath
+                        , readPathname      = pure p
+                        , updateBrowserPath = \ mode path -> modifyIORef' navLogRef (\ xs -> xs <> [(mode, path)])
+                        }
+                    }
+
+            -- 1. Invalid initial URL with an existing stored draft suppresses auto-open and preserves error + root URL
+            (stBadWithDraft, _) <- runActionQueue (mkEnv "/documents/bad.id") [Initialize] (initialClientState bundledExtensions)
+            stBadWithDraft.selectedDocument `shouldBe` Nothing
+            stBadWithDraft.lastError `shouldBe` Just jaMessages.errInvalidDocumentUrl
+            badDraftLog <- readIORef navLogRef
+            badDraftLog `shouldBe` [(HistoryReplace, "/")]
+
+            -- 2. DraftsLoaded failure still opens deep-link document once OfflineSummariesLoaded finishes
+            writeIORef navLogRef []
+            let envDraftErr :: ClientEnv
+                envDraftErr = (mkEnv "/documents/doc-b")
+                    { draftStorage = baseEnv.draftStorage { listStoredDrafts = pure (Left "idb failed") }
+                    }
+            (stDraftErr, _) <- runActionQueue envDraftErr [Initialize] (initialClientState bundledExtensions)
+            fmap (.id) stDraftErr.selectedDocument `shouldBe` Just docB.id
+            draftErrLog <- readIORef navLogRef
+            draftErrLog `shouldBe` [(HistoryReplace, "/documents/doc-b")]
+
+            -- 3. DocumentSaved promoting local-* document updates own tab URL via replaceState
+            let envNorm :: ClientEnv
+                envNorm = mkEnv "/"
+
+                pendingLocal :: PendingSyncSave
+                pendingLocal = PendingSyncSave
+                    { docId         = localDoc.id
+                    , ownerId       = session.user.id
+                    , title         = localDoc.title
+                    , body          = localDoc.body
+                    , format        = localDoc.format
+                    , folder        = localDoc.folder
+                    , tags          = localDoc.tags
+                    , baseRevision  = initialRevisionNumber
+                    , baseUpdatedAt = Nothing
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = True
+                    , queuedAt      = sampleUtcTime
+                    }
+
+                sLocalOpen :: ClientState
+                sLocalOpen = (mkAuthenticatedStateFor session)
+                    { selectedDocument = Just localDoc
+                    , draft            = draftFromDocument localDoc
+                    , mobilePane       = PaneEditor
+                    , pendingSaves     = Map.singleton localDoc.id pendingLocal
+                    }
+            writeIORef navLogRef []
+            (sSavedPromoted, _) <- runActionQueue envNorm [SaveCurrentDocument] sLocalOpen
+            fmap (.id) sSavedPromoted.selectedDocument `shouldBe` Just docB.id
+            savePromoLog <- readIORef navLogRef
+            savePromoLog `shouldBe` [(HistoryReplace, "/documents/doc-b")]
+
+            -- 4. Clean popstate to missing document (404) clears selectedDocument and resets URL to root;
+            --    dirty popstate to invalid URL preserves current doc and restores its URL.
+            writeIORef navLogRef []
+            (sPop404, _) <- runActionQueue envNorm [BrowserPopState "/documents/missing-doc-999"] sSavedPromoted
+            sPop404.selectedDocument `shouldBe` Nothing
+            sPop404.lastError `shouldBe` Just jaMessages.errDeepLinkUnavailable
+            pop404Log <- readIORef navLogRef
+            pop404Log `shouldBe` [(HistoryReplace, "/")]
+
+            (sOpenB, _) <- runActionQueue envNorm [RequestOpenDocument docB.id] sPop404
+            (sDirtyB, _) <- runActionQueue envNorm [UpdateDraftTitle "編集中B"] sOpenB
+            writeIORef navLogRef []
+            (sDirtyInvalidPop, _) <- runActionQueue envNorm [BrowserPopState "/documents/bad.id"] sDirtyB
+            fmap (.id) sDirtyInvalidPop.selectedDocument `shouldBe` Just docB.id
+            sDirtyInvalidPop.lastError `shouldBe` Just jaMessages.errInvalidDocumentUrl
+            dirtyPopLog <- readIORef navLogRef
+            dirtyPopLog `shouldBe` [(HistoryReplace, "/documents/doc-b")]
+
+            -- 5. ApplyConflictLocalCopy and ConflictMergeSaved synchronize URL via pushState
+            let conflictItem :: SyncConflict
+                conflictItem = SyncConflict
+                    { docId      = docA.id
+                    , ownerId    = session.user.id
+                    , localSave  = pendingLocal { docId = docA.id, isLocalCreate = False }
+                    , detectedAt = sampleLaterUtcTime
+                    , reason     = jaMessages.errSyncConflictReason
+                    , kind       = ConflictRevisionMismatch
+                    }
+
+                sWithConflict :: ClientState
+                sWithConflict = (mkAuthenticatedStateFor session)
+                    { cachedDocuments = Map.singleton docA.id (CachedDocument session.user.id docA sampleUtcTime)
+                    , syncConflicts   = Map.singleton docA.id conflictItem
+                    }
+            writeIORef navLogRef []
+            (sAppliedConflict, _) <- runActionQueue envNorm [ApplyConflictLocalCopy docA.id] sWithConflict
+            fmap (.id) sAppliedConflict.selectedDocument `shouldBe` Just docA.id
+            conflictLog <- readIORef navLogRef
+            conflictLog `shouldBe` [(HistoryPush, "/documents/doc-a")]
+
+            writeIORef navLogRef []
+            (sMerged, _) <- runActionQueue envNorm [ConflictMergeSaved 1 docB.id (Right docB)] (mkAuthenticatedStateFor session)
+            fmap (.id) sMerged.selectedDocument `shouldBe` Just docB.id
+            mergeLog <- readIORef navLogRef
+            mergeLog `shouldBe` [(HistoryPush, "/documents/doc-b")]
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -9021,6 +9537,7 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
             , offlineStore       = noopOfflineStore
             , fileTransfer       = transfer
             , getCurrentUtcTime  = pure sampleLaterUtcTime
+            , router             = noopBrowserRouter defaultAppBasePath
             }
     pure (env, reqRef, cmdRef, savedDraftsRef, deletedIdsRef, exportsRef)
 

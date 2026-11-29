@@ -18,6 +18,8 @@ module TamaTsuzura.Client.Ffi
     , readConfiguredAppBasePath
     , readDerivedAppBasePath
     , readLocationPathname
+    , pushBrowserPath
+    , replaceBrowserPath
     , delayMs
     , scrollElementIntoViewById
     ) where
@@ -187,6 +189,14 @@ foreign import javascript unsafe
     "(() => { if (typeof window !== 'undefined' && window.location && typeof window.location.pathname === 'string') { return window.location.pathname; } return ''; })()"
     jsReadLocationPathname :: IO JSVal
 
+foreign import javascript unsafe
+    "(() => { try { if (typeof window !== 'undefined' && window.history && typeof window.history.pushState === 'function' && window.location) { if (window.location.pathname === $1) { return; } window.history.pushState(null, '', $1); } } catch (_err) {} })()"
+    jsPushBrowserPath :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { try { if (typeof window !== 'undefined' && window.history && typeof window.history.replaceState === 'function' && window.location) { if (window.location.pathname === $1) { return; } window.history.replaceState(null, '', $1); } } catch (_err) {} })()"
+    jsReplaceBrowserPath :: JSVal -> IO ()
+
 foreign import javascript safe
     "new Promise((resolve) => setTimeout(resolve, Math.max(0, $1)))"
     jsDelayMs :: Int -> IO ()
@@ -279,6 +289,28 @@ readLocationPathname = do
         Just txt -> txt
 #else
 readLocationPathname = pure ""
+#endif
+
+-- | ブラウザの URL を @history.pushState@ で更新する。
+-- 現在パスと一致する場合は何もしないため、同一文書への重複履歴追加やページ内 @#heading@ フラグメント破壊を防ぐ。
+pushBrowserPath :: Text -> IO ()
+#ifdef WASM
+pushBrowserPath targetPath = do
+    pathVal <- toJSVal targetPath
+    jsPushBrowserPath pathVal
+#else
+pushBrowserPath _targetPath = pure ()
+#endif
+
+-- | ブラウザの URL を @history.replaceState@ で置換する。
+-- 現在パスと一致する場合は何もしないため、ページ内 @#heading@ フラグメントを保持する。
+replaceBrowserPath :: Text -> IO ()
+#ifdef WASM
+replaceBrowserPath targetPath = do
+    pathVal <- toJSVal targetPath
+    jsReplaceBrowserPath pathVal
+#else
+replaceBrowserPath _targetPath = pure ()
 #endif
 
 -- | 指定ミリ秒だけ待機する (ブラウザ Wasm 実行時は @setTimeout@ による非同期待機)。

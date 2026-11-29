@@ -7,6 +7,7 @@ module TamaTsuzura.Client.App
     ( -- * ランタイム環境・認証・状態・アクション型
       ClientEnv(..)
     , defaultClientEnv
+    , defaultClientEnvWithBase
     , ConnectionStatus(..)
     , AuthFormMode(..)
     , AuthFormState(..)
@@ -119,10 +120,12 @@ import           Miso                            (App, Component(..), Effect, Vi
 import           TamaTsuzura.Client.Api
     ( ApiClient
     , ApiClientError(..)
+    , AppBasePath
     , changeUserPassword
     , compareDocumentRevisions
     , createDocument
     , createDocumentWithIdempotencyKey
+    , defaultAppBasePath
     , fetchHealth
     , getCurrentUser
     , getDocument
@@ -236,6 +239,16 @@ import           TamaTsuzura.Client.OfflineSync
     , tabSyncEventsSub
     , toCachedDocumentSummary
     , viewportNarrowSub
+    )
+import           TamaTsuzura.Client.Routing
+    ( AppRoute(..)
+    , BrowserRouter(..)
+    , HistoryMode(..)
+    , RouteParseResult(..)
+    , browserRouter
+    , formatAppRoute
+    , parseAppRoute
+    , popStateSub
     )
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
@@ -355,11 +368,17 @@ data ClientEnv = ClientEnv
       -- ^ ローカルファイルのエクスポート・インポートクライアント (テスト時はモック注入可)
     , getCurrentUtcTime  :: !(IO UTCTime)
       -- ^ ドラフト退避時刻の取得関数 (テスト時は決定的クロック注入可)
+    , router             :: !BrowserRouter
+      -- ^ ブラウザ URL 読み取り・History API 更新クライアント (テスト時はモック注入可)
     }
 
--- | 標準のブラウザ JSFFI 実装群を用いる 'ClientEnv' を構築する。
+-- | 既定のオリジンルート ('defaultAppBasePath') を用いて標準のブラウザ JSFFI 'ClientEnv' を構築する。
 defaultClientEnv :: ApiClient -> [Extension] -> UiMessages -> ClientEnv
-defaultClientEnv client exts msgs = ClientEnv
+defaultClientEnv = defaultClientEnvWithBase defaultAppBasePath
+
+-- | 指定した同一オリジン 'AppBasePath' を用いて標準のブラウザ JSFFI 'ClientEnv' を構築する。
+defaultClientEnvWithBase :: AppBasePath -> ApiClient -> [Extension] -> UiMessages -> ClientEnv
+defaultClientEnvWithBase appBase client exts msgs = ClientEnv
     { apiClient          = client
     , extensions         = exts
     , messages           = msgs
@@ -370,6 +389,7 @@ defaultClientEnv client exts msgs = ClientEnv
     , offlineStore       = browserOfflineStore
     , fileTransfer       = browserFileTransferClient
     , getCurrentUtcTime  = getCurrentTime
+    , router             = browserRouter appBase
     }
 
 -- | サーバとの接続状態。
@@ -555,6 +575,8 @@ data PendingNavigation
       -- ^ 競合退避されたローカル変更を別名の新規文書として保存する
     | NavLogout
       -- ^ 未保存変更を破棄してログアウトする
+    | NavPopStateRoute !AppRoute
+      -- ^ ブラウザの戻る／進む (@popstate@) によるルート遷移を確認後に続行する
     deriving (Eq, Show)
 
 -- | 文書一覧の検索・整理フィルタ状態。
@@ -1168,12 +1190,28 @@ data ClientState = ClientState
       -- ^ 形式変換エクスポートモーダルを開いているか
     , exportOptions                :: !ExportConversionOptions
       -- ^ 形式変換エクスポートモーダルで選択中の出力オプション
+    , initialRoutePending          :: !Bool
+      -- ^ 'Initialize' で発行した初期 URL パス読み取り ('InitialRouteLoaded') の到着待ちか
+    , pendingDeepLinkDocId         :: !(Maybe DocumentId)
+      -- ^ 起動時 URL (@/documents/<docId>@) から指定された保留中のディープリンク文書 ID
+    , pendingRouteError            :: !(Maybe Text)
+      -- ^ 起動時 URL 解析で検出したエラー文言 (認証ブートストラップ完了直後のリセットで消えないよう保持)
+    , suppressInitialDraftAutoOpen :: !Bool
+      -- ^ 起動時の不正 URL 復帰直後に既存ドラフト自動復元がエラーを打ち消して別文書へ遷移するのを抑止するフラグ
+    , openingHistoryMode           :: !(Maybe HistoryMode)
+      -- ^ 現在読み込み中 ('openingDocumentId') の文書オープン成功時に適用する History API 更新モード
+    , openingFromDeepLink          :: !Bool
+      -- ^ 現在読み込み中の文書オープンがディープリンクまたは @popstate@ 由来か (失敗時にルート URL へ復帰)
     } deriving (Eq, Show)
 
 -- | クライアント MVU ループで処理するアクション。
 data ClientAction
     = Initialize
       -- ^ マウント時の初回ヘルスチェック・認証セッション確認 (@GET /api/auth/me@) トリガ
+    | InitialRouteLoaded !Text
+      -- ^ 起動時に読み取ったブラウザ初期パス (@window.location.pathname@)
+    | BrowserPopState !Text
+      -- ^ ブラウザの戻る／進む (@popstate@) イベントで通知された遷移先パス
     | ClientPreferencesLoaded !Int !DisplaySettings
       -- ^ 起動時のローカルタイムゾーンオフセットと表示設定の読み込み完了
     | ToggleDisplaySettings
@@ -1680,6 +1718,12 @@ initialClientState exts =
             , accountSettings              = emptyAccountSettingsState
             , exportModalOpen              = False
             , exportOptions                = defaultExportConversionOptions
+            , initialRoutePending          = False
+            , pendingDeepLinkDocId         = Nothing
+            , pendingRouteError            = Nothing
+            , suppressInitialDraftAutoOpen = False
+            , openingHistoryMode           = Nothing
+            , openingFromDeepLink          = False
             }
   where
     toCatalogEntry :: Extension -> ExtensionCatalogEntry
@@ -1730,6 +1774,8 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , pendingListReloadAfterImport = False
     , openingDocumentId            = Nothing
     , autoOpeningDraftId           = Nothing
+    , openingHistoryMode           = Nothing
+    , openingFromDeepLink          = False
     , savingDocument               = Nothing
     , savingBaseDocument           = Nothing
     , mutatingDocumentId           = Nothing
@@ -1789,7 +1835,8 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , pendingNavAfterSave          = Nothing
     , pendingImportDiscardDocId    = Nothing
     , confirmPermanentDelete       = Nothing
-    , lastError                    = mErr
+    , lastError                    = mErr <|> state.pendingRouteError
+    , pendingRouteError            = Nothing
     , statusNotice                 = mNotice
     }
 
@@ -2362,8 +2409,9 @@ applyDocumentsResult msgs reqSeq result state
         Right res ->
             let nextError :: Maybe Text
                 nextError = case state.connectionStatus of
-                    ConnError{} -> state.lastError
-                    _           -> Nothing
+                    ConnError{}                                    -> state.lastError
+                    _ | isStickyRouteError msgs state.lastError    -> state.lastError
+                    _                                              -> Nothing
 
                 -- オンライン復帰直後や同期スキップ/待機中に未同期の local-* 文書が一覧から消えないよう、
                 -- 稼働中タブ表示時は現在のフィルタ条件に一致する未同期 local-* サマリを合成維持する。
@@ -2702,16 +2750,18 @@ applyDocumentLoaded msgs reqId result state
             case reconcileDocumentWithDraft doc (Map.lookup doc.id state.storedDrafts) of
                 RestoreLocalDraft sd ->
                     syncAllDirtyFlags state
-                        { openingDocumentId  = Nothing
-                        , autoOpeningDraftId = Nothing
-                        , selectedDocument   = Just doc
-                        , draft              = editorDraftFromStored sd
-                        , draftSyncState     = DraftSyncSaved sd.savedAt
-                        , restoredDraftDocId = Just doc.id
-                        , staleDraftPrompt   = Nothing
-                        , editorSyncVersion  = state.editorSyncVersion + 1
-                        , editorStats        = computeTextStats (toText sd.body)
-                        , editorViewMode     = normalizeViewMode sd.format state.editorViewMode
+                        { openingDocumentId   = Nothing
+                        , autoOpeningDraftId  = Nothing
+                        , openingHistoryMode  = Nothing
+                        , openingFromDeepLink = False
+                        , selectedDocument    = Just doc
+                        , draft               = editorDraftFromStored sd
+                        , draftSyncState      = DraftSyncSaved sd.savedAt
+                        , restoredDraftDocId  = Just doc.id
+                        , staleDraftPrompt    = Nothing
+                        , editorSyncVersion   = state.editorSyncVersion + 1
+                        , editorStats         = computeTextStats (toText sd.body)
+                        , editorViewMode      = normalizeViewMode sd.format state.editorViewMode
                         , canUndo             = False
                         , canRedo             = False
                         , revisionHistory     = resetRevisionHistory state.revisionHistory
@@ -2720,21 +2770,23 @@ applyDocumentLoaded msgs reqId result state
                         , commandPaletteQuery = ""
                         , exportModalOpen     = False
                         , mobilePane          = PaneEditor
-                        , lastError          = Nothing
-                        , statusNotice       = Just msgs.noticeDraftRestored
+                        , lastError           = Nothing
+                        , statusNotice        = Just msgs.noticeDraftRestored
                         }
                 PromptStaleLocalDraft sd ->
                     clearDirtyFlags state
-                        { openingDocumentId  = Nothing
-                        , autoOpeningDraftId = Nothing
-                        , selectedDocument   = Just doc
-                        , draft              = draftFromDocument doc
-                        , draftSyncState     = DraftSyncIdle
-                        , restoredDraftDocId = Nothing
-                        , staleDraftPrompt   = Just sd
-                        , editorSyncVersion  = state.editorSyncVersion + 1
-                        , editorStats        = computeTextStats (toText doc.body)
-                        , editorViewMode     = normalizeViewMode doc.format state.editorViewMode
+                        { openingDocumentId   = Nothing
+                        , autoOpeningDraftId  = Nothing
+                        , openingHistoryMode  = Nothing
+                        , openingFromDeepLink = False
+                        , selectedDocument    = Just doc
+                        , draft               = draftFromDocument doc
+                        , draftSyncState      = DraftSyncIdle
+                        , restoredDraftDocId  = Nothing
+                        , staleDraftPrompt    = Just sd
+                        , editorSyncVersion   = state.editorSyncVersion + 1
+                        , editorStats         = computeTextStats (toText doc.body)
+                        , editorViewMode      = normalizeViewMode doc.format state.editorViewMode
                         , canUndo             = False
                         , canRedo             = False
                         , revisionHistory     = resetRevisionHistory state.revisionHistory
@@ -2743,22 +2795,24 @@ applyDocumentLoaded msgs reqId result state
                         , commandPaletteQuery = ""
                         , exportModalOpen     = False
                         , mobilePane          = PaneEditor
-                        , lastError          = Nothing
-                        , statusNotice       = Nothing
+                        , lastError           = Nothing
+                        , statusNotice        = Nothing
                         }
                 RedundantLocalDraft ->
                     clearDirtyFlags state
-                        { openingDocumentId  = Nothing
-                        , autoOpeningDraftId = Nothing
-                        , selectedDocument   = Just doc
-                        , draft              = draftFromDocument doc
-                        , storedDrafts       = Map.delete doc.id state.storedDrafts
-                        , draftSyncState     = DraftSyncIdle
-                        , restoredDraftDocId = Nothing
-                        , staleDraftPrompt   = Nothing
-                        , editorSyncVersion  = state.editorSyncVersion + 1
-                        , editorStats        = computeTextStats (toText doc.body)
-                        , editorViewMode     = normalizeViewMode doc.format state.editorViewMode
+                        { openingDocumentId   = Nothing
+                        , autoOpeningDraftId  = Nothing
+                        , openingHistoryMode  = Nothing
+                        , openingFromDeepLink = False
+                        , selectedDocument    = Just doc
+                        , draft               = draftFromDocument doc
+                        , storedDrafts        = Map.delete doc.id state.storedDrafts
+                        , draftSyncState      = DraftSyncIdle
+                        , restoredDraftDocId  = Nothing
+                        , staleDraftPrompt    = Nothing
+                        , editorSyncVersion   = state.editorSyncVersion + 1
+                        , editorStats         = computeTextStats (toText doc.body)
+                        , editorViewMode      = normalizeViewMode doc.format state.editorViewMode
                         , canUndo             = False
                         , canRedo             = False
                         , revisionHistory     = resetRevisionHistory state.revisionHistory
@@ -2767,21 +2821,23 @@ applyDocumentLoaded msgs reqId result state
                         , commandPaletteQuery = ""
                         , exportModalOpen     = False
                         , mobilePane          = PaneEditor
-                        , lastError          = Nothing
-                        , statusNotice       = Nothing
+                        , lastError           = Nothing
+                        , statusNotice        = Nothing
                         }
                 NoLocalDraft ->
                     clearDirtyFlags state
-                        { openingDocumentId  = Nothing
-                        , autoOpeningDraftId = Nothing
-                        , selectedDocument   = Just doc
-                        , draft              = draftFromDocument doc
-                        , draftSyncState     = DraftSyncIdle
-                        , restoredDraftDocId = Nothing
-                        , staleDraftPrompt   = Nothing
-                        , editorSyncVersion  = state.editorSyncVersion + 1
-                        , editorStats        = computeTextStats (toText doc.body)
-                        , editorViewMode     = normalizeViewMode doc.format state.editorViewMode
+                        { openingDocumentId   = Nothing
+                        , autoOpeningDraftId  = Nothing
+                        , openingHistoryMode  = Nothing
+                        , openingFromDeepLink = False
+                        , selectedDocument    = Just doc
+                        , draft               = draftFromDocument doc
+                        , draftSyncState      = DraftSyncIdle
+                        , restoredDraftDocId  = Nothing
+                        , staleDraftPrompt    = Nothing
+                        , editorSyncVersion   = state.editorSyncVersion + 1
+                        , editorStats         = computeTextStats (toText doc.body)
+                        , editorViewMode      = normalizeViewMode doc.format state.editorViewMode
                         , canUndo             = False
                         , canRedo             = False
                         , revisionHistory     = resetRevisionHistory state.revisionHistory
@@ -2790,31 +2846,43 @@ applyDocumentLoaded msgs reqId result state
                         , commandPaletteQuery = ""
                         , exportModalOpen     = False
                         , mobilePane          = PaneEditor
-                        , lastError          = Nothing
-                        , statusNotice       = Nothing
+                        , lastError           = Nothing
+                        , statusNotice        = Nothing
                         }
         Left err ->
             let wasAutoOpen :: Bool
                 wasAutoOpen = state.autoOpeningDraftId == Just reqId
+
+                wasDeepLink :: Bool
+                wasDeepLink = state.openingFromDeepLink
 
                 mOrphan :: Maybe StoredDraft
                 mOrphan =
                     if isNotFoundError err
                         then Map.lookup reqId state.storedDrafts
                         else Nothing
+
+                errMessage :: Text
+                errMessage
+                    | wasDeepLink && isNotFoundError err = msgs.errDeepLinkUnavailable
+                    | otherwise                          = formatApiClientError msgs err
             in  case mOrphan of
                     Just sd -> state
-                        { openingDocumentId  = Nothing
-                        , autoOpeningDraftId = Nothing
-                        , mobilePane         = PaneList
-                        , orphanedDrafts     = Map.insert reqId sd state.orphanedDrafts
-                        , lastError          = if wasAutoOpen then Nothing else Just (formatApiClientError msgs err)
+                        { openingDocumentId   = Nothing
+                        , autoOpeningDraftId  = Nothing
+                        , openingHistoryMode  = Nothing
+                        , openingFromDeepLink = False
+                        , mobilePane          = PaneList
+                        , orphanedDrafts      = Map.insert reqId sd state.orphanedDrafts
+                        , lastError           = if wasAutoOpen then Nothing else Just errMessage
                         }
                     Nothing -> state
-                        { openingDocumentId  = Nothing
-                        , autoOpeningDraftId = Nothing
-                        , mobilePane         = if wasAutoOpen then PaneList else state.mobilePane
-                        , lastError          = Just (formatApiClientError msgs err)
+                        { openingDocumentId   = Nothing
+                        , autoOpeningDraftId  = Nothing
+                        , openingHistoryMode  = Nothing
+                        , openingFromDeepLink = False
+                        , mobilePane          = if wasAutoOpen || wasDeepLink then PaneList else state.mobilePane
+                        , lastError           = Just errMessage
                         }
 
 -- | 文書新規作成応答をクライアント状態へ純粋に反映する。
@@ -3435,7 +3503,7 @@ applyEditorEvent evt state = case evt of
 
 -- | 表示中のエラーメッセージをクリアする。
 dismissError :: ClientState -> ClientState
-dismissError state = state { lastError = Nothing }
+dismissError state = state { lastError = Nothing, pendingRouteError = Nothing }
 
 -- | 表示中の通知メッセージをクリアする。
 dismissNotice :: ClientState -> ClientState
@@ -3467,6 +3535,7 @@ requiresPendingBodyFlush action = case action of
     ApplyConflictLocalCopy{}        -> True
     RecoverConflictAsNewDocument{}  -> True
     RequestLogout                   -> True
+    BrowserPopState{}               -> True
     _                               -> False
 
 -- | プレビューキャッシュの再同期が必要なアクションかを判定する。
@@ -3535,6 +3604,7 @@ mayAffectPreview action = case action of
     OfflineBodySearchFinished{}           -> False
     StoredDraftProbed{}                   -> False
     SyncConflictPersisted{}               -> False
+    InitialRouteLoaded{}                  -> False
     _                                     -> True
 
 shouldCloseOverflowMenus :: ClientAction -> Bool
@@ -3561,6 +3631,7 @@ shouldCloseOverflowMenus action = case action of
     ApplyMarkdownSnippet{} -> True
     ApplyRubySnippet{}     -> True
     RequestStatusFilter{}  -> True
+    BrowserPopState{}      -> True
     _                      -> False
 
 -- | Miso の MVU 更新関数。純粋な状態更新・認証状態管理・API 呼び出し・CodeMirror 6 コマンド送出を調停し、
@@ -3668,12 +3739,104 @@ canRunMarkdownHelper st =
 updateClientCore :: ClientEnv -> ClientAction -> Effect () () ClientState ClientAction
 updateClientCore env action = case action of
     Initialize -> do
+        modify (\ s -> s { initialRoutePending = True })
         io $
             ClientPreferencesLoaded
                 <$> env.offlineStore.getTimezoneOffsetMinutes
                 <*> env.offlineStore.loadDisplaySettings
         io (ViewportNarrowChanged <$> env.offlineStore.isViewportNarrow)
+        io (InitialRouteLoaded <$> env.router.readPathname)
         triggerSessionBootstrap
+    InitialRouteLoaded rawPath -> do
+        modify (\ s -> s { initialRoutePending = False })
+        case parseAppRoute env.router.appBasePath rawPath of
+            InvalidDocumentRoute{} -> do
+                modify $ \ s -> s
+                    { pendingDeepLinkDocId         = Nothing
+                    , suppressInitialDraftAutoOpen = True
+                    , pendingRouteError            =
+                        if s.authState == AuthChecking
+                            then Just env.messages.errInvalidDocumentUrl
+                            else Nothing
+                    , lastError                    = Just env.messages.errInvalidDocumentUrl
+                    }
+                syncBrowserUrl HistoryReplace RouteHome
+            ParsedRoute (RouteDocument docId) -> do
+                modify (\ s -> s { pendingDeepLinkDocId = Just docId, suppressInitialDraftAutoOpen = False })
+                stNow <- get
+                when (isJust (currentUserProfile stNow) && not stNow.offlineStoreLoading && not stNow.draftsLoading) $
+                    maybeOpenInitialDocument stNow.authSessionSeq
+            ParsedRoute RouteHome -> do
+                modify (\ s -> s { pendingDeepLinkDocId = Nothing, suppressInitialDraftAutoOpen = False })
+                stNow <- get
+                when (isJust (currentUserProfile stNow) && not stNow.offlineStoreLoading && not stNow.draftsLoading) $
+                    maybeOpenInitialDocument stNow.authSessionSeq
+    BrowserPopState rawPath -> do
+        st <- get
+        case parseAppRoute env.router.appBasePath rawPath of
+            InvalidDocumentRoute{} -> do
+                modify $ \ s -> s
+                    { pendingDeepLinkDocId = Nothing
+                    , pendingRouteError    =
+                        if s.authState == AuthChecking
+                            then Just env.messages.errInvalidDocumentUrl
+                            else Nothing
+                    , lastError            = Just env.messages.errInvalidDocumentUrl
+                    }
+                reconcileFailedDeepLinkRoute
+            ParsedRoute targetRoute -> case currentUserProfile st of
+                Nothing ->
+                    case targetRoute of
+                        RouteDocument docId ->
+                            modify (\ s -> s { pendingDeepLinkDocId = Just docId })
+                        RouteHome ->
+                            modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                Just _ -> do
+                    let sameRoute :: Bool
+                        sameRoute = case targetRoute of
+                            RouteDocument docId -> fmap (.id) st.selectedDocument == Just docId
+                            RouteHome           -> isNothing st.selectedDocument && st.mobilePane == PaneList
+                    if sameRoute
+                        then do
+                            let staleInFlightOpen :: Bool
+                                staleInFlightOpen = case (targetRoute, st.openingDocumentId) of
+                                    (RouteDocument docId, Just openId) -> openId /= docId
+                                    (RouteHome,           Just _)      -> True
+                                    _                                  -> False
+                            when staleInFlightOpen $
+                                modify $ \ s -> s
+                                    { openingDocumentId   = Nothing
+                                    , autoOpeningDraftId  = Nothing
+                                    , openingHistoryMode  = Nothing
+                                    , openingFromDeepLink = False
+                                    }
+                            case targetRoute of
+                                RouteDocument _ | st.mobilePane == PaneList ->
+                                    modify (\ s -> s { mobilePane = PaneEditor, pendingDeepLinkDocId = Nothing })
+                                _ ->
+                                    -- 同一文書上でのページ内 #heading TOC アンカー遷移による popstate では
+                                    -- 未保存確認や URL 上書きを行わず、ハッシュ付き URL を保護する。
+                                    pure ()
+                        else if isCurrentDocumentDirty st
+                            then do
+                                -- popstate 時点でアドレスバーは既に遷移先へ移動済みのため、確認モーダル表示中は
+                                -- 現在編集中の文書 URL へ戻し、キャンセル時・リロード時の整合性を保つ。
+                                syncBrowserUrl HistoryReplace (currentAppRoute st)
+                                modify (\ s -> s { pendingNavigation = Just (NavPopStateRoute targetRoute) })
+                            else do
+                                modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                                case targetRoute of
+                                    RouteHome -> do
+                                        modify $ \ s -> (clearSelectedDocumentState s)
+                                            { openingDocumentId   = Nothing
+                                            , autoOpeningDraftId  = Nothing
+                                            , openingHistoryMode  = Nothing
+                                            , openingFromDeepLink = False
+                                            , mobilePane          = PaneList
+                                            }
+                                        io_ (env.sendEditorCmd CmdResetEditor)
+                                    RouteDocument docId ->
+                                        openDocumentWithMode Nothing True docId
     ClientPreferencesLoaded tzOff ds ->
         modify $ \ st -> st
             { tzOffsetMinutes = tzOff
@@ -3824,11 +3987,13 @@ updateClientCore env action = case action of
                         releaseSyncLockIfHeld
                         modify $ \ s ->
                             (resetWorkspaceForAuthenticated session (Just env.messages.noticeLoggedIn) s)
-                                { connectionStatus = ConnOnline
-                                , networkStatus    = NetworkOnline
+                                { connectionStatus     = ConnOnline
+                                , networkStatus        = NetworkOnline
+                                , pendingDeepLinkDocId = Nothing
                                 }
                         cacheAuthProfileLocally session.user
                         io_ (env.sendEditorCmd CmdResetEditor)
+                        syncBrowserUrl HistoryReplace RouteHome
                         loadAuthenticatedWorkspace
                 Left err
                     | isUnauthorizedError err ->
@@ -3914,6 +4079,11 @@ updateClientCore env action = case action of
             modify (applyAuthSubmitted env.messages seqNo submittedMode eSession)
             case eSession of
                 Right session -> do
+                    when (submittedMode == AuthModeRegister) $ do
+                        -- 新規登録直後のユーザーは既存文書を所有しないため、未ログイン時に保持していた
+                        -- ディープリンク URL を破棄してルートへ戻し、不要な 404 エラーを防ぐ。
+                        modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                        syncBrowserUrl HistoryReplace RouteHome
                     cacheAuthProfileLocally session.user
                     loadAuthenticatedWorkspace
                 Left _  -> pure ()
@@ -3943,16 +4113,24 @@ updateClientCore env action = case action of
             Right () -> do
                 maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
                 releaseSyncLockIfHeld
-                modify (resetWorkspaceForUnauthenticated emptyAuthFormState Nothing (Just env.messages.noticeLoggedOut))
+                modify $ \ s ->
+                    (resetWorkspaceForUnauthenticated emptyAuthFormState Nothing (Just env.messages.noticeLoggedOut) s)
+                        { pendingDeepLinkDocId = Nothing
+                        }
                 io_ env.offlineStore.deleteCachedAuthProfile
                 io_ (env.sendEditorCmd CmdResetEditor)
+                syncBrowserUrl HistoryReplace RouteHome
             Left err
                 | isUnauthorizedError err -> do
                     maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
                     releaseSyncLockIfHeld
-                    modify (resetWorkspaceForUnauthenticated emptyAuthFormState Nothing (Just env.messages.noticeLoggedOut))
+                    modify $ \ s ->
+                        (resetWorkspaceForUnauthenticated emptyAuthFormState Nothing (Just env.messages.noticeLoggedOut) s)
+                            { pendingDeepLinkDocId = Nothing
+                            }
                     io_ env.offlineStore.deleteCachedAuthProfile
                     io_ (env.sendEditorCmd CmdResetEditor)
+                    syncBrowserUrl HistoryReplace RouteHome
                 | otherwise ->
                     modify $ \ s -> s
                         { isLoggingOut = False
@@ -4055,16 +4233,27 @@ updateClientCore env action = case action of
         if isNothing (currentUserProfile st)
             then pure ()
             else if fmap (.id) st.selectedDocument == Just docId
-                then modify $ \ s -> s
-                    { openingDocumentId = Nothing
-                    , mobilePane        = PaneEditor
-                    }
+                then do
+                    modify $ \ s -> s
+                        { openingDocumentId    = Nothing
+                        , pendingDeepLinkDocId = Nothing
+                        , mobilePane           = PaneEditor
+                        }
+                    syncBrowserUrl HistoryPush (RouteDocument docId)
                 else if isCurrentDocumentDirty st
                     then modify (\ s -> s { pendingNavigation = Just (NavOpenDocument docId) })
                     else executeNavigation (NavOpenDocument docId)
     DocumentLoaded seqNo docId eDoc ->
         guardAuthResponse seqNo eDoc $ do
             stBefore <- get
+            let isCurrentOpen :: Bool
+                isCurrentOpen = stBefore.openingDocumentId == Just docId
+
+                mHistoryMode :: Maybe HistoryMode
+                mHistoryMode = stBefore.openingHistoryMode
+
+                wasDeepLink :: Bool
+                wasDeepLink = stBefore.openingFromDeepLink
             case eDoc of
                 Right serverDoc -> do
                     let mPending :: Maybe PendingSyncSave
@@ -4075,7 +4264,7 @@ updateClientCore env action = case action of
 
                         shouldCleanRedundant :: Bool
                         shouldCleanRedundant =
-                            stBefore.openingDocumentId == Just docId
+                            isCurrentOpen
                                 && reconcileDocumentWithDraft doc (Map.lookup doc.id stBefore.storedDrafts) == RedundantLocalDraft
                     modify $ \ s ->
                         (applyDocumentLoaded env.messages docId (Right doc) s)
@@ -4084,9 +4273,11 @@ updateClientCore env action = case action of
                             }
                     when (isNothing mPending) (cacheDocumentLocally doc)
                     when shouldCleanRedundant (io_ (env.draftStorage.deleteStoredDraft docId))
+                    when isCurrentOpen $
+                        for_ mHistoryMode (\ mode -> syncBrowserUrl mode (RouteDocument doc.id))
                     syncEditorFromCurrentState False
                 Left err
-                    | isNetworkError err, stBefore.openingDocumentId == Just docId, Just cached <- Map.lookup docId stBefore.cachedDocuments -> do
+                    | isNetworkError err, isCurrentOpen, Just uid <- currentUserId stBefore, Just cached <- Map.lookup docId stBefore.cachedDocuments, cached.ownerId == uid -> do
                         let wasAutoOpen :: Bool
                             wasAutoOpen = stBefore.autoOpeningDraftId == Just docId
 
@@ -4098,16 +4289,19 @@ updateClientCore env action = case action of
                             in  if wasAutoOpen
                                     then opened
                                     else opened { statusNotice = opened.statusNotice <|> Just env.messages.noticeOpenedFromCache }
+                        for_ mHistoryMode (\ mode -> syncBrowserUrl mode (RouteDocument effectiveDoc.id))
                         syncEditorFromCurrentState False
                     | isNetworkError err
-                        , stBefore.openingDocumentId == Just docId
+                        , isCurrentOpen
                         , Map.member docId stBefore.cachedDocSummaries || Map.member docId stBefore.pendingSaves ->
                         let wasAutoOpen :: Bool
                             wasAutoOpen = stBefore.autoOpeningDraftId == Just docId
                         in  io (CachedDocumentLoaded seqNo docId wasAutoOpen (Just err) <$> env.offlineStore.getCachedDocument docId)
                     | otherwise -> do
                         modify (applyDocumentLoaded env.messages docId (Left err))
-                        syncEditorFromCurrentState False
+                        if isCurrentOpen && wasDeepLink
+                            then reconcileFailedDeepLinkRoute
+                            else syncEditorFromCurrentState False
     RequestCreateDocument -> do
         st <- get
         if isNothing (currentUserProfile st) || st.isCreatingDocument || st.isImportingDocument
@@ -4140,7 +4334,9 @@ updateClientCore env action = case action of
                     syncEditorFromCurrentState False
                     case eDoc of
                         Right doc -> do
+                            modify (\ s -> s { pendingDeepLinkDocId = Nothing })
                             cacheDocumentLocally doc
+                            syncBrowserUrl HistoryPush (RouteDocument doc.id)
                             when shouldReloadList reloadDocumentsForCurrentFilter
                             io (TagsLoaded seqNo <$> listTags env.apiClient)
                             io (FoldersLoaded seqNo <$> listFolders env.apiClient)
@@ -4163,6 +4359,7 @@ updateClientCore env action = case action of
                     base = insertCachedDocWithLru cachedRec $
                         (applyDocumentCreated env.messages (Right localDoc) s)
                             { pendingListReloadAfterCreate = False
+                            , pendingDeepLinkDocId         = Nothing
                             , filterState                  = if fromTrash then defaultFilterState else s.filterState
                             , pendingSaves                 = enqueuePendingSave pendingItem s.pendingSaves
                             , pendingOfflineWrites         = s.pendingOfflineWrites + 1
@@ -4185,13 +4382,16 @@ updateClientCore env action = case action of
                 let combined :: Either Text ()
                     combined = eWrite >> eCache
                 pure (OfflineWriteChecked seqNo (Just localDoc.id) combined)
+            syncBrowserUrl HistoryPush (RouteDocument localDoc.id)
             syncEditorFromCurrentState False
             io_ (env.sendEditorCmd CmdFocus)
     ReturnToList -> do
         st <- get
         if isCurrentDocumentDirty st
             then modify (\ s -> s { pendingNavigation = Just NavReturnToList })
-            else modify (\ s -> s { mobilePane = PaneList, exportModalOpen = False, commandPaletteOpen = False })
+            else do
+                modify (\ s -> s { mobilePane = PaneList, exportModalOpen = False, commandPaletteOpen = False, pendingDeepLinkDocId = Nothing })
+                syncBrowserUrl HistoryPush RouteHome
     ConfirmDiscardNavigation -> do
         st <- get
         case st.pendingNavigation of
@@ -4226,6 +4426,7 @@ updateClientCore env action = case action of
                         Just NavApplyConflictLocal{}   -> True
                         Just NavRecoverConflictAsNew{} -> True
                         Just NavLogout                 -> True
+                        Just NavPopStateRoute{}        -> True
                         _                              -> False
                 modify $ \ s ->
                     let base :: ClientState
@@ -4414,6 +4615,7 @@ updateClientCore env action = case action of
                                         , totalDocuments           = nextTotal
                                         , selectedDocument         = if isSameSelected then Just doc else s.selectedDocument
                                         , openingDocumentId        = if s.openingDocumentId == Just docId then Just doc.id else s.openingDocumentId
+                                        , pendingDeepLinkDocId     = if s.pendingDeepLinkDocId == Just docId then Just doc.id else s.pendingDeepLinkDocId
                                         , restoredDraftDocId       = if s.restoredDraftDocId == Just docId then Just doc.id else s.restoredDraftDocId
                                         , confirmSoftDelete        = if s.confirmSoftDelete == Just docId then Nothing else s.confirmSoftDelete
                                         , confirmPermanentDelete   = if s.confirmPermanentDelete == Just docId then Nothing else s.confirmPermanentDelete
@@ -4448,6 +4650,8 @@ updateClientCore env action = case action of
                                 for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                                 when (fmap (.id) stBefore.selectedDocument == Just docId) $
                                     env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id))
+                            when (fmap (.id) stAfter.selectedDocument == Just doc.id && isShowingDocumentUrl stAfter) $
+                                syncBrowserUrl HistoryReplace (RouteDocument doc.id)
                             when wasSelectedBefore syncLocalDraftForCurrentState
                         else do
                             modify $ \ s ->
@@ -4465,6 +4669,10 @@ updateClientCore env action = case action of
                                             if idChanged && base.openingDocumentId == Just docId
                                                 then Just doc.id
                                                 else base.openingDocumentId
+                                        , pendingDeepLinkDocId     =
+                                            if idChanged && base.pendingDeepLinkDocId == Just docId
+                                                then Just doc.id
+                                                else base.pendingDeepLinkDocId
                                         }
                             cacheDocumentLocally doc
                             stAfter <- get
@@ -4484,7 +4692,10 @@ updateClientCore env action = case action of
                                 for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                             if fmap (.id) stAfter.selectedDocument == Just doc.id
                                 then do
-                                    when idChanged (io_ (env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id))))
+                                    when idChanged $ do
+                                        io_ (env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id)))
+                                        when (isShowingDocumentUrl stAfter) $
+                                            syncBrowserUrl HistoryReplace (RouteDocument doc.id)
                                     if isDraftDirty doc stAfter.draft
                                         then syncLocalDraftForCurrentState
                                         else io_ (env.draftStorage.deleteStoredDraft doc.id)
@@ -4651,7 +4862,9 @@ updateClientCore env action = case action of
                     io_ (env.draftStorage.deleteStoredDraft docId)
                     for_ (currentUserId stBefore) $ \ uid ->
                         io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId (TabSoftDelete doc.deletedAt)))
-                    when wasSelected (io_ (env.sendEditorCmd CmdResetEditor))
+                    when wasSelected $ do
+                        io_ (env.sendEditorCmd CmdResetEditor)
+                        syncBrowserUrl HistoryReplace RouteHome
                     io (TagsLoaded seqNo <$> listTags env.apiClient)
                     io (FoldersLoaded seqNo <$> listFolders env.apiClient)
                 Left _ -> pure ()
@@ -4733,7 +4946,9 @@ updateClientCore env action = case action of
                     io_ (env.draftStorage.deleteStoredDraft docId)
                     for_ (currentUserId stBefore) $ \ uid ->
                         io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId TabPermanentDelete))
-                    when wasSelected (io_ (env.sendEditorCmd CmdResetEditor))
+                    when wasSelected $ do
+                        io_ (env.sendEditorCmd CmdResetEditor)
+                        syncBrowserUrl HistoryReplace RouteHome
                 Left _ -> pure ()
     UpdateExtensionParam extId cmdId paramKey paramVal -> do
         stBefore <- get
@@ -5123,7 +5338,10 @@ updateClientCore env action = case action of
                                 , lastError                    = summaryErr
                                 }
                     for_ mDiscardOldId (io_ . env.draftStorage.deleteStoredDraft)
-                    when (isJust lastCreated) (syncEditorFromCurrentState False)
+                    for_ lastCreated $ \ doc -> do
+                        modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                        syncBrowserUrl HistoryPush (RouteDocument doc.id)
+                        syncEditorFromCurrentState False
                     for_ createdDocs cacheDocumentLocally
                     when (okCount > 0) $ do
                         reloadDocumentsForCurrentFilter
@@ -5216,7 +5434,9 @@ updateClientCore env action = case action of
                                             }
                                 for_ (currentUserId st) $ \ uid ->
                                     io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing did initialRevisionNumber))
-                        when clearSelected (io_ (env.sendEditorCmd CmdResetEditor))
+                        when clearSelected $ do
+                            io_ (env.sendEditorCmd CmdResetEditor)
+                            syncBrowserUrl HistoryReplace RouteHome
                     Left _ -> pure ()
                 let (nextOkAcc, nextFailCnt) = case eOne of
                         Right did -> (did : okAcc, failCnt)
@@ -5363,16 +5583,16 @@ updateClientCore env action = case action of
                                     RestoreLocalDraft{} ->
                                         syncEditorFromCurrentState False
                                     _ -> pure ()
-                            Nothing -> do
-                                stNow <- get
-                                -- 起動時の OfflineSummariesLoaded 完了前はペンディング保存やローカルキャッシュ情報が未到着のため
-                                -- 自動復元を保留し、postOfflineStoreLoaded 側で合流してから決定的に実行する。
-                                unless stNow.offlineStoreLoading (maybeAutoOpenLatestDraft seqNo)
                             _ -> pure ()
                 stAfterDrafts <- get
-                when (not stAfterDrafts.offlineStoreLoading
-                        && stAfterDrafts.networkStatus == NetworkOnline
-                        && not (Map.null stAfterDrafts.pendingSaves))
+                -- ドラフト読込が成功・失敗のいずれであっても、OfflineSummariesLoaded 完了後かつ未選択であれば
+                -- 初期文書オープン（ディープリンク優先・次点で自動ドラフト復元）を決定的に実行する。
+                when (isNothing stAfterDrafts.selectedDocument && not stAfterDrafts.offlineStoreLoading) $
+                    maybeOpenInitialDocument seqNo
+                stAfterInit <- get
+                when (not stAfterInit.offlineStoreLoading
+                        && stAfterInit.networkStatus == NetworkOnline
+                        && not (Map.null stAfterInit.pendingSaves))
                     triggerSyncNext
             _ -> pure ()
     DraftStorageEventReceived evt ->
@@ -5466,7 +5686,9 @@ updateClientCore env action = case action of
                         Left _ -> base
             syncEditorFromCurrentState False
             case eDoc of
-                Right _ -> do
+                Right doc -> do
+                    modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                    syncBrowserUrl HistoryPush (RouteDocument doc.id)
                     io_ (env.draftStorage.deleteStoredDraft oldDocId)
                     when shouldReloadList reloadDocumentsForCurrentFilter
                     io (TagsLoaded seqNo <$> listTags env.apiClient)
@@ -5702,7 +5924,9 @@ updateClientCore env action = case action of
                     eWrite <- env.offlineStore.putPendingSave ps
                     when (isRight eWrite) (env.offlineStore.broadcastTabEvent (TabPendingUpdated ps.ownerId))
                     pure (OfflineWriteChecked seqNo (Just doc.id) (eWrite >> eCache))
-            when (isJust mLastDoc) $ do
+            for_ mLastDoc $ \ doc -> do
+                modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                syncBrowserUrl HistoryPush (RouteDocument doc.id)
                 syncEditorFromCurrentState False
                 io_ (env.sendEditorCmd CmdFocus)
     DocumentImported seqNo fileName eDoc ->
@@ -5733,7 +5957,9 @@ updateClientCore env action = case action of
             syncEditorFromCurrentState False
             case eDoc of
                 Right doc -> do
+                    modify (\ s -> s { pendingDeepLinkDocId = Nothing })
                     cacheDocumentLocally doc
+                    syncBrowserUrl HistoryPush (RouteDocument doc.id)
                     when shouldReloadList reloadDocumentsForCurrentFilter
                     io (TagsLoaded seqNo <$> listTags env.apiClient)
                     io (FoldersLoaded seqNo <$> listFolders env.apiClient)
@@ -5949,6 +6175,12 @@ updateClientCore env action = case action of
         when (seqNo == st.authSessionSeq && st.openingDocumentId == Just docId) $
             let mPending :: Maybe PendingSyncSave
                 mPending = Map.lookup docId st.pendingSaves
+
+                mHistoryMode :: Maybe HistoryMode
+                mHistoryMode = st.openingHistoryMode
+
+                wasDeepLink :: Bool
+                wasDeepLink = st.openingFromDeepLink
             in  case (currentUserId st, eCached) of
                     (Just uid, Right (Just cached)) | cached.ownerId == uid -> do
                         let effectiveDoc :: Document
@@ -5962,6 +6194,7 @@ updateClientCore env action = case action of
                             in  if isAutoOpen
                                     then opened
                                     else opened { statusNotice = opened.statusNotice <|> Just env.messages.noticeOpenedFromCache }
+                        for_ mHistoryMode (\ mode -> syncBrowserUrl mode (RouteDocument effectiveDoc.id))
                         syncEditorFromCurrentState False
                     (Just uid, _) | Just ps <- mPending, ps.ownerId == uid -> do
                         let fallbackDoc :: Document
@@ -5972,25 +6205,33 @@ updateClientCore env action = case action of
                             in  if isAutoOpen
                                     then opened
                                     else opened { statusNotice = opened.statusNotice <|> Just env.messages.noticeOpenedFromCache }
+                        for_ mHistoryMode (\ mode -> syncBrowserUrl mode (RouteDocument fallbackDoc.id))
                         syncEditorFromCurrentState False
                     _ -> case mFallbackErr of
                         Just apiErr -> do
                             modify (applyDocumentLoaded env.messages docId (Left apiErr))
-                            syncEditorFromCurrentState False
-                        Nothing ->
+                            if wasDeepLink
+                                then reconcileFailedDeepLinkRoute
+                                else syncEditorFromCurrentState False
+                        Nothing -> do
                             let errDetail :: Text
                                 errDetail = case eCached of
                                     Left dbErr -> env.messages.errOfflinePersistPrefix <> " (" <> dbErr <> ")"
-                                    Right _    -> env.messages.errNotFoundMessage
-                            in  modify $ \ s -> s
-                                    { openingDocumentId  = Nothing
-                                    , autoOpeningDraftId = Nothing
-                                    , mobilePane         = if isAutoOpen then PaneList else s.mobilePane
-                                    , lastError          =
-                                        if isAutoOpen
-                                            then s.lastError
-                                            else Just errDetail
-                                    }
+                                    Right _
+                                        | wasDeepLink -> env.messages.errDeepLinkOfflineUnavailable
+                                        | otherwise   -> env.messages.errNotFoundMessage
+                            modify $ \ s -> s
+                                { openingDocumentId   = Nothing
+                                , autoOpeningDraftId  = Nothing
+                                , openingHistoryMode  = Nothing
+                                , openingFromDeepLink = False
+                                , mobilePane          = if isAutoOpen || wasDeepLink then PaneList else s.mobilePane
+                                , lastError           =
+                                    if isAutoOpen
+                                        then s.lastError
+                                        else Just errDetail
+                                }
+                            when wasDeepLink reconcileFailedDeepLinkRoute
     OfflineWriteChecked seqNo mDocId eRes -> do
         st <- get
         when (seqNo == st.authSessionSeq) $ case eRes of
@@ -6183,6 +6424,9 @@ updateClientCore env action = case action of
                     for_ mOldId $ \ oldId -> do
                         io_ (env.sendEditorCmd (CmdRenameDocumentId (toText oldId) (toText newDocId)))
                         io_ (env.draftStorage.deleteStoredDraft oldId)
+                        stAfterPromote <- get
+                        when (isShowingDocumentUrl stAfterPromote) $
+                            syncBrowserUrl HistoryReplace (RouteDocument newDocId)
                         when isDirtySelected syncLocalDraftForCurrentState
                 when (st.networkStatus == NetworkOnline && isJust (currentAuthSession st)) $ do
                     when (matchSelected && not isDirtySelected && isNothing st.savingDocument) $
@@ -6307,7 +6551,9 @@ updateClientCore env action = case action of
                                         , availableFolders  = cachedFolders
                                         }
                             else base
-                when shouldClearLocalSelected (io_ (env.sendEditorCmd CmdResetEditor))
+                when shouldClearLocalSelected $ do
+                    io_ (env.sendEditorCmd CmdResetEditor)
+                    syncBrowserUrl HistoryReplace RouteHome
                 when becameTrashedOffline (syncEditorFromCurrentState False)
                 when (st.networkStatus == NetworkOnline && isJust (currentAuthSession st)) $ do
                     when (matchSelected && not isDirtySelected && isNothing st.savingDocument && not (isLocalDocumentId docId)) $
@@ -6363,6 +6609,7 @@ updateClientCore env action = case action of
                             , statusNotice        = Just env.messages.noticeOtherTabDeleted
                             }
                         io_ (env.sendEditorCmd CmdResetEditor)
+                        syncBrowserUrl HistoryReplace RouteHome
                     Left _ -> pure ()
     TabPendingReloaded seqNo eSummaries ePending eConflicts -> do
         st <- get
@@ -6641,6 +6888,10 @@ updateClientCore env action = case action of
                                     if idChanged && s.openingDocumentId == Just docId
                                         then Just doc.id
                                         else s.openingDocumentId
+                                , pendingDeepLinkDocId =
+                                    if idChanged && s.pendingDeepLinkDocId == Just docId
+                                        then Just doc.id
+                                        else s.pendingDeepLinkDocId
                                 , restoredDraftDocId =
                                     if idChanged && s.restoredDraftDocId == Just docId
                                         then if stillDirty then Just doc.id else Nothing
@@ -6680,17 +6931,24 @@ updateClientCore env action = case action of
                         when (isSameSelected && not stillDirty) (env.draftStorage.deleteStoredDraft doc.id)
                         pure (OfflineWriteChecked seqNo (Just doc.id) eWrite)
                     when isSameSelected $ do
-                        when idChanged (io_ (env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id))))
+                        when idChanged $ do
+                            io_ (env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id)))
+                            when (isShowingDocumentUrl stPostSync) $
+                                syncBrowserUrl HistoryReplace (RouteDocument doc.id)
                         if stillDirty
                             then syncLocalDraftForCurrentState
                             else syncEditorFromCurrentState False
-                    -- 同期中に別経路 (自動ドラフト復元・一覧クリック) で同文書を開き始めていた場合、
+                    -- 同期中に別経路 (自動ドラフト復元・一覧クリック・popstate) で同文書を開き始めていた場合、
                     -- 後着の古い CachedDocumentLoaded を待たず最新サーバ確定版で即座に開き切る。
                     when (not isSameSelected && stBefore.openingDocumentId == Just docId) $ do
                         let effectiveDoc :: Document
                             effectiveDoc = maybe doc (`applyPendingSaveToDocument` doc) mSupersededPending
+
+                            mHistoryMode :: Maybe HistoryMode
+                            mHistoryMode = if idChanged then Just HistoryReplace else stBefore.openingHistoryMode
                         modify $ \ s ->
                             applyDocumentLoaded env.messages doc.id (Right effectiveDoc) (s { openingDocumentId = Just doc.id })
+                        for_ mHistoryMode (\ mode -> syncBrowserUrl mode (RouteDocument doc.id))
                         syncEditorFromCurrentState False
                     stAfter <- get
                     for_ (currentUserId stAfter) $ \ uid ->
@@ -6843,7 +7101,9 @@ updateClientCore env action = case action of
             syncEditorFromCurrentState False
             case eDoc of
                 Right doc -> do
+                    modify (\ s -> s { pendingDeepLinkDocId = Nothing })
                     cacheDocumentLocally doc
+                    syncBrowserUrl HistoryPush (RouteDocument doc.id)
                     io_ $ do
                         env.offlineStore.deleteSyncConflict oldDocId
                         env.draftStorage.deleteStoredDraft oldDocId
@@ -7062,8 +7322,9 @@ updateClientCore env action = case action of
                                 , pendingSaveRollbacks     = Map.delete doc.id s.pendingSaveRollbacks
                                 , conflictWriteRollbacks   = Map.delete doc.id s.conflictWriteRollbacks
                                 , documentSummaries  = nextSummaries
-                                , selectedDocument   = if shouldOpenOrSync then Just doc else s.selectedDocument
-                                , draft              = if shouldOpenOrSync then draftFromDocument doc else s.draft
+                                , selectedDocument     = if shouldOpenOrSync then Just doc else s.selectedDocument
+                                , pendingDeepLinkDocId = if shouldOpenOrSync then Nothing else s.pendingDeepLinkDocId
+                                , draft                = if shouldOpenOrSync then draftFromDocument doc else s.draft
                                 , draftSyncState     = if shouldOpenOrSync then DraftSyncIdle else s.draftSyncState
                                 , restoredDraftDocId = if shouldOpenOrSync then Nothing else s.restoredDraftDocId
                                 , staleDraftPrompt   = if shouldOpenOrSync then Nothing else s.staleDraftPrompt
@@ -7080,7 +7341,9 @@ updateClientCore env action = case action of
                         env.offlineStore.deleteSyncConflict doc.id
                         env.offlineStore.deletePendingSave doc.id
                         env.draftStorage.deleteStoredDraft doc.id
-                    when shouldOpenOrSync (syncEditorFromCurrentState True)
+                    when shouldOpenOrSync $ do
+                        syncEditorFromCurrentState True
+                        syncBrowserUrl HistoryPush (RouteDocument doc.id)
                     stAfter <- get
                     for_ (currentUserId stAfter) $ \ uid ->
                         io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing doc.id doc.revision))
@@ -7444,12 +7707,17 @@ updateClientCore env action = case action of
                     stCur <- get
                     maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) stCur.bulkExportHandle
                     releaseSyncLockIfHeld
-                    modify $ resetWorkspaceForUnauthenticated
-                        emptyAuthFormState
-                        Nothing
-                        (Just env.messages.noticeAllSessionsRevoked)
+                    modify $ \ s ->
+                        (resetWorkspaceForUnauthenticated
+                            emptyAuthFormState
+                            Nothing
+                            (Just env.messages.noticeAllSessionsRevoked)
+                            s)
+                            { pendingDeepLinkDocId = Nothing
+                            }
                     io_ env.offlineStore.deleteCachedAuthProfile
                     io_ (env.sendEditorCmd CmdResetEditor)
+                    syncBrowserUrl HistoryReplace RouteHome
   where
     triggerSessionBootstrap :: Effect () () ClientState ClientAction
     triggerSessionBootstrap = do
@@ -7500,6 +7768,111 @@ updateClientCore env action = case action of
             in  for_ otherDraftIds $ \ otherId ->
                     io (StoredDraftProbed seqNo otherId <$> getDocument env.apiClient otherId)
 
+    syncBrowserUrl :: HistoryMode -> AppRoute -> Effect () () ClientState ClientAction
+    syncBrowserUrl mode route =
+        io_ (env.router.updateBrowserPath mode (formatAppRoute env.router.appBasePath route))
+
+    isShowingDocumentUrl :: ClientState -> Bool
+    isShowingDocumentUrl st =
+        isJust st.selectedDocument && (st.mobilePane == PaneEditor || not st.isNarrowViewport)
+
+    currentAppRoute :: ClientState -> AppRoute
+    currentAppRoute st = case st.selectedDocument of
+        Just doc | st.mobilePane == PaneEditor || not st.isNarrowViewport -> RouteDocument doc.id
+        _                                                                 -> RouteHome
+
+    reconcileFailedDeepLinkRoute :: Effect () () ClientState ClientAction
+    reconcileFailedDeepLinkRoute = do
+        stNow <- get
+        if isCurrentDocumentDirty stNow
+            then syncBrowserUrl HistoryReplace (currentAppRoute stNow)
+            else do
+                when (isJust stNow.selectedDocument) $ do
+                    modify $ \ s -> (clearSelectedDocumentState s)
+                        { openingDocumentId   = Nothing
+                        , autoOpeningDraftId  = Nothing
+                        , openingHistoryMode  = Nothing
+                        , openingFromDeepLink = False
+                        , mobilePane          = PaneList
+                        }
+                    io_ (env.sendEditorCmd CmdResetEditor)
+                syncBrowserUrl HistoryReplace RouteHome
+
+    openDocumentWithMode :: Maybe HistoryMode -> Bool -> DocumentId -> Effect () () ClientState ClientAction
+    openDocumentWithMode mHistoryMode isDeepLink docId = do
+        st <- get
+        when (isJust (currentUserProfile st)) $
+            let mPending :: Maybe PendingSyncSave
+                mPending = Map.lookup docId st.pendingSaves
+
+                preferLocal :: Bool
+                preferLocal =
+                    st.networkStatus == NetworkOffline
+                        || isLocalDocumentId docId
+                        || isNothing (currentAuthSession st)
+                        || isJust mPending
+            in  case (currentUserId st, Map.lookup docId st.cachedDocuments) of
+                    (Just uid, Just cached) | preferLocal && cached.ownerId == uid -> do
+                        let effectiveDoc :: Document
+                            effectiveDoc = maybe cached.document (`applyPendingSaveToDocument` cached.document) mPending
+                        modify $ \ s ->
+                            let opened :: ClientState
+                                opened = applyDocumentLoaded
+                                    env.messages
+                                    docId
+                                    (Right effectiveDoc)
+                                    ((touchCachedDoc docId s)
+                                        { openingDocumentId   = Just docId
+                                        , autoOpeningDraftId  = Nothing
+                                        , openingHistoryMode  = mHistoryMode
+                                        , openingFromDeepLink = isDeepLink
+                                        })
+                            in  opened { statusNotice = opened.statusNotice <|> Just env.messages.noticeOpenedFromCache }
+                        for_ mHistoryMode (\ mode -> syncBrowserUrl mode (RouteDocument effectiveDoc.id))
+                        syncEditorFromCurrentState False
+                    _ | preferLocal -> do
+                        modify $ \ s -> s
+                            { openingDocumentId   = Just docId
+                            , autoOpeningDraftId  = Nothing
+                            , openingHistoryMode  = mHistoryMode
+                            , openingFromDeepLink = isDeepLink
+                            , mobilePane          = PaneEditor
+                            , lastError           = Nothing
+                            }
+                        io (CachedDocumentLoaded st.authSessionSeq docId False Nothing <$> env.offlineStore.getCachedDocument docId)
+                    _ -> when (isJust (currentAuthSession st)) $ do
+                        modify $ \ s -> s
+                            { openingDocumentId   = Just docId
+                            , autoOpeningDraftId  = Nothing
+                            , openingHistoryMode  = mHistoryMode
+                            , openingFromDeepLink = isDeepLink
+                            , mobilePane          = PaneEditor
+                            , lastError           = Nothing
+                            }
+                        io (DocumentLoaded st.authSessionSeq docId <$> getDocument env.apiClient docId)
+
+    maybeOpenInitialDocument :: Int -> Effect () () ClientState ClientAction
+    maybeOpenInitialDocument seqNo = do
+        stMid <- get
+        unless stMid.initialRoutePending $
+            if stMid.suppressInitialDraftAutoOpen
+                then do
+                    modify (\ s -> s { suppressInitialDraftAutoOpen = False })
+                    probeRemainingStoredDrafts seqNo Nothing
+                else case stMid.pendingDeepLinkDocId of
+                    Just deepId
+                        | isNothing stMid.selectedDocument
+                            && isNothing stMid.openingDocumentId
+                            && not stMid.isCreatingDocument
+                            && not stMid.isImportingDocument -> do
+                            modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                            openDocumentWithMode (Just HistoryReplace) True deepId
+                            probeRemainingStoredDrafts seqNo (Just deepId)
+                        | otherwise ->
+                            modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                    Nothing ->
+                        maybeAutoOpenLatestDraft seqNo
+
     maybeAutoOpenLatestDraft :: Int -> Effect () () ClientState ClientAction
     maybeAutoOpenLatestDraft seqNo = do
         stMid <- get
@@ -7510,6 +7883,7 @@ updateClientCore env action = case action of
             canAutoOpen =
                 isNothing stMid.selectedDocument
                     && isNothing stMid.openingDocumentId
+                    && isNothing stMid.pendingDeepLinkDocId
                     && not stMid.isCreatingDocument
                     && not stMid.isImportingDocument
         when canAutoOpen $
@@ -7521,27 +7895,37 @@ updateClientCore env action = case action of
                             || isNothing (currentAuthSession stMid)
                             || Map.member latest.docId stMid.pendingSaves
                 if useLocal
-                    then case Map.lookup latest.docId stMid.cachedDocuments of
-                        Just cached -> do
+                    then case (currentUserId stMid, Map.lookup latest.docId stMid.cachedDocuments) of
+                        (Just uid, Just cached) | cached.ownerId == uid -> do
                             let effectiveDoc :: Document
                                 effectiveDoc = maybe cached.document (`applyPendingSaveToDocument` cached.document) (Map.lookup latest.docId stMid.pendingSaves)
                             modify $ \ s ->
                                 applyDocumentLoaded env.messages latest.docId (Right effectiveDoc)
-                                    (s { openingDocumentId = Just latest.docId, autoOpeningDraftId = Just latest.docId })
+                                    (s
+                                        { openingDocumentId   = Just latest.docId
+                                        , autoOpeningDraftId  = Just latest.docId
+                                        , openingHistoryMode  = Just HistoryReplace
+                                        , openingFromDeepLink = False
+                                        })
+                            syncBrowserUrl HistoryReplace (RouteDocument effectiveDoc.id)
                             syncEditorFromCurrentState False
-                        Nothing
+                        _
                             | Map.member latest.docId stMid.cachedDocSummaries || Map.member latest.docId stMid.pendingSaves -> do
                                 modify $ \ s -> s
-                                    { openingDocumentId  = Just latest.docId
-                                    , autoOpeningDraftId = Just latest.docId
+                                    { openingDocumentId   = Just latest.docId
+                                    , autoOpeningDraftId  = Just latest.docId
+                                    , openingHistoryMode  = Just HistoryReplace
+                                    , openingFromDeepLink = False
                                     }
                                 io (CachedDocumentLoaded seqNo latest.docId True Nothing <$> env.offlineStore.getCachedDocument latest.docId)
                             | otherwise -> pure ()
                     else do
                         modify $ \ s -> s
-                            { openingDocumentId  = Just latest.docId
-                            , autoOpeningDraftId = Just latest.docId
-                            , mobilePane         = PaneEditor
+                            { openingDocumentId   = Just latest.docId
+                            , autoOpeningDraftId  = Just latest.docId
+                            , openingHistoryMode  = Just HistoryReplace
+                            , openingFromDeepLink = False
+                            , mobilePane          = PaneEditor
                             }
                         io (DocumentLoaded seqNo latest.docId <$> getDocument env.apiClient latest.docId)
         -- 最新 1 件以外にも未保存ドラフトが残っている場合 (既に別文書を開いている場合も含む)、
@@ -7557,20 +7941,20 @@ updateClientCore env action = case action of
                 let cachedSummaries :: [DocumentSummary]
                     cachedSummaries = filterOfflineSummariesForState uid stAfter
                 in  modify $ \ s ->
-                        let keepHealthError :: Bool
-                            keepHealthError = case s.connectionStatus of
+                        let keepError :: Bool
+                            keepError = case s.connectionStatus of
                                 ConnError{} -> True
-                                _           -> False
+                                _           -> isStickyRouteError env.messages s.lastError
                         in  s
                                 { documentSummaries = cachedSummaries
                                 , totalDocuments    = length cachedSummaries
-                                , lastError         = if null cachedSummaries || keepHealthError then s.lastError else Nothing
+                                , lastError         = if null cachedSummaries || keepError then s.lastError else Nothing
                                 }
         stMid <- get
-        -- 起動ブートストラップ中は DraftsLoaded と合流してから自動復元および同期を開始することで、
-        -- オフライン新規作成文書の ID 昇格前にドラフトが取り残されるレースを構造的に防止する。
+        -- 起動ブートストラップ中は DraftsLoaded と合流してから初期文書オープン（ディープリンク優先）
+        -- および同期を開始することで、オフライン新規作成文書の ID 昇格前にドラフトが取り残されるレースを構造的に防止する。
         unless stMid.draftsLoading $ do
-            maybeAutoOpenLatestDraft seqNo
+            maybeOpenInitialDocument seqNo
             stFinal <- get
             when (stFinal.networkStatus == NetworkOnline && not (Map.null stFinal.pendingSaves))
                 triggerSyncNext
@@ -7697,7 +8081,9 @@ updateClientCore env action = case action of
             env.draftStorage.deleteStoredDraft docId
             for_ (currentUserId stBefore) $ \ uid ->
                 env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId TabPermanentDelete)
-        when wasSelected (io_ (env.sendEditorCmd CmdResetEditor))
+        when wasSelected $ do
+            io_ (env.sendEditorCmd CmdResetEditor)
+            syncBrowserUrl HistoryReplace RouteHome
 
     loadAuthenticatedWorkspace :: Effect () () ClientState ClientAction
     loadAuthenticatedWorkspace = do
@@ -7817,7 +8203,8 @@ updateClientCore env action = case action of
         st <- get
         maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
         releaseSyncLockIfHeld
-        modify (applySessionExpired env.messages)
+        modify (\ s -> (applySessionExpired env.messages s) { pendingDeepLinkDocId = Nothing })
+        syncBrowserUrl HistoryReplace RouteHome
         case (currentUserId st, st.selectedDocument) of
             (Just uid, Just doc) | not (isTrashed doc) ->
                 io_ $ do
@@ -7890,46 +8277,8 @@ updateClientCore env action = case action of
     executeNavigation :: PendingNavigation -> Effect () () ClientState ClientAction
     executeNavigation nav = case nav of
         NavOpenDocument docId -> do
-            st <- get
-            when (isJust (currentUserProfile st)) $
-                let mPending :: Maybe PendingSyncSave
-                    mPending = Map.lookup docId st.pendingSaves
-
-                    preferLocal :: Bool
-                    preferLocal =
-                        st.networkStatus == NetworkOffline
-                            || isLocalDocumentId docId
-                            || isNothing (currentAuthSession st)
-                            || isJust mPending
-                in  case Map.lookup docId st.cachedDocuments of
-                        Just cached | preferLocal -> do
-                            let effectiveDoc :: Document
-                                effectiveDoc = maybe cached.document (`applyPendingSaveToDocument` cached.document) mPending
-                            modify $ \ s ->
-                                let opened :: ClientState
-                                    opened = applyDocumentLoaded
-                                        env.messages
-                                        docId
-                                        (Right effectiveDoc)
-                                        ((touchCachedDoc docId s) { openingDocumentId = Just docId, autoOpeningDraftId = Nothing })
-                                in  opened { statusNotice = opened.statusNotice <|> Just env.messages.noticeOpenedFromCache }
-                            syncEditorFromCurrentState False
-                        _ | preferLocal -> do
-                            modify $ \ s -> s
-                                { openingDocumentId  = Just docId
-                                , autoOpeningDraftId = Nothing
-                                , mobilePane         = PaneEditor
-                                , lastError          = Nothing
-                                }
-                            io (CachedDocumentLoaded st.authSessionSeq docId False Nothing <$> env.offlineStore.getCachedDocument docId)
-                        _ -> when (isJust (currentAuthSession st)) $ do
-                            modify $ \ s -> s
-                                { openingDocumentId  = Just docId
-                                , autoOpeningDraftId = Nothing
-                                , mobilePane         = PaneEditor
-                                , lastError          = Nothing
-                                }
-                            io (DocumentLoaded st.authSessionSeq docId <$> getDocument env.apiClient docId)
+            modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+            openDocumentWithMode (Just HistoryPush) False docId
         NavCreateDocument -> do
             st <- get
             case st.authState of
@@ -7954,10 +8303,13 @@ updateClientCore env action = case action of
                 _ -> pure ()
         NavSwitchStatus nextStatus -> do
             modify $ \ s -> clearDirtyFlags s
-                { filterState        = setFilterStatus nextStatus s.filterState
-                , openingDocumentId  = Nothing
-                , autoOpeningDraftId = Nothing
-                , selectedDocument   = Nothing
+                { filterState          = setFilterStatus nextStatus s.filterState
+                , openingDocumentId    = Nothing
+                , autoOpeningDraftId   = Nothing
+                , openingHistoryMode   = Nothing
+                , openingFromDeepLink  = False
+                , pendingDeepLinkDocId = Nothing
+                , selectedDocument     = Nothing
                 , draft              = emptyEditorDraft
                 , draftSyncState     = DraftSyncIdle
                 , restoredDraftDocId = Nothing
@@ -7974,26 +8326,29 @@ updateClientCore env action = case action of
                 , statusNotice       = Nothing
                 }
             io_ (env.sendEditorCmd CmdResetEditor)
+            syncBrowserUrl HistoryPush RouteHome
             reloadDocumentsForCurrentFilter
         NavReturnToList -> do
             modify $ \ s ->
                 let resetDraft :: EditorDraft
                     resetDraft = maybe emptyEditorDraft draftFromDocument s.selectedDocument
                 in  clearDirtyFlags s
-                        { draft              = resetDraft
-                        , draftSyncState     = DraftSyncIdle
-                        , restoredDraftDocId = Nothing
-                        , staleDraftPrompt   = Nothing
-                        , editorSyncVersion  = s.editorSyncVersion + 1
-                        , editorStats        = computeTextStats (toText resetDraft.body)
-                        , canUndo            = False
-                        , canRedo            = False
-                        , commandPaletteOpen  = False
-                        , commandPaletteQuery = ""
-                        , exportModalOpen     = False
-                        , mobilePane         = PaneList
-                        , statusNotice       = Nothing
+                        { draft                = resetDraft
+                        , draftSyncState       = DraftSyncIdle
+                        , restoredDraftDocId   = Nothing
+                        , staleDraftPrompt     = Nothing
+                        , editorSyncVersion    = s.editorSyncVersion + 1
+                        , editorStats          = computeTextStats (toText resetDraft.body)
+                        , canUndo              = False
+                        , canRedo              = False
+                        , commandPaletteOpen   = False
+                        , commandPaletteQuery  = ""
+                        , exportModalOpen      = False
+                        , pendingDeepLinkDocId = Nothing
+                        , mobilePane           = PaneList
+                        , statusNotice         = Nothing
                         }
+            syncBrowserUrl HistoryPush RouteHome
             syncEditorFromCurrentState True
         NavImportDocument ->
             io (ImportFilePicked <$> env.fileTransfer.pickImportFile)
@@ -8057,6 +8412,21 @@ updateClientCore env action = case action of
                 _ -> pure ()
         NavLogout ->
             executeLogout
+        NavPopStateRoute targetRoute -> do
+            modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+            case targetRoute of
+                RouteHome -> do
+                    modify $ \ s -> (clearSelectedDocumentState s)
+                        { openingDocumentId   = Nothing
+                        , autoOpeningDraftId  = Nothing
+                        , openingHistoryMode  = Nothing
+                        , openingFromDeepLink = False
+                        , mobilePane          = PaneList
+                        }
+                    io_ (env.sendEditorCmd CmdResetEditor)
+                    syncBrowserUrl HistoryReplace RouteHome
+                RouteDocument docId ->
+                    openDocumentWithMode (Just HistoryReplace) True docId
 
     syncLocalDraftForCurrentState :: Effect () () ClientState ClientAction
     syncLocalDraftForCurrentState = syncLocalDraftWith False
@@ -8211,25 +8581,29 @@ updateClientCore env action = case action of
         let localDraft :: EditorDraft
             localDraft = draftFromPendingSave conflict.localSave
         modify $ \ s -> syncAllDirtyFlags s
-            { openingDocumentId   = Nothing
-            , autoOpeningDraftId  = Nothing
-            , selectedDocument    = Just baseDoc
-            , draft               = localDraft
-            , restoredDraftDocId  = Nothing
-            , staleDraftPrompt    = Nothing
-            , editorSyncVersion   = s.editorSyncVersion + 1
-            , editorStats         = computeTextStats (toText localDraft.body)
-            , editorViewMode      = normalizeViewMode localDraft.format s.editorViewMode
-            , canUndo             = False
-            , canRedo             = False
-            , revisionHistory     = resetRevisionHistory s.revisionHistory
-            , extensionsPanelOpen = False
-            , commandPaletteOpen  = False
-            , commandPaletteQuery = ""
-            , exportModalOpen     = False
-            , mobilePane          = PaneEditor
-            , lastError           = Nothing
+            { openingDocumentId    = Nothing
+            , autoOpeningDraftId   = Nothing
+            , openingHistoryMode   = Nothing
+            , openingFromDeepLink  = False
+            , pendingDeepLinkDocId = Nothing
+            , selectedDocument     = Just baseDoc
+            , draft                = localDraft
+            , restoredDraftDocId   = Nothing
+            , staleDraftPrompt     = Nothing
+            , editorSyncVersion    = s.editorSyncVersion + 1
+            , editorStats          = computeTextStats (toText localDraft.body)
+            , editorViewMode       = normalizeViewMode localDraft.format s.editorViewMode
+            , canUndo              = False
+            , canRedo              = False
+            , revisionHistory      = resetRevisionHistory s.revisionHistory
+            , extensionsPanelOpen  = False
+            , commandPaletteOpen   = False
+            , commandPaletteQuery  = ""
+            , exportModalOpen      = False
+            , mobilePane           = PaneEditor
+            , lastError            = Nothing
             }
+        syncBrowserUrl HistoryPush (RouteDocument baseDoc.id)
         syncEditorFromCurrentState True
         syncLocalDraftForCurrentState
 
@@ -8952,6 +9326,8 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , pendingListReloadAfterImport = False
     , openingDocumentId            = Nothing
     , autoOpeningDraftId           = Nothing
+    , openingHistoryMode           = Nothing
+    , openingFromDeepLink          = False
     , savingDocument               = Nothing
     , savingBaseDocument           = Nothing
     , mutatingDocumentId           = Nothing
@@ -9011,7 +9387,8 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , pendingNavAfterSave          = Nothing
     , pendingImportDiscardDocId    = Nothing
     , confirmPermanentDelete       = Nothing
-    , lastError                    = Nothing
+    , lastError                    = state.pendingRouteError
+    , pendingRouteError            = Nothing
     , statusNotice                 = mNotice
     }
 
@@ -9052,6 +9429,8 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , pendingListReloadAfterImport = False
     , openingDocumentId            = Nothing
     , autoOpeningDraftId           = Nothing
+    , openingHistoryMode           = Nothing
+    , openingFromDeepLink          = False
     , savingDocument               = Nothing
     , savingBaseDocument           = Nothing
     , mutatingDocumentId           = Nothing
@@ -9111,7 +9490,8 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , pendingNavAfterSave          = Nothing
     , pendingImportDiscardDocId    = Nothing
     , confirmPermanentDelete       = Nothing
-    , lastError                    = Nothing
+    , lastError                    = state.pendingRouteError
+    , pendingRouteError            = Nothing
     , statusNotice                 = mNotice
     }
 
@@ -9311,6 +9691,13 @@ clearSelectedDocumentState s = clearDirtyFlags s
     , searchPanel         = emptySearchPanelState
     }
 
+-- | 一覧取得・オフラインキャッシュ反映時に上書き消去すべきでないルーティング／ディープリンク由来エラーかを判定する。
+isStickyRouteError :: UiMessages -> Maybe Text -> Bool
+isStickyRouteError msgs mErr =
+    mErr == Just msgs.errInvalidDocumentUrl
+        || mErr == Just msgs.errDeepLinkUnavailable
+        || mErr == Just msgs.errDeepLinkOfflineUnavailable
+
 -- | 所有者一致の未同期保存キューエントリを検索する。
 findOwnedPendingSave :: UserId -> DocumentId -> Map DocumentId PendingSyncSave -> Maybe PendingSyncSave
 findOwnedPendingSave uid targetId pendingMap =
@@ -9461,5 +9848,6 @@ mkClientComponent env renderView =
             , networkStatusSub NetworkStatusChanged
             , tabSyncEventsSub TabEventReceived
             , viewportNarrowSub ViewportNarrowChanged
+            , popStateSub BrowserPopState
             ]
         }

@@ -13,7 +13,7 @@ import           TamaTsuzura.Client.Api
     , resolveApiBaseUrlWithAppBase
     , resolveAppBasePath
     )
-import           TamaTsuzura.Client.App               (ClientEnv, defaultClientEnv, mkClientComponent)
+import           TamaTsuzura.Client.App               (ClientEnv, defaultClientEnvWithBase, mkClientComponent)
 import           TamaTsuzura.Client.ExtensionRegistry (bundledExtensions)
 import           TamaTsuzura.Client.Ffi
     ( readConfiguredApiBaseUrl
@@ -42,7 +42,8 @@ main = do
         appBase = resolveAppBasePath rawAppBase derivedBase locationPath
 
         env :: ClientEnv
-        env = defaultClientEnv
+        env = defaultClientEnvWithBase
+            appBase
             (defaultApiClient (resolveApiBaseUrlWithAppBase rawApiBaseUrl appBase))
             bundledExtensions
             jaMessages
