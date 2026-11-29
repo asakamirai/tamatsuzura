@@ -347,9 +347,54 @@ def run_suite(ctx: SuiteContext) -> int:
         # Unauthenticated API rejection (MT-2)
         unauth = anon.request("GET", "/api/documents")
         expect_status(unauth, 401, "unauthenticated GET /api/documents")
-        return f"etag={etag_note}, sqlite_block={db_probe.status}"
 
-    run_step(ctx, "Static assets, ETag 304, DB access block & unauth 401 (MT-2/MT-11/MT-18/MT-31)", test_static_and_unauth)
+        # Per-document deep-link SPA fallback & 404/405 boundaries (MT-38 / M25)
+        deep_resp = anon.request("GET", "/documents/550e8400-e29b-41d4-a716-446655440000")
+        expect_status(deep_resp, 200, "GET /documents/<uuid> SPA fallback")
+        expect(
+            "text/html" in deep_resp.headers.get("content-type", "").lower(),
+            f"GET /documents/<uuid> expected text/html, got {deep_resp.headers.get('content-type')!r}",
+        )
+        deep_html = deep_resp.text()
+        expect("tamatsuzura" in deep_html.lower(), "GET /documents/<uuid> did not return TamaTsuzura HTML")
+        script_match = re.search(r'<script[^>]+type="module"[^>]+src="([^"]+)"', deep_html)
+        expect(script_match is not None, "deep-link HTML missing module script tag")
+        script_src = script_match.group(1)
+        expect(
+            script_src.startswith("/") and not script_src.startswith("//"),
+            f"deep-link index.html script src must be root-relative (got {script_src!r})",
+        )
+        parsed_base = urllib.parse.urlparse(ctx.base_url)
+        expected_base_path = parsed_base.path.rstrip("/")
+        expect(
+            script_src == f"{expected_base_path}/index.js",
+            f"expected script src {expected_base_path}/index.js, got {script_src!r}",
+        )
+
+        deep_slash = anon.request("GET", "/documents/doc_123/")
+        expect_status(deep_slash, 200, "GET /documents/<id>/ trailing slash fallback")
+        deep_head = anon.request("HEAD", "/documents/doc_123")
+        expect_status(deep_head, 200, "HEAD /documents/<id> fallback")
+        expect(len(deep_head.body) == 0, "HEAD /documents/<id> must return empty body")
+
+        deep_post = anon.request("POST", "/documents/doc_123", json_body={})
+        expect(
+            deep_post.status in (404, 405),
+            f"POST /documents/<id> must not fall back to index.html (expected 404/405, got {deep_post.status})",
+        )
+        for bad_path in (
+            "/documents",
+            "/documents/",
+            "/documents/" + ("a" * 65),
+            "/documents/missing.js",
+            "/documents/doc_123/extra",
+        ):
+            bad_resp = anon.request("GET", bad_path)
+            expect_status(bad_resp, 404, f"invalid deep-link path {bad_path}")
+
+        return f"etag={etag_note}, sqlite_block={db_probe.status}, deep_link_post={deep_post.status}"
+
+    run_step(ctx, "Static assets, ETag 304, DB access block, deep-link fallback & unauth 401 (MT-2/MT-11/MT-18/MT-31/MT-38)", test_static_and_unauth)
 
     # Decide authentication mode
     alice = ctx.new_client()

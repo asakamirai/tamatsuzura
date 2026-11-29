@@ -85,16 +85,18 @@ cd deploy
 ```bash
 curl -i https://example.com/editor/api/health
 curl -i https://example.com/editor/
+curl -i https://example.com/editor/documents/550e8400-e29b-41d4-a716-446655440000
 ```
 
-サブディレクトリ配置の場合、生成された `.htaccess` により末尾スラッシュなしのアクセス (`https://example.com/editor`) も自動的に `https://example.com/editor/` へリダイレクトされ、クライアントは `window.location.pathname` から自動的に `/editor/api/...` を解決します。
+サブディレクトリ配置の場合、生成された `.htaccess` により末尾スラッシュなしのアクセス (`https://example.com/editor`) は自動的に `https://example.com/editor/` へリダイレクトされ、文書ディープリンク (`https://example.com/editor/documents/<docId>`) は `GET`/`HEAD` に限り `index.html` へ内部フォールバックされます。また `setup.sh` が `index.html` 内のアセット参照・`<meta name="tamatsuzura-api-base">`・`<meta name="tamatsuzura-app-base">` および `sw.js` のデプロイパスタグを `PUBLIC_URL_PATH` 基準へ自動展開するため、配下パスから直接アクセスしても CSS/JS/Wasm/Service Worker・API が正しく解決されます。
 
 ## 更新 (2 回目以降)
 
 開発環境で再度 `scripts/build-server.sh && scripts/build-client.sh && scripts/package-deploy.sh` を実行し、バンドルを転送・展開して `./setup.sh` を再実行します。
 
 - 既存の SQLite データベース (`<INTERNAL_DIR>/data/tamatsuzura.sqlite3`) は保持されます。
-- CGI バイナリ・管理 CLI・静的アセット・`api.cgi`・`.htaccess` は一時ファイル／一時ステージディレクトリへ配置してから `mv` で原子的に差し替えます。
+- CGI バイナリ・管理 CLI・静的アセット（`PUBLIC_URL_PATH` 展開済み `index.html` / `sw.js` 含む）・`api.cgi`・`.htaccess` は一時ファイル／一時ステージディレクトリへ配置してから `mv` で原子的に差し替えます。
+- **M25 以前からの更新時**: 文書ごとの一意 URL（`/documents/<docId>`）の SPA フォールバックとアセット展開を有効化するため、必ず `./setup.sh` を再実行して `.htaccess`・`index.html`・`sw.js` を更新してください。
 
 ## 管理 CLI (`tamatsuzura-admin`) の利用
 
@@ -143,5 +145,6 @@ Web サーバ（`www-data` / `apache` / `nobody` 等）と SSH ユーザーが�
 | `/api/health` が `500` でエラーログに `unable to open database file` や権限エラーが出る | Web サーバが別ユーザーで動作している可能性があります。共有グループまたは `setfacl` が使える環境では `PERMISSION_PRESET="group"` に変更して `./setup.sh` を再実行し上記ガイド通り `chgrp` / `setfacl` を付与してください。利用できない共有ホスティングでは `PERMISSION_PRESET="other"` に変更して再実行してください（`-wal` / `-shm` 権限エラー時は `SQLITE_JOURNAL_MODE="delete"` も併用）。 |
 | `/api/health` が `500` で共有ライブラリエラー (`GLIBC_*` / `libgmp.so.10` 等) が出る | 開発環境とデプロイ先ホストの OS・アーキテクチャ（`x86_64` Linux）・`glibc` / `libgmp` 互換性が一致していません。ターゲットホストと互換性のある環境（Docker コンテナ等）で `scripts/build-server.sh` をビルドしてください。 |
 | ログインや保存など状態変更 API が `403` (`Origin` 不一致) になる | リバースプロキシ配下で TLS 終端されており、CGI 側に `HTTPS=on` が渡っていない可能性があります。`deploy.conf` で `TRUST_PROXY_HEADERS=true` を設定して再実行してください。 |
-| サブディレクトリ配置で画面や API 接続が壊れる | `.htaccess` の `mod_rewrite` リダイレクトが効かず末尾スラッシュなし（例: `/editor`）のまま配信されている可能性があります。`AllowOverride FileInfo` を確認するか、末尾スラッシュ付き（`/editor/`）でアクセスしてください。 |
+| サブディレクトリ配置で画面や API 接続が壊れる | `.htaccess` の `mod_rewrite` リダイレクトが効かず末尾スラッシュなし（例: `/editor`）のまま配信されているか、`setup.sh` を使わず `dist/web/` を直接コピーして `index.html` の `/` 基準パスが未展開のままになっている可能性があります。`AllowOverride FileInfo` を確認のうえ `./setup.sh` で配置し直してください。 |
+| `/documents/<docId>` への直接アクセスが `404` になる | `.htaccess` の文書 URL フォールバック（`RewriteRule "^documents/[A-Za-z0-9_-]{1,64}/?$" ...`）が反映されていないか、`mod_rewrite` が無効です。`./setup.sh` を再実行し `AllowOverride FileInfo` を確認してください。 |
 | `USE_HTTPS=true` のまま HTTP でアクセスするとログイン状態が維持されない | `Secure` 属性付き Cookie は平文 HTTP では送信されません。HTTPS でアクセスするか、検証用途のみ `USE_HTTPS=false` にしてください。 |

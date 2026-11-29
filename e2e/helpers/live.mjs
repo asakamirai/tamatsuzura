@@ -34,6 +34,10 @@ function getSharedUserPath() {
   return path.join(os.tmpdir(), `tt-e2e-shared-${getRunPrefix()}.json`);
 }
 
+function getSharedSecondaryUserPath() {
+  return path.join(os.tmpdir(), `tt-e2e-shared-secondary-${getRunPrefix()}.json`);
+}
+
 export function saveSharedTestUser(creds) {
   fs.writeFileSync(
     getSharedUserPath(),
@@ -44,6 +48,28 @@ export function saveSharedTestUser(creds) {
 
 export function loadSharedTestUser() {
   const p = getSharedUserPath();
+  if (!fs.existsSync(p)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (parsed && typeof parsed.username === 'string' && typeof parsed.password === 'string') {
+      return parsed;
+    }
+  } catch {
+    // ignore corrupted temp file
+  }
+  return null;
+}
+
+export function saveSharedSecondaryUser(creds) {
+  fs.writeFileSync(
+    getSharedSecondaryUserPath(),
+    JSON.stringify({ username: creds.username, password: creds.password }) + '\n',
+    { encoding: 'utf8', mode: 0o600 }
+  );
+}
+
+export function loadSharedSecondaryUser() {
+  const p = getSharedSecondaryUserPath();
   if (!fs.existsSync(p)) return null;
   try {
     const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
@@ -311,6 +337,7 @@ export async function openApp(page) {
 
 export async function registerViaUi(page, username, password, displayName = '') {
   await page.getByRole('tab', { name: '新規登録' }).click();
+  await page.locator('input[name="password_confirm"]').waitFor({ state: 'visible', timeout: 10_000 });
   await page.locator('input[name="username"]').fill(username);
   if (displayName) {
     await page.locator('input[name="display_name"]').fill(displayName);

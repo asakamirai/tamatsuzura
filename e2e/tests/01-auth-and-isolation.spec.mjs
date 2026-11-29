@@ -10,6 +10,7 @@ import {
   recordCreatedUser,
   registerViaUi,
   saveDocumentViaUi,
+  saveSharedSecondaryUser,
   saveSharedTestUser,
   setEditorBody,
   waitForDraftSaved,
@@ -93,6 +94,7 @@ test.describe('MT-1 / MT-3 / MT-16: Auth, Wasm Boot & User Isolation', () => {
 
     // MT-1 Step 7: register Bob -> must see 0 docs (isolation)
     await registerViaUi(page, bob.username, bob.password);
+    saveSharedSecondaryUser(bob);
     await expect(page.locator('.tt-user-pill-btn')).toContainText(`@${bob.username}`);
     await expect(page.locator('.tt-count')).toContainText('0件');
     await expect(page.locator('.tt-sidebar')).not.toContainText('アリスの秘密メモ');
