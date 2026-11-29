@@ -4,9 +4,13 @@
 
 const CACHE_PREFIX = "tamatsuzura-shell-";
 const CACHE_VERSION = "__TAMATSUZURA_CACHE_VERSION__";
-const CACHE_NAME = `${CACHE_PREFIX}${CACHE_VERSION}`;
+const DEPLOY_BASE_PATH = "";
+const CACHE_NAME = DEPLOY_BASE_PATH
+  ? `${CACHE_PREFIX}${CACHE_VERSION}-${DEPLOY_BASE_PATH}`
+  : `${CACHE_PREFIX}${CACHE_VERSION}`;
 
 const APP_SHELL_ASSETS = __TAMATSUZURA_APP_SHELL_ASSETS__;
+const DOCUMENT_ROUTE_PATTERN = /^documents\/[A-Za-z0-9_-]{1,64}\/?$/;
 
 function getScopeBasePath() {
   try {
@@ -15,6 +19,14 @@ function getScopeBasePath() {
   } catch (_err) {
     return "/";
   }
+}
+
+function isAppShellNavigatePath(pathname, scopeBase) {
+  if (!pathname.startsWith(scopeBase)) {
+    return false;
+  }
+  const rel = pathname.slice(scopeBase.length);
+  return rel === "" || rel === "index.html" || DOCUMENT_ROUTE_PATTERN.test(rel);
 }
 
 function isApiPathname(pathname) {
@@ -133,10 +145,15 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Navigation requests: version-consistent Cache-First so an active older SW never mixes
-  // newly fetched HTML with its versioned Wasm/JS cache or pollutes CACHE_NAME.
-  // Falls back to network on cache miss without caching non-HTML / 5xx responses.
+  // Navigation requests: handle app root (/ or /index.html) and valid per-document deep-link
+  // routes (/documents/<docId>) with version-consistent Cache-First so an active older SW never
+  // mixes newly fetched HTML with its versioned Wasm/JS cache or pollutes CACHE_NAME.
+  // Non-app navigation paths fall through to the network so 404 boundaries stay consistent with
+  // Apache .htaccess and Warp Static.hs.
   if (request.mode === "navigate") {
+    if (!isAppShellNavigatePath(url.pathname, scopeBase)) {
+      return;
+    }
     event.respondWith(
       caches.open(CACHE_NAME).then((cache) =>
         cache

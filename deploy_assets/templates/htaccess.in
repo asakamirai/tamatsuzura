@@ -21,6 +21,14 @@ RewriteRule "\.((sqlite|sqlite3|db)(-wal|-shm|-journal)?|bak|swp)$" - [F,NC]
 # preserving /api in PATH_INFO for Servant routing.
 RewriteRule "^api(/.*)?$" "@PUBLIC_URL_PATH@/api.cgi/api$1" [PT,L]
 
+# Route per-document deep-link paths (/documents/<docId> with optional trailing slash)
+# to index.html for GET/HEAD requests only, matching Common.Document.mkDocumentId (1-64 URL-safe chars)
+# while preserving 404 for missing static assets and non-GET/HEAD behavior.
+RewriteCond %{REQUEST_METHOD} ^(GET|HEAD)$
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_FILENAME} !-d
+RewriteRule "^documents/[A-Za-z0-9_-]{1,64}/?$" "@PUBLIC_URL_PATH@/index.html" [L]
+
 <IfModule mod_mime.c>
   AddHandler cgi-script .cgi
   AddType application/wasm .wasm

@@ -32,6 +32,7 @@ import           TamaTsuzura.Server.Config
 import           TamaTsuzura.Server.Static
     ( cacheControlForOsPath
     , contentTypeForOsPath
+    , isDocumentRouteSegments
     , resolveStaticAssetPath
     )
 import           TamaTsuzura.Server.Storage (defaultStorageConfig)
@@ -209,6 +210,77 @@ staticSpec = describe "Warp development static asset serving" $ do
             mEscape `shouldBe` Nothing
             resEscape <- runWaiRequest app Http.methodGet "/escape-link.txt"
             WaiTest.simpleStatus resEscape `shouldBe` Http.status404
+
+    it "serves index.html for valid /documents/<docId> deep-link routes while preserving 404/405 boundaries" $
+        withTempStaticDir $ \ rootDir dbPath -> do
+            writeStaticFile rootDir "index.html" "<html><body>DeepLinkShell</body></html>"
+
+            let app :: Wai.Application
+                app = mkWarpApplication (Just rootDir) (defaultStorageConfig dbPath)
+
+                maxId :: Text
+                maxId = Txt.replicate 64 "a"
+
+                overMaxId :: Text
+                overMaxId = Txt.replicate 65 "a"
+
+            -- Pure segment predicate matches Common.Document.mkDocumentId (1..64 URL-safe chars)
+            isDocumentRouteSegments ["documents", "550e8400-e29b-41d4-a716-446655440000"] `shouldBe` True
+            isDocumentRouteSegments ["documents", "doc_1", ""] `shouldBe` True
+            isDocumentRouteSegments ["documents", maxId] `shouldBe` True
+            isDocumentRouteSegments ["documents", overMaxId] `shouldBe` False
+            isDocumentRouteSegments ["documents", ""] `shouldBe` False
+            isDocumentRouteSegments ["documents"] `shouldBe` False
+            isDocumentRouteSegments ["documents", "bad.js"] `shouldBe` False
+            isDocumentRouteSegments ["documents", "doc-1", "extra"] `shouldBe` False
+
+            -- Valid GET / HEAD (with or without trailing slash) serve index.html
+            resDoc <- runWaiRequest app Http.methodGet "/documents/550e8400-e29b-41d4-a716-446655440000"
+            WaiTest.simpleStatus resDoc `shouldBe` Http.status200
+            lookup Http.hContentType (WaiTest.simpleHeaders resDoc)
+                `shouldBe` Just "text/html; charset=utf-8"
+            lookup Http.hCacheControl (WaiTest.simpleHeaders resDoc)
+                `shouldBe` Just "no-cache"
+            WaiTest.simpleBody resDoc `shouldBe` "<html><body>DeepLinkShell</body></html>"
+
+            resDocSlash <- runWaiRequest app Http.methodGet "/documents/doc_123/"
+            WaiTest.simpleStatus resDocSlash `shouldBe` Http.status200
+            WaiTest.simpleBody resDocSlash `shouldBe` "<html><body>DeepLinkShell</body></html>"
+
+            resDocMax <- runWaiRequest app Http.methodGet ("/documents/" <> BS.replicate 64 97)
+            WaiTest.simpleStatus resDocMax `shouldBe` Http.status200
+            WaiTest.simpleBody resDocMax `shouldBe` "<html><body>DeepLinkShell</body></html>"
+
+            resDocHead <- runWaiRequest app Http.methodHead "/documents/doc_123"
+            WaiTest.simpleStatus resDocHead `shouldBe` Http.status200
+            WaiTest.simpleBody resDocHead `shouldBe` LazyBS.empty
+
+            -- Non-GET/HEAD returns 405
+            resDocPost <- runWaiRequest app Http.methodPost "/documents/doc_123"
+            WaiTest.simpleStatus resDocPost `shouldBe` Http.status405
+
+            -- Invalid IDs, missing assets under /documents/, and extra path segments return 404
+            resBare <- runWaiRequest app Http.methodGet "/documents"
+            WaiTest.simpleStatus resBare `shouldBe` Http.status404
+
+            resEmpty <- runWaiRequest app Http.methodGet "/documents/"
+            WaiTest.simpleStatus resEmpty `shouldBe` Http.status404
+
+            resDoubleSlash <- runWaiRequest app Http.methodGet "/documents/doc_123//"
+            WaiTest.simpleStatus resDoubleSlash `shouldBe` Http.status404
+
+            resTooLong <- runWaiRequest app Http.methodGet ("/documents/" <> BS.replicate 65 97)
+            WaiTest.simpleStatus resTooLong `shouldBe` Http.status404
+
+            resAssetLike <- runWaiRequest app Http.methodGet "/documents/index.js"
+            WaiTest.simpleStatus resAssetLike `shouldBe` Http.status404
+
+            resExtraSeg <- runWaiRequest app Http.methodGet "/documents/doc_123/edit"
+            WaiTest.simpleStatus resExtraSeg `shouldBe` Http.status404
+
+            -- /api/documents/<id> still reaches the REST API (returns 401 unauthenticated, not index.html)
+            resApiDoc <- runWaiRequest app Http.methodGet "/api/documents/doc_123"
+            WaiTest.simpleStatus resApiDoc `shouldBe` Http.status401
 
 withTempStaticDir :: (OsPath -> OsPath -> IO a) -> IO a
 withTempStaticDir action = bracket acquire release (uncurry action)

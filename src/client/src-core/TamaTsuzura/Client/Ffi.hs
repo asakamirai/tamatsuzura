@@ -15,6 +15,8 @@ module TamaTsuzura.Client.Ffi
       -- * ブラウザ JSFFI エンドポイント
     , fetchRaw
     , readConfiguredApiBaseUrl
+    , readConfiguredAppBasePath
+    , readDerivedAppBasePath
     , readLocationPathname
     , delayMs
     , scrollElementIntoViewById
@@ -174,6 +176,14 @@ foreign import javascript unsafe
     jsReadApiBaseUrl :: IO JSVal
 
 foreign import javascript unsafe
+    "(() => { if (typeof globalThis.__TAMATSUZURA_APP_BASE__ === 'string') { return globalThis.__TAMATSUZURA_APP_BASE__; } if (typeof document !== 'undefined' && document.querySelector) { const meta = document.querySelector('meta[name=\"tamatsuzura-app-base\"]'); if (meta && typeof meta.content === 'string') { return meta.content; } } return ''; })()"
+    jsReadAppBasePath :: IO JSVal
+
+foreign import javascript unsafe
+    "(() => { if (typeof globalThis.__TAMATSUZURA_DERIVED_APP_BASE__ === 'string') { return globalThis.__TAMATSUZURA_DERIVED_APP_BASE__; } return ''; })()"
+    jsReadDerivedAppBasePath :: IO JSVal
+
+foreign import javascript unsafe
     "(() => { if (typeof window !== 'undefined' && window.location && typeof window.location.pathname === 'string') { return window.location.pathname; } return ''; })()"
     jsReadLocationPathname :: IO JSVal
 
@@ -227,6 +237,34 @@ readConfiguredApiBaseUrl = do
         Just txt -> txt
 #else
 readConfiguredApiBaseUrl = pure ""
+#endif
+
+-- | HTML の @\<meta name="tamatsuzura-app-base"\>@ または @globalThis.__TAMATSUZURA_APP_BASE__@ から
+-- 同一オリジンルーティング用のアプリベースパス設定を読み取る。未指定またはネイティブビルド時は空文字を返す。
+readConfiguredAppBasePath :: IO Text
+#ifdef WASM
+readConfiguredAppBasePath = do
+    rawVal  <- jsReadAppBasePath
+    mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+    pure $ case mRawTxt of
+        Nothing  -> ""
+        Just txt -> txt
+#else
+readConfiguredAppBasePath = pure ""
+#endif
+
+-- | @index.js@ が @import.meta.url@ から自動導出して公開した @globalThis.__TAMATSUZURA_DERIVED_APP_BASE__@ を
+-- 読み取る。未設定またはネイティブビルド時は空文字を返す。
+readDerivedAppBasePath :: IO Text
+#ifdef WASM
+readDerivedAppBasePath = do
+    rawVal  <- jsReadDerivedAppBasePath
+    mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+    pure $ case mRawTxt of
+        Nothing  -> ""
+        Just txt -> txt
+#else
+readDerivedAppBasePath = pure ""
 #endif
 
 -- | ブラウザの現在パス (@window.location.pathname@) を読み取る。

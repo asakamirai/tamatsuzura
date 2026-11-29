@@ -5,12 +5,18 @@
 {-# LANGUAGE OverloadedStrings          #-}
 
 module TamaTsuzura.Client.Api
-    ( -- * ベース URL・HTTP トランスポート抽象
+    ( -- * ベース URL・アプリベースパス・HTTP トランスポート抽象
       ApiBaseUrl
     , defaultApiBaseUrl
     , mkApiBaseUrl
     , deriveApiBaseFromPathname
     , resolveApiBaseUrl
+    , resolveApiBaseUrlWithAppBase
+    , AppBasePath
+    , defaultAppBasePath
+    , parseAppBasePath
+    , deriveAppBaseFromPathname
+    , resolveAppBasePath
     , csrfHeaderName
     , HttpMethod(..)
     , HttpRequest(..)
@@ -84,6 +90,8 @@ import           Data.ByteString               (ByteString)
 import qualified Data.ByteString               as BS
 import qualified Data.ByteString.Lazy          as LazyBS
 import qualified Data.Char                     as Char
+import           Data.Either                   (isRight)
+import           Data.Maybe                    (fromMaybe)
 import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import qualified Data.Text.Encoding            as TxtEnc
@@ -120,7 +128,7 @@ import           TamaTsuzura.Common.Auth
     , validateChangePasswordRequest
     , validateRegisterRequest
     )
-import           TamaTsuzura.Common.Document   (Document, DocumentId, RevisionNumber)
+import           TamaTsuzura.Common.Document   (Document, DocumentId, RevisionNumber, mkDocumentId)
 import           TamaTsuzura.Common.Revision
     ( RestoreRevisionRequest
     , RevisionCompareResponse
@@ -147,30 +155,99 @@ defaultApiBaseUrl = ApiBaseUrl ""
 mkApiBaseUrl :: Text -> ApiBaseUrl
 mkApiBaseUrl raw = ApiBaseUrl (Txt.dropWhileEnd (== '/') (Txt.strip raw))
 
--- | ブラウザの現在パス (@window.location.pathname@) から API ベース URL を導出する。
--- サブディレクトリ配置 (例: @"/editor/"@ や @"/editor/index.html"@) でもビルド済み静的資産を
--- 環境別に書き換えることなく @/editor/api/...@ へ自動接続できるよう、最後の @/@ より前の
--- ディレクトリ部分を取り出して正規化する。ルート直下 (@"/"@, @"/index.html"@) や非絶対パスは空文字となり、
--- 先頭の連続スラッシュ (@"//editor/"@ 等) は単一スラッシュへ正規化してプロトコル相対 URL の生成を防ぐ。
-deriveApiBaseFromPathname :: Text -> ApiBaseUrl
-deriveApiBaseFromPathname rawPathname =
+-- | 同一オリジン上のアプリルートパスプレフィックス (例: @""@, @"/editor"@)。
+-- 'ApiBaseUrl' はクロスオリジン URL (例: @"http://127.0.0.1:8080"@) を許容するのに対し、
+-- History API (@pushState@ / @replaceState@) は同一オリジンパスのみ受理するため型で厳密に分離する。
+-- 空文字 (オリジンルート) または先頭 @/@・末尾 @/@ なしの正規化済みパスのみを保持する。
+newtype AppBasePath = AppBasePath Text
+    deriving (Eq, Ord, ToText)
+
+instance Show AppBasePath where
+    show = Txt.unpack . toText
+
+-- | オリジンルート (@/@) を表す既定の 'AppBasePath' (内部表現は空文字 @""@)。
+defaultAppBasePath :: AppBasePath
+defaultAppBasePath = AppBasePath ""
+
+-- | 明示設定値 (@\<meta name="tamatsuzura-app-base"\>@ や ES モジュール解決パス) を
+-- 同一オリジンパスとして検証・正規化する。
+-- 空文字・スキーム付きクロスオリジン URL・プロトコル相対 URL (@//...@)・制御文字を含む入力は
+-- 'Nothing' を返し、History API での @SecurityError@ やオープンリダイレクト相当の不正遷移を防ぐ。
+parseAppBasePath :: Text -> Maybe AppBasePath
+parseAppBasePath raw =
+    let trimmed :: Text
+        trimmed = Txt.takeWhile (\ ch -> ch /= '?' && ch /= '#') (Txt.strip raw)
+    in  case Txt.uncons trimmed of
+            Just ('/', _)
+                | not (Txt.isPrefixOf "//" trimmed)
+                    && not (Txt.any isDisallowedAppBaseChar trimmed) ->
+                    Just (AppBasePath (Txt.dropWhileEnd (== '/') trimmed))
+            _ -> Nothing
+
+-- | ブラウザの現在パス (@window.location.pathname@) から同一オリジンの 'AppBasePath' を導出する。
+-- サブディレクトリ配置 (@"/editor/"@, @"/editor/index.html"@) に加え、文書ディープリンクパス
+-- (@"/documents/<docId>"@, @"/editor/documents/<docId>"@, 末尾スラッシュ付き含む) からも
+-- 文書ルート接尾辞を除去して正しいアプリルートを算出する。
+-- 先頭の連続スラッシュ (@"//editor/"@ 等) は単一スラッシュへ正規化し、禁止文字 (@\\@・制御文字・空白) を
+-- 含む入力は安全のため 'defaultAppBasePath' へフォールバックする。
+deriveAppBaseFromPathname :: Text -> AppBasePath
+deriveAppBaseFromPathname rawPathname =
     let pathOnly :: Text
         pathOnly = Txt.takeWhile (\ ch -> ch /= '?' && ch /= '#') (Txt.strip rawPathname)
     in  case Txt.uncons pathOnly of
-            Just ('/', _) ->
-                let normalizedPath :: Text
-                    normalizedPath = "/" <> Txt.dropWhile (== '/') pathOnly
+            Just ('/', _)
+                | not (Txt.any isDisallowedAppBaseChar pathOnly) ->
+                    let normalizedPath :: Text
+                        normalizedPath = "/" <> Txt.dropWhile (== '/') pathOnly
+                    in  case stripDocumentRouteSuffix normalizedPath of
+                            Just strippedBase -> AppBasePath strippedBase
+                            Nothing ->
+                                let (dirWithSlash, _) = Txt.breakOnEnd "/" normalizedPath
+                                in  AppBasePath (Txt.dropWhileEnd (== '/') dirWithSlash)
+            _ -> defaultAppBasePath
+  where
+    stripDocumentRouteSuffix :: Text -> Maybe Text
+    stripDocumentRouteSuffix normalizedPath =
+        let withoutTrailingSlash :: Text
+            withoutTrailingSlash = fromMaybe normalizedPath (Txt.stripSuffix "/" normalizedPath)
 
-                    (dirWithSlash, _) = Txt.breakOnEnd "/" normalizedPath
-                in  mkApiBaseUrl dirWithSlash
-            _ -> defaultApiBaseUrl
+            (beforeLastSlash, lastSegment) = Txt.breakOnEnd "/" withoutTrailingSlash
+        in  if isRight (mkDocumentId lastSegment)
+                then Txt.dropWhileEnd (== '/') <$> Txt.stripSuffix "/documents/" beforeLastSlash
+                else Nothing
+
+isDisallowedAppBaseChar :: Char -> Bool
+isDisallowedAppBaseChar ch = Char.isControl ch || Char.isSpace ch || ch == '\\'
+
+-- | 明示設定 (@\<meta name="tamatsuzura-app-base"\>@)、ES モジュール基準パス (@import.meta.url@ 由来)、
+-- および現在ブラウザパスから最終的な同一オリジン 'AppBasePath' を優先順位付きで解決する。
+-- クロスオリジン URL 等が誤設定されても 'parseAppBasePath' で無視し安全にフォールバックする。
+resolveAppBasePath :: Text -> Text -> Text -> AppBasePath
+resolveAppBasePath configuredAppBase derivedModuleBase locationPathname =
+    case parseAppBasePath configuredAppBase of
+        Just base -> base
+        Nothing   -> case parseAppBasePath derivedModuleBase of
+            Just base -> base
+            Nothing   -> deriveAppBaseFromPathname locationPathname
+
+-- | ブラウザの現在パス (@window.location.pathname@) から API ベース URL を導出する。
+-- サブディレクトリ配置や文書ディープリンクパス (@"/editor/documents/<docId>"@ 等) でも
+-- 正しく @/editor/api/...@ へ自動接続できるよう 'deriveAppBaseFromPathname' に委譲する。
+deriveApiBaseFromPathname :: Text -> ApiBaseUrl
+deriveApiBaseFromPathname = ApiBaseUrl . toText . deriveAppBaseFromPathname
 
 -- | 明示設定 (@\<meta name="tamatsuzura-api-base"\>@ 等) と現在のブラウザパスから
 -- 最終的な 'ApiBaseUrl' を解決する。明示設定が空でない場合は明示設定を優先し、
 -- 空の場合は 'deriveApiBaseFromPathname' へフォールバックする。
 resolveApiBaseUrl :: Text -> Text -> ApiBaseUrl
-resolveApiBaseUrl configuredBase locationPathname
-    | Txt.null trimmed = deriveApiBaseFromPathname locationPathname
+resolveApiBaseUrl configuredBase locationPathname =
+    resolveApiBaseUrlWithAppBase configuredBase (deriveAppBaseFromPathname locationPathname)
+
+-- | 明示設定 (@\<meta name="tamatsuzura-api-base"\>@ 等) と解決済み 'AppBasePath' から
+-- 最終的な 'ApiBaseUrl' を解決する。明示設定が空の場合は 'AppBasePath' を同一オリジン API ベースとして採用する。
+resolveApiBaseUrlWithAppBase :: Text -> AppBasePath -> ApiBaseUrl
+resolveApiBaseUrlWithAppBase configuredBase appBase
+    | Txt.null trimmed = ApiBaseUrl (toText appBase)
     | otherwise        = mkApiBaseUrl trimmed
   where
     trimmed :: Text

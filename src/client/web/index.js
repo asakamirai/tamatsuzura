@@ -4,6 +4,14 @@ import { BrowserWasiShim } from "./wasi-shim.js";
 import ghcWasmJsffi from "./ghc_wasm_jsffi.js";
 import { getBootMessages } from "./messages.js";
 
+// Resolve app-root URLs relative to this ES module (not window.location.href) so
+// per-document deep-link URLs (/documents/<docId> or /editor/documents/<docId>)
+// always load Wasm and register the Service Worker from the true app root.
+const APP_BASE_URL = new URL("./", import.meta.url);
+if (typeof globalThis !== "undefined") {
+  globalThis.__TAMATSUZURA_DERIVED_APP_BASE__ = APP_BASE_URL.pathname;
+}
+
 function renderBootError(error) {
   const msgs = getBootMessages();
   const detail = error && error.message ? error.message : String(error);
@@ -197,16 +205,17 @@ async function registerServiceWorker() {
 
     // When deployed under a subdirectory (e.g. /editor/), attempt to register scope "/editor"
     // (enabled via Service-Worker-Allowed header) so offline navigation to "/editor" without a
-    // trailing slash still enters the SW and redirects to "/editor/". Fall back to "./" if disallowed.
+    // trailing slash still enters the SW and redirects to "/editor/". Fall back to APP_BASE_URL if disallowed.
     let registration;
-    const baseDirUrl = new URL("./", window.location.href);
+    const baseDirUrl = APP_BASE_URL;
+    const swScriptUrl = new URL("./sw.js", baseDirUrl).href;
     const bareSubdirScope =
       baseDirUrl.pathname.length > 1 && baseDirUrl.pathname.endsWith("/")
         ? baseDirUrl.pathname.slice(0, -1)
         : null;
     if (bareSubdirScope) {
       try {
-        registration = await navigator.serviceWorker.register("./sw.js", {
+        registration = await navigator.serviceWorker.register(swScriptUrl, {
           scope: bareSubdirScope,
           updateViaCache: "none",
         });
@@ -243,14 +252,14 @@ async function registerServiceWorker() {
           }
         }
       } catch (_scopeErr) {
-        registration = await navigator.serviceWorker.register("./sw.js", {
-          scope: "./",
+        registration = await navigator.serviceWorker.register(swScriptUrl, {
+          scope: baseDirUrl.pathname,
           updateViaCache: "none",
         });
       }
     } else {
-      registration = await navigator.serviceWorker.register("./sw.js", {
-        scope: "./",
+      registration = await navigator.serviceWorker.register(swScriptUrl, {
+        scope: baseDirUrl.pathname,
         updateViaCache: "none",
       });
     }
@@ -324,7 +333,8 @@ async function boot() {
     ghc_wasm_jsffi: ghcWasmJsffi(wasmExports),
   };
 
-  const { instance } = await instantiateWasm("./tamatsuzura-client.wasm", importObject);
+  const wasmUrl = new URL("./tamatsuzura-client.wasm", APP_BASE_URL).href;
+  const { instance } = await instantiateWasm(wasmUrl, importObject);
   Object.assign(wasmExports, instance.exports);
   wasi.initialize(instance);
 

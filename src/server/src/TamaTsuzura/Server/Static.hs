@@ -3,6 +3,7 @@
 module TamaTsuzura.Server.Static
     ( staticFilesMiddleware
     , resolveStaticAssetPath
+    , isDocumentRouteSegments
     , contentTypeForOsPath
     , cacheControlForOsPath
     , formatWeakETag
@@ -13,6 +14,7 @@ import           Control.Exception               (IOException, try)
 import           Data.ByteString                 (ByteString)
 import qualified Data.ByteString.Char8           as BS8
 import qualified Data.Char                       as Char
+import           Data.Either                     (isRight)
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           Data.Time.Clock                 (UTCTime)
@@ -21,6 +23,7 @@ import qualified Network.HTTP.Types              as Http
 import qualified Network.Wai                     as Wai
 import qualified System.Directory.OsPath         as Dir
 import qualified System.OsPath                   as OS
+import           TamaTsuzura.Common.Document     (mkDocumentId)
 
 -- | Warp 開発・スタンドアロン運用時に静的アセット (@dist/web/@ 等) を配信するミドルウェア。
 -- @/api@ および @/api/...@ へのリクエストは一切介入せず内側の REST API アプリへ委譲する。
@@ -111,35 +114,54 @@ staticFilesMiddleware rootDir apiApp req respond
         ]
         "Method Not Allowed"
 
+-- | リクエストのパスセグメント列が文書ディープリンクルート (@/documents/<docId>@ または末尾スラッシュ付き) に
+-- 一致するかを判定する。ID 検証には 'Common.Document.mkDocumentId'（ASCII 英数字・@-@・@_@、1〜64 文字）を用い、
+-- Apache @.htaccess@ のフォールバック受理境界と一致させる。
+isDocumentRouteSegments :: [Text] -> Bool
+isDocumentRouteSegments ["documents", rawId]     = isRight (mkDocumentId rawId)
+isDocumentRouteSegments ["documents", rawId, ""] = isRight (mkDocumentId rawId)
+isDocumentRouteSegments _                        = False
+
 -- | リクエストのパスセグメント列を安全に検証し、配信ルート配下の正規化済みファイルパスへ解決する。
--- ルートパス (@[]@) は @index.html@ へマップする。不正セグメント・ディレクトリ外脱出・非存在ファイルは 'Nothing' を返す。
+-- ルートパス (@[]@) および実在ファイルのない文書ディープリンクルート (@/documents/<docId>@) は
+-- @index.html@ へマップする。不正セグメント・ディレクトリ外脱出・非存在ファイルは 'Nothing' を返す。
 resolveStaticAssetPath :: OS.OsPath -> [Text] -> IO (Maybe OS.OsPath)
-resolveStaticAssetPath rootDir rawSegments =
-    case sanitizeSegments rawSegments of
-        Nothing -> pure Nothing
-        Just cleanSegments -> do
-            eRootCanon <- try (Dir.canonicalizePath rootDir) :: IO (Either IOException OS.OsPath)
-            case eRootCanon of
-                Left _          -> pure Nothing
-                Right rootCanon -> do
-                    eRelPaths <- traverse encodeSegment cleanSegments
-                    case sequence eRelPaths of
-                        Left _        -> pure Nothing
-                        Right relSegs -> do
-                            let candidate :: OS.OsPath
-                                candidate = foldl' (OS.</>) rootCanon relSegs
-                            exists <- Dir.doesFileExist candidate
-                            if not exists
-                                then pure Nothing
-                                else do
-                                    eCanon <- try (Dir.canonicalizePath candidate) :: IO (Either IOException OS.OsPath)
-                                    case eCanon of
-                                        Left _      -> pure Nothing
-                                        Right canon ->
-                                            if isContainedIn rootCanon canon
-                                                then pure (Just canon)
-                                                else pure Nothing
+resolveStaticAssetPath rootDir rawSegments = do
+    eRootCanon <- try (Dir.canonicalizePath rootDir) :: IO (Either IOException OS.OsPath)
+    case eRootCanon of
+        Left _          -> pure Nothing
+        Right rootCanon -> do
+            mDirect <- case sanitizeSegments rawSegments of
+                Nothing            -> pure Nothing
+                Just cleanSegments -> resolveCleanSegments rootCanon cleanSegments
+            case mDirect of
+                Just found -> pure (Just found)
+                Nothing
+                    | isDocumentRouteSegments rawSegments ->
+                        resolveCleanSegments rootCanon ["index.html"]
+                    | otherwise ->
+                        pure Nothing
   where
+    resolveCleanSegments :: OS.OsPath -> [Text] -> IO (Maybe OS.OsPath)
+    resolveCleanSegments rootCanon cleanSegments = do
+        eRelPaths <- traverse encodeSegment cleanSegments
+        case sequence eRelPaths of
+            Left _        -> pure Nothing
+            Right relSegs -> do
+                let candidate :: OS.OsPath
+                    candidate = foldl' (OS.</>) rootCanon relSegs
+                exists <- Dir.doesFileExist candidate
+                if not exists
+                    then pure Nothing
+                    else do
+                        eCanon <- try (Dir.canonicalizePath candidate) :: IO (Either IOException OS.OsPath)
+                        case eCanon of
+                            Left _      -> pure Nothing
+                            Right canon ->
+                                if isContainedIn rootCanon canon
+                                    then pure (Just canon)
+                                    else pure Nothing
+
     sanitizeSegments :: [Text] -> Maybe [Text]
     sanitizeSegments []   = Just ["index.html"]
     sanitizeSegments [""] = Just ["index.html"]

@@ -29,6 +29,7 @@ import           TamaTsuzura.Client.Api
     ( ApiBaseUrl
     , ApiClient(..)
     , ApiClientError(..)
+    , AppBasePath
     , HttpMethod(..)
     , HttpRequest(..)
     , HttpResponse(..)
@@ -57,7 +58,9 @@ import           TamaTsuzura.Client.Api
     , createDocument
     , csrfHeaderName
     , defaultApiBaseUrl
+    , defaultAppBasePath
     , deriveApiBaseFromPathname
+    , deriveAppBaseFromPathname
     , fetchHealth
     , getCurrentUser
     , getDocument
@@ -70,12 +73,15 @@ import           TamaTsuzura.Client.Api
     , loginUser
     , logoutUser
     , mkApiBaseUrl
+    , parseAppBasePath
     , parseJsonResponse
     , parseNoContentResponse
     , percentEncodeQueryComponent
     , permanentDeleteDocument
     , registerUser
     , resolveApiBaseUrl
+    , resolveApiBaseUrlWithAppBase
+    , resolveAppBasePath
     , restoreDocument
     , restoreDocumentRevision
     , softDeleteDocument
@@ -452,6 +458,44 @@ spec = do
             toText (resolveApiBaseUrl "/custom/" "/editor/") `shouldBe` "/custom"
             toText (resolveApiBaseUrl "http://127.0.0.1:8080/" "/editor/") `shouldBe` "http://127.0.0.1:8080"
             (buildHealthRequest (resolveApiBaseUrl "" "/editor/")).url `shouldBe` "/editor/api/health"
+            -- Per-document deep-link paths strip /documents/<docId>[/] cleanly
+            toText (deriveApiBaseFromPathname "/documents/550e8400-e29b-41d4-a716-446655440000") `shouldBe` ""
+            toText (deriveApiBaseFromPathname "/documents/doc_1/") `shouldBe` ""
+            toText (deriveApiBaseFromPathname "/editor/documents/550e8400-e29b-41d4-a716-446655440000") `shouldBe` "/editor"
+            toText (deriveApiBaseFromPathname "/editor/documents/doc_1/") `shouldBe` "/editor"
+            toText (deriveApiBaseFromPathname "/tools/editor/documents/doc-1?x=1#heading") `shouldBe` "/tools/editor"
+            -- A subdirectory literally named /documents/ is not mistaken for a document route
+            toText (deriveApiBaseFromPathname "/documents/") `shouldBe` "/documents"
+            toText (deriveApiBaseFromPathname "/documents/index.html") `shouldBe` "/documents"
+            toText (deriveApiBaseFromPathname "/documents/documents/doc-1") `shouldBe` "/documents"
+            (buildHealthRequest (resolveApiBaseUrl "" "/editor/documents/doc-1")).url `shouldBe` "/editor/api/health"
+
+        it "separates same-origin AppBasePath from cross-origin ApiBaseUrl safely" $ do
+            toText defaultAppBasePath `shouldBe` ""
+            fmap toText (parseAppBasePath "/") `shouldBe` Just ""
+            fmap toText (parseAppBasePath "/editor/") `shouldBe` Just "/editor"
+            fmap toText (parseAppBasePath "/tools/editor") `shouldBe` Just "/tools/editor"
+            parseAppBasePath "" `shouldBe` Nothing
+            parseAppBasePath "   " `shouldBe` Nothing
+            parseAppBasePath "http://127.0.0.1:8080" `shouldBe` Nothing
+            parseAppBasePath "https://example.com/editor" `shouldBe` Nothing
+            parseAppBasePath "//evil.com/editor" `shouldBe` Nothing
+            parseAppBasePath "/\\evil.com" `shouldBe` Nothing
+            parseAppBasePath "editor" `shouldBe` Nothing
+            toText (deriveAppBaseFromPathname "/editor/documents/doc-1") `shouldBe` "/editor"
+            toText (deriveAppBaseFromPathname "/documents/documents/doc-1") `shouldBe` "/documents"
+            toText (deriveAppBaseFromPathname "/\\evil.com/index.html") `shouldBe` ""
+            -- Explicit meta > module-derived > pathname-derived, ignoring cross-origin config
+            toText (resolveAppBasePath "/meta-base/" "/module-base/" "/other/documents/doc-1") `shouldBe` "/meta-base"
+            toText (resolveAppBasePath "/" "/module-base/" "/other/documents/doc-1") `shouldBe` ""
+            toText (resolveAppBasePath "" "/module-base/" "/other/documents/doc-1") `shouldBe` "/module-base"
+            toText (resolveAppBasePath "https://api.example.com" "/module-base/" "/other/documents/doc-1") `shouldBe` "/module-base"
+            toText (resolveAppBasePath "//evil.com" "https://evil.com" "/editor/documents/doc-1") `shouldBe` "/editor"
+            toText (resolveAppBasePath "" "" "/editor/documents/doc-1") `shouldBe` "/editor"
+            let appBase :: AppBasePath
+                appBase = resolveAppBasePath "" "/editor/" "/editor/documents/doc-1"
+            toText (resolveApiBaseUrlWithAppBase "" appBase) `shouldBe` "/editor"
+            toText (resolveApiBaseUrlWithAppBase "http://127.0.0.1:8080/" appBase) `shouldBe` "http://127.0.0.1:8080"
 
         it "percent-encodes UTF-8 Japanese and reserved query characters" $ do
             percentEncodeQueryComponent "abc-123_.~" `shouldBe` "abc-123_.~"

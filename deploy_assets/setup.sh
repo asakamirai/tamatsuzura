@@ -329,6 +329,24 @@ htaccess_tpl="${bundle_dir}/templates/htaccess.in"
 [ -f "${admin_wrapper_tpl}" ] || die "Missing template: ${admin_wrapper_tpl}"
 [ -f "${htaccess_tpl}" ] || die "Missing template: ${htaccess_tpl}"
 
+# Verify index.html and sw.js contain all expected base-path expansion markers before
+# performing either --dry-run or real installation so bundle mismatches fail loudly.
+for required_index_marker in \
+  'href="/manifest.webmanifest"' \
+  'href="/icons/icon.svg"' \
+  'href="/icons/icon-192.png"' \
+  'href="/styles.css"' \
+  'src="/index.js"' \
+  '<meta name="tamatsuzura-api-base" content="">' \
+  '<meta name="tamatsuzura-app-base" content="">'; do
+  grep -qF "${required_index_marker}" "${web_src}/index.html" ||
+    die "Client bundle ${web_src}/index.html is missing expected marker: ${required_index_marker}"
+done
+if [ -f "${web_src}/sw.js" ]; then
+  grep -qF 'const DEPLOY_BASE_PATH = "";' "${web_src}/sw.js" ||
+    die "Client bundle ${web_src}/sw.js is missing expected marker: const DEPLOY_BASE_PATH = \"\";"
+fi
+
 bin_dir="${internal_dir}/bin"
 cgi_bin_path="${bin_dir}/tamatsuzura-cgi"
 admin_bin_path="${bin_dir}/tamatsuzura-admin.bin"
@@ -420,7 +438,7 @@ info "Installing static client assets atomically"
 run mkdir -p "${public_dir}"
 manifest_file="${internal_dir}/.tamatsuzura-assets.manifest"
 if [ "${DRY_RUN}" = "1" ]; then
-  echo "    [dry-run] stage static assets into ${public_dir}/.tamatsuzura-stage.<pid>, chmod ${PUBLIC_DIR_MODE}/${PUBLIC_FILE_MODE}, and atomically move into ${public_dir}"
+  echo "    [dry-run] stage static assets into ${public_dir}/.tamatsuzura-stage.<pid>, configure index.html base paths (PUBLIC_URL_PATH=${PUBLIC_URL_PATH:-/}) and sw.js deploy base (${PUBLIC_URL_PATH:-/}), chmod ${PUBLIC_DIR_MODE}/${PUBLIC_FILE_MODE}, and atomically move into ${public_dir}"
   echo "    [dry-run] clean up stale managed static assets and write manifest ${manifest_file}"
 else
   stage_assets_dir="${public_dir}/.tamatsuzura-stage.$$"
@@ -429,6 +447,28 @@ else
   mkdir -p "${stage_assets_dir}"
   chmod 700 "${stage_assets_dir}"
   cp -R "${web_src}/." "${stage_assets_dir}/"
+
+  # Expand index.html asset references and base-path meta tags for the configured PUBLIC_URL_PATH
+  # so per-document deep-link paths (/documents/<docId>) resolve assets from the app root
+  # without using <base href> (which breaks in-page #heading TOC anchor links).
+  index_html_content="$(cat "${stage_assets_dir}/index.html")"
+  index_html_content="$(replace_all_literal "${index_html_content}" 'href="/manifest.webmanifest"' "href=\"${PUBLIC_URL_PATH}/manifest.webmanifest\"")"
+  index_html_content="$(replace_all_literal "${index_html_content}" 'href="/icons/icon.svg"' "href=\"${PUBLIC_URL_PATH}/icons/icon.svg\"")"
+  index_html_content="$(replace_all_literal "${index_html_content}" 'href="/icons/icon-192.png"' "href=\"${PUBLIC_URL_PATH}/icons/icon-192.png\"")"
+  index_html_content="$(replace_all_literal "${index_html_content}" 'href="/styles.css"' "href=\"${PUBLIC_URL_PATH}/styles.css\"")"
+  index_html_content="$(replace_all_literal "${index_html_content}" 'src="/index.js"' "src=\"${PUBLIC_URL_PATH}/index.js\"")"
+  index_html_content="$(replace_all_literal "${index_html_content}" '<meta name="tamatsuzura-api-base" content="">' "<meta name=\"tamatsuzura-api-base\" content=\"${PUBLIC_URL_PATH}\">")"
+  index_html_content="$(replace_all_literal "${index_html_content}" '<meta name="tamatsuzura-app-base" content="">' "<meta name=\"tamatsuzura-app-base\" content=\"${PUBLIC_URL_PATH:-/}\">")"
+  printf '%s\n' "${index_html_content}" >"${stage_assets_dir}/index.html"
+
+  # Tag the Service Worker cache name with the exact PUBLIC_URL_PATH (validated ASCII path chars,
+  # pure bash without Node.js on host) so changing PUBLIC_URL_PATH triggers a clean SW cache update
+  # for the rewritten index.html without /a/b vs /a_b collisions.
+  if [ -f "${stage_assets_dir}/sw.js" ] && [ -n "${PUBLIC_URL_PATH}" ]; then
+    sw_js_content="$(cat "${stage_assets_dir}/sw.js")"
+    sw_js_content="$(replace_all_literal "${sw_js_content}" 'const DEPLOY_BASE_PATH = "";' "const DEPLOY_BASE_PATH = \"${PUBLIC_URL_PATH}\";")"
+    printf '%s\n' "${sw_js_content}" >"${stage_assets_dir}/sw.js"
+  fi
 
   # Ensure subdirectories exist in public_dir with target permissions
   while IFS= read -r rel_dir; do

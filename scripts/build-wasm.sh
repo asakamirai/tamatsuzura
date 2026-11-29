@@ -163,12 +163,31 @@ bundle_wasm_assets() {
     const version = hash.digest("hex").slice(0, 12);
     const precacheUrls = ["./", ...shellFiles.map((rel) => `./${rel}`)];
 
+    const indexHtml = await fs.readFile(path.join(distDir, "index.html"), "utf8");
+    const requiredIndexMarkers = [
+      "href=\"/manifest.webmanifest\"",
+      "href=\"/icons/icon.svg\"",
+      "href=\"/icons/icon-192.png\"",
+      "href=\"/styles.css\"",
+      "src=\"/index.js\"",
+      "<meta name=\"tamatsuzura-api-base\" content=\"\">",
+      "<meta name=\"tamatsuzura-app-base\" content=\"\">",
+    ];
+    for (const marker of requiredIndexMarkers) {
+      if (!indexHtml.includes(marker)) {
+        throw new Error(`index.html is missing required setup.sh expansion marker: ${marker}`);
+      }
+    }
+
     const swTemplate = await fs.readFile("./src/client/web/sw.js", "utf8");
     if (!swTemplate.includes("__TAMATSUZURA_CACHE_VERSION__")) {
       throw new Error("sw.js template is missing __TAMATSUZURA_CACHE_VERSION__ placeholder");
     }
     if (!swTemplate.includes("__TAMATSUZURA_APP_SHELL_ASSETS__")) {
       throw new Error("sw.js template is missing __TAMATSUZURA_APP_SHELL_ASSETS__ placeholder");
+    }
+    if (!swTemplate.includes("const DEPLOY_BASE_PATH = \"\";")) {
+      throw new Error("sw.js template is missing DEPLOY_BASE_PATH deploy tag marker");
     }
     const swOut = swTemplate
       .replace("\"__TAMATSUZURA_CACHE_VERSION__\"", JSON.stringify(version))

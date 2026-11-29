@@ -7,10 +7,20 @@ module Main
 #ifdef WASM
 import           Miso                                 (defaultEvents, startApp)
 #endif
-import           TamaTsuzura.Client.Api               (defaultApiClient, resolveApiBaseUrl)
+import           TamaTsuzura.Client.Api
+    ( AppBasePath
+    , defaultApiClient
+    , resolveApiBaseUrlWithAppBase
+    , resolveAppBasePath
+    )
 import           TamaTsuzura.Client.App               (ClientEnv, defaultClientEnv, mkClientComponent)
 import           TamaTsuzura.Client.ExtensionRegistry (bundledExtensions)
-import           TamaTsuzura.Client.Ffi               (readConfiguredApiBaseUrl, readLocationPathname)
+import           TamaTsuzura.Client.Ffi
+    ( readConfiguredApiBaseUrl
+    , readConfiguredAppBasePath
+    , readDerivedAppBasePath
+    , readLocationPathname
+    )
 import           TamaTsuzura.Client.I18n              (jaMessages)
 import           TamaTsuzura.Client.View              (viewClient)
 
@@ -19,15 +29,21 @@ foreign export javascript "hs_start" main :: IO ()
 #endif
 
 -- | GHC Wasm (Miso) クライアントのエントリポイント。
--- ブラウザ実行時 (Wasm) は HTML メタタグ等および現在パスから API ベース URL を解決し、
+-- ブラウザ実行時 (Wasm) は HTML メタタグ・ES モジュール位置・現在パスから
+-- 同一オリジン用アプリベースパスと API ベース URL をそれぞれ解決し、
 -- 同梱拡張レジストリを注入して Miso アプリケーションをマウントする。
 main :: IO ()
 main = do
-    rawBaseUrl   <- readConfiguredApiBaseUrl
-    locationPath <- readLocationPathname
-    let env :: ClientEnv
+    rawApiBaseUrl <- readConfiguredApiBaseUrl
+    rawAppBase    <- readConfiguredAppBasePath
+    derivedBase   <- readDerivedAppBasePath
+    locationPath  <- readLocationPathname
+    let appBase :: AppBasePath
+        appBase = resolveAppBasePath rawAppBase derivedBase locationPath
+
+        env :: ClientEnv
         env = defaultClientEnv
-            (defaultApiClient (resolveApiBaseUrl rawBaseUrl locationPath))
+            (defaultApiClient (resolveApiBaseUrlWithAppBase rawApiBaseUrl appBase))
             bundledExtensions
             jaMessages
 #ifdef WASM
