@@ -81,7 +81,10 @@ function normalizeDisplaySettings(raw) {
     ? raw.layoutDensity
     : "auto";
   const mdHelperCollapsed = Boolean(raw && raw.mdHelperCollapsed === true);
-  return { theme, fontSize, layoutDensity, mdHelperCollapsed };
+  const extQuickBarMode = raw && (raw.extQuickBarMode === "auto" || raw.extQuickBarMode === "expanded" || raw.extQuickBarMode === "collapsed")
+    ? raw.extQuickBarMode
+    : "auto";
+  return { theme, fontSize, layoutDensity, mdHelperCollapsed, extQuickBarMode };
 }
 
 function applyDisplaySettingsToDom(settings) {
@@ -1547,6 +1550,32 @@ class TamaTsuzuraOfflineStoreBridge {
         callback(Boolean(mq.matches));
       } catch (err) {
         console.error("[tamatsuzura] Viewport listener failed:", err);
+      }
+    };
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", notify);
+      return () => mq.removeEventListener("change", notify);
+    }
+    return () => {};
+  }
+
+  isViewportCompact() {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return false;
+    }
+    return window.matchMedia("(max-width: 600px)").matches;
+  }
+
+  subscribeViewportCompact(callback) {
+    if (typeof callback !== "function" || typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return () => {};
+    }
+    const mq = window.matchMedia("(max-width: 600px)");
+    const notify = () => {
+      try {
+        callback(Boolean(mq.matches));
+      } catch (err) {
+        console.error("[tamatsuzura] Compact viewport listener failed:", err);
       }
     };
     if (typeof mq.addEventListener === "function") {

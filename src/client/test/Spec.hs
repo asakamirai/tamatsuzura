@@ -153,6 +153,8 @@ import           TamaTsuzura.Client.App
     , initialMergeMetadataChoices
     , isCurrentDocumentDirty
     , isDraftDirty
+    , isExtQuickBarExpanded
+    , isNarrowCompactActive
     , shouldGuardUnload
     , applyPendingSavesToBulkDocs
     , defaultDiffLineLimit
@@ -257,6 +259,7 @@ import           TamaTsuzura.Client.OfflineSync
     , ConflictKind(..)
     , DisplaySettings(..)
     , EditorFontSize(..)
+    , ExtQuickBarMode(..)
     , LayoutDensity(..)
     , NetworkStatus(..)
     , OfflineStore(..)
@@ -1798,6 +1801,7 @@ spec = do
                     , fontSize          = FontLarge
                     , layoutDensity     = DensityAuto
                     , mdHelperCollapsed = False
+                    , extQuickBarMode   = ExtQuickBarAuto
                     }
                 compactCollapsed :: DisplaySettings
                 compactCollapsed = DisplaySettings
@@ -1805,6 +1809,7 @@ spec = do
                     , fontSize          = FontLarge
                     , layoutDensity     = DensityCompact
                     , mdHelperCollapsed = True
+                    , extQuickBarMode   = ExtQuickBarAuto
                     }
             decodeDisplaySettingsJson (encodeDisplaySettingsJson darkLarge) `shouldBe` darkLarge
             decodeDisplaySettingsJson (encodeDisplaySettingsJson compactCollapsed) `shouldBe` compactCollapsed
@@ -1941,11 +1946,13 @@ spec = do
                         , fontSize          = fs
                         , layoutDensity     = ld
                         , mdHelperCollapsed = collapsed
+                        , extQuickBarMode   = extMode
                         }
                     | tm        <- [ThemeSystem, ThemeLight, ThemeDark]
                     , fs        <- [FontSmall, FontMedium, FontLarge]
                     , ld        <- [DensityAuto, DensityStandard, DensityCompact]
                     , collapsed <- [False, True]
+                    , extMode   <- [ExtQuickBarAuto, ExtQuickBarExpanded, ExtQuickBarCollapsed]
                     ]
             mapM_
                 (\ ds -> decodeDisplaySettingsJson (encodeDisplaySettingsJson ds) `shouldBe` ds)
@@ -1956,6 +1963,7 @@ spec = do
                     , fontSize          = FontSmall
                     , layoutDensity     = DensityAuto
                     , mdHelperCollapsed = False
+                    , extQuickBarMode   = ExtQuickBarAuto
                     }
 
             -- 2. Rendered View checks: adaptive labels, aria-label, role="status", helper toggle, and trashed read-only toolbar
@@ -2015,6 +2023,113 @@ spec = do
             trashedHtml `shouldSatisfy` Txt.isInfixOf "tt-toolbar-action-btn"
             trashedHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-md-helper-toggle-btn")
             trashedHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-md-helper-bar")
+
+        it "supports M27 Phase 1: ExtQuickBarMode codecs, compact viewport detection, effective expansion logic, and ToggleExtQuickBar persistence" $ do
+            -- 1. Legacy JSON without extQuickBarMode and invalid extQuickBarMode fall back safely
+            let expectedAuto :: DisplaySettings
+                expectedAuto = defaultDisplaySettings
+                    { theme             = ThemeDark
+                    , fontSize          = FontSmall
+                    , layoutDensity     = DensityCompact
+                    , mdHelperCollapsed = True
+                    , extQuickBarMode   = ExtQuickBarAuto
+                    }
+            decodeDisplaySettingsJson
+                "{\"theme\":\"dark\",\"fontSize\":\"small\",\"layoutDensity\":\"compact\",\"mdHelperCollapsed\":true}"
+                `shouldBe` expectedAuto
+            decodeDisplaySettingsJson
+                "{\"theme\":\"dark\",\"fontSize\":\"small\",\"layoutDensity\":\"compact\",\"mdHelperCollapsed\":true,\"extQuickBarMode\":\"unknown\"}"
+                `shouldBe` expectedAuto
+            decodeDisplaySettingsJson
+                "{\"extQuickBarMode\":\"expanded\"}"
+                `shouldBe` defaultDisplaySettings { extQuickBarMode = ExtQuickBarExpanded }
+            decodeDisplaySettingsJson
+                "{\"extQuickBarMode\":\"collapsed\"}"
+                `shouldBe` defaultDisplaySettings { extQuickBarMode = ExtQuickBarCollapsed }
+
+            -- 2. Pure effective narrow-compact & expansion predicates match M26/M27 3-tier breakpoints
+            let baseSt :: ClientState
+                baseSt = initialClientState bundledExtensions
+                mkSt :: LayoutDensity -> Bool -> Bool -> ExtQuickBarMode -> ClientState
+                mkSt density narrow compact extMode = baseSt
+                    { isNarrowViewport  = narrow
+                    , isCompactViewport = compact
+                    , displaySettings   = defaultDisplaySettings
+                        { layoutDensity   = density
+                        , extQuickBarMode = extMode
+                        }
+                    }
+            -- Auto density: compact only when width <= 600px
+            isNarrowCompactActive (mkSt DensityAuto False False ExtQuickBarAuto) `shouldBe` False
+            isNarrowCompactActive (mkSt DensityAuto True  False ExtQuickBarAuto) `shouldBe` False
+            isNarrowCompactActive (mkSt DensityAuto True  True  ExtQuickBarAuto) `shouldBe` True
+            -- Standard density: never narrow-compact
+            isNarrowCompactActive (mkSt DensityStandard True True ExtQuickBarAuto) `shouldBe` False
+            -- Manual Compact density: narrow-compact for <= 899px, not on wide desktop (>= 900px)
+            isNarrowCompactActive (mkSt DensityCompact False False ExtQuickBarAuto) `shouldBe` False
+            isNarrowCompactActive (mkSt DensityCompact True  False ExtQuickBarAuto) `shouldBe` True
+            isNarrowCompactActive (mkSt DensityCompact True  True  ExtQuickBarAuto) `shouldBe` True
+
+            -- ExtQuickBarAuto collapses iff narrow-compact is active
+            isExtQuickBarExpanded (mkSt DensityAuto     False False ExtQuickBarAuto) `shouldBe` True
+            isExtQuickBarExpanded (mkSt DensityAuto     True  False ExtQuickBarAuto) `shouldBe` True
+            isExtQuickBarExpanded (mkSt DensityAuto     True  True  ExtQuickBarAuto) `shouldBe` False
+            isExtQuickBarExpanded (mkSt DensityStandard True  True  ExtQuickBarAuto) `shouldBe` True
+            isExtQuickBarExpanded (mkSt DensityCompact  False False ExtQuickBarAuto) `shouldBe` True
+            isExtQuickBarExpanded (mkSt DensityCompact  True  False ExtQuickBarAuto) `shouldBe` False
+            isExtQuickBarExpanded (mkSt DensityCompact  True  True  ExtQuickBarAuto) `shouldBe` False
+            -- Explicit overrides always win regardless of density / viewport
+            isExtQuickBarExpanded (mkSt DensityAuto     True  True  ExtQuickBarExpanded)  `shouldBe` True
+            isExtQuickBarExpanded (mkSt DensityCompact  True  True  ExtQuickBarExpanded)  `shouldBe` True
+            isExtQuickBarExpanded (mkSt DensityStandard False False ExtQuickBarCollapsed) `shouldBe` False
+            isExtQuickBarExpanded (mkSt DensityAuto     False False ExtQuickBarCollapsed) `shouldBe` False
+
+            -- 3. Initialize loads isViewportCompact and Viewport*Changed preserves narrow >= compact invariant
+            savedDsRef <- newIORef ([] :: [DisplaySettings])
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { isViewportNarrow    = pure True
+                        , isViewportCompact   = pure True
+                        , saveDisplaySettings = \ ds -> modifyIORef' savedDsRef (<> [ds])
+                        }
+                    }
+            (stInit, _) <- runActionQueue env [Initialize] baseSt
+            stInit.isNarrowViewport `shouldBe` True
+            stInit.isCompactViewport `shouldBe` True
+            isExtQuickBarExpanded stInit `shouldBe` False
+
+            -- Growing from <=600px to 700px (compact=False, narrow stays True) -> Auto expands
+            (st700, _) <- runActionQueue env [ViewportCompactChanged False] stInit
+            st700.isCompactViewport `shouldBe` False
+            st700.isNarrowViewport `shouldBe` True
+            isExtQuickBarExpanded st700 `shouldBe` True
+
+            -- Shrinking directly with Compact True alone enforces isNarrowViewport = True
+            (stCompactOnly, _) <- runActionQueue env [ViewportNarrowChanged False, ViewportCompactChanged True] st700
+            stCompactOnly.isCompactViewport `shouldBe` True
+            stCompactOnly.isNarrowViewport `shouldBe` True
+
+            -- Growing to wide desktop (Narrow False) clears isCompactViewport as well
+            (stWide, _) <- runActionQueue env [ViewportNarrowChanged False] stCompactOnly
+            stWide.isNarrowViewport `shouldBe` False
+            stWide.isCompactViewport `shouldBe` False
+
+            -- 4. ToggleExtQuickBar flips effective state and persists immediately
+            -- On compact viewport (Auto -> collapsed), first toggle expands; second collapses
+            (stToggled1, _) <- runActionQueue env [ToggleExtQuickBar] stInit
+            stToggled1.displaySettings.extQuickBarMode `shouldBe` ExtQuickBarExpanded
+            isExtQuickBarExpanded stToggled1 `shouldBe` True
+            (stToggled2, _) <- runActionQueue env [ToggleExtQuickBar] stToggled1
+            stToggled2.displaySettings.extQuickBarMode `shouldBe` ExtQuickBarCollapsed
+            isExtQuickBarExpanded stToggled2 `shouldBe` False
+            -- On wide desktop (Auto -> expanded), first toggle collapses
+            (stWideCollapsed, _) <- runActionQueue env [ToggleExtQuickBar] stWide
+            stWideCollapsed.displaySettings.extQuickBarMode `shouldBe` ExtQuickBarCollapsed
+            isExtQuickBarExpanded stWideCollapsed `shouldBe` False
+            savedDs <- readIORef savedDsRef
+            map (.extQuickBarMode) savedDs `shouldBe` [ExtQuickBarExpanded, ExtQuickBarCollapsed, ExtQuickBarCollapsed]
 
         it "supports M11 Phase 3b: datalist autocomplete, bulk export, multi-file import, trash bulk ops, and per-user extension prefs" $ do
             -- 1. Pure codecs: buildBulkExportSpec, selected_many decode, UserExtensionPrefs JSON roundtrip

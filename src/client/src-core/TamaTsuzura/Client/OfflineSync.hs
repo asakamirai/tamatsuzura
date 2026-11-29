@@ -25,6 +25,7 @@ module TamaTsuzura.Client.OfflineSync
     , ThemeMode(..)
     , EditorFontSize(..)
     , LayoutDensity(..)
+    , ExtQuickBarMode(..)
     , DisplaySettings(..)
     , defaultDisplaySettings
     , UserExtensionPrefs(..)
@@ -78,6 +79,7 @@ module TamaTsuzura.Client.OfflineSync
     , networkStatusSub
     , tabSyncEventsSub
     , viewportNarrowSub
+    , viewportCompactSub
     ) where
 
 import           Control.Applicative           ((<|>))
@@ -585,7 +587,29 @@ instance FromJSON LayoutDensity where
         "compact"  -> pure DensityCompact
         _          -> pure DensityAuto
 
--- | ブラウザ単位で永続化する表示設定 (テーマ・エディタ文字サイズ・レイアウト密度・補助バー開閉)。
+-- | エディタ下段の拡張クイックバー表示モード。
+data ExtQuickBarMode
+    = ExtQuickBarAuto
+      -- ^ 狭幅コンパクト時は折りたたみ、広幅・標準時は展開
+    | ExtQuickBarExpanded
+      -- ^ 画面幅・レイアウト密度を問わず展開
+    | ExtQuickBarCollapsed
+      -- ^ 画面幅・レイアウト密度を問わず折りたたみ
+    deriving (Eq, Show)
+
+instance ToJSON ExtQuickBarMode where
+    toJSON ExtQuickBarAuto      = Aeson.String "auto"
+    toJSON ExtQuickBarExpanded  = Aeson.String "expanded"
+    toJSON ExtQuickBarCollapsed = Aeson.String "collapsed"
+
+instance FromJSON ExtQuickBarMode where
+    parseJSON = Aeson.withText "ExtQuickBarMode" $ \case
+        "auto"      -> pure ExtQuickBarAuto
+        "expanded"  -> pure ExtQuickBarExpanded
+        "collapsed" -> pure ExtQuickBarCollapsed
+        _           -> pure ExtQuickBarAuto
+
+-- | ブラウザ単位で永続化する表示設定 (テーマ・エディタ文字サイズ・レイアウト密度・補助バー開閉・拡張クイックバー表示)。
 data DisplaySettings = DisplaySettings
     { theme             :: !ThemeMode
       -- ^ 配色テーマ
@@ -595,15 +619,18 @@ data DisplaySettings = DisplaySettings
       -- ^ UI レイアウト密度 (小型画面向けコンパクト化)
     , mdHelperCollapsed :: !Bool
       -- ^ Markdown 入力補助バーを折りたたんでいるか
+    , extQuickBarMode   :: !ExtQuickBarMode
+      -- ^ エディタ下段の拡張クイックバー表示モード (自動／展開／折りたたみ)
     } deriving (Eq, Show)
 
--- | 既定の表示設定 (システム追従・標準文字サイズ・自動レイアウト密度・補助バー展開)。
+-- | 既定の表示設定 (システム追従・標準文字サイズ・自動レイアウト密度・補助バー展開・拡張クイックバー自動)。
 defaultDisplaySettings :: DisplaySettings
 defaultDisplaySettings = DisplaySettings
     { theme             = ThemeSystem
     , fontSize          = FontMedium
     , layoutDensity     = DensityAuto
     , mdHelperCollapsed = False
+    , extQuickBarMode   = ExtQuickBarAuto
     }
 
 instance ToJSON DisplaySettings where
@@ -612,6 +639,7 @@ instance ToJSON DisplaySettings where
         , "fontSize"          Aeson..= ds.fontSize
         , "layoutDensity"     Aeson..= ds.layoutDensity
         , "mdHelperCollapsed" Aeson..= ds.mdHelperCollapsed
+        , "extQuickBarMode"   Aeson..= ds.extQuickBarMode
         ]
 
 instance FromJSON DisplaySettings where
@@ -621,6 +649,7 @@ instance FromJSON DisplaySettings where
             <*> obj Aeson..:? "fontSize"          Aeson..!= FontMedium
             <*> obj Aeson..:? "layoutDensity"     Aeson..!= DensityAuto
             <*> obj Aeson..:? "mdHelperCollapsed" Aeson..!= False
+            <*> obj Aeson..:? "extQuickBarMode"   Aeson..!= ExtQuickBarAuto
 
 -- | 'DisplaySettings' を JSON 文字列へエンコードする。
 encodeDisplaySettingsJson :: DisplaySettings -> Text
@@ -766,6 +795,8 @@ data OfflineStore = OfflineStore
       -- ^ 同一オリジンの他タブへ同期・保存イベントを通知する
     , isViewportNarrow            :: !(IO Bool)
       -- ^ 現在のビューポートがモバイル狭幅 (@max-width: 899px@) かを判定する
+    , isViewportCompact           :: !(IO Bool)
+      -- ^ 現在のビューポートが小型スマートフォン幅 (@max-width: 600px@) かを判定する
     }
 
 -- | 'CachedAuthProfile' を JSFFI 送信用の UTF-8 JSON テキストへエンコードする。
@@ -1281,6 +1312,7 @@ noopOfflineStore = OfflineStore
     , releaseSyncLock             = pure ()
     , broadcastTabEvent           = \ _ -> pure ()
     , isViewportNarrow            = pure False
+    , isViewportCompact           = pure False
     }
 
 #ifdef WASM
@@ -1361,7 +1393,7 @@ foreign import javascript unsafe
     jsGetTimezoneOffsetMinutes :: IO Int
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', layoutDensity: 'auto', mdHelperCollapsed: false })"
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto' })"
     jsLoadDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe
@@ -1399,6 +1431,14 @@ foreign import javascript unsafe
 foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeViewportNarrow === 'function') { globalThis.__tamatsuzuraOffline.subscribeViewportNarrow($1); }"
     jsSubscribeViewportNarrow :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.isViewportCompact === 'function') ? globalThis.__tamatsuzuraOffline.isViewportCompact() : false"
+    jsIsViewportCompact :: IO Bool
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeViewportCompact === 'function') { globalThis.__tamatsuzuraOffline.subscribeViewportCompact($1); }"
+    jsSubscribeViewportCompact :: JSVal -> IO ()
 #endif
 
 -- | ブラウザの IndexedDB / ネットワーク状態ブリッジを用いる標準 'OfflineStore'。
@@ -1432,6 +1472,7 @@ browserOfflineStore = OfflineStore
     , releaseSyncLock             = jsReleaseSyncLock
     , broadcastTabEvent           = broadcastTabEventBrowser
     , isViewportNarrow            = jsIsViewportNarrow
+    , isViewportCompact           = jsIsViewportCompact
     }
   where
     acquireSyncLockBrowser :: UserId -> IO Bool
@@ -1625,4 +1666,18 @@ viewportNarrowSub toAction sink _getModel = do
     jsSubscribeViewportNarrow cb
 #else
 viewportNarrowSub _toAction _sink _getModel = pure ()
+#endif
+
+-- | 小型スマートフォン幅 (@max-width: 600px@) の変化を購読する Miso Subscription。
+viewportCompactSub :: (Bool -> action) -> Sub model action
+#ifdef WASM
+viewportCompactSub toAction sink _getModel = do
+    cb <- asyncCallback1 $ \ rawVal -> do
+        mBool <- fromJSVal rawVal :: IO (Maybe Bool)
+        case mBool of
+            Just isCompact -> sink (toAction isCompact)
+            Nothing        -> pure ()
+    jsSubscribeViewportCompact cb
+#else
+viewportCompactSub _toAction _sink _getModel = pure ()
 #endif

@@ -623,6 +623,16 @@ data UiMessages = UiMessages
       -- ^ Markdown 入力補助バーを折りたたむ操作の aria-label / title
     , actionToggleMdHelperCompact :: !Text
       -- ^ Markdown 入力補助バー開閉ボタンのコンパクト記号ラベル
+    , actionShowExtQuickBar      :: !Text
+      -- ^ 拡張クイックバーを表示する操作の aria-label / title
+    , actionHideExtQuickBar      :: !Text
+      -- ^ 拡張クイックバーを折りたたむ操作の aria-label / title
+    , extensionsHeadingCompact   :: !Text
+      -- ^ 拡張クイックバートグルのコンパクト短縮ラベル
+    , extQuickBarToggleOpenIcon  :: !Text
+      -- ^ 拡張クイックバー展開中を示すトグル記号
+    , extQuickBarToggleClosedIcon :: !Text
+      -- ^ 拡張クイックバー折りたたみ中を示すトグル記号
     , actionNewDocumentCompact   :: !Text
       -- ^ 新規作成ボタンのコンパクト記号ラベル
     , actionCreatingCompact      :: !Text
@@ -1311,6 +1321,11 @@ jaMessages = UiMessages
     , actionShowMdHelper         = "Markdown 入力補助を表示"
     , actionHideMdHelper         = "Markdown 入力補助を折りたたむ"
     , actionToggleMdHelperCompact = "¶"
+    , actionShowExtQuickBar      = "拡張クイックバーを表示"
+    , actionHideExtQuickBar      = "拡張クイックバーを折りたたむ"
+    , extensionsHeadingCompact   = "拡張"
+    , extQuickBarToggleOpenIcon  = "▾"
+    , extQuickBarToggleClosedIcon = "▸"
     , actionNewDocumentCompact   = "＋"
     , actionCreatingCompact      = "…"
     , actionHeaderMenuCompact    = "≡"

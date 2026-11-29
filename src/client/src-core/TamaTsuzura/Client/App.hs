@@ -64,6 +64,8 @@ module TamaTsuzura.Client.App
     , isDraftDirty
     , isCurrentDocumentDirty
     , shouldGuardUnload
+    , isNarrowCompactActive
+    , isExtQuickBarExpanded
     , buildListQueryFromFilter
     , hasActiveFilters
     , buildEditorSyncPayload
@@ -204,6 +206,7 @@ import           TamaTsuzura.Client.OfflineSync
     , ConflictKind(..)
     , DisplaySettings(..)
     , EditorFontSize(..)
+    , ExtQuickBarMode(..)
     , LayoutDensity(..)
     , NetworkStatus(..)
     , OfflineStore(..)
@@ -239,6 +242,7 @@ import           TamaTsuzura.Client.OfflineSync
     , sortDocumentSummaries
     , tabSyncEventsSub
     , toCachedDocumentSummary
+    , viewportCompactSub
     , viewportNarrowSub
     )
 import           TamaTsuzura.Client.Routing
@@ -1182,7 +1186,9 @@ data ClientState = ClientState
     , toolbarMenuOpen              :: !Bool
       -- ^ モバイルエディタツールバーの「その他」メニューを展開中か
     , isNarrowViewport             :: !Bool
-      -- ^ モバイル狭幅 (@max-width: 899px@) か (@ModeSplit@ フォールバック判定用)
+      -- ^ モバイル狭幅 (@max-width: 899px@) か (@ModeSplit@ フォールバック・手動コンパクト判定用)
+    , isCompactViewport            :: !Bool
+      -- ^ 小型スマートフォン幅 (@max-width: 600px@) か (拡張クイックバー自動折りたたみ判定用)
     , registrationEnabled          :: !Bool
       -- ^ サーバの @GET /api/health@ が報告する新規登録可否フラグ (既定 'True')
     , accountSettings              :: !AccountSettingsState
@@ -1225,6 +1231,8 @@ data ClientAction
       -- ^ ヘッダ・ツールバーのオーバーフローメニューを閉じる
     | ViewportNarrowChanged !Bool
       -- ^ ビューポート幅のモバイル狭幅 (@max-width: 899px@) 変化通知
+    | ViewportCompactChanged !Bool
+      -- ^ ビューポート幅の小型スマートフォン幅 (@max-width: 600px@) 変化通知
     | SetThemeMode !ThemeMode
       -- ^ 配色テーマの変更
     | SetEditorFontSize !EditorFontSize
@@ -1233,6 +1241,8 @@ data ClientAction
       -- ^ UI レイアウト密度 (自動・標準・コンパクト) の変更
     | ToggleMdHelperBar
       -- ^ Markdown 入力補助バーの展開・折りたたみ切替
+    | ToggleExtQuickBar
+      -- ^ エディタ下段の拡張クイックバーの展開・折りたたみ切替
     | ApplyMarkdownSnippet !Text !Text !Bool
       -- ^ Markdown 入力補助バーからスニペット挿入を実行 (前置, 後置, 行頭前置か)
     | ApplyRubySnippet !Text !Text !Text
@@ -1719,6 +1729,7 @@ initialClientState exts =
             , headerMenuOpen               = False
             , toolbarMenuOpen              = False
             , isNarrowViewport             = False
+            , isCompactViewport            = False
             , registrationEnabled          = True
             , accountSettings              = emptyAccountSettingsState
             , exportModalOpen              = False
@@ -2239,6 +2250,21 @@ shouldGuardUnload state =
         || case state.conflictMerge of
             Just (MergeReady ms) -> ms.isSavingMerge
             _                    -> False
+
+-- | 現在のレイアウト密度設定とビューポート幅において、狭幅コンパクト表示が有効かを判定する。
+-- @styles.css@ の 3 段階ルール（@compact@ は @<= 899px@、@auto@ は @<= 600px@）と同期させる。
+isNarrowCompactActive :: ClientState -> Bool
+isNarrowCompactActive state = case state.displaySettings.layoutDensity of
+    DensityStandard -> False
+    DensityCompact  -> state.isNarrowViewport || state.isCompactViewport
+    DensityAuto     -> state.isCompactViewport
+
+-- | エディタ下段の拡張クイックバーを現在展開表示すべきかを判定する。
+isExtQuickBarExpanded :: ClientState -> Bool
+isExtQuickBarExpanded state = case state.displaySettings.extQuickBarMode of
+    ExtQuickBarExpanded  -> True
+    ExtQuickBarCollapsed -> False
+    ExtQuickBarAuto      -> not (isNarrowCompactActive state)
 
 -- | 現在のフィルタ状態から @GET /api/documents@ 用の検証済み 'DocumentListQuery' を構築する。
 buildListQueryFromFilter :: FilterState -> Either ValidationError DocumentListQuery
@@ -3572,10 +3598,12 @@ mayAffectPreview action = case action of
     ToggleToolbarMenu                     -> False
     CloseOverflowMenus                    -> False
     ViewportNarrowChanged{}               -> False
+    ViewportCompactChanged{}              -> False
     SetThemeMode{}                        -> False
     SetEditorFontSize{}                   -> False
     SetLayoutDensity{}                    -> False
     ToggleMdHelperBar                     -> False
+    ToggleExtQuickBar                     -> False
     ToggleMetadataPanel                   -> False
     ToggleExtensionsPanel                 -> False
     UpdateExtensionParam{}                -> False
@@ -3752,6 +3780,7 @@ updateClientCore env action = case action of
                 <$> env.offlineStore.getTimezoneOffsetMinutes
                 <*> env.offlineStore.loadDisplaySettings
         io (ViewportNarrowChanged <$> env.offlineStore.isViewportNarrow)
+        io (ViewportCompactChanged <$> env.offlineStore.isViewportCompact)
         io (InitialRouteLoaded <$> env.router.readPathname)
         triggerSessionBootstrap
     InitialRouteLoaded rawPath -> do
@@ -3871,13 +3900,19 @@ updateClientCore env action = case action of
             }
     ViewportNarrowChanged isNarrow ->
         modify $ \ st -> st
-            { isNarrowViewport = isNarrow
-            , editorViewMode   =
+            { isNarrowViewport  = isNarrow
+            , isCompactViewport = isNarrow && st.isCompactViewport
+            , editorViewMode    =
                 if isNarrow && st.editorViewMode == ModeSplit
                     then ModeEdit
                     else st.editorViewMode
-            , headerMenuOpen   = isNarrow && st.headerMenuOpen
-            , toolbarMenuOpen  = isNarrow && st.toolbarMenuOpen
+            , headerMenuOpen    = isNarrow && st.headerMenuOpen
+            , toolbarMenuOpen   = isNarrow && st.toolbarMenuOpen
+            }
+    ViewportCompactChanged isCompact ->
+        modify $ \ st -> st
+            { isCompactViewport = isCompact
+            , isNarrowViewport  = st.isNarrowViewport || isCompact
             }
     SetThemeMode nextTheme -> do
         st <- get
@@ -3902,6 +3937,19 @@ updateClientCore env action = case action of
         let nextDs :: DisplaySettings
             nextDs = st.displaySettings
                 { mdHelperCollapsed = not st.displaySettings.mdHelperCollapsed
+                }
+        modify (\ s -> s { displaySettings = nextDs })
+        io_ (env.offlineStore.saveDisplaySettings nextDs)
+    ToggleExtQuickBar -> do
+        st <- get
+        let nextMode :: ExtQuickBarMode
+            nextMode =
+                if isExtQuickBarExpanded st
+                    then ExtQuickBarCollapsed
+                    else ExtQuickBarExpanded
+            nextDs :: DisplaySettings
+            nextDs = st.displaySettings
+                { extQuickBarMode = nextMode
                 }
         modify (\ s -> s { displaySettings = nextDs })
         io_ (env.offlineStore.saveDisplaySettings nextDs)
@@ -9863,6 +9911,7 @@ mkClientComponent env renderView =
             , networkStatusSub NetworkStatusChanged
             , tabSyncEventsSub TabEventReceived
             , viewportNarrowSub ViewportNarrowChanged
+            , viewportCompactSub ViewportCompactChanged
             , popStateSub BrowserPopState
             ]
         }
