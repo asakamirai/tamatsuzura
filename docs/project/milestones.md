@@ -349,3 +349,28 @@
     - `e2e/` Playwright テストへ狭幅モバイルビューポート（360〜375px）でのコンパクト自動適用、ヘッダー／ツールバー各 1 行収容（折り返し無し・占有高さ削減・タッチ環境相当での 44px 非強制確認）、標準／コンパクト手動切替とリロード永続化、補助バー折りたたみの検証を追加し、既存モバイル E2E（`02-editor-markdown-search-trash.spec.mjs` 等）とのロール／セレクタ整合を確認・同期更新
     - `docs/MANUAL_TESTS.md`（小型スマホ実機・狭幅検証手順の追加、および既存 `MT-21` の 44px タッチ領域確認条件を「標準モード時」へ整合更新）および必要に応じて `docs/project/features.md` を同期更新
 - **完了条件**: 狭幅画面（360〜390px 幅）において既定の「自動」設定でコンパクトレイアウトが適用され、アプリヘッダーとエディタツールバーが折り返さず各 1 行に収まり、Undo/Redo の小型記号ボタン・Markdown 補助バーの折りたたみ・表示設定からの「自動／標準／コンパクト」切替とリロード維持・PC 広幅での従来レイアウト維持および手動コンパクト時の整合が、自動テスト（Haskell 単体テスト＋Playwright E2E）および `docs/MANUAL_TESTS.md` で一貫して検証できること。
+
+---
+
+## M27: エディタ下段（ステータスバー・拡張クイックバー）のコンパクト化対応
+- **目的**: 小型スマートフォンにおいて、エディタ下段のステータスバー内拡張クイックバー（`.tt-statusbar` / `.tt-ext-bar`）がモバイル 44px タッチターゲット強制と折り返しによって画面下部の 140〜180px を占有してしまう問題を解消し、M26 で整備したレイアウト密度設定（自動／標準／コンパクト）と連動したコンパクト表示および折りたたみ機能によって執筆領域をさらに拡大する。
+- **前提・制約**:
+  - 対象範囲はエディタ下段のステータスバー（`.tt-statusbar`）およびその内部の拡張クイックバー（`.tt-ext-bar`）とする。ツールバーから開く拡張機能管理パネル（`.tt-ext-panel`）のコンパクト化は本マイルストーンの対象外とし、[backlog.md](./backlog.md) へ先送りする。
+  - 表示設定（`DisplaySettings`）へ拡張クイックバー表示モード（`ExtQuickBarMode`: `ExtQuickBarAuto` / `ExtQuickBarExpanded` / `ExtQuickBarCollapsed`、既定は `ExtQuickBarAuto`）を追加し、既存の `localStorage`（`tamatsuzura_display_settings`）へブラウザ単位で永続化する（旧 JSON からの後方互換デコードを保証する）。
+  - 既定の `ExtQuickBarAuto` では、狭幅コンパクト表示が有効なとき（`layoutDensity = auto` かつ幅 600px 以下、または `layoutDensity = compact` かつ幅 899px 以下）は初期状態で折りたたまれ、ステータスバー全体が 1 行（~32px、右端に `拡張 ▸` トグル）に収まる。PC 広幅（`>= 900px`）および「標準」モード時は従来どおり展開状態を維持する。
+  - トグルボタンタップ時は現在の実効展開状態を反転して `ExtQuickBarExpanded` / `ExtQuickBarCollapsed` として永続化し、展開時も狭幅コンパクト下では折り返さない 1 行横スクロールの小型ボタン列（~26〜28px、`@media (pointer: coarse)` 44px 強制を意図的に上書き）として表示する。トグルボタンは全密度モードで常に操作可能とし、再展開不能にならない構成とする（`aria-expanded` / `aria-label` / `data-keep-editor-focus="true"` を付与）。
+  - 「標準」モード時は既存の 44px タッチターゲットと折り返し展開表示を維持し、既存のソフトキーボード展開時非表示（`:root[data-keyboard-open="true"] .tt-pane-editor .tt-statusbar`）や E2E ステータス文言検証（`r2`・`ドラフト退避済み` 等）との互換性を損なわない。
+- **作業項目**:
+  - **Phase 1（拡張クイックバー開閉状態モデル・小型画面判定・永続化基盤）**:
+    - `TamaTsuzura.Client.OfflineSync` の `DisplaySettings` へ `ExtQuickBarMode`（`ExtQuickBarAuto` / `ExtQuickBarExpanded` / `ExtQuickBarCollapsed`、既定 `ExtQuickBarAuto`）を追加し、旧 JSON からの後方互換デコード・エンコード・フォールバック JSON 整合を実装
+    - `src/client/web/browser-bridge.js`（`normalizeDisplaySettings` / `saveDisplaySettings` ホワイトリストおよび `max-width: 600px` 判定・監視）・`TamaTsuzura.Client.OfflineSync`（`OfflineStore.isViewportCompact` および Miso Subscription `viewportCompactSub`）・`TamaTsuzura.Client.App`（`isCompactViewport` / `ViewportCompactChanged` / `ToggleExtQuickBar` / `mkClientComponent` の `subs` 登録 / 純粋判定関数 `isExtQuickBarExpanded`）を実装
+    - 拡張クイックバー開閉ボタン用のラベル・短縮ラベル・`aria-label`・カーソル短縮表示文言を `TamaTsuzura.Client.I18n` へ集約し、`src/client/test/Spec.hs` に JSON 往復・旧 JSON 互換・実効展開判定・トグル永続化の単体テストを追加
+  - **Phase 2（エディタ下段ステータスバー・拡張クイックバーのコンパクト UI・CSS 実装）**:
+    - `TamaTsuzura.Client.View` の `viewEditorStatusBar` および `viewExtensionQuickActions` を更新し、開閉トグルボタン（`aria-expanded` / `aria-label` / `title` / `data-keep-editor-focus="true"`）・コンパクト向け短縮ラベル（`viewAdaptiveLabel`）・折りたたみ／展開クラス切り替え・表示可能な有効拡張コマンド 0 件時（プレーンテキスト文書で Markdown 専用拡張のみ有効な場合を含む）の非表示・ゴミ箱読み取り専用時のボタン無効化整合を実装
+    - `src/client/web/styles.css` 末尾の M26 コンパクトレイアウトセクション（`@media (max-width: 899px)`・`@media (pointer: coarse)` 後方）へ、`.tt-statusbar` / `.tt-status-metrics` / `.tt-ext-bar` / `.tt-ext-bar-toggle` および `.tt-statusbar` 配下適応ラベルのコンパクトルールを追加（全幅手動コンパクトのスリム化、`< 900px` 手動コンパクトおよび `<= 600px` 自動コンパクトの 1 行折りたたみ＆1 行横スクロール展開、`ドラフト退避済み` 表示時も含めた 320〜359px 極小幅での `.tt-status-metrics` 横スクロール吸収とトグル押し出し防止、`:root[data-keyboard-open="true"]` 非表示ルール非上書き、safe-area-inset-bottom およびダークモード整合）
+    - `src/client/test/Spec.hs` にビュー出力単体テスト（コンパクト既定折りたたみ、展開時クイックボタン出力、`aria-expanded` / `aria-label` / `data-keep-editor-focus`、標準／PC 広幅での既定展開、表示可能コマンド 0 件・読み取り専用ケース）を追加
+  - **Phase 3（Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - `e2e/tests/06-compact-layout-and-helper-bar.spec.mjs`（または専用 spec）へタッチ有効 360×640 / 320×568 ビューポートでの下段拡張バー検証を追加（自動コンパクト既定 1 行折りたたみ・高さ削減、`ExtQuickBarAuto` 状態からの標準モード切替時の展開＆44px 維持、タップ展開時の 1 行横スクロール＆非折り返し＆44px 上書き＆コマンド実行、展開／折りたたみ状態のリロード永続化、1280×800 PC 広幅での従来レイアウト維持・手動コンパクト整合）
+    - ローカル Warp サーバに対する Playwright E2E 実行（既存 `02` / `03` / `04` / `06` 含む）でリグレッションなしを確認
+    - `docs/MANUAL_TESTS.md`（MT-40 追加・必要に応じ MT-39 整合）・`docs/project/features.md`・`docs/project/history/M27.md`・`docs/PROJECT.md` を同期更新
+- **完了条件**: 狭幅スマートフォン（360〜390px 幅、320px 極小幅含む）において既定の「自動」設定でエディタ下段の拡張クイックバーが初期折りたたみされステータスバー全体が 1 行に収まり、タップで折り返さない 1 行横スクロールの小型ボタン列へ展開してコマンド実行でき、開閉状態のリロード永続化・標準モード切替時の展開および 44px 維持・PC 広幅での従来表示維持が自動テスト（Haskell 単体テスト＋Playwright E2E）および `docs/MANUAL_TESTS.md` で一貫して検証できること。
