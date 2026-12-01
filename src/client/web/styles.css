@@ -2050,7 +2050,7 @@ body {
   color: var(--tt-muted);
 }
 
-/* Display settings bar (theme, editor font size & layout density) */
+/* Display settings bar (theme, editor font size, layout density & mobile toolbar position) */
 .tt-display-settings-bar {
   display: flex;
   flex-wrap: wrap;
@@ -3279,5 +3279,295 @@ body {
   :root:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])) .tt-statusbar .tt-ext-bar .tt-btn-xs {
     padding: 0.08rem 0.36rem;
     font-size: 0.7rem;
+  }
+}
+
+/* ============================================================================
+ * M28: One-Handed Mobile Bottom Toolbar Dock & 1-Row Keyboard Accessory Bar
+ * Scoped strictly to narrow viewports (< 900px) when data-mobile-toolbar is
+ * "bottom-right" or "bottom-left". Desktop (>= 900px) and default "top" mode
+ * remain completely untouched.
+ * ============================================================================ */
+
+@media (max-width: 899px) {
+  :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-pane-editor .tt-editor-pane {
+    overflow: visible;
+  }
+
+  :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom {
+    overflow: visible;
+  }
+
+  :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-editor-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-editor-scroll > .tt-banner {
+    flex-shrink: 0;
+  }
+
+  /* Avoid double safe-area-inset-bottom: move bottom inset from statusbar to bottom dock */
+  /* NOTE: Do not set display on .tt-statusbar so data-keyboard-open="true" display: none remains intact. */
+  :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-statusbar {
+    padding-bottom: 0.25rem;
+  }
+
+  :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-editor-bottom-dock {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    z-index: auto;
+    background: var(--tt-surface-subtle);
+    border-top: 1px solid var(--tt-border);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-editor-bottom-dock .tt-md-helper-bar {
+    border-bottom: 1px solid var(--tt-border);
+  }
+
+  :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-editor-bottom-dock .tt-editor-toolbar {
+    border-bottom: none;
+    background: transparent;
+  }
+
+  :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-undo-redo-pair {
+    display: inline-flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 0.3rem;
+    flex-direction: row;
+  }
+
+  /* Right-handed bottom layout: dominant-hand actions (undo/redo/save) anchored on right, Back on far left */
+  :root[data-mobile-toolbar="bottom-right"] .tt-editor-shell-bottom .tt-editor-toolbar {
+    flex-direction: row;
+    justify-content: space-between;
+  }
+
+  :root[data-mobile-toolbar="bottom-right"] .tt-editor-shell-bottom .tt-toolbar-group-nav,
+  :root[data-mobile-toolbar="bottom-right"] .tt-editor-shell-bottom .tt-toolbar-group-thumb {
+    flex-direction: row;
+  }
+
+  :root[data-mobile-toolbar="bottom-right"] .tt-editor-shell-bottom .tt-toolbar-group-thumb .tt-toolbar-inline {
+    flex-direction: row-reverse;
+  }
+
+  :root[data-mobile-toolbar="bottom-right"] .tt-editor-shell-bottom .tt-editor-toolbar-readonly .tt-toolbar-group-thumb .tt-toolbar-inline {
+    flex-direction: row;
+  }
+
+  /* Left-handed mirrored bottom layout: dominant-hand actions anchored on left, Back on far right */
+  :root[data-mobile-toolbar="bottom-left"] .tt-editor-shell-bottom .tt-editor-toolbar {
+    flex-direction: row-reverse;
+    justify-content: space-between;
+  }
+
+  :root[data-mobile-toolbar="bottom-left"] .tt-editor-shell-bottom .tt-toolbar-group-nav,
+  :root[data-mobile-toolbar="bottom-left"] .tt-editor-shell-bottom .tt-toolbar-group-thumb {
+    flex-direction: row-reverse;
+  }
+
+  :root[data-mobile-toolbar="bottom-left"] .tt-editor-shell-bottom .tt-toolbar-group-thumb .tt-toolbar-inline {
+    flex-direction: row;
+  }
+
+  /* Upward overflow menu popover anchored to match More button side (below modal backdrop z-index 50) */
+  :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-editor-toolbar .tt-overflow-panel {
+    top: auto;
+    bottom: calc(100% + 4px);
+    max-height: min(60dvh, calc(var(--tt-viewport-height, 100dvh) - 120px));
+    z-index: 45;
+  }
+
+  :root[data-mobile-toolbar="bottom-right"] .tt-editor-shell-bottom .tt-editor-toolbar .tt-overflow-panel {
+    left: 0.5rem;
+    right: auto;
+  }
+
+  :root[data-mobile-toolbar="bottom-left"] .tt-editor-shell-bottom .tt-editor-toolbar .tt-overflow-panel {
+    right: 0.5rem;
+    left: auto;
+  }
+
+  /* Compact density pair gap & read-only empty-pair hiding */
+  :root[data-layout-density="compact"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-undo-redo-pair {
+    gap: 0.2rem;
+  }
+
+  :root[data-layout-density="compact"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-editor-toolbar-readonly .tt-undo-redo-pair {
+    display: none;
+  }
+
+  /* Keyboard open: remove bottom safe-area padding because the soft keyboard sits at the bottom edge */
+  :root[data-keyboard-open="true"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-editor-bottom-dock {
+    padding-bottom: 0;
+  }
+
+  /* Non-editor input focused (title, search, metadata, extension params): hide MD helper bar to avoid interference */
+  :root[data-keyboard-open="true"]:not([data-keyboard-target="editor"]):is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-editor-bottom-dock .tt-md-helper-bar {
+    display: none;
+  }
+
+  /* Hybrid 1-row keyboard accessory bar: active ONLY when CodeMirror body is focused in an editable context */
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock {
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 0.22rem;
+    padding: 0.18rem 0.35rem;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"][data-mobile-toolbar="bottom-left"] .tt-editor-shell-accessory-ready .tt-editor-bottom-dock {
+    flex-direction: row-reverse;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-md-helper-bar {
+    flex: 1 1 auto;
+    min-width: 0;
+    border-bottom: none;
+    padding: 0;
+    background: transparent;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-editor-toolbar {
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
+    padding: 0;
+    gap: 0.2rem;
+    background: transparent;
+    border: none;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"][data-mobile-toolbar="bottom-right"] .tt-editor-shell-accessory-ready .tt-editor-bottom-dock-has-md-helper .tt-editor-toolbar {
+    border-left: 1px solid var(--tt-border);
+    padding-left: 0.28rem;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"][data-mobile-toolbar="bottom-left"] .tt-editor-shell-accessory-ready .tt-editor-bottom-dock-has-md-helper .tt-editor-toolbar {
+    border-right: 1px solid var(--tt-border);
+    padding-right: 0.28rem;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-toolbar-group-nav {
+    display: none;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-toolbar-group-thumb,
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-toolbar-inline {
+    flex-wrap: nowrap;
+    gap: 0.2rem;
+  }
+
+  /* When MD helper is expanded in 1-row accessory mode, hide toggle to maximize horizontal scroll room;
+     when collapsed (.tt-editor-bottom-dock-md-collapsed), keep toggle visible for 1-tap re-expansion. */
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock-has-md-helper .tt-md-helper-toggle-btn {
+    display: none;
+  }
+
+  /* Standard density (44px touch height) safeguard in 1-row accessory mode:
+     keep 44px height while switching Undo/Redo/toggle to icon labels and state pill to compact dot so 320px fits cleanly */
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-undo-redo-btn .tt-label-full,
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-md-helper-toggle-btn .tt-label-full {
+    display: none;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-undo-redo-btn .tt-label-compact,
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-md-helper-toggle-btn .tt-label-compact {
+    display: inline;
+    font-size: 0.96rem;
+    line-height: 1;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-undo-redo-btn,
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-md-helper-toggle-btn {
+    padding-left: 0.3rem;
+    padding-right: 0.3rem;
+    flex-shrink: 0;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-save-btn {
+    min-width: auto;
+    padding-left: 0.48rem;
+    padding-right: 0.48rem;
+    flex-shrink: 0;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-state-pill {
+    position: relative;
+    width: 9px;
+    height: 9px;
+    min-width: 9px;
+    padding: 0;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-state-saved {
+    background: var(--tt-ok-text);
+    border: 2px solid var(--tt-ok-bg);
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-state-unsaved {
+    background: var(--tt-warn-text);
+    border: 2px solid var(--tt-warn-bg);
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-state-pill-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+}
+
+@media (max-width: 600px) {
+  :root:is([data-layout-density="auto"], :not([data-layout-density])):is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-undo-redo-pair {
+    gap: 0.2rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])):is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-editor-toolbar-readonly .tt-undo-redo-pair {
+    display: none;
+  }
+}
+
+@media (max-width: 359px) {
+  :root:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])):is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-undo-redo-pair {
+    gap: 0.14rem;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock {
+    padding: 0.16rem 0.28rem;
+    gap: 0.16rem;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-editor-toolbar,
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-toolbar-group-thumb,
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-undo-redo-pair,
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-toolbar-inline {
+    gap: 0.14rem;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])):is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-undo-redo-btn,
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])):is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-md-helper-toggle-btn {
+    padding-left: 0.2rem;
+    padding-right: 0.2rem;
+  }
+
+  :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])):is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-save-btn {
+    padding-left: 0.32rem;
+    padding-right: 0.32rem;
   }
 }

@@ -53,6 +53,7 @@ import           TamaTsuzura.Client.App
     , isAccountSettingsBusy
     , isCurrentDocumentDirty
     , isExtQuickBarExpanded
+    , isMobileBottomToolbarActive
     )
 import           TamaTsuzura.Client.DraftStorage (DraftSyncState(..), StoredDraft(..))
 import           TamaTsuzura.Client.EditorBridge (EditorStats(..))
@@ -1267,41 +1268,112 @@ canShowMarkdownHelper state readOnly =
         && not state.revisionHistory.isHistoryOpen
         && not state.extensionsPanelOpen
 
+-- | 下部固定ドックをソフトキーボード展開時の 1 行アクセサリバーへ集約できる編集コンテキストか判定する。
+canUseKeyboardAccessoryBar :: ClientState -> Bool -> Bool
+canUseKeyboardAccessoryBar state readOnly =
+    isMobileBottomToolbarActive state
+        && not readOnly
+        && state.editorViewMode /= ModePreview
+        && not state.revisionHistory.isHistoryOpen
+        && not state.extensionsPanelOpen
+
 viewActiveEditor :: UiMessages -> ClientState -> Document -> View () () ClientState ClientAction
-viewActiveEditor msgs state doc =
-    H.div_ [ HP.class_ (ms shellClass) ]
-        [ viewEditorToolbar msgs state doc
-        , if readOnly
-            then H.div_ [ HP.class_ "tt-banner tt-banner-warn", HP.role_ "status" ]
-                [ H.span_ [] [ text (ms msgs.trashReadOnlyBanner) ] ]
-            else H.div_ [ HP.class_ "tt-slot-empty" ] []
-        , viewDraftRecoveryBanner msgs state doc readOnly
-        , viewTitleAndMetadata msgs state readOnly
-        , if state.searchPanel.isOpen && state.editorViewMode /= ModePreview
-            then viewSearchPanel msgs state.searchPanel readOnly
-            else H.div_ [ HP.class_ "tt-slot-empty" ] []
-        , if state.revisionHistory.isHistoryOpen
-            then viewRevisionHistoryPanel msgs state doc readOnly
-            else H.div_ [ HP.class_ "tt-slot-empty" ] []
-        , if state.extensionsPanelOpen
-            then viewExtensionsPanel msgs state readOnly
-            else H.div_ [ HP.class_ "tt-slot-empty" ] []
-        , if canShowMarkdownHelper state readOnly
-            && not state.displaySettings.mdHelperCollapsed
-            then viewMarkdownHelperBar msgs
-            else H.div_ [ HP.class_ "tt-slot-empty" ] []
-        , viewEditorWorkspace msgs state
-        , viewEditorStatusBar msgs state readOnly
-        ]
+viewActiveEditor msgs state doc
+    | bottomMode =
+        H.div_ [ HP.class_ (ms bottomShellClass) ]
+            [ H.div_ [ HP.class_ "tt-editor-scroll" ]
+                [ readOnlyBanner
+                , viewDraftRecoveryBanner msgs state doc readOnly
+                , viewTitleAndMetadata msgs state readOnly
+                , searchPanelSlot
+                , historyPanelSlot
+                , extensionsPanelSlot
+                , viewEditorWorkspace msgs state
+                , viewEditorStatusBar msgs state readOnly
+                ]
+            , H.div_ [ HP.class_ (ms dockClass) ]
+                [ mdHelperBarSlot
+                , viewEditorToolbar msgs state doc
+                ]
+            ]
+    | otherwise =
+        H.div_ [ HP.class_ (ms shellClass) ]
+            [ viewEditorToolbar msgs state doc
+            , readOnlyBanner
+            , viewDraftRecoveryBanner msgs state doc readOnly
+            , viewTitleAndMetadata msgs state readOnly
+            , searchPanelSlot
+            , historyPanelSlot
+            , extensionsPanelSlot
+            , mdHelperBarSlot
+            , viewEditorWorkspace msgs state
+            , viewEditorStatusBar msgs state readOnly
+            ]
   where
     readOnly :: Bool
     readOnly = isTrashed doc
+
+    bottomMode :: Bool
+    bottomMode = isMobileBottomToolbarActive state
+
+    canShowMd :: Bool
+    canShowMd = canShowMarkdownHelper state readOnly
+
+    showMdHelper :: Bool
+    showMdHelper = canShowMd && not state.displaySettings.mdHelperCollapsed
 
     shellClass :: Text
     shellClass
         | state.revisionHistory.isHistoryOpen = "tt-editor-shell tt-history-open"
         | state.extensionsPanelOpen           = "tt-editor-shell tt-extensions-open"
         | otherwise                           = "tt-editor-shell"
+
+    bottomSideClass :: Text
+    bottomSideClass = case state.displaySettings.mobileToolbarPosition of
+        ToolbarBottomLeft -> "tt-editor-shell-bottom-left"
+        _                 -> "tt-editor-shell-bottom-right"
+
+    bottomShellClass :: Text
+    bottomShellClass = Txt.unwords $
+        [ shellClass
+        , "tt-editor-shell-bottom"
+        , bottomSideClass
+        ]
+            <> [ "tt-editor-shell-accessory-ready" | canUseKeyboardAccessoryBar state readOnly ]
+
+    dockClass :: Text
+    dockClass = Txt.unwords $
+        [ "tt-editor-bottom-dock" ]
+            <> [ "tt-editor-bottom-dock-has-md-helper" | showMdHelper ]
+            <> [ "tt-editor-bottom-dock-md-collapsed" | canShowMd && state.displaySettings.mdHelperCollapsed ]
+
+    readOnlyBanner :: View () () ClientState ClientAction
+    readOnlyBanner
+        | readOnly =
+            H.div_ [ HP.class_ "tt-banner tt-banner-warn", HP.role_ "status" ]
+                [ H.span_ [] [ text (ms msgs.trashReadOnlyBanner) ] ]
+        | otherwise = H.div_ [ HP.class_ "tt-slot-empty" ] []
+
+    searchPanelSlot :: View () () ClientState ClientAction
+    searchPanelSlot
+        | state.searchPanel.isOpen && state.editorViewMode /= ModePreview =
+            viewSearchPanel msgs state.searchPanel readOnly
+        | otherwise = H.div_ [ HP.class_ "tt-slot-empty" ] []
+
+    historyPanelSlot :: View () () ClientState ClientAction
+    historyPanelSlot
+        | state.revisionHistory.isHistoryOpen = viewRevisionHistoryPanel msgs state doc readOnly
+        | otherwise                           = H.div_ [ HP.class_ "tt-slot-empty" ] []
+
+    extensionsPanelSlot :: View () () ClientState ClientAction
+    extensionsPanelSlot
+        | state.extensionsPanelOpen = viewExtensionsPanel msgs state readOnly
+        | otherwise                 = H.div_ [ HP.class_ "tt-slot-empty" ] []
+
+    mdHelperBarSlot :: View () () ClientState ClientAction
+    mdHelperBarSlot
+        | showMdHelper = viewMarkdownHelperBar msgs
+        | otherwise    = H.div_ [ HP.class_ "tt-slot-empty" ] []
 
 viewDraftRecoveryBanner ::
        UiMessages
@@ -1355,123 +1427,160 @@ viewDraftRecoveryBanner msgs state doc readOnly =
                     H.div_ [ HP.class_ "tt-slot-empty" ] []
 
 viewEditorToolbar :: UiMessages -> ClientState -> Document -> View () () ClientState ClientAction
-viewEditorToolbar msgs state doc =
-    H.div_ [ HP.class_ (ms toolbarClass) ]
-        [ H.div_ [ HP.class_ "tt-toolbar-group tt-toolbar-group-primary" ]
-            [ H.button_
-                [ HP.type_ "button"
-                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-mobile-only tt-compact-icon-btn"
-                , HP.aria_ "label" (ms msgs.actionBackToList)
-                , HP.title_ (ms msgs.actionBackToList)
-                , HE.onClick ReturnToList
-                ]
-                (viewAdaptiveLabel msgs.actionBackToList msgs.actionBackToListCompact)
-            , viewSaveOrTrashPrimaryActions
+viewEditorToolbar msgs state doc
+    | bottomMode =
+        H.div_ [ HP.class_ (ms toolbarClass) ]
+            [ H.div_ [ HP.class_ "tt-toolbar-group tt-toolbar-group-nav" ]
+                ( [ backToListButton
+                  , toolbarOverflowWrap
+                  ]
+                    <> viewModeButtons
+                )
+            , H.div_ [ HP.class_ "tt-toolbar-group tt-toolbar-group-thumb" ]
+                ( mdHelperToggleButton
+                    <> [ H.div_ [ HP.class_ "tt-undo-redo-pair" ]
+                            [ undoButton
+                            , redoButton
+                            ]
+                       , viewSaveOrTrashPrimaryActions
+                       ]
+                )
             ]
-        , H.div_ [ HP.class_ "tt-toolbar-group tt-toolbar-group-secondary" ]
-            ( viewModeButtons
-                <> [ H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-undo-redo-btn"
-                          , HP.aria_ "label" (ms msgs.actionUndo)
-                          , HP.title_ (ms msgs.actionUndo)
-                          , textProp "data-keep-editor-focus" "true"
-                          , HE.onClick EditorUndoClicked
-                          ] <> disabledAttr (readOnly || not state.canUndo)
-                        )
-                        (viewAdaptiveLabel msgs.actionUndo msgs.actionUndoCompact)
-                   , H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-undo-redo-btn"
-                          , HP.aria_ "label" (ms msgs.actionRedo)
-                          , HP.title_ (ms msgs.actionRedo)
-                          , textProp "data-keep-editor-focus" "true"
-                          , HE.onClick EditorRedoClicked
-                          ] <> disabledAttr (readOnly || not state.canRedo)
-                        )
-                        (viewAdaptiveLabel msgs.actionRedo msgs.actionRedoCompact)
+    | otherwise =
+        H.div_ [ HP.class_ (ms toolbarClass) ]
+            [ H.div_ [ HP.class_ "tt-toolbar-group tt-toolbar-group-primary" ]
+                [ backToListButton
+                , viewSaveOrTrashPrimaryActions
+                ]
+            , H.div_ [ HP.class_ "tt-toolbar-group tt-toolbar-group-secondary" ]
+                ( viewModeButtons
+                    <> [ undoButton
+                       , redoButton
+                       ]
+                    <> mdHelperToggleButton
+                    <> [ toolbarOverflowWrap ]
+                )
+            ]
+  where
+    bottomMode :: Bool
+    bottomMode = isMobileBottomToolbarActive state
+
+    backToListButton :: View () () ClientState ClientAction
+    backToListButton =
+        H.button_
+            [ HP.type_ "button"
+            , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-mobile-only tt-compact-icon-btn"
+            , HP.aria_ "label" (ms msgs.actionBackToList)
+            , HP.title_ (ms msgs.actionBackToList)
+            , HE.onClick ReturnToList
+            ]
+            (viewAdaptiveLabel msgs.actionBackToList msgs.actionBackToListCompact)
+
+    undoButton :: View () () ClientState ClientAction
+    undoButton =
+        H.button_
+            ( [ HP.type_ "button"
+              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-undo-redo-btn"
+              , HP.aria_ "label" (ms msgs.actionUndo)
+              , HP.title_ (ms msgs.actionUndo)
+              , textProp "data-keep-editor-focus" "true"
+              , HE.onClick EditorUndoClicked
+              ] <> disabledAttr (readOnly || not state.canUndo)
+            )
+            (viewAdaptiveLabel msgs.actionUndo msgs.actionUndoCompact)
+
+    redoButton :: View () () ClientState ClientAction
+    redoButton =
+        H.button_
+            ( [ HP.type_ "button"
+              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-undo-redo-btn"
+              , HP.aria_ "label" (ms msgs.actionRedo)
+              , HP.title_ (ms msgs.actionRedo)
+              , textProp "data-keep-editor-focus" "true"
+              , HE.onClick EditorRedoClicked
+              ] <> disabledAttr (readOnly || not state.canRedo)
+            )
+            (viewAdaptiveLabel msgs.actionRedo msgs.actionRedoCompact)
+
+    toolbarOverflowWrap :: View () () ClientState ClientAction
+    toolbarOverflowWrap =
+        H.div_ [ HP.class_ "tt-overflow-wrap" ]
+            ( [ H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ (ms toolbarMenuBtnClass)
+                    , HP.aria_ "label" (ms msgs.actionToolbarMore)
+                    , HP.title_ (ms msgs.actionToolbarMore)
+                    , HP.aria_ "expanded" (if state.toolbarMenuOpen then "true" else "false")
+                    , HE.onClick ToggleToolbarMenu
+                    ]
+                    (viewAdaptiveLabel msgs.actionToolbarMore msgs.actionToolbarMoreCompact)
+              ]
+                <> [ H.div_
+                        [ HP.class_ "tt-overflow-backdrop"
+                        , HE.onClick CloseOverflowMenus
+                        ]
+                        []
+                   | state.toolbarMenuOpen
                    ]
-                <> mdHelperToggleButton
-                <> [ H.div_ [ HP.class_ "tt-overflow-wrap" ]
+                <> [ H.div_ [ HP.class_ (ms toolbarMenuPanelClass) ]
                         ( [ H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ (ms searchBtnClass)
+                                  , HE.onClick (ToggleSearchPanel False)
+                                  ] <> disabledAttr (state.editorViewMode == ModePreview)
+                                )
+                                [ text (ms msgs.actionSearchToggle) ]
+                          , H.button_
                                 [ HP.type_ "button"
-                                , HP.class_ (ms toolbarMenuBtnClass)
-                                , HP.aria_ "label" (ms msgs.actionToolbarMore)
-                                , HP.title_ (ms msgs.actionToolbarMore)
-                                , HP.aria_ "expanded" (if state.toolbarMenuOpen then "true" else "false")
-                                , HE.onClick ToggleToolbarMenu
+                                , HP.class_ (ms metaBtnClass)
+                                , HE.onClick ToggleMetadataPanel
                                 ]
-                                (viewAdaptiveLabel msgs.actionToolbarMore msgs.actionToolbarMoreCompact)
+                                [ text (ms msgs.actionMetadataToggle) ]
+                          , H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ (ms historyBtnClass)
+                                  , HE.onClick ToggleRevisionHistory
+                                  ] <> disabledAttr (isLocalDocumentId doc.id || isOfflineAuth)
+                                )
+                                [ text (ms msgs.actionHistoryToggle) ]
+                          , H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ (ms extBtnClass)
+                                , HE.onClick ToggleExtensionsPanel
+                                ]
+                                [ text (ms msgs.actionExtensionsToggle) ]
+                          , H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                , HE.onClick ToggleCommandPalette
+                                ]
+                                [ text (ms msgs.actionCommandPalette) ]
+                          , H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                , HE.onClick ExportCurrentDocument
+                                ]
+                                [ text (ms msgs.actionExport) ]
+                          , H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                , HE.onClick OpenExportModal
+                                ]
+                                [ text (ms msgs.actionExportConverted) ]
                           ]
-                            <> [ H.div_
-                                    [ HP.class_ "tt-overflow-backdrop"
-                                    , HE.onClick CloseOverflowMenus
-                                    ]
-                                    []
-                               | state.toolbarMenuOpen
-                               ]
-                            <> [ H.div_ [ HP.class_ (ms toolbarMenuPanelClass) ]
-                                    ( [ H.button_
-                                            ( [ HP.type_ "button"
-                                              , HP.class_ (ms searchBtnClass)
-                                              , HE.onClick (ToggleSearchPanel False)
-                                              ] <> disabledAttr (state.editorViewMode == ModePreview)
-                                            )
-                                            [ text (ms msgs.actionSearchToggle) ]
-                                      , H.button_
-                                            [ HP.type_ "button"
-                                            , HP.class_ (ms metaBtnClass)
-                                            , HE.onClick ToggleMetadataPanel
-                                            ]
-                                            [ text (ms msgs.actionMetadataToggle) ]
-                                      , H.button_
-                                            ( [ HP.type_ "button"
-                                              , HP.class_ (ms historyBtnClass)
-                                              , HE.onClick ToggleRevisionHistory
-                                              ] <> disabledAttr (isLocalDocumentId doc.id || isOfflineAuth)
-                                            )
-                                            [ text (ms msgs.actionHistoryToggle) ]
-                                      , H.button_
-                                            [ HP.type_ "button"
-                                            , HP.class_ (ms extBtnClass)
-                                            , HE.onClick ToggleExtensionsPanel
-                                            ]
-                                            [ text (ms msgs.actionExtensionsToggle) ]
-                                      , H.button_
-                                            [ HP.type_ "button"
-                                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                            , HE.onClick ToggleCommandPalette
-                                            ]
-                                            [ text (ms msgs.actionCommandPalette) ]
-                                      , H.button_
-                                            [ HP.type_ "button"
-                                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                            , HE.onClick ExportCurrentDocument
-                                            ]
-                                            [ text (ms msgs.actionExport) ]
-                                      , H.button_
-                                            [ HP.type_ "button"
-                                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                            , HE.onClick OpenExportModal
-                                            ]
-                                            [ text (ms msgs.actionExportConverted) ]
-                                      ]
-                                        <> [ H.button_
-                                                ( [ HP.type_ "button"
-                                                  , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact"
-                                                  , HE.onClick (if isLocalDocumentId doc.id then RequestPermanentDelete doc.id else SoftDeleteDocument doc.id)
-                                                  ] <> disabledAttr (isBusy || (isOfflineAuth && not (isLocalDocumentId doc.id)))
-                                                )
-                                                [ text (ms (if isLocalDocumentId doc.id then msgs.actionDeleteLocalDoc else msgs.actionMoveToTrash)) ]
-                                           | not readOnly
-                                           ]
+                            <> [ H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact"
+                                      , HE.onClick (if isLocalDocumentId doc.id then RequestPermanentDelete doc.id else SoftDeleteDocument doc.id)
+                                      ] <> disabledAttr (isBusy || (isOfflineAuth && not (isLocalDocumentId doc.id)))
                                     )
+                                    [ text (ms (if isLocalDocumentId doc.id then msgs.actionDeleteLocalDoc else msgs.actionMoveToTrash)) ]
+                               | not readOnly
                                ]
                         )
                    ]
             )
-        ]
-  where
+
     toolbarClass :: Text
     toolbarClass =
         if readOnly
@@ -1608,6 +1717,7 @@ viewEditorToolbar msgs state doc =
                           , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-save-btn"
                           , HP.aria_ "label" (ms saveLabel)
                           , HP.title_ (ms saveLabel)
+                          , textProp "data-keep-editor-focus" "true"
                           , HE.onClick SaveCurrentDocument
                           ] <> disabledAttr (isSaving || not isDirty)
                         )

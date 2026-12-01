@@ -143,6 +143,21 @@ function initMobileViewportAndFocusBridge() {
       return window.innerWidth > window.innerHeight ? "landscape" : "portrait";
     };
 
+    const isCodeMirrorEditorElement = (el) => {
+      if (!el || el === document.body || el === rootEl) {
+        return false;
+      }
+      if (typeof el.closest === "function") {
+        const cmContent = el.closest(".cm-content");
+        return Boolean(
+          cmContent &&
+          cmContent.getAttribute("contenteditable") !== "false" &&
+          cmContent.closest(".tt-cm-host")
+        );
+      }
+      return false;
+    };
+
     const isEditableElement = (el) => {
       if (!el || el === document.body || el === rootEl) {
         return false;
@@ -158,11 +173,7 @@ function initMobileViewportAndFocusBridge() {
       if (el.isContentEditable) {
         return true;
       }
-      if (typeof el.closest === "function") {
-        const cmContent = el.closest(".cm-content");
-        return Boolean(cmContent && cmContent.getAttribute("contenteditable") !== "false");
-      }
-      return false;
+      return isCodeMirrorEditorElement(el);
     };
 
     const syncViewportMetrics = () => {
@@ -176,6 +187,7 @@ function initMobileViewportAndFocusBridge() {
         rootEl.style.setProperty("--tt-viewport-offset-top", "0px");
         delete rootEl.dataset.vvOffset;
         delete rootEl.dataset.keyboardOpen;
+        delete rootEl.dataset.keyboardTarget;
         return;
       }
 
@@ -231,8 +243,10 @@ function initMobileViewportAndFocusBridge() {
 
       if (keyboardLikelyOpen) {
         rootEl.dataset.keyboardOpen = "true";
+        rootEl.dataset.keyboardTarget = isCodeMirrorEditorElement(document.activeElement) ? "editor" : "other";
       } else {
         delete rootEl.dataset.keyboardOpen;
+        delete rootEl.dataset.keyboardTarget;
       }
     };
 

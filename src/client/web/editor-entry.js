@@ -259,6 +259,7 @@ class TamaTsuzuraEditorManager {
     this.currentPlaceholder = "";
     this.pendingSync = null;
     this.pendingFocus = false;
+    this.preservedMountState = null;
     this.activeSearch = null;
     this.isApplyingRemote = false;
     this.pendingCompositionSync = false;
@@ -859,10 +860,27 @@ class TamaTsuzuraEditorManager {
       placeholder: this.currentPlaceholder,
     };
 
-    const state = EditorState.create({
-      doc: initial.body || "",
-      extensions: this.buildExtensions(initial.format, initial.readOnly, initial.placeholder),
-    });
+    const preserved = this.preservedMountState;
+    this.preservedMountState = null;
+    const canReusePreserved = Boolean(
+      preserved &&
+      preserved.state &&
+      preserved.docId &&
+      preserved.docId === initial.docId &&
+      preserved.version === initial.version &&
+      preserved.format === initial.format &&
+      Boolean(preserved.readOnly) === Boolean(initial.readOnly) &&
+      (preserved.placeholder || "") === (initial.placeholder || "") &&
+      !initial.resetHistory &&
+      preserved.state.doc.toString() === (initial.body || "")
+    );
+
+    const state = canReusePreserved
+      ? preserved.state
+      : EditorState.create({
+          doc: initial.body || "",
+          extensions: this.buildExtensions(initial.format, initial.readOnly, initial.placeholder),
+        });
 
     this.view = new EditorView({
       state,
@@ -876,6 +894,21 @@ class TamaTsuzuraEditorManager {
     this.currentFormat = initial.format;
     this.currentReadOnly = Boolean(initial.readOnly);
     this.currentPlaceholder = initial.placeholder || "";
+    if (this.pendingSync && this.pendingSync.docId === this.currentDocId && this.pendingSync.resetHistory) {
+      this.pendingSync = { ...this.pendingSync, resetHistory: false };
+    }
+
+    if (canReusePreserved && preserved.scrollTop > 0 && this.view.scrollDOM) {
+      const targetScrollTop = preserved.scrollTop;
+      this.view.scrollDOM.scrollTop = targetScrollTop;
+      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(() => {
+          if (this.view && this.view.scrollDOM && this.currentDocId === initial.docId) {
+            this.view.scrollDOM.scrollTop = targetScrollTop;
+          }
+        });
+      }
+    }
 
     if (this.activeSearch) {
       this.applySearchState(this.activeSearch);
@@ -889,12 +922,37 @@ class TamaTsuzuraEditorManager {
     if (this.pendingFocus) {
       this.pendingFocus = false;
       this.view.focus();
+    } else if (canReusePreserved && preserved.hadFocus) {
+      this.view.focus();
     }
   }
 
   unmount(hostElement) {
     if (hostElement && this.hostElement && hostElement !== this.hostElement) {
       return;
+    }
+    if (this.view) {
+      // Flush any debounced/composition keystrokes before destroying the view so
+      // DOM remounts (e.g. toggling mobile bottom toolbar or crossing 900px) never lose edits.
+      if (this.hasPendingBodySync || this.pendingCompositionSync) {
+        this.flushPendingBodySync();
+      }
+      const liveBody = this.view.state.doc.toString();
+      if (this.pendingSync && this.pendingSync.docId === this.currentDocId) {
+        this.pendingSync = { ...this.pendingSync, body: liveBody, resetHistory: false };
+      }
+      if (this.currentDocId) {
+        this.preservedMountState = {
+          docId: this.currentDocId,
+          version: this.currentSyncVersion,
+          format: this.currentFormat,
+          readOnly: this.currentReadOnly,
+          placeholder: this.currentPlaceholder,
+          state: this.view.state,
+          scrollTop: this.view.scrollDOM ? this.view.scrollDOM.scrollTop : 0,
+          hadFocus: Boolean(this.view.hasFocus),
+        };
+      }
     }
     this.clearBodySyncTimer();
     this.clearPendingSearchDebounce();
@@ -912,6 +970,7 @@ class TamaTsuzuraEditorManager {
     this.clearPendingSearchDebounce();
     this.pendingSync = null;
     this.pendingFocus = false;
+    this.preservedMountState = null;
     this.pendingCompositionSync = false;
     this.currentDocId = null;
     this.currentSyncVersion = -1;
@@ -943,11 +1002,22 @@ class TamaTsuzuraEditorManager {
     if (this.pendingSync && this.pendingSync.docId === oldDocId) {
       this.pendingSync = { ...this.pendingSync, docId: newDocId };
     }
+    if (this.preservedMountState && this.preservedMountState.docId === oldDocId) {
+      this.preservedMountState = { ...this.preservedMountState, docId: newDocId };
+    }
   }
 
   syncDocument(payload) {
     this.pendingSync = payload;
     if (!this.view) {
+      if (
+        this.preservedMountState &&
+        (this.preservedMountState.docId !== payload.docId ||
+          Boolean(payload.resetHistory) ||
+          this.preservedMountState.version !== payload.version)
+      ) {
+        this.preservedMountState = null;
+      }
       this.currentDocId = payload.docId;
       this.currentSyncVersion = payload.version;
       this.currentFormat = payload.format;
@@ -955,6 +1025,7 @@ class TamaTsuzuraEditorManager {
       this.currentPlaceholder = payload.placeholder || "";
       return;
     }
+    this.preservedMountState = null;
 
     const switchingDocument = this.currentDocId !== payload.docId;
     const mustResetState = switchingDocument || Boolean(payload.resetHistory);
@@ -973,6 +1044,9 @@ class TamaTsuzuraEditorManager {
         this.currentFormat = payload.format;
         this.currentReadOnly = Boolean(payload.readOnly);
         this.currentPlaceholder = payload.placeholder || "";
+        if (this.pendingSync && this.pendingSync.docId === this.currentDocId && this.pendingSync.resetHistory) {
+          this.pendingSync = { ...this.pendingSync, resetHistory: false };
+        }
       } finally {
         this.isApplyingRemote = false;
       }

@@ -2359,6 +2359,125 @@ spec = do
             rightHtml `shouldSatisfy` Txt.isInfixOf "aria-label=\"下部（右手）\" title=\"下部（右手）\" aria-pressed=\"true\""
             rightHtml `shouldSatisfy` Txt.isInfixOf "aria-label=\"上部（標準）\" title=\"上部（標準）\" aria-pressed=\"false\""
 
+        it "supports M28 Phase 2: bottom fixed dock, mirrored toolbar grouping, accessory-ready guards, and desktop/top preservation" $ do
+            doc <- mkSampleDocument "doc-m28-phase2" "片手操作テスト"
+            authBase <- mkAuthenticatedState
+            let renderHtml :: ClientState -> Text
+                renderHtml st =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st (viewClient jaMessages st)))
+
+                narrowBase :: ClientState
+                narrowBase = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { isNarrowViewport  = True
+                    , isCompactViewport = True
+                    , mobilePane        = PaneEditor
+                    }
+
+                bottomRightSt :: ClientState
+                bottomRightSt = narrowBase
+                    { displaySettings = defaultDisplaySettings
+                        { mobileToolbarPosition = ToolbarBottomRight
+                        , mdHelperCollapsed     = False
+                        }
+                    }
+
+                bottomRightHtml :: Text
+                bottomRightHtml = renderHtml bottomRightSt
+                (beforeDock, dockHtml) = Txt.breakOn "tt-editor-bottom-dock" bottomRightHtml
+
+            -- 1. Narrow bottom-right splits .tt-editor-scroll and .tt-editor-bottom-dock inside .tt-editor-shell
+            bottomRightHtml `shouldSatisfy` Txt.isInfixOf "tt-editor-shell tt-editor-shell-bottom tt-editor-shell-bottom-right tt-editor-shell-accessory-ready"
+            beforeDock `shouldSatisfy` Txt.isInfixOf "tt-editor-scroll"
+            beforeDock `shouldSatisfy` (not . Txt.isInfixOf "tt-md-helper-bar")
+            dockHtml `shouldSatisfy` Txt.isInfixOf "tt-editor-bottom-dock tt-editor-bottom-dock-has-md-helper"
+            dockHtml `shouldSatisfy` Txt.isInfixOf "tt-md-helper-bar"
+            let (_, navAndThumb) = Txt.breakOn "tt-toolbar-group tt-toolbar-group-nav" dockHtml
+                (navSlice, thumbSlice) = Txt.breakOn "tt-toolbar-group tt-toolbar-group-thumb" navAndThumb
+            navSlice `shouldSatisfy` Txt.isInfixOf "tt-toolbar-group tt-toolbar-group-nav"
+            navSlice `shouldSatisfy` Txt.isInfixOf "aria-label=\"一覧へ\""
+            navSlice `shouldSatisfy` Txt.isInfixOf "aria-label=\"その他\""
+            navSlice `shouldSatisfy` (not . Txt.isInfixOf "tt-save-btn")
+            thumbSlice `shouldSatisfy` Txt.isInfixOf "tt-toolbar-group tt-toolbar-group-thumb"
+            thumbSlice `shouldSatisfy` Txt.isInfixOf "tt-undo-redo-pair"
+            thumbSlice `shouldSatisfy` Txt.isInfixOf "aria-label=\"戻す\""
+            thumbSlice `shouldSatisfy` Txt.isInfixOf "aria-label=\"やり直す\""
+            thumbSlice `shouldSatisfy` Txt.isInfixOf "tt-save-btn\" aria-label=\"保存\" title=\"保存\" data-keep-editor-focus=\"true\""
+            thumbSlice `shouldSatisfy` (not . Txt.isInfixOf "aria-label=\"一覧へ\"")
+
+            -- 2. Narrow bottom-left sets bottom-left class and keeps accessory-ready
+            let bottomLeftHtml :: Text
+                bottomLeftHtml = renderHtml bottomRightSt
+                    { displaySettings = bottomRightSt.displaySettings { mobileToolbarPosition = ToolbarBottomLeft }
+                    }
+            bottomLeftHtml `shouldSatisfy` Txt.isInfixOf "tt-editor-shell tt-editor-shell-bottom tt-editor-shell-bottom-left tt-editor-shell-accessory-ready"
+
+            -- 3. Collapsed MD helper marks dock as md-collapsed and keeps toggle button inside thumb group for 1-tap re-expansion
+            let collapsedHtml :: Text
+                collapsedHtml = renderHtml bottomRightSt
+                    { displaySettings = bottomRightSt.displaySettings { mdHelperCollapsed = True }
+                    }
+                (_, collapsedDock) = Txt.breakOn "tt-editor-bottom-dock" collapsedHtml
+                (_, collapsedThumb) = Txt.breakOn "tt-toolbar-group-thumb" collapsedDock
+                (collapsedToggleSlice, _) = Txt.breakOn "tt-undo-redo-pair" collapsedThumb
+            collapsedDock `shouldSatisfy` Txt.isInfixOf "tt-editor-bottom-dock tt-editor-bottom-dock-md-collapsed"
+            collapsedDock `shouldSatisfy` (not . Txt.isInfixOf "tt-editor-bottom-dock-has-md-helper")
+            collapsedDock `shouldSatisfy` (not . Txt.isInfixOf "tt-md-helper-bar")
+            collapsedToggleSlice `shouldSatisfy` Txt.isInfixOf "tt-md-helper-toggle-btn"
+            collapsedToggleSlice `shouldSatisfy` Txt.isInfixOf "data-keep-editor-focus=\"true\""
+
+            -- 4. Plain-text document stays accessory-ready for pinned Save/Undo/Redo without MD helper markers
+            let plainHtml :: Text
+                plainHtml = renderHtml bottomRightSt
+                    { draft = withDraftFormat FormatPlainText bottomRightSt.draft
+                    }
+            plainHtml `shouldSatisfy` Txt.isInfixOf "tt-editor-shell-accessory-ready"
+            plainHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-editor-bottom-dock-has-md-helper")
+            plainHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-editor-bottom-dock-md-collapsed")
+            plainHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-md-helper-bar")
+
+            -- 5. Non-editable / non-body contexts suppress tt-editor-shell-accessory-ready while keeping bottom dock intact
+            let trashedDoc :: Document
+                trashedDoc = withDocDeletedAt (Just sampleUtcTime) doc
+                trashedBottomHtml :: Text
+                trashedBottomHtml = renderHtml bottomRightSt { selectedDocument = Just trashedDoc }
+                previewBottomHtml :: Text
+                previewBottomHtml = renderHtml bottomRightSt { editorViewMode = ModePreview }
+                historyBottomHtml :: Text
+                historyBottomHtml = renderHtml bottomRightSt
+                    { revisionHistory = emptyRevisionHistoryState { isHistoryOpen = True }
+                    }
+                extBottomHtml :: Text
+                extBottomHtml = renderHtml bottomRightSt { extensionsPanelOpen = True }
+            mapM_
+                (\ html -> do
+                    html `shouldSatisfy` Txt.isInfixOf "tt-editor-shell-bottom"
+                    html `shouldSatisfy` (not . Txt.isInfixOf "tt-editor-shell-accessory-ready")
+                )
+                [trashedBottomHtml, previewBottomHtml, historyBottomHtml, extBottomHtml]
+            let (_, trashedThumb) = Txt.breakOn "tt-toolbar-group-thumb" trashedBottomHtml
+            trashedBottomHtml `shouldSatisfy` Txt.isInfixOf "tt-editor-toolbar-readonly"
+            trashedThumb `shouldSatisfy` Txt.isInfixOf "aria-label=\"復元\""
+            trashedThumb `shouldSatisfy` Txt.isInfixOf "aria-label=\"完全削除\""
+
+            -- 6. Default ToolbarTop and wide desktop (>= 900px) with ToolbarBottomRight preserve legacy top structure
+            let topNarrowHtml :: Text
+                topNarrowHtml = renderHtml narrowBase
+                wideDesktopHtml :: Text
+                wideDesktopHtml = renderHtml bottomRightSt
+                    { isNarrowViewport  = False
+                    , isCompactViewport = False
+                    }
+            mapM_
+                (\ html -> do
+                    html `shouldSatisfy` Txt.isInfixOf "tt-toolbar-group-primary"
+                    html `shouldSatisfy` Txt.isInfixOf "tt-toolbar-group-secondary"
+                    html `shouldSatisfy` (not . Txt.isInfixOf "tt-editor-shell-bottom")
+                    html `shouldSatisfy` (not . Txt.isInfixOf "tt-editor-scroll")
+                    html `shouldSatisfy` (not . Txt.isInfixOf "tt-editor-bottom-dock")
+                    html `shouldSatisfy` (not . Txt.isInfixOf "tt-toolbar-group-nav")
+                )
+                [topNarrowHtml, wideDesktopHtml]
+
         it "supports M11 Phase 3b: datalist autocomplete, bulk export, multi-file import, trash bulk ops, and per-user extension prefs" $ do
             -- 1. Pure codecs: buildBulkExportSpec, selected_many decode, UserExtensionPrefs JSON roundtrip
             doc1 <- mkSampleDocument "doc-bulk-1" "一括テスト1"
