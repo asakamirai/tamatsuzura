@@ -26,6 +26,7 @@ module TamaTsuzura.Client.OfflineSync
     , EditorFontSize(..)
     , LayoutDensity(..)
     , ExtQuickBarMode(..)
+    , MobileToolbarPosition(..)
     , DisplaySettings(..)
     , defaultDisplaySettings
     , UserExtensionPrefs(..)
@@ -609,47 +610,74 @@ instance FromJSON ExtQuickBarMode where
         "collapsed" -> pure ExtQuickBarCollapsed
         _           -> pure ExtQuickBarAuto
 
--- | ブラウザ単位で永続化する表示設定 (テーマ・エディタ文字サイズ・レイアウト密度・補助バー開閉・拡張クイックバー表示)。
+-- | スマートフォン狭幅 (@\< 900px@) 向けエディタ操作バーの配置設定。
+data MobileToolbarPosition
+    = ToolbarTop
+      -- ^ 従来の上部配置 (既定)
+    | ToolbarBottomRight
+      -- ^ 画面最下段の固定ドックへ配置 (右手片手操作向け)
+    | ToolbarBottomLeft
+      -- ^ 画面最下段の固定ドックへ配置 (左手片手操作向け・左右ミラー)
+    deriving (Eq, Show)
+
+instance ToJSON MobileToolbarPosition where
+    toJSON ToolbarTop         = Aeson.String "top"
+    toJSON ToolbarBottomRight = Aeson.String "bottom-right"
+    toJSON ToolbarBottomLeft  = Aeson.String "bottom-left"
+
+instance FromJSON MobileToolbarPosition where
+    parseJSON = Aeson.withText "MobileToolbarPosition" $ \case
+        "top"          -> pure ToolbarTop
+        "bottom-right" -> pure ToolbarBottomRight
+        "bottom-left"  -> pure ToolbarBottomLeft
+        _              -> pure ToolbarTop
+
+-- | ブラウザ単位で永続化する表示設定 (テーマ・エディタ文字サイズ・レイアウト密度・補助バー開閉・拡張クイックバー表示・スマホ操作バー配置)。
 data DisplaySettings = DisplaySettings
-    { theme             :: !ThemeMode
+    { theme                 :: !ThemeMode
       -- ^ 配色テーマ
-    , fontSize          :: !EditorFontSize
+    , fontSize              :: !EditorFontSize
       -- ^ エディタ文字サイズ
-    , layoutDensity     :: !LayoutDensity
+    , layoutDensity         :: !LayoutDensity
       -- ^ UI レイアウト密度 (小型画面向けコンパクト化)
-    , mdHelperCollapsed :: !Bool
+    , mdHelperCollapsed     :: !Bool
       -- ^ Markdown 入力補助バーを折りたたんでいるか
-    , extQuickBarMode   :: !ExtQuickBarMode
+    , extQuickBarMode       :: !ExtQuickBarMode
       -- ^ エディタ下段の拡張クイックバー表示モード (自動／展開／折りたたみ)
+    , mobileToolbarPosition :: !MobileToolbarPosition
+      -- ^ スマートフォン狭幅向けエディタ操作バーの配置 (上部／下部・右手／下部・左手)
     } deriving (Eq, Show)
 
--- | 既定の表示設定 (システム追従・標準文字サイズ・自動レイアウト密度・補助バー展開・拡張クイックバー自動)。
+-- | 既定の表示設定 (システム追従・標準文字サイズ・自動レイアウト密度・補助バー展開・拡張クイックバー自動・操作バー上部)。
 defaultDisplaySettings :: DisplaySettings
 defaultDisplaySettings = DisplaySettings
-    { theme             = ThemeSystem
-    , fontSize          = FontMedium
-    , layoutDensity     = DensityAuto
-    , mdHelperCollapsed = False
-    , extQuickBarMode   = ExtQuickBarAuto
+    { theme                 = ThemeSystem
+    , fontSize              = FontMedium
+    , layoutDensity         = DensityAuto
+    , mdHelperCollapsed     = False
+    , extQuickBarMode       = ExtQuickBarAuto
+    , mobileToolbarPosition = ToolbarTop
     }
 
 instance ToJSON DisplaySettings where
     toJSON ds = Aeson.object
-        [ "theme"             Aeson..= ds.theme
-        , "fontSize"          Aeson..= ds.fontSize
-        , "layoutDensity"     Aeson..= ds.layoutDensity
-        , "mdHelperCollapsed" Aeson..= ds.mdHelperCollapsed
-        , "extQuickBarMode"   Aeson..= ds.extQuickBarMode
+        [ "theme"                 Aeson..= ds.theme
+        , "fontSize"              Aeson..= ds.fontSize
+        , "layoutDensity"         Aeson..= ds.layoutDensity
+        , "mdHelperCollapsed"     Aeson..= ds.mdHelperCollapsed
+        , "extQuickBarMode"       Aeson..= ds.extQuickBarMode
+        , "mobileToolbarPosition" Aeson..= ds.mobileToolbarPosition
         ]
 
 instance FromJSON DisplaySettings where
     parseJSON = Aeson.withObject "DisplaySettings" $ \ obj ->
         DisplaySettings
-            <$> obj Aeson..:? "theme"             Aeson..!= ThemeSystem
-            <*> obj Aeson..:? "fontSize"          Aeson..!= FontMedium
-            <*> obj Aeson..:? "layoutDensity"     Aeson..!= DensityAuto
-            <*> obj Aeson..:? "mdHelperCollapsed" Aeson..!= False
-            <*> obj Aeson..:? "extQuickBarMode"   Aeson..!= ExtQuickBarAuto
+            <$> obj Aeson..:? "theme"                 Aeson..!= ThemeSystem
+            <*> obj Aeson..:? "fontSize"              Aeson..!= FontMedium
+            <*> obj Aeson..:? "layoutDensity"         Aeson..!= DensityAuto
+            <*> obj Aeson..:? "mdHelperCollapsed"     Aeson..!= False
+            <*> obj Aeson..:? "extQuickBarMode"       Aeson..!= ExtQuickBarAuto
+            <*> obj Aeson..:? "mobileToolbarPosition" Aeson..!= ToolbarTop
 
 -- | 'DisplaySettings' を JSON 文字列へエンコードする。
 encodeDisplaySettingsJson :: DisplaySettings -> Text
@@ -1393,7 +1421,7 @@ foreign import javascript unsafe
     jsGetTimezoneOffsetMinutes :: IO Int
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto' })"
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top' })"
     jsLoadDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe

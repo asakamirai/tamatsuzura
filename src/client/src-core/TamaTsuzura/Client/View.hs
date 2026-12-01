@@ -79,6 +79,7 @@ import           TamaTsuzura.Client.OfflineSync
     , DisplaySettings(..)
     , EditorFontSize(..)
     , LayoutDensity(..)
+    , MobileToolbarPosition(..)
     , NetworkStatus(..)
     , PendingSyncSave(..)
     , SyncConflict(..)
@@ -365,6 +366,14 @@ viewDisplaySettingsBar msgs ds =
                 , densityBtn DensityCompact  msgs.displayDensityCompact
                 ]
             ]
+        , H.div_ [ HP.class_ "tt-display-setting-group tt-mobile-only", HP.role_ "group", HP.aria_ "label" (ms msgs.displayMobileToolbarLabel) ]
+            [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayMobileToolbarLabel) ]
+            , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                [ toolbarPosBtn ToolbarTop         msgs.displayToolbarTop         msgs.displayToolbarTopFull
+                , toolbarPosBtn ToolbarBottomRight msgs.displayToolbarBottomRight msgs.displayToolbarBottomRightFull
+                , toolbarPosBtn ToolbarBottomLeft  msgs.displayToolbarBottomLeft  msgs.displayToolbarBottomLeftFull
+                ]
+            ]
         ]
   where
     themeBtn :: ThemeMode -> Text -> View () () ClientState ClientAction
@@ -408,6 +417,22 @@ viewDisplaySettingsBar msgs ds =
                 , HE.onClick (SetLayoutDensity density)
                 ]
                 [ text (ms labelTxt) ]
+
+    toolbarPosBtn :: MobileToolbarPosition -> Text -> Text -> View () () ClientState ClientAction
+    toolbarPosBtn pos shortTxt fullTxt =
+        let active :: Bool
+            active = ds.mobileToolbarPosition == pos
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.aria_ "label" (ms fullTxt)
+                , HP.title_ (ms fullTxt)
+                , HP.aria_ "pressed" (if active then "true" else "false")
+                , HE.onClick (SetMobileToolbarPosition pos)
+                ]
+                [ text (ms shortTxt) ]
 
 -- | 標準表示用の通常ラベルとコンパクト表示用の短縮／記号ラベルを併置する。
 -- CSS メディアクエリおよび @data-layout-density@ だけで即座に切り替えるため両方を描画し、

@@ -154,6 +154,7 @@ import           TamaTsuzura.Client.App
     , isCurrentDocumentDirty
     , isDraftDirty
     , isExtQuickBarExpanded
+    , isMobileBottomToolbarActive
     , isNarrowCompactActive
     , shouldGuardUnload
     , applyPendingSavesToBulkDocs
@@ -261,6 +262,7 @@ import           TamaTsuzura.Client.OfflineSync
     , EditorFontSize(..)
     , ExtQuickBarMode(..)
     , LayoutDensity(..)
+    , MobileToolbarPosition(..)
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
@@ -1797,19 +1799,21 @@ spec = do
         it "persists DisplaySettings, loads preferences on Initialize, guards Markdown helper commands, and renders local timestamps" $ do
             let darkLarge :: DisplaySettings
                 darkLarge = DisplaySettings
-                    { theme             = ThemeDark
-                    , fontSize          = FontLarge
-                    , layoutDensity     = DensityAuto
-                    , mdHelperCollapsed = False
-                    , extQuickBarMode   = ExtQuickBarAuto
+                    { theme                 = ThemeDark
+                    , fontSize              = FontLarge
+                    , layoutDensity         = DensityAuto
+                    , mdHelperCollapsed     = False
+                    , extQuickBarMode       = ExtQuickBarAuto
+                    , mobileToolbarPosition = ToolbarTop
                     }
                 compactCollapsed :: DisplaySettings
                 compactCollapsed = DisplaySettings
-                    { theme             = ThemeDark
-                    , fontSize          = FontLarge
-                    , layoutDensity     = DensityCompact
-                    , mdHelperCollapsed = True
-                    , extQuickBarMode   = ExtQuickBarAuto
+                    { theme                 = ThemeDark
+                    , fontSize              = FontLarge
+                    , layoutDensity         = DensityCompact
+                    , mdHelperCollapsed     = True
+                    , extQuickBarMode       = ExtQuickBarAuto
+                    , mobileToolbarPosition = ToolbarTop
                     }
             decodeDisplaySettingsJson (encodeDisplaySettingsJson darkLarge) `shouldBe` darkLarge
             decodeDisplaySettingsJson (encodeDisplaySettingsJson compactCollapsed) `shouldBe` compactCollapsed
@@ -1942,28 +1946,31 @@ spec = do
             let allCombinations :: [DisplaySettings]
                 allCombinations =
                     [ DisplaySettings
-                        { theme             = tm
-                        , fontSize          = fs
-                        , layoutDensity     = ld
-                        , mdHelperCollapsed = collapsed
-                        , extQuickBarMode   = extMode
+                        { theme                 = tm
+                        , fontSize              = fs
+                        , layoutDensity         = ld
+                        , mdHelperCollapsed     = collapsed
+                        , extQuickBarMode       = extMode
+                        , mobileToolbarPosition = tbPos
                         }
                     | tm        <- [ThemeSystem, ThemeLight, ThemeDark]
                     , fs        <- [FontSmall, FontMedium, FontLarge]
                     , ld        <- [DensityAuto, DensityStandard, DensityCompact]
                     , collapsed <- [False, True]
                     , extMode   <- [ExtQuickBarAuto, ExtQuickBarExpanded, ExtQuickBarCollapsed]
+                    , tbPos     <- [ToolbarTop, ToolbarBottomRight, ToolbarBottomLeft]
                     ]
             mapM_
                 (\ ds -> decodeDisplaySettingsJson (encodeDisplaySettingsJson ds) `shouldBe` ds)
                 allCombinations
             decodeDisplaySettingsJson "{\"theme\":\"light\",\"fontSize\":\"small\"}"
                 `shouldBe` DisplaySettings
-                    { theme             = ThemeLight
-                    , fontSize          = FontSmall
-                    , layoutDensity     = DensityAuto
-                    , mdHelperCollapsed = False
-                    , extQuickBarMode   = ExtQuickBarAuto
+                    { theme                 = ThemeLight
+                    , fontSize              = FontSmall
+                    , layoutDensity         = DensityAuto
+                    , mdHelperCollapsed     = False
+                    , extQuickBarMode       = ExtQuickBarAuto
+                    , mobileToolbarPosition = ToolbarTop
                     }
 
             -- 2. Rendered View checks: adaptive labels, aria-label, role="status", helper toggle, and trashed read-only toolbar
@@ -2264,6 +2271,93 @@ spec = do
             trashedToggleSlice `shouldSatisfy` (not . Txt.isInfixOf "disabled")
             trashedActionsSlice `shouldSatisfy` Txt.isInfixOf "tt-ext-cmd-btn"
             trashedActionsSlice `shouldSatisfy` Txt.isInfixOf "disabled"
+
+        it "supports M28 Phase 1: MobileToolbarPosition codecs, active predicate, persistence, and display settings UI" $ do
+            -- 1. Legacy JSON without mobileToolbarPosition and invalid value fall back safely to ToolbarTop
+            let legacyBase :: DisplaySettings
+                legacyBase = defaultDisplaySettings
+                    { theme                 = ThemeDark
+                    , fontSize              = FontLarge
+                    , layoutDensity         = DensityCompact
+                    , mdHelperCollapsed     = True
+                    , extQuickBarMode       = ExtQuickBarExpanded
+                    , mobileToolbarPosition = ToolbarTop
+                    }
+            decodeDisplaySettingsJson
+                "{\"theme\":\"dark\",\"fontSize\":\"large\",\"layoutDensity\":\"compact\",\"mdHelperCollapsed\":true,\"extQuickBarMode\":\"expanded\"}"
+                `shouldBe` legacyBase
+            decodeDisplaySettingsJson
+                "{\"theme\":\"dark\",\"fontSize\":\"large\",\"layoutDensity\":\"compact\",\"mdHelperCollapsed\":true,\"extQuickBarMode\":\"expanded\",\"mobileToolbarPosition\":\"unknown\"}"
+                `shouldBe` legacyBase
+            decodeDisplaySettingsJson "{\"mobileToolbarPosition\":\"top\"}"
+                `shouldBe` defaultDisplaySettings { mobileToolbarPosition = ToolbarTop }
+            decodeDisplaySettingsJson "{\"mobileToolbarPosition\":\"bottom-right\"}"
+                `shouldBe` defaultDisplaySettings { mobileToolbarPosition = ToolbarBottomRight }
+            decodeDisplaySettingsJson "{\"mobileToolbarPosition\":\"bottom-left\"}"
+                `shouldBe` defaultDisplaySettings { mobileToolbarPosition = ToolbarBottomLeft }
+            encodeDisplaySettingsJson (defaultDisplaySettings { mobileToolbarPosition = ToolbarBottomRight })
+                `shouldSatisfy` Txt.isInfixOf "\"mobileToolbarPosition\":\"bottom-right\""
+            encodeDisplaySettingsJson (defaultDisplaySettings { mobileToolbarPosition = ToolbarBottomLeft })
+                `shouldSatisfy` Txt.isInfixOf "\"mobileToolbarPosition\":\"bottom-left\""
+
+            -- 2. Pure predicate isMobileBottomToolbarActive is True only on narrow/compact viewports when non-Top
+            let baseSt :: ClientState
+                baseSt = initialClientState bundledExtensions
+                mkPosSt :: Bool -> Bool -> MobileToolbarPosition -> ClientState
+                mkPosSt narrow compact pos = baseSt
+                    { isNarrowViewport  = narrow
+                    , isCompactViewport = compact
+                    , displaySettings   = defaultDisplaySettings { mobileToolbarPosition = pos }
+                    }
+            isMobileBottomToolbarActive (mkPosSt False False ToolbarTop)         `shouldBe` False
+            isMobileBottomToolbarActive (mkPosSt False False ToolbarBottomRight) `shouldBe` False
+            isMobileBottomToolbarActive (mkPosSt False False ToolbarBottomLeft)  `shouldBe` False
+            isMobileBottomToolbarActive (mkPosSt True  False ToolbarTop)         `shouldBe` False
+            isMobileBottomToolbarActive (mkPosSt True  False ToolbarBottomRight) `shouldBe` True
+            isMobileBottomToolbarActive (mkPosSt True  False ToolbarBottomLeft)  `shouldBe` True
+            isMobileBottomToolbarActive (mkPosSt False True  ToolbarBottomRight) `shouldBe` True
+            isMobileBottomToolbarActive (mkPosSt True  True  ToolbarBottomLeft)  `shouldBe` True
+
+            -- 3. SetMobileToolbarPosition updates state, persists via saveDisplaySettings, and survives logout reset
+            savedDsRef <- newIORef ([] :: [DisplaySettings])
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { saveDisplaySettings = \ ds -> modifyIORef' savedDsRef (<> [ds])
+                        }
+                    }
+            authBase <- mkAuthenticatedState
+            let st0 :: ClientState
+                st0 = authBase { isNarrowViewport = True, displaySettingsOpen = True }
+            (stRight, _) <- runUpdateStep env (SetMobileToolbarPosition ToolbarBottomRight) st0
+            stRight.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            (stLeft, _) <- runUpdateStep env (SetMobileToolbarPosition ToolbarBottomLeft) stRight
+            stLeft.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomLeft
+            (stTop, _) <- runUpdateStep env (SetMobileToolbarPosition ToolbarTop) stLeft
+            stTop.displaySettings.mobileToolbarPosition `shouldBe` ToolbarTop
+            savedDs <- readIORef savedDsRef
+            map (.mobileToolbarPosition) savedDs `shouldBe` [ToolbarBottomRight, ToolbarBottomLeft, ToolbarTop]
+            let stReset :: ClientState
+                stReset = resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing stLeft
+            stReset.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomLeft
+
+            -- 4. Rendered display settings bar exposes mobile-only group, concise labels, full aria-labels, and pressed state
+            let renderSettingsHtml :: ClientState -> Text
+                renderSettingsHtml st =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st (viewClient jaMessages st)))
+                rightHtml :: Text
+                rightHtml = renderSettingsHtml stRight
+            rightHtml `shouldSatisfy` Txt.isInfixOf "tt-display-setting-group tt-mobile-only"
+            rightHtml `shouldSatisfy` Txt.isInfixOf "aria-label=\"操作バー\""
+            rightHtml `shouldSatisfy` Txt.isInfixOf "aria-label=\"上部（標準）\""
+            rightHtml `shouldSatisfy` Txt.isInfixOf "aria-label=\"下部（右手）\""
+            rightHtml `shouldSatisfy` Txt.isInfixOf "aria-label=\"下部（左手）\""
+            rightHtml `shouldSatisfy` Txt.isInfixOf ">上部<"
+            rightHtml `shouldSatisfy` Txt.isInfixOf ">下・右<"
+            rightHtml `shouldSatisfy` Txt.isInfixOf ">下・左<"
+            rightHtml `shouldSatisfy` Txt.isInfixOf "aria-label=\"下部（右手）\" title=\"下部（右手）\" aria-pressed=\"true\""
+            rightHtml `shouldSatisfy` Txt.isInfixOf "aria-label=\"上部（標準）\" title=\"上部（標準）\" aria-pressed=\"false\""
 
         it "supports M11 Phase 3b: datalist autocomplete, bulk export, multi-file import, trash bulk ops, and per-user extension prefs" $ do
             -- 1. Pure codecs: buildBulkExportSpec, selected_many decode, UserExtensionPrefs JSON roundtrip

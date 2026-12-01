@@ -2065,9 +2065,16 @@ body {
 
 .tt-display-setting-group {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.4rem;
   max-width: 100%;
+}
+
+@media (min-width: 900px) {
+  .tt-display-setting-group.tt-mobile-only {
+    display: none;
+  }
 }
 
 .tt-display-setting-label {

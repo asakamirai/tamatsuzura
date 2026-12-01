@@ -66,6 +66,7 @@ module TamaTsuzura.Client.App
     , shouldGuardUnload
     , isNarrowCompactActive
     , isExtQuickBarExpanded
+    , isMobileBottomToolbarActive
     , buildListQueryFromFilter
     , hasActiveFilters
     , buildEditorSyncPayload
@@ -208,6 +209,7 @@ import           TamaTsuzura.Client.OfflineSync
     , EditorFontSize(..)
     , ExtQuickBarMode(..)
     , LayoutDensity(..)
+    , MobileToolbarPosition(..)
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
@@ -1239,6 +1241,8 @@ data ClientAction
       -- ^ エディタ文字サイズの変更
     | SetLayoutDensity !LayoutDensity
       -- ^ UI レイアウト密度 (自動・標準・コンパクト) の変更
+    | SetMobileToolbarPosition !MobileToolbarPosition
+      -- ^ スマートフォン狭幅向けエディタ操作バー配置 (上部・下部右手・下部左手) の変更
     | ToggleMdHelperBar
       -- ^ Markdown 入力補助バーの展開・折りたたみ切替
     | ToggleExtQuickBar
@@ -2265,6 +2269,13 @@ isExtQuickBarExpanded state = case state.displaySettings.extQuickBarMode of
     ExtQuickBarExpanded  -> True
     ExtQuickBarCollapsed -> False
     ExtQuickBarAuto      -> not (isNarrowCompactActive state)
+
+-- | 現在のビューポート幅と表示設定から、スマートフォン向け下部固定操作バーを適用するか判定する。
+-- PC 広幅 (@>= 900px@) では設定値にかかわらず常に @False@ を返し、従来レイアウトを維持する。
+isMobileBottomToolbarActive :: ClientState -> Bool
+isMobileBottomToolbarActive state =
+    (state.isNarrowViewport || state.isCompactViewport)
+        && state.displaySettings.mobileToolbarPosition /= ToolbarTop
 
 -- | 現在のフィルタ状態から @GET /api/documents@ 用の検証済み 'DocumentListQuery' を構築する。
 buildListQueryFromFilter :: FilterState -> Either ValidationError DocumentListQuery
@@ -3602,6 +3613,7 @@ mayAffectPreview action = case action of
     SetThemeMode{}                        -> False
     SetEditorFontSize{}                   -> False
     SetLayoutDensity{}                    -> False
+    SetMobileToolbarPosition{}            -> False
     ToggleMdHelperBar                     -> False
     ToggleExtQuickBar                     -> False
     ToggleMetadataPanel                   -> False
@@ -3934,6 +3946,12 @@ updateClientCore env action = case action of
         st <- get
         let nextDs :: DisplaySettings
             nextDs = st.displaySettings { layoutDensity = nextDensity }
+        modify (\ s -> s { displaySettings = nextDs })
+        io_ (env.offlineStore.saveDisplaySettings nextDs)
+    SetMobileToolbarPosition nextPos -> do
+        st <- get
+        let nextDs :: DisplaySettings
+            nextDs = st.displaySettings { mobileToolbarPosition = nextPos }
         modify (\ s -> s { displaySettings = nextDs })
         io_ (env.offlineStore.saveDisplaySettings nextDs)
     ToggleMdHelperBar -> do

@@ -84,7 +84,10 @@ function normalizeDisplaySettings(raw) {
   const extQuickBarMode = raw && (raw.extQuickBarMode === "auto" || raw.extQuickBarMode === "expanded" || raw.extQuickBarMode === "collapsed")
     ? raw.extQuickBarMode
     : "auto";
-  return { theme, fontSize, layoutDensity, mdHelperCollapsed, extQuickBarMode };
+  const mobileToolbarPosition = raw && (raw.mobileToolbarPosition === "top" || raw.mobileToolbarPosition === "bottom-right" || raw.mobileToolbarPosition === "bottom-left")
+    ? raw.mobileToolbarPosition
+    : "top";
+  return { theme, fontSize, layoutDensity, mdHelperCollapsed, extQuickBarMode, mobileToolbarPosition };
 }
 
 function applyDisplaySettingsToDom(settings) {
@@ -96,6 +99,7 @@ function applyDisplaySettingsToDom(settings) {
   document.documentElement.dataset.theme = normalized.theme;
   document.documentElement.dataset.fontSize = normalized.fontSize;
   document.documentElement.dataset.layoutDensity = normalized.layoutDensity;
+  document.documentElement.dataset.mobileToolbar = normalized.mobileToolbarPosition;
   updateThemeColorMeta(normalized.theme);
 }
 

@@ -615,6 +615,20 @@ data UiMessages = UiMessages
       -- ^ レイアウト密度「標準」ラベル
     , displayDensityCompact      :: !Text
       -- ^ レイアウト密度「コンパクト」ラベル
+    , displayMobileToolbarLabel  :: !Text
+      -- ^ スマートフォン操作バー配置設定ラベル
+    , displayToolbarTop          :: !Text
+      -- ^ 操作バー配置「上部」の短縮ボタンラベル
+    , displayToolbarTopFull      :: !Text
+      -- ^ 操作バー配置「上部（標準）」の完全名 (aria-label / title)
+    , displayToolbarBottomRight  :: !Text
+      -- ^ 操作バー配置「下部（右手）」の短縮ボタンラベル
+    , displayToolbarBottomRightFull :: !Text
+      -- ^ 操作バー配置「下部（右手）」の完全名 (aria-label / title)
+    , displayToolbarBottomLeft   :: !Text
+      -- ^ 操作バー配置「下部（左手）」の短縮ボタンラベル
+    , displayToolbarBottomLeftFull :: !Text
+      -- ^ 操作バー配置「下部（左手）」の完全名 (aria-label / title)
     , actionToggleMdHelper       :: !Text
       -- ^ Markdown 入力補助バー開閉ボタンの通常ラベル
     , actionShowMdHelper         :: !Text
@@ -1317,6 +1331,13 @@ jaMessages = UiMessages
     , displayDensityAuto         = "自動"
     , displayDensityStandard     = "標準"
     , displayDensityCompact      = "コンパクト"
+    , displayMobileToolbarLabel  = "操作バー"
+    , displayToolbarTop          = "上部"
+    , displayToolbarTopFull      = "上部（標準）"
+    , displayToolbarBottomRight  = "下・右"
+    , displayToolbarBottomRightFull = "下部（右手）"
+    , displayToolbarBottomLeft   = "下・左"
+    , displayToolbarBottomLeftFull = "下部（左手）"
     , actionToggleMdHelper       = "補助"
     , actionShowMdHelper         = "Markdown 入力補助を表示"
     , actionHideMdHelper         = "Markdown 入力補助を折りたたむ"
