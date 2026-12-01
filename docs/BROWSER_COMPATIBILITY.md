@@ -22,9 +22,9 @@
 ### 2-1. ソフトキーボード展開時のビューポート挙動（`interactive-widget=resizes-content` 非対応・`visualViewport.offsetTop`）
 - **現象**: iOS Safari は `<meta name="viewport" content="..., interactive-widget=resizes-content">` をサポートしておらず、ソフトキーボード展開時にレイアウトビューポートを縮小せず、ビジュアルビューポートのみを縮小・パンします（`window.visualViewport.offsetTop > 0` が発生）。
 - **実装上の配慮**:
-  - `src/client/web/browser-bridge.js` で `window.visualViewport` の `resize` / `scroll` イベントを監視し、`--tt-viewport-height`・`--tt-viewport-offset-top`・`data-vv-offset`・`data-keyboard-open` を追従更新しています。
-  - モバイル幅（`<900px`）の編集画面でソフトキーボード展開中は、ヘッダおよびステータスバーを一時的に折りたたみ、編集領域（`.tt-workspace`）の最小高さを確保しつつ `.tt-editor-shell` を縦スクロール可能とすることで領域崩壊を防いでいます。
-- **残存する制約**: ピンチズーム操作直後やキーボードの高速な開閉時に、OS 側のビューポート通知タイミングにより 1〜数フレーム程度のレイアウト追従遅延が生じる場合があります。
+  - `src/client/web/browser-bridge.js` で `window.visualViewport` の `resize` / `scroll` イベントを監視し、`--tt-viewport-height`・`--tt-viewport-offset-top`・`data-vv-offset`・`data-keyboard-open`・`data-keyboard-target`（CodeMirror 本文フォーカス識別）を追従更新しています。
+  - モバイル幅（`<900px`）の編集画面でソフトキーボード展開中は、ヘッダおよびステータスバーを一時的に折りたたみ、編集領域（`.tt-workspace`）の最小高さを確保しつつ縦スクロール可能とすることで領域崩壊を防いでいます。スマートフォン操作バー配置で下部（右手／左手）を選択している場合は、CodeMirror 本文フォーカスかつ編集可能コンテキスト時に限り画面最下段固定ドック（`.tt-editor-bottom-dock`）をキーボード直上の 1 行アクセサリバーへ集約します。
+- **残存する制約**: ピンチズーム操作直後やキーボードの高速な開閉時に、OS 側のビューポート通知タイミングにより 1〜数フレーム程度のレイアウト追従遅延（下部固定ドック／1 行アクセサリバー追従を含む）が生じる場合があります。
 
 ### 2-2. IndexedDB / Cache Storage の 7 日間自動削除（ITP / Script-Writable Storage Eviction）
 - **現象**: Safari（特に通常ブラウザタブでの利用時）では、7 日間以上ユーザーが当該サイトへ直接操作を行わない場合、IndexedDB（未保存ドラフト・オフライン文書キャッシュ・未同期保存キュー `pendingSaves`）および Service Worker のキャッシュが OS 側で自動削除されることがあります。
