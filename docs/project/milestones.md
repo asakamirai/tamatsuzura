@@ -474,3 +474,52 @@
     - 既存 E2E テスト（コマンドパレット起動や補助バー挙動を含む spec 群）との整合確認・更新、およびローカル Warp サーバに対する Playwright E2E 全件実行でリグレッションなしを確認
     - `docs/MANUAL_TESTS.md`（新規ショートカット検証手順追加および既存 `Ctrl+K` / `Cmd+K` 言及の `Ctrl+Shift+P` / `Cmd+Shift+P` 同期更新）・`docs/LIVE_TESTS.md`・`docs/BROWSER_COMPATIBILITY.md`（2-7 のコマンドパレット移行および `Cmd+[`/`Cmd+]`・`Ctrl+Shift+P` 等のブラウザ予約キー制約追記）・`docs/project/features.md`・`docs/project/backlog.md`（L33 の「対応予定」→「実装済み」更新）・`docs/project/history/M30.md`・`docs/PROJECT.md` を同期更新
 - **完了条件**: PC 広幅および狭幅画面（物理キーボード利用環境）の双方において、Google ドキュメント標準ベースのキーボードショートカット（保存・Undo／Redo・検索／置換・太字／斜体／取り消し線／コード／リンク・見出し 0〜6・番号付き／箇条書き／チェックリスト・引用・字下げ／字上げ・ルビ／傍点・プレビュー切替・コマンドパレット `Mod+Shift+P`・ショートカット一覧ヘルプ `Mod+/`）が、OS（Windows/Linux・macOS）・キーボード配列差異（JIS `[`/`]`・macOS `Option` 併用含む）や IME 変換中・非編集状態・プレーンテキスト文書を適切に保護しながら動作し、Markdown 装飾のトグル／スマート切替が既存補助バーボタンとも統一され、ショートカット一覧モーダルおよびボタン `title` による発見性と合わせて、`scripts/check.sh` 組み込み済みの自動テスト（Haskell 単体テスト＋JS 単体テスト）および Playwright E2E・`docs/MANUAL_TESTS.md` で一貫して検証できること。
+
+---
+
+## M31: PC ブラウザ向けショートカットキーのカスタマイズ対応
+- **目的**: 主に PC ブラウザでの執筆効率を高めるため、M30 で整備した標準キーボードショートカット（30 操作）および同梱 Haskell 拡張コマンドに対するキー割り当てを、ユーザーがブラウザ上で自由にカスタマイズ（変更・無効化・個別／一括リセット）できる機能を提供する。**ただし、既存機能の性能（数 MB 文書での打鍵応答・起動時間・Wasm/JS サイズ）や利便性（通常文字入力・IME・ブラウザ標準操作・CodeMirror 6 編集・モバイル UI の簡潔さ）が大きく低下すると判明した場合は本マイルストーンを破棄（中止）する**ことを前提とし、Phase 1 でベースライン実測・客観的な影響評価および Go/No-Go 判定を経てから実装へ進む。
+- **前提・制約**:
+  - **破棄（Go/No-Go）ゲート基準（Phase 1 完了時にユーザーと合意）**: 以下のいずれかに該当する場合は実装へ進まず、評価結果と理由を文書化したうえで本マイルストーンを破棄（またはスコープ再調整）する。
+    1. **性能・サイズ劣化**: 通常打鍵ごとの JS↔Wasm 往復が発生する、数 MB 文書での打鍵応答が目立って低下する、または Phase 1 の実測ベースラインに対して本番最適化 Wasm バイナリ／JS バンドルサイズが合意済み許容増分を大きく超過する。
+    2. **編集・入力の安全性劣化**: 単一文字入力・IME 変換中・`<input>`/`<textarea>`・CodeMirror 組み込みキーバインド（`defaultKeymap` / `historyKeymap` / `filteredSearchKeymap` / `indentWithTab` 等）や OS／ブラウザ標準操作と不整合・二重発火・旧キー残留発火を起こし、安全な制御が困難になる。
+    3. **UI・モバイル利便性の劣化**: 既存の「ショートカット一覧」モーダルの閲覧性や、スマートフォン狭幅 UI（ヘッダ・ツールバー・表示設定バー等）の省スペース性・操作性を大きく損なう。
+  - **カスタマイズ対象・パッケージ境界・キー制約**:
+    - 対象は M30 標準ショートカット 30 操作（`TamaTsuzura.Client.Shortcuts.ShortcutId` 全件）および同梱 Haskell 拡張コマンド（有効な拡張コマンドへ任意キーを割り当て可能）とする。`src/client/tamatsuzura-client.cabal` の依存境界に従い、`client-core`（`TamaTsuzura.Client.Shortcuts` 等）は `tamatsuzura-extensions` へ依存させず、`TamaTsuzura.ExtensionApi` の抽象識別子（`ExtensionId` / `CommandId`）および実行時 `extensionCatalog` 駆動で扱う。
+    - 単一キーコード（修飾キー＋主キー、例: `Mod+Shift+K` 等）を対象とし、Emacs 風の 2 ストローク連続入力は複雑化・入力遅延回避のため本マイルストーンの対象外（[backlog.md](./backlog.md) 管理）とする。複数キー既定バインドを持つ 7 操作（`ScRedo`・`ScReplace`・`ScFindNext`・`ScFindPrevious`・`ScStrikethrough`・`ScIndentMore`・`ScIndentLess`）を変更／無効化した際のエイリアス扱い、および特殊キー（`Tab` / `Shift+Tab` / `F1`–`F12` 等）の録音許可境界は Phase 1 で仕様確定する。
+    - 通常文字入力や基本操作を破壊する修飾なし文字キー・`Enter`・`Backspace`・`Space`・`Escape` 単独・OS 必須操作（`Mod+C`/`V`/`X`/`A` 等）などの危険な割り当ては検証で拒否または安全ガードし、他操作とのキー重複時は明確な警告と解決導線（上書き／キャンセル等）を提供する。
+    - `ScShortcutsHelp` 自体が無効化・誤変更されても、ヘッダ内メニュー `≡` →「ショートカット」から必ずモーダルを再オープンして個別／一括リセットできる復帰導線を保証する。
+    - 未カスタマイズ状態（既定値）では現行 M30 の挙動・性能・表示を 100% 維持する。
+  - **実行性能・アーキテクチャ方針**:
+    - 数 MB 文書での M14 性能方針を維持するため、打鍵ごとの Wasm 往復は行わず、確定済みのキーマップを JS 側（`src/client/web/editor-entry.js`）へ同期して事前構築済みディスパッチテーブルで $O(1)$ ルックアップする設計を基本とする（拡張コマンドのカスタムショートカットのみ、キー一致時に既存 `EditorEvent` 経由で Wasm 側の拡張実行処理へ通知する）。
+    - CodeMirror 組み込みキーバインド（`defaultKeymap`・`historyKeymap`・`filteredSearchKeymap`・`indentWithTab` 等）との衝突・二重発火・**変更または無効化した旧既定キー（`Mod-z`・`Mod-i`・`Tab`・`Mod-]`/`Mod-[` 等）の残留発火**を防ぐため、`guardKeymap`（および必要に応じ組み込みキーマップフィルタ）を `Compartment` で動的に再構成する。
+    - OS 別修飾キー（Win/Linux `Ctrl`・macOS `Cmd`）、JIS/US 配列差異（`[`/`]` の `event.key` 判定等）、macOS `Option` 記号化および `AltGraph` 保護は M30 の方針を継承する。
+  - **保存先とスコープ**:
+    - 設定の保存先はブラウザローカル（`localStorage` または既存のユーザー別 IndexedDB、アカウント分離要否・起動時同期性を踏まえて Phase 1 で最適方式を確定）とし、サーバ API・SQLite スキーマは変更せず、オフライン状態でも完全に動作させる。
+    - 複数端末間でのショートカット設定のサーバ側同期は本マイルストーンの対象外とし、[backlog.md](./backlog.md) で管理する。
+  - **UI 方針（PC 主軸・モバイル非圧迫）**:
+    - 既存の「ショートカット一覧」モーダル（`Mod+/` およびヘッダ内メニュー `≡`）に、キー録音（押下したキー組み合わせを自動記録）・変更・無効化・個別リセット・すべて既定に戻す操作を統合する。キー録音中は `browser-bridge.js` のモーダル `Escape`（閉鎖）/`Tab`（フォーカストラップ）ハンドラおよび `editor-entry.js` の `ScShortcutsHelp` トグル閉鎖と協調し、録音キャンセル意図の `Escape` でモーダル全体が閉じないよう安全に制御する。
+    - スマートフォン狭幅／タッチ環境では従来の閲覧用一覧表示を主軸とし、ヘッダ・ツールバー・表示設定バーへ余分な操作を追加せずモバイル UI を圧迫しない構成とする。
+    - カスタマイズ後のキー表記は、ショートカット一覧モーダルに加えてボタン `title` ツールチップ・エディタプレースホルダー・コマンドパレット表示へ一貫して反映する（既存アクセシビリティ／E2E 互換の `aria-label`・表示テキストは変更しない）。対象操作が無効化（キー未割当）された場合は、`formatTitleWithShortcut`（空括弧の抑止）および `formatEditorPlaceholder`（該当案内片の省略等）で自然な文言へ安全にフォールバックする。
+- **作業項目**:
+  - **Phase 1（ベースライン実測・影響評価・技術設計・Go/No-Go 判定）**:
+    - 現行コード（`TamaTsuzura.Client.Shortcuts`・`src/client/web/editor-entry.js`・`src/client/web/browser-bridge.js`・`TamaTsuzura.Client.View`・`TamaTsuzura.Client.App`・`TamaTsuzura.Client.ExtensionRegistry`）の精査と現行ベースライン値（本番最適化 Wasm バイナリ・`editor-bridge.js`・`browser-bridge.js` サイズおよびキー処理負荷）の実測に基づき、以下をまとめた影響評価・設計案を作成する：
+      - キー表現モデル（正規化キー仕様、OS 別 `Mod` 抽象化・JIS/US・macOS `Option`・`AltGraph` の扱い、複数キー既定 7 操作の変更／無効化仕様、特殊キー `Tab`/`F1`–`F12` の録音許可境界、禁止キーおよび重複競合の解決ルール）
+      - 拡張コマンド向けバインド識別子（`client-core` 非依存境界を維持した `ExtensionId` + `CommandId` 表現、無効化・未存在コマンドへの安全フォールバック、読み取り専用／フォーマット別ガード）
+      - 性能・サイズ・互換性評価（JS 側 $O(1)$ ディスパッチ、変更・無効化時の旧既定キー残留を防ぐ動的 `guardKeymap`／組み込みキーマップ `Compartment` 設計、キー録音中の `browser-bridge.js` モーダル `Escape`/`Tab` および `ScShortcutsHelp` 協調制御、数 MB 文書打鍵性能への影響、ベースラインに対する Wasm／JS サイズ許容増分の定量基準）
+      - ローカル保存先比較（`localStorage` vs ユーザー別 IndexedDB、アカウント切替・マルチタブ整合、後方互換スキーマ）および既存ショートカット一覧モーダルへの編集 UI 統合案（PC キー録音 UX・無効化時空キー表記フォールバック・`ScShortcutsHelp` 復帰導線・モバイル非圧迫方針）
+    - 定量・定性の破棄基準に照らした Go / No-Go 判定案をユーザーへ提示して合意する（破棄決定時は結論と理由を `docs/project/history/M31.md` および `docs/project/backlog.md` へ記録し、`docs/PROJECT.md` の M31 状態を `破棄`＋完了記録リンクへ同期してクローズする）。
+  - **Phase 2（カスタムキーマップデータモデル・検証ロジック・永続化・JS ディスパッチ基盤）**:
+    - `TamaTsuzura.Client.Shortcuts`（および必要に応じ `TamaTsuzura.Client.OfflineSync`・`TamaTsuzura.Client.EditorBridge`・`TamaTsuzura.Client.I18n`、`client-core` の `tamatsuzura-extensions` 非依存境界を維持）へ、カスタムキー表現型・標準 30 操作＋拡張コマンド統合ターゲット型・禁止キー／重複競合バリデーション・既定値とのオーバーライド合成（複数キー既定操作の置換／無効化／個別・一括リセット）・後方互換 JSON シリアライズ／デシリアライズ・ボタン `title` およびプレースホルダーの動的キー表記解決（無効化時の安全フォールバック含む）を実装
+    - `src/client/web/browser-bridge.js`（ローカル永続化・フォールバック、およびキー録音中のモーダル `Escape`/`Tab` 協調制御）および `src/client/web/editor-entry.js`（JS 側純粋キー正規化モジュール・$O(1)$ ディスパッチテーブル・旧既定キー残留を防ぐ動的 `guardKeymap`／組み込みキーマップ `Compartment`・キー録音中の通常ショートカットおよび `ScShortcutsHelp` 抑止・拡張コマンド起動イベント通知）を実装し、既定／カスタム双方で M30 の全ガード（IME・ネイティブ入力欄・読み取り専用・プレーンテキスト・`ModePreview`・モーダル・サイドパネル・非表示エディタ）を維持
+    - `scripts/test.sh` および `src/client/web/package.json` を `src/client/web/*.test.mjs` 一括実行へ更新して統合し、`src/client/test/Spec.hs` および `src/client/web/*.test.mjs` で、キー正規化・禁止キー拒否・重複検出・JIS/US・macOS `Option`・複数キー既定操作の変更/無効化・旧キー非発火・リセット・空キー表記フォールバック・拡張コマンドバインド・旧データ互換を網羅検証
+  - **Phase 3（ショートカット一覧モーダルへの編集 UI 統合・拡張連携・表示反映）**:
+    - `TamaTsuzura.Client.App`・`TamaTsuzura.Client.View`・`TamaTsuzura.Client.I18n`・`src/client/web/styles.css` を更新し、既存のショートカット一覧モーダル（`Mod+/`・ヘッダメニュー `≡`）へ PC 向けの編集 UI（キー録音入力と `Escape` 録音キャンセル、重複時の警告・上書き／キャンセル確認、無効化、個別リセット、全リセット、同梱拡張コマンドセクション、変更済み表示等）を統合（狭幅モバイル・タッチ環境では既存閲覧性を維持し UI を圧迫しないこと）
+    - カスタム割り当てをボタン `title`・エディタプレースホルダー・コマンドパレットのキー表記へ即時反映（無効化時の空キーフォールバック含む）し、拡張コマンドへのカスタムショートカット実行（無効拡張・読み取り専用・フォーマット不一致ガードおよび未同期本文フラッシュ連携）および `ScShortcutsHelp` 無効化時のヘッダメニュー復帰導線を接続
+    - `src/client/test/Spec.hs` へ UI 状態遷移（キー録音・キャンセル・重複確認・上書き・無効化・個別／全リセット・拡張コマンド実行・動的 `title`/プレースホルダー反映・モバイル表示整合）の単体テストを追加
+  - **Phase 4（性能／サイズ再計測・Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - 本番最適化済み Wasm バイナリサイズ・JS バンドルサイズ・数 MB 文書相当での打鍵応答への影響を再計測し、Phase 1 で合意した実測ベースライン・定量基準から大きく劣化していないことを最終確認（重大な劣化が確認された場合は修正または破棄判断をユーザーへ報告）
+    - `e2e/` へカスタムショートカット総合 E2E テストを追加（PC 広幅での標準ショートカット変更・旧キー非発火＆新キー発火・CodeMirror 組み込み重複キーの変更/無効化・重複警告＆上書き・キー録音中 `Escape` キャンセル・無効化・拡張コマンドへのキー割り当て＆実行・個別／一括リセット・リロード永続化・ボタン `title` 反映・`ScShortcutsHelp` 変更/無効化後のメニュー復帰確認、および狭幅モバイル 360×640 での非圧迫・既存機能無劣化の検証）
+    - ローカル Warp サーバに対する Playwright E2E 全件（既存 `01`〜`10` 含む）を実行しリグレッションなしを確認
+    - `docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/BROWSER_COMPATIBILITY.md`・`docs/project/features.md`・`docs/project/backlog.md`・`docs/project/history/M31.md`・`docs/PROJECT.md` を同期更新
+- **完了条件**: Phase 1 のベースライン実測・影響評価に基づき Go 判定が得られた場合、PC ブラウザ（および物理キーボード環境）で既存のショートカット一覧モーダルから M30 標準ショートカット 30 操作および同梱 Haskell 拡張コマンドのキー割り当てを変更・無効化・個別／一括リセットしてローカル永続化でき、重複検出・禁止キー保護・旧既定キー残留を防ぐ動的 `guardKeymap`・録音中モーダル協調制御・IME／非編集状態ガード・ツールチップ／プレースホルダー（無効化フォールバック含む）／コマンドパレット表記連動・ヘッダメニューからの復帰導線が一貫して動作し、かつ既存機能の性能・Wasm/JS サイズ・モバイル UI 利便性を大きく損なわないことが、自動テスト（Haskell 単体テスト＋JS 単体テスト＋Playwright E2E）および `docs/MANUAL_TESTS.md` で検証できること（なお、Phase 1 の評価または実装検証で既存機能の性能・利便性が大きく低下すると判明し破棄に合意した場合は、その評価結果と破棄理由を `docs/project/history/M31.md`・`docs/project/backlog.md` へ記録し、`docs/PROJECT.md` の状態を `破棄` へ同期してクローズすること）。
