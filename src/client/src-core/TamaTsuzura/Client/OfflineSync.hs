@@ -30,12 +30,21 @@ module TamaTsuzura.Client.OfflineSync
     , DisplaySettings(..)
     , defaultDisplaySettings
     , UserExtensionPrefs(..)
+    , DocumentCursorPosition(..)
+    , maxStoredCursorPositions
+    , normalizeScrollTop
+    , clampCursorOffsetToBody
+    , clampCursorPositionToBody
+    , filterCursorPositionsForUser
+    , renameCursorPositionInMap
     , OfflineStore(..)
       -- * 純粋な JSON シリアライズ / デシリアライズ
     , encodeDisplaySettingsJson
     , decodeDisplaySettingsJson
     , encodeUserExtensionPrefsJson
     , decodeUserExtensionPrefsJson
+    , encodeDocumentCursorPositionJson
+    , decodeDocumentCursorPositionListJson
     , encodeCachedAuthProfileJson
     , decodeCachedAuthProfileJson
     , encodeCachedDocumentJson
@@ -81,12 +90,15 @@ module TamaTsuzura.Client.OfflineSync
     , tabSyncEventsSub
     , viewportNarrowSub
     , viewportCompactSub
+    , coarsePointerSub
     ) where
 
 import           Control.Applicative           ((<|>))
 import           Data.Aeson                    (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson                    as Aeson
+import qualified Data.Aeson.Types              as AesonTypes
 import qualified Data.ByteString.Lazy          as LazyBS
+import qualified Data.Char                     as Char
 import           Data.Either                   (fromRight)
 import           Data.List                     (sortOn)
 import           Data.Map.Strict               (Map)
@@ -767,6 +779,149 @@ decodeUserExtensionPrefsJson rawJson =
             ]
         }
 
+-- | IndexedDB のカーソル位置ストアで保持する最大レコード件数 (LRU 追い出し上限)。
+-- 起動時の省メモリ方針 (M14) に従い、古い文書の記録が無制限に肥大化するのを防ぐ。
+maxStoredCursorPositions :: Int
+maxStoredCursorPositions = 500
+
+-- | 文書ごとの最後のカーソル位置およびエディタ内スクロール位置。
+-- 同一ブラウザ上の別ユーザーへの情報漏洩および @local-*@ 仮 ID 衝突を防ぐため、
+-- 所有者 ID ('ownerId') と文書 ID ('docId') の組で識別する。
+data DocumentCursorPosition = DocumentCursorPosition
+    { ownerId      :: !UserId
+      -- ^ 所有者ユーザー ID
+    , docId        :: !DocumentId
+      -- ^ 対象文書 ID
+    , cursorOffset :: !Int
+      -- ^ CodeMirror 6 準拠の UTF-16 文字オフセット (0 以上)
+    , scrollTop    :: !Int
+      -- ^ エディタ内スクロール位置 (px、0 以上)
+    , updatedAt    :: !UTCTime
+      -- ^ 最終更新日時 (UTC、LRU 上限整理用)
+    } deriving (Eq, Show)
+
+instance ToJSON DocumentCursorPosition where
+    toJSON pos = Aeson.object
+        [ "ownerId"      Aeson..= pos.ownerId
+        , "docId"        Aeson..= pos.docId
+        , "cursorOffset" Aeson..= max 0 pos.cursorOffset
+        , "scrollTop"    Aeson..= max 0 pos.scrollTop
+        , "updatedAt"    Aeson..= pos.updatedAt
+        ]
+
+parseNonNegativeIntField :: Aeson.Object -> Aeson.Key -> AesonTypes.Parser Int
+parseNonNegativeIntField obj key = do
+    mVal <- obj Aeson..:? key
+    pure $ case mVal of
+        Just val -> case Aeson.fromJSON val of
+            Aeson.Success (d :: Double)
+                | isNaN d || isInfinite d -> 0
+                | d <= 0                  -> 0
+                | d >= 1.0e8              -> 100000000
+                | otherwise               -> round d
+            Aeson.Error _ -> 0
+        Nothing -> 0
+
+instance FromJSON DocumentCursorPosition where
+    parseJSON = Aeson.withObject "DocumentCursorPosition" $ \ obj ->
+        DocumentCursorPosition
+            <$> obj Aeson..: "ownerId"
+            <*> obj Aeson..: "docId"
+            <*> parseNonNegativeIntField obj "cursorOffset"
+            <*> parseNonNegativeIntField obj "scrollTop"
+            <*> obj Aeson..: "updatedAt"
+
+-- | エディタ内スクロール位置 (px) を 0 以上へ正規化する。
+normalizeScrollTop :: Int -> Int
+normalizeScrollTop = max 0
+
+-- | 指定された UTF-16 オフセットを文書本文の範囲 @[0, doc.length]@ へ安全にクランプする。
+-- CodeMirror 6 と同様に改行コード (@CRLF@ / @CR@) を @LF@ 1 単位として扱い、
+-- サロゲートペア (BMP 外文字・絵文字等) の中央に落ちた場合は直前の文字境界へ丸めて文字破壊を防ぐ。
+clampCursorOffsetToBody :: Text -> Int -> Int
+clampCursorOffsetToBody body rawOffset
+    | rawOffset <= 0 = 0
+    | otherwise      = go 0 body
+  where
+    go :: Int -> Text -> Int
+    go !acc remTxt = case Txt.uncons remTxt of
+        Nothing -> acc
+        Just (ch, rest)
+            | acc >= rawOffset -> acc
+            | ch == '\r' ->
+                let nextRest :: Text
+                    nextRest = case Txt.uncons rest of
+                        Just ('\n', afterLf) -> afterLf
+                        _                    -> rest
+                in  go (acc + 1) nextRest
+            | otherwise ->
+                let unitWidth :: Int
+                    unitWidth = if Char.ord ch > 0xFFFF then 2 else 1
+                in  if acc + unitWidth > rawOffset
+                        then acc
+                        else go (acc + unitWidth) rest
+
+-- | 保存済みカーソル・スクロール位置を現在の本文長へ安全にクランプ・正規化する。
+clampCursorPositionToBody :: Text -> DocumentCursorPosition -> DocumentCursorPosition
+clampCursorPositionToBody body pos = pos
+    { cursorOffset = clampCursorOffsetToBody body pos.cursorOffset
+    , scrollTop    = normalizeScrollTop pos.scrollTop
+    }
+
+-- | 読み込んだカーソル位置レコード一覧から指定ユーザーの所有分のみを抽出し、
+-- 文書 ID マップへ変換する (同一文書が重複していた場合は 'updatedAt' が新しい方を優先する)。
+filterCursorPositionsForUser :: UserId -> [DocumentCursorPosition] -> Map DocumentId DocumentCursorPosition
+filterCursorPositionsForUser uid =
+    foldl' step Map.empty
+  where
+    step :: Map DocumentId DocumentCursorPosition -> DocumentCursorPosition -> Map DocumentId DocumentCursorPosition
+    step acc pos
+        | pos.ownerId /= uid = acc
+        | otherwise          = Map.insertWith pickNewer pos.docId normalized acc
+      where
+        normalized :: DocumentCursorPosition
+        normalized = pos
+            { cursorOffset = max 0 pos.cursorOffset
+            , scrollTop    = normalizeScrollTop pos.scrollTop
+            }
+
+        pickNewer :: DocumentCursorPosition -> DocumentCursorPosition -> DocumentCursorPosition
+        pickNewer candidate existing =
+            if candidate.updatedAt >= existing.updatedAt then candidate else existing
+
+-- | オフライン作成文書 (@local-*@) の正規 ID 昇格時に、メモリ上のカーソル位置マップのキーを付け替える。
+-- 指定ユーザー所有の旧 ID レコードのみを移行し、旧 ID エントリは削除する。
+renameCursorPositionInMap ::
+       UserId
+    -> DocumentId
+    -> DocumentId
+    -> Map DocumentId DocumentCursorPosition
+    -> Map DocumentId DocumentCursorPosition
+renameCursorPositionInMap uid oldDocId newDocId cursorMap
+    | oldDocId == newDocId = cursorMap
+    | otherwise = case Map.lookup oldDocId cursorMap of
+        Just pos | pos.ownerId == uid ->
+            let migrated :: DocumentCursorPosition
+                migrated = DocumentCursorPosition
+                    { ownerId      = pos.ownerId
+                    , docId        = newDocId
+                    , cursorOffset = pos.cursorOffset
+                    , scrollTop    = pos.scrollTop
+                    , updatedAt    = pos.updatedAt
+                    }
+            in  Map.insert newDocId migrated (Map.delete oldDocId cursorMap)
+        _ ->
+            cursorMap
+
+-- | 'DocumentCursorPosition' を IndexedDB 保存用 JSON テキストへエンコードする。
+encodeDocumentCursorPositionJson :: DocumentCursorPosition -> Text
+encodeDocumentCursorPositionJson =
+    TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode
+
+-- | JSFFI の @listCursorPositions()@ 応答 JSON をデコードする。
+decodeDocumentCursorPositionListJson :: Text -> Either Text [DocumentCursorPosition]
+decodeDocumentCursorPositionListJson = decodeStoreListJson "doc_cursor_positions"
+
 -- | 差し替え可能なオフラインキャッシュ・未同期保存キュー・競合退避ストア抽象。
 -- 本番 (Wasm) では IndexedDB ブリッジ ('browserOfflineStore') を使用し、
 -- 自動テストではインメモリモックを注入してオフライン編集・復帰自動同期・競合退避を検証する。
@@ -825,6 +980,20 @@ data OfflineStore = OfflineStore
       -- ^ 現在のビューポートがモバイル狭幅 (@max-width: 899px@) かを判定する
     , isViewportCompact           :: !(IO Bool)
       -- ^ 現在のビューポートが小型スマートフォン幅 (@max-width: 600px@) かを判定する
+    , isCoarsePointer             :: !(IO Bool)
+      -- ^ 現在の主入力装置がタッチ等の粗ポインタ (@pointer: coarse@) かを判定する
+    , listCursorPositions         :: !(UserId -> IO (Either Text [DocumentCursorPosition]))
+      -- ^ 指定ユーザー所有の文書別カーソル・スクロール位置一覧を読み込む
+    , putCursorPosition           :: !(DocumentCursorPosition -> IO ())
+      -- ^ 文書別カーソル・スクロール位置をデバウンス付きで IndexedDB へ永続化する
+    , flushCursorPosition         :: !(DocumentCursorPosition -> IO ())
+      -- ^ 文書別カーソル・スクロール位置をデバウンスを待たず即座に IndexedDB へ書き込む (文書切替・クローズ時)
+    , deleteCursorPosition        :: !(UserId -> DocumentId -> IO ())
+      -- ^ 指定文書のカーソル・スクロール位置レコードを削除する (完全削除時)
+    , renameCursorPosition        :: !(UserId -> DocumentId -> DocumentId -> IO ())
+      -- ^ オフライン作成文書の ID 昇格時にカーソル・スクロール位置レコードのキーを付け替える
+    , setActiveCursorContext      :: !(Maybe (UserId, DocumentId) -> IO ())
+      -- ^ @pagehide@ / @visibilitychange@ 時の同期回収対象となる現在表示中の @(ownerId, docId)@ 文脈を登録・解除する
     }
 
 -- | 'CachedAuthProfile' を JSFFI 送信用の UTF-8 JSON テキストへエンコードする。
@@ -1341,6 +1510,13 @@ noopOfflineStore = OfflineStore
     , broadcastTabEvent           = \ _ -> pure ()
     , isViewportNarrow            = pure False
     , isViewportCompact           = pure False
+    , isCoarsePointer             = pure False
+    , listCursorPositions         = \ _ -> pure (Right [])
+    , putCursorPosition           = \ _ -> pure ()
+    , flushCursorPosition         = \ _ -> pure ()
+    , deleteCursorPosition        = \ _ _ -> pure ()
+    , renameCursorPosition        = \ _ _ _ -> pure ()
+    , setActiveCursorContext      = \ _ -> pure ()
     }
 
 #ifdef WASM
@@ -1467,6 +1643,38 @@ foreign import javascript unsafe
 foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeViewportCompact === 'function') { globalThis.__tamatsuzuraOffline.subscribeViewportCompact($1); }"
     jsSubscribeViewportCompact :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.isCoarsePointer === 'function') ? globalThis.__tamatsuzuraOffline.isCoarsePointer() : false"
+    jsIsCoarsePointer :: IO Bool
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeCoarsePointer === 'function') { globalThis.__tamatsuzuraOffline.subscribeCoarsePointer($1); }"
+    jsSubscribeCoarsePointer :: JSVal -> IO ()
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listCursorPositions === 'function') { return await globalThis.__tamatsuzuraOffline.listCursorPositions($1); } return JSON.stringify({ ok: true, items: [] }); })()"
+    jsListCursorPositions :: JSVal -> IO JSVal
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putCursorPosition === 'function') { globalThis.__tamatsuzuraOffline.putCursorPosition($1); }"
+    jsPutCursorPosition :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.flushCursorPosition === 'function') { globalThis.__tamatsuzuraOffline.flushCursorPosition($1); }"
+    jsFlushCursorPosition :: JSVal -> IO ()
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deleteCursorPosition === 'function') { return await globalThis.__tamatsuzuraOffline.deleteCursorPosition($1, $2); } return JSON.stringify({ ok: true }); })()"
+    jsDeleteCursorPosition :: JSVal -> JSVal -> IO JSVal
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.renameCursorPosition === 'function') { return await globalThis.__tamatsuzuraOffline.renameCursorPosition($1, $2, $3); } return JSON.stringify({ ok: true }); })()"
+    jsRenameCursorPosition :: JSVal -> JSVal -> JSVal -> IO JSVal
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.setActiveCursorContext === 'function') { globalThis.__tamatsuzuraOffline.setActiveCursorContext($1, $2); }"
+    jsSetActiveCursorContext :: JSVal -> JSVal -> IO ()
 #endif
 
 -- | ブラウザの IndexedDB / ネットワーク状態ブリッジを用いる標準 'OfflineStore'。
@@ -1501,8 +1709,59 @@ browserOfflineStore = OfflineStore
     , broadcastTabEvent           = broadcastTabEventBrowser
     , isViewportNarrow            = jsIsViewportNarrow
     , isViewportCompact           = jsIsViewportCompact
+    , isCoarsePointer             = jsIsCoarsePointer
+    , listCursorPositions         = listCursorPositionsBrowser
+    , putCursorPosition           = putCursorPositionBrowser
+    , flushCursorPosition         = flushCursorPositionBrowser
+    , deleteCursorPosition        = deleteCursorPositionBrowser
+    , renameCursorPosition        = renameCursorPositionBrowser
+    , setActiveCursorContext      = setActiveCursorContextBrowser
     }
   where
+    listCursorPositionsBrowser :: UserId -> IO (Either Text [DocumentCursorPosition])
+    listCursorPositionsBrowser uid = do
+        uidVal  <- toJSVal (toText uid)
+        rawVal  <- jsListCursorPositions uidVal
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt of
+            Nothing     -> Left "JSFFI listCursorPositions returned a non-string value"
+            Just rawTxt -> decodeDocumentCursorPositionListJson rawTxt
+
+    putCursorPositionBrowser :: DocumentCursorPosition -> IO ()
+    putCursorPositionBrowser pos = do
+        val <- toJSVal (encodeDocumentCursorPositionJson pos)
+        jsPutCursorPosition val
+
+    flushCursorPositionBrowser :: DocumentCursorPosition -> IO ()
+    flushCursorPositionBrowser pos = do
+        val <- toJSVal (encodeDocumentCursorPositionJson pos)
+        jsFlushCursorPosition val
+
+    deleteCursorPositionBrowser :: UserId -> DocumentId -> IO ()
+    deleteCursorPositionBrowser uid docId = do
+        uidVal   <- toJSVal (toText uid)
+        docIdVal <- toJSVal (toText docId)
+        _        <- jsDeleteCursorPosition uidVal docIdVal
+        pure ()
+
+    renameCursorPositionBrowser :: UserId -> DocumentId -> DocumentId -> IO ()
+    renameCursorPositionBrowser uid oldDocId newDocId = do
+        uidVal   <- toJSVal (toText uid)
+        oldVal   <- toJSVal (toText oldDocId)
+        newVal   <- toJSVal (toText newDocId)
+        _        <- jsRenameCursorPosition uidVal oldVal newVal
+        pure ()
+
+    setActiveCursorContextBrowser :: Maybe (UserId, DocumentId) -> IO ()
+    setActiveCursorContextBrowser mCtx = case mCtx of
+        Nothing -> do
+            emptyVal <- toJSVal ("" :: Text)
+            jsSetActiveCursorContext emptyVal emptyVal
+        Just (uid, docId) -> do
+            uidVal   <- toJSVal (toText uid)
+            docIdVal <- toJSVal (toText docId)
+            jsSetActiveCursorContext uidVal docIdVal
+
     acquireSyncLockBrowser :: UserId -> IO Bool
     acquireSyncLockBrowser uid = do
         uidVal <- toJSVal (toText uid)
@@ -1708,4 +1967,18 @@ viewportCompactSub toAction sink _getModel = do
     jsSubscribeViewportCompact cb
 #else
 viewportCompactSub _toAction _sink _getModel = pure ()
+#endif
+
+-- | 主入力装置の粗ポインタ (@pointer: coarse@) の変化を購読する Miso Subscription。
+coarsePointerSub :: (Bool -> action) -> Sub model action
+#ifdef WASM
+coarsePointerSub toAction sink _getModel = do
+    cb <- asyncCallback1 $ \ rawVal -> do
+        mBool <- fromJSVal rawVal :: IO (Maybe Bool)
+        case mBool of
+            Just isCoarse -> sink (toAction isCoarse)
+            Nothing       -> pure ()
+    jsSubscribeCoarsePointer cb
+#else
+coarsePointerSub _toAction _sink _getModel = pure ()
 #endif

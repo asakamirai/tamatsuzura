@@ -2,7 +2,7 @@
 // Keeps browser-specific DOM / IndexedDB / Blob APIs isolated from Haskell (Miso) core logic.
 
 const DB_NAME = "tamatsuzura";
-const DB_VERSION = 4;
+const DB_VERSION = 5;
 const DRAFTS_STORE = "drafts";
 const CACHED_DOCS_STORE = "cached_docs";
 const PENDING_SAVES_STORE = "pending_saves";
@@ -10,9 +10,12 @@ const SYNC_CONFLICTS_STORE = "sync_conflicts";
 const AUTH_PROFILE_STORE = "auth_profile";
 const AUTH_PROFILE_KEY = "current";
 const USER_EXT_PREFS_STORE = "user_ext_prefs";
+const CURSOR_POSITIONS_STORE = "doc_cursor_positions";
 const DISPLAY_SETTINGS_STORAGE_KEY = "tamatsuzura_display_settings";
 const MAX_CACHED_DOCS_COUNT = 200;
 const MAX_CACHED_DOCS_BYTES = 24 * 1024 * 1024;
+const MAX_CURSOR_POSITIONS_COUNT = 500;
+const CURSOR_SAVE_DEBOUNCE_MS = 350;
 
 function estimateCachedDocBytes(rec) {
   const body = rec && rec.document && typeof rec.document.body === "string" ? rec.document.body : "";
@@ -514,6 +517,9 @@ function openTamatsuzuraDb() {
       }
       if (!db.objectStoreNames.contains(USER_EXT_PREFS_STORE)) {
         db.createObjectStore(USER_EXT_PREFS_STORE, { keyPath: "ownerId" });
+      }
+      if (!db.objectStoreNames.contains(CURSOR_POSITIONS_STORE)) {
+        db.createObjectStore(CURSOR_POSITIONS_STORE, { keyPath: ["ownerId", "docId"] });
       }
     };
 
@@ -1360,6 +1366,41 @@ function generateTabId() {
   return "tab-" + String(Date.now()) + "-" + String(Math.random()).slice(2, 10);
 }
 
+function cursorCompositeKey(ownerId, docId) {
+  return String(ownerId) + "\0" + String(docId);
+}
+
+function clampNonNegativeCursorInt(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) {
+    return 0;
+  }
+  return Math.min(100000000, Math.round(num));
+}
+
+function normalizeCursorRecord(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  if (typeof raw.ownerId !== "string" || raw.ownerId.length === 0) {
+    return null;
+  }
+  if (typeof raw.docId !== "string" || raw.docId.length === 0) {
+    return null;
+  }
+  const parsedMs = typeof raw.updatedAt === "string" ? Date.parse(raw.updatedAt) : NaN;
+  const updatedAt = Number.isFinite(parsedMs)
+    ? new Date(parsedMs).toISOString()
+    : new Date().toISOString();
+  return {
+    ownerId: raw.ownerId,
+    docId: raw.docId,
+    cursorOffset: clampNonNegativeCursorInt(raw.cursorOffset),
+    scrollTop: clampNonNegativeCursorInt(raw.scrollTop),
+    updatedAt,
+  };
+}
+
 class TamaTsuzuraOfflineStoreBridge {
   constructor() {
     this.tabId = generateTabId();
@@ -1369,14 +1410,23 @@ class TamaTsuzuraOfflineStoreBridge {
     this.syncLockRelease = null;
     this.syncLockKey = null;
     this.syncLockAttemptSeq = 0;
+    this.pendingCursorTimers = new Map();
+    this.pendingCursorRecords = new Map();
+    this.activeCursorContext = null;
     this.handleOnline = this.handleOnline.bind(this);
     this.handleOffline = this.handleOffline.bind(this);
     this.handlePageHide = this.handlePageHide.bind(this);
+    this.handleBeforeUnload = this.handleBeforeUnload.bind(this);
+    this.handleVisibilityChange = this.handleVisibilityChange.bind(this);
 
     if (typeof window !== "undefined") {
       window.addEventListener("online", this.handleOnline);
       window.addEventListener("offline", this.handleOffline);
       window.addEventListener("pagehide", this.handlePageHide);
+      window.addEventListener("beforeunload", this.handleBeforeUnload);
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", this.handleVisibilityChange);
     }
 
     if (typeof BroadcastChannel === "function") {
@@ -1398,7 +1448,18 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   handlePageHide() {
+    this.flushPendingCursorPositions();
     this.releaseSyncLock();
+  }
+
+  handleBeforeUnload() {
+    this.flushPendingCursorPositions();
+  }
+
+  handleVisibilityChange() {
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      this.flushPendingCursorPositions();
+    }
   }
 
   handleOnline() {
@@ -1594,6 +1655,32 @@ class TamaTsuzuraOfflineStoreBridge {
         callback(Boolean(mq.matches));
       } catch (err) {
         console.error("[tamatsuzura] Compact viewport listener failed:", err);
+      }
+    };
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", notify);
+      return () => mq.removeEventListener("change", notify);
+    }
+    return () => {};
+  }
+
+  isCoarsePointer() {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return false;
+    }
+    return window.matchMedia("(pointer: coarse)").matches;
+  }
+
+  subscribeCoarsePointer(callback) {
+    if (typeof callback !== "function" || typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return () => {};
+    }
+    const mq = window.matchMedia("(pointer: coarse)");
+    const notify = () => {
+      try {
+        callback(Boolean(mq.matches));
+      } catch (err) {
+        console.error("[tamatsuzura] Coarse pointer listener failed:", err);
       }
     };
     if (typeof mq.addEventListener === "function") {
@@ -2048,6 +2135,339 @@ class TamaTsuzuraOfflineStoreBridge {
       return JSON.stringify({ ok: true, prefs });
     } catch (err) {
       const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
+  setActiveCursorContext(ownerId, docId) {
+    if (typeof ownerId === "string" && ownerId.length > 0 && typeof docId === "string" && docId.length > 0) {
+      this.activeCursorContext = { ownerId, docId };
+    } else {
+      this.activeCursorContext = null;
+    }
+  }
+
+  captureLiveEditorCursorPosition() {
+    if (!this.activeCursorContext) {
+      return;
+    }
+    const { ownerId, docId } = this.activeCursorContext;
+    const editor =
+      typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
+    if (!editor) {
+      return;
+    }
+    try {
+      let live = null;
+      if (typeof editor.getLiveCursorState === "function") {
+        live = editor.getLiveCursorState(docId);
+      } else if (editor.view && editor.currentDocId === docId) {
+        live = {
+          cursorOffset: editor.view.state.selection.main.head,
+          scrollTop: editor.view.scrollDOM ? editor.view.scrollDOM.scrollTop : 0,
+        };
+      } else if (
+        editor.preservedMountState &&
+        editor.preservedMountState.docId === docId &&
+        editor.preservedMountState.state
+      ) {
+        live = {
+          cursorOffset: editor.preservedMountState.state.selection.main.head,
+          scrollTop: editor.preservedMountState.scrollTop || 0,
+        };
+      }
+      if (!live) {
+        return;
+      }
+      const record = normalizeCursorRecord({
+        ownerId,
+        docId,
+        cursorOffset: live.cursorOffset,
+        scrollTop: live.scrollTop,
+        updatedAt: new Date().toISOString(),
+      });
+      if (record) {
+        this.pendingCursorRecords.set(cursorCompositeKey(ownerId, docId), record);
+      }
+    } catch (err) {
+      console.error("[tamatsuzura] Failed to capture live editor cursor position:", err);
+    }
+  }
+
+  cancelPendingCursor(ownerId, docId) {
+    const key = cursorCompositeKey(ownerId, docId);
+    const timer = this.pendingCursorTimers.get(key);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.pendingCursorTimers.delete(key);
+    }
+    this.pendingCursorRecords.delete(key);
+  }
+
+  runCursorWriteTx(errorLabel, txBuilder) {
+    const startOnDb = (db) => {
+      // Open the IndexedDB transaction synchronously outside new Promise(...) so that
+      // InvalidStateError from a closing/stale resolvedDb throws synchronously to the caller
+      // and triggers handle reset + openTamatsuzuraDb() fallback, while also guaranteeing strict
+      // FIFO ordering across put / flush / delete / rename when resolvedDb is open.
+      const tx = db.transaction(CURSOR_POSITIONS_STORE, "readwrite");
+      const store = tx.objectStore(CURSOR_POSITIONS_STORE);
+      txBuilder(tx, store);
+      return new Promise((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error(`IndexedDB ${errorLabel} failed (doc_cursor_positions)`));
+        tx.onabort = () => reject(tx.error || new Error(`IndexedDB ${errorLabel} aborted (doc_cursor_positions)`));
+      });
+    };
+
+    if (resolvedDb) {
+      try {
+        return startOnDb(resolvedDb);
+      } catch (_syncErr) {
+        resolvedDb = null;
+        sharedDbPromise = null;
+      }
+    }
+    return openTamatsuzuraDb().then((db) => startOnDb(db));
+  }
+
+  persistCursorRecords(records, withEviction) {
+    if (!Array.isArray(records) || records.length === 0) {
+      return Promise.resolve();
+    }
+    return this.runCursorWriteTx("write", (_tx, store) => {
+      const protectedKeys = new Set();
+      for (const rec of records) {
+        store.put(rec);
+        protectedKeys.add(cursorCompositeKey(rec.ownerId, rec.docId));
+      }
+      if (withEviction) {
+        const countReq = store.count();
+        countReq.onsuccess = () => {
+          const total = typeof countReq.result === "number" ? countReq.result : 0;
+          if (total <= MAX_CURSOR_POSITIONS_COUNT) {
+            return;
+          }
+          const excess = total - MAX_CURSOR_POSITIONS_COUNT;
+          const evictable = [];
+          const cursorReq = store.openCursor();
+          cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (cursor) {
+              const item = cursor.value;
+              if (item && typeof item.ownerId === "string" && typeof item.docId === "string") {
+                const k = cursorCompositeKey(item.ownerId, item.docId);
+                if (!protectedKeys.has(k)) {
+                  const normalized = normalizeCursorRecord(item);
+                  evictable.push({
+                    ownerId: item.ownerId,
+                    docId: item.docId,
+                    stamp: normalized ? normalized.updatedAt : "",
+                  });
+                }
+              }
+              cursor.continue();
+              return;
+            }
+            evictable.sort((a, b) => (a.stamp < b.stamp ? -1 : a.stamp > b.stamp ? 1 : 0));
+            const victims = evictable.slice(0, excess);
+            for (const victim of victims) {
+              store.delete([victim.ownerId, victim.docId]);
+            }
+          };
+        };
+      }
+    }).catch((err) => {
+      console.error("[tamatsuzura] Failed to persist doc_cursor_positions:", err);
+    });
+  }
+
+  putCursorPosition(jsonStr) {
+    let parsed;
+    try {
+      parsed = JSON.parse(jsonStr);
+    } catch (_err) {
+      return;
+    }
+    const record = normalizeCursorRecord(parsed);
+    if (!record) {
+      return;
+    }
+    const key = cursorCompositeKey(record.ownerId, record.docId);
+    const existingTimer = this.pendingCursorTimers.get(key);
+    if (existingTimer !== undefined) {
+      clearTimeout(existingTimer);
+      this.pendingCursorTimers.delete(key);
+    }
+    this.pendingCursorRecords.set(key, record);
+
+    const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+    if (isHidden) {
+      this.pendingCursorRecords.delete(key);
+      this.persistCursorRecords([record], true);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      this.pendingCursorTimers.delete(key);
+      const latest = this.pendingCursorRecords.get(key);
+      if (!latest) {
+        return;
+      }
+      this.pendingCursorRecords.delete(key);
+      this.persistCursorRecords([latest], true);
+    }, CURSOR_SAVE_DEBOUNCE_MS);
+    this.pendingCursorTimers.set(key, timer);
+  }
+
+  flushCursorPosition(jsonStr) {
+    let parsed;
+    try {
+      parsed = JSON.parse(jsonStr);
+    } catch (_err) {
+      return;
+    }
+    const record = normalizeCursorRecord(parsed);
+    if (!record) {
+      return;
+    }
+    this.cancelPendingCursor(record.ownerId, record.docId);
+    this.persistCursorRecords([record], true);
+  }
+
+  flushPendingCursorPositions() {
+    this.captureLiveEditorCursorPosition();
+    if (this.pendingCursorRecords.size === 0) {
+      return;
+    }
+    const records = Array.from(this.pendingCursorRecords.values());
+    for (const timer of this.pendingCursorTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.pendingCursorTimers.clear();
+    this.pendingCursorRecords.clear();
+    // Skip LRU eviction scan during pagehide/beforeunload/visibilitychange so the
+    // synchronous IndexedDB put completes reliably before page teardown.
+    this.persistCursorRecords(records, false);
+  }
+
+  async listCursorPositions(ownerId) {
+    if (typeof ownerId !== "string" || ownerId.length === 0) {
+      return JSON.stringify({ ok: true, items: [] });
+    }
+    try {
+      const db = await openTamatsuzuraDb();
+      const items = await new Promise((resolve, reject) => {
+        const tx = db.transaction(CURSOR_POSITIONS_STORE, "readonly");
+        const store = tx.objectStore(CURSOR_POSITIONS_STORE);
+        const collected = [];
+        const req = store.openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) {
+            resolve(collected);
+            return;
+          }
+          const normalized = normalizeCursorRecord(cursor.value);
+          if (normalized && normalized.ownerId === ownerId) {
+            collected.push(normalized);
+          }
+          cursor.continue();
+        };
+        req.onerror = () => reject(req.error || new Error("IndexedDB cursor failed (doc_cursor_positions)"));
+        tx.onerror = () => reject(tx.error || new Error("IndexedDB read failed (doc_cursor_positions)"));
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB read aborted (doc_cursor_positions)"));
+      });
+      return JSON.stringify({ ok: true, items });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
+  async deleteCursorPosition(ownerId, docId) {
+    if (typeof ownerId !== "string" || ownerId.length === 0 || typeof docId !== "string" || docId.length === 0) {
+      return JSON.stringify({ ok: true });
+    }
+    this.cancelPendingCursor(ownerId, docId);
+    if (
+      this.activeCursorContext &&
+      this.activeCursorContext.ownerId === ownerId &&
+      this.activeCursorContext.docId === docId
+    ) {
+      this.activeCursorContext = null;
+    }
+    try {
+      await this.runCursorWriteTx("delete", (_tx, store) => {
+        store.delete([ownerId, docId]);
+      });
+      return JSON.stringify({ ok: true });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error("[tamatsuzura] Failed to delete doc_cursor_positions:", err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
+  async renameCursorPosition(ownerId, oldDocId, newDocId) {
+    if (
+      typeof ownerId !== "string" ||
+      ownerId.length === 0 ||
+      typeof oldDocId !== "string" ||
+      oldDocId.length === 0 ||
+      typeof newDocId !== "string" ||
+      newDocId.length === 0 ||
+      oldDocId === newDocId
+    ) {
+      return JSON.stringify({ ok: true });
+    }
+    const oldKey = cursorCompositeKey(ownerId, oldDocId);
+    const newKey = cursorCompositeKey(ownerId, newDocId);
+    const pendingOld = this.pendingCursorRecords.get(oldKey) || null;
+    const hasNewerPending = this.pendingCursorRecords.has(newKey);
+    this.cancelPendingCursor(ownerId, oldDocId);
+    if (
+      this.activeCursorContext &&
+      this.activeCursorContext.ownerId === ownerId &&
+      this.activeCursorContext.docId === oldDocId
+    ) {
+      this.activeCursorContext = { ownerId, docId: newDocId };
+    }
+    try {
+      await this.runCursorWriteTx("rename", (tx, store) => {
+        if (hasNewerPending) {
+          store.delete([ownerId, oldDocId]);
+        } else if (pendingOld) {
+          const migrated = normalizeCursorRecord({ ...pendingOld, docId: newDocId });
+          if (migrated) {
+            store.put(migrated);
+          }
+          store.delete([ownerId, oldDocId]);
+        } else {
+          const getReq = store.get([ownerId, oldDocId]);
+          getReq.onsuccess = () => {
+            const existing = getReq.result;
+            if (existing && !this.pendingCursorRecords.has(newKey)) {
+              const migrated = normalizeCursorRecord({ ...existing, docId: newDocId });
+              if (migrated) {
+                store.put(migrated);
+              }
+            }
+            store.delete([ownerId, oldDocId]);
+          };
+          getReq.onerror = () => {
+            try {
+              tx.abort();
+            } catch (_abortErr) {
+              // Ignore abort errors
+            }
+          };
+        }
+      });
+      return JSON.stringify({ ok: true });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error("[tamatsuzura] Failed to rename doc_cursor_positions:", err);
       return JSON.stringify({ ok: false, error: msg });
     }
   }

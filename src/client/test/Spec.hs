@@ -259,6 +259,7 @@ import           TamaTsuzura.Client.OfflineSync
     , CachedDocumentSummary(..)
     , ConflictKind(..)
     , DisplaySettings(..)
+    , DocumentCursorPosition(..)
     , EditorFontSize(..)
     , ExtQuickBarMode(..)
     , LayoutDensity(..)
@@ -275,12 +276,15 @@ import           TamaTsuzura.Client.OfflineSync
     , buildConflictRecoveryRequest
     , buildSyncCreateRequest
     , buildSyncUpdateRequest
+    , clampCursorOffsetToBody
+    , clampCursorPositionToBody
     , computeSyncStatus
     , decodeCachedAuthProfileJson
     , decodeCachedDocumentListJson
     , decodeCachedDocumentMaybeJson
     , decodeCachedDocumentSummaryListJson
     , decodeDisplaySettingsJson
+    , decodeDocumentCursorPositionListJson
     , decodePendingSyncSaveListJson
     , decodeStoreWriteJson
     , decodeSyncConflictListJson
@@ -290,6 +294,7 @@ import           TamaTsuzura.Client.OfflineSync
     , encodeCachedAuthProfileJson
     , encodeCachedDocumentJson
     , encodeDisplaySettingsJson
+    , encodeDocumentCursorPositionJson
     , encodePendingSyncSaveJson
     , encodeSyncConflictJson
     , encodeTabSyncEventJson
@@ -297,16 +302,20 @@ import           TamaTsuzura.Client.OfflineSync
     , enqueuePendingSave
     , filterCachedDocuments
     , filterCachedSummariesSorted
+    , filterCursorPositionsForUser
     , insertCachedDocumentLru
     , isLocalDocumentId
     , isMergeableConflict
     , isPermanentSyncError
+    , maxStoredCursorPositions
     , mergeLoadedPendingSaves
     , mkLocalDocumentId
     , nextPendingSyncSave
-    , toCachedDocumentSummary
     , nextPendingSyncSaveExcluding
     , noopOfflineStore
+    , normalizeScrollTop
+    , renameCursorPositionInMap
+    , toCachedDocumentSummary
     )
 import           TamaTsuzura.Client.Markdown
     ( HtmlBoutenStyle(..)
@@ -10216,6 +10225,112 @@ spec = do
             sOrphaned404.selectedDocument `shouldBe` Nothing
             Map.member docA.id sOrphaned404.orphanedDrafts `shouldBe` True
             Map.member docA.id sOrphaned404.storedDrafts `shouldBe` True
+
+    describe "M29 Phase 1: DocumentCursorPosition persistence model" $ do
+        it "round-trips DocumentCursorPosition JSON and sanitizes negative or malformed numeric fields" $ do
+            uidAlice <- expectRight (mkUserId "user-alice-cursor")
+            docId1   <- expectRight (mkDocumentId "doc-cursor-1")
+            let pos :: DocumentCursorPosition
+                pos = DocumentCursorPosition
+                    { ownerId      = uidAlice
+                    , docId        = docId1
+                    , cursorOffset = 128
+                    , scrollTop    = 420
+                    , updatedAt    = sampleUtcTime
+                    }
+                encoded :: Text
+                encoded = encodeDocumentCursorPositionJson pos
+                wrapped :: Text
+                wrapped = "{\"ok\":true,\"items\":[" <> encoded <> "]}"
+            decodeDocumentCursorPositionListJson wrapped `shouldBe` Right [pos]
+
+            let malformedNumbers :: Text
+                malformedNumbers =
+                    "{\"ok\":true,\"items\":[{\"ownerId\":\"user-alice-cursor\",\"docId\":\"doc-cursor-1\",\"cursorOffset\":-25,\"scrollTop\":14.6,\"updatedAt\":\"2026-11-20T09:30:00Z\"},{\"ownerId\":\"user-alice-cursor\",\"docId\":\"doc-cursor-1\",\"cursorOffset\":\"bad\",\"scrollTop\":999999999999,\"updatedAt\":\"2026-11-20T09:35:00Z\"},{\"ownerId\":\"user-alice-cursor\",\"docId\":\"doc-cursor-1\",\"cursorOffset\":null,\"updatedAt\":\"2026-11-20T09:35:00Z\"}]}"
+            decoded <- expectRight (decodeDocumentCursorPositionListJson malformedNumbers)
+            map (\ p -> (p.cursorOffset, p.scrollTop)) decoded `shouldBe` [(0, 15), (0, 100000000), (0, 0)]
+
+            isLeftEither (decodeDocumentCursorPositionListJson "{\"ok\":false,\"error\":\"IDB unavailable\"}") `shouldBe` True
+            maxStoredCursorPositions `shouldSatisfy` (> 0)
+
+        it "satisfies QuickCheck bounds and idempotence for clampCursorOffsetToBody" $
+            property $ \ (rawStr :: String) (rawOffset :: Int) ->
+                let body :: Text
+                    body = Txt.pack rawStr
+                    clamped :: Int
+                    clamped = clampCursorOffsetToBody body rawOffset
+                    normalizedLen :: Int
+                    normalizedLen = (computeTextStats body).charCount
+                in  clamped >= 0
+                        && clamped <= normalizedLen
+                        && clampCursorOffsetToBody body clamped == clamped
+
+        it "clamps UTF-16 cursor offsets safely across CRLF/CR line endings and surrogate pair boundaries" $ do
+            clampCursorOffsetToBody "" 10 `shouldBe` 0
+            clampCursorOffsetToBody "hello" (-3) `shouldBe` 0
+            clampCursorOffsetToBody "hello" 3 `shouldBe` 3
+            clampCursorOffsetToBody "hello" 50 `shouldBe` 5
+
+            -- CodeMirror 6 normalizes CRLF and CR to single LF code units
+            clampCursorOffsetToBody "a\r\nb\rc" 100 `shouldBe` 5
+            clampCursorOffsetToBody "a\r\nb\rc" 2 `shouldBe` 2
+            clampCursorOffsetToBody "a\r\nb\rc" 3 `shouldBe` 3
+
+            -- Supplementary plane emoji (UTF-16 surrogate pair = 2 code units):
+            -- "a" [0,1), "😀" [1,3), "b" [3,4)
+            clampCursorOffsetToBody "a\x1F600\&b" 1 `shouldBe` 1
+            clampCursorOffsetToBody "a\x1F600\&b" 2 `shouldBe` 1
+            clampCursorOffsetToBody "a\x1F600\&b" 3 `shouldBe` 3
+            clampCursorOffsetToBody "a\x1F600\&b" 4 `shouldBe` 4
+            clampCursorOffsetToBody "a\x1F600\&b" 99 `shouldBe` 4
+
+            uidAlice <- expectRight (mkUserId "user-alice-clamp")
+            docId1   <- expectRight (mkDocumentId "doc-clamp-1")
+            let rawPos :: DocumentCursorPosition
+                rawPos = DocumentCursorPosition
+                    { ownerId      = uidAlice
+                    , docId        = docId1
+                    , cursorOffset = 2
+                    , scrollTop    = -40
+                    , updatedAt    = sampleUtcTime
+                    }
+                clamped :: DocumentCursorPosition
+                clamped = clampCursorPositionToBody "a\x1F600\&b" rawPos
+            clamped.cursorOffset `shouldBe` 1
+            clamped.scrollTop `shouldBe` 0
+            normalizeScrollTop (-12) `shouldBe` 0
+
+        it "isolates cursor positions per owner and migrates local-* IDs on promotion" $ do
+            uidAlice <- expectRight (mkUserId "user-alice-iso")
+            uidBob   <- expectRight (mkUserId "user-bob-iso")
+            localId  <- expectRight (mkDocumentId "local-shared-1")
+            serverId <- expectRight (mkDocumentId "doc-server-99")
+            let aliceOld :: DocumentCursorPosition
+                aliceOld = DocumentCursorPosition uidAlice localId 10 100 sampleUtcTime
+                aliceNew :: DocumentCursorPosition
+                aliceNew = DocumentCursorPosition uidAlice localId 45 250 sampleLaterUtcTime
+                bobSameId :: DocumentCursorPosition
+                bobSameId = DocumentCursorPosition uidBob localId 99 500 sampleLaterUtcTime
+
+                aliceMap :: Map.Map DocumentId DocumentCursorPosition
+                aliceMap = filterCursorPositionsForUser uidAlice [aliceOld, bobSameId, aliceNew]
+                aliceMapReversed :: Map.Map DocumentId DocumentCursorPosition
+                aliceMapReversed = filterCursorPositionsForUser uidAlice [aliceNew, bobSameId, aliceOld]
+            Map.keys aliceMap `shouldBe` [localId]
+            fmap (\ p -> (p.ownerId, p.cursorOffset, p.scrollTop)) (Map.lookup localId aliceMap)
+                `shouldBe` Just (uidAlice, 45, 250)
+            aliceMapReversed `shouldBe` aliceMap
+
+            -- Renaming migrates local-* to serverId for matching owner and drops old key
+            let renamed :: Map.Map DocumentId DocumentCursorPosition
+                renamed = renameCursorPositionInMap uidAlice localId serverId aliceMap
+            Map.lookup localId renamed `shouldBe` Nothing
+            fmap (\ p -> (p.docId, p.cursorOffset, p.scrollTop)) (Map.lookup serverId renamed)
+                `shouldBe` Just (serverId, 45, 250)
+
+            -- Renaming with mismatched owner leaves the map untouched
+            renameCursorPositionInMap uidBob localId serverId aliceMap `shouldBe` aliceMap
+            renameCursorPositionInMap uidAlice localId localId aliceMap `shouldBe` aliceMap
 
 recordingTransport ::
        IORef (Maybe HttpRequest)
