@@ -274,6 +274,7 @@ import           TamaTsuzura.Common.Api
     , defaultDocumentSortOrder
     , defaultListLimitValue
     , defaultListOffsetValue
+    , matchesDocumentStatus
     , mkListLimit
     , mkListOffset
     , mkSearchQuery
@@ -1051,6 +1052,8 @@ data ClientState = ClientState
       -- ^ ゴミ箱タブからのインポート完了後に稼働中一覧を再取得するフラグ
     , openingDocumentId            :: !(Maybe DocumentId)
       -- ^ 現在 GET 中の文書 ID (レース時の古い応答を無視するためのガード)
+    , selectedRefreshSeq           :: !Int
+      -- ^ 選択中文書の最新化 GET リクエスト世代番号 (同一文書再オープン・手動更新時の古い応答破棄用)
     , autoOpeningDraftId           :: !(Maybe DocumentId)
       -- ^ 起動時の自動ドラフト復元で GET 中の文書 ID
     , savingDocument               :: !(Maybe (DocumentId, EditorDraft))
@@ -1313,6 +1316,8 @@ data ClientAction
       -- ^ 文書を開く要求 (未保存変更があれば確認ダイアログ)
     | DocumentLoaded !Int !DocumentId !(Either ApiClientError Document)
       -- ^ @GET /api/documents/{id}@ の結果受信 (認証セッション世代番号, 文書 ID, 結果)
+    | SelectedDocumentRefreshed !Int !Int !DocumentId !(Either ApiClientError Document)
+      -- ^ 同一文書再オープン・手動更新時の選択中文書再取得結果受信 (認証セッション世代番号, リフレッシュ世代番号, 文書 ID, 結果)
     | RequestCreateDocument
       -- ^ 新規文書作成要求 (未保存変更があれば確認ダイアログ)
     | DocumentCreated !Int !(Either ApiClientError Document)
@@ -1664,6 +1669,7 @@ initialClientState exts =
             , pendingListReloadAfterCreate = False
             , pendingListReloadAfterImport = False
             , openingDocumentId            = Nothing
+            , selectedRefreshSeq           = 0
             , autoOpeningDraftId           = Nothing
             , savingDocument               = Nothing
             , savingBaseDocument           = Nothing
@@ -1793,6 +1799,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , pendingListReloadAfterCreate = False
     , pendingListReloadAfterImport = False
     , openingDocumentId            = Nothing
+    , selectedRefreshSeq           = state.selectedRefreshSeq + 1
     , autoOpeningDraftId           = Nothing
     , openingHistoryMode           = Nothing
     , openingFromDeepLink          = False
@@ -3681,6 +3688,64 @@ shouldCloseOverflowMenus action = case action of
     BrowserPopState{}      -> True
     _                      -> False
 
+-- | @selectedDocument@ を変更し得るアクションかを判定する (安全側デフォルト @True@)。
+-- 毎打鍵・カーソル移動・検索語入力などの高頻度アクションで最大 5 MiB の @Eq Document@ 比較を避けるために用いる。
+mayChangeSelectedDocument :: ClientAction -> Bool
+mayChangeSelectedDocument action = case action of
+    SelectedDocumentRefreshed{}               -> False
+    EditorEventReceived EvtCursorMoved{}      -> False
+    EditorEventReceived EvtBodyDirty{}        -> False
+    EditorEventReceived EvtBodyChanged{}      -> False
+    EditorEventReceived EvtHistoryState{}     -> False
+    EditorEventReceived EvtSearchStatus{}     -> False
+    EditorEventReceived EvtOpenSearch{}       -> False
+    EditorEventReceived EvtCloseSearch        -> False
+    EditorEventReceived EvtOpenCommandPalette -> False
+    FlushSplitPreview{}                       -> False
+    UpdateDraftTitle{}                        -> False
+    UpdateDraftFormat{}                       -> False
+    UpdateDraftFolder{}                       -> False
+    UpdateDraftTags{}                         -> False
+    UpdateListSearchInput{}                   -> False
+    UpdateSearchQuery{}                       -> False
+    UpdateReplaceText{}                       -> False
+    ToggleSearchPanel{}                       -> False
+    ToggleReplaceRow                          -> False
+    CloseSearchPanel                          -> False
+    ToggleSearchCaseSensitive                 -> False
+    ToggleSearchWholeWord                     -> False
+    ToggleSearchRegex                         -> False
+    FindNextMatch                             -> False
+    FindPrevMatch                             -> False
+    ToggleDisplaySettings                     -> False
+    ToggleHeaderMenu                          -> False
+    ToggleToolbarMenu                         -> False
+    CloseOverflowMenus                        -> False
+    ViewportNarrowChanged{}                   -> False
+    ViewportCompactChanged{}                  -> False
+    SetThemeMode{}                            -> False
+    SetEditorFontSize{}                       -> False
+    SetLayoutDensity{}                        -> False
+    SetMobileToolbarPosition{}                -> False
+    ToggleMdHelperBar                         -> False
+    ToggleExtQuickBar                         -> False
+    ToggleMetadataPanel                       -> False
+    ToggleExtensionsPanel                     -> False
+    UpdateExtensionParam{}                    -> False
+    ToggleCommandPalette                      -> False
+    CloseCommandPalette                       -> False
+    UpdateCommandPaletteQuery{}               -> False
+    OpenExportModal                           -> False
+    CloseExportModal                          -> False
+    SetExportTarget{}                         -> False
+    SetExportBoutenOption{}                   -> False
+    SetExportHtmlBoutenStyle{}                -> False
+    ToggleExportStripMarkdown                 -> False
+    DraftStorageEventReceived{}               -> False
+    OfflineBodySearchFinished{}               -> False
+    StoredDraftProbed{}                       -> False
+    _                                         -> True
+
 -- | Miso の MVU 更新関数。純粋な状態更新・認証状態管理・API 呼び出し・CodeMirror 6 コマンド送出を調停し、
 -- 未保存変更や保存通信状態の遷移に応じてブラウザの @beforeunload@ 離脱確認ガードを自動同期する。
 updateClient :: ClientEnv -> ClientAction -> Effect () () ClientState ClientAction
@@ -3697,6 +3762,8 @@ updateClient env action = do
             stAfterDocCheck <- get
             when (fmap (.id) stAfterDocCheck.selectedDocument /= fmap (.id) st0.selectedDocument) $
                 modify (\ s -> s { previewRenderLimit = defaultPreviewRenderLimit })
+            when (mayChangeSelectedDocument action && stAfterDocCheck.selectedDocument /= st0.selectedDocument) $
+                modify (\ s -> s { selectedRefreshSeq = s.selectedRefreshSeq + 1 })
             stAfter <- get
             case action of
                 EditorEventReceived EvtBodyChanged{}
@@ -3859,8 +3926,9 @@ updateClientCore env action = case action of
                                     , openingFromDeepLink = False
                                     }
                             case targetRoute of
-                                RouteDocument _ | st.mobilePane == PaneList ->
+                                RouteDocument _ | st.mobilePane == PaneList -> do
                                     modify (\ s -> s { mobilePane = PaneEditor, pendingDeepLinkDocId = Nothing })
+                                    refreshSelectedDocumentIfClean
                                 _ ->
                                     -- 同一文書上でのページ内 #heading TOC アンカー遷移による popstate では
                                     -- 未保存確認や URL 上書きを行わず、ハッシュ付き URL を保護する。
@@ -4066,6 +4134,7 @@ updateClientCore env action = case action of
                                 reloadDocumentsForCurrentFilter
                                 io (TagsLoaded stAfter.authSessionSeq <$> listTags env.apiClient)
                                 io (FoldersLoaded stAfter.authSessionSeq <$> listFolders env.apiClient)
+                                refreshSelectedDocumentIfClean
                     | otherwise -> do
                         stCur <- get
                         maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) stCur.bulkExportHandle
@@ -4323,11 +4392,210 @@ updateClientCore env action = case action of
                         { openingDocumentId    = Nothing
                         , pendingDeepLinkDocId = Nothing
                         , mobilePane           = PaneEditor
+                        , lastError            = Nothing
                         }
                     syncBrowserUrl HistoryPush (RouteDocument docId)
+                    -- オフライン時はローカル保持中の文書を待ち時間なく即座に表示したまま完了し、
+                    -- オンラインかつ未編集時のみバックグラウンドでサーバ最新版へ非破壊リフレッシュする。
+                    refreshSelectedDocumentIfClean
                 else if isCurrentDocumentDirty st
                     then modify (\ s -> s { pendingNavigation = Just (NavOpenDocument docId) })
                     else executeNavigation (NavOpenDocument docId)
+    SelectedDocumentRefreshed seqNo refreshSeq docId eDoc ->
+        guardAuthResponse seqNo eDoc $ do
+            st <- get
+            case st.selectedDocument of
+                Just curDoc
+                    | refreshSeq == st.selectedRefreshSeq
+                        && curDoc.id == docId
+                        && isNothing st.openingDocumentId ->
+                        let hasLocalPending :: Bool
+                            hasLocalPending = Map.member docId st.pendingSaves
+
+                            isBusyOrDirty :: Bool
+                            isBusyOrDirty =
+                                isCurrentDocumentDirty st
+                                    || isDraftDirty curDoc st.draft
+                                    || st.hasPendingEditorBody
+                                    || isJust st.savingDocument
+                                    || isJust st.mutatingDocumentId
+                                    || isJust st.restoringRevisionDoc
+                                    || isJust st.conflictMerge
+                                    || st.syncingDocId == Just docId
+                                    || hasLocalPending
+                        in  case eDoc of
+                                Right doc -> do
+                                    unless hasLocalPending (cacheDocumentLocally doc)
+                                    unless isBusyOrDirty $ do
+                                        let bodyChanged :: Bool
+                                            bodyChanged =
+                                                curDoc.body /= doc.body || st.draft.body /= doc.body
+
+                                            editorConfigChanged :: Bool
+                                            editorConfigChanged =
+                                                curDoc.deletedAt /= doc.deletedAt
+                                                    || curDoc.format /= doc.format
+
+                                            metaChanged :: Bool
+                                            metaChanged =
+                                                curDoc.title /= doc.title
+                                                    || curDoc.folder /= doc.folder
+                                                    || curDoc.tags /= doc.tags
+                                                    || curDoc.revision /= doc.revision
+                                                    || curDoc.updatedAt /= doc.updatedAt
+
+                                            docChanged :: Bool
+                                            docChanged = bodyChanged || editorConfigChanged || metaChanged
+
+                                            reconcileRes :: DraftReconcileResult
+                                            reconcileRes = reconcileDocumentWithDraft doc (Map.lookup doc.id st.storedDrafts)
+
+                                            clearCacheNotice :: Maybe Text -> Maybe Text
+                                            clearCacheNotice mNotice
+                                                | mNotice == Just env.messages.noticeOpenedFromCache = Nothing
+                                                | otherwise                                          = mNotice
+                                        if not docChanged && reconcileRes == NoLocalDraft
+                                            then modify $ \ s -> s
+                                                { connectionStatus = ConnOnline
+                                                , networkStatus    = NetworkOnline
+                                                , statusNotice     = clearCacheNotice s.statusNotice
+                                                }
+                                            else do
+                                                modify $ \ s ->
+                                                    let summary :: DocumentSummary
+                                                        summary = toDocumentSummary doc
+
+                                                        presentInList :: Bool
+                                                        presentInList = any (\ item -> item.id == doc.id) s.documentSummaries
+
+                                                        nextSummaries :: [DocumentSummary]
+                                                        nextSummaries
+                                                            | not presentInList = s.documentSummaries
+                                                            | matchesDocumentStatus s.filterState.status doc.deletedAt =
+                                                                sortDocumentSummaries s.filterState.sortOrder
+                                                                    (summary : filter (\ item -> item.id /= doc.id) s.documentSummaries)
+                                                            | otherwise =
+                                                                filter (\ item -> item.id /= doc.id) s.documentSummaries
+
+                                                        removedCount :: Int
+                                                        removedCount = max 0 (length s.documentSummaries - length nextSummaries)
+
+                                                        nextTotal :: Int
+                                                        nextTotal = max 0 (s.totalDocuments - removedCount)
+
+                                                        nextOffset :: Int
+                                                        nextOffset = max 0 (s.serverListOffset - removedCount)
+
+                                                        nextHistory :: RevisionHistoryState
+                                                        nextHistory =
+                                                            if s.revisionHistory.isHistoryOpen
+                                                                then s.revisionHistory
+                                                                else resetRevisionHistory s.revisionHistory
+                                                    in  case reconcileRes of
+                                                            RestoreLocalDraft sd ->
+                                                                let restoredDraft :: EditorDraft
+                                                                    restoredDraft = editorDraftFromStored sd
+                                                                in  syncAllDirtyFlags s
+                                                                        { selectedDocument   = Just doc
+                                                                        , draft              = restoredDraft
+                                                                        , documentSummaries  = nextSummaries
+                                                                        , totalDocuments     = nextTotal
+                                                                        , serverListOffset   = nextOffset
+                                                                        , draftSyncState     = DraftSyncSaved sd.savedAt
+                                                                        , restoredDraftDocId = Just doc.id
+                                                                        , staleDraftPrompt   = Nothing
+                                                                        , editorStats        = computeTextStats (toText restoredDraft.body)
+                                                                        , editorViewMode     = normalizeViewMode restoredDraft.format s.editorViewMode
+                                                                        , editorSyncVersion  = s.editorSyncVersion + 1
+                                                                        , canUndo            = False
+                                                                        , canRedo            = False
+                                                                        , revisionHistory    = nextHistory
+                                                                        , connectionStatus   = ConnOnline
+                                                                        , networkStatus      = NetworkOnline
+                                                                        , statusNotice       = Just env.messages.noticeDraftRestored
+                                                                        }
+                                                            _ ->
+                                                                let nextStoredDrafts :: Map DocumentId StoredDraft
+                                                                    nextStoredDrafts = case reconcileRes of
+                                                                        RedundantLocalDraft -> Map.delete doc.id s.storedDrafts
+                                                                        _                   -> s.storedDrafts
+
+                                                                    nextStalePrompt :: Maybe StoredDraft
+                                                                    nextStalePrompt = case reconcileRes of
+                                                                        PromptStaleLocalDraft sd -> Just sd
+                                                                        _                        -> Nothing
+                                                                in  clearDirtyFlags s
+                                                                        { selectedDocument  = Just doc
+                                                                        , draft             = draftFromDocument doc
+                                                                        , documentSummaries = nextSummaries
+                                                                        , totalDocuments    = nextTotal
+                                                                        , serverListOffset  = nextOffset
+                                                                        , storedDrafts      = nextStoredDrafts
+                                                                        , staleDraftPrompt  = nextStalePrompt
+                                                                        , editorStats       =
+                                                                            if bodyChanged
+                                                                                then computeTextStats (toText doc.body)
+                                                                                else s.editorStats
+                                                                        , editorViewMode    = normalizeViewMode doc.format s.editorViewMode
+                                                                        , editorSyncVersion =
+                                                                            if bodyChanged || editorConfigChanged
+                                                                                then s.editorSyncVersion + 1
+                                                                                else s.editorSyncVersion
+                                                                        , canUndo           = not bodyChanged && s.canUndo
+                                                                        , canRedo           = not bodyChanged && s.canRedo
+                                                                        , revisionHistory   = nextHistory
+                                                                        , connectionStatus  = ConnOnline
+                                                                        , networkStatus     = NetworkOnline
+                                                                        , statusNotice      = clearCacheNotice s.statusNotice
+                                                                        }
+                                                case reconcileRes of
+                                                    RestoreLocalDraft{} ->
+                                                        syncEditorFromCurrentState True
+                                                    RedundantLocalDraft -> do
+                                                        io_ (env.draftStorage.deleteStoredDraft doc.id)
+                                                        when (bodyChanged || editorConfigChanged) $
+                                                            syncEditorFromCurrentState bodyChanged
+                                                    _ ->
+                                                        when (bodyChanged || editorConfigChanged) $
+                                                            syncEditorFromCurrentState bodyChanged
+                                                stAfter <- get
+                                                when (docChanged && stAfter.revisionHistory.isHistoryOpen && stAfter.revisionHistory.documentId == Just doc.id) $
+                                                    loadRevisionListForDocument doc.id False
+                                Left err
+                                    | isNotFoundError err && not isBusyOrDirty -> do
+                                        let mOrphanDraft :: Maybe StoredDraft
+                                            mOrphanDraft = Map.lookup docId st.storedDrafts
+                                        modify $ \ s ->
+                                            let remaining :: [DocumentSummary]
+                                                remaining = filter (\ item -> item.id /= docId) s.documentSummaries
+
+                                                removedCount :: Int
+                                                removedCount = max 0 (length s.documentSummaries - length remaining)
+                                            in  (clearSelectedDocumentState s)
+                                                    { documentSummaries  = remaining
+                                                    , totalDocuments     = max 0 (s.totalDocuments - removedCount)
+                                                    , serverListOffset   = max 0 (s.serverListOffset - removedCount)
+                                                    , cachedDocuments    = Map.delete docId s.cachedDocuments
+                                                    , cachedDocSummaries = Map.delete docId s.cachedDocSummaries
+                                                    , storedDrafts       = case mOrphanDraft of
+                                                        Just _  -> s.storedDrafts
+                                                        Nothing -> Map.delete docId s.storedDrafts
+                                                    , orphanedDrafts     = case mOrphanDraft of
+                                                        Just sd -> Map.insert docId sd s.orphanedDrafts
+                                                        Nothing -> s.orphanedDrafts
+                                                    , mobilePane         = PaneList
+                                                    , statusNotice       = Nothing
+                                                    , lastError          = Just (formatApiClientError env.messages err)
+                                                    }
+                                        io_ $ do
+                                            env.offlineStore.deleteCachedDocument docId
+                                            when (isNothing mOrphanDraft) (env.draftStorage.deleteStoredDraft docId)
+                                            env.sendEditorCmd CmdResetEditor
+                                        syncBrowserUrl HistoryReplace RouteHome
+                                    | otherwise ->
+                                        -- ネットワーク一時断等の場合は、すでに開いているローカル保持版を維持する。
+                                        pure ()
+                _ -> pure ()
     DocumentLoaded seqNo docId eDoc ->
         guardAuthResponse seqNo eDoc $ do
             stBefore <- get
@@ -8223,6 +8491,33 @@ updateClientCore env action = case action of
                     io (DocumentsLoaded authSeq nextSeq <$> listDocuments env.apiClient listQuery)
                     io (TagsLoaded authSeq <$> listTags env.apiClient)
                     io (FoldersLoaded authSeq <$> listFolders env.apiClient)
+                    refreshSelectedDocumentIfClean
+
+    -- | オンラインかつ認証済みで、現在選択中の文書が未編集・未同期キューなしの場合に限り、
+    -- サーバから最新版を非破壊で再取得する。オフライン時やローカル未同期変更あり時は通信を行わず
+    -- ローカル保持中の内容をそのまま利用可能に保つ。
+    refreshSelectedDocumentIfClean :: Effect () () ClientState ClientAction
+    refreshSelectedDocumentIfClean = do
+        st <- get
+        case (currentAuthSession st, st.selectedDocument) of
+            (Just _, Just doc)
+                | st.networkStatus == NetworkOnline
+                    && not (isLocalDocumentId doc.id)
+                    && not (Map.member doc.id st.pendingSaves)
+                    && not (isCurrentDocumentDirty st)
+                    && not (isDraftDirty doc st.draft)
+                    && not st.hasPendingEditorBody
+                    && isNothing st.openingDocumentId
+                    && isNothing st.savingDocument
+                    && isNothing st.mutatingDocumentId
+                    && isNothing st.restoringRevisionDoc
+                    && isNothing st.conflictMerge
+                    && st.syncingDocId /= Just doc.id -> do
+                    let nextRefreshSeq :: Int
+                        nextRefreshSeq = st.selectedRefreshSeq + 1
+                    modify (\ s -> s { selectedRefreshSeq = nextRefreshSeq })
+                    io (SelectedDocumentRefreshed st.authSessionSeq nextRefreshSeq doc.id <$> getDocument env.apiClient doc.id)
+            _ -> pure ()
 
     reloadTagsAndFolders :: Effect () () ClientState ClientAction
     reloadTagsAndFolders = do
@@ -9410,6 +9705,7 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , pendingListReloadAfterCreate = False
     , pendingListReloadAfterImport = False
     , openingDocumentId            = Nothing
+    , selectedRefreshSeq           = state.selectedRefreshSeq + 1
     , autoOpeningDraftId           = Nothing
     , openingHistoryMode           = Nothing
     , openingFromDeepLink          = False
@@ -9513,6 +9809,7 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , pendingListReloadAfterCreate = False
     , pendingListReloadAfterImport = False
     , openingDocumentId            = Nothing
+    , selectedRefreshSeq           = state.selectedRefreshSeq + 1
     , autoOpeningDraftId           = Nothing
     , openingHistoryMode           = Nothing
     , openingFromDeepLink          = False

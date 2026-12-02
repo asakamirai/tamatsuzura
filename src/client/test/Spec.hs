@@ -9852,6 +9852,371 @@ spec = do
             mergeLog <- readIORef navLogRef
             mergeLog `shouldBe` [(HistoryPush, "/documents/doc-b")]
 
+    describe "Cross-device same-document reopen and refresh sync" $ do
+        it "refreshes server-updated content when returning to list and reopening the same document online, and on RefreshAll / BrowserPopState" $ do
+            session <- mkSampleAuthSession "user-reopen" "reopen" (Just "再取得テスト")
+            docV1 <- mkSampleDocument "doc-reopen-1" "初版タイトル"
+            v2Title <- expectRight (mkDocumentTitle "PC編集後タイトル")
+            let docV2 :: Document
+                docV2 = Document
+                    { id        = docV1.id
+                    , title     = v2Title
+                    , body      = DocumentBody "# 更新後\nPCから保存した最新本文"
+                    , format    = docV1.format
+                    , folder    = docV1.folder
+                    , tags      = docV1.tags
+                    , revision  = nextRevisionNumber docV1.revision
+                    , createdAt = docV1.createdAt
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = docV1.deletedAt
+                    }
+            serverDocRef <- newIORef docV1
+            (env, reqRef, cmdRef) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodGet, "/api/documents/doc-reopen-1") -> do
+                    cur <- readIORef serverDocRef
+                    pure (Right (HttpResponse 200 (encodeStrict cur)))
+                (MethodGet, "/api/health") ->
+                    pure (Right (HttpResponse 200 (encodeStrict healthOk)))
+                (MethodGet, "/api/documents") -> do
+                    cur <- readIORef serverDocRef
+                    pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary cur] 1))))
+                (MethodGet, "/api/tags") ->
+                    pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                (MethodGet, "/api/folders") ->
+                    pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                _ ->
+                    pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+
+            -- 1. Open v1 on smartphone, return to list, then update to v2 on PC
+            let s0 :: ClientState
+                s0 = (mkAuthenticatedStateFor session)
+                    { documentSummaries = [toDocumentSummary docV1]
+                    , totalDocuments    = 1
+                    }
+            (sOpenedV1, _) <- runActionQueue env [RequestOpenDocument docV1.id] s0
+            (sList, _) <- runActionQueue env [ReturnToList] sOpenedV1
+            sList.mobilePane `shouldBe` PaneList
+            fmap (.id) sList.selectedDocument `shouldBe` Just docV1.id
+
+            writeIORef serverDocRef docV2
+            writeIORef reqRef []
+            writeIORef cmdRef []
+
+            -- 2. Reopening the same document opens editor immediately and refreshes to v2
+            (sStep1, stepActs) <- runUpdateStep env (RequestOpenDocument docV1.id) sList
+            sStep1.mobilePane `shouldBe` PaneEditor
+            (sReopened, _) <- runActionQueue env stepActs sStep1
+            fmap (.body) sReopened.selectedDocument `shouldBe` Just docV2.body
+            fmap (.title) sReopened.selectedDocument `shouldBe` Just v2Title
+            sReopened.draft.body `shouldBe` docV2.body
+            sReopened.draft.titleInput `shouldBe` toText v2Title
+            map (.title) sReopened.documentSummaries `shouldBe` [v2Title]
+            reqs <- readIORef reqRef
+            any (\ r -> r.method == MethodGet && r.url == "/api/documents/doc-reopen-1") reqs `shouldBe` True
+            cmds <- readIORef cmdRef
+            let isV2ResetSync :: EditorCommand -> Bool
+                isV2ResetSync (CmdSyncDocument p) = p.body == toText docV2.body && p.resetHistory
+                isV2ResetSync _                   = False
+            any isV2ResetSync cmds `shouldBe` True
+
+            -- 3. RefreshAll also refreshes the clean selected document, and BrowserPopState from PaneList does the same
+            let docV3 :: Document
+                docV3 = withDocRevision (nextRevisionNumber docV2.revision) (withDocBody (DocumentBody "RefreshAll最新本文") docV2)
+            writeIORef serverDocRef docV3
+            writeIORef reqRef []
+            (sAfterRefresh, _) <- runActionQueue env [RefreshAll] sReopened
+            fmap (.body) sAfterRefresh.selectedDocument `shouldBe` Just docV3.body
+            sAfterRefresh.draft.body `shouldBe` docV3.body
+
+            let docV4 :: Document
+                docV4 = withDocRevision (nextRevisionNumber docV3.revision) (withDocBody (DocumentBody "PopState最新本文") docV3)
+            (sBackToList, _) <- runActionQueue env [ReturnToList] sAfterRefresh
+            writeIORef serverDocRef docV4
+            (sAfterPop, _) <- runActionQueue env [BrowserPopState "/documents/doc-reopen-1"] sBackToList
+            sAfterPop.mobilePane `shouldBe` PaneEditor
+            fmap (.body) sAfterPop.selectedDocument `shouldBe` Just docV4.body
+
+        it "opens locally held document immediately without network calls when offline, offline-cached, or pending sync, and never overwrites dirty edits" $ do
+            session <- mkSampleAuthSession "user-reopen-off" "reopenoff" (Just "オフライン再オープン")
+            docV1 <- mkSampleDocument "doc-reopen-off-1" "ローカル版"
+            let docV2 :: Document
+                docV2 = withDocRevision (nextRevisionNumber docV1.revision) (withDocBody (DocumentBody "サーバ側更新") docV1)
+            (env, reqRef, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodGet, "/api/documents/doc-reopen-off-1") ->
+                    pure (Right (HttpResponse 200 (encodeStrict docV2)))
+                _ ->
+                    pure (Left "network unreachable")
+
+            -- 1. Offline reopen opens immediately with zero HTTP requests
+            let sOfflineList :: ClientState
+                sOfflineList = (mkAuthenticatedStateFor session)
+                    { networkStatus    = NetworkOffline
+                    , mobilePane       = PaneList
+                    , selectedDocument = Just docV1
+                    , draft            = draftFromDocument docV1
+                    }
+            writeIORef reqRef []
+            (sOfflineOpened, actsOff) <- runUpdateStep env (RequestOpenDocument docV1.id) sOfflineList
+            sOfflineOpened.mobilePane `shouldBe` PaneEditor
+            fmap (.body) sOfflineOpened.selectedDocument `shouldBe` Just docV1.body
+            actsOff `shouldBe` []
+            readIORef reqRef `shouldReturn` []
+
+            -- 2. AuthOfflineCached reopen also opens immediately with zero HTTP requests
+            let sAuthCachedList :: ClientState
+                sAuthCachedList = sOfflineList
+                    { authState     = AuthOfflineCached session.user
+                    , networkStatus = NetworkOnline
+                    }
+            writeIORef reqRef []
+            (sCachedOpened, actsCached) <- runUpdateStep env (RequestOpenDocument docV1.id) sAuthCachedList
+            sCachedOpened.mobilePane `shouldBe` PaneEditor
+            fmap (.body) sCachedOpened.selectedDocument `shouldBe` Just docV1.body
+            actsCached `shouldBe` []
+            readIORef reqRef `shouldReturn` []
+
+            -- 3. Document with pending local save is never overwritten by server refresh
+            let pendingItem :: PendingSyncSave
+                pendingItem = PendingSyncSave
+                    { docId         = docV1.id
+                    , ownerId       = session.user.id
+                    , title         = docV1.title
+                    , body          = DocumentBody "未同期ローカル本文"
+                    , format        = docV1.format
+                    , folder        = docV1.folder
+                    , tags          = docV1.tags
+                    , baseRevision  = docV1.revision
+                    , baseUpdatedAt = Just docV1.updatedAt
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = False
+                    , queuedAt      = sampleLaterUtcTime
+                    }
+                sWithPending :: ClientState
+                sWithPending = (mkAuthenticatedStateFor session)
+                    { mobilePane       = PaneList
+                    , selectedDocument = Just (withDocBody (DocumentBody "未同期ローカル本文") docV1)
+                    , draft            = draftFromDocument (withDocBody (DocumentBody "未同期ローカル本文") docV1)
+                    , pendingSaves     = Map.singleton docV1.id pendingItem
+                    }
+            writeIORef reqRef []
+            (sPendingOpened, actsPending) <- runUpdateStep env (RequestOpenDocument docV1.id) sWithPending
+            sPendingOpened.mobilePane `shouldBe` PaneEditor
+            sPendingOpened.draft.body `shouldBe` DocumentBody "未同期ローカル本文"
+            actsPending `shouldBe` []
+            readIORef reqRef `shouldReturn` []
+
+            -- 4. If user starts editing while refresh GET is in flight, arriving response must not overwrite dirty draft
+            let sOnlineList :: ClientState
+                sOnlineList = (mkAuthenticatedStateFor session)
+                    { mobilePane       = PaneList
+                    , selectedDocument = Just docV1
+                    , draft            = draftFromDocument docV1
+                    }
+            (sInFlight, refreshActs) <- runUpdateStep env (RequestOpenDocument docV1.id) sOnlineList
+            (sEditedMidFlight, _) <- runActionQueue env [UpdateDraftTitle "入力中タイトル"] sInFlight
+            (sAfterLateRefresh, _) <- runActionQueue env refreshActs sEditedMidFlight
+            sAfterLateRefresh.draft.titleInput `shouldBe` "入力中タイトル"
+            sAfterLateRefresh.draft.body `shouldBe` docV1.body
+
+            -- 5. Transient network error on refresh preserves locally held document without error interruption
+            (envNetErr, _, _) <- mkMockClientEnv (\ _ -> pure (Left "transient network failure"))
+            (sAfterNetErr, _) <- runActionQueue envNetErr [RequestOpenDocument docV1.id] sOnlineList
+            sAfterNetErr.mobilePane `shouldBe` PaneEditor
+            fmap (.body) sAfterNetErr.selectedDocument `shouldBe` Just docV1.body
+            sAfterNetErr.lastError `shouldBe` Nothing
+
+            -- 6. Server 404 on clean refresh clears deleted document and returns to list
+            (envNotFound, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodGet, "/api/documents/doc-reopen-off-1") ->
+                    pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "Document not found" Nothing))))
+                (MethodGet, "/api/documents") ->
+                    pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                _ ->
+                    pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+            (sAfter404, _) <- runActionQueue envNotFound [RequestOpenDocument docV1.id] sOnlineList
+            sAfter404.selectedDocument `shouldBe` Nothing
+            sAfter404.mobilePane `shouldBe` PaneList
+            sAfter404.lastError `shouldSatisfy` isJust
+
+        it "handles AuthSessionRevalidated refresh, stale refreshSeq races (save/doc-switch), metadata-only preservation, trash removal, and draft reconciliation" $ do
+            session <- mkSampleAuthSession "user-reopen-edge" "reopenedge" (Just "境界検証")
+            docA <- mkSampleDocument "doc-reopen-edge-a" "文書A"
+            docB <- mkSampleDocument "doc-reopen-edge-b" "文書B"
+            metaTitle <- expectRight (mkDocumentTitle "メタのみ更新タイトル")
+            let docAV2 :: Document
+                docAV2 = Document
+                    { id        = docA.id
+                    , title     = docA.title
+                    , body      = DocumentBody "最新版A本文"
+                    , format    = docA.format
+                    , folder    = docA.folder
+                    , tags      = docA.tags
+                    , revision  = nextRevisionNumber docA.revision
+                    , createdAt = docA.createdAt
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+
+                docAMetaOnly :: Document
+                docAMetaOnly = Document
+                    { id        = docA.id
+                    , title     = metaTitle
+                    , body      = docA.body
+                    , format    = docA.format
+                    , folder    = docA.folder
+                    , tags      = docA.tags
+                    , revision  = docA.revision
+                    , createdAt = docA.createdAt
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+
+                docATrashed :: Document
+                docATrashed = withDocDeletedAt (Just sampleLaterUtcTime) docA
+            serverDocARef <- newIORef docAV2
+            (env, _, cmdRef) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodGet, "/api/documents/doc-reopen-edge-a") -> do
+                    cur <- readIORef serverDocARef
+                    pure (Right (HttpResponse 200 (encodeStrict cur)))
+                (MethodGet, "/api/documents/doc-reopen-edge-b") ->
+                    pure (Right (HttpResponse 200 (encodeStrict docB)))
+                (MethodPut, "/api/documents/doc-reopen-edge-a") -> do
+                    cur <- readIORef serverDocARef
+                    pure (Right (HttpResponse 200 (encodeStrict cur)))
+                (MethodGet, "/api/documents") ->
+                    pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
+                (MethodGet, "/api/tags") ->
+                    pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                (MethodGet, "/api/folders") ->
+                    pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                _ ->
+                    pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+
+            -- 1. AuthOfflineCached -> AuthSessionRevalidated with empty pendingSaves refreshes clean selected document
+            let sOfflineCached :: ClientState
+                sOfflineCached = (mkAuthenticatedStateFor session)
+                    { authState        = AuthOfflineCached session.user
+                    , networkStatus    = NetworkOffline
+                    , selectedDocument = Just docA
+                    , draft            = draftFromDocument docA
+                    , statusNotice     = Just jaMessages.noticeOpenedFromCache
+                    , mobilePane       = PaneEditor
+                    }
+            writeIORef serverDocARef docAV2
+            (sRevalidated, _) <- runActionQueue env [AuthSessionRevalidated 1 False (Right session)] sOfflineCached
+            fmap (.body) sRevalidated.selectedDocument `shouldBe` Just docAV2.body
+            sRevalidated.draft.body `shouldBe` docAV2.body
+
+            -- 2. Stale SelectedDocumentRefreshed arriving after a newer save does NOT roll back to v1
+            let sCleanA :: ClientState
+                sCleanA = (mkAuthenticatedStateFor session)
+                    { selectedDocument = Just docA
+                    , draft            = draftFromDocument docA
+                    , mobilePane       = PaneEditor
+                    }
+            writeIORef serverDocARef docA
+            (sAfterFirstReq, staleRefreshActs) <- runUpdateStep env (RequestOpenDocument docA.id) sCleanA
+            writeIORef serverDocARef docAV2
+            (sSavedV2, _) <- runActionQueue env [UpdateDraftTitle "保存テスト", SaveCurrentDocument] sAfterFirstReq
+            fmap (.body) sSavedV2.selectedDocument `shouldBe` Just docAV2.body
+            (sAfterStaleSave, _) <- runActionQueue env staleRefreshActs sSavedV2
+            fmap (.body) sAfterStaleSave.selectedDocument `shouldBe` Just docAV2.body
+            sAfterStaleSave.draft.body `shouldBe` docAV2.body
+
+            -- 3. Stale SelectedDocumentRefreshed arriving after switching A -> B -> A(v2) does NOT roll back
+            writeIORef serverDocARef docA
+            (sBeforeSwitch, staleSwitchActs) <- runUpdateStep env (RequestOpenDocument docA.id) sCleanA
+            writeIORef serverDocARef docAV2
+            (sSwitchedBack, _) <- runActionQueue env [RequestOpenDocument docB.id, RequestOpenDocument docA.id] sBeforeSwitch
+            fmap (.body) sSwitchedBack.selectedDocument `shouldBe` Just docAV2.body
+            (sAfterStaleSwitch, _) <- runActionQueue env staleSwitchActs sSwitchedBack
+            fmap (.body) sAfterStaleSwitch.selectedDocument `shouldBe` Just docAV2.body
+
+            -- 4. Duplicate refresh ignores earlier refreshSeq
+            writeIORef serverDocARef docA
+            (sDup1, dupActs1) <- runUpdateStep env (RequestOpenDocument docA.id) sCleanA
+            writeIORef serverDocARef docAV2
+            (sDup2, dupActs2) <- runUpdateStep env (RequestOpenDocument docA.id) sDup1
+            (sAfterDup2, _) <- runActionQueue env dupActs2 sDup2
+            (sAfterDup1, _) <- runActionQueue env dupActs1 sAfterDup2
+            fmap (.body) sAfterDup1.selectedDocument `shouldBe` Just docAV2.body
+
+            -- 5. Metadata-only refresh preserves canUndo, canRedo, cursor/editorStats, and skips CmdSyncDocument
+            let customStats :: EditorStats
+                customStats = EditorStats
+                    { lineCount      = 2
+                    , charCount      = 6
+                    , cursorLine     = 2
+                    , cursorCol      = 3
+                    , selectionStart = 5
+                    , selectionEnd   = 6
+                    }
+                sWithCursor :: ClientState
+                sWithCursor = sCleanA
+                    { canUndo     = True
+                    , canRedo     = True
+                    , editorStats = customStats
+                    }
+            writeIORef serverDocARef docAMetaOnly
+            writeIORef cmdRef []
+            (sMetaRefreshed, _) <- runActionQueue env [RequestOpenDocument docA.id] sWithCursor
+            fmap (.title) sMetaRefreshed.selectedDocument `shouldBe` Just metaTitle
+            sMetaRefreshed.draft.titleInput `shouldBe` toText metaTitle
+            sMetaRefreshed.canUndo `shouldBe` True
+            sMetaRefreshed.canRedo `shouldBe` True
+            sMetaRefreshed.editorStats `shouldBe` customStats
+            readIORef cmdRef `shouldReturn` []
+
+            -- 6. Remote soft-delete removes doc from active list, decrements totalDocuments and serverListOffset, and syncs readOnly editor
+            let sActiveList :: ClientState
+                sActiveList = sCleanA
+                    { documentSummaries = [toDocumentSummary docA, toDocumentSummary docB]
+                    , totalDocuments    = 2
+                    , serverListOffset  = 2
+                    }
+            writeIORef serverDocARef docATrashed
+            writeIORef cmdRef []
+            (sTrashedRefreshed, _) <- runActionQueue env [RequestOpenDocument docA.id] sActiveList
+            map (.id) sTrashedRefreshed.documentSummaries `shouldBe` [docB.id]
+            sTrashedRefreshed.totalDocuments `shouldBe` 1
+            sTrashedRefreshed.serverListOffset `shouldBe` 1
+            fmap (.deletedAt) sTrashedRefreshed.selectedDocument `shouldBe` Just (Just sampleLaterUtcTime)
+            cmdsTrash <- readIORef cmdRef
+            let isReadOnlySync :: EditorCommand -> Bool
+                isReadOnlySync (CmdSyncDocument p) = p.readOnly && not p.resetHistory
+                isReadOnlySync _                   = False
+            any isReadOnlySync cmdsTrash `shouldBe` True
+
+            -- 7. Unapplied draft on trashed doc: remote restore triggers RestoreLocalDraft, while remote 404 rescues into orphanedDrafts
+            let storedDraftA :: StoredDraft
+                storedDraftA = StoredDraft
+                    { docId         = docA.id
+                    , ownerId       = Just session.user.id
+                    , titleInput    = toText docA.title
+                    , body          = DocumentBody "退避ドラフト本文"
+                    , format        = docA.format
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = docA.updatedAt
+                    , savedAt       = sampleLaterUtcTime
+                    }
+                sTrashedWithDraft :: ClientState
+                sTrashedWithDraft = sTrashedRefreshed
+                    { storedDrafts     = Map.singleton docA.id storedDraftA
+                    , staleDraftPrompt = Just storedDraftA
+                    }
+            writeIORef serverDocARef docA
+            (sRestoredDraft, _) <- runActionQueue env [RequestOpenDocument docA.id] sTrashedWithDraft
+            sRestoredDraft.draft.body `shouldBe` DocumentBody "退避ドラフト本文"
+            sRestoredDraft.restoredDraftDocId `shouldBe` Just docA.id
+            sRestoredDraft.staleDraftPrompt `shouldBe` Nothing
+
+            (env404WithDraft, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "Document not found" Nothing)))))
+            (sOrphaned404, _) <- runActionQueue env404WithDraft [RequestOpenDocument docA.id] sTrashedWithDraft
+            sOrphaned404.selectedDocument `shouldBe` Nothing
+            Map.member docA.id sOrphaned404.orphanedDrafts `shouldBe` True
+            Map.member docA.id sOrphaned404.storedDrafts `shouldBe` True
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
