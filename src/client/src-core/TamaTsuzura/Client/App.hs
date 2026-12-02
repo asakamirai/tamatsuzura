@@ -67,9 +67,12 @@ module TamaTsuzura.Client.App
     , isNarrowCompactActive
     , isExtQuickBarExpanded
     , isMobileBottomToolbarActive
+    , shouldAutoFocusEditorOnOpen
+    , lookupClampedCursorPosition
     , buildListQueryFromFilter
     , hasActiveFilters
     , buildEditorSyncPayload
+    , buildEditorSyncPayloadForOpen
       -- * 純粋な状態初期化・遷移関数
     , initialClientState
     , resetWorkspaceForUnauthenticated
@@ -206,6 +209,7 @@ import           TamaTsuzura.Client.OfflineSync
     , CachedDocumentSummary(..)
     , ConflictKind(..)
     , DisplaySettings(..)
+    , DocumentCursorPosition(..)
     , EditorFontSize(..)
     , ExtQuickBarMode(..)
     , LayoutDensity(..)
@@ -222,11 +226,14 @@ import           TamaTsuzura.Client.OfflineSync
     , buildConflictRecoveryRequest
     , buildSyncCreateRequest
     , buildSyncUpdateRequest
+    , clampCursorOffsetToBody
+    , coarsePointerSub
+    , collectCachedTagsAndFolders
     , defaultDisplaySettings
     , enqueuePendingSave
-    , collectCachedTagsAndFolders
     , filterCachedDocumentsSorted
     , filterCachedSummariesSorted
+    , filterCursorPositionsForUser
     , hasPendingSavePayloadDiff
     , insertCachedDocumentLru
     , isConflictError
@@ -241,6 +248,8 @@ import           TamaTsuzura.Client.OfflineSync
     , mkLocalDocumentId
     , networkStatusSub
     , nextPendingSyncSaveExcluding
+    , normalizeScrollTop
+    , renameCursorPositionInMap
     , sortDocumentSummaries
     , tabSyncEventsSub
     , toCachedDocumentSummary
@@ -313,6 +322,7 @@ import           TamaTsuzura.Common.Document
     , emptyTagSet
     , initialRevisionNumber
     , isTrashed
+    , mkDocumentId
     , mkDocumentTitle
     , mkFolderPath
     , mkTagSetFromTexts
@@ -1078,6 +1088,8 @@ data ClientState = ClientState
       -- ^ 直近ブラウザ側へ同期した @beforeunload@ 離脱確認ガード値
     , lastSyncedDraftContextKey    :: !(Maybe (DocumentId, UserId, Text, DocumentFormat, Text, Text, UTCTime))
       -- ^ 直近ブラウザ側ドラフトブリッジへ同期した軽量ドラフト文脈キー (本文コピーなしで離脱時 180ms 未送信分を同期フラッシュするため)
+    , lastSyncedCursorContextKey   :: !(Maybe (UserId, DocumentId))
+      -- ^ 直近ブラウザ側オフラインブリッジへ同期したカーソル回収文脈 @(ownerId, docId)@ (@pagehide@ / @visibilitychange@ 同期回収用)
     , previewDebounceSeq           :: !Int
       -- ^ 分割プレビュー更新デバウンスの世代番号 (古いタイマー応答を無視する)
     , hasCachedPreview             :: !Bool
@@ -1128,6 +1140,10 @@ data ClientState = ClientState
       -- ^ 起動時の IndexedDB オフラインストア読み込み (@OfflineSummariesLoaded@) 完了待ちか
     , draftsLoading                :: !Bool
       -- ^ 起動時の IndexedDB ドラフト一覧読み込み (@DraftsLoaded@) 完了待ちか
+    , cursorPositionsLoading       :: !Bool
+      -- ^ 起動時の IndexedDB カーソル・スクロール位置一覧読み込み (@CursorPositionsLoaded@) 完了待ちか
+    , cursorPositions              :: !(Map DocumentId DocumentCursorPosition)
+      -- ^ 現在ログイン中ユーザーの文書別カーソル・スクロール位置キャッシュ (文書 ID キー)
     , pendingOfflineWrites         :: !Int
       -- ^ 完了待ちの重要 IndexedDB 書き込み件数 (@beforeunload@ 早期解除防止用)
     , failedOfflineWriteDocIds     :: !(Set DocumentId)
@@ -1194,6 +1210,8 @@ data ClientState = ClientState
       -- ^ モバイル狭幅 (@max-width: 899px@) か (@ModeSplit@ フォールバック・手動コンパクト判定用)
     , isCompactViewport            :: !Bool
       -- ^ 小型スマートフォン幅 (@max-width: 600px@) か (拡張クイックバー自動折りたたみ判定用)
+    , hasCoarsePointer             :: !Bool
+      -- ^ 主入力装置がタッチ等の粗ポインタ (@pointer: coarse@) か (文書オープン時の自動フォーカス抑止判定用)
     , registrationEnabled          :: !Bool
       -- ^ サーバの @GET /api/health@ が報告する新規登録可否フラグ (既定 'True')
     , accountSettings              :: !AccountSettingsState
@@ -1238,6 +1256,8 @@ data ClientAction
       -- ^ ビューポート幅のモバイル狭幅 (@max-width: 899px@) 変化通知
     | ViewportCompactChanged !Bool
       -- ^ ビューポート幅の小型スマートフォン幅 (@max-width: 600px@) 変化通知
+    | CoarsePointerChanged !Bool
+      -- ^ 主入力装置の粗ポインタ (@pointer: coarse@) 変化通知
     | SetThemeMode !ThemeMode
       -- ^ 配色テーマの変更
     | SetEditorFontSize !EditorFontSize
@@ -1534,6 +1554,8 @@ data ClientAction
       -- ^ IndexedDB オフラインキャッシュ・未同期保存キュー・競合退避レコードの読み込み結果 (認証世代, 各結果)
     | OfflineSummariesLoaded !Int !(Either Text [CachedDocumentSummary]) !(Either Text [PendingSyncSave]) !(Either Text [SyncConflict])
       -- ^ 起動時の軽量キャッシュメタデータ・未同期保存キュー・競合退避レコードの読み込み結果 (認証世代, 各結果)
+    | CursorPositionsLoaded !Int !UserId !(Either Text [DocumentCursorPosition])
+      -- ^ 起動時のユーザー別カーソル・スクロール位置一覧の読み込み結果 (認証世代, 所有者 ID, 結果)
     | CachedDocumentLoaded !Int !DocumentId !Bool !(Maybe ApiClientError) !(Either Text (Maybe CachedDocument))
       -- ^ IndexedDB からの単一文書オンデマンド読み込み結果 (認証世代, 文書 ID, 自動復元か, 元ネットワークエラー, 結果)
     | OfflineWriteChecked !Int !(Maybe DocumentId) !(Either Text ())
@@ -1682,6 +1704,7 @@ initialClientState exts =
             , hasPendingEditorBody         = False
             , lastBeforeUnloadGuard        = False
             , lastSyncedDraftContextKey    = Nothing
+            , lastSyncedCursorContextKey   = Nothing
             , previewDebounceSeq           = 0
             , hasCachedPreview             = False
             , cachedPreviewSource          = ""
@@ -1707,6 +1730,8 @@ initialClientState exts =
             , isServingOfflineCache        = False
             , offlineStoreLoading          = False
             , draftsLoading                = False
+            , cursorPositionsLoading       = False
+            , cursorPositions              = Map.empty
             , pendingOfflineWrites         = 0
             , failedOfflineWriteDocIds     = Set.empty
             , pendingSaveRollbacks         = Map.empty
@@ -1740,6 +1765,7 @@ initialClientState exts =
             , toolbarMenuOpen              = False
             , isNarrowViewport             = False
             , isCompactViewport            = False
+            , hasCoarsePointer             = False
             , registrationEnabled          = True
             , accountSettings              = emptyAccountSettingsState
             , exportModalOpen              = False
@@ -1837,6 +1863,8 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , isServingOfflineCache        = False
     , offlineStoreLoading          = False
     , draftsLoading                = False
+    , cursorPositionsLoading       = False
+    , cursorPositions              = Map.empty
     , pendingOfflineWrites         = 0
     , failedOfflineWriteDocIds     = Set.empty
     , pendingSaveRollbacks         = Map.empty
@@ -2304,10 +2332,69 @@ hasActiveFilters flt =
         || isJust flt.selectedTag
         || isJust flt.selectedFolder
 
--- | 現在のクライアント状態から CodeMirror 6 同期ペイロードを構築する。
+-- | 文書オープン時に CodeMirror 6 エディタへ自動フォーカスしてよいかを純粋に判定する。
+-- PC 広幅・非粗ポインタかつ編集可能な通常執筆状態のみ 'True' とし、
+-- モバイル狭幅・タッチ環境（ソフトキーボードの誤展開防止）や、
+-- ゴミ箱の読み取り専用文書・プレビューモード・モーダル／補助パネル展開中は 'False' を返す。
+shouldAutoFocusEditorOnOpen :: ClientState -> Bool
+shouldAutoFocusEditorOnOpen state = case state.selectedDocument of
+    Nothing  -> False
+    Just doc ->
+        not (isTrashed doc)
+            && not state.isNarrowViewport
+            && not state.hasCoarsePointer
+            && state.editorViewMode /= ModePreview
+            && not state.revisionHistory.isHistoryOpen
+            && not state.extensionsPanelOpen
+            && not state.searchPanel.isOpen
+            && not state.commandPaletteOpen
+            && not state.exportModalOpen
+            && not state.accountSettings.accountModalOpen
+            && not state.confirmEmptyTrash
+            && isNothing state.confirmSoftDelete
+            && isNothing state.confirmPermanentDelete
+            && isNothing state.pendingNavigation
+            && isNothing state.conflictMerge
+
+-- | 指定文書の記憶済みカーソル・スクロール位置を現在ユーザー所有分で参照し、
+-- 現在の本文長へ安全にクランプした @(cursorOffset, scrollTop)@ を返す。
+lookupClampedCursorPosition :: DocumentId -> Text -> ClientState -> Maybe (Int, Int)
+lookupClampedCursorPosition docId bodyText state = do
+    uid <- currentUserId state
+    pos <- Map.lookup docId state.cursorPositions
+    if pos.ownerId == uid
+        then Just (clampCursorOffsetToBody bodyText pos.cursorOffset, normalizeScrollTop pos.scrollTop)
+        else Nothing
+
+-- | 現在のクライアント状態から CodeMirror 6 同期ペイロードを構築する (非オープン更新向け、自動フォーカスなし)。
 buildEditorSyncPayload :: UiMessages -> Bool -> ClientState -> Maybe EditorSyncPayload
 buildEditorSyncPayload msgs shouldResetHistory =
     buildEditorSyncPayloadWithSelection msgs shouldResetHistory Nothing
+
+-- | 文書オープン／再オープン向けに、記憶済みカーソル・スクロール位置の復元および
+-- 環境別の自動フォーカス判定を組み込んだ CodeMirror 6 同期ペイロードを構築する。
+buildEditorSyncPayloadForOpen :: UiMessages -> Bool -> ClientState -> Maybe EditorSyncPayload
+buildEditorSyncPayloadForOpen msgs shouldResetHistory state = case state.selectedDocument of
+    Nothing  -> Nothing
+    Just doc ->
+        let bodyText :: Text
+            bodyText = toText state.draft.body
+
+            mRestored :: Maybe (Int, Int)
+            mRestored = lookupClampedCursorPosition doc.id bodyText state
+        in  Just EditorSyncPayload
+                { docId               = toText doc.id
+                , version             = state.editorSyncVersion
+                , body                = bodyText
+                , format              = state.draft.format
+                , readOnly            = isTrashed doc
+                , placeholder         = msgs.editorBodyPlaceholder
+                , resetHistory        = shouldResetHistory
+                , selection           = Nothing
+                , initialCursorOffset = fmap fst mRestored
+                , initialScrollTop    = fmap snd mRestored
+                , autoFocus           = shouldAutoFocusEditorOnOpen state
+                }
 
 -- | 任意の選択範囲指定付きで CodeMirror 6 同期ペイロードを構築する。
 buildEditorSyncPayloadWithSelection ::
@@ -2319,14 +2406,17 @@ buildEditorSyncPayloadWithSelection ::
 buildEditorSyncPayloadWithSelection msgs shouldResetHistory mSel state = case state.selectedDocument of
     Nothing  -> Nothing
     Just doc -> Just EditorSyncPayload
-        { docId        = toText doc.id
-        , version      = state.editorSyncVersion
-        , body         = toText state.draft.body
-        , format       = state.draft.format
-        , readOnly     = isTrashed doc
-        , placeholder  = msgs.editorBodyPlaceholder
-        , resetHistory = shouldResetHistory
-        , selection    = mSel
+        { docId               = toText doc.id
+        , version             = state.editorSyncVersion
+        , body                = toText state.draft.body
+        , format              = state.draft.format
+        , readOnly            = isTrashed doc
+        , placeholder         = msgs.editorBodyPlaceholder
+        , resetHistory        = shouldResetHistory
+        , selection           = mSel
+        , initialCursorOffset = Nothing
+        , initialScrollTop    = Nothing
+        , autoFocus           = False
         }
 
 -- | 拡張レジストリ内の該当コマンドを検索し、フォーマット制約を検証した上で現在の本文へ純粋に適用する。
@@ -3518,6 +3608,8 @@ applyEditorEvent evt state = case evt of
                 state
     EvtCursorMoved stats ->
         state { editorStats = stats }
+    EvtCursorPositionChanged{} ->
+        state
     EvtSaveShortcut ->
         state
     EvtOpenSearch showRep mInitQuery ->
@@ -3592,14 +3684,15 @@ requiresPendingBodyFlush action = case action of
 -- @cachedPreviewSource == rawBody@ の全文比較すら実行しない。
 mayAffectPreview :: ClientAction -> Bool
 mayAffectPreview action = case action of
-    EditorEventReceived EvtCursorMoved{}  -> False
-    EditorEventReceived EvtHistoryState{} -> False
-    EditorEventReceived EvtSearchStatus{} -> False
-    EditorEventReceived EvtBodyDirty{}    -> False
-    EditorEventReceived EvtOpenSearch{}   -> False
-    EditorEventReceived EvtCloseSearch    -> False
-    EditorEventReceived EvtSaveShortcut   -> False
-    EditorEventReceived EvtOpenCommandPalette -> False
+    EditorEventReceived EvtCursorMoved{}           -> False
+    EditorEventReceived EvtCursorPositionChanged{} -> False
+    EditorEventReceived EvtHistoryState{}          -> False
+    EditorEventReceived EvtSearchStatus{}          -> False
+    EditorEventReceived EvtBodyDirty{}             -> False
+    EditorEventReceived EvtOpenSearch{}            -> False
+    EditorEventReceived EvtCloseSearch             -> False
+    EditorEventReceived EvtSaveShortcut            -> False
+    EditorEventReceived EvtOpenCommandPalette      -> False
     FlushSplitPreview{}                   -> False
     UpdateSearchQuery{}                   -> False
     UpdateReplaceText{}                   -> False
@@ -3617,6 +3710,7 @@ mayAffectPreview action = case action of
     CloseOverflowMenus                    -> False
     ViewportNarrowChanged{}               -> False
     ViewportCompactChanged{}              -> False
+    CoarsePointerChanged{}                -> False
     SetThemeMode{}                        -> False
     SetEditorFontSize{}                   -> False
     SetLayoutDensity{}                    -> False
@@ -3692,15 +3786,16 @@ shouldCloseOverflowMenus action = case action of
 -- 毎打鍵・カーソル移動・検索語入力などの高頻度アクションで最大 5 MiB の @Eq Document@ 比較を避けるために用いる。
 mayChangeSelectedDocument :: ClientAction -> Bool
 mayChangeSelectedDocument action = case action of
-    SelectedDocumentRefreshed{}               -> False
-    EditorEventReceived EvtCursorMoved{}      -> False
-    EditorEventReceived EvtBodyDirty{}        -> False
-    EditorEventReceived EvtBodyChanged{}      -> False
-    EditorEventReceived EvtHistoryState{}     -> False
-    EditorEventReceived EvtSearchStatus{}     -> False
-    EditorEventReceived EvtOpenSearch{}       -> False
-    EditorEventReceived EvtCloseSearch        -> False
-    EditorEventReceived EvtOpenCommandPalette -> False
+    SelectedDocumentRefreshed{}                    -> False
+    EditorEventReceived EvtCursorMoved{}           -> False
+    EditorEventReceived EvtCursorPositionChanged{} -> False
+    EditorEventReceived EvtBodyDirty{}             -> False
+    EditorEventReceived EvtBodyChanged{}           -> False
+    EditorEventReceived EvtHistoryState{}          -> False
+    EditorEventReceived EvtSearchStatus{}          -> False
+    EditorEventReceived EvtOpenSearch{}            -> False
+    EditorEventReceived EvtCloseSearch             -> False
+    EditorEventReceived EvtOpenCommandPalette      -> False
     FlushSplitPreview{}                       -> False
     UpdateDraftTitle{}                        -> False
     UpdateDraftFormat{}                       -> False
@@ -3723,6 +3818,7 @@ mayChangeSelectedDocument action = case action of
     CloseOverflowMenus                        -> False
     ViewportNarrowChanged{}                   -> False
     ViewportCompactChanged{}                  -> False
+    CoarsePointerChanged{}                    -> False
     SetThemeMode{}                            -> False
     SetEditorFontSize{}                       -> False
     SetLayoutDensity{}                        -> False
@@ -3815,6 +3911,11 @@ updateClient env action = do
                 )
                 nextDraftCtxKey
         io_ (env.draftStorage.setActiveDraftContext mLightDraft)
+    let nextCursorCtxKey :: Maybe (UserId, DocumentId)
+        nextCursorCtxKey = (,) <$> currentUserId stFinal <*> fmap (.id) stFinal.selectedDocument
+    when (stFinal.lastSyncedCursorContextKey /= nextCursorCtxKey) $ do
+        modify (\ s -> s { lastSyncedCursorContextKey = nextCursorCtxKey })
+        io_ (env.offlineStore.setActiveCursorContext nextCursorCtxKey)
 
 -- | プレビュー表示中かつ本文が変更された場合のみ Markdown パース結果をキャッシュ更新する。
 -- 文書未選択時は旧文書の AST を解放してメモリ残留を防ぐ。
@@ -3860,6 +3961,7 @@ updateClientCore env action = case action of
                 <*> env.offlineStore.loadDisplaySettings
         io (ViewportNarrowChanged <$> env.offlineStore.isViewportNarrow)
         io (ViewportCompactChanged <$> env.offlineStore.isViewportCompact)
+        io (CoarsePointerChanged <$> env.offlineStore.isCoarsePointer)
         io (InitialRouteLoaded <$> env.router.readPathname)
         triggerSessionBootstrap
     InitialRouteLoaded rawPath -> do
@@ -3879,12 +3981,18 @@ updateClientCore env action = case action of
             ParsedRoute (RouteDocument docId) -> do
                 modify (\ s -> s { pendingDeepLinkDocId = Just docId, suppressInitialDraftAutoOpen = False })
                 stNow <- get
-                when (isJust (currentUserProfile stNow) && not stNow.offlineStoreLoading && not stNow.draftsLoading) $
+                when (isJust (currentUserProfile stNow)
+                        && not stNow.offlineStoreLoading
+                        && not stNow.draftsLoading
+                        && not stNow.cursorPositionsLoading) $
                     maybeOpenInitialDocument stNow.authSessionSeq
             ParsedRoute RouteHome -> do
                 modify (\ s -> s { pendingDeepLinkDocId = Nothing, suppressInitialDraftAutoOpen = False })
                 stNow <- get
-                when (isJust (currentUserProfile stNow) && not stNow.offlineStoreLoading && not stNow.draftsLoading) $
+                when (isJust (currentUserProfile stNow)
+                        && not stNow.offlineStoreLoading
+                        && not stNow.draftsLoading
+                        && not stNow.cursorPositionsLoading) $
                     maybeOpenInitialDocument stNow.authSessionSeq
     BrowserPopState rawPath -> do
         st <- get
@@ -3943,6 +4051,7 @@ updateClientCore env action = case action of
                                 modify (\ s -> s { pendingDeepLinkDocId = Nothing })
                                 case targetRoute of
                                     RouteHome -> do
+                                        flushSelectedCursorPosition
                                         modify $ \ s -> (clearSelectedDocumentState s)
                                             { openingDocumentId   = Nothing
                                             , autoOpeningDraftId  = Nothing
@@ -3998,6 +4107,8 @@ updateClientCore env action = case action of
                     then ModeEdit
                     else st.editorViewMode
             }
+    CoarsePointerChanged isCoarse ->
+        modify (\ st -> st { hasCoarsePointer = isCoarse })
     SetThemeMode nextTheme -> do
         st <- get
         let nextDs :: DisplaySettings
@@ -4136,6 +4247,7 @@ updateClientCore env action = case action of
                                 io (FoldersLoaded stAfter.authSessionSeq <$> listFolders env.apiClient)
                                 refreshSelectedDocumentIfClean
                     | otherwise -> do
+                        flushSelectedCursorPosition
                         stCur <- get
                         maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) stCur.bulkExportHandle
                         releaseSyncLockIfHeld
@@ -4628,7 +4740,9 @@ updateClientCore env action = case action of
                     when shouldCleanRedundant (io_ (env.draftStorage.deleteStoredDraft docId))
                     when isCurrentOpen $
                         for_ mHistoryMode (\ mode -> syncBrowserUrl mode (RouteDocument doc.id))
-                    syncEditorFromCurrentState False
+                    if isCurrentOpen
+                        then syncEditorForOpen False
+                        else syncEditorFromCurrentState False
                 Left err
                     | isNetworkError err, isCurrentOpen, Just uid <- currentUserId stBefore, Just cached <- Map.lookup docId stBefore.cachedDocuments, cached.ownerId == uid -> do
                         let wasAutoOpen :: Bool
@@ -4643,7 +4757,7 @@ updateClientCore env action = case action of
                                     then opened
                                     else opened { statusNotice = opened.statusNotice <|> Just env.messages.noticeOpenedFromCache }
                         for_ mHistoryMode (\ mode -> syncBrowserUrl mode (RouteDocument effectiveDoc.id))
-                        syncEditorFromCurrentState False
+                        syncEditorForOpen False
                     | isNetworkError err
                         , isCurrentOpen
                         , Map.member docId stBefore.cachedDocSummaries || Map.member docId stBefore.pendingSaves ->
@@ -4743,6 +4857,7 @@ updateClientCore env action = case action of
         if isCurrentDocumentDirty st
             then modify (\ s -> s { pendingNavigation = Just NavReturnToList })
             else do
+                flushSelectedCursorPosition
                 modify (\ s -> s { mobilePane = PaneList, exportModalOpen = False, commandPaletteOpen = False, pendingDeepLinkDocId = Nothing })
                 syncBrowserUrl HistoryPush RouteHome
     ConfirmDiscardNavigation -> do
@@ -4973,6 +5088,7 @@ updateClientCore env action = case action of
                                         , confirmSoftDelete        = if s.confirmSoftDelete == Just docId then Nothing else s.confirmSoftDelete
                                         , confirmPermanentDelete   = if s.confirmPermanentDelete == Just docId then Nothing else s.confirmPermanentDelete
                                         , storedDrafts             = nextStoredDrafts
+                                        , cursorPositions          = maybe s.cursorPositions (\ uid -> renameCursorPositionInMap uid docId doc.id s.cursorPositions) (currentUserId s)
                                         , pendingSaves             = Map.delete docId (Map.delete doc.id s.pendingSaves)
                                         , cachedDocuments          = Map.delete docId s.cachedDocuments
                                         , cachedDocSummaries       = Map.delete docId s.cachedDocSummaries
@@ -5000,6 +5116,7 @@ updateClientCore env action = case action of
                                 env.offlineStore.deleteSyncConflict docId
                                 env.offlineStore.deleteSyncConflict doc.id
                                 env.draftStorage.deleteStoredDraft docId
+                                for_ (currentUserId stAfter) (\ uid -> env.offlineStore.renameCursorPosition uid docId doc.id)
                                 for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                                 when (fmap (.id) stBefore.selectedDocument == Just docId) $
                                     env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id))
@@ -5012,6 +5129,10 @@ updateClientCore env action = case action of
                                     base = applyDocumentSaved env.messages docId (Right doc) s
                                 in  base
                                         { pendingSaves             = Map.delete docId (Map.delete doc.id base.pendingSaves)
+                                        , cursorPositions          =
+                                            if idChanged
+                                                then maybe base.cursorPositions (\ uid -> renameCursorPositionInMap uid docId doc.id base.cursorPositions) (currentUserId base)
+                                                else base.cursorPositions
                                         , cachedDocuments          = if idChanged then Map.delete docId base.cachedDocuments else base.cachedDocuments
                                         , cachedDocSummaries       = if idChanged then Map.delete docId base.cachedDocSummaries else base.cachedDocSummaries
                                         , syncConflicts            = Map.delete docId (Map.delete doc.id base.syncConflicts)
@@ -5042,6 +5163,7 @@ updateClientCore env action = case action of
                                     env.offlineStore.deletePendingSave doc.id
                                     env.offlineStore.deleteSyncConflict doc.id
                                     env.draftStorage.deleteStoredDraft docId
+                                    for_ (currentUserId stAfter) (\ uid -> env.offlineStore.renameCursorPosition uid docId doc.id)
                                 for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                             if fmap (.id) stAfter.selectedDocument == Just doc.id
                                 then do
@@ -5099,6 +5221,53 @@ updateClientCore env action = case action of
         io_ (env.sendEditorCmd CmdRedo)
     EditorEventReceived evt -> case evt of
         EvtSaveShortcut -> triggerSaveCurrentDocument
+        EvtCursorPositionChanged rawDocId rawOffset rawScroll isImmediate -> do
+            st <- get
+            -- 選択文書が解放済み (完全削除・ログアウト・別ユーザー切替等) の後に
+            -- アンマウント経由で届く遅延イベントによる削除レコード復活やユーザー間漏洩を遮断する。
+            case (currentUserId st, st.selectedDocument, mkDocumentId rawDocId) of
+                (Just uid, Just curDoc, Right docId) -> do
+                    let clampedOffset :: Int
+                        clampedOffset
+                            | curDoc.id == docId =
+                                clampCursorOffsetToBody (toText st.draft.body) rawOffset
+                            | otherwise = case Map.lookup docId st.cachedDocuments of
+                                Just cached | cached.ownerId == uid ->
+                                    clampCursorOffsetToBody (toText cached.document.body) rawOffset
+                                _ ->
+                                    max 0 rawOffset
+
+                        clampedScroll :: Int
+                        clampedScroll = normalizeScrollTop rawScroll
+
+                        fallbackUpdatedAt :: UTCTime
+                        fallbackUpdatedAt = case Map.lookup docId st.cursorPositions of
+                            Just prev -> prev.updatedAt
+                            Nothing   -> curDoc.updatedAt
+
+                        inMemoryPos :: DocumentCursorPosition
+                        inMemoryPos = DocumentCursorPosition
+                            { ownerId      = uid
+                            , docId        = docId
+                            , cursorOffset = clampedOffset
+                            , scrollTop    = clampedScroll
+                            , updatedAt    = fallbackUpdatedAt
+                            }
+                    modify (\ s -> s { cursorPositions = Map.insert docId inMemoryPos s.cursorPositions })
+                    io_ $ do
+                        now <- env.getCurrentUtcTime
+                        let persistedPos :: DocumentCursorPosition
+                            persistedPos = DocumentCursorPosition
+                                { ownerId      = uid
+                                , docId        = docId
+                                , cursorOffset = clampedOffset
+                                , scrollTop    = clampedScroll
+                                , updatedAt    = now
+                                }
+                        if isImmediate
+                            then env.offlineStore.flushCursorPosition persistedPos
+                            else env.offlineStore.putCursorPosition persistedPos
+                _ -> pure ()
         EvtOpenCommandPalette -> do
             st <- get
             when (isJust st.selectedDocument) $ do
@@ -5292,12 +5461,14 @@ updateClientCore env action = case action of
                         , pendingSaveRollbacks     = Map.delete docId s.pendingSaveRollbacks
                         , conflictWriteRollbacks   = Map.delete docId s.conflictWriteRollbacks
                         , orphanedDrafts           = Map.delete docId s.orphanedDrafts
+                        , cursorPositions          = Map.delete docId s.cursorPositions
                         }
                     io_ (env.offlineStore.deleteCachedDocument docId)
                     io_ (env.offlineStore.deletePendingSave docId)
                     io_ (env.offlineStore.deleteSyncConflict docId)
                     io_ (env.draftStorage.deleteStoredDraft docId)
-                    for_ (currentUserId stBefore) $ \ uid ->
+                    for_ (currentUserId stBefore) $ \ uid -> do
+                        io_ (env.offlineStore.deleteCursorPosition uid docId)
                         io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId TabPermanentDelete))
                     when wasSelected $ do
                         io_ (env.sendEditorCmd CmdResetEditor)
@@ -5770,12 +5941,14 @@ updateClientCore env action = case action of
                                             , pendingSaves           = Map.delete did base.pendingSaves
                                             , syncConflicts          = Map.delete did base.syncConflicts
                                             , conflictWriteRollbacks = Map.delete did base.conflictWriteRollbacks
+                                            , cursorPositions        = Map.delete did base.cursorPositions
                                             }
                                 io_ (env.offlineStore.deleteCachedDocument did)
                                 io_ (env.offlineStore.deletePendingSave did)
                                 io_ (env.offlineStore.deleteSyncConflict did)
                                 io_ (env.draftStorage.deleteStoredDraft did)
-                                for_ (currentUserId st) $ \ uid ->
+                                for_ (currentUserId st) $ \ uid -> do
+                                    io_ (env.offlineStore.deleteCursorPosition uid did)
                                     io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid did TabPermanentDelete))
                             else do
                                 modify $ \ s ->
@@ -5938,12 +6111,15 @@ updateClientCore env action = case action of
                                     _ -> pure ()
                             _ -> pure ()
                 stAfterDrafts <- get
-                -- ドラフト読込が成功・失敗のいずれであっても、OfflineSummariesLoaded 完了後かつ未選択であれば
-                -- 初期文書オープン（ディープリンク優先・次点で自動ドラフト復元）を決定的に実行する。
-                when (isNothing stAfterDrafts.selectedDocument && not stAfterDrafts.offlineStoreLoading) $
+                -- ドラフト読込が成功・失敗のいずれであっても、OfflineSummariesLoaded および
+                -- CursorPositionsLoaded 完了後かつ未選択であれば初期文書オープンを決定的に実行する。
+                when (isNothing stAfterDrafts.selectedDocument
+                        && not stAfterDrafts.offlineStoreLoading
+                        && not stAfterDrafts.cursorPositionsLoading) $
                     maybeOpenInitialDocument seqNo
                 stAfterInit <- get
                 when (not stAfterInit.offlineStoreLoading
+                        && not stAfterInit.cursorPositionsLoading
                         && stAfterInit.networkStatus == NetworkOnline
                         && not (Map.null stAfterInit.pendingSaves))
                     triggerSyncNext
@@ -6523,6 +6699,25 @@ updateClientCore env action = case action of
         when (seqNo == st.authSessionSeq && isJust (currentUserProfile st)) $ do
             modify (applyOfflineSummariesLoaded eSummaries ePending eConflicts)
             postOfflineStoreLoaded seqNo
+    CursorPositionsLoaded seqNo uid ePositions -> do
+        st <- get
+        when (seqNo == st.authSessionSeq && currentUserId st == Just uid) $ do
+            modify $ \ s ->
+                let loadedMap :: Map DocumentId DocumentCursorPosition
+                    loadedMap = case ePositions of
+                        Right items -> filterCursorPositionsForUser uid items
+                        Left _      -> Map.empty
+                in  s
+                        { cursorPositions        = Map.union s.cursorPositions loadedMap
+                        , cursorPositionsLoading = False
+                        }
+            stAfter <- get
+            when (not stAfter.offlineStoreLoading && not stAfter.draftsLoading) $ do
+                when (isNothing stAfter.selectedDocument) $
+                    maybeOpenInitialDocument seqNo
+                stFinal <- get
+                when (stFinal.networkStatus == NetworkOnline && not (Map.null stFinal.pendingSaves))
+                    triggerSyncNext
     CachedDocumentLoaded seqNo docId isAutoOpen mFallbackErr eCached -> do
         st <- get
         when (seqNo == st.authSessionSeq && st.openingDocumentId == Just docId) $
@@ -6548,7 +6743,7 @@ updateClientCore env action = case action of
                                     then opened
                                     else opened { statusNotice = opened.statusNotice <|> Just env.messages.noticeOpenedFromCache }
                         for_ mHistoryMode (\ mode -> syncBrowserUrl mode (RouteDocument effectiveDoc.id))
-                        syncEditorFromCurrentState False
+                        syncEditorForOpen False
                     (Just uid, _) | Just ps <- mPending, ps.ownerId == uid -> do
                         let fallbackDoc :: Document
                             fallbackDoc = documentFromPendingSave ps
@@ -6559,7 +6754,7 @@ updateClientCore env action = case action of
                                     then opened
                                     else opened { statusNotice = opened.statusNotice <|> Just env.messages.noticeOpenedFromCache }
                         for_ mHistoryMode (\ mode -> syncBrowserUrl mode (RouteDocument fallbackDoc.id))
-                        syncEditorFromCurrentState False
+                        syncEditorForOpen False
                     _ -> case mFallbackErr of
                         Just apiErr -> do
                             modify (applyDocumentLoaded env.messages docId (Left apiErr))
@@ -6760,6 +6955,7 @@ updateClientCore env action = case action of
                     in  s
                             { selectedDocument         = promotedDoc
                             , storedDrafts             = nextStoredDrafts
+                            , cursorPositions          = maybe s.cursorPositions (\ oldId -> renameCursorPositionInMap uid oldId newDocId s.cursorPositions) mOldId
                             , cachedDocuments          = maybe id Map.delete mOldId s.cachedDocuments
                             , cachedDocSummaries       = maybe id Map.delete mOldId s.cachedDocSummaries
                             , pendingSaves             = maybe id Map.delete mOldId (Map.delete newDocId s.pendingSaves)
@@ -6773,6 +6969,8 @@ updateClientCore env action = case action of
                                     then Just env.messages.noticeOtherTabUpdated
                                     else s.statusNotice
                             }
+                for_ mOldId $ \ oldId ->
+                    io_ (env.offlineStore.renameCursorPosition uid oldId newDocId)
                 when promotedSelected $
                     for_ mOldId $ \ oldId -> do
                         io_ (env.sendEditorCmd (CmdRenameDocumentId (toText oldId) (toText newDocId)))
@@ -6872,6 +7070,7 @@ updateClientCore env action = case action of
                             , conflictWriteRollbacks   = if isPermanent then Map.delete docId s.conflictWriteRollbacks else s.conflictWriteRollbacks
                             , storedDrafts             = if isDirtySelected then s.storedDrafts else Map.delete docId s.storedDrafts
                             , orphanedDrafts           = if isPermanent then Map.delete docId s.orphanedDrafts else s.orphanedDrafts
+                            , cursorPositions          = if isPermanent then Map.delete docId s.cursorPositions else s.cursorPositions
                             , cachedDocuments          = nextCachedDocs
                             , cachedDocSummaries       = nextCachedSummaries
                             , selectedDocument         = nextSelectedDoc
@@ -6904,6 +7103,8 @@ updateClientCore env action = case action of
                                         , availableFolders  = cachedFolders
                                         }
                             else base
+                when isPermanent $
+                    io_ (env.offlineStore.deleteCursorPosition uid docId)
                 when shouldClearLocalSelected $ do
                     io_ (env.sendEditorCmd CmdResetEditor)
                     syncBrowserUrl HistoryReplace RouteHome
@@ -6957,10 +7158,12 @@ updateClientCore env action = case action of
                             { selectedDocument    = Nothing
                             , draft               = emptyEditorDraft
                             , editorStats         = emptyEditorStats
+                            , cursorPositions     = Map.delete docId s.cursorPositions
                             , extensionsPanelOpen = False
                             , mobilePane          = PaneList
                             , statusNotice        = Just env.messages.noticeOtherTabDeleted
                             }
+                        for_ (currentUserId st) (\ uid -> io_ (env.offlineStore.deleteCursorPosition uid docId))
                         io_ (env.sendEditorCmd CmdResetEditor)
                         syncBrowserUrl HistoryReplace RouteHome
                     Left _ -> pure ()
@@ -7233,6 +7436,10 @@ updateClientCore env action = case action of
                                 , cachedDocuments          = nextCached
                                 , cachedDocSummaries = nextCachedSummaries
                                 , storedDrafts       = nextStoredDrafts
+                                , cursorPositions    =
+                                    if idChanged
+                                        then maybe s.cursorPositions (\ uid -> renameCursorPositionInMap uid docId doc.id s.cursorPositions) (currentUserId s)
+                                        else s.cursorPositions
                                 , syncConflicts      = nextConflicts
                                 , documentSummaries  = nextSummaries
                                 , selectedDocument   = if isSameSelected then Just doc else s.selectedDocument
@@ -7280,6 +7487,7 @@ updateClientCore env action = case action of
                             env.offlineStore.deleteCachedDocument docId
                             env.offlineStore.deleteSyncConflict doc.id
                             env.draftStorage.deleteStoredDraft docId
+                            for_ (currentUserId stPostSync) (\ uid -> env.offlineStore.renameCursorPosition uid docId doc.id)
                         for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                         when (isSameSelected && not stillDirty) (env.draftStorage.deleteStoredDraft doc.id)
                         pure (OfflineWriteChecked seqNo (Just doc.id) eWrite)
@@ -7302,7 +7510,7 @@ updateClientCore env action = case action of
                         modify $ \ s ->
                             applyDocumentLoaded env.messages doc.id (Right effectiveDoc) (s { openingDocumentId = Just doc.id })
                         for_ mHistoryMode (\ mode -> syncBrowserUrl mode (RouteDocument doc.id))
-                        syncEditorFromCurrentState False
+                        syncEditorForOpen False
                     stAfter <- get
                     for_ (currentUserId stAfter) $ \ uid ->
                         io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid (if idChanged then Just docId else Nothing) doc.id doc.revision))
@@ -8057,6 +8265,7 @@ updateClientCore env action = case action of
                             }
                         }
                 Right _ -> do
+                    flushSelectedCursorPosition
                     stCur <- get
                     maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) stCur.bulkExportHandle
                     releaseSyncLockIfHeld
@@ -8095,12 +8304,13 @@ updateClientCore env action = case action of
         for_ (currentUserId st) $ \ uid -> do
             let authSeq :: Int
                 authSeq = st.authSessionSeq
-            modify (\ s -> s { offlineStoreLoading = True, draftsLoading = True })
+            modify (\ s -> s { offlineStoreLoading = True, draftsLoading = True, cursorPositionsLoading = True })
             io $ do
                 eSummaries <- env.offlineStore.listCachedDocumentSummaries
                 ePending   <- env.offlineStore.listPendingSaves
                 OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts
             io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts)
+            io (CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
             io (UserExtensionPrefsLoaded authSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
 
     probeRemainingStoredDrafts :: Int -> Maybe DocumentId -> Effect () () ClientState ClientAction
@@ -8141,6 +8351,7 @@ updateClientCore env action = case action of
             then syncBrowserUrl HistoryReplace (currentAppRoute stNow)
             else do
                 when (isJust stNow.selectedDocument) $ do
+                    flushSelectedCursorPosition
                     modify $ \ s -> (clearSelectedDocumentState s)
                         { openingDocumentId   = Nothing
                         , autoOpeningDraftId  = Nothing
@@ -8154,6 +8365,7 @@ updateClientCore env action = case action of
     openDocumentWithMode :: Maybe HistoryMode -> Bool -> DocumentId -> Effect () () ClientState ClientAction
     openDocumentWithMode mHistoryMode isDeepLink docId = do
         st <- get
+        when (fmap (.id) st.selectedDocument /= Just docId) flushSelectedCursorPosition
         when (isJust (currentUserProfile st)) $
             let mPending :: Maybe PendingSyncSave
                 mPending = Map.lookup docId st.pendingSaves
@@ -8182,7 +8394,7 @@ updateClientCore env action = case action of
                                         })
                             in  opened { statusNotice = opened.statusNotice <|> Just env.messages.noticeOpenedFromCache }
                         for_ mHistoryMode (\ mode -> syncBrowserUrl mode (RouteDocument effectiveDoc.id))
-                        syncEditorFromCurrentState False
+                        syncEditorForOpen False
                     _ | preferLocal -> do
                         modify $ \ s -> s
                             { openingDocumentId   = Just docId
@@ -8261,7 +8473,7 @@ updateClientCore env action = case action of
                                         , openingFromDeepLink = False
                                         })
                             syncBrowserUrl HistoryReplace (RouteDocument effectiveDoc.id)
-                            syncEditorFromCurrentState False
+                            syncEditorForOpen False
                         _
                             | Map.member latest.docId stMid.cachedDocSummaries || Map.member latest.docId stMid.pendingSaves -> do
                                 modify $ \ s -> s
@@ -8304,9 +8516,10 @@ updateClientCore env action = case action of
                                 , lastError         = if null cachedSummaries || keepError then s.lastError else Nothing
                                 }
         stMid <- get
-        -- 起動ブートストラップ中は DraftsLoaded と合流してから初期文書オープン（ディープリンク優先）
-        -- および同期を開始することで、オフライン新規作成文書の ID 昇格前にドラフトが取り残されるレースを構造的に防止する。
-        unless stMid.draftsLoading $ do
+        -- 起動ブートストラップ中は DraftsLoaded および CursorPositionsLoaded と合流してから
+        -- 初期文書オープン（ディープリンク優先）および同期を開始することで、
+        -- ドラフト取り残しやカーソル未読込レースを構造的に防止する。
+        when (not stMid.draftsLoading && not stMid.cursorPositionsLoading) $ do
             maybeOpenInitialDocument seqNo
             stFinal <- get
             when (stFinal.networkStatus == NetworkOnline && not (Map.null stFinal.pendingSaves))
@@ -8411,6 +8624,7 @@ updateClientCore env action = case action of
                     , pendingSaveRollbacks     = Map.delete docId s.pendingSaveRollbacks
                     , conflictWriteRollbacks   = Map.delete docId s.conflictWriteRollbacks
                     , storedDrafts             = Map.delete docId s.storedDrafts
+                    , cursorPositions          = Map.delete docId s.cursorPositions
                     , selectedDocument    = if wasSelected then Nothing else s.selectedDocument
                     , draft               = if wasSelected then emptyEditorDraft else s.draft
                     , draftSyncState      = if wasSelected then DraftSyncIdle else s.draftSyncState
@@ -8432,7 +8646,8 @@ updateClientCore env action = case action of
             env.offlineStore.deletePendingSave docId
             env.offlineStore.deleteSyncConflict docId
             env.draftStorage.deleteStoredDraft docId
-            for_ (currentUserId stBefore) $ \ uid ->
+            for_ (currentUserId stBefore) $ \ uid -> do
+                env.offlineStore.deleteCursorPosition uid docId
                 env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId TabPermanentDelete)
         when wasSelected $ do
             io_ (env.sendEditorCmd CmdResetEditor)
@@ -8450,10 +8665,11 @@ updateClientCore env action = case action of
                     nextListSeq :: Int
                     nextListSeq = st.listRequestSeq + 1
                 modify $ \ s -> s
-                    { listRequestSeq      = nextListSeq
-                    , isLoadingDocuments  = True
-                    , offlineStoreLoading = True
-                    , draftsLoading       = True
+                    { listRequestSeq         = nextListSeq
+                    , isLoadingDocuments     = True
+                    , offlineStoreLoading    = True
+                    , draftsLoading          = True
+                    , cursorPositionsLoading = True
                     }
                 io (DocumentsLoaded authSeq nextListSeq <$> listDocuments env.apiClient defaultDocumentListQuery)
                 io (TagsLoaded authSeq <$> listTags env.apiClient)
@@ -8463,7 +8679,8 @@ updateClientCore env action = case action of
                     ePending   <- env.offlineStore.listPendingSaves
                     OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts
                 io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts)
-                for_ (currentUserId st) $ \ uid ->
+                for_ (currentUserId st) $ \ uid -> do
+                    io (CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
                     io (UserExtensionPrefsLoaded authSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
 
     triggerRefreshWorkspace :: Effect () () ClientState ClientAction
@@ -8586,9 +8803,9 @@ updateClientCore env action = case action of
         modify (\ s -> (applySessionExpired env.messages s) { pendingDeepLinkDocId = Nothing })
         syncBrowserUrl HistoryReplace RouteHome
         case (currentUserId st, st.selectedDocument) of
-            (Just uid, Just doc) | not (isTrashed doc) ->
+            (Just uid, Just doc) ->
                 io_ $ do
-                    mPending <- env.consumePendingBody
+                    mPending <- if not (isTrashed doc) then env.consumePendingBody else pure Nothing
                     let finalDraft :: EditorDraft
                         finalDraft = case mPending of
                             Just p
@@ -8602,15 +8819,27 @@ updateClientCore env action = case action of
                                         , tagsInput   = st.draft.tagsInput
                                         }
                             _ -> st.draft
-                    when (isDraftDirty doc finalDraft) $ do
-                        now <- env.getCurrentUtcTime
+                    now <- env.getCurrentUtcTime
+                    let (fallbackOffset, fallbackScroll) = case Map.lookup doc.id st.cursorPositions of
+                            Just pos | pos.ownerId == uid -> (pos.cursorOffset, pos.scrollTop)
+                            _                             -> (st.editorStats.selectionEnd, 0)
+                    env.offlineStore.flushCursorPosition DocumentCursorPosition
+                        { ownerId      = uid
+                        , docId        = doc.id
+                        , cursorOffset = clampCursorOffsetToBody (toText finalDraft.body) fallbackOffset
+                        , scrollTop    = normalizeScrollTop fallbackScroll
+                        , updatedAt    = now
+                        }
+                    when (not (isTrashed doc) && isDraftDirty doc finalDraft) $
                         env.draftStorage.saveDraftImmediately (toStoredDraft uid doc finalDraft now)
                     env.draftStorage.setActiveDraftContext Nothing
+                    env.offlineStore.setActiveCursorContext Nothing
                     env.offlineStore.deleteCachedAuthProfile
                     env.sendEditorCmd CmdResetEditor
             _ ->
                 io_ $ do
                     env.draftStorage.setActiveDraftContext Nothing
+                    env.offlineStore.setActiveCursorContext Nothing
                     env.offlineStore.deleteCachedAuthProfile
                     env.sendEditorCmd CmdResetEditor
 
@@ -8643,6 +8872,7 @@ updateClientCore env action = case action of
                     if st.networkStatus == NetworkOffline
                         then modify (\ s -> s { lastError = Just env.messages.errLogoutOfflineDisabled })
                         else do
+                            flushSelectedCursorPosition
                             modify $ \ s -> s
                                 { isLoggingOut = True
                                 , lastError    = Nothing
@@ -8682,6 +8912,7 @@ updateClientCore env action = case action of
                     createLocalOfflineDocument
                 _ -> pure ()
         NavSwitchStatus nextStatus -> do
+            flushSelectedCursorPosition
             modify $ \ s -> clearDirtyFlags s
                 { filterState          = setFilterStatus nextStatus s.filterState
                 , openingDocumentId    = Nothing
@@ -8709,6 +8940,7 @@ updateClientCore env action = case action of
             syncBrowserUrl HistoryPush RouteHome
             reloadDocumentsForCurrentFilter
         NavReturnToList -> do
+            flushSelectedCursorPosition
             modify $ \ s ->
                 let resetDraft :: EditorDraft
                     resetDraft = maybe emptyEditorDraft draftFromDocument s.selectedDocument
@@ -8796,6 +9028,7 @@ updateClientCore env action = case action of
             modify (\ s -> s { pendingDeepLinkDocId = Nothing })
             case targetRoute of
                 RouteHome -> do
+                    flushSelectedCursorPosition
                     modify $ \ s -> (clearSelectedDocumentState s)
                         { openingDocumentId   = Nothing
                         , autoOpeningDraftId  = Nothing
@@ -9297,6 +9530,7 @@ updateClientCore env action = case action of
                 | st.networkStatus == NetworkOnline
                     && not st.offlineStoreLoading
                     && not st.draftsLoading
+                    && not st.cursorPositionsLoading
                     && isNothing st.syncingDocId
                     && isNothing st.savingDocument ->
                     case nextPendingSyncSaveExcluding st.syncSkippedDocIds st.pendingSaves of
@@ -9320,6 +9554,7 @@ updateClientCore env action = case action of
                 | st.networkStatus == NetworkOnline
                     && not st.offlineStoreLoading
                     && not st.draftsLoading
+                    && not st.cursorPositionsLoading
                     && isNothing st.syncingDocId
                     && isNothing st.savingDocument ->
                     case nextPendingSyncSaveExcluding st.syncSkippedDocIds st.pendingSaves of
@@ -9559,12 +9794,38 @@ updateClientCore env action = case action of
     syncEditorFromCurrentState shouldResetHistory =
         syncEditorWithSelection shouldResetHistory Nothing
 
+    syncEditorForOpen :: Bool -> Effect () () ClientState ClientAction
+    syncEditorForOpen shouldResetHistory = do
+        st <- get
+        case buildEditorSyncPayloadForOpen env.messages shouldResetHistory st of
+            Nothing      -> pure ()
+            Just payload -> io_ (env.sendEditorCmd (CmdSyncDocument payload))
+
     syncEditorWithSelection :: Bool -> Maybe (Int, Int) -> Effect () () ClientState ClientAction
     syncEditorWithSelection shouldResetHistory mSel = do
         st <- get
         case buildEditorSyncPayloadWithSelection env.messages shouldResetHistory mSel st of
             Nothing      -> pure ()
             Just payload -> io_ (env.sendEditorCmd (CmdSyncDocument payload))
+
+    flushSelectedCursorPosition :: Effect () () ClientState ClientAction
+    flushSelectedCursorPosition = do
+        st <- get
+        case (currentUserId st, st.selectedDocument) of
+            (Just uid, Just doc) ->
+                let (fallbackOffset, fallbackScroll) = case Map.lookup doc.id st.cursorPositions of
+                        Just pos | pos.ownerId == uid -> (pos.cursorOffset, pos.scrollTop)
+                        _                             -> (st.editorStats.selectionEnd, 0)
+                in  io_ $ do
+                        now <- env.getCurrentUtcTime
+                        env.offlineStore.flushCursorPosition DocumentCursorPosition
+                            { ownerId      = uid
+                            , docId        = doc.id
+                            , cursorOffset = clampCursorOffsetToBody (toText st.draft.body) fallbackOffset
+                            , scrollTop    = normalizeScrollTop fallbackScroll
+                            , updatedAt    = now
+                            }
+            _ -> pure ()
 
     loadRevisionListForDocument :: DocumentId -> Bool -> Effect () () ClientState ClientAction
     loadRevisionListForDocument docId isAppend = do
@@ -9743,6 +10004,8 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , isServingOfflineCache        = True
     , offlineStoreLoading          = False
     , draftsLoading                = False
+    , cursorPositionsLoading       = False
+    , cursorPositions              = Map.empty
     , pendingOfflineWrites         = 0
     , failedOfflineWriteDocIds     = Set.empty
     , pendingSaveRollbacks         = Map.empty
@@ -9847,6 +10110,8 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , isServingOfflineCache        = False
     , offlineStoreLoading          = False
     , draftsLoading                = False
+    , cursorPositionsLoading       = False
+    , cursorPositions              = Map.empty
     , pendingOfflineWrites         = 0
     , failedOfflineWriteDocIds     = Set.empty
     , pendingSaveRollbacks         = Map.empty
@@ -10231,6 +10496,7 @@ mkClientComponent env renderView =
             , tabSyncEventsSub TabEventReceived
             , viewportNarrowSub ViewportNarrowChanged
             , viewportCompactSub ViewportCompactChanged
+            , coarsePointerSub CoarsePointerChanged
             , popStateSub BrowserPopState
             ]
         }

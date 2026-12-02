@@ -2331,6 +2331,22 @@ class TamaTsuzuraOfflineStoreBridge {
     if (!record) {
       return;
     }
+    // Synchronously capture the live CodeMirror position (if mounted/preserved for this doc)
+    // so moves/scrolls within the 250ms debounce window are never lost on logout, close, or switch.
+    const editor =
+      typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
+    if (editor && typeof editor.getLiveCursorState === "function") {
+      try {
+        const live = editor.getLiveCursorState(record.docId);
+        if (live) {
+          record.cursorOffset = clampNonNegativeCursorInt(live.cursorOffset);
+          record.scrollTop = clampNonNegativeCursorInt(live.scrollTop);
+          record.updatedAt = new Date().toISOString();
+        }
+      } catch (_liveErr) {
+        // Fall back to Haskell-provided record
+      }
+    }
     this.cancelPendingCursor(record.ownerId, record.docId);
     this.persistCursorRecords([record], true);
   }

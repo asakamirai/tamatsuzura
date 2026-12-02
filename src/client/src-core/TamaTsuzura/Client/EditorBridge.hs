@@ -105,22 +105,28 @@ computeTextStats body =
 
 -- | CodeMirror 6 へ文書状態を一括同期するためのペイロード。
 data EditorSyncPayload = EditorSyncPayload
-    { docId        :: !Text
+    { docId               :: !Text
       -- ^ 開いている文書 ID (切替時に CodeMirror の Undo 履歴をリセットするためのキー)
-    , version      :: !Int
+    , version             :: !Int
       -- ^ 外部からの本文置換 (拡張適用・再読込等) を識別するための単調増加バージョン番号
-    , body         :: !Text
+    , body                :: !Text
       -- ^ 同期する文書本文
-    , format       :: !DocumentFormat
+    , format              :: !DocumentFormat
       -- ^ シンタックスハイライト切替用のフォーマット種別
-    , readOnly     :: !Bool
+    , readOnly            :: !Bool
       -- ^ 読み取り専用フラグ (ゴミ箱内文書閲覧時は 'True')
-    , placeholder  :: !Text
+    , placeholder         :: !Text
       -- ^ 本文が空のときに表示するプレースホルダー文言
-    , resetHistory :: !Bool
+    , resetHistory        :: !Bool
       -- ^ 同一文書であっても EditorState ごと再構築して Undo/Redo 履歴を破棄するか
-    , selection    :: !(Maybe (Int, Int))
+    , selection           :: !(Maybe (Int, Int))
       -- ^ 同期後に適用する任意の選択範囲 @(anchor, head)@ ('Nothing' の場合は元のカーソル位置を維持)
+    , initialCursorOffset :: !(Maybe Int)
+      -- ^ 文書オープン時に復元する保存済みカーソル位置 (UTF-16 オフセット、'selection' 指定時は 'selection' 優先)
+    , initialScrollTop    :: !(Maybe Int)
+      -- ^ 文書オープン時に復元する保存済みエディタ内スクロール位置 (px)
+    , autoFocus           :: !Bool
+      -- ^ 文書オープン時にエディタへ自動フォーカスするか (PC 広幅・非タッチ・編集可能時のみ 'True')
     } deriving (Eq, Show)
 
 -- | CodeMirror 6 検索・置換パネルへ渡す検索条件。
@@ -200,15 +206,18 @@ data EditorCommand
 
 instance ToJSON EditorCommand where
     toJSON (CmdSyncDocument payload) = Aeson.object
-        [ "type"         Aeson..= ("syncDocument" :: Text)
-        , "docId"        Aeson..= payload.docId
-        , "version"      Aeson..= payload.version
-        , "body"         Aeson..= payload.body
-        , "format"       Aeson..= toText payload.format
-        , "readOnly"     Aeson..= payload.readOnly
-        , "placeholder"  Aeson..= payload.placeholder
-        , "resetHistory" Aeson..= payload.resetHistory
-        , "selection"    Aeson..= payload.selection
+        [ "type"                Aeson..= ("syncDocument" :: Text)
+        , "docId"               Aeson..= payload.docId
+        , "version"             Aeson..= payload.version
+        , "body"                Aeson..= payload.body
+        , "format"              Aeson..= toText payload.format
+        , "readOnly"            Aeson..= payload.readOnly
+        , "placeholder"         Aeson..= payload.placeholder
+        , "resetHistory"        Aeson..= payload.resetHistory
+        , "selection"           Aeson..= payload.selection
+        , "initialCursorOffset" Aeson..= payload.initialCursorOffset
+        , "initialScrollTop"    Aeson..= payload.initialScrollTop
+        , "autoFocus"           Aeson..= payload.autoFocus
         ]
     toJSON (CmdRenameDocumentId oldId newId) = Aeson.object
         [ "type"     Aeson..= ("renameDocumentId" :: Text)
@@ -296,6 +305,8 @@ data EditorEvent
       -- ^ エディタ本文が変更された (更新後本文, 最新統計, 文書 ID, 同期バージョン)
     | EvtCursorMoved !EditorStats
       -- ^ カーソル・選択範囲が移動した
+    | EvtCursorPositionChanged !Text !Int !Int !Bool
+      -- ^ 文書ごとのカーソル・スクロール位置が更新された (文書 ID, UTF-16 カーソルオフセット, スクロール位置 px, 即時フラッシュか)
     | EvtSaveShortcut
       -- ^ 明示的保存ショートカット (@Ctrl+S@ / @Cmd+S@) が押された
     | EvtOpenSearch !Bool !(Maybe Text)
@@ -328,6 +339,12 @@ instance FromJSON EditorEvent where
             "cursorMoved" ->
                 EvtCursorMoved
                     <$> obj Aeson..: "stats"
+            "cursorPositionChanged" ->
+                EvtCursorPositionChanged
+                    <$> obj Aeson..:  "docId"
+                    <*> obj Aeson..:  "cursorOffset"
+                    <*> obj Aeson..:  "scrollTop"
+                    <*> obj Aeson..:? "immediate" Aeson..!= False
             "saveShortcut" ->
                 pure EvtSaveShortcut
             "openSearch" ->

@@ -134,6 +134,7 @@ import           TamaTsuzura.Client.App
     , applySessionExpired
     , applyTagsResult
     , buildEditorSyncPayload
+    , buildEditorSyncPayloadForOpen
     , buildListQueryFromFilter
     , buildRecoveryRequestFromStoredDraft
     , currentAuthSession
@@ -153,6 +154,8 @@ import           TamaTsuzura.Client.App
     , initialMergeMetadataChoices
     , isCurrentDocumentDirty
     , isDraftDirty
+    , lookupClampedCursorPosition
+    , shouldAutoFocusEditorOnOpen
     , isExtQuickBarExpanded
     , isMobileBottomToolbarActive
     , isNarrowCompactActive
@@ -1356,14 +1359,17 @@ spec = do
         it "encodes sync, reset, search, and editing commands to valid JSON" $ do
             let syncCmd :: EditorCommand
                 syncCmd = CmdSyncDocument EditorSyncPayload
-                    { docId        = "doc-1"
-                    , version      = 3
-                    , body         = "こんにちは\n世界"
-                    , format       = FormatMarkdown
-                    , readOnly     = False
-                    , placeholder  = "入力"
-                    , resetHistory = True
-                    , selection    = Nothing
+                    { docId               = "doc-1"
+                    , version             = 3
+                    , body                = "こんにちは\n世界"
+                    , format              = FormatMarkdown
+                    , readOnly            = False
+                    , placeholder         = "入力"
+                    , resetHistory        = True
+                    , selection           = Nothing
+                    , initialCursorOffset = Nothing
+                    , initialScrollTop    = Nothing
+                    , autoFocus           = False
                     }
 
                 searchCmd :: EditorCommand
@@ -10331,6 +10337,337 @@ spec = do
             -- Renaming with mismatched owner leaves the map untouched
             renameCursorPositionInMap uidBob localId serverId aliceMap `shouldBe` aliceMap
             renameCursorPositionInMap uidAlice localId localId aliceMap `shouldBe` aliceMap
+
+    describe "M29 Phase 2: EditorBridge and App cursor restoration integration" $ do
+        it "encodes cursor restore fields in CmdSyncDocument and decodes EvtCursorPositionChanged" $ do
+            let syncCmd :: EditorCommand
+                syncCmd = CmdSyncDocument EditorSyncPayload
+                    { docId               = "doc-restore"
+                    , version             = 5
+                    , body                = "line1\nline2"
+                    , format              = FormatMarkdown
+                    , readOnly            = False
+                    , placeholder         = ""
+                    , resetHistory        = False
+                    , selection           = Nothing
+                    , initialCursorOffset = Just 7
+                    , initialScrollTop    = Just 180
+                    , autoFocus           = True
+                    }
+                encoded :: Text
+                encoded = encodeEditorCommandJson syncCmd
+            Txt.isInfixOf "\"initialCursorOffset\":7" encoded `shouldBe` True
+            Txt.isInfixOf "\"initialScrollTop\":180" encoded `shouldBe` True
+            Txt.isInfixOf "\"autoFocus\":true" encoded `shouldBe` True
+
+            decodeEditorEventJson "{\"type\":\"cursorPositionChanged\",\"docId\":\"doc-restore\",\"cursorOffset\":42,\"scrollTop\":310}"
+                `shouldBe` Right (EvtCursorPositionChanged "doc-restore" 42 310 False)
+            decodeEditorEventJson "{\"type\":\"cursorPositionChanged\",\"docId\":\"doc-restore\",\"cursorOffset\":42,\"scrollTop\":310,\"immediate\":true}"
+                `shouldBe` Right (EvtCursorPositionChanged "doc-restore" 42 310 True)
+
+        it "evaluates shouldAutoFocusEditorOnOpen and buildEditorSyncPayloadForOpen across PC, mobile, read-only, preview, and modal states" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice-focus" "alice_focus" Nothing
+            let userAlice = sessionAlice.user
+            uidBob <- expectRight (mkUserId "user-bob-focus")
+            doc    <- mkSampleDocument "doc-focus-1" "Focus Doc"
+            let shortBodyDoc :: Document
+                shortBodyDoc = withDocBody (DocumentBody "a\x1F600\&b") doc
+                posSaved :: DocumentCursorPosition
+                posSaved = DocumentCursorPosition userAlice.id shortBodyDoc.id 2 240 sampleUtcTime
+                posOtherOwner :: DocumentCursorPosition
+                posOtherOwner = DocumentCursorPosition uidBob shortBodyDoc.id 3 999 sampleUtcTime
+                baseState :: ClientState
+                baseState = (initialClientState bundledExtensions)
+                    { authState        = AuthAuthenticated sessionAlice
+                    , selectedDocument = Just shortBodyDoc
+                    , draft            = draftFromDocument shortBodyDoc
+                    , cursorPositions  = Map.singleton shortBodyDoc.id posSaved
+                    }
+            -- Desktop wide non-coarse editable -> autoFocus = True and clamped cursor (2 inside emoji -> 1)
+            shouldAutoFocusEditorOnOpen baseState `shouldBe` True
+            lookupClampedCursorPosition shortBodyDoc.id "a\x1F600\&b" baseState `shouldBe` Just (1, 240)
+            case buildEditorSyncPayloadForOpen jaMessages False baseState of
+                Just payload -> do
+                    payload.initialCursorOffset `shouldBe` Just 1
+                    payload.initialScrollTop `shouldBe` Just 240
+                    payload.autoFocus `shouldBe` True
+                Nothing -> expectationFailure "Expected Just EditorSyncPayload"
+
+            -- Non-open buildEditorSyncPayload does not inject restore offset or autoFocus
+            case buildEditorSyncPayload jaMessages False baseState of
+                Just payload -> do
+                    payload.initialCursorOffset `shouldBe` Nothing
+                    payload.initialScrollTop `shouldBe` Nothing
+                    payload.autoFocus `shouldBe` False
+                Nothing -> expectationFailure "Expected Just EditorSyncPayload"
+
+            -- Owner mismatch prevents cursor leakage
+            lookupClampedCursorPosition shortBodyDoc.id "a\x1F600\&b" (baseState { cursorPositions = Map.singleton shortBodyDoc.id posOtherOwner })
+                `shouldBe` Nothing
+
+            -- Mobile narrow / coarse pointer / read-only / preview / panels / modals suppress autoFocus
+            shouldAutoFocusEditorOnOpen (baseState { isNarrowViewport = True }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { hasCoarsePointer = True }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { selectedDocument = Just (withDocDeletedAt (Just sampleUtcTime) shortBodyDoc) }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { editorViewMode = ModePreview }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { extensionsPanelOpen = True }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { revisionHistory = baseState.revisionHistory { isHistoryOpen = True } }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { searchPanel = baseState.searchPanel { isOpen = True } }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { commandPaletteOpen = True }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { exportModalOpen = True }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { accountSettings = baseState.accountSettings { accountModalOpen = True } }) `shouldBe` False
+
+        it "waits for CursorPositionsLoaded before opening initial deep-link document and restores saved cursor/scroll" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice-boot" "alice_boot" Nothing
+            let userAlice = sessionAlice.user
+            docDeep   <- mkSampleDocument "doc-deep-cursor" "Deep Doc"
+            let longDoc :: Document
+                longDoc = withDocBody (DocumentBody "0123456789\nabcdefghij\nklmnopqrst") docDeep
+                savedPos :: DocumentCursorPosition
+                savedPos = DocumentCursorPosition userAlice.id longDoc.id 15 320 sampleUtcTime
+                cachedRec :: CachedDocument
+                cachedRec = CachedDocument userAlice.id longDoc sampleUtcTime
+            (baseEnv, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 (encodeStrict longDoc))))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { isCoarsePointer     = pure True
+                        , listCursorPositions = \ _ -> pure (Right [savedPos])
+                        }
+                    }
+                bootState :: ClientState
+                bootState = (initialClientState bundledExtensions)
+                    { authState              = AuthAuthenticated sessionAlice
+                    , authSessionSeq         = 2
+                    , initialRoutePending    = False
+                    , pendingDeepLinkDocId   = Just longDoc.id
+                    , offlineStoreLoading    = True
+                    , draftsLoading          = True
+                    , cursorPositionsLoading = True
+                    , cachedDocuments        = Map.singleton longDoc.id cachedRec
+                    }
+            -- OfflineSummariesLoaded + DraftsLoaded arrive first -> still waiting on CursorPositionsLoaded
+            (sWaiting, _) <- runActionQueue env
+                [ OfflineSummariesLoaded 2 (Right [toCachedDocumentSummary cachedRec]) (Right []) (Right [])
+                , DraftsLoaded 2 (Right [])
+                ]
+                bootState
+            sWaiting.selectedDocument `shouldBe` Nothing
+            sWaiting.cursorPositionsLoading `shouldBe` True
+
+            -- Now CursorPositionsLoaded arrives -> deep-link doc opens with restored cursor & scroll (autoFocus = True on PC)
+            (sOpened, _) <- runActionQueue env [CursorPositionsLoaded 2 userAlice.id (Right [savedPos])] sWaiting
+            fmap (.id) sOpened.selectedDocument `shouldBe` Just longDoc.id
+            sOpened.cursorPositionsLoading `shouldBe` False
+            cmds <- readIORef cmdRef
+            let restoredSyncs :: [EditorSyncPayload]
+                restoredSyncs = [ p | CmdSyncDocument p <- cmds, p.docId == toText longDoc.id ]
+            case restoredSyncs of
+                (p : _) -> do
+                    p.initialCursorOffset `shouldBe` Just 15
+                    p.initialScrollTop `shouldBe` Just 320
+                    p.autoFocus `shouldBe` True
+                [] -> expectationFailure "Expected CmdSyncDocument with restored cursor/scroll"
+
+            -- Initialize also loads hasCoarsePointer
+            (sInit, _) <- runActionQueue env [Initialize] (initialClientState bundledExtensions)
+            sInit.hasCoarsePointer `shouldBe` True
+
+        it "persists cursor updates, syncs active cursor context, migrates on local-* promotion, and cleans up only on permanent delete" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice-life" "alice_life" Nothing
+            let userAlice = sessionAlice.user
+            localDoc  <- mkSampleDocument "local-cursor-1" "Local Doc"
+            serverDoc <- mkSampleDocument "doc-promoted-1" "Local Doc"
+            let docB = localDoc
+            putsRef    <- newIORef ([] :: [DocumentCursorPosition])
+            flushesRef <- newIORef ([] :: [DocumentCursorPosition])
+            renamesRef <- newIORef ([] :: [(UserId, DocumentId, DocumentId)])
+            deletesRef <- newIORef ([] :: [(UserId, DocumentId)])
+            ctxRef     <- newIORef ([] :: [Maybe (UserId, DocumentId)])
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 (encodeStrict serverDoc))))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { putCursorPosition      = \ p -> modifyIORef' putsRef (\ xs -> xs <> [p])
+                        , flushCursorPosition    = \ p -> modifyIORef' flushesRef (\ xs -> xs <> [p])
+                        , renameCursorPosition   = \ u o n -> modifyIORef' renamesRef (\ xs -> xs <> [(u, o, n)])
+                        , deleteCursorPosition   = \ u d -> modifyIORef' deletesRef (\ xs -> xs <> [(u, d)])
+                        , setActiveCursorContext = \ m -> modifyIORef' ctxRef (\ xs -> xs <> [m])
+                        }
+                    }
+                startState :: ClientState
+                startState = (initialClientState bundledExtensions)
+                    { authState        = AuthAuthenticated sessionAlice
+                    , authSessionSeq   = 1
+                    , selectedDocument = Just docB
+                    , draft            = draftFromDocument docB
+                    }
+            -- Debounced cursor move persists via putCursorPosition and registers activeCursorContext
+            (sMoved, _) <- runActionQueue env
+                [ EditorEventReceived (EvtCursorPositionChanged (toText docB.id) 5 120 False) ]
+                startState
+            fmap (\ p -> (p.cursorOffset, p.scrollTop)) (Map.lookup docB.id sMoved.cursorPositions)
+                `shouldBe` Just (5, 120)
+            puts <- readIORef putsRef
+            map (\ p -> (p.docId, p.cursorOffset, p.scrollTop)) puts `shouldBe` [(docB.id, 5, 120)]
+            ctxs <- readIORef ctxRef
+            ctxs `shouldSatisfy` elem (Just (userAlice.id, docB.id))
+
+            -- Immediate cursor move persists via flushCursorPosition
+            (sFlushed, _) <- runActionQueue env
+                [ EditorEventReceived (EvtCursorPositionChanged (toText docB.id) 6 140 True) ]
+                sMoved
+            flushes <- readIORef flushesRef
+            map (\ p -> (p.docId, p.cursorOffset, p.scrollTop)) flushes `shouldBe` [(docB.id, 6, 140)]
+
+            -- Multi-tab local-* promotion migrates cursorPositions and calls renameCursorPosition
+            (sPromoted, _) <- runActionQueue env
+                [ TabEventReceived (TabDocSaved userAlice.id (Just docB.id) serverDoc.id initialRevisionNumber) ]
+                sFlushed
+            Map.lookup docB.id sPromoted.cursorPositions `shouldBe` Nothing
+            fmap (\ p -> (p.docId, p.cursorOffset, p.scrollTop)) (Map.lookup serverDoc.id sPromoted.cursorPositions)
+                `shouldBe` Just (serverDoc.id, 6, 140)
+            renames <- readIORef renamesRef
+            renames `shouldBe` [(userAlice.id, docB.id, serverDoc.id)]
+
+            -- Soft delete in another tab preserves cursor position
+            (sSoftDeleted, _) <- runActionQueue env
+                [ TabEventReceived (TabDocDeleted userAlice.id serverDoc.id (TabSoftDelete (Just sampleUtcTime))) ]
+                sPromoted
+            Map.member serverDoc.id sSoftDeleted.cursorPositions `shouldBe` True
+            deletesAfterSoft <- readIORef deletesRef
+            deletesAfterSoft `shouldBe` []
+
+            -- Permanent delete in another tab removes cursor position and calls deleteCursorPosition
+            (sPermDeleted, _) <- runActionQueue env
+                [ TabEventReceived (TabDocDeleted userAlice.id serverDoc.id TabPermanentDelete) ]
+                sSoftDeleted
+            Map.member serverDoc.id sPermDeleted.cursorPositions `shouldBe` False
+            deletesAfterPerm <- readIORef deletesRef
+            deletesAfterPerm `shouldBe` [(userAlice.id, serverDoc.id)]
+
+            -- Regression (Critical #1): stray EvtCursorPositionChanged arriving while selectedDocument == Nothing
+            -- (e.g. from unmount after permanent delete or account switch) must not resurrect deleted records
+            let clearedState :: ClientState
+                clearedState = sPermDeleted { selectedDocument = Nothing }
+            (sAfterStray, _) <- runActionQueue env
+                [ EditorEventReceived (EvtCursorPositionChanged (toText serverDoc.id) 6 140 True) ]
+                clearedState
+            Map.member serverDoc.id sAfterStray.cursorPositions `shouldBe` False
+
+        it "preserves cursor across Doc A -> Doc B -> Doc A switches, updates preview on CursorPositionsLoaded open, and handles direct delete/promotion paths" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice-flow" "alice_flow" Nothing
+            let userAlice = sessionAlice.user
+            rawDocA <- mkSampleDocument "doc-flow-a" "Doc A"
+            rawDocB <- mkSampleDocument "doc-flow-b" "Doc B"
+            rawLocal <- mkSampleDocument "local-flow-1" "Local Flow"
+            rawPromoted <- mkSampleDocument "doc-flow-promoted" "Local Flow"
+            let docA = withDocBody (DocumentBody "# Heading A\n0123456789\nline 3") rawDocA
+                docB = withDocBody (DocumentBody "# Heading B\nsecond document body") rawDocB
+                docAV2 = withDocBody (DocumentBody "# Heading A\n0123456789\nline 3 updated") docA
+                savedPosA = DocumentCursorPosition userAlice.id docA.id 16 210 sampleUtcTime
+                cachedA = CachedDocument userAlice.id docA sampleUtcTime
+            renamesRef <- newIORef ([] :: [(UserId, DocumentId, DocumentId)])
+            deletesRef <- newIORef ([] :: [(UserId, DocumentId)])
+            docARef <- newIORef docA
+            (baseEnv, _, cmdRef) <- mkMockClientEnv $ \ req ->
+                if req.method == MethodGet && Txt.isSuffixOf (toText docA.id) req.url
+                    then do
+                        d <- readIORef docARef
+                        pure (Right (HttpResponse 200 (encodeStrict d)))
+                    else if req.method == MethodGet && Txt.isSuffixOf (toText docB.id) req.url
+                        then pure (Right (HttpResponse 200 (encodeStrict docB)))
+                        else if req.method == MethodDelete
+                            then pure (Right (HttpResponse 204 ""))
+                            else pure (Right (HttpResponse 200 (encodeStrict rawPromoted)))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { renameCursorPosition = \ u o n -> modifyIORef' renamesRef (\ xs -> xs <> [(u, o, n)])
+                        , deleteCursorPosition = \ u d -> modifyIORef' deletesRef (\ xs -> xs <> [(u, d)])
+                        }
+                    }
+                -- 1. Major #1 regression: CursorPositionsLoaded opening cached doc synchronously in ModeSplit updates preview cache
+                bootSplit :: ClientState
+                bootSplit = (initialClientState bundledExtensions)
+                    { authState              = AuthAuthenticated sessionAlice
+                    , authSessionSeq         = 1
+                    , editorViewMode         = ModeSplit
+                    , networkStatus          = NetworkOffline
+                    , initialRoutePending    = False
+                    , pendingDeepLinkDocId   = Just docA.id
+                    , offlineStoreLoading    = False
+                    , draftsLoading          = False
+                    , cursorPositionsLoading = True
+                    , cachedDocuments        = Map.singleton docA.id cachedA
+                    }
+            (sSplitOpened, _) <- runActionQueue env [CursorPositionsLoaded 1 userAlice.id (Right [savedPosA])] bootSplit
+            fmap (.id) sSplitOpened.selectedDocument `shouldBe` Just docA.id
+            sSplitOpened.hasCachedPreview `shouldBe` True
+            null sSplitOpened.cachedPreviewBlocks `shouldBe` False
+
+            -- 2. Move cursor in Doc A -> switch to Doc B -> switch back to Doc A restores Doc A's cursor/scroll
+            let sOnlineA = sSplitOpened { networkStatus = NetworkOnline, editorViewMode = ModeEdit }
+            (sMovedA, _) <- runActionQueue env
+                [ EditorEventReceived (EvtCursorPositionChanged (toText docA.id) 18 260 False) ]
+                sOnlineA
+            (sOpenedB, _) <- runActionQueue env [RequestOpenDocument docB.id] sMovedA
+            fmap (.id) sOpenedB.selectedDocument `shouldBe` Just docB.id
+            writeIORef cmdRef []
+            (sReopenedA, _) <- runActionQueue env [RequestOpenDocument docA.id] sOpenedB
+            fmap (.id) sReopenedA.selectedDocument `shouldBe` Just docA.id
+            cmdsReopen <- readIORef cmdRef
+            case [ p | CmdSyncDocument p <- cmdsReopen, p.docId == toText docA.id ] of
+                (p : _) -> do
+                    p.initialCursorOffset `shouldBe` Just 18
+                    p.initialScrollTop `shouldBe` Just 260
+                    p.autoFocus `shouldBe` True
+                [] -> expectationFailure "Expected CmdSyncDocument when reopening Doc A"
+
+            -- 3. SelectedDocumentRefreshed never sets autoFocus = True
+            writeIORef cmdRef []
+            writeIORef docARef docAV2
+            let nextRefSeq = sReopenedA.selectedRefreshSeq
+            (sRefreshed, _) <- runActionQueue env
+                [ SelectedDocumentRefreshed 1 nextRefSeq docA.id (Right docAV2) ]
+                sReopenedA
+            cmdsRefresh <- readIORef cmdRef
+            null [ p | CmdSyncDocument p <- cmdsRefresh, p.autoFocus ] `shouldBe` True
+            sRefreshed.draft.body `shouldBe` docAV2.body
+
+            -- 4. Direct permanent delete and bulk empty trash remove cursorPositions and call deleteCursorPosition
+            let posLocal = DocumentCursorPosition userAlice.id rawLocal.id 4 50 sampleUtcTime
+                posDocB  = DocumentCursorPosition userAlice.id docB.id 7 90 sampleUtcTime
+                sWithMany = sRefreshed
+                    { cursorPositions = Map.fromList
+                        [ (docA.id, savedPosA)
+                        , (docB.id, posDocB)
+                        , (rawLocal.id, posLocal)
+                        ]
+                    , isBulkTrashMutating = True
+                    , bulkTrashSeq        = 3
+                    }
+            (sAfterPurgeA, _) <- runActionQueue env [DocumentPermanentlyDeleted 1 docA.id (Right ())] sWithMany
+            Map.member docA.id sAfterPurgeA.cursorPositions `shouldBe` False
+            (sAfterBulkB, _) <- runActionQueue env
+                [ BulkTrashStepCompleted 1 3 True 1 [] [] 0 (Right docB.id) ]
+                sAfterPurgeA
+            Map.member docB.id sAfterBulkB.cursorPositions `shouldBe` False
+            dels <- readIORef deletesRef
+            dels `shouldSatisfy` elem (userAlice.id, docA.id)
+            dels `shouldSatisfy` elem (userAlice.id, docB.id)
+
+            -- 5. Direct explicit save of local-* document migrates cursor position to server ID
+            let sSavingLocal = sAfterBulkB
+                    { selectedDocument = Just rawLocal
+                    , draft            = draftFromDocument rawLocal
+                    , savingDocument   = Just (rawLocal.id, draftFromDocument rawLocal)
+                    }
+            (sSavedPromoted, _) <- runActionQueue env [DocumentSaved 1 rawLocal.id (Right rawPromoted)] sSavingLocal
+            Map.lookup rawLocal.id sSavedPromoted.cursorPositions `shouldBe` Nothing
+            fmap (.cursorOffset) (Map.lookup rawPromoted.id sSavedPromoted.cursorPositions) `shouldBe` Just 4
+            rens <- readIORef renamesRef
+            rens `shouldSatisfy` elem (userAlice.id, rawLocal.id, rawPromoted.id)
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

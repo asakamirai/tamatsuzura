@@ -49,6 +49,44 @@ import {
 
 const MAX_MATCH_COUNT_SCAN = 10000;
 const BODY_SYNC_DEBOUNCE_MS = 180;
+const CURSOR_POS_EMIT_DEBOUNCE_MS = 250;
+
+function clampUtf16Offset(doc, rawOffset) {
+  const len = doc.length;
+  const num = Number(rawOffset);
+  if (!Number.isFinite(num) || num <= 0) {
+    return 0;
+  }
+  const clamped = Math.min(len, Math.round(num));
+  if (clamped > 0 && clamped < len) {
+    const pair = doc.sliceString(clamped - 1, clamped + 1);
+    if (pair.length === 2) {
+      const c0 = pair.charCodeAt(0);
+      const c1 = pair.charCodeAt(1);
+      if (c0 >= 0xd800 && c0 <= 0xdbff && c1 >= 0xdc00 && c1 <= 0xdfff) {
+        return clamped - 1;
+      }
+    }
+  }
+  return clamped;
+}
+
+function buildInitialSelection(doc, payload) {
+  if (!payload || typeof payload !== "object") {
+    return undefined;
+  }
+  if (Array.isArray(payload.selection) && payload.selection.length === 2) {
+    return {
+      anchor: clampUtf16Offset(doc, payload.selection[0]),
+      head: clampUtf16Offset(doc, payload.selection[1]),
+    };
+  }
+  if (typeof payload.initialCursorOffset === "number" && Number.isFinite(payload.initialCursorOffset)) {
+    const pos = clampUtf16Offset(doc, payload.initialCursorOffset);
+    return { anchor: pos, head: pos };
+  }
+  return undefined;
+}
 
 function computeEditorStats(state) {
   const doc = state.doc;
@@ -266,6 +304,16 @@ class TamaTsuzuraEditorManager {
     this.bodySyncTimer = null;
     this.hasPendingBodySync = false;
     this.cleanupEditContext = null;
+    this.cursorEmitTimer = null;
+    this.lastEmittedCursorKey = null;
+    this.hasUserPositionDirty = false;
+    this.isRestoringPosition = false;
+    this.pendingRestoreTarget = null;
+    this.restoreTargetDocId = null;
+    this.restoreRafId = 0;
+    this.restoreClearRafId = 0;
+    this.restoreClearTimer = null;
+    this.cleanupScrollListeners = null;
 
     this.languageCompartment = new Compartment();
     this.readOnlyCompartment = new Compartment();
@@ -317,6 +365,261 @@ class TamaTsuzuraEditorManager {
       this.bodySyncTimer = null;
     }
     this.hasPendingBodySync = false;
+  }
+
+  clearCursorEmitTimer() {
+    if (this.cursorEmitTimer !== null) {
+      clearTimeout(this.cursorEmitTimer);
+      this.cursorEmitTimer = null;
+    }
+  }
+
+  cancelPendingRestore() {
+    if (this.restoreRafId && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(this.restoreRafId);
+      this.restoreRafId = 0;
+    }
+    if (this.restoreClearRafId && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(this.restoreClearRafId);
+      this.restoreClearRafId = 0;
+    }
+    if (this.restoreClearTimer !== null) {
+      clearTimeout(this.restoreClearTimer);
+      this.restoreClearTimer = null;
+    }
+    this.isRestoringPosition = false;
+    this.pendingRestoreTarget = null;
+    this.restoreTargetDocId = null;
+  }
+
+  getLiveCursorState(docId) {
+    if (typeof docId !== "string" || !docId) {
+      return null;
+    }
+    if (this.pendingRestoreTarget && this.pendingRestoreTarget.docId === docId) {
+      return {
+        cursorOffset: this.pendingRestoreTarget.cursorOffset,
+        scrollTop: this.pendingRestoreTarget.scrollTop,
+      };
+    }
+    if (this.view && this.currentDocId === docId) {
+      return {
+        cursorOffset: this.view.state.selection.main.head,
+        scrollTop: this.view.scrollDOM ? Math.max(0, Math.round(this.view.scrollDOM.scrollTop)) : 0,
+      };
+    }
+    if (
+      this.preservedMountState &&
+      this.preservedMountState.docId === docId &&
+      this.preservedMountState.state
+    ) {
+      return {
+        cursorOffset: this.preservedMountState.state.selection.main.head,
+        scrollTop: Math.max(0, Math.round(this.preservedMountState.scrollTop || 0)),
+      };
+    }
+    return null;
+  }
+
+  emitLiveCursorPosition(immediate) {
+    this.clearCursorEmitTimer();
+    if (!this.view || !this.currentDocId) {
+      return;
+    }
+    const docId = this.currentDocId;
+    const live = this.getLiveCursorState(docId);
+    if (!live) {
+      return;
+    }
+    const key = `${docId}:${live.cursorOffset}:${live.scrollTop}`;
+    if (!immediate && this.lastEmittedCursorKey === key) {
+      return;
+    }
+    this.lastEmittedCursorKey = key;
+    this.emit({
+      type: "cursorPositionChanged",
+      docId,
+      cursorOffset: live.cursorOffset,
+      scrollTop: live.scrollTop,
+      immediate: Boolean(immediate),
+    });
+  }
+
+  scheduleCursorPositionEmit() {
+    if (!this.view || !this.currentDocId) {
+      return;
+    }
+    this.clearCursorEmitTimer();
+    this.cursorEmitTimer = setTimeout(() => {
+      this.cursorEmitTimer = null;
+      this.emitLiveCursorPosition(false);
+    }, CURSOR_POS_EMIT_DEBOUNCE_MS);
+  }
+
+  detachScrollListeners() {
+    if (typeof this.cleanupScrollListeners === "function") {
+      try {
+        this.cleanupScrollListeners();
+      } catch (_err) {
+        // Ignore cleanup errors
+      }
+      this.cleanupScrollListeners = null;
+    }
+  }
+
+  attachScrollListeners() {
+    this.detachScrollListeners();
+    if (!this.view || !this.view.scrollDOM) {
+      return;
+    }
+    const scroller = this.view.scrollDOM;
+    const onUserInteract = () => {
+      if (this.isRestoringPosition) {
+        this.cancelPendingRestore();
+      }
+    };
+    const onScroll = () => {
+      if (this.isApplyingRemote || this.isRestoringPosition || !this.view || !this.currentDocId) {
+        return;
+      }
+      this.hasUserPositionDirty = true;
+      this.scheduleCursorPositionEmit();
+    };
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    scroller.addEventListener("wheel", onUserInteract, { passive: true });
+    scroller.addEventListener("touchstart", onUserInteract, { passive: true });
+    scroller.addEventListener("pointerdown", onUserInteract, { passive: true });
+    this.cleanupScrollListeners = () => {
+      scroller.removeEventListener("scroll", onScroll);
+      scroller.removeEventListener("wheel", onUserInteract);
+      scroller.removeEventListener("touchstart", onUserInteract);
+      scroller.removeEventListener("pointerdown", onUserInteract);
+    };
+  }
+
+  applyRestoredScrollAndFocus(payload) {
+    this.cancelPendingRestore();
+    if (!this.view || !payload || typeof payload.docId !== "string") {
+      return;
+    }
+    const targetDocId = payload.docId;
+    const hasInitialCursor =
+      typeof payload.initialCursorOffset === "number" && Number.isFinite(payload.initialCursorOffset);
+    const hasInitialScroll =
+      typeof payload.initialScrollTop === "number" && Number.isFinite(payload.initialScrollTop);
+    const targetScrollTop = hasInitialScroll && payload.initialScrollTop > 0
+      ? Math.round(payload.initialScrollTop)
+      : 0;
+    const head = this.view.state.selection.main.head;
+
+    this.hasUserPositionDirty = false;
+    this.lastEmittedCursorKey = targetDocId ? `${targetDocId}:${head}:${targetScrollTop}` : null;
+    this.isRestoringPosition = true;
+    this.restoreTargetDocId = targetDocId;
+    this.pendingRestoreTarget =
+      hasInitialCursor || hasInitialScroll
+        ? { docId: targetDocId, cursorOffset: head, scrollTop: targetScrollTop }
+        : null;
+
+    if (this.view.scrollDOM) {
+      this.view.scrollDOM.scrollTop = targetScrollTop;
+    }
+
+    const isCoarseNow =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(pointer: coarse)").matches;
+    const isNarrowNow =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(max-width: 899px)").matches;
+    const hasActiveModal =
+      typeof document !== "undefined" && Boolean(document.querySelector(".tt-modal-backdrop"));
+    const shouldAutoFocus =
+      Boolean(payload.autoFocus) && !payload.readOnly && !isCoarseNow && !isNarrowNow && !hasActiveModal;
+
+    if (shouldAutoFocus) {
+      try {
+        if (this.view.contentDOM && typeof this.view.contentDOM.focus === "function") {
+          this.view.contentDOM.focus({ preventScroll: true });
+        } else {
+          this.view.focus();
+        }
+      } catch (_focusErr) {
+        this.view.focus();
+      }
+    }
+
+    const settleRestoreState = (extraFrame) => {
+      const finish = () => {
+        this.restoreClearRafId = 0;
+        this.restoreClearTimer = null;
+        if (this.view && this.currentDocId === this.restoreTargetDocId && this.view.scrollDOM) {
+          const curHead = this.view.state.selection.main.head;
+          const finalScrollTop = Math.max(0, Math.round(this.view.scrollDOM.scrollTop));
+          this.lastEmittedCursorKey = `${this.currentDocId}:${curHead}:${finalScrollTop}`;
+        }
+        this.pendingRestoreTarget = null;
+        this.restoreTargetDocId = null;
+        this.isRestoringPosition = false;
+      };
+      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        if (extraFrame) {
+          this.restoreClearRafId = window.requestAnimationFrame(() => {
+            this.restoreClearRafId = window.requestAnimationFrame(finish);
+          });
+        } else {
+          this.restoreClearRafId = window.requestAnimationFrame(finish);
+        }
+      } else {
+        this.restoreClearTimer = setTimeout(finish, 0);
+      }
+    };
+
+    const finalizeRestore = () => {
+      this.restoreRafId = 0;
+      if (!this.view || this.currentDocId !== this.restoreTargetDocId || this.hasUserPositionDirty) {
+        this.isRestoringPosition = false;
+        this.pendingRestoreTarget = null;
+        this.restoreTargetDocId = null;
+        return;
+      }
+      if (this.view.scrollDOM) {
+        this.view.scrollDOM.scrollTop = targetScrollTop;
+      }
+      let dispatchedScrollIntoView = false;
+      if ((hasInitialCursor || hasInitialScroll) && this.view.scrollDOM) {
+        try {
+          const curHead = this.view.state.selection.main.head;
+          const scroller = this.view.scrollDOM;
+          const block = this.view.lineBlockAt(curHead);
+          const viewTop = scroller.scrollTop;
+          const viewBottom = viewTop + scroller.clientHeight;
+          if (scroller.clientHeight > 0 && (block.bottom < viewTop || block.top > viewBottom)) {
+            dispatchedScrollIntoView = true;
+            this.isApplyingRemote = true;
+            try {
+              this.view.dispatch({
+                effects: EditorView.scrollIntoView(curHead, { y: "center" }),
+              });
+            } finally {
+              this.isApplyingRemote = false;
+            }
+          }
+          const finalScrollTop = Math.max(0, Math.round(scroller.scrollTop));
+          this.lastEmittedCursorKey = `${this.currentDocId}:${curHead}:${finalScrollTop}`;
+        } catch (_measureErr) {
+          // Ignore layout measurement error if view is detached
+        }
+      }
+      settleRestoreState(dispatchedScrollIntoView);
+    };
+
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      this.restoreRafId = window.requestAnimationFrame(finalizeRestore);
+    } else {
+      finalizeRestore();
+    }
   }
 
   // Debounce full-document serialization across JS <-> Wasm during continuous typing.
@@ -772,13 +1075,19 @@ class TamaTsuzuraEditorManager {
       }
       if (update.docChanged || self.pendingCompositionSync) {
         self.pendingCompositionSync = false;
+        self.cancelPendingRestore();
+        self.hasUserPositionDirty = true;
         self.scheduleBodySync(update.state);
+        self.scheduleCursorPositionEmit();
       } else if (update.selectionSet) {
+        self.cancelPendingRestore();
+        self.hasUserPositionDirty = true;
         const stats = computeEditorStats(update.state);
         self.emit({
           type: "cursorMoved",
           stats,
         });
+        self.scheduleCursorPositionEmit();
         if (self.activeSearch) {
           self.emitSearchStatus(update.state);
         }
@@ -789,13 +1098,19 @@ class TamaTsuzuraEditorManager {
       compositionend: (_event, view) => {
         if (self.pendingCompositionSync && !self.isApplyingRemote) {
           self.pendingCompositionSync = false;
+          self.cancelPendingRestore();
+          self.hasUserPositionDirty = true;
           self.scheduleBodySync(view.state);
+          self.scheduleCursorPositionEmit();
         }
         return false;
       },
       blur: () => {
         if (!self.isApplyingRemote) {
           self.flushPendingBodySync();
+          if (self.hasUserPositionDirty) {
+            self.emitLiveCursorPosition(false);
+          }
         }
         return false;
       },
@@ -875,12 +1190,18 @@ class TamaTsuzuraEditorManager {
       preserved.state.doc.toString() === (initial.body || "")
     );
 
-    const state = canReusePreserved
-      ? preserved.state
-      : EditorState.create({
-          doc: initial.body || "",
-          extensions: this.buildExtensions(initial.format, initial.readOnly, initial.placeholder),
-        });
+    let state;
+    if (canReusePreserved) {
+      state = preserved.state;
+    } else {
+      const probe = EditorState.create({ doc: initial.body || "" });
+      const initialSelection = buildInitialSelection(probe.doc, initial);
+      state = EditorState.create({
+        doc: probe.doc,
+        selection: initialSelection,
+        extensions: this.buildExtensions(initial.format, initial.readOnly, initial.placeholder),
+      });
+    }
 
     this.view = new EditorView({
       state,
@@ -888,26 +1209,38 @@ class TamaTsuzuraEditorManager {
     });
     this.pendingCompositionSync = false;
     this.attachEditContextCompositionListener();
+    this.attachScrollListeners();
 
     this.currentDocId = initial.docId;
     this.currentSyncVersion = initial.version;
     this.currentFormat = initial.format;
     this.currentReadOnly = Boolean(initial.readOnly);
     this.currentPlaceholder = initial.placeholder || "";
-    if (this.pendingSync && this.pendingSync.docId === this.currentDocId && this.pendingSync.resetHistory) {
-      this.pendingSync = { ...this.pendingSync, resetHistory: false };
+    if (this.pendingSync && this.pendingSync.docId === this.currentDocId) {
+      this.pendingSync = {
+        ...this.pendingSync,
+        resetHistory: false,
+        initialCursorOffset: null,
+        initialScrollTop: null,
+        autoFocus: false,
+      };
     }
 
-    if (canReusePreserved && preserved.scrollTop > 0 && this.view.scrollDOM) {
-      const targetScrollTop = preserved.scrollTop;
-      this.view.scrollDOM.scrollTop = targetScrollTop;
-      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-        window.requestAnimationFrame(() => {
-          if (this.view && this.view.scrollDOM && this.currentDocId === initial.docId) {
-            this.view.scrollDOM.scrollTop = targetScrollTop;
-          }
-        });
+    if (canReusePreserved) {
+      this.hasUserPositionDirty = false;
+      if (preserved.scrollTop > 0 && this.view.scrollDOM) {
+        const targetScrollTop = preserved.scrollTop;
+        this.view.scrollDOM.scrollTop = targetScrollTop;
+        if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+          window.requestAnimationFrame(() => {
+            if (this.view && this.view.scrollDOM && this.currentDocId === initial.docId) {
+              this.view.scrollDOM.scrollTop = targetScrollTop;
+            }
+          });
+        }
       }
+    } else {
+      this.applyRestoredScrollAndFocus(initial);
     }
 
     if (this.activeSearch) {
@@ -937,11 +1270,15 @@ class TamaTsuzuraEditorManager {
       if (this.hasPendingBodySync || this.pendingCompositionSync) {
         this.flushPendingBodySync();
       }
+      if (this.currentDocId && this.hasUserPositionDirty) {
+        this.emitLiveCursorPosition(true);
+      }
       const liveBody = this.view.state.doc.toString();
       if (this.pendingSync && this.pendingSync.docId === this.currentDocId) {
         this.pendingSync = { ...this.pendingSync, body: liveBody, resetHistory: false };
       }
       if (this.currentDocId) {
+        const liveCursor = this.getLiveCursorState(this.currentDocId);
         this.preservedMountState = {
           docId: this.currentDocId,
           version: this.currentSyncVersion,
@@ -949,14 +1286,17 @@ class TamaTsuzuraEditorManager {
           readOnly: this.currentReadOnly,
           placeholder: this.currentPlaceholder,
           state: this.view.state,
-          scrollTop: this.view.scrollDOM ? this.view.scrollDOM.scrollTop : 0,
+          scrollTop: liveCursor ? liveCursor.scrollTop : (this.view.scrollDOM ? this.view.scrollDOM.scrollTop : 0),
           hadFocus: Boolean(this.view.hasFocus),
         };
       }
     }
     this.clearBodySyncTimer();
+    this.clearCursorEmitTimer();
+    this.cancelPendingRestore();
     this.clearPendingSearchDebounce();
     this.pendingCompositionSync = false;
+    this.detachScrollListeners();
     this.detachEditContextCompositionListener();
     if (this.view) {
       this.view.destroy();
@@ -966,12 +1306,18 @@ class TamaTsuzuraEditorManager {
   }
 
   resetEditor() {
+    // Destructive reset only: do not emit cursorPositionChanged here so permanent deletion,
+    // logout, and account switching never resurrect deleted records or leak across users.
     this.clearBodySyncTimer();
+    this.clearCursorEmitTimer();
+    this.cancelPendingRestore();
     this.clearPendingSearchDebounce();
     this.pendingSync = null;
     this.pendingFocus = false;
     this.preservedMountState = null;
     this.pendingCompositionSync = false;
+    this.hasUserPositionDirty = false;
+    this.lastEmittedCursorKey = null;
     this.currentDocId = null;
     this.currentSyncVersion = -1;
     this.activeSearch = null;
@@ -1005,10 +1351,37 @@ class TamaTsuzuraEditorManager {
     if (this.preservedMountState && this.preservedMountState.docId === oldDocId) {
       this.preservedMountState = { ...this.preservedMountState, docId: newDocId };
     }
+    if (this.pendingRestoreTarget && this.pendingRestoreTarget.docId === oldDocId) {
+      this.pendingRestoreTarget = { ...this.pendingRestoreTarget, docId: newDocId };
+    }
+    if (this.restoreTargetDocId === oldDocId) {
+      this.restoreTargetDocId = newDocId;
+    }
+    if (typeof this.lastEmittedCursorKey === "string" && this.lastEmittedCursorKey.startsWith(`${oldDocId}:`)) {
+      this.lastEmittedCursorKey = `${newDocId}${this.lastEmittedCursorKey.slice(oldDocId.length)}`;
+    }
   }
 
   syncDocument(payload) {
-    this.pendingSync = payload;
+    const prevPending = this.pendingSync;
+    if (
+      !this.view &&
+      prevPending &&
+      prevPending.docId === payload.docId &&
+      !payload.resetHistory &&
+      payload.initialCursorOffset == null &&
+      payload.initialScrollTop == null &&
+      !Array.isArray(payload.selection)
+    ) {
+      this.pendingSync = {
+        ...payload,
+        initialCursorOffset: prevPending.initialCursorOffset,
+        initialScrollTop: prevPending.initialScrollTop,
+        autoFocus: Boolean(payload.autoFocus || prevPending.autoFocus),
+      };
+    } else {
+      this.pendingSync = payload;
+    }
     if (!this.view) {
       if (
         this.preservedMountState &&
@@ -1030,10 +1403,18 @@ class TamaTsuzuraEditorManager {
     const switchingDocument = this.currentDocId !== payload.docId;
     const mustResetState = switchingDocument || Boolean(payload.resetHistory);
     if (mustResetState) {
+      if (switchingDocument && this.currentDocId && this.hasUserPositionDirty) {
+        this.emitLiveCursorPosition(true);
+      }
       this.clearBodySyncTimer();
+      this.clearCursorEmitTimer();
+      this.cancelPendingRestore();
       this.pendingCompositionSync = false;
+      const probe = EditorState.create({ doc: payload.body || "" });
+      const initialSelection = buildInitialSelection(probe.doc, payload);
       const nextState = EditorState.create({
-        doc: payload.body || "",
+        doc: probe.doc,
+        selection: initialSelection,
         extensions: this.buildExtensions(payload.format, payload.readOnly, payload.placeholder),
       });
       this.isApplyingRemote = true;
@@ -1044,13 +1425,20 @@ class TamaTsuzuraEditorManager {
         this.currentFormat = payload.format;
         this.currentReadOnly = Boolean(payload.readOnly);
         this.currentPlaceholder = payload.placeholder || "";
-        if (this.pendingSync && this.pendingSync.docId === this.currentDocId && this.pendingSync.resetHistory) {
-          this.pendingSync = { ...this.pendingSync, resetHistory: false };
+        if (this.pendingSync && this.pendingSync.docId === this.currentDocId) {
+          this.pendingSync = {
+            ...this.pendingSync,
+            resetHistory: false,
+            initialCursorOffset: null,
+            initialScrollTop: null,
+            autoFocus: false,
+          };
         }
       } finally {
         this.isApplyingRemote = false;
       }
       this.attachEditContextCompositionListener();
+      this.applyRestoredScrollAndFocus(payload);
       if (this.activeSearch) {
         this.applySearchState(this.activeSearch);
       }
@@ -1130,6 +1518,10 @@ class TamaTsuzuraEditorManager {
           type: "cursorMoved",
           stats: computeEditorStats(this.view.state),
         });
+        if (hasExplicitSelection) {
+          this.hasUserPositionDirty = true;
+          this.scheduleCursorPositionEmit();
+        }
         if (shouldReplaceBody) {
           this.emitHistory(this.view.state);
           if (this.activeSearch) {
@@ -1137,6 +1529,14 @@ class TamaTsuzuraEditorManager {
           }
         }
       }
+    }
+    if (this.pendingSync && this.pendingSync.docId === this.currentDocId) {
+      this.pendingSync = {
+        ...this.pendingSync,
+        initialCursorOffset: null,
+        initialScrollTop: null,
+        autoFocus: false,
+      };
     }
   }
 
