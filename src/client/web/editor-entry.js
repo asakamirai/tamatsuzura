@@ -19,6 +19,7 @@ import {
   indentLess,
   indentMore,
   indentWithTab,
+  isolateHistory,
   redo,
   redoDepth,
   undo,
@@ -343,6 +344,7 @@ class TamaTsuzuraEditorManager {
     this.restoreRafId = 0;
     this.restoreClearRafId = 0;
     this.restoreClearTimer = null;
+    this.focusRetryRafId = 0;
     this.cleanupScrollListeners = null;
 
     this.languageCompartment = new Compartment();
@@ -420,6 +422,13 @@ class TamaTsuzuraEditorManager {
     this.isRestoringPosition = false;
     this.pendingRestoreTarget = null;
     this.restoreTargetDocId = null;
+  }
+
+  cancelPendingFocusRetry() {
+    if (this.focusRetryRafId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.focusRetryRafId);
+      this.focusRetryRafId = 0;
+    }
   }
 
   getLiveCursorState(docId) {
@@ -824,6 +833,7 @@ class TamaTsuzuraEditorManager {
       changes: res.changes,
       selection: res.selection,
       scrollIntoView: true,
+      annotations: isolateHistory.of("full"),
     });
     this.view.focus();
     return true;
@@ -848,6 +858,7 @@ class TamaTsuzuraEditorManager {
       changes: res.changes,
       selection: res.selection,
       scrollIntoView: true,
+      annotations: isolateHistory.of("full"),
     });
     this.view.focus();
     return true;
@@ -870,6 +881,7 @@ class TamaTsuzuraEditorManager {
       changes: res.changes,
       selection: res.selection,
       scrollIntoView: true,
+      annotations: isolateHistory.of("full"),
     });
     this.view.focus();
     return true;
@@ -900,6 +912,7 @@ class TamaTsuzuraEditorManager {
       changes: res.changes,
       selection: res.selection,
       scrollIntoView: true,
+      annotations: isolateHistory.of("full"),
     });
     this.view.focus();
     return true;
@@ -1636,6 +1649,7 @@ class TamaTsuzuraEditorManager {
     this.clearBodySyncTimer();
     this.clearCursorEmitTimer();
     this.cancelPendingRestore();
+    this.cancelPendingFocusRetry();
     this.clearPendingSearchDebounce();
     this.pendingCompositionSync = false;
     this.detachScrollListeners();
@@ -1653,6 +1667,7 @@ class TamaTsuzuraEditorManager {
     this.clearBodySyncTimer();
     this.clearCursorEmitTimer();
     this.cancelPendingRestore();
+    this.cancelPendingFocusRetry();
     this.clearPendingSearchDebounce();
     this.pendingSync = null;
     this.pendingFocus = false;
@@ -1751,6 +1766,7 @@ class TamaTsuzuraEditorManager {
       this.clearBodySyncTimer();
       this.clearCursorEmitTimer();
       this.cancelPendingRestore();
+      this.cancelPendingFocusRetry();
       this.pendingCompositionSync = false;
       const probe = EditorState.create({ doc: payload.body || "" });
       const initialSelection = buildInitialSelection(probe.doc, payload);
@@ -1979,8 +1995,33 @@ class TamaTsuzuraEditorManager {
         }
         break;
       case "focus":
+        this.cancelPendingFocusRetry();
         if (this.view) {
-          this.view.focus();
+          const targetView = this.view;
+          const targetDocId = this.currentDocId;
+          const tryFocusEditor = (remainingAttempts) => {
+            this.focusRetryRafId = 0;
+            if (
+              !this.view ||
+              this.view !== targetView ||
+              this.currentDocId !== targetDocId ||
+              this.currentReadOnly ||
+              !this.view.dom
+            ) {
+              return;
+            }
+            if (typeof document !== "undefined" && document.querySelector(".tt-modal-backdrop")) {
+              return;
+            }
+            if (this.view.dom.offsetParent !== null) {
+              this.view.focus();
+              return;
+            }
+            if (remainingAttempts > 0 && typeof requestAnimationFrame === "function") {
+              this.focusRetryRafId = requestAnimationFrame(() => tryFocusEditor(remainingAttempts - 1));
+            }
+          };
+          tryFocusEditor(4);
         } else {
           this.pendingFocus = true;
         }

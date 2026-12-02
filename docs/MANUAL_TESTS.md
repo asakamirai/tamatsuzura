@@ -764,7 +764,7 @@
    - 確認項目: `<!-- TOC -->` / `<!-- /TOC -->` が生文字として表示されないこと。TOC の見出しリンクをクリックすると該当見出し（`id` 属性付き）へジャンプすること。1 ハイフンテーブル・ネスト強調・オートリンクが正しく描画されること。
 2. **拡張パラメータ設定 & 選択範囲実行 & スクロール維持**:
    - 拡張機能パネルで **テキスト変換** を有効化し、**行をソート** の **並び順** を **降順 (Z → A)** へ変更した後、拡張機能パネルを閉じてエディタへ戻る。
-   - 複数行の本文のうち中間の 3 行のみを選択し、コマンドパレット（`Ctrl+K` / macOS は `Cmd+K`、またはツールバーの **コマンド** ボタン）を開く。
+   - 複数行の本文のうち中間の 3 行のみを選択し、コマンドパレット（`Ctrl+Shift+P` / macOS は `Cmd+Shift+P`、またはツールバーの **コマンド** ボタン）を開く。
    - 確認項目: コマンドパレットが開いた直後に検索入力欄へ自動でフォーカスが移ること。検索欄に `ソート` と入力して **行をソート** をクリックすると、選択した 3 行のみが降順に並び替えられ、前後の行は維持され、コマンドパレットが自動で閉じてエディタの選択範囲・スクロール位置が維持されること。
 
 **再実施が必要になる変更**: `TamaTsuzura.Client.{Markdown,App,View,I18n,EditorBridge}`、`TamaTsuzura.ExtensionApi`、`TamaTsuzura.Extensions.*`、`src/client/web/{editor-entry.js,styles.css}` の変更時。
@@ -948,12 +948,12 @@
 3. **検索ショートカット・`ModePreview`・上限超過表示**:
    - 本文中の単語を選択して `Ctrl+F`（macOS は `Cmd+F`）を押すと、選択語が検索欄へ自動入力されること。
    - `F3` / `Shift+F3` および `Cmd+G` / `Cmd+Shift+G`（非 macOS は `Ctrl+G` / `Ctrl+Shift+G`）で一致箇所を前後移動できること。
-   - macOS で `Ctrl+K` を押してもコマンドパレットが開かず（`Cmd+K` のみで開く）、プレビュー専用モードへ切替時は検索パネルが閉じること。
+   - macOS で `Ctrl+K` を押してもリンク挿入・コマンドパレットのいずれも奪われず（リンク挿入は `Cmd+K`、コマンドパレットは `Cmd+Shift+P`）、プレビュー専用モードへ切替時は検索パネルが閉じること。
    - 10,000 件超の一致を含む長文（例: `a` を 12,000 回含む本文）で検索した際、件数カウンタが `10000+件`（選択中は `N / 10000+件`）のように上限超過表示になること。
 4. **ゴミ箱一括操作・未保存削除確認・モーダルフォーカストラップ・コマンドパレット操作**:
    - 未保存変更がある文書で「ゴミ箱へ」を押すと「未保存の変更があります。ゴミ箱へ移動しますか？」確認モーダルが表示され、「破棄してゴミ箱へ」で移動できること。
    - ゴミ箱タブで検索／タグ等で絞り込んだ状態で「すべて復元」または「ゴミ箱を空にする」を実行した際、進捗件数と「中断」ボタンが表示され、絞り込み対象のみに作用すること。
-   - モーダル表示中に `Tab` / `Shift+Tab` でフォーカスがモーダル内に留まり、コマンドパレット（`Ctrl+K` / `Cmd+K`）で `ArrowDown` / `ArrowUp` / `Enter` によりコマンドを選択実行できること。
+   - モーダル表示中に `Tab` / `Shift+Tab` でフォーカスがモーダル内に留まり、コマンドパレット（`Ctrl+Shift+P` / `Cmd+Shift+P`）で `ArrowDown` / `ArrowUp` / `Enter` によりコマンドを選択実行できること。
 
 **再実施が必要になる変更**: `TamaTsuzura.Common.Text`、`TamaTsuzura.Extensions.MarkdownFormatter`、`TamaTsuzura.Client.{App,EditorBridge,I18n,Markdown,View}`、`src/client/web/{browser-bridge.js,editor-entry.js}` の変更時。
 
@@ -1313,6 +1313,34 @@
    - オンライン復帰後にログアウトし、別アカウントで同一ブラウザからログインした際、前アカウントのカーソル位置が一切参照・漏洩しないこと。
 
 **再実施が必要になる変更**: `TamaTsuzura.Client.{OfflineSync,EditorBridge,App}`・`src/client/web/{browser-bridge.js,editor-entry.js}`・`e2e/tests/09-cursor-scroll-restoration.spec.mjs` の変更時。
+
+---
+
+### MT-44: エディタ・Markdown 装飾の標準キーボードショートカットと狭幅キーボード対応（M30）
+
+**確認したいこと**: PC 広幅ブラウザおよび狭い画面幅（小型ウィンドウ・外付けキーボード接続タブレット／スマートフォン等）の双方で、Google ドキュメント準拠の標準キーボードショートカット（保存・Undo／Redo・インライン装飾・見出し 0〜6・リスト 3 種・引用・字下げ／字上げ・ルビ／傍点・プレビュー切替・コマンドパレット `Ctrl/Cmd+Shift+P`・ショートカット一覧ヘルプ `Ctrl/Cmd+/`）が OS（Windows/Linux・macOS）・JIS/US キーボード配列や日本語 IME 変換中・非編集状態・プレーンテキスト文書を適切に保護しながら動作し、既存 Markdown 補助バーボタンとも挙動が統一されていること。
+
+**手順**:
+1. **ショートカット一覧ヘルプとボタンツールチップ確認（Windows/Linux および macOS）**:
+   - ログイン直後（文書未選択状態）で `Ctrl+/`（macOS は `Cmd+/`）を押す。
+   - 確認項目: 「キーボードショートカット」モーダルが開き、Windows/Linux では `Ctrl+...`、macOS では `⌘...` / `⌥...` 表記が表示されること。`Escape`・背景クリック・もう一度 `Ctrl+/`（`Cmd+/`）のいずれでも閉じ、ヘッダの **ショートカット** ボタンからも開閉できること。
+   - Markdown 文書を開き、保存・戻す・やり直す・太字・リンク・コマンド等のボタンへマウスカーソルを合わせる。
+   - 確認項目: `title` ツールチップに OS に応じたショートカット（例: `保存 (Ctrl+S)` / `太字 (⌘B)` / `リンク (Ctrl+K)` / `コマンド (Ctrl+Shift+P)`）が表示されること。
+2. **インライン装飾・見出し・リスト・引用・字下げ／字上げ・ルビ／傍点のトグル＆スマート切替**:
+   - Markdown 文書で語句を選択し、`Ctrl/Cmd+B`（太字）→ `Ctrl/Cmd+I`（斜体で `***...***`）→ `Ctrl/Cmd+B`（太字のみ解除で `*...*`）→ `Ctrl/Cmd+I`（解除）を確認する。
+   - `Alt+Shift+5`（Win/Linux）または `Ctrl/Cmd+Shift+X`（取り消し線）、`Ctrl/Cmd+E`（インラインコード）、`Ctrl/Cmd+K`（通常語句→`[語句](https://)` で `https://` 選択、URL 選択→`[](URL)` でラベル位置へカーソル）を確認する。
+   - `Ctrl+Alt+1`〜`6`（macOS は `Cmd+Option+1`〜`6`）で見出しレベル切替・同一キー再押下解除・`Ctrl+Alt+0`（`Cmd+Option+0`）で見出し解除を確認する。
+   - 複数行選択で `Ctrl/Cmd+Shift+8`（箇条書き）→ `Ctrl/Cmd+Shift+7`（連番付き `1. `, `2. `）→ `Ctrl/Cmd+Shift+9`（チェックリスト）→ 再押下解除、および `Ctrl/Cmd+Shift+.`（引用トグル）を確認する。
+   - `Tab` / `Shift+Tab` および `Ctrl/Cmd+]` / `Ctrl/Cmd+[` で字下げ・字上げ、さらに `Ctrl+Alt+R`（`Cmd+Option+R`）でルビ挿入、`Ctrl+Alt+D`（`Cmd+Option+D`）で傍点トグルを確認する。
+   - 確認項目: 既存 Markdown 補助バーの **太字**・**H1** 等のボタンでも同じトグル／切替挙動になり、装飾直後の `Ctrl/Cmd+Z` で直前入力ごと消えず装飾のみ 1 ステップ元に戻ること。また本文外のボタンにフォーカスがある状態で `Ctrl/Cmd+Z` / `Ctrl+Y`（`Cmd+Shift+Z`）を押してもエディタに作用し、タイトル入力欄フォーカス時はタイトル側の Undo が維持されること。
+3. **保存・コマンドパレット・プレビュー切替および各種ガード確認**:
+   - `Ctrl/Cmd+S` で保存、`Ctrl/Cmd+Shift+P` で拡張コマンドパレット起動を確認する（`Ctrl/Cmd+Shift+S` では誤保存しないこと）。
+   - `Ctrl+Alt+P`（`Cmd+Option+P`）を連続押下し、PC 広幅では `編集 → 分割 → プレビュー → 編集` と巡回して `編集` 復帰時に自動で本文フォーカスが戻ること、プレーンテキスト文書およびゴミ箱内読み取り専用文書では装飾ショートカットが誤発火しないこと、日本語 IME 変換中はショートカットが誤発動しないことを確認する。
+4. **狭幅画面（幅 360px 程度／外付けキーボード接続タブレット・スマホ等）での動作確認**:
+   - ブラウザ幅を 360px 程度へ狭めてコンパクト自動適用にし、Markdown 補助バーを折りたたんだ状態で本文にフォーカスする。
+   - 確認項目: `Ctrl/Cmd+B`・`Ctrl+Alt+2`・`Ctrl/Cmd+Shift+8`・`Ctrl/Cmd+]`・`Ctrl/Cmd+S`・`Ctrl/Cmd+Shift+P`・`Ctrl/Cmd+/` が画面幅を問わず動作し、`Ctrl+Alt+P`（`Cmd+Option+P`）は `編集 ⇄ プレビュー` を直接切り替えること。ショートカット一覧モーダルが 1 列で見切れなくスクロール閲覧できること。**一覧へ**（`←`）で文書一覧画面に戻った状態では `Ctrl/Cmd+Shift+P` や `Ctrl+Alt+P` が隠しエディタへ誤発火しないこと。
+
+**再実施が必要になる変更**: `TamaTsuzura.Client.{Shortcuts,EditorBridge,OfflineSync,App,View,I18n}`・`src/client/web/{markdown-edit.js,editor-entry.js,browser-bridge.js,styles.css}`・`e2e/tests/10-keyboard-shortcuts.spec.mjs` の変更時。
 
 ---
 
