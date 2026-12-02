@@ -49,7 +49,9 @@ module TamaTsuzura.Client.Shortcuts
       -- * ショートカット表記・カタログ解決関数
     , shortcutPrimaryKey
     , shortcutKeyBindings
+    , shortcutLabel
     , shortcutCategoryLabel
+    , formatShortcutValidationError
     , formatTitleWithShortcut
     , formatTitleWithCustomShortcut
     , formatEditorPlaceholder
@@ -818,6 +820,50 @@ shortcutPrimaryKey platform scId =
 shortcutKeyBindings :: ShortcutPlatform -> ShortcutId -> [Text]
 shortcutKeyBindings platform =
     effectiveShortcutDisplayKeys platform Map.empty
+
+-- | 標準ショートカット識別子に対応するローカライズ済み操作名を返す。
+shortcutLabel :: UiMessages -> ShortcutId -> Text
+shortcutLabel msgs scId = case scId of
+    ScSave           -> msgs.shortcutLabelSave
+    ScUndo           -> msgs.shortcutLabelUndo
+    ScRedo           -> msgs.shortcutLabelRedo
+    ScFind           -> msgs.shortcutLabelFind
+    ScReplace        -> msgs.shortcutLabelReplace
+    ScFindNext       -> msgs.shortcutLabelFindNext
+    ScFindPrevious   -> msgs.shortcutLabelFindPrev
+    ScBold           -> msgs.shortcutLabelBold
+    ScItalic         -> msgs.shortcutLabelItalic
+    ScStrikethrough  -> msgs.shortcutLabelStrikethrough
+    ScInlineCode     -> msgs.shortcutLabelInlineCode
+    ScLink           -> msgs.shortcutLabelLink
+    ScNormalText     -> msgs.shortcutLabelNormalText
+    ScHeading1       -> msgs.shortcutLabelHeading1
+    ScHeading2       -> msgs.shortcutLabelHeading2
+    ScHeading3       -> msgs.shortcutLabelHeading3
+    ScHeading4       -> msgs.shortcutLabelHeading4
+    ScHeading5       -> msgs.shortcutLabelHeading5
+    ScHeading6       -> msgs.shortcutLabelHeading6
+    ScOrderedList    -> msgs.shortcutLabelOrderedList
+    ScBulletList     -> msgs.shortcutLabelBulletList
+    ScChecklist      -> msgs.shortcutLabelChecklist
+    ScBlockquote     -> msgs.shortcutLabelBlockquote
+    ScIndentMore     -> msgs.shortcutLabelIndentMore
+    ScIndentLess     -> msgs.shortcutLabelIndentLess
+    ScRuby           -> msgs.shortcutLabelRuby
+    ScBouten         -> msgs.shortcutLabelBouten
+    ScTogglePreview  -> msgs.shortcutLabelTogglePreview
+    ScCommandPalette -> msgs.shortcutLabelCommandPalette
+    ScShortcutsHelp  -> msgs.shortcutLabelShortcutsHelp
+
+-- | ショートカット検証エラーをユーザー向けのローカライズ文言へ変換する。
+formatShortcutValidationError :: UiMessages -> ShortcutValidationError -> Text
+formatShortcutValidationError msgs err = case err of
+    ErrMissingModifier           -> msgs.errShortcutMissingModifier
+    ErrAltOnlyNotAllowed         -> msgs.errShortcutAltOnly
+    ErrAltShiftMacNotAllowed     -> msgs.errShortcutAltShiftMac
+    ErrBracketModifierNotAllowed -> msgs.errShortcutBracketMod
+    ErrReservedBrowserKey        -> msgs.errShortcutReservedKey
+    ErrInvalidKeyToken           -> msgs.errShortcutInvalidKey
 
 -- | カテゴリ識別子に対応するローカライズ済み見出しを返す。
 shortcutCategoryLabel :: UiMessages -> ShortcutCategory -> Text

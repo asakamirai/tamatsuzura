@@ -50,6 +50,9 @@ module TamaTsuzura.Client.App
     , ConflictMergeState(..)
     , ExtensionCatalogEntry(..)
     , defaultEnabledExtensions
+    , PendingShortcutConflict(..)
+    , ShortcutEditorState(..)
+    , emptyShortcutEditorState
     , ClientState(..)
     , ClientAction(..)
       -- * 純粋な変換・検証・判定関数
@@ -274,11 +277,20 @@ import           TamaTsuzura.Client.Routing
     )
 import           TamaTsuzura.Client.Shortcuts
     ( CustomShortcutMap
+    , KeyChord
+    , ShortcutOverride(..)
     , ShortcutPlatform(..)
+    , ShortcutTarget(..)
+    , applyShortcutOverride
     , buildShortcutSyncEntries
+    , findConflictingTargets
     , formatEditorPlaceholderWithCustom
+    , formatShortcutValidationError
+    , parseKeyChord
+    , resetShortcutTarget
     , sanitizeCustomShortcuts
     , shortcutPlatformFromBool
+    , validateKeyChord
     )
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
@@ -1010,6 +1022,37 @@ defaultEnabledExtensions entries =
         , entry.metadata.defaultEnabled
         ]
 
+-- | ショートカットキー録音時に検出された重複競合の保留状態。
+data PendingShortcutConflict = PendingShortcutConflict
+    { conflictTarget     :: !ShortcutTarget
+      -- ^ 新たにキーを割り当てようとしている対象操作
+    , conflictChord      :: !KeyChord
+      -- ^ 割り当て候補の正規化キーコード
+    , conflictingTargets :: ![ShortcutTarget]
+      -- ^ 同一キーが既に割り当てられている他操作一覧
+    } deriving (Eq, Show)
+
+-- | ショートカット一覧モーダル内のカスタマイズ編集状態。
+data ShortcutEditorState = ShortcutEditorState
+    { isEditMode      :: !Bool
+      -- ^ カスタマイズ編集モードを有効にしているか
+    , recordingTarget :: !(Maybe ShortcutTarget)
+      -- ^ 現在キー録音待機中の対象操作
+    , pendingConflict :: !(Maybe PendingShortcutConflict)
+      -- ^ 重複確認バナーで上書き可否の選択待ちになっている競合情報
+    , validationError :: !(Maybe Text)
+      -- ^ 禁止キー・非サポートキー等のインライン検証エラー文言
+    } deriving (Eq, Show)
+
+-- | ショートカット編集状態の初期値 (閲覧モード・録音なし・エラーなし)。
+emptyShortcutEditorState :: ShortcutEditorState
+emptyShortcutEditorState = ShortcutEditorState
+    { isEditMode      = False
+    , recordingTarget = Nothing
+    , pendingConflict = Nothing
+    , validationError = Nothing
+    }
+
 -- | クライアントコアの状態モデル (Miso Model)。
 -- 本モジュールは 'tamatsuzura-common' と 'tamatsuzura-extension-api' のみに依存し、
 -- 同梱拡張の具体実装には依存しない。
@@ -1240,6 +1283,8 @@ data ClientState = ClientState
       -- ^ 形式変換エクスポートモーダルを開いているか
     , shortcutsModalOpen           :: !Bool
       -- ^ キーボードショートカット一覧ヘルプモーダルを開いているか
+    , shortcutEditor               :: !ShortcutEditorState
+      -- ^ ショートカット一覧モーダル内のカスタマイズ編集・キー録音状態
     , exportOptions                :: !ExportConversionOptions
       -- ^ 形式変換エクスポートモーダルで選択中の出力オプション
     , initialRoutePending          :: !Bool
@@ -1310,6 +1355,22 @@ data ClientAction
       -- ^ キーボードショートカット一覧ヘルプモーダルの開閉を切り替える
     | CloseShortcutsModal
       -- ^ キーボードショートカット一覧ヘルプモーダルを閉じる
+    | ToggleShortcutEditMode
+      -- ^ ショートカット一覧モーダルの閲覧モード / カスタマイズ編集モードを切り替える
+    | StartShortcutRecording !ShortcutTarget
+      -- ^ 指定操作に対するキー録音を開始する
+    | CancelShortcutRecording
+      -- ^ 進行中のキー録音をキャンセルする
+    | ConfirmShortcutConflict
+      -- ^ 保留中の重複競合について上書き適用を確定する
+    | CancelShortcutConflict
+      -- ^ 保留中の重複競合確認をキャンセルする
+    | DisableShortcutTarget !ShortcutTarget
+      -- ^ 指定操作のショートカットを無効化 (拡張コマンドは割り当て解除) する
+    | ResetShortcutTarget !ShortcutTarget
+      -- ^ 指定操作のショートカットを既定値へ戻す
+    | ResetAllShortcuts
+      -- ^ すべてのカスタムショートカットを既定値へ一括リセットする
     | ApplyRubySnippet !Text !Text !Text
       -- ^ Markdown 入力補助バーからルビスニペット挿入を実行 (親文字開始記号, 読み開始記号, 読み終了記号)
     | EditorIndentMore
@@ -1811,6 +1872,7 @@ initialClientState exts =
             , accountSettings              = emptyAccountSettingsState
             , exportModalOpen              = False
             , shortcutsModalOpen           = False
+            , shortcutEditor               = emptyShortcutEditorState
             , exportOptions                = defaultExportConversionOptions
             , initialRoutePending          = False
             , pendingDeepLinkDocId         = Nothing
@@ -1931,6 +1993,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , commandPaletteQuery          = ""
     , exportModalOpen              = False
     , shortcutsModalOpen           = False
+    , shortcutEditor               = emptyShortcutEditorState
     , pendingNavigation            = Nothing
     , pendingNavAfterSave          = Nothing
     , pendingImportDiscardDocId    = Nothing
@@ -3820,6 +3883,14 @@ mayAffectPreview action = case action of
     UpdateCommandPaletteQuery{}           -> False
     ToggleShortcutsModal                  -> False
     CloseShortcutsModal                   -> False
+    ToggleShortcutEditMode                -> False
+    StartShortcutRecording{}              -> False
+    CancelShortcutRecording               -> False
+    ConfirmShortcutConflict               -> False
+    CancelShortcutConflict                -> False
+    DisableShortcutTarget{}               -> False
+    ResetShortcutTarget{}                 -> False
+    ResetAllShortcuts                     -> False
     ToggleInlineFormat{}                  -> False
     SetHeadingLevel{}                     -> False
     ToggleListFormat{}                    -> False
@@ -3949,6 +4020,14 @@ mayChangeSelectedDocument action = case action of
     UpdateCommandPaletteQuery{}               -> False
     ToggleShortcutsModal                      -> False
     CloseShortcutsModal                       -> False
+    ToggleShortcutEditMode                    -> False
+    StartShortcutRecording{}                  -> False
+    CancelShortcutRecording                   -> False
+    ConfirmShortcutConflict                   -> False
+    CancelShortcutConflict                    -> False
+    DisableShortcutTarget{}                   -> False
+    ResetShortcutTarget{}                     -> False
+    ResetAllShortcuts                         -> False
     ToggleInlineFormat{}                      -> False
     SetHeadingLevel{}                         -> False
     ToggleListFormat{}                        -> False
@@ -3998,8 +4077,14 @@ updateClient env action = do
                 _ ->
                     when (mayAffectPreview action) (modify syncPreviewCache)
     stFinal <- get
-    when (st0.shortcutsModalOpen && not stFinal.shortcutsModalOpen) $
-        io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+    let shouldClearShortcutEditor :: Bool
+        shouldClearShortcutEditor =
+            (st0.shortcutsModalOpen && not stFinal.shortcutsModalOpen)
+                || (stFinal.isNarrowViewport && stFinal.hasCoarsePointer && stFinal.shortcutEditor /= emptyShortcutEditorState)
+    when shouldClearShortcutEditor $ do
+        modify (\ s -> s { shortcutEditor = emptyShortcutEditorState })
+        when (isJust st0.shortcutEditor.recordingTarget || isJust stFinal.shortcutEditor.recordingTarget || (st0.shortcutsModalOpen && not stFinal.shortcutsModalOpen)) $
+            io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
     let nextGuard :: Bool
         nextGuard = shouldGuardUnload stFinal
     when (prevGuard /= nextGuard) $ do
@@ -4260,6 +4345,7 @@ updateClientCore env action = case action of
             in  st
                     { shortcutPlatform = platform
                     , customShortcuts  = sanitizeCustomShortcuts platform knownCmdKeys st.customShortcuts
+                    , shortcutEditor   = st.shortcutEditor { pendingConflict = Nothing }
                     }
         syncEditorShortcuts
     SetThemeMode nextTheme -> do
@@ -4346,6 +4432,150 @@ updateClientCore env action = case action of
                 }
     CloseShortcutsModal ->
         modify (\ s -> s { shortcutsModalOpen = False })
+    ToggleShortcutEditMode -> do
+        st <- get
+        when st.shortcutsModalOpen $ do
+            let canEnter :: Bool
+                canEnter = not (st.isNarrowViewport && st.hasCoarsePointer)
+
+                nextEdit :: Bool
+                nextEdit = not st.shortcutEditor.isEditMode && canEnter
+            modify $ \ s -> s
+                { shortcutEditor = emptyShortcutEditorState { isEditMode = nextEdit }
+                }
+            when (isJust st.shortcutEditor.recordingTarget) $
+                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+    StartShortcutRecording target -> do
+        st <- get
+        let canEdit :: Bool
+            canEdit = st.shortcutsModalOpen && not (st.isNarrowViewport && st.hasCoarsePointer)
+
+            knownTarget :: Bool
+            knownTarget = case target of
+                TargetBuiltin{}             -> True
+                TargetExtension extId cmdId -> Set.member (extId, cmdId) (knownExtensionCommandKeys st)
+        when (canEdit && knownTarget) $ do
+            modify $ \ s -> s
+                { shortcutEditor = ShortcutEditorState
+                    { isEditMode      = True
+                    , recordingTarget = Just target
+                    , pendingConflict = Nothing
+                    , validationError = Nothing
+                    }
+                }
+            io_ (env.sendEditorCmd (CmdSetShortcutRecording True))
+    CancelShortcutRecording -> do
+        st <- get
+        when (isJust st.shortcutEditor.recordingTarget) $ do
+            modify $ \ s -> s
+                { shortcutEditor = s.shortcutEditor
+                    { recordingTarget = Nothing
+                    , validationError = Nothing
+                    }
+                }
+            io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+    ConfirmShortcutConflict -> do
+        st <- get
+        case st.shortcutEditor.pendingConflict of
+            Nothing -> pure ()
+            Just pending -> do
+                let knownCmds :: Set (ExtensionId, CommandId)
+                    knownCmds = knownExtensionCommandKeys st
+
+                    nextCustom :: CustomShortcutMap
+                    nextCustom = applyShortcutOverride
+                        st.shortcutPlatform
+                        st.customShortcuts
+                        knownCmds
+                        pending.conflictTarget
+                        (OverrideChord pending.conflictChord)
+                modify $ \ s -> s
+                    { customShortcuts      = nextCustom
+                    , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                    , shortcutEditor       = s.shortcutEditor
+                        { recordingTarget = Nothing
+                        , pendingConflict = Nothing
+                        , validationError = Nothing
+                        }
+                    }
+                when (isJust st.shortcutEditor.recordingTarget) $
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                persistCurrentUserPrefs
+                syncEditorShortcuts
+    CancelShortcutConflict ->
+        modify $ \ s -> s
+            { shortcutEditor = s.shortcutEditor
+                { pendingConflict = Nothing
+                , validationError = Nothing
+                }
+            }
+    DisableShortcutTarget target -> do
+        st <- get
+        when st.shortcutsModalOpen $ do
+            let knownCmds :: Set (ExtensionId, CommandId)
+                knownCmds = knownExtensionCommandKeys st
+
+                nextCustom :: CustomShortcutMap
+                nextCustom = applyShortcutOverride
+                    st.shortcutPlatform
+                    st.customShortcuts
+                    knownCmds
+                    target
+                    OverrideDisabled
+            modify $ \ s -> s
+                { customShortcuts      = nextCustom
+                , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                , shortcutEditor       = s.shortcutEditor
+                    { recordingTarget = Nothing
+                    , pendingConflict = Nothing
+                    , validationError = Nothing
+                    }
+                }
+            when (isJust st.shortcutEditor.recordingTarget) $
+                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+            persistCurrentUserPrefs
+            syncEditorShortcuts
+    ResetShortcutTarget target -> do
+        st <- get
+        when st.shortcutsModalOpen $ do
+            let knownCmds :: Set (ExtensionId, CommandId)
+                knownCmds = knownExtensionCommandKeys st
+
+                nextCustom :: CustomShortcutMap
+                nextCustom = resetShortcutTarget
+                    st.shortcutPlatform
+                    st.customShortcuts
+                    knownCmds
+                    target
+            modify $ \ s -> s
+                { customShortcuts      = nextCustom
+                , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                , shortcutEditor       = s.shortcutEditor
+                    { recordingTarget = Nothing
+                    , pendingConflict = Nothing
+                    , validationError = Nothing
+                    }
+                }
+            when (isJust st.shortcutEditor.recordingTarget) $
+                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+            persistCurrentUserPrefs
+            syncEditorShortcuts
+    ResetAllShortcuts -> do
+        st <- get
+        when st.shortcutsModalOpen $ do
+            modify $ \ s -> s
+                { customShortcuts      = Map.empty
+                , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                , shortcutEditor       = s.shortcutEditor
+                    { recordingTarget = Nothing
+                    , pendingConflict = Nothing
+                    , validationError = Nothing
+                    }
+                }
+            when (isJust st.shortcutEditor.recordingTarget) $
+                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+            persistCurrentUserPrefs
+            syncEditorShortcuts
     ApplyRubySnippet opener readOpen readClose -> do
         st <- get
         when (canRunMarkdownHelper st) $
@@ -5543,9 +5773,88 @@ updateClientCore env action = case action of
                                 st.extensionCatalog
                     _ -> False
             when isEligible (updateClientCore env (RunExtensionCommand extId cmdId))
-        EvtShortcutKeyRecorded{} -> pure ()
-        EvtShortcutRecordCancelled -> pure ()
-        EvtShortcutRecordUnsupported{} -> pure ()
+        EvtShortcutKeyRecorded rawChord -> do
+            st <- get
+            case (st.shortcutsModalOpen, st.shortcutEditor.recordingTarget) of
+                (True, Just recTarget) -> do
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                    case parseKeyChord rawChord of
+                        Nothing ->
+                            modify $ \ s -> s
+                                { shortcutEditor = s.shortcutEditor
+                                    { recordingTarget = Nothing
+                                    , pendingConflict = Nothing
+                                    , validationError = Just env.messages.errShortcutInvalidKey
+                                    }
+                                }
+                        Just chord -> case validateKeyChord st.shortcutPlatform chord of
+                            Left vErr ->
+                                modify $ \ s -> s
+                                    { shortcutEditor = s.shortcutEditor
+                                        { recordingTarget = Nothing
+                                        , pendingConflict = Nothing
+                                        , validationError = Just (formatShortcutValidationError env.messages vErr)
+                                        }
+                                    }
+                            Right () ->
+                                let knownCmds :: Set (ExtensionId, CommandId)
+                                    knownCmds = knownExtensionCommandKeys st
+
+                                    conflicts :: [ShortcutTarget]
+                                    conflicts = findConflictingTargets st.shortcutPlatform st.customShortcuts knownCmds recTarget chord
+                                in  if null conflicts
+                                        then do
+                                            let nextCustom :: CustomShortcutMap
+                                                nextCustom = applyShortcutOverride
+                                                    st.shortcutPlatform
+                                                    st.customShortcuts
+                                                    knownCmds
+                                                    recTarget
+                                                    (OverrideChord chord)
+                                            modify $ \ s -> s
+                                                { customShortcuts      = nextCustom
+                                                , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                                                , shortcutEditor       = s.shortcutEditor
+                                                    { recordingTarget = Nothing
+                                                    , pendingConflict = Nothing
+                                                    , validationError = Nothing
+                                                    }
+                                                }
+                                            persistCurrentUserPrefs
+                                            syncEditorShortcuts
+                                        else
+                                            modify $ \ s -> s
+                                                { shortcutEditor = s.shortcutEditor
+                                                    { recordingTarget = Nothing
+                                                    , pendingConflict = Just PendingShortcutConflict
+                                                        { conflictTarget     = recTarget
+                                                        , conflictChord      = chord
+                                                        , conflictingTargets = conflicts
+                                                        }
+                                                    , validationError = Nothing
+                                                    }
+                                                }
+                _ ->
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+        EvtShortcutRecordCancelled -> do
+            modify $ \ s -> s
+                { shortcutEditor = s.shortcutEditor
+                    { recordingTarget = Nothing
+                    , validationError = Nothing
+                    }
+                }
+            io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+        EvtShortcutRecordUnsupported rawKey -> do
+            st <- get
+            when (st.shortcutsModalOpen && isJust st.shortcutEditor.recordingTarget) $
+                modify $ \ s -> s
+                    { shortcutEditor = s.shortcutEditor
+                        { recordingTarget = Nothing
+                        , pendingConflict = Nothing
+                        , validationError = Just (env.messages.errShortcutUnsupportedKey <> rawKey)
+                        }
+                    }
+            io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
         _ -> do
             modify (applyEditorEvent evt)
             case evt of
@@ -5831,6 +6140,7 @@ updateClientCore env action = case action of
                             { enabledExtensions = Set.intersection loadedPrefs.enabledIds allCatalogIds
                             , extensionParams   = sanitizedParams
                             , customShortcuts   = sanitizedShortcuts
+                            , shortcutEditor    = s.shortcutEditor { pendingConflict = Nothing }
                             }
                 syncEditorShortcuts
             _ -> syncEditorShortcuts
@@ -8980,6 +9290,13 @@ updateClientCore env action = case action of
                 env.offlineStore.putUserExtensionPrefs uid prefs
                 env.offlineStore.broadcastTabEvent (TabUserPrefsUpdated uid)
 
+    knownExtensionCommandKeys :: ClientState -> Set (ExtensionId, CommandId)
+    knownExtensionCommandKeys stNow = Set.fromList
+        [ (entry.metadata.extensionId, cmd.commandId)
+        | entry <- stNow.extensionCatalog
+        , cmd <- entry.commands
+        ]
+
     syncEditorShortcuts :: Effect () () ClientState ClientAction
     syncEditorShortcuts = do
         stNow <- get
@@ -10336,6 +10653,7 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , commandPaletteQuery          = ""
     , exportModalOpen              = False
     , shortcutsModalOpen           = False
+    , shortcutEditor               = emptyShortcutEditorState
     , pendingNavigation            = Nothing
     , pendingNavAfterSave          = Nothing
     , pendingImportDiscardDocId    = Nothing
@@ -10445,6 +10763,7 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , commandPaletteQuery          = ""
     , exportModalOpen              = False
     , shortcutsModalOpen           = False
+    , shortcutEditor               = emptyShortcutEditorState
     , pendingNavigation            = Nothing
     , pendingNavAfterSave          = Nothing
     , pendingImportDiscardDocId    = Nothing

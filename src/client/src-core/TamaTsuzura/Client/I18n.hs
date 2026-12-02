@@ -1141,6 +1141,60 @@ data UiMessages = UiMessages
       -- ^ 本文プレースホルダーの検索キー後ろ文言 (区切りなし)
     , editorPlaceholderHelpAction    :: !Text
       -- ^ 本文プレースホルダーのヘルプキー後ろ文言 (括弧なし)
+    , shortcutsEditModeEnter          :: !Text
+      -- ^ ショートカットモーダル: 編集モード開始ボタン
+    , shortcutsEditModeDone           :: !Text
+      -- ^ ショートカットモーダル: 編集モード終了ボタン
+    , shortcutsResetAll               :: !Text
+      -- ^ ショートカットモーダル: 全設定を既定へ戻すボタン
+    , shortcutsActionChange           :: !Text
+      -- ^ ショートカット編集行: キー変更 (録音開始) ボタン
+    , shortcutsActionDisable          :: !Text
+      -- ^ ショートカット編集行: 無効化ボタン (標準操作)
+    , shortcutsActionClear            :: !Text
+      -- ^ ショートカット編集行: 割り当て解除ボタン (拡張コマンド)
+    , shortcutsActionResetOne         :: !Text
+      -- ^ ショートカット編集行: 個別リセットボタン
+    , shortcutsActionCancelRecord     :: !Text
+      -- ^ ショートカット録音中: キャンセルボタン
+    , shortcutsActionConfirmOverwrite :: !Text
+      -- ^ ショートカット競合時: 上書き適用ボタン
+    , shortcutsBadgeCustomized        :: !Text
+      -- ^ ショートカット状態バッジ: 変更済み
+    , shortcutsBadgeDisabled          :: !Text
+      -- ^ ショートカット状態バッジ: 無効
+    , shortcutsBadgeFixed             :: !Text
+      -- ^ ショートカット状態バッジ: 固定 (Tab / Shift+Tab)
+    , shortcutsBadgeUnassigned        :: !Text
+      -- ^ ショートカット状態バッジ: 未割当 (拡張コマンド)
+    , shortcutsBadgeExtInactive       :: !Text
+      -- ^ ショートカット状態バッジ: 拡張が無効
+    , shortcutsRecordingPrompt        :: !Text
+      -- ^ キー録音中の入力案内文言
+    , shortcutsSectionExtensions      :: !Text
+      -- ^ ショートカットモーダル: 同梱拡張コマンドセクション見出し
+    , shortcutsExtensionsEmpty        :: !Text
+      -- ^ 拡張コマンドが空の場合の案内文言
+    , shortcutsConflictPrefix         :: !Text
+      -- ^ 重複競合警告の冒頭文言
+    , shortcutsConflictSuffix         :: !Text
+      -- ^ 重複競合警告の末尾文言
+    , shortcutsNoteIndentFixed        :: !Text
+      -- ^ 字下げ・字上げの Tab 固定維持に関する編集時注記
+    , errShortcutMissingModifier      :: !Text
+      -- ^ 検証エラー: 修飾キーなしの文字・数字・記号
+    , errShortcutAltOnly              :: !Text
+      -- ^ 検証エラー: Alt (Option) 単独修飾
+    , errShortcutAltShiftMac          :: !Text
+      -- ^ 検証エラー: macOS の Option+Shift 修飾
+    , errShortcutBracketMod           :: !Text
+      -- ^ 検証エラー: [ / ] への Shift/Alt 併用
+    , errShortcutReservedKey          :: !Text
+      -- ^ 検証エラー: ブラウザ・OS 予約キー
+    , errShortcutUnsupportedKey       :: !Text
+      -- ^ 検証エラー: 非サポートキー押下時の冒頭文言
+    , errShortcutInvalidKey           :: !Text
+      -- ^ 検証エラー: 不正キートークン
     } deriving (Eq, Show)
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -1692,6 +1746,33 @@ jaMessages = UiMessages
     , editorPlaceholderSaveAction    = " で保存"
     , editorPlaceholderFindAction    = " で検索"
     , editorPlaceholderHelpAction    = " でショートカット一覧"
+    , shortcutsEditModeEnter          = "カスタマイズ"
+    , shortcutsEditModeDone           = "編集を終了"
+    , shortcutsResetAll               = "すべて既定に戻す"
+    , shortcutsActionChange           = "変更"
+    , shortcutsActionDisable          = "無効化"
+    , shortcutsActionClear            = "解除"
+    , shortcutsActionResetOne         = "戻す"
+    , shortcutsActionCancelRecord     = "キャンセル"
+    , shortcutsActionConfirmOverwrite = "上書きして適用"
+    , shortcutsBadgeCustomized        = "変更済み"
+    , shortcutsBadgeDisabled          = "無効"
+    , shortcutsBadgeFixed             = "固定"
+    , shortcutsBadgeUnassigned        = "未割当"
+    , shortcutsBadgeExtInactive       = "拡張が無効"
+    , shortcutsRecordingPrompt        = "キーを押してください… (Esc でキャンセル)"
+    , shortcutsSectionExtensions      = "拡張コマンド"
+    , shortcutsExtensionsEmpty        = "割り当て可能な拡張コマンドはありません。"
+    , shortcutsConflictPrefix         = "競合: "
+    , shortcutsConflictSuffix         = " に既に割り当てられています。上書きすると競合元は無効化／解除されます。"
+    , shortcutsNoteIndentFixed        = "Tab / Shift+Tab は基本インデントとして常に固定維持されます。"
+    , errShortcutMissingModifier      = "文字・数字・記号キーには修飾キー（Ctrl / ⌘ / Alt+Shift）を併用してください。"
+    , errShortcutAltOnly              = "Alt (Option) 単独との組み合わせは割り当てできません。"
+    , errShortcutAltShiftMac          = "macOS では Option+Shift の組み合わせは特殊文字入力保護のため割り当てできません。"
+    , errShortcutBracketMod           = "[ / ] キーは Ctrl / ⌘ 単体との組み合わせのみ割り当て可能です（Shift・Alt 併用不可）。"
+    , errShortcutReservedKey          = "ブラウザまたは OS の予約キーのため割り当てできません。"
+    , errShortcutUnsupportedKey       = "このキーはショートカットとして割り当てできません: "
+    , errShortcutInvalidKey           = "無効なキー指定です。"
     }
 
 -- | 文書フォーマットをユーザー向け表示文字列へ変換する。

@@ -44,9 +44,11 @@ import           TamaTsuzura.Client.App
     , MetadataField(..)
     , MobilePane(..)
     , PendingNavigation(..)
+    , PendingShortcutConflict(..)
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
     , SearchPanelState(..)
+    , ShortcutEditorState(..)
     , currentAuthSession
     , defaultRevBodyDisplayLimit
     , hasActiveFilters
@@ -96,12 +98,18 @@ import           TamaTsuzura.Client.OfflineSync
     , isMergeableConflict
     )
 import           TamaTsuzura.Client.Shortcuts
-    ( ShortcutEntry(..)
+    ( CustomShortcutMap
+    , ShortcutEntry(..)
     , ShortcutId(..)
     , ShortcutPlatform
     , ShortcutSection(..)
-    , formatTitleWithShortcut
-    , shortcutCatalog
+    , ShortcutTarget(..)
+    , effectiveKeyChords
+    , encodeShortcutTarget
+    , formatKeyChordDisplay
+    , formatTitleWithCustomShortcut
+    , shortcutCatalogWithCustom
+    , shortcutLabel
     )
 import           TamaTsuzura.Common.Api
     ( DocumentSortOrder(..)
@@ -580,7 +588,7 @@ viewHeader msgs state =
         , H.button_
             [ HP.type_ "button"
             , HP.class_ (if state.shortcutsModalOpen then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact")
-            , HP.title_ (ms (formatTitleWithShortcut state.shortcutPlatform msgs.actionShortcutsHelp ScShortcutsHelp))
+            , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionShortcutsHelp ScShortcutsHelp))
             , HP.aria_ "expanded" (if state.shortcutsModalOpen then "true" else "false")
             , HE.onClick ToggleShortcutsModal
             ]
@@ -1393,7 +1401,7 @@ viewActiveEditor msgs state doc
 
     mdHelperBarSlot :: View () () ClientState ClientAction
     mdHelperBarSlot
-        | showMdHelper = viewMarkdownHelperBar msgs state.shortcutPlatform
+        | showMdHelper = viewMarkdownHelperBar msgs state.shortcutPlatform state.customShortcuts
         | otherwise    = H.div_ [ HP.class_ "tt-slot-empty" ] []
 
 viewDraftRecoveryBanner ::
@@ -1503,7 +1511,7 @@ viewEditorToolbar msgs state doc
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-undo-redo-btn"
               , HP.aria_ "label" (ms msgs.actionUndo)
-              , HP.title_ (ms (formatTitleWithShortcut state.shortcutPlatform msgs.actionUndo ScUndo))
+              , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionUndo ScUndo))
               , textProp "data-keep-editor-focus" "true"
               , HE.onClick EditorUndoClicked
               ] <> disabledAttr (readOnly || not state.canUndo)
@@ -1516,7 +1524,7 @@ viewEditorToolbar msgs state doc
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-undo-redo-btn"
               , HP.aria_ "label" (ms msgs.actionRedo)
-              , HP.title_ (ms (formatTitleWithShortcut state.shortcutPlatform msgs.actionRedo ScRedo))
+              , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionRedo ScRedo))
               , textProp "data-keep-editor-focus" "true"
               , HE.onClick EditorRedoClicked
               ] <> disabledAttr (readOnly || not state.canRedo)
@@ -1547,7 +1555,7 @@ viewEditorToolbar msgs state doc
                         ( [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ (ms searchBtnClass)
-                                  , HP.title_ (ms (formatTitleWithShortcut state.shortcutPlatform msgs.actionSearchToggle ScFind))
+                                  , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionSearchToggle ScFind))
                                   , HE.onClick (ToggleSearchPanel False)
                                   ] <> disabledAttr (state.editorViewMode == ModePreview)
                                 )
@@ -1574,7 +1582,7 @@ viewEditorToolbar msgs state doc
                           , H.button_
                                 [ HP.type_ "button"
                                 , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                , HP.title_ (ms (formatTitleWithShortcut state.shortcutPlatform msgs.actionCommandPalette ScCommandPalette))
+                                , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionCommandPalette ScCommandPalette))
                                 , HE.onClick ToggleCommandPalette
                                 ]
                                 [ text (ms msgs.actionCommandPalette) ]
@@ -1739,7 +1747,7 @@ viewEditorToolbar msgs state doc
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-save-btn"
                           , HP.aria_ "label" (ms saveLabel)
-                          , HP.title_ (ms (formatTitleWithShortcut state.shortcutPlatform saveLabel ScSave))
+                          , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts saveLabel ScSave))
                           , textProp "data-keep-editor-focus" "true"
                           , HE.onClick SaveCurrentDocument
                           ] <> disabledAttr (isSaving || not isDirty)
@@ -1779,7 +1787,7 @@ viewEditorToolbar msgs state doc
                 , HP.class_ (ms ("tt-mode-btn" <> activeClass <> extraClass))
                 , HP.role_ "tab"
                 , HP.aria_ "label" (ms labelText)
-                , HP.title_ (ms (formatTitleWithShortcut state.shortcutPlatform labelText ScTogglePreview))
+                , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts labelText ScTogglePreview))
                 , HP.aria_ "selected" (if state.editorViewMode == mode then "true" else "false")
                 , HE.onClick (SetEditorViewMode mode)
                 ]
@@ -2539,8 +2547,8 @@ viewExtensionsPanel msgs state readOnly =
                     [ text (ms cmdLabel) ]
                 ]
 
-viewMarkdownHelperBar :: UiMessages -> ShortcutPlatform -> View () () ClientState ClientAction
-viewMarkdownHelperBar msgs platform =
+viewMarkdownHelperBar :: UiMessages -> ShortcutPlatform -> CustomShortcutMap -> View () () ClientState ClientAction
+viewMarkdownHelperBar msgs platform customShortcuts =
     H.div_
         [ HP.class_ "tt-md-helper-bar"
         , HP.role_ "toolbar"
@@ -2566,7 +2574,7 @@ viewMarkdownHelperBar msgs platform =
         H.button_
             [ HP.type_ "button"
             , HP.class_ "tt-btn tt-btn-secondary tt-md-helper-btn"
-            , HP.title_ (ms (formatTitleWithShortcut platform labelTxt scId))
+            , HP.title_ (ms (formatTitleWithCustomShortcut platform customShortcuts labelTxt scId))
             , textProp "data-keep-editor-focus" "true"
             , HE.onClick act
             ]
@@ -2915,15 +2923,15 @@ viewModals msgs state = case state.authState of
                 then viewExportModal msgs state.draft.format state.exportOptions
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
             , if state.shortcutsModalOpen
-                then viewShortcutsHelpModal msgs state.shortcutPlatform
+                then viewShortcutsHelpModal msgs state
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
             ]
 
 viewShortcutsHelpModal ::
        UiMessages
-    -> ShortcutPlatform
+    -> ClientState
     -> View () () ClientState ClientAction
-viewShortcutsHelpModal msgs platform =
+viewShortcutsHelpModal msgs state =
     H.div_
         [ HP.class_ "tt-modal-backdrop"
         , HP.role_ "dialog"
@@ -2931,26 +2939,137 @@ viewShortcutsHelpModal msgs platform =
         , HP.aria_ "label" (ms msgs.shortcutsModalTitle)
         ]
         [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseShortcutsModal ] []
-        , H.div_ [ HP.class_ "tt-modal-card tt-shortcuts-modal" ]
-            [ H.div_ [ HP.class_ "tt-shortcuts-header" ]
-                [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms msgs.shortcutsModalTitle) ]
-                , H.button_
-                    [ HP.type_ "button"
-                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                    , textProp "data-modal-close" "true"
-                    , HE.onClick CloseShortcutsModal
+        , H.div_ [ HP.class_ (ms modalCardClass) ]
+            ( [ H.div_ [ HP.class_ "tt-shortcuts-header" ]
+                    [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms msgs.shortcutsModalTitle) ]
+                    , H.div_ [ HP.class_ "tt-shortcuts-header-actions" ]
+                        ( [ H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-reset-all"
+                                , HE.onClick ResetAllShortcuts
+                                ]
+                                [ text (ms msgs.shortcutsResetAll) ]
+                          | canCustomize && not (Map.null state.customShortcuts)
+                          ]
+                            <> [ H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ (if isEditMode then "tt-btn tt-btn-primary tt-btn-compact tt-shortcuts-edit-toggle" else "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-edit-toggle")
+                                    , HE.onClick ToggleShortcutEditMode
+                                    ]
+                                    [ text (ms (if isEditMode then msgs.shortcutsEditModeDone else msgs.shortcutsEditModeEnter)) ]
+                               | canCustomize
+                               ]
+                            <> [ H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                    , textProp "data-modal-close" "true"
+                                    , HE.onClick CloseShortcutsModal
+                                    ]
+                                    [ text (ms msgs.shortcutsModalClose) ]
+                               ]
+                        )
                     ]
-                    [ text (ms msgs.shortcutsModalClose) ]
-                ]
-            , H.p_ [ HP.class_ "tt-modal-body tt-shortcuts-subtitle" ]
-                [ text (ms msgs.shortcutsModalSubtitle) ]
-            , H.div_ [ HP.class_ "tt-shortcuts-grid" ]
-                (map renderSection (shortcutCatalog msgs platform))
-            , H.p_ [ HP.class_ "tt-shortcuts-footer-note" ]
-                [ text (ms msgs.shortcutsBrowserReservedNote) ]
-            ]
+              , H.p_ [ HP.class_ "tt-modal-body tt-shortcuts-subtitle" ]
+                    [ text (ms msgs.shortcutsModalSubtitle) ]
+              ]
+                <> (if canCustomize then maybe [] renderValidationError state.shortcutEditor.validationError else [])
+                <> (if canCustomize then maybe [] renderConflictBanner state.shortcutEditor.pendingConflict else [])
+                <> [ H.div_ [ HP.class_ "tt-shortcuts-grid" ]
+                        ( map renderSection (shortcutCatalogWithCustom msgs platform state.customShortcuts)
+                            <> renderExtensionsSection
+                        )
+                   , H.p_ [ HP.class_ "tt-shortcuts-footer-note" ]
+                        [ text (ms msgs.shortcutsBrowserReservedNote) ]
+                   ]
+            )
         ]
   where
+    platform :: ShortcutPlatform
+    platform = state.shortcutPlatform
+
+    canCustomize :: Bool
+    canCustomize = not (state.isNarrowViewport && state.hasCoarsePointer)
+
+    isEditMode :: Bool
+    isEditMode = canCustomize && state.shortcutEditor.isEditMode
+
+    modalCardClass :: Text
+    modalCardClass =
+        if isEditMode
+            then "tt-modal-card tt-shortcuts-modal tt-shortcuts-modal-editing"
+            else "tt-modal-card tt-shortcuts-modal"
+
+    renderValidationError :: Text -> [View () () ClientState ClientAction]
+    renderValidationError errTxt =
+        [ H.div_
+            [ HP.class_ "tt-shortcuts-error-box"
+            , HP.role_ "alert"
+            ]
+            [ text (ms errTxt) ]
+        ]
+
+    describeTarget :: ShortcutTarget -> Text
+    describeTarget (TargetBuiltin scId) = shortcutLabel msgs scId
+    describeTarget (TargetExtension extId cmdId) =
+        let found :: Maybe (ExtensionCatalogEntry, ExtensionCommandInfo)
+            found = case
+                [ (entry, cmd)
+                | entry <- state.extensionCatalog
+                , entry.metadata.extensionId == extId
+                , cmd <- entry.commands
+                , cmd.commandId == cmdId
+                ] of
+                (pair : _) -> Just pair
+                []         -> Nothing
+
+            baseName :: Text
+            baseName = case found of
+                Just (entry, cmd) ->
+                    localizeCommandLabel msgs extId cmd
+                        <> " (" <> localizeExtensionName msgs entry.metadata <> ")"
+                Nothing ->
+                    toText extId <> "/" <> toText cmdId
+
+            inactiveSuffix :: Text
+            inactiveSuffix =
+                if Set.member extId state.enabledExtensions
+                    then ""
+                    else " [" <> msgs.shortcutsBadgeExtInactive <> "]"
+        in  baseName <> inactiveSuffix
+
+    renderConflictBanner :: PendingShortcutConflict -> [View () () ClientState ClientAction]
+    renderConflictBanner pending =
+        let chordLabel :: Text
+            chordLabel = formatKeyChordDisplay platform pending.conflictChord
+
+            conflictNames :: Text
+            conflictNames = Txt.intercalate " / " (map describeTarget pending.conflictingTargets)
+        in  [ H.div_
+                [ HP.class_ "tt-shortcuts-conflict-box"
+                , HP.role_ "alert"
+                ]
+                [ H.div_ [ HP.class_ "tt-shortcuts-conflict-msg" ]
+                    [ text (ms msgs.shortcutsConflictPrefix)
+                    , H.nodeHtml "kbd" [ HP.class_ "tt-kbd" ] [ text (ms chordLabel) ]
+                    , text (ms (" は " <> conflictNames <> msgs.shortcutsConflictSuffix))
+                    ]
+                , H.div_ [ HP.class_ "tt-shortcuts-conflict-actions" ]
+                    [ H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-shortcuts-conflict-confirm"
+                        , HE.onClick ConfirmShortcutConflict
+                        ]
+                        [ text (ms msgs.shortcutsActionConfirmOverwrite) ]
+                    , H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-conflict-cancel"
+                        , HE.onClick CancelShortcutConflict
+                        ]
+                        [ text (ms msgs.shortcutsActionCancelRecord) ]
+                    ]
+                ]
+            ]
+
     renderSection :: ShortcutSection -> View () () ClientState ClientAction
     renderSection sec =
         H.section_ [ HP.class_ "tt-shortcuts-section" ]
@@ -2961,20 +3080,234 @@ viewShortcutsHelpModal msgs platform =
 
     renderEntry :: ShortcutEntry -> View () () ClientState ClientAction
     renderEntry entry =
-        H.li_ [ HP.class_ "tt-shortcuts-row" ]
-            ( [ H.div_ [ HP.class_ "tt-shortcuts-row-main" ]
-                    [ H.span_ [ HP.class_ "tt-shortcuts-label" ] [ text (ms entry.label) ]
-                    , H.span_ [ HP.class_ "tt-shortcuts-keys" ]
-                        (renderKeys entry.keys)
+        let target :: ShortcutTarget
+            target = TargetBuiltin entry.shortcutId
+
+            isRecording :: Bool
+            isRecording = isEditMode && state.shortcutEditor.recordingTarget == Just target
+
+            rowAttrs :: [Attribute ClientState ClientAction]
+            rowAttrs =
+                [ HP.class_ (if isRecording then "tt-shortcuts-row tt-shortcuts-row-recording" else "tt-shortcuts-row")
+                , textProp "data-shortcut-target" (ms (encodeShortcutTarget target))
+                ]
+                    <> [ textProp "data-shortcut-recording" "true" | isRecording ]
+
+            statusBadges :: [View () () ClientState ClientAction]
+            statusBadges =
+                [ H.span_ [ HP.class_ "tt-shortcuts-badge tt-shortcuts-badge-disabled" ] [ text (ms msgs.shortcutsBadgeDisabled) ]
+                | entry.isDisabled
+                ]
+                    <> [ H.span_ [ HP.class_ "tt-shortcuts-badge tt-shortcuts-badge-custom" ] [ text (ms msgs.shortcutsBadgeCustomized) ]
+                       | entry.isCustomized && not entry.isDisabled
+                       ]
+
+            keysView :: [View () () ClientState ClientAction]
+            keysView
+                | isRecording =
+                    [ H.span_ [ HP.class_ "tt-shortcuts-recording-pill" ]
+                        [ text (ms msgs.shortcutsRecordingPrompt) ]
                     ]
-              ]
-                <> case entry.note of
-                    Nothing   -> []
-                    Just note ->
-                        [ H.div_ [ HP.class_ "tt-shortcuts-row-note" ]
-                            [ text (ms note) ]
+                | entry.isDisabled && null entry.fixedKeys =
+                    [ H.span_ [ HP.class_ "tt-shortcuts-empty-key" ] [ text (ms msgs.shortcutsBadgeDisabled) ] ]
+                | otherwise =
+                    renderEntryKeys entry.fixedKeys entry.customizableKeys
+
+            editActions :: [View () () ClientState ClientAction]
+            editActions
+                | not isEditMode = []
+                | isRecording =
+                    [ H.div_ [ HP.class_ "tt-shortcuts-row-actions" ]
+                        [ H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-shortcuts-btn-cancel"
+                            , HE.onClick CancelShortcutRecording
+                            ]
+                            [ text (ms msgs.shortcutsActionCancelRecord) ]
                         ]
-            )
+                    ]
+                | otherwise =
+                    [ H.div_ [ HP.class_ "tt-shortcuts-row-actions" ]
+                        ( [ H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-shortcuts-btn-change"
+                                , HE.onClick (StartShortcutRecording target)
+                                ]
+                                [ text (ms msgs.shortcutsActionChange) ]
+                          ]
+                            <> [ H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-shortcuts-btn-disable"
+                                    , HE.onClick (DisableShortcutTarget target)
+                                    ]
+                                    [ text (ms msgs.shortcutsActionDisable) ]
+                               | not entry.isDisabled
+                               ]
+                            <> [ H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-shortcuts-btn-reset"
+                                    , HE.onClick (ResetShortcutTarget target)
+                                    ]
+                                    [ text (ms msgs.shortcutsActionResetOne) ]
+                               | entry.isCustomized
+                               ]
+                        )
+                    ]
+
+            noteViews :: [View () () ClientState ClientAction]
+            noteViews =
+                (case entry.note of
+                    Nothing   -> []
+                    Just note -> [ H.div_ [ HP.class_ "tt-shortcuts-row-note" ] [ text (ms note) ] ]
+                )
+                    <> [ H.div_ [ HP.class_ "tt-shortcuts-row-note" ] [ text (ms msgs.shortcutsNoteIndentFixed) ]
+                       | isEditMode && not (null entry.fixedKeys)
+                       ]
+        in  H.li_ rowAttrs
+                ( [ H.div_ [ HP.class_ "tt-shortcuts-row-main" ]
+                        [ H.span_ [ HP.class_ "tt-shortcuts-label" ]
+                            (text (ms entry.label) : statusBadges)
+                        , H.span_ [ HP.class_ "tt-shortcuts-keys" ] keysView
+                        ]
+                  ]
+                    <> editActions
+                    <> noteViews
+                )
+
+    renderEntryKeys :: [Text] -> [Text] -> [View () () ClientState ClientAction]
+    renderEntryKeys [] customKs = renderKeys customKs
+    renderEntryKeys fixedKs [] =
+        renderKeys fixedKs
+            <> [ H.span_ [ HP.class_ "tt-shortcuts-badge tt-shortcuts-badge-fixed" ] [ text (ms msgs.shortcutsBadgeFixed) ] ]
+    renderEntryKeys fixedKs customKs =
+        renderKeys fixedKs
+            <> [ H.span_ [ HP.class_ "tt-shortcuts-key-sep" ] [ text "/" ] ]
+            <> renderKeys customKs
+
+    renderExtensionsSection :: [View () () ClientState ClientAction]
+    renderExtensionsSection =
+        let allExtCommands :: [(ExtensionCatalogEntry, ExtensionCommandInfo)]
+            allExtCommands =
+                [ (entry, cmd)
+                | entry <- state.extensionCatalog
+                , cmd <- entry.commands
+                ]
+
+            visibleExtCommands :: [(ExtensionCatalogEntry, ExtensionCommandInfo)]
+            visibleExtCommands
+                | isEditMode = allExtCommands
+                | otherwise =
+                    filter
+                        (\ (entry, cmd) ->
+                            not (null (effectiveKeyChords platform state.customShortcuts (TargetExtension entry.metadata.extensionId cmd.commandId)))
+                        )
+                        allExtCommands
+        in  [ H.section_ [ HP.class_ "tt-shortcuts-section tt-shortcuts-ext-section" ]
+                [ H.h3_ [ HP.class_ "tt-shortcuts-section-title" ] [ text (ms msgs.shortcutsSectionExtensions) ]
+                , if null visibleExtCommands
+                    then H.p_ [ HP.class_ "tt-shortcuts-row-note" ] [ text (ms msgs.shortcutsExtensionsEmpty) ]
+                    else H.ul_ [ HP.class_ "tt-shortcuts-list" ] (map renderExtensionRow visibleExtCommands)
+                ]
+            | isEditMode || not (null visibleExtCommands)
+            ]
+
+    renderExtensionRow :: (ExtensionCatalogEntry, ExtensionCommandInfo) -> View () () ClientState ClientAction
+    renderExtensionRow (entry, cmd) =
+        let extId :: ExtensionId
+            extId = entry.metadata.extensionId
+
+            cmdId :: CommandId
+            cmdId = cmd.commandId
+
+            target :: ShortcutTarget
+            target = TargetExtension extId cmdId
+
+            chords :: [Text]
+            chords = map (formatKeyChordDisplay platform) (effectiveKeyChords platform state.customShortcuts target)
+
+            hasBinding :: Bool
+            hasBinding = not (null chords)
+
+            isEnabled :: Bool
+            isEnabled = Set.member extId state.enabledExtensions
+
+            isRecording :: Bool
+            isRecording = isEditMode && state.shortcutEditor.recordingTarget == Just target
+
+            rowAttrs :: [Attribute ClientState ClientAction]
+            rowAttrs =
+                [ HP.class_ (if isRecording then "tt-shortcuts-row tt-shortcuts-row-recording" else "tt-shortcuts-row")
+                , textProp "data-shortcut-target" (ms (encodeShortcutTarget target))
+                ]
+                    <> [ textProp "data-shortcut-recording" "true" | isRecording ]
+
+            lbl :: Text
+            lbl = localizeCommandLabel msgs extId cmd
+
+            extName :: Text
+            extName = localizeExtensionName msgs entry.metadata
+
+            badges :: [View () () ClientState ClientAction]
+            badges =
+                [ H.span_ [ HP.class_ "tt-shortcuts-badge tt-shortcuts-badge-custom" ] [ text (ms msgs.shortcutsBadgeCustomized) ]
+                | hasBinding
+                ]
+                    <> [ H.span_ [ HP.class_ "tt-shortcuts-badge tt-shortcuts-badge-disabled" ] [ text (ms msgs.shortcutsBadgeExtInactive) ]
+                       | not isEnabled
+                       ]
+
+            keysView :: [View () () ClientState ClientAction]
+            keysView
+                | isRecording =
+                    [ H.span_ [ HP.class_ "tt-shortcuts-recording-pill" ]
+                        [ text (ms msgs.shortcutsRecordingPrompt) ]
+                    ]
+                | hasBinding = renderKeys chords
+                | otherwise =
+                    [ H.span_ [ HP.class_ "tt-shortcuts-empty-key" ] [ text (ms msgs.shortcutsBadgeUnassigned) ] ]
+
+            editActions :: [View () () ClientState ClientAction]
+            editActions
+                | not isEditMode = []
+                | isRecording =
+                    [ H.div_ [ HP.class_ "tt-shortcuts-row-actions" ]
+                        [ H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-shortcuts-btn-cancel"
+                            , HE.onClick CancelShortcutRecording
+                            ]
+                            [ text (ms msgs.shortcutsActionCancelRecord) ]
+                        ]
+                    ]
+                | otherwise =
+                    [ H.div_ [ HP.class_ "tt-shortcuts-row-actions" ]
+                        ( [ H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-shortcuts-btn-change"
+                                , HE.onClick (StartShortcutRecording target)
+                                ]
+                                [ text (ms msgs.shortcutsActionChange) ]
+                          ]
+                            <> [ H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-shortcuts-btn-disable"
+                                    , HE.onClick (DisableShortcutTarget target)
+                                    ]
+                                    [ text (ms msgs.shortcutsActionClear) ]
+                               | hasBinding
+                               ]
+                        )
+                    ]
+        in  H.li_ rowAttrs
+                ( [ H.div_ [ HP.class_ "tt-shortcuts-row-main" ]
+                        [ H.span_ [ HP.class_ "tt-shortcuts-label" ]
+                            (text (ms lbl) : badges)
+                        , H.span_ [ HP.class_ "tt-shortcuts-keys" ] keysView
+                        ]
+                  , H.div_ [ HP.class_ "tt-shortcuts-row-note" ] [ text (ms extName) ]
+                  ]
+                    <> editActions
+                )
 
     renderKeys :: [Text] -> [View () () ClientState ClientAction]
     renderKeys []       = []
@@ -3200,6 +3533,9 @@ viewCommandPaletteModal msgs state =
                 extName = localizeExtensionName msgs entry.metadata
                 desc :: Text
                 desc = localizeCommandDescription msgs extId cmd
+                shortcutLabels :: [Text]
+                shortcutLabels = map (formatKeyChordDisplay state.shortcutPlatform)
+                    (effectiveKeyChords state.shortcutPlatform state.customShortcuts (TargetExtension extId cmdId))
             in  H.li_ []
                     [ H.button_
                         ( [ HP.type_ "button"
@@ -3207,7 +3543,12 @@ viewCommandPaletteModal msgs state =
                           , HE.onClick (RunExtensionCommand extId cmdId)
                           ] <> disabledAttr isDisabled
                         )
-                        [ H.strong_ [] [ text (ms lbl) ]
+                        [ H.span_ [ HP.class_ "tt-command-palette-head" ]
+                            ( H.strong_ [] [ text (ms lbl) ]
+                                : [ H.nodeHtml "kbd" [ HP.class_ "tt-kbd" ] [ text (ms k) ]
+                                  | k <- shortcutLabels
+                                  ]
+                            )
                         , H.span_ [ HP.class_ "tt-command-palette-meta" ]
                             [ text (ms (extName <> " — " <> desc)) ]
                         ]
