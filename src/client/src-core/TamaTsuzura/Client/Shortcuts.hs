@@ -69,7 +69,7 @@ import           Data.Set                  (Set)
 import qualified Data.Set                  as Set
 import           Data.Text                 (Text)
 import qualified Data.Text                 as Txt
-import           TamaTsuzura.Client.I18n   (UiMessages(..))
+import           TamaTsuzura.Client.I18n   (ShortcutUiMessages(..), UiMessages(..))
 import           TamaTsuzura.Common.Text   (ToText(..))
 import           TamaTsuzura.ExtensionApi  (CommandId(..), ExtensionId(..))
 
@@ -165,6 +165,7 @@ data ShortcutId
     deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | 'ShortcutId' を永続化・JS 同期用の不変識別子キーへ変換する。
+{-# NOINLINE shortcutIdToKey #-}
 shortcutIdToKey :: ShortcutId -> Text
 shortcutIdToKey scId = case scId of
     ScSave           -> "save"
@@ -435,49 +436,29 @@ parseShortcutTarget raw
 -- | 指定プラットフォームにおける標準操作の既定カスタマイズ対象キー群を返す。
 -- @ScIndentMore@ / @ScIndentLess@ の @Tab@ / @Shift+Tab@ は固定基本インデントとして
 -- 'fixedShortcutKeys' 側で管理するため、本関数では @Mod+]@ / @Mod+[@ のみを返す。
+{-# NOINLINE defaultKeyChords #-}
 defaultKeyChords :: ShortcutPlatform -> ShortcutId -> [KeyChord]
-defaultKeyChords PlatformStandard scId = case scId of
+defaultKeyChords platform scId = case scId of
     ScSave           -> [mkMod (KeyLetter 'S')]
     ScUndo           -> [mkMod (KeyLetter 'Z')]
-    ScRedo           -> [mkMod (KeyLetter 'Y'), mkModShift (KeyLetter 'Z')]
+    ScRedo           -> case platform of
+        PlatformStandard -> [mkMod (KeyLetter 'Y'), mkModShift (KeyLetter 'Z')]
+        PlatformMac      -> [mkModShift (KeyLetter 'Z'), mkMod (KeyLetter 'Y')]
     ScFind           -> [mkMod (KeyLetter 'F')]
-    ScReplace        -> [mkMod (KeyLetter 'H')]
-    ScFindNext       -> [mkBare (KeyFunction 3), mkMod (KeyLetter 'G')]
-    ScFindPrevious   -> [mkShift (KeyFunction 3), mkModShift (KeyLetter 'G')]
+    ScReplace        -> case platform of
+        PlatformStandard -> [mkMod (KeyLetter 'H')]
+        PlatformMac      -> [mkModAlt (KeyLetter 'F'), mkModShift (KeyLetter 'H')]
+    ScFindNext       -> case platform of
+        PlatformStandard -> [mkBare (KeyFunction 3), mkMod (KeyLetter 'G')]
+        PlatformMac      -> [mkMod (KeyLetter 'G'), mkBare (KeyFunction 3)]
+    ScFindPrevious   -> case platform of
+        PlatformStandard -> [mkShift (KeyFunction 3), mkModShift (KeyLetter 'G')]
+        PlatformMac      -> [mkModShift (KeyLetter 'G'), mkShift (KeyFunction 3)]
     ScBold           -> [mkMod (KeyLetter 'B')]
     ScItalic         -> [mkMod (KeyLetter 'I')]
-    ScStrikethrough  -> [mkAltShift (KeyDigit 5), mkModShift (KeyLetter 'X')]
-    ScInlineCode     -> [mkMod (KeyLetter 'E')]
-    ScLink           -> [mkMod (KeyLetter 'K')]
-    ScNormalText     -> [mkModAlt (KeyDigit 0)]
-    ScHeading1       -> [mkModAlt (KeyDigit 1)]
-    ScHeading2       -> [mkModAlt (KeyDigit 2)]
-    ScHeading3       -> [mkModAlt (KeyDigit 3)]
-    ScHeading4       -> [mkModAlt (KeyDigit 4)]
-    ScHeading5       -> [mkModAlt (KeyDigit 5)]
-    ScHeading6       -> [mkModAlt (KeyDigit 6)]
-    ScOrderedList    -> [mkModShift (KeyDigit 7)]
-    ScBulletList     -> [mkModShift (KeyDigit 8)]
-    ScChecklist      -> [mkModShift (KeyDigit 9)]
-    ScBlockquote     -> [mkModShift (KeySymbol SymPeriod)]
-    ScIndentMore     -> [mkMod (KeySymbol SymBracketRight)]
-    ScIndentLess     -> [mkMod (KeySymbol SymBracketLeft)]
-    ScRuby           -> [mkModAlt (KeyLetter 'R')]
-    ScBouten         -> [mkModAlt (KeyLetter 'D')]
-    ScTogglePreview  -> [mkModAlt (KeyLetter 'P')]
-    ScCommandPalette -> [mkModShift (KeyLetter 'P')]
-    ScShortcutsHelp  -> [mkMod (KeySymbol SymSlash)]
-defaultKeyChords PlatformMac scId = case scId of
-    ScSave           -> [mkMod (KeyLetter 'S')]
-    ScUndo           -> [mkMod (KeyLetter 'Z')]
-    ScRedo           -> [mkModShift (KeyLetter 'Z'), mkMod (KeyLetter 'Y')]
-    ScFind           -> [mkMod (KeyLetter 'F')]
-    ScReplace        -> [mkModAlt (KeyLetter 'F'), mkModShift (KeyLetter 'H')]
-    ScFindNext       -> [mkMod (KeyLetter 'G'), mkBare (KeyFunction 3)]
-    ScFindPrevious   -> [mkModShift (KeyLetter 'G'), mkShift (KeyFunction 3)]
-    ScBold           -> [mkMod (KeyLetter 'B')]
-    ScItalic         -> [mkMod (KeyLetter 'I')]
-    ScStrikethrough  -> [mkModShift (KeyLetter 'X')]
+    ScStrikethrough  -> case platform of
+        PlatformStandard -> [mkAltShift (KeyDigit 5), mkModShift (KeyLetter 'X')]
+        PlatformMac      -> [mkModShift (KeyLetter 'X')]
     ScInlineCode     -> [mkMod (KeyLetter 'E')]
     ScLink           -> [mkMod (KeyLetter 'K')]
     ScNormalText     -> [mkModAlt (KeyDigit 0)]
@@ -567,6 +548,7 @@ validateKeyChord platform chord
         | otherwise = False
 
 -- | カスタム設定を反映した対象操作の実効 'KeyChord' リストを返す。
+{-# NOINLINE effectiveKeyChords #-}
 effectiveKeyChords :: ShortcutPlatform -> CustomShortcutMap -> ShortcutTarget -> [KeyChord]
 effectiveKeyChords platform customMap target = case target of
     TargetBuiltin scId -> case Map.lookup target customMap of
@@ -822,6 +804,7 @@ shortcutKeyBindings platform =
     effectiveShortcutDisplayKeys platform Map.empty
 
 -- | 標準ショートカット識別子に対応するローカライズ済み操作名を返す。
+{-# NOINLINE shortcutLabel #-}
 shortcutLabel :: UiMessages -> ShortcutId -> Text
 shortcutLabel msgs scId = case scId of
     ScSave           -> msgs.shortcutLabelSave
@@ -857,13 +840,16 @@ shortcutLabel msgs scId = case scId of
 
 -- | ショートカット検証エラーをユーザー向けのローカライズ文言へ変換する。
 formatShortcutValidationError :: UiMessages -> ShortcutValidationError -> Text
-formatShortcutValidationError msgs err = case err of
-    ErrMissingModifier           -> msgs.errShortcutMissingModifier
-    ErrAltOnlyNotAllowed         -> msgs.errShortcutAltOnly
-    ErrAltShiftMacNotAllowed     -> msgs.errShortcutAltShiftMac
-    ErrBracketModifierNotAllowed -> msgs.errShortcutBracketMod
-    ErrReservedBrowserKey        -> msgs.errShortcutReservedKey
-    ErrInvalidKeyToken           -> msgs.errShortcutInvalidKey
+formatShortcutValidationError msgs err =
+    let scUi :: ShortcutUiMessages
+        scUi = msgs.shortcutUi
+    in  case err of
+            ErrMissingModifier           -> scUi.errShortcutMissingModifier
+            ErrAltOnlyNotAllowed         -> scUi.errShortcutAltOnly
+            ErrAltShiftMacNotAllowed     -> scUi.errShortcutAltShiftMac
+            ErrBracketModifierNotAllowed -> scUi.errShortcutBracketMod
+            ErrReservedBrowserKey        -> scUi.errShortcutReservedKey
+            ErrInvalidKeyToken           -> scUi.errShortcutInvalidKey
 
 -- | カテゴリ識別子に対応するローカライズ済み見出しを返す。
 shortcutCategoryLabel :: UiMessages -> ShortcutCategory -> Text
@@ -881,6 +867,7 @@ formatTitleWithShortcut platform =
 
 -- | カスタム設定を反映してボタンの @title@ ツールチップを整形する。
 -- 対象操作が無効化されている場合は空括弧を付けずベースラベルのみを返す。
+{-# NOINLINE formatTitleWithCustomShortcut #-}
 formatTitleWithCustomShortcut ::
        ShortcutPlatform
     -> CustomShortcutMap
@@ -906,18 +893,21 @@ formatEditorPlaceholderWithCustom ::
     -> Text
 formatEditorPlaceholderWithCustom msgs platform customMap =
     case pieces of
-        [] -> msgs.editorPlaceholderPlain
+        [] -> scUi.editorPlaceholderPlain
         ps ->
-            msgs.editorPlaceholderPlain
-                <> msgs.editorPlaceholderOpenParen
-                <> Txt.intercalate msgs.editorPlaceholderSep ps
-                <> msgs.editorPlaceholderCloseParen
+            scUi.editorPlaceholderPlain
+                <> scUi.editorPlaceholderOpenParen
+                <> Txt.intercalate scUi.editorPlaceholderSep ps
+                <> scUi.editorPlaceholderCloseParen
   where
+    scUi :: ShortcutUiMessages
+    scUi = msgs.shortcutUi
+
     pieces :: [Text]
     pieces = catMaybes
-        [ fmap (<> msgs.editorPlaceholderSaveAction) (effectivePrimaryKey platform customMap ScSave)
-        , fmap (<> msgs.editorPlaceholderFindAction) (effectivePrimaryKey platform customMap ScFind)
-        , fmap (<> msgs.editorPlaceholderHelpAction) (effectivePrimaryKey platform customMap ScShortcutsHelp)
+        [ fmap (<> scUi.editorPlaceholderSaveAction) (effectivePrimaryKey platform customMap ScSave)
+        , fmap (<> scUi.editorPlaceholderFindAction) (effectivePrimaryKey platform customMap ScFind)
+        , fmap (<> scUi.editorPlaceholderHelpAction) (effectivePrimaryKey platform customMap ScShortcutsHelp)
         ]
 
 -- | ショートカット一覧ヘルプモーダル描画用の既定カテゴリ別カタログを返す。

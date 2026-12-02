@@ -110,6 +110,7 @@ import           TamaTsuzura.Client.App
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
     , SearchPanelState(..)
+    , ShortcutEditorOp(..)
     , ShortcutEditorState(..)
     , emptyShortcutEditorState
     , applyAuthSessionChecked
@@ -252,7 +253,8 @@ import           TamaTsuzura.Client.FileTransfer
     , stripUtf8Bom
     )
 import           TamaTsuzura.Client.I18n
-    ( UiMessages(..)
+    ( ShortcutUiMessages(..)
+    , UiMessages(..)
     , formatApiClientError
     , formatDocumentFormat
     , formatExtensionCategory
@@ -11190,7 +11192,7 @@ spec = do
             effectivePrimaryKey PlatformStandard allPhDisabled ScSave `shouldBe` Nothing
             formatTitleWithCustomShortcut PlatformStandard allPhDisabled "保存" ScSave `shouldBe` "保存"
             formatEditorPlaceholderWithCustom jaMessages PlatformStandard allPhDisabled
-                `shouldBe` jaMessages.editorPlaceholderPlain
+                `shouldBe` jaMessages.shortcutUi.editorPlaceholderPlain
             let onlyFindEnabled :: CustomShortcutMap
                 onlyFindEnabled = Map.delete (TargetBuiltin ScFind) allPhDisabled
             formatEditorPlaceholderWithCustom jaMessages PlatformStandard onlyFindEnabled
@@ -11516,14 +11518,14 @@ spec = do
             -- Narrow + coarse pointer (touch smartphone) cannot enter edit mode
             let stMobileTouch :: ClientState
                 stMobileTouch = stOpen { isNarrowViewport = True, hasCoarsePointer = True }
-            (stMobAfter, _) <- runActionQueue env [ToggleShortcutEditMode] stMobileTouch
+            (stMobAfter, _) <- runActionQueue env [ShortcutEditorAct OpToggleEditMode] stMobileTouch
             stMobAfter.shortcutEditor.isEditMode `shouldBe` False
 
             -- PC toggles edit mode on and starts recording ScBold
-            (stEdit, _) <- runActionQueue env [ToggleShortcutEditMode] stOpen
+            (stEdit, _) <- runActionQueue env [ShortcutEditorAct OpToggleEditMode] stOpen
             stEdit.shortcutEditor.isEditMode `shouldBe` True
             writeIORef cmdRef []
-            (stRec, _) <- runActionQueue env [StartShortcutRecording (TargetBuiltin ScBold)] stEdit
+            (stRec, _) <- runActionQueue env [ShortcutEditorAct (OpStartRecording (TargetBuiltin ScBold))] stEdit
             stRec.shortcutEditor.recordingTarget `shouldBe` Just (TargetBuiltin ScBold)
             cmdsRec <- readIORef cmdRef
             elem (CmdSetShortcutRecording True) cmdsRec `shouldBe` True
@@ -11536,22 +11538,22 @@ spec = do
             elem (CmdSetShortcutRecording False) cmdsCancel `shouldBe` True
 
             -- Unsupported key shows error and ends recording
-            (stRec2, _) <- runActionQueue env [StartShortcutRecording (TargetBuiltin ScBold)] stCancelled
+            (stRec2, _) <- runActionQueue env [ShortcutEditorAct (OpStartRecording (TargetBuiltin ScBold))] stCancelled
             (stUnsup, _) <- runActionQueue env [EditorEventReceived (EvtShortcutRecordUnsupported "Enter")] stRec2
             stUnsup.shortcutEditor.recordingTarget `shouldBe` Nothing
-            stUnsup.shortcutEditor.validationError `shouldBe` Just (jaMessages.errShortcutUnsupportedKey <> "Enter")
+            stUnsup.shortcutEditor.validationError `shouldBe` Just (jaMessages.shortcutUi.errShortcutUnsupportedKey <> "Enter")
 
             -- Forbidden key (Mod+C) shows reserved key error
-            (stRec3, _) <- runActionQueue env [StartShortcutRecording (TargetBuiltin ScBold)] stUnsup
+            (stRec3, _) <- runActionQueue env [ShortcutEditorAct (OpStartRecording (TargetBuiltin ScBold))] stUnsup
             (stForbid, _) <- runActionQueue env [EditorEventReceived (EvtShortcutKeyRecorded "Mod+C")] stRec3
-            stForbid.shortcutEditor.validationError `shouldBe` Just jaMessages.errShortcutReservedKey
+            stForbid.shortcutEditor.validationError `shouldBe` Just jaMessages.shortcutUi.errShortcutReservedKey
             stForbid.customShortcuts `shouldBe` Map.empty
 
             -- Non-conflicting key (Mod+Shift+B) applies immediately, persists, broadcasts, and syncs editor
             writeIORef savedPrefsRef []
             writeIORef broadcastRef []
             writeIORef cmdRef []
-            (stRec4, _) <- runActionQueue env [StartShortcutRecording (TargetBuiltin ScBold)] stForbid
+            (stRec4, _) <- runActionQueue env [ShortcutEditorAct (OpStartRecording (TargetBuiltin ScBold))] stForbid
             (stApplied, _) <- runActionQueue env [EditorEventReceived (EvtShortcutKeyRecorded "Mod+Shift+B")] stRec4
             Map.lookup (TargetBuiltin ScBold) stApplied.customShortcuts
                 `shouldBe` Just (OverrideChord (KeyChord True False True (KeyLetter 'B')))
@@ -11566,17 +11568,17 @@ spec = do
             any isSyncCmd cmdsApplied `shouldBe` True
 
             -- Conflicting key (Mod+I, owned by ScItalic) enters pendingConflict without mutating customShortcuts
-            (stRec5, _) <- runActionQueue env [StartShortcutRecording (TargetBuiltin ScBold)] stApplied
+            (stRec5, _) <- runActionQueue env [ShortcutEditorAct (OpStartRecording (TargetBuiltin ScBold))] stApplied
             (stConflict, _) <- runActionQueue env [EditorEventReceived (EvtShortcutKeyRecorded "Mod+I")] stRec5
             fmap (.conflictingTargets) stConflict.shortcutEditor.pendingConflict `shouldBe` Just [TargetBuiltin ScItalic]
             Map.lookup (TargetBuiltin ScItalic) stConflict.customShortcuts `shouldBe` Nothing
 
             -- Cancel conflict clears banner without applying
-            (stCancelConf, _) <- runActionQueue env [CancelShortcutConflict] stConflict
+            (stCancelConf, _) <- runActionQueue env [ShortcutEditorAct OpCancelConflict] stConflict
             stCancelConf.shortcutEditor.pendingConflict `shouldBe` Nothing
 
             -- Confirm conflict overwrites ScBold -> Mod+I and disables ScItalic
-            (stConfirmed, _) <- runActionQueue env [ConfirmShortcutConflict] stConflict
+            (stConfirmed, _) <- runActionQueue env [ShortcutEditorAct OpConfirmConflict] stConflict
             stConfirmed.shortcutEditor.pendingConflict `shouldBe` Nothing
             Map.lookup (TargetBuiltin ScBold) stConfirmed.customShortcuts
                 `shouldBe` Just (OverrideChord (KeyChord True False False (KeyLetter 'I')))
@@ -11584,18 +11586,18 @@ spec = do
                 `shouldBe` Just OverrideDisabled
 
             -- ResetShortcutTarget ScItalic restores ScItalic to Mod+I and disables conflicting ScBold
-            (stResetOne, _) <- runActionQueue env [ResetShortcutTarget (TargetBuiltin ScItalic)] stConfirmed
+            (stResetOne, _) <- runActionQueue env [ShortcutEditorAct (OpResetTarget (TargetBuiltin ScItalic))] stConfirmed
             Map.lookup (TargetBuiltin ScItalic) stResetOne.customShortcuts `shouldBe` Nothing
             Map.lookup (TargetBuiltin ScBold) stResetOne.customShortcuts `shouldBe` Just OverrideDisabled
 
             -- DisableShortcutTarget ScSave and then ResetAllShortcuts restores clean Map.empty
-            (stDisabledSave, _) <- runActionQueue env [DisableShortcutTarget (TargetBuiltin ScSave)] stResetOne
+            (stDisabledSave, _) <- runActionQueue env [ShortcutEditorAct (OpDisableTarget (TargetBuiltin ScSave))] stResetOne
             Map.lookup (TargetBuiltin ScSave) stDisabledSave.customShortcuts `shouldBe` Just OverrideDisabled
-            (stResetAll, _) <- runActionQueue env [ResetAllShortcuts] stDisabledSave
+            (stResetAll, _) <- runActionQueue env [ShortcutEditorAct OpResetAll] stDisabledSave
             stResetAll.customShortcuts `shouldBe` Map.empty
 
             -- Closing modal while recording resets shortcutEditor and sends CmdSetShortcutRecording False
-            (stRecClose, _) <- runActionQueue env [StartShortcutRecording (TargetBuiltin ScBold)] stResetAll
+            (stRecClose, _) <- runActionQueue env [ShortcutEditorAct (OpStartRecording (TargetBuiltin ScBold))] stResetAll
             writeIORef cmdRef []
             (stClosed, _) <- runActionQueue env [CloseShortcutsModal] stRecClose
             stClosed.shortcutEditor `shouldBe` emptyShortcutEditorState
@@ -11603,7 +11605,7 @@ spec = do
             elem (CmdSetShortcutRecording False) cmdsClosed `shouldBe` True
 
             -- Transitioning to narrow + coarse pointer while recording resets shortcutEditor and sends CmdSetShortcutRecording False
-            (stRecResize, _) <- runActionQueue env [StartShortcutRecording (TargetBuiltin ScBold)] stResetAll
+            (stRecResize, _) <- runActionQueue env [ShortcutEditorAct (OpStartRecording (TargetBuiltin ScBold))] stResetAll
             writeIORef cmdRef []
             (stNarrowTouch, _) <- runActionQueue env [ViewportNarrowChanged True, CoarsePointerChanged True] stRecResize
             stNarrowTouch.shortcutEditor `shouldBe` emptyShortcutEditorState
@@ -11615,22 +11617,22 @@ spec = do
                 extText = ExtensionId "text-transform"
                 extTextTarget :: ShortcutTarget
                 extTextTarget = TargetExtension extText (CommandId "sort-lines")
-            (stRecExt, _) <- runActionQueue env [StartShortcutRecording extTextTarget] stResetAll
+            (stRecExt, _) <- runActionQueue env [ShortcutEditorAct (OpStartRecording extTextTarget)] stResetAll
             (stBoundExt, _) <- runActionQueue env [EditorEventReceived (EvtShortcutKeyRecorded "Mod+Shift+L")] stRecExt
             Map.lookup extTextTarget stBoundExt.customShortcuts
                 `shouldBe` Just (OverrideChord (KeyChord True False True (KeyLetter 'L')))
 
             -- Assign same key to ScBold while text-transform is disabled -> conflict banner cites inactive extension
-            (stRecConflictExt, _) <- runActionQueue env [StartShortcutRecording (TargetBuiltin ScBold)] stBoundExt
+            (stRecConflictExt, _) <- runActionQueue env [ShortcutEditorAct (OpStartRecording (TargetBuiltin ScBold))] stBoundExt
             (stConfInactiveExt, _) <- runActionQueue env [EditorEventReceived (EvtShortcutKeyRecorded "Mod+Shift+L")] stRecConflictExt
             fmap (.conflictingTargets) stConfInactiveExt.shortcutEditor.pendingConflict `shouldBe` Just [extTextTarget]
             let htmlConflict :: Text
                 htmlConflict = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stConfInactiveExt (viewClient jaMessages stConfInactiveExt)))
             Txt.isInfixOf "tt-shortcuts-conflict-box" htmlConflict `shouldBe` True
-            Txt.isInfixOf jaMessages.shortcutsBadgeExtInactive htmlConflict `shouldBe` True
+            Txt.isInfixOf jaMessages.shortcutUi.shortcutsBadgeExtInactive htmlConflict `shouldBe` True
 
             -- Clearing extension binding via DisableShortcutTarget deletes the key cleanly (not OverrideDisabled)
-            (stClearedExt, _) <- runActionQueue env [DisableShortcutTarget extTextTarget] stBoundExt
+            (stClearedExt, _) <- runActionQueue env [ShortcutEditorAct (OpDisableTarget extTextTarget)] stBoundExt
             Map.lookup extTextTarget stClearedExt.customShortcuts `shouldBe` Nothing
 
         it "renders dynamic tooltips (empty-key safe), extension shortcuts in modal/command palette, and hides edit toggle on narrow touch devices" $ do
@@ -11659,7 +11661,7 @@ spec = do
                         { isEditMode      = True
                         , recordingTarget = Just (TargetBuiltin ScItalic)
                         , pendingConflict = Just (PendingShortcutConflict (TargetBuiltin ScBold) (KeyChord True False False (KeyLetter 'I')) [TargetBuiltin ScItalic])
-                        , validationError = Just jaMessages.errShortcutReservedKey
+                        , validationError = Just jaMessages.shortcutUi.errShortcutReservedKey
                         }
                     }
                 renderClientHtml :: ClientState -> Text
@@ -11684,7 +11686,7 @@ spec = do
             Txt.isInfixOf "title=\"太字 (Ctrl+Shift+B)\"" htmlPc `shouldBe` True
             -- Disabled ScIndentMore keeps Tab fixed badge and fixed-indent note
             Txt.isInfixOf "tt-shortcuts-badge-fixed" htmlPc `shouldBe` True
-            Txt.isInfixOf jaMessages.shortcutsNoteIndentFixed htmlPc `shouldBe` True
+            Txt.isInfixOf jaMessages.shortcutUi.shortcutsNoteIndentFixed htmlPc `shouldBe` True
             -- Shortcuts modal shows edit toggle, reset all, recording attribute, and extension section
             Txt.isInfixOf "tt-shortcuts-edit-toggle" htmlPc `shouldBe` True
             Txt.isInfixOf "tt-shortcuts-reset-all" htmlPc `shouldBe` True

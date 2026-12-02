@@ -1923,7 +1923,7 @@ body {
   margin-top: 0.15rem;
 }
 
-.tt-btn-xs {
+.tt-shortcuts-row-actions .tt-btn-xs {
   padding: 0.16rem 0.48rem;
   font-size: 0.72rem;
   min-height: 1.65rem;

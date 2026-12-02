@@ -322,6 +322,17 @@ const EXCLUDED_HISTORY_FNS = new Set([undo, redo]);
 const filteredHistoryKeymap = historyKeymap.filter(
   (binding) => !shouldExcludeBuiltInBinding(binding, EXCLUDED_HISTORY_KEYS, EXCLUDED_HISTORY_FNS)
 );
+// Prevent native browser contenteditable undo/redo (which can otherwise jump focus
+// back to another <input> such as the title field and undo it) when Mod-z / Mod-y /
+// Mod-Shift-z have been remapped away or disabled inside CodeMirror.
+const suppressNativeHistoryKeymap = Prec.low(
+  keymap.of([
+    { key: "Mod-z", run: () => true, preventDefault: true },
+    { key: "Mod-y", run: () => true, preventDefault: true },
+    { key: "Mod-Shift-z", run: () => true, preventDefault: true },
+    { linux: "Ctrl-Shift-z", run: () => true, preventDefault: true },
+  ])
+);
 
 // Theme-aware highlight style backed by CSS custom properties so switching
 // light/dark mode updates syntax colors immediately with WCAG AA contrast.
@@ -1558,6 +1569,7 @@ class TamaTsuzuraEditorManager {
       this.placeholderCompartment.of(placeholderText ? placeholder(placeholderText) : []),
       guardKeymap,
       keymap.of([...filteredDefaultKeymap, ...filteredHistoryKeymap, ...filteredSearchKeymap, indentWithTab]),
+      suppressNativeHistoryKeymap,
       compositionHandlers,
       updateListener,
     ];

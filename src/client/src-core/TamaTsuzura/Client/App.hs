@@ -52,6 +52,7 @@ module TamaTsuzura.Client.App
     , defaultEnabledExtensions
     , PendingShortcutConflict(..)
     , ShortcutEditorState(..)
+    , ShortcutEditorOp(..)
     , emptyShortcutEditorState
     , ClientState(..)
     , ClientAction(..)
@@ -201,7 +202,8 @@ import           TamaTsuzura.Client.FileTransfer
     , prepareImportedDocumentRequest
     )
 import           TamaTsuzura.Client.I18n
-    ( UiMessages(..)
+    ( ShortcutUiMessages(..)
+    , UiMessages(..)
     , formatApiClientError
     , formatExtensionError
     , formatFileImportError
@@ -1032,6 +1034,27 @@ data PendingShortcutConflict = PendingShortcutConflict
       -- ^ 同一キーが既に割り当てられている他操作一覧
     } deriving (Eq, Show)
 
+-- | ショートカット一覧モーダル内のカスタマイズ編集操作種別。
+-- 'ClientAction' のコンストラクタ数増加による Wasm コードサイズ肥大化を抑えるため 1 型へ集約する。
+data ShortcutEditorOp
+    = OpToggleEditMode
+      -- ^ 閲覧モード / カスタマイズ編集モードを切り替える
+    | OpStartRecording !ShortcutTarget
+      -- ^ 指定操作に対するキー録音を開始する
+    | OpCancelRecording
+      -- ^ 進行中のキー録音をキャンセルする
+    | OpConfirmConflict
+      -- ^ 保留中の重複競合について上書き適用を確定する
+    | OpCancelConflict
+      -- ^ 保留中の重複競合確認をキャンセルする
+    | OpDisableTarget !ShortcutTarget
+      -- ^ 指定操作のショートカットを無効化 (拡張コマンドは割り当て解除) する
+    | OpResetTarget !ShortcutTarget
+      -- ^ 指定操作のショートカットを既定値へ戻す
+    | OpResetAll
+      -- ^ すべてのカスタムショートカットを既定値へ一括リセットする
+    deriving (Eq, Show)
+
 -- | ショートカット一覧モーダル内のカスタマイズ編集状態。
 data ShortcutEditorState = ShortcutEditorState
     { isEditMode      :: !Bool
@@ -1355,22 +1378,8 @@ data ClientAction
       -- ^ キーボードショートカット一覧ヘルプモーダルの開閉を切り替える
     | CloseShortcutsModal
       -- ^ キーボードショートカット一覧ヘルプモーダルを閉じる
-    | ToggleShortcutEditMode
-      -- ^ ショートカット一覧モーダルの閲覧モード / カスタマイズ編集モードを切り替える
-    | StartShortcutRecording !ShortcutTarget
-      -- ^ 指定操作に対するキー録音を開始する
-    | CancelShortcutRecording
-      -- ^ 進行中のキー録音をキャンセルする
-    | ConfirmShortcutConflict
-      -- ^ 保留中の重複競合について上書き適用を確定する
-    | CancelShortcutConflict
-      -- ^ 保留中の重複競合確認をキャンセルする
-    | DisableShortcutTarget !ShortcutTarget
-      -- ^ 指定操作のショートカットを無効化 (拡張コマンドは割り当て解除) する
-    | ResetShortcutTarget !ShortcutTarget
-      -- ^ 指定操作のショートカットを既定値へ戻す
-    | ResetAllShortcuts
-      -- ^ すべてのカスタムショートカットを既定値へ一括リセットする
+    | ShortcutEditorAct !ShortcutEditorOp
+      -- ^ ショートカット一覧モーダル内のカスタマイズ編集・録音・リセット操作
     | ApplyRubySnippet !Text !Text !Text
       -- ^ Markdown 入力補助バーからルビスニペット挿入を実行 (親文字開始記号, 読み開始記号, 読み終了記号)
     | EditorIndentMore
@@ -3883,14 +3892,7 @@ mayAffectPreview action = case action of
     UpdateCommandPaletteQuery{}           -> False
     ToggleShortcutsModal                  -> False
     CloseShortcutsModal                   -> False
-    ToggleShortcutEditMode                -> False
-    StartShortcutRecording{}              -> False
-    CancelShortcutRecording               -> False
-    ConfirmShortcutConflict               -> False
-    CancelShortcutConflict                -> False
-    DisableShortcutTarget{}               -> False
-    ResetShortcutTarget{}                 -> False
-    ResetAllShortcuts                     -> False
+    ShortcutEditorAct{}                   -> False
     ToggleInlineFormat{}                  -> False
     SetHeadingLevel{}                     -> False
     ToggleListFormat{}                    -> False
@@ -4020,14 +4022,7 @@ mayChangeSelectedDocument action = case action of
     UpdateCommandPaletteQuery{}               -> False
     ToggleShortcutsModal                      -> False
     CloseShortcutsModal                       -> False
-    ToggleShortcutEditMode                    -> False
-    StartShortcutRecording{}                  -> False
-    CancelShortcutRecording                   -> False
-    ConfirmShortcutConflict                   -> False
-    CancelShortcutConflict                    -> False
-    DisableShortcutTarget{}                   -> False
-    ResetShortcutTarget{}                     -> False
-    ResetAllShortcuts                         -> False
+    ShortcutEditorAct{}                       -> False
     ToggleInlineFormat{}                      -> False
     SetHeadingLevel{}                         -> False
     ToggleListFormat{}                        -> False
@@ -4432,150 +4427,7 @@ updateClientCore env action = case action of
                 }
     CloseShortcutsModal ->
         modify (\ s -> s { shortcutsModalOpen = False })
-    ToggleShortcutEditMode -> do
-        st <- get
-        when st.shortcutsModalOpen $ do
-            let canEnter :: Bool
-                canEnter = not (st.isNarrowViewport && st.hasCoarsePointer)
-
-                nextEdit :: Bool
-                nextEdit = not st.shortcutEditor.isEditMode && canEnter
-            modify $ \ s -> s
-                { shortcutEditor = emptyShortcutEditorState { isEditMode = nextEdit }
-                }
-            when (isJust st.shortcutEditor.recordingTarget) $
-                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
-    StartShortcutRecording target -> do
-        st <- get
-        let canEdit :: Bool
-            canEdit = st.shortcutsModalOpen && not (st.isNarrowViewport && st.hasCoarsePointer)
-
-            knownTarget :: Bool
-            knownTarget = case target of
-                TargetBuiltin{}             -> True
-                TargetExtension extId cmdId -> Set.member (extId, cmdId) (knownExtensionCommandKeys st)
-        when (canEdit && knownTarget) $ do
-            modify $ \ s -> s
-                { shortcutEditor = ShortcutEditorState
-                    { isEditMode      = True
-                    , recordingTarget = Just target
-                    , pendingConflict = Nothing
-                    , validationError = Nothing
-                    }
-                }
-            io_ (env.sendEditorCmd (CmdSetShortcutRecording True))
-    CancelShortcutRecording -> do
-        st <- get
-        when (isJust st.shortcutEditor.recordingTarget) $ do
-            modify $ \ s -> s
-                { shortcutEditor = s.shortcutEditor
-                    { recordingTarget = Nothing
-                    , validationError = Nothing
-                    }
-                }
-            io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
-    ConfirmShortcutConflict -> do
-        st <- get
-        case st.shortcutEditor.pendingConflict of
-            Nothing -> pure ()
-            Just pending -> do
-                let knownCmds :: Set (ExtensionId, CommandId)
-                    knownCmds = knownExtensionCommandKeys st
-
-                    nextCustom :: CustomShortcutMap
-                    nextCustom = applyShortcutOverride
-                        st.shortcutPlatform
-                        st.customShortcuts
-                        knownCmds
-                        pending.conflictTarget
-                        (OverrideChord pending.conflictChord)
-                modify $ \ s -> s
-                    { customShortcuts      = nextCustom
-                    , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
-                    , shortcutEditor       = s.shortcutEditor
-                        { recordingTarget = Nothing
-                        , pendingConflict = Nothing
-                        , validationError = Nothing
-                        }
-                    }
-                when (isJust st.shortcutEditor.recordingTarget) $
-                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
-                persistCurrentUserPrefs
-                syncEditorShortcuts
-    CancelShortcutConflict ->
-        modify $ \ s -> s
-            { shortcutEditor = s.shortcutEditor
-                { pendingConflict = Nothing
-                , validationError = Nothing
-                }
-            }
-    DisableShortcutTarget target -> do
-        st <- get
-        when st.shortcutsModalOpen $ do
-            let knownCmds :: Set (ExtensionId, CommandId)
-                knownCmds = knownExtensionCommandKeys st
-
-                nextCustom :: CustomShortcutMap
-                nextCustom = applyShortcutOverride
-                    st.shortcutPlatform
-                    st.customShortcuts
-                    knownCmds
-                    target
-                    OverrideDisabled
-            modify $ \ s -> s
-                { customShortcuts      = nextCustom
-                , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
-                , shortcutEditor       = s.shortcutEditor
-                    { recordingTarget = Nothing
-                    , pendingConflict = Nothing
-                    , validationError = Nothing
-                    }
-                }
-            when (isJust st.shortcutEditor.recordingTarget) $
-                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
-            persistCurrentUserPrefs
-            syncEditorShortcuts
-    ResetShortcutTarget target -> do
-        st <- get
-        when st.shortcutsModalOpen $ do
-            let knownCmds :: Set (ExtensionId, CommandId)
-                knownCmds = knownExtensionCommandKeys st
-
-                nextCustom :: CustomShortcutMap
-                nextCustom = resetShortcutTarget
-                    st.shortcutPlatform
-                    st.customShortcuts
-                    knownCmds
-                    target
-            modify $ \ s -> s
-                { customShortcuts      = nextCustom
-                , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
-                , shortcutEditor       = s.shortcutEditor
-                    { recordingTarget = Nothing
-                    , pendingConflict = Nothing
-                    , validationError = Nothing
-                    }
-                }
-            when (isJust st.shortcutEditor.recordingTarget) $
-                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
-            persistCurrentUserPrefs
-            syncEditorShortcuts
-    ResetAllShortcuts -> do
-        st <- get
-        when st.shortcutsModalOpen $ do
-            modify $ \ s -> s
-                { customShortcuts      = Map.empty
-                , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
-                , shortcutEditor       = s.shortcutEditor
-                    { recordingTarget = Nothing
-                    , pendingConflict = Nothing
-                    , validationError = Nothing
-                    }
-                }
-            when (isJust st.shortcutEditor.recordingTarget) $
-                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
-            persistCurrentUserPrefs
-            syncEditorShortcuts
+    ShortcutEditorAct op -> handleShortcutEditorOp op
     ApplyRubySnippet opener readOpen readClose -> do
         st <- get
         when (canRunMarkdownHelper st) $
@@ -5784,7 +5636,7 @@ updateClientCore env action = case action of
                                 { shortcutEditor = s.shortcutEditor
                                     { recordingTarget = Nothing
                                     , pendingConflict = Nothing
-                                    , validationError = Just env.messages.errShortcutInvalidKey
+                                    , validationError = Just env.messages.shortcutUi.errShortcutInvalidKey
                                     }
                                 }
                         Just chord -> case validateKeyChord st.shortcutPlatform chord of
@@ -5851,7 +5703,7 @@ updateClientCore env action = case action of
                     { shortcutEditor = s.shortcutEditor
                         { recordingTarget = Nothing
                         , pendingConflict = Nothing
-                        , validationError = Just (env.messages.errShortcutUnsupportedKey <> rawKey)
+                        , validationError = Just (env.messages.shortcutUi.errShortcutUnsupportedKey <> rawKey)
                         }
                     }
             io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
@@ -9296,6 +9148,99 @@ updateClientCore env action = case action of
         | entry <- stNow.extensionCatalog
         , cmd <- entry.commands
         ]
+
+    handleShortcutEditorOp :: ShortcutEditorOp -> Effect () () ClientState ClientAction
+    handleShortcutEditorOp op = do
+        st <- get
+        let stopRecordingIfNeeded :: Effect () () ClientState ClientAction
+            stopRecordingIfNeeded =
+                when (isJust st.shortcutEditor.recordingTarget) $
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+
+            commitCustomMap :: CustomShortcutMap -> Effect () () ClientState ClientAction
+            commitCustomMap nextCustom = do
+                modify $ \ s -> s
+                    { customShortcuts      = nextCustom
+                    , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                    , shortcutEditor       = s.shortcutEditor
+                        { recordingTarget = Nothing
+                        , pendingConflict = Nothing
+                        , validationError = Nothing
+                        }
+                    }
+                stopRecordingIfNeeded
+                persistCurrentUserPrefs
+                syncEditorShortcuts
+        case op of
+            OpToggleEditMode ->
+                when st.shortcutsModalOpen $ do
+                    let canEnter :: Bool
+                        canEnter = not (st.isNarrowViewport && st.hasCoarsePointer)
+
+                        nextEdit :: Bool
+                        nextEdit = not st.shortcutEditor.isEditMode && canEnter
+                    modify (\ s -> s { shortcutEditor = emptyShortcutEditorState { isEditMode = nextEdit } })
+                    stopRecordingIfNeeded
+            OpStartRecording target -> do
+                let canEdit :: Bool
+                    canEdit = st.shortcutsModalOpen && not (st.isNarrowViewport && st.hasCoarsePointer)
+
+                    knownTarget :: Bool
+                    knownTarget = case target of
+                        TargetBuiltin{}             -> True
+                        TargetExtension extId cmdId -> Set.member (extId, cmdId) (knownExtensionCommandKeys st)
+                when (canEdit && knownTarget) $ do
+                    modify $ \ s -> s
+                        { shortcutEditor = ShortcutEditorState
+                            { isEditMode      = True
+                            , recordingTarget = Just target
+                            , pendingConflict = Nothing
+                            , validationError = Nothing
+                            }
+                        }
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording True))
+            OpCancelRecording ->
+                when (isJust st.shortcutEditor.recordingTarget) $ do
+                    modify $ \ s -> s
+                        { shortcutEditor = s.shortcutEditor
+                            { recordingTarget = Nothing
+                            , validationError = Nothing
+                            }
+                        }
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+            OpConfirmConflict -> case st.shortcutEditor.pendingConflict of
+                Nothing -> pure ()
+                Just pending ->
+                    commitCustomMap $ applyShortcutOverride
+                        st.shortcutPlatform
+                        st.customShortcuts
+                        (knownExtensionCommandKeys st)
+                        pending.conflictTarget
+                        (OverrideChord pending.conflictChord)
+            OpCancelConflict ->
+                modify $ \ s -> s
+                    { shortcutEditor = s.shortcutEditor
+                        { pendingConflict = Nothing
+                        , validationError = Nothing
+                        }
+                    }
+            OpDisableTarget target ->
+                when st.shortcutsModalOpen $
+                    commitCustomMap $ applyShortcutOverride
+                        st.shortcutPlatform
+                        st.customShortcuts
+                        (knownExtensionCommandKeys st)
+                        target
+                        OverrideDisabled
+            OpResetTarget target ->
+                when st.shortcutsModalOpen $
+                    commitCustomMap $ resetShortcutTarget
+                        st.shortcutPlatform
+                        st.customShortcuts
+                        (knownExtensionCommandKeys st)
+                        target
+            OpResetAll ->
+                when st.shortcutsModalOpen (commitCustomMap Map.empty)
 
     syncEditorShortcuts :: Effect () () ClientState ClientAction
     syncEditorShortcuts = do
