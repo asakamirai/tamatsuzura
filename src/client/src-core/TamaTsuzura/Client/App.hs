@@ -73,6 +73,7 @@ module TamaTsuzura.Client.App
     , hasActiveFilters
     , buildEditorSyncPayload
     , buildEditorSyncPayloadForOpen
+    , buildShortcutSyncPayload
       -- * 純粋な状態初期化・遷移関数
     , initialClientState
     , resetWorkspaceForUnauthenticated
@@ -173,6 +174,7 @@ import           TamaTsuzura.Client.EditorBridge
     , InlineFormatKind(..)
     , ListFormatKind(..)
     , PendingEditorBody(..)
+    , ShortcutSyncPayload(..)
     , computeTextStats
     , consumePendingEditorBody
     , dispatchEditorCommand
@@ -271,8 +273,11 @@ import           TamaTsuzura.Client.Routing
     , popStateSub
     )
 import           TamaTsuzura.Client.Shortcuts
-    ( ShortcutPlatform(..)
-    , formatEditorPlaceholder
+    ( CustomShortcutMap
+    , ShortcutPlatform(..)
+    , buildShortcutSyncEntries
+    , formatEditorPlaceholderWithCustom
+    , sanitizeCustomShortcuts
     , shortcutPlatformFromBool
     )
 import           TamaTsuzura.Common.Api
@@ -1223,6 +1228,10 @@ data ClientState = ClientState
       -- ^ 主入力装置がタッチ等の粗ポインタ (@pointer: coarse@) か (文書オープン時の自動フォーカス抑止判定用)
     , shortcutPlatform             :: !ShortcutPlatform
       -- ^ 実行環境のショートカット表記プラットフォーム (@PlatformStandard@ / @PlatformMac@)
+    , customShortcuts              :: !CustomShortcutMap
+      -- ^ ユーザー別のカスタムショートカット設定マップ (標準 30 操作 + 拡張コマンド)
+    , userPrefsMutationSeq         :: !Int
+      -- ^ 拡張設定・カスタムショートカットのローカル更新世代番号 (非同期読込の遅延到着による巻き戻し防止用)
     , registrationEnabled          :: !Bool
       -- ^ サーバの @GET /api/health@ が報告する新規登録可否フラグ (既定 'True')
     , accountSettings              :: !AccountSettingsState
@@ -1463,8 +1472,8 @@ data ClientAction
       -- ^ 拡張コマンドパレットモーダルを閉じる
     | UpdateCommandPaletteQuery !Text
       -- ^ コマンドパレットの検索クエリを更新する
-    | UserExtensionPrefsLoaded !Int !UserId !(Either Text (Maybe UserExtensionPrefs))
-      -- ^ IndexedDB からユーザー別の拡張機能設定（有効化状態・コマンドパラメータ）を読み込んだ結果
+    | UserExtensionPrefsLoaded !Int !Int !UserId !(Either Text (Maybe UserExtensionPrefs))
+      -- ^ IndexedDB からユーザー別の拡張機能・ショートカット設定を読み込んだ結果 (認証世代, ローカル変更世代, 所有者, 結果)
     | RequestBulkExport
       -- ^ 稼働中文書を JSON バックアップとして一括エクスポートする
     | CancelBulkExport
@@ -1796,6 +1805,8 @@ initialClientState exts =
             , isCompactViewport            = False
             , hasCoarsePointer             = False
             , shortcutPlatform             = PlatformStandard
+            , customShortcuts              = Map.empty
+            , userPrefsMutationSeq         = 0
             , registrationEnabled          = True
             , accountSettings              = emptyAccountSettingsState
             , exportModalOpen              = False
@@ -1914,6 +1925,8 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , toolbarMenuOpen              = False
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
     , extensionParams              = Map.empty
+    , customShortcuts              = Map.empty
+    , userPrefsMutationSeq         = state.userPrefsMutationSeq + 1
     , commandPaletteOpen           = False
     , commandPaletteQuery          = ""
     , exportModalOpen              = False
@@ -2421,7 +2434,7 @@ buildEditorSyncPayloadForOpen msgs shouldResetHistory state = case state.selecte
                 , body                = bodyText
                 , format              = state.draft.format
                 , readOnly            = isTrashed doc
-                , placeholder         = formatEditorPlaceholder msgs state.shortcutPlatform
+                , placeholder         = formatEditorPlaceholderWithCustom msgs state.shortcutPlatform state.customShortcuts
                 , resetHistory        = shouldResetHistory
                 , selection           = Nothing
                 , initialCursorOffset = fmap fst mRestored
@@ -2444,13 +2457,31 @@ buildEditorSyncPayloadWithSelection msgs shouldResetHistory mSel state = case st
         , body                = toText state.draft.body
         , format              = state.draft.format
         , readOnly            = isTrashed doc
-        , placeholder         = formatEditorPlaceholder msgs state.shortcutPlatform
+        , placeholder         = formatEditorPlaceholderWithCustom msgs state.shortcutPlatform state.customShortcuts
         , resetHistory        = shouldResetHistory
         , selection           = mSel
         , initialCursorOffset = Nothing
         , initialScrollTop    = Nothing
         , autoFocus           = False
         }
+
+-- | 現在のプラットフォーム・有効拡張・カスタムショートカットから JS 側ディスパッチ同期ペイロードを構築する。
+buildShortcutSyncPayload :: UiMessages -> ClientState -> ShortcutSyncPayload
+buildShortcutSyncPayload msgs state =
+    let enabledExtCmds :: [(ExtensionId, CommandId, Bool)]
+        enabledExtCmds =
+            [ (entry.metadata.extensionId, cmd.commandId, cmd.markdownOnly)
+            | entry <- state.extensionCatalog
+            , Set.member entry.metadata.extensionId state.enabledExtensions
+            , cmd <- entry.commands
+            ]
+
+        (bs, gks) = buildShortcutSyncEntries state.shortcutPlatform state.customShortcuts enabledExtCmds
+    in  ShortcutSyncPayload
+            { bindings    = bs
+            , guardKeys   = gks
+            , placeholder = formatEditorPlaceholderWithCustom msgs state.shortcutPlatform state.customShortcuts
+            }
 
 -- | 拡張レジストリ内の該当コマンドを検索し、フォーマット制約を検証した上で現在の本文へ純粋に適用する。
 -- 有効化状態 ('enabledExtensions') および選択文書・ゴミ箱・通信中ガードの判定は
@@ -3678,6 +3709,14 @@ applyEditorEvent evt state = case evt of
         state
     EvtOpenShortcutsHelp ->
         state
+    EvtRunExtensionShortcut{} ->
+        state
+    EvtShortcutKeyRecorded{} ->
+        state
+    EvtShortcutRecordCancelled ->
+        state
+    EvtShortcutRecordUnsupported{} ->
+        state
 
 -- | 表示中のエラーメッセージをクリアする。
 dismissError :: ClientState -> ClientState
@@ -3706,9 +3745,10 @@ splitPreviewDebounceMs = 350
 -- | CodeMirror 6 側でデバウンス待ちの未同期本文を、実行前に同期回収すべきアクションかを判定する。
 requiresPendingBodyFlush :: ClientAction -> Bool
 requiresPendingBodyFlush action = case action of
-    SaveCurrentDocument                  -> True
-    EditorEventReceived EvtSaveShortcut  -> True
-    EditorEventReceived EvtTogglePreview -> True
+    SaveCurrentDocument                           -> True
+    EditorEventReceived EvtSaveShortcut           -> True
+    EditorEventReceived EvtTogglePreview          -> True
+    EditorEventReceived EvtRunExtensionShortcut{} -> True
     SetEditorViewMode ModePreview        -> True
     SetEditorViewMode ModeSplit          -> True
     ExportCurrentDocument                -> True
@@ -3734,16 +3774,19 @@ requiresPendingBodyFlush action = case action of
 -- @cachedPreviewSource == rawBody@ の全文比較すら実行しない。
 mayAffectPreview :: ClientAction -> Bool
 mayAffectPreview action = case action of
-    EditorEventReceived EvtCursorMoved{}           -> False
-    EditorEventReceived EvtCursorPositionChanged{} -> False
-    EditorEventReceived EvtHistoryState{}          -> False
-    EditorEventReceived EvtSearchStatus{}          -> False
-    EditorEventReceived EvtBodyDirty{}             -> False
-    EditorEventReceived EvtOpenSearch{}            -> False
-    EditorEventReceived EvtCloseSearch             -> False
-    EditorEventReceived EvtSaveShortcut            -> False
-    EditorEventReceived EvtOpenCommandPalette      -> False
-    EditorEventReceived EvtOpenShortcutsHelp       -> False
+    EditorEventReceived EvtCursorMoved{}               -> False
+    EditorEventReceived EvtCursorPositionChanged{}     -> False
+    EditorEventReceived EvtHistoryState{}              -> False
+    EditorEventReceived EvtSearchStatus{}              -> False
+    EditorEventReceived EvtBodyDirty{}                 -> False
+    EditorEventReceived EvtOpenSearch{}                -> False
+    EditorEventReceived EvtCloseSearch                 -> False
+    EditorEventReceived EvtSaveShortcut                -> False
+    EditorEventReceived EvtOpenCommandPalette          -> False
+    EditorEventReceived EvtOpenShortcutsHelp           -> False
+    EditorEventReceived EvtShortcutKeyRecorded{}       -> False
+    EditorEventReceived EvtShortcutRecordCancelled     -> False
+    EditorEventReceived EvtShortcutRecordUnsupported{} -> False
     FlushSplitPreview{}                   -> False
     UpdateSearchQuery{}                   -> False
     UpdateReplaceText{}                   -> False
@@ -3864,7 +3907,10 @@ mayChangeSelectedDocument action = case action of
     EditorEventReceived EvtCloseSearch             -> False
     EditorEventReceived EvtOpenCommandPalette      -> False
     EditorEventReceived EvtTogglePreview           -> False
-    EditorEventReceived EvtOpenShortcutsHelp       -> False
+    EditorEventReceived EvtOpenShortcutsHelp           -> False
+    EditorEventReceived EvtShortcutKeyRecorded{}       -> False
+    EditorEventReceived EvtShortcutRecordCancelled     -> False
+    EditorEventReceived EvtShortcutRecordUnsupported{} -> False
     FlushSplitPreview{}                       -> False
     UpdateDraftTitle{}                        -> False
     UpdateDraftFormat{}                       -> False
@@ -3952,6 +3998,8 @@ updateClient env action = do
                 _ ->
                     when (mayAffectPreview action) (modify syncPreviewCache)
     stFinal <- get
+    when (st0.shortcutsModalOpen && not stFinal.shortcutsModalOpen) $
+        io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
     let nextGuard :: Bool
         nextGuard = shouldGuardUnload stFinal
     when (prevGuard /= nextGuard) $ do
@@ -4201,8 +4249,19 @@ updateClientCore env action = case action of
             }
     CoarsePointerChanged isCoarse ->
         modify (\ st -> st { hasCoarsePointer = isCoarse })
-    PlatformDetected platform ->
-        modify (\ st -> st { shortcutPlatform = platform })
+    PlatformDetected platform -> do
+        modify $ \ st ->
+            let knownCmdKeys :: Set (ExtensionId, CommandId)
+                knownCmdKeys = Set.fromList
+                    [ (entry.metadata.extensionId, cmd.commandId)
+                    | entry <- st.extensionCatalog
+                    , cmd <- entry.commands
+                    ]
+            in  st
+                    { shortcutPlatform = platform
+                    , customShortcuts  = sanitizeCustomShortcuts platform knownCmdKeys st.customShortcuts
+                    }
+        syncEditorShortcuts
     SetThemeMode nextTheme -> do
         st <- get
         let nextDs :: DisplaySettings
@@ -4336,22 +4395,30 @@ updateClientCore env action = case action of
                 | isUnauthorizedError err -> do
                     modify (applyAuthSessionChecked env.messages seqNo (Left err))
                     io_ env.offlineStore.deleteCachedAuthProfile
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                    syncEditorShortcuts
                 | isNetworkError err ->
                     io (OfflineAuthProfileLoaded seqNo <$> env.offlineStore.loadCachedAuthProfile)
-                | otherwise ->
+                | otherwise -> do
                     modify (applyAuthSessionChecked env.messages seqNo (Left err))
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                    syncEditorShortcuts
     OfflineAuthProfileLoaded seqNo eCachedProfile -> do
         stBefore <- get
         when (seqNo == stBefore.authSessionSeq && stBefore.authState == AuthChecking) $
             case eCachedProfile of
                 Right (Just cached) -> do
                     modify (resetWorkspaceForOfflineCached cached.user (Just env.messages.noticeOfflineAuthRestored))
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                    syncEditorShortcuts
                     loadOfflineWorkspace
-                _ ->
+                _ -> do
                     modify $ resetWorkspaceForUnauthenticated
                         emptyAuthFormState
                         (Just (formatApiClientError env.messages (ClientNetworkError "offline")))
                         Nothing
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                    syncEditorShortcuts
     AuthSessionRevalidated seqNo isManual eSession -> do
         stBefore <- get
         case stBefore.authState of
@@ -4388,6 +4455,8 @@ updateClientCore env action = case action of
                                 }
                         cacheAuthProfileLocally session.user
                         io_ (env.sendEditorCmd CmdResetEditor)
+                        io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                        syncEditorShortcuts
                         syncBrowserUrl HistoryReplace RouteHome
                         loadAuthenticatedWorkspace
                 Left err
@@ -4514,6 +4583,8 @@ updateClientCore env action = case action of
                         }
                 io_ env.offlineStore.deleteCachedAuthProfile
                 io_ (env.sendEditorCmd CmdResetEditor)
+                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                syncEditorShortcuts
                 syncBrowserUrl HistoryReplace RouteHome
             Left err
                 | isUnauthorizedError err -> do
@@ -4525,6 +4596,8 @@ updateClientCore env action = case action of
                             }
                     io_ env.offlineStore.deleteCachedAuthProfile
                     io_ (env.sendEditorCmd CmdResetEditor)
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                    syncEditorShortcuts
                     syncBrowserUrl HistoryReplace RouteHome
                 | otherwise ->
                     modify $ \ s -> s
@@ -5441,7 +5514,7 @@ updateClientCore env action = case action of
             st <- get
             let opening :: Bool
                 opening = not st.shortcutsModalOpen
-            when (isJust (currentUserProfile st) && (not opening || not (hasBlockingModalOpen st))) $
+            when (isJust (currentUserProfile st) && (not opening || not (hasBlockingModalOpen st))) $ do
                 modify $ \ s -> s
                     { shortcutsModalOpen  = opening
                     , commandPaletteOpen  = not opening && s.commandPaletteOpen
@@ -5450,6 +5523,29 @@ updateClientCore env action = case action of
                     , headerMenuOpen      = False
                     , toolbarMenuOpen     = False
                     }
+        EvtRunExtensionShortcut extId cmdId -> do
+            st <- get
+            let isEligible :: Bool
+                isEligible = case st.selectedDocument of
+                    Just doc
+                        | not (isTrashed doc)
+                            && Set.member extId st.enabledExtensions ->
+                            any
+                                (\ entry ->
+                                    entry.metadata.extensionId == extId
+                                        && any
+                                            (\ cmd ->
+                                                cmd.commandId == cmdId
+                                                    && (not cmd.markdownOnly || st.draft.format == FormatMarkdown)
+                                            )
+                                            entry.commands
+                                )
+                                st.extensionCatalog
+                    _ -> False
+            when isEligible (updateClientCore env (RunExtensionCommand extId cmdId))
+        EvtShortcutKeyRecorded{} -> pure ()
+        EvtShortcutRecordCancelled -> pure ()
+        EvtShortcutRecordUnsupported{} -> pure ()
         _ -> do
             modify (applyEditorEvent evt)
             case evt of
@@ -5658,9 +5754,8 @@ updateClientCore env action = case action of
                 nextMap = Map.insert paramKey paramVal prevMap
                 nextParams :: Map (ExtensionId, CommandId) (Map Text Text)
                 nextParams = Map.insert key nextMap stBefore.extensionParams
-            modify (\ s -> s { extensionParams = nextParams })
-            for_ (currentUserId stBefore) $ \ uid ->
-                io_ (env.offlineStore.putUserExtensionPrefs uid (UserExtensionPrefs stBefore.enabledExtensions nextParams))
+            modify (\ s -> s { extensionParams = nextParams, userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+            persistCurrentUserPrefs
     ToggleCommandPalette -> do
         st <- get
         when (isJust st.selectedDocument) $ do
@@ -5702,33 +5797,43 @@ updateClientCore env action = case action of
                 | not known                                   = stBefore.enabledExtensions
                 | Set.member extId stBefore.enabledExtensions = Set.delete extId stBefore.enabledExtensions
                 | otherwise                                   = Set.insert extId stBefore.enabledExtensions
-        modify (\ s -> s { enabledExtensions = nextEnabled })
-        when known $
-            for_ (currentUserId stBefore) $ \ uid ->
-                io_ (env.offlineStore.putUserExtensionPrefs uid (UserExtensionPrefs nextEnabled stBefore.extensionParams))
-    UserExtensionPrefsLoaded seqNo uid ePrefs ->
-        modify $ \ s ->
-            if s.authSessionSeq /= seqNo || currentUserId s /= Just uid
-                then s
-                else case ePrefs of
-                    Right (Just loadedPrefs) ->
-                        let allCatalogIds :: Set ExtensionId
-                            allCatalogIds = Set.fromList (map (\ entry -> entry.metadata.extensionId) s.extensionCatalog)
+        when known $ do
+            modify (\ s -> s { enabledExtensions = nextEnabled, userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+            persistCurrentUserPrefs
+            syncEditorShortcuts
+    UserExtensionPrefsLoaded seqNo expectedMutSeq uid ePrefs -> do
+        stBefore <- get
+        let shouldApply :: Bool
+            shouldApply =
+                stBefore.authSessionSeq == seqNo
+                    && currentUserId stBefore == Just uid
+                    && stBefore.userPrefsMutationSeq == expectedMutSeq
+        when shouldApply $ case ePrefs of
+            Right (Just loadedPrefs) -> do
+                modify $ \ s ->
+                    let allCatalogIds :: Set ExtensionId
+                        allCatalogIds = Set.fromList (map (\ entry -> entry.metadata.extensionId) s.extensionCatalog)
 
-                            knownCmdKeys :: Set (ExtensionId, CommandId)
-                            knownCmdKeys = Set.fromList
-                                [ (entry.metadata.extensionId, cmd.commandId)
-                                | entry <- s.extensionCatalog
-                                , cmd <- entry.commands
-                                ]
+                        knownCmdKeys :: Set (ExtensionId, CommandId)
+                        knownCmdKeys = Set.fromList
+                            [ (entry.metadata.extensionId, cmd.commandId)
+                            | entry <- s.extensionCatalog
+                            , cmd <- entry.commands
+                            ]
 
-                            sanitizedParams :: Map (ExtensionId, CommandId) (Map Text Text)
-                            sanitizedParams = Map.restrictKeys loadedPrefs.commandParams knownCmdKeys
-                        in  s
-                                { enabledExtensions = Set.intersection loadedPrefs.enabledIds allCatalogIds
-                                , extensionParams   = sanitizedParams
-                                }
-                    _ -> s
+                        sanitizedParams :: Map (ExtensionId, CommandId) (Map Text Text)
+                        sanitizedParams = Map.restrictKeys loadedPrefs.commandParams knownCmdKeys
+
+                        sanitizedShortcuts :: CustomShortcutMap
+                        sanitizedShortcuts =
+                            sanitizeCustomShortcuts s.shortcutPlatform knownCmdKeys loadedPrefs.customShortcuts
+                    in  s
+                            { enabledExtensions = Set.intersection loadedPrefs.enabledIds allCatalogIds
+                            , extensionParams   = sanitizedParams
+                            , customShortcuts   = sanitizedShortcuts
+                            }
+                syncEditorShortcuts
+            _ -> syncEditorShortcuts
     RequestBulkExport -> do
         st <- get
         when (not st.isBulkExporting && not st.isLoggingOut) $ case st.authState of
@@ -7296,6 +7401,8 @@ updateClientCore env action = case action of
                     then modify (\ s -> s { retrySyncAfterLockFail = True })
                     else when (not (Map.null st.pendingSaves) && isNothing st.syncingDocId && not st.syncLockHeld)
                         triggerSyncNext
+            (Just uid, TabUserPrefsUpdated evUid) | uid == evUid ->
+                io (UserExtensionPrefsLoaded authSeq st.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
             _ -> pure ()
     TabDocReloaded seqNo docId fromDelete eDoc ->
         guardAuthResponse seqNo eDoc $ do
@@ -8453,6 +8560,8 @@ updateClientCore env action = case action of
                             }
                     io_ env.offlineStore.deleteCachedAuthProfile
                     io_ (env.sendEditorCmd CmdResetEditor)
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                    syncEditorShortcuts
                     syncBrowserUrl HistoryReplace RouteHome
   where
     triggerSessionBootstrap :: Effect () () ClientState ClientAction
@@ -8485,7 +8594,7 @@ updateClientCore env action = case action of
                 OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts
             io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts)
             io (CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
-            io (UserExtensionPrefsLoaded authSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+            io (UserExtensionPrefsLoaded authSeq st.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
 
     probeRemainingStoredDrafts :: Int -> Maybe DocumentId -> Effect () () ClientState ClientAction
     probeRemainingStoredDrafts seqNo mExcludeId = do
@@ -8855,7 +8964,26 @@ updateClientCore env action = case action of
                 io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts)
                 for_ (currentUserId st) $ \ uid -> do
                     io (CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
-                    io (UserExtensionPrefsLoaded authSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+                    io (UserExtensionPrefsLoaded authSeq st.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+
+    persistCurrentUserPrefs :: Effect () () ClientState ClientAction
+    persistCurrentUserPrefs = do
+        stNow <- get
+        for_ (currentUserId stNow) $ \ uid -> do
+            let prefs :: UserExtensionPrefs
+                prefs = UserExtensionPrefs
+                    { enabledIds      = stNow.enabledExtensions
+                    , commandParams   = stNow.extensionParams
+                    , customShortcuts = stNow.customShortcuts
+                    }
+            io_ $ do
+                env.offlineStore.putUserExtensionPrefs uid prefs
+                env.offlineStore.broadcastTabEvent (TabUserPrefsUpdated uid)
+
+    syncEditorShortcuts :: Effect () () ClientState ClientAction
+    syncEditorShortcuts = do
+        stNow <- get
+        io_ (env.sendEditorCmd (CmdSyncShortcuts (buildShortcutSyncPayload env.messages stNow)))
 
     triggerRefreshWorkspace :: Effect () () ClientState ClientAction
     triggerRefreshWorkspace = do
@@ -8977,7 +9105,7 @@ updateClientCore env action = case action of
         modify (\ s -> (applySessionExpired env.messages s) { pendingDeepLinkDocId = Nothing })
         syncBrowserUrl HistoryReplace RouteHome
         case (currentUserId st, st.selectedDocument) of
-            (Just uid, Just doc) ->
+            (Just uid, Just doc) -> do
                 io_ $ do
                     mPending <- if not (isTrashed doc) then env.consumePendingBody else pure Nothing
                     let finalDraft :: EditorDraft
@@ -9010,12 +9138,16 @@ updateClientCore env action = case action of
                     env.offlineStore.setActiveCursorContext Nothing
                     env.offlineStore.deleteCachedAuthProfile
                     env.sendEditorCmd CmdResetEditor
-            _ ->
+                    env.sendEditorCmd (CmdSetShortcutRecording False)
+                syncEditorShortcuts
+            _ -> do
                 io_ $ do
                     env.draftStorage.setActiveDraftContext Nothing
                     env.offlineStore.setActiveCursorContext Nothing
                     env.offlineStore.deleteCachedAuthProfile
                     env.sendEditorCmd CmdResetEditor
+                    env.sendEditorCmd (CmdSetShortcutRecording False)
+                syncEditorShortcuts
 
     guardAuthResponse ::
            Int
@@ -10198,6 +10330,8 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , toolbarMenuOpen              = False
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
     , extensionParams              = Map.empty
+    , customShortcuts              = Map.empty
+    , userPrefsMutationSeq         = state.userPrefsMutationSeq + 1
     , commandPaletteOpen           = False
     , commandPaletteQuery          = ""
     , exportModalOpen              = False
@@ -10305,6 +10439,8 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , toolbarMenuOpen              = False
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
     , extensionParams              = Map.empty
+    , customShortcuts              = Map.empty
+    , userPrefsMutationSeq         = state.userPrefsMutationSeq + 1
     , commandPaletteOpen           = False
     , commandPaletteQuery          = ""
     , exportModalOpen              = False

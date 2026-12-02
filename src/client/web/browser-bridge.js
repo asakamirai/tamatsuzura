@@ -377,6 +377,11 @@ function initMobileViewportAndFocusBridge() {
         return;
       }
 
+      // Yield Escape and Tab while shortcut key recording is active inside the shortcuts modal.
+      if (backdrop.querySelector('[data-shortcut-recording="true"]')) {
+        return;
+      }
+
       if (event.key === "Escape") {
         const closeBtn = backdrop.querySelector('[data-modal-close="true"]:not(:disabled)');
         if (closeBtn && typeof closeBtn.click === "function") {

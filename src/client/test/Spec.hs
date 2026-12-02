@@ -135,6 +135,7 @@ import           TamaTsuzura.Client.App
     , applyTagsResult
     , buildEditorSyncPayload
     , buildEditorSyncPayloadForOpen
+    , buildShortcutSyncPayload
     , buildListQueryFromFilter
     , buildRecoveryRequestFromStoredDraft
     , currentAuthSession
@@ -201,6 +202,7 @@ import           TamaTsuzura.Client.EditorBridge
     , InlineFormatKind(..)
     , ListFormatKind(..)
     , PendingEditorBody(..)
+    , ShortcutSyncPayload(..)
     , computeTextStats
     , decodeEditorEventJson
     , decodePendingBodyJson
@@ -349,17 +351,44 @@ import           TamaTsuzura.Client.Routing
     , parseAppRoute
     )
 import           TamaTsuzura.Client.Shortcuts
-    ( ShortcutCategory(..)
+    ( CustomShortcutMap
+    , KeyChord(..)
+    , KeyToken(..)
+    , ShortcutCategory(..)
     , ShortcutEntry(..)
     , ShortcutId(..)
+    , ShortcutOverride(..)
     , ShortcutPlatform(..)
     , ShortcutSection(..)
+    , ShortcutSymbol(..)
+    , ShortcutSyncBinding(..)
+    , ShortcutTarget(..)
+    , ShortcutValidationError(..)
+    , applyShortcutOverride
+    , buildShortcutSyncEntries
+    , defaultKeyChords
+    , effectiveKeyChords
+    , effectivePrimaryKey
+    , effectiveShortcutDisplayKeys
+    , encodeKeyChord
+    , encodeShortcutTarget
+    , findConflictingTargets
+    , findResetConflicts
     , formatEditorPlaceholder
+    , formatEditorPlaceholderWithCustom
+    , formatKeyChordCodeMirror
+    , formatKeyChordDisplay
+    , formatTitleWithCustomShortcut
     , formatTitleWithShortcut
+    , parseKeyChord
+    , parseShortcutTarget
+    , resetShortcutTarget
+    , sanitizeCustomShortcuts
     , shortcutCatalog
     , shortcutKeyBindings
     , shortcutPlatformFromBool
     , shortcutPrimaryKey
+    , validateKeyChord
     )
 import           TamaTsuzura.Client.View
     ( displayTitle
@@ -2536,8 +2565,9 @@ spec = do
                 extId1 = ExtensionId "markdown-formatter"
                 samplePrefs :: UserExtensionPrefs
                 samplePrefs = UserExtensionPrefs
-                    { enabledIds    = Set.singleton extId1
-                    , commandParams = Map.singleton (extId1, CommandId "insert-toc") (Map.singleton "max_depth" "2")
+                    { enabledIds      = Set.singleton extId1
+                    , commandParams   = Map.singleton (extId1, CommandId "insert-toc") (Map.singleton "max_depth" "2")
+                    , customShortcuts = Map.empty
                     }
                 prefsJson :: Text
                 prefsJson = encodeUserExtensionPrefsJson uidAlice samplePrefs
@@ -2545,11 +2575,11 @@ spec = do
                 wrappedPrefs = "{\"ok\":true,\"prefs\":" <> prefsJson <> "}"
             decodeUserExtensionPrefsJson wrappedPrefs `shouldBe` Right (Just samplePrefs)
 
-            -- Legacy JSON without extensionParams decodes cleanly with empty params map
+            -- Legacy JSON without extensionParams/customShortcuts decodes cleanly with empty maps
             let legacyPrefsJson :: Text
                 legacyPrefsJson = "{\"ok\":true,\"prefs\":{\"ownerId\":\"user-alice\",\"enabledExtensions\":[\"markdown-formatter\"]}}"
             decodeUserExtensionPrefsJson legacyPrefsJson
-                `shouldBe` Right (Just (UserExtensionPrefs (Set.singleton extId1) Map.empty))
+                `shouldBe` Right (Just (UserExtensionPrefs (Set.singleton extId1) Map.empty Map.empty))
 
             -- 2. Per-user extension prefs persistence & cross-user guard
             authBase <- mkAuthenticatedState
@@ -2616,7 +2646,7 @@ spec = do
             (sExt1, _) <- runActionQueue env [ToggleExtensionEnabled extDisabledDefault] authBase
             Set.member extDisabledDefault sExt1.enabledExtensions `shouldBe` True
             savedExt <- readIORef savedExtPrefsRef
-            savedExt `shouldBe` [(uidAlice, UserExtensionPrefs sExt1.enabledExtensions Map.empty)]
+            savedExt `shouldBe` [(uidAlice, UserExtensionPrefs sExt1.enabledExtensions Map.empty Map.empty)]
 
             -- UpdateExtensionParam persists extensionParams per user
             let tocKey :: (ExtensionId, CommandId)
@@ -2631,21 +2661,22 @@ spec = do
                     prefs.commandParams `shouldBe` Map.singleton tocKey (Map.singleton "max_depth" "2")
                 [] -> expectationFailure "Expected persisted extensionParams"
 
-            (sExtWrongUser, _) <- runActionQueue env [UserExtensionPrefsLoaded 1 uidBob (Right (Just (UserExtensionPrefs (Set.singleton extId1) Map.empty)))] sExt1
+            (sExtWrongUser, _) <- runActionQueue env [UserExtensionPrefsLoaded 1 sExt1.userPrefsMutationSeq uidBob (Right (Just (UserExtensionPrefs (Set.singleton extId1) Map.empty Map.empty)))] sExt1
             sExtWrongUser.enabledExtensions `shouldBe` sExt1.enabledExtensions
 
             let unknownCmdKey :: (ExtensionId, CommandId)
                 unknownCmdKey = (extUnknown, CommandId "nope")
                 loadedPrefsWithUnknown :: UserExtensionPrefs
                 loadedPrefsWithUnknown = UserExtensionPrefs
-                    { enabledIds    = Set.fromList [extDisabledDefault, extUnknown]
-                    , commandParams = Map.fromList
+                    { enabledIds      = Set.fromList [extDisabledDefault, extUnknown]
+                    , commandParams   = Map.fromList
                         [ (tocKey, Map.singleton "max_depth" "4")
                         , (unknownCmdKey, Map.singleton "k" "v")
                         ]
+                    , customShortcuts = Map.empty
                     }
             (sExtLoaded, _) <- runActionQueue env
-                [ UserExtensionPrefsLoaded 1 uidAlice (Right (Just loadedPrefsWithUnknown)) ]
+                [ UserExtensionPrefsLoaded 1 authBase.userPrefsMutationSeq uidAlice (Right (Just loadedPrefsWithUnknown)) ]
                 authBase
             sExtLoaded.enabledExtensions `shouldBe` Set.singleton extDisabledDefault
             sExtLoaded.extensionParams `shouldBe` Map.singleton tocKey (Map.singleton "max_depth" "4")
@@ -11017,6 +11048,447 @@ spec = do
                 `shouldSatisfy` maybe False (Txt.isInfixOf "Ctrl+S")
             fmap (.placeholder) (buildEditorSyncPayloadForOpen jaMessages False macSt)
                 `shouldSatisfy` maybe False (Txt.isInfixOf "⌘S")
+
+    describe "M31 Phase 2: Custom shortcut model, validation, defensive persistence, and sync protocol" $ do
+        it "roundtrips KeyChord and ShortcutTarget encodings and validates all 30 defaults on both platforms" $ do
+            let allIds :: [ShortcutId]
+                allIds = [minBound .. maxBound]
+
+                checkPlatform :: ShortcutPlatform -> IO ()
+                checkPlatform plat = mapM_
+                    (\ scId -> do
+                        let chords :: [KeyChord]
+                            chords = defaultKeyChords plat scId
+                        chords `shouldSatisfy` (not . null)
+                        mapM_ (\ c -> do
+                            parseKeyChord (encodeKeyChord c) `shouldBe` Just c
+                            validateKeyChord plat c `shouldBe` Right ()
+                            ) chords
+                    )
+                    allIds
+            checkPlatform PlatformStandard
+            checkPlatform PlatformMac
+
+            parseKeyChord "Mod+Shift+P" `shouldBe` Just (KeyChord True False True (KeyLetter 'P'))
+            parseKeyChord "Alt+Shift+5" `shouldBe` Just (KeyChord False True True (KeyDigit 5))
+            parseKeyChord "F3" `shouldBe` Just (KeyChord False False False (KeyFunction 3))
+            parseKeyChord "Mod+]" `shouldBe` Just (KeyChord True False False (KeySymbol SymBracketRight))
+            parseKeyChord "Mod+Mod+B" `shouldBe` Nothing
+            parseKeyChord "Mod+-" `shouldBe` Nothing
+            parseKeyChord "Mod+=" `shouldBe` Nothing
+            parseKeyChord "Tab" `shouldBe` Nothing
+            parseKeyChord "F03" `shouldBe` Nothing
+            parseKeyChord "F13" `shouldBe` Nothing
+
+            let extTarget :: ShortcutTarget
+                extTarget = TargetExtension (ExtensionId "ruby-tools") (CommandId "normalize-ruby")
+            parseShortcutTarget (encodeShortcutTarget (TargetBuiltin ScBold)) `shouldBe` Just (TargetBuiltin ScBold)
+            parseShortcutTarget (encodeShortcutTarget extTarget) `shouldBe` Just extTarget
+            parseShortcutTarget "ext:bad/a/b" `shouldBe` Nothing
+            parseShortcutTarget "builtin:unknown" `shouldBe` Nothing
+
+            formatKeyChordDisplay PlatformStandard (KeyChord True False True (KeyLetter 'P')) `shouldBe` "Ctrl+Shift+P"
+            formatKeyChordDisplay PlatformMac (KeyChord True False True (KeyLetter 'P')) `shouldBe` "⌘⇧P"
+            formatKeyChordCodeMirror PlatformStandard (KeyChord True False True (KeyLetter 'P')) `shouldBe` "Mod-Shift-p"
+            formatKeyChordCodeMirror PlatformMac (KeyChord True True False (KeyDigit 1)) `shouldBe` "Mod-Alt-1"
+
+        it "enforces platform-specific forbidden keys, bracket modifier rules, and Tab fixed retention" $ do
+            -- Unmodified / Shift-only / Alt-only letters are forbidden
+            validateKeyChord PlatformStandard (KeyChord False False False (KeyLetter 'A')) `shouldBe` Left ErrMissingModifier
+            validateKeyChord PlatformStandard (KeyChord False False True (KeyLetter 'A')) `shouldBe` Left ErrMissingModifier
+            validateKeyChord PlatformStandard (KeyChord False True False (KeyLetter 'A')) `shouldBe` Left ErrAltOnlyNotAllowed
+
+            -- Alt+Shift allowed on Standard, forbidden on macOS
+            validateKeyChord PlatformStandard (KeyChord False True True (KeyDigit 5)) `shouldBe` Right ()
+            validateKeyChord PlatformMac (KeyChord False True True (KeyDigit 5)) `shouldBe` Left ErrAltShiftMacNotAllowed
+
+            -- Brackets only allow Mod+[ / Mod+] without Shift or Alt
+            validateKeyChord PlatformStandard (KeyChord True False False (KeySymbol SymBracketLeft)) `shouldBe` Right ()
+            validateKeyChord PlatformStandard (KeyChord True False True (KeySymbol SymBracketLeft)) `shouldBe` Left ErrBracketModifierNotAllowed
+            validateKeyChord PlatformMac (KeyChord True True False (KeySymbol SymBracketRight)) `shouldBe` Left ErrBracketModifierNotAllowed
+
+            -- Reserved browser/OS keys and macOS Cmd+H / Cmd+M
+            validateKeyChord PlatformStandard (KeyChord True False False (KeyLetter 'C')) `shouldBe` Left ErrReservedBrowserKey
+            validateKeyChord PlatformStandard (KeyChord True False False (KeyDigit 0)) `shouldBe` Left ErrReservedBrowserKey
+            validateKeyChord PlatformStandard (KeyChord True False False (KeyLetter 'H')) `shouldBe` Right ()
+            validateKeyChord PlatformMac (KeyChord True False False (KeyLetter 'H')) `shouldBe` Left ErrReservedBrowserKey
+            validateKeyChord PlatformMac (KeyChord True False False (KeyLetter 'M')) `shouldBe` Left ErrReservedBrowserKey
+            validateKeyChord PlatformStandard (KeyChord False False False (KeyFunction 5)) `shouldBe` Left ErrReservedBrowserKey
+            validateKeyChord PlatformStandard (KeyChord False False False (KeyFunction 2)) `shouldBe` Right ()
+
+            -- ScIndentMore / ScIndentLess always retain Tab / Shift+Tab even when Mod+] / Mod+[ is disabled
+            let disabledIndent :: CustomShortcutMap
+                disabledIndent = Map.fromList
+                    [ (TargetBuiltin ScIndentMore, OverrideDisabled)
+                    , (TargetBuiltin ScIndentLess, OverrideDisabled)
+                    ]
+            effectiveKeyChords PlatformStandard disabledIndent (TargetBuiltin ScIndentMore) `shouldBe` []
+            effectiveShortcutDisplayKeys PlatformStandard disabledIndent ScIndentMore `shouldBe` ["Tab"]
+            effectiveShortcutDisplayKeys PlatformMac disabledIndent ScIndentLess `shouldBe` ["⇧Tab"]
+
+        it "detects conflicts across disabled extensions, resolves overrides, and formats empty-key fallbacks" $ do
+            let extKey :: (ExtensionId, CommandId)
+                extKey = (ExtensionId "text-transform", CommandId "sort-lines")
+                knownCmds :: Set.Set (ExtensionId, CommandId)
+                knownCmds = Set.singleton extKey
+                extTarget :: ShortcutTarget
+                extTarget = uncurry TargetExtension extKey
+                chordModShiftL :: KeyChord
+                chordModShiftL = KeyChord True False True (KeyLetter 'L')
+                chordModB :: KeyChord
+                chordModB = KeyChord True False False (KeyLetter 'B')
+
+                -- Assign Mod+Shift+L to extension, then detect conflict even when assigning to ScBold
+                m1 :: CustomShortcutMap
+                m1 = applyShortcutOverride PlatformStandard Map.empty knownCmds extTarget (OverrideChord chordModShiftL)
+            findConflictingTargets PlatformStandard m1 knownCmds (TargetBuiltin ScBold) chordModShiftL
+                `shouldBe` [extTarget]
+
+            -- Overriding ScBold with Mod+Shift+L deletes extension binding cleanly (no OverrideDisabled for extensions)
+            let m2 :: CustomShortcutMap
+                m2 = applyShortcutOverride PlatformStandard m1 knownCmds (TargetBuiltin ScBold) (OverrideChord chordModShiftL)
+            Map.lookup extTarget m2 `shouldBe` Nothing
+            Map.lookup (TargetBuiltin ScBold) m2 `shouldBe` Just (OverrideChord chordModShiftL)
+
+            -- Overriding extension with Mod+B (already default for ScBold) disables ScBold
+            let m3 :: CustomShortcutMap
+                m3 = applyShortcutOverride PlatformStandard Map.empty knownCmds extTarget (OverrideChord chordModB)
+            Map.lookup (TargetBuiltin ScBold) m3 `shouldBe` Just OverrideDisabled
+            Map.lookup extTarget m3 `shouldBe` Just (OverrideChord chordModB)
+
+            -- Clearing extension binding removes the key rather than storing OverrideDisabled
+            let m4 :: CustomShortcutMap
+                m4 = applyShortcutOverride PlatformStandard m3 knownCmds extTarget OverrideDisabled
+            Map.lookup extTarget m4 `shouldBe` Nothing
+            resetShortcutTarget PlatformStandard m4 knownCmds (TargetBuiltin ScBold) `shouldBe` Map.empty
+
+            -- Resetting a builtin clears any target currently occupying its default chord (M1)
+            let mConflictReset :: CustomShortcutMap
+                mConflictReset = Map.fromList
+                    [ (TargetBuiltin ScBold, OverrideDisabled)
+                    , (TargetBuiltin ScItalic, OverrideChord chordModB)
+                    ]
+            findResetConflicts PlatformStandard mConflictReset knownCmds (TargetBuiltin ScBold)
+                `shouldBe` [TargetBuiltin ScItalic]
+            let mAfterReset :: CustomShortcutMap
+                mAfterReset = resetShortcutTarget PlatformStandard mConflictReset knownCmds (TargetBuiltin ScBold)
+            Map.lookup (TargetBuiltin ScBold) mAfterReset `shouldBe` Nothing
+            Map.lookup (TargetBuiltin ScItalic) mAfterReset `shouldBe` Just OverrideDisabled
+            effectiveKeyChords PlatformStandard mAfterReset (TargetBuiltin ScBold) `shouldBe` [chordModB]
+            effectiveKeyChords PlatformStandard mAfterReset (TargetBuiltin ScItalic) `shouldBe` []
+
+            -- Empty-key fallbacks for tooltip and editor placeholder
+            let allPhDisabled :: CustomShortcutMap
+                allPhDisabled = Map.fromList
+                    [ (TargetBuiltin ScSave,          OverrideDisabled)
+                    , (TargetBuiltin ScFind,          OverrideDisabled)
+                    , (TargetBuiltin ScShortcutsHelp, OverrideDisabled)
+                    ]
+            effectivePrimaryKey PlatformStandard allPhDisabled ScSave `shouldBe` Nothing
+            formatTitleWithCustomShortcut PlatformStandard allPhDisabled "保存" ScSave `shouldBe` "保存"
+            formatEditorPlaceholderWithCustom jaMessages PlatformStandard allPhDisabled
+                `shouldBe` jaMessages.editorPlaceholderPlain
+            let onlyFindEnabled :: CustomShortcutMap
+                onlyFindEnabled = Map.delete (TargetBuiltin ScFind) allPhDisabled
+            formatEditorPlaceholderWithCustom jaMessages PlatformStandard onlyFindEnabled
+                `shouldBe` "ここに本文を入力してください（Ctrl+F で検索）"
+
+        it "decodes UserExtensionPrefs defensively when customShortcuts has malformed entries and syncs TabUserPrefsUpdated" $ do
+            uidAlice <- mkSampleUserId "user-alice"
+            let extFmt :: ExtensionId
+                extFmt = ExtensionId "markdown-formatter"
+                extTarget :: ShortcutTarget
+                extTarget = TargetExtension extFmt (CommandId "format-markdown")
+                prefs :: UserExtensionPrefs
+                prefs = UserExtensionPrefs
+                    { enabledIds      = Set.singleton extFmt
+                    , commandParams   = Map.singleton (extFmt, CommandId "insert-toc") (Map.singleton "max_depth" "3")
+                    , customShortcuts = Map.fromList
+                        [ (TargetBuiltin ScBold,   OverrideChord (KeyChord True False True (KeyLetter 'B')))
+                        , (TargetBuiltin ScBouten, OverrideDisabled)
+                        , (extTarget,              OverrideChord (KeyChord True False True (KeyLetter 'M')))
+                        ]
+                    }
+                encoded :: Text
+                encoded = "{\"ok\":true,\"prefs\":" <> encodeUserExtensionPrefsJson uidAlice prefs <> "}"
+            decodeUserExtensionPrefsJson encoded `shouldBe` Right (Just prefs)
+
+            -- Malformed customShortcuts entries must NOT drop enabledExtensions or extensionParams
+            let partiallyCorrupt :: Text
+                partiallyCorrupt =
+                    "{\"ok\":true,\"prefs\":{\"ownerId\":\"user-alice\",\"enabledExtensions\":[\"markdown-formatter\"],"
+                        <> "\"extensionParams\":{\"markdown-formatter/insert-toc\":{\"max_depth\":\"3\"}},"
+                        <> "\"customShortcuts\":{\"builtin:bold\":\"Mod+Shift+B\",\"builtin:bad\":\"Mod+B\","
+                        <> "\"builtin:italic\":123,\"ext:markdown-formatter/format-markdown\":null,\"builtin:save\":\"Invalid+Key\"}}}"
+            case decodeUserExtensionPrefsJson partiallyCorrupt of
+                Right (Just decoded) -> do
+                    decoded.enabledIds `shouldBe` Set.singleton extFmt
+                    decoded.commandParams `shouldBe` Map.singleton (extFmt, CommandId "insert-toc") (Map.singleton "max_depth" "3")
+                    decoded.customShortcuts `shouldBe` Map.singleton (TargetBuiltin ScBold) (OverrideChord (KeyChord True False True (KeyLetter 'B')))
+                other -> expectationFailure ("Expected defensive decode success, got: " <> show other)
+
+            -- TabUserPrefsUpdated roundtrip
+            let tabEv :: TabSyncEvent
+                tabEv = TabUserPrefsUpdated uidAlice
+            decodeTabSyncEventJson (encodeTabSyncEventJson tabEv) `shouldBe` Just tabEv
+
+        it "encodes/decodes M31 EditorCommands/EditorEvents, sanitizes prefs on load, and runs extension shortcuts with guards" $ do
+            uidAlice <- mkSampleUserId "user-alice"
+            let syncPayload :: ShortcutSyncPayload
+                syncPayload = ShortcutSyncPayload
+                    { bindings    = [ShortcutSyncBinding "Mod+Shift+M" "ext:markdown-formatter/format-markdown" True]
+                    , guardKeys   = ["Mod-Shift-m"]
+                    , placeholder = "placeholder-test"
+                    }
+            encodeEditorCommandJson (CmdSyncShortcuts syncPayload)
+                `shouldSatisfy` (\ s -> Txt.isInfixOf "\"syncShortcuts\"" s && Txt.isInfixOf "\"Mod+Shift+M\"" s)
+            encodeEditorCommandJson (CmdSetShortcutRecording True)
+                `shouldSatisfy` (\ s -> Txt.isInfixOf "\"setShortcutRecording\"" s && Txt.isInfixOf "true" s)
+            decodeEditorEventJson "{\"type\":\"runExtensionShortcut\",\"extensionId\":\"ruby-tools\",\"commandId\":\"strip-ruby\"}"
+                `shouldBe` Right (EvtRunExtensionShortcut (ExtensionId "ruby-tools") (CommandId "strip-ruby"))
+            decodeEditorEventJson "{\"type\":\"shortcutKeyRecorded\",\"chord\":\"Mod+Shift+B\"}"
+                `shouldBe` Right (EvtShortcutKeyRecorded "Mod+Shift+B")
+            decodeEditorEventJson "{\"type\":\"shortcutRecordCancelled\"}"
+                `shouldBe` Right EvtShortcutRecordCancelled
+            decodeEditorEventJson "{\"type\":\"shortcutRecordUnsupported\",\"rawKey\":\"Enter\"}"
+                `shouldBe` Right (EvtShortcutRecordUnsupported "Enter")
+
+            -- buildShortcutSyncEntries omits disabled extension commands
+            let extFmt :: ExtensionId
+                extFmt = ExtensionId "markdown-formatter"
+                extCmd :: CommandId
+                extCmd = CommandId "format-markdown"
+                customMap :: CustomShortcutMap
+                customMap = Map.singleton (TargetExtension extFmt extCmd) (OverrideChord (KeyChord True False True (KeyLetter 'M')))
+                (bsDisabled, _) = buildShortcutSyncEntries PlatformStandard customMap []
+                (bsEnabled, gksEnabled) = buildShortcutSyncEntries PlatformStandard customMap [(extFmt, extCmd, True)]
+            any (\ b -> b.actionTarget == "ext:markdown-formatter/format-markdown") bsDisabled `shouldBe` False
+            any (\ b -> b.actionTarget == "ext:markdown-formatter/format-markdown" && b.markdownOnly) bsEnabled `shouldBe` True
+            elem "Mod-Shift-m" gksEnabled `shouldBe` True
+
+            -- App integration: sanitizeCustomShortcuts on UserExtensionPrefsLoaded, mutationSeq race guard, and EvtRunExtensionShortcut
+            authBase <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-m31-1" "M31 Doc"
+            (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (HttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let stMac :: ClientState
+                stMac = authBase
+                    { shortcutPlatform = PlatformMac
+                    , selectedDocument = Just (withDocBody (DocumentBody "｜漢字《かんじ》") doc)
+                    , draft            = draftFromDocument (withDocBody (DocumentBody "｜漢字《かんじ》") doc)
+                    }
+                loadedWithForbidden :: UserExtensionPrefs
+                loadedWithForbidden = UserExtensionPrefs
+                    { enabledIds      = Set.singleton (ExtensionId "ruby-tools")
+                    , commandParams   = Map.empty
+                    , customShortcuts = Map.fromList
+                        -- Cmd+H is forbidden on macOS, unknown extension is dropped, Mod+Shift+R is valid
+                        [ (TargetBuiltin ScBold, OverrideChord (KeyChord True False False (KeyLetter 'H')))
+                        , (TargetExtension (ExtensionId "unknown") (CommandId "x"), OverrideChord (KeyChord True False True (KeyLetter 'J')))
+                        , (TargetExtension (ExtensionId "ruby-tools") (CommandId "strip-ruby"), OverrideChord (KeyChord True False True (KeyLetter 'R')))
+                        ]
+                    }
+            -- Stale mutationSeq is ignored
+            (sStale, _) <- runActionQueue baseEnv
+                [ UserExtensionPrefsLoaded 1 (stMac.userPrefsMutationSeq + 99) uidAlice (Right (Just loadedWithForbidden)) ]
+                stMac
+            sStale.customShortcuts `shouldBe` Map.empty
+
+            -- Matching mutationSeq applies sanitized shortcuts and emits CmdSyncShortcuts
+            (sLoaded, _) <- runActionQueue baseEnv
+                [ UserExtensionPrefsLoaded 1 stMac.userPrefsMutationSeq uidAlice (Right (Just loadedWithForbidden)) ]
+                stMac
+            sLoaded.customShortcuts `shouldBe` Map.singleton
+                (TargetExtension (ExtensionId "ruby-tools") (CommandId "strip-ruby"))
+                (OverrideChord (KeyChord True False True (KeyLetter 'R')))
+            cmdsAfterLoad <- readIORef cmdRef
+            let isSyncShortcutsCmd :: EditorCommand -> Bool
+                isSyncShortcutsCmd CmdSyncShortcuts{} = True
+                isSyncShortcutsCmd _                  = False
+            any isSyncShortcutsCmd cmdsAfterLoad `shouldBe` True
+            length (buildShortcutSyncPayload jaMessages sLoaded).bindings `shouldSatisfy` (> 0)
+
+            -- EvtRunExtensionShortcut executes enabled extension command and respects pending body flush
+            let pendingEnv :: ClientEnv
+                pendingEnv = baseEnv
+                    { consumePendingBody = pure (Just (PendingEditorBody "｜猫《ねこ》" emptyEditorStats (Just (toText doc.id)) (Just sLoaded.editorSyncVersion)))
+                    }
+                stPending :: ClientState
+                stPending = sLoaded { hasPendingEditorBody = True }
+            (sAfterExt, _) <- runActionQueue pendingEnv
+                [ EditorEventReceived (EvtRunExtensionShortcut (ExtensionId "ruby-tools") (CommandId "strip-ruby")) ]
+                stPending
+            sAfterExt.draft.body `shouldBe` DocumentBody "猫"
+
+            -- Disabled extension shortcut is safely ignored without error
+            let stExtDisabled :: ClientState
+                stExtDisabled = sLoaded { enabledExtensions = Set.empty }
+            (sDisabledRun, _) <- runActionQueue baseEnv
+                [ EditorEventReceived (EvtRunExtensionShortcut (ExtensionId "ruby-tools") (CommandId "strip-ruby")) ]
+                stExtDisabled
+            sDisabledRun.draft.body `shouldBe` DocumentBody "｜漢字《かんじ》"
+            sDisabledRun.lastError `shouldBe` Nothing
+
+            -- sanitizeCustomShortcuts guarantees uniqueness even when a rejected builtin's default chord collides (C1)
+            let assertNoDuplicateChords :: ShortcutPlatform -> Set.Set (ExtensionId, CommandId) -> CustomShortcutMap -> IO ()
+                assertNoDuplicateChords plat extSet cmap = do
+                    let allTargets :: [ShortcutTarget]
+                        allTargets =
+                            [ TargetBuiltin scId | scId <- [minBound .. maxBound] ]
+                                <> [ uncurry TargetExtension ek | ek <- Set.toList extSet ]
+                        allChords :: [KeyChord]
+                        allChords = concatMap (effectiveKeyChords plat cmap) allTargets
+                    length allChords `shouldBe` Set.size (Set.fromList allChords)
+
+                chordModI :: KeyChord
+                chordModI = KeyChord True False False (KeyLetter 'I')
+                chordModShiftK :: KeyChord
+                chordModShiftK = KeyChord True False True (KeyLetter 'K')
+
+                -- Counterexample A: ScBold -> Mod+I, ScItalic -> Mod+I
+                dupA :: CustomShortcutMap
+                dupA = sanitizeCustomShortcuts PlatformStandard Set.empty $ Map.fromList
+                    [ (TargetBuiltin ScBold,   OverrideChord chordModI)
+                    , (TargetBuiltin ScItalic, OverrideChord chordModI)
+                    ]
+            Map.lookup (TargetBuiltin ScBold) dupA `shouldBe` Just (OverrideChord chordModI)
+            Map.lookup (TargetBuiltin ScItalic) dupA `shouldBe` Just OverrideDisabled
+            assertNoDuplicateChords PlatformStandard Set.empty dupA
+
+            -- Counterexample B: ScBold -> Mod+Shift+K, ScItalic -> Mod+Shift+K, ScLink -> Mod+I
+            let dupB :: CustomShortcutMap
+                dupB = sanitizeCustomShortcuts PlatformStandard Set.empty $ Map.fromList
+                    [ (TargetBuiltin ScBold,   OverrideChord chordModShiftK)
+                    , (TargetBuiltin ScItalic, OverrideChord chordModShiftK)
+                    , (TargetBuiltin ScLink,   OverrideChord chordModI)
+                    ]
+            assertNoDuplicateChords PlatformStandard Set.empty dupB
+
+        it "preserves customShortcuts across extension pref writes, syncs TabUserPrefsUpdated, re-sanitizes on PlatformDetected, and enforces guards" $ do
+            uidAlice <- mkSampleUserId "user-alice"
+            uidBob <- mkSampleUserId "user-bob"
+            docMd <- mkSampleDocument "doc-m31-guard-1" "Guard MD"
+            let docPlain :: Document
+                docPlain = Document
+                    { id        = docMd.id
+                    , title     = docMd.title
+                    , body      = DocumentBody "# heading"
+                    , format    = FormatPlainText
+                    , folder    = Nothing
+                    , tags      = emptyTagSet
+                    , revision  = initialRevisionNumber
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleUtcTime
+                    , deletedAt = Nothing
+                    }
+                docTrashed :: Document
+                docTrashed = withDocDeletedAt (Just sampleUtcTime) docMd
+            authBase <- mkAuthenticatedState
+            savedPrefsRef <- newIORef ([] :: [(UserId, UserExtensionPrefs)])
+            broadcastRef <- newIORef ([] :: [TabSyncEvent])
+            reloadedPrefsRef <- newIORef (Nothing :: Maybe UserExtensionPrefs)
+            (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (HttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { putUserExtensionPrefs = \ u p -> modifyIORef' savedPrefsRef (<> [(u, p)])
+                        , loadUserExtensionPrefs = \ _ -> Right <$> readIORef reloadedPrefsRef
+                        , broadcastTabEvent = \ ev -> modifyIORef' broadcastRef (<> [ev])
+                        }
+                    }
+                extFmt :: ExtensionId
+                extFmt = ExtensionId "markdown-formatter"
+                extRuby :: ExtensionId
+                extRuby = ExtensionId "ruby-tools"
+                customInit :: CustomShortcutMap
+                customInit = Map.fromList
+                    [ (TargetBuiltin ScBold, OverrideChord (KeyChord True False False (KeyLetter 'H')))
+                    , (TargetExtension extFmt (CommandId "format-markdown"), OverrideChord (KeyChord True False True (KeyLetter 'M')))
+                    ]
+                stStart :: ClientState
+                stStart = authBase
+                    { customShortcuts    = customInit
+                    , shortcutsModalOpen = True
+                    }
+
+            -- ToggleExtensionEnabled and UpdateExtensionParam preserve customShortcuts, bump mutationSeq, and broadcast TabUserPrefsUpdated
+            (stAfterToggle, _) <- runActionQueue env [ToggleExtensionEnabled (ExtensionId "text-transform")] stStart
+            stAfterToggle.customShortcuts `shouldBe` customInit
+            stAfterToggle.userPrefsMutationSeq `shouldBe` (stStart.userPrefsMutationSeq + 1)
+            (stAfterParam, _) <- runActionQueue env [UpdateExtensionParam extFmt (CommandId "insert-toc") "max_depth" "2"] stAfterToggle
+            stAfterParam.customShortcuts `shouldBe` customInit
+            stAfterParam.userPrefsMutationSeq `shouldBe` (stStart.userPrefsMutationSeq + 2)
+            savedAll <- readIORef savedPrefsRef
+            length savedAll `shouldBe` 2
+            all (\ (u, p) -> u == uidAlice && p.customShortcuts == customInit) savedAll `shouldBe` True
+            bcasts <- readIORef broadcastRef
+            bcasts `shouldBe` [TabUserPrefsUpdated uidAlice, TabUserPrefsUpdated uidAlice]
+
+            -- TabUserPrefsUpdated reloads prefs for matching user and ignores other users
+            let updatedFromOtherTab :: UserExtensionPrefs
+                updatedFromOtherTab = UserExtensionPrefs
+                    { enabledIds      = stAfterParam.enabledExtensions
+                    , commandParams   = stAfterParam.extensionParams
+                    , customShortcuts = Map.singleton (TargetBuiltin ScItalic) OverrideDisabled
+                    }
+            writeIORef reloadedPrefsRef (Just updatedFromOtherTab)
+            (stOtherUserIgnored, _) <- runActionQueue env [TabEventReceived (TabUserPrefsUpdated uidBob)] stAfterParam
+            stOtherUserIgnored.customShortcuts `shouldBe` customInit
+            (stReloadedTab, _) <- runActionQueue env [TabEventReceived (TabUserPrefsUpdated uidAlice)] stAfterParam
+            stReloadedTab.customShortcuts `shouldBe` Map.singleton (TargetBuiltin ScItalic) OverrideDisabled
+
+            -- Late PlatformDetected PlatformMac re-sanitizes macOS-forbidden Mod+H
+            (stMacSanitized, _) <- runActionQueue env [PlatformDetected PlatformMac] stStart
+            Map.lookup (TargetBuiltin ScBold) stMacSanitized.customShortcuts `shouldBe` Nothing
+            Map.member (TargetExtension extFmt (CommandId "format-markdown")) stMacSanitized.customShortcuts `shouldBe` True
+
+            -- Closing shortcuts modal via CloseShortcutsModal emits CmdSetShortcutRecording False
+            writeIORef cmdRef []
+            (stClosedModal, _) <- runActionQueue env [CloseShortcutsModal] stStart
+            stClosedModal.shortcutsModalOpen `shouldBe` False
+            cmdsModalClose <- readIORef cmdRef
+            elem (CmdSetShortcutRecording False) cmdsModalClose `shouldBe` True
+
+            -- Logout resets customShortcuts and emits CmdSetShortcutRecording False + CmdSyncShortcuts
+            writeIORef cmdRef []
+            (stLoggedOut, _) <- runActionQueue env [LoggedOut stStart.authSessionSeq (Right ())] stStart
+            stLoggedOut.customShortcuts `shouldBe` Map.empty
+            cmdsLogout <- readIORef cmdRef
+            elem (CmdSetShortcutRecording False) cmdsLogout `shouldBe` True
+            let isSyncCmd :: EditorCommand -> Bool
+                isSyncCmd CmdSyncShortcuts{} = True
+                isSyncCmd _                  = False
+            any isSyncCmd cmdsLogout `shouldBe` True
+
+            -- EvtRunExtensionShortcut respects FormatPlainText (markdownOnly) and read-only trashed document guards
+            let stPlain :: ClientState
+                stPlain = authBase
+                    { enabledExtensions = Set.singleton extFmt
+                    , selectedDocument  = Just docPlain
+                    , draft             = draftFromDocument docPlain
+                    }
+            (stPlainAfter, _) <- runActionQueue env
+                [ EditorEventReceived (EvtRunExtensionShortcut extFmt (CommandId "format-markdown")) ]
+                stPlain
+            stPlainAfter.draft.body `shouldBe` docPlain.body
+            stPlainAfter.lastError `shouldBe` Nothing
+
+            let stTrashed :: ClientState
+                stTrashed = authBase
+                    { enabledExtensions = Set.singleton extRuby
+                    , selectedDocument  = Just docTrashed
+                    , draft             = draftFromDocument docTrashed
+                    }
+            (stTrashedAfter, _) <- runActionQueue env
+                [ EditorEventReceived (EvtRunExtensionShortcut extRuby (CommandId "strip-ruby")) ]
+                stTrashed
+            stTrashedAfter.draft.body `shouldBe` docTrashed.body
+            stTrashedAfter.lastError `shouldBe` Nothing
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

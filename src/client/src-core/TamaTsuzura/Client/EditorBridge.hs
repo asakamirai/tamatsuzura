@@ -20,6 +20,7 @@ module TamaTsuzura.Client.EditorBridge
     , listFormatKindToText
     , HeadingLevel(..)
     , headingLevelToInt
+    , ShortcutSyncPayload(..)
     , EditorCommand(..)
     , EditorEvent(..)
     , PendingEditorBody(..)
@@ -41,9 +42,11 @@ import qualified Data.Char                   as Char
 import           Data.Text                   (Text)
 import qualified Data.Text                   as Txt
 import qualified Data.Text.Encoding          as TxtEnc
-import           Miso.Effect                 (Sub)
-import           TamaTsuzura.Common.Document (DocumentFormat)
-import           TamaTsuzura.Common.Text     (ToText(..))
+import           Miso.Effect                  (Sub)
+import           TamaTsuzura.Client.Shortcuts (ShortcutSyncBinding(..))
+import           TamaTsuzura.Common.Document  (DocumentFormat)
+import           TamaTsuzura.Common.Text      (ToText(..))
+import           TamaTsuzura.ExtensionApi     (CommandId(..), ExtensionId(..))
 #ifdef WASM
 import           GHC.Wasm.Prim               (JSVal)
 import           Miso.DSL                    (asyncCallback1, fromJSVal, toJSVal)
@@ -241,6 +244,16 @@ headingLevelToInt level = case level of
     Heading5    -> 5
     Heading6    -> 6
 
+-- | JS 側ショートカットディスパッチテーブル・CodeMirror 動的ガード・プレースホルダーの同期ペイロード。
+data ShortcutSyncPayload = ShortcutSyncPayload
+    { bindings    :: ![ShortcutSyncBinding]
+      -- ^ 現在アクティブなキーバインド一覧 (標準 + 有効な拡張コマンド)
+    , guardKeys   :: ![Text]
+      -- ^ CodeMirror の動的 @guardKeymap@ へ登録するキー文字列一覧
+    , placeholder :: !Text
+      -- ^ カスタムショートカットを反映した最新の本文プレースホルダー文言
+    } deriving (Eq, Show)
+
 -- | Haskell (Miso) から CodeMirror 6 ブリッジへ送信するコマンド。
 data EditorCommand
     = CmdSyncDocument !EditorSyncPayload
@@ -289,6 +302,10 @@ data EditorCommand
       -- ^ 選択行のインデントを 1 段深くする
     | CmdIndentLess
       -- ^ 選択行のインデントを 1 段浅くする
+    | CmdSyncShortcuts !ShortcutSyncPayload
+      -- ^ カスタムショートカットのディスパッチテーブル・動的ガード・プレースホルダーを JS 側へ同期する
+    | CmdSetShortcutRecording !Bool
+      -- ^ ショートカットキー録音モードの ON/OFF フラグを JS 側へ同期する
     deriving (Eq, Show)
 
 instance ToJSON EditorCommand where
@@ -388,6 +405,23 @@ instance ToJSON EditorCommand where
     toJSON CmdIndentLess = Aeson.object
         [ "type" Aeson..= ("indentLess" :: Text)
         ]
+    toJSON (CmdSyncShortcuts payload) = Aeson.object
+        [ "type"        Aeson..= ("syncShortcuts" :: Text)
+        , "bindings"    Aeson..= map encodeSyncBinding payload.bindings
+        , "guardKeys"   Aeson..= payload.guardKeys
+        , "placeholder" Aeson..= payload.placeholder
+        ]
+      where
+        encodeSyncBinding :: ShortcutSyncBinding -> Aeson.Value
+        encodeSyncBinding b = Aeson.object
+            [ "chord"        Aeson..= b.chord
+            , "target"       Aeson..= b.actionTarget
+            , "markdownOnly" Aeson..= b.markdownOnly
+            ]
+    toJSON (CmdSetShortcutRecording recording) = Aeson.object
+        [ "type"      Aeson..= ("setShortcutRecording" :: Text)
+        , "recording" Aeson..= recording
+        ]
 
 -- | CodeMirror 6 から同期回収した未反映本文ペイロード。
 -- 遅延・切替直後の文書間汚染を防ぐため、エディタ側の @docId@ および @syncVersion@ を併送する。
@@ -428,6 +462,14 @@ data EditorEvent
       -- ^ 編集 / プレビュー切替ショートカット (@Ctrl+Alt+P@ / @Cmd+Option+P@) が押された
     | EvtOpenShortcutsHelp
       -- ^ ショートカット一覧ヘルプ起動ショートカット (@Ctrl+/@ / @Cmd+/@) が押された
+    | EvtRunExtensionShortcut !ExtensionId !CommandId
+      -- ^ カスタムショートカットから同梱拡張コマンドの実行が要求された (拡張 ID, コマンド ID)
+    | EvtShortcutKeyRecorded !Text
+      -- ^ キー録音モードで正規化済みキー文字列が記録された
+    | EvtShortcutRecordCancelled
+      -- ^ キー録音モードが @Escape@ でキャンセルされた
+    | EvtShortcutRecordUnsupported !Text
+      -- ^ キー録音モードで非サポートキーが押下された (生キー表示文字列)
     deriving (Eq, Show)
 
 instance FromJSON EditorEvent where
@@ -483,6 +525,18 @@ instance FromJSON EditorEvent where
                 pure EvtTogglePreview
             "openShortcutsHelp" ->
                 pure EvtOpenShortcutsHelp
+            "runExtensionShortcut" -> do
+                extRaw <- obj Aeson..: "extensionId"
+                cmdRaw <- obj Aeson..: "commandId"
+                pure (EvtRunExtensionShortcut (ExtensionId extRaw) (CommandId cmdRaw))
+            "shortcutKeyRecorded" ->
+                EvtShortcutKeyRecorded
+                    <$> obj Aeson..: "chord"
+            "shortcutRecordCancelled" ->
+                pure EvtShortcutRecordCancelled
+            "shortcutRecordUnsupported" ->
+                EvtShortcutRecordUnsupported
+                    <$> obj Aeson..:? "rawKey" Aeson..!= ""
             other ->
                 fail ("Unknown editor event type: " <> Txt.unpack other)
 

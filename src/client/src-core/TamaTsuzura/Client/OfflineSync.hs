@@ -96,6 +96,8 @@ module TamaTsuzura.Client.OfflineSync
 import           Control.Applicative           ((<|>))
 import           Data.Aeson                    (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson                    as Aeson
+import qualified Data.Aeson.Key                as AesonKey
+import qualified Data.Aeson.KeyMap             as AesonKeyMap
 import qualified Data.Aeson.Types              as AesonTypes
 import qualified Data.ByteString.Lazy          as LazyBS
 import qualified Data.Char                     as Char
@@ -114,6 +116,15 @@ import           Data.Time.Clock               (UTCTime)
 import           Data.Time.Clock.POSIX         (utcTimeToPOSIXSeconds)
 import           Miso.Effect                   (Sub)
 import           TamaTsuzura.Client.Api        (ApiClientError(..))
+import           TamaTsuzura.Client.Shortcuts
+    ( CustomShortcutMap
+    , ShortcutOverride(..)
+    , ShortcutTarget(..)
+    , encodeKeyChord
+    , encodeShortcutTarget
+    , parseKeyChord
+    , parseShortcutTarget
+    )
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
@@ -469,6 +480,8 @@ data TabSyncEvent
       -- ^ 他タブが未同期キューまたは競合退避を更新した (所有者)
     | TabSyncLockReleased !UserId
       -- ^ 他タブが排他同期ロックを解放した (待機中タブの再試行トリガ用)
+    | TabUserPrefsUpdated !UserId
+      -- ^ 他タブがユーザー別拡張設定・カスタムショートカット設定を更新した (所有者)
     deriving (Eq, Show)
 
 instance ToJSON TabSyncEvent where
@@ -497,6 +510,10 @@ instance ToJSON TabSyncEvent where
         [ "type"    Aeson..= ("sync_lock_released" :: Text)
         , "ownerId" Aeson..= uid
         ]
+    toJSON (TabUserPrefsUpdated uid) = Aeson.object
+        [ "type"    Aeson..= ("user_prefs_updated" :: Text)
+        , "ownerId" Aeson..= uid
+        ]
 
 instance FromJSON TabSyncEvent where
     parseJSON = Aeson.withObject "TabSyncEvent" $ \ obj -> do
@@ -522,6 +539,8 @@ instance FromJSON TabSyncEvent where
                 TabPendingUpdated <$> obj Aeson..: "ownerId"
             "sync_lock_released" ->
                 TabSyncLockReleased <$> obj Aeson..: "ownerId"
+            "user_prefs_updated" ->
+                TabUserPrefsUpdated <$> obj Aeson..: "ownerId"
             other ->
                 fail ("Unknown TabSyncEvent type: " <> Txt.unpack other)
 
@@ -701,21 +720,24 @@ decodeDisplaySettingsJson :: Text -> DisplaySettings
 decodeDisplaySettingsJson rawJson =
     fromRight defaultDisplaySettings (Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson))
 
--- | ユーザー別に永続化する拡張機能設定（有効化集合およびコマンド別パラメータマップ）。
+-- | ユーザー別に永続化する拡張機能・ショートカット設定（有効化集合、コマンド別パラメータ、カスタムショートカット）。
 data UserExtensionPrefs = UserExtensionPrefs
-    { enabledIds    :: !(Set ExtensionId)
+    { enabledIds      :: !(Set ExtensionId)
       -- ^ 有効化された拡張機能 ID 集合
-    , commandParams :: !(Map (ExtensionId, CommandId) (Map Text Text))
+    , commandParams   :: !(Map (ExtensionId, CommandId) (Map Text Text))
       -- ^ コマンド別パラメータ設定マップ
+    , customShortcuts :: !CustomShortcutMap
+      -- ^ カスタムショートカット設定マップ (標準 30 操作 + 拡張コマンド)
     } deriving (Eq, Show)
 
--- | ユーザー別の拡張機能設定を IndexedDB 保存用 JSON へエンコードする。
+-- | ユーザー別の拡張機能・ショートカット設定を IndexedDB 保存用 JSON へエンコードする。
 encodeUserExtensionPrefsJson :: UserId -> UserExtensionPrefs -> Text
 encodeUserExtensionPrefsJson uid prefs =
     TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode $ Aeson.object
         [ "ownerId"           Aeson..= uid
         , "enabledExtensions" Aeson..= map toText (Set.toList prefs.enabledIds)
         , "extensionParams"   Aeson..= encodedParams
+        , "customShortcuts"   Aeson..= encodedShortcuts
         ]
   where
     encodedParams :: Map Text (Map Text Text)
@@ -725,9 +747,22 @@ encodeUserExtensionPrefsJson uid prefs =
         , not (Map.null pMap)
         ]
 
+    encodedShortcuts :: Aeson.Value
+    encodedShortcuts = Aeson.Object $ AesonKeyMap.fromList
+        [ (AesonKey.fromText (encodeShortcutTarget target), val)
+        | (target, ov) <- Map.toList prefs.customShortcuts
+        , Just val <- [encodeOverride target ov]
+        ]
+
+    encodeOverride :: ShortcutTarget -> ShortcutOverride -> Maybe Aeson.Value
+    encodeOverride _                 (OverrideChord chord) = Just (Aeson.String (encodeKeyChord chord))
+    encodeOverride TargetBuiltin{}   OverrideDisabled      = Just Aeson.Null
+    encodeOverride TargetExtension{} OverrideDisabled      = Nothing
+
 data UserExtPrefsRecord = UserExtPrefsRecord
-    { enabledRaw :: ![Text]
-    , paramsRaw  :: !(Map Text (Map Text Text))
+    { enabledRaw   :: ![Text]
+    , paramsRaw    :: !(Map Text (Map Text Text))
+    , shortcutsRaw :: !(Maybe Aeson.Value)
     } deriving (Eq, Show)
 
 instance FromJSON UserExtPrefsRecord where
@@ -735,6 +770,7 @@ instance FromJSON UserExtPrefsRecord where
         UserExtPrefsRecord
             <$> obj Aeson..:? "enabledExtensions" Aeson..!= []
             <*> obj Aeson..:? "extensionParams"   Aeson..!= Map.empty
+            <*> obj Aeson..:? "customShortcuts"
 
 data UserExtPrefsPayload = UserExtPrefsPayload
     { ok     :: !Bool
@@ -750,7 +786,8 @@ instance FromJSON UserExtPrefsPayload where
             <*> obj Aeson..:? "error"
 
 -- | JSFFI の @loadUserExtPrefs()@ 応答 JSON をデコードする。
--- 旧形式（@extensionParams@ フィールド無し）のレコードも空マップとして後方互換デコードする。
+-- 旧形式（@extensionParams@ や @customShortcuts@ フィールド無し）も空マップとして後方互換デコードし、
+-- @customShortcuts@ 内の不正エントリは個別に破棄して既存拡張設定の巻き込み損失を防止する。
 decodeUserExtensionPrefsJson :: Text -> Either Text (Maybe UserExtensionPrefs)
 decodeUserExtensionPrefsJson rawJson =
     case ePayload of
@@ -767,8 +804,8 @@ decodeUserExtensionPrefsJson rawJson =
 
     toPrefs :: UserExtPrefsRecord -> UserExtensionPrefs
     toPrefs rec = UserExtensionPrefs
-        { enabledIds    = Set.fromList [ExtensionId rawId | rawId <- rec.enabledRaw, not (Txt.null (Txt.strip rawId))]
-        , commandParams = Map.fromList
+        { enabledIds      = Set.fromList [ExtensionId rawId | rawId <- rec.enabledRaw, not (Txt.null (Txt.strip rawId))]
+        , commandParams   = Map.fromList
             [ ((ExtensionId extRaw, CommandId cmdRaw), pMap)
             | (keyTxt, pMap) <- Map.toList rec.paramsRaw
             , let (extRaw, afterSlash) = Txt.breakOn "/" keyTxt
@@ -777,7 +814,23 @@ decodeUserExtensionPrefsJson rawJson =
             , not (Txt.null (Txt.strip cmdRaw))
             , not (Map.null pMap)
             ]
+        , customShortcuts = decodeCustomShortcutsValue rec.shortcutsRaw
         }
+
+    decodeCustomShortcutsValue :: Maybe Aeson.Value -> CustomShortcutMap
+    decodeCustomShortcutsValue (Just (Aeson.Object km)) = Map.fromList
+        [ (target, ov)
+        | (k, v) <- AesonKeyMap.toList km
+        , Just target <- [parseShortcutTarget (AesonKey.toText k)]
+        , Just ov     <- [decodeOverride target v]
+        ]
+    decodeCustomShortcutsValue _ = Map.empty
+
+    decodeOverride :: ShortcutTarget -> Aeson.Value -> Maybe ShortcutOverride
+    decodeOverride TargetBuiltin{}   Aeson.Null        = Just OverrideDisabled
+    decodeOverride TargetExtension{} Aeson.Null        = Nothing
+    decodeOverride _                 (Aeson.String tx) = OverrideChord <$> parseKeyChord tx
+    decodeOverride _                 _                 = Nothing
 
 -- | IndexedDB のカーソル位置ストアで保持する最大レコード件数 (LRU 追い出し上限)。
 -- 起動時の省メモリ方針 (M14) に従い、古い文書の記録が無制限に肥大化するのを防ぐ。

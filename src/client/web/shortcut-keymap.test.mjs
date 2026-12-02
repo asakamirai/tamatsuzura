@@ -1,0 +1,167 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  buildDefaultGuardKeys,
+  buildDefaultShortcutBindings,
+  buildDispatchMap,
+  chordToCodeMirrorKey,
+  isFastPathPlainKey,
+  isModifierOnlyKey,
+  normalizeKeyEvent,
+  parseExtensionTarget,
+  shouldExcludeBuiltInBinding,
+} from "./shortcut-keymap.js";
+
+test("normalizeKeyEvent handles standard Ctrl/Alt/Shift and macOS Cmd/Option distinctions", () => {
+  assert.equal(
+    normalizeKeyEvent({ key: "b", code: "KeyB", ctrlKey: true }, false),
+    "Mod+B"
+  );
+  assert.equal(
+    normalizeKeyEvent({ key: "b", code: "KeyB", metaKey: true }, true),
+    "Mod+B"
+  );
+  // macOS Ctrl+K must never be captured as a custom shortcut
+  assert.equal(
+    normalizeKeyEvent({ key: "k", code: "KeyK", ctrlKey: true }, true),
+    null
+  );
+  // Win/Linux Meta+B must never be captured
+  assert.equal(
+    normalizeKeyEvent({ key: "b", code: "KeyB", metaKey: true }, false),
+    null
+  );
+  // AltGraph (European keyboards) must be ignored
+  assert.equal(
+    normalizeKeyEvent(
+      {
+        key: "@",
+        code: "KeyQ",
+        ctrlKey: true,
+        altKey: true,
+        getModifierState: (m) => m === "AltGraph",
+      },
+      false
+    ),
+    null
+  );
+});
+
+test("normalizeKeyEvent bypasses macOS Option symbol substitution via event.code and protects JIS brackets", () => {
+  // macOS Cmd+Option+P produces "π" in event.key, resolved via code "KeyP"
+  assert.equal(
+    normalizeKeyEvent({ key: "\u03c0", code: "KeyP", metaKey: true, altKey: true }, true),
+    "Mod+Alt+P"
+  );
+  // macOS Cmd+Option+1 produces "¡" in event.key, resolved via code "Digit1"
+  assert.equal(
+    normalizeKeyEvent({ key: "\u00a1", code: "Digit1", metaKey: true, altKey: true }, true),
+    "Mod+Alt+1"
+  );
+  // Win/Linux Alt+Shift+5 uses Digit5
+  assert.equal(
+    normalizeKeyEvent({ key: "%", code: "Digit5", altKey: true, shiftKey: true }, false),
+    "Alt+Shift+5"
+  );
+  // JIS/US brackets match event.key strictly and reject Shift/Alt combinations
+  assert.equal(
+    normalizeKeyEvent({ key: "]", code: "Backslash", ctrlKey: true }, false),
+    "Mod+]"
+  );
+  assert.equal(
+    normalizeKeyEvent({ key: "[", code: "BracketRight", metaKey: true }, true),
+    "Mod+["
+  );
+  assert.equal(
+    normalizeKeyEvent({ key: "]", code: "BracketRight", ctrlKey: true, shiftKey: true }, false),
+    null
+  );
+  assert.equal(
+    normalizeKeyEvent({ key: "[", code: "BracketLeft", metaKey: true, altKey: true }, true),
+    null
+  );
+  // Minus/Equal/Semicolon/Backslash are intentionally unsupported to prevent JIS collisions
+  assert.equal(
+    normalizeKeyEvent({ key: "-", code: "Minus", ctrlKey: true }, false),
+    null
+  );
+  assert.equal(
+    normalizeKeyEvent({ key: "=", code: "Equal", ctrlKey: true }, false),
+    null
+  );
+});
+
+test("normalizeKeyEvent handles function keys, punctuation, and synthetic events", () => {
+  assert.equal(normalizeKeyEvent({ key: "F3", code: "F3" }, false), "F3");
+  assert.equal(normalizeKeyEvent({ key: "F3", code: "F3", shiftKey: true }, false), "Shift+F3");
+  assert.equal(normalizeKeyEvent({ key: ">", code: "Period", ctrlKey: true, shiftKey: true }, false), "Mod+Shift+.");
+  assert.equal(normalizeKeyEvent({ key: "<", code: "Comma", ctrlKey: true, shiftKey: true }, false), "Mod+Shift+,");
+  assert.equal(normalizeKeyEvent({ key: "/", code: "Slash", ctrlKey: true }, false), "Mod+/");
+  assert.equal(normalizeKeyEvent({ key: "Enter", code: "Enter", ctrlKey: true }, false), null);
+  assert.equal(normalizeKeyEvent({ key: "Tab", code: "Tab" }, false), null);
+});
+
+test("isFastPathPlainKey and isModifierOnlyKey classify hot-path typing and recording keys", () => {
+  assert.equal(isFastPathPlainKey({ key: "a", code: "KeyA", ctrlKey: false, metaKey: false, altKey: false }), true);
+  assert.equal(isFastPathPlainKey({ key: "A", code: "KeyA", shiftKey: true, ctrlKey: false, metaKey: false, altKey: false }), true);
+  assert.equal(isFastPathPlainKey({ key: "F3", code: "F3", ctrlKey: false, metaKey: false, altKey: false }), false);
+  assert.equal(isFastPathPlainKey({ key: "b", code: "KeyB", ctrlKey: true, metaKey: false, altKey: false }), false);
+  assert.equal(isModifierOnlyKey({ key: "Control" }), true);
+  assert.equal(isModifierOnlyKey({ key: "Shift" }), true);
+  assert.equal(isModifierOnlyKey({ key: "Alt" }), true);
+  assert.equal(isModifierOnlyKey({ key: "Meta" }), true);
+  assert.equal(isModifierOnlyKey({ key: "Dead" }), true);
+  assert.equal(isModifierOnlyKey({ key: "b" }), false);
+});
+
+test("default bindings cover all 30 standard shortcuts cleanly and buildDispatchMap is first-wins", () => {
+  const stdBindings = buildDefaultShortcutBindings(false);
+  const macBindings = buildDefaultShortcutBindings(true);
+  const stdTargets = new Set(stdBindings.map((b) => b.target));
+  const macTargets = new Set(macBindings.map((b) => b.target));
+  assert.equal(stdTargets.size, 30);
+  assert.equal(macTargets.size, 30);
+
+  const stdMap = buildDispatchMap(stdBindings);
+  assert.equal(stdMap.get("Mod+H")?.target, "builtin:replace");
+  assert.equal(stdMap.get("Alt+Shift+5")?.target, "builtin:strikethrough");
+
+  const macMap = buildDispatchMap(macBindings);
+  assert.equal(macMap.get("Mod+H"), undefined);
+  assert.equal(macMap.get("Mod+Alt+F")?.target, "builtin:replace");
+  assert.equal(macMap.get("Mod+Shift+H")?.target, "builtin:replace");
+
+  const dupMap = buildDispatchMap([
+    { chord: "Mod+B", target: "builtin:bold", markdownOnly: false },
+    { chord: "Mod+B", target: "ext:ruby-tools/strip-ruby", markdownOnly: false },
+  ]);
+  assert.equal(dupMap.get("Mod+B")?.target, "builtin:bold");
+
+  assert.equal(chordToCodeMirrorKey("Mod+Shift+P"), "Mod-Shift-p");
+  assert.equal(chordToCodeMirrorKey("Mod+]"), "Mod-]");
+  assert.ok(buildDefaultGuardKeys(false).includes("Mod-/"));
+});
+
+test("parseExtensionTarget parses valid ext:<extId>/<cmdId> targets and rejects malformed ones", () => {
+  assert.deepEqual(parseExtensionTarget("ext:ruby-tools/normalize-ruby"), {
+    extensionId: "ruby-tools",
+    commandId: "normalize-ruby",
+  });
+  assert.equal(parseExtensionTarget("builtin:bold"), null);
+  assert.equal(parseExtensionTarget("ext:missing-slash"), null);
+  assert.equal(parseExtensionTarget("ext:/cmd"), null);
+  assert.equal(parseExtensionTarget("ext:ext/"), null);
+  assert.equal(parseExtensionTarget("ext:ext/a/b"), null);
+});
+
+test("shouldExcludeBuiltInBinding catches OS-specific properties including linux Ctrl-Shift-z and Mod-/", () => {
+  const undoFn = () => true;
+  const otherFn = () => true;
+  const blockedKeys = new Set(["mod-/", "mod-]", "mod-[", "mod-i", "ctrl-shift-z"]);
+  const blockedFns = new Set([undoFn]);
+
+  assert.equal(shouldExcludeBuiltInBinding({ key: "Mod-/", run: otherFn }, blockedKeys, blockedFns), true);
+  assert.equal(shouldExcludeBuiltInBinding({ linux: "Ctrl-Shift-z", run: otherFn }, blockedKeys, blockedFns), true);
+  assert.equal(shouldExcludeBuiltInBinding({ key: "Mod-z", run: undoFn }, new Set(), blockedFns), true);
+  assert.equal(shouldExcludeBuiltInBinding({ key: "Mod-u", run: otherFn }, blockedKeys, blockedFns), false);
+});

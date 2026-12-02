@@ -50,14 +50,19 @@ else
   echo "Notice: Test suites not yet initialized (M0 pending). Test check passed as initial state."
 fi
 
-if [ -f "src/client/web/markdown-edit.test.mjs" ]; then
-  echo "Running client JS unit tests..."
+JS_TEST_FILES=()
+while IFS= read -r f; do
+  JS_TEST_FILES+=("$f")
+done < <(find src/client/web -maxdepth 1 -name '*.test.mjs' | sort)
+
+if [ "${#JS_TEST_FILES[@]}" -gt 0 ]; then
+  echo "Running client JS unit tests (${JS_TEST_FILES[*]})..."
   if [ "${USE_DOCKER}" = "1" ]; then
-    run_in_docker node --test src/client/web/markdown-edit.test.mjs
+    run_in_docker node --test "${JS_TEST_FILES[@]}"
   elif command -v node >/dev/null 2>&1; then
-    node --test src/client/web/markdown-edit.test.mjs
+    node --test "${JS_TEST_FILES[@]}"
   elif command -v docker >/dev/null 2>&1 && [ -f "docker/docker-compose.yml" ]; then
-    run_in_docker node --test src/client/web/markdown-edit.test.mjs
+    run_in_docker node --test "${JS_TEST_FILES[@]}"
   else
     echo "Error: Neither node nor docker is available to run JS unit tests." >&2
     exit 1

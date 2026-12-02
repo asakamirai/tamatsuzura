@@ -3,30 +3,75 @@
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
 
--- | エディタおよびアプリ全体で利用する標準キーボードショートカットの一元カタログ。
--- Windows/Linux (@Ctrl@ 系) と macOS/iPadOS (@⌘@ / @⌥@ 系) の表記差異を純粋関数として吸収し、
--- ショートカット一覧ヘルプモーダル、ツールチップ (@title@)、およびプレースホルダー文言の正本となる。
+-- | エディタおよびアプリ全体で利用するキーボードショートカットの一元カタログとカスタマイズ解決コア。
+-- Windows/Linux (@Ctrl@ 系) と macOS/iPadOS (@⌘@ / @⌥@ 系) の表記差異および
+-- ユーザーカスタム設定（変更・無効化・拡張コマンド割り当て・禁止キー検証・重複解決）を
+-- 純粋関数として集約し、ショートカット一覧モーダル、ツールチップ (@title@)、プレースホルダー、
+-- および JS 側 @O(1)@ ディスパッチテーブル同期の正本となる。
 module TamaTsuzura.Client.Shortcuts
     ( -- * プラットフォーム・カテゴリ・ショートカット識別子型
       ShortcutPlatform(..)
     , shortcutPlatformFromBool
     , ShortcutCategory(..)
     , ShortcutId(..)
+    , shortcutIdToKey
+    , shortcutIdFromKey
+      -- * カスタマイズ用キーコード・ターゲット・オーバーライド型
+    , ShortcutSymbol(..)
+    , KeyToken(..)
+    , KeyChord(..)
+    , ShortcutTarget(..)
+    , ShortcutOverride(..)
+    , CustomShortcutMap
+    , ShortcutValidationError(..)
+    , ShortcutSyncBinding(..)
     , ShortcutEntry(..)
     , ShortcutSection(..)
+      -- * キーコード変換・表示・検証・解決関数
+    , encodeKeyChord
+    , parseKeyChord
+    , formatKeyChordDisplay
+    , formatKeyChordCodeMirror
+    , encodeShortcutTarget
+    , parseShortcutTarget
+    , defaultKeyChords
+    , fixedShortcutKeys
+    , validateKeyChord
+    , effectiveKeyChords
+    , effectiveShortcutDisplayKeys
+    , effectivePrimaryKey
+    , findConflictingTargets
+    , findResetConflicts
+    , applyShortcutOverride
+    , resetShortcutTarget
+    , sanitizeCustomShortcuts
+    , buildShortcutSyncEntries
       -- * ショートカット表記・カタログ解決関数
     , shortcutPrimaryKey
     , shortcutKeyBindings
     , shortcutCategoryLabel
     , formatTitleWithShortcut
+    , formatTitleWithCustomShortcut
     , formatEditorPlaceholder
+    , formatEditorPlaceholderWithCustom
     , shortcutCatalog
+    , shortcutCatalogWithCustom
     ) where
 
-import           Data.Text               (Text)
-import           TamaTsuzura.Client.I18n (UiMessages(..))
+import qualified Data.Char                 as Char
+import           Data.List                 (sortOn)
+import           Data.Map.Strict           (Map)
+import qualified Data.Map.Strict           as Map
+import           Data.Maybe                (catMaybes, fromMaybe)
+import           Data.Set                  (Set)
+import qualified Data.Set                  as Set
+import           Data.Text                 (Text)
+import qualified Data.Text                 as Txt
+import           TamaTsuzura.Client.I18n   (UiMessages(..))
+import           TamaTsuzura.Common.Text   (ToText(..))
+import           TamaTsuzura.ExtensionApi  (CommandId(..), ExtensionId(..))
 
--- | ショートカット表記の出し分け対象プラットフォーム。
+-- | ショートカット表記および OS 固有ルールの出し分け対象プラットフォーム。
 data ShortcutPlatform
     = PlatformStandard
       -- ^ Windows / Linux 等の標準 @Ctrl@ / @Alt@ 表記
@@ -53,7 +98,7 @@ data ShortcutCategory
       -- ^ プレビュー切替・コマンドパレット・ショートカット一覧ヘルプ
     deriving (Eq, Ord, Show, Enum, Bounded)
 
--- | サポート対象となる全標準ショートカットの型安全な識別子。
+-- | サポート対象となる全標準ショートカット (30 操作) の型安全な識別子。
 data ShortcutId
     = ScSave
       -- ^ 明示的保存
@@ -117,17 +162,157 @@ data ShortcutId
       -- ^ ショートカット一覧ヘルプ
     deriving (Eq, Ord, Show, Enum, Bounded)
 
+-- | 'ShortcutId' を永続化・JS 同期用の不変識別子キーへ変換する。
+shortcutIdToKey :: ShortcutId -> Text
+shortcutIdToKey scId = case scId of
+    ScSave           -> "save"
+    ScUndo           -> "undo"
+    ScRedo           -> "redo"
+    ScFind           -> "find"
+    ScReplace        -> "replace"
+    ScFindNext       -> "find_next"
+    ScFindPrevious   -> "find_previous"
+    ScBold           -> "bold"
+    ScItalic         -> "italic"
+    ScStrikethrough  -> "strikethrough"
+    ScInlineCode     -> "inline_code"
+    ScLink           -> "link"
+    ScNormalText     -> "normal_text"
+    ScHeading1       -> "heading_1"
+    ScHeading2       -> "heading_2"
+    ScHeading3       -> "heading_3"
+    ScHeading4       -> "heading_4"
+    ScHeading5       -> "heading_5"
+    ScHeading6       -> "heading_6"
+    ScOrderedList    -> "ordered_list"
+    ScBulletList     -> "bullet_list"
+    ScChecklist      -> "checklist"
+    ScBlockquote     -> "blockquote"
+    ScIndentMore     -> "indent_more"
+    ScIndentLess     -> "indent_less"
+    ScRuby           -> "ruby"
+    ScBouten         -> "bouten"
+    ScTogglePreview  -> "toggle_preview"
+    ScCommandPalette -> "command_palette"
+    ScShortcutsHelp  -> "shortcuts_help"
+
+-- | 永続化・JS 同期用識別子キーから 'ShortcutId' を復元する。
+shortcutIdFromKey :: Text -> Maybe ShortcutId
+shortcutIdFromKey raw = Map.lookup raw shortcutKeyLookup
+  where
+    shortcutKeyLookup :: Map Text ShortcutId
+    shortcutKeyLookup = Map.fromList
+        [ (shortcutIdToKey scId, scId)
+        | scId <- [minBound .. maxBound]
+        ]
+
+-- | JIS/US 両配列で安全に扱える精選記号集合 (5 種)。
+-- @-@ / @=@ は JIS 配列での Shift 衝突およびブラウザズーム予約キーのため対象外とする。
+data ShortcutSymbol
+    = SymBracketLeft
+      -- ^ @[@ (JIS/US 物理位置差のため @event.key@ 判定、@Mod+[@ のみ許可)
+    | SymBracketRight
+      -- ^ @]@ (JIS/US 物理位置差のため @event.key@ 判定、@Mod+]@ のみ許可)
+    | SymSlash
+      -- ^ @/@ (@code === "Slash"@ または @key === "/"@)
+    | SymPeriod
+      -- ^ @.@ (@code === "Period"@ または @key === "." / ">"@)
+    | SymComma
+      -- ^ @,@ (@code === "Comma"@ または @key === "," / "<"@)
+    deriving (Eq, Ord, Show, Enum, Bounded)
+
+-- | カスタマイズ対象となる主キートークン。
+-- @Tab@ / @Shift+Tab@ は CodeMirror の基本インデント (@indentWithTab@) として固定維持するため含めない。
+data KeyToken
+    = KeyLetter !Char
+      -- ^ 英大文字 @'A'..'Z'@
+    | KeyDigit !Int
+      -- ^ 数字 @0..9@
+    | KeyFunction !Int
+      -- ^ ファンクションキー @1..12@ (@F1@..@F12@)
+    | KeySymbol !ShortcutSymbol
+      -- ^ 安全な記号 5 種
+    deriving (Eq, Ord, Show)
+
+-- | 単一キーコードの正規化表現。
+-- Win/Linux では @modPrimary = Ctrl@、macOS/iPadOS では @modPrimary = Cmd (Meta)@ を表す。
+data KeyChord = KeyChord
+    { modPrimary :: !Bool
+      -- ^ 主修飾キー (Win/Linux: Ctrl, macOS/iPadOS: Cmd)
+    , altKey     :: !Bool
+      -- ^ Alt (macOS/iPadOS: Option)
+    , shiftKey   :: !Bool
+      -- ^ Shift
+    , keyToken   :: !KeyToken
+      -- ^ 主キー識別子
+    } deriving (Eq, Ord, Show)
+
+-- | カスタマイズ対象（標準 30 操作 + 拡張コマンド）。
+-- @client-core@ のパッケージ境界に従い、@tamatsuzura-extension-api@ の抽象識別子のみ使用する。
+data ShortcutTarget
+    = TargetBuiltin !ShortcutId
+      -- ^ 標準ショートカット 30 操作
+    | TargetExtension !ExtensionId !CommandId
+      -- ^ 同梱拡張機能のコマンド
+    deriving (Eq, Ord, Show)
+
+-- | 1 操作分のユーザーオーバーライド状態。
+-- 'CustomShortcutMap' にキーが存在しない場合は、標準操作では既定値、拡張コマンドでは未割当を表す。
+data ShortcutOverride
+    = OverrideChord !KeyChord
+      -- ^ 指定単一キーへ置換
+    | OverrideDisabled
+      -- ^ 標準操作のショートカットを無効化 (拡張コマンド解除時はエントリ削除を用いる)
+    deriving (Eq, Ord, Show)
+
+-- | ユーザー別のカスタムショートカット設定マップ。
+type CustomShortcutMap = Map ShortcutTarget ShortcutOverride
+
+-- | ショートカットキー検証エラー種別。
+data ShortcutValidationError
+    = ErrMissingModifier
+      -- ^ 修飾キーなし／Shift 単独の文字・数字・記号
+    | ErrAltOnlyNotAllowed
+      -- ^ Alt (Option) 単独修飾の禁止
+    | ErrAltShiftMacNotAllowed
+      -- ^ macOS における Option+Shift 単独修飾の禁止 (特殊文字入力保護)
+    | ErrBracketModifierNotAllowed
+      -- ^ @[@ / @]@ 記号への Shift または Alt 併用禁止 (JIS/US・Option 記号化保護)
+    | ErrReservedBrowserKey
+      -- ^ OS／ブラウザ必須操作・ズーム・システム予約キー
+    | ErrInvalidKeyToken
+      -- ^ 範囲外または不正なキートークン
+    deriving (Eq, Ord, Show, Enum, Bounded)
+
+-- | JS 側 @O(1)@ ディスパッチテーブル同期用の 1 バインドエントリ。
+data ShortcutSyncBinding = ShortcutSyncBinding
+    { chord        :: !Text
+      -- ^ 正規化キー文字列 (例: @"Mod+B"@, @"Alt+Shift+5"@, @"F3"@)
+    , actionTarget :: !Text
+      -- ^ ターゲット識別子 (例: @"builtin:bold"@, @"ext:ruby-tools/normalize-ruby"@)
+    , markdownOnly :: !Bool
+      -- ^ 拡張コマンドが Markdown 専用か (標準操作では 'False')
+    } deriving (Eq, Show)
+
 -- | ショートカット一覧モーダルに表示する 1 操作分の定義。
 data ShortcutEntry = ShortcutEntry
-    { shortcutId :: !ShortcutId
+    { shortcutId       :: !ShortcutId
       -- ^ 操作識別子
-    , category   :: !ShortcutCategory
+    , category         :: !ShortcutCategory
       -- ^ 所属カテゴリ
-    , label      :: !Text
+    , label            :: !Text
       -- ^ ローカライズ済み操作名
-    , keys       :: ![Text]
-      -- ^ 対応するキー組み合わせ表記リスト (先頭が代表キー)
-    , note       :: !(Maybe Text)
+    , keys             :: ![Text]
+      -- ^ 表示用の全キー組み合わせ表記リスト (固定キー + カスタマイズ対象キー)
+    , fixedKeys        :: ![Text]
+      -- ^ 変更・無効化の対象外として常に維持される基本キー表記 (例: @Tab@ / @Shift+Tab@)
+    , customizableKeys :: ![Text]
+      -- ^ カスタマイズ対象となるキー表記リスト (無効化時は空リスト)
+    , isCustomized     :: !Bool
+      -- ^ 既定値から変更または無効化されているか
+    , isDisabled       :: !Bool
+      -- ^ カスタマイズ対象キーが無効化されているか
+    , note             :: !(Maybe Text)
       -- ^ ブラウザ予約キー代替等の補足注記
     } deriving (Eq, Show)
 
@@ -141,77 +326,498 @@ data ShortcutSection = ShortcutSection
       -- ^ 当該カテゴリ内のショートカット定義一覧
     } deriving (Eq, Show)
 
--- | 指定プラットフォームにおける代表的な 1 つのショートカット表記を返す。
--- ツールチップ (@title@) やプレースホルダーの簡潔な表示に用いる。
-shortcutPrimaryKey :: ShortcutPlatform -> ShortcutId -> Text
-shortcutPrimaryKey platform scId = case shortcutKeyBindings platform scId of
-    (k : _) -> k
-    []      -> ""
+-- | 'KeyChord' を正規化文字列表現 (修飾順序 @Mod@ -> @Alt@ -> @Shift@ -> @Token@) へ変換する。
+encodeKeyChord :: KeyChord -> Text
+encodeKeyChord chord =
+    Txt.intercalate "+" (mods <> [encodeKeyToken chord.keyToken])
+  where
+    mods :: [Text]
+    mods = catMaybes
+        [ if chord.modPrimary then Just "Mod"   else Nothing
+        , if chord.altKey     then Just "Alt"   else Nothing
+        , if chord.shiftKey   then Just "Shift" else Nothing
+        ]
 
--- | 指定プラットフォームで受け付ける全ショートカットキー表記 (先頭が主キー) を返す。
+-- | 正規化文字列表現 (例: @"Mod+Shift+B"@, @"Alt+Shift+5"@, @"F3"@, @"Mod+]"@) から 'KeyChord' を復元する。
+-- 重複修飾や不正トークンは 'Nothing' を返す。
+parseKeyChord :: Text -> Maybe KeyChord
+parseKeyChord raw
+    | Txt.null trimmed = Nothing
+    | otherwise        = parseParts False False False (Txt.splitOn "+" trimmed)
+  where
+    trimmed :: Text
+    trimmed = Txt.strip raw
+
+    parseParts :: Bool -> Bool -> Bool -> [Text] -> Maybe KeyChord
+    parseParts _ _ _ [] = Nothing
+    parseParts hasMod hasAlt hasShift [tokTxt] = do
+        tok <- parseKeyToken tokTxt
+        pure KeyChord
+            { modPrimary = hasMod
+            , altKey     = hasAlt
+            , shiftKey   = hasShift
+            , keyToken   = tok
+            }
+    parseParts hasMod hasAlt hasShift (part : rest) = case Txt.toLower (Txt.strip part) of
+        "mod"   | not hasMod   -> parseParts True   hasAlt hasShift rest
+        "alt"   | not hasAlt   -> parseParts hasMod True   hasShift rest
+        "shift" | not hasShift -> parseParts hasMod hasAlt True     rest
+        _                      -> Nothing
+
+-- | プラットフォームに応じたユーザー向けキートップ表記へ整形する。
+formatKeyChordDisplay :: ShortcutPlatform -> KeyChord -> Text
+formatKeyChordDisplay PlatformStandard chord =
+    Txt.intercalate "+" (mods <> [encodeKeyToken chord.keyToken])
+  where
+    mods :: [Text]
+    mods = catMaybes
+        [ if chord.modPrimary then Just "Ctrl"  else Nothing
+        , if chord.altKey     then Just "Alt"   else Nothing
+        , if chord.shiftKey   then Just "Shift" else Nothing
+        ]
+formatKeyChordDisplay PlatformMac chord =
+    Txt.concat (mods <> [encodeKeyToken chord.keyToken])
+  where
+    mods :: [Text]
+    mods = catMaybes
+        [ if chord.modPrimary then Just "⌘" else Nothing
+        , if chord.altKey     then Just "⌥" else Nothing
+        , if chord.shiftKey   then Just "⇧" else Nothing
+        ]
+
+-- | CodeMirror 6 の @keymap@ で衝突抑止ガードに用いるキー文字列へ変換する。
+formatKeyChordCodeMirror :: ShortcutPlatform -> KeyChord -> Text
+formatKeyChordCodeMirror _platform chord =
+    Txt.intercalate "-" (mods <> [cmToken chord.keyToken])
+  where
+    mods :: [Text]
+    mods = catMaybes
+        [ if chord.modPrimary then Just "Mod"   else Nothing
+        , if chord.altKey     then Just "Alt"   else Nothing
+        , if chord.shiftKey   then Just "Shift" else Nothing
+        ]
+
+    cmToken :: KeyToken -> Text
+    cmToken (KeyLetter ch)              = Txt.singleton (Char.toLower ch)
+    cmToken (KeyDigit d)                = Txt.pack (show d)
+    cmToken (KeyFunction f)             = "F" <> Txt.pack (show f)
+    cmToken (KeySymbol SymBracketLeft)  = "["
+    cmToken (KeySymbol SymBracketRight) = "]"
+    cmToken (KeySymbol SymSlash)        = "/"
+    cmToken (KeySymbol SymPeriod)       = "."
+    cmToken (KeySymbol SymComma)        = ","
+
+-- | 'ShortcutTarget' を永続化・JS 同期用テキストキー (@"builtin:..."@ / @"ext:..."@) へ変換する。
+encodeShortcutTarget :: ShortcutTarget -> Text
+encodeShortcutTarget (TargetBuiltin scId) =
+    "builtin:" <> shortcutIdToKey scId
+encodeShortcutTarget (TargetExtension extId cmdId) =
+    "ext:" <> toText extId <> "/" <> toText cmdId
+
+-- | 永続化・JS 同期用テキストキーから 'ShortcutTarget' を復元する。
+parseShortcutTarget :: Text -> Maybe ShortcutTarget
+parseShortcutTarget raw
+    | Just builtinKey <- Txt.stripPrefix "builtin:" raw =
+        TargetBuiltin <$> shortcutIdFromKey builtinKey
+    | Just extPair <- Txt.stripPrefix "ext:" raw =
+        let (extRaw, afterSlash) = Txt.breakOn "/" extPair
+        in  case Txt.stripPrefix "/" afterSlash of
+                Just cmdRaw
+                    | not (Txt.null (Txt.strip extRaw))
+                        && not (Txt.null (Txt.strip cmdRaw))
+                        && not (Txt.isInfixOf "/" cmdRaw) ->
+                        Just (TargetExtension (ExtensionId extRaw) (CommandId cmdRaw))
+                _ -> Nothing
+    | otherwise = Nothing
+
+-- | 指定プラットフォームにおける標準操作の既定カスタマイズ対象キー群を返す。
+-- @ScIndentMore@ / @ScIndentLess@ の @Tab@ / @Shift+Tab@ は固定基本インデントとして
+-- 'fixedShortcutKeys' 側で管理するため、本関数では @Mod+]@ / @Mod+[@ のみを返す。
+defaultKeyChords :: ShortcutPlatform -> ShortcutId -> [KeyChord]
+defaultKeyChords PlatformStandard scId = case scId of
+    ScSave           -> [mkMod (KeyLetter 'S')]
+    ScUndo           -> [mkMod (KeyLetter 'Z')]
+    ScRedo           -> [mkMod (KeyLetter 'Y'), mkModShift (KeyLetter 'Z')]
+    ScFind           -> [mkMod (KeyLetter 'F')]
+    ScReplace        -> [mkMod (KeyLetter 'H')]
+    ScFindNext       -> [mkBare (KeyFunction 3), mkMod (KeyLetter 'G')]
+    ScFindPrevious   -> [mkShift (KeyFunction 3), mkModShift (KeyLetter 'G')]
+    ScBold           -> [mkMod (KeyLetter 'B')]
+    ScItalic         -> [mkMod (KeyLetter 'I')]
+    ScStrikethrough  -> [mkAltShift (KeyDigit 5), mkModShift (KeyLetter 'X')]
+    ScInlineCode     -> [mkMod (KeyLetter 'E')]
+    ScLink           -> [mkMod (KeyLetter 'K')]
+    ScNormalText     -> [mkModAlt (KeyDigit 0)]
+    ScHeading1       -> [mkModAlt (KeyDigit 1)]
+    ScHeading2       -> [mkModAlt (KeyDigit 2)]
+    ScHeading3       -> [mkModAlt (KeyDigit 3)]
+    ScHeading4       -> [mkModAlt (KeyDigit 4)]
+    ScHeading5       -> [mkModAlt (KeyDigit 5)]
+    ScHeading6       -> [mkModAlt (KeyDigit 6)]
+    ScOrderedList    -> [mkModShift (KeyDigit 7)]
+    ScBulletList     -> [mkModShift (KeyDigit 8)]
+    ScChecklist      -> [mkModShift (KeyDigit 9)]
+    ScBlockquote     -> [mkModShift (KeySymbol SymPeriod)]
+    ScIndentMore     -> [mkMod (KeySymbol SymBracketRight)]
+    ScIndentLess     -> [mkMod (KeySymbol SymBracketLeft)]
+    ScRuby           -> [mkModAlt (KeyLetter 'R')]
+    ScBouten         -> [mkModAlt (KeyLetter 'D')]
+    ScTogglePreview  -> [mkModAlt (KeyLetter 'P')]
+    ScCommandPalette -> [mkModShift (KeyLetter 'P')]
+    ScShortcutsHelp  -> [mkMod (KeySymbol SymSlash)]
+defaultKeyChords PlatformMac scId = case scId of
+    ScSave           -> [mkMod (KeyLetter 'S')]
+    ScUndo           -> [mkMod (KeyLetter 'Z')]
+    ScRedo           -> [mkModShift (KeyLetter 'Z'), mkMod (KeyLetter 'Y')]
+    ScFind           -> [mkMod (KeyLetter 'F')]
+    ScReplace        -> [mkModAlt (KeyLetter 'F'), mkModShift (KeyLetter 'H')]
+    ScFindNext       -> [mkMod (KeyLetter 'G'), mkBare (KeyFunction 3)]
+    ScFindPrevious   -> [mkModShift (KeyLetter 'G'), mkShift (KeyFunction 3)]
+    ScBold           -> [mkMod (KeyLetter 'B')]
+    ScItalic         -> [mkMod (KeyLetter 'I')]
+    ScStrikethrough  -> [mkModShift (KeyLetter 'X')]
+    ScInlineCode     -> [mkMod (KeyLetter 'E')]
+    ScLink           -> [mkMod (KeyLetter 'K')]
+    ScNormalText     -> [mkModAlt (KeyDigit 0)]
+    ScHeading1       -> [mkModAlt (KeyDigit 1)]
+    ScHeading2       -> [mkModAlt (KeyDigit 2)]
+    ScHeading3       -> [mkModAlt (KeyDigit 3)]
+    ScHeading4       -> [mkModAlt (KeyDigit 4)]
+    ScHeading5       -> [mkModAlt (KeyDigit 5)]
+    ScHeading6       -> [mkModAlt (KeyDigit 6)]
+    ScOrderedList    -> [mkModShift (KeyDigit 7)]
+    ScBulletList     -> [mkModShift (KeyDigit 8)]
+    ScChecklist      -> [mkModShift (KeyDigit 9)]
+    ScBlockquote     -> [mkModShift (KeySymbol SymPeriod)]
+    ScIndentMore     -> [mkMod (KeySymbol SymBracketRight)]
+    ScIndentLess     -> [mkMod (KeySymbol SymBracketLeft)]
+    ScRuby           -> [mkModAlt (KeyLetter 'R')]
+    ScBouten         -> [mkModAlt (KeyLetter 'D')]
+    ScTogglePreview  -> [mkModAlt (KeyLetter 'P')]
+    ScCommandPalette -> [mkModShift (KeyLetter 'P')]
+    ScShortcutsHelp  -> [mkMod (KeySymbol SymSlash)]
+
+-- | 変更・無効化の対象外として常に維持される基本キー表記を返す。
+-- @ScIndentMore@ / @ScIndentLess@ の @Tab@ / @Shift+Tab@ は CodeMirror の @indentWithTab@ で固定維持する。
+fixedShortcutKeys :: ShortcutPlatform -> ShortcutId -> [Text]
+fixedShortcutKeys PlatformStandard ScIndentMore = ["Tab"]
+fixedShortcutKeys PlatformStandard ScIndentLess = ["Shift+Tab"]
+fixedShortcutKeys PlatformMac      ScIndentMore = ["Tab"]
+fixedShortcutKeys PlatformMac      ScIndentLess = ["⇧Tab"]
+fixedShortcutKeys _                _            = []
+
+-- | プラットフォーム固有の禁止ルール・配列制約に従って 'KeyChord' の安全性を検証する。
+validateKeyChord :: ShortcutPlatform -> KeyChord -> Either ShortcutValidationError ()
+validateKeyChord platform chord
+    | not (isValidToken chord.keyToken) =
+        Left ErrInvalidKeyToken
+    | isBracketSymbol chord.keyToken && not (chord.modPrimary && not chord.altKey && not chord.shiftKey) =
+        Left ErrBracketModifierNotAllowed
+    | isFunctionToken chord.keyToken =
+        validateFunctionChord platform chord
+    | not chord.modPrimary && not chord.altKey =
+        Left ErrMissingModifier
+    | not chord.modPrimary && chord.altKey && not chord.shiftKey =
+        Left ErrAltOnlyNotAllowed
+    | platform == PlatformMac && not chord.modPrimary && chord.altKey && chord.shiftKey =
+        Left ErrAltShiftMacNotAllowed
+    | isReservedModChord platform chord =
+        Left ErrReservedBrowserKey
+    | otherwise =
+        Right ()
+  where
+    isValidToken :: KeyToken -> Bool
+    isValidToken (KeyLetter ch)  = Char.isAsciiUpper ch
+    isValidToken (KeyDigit d)    = d >= 0 && d <= 9
+    isValidToken (KeyFunction f) = f >= 1 && f <= 12
+    isValidToken (KeySymbol _)   = True
+
+    isBracketSymbol :: KeyToken -> Bool
+    isBracketSymbol (KeySymbol SymBracketLeft)  = True
+    isBracketSymbol (KeySymbol SymBracketRight) = True
+    isBracketSymbol _                           = False
+
+    isFunctionToken :: KeyToken -> Bool
+    isFunctionToken KeyFunction{} = True
+    isFunctionToken _             = False
+
+    validateFunctionChord :: ShortcutPlatform -> KeyChord -> Either ShortcutValidationError ()
+    validateFunctionChord plat c = case c.keyToken of
+        KeyFunction f
+            | not c.modPrimary && not c.altKey && not c.shiftKey && f `elem` [1, 5, 11, 12] ->
+                Left ErrReservedBrowserKey
+            | not c.modPrimary && c.altKey && not c.shiftKey ->
+                Left ErrAltOnlyNotAllowed
+            | plat == PlatformMac && not c.modPrimary && c.altKey && c.shiftKey ->
+                Left ErrAltShiftMacNotAllowed
+            | otherwise ->
+                Right ()
+        _ -> Left ErrInvalidKeyToken
+
+    isReservedModChord :: ShortcutPlatform -> KeyChord -> Bool
+    isReservedModChord plat c
+        | c.modPrimary && not c.altKey && not c.shiftKey = case c.keyToken of
+            KeyLetter ch ->
+                ch `elem` (['C', 'V', 'X', 'A', 'W', 'T', 'N', 'R', 'Q', 'L']
+                    <> if plat == PlatformMac then ['H', 'M'] else [])
+            KeyDigit 0   -> True
+            _            -> False
+        | otherwise = False
+
+-- | カスタム設定を反映した対象操作の実効 'KeyChord' リストを返す。
+effectiveKeyChords :: ShortcutPlatform -> CustomShortcutMap -> ShortcutTarget -> [KeyChord]
+effectiveKeyChords platform customMap target = case target of
+    TargetBuiltin scId -> case Map.lookup target customMap of
+        Nothing                -> defaultKeyChords platform scId
+        Just OverrideDisabled  -> []
+        Just (OverrideChord c) -> [c]
+    TargetExtension{} -> case Map.lookup target customMap of
+        Just (OverrideChord c) -> [c]
+        _                      -> []
+
+-- | カスタム設定を反映した標準操作の表示用キー表記リスト（固定キー + カスタマイズ対象キー）を返す。
+effectiveShortcutDisplayKeys :: ShortcutPlatform -> CustomShortcutMap -> ShortcutId -> [Text]
+effectiveShortcutDisplayKeys platform customMap scId =
+    fixedShortcutKeys platform scId
+        <> map (formatKeyChordDisplay platform) (effectiveKeyChords platform customMap (TargetBuiltin scId))
+
+-- | カスタム設定を反映した標準操作の代表キー表記を返す。
+-- 無効化されており固定キーも存在しない場合は 'Nothing' を返す。
+effectivePrimaryKey :: ShortcutPlatform -> CustomShortcutMap -> ShortcutId -> Maybe Text
+effectivePrimaryKey platform customMap scId =
+    case effectiveShortcutDisplayKeys platform customMap scId of
+        (k : _) -> Just k
+        []      -> Nothing
+
+-- | 指定キーが他の操作（標準 30 操作および既知拡張コマンド、無効化中の拡張含む）と衝突する一覧を返す。
+findConflictingTargets ::
+       ShortcutPlatform
+    -> CustomShortcutMap
+    -> Set (ExtensionId, CommandId)
+    -> ShortcutTarget
+    -> KeyChord
+    -> [ShortcutTarget]
+findConflictingTargets platform customMap knownExtCmds selfTarget chord =
+    [ t
+    | t <- allTargets
+    , t /= selfTarget
+    , chord `elem` effectiveKeyChords platform customMap t
+    ]
+  where
+    allTargets :: [ShortcutTarget]
+    allTargets =
+        [ TargetBuiltin scId | scId <- [minBound .. maxBound] ]
+            <> [ TargetExtension extId cmdId | (extId, cmdId) <- Set.toAscList knownExtCmds ]
+
+-- | 対象操作へオーバーライドを適用し、重複する競合元操作を自動的に整理したマップを返す。
+-- 競合元が標準操作なら 'OverrideDisabled'、拡張コマンドなら 'Map.delete' でクリアする。
+-- 標準操作で既定単一キーと完全一致する場合はエントリを削除して既定状態へ正規化する。
+applyShortcutOverride ::
+       ShortcutPlatform
+    -> CustomShortcutMap
+    -> Set (ExtensionId, CommandId)
+    -> ShortcutTarget
+    -> ShortcutOverride
+    -> CustomShortcutMap
+applyShortcutOverride platform customMap knownExtCmds target overrideVal =
+    case overrideVal of
+        OverrideDisabled -> case target of
+            TargetBuiltin{}   -> Map.insert target OverrideDisabled customMap
+            TargetExtension{} -> Map.delete target customMap
+        OverrideChord chord ->
+            let conflicts :: [ShortcutTarget]
+                conflicts = findConflictingTargets platform customMap knownExtCmds target chord
+
+                clearedMap :: CustomShortcutMap
+                clearedMap = foldl' clearConflict customMap conflicts
+            in  case target of
+                    TargetBuiltin scId
+                        | defaultKeyChords platform scId == [chord] ->
+                            Map.delete target clearedMap
+                    _ ->
+                        Map.insert target (OverrideChord chord) clearedMap
+  where
+    clearConflict :: CustomShortcutMap -> ShortcutTarget -> CustomShortcutMap
+    clearConflict acc conflictTarget = case conflictTarget of
+        TargetBuiltin{}   -> Map.insert conflictTarget OverrideDisabled acc
+        TargetExtension{} -> Map.delete conflictTarget acc
+
+-- | 指定操作を既定値へリセットした際に、復帰する既定キー群と競合する他操作の一覧を返す。
+-- 拡張コマンドの既定状態は未割当のため常に空リストを返す。
+findResetConflicts ::
+       ShortcutPlatform
+    -> CustomShortcutMap
+    -> Set (ExtensionId, CommandId)
+    -> ShortcutTarget
+    -> [ShortcutTarget]
+findResetConflicts platform customMap knownExtCmds target = case target of
+    TargetExtension{} -> []
+    TargetBuiltin scId ->
+        let defChords :: [KeyChord]
+            defChords = defaultKeyChords platform scId
+
+            rawConflicts :: [ShortcutTarget]
+            rawConflicts = concatMap (findConflictingTargets platform customMap knownExtCmds target) defChords
+        in  dedupPreserveOrder rawConflicts
+  where
+    dedupPreserveOrder :: [ShortcutTarget] -> [ShortcutTarget]
+    dedupPreserveOrder = snd . foldl' step (Set.empty, [])
+      where
+        step :: (Set ShortcutTarget, [ShortcutTarget]) -> ShortcutTarget -> (Set ShortcutTarget, [ShortcutTarget])
+        step (seen, acc) item
+            | Set.member item seen = (seen, acc)
+            | otherwise            = (Set.insert item seen, acc <> [item])
+
+-- | 指定操作のカスタマイズを解除し、既定値（拡張コマンドの場合は未割当）へ戻す。
+-- 標準操作の既定キー復帰時に他操作と競合する場合は、競合元を自動的に整理（標準は無効化、拡張は削除）して
+-- 一意性不変条件を維持する。
+resetShortcutTarget ::
+       ShortcutPlatform
+    -> CustomShortcutMap
+    -> Set (ExtensionId, CommandId)
+    -> ShortcutTarget
+    -> CustomShortcutMap
+resetShortcutTarget platform customMap knownExtCmds target = case target of
+    TargetExtension{} -> Map.delete target customMap
+    TargetBuiltin{}   ->
+        let conflicts :: [ShortcutTarget]
+            conflicts = findResetConflicts platform customMap knownExtCmds target
+
+            clearedMap :: CustomShortcutMap
+            clearedMap = foldl' clearConflict customMap conflicts
+        in  Map.delete target clearedMap
+  where
+    clearConflict :: CustomShortcutMap -> ShortcutTarget -> CustomShortcutMap
+    clearConflict acc conflictTarget = case conflictTarget of
+        TargetBuiltin{}   -> Map.insert conflictTarget OverrideDisabled acc
+        TargetExtension{} -> Map.delete conflictTarget acc
+
+-- | 永続化ストレージから読み込んだカスタムマップをプラットフォーム・拡張カタログ基準でサニタイズする。
+-- 禁止キー・未知拡張コマンド・拡張への無効化フラグを除去し、万一の重複（既定復帰時の衝突含む）も
+-- 決定論的優先順位で解消して、全実効バインドに重複が無い不変条件を保証する。
+sanitizeCustomShortcuts ::
+       ShortcutPlatform
+    -> Set (ExtensionId, CommandId)
+    -> CustomShortcutMap
+    -> CustomShortcutMap
+sanitizeCustomShortcuts platform knownExtCmds rawMap =
+    snd (foldl' acceptEntry (reservedDefaultChords, Map.empty) orderedEntries)
+  where
+    -- 禁止キー・未知拡張・拡張無効化を除外した基本フィルタ
+    baseFiltered :: CustomShortcutMap
+    baseFiltered = Map.filterWithKey isAllowedEntry rawMap
+
+    isAllowedEntry :: ShortcutTarget -> ShortcutOverride -> Bool
+    isAllowedEntry target ov = case (target, ov) of
+        (TargetBuiltin{}, OverrideDisabled) -> True
+        (TargetBuiltin{}, OverrideChord c)  -> isRightValidation (validateKeyChord platform c)
+        (TargetExtension extId cmdId, OverrideChord c) ->
+            Set.member (extId, cmdId) knownExtCmds
+                && isRightValidation (validateKeyChord platform c)
+        (TargetExtension{}, OverrideDisabled) -> False
+
+    isRightValidation :: Either ShortcutValidationError () -> Bool
+    isRightValidation (Right ()) = True
+    isRightValidation (Left _)   = False
+
+    -- 決定論的優先順位: 標準操作 (ShortcutId 昇順) -> 拡張コマンド ((ExtensionId, CommandId) 昇順)
+    orderedEntries :: [(ShortcutTarget, ShortcutOverride)]
+    orderedEntries = sortOn fst (Map.toList baseFiltered)
+
+    -- 既定のまま残っている標準操作のキー集合を先に予約し、
+    -- カスタム割り当てが未変更標準操作と無断重複しないように保護する。
+    reservedDefaultChords :: Set KeyChord
+    reservedDefaultChords = Set.fromList
+        [ c
+        | scId <- [minBound .. maxBound]
+        , Map.notMember (TargetBuiltin scId) baseFiltered
+        , c <- defaultKeyChords platform scId
+        ]
+
+    acceptEntry ::
+           (Set KeyChord, CustomShortcutMap)
+        -> (ShortcutTarget, ShortcutOverride)
+        -> (Set KeyChord, CustomShortcutMap)
+    acceptEntry (usedChords, accMap) (target, ov) = case ov of
+        OverrideDisabled ->
+            (usedChords, Map.insert target OverrideDisabled accMap)
+        OverrideChord c
+            | Set.notMember c usedChords ->
+                (Set.insert c usedChords, Map.insert target (OverrideChord c) accMap)
+            | otherwise -> case target of
+                TargetExtension{} ->
+                    (usedChords, accMap)
+                TargetBuiltin scId ->
+                    let defChords :: [KeyChord]
+                        defChords = defaultKeyChords platform scId
+                    in  if all (`Set.notMember` usedChords) defChords
+                            then (foldl' (flip Set.insert) usedChords defChords, accMap)
+                            else (usedChords, Map.insert target OverrideDisabled accMap)
+
+-- | JS 側ディスパッチテーブルおよび動的 CodeMirror @guardKeymap@ 用のペイロードを構築する。
+-- @enabledExtCmds@ には現在有効化されている拡張のコマンド @(extId, cmdId, markdownOnly)@ を渡す。
+buildShortcutSyncEntries ::
+       ShortcutPlatform
+    -> CustomShortcutMap
+    -> [(ExtensionId, CommandId, Bool)]
+    -> ([ShortcutSyncBinding], [Text])
+buildShortcutSyncEntries platform customMap enabledExtCmds =
+    let (bindingsRev, guardRev, _) = foldl' step ([], [], Set.empty) allCandidates
+    in  (reverse bindingsRev, reverse guardRev)
+  where
+    builtinCandidates :: [(ShortcutTarget, Bool, [KeyChord])]
+    builtinCandidates =
+        [ (TargetBuiltin scId, False, effectiveKeyChords platform customMap (TargetBuiltin scId))
+        | scId <- [minBound .. maxBound]
+        ]
+
+    extensionCandidates :: [(ShortcutTarget, Bool, [KeyChord])]
+    extensionCandidates =
+        [ (TargetExtension extId cmdId, mdOnly, effectiveKeyChords platform customMap (TargetExtension extId cmdId))
+        | (extId, cmdId, mdOnly) <- sortOn (\ (e, c, _) -> (e, c)) enabledExtCmds
+        ]
+
+    allCandidates :: [(ShortcutTarget, Bool, [KeyChord])]
+    allCandidates = builtinCandidates <> extensionCandidates
+
+    step ::
+           ([ShortcutSyncBinding], [Text], Set Text)
+        -> (ShortcutTarget, Bool, [KeyChord])
+        -> ([ShortcutSyncBinding], [Text], Set Text)
+    step acc (target, mdOnly, chords) =
+        foldl' (addOne target mdOnly) acc chords
+
+    addOne ::
+           ShortcutTarget
+        -> Bool
+        -> ([ShortcutSyncBinding], [Text], Set Text)
+        -> KeyChord
+        -> ([ShortcutSyncBinding], [Text], Set Text)
+    addOne target mdOnly (bAcc, gAcc, seenChords) chord =
+        let chordTxt :: Text
+            chordTxt = encodeKeyChord chord
+        in  if Set.member chordTxt seenChords
+                then (bAcc, gAcc, seenChords)
+                else
+                    let binding :: ShortcutSyncBinding
+                        binding = ShortcutSyncBinding
+                            { chord        = chordTxt
+                            , actionTarget = encodeShortcutTarget target
+                            , markdownOnly = mdOnly
+                            }
+                        cmKey :: Text
+                        cmKey = formatKeyChordCodeMirror platform chord
+                    in  (binding : bAcc, cmKey : gAcc, Set.insert chordTxt seenChords)
+
+-- | 指定プラットフォームにおける既定の代表的な 1 つのショートカット表記を返す。
+shortcutPrimaryKey :: ShortcutPlatform -> ShortcutId -> Text
+shortcutPrimaryKey platform scId =
+    fromMaybe "" (effectivePrimaryKey platform Map.empty scId)
+
+-- | 指定プラットフォームで受け付ける既定の全ショートカットキー表記 (先頭が主キー) を返す。
 shortcutKeyBindings :: ShortcutPlatform -> ShortcutId -> [Text]
-shortcutKeyBindings PlatformStandard scId = case scId of
-    ScSave           -> ["Ctrl+S"]
-    ScUndo           -> ["Ctrl+Z"]
-    ScRedo           -> ["Ctrl+Y", "Ctrl+Shift+Z"]
-    ScFind           -> ["Ctrl+F"]
-    ScReplace        -> ["Ctrl+H"]
-    ScFindNext       -> ["F3", "Ctrl+G"]
-    ScFindPrevious   -> ["Shift+F3", "Ctrl+Shift+G"]
-    ScBold           -> ["Ctrl+B"]
-    ScItalic         -> ["Ctrl+I"]
-    ScStrikethrough  -> ["Alt+Shift+5", "Ctrl+Shift+X"]
-    ScInlineCode     -> ["Ctrl+E"]
-    ScLink           -> ["Ctrl+K"]
-    ScNormalText     -> ["Ctrl+Alt+0"]
-    ScHeading1       -> ["Ctrl+Alt+1"]
-    ScHeading2       -> ["Ctrl+Alt+2"]
-    ScHeading3       -> ["Ctrl+Alt+3"]
-    ScHeading4       -> ["Ctrl+Alt+4"]
-    ScHeading5       -> ["Ctrl+Alt+5"]
-    ScHeading6       -> ["Ctrl+Alt+6"]
-    ScOrderedList    -> ["Ctrl+Shift+7"]
-    ScBulletList     -> ["Ctrl+Shift+8"]
-    ScChecklist      -> ["Ctrl+Shift+9"]
-    ScBlockquote     -> ["Ctrl+Shift+."]
-    ScIndentMore     -> ["Tab", "Ctrl+]"]
-    ScIndentLess     -> ["Shift+Tab", "Ctrl+["]
-    ScRuby           -> ["Ctrl+Alt+R"]
-    ScBouten         -> ["Ctrl+Alt+D"]
-    ScTogglePreview  -> ["Ctrl+Alt+P"]
-    ScCommandPalette -> ["Ctrl+Shift+P"]
-    ScShortcutsHelp  -> ["Ctrl+/"]
-shortcutKeyBindings PlatformMac scId = case scId of
-    ScSave           -> ["⌘S"]
-    ScUndo           -> ["⌘Z"]
-    ScRedo           -> ["⌘⇧Z", "⌘Y"]
-    ScFind           -> ["⌘F"]
-    ScReplace        -> ["⌘⌥F", "⌘⇧H"]
-    ScFindNext       -> ["⌘G", "F3"]
-    ScFindPrevious   -> ["⌘⇧G", "⇧F3"]
-    ScBold           -> ["⌘B"]
-    ScItalic         -> ["⌘I"]
-    ScStrikethrough  -> ["⌘⇧X"]
-    ScInlineCode     -> ["⌘E"]
-    ScLink           -> ["⌘K"]
-    ScNormalText     -> ["⌘⌥0"]
-    ScHeading1       -> ["⌘⌥1"]
-    ScHeading2       -> ["⌘⌥2"]
-    ScHeading3       -> ["⌘⌥3"]
-    ScHeading4       -> ["⌘⌥4"]
-    ScHeading5       -> ["⌘⌥5"]
-    ScHeading6       -> ["⌘⌥6"]
-    ScOrderedList    -> ["⌘⇧7"]
-    ScBulletList     -> ["⌘⇧8"]
-    ScChecklist      -> ["⌘⇧9"]
-    ScBlockquote     -> ["⌘⇧."]
-    ScIndentMore     -> ["Tab", "⌘]"]
-    ScIndentLess     -> ["⇧Tab", "⌘["]
-    ScRuby           -> ["⌘⌥R"]
-    ScBouten         -> ["⌘⌥D"]
-    ScTogglePreview  -> ["⌘⌥P"]
-    ScCommandPalette -> ["⌘⇧P"]
-    ScShortcutsHelp  -> ["⌘/"]
+shortcutKeyBindings platform =
+    effectiveShortcutDisplayKeys platform Map.empty
 
 -- | カテゴリ識別子に対応するローカライズ済み見出しを返す。
 shortcutCategoryLabel :: UiMessages -> ShortcutCategory -> Text
@@ -222,26 +828,64 @@ shortcutCategoryLabel msgs cat = case cat of
     ShortcutCatRuby      -> msgs.shortcutsCatRuby
     ShortcutCatViewTools -> msgs.shortcutsCatViewTools
 
--- | ボタンの @title@ ツールチップ用に「操作名 (ショートカットキー)」形式へ整形する。
--- @aria-label@ や表示テキストの互換を保つため、ツールチップ専用の補助として使用する。
+-- | 既定ショートカットでボタンの @title@ ツールチップを「操作名 (ショートカットキー)」形式へ整形する。
 formatTitleWithShortcut :: ShortcutPlatform -> Text -> ShortcutId -> Text
-formatTitleWithShortcut platform baseLabel scId =
-    baseLabel <> " (" <> shortcutPrimaryKey platform scId <> ")"
+formatTitleWithShortcut platform =
+    formatTitleWithCustomShortcut platform Map.empty
 
--- | プラットフォームに応じたエディタ本文プレースホルダー文言を組み立てる。
+-- | カスタム設定を反映してボタンの @title@ ツールチップを整形する。
+-- 対象操作が無効化されている場合は空括弧を付けずベースラベルのみを返す。
+formatTitleWithCustomShortcut ::
+       ShortcutPlatform
+    -> CustomShortcutMap
+    -> Text
+    -> ShortcutId
+    -> Text
+formatTitleWithCustomShortcut platform customMap baseLabel scId =
+    case effectivePrimaryKey platform customMap scId of
+        Nothing  -> baseLabel
+        Just key -> baseLabel <> " (" <> key <> ")"
+
+-- | プラットフォームに応じた既定のエディタ本文プレースホルダー文言を組み立てる。
 formatEditorPlaceholder :: UiMessages -> ShortcutPlatform -> Text
 formatEditorPlaceholder msgs platform =
-    msgs.editorPlaceholderPrefix
-        <> shortcutPrimaryKey platform ScSave
-        <> msgs.editorPlaceholderSaveSuffix
-        <> shortcutPrimaryKey platform ScFind
-        <> msgs.editorPlaceholderFindSuffix
-        <> shortcutPrimaryKey platform ScShortcutsHelp
-        <> msgs.editorPlaceholderHelpSuffix
+    formatEditorPlaceholderWithCustom msgs platform Map.empty
 
--- | ショートカット一覧ヘルプモーダル描画用のカテゴリ別カタログを返す。
+-- | カスタム設定を反映したエディタ本文プレースホルダー文言を組み立てる。
+-- 無効化された操作の案内片は省略し、すべて無効化されている場合は基本入力案内のみへ安全にフォールバックする。
+formatEditorPlaceholderWithCustom ::
+       UiMessages
+    -> ShortcutPlatform
+    -> CustomShortcutMap
+    -> Text
+formatEditorPlaceholderWithCustom msgs platform customMap =
+    case pieces of
+        [] -> msgs.editorPlaceholderPlain
+        ps ->
+            msgs.editorPlaceholderPlain
+                <> msgs.editorPlaceholderOpenParen
+                <> Txt.intercalate msgs.editorPlaceholderSep ps
+                <> msgs.editorPlaceholderCloseParen
+  where
+    pieces :: [Text]
+    pieces = catMaybes
+        [ fmap (<> msgs.editorPlaceholderSaveAction) (effectivePrimaryKey platform customMap ScSave)
+        , fmap (<> msgs.editorPlaceholderFindAction) (effectivePrimaryKey platform customMap ScFind)
+        , fmap (<> msgs.editorPlaceholderHelpAction) (effectivePrimaryKey platform customMap ScShortcutsHelp)
+        ]
+
+-- | ショートカット一覧ヘルプモーダル描画用の既定カテゴリ別カタログを返す。
 shortcutCatalog :: UiMessages -> ShortcutPlatform -> [ShortcutSection]
 shortcutCatalog msgs platform =
+    shortcutCatalogWithCustom msgs platform Map.empty
+
+-- | カスタム設定を反映したショートカット一覧モーダル描画用のカテゴリ別カタログを返す。
+shortcutCatalogWithCustom ::
+       UiMessages
+    -> ShortcutPlatform
+    -> CustomShortcutMap
+    -> [ShortcutSection]
+shortcutCatalogWithCustom msgs platform customMap =
     [ mkSection ShortcutCatGeneral
         [ mkEntry ShortcutCatGeneral ScSave         msgs.shortcutLabelSave     Nothing
         , mkEntry ShortcutCatGeneral ScUndo         msgs.shortcutLabelUndo     Nothing
@@ -292,10 +936,119 @@ shortcutCatalog msgs platform =
         }
 
     mkEntry :: ShortcutCategory -> ShortcutId -> Text -> Maybe Text -> ShortcutEntry
-    mkEntry cat scId labelTxt mNote = ShortcutEntry
-        { shortcutId = scId
-        , category   = cat
-        , label      = labelTxt
-        , keys       = shortcutKeyBindings platform scId
-        , note       = mNote
-        }
+    mkEntry cat scId labelTxt mNote =
+        let target :: ShortcutTarget
+            target = TargetBuiltin scId
+
+            mOverride :: Maybe ShortcutOverride
+            mOverride = Map.lookup target customMap
+
+            fixed :: [Text]
+            fixed = fixedShortcutKeys platform scId
+
+            customizable :: [Text]
+            customizable = map (formatKeyChordDisplay platform) (effectiveKeyChords platform customMap target)
+        in  ShortcutEntry
+                { shortcutId       = scId
+                , category         = cat
+                , label            = labelTxt
+                , keys             = fixed <> customizable
+                , fixedKeys        = fixed
+                , customizableKeys = customizable
+                , isCustomized     = case mOverride of
+                    Nothing -> False
+                    Just _  -> True
+                , isDisabled       = mOverride == Just OverrideDisabled
+                , note             = mNote
+                }
+
+-- 内部補助関数群
+
+encodeKeyToken :: KeyToken -> Text
+encodeKeyToken (KeyLetter ch)              = Txt.singleton ch
+encodeKeyToken (KeyDigit d)                = Txt.pack (show d)
+encodeKeyToken (KeyFunction f)             = "F" <> Txt.pack (show f)
+encodeKeyToken (KeySymbol SymBracketLeft)  = "["
+encodeKeyToken (KeySymbol SymBracketRight) = "]"
+encodeKeyToken (KeySymbol SymSlash)        = "/"
+encodeKeyToken (KeySymbol SymPeriod)       = "."
+encodeKeyToken (KeySymbol SymComma)        = ","
+
+parseKeyToken :: Text -> Maybe KeyToken
+parseKeyToken raw = case Txt.strip raw of
+    "[" -> Just (KeySymbol SymBracketLeft)
+    "]" -> Just (KeySymbol SymBracketRight)
+    "/" -> Just (KeySymbol SymSlash)
+    "." -> Just (KeySymbol SymPeriod)
+    "," -> Just (KeySymbol SymComma)
+    t   -> case Txt.unpack t of
+        [ch]
+            | Char.isAsciiUpper ch || Char.isAsciiLower ch -> Just (KeyLetter (Char.toUpper ch))
+            | Char.isDigit ch                              -> Just (KeyDigit (Char.digitToInt ch))
+        ('F' : rest) -> parseFunctionNumber rest
+        ('f' : rest) -> parseFunctionNumber rest
+        _            -> Nothing
+  where
+    parseFunctionNumber :: String -> Maybe KeyToken
+    parseFunctionNumber digits = case digits of
+        "1"  -> Just (KeyFunction 1)
+        "2"  -> Just (KeyFunction 2)
+        "3"  -> Just (KeyFunction 3)
+        "4"  -> Just (KeyFunction 4)
+        "5"  -> Just (KeyFunction 5)
+        "6"  -> Just (KeyFunction 6)
+        "7"  -> Just (KeyFunction 7)
+        "8"  -> Just (KeyFunction 8)
+        "9"  -> Just (KeyFunction 9)
+        "10" -> Just (KeyFunction 10)
+        "11" -> Just (KeyFunction 11)
+        "12" -> Just (KeyFunction 12)
+        _    -> Nothing
+
+mkBare :: KeyToken -> KeyChord
+mkBare tok = KeyChord
+    { modPrimary = False
+    , altKey     = False
+    , shiftKey   = False
+    , keyToken   = tok
+    }
+
+mkShift :: KeyToken -> KeyChord
+mkShift tok = KeyChord
+    { modPrimary = False
+    , altKey     = False
+    , shiftKey   = True
+    , keyToken   = tok
+    }
+
+mkMod :: KeyToken -> KeyChord
+mkMod tok = KeyChord
+    { modPrimary = True
+    , altKey     = False
+    , shiftKey   = False
+    , keyToken   = tok
+    }
+
+mkModShift :: KeyToken -> KeyChord
+mkModShift tok = KeyChord
+    { modPrimary = True
+    , altKey     = False
+    , shiftKey   = True
+    , keyToken   = tok
+    }
+
+mkModAlt :: KeyToken -> KeyChord
+mkModAlt tok = KeyChord
+    { modPrimary = True
+    , altKey     = True
+    , shiftKey   = False
+    , keyToken   = tok
+    }
+
+mkAltShift :: KeyToken -> KeyChord
+mkAltShift tok = KeyChord
+    { modPrimary = False
+    , altKey     = True
+    , shiftKey   = True
+    , keyToken   = tok
+    }

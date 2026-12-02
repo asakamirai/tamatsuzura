@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "esbuild ./editor-entry.js --bundle --format=esm --minify --outfile=../../../dist/web/editor-bridge.js",
-    "test": "node --test ./markdown-edit.test.mjs"
+    "test": "node --test ./*.test.mjs"
   },
   "dependencies": {
     "@codemirror/commands": "^6.8.0",

@@ -1127,14 +1127,20 @@ data UiMessages = UiMessages
       -- ^ 字下げ・字上げショートカットのブラウザ予約キー代替注記
     , shortcutNotePaletteFallback    :: !Text
       -- ^ コマンドパレットショートカットの代替起動注記
-    , editorPlaceholderPrefix        :: !Text
-      -- ^ 本文プレースホルダーの冒頭案内文言
-    , editorPlaceholderSaveSuffix    :: !Text
-      -- ^ 本文プレースホルダーの保存キー後ろ文言
-    , editorPlaceholderFindSuffix    :: !Text
-      -- ^ 本文プレースホルダーの検索キー後ろ文言
-    , editorPlaceholderHelpSuffix    :: !Text
-      -- ^ 本文プレースホルダーのヘルプキー後ろ文言
+    , editorPlaceholderPlain         :: !Text
+      -- ^ 本文プレースホルダーの基本文言 (ショートカット案内なしフォールバック)
+    , editorPlaceholderOpenParen     :: !Text
+      -- ^ 本文プレースホルダーのショートカット案内開始括弧
+    , editorPlaceholderCloseParen    :: !Text
+      -- ^ 本文プレースホルダーのショートカット案内終了括弧
+    , editorPlaceholderSep           :: !Text
+      -- ^ 本文プレースホルダーのショートカット案内区切り
+    , editorPlaceholderSaveAction    :: !Text
+      -- ^ 本文プレースホルダーの保存キー後ろ文言 (区切りなし)
+    , editorPlaceholderFindAction    :: !Text
+      -- ^ 本文プレースホルダーの検索キー後ろ文言 (区切りなし)
+    , editorPlaceholderHelpAction    :: !Text
+      -- ^ 本文プレースホルダーのヘルプキー後ろ文言 (括弧なし)
     } deriving (Eq, Show)
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -1679,10 +1685,13 @@ jaMessages = UiMessages
     , shortcutLabelShortcutsHelp     = "ショートカット一覧を表示"
     , shortcutNoteIndentFallback     = "ブラウザの戻る／進むと競合する場合は Tab / Shift+Tab を利用してください。"
     , shortcutNotePaletteFallback    = "ブラウザ側ショートカットと競合する場合はツールバーの「コマンド」ボタンから開けます。"
-    , editorPlaceholderPrefix        = "ここに本文を入力してください（"
-    , editorPlaceholderSaveSuffix    = " で保存 / "
-    , editorPlaceholderFindSuffix    = " で検索 / "
-    , editorPlaceholderHelpSuffix    = " でショートカット一覧）"
+    , editorPlaceholderPlain         = "ここに本文を入力してください"
+    , editorPlaceholderOpenParen     = "（"
+    , editorPlaceholderCloseParen    = "）"
+    , editorPlaceholderSep           = " / "
+    , editorPlaceholderSaveAction    = " で保存"
+    , editorPlaceholderFindAction    = " で検索"
+    , editorPlaceholderHelpAction    = " でショートカット一覧"
     }
 
 -- | 文書フォーマットをユーザー向け表示文字列へ変換する。
