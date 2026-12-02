@@ -539,15 +539,10 @@ class TamaTsuzuraEditorManager {
       Boolean(payload.autoFocus) && !payload.readOnly && !isCoarseNow && !isNarrowNow && !hasActiveModal;
 
     if (shouldAutoFocus) {
-      try {
-        if (this.view.contentDOM && typeof this.view.contentDOM.focus === "function") {
-          this.view.contentDOM.focus({ preventScroll: true });
-        } else {
-          this.view.focus();
-        }
-      } catch (_focusErr) {
-        this.view.focus();
-      }
+      // Always use CodeMirror's view.focus() rather than raw contentDOM.focus() so
+      // DOMObserver ignores the transient browser selection and docView.updateSelection()
+      // synchronizes the restored caret cleanly without preventScroll regressions.
+      this.view.focus();
     }
 
     const settleRestoreState = (extraFrame) => {
