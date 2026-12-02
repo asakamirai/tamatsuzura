@@ -165,6 +165,7 @@ import           TamaTsuzura.Client.App
     , defaultPreviewRenderLimit
     , defaultRevBodyDisplayLimit
     , mergeDraftAfterSave
+    , nextEditorViewModeForToggle
     , parseDisplayNameInput
     , parseFolderInput
     , parseTagsInput
@@ -2432,7 +2433,7 @@ spec = do
             thumbSlice `shouldSatisfy` Txt.isInfixOf "tt-undo-redo-pair"
             thumbSlice `shouldSatisfy` Txt.isInfixOf "aria-label=\"戻す\""
             thumbSlice `shouldSatisfy` Txt.isInfixOf "aria-label=\"やり直す\""
-            thumbSlice `shouldSatisfy` Txt.isInfixOf "tt-save-btn\" aria-label=\"保存\" title=\"保存\" data-keep-editor-focus=\"true\""
+            thumbSlice `shouldSatisfy` Txt.isInfixOf "tt-save-btn\" aria-label=\"保存\" title=\"保存 (Ctrl+S)\" data-keep-editor-focus=\"true\""
             thumbSlice `shouldSatisfy` (not . Txt.isInfixOf "aria-label=\"一覧へ\"")
 
             -- 2. Narrow bottom-left sets bottom-left class and keeps accessory-ready
@@ -10787,6 +10788,235 @@ spec = do
             emitted `shouldSatisfy` elem (PlatformDetected PlatformMac)
             (stMac, _) <- runUpdateStep macEnv (PlatformDetected PlatformMac) stAfterInit
             stMac.shortcutPlatform `shouldBe` PlatformMac
+
+    describe "M30 Phase 2: Shortcut transitions, helper-bar commands, help modal, and OS-aware tooltips" $ do
+        it "cycles Edit/Split/Preview cleanly on EvtTogglePreview across wide/narrow viewports and guards plain-text/panels" $ do
+            -- Pure transition table
+            nextEditorViewModeForToggle False FormatMarkdown ModeEdit `shouldBe` ModeSplit
+            nextEditorViewModeForToggle False FormatMarkdown ModeSplit `shouldBe` ModePreview
+            nextEditorViewModeForToggle False FormatMarkdown ModePreview `shouldBe` ModeEdit
+            nextEditorViewModeForToggle True FormatMarkdown ModeEdit `shouldBe` ModePreview
+            nextEditorViewModeForToggle True FormatMarkdown ModePreview `shouldBe` ModeEdit
+            nextEditorViewModeForToggle False FormatPlainText ModeEdit `shouldBe` ModeEdit
+
+            (env, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
+            authSt <- mkAuthenticatedState
+            docMd  <- mkSampleDocument "doc-m30-preview" "Preview Doc"
+            let baseSt :: ClientState
+                baseSt = authSt
+                    { selectedDocument = Just docMd
+                    , draft            = draftFromDocument docMd
+                    , editorViewMode   = ModeEdit
+                    , searchPanel      = mkTestSearchPanel "test" 1 1 Nothing
+                    }
+            -- Wide viewport: Edit -> Split -> Preview (clears search) -> Edit
+            (s1, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) baseSt
+            s1.editorViewMode `shouldBe` ModeSplit
+            s1.searchPanel.isOpen `shouldBe` True
+            (s2, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) s1
+            s2.editorViewMode `shouldBe` ModePreview
+            s2.searchPanel.isOpen `shouldBe` False
+            cmdsAfterPreview <- readIORef cmdRef
+            cmdsAfterPreview `shouldSatisfy` elem CmdClearSearch
+            (s3, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) s2
+            s3.editorViewMode `shouldBe` ModeEdit
+            -- Returning from ModePreview -> ModeEdit on desktop sends CmdFocus for keyboard continuity
+            cmdsAfterReturn <- readIORef cmdRef
+            cmdsAfterReturn `shouldSatisfy` elem CmdFocus
+
+            -- Narrow viewport: Edit <-> Preview directly without CmdFocus (no unwanted soft keyboard)
+            writeIORef cmdRef []
+            (sn1, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) (baseSt { isNarrowViewport = True, mobilePane = PaneEditor })
+            sn1.editorViewMode `shouldBe` ModePreview
+            (sn2, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) sn1
+            sn2.editorViewMode `shouldBe` ModeEdit
+            narrowCmds <- readIORef cmdRef
+            narrowCmds `shouldNotSatisfy` elem CmdFocus
+
+            -- Narrow PaneList (hidden editor shell) guards EvtTogglePreview and EvtOpenCommandPalette
+            (sListPrev, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) (baseSt { isNarrowViewport = True, mobilePane = PaneList })
+            sListPrev.editorViewMode `shouldBe` ModeEdit
+            (sListPal, _) <- runUpdateStep env (EditorEventReceived EvtOpenCommandPalette) (baseSt { isNarrowViewport = True, mobilePane = PaneList })
+            sListPal.commandPaletteOpen `shouldBe` False
+
+            -- Trashed (read-only) Markdown document can still toggle preview (and does not CmdFocus on return)
+            let trashedDoc :: Document
+                trashedDoc = withDocDeletedAt (Just sampleUtcTime) docMd
+            (sr1, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) (baseSt { selectedDocument = Just trashedDoc })
+            sr1.editorViewMode `shouldBe` ModeSplit
+
+            -- Plain text, history panel, and extensions panel ignore EvtTogglePreview
+            let plainSt :: ClientState
+                plainSt = baseSt { draft = withDraftFormat FormatPlainText baseSt.draft }
+            (sp1, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) plainSt
+            sp1.editorViewMode `shouldBe` ModeEdit
+            (sh1, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) (baseSt { revisionHistory = baseSt.revisionHistory { isHistoryOpen = True } })
+            sh1.editorViewMode `shouldBe` ModeEdit
+            (se1, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) (baseSt { extensionsPanelOpen = True })
+            se1.editorViewMode `shouldBe` ModeEdit
+
+            -- Pending debounced editor body is flushed before EvtTogglePreview updates preview cache
+            let pendingBody :: PendingEditorBody
+                pendingBody = PendingEditorBody
+                    { body        = "# Flushed Heading"
+                    , stats       = computeTextStats "# Flushed Heading"
+                    , docId       = Just (toText docMd.id)
+                    , syncVersion = Just baseSt.editorSyncVersion
+                    }
+                flushEnv :: ClientEnv
+                flushEnv = env { consumePendingBody = pure (Just pendingBody) }
+            (sFlushed, _) <- runActionQueue flushEnv
+                [ EditorEventReceived EvtTogglePreview ]
+                (baseSt { hasPendingEditorBody = True, editorViewMode = ModeSplit })
+            sFlushed.editorViewMode `shouldBe` ModePreview
+            toText sFlushed.draft.body `shouldBe` "# Flushed Heading"
+            sFlushed.cachedPreviewSource `shouldBe` "# Flushed Heading"
+
+        it "dispatches smart Markdown helper commands only when editable Markdown is active" $ do
+            (env, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
+            authSt <- mkAuthenticatedState
+            docMd  <- mkSampleDocument "doc-m30-helper" "Helper Doc"
+            let mdSt :: ClientState
+                mdSt = authSt
+                    { selectedDocument = Just docMd
+                    , draft            = draftFromDocument docMd
+                    , editorViewMode   = ModeEdit
+                    }
+            _ <- runActionQueue env
+                [ ToggleInlineFormat InlineFmtBold
+                , SetHeadingLevel Heading2
+                , ToggleListFormat ListChecklist
+                , ToggleBlockquote
+                , InsertLinkSnippet
+                ]
+                mdSt
+            cmds <- readIORef cmdRef
+            cmds `shouldBe`
+                [ CmdToggleInlineFormat InlineFmtBold
+                , CmdSetHeadingLevel Heading2
+                , CmdToggleListFormat ListChecklist
+                , CmdToggleBlockquote
+                , CmdInsertLink
+                ]
+
+            -- Guarded in plain text, ModePreview, and trashed read-only documents
+            writeIORef cmdRef []
+            _ <- runUpdateStep env (ToggleInlineFormat InlineFmtBold) (mdSt { draft = withDraftFormat FormatPlainText mdSt.draft })
+            _ <- runUpdateStep env (SetHeadingLevel Heading1) (mdSt { editorViewMode = ModePreview })
+            _ <- runUpdateStep env InsertLinkSnippet (mdSt { selectedDocument = Just (withDocDeletedAt (Just sampleUtcTime) docMd) })
+            guardedCmds <- readIORef cmdRef
+            guardedCmds `shouldBe` []
+
+        it "toggles shortcuts help modal when authenticated (even with no document selected) and coordinates with other modals" $ do
+            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
+            -- Unauthenticated ignores shortcut help toggle
+            let unauthSt :: ClientState
+                unauthSt = initialClientState bundledExtensions
+            (su, _) <- runUpdateStep env (EditorEventReceived EvtOpenShortcutsHelp) unauthSt
+            su.shortcutsModalOpen `shouldBe` False
+
+            -- Authenticated with no document selected can open and close via Mod+/ and CloseShortcutsModal
+            authSt <- mkAuthenticatedState
+            (sOpen, _) <- runUpdateStep env (EditorEventReceived EvtOpenShortcutsHelp) authSt
+            sOpen.shortcutsModalOpen `shouldBe` True
+            (sClosed, _) <- runUpdateStep env (EditorEventReceived EvtOpenShortcutsHelp) sOpen
+            sClosed.shortcutsModalOpen `shouldBe` False
+            (sBtnOpen, _) <- runUpdateStep env ToggleShortcutsModal sClosed
+            sBtnOpen.shortcutsModalOpen `shouldBe` True
+            (sBtnClosed, _) <- runUpdateStep env CloseShortcutsModal sBtnOpen
+            sBtnClosed.shortcutsModalOpen `shouldBe` False
+
+            -- Opening shortcuts modal closes command palette & export modal and suppresses editor auto-focus
+            docMd <- mkSampleDocument "doc-m30-modal" "Modal Doc"
+            let docSt :: ClientState
+                docSt = authSt
+                    { selectedDocument   = Just docMd
+                    , draft              = draftFromDocument docMd
+                    , commandPaletteOpen = True
+                    , exportModalOpen    = True
+                    }
+            (sExcl, _) <- runUpdateStep env ToggleShortcutsModal docSt
+            sExcl.shortcutsModalOpen `shouldBe` True
+            sExcl.commandPaletteOpen `shouldBe` False
+            sExcl.exportModalOpen `shouldBe` False
+            shouldAutoFocusEditorOnOpen sExcl `shouldBe` False
+
+            -- Reverse exclusion: opening command palette, export modal, or navigating via BrowserPopState closes shortcuts modal
+            (sPal, _) <- runUpdateStep env ToggleCommandPalette sExcl
+            sPal.commandPaletteOpen `shouldBe` True
+            sPal.shortcutsModalOpen `shouldBe` False
+            (sEvtPal, _) <- runUpdateStep env (EditorEventReceived EvtOpenCommandPalette) sExcl
+            sEvtPal.commandPaletteOpen `shouldBe` True
+            sEvtPal.shortcutsModalOpen `shouldBe` False
+            (sExp, _) <- runUpdateStep env OpenExportModal sExcl
+            sExp.exportModalOpen `shouldBe` True
+            sExp.shortcutsModalOpen `shouldBe` False
+            (sPopClean, _) <- runUpdateStep env (BrowserPopState "/") sExcl
+            sPopClean.shortcutsModalOpen `shouldBe` False
+            let dirtyHelpSt :: ClientState
+                dirtyHelpSt = sExcl { draftBodyDirty = True }
+            (sPopDirty, _) <- runUpdateStep env (BrowserPopState "/") dirtyHelpSt
+            sPopDirty.shortcutsModalOpen `shouldBe` False
+            isJust sPopDirty.pendingNavigation `shouldBe` True
+
+            -- Blocking modals (e.g. account settings / confirm empty trash) suppress opening shortcuts help
+            let blockingSt :: ClientState
+                blockingSt = docSt { confirmEmptyTrash = True }
+            (sBlocked, _) <- runUpdateStep env (EditorEventReceived EvtOpenShortcutsHelp) blockingSt
+            sBlocked.shortcutsModalOpen `shouldBe` False
+
+            -- Logout / unauthenticated reset clears shortcutsModalOpen
+            let sLoggedOut :: ClientState
+                sLoggedOut = resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing sExcl
+            sLoggedOut.shortcutsModalOpen `shouldBe` False
+
+        it "renders OS-aware button titles without altering aria-label, OS-aware placeholder, and shortcuts help modal" $ do
+            authSt <- mkAuthenticatedState
+            docMd  <- mkSampleDocument "doc-m30-view" "View Doc"
+            let stdSt :: ClientState
+                stdSt = authSt
+                    { selectedDocument   = Just docMd
+                    , draft              = draftFromDocument docMd
+                    , shortcutPlatform   = PlatformStandard
+                    , shortcutsModalOpen = True
+                    }
+                macSt :: ClientState
+                macSt = stdSt { shortcutPlatform = PlatformMac }
+
+                stdHtml :: Text
+                stdHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stdSt (viewClient jaMessages stdSt)))
+                macHtml :: Text
+                macHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () macSt (viewClient jaMessages macSt)))
+
+            -- Button titles carry OS shortcut hints while aria-label stays unchanged for E2E/a11y parity
+            Txt.isInfixOf "aria-label=\"保存\"" stdHtml `shouldBe` True
+            Txt.isInfixOf "title=\"保存 (Ctrl+S)\"" stdHtml `shouldBe` True
+            Txt.isInfixOf "aria-label=\"戻す\"" stdHtml `shouldBe` True
+            Txt.isInfixOf "title=\"戻す (Ctrl+Z)\"" stdHtml `shouldBe` True
+            Txt.isInfixOf "title=\"太字 (Ctrl+B)\"" stdHtml `shouldBe` True
+            Txt.isInfixOf "title=\"リンク (Ctrl+K)\"" stdHtml `shouldBe` True
+            Txt.isInfixOf "title=\"コマンド (Ctrl+Shift+P)\"" stdHtml `shouldBe` True
+            Txt.isInfixOf "title=\"ショートカット (Ctrl+/)\"" stdHtml `shouldBe` True
+
+            Txt.isInfixOf "title=\"保存 (⌘S)\"" macHtml `shouldBe` True
+            Txt.isInfixOf "title=\"太字 (⌘B)\"" macHtml `shouldBe` True
+            Txt.isInfixOf "title=\"リンク (⌘K)\"" macHtml `shouldBe` True
+            Txt.isInfixOf "title=\"コマンド (⌘⇧P)\"" macHtml `shouldBe` True
+            Txt.isInfixOf "title=\"ショートカット (⌘/)\"" macHtml `shouldBe` True
+
+            -- Shortcuts help modal renders catalog, <kbd> elements, and data-modal-close
+            Txt.isInfixOf "tt-shortcuts-modal" stdHtml `shouldBe` True
+            Txt.isInfixOf "<kbd class=\"tt-kbd\">Ctrl+K</kbd>" stdHtml `shouldBe` True
+            Txt.isInfixOf "<kbd class=\"tt-kbd\">Ctrl+Shift+P</kbd>" stdHtml `shouldBe` True
+            Txt.isInfixOf "<kbd class=\"tt-kbd\">⌘K</kbd>" macHtml `shouldBe` True
+            Txt.isInfixOf "<kbd class=\"tt-kbd\">⌘⇧P</kbd>" macHtml `shouldBe` True
+            Txt.isInfixOf "data-modal-close=\"true\"" stdHtml `shouldBe` True
+
+            -- EditorSyncPayload placeholder reflects shortcutPlatform
+            fmap (.placeholder) (buildEditorSyncPayloadForOpen jaMessages False stdSt)
+                `shouldSatisfy` maybe False (Txt.isInfixOf "Ctrl+S")
+            fmap (.placeholder) (buildEditorSyncPayloadForOpen jaMessages False macSt)
+                `shouldSatisfy` maybe False (Txt.isInfixOf "⌘S")
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

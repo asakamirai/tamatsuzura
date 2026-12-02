@@ -1678,6 +1678,140 @@ body {
   color: var(--tt-muted);
 }
 
+/* Keyboard shortcuts help modal (M30) */
+.tt-shortcuts-modal {
+  width: min(760px, 94vw);
+  max-width: 760px;
+  max-height: 84vh;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.tt-shortcuts-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-shrink: 0;
+}
+
+.tt-shortcuts-header .tt-modal-title {
+  margin: 0;
+}
+
+.tt-shortcuts-subtitle {
+  margin: 0;
+  font-size: 0.84rem;
+  line-height: 1.5;
+  flex-shrink: 0;
+}
+
+.tt-shortcuts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 0.15rem;
+}
+
+.tt-shortcuts-section {
+  border: 1px solid var(--tt-border);
+  border-radius: 8px;
+  padding: 0.7rem 0.8rem;
+  background: var(--tt-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.tt-shortcuts-section-title {
+  margin: 0;
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--tt-text);
+  padding-bottom: 0.3rem;
+  border-bottom: 1px solid var(--tt-border);
+}
+
+.tt-shortcuts-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.38rem;
+}
+
+.tt-shortcuts-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.tt-shortcuts-row-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.5rem;
+}
+
+.tt-shortcuts-label {
+  font-size: 0.82rem;
+  color: var(--tt-text);
+}
+
+.tt-shortcuts-keys {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.25rem;
+  max-width: 100%;
+}
+
+.tt-kbd {
+  display: inline-block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.74rem;
+  line-height: 1.2;
+  padding: 0.16rem 0.42rem;
+  border-radius: 5px;
+  border: 1px solid var(--tt-border);
+  border-bottom-width: 2px;
+  background: var(--tt-surface);
+  color: var(--tt-text);
+  white-space: nowrap;
+}
+
+.tt-shortcuts-key-sep {
+  font-size: 0.72rem;
+  color: var(--tt-muted);
+}
+
+.tt-shortcuts-row-note {
+  font-size: 0.73rem;
+  color: var(--tt-muted);
+  line-height: 1.35;
+}
+
+.tt-shortcuts-footer-note {
+  margin: 0;
+  font-size: 0.76rem;
+  color: var(--tt-muted);
+  line-height: 1.45;
+  flex-shrink: 0;
+}
+
+@media (max-width: 767px) {
+  .tt-shortcuts-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* Offline / Sync status badges & conflict cards */
 .tt-badge-offline {
   background: var(--tt-warn-bg);
@@ -2151,7 +2285,8 @@ body {
   .tt-modal-card.tt-command-palette,
   .tt-modal-card.tt-account-modal,
   .tt-modal-card.tt-export-modal,
-  .tt-modal-card.tt-merge-modal {
+  .tt-modal-card.tt-merge-modal,
+  .tt-modal-card.tt-shortcuts-modal {
     max-height: calc(var(--tt-viewport-height, 100dvh) - 2rem);
   }
 

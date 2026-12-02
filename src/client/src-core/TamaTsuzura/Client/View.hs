@@ -56,7 +56,12 @@ import           TamaTsuzura.Client.App
     , isMobileBottomToolbarActive
     )
 import           TamaTsuzura.Client.DraftStorage (DraftSyncState(..), StoredDraft(..))
-import           TamaTsuzura.Client.EditorBridge (EditorStats(..))
+import           TamaTsuzura.Client.EditorBridge
+    ( EditorStats(..)
+    , HeadingLevel(..)
+    , InlineFormatKind(..)
+    , ListFormatKind(..)
+    )
 import           TamaTsuzura.Client.FileTransfer
     ( ExportBoutenOption(..)
     , ExportConversionOptions(..)
@@ -89,6 +94,14 @@ import           TamaTsuzura.Client.OfflineSync
     , computeSyncStatus
     , isLocalDocumentId
     , isMergeableConflict
+    )
+import           TamaTsuzura.Client.Shortcuts
+    ( ShortcutEntry(..)
+    , ShortcutId(..)
+    , ShortcutPlatform
+    , ShortcutSection(..)
+    , formatTitleWithShortcut
+    , shortcutCatalog
     )
 import           TamaTsuzura.Common.Api
     ( DocumentSortOrder(..)
@@ -564,6 +577,14 @@ viewHeader msgs state =
             , HE.onClick ToggleExtensionsPanel
             ]
             [ text (ms msgs.actionExtensionsToggle) ]
+        , H.button_
+            [ HP.type_ "button"
+            , HP.class_ (if state.shortcutsModalOpen then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact")
+            , HP.title_ (ms (formatTitleWithShortcut state.shortcutPlatform msgs.actionShortcutsHelp ScShortcutsHelp))
+            , HP.aria_ "expanded" (if state.shortcutsModalOpen then "true" else "false")
+            , HE.onClick ToggleShortcutsModal
+            ]
+            [ text (ms msgs.actionShortcutsHelp) ]
         , H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
@@ -1372,7 +1393,7 @@ viewActiveEditor msgs state doc
 
     mdHelperBarSlot :: View () () ClientState ClientAction
     mdHelperBarSlot
-        | showMdHelper = viewMarkdownHelperBar msgs
+        | showMdHelper = viewMarkdownHelperBar msgs state.shortcutPlatform
         | otherwise    = H.div_ [ HP.class_ "tt-slot-empty" ] []
 
 viewDraftRecoveryBanner ::
@@ -1482,7 +1503,7 @@ viewEditorToolbar msgs state doc
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-undo-redo-btn"
               , HP.aria_ "label" (ms msgs.actionUndo)
-              , HP.title_ (ms msgs.actionUndo)
+              , HP.title_ (ms (formatTitleWithShortcut state.shortcutPlatform msgs.actionUndo ScUndo))
               , textProp "data-keep-editor-focus" "true"
               , HE.onClick EditorUndoClicked
               ] <> disabledAttr (readOnly || not state.canUndo)
@@ -1495,7 +1516,7 @@ viewEditorToolbar msgs state doc
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-undo-redo-btn"
               , HP.aria_ "label" (ms msgs.actionRedo)
-              , HP.title_ (ms msgs.actionRedo)
+              , HP.title_ (ms (formatTitleWithShortcut state.shortcutPlatform msgs.actionRedo ScRedo))
               , textProp "data-keep-editor-focus" "true"
               , HE.onClick EditorRedoClicked
               ] <> disabledAttr (readOnly || not state.canRedo)
@@ -1526,6 +1547,7 @@ viewEditorToolbar msgs state doc
                         ( [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ (ms searchBtnClass)
+                                  , HP.title_ (ms (formatTitleWithShortcut state.shortcutPlatform msgs.actionSearchToggle ScFind))
                                   , HE.onClick (ToggleSearchPanel False)
                                   ] <> disabledAttr (state.editorViewMode == ModePreview)
                                 )
@@ -1552,6 +1574,7 @@ viewEditorToolbar msgs state doc
                           , H.button_
                                 [ HP.type_ "button"
                                 , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                , HP.title_ (ms (formatTitleWithShortcut state.shortcutPlatform msgs.actionCommandPalette ScCommandPalette))
                                 , HE.onClick ToggleCommandPalette
                                 ]
                                 [ text (ms msgs.actionCommandPalette) ]
@@ -1716,7 +1739,7 @@ viewEditorToolbar msgs state doc
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-save-btn"
                           , HP.aria_ "label" (ms saveLabel)
-                          , HP.title_ (ms saveLabel)
+                          , HP.title_ (ms (formatTitleWithShortcut state.shortcutPlatform saveLabel ScSave))
                           , textProp "data-keep-editor-focus" "true"
                           , HE.onClick SaveCurrentDocument
                           ] <> disabledAttr (isSaving || not isDirty)
@@ -1756,7 +1779,7 @@ viewEditorToolbar msgs state doc
                 , HP.class_ (ms ("tt-mode-btn" <> activeClass <> extraClass))
                 , HP.role_ "tab"
                 , HP.aria_ "label" (ms labelText)
-                , HP.title_ (ms labelText)
+                , HP.title_ (ms (formatTitleWithShortcut state.shortcutPlatform labelText ScTogglePreview))
                 , HP.aria_ "selected" (if state.editorViewMode == mode then "true" else "false")
                 , HE.onClick (SetEditorViewMode mode)
                 ]
@@ -2516,53 +2539,36 @@ viewExtensionsPanel msgs state readOnly =
                     [ text (ms cmdLabel) ]
                 ]
 
-viewMarkdownHelperBar :: UiMessages -> View () () ClientState ClientAction
-viewMarkdownHelperBar msgs =
+viewMarkdownHelperBar :: UiMessages -> ShortcutPlatform -> View () () ClientState ClientAction
+viewMarkdownHelperBar msgs platform =
     H.div_
         [ HP.class_ "tt-md-helper-bar"
         , HP.role_ "toolbar"
         , HP.aria_ "label" (ms msgs.mdHelperBarAriaLabel)
         ]
-        [ snippetBtn msgs.mdHelperH1     "# "     ""    True
-        , snippetBtn msgs.mdHelperH2     "## "    ""    True
-        , snippetBtn msgs.mdHelperBold   "**"     "**"  False
-        , snippetBtn msgs.mdHelperItalic "*"      "*"   False
-        , snippetBtn msgs.mdHelperBullet "- "     ""    True
-        , snippetBtn msgs.mdHelperTask   "- [ ] " ""    True
-        , snippetBtn msgs.mdHelperCode   "`"      "`"   False
-        , snippetBtn msgs.mdHelperQuote  "> "     ""    True
-        , snippetBtn msgs.mdHelperLink   "["      "](https://)" False
-        , H.button_
-            [ HP.type_ "button"
-            , HP.class_ "tt-btn tt-btn-secondary tt-md-helper-btn"
-            , textProp "data-keep-editor-focus" "true"
-            , HE.onClick (ApplyRubySnippet "｜" "《" "》")
-            ]
-            [ text (ms msgs.mdHelperRuby) ]
-        , snippetBtn msgs.mdHelperBouten "《《"   "》》" False
-        , H.button_
-            [ HP.type_ "button"
-            , HP.class_ "tt-btn tt-btn-secondary tt-md-helper-btn"
-            , textProp "data-keep-editor-focus" "true"
-            , HE.onClick EditorIndentMore
-            ]
-            [ text (ms msgs.mdHelperIndent) ]
-        , H.button_
-            [ HP.type_ "button"
-            , HP.class_ "tt-btn tt-btn-secondary tt-md-helper-btn"
-            , textProp "data-keep-editor-focus" "true"
-            , HE.onClick EditorIndentLess
-            ]
-            [ text (ms msgs.mdHelperOutdent) ]
+        [ helperBtn msgs.mdHelperH1      ScHeading1   (SetHeadingLevel Heading1)
+        , helperBtn msgs.mdHelperH2      ScHeading2   (SetHeadingLevel Heading2)
+        , helperBtn msgs.mdHelperBold    ScBold       (ToggleInlineFormat InlineFmtBold)
+        , helperBtn msgs.mdHelperItalic  ScItalic     (ToggleInlineFormat InlineFmtItalic)
+        , helperBtn msgs.mdHelperBullet  ScBulletList (ToggleListFormat ListBullet)
+        , helperBtn msgs.mdHelperTask    ScChecklist  (ToggleListFormat ListChecklist)
+        , helperBtn msgs.mdHelperCode    ScInlineCode (ToggleInlineFormat InlineFmtCode)
+        , helperBtn msgs.mdHelperQuote   ScBlockquote ToggleBlockquote
+        , helperBtn msgs.mdHelperLink    ScLink       InsertLinkSnippet
+        , helperBtn msgs.mdHelperRuby    ScRuby       (ApplyRubySnippet "｜" "《" "》")
+        , helperBtn msgs.mdHelperBouten  ScBouten     (ToggleInlineFormat InlineFmtBouten)
+        , helperBtn msgs.mdHelperIndent  ScIndentMore EditorIndentMore
+        , helperBtn msgs.mdHelperOutdent ScIndentLess EditorIndentLess
         ]
   where
-    snippetBtn :: Text -> Text -> Text -> Bool -> View () () ClientState ClientAction
-    snippetBtn labelTxt prefix suffix isLinePrefix =
+    helperBtn :: Text -> ShortcutId -> ClientAction -> View () () ClientState ClientAction
+    helperBtn labelTxt scId act =
         H.button_
             [ HP.type_ "button"
             , HP.class_ "tt-btn tt-btn-secondary tt-md-helper-btn"
+            , HP.title_ (ms (formatTitleWithShortcut platform labelTxt scId))
             , textProp "data-keep-editor-focus" "true"
-            , HE.onClick (ApplyMarkdownSnippet prefix suffix isLinePrefix)
+            , HE.onClick act
             ]
             [ text (ms labelTxt) ]
 
@@ -2908,7 +2914,75 @@ viewModals msgs state = case state.authState of
             , if state.exportModalOpen && isJust state.selectedDocument
                 then viewExportModal msgs state.draft.format state.exportOptions
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
+            , if state.shortcutsModalOpen
+                then viewShortcutsHelpModal msgs state.shortcutPlatform
+                else H.div_ [ HP.class_ "tt-slot-empty" ] []
             ]
+
+viewShortcutsHelpModal ::
+       UiMessages
+    -> ShortcutPlatform
+    -> View () () ClientState ClientAction
+viewShortcutsHelpModal msgs platform =
+    H.div_
+        [ HP.class_ "tt-modal-backdrop"
+        , HP.role_ "dialog"
+        , HP.aria_ "modal" "true"
+        , HP.aria_ "label" (ms msgs.shortcutsModalTitle)
+        ]
+        [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseShortcutsModal ] []
+        , H.div_ [ HP.class_ "tt-modal-card tt-shortcuts-modal" ]
+            [ H.div_ [ HP.class_ "tt-shortcuts-header" ]
+                [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms msgs.shortcutsModalTitle) ]
+                , H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                    , textProp "data-modal-close" "true"
+                    , HE.onClick CloseShortcutsModal
+                    ]
+                    [ text (ms msgs.shortcutsModalClose) ]
+                ]
+            , H.p_ [ HP.class_ "tt-modal-body tt-shortcuts-subtitle" ]
+                [ text (ms msgs.shortcutsModalSubtitle) ]
+            , H.div_ [ HP.class_ "tt-shortcuts-grid" ]
+                (map renderSection (shortcutCatalog msgs platform))
+            , H.p_ [ HP.class_ "tt-shortcuts-footer-note" ]
+                [ text (ms msgs.shortcutsBrowserReservedNote) ]
+            ]
+        ]
+  where
+    renderSection :: ShortcutSection -> View () () ClientState ClientAction
+    renderSection sec =
+        H.section_ [ HP.class_ "tt-shortcuts-section" ]
+            [ H.h3_ [ HP.class_ "tt-shortcuts-section-title" ] [ text (ms sec.title) ]
+            , H.ul_ [ HP.class_ "tt-shortcuts-list" ]
+                (map renderEntry sec.entries)
+            ]
+
+    renderEntry :: ShortcutEntry -> View () () ClientState ClientAction
+    renderEntry entry =
+        H.li_ [ HP.class_ "tt-shortcuts-row" ]
+            ( [ H.div_ [ HP.class_ "tt-shortcuts-row-main" ]
+                    [ H.span_ [ HP.class_ "tt-shortcuts-label" ] [ text (ms entry.label) ]
+                    , H.span_ [ HP.class_ "tt-shortcuts-keys" ]
+                        (renderKeys entry.keys)
+                    ]
+              ]
+                <> case entry.note of
+                    Nothing   -> []
+                    Just note ->
+                        [ H.div_ [ HP.class_ "tt-shortcuts-row-note" ]
+                            [ text (ms note) ]
+                        ]
+            )
+
+    renderKeys :: [Text] -> [View () () ClientState ClientAction]
+    renderKeys []       = []
+    renderKeys [k]      = [ H.nodeHtml "kbd" [ HP.class_ "tt-kbd" ] [ text (ms k) ] ]
+    renderKeys (k : ks) =
+        H.nodeHtml "kbd" [ HP.class_ "tt-kbd" ] [ text (ms k) ]
+            : H.span_ [ HP.class_ "tt-shortcuts-key-sep" ] [ text "/" ]
+            : renderKeys ks
 
 viewExportModal ::
        UiMessages

@@ -46,6 +46,14 @@ import {
   searchPanelOpen,
   setSearchQuery,
 } from "@codemirror/search";
+import {
+  computeInsertLink,
+  computeInsertRuby,
+  computeSetHeadingLevel,
+  computeToggleBlockquote,
+  computeToggleInlineFormat,
+  computeToggleListFormat,
+} from "./markdown-edit.js";
 
 const MAX_MATCH_COUNT_SCAN = 10000;
 const BODY_SYNC_DEBOUNCE_MS = 180;
@@ -153,6 +161,28 @@ function computeSearchStatus(state, params) {
 
 function isImeComposing(event) {
   return Boolean(event && (event.isComposing || event.keyCode === 229));
+}
+
+function isAltGraphPressed(event) {
+  return Boolean(
+    event &&
+      typeof event.getModifierState === "function" &&
+      event.getModifierState("AltGraph")
+  );
+}
+
+function isNativeInputTarget(target) {
+  if (!target || typeof target.tagName !== "string") {
+    return false;
+  }
+  const tag = target.tagName.toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+    return true;
+  }
+  if (target.isContentEditable) {
+    return !(typeof target.closest === "function" && target.closest(".cm-editor"));
+  }
+  return false;
 }
 
 const isMacPlatform =
@@ -761,35 +791,177 @@ class TamaTsuzuraEditorManager {
     return true;
   }
 
-  // Capture Ctrl/Cmd+S, Ctrl/Cmd+F, Ctrl+H (non-macOS) / Cmd+Option+F (macOS), and search panel Escape/Enter
-  // in a single place so shortcuts work consistently without hijacking preview/panel find or macOS Ctrl+H.
+  isEditorEditableForShortcuts() {
+    return Boolean(this.view && !this.currentReadOnly && this.isEditorVisibleForSearch());
+  }
+
+  isMarkdownFormatActive() {
+    return this.currentFormat === "markdown";
+  }
+
+  applyInlineFormat(kind) {
+    if (!this.view || this.currentReadOnly || !this.isMarkdownFormatActive()) {
+      return false;
+    }
+    const state = this.view.state;
+    const sel = state.selection.main;
+    const from = Math.min(sel.anchor, sel.head);
+    const to = Math.max(sel.anchor, sel.head);
+    const sliceFrom = state.doc.lineAt(from).from;
+    const sliceTo = state.doc.lineAt(to).to;
+    const slice = state.sliceDoc(sliceFrom, sliceTo);
+    const res = computeToggleInlineFormat(
+      slice,
+      sel.anchor - sliceFrom,
+      sel.head - sliceFrom,
+      kind,
+      sliceFrom,
+    );
+    if (!res) {
+      return false;
+    }
+    this.view.dispatch({
+      changes: res.changes,
+      selection: res.selection,
+      scrollIntoView: true,
+    });
+    this.view.focus();
+    return true;
+  }
+
+  applyLineBlockEdit(computeFn) {
+    if (!this.view || this.currentReadOnly || !this.isMarkdownFormatActive()) {
+      return false;
+    }
+    const state = this.view.state;
+    const sel = state.selection.main;
+    const from = Math.min(sel.anchor, sel.head);
+    const to = Math.max(sel.anchor, sel.head);
+    const sliceFrom = state.doc.lineAt(from).from;
+    const sliceTo = state.doc.lineAt(to).to;
+    const slice = state.sliceDoc(sliceFrom, sliceTo);
+    const res = computeFn(slice, sel.anchor - sliceFrom, sel.head - sliceFrom, sliceFrom);
+    if (!res) {
+      return false;
+    }
+    this.view.dispatch({
+      changes: res.changes,
+      selection: res.selection,
+      scrollIntoView: true,
+    });
+    this.view.focus();
+    return true;
+  }
+
+  applyInsertLink() {
+    if (!this.view || this.currentReadOnly || !this.isMarkdownFormatActive()) {
+      return false;
+    }
+    const state = this.view.state;
+    const sel = state.selection.main;
+    const from = Math.min(sel.anchor, sel.head);
+    const to = Math.max(sel.anchor, sel.head);
+    const slice = state.sliceDoc(from, to);
+    const res = computeInsertLink(slice, sel.anchor - from, sel.head - from, from);
+    if (!res) {
+      return false;
+    }
+    this.view.dispatch({
+      changes: res.changes,
+      selection: res.selection,
+      scrollIntoView: true,
+    });
+    this.view.focus();
+    return true;
+  }
+
+  applyInsertRuby(opener, readOpen, readClose) {
+    if (!this.view || this.currentReadOnly || !this.isMarkdownFormatActive()) {
+      return false;
+    }
+    const state = this.view.state;
+    const sel = state.selection.main;
+    const from = Math.min(sel.anchor, sel.head);
+    const to = Math.max(sel.anchor, sel.head);
+    const slice = state.sliceDoc(from, to);
+    const res = computeInsertRuby(
+      slice,
+      sel.anchor - from,
+      sel.head - from,
+      opener,
+      readOpen,
+      readClose,
+      from,
+    );
+    if (!res) {
+      return false;
+    }
+    this.view.dispatch({
+      changes: res.changes,
+      selection: res.selection,
+      scrollIntoView: true,
+    });
+    this.view.focus();
+    return true;
+  }
+
+  // Capture viewport-agnostic keyboard shortcuts (Google Docs standard base + TamaTsuzura extensions)
+  // in a single place with strict guards for IME composition, read-only, plain-text, native inputs,
+  // modals, preview mode, and OS/keyboard-layout differences.
   handleGlobalKeyDown(event) {
+    if (isImeComposing(event)) {
+      return;
+    }
+
     const target = event.target;
     const targetId = target && typeof target.id === "string" ? target.id : "";
     const inSearchField = targetId === "tt-search-query-input" || targetId === "tt-replace-input";
     const inSearchPanel = Boolean(target && typeof target.closest === "function" && target.closest(".tt-search-panel"));
     const inEditorDom = Boolean(this.view && this.view.dom && target && this.view.dom.contains(target));
+    const inNativeInput = isNativeInputTarget(target);
 
     const hasActiveModal = Boolean(typeof document !== "undefined" && document.querySelector(".tt-modal-backdrop"));
+    const hasShortcutsModal = Boolean(typeof document !== "undefined" && document.querySelector(".tt-shortcuts-modal"));
+    const editorShellEl = typeof document !== "undefined" ? document.querySelector(".tt-editor-shell") : null;
+    const hasVisibleEditorShell = Boolean(editorShellEl && editorShellEl.offsetParent !== null);
+    const hasSidePanelOpen = Boolean(typeof document !== "undefined" && document.querySelector(".tt-history-open, .tt-extensions-open"));
+    const isAuthenticatedUi = Boolean(typeof document !== "undefined" && document.querySelector(".tt-app:not(.tt-app-auth)"));
 
-    if (!isImeComposing(event)) {
-      if (event.key === "Escape" && !hasActiveModal && (inSearchPanel || (inEditorDom && this.activeSearch !== null))) {
+    if (event.key === "Escape" && !hasActiveModal && (inSearchPanel || (inEditorDom && this.activeSearch !== null))) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.emit({ type: "closeSearch" });
+      if (this.view) {
+        this.view.focus();
+      }
+      return;
+    }
+
+    if (inSearchField && event.key === "Enter" && this.view) {
+      this.flushPendingSearch();
+      if (this.hasValidActiveSearch()) {
         event.preventDefault();
         event.stopPropagation();
-        this.emit({ type: "closeSearch" });
-        if (this.view) {
-          this.view.focus();
+        if (targetId === "tt-replace-input" && !event.shiftKey && !this.currentReadOnly) {
+          replaceNext(this.view);
+        } else if (event.shiftKey) {
+          findPrevious(this.view);
+        } else {
+          findNext(this.view);
         }
+        this.emitSearchStatus(this.view.state);
         return;
       }
-      if (inSearchField && event.key === "Enter" && this.view) {
+    }
+
+    // F3 / Shift+F3 search navigation across editor & search panel
+    if (event.key === "F3" && !event.ctrlKey && !event.metaKey && !event.altKey && !hasActiveModal) {
+      if (this.view && this.isEditorVisibleForSearch()) {
         this.flushPendingSearch();
         if (this.hasValidActiveSearch()) {
           event.preventDefault();
           event.stopPropagation();
-          if (targetId === "tt-replace-input" && !event.shiftKey && !this.currentReadOnly) {
-            replaceNext(this.view);
-          } else if (event.shiftKey) {
+          if (event.shiftKey) {
             findPrevious(this.view);
           } else {
             findNext(this.view);
@@ -798,27 +970,16 @@ class TamaTsuzuraEditorManager {
           return;
         }
       }
-      // F3 / Shift+F3 search navigation across editor & search panel
-      if (event.key === "F3" && !event.ctrlKey && !event.metaKey && !event.altKey && !hasActiveModal) {
-        if (this.view && this.isEditorVisibleForSearch()) {
-          this.flushPendingSearch();
-          if (this.hasValidActiveSearch()) {
-            event.preventDefault();
-            event.stopPropagation();
-            if (event.shiftKey) {
-              findPrevious(this.view);
-            } else {
-              findNext(this.view);
-            }
-            this.emitSearchStatus(this.view.state);
-            return;
-          }
-        }
-      }
     }
 
     const key = (event.key || "").toLowerCase();
-    const isKeyF = key === "f" || key === "\u0192" || event.code === "KeyF";
+    const code = event.code || "";
+    const modKey = isMacPlatform ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey);
+    const isCtrlAlt = isMacPlatform
+      ? (event.metaKey && event.altKey && !event.ctrlKey)
+      : (event.ctrlKey && event.altKey && !event.metaKey && !isAltGraphPressed(event));
+    const isKeyF = key === "f" || key === "\u0192" || code === "KeyF";
+
     const initialSelectionQuery = () => {
       if (!this.view) {
         return null;
@@ -834,8 +995,69 @@ class TamaTsuzuraEditorManager {
       return selected;
     };
 
-    // macOS standard Replace shortcut: Cmd+Option+F (only when editor is visible)
-    if (isMacPlatform && event.metaKey && event.altKey && !event.ctrlKey && isKeyF) {
+    // 1. Shortcuts Help modal: Mod+/ (allowed on any authenticated screen, toggles closed if already open)
+    if (modKey && !event.altKey && !event.shiftKey && (key === "/" || code === "Slash")) {
+      if (isAuthenticatedUi && (!hasActiveModal || hasShortcutsModal)) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.emit({ type: "openShortcutsHelp" });
+      }
+      return;
+    }
+
+    // All remaining shortcuts are disabled while any modal is open
+    if (hasActiveModal) {
+      return;
+    }
+
+    // 2. Command Palette: Mod+Shift+P (migrated from Mod+K so Mod+K serves Google Docs Link insertion)
+    if (modKey && event.shiftKey && !event.altKey && (key === "p" || code === "KeyP")) {
+      if (hasVisibleEditorShell) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.emit({ type: "openCommandPalette" });
+      }
+      return;
+    }
+
+    // 3. Edit / Preview toggle: Ctrl+Alt+P / Cmd+Option+P (Markdown documents, allowed in ModePreview & readOnly)
+    if (isCtrlAlt && !event.shiftKey && (key === "p" || code === "KeyP")) {
+      if (hasVisibleEditorShell && !hasSidePanelOpen && this.isMarkdownFormatActive()) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (this.pendingCompositionSync && !this.isApplyingRemote && this.view && !this.view.composing) {
+          this.pendingCompositionSync = false;
+          this.hasPendingBodySync = true;
+        }
+        this.flushPendingBodySync();
+        this.emit({ type: "togglePreview" });
+      }
+      return;
+    }
+
+    // 4. Save: Mod+S (without Shift/Alt; works in ModePreview too)
+    if (modKey && !event.shiftKey && !event.altKey && (key === "s" || code === "KeyS")) {
+      if (hasVisibleEditorShell) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (this.pendingCompositionSync && !this.isApplyingRemote && this.view && !this.view.composing) {
+          this.pendingCompositionSync = false;
+          this.hasPendingBodySync = true;
+        }
+        this.flushPendingBodySync();
+        this.emit({ type: "saveShortcut" });
+      }
+      return;
+    }
+
+    // 5. Replace: macOS Cmd+Option+F / Cmd+Shift+H, non-macOS Ctrl+H
+    const isMacReplace =
+      isMacPlatform &&
+      ((isCtrlAlt && !event.shiftKey && isKeyF) ||
+        (modKey && event.shiftKey && !event.altKey && (key === "h" || code === "KeyH")));
+    const isStdReplace =
+      !isMacPlatform && modKey && !event.shiftKey && !event.altKey && (key === "h" || code === "KeyH");
+    if (isMacReplace || isStdReplace) {
       if (this.isEditorVisibleForSearch()) {
         event.preventDefault();
         event.stopPropagation();
@@ -844,30 +1066,19 @@ class TamaTsuzuraEditorManager {
       return;
     }
 
-    if (!(event.ctrlKey || event.metaKey) || event.altKey) {
-      return;
-    }
-    if (key === "s") {
-      event.preventDefault();
-      event.stopPropagation();
-      if (hasActiveModal) {
-        return;
-      }
-      if (this.pendingCompositionSync && !this.isApplyingRemote && this.view && !this.view.composing) {
-        this.pendingCompositionSync = false;
-        this.hasPendingBodySync = true;
-      }
-      this.flushPendingBodySync();
-      this.emit({ type: "saveShortcut" });
-    } else if (key === "f") {
+    // 6. Find: Mod+F (without Shift/Alt)
+    if (modKey && !event.shiftKey && !event.altKey && isKeyF) {
       if (this.isEditorVisibleForSearch()) {
         event.preventDefault();
         event.stopPropagation();
         this.emit({ type: "openSearch", showReplace: false, initialQuery: initialSelectionQuery() });
       }
-    } else if (key === "g" && !hasActiveModal && !isImeComposing(event)) {
-      const isModG = isMacPlatform ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey);
-      if (isModG && this.view && this.isEditorVisibleForSearch()) {
+      return;
+    }
+
+    // 7. Find Next / Previous: Mod+G / Mod+Shift+G
+    if (modKey && !event.altKey && (key === "g" || code === "KeyG")) {
+      if (this.view && this.isEditorVisibleForSearch()) {
         this.flushPendingSearch();
         if (this.hasValidActiveSearch()) {
           event.preventDefault();
@@ -880,21 +1091,153 @@ class TamaTsuzuraEditorManager {
           this.emitSearchStatus(this.view.state);
         }
       }
-    } else if (key === "k" && !event.shiftKey) {
-      // Avoid hijacking macOS standard Ctrl+K (kill to end of line); require Cmd+K on macOS and Ctrl+K elsewhere.
-      const isPaletteShortcut = isMacPlatform ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey);
-      const hasEditorShell = Boolean(typeof document !== "undefined" && document.querySelector(".tt-editor-shell"));
-      if (isPaletteShortcut && hasEditorShell && !hasActiveModal && !isImeComposing(event)) {
+      return;
+    }
+
+    // 8. Undo / Redo: Mod+Z, Mod+Shift+Z, Mod+Y
+    // Never hijack native undo/redo inside <input>/<textarea> (title, search, tags, etc.).
+    if (modKey && !event.altKey && !inNativeInput && this.isEditorEditableForShortcuts()) {
+      if (!event.shiftKey && (key === "z" || code === "KeyZ")) {
+        if (!inEditorDom) {
+          event.preventDefault();
+          event.stopPropagation();
+          undo(this.view);
+          this.view.focus();
+        }
+        return;
+      }
+      if (
+        (event.shiftKey && (key === "z" || code === "KeyZ")) ||
+        (!event.shiftKey && (key === "y" || code === "KeyY"))
+      ) {
         event.preventDefault();
         event.stopPropagation();
-        this.emit({ type: "openCommandPalette" });
+        redo(this.view);
+        if (!inEditorDom) {
+          this.view.focus();
+        }
+        return;
       }
-    } else if (key === "h" && !isMacPlatform && event.ctrlKey && !event.metaKey) {
-      if (this.isEditorVisibleForSearch()) {
+    }
+
+    // Editing shortcuts below apply only when focused inside the editable CodeMirror body.
+    if (!inEditorDom || !this.isEditorEditableForShortcuts()) {
+      return;
+    }
+
+    // 9. Indent / Outdent: Mod+] / Mod+[ (must use event.key so JIS and US layouts match "[" / "]")
+    if (modKey && !event.altKey && !event.shiftKey && (event.key === "]" || event.key === "[")) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === "]") {
+        indentMore(this.view);
+      } else {
+        indentLess(this.view);
+      }
+      return;
+    }
+
+    // 10. Markdown formatting, headings, lists, blockquote, link, ruby, bouten (Markdown format only)
+    if (!this.isMarkdownFormatActive()) {
+      return;
+    }
+
+    // Bold: Mod+B
+    if (modKey && !event.shiftKey && !event.altKey && (key === "b" || code === "KeyB")) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.applyInlineFormat("bold");
+      return;
+    }
+
+    // Italic: Mod+I
+    if (modKey && !event.shiftKey && !event.altKey && (key === "i" || code === "KeyI")) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.applyInlineFormat("italic");
+      return;
+    }
+
+    // Inline code: Mod+E
+    if (modKey && !event.shiftKey && !event.altKey && (key === "e" || code === "KeyE")) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.applyInlineFormat("code");
+      return;
+    }
+
+    // Link insertion: Mod+K (Google Docs standard; macOS Ctrl+K is untouched because modKey requires Meta on macOS)
+    if (modKey && !event.shiftKey && !event.altKey && (key === "k" || code === "KeyK")) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.applyInsertLink();
+      return;
+    }
+
+    // Strikethrough: Alt+Shift+5 (Win/Linux Google Docs) or Mod+Shift+X (macOS Google Docs + Win/Linux alias)
+    const isWinAltShift5 =
+      !isMacPlatform &&
+      event.altKey &&
+      event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      code === "Digit5";
+    const isModShiftX = modKey && event.shiftKey && !event.altKey && (key === "x" || code === "KeyX");
+    if (isWinAltShift5 || isModShiftX) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.applyInlineFormat("strikethrough");
+      return;
+    }
+
+    // Headings 0..6: Ctrl+Alt+0..6 / Cmd+Option+0..6 (use event.code to bypass macOS Option symbols)
+    if (isCtrlAlt && !event.shiftKey && /^Digit[0-6]$/.test(code)) {
+      event.preventDefault();
+      event.stopPropagation();
+      const level = Number(code.slice(5));
+      this.applyLineBlockEdit((slice, a, h, base) => computeSetHeadingLevel(slice, a, h, level, base));
+      return;
+    }
+
+    // Lists: Mod+Shift+7 (ordered), Mod+Shift+8 (bullet), Mod+Shift+9 (checklist) via event.code
+    if (modKey && event.shiftKey && !event.altKey) {
+      if (code === "Digit7") {
         event.preventDefault();
         event.stopPropagation();
-        this.emit({ type: "openSearch", showReplace: true, initialQuery: initialSelectionQuery() });
+        this.applyLineBlockEdit((slice, a, h, base) => computeToggleListFormat(slice, a, h, "ordered", base));
+        return;
       }
+      if (code === "Digit8") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.applyLineBlockEdit((slice, a, h, base) => computeToggleListFormat(slice, a, h, "bullet", base));
+        return;
+      }
+      if (code === "Digit9") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.applyLineBlockEdit((slice, a, h, base) => computeToggleListFormat(slice, a, h, "checklist", base));
+        return;
+      }
+      if (code === "Period" || key === ">" || key === ".") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.applyLineBlockEdit((slice, a, h, base) => computeToggleBlockquote(slice, a, h, base));
+        return;
+      }
+    }
+
+    // TamaTsuzura Ruby & Bouten: Ctrl+Alt+R / Cmd+Option+R and Ctrl+Alt+D / Cmd+Option+D
+    if (isCtrlAlt && !event.shiftKey && (key === "r" || code === "KeyR")) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.applyInsertRuby("｜", "《", "》");
+      return;
+    }
+    if (isCtrlAlt && !event.shiftKey && (key === "d" || code === "KeyD")) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.applyInlineFormat("bouten");
     }
   }
 
@@ -1043,16 +1386,20 @@ class TamaTsuzuraEditorManager {
       },
     });
 
-    // Prevent CodeMirror's built-in search/save keybindings from conflicting;
-    // actual shortcut events are emitted exclusively by handleGlobalKeyDown.
+    // Prevent CodeMirror's built-in keybindings (including defaultKeymap's Mod-i selectParentSyntax,
+    // Mod-[/Mod-] indent, and search/save/redo shortcuts) from conflicting with handleGlobalKeyDown.
     const guardKeymap = Prec.highest(
       keymap.of(
         [
           { key: "Mod-s", preventDefault: true, run: () => true },
           { key: "Mod-f", preventDefault: true, run: () => true },
+          { key: "Mod-i", run: () => true },
         ].concat(
           isMacPlatform
-            ? [{ key: "Mod-Alt-f", preventDefault: true, run: () => true }]
+            ? [
+                { key: "Mod-Alt-f", preventDefault: true, run: () => true },
+                { key: "Mod-Shift-h", preventDefault: true, run: () => true },
+              ]
             : [{ key: "Ctrl-h", preventDefault: true, run: () => true }]
         )
       )
@@ -1715,25 +2062,39 @@ class TamaTsuzuraEditorManager {
           this.view.focus();
         }
         break;
-      case "insertRubySnippet":
-        if (this.view && !this.currentReadOnly) {
-          const opener = typeof cmd.opener === "string" ? cmd.opener : "｜";
-          const readOpen = typeof cmd.readOpen === "string" ? cmd.readOpen : "《";
-          const readClose = typeof cmd.readClose === "string" ? cmd.readClose : "》";
-          const state = this.view.state;
-          const sel = state.selection.main;
-          const selectedText = state.sliceDoc(sel.from, sel.to);
-          const insertText = opener + selectedText + readOpen + readClose;
-          const caretPos = selectedText.length > 0
-            ? sel.from + opener.length + selectedText.length + readOpen.length
-            : sel.from + opener.length;
-          this.view.dispatch({
-            changes: { from: sel.from, to: sel.to, insert: insertText },
-            selection: { anchor: caretPos, head: caretPos },
-            scrollIntoView: true,
-          });
-          this.view.focus();
+      case "toggleInlineFormat":
+        if (typeof cmd.kind === "string") {
+          this.applyInlineFormat(cmd.kind);
         }
+        break;
+      case "setHeadingLevel":
+        if (typeof cmd.level === "number") {
+          this.applyLineBlockEdit((slice, a, h, base) =>
+            computeSetHeadingLevel(slice, a, h, cmd.level, base)
+          );
+        }
+        break;
+      case "toggleListFormat":
+        if (typeof cmd.kind === "string") {
+          this.applyLineBlockEdit((slice, a, h, base) =>
+            computeToggleListFormat(slice, a, h, cmd.kind, base)
+          );
+        }
+        break;
+      case "toggleBlockquote":
+        this.applyLineBlockEdit((slice, a, h, base) =>
+          computeToggleBlockquote(slice, a, h, base)
+        );
+        break;
+      case "insertLink":
+        this.applyInsertLink();
+        break;
+      case "insertRubySnippet":
+        this.applyInsertRuby(
+          typeof cmd.opener === "string" ? cmd.opener : "｜",
+          typeof cmd.readOpen === "string" ? cmd.readOpen : "《",
+          typeof cmd.readClose === "string" ? cmd.readClose : "》",
+        );
         break;
       case "indentMore":
         if (this.view && !this.currentReadOnly) {

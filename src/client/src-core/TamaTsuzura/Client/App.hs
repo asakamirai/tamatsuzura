@@ -103,6 +103,7 @@ module TamaTsuzura.Client.App
     , applyEditorEvent
     , dismissError
     , dismissNotice
+    , nextEditorViewModeForToggle
       -- * Miso MVU 更新ロジック
     , updateClient
     , mkClientComponent
@@ -168,6 +169,9 @@ import           TamaTsuzura.Client.EditorBridge
     , EditorSearchStatus(..)
     , EditorStats(..)
     , EditorSyncPayload(..)
+    , HeadingLevel(..)
+    , InlineFormatKind(..)
+    , ListFormatKind(..)
     , PendingEditorBody(..)
     , computeTextStats
     , consumePendingEditorBody
@@ -268,6 +272,7 @@ import           TamaTsuzura.Client.Routing
     )
 import           TamaTsuzura.Client.Shortcuts
     ( ShortcutPlatform(..)
+    , formatEditorPlaceholder
     , shortcutPlatformFromBool
     )
 import           TamaTsuzura.Common.Api
@@ -1224,6 +1229,8 @@ data ClientState = ClientState
       -- ^ アカウント設定モーダル (表示名・パスワード・全端末セッション管理) の状態
     , exportModalOpen              :: !Bool
       -- ^ 形式変換エクスポートモーダルを開いているか
+    , shortcutsModalOpen           :: !Bool
+      -- ^ キーボードショートカット一覧ヘルプモーダルを開いているか
     , exportOptions                :: !ExportConversionOptions
       -- ^ 形式変換エクスポートモーダルで選択中の出力オプション
     , initialRoutePending          :: !Bool
@@ -1280,6 +1287,20 @@ data ClientAction
       -- ^ エディタ下段の拡張クイックバーの展開・折りたたみ切替
     | ApplyMarkdownSnippet !Text !Text !Bool
       -- ^ Markdown 入力補助バーからスニペット挿入を実行 (前置, 後置, 行頭前置か)
+    | ToggleInlineFormat !InlineFormatKind
+      -- ^ Markdown インライン装飾 (太字・斜体・取り消し線・コード・傍点) をトグル適用する
+    | SetHeadingLevel !HeadingLevel
+      -- ^ 選択行の見出しレベル (0..6) を設定・切替・解除する
+    | ToggleListFormat !ListFormatKind
+      -- ^ 選択行のリスト書式 (箇条書き・番号付き・チェックリスト) を切替・トグル解除する
+    | ToggleBlockquote
+      -- ^ 選択行の引用 (@> @) をトグル適用・解除する
+    | InsertLinkSnippet
+      -- ^ 選択テキスト (URL 判定付き) へ Markdown リンクをスマート挿入する
+    | ToggleShortcutsModal
+      -- ^ キーボードショートカット一覧ヘルプモーダルの開閉を切り替える
+    | CloseShortcutsModal
+      -- ^ キーボードショートカット一覧ヘルプモーダルを閉じる
     | ApplyRubySnippet !Text !Text !Text
       -- ^ Markdown 入力補助バーからルビスニペット挿入を実行 (親文字開始記号, 読み開始記号, 読み終了記号)
     | EditorIndentMore
@@ -1778,6 +1799,7 @@ initialClientState exts =
             , registrationEnabled          = True
             , accountSettings              = emptyAccountSettingsState
             , exportModalOpen              = False
+            , shortcutsModalOpen           = False
             , exportOptions                = defaultExportConversionOptions
             , initialRoutePending          = False
             , pendingDeepLinkDocId         = Nothing
@@ -1895,6 +1917,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , commandPaletteOpen           = False
     , commandPaletteQuery          = ""
     , exportModalOpen              = False
+    , shortcutsModalOpen           = False
     , pendingNavigation            = Nothing
     , pendingNavAfterSave          = Nothing
     , pendingImportDiscardDocId    = Nothing
@@ -2358,6 +2381,7 @@ shouldAutoFocusEditorOnOpen state = case state.selectedDocument of
             && not state.searchPanel.isOpen
             && not state.commandPaletteOpen
             && not state.exportModalOpen
+            && not state.shortcutsModalOpen
             && not state.accountSettings.accountModalOpen
             && not state.confirmEmptyTrash
             && isNothing state.confirmSoftDelete
@@ -2397,7 +2421,7 @@ buildEditorSyncPayloadForOpen msgs shouldResetHistory state = case state.selecte
                 , body                = bodyText
                 , format              = state.draft.format
                 , readOnly            = isTrashed doc
-                , placeholder         = msgs.editorBodyPlaceholder
+                , placeholder         = formatEditorPlaceholder msgs state.shortcutPlatform
                 , resetHistory        = shouldResetHistory
                 , selection           = Nothing
                 , initialCursorOffset = fmap fst mRestored
@@ -2420,7 +2444,7 @@ buildEditorSyncPayloadWithSelection msgs shouldResetHistory mSel state = case st
         , body                = toText state.draft.body
         , format              = state.draft.format
         , readOnly            = isTrashed doc
-        , placeholder         = msgs.editorBodyPlaceholder
+        , placeholder         = formatEditorPlaceholder msgs state.shortcutPlatform
         , resetHistory        = shouldResetHistory
         , selection           = mSel
         , initialCursorOffset = Nothing
@@ -3663,6 +3687,18 @@ dismissError state = state { lastError = Nothing, pendingRouteError = Nothing }
 dismissNotice :: ClientState -> ClientState
 dismissNotice state = state { statusNotice = Nothing }
 
+-- | 編集 / プレビュー切替ショートカット (@Ctrl+Alt+P@ / @Cmd+Option+P@) 押下時の次モードを算出する。
+-- 広幅時は @ModeEdit -> ModeSplit -> ModePreview -> ModeEdit@、狭幅時は @ModeEdit <-> ModePreview@ を巡回し、
+-- プレーンテキスト文書では常に @ModeEdit@ を維持する。
+nextEditorViewModeForToggle :: Bool -> DocumentFormat -> EditorViewMode -> EditorViewMode
+nextEditorViewModeForToggle _        FormatPlainText _           = ModeEdit
+nextEditorViewModeForToggle True     FormatMarkdown  ModeEdit    = ModePreview
+nextEditorViewModeForToggle True     FormatMarkdown  ModeSplit   = ModePreview
+nextEditorViewModeForToggle True     FormatMarkdown  ModePreview = ModeEdit
+nextEditorViewModeForToggle False    FormatMarkdown  ModeEdit    = ModeSplit
+nextEditorViewModeForToggle False    FormatMarkdown  ModeSplit   = ModePreview
+nextEditorViewModeForToggle False    FormatMarkdown  ModePreview = ModeEdit
+
 -- | 分割プレビュー更新のデバウンス待機時間 (ミリ秒)。
 splitPreviewDebounceMs :: Int
 splitPreviewDebounceMs = 350
@@ -3739,6 +3775,13 @@ mayAffectPreview action = case action of
     ToggleCommandPalette                  -> False
     CloseCommandPalette                   -> False
     UpdateCommandPaletteQuery{}           -> False
+    ToggleShortcutsModal                  -> False
+    CloseShortcutsModal                   -> False
+    ToggleInlineFormat{}                  -> False
+    SetHeadingLevel{}                     -> False
+    ToggleListFormat{}                    -> False
+    ToggleBlockquote                      -> False
+    InsertLinkSnippet                     -> False
     OpenExportModal                       -> False
     CloseExportModal                      -> False
     SetExportTarget{}                     -> False
@@ -3777,6 +3820,7 @@ shouldCloseOverflowMenus action = case action of
     ToggleRevisionHistory                     -> True
     ToggleExtensionsPanel                     -> True
     ToggleCommandPalette                      -> True
+    ToggleShortcutsModal                      -> True
     EditorEventReceived EvtOpenCommandPalette -> True
     EditorEventReceived EvtTogglePreview      -> True
     EditorEventReceived EvtOpenShortcutsHelp  -> True
@@ -3795,6 +3839,11 @@ shouldCloseOverflowMenus action = case action of
     EditorUndoClicked      -> True
     EditorRedoClicked      -> True
     ApplyMarkdownSnippet{} -> True
+    ToggleInlineFormat{}   -> True
+    SetHeadingLevel{}      -> True
+    ToggleListFormat{}     -> True
+    ToggleBlockquote       -> True
+    InsertLinkSnippet      -> True
     ApplyRubySnippet{}     -> True
     RequestStatusFilter{}  -> True
     BrowserPopState{}      -> True
@@ -3852,6 +3901,13 @@ mayChangeSelectedDocument action = case action of
     ToggleCommandPalette                      -> False
     CloseCommandPalette                       -> False
     UpdateCommandPaletteQuery{}               -> False
+    ToggleShortcutsModal                      -> False
+    CloseShortcutsModal                       -> False
+    ToggleInlineFormat{}                      -> False
+    SetHeadingLevel{}                         -> False
+    ToggleListFormat{}                        -> False
+    ToggleBlockquote                          -> False
+    InsertLinkSnippet                         -> False
     OpenExportModal                           -> False
     CloseExportModal                          -> False
     SetExportTarget{}                         -> False
@@ -3967,10 +4023,24 @@ syncPreviewCache state
 canRunMarkdownHelper :: ClientState -> Bool
 canRunMarkdownHelper st =
     maybe False (not . isTrashed) st.selectedDocument
+        && isEditorPaneVisible st
         && st.draft.format == FormatMarkdown
         && st.editorViewMode /= ModePreview
         && not st.revisionHistory.isHistoryOpen
         && not st.extensionsPanelOpen
+
+isEditorPaneVisible :: ClientState -> Bool
+isEditorPaneVisible st = not (st.isNarrowViewport && st.mobilePane == PaneList)
+
+hasBlockingModalOpen :: ClientState -> Bool
+hasBlockingModalOpen st =
+    st.accountSettings.accountModalOpen
+        || isJust st.conflictMerge
+        || isJust st.pendingNavigation
+        || isJust st.confirmSoftDelete
+        || isJust st.confirmPermanentDelete
+        || st.confirmEmptyTrash
+        || isJust st.revisionHistory.confirmRestoreRev
 
 updateClientCore :: ClientEnv -> ClientAction -> Effect () () ClientState ClientAction
 updateClientCore env action = case action of
@@ -4068,9 +4138,9 @@ updateClientCore env action = case action of
                                 -- popstate 時点でアドレスバーは既に遷移先へ移動済みのため、確認モーダル表示中は
                                 -- 現在編集中の文書 URL へ戻し、キャンセル時・リロード時の整合性を保つ。
                                 syncBrowserUrl HistoryReplace (currentAppRoute st)
-                                modify (\ s -> s { pendingNavigation = Just (NavPopStateRoute targetRoute) })
+                                modify (\ s -> s { pendingNavigation = Just (NavPopStateRoute targetRoute), shortcutsModalOpen = False })
                             else do
-                                modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                                modify (\ s -> s { pendingDeepLinkDocId = Nothing, shortcutsModalOpen = False })
                                 case targetRoute of
                                     RouteHome -> do
                                         flushSelectedCursorPosition
@@ -4182,6 +4252,41 @@ updateClientCore env action = case action of
         st <- get
         when (canRunMarkdownHelper st) $
             io_ (env.sendEditorCmd (CmdInsertMarkdownSnippet prefix suffix isLinePrefix))
+    ToggleInlineFormat kind -> do
+        st <- get
+        when (canRunMarkdownHelper st) $
+            io_ (env.sendEditorCmd (CmdToggleInlineFormat kind))
+    SetHeadingLevel level -> do
+        st <- get
+        when (canRunMarkdownHelper st) $
+            io_ (env.sendEditorCmd (CmdSetHeadingLevel level))
+    ToggleListFormat kind -> do
+        st <- get
+        when (canRunMarkdownHelper st) $
+            io_ (env.sendEditorCmd (CmdToggleListFormat kind))
+    ToggleBlockquote -> do
+        st <- get
+        when (canRunMarkdownHelper st) $
+            io_ (env.sendEditorCmd CmdToggleBlockquote)
+    InsertLinkSnippet -> do
+        st <- get
+        when (canRunMarkdownHelper st) $
+            io_ (env.sendEditorCmd CmdInsertLink)
+    ToggleShortcutsModal -> do
+        st <- get
+        let opening :: Bool
+            opening = not st.shortcutsModalOpen
+        when (isJust (currentUserProfile st) && (not opening || not (hasBlockingModalOpen st))) $
+            modify $ \ s -> s
+                { shortcutsModalOpen  = opening
+                , commandPaletteOpen  = not opening && s.commandPaletteOpen
+                , commandPaletteQuery = if opening then "" else s.commandPaletteQuery
+                , exportModalOpen     = not opening && s.exportModalOpen
+                , headerMenuOpen      = False
+                , toolbarMenuOpen     = False
+                }
+    CloseShortcutsModal ->
+        modify (\ s -> s { shortcutsModalOpen = False })
     ApplyRubySnippet opener readOpen readClose -> do
         st <- get
         when (canRunMarkdownHelper st) $
@@ -5244,7 +5349,9 @@ updateClientCore env action = case action of
     EditorRedoClicked ->
         io_ (env.sendEditorCmd CmdRedo)
     EditorEventReceived evt -> case evt of
-        EvtSaveShortcut -> triggerSaveCurrentDocument
+        EvtSaveShortcut -> do
+            st <- get
+            when (isEditorPaneVisible st) triggerSaveCurrentDocument
         EvtCursorPositionChanged rawDocId rawOffset rawScroll isImmediate -> do
             st <- get
             -- 選択文書が解放済み (完全削除・ログアウト・別ユーザー切替等) の後に
@@ -5294,15 +5401,55 @@ updateClientCore env action = case action of
                 _ -> pure ()
         EvtOpenCommandPalette -> do
             st <- get
-            when (isJust st.selectedDocument) $ do
+            when (isJust st.selectedDocument && isEditorPaneVisible st) $ do
                 let opening :: Bool
                     opening = not st.commandPaletteOpen
                 modify $ \ s -> s
                     { commandPaletteOpen  = opening
                     , commandPaletteQuery = ""
                     , exportModalOpen     = not opening && s.exportModalOpen
+                    , shortcutsModalOpen  = not opening && s.shortcutsModalOpen
                     }
                 when opening (io_ (env.sendEditorCmd CmdFocusCommandPaletteInput))
+        EvtTogglePreview -> do
+            st <- get
+            when (isJust st.selectedDocument
+                    && isEditorPaneVisible st
+                    && st.draft.format == FormatMarkdown
+                    && not st.revisionHistory.isHistoryOpen
+                    && not st.extensionsPanelOpen) $ do
+                let nextMode :: EditorViewMode
+                    nextMode = nextEditorViewModeForToggle st.isNarrowViewport st.draft.format st.editorViewMode
+                    shouldCloseSearch :: Bool
+                    shouldCloseSearch = nextMode == ModePreview && st.searchPanel.isOpen
+                    shouldRestoreFocus :: Bool
+                    shouldRestoreFocus =
+                        st.editorViewMode == ModePreview
+                            && nextMode /= ModePreview
+                            && not st.isNarrowViewport
+                            && not st.hasCoarsePointer
+                            && maybe False (not . isTrashed) st.selectedDocument
+                modify $ \ s -> s
+                    { editorViewMode  = nextMode
+                    , searchPanel     = if shouldCloseSearch then s.searchPanel { isOpen = False } else s.searchPanel
+                    , headerMenuOpen  = False
+                    , toolbarMenuOpen = False
+                    }
+                when shouldCloseSearch (io_ (env.sendEditorCmd CmdClearSearch))
+                when shouldRestoreFocus (io_ (env.sendEditorCmd CmdFocus))
+        EvtOpenShortcutsHelp -> do
+            st <- get
+            let opening :: Bool
+                opening = not st.shortcutsModalOpen
+            when (isJust (currentUserProfile st) && (not opening || not (hasBlockingModalOpen st))) $
+                modify $ \ s -> s
+                    { shortcutsModalOpen  = opening
+                    , commandPaletteOpen  = not opening && s.commandPaletteOpen
+                    , commandPaletteQuery = if opening then "" else s.commandPaletteQuery
+                    , exportModalOpen     = not opening && s.exportModalOpen
+                    , headerMenuOpen      = False
+                    , toolbarMenuOpen     = False
+                    }
         _ -> do
             modify (applyEditorEvent evt)
             case evt of
@@ -5523,6 +5670,7 @@ updateClientCore env action = case action of
                 { commandPaletteOpen  = opening
                 , commandPaletteQuery = ""
                 , exportModalOpen     = not opening && s.exportModalOpen
+                , shortcutsModalOpen  = not opening && s.shortcutsModalOpen
                 }
             when opening (io_ (env.sendEditorCmd CmdFocusCommandPaletteInput))
     CloseCommandPalette ->
@@ -6272,6 +6420,7 @@ updateClientCore env action = case action of
                     { exportModalOpen     = True
                     , commandPaletteOpen  = False
                     , commandPaletteQuery = ""
+                    , shortcutsModalOpen  = False
                     }
                 else s
     CloseExportModal ->
@@ -8128,6 +8277,7 @@ updateClientCore env action = case action of
                                 { accountModalOpen        = True
                                 , accountDisplayNameInput = maybe "" toText session.user.displayName
                                 }
+                            , shortcutsModalOpen = False
                             }
                     _ -> s
     InputAccountDisplayName raw ->
@@ -10051,6 +10201,7 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , commandPaletteOpen           = False
     , commandPaletteQuery          = ""
     , exportModalOpen              = False
+    , shortcutsModalOpen           = False
     , pendingNavigation            = Nothing
     , pendingNavAfterSave          = Nothing
     , pendingImportDiscardDocId    = Nothing
@@ -10157,6 +10308,7 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , commandPaletteOpen           = False
     , commandPaletteQuery          = ""
     , exportModalOpen              = False
+    , shortcutsModalOpen           = False
     , pendingNavigation            = Nothing
     , pendingNavAfterSave          = Nothing
     , pendingImportDiscardDocId    = Nothing
