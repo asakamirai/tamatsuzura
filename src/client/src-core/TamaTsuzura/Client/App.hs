@@ -266,6 +266,10 @@ import           TamaTsuzura.Client.Routing
     , parseAppRoute
     , popStateSub
     )
+import           TamaTsuzura.Client.Shortcuts
+    ( ShortcutPlatform(..)
+    , shortcutPlatformFromBool
+    )
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , CreateDocumentRequest(..)
@@ -1212,6 +1216,8 @@ data ClientState = ClientState
       -- ^ 小型スマートフォン幅 (@max-width: 600px@) か (拡張クイックバー自動折りたたみ判定用)
     , hasCoarsePointer             :: !Bool
       -- ^ 主入力装置がタッチ等の粗ポインタ (@pointer: coarse@) か (文書オープン時の自動フォーカス抑止判定用)
+    , shortcutPlatform             :: !ShortcutPlatform
+      -- ^ 実行環境のショートカット表記プラットフォーム (@PlatformStandard@ / @PlatformMac@)
     , registrationEnabled          :: !Bool
       -- ^ サーバの @GET /api/health@ が報告する新規登録可否フラグ (既定 'True')
     , accountSettings              :: !AccountSettingsState
@@ -1258,6 +1264,8 @@ data ClientAction
       -- ^ ビューポート幅の小型スマートフォン幅 (@max-width: 600px@) 変化通知
     | CoarsePointerChanged !Bool
       -- ^ 主入力装置の粗ポインタ (@pointer: coarse@) 変化通知
+    | PlatformDetected !ShortcutPlatform
+      -- ^ 起動時のショートカット表記プラットフォーム判定結果通知
     | SetThemeMode !ThemeMode
       -- ^ 配色テーマの変更
     | SetEditorFontSize !EditorFontSize
@@ -1766,6 +1774,7 @@ initialClientState exts =
             , isNarrowViewport             = False
             , isCompactViewport            = False
             , hasCoarsePointer             = False
+            , shortcutPlatform             = PlatformStandard
             , registrationEnabled          = True
             , accountSettings              = emptyAccountSettingsState
             , exportModalOpen              = False
@@ -3641,6 +3650,10 @@ applyEditorEvent evt state = case evt of
             }
     EvtOpenCommandPalette ->
         state
+    EvtTogglePreview ->
+        state
+    EvtOpenShortcutsHelp ->
+        state
 
 -- | 表示中のエラーメッセージをクリアする。
 dismissError :: ClientState -> ClientState
@@ -3657,27 +3670,28 @@ splitPreviewDebounceMs = 350
 -- | CodeMirror 6 側でデバウンス待ちの未同期本文を、実行前に同期回収すべきアクションかを判定する。
 requiresPendingBodyFlush :: ClientAction -> Bool
 requiresPendingBodyFlush action = case action of
-    SaveCurrentDocument             -> True
-    EditorEventReceived EvtSaveShortcut -> True
-    SetEditorViewMode ModePreview   -> True
-    SetEditorViewMode ModeSplit     -> True
-    ExportCurrentDocument           -> True
-    OpenExportModal                 -> True
-    ExecuteConvertedExport          -> True
-    RunExtensionCommand{}           -> True
-    UpdateDraftFormat{}             -> True
-    ConfirmSaveAndNavigate          -> True
-    RequestOpenDocument{}           -> True
-    RequestCreateDocument           -> True
-    RequestStatusFilter{}           -> True
-    ReturnToList                    -> True
-    RequestImportDocument           -> True
-    RecoverOrphanedDraft {}         -> True
-    ApplyConflictLocalCopy{}        -> True
-    RecoverConflictAsNewDocument{}  -> True
-    RequestLogout                   -> True
-    BrowserPopState{}               -> True
-    _                               -> False
+    SaveCurrentDocument                  -> True
+    EditorEventReceived EvtSaveShortcut  -> True
+    EditorEventReceived EvtTogglePreview -> True
+    SetEditorViewMode ModePreview        -> True
+    SetEditorViewMode ModeSplit          -> True
+    ExportCurrentDocument                -> True
+    OpenExportModal                      -> True
+    ExecuteConvertedExport               -> True
+    RunExtensionCommand{}                -> True
+    UpdateDraftFormat{}                  -> True
+    ConfirmSaveAndNavigate               -> True
+    RequestOpenDocument{}                -> True
+    RequestCreateDocument                -> True
+    RequestStatusFilter{}                -> True
+    ReturnToList                         -> True
+    RequestImportDocument                -> True
+    RecoverOrphanedDraft {}              -> True
+    ApplyConflictLocalCopy{}             -> True
+    RecoverConflictAsNewDocument{}       -> True
+    RequestLogout                        -> True
+    BrowserPopState{}                    -> True
+    _                                    -> False
 
 -- | プレビューキャッシュの再同期が必要なアクションかを判定する。
 -- カーソル移動・検索語変更・パネル開閉など本文や表示モードに影響しないアクションでは
@@ -3693,6 +3707,7 @@ mayAffectPreview action = case action of
     EditorEventReceived EvtCloseSearch             -> False
     EditorEventReceived EvtSaveShortcut            -> False
     EditorEventReceived EvtOpenCommandPalette      -> False
+    EditorEventReceived EvtOpenShortcutsHelp       -> False
     FlushSplitPreview{}                   -> False
     UpdateSearchQuery{}                   -> False
     UpdateReplaceText{}                   -> False
@@ -3711,6 +3726,7 @@ mayAffectPreview action = case action of
     ViewportNarrowChanged{}               -> False
     ViewportCompactChanged{}              -> False
     CoarsePointerChanged{}                -> False
+    PlatformDetected{}                    -> False
     SetThemeMode{}                        -> False
     SetEditorFontSize{}                   -> False
     SetLayoutDensity{}                    -> False
@@ -3762,6 +3778,8 @@ shouldCloseOverflowMenus action = case action of
     ToggleExtensionsPanel                     -> True
     ToggleCommandPalette                      -> True
     EditorEventReceived EvtOpenCommandPalette -> True
+    EditorEventReceived EvtTogglePreview      -> True
+    EditorEventReceived EvtOpenShortcutsHelp  -> True
     ToggleAccountSettings                     -> True
     ExportCurrentDocument    -> True
     OpenExportModal          -> True
@@ -3796,6 +3814,8 @@ mayChangeSelectedDocument action = case action of
     EditorEventReceived EvtOpenSearch{}            -> False
     EditorEventReceived EvtCloseSearch             -> False
     EditorEventReceived EvtOpenCommandPalette      -> False
+    EditorEventReceived EvtTogglePreview           -> False
+    EditorEventReceived EvtOpenShortcutsHelp       -> False
     FlushSplitPreview{}                       -> False
     UpdateDraftTitle{}                        -> False
     UpdateDraftFormat{}                       -> False
@@ -3819,6 +3839,7 @@ mayChangeSelectedDocument action = case action of
     ViewportNarrowChanged{}                   -> False
     ViewportCompactChanged{}                  -> False
     CoarsePointerChanged{}                    -> False
+    PlatformDetected{}                        -> False
     SetThemeMode{}                            -> False
     SetEditorFontSize{}                       -> False
     SetLayoutDensity{}                        -> False
@@ -3962,6 +3983,7 @@ updateClientCore env action = case action of
         io (ViewportNarrowChanged <$> env.offlineStore.isViewportNarrow)
         io (ViewportCompactChanged <$> env.offlineStore.isViewportCompact)
         io (CoarsePointerChanged <$> env.offlineStore.isCoarsePointer)
+        io (PlatformDetected . shortcutPlatformFromBool <$> env.offlineStore.isMacPlatform)
         io (InitialRouteLoaded <$> env.router.readPathname)
         triggerSessionBootstrap
     InitialRouteLoaded rawPath -> do
@@ -4109,6 +4131,8 @@ updateClientCore env action = case action of
             }
     CoarsePointerChanged isCoarse ->
         modify (\ st -> st { hasCoarsePointer = isCoarse })
+    PlatformDetected platform ->
+        modify (\ st -> st { shortcutPlatform = platform })
     SetThemeMode nextTheme -> do
         st <- get
         let nextDs :: DisplaySettings

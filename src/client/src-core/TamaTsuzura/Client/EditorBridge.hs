@@ -14,6 +14,12 @@ module TamaTsuzura.Client.EditorBridge
     , EditorSearchParams(..)
     , EditorSearchStatus(..)
     , emptyEditorSearchStatus
+    , InlineFormatKind(..)
+    , inlineFormatKindToText
+    , ListFormatKind(..)
+    , listFormatKindToText
+    , HeadingLevel(..)
+    , headingLevelToInt
     , EditorCommand(..)
     , EditorEvent(..)
     , PendingEditorBody(..)
@@ -164,6 +170,77 @@ emptyEditorSearchStatus = EditorSearchStatus
     , regexError  = Nothing
     }
 
+-- | インライン Markdown 装飾トグルコマンドの対象種別。
+-- 'TamaTsuzura.Client.Markdown.MarkdownInline' のコンストラクタと名前衝突しないよう @InlineFmt*@ 接頭辞を用いる。
+data InlineFormatKind
+    = InlineFmtBold
+      -- ^ 太字 (@**...**@)
+    | InlineFmtItalic
+      -- ^ 斜体 (@*...*@)
+    | InlineFmtStrikethrough
+      -- ^ 取り消し線 (@~~...~~@)
+    | InlineFmtCode
+      -- ^ インラインコード (@`...`@)
+    | InlineFmtBouten
+      -- ^ カクヨム形式傍点 (@《《...》》@)
+    deriving (Eq, Ord, Show, Enum, Bounded)
+
+-- | 'InlineFormatKind' を JS ブリッジ JSON プロトコルの種別文字列へ変換する。
+inlineFormatKindToText :: InlineFormatKind -> Text
+inlineFormatKindToText kind = case kind of
+    InlineFmtBold          -> "bold"
+    InlineFmtItalic        -> "italic"
+    InlineFmtStrikethrough -> "strikethrough"
+    InlineFmtCode          -> "code"
+    InlineFmtBouten        -> "bouten"
+
+-- | 段落リスト書式トグル・切替コマンドの対象種別。
+data ListFormatKind
+    = ListBullet
+      -- ^ 箇条書きリスト (@- @)
+    | ListOrdered
+      -- ^ 番号付きリスト (@1. @)
+    | ListChecklist
+      -- ^ チェックリスト (@- [ ] @)
+    deriving (Eq, Ord, Show, Enum, Bounded)
+
+-- | 'ListFormatKind' を JS ブリッジ JSON プロトコルの種別文字列へ変換する。
+listFormatKindToText :: ListFormatKind -> Text
+listFormatKindToText kind = case kind of
+    ListBullet    -> "bullet"
+    ListOrdered   -> "ordered"
+    ListChecklist -> "checklist"
+
+-- | 見出しレベル切替コマンドの指定値 (@0@ は見出し解除・標準テキスト、@1..6@ は H1〜H6)。
+-- 生の 'Int' を引き回さず不正レベルを型で排除する。
+data HeadingLevel
+    = HeadingNone
+      -- ^ 標準テキスト (見出し記号を解除)
+    | Heading1
+      -- ^ 見出し 1 (@# @)
+    | Heading2
+      -- ^ 見出し 2 (@## @)
+    | Heading3
+      -- ^ 見出し 3 (@### @)
+    | Heading4
+      -- ^ 見出し 4 (@#### @)
+    | Heading5
+      -- ^ 見出し 5 (@##### @)
+    | Heading6
+      -- ^ 見出し 6 (@###### @)
+    deriving (Eq, Ord, Show, Enum, Bounded)
+
+-- | 'HeadingLevel' を JS ブリッジ JSON プロトコルの整数レベル (@0..6@) へ変換する。
+headingLevelToInt :: HeadingLevel -> Int
+headingLevelToInt level = case level of
+    HeadingNone -> 0
+    Heading1    -> 1
+    Heading2    -> 2
+    Heading3    -> 3
+    Heading4    -> 4
+    Heading5    -> 5
+    Heading6    -> 6
+
 -- | Haskell (Miso) から CodeMirror 6 ブリッジへ送信するコマンド。
 data EditorCommand
     = CmdSyncDocument !EditorSyncPayload
@@ -195,7 +272,17 @@ data EditorCommand
     | CmdFocusCommandPaletteInput
       -- ^ コマンドパレットの検索入力欄へフォーカスを移す
     | CmdInsertMarkdownSnippet !Text !Text !Bool
-      -- ^ Markdown 入力補助スニペットを挿入する (前置テキスト, 後置テキスト, 行頭前置モードか)
+      -- ^ 任意の Markdown 補助スニペットを単純挿入する (前置テキスト, 後置テキスト, 行頭前置モードか。標準装飾はスマート変換コマンド群を優先)
+    | CmdToggleInlineFormat !InlineFormatKind
+      -- ^ 選択範囲またはカーソル位置へインライン Markdown 装飾 (太字・斜体・取り消し線・コード・傍点) をトグル適用する
+    | CmdSetHeadingLevel !HeadingLevel
+      -- ^ 選択行の見出しレベルを設定・切替・解除する (@HeadingNone@ で標準テキスト化、同一レベル再適用で解除)
+    | CmdToggleListFormat !ListFormatKind
+      -- ^ 選択行のリスト書式 (箇条書き・番号付き連番・チェックリスト) をインデント保持で切替・トグル解除する
+    | CmdToggleBlockquote
+      -- ^ 選択行の引用 (@> @) をトグル適用・解除する
+    | CmdInsertLink
+      -- ^ 選択テキスト (URL 判定付き) へ Markdown リンクをスマート挿入する
     | CmdInsertRubySnippet !Text !Text !Text
       -- ^ ルビ入力補助スニペットを挿入する (親文字開始記号, 読み開始記号, 読み終了記号)
     | CmdIndentMore
@@ -271,6 +358,24 @@ instance ToJSON EditorCommand where
         , "suffix"       Aeson..= suffix
         , "isLinePrefix" Aeson..= isLinePrefix
         ]
+    toJSON (CmdToggleInlineFormat kind) = Aeson.object
+        [ "type" Aeson..= ("toggleInlineFormat" :: Text)
+        , "kind" Aeson..= inlineFormatKindToText kind
+        ]
+    toJSON (CmdSetHeadingLevel level) = Aeson.object
+        [ "type"  Aeson..= ("setHeadingLevel" :: Text)
+        , "level" Aeson..= headingLevelToInt level
+        ]
+    toJSON (CmdToggleListFormat kind) = Aeson.object
+        [ "type" Aeson..= ("toggleListFormat" :: Text)
+        , "kind" Aeson..= listFormatKindToText kind
+        ]
+    toJSON CmdToggleBlockquote = Aeson.object
+        [ "type" Aeson..= ("toggleBlockquote" :: Text)
+        ]
+    toJSON CmdInsertLink = Aeson.object
+        [ "type" Aeson..= ("insertLink" :: Text)
+        ]
     toJSON (CmdInsertRubySnippet opener readOpen readClose) = Aeson.object
         [ "type"      Aeson..= ("insertRubySnippet" :: Text)
         , "opener"    Aeson..= opener
@@ -318,7 +423,11 @@ data EditorEvent
     | EvtHistoryState !Bool !Bool
       -- ^ Undo / Redo 可否が更新された (canUndo, canRedo)
     | EvtOpenCommandPalette
-      -- ^ コマンドパレット起動ショートカット (@Ctrl+K@ / @Cmd+K@) が押された
+      -- ^ コマンドパレット起動ショートカット (@Ctrl+Shift+P@ / @Cmd+Shift+P@) が押された
+    | EvtTogglePreview
+      -- ^ 編集 / プレビュー切替ショートカット (@Ctrl+Alt+P@ / @Cmd+Option+P@) が押された
+    | EvtOpenShortcutsHelp
+      -- ^ ショートカット一覧ヘルプ起動ショートカット (@Ctrl+/@ / @Cmd+/@) が押された
     deriving (Eq, Show)
 
 instance FromJSON EditorEvent where
@@ -370,6 +479,10 @@ instance FromJSON EditorEvent where
                     <*> obj Aeson..: "canRedo"
             "openCommandPalette" ->
                 pure EvtOpenCommandPalette
+            "togglePreview" ->
+                pure EvtTogglePreview
+            "openShortcutsHelp" ->
+                pure EvtOpenShortcutsHelp
             other ->
                 fail ("Unknown editor event type: " <> Txt.unpack other)
 

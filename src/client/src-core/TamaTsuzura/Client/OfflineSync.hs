@@ -982,6 +982,8 @@ data OfflineStore = OfflineStore
       -- ^ 現在のビューポートが小型スマートフォン幅 (@max-width: 600px@) かを判定する
     , isCoarsePointer             :: !(IO Bool)
       -- ^ 現在の主入力装置がタッチ等の粗ポインタ (@pointer: coarse@) かを判定する
+    , isMacPlatform               :: !(IO Bool)
+      -- ^ 現在のブラウザ実行環境が macOS / iPadOS 等の Apple 系プラットフォームかを判定する (ショートカット表記出し分け用)
     , listCursorPositions         :: !(UserId -> IO (Either Text [DocumentCursorPosition]))
       -- ^ 指定ユーザー所有の文書別カーソル・スクロール位置一覧を読み込む
     , putCursorPosition           :: !(DocumentCursorPosition -> IO ())
@@ -1511,6 +1513,7 @@ noopOfflineStore = OfflineStore
     , isViewportNarrow            = pure False
     , isViewportCompact           = pure False
     , isCoarsePointer             = pure False
+    , isMacPlatform               = pure False
     , listCursorPositions         = \ _ -> pure (Right [])
     , putCursorPosition           = \ _ -> pure ()
     , flushCursorPosition         = \ _ -> pure ()
@@ -1649,6 +1652,10 @@ foreign import javascript unsafe
     jsIsCoarsePointer :: IO Bool
 
 foreign import javascript unsafe
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.isMacPlatform === 'function') ? globalThis.__tamatsuzuraOffline.isMacPlatform() : false"
+    jsIsMacPlatform :: IO Bool
+
+foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeCoarsePointer === 'function') { globalThis.__tamatsuzuraOffline.subscribeCoarsePointer($1); }"
     jsSubscribeCoarsePointer :: JSVal -> IO ()
 
@@ -1710,6 +1717,7 @@ browserOfflineStore = OfflineStore
     , isViewportNarrow            = jsIsViewportNarrow
     , isViewportCompact           = jsIsViewportCompact
     , isCoarsePointer             = jsIsCoarsePointer
+    , isMacPlatform               = jsIsMacPlatform
     , listCursorPositions         = listCursorPositionsBrowser
     , putCursorPosition           = putCursorPositionBrowser
     , flushCursorPosition         = flushCursorPositionBrowser

@@ -1043,6 +1043,98 @@ data UiMessages = UiMessages
       -- ^ 現在のパスワード不一致エラー
     , errRateLimitedMessage          :: !Text
       -- ^ 429 Too Many Requests レート制限エラー
+    , actionShortcutsHelp            :: !Text
+      -- ^ ショートカット一覧ヘルプ起動ボタンラベル
+    , shortcutsModalTitle            :: !Text
+      -- ^ ショートカット一覧モーダル見出し
+    , shortcutsModalSubtitle         :: !Text
+      -- ^ ショートカット一覧モーダル補足説明
+    , shortcutsModalClose            :: !Text
+      -- ^ ショートカット一覧モーダルを閉じるボタンラベル
+    , shortcutsBrowserReservedNote   :: !Text
+      -- ^ ブラウザ予約キーが優先される場合の代替操作案内
+    , shortcutsCatGeneral            :: !Text
+      -- ^ ショートカットカテゴリ: 基本・検索操作
+    , shortcutsCatInline             :: !Text
+      -- ^ ショートカットカテゴリ: インライン装飾
+    , shortcutsCatBlock              :: !Text
+      -- ^ ショートカットカテゴリ: 見出し・段落・リスト
+    , shortcutsCatRuby               :: !Text
+      -- ^ ショートカットカテゴリ: ルビ・傍点
+    , shortcutsCatViewTools          :: !Text
+      -- ^ ショートカットカテゴリ: 表示・ツール
+    , shortcutLabelSave              :: !Text
+      -- ^ ショートカット名: 保存
+    , shortcutLabelUndo              :: !Text
+      -- ^ ショートカット名: 元に戻す
+    , shortcutLabelRedo              :: !Text
+      -- ^ ショートカット名: やり直す
+    , shortcutLabelFind              :: !Text
+      -- ^ ショートカット名: 文書内検索
+    , shortcutLabelReplace           :: !Text
+      -- ^ ショートカット名: 検索と置換
+    , shortcutLabelFindNext          :: !Text
+      -- ^ ショートカット名: 次の一致へ移動
+    , shortcutLabelFindPrev          :: !Text
+      -- ^ ショートカット名: 前の一致へ移動
+    , shortcutLabelBold              :: !Text
+      -- ^ ショートカット名: 太字
+    , shortcutLabelItalic            :: !Text
+      -- ^ ショートカット名: 斜体
+    , shortcutLabelStrikethrough     :: !Text
+      -- ^ ショートカット名: 取り消し線
+    , shortcutLabelInlineCode        :: !Text
+      -- ^ ショートカット名: インラインコード
+    , shortcutLabelLink              :: !Text
+      -- ^ ショートカット名: リンクを挿入
+    , shortcutLabelNormalText        :: !Text
+      -- ^ ショートカット名: 標準テキスト (見出し解除)
+    , shortcutLabelHeading1          :: !Text
+      -- ^ ショートカット名: 見出し 1
+    , shortcutLabelHeading2          :: !Text
+      -- ^ ショートカット名: 見出し 2
+    , shortcutLabelHeading3          :: !Text
+      -- ^ ショートカット名: 見出し 3
+    , shortcutLabelHeading4          :: !Text
+      -- ^ ショートカット名: 見出し 4
+    , shortcutLabelHeading5          :: !Text
+      -- ^ ショートカット名: 見出し 5
+    , shortcutLabelHeading6          :: !Text
+      -- ^ ショートカット名: 見出し 6
+    , shortcutLabelOrderedList       :: !Text
+      -- ^ ショートカット名: 番号付きリスト
+    , shortcutLabelBulletList        :: !Text
+      -- ^ ショートカット名: 箇条書きリスト
+    , shortcutLabelChecklist         :: !Text
+      -- ^ ショートカット名: チェックリスト
+    , shortcutLabelBlockquote        :: !Text
+      -- ^ ショートカット名: 引用
+    , shortcutLabelIndentMore        :: !Text
+      -- ^ ショートカット名: 字下げ (インデント増)
+    , shortcutLabelIndentLess        :: !Text
+      -- ^ ショートカット名: 字上げ (インデント減)
+    , shortcutLabelRuby              :: !Text
+      -- ^ ショートカット名: ルビを挿入
+    , shortcutLabelBouten            :: !Text
+      -- ^ ショートカット名: 傍点を切り替え
+    , shortcutLabelTogglePreview     :: !Text
+      -- ^ ショートカット名: 編集 / プレビュー切替
+    , shortcutLabelCommandPalette    :: !Text
+      -- ^ ショートカット名: 拡張コマンドパレット
+    , shortcutLabelShortcutsHelp     :: !Text
+      -- ^ ショートカット名: ショートカット一覧を表示
+    , shortcutNoteIndentFallback     :: !Text
+      -- ^ 字下げ・字上げショートカットのブラウザ予約キー代替注記
+    , shortcutNotePaletteFallback    :: !Text
+      -- ^ コマンドパレットショートカットの代替起動注記
+    , editorPlaceholderPrefix        :: !Text
+      -- ^ 本文プレースホルダーの冒頭案内文言
+    , editorPlaceholderSaveSuffix    :: !Text
+      -- ^ 本文プレースホルダーの保存キー後ろ文言
+    , editorPlaceholderFindSuffix    :: !Text
+      -- ^ 本文プレースホルダーの検索キー後ろ文言
+    , editorPlaceholderHelpSuffix    :: !Text
+      -- ^ 本文プレースホルダーのヘルプキー後ろ文言
     } deriving (Eq, Show)
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -1545,6 +1637,52 @@ jaMessages = UiMessages
     , noticeBulkFailCountPrefix      = "（"
     , noticeBulkFailCountSuffix      = " 件失敗"
     , noticeBulkFailDetailClose      = "）"
+    , actionShortcutsHelp            = "ショートカット"
+    , shortcutsModalTitle            = "キーボードショートカット"
+    , shortcutsModalSubtitle         = "物理キーボードが使用できる環境では画面幅を問わず動作します。Markdown 装飾・見出し・リストは Markdown 形式の文書で有効です。"
+    , shortcutsModalClose            = "閉じる"
+    , shortcutsBrowserReservedNote   = "※ 一部のキーはブラウザや OS の予約操作が優先される場合があります。その際は代替キーまたはツールバー／メニューから操作してください。"
+    , shortcutsCatGeneral            = "基本・検索操作"
+    , shortcutsCatInline             = "インライン装飾 (Markdown)"
+    , shortcutsCatBlock              = "見出し・段落・リスト"
+    , shortcutsCatRuby               = "ルビ・傍点 (Markdown)"
+    , shortcutsCatViewTools          = "表示・ツール"
+    , shortcutLabelSave              = "保存"
+    , shortcutLabelUndo              = "元に戻す"
+    , shortcutLabelRedo              = "やり直す"
+    , shortcutLabelFind              = "文書内検索"
+    , shortcutLabelReplace           = "検索と置換"
+    , shortcutLabelFindNext          = "次の一致へ移動"
+    , shortcutLabelFindPrev          = "前の一致へ移動"
+    , shortcutLabelBold              = "太字"
+    , shortcutLabelItalic            = "斜体"
+    , shortcutLabelStrikethrough     = "取り消し線"
+    , shortcutLabelInlineCode        = "インラインコード"
+    , shortcutLabelLink              = "リンクを挿入"
+    , shortcutLabelNormalText        = "標準テキスト (見出し解除)"
+    , shortcutLabelHeading1          = "見出し 1"
+    , shortcutLabelHeading2          = "見出し 2"
+    , shortcutLabelHeading3          = "見出し 3"
+    , shortcutLabelHeading4          = "見出し 4"
+    , shortcutLabelHeading5          = "見出し 5"
+    , shortcutLabelHeading6          = "見出し 6"
+    , shortcutLabelOrderedList       = "番号付きリスト"
+    , shortcutLabelBulletList        = "箇条書きリスト"
+    , shortcutLabelChecklist         = "チェックリスト"
+    , shortcutLabelBlockquote        = "引用"
+    , shortcutLabelIndentMore        = "字下げ (インデント増)"
+    , shortcutLabelIndentLess        = "字上げ (インデント減)"
+    , shortcutLabelRuby              = "ルビを挿入"
+    , shortcutLabelBouten            = "傍点 (トグル)"
+    , shortcutLabelTogglePreview     = "編集 / プレビュー切替"
+    , shortcutLabelCommandPalette    = "拡張コマンドパレット"
+    , shortcutLabelShortcutsHelp     = "ショートカット一覧を表示"
+    , shortcutNoteIndentFallback     = "ブラウザの戻る／進むと競合する場合は Tab / Shift+Tab を利用してください。"
+    , shortcutNotePaletteFallback    = "ブラウザ側ショートカットと競合する場合はツールバーの「コマンド」ボタンから開けます。"
+    , editorPlaceholderPrefix        = "ここに本文を入力してください（"
+    , editorPlaceholderSaveSuffix    = " で保存 / "
+    , editorPlaceholderFindSuffix    = " で検索 / "
+    , editorPlaceholderHelpSuffix    = " でショートカット一覧）"
     }
 
 -- | 文書フォーマットをユーザー向け表示文字列へ変換する。

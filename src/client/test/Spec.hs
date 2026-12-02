@@ -196,6 +196,9 @@ import           TamaTsuzura.Client.EditorBridge
     , EditorSearchStatus(..)
     , EditorStats(..)
     , EditorSyncPayload(..)
+    , HeadingLevel(..)
+    , InlineFormatKind(..)
+    , ListFormatKind(..)
     , PendingEditorBody(..)
     , computeTextStats
     , decodeEditorEventJson
@@ -343,6 +346,19 @@ import           TamaTsuzura.Client.Routing
     , formatAppRoute
     , noopBrowserRouter
     , parseAppRoute
+    )
+import           TamaTsuzura.Client.Shortcuts
+    ( ShortcutCategory(..)
+    , ShortcutEntry(..)
+    , ShortcutId(..)
+    , ShortcutPlatform(..)
+    , ShortcutSection(..)
+    , formatEditorPlaceholder
+    , formatTitleWithShortcut
+    , shortcutCatalog
+    , shortcutKeyBindings
+    , shortcutPlatformFromBool
+    , shortcutPrimaryKey
     )
 import           TamaTsuzura.Client.View
     ( displayTitle
@@ -10668,6 +10684,109 @@ spec = do
             fmap (.cursorOffset) (Map.lookup rawPromoted.id sSavedPromoted.cursorPositions) `shouldBe` Just 4
             rens <- readIORef renamesRef
             rens `shouldSatisfy` elem (userAlice.id, rawLocal.id, rawPromoted.id)
+
+    describe "M30 Phase 1: Shortcut catalog, platform detection, and EditorBridge smart-edit protocol" $ do
+        it "covers every ShortcutId exactly once in shortcutCatalog with platform-specific bindings" $ do
+            let allIds :: [ShortcutId]
+                allIds = [minBound .. maxBound]
+
+                stdSections :: [ShortcutSection]
+                stdSections = shortcutCatalog jaMessages PlatformStandard
+
+                macSections :: [ShortcutSection]
+                macSections = shortcutCatalog jaMessages PlatformMac
+
+                stdEntries :: [ShortcutEntry]
+                stdEntries = concatMap (.entries) stdSections
+
+                macEntries :: [ShortcutEntry]
+                macEntries = concatMap (.entries) macSections
+
+            map (.category) stdSections
+                `shouldBe` [ShortcutCatGeneral, ShortcutCatInline, ShortcutCatBlock, ShortcutCatRuby, ShortcutCatViewTools]
+            Set.fromList (map (.shortcutId) stdEntries) `shouldBe` Set.fromList allIds
+            length stdEntries `shouldBe` length allIds
+            Set.fromList (map (.shortcutId) macEntries) `shouldBe` Set.fromList allIds
+            all (\ e -> not (null e.keys) && not (any Txt.null e.keys)) stdEntries `shouldBe` True
+            all (\ e -> not (null e.keys) && not (any Txt.null e.keys)) macEntries `shouldBe` True
+
+            -- Verify Google Docs alignment and Mod+K -> Link / Mod+Shift+P -> Command Palette migration
+            shortcutPrimaryKey PlatformStandard ScLink `shouldBe` "Ctrl+K"
+            shortcutPrimaryKey PlatformMac ScLink `shouldBe` "⌘K"
+            shortcutPrimaryKey PlatformStandard ScCommandPalette `shouldBe` "Ctrl+Shift+P"
+            shortcutPrimaryKey PlatformMac ScCommandPalette `shouldBe` "⌘⇧P"
+            shortcutPrimaryKey PlatformStandard ScShortcutsHelp `shouldBe` "Ctrl+/"
+            shortcutPrimaryKey PlatformMac ScShortcutsHelp `shouldBe` "⌘/"
+            shortcutKeyBindings PlatformStandard ScRedo `shouldBe` ["Ctrl+Y", "Ctrl+Shift+Z"]
+            shortcutKeyBindings PlatformMac ScRedo `shouldBe` ["⌘⇧Z", "⌘Y"]
+            shortcutKeyBindings PlatformStandard ScStrikethrough `shouldBe` ["Alt+Shift+5", "Ctrl+Shift+X"]
+            shortcutKeyBindings PlatformMac ScStrikethrough `shouldBe` ["⌘⇧X"]
+            shortcutKeyBindings PlatformMac ScReplace `shouldBe` ["⌘⌥F", "⌘⇧H"]
+            shortcutPlatformFromBool True `shouldBe` PlatformMac
+            shortcutPlatformFromBool False `shouldBe` PlatformStandard
+
+        it "formats button title hints and editor placeholder according to platform" $ do
+            formatTitleWithShortcut PlatformStandard "太字" ScBold `shouldBe` "太字 (Ctrl+B)"
+            formatTitleWithShortcut PlatformMac "太字" ScBold `shouldBe` "太字 (⌘B)"
+            let stdPh :: Text
+                stdPh = formatEditorPlaceholder jaMessages PlatformStandard
+                macPh :: Text
+                macPh = formatEditorPlaceholder jaMessages PlatformMac
+            Txt.isInfixOf "Ctrl+S" stdPh `shouldBe` True
+            Txt.isInfixOf "Ctrl+/" stdPh `shouldBe` True
+            Txt.isInfixOf "⌘S" macPh `shouldBe` True
+            Txt.isInfixOf "⌘/" macPh `shouldBe` True
+
+        it "encodes smart Markdown EditorCommands and decodes new shortcut EditorEvents" $ do
+            encodeEditorCommandJson (CmdToggleInlineFormat InlineFmtBold)
+                `shouldSatisfy` (\ s -> Txt.isInfixOf "\"toggleInlineFormat\"" s && Txt.isInfixOf "\"bold\"" s)
+            encodeEditorCommandJson (CmdToggleInlineFormat InlineFmtItalic)
+                `shouldSatisfy` (\ s -> Txt.isInfixOf "\"toggleInlineFormat\"" s && Txt.isInfixOf "\"italic\"" s)
+            encodeEditorCommandJson (CmdToggleInlineFormat InlineFmtStrikethrough)
+                `shouldSatisfy` (\ s -> Txt.isInfixOf "\"toggleInlineFormat\"" s && Txt.isInfixOf "\"strikethrough\"" s)
+            encodeEditorCommandJson (CmdToggleInlineFormat InlineFmtCode)
+                `shouldSatisfy` (\ s -> Txt.isInfixOf "\"toggleInlineFormat\"" s && Txt.isInfixOf "\"code\"" s)
+            encodeEditorCommandJson (CmdToggleInlineFormat InlineFmtBouten)
+                `shouldSatisfy` (\ s -> Txt.isInfixOf "\"toggleInlineFormat\"" s && Txt.isInfixOf "\"bouten\"" s)
+            mapM_
+                (\ (lvl, n) ->
+                    encodeEditorCommandJson (CmdSetHeadingLevel lvl)
+                        `shouldSatisfy` (\ s -> Txt.isInfixOf "\"setHeadingLevel\"" s && Txt.isInfixOf ("\"level\":" <> Txt.pack (show n)) s)
+                )
+                [ (HeadingNone, 0 :: Int)
+                , (Heading1,    1)
+                , (Heading2,    2)
+                , (Heading3,    3)
+                , (Heading4,    4)
+                , (Heading5,    5)
+                , (Heading6,    6)
+                ]
+            encodeEditorCommandJson (CmdToggleListFormat ListBullet)
+                `shouldSatisfy` (\ s -> Txt.isInfixOf "\"toggleListFormat\"" s && Txt.isInfixOf "\"bullet\"" s)
+            encodeEditorCommandJson (CmdToggleListFormat ListOrdered)
+                `shouldSatisfy` (\ s -> Txt.isInfixOf "\"toggleListFormat\"" s && Txt.isInfixOf "\"ordered\"" s)
+            encodeEditorCommandJson (CmdToggleListFormat ListChecklist)
+                `shouldSatisfy` (\ s -> Txt.isInfixOf "\"toggleListFormat\"" s && Txt.isInfixOf "\"checklist\"" s)
+            encodeEditorCommandJson CmdToggleBlockquote
+                `shouldSatisfy` Txt.isInfixOf "\"toggleBlockquote\""
+            encodeEditorCommandJson CmdInsertLink
+                `shouldSatisfy` Txt.isInfixOf "\"insertLink\""
+
+            decodeEditorEventJson "{\"type\":\"togglePreview\"}" `shouldBe` Right EvtTogglePreview
+            decodeEditorEventJson "{\"type\":\"openShortcutsHelp\"}" `shouldBe` Right EvtOpenShortcutsHelp
+
+        it "detects macOS platform via OfflineStore on Initialize" $ do
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
+            let macEnv :: ClientEnv
+                macEnv = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { isMacPlatform = pure True
+                        }
+                    }
+            (stAfterInit, emitted) <- runUpdateStep macEnv Initialize (initialClientState bundledExtensions)
+            emitted `shouldSatisfy` elem (PlatformDetected PlatformMac)
+            (stMac, _) <- runUpdateStep macEnv (PlatformDetected PlatformMac) stAfterInit
+            stMac.shortcutPlatform `shouldBe` PlatformMac
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

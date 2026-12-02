@@ -1,0 +1,511 @@
+// Pure Markdown smart formatting and toggle helpers for CodeMirror 6.
+// Designed to operate on minimal document slices (with baseOffset) so multi-MB
+// documents never need full-document copies or JS<->Wasm round-trips.
+
+const INLINE_MARKERS = {
+  bold: { open: "**", close: "**", isStar: true },
+  italic: { open: "*", close: "*", isStar: true },
+  strikethrough: { open: "~~", close: "~~", isStar: false },
+  code: { open: "`", close: "`", isStar: false },
+  bouten: { open: "《《", close: "》》", isStar: false },
+};
+
+function countLeftChar(str, pos, ch) {
+  let count = 0;
+  for (let i = pos - 1; i >= 0 && str[i] === ch; i -= 1) {
+    count += 1;
+  }
+  return count;
+}
+
+function countRightChar(str, pos, ch) {
+  let count = 0;
+  for (let i = pos; i < str.length && str[i] === ch; i += 1) {
+    count += 1;
+  }
+  return count;
+}
+
+function hasSingleStarDelimiter(str) {
+  for (let i = 0; i < str.length; i += 1) {
+    if (str[i] === "*") {
+      let run = 1;
+      while (i + run < str.length && str[i + run] === "*") {
+        run += 1;
+      }
+      if (run % 2 === 1) {
+        return true;
+      }
+      i += run - 1;
+    }
+  }
+  return false;
+}
+
+/**
+ * Toggle inline Markdown formatting around the selection or caret.
+ * Supports bold (**), italic (*), strikethrough (~~), code (`), and bouten (《《》》).
+ * Handles nested ***bold+italic*** accurately without misclassifying markers.
+ */
+export function computeToggleInlineFormat(sliceText, relFrom, relTo, kind, baseOffset = 0) {
+  const spec = INLINE_MARKERS[kind];
+  if (!spec) {
+    return null;
+  }
+  const reversed = relFrom > relTo;
+  const from = Math.min(relFrom, relTo);
+  const to = Math.max(relFrom, relTo);
+  const { open, close, isStar } = spec;
+
+  const mkSelection = (a, b) => (reversed ? { anchor: b, head: a } : { anchor: a, head: b });
+
+  // Caret only (empty selection)
+  if (from === to) {
+    if (isStar) {
+      const leftStars = countLeftChar(sliceText, from, "*");
+      const rightStars = countRightChar(sliceText, from, "*");
+      const isEmptyWrapped =
+        kind === "bold"
+          ? leftStars >= 2 && rightStars >= 2
+          : leftStars % 2 === 1 && rightStars % 2 === 1;
+      if (isEmptyWrapped) {
+        return {
+          changes: [
+            {
+              from: baseOffset + from - open.length,
+              to: baseOffset + from + close.length,
+              insert: "",
+            },
+          ],
+          selection: {
+            anchor: baseOffset + from - open.length,
+            head: baseOffset + from - open.length,
+          },
+        };
+      }
+    } else if (
+      from >= open.length &&
+      sliceText.slice(from - open.length, from) === open &&
+      sliceText.slice(from, from + close.length) === close
+    ) {
+      return {
+        changes: [
+          {
+            from: baseOffset + from - open.length,
+            to: baseOffset + from + close.length,
+            insert: "",
+          },
+        ],
+        selection: {
+          anchor: baseOffset + from - open.length,
+          head: baseOffset + from - open.length,
+        },
+      };
+    }
+
+    return {
+      changes: [
+        {
+          from: baseOffset + from,
+          to: baseOffset + from,
+          insert: open + close,
+        },
+      ],
+      selection: {
+        anchor: baseOffset + from + open.length,
+        head: baseOffset + from + open.length,
+      },
+    };
+  }
+
+  // Non-empty selection: 1) Check markers immediately outside the selection
+  const selected = sliceText.slice(from, to);
+  if (isStar) {
+    const leftStars = countLeftChar(sliceText, from, "*");
+    const rightStars = countRightChar(sliceText, to, "*");
+    const isOuterWrapped =
+      kind === "bold"
+        ? leftStars >= 2 && rightStars >= 2 && !selected.includes("**")
+        : leftStars % 2 === 1 && rightStars % 2 === 1 && !hasSingleStarDelimiter(selected);
+    if (isOuterWrapped) {
+      return {
+        changes: [
+          { from: baseOffset + from - open.length, to: baseOffset + from, insert: "" },
+          { from: baseOffset + to, to: baseOffset + to + close.length, insert: "" },
+        ],
+        selection: mkSelection(baseOffset + from - open.length, baseOffset + to - open.length),
+      };
+    }
+  } else if (
+    from >= open.length &&
+    sliceText.slice(from - open.length, from) === open &&
+    sliceText.slice(to, to + close.length) === close &&
+    !selected.includes(open) &&
+    !selected.includes(close)
+  ) {
+    return {
+      changes: [
+        { from: baseOffset + from - open.length, to: baseOffset + from, insert: "" },
+        { from: baseOffset + to, to: baseOffset + to + close.length, insert: "" },
+      ],
+      selection: mkSelection(baseOffset + from - open.length, baseOffset + to - open.length),
+    };
+  }
+
+  // Non-empty selection: 2) Check markers inside the selected boundaries
+  if (isStar) {
+    const outerLeftStars = countLeftChar(sliceText, from, "*");
+    const outerRightStars = countRightChar(sliceText, to, "*");
+    const innerLeft = countRightChar(selected, 0, "*");
+    const innerRight = countLeftChar(selected, selected.length, "*");
+    if (
+      outerLeftStars === 0 &&
+      outerRightStars === 0 &&
+      kind === "bold" &&
+      innerLeft >= 2 &&
+      innerRight >= 2 &&
+      selected.length >= 4
+    ) {
+      const inner = selected.slice(2, selected.length - 2);
+      if (!inner.includes("**")) {
+        return {
+          changes: [
+            { from: baseOffset + from, to: baseOffset + to, insert: inner },
+          ],
+          selection: mkSelection(baseOffset + from, baseOffset + from + inner.length),
+        };
+      }
+    } else if (
+      outerLeftStars === 0 &&
+      outerRightStars === 0 &&
+      kind === "italic" &&
+      innerLeft % 2 === 1 &&
+      innerRight % 2 === 1 &&
+      selected.length >= 2
+    ) {
+      const inner = selected.slice(1, selected.length - 1);
+      if (!hasSingleStarDelimiter(inner)) {
+        return {
+          changes: [
+            { from: baseOffset + from, to: baseOffset + to, insert: inner },
+          ],
+          selection: mkSelection(baseOffset + from, baseOffset + from + inner.length),
+        };
+      }
+    }
+  } else if (
+    selected.startsWith(open) &&
+    selected.endsWith(close) &&
+    selected.length >= open.length + close.length
+  ) {
+    const inner = selected.slice(open.length, selected.length - close.length);
+    if (!inner.includes(open) && !inner.includes(close)) {
+      return {
+        changes: [
+          { from: baseOffset + from, to: baseOffset + to, insert: inner },
+        ],
+        selection: mkSelection(baseOffset + from, baseOffset + from + inner.length),
+      };
+    }
+  }
+
+  // Non-empty selection: 3) Wrap with markers
+  return {
+    changes: [
+      { from: baseOffset + from, to: baseOffset + to, insert: open + selected + close },
+    ],
+    selection: mkSelection(baseOffset + from + open.length, baseOffset + to + open.length),
+  };
+}
+
+function splitSliceLines(sliceText) {
+  const lines = [];
+  let start = 0;
+  for (let i = 0; i <= sliceText.length; i += 1) {
+    if (i === sliceText.length || sliceText[i] === "\n") {
+      lines.push({ start, end: i, text: sliceText.slice(start, i) });
+      start = i + 1;
+    }
+  }
+  return lines;
+}
+
+function getTargetLineRange(lines, from, to) {
+  let startIdx = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (from >= lines[i].start && from <= lines[i].end) {
+      startIdx = i;
+      break;
+    }
+  }
+  const effectiveEnd = to > from && lines.some((l, idx) => idx > startIdx && l.start === to) ? to - 1 : to;
+  let endIdx = startIdx;
+  for (let i = startIdx; i < lines.length; i += 1) {
+    if (effectiveEnd >= lines[i].start && effectiveEnd <= lines[i].end) {
+      endIdx = i;
+      break;
+    }
+  }
+  return { startIdx, endIdx };
+}
+
+function mapPositionAfterEdits(pos, edits) {
+  let delta = 0;
+  for (const edit of edits) {
+    if (pos < edit.from) {
+      break;
+    }
+    if (pos >= edit.to) {
+      delta += edit.insert.length - (edit.to - edit.from);
+    } else {
+      return edit.from + delta + edit.insert.length;
+    }
+  }
+  return pos + delta;
+}
+
+function finalizeLineEdits(edits, relFrom, relTo, baseOffset) {
+  const nextAnchor = mapPositionAfterEdits(relFrom, edits);
+  const nextHead = mapPositionAfterEdits(relTo, edits);
+  const nonEmptyChanges = edits
+    .filter((e) => e.from !== e.to || e.insert.length > 0)
+    .map((e) => ({
+      from: baseOffset + e.from,
+      to: baseOffset + e.to,
+      insert: e.insert,
+    }));
+  return {
+    changes: nonEmptyChanges,
+    selection: {
+      anchor: baseOffset + nextAnchor,
+      head: baseOffset + nextHead,
+    },
+  };
+}
+
+/**
+ * Set, switch, or clear Markdown ATX heading level (0 = normal text, 1..6 = H1..H6).
+ * Re-applying the same heading level toggles it back to normal text.
+ */
+export function computeSetHeadingLevel(sliceText, relFrom, relTo, level, baseOffset = 0) {
+  if (!Number.isInteger(level) || level < 0 || level > 6) {
+    return null;
+  }
+  const from = Math.min(relFrom, relTo);
+  const to = Math.max(relFrom, relTo);
+  const lines = splitSliceLines(sliceText);
+  const { startIdx, endIdx } = getTargetLineRange(lines, from, to);
+
+  const parsed = [];
+  for (let i = startIdx; i <= endIdx; i += 1) {
+    const line = lines[i];
+    const match = /^([ \t]*)(#{1,6}[ \t]+)?(.*)$/.exec(line.text);
+    const indent = match ? match[1] : "";
+    const marker = match && match[2] ? match[2] : "";
+    const existingLevel = marker ? marker.trim().length : 0;
+    parsed.push({ line, indent, marker, existingLevel });
+  }
+
+  const allSameTarget = level > 0 && parsed.every((p) => p.existingLevel === level);
+  const targetPrefix = level === 0 || allSameTarget ? "" : "#".repeat(level) + " ";
+
+  const edits = [];
+  for (const item of parsed) {
+    const editFrom = item.line.start + item.indent.length;
+    const editTo = editFrom + item.marker.length;
+    if (item.marker !== targetPrefix) {
+      edits.push({ from: editFrom, to: editTo, insert: targetPrefix });
+    }
+  }
+  return finalizeLineEdits(edits, relFrom, relTo, baseOffset);
+}
+
+function parseListLine(lineText) {
+  let match = /^([ \t]*)([-*+][ \t]+\[[ xX]\][ \t]+)(.*)$/.exec(lineText);
+  if (match) {
+    return { indent: match[1], marker: match[2], kind: "checklist" };
+  }
+  match = /^([ \t]*)([-*+][ \t]+)(.*)$/.exec(lineText);
+  if (match) {
+    return { indent: match[1], marker: match[2], kind: "bullet" };
+  }
+  match = /^([ \t]*)(\d+\.[ \t]+)(.*)$/.exec(lineText);
+  if (match) {
+    return { indent: match[1], marker: match[2], kind: "ordered" };
+  }
+  const wsMatch = /^([ \t]*)/.exec(lineText);
+  return { indent: wsMatch ? wsMatch[1] : "", marker: "", kind: null };
+}
+
+/**
+ * Toggle or switch list formatting ("bullet" | "ordered" | "checklist") across selected lines.
+ * Preserves leading indentation, switches between list kinds cleanly, numbers ordered lists
+ * sequentially, and toggles off when all non-empty target lines already match the requested kind.
+ */
+export function computeToggleListFormat(sliceText, relFrom, relTo, kind, baseOffset = 0) {
+  if (kind !== "bullet" && kind !== "ordered" && kind !== "checklist") {
+    return null;
+  }
+  const from = Math.min(relFrom, relTo);
+  const to = Math.max(relFrom, relTo);
+  const lines = splitSliceLines(sliceText);
+  const { startIdx, endIdx } = getTargetLineRange(lines, from, to);
+
+  const items = [];
+  for (let i = startIdx; i <= endIdx; i += 1) {
+    const line = lines[i];
+    items.push({ line, parsed: parseListLine(line.text) });
+  }
+
+  const nonEmptyItems = items.filter((item) => item.line.text.trim().length > 0);
+  const checkItems = nonEmptyItems.length > 0 ? nonEmptyItems : items;
+  const allSameKind = checkItems.length > 0 && checkItems.every((item) => item.parsed.kind === kind);
+
+  const edits = [];
+  let orderNumber = 1;
+  const multiLine = items.length > 1;
+  for (const item of items) {
+    if (multiLine && item.line.text.trim().length === 0) {
+      continue;
+    }
+    const editFrom = item.line.start + item.parsed.indent.length;
+    const editTo = editFrom + item.parsed.marker.length;
+    let replacement = "";
+    if (!allSameKind) {
+      if (kind === "bullet") {
+        replacement = "- ";
+      } else if (kind === "checklist") {
+        replacement = item.parsed.kind === "checklist" ? item.parsed.marker : "- [ ] ";
+      } else {
+        replacement = `${orderNumber}. `;
+        orderNumber += 1;
+      }
+    }
+    if (item.parsed.marker !== replacement) {
+      edits.push({ from: editFrom, to: editTo, insert: replacement });
+    }
+  }
+  return finalizeLineEdits(edits, relFrom, relTo, baseOffset);
+}
+
+/**
+ * Toggle Markdown blockquote prefix ("> ") across selected lines while preserving indentation.
+ */
+export function computeToggleBlockquote(sliceText, relFrom, relTo, baseOffset = 0) {
+  const from = Math.min(relFrom, relTo);
+  const to = Math.max(relFrom, relTo);
+  const lines = splitSliceLines(sliceText);
+  const { startIdx, endIdx } = getTargetLineRange(lines, from, to);
+
+  const items = [];
+  for (let i = startIdx; i <= endIdx; i += 1) {
+    const line = lines[i];
+    const match = /^([ \t]*)(>[ \t]?)(.*)$/.exec(line.text);
+    if (match) {
+      items.push({ line, indent: match[1], marker: match[2], hasQuote: true });
+    } else {
+      const wsMatch = /^([ \t]*)/.exec(line.text);
+      items.push({ line, indent: wsMatch ? wsMatch[1] : "", marker: "", hasQuote: false });
+    }
+  }
+
+  const allQuoted = items.length > 0 && items.every((item) => item.hasQuote);
+  const edits = [];
+  for (const item of items) {
+    const editFrom = item.line.start + item.indent.length;
+    const editTo = editFrom + item.marker.length;
+    const replacement = allQuoted ? "" : "> ";
+    if (item.marker !== replacement) {
+      edits.push({ from: editFrom, to: editTo, insert: replacement });
+    }
+  }
+  return finalizeLineEdits(edits, relFrom, relTo, baseOffset);
+}
+
+/**
+ * Smart Markdown link insertion:
+ * - If selection is an http(s) URL -> [](url) with caret inside []
+ * - If selection is empty -> [](https://) with caret inside []
+ * - Otherwise -> [selection](https://) with "https://" selected for immediate paste
+ */
+export function computeInsertLink(sliceText, relFrom, relTo, baseOffset = 0) {
+  const from = Math.min(relFrom, relTo);
+  const to = Math.max(relFrom, relTo);
+  const selected = sliceText.slice(from, to);
+
+  if (/^https?:\/\/\S+$/i.test(selected)) {
+    return {
+      changes: [
+        { from: baseOffset + from, to: baseOffset + to, insert: `[](${selected})` },
+      ],
+      selection: {
+        anchor: baseOffset + from + 1,
+        head: baseOffset + from + 1,
+      },
+    };
+  }
+
+  if (selected.length === 0) {
+    return {
+      changes: [
+        { from: baseOffset + from, to: baseOffset + to, insert: "[](https://)" },
+      ],
+      selection: {
+        anchor: baseOffset + from + 1,
+        head: baseOffset + from + 1,
+      },
+    };
+  }
+
+  const urlStart = baseOffset + from + 1 + selected.length + 2;
+  return {
+    changes: [
+      { from: baseOffset + from, to: baseOffset + to, insert: `[${selected}](https://)` },
+    ],
+    selection: {
+      anchor: urlStart,
+      head: urlStart + "https://".length,
+    },
+  };
+}
+
+/**
+ * Insert Aozora/novel ruby markup around the selection or caret.
+ */
+export function computeInsertRuby(
+  sliceText,
+  relFrom,
+  relTo,
+  opener = "｜",
+  readOpen = "《",
+  readClose = "》",
+  baseOffset = 0,
+) {
+  const from = Math.min(relFrom, relTo);
+  const to = Math.max(relFrom, relTo);
+  const selected = sliceText.slice(from, to);
+  const insert = opener + selected + readOpen + readClose;
+  const caret =
+    selected.length > 0
+      ? baseOffset + from + opener.length + selected.length + readOpen.length
+      : baseOffset + from + opener.length;
+  return {
+    changes: [{ from: baseOffset + from, to: baseOffset + to, insert }],
+    selection: { anchor: caret, head: caret },
+  };
+}
+
+/**
+ * Helper used in tests to apply a returned edit result to a plain string.
+ */
+export function applyEditResult(docText, result) {
+  if (!result) {
+    return { text: docText, selection: null };
+  }
+  const sorted = [...result.changes].sort((a, b) => b.from - a.from);
+  let nextText = docText;
+  for (const ch of sorted) {
+    nextText = nextText.slice(0, ch.from) + ch.insert + nextText.slice(ch.to);
+  }
+  return { text: nextText, selection: result.selection };
+}

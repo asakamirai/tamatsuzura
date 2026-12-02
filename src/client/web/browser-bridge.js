@@ -1671,6 +1671,13 @@ class TamaTsuzuraOfflineStoreBridge {
     return window.matchMedia("(pointer: coarse)").matches;
   }
 
+  isMacPlatform() {
+    if (typeof navigator === "undefined") {
+      return false;
+    }
+    return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
+  }
+
   subscribeCoarsePointer(callback) {
     if (typeof callback !== "function" || typeof window === "undefined" || typeof window.matchMedia !== "function") {
       return () => {};
