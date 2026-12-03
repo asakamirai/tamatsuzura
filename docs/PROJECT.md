@@ -10,7 +10,7 @@
 
 ## 現在地
 
-M0〜M31 完了済み。現在は **M32: サーバ・デプロイ・ビルド系セキュリティ強化**（Phase 4）へ進行中（完了後に **M33** へ進行）。
+M0〜M32 完了済み。現在は **M33: クライアント・PWA・IndexedDB セキュリティ強化**（Phase 1）へ進行中。
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
 | --- | --- | --- | --- |
@@ -46,8 +46,8 @@ M0〜M31 完了済み。現在は **M32: サーバ・デプロイ・ビルド系
 | M29 | 文書ごとのカーソル・スクロール位置の自動記憶と復元 | **完了** | [M29.md](./project/history/M29.md) |
 | M30 | エディタ・Markdown 装飾の標準キーボードショートカット対応 | **完了** | [M30.md](./project/history/M30.md) |
 | M31 | PC ブラウザ向けショートカットキーのカスタマイズ対応（影響評価ゲート付き） | **完了** | [M31.md](./project/history/M31.md) |
-| M32 | サーバ・デプロイ・ビルド系セキュリティ強化 | **進行中 (Phase 4)** | — |
-| M33 | クライアント・PWA・IndexedDB セキュリティ強化 | **未着手** | — |
+| M32 | サーバ・デプロイ・ビルド系セキュリティ強化 | **完了** | [M32.md](./project/history/M32.md) |
+| M33 | クライアント・PWA・IndexedDB セキュリティ強化 | **進行中 (Phase 1)** | — |
 
 ※ 各マイルストーンの詳細な目的・完了条件は [project/milestones.md](./project/milestones.md) を参照してください。
 
@@ -55,10 +55,9 @@ M0〜M31 完了済み。現在は **M32: サーバ・デプロイ・ビルド系
 
 ## 次のタスク
 
-- [x] **M32 Phase 1**: 認証レート制限（IPv6 `/64`・IP 非依存防御・Argon2id スロットリング・セッション上限・並行ロック解除レース修正・所有者ヘッダ）
-- [x] **M32 Phase 2**: ユーザー別クォータ・JSON AST ネスト／`TagSet` 防御・信頼プロキシ許可リスト／`PUBLIC_ORIGIN`
-- [x] **M32 Phase 3**: `.htaccess` HTTP→HTTPS／`api.cgi` 遮断・環境変数配線（`api.cgi.in` / `admin-wrapper.sh.in`）・厳格 API CSP／ヘッダ重複解消・Warp `Static.hs`・Admin CLI・権限／Docker ビルド堅牢化
-- [ ] **M32 Phase 4**: 統合・E2E 検証、ドキュメント同期・完了アーカイブ（完了後に **M33** へ進行）
+- [ ] **M33 Phase 1**: IndexedDB `DB_VERSION = 6` 複合主キー (`["ownerId", "docId"]`) 無損失移行・`ownerId` 検証必須化・ログアウト／全端末失効時全量消去・401 時キャッシュ消去・オフライン認証期限とローカルログアウト UI
+- [ ] **M33 Phase 2**: マルチタブ認証状態同期 (`TabAuthStateChanged`)・`X-TamaTsuzura-User-Id` 応答ヘッダ照合・SW アローリスト／`api.cgi` 除外／`no-store` 拒否・サブディレクトリ SW スコープ＋旧登録クリーンアップ・`stripInlineMarkdownForSlug` $O(N)$ 化＆`formatTocEntry` エスケープ
+- [ ] **M33 Phase 3**: クライアントセキュリティ Playwright E2E 追加・全 E2E 検証・ドキュメント同期・完了アーカイブ
 
 ---
 

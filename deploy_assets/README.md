@@ -51,11 +51,17 @@ vi deploy_assets/deploy.conf
 | `USE_HTTPS` | HTTPS 公開時は `true`（`TAMATSUZURA_COOKIE_SECURE=always`） |
 | `ALLOW_REGISTRATION` | ブラウザからの新規ユーザー登録許可（`true` / `false`） |
 | `COOKIE_NAME` | セッション Cookie 名（既定 `tamatsuzura_session`、同一オリジン複数アプリ運用時に変更） |
-| `COOKIE_PATH` | セッション Cookie の `Path` 属性（既定 `"/"`。`__Host-` 接頭辞使用時は `"/"` 固定） |
+| `COOKIE_PATH` | セッション Cookie の `Path` 属性（既定 `"/"`。`__Host-` 接頭辞使用時は `"/"` 固定。同一オリジンのサブディレクトリ配置では `PUBLIC_URL_PATH` 合わせを推奨） |
 | `SESSION_TTL_SECONDS` | セッション有効期間秒数（`60..31536000`、既定 `604800`） |
+| `MAX_SESSIONS_PER_USER` | ユーザーあたりの同時有効セッション数上限（`1..1000`、既定 `30`） |
+| `RATE_LIMIT_IPV6_PREFIX_BITS` | IPv6 レート制限サブネットバケット長（`32..128`、既定 `64`。`api.cgi` と `tamatsuzura-admin` ラッパ双方へ自動反映） |
+| `MAX_DOCUMENTS_PER_USER` | ユーザー別最大文書数クォータ（`1..1000000`、既定 `5000`） |
+| `MAX_REVISIONS_PER_DOCUMENT` | 文書別最大リビジョン数クォータ（`1..1000000`、既定 `5000`） |
+| `MAX_USER_STORAGE_BYTES` | ユーザー別最大ストレージ合計バイト数（`1024..107374182400`、既定 `268435456` = 256 MiB） |
 | `DB_BUSY_TIMEOUT_MS` | SQLite `busy_timeout` ミリ秒（`0..300000`、既定 `5000`） |
 | `SQLITE_JOURNAL_MODE` | SQLite ジャーナルモード（`wal` または `delete`、既定 `wal`。WAL 非対応 NFS 等では `delete`） |
 | `TRUST_PROXY_HEADERS` | リバースプロキシの `X-Forwarded-*` ヘッダ信頼（`true` / `false`） |
+| `TRUSTED_PROXIES` | 信頼プロキシ IP / CIDR 許可リスト（例: `"127.0.0.1,10.0.0.0/8,::1"`、`TRUST_PROXY_HEADERS=true` 時は設定を強く推奨。非空時はフェイルクローズ＋多段ホップ右→左ストリップ） |
 | `HSTS_INCLUDE_SUBDOMAINS` | HTTPS 時の HSTS へ `includeSubDomains` を付与するか（`true` / `false`、共有ドメイン副作用防止のため既定 `false`） |
 | `PERMISSION_PRESET` | `own`（suexec 等で自アカウント実行、既定）・`group`（Web サーバと共有グループ/ACL で実行）・`other`（共有グループ/ACL 不可の別ユーザー環境向け） |
 
@@ -67,7 +73,7 @@ scripts/package-deploy.sh
 # => dist/tamatsuzura-deploy.tar.gz
 ```
 
-`scripts/build-server.sh` はデプロイ先との glibc 互換性確保のため Docker 利用可能時は既定で Docker 環境でビルドします（ホスト `stack` 強制は `USE_DOCKER=0`）。`deploy_assets/deploy.conf` が存在する場合はバンドル内へ自動同梱されます。
+`scripts/build-server.sh` はデプロイ先との glibc 互換性確保のため Docker 利用可能時は既定で Docker 環境でビルドします（ホスト `stack` 強制は `USE_DOCKER=0`）。`deploy_assets/deploy.conf` が存在する場合はバンドル内へ `0600` で自動同梱され、生成された `dist/tamatsuzura-deploy.tar.gz` も `0600` に制限されます。
 
 ### 3. 転送とインストール (デプロイ先ホスト)
 
@@ -97,16 +103,17 @@ curl -i https://example.com/editor/documents/550e8400-e29b-41d4-a716-44665544000
 - 既存の SQLite データベース (`<INTERNAL_DIR>/data/tamatsuzura.sqlite3`) は保持されます。
 - CGI バイナリ・管理 CLI・静的アセット（`PUBLIC_URL_PATH` 展開済み `index.html` / `sw.js` 含む）・`api.cgi`・`.htaccess` は一時ファイル／一時ステージディレクトリへ配置してから `mv` で原子的に差し替えます。
 - **M25 以前からの更新時**: 文書ごとの一意 URL（`/documents/<docId>`）の SPA フォールバックとアセット展開を有効化するため、必ず `./setup.sh` を再実行して `.htaccess`・`index.html`・`sw.js` を更新してください。
+- **M32 以前からの更新時**: 既存の `deploy.conf` のまま `./setup.sh` を再実行すれば新設環境変数（クォータ・セッション上限・IPv6 `/64`・`TAMATSUZURA_PUBLIC_ORIGIN`）および `.htaccess` の HTTP→HTTPS リダイレクト・外部 `api.cgi` 直アクセス遮断・厳格 API CSP 分離が自動的に反映されます。`TRUST_PROXY_HEADERS=true` を使用している環境では、あわせて `deploy.conf` に `TRUSTED_PROXIES`（リバースプロキシの IP/CIDR 一覧）を追記して再実行してください。
 
 ## 管理 CLI (`tamatsuzura-admin`) の利用
 
-`setup.sh` は `<INTERNAL_DIR>/bin/tamatsuzura-admin` として `TAMATSUZURA_DB_PATH`・`TAMATSUZURA_DB_BUSY_TIMEOUT_MS`・`TAMATSUZURA_SQLITE_JOURNAL_MODE` を自動適用するラッパを生成します（実体は `tamatsuzura-admin.bin`）。これにより `--db-path` や `TAMATSUZURA_SQLITE_JOURNAL_MODE=delete` の指定忘れによる別 DB 作成や WAL 汚染を防げます。パスワード指定時はシェル履歴やプロセス一覧への露出を避けるため **`--password-stdin` の利用を強く推奨** します。
+`setup.sh` は `<INTERNAL_DIR>/bin/tamatsuzura-admin` として `TAMATSUZURA_DB_PATH`・`TAMATSUZURA_DB_BUSY_TIMEOUT_MS`・`TAMATSUZURA_SQLITE_JOURNAL_MODE`・`TAMATSUZURA_RATE_LIMIT_IPV6_PREFIX_BITS` を自動適用するラッパを生成します（実体は `tamatsuzura-admin.bin`）。これにより `--db-path` や `TAMATSUZURA_SQLITE_JOURNAL_MODE=delete`・IPv6 プレフィックス長の指定忘れを防げます。M32 より平文 `--password <pw>` 引数は廃止されたため、パスワード指定には **`--password-stdin`（パイプまたは非エコー対話 TTY 入力）** を使用してください。
 
 ```bash
 # ユーザー一覧 (ラッパが DB パスとジャーナルモードを自動設定)
 <INTERNAL_DIR>/bin/tamatsuzura-admin list-users
 
-# 新規ユーザー作成 (--password-stdin 推奨)
+# 新規ユーザー作成 (--password-stdin 必須)
 printf '%s\n' 'StrongPassword123!' | <INTERNAL_DIR>/bin/tamatsuzura-admin create-user --username alice --display-name "Alice" --password-stdin
 
 # パスワード強制リセット (全セッション失効＋レート制限ロック自動解除)

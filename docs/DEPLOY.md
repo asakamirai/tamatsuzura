@@ -16,8 +16,9 @@
        - `.wasm` に `application/wasm`、`.webmanifest` に `application/manifest+json; charset=utf-8` の MIME タイプを設定すること。
        - `sw.js`・`index.html`・`manifest.webmanifest` には `Cache-Control: no-cache` を付与し、ブラウザの Service Worker 更新チェックを阻害しないこと。また現行アセット（`.js` / `.css` / `.wasm` 等）はファイル名にコンテンツハッシュを含まないため、更新時のバージョン不整合を防ぐため全静的アセットに `Cache-Control: no-cache`（または ETag による再検証）を設定することを推奨する。
      - **外部 HTTPS 画像と Content-Security-Policy (CSP) 方針**:
-       - 既定の CSP はプライバシー保護・オフライン整合性のため `img-src 'self' data: blob:` とし、Markdown プレビュー内の外部 `http(s)://` 画像の自動フェッチを遮断します（プレビュー側には別タブで開くフォールバックリンクを併設）。
-       - セルフホスト運用で外部 HTTPS 画像のインライン表示を明示的に許可したい場合は、`.htaccess` またはリバースプロキシの `Content-Security-Policy` の `img-src` へ `https:` を追加してください。
+       - 既定の Web アプリ向け CSP はプライバシー保護・オフライン整合性のため `img-src 'self' data: blob:`、`frame-src 'none'`、`script-src-attr 'none'` を含み、Markdown プレビュー内の外部 `http(s)://` 画像の自動フェッチやフレーム・インラインイベントハンドラを遮断します（プレビュー側には別タブで開くフォールバックリンクを併設）。
+       - `/api/*` レスポンスには独立した厳格 CSP（`default-src 'none'; frame-ancestors 'none'`）および `Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()` を適用し、`.htaccess` 側は `<FilesMatch "^(?!api\.cgi$)">` で静的アセットと `api.cgi` のヘッダ責務を分離して Apache 2xx ヘッダ重複・CSP 衝突を防止します。
+       - セルフホスト運用で外部 HTTPS 画像のインライン表示を明示的に許可したい場合は、`.htaccess` またはリバースプロキシの静的配信側 `Content-Security-Policy` の `img-src` へ `https:` を追加してください。
    - SQLite DB ファイルは Web 公開ディレクトリ外に配置し、環境変数で指定する（WAL モード + `busy_timeout` は初回接続時に自動適用）。
    - ルーティング配置は `SCRIPT_NAME=/cgi-bin/tamatsuzura.cgi, PATH_INFO=/api/...` 方式および `ScriptAlias /api /path/to/tamatsuzura-cgi`（`SCRIPT_NAME=/api, PATH_INFO=/...`）方式の双方に対応。
    - 必須・任意環境変数:
@@ -26,10 +27,15 @@
      - `TAMATSUZURA_SQLITE_JOURNAL_MODE`: SQLite ジャーナルモード（`wal` / `delete`、既定値 `wal`。WAL 共有メモリ非対応の NFS 共有ホスティングでは `delete` を指定）。
      - `TAMATSUZURA_ALLOW_REGISTRATION`: ブラウザからの新規ユーザー登録許可（`true` / `false`、既定値 `true`。クローズド運用時は `false`）。
      - `TAMATSUZURA_SESSION_TTL_SECONDS`: SQLite セッションおよび Cookie `Max-Age` 有効期間秒数（`60..31536000`、既定値 `604800` = 7 日）。
+     - `TAMATSUZURA_MAX_SESSIONS_PER_USER`: ユーザーあたりの同時有効セッション数上限（`1..1000`、既定値 `30`。超過時は `last_accessed_at` 最古を自動追い出し）。
+     - `TAMATSUZURA_RATE_LIMIT_IPV6_PREFIX_BITS`: IPv6 クライアント IP の認証レート制限バケッティング用プレフィックス長（`32..128`、既定値 `64`。`tamatsuzura-admin` にも同値を渡すこと）。
+     - `TAMATSUZURA_MAX_DOCUMENTS_PER_USER` / `TAMATSUZURA_MAX_REVISIONS_PER_DOCUMENT` / `TAMATSUZURA_MAX_USER_STORAGE_BYTES`: ユーザー別 SQLite ストレージクォータ（既定 `5000` 文書・`5000` リビジョン/文書・`268435456` バイト = 256 MiB。超過時は HTTP `413` `payload_too_large`）。
      - `TAMATSUZURA_COOKIE_SECURE`: セッション Cookie の `Secure` 属性方針（`auto` / `always` / `never`、既定値 `auto`。CGI の `HTTPS=on` / `REQUEST_SCHEME=https` を自動検出）。
      - `TAMATSUZURA_COOKIE_NAME`: セッション Cookie 名（1〜64 文字、`[A-Za-z0-9._-]`、既定値 `tamatsuzura_session`。同一オリジンに複数アプリを配置する場合に変更。`__Host-` / `__Secure-` プレフィックスは `never` と併用不可）。
-     - `TAMATSUZURA_COOKIE_PATH`: セッション Cookie の `Path` 属性（`/` 始まり最大 128 文字、既定値 `/`。「`__Host-`」プレフィックス使用時は `/` 固定必須）。
-     - `TAMATSUZURA_TRUST_PROXY_HEADERS`: リバースプロキシ配下で `X-Forwarded-Proto` / `X-Forwarded-Host` / `X-Forwarded-Port` / `X-Forwarded-For`（最右エントリ）を信頼するか（`true` / `false`、既定値 `false`）。
+     - `TAMATSUZURA_COOKIE_PATH`: セッション Cookie の `Path` 属性（`/` 始まり最大 128 文字、既定値 `/`。「`__Host-`」プレフィックス使用時は `/` 固定必須。同一オリジンのサブディレクトリ配置で `__Host-` を使わない場合は `PUBLIC_URL_PATH` と一致するパス例 `/editor` の指定を推奨）。
+     - `TAMATSUZURA_PUBLIC_ORIGIN`: 公開オリジン（`https://example.com` 等、パス・クエリ・末尾スラッシュなし）。指定時は `Host` / `X-Forwarded-Host` より優先して `Origin` / `Referer` 検証の正本として使用される。
+     - `TAMATSUZURA_TRUST_PROXY_HEADERS`: リバースプロキシ配下で `X-Forwarded-Proto` / `X-Forwarded-Host` / `X-Forwarded-Port` / `X-Forwarded-For` を信頼するか（`true` / `false`、既定値 `false`）。
+     - `TAMATSUZURA_TRUSTED_PROXIES`: 信頼するリバースプロキシのカンマ区切り IP / CIDR リスト（例: `127.0.0.1,10.0.0.0/8,::1`）。非空時は直接ピア（`REMOTE_ADDR` / `Wai.remoteHost`）が一致した場合のみ `X-Forwarded-*` を信頼するフェイルクローズ動作となり、`X-Forwarded-For` を右から左へ信頼プロキシ分だけストリップして実クライアント IP を解決する。`TAMATSUZURA_TRUST_PROXY_HEADERS=true` かつ未指定時は既存構成との後方互換（単段最右ホップ参照）で動作するが、`setup.sh` 実行時に許可リスト設定を促す警告を出力する。
      - `TAMATSUZURA_HSTS_INCLUDE_SUBDOMAINS`: HTTPS 応答の `Strict-Transport-Security` へ `; includeSubDomains` を付加するか（`true` / `false`、既定値 `false`。共有ホスティングでの他サブドメインへの副作用防止のため明示オプトイン）。
    - **オンラインバックアップ**:
      - 稼働中の SQLite DB は `tamatsuzura-admin --db-path /path/to/tamatsuzura.sqlite3 backup --output /path/to/backup.sqlite3`（内部で `VACUUM INTO` を実行）で安全にスナップショット取得できます（`DELETE` モード運用時は `TAMATSUZURA_SQLITE_JOURNAL_MODE=delete` を付与して実行してください）。
@@ -67,7 +73,7 @@ scripts/package-deploy.sh
 
 `scripts/build-server.sh` はデプロイ先サーバとの glibc 互換性確保のため、Docker が利用可能な環境では既定で Docker イメージ（Ubuntu 22.04 / 最大要求 `GLIBC_2.34`）を使用してビルドします（ホストの `stack` を強制する場合は `USE_DOCKER=0 scripts/build-server.sh`）。
 `scripts/build-client.sh` は既定で `WASM_OPT=1` を有効化し、`wasm-opt -Oz` による Wasm バイナリサイズ最適化（約 9.35 MB → 約 3.79 MB）および import/export 検証を自動適用します（一時的にスキップする場合は `WASM_OPT=0 scripts/build-client.sh`）。
-`deploy_assets/deploy.conf` を作成済みの場合はバンドルへ自動同梱されます。
+`deploy_assets/deploy.conf` を作成済みの場合はバンドルへ自動同梱され、生成アーカイブ `dist/tamatsuzura-deploy.tar.gz` のパーミッションは自動的に `0600` に制限されます。
 
 ### 2-3. ホスト上での展開とインストール
 
@@ -81,9 +87,9 @@ cd deploy
 ```
 
 `setup.sh` は以下を実行します。
-- `deploy.conf` の全項目・HTTPS 整合・`INTERNAL_DIR` の公開領域外チェック
+- `deploy.conf` の全項目・HTTPS 整合・`INTERNAL_DIR` の公開領域外チェック（M32 以前の `deploy.conf` も安全な既定値でそのまま移行可能。`TRUST_PROXY_HEADERS=true` かつ `TRUSTED_PROXIES` 未指定時は許可リスト設定を促す警告を表示）
 - `INTERNAL_DIR/bin/tamatsuzura-cgi` へのアトミック配置と `INTERNAL_DIR/data/tamatsuzura.sqlite3` の初回準備（既存 DB は保持）
-- `PUBLIC_DIR/` へのクライアント資産コピー、`api.cgi`（環境変数設定 + `cd` + `exec`）および `.htaccess`（`/api/*` リライト・MIME・`Cache-Control: no-cache`・DB 直接配信遮断）の生成
+- `PUBLIC_DIR/` へのクライアント資産コピー、および `0700` 一時ステージディレクトリ経由での `api.cgi`・`.htaccess` 原子的生成（HTTP→HTTPS リダイレクト、外部からの `api.cgi` 直接アクセス遮断、ドットファイル・DB 遮断、`/api/*` リライト、静的側と `api.cgi` の CSP/ヘッダ責務分離）
 - `PERMISSION_PRESET` (`own` / `group` / `other`) または個別上書きモードに応じたパーミッション設定
 
 ---

@@ -118,6 +118,12 @@ RUN_PREFIX="${USER_PREFIX}${RUN_ID}_"
 rm -f "${LAST_RUN_FILE}"
 
 print_cleanup_hint() {
+  local tmp_base="${TMPDIR:-/tmp}"
+  tmp_base="${tmp_base%/}"
+  rm -f \
+    "${tmp_base}/tt-e2e-sessions-${RUN_PREFIX}.json" \
+    "${tmp_base}/tt-e2e-shared-${RUN_PREFIX}.json" \
+    "${tmp_base}/tt-e2e-shared-secondary-${RUN_PREFIX}.json"
   if [ -f "${LAST_RUN_FILE}" ]; then
     echo ""
     echo "Created E2E test user(s) on target server:"

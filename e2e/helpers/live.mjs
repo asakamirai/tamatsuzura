@@ -82,22 +82,90 @@ export function loadSharedSecondaryUser() {
   return null;
 }
 
+function getSharedSessionCachePath() {
+  return path.join(os.tmpdir(), `tt-e2e-sessions-${getRunPrefix()}.json`);
+}
+
+function loadCachedSessionCookies(username) {
+  const p = getSharedSessionCachePath();
+  if (!fs.existsSync(p)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+    const entry = parsed && parsed[String(username || '').toLowerCase()];
+    if (Array.isArray(entry) && entry.length > 0) {
+      return entry;
+    }
+  } catch {
+    // ignore corrupted cache
+  }
+  return null;
+}
+
+function saveCachedSessionCookies(username, cookies) {
+  if (!username || !Array.isArray(cookies) || cookies.length === 0) return;
+  const p = getSharedSessionCachePath();
+  let map = {};
+  if (fs.existsSync(p)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+      if (parsed && typeof parsed === 'object') map = parsed;
+    } catch {
+      map = {};
+    }
+  }
+  map[String(username).toLowerCase()] = cookies;
+  fs.writeFileSync(p, JSON.stringify(map) + '\n', { encoding: 'utf8', mode: 0o600 });
+}
+
+function clearCachedSessionCookies(username) {
+  if (!username) return;
+  const p = getSharedSessionCachePath();
+  if (!fs.existsSync(p)) return;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (parsed && typeof parsed === 'object') {
+      delete parsed[String(username).toLowerCase()];
+      fs.writeFileSync(p, JSON.stringify(parsed) + '\n', { encoding: 'utf8', mode: 0o600 });
+    }
+  } catch {
+    // ignore corrupted cache
+  }
+}
+
+async function tryReuseCachedUiSession(page, username) {
+  const cached = loadCachedSessionCookies(username);
+  if (!cached) return false;
+  await page.context().addCookies(cached);
+  await openApp(page);
+  const ok = await page.locator('.tt-shell').isVisible().catch(() => false);
+  if (!ok) {
+    await page.context().clearCookies();
+    clearCachedSessionCookies(username);
+  }
+  return ok;
+}
+
 /**
  * Authenticate the browser page using either:
  * 1) Supplied existing credentials (TT_TEST_USERNAME / TT_TEST_PASSWORD),
- * 2) Shared user registered earlier in this E2E run (keeps total registrations <= 2
- *    to stay well below the server's 5-per-24h register-ip rate limit), or
+ * 2) Shared user registered earlier in this E2E run (reusing its active session cookie
+ *    when still valid so rapid sequential E2E specs stay well below the server's 15/min
+ *    per-user Argon2id burst cap, and keeping total registrations <= 2), or
  * 3) A freshly registered user (when running a single spec standalone).
  */
 export async function loginOrRegisterShared(page, api, fallbackSuffix = 'shared') {
   const existing = getExistingCredentials();
   if (existing) {
-    await loginViaUi(page, existing.username, existing.password);
+    if (!(await tryReuseCachedUiSession(page, existing.username))) {
+      await loginViaUi(page, existing.username, existing.password);
+    }
     return { creds: existing, usingExisting: true };
   }
   const shared = loadSharedTestUser();
   if (shared) {
-    await loginViaUi(page, shared.username, shared.password);
+    if (!(await tryReuseCachedUiSession(page, shared.username))) {
+      await loginViaUi(page, shared.username, shared.password);
+    }
     return { creds: shared, usingExisting: false };
   }
   const health = await api.health();
@@ -258,6 +326,26 @@ export class LiveApiClient {
   }
 
   async login(username, password) {
+    // Reuse a cached valid session cookie when available so cleanup/helper API calls
+    // do not burn the server's per-user Argon2id burst cap during fast E2E runs.
+    const cached = loadCachedSessionCookies(username);
+    if (cached && this.cookies.size === 0) {
+      for (const c of cached) {
+        if (c && c.name && c.value) this.cookies.set(c.name, c.value);
+      }
+      const meRes = await this.request('GET', '/api/auth/me');
+      if (
+        meRes.status === 200 &&
+        meRes.json &&
+        meRes.json.user &&
+        String(meRes.json.user.username || '').toLowerCase() === String(username).toLowerCase()
+      ) {
+        this.csrfToken = meRes.json.csrf_token;
+        return meRes.json;
+      }
+      this.cookies.clear();
+      clearCachedSessionCookies(username);
+    }
     const res = await this.request('POST', '/api/auth/login', {
       body: { username, password },
     });
@@ -347,6 +435,7 @@ export async function registerViaUi(page, username, password, displayName = '') 
   await page.getByRole('button', { name: 'アカウント作成' }).click();
   await page.locator('.tt-shell').waitFor({ state: 'visible', timeout: 20_000 });
   recordCreatedUser(username);
+  saveCachedSessionCookies(username, await page.context().cookies([getBaseUrl() + '/']));
 }
 
 export async function loginViaUi(page, username, password) {
@@ -358,6 +447,7 @@ export async function loginViaUi(page, username, password) {
   await page.locator('input[name="password"]').fill(password);
   await page.locator('.tt-auth-submit').click();
   await page.locator('.tt-shell').waitFor({ state: 'visible', timeout: 20_000 });
+  saveCachedSessionCookies(username, await page.context().cookies([getBaseUrl() + '/']));
 }
 
 export async function createNewDocumentViaUi(page) {

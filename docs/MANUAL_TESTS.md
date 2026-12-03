@@ -615,14 +615,14 @@
 
 ### MT-18: セキュリティヘッダ・ブルートフォース制限・オンラインバックアップ・Warp バインド／ETag・NFS ジャーナルモード
 
-**確認したいこと**: HTTP セキュリティヘッダ（CSP / `X-Content-Type-Options` / `X-Frame-Options` / `Referrer-Policy`）、ログイン連続失敗時の 429 バックオフ、`tamatsuzura-admin backup` による稼働中オンラインバックアップ、`TAMATSUZURA_SQLITE_JOURNAL_MODE=delete`、Warp の `--host` 指定および静的配信 `ETag`/`304` がすべて正常に機能すること。
+**確認したいこと**: HTTP セキュリティヘッダ（厳格 API CSP / Web App CSP / `Permissions-Policy` / `X-Content-Type-Options` / `X-Frame-Options` / `Referrer-Policy`）、ログイン連続失敗時の 429 バックオフ、`tamatsuzura-admin backup` による稼働中オンラインバックアップ、`TAMATSUZURA_SQLITE_JOURNAL_MODE=delete`、Warp の `--host` 指定および静的配信 `ETag`/`304` がすべて正常に機能すること。
 
 **手順**:
 1. ループバック限定バインドで Warp サーバを起動する:
    ```bash
    TAMATSUZURA_DB_PATH=./tmp-mt18.sqlite3 TAMATSUZURA_BIND_HOST=127.0.0.1 PORT=18081 scripts/run-server.sh
    ```
-2. `curl -i http://127.0.0.1:18081/api/health` と `curl -i http://127.0.0.1:18081/` を実行し、`Content-Security-Policy`（`'wasm-unsafe-eval'` 含む）・`X-Content-Type-Options: nosniff`・`X-Frame-Options: DENY`・`Referrer-Policy: no-referrer` が付与されること、および静的アセットの `ETag` を `If-None-Match` に渡すと `304 Not Modified` が返ることを確認する。
+2. `curl -i http://127.0.0.1:18081/api/health` と `curl -i http://127.0.0.1:18081/` を実行し、`/api/health` には厳格 API CSP（`default-src 'none'; frame-ancestors 'none'`）、`/` には Web アプリ向け CSP（`'wasm-unsafe-eval'`・`frame-src 'none'`・`script-src-attr 'none'` 含む）、双方に `Permissions-Policy`・`X-Content-Type-Options: nosniff`・`X-Frame-Options: DENY`・`Referrer-Policy: no-referrer` が付与されること、および静的アセットの `ETag` を `If-None-Match` に渡すと `304 Not Modified` が返ることを確認する。
 3. 同一ユーザー名に対して誤ったパスワードで `POST /api/auth/login` を 5 回連続実行し、6 回目で HTTP `429 Too Many Requests`（`Retry-After` ヘッダ付き・`error: "rate_limited"`）が返ることを確認する。
 4. サーバ起動中に別ターミナルでオンラインバックアップを取得する:
    ```bash
@@ -1374,6 +1374,31 @@
    - macOS 実機および JIS 配列実機で、日本語 IME 変換中の入力保護・`⌘`/`⌥` 表記・`Option+Shift` 禁止ルール・`Cmd+[` / `Cmd+]` 入力を確認する。
 
 **再実施が必要になる変更**: `TamaTsuzura.Client.{Shortcuts,EditorBridge,OfflineSync,App,View,I18n}`・`src/client/web/{shortcut-keymap.js,editor-entry.js,browser-bridge.js,styles.css}`・`e2e/tests/11-custom-shortcuts.spec.mjs` の変更時。
+
+---
+
+### MT-46: サーバ・Apache CGI デプロイ・管理 CLI・Docker ビルドセキュリティ強化（M32）
+
+**確認したいこと**: Apache CGI 本番相当環境において HTTP→HTTPS リダイレクトがループせず機能し、外部からの `api.cgi` 直接リクエスト（パーセントエンコード含む）やドットファイルが `403` で遮断される一方、内部リライト経由の `/api/*` が正常応答し、レスポンスヘッダの重複・CSP 衝突が発生しないこと。また `setup.sh` の `0700` ステージング、`package-deploy.sh` の `0600` アーカイブ保護、`tamatsuzura-admin` の `--password` 廃止と IPv6 `/64` ロック解除、および Docker 非 `root`／`127.0.0.1` 公開限定が意図通りに動作すること。
+
+**手順**:
+1. **デプロイバンドル `0600` 保護と `setup.sh` `0700` ステージング**:
+   - `deploy_assets/deploy.conf` を配置した状態で `scripts/package-deploy.sh` を実行し、`stat -c '%a' dist/tamatsuzura-deploy.tar.gz` が `600` であることを確認する。
+   - ターゲットホストで展開し、`TRUST_PROXY_HEADERS=true`・`TRUSTED_PROXIES="127.0.0.1,10.0.0.0/8"`・`USE_HTTPS=true`・`PUBLIC_ORIGIN="https://example.com"`・`PUBLIC_URL_PATH="/editor"` を設定して `./setup.sh` を実行する。
+   - 確認項目: `PUBLIC_DIR` 内に `.new` や `.tamatsuzura-tpl.*` の一時ファイルが残らず、`PUBLIC_DIR/api.cgi` に `TAMATSUZURA_PUBLIC_ORIGIN`・`TAMATSUZURA_TRUSTED_PROXIES`・クォータ・セッション上限・IPv6 プレフィックス長が、`INTERNAL_DIR/bin/tamatsuzura-admin` に `TAMATSUZURA_RATE_LIMIT_IPV6_PREFIX_BITS` が出力されていること。
+2. **Apache CGI の HTTP→HTTPS・外部 `api.cgi` 遮断・ヘッダ分離確認**:
+   - `curl -i http://example.com/editor/` を実行し、`301 Moved Permanently` で `https://example.com/editor/` へリダイレクトされリダイレクトループが発生しないことを確認する（リバースプロキシ経由の場合は `X-Forwarded-Proto: https` 時にループしないこと）。
+   - `curl -i https://example.com/editor/api.cgi/api/health`、`curl -i https://example.com/editor/%61pi.cgi/api/health`、`curl -i https://example.com/editor/.htaccess` を実行し、いずれも `403 Forbidden` となることを確認する。
+   - `curl -i https://example.com/editor/api/health` が `200 OK` で、`Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`・`Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()`・`X-Frame-Options: DENY` がそれぞれ **1 回のみ** 出力され（重複ヘッダなし）、未認証時は `X-TamaTsuzura-User-Id` を含まないことを確認する。
+   - `curl -i https://example.com/editor/` が `200 OK` で、Web アプリ向け CSP（`'wasm-unsafe-eval'`, `script-src-attr 'none'`, `frame-src 'none'`）および `Permissions-Policy` が付与されることを確認する。
+3. **管理 CLI の平文 `--password` 廃止と IPv6 `/64` 解除**:
+   - `<INTERNAL_DIR>/bin/tamatsuzura-admin create-user --username test1 --password secret` および `--password=secret` を実行し、いずれも非ゼロ終了かつエラーメッセージへ `secret` がエコーされず `--password-stdin` 誘導メッセージが表示されることを確認する。
+   - `<INTERNAL_DIR>/bin/tamatsuzura-admin unlock-ip --ip 2001:db8:abcd:1234::9` を実行し、`/64` バケット単位でエラーなく解除できることを確認する。
+4. **Docker 非 `root` 実行と `127.0.0.1` ポート公開限定**:
+   - `docker compose -f docker/docker-compose.yml build` が SHA-256 検証を含め正常終了し、`docker compose -f docker/docker-compose.yml run --rm -T dev id` が `uid=1000(dev)` であることを確認する。
+   - `scripts/run-server.sh` を Docker モード（`USE_DOCKER=1`）で起動した際、`docker ps` 上のポート公開が `127.0.0.1:8080->8080/tcp` へ限定されていることを確認する（別ホスト公開が必要な場合のみ `DOCKER_BIND_HOST=0.0.0.0` で明示指定可能）。
+
+**再実施が必要になる変更**: `TamaTsuzura.Server.{App,Admin,Config,Static,Storage,Auth.Middleware,Storage.Auth}`・`deploy_assets/{setup.sh,deploy.conf.example,templates/*}`・`scripts/{package-deploy.sh,run-server.sh,test-live-e2e.sh}`・`docker/{Dockerfile,docker-compose.yml}` の変更時。
 
 ---
 

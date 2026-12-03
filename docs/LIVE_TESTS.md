@@ -44,7 +44,7 @@ scripts/test-live-api.sh https://example.com/editor --include-rate-limit
 
 ## 1-2. ブラウザ E2E 自動テストの実行手順
 
-Node.js がローカルにあればそのまま、未導入環境（または `--docker` 指定時）は公式 Playwright Docker イメージ (`mcr.microsoft.com/playwright:v1.52.0-noble`) を用いて実行します。既定で `Accept-Language: ja,ja-JP;q=0.9,en;q=0.8` を送出します（`--header "Name: Value"` で上書き・追加可能）。
+Node.js がローカルにあればそのまま、未導入環境（または `--docker` 指定時）は公式 Playwright Docker イメージ (`mcr.microsoft.com/playwright:v1.52.0-noble`) を用いて実行します。Docker 実行時は `TT_TEST_PASSWORD` および `TT_EXTRA_HEADERS` を `argv` 非露出形式（`-e VAR`）でコンテナへ引き継ぎます。既定で `Accept-Language: ja,ja-JP;q=0.9,en;q=0.8` を送出します（`--header "Name: Value"` で上書き・追加可能）。また `e2e/helpers/live.mjs` は共有テストユーザーの有効セッション Cookie を再利用し、連続テスト実行時でもサーバ側のユーザー単位 Argon2id バースト上限（15 回/分）を超過しないよう最適化されています。
 
 ```bash
 # 基本実行
@@ -116,7 +116,7 @@ scripts/cleanup-live-test-users.sh \
 
 ## 3. `docs/MANUAL_TESTS.md` との自動化カバレッジ対応表
 
-`docs/MANUAL_TESTS.md`（MT-1〜MT-45）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
+`docs/MANUAL_TESTS.md`（MT-1〜MT-46）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
 
 ### 外部から自動検証可能（本スイートでカバー）
 
@@ -138,7 +138,7 @@ scripts/cleanup-live-test-users.sh \
 | MT-14 | 全文書一括エクスポート・複数ファイルインポート・拡張設定永続化 | E2E | フォルダ/タグ補完 (`datalist`)・ゴミ箱一括操作は一部手動 |
 | MT-16 | `/api/health` の `registration_enabled` とログイン画面タブ連動 | API + E2E | クローズド運用時の管理 CLI 操作は対象外 |
 | MT-17 | アカウント設定（表示名変更・パスワード変更と他端末失効・全端末ログアウト） | API + E2E | 既存アカウントモード時はパスワード保護のためスキップ |
-| MT-18 | セキュリティヘッダ（CSP / `X-Content-Type-Options` / `X-Frame-Options` / `Referrer-Policy`）・ETag 304・レート制限 429 | API | 429 検証は `--include-rate-limit` でオプトイン。バックアップ/`journal_mode` は対象外 |
+| MT-18 | セキュリティヘッダ（厳格 API CSP / Web App CSP / `Permissions-Policy` / `X-Content-Type-Options` / `X-Frame-Options` / `Referrer-Policy`）・ETag 304・レート制限 429 | API | 429 検証は `--include-rate-limit` でオプトイン。バックアップ/`journal_mode` は対象外 |
 | MT-20 | マルチタブ同時編集通知・`Idempotency-Key` 冪等作成・`base_updated_at` 楽観ロック・ゴミ箱 409 | API + E2E | 複数 404 孤立ドラフト・オフライン認証 UI 制御は一部手動 |
 | MT-21 | モバイルオーバーフローメニュー・狭幅 `ModeSplit` フォールバック・ダークモード `theme-color` 動的更新 | E2E | 実機ソフトキーボードのフォーカス維持は対象外 |
 | MT-22 | 未変更時 `Ctrl+S` ガード・フィルタ解除 | E2E | 括弧自動閉じ・モーダル `Escape`・保存して移動・検索クリア自動再検索は一部手動 |
@@ -159,6 +159,7 @@ scripts/cleanup-live-test-users.sh \
 | MT-43 | 文書ごとのカーソル・スクロール位置の自動記憶と復元（文書切替・即時リロード・ディープリンク・本文短縮クランプ・オフライン・ユーザー分離・モバイルタッチ非自動フォーカス） | E2E | Android Chrome / iOS Safari 実機でのソフトキーボード非自動展開およびタップ再開の体感確認は一部手動 |
 | MT-44 | 標準キーボードショートカット（Google ドキュメント準拠の装飾トグル・見出し 0〜6・リスト・引用・字下げ／字上げ・ルビ／傍点・Undo/Redo・保存・プレビュー切替・コマンドパレット `Ctrl+Shift+P`・ヘルプ `Ctrl+/`、狭幅 360px ＆ `PaneList` ガード含む） | E2E | macOS 実機（`⌘`/`⌥` 表記・`Ctrl+K` 非奪取・ブラウザ予約キー）、JIS 配列実機、日本語 IME 変換中ガードは一部手動 |
 | MT-45 | PC ブラウザ向けショートカットキーカスタマイズ（標準 30 操作変更・無効化・競合上書き・禁止キー拒否・拡張コマンド割り当て・旧既定キー非残留・`Tab` 固定維持・通常打鍵時 `querySelector` 0 回・リロード永続化・一括リセット・モバイル狭幅タッチ閲覧専用） | E2E | マルチタブ設定同期・macOS 実機（`⌘`/`⌥`・`Option+Shift` 保護）・JIS 配列実機・日本語 IME 変換中保護はユニットテストおよび一部手動で補完 |
+| MT-46 | サーバセキュリティ強化の一部（厳格 API CSP vs Web App CSP・`Permissions-Policy`・`/.htaccess`/`/.env`/`/api.cgi` 遮断・ネスト JSON 400） | API | Apache 実機 HTTP→HTTPS リダイレクト・パーセントエンコード `/%61pi.cgi`・ヘッダ重複目視・`setup.sh` ステージング・Docker 非 `root`／`127.0.0.1` 公開・管理 CLI 実機は手動 |
 
 ### 外部からの自動化対象外（引き続き手動検証またはローカル検証）
 

@@ -291,8 +291,16 @@ def run_suite(ctx: SuiteContext) -> int:
         ctx.registration_enabled = reg
 
         csp = resp.headers.get("content-security-policy", "")
-        expect("'wasm-unsafe-eval'" in csp, f"CSP missing 'wasm-unsafe-eval': {csp!r}")
-        expect("form-action 'self'" in csp, f"CSP missing form-action 'self': {csp!r}")
+        expect("default-src 'none'" in csp, f"API CSP missing default-src 'none': {csp!r}")
+        expect("frame-ancestors 'none'" in csp, f"API CSP missing frame-ancestors 'none': {csp!r}")
+        expect(
+            "camera=()" in resp.headers.get("permissions-policy", "").lower(),
+            f"missing Permissions-Policy ({resp.headers.get('permissions-policy')!r})",
+        )
+        expect(
+            "x-tamatsuzura-user-id" not in resp.headers,
+            f"unauthenticated /api/health must not emit X-TamaTsuzura-User-Id ({resp.headers.get('x-tamatsuzura-user-id')!r})",
+        )
         expect(
             resp.headers.get("x-content-type-options", "").lower() == "nosniff",
             f"missing X-Content-Type-Options: nosniff ({resp.headers.get('x-content-type-options')!r})",
@@ -320,6 +328,15 @@ def run_suite(ctx: SuiteContext) -> int:
         expect_status(root_resp, 200, "GET /")
         html = root_resp.text()
         expect("tamatsuzura" in html.lower(), "GET / did not look like TamaTsuzura HTML")
+        app_csp = root_resp.headers.get("content-security-policy", "")
+        expect("'wasm-unsafe-eval'" in app_csp, f"App CSP missing 'wasm-unsafe-eval': {app_csp!r}")
+        expect("form-action 'self'" in app_csp, f"App CSP missing form-action 'self': {app_csp!r}")
+        expect("frame-src 'none'" in app_csp, f"App CSP missing frame-src 'none': {app_csp!r}")
+        expect("script-src-attr 'none'" in app_csp, f"App CSP missing script-src-attr 'none': {app_csp!r}")
+        expect(
+            "camera=()" in root_resp.headers.get("permissions-policy", "").lower(),
+            f"App response missing Permissions-Policy ({root_resp.headers.get('permissions-policy')!r})",
+        )
 
         etag = root_resp.headers.get("etag")
         etag_note = "no-etag"
@@ -337,11 +354,34 @@ def run_suite(ctx: SuiteContext) -> int:
         msg_js = anon.request("GET", "/messages.js")
         expect_status(msg_js, 200, "GET /messages.js")
 
-        # Direct DB exposure block (MT-11)
+        # Direct DB / dotfile / api.cgi exposure block (MT-11, M32)
         db_probe = anon.request("GET", "/tamatsuzura.sqlite3")
         expect(
             db_probe.status in (403, 404),
             f"GET /tamatsuzura.sqlite3 should be blocked (403/404), got {db_probe.status}",
+        )
+        for sensitive_path in ("/.htaccess", "/.env", "/api.cgi", "/api.cgi/api/health"):
+            s_probe = anon.request("GET", sensitive_path)
+            expect(
+                s_probe.status in (403, 404),
+                f"GET {sensitive_path} should be blocked (403/404), got {s_probe.status}",
+            )
+
+        # Deeply nested JSON (>16 levels) rejected before decoding (M32)
+        deep_nested: Any = 1
+        for _ in range(17):
+            deep_nested = [deep_nested]
+        deep_json_resp = anon.request(
+            "POST",
+            "/api/auth/login",
+            json_body=deep_nested,
+        )
+        expect_status(deep_json_resp, 400, "deeply nested JSON POST /api/auth/login")
+        deep_err = deep_json_resp.json()
+        expect(
+            deep_err.get("error") == "validation_error"
+            and "nesting depth" in str(deep_err.get("message", "")).lower(),
+            f"expected JSON nesting depth rejection, got {deep_err!r}",
         )
 
         # Unauthenticated API rejection (MT-2)
@@ -454,6 +494,10 @@ def run_suite(ctx: SuiteContext) -> int:
             me_data = me_resp.json()
             expect(me_data["user"]["username"] == alice_username, "/api/auth/me username mismatch")
             expect(me_data["csrf_token"] == alice.csrf_token, "/api/auth/me csrf_token mismatch")
+            expect(
+                me_resp.headers.get("x-tamatsuzura-user-id") == me_data["user"]["id"],
+                f"X-TamaTsuzura-User-Id header mismatch: {me_resp.headers.get('x-tamatsuzura-user-id')!r} vs {me_data['user']['id']!r}",
+            )
 
             # Wrong password must fail with 401
             bad_client = ctx.new_client()
