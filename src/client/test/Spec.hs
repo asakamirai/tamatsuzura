@@ -21,7 +21,7 @@ import           Data.Text                            (Text)
 import qualified Data.Text                            as Txt
 import qualified Data.Text.Encoding                   as TxtEnc
 import           Data.Time.Calendar                   (fromGregorian)
-import           Data.Time.Clock                      (UTCTime(..), secondsToDiffTime)
+import           Data.Time.Clock                      (UTCTime(..), addUTCTime, secondsToDiffTime)
 import           Miso.DSL                             (jsNull)
 import           Miso.Effect                          (Schedule(..), mkComponentInfo, runEffect)
 import           Miso.Html.Render                     (toHtmlWith)
@@ -290,6 +290,7 @@ import           TamaTsuzura.Client.OfflineSync
     , buildConflictRecoveryRequest
     , buildSyncCreateRequest
     , buildSyncUpdateRequest
+    , cachedAuthEffectiveExpiry
     , clampCursorOffsetToBody
     , clampCursorPositionToBody
     , computeSyncStatus
@@ -305,6 +306,7 @@ import           TamaTsuzura.Client.OfflineSync
     , decodeTabSyncEventJson
     , decodeUserExtensionPrefsJson
     , defaultDisplaySettings
+    , defaultMaxOfflineAuthTtlSeconds
     , encodeCachedAuthProfileJson
     , encodeCachedDocumentJson
     , encodeDisplaySettingsJson
@@ -318,6 +320,7 @@ import           TamaTsuzura.Client.OfflineSync
     , filterCachedSummariesSorted
     , filterCursorPositionsForUser
     , insertCachedDocumentLru
+    , isCachedAuthProfileExpired
     , isLocalDocumentId
     , isMergeableConflict
     , isPermanentSyncError
@@ -2732,8 +2735,8 @@ spec = do
             let envWithDelTracking :: ClientEnv
                 envWithDelTracking = env
                     { offlineStore = env.offlineStore
-                        { deletePendingSave  = \ did -> modifyIORef' deletedPendingRef (<> [did])
-                        , deleteSyncConflict = \ did -> modifyIORef' deletedConflictRef (<> [did])
+                        { deletePendingSave  = \ _ did -> modifyIORef' deletedPendingRef (<> [did])
+                        , deleteSyncConflict = \ _ did -> modifyIORef' deletedConflictRef (<> [did])
                         }
                     }
                 trashedListState :: ClientState
@@ -3799,7 +3802,10 @@ spec = do
 
             authStateSample <- mkAuthenticatedState
             let logoutModalState :: ClientState
-                logoutModalState = authStateSample { pendingNavigation = Just NavLogout }
+                logoutModalState = authStateSample
+                    { pendingNavigation = Just NavLogout
+                    , draftBodyDirty    = True
+                    }
 
                 authedHtml :: Text
                 authedHtml = TxtEnc.decodeUtf8Lenient
@@ -4760,7 +4766,7 @@ spec = do
                 env = baseEnv
                     { offlineStore = noopOfflineStore
                         { putPendingSave    = \ ps  -> modifyIORef' putPendingRef (\ xs -> xs <> [ps]) >> pure (Right ())
-                        , deletePendingSave = \ did -> modifyIORef' delPendingRef (\ xs -> xs <> [did])
+                        , deletePendingSave = \ _ did -> modifyIORef' delPendingRef (\ xs -> xs <> [did])
                         , putCachedDocument = \ cd  -> modifyIORef' putCachedRef (\ xs -> xs <> [cd]) >> pure (Right ())
                         }
                     }
@@ -4832,7 +4838,7 @@ spec = do
                 env = baseEnv
                     { offlineStore = noopOfflineStore
                         { putSyncConflict    = \ sc  -> modifyIORef' putConflictRef (\ xs -> xs <> [sc]) >> pure (Right ())
-                        , deleteSyncConflict = \ did -> modifyIORef' delConflictRef (\ xs -> xs <> [did])
+                        , deleteSyncConflict = \ _ did -> modifyIORef' delConflictRef (\ xs -> xs <> [did])
                         }
                     }
 
@@ -4887,8 +4893,9 @@ spec = do
             session <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
             let cap :: CachedAuthProfile
                 cap = CachedAuthProfile
-                    { user     = session.user
-                    , cachedAt = sampleUtcTime
+                    { user             = session.user
+                    , cachedAt         = sampleUtcTime
+                    , sessionExpiresAt = Just (addUTCTime 3600 sampleUtcTime)
                     }
             decodeCachedAuthProfileJson ("{\"ok\":true,\"profile\":" <> encodeCachedAuthProfileJson cap <> "}")
                 `shouldBe` Right (Just cap)
@@ -4945,7 +4952,7 @@ spec = do
             onlineRef <- newIORef False
             authClearedRef <- newIORef False
             let cachedProfile :: CachedAuthProfile
-                cachedProfile = CachedAuthProfile session.user sampleUtcTime
+                cachedProfile = CachedAuthProfile session.user sampleUtcTime Nothing
 
                 cachedDoc :: CachedDocument
                 cachedDoc = CachedDocument session.user.id doc sampleUtcTime
@@ -4976,7 +4983,7 @@ spec = do
                         , deleteCachedAuthProfile     = writeIORef authClearedRef True
                         , listCachedDocuments         = pure (Right [cachedDoc])
                         , listCachedDocumentSummaries = pure (Right [toCachedDocumentSummary cachedDoc])
-                        , getCachedDocument           = \ did -> pure (Right (if did == cachedDoc.document.id then Just cachedDoc else Nothing))
+                        , getCachedDocument           = \ _ did -> pure (Right (if did == cachedDoc.document.id then Just cachedDoc else Nothing))
                         , isBrowserOnline             = readIORef onlineRef
                         }
                     }
@@ -5041,8 +5048,8 @@ spec = do
             let env :: ClientEnv
                 env = baseEnv
                     { offlineStore = noopOfflineStore
-                        { deletePendingSave    = \ did -> modifyIORef' deletedPendingRef (did :)
-                        , deleteCachedDocument = \ did -> modifyIORef' deletedCachedRef (did :)
+                        { deletePendingSave    = \ _ did -> modifyIORef' deletedPendingRef (did :)
+                        , deleteCachedDocument = \ _ did -> modifyIORef' deletedCachedRef (did :)
                         }
                     }
 
@@ -5111,7 +5118,7 @@ spec = do
             aliceSession <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
             bobSession   <- mkSampleAuthSession "user-bob"   "bob"   (Just "ボブ")
             let cachedAlice :: CachedAuthProfile
-                cachedAlice = CachedAuthProfile aliceSession.user sampleUtcTime
+                cachedAlice = CachedAuthProfile aliceSession.user sampleUtcTime Nothing
 
                 cachedDoc :: CachedDocument
                 cachedDoc = CachedDocument uid doc sampleUtcTime
@@ -5138,7 +5145,7 @@ spec = do
                         { loadCachedAuthProfile       = pure (Right (Just cachedAlice))
                         , listCachedDocuments         = pure (Right [cachedDoc])
                         , listCachedDocumentSummaries = pure (Right [toCachedDocumentSummary cachedDoc])
-                        , getCachedDocument           = \ did -> pure (Right (if did == cachedDoc.document.id then Just cachedDoc else Nothing))
+                        , getCachedDocument           = \ _ did -> pure (Right (if did == cachedDoc.document.id then Just cachedDoc else Nothing))
                         , isBrowserOnline             = pure False
                         }
                     }
@@ -5158,20 +5165,26 @@ spec = do
             cmdsOff <- readIORef cmdRefOff
             (CmdResetEditor `elem` cmdsOff) `shouldBe` True
 
-            -- Offline logout is blocked to prevent locking the user out of local offline data (M18 Phase 1)
-            clearedRef <- newIORef False
+            -- Offline logout prompts confirmation, and confirming erases all local offline data (M33 Phase 1)
+            clearedUsersRef <- newIORef ([] :: [UserId])
             let envOffLogout :: ClientEnv
                 envOffLogout = envOff
                     { offlineStore = envOff.offlineStore
-                        { deleteCachedAuthProfile = writeIORef clearedRef True
+                        { clearUserOfflineData = \ targetUid -> modifyIORef' clearedUsersRef (<> [targetUid])
                         }
                     }
-            (sLoggedOut, _) <- runActionQueue envOffLogout [RequestLogout] sOffBoot
-            case sLoggedOut.authState of
+            (sLogoutPrompt, _) <- runActionQueue envOffLogout [RequestLogout] sOffBoot
+            sLogoutPrompt.pendingNavigation `shouldBe` Just NavLogout
+            case sLogoutPrompt.authState of
                 AuthOfflineCached{} -> pure ()
-                other               -> expectationFailure ("Expected AuthOfflineCached to remain on offline logout, got: " <> show other)
-            sLoggedOut.lastError `shouldBe` Just jaMessages.errLogoutOfflineDisabled
-            readIORef clearedRef `shouldReturn` False
+                other               -> expectationFailure ("Expected AuthOfflineCached while awaiting confirmation, got: " <> show other)
+            readIORef clearedUsersRef `shouldReturn` []
+            (sLoggedOut, _) <- runActionQueue envOffLogout [ConfirmDiscardNavigation] sLogoutPrompt
+            case sLoggedOut.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated after offline local logout confirm, got: " <> show other)
+            sLoggedOut.statusNotice `shouldBe` Just jaMessages.noticeOfflineLocalLoggedOut
+            readIORef clearedUsersRef `shouldReturn` [aliceSession.user.id]
 
             -- 3. Non-selected local document with stored draft migrates draft to server ID on SyncItemCompleted
             localId <- expectRight (mkLocalDocumentId sampleUtcTime 9)
@@ -5390,7 +5403,7 @@ spec = do
                 envFailConflict = envFailConflictBase
                     { offlineStore = noopOfflineStore
                         { putSyncConflict   = \ _ -> pure (Left "QuotaExceededError")
-                        , deletePendingSave = \ did -> modifyIORef' delPendingOnFailRef (did :)
+                        , deletePendingSave = \ _ did -> modifyIORef' delPendingOnFailRef (did :)
                         }
                     }
                 syncingForConflict :: ClientState
@@ -5424,7 +5437,7 @@ spec = do
                 envSuperseded = envFailConflictBase
                     { offlineStore = noopOfflineStore
                         { putPendingSave    = \ ps  -> modifyIORef' putPendingSupersededRef (ps :) >> pure (Right ())
-                        , deletePendingSave = \ did -> modifyIORef' delPendingSupersededRef (did :)
+                        , deletePendingSave = \ _ did -> modifyIORef' delPendingSupersededRef (did :)
                         }
                     }
             (sSupSameId, _) <- runUpdateStep envSuperseded
@@ -5728,7 +5741,7 @@ spec = do
             let env :: ClientEnv
                 env = baseEnv
                     { offlineStore = noopOfflineStore
-                        { deleteSyncConflict = \ did -> modifyIORef' delConflictRef (\ xs -> xs <> [did])
+                        { deleteSyncConflict = \ _ did -> modifyIORef' delConflictRef (\ xs -> xs <> [did])
                         }
                     }
 
@@ -6068,7 +6081,7 @@ spec = do
             let envSaveClear :: ClientEnv
                 envSaveClear = envMerge
                     { offlineStore = noopOfflineStore
-                        { deleteSyncConflict = \ did -> modifyIORef' delConflictSaveRef (did :)
+                        { deleteSyncConflict = \ _ did -> modifyIORef' delConflictSaveRef (did :)
                         }
                     }
                 stManualApply :: ClientState
@@ -6088,8 +6101,8 @@ spec = do
             let envRev :: ClientEnv
                 envRev = envMerge
                     { offlineStore = noopOfflineStore
-                        { deletePendingSave  = \ did -> modifyIORef' delPendingRevRef (did :)
-                        , deleteSyncConflict = \ did -> modifyIORef' delConflictRevRef (did :)
+                        { deletePendingSave  = \ _ did -> modifyIORef' delPendingRevRef (did :)
+                        , deleteSyncConflict = \ _ did -> modifyIORef' delConflictRevRef (did :)
                         }
                     }
                 stBeforeRestore :: ClientState
@@ -6623,7 +6636,7 @@ spec = do
                     { offlineStore = baseEnv.offlineStore
                         { listCachedDocumentSummaries = pure (Right [toCachedDocumentSummary cAuth1])
                         , listCachedDocuments = pure (Right [cAuth1, CachedDocument authUid (withDocDeletedAt (Just sampleUtcTime) doc2) t2])
-                        , getCachedDocument = \ did -> do
+                        , getCachedDocument = \ _ did -> do
                             modifyIORef' fetchedIdsRef (\ xs -> xs <> [did])
                             pure (Right (if did == doc1.id then Just cAuth1 else Nothing))
                         }
@@ -6723,7 +6736,7 @@ spec = do
                 envMany :: ClientEnv
                 envMany = env
                     { offlineStore = env.offlineStore
-                        { getCachedDocument = \ did -> pure (Right (Map.lookup did manyCachedMap))
+                        { getCachedDocument = \ _ did -> pure (Right (Map.lookup did manyCachedMap))
                         }
                     }
             (sManyInit, _) <- runActionQueue envMany
@@ -6849,7 +6862,7 @@ spec = do
             let envPromo :: ClientEnv
                 envPromo = envPromoBase
                     { offlineStore = envPromoBase.offlineStore
-                        { getCachedDocument = \ did -> pure (Right (if did == localId then Just (CachedDocument uid localDoc sampleUtcTime) else Nothing))
+                        { getCachedDocument = \ _ did -> pure (Right (if did == localId then Just (CachedDocument uid localDoc sampleUtcTime) else Nothing))
                         }
                     }
                 sBooting :: ClientState
@@ -7604,13 +7617,13 @@ spec = do
             (sOffLogout, _) <- runActionQueue env0 [RequestLogout] sOfflineAuth
             case sOffLogout.authState of
                 AuthOfflineCached{} -> pure ()
-                other               -> expectationFailure ("Expected AuthOfflineCached to remain, got: " <> show other)
-            sOffLogout.lastError `shouldBe` Just jaMessages.errLogoutOfflineDisabled
+                other               -> expectationFailure ("Expected AuthOfflineCached while awaiting confirmation, got: " <> show other)
+            sOffLogout.pendingNavigation `shouldBe` Just NavLogout
 
             let sOnlineOfflineNet :: ClientState
                 sOnlineOfflineNet = authBase { networkStatus = NetworkOffline }
             (sNetOffLogout, _) <- runActionQueue env0 [RequestLogout] sOnlineOfflineNet
-            sNetOffLogout.lastError `shouldBe` Just jaMessages.errLogoutOfflineDisabled
+            sNetOffLogout.pendingNavigation `shouldBe` Just NavLogout
             sNetOffLogout.isLoggingOut `shouldBe` False
 
             let samplePending :: PendingSyncSave
@@ -7712,25 +7725,31 @@ spec = do
             sPrepFail.lastError `shouldSatisfy` isJust
             Map.member docA.id sPrepFail.storedDrafts `shouldBe` True
 
-            -- (b) NavLogout modal open -> network drops to offline -> ConfirmDiscardNavigation preserves draft & undo
+            -- (b) NavLogout modal open -> network drops to offline -> ConfirmDiscardNavigation executes offline local logout
             let sLogoutModalOffline :: ClientState
                 sLogoutModalOffline = sDirty
                     { pendingNavigation = Just NavLogout
                     , networkStatus     = NetworkOffline
                     }
-            writeIORef deletedIdsRef []
-            (sAfterOffDiscard, _) <- runActionQueue env0 [ConfirmDiscardNavigation] sLogoutModalOffline
+            clearedOfflineRef <- newIORef ([] :: [UserId])
+            let envOffDiscard :: ClientEnv
+                envOffDiscard = env0
+                    { offlineStore = env0.offlineStore
+                        { clearUserOfflineData = \ targetUid -> modifyIORef' clearedOfflineRef (<> [targetUid])
+                        }
+                    }
+            (sAfterOffDiscard, _) <- runActionQueue envOffDiscard [ConfirmDiscardNavigation] sLogoutModalOffline
             sAfterOffDiscard.pendingNavigation `shouldBe` Nothing
-            sAfterOffDiscard.lastError `shouldBe` Just jaMessages.errLogoutOfflineDisabled
-            sAfterOffDiscard.draft.body `shouldBe` DocumentBody "未保存の大切な文章"
-            sAfterOffDiscard.canUndo `shouldBe` True
-            Map.member docA.id sAfterOffDiscard.storedDrafts `shouldBe` True
-            readIORef deletedIdsRef >>= (`shouldBe` [])
+            sAfterOffDiscard.statusNotice `shouldBe` Just jaMessages.noticeOfflineLocalLoggedOut
+            case sAfterOffDiscard.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated after offline local logout, got: " <> show other)
+            readIORef clearedOfflineRef `shouldReturn` [uid]
 
-            -- (c) View renders disabled logout + tooltip when offline, and dirty+pending logout modal text
+            -- (c) View renders enabled offline local logout + tooltip when offline, and dirty+pending logout modal text
             let offBtnHtml :: Text
                 offBtnHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sOnlineOfflineNet (viewClient jaMessages sOnlineOfflineNet)))
-            offBtnHtml `shouldSatisfy` Txt.isInfixOf jaMessages.tooltipLogoutOfflineDisabled
+            offBtnHtml `shouldSatisfy` Txt.isInfixOf jaMessages.tooltipLogoutOfflineLocal
             let sDirtyAndPendingLogout :: ClientState
                 sDirtyAndPendingLogout = sDirty
                     { pendingSaves      = Map.singleton docA.id samplePending
@@ -8675,8 +8694,8 @@ spec = do
             let envRec :: ClientEnv
                 envRec = env0
                     { offlineStore = env0.offlineStore
-                        { deleteSyncConflict = \ did -> modifyIORef' deletedConflictsRef (did :)
-                        , deletePendingSave  = \ did -> modifyIORef' deletedPendingRef (did :)
+                        { deleteSyncConflict = \ _ did -> modifyIORef' deletedConflictsRef (did :)
+                        , deletePendingSave  = \ _ did -> modifyIORef' deletedPendingRef (did :)
                         }
                     }
             localDoc <- mkSampleDocument "local-m21-ghost-1" "ローカル初稿"
@@ -9633,15 +9652,15 @@ spec = do
             let offlineStoreWithDocs :: OfflineStore
                 offlineStoreWithDocs = noopOfflineStore
                     { isBrowserOnline      = pure False
-                    , loadCachedAuthProfile = pure (Right (Just (CachedAuthProfile aliceSession.user sampleUtcTime)))
+                    , loadCachedAuthProfile = pure (Right (Just (CachedAuthProfile aliceSession.user sampleUtcTime Nothing)))
                     , listCachedDocumentSummaries = pure (Right
                         [ CachedDocumentSummary aliceSession.user.id (toDocumentSummary aliceDoc) sampleUtcTime
                         , CachedDocumentSummary bobSession.user.id (toDocumentSummary bobDoc) sampleUtcTime
                         ])
-                    , getCachedDocument = \ did ->
-                        if did == aliceDoc.id
+                    , getCachedDocument = \ reqUid did ->
+                        if reqUid == aliceSession.user.id && did == aliceDoc.id
                             then pure (Right (Just (CachedDocument aliceSession.user.id aliceDoc sampleUtcTime)))
-                            else if did == bobDoc.id
+                            else if reqUid == bobSession.user.id && did == bobDoc.id
                                 then pure (Right (Just (CachedDocument bobSession.user.id bobDoc sampleUtcTime)))
                                 else pure (Right Nothing)
                     }
@@ -11720,6 +11739,366 @@ spec = do
             Txt.isInfixOf "tt-shortcuts-error-box" htmlMobile `shouldBe` False
             Txt.isInfixOf "tt-shortcuts-conflict-box" htmlMobile `shouldBe` False
 
+    describe "M33 Phase 1: IndexedDB composite keys, logout/401 erasure, offline auth expiry, and offline local logout" $ do
+        it "computes effective offline auth expiry using min(sessionExpiresAt, cachedAt + 7d) and decodes legacy JSON" $ do
+            session <- mkSampleAuthSession "user-exp-1" "expuser" (Just "期限テスト")
+            let t0 :: UTCTime
+                t0 = sampleUtcTime
+                twoHoursLater :: UTCTime
+                twoHoursLater = addUTCTime (2 * 3600) t0
+                tenDaysLater :: UTCTime
+                tenDaysLater = addUTCTime (10 * 24 * 3600) t0
+                sevenDaysLater :: UTCTime
+                sevenDaysLater = addUTCTime defaultMaxOfflineAuthTtlSeconds t0
+
+                capWithShortServerExp :: CachedAuthProfile
+                capWithShortServerExp = CachedAuthProfile session.user t0 (Just twoHoursLater)
+
+                capWithLongServerExp :: CachedAuthProfile
+                capWithLongServerExp = CachedAuthProfile session.user t0 (Just tenDaysLater)
+
+                capLegacy :: CachedAuthProfile
+                capLegacy = CachedAuthProfile session.user t0 Nothing
+
+            cachedAuthEffectiveExpiry capWithShortServerExp `shouldBe` twoHoursLater
+            cachedAuthEffectiveExpiry capWithLongServerExp `shouldBe` sevenDaysLater
+            cachedAuthEffectiveExpiry capLegacy `shouldBe` sevenDaysLater
+
+            isCachedAuthProfileExpired (addUTCTime 3600 t0) capWithShortServerExp `shouldBe` False
+            isCachedAuthProfileExpired twoHoursLater capWithShortServerExp `shouldBe` True
+            isCachedAuthProfileExpired (addUTCTime (6 * 24 * 3600) t0) capLegacy `shouldBe` False
+            isCachedAuthProfileExpired sevenDaysLater capLegacy `shouldBe` True
+
+            -- Legacy JSON without sessionExpiresAt decodes cleanly as Nothing
+            let legacyJson :: Text
+                legacyJson = "{\"ok\":true,\"profile\":{\"user\":"
+                    <> TxtEnc.decodeUtf8Lenient (encodeStrict session.user)
+                    <> ",\"cachedAt\":\"2026-11-20T09:30:00Z\"}}"
+            decodeCachedAuthProfileJson legacyJson `shouldBe` Right (Just capLegacy)
+
+        it "erases all user offline data without flushing cursor on LoggedOut and AllSessionsRevoked" $ do
+            session <- mkSampleAuthSession "user-wipe-1" "wiper" (Just "消去ユーザー")
+            doc <- mkSampleDocument "doc-wipe-1" "機密文書"
+            clearedUsersRef <- newIORef ([] :: [UserId])
+            flushedCursorsRef <- newIORef ([] :: [DocumentCursorPosition])
+            activeDraftCtxRef <- newIORef ([] :: [Maybe StoredDraft])
+            activeCursorCtxRef <- newIORef ([] :: [Maybe (UserId, DocumentId)])
+
+            (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodPost, "/api/auth/logout")       -> pure (Right (HttpResponse 204 ""))
+                    (MethodPost, "/api/auth/sessions/revoke-all") -> pure (Right (HttpResponse 200 "{\"revoked_count\":2}"))
+                    _                                      -> pure (Left "unexpected")
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { draftStorage = baseEnv.draftStorage
+                        { setActiveDraftContext = \ mSd -> modifyIORef' activeDraftCtxRef (<> [mSd])
+                        }
+                    , offlineStore = baseEnv.offlineStore
+                        { clearUserOfflineData   = \ uid -> modifyIORef' clearedUsersRef (<> [uid])
+                        , flushCursorPosition    = \ cp -> modifyIORef' flushedCursorsRef (<> [cp])
+                        , setActiveCursorContext = \ mCtx -> modifyIORef' activeCursorCtxRef (<> [mCtx])
+                        }
+                    }
+
+                stAuth :: ClientState
+                stAuth = (applyAuthSessionChecked jaMessages 0 (Right session) (initialClientState []))
+                    { selectedDocument = Just doc
+                    , draft            = draftFromDocument doc
+                    }
+
+            -- 1. Online logout wipes all offline data, clears contexts, resets editor, and does NOT flush cursor
+            (sOut, _) <- runActionQueue env [RequestLogout] stAuth
+            case sOut.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated after logout, got: " <> show other)
+            readIORef clearedUsersRef `shouldReturn` [session.user.id]
+            readIORef flushedCursorsRef `shouldReturn` []
+            readIORef activeDraftCtxRef >>= (`shouldSatisfy` elem Nothing)
+            readIORef activeCursorCtxRef >>= (`shouldSatisfy` elem Nothing)
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+
+            -- 2. AllSessionsRevoked wipes all offline data without flushing cursor
+            writeIORef clearedUsersRef []
+            writeIORef flushedCursorsRef []
+            writeIORef activeDraftCtxRef []
+            writeIORef activeCursorCtxRef []
+            writeIORef cmdRef []
+            (sRevoked, _) <- runActionQueue env [ConfirmRevokeAllSessions] stAuth
+            case sRevoked.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated after revoke-all, got: " <> show other)
+            sRevoked.statusNotice `shouldBe` Just jaMessages.noticeAllSessionsRevoked
+            readIORef clearedUsersRef `shouldReturn` [session.user.id]
+            readIORef flushedCursorsRef `shouldReturn` []
+            readIORef activeDraftCtxRef >>= (`shouldSatisfy` elem Nothing)
+            readIORef activeCursorCtxRef >>= (`shouldSatisfy` elem Nothing)
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+
+        it "clears cached_docs on 401 session expiry while preserving dirty unsaved draft" $ do
+            session <- mkSampleAuthSession "user-401-wipe" "u401" (Just "失効ユーザー")
+            doc <- mkSampleDocument "doc-401-wipe" "編集中文書"
+            clearedCacheUsersRef <- newIORef ([] :: [UserId])
+            authDeletedRef <- newIORef False
+
+            (baseEnv, _, cmdRef, savedDraftsRef, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Left "unexpected"))
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { deleteCachedAuthProfile = writeIORef authDeletedRef True
+                        , clearUserCachedDocs     = \ uid -> modifyIORef' clearedCacheUsersRef (<> [uid])
+                        }
+                    }
+
+                stDirty :: ClientState
+                stDirty = (applyAuthSessionChecked jaMessages 0 (Right session) (initialClientState []))
+                    { selectedDocument = Just doc
+                    , draft            = withDraftBody (DocumentBody "401直前の未保存編集") (draftFromDocument doc)
+                    , draftBodyDirty   = True
+                    }
+
+                unauthErr :: ApiClientError
+                unauthErr = ClientApiError 401 (ApiError ErrUnauthorized "unauthorized" Nothing)
+
+            (sExp, _) <- runActionQueue env [TagsLoaded stDirty.authSessionSeq (Left unauthErr)] stDirty
+            case sExp.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated on 401, got: " <> show other)
+            readIORef authDeletedRef `shouldReturn` True
+            readIORef clearedCacheUsersRef `shouldReturn` [session.user.id]
+            readIORef savedDraftsRef >>= (`shouldSatisfy` any (\ sd -> sd.docId == doc.id && sd.body == DocumentBody "401直前の未保存編集"))
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+
+        it "rejects expired offline CachedAuthProfile on boot and wipes auth_profile and cached_docs" $ do
+            session <- mkSampleAuthSession "user-off-exp" "offexp" (Just "期限切れユーザー")
+            let expiredCap :: CachedAuthProfile
+                expiredCap = CachedAuthProfile
+                    { user             = session.user
+                    , cachedAt         = sampleUtcTime
+                    , sessionExpiresAt = Just (addUTCTime 60 sampleUtcTime)
+                    }
+                nowAfterExpiry :: UTCTime
+                nowAfterExpiry = addUTCTime 120 sampleUtcTime
+
+            authDeletedRef <- newIORef False
+            clearedCacheUsersRef <- newIORef ([] :: [UserId])
+            (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Left "offline"))
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { getCurrentUtcTime = pure nowAfterExpiry
+                    , offlineStore      = baseEnv.offlineStore
+                        { isBrowserOnline         = pure False
+                        , loadCachedAuthProfile   = pure (Right (Just expiredCap))
+                        , deleteCachedAuthProfile = writeIORef authDeletedRef True
+                        , clearUserCachedDocs     = \ uid -> modifyIORef' clearedCacheUsersRef (<> [uid])
+                        }
+                    }
+
+            (sBoot, _) <- runActionQueue env [Initialize] (initialClientState [])
+            case sBoot.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated when offline auth is expired, got: " <> show other)
+            sBoot.lastError `shouldBe` Just jaMessages.errOfflineAuthExpired
+            readIORef authDeletedRef `shouldReturn` True
+            readIORef clearedCacheUsersRef `shouldReturn` [session.user.id]
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+
+            -- Legacy profile without sessionExpiresAt also expires after 7 days
+            writeIORef authDeletedRef False
+            writeIORef clearedCacheUsersRef []
+            let legacyExpiredCap :: CachedAuthProfile
+                legacyExpiredCap = CachedAuthProfile session.user sampleUtcTime Nothing
+                envLegacy :: ClientEnv
+                envLegacy = env
+                    { getCurrentUtcTime = pure (addUTCTime defaultMaxOfflineAuthTtlSeconds sampleUtcTime)
+                    , offlineStore      = env.offlineStore
+                        { loadCachedAuthProfile = pure (Right (Just legacyExpiredCap))
+                        }
+                    }
+            (sBootLegacy, _) <- runActionQueue envLegacy [Initialize] (initialClientState [])
+            case sBootLegacy.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated when legacy 7d TTL expired, got: " <> show other)
+            sBootLegacy.lastError `shouldBe` Just jaMessages.errOfflineAuthExpired
+            readIORef authDeletedRef `shouldReturn` True
+            readIORef clearedCacheUsersRef `shouldReturn` [session.user.id]
+
+        it "ignores foreign-owned CachedDocument during OfflineBulkExportDocLoaded" $ do
+            aliceSession <- mkSampleAuthSession "user-export-alice" "expalice" (Just "アリス")
+            bobSession   <- mkSampleAuthSession "user-export-bob"   "expbob"   (Just "ボブ")
+            foreignDoc   <- mkSampleDocument "doc-foreign-export" "ボブの秘密文書"
+            appendedRef  <- newIORef ([] :: [DocumentId])
+            finishedRef  <- newIORef False
+
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Left "offline"))
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { fileTransfer = baseEnv.fileTransfer
+                        { appendBulkExportDoc = \ _ d -> do
+                            modifyIORef' appendedRef (<> [d.id])
+                            pure (Right ())
+                        , finishBulkExport = \ _ _ -> do
+                            writeIORef finishedRef True
+                            pure (Right ())
+                        }
+                    }
+
+                stExporting :: ClientState
+                stExporting = (resetWorkspaceForOfflineCached aliceSession.user Nothing (initialClientState []))
+                    { isBulkExporting  = True
+                    , bulkExportSeq    = 1
+                    , bulkExportHandle = Just 1
+                    }
+
+                bobCachedDoc :: CachedDocument
+                bobCachedDoc = CachedDocument bobSession.user.id foreignDoc sampleUtcTime
+
+            (sAfter, _) <- runActionQueue env
+                [OfflineBulkExportDocLoaded stExporting.authSessionSeq 1 1 0 1 foreignDoc.id [] [] (Right (Just bobCachedDoc))]
+                stExporting
+            sAfter.isBulkExporting `shouldBe` False
+            readIORef appendedRef `shouldReturn` []
+            readIORef finishedRef `shouldReturn` True
+
+        it "renders distinct offline local logout modal copy for clean vs unsynced states and blocks ConfirmSaveAndNavigate" $ do
+            session <- mkSampleAuthSession "user-offmodal" "offmodal" (Just "オフライン")
+            doc <- mkSampleDocument "doc-offmodal-1" "作業中"
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Left "offline"))
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let stCleanOffline :: ClientState
+                stCleanOffline = resetWorkspaceForOfflineCached session.user Nothing (initialClientState [])
+
+                stDirtyOffline :: ClientState
+                stDirtyOffline = stCleanOffline
+                    { selectedDocument = Just doc
+                    , draft            = withDraftBody (DocumentBody "未保存変更") (draftFromDocument doc)
+                    , draftBodyDirty   = True
+                    }
+
+            (sCleanModal, _) <- runActionQueue baseEnv [RequestLogout] stCleanOffline
+            sCleanModal.pendingNavigation `shouldBe` Just NavLogout
+            let cleanHtml :: Text
+                cleanHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sCleanModal (viewClient jaMessages sCleanModal)))
+            cleanHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmOfflineLogoutTitle
+            cleanHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmOfflineLogoutBody
+            cleanHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionOfflineLocalLogout
+
+            (sDirtyModal, _) <- runActionQueue baseEnv [RequestLogout] stDirtyOffline
+            sDirtyModal.pendingNavigation `shouldBe` Just NavLogout
+            let dirtyHtml :: Text
+                dirtyHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sDirtyModal (viewClient jaMessages sDirtyModal)))
+            dirtyHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmOfflineLogoutUnsyncedBody
+
+            -- ConfirmSaveAndNavigate must be a no-op for offline NavLogout
+            (sIgnoredSave, _) <- runActionQueue baseEnv [ConfirmSaveAndNavigate] sDirtyModal
+            sIgnoredSave.pendingNavigation `shouldBe` Just NavLogout
+            sIgnoredSave.pendingNavAfterSave `shouldBe` Nothing
+
+            -- Reconnecting online while clean NavLogout modal is open renders clean confirmation (NOT bogus unsaved modal)
+            let sReconnectedClean :: ClientState
+                sReconnectedClean = (applyAuthSessionChecked jaMessages 0 (Right session) (initialClientState []))
+                    { pendingNavigation = Just NavLogout
+                    , networkStatus     = NetworkOnline
+                    }
+                reconnectedHtml :: Text
+                reconnectedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sReconnectedClean (viewClient jaMessages sReconnectedClean)))
+            reconnectedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmLogoutCleanBody
+            reconnectedHtml `shouldSatisfy` (not . Txt.isInfixOf jaMessages.confirmUnsavedTitle)
+
+        it "prompts logout confirmation when unrecovered storedDrafts or orphanedDrafts exist, and clears cached_docs on boot 401" $ do
+            session <- mkSampleAuthSession "user-draftguard" "draftguard" (Just "下書き保護")
+            otherDoc <- mkSampleDocument "doc-other-draft" "別文書の未回収ドラフト"
+            let otherDraft :: StoredDraft
+                otherDraft = StoredDraft
+                    { docId         = otherDoc.id
+                    , ownerId       = Just session.user.id
+                    , titleInput    = "未回収タイトル"
+                    , body          = DocumentBody "消えてはいけないドラフト"
+                    , format        = FormatMarkdown
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = sampleUtcTime
+                    , savedAt       = sampleLaterUtcTime
+                    }
+            clearedBootCacheRef <- newIORef ([] :: [UserId])
+            authBootDeletedRef <- newIORef False
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodGet, "/api/auth/me") -> pure (Right (HttpResponse 401 "{\"error\":\"unauthorized\",\"message\":\"expired\"}"))
+                    (MethodGet, "/api/health")  -> pure (Right (HttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
+                    _                           -> pure (Left "unexpected")
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let stWithOtherDraft :: ClientState
+                stWithOtherDraft = (applyAuthSessionChecked jaMessages 0 (Right session) (initialClientState []))
+                    { storedDrafts = Map.singleton otherDoc.id otherDraft
+                    }
+            (sBlocked, _) <- runActionQueue baseEnv [RequestLogout] stWithOtherDraft
+            sBlocked.pendingNavigation `shouldBe` Just NavLogout
+            sBlocked.isLoggingOut `shouldBe` False
+            let blockedHtml :: Text
+                blockedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sBlocked (viewClient jaMessages sBlocked)))
+            blockedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmLogoutPendingOnlyBody
+
+            -- Online dirty doc with its own autosaved storedDraft (and no pendingSaves/syncConflicts) uses confirmUnsavedLogoutBody
+            let stDirtyWithOwnDraft :: ClientState
+                stDirtyWithOwnDraft = stWithOtherDraft
+                    { selectedDocument  = Just otherDoc
+                    , draftBodyDirty    = True
+                    , pendingNavigation = Just NavLogout
+                    }
+                dirtyOwnDraftHtml :: Text
+                dirtyOwnDraftHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stDirtyWithOwnDraft (viewClient jaMessages stDirtyWithOwnDraft)))
+            dirtyOwnDraftHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmUnsavedLogoutBody
+            dirtyOwnDraftHtml `shouldSatisfy` (not . Txt.isInfixOf jaMessages.confirmUnsavedLogoutPendingBody)
+
+            -- Offline local logout with unrecovered other-document draft shows unsynced warning copy
+            let stOfflineWithOrphan :: ClientState
+                stOfflineWithOrphan = (resetWorkspaceForOfflineCached session.user Nothing (initialClientState []))
+                    { orphanedDrafts = Map.singleton otherDoc.id otherDraft
+                    }
+            (sOffOrphanModal, _) <- runActionQueue baseEnv [RequestLogout] stOfflineWithOrphan
+            let offOrphanHtml :: Text
+                offOrphanHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sOffOrphanModal (viewClient jaMessages sOffOrphanModal)))
+            offOrphanHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmOfflineLogoutUnsyncedBody
+
+            -- Boot-time 401 deletes auth_profile AND clears cached_docs for the previously cached user
+            let envBoot401 :: ClientEnv
+                envBoot401 = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { loadCachedAuthProfile   = pure (Right (Just (CachedAuthProfile session.user sampleUtcTime Nothing)))
+                        , deleteCachedAuthProfile = writeIORef authBootDeletedRef True
+                        , clearUserCachedDocs     = \ uid -> modifyIORef' clearedBootCacheRef (<> [uid])
+                        }
+                    }
+            (sBoot401, _) <- runActionQueue envBoot401 [Initialize] (initialClientState [])
+            case sBoot401.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated on boot 401, got: " <> show other)
+            readIORef authBootDeletedRef `shouldReturn` True
+            readIORef clearedBootCacheRef `shouldReturn` [session.user.id]
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -11938,7 +12317,7 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
             , scheduleSaveDraftMeta = \ sd -> modifyIORef' savedDraftsRef (\ xs -> xs <> [sd])
             , saveDraftImmediately  = \ sd -> modifyIORef' savedDraftsRef (\ xs -> xs <> [sd])
             , setActiveDraftContext = \ _ -> pure ()
-            , deleteStoredDraft     = \ did -> modifyIORef' deletedIdsRef (\ xs -> xs <> [did])
+            , deleteStoredDraft     = \ _ did -> modifyIORef' deletedIdsRef (\ xs -> xs <> [did])
             , listStoredDrafts      = listDraftsIo
             }
 

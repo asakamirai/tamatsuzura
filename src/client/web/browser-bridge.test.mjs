@@ -1,0 +1,645 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, it } from "node:test";
+
+import {
+  AUTH_PROFILE_KEY,
+  AUTH_PROFILE_STORE,
+  CACHED_DOCS_STORE,
+  COMPOSITE_DOC_STORES,
+  CURSOR_POSITIONS_STORE,
+  DB_NAME,
+  DB_VERSION,
+  DRAFTS_STORE,
+  PENDING_SAVES_STORE,
+  SYNC_CONFLICTS_STORE,
+  TamaTsuzuraDraftStorageBridge,
+  TamaTsuzuraOfflineStoreBridge,
+  USER_EXT_PREFS_STORE,
+  resetSharedDbStateForTest,
+} from "./browser-bridge.js";
+
+function serializeIdbKey(key) {
+  if (Array.isArray(key)) {
+    return "arr:" + JSON.stringify(key);
+  }
+  return "prim:" + JSON.stringify(key);
+}
+
+function extractKey(keyPath, value) {
+  if (Array.isArray(keyPath)) {
+    const out = [];
+    for (const part of keyPath) {
+      const v = value && typeof value === "object" ? value[part] : undefined;
+      if (v === undefined || v === null) {
+        throw new Error(`Missing composite key part: ${part}`);
+      }
+      out.push(v);
+    }
+    return out;
+  }
+  const v = value && typeof value === "object" ? value[keyPath] : undefined;
+  if (v === undefined || v === null) {
+    throw new Error(`Missing keyPath: ${keyPath}`);
+  }
+  return v;
+}
+
+class FakeIDBObjectStore {
+  constructor(name, keyPath, tx) {
+    this.name = name;
+    this.keyPath = keyPath;
+    this.tx = tx;
+    this.records = new Map();
+  }
+
+  _bindTx(tx) {
+    return {
+      name: this.name,
+      keyPath: this.keyPath,
+      put: (value) => {
+        const key = extractKey(this.keyPath, value);
+        const cloned = structuredClone(value);
+        const req = { result: key, error: null, onsuccess: null, onerror: null };
+        this.tx = tx;
+        tx._schedule(() => {
+          this.records.set(serializeIdbKey(key), { key, value: cloned });
+          if (typeof req.onsuccess === "function") {
+            req.onsuccess({ target: req });
+          }
+        });
+        return req;
+      },
+      get: (key) => {
+        const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+        tx._schedule(() => {
+          const hit = this.records.get(serializeIdbKey(key));
+          req.result = hit ? structuredClone(hit.value) : undefined;
+          if (typeof req.onsuccess === "function") {
+            req.onsuccess({ target: req });
+          }
+        });
+        return req;
+      },
+      delete: (key) => {
+        const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+        tx._schedule(() => {
+          this.records.delete(serializeIdbKey(key));
+          if (typeof req.onsuccess === "function") {
+            req.onsuccess({ target: req });
+          }
+        });
+        return req;
+      },
+      getAll: () => {
+        const req = { result: [], error: null, onsuccess: null, onerror: null };
+        tx._schedule(() => {
+          req.result = Array.from(this.records.values()).map((entry) => structuredClone(entry.value));
+          if (typeof req.onsuccess === "function") {
+            req.onsuccess({ target: req });
+          }
+        });
+        return req;
+      },
+      getAllKeys: () => {
+        const req = { result: [], error: null, onsuccess: null, onerror: null };
+        tx._schedule(() => {
+          req.result = Array.from(this.records.values()).map((entry) => structuredClone(entry.key));
+          if (typeof req.onsuccess === "function") {
+            req.onsuccess({ target: req });
+          }
+        });
+        return req;
+      },
+      count: () => {
+        const req = { result: 0, error: null, onsuccess: null, onerror: null };
+        tx._schedule(() => {
+          req.result = this.records.size;
+          if (typeof req.onsuccess === "function") {
+            req.onsuccess({ target: req });
+          }
+        });
+        return req;
+      },
+      openCursor: () => {
+        const req = { result: null, error: null, onsuccess: null, onerror: null };
+        const snapshotKeys = Array.from(this.records.keys());
+        let idx = 0;
+        const advance = () => {
+          tx._schedule(() => {
+            while (idx < snapshotKeys.length && !this.records.has(snapshotKeys[idx])) {
+              idx += 1;
+            }
+            if (idx >= snapshotKeys.length) {
+              req.result = null;
+              if (typeof req.onsuccess === "function") {
+                req.onsuccess({ target: req });
+              }
+              return;
+            }
+            const serializedKey = snapshotKeys[idx];
+            idx += 1;
+            const entry = this.records.get(serializedKey);
+            req.result = {
+              key: structuredClone(entry.key),
+              value: structuredClone(entry.value),
+              delete: () => {
+                this.records.delete(serializedKey);
+              },
+              continue: () => {
+                advance();
+              },
+            };
+            if (typeof req.onsuccess === "function") {
+              req.onsuccess({ target: req });
+            }
+          });
+        };
+        advance();
+        return req;
+      },
+    };
+  }
+}
+
+class FakeIDBTransaction {
+  constructor(db, storeNames) {
+    this.db = db;
+    this.storeNames = Array.isArray(storeNames) ? storeNames : [storeNames];
+    this.error = null;
+    this.oncomplete = null;
+    this.onerror = null;
+    this.onabort = null;
+    this._pending = 0;
+    this._finished = false;
+    this._aborted = false;
+    queueMicrotask(() => this._maybeComplete());
+  }
+
+  objectStore(name) {
+    const store = this.db._stores.get(name);
+    if (!store) {
+      throw new Error(`Object store not found: ${name}`);
+    }
+    return store._bindTx(this);
+  }
+
+  abort() {
+    if (this._finished) {
+      return;
+    }
+    this._aborted = true;
+    this._finished = true;
+    if (typeof this.onabort === "function") {
+      this.onabort({ target: this });
+    }
+  }
+
+  _schedule(fn) {
+    this._pending += 1;
+    queueMicrotask(() => {
+      if (this._aborted) {
+        return;
+      }
+      try {
+        fn();
+      } catch (err) {
+        this.error = err;
+        this._aborted = true;
+        this._finished = true;
+        if (typeof this.onerror === "function") {
+          this.onerror({ target: this });
+        }
+        return;
+      } finally {
+        this._pending -= 1;
+      }
+      this._maybeComplete();
+    });
+  }
+
+  _maybeComplete() {
+    if (!this._finished && !this._aborted && this._pending === 0) {
+      this._finished = true;
+      if (typeof this.oncomplete === "function") {
+        this.oncomplete({ target: this });
+      }
+    }
+  }
+}
+
+class FakeIDBDatabase {
+  constructor(name) {
+    this.name = name;
+    this.version = 0;
+    this._stores = new Map();
+    this.onversionchange = null;
+    this.onclose = null;
+  }
+
+  get objectStoreNames() {
+    const names = Array.from(this._stores.keys());
+    return {
+      contains: (n) => this._stores.has(n),
+      length: names.length,
+      [Symbol.iterator]: () => names[Symbol.iterator](),
+    };
+  }
+
+  createObjectStore(name, opts) {
+    const store = new FakeIDBObjectStore(name, opts.keyPath, null);
+    this._stores.set(name, store);
+    return store._bindTx(this._activeUpgradeTx);
+  }
+
+  deleteObjectStore(name) {
+    this._stores.delete(name);
+  }
+
+  transaction(storeNames, _mode) {
+    return new FakeIDBTransaction(this, storeNames);
+  }
+
+  close() {
+    if (typeof this.onclose === "function") {
+      this.onclose();
+    }
+  }
+}
+
+function createFakeIndexedDb() {
+  const databases = new Map();
+  return {
+    databases,
+    open(name, version) {
+      const req = {
+        result: null,
+        error: null,
+        transaction: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+      };
+      queueMicrotask(() => {
+        let db = databases.get(name);
+        if (!db) {
+          db = new FakeIDBDatabase(name);
+          databases.set(name, db);
+        }
+        const targetVersion = version || db.version || 1;
+        req.result = db;
+        if (targetVersion > db.version) {
+          const oldVersion = db.version;
+          db.version = targetVersion;
+          const upgradeTx = new FakeIDBTransaction(db, Array.from(db._stores.keys()));
+          db._activeUpgradeTx = upgradeTx;
+          req.transaction = upgradeTx;
+          upgradeTx.oncomplete = () => {
+            db._activeUpgradeTx = null;
+            if (typeof req.onsuccess === "function") {
+              req.onsuccess({ target: req });
+            }
+          };
+          upgradeTx.onerror = () => {
+            db._activeUpgradeTx = null;
+            req.error = upgradeTx.error;
+            if (typeof req.onerror === "function") {
+              req.onerror({ target: req });
+            }
+          };
+          if (typeof req.onupgradeneeded === "function") {
+            req.onupgradeneeded({ oldVersion, newVersion: targetVersion, target: req });
+          }
+        } else if (typeof req.onsuccess === "function") {
+          req.onsuccess({ target: req });
+        }
+      });
+      return req;
+    },
+  };
+}
+
+function seedV5Database(fakeIdb) {
+  const db = new FakeIDBDatabase(DB_NAME);
+  db.version = 5;
+  const dummyTx = { _schedule: (fn) => fn() };
+  db._activeUpgradeTx = dummyTx;
+
+  const drafts = db.createObjectStore(DRAFTS_STORE, { keyPath: "docId" });
+  drafts.put({ docId: "doc-a", ownerId: "user-alice", body: "Alice draft", savedAt: "2026-11-20T09:00:00Z" });
+  drafts.put({ docId: "doc-legacy", body: "Legacy M2 draft without ownerId", savedAt: "2026-11-20T09:00:00Z" });
+  drafts.put({ docId: "doc-empty-owner", ownerId: "", body: "Empty owner", savedAt: "2026-11-20T09:00:00Z" });
+
+  const cached = db.createObjectStore(CACHED_DOCS_STORE, { keyPath: "docId" });
+  cached.put({
+    docId: "doc-a",
+    ownerId: "user-alice",
+    document: { id: "doc-a", title: "Alice Doc", body: "Alice body", format: "markdown", tags: [] },
+    cachedAt: "2026-11-20T09:00:00Z",
+  });
+  cached.put({
+    docId: "doc-orphan",
+    document: { id: "doc-orphan", title: "Orphan", body: "No owner", format: "markdown", tags: [] },
+    cachedAt: "2026-11-20T09:00:00Z",
+  });
+
+  const pending = db.createObjectStore(PENDING_SAVES_STORE, { keyPath: "docId" });
+  pending.put({ docId: "doc-p1", ownerId: "user-bob", title: "Bob pending", body: "Pending body" });
+  pending.put({ docId: "doc-p-bad", title: "Bad pending" });
+
+  const conflicts = db.createObjectStore(SYNC_CONFLICTS_STORE, { keyPath: "docId" });
+  conflicts.put({ docId: "doc-c1", ownerId: "user-alice", reason: "revision" });
+
+  db.createObjectStore(AUTH_PROFILE_STORE, { keyPath: "key" }).put({
+    key: AUTH_PROFILE_KEY,
+    user: { id: "user-alice", username: "alice" },
+    cachedAt: "2026-11-20T09:00:00Z",
+  });
+  db.createObjectStore(USER_EXT_PREFS_STORE, { keyPath: "ownerId" }).put({
+    ownerId: "user-alice",
+    enabledIds: ["ext-a"],
+  });
+  db.createObjectStore(CURSOR_POSITIONS_STORE, { keyPath: ["ownerId", "docId"] }).put({
+    ownerId: "user-alice",
+    docId: "doc-a",
+    cursorOffset: 42,
+    scrollTop: 100,
+    updatedAt: "2026-11-20T09:00:00Z",
+  });
+
+  db._activeUpgradeTx = null;
+  fakeIdb.databases.set(DB_NAME, db);
+  return db;
+}
+
+describe("M33 Phase 1: browser-bridge IndexedDB composite keys, migration, and data erasure", () => {
+  let prevIndexedDb;
+  let fakeIdb;
+  let draftBridge;
+  let offlineBridge;
+
+  beforeEach(() => {
+    prevIndexedDb = globalThis.indexedDB;
+    resetSharedDbStateForTest();
+    fakeIdb = createFakeIndexedDb();
+    globalThis.indexedDB = fakeIdb;
+    draftBridge = new TamaTsuzuraDraftStorageBridge();
+    offlineBridge = new TamaTsuzuraOfflineStoreBridge({ draftStorageBridge: draftBridge });
+  });
+
+  afterEach(() => {
+    if (offlineBridge && typeof offlineBridge.dispose === "function") {
+      offlineBridge.dispose();
+    }
+    resetSharedDbStateForTest();
+    globalThis.indexedDB = prevIndexedDb;
+  });
+
+  it("migrates DB_VERSION 5 single-key stores to DB_VERSION 6 [ownerId, docId] composite keys losslessly while discarding ownerless records", async () => {
+    assert.equal(DB_VERSION, 6);
+    const db = seedV5Database(fakeIdb);
+
+    const draftsRes = JSON.parse(await draftBridge.listDrafts());
+    assert.equal(draftsRes.ok, true);
+    assert.equal(db.version, 6);
+
+    for (const storeName of COMPOSITE_DOC_STORES) {
+      assert.deepEqual(db._stores.get(storeName).keyPath, ["ownerId", "docId"]);
+    }
+
+    assert.equal(draftsRes.drafts.length, 1);
+    assert.equal(draftsRes.drafts[0].ownerId, "user-alice");
+    assert.equal(draftsRes.drafts[0].docId, "doc-a");
+
+    const cachedRes = JSON.parse(await offlineBridge.listCachedDocuments());
+    assert.equal(cachedRes.ok, true);
+    assert.equal(cachedRes.items.length, 1);
+    assert.equal(cachedRes.items[0].ownerId, "user-alice");
+
+    const pendingRes = JSON.parse(await offlineBridge.listPendingSaves());
+    assert.equal(pendingRes.ok, true);
+    assert.equal(pendingRes.items.length, 1);
+    assert.equal(pendingRes.items[0].ownerId, "user-bob");
+
+    const conflictsRes = JSON.parse(await offlineBridge.listSyncConflicts());
+    assert.equal(conflictsRes.ok, true);
+    assert.equal(conflictsRes.items.length, 1);
+    assert.equal(conflictsRes.items[0].ownerId, "user-alice");
+  });
+
+  it("isolates identical docId across two users using [ownerId, docId] composite keys for reads, writes, and deletes", async () => {
+    const sharedDocId = "local-same-id";
+    const aliceDoc = {
+      docId: sharedDocId,
+      ownerId: "user-alice",
+      document: { id: sharedDocId, title: "Alice Secret", body: "Alice body", format: "markdown", tags: [] },
+      cachedAt: "2026-11-20T09:00:00Z",
+    };
+    const bobDoc = {
+      docId: sharedDocId,
+      ownerId: "user-bob",
+      document: { id: sharedDocId, title: "Bob Secret", body: "Bob body", format: "markdown", tags: [] },
+      cachedAt: "2026-11-20T09:00:00Z",
+    };
+
+    assert.equal(JSON.parse(await offlineBridge.putCachedDocument(JSON.stringify(aliceDoc))).ok, true);
+    assert.equal(JSON.parse(await offlineBridge.putCachedDocument(JSON.stringify(bobDoc))).ok, true);
+    assert.equal(
+      JSON.parse(await offlineBridge.putPendingSave(JSON.stringify({ docId: sharedDocId, ownerId: "user-alice", body: "A" }))).ok,
+      true
+    );
+    assert.equal(
+      JSON.parse(await offlineBridge.putPendingSave(JSON.stringify({ docId: sharedDocId, ownerId: "user-bob", body: "B" }))).ok,
+      true
+    );
+    assert.equal(
+      JSON.parse(await offlineBridge.putSyncConflict(JSON.stringify({ docId: sharedDocId, ownerId: "user-alice", reason: "A" }))).ok,
+      true
+    );
+    assert.equal(
+      JSON.parse(await offlineBridge.putSyncConflict(JSON.stringify({ docId: sharedDocId, ownerId: "user-bob", reason: "B" }))).ok,
+      true
+    );
+
+    draftBridge.scheduleSave(
+      JSON.stringify({ docId: sharedDocId, ownerId: "user-alice", body: "Alice draft", savedAt: "2026-11-20T09:00:00Z" }),
+      0
+    );
+    draftBridge.scheduleSave(
+      JSON.stringify({ docId: sharedDocId, ownerId: "user-bob", body: "Bob draft", savedAt: "2026-11-20T09:00:00Z" }),
+      0
+    );
+    await new Promise((r) => setTimeout(r, 15));
+
+    const gotAlice = JSON.parse(await offlineBridge.getCachedDocument("user-alice", sharedDocId));
+    const gotBob = JSON.parse(await offlineBridge.getCachedDocument("user-bob", sharedDocId));
+    assert.equal(gotAlice.item.document.title, "Alice Secret");
+    assert.equal(gotBob.item.document.title, "Bob Secret");
+
+    // Deleting Alice's entries never deletes Bob's entries with the same docId
+    await offlineBridge.deleteCachedDocument("user-alice", sharedDocId);
+    await offlineBridge.deletePendingSave("user-alice", sharedDocId);
+    await offlineBridge.deleteSyncConflict("user-alice", sharedDocId);
+    await draftBridge.deleteDraft("user-alice", sharedDocId);
+
+    assert.equal(JSON.parse(await offlineBridge.getCachedDocument("user-alice", sharedDocId)).item, null);
+    assert.equal(JSON.parse(await offlineBridge.getCachedDocument("user-bob", sharedDocId)).item.document.title, "Bob Secret");
+
+    const remPending = JSON.parse(await offlineBridge.listPendingSaves()).items;
+    assert.equal(remPending.length, 1);
+    assert.equal(remPending[0].ownerId, "user-bob");
+
+    const remConflicts = JSON.parse(await offlineBridge.listSyncConflicts()).items;
+    assert.equal(remConflicts.length, 1);
+    assert.equal(remConflicts[0].ownerId, "user-bob");
+
+    const remDrafts = JSON.parse(await draftBridge.listDrafts()).drafts;
+    assert.equal(remDrafts.length, 1);
+    assert.equal(remDrafts[0].ownerId, "user-bob");
+  });
+
+  it("cancels pending draft and cursor debounce timers and erases all stores for target owner without affecting other users", async () => {
+    const sharedDocId = "doc-shared";
+
+    for (const ownerId of ["user-alice", "user-bob"]) {
+      await offlineBridge.putCachedDocument(
+        JSON.stringify({
+          docId: sharedDocId,
+          ownerId,
+          document: { id: sharedDocId, title: `${ownerId} title`, body: `${ownerId} body`, format: "markdown", tags: [] },
+          cachedAt: "2026-11-20T09:00:00Z",
+        })
+      );
+      await offlineBridge.putPendingSave(JSON.stringify({ docId: sharedDocId, ownerId, body: `${ownerId} pending` }));
+      await offlineBridge.putSyncConflict(JSON.stringify({ docId: sharedDocId, ownerId, reason: "conflict" }));
+      await offlineBridge.putUserExtPrefs(JSON.stringify({ ownerId, enabledIds: ["ext-1"] }));
+      await offlineBridge.flushCursorPosition(
+        JSON.stringify({ ownerId, docId: sharedDocId, cursorOffset: 10, scrollTop: 20, updatedAt: "2026-11-20T09:00:00Z" })
+      );
+      draftBridge.scheduleSave(
+        JSON.stringify({ docId: sharedDocId, ownerId, body: `${ownerId} saved draft`, savedAt: "2026-11-20T09:00:00Z" }),
+        0
+      );
+    }
+    await new Promise((r) => setTimeout(r, 15));
+
+    await offlineBridge.putAuthProfile(
+      JSON.stringify({ user: { id: "user-alice", username: "alice" }, cachedAt: "2026-11-20T09:00:00Z" })
+    );
+
+    // Arm pending debounce timers and active contexts for Alice right before logout wipe
+    draftBridge.setActiveDraftContext(
+      JSON.stringify({ docId: "doc-debounced", ownerId: "user-alice", body: "Debounced draft", savedAt: "2026-11-20T09:01:00Z" })
+    );
+    draftBridge.scheduleSave(
+      JSON.stringify({ docId: "doc-debounced", ownerId: "user-alice", body: "Must not write back", savedAt: "2026-11-20T09:01:00Z" }),
+      30
+    );
+    offlineBridge.setActiveCursorContext("user-alice", "doc-debounced");
+    offlineBridge.putCursorPosition(
+      JSON.stringify({ ownerId: "user-alice", docId: "doc-debounced", cursorOffset: 99, scrollTop: 50, updatedAt: "2026-11-20T09:01:00Z" })
+    );
+
+    assert.equal(draftBridge.pendingTimers.size, 1);
+    assert.equal(offlineBridge.pendingCursorTimers.size, 1);
+
+    const clearRes = JSON.parse(await offlineBridge.clearUserOfflineData("user-alice"));
+    assert.equal(clearRes.ok, true);
+    assert.equal(draftBridge.pendingTimers.size, 0);
+    assert.equal(draftBridge.activeDraftContext, null);
+    assert.equal(offlineBridge.pendingCursorTimers.size, 0);
+    assert.equal(offlineBridge.activeCursorContext, null);
+
+    // Wait beyond both draft debounce (30ms) and cursor debounce (350ms) to prove zero write-back
+    await new Promise((r) => setTimeout(r, 400));
+
+    assert.deepEqual(
+      JSON.parse(await draftBridge.listDrafts()).drafts.map((d) => d.ownerId),
+      ["user-bob"]
+    );
+    assert.deepEqual(
+      JSON.parse(await offlineBridge.listCachedDocuments()).items.map((d) => d.ownerId),
+      ["user-bob"]
+    );
+    assert.deepEqual(
+      JSON.parse(await offlineBridge.listPendingSaves()).items.map((d) => d.ownerId),
+      ["user-bob"]
+    );
+    assert.deepEqual(
+      JSON.parse(await offlineBridge.listSyncConflicts()).items.map((d) => d.ownerId),
+      ["user-bob"]
+    );
+    assert.deepEqual(JSON.parse(await offlineBridge.listCursorPositions("user-alice")).items, []);
+    assert.equal(JSON.parse(await offlineBridge.listCursorPositions("user-bob")).items.length, 1);
+    assert.equal(JSON.parse(await offlineBridge.loadUserExtPrefs("user-alice")).prefs, null);
+    assert.notEqual(JSON.parse(await offlineBridge.loadUserExtPrefs("user-bob")).prefs, null);
+    assert.equal(JSON.parse(await offlineBridge.loadAuthProfile()).profile, null);
+  });
+
+  it("preserves another user's auth_profile during clearUserOfflineData when rec.user.id does not match", async () => {
+    await offlineBridge.putAuthProfile(
+      JSON.stringify({ user: { id: "user-bob", username: "bob" }, cachedAt: "2026-11-20T09:00:00Z" })
+    );
+    await offlineBridge.clearUserOfflineData("user-alice");
+
+    const loaded = JSON.parse(await offlineBridge.loadAuthProfile());
+    assert.equal(loaded.ok, true);
+    assert.equal(loaded.profile.user.id, "user-bob");
+  });
+
+  it("clearUserCachedDocs wipes only target owner's cached_docs while preserving drafts, pending_saves, and other users", async () => {
+    for (const ownerId of ["user-alice", "user-bob"]) {
+      await offlineBridge.putCachedDocument(
+        JSON.stringify({
+          docId: "doc-1",
+          ownerId,
+          document: { id: "doc-1", title: ownerId, body: "body", format: "markdown", tags: [] },
+          cachedAt: "2026-11-20T09:00:00Z",
+        })
+      );
+      await offlineBridge.putPendingSave(JSON.stringify({ docId: "doc-1", ownerId, body: "unsynced" }));
+    }
+    draftBridge.scheduleSave(
+      JSON.stringify({ docId: "doc-1", ownerId: "user-alice", body: "dirty draft", savedAt: "2026-11-20T09:00:00Z" }),
+      0
+    );
+    await new Promise((r) => setTimeout(r, 15));
+
+    const res = JSON.parse(await offlineBridge.clearUserCachedDocs("user-alice"));
+    assert.equal(res.ok, true);
+
+    assert.equal(JSON.parse(await offlineBridge.getCachedDocument("user-alice", "doc-1")).item, null);
+    assert.notEqual(JSON.parse(await offlineBridge.getCachedDocument("user-bob", "doc-1")).item, null);
+    assert.equal(JSON.parse(await draftBridge.listDrafts()).drafts.length, 1);
+    assert.equal(JSON.parse(await offlineBridge.listPendingSaves()).items.length, 2);
+  });
+
+  it("resolveBodyForMetaSave refuses to read live editor body when activeDraftContext is null or belongs to another owner", () => {
+    const prevEditor = globalThis.__tamatsuzuraEditor;
+    try {
+      globalThis.__tamatsuzuraEditor = {
+        currentDocId: "doc-meta-1",
+        view: { state: { doc: { toString: () => "LIVE_SECRET_BODY" } } },
+        pendingSync: { docId: "doc-meta-1", body: "PENDING_SECRET_BODY" },
+      };
+
+      // activeDraftContext is null (e.g. post-logout before CmdResetEditor): must NOT read editor body
+      draftBridge.setActiveDraftContext("");
+      assert.equal(draftBridge.resolveBodyForMetaSave("user-alice", "doc-meta-1"), null);
+
+      // activeDraftContext belongs to Bob: Alice must NOT read Bob's editor body
+      draftBridge.setActiveDraftContext(
+        JSON.stringify({ docId: "doc-meta-1", ownerId: "user-bob", body: "Bob", savedAt: "2026-11-20T09:00:00Z" })
+      );
+      assert.equal(draftBridge.resolveBodyForMetaSave("user-alice", "doc-meta-1"), null);
+
+      // activeDraftContext matches Alice + doc-meta-1: allowed
+      draftBridge.setActiveDraftContext(
+        JSON.stringify({ docId: "doc-meta-1", ownerId: "user-alice", body: "Alice", savedAt: "2026-11-20T09:00:00Z" })
+      );
+      assert.equal(draftBridge.resolveBodyForMetaSave("user-alice", "doc-meta-1"), "LIVE_SECRET_BODY");
+    } finally {
+      globalThis.__tamatsuzuraEditor = prevEditor;
+    }
+  });
+});

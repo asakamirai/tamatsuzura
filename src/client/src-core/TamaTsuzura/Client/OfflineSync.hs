@@ -10,6 +10,9 @@ module TamaTsuzura.Client.OfflineSync
     ( -- * ネットワーク・オフラインキャッシュ・未同期保存キュー・競合退避型
       NetworkStatus(..)
     , CachedAuthProfile(..)
+    , defaultMaxOfflineAuthTtlSeconds
+    , cachedAuthEffectiveExpiry
+    , isCachedAuthProfileExpired
     , CachedDocument(..)
     , CachedDocumentSummary(..)
     , toCachedDocumentSummary
@@ -112,7 +115,7 @@ import qualified Data.Set                      as Set
 import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import qualified Data.Text.Encoding            as TxtEnc
-import           Data.Time.Clock               (UTCTime)
+import           Data.Time.Clock               (NominalDiffTime, UTCTime, addUTCTime)
 import           Data.Time.Clock.POSIX         (utcTimeToPOSIXSeconds)
 import           Miso.Effect                   (Sub)
 import           TamaTsuzura.Client.Api        (ApiClientError(..))
@@ -174,24 +177,52 @@ data NetworkStatus
 -- | オフライン起動・リロード時にキャッシュからセッションを復元するための認証プロフィール。
 -- セキュリティ上 CSRF トークンは保存せず公開プロフィール ('UserProfile') のみを保持し、
 -- オンライン復帰時に @GET /api/auth/me@ で再認証して正規セッションへ昇格させる。
+-- 共有端末等でオフライン認証キャッシュが無期限に復元され続けることを防ぐため、
+-- サーバ返却のセッション失効日時 ('sessionExpiresAt') とローカル上限
+-- ('defaultMaxOfflineAuthTtlSeconds') の早い方を過ぎたキャッシュは復元を拒否する。
 data CachedAuthProfile = CachedAuthProfile
-    { user     :: !UserProfile
+    { user             :: !UserProfile
       -- ^ 直近ログイン済みユーザーの公開プロフィール
-    , cachedAt :: !UTCTime
+    , cachedAt         :: !UTCTime
       -- ^ キャッシュ格納日時 (UTC)
+    , sessionExpiresAt :: !(Maybe UTCTime)
+      -- ^ サーバから通知されたセッション失効日時 (UTC、未取得の既存レコードは 'Nothing')
     } deriving (Eq, Show)
 
 instance ToJSON CachedAuthProfile where
-    toJSON cap = Aeson.object
+    toJSON cap = Aeson.object $
         [ "user"     Aeson..= cap.user
         , "cachedAt" Aeson..= cap.cachedAt
-        ]
+        ] <> maybe [] (\ expAt -> ["sessionExpiresAt" Aeson..= expAt]) cap.sessionExpiresAt
 
 instance FromJSON CachedAuthProfile where
     parseJSON = Aeson.withObject "CachedAuthProfile" $ \ obj ->
         CachedAuthProfile
-            <$> obj Aeson..: "user"
-            <*> obj Aeson..: "cachedAt"
+            <$> obj Aeson..:  "user"
+            <*> obj Aeson..:  "cachedAt"
+            <*> obj Aeson..:? "sessionExpiresAt"
+
+-- | オフライン認証キャッシュの既定最大有効期間 (7 日 = 604,800 秒)。
+-- サーバから 'sessionExpiresAt' を取得できていない旧キャッシュにも上限を強制する。
+defaultMaxOfflineAuthTtlSeconds :: NominalDiffTime
+defaultMaxOfflineAuthTtlSeconds = 7 * 24 * 60 * 60
+
+-- | オフライン認証キャッシュの実効失効日時を算出する。
+-- @min(sessionExpiresAt, cachedAt + defaultMaxOfflineAuthTtlSeconds)@ を返す
+-- ('sessionExpiresAt' が未設定の既存レコードは @cachedAt + defaultMaxOfflineAuthTtlSeconds@)。
+cachedAuthEffectiveExpiry :: CachedAuthProfile -> UTCTime
+cachedAuthEffectiveExpiry cap =
+    case cap.sessionExpiresAt of
+        Just serverExp -> min serverExp localCap
+        Nothing        -> localCap
+  where
+    localCap :: UTCTime
+    localCap = addUTCTime defaultMaxOfflineAuthTtlSeconds cap.cachedAt
+
+-- | 現在時刻 @now@ 時点でオフライン認証キャッシュが期限切れかを判定する。
+isCachedAuthProfileExpired :: UTCTime -> CachedAuthProfile -> Bool
+isCachedAuthProfileExpired now cap =
+    now >= cachedAuthEffectiveExpiry cap
 
 -- | IndexedDB にキャッシュされる閲覧・オフライン編集用の文書レコード。
 -- 同一ブラウザ上でのアカウント切替による情報漏洩を防ぐため、所有者 ID ('ownerId') を必須保持する。
@@ -320,7 +351,7 @@ instance FromJSON BaseMetadataSnapshot where
 -- オンライン復帰時の 409 Conflict 検出 (楽観的排他) を確実に機能させる。
 data PendingSyncSave = PendingSyncSave
     { docId         :: !DocumentId
-      -- ^ 対象文書 ID (IndexedDB 主キー。オフライン新規作成時は @local-@ 仮 ID)
+      -- ^ 対象文書 ID (IndexedDB では @["ownerId", "docId"]@ 複合主キーの一部。オフライン新規作成時は @local-@ 仮 ID)
     , ownerId       :: !UserId
       -- ^ 所有者ユーザー ID (マルチユーザー分離用)
     , title         :: !DocumentTitle
@@ -409,7 +440,7 @@ instance FromJSON ConflictKind where
 -- サーバ側を上書きせずに安全に退避されたローカル変更レコード。
 data SyncConflict = SyncConflict
     { docId      :: !DocumentId
-      -- ^ 競合が発生した文書 ID (IndexedDB 主キー)
+      -- ^ 競合が発生した文書 ID (IndexedDB では @["ownerId", "docId"]@ 複合主キーの一部)
     , ownerId    :: !UserId
       -- ^ 所有者ユーザー ID (マルチユーザー分離用)
     , localSave  :: !PendingSyncSave
@@ -987,28 +1018,32 @@ data OfflineStore = OfflineStore
       -- ^ キャッシュ済み認証プロフィールを読み込む
     , putCachedDocument           :: !(CachedDocument -> IO (Either Text ()))
       -- ^ 取得・保存済み文書をローカルキャッシュへ格納し、IndexedDB 書き込み成否を返す
-    , deleteCachedDocument        :: !(DocumentId -> IO ())
-      -- ^ 指定文書をローカルキャッシュから削除する
+    , deleteCachedDocument        :: !(UserId -> DocumentId -> IO ())
+      -- ^ 指定ユーザー・文書をローカルキャッシュから削除する
     , listCachedDocuments         :: !(IO (Either Text [CachedDocument]))
       -- ^ キャッシュ済み文書一覧をフル本文付きで読み込む (オフライン一括エクスポート・テスト用)
     , listCachedDocumentSummaries :: !(IO (Either Text [CachedDocumentSummary]))
       -- ^ キャッシュ済み文書の軽量メタデータ一覧のみを読み込む (起動時の Wasm メモリ最適化用)
-    , getCachedDocument           :: !(DocumentId -> IO (Either Text (Maybe CachedDocument)))
-      -- ^ 指定文書のフル本文を IndexedDB からオンデマンドで 1 件取得する
+    , getCachedDocument           :: !(UserId -> DocumentId -> IO (Either Text (Maybe CachedDocument)))
+      -- ^ 指定ユーザー・文書のフル本文を IndexedDB からオンデマンドで 1 件取得する
     , searchCachedDocumentIds     :: !(UserId -> Text -> IO (Either Text [DocumentId]))
       -- ^ IndexedDB のキャッシュ文書をカーソル走査し、タイトル・本文・フォルダ・タグが一致する文書 ID 一覧のみを返す (8 件超オフライン本文検索用)
     , putPendingSave              :: !(PendingSyncSave -> IO (Either Text ()))
       -- ^ 未同期保存キュー項目を格納・更新し、IndexedDB トランザクション完了を保証する
-    , deletePendingSave           :: !(DocumentId -> IO ())
-      -- ^ 指定文書の未同期保存キュー項目を削除する
+    , deletePendingSave           :: !(UserId -> DocumentId -> IO ())
+      -- ^ 指定ユーザー・文書の未同期保存キュー項目を削除する
     , listPendingSaves            :: !(IO (Either Text [PendingSyncSave]))
       -- ^ 未同期保存キュー一覧を読み込む
     , putSyncConflict             :: !(SyncConflict -> IO (Either Text ()))
       -- ^ 競合退避レコードを格納し、IndexedDB トランザクション完了を保証する
-    , deleteSyncConflict          :: !(DocumentId -> IO ())
-      -- ^ 指定文書の競合退避レコードを削除する
+    , deleteSyncConflict          :: !(UserId -> DocumentId -> IO ())
+      -- ^ 指定ユーザー・文書の競合退避レコードを削除する
     , listSyncConflicts           :: !(IO (Either Text [SyncConflict]))
       -- ^ 競合退避レコード一覧を読み込む
+    , clearUserOfflineData        :: !(UserId -> IO ())
+      -- ^ 指定ユーザーの保留デバウンスタイマーを取消したうえで、全ローカルストアおよび所有者一致の @auth_profile@ を消去する (明示的ログアウト・全セッション失効・オフラインローカルログアウト用)
+    , clearUserCachedDocs         :: !(UserId -> IO ())
+      -- ^ 指定ユーザーの @cached_docs@ のみを即時消去する (401 セッション失効・オフライン認証期限切れ時用)
     , isBrowserOnline             :: !(IO Bool)
       -- ^ 現在のブラウザオンライン状態 (@navigator.onLine@) を取得する
     , setBeforeUnloadGuard        :: !(Bool -> IO ())
@@ -1542,17 +1577,19 @@ noopOfflineStore = OfflineStore
     , deleteCachedAuthProfile     = pure ()
     , loadCachedAuthProfile       = pure (Right Nothing)
     , putCachedDocument           = \ _ -> pure (Right ())
-    , deleteCachedDocument        = \ _ -> pure ()
+    , deleteCachedDocument        = \ _ _ -> pure ()
     , listCachedDocuments         = pure (Right [])
     , listCachedDocumentSummaries = pure (Right [])
-    , getCachedDocument           = \ _ -> pure (Right Nothing)
+    , getCachedDocument           = \ _ _ -> pure (Right Nothing)
     , searchCachedDocumentIds     = \ _ _ -> pure (Right [])
     , putPendingSave              = \ _ -> pure (Right ())
-    , deletePendingSave           = \ _ -> pure ()
+    , deletePendingSave           = \ _ _ -> pure ()
     , listPendingSaves            = pure (Right [])
     , putSyncConflict             = \ _ -> pure (Right ())
-    , deleteSyncConflict          = \ _ -> pure ()
+    , deleteSyncConflict          = \ _ _ -> pure ()
     , listSyncConflicts           = pure (Right [])
+    , clearUserOfflineData        = \ _ -> pure ()
+    , clearUserCachedDocs         = \ _ -> pure ()
     , isBrowserOnline             = pure True
     , setBeforeUnloadGuard        = \ _ -> pure ()
     , getTimezoneOffsetMinutes    = pure 0
@@ -1593,8 +1630,8 @@ foreign import javascript safe
     jsPutCachedDocument :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deleteCachedDocument === 'function') { return await globalThis.__tamatsuzuraOffline.deleteCachedDocument($1); } return JSON.stringify({ ok: true }); })()"
-    jsDeleteCachedDocument :: JSVal -> IO JSVal
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deleteCachedDocument === 'function') { return await globalThis.__tamatsuzuraOffline.deleteCachedDocument($1, $2); } return JSON.stringify({ ok: true }); })()"
+    jsDeleteCachedDocument :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listCachedDocuments === 'function') { return await globalThis.__tamatsuzuraOffline.listCachedDocuments(); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
@@ -1605,8 +1642,8 @@ foreign import javascript safe
     jsListCachedDocumentSummaries :: IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.getCachedDocument === 'function') { return await globalThis.__tamatsuzuraOffline.getCachedDocument($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
-    jsGetCachedDocument :: JSVal -> IO JSVal
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.getCachedDocument === 'function') { return await globalThis.__tamatsuzuraOffline.getCachedDocument($1, $2); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    jsGetCachedDocument :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.searchCachedDocumentIds === 'function') { return await globalThis.__tamatsuzuraOffline.searchCachedDocumentIds($1, $2); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
@@ -1617,8 +1654,8 @@ foreign import javascript safe
     jsPutPendingSave :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deletePendingSave === 'function') { return await globalThis.__tamatsuzuraOffline.deletePendingSave($1); } return JSON.stringify({ ok: true }); })()"
-    jsDeletePendingSave :: JSVal -> IO JSVal
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deletePendingSave === 'function') { return await globalThis.__tamatsuzuraOffline.deletePendingSave($1, $2); } return JSON.stringify({ ok: true }); })()"
+    jsDeletePendingSave :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listPendingSaves === 'function') { return await globalThis.__tamatsuzuraOffline.listPendingSaves(); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
@@ -1629,12 +1666,20 @@ foreign import javascript safe
     jsPutSyncConflict :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deleteSyncConflict === 'function') { return await globalThis.__tamatsuzuraOffline.deleteSyncConflict($1); } return JSON.stringify({ ok: true }); })()"
-    jsDeleteSyncConflict :: JSVal -> IO JSVal
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deleteSyncConflict === 'function') { return await globalThis.__tamatsuzuraOffline.deleteSyncConflict($1, $2); } return JSON.stringify({ ok: true }); })()"
+    jsDeleteSyncConflict :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listSyncConflicts === 'function') { return await globalThis.__tamatsuzuraOffline.listSyncConflicts(); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
     jsListSyncConflicts :: IO JSVal
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.clearUserOfflineData === 'function') { return await globalThis.__tamatsuzuraOffline.clearUserOfflineData($1); } return JSON.stringify({ ok: true }); })()"
+    jsClearUserOfflineData :: JSVal -> IO JSVal
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.clearUserCachedDocs === 'function') { return await globalThis.__tamatsuzuraOffline.clearUserCachedDocs($1); } return JSON.stringify({ ok: true }); })()"
+    jsClearUserCachedDocs :: JSVal -> IO JSVal
 
 foreign import javascript unsafe
     "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.isOnline === 'function') ? globalThis.__tamatsuzuraOffline.isOnline() : true"
@@ -1757,6 +1802,8 @@ browserOfflineStore = OfflineStore
     , putSyncConflict             = putConflictBrowser
     , deleteSyncConflict          = deleteConflictBrowser
     , listSyncConflicts           = listConflictBrowser
+    , clearUserOfflineData        = clearUserOfflineDataBrowser
+    , clearUserCachedDocs         = clearUserCachedDocsBrowser
     , isBrowserOnline             = jsIsBrowserOnline
     , setBeforeUnloadGuard        = jsSetBeforeUnloadGuard
     , getTimezoneOffsetMinutes    = jsGetTimezoneOffsetMinutes
@@ -1889,10 +1936,11 @@ browserOfflineStore = OfflineStore
         rawVal <- jsPutCachedDocument val
         decodeWriteVal "cached_docs" rawVal
 
-    deleteCachedBrowser :: DocumentId -> IO ()
-    deleteCachedBrowser docId = do
-        val <- toJSVal (toText docId)
-        _   <- jsDeleteCachedDocument val
+    deleteCachedBrowser :: UserId -> DocumentId -> IO ()
+    deleteCachedBrowser uid docId = do
+        uidVal <- toJSVal (toText uid)
+        idVal  <- toJSVal (toText docId)
+        _      <- jsDeleteCachedDocument uidVal idVal
         pure ()
 
     listCachedBrowser :: IO (Either Text [CachedDocument])
@@ -1911,10 +1959,11 @@ browserOfflineStore = OfflineStore
             Nothing     -> Left "JSFFI listCachedDocumentSummaries returned a non-string value"
             Just rawTxt -> decodeCachedDocumentSummaryListJson rawTxt
 
-    getCachedBrowser :: DocumentId -> IO (Either Text (Maybe CachedDocument))
-    getCachedBrowser docId = do
+    getCachedBrowser :: UserId -> DocumentId -> IO (Either Text (Maybe CachedDocument))
+    getCachedBrowser uid docId = do
+        uidVal  <- toJSVal (toText uid)
         idVal   <- toJSVal (toText docId)
-        rawVal  <- jsGetCachedDocument idVal
+        rawVal  <- jsGetCachedDocument uidVal idVal
         mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
         pure $ case mRawTxt of
             Nothing     -> Left "JSFFI getCachedDocument returned a non-string value"
@@ -1936,10 +1985,11 @@ browserOfflineStore = OfflineStore
         rawVal <- jsPutPendingSave val
         decodeWriteVal "pending_saves" rawVal
 
-    deletePendingBrowser :: DocumentId -> IO ()
-    deletePendingBrowser docId = do
-        val <- toJSVal (toText docId)
-        _   <- jsDeletePendingSave val
+    deletePendingBrowser :: UserId -> DocumentId -> IO ()
+    deletePendingBrowser uid docId = do
+        uidVal <- toJSVal (toText uid)
+        idVal  <- toJSVal (toText docId)
+        _      <- jsDeletePendingSave uidVal idVal
         pure ()
 
     listPendingBrowser :: IO (Either Text [PendingSyncSave])
@@ -1956,10 +2006,11 @@ browserOfflineStore = OfflineStore
         rawVal <- jsPutSyncConflict val
         decodeWriteVal "sync_conflicts" rawVal
 
-    deleteConflictBrowser :: DocumentId -> IO ()
-    deleteConflictBrowser docId = do
-        val <- toJSVal (toText docId)
-        _   <- jsDeleteSyncConflict val
+    deleteConflictBrowser :: UserId -> DocumentId -> IO ()
+    deleteConflictBrowser uid docId = do
+        uidVal <- toJSVal (toText uid)
+        idVal  <- toJSVal (toText docId)
+        _      <- jsDeleteSyncConflict uidVal idVal
         pure ()
 
     listConflictBrowser :: IO (Either Text [SyncConflict])
@@ -1969,6 +2020,18 @@ browserOfflineStore = OfflineStore
         pure $ case mRawTxt of
             Nothing     -> Left "JSFFI listSyncConflicts returned a non-string value"
             Just rawTxt -> decodeSyncConflictListJson rawTxt
+
+    clearUserOfflineDataBrowser :: UserId -> IO ()
+    clearUserOfflineDataBrowser uid = do
+        uidVal <- toJSVal (toText uid)
+        _      <- jsClearUserOfflineData uidVal
+        pure ()
+
+    clearUserCachedDocsBrowser :: UserId -> IO ()
+    clearUserCachedDocsBrowser uid = do
+        uidVal <- toJSVal (toText uid)
+        _      <- jsClearUserCachedDocs uidVal
+        pure ()
 #else
 browserOfflineStore = noopOfflineStore
 #endif

@@ -614,8 +614,8 @@ viewHeader msgs state =
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
               , HE.onClick RequestLogout
               ]
-                <> [ HP.title_ (ms msgs.tooltipLogoutOfflineDisabled) | isOfflineMode ]
-                <> disabledAttr (state.isLoggingOut || isOfflineMode)
+                <> [ HP.title_ (ms msgs.tooltipLogoutOfflineLocal) | isOfflineMode ]
+                <> disabledAttr state.isLoggingOut
             )
             [ text (ms logoutLabel) ]
         ]
@@ -2825,25 +2825,58 @@ viewModals msgs state = case state.authState of
                 Just NavLogout ->
                     let hasPendingOrConflicts :: Bool
                         hasPendingOrConflicts =
-                            not (Map.null state.pendingSaves) || not (Map.null state.syncConflicts)
+                            not (Map.null state.pendingSaves)
+                                || not (Map.null state.syncConflicts)
+
+                        hasStoredOrOrphanedDrafts :: Bool
+                        hasStoredOrOrphanedDrafts =
+                            not (Map.null state.storedDrafts)
+                                || not (Map.null state.orphanedDrafts)
 
                         isDirty :: Bool
                         isDirty = isCurrentDocumentDirty state
-                    in  if not isDirty && hasPendingOrConflicts
+
+                        isOfflineLogout :: Bool
+                        isOfflineLogout =
+                            state.networkStatus == NetworkOffline
+                                || case state.authState of
+                                    AuthOfflineCached{} -> True
+                                    _                   -> False
+                    in  if isOfflineLogout
                             then viewConfirmModal
-                                msgs.confirmLogoutPendingTitle
-                                msgs.confirmLogoutPendingOnlyBody
-                                msgs.actionLogoutAnyway
+                                msgs.confirmOfflineLogoutTitle
+                                (if isDirty || hasPendingOrConflicts || hasStoredOrOrphanedDrafts
+                                    then msgs.confirmOfflineLogoutUnsyncedBody
+                                    else msgs.confirmOfflineLogoutBody)
+                                msgs.actionOfflineLocalLogout
                                 msgs.actionCancel
                                 ConfirmDiscardNavigation
                                 CancelPendingNavigation
                                 "tt-btn tt-btn-danger"
-                            else viewUnsavedNavModal
-                                msgs.confirmUnsavedTitle
-                                (if hasPendingOrConflicts then msgs.confirmUnsavedLogoutPendingBody else msgs.confirmUnsavedLogoutBody)
-                                msgs.actionSaveAndLogout
-                                msgs.actionDiscardAndLogout
-                                msgs.actionCancel
+                            else if isDirty
+                                then viewUnsavedNavModal
+                                    msgs.confirmUnsavedTitle
+                                    (if hasPendingOrConflicts then msgs.confirmUnsavedLogoutPendingBody else msgs.confirmUnsavedLogoutBody)
+                                    msgs.actionSaveAndLogout
+                                    msgs.actionDiscardAndLogout
+                                    msgs.actionCancel
+                                else if hasPendingOrConflicts || hasStoredOrOrphanedDrafts
+                                    then viewConfirmModal
+                                        msgs.confirmLogoutPendingTitle
+                                        msgs.confirmLogoutPendingOnlyBody
+                                        msgs.actionLogoutAnyway
+                                        msgs.actionCancel
+                                        ConfirmDiscardNavigation
+                                        CancelPendingNavigation
+                                        "tt-btn tt-btn-danger"
+                                    else viewConfirmModal
+                                        msgs.confirmLogoutPendingTitle
+                                        msgs.confirmLogoutCleanBody
+                                        msgs.actionLogout
+                                        msgs.actionCancel
+                                        ConfirmDiscardNavigation
+                                        CancelPendingNavigation
+                                        "tt-btn tt-btn-primary"
                 Just _ ->
                     viewUnsavedNavModal
                         msgs.confirmUnsavedTitle

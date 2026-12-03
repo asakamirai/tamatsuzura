@@ -52,7 +52,7 @@ import           TamaTsuzura.Common.Text     (ToText(..))
 -- 所有者 ID ('ownerId') を記録し、読み込み時に現在ログイン中ユーザーと一致するものだけを採用する。
 data StoredDraft = StoredDraft
     { docId         :: !DocumentId
-      -- ^ 対象文書の ID (IndexedDB の主キー)
+      -- ^ 対象文書の ID (IndexedDB では @["ownerId", "docId"]@ 複合主キーの一部)
     , ownerId       :: !(Maybe UserId)
       -- ^ ドラフト所有者ユーザー ID (M2 以前のレガシードラフトは 'Nothing' として後方互換デコードする)
     , titleInput    :: !Text
@@ -146,8 +146,8 @@ data DraftStorage = DraftStorage
       -- ^ 未保存ドラフトをデバウンスなしで即時退避する (401 セッション失効時等の直前入力保護用)
     , setActiveDraftContext :: !(Maybe StoredDraft -> IO ())
       -- ^ 現在編集中のドラフトメタデータ文脈を JS ブリッジへ同期する (離脱時の 180ms＋400ms 二段デバウンス間取りこぼし防止用)
-    , deleteStoredDraft     :: !(DocumentId -> IO ())
-      -- ^ 指定文書の未保存ドラフトを保留タイマーごと破棄・削除する
+    , deleteStoredDraft     :: !(UserId -> DocumentId -> IO ())
+      -- ^ 指定ユーザー・文書の未保存ドラフトを保留タイマーごと破棄・削除する
     , listStoredDrafts      :: !(IO (Either Text [StoredDraft]))
       -- ^ 保存済みの全未保存ドラフトを読み込む
     }
@@ -240,8 +240,8 @@ foreign import javascript unsafe
     jsSetActiveDraftContext :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraStorage && typeof globalThis.__tamatsuzuraStorage.deleteDraft === 'function') { globalThis.__tamatsuzuraStorage.deleteDraft($1); }"
-    jsDeleteDraft :: JSVal -> IO ()
+    "if (globalThis.__tamatsuzuraStorage && typeof globalThis.__tamatsuzuraStorage.deleteDraft === 'function') { globalThis.__tamatsuzuraStorage.deleteDraft($1, $2); }"
+    jsDeleteDraft :: JSVal -> JSVal -> IO ()
 
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraStorage && typeof globalThis.__tamatsuzuraStorage.listDrafts === 'function') { return await globalThis.__tamatsuzuraStorage.listDrafts(); } return JSON.stringify({ ok: false, error: 'IndexedDB storage bridge is unavailable' }); })()"
@@ -300,13 +300,14 @@ setActiveDraftContextBrowser mSd = do
 setActiveDraftContextBrowser _mSd = pure ()
 #endif
 
-deleteDraftBrowser :: DocumentId -> IO ()
+deleteDraftBrowser :: UserId -> DocumentId -> IO ()
 #ifdef WASM
-deleteDraftBrowser targetId = do
-    idVal <- toJSVal (toText targetId)
-    jsDeleteDraft idVal
+deleteDraftBrowser uid targetId = do
+    uidVal <- toJSVal (toText uid)
+    idVal  <- toJSVal (toText targetId)
+    jsDeleteDraft uidVal idVal
 #else
-deleteDraftBrowser _targetId = pure ()
+deleteDraftBrowser _uid _targetId = pure ()
 #endif
 
 listDraftsBrowser :: IO (Either Text [StoredDraft])

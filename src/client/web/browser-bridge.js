@@ -2,7 +2,7 @@
 // Keeps browser-specific DOM / IndexedDB / Blob APIs isolated from Haskell (Miso) core logic.
 
 const DB_NAME = "tamatsuzura";
-const DB_VERSION = 5;
+const DB_VERSION = 6;
 const DRAFTS_STORE = "drafts";
 const CACHED_DOCS_STORE = "cached_docs";
 const PENDING_SAVES_STORE = "pending_saves";
@@ -11,11 +11,85 @@ const AUTH_PROFILE_STORE = "auth_profile";
 const AUTH_PROFILE_KEY = "current";
 const USER_EXT_PREFS_STORE = "user_ext_prefs";
 const CURSOR_POSITIONS_STORE = "doc_cursor_positions";
+const COMPOSITE_DOC_STORES = [
+  DRAFTS_STORE,
+  CACHED_DOCS_STORE,
+  PENDING_SAVES_STORE,
+  SYNC_CONFLICTS_STORE,
+];
 const DISPLAY_SETTINGS_STORAGE_KEY = "tamatsuzura_display_settings";
 const MAX_CACHED_DOCS_COUNT = 200;
 const MAX_CACHED_DOCS_BYTES = 24 * 1024 * 1024;
 const MAX_CURSOR_POSITIONS_COUNT = 500;
 const CURSOR_SAVE_DEBOUNCE_MS = 350;
+
+function isNonEmptyString(val) {
+  return typeof val === "string" && val.length > 0;
+}
+
+function compositeDocKey(ownerId, docId) {
+  return String(ownerId) + "\0" + String(docId);
+}
+
+function isCompositeOwnerDocKeyPath(keyPath) {
+  return (
+    Array.isArray(keyPath) &&
+    keyPath.length === 2 &&
+    keyPath[0] === "ownerId" &&
+    keyPath[1] === "docId"
+  );
+}
+
+function normalizeCompositeStoreRecord(storeName, raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  if (!isNonEmptyString(raw.ownerId)) {
+    return null;
+  }
+  const docId = isNonEmptyString(raw.docId)
+    ? raw.docId
+    : storeName === CACHED_DOCS_STORE && raw.document && isNonEmptyString(raw.document.id)
+      ? raw.document.id
+      : null;
+  if (!docId) {
+    return null;
+  }
+  return raw.docId === docId ? raw : { ...raw, docId };
+}
+
+function upgradeTamatsuzuraDb(db, tx) {
+  for (const storeName of COMPOSITE_DOC_STORES) {
+    if (!db.objectStoreNames.contains(storeName)) {
+      db.createObjectStore(storeName, { keyPath: ["ownerId", "docId"] });
+      continue;
+    }
+    const existingStore = tx ? tx.objectStore(storeName) : null;
+    if (existingStore && !isCompositeOwnerDocKeyPath(existingStore.keyPath)) {
+      const getAllReq = existingStore.getAll();
+      getAllReq.onsuccess = () => {
+        const rows = Array.isArray(getAllReq.result) ? getAllReq.result : [];
+        db.deleteObjectStore(storeName);
+        const migratedStore = db.createObjectStore(storeName, { keyPath: ["ownerId", "docId"] });
+        for (const raw of rows) {
+          const valid = normalizeCompositeStoreRecord(storeName, raw);
+          if (valid) {
+            migratedStore.put(valid);
+          }
+        }
+      };
+    }
+  }
+  if (!db.objectStoreNames.contains(AUTH_PROFILE_STORE)) {
+    db.createObjectStore(AUTH_PROFILE_STORE, { keyPath: "key" });
+  }
+  if (!db.objectStoreNames.contains(USER_EXT_PREFS_STORE)) {
+    db.createObjectStore(USER_EXT_PREFS_STORE, { keyPath: "ownerId" });
+  }
+  if (!db.objectStoreNames.contains(CURSOR_POSITIONS_STORE)) {
+    db.createObjectStore(CURSOR_POSITIONS_STORE, { keyPath: ["ownerId", "docId"] });
+  }
+}
 
 function estimateCachedDocBytes(rec) {
   const body = rec && rec.document && typeof rec.document.body === "string" ? rec.document.body : "";
@@ -484,6 +558,18 @@ initMobileViewportAndFocusBridge();
 let sharedDbPromise = null;
 let resolvedDb = null;
 
+function resetSharedDbStateForTest() {
+  if (resolvedDb && typeof resolvedDb.close === "function") {
+    try {
+      resolvedDb.close();
+    } catch (_err) {
+      // Ignore close errors in test teardown
+    }
+  }
+  sharedDbPromise = null;
+  resolvedDb = null;
+}
+
 function openTamatsuzuraDb() {
   if (sharedDbPromise) {
     return sharedDbPromise;
@@ -504,28 +590,7 @@ function openTamatsuzuraDb() {
     }
 
     request.onupgradeneeded = () => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains(DRAFTS_STORE)) {
-        db.createObjectStore(DRAFTS_STORE, { keyPath: "docId" });
-      }
-      if (!db.objectStoreNames.contains(CACHED_DOCS_STORE)) {
-        db.createObjectStore(CACHED_DOCS_STORE, { keyPath: "docId" });
-      }
-      if (!db.objectStoreNames.contains(PENDING_SAVES_STORE)) {
-        db.createObjectStore(PENDING_SAVES_STORE, { keyPath: "docId" });
-      }
-      if (!db.objectStoreNames.contains(SYNC_CONFLICTS_STORE)) {
-        db.createObjectStore(SYNC_CONFLICTS_STORE, { keyPath: "docId" });
-      }
-      if (!db.objectStoreNames.contains(AUTH_PROFILE_STORE)) {
-        db.createObjectStore(AUTH_PROFILE_STORE, { keyPath: "key" });
-      }
-      if (!db.objectStoreNames.contains(USER_EXT_PREFS_STORE)) {
-        db.createObjectStore(USER_EXT_PREFS_STORE, { keyPath: "ownerId" });
-      }
-      if (!db.objectStoreNames.contains(CURSOR_POSITIONS_STORE)) {
-        db.createObjectStore(CURSOR_POSITIONS_STORE, { keyPath: ["ownerId", "docId"] });
-      }
+      upgradeTamatsuzuraDb(request.result, request.transaction);
     };
 
     request.onsuccess = () => {
@@ -565,6 +630,7 @@ class TamaTsuzuraDraftStorageBridge {
     this.pendingTimers = new Map();
     this.pendingRecords = new Map();
     this.docWriteGen = new Map();
+    this.ownerClearGen = new Map();
     this.activeDraftContext = null;
     this.shouldGuardUnload = false;
 
@@ -581,6 +647,16 @@ class TamaTsuzuraDraftStorageBridge {
     }
   }
 
+  getOwnerClearGen(ownerId) {
+    return this.ownerClearGen.get(ownerId) || 0;
+  }
+
+  bumpOwnerClearGen(ownerId) {
+    const next = this.getOwnerClearGen(ownerId) + 1;
+    this.ownerClearGen.set(ownerId, next);
+    return next;
+  }
+
   setBeforeUnloadGuard(enabled) {
     this.shouldGuardUnload = Boolean(enabled);
   }
@@ -592,7 +668,7 @@ class TamaTsuzuraDraftStorageBridge {
     }
     try {
       const record = JSON.parse(draftJson);
-      if (record && typeof record.docId === "string" && record.docId.length > 0) {
+      if (record && isNonEmptyString(record.ownerId) && isNonEmptyString(record.docId)) {
         this.activeDraftContext = record;
       } else {
         this.activeDraftContext = null;
@@ -618,18 +694,25 @@ class TamaTsuzuraDraftStorageBridge {
       return;
     }
     const docId = editor.currentDocId;
-    const baseRecord =
-      this.pendingRecords.get(docId) ||
-      (this.activeDraftContext && this.activeDraftContext.docId === docId
-        ? this.activeDraftContext
-        : null);
+    if (
+      !this.activeDraftContext ||
+      this.activeDraftContext.docId !== docId ||
+      !isNonEmptyString(this.activeDraftContext.ownerId)
+    ) {
+      return;
+    }
+    const ownerId = this.activeDraftContext.ownerId;
+    const key = compositeDocKey(ownerId, docId);
+    const baseRecord = this.pendingRecords.get(key) || this.activeDraftContext;
     if (!baseRecord) {
       return;
     }
     try {
       const liveBody = editor.view.state.doc.toString();
-      this.pendingRecords.set(docId, {
+      this.pendingRecords.set(key, {
         ...baseRecord,
+        ownerId,
+        docId,
         body: liveBody,
         savedAt: new Date().toISOString(),
       });
@@ -681,43 +764,85 @@ class TamaTsuzuraDraftStorageBridge {
     return openTamatsuzuraDb();
   }
 
-  cancelPending(docId) {
-    const timer = this.pendingTimers.get(docId);
+  cancelPending(ownerId, docId) {
+    const key = compositeDocKey(ownerId, docId);
+    const timer = this.pendingTimers.get(key);
     if (timer !== undefined) {
       clearTimeout(timer);
-      this.pendingTimers.delete(docId);
+      this.pendingTimers.delete(key);
     }
-    this.pendingRecords.delete(docId);
+    this.pendingRecords.delete(key);
   }
 
-  writeRecord(record) {
-    return this.openDb().then(
-      (db) =>
-        new Promise((resolve, reject) => {
-          const tx = db.transaction(DRAFTS_STORE, "readwrite");
-          const store = tx.objectStore(DRAFTS_STORE);
-          store.put(record);
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => reject(tx.error || new Error("IndexedDB write failed"));
-          tx.onabort = () => reject(tx.error || new Error("IndexedDB write aborted"));
-        })
-    );
+  cancelAllPendingForOwner(ownerId) {
+    if (!isNonEmptyString(ownerId)) {
+      return;
+    }
+    this.bumpOwnerClearGen(ownerId);
+    const prefix = String(ownerId) + "\0";
+    for (const [key, timer] of Array.from(this.pendingTimers.entries())) {
+      if (key.startsWith(prefix)) {
+        clearTimeout(timer);
+        this.pendingTimers.delete(key);
+        this.bumpDocWriteGen(key);
+      }
+    }
+    for (const key of Array.from(this.pendingRecords.keys())) {
+      if (key.startsWith(prefix)) {
+        this.pendingRecords.delete(key);
+        this.bumpDocWriteGen(key);
+      }
+    }
+    for (const key of Array.from(this.docWriteGen.keys())) {
+      if (key.startsWith(prefix)) {
+        this.bumpDocWriteGen(key);
+      }
+    }
+    if (this.activeDraftContext && this.activeDraftContext.ownerId === ownerId) {
+      this.activeDraftContext = null;
+    }
   }
 
-  bumpDocWriteGen(docId) {
-    const next = (this.docWriteGen.get(docId) || 0) + 1;
-    this.docWriteGen.set(docId, next);
+  writeRecord(record, expectedKey, expectedDocGen, expectedOwnerGen) {
+    return this.openDb().then((db) => {
+      if (
+        expectedKey !== undefined &&
+        (this.docWriteGen.get(expectedKey) !== expectedDocGen ||
+          this.getOwnerClearGen(record.ownerId) !== expectedOwnerGen)
+      ) {
+        return false;
+      }
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(DRAFTS_STORE, "readwrite");
+        const store = tx.objectStore(DRAFTS_STORE);
+        store.put(record);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error || new Error("IndexedDB write failed"));
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB write aborted"));
+      });
+    });
+  }
+
+  bumpDocWriteGen(key) {
+    const next = (this.docWriteGen.get(key) || 0) + 1;
+    this.docWriteGen.set(key, next);
     return next;
   }
 
-  resolveBodyForMetaSave(docId) {
-    const pending = this.pendingRecords.get(docId);
+  resolveBodyForMetaSave(ownerId, docId) {
+    const key = compositeDocKey(ownerId, docId);
+    const pending = this.pendingRecords.get(key);
     if (pending && !pending.__needsBodyLookup && typeof pending.body === "string") {
       return pending.body;
     }
     const editor =
       typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
-    if (editor && editor.view && editor.currentDocId === docId) {
+    const ownerMatchesActiveContext = Boolean(
+      this.activeDraftContext &&
+        this.activeDraftContext.ownerId === ownerId &&
+        this.activeDraftContext.docId === docId
+    );
+    if (ownerMatchesActiveContext && editor && editor.view && editor.currentDocId === docId) {
       try {
         return editor.view.state.doc.toString();
       } catch (_err) {
@@ -725,6 +850,7 @@ class TamaTsuzuraDraftStorageBridge {
       }
     }
     if (
+      ownerMatchesActiveContext &&
       editor &&
       editor.pendingSync &&
       editor.pendingSync.docId === docId &&
@@ -735,23 +861,31 @@ class TamaTsuzuraDraftStorageBridge {
     return null;
   }
 
-  readExistingDraftBody(docId) {
+  readExistingDraftBody(ownerId, docId) {
+    if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
+      return Promise.resolve(null);
+    }
     return this.openDb()
       .then(
         (db) =>
           new Promise((resolve) => {
             const tx = db.transaction([DRAFTS_STORE, CACHED_DOCS_STORE], "readonly");
-            const draftReq = tx.objectStore(DRAFTS_STORE).get(docId);
+            const draftReq = tx.objectStore(DRAFTS_STORE).get([ownerId, docId]);
             draftReq.onsuccess = () => {
               const row = draftReq.result;
-              if (row && typeof row.body === "string") {
+              if (row && row.ownerId === ownerId && typeof row.body === "string") {
                 resolve(row.body);
                 return;
               }
-              const cacheReq = tx.objectStore(CACHED_DOCS_STORE).get(docId);
+              const cacheReq = tx.objectStore(CACHED_DOCS_STORE).get([ownerId, docId]);
               cacheReq.onsuccess = () => {
                 const cached = cacheReq.result;
-                if (cached && cached.document && typeof cached.document.body === "string") {
+                if (
+                  cached &&
+                  cached.ownerId === ownerId &&
+                  cached.document &&
+                  typeof cached.document.body === "string"
+                ) {
                   resolve(cached.document.body);
                 } else {
                   resolve(null);
@@ -776,14 +910,21 @@ class TamaTsuzuraDraftStorageBridge {
       return;
     }
 
-    if (!meta || typeof meta.docId !== "string" || meta.docId.length === 0) {
+    if (!meta || !isNonEmptyString(meta.ownerId) || !isNonEmptyString(meta.docId)) {
       return;
     }
 
+    const ownerId = meta.ownerId;
     const docId = meta.docId;
-    const myGen = this.bumpDocWriteGen(docId);
-    const resolvedBody = this.resolveBodyForMetaSave(docId);
-    if (this.activeDraftContext && this.activeDraftContext.docId === docId) {
+    const key = compositeDocKey(ownerId, docId);
+    const myOwnerGen = this.getOwnerClearGen(ownerId);
+    const myGen = this.bumpDocWriteGen(key);
+    const resolvedBody = this.resolveBodyForMetaSave(ownerId, docId);
+    if (
+      this.activeDraftContext &&
+      this.activeDraftContext.ownerId === ownerId &&
+      this.activeDraftContext.docId === docId
+    ) {
       this.activeDraftContext = {
         ...this.activeDraftContext,
         ...meta,
@@ -796,35 +937,42 @@ class TamaTsuzuraDraftStorageBridge {
       __needsBodyLookup: resolvedBody === null,
     };
 
-    this.cancelPending(docId);
-    this.pendingRecords.set(docId, record);
+    this.cancelPending(ownerId, docId);
+    this.pendingRecords.set(key, record);
 
     const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
     const delay = !isHidden && typeof debounceMs === "number" && debounceMs > 0 ? debounceMs : 0;
     const executeWrite = () => {
-      this.pendingTimers.delete(docId);
-      const latest = this.pendingRecords.get(docId);
-      if (!latest || this.docWriteGen.get(docId) !== myGen) {
+      this.pendingTimers.delete(key);
+      const latest = this.pendingRecords.get(key);
+      if (
+        !latest ||
+        this.docWriteGen.get(key) !== myGen ||
+        this.getOwnerClearGen(ownerId) !== myOwnerGen
+      ) {
         return;
       }
-      this.pendingRecords.delete(docId);
+      this.pendingRecords.delete(key);
       const finalizeRecord = async () => {
         const cleanRecord = { ...latest };
         const needsLookup = Boolean(cleanRecord.__needsBodyLookup);
         delete cleanRecord.__needsBodyLookup;
         if (needsLookup) {
-          const liveNow = this.resolveBodyForMetaSave(docId);
+          const liveNow = this.resolveBodyForMetaSave(ownerId, docId);
           if (liveNow !== null) {
             cleanRecord.body = liveNow;
           } else {
-            const storedBody = await this.readExistingDraftBody(docId);
+            const storedBody = await this.readExistingDraftBody(ownerId, docId);
             if (storedBody === null) {
               return null;
             }
             cleanRecord.body = storedBody;
           }
         }
-        if (this.docWriteGen.get(docId) !== myGen) {
+        if (
+          this.docWriteGen.get(key) !== myGen ||
+          this.getOwnerClearGen(ownerId) !== myOwnerGen
+        ) {
           return null;
         }
         return cleanRecord;
@@ -834,10 +982,15 @@ class TamaTsuzuraDraftStorageBridge {
           if (!cleanRecord) {
             return false;
           }
-          return this.writeRecord(cleanRecord).then(() => true);
+          return this.writeRecord(cleanRecord, key, myGen, myOwnerGen);
         })
         .then((didWrite) => {
-          if (didWrite && this.docWriteGen.get(docId) === myGen && !this.pendingRecords.has(docId)) {
+          if (
+            didWrite &&
+            this.docWriteGen.get(key) === myGen &&
+            this.getOwnerClearGen(ownerId) === myOwnerGen &&
+            !this.pendingRecords.has(key)
+          ) {
             this.emit({
               type: "draftSaved",
               docId,
@@ -846,7 +999,10 @@ class TamaTsuzuraDraftStorageBridge {
           }
         })
         .catch((err) => {
-          if (this.docWriteGen.get(docId) !== myGen) {
+          if (
+            this.docWriteGen.get(key) !== myGen ||
+            this.getOwnerClearGen(ownerId) !== myOwnerGen
+          ) {
             return;
           }
           const msg = err && err.message ? String(err.message) : String(err);
@@ -863,7 +1019,7 @@ class TamaTsuzuraDraftStorageBridge {
       this.flushPending();
     } else {
       const timer = setTimeout(executeWrite, delay);
-      this.pendingTimers.set(docId, timer);
+      this.pendingTimers.set(key, timer);
     }
   }
 
@@ -878,28 +1034,40 @@ class TamaTsuzuraDraftStorageBridge {
       return;
     }
 
-    if (!record || typeof record.docId !== "string" || record.docId.length === 0) {
+    if (!record || !isNonEmptyString(record.ownerId) || !isNonEmptyString(record.docId)) {
       return;
     }
 
+    const ownerId = record.ownerId;
     const docId = record.docId;
-    this.bumpDocWriteGen(docId);
-    this.cancelPending(docId);
-    this.pendingRecords.set(docId, record);
+    const key = compositeDocKey(ownerId, docId);
+    const myOwnerGen = this.getOwnerClearGen(ownerId);
+    const myGen = this.bumpDocWriteGen(key);
+    this.cancelPending(ownerId, docId);
+    this.pendingRecords.set(key, record);
 
     const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
     const delay = !isHidden && typeof debounceMs === "number" && debounceMs > 0 ? debounceMs : 0;
     const executeWrite = () => {
-      this.pendingTimers.delete(docId);
-      const latest = this.pendingRecords.get(docId);
-      if (!latest) {
+      this.pendingTimers.delete(key);
+      const latest = this.pendingRecords.get(key);
+      if (
+        !latest ||
+        this.docWriteGen.get(key) !== myGen ||
+        this.getOwnerClearGen(ownerId) !== myOwnerGen
+      ) {
         return;
       }
-      this.pendingRecords.delete(docId);
-      this.writeRecord(latest)
-        .then(() => {
-          // Only emit saved if no newer draft superseded this docId while writing
-          if (!this.pendingRecords.has(docId)) {
+      this.pendingRecords.delete(key);
+      this.writeRecord(latest, key, myGen, myOwnerGen)
+        .then((didWrite) => {
+          // Only emit saved if no newer draft or owner clear superseded this entry while writing
+          if (
+            didWrite &&
+            this.docWriteGen.get(key) === myGen &&
+            this.getOwnerClearGen(ownerId) === myOwnerGen &&
+            !this.pendingRecords.has(key)
+          ) {
             this.emit({
               type: "draftSaved",
               docId,
@@ -908,6 +1076,12 @@ class TamaTsuzuraDraftStorageBridge {
           }
         })
         .catch((err) => {
+          if (
+            this.docWriteGen.get(key) !== myGen ||
+            this.getOwnerClearGen(ownerId) !== myOwnerGen
+          ) {
+            return;
+          }
           const msg = err && err.message ? String(err.message) : String(err);
           console.error("[tamatsuzura] Failed to persist draft:", err);
           this.emit({
@@ -922,7 +1096,7 @@ class TamaTsuzuraDraftStorageBridge {
       this.flushPending();
     } else {
       const timer = setTimeout(executeWrite, delay);
-      this.pendingTimers.set(docId, timer);
+      this.pendingTimers.set(key, timer);
     }
   }
 
@@ -931,9 +1105,17 @@ class TamaTsuzuraDraftStorageBridge {
     if (this.pendingRecords.size === 0) {
       return;
     }
-    const records = Array.from(this.pendingRecords.values());
-    for (const record of records) {
-      this.bumpDocWriteGen(record.docId);
+    const entries = [];
+    for (const [key, record] of this.pendingRecords.entries()) {
+      if (!record || !isNonEmptyString(record.ownerId) || !isNonEmptyString(record.docId)) {
+        continue;
+      }
+      entries.push({
+        key,
+        record,
+        ownerGen: this.getOwnerClearGen(record.ownerId),
+        docGen: this.bumpDocWriteGen(key),
+      });
     }
     for (const timer of this.pendingTimers.values()) {
       clearTimeout(timer);
@@ -941,14 +1123,25 @@ class TamaTsuzuraDraftStorageBridge {
     this.pendingTimers.clear();
     this.pendingRecords.clear();
 
+    if (entries.length === 0) {
+      return;
+    }
+
+    const activeEntries = () =>
+      entries.filter(
+        (entry) =>
+          this.docWriteGen.get(entry.key) === entry.docGen &&
+          this.getOwnerClearGen(entry.record.ownerId) === entry.ownerGen
+      );
+
     const emitFlushFailed = (err) => {
       const msg = err && err.message ? String(err.message) : String(err);
       console.error("[tamatsuzura] Failed to flush pending drafts:", err);
-      for (const record of records) {
-        if (!this.pendingRecords.has(record.docId)) {
+      for (const entry of activeEntries()) {
+        if (!this.pendingRecords.has(entry.key)) {
           this.emit({
             type: "draftSaveFailed",
-            docId: record.docId,
+            docId: entry.record.docId,
             error: msg,
           });
         }
@@ -956,6 +1149,10 @@ class TamaTsuzuraDraftStorageBridge {
     };
 
     const startFlushTx = (db) => {
+      const validEntries = activeEntries();
+      if (validEntries.length === 0) {
+        return;
+      }
       let settled = false;
       const failOnce = (err) => {
         if (settled) {
@@ -967,30 +1164,35 @@ class TamaTsuzuraDraftStorageBridge {
       const tx = db.transaction([DRAFTS_STORE, CACHED_DOCS_STORE], "readwrite");
       const store = tx.objectStore(DRAFTS_STORE);
       const cacheStore = tx.objectStore(CACHED_DOCS_STORE);
-      for (const record of records) {
-        const cleanRecord = { ...record };
+      for (const entry of validEntries) {
+        const cleanRecord = { ...entry.record };
         const needsLookup = Boolean(cleanRecord.__needsBodyLookup);
         delete cleanRecord.__needsBodyLookup;
         if (!needsLookup) {
           store.put(cleanRecord);
         } else {
-          const liveNow = this.resolveBodyForMetaSave(cleanRecord.docId);
+          const liveNow = this.resolveBodyForMetaSave(cleanRecord.ownerId, cleanRecord.docId);
           if (liveNow !== null) {
             cleanRecord.body = liveNow;
             store.put(cleanRecord);
           } else {
-            const draftReq = store.get(cleanRecord.docId);
+            const draftReq = store.get([cleanRecord.ownerId, cleanRecord.docId]);
             draftReq.onsuccess = () => {
               const existing = draftReq.result;
-              if (existing && typeof existing.body === "string") {
+              if (existing && existing.ownerId === cleanRecord.ownerId && typeof existing.body === "string") {
                 cleanRecord.body = existing.body;
                 store.put(cleanRecord);
                 return;
               }
-              const cacheReq = cacheStore.get(cleanRecord.docId);
+              const cacheReq = cacheStore.get([cleanRecord.ownerId, cleanRecord.docId]);
               cacheReq.onsuccess = () => {
                 const cached = cacheReq.result;
-                if (cached && cached.document && typeof cached.document.body === "string") {
+                if (
+                  cached &&
+                  cached.ownerId === cleanRecord.ownerId &&
+                  cached.document &&
+                  typeof cached.document.body === "string"
+                ) {
                   cleanRecord.body = cached.document.body;
                   store.put(cleanRecord);
                 }
@@ -1004,12 +1206,16 @@ class TamaTsuzuraDraftStorageBridge {
           return;
         }
         settled = true;
-        for (const record of records) {
-          if (!this.pendingRecords.has(record.docId)) {
+        for (const entry of validEntries) {
+          if (
+            this.docWriteGen.get(entry.key) === entry.docGen &&
+            this.getOwnerClearGen(entry.record.ownerId) === entry.ownerGen &&
+            !this.pendingRecords.has(entry.key)
+          ) {
             this.emit({
               type: "draftSaved",
-              docId: record.docId,
-              savedAt: record.savedAt,
+              docId: entry.record.docId,
+              savedAt: entry.record.savedAt,
             });
           }
         }
@@ -1035,19 +1241,20 @@ class TamaTsuzuraDraftStorageBridge {
       .catch(emitFlushFailed);
   }
 
-  deleteDraft(docId) {
-    if (typeof docId !== "string" || docId.length === 0) {
+  deleteDraft(ownerId, docId) {
+    if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
       return Promise.resolve();
     }
-    this.bumpDocWriteGen(docId);
-    this.cancelPending(docId);
+    const key = compositeDocKey(ownerId, docId);
+    this.bumpDocWriteGen(key);
+    this.cancelPending(ownerId, docId);
     return this.openDb()
       .then(
         (db) =>
           new Promise((resolve, reject) => {
             const tx = db.transaction(DRAFTS_STORE, "readwrite");
             const store = tx.objectStore(DRAFTS_STORE);
-            store.delete(docId);
+            store.delete([ownerId, docId]);
             tx.oncomplete = () => resolve();
             tx.onerror = () => reject(tx.error || new Error("IndexedDB delete failed"));
             tx.onabort = () => reject(tx.error || new Error("IndexedDB delete aborted"));
@@ -1407,8 +1614,9 @@ function normalizeCursorRecord(raw) {
 }
 
 class TamaTsuzuraOfflineStoreBridge {
-  constructor() {
+  constructor(options) {
     this.tabId = generateTabId();
+    this.draftStorageBridge = options && options.draftStorageBridge ? options.draftStorageBridge : null;
     this.networkListeners = new Set();
     this.tabEventListeners = new Set();
     this.syncChannel = null;
@@ -1417,6 +1625,7 @@ class TamaTsuzuraOfflineStoreBridge {
     this.syncLockAttemptSeq = 0;
     this.pendingCursorTimers = new Map();
     this.pendingCursorRecords = new Map();
+    this.ownerCursorClearGen = new Map();
     this.activeCursorContext = null;
     this.handleOnline = this.handleOnline.bind(this);
     this.handleOffline = this.handleOffline.bind(this);
@@ -1437,6 +1646,9 @@ class TamaTsuzuraOfflineStoreBridge {
     if (typeof BroadcastChannel === "function") {
       try {
         this.syncChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+        if (typeof this.syncChannel.unref === "function") {
+          this.syncChannel.unref();
+        }
         this.syncChannel.onmessage = (event) => {
           const data = event && event.data;
           if (!data || typeof data !== "object" || data.senderTabId === this.tabId) {
@@ -1450,6 +1662,23 @@ class TamaTsuzuraOfflineStoreBridge {
         this.syncChannel = null;
       }
     }
+  }
+
+  dispose() {
+    if (this.syncChannel && typeof this.syncChannel.close === "function") {
+      try {
+        this.syncChannel.close();
+      } catch (_err) {
+        // Ignore close errors
+      }
+      this.syncChannel = null;
+    }
+    for (const timer of this.pendingCursorTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.pendingCursorTimers.clear();
+    this.pendingCursorRecords.clear();
+    this.releaseSyncLock();
   }
 
   handlePageHide() {
@@ -1764,8 +1993,8 @@ class TamaTsuzuraOfflineStoreBridge {
       console.error(`[tamatsuzura] Invalid JSON for ${storeName}:`, err);
       return JSON.stringify({ ok: false, error: msg });
     }
-    if (!record || typeof record.docId !== "string" || record.docId.length === 0) {
-      return JSON.stringify({ ok: false, error: `Missing docId for ${storeName}` });
+    if (!record || !isNonEmptyString(record.ownerId) || !isNonEmptyString(record.docId)) {
+      return JSON.stringify({ ok: false, error: `Missing ownerId or docId for ${storeName}` });
     }
     try {
       const db = await openTamatsuzuraDb();
@@ -1784,15 +2013,15 @@ class TamaTsuzuraOfflineStoreBridge {
     }
   }
 
-  async deleteStoreRecord(storeName, docId) {
-    if (typeof docId !== "string" || docId.length === 0) {
+  async deleteStoreRecord(storeName, ownerId, docId) {
+    if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
       return JSON.stringify({ ok: true });
     }
     try {
       const db = await openTamatsuzuraDb();
       await new Promise((resolve, reject) => {
         const tx = db.transaction(storeName, "readwrite");
-        tx.objectStore(storeName).delete(docId);
+        tx.objectStore(storeName).delete([ownerId, docId]);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error || new Error(`IndexedDB delete failed (${storeName})`));
         tx.onabort = () => reject(tx.error || new Error(`IndexedDB delete aborted (${storeName})`));
@@ -1830,8 +2059,8 @@ class TamaTsuzuraOfflineStoreBridge {
       console.error("[tamatsuzura] Invalid JSON for cached_docs:", err);
       return JSON.stringify({ ok: false, error: msg });
     }
-    if (!record || typeof record.docId !== "string" || record.docId.length === 0) {
-      return JSON.stringify({ ok: false, error: "Missing docId for cached_docs" });
+    if (!record || !isNonEmptyString(record.ownerId) || !isNonEmptyString(record.docId)) {
+      return JSON.stringify({ ok: false, error: "Missing ownerId or docId for cached_docs" });
     }
     const stored = { ...record, lastAccessedAt: new Date().toISOString() };
     try {
@@ -1844,8 +2073,15 @@ class TamaTsuzuraOfflineStoreBridge {
 
         const pendingKeysReq = pendingStore.getAllKeys();
         pendingKeysReq.onsuccess = () => {
-          const protectedIds = new Set(Array.isArray(pendingKeysReq.result) ? pendingKeysReq.result : []);
-          protectedIds.add(stored.docId);
+          const protectedKeys = new Set();
+          if (Array.isArray(pendingKeysReq.result)) {
+            for (const rawKey of pendingKeysReq.result) {
+              if (Array.isArray(rawKey) && rawKey.length === 2) {
+                protectedKeys.add(compositeDocKey(rawKey[0], rawKey[1]));
+              }
+            }
+          }
+          protectedKeys.add(compositeDocKey(stored.ownerId, stored.docId));
 
           let totalCount = 0;
           let totalBytes = 0;
@@ -1858,11 +2094,16 @@ class TamaTsuzuraOfflineStoreBridge {
               const sz = estimateCachedDocBytes(item);
               totalCount += 1;
               totalBytes += sz;
-              if (item && typeof item.docId === "string" && !protectedIds.has(item.docId)) {
+              if (
+                item &&
+                isNonEmptyString(item.ownerId) &&
+                isNonEmptyString(item.docId) &&
+                !protectedKeys.has(compositeDocKey(item.ownerId, item.docId))
+              ) {
                 const stamp = typeof item.lastAccessedAt === "string"
                   ? item.lastAccessedAt
                   : (typeof item.cachedAt === "string" ? item.cachedAt : "");
-                evictable.push({ docId: item.docId, bytes: sz, stamp });
+                evictable.push({ ownerId: item.ownerId, docId: item.docId, bytes: sz, stamp });
               }
               cursor.continue();
               return;
@@ -1873,7 +2114,7 @@ class TamaTsuzuraOfflineStoreBridge {
                 if (totalCount <= MAX_CACHED_DOCS_COUNT && totalBytes <= MAX_CACHED_DOCS_BYTES) {
                   break;
                 }
-                cacheStore.delete(victim.docId);
+                cacheStore.delete([victim.ownerId, victim.docId]);
                 totalCount -= 1;
                 totalBytes -= victim.bytes;
               }
@@ -1893,8 +2134,8 @@ class TamaTsuzuraOfflineStoreBridge {
     }
   }
 
-  deleteCachedDocument(docId) {
-    return this.deleteStoreRecord(CACHED_DOCS_STORE, docId);
+  deleteCachedDocument(ownerId, docId) {
+    return this.deleteStoreRecord(CACHED_DOCS_STORE, ownerId, docId);
   }
 
   // Stream through IndexedDB cached_docs via cursor and return only matching docIds so
@@ -1978,8 +2219,8 @@ class TamaTsuzuraOfflineStoreBridge {
     }
   }
 
-  async getCachedDocument(docId) {
-    if (typeof docId !== "string" || docId.length === 0) {
+  async getCachedDocument(ownerId, docId) {
+    if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
       return JSON.stringify({ ok: true, item: null });
     }
     try {
@@ -1987,10 +2228,11 @@ class TamaTsuzuraOfflineStoreBridge {
       const item = await new Promise((resolve, reject) => {
         const tx = db.transaction(CACHED_DOCS_STORE, "readwrite");
         const store = tx.objectStore(CACHED_DOCS_STORE);
-        const req = store.get(docId);
+        const req = store.get([ownerId, docId]);
         let found = null;
         req.onsuccess = () => {
-          found = req.result || null;
+          const candidate = req.result || null;
+          found = candidate && candidate.ownerId === ownerId ? candidate : null;
           if (found) {
             try {
               const touchReq = store.put({ ...found, lastAccessedAt: new Date().toISOString() });
@@ -2021,8 +2263,8 @@ class TamaTsuzuraOfflineStoreBridge {
     return this.putStoreRecord(PENDING_SAVES_STORE, jsonStr);
   }
 
-  deletePendingSave(docId) {
-    return this.deleteStoreRecord(PENDING_SAVES_STORE, docId);
+  deletePendingSave(ownerId, docId) {
+    return this.deleteStoreRecord(PENDING_SAVES_STORE, ownerId, docId);
   }
 
   listPendingSaves() {
@@ -2033,12 +2275,123 @@ class TamaTsuzuraOfflineStoreBridge {
     return this.putStoreRecord(SYNC_CONFLICTS_STORE, jsonStr);
   }
 
-  deleteSyncConflict(docId) {
-    return this.deleteStoreRecord(SYNC_CONFLICTS_STORE, docId);
+  deleteSyncConflict(ownerId, docId) {
+    return this.deleteStoreRecord(SYNC_CONFLICTS_STORE, ownerId, docId);
   }
 
   listSyncConflicts() {
     return this.listStoreRecords(SYNC_CONFLICTS_STORE);
+  }
+
+  async clearUserCachedDocs(ownerId) {
+    if (!isNonEmptyString(ownerId)) {
+      return JSON.stringify({ ok: true });
+    }
+    try {
+      const db = await openTamatsuzuraDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(CACHED_DOCS_STORE, "readwrite");
+        const store = tx.objectStore(CACHED_DOCS_STORE);
+        const req = store.openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) {
+            return;
+          }
+          const matchesOwner =
+            (Array.isArray(cursor.key) && cursor.key[0] === ownerId) ||
+            (cursor.value && cursor.value.ownerId === ownerId);
+          if (matchesOwner) {
+            cursor.delete();
+          }
+          cursor.continue();
+        };
+        req.onerror = () => reject(req.error || new Error("IndexedDB cursor delete failed (cached_docs)"));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error("IndexedDB clear failed (cached_docs)"));
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB clear aborted (cached_docs)"));
+      });
+      return JSON.stringify({ ok: true });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error("[tamatsuzura] Failed to clear user cached_docs:", err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
+  async clearUserOfflineData(ownerId) {
+    if (!isNonEmptyString(ownerId)) {
+      return JSON.stringify({ ok: true });
+    }
+    // Synchronously cancel all pending JS debounce timers and active contexts for this owner
+    // BEFORE opening the IndexedDB transaction so no delayed timer can write data back after clear.
+    const draftBridge =
+      this.draftStorageBridge ||
+      (typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraStorage : null);
+    if (draftBridge && typeof draftBridge.cancelAllPendingForOwner === "function") {
+      draftBridge.cancelAllPendingForOwner(ownerId);
+    }
+    this.cancelAllPendingCursorsForOwner(ownerId);
+
+    const compositeStores = [
+      DRAFTS_STORE,
+      CACHED_DOCS_STORE,
+      PENDING_SAVES_STORE,
+      SYNC_CONFLICTS_STORE,
+      CURSOR_POSITIONS_STORE,
+    ];
+    const allStores = [
+      ...compositeStores,
+      USER_EXT_PREFS_STORE,
+      AUTH_PROFILE_STORE,
+    ];
+    try {
+      const db = await openTamatsuzuraDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(allStores, "readwrite");
+        for (const storeName of compositeStores) {
+          const store = tx.objectStore(storeName);
+          const cursorReq = store.openCursor();
+          cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (!cursor) {
+              return;
+            }
+            const matchesOwner =
+              (Array.isArray(cursor.key) && cursor.key[0] === ownerId) ||
+              (cursor.value && cursor.value.ownerId === ownerId);
+            if (matchesOwner) {
+              cursor.delete();
+            }
+            cursor.continue();
+          };
+          cursorReq.onerror = () =>
+            reject(cursorReq.error || new Error(`IndexedDB cursor clear failed (${storeName})`));
+        }
+
+        tx.objectStore(USER_EXT_PREFS_STORE).delete(ownerId);
+
+        const authStore = tx.objectStore(AUTH_PROFILE_STORE);
+        const authReq = authStore.get(AUTH_PROFILE_KEY);
+        authReq.onsuccess = () => {
+          const rec = authReq.result;
+          if (rec && rec.user && rec.user.id === ownerId) {
+            authStore.delete(AUTH_PROFILE_KEY);
+          }
+        };
+        authReq.onerror = () =>
+          reject(authReq.error || new Error("IndexedDB auth_profile read failed during clear"));
+
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error("IndexedDB user clear failed"));
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB user clear aborted"));
+      });
+      return JSON.stringify({ ok: true });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error("[tamatsuzura] Failed to clear user offline data:", err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
   }
 
   async putAuthProfile(jsonStr) {
@@ -2206,6 +2559,16 @@ class TamaTsuzuraOfflineStoreBridge {
     }
   }
 
+  getOwnerCursorClearGen(ownerId) {
+    return this.ownerCursorClearGen.get(ownerId) || 0;
+  }
+
+  bumpOwnerCursorClearGen(ownerId) {
+    const next = this.getOwnerCursorClearGen(ownerId) + 1;
+    this.ownerCursorClearGen.set(ownerId, next);
+    return next;
+  }
+
   cancelPendingCursor(ownerId, docId) {
     const key = cursorCompositeKey(ownerId, docId);
     const timer = this.pendingCursorTimers.get(key);
@@ -2214,6 +2577,28 @@ class TamaTsuzuraOfflineStoreBridge {
       this.pendingCursorTimers.delete(key);
     }
     this.pendingCursorRecords.delete(key);
+  }
+
+  cancelAllPendingCursorsForOwner(ownerId) {
+    if (!isNonEmptyString(ownerId)) {
+      return;
+    }
+    this.bumpOwnerCursorClearGen(ownerId);
+    const prefix = String(ownerId) + "\0";
+    for (const [key, timer] of Array.from(this.pendingCursorTimers.entries())) {
+      if (key.startsWith(prefix)) {
+        clearTimeout(timer);
+        this.pendingCursorTimers.delete(key);
+      }
+    }
+    for (const key of Array.from(this.pendingCursorRecords.keys())) {
+      if (key.startsWith(prefix)) {
+        this.pendingCursorRecords.delete(key);
+      }
+    }
+    if (this.activeCursorContext && this.activeCursorContext.ownerId === ownerId) {
+      this.activeCursorContext = null;
+    }
   }
 
   runCursorWriteTx(errorLabel, txBuilder) {
@@ -2247,9 +2632,21 @@ class TamaTsuzuraOfflineStoreBridge {
     if (!Array.isArray(records) || records.length === 0) {
       return Promise.resolve();
     }
+    const ownerGens = new Map();
+    for (const rec of records) {
+      if (rec && isNonEmptyString(rec.ownerId) && !ownerGens.has(rec.ownerId)) {
+        ownerGens.set(rec.ownerId, this.getOwnerCursorClearGen(rec.ownerId));
+      }
+    }
     return this.runCursorWriteTx("write", (_tx, store) => {
+      const activeRecords = records.filter(
+        (rec) => rec && isNonEmptyString(rec.ownerId) && this.getOwnerCursorClearGen(rec.ownerId) === ownerGens.get(rec.ownerId)
+      );
+      if (activeRecords.length === 0) {
+        return;
+      }
       const protectedKeys = new Set();
-      for (const rec of records) {
+      for (const rec of activeRecords) {
         store.put(rec);
         protectedKeys.add(cursorCompositeKey(rec.ownerId, rec.docId));
       }
@@ -2344,7 +2741,7 @@ class TamaTsuzuraOfflineStoreBridge {
       return;
     }
     // Synchronously capture the live CodeMirror position (if mounted/preserved for this doc)
-    // so moves/scrolls within the 250ms debounce window are never lost on logout, close, or switch.
+    // so moves/scrolls within the 250ms debounce window are never lost on close or switch.
     const editor =
       typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
     if (editor && typeof editor.getLiveCursorState === "function") {
@@ -2503,4 +2900,27 @@ class TamaTsuzuraOfflineStoreBridge {
 
 globalThis.__tamatsuzuraStorage = new TamaTsuzuraDraftStorageBridge();
 globalThis.__tamatsuzuraFiles = new TamaTsuzuraFileTransferBridge();
-globalThis.__tamatsuzuraOffline = new TamaTsuzuraOfflineStoreBridge();
+globalThis.__tamatsuzuraOffline = new TamaTsuzuraOfflineStoreBridge({
+  draftStorageBridge: globalThis.__tamatsuzuraStorage,
+});
+
+export {
+  AUTH_PROFILE_KEY,
+  AUTH_PROFILE_STORE,
+  CACHED_DOCS_STORE,
+  COMPOSITE_DOC_STORES,
+  CURSOR_POSITIONS_STORE,
+  DB_NAME,
+  DB_VERSION,
+  DRAFTS_STORE,
+  PENDING_SAVES_STORE,
+  SYNC_CONFLICTS_STORE,
+  TamaTsuzuraDraftStorageBridge,
+  TamaTsuzuraOfflineStoreBridge,
+  USER_EXT_PREFS_STORE,
+  compositeDocKey,
+  normalizeCompositeStoreRecord,
+  openTamatsuzuraDb,
+  resetSharedDbStateForTest,
+  upgradeTamatsuzuraDb,
+};

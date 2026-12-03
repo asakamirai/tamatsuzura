@@ -439,13 +439,25 @@ data UiMessages = UiMessages
     , confirmUnsavedLogoutPendingBody :: !Text
       -- ^ 未保存変更に加えて未同期保存・競合がある状態でログアウトする際の確認ダイアログ本文
     , confirmLogoutPendingOnlyBody    :: !Text
-      -- ^ 未同期保存または未解決競合が残っている状態でログアウトする際の確認ダイアログ本文
+      -- ^ 未保存ドラフト・未同期保存・未解決競合が残っている状態でログアウトする際の確認ダイアログ本文
+    , confirmLogoutCleanBody          :: !Text
+      -- ^ 未保存・未同期変更がない状態で確認モーダル経由のオンラインログアウトを行う際の本文
     , actionLogoutAnyway         :: !Text
       -- ^ 未同期・競合が残っていてもそのままログアウトする確定ボタンラベル
-    , errLogoutOfflineDisabled   :: !Text
-      -- ^ オフライン中にログアウトしようとした際の抑止エラーメッセージ
-    , tooltipLogoutOfflineDisabled :: !Text
-      -- ^ オフライン中のログアウトボタン無効理由ツールチップ
+    , tooltipLogoutOfflineLocal  :: !Text
+      -- ^ オフライン中のローカルログアウトボタンのツールチップ
+    , confirmOfflineLogoutTitle  :: !Text
+      -- ^ オフライン中のローカルログアウト確認ダイアログ見出し
+    , confirmOfflineLogoutBody   :: !Text
+      -- ^ オフライン中に未同期変更なしでローカルログアウトする際の確認ダイアログ本文
+    , confirmOfflineLogoutUnsyncedBody :: !Text
+      -- ^ オフライン中に未保存・未同期変更ありでローカルログアウトする際の確認ダイアログ本文
+    , actionOfflineLocalLogout   :: !Text
+      -- ^ オフラインローカルログアウト確定ボタンラベル
+    , noticeOfflineLocalLoggedOut :: !Text
+      -- ^ オフラインローカルログアウト完了通知 (サーバ側セッション失効の案内を含む)
+    , errOfflineAuthExpired      :: !Text
+      -- ^ オフライン認証キャッシュの有効期限超過による自動復元拒否メッセージ
     , noticeSavedRetryImport     :: !Text
       -- ^ 保存後にインポートボタン再押下を案内する通知 (ユーザージェスチャ制限対策)
     , errInvalidCredentials      :: !Text
@@ -1401,13 +1413,19 @@ jaMessages = UiMessages
     , noticeLoggedIn             = "ログインしました。"
     , noticeRegistered           = "アカウントを作成してログインしました。"
     , noticeLoggedOut            = "ログアウトしました。"
-    , confirmUnsavedLogoutBody   = "現在の文書に未保存の変更があります。保存せずにログアウトすると現在の未保存ドラフトは破棄されます。"
+    , confirmUnsavedLogoutBody   = "現在の文書に未保存の変更があります。保存せずにログアウトすると、この端末上の未保存ドラフトとローカルキャッシュはすべて消去されます。"
     , confirmLogoutPendingTitle  = "ログアウトの確認"
-    , confirmUnsavedLogoutPendingBody = "未保存の変更に加え、未同期の保存または未解決の競合が残っています。同期完了前にログアウトすると、同じアカウントで再ログインするまで同期できず、現在の未保存ドラフトは破棄されます。"
-    , confirmLogoutPendingOnlyBody    = "未同期の保存または未解決の競合が残っています。同期が完了する前にログアウトしてもよろしいですか？（同じアカウントで再ログインすると再開できます）"
+    , confirmUnsavedLogoutPendingBody = "未保存の変更に加え、未同期の保存または未解決の競合が残っています。同期完了前にログアウトすると、この端末上の未保存ドラフト・未同期データ・ローカルキャッシュはすべて消去されます。"
+    , confirmLogoutPendingOnlyBody    = "未保存ドラフト、未同期の保存、または未解決の競合が残っています。同期完了前にログアウトすると、この端末上の未保存ドラフト・未同期データとローカルキャッシュはすべて消去されます。続行してもよろしいですか？"
+    , confirmLogoutCleanBody          = "ログアウトすると、この端末上のローカルセッションとオフラインキャッシュはすべて消去されます。ログアウトしてもよろしいですか？"
     , actionLogoutAnyway         = "このままログアウト"
-    , errLogoutOfflineDisabled   = "オフライン中はログアウトできません（再ログインできなくなるため）。オンライン復帰後にログアウトしてください。"
-    , tooltipLogoutOfflineDisabled = "オフライン中は再ログインできなくなるためログアウトできません"
+    , tooltipLogoutOfflineLocal  = "オフライン中はこの端末のローカルセッションとキャッシュを消去してログアウトします"
+    , confirmOfflineLogoutTitle  = "オフラインでのローカルログアウト"
+    , confirmOfflineLogoutBody   = "オフライン中はサーバ側のセッションを失効できません。この端末上のローカルセッションとオフラインキャッシュをすべて消去してログアウトしますか？（再ログインにはオンライン接続が必要です。サーバ側セッションの失効はオンライン復帰後または別端末から行ってください。）"
+    , confirmOfflineLogoutUnsyncedBody = "未保存の変更または未同期・競合データが残っています。オフラインでローカルログアウトすると、この端末上の未保存・未同期データおよびオフラインキャッシュはすべて消去され復元できません。続行しますか？（サーバ側セッションの失効はオンライン復帰後または別端末から行ってください。）"
+    , actionOfflineLocalLogout   = "端末データを消去してログアウト"
+    , noticeOfflineLocalLoggedOut = "この端末のローカルセッションとオフラインキャッシュを消去しました。サーバ側セッションの失効はオンライン復帰後または別端末から行ってください。"
+    , errOfflineAuthExpired      = "オフライン認証キャッシュの有効期限が切れたため、自動復元できません。オンラインに接続して再ログインしてください。"
     , noticeSavedRetryImport     = "保存しました。続けて「インポート」ボタンを押してファイルを選択してください。"
     , errInvalidCredentials      = "ユーザー名またはパスワードが正しくありません。"
     , errUsernameAlreadyExists   = "このユーザー名はすでに使用されています。別のユーザー名をお試しください。"
