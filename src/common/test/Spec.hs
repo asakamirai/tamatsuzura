@@ -1053,6 +1053,10 @@ spec = do
                     Aeson.decode (Aeson.encode profileNoDisplay) `shouldBe` Just profileNoDisplay
                     Aeson.decode (Aeson.encode sessionRes) `shouldBe` Just sessionRes
                     Aeson.decode (Aeson.encode sessionResWithExp) `shouldBe` Just sessionResWithExp
+                    -- TagSet FromJSON は maxTagsPerDocument (50) 超過配列を要素デコード前に即座に拒否する
+                    let oversizedTagsJson :: Aeson.Value
+                        oversizedTagsJson = Aeson.toJSON (replicate 51 (123 :: Int))
+                    (Aeson.fromJSON oversizedTagsJson :: Aeson.Result TagSet) `shouldBe` Aeson.Error "Tag count 51 exceeds maximum 50"
                     -- session_expires_at が明示的 null の場合も Nothing として後方互換デコードできる
                     let nullExpSessionJson :: Aeson.Value
                         nullExpSessionJson = Aeson.object

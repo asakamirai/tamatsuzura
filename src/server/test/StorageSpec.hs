@@ -58,12 +58,14 @@ import           TamaTsuzura.Common.Document
     , mkDocumentId
     , mkDocumentTitle
     , mkFolderPath
+    , mkRevisionNumber
     , mkTag
     , mkTagSetFromTexts
     , revisionNumberValue
     , tagSetToList
     , toDocumentSummary
     )
+import           TamaTsuzura.Common.Revision       (defaultRestoreRevisionRequest)
 import           TamaTsuzura.Common.Text           (ToText(..))
 import           TamaTsuzura.Common.Validation     (ValidationError(..), maxDocumentBodyBytes)
 import           TamaTsuzura.Server.Auth.Crypto
@@ -73,18 +75,20 @@ import           TamaTsuzura.Server.Auth.Crypto
 import           TamaTsuzura.Server.Storage
     ( JournalMode(..)
     , SqlitePragmas(..)
-    , checkStorageHealth
     , StorageConfig(..)
     , StorageError(..)
     , StorageHandle
     , StorageTarget(..)
+    , UserStorageQuotas(..)
     , busyTimeoutMsValue
+    , checkStorageHealth
     , createDocument
     , createDocumentWith
     , createDocumentWithIdempotency
     , defaultBusyTimeoutMs
     , defaultJournalMode
     , defaultStorageConfig
+    , defaultUserStorageQuotas
     , getDocument
     , inMemoryStorageConfig
     , inspectStoragePragmas
@@ -93,8 +97,10 @@ import           TamaTsuzura.Server.Storage
     , listTags
     , maxBusyTimeoutMs
     , mkBusyTimeoutMs
+    , mkUserStorageQuotas
     , permanentDeleteDocument
     , restoreDocument
+    , restoreDocumentRevisionAt
     , runStorageWith
     , softDeleteDocument
     , softDeleteDocumentAt
@@ -213,6 +219,7 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
                     { target        = StorageFile dbPath
                     , busyTimeoutMs = customTimeout
                     , journalMode   = defaultJournalMode
+                    , quotas        = defaultUserStorageQuotas
                     }
             pragmas <- mustRight =<< withStorage cfg inspectStoragePragmas
             pragmas.journalMode `shouldBe` "wal"
@@ -236,6 +243,7 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
                     { target        = StorageFile dbPath
                     , busyTimeoutMs = defaultBusyTimeoutMs
                     , journalMode   = JournalDelete
+                    , quotas        = defaultUserStorageQuotas
                     }
             walSync <- mustRight =<< withStorage walCfg (\ h -> do
                 rows <- SQLite.query_ h.connection "PRAGMA synchronous" :: IO [Only Int]
@@ -464,6 +472,7 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
                     { target        = StorageFile dbPath
                     , busyTimeoutMs = waitTimeout
                     , journalMode   = defaultJournalMode
+                    , quotas        = defaultUserStorageQuotas
                     }
             waitedDoc <- mustRight =<< withStorage waitCfg (\ h -> createDocument h ownerId defaultCreateDocumentRequest)
             takeMVar lockReleased
@@ -495,6 +504,7 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
                     { target        = StorageFile dbPath
                     , busyTimeoutMs = zeroTimeout
                     , journalMode   = defaultJournalMode
+                    , quotas        = defaultUserStorageQuotas
                     }
             readDuringLock <- withStorage noWaitCfg (\ h -> getDocument h ownerId seeded.id)
             listDuringLock <- withStorage noWaitCfg (\ h -> listDocuments h ownerId defaultDocumentListQuery)
@@ -1242,6 +1252,99 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
             eMismatch <- withStorage cfg checkStorageHealth
             eMismatch `shouldBe` Left (UnsupportedSchemaVersion 99 7)
 
+    it "enforces per-user document count, revision count, and total storage byte quotas atomically" $
+        withTempDbPath "quotas.sqlite3" $ \ dbPath -> do
+            quotasCfg <- mustRight (mkUserStorageQuotas 2 3 2048)
+            let cfg :: StorageConfig
+                cfg = StorageConfig
+                    { target        = StorageFile dbPath
+                    , busyTimeoutMs = defaultBusyTimeoutMs
+                    , journalMode   = defaultJournalMode
+                    , quotas        = quotasCfg
+                    }
+            alice <- mustRight =<< withStorage cfg (\ h -> Right <$> seedUser h "quota-alice" "quota_alice")
+            bob <- mustRight =<< withStorage cfg (\ h -> Right <$> seedUser h "quota-bob" "quota_bob")
+
+            -- Create 2 documents for Alice (2nd with Idempotency-Key) -> succeeds; 3rd exceeds maxDocumentsPerUser=2
+            doc1 <- mustRight =<< withStorage cfg (\ h -> createDocument h alice defaultCreateDocumentRequest)
+            doc2 <- mustRight =<< withStorage cfg (\ h -> createDocumentWithIdempotency h alice (Just "quota-idem-2") defaultCreateDocumentRequest)
+            -- Idempotent replay at document count limit returns existing doc instead of UserQuotaExceeded
+            doc2Replay <- mustRight =<< withStorage cfg (\ h -> createDocumentWithIdempotency h alice (Just "quota-idem-2") defaultCreateDocumentRequest)
+            doc2Replay.id `shouldBe` doc2.id
+            eDoc3 <- withStorage cfg (\ h -> createDocument h alice defaultCreateDocumentRequest)
+            eDoc3 `shouldSatisfy` isUserQuotaExceeded
+            case eDoc3 of
+                Left err -> (storageErrorToApiError err).code `shouldBe` ErrPayloadTooLarge
+                Right _  -> fail "Expected UserQuotaExceeded"
+
+            -- Bob has an independent quota
+            bobDoc <- mustRight =<< withStorage cfg (\ h -> createDocument h bob defaultCreateDocumentRequest)
+            bobDoc.body `shouldBe` emptyDocumentBody
+
+            -- Alice updates doc1 to rev 2 and rev 3 -> succeeds; rev 4 (update or revision restore) exceeds maxRevisionsPerDocument=3
+            let mkUpd :: Text -> UpdateDocumentRequest
+                mkUpd b = UpdateDocumentRequest
+                    { title         = emptyDocumentTitle
+                    , body          = DocumentBody b
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , baseRevision  = Nothing
+                    , baseUpdatedAt = Nothing
+                    }
+            _ <- mustRight =<< withStorage cfg (\ h -> updateDocumentAt h alice doc1.id (utcAt 2026 11 20 12 0 1 0) (mkUpd "rev2"))
+            _ <- mustRight =<< withStorage cfg (\ h -> updateDocumentAt h alice doc1.id (utcAt 2026 11 20 12 0 2 0) (mkUpd "rev3"))
+            eRev4 <- withStorage cfg (\ h -> updateDocumentAt h alice doc1.id (utcAt 2026 11 20 12 0 3 0) (mkUpd "rev4"))
+            eRev4 `shouldSatisfy` isUserQuotaExceeded
+            rev1 <- mustRight (mkRevisionNumber 1)
+            eRestoreRev4 <- withStorage cfg (\ h -> restoreDocumentRevisionAt h alice doc1.id rev1 (utcAt 2026 11 20 12 0 3 500000) defaultRestoreRevisionRequest)
+            eRestoreRev4 `shouldSatisfy` isUserQuotaExceeded
+
+            -- Metadata-only update (folder/tags) does not create a revision and succeeds even at revision cap
+            metaFolder <- mustRight (mkFolderPath "work/meta-only")
+            _ <- mustRight =<< withStorage cfg (\ h -> updateDocumentAt h alice doc1.id (utcAt 2026 11 20 12 0 4 0) UpdateDocumentRequest
+                { title         = emptyDocumentTitle
+                , body          = DocumentBody "rev3"
+                , format        = FormatMarkdown
+                , folder        = Just metaFolder
+                , tags          = emptyTagSet
+                , baseRevision  = Nothing
+                , baseUpdatedAt = Nothing
+                })
+
+            -- Total byte quota: store ~1400 bytes under 2048-byte quota, then tighten quota to 1024 bytes
+            _ <- mustRight =<< withStorage cfg (\ h -> updateDocumentAt h bob bobDoc.id (utcAt 2026 11 20 12 1 0 0) (mkUpd (Txt.replicate 700 "y")))
+            tightByteQuotas <- mustRight (mkUserStorageQuotas 10 10 1024)
+            let tightCfg :: StorageConfig
+                tightCfg = StorageConfig
+                    { target        = StorageFile dbPath
+                    , busyTimeoutMs = defaultBusyTimeoutMs
+                    , journalMode   = defaultJournalMode
+                    , quotas        = tightByteQuotas
+                    }
+            -- While over tightened byte quota, content update and revision restore are blocked with UserQuotaExceeded
+            eOverGrow <- withStorage tightCfg (\ h -> updateDocumentAt h bob bobDoc.id (utcAt 2026 11 20 12 1 1 0) (mkUpd (Txt.replicate 750 "z")))
+            eOverGrow `shouldSatisfy` isUserQuotaExceeded
+            eOverRestore <- withStorage tightCfg (\ h -> restoreDocumentRevisionAt h bob bobDoc.id rev1 (utcAt 2026 11 20 12 1 1 500000) defaultRestoreRevisionRequest)
+            eOverRestore `shouldSatisfy` isUserQuotaExceeded
+            -- Metadata-only update (deltaBytes == 0) is still allowed even when over tightened quota
+            _ <- mustRight =<< withStorage tightCfg (\ h -> updateDocumentAt h bob bobDoc.id (utcAt 2026 11 20 12 1 2 0) UpdateDocumentRequest
+                { title         = emptyDocumentTitle
+                , body          = DocumentBody (Txt.replicate 700 "y")
+                , format        = FormatMarkdown
+                , folder        = Just metaFolder
+                , tags          = emptyTagSet
+                , baseRevision  = Nothing
+                , baseUpdatedAt = Nothing
+                })
+            -- Trashing and permanently deleting frees storage quota so Bob can create a new document again
+            _ <- mustRight =<< withStorage tightCfg (\ h -> softDeleteDocumentAt h bob bobDoc.id (utcAt 2026 11 20 12 1 3 0))
+            _ <- mustRight =<< withStorage tightCfg (\ h -> permanentDeleteDocument h bob bobDoc.id)
+            _ <- mustRight =<< withStorage tightCfg (\ h -> createDocument h bob defaultCreateDocumentRequest)
+            defaultUserStorageQuotas.maxDocumentsPerUser `shouldBe` 5000
+            mkUserStorageQuotas 0 10 2048 `shouldSatisfy` isLeft
+            mkUserStorageQuotas 10 10 512 `shouldSatisfy` isLeft
+
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do
     eRes <- withStorage inMemoryStorageConfig (fmap Right . testBody)
@@ -1333,3 +1436,7 @@ isCorruptedData _                      = False
 isSqliteOperationError :: Either StorageError a -> Bool
 isSqliteOperationError (Left SqliteOperationError{}) = True
 isSqliteOperationError _                             = False
+
+isUserQuotaExceeded :: Either StorageError a -> Bool
+isUserQuotaExceeded (Left UserQuotaExceeded{}) = True
+isUserQuotaExceeded _                          = False

@@ -64,10 +64,12 @@ import           TamaTsuzura.Server.Api
     , parseDocumentListQuery
     )
 import           TamaTsuzura.Server.App
-    ( maxRawRequestBodyBytes
+    ( maxJsonNestingDepth
+    , maxRawRequestBodyBytes
     , mkApplication
     , mkApplicationWithAuth
     , normalizeCgiRequest
+    , validateJsonNestingDepth
     )
 import           TamaTsuzura.Server.Auth.Cookie
     ( AuthConfig(..)
@@ -75,6 +77,7 @@ import           TamaTsuzura.Server.Auth.Cookie
     , RegistrationPolicy(..)
     , cookieNameText
     , defaultAuthConfig
+    , publicOriginText
     )
 import           TamaTsuzura.Server.Auth.Crypto     (fastTestPasswordHashParams)
 import           TamaTsuzura.Server.Auth.Middleware (csrfHeaderName)
@@ -90,24 +93,32 @@ import           TamaTsuzura.Server.Config
     , envDbPath
     , envHstsIncludeSubDomains
     , envHttps
+    , envMaxDocumentsPerUser
+    , envMaxRevisionsPerDocument
     , envMaxSessionsPerUser
+    , envMaxUserStorageBytes
     , envPort
+    , envPublicOrigin
     , envRateLimitIpv6PrefixBits
+    , envRemoteAddr
     , envRequestScheme
     , envScriptName
     , envSessionTtlSeconds
     , envTrustProxyHeaders
+    , envTrustedProxies
     , mkServerPort
     , parsePortArgs
     , parseWarpArgs
     , resolveAuthConfig
     , resolveCgiConfig
+    , resolveStorageQuotas
     , resolveWarpConfig
     , serverPortValue
     )
 import           TamaTsuzura.Server.Storage
     ( StorageConfig(..)
     , StorageTarget(..)
+    , UserStorageQuotas(..)
     , busyTimeoutMsValue
     , defaultStorageConfig
     )
@@ -209,6 +220,35 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
         cookieNameText hostPrefixResolved.cookieName `shouldBe` "__Host-sess"
         resolveAuthConfig [(envTrustProxyHeaders, "yes")] `shouldSatisfy` isLeft
 
+        -- M32 Phase 2: TAMATSUZURA_TRUSTED_PROXIES, TAMATSUZURA_PUBLIC_ORIGIN, and storage quotas
+        proxyResolved <- mustRight $ resolveAuthConfig
+            [ (envTrustProxyHeaders, "true")
+            , (envTrustedProxies, "127.0.0.1, 10.0.0.0/8, 2001:db8::/32")
+            , (envPublicOrigin, "https://Notes.Example.COM:443")
+            ]
+        length proxyResolved.trustedProxies `shouldBe` 3
+        fmap publicOriginText proxyResolved.publicOrigin `shouldBe` Just "https://notes.example.com"
+        resolveAuthConfig [(envTrustedProxies, "not-a-cidr")] `shouldSatisfy` isLeft
+        resolveAuthConfig [(envPublicOrigin, "https://notes.example.com/subpath")] `shouldSatisfy` isLeft
+        resolveAuthConfig [(envPublicOrigin, "ftp://notes.example.com")] `shouldSatisfy` isLeft
+        resolveAuthConfig [(envPublicOrigin, "https://user:pass@notes.example.com")] `shouldSatisfy` isLeft
+        resolveAuthConfig [(envPublicOrigin, "https://bad;host.example")] `shouldSatisfy` isLeft
+        resolveAuthConfig [(envPublicOrigin, "https://[not-ipv6]")] `shouldSatisfy` isLeft
+        resolveAuthConfig [(envPublicOrigin, "https://notes.example.com:080")] `shouldSatisfy` isLeft
+        ipv6OriginResolved <- mustRight $ resolveAuthConfig [(envPublicOrigin, "https://[2001:DB8::1]:8443")]
+        fmap publicOriginText ipv6OriginResolved.publicOrigin `shouldBe` Just "https://[2001:db8::1]:8443"
+
+        quotasResolved <- mustRight $ resolveStorageQuotas
+            [ (envMaxDocumentsPerUser, "250")
+            , (envMaxRevisionsPerDocument, "100")
+            , (envMaxUserStorageBytes, "4096")
+            ]
+        quotasResolved.maxDocumentsPerUser `shouldBe` 250
+        quotasResolved.maxRevisionsPerDocument `shouldBe` 100
+        quotasResolved.maxTotalStorageBytesPerUser `shouldBe` 4096
+        resolveStorageQuotas [(envMaxDocumentsPerUser, "0")] `shouldSatisfy` isLeft
+        resolveStorageQuotas [(envMaxUserStorageBytes, "512")] `shouldSatisfy` isLeft
+
     it "resolves WarpConfig with CLI > env > defaults precedence" $ do
         eDefault <- resolveWarpConfig [] []
         cfgDefault <- mustRight eDefault
@@ -243,11 +283,13 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
             [ (envDbPath, "/tmp/cgi.sqlite3")
             , (envDbBusyTimeoutMs, "3500")
             , (envScriptName, "/api")
+            , (envRemoteAddr, "2001:db8::42")
             , (envHttps, "on")
             , (envSessionTtlSeconds, "7200")
             , (envCookieName, "cgi_app_session")
             ]
         cfg.scriptName `shouldBe` Just "/api"
+        cfg.remoteAddr `shouldBe` Just "2001:db8::42"
         cfg.isHttps `shouldBe` True
         busyTimeoutMsValue cfg.storage.busyTimeoutMs `shouldBe` 3500
         sessionTtlSecondsValue cfg.auth.sessionTtl `shouldBe` 7200
@@ -854,6 +896,122 @@ errorHandlingSpec = describe "Structured JSON error handling across status codes
                     liftEq errTrash.field (Just "deleted_at")
                 )
                 app
+
+    it "rejects deeply nested JSON payloads (> 16 levels) with 400 and enforces 16 KiB limit on revision restore" $ do
+        -- Pure depth scanner unit assertions (including escaped quotes and brackets inside strings)
+        let okDepth16 :: ByteString
+            okDepth16 = BS8.replicate maxJsonNestingDepth '[' <> BS8.replicate maxJsonNestingDepth ']'
+
+            badDepth17 :: ByteString
+            badDepth17 = BS8.replicate (maxJsonNestingDepth + 1) '[' <> BS8.replicate (maxJsonNestingDepth + 1) ']'
+
+            bracketsInString :: ByteString
+            bracketsInString = "{\"body\":\"" <> BS8.replicate 50 '[' <> "\\\"[\\\"\"}"
+        validateJsonNestingDepth maxJsonNestingDepth okDepth16 `shouldBe` Right ()
+        validateJsonNestingDepth maxJsonNestingDepth badDepth17 `shouldSatisfy` isLeft
+        validateJsonNestingDepth maxJsonNestingDepth bracketsInString `shouldBe` Right ()
+
+        withTestApp $ \ app ->
+            WaiTest.runSession
+                ( do
+                    sess <- registerTestUser "m32_json_user"
+                    let writeHdrs :: Http.RequestHeaders
+                        writeHdrs = [(Http.hCookie, sess.cookie), (csrfHeaderName, sess.csrf)]
+
+                    -- Deeply nested JSON (> 16) rejected with 400 ErrValidation before Aeson parsing
+                    resDeep <- sendJsonRequest
+                        Http.methodPost
+                        "/api/documents"
+                        writeHdrs
+                        (Just (LazyBS.fromStrict badDepth17))
+                    WaiTest.assertStatus 400 resDeep
+                    errDeep <- liftDecode resDeep :: WaiTest.Session ApiError
+                    liftEq errDeep.code ErrValidation
+
+                    -- Revision restore, trash restore, permanent delete, and trailing-slash variants all enforce 16 KiB limit (413)
+                    let bigSmallBody :: LazyBS.ByteString
+                        bigSmallBody = "{\"base_revision\":" <> LazyBS.fromStrict (BS8.replicate 20000 ' ') <> "1}"
+                    resRestoreBig <- sendJsonRequest
+                        Http.methodPost
+                        "/api/documents/doc-1/revisions/1/restore"
+                        writeHdrs
+                        (Just bigSmallBody)
+                    WaiTest.assertStatus 413 resRestoreBig
+                    errRestoreBig <- liftDecode resRestoreBig :: WaiTest.Session ApiError
+                    liftEq errRestoreBig.code ErrPayloadTooLarge
+
+                    resRestoreTrailBig <- sendJsonRequest
+                        Http.methodPost
+                        "/api/documents/doc-1/revisions/1/restore/"
+                        writeHdrs
+                        (Just bigSmallBody)
+                    WaiTest.assertStatus 413 resRestoreTrailBig
+
+                    let sendKnownLengthBig :: Http.Method -> ByteString -> WaiTest.Session WaiTest.SResponse
+                        sendKnownLengthBig method rawPath =
+                            let req :: Wai.Request
+                                req =
+                                    (WaiTest.setPath WaiTest.defaultRequest rawPath)
+                                        { Wai.requestMethod     = method
+                                        , Wai.requestBodyLength = Wai.KnownLength (fromIntegral (LazyBS.length bigSmallBody))
+                                        , Wai.requestHeaders    =
+                                            [ (Http.hContentType, "application/json")
+                                            , (Http.hAccept, "application/json")
+                                            ] <> writeHdrs
+                                        }
+                            in  WaiTest.srequest (WaiTest.SRequest req bigSmallBody)
+
+                    resTrashRestoreBig <- sendKnownLengthBig Http.methodPost "/api/documents/doc-1/restore"
+                    WaiTest.assertStatus 413 resTrashRestoreBig
+
+                    resPermDelBig <- sendKnownLengthBig Http.methodDelete "/api/documents/doc-1/permanent"
+                    WaiTest.assertStatus 413 resPermDelBig
+                )
+                app
+
+        -- Multi-chunk streaming JSON depth verification (split escape \" across chunks, split >16 nesting, and leading-OWS Content-Type)
+        withTestApp $ \ app -> do
+            sess <- WaiTest.runSession (registerTestUser "m32_chunk_user") app
+            let authHdrs :: Http.RequestHeaders
+                authHdrs =
+                    [ (Http.hCookie, sess.cookie)
+                    , (csrfHeaderName, sess.csrf)
+                    , (Http.hAccept, "application/json")
+                    ]
+
+                runChunked :: ByteString -> [ByteString] -> IO Http.Status
+                runChunked contentType chunks = do
+                    chunksRef <- newIORef chunks
+                    let popChunk :: [ByteString] -> ([ByteString], ByteString)
+                        popChunk []       = ([], BS.empty)
+                        popChunk (c : cs) = (cs, c)
+
+                        nextChunk :: IO ByteString
+                        nextChunk = atomicModifyIORef' chunksRef popChunk
+
+                        req :: Wai.Request
+                        req = Wai.setRequestBodyChunks nextChunk $
+                            (WaiTest.setPath WaiTest.defaultRequest "/api/documents")
+                                { Wai.requestMethod     = Http.methodPost
+                                , Wai.requestBodyLength = Wai.ChunkedBody
+                                , Wai.requestHeaders    = (Http.hContentType, contentType) : authHdrs
+                                }
+                    (st, _, _) <- runRawWaiRequest app req
+                    pure st
+
+            -- Escaped quote \" split across chunks inside a string containing 30 '[' must succeed (201)
+            stSplitEsc <- runChunked "application/json"
+                [ "{\"title\":\"split\",\"body\":\"" <> BS8.replicate 30 '[' <> "\\"
+                , "\"still-in-string" <> BS8.replicate 20 '[' <> "\"}"
+                ]
+            Http.statusCode stSplitEsc `shouldBe` 201
+
+            -- Nesting depth 17 split across chunks with leading OWS on Content-Type must be rejected (400)
+            stSplitDeep <- runChunked " \tapplication/json; charset=utf-8"
+                [ BS8.replicate 10 '['
+                , BS8.replicate 7 '[' <> BS8.replicate 17 ']'
+                ]
+            Http.statusCode stSplitDeep `shouldBe` 400
 
 registerTestUser :: Text -> WaiTest.Session SessionHeaders
 registerTestUser uname = do

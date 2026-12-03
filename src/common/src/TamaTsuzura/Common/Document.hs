@@ -50,6 +50,7 @@ module TamaTsuzura.Common.Document
 import           Data.Aeson                    (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson                    as Aeson
 import qualified Data.Char                     as Char
+import qualified Data.Foldable                 as Foldable
 import           Data.List.NonEmpty            (NonEmpty(..))
 import qualified Data.List.NonEmpty            as NE
 import           Data.Maybe                    (isJust)
@@ -298,9 +299,14 @@ instance ToJSON TagSet where
     toJSON = toJSON . tagSetToList
 
 instance FromJSON TagSet where
-    parseJSON v = do
-        rawTags <- parseJSON v
-        either (fail . Txt.unpack . toText) pure (mkTagSet rawTags)
+    parseJSON = Aeson.withArray "TagSet" $ \ arr ->
+        let rawCount :: Int
+            rawCount = length arr
+        in  if rawCount > maxTagsPerDocument
+                then fail (Txt.unpack (toText (TooManyTags rawCount maxTagsPerDocument)))
+                else do
+                    rawTags <- traverse parseJSON (Foldable.toList arr)
+                    either (fail . Txt.unpack . toText) pure (mkTagSet rawTags)
 
 -- | 空のタグ集合。
 emptyTagSet :: TagSet

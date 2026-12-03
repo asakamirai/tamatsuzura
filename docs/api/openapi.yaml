@@ -558,6 +558,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
 
   /api/documents/{id}/permanent:
     parameters:
@@ -591,6 +593,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
 
   /api/documents/{id}/revisions:
     parameters:
@@ -674,6 +678,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
 
   /api/documents/{id}/revisions/{revision}/restore:
     parameters:
@@ -766,6 +772,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
 
   /api/tags:
     get:
@@ -886,7 +894,7 @@ components:
           schema:
             $ref: '#/components/schemas/ApiError'
     PayloadTooLarge:
-      description: Request payload exceeds the maximum allowed size (16 KiB for auth endpoints, 5 MiB body / 16 MiB raw for documents)
+      description: Request payload exceeds maximum allowed size (16 KiB for auth and restore/delete endpoints, 5 MiB body / 16 MiB raw for documents), or user storage/document/revision quota or revision rewind memory budget is exceeded
       content:
         application/json:
           schema:

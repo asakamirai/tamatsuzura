@@ -11,15 +11,20 @@ module TamaTsuzura.Server.Auth.Middleware
     , authUserIdResponseHeaderName
       -- * HTTPS・Cookie・キャッシュ・Origin・セキュリティヘッダ検証ミドルウェア
     , isRequestHttps
+    , isRequestHttpsWith
     , resolveClientIp
+    , resolveClientIpWith
     , normalizeCookieHeadersMiddleware
     , normalizeRequestSecurityMiddleware
+    , normalizeRequestSecurityMiddlewareWith
     , noStoreCacheMiddleware
     , securityHeadersMiddleware
     , securityHeadersMiddlewareWith
     , defaultContentSecurityPolicy
     , validateRequestOrigin
+    , validateRequestOriginWith
     , originCheckMiddleware
+    , originCheckMiddlewareWith
       -- * スライディングセッション延長判定
     , slidingExtensionThreshold
     , shouldExtendSession
@@ -67,9 +72,13 @@ import           TamaTsuzura.Server.Api
 import           TamaTsuzura.Server.Auth.Cookie
     ( AuthConfig(..)
     , CookieName
+    , PublicOrigin
     , buildSessionCookieHeaderWithPath
     , defaultSessionCookieName
     , extractSessionTokenFromHeadersWith
+    , publicOriginHost
+    , publicOriginPort
+    , publicOriginScheme
     )
 import           TamaTsuzura.Server.Auth.Crypto
     ( SessionToken
@@ -88,6 +97,8 @@ import           TamaTsuzura.Server.Storage.Auth
     ( AuthenticatedSession(..)
     , SessionTtlSeconds
     , StoredSession(..)
+    , TrustedProxyRange
+    , ipMatchesTrustedProxy
     , lookupValidSession
     , parseCanonicalIp
     , sessionTtlDiffTime
@@ -109,79 +120,114 @@ clientIpInternalHeaderName = "X-TamaTsuzura-Client-IP"
 authUserIdResponseHeaderName :: Http.HeaderName
 authUserIdResponseHeaderName = "X-TamaTsuzura-User-Id"
 
--- | リクエストの送信元 IP アドレスを解決する。
--- @trustProxyHeaders@ が 'True' の場合は、@X-Forwarded-For@ ヘッダ列の**最右**エントリ
--- （Nginx / Apache / ALB 等のリバースプロキシが実接続元を末尾へ追記するため、クライアント偽装値より安全）を優先し、
--- それ以外は 'Wai.remoteHost' のホスト部 (ポート番号除去済み) を返す。
+-- | リクエストの送信元 IP アドレスを解決する (単一ホップ互換ラッパ)。
 resolveClientIp :: Bool -> Wai.Request -> Text
-resolveClientIp trustProxyHeaders req =
-    let mForwarded :: Maybe Text
+resolveClientIp trustProxyHeaders =
+    resolveClientIpWith trustProxyHeaders [] Nothing
+
+-- | 信頼プロキシ許可リストおよび CGI @REMOTE_ADDR@ を考慮してリクエストの送信元 IP アドレスを解決する。
+-- @trustedProxies@ が非空の場合は、直接ピア IP が許可リストに一致するときのみ @X-Forwarded-For@ を信頼し、
+-- 右から左へ信頼プロキシ分をストリップした最初の非信頼 IP を実クライアント IP として採用する。
+-- @trustedProxies@ が空かつ @trustProxyHeaders == True@ の場合は単一ホップ互換として最右エントリを採用する。
+resolveClientIpWith :: Bool -> [TrustedProxyRange] -> Maybe Text -> Wai.Request -> Text
+resolveClientIpWith trustProxyHeaders trustedProxies mCgiRemoteAddr req =
+    let mDirectPeer :: Maybe Text
+        mDirectPeer = resolveDirectPeerIp mCgiRemoteAddr req
+
+        mForwarded :: Maybe Text
         mForwarded
-            | trustProxyHeaders =
-                case lastForwardedValue "X-Forwarded-For" (Wai.requestHeaders req) of
-                    Just raw -> parseValidatedIp (TxtEnc.decodeLatin1 raw)
-                    Nothing  -> Nothing
+            | shouldTrustProxyHeaders trustProxyHeaders trustedProxies mCgiRemoteAddr req =
+                if null trustedProxies
+                    then case lastForwardedValue "X-Forwarded-For" (Wai.requestHeaders req) of
+                        Just raw -> parseValidatedIp (TxtEnc.decodeLatin1 raw)
+                        Nothing  -> Nothing
+                    else resolveMultiHopForwardedIp trustedProxies (allForwardedValues "X-Forwarded-For" (Wai.requestHeaders req))
             | otherwise = Nothing
-
-        remoteText :: Text
-        remoteText = Txt.pack (show (Wai.remoteHost req))
-    in  fromMaybe "unknown" (mForwarded <|> parseValidatedIp remoteText)
+    in  fromMaybe "unknown" (mForwarded <|> mDirectPeer)
   where
-    stripStrictSockAddrPort :: Text -> Maybe Text
-    stripStrictSockAddrPort raw
-        | Txt.isPrefixOf "[" raw =
-            -- IPv6: "[::1]" または "[::1]:12345" のみを許容し、閉じ括弧欠落や末尾ゴミを拒否する
-            let inner :: Text
-                inner = Txt.drop 1 raw
-                (hostPart, rest) = Txt.breakOn "]" inner
-            in  case Txt.stripPrefix "]" rest of
-                    Nothing -> Nothing
-                    Just "" -> Just ("[" <> hostPart <> "]")
-                    Just afterBracket -> case Txt.stripPrefix ":" afterBracket of
-                        Just portPart | isValidPortText portPart -> Just ("[" <> hostPart <> "]")
-                        _                                        -> Nothing
-        | Txt.count ":" raw == 1 =
-            -- IPv4:port: "127.0.0.1:12345" -> ポート部が有効な 1..65535 の数値である場合のみ除去する
-            let (hostPart, rest) = Txt.breakOn ":" raw
-                portPart :: Text
-                portPart = Txt.drop 1 rest
-            in  if isValidPortText portPart
-                    then Just hostPart
-                    else Nothing
-        | otherwise =
-            -- Bare IPv4 or bare IPv6 (e.g. "2001:db8::1")
-            Just raw
+    resolveMultiHopForwardedIp :: [TrustedProxyRange] -> [ByteString] -> Maybe Text
+    resolveMultiHopForwardedIp proxies entries =
+        walkRight Nothing (reverse entries)
+      where
+        walkRight :: Maybe Text -> [ByteString] -> Maybe Text
+        walkRight lastTrusted [] = lastTrusted
+        walkRight _ (rawEntry : rest) =
+            case parseValidatedIp (TxtEnc.decodeLatin1 rawEntry) of
+                Nothing -> Nothing
+                Just validIp
+                    | ipMatchesTrustedProxy proxies validIp -> walkRight (Just validIp) rest
+                    | otherwise                             -> Just validIp
 
-    isValidPortText :: Text -> Bool
-    isValidPortText p =
-        not (Txt.null p)
-            && Txt.length p <= 5
-            && Txt.all Char.isDigit p
-            && case readMaybe (Txt.unpack p) :: Maybe Int of
-                Just n  -> n >= 0 && n <= 65535
-                Nothing -> False
+resolveDirectPeerIp :: Maybe Text -> Wai.Request -> Maybe Text
+resolveDirectPeerIp mCgiRemoteAddr req =
+    (mCgiRemoteAddr >>= parseValidatedIp)
+        <|> parseValidatedIp (Txt.pack (show (Wai.remoteHost req)))
 
-    parseValidatedIp :: Text -> Maybe Text
-    parseValidatedIp raw =
-        let stripped :: Text
-            stripped = Txt.strip raw
-        in  if Txt.null stripped || Txt.length stripped > 72
-                then Nothing
-                else do
-                    candidate <- stripStrictSockAddrPort stripped
-                    parseCanonicalIp candidate
+shouldTrustProxyHeaders :: Bool -> [TrustedProxyRange] -> Maybe Text -> Wai.Request -> Bool
+shouldTrustProxyHeaders False _ _ _ = False
+shouldTrustProxyHeaders True [] _ _ = True
+shouldTrustProxyHeaders True proxies mCgiRemoteAddr req =
+    maybe False (ipMatchesTrustedProxy proxies) (resolveDirectPeerIp mCgiRemoteAddr req)
 
--- | リクエストが HTTPS 経由であるかを判定する。
--- @trustProxyHeaders@ が 'True' の場合に限り、@X-Forwarded-Proto@ の**最右**エントリ
--- （リバースプロキシが末尾へ追記する実接続スキーム。'resolveClientIp' と同一優先規則）も参照する。
+stripStrictSockAddrPort :: Text -> Maybe Text
+stripStrictSockAddrPort raw
+    | Txt.isPrefixOf "[" raw =
+        -- IPv6: "[::1]" または "[::1]:12345" のみを許容し、閉じ括弧欠落や末尾ゴミを拒否する
+        let inner :: Text
+            inner = Txt.drop 1 raw
+            (hostPart, rest) = Txt.breakOn "]" inner
+        in  case Txt.stripPrefix "]" rest of
+                Nothing -> Nothing
+                Just "" -> Just ("[" <> hostPart <> "]")
+                Just afterBracket -> case Txt.stripPrefix ":" afterBracket of
+                    Just portPart | isValidPortText portPart -> Just ("[" <> hostPart <> "]")
+                    _                                        -> Nothing
+    | Txt.count ":" raw == 1 =
+        -- IPv4:port: "127.0.0.1:12345" -> ポート部が有効な 0..65535 の数値である場合のみ除去する
+        let (hostPart, rest) = Txt.breakOn ":" raw
+            portPart :: Text
+            portPart = Txt.drop 1 rest
+        in  if isValidPortText portPart
+                then Just hostPart
+                else Nothing
+    | otherwise =
+        -- Bare IPv4 or bare IPv6 (e.g. "2001:db8::1")
+        Just raw
+
+isValidPortText :: Text -> Bool
+isValidPortText p =
+    not (Txt.null p)
+        && Txt.length p <= 5
+        && Txt.all Char.isDigit p
+        && case readMaybe (Txt.unpack p) :: Maybe Int of
+            Just n  -> n >= 0 && n <= 65535
+            Nothing -> False
+
+parseValidatedIp :: Text -> Maybe Text
+parseValidatedIp raw =
+    let stripped :: Text
+        stripped = Txt.strip raw
+    in  if Txt.null stripped || Txt.length stripped > 72
+            then Nothing
+            else do
+                candidate <- stripStrictSockAddrPort stripped
+                parseCanonicalIp candidate
+
+-- | リクエストが HTTPS 経由であるかを判定する (単一ホップ互換ラッパ)。
 isRequestHttps :: Bool -> Wai.Request -> Bool
-isRequestHttps trustProxyHeaders req
-    | Wai.isSecure req  = True
-    | trustProxyHeaders =
+isRequestHttps trustProxyHeaders =
+    isRequestHttpsWith trustProxyHeaders [] Nothing
+
+-- | 信頼プロキシ許可リストおよび CGI @REMOTE_ADDR@ を考慮してリクエストが HTTPS 経由であるかを判定する。
+-- @X-Forwarded-Proto@ の参照は信頼プロキシからの接続時に限定し、最右エントリを採用する。
+isRequestHttpsWith :: Bool -> [TrustedProxyRange] -> Maybe Text -> Wai.Request -> Bool
+isRequestHttpsWith trustProxyHeaders trustedProxies mCgiRemoteAddr req
+    | Wai.isSecure req = True
+    | shouldTrustProxyHeaders trustProxyHeaders trustedProxies mCgiRemoteAddr req =
         case lastForwardedValue "X-Forwarded-Proto" (Wai.requestHeaders req) of
             Just proto -> asciiLowerBS proto == "https"
             Nothing    -> False
-    | otherwise         = False
+    | otherwise = False
 
 -- | HTTP/2 (RFC 9113 §8.2.3) 等で複数の @Cookie@ ヘッダへ分割送信されたリクエストを
 -- @"; "@ で単一の @Cookie@ ヘッダへ結合するミドルウェア。
@@ -203,16 +249,22 @@ normalizeCookieHeadersMiddleware app req =
     origHeaders = Wai.requestHeaders req
 
 -- | リバースプロキシ設定を考慮した HTTPS 判定結果と信頼済みクライアント IP を
--- リクエストへ正規化するミドルウェア。クライアントから偽装送信された内部 IP ヘッダは必ず除去する。
+-- リクエストへ正規化するミドルウェア (単一ホップ互換ラッパ)。
 normalizeRequestSecurityMiddleware :: Bool -> Wai.Middleware
-normalizeRequestSecurityMiddleware trustProxyHeaders app req =
+normalizeRequestSecurityMiddleware trustProxyHeaders =
+    normalizeRequestSecurityMiddlewareWith trustProxyHeaders [] Nothing
+
+-- | 信頼プロキシ許可リストおよび CGI @REMOTE_ADDR@ を考慮して HTTPS 判定結果と信頼済みクライアント IP を
+-- リクエストへ正規化するミドルウェア。クライアントから偽装送信された内部 IP ヘッダは必ず除去する。
+normalizeRequestSecurityMiddlewareWith :: Bool -> [TrustedProxyRange] -> Maybe Text -> Wai.Middleware
+normalizeRequestSecurityMiddlewareWith trustProxyHeaders trustedProxies mCgiRemoteAddr app req =
     let clientIpBytes :: ByteString
-        clientIpBytes = TxtEnc.encodeUtf8 (resolveClientIp trustProxyHeaders req)
+        clientIpBytes = TxtEnc.encodeUtf8 (resolveClientIpWith trustProxyHeaders trustedProxies mCgiRemoteAddr req)
 
         strippedHeaders :: Http.RequestHeaders
         strippedHeaders = filter (\ (name, _) -> name /= clientIpInternalHeaderName) (Wai.requestHeaders req)
     in  app req
-            { Wai.isSecure       = isRequestHttps trustProxyHeaders req
+            { Wai.isSecure       = isRequestHttpsWith trustProxyHeaders trustedProxies mCgiRemoteAddr req
             , Wai.requestHeaders = (clientIpInternalHeaderName, clientIpBytes) : strippedHeaders
             }
 
@@ -270,13 +322,21 @@ securityHeadersMiddlewareWith includeSubDomains app req respond =
             existing
             baseHeaders
 
--- | 状態変更メソッド (@POST@ / @PUT@ / @DELETE@ / @PATCH@ 等) に対する
--- @Origin@ / @Referer@ / @Sec-Fetch-Site@ 検証を行う純粋関数。
--- ブラウザからのクロスサイトリクエスト (ログイン CSRF・状態変更 CSRF) を早期遮断する一方で、
--- @Origin@・@Referer@・@Sec-Fetch-Site@ を持たない非ブラウザクライアント (@curl@ や CGI テスト等) は
--- 後続のセッション＋CSRF トークン認証へ通す。
+-- | 状態変更メソッドに対する @Origin@ / @Referer@ / @Sec-Fetch-Site@ 検証を行う純粋関数 (互換ラッパ)。
 validateRequestOrigin :: Bool -> Wai.Request -> Either ApiError ()
-validateRequestOrigin trustProxyHeaders req
+validateRequestOrigin trustProxyHeaders =
+    validateRequestOriginWith trustProxyHeaders [] Nothing Nothing
+
+-- | 信頼プロキシ許可リスト・明示的公開オリジン (@TAMATSUZURA_PUBLIC_ORIGIN@)・CGI @REMOTE_ADDR@ を考慮して
+-- 状態変更メソッド (@POST@ / @PUT@ / @DELETE@ / @PATCH@ 等) に対する @Origin@ / @Referer@ / @Sec-Fetch-Site@ 検証を行う。
+validateRequestOriginWith ::
+       Bool
+    -> [TrustedProxyRange]
+    -> Maybe PublicOrigin
+    -> Maybe Text
+    -> Wai.Request
+    -> Either ApiError ()
+validateRequestOriginWith trustProxyHeaders trustedProxies mPublicOrigin mCgiRemoteAddr req
     | isSafeHttpMethod (Wai.requestMethod req) = Right ()
     | otherwise = do
         checkFetchSite headers
@@ -284,7 +344,7 @@ validateRequestOrigin trustProxyHeaders req
             [] -> checkOptionalReferer headers
             [rawOrigin] -> do
                 originVal <- parseOriginHeader rawOrigin
-                targetVal <- resolveTargetOrigin trustProxyHeaders req
+                targetVal <- resolveTargetOriginWith trustProxyHeaders trustedProxies mPublicOrigin mCgiRemoteAddr req
                 if originVal == targetVal
                     then Right ()
                     else Left (forbiddenError "Request Origin does not match target origin")
@@ -309,17 +369,22 @@ validateRequestOrigin trustProxyHeaders req
         [] -> Right ()
         [rawRef] -> do
             refOrigin <- parseRefererOrigin rawRef
-            targetVal <- resolveTargetOrigin trustProxyHeaders req
+            targetVal <- resolveTargetOriginWith trustProxyHeaders trustedProxies mPublicOrigin mCgiRemoteAddr req
             if refOrigin == targetVal
                 then Right ()
                 else Left (forbiddenError "Request Referer origin does not match target origin")
         _ -> Left (forbiddenError "Multiple Referer headers are not allowed")
 
--- | 'validateRequestOrigin' を WAI ミドルウェアとして適用し、不一致時は即座に
--- HTTP 403 Forbidden の構造化 JSON 'ApiError' を返す。
+-- | 'validateRequestOrigin' を WAI ミドルウェアとして適用する (互換ラッパ)。
 originCheckMiddleware :: Bool -> Wai.Middleware
-originCheckMiddleware trustProxyHeaders app req respond =
-    case validateRequestOrigin trustProxyHeaders req of
+originCheckMiddleware trustProxyHeaders =
+    originCheckMiddlewareWith trustProxyHeaders [] Nothing Nothing
+
+-- | 'validateRequestOriginWith' を WAI ミドルウェアとして適用し、不一致時は即座に
+-- HTTP 403 Forbidden の構造化 JSON 'ApiError' を返す。
+originCheckMiddlewareWith :: Bool -> [TrustedProxyRange] -> Maybe PublicOrigin -> Maybe Text -> Wai.Middleware
+originCheckMiddlewareWith trustProxyHeaders trustedProxies mPublicOrigin mCgiRemoteAddr app req respond =
+    case validateRequestOriginWith trustProxyHeaders trustedProxies mPublicOrigin mCgiRemoteAddr req of
         Right ()     -> app req respond
         Left apiErr  ->
             respond $
@@ -550,10 +615,25 @@ data NormalizedOrigin = NormalizedOrigin
     , port   :: !Int
     } deriving (Eq, Show)
 
-resolveTargetOrigin :: Bool -> Wai.Request -> Either ApiError NormalizedOrigin
-resolveTargetOrigin trustProxyHeaders req = do
-    let schemeVal :: ByteString
-        schemeVal = if isRequestHttps trustProxyHeaders req then "https" else "http"
+resolveTargetOriginWith ::
+       Bool
+    -> [TrustedProxyRange]
+    -> Maybe PublicOrigin
+    -> Maybe Text
+    -> Wai.Request
+    -> Either ApiError NormalizedOrigin
+resolveTargetOriginWith _ _ (Just pubOrigin) _ _ =
+    Right NormalizedOrigin
+        { scheme = publicOriginScheme pubOrigin
+        , host   = publicOriginHost pubOrigin
+        , port   = publicOriginPort pubOrigin
+        }
+resolveTargetOriginWith trustProxyHeaders trustedProxies Nothing mCgiRemoteAddr req = do
+    let proxyTrusted :: Bool
+        proxyTrusted = shouldTrustProxyHeaders trustProxyHeaders trustedProxies mCgiRemoteAddr req
+
+        schemeVal :: ByteString
+        schemeVal = if isRequestHttpsWith trustProxyHeaders trustedProxies mCgiRemoteAddr req then "https" else "http"
 
         mDirectHost :: Maybe ByteString
         mDirectHost =
@@ -561,7 +641,7 @@ resolveTargetOrigin trustProxyHeaders req = do
 
         mHostRaw :: Maybe ByteString
         mHostRaw =
-            if trustProxyHeaders
+            if proxyTrusted
                 then lastForwardedValue "X-Forwarded-Host" (Wai.requestHeaders req) <|> mDirectHost
                 else mDirectHost
     case mHostRaw of
@@ -570,7 +650,7 @@ resolveTargetOrigin trustProxyHeaders req = do
             let trimmedHost :: ByteString
                 trimmedHost = trimAsciiBS hostRaw
             origin <- parseAuthorityOrigin schemeVal trimmedHost
-            if trustProxyHeaders && not (authorityHasExplicitPort trimmedHost)
+            if proxyTrusted && not (authorityHasExplicitPort trimmedHost)
                 then case lastForwardedValue "X-Forwarded-Port" (Wai.requestHeaders req) of
                     Nothing -> Right origin
                     Just rawPort -> case parseForwardedPort rawPort of
@@ -714,18 +794,20 @@ isSafeHttpMethod method =
         || method == Http.methodOptions
         || method == Http.methodTrace
 
+-- | @X-Forwarded-*@ ヘッダ列からカンマ区切りの非空エントリ一覧を左→右順で抽出する。
+allForwardedValues :: Http.HeaderName -> Http.RequestHeaders -> [ByteString]
+allForwardedValues hdrName hdrs =
+    concatMap
+        (filter (not . BS.null) . map trimAsciiBS . BS8.split ',')
+        (lookupAll hdrName hdrs)
+
 -- | リバースプロキシが末尾へ追記する @X-Forwarded-*@ ヘッダ列から最右の非空エントリを抽出する。
 -- クライアントが左端へ偽装値を挿入していても、直近プロキシが付与した右端の値を優先する。
 lastForwardedValue :: Http.HeaderName -> Http.RequestHeaders -> Maybe ByteString
 lastForwardedValue hdrName hdrs =
-    let allParts :: [ByteString]
-        allParts =
-            concatMap
-                (filter (not . BS.null) . map trimAsciiBS . BS8.split ',')
-                (lookupAll hdrName hdrs)
-    in  case reverse allParts of
-            (p : _) -> Just p
-            []      -> Nothing
+    case reverse (allForwardedValues hdrName hdrs) of
+        (p : _) -> Just p
+        []      -> Nothing
 
 lookupAll :: forall k v. Eq k => k -> [(k, v)] -> [v]
 lookupAll key = foldr collect []

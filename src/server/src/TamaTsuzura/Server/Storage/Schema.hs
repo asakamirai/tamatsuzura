@@ -58,6 +58,7 @@ import           TamaTsuzura.Server.Storage.Types
     , StorageConfig(..)
     , StorageError(..)
     , StorageTarget(..)
+    , UserStorageQuotas(..)
     , busyTimeoutMsValue
     , journalModeToSql
     )
@@ -69,9 +70,11 @@ import           TamaTsuzura.Server.Storage.Types
 -- __スレッド安全性に関する前提__: 1 つの 'StorageHandle' は排他機構を持たない単一の SQLite 接続に対応する。
 -- 複数スレッドから同一ハンドルを同時に操作するとトランザクションが交錯するため、
 -- Warp 常駐サーバでもリクエスト単位で 'withStorage' を呼び出すか、外部で直列化して利用すること。
-newtype StorageHandle = StorageHandle
-    { connection :: SQLite.Connection
+data StorageHandle = StorageHandle
+    { connection :: !SQLite.Connection
       -- ^ 初期化済み SQLite 接続
+    , quotas     :: !UserStorageQuotas
+      -- ^ 当該ストレージ設定のユーザー別クォータ上限
     }
 
 -- | 本バイナリが期待・サポートする SQLite スキーマバージョン (@PRAGMA user_version@)。

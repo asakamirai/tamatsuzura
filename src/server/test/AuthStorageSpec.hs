@@ -63,6 +63,7 @@ import           TamaTsuzura.Server.Storage
     , defaultBusyTimeoutMs
     , defaultJournalMode
     , defaultStorageConfig
+    , defaultUserStorageQuotas
     , getDocument
     , inMemoryStorageConfig
     , inspectStoragePragmas
@@ -328,6 +329,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                     { target        = StorageFile dbPath
                     , busyTimeoutMs = zeroTimeout
                     , journalMode   = defaultJournalMode
+                    , quotas        = defaultUserStorageQuotas
                     }
             eLookup <- withStorage noWaitCfg (`lookupValidSession` rawToken)
             putMVar releaseSignal ()
@@ -788,6 +790,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                     { target        = StorageFile dbPath
                     , busyTimeoutMs = defaultBusyTimeoutMs
                     , journalMode   = JournalDelete
+                    , quotas        = defaultUserStorageQuotas
                     }
             pragmas <- mustRight =<< withStorage delCfg inspectStoragePragmas
             pragmas.journalMode `shouldBe` "delete"

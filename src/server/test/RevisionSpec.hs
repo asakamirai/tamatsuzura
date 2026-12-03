@@ -95,10 +95,8 @@ import           TamaTsuzura.Server.Storage
     ( StorageConfig(..)
     , StorageError(..)
     , StorageHandle
-    , StorageTarget(..)
     , compareDocumentRevisions
     , createDocumentWith
-    , defaultJournalMode
     , defaultStorageConfig
     , getDocument
     , getDocumentRevision
@@ -627,11 +625,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
             _ <- mustRight =<< takeMVar lockAcquired
             zeroTimeout <- mustRight (mkBusyTimeoutMs 0)
             let noWaitCfg :: StorageConfig
-                noWaitCfg = StorageConfig
-                    { target        = StorageFile dbPath
-                    , busyTimeoutMs = zeroTimeout
-                    , journalMode   = defaultJournalMode
-                    }
+                noWaitCfg = (defaultStorageConfig dbPath) { busyTimeoutMs = zeroTimeout }
             eListDuringLock <- withStorage noWaitCfg (\ h -> listDocumentRevisions h ownerId docId defaultListLimitValue defaultListOffsetValue)
             eDetailDuringLock <- withStorage noWaitCfg (\ h -> getDocumentRevision h ownerId docId initialRevisionNumber)
             putMVar releaseSignal ()
@@ -734,6 +728,102 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                     (Only (toText docId))
             eTamperedCp <- withStorage baseCfg (\ h -> getDocumentRevision h ownerId docId r20)
             eTamperedCp `shouldSatisfy` isCorruptedData
+
+    it "M32 Phase 2: auto-checkpoints large full-rewrite diffs (>64 KiB & >body) and aborts rewind exceeding 32 MiB cumulative diff budget" $
+        withTempDbPath "rev-m32-guards.sqlite3" $ \ dbPath -> do
+            let baseCfg :: StorageConfig
+                baseCfg = defaultStorageConfig dbPath
+            ownerId <- mustRight =<< withStorage baseCfg (\ h -> Right <$> seedUser h "user-m32-rev" "m32_rev_user")
+            docId <- mustRight (mkDocumentId "doc-m32-giant")
+            let bodyA :: Text
+                bodyA = Txt.unlines (map (\ i -> "alpha-line-" <> Txt.pack (show i) <> "-" <> Txt.replicate 50 "A") [1 .. 1100 :: Int])
+                bodyB :: Text
+                bodyB = Txt.unlines (map (\ i -> "beta-line-" <> Txt.pack (show i) <> "-" <> Txt.replicate 50 "B") [1 .. 1100 :: Int])
+            _ <- mustRight =<< withStorage baseCfg (\ h -> createDocumentWith h ownerId docId (utcAt 2026 11 22 1 0 0) CreateDocumentRequest
+                { title  = emptyDocumentTitle
+                , body   = DocumentBody bodyA
+                , format = FormatMarkdown
+                , folder = Nothing
+                , tags   = emptyTagSet
+                })
+            -- Replacing 70+ KiB bodyA with 70+ KiB bodyB produces ~140 KiB diff (>64 KiB & >body) -> forces checkpoint at r2!
+            _ <- mustRight =<< withStorage baseCfg (\ h -> updateDocumentAt h ownerId docId (utcAt 2026 11 22 1 0 1) UpdateDocumentRequest
+                { title         = emptyDocumentTitle
+                , body          = DocumentBody bodyB
+                , format        = FormatMarkdown
+                , folder        = Nothing
+                , tags          = emptyTagSet
+                , baseRevision  = Nothing
+                , baseUpdatedAt = Nothing
+                })
+            dbStr <- OS.decodeFS dbPath
+            cpRevs <- SQLite.withConnection dbStr $ \ conn -> do
+                rows <- SQLite.query
+                    conn
+                    "SELECT revision FROM document_revisions WHERE document_id = ? AND snapshot_body IS NOT NULL ORDER BY revision ASC"
+                    (Only (toText docId))
+                    :: IO [Only Int]
+                pure (map (\ (Only n) -> n) rows)
+            cpRevs `shouldBe` [2]
+
+            -- Simulate legacy DB with huge chained diffs > 32 MiB and verify RewindMemoryLimitExceeded guard triggers
+            docLegacy <- mustRight (mkDocumentId "doc-m32-rewind-cap")
+            _ <- mustRight =<< withStorage baseCfg (\ h -> createDocumentWith h ownerId docLegacy (utcAt 2026 11 22 2 0 0) CreateDocumentRequest
+                { title  = emptyDocumentTitle
+                , body   = DocumentBody "v1\n"
+                , format = FormatMarkdown
+                , folder = Nothing
+                , tags   = emptyTagSet
+                })
+            mapM_ (\ revNum -> do
+                _ <- mustRight =<< withStorage baseCfg (\ h -> updateDocumentAt h ownerId docLegacy (utcAt 2026 11 22 2 0 revNum) UpdateDocumentRequest
+                    { title         = emptyDocumentTitle
+                    , body          = DocumentBody ("v" <> Txt.pack (show revNum) <> "\n")
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , baseRevision  = Nothing
+                    , baseUpdatedAt = Nothing
+                    })
+                pure ()
+                ) [2 .. 5 :: Int]
+            -- Inject valid synthetic ~12 MiB unified diffs on r3..r5 (36 MiB cumulative > 32 MiB guard) with no checkpoints
+            let b5 :: Text
+                b5 = Txt.replicate (6 * 1024 * 1024) "e" <> "\n"
+
+                b4 :: Text
+                b4 = Txt.replicate (6 * 1024 * 1024) "d" <> "\n"
+
+                b3 :: Text
+                b3 = Txt.replicate (6 * 1024 * 1024) "c" <> "\n"
+
+                b2 :: Text
+                b2 = Txt.replicate (6 * 1024 * 1024) "b" <> "\n"
+
+                mkReplaceDiff :: Text -> Text -> Text
+                mkReplaceDiff oldLine newLine = "@@ -1 +1 @@\n-" <> oldLine <> "+" <> newLine
+            SQLite.withConnection dbStr $ \ conn -> do
+                SQLite.execute
+                    conn
+                    "UPDATE documents SET body = ? WHERE id = ?"
+                    (b5, toText docLegacy)
+                SQLite.execute
+                    conn
+                    "UPDATE document_revisions SET diff = ?, snapshot_body = NULL WHERE document_id = ? AND revision = 5"
+                    (mkReplaceDiff b4 b5, toText docLegacy)
+                SQLite.execute
+                    conn
+                    "UPDATE document_revisions SET diff = ?, snapshot_body = NULL WHERE document_id = ? AND revision = 4"
+                    (mkReplaceDiff b3 b4, toText docLegacy)
+                SQLite.execute
+                    conn
+                    "UPDATE document_revisions SET diff = ?, snapshot_body = NULL WHERE document_id = ? AND revision = 3"
+                    (mkReplaceDiff b2 b3, toText docLegacy)
+            r1 <- mustRight (mkRevisionNumber 1)
+            eRewindCap <- withStorage baseCfg (\ h -> getDocumentRevision h ownerId docLegacy r1)
+            case eRewindCap of
+                Left (RewindMemoryLimitExceeded did _) -> did `shouldBe` docLegacy
+                other -> expectationFailure ("Expected RewindMemoryLimitExceeded, got: " <> show other)
 
 revisionApiSpec :: Spec
 revisionApiSpec = describe "Revision history HTTP REST API endpoints" $ do

@@ -15,6 +15,15 @@ module TamaTsuzura.Server.Storage.Types
     , mkBusyTimeoutMs
     , defaultBusyTimeoutMs
     , busyTimeoutMsValue
+    , UserStorageQuotas(..)
+    , defaultUserStorageQuotas
+    , minDocumentsPerUser
+    , maxDocumentsPerUserLimit
+    , minRevisionsPerDocument
+    , maxRevisionsPerDocumentLimit
+    , minUserStorageBytes
+    , maxUserStorageBytesLimit
+    , mkUserStorageQuotas
     , StorageConfig(..)
     , defaultStorageConfig
     , inMemoryStorageConfig
@@ -26,6 +35,7 @@ module TamaTsuzura.Server.Storage.Types
     ) where
 
 import           Control.Exception             (Exception)
+import           Data.Int                      (Int64)
 import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import           Data.Time.Clock               (UTCTime)
@@ -113,6 +123,65 @@ defaultBusyTimeoutMs = BusyTimeoutMs 5000
 busyTimeoutMsValue :: BusyTimeoutMs -> Int
 busyTimeoutMsValue timeout = timeout.unWrap
 
+-- | 1 ユーザーあたりのストレージ・文書数・リビジョン数クォータ設定。
+-- 悪意ある反復保存によるディスク枯渇 (@SQLITE_FULL@) および巨大履歴蓄積を防止する。
+data UserStorageQuotas = UserStorageQuotas
+    { maxDocumentsPerUser         :: !Int
+      -- ^ 1 ユーザーあたりの最大文書数 (稼働中＋ゴミ箱の合計、既定 5,000)
+    , maxRevisionsPerDocument     :: !Int
+      -- ^ 1 文書あたりの最大リビジョン数 (既定 5,000)
+    , maxTotalStorageBytesPerUser :: !Int64
+      -- ^ 1 ユーザーあたりの合計保存バイト数上限 (文書＋リビジョン履歴合計、既定 256 MiB)
+    } deriving (Eq, Show)
+
+-- | ユーザーあたり最大文書数の下限 (1 件)。
+minDocumentsPerUser :: Int
+minDocumentsPerUser = 1
+
+-- | ユーザーあたり最大文書数の上限 (1,000,000 件)。
+maxDocumentsPerUserLimit :: Int
+maxDocumentsPerUserLimit = 1000000
+
+-- | 文書あたり最大リビジョン数の下限 (1 件)。
+minRevisionsPerDocument :: Int
+minRevisionsPerDocument = 1
+
+-- | 文書あたり最大リビジョン数の上限 (1,000,000 件)。
+maxRevisionsPerDocumentLimit :: Int
+maxRevisionsPerDocumentLimit = 1000000
+
+-- | ユーザーあたり最大総容量の下限 (1 KiB)。
+minUserStorageBytes :: Int64
+minUserStorageBytes = 1024
+
+-- | ユーザーあたり最大総容量の上限 (100 GiB)。
+maxUserStorageBytesLimit :: Int64
+maxUserStorageBytesLimit = 100 * 1024 * 1024 * 1024
+
+-- | 日常執筆を妨げずディスク枯渇を防ぐ既定クォータ (5,000 文書 / 5,000 リビジョン / 256 MiB)。
+defaultUserStorageQuotas :: UserStorageQuotas
+defaultUserStorageQuotas = UserStorageQuotas
+    { maxDocumentsPerUser         = 5000
+    , maxRevisionsPerDocument     = 5000
+    , maxTotalStorageBytesPerUser = 256 * 1024 * 1024
+    }
+
+-- | 範囲を検証して 'UserStorageQuotas' を構築する。
+mkUserStorageQuotas :: Int -> Int -> Int64 -> Either Text UserStorageQuotas
+mkUserStorageQuotas maxDocs maxRevs maxBytes
+    | maxDocs < minDocumentsPerUser || maxDocs > maxDocumentsPerUserLimit =
+        Left ("Max documents per user must be between " <> Txt.pack (show minDocumentsPerUser) <> " and " <> Txt.pack (show maxDocumentsPerUserLimit))
+    | maxRevs < minRevisionsPerDocument || maxRevs > maxRevisionsPerDocumentLimit =
+        Left ("Max revisions per document must be between " <> Txt.pack (show minRevisionsPerDocument) <> " and " <> Txt.pack (show maxRevisionsPerDocumentLimit))
+    | maxBytes < minUserStorageBytes || maxBytes > maxUserStorageBytesLimit =
+        Left ("Max user storage bytes must be between " <> Txt.pack (show minUserStorageBytes) <> " and " <> Txt.pack (show maxUserStorageBytesLimit))
+    | otherwise =
+        Right UserStorageQuotas
+            { maxDocumentsPerUser         = maxDocs
+            , maxRevisionsPerDocument     = maxRevs
+            , maxTotalStorageBytesPerUser = maxBytes
+            }
+
 -- | SQLite 永続化層の接続設定。
 data StorageConfig = StorageConfig
     { target        :: !StorageTarget
@@ -121,6 +190,8 @@ data StorageConfig = StorageConfig
       -- ^ ロック競合時の最大待機時間 (ミリ秒)
     , journalMode   :: !JournalMode
       -- ^ ファイル DB 適用時の @PRAGMA journal_mode@ (既定: 'JournalWal')
+    , quotas        :: !UserStorageQuotas
+      -- ^ ユーザー別の文書数・リビジョン数・総容量クォータ設定
     } deriving (Eq, Show)
 
 -- | 指定した 'OsPath' を対象とし、既定の 'defaultBusyTimeoutMs' と 'defaultJournalMode' を用いるストレージ設定を生成する。
@@ -129,6 +200,7 @@ defaultStorageConfig path = StorageConfig
     { target        = StorageFile path
     , busyTimeoutMs = defaultBusyTimeoutMs
     , journalMode   = defaultJournalMode
+    , quotas        = defaultUserStorageQuotas
     }
 
 -- | テスト用のインメモリ SQLite ストレージ設定を生成する。
@@ -137,6 +209,7 @@ inMemoryStorageConfig = StorageConfig
     { target        = StorageMemory
     , busyTimeoutMs = defaultBusyTimeoutMs
     , journalMode   = defaultJournalMode
+    , quotas        = defaultUserStorageQuotas
     }
 
 -- | 接続中の SQLite に対して適用されている主要 PRAGMA 設定のスナップショット。
@@ -180,6 +253,10 @@ data StorageError
       -- ^ 指定されたセッションが存在しない、または期限切れである (HTTP 401 相当)
     | StorageValidationError !ValidationError
       -- ^ 永続化境界で検出したドメイン制約違反 (本文サイズ上限超過など)
+    | UserQuotaExceeded !Text
+      -- ^ ユーザー別の文書数・リビジョン数・総容量クォータを超過した (HTTP 413 相当)
+    | RewindMemoryLimitExceeded !DocumentId !Int64
+      -- ^ リビジョン巻き戻し時の累積差分読み込み量が安全上限を超過した (HTTP 413 相当)
     | UnsupportedSchemaVersion !Int !Int
       -- ^ 本バイナリが対応していないスキーマバージョンを検出した (検出値, 対応バージョン)
     | CorruptedData !Text
@@ -223,6 +300,14 @@ instance ToText StorageError where
         "Session not found or expired"
     toText (StorageValidationError err) =
         toText err
+    toText (UserQuotaExceeded detail) =
+        "Storage quota exceeded: " <> detail
+    toText (RewindMemoryLimitExceeded docId maxBytes) =
+        "Revision rewind memory limit exceeded for document "
+            <> toText docId
+            <> " (limit: "
+            <> Txt.pack (show maxBytes)
+            <> " bytes)"
     toText (UnsupportedSchemaVersion actual supported) =
         "Unsupported database schema version: "
             <> Txt.pack (show actual)
@@ -298,19 +383,29 @@ storageErrorToApiError err@SessionNotFound           = ApiError
     , message = toText err
     , field   = Nothing
     }
-storageErrorToApiError (StorageValidationError err)  =
+storageErrorToApiError (StorageValidationError err)    =
     validationErrorToApiError err
-storageErrorToApiError UnsupportedSchemaVersion{}    = ApiError
+storageErrorToApiError err@UserQuotaExceeded{}         = ApiError
+    { code    = ErrPayloadTooLarge
+    , message = toText err
+    , field   = Nothing
+    }
+storageErrorToApiError err@RewindMemoryLimitExceeded{} = ApiError
+    { code    = ErrPayloadTooLarge
+    , message = toText err
+    , field   = Nothing
+    }
+storageErrorToApiError UnsupportedSchemaVersion{}      = ApiError
     { code    = ErrInternalServer
     , message = "Internal server error"
     , field   = Nothing
     }
-storageErrorToApiError CorruptedData{}               = ApiError
+storageErrorToApiError CorruptedData{}                 = ApiError
     { code    = ErrInternalServer
     , message = "Internal server error"
     , field   = Nothing
     }
-storageErrorToApiError SqliteOperationError{}        = ApiError
+storageErrorToApiError SqliteOperationError{}          = ApiError
     { code    = ErrInternalServer
     , message = "Internal server error"
     , field   = Nothing

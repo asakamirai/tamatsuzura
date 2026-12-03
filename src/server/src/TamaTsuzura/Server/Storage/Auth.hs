@@ -83,13 +83,17 @@ module TamaTsuzura.Server.Storage.Auth
     , parseCanonicalIp
     , normalizeIpAddress
     , rateLimitIpBucket
+    , TrustedProxyRange
+    , parseTrustedProxyRange
+    , parseTrustedProxiesList
+    , ipMatchesTrustedProxy
     , purgeExpiredRateLimits
     , purgeExpiredRateLimitsAt
     ) where
 
 import           Control.Monad                     (forM_, when)
 import           Data.Bifunctor                    (first)
-import           Data.Bits                         (shiftL, shiftR, (.&.))
+import           Data.Bits                         (shiftL, shiftR, (.&.), (.|.))
 import qualified Data.Char                         as Char
 import           Data.Maybe                        (fromMaybe)
 import           Data.Text                         (Text)
@@ -97,7 +101,7 @@ import qualified Data.Text                         as Txt
 import           Data.Time.Clock                   (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
 import qualified Data.UUID                         as UUID
 import qualified Data.UUID.V4                      as UUID4
-import           Data.Word                         (Word16)
+import           Data.Word                         (Word16, Word32)
 import           Database.SQLite.Simple            (Only(..))
 import qualified Database.SQLite.Simple            as SQLite
 import           Numeric                           (readHex, showHex)
@@ -1638,22 +1642,147 @@ maskIpv6Groups prefixBits = zipWith maskGroup [0 :: Int ..]
                         in  word .&. mask
 
 parseStrictIpv4 :: Text -> Maybe Text
-parseStrictIpv4 txt = case Txt.splitOn "." txt of
+parseStrictIpv4 txt = do
+    (oa, ob, oc, od) <- parseStrictIpv4Octets txt
+    Just
+        ( Txt.pack (show oa)
+            <> "."
+            <> Txt.pack (show ob)
+            <> "."
+            <> Txt.pack (show oc)
+            <> "."
+            <> Txt.pack (show od)
+        )
+
+parseStrictIpv4Octets :: Text -> Maybe (Int, Int, Int, Int)
+parseStrictIpv4Octets txt = case Txt.splitOn "." txt of
     [a, b, c, d] -> do
         oa <- parseStrictIpv4Octet a
         ob <- parseStrictIpv4Octet b
         oc <- parseStrictIpv4Octet c
         od <- parseStrictIpv4Octet d
-        Just
-            ( Txt.pack (show oa)
-                <> "."
-                <> Txt.pack (show ob)
-                <> "."
-                <> Txt.pack (show oc)
-                <> "."
-                <> Txt.pack (show od)
-            )
+        Just (oa, ob, oc, od)
     _ -> Nothing
+
+ipv4OctetsToWord32 :: (Int, Int, Int, Int) -> Word32
+ipv4OctetsToWord32 (a, b, c, d) =
+    (fromIntegral a `shiftL` 24)
+        .|. (fromIntegral b `shiftL` 16)
+        .|. (fromIntegral c `shiftL` 8)
+        .|. fromIntegral d
+
+maskIpv4Word32 :: Int -> Word32 -> Word32
+maskIpv4Word32 bits w
+    | bits <= 0  = 0
+    | bits >= 32 = w
+    | otherwise  = w .&. shiftL (0xFFFFFFFF :: Word32) (32 - bits)
+
+-- | 信頼するリバースプロキシの IP アドレスまたは CIDR 範囲。
+-- @TAMATSUZURA_TRUSTED_PROXIES@ で指定されたプロキシからの接続のみ @X-Forwarded-*@ を信頼し、
+-- 多段プロキシ構成での右→左ストリップに用いる。
+data TrustedProxyRange
+    = TrustedIpv4 !Word32 !Int
+      -- ^ マスク済み IPv4 ネットワーク部とプレフィックス長 (0..32)
+    | TrustedIpv6 ![Word16] !Int
+      -- ^ マスク済み IPv6 8 グループとプレフィックス長 (0..128)
+    deriving (Eq, Show)
+
+-- | 単一の IP アドレスまたは CIDR 表記 (IPv4 / IPv6) を厳格にパースして 'TrustedProxyRange' を構築する。
+parseTrustedProxyRange :: Text -> Either Text TrustedProxyRange
+parseTrustedProxyRange raw =
+    let trimmed :: Text
+        trimmed = Txt.toLower (Txt.strip raw)
+    in  if Txt.null trimmed
+            then Left "Trusted proxy entry must not be empty"
+            else case Txt.splitOn "/" trimmed of
+                [addrPart] ->
+                    case parseStrictIpv4Octets addrPart of
+                        Just octets -> Right (TrustedIpv4 (ipv4OctetsToWord32 octets) 32)
+                        Nothing ->
+                            case parseIpv6Groups (stripOptionalBrackets addrPart) of
+                                Just [0, 0, 0, 0, 0, 0xFFFF, hi, lo] ->
+                                    Right (TrustedIpv4 (ipv4WordsToWord32 hi lo) 32)
+                                Just groups ->
+                                    Right (TrustedIpv6 groups 128)
+                                Nothing ->
+                                    Left ("Invalid trusted proxy IP address: " <> raw)
+                [addrPart, maskPart] ->
+                    case parseStrictIpv4Octets addrPart of
+                        Just octets ->
+                            case parsePrefixInt 0 32 maskPart of
+                                Just bits -> Right (TrustedIpv4 (maskIpv4Word32 bits (ipv4OctetsToWord32 octets)) bits)
+                                Nothing   -> Left ("Invalid IPv4 CIDR prefix length: " <> raw)
+                        Nothing ->
+                            case parseIpv6Groups (stripOptionalBrackets addrPart) of
+                                Just [0, 0, 0, 0, 0, 0xFFFF, hi, lo] ->
+                                    case parsePrefixInt 0 128 maskPart of
+                                        Just bits
+                                            | bits >= 96 ->
+                                                let v4Bits :: Int
+                                                    v4Bits = bits - 96
+                                                in  Right (TrustedIpv4 (maskIpv4Word32 v4Bits (ipv4WordsToWord32 hi lo)) v4Bits)
+                                            | otherwise ->
+                                                Right (TrustedIpv6 (maskIpv6Groups bits [0, 0, 0, 0, 0, 0xFFFF, hi, lo]) bits)
+                                        Nothing ->
+                                            Left ("Invalid IPv6 CIDR prefix length: " <> raw)
+                                Just groups ->
+                                    case parsePrefixInt 0 128 maskPart of
+                                        Just bits -> Right (TrustedIpv6 (maskIpv6Groups bits groups) bits)
+                                        Nothing   -> Left ("Invalid IPv6 CIDR prefix length: " <> raw)
+                                Nothing ->
+                                    Left ("Invalid trusted proxy CIDR entry: " <> raw)
+                _ -> Left ("Malformed trusted proxy CIDR entry: " <> raw)
+  where
+    stripOptionalBrackets :: Text -> Text
+    stripOptionalBrackets t = case Txt.stripPrefix "[" t of
+        Just rest -> fromMaybe t (Txt.stripSuffix "]" rest)
+        Nothing   -> t
+
+    ipv4WordsToWord32 :: Word16 -> Word16 -> Word32
+    ipv4WordsToWord32 hi lo = (fromIntegral hi `shiftL` 16) .|. fromIntegral lo
+
+    parsePrefixInt :: Int -> Int -> Text -> Maybe Int
+    parsePrefixInt minVal maxVal s
+        | Txt.null s || Txt.length s > 3 || not (Txt.all Char.isDigit s) = Nothing
+        | Txt.length s > 1 && Txt.isPrefixOf "0" s                       = Nothing
+        | otherwise = case readMaybe (Txt.unpack s) :: Maybe Int of
+            Just n | n >= minVal && n <= maxVal -> Just n
+            _                                   -> Nothing
+
+-- | カンマ区切りの信頼プロキシ一覧文字列をすべて検証して 'TrustedProxyRange' リストへ変換する。
+-- 空文字列・空白のみの場合は空リスト (未設定) を返す。
+parseTrustedProxiesList :: Text -> Either Text [TrustedProxyRange]
+parseTrustedProxiesList raw =
+    let trimmed :: Text
+        trimmed = Txt.strip raw
+    in  if Txt.null trimmed
+            then Right []
+            else traverse parseTrustedProxyRange (Txt.splitOn "," trimmed)
+
+-- | 正規化済み (または生) IP アドレスがいずれかの 'TrustedProxyRange' に含まれるかを判定する。
+-- @::ffff:a.b.c.d@ は IPv4 として照合するため、デュアルスタック環境のループバック／内部プロキシも一致する。
+ipMatchesTrustedProxy :: [TrustedProxyRange] -> Text -> Bool
+ipMatchesTrustedProxy ranges rawIp =
+    case parseCanonicalIp rawIp of
+        Nothing -> False
+        Just canonical ->
+            case parseStrictIpv4Octets canonical of
+                Just octets ->
+                    let addr32 :: Word32
+                        addr32 = ipv4OctetsToWord32 octets
+                    in  any (matchesV4 addr32) ranges
+                Nothing ->
+                    case parseIpv6Groups canonical of
+                        Just groups -> any (matchesV6 groups) ranges
+                        Nothing     -> False
+  where
+    matchesV4 :: Word32 -> TrustedProxyRange -> Bool
+    matchesV4 addr32 (TrustedIpv4 net bits) = maskIpv4Word32 bits addr32 == net
+    matchesV4 _      TrustedIpv6{}          = False
+
+    matchesV6 :: [Word16] -> TrustedProxyRange -> Bool
+    matchesV6 groups (TrustedIpv6 net bits) = maskIpv6Groups bits groups == net
+    matchesV6 _      TrustedIpv4{}          = False
 
 parseStrictIpv4Octet :: Text -> Maybe Int
 parseStrictIpv4Octet o

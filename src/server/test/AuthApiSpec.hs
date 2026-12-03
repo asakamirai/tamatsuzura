@@ -45,7 +45,7 @@ import           TamaTsuzura.Common.Auth
     )
 import           TamaTsuzura.Common.Document       (Document(..), DocumentSummary(..))
 import           TamaTsuzura.Common.Text           (ToText(..))
-import           TamaTsuzura.Server.App            (mkApplicationWithAuth)
+import           TamaTsuzura.Server.App            (mkApplicationWithAuth, mkCgiApplication)
 import           TamaTsuzura.Server.Auth.Cookie
     ( AuthConfig(..)
     , CookieSecureMode(..)
@@ -64,6 +64,7 @@ import           TamaTsuzura.Server.Auth.Cookie
     , maxCookieNameLength
     , mkCookieName
     , mkCookiePath
+    , mkPublicOrigin
     , parseCookieHeader
     , sessionCookieName
     )
@@ -76,14 +77,16 @@ import           TamaTsuzura.Server.Auth.Middleware
     ( authUserIdResponseHeaderName
     , csrfHeaderName
     , isRequestHttps
+    , isRequestHttpsWith
+    , resolveClientIpWith
     , shouldExtendSession
     , slidingExtensionThreshold
     , validateRequestOrigin
+    , validateRequestOriginWith
     )
+import           TamaTsuzura.Server.Config         (CgiConfig(..))
 import           TamaTsuzura.Server.Storage
     ( StorageConfig(..)
-    , StorageTarget(..)
-    , defaultJournalMode
     , defaultStorageConfig
     , mkBusyTimeoutMs
     , withStorage
@@ -94,6 +97,7 @@ import           TamaTsuzura.Server.Storage.Auth
     , defaultSessionTtlSeconds
     , mkMaxSessionsPerUser
     , mkSessionTtlSeconds
+    , parseTrustedProxiesList
     )
 import           Test.Hspec                        (Spec, describe, expectationFailure, it, shouldBe, shouldSatisfy)
 
@@ -294,6 +298,95 @@ originValidationSpec = describe "Origin / Referer / Sec-Fetch-Site / Proxy HTTPS
         validateRequestOrigin False (mkPost False [(Http.hHost, "notes.example.com"), (Http.hReferer, "http://notes.example.com/a"), (Http.hReferer, "http://notes.example.com/b")]) `shouldSatisfy` isForbidden
         validateRequestOrigin False (mkPost False [(Http.hHost, "notes.example.com"), ("Sec-Fetch-Site", "same-origin")]) `shouldBe` Right ()
         validateRequestOrigin False (mkPost False [(Http.hHost, "internal:8080"), ("X-Forwarded-Proto", "https"), ("X-Forwarded-Host", "notes.example.com"), ("Origin", "https://notes.example.com")]) `shouldSatisfy` isForbidden
+
+    it "enforces trustedProxies allowlist (fail-closed, multi-hop stripping, dual-stack ::ffff:) and explicit PublicOrigin override" $ do
+        proxies <- mustRight (parseTrustedProxiesList "127.0.0.1, 10.0.0.0/8, 2001:db8:1::/48")
+        pubOrig <- mustRight (mkPublicOrigin "https://notes.example.com")
+        let mkPost :: Http.RequestHeaders -> Wai.Request
+            mkPost hdrs =
+                (WaiTest.setPath WaiTest.defaultRequest "/api/documents")
+                    { Wai.requestMethod  = Http.methodPost
+                    , Wai.requestHeaders = hdrs
+                    }
+            reqMultiHop :: Wai.Request
+            reqMultiHop = mkPost
+                [ ("X-Forwarded-For", "198.51.100.7, 10.0.0.5")
+                , ("X-Forwarded-Proto", "https")
+                , ("X-Forwarded-Host", "notes.example.com")
+                , ("Origin", "https://notes.example.com")
+                ]
+
+        -- Multi-hop: direct peer 127.0.0.1 (trusted) -> strips 10.0.0.5 (trusted) -> selects 198.51.100.7
+        resolveClientIpWith True proxies (Just "127.0.0.1") reqMultiHop `shouldBe` "198.51.100.7"
+        -- Dual-stack ::ffff:127.0.0.1 matches IPv4 127.0.0.1 in trustedProxies
+        resolveClientIpWith True proxies (Just "::ffff:127.0.0.1") reqMultiHop `shouldBe` "198.51.100.7"
+        isRequestHttpsWith True proxies (Just "::ffff:127.0.0.1") reqMultiHop `shouldBe` True
+
+        -- Untrusted direct peer (203.0.113.9) -> fail-closed: ignores X-Forwarded-For and X-Forwarded-Proto
+        resolveClientIpWith True proxies (Just "203.0.113.9") reqMultiHop `shouldBe` "203.0.113.9"
+        isRequestHttpsWith True proxies (Just "203.0.113.9") reqMultiHop `shouldBe` False
+        validateRequestOriginWith True proxies Nothing (Just "203.0.113.9") reqMultiHop `shouldSatisfy` isForbidden
+
+        -- IPv6 trusted proxy peer works cleanly
+        resolveClientIpWith True proxies (Just "2001:db8:1::99") reqMultiHop `shouldBe` "198.51.100.7"
+
+        -- IPv4-mapped IPv6 CIDR (::ffff:10.0.0.0/104) matches both canonical IPv4 and ::ffff: peers; /0, /32, /128 work accurately
+        mappedProxies <- mustRight (parseTrustedProxiesList "::ffff:10.0.0.0/104")
+        resolveClientIpWith True mappedProxies (Just "10.0.0.5") reqMultiHop `shouldBe` "198.51.100.7"
+        resolveClientIpWith True mappedProxies (Just "::ffff:10.0.0.5") reqMultiHop `shouldBe` "198.51.100.7"
+        exactProxies <- mustRight (parseTrustedProxiesList "192.0.2.1/32, 2001:db8::9/128")
+        resolveClientIpWith True exactProxies (Just "192.0.2.1") reqMultiHop `shouldBe` "10.0.0.5"
+        resolveClientIpWith True exactProxies (Just "192.0.2.2") reqMultiHop `shouldBe` "192.0.2.2"
+        resolveClientIpWith True exactProxies (Just "2001:db8::9") reqMultiHop `shouldBe` "10.0.0.5"
+        resolveClientIpWith True exactProxies (Just "2001:db8::a") reqMultiHop `shouldBe` "2001:db8::a"
+
+        -- Warp remoteHost fallback (mCgiRemoteAddr = Nothing; defaultRequest has SockAddrInet 0 0 -> 0.0.0.0)
+        anyV4Proxy <- mustRight (parseTrustedProxiesList "0.0.0.0/0")
+        resolveClientIpWith True anyV4Proxy Nothing reqMultiHop `shouldBe` "198.51.100.7"
+        resolveClientIpWith True proxies Nothing reqMultiHop `shouldBe` "0.0.0.0"
+
+        -- Explicit PublicOrigin overrides spoofed Host / X-Forwarded-Host headers
+        let spoofedReq :: Wai.Request
+            spoofedReq = mkPost
+                [ (Http.hHost, "evil.example")
+                , ("X-Forwarded-Host", "evil.example")
+                , ("X-Forwarded-Proto", "http")
+                , ("Origin", "https://notes.example.com")
+                ]
+            wrongOriginReq :: Wai.Request
+            wrongOriginReq = mkPost
+                [ (Http.hHost, "evil.example")
+                , ("Origin", "http://evil.example")
+                ]
+        validateRequestOriginWith False [] (Just pubOrig) Nothing spoofedReq `shouldBe` Right ()
+        validateRequestOriginWith False [] (Just pubOrig) Nothing wrongOriginReq `shouldSatisfy` isForbidden
+
+    it "uses CGI REMOTE_ADDR (including IPv6) for rate-limit IP bucketing in mkCgiApplication" $
+        withTempDbPath "cgi-remote-addr.sqlite3" $ \ dbPath -> do
+            let cgiCfg :: CgiConfig
+                cgiCfg = CgiConfig
+                    { storage    = defaultStorageConfig dbPath
+                    , scriptName = Nothing
+                    , isHttps    = True
+                    , remoteAddr = Just "2001:db8:cafe:1::a"
+                    , auth       = defaultFastAuthConfig { trustProxyHeaders = False }
+                    }
+                app1 :: Wai.Application
+                app1 = mkCgiApplication cgiCfg
+
+                app2 :: Wai.Application
+                app2 = mkCgiApplication cgiCfg { remoteAddr = Just "2001:db8:cafe:1::b" }
+
+                badLogin :: LazyBS.ByteString
+                badLogin = "{\"username\":\"cgi_ipv6_target\",\"password\":\"wrong-pass-123\"}"
+
+            -- 5 failures from 2001:db8:cafe:1::a lock the /64 bucket; 6th from ::b in same /64 gets 429
+            mapM_ (\ _ -> do
+                r <- sendRequest app1 Http.methodPost "/api/auth/login" [] (Just badLogin)
+                assertStatusCode 401 r
+                ) ([1 .. 5] :: [Int])
+            resLocked <- sendRequest app2 Http.methodPost "/api/auth/login" [] (Just badLogin)
+            assertStatusCode 429 resLocked
 
 authLifecycleSpec :: Spec
 authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /logout)" $ do
@@ -618,11 +711,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             takeMVar lockAcquired
             zeroTimeout <- mustRight (mkBusyTimeoutMs 0)
             let zeroTimeoutApp :: Wai.Application
-                zeroTimeoutApp = mkApplicationWithAuth defaultFastAuthConfig StorageConfig
-                    { target        = StorageFile dbPath
-                    , busyTimeoutMs = zeroTimeout
-                    , journalMode   = defaultJournalMode
-                    }
+                zeroTimeoutApp = mkApplicationWithAuth defaultFastAuthConfig (defaultStorageConfig dbPath) { busyTimeoutMs = zeroTimeout }
             resMeLocked <- sendRequest zeroTimeoutApp Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1New)] Nothing
             putMVar releaseLock ()
             takeMVar lockDone
@@ -1180,11 +1269,7 @@ walNonBlockingMeSpec = describe "CGI/WAL non-blocking read on authenticated GET 
 
             zeroTimeout <- mustRight (mkBusyTimeoutMs 0)
             let noWaitCfg :: StorageConfig
-                noWaitCfg = StorageConfig
-                    { target        = StorageFile dbPath
-                    , busyTimeoutMs = zeroTimeout
-                    , journalMode   = defaultJournalMode
-                    }
+                noWaitCfg = (defaultStorageConfig dbPath) { busyTimeoutMs = zeroTimeout }
 
                 noWaitApp :: Wai.Application
                 noWaitApp = mkApplicationWithAuth defaultFastAuthConfig noWaitCfg

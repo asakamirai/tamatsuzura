@@ -14,9 +14,13 @@ module TamaTsuzura.Server.Config
     , envDbPath
     , envDbBusyTimeoutMs
     , envSqliteJournalMode
+    , envMaxDocumentsPerUser
+    , envMaxRevisionsPerDocument
+    , envMaxUserStorageBytes
     , envPort
     , envBindHost
     , envScriptName
+    , envRemoteAddr
     , envStaticDir
     , envAllowRegistration
     , envSessionTtlSeconds
@@ -26,6 +30,8 @@ module TamaTsuzura.Server.Config
     , envCookieName
     , envCookiePath
     , envTrustProxyHeaders
+    , envTrustedProxies
+    , envPublicOrigin
     , envHstsIncludeSubDomains
     , envHttps
     , envRequestScheme
@@ -40,6 +46,7 @@ module TamaTsuzura.Server.Config
     , warpUsageText
     , resolveStorageConfig
     , resolveStorageConfigWithJournal
+    , resolveStorageQuotas
     , resolveRateLimitIpv6PrefixBits
     , resolveAuthConfig
     , resolveWarpConfig
@@ -50,6 +57,7 @@ module TamaTsuzura.Server.Config
 
 import           Control.Exception                (IOException, try)
 import qualified Data.Char                        as Char
+import           Data.Int                         (Int64)
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
 import qualified System.Environment               as Env
@@ -60,6 +68,7 @@ import           TamaTsuzura.Server.Auth.Cookie
     , CookieName
     , CookiePath
     , CookieSecureMode(..)
+    , PublicOrigin
     , RegistrationPolicy(..)
     , cookieNameText
     , defaultAuthConfig
@@ -67,12 +76,14 @@ import           TamaTsuzura.Server.Auth.Cookie
     , defaultSessionCookieName
     , mkCookieName
     , mkCookiePath
+    , mkPublicOrigin
     )
 import           TamaTsuzura.Server.Auth.Crypto   (defaultPasswordHashParams)
 import           TamaTsuzura.Server.Storage.Auth
     ( Ipv6RateLimitPrefixBits
     , MaxSessionsPerUser
     , SessionTtlSeconds
+    , TrustedProxyRange
     , defaultIpv6RateLimitPrefixBits
     , defaultMaxSessionsPerUser
     , defaultSessionTtlSeconds
@@ -85,16 +96,27 @@ import           TamaTsuzura.Server.Storage.Auth
     , mkIpv6RateLimitPrefixBits
     , mkMaxSessionsPerUser
     , mkSessionTtlSeconds
+    , parseCanonicalIp
+    , parseTrustedProxiesList
     )
 import           TamaTsuzura.Server.Storage.Types
     ( BusyTimeoutMs
     , JournalMode(..)
     , StorageConfig(..)
     , StorageTarget(..)
+    , UserStorageQuotas(..)
     , defaultBusyTimeoutMs
     , defaultJournalMode
+    , defaultUserStorageQuotas
     , maxBusyTimeoutMs
+    , maxDocumentsPerUserLimit
+    , maxRevisionsPerDocumentLimit
+    , maxUserStorageBytesLimit
+    , minDocumentsPerUser
+    , minRevisionsPerDocument
+    , minUserStorageBytes
     , mkBusyTimeoutMs
+    , mkUserStorageQuotas
     , parseJournalMode
     )
 import           Text.Read                        (readMaybe)
@@ -136,6 +158,18 @@ envDbBusyTimeoutMs = "TAMATSUZURA_DB_BUSY_TIMEOUT_MS"
 envSqliteJournalMode :: String
 envSqliteJournalMode = "TAMATSUZURA_SQLITE_JOURNAL_MODE"
 
+-- | 1 ユーザーあたりの最大文書数 (既定 5,000) を指定する環境変数名。
+envMaxDocumentsPerUser :: String
+envMaxDocumentsPerUser = "TAMATSUZURA_MAX_DOCUMENTS_PER_USER"
+
+-- | 1 文書あたりの最大リビジョン数 (既定 5,000) を指定する環境変数名。
+envMaxRevisionsPerDocument :: String
+envMaxRevisionsPerDocument = "TAMATSUZURA_MAX_REVISIONS_PER_DOCUMENT"
+
+-- | 1 ユーザーあたりの合計保存バイト数上限 (既定 256 MiB) を指定する環境変数名。
+envMaxUserStorageBytes :: String
+envMaxUserStorageBytes = "TAMATSUZURA_MAX_USER_STORAGE_BYTES"
+
 -- | Warp サーバの待受ポートを指定する環境変数名。
 envPort :: String
 envPort = "PORT"
@@ -152,6 +186,10 @@ defaultBindHost = "127.0.0.1"
 -- | CGI/1.1 のスクリプトマウントパスを示す標準環境変数名。
 envScriptName :: String
 envScriptName = "SCRIPT_NAME"
+
+-- | CGI/1.1 の接続元ピア IP アドレスを示す標準環境変数名 (IPv6 を含む正確なピア IP 解決に利用)。
+envRemoteAddr :: String
+envRemoteAddr = "REMOTE_ADDR"
 
 -- | Warp 開発サーバの静的アセット配信ディレクトリを指定する環境変数名。
 envStaticDir :: String
@@ -188,6 +226,14 @@ envCookiePath = "TAMATSUZURA_COOKIE_PATH"
 -- | リバースプロキシの @X-Forwarded-Proto@ / @X-Forwarded-Host@ / @X-Forwarded-Port@ / @X-Forwarded-For@ を信頼するか (@true@ / @false@、既定 @false@) を指定する環境変数名。
 envTrustProxyHeaders :: String
 envTrustProxyHeaders = "TAMATSUZURA_TRUST_PROXY_HEADERS"
+
+-- | 信頼するリバースプロキシの IP/CIDR カンマ区切り許可リストを指定する環境変数名。
+envTrustedProxies :: String
+envTrustedProxies = "TAMATSUZURA_TRUSTED_PROXIES"
+
+-- | 明示的な公開オリジン (@http(s)://host[:port]@) を指定する環境変数名 (@Origin@/@Referer@ 検証の正本)。
+envPublicOrigin :: String
+envPublicOrigin = "TAMATSUZURA_PUBLIC_ORIGIN"
 
 -- | HSTS ヘッダへ @includeSubDomains@ を付与するか (@true@ / @false@、既定 @false@) を指定する環境変数名。
 envHstsIncludeSubDomains :: String
@@ -247,6 +293,8 @@ data WarpConfig = WarpConfig
 data CgiConfig = CgiConfig
     { scriptName :: !(Maybe Text)
       -- ^ CGI @SCRIPT_NAME@ の値 (例: @"/api"@ または @"/cgi-bin/tamatsuzura.cgi"@)
+    , remoteAddr :: !(Maybe Text)
+      -- ^ CGI @REMOTE_ADDR@ を厳格正規化したピア IP (IPv4 / RFC 5952 IPv6)
     , isHttps    :: !Bool
       -- ^ CGI 環境変数 (@HTTPS=on@ / @HTTPS=1@ / @REQUEST_SCHEME=https@) から判定した HTTPS 状態
     , storage    :: !StorageConfig
@@ -329,6 +377,7 @@ resolveStorageConfigWithJournal mRawDbPath mRawTimeout mRawJournal =
                             { target        = StorageFile osPath
                             , busyTimeoutMs = timeout
                             , journalMode   = jMode
+                            , quotas        = defaultUserStorageQuotas
                             }
   where
     resolvePathString :: Maybe String -> Either Text String
@@ -344,6 +393,50 @@ resolveStorageConfigWithJournal mRawDbPath mRawTimeout mRawJournal =
     resolveJournal :: Maybe String -> Either Text JournalMode
     resolveJournal Nothing    = Right defaultJournalMode
     resolveJournal (Just raw) = parseJournalMode (Txt.pack raw)
+
+-- | 環境変数一覧からユーザー別ストレージクォータ ('UserStorageQuotas') を解決する。
+resolveStorageQuotas :: [(String, String)] -> Either Text UserStorageQuotas
+resolveStorageQuotas envList = do
+    maxDocs  <- parseBoundedInt envMaxDocumentsPerUser defaultUserStorageQuotas.maxDocumentsPerUser minDocumentsPerUser maxDocumentsPerUserLimit (lookup envMaxDocumentsPerUser envList)
+    maxRevs  <- parseBoundedInt envMaxRevisionsPerDocument defaultUserStorageQuotas.maxRevisionsPerDocument minRevisionsPerDocument maxRevisionsPerDocumentLimit (lookup envMaxRevisionsPerDocument envList)
+    maxBytes <- parseBoundedInt64 envMaxUserStorageBytes defaultUserStorageQuotas.maxTotalStorageBytesPerUser minUserStorageBytes maxUserStorageBytesLimit (lookup envMaxUserStorageBytes envList)
+    mkUserStorageQuotas maxDocs maxRevs maxBytes
+  where
+    parseBoundedInt :: String -> Int -> Int -> Int -> Maybe String -> Either Text Int
+    parseBoundedInt _       defVal _      _      Nothing    = Right defVal
+    parseBoundedInt varName _      minVal maxVal (Just raw) =
+        case parseStrictInteger raw of
+            Nothing -> Left ("Invalid " <> Txt.pack varName <> " value: " <> Txt.pack raw)
+            Just n
+                | n < toInteger minVal || n > toInteger maxVal ->
+                    Left
+                        ( Txt.pack varName
+                            <> " must be between "
+                            <> Txt.pack (show minVal)
+                            <> " and "
+                            <> Txt.pack (show maxVal)
+                            <> ", got "
+                            <> Txt.pack raw
+                        )
+                | otherwise -> Right (fromInteger n)
+
+    parseBoundedInt64 :: String -> Int64 -> Int64 -> Int64 -> Maybe String -> Either Text Int64
+    parseBoundedInt64 _       defVal _      _      Nothing    = Right defVal
+    parseBoundedInt64 varName _      minVal maxVal (Just raw) =
+        case parseStrictInteger raw of
+            Nothing -> Left ("Invalid " <> Txt.pack varName <> " value: " <> Txt.pack raw)
+            Just n
+                | n < toInteger minVal || n > toInteger maxVal ->
+                    Left
+                        ( Txt.pack varName
+                            <> " must be between "
+                            <> Txt.pack (show minVal)
+                            <> " and "
+                            <> Txt.pack (show maxVal)
+                            <> ", got "
+                            <> Txt.pack raw
+                        )
+                | otherwise -> Right (fromInteger n)
 
 -- | 環境変数文字列から IPv6 レート制限プレフィックス長 ('Ipv6RateLimitPrefixBits') を解決する。
 -- 未指定時は安全な既定値 ('defaultIpv6RateLimitPrefixBits' = @/64@) を返す。
@@ -379,6 +472,8 @@ resolveAuthConfig envList = do
     ckPath      <- resolveCookiePath (lookup envCookiePath envList)
     validateCookiePrefixCompatibility secMode ckName ckPath
     trustHdrs   <- resolveTrustProxy (lookup envTrustProxyHeaders envList)
+    proxies     <- resolveTrustedProxies (lookup envTrustedProxies envList)
+    pubOrigin   <- resolvePublicOrigin (lookup envPublicOrigin envList)
     hstsSub     <- resolveHstsSubDomains (lookup envHstsIncludeSubDomains envList)
     Right AuthConfig
         { registrationPolicy      = regPolicy
@@ -390,6 +485,8 @@ resolveAuthConfig envList = do
         , cookiePath              = ckPath
         , passwordHashParams      = defaultPasswordHashParams
         , trustProxyHeaders       = trustHdrs
+        , trustedProxies          = proxies
+        , publicOrigin            = pubOrigin
         , hstsIncludeSubDomains   = hstsSub
         }
   where
@@ -488,6 +585,22 @@ resolveAuthConfig envList = do
     resolveTrustProxy Nothing    = Right defaultAuthConfig.trustProxyHeaders
     resolveTrustProxy (Just raw) = parseBoolEnv envTrustProxyHeaders raw
 
+    resolveTrustedProxies :: Maybe String -> Either Text [TrustedProxyRange]
+    resolveTrustedProxies Nothing    = Right []
+    resolveTrustedProxies (Just raw) =
+        case parseTrustedProxiesList (Txt.pack raw) of
+            Right ranges -> Right ranges
+            Left err     -> Left ("Invalid " <> Txt.pack envTrustedProxies <> " value: " <> err)
+
+    resolvePublicOrigin :: Maybe String -> Either Text (Maybe PublicOrigin)
+    resolvePublicOrigin Nothing = Right Nothing
+    resolvePublicOrigin (Just raw)
+        | Txt.null (Txt.strip (Txt.pack raw)) = Right Nothing
+        | otherwise =
+            case mkPublicOrigin (Txt.pack raw) of
+                Right origin -> Right (Just origin)
+                Left err     -> Left ("Invalid " <> Txt.pack envPublicOrigin <> " value: " <> err)
+
     resolveHstsSubDomains :: Maybe String -> Either Text Bool
     resolveHstsSubDomains Nothing    = Right defaultAuthConfig.hstsIncludeSubDomains
     resolveHstsSubDomains (Just raw) = parseBoolEnv envHstsIncludeSubDomains raw
@@ -519,9 +632,10 @@ resolveWarpConfig args envList =
 
                                 mJournal :: Maybe String
                                 mJournal = lookup envSqliteJournalMode envList
-                            case resolveBindHost rawOpts.rawBindHost (lookup envBindHost envList) of
-                                Left err -> pure (Left err)
-                                Right bindHostVal -> do
+                            case (resolveBindHost rawOpts.rawBindHost (lookup envBindHost envList), resolveStorageQuotas envList) of
+                                (Left err, _) -> pure (Left err)
+                                (_, Left err) -> pure (Left err)
+                                (Right bindHostVal, Right quotasCfg) -> do
                                     eStorage <- resolveStorageConfigWithJournal mDbPath mTimeout mJournal
                                     case eStorage of
                                         Left err         -> pure (Left err)
@@ -531,7 +645,7 @@ resolveWarpConfig args envList =
                                                 (\ mDir -> WarpConfig
                                                     { port      = port
                                                     , bindHost  = bindHostVal
-                                                    , storage   = storageCfg
+                                                    , storage   = storageCfg { quotas = quotasCfg }
                                                     , staticDir = mDir
                                                     , auth      = authCfg
                                                     }
@@ -567,9 +681,10 @@ resolveWarpConfig args envList =
 -- | CGI 環境変数一覧から CGI 実行設定を解決する。
 resolveCgiConfig :: [(String, String)] -> IO (Either Text CgiConfig)
 resolveCgiConfig envList =
-    case resolveAuthConfig envList of
-        Left err -> pure (Left err)
-        Right authCfg -> do
+    case (resolveAuthConfig envList, resolveStorageQuotas envList) of
+        (Left err, _) -> pure (Left err)
+        (_, Left err) -> pure (Left err)
+        (Right authCfg, Right quotasCfg) -> do
             let mDbPath :: Maybe String
                 mDbPath = lookup envDbPath envList
 
@@ -582,14 +697,18 @@ resolveCgiConfig envList =
                 mScriptName :: Maybe Text
                 mScriptName = fmap Txt.pack (lookup envScriptName envList)
 
+                mRemoteAddr :: Maybe Text
+                mRemoteAddr = lookup envRemoteAddr envList >>= parseCanonicalIp . Txt.pack
+
                 httpsFlag :: Bool
                 httpsFlag = detectCgiHttps envList
             eStorage <- resolveStorageConfigWithJournal mDbPath mTimeout mJournal
             pure $ fmap
                 (\ storageCfg -> CgiConfig
                     { scriptName = mScriptName
+                    , remoteAddr = mRemoteAddr
                     , isHttps    = httpsFlag
-                    , storage    = storageCfg
+                    , storage    = storageCfg { quotas = quotasCfg }
                     , auth       = authCfg
                     }
                 )

@@ -7,6 +7,8 @@ module TamaTsuzura.Server.Storage.Revision
     ( -- * コンテンツハッシュ・チェックポイント定数
       computeRevisionContentHash
     , revisionCheckpointInterval
+    , maxDiffBytesWithoutCheckpoint
+    , maxRewindTotalDiffBytes
       -- * トランザクション外事前計算とトランザクション内リビジョン操作 (内部共有)
     , PreparedRevision(..)
     , prepareNextRevision
@@ -28,9 +30,11 @@ import           Data.Bifunctor                    (first)
 import           Data.ByteArray.Encoding           (Base(..))
 import qualified Data.ByteArray.Encoding           as BAEnc
 import           Data.ByteString                   (ByteString)
+import           Data.Int                          (Int64)
 import           Data.Text                         (Text)
 import qualified Data.Text                         as Txt
 import qualified Data.Text.Encoding                as TxtEnc
+import qualified Data.Text.Foreign                 as TxtForeign
 import           Data.Time.Clock                   (UTCTime)
 import qualified Data.UUID                         as UUID
 import qualified Data.UUID.V4                      as UUID4
@@ -95,6 +99,17 @@ type CurrentDocMetaRow = (Text, Int)
 -- 過去版再構成時の差分逆適用回数を最大 @revisionCheckpointInterval - 1@ 回へ抑える。
 revisionCheckpointInterval :: Int
 revisionCheckpointInterval = 20
+
+-- | チェックポイント無しで許容する単一差分サイズ閾値 (64 KiB)。
+-- 差分バイト長が本文サイズおよび本閾値の双方を上回る大規模書き換え時は、
+-- 連続した巨大差分チェーンによる巻き戻し OOM を防ぐため自動的にチェックポイントを保存する。
+maxDiffBytesWithoutCheckpoint :: Int
+maxDiffBytesWithoutCheckpoint = 64 * 1024
+
+-- | 単一リクエストの過去リビジョン巻き戻しで読み込みを許容する累積差分バイト数上限 (32 MiB)。
+-- レガシー DB 等に巨大な差分チェーンが存在しても、読み込み途中で安全に打ち切って OOM を防ぐ。
+maxRewindTotalDiffBytes :: Int64
+maxRewindTotalDiffBytes = 32 * 1024 * 1024
 
 -- | SQLite 書き込みロック外で事前計算した次リビジョン挿入用データ。
 data PreparedRevision = PreparedRevision
@@ -190,13 +205,23 @@ prepareNextRevision currentRev oldBody newTitle newFormat newBody =
 
                         rawNewBody :: Text
                         rawNewBody = toText newBody
+                    bodyDiff <- evaluate (generateUnifiedDiff (toText oldBody) rawNewBody)
+                    let diffBytes :: Int
+                        diffBytes = TxtForeign.lengthWord8 (toText bodyDiff)
+
+                        bodyBytes :: Int
+                        bodyBytes = TxtForeign.lengthWord8 rawNewBody
+
+                        needsCheckpoint :: Bool
+                        needsCheckpoint =
+                            revisionNumberValue nextRev `mod` revisionCheckpointInterval == 0
+                                || (diffBytes > bodyBytes && diffBytes > maxDiffBytesWithoutCheckpoint)
 
                         snapBody :: Maybe Text
                         snapBody
-                            | revisionNumberValue nextRev `mod` revisionCheckpointInterval == 0 = Just rawNewBody
-                            | otherwise                                                         = Nothing
-                    bodyDiff <- evaluate (generateUnifiedDiff (toText oldBody) rawNewBody)
-                    _ <- evaluate (Txt.length (toText bodyDiff))
+                            | needsCheckpoint = Just rawNewBody
+                            | otherwise       = Nothing
+                    _ <- evaluate diffBytes
                     pure $ Right PreparedRevision
                         { revId        = revId
                         , nextRev      = nextRev
@@ -576,46 +601,55 @@ rewindBodyToRevisionInTx conn docId currentBody currentRev targetRev
                 <> " is not older than current r"
                 <> toText currentRev
             )
-    | otherwise = do
-        diffRows <- SQLite.query
-            conn
-            "SELECT revision, diff\
-            \ FROM document_revisions\
-            \ WHERE document_id = ? AND revision > ? AND revision <= ?\
-            \ ORDER BY revision DESC"
-            (toText docId, revisionNumberValue targetRev, revisionNumberValue currentRev)
-            :: IO [(Int, Text)]
-        let expectedRevNums :: [Int]
-            expectedRevNums = [revisionNumberValue currentRev, revisionNumberValue currentRev - 1 .. revisionNumberValue targetRev + 1]
-        pure (applyChain (toText currentBody) expectedRevNums diffRows)
+    | otherwise =
+        stepRewind (toText currentBody) 0 [revisionNumberValue currentRev, revisionNumberValue currentRev - 1 .. revisionNumberValue targetRev + 1]
   where
-    applyChain :: Text -> [Int] -> [(Int, Text)] -> Either StorageError DocumentBody
-    applyChain !accBody [] [] = Right (DocumentBody accBody)
-    applyChain !accBody (expectedRev : restExpected) ((actualRev, rawDiff) : restRows)
-        | actualRev /= expectedRev =
-            Left $ CorruptedData
-                ( "Missing or out-of-order revision in diff chain for "
-                    <> toText docId
-                    <> ": expected r"
-                    <> Txt.pack (show expectedRev)
-                    <> ", got r"
-                    <> Txt.pack (show actualRev)
-                )
-        | otherwise =
-            case applyUnifiedDiffReverse accBody (UnifiedDiff rawDiff) of
-                Left diffErr ->
-                    Left $ CorruptedData
-                        ( "Failed to reverse-apply diff for "
-                            <> toText docId
-                            <> "@r"
-                            <> Txt.pack (show actualRev)
-                            <> ": "
-                            <> toText diffErr
-                        )
-                Right prevBody ->
-                    applyChain prevBody restExpected restRows
-    applyChain _ _ _ =
-        Left (CorruptedData ("Incomplete revision diff chain for document: " <> toText docId))
+    -- 全世代の diff を一括メモリ展開せず 1 リビジョンずつ読み込み・逆適用し、
+    -- 累積差分バイト数が maxRewindTotalDiffBytes を超えた時点で即座に中断して OOM を防ぐ。
+    stepRewind :: Text -> Int64 -> [Int] -> IO (Either StorageError DocumentBody)
+    stepRewind !accBody !_accBytes [] =
+        pure (Right (DocumentBody accBody))
+    stepRewind !accBody !accBytes (expectedRev : restExpected) = do
+        let remainingBudget :: Int64
+            remainingBudget = max 0 (maxRewindTotalDiffBytes - accBytes)
+        rows <- SQLite.query
+            conn
+            "SELECT LENGTH(CAST(diff AS BLOB)), CASE WHEN LENGTH(CAST(diff AS BLOB)) <= ? THEN diff ELSE NULL END\
+            \ FROM document_revisions WHERE document_id = ? AND revision = ?"
+            (remainingBudget, toText docId, expectedRev)
+            :: IO [(Int64, Maybe Text)]
+        case rows of
+            [] ->
+                pure $ Left $ CorruptedData
+                    ( "Missing revision in diff chain for "
+                        <> toText docId
+                        <> ": expected r"
+                        <> Txt.pack (show expectedRev)
+                    )
+            [(diffBytes, mRawDiff)] ->
+                let nextAccBytes :: Int64
+                    nextAccBytes = accBytes + diffBytes
+                in  case mRawDiff of
+                        Nothing ->
+                            pure (Left (RewindMemoryLimitExceeded docId maxRewindTotalDiffBytes))
+                        Just rawDiff
+                            | nextAccBytes > maxRewindTotalDiffBytes ->
+                                pure (Left (RewindMemoryLimitExceeded docId maxRewindTotalDiffBytes))
+                            | otherwise ->
+                                case applyUnifiedDiffReverse accBody (UnifiedDiff rawDiff) of
+                                    Left diffErr ->
+                                        pure $ Left $ CorruptedData
+                                            ( "Failed to reverse-apply diff for "
+                                                <> toText docId
+                                                <> "@r"
+                                                <> Txt.pack (show expectedRev)
+                                                <> ": "
+                                                <> toText diffErr
+                                            )
+                                    Right prevBody ->
+                                        stepRewind prevBody nextAccBytes restExpected
+            _ ->
+                pure (Left (CorruptedData ("Duplicate revision r" <> Txt.pack (show expectedRev) <> " for document: " <> toText docId)))
 
 decodeRevisionSummaryRow :: RevisionSummaryRow -> Either StorageError RevisionSummary
 decodeRevisionSummaryRow (rawId, rawDocId, rawRev, mRawParentId, rawTitle, rawFormat, rawHash, rawCreatedAt) = do

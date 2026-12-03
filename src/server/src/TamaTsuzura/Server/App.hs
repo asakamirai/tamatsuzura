@@ -7,6 +7,8 @@
 module TamaTsuzura.Server.App
     ( -- * WAI アプリケーション構築
       maxRawRequestBodyBytes
+    , maxJsonNestingDepth
+    , validateJsonNestingDepth
     , mkApplication
     , mkApplicationWithAuth
     , mkWarpApplication
@@ -40,6 +42,7 @@ import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
 import qualified Data.Text.Encoding               as TxtEnc
 import qualified Data.Text.IO                     as TxtIO
+import           Data.Word                        (Word8)
 import qualified Network.HTTP.Types               as Http
 import qualified Network.Wai                      as Wai
 import           Servant
@@ -135,8 +138,8 @@ import           TamaTsuzura.Server.Auth.Middleware
     , csrfSessionAuthHandlerWithRunner
     , noStoreCacheMiddleware
     , normalizeCookieHeadersMiddleware
-    , normalizeRequestSecurityMiddleware
-    , originCheckMiddleware
+    , normalizeRequestSecurityMiddlewareWith
+    , originCheckMiddlewareWith
     , securityHeadersMiddleware
     , securityHeadersMiddlewareWith
     , sessionAuthHandlerWithRunner
@@ -207,10 +210,77 @@ loginUserFailureThreshold = 20
 pwChangeUserFailureThreshold :: Int
 pwChangeUserFailureThreshold = 10
 
+-- | JSON リクエストボディの最大ネスト深度上限 (16 階層)。
+-- Aeson の AST 構築前に過大な配列／オブジェクト入れ子によるメモリ増幅 DoS を遮断する。
+maxJsonNestingDepth :: Int
+maxJsonNestingDepth = 16
+
+data JsonDepthScanState = JsonDepthScanState
+    { inString :: !Bool
+    , escaped  :: !Bool
+    , depth    :: !Int
+    }
+
+initialJsonDepthScanState :: JsonDepthScanState
+initialJsonDepthScanState = JsonDepthScanState
+    { inString = False
+    , escaped  = False
+    , depth    = 0
+    }
+
+-- | JSON バイト列のネスト深度が @maxDepth@ 以下であることを軽量スキャナで事前検証する。
+validateJsonNestingDepth :: Int -> ByteString -> Either Text ()
+validateJsonNestingDepth maxDepth bs =
+    case stepJsonDepthChunk maxDepth initialJsonDepthScanState bs of
+        Left err -> Left err
+        Right _  -> Right ()
+
+stepJsonDepthChunk :: Int -> JsonDepthScanState -> ByteString -> Either Text JsonDepthScanState
+stepJsonDepthChunk maxDepth initState bs =
+    go initState 0
+  where
+    len :: Int
+    len = BS.length bs
+
+    go :: JsonDepthScanState -> Int -> Either Text JsonDepthScanState
+    go !st !idx
+        | idx >= len = Right st
+        | otherwise  =
+            let byte :: Word8
+                byte = BS.index bs idx
+            in  if st.inString
+                    then
+                        if st.escaped
+                            then go st { escaped = False } (idx + 1)
+                            else case byte of
+                                92 -> go st { escaped = True } (idx + 1)   -- '\\'
+                                34 -> go st { inString = False } (idx + 1) -- '"'
+                                _  -> go st (idx + 1)
+                    else case byte of
+                        34  -> go st { inString = True } (idx + 1) -- '"'
+                        91  -> enterContainer st (idx + 1)         -- '['
+                        123 -> enterContainer st (idx + 1)         -- '{'
+                        93  -> go st { depth = max 0 (st.depth - 1) } (idx + 1) -- ']'
+                        125 -> go st { depth = max 0 (st.depth - 1) } (idx + 1) -- '}'
+                        _   -> go st (idx + 1)
+
+    enterContainer :: JsonDepthScanState -> Int -> Either Text JsonDepthScanState
+    enterContainer st nextIdx =
+        let nextDepth :: Int
+            nextDepth = st.depth + 1
+        in  if nextDepth > maxDepth
+                then Left ("JSON nesting depth exceeds maximum allowed limit (" <> Txt.pack (show maxDepth) <> ")")
+                else go st { depth = nextDepth } nextIdx
+
 data RequestBodyTooLarge = RequestBodyTooLarge
     deriving (Show)
 
 instance Exception RequestBodyTooLarge
+
+newtype JsonNestingTooDeep = JsonNestingTooDeep Text
+    deriving (Show)
+
+instance Exception JsonNestingTooDeep
 
 -- | 既定の 'defaultAuthConfig' と指定した 'StorageConfig' を用いて
 -- CGI と Warp の双方で共有される完全ステートレスな WAI / Servant アプリケーションを構築する。
@@ -222,15 +292,18 @@ mkApplication = mkApplicationWithAuth defaultAuthConfig
 -- 1 HTTP リクエスト単位で単一の SQLite 接続を遅延初期化・共有 ('withRequestStorage') し、
 -- 認証とハンドラ・スライディングセッション延長間での多重 open/close を解消する。
 mkApplicationWithAuth :: AuthConfig -> StorageConfig -> Wai.Application
-mkApplicationWithAuth authCfg storageCfg =
-    normalizeRequestSecurityMiddleware authCfg.trustProxyHeaders
+mkApplicationWithAuth = mkApplicationWithAuthAndPeer Nothing
+
+mkApplicationWithAuthAndPeer :: Maybe Text -> AuthConfig -> StorageConfig -> Wai.Application
+mkApplicationWithAuthAndPeer mCgiRemoteAddr authCfg storageCfg =
+    normalizeRequestSecurityMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies mCgiRemoteAddr
         . securityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
         . noStoreCacheMiddleware
         . catchUncaughtExceptionsMiddleware
-        . limitRequestBodyMiddleware maxRawRequestBodyBytes maxAuthRequestBodyBytes
+        . limitRequestBodyMiddleware maxRawRequestBodyBytes maxAuthRequestBodyBytes maxJsonNestingDepth
         . normalizeErrorResponseMiddleware
         . normalizeCookieHeadersMiddleware
-        . originCheckMiddleware authCfg.trustProxyHeaders
+        . originCheckMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies authCfg.publicOrigin mCgiRemoteAddr
         $ \ req respond ->
             withRequestStorage storageCfg $ \ storageRunner -> do
                 extendedCookieRef <- newIORef (Nothing :: Maybe Text)
@@ -284,15 +357,15 @@ mkWarpApplicationWithAuth :: Maybe OsPath -> AuthConfig -> StorageConfig -> Wai.
 mkWarpApplicationWithAuth Nothing authCfg storageCfg =
     mkApplicationWithAuth authCfg storageCfg
 mkWarpApplicationWithAuth (Just dir) authCfg storageCfg =
-    normalizeRequestSecurityMiddleware authCfg.trustProxyHeaders
+    normalizeRequestSecurityMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies Nothing
         . securityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
         $ staticFilesMiddleware dir (mkApplicationWithAuth authCfg storageCfg)
 
--- | CGI 環境 (@SCRIPT_NAME@ による @/api@ マウント差分および @HTTPS@ 環境変数の吸収を含む) 向けの
+-- | CGI 環境 (@SCRIPT_NAME@ による @/api@ マウント差分および @HTTPS@ / @REMOTE_ADDR@ 環境変数の吸収を含む) 向けの
 -- WAI アプリケーションを構築する。
 mkCgiApplication :: CgiConfig -> Wai.Application
 mkCgiApplication cgiCfg =
-    cgiRequestMiddleware cgiCfg.scriptName cgiCfg.isHttps (mkApplicationWithAuth cgiCfg.auth cgiCfg.storage)
+    cgiRequestMiddleware cgiCfg.scriptName cgiCfg.isHttps (mkApplicationWithAuthAndPeer cgiCfg.remoteAddr cgiCfg.auth cgiCfg.storage)
 
 -- | CGI 起動時の設定エラー発生時に、クライアントへ内部詳細を漏らさず
 -- 構造化 JSON の HTTP 500 レスポンスを返すフォールバックアプリケーション。
@@ -397,24 +470,51 @@ cgiRequestMiddleware mScriptName cgiHttps app req =
             }
     in  app normalizedReq
 
-limitRequestBodyMiddleware :: Int -> Int -> Wai.Middleware
-limitRequestBodyMiddleware defaultMaxBytes authMaxBytes app req respond =
+limitRequestBodyMiddleware :: Int -> Int -> Int -> Wai.Middleware
+limitRequestBodyMiddleware defaultMaxBytes smallMaxBytes maxNestDepth app req respond =
     let maxBytes :: Int
-        maxBytes = case Wai.pathInfo req of
-            ("api" : "auth" : _) -> authMaxBytes
-            _                    -> defaultMaxBytes
+        maxBytes =
+            if usesLargeBodyLimit (Wai.requestMethod req) (Wai.pathInfo req)
+                then defaultMaxBytes
+                else smallMaxBytes
+
+        scanJsonDepth :: Bool
+        scanJsonDepth = isJsonContentTypeHeader (Wai.requestHeaders req)
     in  case Wai.requestBodyLength req of
             Wai.KnownLength len
                 | len > fromIntegral maxBytes ->
                     respond (payloadTooLargeResponse maxBytes)
             _ -> do
                 bytesReadRef <- newIORef (0 :: Int)
+                depthStateRef <- newIORef initialJsonDepthScanState
                 let guardedReq :: Wai.Request
-                    guardedReq = Wai.setRequestBodyChunks (readLimitedChunk maxBytes bytesReadRef) req
-                app guardedReq respond `catch` handleTooLarge maxBytes
+                    guardedReq = Wai.setRequestBodyChunks (readLimitedChunk maxBytes scanJsonDepth bytesReadRef depthStateRef) req
+                (app guardedReq respond `catch` handleTooLarge maxBytes) `catch` handleTooDeep
   where
-    readLimitedChunk :: Int -> IORef Int -> IO ByteString
-    readLimitedChunk maxBytes bytesReadRef = do
+    -- 本文サイズ上限 (defaultMaxBytes) を許可するのは文書作成・文書更新の 2 ルートのみに限定し、
+    -- それ以外の全エンドポイント (認証・復元・完全削除・末尾スラッシュ含む) は安全側で smallMaxBytes (16 KiB) を適用する。
+    usesLargeBodyLimit :: Http.Method -> [Text] -> Bool
+    usesLargeBodyLimit method pathSegs =
+        case (method, filter (not . Txt.null) pathSegs) of
+            (m, ["api", "documents"])    | m == Http.methodPost -> True
+            (m, ["api", "documents", _]) | m == Http.methodPut  -> True
+            _                                                   -> False
+
+    isJsonContentTypeHeader :: Http.RequestHeaders -> Bool
+    isJsonContentTypeHeader hdrs = case lookup Http.hContentType hdrs of
+        Nothing -> False
+        Just ct ->
+            let trimmed :: ByteString
+                trimmed = BS8.dropWhile (\ ch -> ch == ' ' || ch == '\t') ct
+            in  BS8.isPrefixOf "application/json" (BS8.map toLowerAscii trimmed)
+
+    toLowerAscii :: Char -> Char
+    toLowerAscii ch
+        | Char.isAsciiUpper ch = Char.toLower ch
+        | otherwise            = ch
+
+    readLimitedChunk :: Int -> Bool -> IORef Int -> IORef JsonDepthScanState -> IO ByteString
+    readLimitedChunk maxBytes scanJsonDepth bytesReadRef depthStateRef = do
         chunk <- Wai.getRequestBodyChunk req
         if BS.null chunk
             then pure chunk
@@ -425,10 +525,25 @@ limitRequestBodyMiddleware defaultMaxBytes authMaxBytes app req respond =
                     in  (next, next > maxBytes)
                 if exceeded
                     then throwIO RequestBodyTooLarge
-                    else pure chunk
+                    else if scanJsonDepth
+                        then do
+                            curState <- readIORef depthStateRef
+                            case stepJsonDepthChunk maxNestDepth curState chunk of
+                                Left errMsg -> throwIO (JsonNestingTooDeep errMsg)
+                                Right nextState -> do
+                                    writeIORef depthStateRef nextState
+                                    pure chunk
+                        else pure chunk
 
     handleTooLarge :: Int -> RequestBodyTooLarge -> IO Wai.ResponseReceived
     handleTooLarge maxBytes RequestBodyTooLarge = respond (payloadTooLargeResponse maxBytes)
+
+    handleTooDeep :: JsonNestingTooDeep -> IO Wai.ResponseReceived
+    handleTooDeep (JsonNestingTooDeep errMsg) = respond $ jsonErrorResponse Http.status400 ApiError
+        { code    = ErrValidation
+        , message = errMsg
+        , field   = Nothing
+        }
 
     payloadTooLargeResponse :: Int -> Wai.Response
     payloadTooLargeResponse maxBytes = jsonErrorResponse Http.status413 ApiError
