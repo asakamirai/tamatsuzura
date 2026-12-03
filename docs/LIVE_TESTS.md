@@ -116,7 +116,7 @@ scripts/cleanup-live-test-users.sh \
 
 ## 3. `docs/MANUAL_TESTS.md` との自動化カバレッジ対応表
 
-`docs/MANUAL_TESTS.md`（MT-1〜MT-48）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
+`docs/MANUAL_TESTS.md`（MT-1〜MT-49）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
 
 ### 外部から自動検証可能（本スイートでカバー）
 
@@ -162,6 +162,7 @@ scripts/cleanup-live-test-users.sh \
 | MT-46 | サーバセキュリティ強化の一部（厳格 API CSP vs Web App CSP・`Permissions-Policy`・`/.htaccess`/`/.env`/`/api.cgi` 遮断・ネスト JSON 400） | API | Apache 実機 HTTP→HTTPS リダイレクト・パーセントエンコード `/%61pi.cgi`・ヘッダ重複目視・`setup.sh` ステージング・Docker 非 `root`／`127.0.0.1` 公開・管理 CLI 実機は手動 |
 | MT-47 | IndexedDB `DB_VERSION = 6` v5→v6 無損失複合主キー移行・複合キー分離・ログアウト／全端末失効／オフラインローカルログアウト全量消去（保留タイマー再書き戻しなし）・オフライン認証期限切れ拒否（`12-client-pwa-security.spec.mjs`） | E2E | 既存アカウントモード時は他セッション保護のため全端末失効をスキップ。401 セッション失効時の未保存ドラフト保持＋`cached_docs` 消去はクライアント単体テストおよび一部手動で補完 |
 | MT-48 | マルチタブ認証切替 (`TabAuthStateChanged`)・`X-TamaTsuzura-User-Id` 不一致リセット・SW App Shell アローリスト／クエリ・非シェル・`/api/*`・`/api.cgi/*` 非キャッシュ・TOC ラベルエスケープ（`12-client-pwa-security.spec.mjs`） | E2E | App Shell 資産への `Cache-Control: no-store` / `private` / `Set-Cookie` 拒否・サブディレクトリ配置時の旧 M18〜M31 裸パス SW 自動解除・`visibilitychange` バックグラウンド再検証・長大病的見出し入力はユニットテスト（`sw.test.mjs` / `Spec.hs`）および一部手動で補完 |
+| MT-49 | 文書一覧リンク化（通常・ゴミ箱文書の `<a href>`・`draggable=false`・`aria-current="page"`）・通常クリック SPA 遷移／未保存確認維持・修飾キー＋クリック別タブオープン＆元タブ非遷移・未同期 `local-*` ボタン維持→同期昇格後リンク化・モバイル狭幅タップ SPA（`13-document-list-links.spec.mjs`） | E2E | PC の右クリックメニュー／中クリック実機操作、iOS Safari / Android Chrome 実機長押し「新しいタブで開く」、PWA スタンドアロン実機およびサブディレクトリ実機展開はユニットテスト（`Spec.hs` / `browser-bridge.test.mjs`）および一部手動で補完 |
 
 ### 外部からの自動化対象外（引き続き手動検証またはローカル検証）
 
