@@ -586,3 +586,35 @@
     - ローカル Warp サーバに対する Playwright E2E 全件を実行しリグレッションなしを確認
     - `docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/DEPLOY.md`・`deploy_assets/README.md`・`docs/project/features.md`・`docs/project/backlog.md`・`docs/project/history/M33.md`・`docs/PROJECT.md` を同期更新
 - **完了条件**: 共有ブラウザのマルチタブ環境でログアウト・アカウント切替を行っても別ユーザーの文書が他タブ表示や IndexedDB へ混入せず、明示的ログアウト・全セッション失効後（およびオフラインローカルログアウト時）に保留デバウンスタイマーの取消を含め該当ユーザーの平文文書・ドラフト・メタデータが IndexedDB 全ストアから完全に消去され、IndexedDB 主要 4 ストアが `["ownerId", "docId"]` 複合主キーへ無損失移行され、オフライン認証キャッシュの期限検証・Service Worker の App Shell ホワイトリスト＆`no-store`/`api.cgi` 拒否＆スコープ衝突解消（旧登録解除含む）・`stripInlineMarkdownForSlug` 線形時間化が、`scripts/check.sh`（Haskell＋JS 単体テスト）・Playwright E2E・`docs/MANUAL_TESTS.md` で一貫して検証できること。
+
+---
+
+## M34: 文書一覧の文書を開くボタンのリンク化検討と対応
+- **目的**: 文書一覧（通常一覧およびゴミ箱一覧）に並んだ各文書を開くボタン（現行 `<button class="tt-doc-select-btn">`）について、M25 で整備した文書一意 URL（`<base>/documents/<docId>`）を指すリンク（`<a href="...">` 等）へ移行・対応できないかを検討し、ブラウザ標準の「リンク先を新しいタブで開く」（右クリックメニュー・中クリック・`Ctrl+Click` / `Cmd+Click`・スマートフォン長押し等）で対象文書を別タブで開きたいユースケースに対応する。**ただし、現在の通常のユースケース（単一タブでの SPA 高速切替・未保存変更保護・キーボード操作・スマートフォンでのタップ／スクロール／PWA 挙動・一覧の視認性等）の使い勝手が劣化すると判明した場合は本マイルストーンを破棄（中止）する**ことを前提とし、Phase 1 で技術検証・UX 影響評価・方式比較および Go/No-Go 判定を経てから実装へ進む。
+- **前提・制約**:
+  - **破棄（Go/No-Go）ゲート基準（Phase 1 完了時にユーザーと合意）**: 現行ボタン自体の `<a>` 化（案 A）を第一候補としつつ、使い勝手劣化が見込まれる場合は行内への独立した別タブ用リンク配置（案 B）や破棄も含めて比較検討する。以下のいずれかに該当し妥当な回避策がない場合は実装へ進まず、評価結果と理由を `docs/project/history/M34.md`（および必要に応じ `docs/project/backlog.md`）へ記録したうえで、`docs/PROJECT.md` の M34 状態を `破棄` へ同期してクローズする。
+    1. **通常クリック・SPA 遷移の劣化**: 通常左クリック時にページフルリロードが発生する、未保存変更確認モーダル（`RequestOpenDocument`）が機能しない、あるいは Miso のイベントモデル／JS 側イベント制御で修飾キー（`Ctrl` / `Cmd` / `Shift` / `Alt`）や中クリック・右クリックの分岐を安全に制御できない。
+    2. **モバイル・PWA 使い勝手の劣化**: スマートフォン（Android Chrome / iOS Safari / PWA スタンドアロン）で、一覧スクロール・タップ応答・長押し挙動（意図しないリンクプレビューやコンテキストメニュー誤爆、ドラッグ選択誤発火、PWA ウィンドウ外遷移等）が現行ボタンより明確に悪化する。
+    3. **見た目・アクセシビリティ・既存機能の劣化**: 一覧カードのレイアウト・余白・フォーカス表示・テキスト選択／ドラッグ挙動・キーボード操作（`Tab` / `Enter` 等）・ゴミ箱クイック操作（復元／完全削除）や既存テスト互換が大きく損なわれる（補助リンク案を検討する場合は一覧の情報密度・省スペース性・誤タップ増加も評価対象に含める）。
+  - **対象範囲と URL 解決**:
+    - 対象一覧は通常一覧（アクティブ文書）およびゴミ箱一覧（`viewDocumentRow`）の双方とする。
+    - 生成する URL は M25 の `TamaTsuzura.Client.Routing.formatAppRoute` と同一の `AppBasePath` 基準（ルート配置時は `/documents/<docId>`、サブディレクトリ配置時は `<PUBLIC_URL_PATH>/documents/<docId>`）を用いる（サーバ API・SQLite スキーマ・`.htaccess` は既存 M25 基盤を前提とし原則変更しない）。
+    - オフライン新規作成の未同期文書（`local-*` ID）はサーバ上に存在しないため、別タブで開いた場合の挙動（オフライン／IndexedDB 参照でのディープリンク可否、あるいは `local-*` のみボタン維持／リンク無効化とするか）を Phase 1 で実コードに基づき検証して仕様を確定する。
+    - 複数タブで同一文書または別文書を開いた際の編集競合・同期・認証整合は、既存の M15 / M33 マルチタブ機構（`BroadcastChannel`・同期ロック・409 競合解決・認証同期）との整合性を確認する。
+- **作業項目**:
+  - **Phase 1（技術検証・UX 影響評価・方式比較・Go/No-Go 判定）**:
+    - 現行実装（`TamaTsuzura.Client.View.viewDocumentRow`・`TamaTsuzura.Client.Routing`・`TamaTsuzura.Client.App`・`src/client/web/browser-bridge.js`・`src/client/web/styles.css`・Miso イベント API）を精査し、以下を評価・設計案として取りまとめる：
+      - **方式比較**: 案 A（`.tt-doc-select-btn` 自体の `<a href="...">` 化＋通常左クリック時のみ `preventDefault()` で `RequestOpenDocument` を発火し修飾キー／中クリック／右クリック／長押しはブラウザ標準へ委譲）を第一候補として、Miso（Wasm）でのクリック修飾キー判定・`preventDefault()` の実装方式（Miso イベントデコーダ vs 薄い JS 補助、およびネイティブ単体テストへの影響）を検証。使い勝手劣化リスクが大きい場合の代替案（案 B: 現行ボタン維持＋行内独立リンク追加、`target="_blank"` / `rel="noopener"` 採否とモバイル PWA 挙動含む）および破棄案と比較する
+      - **通常ユースケース影響評価**: 通常クリックの SPA 遷移速度・未保存変更確認モーダル・`AppBasePath` の `View` 層への受け渡し・HTML 仕様整合（`<a>` 内の要素構成、ゴミ箱クイックアクションボタンとの分離）・CSS リセット（`text-decoration`・`:visited` 色・フォーカスリング・ドラッグ／テキスト選択抑止）・キーボード操作（`<button>` の `Space` と `<a>` の `Enter` 差異）・モバイル／iOS Safari／PWA スタンドアロンでのタップ・スクロール・長押し挙動
+      - **境界ケース検証**: ゴミ箱一覧文書の別タブオープン挙動、オフライン未同期 `local-*` 文書の扱い（オンライン／オフライン両状態）、オフライン起動時の別タブディープリンク、サブディレクトリ配置（`<PUBLIC_URL_PATH>/documents/<docId>`）、同一文書の複数タブ同時オープン時のマルチタブ整合、および既存 E2E テスト（`.tt-doc-select-btn` ロケータ等）への影響
+    - 破棄ゲート基準に照らした Go / No-Go 判定案（採用方式・仕様含む）をユーザーへ提示して合意する（破棄決定時は評価結果と理由を `docs/project/history/M34.md` および必要に応じ `docs/project/backlog.md` へ記録し、`docs/PROJECT.md` の M34 状態を `破棄`＋完了記録リンクへ同期してクローズする）。
+  - **Phase 2（確定方式に基づく文書一覧リンク化実装と単体テスト）**:
+    - Phase 1 で Go 判定・合意された方式に基づき、`TamaTsuzura.Client.View`・`TamaTsuzura.Client.App`（`AppBasePath` 参照・クリックアクション連携）・必要に応じ `src/client/web/browser-bridge.js`・`src/client/web/styles.css`・`TamaTsuzura.Client.I18n` を更新する
+    - 通常左クリック時の SPA 遷移（未保存確認モーダル・履歴更新・URL 同期・カーソル復元を含む既存動作の完全維持）と、修飾キー付きクリック（`Ctrl` / `Cmd` / `Shift`）・中クリック・右クリック「新しいタブで開く」・モバイル長押しによる別タブオープン（ルート配置・サブディレクトリ配置双方で正しい `href`、かつ修飾キー／中クリック時に元タブ側で `RequestOpenDocument` が二重発火せず選択文書・未保存編集状態が維持されること）を実装する
+    - Phase 1 で確定したゴミ箱一覧および `local-*` 未同期文書の扱いを実装し、見た目・フォーカス・モバイルタッチターゲット（標準／コンパクト両密度）・ダークモード・HTML/アクセシビリティ整合を維持する
+    - `src/client/test/Spec.hs`（および JS 補助を導入した場合は `src/client/web/*.test.mjs`）へ、ルート／サブディレクトリ配置での `href` 生成・通常一覧／ゴミ箱一覧／`local-*` 境界・クリックイベント分岐・ビュー出力の単体テストを追加する
+  - **Phase 3（Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - `e2e/` へ文書一覧リンク化の E2E テストを追加（通常クリックでの SPA 遷移・ページ非リロード・未保存変更確認モーダル維持、`href` 属性検証、`Ctrl`/`Cmd` クリックまたは新タブ遷移での対象文書オープン・元タブ側の非遷移／未保存状態維持・別ユーザー非漏洩、ゴミ箱文書および `local-*` 境界、狭幅モバイル 360×640 でのタップ・レイアウト非破綻）
+    - ローカル Warp サーバに対する Playwright E2E 全件（既存 `01`〜`12` 含む）を実行し、既存ロケータ・動作のリグレッションなしを確認する
+    - `docs/MANUAL_TESTS.md`（PC の右クリック／中クリック／修飾キー＋クリック、モバイル／PWA での通常タップ・スクロール・長押し「新しいタブで開く」およびサブディレクトリ配置の実機確認手順を追加）・`docs/LIVE_TESTS.md`・必要に応じ `docs/BROWSER_COMPATIBILITY.md`・`docs/project/features.md`・`docs/project/history/M34.md`・`docs/PROJECT.md` を同期更新する
+- **完了条件**: Phase 1 の技術検証・UX 影響評価に基づき Go 判定が得られた場合、文書一覧（通常一覧およびゴミ箱一覧、`local-*` は Phase 1 確定仕様に従う）の各文書を開く導線が M25 の文書一意 URL（ルート配置およびサブディレクトリ配置の双方）を指すリンクとして機能し、ブラウザ標準の「新しいタブで開く」（右クリック・中クリック・`Ctrl`/`Cmd` クリック・モバイル長押し等）で対象文書を別タブで開けるとともに、通常クリックでの SPA 遷移・未保存確認・見た目・モバイル操作性・既存機能が劣化していないことが、`scripts/check.sh`（Haskell＋JS 単体テスト）・Playwright E2E・`docs/MANUAL_TESTS.md` で一貫して検証できること（なお、Phase 1 の評価または実装検証で通常ユースケースの使い勝手が劣化すると判明し破棄に合意した場合は、その評価結果と破棄理由を `docs/project/history/M34.md` および必要に応じ `docs/project/backlog.md` へ記録し、`docs/PROJECT.md` の状態を `破棄` へ同期してクローズすること）。
