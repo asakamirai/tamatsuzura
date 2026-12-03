@@ -39,6 +39,7 @@ import           TamaTsuzura.Client.App
     , EditorViewMode(..)
     , ExtensionCatalogEntry(..)
     , FilterState(..)
+    , FolderSuggestionItem(..)
     , MergeSession(..)
     , MetadataChoice(..)
     , MetadataField(..)
@@ -50,6 +51,9 @@ import           TamaTsuzura.Client.App
     , SearchPanelState(..)
     , ShortcutEditorOp(..)
     , ShortcutEditorState(..)
+    , TagSuggestionItem(..)
+    , buildFolderSuggestionItems
+    , buildTagSuggestionItems
     , currentAuthSession
     , defaultRevBodyDisplayLimit
     , hasActiveFilters
@@ -1847,11 +1851,28 @@ viewMetadataPanel :: UiMessages -> ClientState -> Bool -> View () () ClientState
 viewMetadataPanel msgs state readOnly =
     let currentDraft :: EditorDraft
         currentDraft = state.draft
+
+        folderSuggestions :: [FolderSuggestionItem]
+        folderSuggestions =
+            if readOnly
+                then []
+                else buildFolderSuggestionItems currentDraft.folderInput state.availableFolders
+
+        tagSuggestions :: [TagSuggestionItem]
+        tagSuggestions =
+            if readOnly
+                then []
+                else buildTagSuggestionItems currentDraft.tagsInput state.availableTags
     in  H.div_ [ HP.class_ "tt-metadata-panel" ]
-            [ H.label_ [ HP.class_ "tt-field" ]
-                [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.fieldFormatLabel) ]
+            [ H.div_ [ HP.class_ "tt-field" ]
+                [ H.label_
+                    [ HP.for_ "tt-meta-format-select"
+                    , HP.class_ "tt-field-label"
+                    ]
+                    [ text (ms msgs.fieldFormatLabel) ]
                 , H.select_
-                    ( [ HP.class_ "tt-select"
+                    ( [ HP.id_ "tt-meta-format-select"
+                      , HP.class_ "tt-select"
                       , HP.value_ (ms (toText currentDraft.format))
                       , HE.onChange (onFormatChange . toTextFromMiso)
                       ] <> disabledAttr readOnly
@@ -1868,33 +1889,47 @@ viewMetadataPanel msgs state readOnly =
                         [ text (ms msgs.formatPlainTextLabel) ]
                     ]
                 ]
-            , H.label_ [ HP.class_ "tt-field" ]
-                [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.fieldFolderLabel) ]
+            , H.div_ [ HP.class_ "tt-field" ]
+                [ H.label_
+                    [ HP.for_ "tt-meta-folder-input"
+                    , HP.class_ "tt-field-label"
+                    ]
+                    [ text (ms msgs.fieldFolderLabel) ]
                 , H.input_
-                    [ HP.type_ "text"
+                    [ HP.id_ "tt-meta-folder-input"
+                    , HP.type_ "text"
                     , HP.class_ "tt-input"
-                    , HP.list_ "tt-folder-suggestions"
+                    , HP.autocomplete_ "off"
                     , HP.value_ (ms currentDraft.folderInput)
                     , HP.placeholder_ (ms msgs.fieldFolderPlaceholder)
                     , HP.readonly_ readOnly
                     , HE.onInput (UpdateDraftFolder . toTextFromMiso)
                     ]
-                , H.datalist_ [ HP.id_ "tt-folder-suggestions" ]
-                    (map (\ fp -> H.option_ [ HP.value_ (ms (toText fp)) ] []) state.availableFolders)
+                , viewSuggestionGroup
+                    "tt-suggestion-list tt-folder-suggestions"
+                    msgs.folderSuggestionsAriaLabel
+                    (map viewFolderChip folderSuggestions)
                 ]
-            , H.label_ [ HP.class_ "tt-field tt-field-wide" ]
-                [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.fieldTagsLabel) ]
+            , H.div_ [ HP.class_ "tt-field tt-field-wide" ]
+                [ H.label_
+                    [ HP.for_ "tt-meta-tag-input"
+                    , HP.class_ "tt-field-label"
+                    ]
+                    [ text (ms msgs.fieldTagsLabel) ]
                 , H.input_
-                    [ HP.type_ "text"
+                    [ HP.id_ "tt-meta-tag-input"
+                    , HP.type_ "text"
                     , HP.class_ "tt-input"
-                    , HP.list_ "tt-tag-suggestions"
+                    , HP.autocomplete_ "off"
                     , HP.value_ (ms currentDraft.tagsInput)
                     , HP.placeholder_ (ms msgs.fieldTagsPlaceholder)
                     , HP.readonly_ readOnly
                     , HE.onInput (UpdateDraftTags . toTextFromMiso)
                     ]
-                , H.datalist_ [ HP.id_ "tt-tag-suggestions" ]
-                    (map (\ s -> H.option_ [ HP.value_ (ms s) ] []) (buildTagSuggestions currentDraft.tagsInput state.availableTags))
+                , viewSuggestionGroup
+                    "tt-suggestion-list tt-tag-suggestions"
+                    msgs.tagSuggestionsAriaLabel
+                    (map viewTagChip tagSuggestions)
                 ]
             ]
   where
@@ -1902,43 +1937,40 @@ viewMetadataPanel msgs state readOnly =
     onFormatChange raw =
         UpdateDraftFormat (fromRight FormatMarkdown (parseDocumentFormat raw))
 
-    -- 2個目以降のタグ入力でもブラウザ標準の datalist 補完が効くよう、
-    -- ユーザーの入力済み区切り文字（`,` / `、` / `，`）と直後の空白をそのまま前置し、
-    -- 未選択タグだけを候補として生成する。
-    buildTagSuggestions :: Text -> [Tag] -> [Text]
-    buildTagSuggestions rawInput tags =
-        let isTagSep :: Char -> Bool
-            isTagSep c = c == ',' || c == '、' || c == '，'
+    viewSuggestionGroup :: Text -> Text -> [View () () ClientState ClientAction] -> View () () ClientState ClientAction
+    viewSuggestionGroup cls ariaLabel items =
+        if null items
+            then H.div_ [ HP.class_ "tt-slot-empty" ] []
+            else H.div_
+                [ HP.class_ (ms cls)
+                , HP.role_ "group"
+                , HP.aria_ "label" (ms ariaLabel)
+                ]
+                items
 
-            isSpaceChar :: Char -> Bool
-            isSpaceChar c = c == ' ' || c == '\t' || c == '\x3000'
+    suggestionChipClass :: Bool -> Text
+    suggestionChipClass True  = "tt-suggestion-chip tt-suggestion-chip-active"
+    suggestionChipClass False = "tt-suggestion-chip"
 
-            normalizedParts :: [Text]
-            normalizedParts = map Txt.strip (Txt.split isTagSep rawInput)
-
-            enteredParts :: [Text]
-            enteredParts = case reverse normalizedParts of
-                []         -> []
-                _ : revPre -> reverse (filter (not . Txt.null) revPre)
-
-            enteredSet :: Set.Set Text
-            enteredSet = Set.fromList enteredParts
-
-            prefix :: Text
-            prefix =
-                if Txt.any isTagSep rawInput
-                    then
-                        let (revTail, revHead) = Txt.break isTagSep (Txt.reverse rawInput)
-                            beforeSep :: Text
-                            beforeSep = Txt.reverse revHead
-                            afterSep :: Text
-                            afterSep = Txt.reverse revTail
-                        in  beforeSep <> Txt.takeWhile isSpaceChar afterSep
-                    else ""
-        in  [ prefix <> toText tg
-            | tg <- tags
-            , not (Set.member (toText tg) enteredSet)
+    viewFolderChip :: FolderSuggestionItem -> View () () ClientState ClientAction
+    viewFolderChip item =
+        H.button_
+            [ HP.type_ "button"
+            , HP.class_ (ms (suggestionChipClass item.isActive))
+            , HP.aria_ "pressed" (if item.isActive then "true" else "false")
+            , HE.onClick (SelectDraftFolderSuggestion item.folder)
             ]
+            [ text (ms (toText item.folder)) ]
+
+    viewTagChip :: TagSuggestionItem -> View () () ClientState ClientAction
+    viewTagChip item =
+        H.button_
+            [ HP.type_ "button"
+            , HP.class_ (ms (suggestionChipClass item.isActive))
+            , HP.aria_ "pressed" (if item.isActive then "true" else "false")
+            , HE.onClick (ToggleDraftTagSuggestion item.tag)
+            ]
+            [ text (ms ("#" <> toText item.tag)) ]
 
 viewSearchPanel :: UiMessages -> SearchPanelState -> Bool -> View () () ClientState ClientAction
 viewSearchPanel msgs sp readOnly =

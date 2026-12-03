@@ -54,6 +54,8 @@ module TamaTsuzura.Client.App
     , ShortcutEditorState(..)
     , ShortcutEditorOp(..)
     , emptyShortcutEditorState
+    , FolderSuggestionItem(..)
+    , TagSuggestionItem(..)
     , ClientState(..)
     , ClientAction(..)
       -- * 純粋な変換・検証・判定関数
@@ -63,6 +65,10 @@ module TamaTsuzura.Client.App
     , parseFolderInput
     , parseTagsInput
     , formatTagsInput
+    , buildFolderSuggestionItems
+    , applyFolderSuggestion
+    , buildTagSuggestionItems
+    , applyTagSuggestion
     , validateEditorDraft
     , mergeDraftAfterSave
     , isDraftDirty
@@ -1474,8 +1480,12 @@ data ClientAction
       -- ^ 文書フォーマット切替
     | UpdateDraftFolder !Text
       -- ^ フォルダ入力変更
+    | SelectDraftFolderSuggestion !FolderPath
+      -- ^ 整理パネルの既存フォルダ候補タップによる選択・解除 (選択中再タップでルート未設定へ解除)
     | UpdateDraftTags !Text
       -- ^ タグ入力変更
+    | ToggleDraftTagSuggestion !Tag
+      -- ^ 整理パネルの既存タグ候補タップによる追加・解除・末尾トークン補完
     | ToggleMetadataPanel
       -- ^ 整理メタデータパネルの開閉
     | SetEditorViewMode !EditorViewMode
@@ -2164,6 +2174,22 @@ applySessionExpired msgs state = case state.authState of
             state
     _ -> state
 
+-- | 整理パネルのフォルダ候補 1 件の表示情報。
+data FolderSuggestionItem = FolderSuggestionItem
+    { folder   :: !FolderPath
+      -- ^ 候補となる既存フォルダパス
+    , isActive :: !Bool
+      -- ^ 現在の入力値と正規化一致し選択中であるか
+    } deriving (Show, Eq)
+
+-- | 整理パネルのタグ候補 1 件の表示情報。
+data TagSuggestionItem = TagSuggestionItem
+    { tag      :: !Tag
+      -- ^ 候補となる既存タグ
+    , isActive :: !Bool
+      -- ^ 現在の入力値に既に含まれているか
+    } deriving (Show, Eq)
+
 -- | フォルダ入力欄の生文字列を検証する。空白のみの入力はルート ('Nothing') とみなす。
 parseFolderInput :: Text -> Either ValidationError (Maybe FolderPath)
 parseFolderInput raw =
@@ -2173,22 +2199,144 @@ parseFolderInput raw =
             then Right Nothing
             else Just <$> mkFolderPath trimmed
 
+-- | タグ入力欄の区切り文字 (半角カンマ・全角読点・全角カンマ) を判定する。
+isTagInputDelimiter :: Char -> Bool
+isTagInputDelimiter ch = ch == ',' || ch == '、' || ch == '，'
+
 -- | カンマ区切り (全角読点・全角カンマ含む) のタグ入力文字列を検証して 'TagSet' へ変換する。
 -- 空入力および区切り文字のみによる空要素は除去する。
 parseTagsInput :: Text -> Either ValidationError TagSet
 parseTagsInput raw =
     let parts :: [Text]
-        parts = filter (not . Txt.null) (map Txt.strip (Txt.split isTagDelimiter raw))
+        parts = filter (not . Txt.null) (map Txt.strip (Txt.split isTagInputDelimiter raw))
     in  if null parts
             then Right emptyTagSet
             else mkTagSetFromTexts parts
-  where
-    isTagDelimiter :: Char -> Bool
-    isTagDelimiter ch = ch == ',' || ch == '、' || ch == '，'
 
 -- | 'TagSet' を編集フォーム用のカンマ区切りテキストへ整形する。
 formatTagsInput :: TagSet -> Text
 formatTagsInput tags = Txt.intercalate ", " (map toText (tagSetToList tags))
+
+-- | 整理パネルのフォルダ候補リストを生成する。
+-- 入力が空、または正規化後に既存フォルダと完全一致している場合は全既存フォルダを表示して
+-- 現在選択中をハイライトする（他フォルダへの切替や再タップ解除を容易にするため）。
+-- 途中入力中（既存フォルダと不一致の非空文字列）の場合は大文字・小文字を区別しない部分一致で絞り込む。
+buildFolderSuggestionItems :: Text -> [FolderPath] -> [FolderSuggestionItem]
+buildFolderSuggestionItems rawInput folders =
+    let trimmed :: Text
+        trimmed = Txt.strip rawInput
+
+        mCurrent :: Maybe FolderPath
+        mCurrent = case parseFolderInput rawInput of
+            Right (Just fp) -> Just fp
+            _               -> Nothing
+
+        isExactExisting :: Bool
+        isExactExisting = case mCurrent of
+            Just fp -> fp `elem` folders
+            Nothing -> False
+
+        queryFold :: Text
+        queryFold = Txt.toCaseFold trimmed
+    in  if Txt.null trimmed || isExactExisting
+            then map (\ fp -> FolderSuggestionItem { folder = fp, isActive = mCurrent == Just fp }) folders
+            else
+                [ FolderSuggestionItem { folder = fp, isActive = False }
+                | fp <- folders
+                , queryFold `Txt.isInfixOf` Txt.toCaseFold (toText fp)
+                ]
+
+-- | フォルダ候補タップ後の入力文字列を計算する。
+-- 現在すでに同じフォルダが設定されていれば解除（空欄＝ルート）し、それ以外は選択フォルダパスを設定する。
+applyFolderSuggestion :: Text -> FolderPath -> Text
+applyFolderSuggestion rawInput target =
+    case parseFolderInput rawInput of
+        Right (Just current) | current == target -> ""
+        _                                        -> toText target
+
+-- | カンマ区切りタグ入力文字列を「確定済み非空パート列」と「末尾のトリム済みトークン」へ分解する。
+splitTagsInputParts :: Text -> ([Text], Text)
+splitTagsInputParts rawInput =
+    let rawParts :: [Text]
+        rawParts = map Txt.strip (Txt.split isTagInputDelimiter rawInput)
+    in  case reverse rawParts of
+            []              -> ([], "")
+            trailing : rest -> (reverse (filter (not . Txt.null) rest), trailing)
+
+-- | 順序を保ったままテキスト列から重複を除去する。
+dedupTextsPreserveOrder :: [Text] -> [Text]
+dedupTextsPreserveOrder = go Set.empty
+  where
+    go :: Set Text -> [Text] -> [Text]
+    go _    []       = []
+    go seen (x : xs)
+        | Set.member x seen = go seen xs
+        | otherwise         = x : go (Set.insert x seen) xs
+
+-- | 整理パネルのタグ候補リストを生成する。
+-- 末尾トークンが空、または既存タグと完全一致している場合は全既存タグを表示し、
+-- 設定済みタグをアクティブとして返す（複数タグの連続ワンタップ追加・解除を可能にするため）。
+-- 末尾トークンが既存タグと不一致の非空文字列（入力途中）の場合は、未選択既存タグを部分一致で絞り込む。
+buildTagSuggestionItems :: Text -> [Tag] -> [TagSuggestionItem]
+buildTagSuggestionItems rawInput tags =
+    let availableSet :: Set Text
+        availableSet = Set.fromList (map toText tags)
+
+        (precedingParts, trailingToken) = splitTagsInputParts rawInput
+
+        isTrailingFiltering :: Bool
+        isTrailingFiltering = not (Txt.null trailingToken) && not (Set.member trailingToken availableSet)
+
+        selectedSet :: Set Text
+        selectedSet =
+            if isTrailingFiltering || Txt.null trailingToken
+                then Set.fromList precedingParts
+                else Set.fromList (trailingToken : precedingParts)
+
+        queryFold :: Text
+        queryFold = Txt.toCaseFold trailingToken
+    in  if not isTrailingFiltering
+            then map (\ tg -> TagSuggestionItem { tag = tg, isActive = Set.member (toText tg) selectedSet }) tags
+            else
+                [ TagSuggestionItem { tag = tg, isActive = False }
+                | tg <- tags
+                , not (Set.member (toText tg) selectedSet)
+                , queryFold `Txt.isInfixOf` Txt.toCaseFold (toText tg)
+                ]
+
+-- | タグ候補タップ後の入力文字列を計算する。
+-- 既に入力済みのタグなら除去（トグル解除）し、末尾トークンが未確定の絞り込み入力中なら
+-- その末尾トークンを候補タグで置換、それ以外は末尾へ重複なく追加する。
+applyTagSuggestion :: [Tag] -> Text -> Tag -> Text
+applyTagSuggestion knownTags rawInput targetTag =
+    let target :: Text
+        target = toText targetTag
+
+        availableSet :: Set Text
+        availableSet = Set.fromList (map toText knownTags)
+
+        (precedingParts, trailingToken) = splitTagsInputParts rawInput
+
+        isTrailingFiltering :: Bool
+        isTrailingFiltering = not (Txt.null trailingToken) && not (Set.member trailingToken availableSet)
+
+        allEnteredParts :: [Text]
+        allEnteredParts =
+            if Txt.null trailingToken
+                then precedingParts
+                else precedingParts <> [trailingToken]
+
+        nextParts :: [Text]
+        nextParts
+            | not isTrailingFiltering && target `elem` allEnteredParts =
+                filter (/= target) allEnteredParts
+            | isTrailingFiltering && target `elem` precedingParts =
+                filter (/= target) allEnteredParts
+            | isTrailingFiltering =
+                dedupTextsPreserveOrder (precedingParts <> [target])
+            | otherwise =
+                dedupTextsPreserveOrder (allEnteredParts <> [target])
+    in  Txt.intercalate ", " nextParts
 
 -- | 現在の 'EditorDraft' を厳格検証し、@PUT /api/documents/{id}@ 用 'UpdateDocumentRequest' を生成する。
 validateEditorDraft :: EditorDraft -> Either ValidationError UpdateDocumentRequest
@@ -3942,7 +4090,9 @@ mayAffectPreview action = case action of
     UpdateListSearchInput{}               -> False
     UpdateDraftTitle{}                    -> False
     UpdateDraftFolder{}                   -> False
+    SelectDraftFolderSuggestion{}         -> False
     UpdateDraftTags{}                     -> False
+    ToggleDraftTagSuggestion{}            -> False
     DraftStorageEventReceived{}           -> False
     OfflineBodySearchFinished{}           -> False
     StoredDraftProbed{}                   -> False
@@ -4010,7 +4160,9 @@ mayChangeSelectedDocument action = case action of
     UpdateDraftTitle{}                        -> False
     UpdateDraftFormat{}                       -> False
     UpdateDraftFolder{}                       -> False
+    SelectDraftFolderSuggestion{}             -> False
     UpdateDraftTags{}                         -> False
+    ToggleDraftTagSuggestion{}                -> False
     UpdateListSearchInput{}                   -> False
     UpdateSearchQuery{}                       -> False
     UpdateReplaceText{}                       -> False
@@ -5275,12 +5427,36 @@ updateClientCore env action = case action of
             , statusNotice = Nothing
             }
         syncLocalDraftMetaForCurrentState
+    SelectDraftFolderSuggestion fp -> do
+        stBefore <- get
+        case stBefore.selectedDocument of
+            Just doc | not (isTrashed doc) -> do
+                let nextFolder :: Text
+                    nextFolder = applyFolderSuggestion stBefore.draft.folderInput fp
+                modify $ \ st -> syncMetaDirtyFlag st
+                    { draft        = setDraftFolder nextFolder st.draft
+                    , statusNotice = Nothing
+                    }
+                syncLocalDraftMetaForCurrentState
+            _ -> pure ()
     UpdateDraftTags txt -> do
         modify $ \ st -> syncMetaDirtyFlag st
             { draft        = setDraftTags txt st.draft
             , statusNotice = Nothing
             }
         syncLocalDraftMetaForCurrentState
+    ToggleDraftTagSuggestion tg -> do
+        stBefore <- get
+        case stBefore.selectedDocument of
+            Just doc | not (isTrashed doc) -> do
+                let nextTags :: Text
+                    nextTags = applyTagSuggestion stBefore.availableTags stBefore.draft.tagsInput tg
+                modify $ \ st -> syncMetaDirtyFlag st
+                    { draft        = setDraftTags nextTags st.draft
+                    , statusNotice = Nothing
+                    }
+                syncLocalDraftMetaForCurrentState
+            _ -> pure ()
     ToggleMetadataPanel ->
         modify (\ st -> st { metadataPanelOpen = not st.metadataPanelOpen, headerMenuOpen = False, toolbarMenuOpen = False })
     SetEditorViewMode mode -> do

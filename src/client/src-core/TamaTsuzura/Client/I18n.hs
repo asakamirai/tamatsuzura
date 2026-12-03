@@ -560,10 +560,14 @@ data UiMessages = UiMessages
       -- ^ フォルダ入力ラベル
     , fieldFolderPlaceholder     :: !Text
       -- ^ フォルダ入力プレースホルダー
+    , folderSuggestionsAriaLabel :: !Text
+      -- ^ 既存フォルダ候補グループのアクセシビリティラベル
     , fieldTagsLabel             :: !Text
       -- ^ タグ入力ラベル
     , fieldTagsPlaceholder       :: !Text
       -- ^ タグ入力プレースホルダー
+    , tagSuggestionsAriaLabel    :: !Text
+      -- ^ 既存タグ候補グループのアクセシビリティラベル
     , editorBodyPlaceholder      :: !Text
       -- ^ CodeMirror 6 本文プレースホルダー
     , stateSavedLabel            :: !Text
@@ -1479,8 +1483,10 @@ jaMessages = UiMessages
     , fieldFormatLabel           = "形式"
     , fieldFolderLabel           = "フォルダ"
     , fieldFolderPlaceholder     = "例: work/notes（空欄でルート）"
+    , folderSuggestionsAriaLabel = "既存フォルダの候補"
     , fieldTagsLabel             = "タグ"
     , fieldTagsPlaceholder       = "例: メモ, アイデア（カンマ区切り）"
+    , tagSuggestionsAriaLabel    = "既存タグの候補"
     , editorBodyPlaceholder      = "ここに本文を入力してください（Ctrl+S で保存 / Ctrl+F で検索）"
     , stateSavedLabel            = "保存済み"
     , stateUnsavedLabel          = "未保存"

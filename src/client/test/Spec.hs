@@ -105,6 +105,7 @@ import           TamaTsuzura.Client.App
     , EditorDraft(..)
     , EditorViewMode(..)
     , FilterState(..)
+    , FolderSuggestionItem(..)
     , MergeSession(..)
     , MetadataChoice(..)
     , MetadataField(..)
@@ -116,6 +117,7 @@ import           TamaTsuzura.Client.App
     , SearchPanelState(..)
     , ShortcutEditorOp(..)
     , ShortcutEditorState(..)
+    , TagSuggestionItem(..)
     , emptyShortcutEditorState
     , applyAuthSessionChecked
     , applyAuthSubmitted
@@ -133,6 +135,7 @@ import           TamaTsuzura.Client.App
     , applyOfflineStoreLoaded
     , applyEditorEvent
     , applyExtensionCommand
+    , applyFolderSuggestion
     , applyFoldersResult
     , applyHealthResult
     , applyRevisionCompareLoaded
@@ -140,10 +143,13 @@ import           TamaTsuzura.Client.App
     , applyRevisionListLoaded
     , applyRevisionRestored
     , applySessionExpired
+    , applyTagSuggestion
     , applyTagsResult
     , buildEditorSyncPayload
     , buildEditorSyncPayloadForOpen
+    , buildFolderSuggestionItems
     , buildShortcutSyncPayload
+    , buildTagSuggestionItems
     , buildListQueryFromFilter
     , buildRecoveryRequestFromStoredDraft
     , currentAuthSession
@@ -451,6 +457,7 @@ import           TamaTsuzura.Common.Document
     , DocumentFormat(..)
     , DocumentId
     , DocumentSummary(..)
+    , FolderPath
     , RevisionNumber
     , Tag
     , TagSet
@@ -2787,7 +2794,7 @@ spec = do
             readIORef deletedPendingRef `shouldReturn` [trashedDoc1.id]
             readIORef deletedConflictRef `shouldReturn` [trashedDoc1.id]
 
-            -- 6. Folder & Tag datalist autocomplete in View
+            -- 6. Folder & Tag inline suggestion chips in View (M35 replaced <datalist>)
             sampleFolder <- expectRight (mkFolderPath "work/notes")
             sampleTag <- expectRight (mkTag "メモ")
             let metaState :: ClientState
@@ -2798,9 +2805,11 @@ spec = do
                     }
                 metaHtml :: Text
                 metaHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () metaState (viewClient jaMessages metaState)))
-            metaHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-folder-suggestions\""
-            metaHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-tag-suggestions\""
+            metaHtml `shouldSatisfy` Txt.isInfixOf "tt-folder-suggestions"
+            metaHtml `shouldSatisfy` Txt.isInfixOf "tt-tag-suggestions"
+            metaHtml `shouldSatisfy` (not . Txt.isInfixOf "<datalist")
             metaHtml `shouldSatisfy` Txt.isInfixOf "work/notes"
+            metaHtml `shouldSatisfy` Txt.isInfixOf "#メモ"
             metaHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionBulkExport
             formatApiClientError jaMessages (ClientApiError 404 (ApiError ErrNotFound "missing" Nothing))
                 `shouldBe` jaMessages.errNotFoundMessage
@@ -7413,7 +7422,7 @@ spec = do
                 afterCreate = applyDocumentCreated jaMessages (Right docMid) sortedBase
             map (.id) afterCreate.documentSummaries `shouldBe` [docA.id, docMid.id, docB.id]
 
-            -- 5. 2nd+ tag datalist suggestions preserve separator/spacing (ASCII/fullwidth) and exclude duplicates
+            -- 5. 2nd+ tag inline suggestions highlight selected tags and filter partial 2nd+ input (ASCII/fullwidth)
             t1 <- expectRight (mkTag "work")
             t2 <- expectRight (mkTag "haskell")
             let tagState :: ClientState
@@ -7424,18 +7433,22 @@ spec = do
                     }
                 tagHtml :: Text
                 tagHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () tagState (viewClient jaMessages tagState)))
-            tagHtml `shouldSatisfy` Txt.isInfixOf "value=\"work, haskell\""
-            tagHtml `shouldSatisfy` (not . Txt.isInfixOf "value=\"work, work\"")
+            tagHtml `shouldSatisfy` Txt.isInfixOf "tt-tag-suggestions"
+            tagHtml `shouldSatisfy` Txt.isInfixOf "#work"
+            tagHtml `shouldSatisfy` Txt.isInfixOf "#haskell"
             let fullwidthTagState :: ClientState
                 fullwidthTagState = tagState { draft = withDraftTags "work、" (draftFromDocument docA) }
                 fullwidthTagHtml :: Text
                 fullwidthTagHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () fullwidthTagState (viewClient jaMessages fullwidthTagState)))
-            fullwidthTagHtml `shouldSatisfy` Txt.isInfixOf "value=\"work、haskell\""
+            fullwidthTagHtml `shouldSatisfy` Txt.isInfixOf "#haskell"
             let spacelessTagState :: ClientState
                 spacelessTagState = tagState { draft = withDraftTags "work,ha" (draftFromDocument docA) }
                 spacelessTagHtml :: Text
                 spacelessTagHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () spacelessTagState (viewClient jaMessages spacelessTagState)))
-            spacelessTagHtml `shouldSatisfy` Txt.isInfixOf "value=\"work,haskell\""
+                spacelessTagGroupHtml :: Text
+                spacelessTagGroupHtml = fst (Txt.breakOn "</div>" (snd (Txt.breakOn "tt-tag-suggestions" spacelessTagHtml)))
+            spacelessTagGroupHtml `shouldSatisfy` Txt.isInfixOf ">#haskell<"
+            spacelessTagGroupHtml `shouldSatisfy` (not . Txt.isInfixOf ">#work<")
 
             -- 6. Incremental bulk export reports progress, cancels cleanly, and discards stale responses
             (sExpStart, expPageActs) <- runUpdateStep env RequestBulkExport authBase
@@ -12395,6 +12408,194 @@ spec = do
                 stAfterOffline = resetWorkspaceForOfflineCached session.user Nothing stAfterLogout
             stAfterLogout.appBasePath `shouldBe` subBase
             stAfterOffline.appBasePath `shouldBe` subBase
+
+    describe "M35 Phase 2: Custom inline metadata suggestion UI for folder and tag inputs" $ do
+        it "builds and applies folder suggestion items with exact-match full list, case-insensitive filtering, and toggle-off" $ do
+            fWork  <- expectRight (mkFolderPath "work/notes")
+            fDiary <- expectRight (mkFolderPath "Diary/2026")
+            fIdeas <- expectRight (mkFolderPath "ideas")
+            let folders :: [FolderPath]
+                folders = [fWork, fDiary, fIdeas]
+            -- Empty input shows all folders inactive
+            buildFolderSuggestionItems "" folders `shouldBe`
+                [ FolderSuggestionItem fWork  False
+                , FolderSuggestionItem fDiary False
+                , FolderSuggestionItem fIdeas False
+                ]
+            -- Exact match (including leading/trailing slashes normalization) keeps all folders visible so switching is 1 tap
+            buildFolderSuggestionItems " /work/notes/ " folders `shouldBe`
+                [ FolderSuggestionItem fWork  True
+                , FolderSuggestionItem fDiary False
+                , FolderSuggestionItem fIdeas False
+                ]
+            -- Partial input filters case-insensitively
+            buildFolderSuggestionItems "diary" folders `shouldBe`
+                [ FolderSuggestionItem fDiary False ]
+            -- Non-matching new folder input produces no suggestions
+            buildFolderSuggestionItems "brand/new" folders `shouldBe` []
+            -- Applying selects inactive folder, switches to another, and toggles off active folder to root
+            applyFolderSuggestion "" fWork `shouldBe` "work/notes"
+            applyFolderSuggestion "work/notes" fDiary `shouldBe` "Diary/2026"
+            applyFolderSuggestion " /work/notes/ " fWork `shouldBe` ""
+
+        it "builds and applies tag suggestion items with multi-tag selection, toggle-off, fullwidth delimiters, and 2nd+ partial completion" $ do
+            tWork    <- expectRight (mkTag "work")
+            tHaskell <- expectRight (mkTag "Haskell")
+            tMemo    <- expectRight (mkTag "メモ")
+            let tags :: [Tag]
+                tags = [tWork, tHaskell, tMemo]
+            -- Empty input lists all tags inactive
+            buildTagSuggestionItems "" tags `shouldBe`
+                [ TagSuggestionItem tWork    False
+                , TagSuggestionItem tHaskell False
+                , TagSuggestionItem tMemo    False
+                ]
+            -- Exact selected tags (ASCII and fullwidth delimiters) show full list with active highlights
+            buildTagSuggestionItems "work、メモ" tags `shouldBe`
+                [ TagSuggestionItem tWork    True
+                , TagSuggestionItem tHaskell False
+                , TagSuggestionItem tMemo    True
+                ]
+            buildTagSuggestionItems "work，メモ" tags `shouldBe`
+                [ TagSuggestionItem tWork    True
+                , TagSuggestionItem tHaskell False
+                , TagSuggestionItem tMemo    True
+                ]
+            -- Partial trailing fragment filters only unselected matching tags case-insensitively
+            buildTagSuggestionItems "work, has" tags `shouldBe`
+                [ TagSuggestionItem tHaskell False ]
+            buildTagSuggestionItems "work, wo" tags `shouldBe` []
+            -- New tag followed by delimiter shows all existing tags again
+            buildTagSuggestionItems "新規タグ, " tags `shouldBe`
+                [ TagSuggestionItem tWork    False
+                , TagSuggestionItem tHaskell False
+                , TagSuggestionItem tMemo    False
+                ]
+            -- Non-matching new trailing tag yields empty suggestions
+            buildTagSuggestionItems "work, 全く新規" tags `shouldBe` []
+            -- Apply: add, append 2nd+, complete partial fragment, toggle off (including duplicates)
+            applyTagSuggestion tags "" tWork `shouldBe` "work"
+            applyTagSuggestion tags "work" tMemo `shouldBe` "work, メモ"
+            applyTagSuggestion tags "work, has" tHaskell `shouldBe` "work, Haskell"
+            applyTagSuggestion tags "新規タグ、メ" tMemo `shouldBe` "新規タグ, メモ"
+            applyTagSuggestion tags "新規タグ，メ" tMemo `shouldBe` "新規タグ, メモ"
+            applyTagSuggestion tags "work、メモ" tWork `shouldBe` "メモ"
+            applyTagSuggestion tags "work, work, メモ" tWork `shouldBe` "メモ"
+
+        it "updates draft metadata and schedules lightweight draft persistence on suggestion actions, while guarding read-only trashed docs" $ do
+            doc <- mkSampleDocument "doc-m35-1" "整理テスト"
+            fWork <- expectRight (mkFolderPath "work/notes")
+            tMemo <- expectRight (mkTag "メモ")
+            tIdea <- expectRight (mkTag "アイデア")
+            (env, _, _, savedDraftsRef, _, _) <- mkFullMockClientEnv (\ _ -> pure (Left "unused")) (pure (Right [])) (pure FilePickCancelled)
+            authBase <- mkAuthenticatedState
+            let activeSt :: ClientState
+                activeSt = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { metadataPanelOpen = True
+                    , availableFolders  = [fWork]
+                    , availableTags     = [tMemo, tIdea]
+                    }
+            -- Folder select -> dirty + draft meta persisted
+            (s1, _) <- runUpdateStep env (SelectDraftFolderSuggestion fWork) activeSt
+            s1.draft.folderInput `shouldBe` "work/notes"
+            isCurrentDocumentDirty s1 `shouldBe` True
+            saved1 <- readIORef savedDraftsRef
+            length saved1 `shouldBe` 1
+            -- Folder re-select -> toggled off back to root (clean again)
+            (s2, _) <- runUpdateStep env (SelectDraftFolderSuggestion fWork) s1
+            s2.draft.folderInput `shouldBe` ""
+            isCurrentDocumentDirty s2 `shouldBe` False
+            -- Tag toggle add -> 2nd tag add -> toggle off 1st tag
+            (s3, _) <- runUpdateStep env (ToggleDraftTagSuggestion tMemo) s2
+            s3.draft.tagsInput `shouldBe` "メモ"
+            (s4, _) <- runUpdateStep env (ToggleDraftTagSuggestion tIdea) s3
+            s4.draft.tagsInput `shouldBe` "メモ, アイデア"
+            (s5, _) <- runUpdateStep env (ToggleDraftTagSuggestion tMemo) s4
+            s5.draft.tagsInput `shouldBe` "アイデア"
+            -- Read-only trashed document ignores both suggestion actions
+            let trashedDoc :: Document
+                trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) doc
+                trashedSt :: ClientState
+                trashedSt = (applyDocumentCreated jaMessages (Right trashedDoc) authBase)
+                    { metadataPanelOpen = True
+                    , availableFolders  = [fWork]
+                    , availableTags     = [tMemo, tIdea]
+                    }
+            writeIORef savedDraftsRef []
+            (sTr1, _) <- runUpdateStep env (SelectDraftFolderSuggestion fWork) trashedSt
+            (sTr2, _) <- runUpdateStep env (ToggleDraftTagSuggestion tMemo) sTr1
+            sTr2.draft.folderInput `shouldBe` ""
+            sTr2.draft.tagsInput `shouldBe` ""
+            readIORef savedDraftsRef `shouldReturn` []
+            -- Unselected document also ignores both suggestion actions
+            let noDocSt :: ClientState
+                noDocSt = authBase
+                    { metadataPanelOpen = True
+                    , availableFolders  = [fWork]
+                    , availableTags     = [tMemo]
+                    }
+            (sNo1, _) <- runUpdateStep env (SelectDraftFolderSuggestion fWork) noDocSt
+            (sNo2, _) <- runUpdateStep env (ToggleDraftTagSuggestion tMemo) sNo1
+            sNo2.draft.folderInput `shouldBe` ""
+            sNo2.draft.tagsInput `shouldBe` ""
+            readIORef savedDraftsRef `shouldReturn` []
+
+        it "renders accessible inline suggestion chips without <datalist>, and hides suggestions when read-only or empty" $ do
+            doc <- mkSampleDocument "doc-m35-view" "表示テスト"
+            fWork <- expectRight (mkFolderPath "work/notes")
+            fDiary <- expectRight (mkFolderPath "diary")
+            tMemo <- expectRight (mkTag "メモ")
+            tIdea <- expectRight (mkTag "アイデア")
+            authBase <- mkAuthenticatedState
+            let activeSt :: ClientState
+                activeSt = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { metadataPanelOpen = True
+                    , availableFolders  = [fWork, fDiary]
+                    , availableTags     = [tMemo, tIdea]
+                    , draft             = withDraftTags "メモ" (withDraftFolder "work/notes" (draftFromDocument doc))
+                    }
+                activeHtml :: Text
+                activeHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () activeSt (viewClient jaMessages activeSt)))
+            activeHtml `shouldSatisfy` (not . Txt.isInfixOf "<datalist")
+            activeHtml `shouldSatisfy` (not . Txt.isInfixOf "list=\"tt-")
+            activeHtml `shouldSatisfy` Txt.isInfixOf "for=\"tt-meta-format-select\""
+            activeHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-meta-format-select\""
+            activeHtml `shouldSatisfy` Txt.isInfixOf "for=\"tt-meta-folder-input\""
+            activeHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-meta-folder-input\""
+            activeHtml `shouldSatisfy` Txt.isInfixOf "for=\"tt-meta-tag-input\""
+            activeHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-meta-tag-input\""
+            activeHtml `shouldSatisfy` Txt.isInfixOf "autocomplete=\"off\""
+            activeHtml `shouldSatisfy` Txt.isInfixOf "tt-folder-suggestions"
+            activeHtml `shouldSatisfy` Txt.isInfixOf "tt-tag-suggestions"
+            activeHtml `shouldSatisfy` Txt.isInfixOf jaMessages.folderSuggestionsAriaLabel
+            activeHtml `shouldSatisfy` Txt.isInfixOf jaMessages.tagSuggestionsAriaLabel
+            activeHtml `shouldSatisfy` Txt.isInfixOf "tt-suggestion-chip-active"
+            activeHtml `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"true\""
+            activeHtml `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"false\""
+            activeHtml `shouldSatisfy` Txt.isInfixOf "work/notes"
+            activeHtml `shouldSatisfy` Txt.isInfixOf "diary"
+            activeHtml `shouldSatisfy` Txt.isInfixOf "#メモ"
+            activeHtml `shouldSatisfy` Txt.isInfixOf "#アイデア"
+            -- Empty available lists omit suggestion groups
+            let emptySt :: ClientState
+                emptySt = activeSt { availableFolders = [], availableTags = [] }
+                emptyHtml :: Text
+                emptyHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () emptySt (viewClient jaMessages emptySt)))
+            emptyHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-folder-suggestions")
+            emptyHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-tag-suggestions")
+            -- Trashed (read-only) document omits suggestion groups even when candidates exist
+            let trashedDoc :: Document
+                trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) doc
+                trashedSt :: ClientState
+                trashedSt = (applyDocumentCreated jaMessages (Right trashedDoc) authBase)
+                    { metadataPanelOpen = True
+                    , availableFolders  = [fWork]
+                    , availableTags     = [tMemo]
+                    }
+                trashedHtml :: Text
+                trashedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () trashedSt (viewClient jaMessages trashedSt)))
+            trashedHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-folder-suggestions")
+            trashedHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-tag-suggestions")
 
 recordingTransport ::
        IORef (Maybe HttpRequest)
