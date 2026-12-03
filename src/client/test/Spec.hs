@@ -65,6 +65,7 @@ import           TamaTsuzura.Client.Api
     , getCurrentUser
     , getDocument
     , getDocumentRevision
+    , isAuthMismatchError
     , isUnauthorizedError
     , listDocumentRevisions
     , listDocuments
@@ -73,6 +74,7 @@ import           TamaTsuzura.Client.Api
     , loginUser
     , logoutUser
     , mkApiBaseUrl
+    , mkHttpResponse
     , parseAppBasePath
     , parseJsonResponse
     , parseNoContentResponse
@@ -86,6 +88,7 @@ import           TamaTsuzura.Client.Api
     , restoreDocumentRevision
     , softDeleteDocument
     , updateDocument
+    , withExpectedUserId
     )
 import           TamaTsuzura.Client.App
     ( AccountSettingsState(..)
@@ -503,9 +506,9 @@ spec = do
 
         it "decodes ok and error JSFFI fetch payloads" $ do
             decodeFetchResultJson "{\"ok\":true,\"status\":200,\"body\":\"{\\\"status\\\":\\\"ok\\\"}\"}"
-                `shouldBe` RawFetchOk 200 "{\"status\":\"ok\"}"
+                `shouldBe` RawFetchOk 200 Nothing "{\"status\":\"ok\"}"
             decodeFetchResultJson "{\"ok\":true,\"status\":204,\"body\":\"\"}"
-                `shouldBe` RawFetchOk 204 ""
+                `shouldBe` RawFetchOk 204 Nothing ""
             decodeFetchResultJson "{\"ok\":false,\"error\":\"Failed to fetch\"}"
                 `shouldBe` RawFetchFailed "Failed to fetch"
 
@@ -731,8 +734,9 @@ spec = do
 
                 client :: ApiClient
                 client = ApiClient
-                    { baseUrl   = defaultApiBaseUrl
-                    , transport = HttpTransport (\ _ -> pure (Left "must not be called"))
+                    { baseUrl        = defaultApiBaseUrl
+                    , transport      = HttpTransport (\ _ -> pure (Left "must not be called"))
+                    , expectedUserId = Nothing
                     }
             regRes <- registerUser client (RegisterRequest uname Nothing shortPass)
             case regRes of
@@ -772,6 +776,7 @@ spec = do
                 res = HttpResponse
                     { statusCode = 409
                     , body       = encodeStrict apiErr
+                    , authUserId = Nothing
                     }
             (parseJsonResponse 200 res :: Either ApiClientError Document)
                 `shouldBe` Left (ClientApiError 409 apiErr)
@@ -781,18 +786,21 @@ spec = do
                 htmlErr = HttpResponse
                     { statusCode = 502
                     , body       = "Bad Gateway"
+                    , authUserId = Nothing
                     }
 
                 redirectRes :: HttpResponse
                 redirectRes = HttpResponse
                     { statusCode = 302
                     , body       = "Found"
+                    , authUserId = Nothing
                     }
 
                 malformedOk :: HttpResponse
                 malformedOk = HttpResponse
                     { statusCode = 200
                     , body       = "{invalid-json"
+                    , authUserId = Nothing
                     }
             (parseJsonResponse 200 htmlErr :: Either ApiClientError Document)
                 `shouldBe` Left (ClientHttpError 502 "Bad Gateway")
@@ -801,7 +809,7 @@ spec = do
             case (parseJsonResponse 200 malformedOk :: Either ApiClientError Document) of
                 Left ClientDecodeError{} -> pure ()
                 other -> expectationFailure ("Expected ClientDecodeError, got: " <> show other)
-            parseNoContentResponse (HttpResponse 204 "") `shouldBe` Right ()
+            parseNoContentResponse (mkHttpResponse 204 "") `shouldBe` Right ()
             parseNoContentResponse htmlErr `shouldBe` Left (ClientHttpError 502 "Bad Gateway")
 
         it "executes all high-level auth and document API operations against injected HttpTransport" $ do
@@ -831,34 +839,35 @@ spec = do
             lastReqRef <- newIORef (Nothing :: Maybe HttpRequest)
             let mkClient :: HttpResponse -> ApiClient
                 mkClient fixedRes = ApiClient
-                    { baseUrl   = defaultApiBaseUrl
-                    , transport = recordingTransport lastReqRef (Right fixedRes)
+                    { baseUrl        = defaultApiBaseUrl
+                    , transport      = recordingTransport lastReqRef (Right fixedRes)
+                    , expectedUserId = Nothing
                     }
 
-            eHealth <- fetchHealth (mkClient (HttpResponse 200 (encodeStrict healthOk)))
+            eHealth <- fetchHealth (mkClient (mkHttpResponse 200 (encodeStrict healthOk)))
             eHealth `shouldBe` Right healthOk
 
-            eReg <- registerUser (mkClient (HttpResponse 201 (encodeStrict session)))
+            eReg <- registerUser (mkClient (mkHttpResponse 201 (encodeStrict session)))
                 (RegisterRequest session.user.username session.user.displayName pass)
             eReg `shouldBe` Right session
 
-            eLogin <- loginUser (mkClient (HttpResponse 200 (encodeStrict session)))
+            eLogin <- loginUser (mkClient (mkHttpResponse 200 (encodeStrict session)))
                 (LoginRequest session.user.username pass)
             eLogin `shouldBe` Right session
 
-            eMe <- getCurrentUser (mkClient (HttpResponse 200 (encodeStrict session)))
+            eMe <- getCurrentUser (mkClient (mkHttpResponse 200 (encodeStrict session)))
             eMe `shouldBe` Right session
 
-            eLogout <- logoutUser (mkClient (HttpResponse 204 "")) csrf
+            eLogout <- logoutUser (mkClient (mkHttpResponse 204 "")) csrf
             eLogout `shouldBe` Right ()
 
-            eList <- listDocuments (mkClient (HttpResponse 200 (encodeStrict sampleList))) defaultDocumentListQuery
+            eList <- listDocuments (mkClient (mkHttpResponse 200 (encodeStrict sampleList))) defaultDocumentListQuery
             eList `shouldBe` Right sampleList
 
-            eCreated <- createDocument (mkClient (HttpResponse 201 (encodeStrict sampleDoc))) csrf defaultCreateDocumentRequest
+            eCreated <- createDocument (mkClient (mkHttpResponse 201 (encodeStrict sampleDoc))) csrf defaultCreateDocumentRequest
             eCreated `shouldBe` Right sampleDoc
 
-            eGot <- getDocument (mkClient (HttpResponse 200 (encodeStrict sampleDoc))) sampleDoc.id
+            eGot <- getDocument (mkClient (mkHttpResponse 200 (encodeStrict sampleDoc))) sampleDoc.id
             eGot `shouldBe` Right sampleDoc
 
             let updReq :: UpdateDocumentRequest
@@ -871,22 +880,22 @@ spec = do
                     , baseRevision = Nothing
                     , baseUpdatedAt = Nothing
                     }
-            eUpdated <- updateDocument (mkClient (HttpResponse 200 (encodeStrict sampleDoc))) csrf sampleDoc.id updReq
+            eUpdated <- updateDocument (mkClient (mkHttpResponse 200 (encodeStrict sampleDoc))) csrf sampleDoc.id updReq
             eUpdated `shouldBe` Right sampleDoc
 
-            eSoftDel <- softDeleteDocument (mkClient (HttpResponse 200 (encodeStrict sampleDoc))) csrf sampleDoc.id
+            eSoftDel <- softDeleteDocument (mkClient (mkHttpResponse 200 (encodeStrict sampleDoc))) csrf sampleDoc.id
             eSoftDel `shouldBe` Right sampleDoc
 
-            eRestored <- restoreDocument (mkClient (HttpResponse 200 (encodeStrict sampleDoc))) csrf sampleDoc.id
+            eRestored <- restoreDocument (mkClient (mkHttpResponse 200 (encodeStrict sampleDoc))) csrf sampleDoc.id
             eRestored `shouldBe` Right sampleDoc
 
-            ePermDel <- permanentDeleteDocument (mkClient (HttpResponse 204 "")) csrf sampleDoc.id
+            ePermDel <- permanentDeleteDocument (mkClient (mkHttpResponse 204 "")) csrf sampleDoc.id
             ePermDel `shouldBe` Right ()
 
-            eTags <- listTags (mkClient (HttpResponse 200 (encodeStrict sampleTags)))
+            eTags <- listTags (mkClient (mkHttpResponse 200 (encodeStrict sampleTags)))
             eTags `shouldBe` Right sampleTags
 
-            eFolders <- listFolders (mkClient (HttpResponse 200 (encodeStrict sampleFolders)))
+            eFolders <- listFolders (mkClient (mkHttpResponse 200 (encodeStrict sampleFolders)))
             eFolders `shouldBe` Right sampleFolders
 
             mLastReq <- readIORef lastReqRef
@@ -900,8 +909,9 @@ spec = do
         it "propagates network transport failures as ClientNetworkError" $ do
             let failClient :: ApiClient
                 failClient = ApiClient
-                    { baseUrl   = defaultApiBaseUrl
-                    , transport = HttpTransport (\ _ -> pure (Left "offline"))
+                    { baseUrl        = defaultApiBaseUrl
+                    , transport      = HttpTransport (\ _ -> pure (Left "offline"))
+                    , expectedUserId = Nothing
                     }
             res <- fetchHealth failClient
             res `shouldBe` Left (ClientNetworkError "offline")
@@ -1263,7 +1273,7 @@ spec = do
             docA <- mkSampleDocument "doc-mvu-a" "文書A"
             docB <- mkSampleDocument "doc-mvu-b" "文書B"
             authBase <- mkAuthenticatedState
-            (env, reqRef, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0)))))
+            (env, reqRef, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0)))))
             let dirtyState :: ClientState
                 dirtyState = authBase
                     { selectedDocument = Just docA
@@ -1306,14 +1316,14 @@ spec = do
             authBase <- mkAuthenticatedState
             (env, reqRef, cmdRef) <- mkMockClientEnv $ \ req ->
                 if req.method == MethodPost && req.url == "/api/documents"
-                    then pure (Right (HttpResponse 201 (encodeStrict doc)))
+                    then pure (Right (mkHttpResponse 201 (encodeStrict doc)))
                     else if req.method == MethodGet && Txt.isPrefixOf "/api/documents" req.url
-                        then pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary doc] 1))))
+                        then pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary doc] 1))))
                         else if req.url == "/api/tags"
-                            then pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                            then pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                             else if req.url == "/api/folders"
-                                then pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
-                                else pure (Right (HttpResponse 200 (encodeStrict doc)))
+                                then pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                                else pure (Right (mkHttpResponse 200 (encodeStrict doc)))
 
             -- Invalid title blocks PUT and records localized validation error
             let badDraftState :: ClientState
@@ -1366,7 +1376,7 @@ spec = do
             doc <- mkSampleDocument "doc-mvu-ops" "操作テスト"
             otherId <- expectRight (mkDocumentId "doc-other")
             authBase <- mkAuthenticatedState
-            (env, _reqRef, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            (env, _reqRef, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
             let base :: ClientState
                 base = authBase
                     { selectedDocument  = Just doc
@@ -1783,7 +1793,7 @@ spec = do
         it "memoizes Markdown preview AST in ClientState and handles whole-word search, focus, and EvtCloseSearch" $ do
             doc <- mkSampleDocument "doc-m11-p2" "M11P2"
             authBase <- mkAuthenticatedState
-            (env, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            (env, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
             let startState :: ClientState
                 startState =
                     (applyDocumentCreated jaMessages (Right doc) authBase)
@@ -1902,7 +1912,7 @@ spec = do
             doc <- mkSampleDocument "doc-m11-p3a" "モバイル確認"
             authBase <- mkAuthenticatedState
             savedDsRef <- newIORef ([] :: [DisplaySettings])
-            (baseEnv, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            (baseEnv, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
             let env :: ClientEnv
                 env = baseEnv
                     { offlineStore = baseEnv.offlineStore
@@ -2162,7 +2172,7 @@ spec = do
 
             -- 3. Initialize loads isViewportCompact and Viewport*Changed preserves narrow >= compact invariant
             savedDsRef <- newIORef ([] :: [DisplaySettings])
-            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
             let env :: ClientEnv
                 env = baseEnv
                     { offlineStore = baseEnv.offlineStore
@@ -2389,7 +2399,7 @@ spec = do
 
             -- 3. SetMobileToolbarPosition updates state, persists via saveDisplaySettings, and survives logout reset
             savedDsRef <- newIORef ([] :: [DisplaySettings])
-            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
             let env :: ClientEnv
                 env = baseEnv
                     { offlineStore = noopOfflineStore
@@ -2609,31 +2619,31 @@ spec = do
                 (\ req ->
                     case (req.method, req.url) of
                         (MethodGet, u) | Txt.isInfixOf "status=trashed" u ->
-                            pure $ Right $ HttpResponse 200 $ LazyBS.toStrict $ Aeson.encode DocumentListResponse
+                            pure $ Right $ mkHttpResponse 200 $ LazyBS.toStrict $ Aeson.encode DocumentListResponse
                                 { documents = [toDocumentSummary trashedDoc1]
                                 , total     = 1
                                 }
                         (MethodGet, u) | u == "/api/documents" || Txt.isPrefixOf "/api/documents?" u ->
-                            pure $ Right $ HttpResponse 200 $ LazyBS.toStrict $ Aeson.encode DocumentListResponse
+                            pure $ Right $ mkHttpResponse 200 $ LazyBS.toStrict $ Aeson.encode DocumentListResponse
                                 { documents = [toDocumentSummary doc1, toDocumentSummary doc2]
                                 , total     = 2
                                 }
                         (MethodGet, u) | Txt.isInfixOf "/api/documents/doc-bulk-1" u ->
-                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode doc1))))
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode doc1))))
                         (MethodGet, u) | Txt.isInfixOf "/api/documents/doc-bulk-2" u ->
-                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode doc2))))
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode doc2))))
                         (MethodPost, u) | Txt.isSuffixOf "/restore" u ->
-                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode doc1))))
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode doc1))))
                         (MethodDelete, u) | Txt.isSuffixOf "/permanent" u ->
-                            pure (Right (HttpResponse 204 ""))
+                            pure (Right (mkHttpResponse 204 ""))
                         (MethodPost, u) | Txt.isSuffixOf "/api/documents" u ->
-                            pure (Right (HttpResponse 201 (LazyBS.toStrict (Aeson.encode doc1))))
+                            pure (Right (mkHttpResponse 201 (LazyBS.toStrict (Aeson.encode doc1))))
                         (MethodGet, u) | Txt.isInfixOf "/api/tags" u ->
-                            pure (Right (HttpResponse 200 "{\"tags\":[]}"))
+                            pure (Right (mkHttpResponse 200 "{\"tags\":[]}"))
                         (MethodGet, u) | Txt.isInfixOf "/api/folders" u ->
-                            pure (Right (HttpResponse 200 "{\"folders\":[]}"))
+                            pure (Right (mkHttpResponse 200 "{\"folders\":[]}"))
                         _ ->
-                            pure (Right (HttpResponse 200 "{}"))
+                            pure (Right (mkHttpResponse 200 "{}"))
                 )
                 (pure (Right []))
                 (pure FilePickCancelled)
@@ -3089,7 +3099,7 @@ spec = do
                 savedDoc = withDocUpdatedAt sampleLaterUtcTime (withDocBody (DocumentBody "編集中1") doc)
             (env, _reqRef, _cmdRef, savedDraftsRef, deletedIdsRef, _exportsRef) <-
                 mkFullMockClientEnv
-                    (\ _ -> pure (Right (HttpResponse 200 (encodeStrict savedDoc))))
+                    (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict savedDoc))))
                     (pure (Right []))
                     (pure FilePickCancelled)
 
@@ -3236,12 +3246,12 @@ spec = do
                 mkFullMockClientEnv
                     (\ req ->
                         if req.method == MethodGet && req.url == "/api/documents/doc-recover"
-                            then pure (Right (HttpResponse 200 (encodeStrict doc)))
+                            then pure (Right (mkHttpResponse 200 (encodeStrict doc)))
                             else if req.method == MethodGet && req.url == "/api/documents/doc-deleted-remote"
-                                then pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                                then pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
                                 else if req.method == MethodPost && req.url == "/api/documents"
-                                    then pure (Right (HttpResponse 201 (encodeStrict recoveredDoc)))
-                                    else pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                                    then pure (Right (mkHttpResponse 201 (encodeStrict recoveredDoc)))
+                                    else pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
                     )
                     (pure (Right [storedForDoc]))
                     (pure FilePickCancelled)
@@ -3374,12 +3384,12 @@ spec = do
                 mkFullMockClientEnv
                     (\ req ->
                         if req.method == MethodPost && req.url == "/api/documents"
-                            then pure (Right (HttpResponse 201 (encodeStrict importedDoc)))
+                            then pure (Right (mkHttpResponse 201 (encodeStrict importedDoc)))
                             else if req.url == "/api/tags"
-                                then pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                                then pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                                 else if req.url == "/api/folders"
-                                    then pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
-                                    else pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                                    then pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                                    else pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
                     )
                     (pure (Right []))
                     (pure picked)
@@ -3513,21 +3523,21 @@ spec = do
                 mkFullMockClientEnv
                     (\ req -> case (req.method, req.url) of
                         (MethodGet, "/api/health") ->
-                            pure (Right (HttpResponse 200 (encodeStrict healthOk)))
+                            pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
                         (MethodGet, "/api/auth/me") ->
-                            pure (Right (HttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "Authentication required" Nothing))))
+                            pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "Authentication required" Nothing))))
                         (MethodPost, "/api/auth/register") ->
-                            pure (Right (HttpResponse 201 (encodeStrict aliceSession)))
+                            pure (Right (mkHttpResponse 201 (encodeStrict aliceSession)))
                         (MethodGet, "/api/documents") ->
-                            pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary aliceDoc] 1))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary aliceDoc] 1))))
                         (MethodGet, "/api/tags") ->
-                            pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                         (MethodGet, "/api/folders") ->
-                            pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
                         (MethodPost, "/api/documents") ->
-                            pure (Right (HttpResponse 201 (encodeStrict aliceDoc)))
+                            pure (Right (mkHttpResponse 201 (encodeStrict aliceDoc)))
                         _ ->
-                            pure (Right (HttpResponse 200 (encodeStrict aliceDoc)))
+                            pure (Right (mkHttpResponse 200 (encodeStrict aliceDoc)))
                     )
                     (pure (Right []))
                     (pure FilePickCancelled)
@@ -3593,7 +3603,7 @@ spec = do
                     }
             (env, _reqRef, cmdRef, _savedRef, deletedIdsRef, _exportsRef) <-
                 mkFullMockClientEnv
-                    (\ _ -> pure (Right (HttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "Session expired" Nothing)))))
+                    (\ _ -> pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "Session expired" Nothing)))))
                     (pure (Right [localSd]))
                     (pure FilePickCancelled)
 
@@ -3659,11 +3669,11 @@ spec = do
                 mkFullMockClientEnv
                     (\ req -> case (req.method, req.url) of
                         (MethodPost, "/api/auth/logout") ->
-                            pure (Right (HttpResponse 204 ""))
+                            pure (Right (mkHttpResponse 204 ""))
                         (MethodGet, "/api/documents/doc-bob-iso") ->
-                            pure (Right (HttpResponse 200 (encodeStrict docBob)))
+                            pure (Right (mkHttpResponse 200 (encodeStrict docBob)))
                         _ ->
-                            pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
                     )
                     (pure (Right [sdAlice, sdBob, sdLegacy]))
                     (pure FilePickCancelled)
@@ -3713,11 +3723,11 @@ spec = do
         it "handles login 401 failure, ignores RefreshAll/duplicate submit while submitting, and handles logout 401/network errors" $ do
             (env, reqRef, cmdRef) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
                 (MethodPost, "/api/auth/login") ->
-                    pure (Right (HttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "Invalid credentials" Nothing))))
+                    pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "Invalid credentials" Nothing))))
                 (MethodPost, "/api/auth/logout") ->
                     pure (Left "network-offline")
                 _ ->
-                    pure (Right (HttpResponse 200 (encodeStrict healthOk)))
+                    pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
 
             let loginFormState :: ClientState
                 loginFormState = resetWorkspaceForUnauthenticated
@@ -3906,15 +3916,16 @@ spec = do
                     }
                 mkClient :: HttpResponse -> ApiClient
                 mkClient fixed = ApiClient
-                    { baseUrl   = defaultApiBaseUrl
-                    , transport = HttpTransport (\ _ -> pure (Right fixed))
+                    { baseUrl        = defaultApiBaseUrl
+                    , transport      = HttpTransport (\ _ -> pure (Right fixed))
+                    , expectedUserId = Nothing
                     }
-            eList <- listDocumentRevisions (mkClient (HttpResponse 200 (encodeStrict listRes))) doc.id Nothing Nothing
+            eList <- listDocumentRevisions (mkClient (mkHttpResponse 200 (encodeStrict listRes))) doc.id Nothing Nothing
             eList `shouldBe` Right listRes
-            eDetail <- getDocumentRevision (mkClient (HttpResponse 200 (encodeStrict detail1))) doc.id initialRevisionNumber
+            eDetail <- getDocumentRevision (mkClient (mkHttpResponse 200 (encodeStrict detail1))) doc.id initialRevisionNumber
             eDetail `shouldBe` Right detail1
             eRestored <- restoreDocumentRevision
-                (mkClient (HttpResponse 200 (encodeStrict doc)))
+                (mkClient (mkHttpResponse 200 (encodeStrict doc)))
                 csrf
                 doc.id
                 initialRevisionNumber
@@ -4128,22 +4139,22 @@ spec = do
                                 { revisions = summaries
                                 , total     = length summaries
                                 }
-                        pure (Right (HttpResponse 200 (encodeStrict res)))
+                        pure (Right (mkHttpResponse 200 (encodeStrict res)))
                     | req.method == MethodGet && req.url == "/api/documents/doc-mvu-rev/revisions/1" =
-                        pure (Right (HttpResponse 200 (encodeStrict detail1)))
+                        pure (Right (mkHttpResponse 200 (encodeStrict detail1)))
                     | req.method == MethodGet && req.url == "/api/documents/doc-mvu-rev/revisions/2" =
-                        pure (Right (HttpResponse 200 (encodeStrict detail2)))
+                        pure (Right (mkHttpResponse 200 (encodeStrict detail2)))
                     | req.method == MethodGet && req.url == "/api/documents/doc-mvu-rev/revisions/3" =
-                        pure (Right (HttpResponse 200 (encodeStrict detail3)))
+                        pure (Right (mkHttpResponse 200 (encodeStrict detail3)))
                     | req.method == MethodPost && req.url == "/api/documents/doc-mvu-rev/revisions/1/restore" = do
                         writeIORef restoredFlagRef True
-                        pure (Right (HttpResponse 200 (encodeStrict docV3)))
+                        pure (Right (mkHttpResponse 200 (encodeStrict docV3)))
                     | req.method == MethodPut && req.url == "/api/documents/doc-mvu-rev" =
-                        pure (Right (HttpResponse 200 (encodeStrict docV3)))
+                        pure (Right (mkHttpResponse 200 (encodeStrict docV3)))
                     | req.method == MethodGet && req.url == "/api/tags" =
-                        pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                     | req.method == MethodGet && req.url == "/api/folders" =
-                        pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
                     | otherwise =
                         pure (Left ("unexpected request: " <> showMethodUrl req))
 
@@ -4300,15 +4311,15 @@ spec = do
             let pageHandler :: HttpRequest -> IO (Either Text HttpResponse)
                 pageHandler req
                     | req.method == MethodGet && req.url == "/api/documents/doc-page/revisions" =
-                        pure (Right (HttpResponse 200 (encodeStrict page1)))
+                        pure (Right (mkHttpResponse 200 (encodeStrict page1)))
                     | req.method == MethodGet && req.url == "/api/documents/doc-page/revisions?offset=1" =
-                        pure (Right (HttpResponse 200 (encodeStrict page2)))
+                        pure (Right (mkHttpResponse 200 (encodeStrict page2)))
                     | req.method == MethodGet && req.url == "/api/documents/doc-page/revisions/2" =
-                        pure (Right (HttpResponse 200 (encodeStrict detail2)))
+                        pure (Right (mkHttpResponse 200 (encodeStrict detail2)))
                     | req.method == MethodPost && req.url == "/api/documents/doc-page/revisions/1/restore" =
-                        pure (Right (HttpResponse 409 (encodeStrict conflictErr)))
+                        pure (Right (mkHttpResponse 409 (encodeStrict conflictErr)))
                     | otherwise =
-                        pure (Right (HttpResponse 401 (encodeStrict unauthErr)))
+                        pure (Right (mkHttpResponse 401 (encodeStrict unauthErr)))
 
             (env, _, cmdRef, _, _, _) <- mkFullMockClientEnv pageHandler (pure (Right [])) (pure FilePickCancelled)
 
@@ -4507,9 +4518,9 @@ spec = do
             let handler :: HttpRequest -> IO (Either Text HttpResponse)
                 handler req
                     | req.method == MethodGet && req.url == "/api/documents/doc-ext-g1/revisions" =
-                        pure (Right (HttpResponse 200 (encodeStrict (RevisionListResponse [] 0))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse [] 0))))
                     | req.method == MethodGet && req.url == "/api/documents?status=trashed" =
-                        pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
                     | otherwise =
                         pure (Left "unexpected")
             (env, _, cmdRef, savedDraftsRef, _, _) <- mkFullMockClientEnv handler (pure (Right [])) (pure FilePickCancelled)
@@ -4752,15 +4763,15 @@ spec = do
             putCachedRef   <- newIORef []
             (baseEnv, reqRef, _) <- mkMockClientEnv $ \ req ->
                 if req.method == MethodPut && req.url == "/api/documents/doc-sync-ok"
-                    then pure (Right (HttpResponse 200 (encodeStrict syncedDoc)))
+                    then pure (Right (mkHttpResponse 200 (encodeStrict syncedDoc)))
                     else if req.url == "/api/health"
-                        then pure (Right (HttpResponse 200 "{\"status\":\"ok\"}"))
+                        then pure (Right (mkHttpResponse 200 "{\"status\":\"ok\"}"))
                         else if req.method == MethodGet && Txt.isPrefixOf "/api/documents" req.url
-                            then pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary syncedDoc] 1))))
+                            then pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary syncedDoc] 1))))
                             else if req.url == "/api/tags"
-                                then pure (Right (HttpResponse 200 "{\"tags\":[]}"))
+                                then pure (Right (mkHttpResponse 200 "{\"tags\":[]}"))
                                 else if req.url == "/api/folders"
-                                    then pure (Right (HttpResponse 200 "{\"folders\":[]}"))
+                                    then pure (Right (mkHttpResponse 200 "{\"folders\":[]}"))
                                     else pure (Left "unexpected request")
             let env :: ClientEnv
                 env = baseEnv
@@ -4824,15 +4835,15 @@ spec = do
             delConflictRef <- newIORef []
             (baseEnv, _, _) <- mkMockClientEnv $ \ req ->
                 if req.method == MethodPut && req.url == "/api/documents/doc-sync-conflict"
-                    then pure (Right (HttpResponse 409 "{\"error\":\"conflict\",\"message\":\"revision mismatch\"}"))
+                    then pure (Right (mkHttpResponse 409 "{\"error\":\"conflict\",\"message\":\"revision mismatch\"}"))
                     else if req.method == MethodPost && req.url == "/api/documents"
-                        then pure (Right (HttpResponse 201 (encodeStrict recoveredDoc)))
+                        then pure (Right (mkHttpResponse 201 (encodeStrict recoveredDoc)))
                         else if req.url == "/api/health"
-                            then pure (Right (HttpResponse 200 "{\"status\":\"ok\"}"))
+                            then pure (Right (mkHttpResponse 200 "{\"status\":\"ok\"}"))
                             else if req.url == "/api/tags"
-                                then pure (Right (HttpResponse 200 "{\"tags\":[]}"))
+                                then pure (Right (mkHttpResponse 200 "{\"tags\":[]}"))
                                 else if req.url == "/api/folders"
-                                    then pure (Right (HttpResponse 200 "{\"folders\":[]}"))
+                                    then pure (Right (mkHttpResponse 200 "{\"folders\":[]}"))
                                     else pure (Left "unexpected request")
             let env :: ClientEnv
                 env = baseEnv
@@ -4961,18 +4972,18 @@ spec = do
                 isOn <- readIORef onlineRef
                 case (httpReq.method, httpReq.url) of
                     (MethodGet, "/api/health")
-                        | isOn      -> pure (Right (HttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
+                        | isOn      -> pure (Right (mkHttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
                         | otherwise -> pure (Left "offline")
                     (MethodGet, "/api/auth/me")
-                        | isOn      -> pure (Right (HttpResponse 200 (encodeStrict session)))
+                        | isOn      -> pure (Right (mkHttpResponse 200 (encodeStrict session)))
                         | otherwise -> pure (Left "offline")
                     (MethodGet, url)
                         | isOn && "/api/documents" `Txt.isPrefixOf` url ->
-                            pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary doc] 1))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary doc] 1))))
                         | isOn && url == "/api/tags" ->
-                            pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                         | isOn && url == "/api/folders" ->
-                            pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
                         | otherwise -> pure (Left "offline")
                     _ -> pure (Left "unexpected")
 
@@ -5004,8 +5015,8 @@ spec = do
             -- 3. HTTP 401 on boot clears cached auth profile and stays unauthenticated
             (env401Base, _, _) <- mkMockClientEnv $ \ httpReq ->
                 case (httpReq.method, httpReq.url) of
-                    (MethodGet, "/api/auth/me") -> pure (Right (HttpResponse 401 "{\"error\":\"unauthorized\",\"message\":\"expired\"}"))
-                    (MethodGet, "/api/health")  -> pure (Right (HttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
+                    (MethodGet, "/api/auth/me") -> pure (Right (mkHttpResponse 401 "{\"error\":\"unauthorized\",\"message\":\"expired\"}"))
+                    (MethodGet, "/api/health")  -> pure (Right (mkHttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
                     _                           -> pure (Left "unexpected")
             let env401 :: ClientEnv
                 env401 = env401Base
@@ -5031,17 +5042,17 @@ spec = do
             (baseEnv, _, _) <- mkMockClientEnv $ \ httpReq ->
                 case (httpReq.method, httpReq.url) of
                     (MethodGet, "/api/health") ->
-                        pure (Right (HttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
+                        pure (Right (mkHttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
                     (MethodPost, "/api/documents") -> do
                         modifyIORef' createCountRef (+ 1)
-                        pure (Right (HttpResponse 201 (encodeStrict serverDocWithBody)))
+                        pure (Right (mkHttpResponse 201 (encodeStrict serverDocWithBody)))
                     (MethodGet, url)
                         | "/api/documents" `Txt.isPrefixOf` url ->
-                            pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary serverDocWithBody] 1))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary serverDocWithBody] 1))))
                         | url == "/api/tags" ->
-                            pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                         | url == "/api/folders" ->
-                            pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
                         | otherwise -> pure (Left "unexpected")
                     _ -> pure (Left "unexpected")
 
@@ -5219,7 +5230,7 @@ spec = do
                     , savedAt       = sampleLaterUtcTime
                     }
             (envSyncBase, _, _, savedDraftsRef, _, _) <- mkFullMockClientEnv
-                (\ _ -> pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0)))))
+                (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0)))))
                 (pure (Right []))
                 (pure FilePickCancelled)
             authSt <- mkAuthenticatedState
@@ -5249,9 +5260,9 @@ spec = do
             -- 5. Online SaveCurrentDocument on local- document uses POST and reconciles ID
             (envOnlineSave, reqRefSave, _) <- mkMockClientEnv $ \ httpReq ->
                 case (httpReq.method, httpReq.url) of
-                    (MethodPost, "/api/documents") -> pure (Right (HttpResponse 201 (encodeStrict serverDoc)))
-                    (MethodGet, "/api/tags")       -> pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
-                    (MethodGet, "/api/folders")    -> pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                    (MethodPost, "/api/documents") -> pure (Right (mkHttpResponse 201 (encodeStrict serverDoc)))
+                    (MethodGet, "/api/tags")       -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    (MethodGet, "/api/folders")    -> pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
                     _                              -> pure (Left "unexpected")
             let onlineWithLocal :: ClientState
                 onlineWithLocal = sFallbackCreate { networkStatus = NetworkOnline }
@@ -5345,19 +5356,19 @@ spec = do
                 mode <- readIORef failModeRef
                 case (req.method, req.url) of
                     (MethodGet, "/api/health") ->
-                        pure (Right (HttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
+                        pure (Right (mkHttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
                     (MethodPut, "/api/documents/doc-p2-1")
-                        | mode == 500 -> pure (Right (HttpResponse 500 "{\"error\":\"internal_error\",\"message\":\"temp\"}"))
-                        | otherwise   -> pure (Right (HttpResponse 413 "{\"error\":\"payload_too_large\",\"message\":\"too big\"}"))
+                        | mode == 500 -> pure (Right (mkHttpResponse 500 "{\"error\":\"internal_error\",\"message\":\"temp\"}"))
+                        | otherwise   -> pure (Right (mkHttpResponse 413 "{\"error\":\"payload_too_large\",\"message\":\"too big\"}"))
                     (MethodPut, "/api/documents/doc-p2-2") ->
-                        pure (Right (HttpResponse 200 (encodeStrict doc2Rev2)))
+                        pure (Right (mkHttpResponse 200 (encodeStrict doc2Rev2)))
                     (MethodGet, url)
                         | "/api/documents" `Txt.isPrefixOf` url ->
-                            pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary doc2Rev2] 1))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary doc2Rev2] 1))))
                         | url == "/api/tags" ->
-                            pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                         | url == "/api/folders" ->
-                            pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
                         | otherwise -> pure (Left "unexpected")
                     _ -> pure (Left "unexpected")
 
@@ -5484,15 +5495,15 @@ spec = do
             authBase <- mkAuthenticatedState
             (env, reqRef, _) <- mkMockClientEnv $ \ req ->
                 if req.method == MethodPut && req.url == "/api/documents/doc-sync-edge"
-                    then pure (Right (HttpResponse 200 (encodeStrict rev2Doc)))
+                    then pure (Right (mkHttpResponse 200 (encodeStrict rev2Doc)))
                     else if req.url == "/api/health"
-                        then pure (Right (HttpResponse 200 "{\"status\":\"ok\"}"))
+                        then pure (Right (mkHttpResponse 200 "{\"status\":\"ok\"}"))
                         else if req.method == MethodGet && Txt.isPrefixOf "/api/documents" req.url
-                            then pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary rev2Doc] 1))))
+                            then pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary rev2Doc] 1))))
                             else if req.url == "/api/tags"
-                                then pure (Right (HttpResponse 200 "{\"tags\":[]}"))
+                                then pure (Right (mkHttpResponse 200 "{\"tags\":[]}"))
                                 else if req.url == "/api/folders"
-                                    then pure (Right (HttpResponse 200 "{\"folders\":[]}"))
+                                    then pure (Right (mkHttpResponse 200 "{\"folders\":[]}"))
                                     else pure (Left "unexpected request")
 
             -- Queue offline save, then keep typing additional edits while syncing
@@ -5545,7 +5556,7 @@ spec = do
             uid <- mkSampleUserId "user-alice"
             (env, _, _) <- mkMockClientEnv $ \ req ->
                 if req.method == MethodGet && req.url == "/api/documents/doc-conf-apply"
-                    then pure (Right (HttpResponse 200 (encodeStrict serverLatest)))
+                    then pure (Right (mkHttpResponse 200 (encodeStrict serverLatest)))
                     else pure (Left "unexpected request")
 
             let conflict :: SyncConflict
@@ -5630,7 +5641,7 @@ spec = do
             authBase <- mkAuthenticatedState
             (env, _, _) <- mkMockClientEnv $ \ httpReq ->
                 if httpReq.method == MethodGet && httpReq.url == "/api/documents/doc-m7-cmp/revisions/compare?from=1&to=2"
-                    then pure (Right (HttpResponse 200 (encodeStrict cmpResp)))
+                    then pure (Right (mkHttpResponse 200 (encodeStrict cmpResp)))
                     else pure (Left "unexpected request")
 
             eCmp <- compareDocumentRevisions env.apiClient doc.id rev1 rev2
@@ -5726,17 +5737,17 @@ spec = do
             (baseEnv, reqRef, _) <- mkMockClientEnv $ \ httpReq ->
                 case (httpReq.method, httpReq.url) of
                     (MethodGet, "/api/documents/doc-m7-merge") ->
-                        pure (Right (HttpResponse 200 (encodeStrict serverDoc)))
+                        pure (Right (mkHttpResponse 200 (encodeStrict serverDoc)))
                     (MethodGet, "/api/documents/doc-m7-merge/revisions/1") ->
-                        pure (Right (HttpResponse 200 (encodeStrict baseDetail)))
+                        pure (Right (mkHttpResponse 200 (encodeStrict baseDetail)))
                     (MethodPut, "/api/documents/doc-m7-merge") ->
-                        pure (Right (HttpResponse 200 (encodeStrict mergedSavedDoc)))
+                        pure (Right (mkHttpResponse 200 (encodeStrict mergedSavedDoc)))
                     (MethodGet, "/api/tags") ->
-                        pure (Right (HttpResponse 200 "{\"tags\":[]}"))
+                        pure (Right (mkHttpResponse 200 "{\"tags\":[]}"))
                     (MethodGet, "/api/folders") ->
-                        pure (Right (HttpResponse 200 "{\"folders\":[]}"))
+                        pure (Right (mkHttpResponse 200 "{\"folders\":[]}"))
                     _ | httpReq.method == MethodGet && Txt.isPrefixOf "/api/documents" httpReq.url ->
-                        pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary mergedSavedDoc] 1))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary mergedSavedDoc] 1))))
                     _ -> pure (Left ("unexpected request: " <> httpReq.url))
             let env :: ClientEnv
                 env = baseEnv
@@ -5846,7 +5857,7 @@ spec = do
             -- 2. Manual SetCompareFromRevision / SetCompareToRevision / CompareRevisions and 401 expiry
             (envCmp, _, _) <- mkMockClientEnv $ \ req ->
                 if req.method == MethodGet && req.url == "/api/documents/doc-m7-edge/revisions/compare?from=2&to=1"
-                    then pure (Right (HttpResponse 200 (encodeStrict cmpResp)))
+                    then pure (Right (mkHttpResponse 200 (encodeStrict cmpResp)))
                     else pure (Left "unexpected")
             (sPicked, _) <- runActionQueue envCmp [SetCompareFromRevision rev2, SetCompareToRevision rev1, CompareRevisions] histOpen
             sPicked.revisionHistory.compareResult `shouldBe` Just cmpResp
@@ -5884,9 +5895,9 @@ spec = do
 
             (envClean, _, _) <- mkMockClientEnv $ \ req ->
                 case (req.method, req.url) of
-                    (MethodGet, "/api/documents/doc-m7-edge")             -> pure (Right (HttpResponse 200 (encodeStrict serverCleanDoc)))
-                    (MethodGet, "/api/documents/doc-m7-edge/revisions/1") -> pure (Right (HttpResponse 200 (encodeStrict baseDet)))
-                    (MethodPut, "/api/documents/doc-m7-edge")             -> pure (Right (HttpResponse 409 "{\"error\":\"conflict\",\"message\":\"stale\"}"))
+                    (MethodGet, "/api/documents/doc-m7-edge")             -> pure (Right (mkHttpResponse 200 (encodeStrict serverCleanDoc)))
+                    (MethodGet, "/api/documents/doc-m7-edge/revisions/1") -> pure (Right (mkHttpResponse 200 (encodeStrict baseDet)))
+                    (MethodPut, "/api/documents/doc-m7-edge")             -> pure (Right (mkHttpResponse 409 "{\"error\":\"conflict\",\"message\":\"stale\"}"))
                     _                                                     -> pure (Left "unexpected")
 
             -- Auto-clean merge (0 conflicts) allows immediate save; 409 re-conflict keeps modal open and shows error inside modal
@@ -6042,15 +6053,15 @@ spec = do
             putBodyRef <- newIORef Nothing
             (envMerge, _, _) <- mkMockClientEnv $ \ req ->
                 case (req.method, req.url) of
-                    (MethodGet, "/api/documents/doc-p3-merge")             -> pure (Right (HttpResponse 200 (encodeStrict serverDoc)))
-                    (MethodGet, "/api/documents/doc-p3-merge/revisions/1") -> pure (Right (HttpResponse 200 (encodeStrict baseDet)))
+                    (MethodGet, "/api/documents/doc-p3-merge")             -> pure (Right (mkHttpResponse 200 (encodeStrict serverDoc)))
+                    (MethodGet, "/api/documents/doc-p3-merge/revisions/1") -> pure (Right (mkHttpResponse 200 (encodeStrict baseDet)))
                     (MethodPut, "/api/documents/doc-p3-merge") -> do
                         writeIORef putBodyRef req.body
-                        pure (Right (HttpResponse 200 (encodeStrict mergedSavedDoc)))
+                        pure (Right (mkHttpResponse 200 (encodeStrict mergedSavedDoc)))
                     (MethodGet, url)
-                        | "/api/documents" `Txt.isPrefixOf` url -> pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
-                        | url == "/api/tags"                    -> pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
-                        | url == "/api/folders"                 -> pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                        | "/api/documents" `Txt.isPrefixOf` url -> pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                        | url == "/api/tags"                    -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                        | url == "/api/folders"                 -> pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
                         | otherwise                             -> pure (Left "unexpected")
                     _ -> pure (Left "unexpected")
             let st409 :: ClientState
@@ -6182,9 +6193,9 @@ spec = do
                 case req.url of
                     "/api/documents?offset=2" ->
                         -- Include duplicate sB to verify deduplication on append
-                        pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [sB, sC] 3))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [sB, sC] 3))))
                     "/api/documents?sort=title_asc" ->
-                        pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [sB, sA, sC] 3))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [sB, sA, sC] 3))))
                     _ -> pure (Left ("unexpected: " <> req.url))
             authBase <- mkAuthenticatedState
             let page1State :: ClientState
@@ -6300,15 +6311,15 @@ spec = do
             (env, _, _) <- mkMockClientEnv $ \ req ->
                 case (req.method, req.url) of
                     (MethodPut, "/api/auth/profile") ->
-                        pure (Right (HttpResponse 200 (encodeStrict rotatedSession.user)))
+                        pure (Right (mkHttpResponse 200 (encodeStrict rotatedSession.user)))
                     (MethodPut, "/api/auth/password") ->
                         case req.body of
                             Just b | BS.isInfixOf "wrong-cur" b ->
-                                pure (Right (HttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "bad current" (Just "current_password")))))
+                                pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "bad current" (Just "current_password")))))
                             _ ->
-                                pure (Right (HttpResponse 200 (encodeStrict rotatedWithNewCsrf)))
+                                pure (Right (mkHttpResponse 200 (encodeStrict rotatedWithNewCsrf)))
                     (MethodPost, "/api/auth/sessions/revoke-all") ->
-                        pure (Right (HttpResponse 200 (encodeStrict (RevokeSessionsResponse 2))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (RevokeSessionsResponse 2))))
                     _ -> pure (Left ("unexpected: " <> req.url))
 
             -- 1. Open modal and verify HTML renders account settings dialog
@@ -6357,7 +6368,7 @@ spec = do
 
         it "redacts AccountSettingsState passwords, validates client inputs, blocks close while busy, logs out on true 401, and disables button in AuthOfflineCached" $ do
             authBase <- mkAuthenticatedState
-            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "session expired" Nothing)))))
+            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "session expired" Nothing)))))
 
             -- Show redacts password inputs
             (sTyped, _) <- runActionQueue env
@@ -6445,8 +6456,8 @@ spec = do
                         _ -> pure ()
                     let savedDoc :: Document
                         savedDoc = withDocBody (DocumentBody "デバウンス中の本文") doc
-                    pure (Right (HttpResponse 200 (encodeStrict savedDoc)))
-                _ -> pure (Right (HttpResponse 200 "{}"))
+                    pure (Right (mkHttpResponse 200 (encodeStrict savedDoc)))
+                _ -> pure (Right (mkHttpResponse 200 "{}"))
             let env :: ClientEnv
                 env = baseEnv
                     { consumePendingBody = do
@@ -6552,9 +6563,9 @@ spec = do
             metaJson `shouldSatisfy` Txt.isInfixOf ("\"timeoutMs\":" <> Txt.pack (show defaultFetchTimeoutMs))
             metaJson `shouldSatisfy` (not . Txt.isInfixOf "\"body\"")
             decodeFetchEnvelope "OK\n200\n{\"line1\":\"a\\nb\"}\nsecond"
-                `shouldBe` RawFetchOk 200 (TxtEnc.encodeUtf8 "{\"line1\":\"a\\nb\"}\nsecond")
-            decodeFetchEnvelope "OK\n204\n" `shouldBe` RawFetchOk 204 ""
-            decodeFetchEnvelope "OK\n200\n\nbody" `shouldBe` RawFetchOk 200 "\nbody"
+                `shouldBe` RawFetchOk 200 Nothing (TxtEnc.encodeUtf8 "{\"line1\":\"a\\nb\"}\nsecond")
+            decodeFetchEnvelope "OK\n204\n" `shouldBe` RawFetchOk 204 Nothing ""
+            decodeFetchEnvelope "OK\n200\n\nbody" `shouldBe` RawFetchOk 200 Nothing "\nbody"
             decodeFetchEnvelope "ERR\nRequest timed out after 30000ms"
                 `shouldBe` RawFetchFailed "Request timed out after 30000ms"
             decodeFetchEnvelope "ERR\n" `shouldBe` RawFetchFailed "Network request failed"
@@ -6779,8 +6790,8 @@ spec = do
             (envOnline, _, cmdRef) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
                 (MethodGet, _) -> do
                     writeIORef getCalledRef True
-                    pure (Right (HttpResponse 200 (encodeStrict (withDocBody (DocumentBody "サーバ旧版") doc))))
-                _ -> pure (Right (HttpResponse 200 "{}"))
+                    pure (Right (mkHttpResponse 200 (encodeStrict (withDocBody (DocumentBody "サーバ旧版") doc))))
+                _ -> pure (Right (mkHttpResponse 200 "{}"))
             let sWithPending :: ClientState
                 sWithPending = authBase
                     { networkStatus = NetworkOnline
@@ -6852,13 +6863,13 @@ spec = do
                     , deletedAt = localDoc.deletedAt
                     }
             (envPromoBase, _, cmdRefPromo) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
-                (MethodPost, "/api/documents") -> pure (Right (HttpResponse 201 (encodeStrict promotedDoc)))
+                (MethodPost, "/api/documents") -> pure (Right (mkHttpResponse 201 (encodeStrict promotedDoc)))
                 (MethodGet, url)
                     | url == "/api/documents/" <> toText doc.id ->
-                        pure (Right (HttpResponse 200 (encodeStrict (withDocBody (DocumentBody "サーバ確定最新版") promotedDoc))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (withDocBody (DocumentBody "サーバ確定最新版") promotedDoc))))
                     | otherwise ->
-                        pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
-                _ -> pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                _ -> pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
             let envPromo :: ClientEnv
                 envPromo = envPromoBase
                     { offlineStore = envPromoBase.offlineStore
@@ -7112,7 +7123,7 @@ spec = do
 
             -- 2. DocumentInTrash 409 is classified as ConflictInTrash (non-mergeable) with dedicated guidance
             let trash409Resp :: HttpResponse
-                trash409Resp = HttpResponse 409 $ LazyBS.toStrict $ Aeson.encode ApiError
+                trash409Resp = mkHttpResponse 409 $ LazyBS.toStrict $ Aeson.encode ApiError
                     { code    = ErrConflict
                     , message = "Document is in trash and must be restored before editing"
                     , field   = Just "deleted_at"
@@ -7125,13 +7136,13 @@ spec = do
                     modifyIORef' reqLogRef (\ xs -> xs <> [req])
                     case (req.method, req.url) of
                         (MethodPost, u) | Txt.isInfixOf "/api/documents" u ->
-                            pure (Right (HttpResponse 201 (LazyBS.toStrict (Aeson.encode doc))))
+                            pure (Right (mkHttpResponse 201 (LazyBS.toStrict (Aeson.encode doc))))
                         (MethodPut, _) ->
                             pure (Right trash409Resp)
                         (MethodGet, u) | Txt.isInfixOf "/api/documents/doc-m15p3" u ->
-                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode serverChangedMeta))))
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode serverChangedMeta))))
                         _ ->
-                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentListResponse [toDocumentSummary doc] 1)))))
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentListResponse [toDocumentSummary doc] 1)))))
                 )
                 (pure (Right []))
                 (pure FilePickCancelled)
@@ -7277,7 +7288,7 @@ spec = do
                     { editorViewMode = ModeSplit
                     }
             (env, _, _, _, _, _) <- mkFullMockClientEnv
-                (\ _ -> pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentListResponse [] 0))))))
+                (\ _ -> pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentListResponse [] 0))))))
                 (pure (Right []))
                 (pure FilePickCancelled)
 
@@ -7330,20 +7341,20 @@ spec = do
                     case (req.method, req.url) of
                         (MethodPut, _) ->
                             if shouldFail
-                                then pure (Right (HttpResponse 500 (LazyBS.toStrict (Aeson.encode (ApiError ErrInternalServer "boom" Nothing)))))
-                                else pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode (withDocUpdatedAt sampleLaterUtcTime docA)))))
+                                then pure (Right (mkHttpResponse 500 (LazyBS.toStrict (Aeson.encode (ApiError ErrInternalServer "boom" Nothing)))))
+                                else pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (withDocUpdatedAt sampleLaterUtcTime docA)))))
                         (MethodGet, u) | "/api/documents/doc-m16p2-a" `Txt.isInfixOf` u ->
-                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode docA))))
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode docA))))
                         (MethodGet, u) | "/api/documents/doc-m16p2-b" `Txt.isInfixOf` u ->
-                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode docB))))
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode docB))))
                         (MethodGet, u) | "/api/documents" `Txt.isInfixOf` u ->
-                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2)))))
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2)))))
                         (MethodGet, "/api/tags") ->
-                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode (TagListResponse [])))))
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (TagListResponse [])))))
                         (MethodGet, "/api/folders") ->
-                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode (FolderListResponse [])))))
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (FolderListResponse [])))))
                         _ ->
-                            pure (Right (HttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentListResponse [] 0)))))
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentListResponse [] 0)))))
                 )
                 (pure (Right []))
                 (pure FilePickCancelled)
@@ -7505,7 +7516,7 @@ spec = do
             -- 2. Extension parameters, selection-scoped execution, and Command Palette modal
             authBase <- mkAuthenticatedState
             doc <- mkSampleDocument "doc-m16p3" "拡張実用テスト"
-            (env, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            (env, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
             let sOpen :: ClientState
                 sOpen = (applyDocumentCreated jaMessages (Right doc) authBase)
                     { draft             = withDraftBody (DocumentBody "top\nc\na\nb\nbottom") (draftFromDocument doc)
@@ -7544,10 +7555,10 @@ spec = do
                 mkFullMockClientEnv
                     (\ req ->
                         if req.method == MethodPost && Txt.isSuffixOf "/api/documents" req.url
-                            then pure (Right (HttpResponse 201 (encodeStrict docImported)))
+                            then pure (Right (mkHttpResponse 201 (encodeStrict docImported)))
                             else if req.method == MethodPut
-                                then pure (Right (HttpResponse 200 (encodeStrict docA)))
-                                else pure (Right (HttpResponse 200 "[]"))
+                                then pure (Right (mkHttpResponse 200 (encodeStrict docA)))
+                                else pure (Right (mkHttpResponse 200 "[]"))
                     )
                     (pure (Right []))
                     (readIORef pickRef)
@@ -7825,7 +7836,7 @@ spec = do
             -- 1. AuthAuthenticated + NetworkOffline: online-only actions blocked, offline import creates local-* doc
             (env0, reqRef, _, _, _, _) <-
                 mkFullMockClientEnv
-                    (\ _ -> pure (Right (HttpResponse 200 "{}")))
+                    (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
                     (pure (Right []))
                     (pure (FilePickSelected (ImportedFile "offline-memo.md" "# オフライン取り込み\n本文")))
             let sAuthOffline :: ClientState
@@ -7886,7 +7897,7 @@ spec = do
                 sdOrph2 = StoredDraft docOrph2.id (Just uid) "孤立2" (DocumentBody "b2") FormatMarkdown "" "" sampleUtcTime sampleUtcTime
             (envProbe, _, _, _, _, _) <-
                 mkFullMockClientEnv
-                    (\ _ -> pure (Right (HttpResponse 404 "{\"error\":\"not_found\",\"message\":\"not found\"}")))
+                    (\ _ -> pure (Right (mkHttpResponse 404 "{\"error\":\"not_found\",\"message\":\"not found\"}")))
                     (pure (Right [sdOrph1, sdOrph2]))
                     (pure FilePickCancelled)
             let sBootDrafts :: ClientState
@@ -8105,21 +8116,21 @@ spec = do
                 mkFullMockClientEnv
                     (\ req ->
                         if req.method == MethodGet && Txt.isInfixOf "/revisions/" req.url
-                            then pure (Right (HttpResponse 200 (encodeStrict baseRevDetail)))
+                            then pure (Right (mkHttpResponse 200 (encodeStrict baseRevDetail)))
                             else if req.method == MethodGet
                                 then do
                                     step <- readIORef serverStepRef
                                     if step == 0
-                                        then pure (Right (HttpResponse 200 (encodeStrict serverDoc1)))
-                                        else pure (Right (HttpResponse 200 (encodeStrict serverDoc2)))
+                                        then pure (Right (mkHttpResponse 200 (encodeStrict serverDoc1)))
+                                        else pure (Right (mkHttpResponse 200 (encodeStrict serverDoc2)))
                                 else if req.method == MethodPut
                                     then do
                                         step <- readIORef serverStepRef
                                         writeIORef serverStepRef (step + 1)
                                         if step == 0
-                                            then pure (Right (HttpResponse 409 "{\"error\":\"conflict\",\"message\":\"Revision mismatch\"}"))
-                                            else pure (Right (HttpResponse 200 (encodeStrict serverDoc2)))
-                                    else pure (Right (HttpResponse 201 (encodeStrict docBase)))
+                                            then pure (Right (mkHttpResponse 409 "{\"error\":\"conflict\",\"message\":\"Revision mismatch\"}"))
+                                            else pure (Right (mkHttpResponse 200 (encodeStrict serverDoc2)))
+                                    else pure (Right (mkHttpResponse 201 (encodeStrict docBase)))
                     )
                     (pure (Right []))
                     (pure FilePickCancelled)
@@ -8204,8 +8215,8 @@ spec = do
                 mkFullMockClientEnv
                     (\ req ->
                         if req.method == MethodGet && Txt.isInfixOf "/revisions/" req.url
-                            then pure (Right (HttpResponse 200 (encodeStrict baseRevDetail)))
-                            else pure (Right (HttpResponse 200 (encodeStrict trashedDoc)))
+                            then pure (Right (mkHttpResponse 200 (encodeStrict baseRevDetail)))
+                            else pure (Right (mkHttpResponse 200 (encodeStrict trashedDoc)))
                     )
                     (pure (Right []))
                     (pure FilePickCancelled)
@@ -8244,7 +8255,7 @@ spec = do
 
             metaCallsRef <- newIORef (0 :: Int)
             fullCallsRef <- newIORef (0 :: Int)
-            (envBase, _, _, _, _, _) <- mkFullMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}"))) (pure (Right [])) (pure FilePickCancelled)
+            (envBase, _, _, _, _, _) <- mkFullMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}"))) (pure (Right [])) (pure FilePickCancelled)
             let envSplit :: ClientEnv
                 envSplit = envBase
                     { draftStorage = envBase.draftStorage
@@ -8348,7 +8359,7 @@ spec = do
                     }
                 sMerge :: ClientState
                 sMerge = authState0 { conflictMerge = Just (MergeReady ms) }
-            (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
             let htmlFolded :: Text
                 htmlFolded = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sMerge (viewClient jaMessages sMerge)))
             htmlFolded `shouldSatisfy` Txt.isInfixOf (jaMessages.mergeCleanFoldedPrefix <> "14" <> jaMessages.mergeCleanFoldedSuffix)
@@ -8473,8 +8484,8 @@ spec = do
                 mkFullMockClientEnv
                     (\ req ->
                         if Txt.isInfixOf "/api/documents?" req.url
-                            then pure (Right (HttpResponse 200 (encodeStrict pageResp)))
-                            else pure (Right (HttpResponse 200 (encodeStrict srvDoc)))
+                            then pure (Right (mkHttpResponse 200 (encodeStrict pageResp)))
+                            else pure (Right (mkHttpResponse 200 (encodeStrict srvDoc)))
                     )
                     (pure (Right []))
                     (pure FilePickCancelled)
@@ -8557,7 +8568,7 @@ spec = do
                     }
                 sOpen :: ClientState
                 sOpen = authState0 { selectedDocument = Just doc, draft = draftFromDocument doc }
-            (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
 
             -- Selection-seeded EvtOpenSearch + matchCapped counter formatting
             (sSearch, _) <- runActionQueue env0 [EditorEventReceived (EvtOpenSearch False (Just "beta"))] sOpen
@@ -8614,7 +8625,7 @@ spec = do
     describe "M19 Phase 4: Extension params persistence, no-doc extension settings, and I18n localization" $ do
         it "allows opening extension settings without a selected document and localizes extension error/summary via UiMessages" $ do
             authBase <- mkAuthenticatedState
-            (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
 
             -- ToggleExtensionsPanel works when selectedDocument == Nothing and renders extensionsNoDocHint
             (sNoDocOpen, _) <- runActionQueue env0 [ToggleExtensionsPanel] authBase
@@ -8655,7 +8666,7 @@ spec = do
     describe "M21 Phase 1: Local delete clarity, idempotency replay ghost removal, and TabDocDeleted kind distinction" $ do
         it "labels local-* delete button and confirmation modals clearly as permanent local deletion and closes toolbar menu" $ do
             authBase <- mkAuthenticatedState
-            (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
             localDoc <- mkSampleDocument "local-m21-del-1" "ローカル文書"
             let sLocal :: ClientState
                 sLocal = (applyDocumentCreated jaMessages (Right localDoc) authBase)
@@ -8690,7 +8701,7 @@ spec = do
             authBase <- mkAuthenticatedState
             deletedConflictsRef <- newIORef ([] :: [DocumentId])
             deletedPendingRef <- newIORef ([] :: [DocumentId])
-            (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
             let envRec :: ClientEnv
                 envRec = env0
                     { offlineStore = env0.offlineStore
@@ -8732,7 +8743,7 @@ spec = do
             authBase <- mkAuthenticatedState
             uid <- mkSampleUserId "user-alice"
             broadcastRef <- newIORef ([] :: [TabSyncEvent])
-            (env0, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            (env0, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
             let envRec :: ClientEnv
                 envRec = env0
                     { offlineStore = env0.offlineStore
@@ -8842,7 +8853,7 @@ spec = do
             reqUrlsRef <- newIORef ([] :: [Text])
             (envPg, _, _) <- mkMockClientEnv $ \ req -> do
                 modifyIORef' reqUrlsRef (\ xs -> xs <> [req.url])
-                pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [s2] 3))))
+                pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [s2] 3))))
             authBase <- mkAuthenticatedState
             let sTitleAsc :: ClientState
                 sTitleAsc = (applyDocumentsResult jaMessages 0 (Right (DocumentListResponse [s1] 2)) authBase)
@@ -8874,7 +8885,7 @@ spec = do
 
         it "preserves cursor position on no-op extension command and clamps selection in UTF-16 units for surrogate pairs" $ do
             authBase <- mkAuthenticatedState
-            (env0, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            (env0, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
             -- Surrogate-pair emoji (🎉 = 2 UTF-16 code units, 1 code point)
             let emojiBody :: Text
                 emojiBody = "🎉🎉\nabc"
@@ -8961,7 +8972,7 @@ spec = do
         it "preserves noticeDraftRestored instead of overwriting with noticeOpenedFromCache on NavOpenDocument" $ do
             authBase <- mkAuthenticatedState
             uid <- mkSampleUserId "user-alice"
-            (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 "{}")))
+            (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
             doc <- mkSampleDocument "doc-p2-nav-1" "キャッシュ文書"
             let stored :: StoredDraft
                 stored = StoredDraft
@@ -9480,15 +9491,15 @@ spec = do
             navLogRef <- newIORef ([] :: [(HistoryMode, Text)])
             (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
-                    (MethodGet, "/api/health")          -> pure (Right (HttpResponse 200 (encodeStrict healthOk)))
-                    (MethodGet, "/api/auth/me")         -> pure (Right (HttpResponse 200 (encodeStrict session)))
-                    (MethodGet, "/api/tags")            -> pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
-                    (MethodGet, "/api/folders")         -> pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
-                    (MethodGet, "/api/documents/doc-a") -> pure (Right (HttpResponse 200 (encodeStrict docA)))
-                    (MethodGet, "/api/documents/doc-b") -> pure (Right (HttpResponse 200 (encodeStrict docB)))
+                    (MethodGet, "/api/health")          -> pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
+                    (MethodGet, "/api/auth/me")         -> pure (Right (mkHttpResponse 200 (encodeStrict session)))
+                    (MethodGet, "/api/tags")            -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    (MethodGet, "/api/folders")         -> pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                    (MethodGet, "/api/documents/doc-a") -> pure (Right (mkHttpResponse 200 (encodeStrict docA)))
+                    (MethodGet, "/api/documents/doc-b") -> pure (Right (mkHttpResponse 200 (encodeStrict docB)))
                     (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
-                        pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
-                    _ -> pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
+                    _ -> pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
                 )
                 (pure (Right [draftA]))
                 (pure FilePickCancelled)
@@ -9529,40 +9540,40 @@ spec = do
                     mSess <- readIORef loggedInRef
                     case (req.method, req.url) of
                         (MethodGet, "/api/health") ->
-                            pure (Right (HttpResponse 200 (encodeStrict healthOk)))
+                            pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
                         (MethodGet, "/api/auth/me") -> case mSess of
-                            Nothing -> pure (Right (HttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "unauth" Nothing))))
-                            Just s  -> pure (Right (HttpResponse 200 (encodeStrict s)))
+                            Nothing -> pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "unauth" Nothing))))
+                            Just s  -> pure (Right (mkHttpResponse 200 (encodeStrict s)))
                         (MethodPost, "/api/auth/login") ->
                             if "\"bob\"" `Txt.isInfixOf` maybe "" TxtEnc.decodeUtf8Lenient req.body
                                 then do
                                     writeIORef loggedInRef (Just bobSession)
-                                    pure (Right (HttpResponse 200 (encodeStrict bobSession)))
+                                    pure (Right (mkHttpResponse 200 (encodeStrict bobSession)))
                                 else do
                                     writeIORef loggedInRef (Just aliceSession)
-                                    pure (Right (HttpResponse 200 (encodeStrict aliceSession)))
+                                    pure (Right (mkHttpResponse 200 (encodeStrict aliceSession)))
                         (MethodPost, "/api/auth/register") -> do
                             writeIORef loggedInRef (Just bobSession)
-                            pure (Right (HttpResponse 201 (encodeStrict bobSession)))
+                            pure (Right (mkHttpResponse 201 (encodeStrict bobSession)))
                         (MethodGet, "/api/tags") ->
-                            pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                         (MethodGet, "/api/folders") ->
-                            pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
                         (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
-                            pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
                         (MethodGet, "/api/documents/doc-alice-1") ->
                             case mSess of
                                 Just s | s.user.id == aliceSession.user.id ->
-                                    pure (Right (HttpResponse 200 (encodeStrict aliceDoc)))
+                                    pure (Right (mkHttpResponse 200 (encodeStrict aliceDoc)))
                                 _ ->
-                                    pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                                    pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
                         (MethodGet, "/api/documents/doc-alice-trash") ->
                             case mSess of
                                 Just s | s.user.id == aliceSession.user.id ->
-                                    pure (Right (HttpResponse 200 (encodeStrict trashedDoc)))
+                                    pure (Right (mkHttpResponse 200 (encodeStrict trashedDoc)))
                                 _ ->
-                                    pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
-                        _ -> pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                                    pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                        _ -> pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
                 )
                 (pure (Right []))
                 (pure FilePickCancelled)
@@ -9701,16 +9712,16 @@ spec = do
             navLogRef <- newIORef ([] :: [(HistoryMode, Text)])
             (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
-                    (MethodGet, "/api/documents/doc-a") -> pure (Right (HttpResponse 200 (encodeStrict docA)))
-                    (MethodGet, "/api/documents/doc-b") -> pure (Right (HttpResponse 200 (encodeStrict docB)))
-                    (MethodPost, "/api/documents")      -> pure (Right (HttpResponse 201 (encodeStrict docC)))
-                    (MethodDelete, "/api/documents/doc-a") -> pure (Right (HttpResponse 200 (encodeStrict (withDocDeletedAt (Just sampleLaterUtcTime) docA))))
-                    (MethodPost, "/api/auth/logout")    -> pure (Right (HttpResponse 204 ""))
-                    (MethodGet, "/api/tags")            -> pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
-                    (MethodGet, "/api/folders")         -> pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                    (MethodGet, "/api/documents/doc-a") -> pure (Right (mkHttpResponse 200 (encodeStrict docA)))
+                    (MethodGet, "/api/documents/doc-b") -> pure (Right (mkHttpResponse 200 (encodeStrict docB)))
+                    (MethodPost, "/api/documents")      -> pure (Right (mkHttpResponse 201 (encodeStrict docC)))
+                    (MethodDelete, "/api/documents/doc-a") -> pure (Right (mkHttpResponse 200 (encodeStrict (withDocDeletedAt (Just sampleLaterUtcTime) docA))))
+                    (MethodPost, "/api/auth/logout")    -> pure (Right (mkHttpResponse 204 ""))
+                    (MethodGet, "/api/tags")            -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    (MethodGet, "/api/folders")         -> pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
                     (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
-                        pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
-                    _ -> pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
+                    _ -> pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
                 )
                 (pure (Right []))
                 (pure FilePickCancelled)
@@ -9819,16 +9830,16 @@ spec = do
                     }
             (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
-                    (MethodGet, "/api/health")          -> pure (Right (HttpResponse 200 (encodeStrict healthOk)))
-                    (MethodGet, "/api/auth/me")         -> pure (Right (HttpResponse 200 (encodeStrict session)))
-                    (MethodGet, "/api/tags")            -> pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
-                    (MethodGet, "/api/folders")         -> pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
-                    (MethodGet, "/api/documents/doc-a") -> pure (Right (HttpResponse 200 (encodeStrict docA)))
-                    (MethodGet, "/api/documents/doc-b") -> pure (Right (HttpResponse 200 (encodeStrict docB)))
-                    (MethodPost, "/api/documents")      -> pure (Right (HttpResponse 201 (encodeStrict docB)))
+                    (MethodGet, "/api/health")          -> pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
+                    (MethodGet, "/api/auth/me")         -> pure (Right (mkHttpResponse 200 (encodeStrict session)))
+                    (MethodGet, "/api/tags")            -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    (MethodGet, "/api/folders")         -> pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                    (MethodGet, "/api/documents/doc-a") -> pure (Right (mkHttpResponse 200 (encodeStrict docA)))
+                    (MethodGet, "/api/documents/doc-b") -> pure (Right (mkHttpResponse 200 (encodeStrict docB)))
+                    (MethodPost, "/api/documents")      -> pure (Right (mkHttpResponse 201 (encodeStrict docB)))
                     (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
-                        pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
-                    _ -> pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
+                    _ -> pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
                 )
                 (pure (Right [draftA]))
                 (pure FilePickCancelled)
@@ -9961,18 +9972,18 @@ spec = do
             (env, reqRef, cmdRef) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
                 (MethodGet, "/api/documents/doc-reopen-1") -> do
                     cur <- readIORef serverDocRef
-                    pure (Right (HttpResponse 200 (encodeStrict cur)))
+                    pure (Right (mkHttpResponse 200 (encodeStrict cur)))
                 (MethodGet, "/api/health") ->
-                    pure (Right (HttpResponse 200 (encodeStrict healthOk)))
+                    pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
                 (MethodGet, "/api/documents") -> do
                     cur <- readIORef serverDocRef
-                    pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary cur] 1))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary cur] 1))))
                 (MethodGet, "/api/tags") ->
-                    pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                 (MethodGet, "/api/folders") ->
-                    pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
                 _ ->
-                    pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                    pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
 
             -- 1. Open v1 on smartphone, return to list, then update to v2 on PC
             let s0 :: ClientState
@@ -10030,7 +10041,7 @@ spec = do
                 docV2 = withDocRevision (nextRevisionNumber docV1.revision) (withDocBody (DocumentBody "サーバ側更新") docV1)
             (env, reqRef, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
                 (MethodGet, "/api/documents/doc-reopen-off-1") ->
-                    pure (Right (HttpResponse 200 (encodeStrict docV2)))
+                    pure (Right (mkHttpResponse 200 (encodeStrict docV2)))
                 _ ->
                     pure (Left "network unreachable")
 
@@ -10115,11 +10126,11 @@ spec = do
             -- 6. Server 404 on clean refresh clears deleted document and returns to list
             (envNotFound, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
                 (MethodGet, "/api/documents/doc-reopen-off-1") ->
-                    pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "Document not found" Nothing))))
+                    pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "Document not found" Nothing))))
                 (MethodGet, "/api/documents") ->
-                    pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
                 _ ->
-                    pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
             (sAfter404, _) <- runActionQueue envNotFound [RequestOpenDocument docV1.id] sOnlineList
             sAfter404.selectedDocument `shouldBe` Nothing
             sAfter404.mobilePane `shouldBe` PaneList
@@ -10164,20 +10175,20 @@ spec = do
             (env, _, cmdRef) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
                 (MethodGet, "/api/documents/doc-reopen-edge-a") -> do
                     cur <- readIORef serverDocARef
-                    pure (Right (HttpResponse 200 (encodeStrict cur)))
+                    pure (Right (mkHttpResponse 200 (encodeStrict cur)))
                 (MethodGet, "/api/documents/doc-reopen-edge-b") ->
-                    pure (Right (HttpResponse 200 (encodeStrict docB)))
+                    pure (Right (mkHttpResponse 200 (encodeStrict docB)))
                 (MethodPut, "/api/documents/doc-reopen-edge-a") -> do
                     cur <- readIORef serverDocARef
-                    pure (Right (HttpResponse 200 (encodeStrict cur)))
+                    pure (Right (mkHttpResponse 200 (encodeStrict cur)))
                 (MethodGet, "/api/documents") ->
-                    pure (Right (HttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
                 (MethodGet, "/api/tags") ->
-                    pure (Right (HttpResponse 200 (encodeStrict (TagListResponse []))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                 (MethodGet, "/api/folders") ->
-                    pure (Right (HttpResponse 200 (encodeStrict (FolderListResponse []))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
                 _ ->
-                    pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                    pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
 
             -- 1. AuthOfflineCached -> AuthSessionRevalidated with empty pendingSaves refreshes clean selected document
             let sOfflineCached :: ClientState
@@ -10298,7 +10309,7 @@ spec = do
             sRestoredDraft.restoredDraftDocId `shouldBe` Just docA.id
             sRestoredDraft.staleDraftPrompt `shouldBe` Nothing
 
-            (env404WithDraft, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 404 (encodeStrict (ApiError ErrNotFound "Document not found" Nothing)))))
+            (env404WithDraft, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "Document not found" Nothing)))))
             (sOrphaned404, _) <- runActionQueue env404WithDraft [RequestOpenDocument docA.id] sTrashedWithDraft
             sOrphaned404.selectedDocument `shouldBe` Nothing
             Map.member docA.id sOrphaned404.orphanedDrafts `shouldBe` True
@@ -10499,7 +10510,7 @@ spec = do
                 savedPos = DocumentCursorPosition userAlice.id longDoc.id 15 320 sampleUtcTime
                 cachedRec :: CachedDocument
                 cachedRec = CachedDocument userAlice.id longDoc sampleUtcTime
-            (baseEnv, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 (encodeStrict longDoc))))
+            (baseEnv, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict longDoc))))
             let env :: ClientEnv
                 env = baseEnv
                     { offlineStore = noopOfflineStore
@@ -10556,7 +10567,7 @@ spec = do
             renamesRef <- newIORef ([] :: [(UserId, DocumentId, DocumentId)])
             deletesRef <- newIORef ([] :: [(UserId, DocumentId)])
             ctxRef     <- newIORef ([] :: [Maybe (UserId, DocumentId)])
-            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Right (HttpResponse 200 (encodeStrict serverDoc))))
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict serverDoc))))
             let env :: ClientEnv
                 env = baseEnv
                     { offlineStore = noopOfflineStore
@@ -10646,12 +10657,12 @@ spec = do
                 if req.method == MethodGet && Txt.isSuffixOf (toText docA.id) req.url
                     then do
                         d <- readIORef docARef
-                        pure (Right (HttpResponse 200 (encodeStrict d)))
+                        pure (Right (mkHttpResponse 200 (encodeStrict d)))
                     else if req.method == MethodGet && Txt.isSuffixOf (toText docB.id) req.url
-                        then pure (Right (HttpResponse 200 (encodeStrict docB)))
+                        then pure (Right (mkHttpResponse 200 (encodeStrict docB)))
                         else if req.method == MethodDelete
-                            then pure (Right (HttpResponse 204 ""))
-                            else pure (Right (HttpResponse 200 (encodeStrict rawPromoted)))
+                            then pure (Right (mkHttpResponse 204 ""))
+                            else pure (Right (mkHttpResponse 200 (encodeStrict rawPromoted)))
             let env :: ClientEnv
                 env = baseEnv
                     { offlineStore = noopOfflineStore
@@ -11294,7 +11305,7 @@ spec = do
             authBase <- mkAuthenticatedState
             doc <- mkSampleDocument "doc-m31-1" "M31 Doc"
             (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
-                (\ _ -> pure (Right (HttpResponse 200 "{}")))
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
                 (pure (Right []))
                 (pure FilePickCancelled)
             let stMac :: ClientState
@@ -11414,7 +11425,7 @@ spec = do
             broadcastRef <- newIORef ([] :: [TabSyncEvent])
             reloadedPrefsRef <- newIORef (Nothing :: Maybe UserExtensionPrefs)
             (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
-                (\ _ -> pure (Right (HttpResponse 200 "{}")))
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
                 (pure (Right []))
                 (pure FilePickCancelled)
             let env :: ClientEnv
@@ -11521,7 +11532,7 @@ spec = do
             savedPrefsRef <- newIORef ([] :: [(UserId, UserExtensionPrefs)])
             broadcastRef <- newIORef ([] :: [TabSyncEvent])
             (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
-                (\ _ -> pure (Right (HttpResponse 200 "{}")))
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
                 (pure (Right []))
                 (pure FilePickCancelled)
             let env :: ClientEnv
@@ -11786,8 +11797,8 @@ spec = do
 
             (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
-                    (MethodPost, "/api/auth/logout")       -> pure (Right (HttpResponse 204 ""))
-                    (MethodPost, "/api/auth/sessions/revoke-all") -> pure (Right (HttpResponse 200 "{\"revoked_count\":2}"))
+                    (MethodPost, "/api/auth/logout")       -> pure (Right (mkHttpResponse 204 ""))
+                    (MethodPost, "/api/auth/sessions/revoke-all") -> pure (Right (mkHttpResponse 200 "{\"revoked_count\":2}"))
                     _                                      -> pure (Left "unexpected")
                 )
                 (pure (Right []))
@@ -12043,8 +12054,8 @@ spec = do
             authBootDeletedRef <- newIORef False
             (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
-                    (MethodGet, "/api/auth/me") -> pure (Right (HttpResponse 401 "{\"error\":\"unauthorized\",\"message\":\"expired\"}"))
-                    (MethodGet, "/api/health")  -> pure (Right (HttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
+                    (MethodGet, "/api/auth/me") -> pure (Right (mkHttpResponse 401 "{\"error\":\"unauthorized\",\"message\":\"expired\"}"))
+                    (MethodGet, "/api/health")  -> pure (Right (mkHttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
                     _                           -> pure (Left "unexpected")
                 )
                 (pure (Right []))
@@ -12098,6 +12109,203 @@ spec = do
                 other                 -> expectationFailure ("Expected AuthUnauthenticated on boot 401, got: " <> show other)
             readIORef authBootDeletedRef `shouldReturn` True
             readIORef clearedBootCacheRef `shouldReturn` [session.user.id]
+
+    describe "M33 Phase 2: Multi-tab auth sync, X-TamaTsuzura-User-Id verification, and visibility auth check" $ do
+        it "decodes OK2 fetch envelopes with optional X-TamaTsuzura-User-Id and rejects mismatched response owners" $ do
+            decodeFetchEnvelope "OK2\n200\nuser-alice\n{\"ok\":true}"
+                `shouldBe` RawFetchOk 200 (Just "user-alice") "{\"ok\":true}"
+            decodeFetchEnvelope "OK2\n204\n\n"
+                `shouldBe` RawFetchOk 204 Nothing ""
+            decodeFetchEnvelope "OK\n200\nlegacy"
+                `shouldBe` RawFetchOk 200 Nothing "legacy"
+            decodeFetchEnvelope "ERR\ntimeout"
+                `shouldBe` RawFetchFailed "timeout"
+
+            aliceUid <- expectRight (mkUserId "user-alice")
+            doc <- mkSampleDocument "doc-owner-check" "文書"
+            let mkAuthClient :: Maybe Text -> ApiClient
+                mkAuthClient mHeaderUid = withExpectedUserId (Just aliceUid) ApiClient
+                    { baseUrl        = defaultApiBaseUrl
+                    , transport      = HttpTransport (\ _ -> pure (Right (HttpResponse 200 (encodeStrict doc) mHeaderUid)))
+                    , expectedUserId = Nothing
+                    }
+            getDocument (mkAuthClient (Just "user-alice")) doc.id `shouldReturn` Right doc
+            getDocument (mkAuthClient Nothing) doc.id `shouldReturn` Right doc
+            eMismatch <- getDocument (mkAuthClient (Just "user-bob")) doc.id
+            eMismatch `shouldBe` Left (ClientAuthMismatch "user-bob")
+            isAuthMismatchError (ClientAuthMismatch "user-bob") `shouldBe` True
+
+        it "round-trips TabAuthStateChanged JSON and resets workspace without IndexedDB writes on cross-tab auth change" $ do
+            aliceSession <- mkSampleAuthSession "user-tab-alice" "tabalice" (Just "アリス")
+            bobSession   <- mkSampleAuthSession "user-tab-bob"   "tabbob"   (Just "ボブ")
+            doc <- mkSampleDocument "doc-tab-auth" "作業文書"
+
+            decodeTabSyncEventJson (encodeTabSyncEventJson (TabAuthStateChanged Nothing))
+                `shouldBe` Just (TabAuthStateChanged Nothing)
+            decodeTabSyncEventJson (encodeTabSyncEventJson (TabAuthStateChanged (Just aliceSession.user.id)))
+                `shouldBe` Just (TabAuthStateChanged (Just aliceSession.user.id))
+
+            broadcastRef <- newIORef ([] :: [TabSyncEvent])
+            cancelledUsersRef <- newIORef ([] :: [UserId])
+            cachedWritesRef <- newIORef ([] :: [CachedDocument])
+
+            (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodPost, "/api/auth/logout") -> pure (Right (mkHttpResponse 204 ""))
+                    (MethodPost, "/api/auth/login")  -> pure (Right (mkHttpResponse 200 (encodeStrict bobSession)))
+                    _                                -> pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { broadcastTabEvent        = \ ev -> modifyIORef' broadcastRef (<> [ev])
+                        , cancelPendingLocalWrites = \ uid -> modifyIORef' cancelledUsersRef (<> [uid])
+                        , putCachedDocument        = \ cd -> modifyIORef' cachedWritesRef (<> [cd]) >> pure (Right ())
+                        }
+                    }
+
+                stAlice :: ClientState
+                stAlice = (applyAuthSessionChecked jaMessages 0 (Right aliceSession) (initialClientState []))
+                    { selectedDocument = Just doc
+                    , draft            = draftFromDocument doc
+                    }
+
+            -- 1. Logout broadcasts TabAuthStateChanged Nothing
+            (_, _) <- runActionQueue env [RequestLogout] stAlice
+            readIORef broadcastRef >>= (`shouldSatisfy` elem (TabAuthStateChanged Nothing))
+
+            -- 2. Same-user TabAuthStateChanged is a no-op
+            writeIORef cancelledUsersRef []
+            writeIORef cmdRef []
+            (sSameTab, _) <- runActionQueue env [TabEventReceived (TabAuthStateChanged (Just aliceSession.user.id))] stAlice
+            sSameTab.authState `shouldBe` AuthAuthenticated aliceSession
+            readIORef cancelledUsersRef `shouldReturn` []
+
+            -- 3. Different-user or logout TabAuthStateChanged resets workspace, cancels pending writes, emits CmdResetEditor
+            (sOtherTab, _) <- runActionQueue env [TabEventReceived (TabAuthStateChanged (Just bobSession.user.id))] stAlice
+            case sOtherTab.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated on cross-tab switch, got: " <> show other)
+            sOtherTab.lastError `shouldBe` Just jaMessages.errSessionSwitchedOtherTab
+            sOtherTab.selectedDocument `shouldBe` Nothing
+            readIORef cancelledUsersRef `shouldReturn` [aliceSession.user.id]
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+            readIORef cachedWritesRef `shouldReturn` []
+
+        it "resets workspace and blocks IndexedDB caching when X-TamaTsuzura-User-Id header mismatches current user" $ do
+            aliceSession <- mkSampleAuthSession "user-hdr-alice" "hdralice" (Just "アリス")
+            bobDoc <- mkSampleDocument "doc-bob-secret" "ボブの秘密"
+            cancelledUsersRef <- newIORef ([] :: [UserId])
+            cachedWritesRef <- newIORef ([] :: [CachedDocument])
+
+            (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (HttpResponse 200 (encodeStrict bobDoc) (Just "user-hdr-bob"))))
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { cancelPendingLocalWrites = \ uid -> modifyIORef' cancelledUsersRef (<> [uid])
+                        , putCachedDocument        = \ cd -> modifyIORef' cachedWritesRef (<> [cd]) >> pure (Right ())
+                        }
+                    }
+
+                stAlice :: ClientState
+                stAlice = applyAuthSessionChecked jaMessages 0 (Right aliceSession) (initialClientState [])
+
+            (sAfterMismatch, _) <- runActionQueue env [RequestOpenDocument bobDoc.id] stAlice
+            case sAfterMismatch.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated on X-TamaTsuzura-User-Id mismatch, got: " <> show other)
+            sAfterMismatch.lastError `shouldBe` Just jaMessages.errSessionSwitchedOtherTab
+            sAfterMismatch.selectedDocument `shouldBe` Nothing
+            readIORef cancelledUsersRef `shouldReturn` [aliceSession.user.id]
+            readIORef cachedWritesRef `shouldReturn` []
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+
+        it "performs lightweight /api/auth/me check on TabBecameVisible and resets on user switch or 401" $ do
+            aliceSession <- mkSampleAuthSession "user-vis-alice" "visalice" (Just "アリス")
+            bobSession   <- mkSampleAuthSession "user-vis-bob"   "visbob"   (Just "ボブ")
+            meRespRef    <- newIORef (Right (mkHttpResponse 200 (encodeStrict aliceSession)) :: Either Text HttpResponse)
+            clearedCacheRef <- newIORef ([] :: [UserId])
+
+            (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodGet, "/api/auth/me") -> readIORef meRespRef
+                    _                           -> pure (Left "unexpected")
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { clearUserCachedDocs = \ uid -> modifyIORef' clearedCacheRef (<> [uid])
+                        }
+                    }
+                stAlice :: ClientState
+                stAlice = applyAuthSessionChecked jaMessages 0 (Right aliceSession) (initialClientState [])
+
+            -- Same user on visibility resume -> remains authenticated
+            (sSameVis, _) <- runActionQueue env [TabBecameVisible] stAlice
+            sSameVis.authState `shouldBe` AuthAuthenticated aliceSession
+            sSameVis.isCheckingVisibilityAuth `shouldBe` False
+
+            -- Different user on visibility resume -> resets workspace (both via body and X-TamaTsuzura-User-Id mismatch)
+            writeIORef meRespRef (Right (mkHttpResponse 200 (encodeStrict bobSession)))
+            (sSwitchVis, _) <- runActionQueue env [TabBecameVisible] stAlice
+            case sSwitchVis.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated when visibility check detects user switch, got: " <> show other)
+            sSwitchVis.lastError `shouldBe` Just jaMessages.errSessionSwitchedOtherTab
+            readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
+
+            writeIORef meRespRef (Right (HttpResponse 200 (encodeStrict aliceSession) (Just (toText bobSession.user.id))))
+            (sHeaderSwitchVis, _) <- runActionQueue env [TabBecameVisible] stAlice
+            case sHeaderSwitchVis.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated on visibility X-TamaTsuzura-User-Id mismatch, got: " <> show other)
+            sHeaderSwitchVis.lastError `shouldBe` Just jaMessages.errSessionSwitchedOtherTab
+
+            -- Stale VisibilityAuthChecked from an older authSessionSeq must not clear current isCheckingVisibilityAuth
+            let stChecking :: ClientState
+                stChecking = stAlice { isCheckingVisibilityAuth = True }
+            (sStaleVis, _) <- runUpdateStep env (VisibilityAuthChecked (stAlice.authSessionSeq - 1) (Right aliceSession)) stChecking
+            sStaleVis.isCheckingVisibilityAuth `shouldBe` True
+
+            -- resetWorkspaceForOfflineCached resets isCheckingVisibilityAuth
+            (resetWorkspaceForOfflineCached aliceSession.user Nothing stChecking).isCheckingVisibilityAuth `shouldBe` False
+
+            -- 401 on visibility resume -> handleSessionExpired wipes cached_docs
+            writeIORef meRespRef (Right (mkHttpResponse 401 "{\"error\":\"unauthorized\",\"message\":\"expired\"}"))
+            (sExpVis, _) <- runActionQueue env [TabBecameVisible] stAlice
+            case sExpVis.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected AuthUnauthenticated when visibility check gets 401, got: " <> show other)
+            readIORef clearedCacheRef `shouldReturn` [aliceSession.user.id]
+
+            -- Offline cached User A revalidating online as User B clears active draft/cursor contexts
+            draftCtxLogRef  <- newIORef ([] :: [Maybe StoredDraft])
+            cursorCtxLogRef <- newIORef ([] :: [Maybe (UserId, DocumentId)])
+            let envCtx :: ClientEnv
+                envCtx = env
+                    { draftStorage = env.draftStorage
+                        { setActiveDraftContext = \ ctx -> modifyIORef' draftCtxLogRef (<> [ctx])
+                        }
+                    , offlineStore = env.offlineStore
+                        { setActiveCursorContext = \ ctx -> modifyIORef' cursorCtxLogRef (<> [ctx])
+                        }
+                    }
+                stOfflineAlice :: ClientState
+                stOfflineAlice = resetWorkspaceForOfflineCached aliceSession.user Nothing (initialClientState [])
+            (sRevalSwitch, _) <- runUpdateStep envCtx (AuthSessionRevalidated stOfflineAlice.authSessionSeq False (Right bobSession)) stOfflineAlice
+            sRevalSwitch.authState `shouldBe` AuthAuthenticated bobSession
+            readIORef draftCtxLogRef >>= (`shouldSatisfy` elem Nothing)
+            readIORef cursorCtxLogRef >>= (`shouldSatisfy` elem Nothing)
 
 recordingTransport ::
        IORef (Maybe HttpRequest)
@@ -12307,8 +12515,9 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
 
         client :: ApiClient
         client = ApiClient
-            { baseUrl   = defaultApiBaseUrl
-            , transport = transport
+            { baseUrl        = defaultApiBaseUrl
+            , transport      = transport
+            , expectedUserId = Nothing
             }
 
         storage :: DraftStorage

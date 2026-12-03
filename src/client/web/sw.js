@@ -21,6 +21,26 @@ function getScopeBasePath() {
   }
 }
 
+function getAllowedShellPathnames(scopeBase) {
+  const allowed = new Set();
+  const baseUrl = new URL(scopeBase, self.location.origin);
+  if (Array.isArray(APP_SHELL_ASSETS)) {
+    for (const asset of APP_SHELL_ASSETS) {
+      if (typeof asset === "string" && asset.length > 0) {
+        try {
+          const resolved = new URL(asset, baseUrl);
+          if (resolved.origin === self.location.origin) {
+            allowed.add(resolved.pathname);
+          }
+        } catch (_err) {
+          // Ignore malformed precache entry
+        }
+      }
+    }
+  }
+  return allowed;
+}
+
 function isAppShellNavigatePath(pathname, scopeBase) {
   if (!pathname.startsWith(scopeBase)) {
     return false;
@@ -29,19 +49,53 @@ function isAppShellNavigatePath(pathname, scopeBase) {
   return rel === "" || rel === "index.html" || DOCUMENT_ROUTE_PATTERN.test(rel);
 }
 
-function isApiPathname(pathname) {
-  const base = getScopeBasePath();
-  const apiPrefix = `${base}api`;
-  return pathname === apiPrefix || pathname.startsWith(`${apiPrefix}/`);
+function isApiPathname(pathname, scopeBase) {
+  const base = scopeBase || getScopeBasePath();
+  const candidates = [pathname];
+  try {
+    const decoded = decodeURIComponent(pathname);
+    if (decoded !== pathname) {
+      candidates.push(decoded);
+    }
+  } catch (_err) {
+    // Keep raw pathname if percent-encoding is malformed
+  }
+  const lowerBase = base.toLowerCase();
+  const apiPrefix = `${lowerBase}api`;
+  const cgiPrefix = `${lowerBase}api.cgi`;
+  for (const candidate of candidates) {
+    const lower = candidate.toLowerCase();
+    if (
+      lower === apiPrefix ||
+      lower.startsWith(`${apiPrefix}/`) ||
+      lower === cgiPrefix ||
+      lower.startsWith(`${cgiPrefix}/`)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
-function isServiceWorkerScript(url) {
-  const base = getScopeBasePath();
+function isServiceWorkerScript(url, scopeBase) {
+  const base = scopeBase || getScopeBasePath();
   return url.pathname === `${base}sw.js`;
 }
 
 function isCacheableShellResponse(response) {
-  return Boolean(response && response.ok && response.type === "basic");
+  if (!response || !response.ok || response.type !== "basic") {
+    return false;
+  }
+  if (response.headers && typeof response.headers.get === "function") {
+    const cacheControl = (response.headers.get("cache-control") || "").toLowerCase();
+    if (/\bno-store\b/.test(cacheControl) || /\bprivate\b/.test(cacheControl)) {
+      return false;
+    }
+    if (response.headers.get("set-cookie")) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function isHtmlResponse(response) {
@@ -116,32 +170,14 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Never intercept requests outside this Service Worker's scope (e.g. custom tamatsuzura-api-base
-  // at origin root or sibling apps), REST API calls, or the Service Worker script itself.
+  // Never intercept requests outside this Service Worker's trailing-slash scope,
+  // REST API / CGI endpoints (/api/*, /api.cgi/*), or the Service Worker script itself.
   const scopeBase = getScopeBasePath();
-  const scopeNoSlash = scopeBase.length > 1 ? scopeBase.slice(0, -1) : scopeBase;
-  const isBareSubdirNavigate =
-    request.mode === "navigate" && scopeBase.length > 1 && url.pathname === scopeNoSlash;
   if (
-    (!url.pathname.startsWith(scopeBase) && !isBareSubdirNavigate) ||
-    isApiPathname(url.pathname) ||
-    isServiceWorkerScript(url)
+    !url.pathname.startsWith(scopeBase) ||
+    isApiPathname(url.pathname, scopeBase) ||
+    isServiceWorkerScript(url, scopeBase)
   ) {
-    return;
-  }
-
-  // Subdirectory deployment visited offline without trailing slash (e.g. /editor -> /editor/):
-  // redirect locally so relative asset URLs (./index.js, ./tamatsuzura-client.wasm) resolve
-  // inside the app scope instead of the origin root.
-  if (isBareSubdirNavigate) {
-    event.respondWith(
-      Promise.resolve(
-        new Response(null, {
-          status: 302,
-          headers: { Location: `${scopeBase}${url.search}` },
-        })
-      )
-    );
     return;
   }
 
@@ -179,17 +215,24 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Static app-shell assets (Wasm/JS/CSS/icons/manifest): Cache-First for fast
-  // mobile startup and offline availability, backed by versioned cache names.
+  // Static app-shell assets (Wasm/JS/CSS/icons/manifest): strictly allowlist canonical
+  // pathnames derived from APP_SHELL_ASSETS with no query string so arbitrary URLs,
+  // cache-busting query bloat, or non-shell endpoints are never persisted to Cache Storage.
+  const allowedShellPaths = getAllowedShellPathnames(scopeBase);
+  if (url.search !== "" || !allowedShellPaths.has(url.pathname)) {
+    return;
+  }
+  const canonicalAssetUrl = `${url.origin}${url.pathname}`;
+
   event.respondWith(
     caches.open(CACHE_NAME).then((cache) =>
-      cache.match(request).then((cached) => {
+      cache.match(canonicalAssetUrl).then((cached) => {
         if (cached) {
           return cached;
         }
         return fetch(request).then((response) => {
           if (isCacheableShellResponse(response)) {
-            cache.put(request, response.clone()).catch(() => {});
+            cache.put(canonicalAssetUrl, response.clone()).catch(() => {});
           }
           return response;
         });

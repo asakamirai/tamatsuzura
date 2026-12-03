@@ -18,16 +18,20 @@ module TamaTsuzura.Client.Api
     , deriveAppBaseFromPathname
     , resolveAppBasePath
     , csrfHeaderName
+    , authUserIdHeaderName
     , HttpMethod(..)
     , HttpRequest(..)
     , HttpResponse(..)
+    , mkHttpResponse
     , HttpTransport(..)
     , browserFetchTransport
     , ApiClient(..)
     , defaultApiClient
+    , withExpectedUserId
       -- * クライアントエラー型
     , ApiClientError(..)
     , isUnauthorizedError
+    , isAuthMismatchError
       -- * 純粋な URL 構築・リクエスト生成・レスポンス解析
     , percentEncodeQueryComponent
     , buildDocumentListQueryString
@@ -124,6 +128,7 @@ import           TamaTsuzura.Common.Auth
     , RegisterRequest
     , RevokeSessionsResponse
     , UpdateProfileRequest
+    , UserId
     , UserProfile
     , validateChangePasswordRequest
     , validateRegisterRequest
@@ -257,6 +262,10 @@ resolveApiBaseUrlWithAppBase configuredBase appBase
 csrfHeaderName :: Text
 csrfHeaderName = "X-CSRF-Token"
 
+-- | 認証済み API レスポンスへ付与される認証ユーザー ID ヘッダ名 (@X-TamaTsuzura-User-Id@)。
+authUserIdHeaderName :: Text
+authUserIdHeaderName = "X-TamaTsuzura-User-Id"
+
 -- | REST API 呼び出しで使用する HTTP メソッド。
 data HttpMethod
     = MethodGet
@@ -296,7 +305,17 @@ data HttpResponse = HttpResponse
       -- ^ HTTP ステータスコード
     , body       :: !ByteString
       -- ^ 生レスポンスボディ (UTF-8)
+    , authUserId :: !(Maybe Text)
+      -- ^ サーバが返却した @X-TamaTsuzura-User-Id@ ヘッダ値 (未付与時は 'Nothing')
     } deriving (Eq, Show)
+
+-- | @X-TamaTsuzura-User-Id@ ヘッダなしの標準 'HttpResponse' を構築する。
+mkHttpResponse :: Int -> ByteString -> HttpResponse
+mkHttpResponse code rawBody = HttpResponse
+    { statusCode = code
+    , body       = rawBody
+    , authUserId = Nothing
+    }
 
 -- | HTTP 通信を実行する差し替え可能なトランスポート抽象。
 -- 本番 (Wasm) では 'browserFetchTransport' を使用し、自動テストではモックや WAI 接続を注入する。
@@ -310,26 +329,34 @@ browserFetchTransport :: HttpTransport
 browserFetchTransport = HttpTransport $ \ req -> do
     rawRes <- fetchRaw req.url (toText req.method) req.headers req.body
     pure $ case rawRes of
-        RawFetchOk code bytes -> Right HttpResponse
+        RawFetchOk code mAuthUid bytes -> Right HttpResponse
             { statusCode = code
             , body       = bytes
+            , authUserId = mAuthUid
             }
         RawFetchFailed msg -> Left msg
 
--- | ベース URL とトランスポートを束ねた API クライアントハンドル。
+-- | ベース URL・トランスポート・期待ユーザー ID を束ねた API クライアントハンドル。
 data ApiClient = ApiClient
-    { baseUrl   :: !ApiBaseUrl
+    { baseUrl        :: !ApiBaseUrl
       -- ^ API 接続先ベース URL
-    , transport :: !HttpTransport
+    , transport      :: !HttpTransport
       -- ^ HTTP 送信トランスポート
+    , expectedUserId :: !(Maybe UserId)
+      -- ^ 認証済み API 応答の @X-TamaTsuzura-User-Id@ 照合対象ユーザー ID ('Nothing' の場合は照合しない)
     }
 
 -- | ブラウザ Fetch トランスポートを用いる標準の 'ApiClient' を構築する。
 defaultApiClient :: ApiBaseUrl -> ApiClient
 defaultApiClient base = ApiClient
-    { baseUrl   = base
-    , transport = browserFetchTransport
+    { baseUrl        = base
+    , transport      = browserFetchTransport
+    , expectedUserId = Nothing
     }
+
+-- | 既存の 'ApiClient' へ認証済み応答の期待ユーザー ID 照合を設定したハンドルを返す。
+withExpectedUserId :: Maybe UserId -> ApiClient -> ApiClient
+withExpectedUserId mUid client = client { expectedUserId = mUid }
 
 -- | API クライアント呼び出しで発生しうる失敗理由。
 data ApiClientError
@@ -343,6 +370,8 @@ data ApiClientError
       -- ^ 予期しない HTTP ステータス、または非 JSON のエラー応答 (プロキシ/Webサーバ起因等)
     | ClientDecodeError !Text
       -- ^ 成功レスポンスの JSON デコードに失敗した
+    | ClientAuthMismatch !Text
+      -- ^ 応答の @X-TamaTsuzura-User-Id@ が期待するログインユーザーと不一致 (他タブでのアカウント切替検知)
     deriving (Eq)
 
 instance ToText ApiClientError where
@@ -357,6 +386,8 @@ instance ToText ApiClientError where
         | otherwise       = "HTTP " <> Txt.pack (show status) <> ": " <> detail
     toText (ClientDecodeError msg) =
         "response decode error: " <> msg
+    toText (ClientAuthMismatch actualUid) =
+        "authenticated user mismatch: " <> actualUid
 
 instance Show ApiClientError where
     show = Txt.unpack . toText
@@ -368,6 +399,11 @@ isUnauthorizedError (ClientApiError status apiErr) =
 isUnauthorizedError (ClientHttpError status _) =
     status == 401
 isUnauthorizedError _ = False
+
+-- | エラーが @X-TamaTsuzura-User-Id@ 応答ヘッダの所有者不一致に該当するか判定する。
+isAuthMismatchError :: ApiClientError -> Bool
+isAuthMismatchError ClientAuthMismatch{} = True
+isAuthMismatchError _                    = False
 
 -- | クエリパラメータのキー・値を RFC 3986 非予約文字以外 UTF-8 パーセントエンコードする。
 -- 日本語のタグ・フォルダ名・検索語や @&@ / @=@ / @+@ / @%@ / 空白を安全に転送するために使用する。
@@ -864,7 +900,18 @@ executeRequest client httpReq parser = do
     eRaw <- client.transport.sendRequest httpReq
     pure $ case eRaw of
         Left netErr -> Left (ClientNetworkError netErr)
-        Right res   -> parser res
+        Right res   -> case checkResponseAuthOwner client.expectedUserId res of
+            Left mismatchErr -> Left mismatchErr
+            Right ()         -> parser res
+  where
+    checkResponseAuthOwner :: Maybe UserId -> HttpResponse -> Either ApiClientError ()
+    checkResponseAuthOwner (Just expectedUid) res
+        | res.statusCode >= 200 && res.statusCode < 300 =
+            case fmap Txt.strip res.authUserId of
+                Just actualUid | not (Txt.null actualUid) && actualUid /= toText expectedUid ->
+                    Left (ClientAuthMismatch actualUid)
+                _ -> Right ()
+    checkResponseAuthOwner _ _ = Right ()
 
 classifyErrorResponse :: HttpResponse -> ApiClientError
 classifyErrorResponse res

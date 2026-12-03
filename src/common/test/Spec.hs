@@ -1843,6 +1843,44 @@ spec = do
             stripInlineMarkdownForSlug "漢字｜《カッコ》 と ｜《《非傍点》》 と 漢字\\《抑止》"
                 `shouldBe` "漢字《カッコ》 と 《《非傍点》》 と 漢字《抑止》"
 
+        it "handles pathological long malformed headings in linear time without losing subsequent valid syntax (M33 Phase 2)" $ do
+            -- Unclosed emphasis, brackets, link parens, and repeated backticks must finish in O(N)
+            let manyStars :: Text
+                manyStars = Txt.replicate 8000 "*a "
+                manyUnderscores :: Text
+                manyUnderscores = Txt.replicate 8000 "_a "
+                manyTildes :: Text
+                manyTildes = Txt.replicate 8000 "~~a "
+                manyBrackets :: Text
+                manyBrackets = Txt.replicate 8000 "[" <> "[ok](https://example.com)"
+                manyOpenParens :: Text
+                manyOpenParens = Txt.replicate 4000 "[a](" <> "[ok](https://example.com)"
+                manyPairedTicks :: Text
+                manyPairedTicks = Txt.replicate 4000 "`a "
+                manyMixed :: Text
+                manyMixed = Txt.replicate 4000 "` * _ ~~ [ ![ " <> "**end**"
+                nestedBalancedBrackets :: Text
+                nestedBalancedBrackets = Txt.replicate 4000 "[" <> Txt.replicate 4000 "]"
+                nestedInvalidDestParens :: Text
+                nestedInvalidDestParens = Txt.replicate 2000 "[a](" <> "x bad" <> Txt.replicate 2000 ")"
+                nestedUnclosedAngleDest :: Text
+                nestedUnclosedAngleDest = Txt.replicate 2000 "[a](<" <> "no-gt" <> Txt.replicate 2000 ")"
+            stripInlineMarkdownForSlug manyStars `shouldBe` manyStars
+            stripInlineMarkdownForSlug manyUnderscores `shouldBe` manyUnderscores
+            stripInlineMarkdownForSlug manyTildes `shouldBe` manyTildes
+            stripInlineMarkdownForSlug manyBrackets `shouldBe` (Txt.replicate 8000 "[" <> "ok")
+            stripInlineMarkdownForSlug manyOpenParens `shouldBe` (Txt.replicate 4000 "[a](" <> "ok")
+            stripInlineMarkdownForSlug manyPairedTicks `shouldBe` Txt.replicate 2000 "a a "
+            Txt.isSuffixOf "end" (stripInlineMarkdownForSlug manyMixed) `shouldBe` True
+            stripInlineMarkdownForSlug nestedBalancedBrackets `shouldBe` nestedBalancedBrackets
+            stripInlineMarkdownForSlug nestedInvalidDestParens `shouldBe` nestedInvalidDestParens
+            stripInlineMarkdownForSlug nestedUnclosedAngleDest `shouldBe` nestedUnclosedAngleDest
+            -- Escaped brackets and angle-bracket destinations with valid titles still resolve cleanly
+            stripInlineMarkdownForSlug "[foo\\]bar](https://example.com) [ang](<https://example.com/a b> \"t\")"
+                `shouldBe` "foo]bar ang"
+            -- Early whitespace rejection must not poison subsequent valid emphasis
+            stripInlineMarkdownForSlug "* not emph *real*" `shouldBe` "* not emph real"
+
         it "satisfies toHeadingAnchorId idempotency and stripInlineMarkdownForSlug safety (QuickCheck)" $
             forAll (listOf (elements ("abc日本語漢字々 123*_~`[]()<>\\!:/.-｜|《》{}" :: [Char]))) $ \ rawChars ->
                 let rawTxt :: Text

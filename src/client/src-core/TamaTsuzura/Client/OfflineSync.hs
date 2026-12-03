@@ -91,6 +91,7 @@ module TamaTsuzura.Client.OfflineSync
     , noopOfflineStore
     , networkStatusSub
     , tabSyncEventsSub
+    , tabVisibleSub
     , viewportNarrowSub
     , viewportCompactSub
     , coarsePointerSub
@@ -513,6 +514,8 @@ data TabSyncEvent
       -- ^ 他タブが排他同期ロックを解放した (待機中タブの再試行トリガ用)
     | TabUserPrefsUpdated !UserId
       -- ^ 他タブがユーザー別拡張設定・カスタムショートカット設定を更新した (所有者)
+    | TabAuthStateChanged !(Maybe UserId)
+      -- ^ 他タブでログイン・新規登録・ログアウト・全端末失効・401 失効が発生した ('Nothing' は未認証、'Just uid' はログイン先ユーザー)
     deriving (Eq, Show)
 
 instance ToJSON TabSyncEvent where
@@ -545,6 +548,10 @@ instance ToJSON TabSyncEvent where
         [ "type"    Aeson..= ("user_prefs_updated" :: Text)
         , "ownerId" Aeson..= uid
         ]
+    toJSON (TabAuthStateChanged mUid) = Aeson.object
+        [ "type"    Aeson..= ("auth_state_changed" :: Text)
+        , "ownerId" Aeson..= mUid
+        ]
 
 instance FromJSON TabSyncEvent where
     parseJSON = Aeson.withObject "TabSyncEvent" $ \ obj -> do
@@ -572,6 +579,8 @@ instance FromJSON TabSyncEvent where
                 TabSyncLockReleased <$> obj Aeson..: "ownerId"
             "user_prefs_updated" ->
                 TabUserPrefsUpdated <$> obj Aeson..: "ownerId"
+            "auth_state_changed" ->
+                TabAuthStateChanged <$> obj Aeson..:? "ownerId"
             other ->
                 fail ("Unknown TabSyncEvent type: " <> Txt.unpack other)
 
@@ -1044,6 +1053,8 @@ data OfflineStore = OfflineStore
       -- ^ 指定ユーザーの保留デバウンスタイマーを取消したうえで、全ローカルストアおよび所有者一致の @auth_profile@ を消去する (明示的ログアウト・全セッション失効・オフラインローカルログアウト用)
     , clearUserCachedDocs         :: !(UserId -> IO ())
       -- ^ 指定ユーザーの @cached_docs@ のみを即時消去する (401 セッション失効・オフライン認証期限切れ時用)
+    , cancelPendingLocalWrites    :: !(UserId -> IO ())
+      -- ^ IndexedDB へは触れずに、本タブ内の保留ドラフト・カーソル保存デバウンスタイマーとアクティブ文脈のみを即時取消する (他タブでのログアウト・アカウント切替検知時用)
     , isBrowserOnline             :: !(IO Bool)
       -- ^ 現在のブラウザオンライン状態 (@navigator.onLine@) を取得する
     , setBeforeUnloadGuard        :: !(Bool -> IO ())
@@ -1590,6 +1601,7 @@ noopOfflineStore = OfflineStore
     , listSyncConflicts           = pure (Right [])
     , clearUserOfflineData        = \ _ -> pure ()
     , clearUserCachedDocs         = \ _ -> pure ()
+    , cancelPendingLocalWrites    = \ _ -> pure ()
     , isBrowserOnline             = pure True
     , setBeforeUnloadGuard        = \ _ -> pure ()
     , getTimezoneOffsetMinutes    = pure 0
@@ -1680,6 +1692,14 @@ foreign import javascript safe
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.clearUserCachedDocs === 'function') { return await globalThis.__tamatsuzuraOffline.clearUserCachedDocs($1); } return JSON.stringify({ ok: true }); })()"
     jsClearUserCachedDocs :: JSVal -> IO JSVal
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.cancelPendingLocalWrites === 'function') { globalThis.__tamatsuzuraOffline.cancelPendingLocalWrites($1); }"
+    jsCancelPendingLocalWrites :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeTabVisible === 'function') { globalThis.__tamatsuzuraOffline.subscribeTabVisible($1); }"
+    jsSubscribeTabVisible :: JSVal -> IO ()
 
 foreign import javascript unsafe
     "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.isOnline === 'function') ? globalThis.__tamatsuzuraOffline.isOnline() : true"
@@ -1804,6 +1824,7 @@ browserOfflineStore = OfflineStore
     , listSyncConflicts           = listConflictBrowser
     , clearUserOfflineData        = clearUserOfflineDataBrowser
     , clearUserCachedDocs         = clearUserCachedDocsBrowser
+    , cancelPendingLocalWrites    = cancelPendingLocalWritesBrowser
     , isBrowserOnline             = jsIsBrowserOnline
     , setBeforeUnloadGuard        = jsSetBeforeUnloadGuard
     , getTimezoneOffsetMinutes    = jsGetTimezoneOffsetMinutes
@@ -2032,6 +2053,11 @@ browserOfflineStore = OfflineStore
         uidVal <- toJSVal (toText uid)
         _      <- jsClearUserCachedDocs uidVal
         pure ()
+
+    cancelPendingLocalWritesBrowser :: UserId -> IO ()
+    cancelPendingLocalWritesBrowser uid = do
+        uidVal <- toJSVal (toText uid)
+        jsCancelPendingLocalWrites uidVal
 #else
 browserOfflineStore = noopOfflineStore
 #endif
@@ -2063,6 +2089,16 @@ tabSyncEventsSub toAction sink _getModel = do
     jsSubscribeTabEvents cb
 #else
 tabSyncEventsSub _toAction _sink _getModel = pure ()
+#endif
+
+-- | タブがフォアグラウンド復帰 (@visibilitychange: visible@) した際に発火する Miso Subscription。
+tabVisibleSub :: action -> Sub model action
+#ifdef WASM
+tabVisibleSub action sink _getModel = do
+    cb <- asyncCallback1 (\ _ -> sink action)
+    jsSubscribeTabVisible cb
+#else
+tabVisibleSub _action _sink _getModel = pure ()
 #endif
 
 -- | モバイル狭幅 (@max-width: 899px@) の変化を購読する Miso Subscription。

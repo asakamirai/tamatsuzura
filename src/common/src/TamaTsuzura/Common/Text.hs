@@ -1,5 +1,8 @@
-{-# LANGUAGE DefaultSignatures #-}
-{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE DefaultSignatures     #-}
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Common.Text
     ( ToText(..)
@@ -12,10 +15,15 @@ module TamaTsuzura.Common.Text
 
 import qualified Data.Char               as Char
 import           Data.Coerce             (Coercible, coerce)
+import           Data.IntMap.Strict      (IntMap)
+import qualified Data.IntMap.Strict      as IntMap
+import           Data.IntSet             (IntSet)
+import qualified Data.IntSet             as IntSet
 import           Data.Set                (Set)
 import qualified Data.Set                as Set
 import           Data.Text               (Text)
 import qualified Data.Text               as Txt
+import qualified Data.Text.Foreign       as TxtForeign
 import           TamaTsuzura.Common.Ruby
     ( MatchOutcome(..)
     , isRubyEscapeChar
@@ -96,118 +104,229 @@ assignUniqueSlug used baseRaw =
                 then findNext (n + 1) baseSlug
                 else (candidate, Set.insert candidate used)
 
+-- | 'stripInlineMarkdownForSlug' の単一パス走査で EOF まで未閉鎖と確定した記号・括弧ペアおよび
+-- 空白・@>@ 探索の単調ウォーターマークを記録する状態。
+-- 未閉鎖のバッククォート・強調・ネスト括弧・ルビ・傍点の連続入力でも最悪線形/線形対数時間を保証する。
+data SlugScanState = SlugScanState
+    { failedTicks          :: !IntSet
+    , failedDelims         :: !(Set Text)
+    , bracketMatches       :: !(IntMap (Text, Text))
+    , parenMatches         :: !(IntMap (Text, Text))
+    , nextSpaceWatermark   :: !(Maybe (Int, Int, Int))
+    , nextGtWatermark      :: !(Maybe (Int, Int))
+    , noMoreCloseBouten    :: !Bool
+    , noMoreCloseRubyAngle :: !Bool
+    , noMoreCloseBrace     :: !Bool
+    }
+
+data SlugDelimResult
+    = SlugDelimMatched !Text !Text
+    | SlugDelimRejectedEarly
+    | SlugDelimUnclosedEof
+
+-- | 文字列中の対応する開き括弧・閉じ括弧ペア（バックスラッシュエスケープ考慮）を単一 O(N) スタック走査で収集し、
+-- 開き括弧位置（残余 UTF-8 バイト長による O(1) サフィックスキー）から @(内側スライス, 閉じ括弧直後の残余)@ への
+-- 'IntMap' を構築する。@[[[[...]]]]@ 等のネスト括弧でも各位置 O(log N) で照合できる。
+computeBalancedMatches :: Char -> Char -> Text -> IntMap (Text, Text)
+computeBalancedMatches openCh closeCh input
+    | not (Txt.any (== openCh) input) = IntMap.empty
+    | otherwise                       = goOpen [] IntMap.empty input
+  where
+    goOpen :: [(Int, Text)] -> IntMap (Text, Text) -> Text -> IntMap (Text, Text)
+    goOpen stack accMap remaining =
+        let (_, rest) = Txt.break isBracketOrEscape remaining
+        in  case Txt.uncons rest of
+                Nothing -> accMap
+                Just ('\\', afterSlash) ->
+                    case Txt.uncons afterSlash of
+                        Nothing         -> accMap
+                        Just (_, rest2) -> goOpen stack accMap rest2
+                Just (c, afterCh)
+                    | c == openCh ->
+                        let openKey :: Int
+                            openKey = TxtForeign.lengthWord8 rest
+                        in  goOpen ((openKey, afterCh) : stack) accMap afterCh
+                    | c == closeCh -> case stack of
+                        ((openKey, afterOpen) : xs) ->
+                            let closeKey :: Int
+                                closeKey = TxtForeign.lengthWord8 rest
+                                insideBytes :: Int
+                                insideBytes = openKey - 1 - closeKey
+                                inside :: Text
+                                inside = TxtForeign.takeWord8 (fromIntegral insideBytes) afterOpen
+                                accMap' :: IntMap (Text, Text)
+                                accMap' = IntMap.insert openKey (inside, afterCh) accMap
+                            in  goOpen xs accMap' afterCh
+                        [] -> goOpen [] accMap afterCh
+                    | otherwise -> goOpen stack accMap afterCh
+
+    isBracketOrEscape :: Char -> Bool
+    isBracketOrEscape c = c == openCh || c == closeCh || c == '\\'
+
 -- | Markdown 見出し文字列からリンク (@[label](url)@)・画像 (@![alt](url)@)・自動リンク
 -- (@<https://...>@ / @<mailto:...>@)・インラインコード・強調・取り消し線・ルビ・傍点・バックスラッシュエスケープを
 -- 取り除き、プレーンな表示テキストを抽出する。
--- クライアントの 'inlinesPlainText' と同一のテキスト・スラッグを生成するために用いる。
+-- クライアントの 'inlinesPlainText' と同一のテキスト・スラッグを準線形時間で生成するために用いる。
 stripInlineMarkdownForSlug :: Text -> Text
-stripInlineMarkdownForSlug = go True False False False False ""
+stripInlineMarkdownForSlug = stripWithLinks True
   where
-    go :: Bool -> Bool -> Bool -> Bool -> Bool -> Text -> Text -> Text
-    go _ _ _ _ _ pending txt | Txt.null txt = pending
-    go allowLinks prevAsciiAlnum noBouten noAngle noBrace pending txt = case Txt.uncons txt of
-        Nothing -> pending
+    stripWithLinks :: Bool -> Text -> Text
+    stripWithLinks allowLinks src =
+        let initScan :: SlugScanState
+            initScan = SlugScanState
+                { failedTicks          = IntSet.empty
+                , failedDelims         = Set.empty
+                , bracketMatches       = computeBalancedMatches '[' ']' src
+                , parenMatches         = computeBalancedMatches '(' ')' src
+                , nextSpaceWatermark   = Nothing
+                , nextGtWatermark      = Nothing
+                , noMoreCloseBouten    = False
+                , noMoreCloseRubyAngle = False
+                , noMoreCloseBrace     = False
+                }
+        in  Txt.concat (reverse (go allowLinks initScan False "" [] src))
+
+    flushPending :: Text -> [Text] -> [Text]
+    flushPending pending acc
+        | Txt.null pending = acc
+        | otherwise        = pending : acc
+
+    pushChunk :: Text -> Text -> [Text] -> [Text]
+    pushChunk pending chunk acc =
+        let acc1 :: [Text]
+            acc1 = flushPending pending acc
+        in  if Txt.null chunk then acc1 else chunk : acc1
+
+    go :: Bool -> SlugScanState -> Bool -> Text -> [Text] -> Text -> [Text]
+    go _ _ _ pending acc txt | Txt.null txt = flushPending pending acc
+    go allowLinks scan prevAsciiAlnum pending acc txt = case Txt.uncons txt of
+        Nothing -> flushPending pending acc
         Just ('\\', rest) ->
             case Txt.uncons rest of
                 Just (ch, rest2) | isEscapableChar ch ->
-                    pending <> Txt.singleton ch <> go allowLinks False noBouten noAngle noBrace "" rest2
+                    go allowLinks scan False "" (pushChunk pending (Txt.singleton ch) acc) rest2
                 _ ->
-                    pending <> "\\" <> go allowLinks False noBouten noAngle noBrace "" rest
+                    go allowLinks scan False "" (pushChunk pending "\\" acc) rest
         Just ('<', rest) ->
             case parseAngleAutolink rest of
                 Just (displayTxt, after) ->
-                    pending <> displayTxt <> go allowLinks False noBouten noAngle noBrace "" after
+                    go allowLinks scan False "" (pushChunk pending displayTxt acc) after
                 Nothing ->
-                    pending <> "<" <> go allowLinks False noBouten noAngle noBrace "" rest
+                    go allowLinks scan False "" (pushChunk pending "<" acc) rest
         Just (ch, rest)
             | not prevAsciiAlnum && (Txt.isPrefixOf "https://" txt || Txt.isPrefixOf "http://" txt) ->
                 case parseBareAutolink txt of
                     Just (urlTxt, afterAuto) ->
-                        pending <> urlTxt <> go allowLinks False noBouten noAngle noBrace "" afterAuto
+                        go allowLinks scan False "" (pushChunk pending urlTxt acc) afterAuto
                     Nothing ->
-                        pending <> Txt.singleton ch <> go allowLinks True noBouten noAngle noBrace "" rest
+                        go allowLinks scan True "" (pushChunk pending (Txt.singleton ch) acc) rest
         Just ('!', rest)
             | Txt.isPrefixOf "[" rest ->
-                case parseBracketAndParen rest of
-                    Just (altTxt, after) -> pending <> altTxt <> go allowLinks False noBouten noAngle noBrace "" after
-                    Nothing              -> pending <> "!" <> go allowLinks False noBouten noAngle noBrace "" rest
-        Just ('[', _)
+                let (scan', mParsed) = parseBracketAndParen scan rest
+                in  case mParsed of
+                        Just (altTxt, after) ->
+                            go allowLinks scan' False "" (pushChunk pending altTxt acc) after
+                        Nothing ->
+                            go allowLinks scan' False "" (pushChunk pending "!" acc) rest
+        Just ('[', rest)
             | allowLinks ->
-                case parseBracketAndParen txt of
-                    Just (labelTxt, after) ->
-                        let rendered :: Text
-                            rendered = go False False False False False "" labelTxt
-                        in  pending <> rendered <> go allowLinks False noBouten noAngle noBrace "" after
-                    Nothing -> pending <> "[" <> go allowLinks False noBouten noAngle noBrace "" (Txt.drop 1 txt)
+                let (scan', mParsed) = parseBracketAndParen scan txt
+                in  case mParsed of
+                        Just (labelTxt, after) ->
+                            let rendered :: Text
+                                rendered = stripWithLinks False labelTxt
+                            in  go allowLinks scan' False "" (pushChunk pending rendered acc) after
+                        Nothing ->
+                            go allowLinks scan' False "" (pushChunk pending "[" acc) rest
         Just ('`', _) ->
             let (ticks, afterTicks) = Txt.span (== '`') txt
-            in  case findClosingTicks ticks afterTicks of
-                    Just (inside, afterClose) ->
-                        let cleaned :: Text
-                            cleaned = stripSingleCodePadding inside
-                        in  pending <> cleaned <> go allowLinks False noBouten noAngle noBrace "" afterClose
-                    Nothing ->
-                        pending <> ticks <> go allowLinks False noBouten noAngle noBrace "" afterTicks
-        Just (ch, _)
+                tickLen :: Int
+                tickLen = Txt.length ticks
+            in  if IntSet.member tickLen scan.failedTicks
+                    then go allowLinks scan False "" (pushChunk pending ticks acc) afterTicks
+                    else case findClosingTicks ticks afterTicks of
+                        Just (inside, afterClose) ->
+                            let cleaned :: Text
+                                cleaned = stripSingleCodePadding inside
+                            in  go allowLinks scan False "" (pushChunk pending cleaned acc) afterClose
+                        Nothing ->
+                            let scan' :: SlugScanState
+                                scan' = scan { failedTicks = IntSet.insert tickLen scan.failedTicks }
+                            in  go allowLinks scan' False "" (pushChunk pending ticks acc) afterTicks
+        Just (ch, rest)
             | ch == '*' || ch == '_' || ch == '~' ->
                 case nextDelimCandidate prevAsciiAlnum txt of
                     Just (delim, isUnderscore, afterOpen) ->
-                        case matchDelim delim isUnderscore afterOpen of
-                            Just (inner, afterClose) ->
-                                let renderedInner :: Text
-                                    renderedInner = go allowLinks False False False False "" inner
-                                in  pending <> renderedInner <> go allowLinks False noBouten noAngle noBrace "" afterClose
-                            Nothing ->
-                                pending <> delim <> go allowLinks False noBouten noAngle noBrace "" afterOpen
+                        if Set.member delim scan.failedDelims
+                            then go allowLinks scan False "" (pushChunk pending delim acc) afterOpen
+                            else case matchDelim scan.failedTicks delim isUnderscore afterOpen of
+                                SlugDelimMatched inner afterClose ->
+                                    let renderedInner :: Text
+                                        renderedInner = stripWithLinks allowLinks inner
+                                    in  go allowLinks scan False "" (pushChunk pending renderedInner acc) afterClose
+                                SlugDelimRejectedEarly ->
+                                    go allowLinks scan False "" (pushChunk pending delim acc) afterOpen
+                                SlugDelimUnclosedEof ->
+                                    let scan' :: SlugScanState
+                                        scan' = scan { failedDelims = Set.insert delim scan.failedDelims }
+                                    in  go allowLinks scan' False "" (pushChunk pending delim acc) afterOpen
                     Nothing ->
-                        pending <> Txt.singleton ch <> go allowLinks False noBouten noAngle noBrace "" (Txt.drop 1 txt)
-        Just ('《', _)
+                        go allowLinks scan False "" (pushChunk pending (Txt.singleton ch) acc) rest
+        Just ('《', rest)
             | Txt.isPrefixOf "《《" txt ->
-                if noBouten
-                    then pending <> "《《" <> go allowLinks False True noAngle noBrace "" (Txt.drop 2 txt)
+                if scan.noMoreCloseBouten
+                    then go allowLinks scan False "" (pushChunk pending "《《" acc) (Txt.drop 2 txt)
                     else case matchBoutenAt txt of
                         MatchFound body afterClose ->
-                            pending <> body <> go allowLinks False noBouten noAngle noBrace "" afterClose
+                            go allowLinks scan False "" (pushChunk pending body acc) afterClose
                         MatchRejected ->
-                            pending <> "《《" <> go allowLinks False noBouten noAngle noBrace "" (Txt.drop 2 txt)
+                            go allowLinks scan False "" (pushChunk pending "《《" acc) (Txt.drop 2 txt)
                         MatchUnclosedEof ->
-                            pending <> "《《" <> go allowLinks False True noAngle noBrace "" (Txt.drop 2 txt)
+                            let scan' :: SlugScanState
+                                scan' = scan { noMoreCloseBouten = True }
+                            in  go allowLinks scan' False "" (pushChunk pending "《《" acc) (Txt.drop 2 txt)
             | otherwise ->
-                if noAngle
-                    then pending <> "《" <> go allowLinks False noBouten True noBrace "" (Txt.drop 1 txt)
+                if scan.noMoreCloseRubyAngle
+                    then go allowLinks scan False "" (pushChunk pending "《" acc) rest
                     else case matchKanjiShorthandRubyAt pending txt of
                         MatchFound (prefixBeforeKanji, kanjiBase, _reading) afterClose ->
-                            prefixBeforeKanji <> kanjiBase <> go allowLinks False noBouten noAngle noBrace "" afterClose
+                            go allowLinks scan False "" (pushChunk prefixBeforeKanji kanjiBase acc) afterClose
                         MatchRejected ->
-                            pending <> "《" <> go allowLinks False noBouten noAngle noBrace "" (Txt.drop 1 txt)
+                            go allowLinks scan False "" (pushChunk pending "《" acc) rest
                         MatchUnclosedEof ->
-                            pending <> "《" <> go allowLinks False noBouten True noBrace "" (Txt.drop 1 txt)
+                            let scan' :: SlugScanState
+                                scan' = scan { noMoreCloseRubyAngle = True }
+                            in  go allowLinks scan' False "" (pushChunk pending "《" acc) rest
         Just (opener, restAfterOpener)
             | opener == '｜' || opener == '|' ->
                 case matchAozoraEscapeAt txt of
                     Just (literalAngle, afterEsc) ->
-                        pending <> literalAngle <> go allowLinks False noBouten noAngle noBrace "" afterEsc
+                        go allowLinks scan False "" (pushChunk pending literalAngle acc) afterEsc
                     Nothing
-                        | noAngle ->
-                            pending <> Txt.singleton opener <> go allowLinks False noBouten True noBrace "" restAfterOpener
+                        | scan.noMoreCloseRubyAngle ->
+                            go allowLinks scan False "" (pushChunk pending (Txt.singleton opener) acc) restAfterOpener
                         | otherwise ->
                             case matchExplicitAozoraRubyAt txt of
                                 MatchFound (base, _reading) afterClose ->
-                                    pending <> base <> go allowLinks False noBouten noAngle noBrace "" afterClose
+                                    go allowLinks scan False "" (pushChunk pending base acc) afterClose
                                 MatchRejected ->
-                                    pending <> Txt.singleton opener <> go allowLinks False noBouten noAngle noBrace "" restAfterOpener
+                                    go allowLinks scan False "" (pushChunk pending (Txt.singleton opener) acc) restAfterOpener
                                 MatchUnclosedEof ->
-                                    pending <> Txt.singleton opener <> go allowLinks False noBouten True noBrace "" restAfterOpener
+                                    let scan' :: SlugScanState
+                                        scan' = scan { noMoreCloseRubyAngle = True }
+                                    in  go allowLinks scan' False "" (pushChunk pending (Txt.singleton opener) acc) restAfterOpener
         Just ('{', restAfterBrace) ->
-            if noBrace
-                then pending <> "{" <> go allowLinks False noBouten noAngle True "" restAfterBrace
+            if scan.noMoreCloseBrace
+                then go allowLinks scan False "" (pushChunk pending "{" acc) restAfterBrace
                 else case matchBraceRubyAt txt of
                     MatchFound (base, _reading) afterClose ->
-                        pending <> base <> go allowLinks False noBouten noAngle noBrace "" afterClose
+                        go allowLinks scan False "" (pushChunk pending base acc) afterClose
                     MatchRejected ->
-                        pending <> "{" <> go allowLinks False noBouten noAngle noBrace "" restAfterBrace
+                        go allowLinks scan False "" (pushChunk pending "{" acc) restAfterBrace
                     MatchUnclosedEof ->
-                        pending <> "{" <> go allowLinks False noBouten noAngle True "" restAfterBrace
+                        let scan' :: SlugScanState
+                            scan' = scan { noMoreCloseBrace = True }
+                        in  go allowLinks scan' False "" (pushChunk pending "{" acc) restAfterBrace
         Just (ch, rest) ->
             let (plain, remTxt) = Txt.break isSpecial rest
                 seg :: Text
@@ -222,9 +341,9 @@ stripInlineMarkdownForSlug = go True False False False False ""
                             keepTail = Txt.takeEnd keepLen nextPending
                             flushHead :: Text
                             flushHead = Txt.dropEnd keepLen nextPending
-                        in  flushHead <> go allowLinks (endsWithAsciiAlnum seg) noBouten noAngle noBrace keepTail remTxt
+                        in  go allowLinks scan (endsWithAsciiAlnum seg) keepTail (flushHead : acc) remTxt
                     else
-                        go allowLinks (endsWithAsciiAlnum seg) noBouten noAngle noBrace nextPending remTxt
+                        go allowLinks scan (endsWithAsciiAlnum seg) nextPending acc remTxt
 
     isSpecial :: Char -> Bool
     isSpecial c =
@@ -347,11 +466,11 @@ stripInlineMarkdownForSlug = go True False False False False ""
         | Txt.isPrefixOf "_"   s && not prevAsciiAlnum = Just ("_",   True,  Txt.drop 1 s)
         | otherwise                                    = Nothing
 
-    matchDelim :: Text -> Bool -> Text -> Maybe (Text, Text)
-    matchDelim delim isUnderscore body =
+    matchDelim :: IntSet -> Text -> Bool -> Text -> SlugDelimResult
+    matchDelim knownFailedTicks delim isUnderscore body =
         case Txt.uncons body of
-            Just (c, _) | not (Char.isSpace c) -> findClose False Nothing False False [] body
-            _                                  -> Nothing
+            Just (c, _) | not (Char.isSpace c) -> findClose knownFailedTicks False Nothing False False [] body
+            _                                  -> SlugDelimRejectedEarly
       where
         delimLen :: Int
         delimLen = Txt.length delim
@@ -362,37 +481,45 @@ stripInlineMarkdownForSlug = go True False False False False ""
         complementaryLen :: Int
         complementaryLen = if delimLen == 1 then 2 else 1
 
-        finalizeFallback :: Maybe ([Text], Text) -> Maybe (Text, Text)
-        finalizeFallback Nothing               = Nothing
-        finalizeFallback (Just (fAcc, fAfter)) = Just (Txt.concat (reverse fAcc), fAfter)
+        finalizeFallback :: Maybe ([Text], Text) -> SlugDelimResult
+        finalizeFallback Nothing               = SlugDelimUnclosedEof
+        finalizeFallback (Just (fAcc, fAfter)) = SlugDelimMatched (Txt.concat (reverse fAcc)) fAfter
 
-        pushChunk :: Bool -> Bool -> [Text] -> Text -> (Bool, Bool, [Text])
-        pushChunk hasAny prevSpace acc chunk
+        pushBodyChunk :: Bool -> Bool -> [Text] -> Text -> (Bool, Bool, [Text])
+        pushBodyChunk hasAny prevSpace acc chunk
             | Txt.null chunk = (hasAny, prevSpace, acc)
             | otherwise      =
                 let endsSp :: Bool
                     endsSp = maybe False (Char.isSpace . snd) (Txt.unsnoc chunk)
                 in  (True, endsSp, chunk : acc)
 
-        findClose :: Bool -> Maybe ([Text], Text) -> Bool -> Bool -> [Text] -> Text -> Maybe (Text, Text)
-        findClose _ fallback _ _ _ remTxt | Txt.null remTxt = finalizeFallback fallback
-        findClose innerNested fallback hasContent endsWithSpace acc remTxt = case Txt.uncons remTxt of
+        findClose :: IntSet -> Bool -> Maybe ([Text], Text) -> Bool -> Bool -> [Text] -> Text -> SlugDelimResult
+        findClose _ _ fallback _ _ _ remTxt | Txt.null remTxt = finalizeFallback fallback
+        findClose localFailedTicks innerNested fallback hasContent endsWithSpace acc remTxt = case Txt.uncons remTxt of
             Nothing -> finalizeFallback fallback
             Just ('\\', afterSlash) -> case Txt.uncons afterSlash of
                 Just (c, rest2) ->
-                    let (hc, es, acc1) = pushChunk hasContent endsWithSpace acc (Txt.pack ['\\', c])
-                    in  findClose innerNested fallback hc es acc1 rest2
+                    let (hc, es, acc1) = pushBodyChunk hasContent endsWithSpace acc (Txt.pack ['\\', c])
+                    in  findClose localFailedTicks innerNested fallback hc es acc1 rest2
                 Nothing -> finalizeFallback fallback
             Just ('`', _) ->
                 let (ticks, afterTicks) = Txt.span (== '`') remTxt
-                in  case findClosingTicks ticks afterTicks of
-                        Just (inside, afterClose) ->
-                            let (hc1, es1, acc1) = pushChunk hasContent endsWithSpace acc ticks
-                                (hc2, es2, acc2) = pushChunk hc1 es1 acc1 (inside <> ticks)
-                            in  findClose innerNested fallback hc2 es2 acc2 afterClose
-                        Nothing ->
-                            let (hc, es, acc1) = pushChunk hasContent endsWithSpace acc ticks
-                            in  findClose innerNested fallback hc es acc1 afterTicks
+                    tLen :: Int
+                    tLen = Txt.length ticks
+                in  if IntSet.member tLen localFailedTicks
+                        then
+                            let (hc, es, acc1) = pushBodyChunk hasContent endsWithSpace acc ticks
+                            in  findClose localFailedTicks innerNested fallback hc es acc1 afterTicks
+                        else case findClosingTicks ticks afterTicks of
+                            Just (inside, afterClose) ->
+                                let (hc1, es1, acc1) = pushBodyChunk hasContent endsWithSpace acc ticks
+                                    (hc2, es2, acc2) = pushBodyChunk hc1 es1 acc1 (inside <> ticks)
+                                in  findClose localFailedTicks innerNested fallback hc2 es2 acc2 afterClose
+                            Nothing ->
+                                let (hc, es, acc1) = pushBodyChunk hasContent endsWithSpace acc ticks
+                                    nextFailed :: IntSet
+                                    nextFailed = IntSet.insert tLen localFailedTicks
+                                in  findClose nextFailed innerNested fallback hc es acc1 afterTicks
             Just (c, rest)
                 | c == delimChar ->
                     let (run, afterRun) = Txt.span (== delimChar) remTxt
@@ -414,14 +541,14 @@ stripInlineMarkdownForSlug = go True False False False False ""
                                 | runLen == delimLen && canCloseWith afterCloseExact -> Just (acc, afterRun)
                                 | otherwise                                          -> Nothing
                     in  if runLen == delimLen && not innerNested && canCloseWith afterCloseExact
-                            then Just (Txt.concat (reverse acc), afterRun)
+                            then SlugDelimMatched (Txt.concat (reverse acc)) afterRun
                             else if innerNested && runLen >= delimLen + complementaryLen && canCloseWith (Txt.drop (delimLen + complementaryLen) remTxt)
                                 then
                                     let innerClose :: Text
                                         innerClose = Txt.take complementaryLen run
                                         leftover :: Text
                                         leftover = Txt.drop (delimLen + complementaryLen) run
-                                    in  Just (Txt.concat (reverse (innerClose : acc)), leftover <> afterRun)
+                                    in  SlugDelimMatched (Txt.concat (reverse (innerClose : acc))) (leftover <> afterRun)
                                 else if delimLen <= 2 && runLen == complementaryLen
                                     then
                                         let canFlip :: Bool
@@ -431,77 +558,116 @@ stripInlineMarkdownForSlug = go True False False False False ""
                                                     else maybe False (not . Char.isSpace . fst) (Txt.uncons afterRun)
                                             nextNested :: Bool
                                             nextNested = if canFlip then not innerNested else innerNested
-                                            (hc, es, acc1) = pushChunk hasContent endsWithSpace acc run
-                                        in  findClose nextNested nextFallback hc es acc1 afterRun
+                                            (hc, es, acc1) = pushBodyChunk hasContent endsWithSpace acc run
+                                        in  findClose localFailedTicks nextNested nextFallback hc es acc1 afterRun
                                     else if not innerNested && runLen > delimLen && canCloseWith afterCloseExact
                                         then
                                             let extraRun :: Text
                                                 extraRun = Txt.drop delimLen run
-                                            in  Just (Txt.concat (reverse acc), extraRun <> afterRun)
+                                            in  SlugDelimMatched (Txt.concat (reverse acc)) (extraRun <> afterRun)
                                         else
-                                            let (hc, es, acc1) = pushChunk hasContent endsWithSpace acc run
-                                            in  findClose innerNested nextFallback hc es acc1 afterRun
+                                            let (hc, es, acc1) = pushBodyChunk hasContent endsWithSpace acc run
+                                            in  findClose localFailedTicks innerNested nextFallback hc es acc1 afterRun
                 | otherwise ->
                     let (plain, rest2) = Txt.break (\ ch -> ch == '\\' || ch == '`' || ch == delimChar) rest
-                        (hc, es, acc1) = pushChunk hasContent endsWithSpace acc (Txt.cons c plain)
-                    in  findClose innerNested fallback hc es acc1 rest2
+                        (hc, es, acc1) = pushBodyChunk hasContent endsWithSpace acc (Txt.cons c plain)
+                    in  findClose localFailedTicks innerNested fallback hc es acc1 rest2
 
     -- ネストした [] (例: [![Logo](logo.png)](url))・バランスの取れた ()・オプションタイトル付き URL に対応する。
     -- Client.Markdown.parseBracketAndParen と同じく無効なリンク先 (@[foo](bar baz)@ 等) はリンクとして消費しない。
-    parseBracketAndParen :: Text -> Maybe (Text, Text)
-    parseBracketAndParen raw = do
-        afterOpen <- Txt.stripPrefix "[" raw
-        (label, afterCloseBracket) <- splitBalanced '[' ']' afterOpen
-        afterOpenParen <- Txt.stripPrefix "(" afterCloseBracket
-        (rawInside, afterCloseParen) <- splitBalanced '(' ')' afterOpenParen
-        _ <- extractLinkDestination rawInside
-        Just (label, afterCloseParen)
+    parseBracketAndParen :: SlugScanState -> Text -> (SlugScanState, Maybe (Text, Text))
+    parseBracketAndParen scan raw =
+        case IntMap.lookup (TxtForeign.lengthWord8 raw) scan.bracketMatches of
+            Nothing -> (scan, Nothing)
+            Just (label, afterCloseBracket) ->
+                let openParenKey :: Int
+                    openParenKey = TxtForeign.lengthWord8 afterCloseBracket
+                in  case IntMap.lookup openParenKey scan.parenMatches of
+                        Nothing -> (scan, Nothing)
+                        Just (rawInside, afterCloseParen) ->
+                            let (scan', mDest) = extractLinkDestination scan (openParenKey - 1) rawInside
+                            in  case mDest of
+                                    Nothing -> (scan', Nothing)
+                                    Just _  -> (scan', Just (label, afterCloseParen))
 
-    extractLinkDestination :: Text -> Maybe Text
-    extractLinkDestination raw =
-        let trimmed :: Text
-            trimmed = Txt.strip raw
+    extractLinkDestination :: SlugScanState -> Int -> Text -> (SlugScanState, Maybe Text)
+    extractLinkDestination scan rawStartKey raw =
+        let strippedStart :: Text
+            strippedStart = Txt.stripStart raw
+            leadingBytes :: Int
+            leadingBytes = TxtForeign.lengthWord8 raw - TxtForeign.lengthWord8 strippedStart
+            trimmed :: Text
+            trimmed = Txt.stripEnd strippedStart
+            trimmedStartKey :: Int
+            trimmedStartKey = rawStartKey - leadingBytes
+            trimmedEndKey :: Int
+            trimmedEndKey = trimmedStartKey - TxtForeign.lengthWord8 trimmed
         in  case Txt.uncons trimmed of
-                Nothing -> Nothing
+                Nothing -> (scan, Nothing)
                 Just ('<', afterLt) ->
-                    let (dest, rest) = Txt.break (== '>') afterLt
-                    in  case Txt.uncons rest of
-                            Just ('>', afterGt)
-                                | isValidOptionalTitle (Txt.strip afterGt) -> Just dest
-                            _ -> Nothing
+                    let afterLtKey :: Int
+                        afterLtKey = trimmedStartKey - 1
+                    in  case scan.nextGtWatermark of
+                            Just (wmStart, wmGt)
+                                | wmStart >= afterLtKey && afterLtKey > wmGt ->
+                                    if wmGt <= trimmedEndKey
+                                        then (scan, Nothing)
+                                        else
+                                            let destBytes :: Int
+                                                destBytes = afterLtKey - wmGt
+                                                dest :: Text
+                                                dest = TxtForeign.takeWord8 (fromIntegral destBytes) afterLt
+                                                afterGt :: Text
+                                                afterGt = TxtForeign.dropWord8 (fromIntegral (destBytes + 1)) afterLt
+                                            in  if isValidOptionalTitle (Txt.strip afterGt)
+                                                    then (scan, Just dest)
+                                                    else (scan, Nothing)
+                            _ ->
+                                let (dest, rest) = Txt.break (== '>') afterLt
+                                    gtKey :: Int
+                                    gtKey = afterLtKey - TxtForeign.lengthWord8 dest
+                                    scan' :: SlugScanState
+                                    scan' = scan { nextGtWatermark = Just (afterLtKey, gtKey) }
+                                in  case Txt.uncons rest of
+                                        Just ('>', afterGt)
+                                            | isValidOptionalTitle (Txt.strip afterGt) -> (scan', Just dest)
+                                        _ -> (scan', Nothing)
                 _ ->
-                    let (dest, rest) = Txt.break Char.isSpace trimmed
-                        afterSpace :: Text
-                        afterSpace = Txt.strip rest
+                    let (scan', dest, afterSpace) =
+                            case scan.nextSpaceWatermark of
+                                Just (wmStart, wmSpace, wmNonSpace)
+                                    | wmStart >= trimmedStartKey && trimmedStartKey > wmSpace ->
+                                        if wmSpace <= trimmedEndKey
+                                            then (scan, trimmed, "")
+                                            else
+                                                let destBytes :: Int
+                                                    destBytes = trimmedStartKey - wmSpace
+                                                    d :: Text
+                                                    d = TxtForeign.takeWord8 (fromIntegral destBytes) trimmed
+                                                    a :: Text
+                                                    a = if wmNonSpace <= trimmedEndKey
+                                                            then ""
+                                                            else TxtForeign.dropWord8 (fromIntegral (trimmedStartKey - wmNonSpace)) trimmed
+                                                in  (scan, d, a)
+                                _ ->
+                                    let (d, rest) = Txt.break Char.isSpace trimmed
+                                        spaceKey :: Int
+                                        spaceKey = trimmedStartKey - TxtForeign.lengthWord8 d
+                                        afterLead :: Text
+                                        afterLead = Txt.stripStart rest
+                                        nonSpaceKey :: Int
+                                        nonSpaceKey = spaceKey - (TxtForeign.lengthWord8 rest - TxtForeign.lengthWord8 afterLead)
+                                        scanNext :: SlugScanState
+                                        scanNext = scan { nextSpaceWatermark = Just (trimmedStartKey, spaceKey, nonSpaceKey) }
+                                    in  (scanNext, d, afterLead)
                     in  if Txt.null dest || not (isValidOptionalTitle afterSpace)
-                            then Nothing
-                            else Just dest
+                            then (scan', Nothing)
+                            else (scan', Just dest)
       where
         isValidOptionalTitle :: Text -> Bool
         isValidOptionalTitle t
-            | Txt.null t                                                          = True
-            | Txt.length t >= 2 && Txt.isPrefixOf "\"" t && Txt.isSuffixOf "\"" t = True
-            | Txt.length t >= 2 && Txt.isPrefixOf "'"  t && Txt.isSuffixOf "'"  t = True
-            | Txt.length t >= 2 && Txt.isPrefixOf "("  t && Txt.isSuffixOf ")"  t = True
-            | otherwise                                                           = False
-
-    splitBalanced :: Char -> Char -> Text -> Maybe (Text, Text)
-    splitBalanced openCh closeCh = goBal (0 :: Int) []
-      where
-        goBal :: Int -> [Text] -> Text -> Maybe (Text, Text)
-        goBal _     _   remTxt | Txt.null remTxt = Nothing
-        goBal depth acc remTxt = case Txt.uncons remTxt of
-            Nothing -> Nothing
-            Just ('\\', afterSlash) -> case Txt.uncons afterSlash of
-                Just (c, rest2) -> goBal depth (Txt.pack ['\\', c] : acc) rest2
-                Nothing         -> Nothing
-            Just (c, rest2)
-                | c == closeCh && depth == 0 ->
-                    Just (Txt.concat (reverse acc), rest2)
-                | c == closeCh ->
-                    goBal (depth - 1) (Txt.singleton c : acc) rest2
-                | c == openCh ->
-                    goBal (depth + 1) (Txt.singleton c : acc) rest2
-                | otherwise ->
-                    let (plain, rem2) = Txt.break (\ ch -> ch == '\\' || ch == openCh || ch == closeCh) remTxt
-                    in  goBal depth (plain : acc) rem2
+            | Txt.null t                                                                    = True
+            | Txt.compareLength t 2 /= LT && Txt.isPrefixOf "\"" t && Txt.isSuffixOf "\"" t = True
+            | Txt.compareLength t 2 /= LT && Txt.isPrefixOf "'"  t && Txt.isSuffixOf "'"  t = True
+            | Txt.compareLength t 2 /= LT && Txt.isPrefixOf "("  t && Txt.isSuffixOf ")"  t = True
+            | otherwise                                                                     = False

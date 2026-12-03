@@ -94,7 +94,7 @@ curl -i https://example.com/editor/
 curl -i https://example.com/editor/documents/550e8400-e29b-41d4-a716-446655440000
 ```
 
-サブディレクトリ配置の場合、生成された `.htaccess` により末尾スラッシュなしのアクセス (`https://example.com/editor`) は自動的に `https://example.com/editor/` へリダイレクトされ、文書ディープリンク (`https://example.com/editor/documents/<docId>`) は `GET`/`HEAD` に限り `index.html` へ内部フォールバックされます。また `setup.sh` が `index.html` 内のアセット参照・`<meta name="tamatsuzura-api-base">`・`<meta name="tamatsuzura-app-base">` および `sw.js` のデプロイパスタグを `PUBLIC_URL_PATH` 基準へ自動展開するため、配下パスから直接アクセスしても CSS/JS/Wasm/Service Worker・API が正しく解決されます。
+サブディレクトリ配置の場合、生成された `.htaccess` により末尾スラッシュなしのオンラインアクセス (`https://example.com/editor`) は自動的に `https://example.com/editor/` へ 301 リダイレクトされ、文書ディープリンク (`https://example.com/editor/documents/<docId>`) は `GET`/`HEAD` に限り `index.html` へ内部フォールバックされます。また `setup.sh` が `index.html` 内のアセット参照・`<meta name="tamatsuzura-api-base">`・`<meta name="tamatsuzura-app-base">`・`sw.js` のデプロイパスタグおよび `Service-Worker-Allowed: <PUBLIC_URL_PATH>/`（末尾スラッシュ付き）を `PUBLIC_URL_PATH` 基準へ自動展開するため、配下パスから直接アクセスしても CSS/JS/Wasm/Service Worker・API が正しく解決され、同一オリジンの隣接パス（例: `/editor2/`）へ Service Worker が誤介入しません。
 
 ## 更新 (2 回目以降)
 
@@ -103,7 +103,7 @@ curl -i https://example.com/editor/documents/550e8400-e29b-41d4-a716-44665544000
 - 既存の SQLite データベース (`<INTERNAL_DIR>/data/tamatsuzura.sqlite3`) は保持されます。
 - CGI バイナリ・管理 CLI・静的アセット（`PUBLIC_URL_PATH` 展開済み `index.html` / `sw.js` 含む）・`api.cgi`・`.htaccess` は一時ファイル／一時ステージディレクトリへ配置してから `mv` で原子的に差し替えます。
 - **M25 以前からの更新時**: 文書ごとの一意 URL（`/documents/<docId>`）の SPA フォールバックとアセット展開を有効化するため、必ず `./setup.sh` を再実行して `.htaccess`・`index.html`・`sw.js` を更新してください。
-- **M32 以前からの更新時**: 既存の `deploy.conf` のまま `./setup.sh` を再実行すれば新設環境変数（クォータ・セッション上限・IPv6 `/64`・`TAMATSUZURA_PUBLIC_ORIGIN`）および `.htaccess` の HTTP→HTTPS リダイレクト・外部 `api.cgi` 直アクセス遮断・厳格 API CSP 分離が自動的に反映されます。`TRUST_PROXY_HEADERS=true` を使用している環境では、あわせて `deploy.conf` に `TRUSTED_PROXIES`（リバースプロキシの IP/CIDR 一覧）を追記して再実行してください。
+- **M32 以前からの更新時**: 既存の `deploy.conf` のまま `./setup.sh` を再実行すれば新設環境変数（クォータ・セッション上限・IPv6 `/64`・`TAMATSUZURA_PUBLIC_ORIGIN`）および `.htaccess` の HTTP→HTTPS リダイレクト・外部 `api.cgi` 直アクセス遮断・厳格 API CSP 分離・末尾スラッシュ付き `Service-Worker-Allowed` スコープが自動的に反映されます。`TRUST_PROXY_HEADERS=true` を使用している環境では、あわせて `deploy.conf` に `TRUSTED_PROXIES`（リバースプロキシの IP/CIDR 一覧）を追記して再実行してください（旧 M18〜M31 の末尾スラッシュなし SW 登録が残るブラウザでは、更新後の初回アクセス時に `index.js` が自動的に旧 SW を `unregister()` します）。
 
 ## 管理 CLI (`tamatsuzura-admin`) の利用
 

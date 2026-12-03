@@ -599,7 +599,11 @@ render_template "${api_cgi_tpl}" "${public_dir}/api.cgi" "${PUBLIC_EXEC_MODE}" \
   '@INTERNAL_DIR@' "${internal_dir}" \
   '@CGI_BIN_PATH@' "${cgi_bin_path}"
 
-sw_allowed_scope="${PUBLIC_URL_PATH:-/}"
+if [ -n "${PUBLIC_URL_PATH}" ]; then
+  sw_allowed_scope="${PUBLIC_URL_PATH}/"
+else
+  sw_allowed_scope="/"
+fi
 render_template "${htaccess_tpl}" "${public_dir}/.htaccess" "${PUBLIC_FILE_MODE}" \
   '@HTTPS_REDIRECT_DIRECTIVE@' "${https_redirect_directive}" \
   '@PUBLIC_ORIGIN@' "${PUBLIC_ORIGIN}" \

@@ -1619,6 +1619,7 @@ class TamaTsuzuraOfflineStoreBridge {
     this.draftStorageBridge = options && options.draftStorageBridge ? options.draftStorageBridge : null;
     this.networkListeners = new Set();
     this.tabEventListeners = new Set();
+    this.visibilityListeners = new Set();
     this.syncChannel = null;
     this.syncLockRelease = null;
     this.syncLockKey = null;
@@ -1691,9 +1692,47 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   handleVisibilityChange() {
-    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-      this.flushPendingCursorPositions();
+    if (typeof document === "undefined") {
+      return;
     }
+    if (document.visibilityState === "hidden") {
+      this.flushPendingCursorPositions();
+    } else if (document.visibilityState === "visible") {
+      this.emitTabVisible();
+    }
+  }
+
+  emitTabVisible() {
+    for (const listener of this.visibilityListeners) {
+      try {
+        listener();
+      } catch (err) {
+        console.error("[tamatsuzura] Visibility listener failed:", err);
+      }
+    }
+  }
+
+  subscribeTabVisible(callback) {
+    if (typeof callback !== "function") {
+      return () => {};
+    }
+    this.visibilityListeners.add(callback);
+    return () => {
+      this.visibilityListeners.delete(callback);
+    };
+  }
+
+  cancelPendingLocalWrites(ownerId) {
+    if (!isNonEmptyString(ownerId)) {
+      return;
+    }
+    const draftBridge =
+      this.draftStorageBridge ||
+      (typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraStorage : null);
+    if (draftBridge && typeof draftBridge.cancelAllPendingForOwner === "function") {
+      draftBridge.cancelAllPendingForOwner(ownerId);
+    }
+    this.cancelAllPendingCursorsForOwner(ownerId);
   }
 
   handleOnline() {

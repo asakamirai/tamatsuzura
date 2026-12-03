@@ -468,6 +468,8 @@ data UiMessages = UiMessages
       -- ^ 新規登録停止・拒否エラー (HTTP 403)
     , errSessionExpired          :: !Text
       -- ^ 認証済み操作中に HTTP 401 を受信した際のセッション期限切れ案内
+    , errSessionSwitchedOtherTab :: !Text
+      -- ^ 他タブでのログアウト・アカウント切替または応答ユーザー ID 不一致によるリセット案内
     , valUsernameTooShort        :: !Text
       -- ^ ユーザー名最小文字数不足の説明
     , valUsernameTooLong         :: !Text
@@ -1431,6 +1433,7 @@ jaMessages = UiMessages
     , errUsernameAlreadyExists   = "このユーザー名はすでに使用されています。別のユーザー名をお試しください。"
     , errRegistrationDisabled    = "現在、新規ユーザー登録は利用できません。"
     , errSessionExpired          = "セッションの有効期限が切れたため、再ログインが必要です。"
+    , errSessionSwitchedOtherTab = "別タブでログアウトまたはアカウント切替が行われたため、作業画面をリセットしました。必要に応じて再ログインしてください。"
     , valUsernameTooShort        = "ユーザー名は 3 文字以上で入力してください"
     , valUsernameTooLong         = "ユーザー名が文字数上限を超えています"
     , valUsernameInvalidFormat   = "ユーザー名は半角英数字で始まり、半角英数字・_・- のみ使用できます"
@@ -2014,6 +2017,8 @@ formatApiClientError msgs (ClientHttpError status detail)
     | otherwise       = msgs.errServerPrefix <> " (HTTP " <> Txt.pack (show status) <> ": " <> detail <> ")"
 formatApiClientError msgs ClientDecodeError{} =
     msgs.errDecodeMessage
+formatApiClientError msgs ClientAuthMismatch{} =
+    msgs.errSessionSwitchedOtherTab
 
 -- | ログイン API (@POST /api/auth/login@) のエラーをログイン画面向けの日本語文言へ整形する。
 -- HTTP 401 を「セッション切れ」ではなく「ユーザー名またはパスワード不一致」として案内する。

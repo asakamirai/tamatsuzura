@@ -333,6 +333,25 @@ spec = do
                     ]
             insertOrUpdateToc quotedFenceInsideCode `shouldBe` Right quotedFenceExpected
 
+            -- Headings containing [, ], or \ are escaped inside TOC link labels (M33 Phase 2)
+            let bracketHeadingInput :: DocumentBody
+                bracketHeadingInput = DocumentBody $ Txt.unlines
+                    [ "# Foo](https://evil.example)[Bar"
+                    , "## Path C:\\\\dir\\[1]"
+                    ]
+                bracketHeadingExpected :: DocumentBody
+                bracketHeadingExpected = DocumentBody $ Txt.unlines
+                    [ "<!-- TOC -->"
+                    , "- [Foo\\](https://evil.example)\\[Bar](#tt-md-h-foohttpsevilexamplebar)"
+                    , "  - [Path C:\\\\dir\\[1\\]](#tt-md-h-path-cdir1)"
+                    , "<!-- /TOC -->"
+                    , ""
+                    , "# Foo](https://evil.example)[Bar"
+                    , "## Path C:\\\\dir\\[1]"
+                    ]
+            insertOrUpdateToc bracketHeadingInput `shouldBe` Right bracketHeadingExpected
+            (insertOrUpdateToc bracketHeadingInput >>= insertOrUpdateToc) `shouldBe` Right bracketHeadingExpected
+
         it "formatMarkdownBody and insertOrUpdateToc satisfy idempotency properties" $
             property $ \ str ->
                 let body :: DocumentBody

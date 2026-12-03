@@ -642,4 +642,48 @@ describe("M33 Phase 1: browser-bridge IndexedDB composite keys, migration, and d
       globalThis.__tamatsuzuraEditor = prevEditor;
     }
   });
+
+  it("cancelPendingLocalWrites cancels draft and cursor timers for target owner without erasing IndexedDB", async () => {
+    await offlineBridge.putCachedDocument(
+      JSON.stringify({
+        docId: "doc-keep",
+        ownerId: "user-alice",
+        document: { id: "doc-keep", title: "Keep", body: "Stored", format: "markdown", tags: [] },
+        cachedAt: "2026-11-20T09:00:00Z",
+      })
+    );
+    draftBridge.setActiveDraftContext(
+      JSON.stringify({ docId: "doc-pending", ownerId: "user-alice", body: "Pending", savedAt: "2026-11-20T09:01:00Z" })
+    );
+    draftBridge.scheduleSave(
+      JSON.stringify({ docId: "doc-pending", ownerId: "user-alice", body: "Must cancel", savedAt: "2026-11-20T09:01:00Z" }),
+      30
+    );
+    offlineBridge.setActiveCursorContext("user-alice", "doc-pending");
+    offlineBridge.putCursorPosition(
+      JSON.stringify({ ownerId: "user-alice", docId: "doc-pending", cursorOffset: 5, scrollTop: 10, updatedAt: "2026-11-20T09:01:00Z" })
+    );
+
+    let visibleCalls = 0;
+    const unsub = offlineBridge.subscribeTabVisible(() => {
+      visibleCalls += 1;
+    });
+    offlineBridge.emitTabVisible();
+    assert.equal(visibleCalls, 1);
+    unsub();
+    offlineBridge.emitTabVisible();
+    assert.equal(visibleCalls, 1);
+
+    offlineBridge.cancelPendingLocalWrites("user-alice");
+    assert.equal(draftBridge.pendingTimers.size, 0);
+    assert.equal(draftBridge.activeDraftContext, null);
+    assert.equal(offlineBridge.pendingCursorTimers.size, 0);
+    assert.equal(offlineBridge.activeCursorContext, null);
+
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(JSON.parse(await draftBridge.listDrafts()).drafts.length, 0);
+    assert.equal(JSON.parse(await offlineBridge.listCursorPositions("user-alice")).items.length, 0);
+    // Existing IndexedDB cached_docs untouched by cancelPendingLocalWrites
+    assert.notEqual(JSON.parse(await offlineBridge.getCachedDocument("user-alice", "doc-keep")).item, null);
+  });
 });

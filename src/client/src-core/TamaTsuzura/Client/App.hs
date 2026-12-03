@@ -142,6 +142,7 @@ import           TamaTsuzura.Client.Api
     , getCurrentUser
     , getDocument
     , getDocumentRevision
+    , isAuthMismatchError
     , isUnauthorizedError
     , listDocumentRevisions
     , listDocuments
@@ -157,6 +158,7 @@ import           TamaTsuzura.Client.Api
     , softDeleteDocument
     , updateDocument
     , updateUserProfile
+    , withExpectedUserId
     )
 import           TamaTsuzura.Client.DraftStorage
     ( DraftStorage(..)
@@ -264,6 +266,7 @@ import           TamaTsuzura.Client.OfflineSync
     , renameCursorPositionInMap
     , sortDocumentSummaries
     , tabSyncEventsSub
+    , tabVisibleSub
     , toCachedDocumentSummary
     , viewportCompactSub
     , viewportNarrowSub
@@ -1093,6 +1096,8 @@ data ClientState = ClientState
       -- ^ ログアウト API 実行中フラグ
     , isRevalidatingAuth           :: !Bool
       -- ^ オフラインキャッシュ認証からの @GET /api/auth/me@ 再認証実行中フラグ (二重送信防止)
+    , isCheckingVisibilityAuth     :: !Bool
+      -- ^ タブフォアグラウンド復帰時 (@visibilitychange: visible@) の認証整合チェック実行中フラグ (二重送信防止)
     , mobilePane                   :: !MobilePane
       -- ^ モバイル画面での現在表示ペイン
     , editorViewMode               :: !EditorViewMode
@@ -1757,6 +1762,10 @@ data ClientAction
       -- ^ @POST /api/auth/sessions/revoke-all@ を実行する
     | AllSessionsRevoked !Int !(Either ApiClientError RevokeSessionsResponse)
       -- ^ @POST /api/auth/sessions/revoke-all@ の応答受信 (認証世代, 結果)
+    | TabBecameVisible
+      -- ^ ブラウザタブがフォアグラウンドへ復帰した (@visibilitychange: visible@)
+    | VisibilityAuthChecked !Int !(Either ApiClientError AuthSessionResponse)
+      -- ^ タブ復帰時の軽量 @GET /api/auth/me@ 認証整合チェック結果 (認証世代, 結果)
     | DismissError
       -- ^ 表示中のエラーバナーを閉じる
     | DismissNotice
@@ -1775,6 +1784,7 @@ initialClientState exts =
             , authSessionSeq               = 0
             , isLoggingOut                 = False
             , isRevalidatingAuth           = False
+            , isCheckingVisibilityAuth     = False
             , mobilePane                   = PaneList
             , editorViewMode               = ModeEdit
             , filterState                  = defaultFilterState
@@ -1913,6 +1923,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , authSessionSeq               = state.authSessionSeq + 1
     , isLoggingOut                 = False
     , isRevalidatingAuth           = False
+    , isCheckingVisibilityAuth     = False
     , mobilePane                   = PaneList
     , editorViewMode               = ModeEdit
     , filterState                  = defaultFilterState
@@ -3929,6 +3940,8 @@ mayAffectPreview action = case action of
     StoredDraftProbed{}                   -> False
     SyncConflictPersisted{}               -> False
     InitialRouteLoaded{}                  -> False
+    TabBecameVisible                      -> False
+    VisibilityAuthChecked{}               -> False
     _                                     -> True
 
 shouldCloseOverflowMenus :: ClientAction -> Bool
@@ -4541,11 +4554,13 @@ updateClientCore env action = case action of
                             then triggerSyncNext
                             else do
                                 reloadDocumentsForCurrentFilter
-                                io (TagsLoaded stAfter.authSessionSeq <$> listTags env.apiClient)
-                                io (FoldersLoaded stAfter.authSessionSeq <$> listFolders env.apiClient)
+                                withAuthedApi (fmap (TagsLoaded stAfter.authSessionSeq) . listTags)
+                                withAuthedApi (fmap (FoldersLoaded stAfter.authSessionSeq) . listFolders)
                                 refreshSelectedDocumentIfClean
                     | otherwise -> do
                         flushSelectedCursorPosition
+                        io_ (env.draftStorage.setActiveDraftContext Nothing)
+                        io_ (env.offlineStore.setActiveCursorContext Nothing)
                         stCur <- get
                         maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) stCur.bulkExportHandle
                         releaseSyncLockIfHeld
@@ -4556,6 +4571,7 @@ updateClientCore env action = case action of
                                 , pendingDeepLinkDocId = Nothing
                                 }
                         cacheAuthProfileLocally session.user session.sessionExpiresAt
+                        io_ (env.offlineStore.broadcastTabEvent (TabAuthStateChanged (Just session.user.id)))
                         io_ (env.sendEditorCmd CmdResetEditor)
                         io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
                         syncEditorShortcuts
@@ -4651,6 +4667,7 @@ updateClientCore env action = case action of
                         modify (\ s -> s { pendingDeepLinkDocId = Nothing })
                         syncBrowserUrl HistoryReplace RouteHome
                     cacheAuthProfileLocally session.user session.sessionExpiresAt
+                    io_ (env.offlineStore.broadcastTabEvent (TabAuthStateChanged (Just session.user.id)))
                     loadAuthenticatedWorkspace
                 Left _  -> pure ()
     RequestLogout -> do
@@ -4681,7 +4698,7 @@ updateClientCore env action = case action of
             Right () ->
                 finalizeLocalLogout (currentUserId st) env.messages.noticeLoggedOut
             Left err
-                | isUnauthorizedError err ->
+                | isUnauthorizedError err || isAuthMismatchError err ->
                     finalizeLocalLogout (currentUserId st) env.messages.noticeLoggedOut
                 | otherwise ->
                     modify $ \ s -> s
@@ -4729,7 +4746,7 @@ updateClientCore env action = case action of
                                         , isLoadingMoreDocuments = True
                                         , lastError              = Nothing
                                         }
-                                    io (MoreDocumentsLoaded authSeq nextSeq effectiveOffset <$> listDocuments env.apiClient pageQuery)
+                                    withAuthedApi (\ api -> MoreDocumentsLoaded authSeq nextSeq effectiveOffset <$> listDocuments api pageQuery)
             _ -> pure ()
     MoreDocumentsLoaded seqNo reqSeq sentOffset eDocs ->
         guardAuthResponse seqNo eDocs $
@@ -5094,8 +5111,8 @@ updateClientCore env action = case action of
                             cacheDocumentLocally doc
                             syncBrowserUrl HistoryPush (RouteDocument doc.id)
                             when shouldReloadList reloadDocumentsForCurrentFilter
-                            io (TagsLoaded seqNo <$> listTags env.apiClient)
-                            io (FoldersLoaded seqNo <$> listFolders env.apiClient)
+                            withAuthedApi (fmap (TagsLoaded seqNo) . listTags)
+                            withAuthedApi (fmap (FoldersLoaded seqNo) . listFolders)
                             io_ (env.sendEditorCmd CmdFocus)
                         Left _ -> pure ()
     LocalDocumentCreated seqNo localDoc pendingItem -> do
@@ -5467,8 +5484,8 @@ updateClientCore env action = case action of
                                 io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid (if idChanged then Just docId else Nothing) doc.id doc.revision))
                             when (stAfter.revisionHistory.isHistoryOpen && stAfter.revisionHistory.documentId == Just doc.id) $
                                 loadRevisionListForDocument doc.id False
-                            io (TagsLoaded seqNo <$> listTags env.apiClient)
-                            io (FoldersLoaded seqNo <$> listFolders env.apiClient)
+                            withAuthedApi (fmap (TagsLoaded seqNo) . listTags)
+                            withAuthedApi (fmap (FoldersLoaded seqNo) . listFolders)
                             case (stBefore.savingDocument, stBefore.pendingNavAfterSave) of
                                 (Just (inFlightId, _), Just (navDocId, nav))
                                     | inFlightId == docId && navDocId == docId -> do
@@ -5819,8 +5836,8 @@ updateClientCore env action = case action of
                     when wasSelected $ do
                         io_ (env.sendEditorCmd CmdResetEditor)
                         syncBrowserUrl HistoryReplace RouteHome
-                    io (TagsLoaded seqNo <$> listTags env.apiClient)
-                    io (FoldersLoaded seqNo <$> listFolders env.apiClient)
+                    withAuthedApi (fmap (TagsLoaded seqNo) . listTags)
+                    withAuthedApi (fmap (FoldersLoaded seqNo) . listFolders)
                 Left _ -> pure ()
     RestoreDocument docId -> do
         st <- get
@@ -5834,7 +5851,7 @@ updateClientCore env action = case action of
                         { mutatingDocumentId = Just docId
                         , lastError          = Nothing
                         }
-                    io (DocumentRestored st.authSessionSeq docId <$> restoreDocument env.apiClient session.csrfToken docId)
+                    withAuthedApi (\ api -> DocumentRestored st.authSessionSeq docId <$> restoreDocument api session.csrfToken docId)
             _ -> pure ()
     DocumentRestored seqNo docId eDoc ->
         guardAuthResponse seqNo eDoc $ do
@@ -5846,8 +5863,8 @@ updateClientCore env action = case action of
                     stAfter <- get
                     for_ (currentUserId stAfter) $ \ uid ->
                         io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing doc.id doc.revision))
-                    io (TagsLoaded seqNo <$> listTags env.apiClient)
-                    io (FoldersLoaded seqNo <$> listFolders env.apiClient)
+                    withAuthedApi (fmap (TagsLoaded seqNo) . listTags)
+                    withAuthedApi (fmap (FoldersLoaded seqNo) . listFolders)
                 Left _ -> pure ()
     RequestPermanentDelete docId -> do
         st <- get
@@ -5873,7 +5890,7 @@ updateClientCore env action = case action of
                             , mutatingDocumentId     = Just docId
                             , lastError              = Nothing
                             }
-                        io (DocumentPermanentlyDeleted st.authSessionSeq docId <$> permanentDeleteDocument env.apiClient session.csrfToken docId)
+                        withAuthedApi (\ api -> DocumentPermanentlyDeleted st.authSessionSeq docId <$> permanentDeleteDocument api session.csrfToken docId)
                 _ ->
                     modify (\ s -> s { confirmPermanentDelete = Nothing })
     DocumentPermanentlyDeleted seqNo docId eUnit ->
@@ -6023,7 +6040,7 @@ updateClientCore env action = case action of
                     , lastError          = Nothing
                     , statusNotice       = Nothing
                     }
-                io (BulkExportPageLoaded seqNo nextExportSeq [] <$> listDocuments env.apiClient firstQuery)
+                withAuthedApi (\ api -> BulkExportPageLoaded seqNo nextExportSeq [] <$> listDocuments api firstQuery)
             _ | isJust (currentUserId st) -> do
                 let seqNo :: Int
                     seqNo = st.authSessionSeq
@@ -6182,7 +6199,7 @@ updateClientCore env action = case action of
                                                 , limit  = fromRight defaultListLimitValue (mkListLimit 100)
                                                 , offset = off
                                                 }
-                                        in  io (BulkExportPageLoaded seqNo exportSeq merged <$> listDocuments env.apiClient nextQuery)
+                                        in  withAuthedApi (\ api -> BulkExportPageLoaded seqNo exportSeq merged <$> listDocuments api nextQuery)
                                 else startBulkExportBodyFetch seqNo exportSeq merged
     BulkExportDocLoaded seqNo exportSeq handle doneCnt totalCnt remaining localOnlyPending eDoc ->
         guardAuthResponse seqNo eDoc $ do
@@ -6221,6 +6238,9 @@ updateClientCore env action = case action of
         st <- get
         when (st.authSessionSeq == seqNo && isJust (currentUserProfile st)) $
             case eResult of
+                Left apiErr | isAuthMismatchError apiErr -> do
+                    maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
+                    handleAuthUserMismatch
                 Left apiErr | isUnauthorizedError apiErr && isJust (currentAuthSession st) -> do
                     maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
                     handleSessionExpired
@@ -6664,8 +6684,8 @@ updateClientCore env action = case action of
                     syncBrowserUrl HistoryPush (RouteDocument doc.id)
                     for_ (currentUserId stBefore) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid oldDocId))
                     when shouldReloadList reloadDocumentsForCurrentFilter
-                    io (TagsLoaded seqNo <$> listTags env.apiClient)
-                    io (FoldersLoaded seqNo <$> listFolders env.apiClient)
+                    withAuthedApi (fmap (TagsLoaded seqNo) . listTags)
+                    withAuthedApi (fmap (FoldersLoaded seqNo) . listFolders)
                     io_ (env.sendEditorCmd CmdFocus)
                 Left _ -> pure ()
     DiscardOrphanedDraft docId -> do
@@ -6767,8 +6787,8 @@ updateClientCore env action = case action of
                             , lastError                    = Nothing
                             , statusNotice                 = Nothing
                             }
-                        io $ MultiImportFinished seqNo <$>
-                            runMultiImport env.messages env.apiClient session.csrfToken targetFolder targetTags importedFiles readErrors
+                        withAuthedApi $ \ api -> MultiImportFinished seqNo <$>
+                            runMultiImport env.messages api session.csrfToken targetFolder targetTags importedFiles readErrors
                 _ | Just uid <- currentUserId st
                   , not st.isImportingDocument
                   , not st.isCreatingDocument ->
@@ -6804,7 +6824,7 @@ updateClientCore env action = case action of
                                     , lastError                    = Nothing
                                     , statusNotice                 = Nothing
                                     }
-                                io (DocumentImported st.authSessionSeq imported.fileName <$> createDocument env.apiClient session.csrfToken createReq)
+                                withAuthedApi (\ api -> DocumentImported st.authSessionSeq imported.fileName <$> createDocument api session.csrfToken createReq)
                 _ | Just uid <- currentUserId st
                   , not st.isImportingDocument
                   , not st.isCreatingDocument ->
@@ -6937,8 +6957,8 @@ updateClientCore env action = case action of
                     cacheDocumentLocally doc
                     syncBrowserUrl HistoryPush (RouteDocument doc.id)
                     when shouldReloadList reloadDocumentsForCurrentFilter
-                    io (TagsLoaded seqNo <$> listTags env.apiClient)
-                    io (FoldersLoaded seqNo <$> listFolders env.apiClient)
+                    withAuthedApi (fmap (TagsLoaded seqNo) . listTags)
+                    withAuthedApi (fmap (FoldersLoaded seqNo) . listFolders)
                     io_ (env.sendEditorCmd CmdFocus)
                 Left _ -> pure ()
     ToggleRevisionHistory -> do
@@ -7097,7 +7117,7 @@ updateClientCore env action = case action of
                         , lastError            = Nothing
                         , statusNotice         = Nothing
                         }
-                    io (RevisionRestored st.authSessionSeq doc.id <$> restoreDocumentRevision env.apiClient session.csrfToken doc.id revNo req)
+                    withAuthedApi (\ api -> RevisionRestored st.authSessionSeq doc.id <$> restoreDocumentRevision api session.csrfToken doc.id revNo req)
             _ ->
                 modify $ \ s -> s
                     { revisionHistory = s.revisionHistory { confirmRestoreRev = Nothing }
@@ -7359,6 +7379,9 @@ updateClientCore env action = case action of
         let authSeq :: Int
             authSeq = st.authSessionSeq
         case (currentUserId st, ev) of
+            (Just curUid, TabAuthStateChanged mNextUid)
+                | mNextUid /= Just curUid ->
+                    handleAuthUserMismatch
             (Just uid, TabDocSaved evUid mOldId newDocId _rev) | uid == evUid -> do
                 let matchSelected :: Bool
                     matchSelected = case st.selectedDocument of
@@ -7428,7 +7451,7 @@ updateClientCore env action = case action of
                         when isDirtySelected syncLocalDraftForCurrentState
                 when (st.networkStatus == NetworkOnline && isJust (currentAuthSession st)) $ do
                     when (matchSelected && not isDirtySelected && isNothing st.savingDocument) $
-                        io (TabDocReloaded authSeq newDocId False <$> getDocument env.apiClient newDocId)
+                        withAuthedApi (\ api -> TabDocReloaded authSeq newDocId False <$> getDocument api newDocId)
                     when (isNothing st.savingDocument && isNothing st.syncingDocId) reloadDocumentsForCurrentFilter
             (Just uid, TabDocDeleted evUid docId deleteKind) | uid == evUid -> do
                 let matchSelected :: Bool
@@ -7558,7 +7581,7 @@ updateClientCore env action = case action of
                 when becameTrashedOffline (syncEditorFromCurrentState False)
                 when (st.networkStatus == NetworkOnline && isJust (currentAuthSession st)) $ do
                     when (matchSelected && not isDirtySelected && isNothing st.savingDocument && not (isLocalDocumentId docId)) $
-                        io (TabDocReloaded authSeq docId True <$> getDocument env.apiClient docId)
+                        withAuthedApi (\ api -> TabDocReloaded authSeq docId True <$> getDocument api docId)
                     when (isNothing st.savingDocument) reloadDocumentsForCurrentFilter
             (Just uid, TabPendingUpdated evUid) | uid == evUid ->
                 io $ do
@@ -7972,8 +7995,8 @@ updateClientCore env action = case action of
                         then do
                             releaseSyncLockIfHeld
                             reloadDocumentsForCurrentFilter
-                            io (TagsLoaded seqNo <$> listTags env.apiClient)
-                            io (FoldersLoaded seqNo <$> listFolders env.apiClient)
+                            withAuthedApi (fmap (TagsLoaded seqNo) . listTags)
+                            withAuthedApi (fmap (FoldersLoaded seqNo) . listFolders)
                         else triggerSyncNext
                 Left err
                     | isNetworkError err -> do
@@ -8126,8 +8149,8 @@ updateClientCore env action = case action of
                             env.offlineStore.broadcastTabEvent (TabPendingUpdated uid)
                             env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing doc.id doc.revision)
                     when shouldReloadList reloadDocumentsForCurrentFilter
-                    io (TagsLoaded seqNo <$> listTags env.apiClient)
-                    io (FoldersLoaded seqNo <$> listFolders env.apiClient)
+                    withAuthedApi (fmap (TagsLoaded seqNo) . listTags)
+                    withAuthedApi (fmap (FoldersLoaded seqNo) . listFolders)
                     io_ (env.sendEditorCmd CmdFocus)
                 Left _ -> pure ()
     DismissSyncConflict docId -> do
@@ -8172,17 +8195,17 @@ updateClientCore env action = case action of
                     , conflictMerge   = Just (MergeLoading nextSeq docId)
                     , lastError       = Nothing
                     }
-                io $ do
-                    eServerDoc <- getDocument env.apiClient docId
-                    eBaseRev   <- getDocumentRevision env.apiClient docId conflict.localSave.baseRevision
+                withAuthedApi $ \ api -> do
+                    eServerDoc <- getDocument api docId
+                    eBaseRev   <- getDocumentRevision api docId conflict.localSave.baseRevision
                     pure (ConflictMergeLoaded authSeq nextSeq docId eServerDoc eBaseRev)
             _ -> pure ()
     ConflictMergeLoaded seqNo reqSeq docId eServerDoc eBaseRev -> do
         let firstAuthErr :: Either ApiClientError ()
             firstAuthErr = case (eServerDoc, eBaseRev) of
-                (Left err, _) | isUnauthorizedError err -> Left err
-                (_, Left err) | isUnauthorizedError err -> Left err
-                _                                       -> Right ()
+                (Left err, _) | isUnauthorizedError err || isAuthMismatchError err -> Left err
+                (_, Left err) | isUnauthorizedError err || isAuthMismatchError err -> Left err
+                _                                                                  -> Right ()
         guardAuthResponse seqNo firstAuthErr $ do
             st <- get
             case (st.conflictMerge, Map.lookup docId st.syncConflicts) of
@@ -8306,7 +8329,7 @@ updateClientCore env action = case action of
                                     { conflictMerge = Just (MergeReady ms { isSavingMerge = True })
                                     , lastError     = Nothing
                                     }
-                                io (ConflictMergeSaved st.authSessionSeq ms.docId <$> updateDocument env.apiClient session.csrfToken ms.docId updateReq)
+                                withAuthedApi (\ api -> ConflictMergeSaved st.authSessionSeq ms.docId <$> updateDocument api session.csrfToken ms.docId updateReq)
             _ -> pure ()
     ConflictMergeSaved seqNo docId eDoc ->
         guardAuthResponse seqNo eDoc $ do
@@ -8366,8 +8389,8 @@ updateClientCore env action = case action of
                     when (stAfter.revisionHistory.isHistoryOpen && stAfter.revisionHistory.documentId == Just doc.id) $
                         loadRevisionListForDocument doc.id False
                     reloadDocumentsForCurrentFilter
-                    io (TagsLoaded seqNo <$> listTags env.apiClient)
-                    io (FoldersLoaded seqNo <$> listFolders env.apiClient)
+                    withAuthedApi (fmap (TagsLoaded seqNo) . listTags)
+                    withAuthedApi (fmap (FoldersLoaded seqNo) . listFolders)
                 Left err ->
                     case stBefore.conflictMerge of
                         Just (MergeReady ms) | ms.docId == docId && isDocumentInTrashError err ->
@@ -8411,7 +8434,7 @@ updateClientCore env action = case action of
                                 , conflictMerge   = Just (MergeReady ms { isSavingMerge = True })
                                 , lastError       = Nothing
                                 }
-                            io (ConflictMergeReloaded seqNo nextReqSeq docId preservedLocal <$> getDocument env.apiClient docId)
+                            withAuthedApi (\ api -> ConflictMergeReloaded seqNo nextReqSeq docId preservedLocal <$> getDocument api docId)
                         _ ->
                             modify $ \ s -> s
                                 { conflictMerge = case s.conflictMerge of
@@ -8583,7 +8606,7 @@ updateClientCore env action = case action of
                                 , panelError      = Nothing
                                 }
                             }
-                        io (AccountProfileUpdated seqNo <$> updateUserProfile env.apiClient session.csrfToken req)
+                        withAuthedApi (\ api -> AccountProfileUpdated seqNo <$> updateUserProfile api session.csrfToken req)
             _ -> pure ()
     AccountProfileUpdated seqNo eRes ->
         guardAuthResponse seqNo eRes $
@@ -8652,7 +8675,7 @@ updateClientCore env action = case action of
                                             , panelError         = Nothing
                                             }
                                         }
-                                    io (PasswordChanged seqNo <$> changeUserPassword env.apiClient session.csrfToken req)
+                                    withAuthedApi (\ api -> PasswordChanged seqNo <$> changeUserPassword api session.csrfToken req)
             _ -> pure ()
     PasswordChanged seqNo eRes ->
         case eRes of
@@ -8710,7 +8733,7 @@ updateClientCore env action = case action of
                         , panelError         = Nothing
                         }
                     }
-                io (AllSessionsRevoked seqNo <$> revokeAllSessions env.apiClient session.csrfToken)
+                withAuthedApi (\ api -> AllSessionsRevoked seqNo <$> revokeAllSessions api session.csrfToken)
             _ -> pure ()
     AllSessionsRevoked seqNo eRes ->
         guardAuthResponse seqNo eRes $
@@ -8725,6 +8748,35 @@ updateClientCore env action = case action of
                 Right _ -> do
                     stCur <- get
                     finalizeLocalLogout (currentUserId stCur) env.messages.noticeAllSessionsRevoked
+    TabBecameVisible -> do
+        st <- get
+        case st.authState of
+            AuthAuthenticated{}
+                | st.networkStatus == NetworkOnline
+                    && not st.isLoggingOut
+                    && not st.isCheckingVisibilityAuth -> do
+                    let seqNo :: Int
+                        seqNo = st.authSessionSeq
+                    modify (\ s -> s { isCheckingVisibilityAuth = True })
+                    withAuthedApi (fmap (VisibilityAuthChecked seqNo) . getCurrentUser)
+            _ -> pure ()
+    VisibilityAuthChecked seqNo eSession -> do
+        stBefore <- get
+        when (seqNo == stBefore.authSessionSeq) $ do
+            modify (\ s -> s { isCheckingVisibilityAuth = False })
+            case stBefore.authState of
+                AuthAuthenticated curSession -> case eSession of
+                    Right serverSession
+                        | serverSession.user.id /= curSession.user.id ->
+                            handleAuthUserMismatch
+                        | otherwise -> do
+                            modify (\ s -> s { authState = AuthAuthenticated serverSession })
+                            cacheAuthProfileLocally serverSession.user serverSession.sessionExpiresAt
+                    Left err
+                        | isUnauthorizedError err -> handleSessionExpired
+                        | isAuthMismatchError err -> handleAuthUserMismatch
+                        | otherwise               -> pure ()
+                _ -> pure ()
   where
     triggerSessionBootstrap :: Effect () () ClientState ClientAction
     triggerSessionBootstrap = do
@@ -8774,7 +8826,7 @@ updateClientCore env action = case action of
                     , not (Map.member sd.docId stNow.orphanedDrafts)
                     ]
             in  for_ otherDraftIds $ \ otherId ->
-                    io (StoredDraftProbed seqNo otherId <$> getDocument env.apiClient otherId)
+                    withAuthedApi (\ api -> StoredDraftProbed seqNo otherId <$> getDocument api otherId)
 
     syncBrowserUrl :: HistoryMode -> AppRoute -> Effect () () ClientState ClientAction
     syncBrowserUrl mode route =
@@ -8859,7 +8911,7 @@ updateClientCore env action = case action of
                             , mobilePane          = PaneEditor
                             , lastError           = Nothing
                             }
-                        io (DocumentLoaded st.authSessionSeq docId <$> getDocument env.apiClient docId)
+                        withAuthedApi (\ api -> DocumentLoaded st.authSessionSeq docId <$> getDocument api docId)
 
     maybeOpenInitialDocument :: Int -> Effect () () ClientState ClientAction
     maybeOpenInitialDocument seqNo = do
@@ -8938,7 +8990,7 @@ updateClientCore env action = case action of
                             , openingFromDeepLink = False
                             , mobilePane          = PaneEditor
                             }
-                        io (DocumentLoaded seqNo latest.docId <$> getDocument env.apiClient latest.docId)
+                        withAuthedApi (\ api -> DocumentLoaded seqNo latest.docId <$> getDocument api latest.docId)
         -- 最新 1 件以外にも未保存ドラフトが残っている場合 (既に別文書を開いている場合も含む)、
         -- オンラインであればバックグラウンドで存在確認を行い、404 だった複数件の孤立ドラフトも救出バナーへ提示する。
         probeRemainingStoredDrafts seqNo (if canAutoOpen then fmap (.docId) mLatest else Nothing)
@@ -9118,9 +9170,9 @@ updateClientCore env action = case action of
                     , draftsLoading          = True
                     , cursorPositionsLoading = True
                     }
-                io (DocumentsLoaded authSeq nextListSeq <$> listDocuments env.apiClient defaultDocumentListQuery)
-                io (TagsLoaded authSeq <$> listTags env.apiClient)
-                io (FoldersLoaded authSeq <$> listFolders env.apiClient)
+                withAuthedApi (\ api -> DocumentsLoaded authSeq nextListSeq <$> listDocuments api defaultDocumentListQuery)
+                withAuthedApi (fmap (TagsLoaded authSeq) . listTags)
+                withAuthedApi (fmap (FoldersLoaded authSeq) . listFolders)
                 io $ do
                     eSummaries <- env.offlineStore.listCachedDocumentSummaries
                     ePending   <- env.offlineStore.listPendingSaves
@@ -9271,9 +9323,9 @@ updateClientCore env action = case action of
                         , lastError              = Nothing
                         }
                     io (HealthChecked <$> fetchHealth env.apiClient)
-                    io (DocumentsLoaded authSeq nextSeq <$> listDocuments env.apiClient listQuery)
-                    io (TagsLoaded authSeq <$> listTags env.apiClient)
-                    io (FoldersLoaded authSeq <$> listFolders env.apiClient)
+                    withAuthedApi (\ api -> DocumentsLoaded authSeq nextSeq <$> listDocuments api listQuery)
+                    withAuthedApi (fmap (TagsLoaded authSeq) . listTags)
+                    withAuthedApi (fmap (FoldersLoaded authSeq) . listFolders)
                     refreshSelectedDocumentIfClean
 
     -- | オンラインかつ認証済みで、現在選択中の文書が未編集・未同期キューなしの場合に限り、
@@ -9299,14 +9351,14 @@ updateClientCore env action = case action of
                     let nextRefreshSeq :: Int
                         nextRefreshSeq = st.selectedRefreshSeq + 1
                     modify (\ s -> s { selectedRefreshSeq = nextRefreshSeq })
-                    io (SelectedDocumentRefreshed st.authSessionSeq nextRefreshSeq doc.id <$> getDocument env.apiClient doc.id)
+                    withAuthedApi (\ api -> SelectedDocumentRefreshed st.authSessionSeq nextRefreshSeq doc.id <$> getDocument api doc.id)
             _ -> pure ()
 
     reloadTagsAndFolders :: Effect () () ClientState ClientAction
     reloadTagsAndFolders = do
         st <- get
-        io (TagsLoaded st.authSessionSeq <$> listTags env.apiClient)
-        io (FoldersLoaded st.authSessionSeq <$> listFolders env.apiClient)
+        withAuthedApi (fmap (TagsLoaded st.authSessionSeq) . listTags)
+        withAuthedApi (fmap (FoldersLoaded st.authSessionSeq) . listFolders)
 
     reloadDocumentsForCurrentFilter :: Effect () () ClientState ClientAction
     reloadDocumentsForCurrentFilter = do
@@ -9333,7 +9385,7 @@ updateClientCore env action = case action of
                             , isLoadingMoreDocuments = False
                             , lastError              = Nothing
                             }
-                        io (DocumentsLoaded authSeq nextSeq <$> listDocuments env.apiClient listQuery)
+                        withAuthedApi (\ api -> DocumentsLoaded authSeq nextSeq <$> listDocuments api listQuery)
       where
         applyLocalCachedList :: UserId -> ClientState -> Effect () () ClientState ClientAction
         applyLocalCachedList uid st = do
@@ -9402,6 +9454,7 @@ updateClientCore env action = case action of
                     env.offlineStore.setActiveCursorContext Nothing
                     env.offlineStore.deleteCachedAuthProfile
                     env.offlineStore.clearUserCachedDocs uid
+                    env.offlineStore.broadcastTabEvent (TabAuthStateChanged Nothing)
                     env.sendEditorCmd CmdResetEditor
                     env.sendEditorCmd (CmdSetShortcutRecording False)
                 syncEditorShortcuts
@@ -9411,9 +9464,42 @@ updateClientCore env action = case action of
                     env.offlineStore.setActiveCursorContext Nothing
                     env.offlineStore.deleteCachedAuthProfile
                     for_ (currentUserId st) env.offlineStore.clearUserCachedDocs
+                    env.offlineStore.broadcastTabEvent (TabAuthStateChanged Nothing)
                     env.sendEditorCmd CmdResetEditor
                     env.sendEditorCmd (CmdSetShortcutRecording False)
                 syncEditorShortcuts
+
+    handleAuthUserMismatch :: Effect () () ClientState ClientAction
+    handleAuthUserMismatch = do
+        st <- get
+        let mPrevUid :: Maybe UserId
+            mPrevUid = currentUserId st
+        maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
+        releaseSyncLockIfHeld
+        modify $ \ s ->
+            (resetWorkspaceForUnauthenticated
+                emptyAuthFormState
+                (Just env.messages.errSessionSwitchedOtherTab)
+                Nothing
+                s)
+                { pendingDeepLinkDocId = Nothing
+                }
+        io_ $ do
+            for_ mPrevUid env.offlineStore.cancelPendingLocalWrites
+            env.draftStorage.setActiveDraftContext Nothing
+            env.offlineStore.setActiveCursorContext Nothing
+            env.sendEditorCmd CmdResetEditor
+            env.sendEditorCmd (CmdSetShortcutRecording False)
+        syncEditorShortcuts
+        syncBrowserUrl HistoryReplace RouteHome
+
+    authedApiClient :: ClientState -> ApiClient
+    authedApiClient st = withExpectedUserId (currentUserId st) env.apiClient
+
+    withAuthedApi :: (ApiClient -> IO ClientAction) -> Effect () () ClientState ClientAction
+    withAuthedApi runCall = do
+        stCur <- get
+        io (runCall (authedApiClient stCur))
 
     guardAuthResponse ::
            Int
@@ -9426,6 +9512,7 @@ updateClientCore env action = case action of
             AuthAuthenticated{}
                 | seqNo == st.authSessionSeq -> case eRes of
                     Left err | isUnauthorizedError err -> handleSessionExpired
+                    Left err | isAuthMismatchError err -> handleAuthUserMismatch
                     _                                  -> onAuthorized
             _ -> pure ()
 
@@ -9462,6 +9549,7 @@ updateClientCore env action = case action of
                 env.offlineStore.deleteCachedAuthProfile
                 env.offlineStore.clearUserOfflineData
                 mPrevUid
+            env.offlineStore.broadcastTabEvent (TabAuthStateChanged Nothing)
             env.sendEditorCmd CmdResetEditor
             env.sendEditorCmd (CmdSetShortcutRecording False)
         syncEditorShortcuts
@@ -9481,7 +9569,7 @@ updateClientCore env action = case action of
                                 , lastError    = Nothing
                                 , statusNotice = Nothing
                                 }
-                            io (LoggedOut st.authSessionSeq <$> logoutUser env.apiClient session.csrfToken)
+                            withAuthedApi (\ api -> LoggedOut st.authSessionSeq <$> logoutUser api session.csrfToken)
             AuthOfflineCached{}
                 | not st.isLoggingOut ->
                     modify (\ s -> s { pendingNavigation = Just NavLogout })
@@ -9508,7 +9596,7 @@ updateClientCore env action = case action of
                             , lastError                    = Nothing
                             , statusNotice                 = Nothing
                             }
-                        io (DocumentCreated st.authSessionSeq <$> createDocument env.apiClient session.csrfToken initialReq)
+                        withAuthedApi (\ api -> DocumentCreated st.authSessionSeq <$> createDocument api session.csrfToken initialReq)
                     | otherwise ->
                         createLocalOfflineDocument
                 AuthOfflineCached{} ->
@@ -9584,7 +9672,7 @@ updateClientCore env action = case action of
                                     , lastError                    = Nothing
                                     , statusNotice                 = Nothing
                                     }
-                                io (OrphanDraftRecovered st.authSessionSeq sd.docId <$> createDocument env.apiClient session.csrfToken createReq)
+                                withAuthedApi (\ api -> OrphanDraftRecovered st.authSessionSeq sd.docId <$> createDocument api session.csrfToken createReq)
                 _ -> pure ()
         NavApplyConflictLocal docId -> do
             st <- get
@@ -9592,7 +9680,7 @@ updateClientCore env action = case action of
                 (Just _, Just conflict)
                     | conflict.kind /= ConflictServerNotFound && conflict.kind /= ConflictInTrash ->
                         if st.networkStatus == NetworkOnline
-                            then io (ConflictLocalApplyLoaded st.authSessionSeq docId <$> getDocument env.apiClient docId)
+                            then withAuthedApi (\ api -> ConflictLocalApplyLoaded st.authSessionSeq docId <$> getDocument api docId)
                             else case fmap (.document) (Map.lookup docId st.cachedDocuments) of
                                 Just cachedDoc
                                     | isTrashed cachedDoc -> markConflictInTrash docId conflict
@@ -9623,7 +9711,7 @@ updateClientCore env action = case action of
                                     , lastError                    = Nothing
                                     , statusNotice                 = Nothing
                                     }
-                                io (ConflictRecoveredAsNew st.authSessionSeq docId <$> createDocument env.apiClient session.csrfToken createReq)
+                                withAuthedApi (\ api -> ConflictRecoveredAsNew st.authSessionSeq docId <$> createDocument api session.csrfToken createReq)
                 _ -> pure ()
         NavLogout ->
             executeLogout
@@ -9724,7 +9812,7 @@ updateClientCore env action = case action of
                                                     , folder = updateReq.folder
                                                     , tags   = updateReq.tags
                                                     }
-                                            in  io (DocumentSaved st.authSessionSeq doc.id <$> createDocumentWithIdempotencyKey env.apiClient session.csrfToken (Just (toText doc.id)) createReq)
+                                            in  withAuthedApi (\ api -> DocumentSaved st.authSessionSeq doc.id <$> createDocumentWithIdempotencyKey api session.csrfToken (Just (toText doc.id)) createReq)
                                         else
                                             let expectedRev :: RevisionNumber
                                                 expectedRev = case Map.lookup doc.id st.pendingSaves of
@@ -9746,7 +9834,7 @@ updateClientCore env action = case action of
                                                     , baseRevision  = Just expectedRev
                                                     , baseUpdatedAt = expectedUpdatedAt
                                                     }
-                                            in  io (DocumentSaved st.authSessionSeq doc.id <$> updateDocument env.apiClient session.csrfToken doc.id reqWithRev)
+                                            in  withAuthedApi (\ api -> DocumentSaved st.authSessionSeq doc.id <$> updateDocument api session.csrfToken doc.id reqWithRev)
                                 _ -> queueOfflineDraftSave doc.id (Just doc) st.draft
             _ -> modify (\ s -> s { pendingNavAfterSave = Nothing })
 
@@ -10168,8 +10256,8 @@ updateClientCore env action = case action of
                                 , syncingItem  = Just item
                                 }
                             if item.isLocalCreate || isLocalDocumentId item.docId
-                                then io (SyncItemCompleted st.authSessionSeq item.docId <$> createDocumentWithIdempotencyKey env.apiClient session.csrfToken (Just (toText item.docId)) (buildSyncCreateRequest item))
-                                else io (SyncItemCompleted st.authSessionSeq item.docId <$> updateDocument env.apiClient session.csrfToken item.docId (buildSyncUpdateRequest item))
+                                then withAuthedApi (\ api -> SyncItemCompleted st.authSessionSeq item.docId <$> createDocumentWithIdempotencyKey api session.csrfToken (Just (toText item.docId)) (buildSyncCreateRequest item))
+                                else withAuthedApi (\ api -> SyncItemCompleted st.authSessionSeq item.docId <$> updateDocument api session.csrfToken item.docId (buildSyncUpdateRequest item))
             _ -> releaseSyncLockIfHeld
 
     startBulkExportBodyFetch :: Int -> Int -> [DocumentSummary] -> Effect () () ClientState ClientAction
@@ -10250,7 +10338,7 @@ updateClientCore env action = case action of
                                     effectiveDoc = maybe cd.document (`overlayPendingSaveOnDocument` cd.document) mPending
                                 in  io (BulkExportDocAppended seqNo exportSeq handle (doneCnt + 1) totalCnt rest localOnlyPending <$> env.fileTransfer.appendBulkExportDoc handle effectiveDoc)
                         _ ->
-                            io (BulkExportDocLoaded seqNo exportSeq handle doneCnt totalCnt rest localOnlyPending <$> getDocument env.apiClient summary.id)
+                            withAuthedApi (\ api -> BulkExportDocLoaded seqNo exportSeq handle doneCnt totalCnt rest localOnlyPending <$> getDocument api summary.id)
       where
         appendPendingDocs :: Int -> [PendingSyncSave] -> IO (Either Text ())
         appendPendingDocs _ [] = pure (Right ())
@@ -10328,7 +10416,7 @@ updateClientCore env action = case action of
                             { mutatingDocumentId = Just docId
                             , lastError          = Nothing
                             }
-                        io (DocumentSoftDeleted st.authSessionSeq docId <$> softDeleteDocument env.apiClient session.csrfToken docId)
+                        withAuthedApi (\ api -> DocumentSoftDeleted st.authSessionSeq docId <$> softDeleteDocument api session.csrfToken docId)
                 _ -> pure ()
 
     startBulkTrashOperation :: Bool -> Effect () () ClientState ClientAction
@@ -10357,7 +10445,7 @@ updateClientCore env action = case action of
                                 , lastError           = Nothing
                                 , statusNotice        = Nothing
                                 }
-                            io (BulkTrashTargetsLoaded seqNo nextTrashSeq isEmptyTrash <$> collectAllFilteredDocumentIds env.apiClient baseQuery)
+                            withAuthedApi (\ api -> BulkTrashTargetsLoaded seqNo nextTrashSeq isEmptyTrash <$> collectAllFilteredDocumentIds api baseQuery)
             _ -> modify (\ s -> s { confirmEmptyTrash = False })
 
     stepBulkTrashOperation ::
@@ -10388,11 +10476,11 @@ updateClientCore env action = case action of
                             modify (\ s -> s { isBulkTrashMutating = False, bulkTrashProgress = Nothing })
                         Just session ->
                             if isEmptyTrash
-                                then io $ do
-                                    eRes <- permanentDeleteDocument env.apiClient session.csrfToken docId
+                                then withAuthedApi $ \ api -> do
+                                    eRes <- permanentDeleteDocument api session.csrfToken docId
                                     pure (BulkTrashStepCompleted seqNo trashSeq isEmptyTrash totalCnt rest okAcc failCnt (docId <$ eRes))
-                                else io $ do
-                                    eRes <- restoreDocument env.apiClient session.csrfToken docId
+                                else withAuthedApi $ \ api -> do
+                                    eRes <- restoreDocument api session.csrfToken docId
                                     pure (BulkTrashStepCompleted seqNo trashSeq isEmptyTrash totalCnt rest okAcc failCnt (docId <$ eRes))
 
     syncEditorFromCurrentState :: Bool -> Effect () () ClientState ClientAction
@@ -10457,7 +10545,7 @@ updateClientCore env action = case action of
                         , isLoadingMore  = isAppend
                         }
                     }
-                io (RevisionListLoaded authSeq nextListSeq docId isAppend <$> listDocumentRevisions env.apiClient docId Nothing mOffset)
+                withAuthedApi (\ api -> RevisionListLoaded authSeq nextListSeq docId isAppend <$> listDocumentRevisions api docId Nothing mOffset)
 
     loadRevisionDetailForDocument :: DocumentId -> RevisionNumber -> Effect () () ClientState ClientAction
     loadRevisionDetailForDocument docId revNo = do
@@ -10478,7 +10566,7 @@ updateClientCore env action = case action of
                         , isLoadingDetail  = True
                         }
                     }
-                io (RevisionDetailLoaded authSeq nextDetailSeq docId revNo <$> getDocumentRevision env.apiClient docId revNo)
+                withAuthedApi (\ api -> RevisionDetailLoaded authSeq nextDetailSeq docId revNo <$> getDocumentRevision api docId revNo)
 
     loadRevisionCompare :: DocumentId -> RevisionNumber -> RevisionNumber -> Effect () () ClientState ClientAction
     loadRevisionCompare docId fromRev toRev = do
@@ -10501,7 +10589,7 @@ updateClientCore env action = case action of
                         }
                     , lastError = Nothing
                     }
-                io (RevisionsCompared authSeq nextCmpSeq docId <$> compareDocumentRevisions env.apiClient docId fromRev toRev)
+                withAuthedApi (\ api -> RevisionsCompared authSeq nextCmpSeq docId <$> compareDocumentRevisions api docId fromRev toRev)
 
     defaultComparePair ::
            Maybe RevisionNumber
@@ -10544,6 +10632,7 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , authSessionSeq               = state.authSessionSeq + 1
     , isLoggingOut                 = False
     , isRevalidatingAuth           = False
+    , isCheckingVisibilityAuth     = False
     , networkStatus                = NetworkOffline
     , mobilePane                   = PaneList
     , editorViewMode               = ModeEdit
@@ -10655,6 +10744,7 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , authSessionSeq               = state.authSessionSeq + 1
     , isLoggingOut                 = False
     , isRevalidatingAuth           = False
+    , isCheckingVisibilityAuth     = False
     , mobilePane                   = PaneList
     , editorViewMode               = ModeEdit
     , filterState                  = defaultFilterState
@@ -11050,7 +11140,7 @@ runMultiImport msgs client csrf folder tags files initialErrors =
                 eCreated <- createDocument client csrf createReq
                 case eCreated of
                     Left apiErr
-                        | isUnauthorizedError apiErr -> pure (Left apiErr)
+                        | isUnauthorizedError apiErr || isAuthMismatchError apiErr -> pure (Left apiErr)
                         | otherwise ->
                             let nextErr :: Maybe Text
                                 nextErr = mErr <|> Just (formatApiClientError msgs apiErr)
@@ -11107,6 +11197,7 @@ mkClientComponent env renderView =
             , draftStorageEventsSub DraftStorageEventReceived
             , networkStatusSub NetworkStatusChanged
             , tabSyncEventsSub TabEventReceived
+            , tabVisibleSub TabBecameVisible
             , viewportNarrowSub ViewportNarrowChanged
             , viewportCompactSub ViewportCompactChanged
             , coarsePointerSub CoarsePointerChanged

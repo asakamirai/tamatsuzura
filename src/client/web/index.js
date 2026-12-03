@@ -168,6 +168,52 @@ function showSwReloadRequiredBanner(isSameTabReloadCancelled) {
   mountSwBanner(banner);
 }
 
+// Register the Service Worker under the trailing-slash app base scope (e.g. "/editor/" or "/")
+// so subdirectory deployments never collide with sibling prefixes on the same origin (e.g. "/editor-admin/").
+// Explicitly unregister any legacy M18-M31 bare-path scope ("/editor") registration once active.
+async function registerAndMigrateServiceWorker(swContainer, baseDirUrl) {
+  const swScriptUrl = new URL("./sw.js", baseDirUrl).href;
+  const registration = await swContainer.register(swScriptUrl, {
+    scope: baseDirUrl.pathname,
+    updateViaCache: "none",
+  });
+
+  if (
+    baseDirUrl.pathname.length > 1 &&
+    baseDirUrl.pathname.endsWith("/") &&
+    typeof swContainer.getRegistrations === "function"
+  ) {
+    const legacyBareScopeHref = new URL(baseDirUrl.pathname.slice(0, -1), baseDirUrl.origin).href;
+    const unregisterLegacyBareScope = () => {
+      swContainer
+        .getRegistrations()
+        .then((regs) =>
+          Promise.all(
+            regs
+              .filter((reg) => reg !== registration && reg.scope === legacyBareScopeHref)
+              .map((reg) => reg.unregister().catch(() => {}))
+          )
+        )
+        .catch(() => {});
+    };
+
+    if (registration.active) {
+      unregisterLegacyBareScope();
+    } else {
+      const pendingWorker = registration.installing || registration.waiting;
+      if (pendingWorker && typeof pendingWorker.addEventListener === "function") {
+        pendingWorker.addEventListener("statechange", () => {
+          if (pendingWorker.state === "activated") {
+            unregisterLegacyBareScope();
+          }
+        });
+      }
+    }
+  }
+
+  return registration;
+}
+
 async function registerServiceWorker() {
   if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) {
     return null;
@@ -203,66 +249,7 @@ async function registerServiceWorker() {
       }
     });
 
-    // When deployed under a subdirectory (e.g. /editor/), attempt to register scope "/editor"
-    // (enabled via Service-Worker-Allowed header) so offline navigation to "/editor" without a
-    // trailing slash still enters the SW and redirects to "/editor/". Fall back to APP_BASE_URL if disallowed.
-    let registration;
-    const baseDirUrl = APP_BASE_URL;
-    const swScriptUrl = new URL("./sw.js", baseDirUrl).href;
-    const bareSubdirScope =
-      baseDirUrl.pathname.length > 1 && baseDirUrl.pathname.endsWith("/")
-        ? baseDirUrl.pathname.slice(0, -1)
-        : null;
-    if (bareSubdirScope) {
-      try {
-        registration = await navigator.serviceWorker.register(swScriptUrl, {
-          scope: bareSubdirScope,
-          updateViaCache: "none",
-        });
-        // Migrate existing users away from the legacy trailing-slash scope (e.g. "/editor/")
-        // once the bare scope ("/editor") registration is active so longest-prefix scope
-        // matching never lets the legacy registration shadow updates or lose caches.
-        if (
-          registration.scope !== baseDirUrl.href &&
-          typeof navigator.serviceWorker.getRegistrations === "function"
-        ) {
-          const unregisterLegacyTrailingSlash = () => {
-            navigator.serviceWorker
-              .getRegistrations()
-              .then((regs) =>
-                Promise.all(
-                  regs
-                    .filter((reg) => reg !== registration && reg.scope === baseDirUrl.href)
-                    .map((reg) => reg.unregister().catch(() => {}))
-                )
-              )
-              .catch(() => {});
-          };
-          if (registration.active) {
-            unregisterLegacyTrailingSlash();
-          } else {
-            const pendingWorker = registration.installing || registration.waiting;
-            if (pendingWorker) {
-              pendingWorker.addEventListener("statechange", () => {
-                if (pendingWorker.state === "activated") {
-                  unregisterLegacyTrailingSlash();
-                }
-              });
-            }
-          }
-        }
-      } catch (_scopeErr) {
-        registration = await navigator.serviceWorker.register(swScriptUrl, {
-          scope: baseDirUrl.pathname,
-          updateViaCache: "none",
-        });
-      }
-    } else {
-      registration = await navigator.serviceWorker.register(swScriptUrl, {
-        scope: baseDirUrl.pathname,
-        updateViaCache: "none",
-      });
-    }
+    const registration = await registerAndMigrateServiceWorker(navigator.serviceWorker, APP_BASE_URL);
 
     const watchInstalling = (worker) => {
       if (!worker) {

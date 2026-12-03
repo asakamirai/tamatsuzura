@@ -434,4 +434,16 @@ insertOrUpdateTocWithDepth maxDepth body =
     formatTocEntry (level, title, slug) =
         let indent :: Text
             indent = Txt.replicate ((level - 1) * 2) " "
-        in  indent <> "- [" <> title <> "](#" <> toHeadingAnchorId slug <> ")"
+
+            escapedTitle :: Text
+            escapedTitle = escapeTocLabel title
+        in  indent <> "- [" <> escapedTitle <> "](#" <> toHeadingAnchorId slug <> ")"
+
+    escapeTocLabel :: Text -> Text
+    escapeTocLabel = Txt.concatMap escapeChar
+      where
+        escapeChar :: Char -> Text
+        escapeChar '['  = "\\["
+        escapeChar ']'  = "\\]"
+        escapeChar '\\' = "\\\\"
+        escapeChar ch   = Txt.singleton ch
