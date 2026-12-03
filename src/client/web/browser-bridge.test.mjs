@@ -10,14 +10,17 @@ import {
   DB_NAME,
   DB_VERSION,
   DRAFTS_STORE,
+  MIN_TOAST_RESUME_MS,
   PENDING_SAVES_STORE,
   SYNC_CONFLICTS_STORE,
   TamaTsuzuraDraftStorageBridge,
   TamaTsuzuraOfflineStoreBridge,
+  TamaTsuzuraToastBridge,
   USER_EXT_PREFS_STORE,
   classifyDocumentLinkClick,
   handleDocumentListLinkClick,
   resetSharedDbStateForTest,
+  shouldDismissToastOnEscape,
 } from "./browser-bridge.js";
 
 function serializeIdbKey(key) {
@@ -791,5 +794,163 @@ describe("M34 Phase 2: Document list link capture click classification", () => {
     const blankClick = makeClickEvent({ target: blankAnchor });
     handleDocumentListLinkClick(blankClick.event);
     assert.deepEqual(blankClick.calls, { preventDefault: 0, stopPropagation: 0 });
+  });
+});
+
+describe("M36 TamaTsuzuraToastBridge and Escape dismissal priority", () => {
+  function createFakeClock() {
+    let now = 1000;
+    let nextId = 1;
+    const timers = new Map();
+    const cleared = [];
+    return {
+      nowFn: () => now,
+      setTimeoutFn: (fn, ms) => {
+        const id = nextId++;
+        timers.set(id, { fn, ms, runAt: now + ms });
+        return id;
+      },
+      clearTimeoutFn: (id) => {
+        cleared.push(id);
+        timers.delete(id);
+      },
+      advance: (deltaMs) => {
+        now += deltaMs;
+        for (const [id, entry] of Array.from(timers.entries())) {
+          if (entry.runAt <= now) {
+            timers.delete(id);
+            entry.fn();
+          }
+        }
+      },
+      pendingTimers: () => Array.from(timers.entries()),
+      clearedIds: () => cleared,
+    };
+  }
+
+  it("auto-dismisses after durationMs and cancels old timer on overwrite", () => {
+    const clock = createFakeClock();
+    const expired = [];
+    const bridge = new TamaTsuzuraToastBridge({
+      setTimeoutFn: clock.setTimeoutFn,
+      clearTimeoutFn: clock.clearTimeoutFn,
+      nowFn: clock.nowFn,
+      isToastInteractedFn: () => false,
+    });
+    bridge.subscribe((seq) => expired.push(seq));
+
+    bridge.start(1, 3500);
+    clock.advance(2000);
+    assert.deepEqual(expired, []);
+
+    // Overwrite with generation 2 before generation 1 fires
+    bridge.start(2, 3500);
+    assert.equal(clock.clearedIds().length, 1);
+
+    clock.advance(2000);
+    assert.deepEqual(expired, []);
+
+    clock.advance(1500);
+    assert.deepEqual(expired, ["2"]);
+    assert.equal(clock.pendingTimers().length, 0);
+  });
+
+  it("pauses countdown on hover/focus, enforces resume grace floor, and resumes cleanly", () => {
+    const clock = createFakeClock();
+    const expired = [];
+    const bridge = new TamaTsuzuraToastBridge({
+      setTimeoutFn: clock.setTimeoutFn,
+      clearTimeoutFn: clock.clearTimeoutFn,
+      nowFn: clock.nowFn,
+      isToastInteractedFn: () => false,
+    });
+    bridge.subscribe((seq) => expired.push(seq));
+
+    bridge.start(10, 3500);
+    // Advance 3200ms (only 300ms left -> pause clamps to MIN_TOAST_RESUME_MS = 1000ms)
+    clock.advance(3200);
+    bridge.pause(10);
+    assert.equal(clock.pendingTimers().length, 0);
+
+    // Waiting arbitrarily long while paused does not expire the toast
+    clock.advance(10000);
+    assert.deepEqual(expired, []);
+
+    // Mismatched seqNo resume is ignored
+    bridge.resume(999);
+    assert.equal(clock.pendingTimers().length, 0);
+
+    // Matching seqNo resume schedules MIN_TOAST_RESUME_MS
+    bridge.resume(10);
+    assert.equal(clock.pendingTimers().length, 1);
+    assert.equal(clock.pendingTimers()[0][1].ms, MIN_TOAST_RESUME_MS);
+
+    clock.advance(MIN_TOAST_RESUME_MS - 1);
+    assert.deepEqual(expired, []);
+    clock.advance(1);
+    assert.deepEqual(expired, ["10"]);
+  });
+
+  it("starts paused when toast is already hovered/focused and clears state on cancel", () => {
+    const clock = createFakeClock();
+    const expired = [];
+    const bridge = new TamaTsuzuraToastBridge({
+      setTimeoutFn: clock.setTimeoutFn,
+      clearTimeoutFn: clock.clearTimeoutFn,
+      nowFn: clock.nowFn,
+      isToastInteractedFn: () => true,
+    });
+    bridge.subscribe((seq) => expired.push(seq));
+
+    bridge.start(5, 3500);
+    assert.equal(clock.pendingTimers().length, 0);
+    clock.advance(5000);
+    assert.deepEqual(expired, []);
+
+    bridge.resumeCurrent();
+    assert.equal(clock.pendingTimers().length, 1);
+    bridge.cancel();
+    assert.equal(clock.pendingTimers().length, 0);
+    clock.advance(5000);
+    assert.deepEqual(expired, []);
+  });
+
+  it("respects Escape dismissal priority (yields to modals/search/recording/menus unless focus is inside toast)", () => {
+    const mkDoc = ({
+      hasToast = true,
+      focusInsideToast = false,
+      hasModal = false,
+      hasRecording = false,
+      hasSearch = false,
+      hasOverflow = false,
+    } = {}) => ({
+      activeElement: focusInsideToast
+        ? { closest: (sel) => (sel === ".tt-toast" ? {} : null) }
+        : { closest: () => null },
+      querySelector: (sel) => {
+        if (sel === '.tt-toast [data-toast-close="true"]:not(:disabled)') {
+          return hasToast ? { click() {} } : null;
+        }
+        if (sel === ".tt-modal-backdrop") return hasModal ? {} : null;
+        if (sel === '[data-shortcut-recording="true"]') return hasRecording ? {} : null;
+        if (sel === ".tt-search-panel") return hasSearch ? {} : null;
+        if (sel === ".tt-overflow-panel.tt-overflow-open") return hasOverflow ? {} : null;
+        return null;
+      },
+    });
+
+    const esc = { key: "Escape", isComposing: false, keyCode: 27, defaultPrevented: false };
+    assert.equal(shouldDismissToastOnEscape(esc, mkDoc()), true);
+    assert.equal(shouldDismissToastOnEscape({ ...esc, defaultPrevented: true }, mkDoc()), false);
+    assert.equal(shouldDismissToastOnEscape({ key: "Enter", isComposing: false, keyCode: 13 }, mkDoc()), false);
+    assert.equal(shouldDismissToastOnEscape({ key: "Escape", isComposing: true, keyCode: 229 }, mkDoc()), false);
+    assert.equal(shouldDismissToastOnEscape(esc, mkDoc({ hasToast: false })), false);
+    assert.equal(shouldDismissToastOnEscape(esc, mkDoc({ hasModal: true })), false);
+    assert.equal(shouldDismissToastOnEscape(esc, mkDoc({ hasRecording: true })), false);
+    assert.equal(shouldDismissToastOnEscape(esc, mkDoc({ hasRecording: true, focusInsideToast: true })), false);
+    assert.equal(shouldDismissToastOnEscape(esc, mkDoc({ hasSearch: true })), false);
+    assert.equal(shouldDismissToastOnEscape(esc, mkDoc({ hasOverflow: true })), false);
+    // Explicit focus inside the toast allows Escape to dismiss it directly even if a modal is open behind it.
+    assert.equal(shouldDismissToastOnEscape(esc, mkDoc({ hasModal: true, focusInsideToast: true })), true);
   });
 });

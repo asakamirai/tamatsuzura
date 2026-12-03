@@ -110,6 +110,8 @@ import           TamaTsuzura.Client.App
     , MetadataChoice(..)
     , MetadataField(..)
     , MobilePane(..)
+    , NoticePersistence(..)
+    , NoticeTimerClient(..)
     , PendingNavigation(..)
     , PendingShortcutConflict(..)
     , RevisionDetailTab(..)
@@ -117,6 +119,7 @@ import           TamaTsuzura.Client.App
     , SearchPanelState(..)
     , ShortcutEditorOp(..)
     , ShortcutEditorState(..)
+    , StatusNotice(..)
     , TagSuggestionItem(..)
     , emptyShortcutEditorState
     , applyAuthSessionChecked
@@ -155,8 +158,15 @@ import           TamaTsuzura.Client.App
     , currentAuthSession
     , currentUserId
     , defaultFilterState
+    , defaultNoticeAutoDismissMs
     , dismissError
     , dismissNotice
+    , expireNoticeIfMatches
+    , noopNoticeTimerClient
+    , setAutoDismissNotice
+    , setNoticePaused
+    , setStickyNotice
+    , statusNoticeMessage
     , draftFromDocument
     , editorDraftFromStored
     , emptyAuthFormState
@@ -1074,17 +1084,17 @@ spec = do
             afterLoadB.mobilePane `shouldBe` PaneEditor
             isCurrentDocumentDirty edited `shouldBe` True
             isCurrentDocumentDirty afterSave `shouldBe` False
-            afterSave.statusNotice `shouldBe` Just jaMessages.noticeSaved
+            statusNoticeMessage afterSave `shouldBe` Just jaMessages.noticeSaved
             dismissNotice afterSave `shouldSatisfy` (isNothing . (.statusNotice))
             afterTrash.selectedDocument `shouldBe` Nothing
             afterTrash.mobilePane `shouldBe` PaneList
-            afterTrash.statusNotice `shouldBe` Just jaMessages.noticeMovedToTrash
+            statusNoticeMessage afterTrash `shouldBe` Just jaMessages.noticeMovedToTrash
             afterRestore.documentSummaries `shouldBe` []
             afterRestore.selectedDocument `shouldBe` Just savedDocB
-            afterRestore.statusNotice `shouldBe` Just jaMessages.noticeRestored
+            statusNoticeMessage afterRestore `shouldBe` Just jaMessages.noticeRestored
             afterPermDel.documentSummaries `shouldBe` []
             afterPermDel.selectedDocument `shouldBe` Nothing
-            afterPermDel.statusNotice `shouldBe` Just jaMessages.noticePermanentlyDeleted
+            statusNoticeMessage afterPermDel `shouldBe` Just jaMessages.noticePermanentlyDeleted
 
         it "preserves concurrent edits typed during in-flight save and prevents stale/trash list corruption" $ do
             doc <- mkSampleDocument "doc-race" "初期"
@@ -2711,7 +2721,7 @@ spec = do
             -- 3. Bulk export online & in AuthOfflineCached mode (including 0-doc export)
             (sBulkExp, _) <- runActionQueue env [RequestBulkExport] authBase
             sBulkExp.isBulkExporting `shouldBe` False
-            sBulkExp.statusNotice `shouldBe` Just "全 2 件の文書をバックアップへエクスポートしました。"
+            statusNoticeMessage sBulkExp `shouldBe` Just "全 2 件の文書をバックアップへエクスポートしました。"
             exportedSpecs <- readIORef exportedRef
             length exportedSpecs `shouldBe` 1
 
@@ -2724,23 +2734,23 @@ spec = do
                     }
             (sBulkOfflineEmpty, _) <- runActionQueue env [RequestBulkExport] offlineCachedBase
             sBulkOfflineEmpty.isBulkExporting `shouldBe` False
-            sBulkOfflineEmpty.statusNotice `shouldBe` Just jaMessages.noticeBulkExportEmpty
+            statusNoticeMessage sBulkOfflineEmpty `shouldBe` Just jaMessages.noticeBulkExportEmpty
             (sBulkOffline, _) <- runActionQueue env [RequestBulkExport] offlineCachedWithDoc
             sBulkOffline.isBulkExporting `shouldBe` False
-            sBulkOffline.statusNotice `shouldBe` Just "全 1 件の文書をバックアップへエクスポートしました。"
+            statusNoticeMessage sBulkOffline `shouldBe` Just "全 1 件の文書をバックアップへエクスポートしました。"
 
             -- 4. Multi-file import (all-success, partial failure, and all-error)
             (sMultiImp, _) <- runActionQueue env
                 [ ImportFilePicked (FilePickSelectedMany [ImportedFile "a.md" "# A", ImportedFile "b.txt" "B"] []) ]
                 authBase
             sMultiImp.isImportingDocument `shouldBe` False
-            sMultiImp.statusNotice `shouldBe` Just "2 件のファイルをインポートしました。"
+            statusNoticeMessage sMultiImp `shouldBe` Just "2 件のファイルをインポートしました。"
 
             (sMultiPartial, _) <- runActionQueue env
                 [ ImportFilePicked (FilePickSelectedMany [ImportedFile "a.md" "# A"] [ImportInvalidUtf8 "bad"]) ]
                 authBase
             sMultiPartial.isImportingDocument `shouldBe` False
-            sMultiPartial.statusNotice `shouldSatisfy` maybe False (Txt.isInfixOf "1 件失敗")
+            statusNoticeMessage sMultiPartial `shouldSatisfy` maybe False (Txt.isInfixOf "1 件失敗")
 
             (sMultiAllFail, _) <- runActionQueue env
                 [ ImportFilePicked (FilePickSelectedMany [] [ImportInvalidUtf8 "bad"]) ]
@@ -2776,7 +2786,7 @@ spec = do
             (sRestoredAll, _) <- runActionQueue envWithDelTracking [RequestRestoreAllTrash] trashedListState
             sRestoredAll.isBulkTrashMutating `shouldBe` False
             sRestoredAll.selectedDocument `shouldBe` Nothing
-            sRestoredAll.statusNotice `shouldBe` Just "1 件の文書をゴミ箱から復元しました。"
+            statusNoticeMessage sRestoredAll `shouldBe` Just "1 件の文書をゴミ箱から復元しました。"
 
             (sConfirmEmpty, _) <- runActionQueue envWithDelTracking [RequestEmptyTrash] trashedListState
             sConfirmEmpty.confirmEmptyTrash `shouldBe` True
@@ -2790,7 +2800,7 @@ spec = do
             sEmptied.confirmEmptyTrash `shouldBe` False
             sEmptied.isBulkTrashMutating `shouldBe` False
             sEmptied.selectedDocument `shouldBe` Nothing
-            sEmptied.statusNotice `shouldBe` Just "1 件の文書を完全に削除しました。"
+            statusNoticeMessage sEmptied `shouldBe` Just "1 件の文書を完全に削除しました。"
             readIORef deletedPendingRef `shouldReturn` [trashedDoc1.id]
             readIORef deletedConflictRef `shouldReturn` [trashedDoc1.id]
 
@@ -3275,7 +3285,7 @@ spec = do
                 []        -> expectationFailure "Expected DocumentLoaded action" >> pure (sAutoOpen, [])
             sRestored.draft.body `shouldBe` DocumentBody "リロード前ドラフト"
             sRestored.restoredDraftDocId `shouldBe` Just doc.id
-            sRestored.statusNotice `shouldBe` Just jaMessages.noticeDraftRestored
+            statusNoticeMessage sRestored `shouldBe` Just jaMessages.noticeDraftRestored
 
             -- DiscardCurrentDraft is blocked while save is in flight to prevent stale merge resurrection
             writeIORef deletedIdsRef []
@@ -3368,7 +3378,7 @@ spec = do
             writeIORef deletedIdsRef []
             (sOrphanDiscarded, _) <- runUpdateStep env (DiscardOrphanedDraft orphanId) sOrphaned
             sOrphanDiscarded.orphanedDrafts `shouldBe` Map.empty
-            sOrphanDiscarded.statusNotice `shouldBe` Just jaMessages.noticeDraftDiscarded
+            statusNoticeMessage sOrphanDiscarded `shouldBe` Just jaMessages.noticeDraftDiscarded
             readIORef deletedIdsRef >>= (`shouldBe` [orphanId])
 
             writeIORef deletedIdsRef []
@@ -3423,7 +3433,7 @@ spec = do
             (sExp2, _) <- case expActs of
                 (act : _) -> runUpdateStep env act sExp1
                 []        -> expectationFailure "Expected ExportFinished action" >> pure (sExp1, [])
-            sExp2.statusNotice `shouldBe` Just (jaMessages.noticeExportedPrefix <> "入出力テスト.md")
+            statusNoticeMessage sExp2 `shouldBe` Just (jaMessages.noticeExportedPrefix <> "入出力テスト.md")
 
             -- RequestImportDocument guards dirty state before launching file picker
             (sImportGuard, _) <- runUpdateStep env RequestImportDocument activeState
@@ -3447,7 +3457,7 @@ spec = do
             sImported.isImportingDocument `shouldBe` False
             sImported.pendingImportDiscardDocId `shouldBe` Nothing
             sImported.selectedDocument `shouldBe` Just importedDoc
-            sImported.statusNotice `shouldBe` Just (jaMessages.noticeImportedPrefix <> "取り込みメモ.md")
+            statusNoticeMessage sImported `shouldBe` Just (jaMessages.noticeImportedPrefix <> "取り込みメモ.md")
             cmdsAfterImport <- readIORef cmdRef
             cmdsAfterImport `shouldSatisfy` elem CmdFocus
 
@@ -3580,7 +3590,7 @@ spec = do
             (sSubmitting, submitActs) <- runUpdateStep env SubmitAuthForm sReg5
             (sAuthed, _) <- runActionQueue env submitActs sSubmitting
             currentAuthSession sAuthed `shouldBe` Just aliceSession
-            sAuthed.statusNotice `shouldBe` Just jaMessages.noticeRegistered
+            statusNoticeMessage sAuthed `shouldBe` Just jaMessages.noticeRegistered
             sAuthed.totalDocuments `shouldBe` 1
 
             -- Creating a document attaches session's X-CSRF-Token header
@@ -3716,7 +3726,7 @@ spec = do
             case sLoggedOut.authState of
                 AuthUnauthenticated{} -> pure ()
                 other -> expectationFailure ("Expected AuthUnauthenticated after logout, got: " <> show other)
-            sLoggedOut.statusNotice `shouldBe` Just jaMessages.noticeLoggedOut
+            statusNoticeMessage sLoggedOut `shouldBe` Just jaMessages.noticeLoggedOut
             readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
 
             -- When Bob logs in, DraftsLoaded filters strictly by Bob's userId (Alice's newer draft and legacy Nothing ownerId are hidden)
@@ -3788,7 +3798,7 @@ spec = do
             case sLogout401.authState of
                 AuthUnauthenticated{} -> pure ()
                 other -> expectationFailure ("Expected AuthUnauthenticated on logout 401, got: " <> show other)
-            sLogout401.statusNotice `shouldBe` Just jaMessages.noticeLoggedOut
+            statusNoticeMessage sLogout401 `shouldBe` Just jaMessages.noticeLoggedOut
             readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
 
         it "renders auth checking, login/register screens, authenticated user badge, logout button, and logout confirm modal" $ do
@@ -3868,7 +3878,7 @@ spec = do
             currentUserId sExpired `shouldBe` Nothing
             sExpired.lastError `shouldBe` Just jaMessages.errSessionExpired
             currentUserId sSubmitted `shouldBe` Just session.user.id
-            sSubmitted.statusNotice `shouldBe` Just jaMessages.noticeLoggedIn
+            statusNoticeMessage sSubmitted `shouldBe` Just jaMessages.noticeLoggedIn
 
     describe "M4 Phase 3: Revision history API, MVU flow, and View" $ do
         it "builds revision list/detail/restore requests with query encoding and CSRF header" $ do
@@ -4058,7 +4068,7 @@ spec = do
             fmap (.revision) sRestored.selectedDocument `shouldBe` Just rev3
             sRestored.restoringRevisionDoc `shouldBe` Nothing
             sRestored.draft.body `shouldBe` DocumentBody "初版本文"
-            sRestored.statusNotice `shouldBe` Just jaMessages.noticeRevisionRestored
+            statusNoticeMessage sRestored `shouldBe` Just jaMessages.noticeRevisionRestored
             rhReset.isHistoryOpen `shouldBe` False
             rhReset.listRequestSeq `shouldBe` sDetailLoaded.revisionHistory.listRequestSeq + 1
             rhReset.detailRequestSeq `shouldBe` sDetailLoaded.revisionHistory.detailRequestSeq + 1
@@ -4225,7 +4235,7 @@ spec = do
             s3.revisionHistory.totalRevisions `shouldBe` 3
             s3.revisionHistory.selectedRevision `shouldBe` Just rev3
             s3.revisionHistory.revisionDetail `shouldBe` Just detail3
-            s3.statusNotice `shouldBe` Just jaMessages.noticeRevisionRestored
+            statusNoticeMessage s3 `shouldBe` Just jaMessages.noticeRevisionRestored
 
             deletedIds <- readIORef deletedDraftsRef
             deletedIds `shouldSatisfy` elem docV2.id
@@ -4500,7 +4510,7 @@ spec = do
                 s0
             s1.draft.body `shouldBe` DocumentBody "# 見出し\n- 項目\nTama 123\n"
             s1.lastError `shouldBe` Nothing
-            s1.statusNotice `shouldBe` Just "全角英数字を半角へ統一しました。"
+            statusNoticeMessage s1 `shouldBe` Just "全角英数字を半角へ統一しました。"
             cmds <- readIORef cmdRef
             cmds `shouldSatisfy` (not . null)
             savedDrafts <- readIORef savedDraftsRef
@@ -4807,7 +4817,7 @@ spec = do
             Map.member doc.id sQueued.pendingSaves `shouldBe` True
             fmap (.revision) sQueued.selectedDocument `shouldBe` Just doc.revision
             fmap (.body) sQueued.selectedDocument `shouldBe` Just (DocumentBody "オフライン追記内容")
-            sQueued.statusNotice `shouldBe` Just jaMessages.noticeSavedOffline
+            statusNoticeMessage sQueued `shouldBe` Just jaMessages.noticeSavedOffline
             readIORef putPendingRef >>= (\ xs -> length xs `shouldBe` 1)
             readIORef putCachedRef >>= (\ xs -> length xs `shouldBe` 1)
 
@@ -4817,7 +4827,7 @@ spec = do
             (sReopened, actsReopen) <- runUpdateStep env (RequestOpenDocument doc.id) closedOffline
             actsReopen `shouldBe` []
             fmap (.body) sReopened.selectedDocument `shouldBe` Just (DocumentBody "オフライン追記内容")
-            sReopened.statusNotice `shouldBe` Just jaMessages.noticeOpenedFromCache
+            statusNoticeMessage sReopened `shouldBe` Just jaMessages.noticeOpenedFromCache
 
             -- 3. Reconnecting triggers automatic sync with base_revision and clears queue
             (sSynced, _) <- runActionQueue env [NetworkStatusChanged NetworkOnline] sQueued
@@ -4882,7 +4892,7 @@ spec = do
             (sRecovered, _) <- runActionQueue env [RecoverConflictAsNewDocument doc.id] sConflicted
             sRecovered.syncConflicts `shouldBe` Map.empty
             fmap (.id) sRecovered.selectedDocument `shouldBe` Just recoveredDoc.id
-            sRecovered.statusNotice `shouldBe` Just jaMessages.noticeConflictRecovered
+            statusNoticeMessage sRecovered `shouldBe` Just jaMessages.noticeConflictRecovered
             readIORef delConflictRef >>= (`shouldBe` [doc.id])
 
         it "isolates offline cache, pending saves, and sync conflicts across users" $ do
@@ -5205,7 +5215,7 @@ spec = do
             case sLoggedOut.authState of
                 AuthUnauthenticated{} -> pure ()
                 other                 -> expectationFailure ("Expected AuthUnauthenticated after offline local logout confirm, got: " <> show other)
-            sLoggedOut.statusNotice `shouldBe` Just jaMessages.noticeOfflineLocalLoggedOut
+            statusNoticeMessage sLoggedOut `shouldBe` Just jaMessages.noticeOfflineLocalLoggedOut
             readIORef clearedUsersRef `shouldReturn` [aliceSession.user.id]
 
             -- 3. Non-selected local document with stored draft migrates draft to server ID on SyncItemCompleted
@@ -5429,11 +5439,10 @@ spec = do
                         }
                     }
                 syncingForConflict :: ClientState
-                syncingForConflict = authBase
+                syncingForConflict = setAutoDismissNotice jaMessages.noticeSavedOffline authBase
                     { syncingDocId = Just doc1.id
                     , syncingItem  = Just p1
                     , pendingSaves = Map.singleton doc1.id p1
-                    , statusNotice = Just jaMessages.noticeSavedOffline
                     }
             (sConflictFail, _) <- runActionQueue envFailConflict
                 [SyncItemCompleted authBase.authSessionSeq doc1.id (Left (ClientApiError 409 (ApiError ErrConflict "conflict" Nothing)))]
@@ -5792,7 +5801,7 @@ spec = do
             sMerged.conflictMerge `shouldBe` Nothing
             sMerged.syncConflicts `shouldBe` Map.empty
             fmap (.revision) sMerged.selectedDocument `shouldBe` Just rev3
-            sMerged.statusNotice `shouldBe` Just jaMessages.noticeMergeSaved
+            statusNoticeMessage sMerged `shouldBe` Just jaMessages.noticeMergeSaved
             readIORef delConflictRef >>= (`shouldBe` [docBase.id])
 
             putReqs <- filter (\ r -> r.method == MethodPut) <$> readIORef reqRef
@@ -5936,7 +5945,7 @@ spec = do
                 Just (MergeReady ms) -> ms.isSavingMerge `shouldBe` False
                 other                -> expectationFailure ("Expected MergeReady after 409, got: " <> show other)
             sAfter409.lastError `shouldBe` Nothing
-            sAfter409.statusNotice `shouldBe` Just jaMessages.noticeMergeReloaded
+            statusNoticeMessage sAfter409 `shouldBe` Just jaMessages.noticeMergeReloaded
             let htmlErrModal :: Text
                 htmlErrModal = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sAfter409 (viewClient jaMessages sAfter409)))
             htmlErrModal `shouldSatisfy` Txt.isInfixOf "tt-merge-modal"
@@ -6344,7 +6353,7 @@ spec = do
             -- 2. Update display name
             (sProf, _) <- runActionQueue env [InputAccountDisplayName "新アリス", SubmitAccountProfile] sOpen
             fmap (fmap toText . (.user.displayName)) (currentAuthSession sProf) `shouldBe` Just (Just "新アリス")
-            sProf.statusNotice `shouldBe` Just jaMessages.noticeProfileUpdated
+            statusNoticeMessage sProf `shouldBe` Just jaMessages.noticeProfileUpdated
 
             -- 3. Wrong current password returns 401 field="current_password" and does NOT log out
             (sBadPw, _) <- runActionQueue env
@@ -6368,14 +6377,14 @@ spec = do
             fmap (.csrfToken) (currentAuthSession sGoodPw) `shouldBe` Just newCsrf
             sGoodPw.accountSettings.currentPasswordInput `shouldBe` ""
             sGoodPw.accountSettings.newPasswordInput `shouldBe` ""
-            sGoodPw.statusNotice `shouldBe` Just jaMessages.noticePasswordChanged
+            statusNoticeMessage sGoodPw `shouldBe` Just jaMessages.noticePasswordChanged
 
             -- 5. ConfirmRevokeAllSessions logs out to AuthUnauthenticated
             (sRevoked, _) <- runActionQueue env [RequestRevokeAllSessions, ConfirmRevokeAllSessions] sGoodPw
             case sRevoked.authState of
                 AuthUnauthenticated{} -> pure ()
                 other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
-            sRevoked.statusNotice `shouldBe` Just jaMessages.noticeAllSessionsRevoked
+            statusNoticeMessage sRevoked `shouldBe` Just jaMessages.noticeAllSessionsRevoked
 
         it "redacts AccountSettingsState passwords, validates client inputs, blocks close while busy, logs out on true 401, and disables button in AuthOfflineCached" $ do
             authBase <- mkAuthenticatedState
@@ -6747,7 +6756,7 @@ spec = do
             (sFallback, _) <- runActionQueue env [RequestOpenDocument doc1.id] sOnlineWithSummary
             readIORef fetchedIdsRef `shouldReturn` [doc1.id]
             fmap (.body) sFallback.selectedDocument `shouldBe` Just (DocumentBody "オンデマンド取得本文")
-            sFallback.statusNotice `shouldBe` Just jaMessages.noticeOpenedFromCache
+            statusNoticeMessage sFallback `shouldBe` Just jaMessages.noticeOpenedFromCache
 
             -- Opening > maxInMemoryCachedDocs documents keeps in-memory cachedDocuments bounded while preserving all summaries
             manyDocs <- mapM (\ i -> mkSampleDocument ("doc-many-" <> Txt.pack (show i)) ("Many " <> Txt.pack (show i))) ([1 .. 10] :: [Int])
@@ -7226,7 +7235,7 @@ spec = do
             let dirtyOtherTab :: ClientState
                 dirtyOtherTab = dirtyDocState { pendingSaves = Map.singleton doc.id localUnchangedMeta }
             (sDirtyNotified, _) <- runUpdateStep env (TabEventReceived (TabDocSaved uid Nothing doc.id (nextRevisionNumber doc.revision))) dirtyOtherTab
-            sDirtyNotified.statusNotice `shouldBe` Just jaMessages.noticeOtherTabUpdated
+            statusNoticeMessage sDirtyNotified `shouldBe` Just jaMessages.noticeOtherTabUpdated
             sDirtyNotified.draft.body `shouldBe` DocumentBody "ゴミ箱衝突編集"
             Map.member doc.id sDirtyNotified.pendingSaves `shouldBe` False
 
@@ -7274,7 +7283,7 @@ spec = do
             (sPromotedDirty, _) <- runUpdateStep env (TabEventReceived (TabDocSaved uid (Just localId) doc.id initialRevisionNumber)) dirtyLocalState
             fmap (.id) sPromotedDirty.selectedDocument `shouldBe` Just doc.id
             sPromotedDirty.draft.body `shouldBe` DocumentBody "v2-dirty-in-tab-b"
-            sPromotedDirty.statusNotice `shouldBe` Just jaMessages.noticeOtherTabUpdated
+            statusNoticeMessage sPromotedDirty `shouldBe` Just jaMessages.noticeOtherTabUpdated
 
             -- 8. Stale SyncLockAcquired releases the lock; TabSyncLockReleased triggers retry on waiting tab
             releasedCountRef <- newIORef (0 :: Int)
@@ -7461,14 +7470,14 @@ spec = do
             (sExpCancelled, _) <- runUpdateStep env CancelBulkExport sExpStep1
             sExpCancelled.isBulkExporting `shouldBe` False
             sExpCancelled.bulkExportProgress `shouldBe` Nothing
-            sExpCancelled.statusNotice `shouldBe` Just jaMessages.noticeBulkExportCancelled
+            statusNoticeMessage sExpCancelled `shouldBe` Just jaMessages.noticeBulkExportCancelled
             -- Stale doc response after cancel is discarded
             (sAfterStale, staleNextActs) <- case expDocActs of
                 (act : _) -> runUpdateStep env act sExpCancelled
                 []        -> pure (sExpCancelled, [])
             staleNextActs `shouldBe` []
             sAfterStale.isBulkExporting `shouldBe` False
-            sAfterStale.statusNotice `shouldBe` Just jaMessages.noticeBulkExportCancelled
+            statusNoticeMessage sAfterStale `shouldBe` Just jaMessages.noticeBulkExportCancelled
 
             -- 7. Offline ConfirmSaveAndNavigate navigates only after PendingSavePersisted succeeds
             uid <- expectRight (mkUserId "user-alice")
@@ -7633,7 +7642,7 @@ spec = do
             (sSaveImpModal, _) <- runActionQueue envCountPick [RequestImportDocument] sDirty
             (sSaveImpDone, _) <- runActionQueue envCountPick [ConfirmSaveAndNavigate] sSaveImpModal
             readIORef pickCalledRef >>= (`shouldBe` 0)
-            sSaveImpDone.statusNotice `shouldBe` Just jaMessages.noticeSavedRetryImport
+            statusNoticeMessage sSaveImpDone `shouldBe` Just jaMessages.noticeSavedRetryImport
 
             -- 3. Offline logout is blocked; online logout with pendingSaves opens confirmation modal
             let sOfflineAuth :: ClientState
@@ -7766,7 +7775,7 @@ spec = do
                     }
             (sAfterOffDiscard, _) <- runActionQueue envOffDiscard [ConfirmDiscardNavigation] sLogoutModalOffline
             sAfterOffDiscard.pendingNavigation `shouldBe` Nothing
-            sAfterOffDiscard.statusNotice `shouldBe` Just jaMessages.noticeOfflineLocalLoggedOut
+            statusNoticeMessage sAfterOffDiscard `shouldBe` Just jaMessages.noticeOfflineLocalLoggedOut
             case sAfterOffDiscard.authState of
                 AuthUnauthenticated{} -> pure ()
                 other                 -> expectationFailure ("Expected AuthUnauthenticated after offline local logout, got: " <> show other)
@@ -8210,7 +8219,7 @@ spec = do
             (sCustomChosen, _) <- runActionQueue envM [SelectMergeChoice 0 (ChooseCustom "hand-edited-line")] sAllOurs
             (sAfter409Reload, _) <- runActionQueue envM [SaveResolvedMerge] sCustomChosen
             sAfter409Reload.lastError `shouldBe` Nothing
-            sAfter409Reload.statusNotice `shouldBe` Just jaMessages.noticeMergeReloaded
+            statusNoticeMessage sAfter409Reload `shouldBe` Just jaMessages.noticeMergeReloaded
             case sAfter409Reload.conflictMerge of
                 Just (MergeReady reloadedMs) -> do
                     reloadedMs.baseRevision `shouldBe` serverDoc1.revision
@@ -8221,7 +8230,7 @@ spec = do
                 other -> expectationFailure ("Expected MergeReady after consecutive 409 reload, got: " <> show other)
             (sFinalMerged, _) <- runActionQueue envM [SaveResolvedMerge] sAfter409Reload
             sFinalMerged.conflictMerge `shouldBe` Nothing
-            sFinalMerged.statusNotice `shouldBe` Just jaMessages.noticeMergeSaved
+            statusNoticeMessage sFinalMerged `shouldBe` Just jaMessages.noticeMergeSaved
 
             -- 5. Trashed document blocks ConflictMergeLoaded and ConflictLocalApplyLoaded, upgrading conflict to ConflictInTrash
             let trashedDoc :: Document
@@ -8635,7 +8644,7 @@ spec = do
             sTrashCancelled.isBulkTrashMutating `shouldBe` False
             sTrashCancelled.bulkTrashProgress `shouldBe` Nothing
             sTrashCancelled.bulkTrashSeq `shouldBe` 4
-            sTrashCancelled.statusNotice `shouldBe` Just jaMessages.noticeBulkTrashCancelled
+            statusNoticeMessage sTrashCancelled `shouldBe` Just jaMessages.noticeBulkTrashCancelled
 
     describe "M19 Phase 4: Extension params persistence, no-doc extension settings, and I18n localization" $ do
         it "allows opening extension settings without a selected document and localizes extension error/summary via UiMessages" $ do
@@ -8710,7 +8719,7 @@ spec = do
             sReqPerm.confirmPermanentDelete `shouldBe` Just localDoc.id
             (sDiscarded, _) <- runActionQueue env0 [ConfirmPermanentDelete localDoc.id] sReqPerm
             sDiscarded.selectedDocument `shouldBe` Nothing
-            sDiscarded.statusNotice `shouldBe` Just jaMessages.noticeLocalDocDiscarded
+            statusNoticeMessage sDiscarded `shouldBe` Just jaMessages.noticeLocalDocDiscarded
 
         it "removes local-* ghost row, deduplicates totalDocuments, preserves pending body flag, and cleans IndexedDB on idempotencyReplayMismatch" $ do
             authBase <- mkAuthenticatedState
@@ -9012,7 +9021,7 @@ spec = do
                     , storedDrafts          = Map.singleton doc.id stored
                     }
             (sOpened, _) <- runActionQueue env0 [RequestOpenDocument doc.id] sOffline
-            sOpened.statusNotice `shouldBe` Just jaMessages.noticeDraftRestored
+            statusNoticeMessage sOpened `shouldBe` Just jaMessages.noticeDraftRestored
             sOpened.draft.body `shouldBe` DocumentBody "復元される未保存ドラフト"
 
     describe "M21 Phase 3: Unclosed HTML comments, loose/multi-paragraph lists, and Common.Text/Client.Markdown slug parity" $ do
@@ -9276,7 +9285,7 @@ spec = do
                 ]
                 activeState
             sNorm.draft.body `shouldBe` DocumentBody "漢字《かんじ》と強《・》調《・》"
-            sNorm.statusNotice `shouldBe` Just jaMessages.extRubyCmdNormSummary
+            statusNoticeMessage sNorm `shouldBe` Just jaMessages.extRubyCmdNormSummary
             localizeExtensionSummary jaMessages (ExtensionId "ruby-tools") (CommandId "strip-ruby") (Map.singleton "strip_bouten" "true") Nothing
                 `shouldBe` jaMessages.extRubyCmdStripAllSummary
 
@@ -9448,7 +9457,7 @@ spec = do
                     , content  = "漢字《かんじ》と強調\n"
                     }
                 ]
-            sDone.statusNotice `shouldBe` Just (jaMessages.noticeExportedPrefix <> "小説原稿-narou.txt")
+            statusNoticeMessage sDone `shouldBe` Just (jaMessages.noticeExportedPrefix <> "小説原稿-narou.txt")
 
             -- CloseExportModal and document navigation lifecycle reset exportModalOpen cleanly
             (sReopen, _) <- runUpdateStep env OpenExportModal sDone
@@ -10207,12 +10216,11 @@ spec = do
 
             -- 1. AuthOfflineCached -> AuthSessionRevalidated with empty pendingSaves refreshes clean selected document
             let sOfflineCached :: ClientState
-                sOfflineCached = (mkAuthenticatedStateFor session)
+                sOfflineCached = setAutoDismissNotice jaMessages.noticeOpenedFromCache (mkAuthenticatedStateFor session)
                     { authState        = AuthOfflineCached session.user
                     , networkStatus    = NetworkOffline
                     , selectedDocument = Just docA
                     , draft            = draftFromDocument docA
-                    , statusNotice     = Just jaMessages.noticeOpenedFromCache
                     , mobilePane       = PaneEditor
                     }
             writeIORef serverDocARef docAV2
@@ -11858,7 +11866,7 @@ spec = do
             case sRevoked.authState of
                 AuthUnauthenticated{} -> pure ()
                 other                 -> expectationFailure ("Expected AuthUnauthenticated after revoke-all, got: " <> show other)
-            sRevoked.statusNotice `shouldBe` Just jaMessages.noticeAllSessionsRevoked
+            statusNoticeMessage sRevoked `shouldBe` Just jaMessages.noticeAllSessionsRevoked
             readIORef clearedUsersRef `shouldReturn` [session.user.id]
             readIORef flushedCursorsRef `shouldReturn` []
             readIORef activeDraftCtxRef >>= (`shouldSatisfy` elem Nothing)
@@ -12597,6 +12605,211 @@ spec = do
             trashedHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-folder-suggestions")
             trashedHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-tag-suggestions")
 
+    describe "M36 floating toast notifications" $ do
+        it "enforces generation tokens, pause guard, and sticky immunity in pure notice transitions" $ do
+            authBase <- mkAuthenticatedState
+            let s1 :: ClientState
+                s1 = setAutoDismissNotice jaMessages.noticeSaved authBase
+                seq1 :: Int
+                seq1 = s1.noticeSeqCounter
+            statusNoticeMessage s1 `shouldBe` Just jaMessages.noticeSaved
+            fmap (.persistence) s1.statusNotice `shouldBe` Just NoticeAutoDismiss
+            fmap (.noticeSeq) s1.statusNotice `shouldBe` Just seq1
+            -- Stale generation token is ignored
+            expireNoticeIfMatches (seq1 - 1) s1 `shouldBe` s1
+            expireNoticeIfMatches (seq1 + 1) s1 `shouldBe` s1
+            -- Paused auto-dismiss notice is not dismissed by matching timer expiration
+            let sPaused :: ClientState
+                sPaused = setNoticePaused True s1
+            fmap (.isPaused) sPaused.statusNotice `shouldBe` Just True
+            expireNoticeIfMatches seq1 sPaused `shouldBe` sPaused
+            -- Resuming allows matching generation expiration to dismiss
+            let sResumed :: ClientState
+                sResumed = setNoticePaused False sPaused
+            (expireNoticeIfMatches seq1 sResumed).statusNotice `shouldBe` Nothing
+            -- Overwriting with a new notice increments noticeSeq so old timer cannot dismiss new notice
+            let s2 :: ClientState
+                s2 = setAutoDismissNotice jaMessages.noticeMovedToTrash s1
+            s2.noticeSeqCounter `shouldBe` seq1 + 1
+            (expireNoticeIfMatches seq1 s2).statusNotice `shouldBe` s2.statusNotice
+            (expireNoticeIfMatches (seq1 + 1) s2).statusNotice `shouldBe` Nothing
+            -- Sticky notice ignores pause toggle and timer expiration, and only closes on dismissNotice
+            let sSticky :: ClientState
+                sSticky = setStickyNotice jaMessages.noticeOtherTabUpdated s2
+                seqSticky :: Int
+                seqSticky = sSticky.noticeSeqCounter
+            fmap (.persistence) sSticky.statusNotice `shouldBe` Just NoticeSticky
+            setNoticePaused True sSticky `shouldBe` sSticky
+            expireNoticeIfMatches seqSticky sSticky `shouldBe` sSticky
+            (dismissNotice sSticky).statusNotice `shouldBe` Nothing
+
+        it "synchronizes NoticeTimerClient across auto-dismiss start, pause, resume, overwrite, sticky switch, and manual dismiss" $ do
+            doc <- mkSampleDocument "doc-m36-timer" "保存テスト"
+            timerLogRef <- newIORef ([] :: [Text])
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict doc))))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let recordingTimer :: NoticeTimerClient
+                recordingTimer = NoticeTimerClient
+                    { startTimer  = \ seqNo ms -> modifyIORef' timerLogRef (\ xs -> xs <> ["start:" <> Txt.pack (show seqNo) <> ":" <> Txt.pack (show ms)])
+                    , pauseTimer  = \ seqNo -> modifyIORef' timerLogRef (\ xs -> xs <> ["pause:" <> Txt.pack (show seqNo)])
+                    , resumeTimer = \ seqNo -> modifyIORef' timerLogRef (\ xs -> xs <> ["resume:" <> Txt.pack (show seqNo)])
+                    , cancelTimer = modifyIORef' timerLogRef (\ xs -> xs <> ["cancel"])
+                    }
+                env :: ClientEnv
+                env = baseEnv { noticeTimer = recordingTimer }
+            authBase <- mkAuthenticatedState
+            let stDoc :: ClientState
+                stDoc = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { savingDocument = Just (doc.id, draftFromDocument doc)
+                    }
+            -- 1. Saving document issues auto-dismiss notice and starts timer
+            (sSaved, _) <- runUpdateStep env (DocumentSaved stDoc.authSessionSeq doc.id (Right doc)) stDoc
+            let seq1 :: Int
+                seq1 = sSaved.noticeSeqCounter
+            statusNoticeMessage sSaved `shouldBe` Just jaMessages.noticeSaved
+            fmap (.persistence) sSaved.statusNotice `shouldBe` Just NoticeAutoDismiss
+            readIORef timerLogRef `shouldReturn` ["start:" <> Txt.pack (show seq1) <> ":" <> Txt.pack (show defaultNoticeAutoDismissMs)]
+            -- 2. Pause and resume notify timer client
+            (sPaused, _) <- runUpdateStep env PauseNoticeAutoDismiss sSaved
+            (sResumed, _) <- runUpdateStep env ResumeNoticeAutoDismiss sPaused
+            readIORef timerLogRef `shouldReturn`
+                [ "start:" <> Txt.pack (show seq1) <> ":" <> Txt.pack (show defaultNoticeAutoDismissMs)
+                , "pause:" <> Txt.pack (show seq1)
+                , "resume:" <> Txt.pack (show seq1)
+                ]
+            -- 3. Typing body clears auto-dismiss notice and cancels timer
+            writeIORef timerLogRef []
+            (sEdited, _) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "変更" emptyEditorStats (Just (toText doc.id)) (Just sResumed.editorSyncVersion))) sResumed
+            sEdited.statusNotice `shouldBe` Nothing
+            readIORef timerLogRef `shouldReturn` ["cancel"]
+            -- 4. Other-tab update on dirty doc issues sticky notice without starting timer, and further edits preserve it
+            writeIORef timerLogRef []
+            (sSticky, _) <- runUpdateStep env (TabDocReloaded sEdited.authSessionSeq doc.id False (Right doc)) sEdited
+            statusNoticeMessage sSticky `shouldBe` Just jaMessages.noticeOtherTabUpdated
+            fmap (.persistence) sSticky.statusNotice `shouldBe` Just NoticeSticky
+            readIORef timerLogRef `shouldReturn` []
+            (sEditedSticky, _) <- runUpdateStep env (UpdateDraftTitle "更新中タイトル") sSticky
+            statusNoticeMessage sEditedSticky `shouldBe` Just jaMessages.noticeOtherTabUpdated
+            fmap (.persistence) sEditedSticky.statusNotice `shouldBe` Just NoticeSticky
+            -- 5. Switching from auto-dismiss to sticky cancels the auto-dismiss timer
+            let sAutoAgain :: ClientState
+                sAutoAgain = setAutoDismissNotice jaMessages.noticeSaved sEdited
+            writeIORef timerLogRef []
+            (sSwitchedSticky, _) <- runUpdateStep env (TabDocReloaded sAutoAgain.authSessionSeq doc.id False (Right doc)) sAutoAgain
+            fmap (.persistence) sSwitchedSticky.statusNotice `shouldBe` Just NoticeSticky
+            readIORef timerLogRef `shouldReturn` ["cancel"]
+            -- 6. DismissNotice closes sticky toast without redundant cancel
+            writeIORef timerLogRef []
+            (sDismissed, _) <- runUpdateStep env DismissNotice sSwitchedSticky
+            sDismissed.statusNotice `shouldBe` Nothing
+            readIORef timerLogRef `shouldReturn` []
+            -- 7. Auto -> Auto overwrite restarts timer with incremented seq, and NoticeAutoDismissExpired clears matching seq only
+            writeIORef timerLogRef []
+            let stOverBase :: ClientState
+                stOverBase = sDismissed { savingDocument = Just (doc.id, draftFromDocument doc) }
+            (sAuto1, _) <- runUpdateStep env (DocumentSaved stOverBase.authSessionSeq doc.id (Right doc)) stOverBase
+            let autoSeq1 :: Int
+                autoSeq1 = sAuto1.noticeSeqCounter
+            (sAuto2, _) <- runUpdateStep env (DocumentRestored sAuto1.authSessionSeq doc.id (Right doc)) sAuto1
+            let autoSeq2 :: Int
+                autoSeq2 = sAuto2.noticeSeqCounter
+            autoSeq2 `shouldBe` autoSeq1 + 1
+            readIORef timerLogRef `shouldReturn`
+                [ "start:" <> Txt.pack (show autoSeq1) <> ":" <> Txt.pack (show defaultNoticeAutoDismissMs)
+                , "start:" <> Txt.pack (show autoSeq2) <> ":" <> Txt.pack (show defaultNoticeAutoDismissMs)
+                ]
+            writeIORef timerLogRef []
+            (sAfterStaleExpire, _) <- runUpdateStep env (NoticeAutoDismissExpired autoSeq1) sAuto2
+            statusNoticeMessage sAfterStaleExpire `shouldBe` Just jaMessages.noticeRestored
+            (sAfterMatchExpire, _) <- runUpdateStep env (NoticeAutoDismissExpired autoSeq2) sAfterStaleExpire
+            sAfterMatchExpire.statusNotice `shouldBe` Nothing
+            readIORef timerLogRef `shouldReturn` ["cancel"]
+            -- 8. Sticky notices survive applyDocumentLoaded (e.g. offline boot auto-open) while auto-dismiss notices clear
+            let stWithSticky :: ClientState
+                stWithSticky = (setStickyNotice jaMessages.noticeOfflineAuthRestored authBase)
+                    { openingDocumentId = Just doc.id
+                    }
+                stLoadedSticky :: ClientState
+                stLoadedSticky = applyDocumentLoaded jaMessages doc.id (Right doc) stWithSticky
+            statusNoticeMessage stLoadedSticky `shouldBe` Just jaMessages.noticeOfflineAuthRestored
+            fmap (.persistence) stLoadedSticky.statusNotice `shouldBe` Just NoticeSticky
+            let stWithAuto :: ClientState
+                stWithAuto = (setAutoDismissNotice jaMessages.noticeSaved authBase)
+                    { openingDocumentId = Just doc.id
+                    }
+                stLoadedAuto :: ClientState
+                stLoadedAuto = applyDocumentLoaded jaMessages doc.id (Right doc) stWithAuto
+            stLoadedAuto.statusNotice `shouldBe` Nothing
+
+        it "classifies partial-failure bulk operations and attention notices as sticky while clean operations remain auto-dismiss" $ do
+            doc <- mkSampleDocument "doc-m36-cls" "分類テスト"
+            (env, _, _, _, _, _) <- mkFullMockClientEnv (\ _ -> pure (Left "unused")) (pure (Right [])) (pure FilePickCancelled)
+            authBase <- mkAuthenticatedState
+            -- Clean bulk trash restore -> auto-dismiss
+            (sBulkClean, _) <- runUpdateStep env (BulkRestoreAllTrashFinished authBase.authSessionSeq (Right ([doc.id], 0))) authBase
+            fmap (.persistence) sBulkClean.statusNotice `shouldBe` Just NoticeAutoDismiss
+            -- Partial failure bulk trash restore -> sticky
+            (sBulkPartial, _) <- runUpdateStep env (BulkRestoreAllTrashFinished authBase.authSessionSeq (Right ([doc.id], 2))) authBase
+            fmap (.persistence) sBulkPartial.statusNotice `shouldBe` Just NoticeSticky
+            -- Clean multi-import -> auto-dismiss
+            (sImpClean, _) <- runUpdateStep env (MultiImportFinished authBase.authSessionSeq (Right ([doc], 0, Nothing))) authBase
+            fmap (.persistence) sImpClean.statusNotice `shouldBe` Just NoticeAutoDismiss
+            -- Partial failure multi-import -> sticky
+            (sImpPartial, _) <- runUpdateStep env (MultiImportFinished authBase.authSessionSeq (Right ([doc], 1, Just "too large"))) authBase
+            fmap (.persistence) sImpPartial.statusNotice `shouldBe` Just NoticeSticky
+            -- Offline auth restored -> sticky (via OfflineAuthProfileLoaded)
+            offlineSess <- mkSampleAuthSession "user-m36-off" "m36off" Nothing
+            let checkingSt :: ClientState
+                checkingSt = initialClientState []
+                cachedProf :: CachedAuthProfile
+                cachedProf = CachedAuthProfile
+                    { user             = offlineSess.user
+                    , cachedAt         = sampleUtcTime
+                    , sessionExpiresAt = Nothing
+                    }
+            (sOfflineBoot, _) <- runUpdateStep env (OfflineAuthProfileLoaded checkingSt.authSessionSeq sampleLaterUtcTime (Right (Just cachedProf))) checkingSt
+            statusNoticeMessage sOfflineBoot `shouldBe` Just jaMessages.noticeOfflineAuthRestored
+            fmap (.persistence) sOfflineBoot.statusNotice `shouldBe` Just NoticeSticky
+
+        it "renders layout-neutral floating toast region with ARIA live attributes, sticky distinction, and saved-pill highlight without .tt-banner-notice" $ do
+            doc <- mkSampleDocument "doc-m36-view" "トースト描画"
+            authBase <- mkAuthenticatedState
+            let baseDocSt :: ClientState
+                baseDocSt = applyDocumentCreated jaMessages (Right doc) authBase
+                -- Empty notice still mounts persistent aria-live toast region with no toast card
+                emptyHtml :: Text
+                emptyHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () baseDocSt (viewClient jaMessages baseDocSt)))
+            emptyHtml `shouldSatisfy` Txt.isInfixOf "tt-toast-region"
+            emptyHtml `shouldSatisfy` Txt.isInfixOf "aria-live=\"polite\""
+            emptyHtml `shouldSatisfy` Txt.isInfixOf "aria-atomic=\"true\""
+            emptyHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-toast-auto")
+            emptyHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-banner-notice")
+            -- Auto-dismiss save notice renders floating auto toast and recent-saved pill class
+            let savedSt :: ClientState
+                savedSt = setAutoDismissNotice jaMessages.noticeSaved baseDocSt
+                savedHtml :: Text
+                savedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () savedSt (viewClient jaMessages savedSt)))
+            savedHtml `shouldSatisfy` Txt.isInfixOf "tt-toast tt-toast-auto"
+            savedHtml `shouldSatisfy` Txt.isInfixOf "data-toast-persistence=\"auto\""
+            savedHtml `shouldSatisfy` Txt.isInfixOf "data-toast-close=\"true\""
+            savedHtml `shouldSatisfy` Txt.isInfixOf "data-keep-editor-focus=\"true\""
+            savedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionDismissNotice
+            savedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.noticeSaved
+            savedHtml `shouldSatisfy` Txt.isInfixOf "tt-state-saved-recent"
+            savedHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-banner-notice")
+            -- Sticky notice renders distinct sticky class and persistence attribute
+            let stickySt :: ClientState
+                stickySt = setStickyNotice jaMessages.noticeOtherTabUpdated baseDocSt
+                stickyHtml :: Text
+                stickyHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stickySt (viewClient jaMessages stickySt)))
+            stickyHtml `shouldSatisfy` Txt.isInfixOf "tt-toast tt-toast-sticky"
+            stickyHtml `shouldSatisfy` Txt.isInfixOf "data-toast-persistence=\"sticky\""
+            stickyHtml `shouldSatisfy` Txt.isInfixOf jaMessages.noticeOtherTabUpdated
+            stickyHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-state-saved-recent")
+            stickyHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-banner-notice")
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -12868,6 +13081,7 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
             , sendEditorCmd      = \ cmd -> modifyIORef' cmdRef (\ xs -> xs <> [cmd])
             , consumePendingBody = pure Nothing
             , delayMs            = \ _ -> pure ()
+            , noticeTimer        = noopNoticeTimerClient
             , draftStorage       = storage
             , offlineStore       = noopOfflineStore
             , fileTransfer       = transfer

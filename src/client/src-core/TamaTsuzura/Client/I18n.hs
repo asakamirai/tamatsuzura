@@ -129,7 +129,9 @@ data UiMessages = UiMessages
     , actionCreating             :: !Text
       -- ^ 新規作成実行中のボタンラベル
     , actionDismissError         :: !Text
-      -- ^ エラー・通知バナーを閉じるボタンラベル
+      -- ^ エラー・確認バナーを閉じるボタンラベル
+    , actionDismissNotice        :: !Text
+      -- ^ 通知トーストを閉じるボタンのアクセシビリティラベル
     , actionBackToList           :: !Text
       -- ^ モバイルで一覧画面へ戻るボタンラベル
     , actionSave                 :: !Text
@@ -1268,6 +1270,7 @@ jaMessages = UiMessages
     , actionNewDocument          = "新規作成"
     , actionCreating             = "作成中..."
     , actionDismissError         = "閉じる"
+    , actionDismissNotice        = "通知を閉じる"
     , actionBackToList           = "一覧へ"
     , actionSave                 = "保存"
     , actionSaving               = "保存中..."

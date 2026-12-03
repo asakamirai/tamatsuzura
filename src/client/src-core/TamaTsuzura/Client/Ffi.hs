@@ -22,6 +22,12 @@ module TamaTsuzura.Client.Ffi
     , replaceBrowserPath
     , delayMs
     , scrollElementIntoViewById
+      -- * 通知トースト自動消去タイマー JSFFI
+    , startNoticeTimer
+    , pauseNoticeTimer
+    , resumeNoticeTimer
+    , cancelNoticeTimer
+    , noticeEventsSub
     ) where
 
 import           Data.Aeson            (FromJSON(..), ToJSON(..))
@@ -33,10 +39,12 @@ import           Data.Maybe            (fromMaybe)
 import           Data.Text             (Text)
 import qualified Data.Text             as Txt
 import qualified Data.Text.Encoding    as TxtEnc
+import           Miso.Effect           (Sub)
 import           Text.Read             (readMaybe)
 #ifdef WASM
 import           GHC.Wasm.Prim         (JSVal)
 import           Miso.DSL              (fromJSVal, toJSVal)
+import           Miso.FFI              (asyncCallback1)
 #endif
 
 -- | ブラウザの Fetch API 呼び出しから返却される低レベル結果。
@@ -227,6 +235,26 @@ foreign import javascript safe
 foreign import javascript unsafe
     "(() => { if (typeof document !== 'undefined' && typeof document.getElementById === 'function') { const el = document.getElementById($1); if (el && typeof el.scrollIntoView === 'function') { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } } })()"
     jsScrollElementIntoViewById :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraToast && typeof globalThis.__tamatsuzuraToast.start === 'function') { globalThis.__tamatsuzuraToast.start($1, $2); }"
+    jsStartNoticeTimer :: Int -> Int -> IO ()
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraToast && typeof globalThis.__tamatsuzuraToast.pause === 'function') { globalThis.__tamatsuzuraToast.pause($1); }"
+    jsPauseNoticeTimer :: Int -> IO ()
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraToast && typeof globalThis.__tamatsuzuraToast.resume === 'function') { globalThis.__tamatsuzuraToast.resume($1); }"
+    jsResumeNoticeTimer :: Int -> IO ()
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraToast && typeof globalThis.__tamatsuzuraToast.cancel === 'function') { globalThis.__tamatsuzuraToast.cancel(); }"
+    jsCancelNoticeTimer :: IO ()
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraToast && typeof globalThis.__tamatsuzuraToast.subscribe === 'function') { globalThis.__tamatsuzuraToast.subscribe($1); }"
+    jsSubscribeNoticeExpired :: JSVal -> IO ()
 #endif
 
 -- | ブラウザの Fetch API 経由で生 HTTP リクエストを実行する。
@@ -354,4 +382,50 @@ scrollElementIntoViewById elemId = do
     jsScrollElementIntoViewById idVal
 #else
 scrollElementIntoViewById _elemId = pure ()
+#endif
+
+-- | 自動消去トーストのタイマーを開始またはリセットする。
+startNoticeTimer :: Int -> Int -> IO ()
+#ifdef WASM
+startNoticeTimer = jsStartNoticeTimer
+#else
+startNoticeTimer _seqNo _durationMs = pure ()
+#endif
+
+-- | 指定世代の自動消去トーストのタイマーを一時停止する。
+pauseNoticeTimer :: Int -> IO ()
+#ifdef WASM
+pauseNoticeTimer = jsPauseNoticeTimer
+#else
+pauseNoticeTimer _seqNo = pure ()
+#endif
+
+-- | 一時停止中の自動消去トーストのタイマーを再開する。
+resumeNoticeTimer :: Int -> IO ()
+#ifdef WASM
+resumeNoticeTimer = jsResumeNoticeTimer
+#else
+resumeNoticeTimer _seqNo = pure ()
+#endif
+
+-- | 稼働中の自動消去トーストのタイマーを破棄する。
+cancelNoticeTimer :: IO ()
+#ifdef WASM
+cancelNoticeTimer = jsCancelNoticeTimer
+#else
+cancelNoticeTimer = pure ()
+#endif
+
+-- | JS トーストタイマー満了イベント (通知世代番号) を購読する Miso Subscription。
+noticeEventsSub :: (Int -> action) -> Sub model action
+#ifdef WASM
+noticeEventsSub toAction sink _getModel = do
+    cb <- asyncCallback1 $ \ rawVal -> do
+        mTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        case mTxt >>= (readMaybe . Txt.unpack) of
+            Nothing    -> pure ()
+            Just seqNo -> sink (toAction seqNo)
+    jsSubscribeNoticeExpired cb
+#else
+noticeEventsSub _toAction _sink _getModel = pure ()
 #endif

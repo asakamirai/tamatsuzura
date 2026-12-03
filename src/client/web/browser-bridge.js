@@ -504,6 +504,15 @@ function initMobileViewportAndFocusBridge() {
       if (event.isComposing || event.keyCode === 229) {
         return;
       }
+      if (event.key === "Escape" && shouldDismissToastOnEscape(event, document)) {
+        const toastCloseBtn = document.querySelector('.tt-toast [data-toast-close="true"]:not(:disabled)');
+        if (toastCloseBtn && typeof toastCloseBtn.click === "function") {
+          event.preventDefault();
+          event.stopPropagation();
+          toastCloseBtn.click();
+          return;
+        }
+      }
       const backdrop = getTopModalBackdrop();
       if (!backdrop) {
         return;
@@ -588,6 +597,58 @@ function initMobileViewportAndFocusBridge() {
           palette
             .querySelectorAll(".tt-command-palette-item-active")
             .forEach((el) => el.classList.remove("tt-command-palette-item-active"));
+        }
+      }
+    });
+
+    // Pause auto-dismiss toast countdown directly in JS while mouse/pen hovers or keyboard
+    // focus is inside the toast (avoiding Wasm MVU churn; ignore touch to prevent sticky hover).
+    document.addEventListener("pointerover", (event) => {
+      if (event.pointerType === "touch") {
+        return;
+      }
+      const target = event.target;
+      if (target && typeof target.closest === "function" && target.closest(".tt-toast")) {
+        if (globalThis.__tamatsuzuraToast) {
+          globalThis.__tamatsuzuraToast.pauseCurrent();
+        }
+      }
+    });
+
+    document.addEventListener("pointerout", (event) => {
+      if (event.pointerType === "touch") {
+        return;
+      }
+      const target = event.target;
+      if (target && typeof target.closest === "function" && target.closest(".tt-toast")) {
+        const related = event.relatedTarget;
+        const stillInside = Boolean(
+          related && typeof related.closest === "function" && related.closest(".tt-toast")
+        );
+        if (!stillInside && !isToastFocused(document) && globalThis.__tamatsuzuraToast) {
+          globalThis.__tamatsuzuraToast.resumeCurrent();
+        }
+      }
+    });
+
+    document.addEventListener("focusin", (event) => {
+      const target = event.target;
+      if (target && typeof target.closest === "function" && target.closest(".tt-toast")) {
+        if (globalThis.__tamatsuzuraToast) {
+          globalThis.__tamatsuzuraToast.pauseCurrent();
+        }
+      }
+    });
+
+    document.addEventListener("focusout", (event) => {
+      const target = event.target;
+      if (target && typeof target.closest === "function" && target.closest(".tt-toast")) {
+        const related = event.relatedTarget;
+        const stillInside = Boolean(
+          related && typeof related.closest === "function" && related.closest(".tt-toast")
+        );
+        if (!stillInside && !isToastHovered(document) && globalThis.__tamatsuzuraToast) {
+          globalThis.__tamatsuzuraToast.resumeCurrent();
         }
       }
     });
@@ -2995,11 +3056,203 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 }
 
+const MIN_TOAST_RESUME_MS = 1000;
+
+function isToastHovered(rootDoc = typeof document !== "undefined" ? document : null) {
+  if (!rootDoc || typeof rootDoc.querySelector !== "function") {
+    return false;
+  }
+  try {
+    return Boolean(rootDoc.querySelector(".tt-toast:hover"));
+  } catch (_err) {
+    return false;
+  }
+}
+
+function isToastFocused(rootDoc = typeof document !== "undefined" ? document : null) {
+  if (!rootDoc) {
+    return false;
+  }
+  const activeEl = rootDoc.activeElement || null;
+  return Boolean(
+    activeEl && typeof activeEl.closest === "function" && activeEl.closest(".tt-toast")
+  );
+}
+
+function defaultIsToastInteracted() {
+  return isToastHovered() || isToastFocused();
+}
+
+function shouldDismissToastOnEscape(
+  event,
+  rootDoc = typeof document !== "undefined" ? document : null
+) {
+  if (
+    !event ||
+    !rootDoc ||
+    event.defaultPrevented ||
+    event.key !== "Escape" ||
+    event.isComposing ||
+    event.keyCode === 229
+  ) {
+    return false;
+  }
+  if (typeof rootDoc.querySelector !== "function") {
+    return false;
+  }
+  const closeBtn = rootDoc.querySelector('.tt-toast [data-toast-close="true"]:not(:disabled)');
+  if (!closeBtn) {
+    return false;
+  }
+  if (rootDoc.querySelector('[data-shortcut-recording="true"]')) {
+    return false;
+  }
+  if (isToastFocused(rootDoc)) {
+    return true;
+  }
+  if (
+    rootDoc.querySelector(".tt-modal-backdrop") ||
+    rootDoc.querySelector(".tt-search-panel") ||
+    rootDoc.querySelector(".tt-overflow-panel.tt-overflow-open")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+class TamaTsuzuraToastBridge {
+  constructor(options = {}) {
+    this.setTimeoutFn =
+      typeof options.setTimeoutFn === "function"
+        ? options.setTimeoutFn
+        : (fn, ms) => setTimeout(fn, ms);
+    this.clearTimeoutFn =
+      typeof options.clearTimeoutFn === "function"
+        ? options.clearTimeoutFn
+        : (id) => clearTimeout(id);
+    this.nowFn = typeof options.nowFn === "function" ? options.nowFn : () => Date.now();
+    this.isToastInteractedFn =
+      typeof options.isToastInteractedFn === "function"
+        ? options.isToastInteractedFn
+        : defaultIsToastInteracted;
+    this.listeners = new Set();
+    this.active = null;
+    this.timerId = null;
+  }
+
+  subscribe(listener) {
+    if (typeof listener !== "function") {
+      return () => {};
+    }
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  emitExpired(seqNo) {
+    const payload = String(seqNo);
+    for (const listener of Array.from(this.listeners)) {
+      try {
+        listener(payload);
+      } catch (_err) {
+        // Ignore subscriber errors so one broken listener does not block others
+      }
+    }
+  }
+
+  clearTimerHandle() {
+    if (this.timerId !== null) {
+      this.clearTimeoutFn(this.timerId);
+      this.timerId = null;
+    }
+  }
+
+  scheduleActive() {
+    this.clearTimerHandle();
+    if (!this.active || this.active.paused) {
+      return;
+    }
+    const seqNo = this.active.seqNo;
+    const waitMs = Math.max(0, this.active.remainingMs);
+    this.active.startedAt = this.nowFn();
+    this.timerId = this.setTimeoutFn(() => {
+      this.timerId = null;
+      if (!this.active || this.active.seqNo !== seqNo || this.active.paused) {
+        return;
+      }
+      this.active = null;
+      this.emitExpired(seqNo);
+    }, waitMs);
+  }
+
+  start(seqNo, durationMs) {
+    const parsedSeq = Number(seqNo);
+    const parsedDuration = Number(durationMs);
+    if (!Number.isFinite(parsedSeq) || !Number.isFinite(parsedDuration) || parsedDuration <= 0) {
+      this.cancel();
+      return;
+    }
+    this.clearTimerHandle();
+    const shouldPauseImmediately = Boolean(this.isToastInteractedFn());
+    this.active = {
+      seqNo: parsedSeq,
+      durationMs: parsedDuration,
+      remainingMs: parsedDuration,
+      startedAt: this.nowFn(),
+      paused: shouldPauseImmediately,
+    };
+    if (!shouldPauseImmediately) {
+      this.scheduleActive();
+    }
+  }
+
+  pause(seqNo) {
+    if (!this.active || this.active.paused) {
+      return;
+    }
+    if (seqNo !== undefined && seqNo !== null && this.active.seqNo !== Number(seqNo)) {
+      return;
+    }
+    this.clearTimerHandle();
+    const elapsed = Math.max(0, this.nowFn() - this.active.startedAt);
+    const rawRemaining = Math.max(0, this.active.remainingMs - elapsed);
+    const minResumeFloor = Math.min(this.active.durationMs, MIN_TOAST_RESUME_MS);
+    this.active.remainingMs = Math.max(minResumeFloor, rawRemaining);
+    this.active.paused = true;
+  }
+
+  pauseCurrent() {
+    this.pause(null);
+  }
+
+  resume(seqNo) {
+    if (!this.active || !this.active.paused) {
+      return;
+    }
+    if (seqNo !== undefined && seqNo !== null && this.active.seqNo !== Number(seqNo)) {
+      return;
+    }
+    this.active.paused = false;
+    this.scheduleActive();
+  }
+
+  resumeCurrent() {
+    this.resume(null);
+  }
+
+  cancel() {
+    this.clearTimerHandle();
+    this.active = null;
+  }
+}
+
 globalThis.__tamatsuzuraStorage = new TamaTsuzuraDraftStorageBridge();
 globalThis.__tamatsuzuraFiles = new TamaTsuzuraFileTransferBridge();
 globalThis.__tamatsuzuraOffline = new TamaTsuzuraOfflineStoreBridge({
   draftStorageBridge: globalThis.__tamatsuzuraStorage,
 });
+globalThis.__tamatsuzuraToast = new TamaTsuzuraToastBridge();
 
 export {
   AUTH_PROFILE_KEY,
@@ -3010,10 +3263,12 @@ export {
   DB_NAME,
   DB_VERSION,
   DRAFTS_STORE,
+  MIN_TOAST_RESUME_MS,
   PENDING_SAVES_STORE,
   SYNC_CONFLICTS_STORE,
   TamaTsuzuraDraftStorageBridge,
   TamaTsuzuraOfflineStoreBridge,
+  TamaTsuzuraToastBridge,
   USER_EXT_PREFS_STORE,
   classifyDocumentLinkClick,
   compositeDocKey,
@@ -3021,5 +3276,6 @@ export {
   normalizeCompositeStoreRecord,
   openTamatsuzuraDb,
   resetSharedDbStateForTest,
+  shouldDismissToastOnEscape,
   upgradeTamatsuzuraDb,
 };

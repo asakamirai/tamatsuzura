@@ -6,8 +6,14 @@
 module TamaTsuzura.Client.App
     ( -- * ランタイム環境・認証・状態・アクション型
       ClientEnv(..)
+    , NoticeTimerClient(..)
+    , noopNoticeTimerClient
+    , browserNoticeTimerClient
+    , defaultNoticeAutoDismissMs
     , defaultClientEnv
     , defaultClientEnvWithBase
+    , NoticePersistence(..)
+    , StatusNotice(..)
     , ConnectionStatus(..)
     , AuthFormMode(..)
     , AuthFormState(..)
@@ -114,6 +120,13 @@ module TamaTsuzura.Client.App
     , applyEditorEvent
     , dismissError
     , dismissNotice
+    , setStatusNotice
+    , setAutoDismissNotice
+    , setStickyNotice
+    , setAutoDismissNoticeIfEmpty
+    , expireNoticeIfMatches
+    , setNoticePaused
+    , statusNoticeMessage
     , nextEditorViewModeForToggle
       -- * Miso MVU 更新ロジック
     , updateClient
@@ -125,6 +138,7 @@ import           Control.Monad                   (unless, when)
 import           Control.Monad.State.Class       (get)
 import           Data.Either                     (fromRight, isRight)
 import           Data.Foldable                   (for_)
+import           Data.Function                   ((&))
 import           Data.List                       (find)
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
@@ -399,6 +413,64 @@ import           TamaTsuzura.ExtensionApi
     , toExtensionCommandInfo
     )
 
+-- | 自動消去トーストの既定表示時間 (ミリ秒)。
+defaultNoticeAutoDismissMs :: Int
+defaultNoticeAutoDismissMs = 3500
+
+-- | 通知トーストの持続方式。
+-- 通常の正常系完了通知は一定時間で自動消去し、確認や次アクションを要する
+-- 注意喚起・操作案内通知は手動で閉じるまで維持する。
+data NoticePersistence
+    = NoticeAutoDismiss
+      -- ^ 既定の自動消去時間後に自動で消える通常の正常系通知
+    | NoticeSticky
+      -- ^ ユーザーが明示的に閉じるまで表示を維持する注意喚起・操作案内通知
+    deriving (Eq, Show)
+
+-- | フローティング・トーストとして表示する通知メッセージ。
+-- 'noticeSeq' と 'persistence' を通知本体に同居させることで、非表示時の一時停止状態や
+-- 古いタイマー発火による新しい通知の誤消去を型・状態遷移レベルで防ぐ。
+data StatusNotice = StatusNotice
+    { message     :: !Text
+      -- ^ ユーザーへ表示する通知文言
+    , persistence :: !NoticePersistence
+      -- ^ 自動消去か手動クローズまで維持するか
+    , noticeSeq   :: !Int
+      -- ^ 通知発行ごとに単調増加する世代トークン
+    , isPaused    :: !Bool
+      -- ^ ホバーまたはフォーカスにより自動消去カウントを一時停止中か
+    } deriving (Eq, Show)
+
+-- | 自動消去トーストのタイマー制御インターフェース (テスト時はモック注入可)。
+data NoticeTimerClient = NoticeTimerClient
+    { startTimer  :: !(Int -> Int -> IO ())
+      -- ^ 指定世代の自動消去タイマーを指定ミリ秒で開始 (またはリセット) する
+    , pauseTimer  :: !(Int -> IO ())
+      -- ^ 指定世代の自動消去タイマーを一時停止する
+    , resumeTimer :: !(Int -> IO ())
+      -- ^ 一時停止中の指定世代タイマーを再開する
+    , cancelTimer :: !(IO ())
+      -- ^ 稼働中の自動消去タイマーを破棄する
+    }
+
+-- | 何も行わないテスト用 'NoticeTimerClient'。
+noopNoticeTimerClient :: NoticeTimerClient
+noopNoticeTimerClient = NoticeTimerClient
+    { startTimer  = \ _ _ -> pure ()
+    , pauseTimer  = \ _ -> pure ()
+    , resumeTimer = \ _ -> pure ()
+    , cancelTimer = pure ()
+    }
+
+-- | ブラウザの JS トーストブリッジを用いる標準 'NoticeTimerClient'。
+browserNoticeTimerClient :: NoticeTimerClient
+browserNoticeTimerClient = NoticeTimerClient
+    { startTimer  = Ffi.startNoticeTimer
+    , pauseTimer  = Ffi.pauseNoticeTimer
+    , resumeTimer = Ffi.resumeNoticeTimer
+    , cancelTimer = Ffi.cancelNoticeTimer
+    }
+
 -- | Miso コンポーネント実行時に外部から注入される不変の依存環境。
 -- 関数を含む 'Extension' や 'HttpTransport'・エディタコマンド送出器・ローカルストレージ・
 -- ファイル入出力クライアントを 'ClientState' (Model) から切り離すことで、
@@ -416,6 +488,8 @@ data ClientEnv = ClientEnv
       -- ^ CodeMirror 6 側でデバウンス待ちの未同期本文を同期回収する関数 (テスト時はモック注入可)
     , delayMs            :: !(Int -> IO ())
       -- ^ 指定ミリ秒待機するタイマー関数 (分割プレビューデバウンス用、テスト時はモック注入可)
+    , noticeTimer        :: !NoticeTimerClient
+      -- ^ 自動消去トーストのタイマー制御クライアント (テスト時はモック注入可)
     , draftStorage       :: !DraftStorage
       -- ^ IndexedDB ドラフト自動退避クライアント (テスト時はインメモリ注入可)
     , offlineStore       :: !OfflineStore
@@ -441,6 +515,7 @@ defaultClientEnvWithBase appBase client exts msgs = ClientEnv
     , sendEditorCmd      = dispatchEditorCommand
     , consumePendingBody = consumePendingEditorBody
     , delayMs            = Ffi.delayMs
+    , noticeTimer        = browserNoticeTimerClient
     , draftStorage       = browserDraftStorage
     , offlineStore       = browserOfflineStore
     , fileTransfer       = browserFileTransferClient
@@ -1284,8 +1359,10 @@ data ClientState = ClientState
       -- ^ 完全削除の二段階確認対象文書 ID
     , lastError                    :: !(Maybe Text)
       -- ^ 直近発生したユーザー向けエラーメッセージ
-    , statusNotice                 :: !(Maybe Text)
-      -- ^ 保存・復元などの完了通知メッセージ
+    , statusNotice                 :: !(Maybe StatusNotice)
+      -- ^ フローティング・トーストとして表示中の通知 (自動消去またはスティッキー)
+    , noticeSeqCounter             :: !Int
+      -- ^ 通知トースト発行ごとに単調増加する世代カウンタ (セッション横断で単調増加し旧タイマー誤消去を防ぐ)
     , extensionCatalog             :: ![ExtensionCatalogEntry]
       -- ^ 結線層から登録された拡張機能のカタログ (メタデータ＋コマンド一覧)
     , tzOffsetMinutes              :: !Int
@@ -1781,7 +1858,13 @@ data ClientAction
     | DismissError
       -- ^ 表示中のエラーバナーを閉じる
     | DismissNotice
-      -- ^ 表示中の通知バナーを閉じる
+      -- ^ 表示中の通知トーストを手動で閉じる
+    | NoticeAutoDismissExpired !Int
+      -- ^ 自動消去トーストのタイマーが満了した (通知世代番号)
+    | PauseNoticeAutoDismiss
+      -- ^ 自動消去トーストのタイマーを一時停止する (ブラウザ実行時は JS 側で直接一時停止し、本アクションは純粋 MVU 整合・テスト用)
+    | ResumeNoticeAutoDismiss
+      -- ^ 自動消去トーストのタイマーを再開する (ブラウザ実行時は JS 側で直接再開し、本アクションは純粋 MVU 整合・テスト用)
     deriving (Eq, Show)
 
 -- | 拡張一覧のメタデータ・コマンド情報を取り込んで初期クライアント状態を構築する。
@@ -1893,6 +1976,7 @@ initialClientStateWithBase initBasePath exts =
             , confirmPermanentDelete       = Nothing
             , lastError                    = Nothing
             , statusNotice                 = Nothing
+            , noticeSeqCounter             = 0
             , extensionCatalog             = catalog
             , tzOffsetMinutes              = 0
             , displaySettings              = defaultDisplaySettings
@@ -1933,10 +2017,11 @@ initialClientStateWithBase initBasePath exts =
 resetWorkspaceForUnauthenticated ::
        AuthFormState
     -> Maybe Text
-    -> Maybe Text
+    -> Maybe (NoticePersistence, Text)
     -> ClientState
     -> ClientState
-resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
+resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
+    setMaybeNotice mNotice state
     { authState                    = AuthUnauthenticated nextForm
     , authSessionSeq               = state.authSessionSeq + 1
     , isLoggingOut                 = False
@@ -2039,7 +2124,6 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state = state
     , confirmPermanentDelete       = Nothing
     , lastError                    = mErr <|> state.pendingRouteError
     , pendingRouteError            = Nothing
-    , statusNotice                 = mNotice
     }
 
 -- | 任意の表示名入力欄の生文字列を検証する。空白のみの入力は未設定 ('Nothing') とみなす。
@@ -2127,7 +2211,7 @@ applyAuthSubmitted msgs seqNo submittedMode result state
                 noticeText = case submittedMode of
                     AuthModeLogin    -> msgs.noticeLoggedIn
                     AuthModeRegister -> msgs.noticeRegistered
-            in  (resetWorkspaceForAuthenticated session (Just noticeText) state)
+            in  (resetWorkspaceForAuthenticated session (Just (NoticeAutoDismiss, noticeText)) state)
                     { connectionStatus = ConnOnline
                     , networkStatus    = NetworkOnline
                     }
@@ -3042,7 +3126,7 @@ applyDraftsLoaded msgs (Right drafts) state = case currentUserId state of
                         RedundantLocalDraft ->
                             baseState { storedDrafts = Map.delete doc.id mergedMap }
                         RestoreLocalDraft sd ->
-                            syncAllDirtyFlags baseState
+                            setAutoDismissNotice msgs.noticeDraftRestored $ syncAllDirtyFlags baseState
                                 { draft              = editorDraftFromStored sd
                                 , editorSyncVersion  = baseState.editorSyncVersion + 1
                                 , editorStats        = computeTextStats (toText sd.body)
@@ -3050,7 +3134,6 @@ applyDraftsLoaded msgs (Right drafts) state = case currentUserId state of
                                 , draftSyncState     = DraftSyncSaved sd.savedAt
                                 , restoredDraftDocId = Just doc.id
                                 , staleDraftPrompt   = Nothing
-                                , statusNotice       = Just msgs.noticeDraftRestored
                                 }
                         PromptStaleLocalDraft sd ->
                             baseState { staleDraftPrompt = Just sd }
@@ -3192,7 +3275,7 @@ applyDocumentLoaded msgs reqId result state
         Right doc ->
             case reconcileDocumentWithDraft doc (Map.lookup doc.id state.storedDrafts) of
                 RestoreLocalDraft sd ->
-                    syncAllDirtyFlags state
+                    setAutoDismissNotice msgs.noticeDraftRestored $ syncAllDirtyFlags state
                         { openingDocumentId   = Nothing
                         , autoOpeningDraftId  = Nothing
                         , openingHistoryMode  = Nothing
@@ -3214,10 +3297,9 @@ applyDocumentLoaded msgs reqId result state
                         , exportModalOpen     = False
                         , mobilePane          = PaneEditor
                         , lastError           = Nothing
-                        , statusNotice        = Just msgs.noticeDraftRestored
                         }
                 PromptStaleLocalDraft sd ->
-                    clearDirtyFlags state
+                    clearAutoDismissNotice $ clearDirtyFlags state
                         { openingDocumentId   = Nothing
                         , autoOpeningDraftId  = Nothing
                         , openingHistoryMode  = Nothing
@@ -3239,10 +3321,9 @@ applyDocumentLoaded msgs reqId result state
                         , exportModalOpen     = False
                         , mobilePane          = PaneEditor
                         , lastError           = Nothing
-                        , statusNotice        = Nothing
                         }
                 RedundantLocalDraft ->
-                    clearDirtyFlags state
+                    clearAutoDismissNotice $ clearDirtyFlags state
                         { openingDocumentId   = Nothing
                         , autoOpeningDraftId  = Nothing
                         , openingHistoryMode  = Nothing
@@ -3265,10 +3346,9 @@ applyDocumentLoaded msgs reqId result state
                         , exportModalOpen     = False
                         , mobilePane          = PaneEditor
                         , lastError           = Nothing
-                        , statusNotice        = Nothing
                         }
                 NoLocalDraft ->
-                    clearDirtyFlags state
+                    clearAutoDismissNotice $ clearDirtyFlags state
                         { openingDocumentId   = Nothing
                         , autoOpeningDraftId  = Nothing
                         , openingHistoryMode  = Nothing
@@ -3290,7 +3370,6 @@ applyDocumentLoaded msgs reqId result state
                         , exportModalOpen     = False
                         , mobilePane          = PaneEditor
                         , lastError           = Nothing
-                        , statusNotice        = Nothing
                         }
         Left err ->
             let wasAutoOpen :: Bool
@@ -3499,8 +3578,8 @@ applyDocumentSaved msgs savedId result state = case state.savingDocument of
                         , connectionStatus   = ConnOnline
                         , networkStatus      = NetworkOnline
                         , lastError          = Nothing
-                        , statusNotice       = Just msgs.noticeSaved
                         }
+                        & setAutoDismissNotice msgs.noticeSaved
             Left err ->
                 state
                     { savingDocument     = Nothing
@@ -3561,8 +3640,8 @@ applyDocumentSoftDeleted msgs targetId result state = case result of
                 , extensionsPanelOpen = not wasSelected && state.extensionsPanelOpen
                 , mobilePane          = if wasSelected then PaneList else state.mobilePane
                 , lastError          = Nothing
-                , statusNotice       = Just msgs.noticeMovedToTrash
                 }
+                & setAutoDismissNotice msgs.noticeMovedToTrash
     Left err ->
         state
             { mutatingDocumentId = Nothing
@@ -3612,8 +3691,8 @@ applyDocumentRestored msgs targetId result state = case result of
                 , draft              = if wasSelected then draftFromDocument doc else state.draft
                 , editorSyncVersion  = if wasSelected then state.editorSyncVersion + 1 else state.editorSyncVersion
                 , lastError          = Nothing
-                , statusNotice       = Just msgs.noticeRestored
                 }
+                & setAutoDismissNotice msgs.noticeRestored
     Left err ->
         state
             { mutatingDocumentId = Nothing
@@ -3662,8 +3741,8 @@ applyDocumentPermanentlyDeleted msgs targetId result state = case result of
                 , extensionsPanelOpen    = not wasSelected && state.extensionsPanelOpen
                 , mobilePane             = if wasSelected then PaneList else state.mobilePane
                 , lastError              = Nothing
-                , statusNotice           = Just msgs.noticePermanentlyDeleted
                 }
+                & setAutoDismissNotice msgs.noticePermanentlyDeleted
     Left err ->
         state
             { mutatingDocumentId     = Nothing
@@ -3861,8 +3940,8 @@ applyRevisionRestored msgs targetId result state
                     , canRedo              = not isSameSelected && state.canRedo
                     , revisionHistory      = nextRevisionHistory
                     , lastError            = Nothing
-                    , statusNotice         = Just msgs.noticeRevisionRestored
                     }
+                    & setAutoDismissNotice msgs.noticeRevisionRestored
         Left err ->
             state
                 { restoringRevisionDoc = Nothing
@@ -3892,10 +3971,9 @@ applyEditorEvent evt state = case evt of
         case state.selectedDocument of
             Just doc
                 | not (isTrashed doc) && matchesEditorOrigin doc state mDocId mSyncVer ->
-                    state
+                    clearAutoDismissNotice state
                         { hasPendingEditorBody = True
                         , editorStats          = stats
-                        , statusNotice         = Nothing
                         }
             _ ->
                 state
@@ -3903,10 +3981,9 @@ applyEditorEvent evt state = case evt of
         case state.selectedDocument of
             Just doc
                 | not (isTrashed doc) && matchesEditorOrigin doc state mDocId mSyncVer ->
-                    syncBodyDirtyFlag state
-                        { draft        = setDraftBody (DocumentBody nextBodyText) state.draft
-                        , editorStats  = stats
-                        , statusNotice = Nothing
+                    clearAutoDismissNotice $ syncBodyDirtyFlag state
+                        { draft       = setDraftBody (DocumentBody nextBodyText) state.draft
+                        , editorStats = stats
                         }
             _ ->
                 state
@@ -3962,9 +4039,72 @@ applyEditorEvent evt state = case evt of
 dismissError :: ClientState -> ClientState
 dismissError state = state { lastError = Nothing, pendingRouteError = Nothing }
 
--- | 表示中の通知メッセージをクリアする。
+-- | 表示中の通知トーストをクリアする。
 dismissNotice :: ClientState -> ClientState
 dismissNotice state = state { statusNotice = Nothing }
+
+-- | 指定した持続方式で通知トーストを発行し、単調増加の世代トークンを進める。
+setStatusNotice :: NoticePersistence -> Text -> ClientState -> ClientState
+setStatusNotice persist msg state =
+    let nextSeq :: Int
+        nextSeq = state.noticeSeqCounter + 1
+    in  state
+            { statusNotice     = Just StatusNotice
+                { message     = msg
+                , persistence = persist
+                , noticeSeq   = nextSeq
+                , isPaused    = False
+                }
+            , noticeSeqCounter = nextSeq
+            }
+
+-- | 一定時間後に自動消去される通常の正常系通知を発行する。
+setAutoDismissNotice :: Text -> ClientState -> ClientState
+setAutoDismissNotice = setStatusNotice NoticeAutoDismiss
+
+-- | 手動クローズまで表示を維持する注意喚起・次アクション案内通知を発行する。
+setStickyNotice :: Text -> ClientState -> ClientState
+setStickyNotice = setStatusNotice NoticeSticky
+
+-- | すでに通知が表示されていない場合のみ自動消去通知を発行する。
+setAutoDismissNoticeIfEmpty :: Text -> ClientState -> ClientState
+setAutoDismissNoticeIfEmpty msg state = case state.statusNotice of
+    Just _  -> state
+    Nothing -> setAutoDismissNotice msg state
+
+-- | 任意の通知設定 ('Just (persist, msg)') があれば発行し、'Nothing' なら通知をクリアする。
+setMaybeNotice :: Maybe (NoticePersistence, Text) -> ClientState -> ClientState
+setMaybeNotice Nothing               state = state { statusNotice = Nothing }
+setMaybeNotice (Just (persist, msg)) state = setStatusNotice persist msg state
+
+-- | 自動消去対象の正常系通知のみをクリアし、スティッキー通知は維持する。
+clearAutoDismissNotice :: ClientState -> ClientState
+clearAutoDismissNotice state = case state.statusNotice of
+    Just n | n.persistence == NoticeAutoDismiss -> state { statusNotice = Nothing }
+    _                                           -> state
+
+-- | 指定世代の自動消去通知が未停止のまま表示中であれば消去する。
+-- 世代不一致・スティッキー通知・ホバー／フォーカス一時停止中の場合は何もしない。
+expireNoticeIfMatches :: Int -> ClientState -> ClientState
+expireNoticeIfMatches seqNo state = case state.statusNotice of
+    Just n
+        | n.noticeSeq == seqNo
+        , n.persistence == NoticeAutoDismiss
+        , not n.isPaused ->
+            state { statusNotice = Nothing }
+    _ -> state
+
+-- | 自動消去トーストのホバー／フォーカス一時停止状態を切り替える。
+-- スティッキー通知や非表示時は状態を変更しない。
+setNoticePaused :: Bool -> ClientState -> ClientState
+setNoticePaused paused state = case state.statusNotice of
+    Just n | n.persistence == NoticeAutoDismiss ->
+        state { statusNotice = Just n { isPaused = paused } }
+    _ -> state
+
+-- | 表示中の通知文言のみを取り出す。
+statusNoticeMessage :: ClientState -> Maybe Text
+statusNoticeMessage state = (.message) <$> state.statusNotice
 
 -- | 編集 / プレビュー切替ショートカット (@Ctrl+Alt+P@ / @Cmd+Option+P@) 押下時の次モードを算出する。
 -- 広幅時は @ModeEdit -> ModeSplit -> ModePreview -> ModeEdit@、狭幅時は @ModeEdit <-> ModePreview@ を巡回し、
@@ -4100,6 +4240,11 @@ mayAffectPreview action = case action of
     InitialRouteLoaded{}                  -> False
     TabBecameVisible                      -> False
     VisibilityAuthChecked{}               -> False
+    DismissError                          -> False
+    DismissNotice                         -> False
+    NoticeAutoDismissExpired{}            -> False
+    PauseNoticeAutoDismiss                -> False
+    ResumeNoticeAutoDismiss               -> False
     _                                     -> True
 
 shouldCloseOverflowMenus :: ClientAction -> Bool
@@ -4211,6 +4356,11 @@ mayChangeSelectedDocument action = case action of
     DraftStorageEventReceived{}               -> False
     OfflineBodySearchFinished{}               -> False
     StoredDraftProbed{}                       -> False
+    DismissError                              -> False
+    DismissNotice                             -> False
+    NoticeAutoDismissExpired{}                -> False
+    PauseNoticeAutoDismiss                    -> False
+    ResumeNoticeAutoDismiss                   -> False
     _                                         -> True
 
 -- | Miso の MVU 更新関数。純粋な状態更新・認証状態管理・API 呼び出し・CodeMirror 6 コマンド送出を調停し、
@@ -4259,6 +4409,7 @@ updateClient env action = do
     when (prevGuard /= nextGuard) $ do
         modify (\ s -> s { lastBeforeUnloadGuard = nextGuard })
         io_ (env.offlineStore.setBeforeUnloadGuard nextGuard)
+    syncNoticeTimerForTransition env.noticeTimer st0.statusNotice stFinal.statusNotice
     let nextDraftCtxKey :: Maybe (DocumentId, UserId, Text, DocumentFormat, Text, Text, UTCTime)
         nextDraftCtxKey = case (currentUserId stFinal, stFinal.selectedDocument) of
             (Just uid, Just doc) | not (isTrashed doc) ->
@@ -4683,7 +4834,7 @@ updateClientCore env action = case action of
                             env.sendEditorCmd (CmdSetShortcutRecording False)
                         syncEditorShortcuts
                     | otherwise -> do
-                        modify (resetWorkspaceForOfflineCached cached.user (Just env.messages.noticeOfflineAuthRestored))
+                        modify (resetWorkspaceForOfflineCached cached.user (Just (NoticeSticky, env.messages.noticeOfflineAuthRestored)))
                         io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
                         syncEditorShortcuts
                         loadOfflineWorkspace
@@ -4700,13 +4851,12 @@ updateClientCore env action = case action of
             AuthOfflineCached cachedUser | seqNo == stBefore.authSessionSeq -> case eSession of
                 Right session
                     | session.user.id == cachedUser.id -> do
-                        modify $ \ s -> s
+                        modify $ \ s -> setAutoDismissNotice env.messages.noticeOfflineAuthRevalidated s
                             { authState          = AuthAuthenticated session
                             , isRevalidatingAuth = False
                             , connectionStatus   = ConnOnline
                             , networkStatus      = NetworkOnline
                             , lastError          = Nothing
-                            , statusNotice       = Just env.messages.noticeOfflineAuthRevalidated
                             }
                         cacheAuthProfileLocally session.user session.sessionExpiresAt
                         stAfter <- get
@@ -4725,7 +4875,7 @@ updateClientCore env action = case action of
                         maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) stCur.bulkExportHandle
                         releaseSyncLockIfHeld
                         modify $ \ s ->
-                            (resetWorkspaceForAuthenticated session (Just env.messages.noticeLoggedIn) s)
+                            (resetWorkspaceForAuthenticated session (Just (NoticeAutoDismiss, env.messages.noticeLoggedIn)) s)
                                 { connectionStatus     = ConnOnline
                                 , networkStatus        = NetworkOnline
                                 , pendingDeepLinkDocId = Nothing
@@ -4856,10 +5006,10 @@ updateClientCore env action = case action of
         st <- get
         when (seqNo == st.authSessionSeq) $ case eUnit of
             Right () ->
-                finalizeLocalLogout (currentUserId st) env.messages.noticeLoggedOut
+                finalizeLocalLogout (currentUserId st) NoticeAutoDismiss env.messages.noticeLoggedOut
             Left err
                 | isUnauthorizedError err || isAuthMismatchError err ->
-                    finalizeLocalLogout (currentUserId st) env.messages.noticeLoggedOut
+                    finalizeLocalLogout (currentUserId st) NoticeAutoDismiss env.messages.noticeLoggedOut
                 | otherwise ->
                     modify $ \ s -> s
                         { isLoggingOut = False
@@ -5025,10 +5175,10 @@ updateClientCore env action = case action of
                                             reconcileRes :: DraftReconcileResult
                                             reconcileRes = reconcileDocumentWithDraft doc (Map.lookup doc.id st.storedDrafts)
 
-                                            clearCacheNotice :: Maybe Text -> Maybe Text
-                                            clearCacheNotice mNotice
-                                                | mNotice == Just env.messages.noticeOpenedFromCache = Nothing
-                                                | otherwise                                          = mNotice
+                                            clearCacheNotice :: Maybe StatusNotice -> Maybe StatusNotice
+                                            clearCacheNotice mNotice = case mNotice of
+                                                Just n | n.message == env.messages.noticeOpenedFromCache -> Nothing
+                                                _                                                        -> mNotice
                                         if not docChanged && reconcileRes == NoLocalDraft
                                             then modify $ \ s -> s
                                                 { connectionStatus = ConnOnline
@@ -5070,7 +5220,7 @@ updateClientCore env action = case action of
                                                             RestoreLocalDraft sd ->
                                                                 let restoredDraft :: EditorDraft
                                                                     restoredDraft = editorDraftFromStored sd
-                                                                in  syncAllDirtyFlags s
+                                                                in  setAutoDismissNotice env.messages.noticeDraftRestored $ syncAllDirtyFlags s
                                                                         { selectedDocument   = Just doc
                                                                         , draft              = restoredDraft
                                                                         , documentSummaries  = nextSummaries
@@ -5087,7 +5237,6 @@ updateClientCore env action = case action of
                                                                         , revisionHistory    = nextHistory
                                                                         , connectionStatus   = ConnOnline
                                                                         , networkStatus      = NetworkOnline
-                                                                        , statusNotice       = Just env.messages.noticeDraftRestored
                                                                         }
                                                             _ ->
                                                                 let nextStoredDrafts :: Map DocumentId StoredDraft
@@ -5220,7 +5369,7 @@ updateClientCore env action = case action of
                                 opened = applyDocumentLoaded env.messages docId (Right effectiveDoc) (touchCachedDoc docId s)
                             in  if wasAutoOpen
                                     then opened
-                                    else opened { statusNotice = opened.statusNotice <|> Just env.messages.noticeOpenedFromCache }
+                                    else setAutoDismissNoticeIfEmpty env.messages.noticeOpenedFromCache opened
                         for_ mHistoryMode (\ mode -> syncBrowserUrl mode (RouteDocument effectiveDoc.id))
                         syncEditorForOpen False
                     | isNetworkError err
@@ -5289,14 +5438,13 @@ updateClientCore env action = case action of
                     }
             modify $ \ s ->
                 let base :: ClientState
-                    base = insertCachedDocWithLru cachedRec $
+                    base = setAutoDismissNotice env.messages.noticeCreatedOffline $ insertCachedDocWithLru cachedRec $
                         (applyDocumentCreated env.messages (Right localDoc) s)
                             { pendingListReloadAfterCreate = False
                             , pendingDeepLinkDocId         = Nothing
                             , filterState                  = if fromTrash then defaultFilterState else s.filterState
                             , pendingSaves                 = enqueuePendingSave pendingItem s.pendingSaves
                             , pendingOfflineWrites         = s.pendingOfflineWrites + 1
-                            , statusNotice                 = Just env.messages.noticeCreatedOffline
                             }
                 in  if fromTrash
                         then
@@ -5342,7 +5490,7 @@ updateClientCore env action = case action of
                 executeNavigation NavImportDocument
             Just NavLogout
                 | isOfflineLogoutContext st ->
-                    finalizeLocalLogout (currentUserId st) env.messages.noticeOfflineLocalLoggedOut
+                    finalizeLocalLogout (currentUserId st) NoticeSticky env.messages.noticeOfflineLocalLoggedOut
             mNav -> do
                 let mDiscardDocId :: Maybe DocumentId
                     mDiscardDocId = fmap (.id) st.selectedDocument
@@ -5408,23 +5556,20 @@ updateClientCore env action = case action of
                         modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, pendingImportDiscardDocId = Nothing })
                         executeNavigation nav
     UpdateDraftTitle txt -> do
-        modify $ \ st -> syncMetaDirtyFlag st
-            { draft        = setDraftTitle txt st.draft
-            , statusNotice = Nothing
+        modify $ \ st -> clearAutoDismissNotice $ syncMetaDirtyFlag st
+            { draft = setDraftTitle txt st.draft
             }
         syncLocalDraftMetaForCurrentState
     UpdateDraftFormat nextFmt -> do
-        modify $ \ st -> syncMetaDirtyFlag st
+        modify $ \ st -> clearAutoDismissNotice $ syncMetaDirtyFlag st
             { draft          = setDraftFormat nextFmt st.draft
             , editorViewMode = normalizeViewMode nextFmt st.editorViewMode
-            , statusNotice   = Nothing
             }
         syncLocalDraftMetaForCurrentState
         syncEditorFromCurrentState False
     UpdateDraftFolder txt -> do
-        modify $ \ st -> syncMetaDirtyFlag st
-            { draft        = setDraftFolder txt st.draft
-            , statusNotice = Nothing
+        modify $ \ st -> clearAutoDismissNotice $ syncMetaDirtyFlag st
+            { draft = setDraftFolder txt st.draft
             }
         syncLocalDraftMetaForCurrentState
     SelectDraftFolderSuggestion fp -> do
@@ -5433,16 +5578,14 @@ updateClientCore env action = case action of
             Just doc | not (isTrashed doc) -> do
                 let nextFolder :: Text
                     nextFolder = applyFolderSuggestion stBefore.draft.folderInput fp
-                modify $ \ st -> syncMetaDirtyFlag st
-                    { draft        = setDraftFolder nextFolder st.draft
-                    , statusNotice = Nothing
+                modify $ \ st -> clearAutoDismissNotice $ syncMetaDirtyFlag st
+                    { draft = setDraftFolder nextFolder st.draft
                     }
                 syncLocalDraftMetaForCurrentState
             _ -> pure ()
     UpdateDraftTags txt -> do
-        modify $ \ st -> syncMetaDirtyFlag st
-            { draft        = setDraftTags txt st.draft
-            , statusNotice = Nothing
+        modify $ \ st -> clearAutoDismissNotice $ syncMetaDirtyFlag st
+            { draft = setDraftTags txt st.draft
             }
         syncLocalDraftMetaForCurrentState
     ToggleDraftTagSuggestion tg -> do
@@ -5451,9 +5594,8 @@ updateClientCore env action = case action of
             Just doc | not (isTrashed doc) -> do
                 let nextTags :: Text
                     nextTags = applyTagSuggestion stBefore.availableTags stBefore.draft.tagsInput tg
-                modify $ \ st -> syncMetaDirtyFlag st
-                    { draft        = setDraftTags nextTags st.draft
-                    , statusNotice = Nothing
+                modify $ \ st -> clearAutoDismissNotice $ syncMetaDirtyFlag st
+                    { draft = setDraftTags nextTags st.draft
                     }
                 syncLocalDraftMetaForCurrentState
             _ -> pure ()
@@ -5583,8 +5725,8 @@ updateClientCore env action = case action of
                                         , pendingSaveRollbacks     = Map.delete docId (Map.delete doc.id s.pendingSaveRollbacks)
                                         , conflictWriteRollbacks   = Map.delete docId (Map.delete doc.id s.conflictWriteRollbacks)
                                         , pendingNavAfterSave      = Nothing
-                                        , statusNotice             = Just env.messages.noticeOtherTabUpdated
                                         }
+                                        & setStickyNotice env.messages.noticeOtherTabUpdated
                                 in  if isSameSelected
                                         then syncDirtyFlagsKeepPending nextS
                                         else nextS
@@ -5678,7 +5820,7 @@ updateClientCore env action = case action of
                                             NavImportDocument ->
                                                 -- 非同期保存後はブラウザのユーザージェスチャ期限切れで input.click() が
                                                 -- ブロックされ得るため、保存完了を通知して再押下を案内する。
-                                                modify (\ s -> s { statusNotice = Just env.messages.noticeSavedRetryImport })
+                                                modify (setStickyNotice env.messages.noticeSavedRetryImport)
                                             _ -> executeNavigation nav
                                 (_, Just (navDocId, _))
                                     | navDocId == docId ->
@@ -6333,12 +6475,11 @@ updateClientCore env action = case action of
     CancelBulkExport -> do
         st <- get
         when st.isBulkExporting $ do
-            modify $ \ s -> s
+            modify $ \ s -> setAutoDismissNotice env.messages.noticeBulkExportCancelled s
                 { isBulkExporting    = False
                 , bulkExportSeq      = s.bulkExportSeq + 1
                 , bulkExportProgress = Nothing
                 , bulkExportHandle   = Nothing
-                , statusNotice       = Just env.messages.noticeBulkExportCancelled
                 }
             maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
     BulkExportStreamStarted seqNo exportSeq deduped localOnlyPending eHandle -> do
@@ -6438,15 +6579,14 @@ updateClientCore env action = case action of
                                 Right (Left exportErr) ->
                                     base { lastError = Just (env.messages.errExportFailedPrefix <> " (" <> exportErr <> ")") }
                                 Right (Right 0) ->
-                                    base { statusNotice = Just env.messages.noticeBulkExportEmpty }
+                                    setAutoDismissNotice env.messages.noticeBulkExportEmpty base
                                 Right (Right cnt) ->
-                                    base
-                                        { statusNotice = Just
-                                            ( env.messages.noticeBulkExportPrefix
-                                                <> Txt.pack (show cnt)
-                                                <> env.messages.noticeBulkExportSuffix
-                                            )
-                                        }
+                                    setAutoDismissNotice
+                                        ( env.messages.noticeBulkExportPrefix
+                                            <> Txt.pack (show cnt)
+                                            <> env.messages.noticeBulkExportSuffix
+                                        )
+                                        base
                 _ -> pure ()
     MultiImportFinished seqNo eRes ->
         guardAuthResponse seqNo eRes $ do
@@ -6483,10 +6623,13 @@ updateClientCore env action = case action of
                                     <> maybe "" (": " <>) mFirstErr
                                     <> env.messages.noticeBulkFailDetailClose
 
-                        summaryNotice :: Maybe Text
+                        summaryNotice :: Maybe (NoticePersistence, Text)
                         summaryNotice
                             | okCount == 0 = Nothing
-                            | otherwise = Just (Txt.pack (show okCount) <> env.messages.noticeMultiImportSuffix <> failSuffix)
+                            | otherwise =
+                                let persist :: NoticePersistence
+                                    persist = if failCount > 0 then NoticeSticky else NoticeAutoDismiss
+                                in  Just (persist, Txt.pack (show okCount) <> env.messages.noticeMultiImportSuffix <> failSuffix)
 
                         summaryErr :: Maybe Text
                         summaryErr
@@ -6505,9 +6648,9 @@ updateClientCore env action = case action of
                                 , pendingImportDiscardDocId    = Nothing
                                 , storedDrafts                 = maybe base.storedDrafts (`Map.delete` base.storedDrafts) mDiscardOldId
                                 , filterState                  = if shouldReloadList && okCount > 0 then defaultFilterState else base.filterState
-                                , statusNotice                 = summaryNotice
                                 , lastError                    = summaryErr
                                 }
+                                & setMaybeNotice summaryNotice
                     for_ (currentUserId stBefore) $ \ uid ->
                         for_ mDiscardOldId (io_ . env.draftStorage.deleteStoredDraft uid)
                     for_ lastCreated $ \ doc -> do
@@ -6523,11 +6666,10 @@ updateClientCore env action = case action of
     CancelBulkTrash -> do
         st <- get
         when st.isBulkTrashMutating $ do
-            modify $ \ s -> s
+            modify $ \ s -> setAutoDismissNotice env.messages.noticeBulkTrashCancelled s
                 { isBulkTrashMutating = False
                 , bulkTrashSeq        = s.bulkTrashSeq + 1
                 , bulkTrashProgress   = Nothing
-                , statusNotice        = Just env.messages.noticeBulkTrashCancelled
                 }
             reloadDocumentsForCurrentFilter
             reloadTagsAndFolders
@@ -6637,18 +6779,22 @@ updateClientCore env action = case action of
                                     <> env.messages.noticeBulkFailCountSuffix
                                     <> env.messages.noticeBulkFailDetailClose
                                 else ""
-                    modify $ \ s -> s
-                        { isBulkTrashMutating = False
-                        , bulkTrashProgress   = Nothing
-                        , statusNotice        =
-                            if okCount > 0
-                                then Just (Txt.pack (show okCount) <> env.messages.noticeRestoreAllTrash <> failNote)
-                                else Nothing
-                        , lastError           =
-                            if okCount == 0 && failCount > 0
-                                then Just (env.messages.errServerPrefix <> " (" <> Txt.pack (show failCount) <> ")")
-                                else Nothing
-                        }
+                    modify $ \ s ->
+                        let mNotice :: Maybe (NoticePersistence, Text)
+                            mNotice
+                                | okCount > 0 =
+                                    let persist :: NoticePersistence
+                                        persist = if failCount > 0 then NoticeSticky else NoticeAutoDismiss
+                                    in  Just (persist, Txt.pack (show okCount) <> env.messages.noticeRestoreAllTrash <> failNote)
+                                | otherwise = Nothing
+                        in  setMaybeNotice mNotice s
+                                { isBulkTrashMutating = False
+                                , bulkTrashProgress   = Nothing
+                                , lastError           =
+                                    if okCount == 0 && failCount > 0
+                                        then Just (env.messages.errServerPrefix <> " (" <> Txt.pack (show failCount) <> ")")
+                                        else Nothing
+                                }
                     when (okCount > 0) $ do
                         reloadDocumentsForCurrentFilter
                         reloadTagsAndFolders
@@ -6681,18 +6827,22 @@ updateClientCore env action = case action of
                                     <> env.messages.noticeBulkFailCountSuffix
                                     <> env.messages.noticeBulkFailDetailClose
                                 else ""
-                    modify $ \ s -> s
-                        { isBulkTrashMutating = False
-                        , bulkTrashProgress   = Nothing
-                        , statusNotice        =
-                            if okCount > 0
-                                then Just (Txt.pack (show okCount) <> env.messages.noticeEmptyTrash <> failNote)
-                                else Nothing
-                        , lastError           =
-                            if okCount == 0 && failCount > 0
-                                then Just (env.messages.errServerPrefix <> " (" <> Txt.pack (show failCount) <> ")")
-                                else Nothing
-                        }
+                    modify $ \ s ->
+                        let mNotice :: Maybe (NoticePersistence, Text)
+                            mNotice
+                                | okCount > 0 =
+                                    let persist :: NoticePersistence
+                                        persist = if failCount > 0 then NoticeSticky else NoticeAutoDismiss
+                                    in  Just (persist, Txt.pack (show okCount) <> env.messages.noticeEmptyTrash <> failNote)
+                                | otherwise = Nothing
+                        in  setMaybeNotice mNotice s
+                                { isBulkTrashMutating = False
+                                , bulkTrashProgress   = Nothing
+                                , lastError           =
+                                    if okCount == 0 && failCount > 0
+                                        then Just (env.messages.errServerPrefix <> " (" <> Txt.pack (show failCount) <> ")")
+                                        else Nothing
+                                }
                     when (okCount > 0) $ do
                         reloadDocumentsForCurrentFilter
                         reloadTagsAndFolders
@@ -6726,11 +6876,10 @@ updateClientCore env action = case action of
 
                                     bodyChanged :: Bool
                                     bodyChanged = nextState.draft.body /= st.draft.body
-                                modify $ const nextState
+                                modify $ const $ setAutoDismissNotice noticeMsg nextState
                                     { commandPaletteOpen  = False
                                     , commandPaletteQuery = ""
                                     , lastError           = Nothing
-                                    , statusNotice        = Just noticeMsg
                                     }
                                 when bodyChanged syncLocalDraftForCurrentState
                                 when (bodyChanged || isJust mNextSel) $
@@ -6783,7 +6932,7 @@ updateClientCore env action = case action of
                     && isNothing st.savingDocument -> do
                     let restoredDraft :: EditorDraft
                         restoredDraft = editorDraftFromStored sd
-                    modify $ \ s -> syncAllDirtyFlags s
+                    modify $ \ s -> setAutoDismissNotice env.messages.noticeDraftRestored $ syncAllDirtyFlags s
                         { draft              = restoredDraft
                         , editorSyncVersion  = s.editorSyncVersion + 1
                         , editorStats        = computeTextStats (toText restoredDraft.body)
@@ -6795,7 +6944,6 @@ updateClientCore env action = case action of
                         , exportModalOpen     = False
                         , restoredDraftDocId = Just doc.id
                         , staleDraftPrompt   = Nothing
-                        , statusNotice       = Just env.messages.noticeDraftRestored
                         }
                     syncLocalDraftForCurrentState
                     syncEditorFromCurrentState True
@@ -6810,15 +6958,14 @@ updateClientCore env action = case action of
                     let isOnlyStalePrompt :: Bool
                         isOnlyStalePrompt = isJust st.staleDraftPrompt
                     if isOnlyStalePrompt
-                        then modify $ \ s -> s
+                        then modify $ \ s -> setAutoDismissNotice env.messages.noticeDraftDiscarded s
                             { storedDrafts     = Map.delete doc.id s.storedDrafts
                             , staleDraftPrompt = Nothing
-                            , statusNotice     = Just env.messages.noticeDraftDiscarded
                             }
                         else do
                             let serverDraft :: EditorDraft
                                 serverDraft = draftFromDocument doc
-                            modify $ \ s -> clearDirtyFlags s
+                            modify $ \ s -> setAutoDismissNotice env.messages.noticeDraftDiscarded $ clearDirtyFlags s
                                 { draft              = serverDraft
                                 , storedDrafts       = Map.delete doc.id s.storedDrafts
                                 , draftSyncState     = DraftSyncIdle
@@ -6829,7 +6976,6 @@ updateClientCore env action = case action of
                                 , editorViewMode     = normalizeViewMode serverDraft.format s.editorViewMode
                                 , canUndo            = False
                                 , canRedo            = False
-                                , statusNotice       = Just env.messages.noticeDraftDiscarded
                                 }
                             syncEditorFromCurrentState True
                     for_ (currentUserId st) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid doc.id))
@@ -6854,11 +7000,10 @@ updateClientCore env action = case action of
                         { pendingListReloadAfterCreate = False
                         }
                 in  case eDoc of
-                        Right _ -> base
+                        Right _ -> setAutoDismissNotice env.messages.noticeDraftRestored base
                             { orphanedDrafts = Map.delete oldDocId base.orphanedDrafts
                             , storedDrafts   = Map.delete oldDocId base.storedDrafts
                             , filterState    = if shouldReloadList then defaultFilterState else base.filterState
-                            , statusNotice   = Just env.messages.noticeDraftRestored
                             }
                         Left _ -> base
             syncEditorFromCurrentState False
@@ -6875,10 +7020,9 @@ updateClientCore env action = case action of
     DiscardOrphanedDraft docId -> do
         st <- get
         for_ (Map.lookup docId st.orphanedDrafts) $ \ sd -> do
-            modify $ \ s -> s
+            modify $ \ s -> setAutoDismissNotice env.messages.noticeDraftDiscarded s
                 { orphanedDrafts = Map.delete sd.docId s.orphanedDrafts
                 , storedDrafts   = Map.delete sd.docId s.storedDrafts
-                , statusNotice   = Just env.messages.noticeDraftDiscarded
                 }
             for_ (currentUserId st) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid sd.docId))
     ExportCurrentDocument -> do
@@ -6920,9 +7064,8 @@ updateClientCore env action = case action of
                 io (ExportFinished spec.fileName <$> env.fileTransfer.exportFile spec)
     ExportFinished fileName eRes -> case eRes of
         Right () ->
-            modify $ \ s -> s
-                { lastError    = Nothing
-                , statusNotice = Just (env.messages.noticeExportedPrefix <> fileName)
+            modify $ \ s -> setAutoDismissNotice (env.messages.noticeExportedPrefix <> fileName) s
+                { lastError = Nothing
                 }
         Left errMsg ->
             modify $ \ s -> s
@@ -7038,10 +7181,13 @@ updateClientCore env action = case action of
                             <> maybe "" (": " <>) mFirstErr
                             <> env.messages.noticeBulkFailDetailClose
 
-                summaryNotice :: Maybe Text
+                summaryNotice :: Maybe (NoticePersistence, Text)
                 summaryNotice
                     | okCount == 0 = Nothing
-                    | otherwise    = Just (Txt.pack (show okCount) <> env.messages.noticeMultiImportSuffix <> failSuffix)
+                    | otherwise =
+                        let persist :: NoticePersistence
+                            persist = if failCount > 0 then NoticeSticky else NoticeAutoDismiss
+                        in  Just (persist, Txt.pack (show okCount) <> env.messages.noticeMultiImportSuffix <> failSuffix)
 
                 summaryErr :: Maybe Text
                 summaryErr
@@ -7079,9 +7225,9 @@ updateClientCore env action = case action of
                         , storedDrafts                 = maybe withCaches.storedDrafts (`Map.delete` withCaches.storedDrafts) mDiscardOldId
                         , filterState                  = nextFilter
                         , pendingOfflineWrites         = withCaches.pendingOfflineWrites + okCount
-                        , statusNotice                 = summaryNotice
                         , lastError                    = summaryErr
                         }
+                        & setMaybeNotice summaryNotice
                 in  case currentUserId base of
                         Just uid | okCount > 0 ->
                             let (cachedTags, cachedFolders) = collectCachedTagsAndFolders uid base.cachedDocSummaries
@@ -7127,9 +7273,8 @@ updateClientCore env action = case action of
                         , storedDrafts                 = maybe s.storedDrafts (`Map.delete` s.storedDrafts) mDiscardOldId
                         }
                 in  case eDoc of
-                        Right _ -> base
-                            { filterState  = if shouldReloadList then defaultFilterState else base.filterState
-                            , statusNotice = Just (env.messages.noticeImportedPrefix <> fileName)
+                        Right _ -> setAutoDismissNotice (env.messages.noticeImportedPrefix <> fileName) base
+                            { filterState = if shouldReloadList then defaultFilterState else base.filterState
                             }
                         Left _ -> base
             for_ (currentUserId stBefore) $ \ uid ->
@@ -7392,7 +7537,7 @@ updateClientCore env action = case action of
                                 opened = applyDocumentLoaded env.messages docId (Right effectiveDoc) withLru
                             in  if isAutoOpen
                                     then opened
-                                    else opened { statusNotice = opened.statusNotice <|> Just env.messages.noticeOpenedFromCache }
+                                    else setAutoDismissNoticeIfEmpty env.messages.noticeOpenedFromCache opened
                         for_ mHistoryMode (\ mode -> syncBrowserUrl mode (RouteDocument effectiveDoc.id))
                         syncEditorForOpen False
                     (Just uid, _) | Just ps <- mPending, ps.ownerId == uid -> do
@@ -7403,7 +7548,7 @@ updateClientCore env action = case action of
                                 opened = applyDocumentLoaded env.messages docId (Right fallbackDoc) s
                             in  if isAutoOpen
                                     then opened
-                                    else opened { statusNotice = opened.statusNotice <|> Just env.messages.noticeOpenedFromCache }
+                                    else setAutoDismissNoticeIfEmpty env.messages.noticeOpenedFromCache opened
                         for_ mHistoryMode (\ mode -> syncBrowserUrl mode (RouteDocument fallbackDoc.id))
                         syncEditorForOpen False
                     _ -> case mFallbackErr of
@@ -7465,7 +7610,7 @@ updateClientCore env action = case action of
                         modify (\ s -> s { pendingNavAfterSave = Nothing })
                         unless (isCurrentDocumentDirty stAfter) $ case nav of
                             NavImportDocument ->
-                                modify (\ s -> s { statusNotice = Just env.messages.noticeSavedRetryImport })
+                                modify (setStickyNotice env.messages.noticeSavedRetryImport)
                             _ -> executeNavigation nav
                     _ -> pure ()
             Left errMsg ->
@@ -7618,11 +7763,8 @@ updateClientCore env action = case action of
                             , failedOfflineWriteDocIds = maybe id Set.delete mOldId (Set.delete newDocId s.failedOfflineWriteDocIds)
                             , pendingSaveRollbacks     = maybe id Map.delete mOldId (Map.delete newDocId s.pendingSaveRollbacks)
                             , conflictWriteRollbacks   = maybe id Map.delete mOldId (Map.delete newDocId s.conflictWriteRollbacks)
-                            , statusNotice             =
-                                if isDirtySelected
-                                    then Just env.messages.noticeOtherTabUpdated
-                                    else s.statusNotice
                             }
+                            & (if isDirtySelected then setStickyNotice env.messages.noticeOtherTabUpdated else id)
                 for_ mOldId $ \ oldId ->
                     io_ (env.offlineStore.renameCursorPosition uid oldId newDocId)
                 when promotedSelected $
@@ -7739,11 +7881,8 @@ updateClientCore env action = case action of
                             , editorStats              = if shouldClearLocalSelected then emptyEditorStats else s.editorStats
                             , extensionsPanelOpen      = not shouldClearLocalSelected && s.extensionsPanelOpen
                             , mobilePane               = if shouldClearLocalSelected then PaneList else s.mobilePane
-                            , statusNotice             =
-                                if matchSelected
-                                    then Just env.messages.noticeOtherTabDeleted
-                                    else s.statusNotice
                             }
+                            & (if matchSelected then setStickyNotice env.messages.noticeOtherTabDeleted else id)
                     in  if base.isServingOfflineCache || base.networkStatus == NetworkOffline || isNothing (currentAuthSession base)
                             then
                                 let activeSummaries :: [DocumentSummary]
@@ -7788,7 +7927,7 @@ updateClientCore env action = case action of
                     Right doc -> do
                         cacheDocumentLocally doc
                         if isCurrentDocumentDirty st || st.hasPendingEditorBody || isJust st.savingDocument
-                            then modify (\ s -> s { statusNotice = Just env.messages.noticeOtherTabUpdated })
+                            then modify (setStickyNotice env.messages.noticeOtherTabUpdated)
                             else do
                                 let bodyUnchanged :: Bool
                                     bodyUnchanged =
@@ -7817,8 +7956,8 @@ updateClientCore env action = case action of
                             , cursorPositions     = Map.delete docId s.cursorPositions
                             , extensionsPanelOpen = False
                             , mobilePane          = PaneList
-                            , statusNotice        = Just env.messages.noticeOtherTabDeleted
                             }
+                            & setStickyNotice env.messages.noticeOtherTabDeleted
                         for_ (currentUserId st) (\ uid -> io_ (env.offlineStore.deleteCursorPosition uid docId))
                         io_ (env.sendEditorCmd CmdResetEditor)
                         syncBrowserUrl HistoryReplace RouteHome
@@ -8120,8 +8259,8 @@ updateClientCore env action = case action of
                                     let nextSkipped :: Set DocumentId
                                         nextSkipped = Set.delete docId (Set.delete doc.id s.syncSkippedDocIds)
                                     in  if Set.null nextSkipped then Nothing else s.lastError
-                                , statusNotice       = if Map.null nextPending then Just env.messages.noticeSyncCompleted else s.statusNotice
                                 }
+                                & (if Map.null nextPending then setAutoDismissNotice env.messages.noticeSyncCompleted else id)
                     cacheDocumentLocally doc
                     stPostSync <- get
                     let mMigratedDraft :: Maybe StoredDraft
@@ -8312,12 +8451,11 @@ updateClientCore env action = case action of
                         { pendingListReloadAfterCreate = False
                         }
                 in  case eDoc of
-                        Right _ -> base
+                        Right _ -> setAutoDismissNotice env.messages.noticeConflictRecovered base
                             { syncConflicts          = Map.delete oldDocId base.syncConflicts
                             , conflictWriteRollbacks = Map.delete oldDocId base.conflictWriteRollbacks
                             , storedDrafts           = Map.delete oldDocId base.storedDrafts
                             , filterState            = if shouldReloadList then defaultFilterState else base.filterState
-                            , statusNotice           = Just env.messages.noticeConflictRecovered
                             }
                         Left _ -> base
             syncEditorFromCurrentState False
@@ -8355,8 +8493,8 @@ updateClientCore env action = case action of
                 Just (MergeLoading _ mid) | mid == docId      -> Nothing
                 Just (MergeReady ms)      | ms.docId == docId -> Nothing
                 other                                         -> other
-            , statusNotice  = Just env.messages.noticeConflictDismissed
             }
+            & setAutoDismissNotice env.messages.noticeConflictDismissed
         for_ (currentUserId st) $ \ uid ->
             io_ $ do
                 env.offlineStore.deleteSyncConflict uid docId
@@ -8556,8 +8694,8 @@ updateClientCore env action = case action of
                                 , canUndo            = not shouldOpenOrSync && s.canUndo
                                 , canRedo            = not shouldOpenOrSync && s.canRedo
                                 , lastError          = Nothing
-                                , statusNotice       = Just env.messages.noticeMergeSaved
                                 }
+                                & setAutoDismissNotice env.messages.noticeMergeSaved
                     cacheDocumentLocally doc
                     stAfter <- get
                     for_ (currentUserId stAfter) $ \ uid ->
@@ -8668,10 +8806,9 @@ updateClientCore env action = case action of
                                     , expandedCleanRegions  = Set.empty
                                     , lastJumpedConflictIdx = Nothing
                                     }
-                            modify $ \ s -> s
+                            modify $ \ s -> setStickyNotice env.messages.noticeMergeReloaded s
                                 { conflictMerge = Just (MergeReady nextSession)
                                 , lastError     = Nothing
-                                , statusNotice  = Just env.messages.noticeMergeReloaded
                                 }
                 (Just (MergeReady prevMs), Left err) | prevMs.docId == docId ->
                     modify $ \ s -> s
@@ -8751,6 +8888,12 @@ updateClientCore env action = case action of
         modify dismissError
     DismissNotice ->
         modify dismissNotice
+    NoticeAutoDismissExpired seqNo ->
+        modify (expireNoticeIfMatches seqNo)
+    PauseNoticeAutoDismiss ->
+        modify (setNoticePaused True)
+    ResumeNoticeAutoDismiss ->
+        modify (setNoticePaused False)
     ToggleAccountSettings ->
         modify $ \ s ->
             if s.accountSettings.accountModalOpen
@@ -8820,8 +8963,8 @@ updateClientCore env action = case action of
                                     , accountDisplayNameInput = maybe "" toText updatedProfile.displayName
                                     , panelError              = Nothing
                                     }
-                                , statusNotice    = Just env.messages.noticeProfileUpdated
                                 }
+                                & setAutoDismissNotice env.messages.noticeProfileUpdated
                     stAfterProfile <- get
                     cacheAuthProfileLocally updatedProfile (currentAuthSession stAfterProfile >>= (.sessionExpiresAt))
     InputCurrentPassword raw ->
@@ -8894,8 +9037,8 @@ updateClientCore env action = case action of
                                     , newPasswordConfirmInput = ""
                                     , panelError              = Nothing
                                     }
-                                , statusNotice    = Just env.messages.noticePasswordChanged
                                 }
+                                & setAutoDismissNotice env.messages.noticePasswordChanged
                             cacheAuthProfileLocally newSession.user newSession.sessionExpiresAt
     RequestRevokeAllSessions ->
         modify $ \ s ->
@@ -8931,7 +9074,7 @@ updateClientCore env action = case action of
                         }
                 Right _ -> do
                     stCur <- get
-                    finalizeLocalLogout (currentUserId stCur) env.messages.noticeAllSessionsRevoked
+                    finalizeLocalLogout (currentUserId stCur) NoticeAutoDismiss env.messages.noticeAllSessionsRevoked
     TabBecameVisible -> do
         st <- get
         case st.authState of
@@ -9073,7 +9216,7 @@ updateClientCore env action = case action of
                                         , openingHistoryMode  = mHistoryMode
                                         , openingFromDeepLink = isDeepLink
                                         })
-                            in  opened { statusNotice = opened.statusNotice <|> Just env.messages.noticeOpenedFromCache }
+                            in  setAutoDismissNoticeIfEmpty env.messages.noticeOpenedFromCache opened
                         for_ mHistoryMode (\ mode -> syncBrowserUrl mode (RouteDocument effectiveDoc.id))
                         syncEditorForOpen False
                     _ | preferLocal, Just uid <- currentUserId st -> do
@@ -9322,8 +9465,8 @@ updateClientCore env action = case action of
                         other                       -> other
                     , mobilePane         = if wasSelected then PaneList else s.mobilePane
                     , lastError          = Nothing
-                    , statusNotice       = Just env.messages.noticeLocalDocDiscarded
                     }
+                    & setAutoDismissNotice env.messages.noticeLocalDocDiscarded
         for_ (currentUserId stBefore) $ \ uid ->
             io_ $ do
                 env.offlineStore.deleteCachedDocument uid docId
@@ -9713,8 +9856,8 @@ updateClientCore env action = case action of
                 AuthOfflineCached{} -> True
                 _                   -> False
 
-    finalizeLocalLogout :: Maybe UserId -> Text -> Effect () () ClientState ClientAction
-    finalizeLocalLogout mPrevUid noticeMsg = do
+    finalizeLocalLogout :: Maybe UserId -> NoticePersistence -> Text -> Effect () () ClientState ClientAction
+    finalizeLocalLogout mPrevUid persist noticeMsg = do
         stCur <- get
         maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) stCur.bulkExportHandle
         releaseSyncLockIfHeld
@@ -9722,7 +9865,7 @@ updateClientCore env action = case action of
             (resetWorkspaceForUnauthenticated
                 emptyAuthFormState
                 Nothing
-                (Just noticeMsg)
+                (Just (persist, noticeMsg))
                 s)
                 { pendingDeepLinkDocId = Nothing
                 }
@@ -9809,8 +9952,8 @@ updateClientCore env action = case action of
                 , commandPaletteQuery = ""
                 , exportModalOpen     = False
                 , mobilePane          = PaneList
-                , statusNotice       = Nothing
                 }
+                & clearAutoDismissNotice
             io_ (env.sendEditorCmd CmdResetEditor)
             syncBrowserUrl HistoryPush RouteHome
             reloadDocumentsForCurrentFilter
@@ -9819,7 +9962,7 @@ updateClientCore env action = case action of
             modify $ \ s ->
                 let resetDraft :: EditorDraft
                     resetDraft = maybe emptyEditorDraft draftFromDocument s.selectedDocument
-                in  clearDirtyFlags s
+                in  clearAutoDismissNotice $ clearDirtyFlags s
                         { draft                = resetDraft
                         , draftSyncState       = DraftSyncIdle
                         , restoredDraftDocId   = Nothing
@@ -9833,7 +9976,6 @@ updateClientCore env action = case action of
                         , exportModalOpen      = False
                         , pendingDeepLinkDocId = Nothing
                         , mobilePane           = PaneList
-                        , statusNotice         = Nothing
                         }
             syncBrowserUrl HistoryPush RouteHome
             syncEditorFromCurrentState True
@@ -10210,8 +10352,8 @@ updateClientCore env action = case action of
                             , restoredDraftDocId   = if not isSameSelected || stillDirty then s.restoredDraftDocId else Nothing
                             , staleDraftPrompt     = if isSameSelected then Nothing else s.staleDraftPrompt
                             , lastError            = Nothing
-                            , statusNotice         = Just env.messages.noticeSavedOffline
                             }
+                            & setAutoDismissNotice env.messages.noticeSavedOffline
                         io $ do
                             now <- env.getCurrentUtcTime
                             let storedPending :: PendingSyncSave
@@ -10808,10 +10950,11 @@ updateClientCore env action = case action of
 -- CSRF トークンを持たない 'AuthOfflineCached' 状態とし、オフラインキャッシュ一覧表示モードを有効化する。
 resetWorkspaceForOfflineCached ::
        UserProfile
-    -> Maybe Text
+    -> Maybe (NoticePersistence, Text)
     -> ClientState
     -> ClientState
-resetWorkspaceForOfflineCached profile mNotice state = state
+resetWorkspaceForOfflineCached profile mNotice state =
+    setMaybeNotice mNotice state
     { authState                    = AuthOfflineCached profile
     , authSessionSeq               = state.authSessionSeq + 1
     , isLoggingOut                 = False
@@ -10915,15 +11058,15 @@ resetWorkspaceForOfflineCached profile mNotice state = state
     , confirmPermanentDelete       = Nothing
     , lastError                    = state.pendingRouteError
     , pendingRouteError            = Nothing
-    , statusNotice                 = mNotice
     }
 
 resetWorkspaceForAuthenticated ::
        AuthSessionResponse
-    -> Maybe Text
+    -> Maybe (NoticePersistence, Text)
     -> ClientState
     -> ClientState
-resetWorkspaceForAuthenticated session mNotice state = state
+resetWorkspaceForAuthenticated session mNotice state =
+    setMaybeNotice mNotice state
     { authState                    = AuthAuthenticated session
     , authSessionSeq               = state.authSessionSeq + 1
     , isLoggingOut                 = False
@@ -11026,7 +11169,6 @@ resetWorkspaceForAuthenticated session mNotice state = state
     , confirmPermanentDelete       = Nothing
     , lastError                    = state.pendingRouteError
     , pendingRouteError            = Nothing
-    , statusNotice                 = mNotice
     }
 
 filterDraftsForOwner :: UserId -> [StoredDraft] -> [StoredDraft]
@@ -11386,5 +11528,33 @@ mkClientComponent env renderView =
             , viewportCompactSub ViewportCompactChanged
             , coarsePointerSub CoarsePointerChanged
             , popStateSub BrowserPopState
+            , Ffi.noticeEventsSub NoticeAutoDismissExpired
             ]
         }
+
+-- | 'ClientState.statusNotice' の遷移に応じて自動消去トーストタイマーを同期する。
+syncNoticeTimerForTransition ::
+       NoticeTimerClient
+    -> Maybe StatusNotice
+    -> Maybe StatusNotice
+    -> Effect () () ClientState ClientAction
+syncNoticeTimerForTransition timerClient mPrev mNext = case (mPrev, mNext) of
+    (_, Just nextN)
+        | nextN.persistence == NoticeAutoDismiss ->
+            case mPrev of
+                Just prevN
+                    | prevN.persistence == NoticeAutoDismiss
+                    , prevN.noticeSeq == nextN.noticeSeq ->
+                    if not prevN.isPaused && nextN.isPaused
+                        then io_ (timerClient.pauseTimer nextN.noticeSeq)
+                        else when (prevN.isPaused && not nextN.isPaused) $
+                            io_ (timerClient.resumeTimer nextN.noticeSeq)
+                _ ->
+                    if nextN.isPaused
+                        then io_ timerClient.cancelTimer
+                        else io_ (timerClient.startTimer nextN.noticeSeq defaultNoticeAutoDismissMs)
+    (Just prevN, _)
+        | prevN.persistence == NoticeAutoDismiss ->
+            io_ timerClient.cancelTimer
+    _ ->
+        pure ()

@@ -269,6 +269,11 @@ body {
 .tt-state-saved {
   background: var(--tt-ok-bg);
   color: var(--tt-ok-text);
+  transition: background-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.tt-state-saved-recent {
+  box-shadow: 0 0 0 2px var(--tt-ok-border);
 }
 
 .tt-badge-error {
@@ -386,12 +391,6 @@ body {
   border-bottom: 1px solid var(--tt-err-border);
 }
 
-.tt-banner-notice {
-  background: var(--tt-ok-bg);
-  color: var(--tt-ok-text);
-  border-bottom: 1px solid var(--tt-ok-border);
-}
-
 .tt-banner-warn {
   background: var(--tt-warn-bg);
   color: var(--tt-warn-text);
@@ -414,6 +413,143 @@ body {
 
 .tt-banner-text {
   word-break: break-word;
+}
+
+/* Floating Notice Toast (layout-neutral) */
+.tt-toast-region {
+  position: fixed;
+  right: calc(1rem + env(safe-area-inset-right, 0px));
+  bottom: calc(2.75rem + env(safe-area-inset-bottom, 0px));
+  left: auto;
+  top: auto;
+  z-index: 60;
+  display: flex;
+  justify-content: flex-end;
+  max-width: min(26rem, calc(100vw - 2rem));
+  pointer-events: none;
+}
+
+.tt-toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.55rem 0.65rem 0.55rem 0.9rem;
+  border-radius: 10px;
+  border: 1px solid var(--tt-ok-border);
+  background: var(--tt-ok-bg);
+  color: var(--tt-ok-text);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+  font-size: 0.86rem;
+  line-height: 1.4;
+  cursor: pointer;
+  max-width: 100%;
+  animation: tt-toast-in 160ms ease-out;
+}
+
+.tt-toast-sticky {
+  border-color: var(--tt-warn-border);
+  border-left-width: 4px;
+  background: var(--tt-warn-bg);
+  color: var(--tt-warn-text);
+}
+
+.tt-toast-text {
+  word-break: break-word;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tt-toast-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 1.1rem;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.8;
+  touch-action: manipulation;
+}
+
+.tt-toast-close:hover,
+.tt-toast-close:focus-visible {
+  opacity: 1;
+  background: rgba(0, 0, 0, 0.08);
+}
+
+:root[data-theme="dark"] .tt-toast {
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+:root[data-theme="dark"] .tt-toast-close:hover,
+:root[data-theme="dark"] .tt-toast-close:focus-visible {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+@keyframes tt-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (max-width: 899px) {
+  /* .tt-app already applies transform: translateY(var(--tt-viewport-offset-top)) under [data-vv-offset="true"],
+     so do not add --tt-viewport-offset-top again here (consistent with .tt-modal-backdrop). */
+  .tt-toast-region {
+    top: calc(0.5rem + env(safe-area-inset-top, 0px));
+    right: calc(0.75rem + env(safe-area-inset-right, 0px));
+    left: calc(0.75rem + env(safe-area-inset-left, 0px));
+    bottom: auto;
+    max-width: none;
+    justify-content: center;
+  }
+
+  .tt-toast {
+    min-height: 40px;
+    max-width: min(28rem, 100%);
+    animation: tt-toast-in-top 160ms ease-out;
+  }
+
+  .tt-toast-close {
+    width: 34px;
+    height: 34px;
+    min-width: 34px;
+    min-height: 34px;
+  }
+}
+
+@keyframes tt-toast-in-top {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tt-toast,
+  .tt-state-saved {
+    animation: none;
+    transition: none;
+  }
 }
 
 /* Buttons & Inputs (Mobile-First touch targets) */

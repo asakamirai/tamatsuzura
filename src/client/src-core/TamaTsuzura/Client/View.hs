@@ -44,6 +44,7 @@ import           TamaTsuzura.Client.App
     , MetadataChoice(..)
     , MetadataField(..)
     , MobilePane(..)
+    , NoticePersistence(..)
     , PendingNavigation(..)
     , PendingShortcutConflict(..)
     , RevisionDetailTab(..)
@@ -51,6 +52,7 @@ import           TamaTsuzura.Client.App
     , SearchPanelState(..)
     , ShortcutEditorOp(..)
     , ShortcutEditorState(..)
+    , StatusNotice(..)
     , TagSuggestionItem(..)
     , buildFolderSuggestionItems
     , buildTagSuggestionItems
@@ -187,6 +189,7 @@ viewClient msgs state =
         , viewNotifications msgs state
         , viewMainBody msgs state
         , viewModals msgs state
+        , viewNoticeToast msgs state.statusNotice
         ]
   where
     appClass :: Text
@@ -736,9 +739,6 @@ viewNotifications msgs state =
         ( [ if isJust state.conflictMerge
                 then H.div_ [ HP.class_ "tt-slot-empty" ] []
                 else viewErrorBanner msgs state.lastError
-          , if isJust state.conflictMerge
-                then H.div_ [ HP.class_ "tt-slot-empty" ] []
-                else viewNoticeBanner msgs state.statusNotice
           , viewOfflineCacheBanner msgs state
           ]
             <> case state.authState of
@@ -850,18 +850,51 @@ viewErrorBanner msgs (Just errText) =
             [ text (ms msgs.actionDismissError) ]
         ]
 
-viewNoticeBanner :: UiMessages -> Maybe Text -> View () () ClientState ClientAction
-viewNoticeBanner _ Nothing = H.div_ [ HP.class_ "tt-slot-empty" ] []
-viewNoticeBanner msgs (Just noticeText) =
-    H.div_ [ HP.class_ "tt-banner tt-banner-notice", HP.role_ "status" ]
-        [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms noticeText) ]
-        , H.button_
-            [ HP.type_ "button"
-            , HP.class_ "tt-btn tt-btn-ghost"
-            , HE.onClick DismissNotice
-            ]
-            [ text (ms msgs.actionDismissError) ]
+viewNoticeToast :: UiMessages -> Maybe StatusNotice -> View () () ClientState ClientAction
+viewNoticeToast msgs mNotice =
+    H.div_
+        [ HP.class_ "tt-toast-region"
+        , HP.aria_ "live" "polite"
+        , HP.aria_ "atomic" "true"
         ]
+        (case mNotice of
+            Nothing     -> []
+            Just notice ->
+                let isSticky :: Bool
+                    isSticky = notice.persistence == NoticeSticky
+
+                    toastClass :: Text
+                    toastClass =
+                        if isSticky
+                            then "tt-toast tt-toast-sticky"
+                            else "tt-toast tt-toast-auto"
+
+                    persistenceAttr :: MisoString
+                    persistenceAttr =
+                        if isSticky then "sticky" else "auto"
+                in  [ H.div_
+                        [ HP.class_ (ms toastClass)
+                        , HP.role_ "status"
+                        , textProp "data-toast-persistence" persistenceAttr
+                        , textProp "data-toast-seq" (ms (Txt.pack (show notice.noticeSeq)))
+                        , textProp "data-keep-editor-focus" "true"
+                        , HE.onClick DismissNotice
+                        ]
+                        [ H.span_ [ HP.class_ "tt-toast-text" ] [ text (ms notice.message) ]
+                        -- Click/Enter/Space on the close button bubbles to the parent .tt-toast
+                        -- onClick handler so DismissNotice is dispatched exactly once.
+                        , H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-toast-close"
+                            , HP.aria_ "label" (ms msgs.actionDismissNotice)
+                            , HP.title_ (ms msgs.actionDismissNotice)
+                            , textProp "data-toast-close" "true"
+                            , textProp "data-keep-editor-focus" "true"
+                            ]
+                            [ text "×" ]
+                        ]
+                    ]
+        )
 
 viewListPane :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewListPane msgs state =
@@ -1768,11 +1801,16 @@ viewEditorToolbar msgs state doc
             let saveLabel :: Text
                 saveLabel = if isSaving then msgs.actionSaving else msgs.actionSave
 
+                isJustSaved :: Bool
+                isJustSaved = not isDirty && case state.statusNotice of
+                    Just n  -> n.message == msgs.noticeSaved || n.message == msgs.noticeMergeSaved
+                    Nothing -> False
+
                 stateClass :: Text
-                stateClass =
-                    if isDirty
-                        then "tt-state-pill tt-state-unsaved"
-                        else "tt-state-pill tt-state-saved"
+                stateClass
+                    | isDirty     = "tt-state-pill tt-state-unsaved"
+                    | isJustSaved = "tt-state-pill tt-state-saved tt-state-saved-recent"
+                    | otherwise   = "tt-state-pill tt-state-saved"
 
                 stateLabel :: Text
                 stateLabel =
@@ -3010,7 +3048,7 @@ viewModals msgs state = case state.authState of
                         "tt-btn tt-btn-primary"
             , case state.conflictMerge of
                 Nothing         -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-                Just mergeState -> viewConflictMergeModal msgs state.lastError state.statusNotice mergeState
+                Just mergeState -> viewConflictMergeModal msgs state.lastError mergeState
             , case (state.accountSettings.accountModalOpen, currentAuthSession state) of
                 (True, Just session) -> viewAccountSettingsModal msgs session.user state.accountSettings
                 _                    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
@@ -3825,10 +3863,9 @@ viewAccountSettingsModal msgs userProf acc =
 viewConflictMergeModal ::
        UiMessages
     -> Maybe Text
-    -> Maybe Text
     -> ConflictMergeState
     -> View () () ClientState ClientAction
-viewConflictMergeModal msgs mErr mNotice mergeState =
+viewConflictMergeModal msgs mErr mergeState =
     let isSaving :: Bool
         isSaving = case mergeState of
             MergeReady mSess -> mSess.isSavingMerge
@@ -3880,7 +3917,6 @@ viewConflictMergeModal msgs mErr mNotice mergeState =
                         [ H.h2_ [ HP.class_ "tt-modal-title" ]
                             [ text (ms (msgs.mergeModalTitle <> " — " <> displayTitle msgs mSess.localSave.title)) ]
                         , viewErrorBanner msgs mErr
-                        , viewNoticeBanner msgs mNotice
                         , H.div_ [ HP.class_ "tt-merge-summary" ]
                             [ H.span_ []
                                 [ text (ms ("BASE r" <> toText mSess.baseRevision <> " / SERVER r" <> toText mSess.serverDocument.revision <> " — " <> summaryText)) ]
