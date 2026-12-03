@@ -99,6 +99,7 @@ import           TamaTsuzura.Client.OfflineSync
     , isLocalDocumentId
     , isMergeableConflict
     )
+import           TamaTsuzura.Client.Routing      (AppRoute(..), formatAppRoute)
 import           TamaTsuzura.Client.Shortcuts
     ( CustomShortcutMap
     , ShortcutEntry(..)
@@ -1171,31 +1172,61 @@ viewDocumentListBody msgs state
 viewDocumentRow :: UiMessages -> ClientState -> DocumentSummary -> View () () ClientState ClientAction
 viewDocumentRow msgs state summary =
     H.li_ [ HP.class_ (ms rowClass) ]
-        [ H.button_
-            [ HP.type_ "button"
-            , HP.class_ "tt-doc-select-btn"
-            , HE.onClick (RequestOpenDocument summary.id)
-            ]
-            [ H.div_ [ HP.class_ "tt-doc-title" ]
-                [ text (ms (displayTitle msgs summary.title)) ]
-            , H.div_ [ HP.class_ "tt-doc-meta" ]
-                ( [ H.span_ [ HP.class_ "tt-doc-format" ]
-                        [ text (ms (formatDocumentFormat msgs summary.format)) ]
-                  ]
-                    <> draftIndicator
-                    <> syncRowBadges
-                    <> folderBadge summary.folder
-                    <> [ H.span_ [ HP.class_ "tt-doc-updated" ]
-                            [ text (ms (formatLocalTimestamp state.tzOffsetMinutes summary.updatedAt)) ]
-                       ]
-                )
-            , viewRowTags summary
-            ]
+        [ rowTrigger
         , if isSummaryTrashed summary
             then viewTrashQuickActions msgs state summary.id
             else H.div_ [ HP.class_ "tt-slot-empty" ] []
         ]
   where
+    rowTrigger :: View () () ClientState ClientAction
+    rowTrigger
+        | isLocalDocumentId summary.id =
+            -- オフライン未同期の仮 ID (local-*) はオンライン復帰時の正規 ID 昇格で失効するため、
+            -- 昇格完了まではボタンを維持し、正規 ID 確定後に自動でディープリンク <a> へ切り替える。
+            H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ "tt-doc-select-btn"
+                  ]
+                    <> currentAttrs
+                    <> [ HE.onClick (RequestOpenDocument summary.id) ]
+                )
+                rowContent
+        | otherwise =
+            -- Miso 1.15 の diffProps は "draggable" in node のため DOM プロパティ代入を行う。
+            -- 文字列 "false" は JS truthy 変換で draggable=true になるため必ず boolProp False を渡す。
+            H.a_
+                ( [ HP.href_ (ms (formatAppRoute state.appBasePath (RouteDocument summary.id)))
+                  , HP.class_ "tt-doc-select-btn"
+                  , boolProp "draggable" False
+                  ]
+                    <> currentAttrs
+                    <> [ HE.onClick (RequestOpenDocument summary.id) ]
+                )
+                rowContent
+
+    rowContent :: [View () () ClientState ClientAction]
+    rowContent =
+        [ H.div_ [ HP.class_ "tt-doc-title" ]
+            [ text (ms (displayTitle msgs summary.title)) ]
+        , H.div_ [ HP.class_ "tt-doc-meta" ]
+            ( [ H.span_ [ HP.class_ "tt-doc-format" ]
+                    [ text (ms (formatDocumentFormat msgs summary.format)) ]
+              ]
+                <> draftIndicator
+                <> syncRowBadges
+                <> folderBadge summary.folder
+                <> [ H.span_ [ HP.class_ "tt-doc-updated" ]
+                        [ text (ms (formatLocalTimestamp state.tzOffsetMinutes summary.updatedAt)) ]
+                   ]
+            )
+        , viewRowTags summary
+        ]
+
+    currentAttrs :: [Attribute ClientState ClientAction]
+    currentAttrs
+        | isSelected = [ HP.aria_ "current" "page" ]
+        | otherwise  = []
+
     isSelected :: Bool
     isSelected = fmap (.id) state.selectedDocument == Just summary.id
 

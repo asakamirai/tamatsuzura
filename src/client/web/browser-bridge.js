@@ -180,6 +180,60 @@ function applyDisplaySettingsToDom(settings) {
   updateThemeColorMeta(normalized.theme);
 }
 
+// Classify a click on a document-list anchor (`a.tt-doc-select-btn[href]`):
+// - "spa": unmodified primary click -> prevent full-page navigation so Miso handles SPA open
+// - "native": modified or non-primary click -> let browser open new tab/window and stop propagation
+//   so Miso's body delegator does not fire RequestOpenDocument in the source tab
+// - "ignore": already prevented or explicit target/download link -> do not interfere
+function classifyDocumentLinkClick(event, anchor) {
+  if (!event || !anchor || event.defaultPrevented) {
+    return "ignore";
+  }
+  const targetAttr = typeof anchor.getAttribute === "function"
+    ? (anchor.getAttribute("target") || "").trim().toLowerCase()
+    : "";
+  if (targetAttr && targetAttr !== "_self") {
+    return "ignore";
+  }
+  if (typeof anchor.hasAttribute === "function" && anchor.hasAttribute("download")) {
+    return "ignore";
+  }
+  const isModified = Boolean(event.ctrlKey || event.metaKey || event.shiftKey || event.altKey);
+  const isPrimaryButton = event.button === undefined || event.button === 0;
+  if (!isPrimaryButton || isModified) {
+    return "native";
+  }
+  return "spa";
+}
+
+function findDocumentListAnchor(target) {
+  if (!target) {
+    return null;
+  }
+  const el = typeof target.closest === "function" ? target : target.parentElement;
+  if (!el || typeof el.closest !== "function") {
+    return null;
+  }
+  return el.closest("a.tt-doc-select-btn[href]");
+}
+
+function handleDocumentListLinkClick(event) {
+  const anchor = findDocumentListAnchor(event && event.target);
+  if (!anchor) {
+    return;
+  }
+  const decision = classifyDocumentLinkClick(event, anchor);
+  if (decision === "spa") {
+    if (typeof event.preventDefault === "function") {
+      event.preventDefault();
+    }
+  } else if (decision === "native") {
+    if (typeof event.stopPropagation === "function") {
+      event.stopPropagation();
+    }
+  }
+}
+
 function initMobileViewportAndFocusBridge() {
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
     try {
@@ -387,6 +441,10 @@ function initMobileViewportAndFocusBridge() {
       },
       true
     );
+
+    // Preserve SPA navigation on unmodified primary clicks for document-list links while
+    // allowing Ctrl/Cmd/Shift/middle-click to open a new tab without switching the source tab.
+    document.addEventListener("click", handleDocumentListLinkClick, true);
 
     // Modal Escape close, Tab focus trap, and Command Palette Arrow/Enter keyboard navigation
     const FOCUSABLE_SELECTOR = [
@@ -2957,7 +3015,9 @@ export {
   TamaTsuzuraDraftStorageBridge,
   TamaTsuzuraOfflineStoreBridge,
   USER_EXT_PREFS_STORE,
+  classifyDocumentLinkClick,
   compositeDocKey,
+  handleDocumentListLinkClick,
   normalizeCompositeStoreRecord,
   openTamatsuzuraDb,
   resetSharedDbStateForTest,

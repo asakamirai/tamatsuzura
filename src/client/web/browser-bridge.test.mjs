@@ -15,6 +15,8 @@ import {
   TamaTsuzuraDraftStorageBridge,
   TamaTsuzuraOfflineStoreBridge,
   USER_EXT_PREFS_STORE,
+  classifyDocumentLinkClick,
+  handleDocumentListLinkClick,
   resetSharedDbStateForTest,
 } from "./browser-bridge.js";
 
@@ -685,5 +687,109 @@ describe("M33 Phase 1: browser-bridge IndexedDB composite keys, migration, and d
     assert.equal(JSON.parse(await offlineBridge.listCursorPositions("user-alice")).items.length, 0);
     // Existing IndexedDB cached_docs untouched by cancelPendingLocalWrites
     assert.notEqual(JSON.parse(await offlineBridge.getCachedDocument("user-alice", "doc-keep")).item, null);
+  });
+});
+
+describe("M34 Phase 2: Document list link capture click classification", () => {
+  function makeAnchor({ target = "", download = false } = {}) {
+    return {
+      getAttribute(name) {
+        return name === "target" ? target : null;
+      },
+      hasAttribute(name) {
+        return name === "download" ? download : false;
+      },
+      closest(selector) {
+        return selector === "a.tt-doc-select-btn[href]" ? this : null;
+      },
+    };
+  }
+
+  function makeClickEvent(overrides = {}) {
+    const calls = { preventDefault: 0, stopPropagation: 0 };
+    const event = {
+      button: 0,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+      defaultPrevented: false,
+      preventDefault() {
+        calls.preventDefault += 1;
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {
+        calls.stopPropagation += 1;
+      },
+      ...overrides,
+    };
+    return { event, calls };
+  }
+
+  it("classifies unmodified primary clicks as spa and modified/non-primary clicks as native", () => {
+    const anchor = makeAnchor();
+    assert.equal(classifyDocumentLinkClick(makeClickEvent().event, anchor), "spa");
+    assert.equal(classifyDocumentLinkClick(makeClickEvent({ button: undefined }).event, anchor), "spa");
+
+    assert.equal(classifyDocumentLinkClick(makeClickEvent({ ctrlKey: true }).event, anchor), "native");
+    assert.equal(classifyDocumentLinkClick(makeClickEvent({ metaKey: true }).event, anchor), "native");
+    assert.equal(classifyDocumentLinkClick(makeClickEvent({ shiftKey: true }).event, anchor), "native");
+    assert.equal(classifyDocumentLinkClick(makeClickEvent({ altKey: true }).event, anchor), "native");
+    assert.equal(classifyDocumentLinkClick(makeClickEvent({ button: 1 }).event, anchor), "native");
+    assert.equal(classifyDocumentLinkClick(makeClickEvent({ button: 2 }).event, anchor), "native");
+  });
+
+  it("ignores already-prevented events, explicit target != _self, download links, and null inputs", () => {
+    const anchor = makeAnchor();
+    assert.equal(classifyDocumentLinkClick(makeClickEvent({ defaultPrevented: true }).event, anchor), "ignore");
+    assert.equal(classifyDocumentLinkClick(makeClickEvent().event, makeAnchor({ target: "_blank" })), "ignore");
+    assert.equal(classifyDocumentLinkClick(makeClickEvent().event, makeAnchor({ target: "_self" })), "spa");
+    assert.equal(classifyDocumentLinkClick(makeClickEvent().event, makeAnchor({ download: true })), "ignore");
+    assert.equal(classifyDocumentLinkClick(null, anchor), "ignore");
+    assert.equal(classifyDocumentLinkClick(makeClickEvent().event, null), "ignore");
+  });
+
+  it("calls preventDefault only on spa clicks and stopPropagation only on native clicks, including text-node targets", () => {
+    const anchor = makeAnchor();
+    const childEl = {
+      closest(selector) {
+        return selector === "a.tt-doc-select-btn[href]" ? anchor : null;
+      },
+    };
+    const textNode = { parentElement: childEl };
+
+    // Unmodified primary click on child element -> preventDefault only, bubbles to Miso
+    const spaChild = makeClickEvent({ target: childEl });
+    handleDocumentListLinkClick(spaChild.event);
+    assert.deepEqual(spaChild.calls, { preventDefault: 1, stopPropagation: 0 });
+
+    // Unmodified primary click on Text node -> normalized via parentElement
+    const spaText = makeClickEvent({ target: textNode });
+    handleDocumentListLinkClick(spaText.event);
+    assert.deepEqual(spaText.calls, { preventDefault: 1, stopPropagation: 0 });
+
+    // Ctrl/Cmd/Shift/middle click -> stopPropagation only so source tab stays unchanged while browser opens new tab
+    for (const override of [{ ctrlKey: true }, { metaKey: true }, { shiftKey: true }, { button: 1 }]) {
+      const nativeClick = makeClickEvent({ target: childEl, ...override });
+      handleDocumentListLinkClick(nativeClick.event);
+      assert.deepEqual(nativeClick.calls, { preventDefault: 0, stopPropagation: 1 });
+    }
+
+    // Non-matching element (e.g. local-* <button> or unrelated link) -> untouched
+    const nonMatching = makeClickEvent({
+      target: {
+        closest() {
+          return null;
+        },
+      },
+    });
+    handleDocumentListLinkClick(nonMatching.event);
+    assert.deepEqual(nonMatching.calls, { preventDefault: 0, stopPropagation: 0 });
+
+    // Explicit target="_blank" link -> untouched
+    const blankAnchor = makeAnchor({ target: "_blank" });
+    const blankClick = makeClickEvent({ target: blankAnchor });
+    handleDocumentListLinkClick(blankClick.event);
+    assert.deepEqual(blankClick.calls, { preventDefault: 0, stopPropagation: 0 });
   });
 });

@@ -691,10 +691,26 @@ body {
   gap: 0.25rem;
   color: inherit;
   font-family: inherit;
+  font-size: inherit;
+  line-height: 1.4;
+  text-decoration: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.tt-doc-select-btn:visited {
+  color: inherit;
 }
 
 .tt-doc-select-btn:hover {
   background: var(--tt-surface-subtle);
+}
+
+.tt-doc-select-btn:focus-visible {
+  outline: 2px solid var(--tt-primary-text);
+  outline-offset: -2px;
+  border-radius: calc(var(--tt-radius) - 1px);
 }
 
 .tt-doc-title {

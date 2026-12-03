@@ -22,6 +22,7 @@ import qualified Data.Text                            as Txt
 import qualified Data.Text.Encoding                   as TxtEnc
 import           Data.Time.Calendar                   (fromGregorian)
 import           Data.Time.Clock                      (UTCTime(..), addUTCTime, secondsToDiffTime)
+import           Miso                                 (Component(..))
 import           Miso.DSL                             (jsNull)
 import           Miso.Effect                          (Schedule(..), mkComponentInfo, runEffect)
 import           Miso.Html.Render                     (toHtmlWith)
@@ -173,6 +174,7 @@ import           TamaTsuzura.Client.App
     , defaultPreviewRenderLimit
     , defaultRevBodyDisplayLimit
     , mergeDraftAfterSave
+    , mkClientComponent
     , nextEditorViewModeForToggle
     , parseDisplayNameInput
     , parseFolderInput
@@ -12306,6 +12308,93 @@ spec = do
             sRevalSwitch.authState `shouldBe` AuthAuthenticated bobSession
             readIORef draftCtxLogRef >>= (`shouldSatisfy` elem Nothing)
             readIORef cursorCtxLogRef >>= (`shouldSatisfy` elem Nothing)
+
+    describe "M34 Phase 2: Document list link rendering, AppBasePath sync, and local-* button retention" $ do
+        it "renders synced active and trashed documents as deep-link anchors while keeping local-* docs as buttons" $ do
+            stBase    <- mkAuthenticatedState
+            activeDoc <- mkSampleDocument "doc-link-1" "通常文書A"
+            otherDoc  <- mkSampleDocument "doc-link-2" "通常文書B"
+            trashDoc  <- withDocDeletedAt (Just sampleLaterUtcTime) <$> mkSampleDocument "doc-trash-1" "ゴミ箱文書"
+            localDoc  <- mkSampleDocument "local-1763631000000000-1" "オフライン新規文書"
+
+            let stActive :: ClientState
+                stActive = stBase
+                    { documentSummaries = [toDocumentSummary activeDoc, toDocumentSummary otherDoc, toDocumentSummary localDoc]
+                    , totalDocuments    = 3
+                    , selectedDocument  = Just activeDoc
+                    , draft             = draftFromDocument activeDoc
+                    }
+                htmlActive :: Text
+                htmlActive = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stActive (viewClient jaMessages stActive)))
+
+            htmlActive `shouldSatisfy` Txt.isInfixOf "<a href=\"/documents/doc-link-1\" class=\"tt-doc-select-btn\" draggable=\"false\" aria-current=\"page\" >"
+            htmlActive `shouldSatisfy` Txt.isInfixOf "<a href=\"/documents/doc-link-2\" class=\"tt-doc-select-btn\" draggable=\"false\" >"
+            htmlActive `shouldSatisfy` (not . Txt.isInfixOf "/documents/local-1763631000000000-1")
+            htmlActive `shouldSatisfy` Txt.isInfixOf "<button type=\"button\" class=\"tt-doc-select-btn\" ><div class=\"tt-doc-title\">オフライン新規文書"
+
+            let stLocalSelected :: ClientState
+                stLocalSelected = stActive
+                    { selectedDocument = Just localDoc
+                    , draft            = draftFromDocument localDoc
+                    }
+                htmlLocalSelected :: Text
+                htmlLocalSelected = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stLocalSelected (viewClient jaMessages stLocalSelected)))
+
+            htmlLocalSelected `shouldSatisfy` Txt.isInfixOf "<button type=\"button\" class=\"tt-doc-select-btn\" aria-current=\"page\" ><div class=\"tt-doc-title\">オフライン新規文書"
+            htmlLocalSelected `shouldSatisfy` Txt.isInfixOf "<a href=\"/documents/doc-link-1\" class=\"tt-doc-select-btn\" draggable=\"false\" >"
+
+            let stTrash :: ClientState
+                stTrash = stBase
+                    { filterState       = withFilterStatus StatusTrashed stBase.filterState
+                    , documentSummaries = [toDocumentSummary trashDoc]
+                    , totalDocuments    = 1
+                    }
+                htmlTrash :: Text
+                htmlTrash = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stTrash (viewClient jaMessages stTrash)))
+
+            htmlTrash `shouldSatisfy` Txt.isInfixOf "<a href=\"/documents/doc-trash-1\" class=\"tt-doc-select-btn\" draggable=\"false\" >"
+            htmlTrash `shouldSatisfy` Txt.isInfixOf "tt-doc-row-actions"
+            htmlTrash `shouldSatisfy` Txt.isInfixOf jaMessages.actionRestore
+            htmlTrash `shouldSatisfy` Txt.isInfixOf jaMessages.actionPermanentDelete
+
+        it "propagates subdirectory AppBasePath via mkClientComponent and Initialize into rendered document list links" $ do
+            session <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            subDoc  <- mkSampleDocument "doc-sub-1" "サブディレクトリ文書"
+            let subBase :: AppBasePath
+                subBase = resolveAppBasePath "/editor" "" "/editor/"
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodGet, "/api/health")  -> pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
+                    (MethodGet, "/api/auth/me") -> pure (Right (mkHttpResponse 200 (encodeStrict session)))
+                    (MethodGet, "/api/tags")    -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    (MethodGet, "/api/folders") -> pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                    (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary subDoc] 1))))
+                    _ -> pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let envSub :: ClientEnv
+                envSub = baseEnv
+                    { router = (noopBrowserRouter subBase) { readPathname = pure "/editor/" }
+                    }
+                comp = mkClientComponent envSub viewClient
+                compModel :: ClientState
+                compModel = comp.model
+            compModel.appBasePath `shouldBe` subBase
+
+            (stInit, _) <- runActionQueue envSub [Initialize] (initialClientState bundledExtensions)
+            stInit.appBasePath `shouldBe` subBase
+            let htmlSub :: Text
+                htmlSub = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stInit (viewClient jaMessages stInit)))
+            htmlSub `shouldSatisfy` Txt.isInfixOf "<a href=\"/editor/documents/doc-sub-1\" class=\"tt-doc-select-btn\" draggable=\"false\" >"
+
+            let stAfterLogout :: ClientState
+                stAfterLogout = resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing stInit
+                stAfterOffline :: ClientState
+                stAfterOffline = resetWorkspaceForOfflineCached session.user Nothing stAfterLogout
+            stAfterLogout.appBasePath `shouldBe` subBase
+            stAfterOffline.appBasePath `shouldBe` subBase
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

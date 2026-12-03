@@ -1328,6 +1328,8 @@ data ClientState = ClientState
       -- ^ 現在読み込み中 ('openingDocumentId') の文書オープン成功時に適用する History API 更新モード
     , openingFromDeepLink          :: !Bool
       -- ^ 現在読み込み中の文書オープンがディープリンクまたは @popstate@ 由来か (失敗時にルート URL へ復帰)
+    , appBasePath                  :: !AppBasePath
+      -- ^ 同一オリジンのアプリベースパス (文書一覧リンクの @href@ 生成に利用)
     } deriving (Eq, Show)
 
 -- | クライアント MVU ループで処理するアクション。
@@ -1773,8 +1775,13 @@ data ClientAction
     deriving (Eq, Show)
 
 -- | 拡張一覧のメタデータ・コマンド情報を取り込んで初期クライアント状態を構築する。
+-- アプリベースパスは既定値 ('defaultAppBasePath') を用いる。
 initialClientState :: [Extension] -> ClientState
-initialClientState exts =
+initialClientState = initialClientStateWithBase defaultAppBasePath
+
+-- | 指定されたアプリベースパスと拡張一覧のメタデータ・コマンド情報から初期クライアント状態を構築する。
+initialClientStateWithBase :: AppBasePath -> [Extension] -> ClientState
+initialClientStateWithBase initBasePath exts =
     let catalog :: [ExtensionCatalogEntry]
         catalog = map toCatalogEntry exts
     in  ClientState
@@ -1900,6 +1907,7 @@ initialClientState exts =
             , suppressInitialDraftAutoOpen = False
             , openingHistoryMode           = Nothing
             , openingFromDeepLink          = False
+            , appBasePath                  = initBasePath
             }
   where
     toCatalogEntry :: Extension -> ExtensionCatalogEntry
@@ -4187,7 +4195,7 @@ hasBlockingModalOpen st =
 updateClientCore :: ClientEnv -> ClientAction -> Effect () () ClientState ClientAction
 updateClientCore env action = case action of
     Initialize -> do
-        modify (\ s -> s { initialRoutePending = True })
+        modify (\ s -> s { initialRoutePending = True, appBasePath = env.router.appBasePath })
         io $
             ClientPreferencesLoaded
                 <$> env.offlineStore.getTimezoneOffsetMinutes
@@ -11190,7 +11198,7 @@ mkClientComponent ::
     -> (UiMessages -> ClientState -> View () () ClientState ClientAction)
     -> App ClientState ClientAction
 mkClientComponent env renderView =
-    (component (initialClientState env.extensions) (updateClient env) (renderView env.messages))
+    (component (initialClientStateWithBase env.router.appBasePath env.extensions) (updateClient env) (renderView env.messages))
         { mount = Just Initialize
         , subs  =
             [ editorEventsSub EditorEventReceived
