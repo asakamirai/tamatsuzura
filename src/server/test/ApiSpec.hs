@@ -90,7 +90,9 @@ import           TamaTsuzura.Server.Config
     , envDbPath
     , envHstsIncludeSubDomains
     , envHttps
+    , envMaxSessionsPerUser
     , envPort
+    , envRateLimitIpv6PrefixBits
     , envRequestScheme
     , envScriptName
     , envSessionTtlSeconds
@@ -109,7 +111,11 @@ import           TamaTsuzura.Server.Storage
     , busyTimeoutMsValue
     , defaultStorageConfig
     )
-import           TamaTsuzura.Server.Storage.Auth    (sessionTtlSecondsValue)
+import           TamaTsuzura.Server.Storage.Auth
+    ( ipv6RateLimitPrefixBitsValue
+    , maxSessionsPerUserValue
+    , sessionTtlSecondsValue
+    )
 import           Test.Hspec                         (Spec, describe, expectationFailure, it, shouldBe, shouldSatisfy)
 
 data SessionHeaders = SessionHeaders
@@ -166,6 +172,8 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
         customResolved <- mustRight $ resolveAuthConfig
             [ (envAllowRegistration, "false")
             , (envSessionTtlSeconds, "3600")
+            , (envMaxSessionsPerUser, "12")
+            , (envRateLimitIpv6PrefixBits, "56")
             , (envCookieSecure, "always")
             , (envCookieName, "editor_prod_session")
             , (envTrustProxyHeaders, "true")
@@ -173,12 +181,18 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
             ]
         customResolved.registrationPolicy `shouldBe` RegistrationClosed
         sessionTtlSecondsValue customResolved.sessionTtl `shouldBe` 3600
+        maxSessionsPerUserValue customResolved.maxSessionsPerUser `shouldBe` 12
+        ipv6RateLimitPrefixBitsValue customResolved.rateLimitIpv6PrefixBits `shouldBe` 56
         customResolved.cookieSecureMode `shouldBe` CookieSecureAlways
         cookieNameText customResolved.cookieName `shouldBe` "editor_prod_session"
         customResolved.trustProxyHeaders `shouldBe` True
         customResolved.hstsIncludeSubDomains `shouldBe` True
         defaultAuthConfig.hstsIncludeSubDomains `shouldBe` False
         resolveAuthConfig [(envHstsIncludeSubDomains, "invalid")] `shouldSatisfy` isLeft
+        resolveAuthConfig [(envMaxSessionsPerUser, "0")] `shouldSatisfy` isLeft
+        resolveAuthConfig [(envMaxSessionsPerUser, "1001")] `shouldSatisfy` isLeft
+        resolveAuthConfig [(envRateLimitIpv6PrefixBits, "31")] `shouldSatisfy` isLeft
+        resolveAuthConfig [(envRateLimitIpv6PrefixBits, "129")] `shouldSatisfy` isLeft
 
         neverResolved <- mustRight $ resolveAuthConfig [(envCookieSecure, "never")]
         neverResolved.cookieSecureMode `shouldBe` CookieSecureNever

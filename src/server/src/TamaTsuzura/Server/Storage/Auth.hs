@@ -4,7 +4,7 @@
 {-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Server.Storage.Auth
-    ( -- * セッション有効期間設定
+    ( -- * セッション有効期間・上限・IPv6 レート制限設定
       SessionTtlSeconds
     , minSessionTtlSeconds
     , maxSessionTtlSeconds
@@ -12,6 +12,18 @@ module TamaTsuzura.Server.Storage.Auth
     , mkSessionTtlSeconds
     , sessionTtlSecondsValue
     , sessionTtlDiffTime
+    , MaxSessionsPerUser
+    , minSessionsPerUser
+    , maxSessionsPerUser
+    , defaultMaxSessionsPerUser
+    , mkMaxSessionsPerUser
+    , maxSessionsPerUserValue
+    , Ipv6RateLimitPrefixBits
+    , minIpv6RateLimitPrefixBits
+    , maxIpv6RateLimitPrefixBits
+    , defaultIpv6RateLimitPrefixBits
+    , mkIpv6RateLimitPrefixBits
+    , ipv6RateLimitPrefixBitsValue
       -- * 永続化ドメインレコード
     , StoredUser(..)
     , StoredSession(..)
@@ -29,8 +41,11 @@ module TamaTsuzura.Server.Storage.Auth
       -- * セッション永続化操作 (CGI 完全互換 SQLite バックエンド)
     , createSession
     , createSessionWith
+    , createSessionWithLimit
     , registerUserWithSession
+    , registerUserWithSessionWithLimit
     , rotateLoginSession
+    , rotateLoginSessionWithLimit
     , logoutSession
     , lookupValidSession
     , lookupValidSessionAt
@@ -40,7 +55,9 @@ module TamaTsuzura.Server.Storage.Auth
     , deleteUserSessions
     , purgeExpiredSessions
     , purgeExpiredSessionsAt
-      -- * ブルートフォース防御 (CGI 互換 SQLite レート制限)
+      -- * ブルートフォース・Argon2id DoS 防御 (CGI 互換 SQLite レート制限)
+    , BurstLimitSpec(..)
+    , IpRateLimitReceipt(..)
     , loginRateLimitBackoffSeconds
     , rateLimitBackoffSecondsWithThreshold
     , checkLoginRateLimit
@@ -49,8 +66,12 @@ module TamaTsuzura.Server.Storage.Auth
     , checkRateLimitsAt
     , reserveRateLimits
     , reserveRateLimitsAt
+    , reserveAuthLimits
+    , reserveAuthLimitsAt
     , releaseRateLimitSuccess
     , releaseRateLimitSuccessAt
+    , releaseAuthSuccess
+    , releaseAuthSuccessAt
     , recordLoginFailure
     , recordLoginFailureAt
     , recordRateLimitFailureWithThreshold
@@ -58,13 +79,17 @@ module TamaTsuzura.Server.Storage.Auth
     , clearLoginRateLimit
     , unlockUserRateLimits
     , unlockIpRateLimits
+    , unlockIpRateLimitsWithPrefix
+    , parseCanonicalIp
     , normalizeIpAddress
+    , rateLimitIpBucket
     , purgeExpiredRateLimits
     , purgeExpiredRateLimitsAt
     ) where
 
-import           Control.Monad                     (forM_)
+import           Control.Monad                     (forM_, when)
 import           Data.Bifunctor                    (first)
+import           Data.Bits                         (shiftL, shiftR, (.&.))
 import qualified Data.Char                         as Char
 import           Data.Maybe                        (fromMaybe)
 import           Data.Text                         (Text)
@@ -110,6 +135,7 @@ import           TamaTsuzura.Server.Storage.Schema
     , withReadTransaction
     )
 import           TamaTsuzura.Server.Storage.Types  (StorageError(..))
+import           Text.Read                         (readMaybe)
 
 -- | セッションの有効期間 (秒、'minSessionTtlSeconds'〜'maxSessionTtlSeconds')。
 -- 0 以下や極端に長いセッション寿命による不正状態を型レベルで防ぐためコンストラクタを非公開とする。
@@ -156,6 +182,117 @@ sessionTtlSecondsValue ttl = ttl.unWrap
 -- | 検証済み 'SessionTtlSeconds' を 'NominalDiffTime' へ変換する。
 sessionTtlDiffTime :: SessionTtlSeconds -> NominalDiffTime
 sessionTtlDiffTime ttl = fromIntegral ttl.unWrap
+
+-- | 1 ユーザーあたり同時に保持可能なアクティブセッション数の上限。
+-- Cookie を捨てた反復ログインによる @sessions@ テーブル無制限肥大化を防ぐため型レベルで範囲を強制する。
+newtype MaxSessionsPerUser = MaxSessionsPerUser
+    { unWrap :: Int
+    } deriving (Eq, Ord)
+
+instance ToText MaxSessionsPerUser where
+    toText cap = Txt.pack (show cap.unWrap)
+
+instance Show MaxSessionsPerUser where
+    show = Txt.unpack . toText
+
+-- | ユーザーあたり最大セッション数の下限 (1 件)。
+minSessionsPerUser :: Int
+minSessionsPerUser = 1
+
+-- | ユーザーあたり最大セッション数の上限 (1000 件)。
+maxSessionsPerUser :: Int
+maxSessionsPerUser = 1000
+
+-- | 既定のユーザーあたり最大アクティブセッション数 (30 件)。
+defaultMaxSessionsPerUser :: MaxSessionsPerUser
+defaultMaxSessionsPerUser = MaxSessionsPerUser 30
+
+-- | 許容範囲内であることを検証して 'MaxSessionsPerUser' を構築する。
+mkMaxSessionsPerUser :: Int -> Either Text MaxSessionsPerUser
+mkMaxSessionsPerUser n
+    | n < minSessionsPerUser || n > maxSessionsPerUser =
+        Left
+            ( "Max sessions per user must be between "
+                <> Txt.pack (show minSessionsPerUser)
+                <> " and "
+                <> Txt.pack (show maxSessionsPerUser)
+                <> ", got "
+                <> Txt.pack (show n)
+            )
+    | otherwise = Right (MaxSessionsPerUser n)
+
+-- | 検証済み 'MaxSessionsPerUser' から生の 'Int' を取り出す。
+maxSessionsPerUserValue :: MaxSessionsPerUser -> Int
+maxSessionsPerUserValue cap = cap.unWrap
+
+-- | IPv6 アドレスをレート制限バケットへ集約する際のプレフィックス長 (32〜128 ビット、既定 64)。
+-- 一般的な ISP / VPS から割り当てられる @/64@ 範囲内の下位 64 ビットローテーションによる
+-- レート制限回避および @auth_rate_limits@ 肥大化を防止する。
+newtype Ipv6RateLimitPrefixBits = Ipv6RateLimitPrefixBits
+    { unWrap :: Int
+    } deriving (Eq, Ord)
+
+instance ToText Ipv6RateLimitPrefixBits where
+    toText bits = "/" <> Txt.pack (show bits.unWrap)
+
+instance Show Ipv6RateLimitPrefixBits where
+    show = Txt.unpack . toText
+
+-- | IPv6 レート制限プレフィックス長の下限 (32 ビット)。
+minIpv6RateLimitPrefixBits :: Int
+minIpv6RateLimitPrefixBits = 32
+
+-- | IPv6 レート制限プレフィックス長の上限 (128 ビット = 個別アドレス)。
+maxIpv6RateLimitPrefixBits :: Int
+maxIpv6RateLimitPrefixBits = 128
+
+-- | 既定の IPv6 レート制限プレフィックス長 (@/64@)。
+defaultIpv6RateLimitPrefixBits :: Ipv6RateLimitPrefixBits
+defaultIpv6RateLimitPrefixBits = Ipv6RateLimitPrefixBits 64
+
+-- | 許容範囲内であることを検証して 'Ipv6RateLimitPrefixBits' を構築する。
+mkIpv6RateLimitPrefixBits :: Int -> Either Text Ipv6RateLimitPrefixBits
+mkIpv6RateLimitPrefixBits bits
+    | bits < minIpv6RateLimitPrefixBits || bits > maxIpv6RateLimitPrefixBits =
+        Left
+            ( "IPv6 rate-limit prefix bits must be between "
+                <> Txt.pack (show minIpv6RateLimitPrefixBits)
+                <> " and "
+                <> Txt.pack (show maxIpv6RateLimitPrefixBits)
+                <> ", got "
+                <> Txt.pack (show bits)
+            )
+    | otherwise = Right (Ipv6RateLimitPrefixBits bits)
+
+-- | 検証済み 'Ipv6RateLimitPrefixBits' から生のビット数を取り出す。
+ipv6RateLimitPrefixBitsValue :: Ipv6RateLimitPrefixBits -> Int
+ipv6RateLimitPrefixBitsValue bits = bits.unWrap
+
+-- | 成功時にもリセットされない固定窓バースト制限 (Argon2id 実行スロットリング等) の仕様。
+data BurstLimitSpec = BurstLimitSpec
+    { rateKey       :: !Text
+      -- ^ @auth_rate_limits@ のキー名 (例: @argon2-user:<uname>@, @argon2-ip:<bucket>@)
+    , maxRequests   :: !Int
+      -- ^ ウィンドウ内に許可する最大実行回数 (1 以上)
+    , windowSeconds :: !Int
+      -- ^ 固定ウィンドウ幅 (秒、1 以上)
+    } deriving (Eq, Show)
+
+-- | ログイン事前予約時に記録した IP レート制限キーのスナップショット。
+-- 並行する失敗リクエストが延長した @locked_until@ を正常ログイン完了が誤って解除するレース、
+-- および共有 NAT 環境で正常ログインが @updated_at@ を更新し続けて失敗カウンタが減衰しない問題を防ぐ。
+data IpRateLimitReceipt = IpRateLimitReceipt
+    { ipKey              :: !Text
+      -- ^ 予約対象となった IP レート制限キー (@login-ip:<bucket>@)
+    , threshold          :: !Int
+      -- ^ 当該 IP キーのロック発動閾値
+    , previousUpdatedAt  :: !(Maybe UTCTime)
+      -- ^ 本予約の直前に記録されていた @updated_at@ (新規行だった場合は 'Nothing')
+    , writtenUpdatedAt   :: !UTCTime
+      -- ^ 本予約が書き込んだ @updated_at@
+    , writtenLockedUntil :: !UTCTime
+      -- ^ 本予約が書き込んだ @locked_until@
+    } deriving (Eq, Show)
 
 -- | SQLite @users@ テーブルに保存されたユーザーレコード。
 -- 認証検証に必要な 'PasswordHash' を含むため、HTTP レスポンスには必ず @profile@ のみを渡すこと。
@@ -433,7 +570,7 @@ createSession handle uid ttl = do
                 Left err     -> Left err
                 Right stored -> Right (rawToken, stored)
 
--- | 明示的なトークンハッシュ・CSRF トークン・作成/失効日時を指定してセッションを永続化する。
+-- | 明示的なトークンハッシュ・CSRF トークン・作成/失効日時を指定して既定セッション上限でセッションを永続化する。
 -- 対象ユーザーが存在しない場合は外部キーエラーではなく 'UserNotFound' を返す。
 -- 失効日時が作成日時以前の場合は不変条件違反として 'CorruptedData' を返し、不正なセッション永続化を防ぐ。
 createSessionWith ::
@@ -444,7 +581,21 @@ createSessionWith ::
     -> UTCTime
     -> UTCTime
     -> IO (Either StorageError StoredSession)
-createSessionWith handle tokenHashVal uid csrf now expiresAtRaw =
+createSessionWith handle =
+    createSessionWithLimit handle defaultMaxSessionsPerUser
+
+-- | 明示的な最大アクティブセッション数上限付きでセッションを永続化する。
+-- 超過分は @last_accessed_at@ が最古のセッションから自動追い出しする。
+createSessionWithLimit ::
+       StorageHandle
+    -> MaxSessionsPerUser
+    -> SessionTokenHash
+    -> UserId
+    -> CsrfToken
+    -> UTCTime
+    -> UTCTime
+    -> IO (Either StorageError StoredSession)
+createSessionWithLimit handle maxSessions tokenHashVal uid csrf now expiresAtRaw =
     let created :: UTCTime
         created = truncateToMicros now
 
@@ -454,10 +605,10 @@ createSessionWith handle tokenHashVal uid csrf now expiresAtRaw =
             then pure (Left (CorruptedData "Session expiration timestamp must be strictly after creation timestamp"))
             else catchSqliteErrors $
                 withImmediateTransaction handle.connection $
-                    insertSessionInTx handle.connection tokenHashVal uid csrf created expires
+                    insertSessionWithLimitInTx handle.connection maxSessions tokenHashVal uid csrf created expires
 
 -- | 新規ユーザー作成・期限切れセッション掃除・任意の前セッション失効・新規セッション発行を
--- 単一の @BEGIN IMMEDIATE@ トランザクションで原子的に実行する。
+-- 単一の @BEGIN IMMEDIATE@ トランザクションで原子的に実行する (既定セッション上限)。
 -- セッション作成失敗時に孤立ユーザー行が残留する事態を防ぎ、CGI 環境でのロック競合回数を最小化する。
 registerUserWithSession ::
        StorageHandle
@@ -467,7 +618,20 @@ registerUserWithSession ::
     -> SessionTtlSeconds
     -> Maybe SessionTokenHash
     -> IO (Either StorageError (StoredUser, SessionToken, StoredSession))
-registerUserWithSession handle uname mDisplayName pwHash ttl mOldSessionHash = do
+registerUserWithSession handle uname mDisplayName pwHash ttl =
+    registerUserWithSessionWithLimit handle uname mDisplayName pwHash ttl defaultMaxSessionsPerUser
+
+-- | ユーザーあたり最大セッション数上限を指定して新規ユーザー作成および初回セッション発行を原子的に行う。
+registerUserWithSessionWithLimit ::
+       StorageHandle
+    -> Username
+    -> Maybe DisplayName
+    -> PasswordHash
+    -> SessionTtlSeconds
+    -> MaxSessionsPerUser
+    -> Maybe SessionTokenHash
+    -> IO (Either StorageError (StoredUser, SessionToken, StoredSession))
+registerUserWithSessionWithLimit handle uname mDisplayName pwHash ttl maxSessions mOldSessionHash = do
     rawUuid <- UUID4.nextRandom
     case mkUserId (UUID.toText rawUuid) of
         Left err  -> pure (Left (StorageValidationError err))
@@ -495,11 +659,11 @@ registerUserWithSession handle uname mDisplayName pwHash ttl mOldSessionHash = d
                                 Right storedUser -> do
                                     _ <- purgeExpiredSessionsInTx handle.connection created
                                     forM_ mOldSessionHash (deleteSessionByHashInTx handle.connection)
-                                    eSession <- insertSessionInTx handle.connection tokenHashVal uid csrf created expires
+                                    eSession <- insertSessionWithLimitInTx handle.connection maxSessions tokenHashVal uid csrf created expires
                                     pure (fmap (storedUser, rawToken,) eSession)
 
 -- | ログイン成功時の旧セッション失効・期限切れセッション掃除・新セッション発行を
--- 単一の @BEGIN IMMEDIATE@ トランザクションで原子的に実行する。
+-- 単一の @BEGIN IMMEDIATE@ トランザクションで原子的に実行する (既定セッション上限)。
 -- 新セッション作成に失敗した場合は旧セッション削除もロールバックされる。
 rotateLoginSession ::
        StorageHandle
@@ -507,7 +671,18 @@ rotateLoginSession ::
     -> SessionTtlSeconds
     -> Maybe SessionTokenHash
     -> IO (Either StorageError (SessionToken, StoredSession))
-rotateLoginSession handle uid ttl mOldSessionHash = do
+rotateLoginSession handle uid ttl =
+    rotateLoginSessionWithLimit handle uid ttl defaultMaxSessionsPerUser
+
+-- | ユーザーあたり最大セッション数上限を指定してログイン時のセッションローテーションを原子的に行う。
+rotateLoginSessionWithLimit ::
+       StorageHandle
+    -> UserId
+    -> SessionTtlSeconds
+    -> MaxSessionsPerUser
+    -> Maybe SessionTokenHash
+    -> IO (Either StorageError (SessionToken, StoredSession))
+rotateLoginSessionWithLimit handle uid ttl maxSessions mOldSessionHash = do
     rawToken <- generateSessionToken
     eCsrf <- generateCsrfToken
     case eCsrf of
@@ -527,7 +702,7 @@ rotateLoginSession handle uid ttl mOldSessionHash = do
                 withImmediateTransaction handle.connection $ do
                     forM_ mOldSessionHash (deleteSessionByHashInTx handle.connection)
                     _ <- purgeExpiredSessionsInTx handle.connection created
-                    eSession <- insertSessionInTx handle.connection tokenHashVal uid csrf created expires
+                    eSession <- insertSessionWithLimitInTx handle.connection maxSessions tokenHashVal uid csrf created expires
                     pure (fmap (rawToken,) eSession)
 
 -- | ログアウト時の対象セッション削除および期限切れセッション掃除を
@@ -727,7 +902,18 @@ insertSessionInTx ::
     -> UTCTime
     -> UTCTime
     -> IO (Either StorageError StoredSession)
-insertSessionInTx conn tokenHashVal uid csrf created expires = do
+insertSessionInTx conn = insertSessionWithLimitInTx conn defaultMaxSessionsPerUser
+
+insertSessionWithLimitInTx ::
+       SQLite.Connection
+    -> MaxSessionsPerUser
+    -> SessionTokenHash
+    -> UserId
+    -> CsrfToken
+    -> UTCTime
+    -> UTCTime
+    -> IO (Either StorageError StoredSession)
+insertSessionWithLimitInTx conn maxSessions tokenHashVal uid csrf created expires = do
     exists <- userIdExists conn uid
     if not exists
         then pure (Left (UserNotFound uid))
@@ -738,7 +924,38 @@ insertSessionInTx conn tokenHashVal uid csrf created expires = do
                 expiresText :: Text
                 expiresText = formatSqliteUtcTime expires
 
-                stored :: StoredSession
+                cap :: Int
+                cap = maxSessionsPerUserValue maxSessions
+
+            -- 当該ユーザーの有効セッション件数 (expires_at > created) を検査し、
+            -- 上限以上なら last_accessed_at 最古の有効セッションから追い出す。
+            -- (失効済みセッションの物理掃除は register/rotate/logout/purgeExpiredSessions に委ね、
+            -- 低レベル createSessionWith の決定論テスト互換性を維持する。)
+            countRows <- SQLite.query
+                conn
+                "SELECT COUNT(*) FROM sessions WHERE user_id = ? AND expires_at > ?"
+                (toText uid, createdText)
+                :: IO [Only Int]
+            let existingCount :: Int
+                existingCount = case countRows of
+                    [Only n] -> n
+                    _        -> 0
+
+                evictCount :: Int
+                evictCount = existingCount - cap + 1
+            when (evictCount > 0) $
+                SQLite.execute
+                    conn
+                    "DELETE FROM sessions\
+                    \ WHERE token_hash IN (\
+                    \   SELECT token_hash FROM sessions\
+                    \   WHERE user_id = ? AND expires_at > ?\
+                    \   ORDER BY last_accessed_at ASC, created_at ASC, token_hash ASC\
+                    \   LIMIT ?\
+                    \ )"
+                    (toText uid, createdText, evictCount)
+
+            let stored :: StoredSession
                 stored = StoredSession
                     { tokenHash      = tokenHashVal
                     , userId         = uid
@@ -1007,8 +1224,38 @@ reserveRateLimits handle keyThresholds = do
 reserveRateLimitsAt :: StorageHandle -> [(Text, Int)] -> UTCTime -> IO (Either StorageError (Maybe Int))
 reserveRateLimitsAt _      []            _   = pure (Right Nothing)
 reserveRateLimitsAt handle keyThresholds now =
+    fmap (either Just (const Nothing)) <$> reserveAuthLimitsAt handle keyThresholds [] Nothing now
+
+-- | 認証検証 (Argon2id) 実行前に、失敗バックオフキー群と成功時もリセットされない
+-- 固定窓バースト制限キー群 (Argon2id 実行スロットリング) を単一 @BEGIN IMMEDIATE@ トランザクションで
+-- 原子的に検査・予約する。
+-- いずれかの制限に抵触した場合はカウンタを一切加算せず @Left retryAfterSeconds@ を返す。
+-- 通過した場合は全キーを予約し、指定された IP レート制限キー用の 'IpRateLimitReceipt' を返す。
+reserveAuthLimits ::
+       StorageHandle
+    -> [(Text, Int)]
+    -> [BurstLimitSpec]
+    -> Maybe Text
+    -> IO (Either StorageError (Either Int (Maybe IpRateLimitReceipt)))
+reserveAuthLimits handle failureKeys burstSpecs mTrackIpKey = do
+    now <- getCurrentTime
+    reserveAuthLimitsAt handle failureKeys burstSpecs mTrackIpKey now
+
+-- | 明示的な現在時刻で失敗バックオフ＋固定窓バースト制限を原子的に検査・予約する (決定論テスト向け)。
+reserveAuthLimitsAt ::
+       StorageHandle
+    -> [(Text, Int)]
+    -> [BurstLimitSpec]
+    -> Maybe Text
+    -> UTCTime
+    -> IO (Either StorageError (Either Int (Maybe IpRateLimitReceipt)))
+reserveAuthLimitsAt _ [] [] _ _ = pure (Right (Right Nothing))
+reserveAuthLimitsAt handle failureKeys burstSpecs mTrackIpKey now =
     let nowTrunc :: UTCTime
         nowTrunc = truncateToMicros now
+
+        nowText :: Text
+        nowText = formatSqliteUtcTime nowTrunc
 
         staleCutoff :: Text
         staleCutoff = formatSqliteUtcTime (addUTCTime (-86400) nowTrunc)
@@ -1017,53 +1264,35 @@ reserveRateLimitsAt handle keyThresholds now =
                 SQLite.execute
                     handle.connection
                     "DELETE FROM auth_rate_limits WHERE updated_at < ? AND locked_until <= ?"
-                    (staleCutoff, formatSqliteUtcTime nowTrunc)
-                eLock <- checkAllLocked nowTrunc Nothing (map fst keyThresholds)
-                case eLock of
-                    Left err            -> pure (Left err)
-                    Right (Just remain) -> pure (Right (Just remain))
-                    Right Nothing -> do
-                        forM_ keyThresholds $ \ (rateKey, threshold) -> do
-                            rows <- SQLite.query
-                                handle.connection
-                                "SELECT failure_count FROM auth_rate_limits WHERE rate_key = ?"
-                                (Only rateKey)
-                                :: IO [Only Int]
-                            let nextCount :: Int
-                                nextCount = case rows of
-                                    [Only prev] -> prev + 1
-                                    _           -> 1
-
-                                backoffSec :: Int
-                                backoffSec = rateLimitBackoffSecondsWithThreshold threshold nextCount
-
-                                lockedUntil :: UTCTime
-                                lockedUntil = addUTCTime (fromIntegral backoffSec) nowTrunc
-                            SQLite.execute
-                                handle.connection
-                                "INSERT INTO auth_rate_limits (rate_key, failure_count, locked_until, updated_at)\
-                                \ VALUES (?, ?, ?, ?)\
-                                \ ON CONFLICT(rate_key) DO UPDATE SET\
-                                \   failure_count = excluded.failure_count,\
-                                \   locked_until  = excluded.locked_until,\
-                                \   updated_at    = excluded.updated_at"
-                                ( rateKey
-                                , nextCount
-                                , formatSqliteUtcTime lockedUntil
-                                , formatSqliteUtcTime nowTrunc
-                                )
-                        pure (Right Nothing)
+                    (staleCutoff, nowText)
+                eFailLock <- checkAllFailureLocked nowTrunc Nothing (map fst failureKeys)
+                case eFailLock of
+                    Left err -> pure (Left err)
+                    Right mFailRemain -> do
+                        eBurstLock <- checkAllBurstLocked nowTrunc mFailRemain burstSpecs
+                        case eBurstLock of
+                            Left err -> pure (Left err)
+                            Right (Just remain) -> pure (Right (Left remain))
+                            Right Nothing -> do
+                                eReceipt <- reserveFailureKeys nowTrunc nowText Nothing failureKeys
+                                case eReceipt of
+                                    Left err -> pure (Left err)
+                                    Right mReceipt -> do
+                                        eBurstDone <- reserveBurstKeys nowTrunc burstSpecs
+                                        pure $ case eBurstDone of
+                                            Left err -> Left err
+                                            Right () -> Right (Right mReceipt)
   where
-    checkAllLocked :: UTCTime -> Maybe Int -> [Text] -> IO (Either StorageError (Maybe Int))
-    checkAllLocked _        acc []       = pure (Right acc)
-    checkAllLocked nowTrunc acc (k : ks) = do
+    checkAllFailureLocked :: UTCTime -> Maybe Int -> [Text] -> IO (Either StorageError (Maybe Int))
+    checkAllFailureLocked _        acc []       = pure (Right acc)
+    checkAllFailureLocked nowTrunc acc (k : ks) = do
         rows <- SQLite.query
             handle.connection
             "SELECT locked_until FROM auth_rate_limits WHERE rate_key = ?"
             (Only k)
             :: IO [Only Text]
         case rows of
-            [] -> checkAllLocked nowTrunc acc ks
+            [] -> checkAllFailureLocked nowTrunc acc ks
             [Only rawLockedUntil] ->
                 case parseSqliteUtcTime rawLockedUntil of
                     Left err -> pure (Left err)
@@ -1073,20 +1302,153 @@ reserveRateLimitsAt handle keyThresholds now =
                                 remaining = max 1 (ceiling (diffUTCTime lockedUntil nowTrunc))
                                 nextAcc :: Maybe Int
                                 nextAcc = Just (maybe remaining (max remaining) acc)
-                            in  checkAllLocked nowTrunc nextAcc ks
-                        | otherwise -> checkAllLocked nowTrunc acc ks
+                            in  checkAllFailureLocked nowTrunc nextAcc ks
+                        | otherwise -> checkAllFailureLocked nowTrunc acc ks
             _ -> pure (Left (CorruptedData ("Duplicate auth_rate_limits key: " <> k)))
 
+    checkAllBurstLocked :: UTCTime -> Maybe Int -> [BurstLimitSpec] -> IO (Either StorageError (Maybe Int))
+    checkAllBurstLocked _        acc []          = pure (Right acc)
+    checkAllBurstLocked nowTrunc acc (spec : ss) = do
+        rows <- SQLite.query
+            handle.connection
+            "SELECT failure_count, updated_at FROM auth_rate_limits WHERE rate_key = ?"
+            (Only spec.rateKey)
+            :: IO [(Int, Text)]
+        case rows of
+            [] -> checkAllBurstLocked nowTrunc acc ss
+            [(cnt, rawWinStart)] ->
+                case parseSqliteUtcTime rawWinStart of
+                    Left err -> pure (Left err)
+                    Right winStart ->
+                        let winEnd :: UTCTime
+                            winEnd = addUTCTime (fromIntegral (max 1 spec.windowSeconds)) winStart
+                        in  if winEnd > nowTrunc && cnt >= max 1 spec.maxRequests
+                                then
+                                    let remaining :: Int
+                                        remaining = max 1 (ceiling (diffUTCTime winEnd nowTrunc))
+                                        nextAcc :: Maybe Int
+                                        nextAcc = Just (maybe remaining (max remaining) acc)
+                                    in  checkAllBurstLocked nowTrunc nextAcc ss
+                                else checkAllBurstLocked nowTrunc acc ss
+            _ -> pure (Left (CorruptedData ("Duplicate auth_rate_limits key: " <> spec.rateKey)))
+
+    reserveFailureKeys ::
+           UTCTime
+        -> Text
+        -> Maybe IpRateLimitReceipt
+        -> [(Text, Int)]
+        -> IO (Either StorageError (Maybe IpRateLimitReceipt))
+    reserveFailureKeys _ _ acc [] = pure (Right acc)
+    reserveFailureKeys nowTrunc nowText acc ((rateKey, threshold) : rest) = do
+        rows <- SQLite.query
+            handle.connection
+            "SELECT failure_count, updated_at FROM auth_rate_limits WHERE rate_key = ?"
+            (Only rateKey)
+            :: IO [(Int, Text)]
+        ePrev <- case rows of
+            [] -> pure (Right (0 :: Int, Nothing))
+            [(prevCnt, rawPrevUpdated)] ->
+                pure (fmap (\ u -> (prevCnt, Just u)) (parseSqliteUtcTime rawPrevUpdated))
+            _ -> pure (Left (CorruptedData ("Duplicate auth_rate_limits key: " <> rateKey)))
+        case ePrev of
+            Left err -> pure (Left err)
+            Right (prevCnt, mPrevUpdated) -> do
+                let nextCount :: Int
+                    nextCount = prevCnt + 1
+
+                    backoffSec :: Int
+                    backoffSec = rateLimitBackoffSecondsWithThreshold threshold nextCount
+
+                    lockedUntil :: UTCTime
+                    lockedUntil = addUTCTime (fromIntegral backoffSec) nowTrunc
+                SQLite.execute
+                    handle.connection
+                    "INSERT INTO auth_rate_limits (rate_key, failure_count, locked_until, updated_at)\
+                    \ VALUES (?, ?, ?, ?)\
+                    \ ON CONFLICT(rate_key) DO UPDATE SET\
+                    \   failure_count = excluded.failure_count,\
+                    \   locked_until  = excluded.locked_until,\
+                    \   updated_at    = excluded.updated_at"
+                    ( rateKey
+                    , nextCount
+                    , formatSqliteUtcTime lockedUntil
+                    , nowText
+                    )
+                let nextAcc :: Maybe IpRateLimitReceipt
+                    nextAcc
+                        | mTrackIpKey == Just rateKey =
+                            Just IpRateLimitReceipt
+                                { ipKey              = rateKey
+                                , threshold          = threshold
+                                , previousUpdatedAt  = mPrevUpdated
+                                , writtenUpdatedAt   = nowTrunc
+                                , writtenLockedUntil = lockedUntil
+                                }
+                        | otherwise = acc
+                reserveFailureKeys nowTrunc nowText nextAcc rest
+
+    reserveBurstKeys :: UTCTime -> [BurstLimitSpec] -> IO (Either StorageError ())
+    reserveBurstKeys _ [] = pure (Right ())
+    reserveBurstKeys nowTrunc (spec : rest) = do
+        rows <- SQLite.query
+            handle.connection
+            "SELECT failure_count, updated_at FROM auth_rate_limits WHERE rate_key = ?"
+            (Only spec.rateKey)
+            :: IO [(Int, Text)]
+        let maxReqs :: Int
+            maxReqs = max 1 spec.maxRequests
+
+            winSecs :: NominalDiffTime
+            winSecs = fromIntegral (max 1 spec.windowSeconds)
+        eState <- case rows of
+            [] -> pure (Right (1 :: Int, nowTrunc, if maxReqs <= 1 then addUTCTime winSecs nowTrunc else nowTrunc))
+            [(cnt, rawWinStart)] ->
+                case parseSqliteUtcTime rawWinStart of
+                    Left err -> pure (Left err)
+                    Right winStart ->
+                        let winEnd :: UTCTime
+                            winEnd = addUTCTime winSecs winStart
+                        in  if winEnd > nowTrunc
+                                then
+                                    let nextCnt :: Int
+                                        nextCnt = cnt + 1
+
+                                        nextLocked :: UTCTime
+                                        nextLocked = if nextCnt >= maxReqs then winEnd else nowTrunc
+                                    in  pure (Right (nextCnt, winStart, nextLocked))
+                                else
+                                    let nextLocked :: UTCTime
+                                        nextLocked = if maxReqs <= 1 then addUTCTime winSecs nowTrunc else nowTrunc
+                                    in  pure (Right (1, nowTrunc, nextLocked))
+            _ -> pure (Left (CorruptedData ("Duplicate auth_rate_limits key: " <> spec.rateKey)))
+        case eState of
+            Left err -> pure (Left err)
+            Right (nextCnt, nextWinStart, nextLocked) -> do
+                SQLite.execute
+                    handle.connection
+                    "INSERT INTO auth_rate_limits (rate_key, failure_count, locked_until, updated_at)\
+                    \ VALUES (?, ?, ?, ?)\
+                    \ ON CONFLICT(rate_key) DO UPDATE SET\
+                    \   failure_count = excluded.failure_count,\
+                    \   locked_until  = excluded.locked_until,\
+                    \   updated_at    = excluded.updated_at"
+                    ( spec.rateKey
+                    , nextCnt
+                    , formatSqliteUtcTime nextLocked
+                    , formatSqliteUtcTime nextWinStart
+                    )
+                reserveBurstKeys nowTrunc rest
+
 -- | ログイン成功時にユーザー別レート制限キーを削除し、IP レート制限キーの事前予約カウントを 1 減算・ロック解除する。
+-- レガシー互換用ヘルパであり、並行ロック保護および NAT 減衰保持を備えた 'releaseAuthSuccess' を優先して使用すること。
 releaseRateLimitSuccess :: StorageHandle -> Text -> Text -> IO (Either StorageError ())
 releaseRateLimitSuccess handle userIpKey ipOnlyKey = do
     now <- getCurrentTime
     releaseRateLimitSuccessAt handle userIpKey ipOnlyKey now
 
--- | 明示的な現在時刻でログイン成功時のレート制限予約解除を行う (決定論テスト向け)。
--- 事前予約 ('reserveRateLimits') はロック解除済みリクエストに対してのみ枠を発行するため、
--- 成功時のロールバックでは @failure_count@ を 1 減算しつつ @locked_until@ を現在時刻へ戻し、
--- 期限切れ IP ロック後の正規ログインが同一 IP を再ロックする事故を防ぐ。
+-- | 明示的な現在時刻でログイン成功時のレート制限予約解除を行う (レガシー互換・決定論テスト向け)。
+-- 並行する失敗リクエストのロック延長を保護する必要がある場合は 'releaseAuthSuccessAt' を使用すること。
+-- 共有 NAT で失敗カウンタの減衰を阻害しないよう @updated_at@ は書き換えず保持する。
 releaseRateLimitSuccessAt :: StorageHandle -> Text -> Text -> UTCTime -> IO (Either StorageError ())
 releaseRateLimitSuccessAt handle userIpKey ipOnlyKey now = do
     let nowText :: Text
@@ -1112,35 +1474,221 @@ releaseRateLimitSuccessAt handle userIpKey ipOnlyKey now = do
                     | otherwise ->
                         SQLite.execute
                             handle.connection
-                            "UPDATE auth_rate_limits SET failure_count = ?, locked_until = ?, updated_at = ? WHERE rate_key = ?"
-                            (cnt - 1, nowText, nowText, ipOnlyKey)
+                            "UPDATE auth_rate_limits SET failure_count = ?, locked_until = ? WHERE rate_key = ?"
+                            (cnt - 1, nowText, ipOnlyKey)
                 _ -> pure ()
             pure (Right ())
 
+-- | 認証成功時に指定された失敗キー群 (ユーザー+IP・IP 非依存ユーザーキー等) を削除し、
+-- IP レート制限キーについては予約時スナップショット ('IpRateLimitReceipt') に基づいて安全にロールバックする。
+-- 並行する失敗リクエストが @locked_until@ を本予約より先へ延長していた場合はロックを解除せず維持し、
+-- また @updated_at@ を直前値へ戻すことで共有 NAT 環境での失敗カウンタ永続化を防ぐ。
+-- 固定窓バースト制限キー (@argon2-*@) には一切触れない。
+releaseAuthSuccess ::
+       StorageHandle
+    -> [Text]
+    -> Maybe IpRateLimitReceipt
+    -> IO (Either StorageError ())
+releaseAuthSuccess handle keysToClear mIpReceipt = do
+    now <- getCurrentTime
+    releaseAuthSuccessAt handle keysToClear mIpReceipt now
+
+-- | 明示的な現在時刻で 'releaseAuthSuccess' を実行する (決定論テスト向け)。
+releaseAuthSuccessAt ::
+       StorageHandle
+    -> [Text]
+    -> Maybe IpRateLimitReceipt
+    -> UTCTime
+    -> IO (Either StorageError ())
+releaseAuthSuccessAt handle keysToClear mIpReceipt now =
+    let nowTrunc :: UTCTime
+        nowTrunc = truncateToMicros now
+    in  catchSqliteErrors $
+            withImmediateTransaction handle.connection $ do
+                forM_ keysToClear $ \ k ->
+                    SQLite.execute
+                        handle.connection
+                        "DELETE FROM auth_rate_limits WHERE rate_key = ?"
+                        (Only k)
+                case mIpReceipt of
+                    Nothing -> pure (Right ())
+                    Just receipt -> do
+                        rows <- SQLite.query
+                            handle.connection
+                            "SELECT failure_count, locked_until, updated_at FROM auth_rate_limits WHERE rate_key = ?"
+                            (Only receipt.ipKey)
+                            :: IO [(Int, Text, Text)]
+                        case rows of
+                            [] -> pure (Right ())
+                            [(curCnt, rawLockedUntil, rawUpdatedAt)] ->
+                                case (parseSqliteUtcTime rawLockedUntil, parseSqliteUtcTime rawUpdatedAt) of
+                                    (Left err, _) -> pure (Left err)
+                                    (_, Left err) -> pure (Left err)
+                                    (Right curLocked, Right curUpdated)
+                                        | curCnt <= 1 -> do
+                                            SQLite.execute
+                                                handle.connection
+                                                "DELETE FROM auth_rate_limits WHERE rate_key = ?"
+                                                (Only receipt.ipKey)
+                                            pure (Right ())
+                                        | otherwise -> do
+                                            let nextCnt :: Int
+                                                nextCnt = curCnt - 1
+
+                                                -- 並行失敗が本予約より先のロックを書き込んでおり、かつ減算後も
+                                                -- 閾値以上である場合はロックを維持してレースによる早期解除を防ぐ。
+                                                nextLocked :: UTCTime
+                                                nextLocked
+                                                    | nextCnt >= receipt.threshold && curLocked > receipt.writtenLockedUntil =
+                                                        curLocked
+                                                    | otherwise =
+                                                        nowTrunc
+
+                                                -- 他リクエストが updated_at を上書きしていなければ予約前の失敗時刻へ戻し、
+                                                -- 共有 NAT で正規ログインが失敗カウンタ寿命を無限延長する問題を防ぐ。
+                                                nextUpdated :: UTCTime
+                                                nextUpdated
+                                                    | curUpdated == receipt.writtenUpdatedAt =
+                                                        fromMaybe curUpdated receipt.previousUpdatedAt
+                                                    | otherwise =
+                                                        curUpdated
+                                            SQLite.execute
+                                                handle.connection
+                                                "UPDATE auth_rate_limits SET failure_count = ?, locked_until = ?, updated_at = ? WHERE rate_key = ?"
+                                                ( nextCnt
+                                                , formatSqliteUtcTime nextLocked
+                                                , formatSqliteUtcTime nextUpdated
+                                                , receipt.ipKey
+                                                )
+                                            pure (Right ())
+                            _ -> pure (Left (CorruptedData ("Duplicate auth_rate_limits key: " <> receipt.ipKey)))
+
+-- | 生の IP アドレス文字列 (IPv4 / IPv6 / IPv4 射影 IPv6 / 角括弧付き IPv6) を厳格に検証し、
+-- 正規化済み文字列 (IPv4 は先頭ゼロなし 10 進、IPv6 は RFC 5952、@::ffff:a.b.c.d@ は IPv4 へ正規化) を返す。
+-- 不正な表記 (@":::::::"@, @"1::2::3"@, @"001.2.3.4"@, @"[192.0.2.1]"@ 等) は 'Nothing' を返す。
+parseCanonicalIp :: Text -> Maybe Text
+parseCanonicalIp raw =
+    let stripped :: Text
+        stripped = Txt.toLower (Txt.strip raw)
+    in  case Txt.stripPrefix "[" stripped of
+            Just rest -> do
+                inner <- Txt.stripSuffix "]" rest
+                canonicalizeIpv6 inner
+            Nothing ->
+                case parseStrictIpv4 stripped of
+                    Just ipv4 -> Just ipv4
+                    Nothing   -> canonicalizeIpv6 stripped
+  where
+    canonicalizeIpv6 :: Text -> Maybe Text
+    canonicalizeIpv6 txt = case parseIpv6Groups txt of
+        Just [0, 0, 0, 0, 0, 0xFFFF, hi, lo] -> Just (formatIpv4FromWords hi lo)
+        Just groups                          -> Just (formatRfc5952 groups)
+        Nothing                              -> Nothing
+
 -- | IP アドレス文字列を正規化する。
 -- IPv6 アドレス（角括弧 @[...]@・先頭ゼロ・展開表記・IPv4 埋め込み表記を含む）は
--- RFC 5952 の正規表現（小文字 16 進数・先頭ゼロ除去・最長連続ゼロ列 (長さ 2 以上) の @::@ 圧縮）へ統一する。
+-- RFC 5952 の正規表現（@::ffff:a.b.c.d@ は IPv4 へ統一）に変換する。
 -- これにより @resolveClientIp@ で記録したレート制限キーと管理 CLI @unlock-ip@ 入力の表記ゆれを解消する。
 normalizeIpAddress :: Text -> Text
 normalizeIpAddress raw =
     let stripped :: Text
         stripped = Txt.toLower (Txt.strip raw)
 
-        unbracketed :: Text
-        unbracketed = case Txt.stripPrefix "[" stripped of
+        fallback :: Text
+        fallback = case Txt.stripPrefix "[" stripped of
             Just rest -> fromMaybe stripped (Txt.stripSuffix "]" rest)
             Nothing   -> stripped
-    in  fromMaybe unbracketed (normalizeIpv6 unbracketed)
-  where
-    normalizeIpv6 :: Text -> Maybe Text
-    normalizeIpv6 txt
-        | Txt.count ":" txt < 2 = Nothing
-        | otherwise = do
-            groups <- parseIpv6Groups txt
-            pure (formatRfc5952 groups)
+    in  fromMaybe fallback (parseCanonicalIp stripped)
 
-    parseIpv6Groups :: Text -> Maybe [Word16]
-    parseIpv6Groups txt = case Txt.splitOn "::" txt of
+-- | レート制限キー用の IP バケット文字列を生成する。
+-- IPv4 (および @::ffff:a.b.c.d@) はそのまま単一アドレスとして扱い、
+-- IPv6 は指定された 'Ipv6RateLimitPrefixBits' (既定 @/64@) へ下位ビットをマスクして集約する
+-- (@prefixBits == 128@ の場合はサフィックス無しの正規化 IPv6 アドレスを返す)。
+rateLimitIpBucket :: Ipv6RateLimitPrefixBits -> Text -> Text
+rateLimitIpBucket prefixBits raw =
+    let stripped :: Text
+        stripped = Txt.toLower (Txt.strip raw)
+
+        bits :: Int
+        bits = ipv6RateLimitPrefixBitsValue prefixBits
+    in  case parseCanonicalIp stripped of
+            Nothing -> normalizeIpAddress stripped
+            Just canonical ->
+                case parseIpv6Groups canonical of
+                    Just groups
+                        | bits >= 128 -> canonical
+                        | otherwise   ->
+                            formatRfc5952 (maskIpv6Groups bits groups) <> "/" <> Txt.pack (show bits)
+                    Nothing -> canonical
+
+maskIpv6Groups :: Int -> [Word16] -> [Word16]
+maskIpv6Groups prefixBits = zipWith maskGroup [0 :: Int ..]
+  where
+    maskGroup :: Int -> Word16 -> Word16
+    maskGroup idx word =
+        let remBits :: Int
+            remBits = prefixBits - idx * 16
+        in  if remBits <= 0
+                then 0
+                else if remBits >= 16
+                    then word
+                    else
+                        let mask :: Word16
+                            mask = shiftL (0xFFFF :: Word16) (16 - remBits)
+                        in  word .&. mask
+
+parseStrictIpv4 :: Text -> Maybe Text
+parseStrictIpv4 txt = case Txt.splitOn "." txt of
+    [a, b, c, d] -> do
+        oa <- parseStrictIpv4Octet a
+        ob <- parseStrictIpv4Octet b
+        oc <- parseStrictIpv4Octet c
+        od <- parseStrictIpv4Octet d
+        Just
+            ( Txt.pack (show oa)
+                <> "."
+                <> Txt.pack (show ob)
+                <> "."
+                <> Txt.pack (show oc)
+                <> "."
+                <> Txt.pack (show od)
+            )
+    _ -> Nothing
+
+parseStrictIpv4Octet :: Text -> Maybe Int
+parseStrictIpv4Octet o
+    | Txt.null o || Txt.length o > 3 || not (Txt.all Char.isDigit o) = Nothing
+    | Txt.length o > 1 && Txt.isPrefixOf "0" o                       = Nothing
+    | otherwise =
+        let val :: Int
+            val = Txt.foldl' (\ acc ch -> acc * 10 + Char.digitToInt ch) 0 o
+        in  if val <= 255 then Just val else Nothing
+
+formatIpv4FromWords :: Word16 -> Word16 -> Text
+formatIpv4FromWords hi lo =
+    let a :: Word16
+        a = hi `shiftR` 8
+
+        b :: Word16
+        b = hi .&. 0xFF
+
+        c :: Word16
+        c = lo `shiftR` 8
+
+        d :: Word16
+        d = lo .&. 0xFF
+    in  Txt.pack (show a)
+            <> "."
+            <> Txt.pack (show b)
+            <> "."
+            <> Txt.pack (show c)
+            <> "."
+            <> Txt.pack (show d)
+
+parseIpv6Groups :: Text -> Maybe [Word16]
+parseIpv6Groups txt
+    | Txt.count ":" txt < 2 = Nothing
+    | otherwise = case Txt.splitOn "::" txt of
         [single] -> do
             gs <- parsePartGroups True single
             if length gs == 8 then Just gs else Nothing
@@ -1153,7 +1701,7 @@ normalizeIpAddress raw =
                 then Just (leftGs <> replicate missing 0 <> rightGs)
                 else Nothing
         _ -> Nothing
-
+  where
     parsePartGroups :: Bool -> Text -> Maybe [Word16]
     parsePartGroups allowIpv4 part = go (Txt.splitOn ":" part)
       where
@@ -1176,33 +1724,25 @@ normalizeIpAddress raw =
     parseEmbeddedIpv4 :: Text -> Maybe [Word16]
     parseEmbeddedIpv4 raw4 = case Txt.splitOn "." raw4 of
         [a, b, c, d] -> do
-            oa <- parseOctet a
-            ob <- parseOctet b
-            oc <- parseOctet c
-            od <- parseOctet d
+            oa <- parseStrictIpv4Octet a
+            ob <- parseStrictIpv4Octet b
+            oc <- parseStrictIpv4Octet c
+            od <- parseStrictIpv4Octet d
             Just [fromIntegral (oa * 256 + ob), fromIntegral (oc * 256 + od)]
         _ -> Nothing
-      where
-        parseOctet :: Text -> Maybe Int
-        parseOctet o
-            | Txt.null o || Txt.length o > 3 || not (Txt.all Char.isDigit o) = Nothing
-            | otherwise =
-                let val :: Int
-                    val = Txt.foldl' (\ acc ch -> acc * 10 + Char.digitToInt ch) 0 o
-                in  if val <= 255 then Just val else Nothing
 
-    formatRfc5952 :: [Word16] -> Text
-    formatRfc5952 groups =
-        let (bestStart, bestLen) = findLongestZeroRun groups
-        in  if bestLen < 2
-                then Txt.intercalate ":" (map formatHex groups)
-                else
-                    let prefix :: [Text]
-                        prefix = map formatHex (take bestStart groups)
-                        suffix :: [Text]
-                        suffix = map formatHex (drop (bestStart + bestLen) groups)
-                    in  Txt.intercalate ":" prefix <> "::" <> Txt.intercalate ":" suffix
-
+formatRfc5952 :: [Word16] -> Text
+formatRfc5952 groups =
+    let (bestStart, bestLen) = findLongestZeroRun groups
+    in  if bestLen < 2
+            then Txt.intercalate ":" (map formatHex groups)
+            else
+                let prefix :: [Text]
+                    prefix = map formatHex (take bestStart groups)
+                    suffix :: [Text]
+                    suffix = map formatHex (drop (bestStart + bestLen) groups)
+                in  Txt.intercalate ":" prefix <> "::" <> Txt.intercalate ":" suffix
+  where
     formatHex :: Word16 -> Text
     formatHex w = Txt.pack (showHex w "")
 
@@ -1227,36 +1767,86 @@ normalizeIpAddress raw =
             | cLen > bLen = (cStart, cLen)
             | otherwise   = best
 
--- | 指定 IP アドレスに紐づくすべてのレート制限レコードを削除する (管理 CLI @unlock-ip@ 向け)。
--- @Username@ には @:@ が含まれない不変条件を利用し、@LIKE@ ワイルドカードによる部分一致・
--- IPv6 サフィックス誤一致を避けて第 2 コロン以降の厳密一致（RFC 5952 正規化済み）で削除する。
+-- | 指定 IP アドレスに紐づくすべてのレート制限レコードを既定 IPv6 プレフィックス (@/64@) で削除する (管理 CLI @unlock-ip@ 向け)。
 unlockIpRateLimits :: StorageHandle -> Text -> IO (Either StorageError Int)
-unlockIpRateLimits handle rawIp =
-    let ip :: Text
-        ip = normalizeIpAddress rawIp
-    in  if Txt.null ip
-            then pure (Right 0)
-            else
-                let loginIpKey :: Text
-                    loginIpKey = "login-ip:" <> ip
+unlockIpRateLimits = unlockIpRateLimitsWithPrefix defaultIpv6RateLimitPrefixBits
 
-                    registerIpKey :: Text
-                    registerIpKey = "register-ip:" <> ip
-                in  catchSqliteErrors $
-                        withImmediateTransaction handle.connection $ do
-                            SQLite.execute
-                                handle.connection
-                                "DELETE FROM auth_rate_limits\
-                                \ WHERE rate_key = ?\
-                                \    OR rate_key = ?\
-                                \    OR (substr(rate_key, 1, 6) = 'login:'\
-                                \        AND instr(substr(rate_key, 7), ':') > 0\
-                                \        AND substr(substr(rate_key, 7), instr(substr(rate_key, 7), ':') + 1) = ?)\
-                                \    OR (substr(rate_key, 1, 9) = 'pwchange:'\
-                                \        AND instr(substr(rate_key, 10), ':') > 0\
-                                \        AND substr(substr(rate_key, 10), instr(substr(rate_key, 10), ':') + 1) = ?)"
-                                (loginIpKey, registerIpKey, ip, ip)
-                            Right <$> SQLite.changes handle.connection
+-- | 指定 IP アドレス (単一 IP または IPv6 CIDR 表記) に紐づくすべてのレート制限レコードを削除する。
+-- IPv6 プレフィックスバケット (例: @2001:db8:abcd:1234::/64@) とレガシー個別アドレスキーの双方を対象とし、
+-- @login-ip:@ / @register-ip:@ / @argon2-ip:@ / @login:<user>:@ / @pwchange:<user>:@ を厳密一致で掃除する。
+unlockIpRateLimitsWithPrefix :: Ipv6RateLimitPrefixBits -> StorageHandle -> Text -> IO (Either StorageError Int)
+unlockIpRateLimitsWithPrefix prefixBits handle rawIp =
+    let targets :: [Text]
+        targets = resolveUnlockIpTargets prefixBits rawIp
+    in  if null targets
+            then pure (Right 0)
+            else catchSqliteErrors $
+                withImmediateTransaction handle.connection $ do
+                    totalDeleted <- sum <$> mapM (deleteIpTargetInTx handle.connection) targets
+                    pure (Right totalDeleted)
+  where
+    deleteIpTargetInTx :: SQLite.Connection -> Text -> IO Int
+    deleteIpTargetInTx conn target = do
+        let loginIpKey :: Text
+            loginIpKey = "login-ip:" <> target
+
+            registerIpKey :: Text
+            registerIpKey = "register-ip:" <> target
+
+            argon2IpKey :: Text
+            argon2IpKey = "argon2-ip:" <> target
+        SQLite.execute
+            conn
+            "DELETE FROM auth_rate_limits\
+            \ WHERE rate_key = ?\
+            \    OR rate_key = ?\
+            \    OR rate_key = ?\
+            \    OR (substr(rate_key, 1, 6) = 'login:'\
+            \        AND instr(substr(rate_key, 7), ':') > 0\
+            \        AND substr(substr(rate_key, 7), instr(substr(rate_key, 7), ':') + 1) = ?)\
+            \    OR (substr(rate_key, 1, 9) = 'pwchange:'\
+            \        AND instr(substr(rate_key, 10), ':') > 0\
+            \        AND substr(substr(rate_key, 10), instr(substr(rate_key, 10), ':') + 1) = ?)"
+            (loginIpKey, registerIpKey, argon2IpKey, target, target)
+        SQLite.changes conn
+
+resolveUnlockIpTargets :: Ipv6RateLimitPrefixBits -> Text -> [Text]
+resolveUnlockIpTargets prefixBits raw =
+    let trimmed :: Text
+        trimmed = Txt.strip raw
+    in  if Txt.null trimmed
+            then []
+            else case Txt.splitOn "/" trimmed of
+                [rawAddr, rawMask] ->
+                    case (parseIpv6Groups (stripBrackets (Txt.toLower rawAddr)), parseMaskBits rawMask) of
+                        (Just [0, 0, 0, 0, 0, 0xFFFF, hi, lo], Just 128) ->
+                            [formatIpv4FromWords hi lo]
+                        (Just groups, Just bits)
+                            | bits == 128 -> [formatRfc5952 groups]
+                            | otherwise   ->
+                                [formatRfc5952 (maskIpv6Groups bits groups) <> "/" <> Txt.pack (show bits)]
+                        _ -> [normalizeIpAddress trimmed]
+                _ ->
+                    let exactTarget :: Text
+                        exactTarget = normalizeIpAddress trimmed
+
+                        bucketTarget :: Text
+                        bucketTarget = rateLimitIpBucket prefixBits trimmed
+                    in  if exactTarget == bucketTarget
+                            then [exactTarget]
+                            else [exactTarget, bucketTarget]
+  where
+    stripBrackets :: Text -> Text
+    stripBrackets t = case Txt.stripPrefix "[" t of
+        Just rest -> fromMaybe t (Txt.stripSuffix "]" rest)
+        Nothing   -> t
+
+    parseMaskBits :: Text -> Maybe Int
+    parseMaskBits s
+        | Txt.null s || Txt.length s > 3 || not (Txt.all Char.isDigit s) = Nothing
+        | otherwise = case readMaybe (Txt.unpack s) :: Maybe Int of
+            Just n | n >= 1 && n <= 128 -> Just n
+            _                           -> Nothing
 
 -- | ログイン成功時に指定キーの失敗カウンタ・ロック状態をクリアする。
 clearLoginRateLimit :: StorageHandle -> Text -> IO (Either StorageError ())
@@ -1298,12 +1888,31 @@ deleteUserRateLimitsInTx conn unameText = do
 
         pwHigh :: Text
         pwHigh = "pwchange:" <> unameText <> ";"
+
+        loginUserKey :: Text
+        loginUserKey = "login-user:" <> unameText
+
+        pwUserKey :: Text
+        pwUserKey = "pwchange-user:" <> unameText
+
+        argon2UserKey :: Text
+        argon2UserKey = "argon2-user:" <> unameText
     SQLite.execute
         conn
         "DELETE FROM auth_rate_limits\
         \ WHERE rate_key = ? OR (rate_key >= ? AND rate_key < ?)\
-        \    OR rate_key = ? OR (rate_key >= ? AND rate_key < ?)"
-        (loginExact, loginLow, loginHigh, pwExact, pwLow, pwHigh)
+        \    OR rate_key = ? OR (rate_key >= ? AND rate_key < ?)\
+        \    OR rate_key = ? OR rate_key = ? OR rate_key = ?"
+        ( loginExact
+        , loginLow
+        , loginHigh
+        , pwExact
+        , pwLow
+        , pwHigh
+        , loginUserKey
+        , pwUserKey
+        , argon2UserKey
+        )
     SQLite.changes conn
 
 -- | ロック期限切れかつ 24 時間以上更新されていない古いレート制限レコードを一括削除する。

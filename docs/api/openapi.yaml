@@ -4,7 +4,9 @@ info:
   description: |
     TamaTsuzura Web API specification (Document CRUD, CGI-Compatible SQLite Cookie Authentication & Account Management, Revision History & Comparison).
     Designed to run identically on both shared-hosting CGI (wai-extra) and standalone Warp servers.
-  version: 0.7.0
+    All 2xx authenticated responses (except session-revoking endpoints `/api/auth/logout` and `/api/auth/sessions/revoke-all`)
+    include `X-TamaTsuzura-User-Id` so multi-tab clients can detect cross-user session switches before caching or rendering responses.
+  version: 0.8.0
 tags:
   - name: health
     description: Server health check
@@ -62,6 +64,8 @@ paths:
               description: Session cookie (`<COOKIE_NAME>=<token>; HttpOnly; SameSite=Lax; Path=<COOKIE_PATH>`, defaults `tamatsuzura_session` and `/`)
               schema:
                 type: string
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
           content:
             application/json:
               schema:
@@ -100,6 +104,8 @@ paths:
               description: Session cookie (`<COOKIE_NAME>=<token>; HttpOnly; SameSite=Lax; Path=<COOKIE_PATH>`, defaults `tamatsuzura_session` and `/`)
               schema:
                 type: string
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
           content:
             application/json:
               schema:
@@ -160,6 +166,8 @@ paths:
               description: Optional refreshed session cookie emitted when sliding session extension occurs
               schema:
                 type: string
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
           content:
             application/json:
               schema:
@@ -188,6 +196,9 @@ paths:
       responses:
         '200':
           description: Profile updated
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
           content:
             application/json:
               schema:
@@ -228,6 +239,8 @@ paths:
               description: Newly rotated session cookie
               schema:
                 type: string
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
           content:
             application/json:
               schema:
@@ -344,6 +357,9 @@ paths:
       responses:
         '200':
           description: Matching document summaries and total count
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
           content:
             application/json:
               schema:
@@ -385,6 +401,9 @@ paths:
       responses:
         '201':
           description: Document created
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
           content:
             application/json:
               schema:
@@ -416,6 +435,9 @@ paths:
       responses:
         '200':
           description: Full document
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
           content:
             application/json:
               schema:
@@ -453,6 +475,9 @@ paths:
       responses:
         '200':
           description: Updated document
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
           content:
             application/json:
               schema:
@@ -484,6 +509,9 @@ paths:
       responses:
         '200':
           description: Document moved to trash
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
           content:
             application/json:
               schema:
@@ -515,6 +543,9 @@ paths:
       responses:
         '200':
           description: Document restored
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
           content:
             application/json:
               schema:
@@ -547,6 +578,9 @@ paths:
       responses:
         '204':
           description: Document permanently deleted
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -594,6 +628,9 @@ paths:
       responses:
         '200':
           description: Revision summaries and total count
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
           content:
             application/json:
               schema:
@@ -624,6 +661,9 @@ paths:
       responses:
         '200':
           description: Reconstructed revision detail
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
           content:
             application/json:
               schema:
@@ -664,6 +704,9 @@ paths:
       responses:
         '200':
           description: Updated document after restoring the historical revision
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
           content:
             application/json:
               schema:
@@ -710,6 +753,9 @@ paths:
       responses:
         '200':
           description: Comparison summary and unified diff between the two revisions
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
           content:
             application/json:
               schema:
@@ -732,6 +778,9 @@ paths:
       responses:
         '200':
           description: Sorted list of distinct tags used by the authenticated user's active documents
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
           content:
             application/json:
               schema:
@@ -750,6 +799,9 @@ paths:
       responses:
         '200':
           description: Sorted list of distinct folder paths used by the authenticated user's active documents
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
           content:
             application/json:
               schema:
@@ -841,7 +893,7 @@ components:
             $ref: '#/components/schemas/ApiError'
 
     TooManyRequests:
-      description: Too many consecutive failed authentication attempts; retry after the indicated backoff window
+      description: Rate limit exceeded (consecutive failed attempts, IPv6 subnet / per-user backoff, or Argon2id execution burst cap); retry after the indicated window
       headers:
         Retry-After:
           description: Seconds to wait before retrying
@@ -851,6 +903,12 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ApiError'
+
+  headers:
+    AuthUserId:
+      description: Authenticated user ID for 2xx authenticated responses (omitted on logout / revoke-all and unauthenticated responses)
+      schema:
+        $ref: '#/components/schemas/UserId'
 
   schemas:
     HealthStatus:
@@ -1011,6 +1069,12 @@ components:
           $ref: '#/components/schemas/UserProfile'
         csrf_token:
           $ref: '#/components/schemas/CsrfToken'
+        session_expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Optional UTC expiration timestamp of the active SQLite session (used by clients to bound offline auth cache lifetime)
+          example: '2026-04-07T00:00:00Z'
 
     DocumentId:
       type: string

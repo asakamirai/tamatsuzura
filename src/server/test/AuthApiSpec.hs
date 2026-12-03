@@ -73,7 +73,8 @@ import           TamaTsuzura.Server.Auth.Crypto
     , mkSessionToken
     )
 import           TamaTsuzura.Server.Auth.Middleware
-    ( csrfHeaderName
+    ( authUserIdResponseHeaderName
+    , csrfHeaderName
     , isRequestHttps
     , shouldExtendSession
     , slidingExtensionThreshold
@@ -91,6 +92,7 @@ import           TamaTsuzura.Server.Storage.Auth
     ( StoredSession(..)
     , createSessionWith
     , defaultSessionTtlSeconds
+    , mkMaxSessionsPerUser
     , mkSessionTtlSeconds
     )
 import           Test.Hspec                        (Spec, describe, expectationFailure, it, shouldBe, shouldSatisfy)
@@ -867,6 +869,170 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             assertStatusCode 200 resSub
             lookup "Strict-Transport-Security" (WaiTest.simpleHeaders resSub)
                 `shouldBe` Just "max-age=31536000; includeSubDomains"
+
+        -- M32 Phase 1: IPv6 /64 rotation defense, IP-independent user defense, success-independent Argon2id burst cap,
+        -- per-user session cap, X-TamaTsuzura-User-Id response header, and session_expires_at
+        cap2 <- mustRight (mkMaxSessionsPerUser 2)
+        withFastTestApp defaultFastAuthConfig { trustProxyHeaders = True, maxSessionsPerUser = cap2 } $ \ appM32 _ -> do
+            -- 1. IPv6 /64 rotation cannot bypass login rate limit
+            mapM_ (\ i -> do
+                let v6 :: ByteString
+                    v6 = "2001:db8:abcd:1234::" <> BS8.pack (show i)
+                r <- sendRequest appM32 Http.methodPost "/api/auth/login" [("X-Forwarded-For", v6)]
+                    (Just "{\"username\":\"v6_victim\",\"password\":\"wrong-pass\"}")
+                assertStatusCode 401 r
+                ) ([1 .. 5] :: [Int])
+            resV6Locked <- sendRequest appM32 Http.methodPost "/api/auth/login" [("X-Forwarded-For", "2001:db8:abcd:1234::ffff")]
+                (Just "{\"username\":\"v6_victim\",\"password\":\"wrong-pass\"}")
+            assertStatusCode 429 resV6Locked
+            -- Different /64 subnet is not blocked by the first /64's user+ip key
+            resOtherV6 <- sendRequest appM32 Http.methodPost "/api/auth/login" [("X-Forwarded-For", "2001:db8:abcd:9999::1")]
+                (Just "{\"username\":\"v6_victim\",\"password\":\"wrong-pass\"}")
+            assertStatusCode 401 resOtherV6
+
+            -- 2. Distributed login attempts across distinct IPv4 addresses are capped by per-user Argon2id burst (15/min)
+            mapM_ (\ i -> do
+                let ip :: ByteString
+                    ip = "198.51.100." <> BS8.pack (show i)
+                r <- sendRequest appM32 Http.methodPost "/api/auth/login" [("X-Forwarded-For", ip)]
+                    (Just "{\"username\":\"distributed_victim\",\"password\":\"wrong-pass\"}")
+                assertStatusCode 401 r
+                ) ([1 .. 15] :: [Int])
+            resDistLocked <- sendRequest appM32 Http.methodPost "/api/auth/login" [("X-Forwarded-For", "198.51.100.250")]
+                (Just "{\"username\":\"distributed_victim\",\"password\":\"wrong-pass\"}")
+            assertStatusCode 429 resDistLocked
+
+            -- 3. Authenticated user ID response header, session_expires_at, and per-user session cap (max=2)
+            resHealth <- sendRequest appM32 Http.methodGet "/api/health" [] Nothing
+            assertStatusCode 200 resHealth
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resHealth) `shouldBe` Nothing
+
+            resReg <- sendRequest appM32 Http.methodPost "/api/auth/register" [("X-Forwarded-For", "203.0.113.101")]
+                (Just "{\"username\":\"m32_alice\",\"password\":\"m32-secret-pass-1\"}")
+            assertStatusCode 201 resReg
+            regSession <- decodeBody resReg :: IO AuthSessionResponse
+            regSession.sessionExpiresAt `shouldSatisfy` (/= Nothing)
+            let expectedUidHdr :: ByteString
+                expectedUidHdr = TxtEnc.encodeUtf8 (toText regSession.user.id)
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resReg) `shouldBe` Just expectedUidHdr
+            cookie1 <- extractSetCookieHeader resReg >>= extractCookiePair
+
+            -- Login #2 without prior cookie -> creates 2nd active session
+            resLogin2 <- sendRequest appM32 Http.methodPost "/api/auth/login" [("X-Forwarded-For", "203.0.113.102")]
+                (Just "{\"username\":\"m32_alice\",\"password\":\"m32-secret-pass-1\"}")
+            assertStatusCode 200 resLogin2
+            login2Session <- decodeBody resLogin2 :: IO AuthSessionResponse
+            login2Session.sessionExpiresAt `shouldSatisfy` (/= Nothing)
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resLogin2) `shouldBe` Just expectedUidHdr
+            cookie2 <- extractSetCookieHeader resLogin2 >>= extractCookiePair
+
+            -- Login #3 without prior cookie -> cap=2 evicts oldest session (cookie1)
+            resLogin3 <- sendRequest appM32 Http.methodPost "/api/auth/login" [("X-Forwarded-For", "203.0.113.103")]
+                (Just "{\"username\":\"m32_alice\",\"password\":\"m32-secret-pass-1\"}")
+            assertStatusCode 200 resLogin3
+            cookie3 <- extractSetCookieHeader resLogin3 >>= extractCookiePair
+
+            resMe1 <- sendRequest appM32 Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1)] Nothing
+            assertStatusCode 401 resMe1
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resMe1) `shouldBe` Nothing
+
+            resMe2 <- sendRequest appM32 Http.methodGet "/api/auth/me" [(Http.hCookie, cookie2)] Nothing
+            assertStatusCode 200 resMe2
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resMe2) `shouldBe` Just expectedUidHdr
+
+            resDocs <- sendRequest appM32 Http.methodGet "/api/documents" [(Http.hCookie, cookie3)] Nothing
+            assertStatusCode 200 resDocs
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resDocs) `shouldBe` Just expectedUidHdr
+
+            -- 4. Success-independent Argon2id burst cap blocks rapid repeated valid logins (>15/min for same user)
+            -- Already ran 2 valid logins for m32_alice above; next 13 succeed (total 15), 16th returns 429
+            mapM_ (\ _ -> do
+                r <- sendRequest appM32 Http.methodPost "/api/auth/login" [("X-Forwarded-For", "203.0.113.104")]
+                    (Just "{\"username\":\"m32_alice\",\"password\":\"m32-secret-pass-1\"}")
+                assertStatusCode 200 r
+                ) ([1 .. 13] :: [Int])
+            resBurstBlocked <- sendRequest appM32 Http.methodPost "/api/auth/login" [("X-Forwarded-For", "203.0.113.104")]
+                (Just "{\"username\":\"m32_alice\",\"password\":\"m32-secret-pass-1\"}")
+            assertStatusCode 429 resBurstBlocked
+
+            -- 5. Authenticated 4xx error responses, logout, and revoke-all omit X-TamaTsuzura-User-Id;
+            --    password change includes X-TamaTsuzura-User-Id + session_expires_at and enforces pwchange-user limit (10 across IPs)
+            resLatestLogin <- sendRequest appM32 Http.methodPost "/api/auth/register" [("X-Forwarded-For", "203.0.113.105")]
+                (Just "{\"username\":\"m32_bob\",\"password\":\"m32-secret-pass-2\"}")
+            assertStatusCode 201 resLatestLogin
+            bobSess <- decodeBody resLatestLogin :: IO AuthSessionResponse
+            bobCookie <- extractSetCookieHeader resLatestLogin >>= extractCookiePair
+            let bobUidHdr :: ByteString
+                bobUidHdr = TxtEnc.encodeUtf8 (toText bobSess.user.id)
+
+            -- Authenticated 404 must NOT leak X-TamaTsuzura-User-Id
+            resBobMissingDoc <- sendRequest appM32 Http.methodGet "/api/documents/nonexistent-doc-id"
+                [(Http.hCookie, bobCookie)]
+                Nothing
+            assertStatusCode 404 resBobMissingDoc
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resBobMissingDoc) `shouldBe` Nothing
+
+            -- Authenticated 401 on wrong current_password must NOT leak X-TamaTsuzura-User-Id
+            resBobBadPw <- sendRequest appM32 Http.methodPut "/api/auth/password"
+                [ (Http.hCookie, bobCookie)
+                , (csrfHeaderName, TxtEnc.encodeUtf8 (toText bobSess.csrfToken))
+                , ("X-Forwarded-For", "203.0.113.110")
+                ]
+                (Just "{\"current_password\":\"wrong-current\",\"new_password\":\"m32-new-secret-2\"}")
+            assertStatusCode 401 resBobBadPw
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resBobBadPw) `shouldBe` Nothing
+
+            -- Successful PUT /api/auth/password emits X-TamaTsuzura-User-Id and session_expires_at
+            resBobPwOk <- sendRequest appM32 Http.methodPut "/api/auth/password"
+                [ (Http.hCookie, bobCookie)
+                , (csrfHeaderName, TxtEnc.encodeUtf8 (toText bobSess.csrfToken))
+                , ("X-Forwarded-For", "203.0.113.110")
+                ]
+                (Just "{\"current_password\":\"m32-secret-pass-2\",\"new_password\":\"m32-new-secret-2\"}")
+            assertStatusCode 200 resBobPwOk
+            bobPwSess <- decodeBody resBobPwOk :: IO AuthSessionResponse
+            bobPwSess.sessionExpiresAt `shouldSatisfy` (/= Nothing)
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resBobPwOk) `shouldBe` Just bobUidHdr
+            bobCookie2 <- extractSetCookieHeader resBobPwOk >>= extractCookiePair
+
+            -- IP-independent pwchange-user limit triggers after 10 failures across distinct IPs
+            mapM_ (\ i -> do
+                let ip :: ByteString
+                    ip = "203.0.113." <> BS8.pack (show (120 + i))
+                r <- sendRequest appM32 Http.methodPut "/api/auth/password"
+                    [ (Http.hCookie, bobCookie2)
+                    , (csrfHeaderName, TxtEnc.encodeUtf8 (toText bobPwSess.csrfToken))
+                    , ("X-Forwarded-For", ip)
+                    ]
+                    (Just "{\"current_password\":\"wrong-current\",\"new_password\":\"m32-new-secret-3\"}")
+                assertStatusCode 401 r
+                ) ([1 .. 10] :: [Int])
+            resPwUserLocked <- sendRequest appM32 Http.methodPut "/api/auth/password"
+                [ (Http.hCookie, bobCookie2)
+                , (csrfHeaderName, TxtEnc.encodeUtf8 (toText bobPwSess.csrfToken))
+                , ("X-Forwarded-For", "203.0.113.199")
+                ]
+                (Just "{\"current_password\":\"wrong-current\",\"new_password\":\"m32-new-secret-3\"}")
+            assertStatusCode 429 resPwUserLocked
+
+            -- Revoke-all omits X-TamaTsuzura-User-Id
+            resBobRevoke <- sendRequest appM32 Http.methodPost "/api/auth/sessions/revoke-all"
+                [(Http.hCookie, bobCookie2), (csrfHeaderName, TxtEnc.encodeUtf8 (toText bobPwSess.csrfToken))]
+                Nothing
+            assertStatusCode 200 resBobRevoke
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resBobRevoke) `shouldBe` Nothing
+
+            -- Logout omits X-TamaTsuzura-User-Id
+            resCarol <- sendRequest appM32 Http.methodPost "/api/auth/register" [("X-Forwarded-For", "203.0.113.106")]
+                (Just "{\"username\":\"m32_carol\",\"password\":\"m32-secret-pass-3\"}")
+            assertStatusCode 201 resCarol
+            carolSess <- decodeBody resCarol :: IO AuthSessionResponse
+            carolCookie <- extractSetCookieHeader resCarol >>= extractCookiePair
+            resCarolLogout <- sendRequest appM32 Http.methodPost "/api/auth/logout"
+                [(Http.hCookie, carolCookie), (csrfHeaderName, TxtEnc.encodeUtf8 (toText carolSess.csrfToken))]
+                Nothing
+            assertStatusCode 204 resCarolLogout
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resCarolLogout) `shouldBe` Nothing
 
 csrfAndIsolationSpec :: Spec
 csrfAndIsolationSpec = describe "CSRF enforcement, Origin check, and multi-user API isolation" $ do

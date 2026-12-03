@@ -131,7 +131,8 @@ import           TamaTsuzura.Server.Auth.Crypto
     , verifyPassword
     )
 import           TamaTsuzura.Server.Auth.Middleware
-    ( csrfSessionAuthHandlerWithRunner
+    ( authUserIdResponseHeaderName
+    , csrfSessionAuthHandlerWithRunner
     , noStoreCacheMiddleware
     , normalizeCookieHeadersMiddleware
     , normalizeRequestSecurityMiddleware
@@ -163,18 +164,19 @@ import           TamaTsuzura.Server.Storage
 import qualified TamaTsuzura.Server.Storage       as Storage
 import           TamaTsuzura.Server.Storage.Auth
     ( AuthenticatedSession(..)
+    , BurstLimitSpec(..)
     , StoredSession(..)
     , StoredUser(..)
     , changeUserPasswordAndRotateSession
-    , clearLoginRateLimit
     , deleteUserSessions
     , getUserById
     , getUserByUsername
     , logoutSession
-    , registerUserWithSession
-    , releaseRateLimitSuccess
-    , reserveRateLimits
-    , rotateLoginSession
+    , rateLimitIpBucket
+    , registerUserWithSessionWithLimit
+    , releaseAuthSuccess
+    , reserveAuthLimits
+    , rotateLoginSessionWithLimit
     , updateUserDisplayName
     )
 
@@ -188,6 +190,22 @@ maxRawRequestBodyBytes = 16 * 1024 * 1024
 -- 認証ペイロードに不要な巨大ボディを早期遮断し DoS 攻撃面を縮小する。
 maxAuthRequestBodyBytes :: Int
 maxAuthRequestBodyBytes = 16 * 1024
+
+-- | 成功時にもリセットされない Argon2id 実行スロットリング (固定窓) の上限設定。
+argon2UserBurstMaxRequests :: Int
+argon2UserBurstMaxRequests = 15
+
+argon2IpBurstMaxRequests :: Int
+argon2IpBurstMaxRequests = 60
+
+argon2BurstWindowSeconds :: Int
+argon2BurstWindowSeconds = 60
+
+loginUserFailureThreshold :: Int
+loginUserFailureThreshold = 20
+
+pwChangeUserFailureThreshold :: Int
+pwChangeUserFailureThreshold = 10
 
 data RequestBodyTooLarge = RequestBodyTooLarge
     deriving (Show)
@@ -216,28 +234,45 @@ mkApplicationWithAuth authCfg storageCfg =
         $ \ req respond ->
             withRequestStorage storageCfg $ \ storageRunner -> do
                 extendedCookieRef <- newIORef (Nothing :: Maybe Text)
-                let respondWithExtendedCookie :: Wai.Response -> IO Wai.ResponseReceived
-                    respondWithExtendedCookie res = do
+                authUserIdRef <- newIORef (Nothing :: Maybe UserId)
+                let respondWithAuthMeta :: Wai.Response -> IO Wai.ResponseReceived
+                    respondWithAuthMeta res = do
                         mRefreshedCookie <- readIORef extendedCookieRef
-                        case mRefreshedCookie of
-                            Nothing -> respond res
-                            Just cookieHdr ->
-                                let hasSetCookie :: Bool
-                                    hasSetCookie = any (\ (name, _) -> name == Http.hSetCookie) (Wai.responseHeaders res)
-                                in  if hasSetCookie
-                                        then respond res
-                                        else respond (Wai.mapResponseHeaders ((Http.hSetCookie, TxtEnc.encodeUtf8 cookieHdr) :) res)
+                        mAuthUserId <- readIORef authUserIdRef
+                        let withCookie :: Wai.Response
+                            withCookie = case mRefreshedCookie of
+                                Nothing -> res
+                                Just cookieHdr ->
+                                    let hasSetCookie :: Bool
+                                        hasSetCookie = any (\ (name, _) -> name == Http.hSetCookie) (Wai.responseHeaders res)
+                                    in  if hasSetCookie
+                                            then res
+                                            else Wai.mapResponseHeaders ((Http.hSetCookie, TxtEnc.encodeUtf8 cookieHdr) :) res
+
+                            statusCodeVal :: Int
+                            statusCodeVal = Http.statusCode (Wai.responseStatus withCookie)
+
+                            withUserId :: Wai.Response
+                            withUserId = case mAuthUserId of
+                                Just uid | statusCodeVal >= 200 && statusCodeVal < 300 ->
+                                    let hasUserHdr :: Bool
+                                        hasUserHdr = any (\ (name, _) -> name == authUserIdResponseHeaderName) (Wai.responseHeaders withCookie)
+                                    in  if hasUserHdr
+                                            then withCookie
+                                            else Wai.mapResponseHeaders ((authUserIdResponseHeaderName, TxtEnc.encodeUtf8 (toText uid)) :) withCookie
+                                _ -> withCookie
+                        respond withUserId
 
                     servantApp :: Wai.Application
                     servantApp = Servant.serveWithContext
                         tamaTsuzuraApiProxy
                         ( apiErrorFormatters
-                            :. sessionAuthHandlerWithRunner authCfg storageRunner extendedCookieRef
-                            :. csrfSessionAuthHandlerWithRunner authCfg storageRunner extendedCookieRef
+                            :. sessionAuthHandlerWithRunner authCfg storageRunner extendedCookieRef authUserIdRef
+                            :. csrfSessionAuthHandlerWithRunner authCfg storageRunner extendedCookieRef authUserIdRef
                             :. EmptyContext
                         )
-                        (serverHandlers authCfg storageRunner)
-                servantApp req respondWithExtendedCookie
+                        (serverHandlers authCfg storageRunner authUserIdRef)
+                servantApp req respondWithAuthMeta
 
 -- | 既定の 'defaultAuthConfig' を用いた Warp 開発・スタンドアロン運用向け WAI アプリケーションを構築する。
 -- @staticDir@ が指定された場合、@/api/...@ 以外へのリクエストを静的アセット配信へ振り分ける。
@@ -458,18 +493,18 @@ jsonErrorResponse status apiErr =
         [(Http.hContentType, jsonContentType)]
         (Aeson.encode apiErr)
 
-serverHandlers :: AuthConfig -> StorageRunner -> Server TamaTsuzuraApi
-serverHandlers authCfg storageRunner =
+serverHandlers :: AuthConfig -> StorageRunner -> IORef (Maybe UserId) -> Server TamaTsuzuraApi
+serverHandlers authCfg storageRunner authUserIdRef =
     handleHealth authCfg storageRunner
-        :<|> authHandlers authCfg storageRunner
+        :<|> authHandlers authCfg storageRunner authUserIdRef
         :<|> documentsHandlers storageRunner
         :<|> handleListTags storageRunner
         :<|> handleListFolders storageRunner
 
-authHandlers :: AuthConfig -> StorageRunner -> Server AuthApi
-authHandlers authCfg storageRunner =
-    handleRegister authCfg storageRunner
-        :<|> handleLogin authCfg storageRunner
+authHandlers :: AuthConfig -> StorageRunner -> IORef (Maybe UserId) -> Server AuthApi
+authHandlers authCfg storageRunner authUserIdRef =
+    handleRegister authCfg storageRunner authUserIdRef
+        :<|> handleLogin authCfg storageRunner authUserIdRef
         :<|> handleLogout authCfg storageRunner
         :<|> handleMe
         :<|> handleUpdateProfile storageRunner
@@ -513,12 +548,13 @@ handleHealth authCfg storageRunner = do
 handleRegister ::
        AuthConfig
     -> StorageRunner
+    -> IORef (Maybe UserId)
     -> IsSecure
     -> Maybe RawCookieHeader
     -> Maybe Text
     -> RegisterRequest
     -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
-handleRegister authCfg storageRunner isSec mCookieHdr mClientIp req = do
+handleRegister authCfg storageRunner authUserIdRef isSec mCookieHdr mClientIp req = do
     case authCfg.registrationPolicy of
         RegistrationClosed ->
             Servant.throwError $ apiErrorToServerError ApiError
@@ -528,11 +564,18 @@ handleRegister authCfg storageRunner isSec mCookieHdr mClientIp req = do
                 }
         RegistrationOpen -> pure ()
 
-    let clientIp :: Text
-        clientIp = fromMaybe "unknown" mClientIp
+    let ipBucket :: Text
+        ipBucket = rateLimitIpBucket authCfg.rateLimitIpv6PrefixBits (fromMaybe "unknown" mClientIp)
 
         registerIpKey :: Text
-        registerIpKey = "register-ip:" <> clientIp
+        registerIpKey = "register-ip:" <> ipBucket
+
+        argon2IpBurst :: BurstLimitSpec
+        argon2IpBurst = BurstLimitSpec
+            { rateKey       = "argon2-ip:" <> ipBucket
+            , maxRequests   = argon2IpBurstMaxRequests
+            , windowSeconds = argon2BurstWindowSeconds
+            }
 
     validatedReq <-
         either
@@ -541,12 +584,12 @@ handleRegister authCfg storageRunner isSec mCookieHdr mClientIp req = do
             (validateRegisterRequest req)
 
     -- 同時バーストによる並列 Argon2id CPU/RAM 枯渇を防ぐため、検証・ハッシュ計算前に
-    -- BEGIN IMMEDIATE でレート制限枠を原子的に予約・検査する
-    mRetryAfter <- runStorage storageRunner (\ h -> reserveRateLimits h [(registerIpKey, 5)])
-    case mRetryAfter of
-        Just retryAfterSec ->
+    -- BEGIN IMMEDIATE で失敗レート制限＋固定窓バースト制限を原子的に予約・検査する
+    eReserve <- runStorage storageRunner (\ h -> reserveAuthLimits h [(registerIpKey, 5)] [argon2IpBurst] Nothing)
+    case eReserve of
+        Left retryAfterSec ->
             Servant.throwError (rateLimitedServerError retryAfterSec)
-        Nothing -> pure ()
+        Right _ -> pure ()
 
     -- 重複ユーザー名の場合は高コストな Argon2id 計算を省略して即時 409 を返す
     -- (レースコンディション時は createUser の BEGIN IMMEDIATE が原子的重複検査を保証する)
@@ -568,45 +611,75 @@ handleRegister authCfg storageRunner isSec mCookieHdr mClientIp req = do
         mOldSessionHash = extractPreviousSessionHash authCfg.cookieName mCookieHdr
 
     (storedUser, rawToken, storedSession) <- runStorage storageRunner $ \ handle ->
-        registerUserWithSession
+        registerUserWithSessionWithLimit
             handle
             validatedReq.username
             validatedReq.displayName
             pwHash
             authCfg.sessionTtl
+            authCfg.maxSessionsPerUser
             mOldSessionHash
 
+    liftIO (writeIORef authUserIdRef (Just storedUser.profile.id))
     let cookieHeader :: Text
         cookieHeader = buildSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken
     pure $ Servant.addHeader cookieHeader AuthSessionResponse
-        { user      = storedUser.profile
-        , csrfToken = storedSession.csrfToken
+        { user             = storedUser.profile
+        , csrfToken        = storedSession.csrfToken
+        , sessionExpiresAt = Just storedSession.expiresAt
         }
 
 handleLogin ::
        AuthConfig
     -> StorageRunner
+    -> IORef (Maybe UserId)
     -> IsSecure
     -> Maybe RawCookieHeader
     -> Maybe Text
     -> LoginRequest
     -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
-handleLogin authCfg storageRunner isSec mCookieHdr mClientIp req = do
-    let clientIp :: Text
-        clientIp = fromMaybe "unknown" mClientIp
+handleLogin authCfg storageRunner authUserIdRef isSec mCookieHdr mClientIp req = do
+    let ipBucket :: Text
+        ipBucket = rateLimitIpBucket authCfg.rateLimitIpv6PrefixBits (fromMaybe "unknown" mClientIp)
+
+        unameText :: Text
+        unameText = toText req.username
 
         userIpKey :: Text
-        userIpKey = "login:" <> toText req.username <> ":" <> clientIp
+        userIpKey = "login:" <> unameText <> ":" <> ipBucket
 
         ipOnlyKey :: Text
-        ipOnlyKey = "login-ip:" <> clientIp
+        ipOnlyKey = "login-ip:" <> ipBucket
 
-    -- CGI 同時バーストによる並列 Argon2id DoS を防ぐため、検証前にレート制限を原子的予約・検査する
-    mRetryAfter <- runStorage storageRunner (\ h -> reserveRateLimits h [(userIpKey, 5), (ipOnlyKey, 20)])
-    case mRetryAfter of
-        Just retryAfterSec ->
+        userOnlyKey :: Text
+        userOnlyKey = "login-user:" <> unameText
+
+        burstSpecs :: [BurstLimitSpec]
+        burstSpecs =
+            [ BurstLimitSpec
+                { rateKey       = "argon2-user:" <> unameText
+                , maxRequests   = argon2UserBurstMaxRequests
+                , windowSeconds = argon2BurstWindowSeconds
+                }
+            , BurstLimitSpec
+                { rateKey       = "argon2-ip:" <> ipBucket
+                , maxRequests   = argon2IpBurstMaxRequests
+                , windowSeconds = argon2BurstWindowSeconds
+                }
+            ]
+
+    -- CGI 同時バースト・IPv6 回転・正常認証連打による並列 Argon2id DoS を防ぐため、
+    -- 検証前に失敗バックオフ制限と成功時非リセットのバースト制限を原子的に予約・検査する
+    eReserve <- runStorage storageRunner $ \ h ->
+        reserveAuthLimits
+            h
+            [(userIpKey, 5), (ipOnlyKey, 20), (userOnlyKey, loginUserFailureThreshold)]
+            burstSpecs
+            (Just ipOnlyKey)
+    mIpReceipt <- case eReserve of
+        Left retryAfterSec ->
             Servant.throwError (rateLimitedServerError retryAfterSec)
-        Nothing -> pure ()
+        Right receipt -> pure receipt
 
     mStoredUser <- runStorage storageRunner (`getUserByUsername` req.username)
     storedUser <- case mStoredUser of
@@ -622,19 +695,21 @@ handleLogin authCfg storageRunner isSec mCookieHdr mClientIp req = do
                 then pure userRec
                 else Servant.throwError (apiErrorToServerError invalidCredentialsError)
 
-    () <- runStorage storageRunner (\ h -> releaseRateLimitSuccess h userIpKey ipOnlyKey)
+    () <- runStorage storageRunner (\ h -> releaseAuthSuccess h [userIpKey, userOnlyKey] mIpReceipt)
 
     let mOldSessionHash :: Maybe SessionTokenHash
         mOldSessionHash = extractPreviousSessionHash authCfg.cookieName mCookieHdr
 
     (rawToken, storedSession) <- runStorage storageRunner $ \ handle ->
-        rotateLoginSession handle storedUser.profile.id authCfg.sessionTtl mOldSessionHash
+        rotateLoginSessionWithLimit handle storedUser.profile.id authCfg.sessionTtl authCfg.maxSessionsPerUser mOldSessionHash
 
+    liftIO (writeIORef authUserIdRef (Just storedUser.profile.id))
     let cookieHeader :: Text
         cookieHeader = buildSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken
     pure $ Servant.addHeader cookieHeader AuthSessionResponse
-        { user      = storedUser.profile
-        , csrfToken = storedSession.csrfToken
+        { user             = storedUser.profile
+        , csrfToken        = storedSession.csrfToken
+        , sessionExpiresAt = Just storedSession.expiresAt
         }
 
 handleLogout ::
@@ -658,8 +733,9 @@ handleMe sessionCtx _isSec _mCookieHdr =
     -- スライディングセッション延長と Set-Cookie 付与は認証ハンドラおよび応答ラッパで
     -- 全認証済みエンドポイント共通に処理される。
     pure $ Servant.noHeader AuthSessionResponse
-        { user      = sessionCtx.authenticated.user
-        , csrfToken = sessionCtx.authenticated.session.csrfToken
+        { user             = sessionCtx.authenticated.user
+        , csrfToken        = sessionCtx.authenticated.session.csrfToken
+        , sessionExpiresAt = Just sessionCtx.authenticated.session.expiresAt
         }
 
 handleUpdateProfile ::
@@ -682,11 +758,31 @@ handleChangePassword authCfg storageRunner csrfSession isSec mClientIp req = do
     let uid :: UserId
         uid = csrfSession.authenticated.user.id
 
-        clientIp :: Text
-        clientIp = fromMaybe "unknown" mClientIp
+        ipBucket :: Text
+        ipBucket = rateLimitIpBucket authCfg.rateLimitIpv6PrefixBits (fromMaybe "unknown" mClientIp)
+
+        unameText :: Text
+        unameText = toText csrfSession.authenticated.user.username
 
         pwRateKey :: Text
-        pwRateKey = "pwchange:" <> toText csrfSession.authenticated.user.username <> ":" <> clientIp
+        pwRateKey = "pwchange:" <> unameText <> ":" <> ipBucket
+
+        pwUserKey :: Text
+        pwUserKey = "pwchange-user:" <> unameText
+
+        burstSpecs :: [BurstLimitSpec]
+        burstSpecs =
+            [ BurstLimitSpec
+                { rateKey       = "argon2-user:" <> unameText
+                , maxRequests   = argon2UserBurstMaxRequests
+                , windowSeconds = argon2BurstWindowSeconds
+                }
+            , BurstLimitSpec
+                { rateKey       = "argon2-ip:" <> ipBucket
+                , maxRequests   = argon2IpBurstMaxRequests
+                , windowSeconds = argon2BurstWindowSeconds
+                }
+            ]
 
     validatedReq <-
         either
@@ -694,12 +790,14 @@ handleChangePassword authCfg storageRunner csrfSession isSec mClientIp req = do
             pure
             (validateChangePasswordRequest req)
 
-    -- 同時バーストによる並列 Argon2id 検証 DoS を防ぐため、検証前にレート制限枠を原子的予約・検査する
-    mRetryAfter <- runStorage storageRunner (\ h -> reserveRateLimits h [(pwRateKey, 5)])
-    case mRetryAfter of
-        Just retryAfterSec ->
+    -- 同時バースト・正常変更連打による並列 Argon2id 検証 DoS を防ぐため、
+    -- 検証前に失敗バックオフ制限と成功時非リセットのバースト制限を原子的に予約・検査する
+    eReserve <- runStorage storageRunner $ \ h ->
+        reserveAuthLimits h [(pwRateKey, 5), (pwUserKey, pwChangeUserFailureThreshold)] burstSpecs Nothing
+    case eReserve of
+        Left retryAfterSec ->
             Servant.throwError (rateLimitedServerError retryAfterSec)
-        Nothing -> pure ()
+        Right _ -> pure ()
 
     mStoredUser <- runStorage storageRunner (`getUserById` uid)
     case mStoredUser of
@@ -715,7 +813,7 @@ handleChangePassword authCfg storageRunner csrfSession isSec mClientIp req = do
                         , field   = Just "current_password"
                         }
 
-    () <- runStorage storageRunner (`clearLoginRateLimit` pwRateKey)
+    () <- runStorage storageRunner (\ h -> releaseAuthSuccess h [pwRateKey, pwUserKey] Nothing)
 
     -- Argon2id ハッシュ計算は SQLite トランザクション外で実行する
     eNewHash <- liftIO (hashPassword authCfg.passwordHashParams validatedReq.newPassword)
@@ -731,8 +829,9 @@ handleChangePassword authCfg storageRunner csrfSession isSec mClientIp req = do
     let cookieHeader :: Text
         cookieHeader = buildSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure) authCfg.sessionTtl rawToken
     pure $ Servant.addHeader cookieHeader AuthSessionResponse
-        { user      = freshProfile
-        , csrfToken = newSession.csrfToken
+        { user             = freshProfile
+        , csrfToken        = newSession.csrfToken
+        , sessionExpiresAt = Just newSession.expiresAt
         }
 
 rateLimitedServerError :: Int -> Servant.ServerError

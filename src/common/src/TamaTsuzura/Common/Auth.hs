@@ -337,28 +337,31 @@ instance FromJSON LoginRequest where
 
 -- | 登録・ログイン・現在ユーザー取得 API の共通認証セッション応答 DTO。
 -- セッション本体は @HttpOnly@ Cookie で転送し、状態変更 API 用の @csrf_token@ と
--- 公開プロフィールだけをレスポンス JSON としてクライアントへ渡す。
+-- 公開プロフィールおよび任意のセッション失効日時だけをレスポンス JSON としてクライアントへ渡す。
 data AuthSessionResponse = AuthSessionResponse
-    { user      :: !UserProfile
+    { user             :: !UserProfile
       -- ^ 認証済みユーザーの公開プロフィール
-    , csrfToken :: !CsrfToken
+    , csrfToken        :: !CsrfToken
       -- ^ 状態変更リクエストの @X-CSRF-Token@ ヘッダに添付する CSRF トークン
+    , sessionExpiresAt :: !(Maybe UTCTime)
+      -- ^ セッションの失効日時 (UTC、後方互換のため任意)
     } deriving (Eq, Show)
 
 instance ToText AuthSessionResponse where
     toText res = "AuthSessionResponse(" <> toText res.user <> ")"
 
 instance ToJSON AuthSessionResponse where
-    toJSON res = Aeson.object
+    toJSON res = Aeson.object $
         [ "user"       Aeson..= res.user
         , "csrf_token" Aeson..= res.csrfToken
-        ]
+        ] <> maybe [] (\ expAt -> ["session_expires_at" Aeson..= expAt]) res.sessionExpiresAt
 
 instance FromJSON AuthSessionResponse where
     parseJSON = Aeson.withObject "AuthSessionResponse" $ \ obj ->
         AuthSessionResponse
-            <$> obj Aeson..: "user"
-            <*> obj Aeson..: "csrf_token"
+            <$> obj Aeson..:  "user"
+            <*> obj Aeson..:  "csrf_token"
+            <*> obj Aeson..:? "session_expires_at"
 
 -- | プロフィール更新 API (@PUT /api/auth/profile@) のリクエスト DTO。
 -- @display_name@ を @null@ または省略で送信すると表示名を未設定へ戻す。

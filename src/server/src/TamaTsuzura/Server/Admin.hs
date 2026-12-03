@@ -12,6 +12,7 @@ module TamaTsuzura.Server.Admin
     , parseAdminArgs
     , adminUsageText
     , runAdminCommand
+    , runAdminCommandWithPrefix
     ) where
 
 import           Control.Exception                (IOException, try)
@@ -42,15 +43,17 @@ import           TamaTsuzura.Server.Storage
     , withStorage
     )
 import           TamaTsuzura.Server.Storage.Auth
-    ( StoredUser(..)
+    ( Ipv6RateLimitPrefixBits
+    , StoredUser(..)
     , createUser
+    , defaultIpv6RateLimitPrefixBits
     , deleteUserById
     , getUserByUsername
     , listUsers
     , normalizeIpAddress
     , purgeExpiredRateLimits
     , purgeExpiredSessions
-    , unlockIpRateLimits
+    , unlockIpRateLimitsWithPrefix
     , unlockUserRateLimits
     , updateUserPassword
     )
@@ -111,7 +114,7 @@ adminUsageText = Txt.unlines
     , "  reset-password    --username <name> (--password-stdin | --password <pw>)"
     , "  delete-user       --username <name>"
     , "  unlock-user       --username <name>"
-    , "  unlock-ip         --ip <addr>"
+    , "  unlock-ip         --ip <addr|cidr>"
     , "  purge-sessions"
     , "  purge-rate-limits"
     , "  purge-trash       [--older-than-days <0..3650>] (default: 30)"
@@ -287,7 +290,8 @@ parseAdminArgs rawArgs = do
     parseBackup (flag : _) _ =
         Left ("Unknown or incomplete option for backup: " <> Txt.pack flag)
 
--- | 管理 CLI コマンドを実行し、成功メッセージまたはエラーメッセージを返す。
+-- | 既定の IPv6 レート制限プレフィックス長 (@/64@) で管理 CLI コマンドを実行し、
+-- 成功メッセージまたはエラーメッセージを返す。
 -- パスワード標準入力取得関数 (@readPasswordFromStdin@) を外部注入可能とすることで単体テストを容易にする。
 -- @create-user@ 以外のサブコマンドでは未存在の @--db-path@ に対するサイレント新規 DB 作成を防止する。
 runAdminCommand ::
@@ -296,7 +300,18 @@ runAdminCommand ::
     -> IO Text
     -> AdminCommand
     -> IO (Either Text Text)
-runAdminCommand storageCfg hashParams readStdinPw cmd = case cmd of
+runAdminCommand storageCfg hashParams =
+    runAdminCommandWithPrefix storageCfg hashParams defaultIpv6RateLimitPrefixBits
+
+-- | 指定した IPv6 レート制限プレフィックス長で管理 CLI コマンドを実行する。
+runAdminCommandWithPrefix ::
+       StorageConfig
+    -> PasswordHashParams
+    -> Ipv6RateLimitPrefixBits
+    -> IO Text
+    -> AdminCommand
+    -> IO (Either Text Text)
+runAdminCommandWithPrefix storageCfg hashParams ipv6PrefixBits readStdinPw cmd = case cmd of
     AdminCreateUser rawUname mRawDisp pwSrc -> do
         eRawPw <- resolvePassword readStdinPw pwSrc
         case eRawPw >>= validateCreateInputs rawUname mRawDisp of
@@ -395,7 +410,7 @@ runAdminCommand storageCfg hashParams readStdinPw cmd = case cmd of
             in  if Txt.null ip || Txt.any (\ c -> Char.isSpace c || Char.isControl c) ip
                     then pure (Left "--ip must be a non-empty address without whitespace or control characters")
                     else do
-                        eRes <- withStorage storageCfg (`unlockIpRateLimits` ip)
+                        eRes <- withStorage storageCfg (\ h -> unlockIpRateLimitsWithPrefix ipv6PrefixBits h ip)
                         pure $ case eRes of
                             Left storageErr -> Left (formatStorageErr storageErr)
                             Right count ->

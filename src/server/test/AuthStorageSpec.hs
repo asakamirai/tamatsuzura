@@ -43,11 +43,13 @@ import           TamaTsuzura.Server.Admin
     , PasswordInputSource(..)
     , parseAdminArgs
     , runAdminCommand
+    , runAdminCommandWithPrefix
     )
 import           TamaTsuzura.Server.Auth.Crypto
     ( fastTestPasswordHashParams
     , hashPasswordWithSalt
     , hashSessionToken
+    , mkSessionToken
     , verifyPassword
     )
 import           TamaTsuzura.Server.Storage
@@ -73,19 +75,21 @@ import           TamaTsuzura.Server.Storage
     )
 import           TamaTsuzura.Server.Storage.Auth
     ( AuthenticatedSession(..)
+    , BurstLimitSpec(..)
+    , IpRateLimitReceipt(..)
     , StoredSession(..)
     , StoredUser(..)
     , changeUserPasswordAndRotateSession
     , checkLoginRateLimit
     , checkLoginRateLimitAt
-    , releaseRateLimitSuccessAt
-    , reserveRateLimitsAt
     , checkRateLimitsAt
     , clearLoginRateLimit
     , createSession
     , createSessionWith
+    , createSessionWithLimit
     , createUser
     , createUserWith
+    , defaultIpv6RateLimitPrefixBits
     , defaultSessionTtlSeconds
     , deleteSession
     , deleteSessionByHash
@@ -98,18 +102,27 @@ import           TamaTsuzura.Server.Storage.Auth
     , lookupValidSessionAt
     , maxSessionTtlSeconds
     , minSessionTtlSeconds
+    , mkIpv6RateLimitPrefixBits
+    , mkMaxSessionsPerUser
     , mkSessionTtlSeconds
     , normalizeIpAddress
+    , parseCanonicalIp
     , purgeExpiredRateLimitsAt
     , purgeExpiredSessions
     , purgeExpiredSessionsAt
     , rateLimitBackoffSecondsWithThreshold
+    , rateLimitIpBucket
     , recordLoginFailure
     , recordLoginFailureAt
     , recordRateLimitFailureWithThreshold
     , recordRateLimitFailureWithThresholdAt
+    , releaseAuthSuccessAt
+    , releaseRateLimitSuccessAt
+    , reserveAuthLimitsAt
+    , reserveRateLimitsAt
     , sessionTtlSecondsValue
     , touchSessionAt
+    , unlockIpRateLimitsWithPrefix
     , updateUserDisplayName
     , updateUserPassword
     )
@@ -868,7 +881,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             normalizeIpAddress "0:0:0:0:0:0:0:0" `shouldBe` "::"
             normalizeIpAddress "2001:db8::1:1:1:1:1" `shouldBe` "2001:db8:0:1:1:1:1:1"
             normalizeIpAddress "2001:db8:0:1:1:1:1:1" `shouldBe` "2001:db8:0:1:1:1:1:1"
-            normalizeIpAddress "::ffff:192.0.2.1" `shouldBe` "::ffff:c000:201"
+            normalizeIpAddress "::ffff:192.0.2.1" `shouldBe` "192.0.2.1"
             normalizeIpAddress "198.51.100.5" `shouldBe` "198.51.100.5"
             -- Invalid IPv6 forms (IPv4 left of ::, triple colon) must not be rewritten into another valid address
             normalizeIpAddress "192.0.2.1::1" `shouldBe` "192.0.2.1::1"
@@ -893,6 +906,205 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                 (AdminUnlockIp "[2001:0DB8:0000:0000:0000:0000:0000:0001]")
             unlockMsg `shouldSatisfy` Txt.isInfixOf "cleared 2"
             (mustRight =<< withStorage cfg (`checkLoginRateLimit` "login-ip:2001:db8::1")) >>= (`shouldBe` Nothing)
+
+    it "M32 Phase 1: enforces IPv6 /64 bucketing, strict IP validation, Argon2id burst caps, session caps, concurrent lock-reset safety, and admin unlock parity" $
+        withTempDbPath "m32-p1.sqlite3" $ \ dbPath -> do
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+
+            -- Strict IP parsing rejects malformed IPv6 and leading-zero IPv4, and unmaps ::ffff:a.b.c.d
+            parseCanonicalIp ":::::::" `shouldBe` Nothing
+            parseCanonicalIp "1::2::3" `shouldBe` Nothing
+            parseCanonicalIp "001.2.3.4" `shouldBe` Nothing
+            parseCanonicalIp "192.0.2.1::1" `shouldBe` Nothing
+            parseCanonicalIp "[192.0.2.1]" `shouldBe` Nothing
+            parseCanonicalIp "::ffff:192.0.2.1" `shouldBe` Just "192.0.2.1"
+            parseCanonicalIp "::ffff:c000:0201" `shouldBe` Just "192.0.2.1"
+
+            let badIpv6Req :: Wai.Request
+                badIpv6Req = Wai.defaultRequest
+                    { Wai.requestHeaders = [("X-Forwarded-For", ":::::::")] }
+                unclosedBracketReq :: Wai.Request
+                unclosedBracketReq = Wai.defaultRequest
+                    { Wai.requestHeaders = [("X-Forwarded-For", "[::1")] }
+                trailingJunkReq :: Wai.Request
+                trailingJunkReq = Wai.defaultRequest
+                    { Wai.requestHeaders = [("X-Forwarded-For", "[::1]junk")] }
+                badPortReq :: Wai.Request
+                badPortReq = Wai.defaultRequest
+                    { Wai.requestHeaders = [("X-Forwarded-For", "192.0.2.1:notaport")] }
+            resolveClientIp True badIpv6Req `shouldBe` "0.0.0.0"
+            resolveClientIp True unclosedBracketReq `shouldBe` "0.0.0.0"
+            resolveClientIp True trailingJunkReq `shouldBe` "0.0.0.0"
+            resolveClientIp True badPortReq `shouldBe` "0.0.0.0"
+
+            -- IPv6 /64, /56, non-byte-aligned /49, and /128 bucketing
+            prefix49 <- mustRight (mkIpv6RateLimitPrefixBits 49)
+            prefix56 <- mustRight (mkIpv6RateLimitPrefixBits 56)
+            prefix128 <- mustRight (mkIpv6RateLimitPrefixBits 128)
+            rateLimitIpBucket defaultIpv6RateLimitPrefixBits "2001:db8:abcd:1234::1"
+                `shouldBe` "2001:db8:abcd:1234::/64"
+            rateLimitIpBucket defaultIpv6RateLimitPrefixBits "2001:db8:abcd:1234:ffff:eeee:dddd:cccc"
+                `shouldBe` "2001:db8:abcd:1234::/64"
+            rateLimitIpBucket prefix49 "2001:db8:abcd:ffff::1"
+                `shouldBe` "2001:db8:abcd:8000::/49"
+            rateLimitIpBucket prefix56 "2001:db8:abcd:1234::1"
+                `shouldBe` "2001:db8:abcd:1200::/56"
+            rateLimitIpBucket prefix128 "2001:db8:abcd:1234::1"
+                `shouldBe` "2001:db8:abcd:1234::1"
+            rateLimitIpBucket defaultIpv6RateLimitPrefixBits "::ffff:198.51.100.7"
+                `shouldBe` "198.51.100.7"
+
+            -- Concurrent lock-reset race & NAT updated_at preservation
+            let tBase :: UTCTime
+                tBase = utcAt 2026 5 1 10 0 0 0
+                tLater :: UTCTime
+                tLater = addUTCTime 30 tBase
+                tConcurrent :: UTCTime
+                tConcurrent = addUTCTime 31 tBase
+                ipKey :: Text
+                ipKey = "login-ip:198.51.100.88"
+                uKey :: Text
+                uKey = "login:alice:198.51.100.88"
+            -- Seed 2 prior failures at tBase (threshold=2 -> locked until tBase+15s)
+            _ <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [(ipKey, 2)] [] Nothing tBase)
+            _ <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [(ipKey, 2)] [] Nothing tBase)
+            -- After lock expires at tLater, Request A reserves (count 2->3, locked until tLater+30s)
+            eResA <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [(uKey, 5), (ipKey, 2)] [] (Just ipKey) tLater)
+            receiptA <- case eResA of
+                Right (Just rcpt) -> pure rcpt
+                other -> fail ("Expected receipt, got: " <> show other)
+            receiptA.previousUpdatedAt `shouldBe` Just tBase
+            -- Simulate concurrent failure B extending locked_until further into the future
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThresholdAt h 2 ipKey (addUTCTime 40 tConcurrent))
+            -- Request A succeeds and releases: must NOT wipe out B's active lock (curCnt=4 -> 3 >= 2 && curLocked > writtenLockedUntil)
+            () <- mustRight =<< withStorage cfg (\ h -> releaseAuthSuccessAt h [uKey] (Just receiptA) tConcurrent)
+            mStillLocked <- mustRight =<< withStorage cfg (\ h -> checkLoginRateLimitAt h ipKey tConcurrent)
+            mStillLocked `shouldSatisfy` isJust
+
+            -- When curLocked > writtenLockedUntil BUT nextCnt < threshold, releaseAuthSuccessAt unlocks
+            let ipKeyBelow :: Text
+                ipKeyBelow = "login-ip:198.51.100.87"
+            eResBelow <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [(ipKeyBelow, 2)] [] (Just ipKeyBelow) tBase)
+            receiptBelow <- case eResBelow of
+                Right (Just rcpt) -> pure rcpt
+                other -> fail ("Expected receiptBelow, got: " <> show other)
+            -- Concurrent failure pushes count 1->2 and sets locked_until = tBase + 15s (> writtenLockedUntil = tBase)
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThresholdAt h 2 ipKeyBelow (addUTCTime 1 tBase))
+            -- Request 1 succeeds: count drops 2->1 (< threshold=2), so tentative lock is lifted
+            () <- mustRight =<< withStorage cfg (\ h -> releaseAuthSuccessAt h [] (Just receiptBelow) (addUTCTime 2 tBase))
+            mBelowUnlocked <- mustRight =<< withStorage cfg (\ h -> checkLoginRateLimitAt h ipKeyBelow (addUTCTime 2 tBase))
+            mBelowUnlocked `shouldBe` Nothing
+
+            -- When NO concurrent failure occurs, releaseAuthSuccessAt unlocks tentative lock and restores previousUpdatedAt
+            let ipKeyNat :: Text
+                ipKeyNat = "login-ip:198.51.100.89"
+            _ <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [(ipKeyNat, 2)] [] Nothing tBase)
+            _ <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [(ipKeyNat, 2)] [] Nothing tBase)
+            eResNat <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [(ipKeyNat, 2)] [] (Just ipKeyNat) tLater)
+            receiptNat <- case eResNat of
+                Right (Just rcpt) -> pure rcpt
+                other -> fail ("Expected NAT receipt, got: " <> show other)
+            () <- mustRight =<< withStorage cfg (\ h -> releaseAuthSuccessAt h [] (Just receiptNat) tLater)
+            mNatLocked <- mustRight =<< withStorage cfg (\ h -> checkLoginRateLimitAt h ipKeyNat tLater)
+            mNatLocked `shouldBe` Nothing
+            -- 24h after tBase (not tLater!), stale NAT row is purged cleanly because updated_at was restored to tBase
+            purgedNat <- mustRight =<< withStorage cfg (\ h -> purgeExpiredRateLimitsAt h (addUTCTime 86401 tBase))
+            purgedNat `shouldSatisfy` (>= 1)
+
+            -- Success-independent Argon2id burst limit is NOT cleared by releaseAuthSuccessAt
+            let burstSpec :: BurstLimitSpec
+                burstSpec = BurstLimitSpec { rateKey = "argon2-user:burst_bob", maxRequests = 2, windowSeconds = 60 }
+            bRes1 <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [] [burstSpec] Nothing tBase)
+            bRes1 `shouldSatisfy` either (const False) (const True)
+            () <- mustRight =<< withStorage cfg (\ h -> releaseAuthSuccessAt h ["login:burst_bob:198.51.100.1"] Nothing tBase)
+            bRes2 <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [] [burstSpec] Nothing (addUTCTime 1 tBase))
+            bRes2 `shouldSatisfy` either (const False) (const True)
+            bRes3 <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [] [burstSpec] Nothing (addUTCTime 2 tBase))
+            bRes3 `shouldSatisfy` isLeft
+            -- After 60s window passes, burst window resets
+            bRes4 <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [] [burstSpec] Nothing (addUTCTime 61 tBase))
+            bRes4 `shouldSatisfy` either (const False) (const True)
+
+            -- Slow distributed failures spaced across separate 60s windows still trigger IP-independent login-user threshold (20)
+            let slowUserKey :: Text
+                slowUserKey = "login-user:slow_dist_victim"
+                slowBurst :: BurstLimitSpec
+                slowBurst = BurstLimitSpec { rateKey = "argon2-user:slow_dist_victim", maxRequests = 15, windowSeconds = 60 }
+            mapM_ (\ i -> do
+                let ti :: UTCTime
+                    ti = addUTCTime (fromIntegral (i * 10)) tBase
+                resSlow <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [(slowUserKey, 20)] [slowBurst] Nothing ti)
+                resSlow `shouldSatisfy` either (const False) (const True)
+                ) ([0 .. 19] :: [Int])
+            resSlow21 <- mustRight =<< withStorage cfg (\ h -> reserveAuthLimitsAt h [(slowUserKey, 20)] [slowBurst] Nothing (addUTCTime 195 tBase))
+            resSlow21 `shouldSatisfy` isLeft
+
+            -- Per-user active session cap evicts oldest last_accessed_at session
+            unameCap <- mustRight (mkUsername "cap_user")
+            pwCap <- mustRight (mkPassword "cap-secret-pass-1")
+            hashCap <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "1234567890abcdef" pwCap)
+            storedCap <- mustRight =<< withStorage cfg (\ h -> createUser h unameCap Nothing hashCap)
+            cap2 <- mustRight (mkMaxSessionsPerUser 2)
+            csrf1 <- mustRight (mkCsrfToken (Txt.replicate 43 "1"))
+            csrf2 <- mustRight (mkCsrfToken (Txt.replicate 43 "2"))
+            csrf3 <- mustRight (mkCsrfToken (Txt.replicate 43 "3"))
+            sTok1 <- mustRight (mkSessionToken (Txt.replicate 43 "a"))
+            sTok2 <- mustRight (mkSessionToken (Txt.replicate 43 "b"))
+            sTok3 <- mustRight (mkSessionToken (Txt.replicate 43 "c"))
+            let tS1 :: UTCTime
+                tS1 = utcAt 2026 6 1 10 0 0 0
+                tS2 :: UTCTime
+                tS2 = addUTCTime 10 tS1
+                tS3 :: UTCTime
+                tS3 = addUTCTime 20 tS1
+                tExp :: UTCTime
+                tExp = addUTCTime 3600 tS1
+            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWithLimit h cap2 (hashSessionToken sTok1) storedCap.profile.id csrf1 tS1 tExp)
+            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWithLimit h cap2 (hashSessionToken sTok2) storedCap.profile.id csrf2 tS2 tExp)
+            -- Touch session 1 at tS2+5 so session 2 becomes the oldest last_accessed_at
+            _ <- mustRight =<< withStorage cfg (\ h -> touchSessionAt h (hashSessionToken sTok1) (addUTCTime 5 tS2) Nothing)
+            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWithLimit h cap2 (hashSessionToken sTok3) storedCap.profile.id csrf3 tS3 tExp)
+            mLookup1 <- mustRight =<< withStorage cfg (\ h -> lookupValidSessionAt h (hashSessionToken sTok1) tS3)
+            mLookup2 <- mustRight =<< withStorage cfg (\ h -> lookupValidSessionAt h (hashSessionToken sTok2) tS3)
+            mLookup3 <- mustRight =<< withStorage cfg (\ h -> lookupValidSessionAt h (hashSessionToken sTok3) tS3)
+            mLookup1 `shouldSatisfy` isJust
+            mLookup2 `shouldBe` Nothing
+            mLookup3 `shouldSatisfy` isJust
+
+            -- Admin unlock-ip clears IPv6 /64 (and /56) bucket keys + argon2-ip keys; unlock-user clears login-user/pwchange-user/argon2-user
+            let v6Bucket56 :: Text
+                v6Bucket56 = "2001:db8:abcd:1200::/56"
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("login-ip:" <> v6Bucket56))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("argon2-ip:" <> v6Bucket56))
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("login:cap_user:" <> v6Bucket56))
+            unlock56Msg <- mustRight =<< runAdminCommandWithPrefix cfg fastTestPasswordHashParams prefix56 (pure "")
+                (AdminUnlockIp "2001:db8:abcd:1299::42")
+            unlock56Msg `shouldSatisfy` Txt.isInfixOf "cleared 3"
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("argon2-ip:" <> v6Bucket56))) >>= (`shouldBe` Nothing)
+
+            -- Direct CIDR unlock works end-to-end via parseAdminArgs + runAdminCommand, including ::ffff:a.b.c.d/128
+            let v6Bucket64 :: Text
+                v6Bucket64 = "2001:db8:1111:2222::/64"
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 ("login-ip:" <> v6Bucket64))
+            cidrOpts <- mustRight (parseAdminArgs ["unlock-ip", "--ip", "2001:db8:1111:2222::/64"])
+            cidrMsg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") cidrOpts.command
+            cidrMsg `shouldSatisfy` Txt.isInfixOf "cleared 1"
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` ("login-ip:" <> v6Bucket64))) >>= (`shouldBe` Nothing)
+
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 "login-ip:192.0.2.1")
+            clearedMappedCidr <- mustRight =<< withStorage cfg (\ h -> unlockIpRateLimitsWithPrefix defaultIpv6RateLimitPrefixBits h "::ffff:192.0.2.1/128")
+            clearedMappedCidr `shouldBe` 1
+
+            -- unlock-user clears IP-independent login-user / pwchange-user / argon2-user keys
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 "login-user:cap_user")
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 "pwchange-user:cap_user")
+            _ <- mustRight =<< withStorage cfg (\ h -> recordRateLimitFailureWithThreshold h 1 "argon2-user:cap_user")
+            unlockCapMsg <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminUnlockUser "cap_user")
+            unlockCapMsg `shouldSatisfy` Txt.isInfixOf "cleared 3"
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` "login-user:cap_user")) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` "pwchange-user:cap_user")) >>= (`shouldBe` Nothing)
+            (mustRight =<< withStorage cfg (`checkLoginRateLimit` "argon2-user:cap_user")) >>= (`shouldBe` Nothing)
 
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do

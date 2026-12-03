@@ -8588,8 +8588,9 @@ updateClientCore env action = case action of
                             nextAuth = case s.authState of
                                 AuthAuthenticated sess ->
                                     AuthAuthenticated AuthSessionResponse
-                                        { user      = updatedProfile
-                                        , csrfToken = sess.csrfToken
+                                        { user             = updatedProfile
+                                        , csrfToken        = sess.csrfToken
+                                        , sessionExpiresAt = sess.sessionExpiresAt
                                         }
                                 other -> other
                         in  s

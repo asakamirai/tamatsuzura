@@ -54,7 +54,11 @@ import           TamaTsuzura.Server.Auth.Crypto
     , sessionTokenRawText
     )
 import           TamaTsuzura.Server.Storage.Auth
-    ( SessionTtlSeconds
+    ( Ipv6RateLimitPrefixBits
+    , MaxSessionsPerUser
+    , SessionTtlSeconds
+    , defaultIpv6RateLimitPrefixBits
+    , defaultMaxSessionsPerUser
     , defaultSessionTtlSeconds
     , sessionTtlSecondsValue
     )
@@ -179,35 +183,41 @@ cookiePathText p = p.unWrap
 
 -- | 認証・セッション・CSRF・登録ポリシーを束ねるサーバ認証設定。
 data AuthConfig = AuthConfig
-    { registrationPolicy    :: !RegistrationPolicy
+    { registrationPolicy      :: !RegistrationPolicy
       -- ^ 新規ユーザー登録の許可ポリシー
-    , sessionTtl            :: !SessionTtlSeconds
+    , sessionTtl              :: !SessionTtlSeconds
       -- ^ SQLite セッションおよび Cookie @Max-Age@ の有効期間
-    , cookieSecureMode      :: !CookieSecureMode
+    , maxSessionsPerUser      :: !MaxSessionsPerUser
+      -- ^ 1 ユーザーあたり同時に保持可能なアクティブセッション数の上限 (既定値: 30)
+    , rateLimitIpv6PrefixBits :: !Ipv6RateLimitPrefixBits
+      -- ^ IPv6 レート制限バケット集約に用いるプレフィックス長 (既定値: /64)
+    , cookieSecureMode        :: !CookieSecureMode
       -- ^ Cookie @Secure@ 属性の付与モード
-    , cookieName            :: !CookieName
+    , cookieName              :: !CookieName
       -- ^ セッション Cookie の名称 (既定値: @tamatsuzura_session@)
-    , cookiePath            :: !CookiePath
+    , cookiePath              :: !CookiePath
       -- ^ セッション Cookie の @Path@ 属性 (既定値: @/@)
-    , passwordHashParams    :: !PasswordHashParams
+    , passwordHashParams      :: !PasswordHashParams
       -- ^ Argon2id パスワードハッシュ化コストパラメータ
-    , trustProxyHeaders     :: !Bool
+    , trustProxyHeaders       :: !Bool
       -- ^ リバースプロキシの @X-Forwarded-Proto@ / @X-Forwarded-Host@ / @X-Forwarded-Port@ / @X-Forwarded-For@ を信頼するか (安全側既定値: 'False')
-    , hstsIncludeSubDomains :: !Bool
+    , hstsIncludeSubDomains   :: !Bool
       -- ^ HTTPS 応答の @Strict-Transport-Security@ へ @includeSubDomains@ を付与するか (共有ドメイン副作用防止のため既定 'False')
     } deriving (Eq, Show)
 
 -- | 本番環境向けの安全な既定認証設定。
 defaultAuthConfig :: AuthConfig
 defaultAuthConfig = AuthConfig
-    { registrationPolicy    = RegistrationOpen
-    , sessionTtl            = defaultSessionTtlSeconds
-    , cookieSecureMode      = CookieSecureAuto
-    , cookieName            = defaultSessionCookieName
-    , cookiePath            = defaultCookiePath
-    , passwordHashParams    = defaultPasswordHashParams
-    , trustProxyHeaders     = False
-    , hstsIncludeSubDomains = False
+    { registrationPolicy      = RegistrationOpen
+    , sessionTtl              = defaultSessionTtlSeconds
+    , maxSessionsPerUser      = defaultMaxSessionsPerUser
+    , rateLimitIpv6PrefixBits = defaultIpv6RateLimitPrefixBits
+    , cookieSecureMode        = CookieSecureAuto
+    , cookieName              = defaultSessionCookieName
+    , cookiePath              = defaultCookiePath
+    , passwordHashParams      = defaultPasswordHashParams
+    , trustProxyHeaders       = False
+    , hstsIncludeSubDomains   = False
     }
 
 -- | 既定のセッション Cookie 名のバイト列表現 (@tamatsuzura_session@)。

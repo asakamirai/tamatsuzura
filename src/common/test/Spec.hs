@@ -1001,8 +1001,15 @@ spec = do
                             }
                         sessionRes :: AuthSessionResponse
                         sessionRes = AuthSessionResponse
-                            { user      = profile
-                            , csrfToken = csrf
+                            { user             = profile
+                            , csrfToken        = csrf
+                            , sessionExpiresAt = Nothing
+                            }
+                        sessionResWithExp :: AuthSessionResponse
+                        sessionResWithExp = AuthSessionResponse
+                            { user             = profile
+                            , csrfToken        = csrf
+                            , sessionExpiresAt = Just sampleTime
                             }
                         regReq :: RegisterRequest
                         regReq = RegisterRequest
@@ -1037,9 +1044,24 @@ spec = do
                         [ "user"       Aeson..= profile
                         , "csrf_token" Aeson..= toText csrf
                         ]
+                    Aeson.toJSON sessionResWithExp `shouldBe` Aeson.object
+                        [ "user"               Aeson..= profile
+                        , "csrf_token"         Aeson..= toText csrf
+                        , "session_expires_at" Aeson..= sampleTime
+                        ]
                     Aeson.decode (Aeson.encode profile) `shouldBe` Just profile
                     Aeson.decode (Aeson.encode profileNoDisplay) `shouldBe` Just profileNoDisplay
                     Aeson.decode (Aeson.encode sessionRes) `shouldBe` Just sessionRes
+                    Aeson.decode (Aeson.encode sessionResWithExp) `shouldBe` Just sessionResWithExp
+                    -- session_expires_at が明示的 null の場合も Nothing として後方互換デコードできる
+                    let nullExpSessionJson :: Aeson.Value
+                        nullExpSessionJson = Aeson.object
+                            [ "user"               Aeson..= profile
+                            , "csrf_token"         Aeson..= toText csrf
+                            , "session_expires_at" Aeson..= Aeson.Null
+                            ]
+                    (Aeson.decode (Aeson.encode nullExpSessionJson) :: Maybe AuthSessionResponse)
+                        `shouldBe` Just sessionRes
                     Aeson.decode (Aeson.encode regReq) `shouldBe` Just regReq
                     Aeson.decode (Aeson.encode loginReq) `shouldBe` Just loginReq
                     validateRegisterRequest regReq `shouldBe` Right regReq

@@ -20,6 +20,8 @@ module TamaTsuzura.Server.Config
     , envStaticDir
     , envAllowRegistration
     , envSessionTtlSeconds
+    , envMaxSessionsPerUser
+    , envRateLimitIpv6PrefixBits
     , envCookieSecure
     , envCookieName
     , envCookiePath
@@ -38,6 +40,7 @@ module TamaTsuzura.Server.Config
     , warpUsageText
     , resolveStorageConfig
     , resolveStorageConfigWithJournal
+    , resolveRateLimitIpv6PrefixBits
     , resolveAuthConfig
     , resolveWarpConfig
     , resolveCgiConfig
@@ -67,10 +70,20 @@ import           TamaTsuzura.Server.Auth.Cookie
     )
 import           TamaTsuzura.Server.Auth.Crypto   (defaultPasswordHashParams)
 import           TamaTsuzura.Server.Storage.Auth
-    ( SessionTtlSeconds
+    ( Ipv6RateLimitPrefixBits
+    , MaxSessionsPerUser
+    , SessionTtlSeconds
+    , defaultIpv6RateLimitPrefixBits
+    , defaultMaxSessionsPerUser
     , defaultSessionTtlSeconds
+    , maxIpv6RateLimitPrefixBits
+    , maxSessionsPerUser
     , maxSessionTtlSeconds
+    , minIpv6RateLimitPrefixBits
+    , minSessionsPerUser
     , minSessionTtlSeconds
+    , mkIpv6RateLimitPrefixBits
+    , mkMaxSessionsPerUser
     , mkSessionTtlSeconds
     )
 import           TamaTsuzura.Server.Storage.Types
@@ -151,6 +164,14 @@ envAllowRegistration = "TAMATSUZURA_ALLOW_REGISTRATION"
 -- | セッション有効期間 (秒、既定 604800 = 7 日) を指定する環境変数名。
 envSessionTtlSeconds :: String
 envSessionTtlSeconds = "TAMATSUZURA_SESSION_TTL_SECONDS"
+
+-- | 1 ユーザーあたり最大アクティブセッション数 (1〜1000、既定 30) を指定する環境変数名。
+envMaxSessionsPerUser :: String
+envMaxSessionsPerUser = "TAMATSUZURA_MAX_SESSIONS_PER_USER"
+
+-- | IPv6 レート制限バケットのプレフィックス長 (32〜128、既定 64) を指定する環境変数名。
+envRateLimitIpv6PrefixBits :: String
+envRateLimitIpv6PrefixBits = "TAMATSUZURA_RATE_LIMIT_IPV6_PREFIX_BITS"
 
 -- | セッション Cookie の @Secure@ 属性付与方針 (@auto@ / @always@ / @never@、既定 @auto@) を指定する環境変数名。
 envCookieSecure :: String
@@ -324,27 +345,52 @@ resolveStorageConfigWithJournal mRawDbPath mRawTimeout mRawJournal =
     resolveJournal Nothing    = Right defaultJournalMode
     resolveJournal (Just raw) = parseJournalMode (Txt.pack raw)
 
+-- | 環境変数文字列から IPv6 レート制限プレフィックス長 ('Ipv6RateLimitPrefixBits') を解決する。
+-- 未指定時は安全な既定値 ('defaultIpv6RateLimitPrefixBits' = @/64@) を返す。
+resolveRateLimitIpv6PrefixBits :: Maybe String -> Either Text Ipv6RateLimitPrefixBits
+resolveRateLimitIpv6PrefixBits Nothing = Right defaultIpv6RateLimitPrefixBits
+resolveRateLimitIpv6PrefixBits (Just raw) =
+    case parseStrictInteger raw of
+        Nothing ->
+            Left ("Invalid " <> Txt.pack envRateLimitIpv6PrefixBits <> " value: " <> Txt.pack raw)
+        Just n
+            | n < toInteger minIpv6RateLimitPrefixBits || n > toInteger maxIpv6RateLimitPrefixBits ->
+                Left
+                    ( Txt.pack envRateLimitIpv6PrefixBits
+                        <> " must be between "
+                        <> Txt.pack (show minIpv6RateLimitPrefixBits)
+                        <> " and "
+                        <> Txt.pack (show maxIpv6RateLimitPrefixBits)
+                        <> ", got "
+                        <> Txt.pack raw
+                    )
+            | otherwise -> mkIpv6RateLimitPrefixBits (fromInteger n)
+
 -- | 環境変数一覧から認証・セッション・登録ポリシー設定 ('AuthConfig') を解決する。
 -- Warp と CGI の双方で完全に同一の環境変数名・検証ルールを共有する。
 resolveAuthConfig :: [(String, String)] -> Either Text AuthConfig
 resolveAuthConfig envList = do
-    regPolicy <- resolveRegistrationPolicy (lookup envAllowRegistration envList)
-    ttl       <- resolveSessionTtl (lookup envSessionTtlSeconds envList)
-    secMode   <- resolveCookieSecure (lookup envCookieSecure envList)
-    ckName    <- resolveCookieName (lookup envCookieName envList)
-    ckPath    <- resolveCookiePath (lookup envCookiePath envList)
+    regPolicy   <- resolveRegistrationPolicy (lookup envAllowRegistration envList)
+    ttl         <- resolveSessionTtl (lookup envSessionTtlSeconds envList)
+    maxSess     <- resolveMaxSessions (lookup envMaxSessionsPerUser envList)
+    ipv6Bits    <- resolveRateLimitIpv6PrefixBits (lookup envRateLimitIpv6PrefixBits envList)
+    secMode     <- resolveCookieSecure (lookup envCookieSecure envList)
+    ckName      <- resolveCookieName (lookup envCookieName envList)
+    ckPath      <- resolveCookiePath (lookup envCookiePath envList)
     validateCookiePrefixCompatibility secMode ckName ckPath
-    trustHdrs <- resolveTrustProxy (lookup envTrustProxyHeaders envList)
-    hstsSub   <- resolveHstsSubDomains (lookup envHstsIncludeSubDomains envList)
+    trustHdrs   <- resolveTrustProxy (lookup envTrustProxyHeaders envList)
+    hstsSub     <- resolveHstsSubDomains (lookup envHstsIncludeSubDomains envList)
     Right AuthConfig
-        { registrationPolicy    = regPolicy
-        , sessionTtl            = ttl
-        , cookieSecureMode      = secMode
-        , cookieName            = ckName
-        , cookiePath            = ckPath
-        , passwordHashParams    = defaultPasswordHashParams
-        , trustProxyHeaders     = trustHdrs
-        , hstsIncludeSubDomains = hstsSub
+        { registrationPolicy      = regPolicy
+        , sessionTtl              = ttl
+        , maxSessionsPerUser      = maxSess
+        , rateLimitIpv6PrefixBits = ipv6Bits
+        , cookieSecureMode        = secMode
+        , cookieName              = ckName
+        , cookiePath              = ckPath
+        , passwordHashParams      = defaultPasswordHashParams
+        , trustProxyHeaders       = trustHdrs
+        , hstsIncludeSubDomains   = hstsSub
         }
   where
     validateCookiePrefixCompatibility :: CookieSecureMode -> CookieName -> CookiePath -> Either Text ()
@@ -391,6 +437,24 @@ resolveAuthConfig envList = do
     resolveSessionTtl :: Maybe String -> Either Text SessionTtlSeconds
     resolveSessionTtl Nothing    = Right defaultSessionTtlSeconds
     resolveSessionTtl (Just raw) = parseSessionTtlString raw
+
+    resolveMaxSessions :: Maybe String -> Either Text MaxSessionsPerUser
+    resolveMaxSessions Nothing    = Right defaultMaxSessionsPerUser
+    resolveMaxSessions (Just raw) =
+        case parseStrictInteger raw of
+            Nothing -> Left ("Invalid " <> Txt.pack envMaxSessionsPerUser <> " value: " <> Txt.pack raw)
+            Just n
+                | n < toInteger minSessionsPerUser || n > toInteger maxSessionsPerUser ->
+                    Left
+                        ( Txt.pack envMaxSessionsPerUser
+                            <> " must be between "
+                            <> Txt.pack (show minSessionsPerUser)
+                            <> " and "
+                            <> Txt.pack (show maxSessionsPerUser)
+                            <> ", got "
+                            <> Txt.pack raw
+                        )
+                | otherwise -> mkMaxSessionsPerUser (fromInteger n)
 
     resolveCookieSecure :: Maybe String -> Either Text CookieSecureMode
     resolveCookieSecure Nothing    = Right defaultAuthConfig.cookieSecureMode

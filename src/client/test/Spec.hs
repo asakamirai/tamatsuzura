@@ -12046,7 +12046,8 @@ mkSampleAuthSession rawUid rawUsername mRawDisplay = do
             , displayName = mDisp
             , createdAt   = sampleUtcTime
             }
-        , csrfToken = csrf
+        , csrfToken        = csrf
+        , sessionExpiresAt = Nothing
         }
 
 mkAuthenticatedState :: IO ClientState

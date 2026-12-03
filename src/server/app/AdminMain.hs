@@ -16,12 +16,14 @@ import           System.Environment             (getArgs, lookupEnv)
 import           System.Exit                    (exitFailure)
 import           System.IO                      (hFlush, hGetEcho, hIsTerminalDevice, hSetEcho, stderr, stdin)
 import           System.IO.Error                (isEOFError)
-import           TamaTsuzura.Server.Admin       (AdminOptions(..), adminUsageText, parseAdminArgs, runAdminCommand)
+import           TamaTsuzura.Server.Admin       (AdminOptions(..), adminUsageText, parseAdminArgs, runAdminCommandWithPrefix)
 import           TamaTsuzura.Server.Auth.Crypto (defaultPasswordHashParams)
 import           TamaTsuzura.Server.Config
     ( envDbBusyTimeoutMs
     , envDbPath
+    , envRateLimitIpv6PrefixBits
     , envSqliteJournalMode
+    , resolveRateLimitIpv6PrefixBits
     , resolveStorageConfigWithJournal
     )
 
@@ -38,19 +40,25 @@ main = do
                 mEnvDb <- lookupEnv envDbPath
                 mEnvTimeout <- lookupEnv envDbBusyTimeoutMs
                 mEnvJournal <- lookupEnv envSqliteJournalMode
-                eStorageCfg <- resolveStorageConfigWithJournal (opts.dbPathOverride <|> mEnvDb) mEnvTimeout mEnvJournal
-                case eStorageCfg of
+                mEnvIpv6Prefix <- lookupEnv envRateLimitIpv6PrefixBits
+                case resolveRateLimitIpv6PrefixBits mEnvIpv6Prefix of
                     Left cfgErr -> do
                         TxtIO.hPutStrLn stderr ("Error: " <> cfgErr)
                         exitFailure
-                    Right storageCfg -> do
-                        eResult <- runAdminCommand storageCfg defaultPasswordHashParams readPasswordUtf8FromStdin opts.command
-                        case eResult of
-                            Left errMsg -> do
-                                TxtIO.hPutStrLn stderr ("Error: " <> errMsg)
+                    Right ipv6PrefixBits -> do
+                        eStorageCfg <- resolveStorageConfigWithJournal (opts.dbPathOverride <|> mEnvDb) mEnvTimeout mEnvJournal
+                        case eStorageCfg of
+                            Left cfgErr -> do
+                                TxtIO.hPutStrLn stderr ("Error: " <> cfgErr)
                                 exitFailure
-                            Right okMsg ->
-                                TxtIO.putStrLn okMsg
+                            Right storageCfg -> do
+                                eResult <- runAdminCommandWithPrefix storageCfg defaultPasswordHashParams ipv6PrefixBits readPasswordUtf8FromStdin opts.command
+                                case eResult of
+                                    Left errMsg -> do
+                                        TxtIO.hPutStrLn stderr ("Error: " <> errMsg)
+                                        exitFailure
+                                    Right okMsg ->
+                                        TxtIO.putStrLn okMsg
 
 readPasswordUtf8FromStdin :: IO Text
 readPasswordUtf8FromStdin = do
