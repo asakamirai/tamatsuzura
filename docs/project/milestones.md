@@ -618,3 +618,29 @@
     - ローカル Warp サーバに対する Playwright E2E 全件（既存 `01`〜`12` 含む）を実行し、既存ロケータ・動作のリグレッションなしを確認する
     - `docs/MANUAL_TESTS.md`（PC の右クリック／中クリック／修飾キー＋クリック、モバイル／PWA での通常タップ・スクロール・長押し「新しいタブで開く」およびサブディレクトリ配置の実機確認手順を追加）・`docs/LIVE_TESTS.md`・必要に応じ `docs/BROWSER_COMPATIBILITY.md`・`docs/project/features.md`・`docs/project/history/M34.md`・`docs/PROJECT.md` を同期更新する
 - **完了条件**: Phase 1 の技術検証・UX 影響評価に基づき Go 判定が得られた場合、文書一覧（通常一覧およびゴミ箱一覧、`local-*` は Phase 1 確定仕様に従う）の各文書を開く導線が M25 の文書一意 URL（ルート配置およびサブディレクトリ配置の双方）を指すリンクとして機能し、ブラウザ標準の「新しいタブで開く」（右クリック・中クリック・`Ctrl`/`Cmd` クリック・モバイル長押し等）で対象文書を別タブで開けるとともに、通常クリックでの SPA 遷移・未保存確認・見た目・モバイル操作性・既存機能が劣化していないことが、`scripts/check.sh`（Haskell＋JS 単体テスト）・Playwright E2E・`docs/MANUAL_TESTS.md` で一貫して検証できること（なお、Phase 1 の評価または実装検証で通常ユースケースの使い勝手が劣化すると判明し破棄に合意した場合は、その評価結果と破棄理由を `docs/project/history/M34.md` および必要に応じ `docs/project/backlog.md` へ記録し、`docs/PROJECT.md` の状態を `破棄` へ同期してクローズすること）。
+
+---
+
+## M35: 整理パネルのフォルダ・タグ入力向け独自候補 UI 対応
+- **目的**: エディタの「整理」パネル内フォルダ・タグ入力欄が HTML 標準 `<datalist>` に依存しているため、スマートフォンブラウザ（iOS Safari / Android Chrome / Firefox for Android 等）で既存フォルダ・タグの選択肢が表示されない（または視認・選択しづらい）問題を解消する。`<datalist>` 依存を撤去してアプリ独自のインライン候補チップ UI へ刷新し、PC・スマートフォン双方で既存フォルダ・タグのワンタップ選択／解除・部分一致絞り込み・2 個目以降のタグ補完・新規自由入力を一貫して快適に行えるようにする。
+- **前提・制約**:
+  - **API・DB 非変更**: 既存の `availableFolders` / `availableTags`（サーバ API およびオフラインキャッシュ由来）をそのまま利用し、サーバ API・SQLite スキーマは変更しない。
+  - **自由入力・既存整理機能の完全維持**: 新規フォルダパスおよびカンマ区切り（`,` / `、` / `，`）による新規タグ自由入力、未保存ドラフトの軽量メタ退避（`syncLocalDraftMetaForCurrentState`）、dirty 判定、保存・競合解決、ゴミ箱閲覧等の読み取り専用ガードを損なわない。
+  - **インライン候補 UI 採用と HTML/A11y 整合**: `.tt-metadata-panel` のスクロール領域内でのクリップ、iOS Safari ソフトキーボード展開時の位置ズレ、および `blur` 閉鎖レースを原理的に避けるため、フローティングポップオーバーではなく入力欄直下のインライン候補チップ群（`display: flex; flex-wrap: wrap` + 候補リスト自体の最大高さと縦スクロール）を採用する。また `<label>` 内に複数インタラクティブ要素を含めないよう `<div class="tt-field">` + `<label for=...>` + `<input id=...>` 構成とし、候補チップは `<button type="button" aria-pressed=...>` でキーボード操作（`Tab` / `Enter` / `Space`）とスクリーンリーダーに対応する。
+  - **絞り込み・選択挙動**:
+    - **フォルダ**: 入力欄が空、または正規化後に既存フォルダと完全一致している場合は全既存フォルダを表示（現在選択中を `aria-pressed="true"` でハイライトし、再タップでルート未設定へ解除）。途中入力中（不一致の非空文字列）は `toCaseFold` 部分一致で絞り込み、タップで入力欄へ設定する。
+    - **タグ**: カンマ区切り末尾トークンが空、または既存タグと完全一致している場合は全既存タグを表示（設定済みタグを `aria-pressed="true"` でハイライトし、未設定はタップで追加・設定済みは再タップで解除）。末尾トークンが既存タグと不一致の非空文字列（入力途中）のときは、`toCaseFold` 部分一致する未選択既存タグへ絞り込み、タップで末尾の入力途中トークンを確定タグへ置換する。
+    - **非表示条件**: 読み取り専用状態、または表示すべき候補が 0 件の場合は候補チップ領域を描画しない。
+- **作業項目**:
+  - **Phase 1（マイルストーン計画起票・仕様整理）**:
+    - `docs/project/milestones.md` および `docs/PROJECT.md` へ M35 の目的・仕様・Phase 分割・完了条件を追記し、着手可能な状態へ同期する。
+  - **Phase 2（整理パネル独自候補 UI 実装と単体テスト）**:
+    - `TamaTsuzura.Client.App` へフォルダ／タグ候補の純粋ロジック（`FolderSuggestionItem` / `TagSuggestionItem` 計算、フォルダ選択・解除適用、タグ追加・解除・末尾トークン補完適用）および `ClientAction`（`SelectDraftFolderSuggestion` / `ToggleDraftTagSuggestion`、読み取り専用ガード・dirty 同期・軽量ドラフト退避付き）を実装する。
+    - `TamaTsuzura.Client.View` の `viewMetadataPanel` から `<datalist>` / `list` 属性を撤去し、`<div class="tt-field">` + `<label for=...>` + `<input id=...>` と独自インライン候補チップ UI（`aria-pressed`・`role="group"`・`aria-label`、既存 `.tt-metadata-panel` / `select.tt-select` セレクタ互換維持）へ刷新する。
+    - `TamaTsuzura.Client.I18n` へ候補グループのアクセシビリティラベルを追加し、`src/client/web/styles.css` へ候補チップ・アクティブ状態・スクロール上限・狭幅モバイル／ソフトキーボード展開時／コンパクトモード／ダークモード対応スタイルを追加する。
+    - `src/client/test/Spec.hs` へフォルダ／タグ候補絞り込み・選択／解除・2 個目以降のタグ補完・全角区切り・重複除去・読み取り専用ガード・`viewClient` の `<datalist>` 撤去および候補チップ出力の単体テストを追加する。
+  - **Phase 3（Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - `e2e/tests/14-metadata-suggestions.spec.mjs` を追加し、PC 広幅および狭幅モバイル（360×640）の双方で、既存フォルダ／タグ候補の表示（`<datalist>` 不在）、ワンタップ選択・再タップ解除、部分一致絞り込み、2 個目以降のタグ補完・連続複数選択、新規フォルダ／新規タグの自由入力＆保存永続化、ゴミ箱読み取り専用文書での候補非表示、狭幅横溢れゼロを検証する。
+    - ローカル Warp サーバに対する Playwright E2E 全件（既存 `01`〜`13` 含む）を実行し、リグレッションなしを確認する。
+    - `docs/MANUAL_TESTS.md`（独自候補 UI の実機検証手順追加および既存タグ補完記述の同期）・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/history/M35.md`・`docs/PROJECT.md` を同期更新する。
+- **完了条件**: エディタの「整理」パネルから `<datalist>` 依存が完全に撤去され、PC ブラウザおよびスマートフォン狭幅ブラウザの双方で、既存フォルダ・タグの候補チップが確実に表示・絞り込み・ワンタップ選択／解除・2 個目以降のタグ補完でき、新規フォルダ・新規タグの自由入力、ドラフト保護、読み取り専用ガード、狭幅／コンパクト／ダークモードの視認性が維持されていることが、`scripts/check.sh`（Haskell 単体テスト＋JS 単体テスト＋HLint）・Playwright E2E・`docs/MANUAL_TESTS.md` で一貫して検証できること。
