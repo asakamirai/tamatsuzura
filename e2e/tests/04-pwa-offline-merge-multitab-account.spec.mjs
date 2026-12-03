@@ -85,7 +85,7 @@ test.describe('MT-8 / MT-9 / MT-10 / MT-12 / MT-17 / MT-20 / MT-25 / MT-27 / MT-
       await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'ローカル削除' }).click();
       await expect(page.locator('.tt-modal-card')).toContainText('未同期のローカル文書を削除しますか？');
       await page.locator('.tt-modal-card').getByRole('button', { name: 'ローカルから完全削除' }).click();
-      await expect(page.locator('.tt-banner-notice')).toContainText('未同期のローカル文書を削除しました');
+      await expect(page.locator('.tt-toast')).toContainText('未同期のローカル文書を削除しました');
 
       // Edit synced document offline -> queued -> online auto-sync
       await page.locator('.tt-doc-select-btn', { hasText: '同期マージ検証' }).click();
@@ -121,7 +121,7 @@ test.describe('MT-8 / MT-9 / MT-10 / MT-12 / MT-17 / MT-20 / MT-25 / MT-27 / MT-
       await page.locator('.tt-modal-card').getByRole('button', { name: '手動編集' }).click();
       await page.locator('.tt-modal-card textarea').fill('手動マージ行2');
       await page.locator('.tt-modal-card').getByRole('button', { name: 'マージ結果を保存' }).click();
-      await expect(page.locator('.tt-banner-notice')).toContainText('3-way マージして保存しました', { timeout: 15_000 });
+      await expect(page.locator('.tt-toast')).toContainText('3-way マージして保存しました', { timeout: 15_000 });
 
       const mergedBody = await getEditorBody(page);
       expect(mergedBody.split('\n')).toEqual(['1行目', '手動マージ行2', '3行目']);
@@ -172,7 +172,7 @@ test.describe('MT-8 / MT-9 / MT-10 / MT-12 / MT-17 / MT-20 / MT-25 / MT-27 / MT-
         await setEditorBody(page, '1行目\nタブAの保存済み更新\n3行目');
         await saveDocumentViaUi(page);
 
-        await expect(pageB.locator('.tt-banner-notice')).toContainText('別のタブでこの文書が更新されました', { timeout: 15_000 });
+        await expect(pageB.locator('.tt-toast')).toContainText('別のタブでこの文書が更新されました', { timeout: 15_000 });
         expect(await getEditorBody(pageB)).toContain('タブBの未保存入力');
       } finally {
         await pageB.close();
@@ -242,7 +242,7 @@ test.describe('MT-8 / MT-9 / MT-10 / MT-12 / MT-17 / MT-20 / MT-25 / MT-27 / MT-
       await pwInputs.nth(1).fill(newPw);
       await pwInputs.nth(2).fill(newPw);
       await page.locator('.tt-modal-card').getByRole('button', { name: 'パスワードを変更' }).click();
-      await expect(page.locator('.tt-banner-notice')).toContainText('パスワードを変更し、他端末のセッションを失効させました');
+      await expect(page.locator('.tt-toast')).toContainText('パスワードを変更し、他端末のセッションを失効させました');
       saveSharedTestUser({ username: creds.username, password: newPw });
 
       await pageOther.locator('.tt-header').getByRole('button', { name: '再読込' }).click();

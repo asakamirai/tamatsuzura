@@ -178,23 +178,23 @@ test.describe('MT-4 / MT-13 / MT-21 / MT-22 / MT-30 / MT-35 / MT-36: Editor, Mar
     await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'ゴミ箱へ' }).click();
     await expect(page.locator('.tt-modal-card')).toContainText('未保存の変更があります。ゴミ箱へ移動しますか？');
     await page.locator('.tt-modal-card').getByRole('button', { name: '破棄してゴミ箱へ' }).click();
-    await expect(page.locator('.tt-banner-notice')).toContainText('ゴミ箱へ移動しました');
+    await expect(page.locator('.tt-toast')).toContainText('ゴミ箱へ移動しました');
 
     // MT-4: Trash tab -> read-only banner -> restore -> trash again -> permanent delete
     await page.getByRole('tab', { name: 'ゴミ箱' }).click();
     await page.locator('.tt-doc-select-btn', { hasText: '議事録テスト' }).click();
     await expect(page.locator('.tt-state-readonly')).toBeVisible();
     await page.locator('.tt-editor-toolbar').getByRole('button', { name: '復元' }).click();
-    await expect(page.locator('.tt-banner-notice')).toContainText('復元しました');
+    await expect(page.locator('.tt-toast')).toContainText('復元しました');
 
     await page.getByRole('tab', { name: '文書' }).click();
     await page.locator('.tt-doc-select-btn', { hasText: '議事録テスト' }).click();
     await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'ゴミ箱へ' }).click();
-    await expect(page.locator('.tt-banner-notice')).toContainText('ゴミ箱へ移動しました');
+    await expect(page.locator('.tt-toast')).toContainText('ゴミ箱へ移動しました');
     await page.getByRole('tab', { name: 'ゴミ箱' }).click();
     await page.locator('.tt-doc-item', { hasText: '議事録テスト' }).getByRole('button', { name: '完全削除' }).click();
     await page.locator('.tt-modal-card').getByRole('button', { name: '完全に削除する' }).click();
-    await expect(page.locator('.tt-banner-notice')).toContainText('完全に削除しました');
+    await expect(page.locator('.tt-toast')).toContainText('完全に削除しました');
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);

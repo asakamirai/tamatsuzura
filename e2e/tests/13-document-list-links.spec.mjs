@@ -143,7 +143,7 @@ test.describe('MT-49: Document List Deep-Link Anchors, New-Tab Open, Trash/local
       await rowB.click();
       await expect(page.locator('.tt-title-input')).toHaveValue('M34 リンク文書B', { timeout: 15_000 });
       await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'ゴミ箱へ' }).click();
-      await expect(page.locator('.tt-banner-notice')).toContainText('ゴミ箱へ移動しました', { timeout: 10_000 });
+      await expect(page.locator('.tt-toast')).toContainText('ゴミ箱へ移動しました', { timeout: 10_000 });
 
       await page.getByRole('tab', { name: 'ゴミ箱' }).click();
       const trashItemB = page.locator('.tt-doc-item', { hasText: 'M34 リンク文書B' }).first();

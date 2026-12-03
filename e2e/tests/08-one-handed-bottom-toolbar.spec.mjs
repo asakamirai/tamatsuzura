@@ -445,14 +445,14 @@ test.describe('MT-41: One-Handed Mobile Bottom Toolbar Dock & 1-Row Keyboard Acc
 
         // Clean up created document via UI
         await desktopPage.locator('.tt-editor-toolbar').getByRole('button', { name: 'ゴミ箱へ' }).click();
-        await expect(desktopPage.locator('.tt-banner-notice')).toContainText('ゴミ箱へ移動しました', { timeout: 10_000 });
+        await expect(desktopPage.locator('.tt-toast')).toContainText('ゴミ箱へ移動しました', { timeout: 10_000 });
         await desktopPage.getByRole('tab', { name: 'ゴミ箱' }).click();
         await desktopPage
           .locator('.tt-doc-item', { hasText: docTitle })
           .getByRole('button', { name: '完全削除' })
           .click();
         await desktopPage.locator('.tt-modal-card').getByRole('button', { name: '完全に削除する' }).click();
-        await expect(desktopPage.locator('.tt-banner-notice')).toContainText('完全に削除しました', { timeout: 10_000 });
+        await expect(desktopPage.locator('.tt-toast')).toContainText('完全に削除しました', { timeout: 10_000 });
         cleanedUpViaUi = true;
 
         expect(desktopErrors.pageErrors).toEqual([]);

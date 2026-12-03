@@ -192,7 +192,7 @@ test.describe('MT-50: Custom Metadata Folder/Tag Suggestion UI (PC & Mobile) (M3
 
       // 3. Read-only trashed document hides suggestion groups
       await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'ゴミ箱へ' }).click();
-      await expect(page.locator('.tt-banner-notice')).toContainText('ゴミ箱へ移動しました', { timeout: 10_000 });
+      await expect(page.locator('.tt-toast')).toContainText('ゴミ箱へ移動しました', { timeout: 10_000 });
 
       await page.getByRole('tab', { name: 'ゴミ箱' }).click();
       const trashedRow = page.locator('.tt-doc-select-btn', { hasText: 'M35 候補テスト文書' }).first();

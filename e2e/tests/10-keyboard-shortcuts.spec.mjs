@@ -295,7 +295,7 @@ test.describe('MT-44: Standard Keyboard Shortcuts on Desktop & Narrow Viewports 
       await expect(page.locator('.tt-state-saved')).toBeVisible({ timeout: 15_000 });
 
       await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'ゴミ箱へ' }).click();
-      await expect(page.locator('.tt-banner-notice')).toContainText('ゴミ箱へ移動しました', { timeout: 10_000 });
+      await expect(page.locator('.tt-toast')).toContainText('ゴミ箱へ移動しました', { timeout: 10_000 });
 
       await page.getByRole('tab', { name: 'ゴミ箱' }).click();
       await page.locator('.tt-doc-select-btn', { hasText: 'M30 ショートカット検証' }).first().click();
