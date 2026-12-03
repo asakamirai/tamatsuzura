@@ -116,7 +116,7 @@ scripts/cleanup-live-test-users.sh \
 
 ## 3. `docs/MANUAL_TESTS.md` との自動化カバレッジ対応表
 
-`docs/MANUAL_TESTS.md`（MT-1〜MT-49）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
+`docs/MANUAL_TESTS.md`（MT-1〜MT-50）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
 
 ### 外部から自動検証可能（本スイートでカバー）
 
@@ -135,7 +135,7 @@ scripts/cleanup-live-test-users.sh \
 | MT-11 | サブディレクトリ配置 URL 疎通・`.sqlite3` 直接アクセス遮断・`ALLOW_REGISTRATION=false` 確認 | API + E2E | バンドル生成・`setup.sh` 展開自体は対象外 |
 | MT-12 | 51 件超のページネーション（「さらに読み込む」）・ソート順切替 | API + E2E | ソート順切替は API 層で検証（UI ソートセレクト切替は一部手動） |
 | MT-13 | 表示設定（ダークモード・文字サイズ永続化） | E2E | Markdown 入力補助バー・ローカル日時表示は一部手動 |
-| MT-14 | 全文書一括エクスポート・複数ファイルインポート・拡張設定永続化 | E2E | フォルダ/タグ補完 (`datalist`)・ゴミ箱一括操作は一部手動 |
+| MT-14 | 全文書一括エクスポート・複数ファイルインポート・拡張設定永続化 | E2E | ゴミ箱一括操作は一部手動（整理パネルのフォルダ/タグ独自候補 UI は MT-50 で E2E カバー済み） |
 | MT-16 | `/api/health` の `registration_enabled` とログイン画面タブ連動 | API + E2E | クローズド運用時の管理 CLI 操作は対象外 |
 | MT-17 | アカウント設定（表示名変更・パスワード変更と他端末失効・全端末ログアウト） | API + E2E | 既存アカウントモード時はパスワード保護のためスキップ |
 | MT-18 | セキュリティヘッダ（厳格 API CSP / Web App CSP / `Permissions-Policy` / `X-Content-Type-Options` / `X-Frame-Options` / `Referrer-Policy`）・ETag 304・レート制限 429 | API | 429 検証は `--include-rate-limit` でオプトイン。バックアップ/`journal_mode` は対象外 |
@@ -163,6 +163,7 @@ scripts/cleanup-live-test-users.sh \
 | MT-47 | IndexedDB `DB_VERSION = 6` v5→v6 無損失複合主キー移行・複合キー分離・ログアウト／全端末失効／オフラインローカルログアウト全量消去（保留タイマー再書き戻しなし）・オフライン認証期限切れ拒否（`12-client-pwa-security.spec.mjs`） | E2E | 既存アカウントモード時は他セッション保護のため全端末失効をスキップ。401 セッション失効時の未保存ドラフト保持＋`cached_docs` 消去はクライアント単体テストおよび一部手動で補完 |
 | MT-48 | マルチタブ認証切替 (`TabAuthStateChanged`)・`X-TamaTsuzura-User-Id` 不一致リセット・SW App Shell アローリスト／クエリ・非シェル・`/api/*`・`/api.cgi/*` 非キャッシュ・TOC ラベルエスケープ（`12-client-pwa-security.spec.mjs`） | E2E | App Shell 資産への `Cache-Control: no-store` / `private` / `Set-Cookie` 拒否・サブディレクトリ配置時の旧 M18〜M31 裸パス SW 自動解除・`visibilitychange` バックグラウンド再検証・長大病的見出し入力はユニットテスト（`sw.test.mjs` / `Spec.hs`）および一部手動で補完 |
 | MT-49 | 文書一覧リンク化（通常・ゴミ箱文書の `<a href>`・`draggable=false`・`aria-current="page"`）・通常クリック SPA 遷移／未保存確認維持・修飾キー＋クリック別タブオープン＆元タブ非遷移・未同期 `local-*` ボタン維持→同期昇格後リンク化・モバイル狭幅タップ SPA（`13-document-list-links.spec.mjs`） | E2E | PC の右クリックメニュー／中クリック実機操作、iOS Safari / Android Chrome 実機長押し「新しいタブで開く」、PWA スタンドアロン実機およびサブディレクトリ実機展開はユニットテスト（`Spec.hs` / `browser-bridge.test.mjs`）および一部手動で補完 |
+| MT-50 | 整理パネルの独自インライン候補チップ UI（`<datalist>` 撤去・`label htmlFor`・フォルダ／タグのワンタップ選択／解除・大文字小文字無視部分一致絞り込み・2 個目以降タグ補完・自由入力保存永続化・ゴミ箱読み取り専用非表示・モバイル 360×640 タッチ＆横溢れゼロ）（`14-metadata-suggestions.spec.mjs`） | E2E | iOS Safari / Android Chrome / Firefox for Android 実機のソフトキーボード展開下でのスクロール・タップ体感およびダーク／コンパクト・大量候補スクロールの視覚確認は一部手動 |
 
 ### 外部からの自動化対象外（引き続き手動検証またはローカル検証）
 
