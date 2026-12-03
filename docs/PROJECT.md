@@ -10,7 +10,7 @@
 
 ## 現在地
 
-M0〜M32 完了済み。現在は **M33: クライアント・PWA・IndexedDB セキュリティ強化**（Phase 1〜2 完了、Phase 3 着手前）へ進行中。
+M0〜M33 すべて完了済み。次は新マイルストーンの起票または [project/backlog.md](./project/backlog.md) の課題から着手対象を選定します。
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
 | --- | --- | --- | --- |
@@ -47,7 +47,7 @@ M0〜M32 完了済み。現在は **M33: クライアント・PWA・IndexedDB �
 | M30 | エディタ・Markdown 装飾の標準キーボードショートカット対応 | **完了** | [M30.md](./project/history/M30.md) |
 | M31 | PC ブラウザ向けショートカットキーのカスタマイズ対応（影響評価ゲート付き） | **完了** | [M31.md](./project/history/M31.md) |
 | M32 | サーバ・デプロイ・ビルド系セキュリティ強化 | **完了** | [M32.md](./project/history/M32.md) |
-| M33 | クライアント・PWA・IndexedDB セキュリティ強化 | **進行中 (Phase 3)** | — |
+| M33 | クライアント・PWA・IndexedDB セキュリティ強化 | **完了** | [M33.md](./project/history/M33.md) |
 
 ※ 各マイルストーンの詳細な目的・完了条件は [project/milestones.md](./project/milestones.md) を参照してください。
 
@@ -55,9 +55,8 @@ M0〜M32 完了済み。現在は **M33: クライアント・PWA・IndexedDB �
 
 ## 次のタスク
 
-- [x] **M33 Phase 1**: IndexedDB `DB_VERSION = 6` 複合主キー (`["ownerId", "docId"]`) 無損失移行・`ownerId` 検証必須化・ログアウト／全端末失効時全量消去・401 時キャッシュ消去・オフライン認証期限とローカルログアウト UI
-- [x] **M33 Phase 2**: マルチタブ認証状態同期 (`TabAuthStateChanged`)・`X-TamaTsuzura-User-Id` 応答ヘッダ照合・SW アローリスト／`api.cgi` 除外／`no-store` 拒否・サブディレクトリ SW スコープ＋旧登録クリーンアップ・`stripInlineMarkdownForSlug` $O(N)$ 化＆`formatTocEntry` エスケープ
-- [ ] **M33 Phase 3**: クライアントセキュリティ Playwright E2E 追加・全 E2E 検証・ドキュメント同期・完了アーカイブ
+- 計画済みマイルストーン（M0〜M33）はすべて完了済みです。
+- 次の開発に着手する際は、[project/backlog.md](./project/backlog.md) を確認し、`add-milestone` スキルで新マイルストーンを起票してください。
 
 ---
 

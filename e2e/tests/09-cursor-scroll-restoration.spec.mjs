@@ -288,14 +288,28 @@ test.describe('MT-43: Per-Document Cursor & Scroll Position Persistence and Rest
       expect(clampedState.offset).toBe(shortBody.length);
       expect(clampedState.isFocused).toBe(true);
 
-      // 9. Cross-account isolation within the SAME browser context (shared IndexedDB):
-      //    Log out Alice, log in/register Bob, verify Bob does not load Alice's cursor records.
+      // 9. Cross-account isolation & M33 post-logout erasure within the SAME browser context (shared IndexedDB):
+      //    Capture Alice's ownerId, log out Alice (verify Alice's cursor records are erased), log in/register Bob,
+      //    and verify Bob's own cursor is isolated from any foreign ownerId entry.
       const health = await api.health();
       if (!usingExisting && health.registration_enabled) {
+        const aliceCursorsBeforeLogout = await readStoredCursorPositions(page);
+        const aliceRecBeforeLogout = aliceCursorsBeforeLogout.find((r) => r.docId === idB);
+        expect(aliceRecBeforeLogout).toBeTruthy();
+        const aliceOwnerId = aliceRecBeforeLogout.ownerId;
+        expect(aliceOwnerId).not.toBe('');
+
         const sharedBob = loadSharedSecondaryUser();
         const bob = sharedBob || makeTestUser('m29b');
         await page.locator('.tt-header').getByRole('button', { name: 'ログアウト' }).click();
         await page.locator('.tt-auth-card:not(.tt-auth-checking)').waitFor({ state: 'visible', timeout: 15_000 });
+        await expect
+          .poll(async () => {
+            const remaining = await readStoredCursorPositions(page);
+            return remaining.filter((r) => r.ownerId === aliceOwnerId).length;
+          }, { timeout: 10_000 })
+          .toBe(0);
+
         if (sharedBob) {
           await loginViaUi(page, bob.username, bob.password);
         } else {
@@ -322,19 +336,17 @@ test.describe('MT-43: Per-Document Cursor & Scroll Position Persistence and Rest
           .toBe(targetBob.offset);
 
         const storedOwners = await readStoredCursorPositions(page);
-        const aliceRecForB = storedOwners.find((r) => r.docId === idB);
+        const aliceRecForB = storedOwners.find((r) => r.ownerId === aliceOwnerId && r.docId === idB);
         const bobRec = storedOwners.find((r) => r.docId === bobDocId);
-        expect(aliceRecForB).toBeTruthy();
+        expect(aliceRecForB).toBeUndefined();
         expect(bobRec).toBeTruthy();
-        expect(aliceRecForB.ownerId).not.toBe('');
         expect(bobRec.ownerId).not.toBe('');
-        expect(bobRec.ownerId).not.toBe(aliceRecForB.ownerId);
-        expect(aliceRecForB.cursorOffset).toBe(targetBOffline.offset);
+        expect(bobRec.ownerId).not.toBe(aliceOwnerId);
 
         // Behavioral isolation: even if Alice's ownerId has a newer conflicting entry for bobDocId
         // in the same IndexedDB store, reloading as Bob must still restore Bob's own offset.
         await page.evaluate(
-          ({ aliceOwnerId, targetDocId }) =>
+          ({ foreignOwnerId, targetDocId }) =>
             new Promise((resolve, reject) => {
               const req = indexedDB.open('tamatsuzura');
               req.onerror = () => reject(req.error);
@@ -342,7 +354,7 @@ test.describe('MT-43: Per-Document Cursor & Scroll Position Persistence and Rest
                 const db = req.result;
                 const tx = db.transaction('doc_cursor_positions', 'readwrite');
                 tx.objectStore('doc_cursor_positions').put({
-                  ownerId: aliceOwnerId,
+                  ownerId: foreignOwnerId,
                   docId: targetDocId,
                   cursorOffset: 2,
                   scrollTop: 0,
@@ -358,7 +370,7 @@ test.describe('MT-43: Per-Document Cursor & Scroll Position Persistence and Rest
                 };
               };
             }),
-          { aliceOwnerId: aliceRecForB.ownerId, targetDocId: bobDocId }
+          { foreignOwnerId: aliceOwnerId, targetDocId: bobDocId }
         );
         await page.reload({ waitUntil: 'domcontentloaded' });
         await page.locator('.tt-shell').waitFor({ state: 'visible', timeout: 30_000 });

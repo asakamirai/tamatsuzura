@@ -1424,7 +1424,7 @@
    - 正常なオンラインログイン後に Offline へ切り替え、ヘッダの「ログアウト」→「端末データを消去してログアウト」を実行する。
    - 確認項目: 確認モーダルにリモート失効の案内が表示され、確定後にログイン画面へ戻り、該当ユーザーの IndexedDB 全ストアが消去されていること。
 
-**再実施が必要になる変更**: `TamaTsuzura.Client.{App,DraftStorage,I18n,OfflineSync,View}`・`src/client/web/browser-bridge.js` の変更時。
+**再実施が必要になる変更**: `TamaTsuzura.Client.{App,DraftStorage,I18n,OfflineSync,View}`・`src/client/web/browser-bridge.js`・`e2e/tests/12-client-pwa-security.spec.mjs` の変更時。
 
 ---
 
@@ -1452,7 +1452,7 @@
    - Markdown 文書に `# 見出し](https://evil.example)[攻撃` や未閉じ装飾 `*a *a ...` を多数含む長大見出しを入力し、プレビュー表示および拡張機能 **目次 (TOC) を生成・更新** を実行する。
    - 確認項目: 画面がフリーズせず即座に描画・TOC 生成が完了し、生成された TOC リンクが `https://evil.example` への外部リンクに化けず、`[`・`]`・`\` がエスケープされたアプリ内アンカーリンク (`#tt-md-h-...`) のみになること。
 
-**再実施が必要になる変更**: `TamaTsuzura.Common.Text`・`TamaTsuzura.Extensions.MarkdownFormatter`・`TamaTsuzura.Client.{Ffi,Api,OfflineSync,I18n,App}`・`src/client/web/{sw.js,index.js,browser-bridge.js}`・`deploy_assets/setup.sh` の変更時。
+**再実施が必要になる変更**: `TamaTsuzura.Common.Text`・`TamaTsuzura.Extensions.MarkdownFormatter`・`TamaTsuzura.Client.{Ffi,Api,OfflineSync,I18n,App}`・`src/client/web/{sw.js,index.js,browser-bridge.js}`・`deploy_assets/setup.sh`・`e2e/tests/12-client-pwa-security.spec.mjs` の変更時。
 
 ---
 

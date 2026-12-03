@@ -67,10 +67,15 @@ test.describe('MT-8 / MT-9 / MT-10 / MT-12 / MT-17 / MT-20 / MT-25 / MT-27 / MT-
       const mergeDocId = docsAfterCreate.documents[0].id;
       createdIds.push(mergeDocId);
 
-      // MT-9 / MT-25 / MT-34: Go offline -> logout disabled, offline create + local delete, offline edit + online sync
+      // MT-9 / MT-25 / MT-34: Go offline -> offline local logout opens confirmation modal (cancellable), offline create + local delete, offline edit + online sync
       await context.setOffline(true);
       await expect(page.locator('.tt-badge-offline')).toContainText('オフライン');
-      await expect(page.locator('.tt-header').getByRole('button', { name: 'ログアウト' })).toBeDisabled();
+      const offlineLogoutBtn = page.locator('.tt-header').getByRole('button', { name: 'ログアウト' });
+      await expect(offlineLogoutBtn).toBeEnabled();
+      await offlineLogoutBtn.click();
+      await expect(page.locator('.tt-modal-card')).toContainText('オフラインでのローカルログアウト');
+      await page.locator('.tt-modal-card').getByRole('button', { name: 'キャンセル' }).click();
+      await expect(page.locator('.tt-modal-card')).toHaveCount(0);
 
       // MT-34: Create unsynced local document while offline and delete via "ローカル削除" modal
       await createNewDocumentViaUi(page);
