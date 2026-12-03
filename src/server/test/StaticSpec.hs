@@ -24,6 +24,11 @@ import           System.OsPath             (OsPath)
 import qualified System.OsPath             as OS
 import           TamaTsuzura.Common.Api    (HealthStatus(..), healthOk)
 import           TamaTsuzura.Server.App    (mkWarpApplication)
+import           TamaTsuzura.Server.Auth.Middleware
+    ( defaultApiContentSecurityPolicy
+    , defaultContentSecurityPolicy
+    , defaultPermissionsPolicy
+    )
 import           TamaTsuzura.Server.Config
     ( WarpConfig(..)
     , envStaticDir
@@ -281,6 +286,78 @@ staticSpec = describe "Warp development static asset serving" $ do
             -- /api/documents/<id> still reaches the REST API (returns 401 unauthenticated, not index.html)
             resApiDoc <- runWaiRequest app Http.methodGet "/api/documents/doc_123"
             WaiTest.simpleStatus resApiDoc `shouldBe` Http.status401
+
+    it "M32 Phase 3: blocks dotfiles and sensitive extensions (including symlinks) and applies distinct Web App vs strict API CSP + Permissions-Policy" $
+        withTempStaticDir $ \ rootDir dbPath -> do
+            writeStaticFile rootDir "index.html" "<html><body>OK</body></html>"
+            writeStaticFile rootDir ".htaccess" "RewriteEngine On"
+            writeStaticFile rootDir ".env" "SECRET=1"
+            writeStaticFile rootDir "api.cgi" "#!/bin/sh"
+            writeStaticFile rootDir "data.sqlite3" "SQLite"
+            writeStaticFile rootDir "data.sqlite3-wal" "WAL"
+            writeStaticFile rootDir "data.db-shm" "SHM"
+            writeStaticFile rootDir "data.SQLITE-journal" "JRN"
+            writeStaticFile rootDir "index.html.bak" "BAK"
+            writeStaticFile rootDir "index.js.swp" "SWP"
+            hiddenSeg <- OS.encodeFS ".hidden"
+            let hiddenDir :: OsPath
+                hiddenDir = rootDir OS.</> hiddenSeg
+            DirOS.createDirectoryIfMissing True hiddenDir
+            writeStaticFile hiddenDir "secret.txt" "HIDDEN"
+            -- Symlink with benign public name pointing to .env, .hidden/secret.txt, or data.sqlite3 inside rootDir
+            envSeg <- OS.encodeFS ".env"
+            dbFileSeg <- OS.encodeFS "data.sqlite3"
+            secretSeg <- OS.encodeFS "secret.txt"
+            linkEnvSeg <- OS.encodeFS "benign-env.txt"
+            linkDbSeg <- OS.encodeFS "benign-db.txt"
+            linkHiddenSeg <- OS.encodeFS "benign-hidden.txt"
+            DirOS.createFileLink (rootDir OS.</> envSeg) (rootDir OS.</> linkEnvSeg)
+            DirOS.createFileLink (rootDir OS.</> dbFileSeg) (rootDir OS.</> linkDbSeg)
+            DirOS.createFileLink (hiddenDir OS.</> secretSeg) (rootDir OS.</> linkHiddenSeg)
+
+            let app :: Wai.Application
+                app = mkWarpApplication (Just rootDir) (defaultStorageConfig dbPath)
+
+                blockedPaths :: [BS.ByteString]
+                blockedPaths =
+                    [ "/.htaccess"
+                    , "/.env"
+                    , "/.hidden/secret.txt"
+                    , "/api.cgi"
+                    , "/data.sqlite3"
+                    , "/data.sqlite3-wal"
+                    , "/data.db-shm"
+                    , "/data.SQLITE-journal"
+                    , "/index.html.bak"
+                    , "/index.js.swp"
+                    , "/benign-env.txt"
+                    , "/benign-db.txt"
+                    , "/benign-hidden.txt"
+                    ]
+            mapM_ (\ p -> do
+                res <- runWaiRequest app Http.methodGet p
+                WaiTest.simpleStatus res `shouldBe` Http.status404
+                ) blockedPaths
+
+            -- Static Web App response gets single Web App CSP (with frame-src 'none'; script-src-attr 'none') + Permissions-Policy
+            resIndex <- runWaiRequest app Http.methodGet "/"
+            WaiTest.simpleStatus resIndex `shouldBe` Http.status200
+            let indexHdrs :: Http.ResponseHeaders
+                indexHdrs = WaiTest.simpleHeaders resIndex
+            filter ((== "Content-Security-Policy") . fst) indexHdrs
+                `shouldBe` [("Content-Security-Policy", defaultContentSecurityPolicy)]
+            filter ((== "Permissions-Policy") . fst) indexHdrs
+                `shouldBe` [("Permissions-Policy", defaultPermissionsPolicy)]
+
+            -- /api/* response gets single strict API CSP (default-src 'none'; frame-ancestors 'none') + Permissions-Policy
+            resHealth <- runWaiRequest app Http.methodGet "/api/health"
+            WaiTest.simpleStatus resHealth `shouldBe` Http.status200
+            let healthHdrs :: Http.ResponseHeaders
+                healthHdrs = WaiTest.simpleHeaders resHealth
+            filter ((== "Content-Security-Policy") . fst) healthHdrs
+                `shouldBe` [("Content-Security-Policy", defaultApiContentSecurityPolicy)]
+            filter ((== "Permissions-Policy") . fst) healthHdrs
+                `shouldBe` [("Permissions-Policy", defaultPermissionsPolicy)]
 
 withTempStaticDir :: (OsPath -> OsPath -> IO a) -> IO a
 withTempStaticDir action = bracket acquire release (uncurry action)

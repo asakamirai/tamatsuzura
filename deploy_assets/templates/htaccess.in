@@ -7,6 +7,9 @@
 
 RewriteEngine On
 
+# Enforce HTTP -> HTTPS redirection when USE_HTTPS=true.
+@HTTPS_REDIRECT_DIRECTIVE@
+
 # Ensure subdirectory requests without a trailing slash (e.g. /editor -> /editor/)
 # redirect with a trailing slash using the configured PUBLIC_ORIGIN scheme/host
 # so TLS-terminating reverse proxies never downgrade HTTPS redirects to HTTP.
@@ -14,8 +17,18 @@ RewriteCond %{REQUEST_FILENAME} -d
 RewriteCond %{REQUEST_URI} !/$
 RewriteRule "^$" "@PUBLIC_ORIGIN@@PUBLIC_URL_PATH@/" [R=301,L]
 
-# Defense in depth: deny direct HTTP access to database or backup leftovers (case-insensitive).
-RewriteRule "\.((sqlite|sqlite3|db)(-wal|-shm|-journal)?|bak|swp)$" - [F,NC]
+# Defense in depth: deny direct HTTP access to dotfiles (except .well-known),
+# database files, or backup leftovers (case-insensitive).
+RewriteRule "(^|/)\.(?!well-known(/|$))" - [F,L,NC]
+RewriteRule "\.((sqlite|sqlite3|db)(-wal|-shm|-journal)?|bak|swp)$" - [F,L,NC]
+
+# Block direct external HTTP requests to api.cgi (including percent-encoded paths like /%61pi.cgi)
+# while preserving internal /api/* [PT] rewrites below:
+# - Pass 1 external requests have empty REDIRECT_STATUS and are blocked immediately.
+# - %{THE_REQUEST} [OR] also catches direct api.cgi requests after an outer vhost redirect.
+RewriteCond %{ENV:REDIRECT_STATUS} ^$ [OR]
+RewriteCond %{THE_REQUEST} \s[^\s?]*/api\.cgi([/?\s]|$) [NC]
+RewriteRule "^api\.cgi(/.*)?$" - [F,L,NC]
 
 # Route all REST API requests (/api and /api/*) to the CGI wrapper while
 # preserving /api in PATH_INFO for Servant routing.
@@ -35,14 +48,19 @@ RewriteRule "^documents/[A-Za-z0-9_-]{1,64}/?$" "@PUBLIC_URL_PATH@/index.html" [
   AddType "application/manifest+json; charset=utf-8" .webmanifest
 </IfModule>
 
+# Separate static web-app headers from api.cgi so Apache never duplicates 2xx CGI headers
+# or overrides api.cgi's strict API CSP ("default-src 'none'; frame-ancestors 'none'").
 # Ensure browsers revalidate the PWA Service Worker and non-hashed app-shell assets
 # so stale JS/HTML is never mixed with a newly deployed Wasm binary.
 <IfModule mod_headers.c>
-  Header always set X-Content-Type-Options "nosniff"
-  Header always set X-Frame-Options "DENY"
-  Header always set Referrer-Policy "no-referrer"
-  Header always set Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
-  @HSTS_DIRECTIVE@
+  <FilesMatch "^(?!api\.cgi$)">
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "DENY"
+    Header always set Referrer-Policy "no-referrer"
+    Header always set Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+    Header always set Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; frame-src 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    @HSTS_DIRECTIVE@
+  </FilesMatch>
 
   <FilesMatch "^(sw\.js|.*\.(html|js|css|wasm|webmanifest))$">
     Header set Cache-Control "no-cache"

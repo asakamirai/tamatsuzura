@@ -158,7 +158,7 @@ resolveStaticAssetPath rootDir rawSegments = do
                         case eCanon of
                             Left _      -> pure Nothing
                             Right canon ->
-                                if isContainedIn rootCanon canon
+                                if isContainedIn rootCanon canon && isSafeCanonicalTarget rootCanon canon
                                     then pure (Just canon)
                                     else pure Nothing
 
@@ -166,19 +166,73 @@ resolveStaticAssetPath rootDir rawSegments = do
     sanitizeSegments []   = Just ["index.html"]
     sanitizeSegments [""] = Just ["index.html"]
     sanitizeSegments segs
-        | all isSafeSegment segs = Just segs
-        | otherwise              = Nothing
+        | all isSafeSegment segs && not (isSensitiveFileName (lastSegment segs)) = Just segs
+        | otherwise                                                              = Nothing
+
+    lastSegment :: [Text] -> Text
+    lastSegment []       = ""
+    lastSegment [x]      = x
+    lastSegment (_ : xs) = lastSegment xs
 
     isSafeSegment :: Text -> Bool
     isSafeSegment seg =
         not (Txt.null seg)
-            && seg /= "."
-            && seg /= ".."
+            && not (Txt.isPrefixOf "." seg)
             && not (Txt.any isForbiddenChar seg)
 
     isForbiddenChar :: Char -> Bool
     isForbiddenChar ch =
         Char.isControl ch || ch == '/' || ch == '\\'
+
+    -- 防御的措置として、ドットファイルおよび CGI・SQLite・バックアップ系拡張子の静的配信を拒否する。
+    isSensitiveFileName :: Text -> Bool
+    isSensitiveFileName rawName =
+        let lowerName :: Text
+            lowerName = Txt.toLower rawName
+        in  Txt.isPrefixOf "." lowerName
+                || any (`Txt.isSuffixOf` lowerName) sensitiveFileSuffixes
+
+    sensitiveFileSuffixes :: [Text]
+    sensitiveFileSuffixes =
+        [ ".cgi"
+        , ".sqlite"
+        , ".sqlite-wal"
+        , ".sqlite-shm"
+        , ".sqlite-journal"
+        , ".sqlite3"
+        , ".sqlite3-wal"
+        , ".sqlite3-shm"
+        , ".sqlite3-journal"
+        , ".db"
+        , ".db-wal"
+        , ".db-shm"
+        , ".db-journal"
+        , ".bak"
+        , ".swp"
+        ]
+
+    -- シンボリックリンク解決後の実ファイル名・相対ディレクトリにもドットファイルや機密拡張子が含まれないことを検証する。
+    isSafeCanonicalTarget :: OS.OsPath -> OS.OsPath -> Bool
+    isSafeCanonicalTarget base target =
+        let baseLen :: Int
+            baseLen = length (OS.splitDirectories base)
+
+            relParts :: [OS.OsPath]
+            relParts = drop baseLen (OS.splitDirectories target)
+
+            decodedParts :: Maybe [Text]
+            decodedParts = traverse decodePart relParts
+        in  case decodedParts of
+                Nothing    -> False
+                Just []    -> False
+                Just parts ->
+                    not (any (Txt.isPrefixOf ".") parts)
+                        && not (isSensitiveFileName (lastSegment parts))
+
+    decodePart :: OS.OsPath -> Maybe Text
+    decodePart p = case OS.decodeUtf p of
+        Left _  -> Nothing
+        Right s -> Just (Txt.dropWhileEnd (\ ch -> ch == '/' || ch == '\\') (Txt.pack s))
 
     -- WAI の pathInfo は Text セグメントで渡されるため、境界で OsPath へエンコードする
     encodeSegment :: Text -> IO (Either IOException OS.OsPath)

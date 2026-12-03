@@ -20,7 +20,10 @@ module TamaTsuzura.Server.Auth.Middleware
     , noStoreCacheMiddleware
     , securityHeadersMiddleware
     , securityHeadersMiddlewareWith
+    , apiSecurityHeadersMiddlewareWith
     , defaultContentSecurityPolicy
+    , defaultApiContentSecurityPolicy
+    , defaultPermissionsPolicy
     , validateRequestOrigin
     , validateRequestOriginWith
     , originCheckMiddleware
@@ -280,21 +283,39 @@ noStoreCacheMiddleware app req respond =
                 Just _  -> respond res
                 Nothing -> respond (Wai.mapResponseHeaders (("Cache-Control", "no-store") :) res)
 
--- | 既定の Content-Security-Policy (GHC Wasm 実行に必要な @'wasm-unsafe-eval'@ を許可しつつ
--- 外部スクリプト・フレーム埋め込み・プラグインを遮断する)。
+-- | 既定の Web アプリ向け Content-Security-Policy (GHC Wasm 実行に必要な @'wasm-unsafe-eval'@ を許可しつつ
+-- 外部スクリプト・インラインイベントハンドラ・フレーム・プラグインを遮断する)。
 defaultContentSecurityPolicy :: ByteString
 defaultContentSecurityPolicy =
-    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; frame-src 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+
+-- | API レスポンス (@/api/*@) 向けの厳格な Content-Security-Policy。
+-- JSON 応答上でのスクリプト実行・リソース読み込み・フレーム埋め込みを全面禁止する。
+defaultApiContentSecurityPolicy :: ByteString
+defaultApiContentSecurityPolicy =
+    "default-src 'none'; frame-ancestors 'none'"
+
+-- | 既定の @Permissions-Policy@ ヘッダ値 (カメラ・マイク・位置情報・決済 API を全面禁止する)。
+defaultPermissionsPolicy :: ByteString
+defaultPermissionsPolicy =
+    "camera=(), microphone=(), geolocation=(), payment=()"
 
 -- | 既定設定 (@includeSubDomains@ 無効) で基本的なセキュリティヘッダを付与するミドルウェア。
 securityHeadersMiddleware :: Wai.Middleware
 securityHeadersMiddleware = securityHeadersMiddlewareWith False
 
--- | すべての HTTP レスポンスへ基本的なセキュリティヘッダ (CSP, X-Content-Type-Options,
--- X-Frame-Options, Referrer-Policy、および HTTPS 時の Strict-Transport-Security) を付与する。
+-- | すべての HTTP レスポンスへ基本的なセキュリティヘッダ (Web アプリ向け CSP, Permissions-Policy,
+-- X-Content-Type-Options, X-Frame-Options, Referrer-Policy、および HTTPS 時の HSTS) を付与する。
 -- 共有ホスティングでの他サブドメイン副作用を防ぐため、@includeSubDomains@ は明示指定時のみ付与する。
 securityHeadersMiddlewareWith :: Bool -> Wai.Middleware
-securityHeadersMiddlewareWith includeSubDomains app req respond =
+securityHeadersMiddlewareWith = securityHeadersMiddlewareForPolicy defaultContentSecurityPolicy
+
+-- | API レスポンス向けに厳格 CSP (@defaultApiContentSecurityPolicy@) と基本セキュリティヘッダを付与するミドルウェア。
+apiSecurityHeadersMiddlewareWith :: Bool -> Wai.Middleware
+apiSecurityHeadersMiddlewareWith = securityHeadersMiddlewareForPolicy defaultApiContentSecurityPolicy
+
+securityHeadersMiddlewareForPolicy :: ByteString -> Bool -> Wai.Middleware
+securityHeadersMiddlewareForPolicy cspPolicy includeSubDomains app req respond =
     app req $ \ res ->
         respond (Wai.mapResponseHeaders addMissingHeaders res)
   where
@@ -306,7 +327,8 @@ securityHeadersMiddlewareWith includeSubDomains app req respond =
 
     baseHeaders :: Http.ResponseHeaders
     baseHeaders =
-        [ ("Content-Security-Policy", defaultContentSecurityPolicy)
+        [ ("Content-Security-Policy", cspPolicy)
+        , ("Permissions-Policy", defaultPermissionsPolicy)
         , ("X-Content-Type-Options", "nosniff")
         , ("X-Frame-Options", "DENY")
         , ("Referrer-Policy", "no-referrer")

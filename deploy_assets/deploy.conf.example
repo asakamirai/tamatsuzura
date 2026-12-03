@@ -34,11 +34,28 @@ ALLOW_REGISTRATION=true
 COOKIE_NAME="tamatsuzura_session"
 
 # Session cookie Path attribute (default: "/").
-# Must be "/" when COOKIE_NAME uses the __Host- prefix.
+# On shared origins with subdirectory deployments (e.g. PUBLIC_URL_PATH="/editor"),
+# setting COOKIE_PATH="/editor" (or matching PUBLIC_URL_PATH) limits session cookie scope
+# unless COOKIE_NAME uses the __Host- prefix (which strictly requires COOKIE_PATH="/").
 COOKIE_PATH="/"
 
 # Session lifetime in seconds (60..31536000; default: 604800 = 7 days).
 SESSION_TTL_SECONDS=604800
+
+# Maximum concurrent active sessions per user (1..1000; default: 30).
+# Exceeding this limit evicts the oldest session by last_accessed_at.
+MAX_SESSIONS_PER_USER=30
+
+# IPv6 prefix length used to bucket auth rate limits (32..128; default: 64).
+RATE_LIMIT_IPV6_PREFIX_BITS=64
+
+# Per-user storage quotas (enforced atomically inside SQLite transactions):
+#   MAX_DOCUMENTS_PER_USER    (1..1000000; default: 5000)
+#   MAX_REVISIONS_PER_DOCUMENT (1..1000000; default: 5000)
+#   MAX_USER_STORAGE_BYTES    (1024..107374182400; default: 268435456 = 256 MiB)
+MAX_DOCUMENTS_PER_USER=5000
+MAX_REVISIONS_PER_DOCUMENT=5000
+MAX_USER_STORAGE_BYTES=268435456
 
 # SQLite busy_timeout in milliseconds (0..300000; default: 5000).
 DB_BUSY_TIMEOUT_MS=5000
@@ -50,6 +67,12 @@ SQLITE_JOURNAL_MODE="wal"
 
 # Trust X-Forwarded-Proto / X-Forwarded-Host / X-Forwarded-Port / X-Forwarded-For headers from a reverse proxy (true / false).
 TRUST_PROXY_HEADERS=false
+
+# Comma-separated list of trusted reverse-proxy IPs or CIDRs (IPv4/IPv6), e.g. "127.0.0.1,10.0.0.0/8,::1".
+# Strongly recommended whenever TRUST_PROXY_HEADERS=true: when non-empty, X-Forwarded-* headers are
+# trusted ONLY when the direct peer (REMOTE_ADDR) matches an entry in this allowlist (fail-closed),
+# and multi-hop X-Forwarded-For chains are stripped right-to-left past trusted hops.
+TRUSTED_PROXIES=""
 
 # Include "; includeSubDomains" in Strict-Transport-Security when USE_HTTPS=true (true / false; default: false).
 # Keep false on shared hosting unless every subdomain under your domain supports HTTPS.

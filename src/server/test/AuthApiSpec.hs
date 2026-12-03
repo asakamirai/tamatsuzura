@@ -843,8 +843,8 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             lookup "X-Content-Type-Options" hdrs `shouldBe` Just "nosniff"
             lookup "X-Frame-Options" hdrs `shouldBe` Just "DENY"
             lookup "Referrer-Policy" hdrs `shouldBe` Just "no-referrer"
-            lookup "Content-Security-Policy" hdrs `shouldSatisfy` maybe False (BS8.isInfixOf "'wasm-unsafe-eval'")
-            lookup "Content-Security-Policy" hdrs `shouldSatisfy` maybe False (BS8.isInfixOf "form-action 'self'")
+            lookup "Content-Security-Policy" hdrs `shouldBe` Just "default-src 'none'; frame-ancestors 'none'"
+            lookup "Permissions-Policy" hdrs `shouldBe` Just "camera=(), microphone=(), geolocation=(), payment=()"
             lookup "Strict-Transport-Security" hdrs `shouldBe` Just "max-age=31536000"
 
             -- Oversized auth body (>16 KiB) rejected with 413

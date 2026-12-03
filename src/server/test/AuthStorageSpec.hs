@@ -479,17 +479,15 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
         withTempDbPath "auth-admin-cli.sqlite3" $ \ dbPath -> do
             let cfg :: StorageConfig
                 cfg = defaultStorageConfig dbPath
-            -- PasswordLiteral Show redacts plaintext
-            show (PasswordLiteral "super-secret-pw") `shouldBe` "PasswordLiteral \"<redacted>\""
             parseAdminArgs ["--db-path", "/tmp/a.db", "create-user", "--username", "alice", "--display-name", "Alice", "--password-stdin"]
                 `shouldBe` Right AdminOptions
                     { dbPathOverride = Just "/tmp/a.db"
                     , command        = AdminCreateUser "alice" (Just "Alice") PasswordFromStdin
                     }
-            parseAdminArgs ["reset-password", "--username", "alice", "--password", "newpass1234"]
+            parseAdminArgs ["reset-password", "--username", "alice", "--password-stdin"]
                 `shouldBe` Right AdminOptions
                     { dbPathOverride = Nothing
-                    , command        = AdminResetPassword "alice" (PasswordLiteral "newpass1234")
+                    , command        = AdminResetPassword "alice" PasswordFromStdin
                     }
             parseAdminArgs ["delete-user", "--username", "alice"]
                 `shouldBe` Right AdminOptions
@@ -501,6 +499,15 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                     { dbPathOverride = Nothing
                     , command        = AdminPurgeSessions
                     }
+            -- M32 Phase 3: plaintext --password CLI flag (both space and = forms) is explicitly rejected without echoing secrets
+            parseAdminArgs ["create-user", "--username", "alice", "--password", "secret123"]
+                `shouldBe` Left "--password has been removed for security reasons; use --password-stdin instead"
+            parseAdminArgs ["create-user", "--username", "alice", "--password=secret123"]
+                `shouldBe` Left "--password has been removed for security reasons; use --password-stdin instead"
+            parseAdminArgs ["reset-password", "--username", "alice", "--password", "newpass1234"]
+                `shouldBe` Left "--password has been removed for security reasons; use --password-stdin instead"
+            parseAdminArgs ["reset-password", "--username", "alice", "--password=newpass1234"]
+                `shouldBe` Left "--password has been removed for security reasons; use --password-stdin instead"
             parseAdminArgs [] `shouldSatisfy` isLeft
             parseAdminArgs ["--db-path"] `shouldSatisfy` isLeft
             parseAdminArgs ["--db-path", "   ", "purge-sessions"] `shouldSatisfy` isLeft
@@ -508,15 +515,16 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             parseAdminArgs ["purge-sessions", "--extra"] `shouldSatisfy` isLeft
             parseAdminArgs ["create-user", "--username", "alice"] `shouldSatisfy` isLeft
             parseAdminArgs ["create-user", "--username", "alice", "--password", "a", "--password-stdin"] `shouldSatisfy` isLeft
+            parseAdminArgs ["create-user", "--username", "alice", "--password-stdin", "--password-stdin"] `shouldSatisfy` isLeft
             parseAdminArgs ["create-user", "--username", "alice", "--username", "bob", "--password-stdin"] `shouldSatisfy` isLeft
             parseAdminArgs ["unknown-cmd"] `shouldSatisfy` isLeft
 
             -- Validation & stdin error paths
-            eShortPw <- runAdminCommand cfg fastTestPasswordHashParams (pure "")
-                (AdminCreateUser "valid_u" Nothing (PasswordLiteral "short77"))
+            eShortPw <- runAdminCommand cfg fastTestPasswordHashParams (pure "short77\n")
+                (AdminCreateUser "valid_u" Nothing PasswordFromStdin)
             eShortPw `shouldSatisfy` isLeft
-            eBadUname <- runAdminCommand cfg fastTestPasswordHashParams (pure "")
-                (AdminCreateUser "a" Nothing (PasswordLiteral "valid-pass-123"))
+            eBadUname <- runAdminCommand cfg fastTestPasswordHashParams (pure "valid-pass-123\n")
+                (AdminCreateUser "a" Nothing PasswordFromStdin)
             eBadUname `shouldSatisfy` isLeft
             eEmptyStdin <- runAdminCommand cfg fastTestPasswordHashParams (pure "")
                 (AdminCreateUser "valid_u" Nothing PasswordFromStdin)
@@ -524,11 +532,11 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             eMultiLineStdin <- runAdminCommand cfg fastTestPasswordHashParams (pure "line1\nline2\n")
                 (AdminCreateUser "valid_u" Nothing PasswordFromStdin)
             eMultiLineStdin `shouldSatisfy` isLeft
-            eCtrlDisp <- runAdminCommand cfg fastTestPasswordHashParams (pure "")
-                (AdminCreateUser "valid_u" (Just "bad\nname") (PasswordLiteral "valid-pass-123"))
+            eCtrlDisp <- runAdminCommand cfg fastTestPasswordHashParams (pure "valid-pass-123\n")
+                (AdminCreateUser "valid_u" (Just "bad\nname") PasswordFromStdin)
             eCtrlDisp `shouldSatisfy` isLeft
-            eResetMissing <- runAdminCommand cfg fastTestPasswordHashParams (pure "")
-                (AdminResetPassword "nobody_here" (PasswordLiteral "valid-pass-123"))
+            eResetMissing <- runAdminCommand cfg fastTestPasswordHashParams (pure "valid-pass-123\n")
+                (AdminResetPassword "nobody_here" PasswordFromStdin)
             eResetMissing `shouldSatisfy` isLeft
             eDelMissing <- runAdminCommand cfg fastTestPasswordHashParams (pure "")
                 (AdminDeleteUser "nobody_here")
@@ -541,8 +549,8 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             createdMsg `shouldSatisfy` Txt.isInfixOf "@admin_user"
 
             -- Duplicate username fails
-            eDup <- runAdminCommand cfg fastTestPasswordHashParams (pure "")
-                (AdminCreateUser "admin_user" Nothing (PasswordLiteral "another-secret-2"))
+            eDup <- runAdminCommand cfg fastTestPasswordHashParams (pure "another-secret-2\n")
+                (AdminCreateUser "admin_user" Nothing PasswordFromStdin)
             eDup `shouldSatisfy` isLeft
 
             uname <- mustRight (mkUsername "admin_user")
@@ -556,8 +564,8 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             (rawTok, _) <- mustRight =<< withStorage cfg (\ h -> createSession h stored.profile.id defaultSessionTtlSeconds)
 
             -- 2. reset-password updates hash and revokes active session
-            eReset <- runAdminCommand cfg fastTestPasswordHashParams (pure "")
-                (AdminResetPassword "admin_user" (PasswordLiteral "reset-secret-999"))
+            eReset <- runAdminCommand cfg fastTestPasswordHashParams (pure "reset-secret-999\n")
+                (AdminResetPassword "admin_user" PasswordFromStdin)
             _ <- mustRight eReset
             mAfterReset <- mustRight =<< withStorage cfg (`getUserByUsername` uname)
             case mAfterReset of

@@ -10,7 +10,7 @@
 
 ## 現在地
 
-M0〜M31 完了済み。現在は **M32: サーバ・デプロイ・ビルド系セキュリティ強化**（Phase 3）へ進行中（完了後に **M33** へ進行）。
+M0〜M31 完了済み。現在は **M32: サーバ・デプロイ・ビルド系セキュリティ強化**（Phase 4）へ進行中（完了後に **M33** へ進行）。
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
 | --- | --- | --- | --- |
@@ -46,7 +46,7 @@ M0〜M31 完了済み。現在は **M32: サーバ・デプロイ・ビルド系
 | M29 | 文書ごとのカーソル・スクロール位置の自動記憶と復元 | **完了** | [M29.md](./project/history/M29.md) |
 | M30 | エディタ・Markdown 装飾の標準キーボードショートカット対応 | **完了** | [M30.md](./project/history/M30.md) |
 | M31 | PC ブラウザ向けショートカットキーのカスタマイズ対応（影響評価ゲート付き） | **完了** | [M31.md](./project/history/M31.md) |
-| M32 | サーバ・デプロイ・ビルド系セキュリティ強化 | **進行中 (Phase 3)** | — |
+| M32 | サーバ・デプロイ・ビルド系セキュリティ強化 | **進行中 (Phase 4)** | — |
 | M33 | クライアント・PWA・IndexedDB セキュリティ強化 | **未着手** | — |
 
 ※ 各マイルストーンの詳細な目的・完了条件は [project/milestones.md](./project/milestones.md) を参照してください。
@@ -57,7 +57,7 @@ M0〜M31 完了済み。現在は **M32: サーバ・デプロイ・ビルド系
 
 - [x] **M32 Phase 1**: 認証レート制限（IPv6 `/64`・IP 非依存防御・Argon2id スロットリング・セッション上限・並行ロック解除レース修正・所有者ヘッダ）
 - [x] **M32 Phase 2**: ユーザー別クォータ・JSON AST ネスト／`TagSet` 防御・信頼プロキシ許可リスト／`PUBLIC_ORIGIN`
-- [ ] **M32 Phase 3**: `.htaccess` HTTP→HTTPS／`api.cgi` 遮断・環境変数配線（`api.cgi.in` / `admin-wrapper.sh.in`）・厳格 API CSP／ヘッダ重複解消・Warp `Static.hs`・Admin CLI・権限／Docker ビルド堅牢化
+- [x] **M32 Phase 3**: `.htaccess` HTTP→HTTPS／`api.cgi` 遮断・環境変数配線（`api.cgi.in` / `admin-wrapper.sh.in`）・厳格 API CSP／ヘッダ重複解消・Warp `Static.hs`・Admin CLI・権限／Docker ビルド堅牢化
 - [ ] **M32 Phase 4**: 統合・E2E 検証、ドキュメント同期・完了アーカイブ（完了後に **M33** へ進行）
 
 ---

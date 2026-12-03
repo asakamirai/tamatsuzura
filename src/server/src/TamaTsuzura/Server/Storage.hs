@@ -124,7 +124,7 @@ import           TamaTsuzura.Common.Document
     )
 import           TamaTsuzura.Common.Revision         (RestoreRevisionRequest(..), RevisionSummary(..))
 import           TamaTsuzura.Common.Text             (ToText(..))
-import           TamaTsuzura.Server.Storage.FileMode (setOwnerOnlyFileMode)
+import           TamaTsuzura.Server.Storage.FileMode (setOwnerOnlyDirMode, setOwnerOnlyFileMode)
 import           TamaTsuzura.Server.Storage.Revision
     ( PreparedRevision(..)
     , compareDocumentRevisions
@@ -1193,12 +1193,35 @@ prepareTargetPath StorageMemory      = pure (":memory:", True)
 prepareTargetPath (StorageFile path) = do
     let parentDir :: OS.OsPath
         parentDir = OS.takeDirectory path
-    unless (parentDir == mempty) $
+    unless (parentDir == mempty) $ do
+        missingDirs <- collectMissingDirs parentDir
         DirOS.createDirectoryIfMissing True parentDir
+        forM_ missingDirs $ \ createdDir -> do
+            -- FileMode.setOwnerOnlyDirMode は POSIX/Windows ポータビリティのため FilePath を受け取る境界関数
+            dirStr <- OS.decodeFS createdDir
+            setOwnerOnlyDirMode dirStr
     existedBefore <- DirOS.doesFileExist path
     -- sqlite-simple の open には OsPath 版が存在しないため、境界でのみ String へ変換する
     decoded <- OS.decodeFS path
     pure (decoded, existedBefore)
+  where
+    -- 新規作成対象となる未存在親ディレクトリのみを列挙し、既存ディレクトリ (例: /tmp や group 権限の data/)
+    -- のパーミッションを上書きせずに自動作成ディレクトリへ 0700 を適用する。
+    collectMissingDirs :: OS.OsPath -> IO [OS.OsPath]
+    collectMissingDirs dir
+        | dir == mempty = pure []
+        | otherwise = do
+            exists <- DirOS.doesDirectoryExist dir
+            if exists
+                then pure []
+                else do
+                    let up :: OS.OsPath
+                        up = OS.takeDirectory dir
+                    rest <-
+                        if up == dir || up == mempty
+                            then pure []
+                            else collectMissingDirs up
+                    pure (dir : rest)
 
 ownerExists :: SQLite.Connection -> UserId -> IO Bool
 ownerExists conn ownerId = do

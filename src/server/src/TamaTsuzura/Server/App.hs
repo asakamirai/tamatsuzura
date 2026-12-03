@@ -134,13 +134,15 @@ import           TamaTsuzura.Server.Auth.Crypto
     , verifyPassword
     )
 import           TamaTsuzura.Server.Auth.Middleware
-    ( authUserIdResponseHeaderName
+    ( apiSecurityHeadersMiddlewareWith
+    , authUserIdResponseHeaderName
     , csrfSessionAuthHandlerWithRunner
+    , defaultApiContentSecurityPolicy
+    , defaultPermissionsPolicy
     , noStoreCacheMiddleware
     , normalizeCookieHeadersMiddleware
     , normalizeRequestSecurityMiddlewareWith
     , originCheckMiddlewareWith
-    , securityHeadersMiddleware
     , securityHeadersMiddlewareWith
     , sessionAuthHandlerWithRunner
     )
@@ -297,7 +299,7 @@ mkApplicationWithAuth = mkApplicationWithAuthAndPeer Nothing
 mkApplicationWithAuthAndPeer :: Maybe Text -> AuthConfig -> StorageConfig -> Wai.Application
 mkApplicationWithAuthAndPeer mCgiRemoteAddr authCfg storageCfg =
     normalizeRequestSecurityMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies mCgiRemoteAddr
-        . securityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
+        . apiSecurityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
         . noStoreCacheMiddleware
         . catchUncaughtExceptionsMiddleware
         . limitRequestBodyMiddleware maxRawRequestBodyBytes maxAuthRequestBodyBytes maxJsonNestingDepth
@@ -371,7 +373,7 @@ mkCgiApplication cgiCfg =
 -- 構造化 JSON の HTTP 500 レスポンスを返すフォールバックアプリケーション。
 configErrorApplication :: Wai.Application
 configErrorApplication =
-    noStoreCacheMiddleware . securityHeadersMiddleware $ \ _ respond ->
+    noStoreCacheMiddleware . apiSecurityHeadersMiddlewareWith False $ \ _ respond ->
         respond (jsonErrorResponse Http.status500 internalServerError)
 
 -- | リクエスト処理中の未捕捉同期例外を WAI ミドルウェア層で捕捉し、
@@ -421,7 +423,8 @@ hardenedErrorHeaders :: Http.ResponseHeaders
 hardenedErrorHeaders =
     [ (Http.hContentType, jsonContentType)
     , ("Cache-Control", "no-store")
-    , ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+    , ("Content-Security-Policy", defaultApiContentSecurityPolicy)
+    , ("Permissions-Policy", defaultPermissionsPolicy)
     , ("X-Content-Type-Options", "nosniff")
     , ("X-Frame-Options", "DENY")
     , ("Referrer-Policy", "no-referrer")

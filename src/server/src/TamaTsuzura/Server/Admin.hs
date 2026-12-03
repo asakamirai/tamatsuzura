@@ -17,6 +17,7 @@ module TamaTsuzura.Server.Admin
 
 import           Control.Exception                (IOException, try)
 import qualified Data.Char                        as Char
+import           Data.List                        (isPrefixOf)
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
 import           Data.Time.Format                 (defaultTimeLocale, formatTime)
@@ -60,16 +61,11 @@ import           TamaTsuzura.Server.Storage.Auth
 import           Text.Read                        (readMaybe)
 
 -- | 管理 CLI でのパスワード受け取り方式。
+-- プロセス一覧 (ps) やシェル履歴への平文露出を防ぐため標準入力 (@--password-stdin@) のみを受け付ける。
 data PasswordInputSource
-    = PasswordLiteral !Text
-      -- ^ @--password <pw>@ による直接指定
-    | PasswordFromStdin
-      -- ^ @--password-stdin@ による標準入力からの読み込み (シェル履歴への残留を回避)
-    deriving (Eq)
-
-instance Show PasswordInputSource where
-    show (PasswordLiteral _) = "PasswordLiteral \"<redacted>\""
-    show PasswordFromStdin   = "PasswordFromStdin"
+    = PasswordFromStdin
+      -- ^ @--password-stdin@ による標準入力からの読み込み (パイプおよび非エコー TTY 入力対応)
+    deriving (Eq, Show)
 
 -- | 管理 CLI のサブコマンド。
 data AdminCommand
@@ -110,8 +106,8 @@ adminUsageText = Txt.unlines
     , ""
     , "Commands:"
     , "  list-users"
-    , "  create-user       --username <name> [--display-name <name>] (--password-stdin | --password <pw>)"
-    , "  reset-password    --username <name> (--password-stdin | --password <pw>)"
+    , "  create-user       --username <name> [--display-name <name>] --password-stdin"
+    , "  reset-password    --username <name> --password-stdin"
     , "  delete-user       --username <name>"
     , "  unlock-user       --username <name>"
     , "  unlock-ip         --ip <addr|cidr>"
@@ -120,7 +116,7 @@ adminUsageText = Txt.unlines
     , "  purge-trash       [--older-than-days <0..3650>] (default: 30)"
     , "  backup            --output <path> (writes file with 0600 permissions)"
     , ""
-    , "Security note: Prefer --password-stdin over --password to avoid exposing secrets in shell history or process listings."
+    , "Security note: Passwords must be provided via --password-stdin (pipe or hidden TTY prompt) to avoid exposing secrets in argv or shell history."
     ]
 
 -- | コマンドライン引数を純粋にパースする。
@@ -187,7 +183,7 @@ parseAdminArgs rawArgs = do
     parseCreateUser [] Nothing _ _ =
         Left "create-user requires --username <name>"
     parseCreateUser [] _ _ Nothing =
-        Left "create-user requires --password-stdin or --password <pw>"
+        Left "create-user requires --password-stdin"
     parseCreateUser ("--username" : _ : _) (Just _) _ _ =
         Left "Duplicate option: --username"
     parseCreateUser ("--username" : u : xs) Nothing mDisp mPw =
@@ -196,16 +192,13 @@ parseAdminArgs rawArgs = do
         Left "Duplicate option: --display-name"
     parseCreateUser ("--display-name" : d : xs) mU Nothing mPw =
         parseCreateUser xs mU (Just (Txt.pack d)) mPw
-    parseCreateUser ("--password" : _ : _) _ _ (Just _) =
-        Left "Duplicate or conflicting password option (--password / --password-stdin)"
-    parseCreateUser ("--password" : p : xs) mU mDisp Nothing =
-        parseCreateUser xs mU mDisp (Just (PasswordLiteral (Txt.pack p)))
     parseCreateUser ("--password-stdin" : _) _ _ (Just _) =
-        Left "Duplicate or conflicting password option (--password / --password-stdin)"
+        Left "Duplicate option: --password-stdin"
     parseCreateUser ("--password-stdin" : xs) mU mDisp Nothing =
         parseCreateUser xs mU mDisp (Just PasswordFromStdin)
-    parseCreateUser (flag : _) _ _ _ =
-        Left ("Unknown or incomplete option for create-user: " <> Txt.pack flag)
+    parseCreateUser (flag : _) _ _ _
+        | isRemovedPasswordFlag flag = Left removedPasswordFlagError
+        | otherwise                  = Left ("Unknown or incomplete option for create-user: " <> Txt.pack flag)
 
     parseResetPassword ::
            [String]
@@ -217,21 +210,24 @@ parseAdminArgs rawArgs = do
     parseResetPassword [] Nothing _ =
         Left "reset-password requires --username <name>"
     parseResetPassword [] _ Nothing =
-        Left "reset-password requires --password-stdin or --password <pw>"
+        Left "reset-password requires --password-stdin"
     parseResetPassword ("--username" : _ : _) (Just _) _ =
         Left "Duplicate option: --username"
     parseResetPassword ("--username" : u : xs) Nothing mPw =
         parseResetPassword xs (Just (Txt.pack u)) mPw
-    parseResetPassword ("--password" : _ : _) _ (Just _) =
-        Left "Duplicate or conflicting password option (--password / --password-stdin)"
-    parseResetPassword ("--password" : p : xs) mU Nothing =
-        parseResetPassword xs mU (Just (PasswordLiteral (Txt.pack p)))
     parseResetPassword ("--password-stdin" : _) _ (Just _) =
-        Left "Duplicate or conflicting password option (--password / --password-stdin)"
+        Left "Duplicate option: --password-stdin"
     parseResetPassword ("--password-stdin" : xs) mU Nothing =
         parseResetPassword xs mU (Just PasswordFromStdin)
-    parseResetPassword (flag : _) _ _ =
-        Left ("Unknown or incomplete option for reset-password: " <> Txt.pack flag)
+    parseResetPassword (flag : _) _ _
+        | isRemovedPasswordFlag flag = Left removedPasswordFlagError
+        | otherwise                  = Left ("Unknown or incomplete option for reset-password: " <> Txt.pack flag)
+
+    isRemovedPasswordFlag :: String -> Bool
+    isRemovedPasswordFlag flag = flag == "--password" || "--password=" `isPrefixOf` flag
+
+    removedPasswordFlagError :: Text
+    removedPasswordFlagError = "--password has been removed for security reasons; use --password-stdin instead"
 
     parseDeleteUser :: [String] -> Maybe Text -> Either Text AdminCommand
     parseDeleteUser [] (Just uname) = Right (AdminDeleteUser uname)
@@ -451,8 +447,7 @@ runAdminCommandWithPrefix storageCfg hashParams ipv6PrefixBits readStdinPw cmd =
                         Right ()        -> Right ("Backed up database to " <> Txt.pack rawOutPath)
 
     resolvePassword :: IO Text -> PasswordInputSource -> IO (Either Text Text)
-    resolvePassword _         (PasswordLiteral pw) = pure (Right pw)
-    resolvePassword readStdin PasswordFromStdin    = do
+    resolvePassword readStdin PasswordFromStdin = do
         stripped <- stripTrailingLineBreaks <$> readStdin
         if Txt.any (\ ch -> ch == '\n' || ch == '\r') stripped
             then pure (Left "Password read from stdin must be a single line without embedded line breaks")

@@ -111,6 +111,7 @@ import           TamaTsuzura.Server.Storage
     , withStorage
     )
 import           TamaTsuzura.Server.Storage.Auth   (StoredUser(..), createUserWith)
+import           TamaTsuzura.Server.Storage.FileMode (getPosixPermissionBits, setPosixPermissionBits)
 import           TamaTsuzura.Server.Storage.Schema
     ( StorageHandle(..)
     , asciiToLower
@@ -213,6 +214,16 @@ schemaAndConcurrencySpec :: Spec
 schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy_timeout" $ do
     it "enables WAL, busy_timeout, foreign_keys, and user_version on file-backed DB (creating parent dirs)" $
         withTempDbPath "nested/data/tamatsuzura.sqlite3" $ \ dbPath -> do
+            let dataDir :: OsPath
+                dataDir = OS.takeDirectory dbPath
+
+                nestedDir :: OsPath
+                nestedDir = OS.takeDirectory dataDir
+
+                existingRootDir :: OsPath
+                existingRootDir = OS.takeDirectory nestedDir
+            existingRootStr <- OS.decodeFS existingRootDir
+            setPosixPermissionBits existingRootStr 0o755
             customTimeout <- mustRight (mkBusyTimeoutMs 3210)
             let cfg :: StorageConfig
                 cfg = StorageConfig
@@ -226,6 +237,21 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
             pragmas.busyTimeoutMs `shouldBe` 3210
             pragmas.foreignKeys `shouldBe` True
             pragmas.userVersion `shouldBe` currentSchemaVersion
+            -- M32 Phase 3: newly auto-created parent directories get 0700 while pre-existing ancestor keeps its mode
+            dataDirStr <- OS.decodeFS dataDir
+            nestedDirStr <- OS.decodeFS nestedDir
+            mDataMode <- getPosixPermissionBits dataDirStr
+            mNestedMode <- getPosixPermissionBits nestedDirStr
+            mExistingMode <- getPosixPermissionBits existingRootStr
+            case mDataMode of
+                Nothing   -> pure ()
+                Just mode -> mode `shouldBe` 0o700
+            case mNestedMode of
+                Nothing   -> pure ()
+                Just mode -> mode `shouldBe` 0o700
+            case mExistingMode of
+                Nothing   -> pure ()
+                Just mode -> mode `shouldBe` 0o755
 
     it "selects synchronous = NORMAL only when effective journal_mode is wal, and FULL otherwise" $
         withTempDbPath "sync-mode.sqlite3" $ \ dbPath -> do

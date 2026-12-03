@@ -5,6 +5,15 @@
 set -euo pipefail
 
 DRY_RUN=0
+CLEANUP_DIRS=()
+
+cleanup_temp_dirs() {
+  local d
+  for d in ${CLEANUP_DIRS[@]+"${CLEANUP_DIRS[@]}"}; do
+    [ -n "${d}" ] && rm -rf "${d}"
+  done
+}
+trap cleanup_temp_dirs EXIT
 
 usage() {
   cat <<'USAGE'
@@ -94,7 +103,7 @@ validate_uint_range() {
   case "${val}" in
     "" | *[!0-9]*) die "${var_name} must be an integer between ${min_val} and ${max_val} (got: ${val})" ;;
   esac
-  if [ "${#val}" -gt 10 ]; then
+  if [ "${#val}" -gt 12 ]; then
     die "${var_name} must be between ${min_val} and ${max_val} (got: ${val})"
   fi
   if [ "${val}" -lt "${min_val}" ] || [ "${val}" -gt "${max_val}" ]; then
@@ -156,6 +165,27 @@ HSTS_INCLUDE_SUBDOMAINS="${HSTS_INCLUDE_SUBDOMAINS:-false}"
 validate_bool "HSTS_INCLUDE_SUBDOMAINS" "${HSTS_INCLUDE_SUBDOMAINS}"
 validate_uint_range "SESSION_TTL_SECONDS" "${SESSION_TTL_SECONDS}" 60 31536000
 validate_uint_range "DB_BUSY_TIMEOUT_MS" "${DB_BUSY_TIMEOUT_MS}" 0 300000
+MAX_SESSIONS_PER_USER="${MAX_SESSIONS_PER_USER:-30}"
+validate_uint_range "MAX_SESSIONS_PER_USER" "${MAX_SESSIONS_PER_USER}" 1 1000
+RATE_LIMIT_IPV6_PREFIX_BITS="${RATE_LIMIT_IPV6_PREFIX_BITS:-64}"
+validate_uint_range "RATE_LIMIT_IPV6_PREFIX_BITS" "${RATE_LIMIT_IPV6_PREFIX_BITS}" 32 128
+MAX_DOCUMENTS_PER_USER="${MAX_DOCUMENTS_PER_USER:-5000}"
+validate_uint_range "MAX_DOCUMENTS_PER_USER" "${MAX_DOCUMENTS_PER_USER}" 1 1000000
+MAX_REVISIONS_PER_DOCUMENT="${MAX_REVISIONS_PER_DOCUMENT:-5000}"
+validate_uint_range "MAX_REVISIONS_PER_DOCUMENT" "${MAX_REVISIONS_PER_DOCUMENT}" 1 1000000
+MAX_USER_STORAGE_BYTES="${MAX_USER_STORAGE_BYTES:-268435456}"
+validate_uint_range "MAX_USER_STORAGE_BYTES" "${MAX_USER_STORAGE_BYTES}" 1024 107374182400
+
+TRUSTED_PROXIES="${TRUSTED_PROXIES:-}"
+validate_no_single_quote_or_newline "TRUSTED_PROXIES" "${TRUSTED_PROXIES}"
+if [ -n "${TRUSTED_PROXIES}" ]; then
+  trusted_proxies_re='^[]0-9A-Fa-f.:/,[:space:][]+$'
+  if [[ ! "${TRUSTED_PROXIES}" =~ ${trusted_proxies_re} ]]; then
+    die "TRUSTED_PROXIES contains disallowed characters (expected comma-separated IPs/CIDRs): ${TRUSTED_PROXIES}"
+  fi
+elif [ "${TRUST_PROXY_HEADERS}" = "true" ]; then
+  warn "TRUST_PROXY_HEADERS=true with empty TRUSTED_PROXIES accepts X-Forwarded-* from any direct peer (backward-compatible single-hop mode). Set TRUSTED_PROXIES to your reverse-proxy IP/CIDR allowlist for fail-closed protection."
+fi
 
 case "${COOKIE_NAME}" in
   "" | *[!A-Za-z0-9._-]*)
@@ -359,9 +389,10 @@ echo "    Internal directory: ${internal_dir}"
 echo "    Public directory:   ${public_dir}"
 echo "    Public URL:         ${PUBLIC_ORIGIN}${PUBLIC_URL_PATH}/"
 echo "    Registration:       ${ALLOW_REGISTRATION}"
-echo "    Cookie:             ${COOKIE_NAME} (Path=${COOKIE_PATH}, Secure=${cookie_secure}, TTL=${SESSION_TTL_SECONDS}s)"
+echo "    Cookie:             ${COOKIE_NAME} (Path=${COOKIE_PATH}, Secure=${cookie_secure}, TTL=${SESSION_TTL_SECONDS}s, MaxSessions=${MAX_SESSIONS_PER_USER})"
+echo "    Rate limit / Quota: IPv6=/${RATE_LIMIT_IPV6_PREFIX_BITS}, Docs=${MAX_DOCUMENTS_PER_USER}, Revs=${MAX_REVISIONS_PER_DOCUMENT}, Storage=${MAX_USER_STORAGE_BYTES}B"
 echo "    SQLite:             ${db_path} (journal_mode=${SQLITE_JOURNAL_MODE}, busy_timeout=${DB_BUSY_TIMEOUT_MS}ms)"
-echo "    Proxy headers:      TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS}, HSTS_INCLUDE_SUBDOMAINS=${HSTS_INCLUDE_SUBDOMAINS}"
+echo "    Proxy headers:      TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS}, TRUSTED_PROXIES=${TRUSTED_PROXIES:-<none>}, HSTS_INCLUDE_SUBDOMAINS=${HSTS_INCLUDE_SUBDOMAINS}"
 echo "    Admin CLI wrapper:  ${admin_wrapper_path} -> ${admin_bin_path}"
 echo "    Permissions:        ${PERMISSION_PRESET} (internal ${INTERNAL_DIR_MODE}/${INTERNAL_EXEC_MODE}, data ${DATA_DIR_MODE}/${DATA_FILE_MODE}, public ${PUBLIC_DIR_MODE}/${PUBLIC_FILE_MODE}/${PUBLIC_EXEC_MODE})"
 
@@ -393,13 +424,24 @@ render_template() {
   done
 
   if [ "${DRY_RUN}" = "1" ]; then
-    echo "    [dry-run] generate ${dest} (mode ${mode})"
+    echo "    [dry-run] generate ${dest} via 0700 staging dir (mode ${mode})"
     return
   fi
 
-  printf '%s\n' "${content}" >"${dest}.new"
-  chmod "${mode}" "${dest}.new"
-  mv "${dest}.new" "${dest}"
+  local dest_dir dest_base stage_tpl_dir staged_file
+  dest_dir="$(dirname "${dest}")"
+  dest_base="$(basename "${dest}")"
+  stage_tpl_dir="$(mktemp -d "${dest_dir}/.tamatsuzura-tpl.XXXXXX")"
+  CLEANUP_DIRS+=("${stage_tpl_dir}")
+  chmod 700 "${stage_tpl_dir}"
+  staged_file="${stage_tpl_dir}/${dest_base}"
+  if ! printf '%s\n' "${content}" >"${staged_file}" \
+    || ! chmod "${mode}" "${staged_file}" \
+    || ! mv -f "${staged_file}" "${dest}"; then
+    rm -rf "${stage_tpl_dir}"
+    die "Failed to atomically install ${dest}"
+  fi
+  rm -rf "${stage_tpl_dir}"
 }
 
 info "Preparing internal directories"
@@ -443,7 +485,7 @@ if [ "${DRY_RUN}" = "1" ]; then
 else
   stage_assets_dir="${public_dir}/.tamatsuzura-stage.$$"
   rm -rf "${stage_assets_dir}"
-  trap 'rm -rf "${stage_assets_dir}"' EXIT
+  CLEANUP_DIRS+=("${stage_assets_dir}")
   mkdir -p "${stage_assets_dir}"
   chmod 700 "${stage_assets_dir}"
   cp -R "${web_src}/." "${stage_assets_dir}/"
@@ -487,7 +529,6 @@ else
   done < <(cd "${stage_assets_dir}" && find . -type f)
 
   rm -rf "${stage_assets_dir}"
-  trap - EXIT
 
   if [ -f "${manifest_file}" ]; then
     info "Cleaning up stale managed static assets from previous deployment"
@@ -509,12 +550,23 @@ else
 fi
 
 if [ "${USE_HTTPS}" = "true" ]; then
+  if [ "${TRUST_PROXY_HEADERS}" = "true" ]; then
+    https_redirect_directive="$(printf '%s\n%s\n%s' \
+      'RewriteCond %{HTTPS} !=on' \
+      'RewriteCond %{HTTP:X-Forwarded-Proto} !^https$ [NC]' \
+      "RewriteRule \"^(.*)\$\" \"${PUBLIC_ORIGIN}${PUBLIC_URL_PATH}/\$1\" [R=301,L]")"
+  else
+    https_redirect_directive="$(printf '%s\n%s' \
+      'RewriteCond %{HTTPS} !=on' \
+      "RewriteRule \"^(.*)\$\" \"${PUBLIC_ORIGIN}${PUBLIC_URL_PATH}/\$1\" [R=301,L]")"
+  fi
   if [ "${HSTS_INCLUDE_SUBDOMAINS}" = "true" ]; then
     hsts_directive='Header always set Strict-Transport-Security "max-age=31536000; includeSubDomains"'
   else
     hsts_directive='Header always set Strict-Transport-Security "max-age=31536000"'
   fi
 else
+  https_redirect_directive='# HTTP -> HTTPS redirect disabled (USE_HTTPS=false)'
   hsts_directive='# Strict-Transport-Security disabled (USE_HTTPS=false)'
 fi
 
@@ -523,24 +575,33 @@ render_template "${admin_wrapper_tpl}" "${admin_wrapper_path}" "${INTERNAL_EXEC_
   '@DB_PATH@' "${db_path}" \
   '@DB_BUSY_TIMEOUT_MS@' "${DB_BUSY_TIMEOUT_MS}" \
   '@SQLITE_JOURNAL_MODE@' "${SQLITE_JOURNAL_MODE}" \
+  '@RATE_LIMIT_IPV6_PREFIX_BITS@' "${RATE_LIMIT_IPV6_PREFIX_BITS}" \
   '@ADMIN_BIN_PATH@' "${admin_bin_path}"
 
 render_template "${api_cgi_tpl}" "${public_dir}/api.cgi" "${PUBLIC_EXEC_MODE}" \
   '@DB_PATH@' "${db_path}" \
   '@DB_BUSY_TIMEOUT_MS@' "${DB_BUSY_TIMEOUT_MS}" \
   '@SQLITE_JOURNAL_MODE@' "${SQLITE_JOURNAL_MODE}" \
+  '@MAX_DOCUMENTS_PER_USER@' "${MAX_DOCUMENTS_PER_USER}" \
+  '@MAX_REVISIONS_PER_DOCUMENT@' "${MAX_REVISIONS_PER_DOCUMENT}" \
+  '@MAX_USER_STORAGE_BYTES@' "${MAX_USER_STORAGE_BYTES}" \
   '@ALLOW_REGISTRATION@' "${ALLOW_REGISTRATION}" \
   '@SESSION_TTL_SECONDS@' "${SESSION_TTL_SECONDS}" \
+  '@MAX_SESSIONS_PER_USER@' "${MAX_SESSIONS_PER_USER}" \
+  '@RATE_LIMIT_IPV6_PREFIX_BITS@' "${RATE_LIMIT_IPV6_PREFIX_BITS}" \
   '@COOKIE_SECURE@' "${cookie_secure}" \
   '@COOKIE_NAME@' "${COOKIE_NAME}" \
   '@COOKIE_PATH@' "${COOKIE_PATH}" \
+  '@PUBLIC_ORIGIN@' "${PUBLIC_ORIGIN}" \
   '@TRUST_PROXY_HEADERS@' "${TRUST_PROXY_HEADERS}" \
+  '@TRUSTED_PROXIES@' "${TRUSTED_PROXIES}" \
   '@HSTS_INCLUDE_SUBDOMAINS@' "${HSTS_INCLUDE_SUBDOMAINS}" \
   '@INTERNAL_DIR@' "${internal_dir}" \
   '@CGI_BIN_PATH@' "${cgi_bin_path}"
 
 sw_allowed_scope="${PUBLIC_URL_PATH:-/}"
 render_template "${htaccess_tpl}" "${public_dir}/.htaccess" "${PUBLIC_FILE_MODE}" \
+  '@HTTPS_REDIRECT_DIRECTIVE@' "${https_redirect_directive}" \
   '@PUBLIC_ORIGIN@' "${PUBLIC_ORIGIN}" \
   '@PUBLIC_URL_PATH@' "${PUBLIC_URL_PATH}" \
   '@SW_ALLOWED_SCOPE@' "${sw_allowed_scope}" \

@@ -61,16 +61,23 @@ chmod 755 "${STAGE_DIR}/dist/server/tamatsuzura-cgi"
 cp "${ADMIN_BIN}" "${STAGE_DIR}/dist/server/tamatsuzura-admin"
 chmod 755 "${STAGE_DIR}/dist/server/tamatsuzura-admin"
 
+HAS_DEPLOY_CONF=0
 if [ -f "${ASSETS_DIR}/deploy.conf" ]; then
-  cp "${ASSETS_DIR}/deploy.conf" "${STAGE_DIR}/deploy.conf"
-  chmod 600 "${STAGE_DIR}/deploy.conf"
+  install -m 600 "${ASSETS_DIR}/deploy.conf" "${STAGE_DIR}/deploy.conf"
+  HAS_DEPLOY_CONF=1
   echo "==> Included ${ASSETS_DIR}/deploy.conf in bundle."
 else
   echo "==> ${ASSETS_DIR}/deploy.conf not found; copy deploy.conf.example on the target host."
 fi
 
 rm -f "${ARCHIVE_PATH}"
-tar -czf "${ARCHIVE_PATH}" -C dist deploy
+if [ "${HAS_DEPLOY_CONF}" = "1" ]; then
+  # Restrict archive permissions to 0600 from creation when deploy.conf is bundled.
+  (umask 077 && tar -czf "${ARCHIVE_PATH}" -C dist deploy)
+  chmod 600 "${ARCHIVE_PATH}"
+else
+  tar -czf "${ARCHIVE_PATH}" -C dist deploy
+fi
 
 echo "==> Created deploy bundle: ${ARCHIVE_PATH}"
 echo "    Upload, extract, and run ./setup.sh --dry-run on the target host."

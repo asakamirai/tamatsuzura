@@ -60,6 +60,27 @@ run_in_docker() {
     if [ -n "${TAMATSUZURA_COOKIE_PATH+x}" ]; then
       docker_env_args+=(-e "TAMATSUZURA_COOKIE_PATH=${TAMATSUZURA_COOKIE_PATH}")
     fi
+    if [ -n "${TAMATSUZURA_MAX_SESSIONS_PER_USER+x}" ]; then
+      docker_env_args+=(-e "TAMATSUZURA_MAX_SESSIONS_PER_USER=${TAMATSUZURA_MAX_SESSIONS_PER_USER}")
+    fi
+    if [ -n "${TAMATSUZURA_RATE_LIMIT_IPV6_PREFIX_BITS+x}" ]; then
+      docker_env_args+=(-e "TAMATSUZURA_RATE_LIMIT_IPV6_PREFIX_BITS=${TAMATSUZURA_RATE_LIMIT_IPV6_PREFIX_BITS}")
+    fi
+    if [ -n "${TAMATSUZURA_TRUSTED_PROXIES+x}" ]; then
+      docker_env_args+=(-e "TAMATSUZURA_TRUSTED_PROXIES=${TAMATSUZURA_TRUSTED_PROXIES}")
+    fi
+    if [ -n "${TAMATSUZURA_PUBLIC_ORIGIN+x}" ]; then
+      docker_env_args+=(-e "TAMATSUZURA_PUBLIC_ORIGIN=${TAMATSUZURA_PUBLIC_ORIGIN}")
+    fi
+    if [ -n "${TAMATSUZURA_MAX_DOCUMENTS_PER_USER+x}" ]; then
+      docker_env_args+=(-e "TAMATSUZURA_MAX_DOCUMENTS_PER_USER=${TAMATSUZURA_MAX_DOCUMENTS_PER_USER}")
+    fi
+    if [ -n "${TAMATSUZURA_MAX_REVISIONS_PER_DOCUMENT+x}" ]; then
+      docker_env_args+=(-e "TAMATSUZURA_MAX_REVISIONS_PER_DOCUMENT=${TAMATSUZURA_MAX_REVISIONS_PER_DOCUMENT}")
+    fi
+    if [ -n "${TAMATSUZURA_MAX_USER_STORAGE_BYTES+x}" ]; then
+      docker_env_args+=(-e "TAMATSUZURA_MAX_USER_STORAGE_BYTES=${TAMATSUZURA_MAX_USER_STORAGE_BYTES}")
+    fi
     if [ -n "${TAMATSUZURA_BIND_HOST+x}" ]; then
       docker_env_args+=(-e "TAMATSUZURA_BIND_HOST=${TAMATSUZURA_BIND_HOST}")
     else

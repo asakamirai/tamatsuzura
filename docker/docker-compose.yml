@@ -3,20 +3,24 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
+      args:
+        DEV_UID: "${DEV_UID:-1000}"
+        DEV_GID: "${DEV_GID:-1000}"
     volumes:
       - ..:/workspace
-      - stack-root:/root/.stack
-      - ghc-wasm-cabal:/root/.ghc-wasm/.cabal
-      - pnpm-store:/root/.pnpm-store
+      - stack-root:/home/dev/.stack
+      - ghc-wasm-cabal:/home/dev/.ghc-wasm/.cabal
+      - pnpm-store:/home/dev/.pnpm-store
       - web-node-modules:/workspace/src/client/web/node_modules
     working_dir: /workspace
     ports:
-      - "${PORT:-8080}:${PORT:-8080}"
+      - "${DOCKER_BIND_HOST:-127.0.0.1}:${PORT:-8080}:${PORT:-8080}"
     environment:
       - LANG=C.UTF-8
       - LC_ALL=C.UTF-8
       - STACK_WORK=.stack-work-docker
-      - npm_config_store_dir=/root/.pnpm-store
+      - STACK_ROOT=/home/dev/.stack
+      - npm_config_store_dir=/home/dev/.pnpm-store
 
 volumes:
   stack-root:

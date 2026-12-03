@@ -193,13 +193,13 @@ run_docker() {
     docker_env+=(-e "NODE_TLS_REJECT_UNAUTHORIZED=0")
   fi
   if [ -n "${TT_EXTRA_HEADERS:-}" ]; then
-    docker_env+=(-e "TT_EXTRA_HEADERS=${TT_EXTRA_HEADERS}")
+    docker_env+=(-e TT_EXTRA_HEADERS)
   fi
   if [ -n "${TEST_USERNAME}" ]; then
     docker_env+=(-e "TT_TEST_USERNAME=${TEST_USERNAME}")
   fi
   if [ -n "${TEST_PASSWORD}" ]; then
-    docker_env+=(-e "TT_TEST_PASSWORD=${TEST_PASSWORD}")
+    docker_env+=(-e TT_TEST_PASSWORD)
   fi
 
   local pw_cmd="if [ ! -d node_modules/@playwright/test ]; then npm install --no-audit --no-fund --no-package-lock; fi && npx playwright test"
