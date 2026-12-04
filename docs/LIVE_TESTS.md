@@ -116,7 +116,7 @@ scripts/cleanup-live-test-users.sh \
 
 ## 3. `docs/MANUAL_TESTS.md` との自動化カバレッジ対応表
 
-`docs/MANUAL_TESTS.md`（MT-1〜MT-51）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
+`docs/MANUAL_TESTS.md`（MT-1〜MT-52）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
 
 ### 外部から自動検証可能（本スイートでカバー）
 
@@ -165,6 +165,7 @@ scripts/cleanup-live-test-users.sh \
 | MT-49 | 文書一覧リンク化（通常・ゴミ箱文書の `<a href>`・`draggable=false`・`aria-current="page"`）・通常クリック SPA 遷移／未保存確認維持・修飾キー＋クリック別タブオープン＆元タブ非遷移・未同期 `local-*` ボタン維持→同期昇格後リンク化・モバイル狭幅タップ SPA（`13-document-list-links.spec.mjs`） | E2E | PC の右クリックメニュー／中クリック実機操作、iOS Safari / Android Chrome 実機長押し「新しいタブで開く」、PWA スタンドアロン実機およびサブディレクトリ実機展開はユニットテスト（`Spec.hs` / `browser-bridge.test.mjs`）および一部手動で補完 |
 | MT-50 | 整理パネルの独自インライン候補チップ UI（`<datalist>` 撤去・`label htmlFor`・フォルダ／タグのワンタップ選択／解除・大文字小文字無視部分一致絞り込み・2 個目以降タグ補完・自由入力保存永続化・ゴミ箱読み取り専用非表示・モバイル 360×640 タッチ＆横溢れゼロ）（`14-metadata-suggestions.spec.mjs`） | E2E | iOS Safari / Android Chrome / Firefox for Android 実機のソフトキーボード展開下でのスクロール・タップ体感およびダーク／コンパクト・大量候補スクロールの視覚確認は一部手動 |
 | MT-51 | 正常系メッセージのフローティング・トースト化と通知分類（保存時レイアウトシフトゼロ・`aria-live="polite"`・約 3.5 秒自動消去・ホバー一時停止＆離脱再開・`×`/本体/`Escape` 即時クローズ・モーダル優先 `Escape`・マルチタブ更新スティッキートースト非自動消去・モバイル 360×640 ボトム操作バー非干渉＆タップ消去）（`15-toast-notifications.spec.mjs`） | E2E | iOS Safari / Android Chrome 実機のソフトキーボード展開＋`visualViewport` パン時の表示位置・キーボード非クローズタップ・キーボードフォーカス一時停止・ダーク／コンパクト／`prefers-reduced-motion` の視覚確認は一部手動 |
+| MT-52 | デプロイバージョン・更新日時・Service Worker 稼働状態の確認モーダル（`/api/system/version` の未認証 401 保護・`/api/health` 非露出・未ログイン時の「表示」パネル→モーダル起動＆API 非送信・認証済み `/api/system/version` 取得＆不一致警告・手動「更新を確認」ボタン・`Escape`／閉じるボタン・モバイル 360×640 横溢れゼロ）（API + `16-version-info.spec.mjs`） | API + E2E | HTTPS 実稼働環境での Service Worker 待機更新検出→更新バナー連動、オフライン実機表示、およびダークモードの視覚確認はユニットテスト（`sw.test.mjs` / `browser-bridge.test.mjs` / `Spec.hs`）および一部手動で補完 |
 
 ### 外部からの自動化対象外（引き続き手動検証またはローカル検証）
 

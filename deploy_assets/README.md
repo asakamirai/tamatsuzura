@@ -27,9 +27,10 @@ Web 公開ディレクトリ (`PUBLIC_DIR`) と Web ルート外の内部ディ�
 | --- | --- |
 | `setup.sh` | デプロイ先ホスト上で実行するインストーラ (`--dry-run` 対応) |
 | `deploy.conf.example` | 環境固有設定のテンプレート (`deploy.conf` へコピーして使用。`deploy.conf` は `.gitignore` 済み) |
-| `templates/api.cgi.in` | 公開ディレクトリへ生成する `api.cgi` のテンプレート |
+| `templates/api.cgi.in` | 公開ディレクトリへ生成する `api.cgi` のテンプレート（ビルド・デプロイメタデータ環境変数含む） |
 | `templates/admin-wrapper.sh.in` | 内部ディレクトリへ生成する `tamatsuzura-admin` 環境変数ラッパのテンプレート |
 | `templates/htaccess.in` | 公開ディレクトリへ生成する `.htaccess` のテンプレート |
+| `build-meta.env` | `scripts/package-deploy.sh` がバンドル生成時に自動出力するビルドメタデータ（コミット・コミット日時・ビルド日時） |
 
 ## デプロイ手順
 
@@ -74,7 +75,7 @@ scripts/package-deploy.sh
 # => dist/tamatsuzura-deploy.tar.gz
 ```
 
-`scripts/build-server.sh` はデプロイ先との glibc 互換性確保のため Docker 利用可能時は既定で Docker 環境でビルドします（ホスト `stack` 強制は `USE_DOCKER=0`）。`deploy_assets/deploy.conf` が存在する場合はバンドル内へ `0600` で自動同梱され、生成された `dist/tamatsuzura-deploy.tar.gz` も `0600` に制限されます。
+`scripts/build-server.sh` はデプロイ先との glibc 互換性確保のため Docker 利用可能時は既定で Docker 環境でビルドします（ホスト `stack` 強制は `USE_DOCKER=0`）。`scripts/build-client.sh` はクライアントビルド情報（Git コミット・最終コミット日時・ビルド日時・SW キャッシュ世代）を `dist/web/index.html` へ自動埋め込みし、`scripts/package-deploy.sh` はバンドルへ `build-meta.env` を自動同梱します。`deploy_assets/deploy.conf` が存在する場合はバンドル内へ `0600` で自動同梱され、生成された `dist/tamatsuzura-deploy.tar.gz` も `0600` に制限されます。
 
 ### 3. 転送とインストール (デプロイ先ホスト)
 
@@ -105,6 +106,7 @@ curl -i https://example.com/editor/documents/550e8400-e29b-41d4-a716-44665544000
 - CGI バイナリ・管理 CLI・静的アセット（`PUBLIC_URL_PATH` 展開済み `index.html` / `sw.js` 含む）・`api.cgi`・`.htaccess` は一時ファイル／一時ステージディレクトリへ配置してから `mv` で原子的に差し替えます。
 - **M25 以前からの更新時**: 文書ごとの一意 URL（`/documents/<docId>`）の SPA フォールバックとアセット展開を有効化するため、必ず `./setup.sh` を再実行して `.htaccess`・`index.html`・`sw.js` を更新してください。
 - **M32 以前からの更新時（および M33〜M36 適用済み環境での旧端末救済）**: 既存の `deploy.conf` のまま `./setup.sh` を再実行すれば新設環境変数（クォータ・セッション上限・IPv6 `/64`・`TAMATSUZURA_PUBLIC_ORIGIN`）および `.htaccess` の HTTP→HTTPS リダイレクト・外部 `api.cgi` 直アクセス遮断・厳格 API CSP 分離が自動的に反映されます。`TRUST_PROXY_HEADERS=true` を使用している環境では、あわせて `deploy.conf` に `TRUSTED_PROXIES`（リバースプロキシの IP/CIDR 一覧）を追記して再実行してください。サブディレクトリ配置では既定の `SW_ALLOW_LEGACY_BARE_SCOPE=true` により旧 M18〜M32 の末尾スラッシュなし SW 登録が残るブラウザ（すでに M33〜M36 を適用して更新デッドロック状態になっていた既存端末を含む）でも更新バナー経由で自動更新され、初回起動時に `index.js` が無ノイズで末尾スラッシュ付きスコープ（`<PUBLIC_URL_PATH>/`）へ移行して旧 SW を自動 `unregister()` します（全端末の移行完了後に HTTP ヘッダも厳格化したい場合は `SW_ALLOW_LEGACY_BARE_SCOPE=false` を設定して再実行してください）。
+- **M38 以降のバージョン・更新診断**: `./setup.sh` 実行時にデプロイ日時（UTC ISO 8601）が `index.html`（`<meta name="tamatsuzura-deployed-at">`）・`sw.js`（`DEPLOY_TIMESTAMP` による再デプロイ時キャッシュ更新）・`api.cgi`（`TAMATSUZURA_BUILD_*` / `TAMATSUZURA_DEPLOYED_AT`）へ自動反映されます。デプロイ後はブラウザの **表示**（モバイルでは **メニュー** → **表示**）末尾の **バージョン情報** モーダルから、クライアント側／サーバ側（ログイン済みオンライン時のみ `GET /api/system/version` で取得）のコミット・日時・一致状態、および Service Worker 稼働状態の確認と手動「更新を確認」を行えます。
 
 ## 管理 CLI (`tamatsuzura-admin`) の利用
 

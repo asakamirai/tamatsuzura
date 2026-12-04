@@ -38,6 +38,7 @@
      - `TAMATSUZURA_TRUST_PROXY_HEADERS`: リバースプロキシ配下で `X-Forwarded-Proto` / `X-Forwarded-Host` / `X-Forwarded-Port` / `X-Forwarded-For` を信頼するか（`true` / `false`、既定値 `false`）。
      - `TAMATSUZURA_TRUSTED_PROXIES`: 信頼するリバースプロキシのカンマ区切り IP / CIDR リスト（例: `127.0.0.1,10.0.0.0/8,::1`）。非空時は直接ピア（`REMOTE_ADDR` / `Wai.remoteHost`）が一致した場合のみ `X-Forwarded-*` を信頼するフェイルクローズ動作となり、`X-Forwarded-For` を右から左へ信頼プロキシ分だけストリップして実クライアント IP を解決する。`TAMATSUZURA_TRUST_PROXY_HEADERS=true` かつ未指定時は既存構成との後方互換（単段最右ホップ参照）で動作するが、`setup.sh` 実行時に許可リスト設定を促す警告を出力する。
      - `TAMATSUZURA_HSTS_INCLUDE_SUBDOMAINS`: HTTPS 応答の `Strict-Transport-Security` へ `; includeSubDomains` を付加するか（`true` / `false`、既定値 `false`。共有ホスティングでの他サブドメインへの副作用防止のため明示オプトイン）。
+     - `TAMATSUZURA_BUILD_COMMIT` / `TAMATSUZURA_BUILD_COMMIT_DATE` / `TAMATSUZURA_BUILD_BUILT_AT` / `TAMATSUZURA_DEPLOYED_AT`: 認証済み `GET /api/system/version` が返却するビルド・デプロイ診断メタデータ（`scripts/package-deploy.sh` が生成した `build-meta.env` と `deploy_assets/setup.sh` 実行時のデプロイ日時から `api.cgi` へ自動注入。未設定時は JSON `null` を返却し、未認証 `/api/health` には一切露出しない）。
    - **オンラインバックアップ**:
      - 稼働中の SQLite DB は `tamatsuzura-admin --db-path /path/to/tamatsuzura.sqlite3 backup --output /path/to/backup.sqlite3`（内部で `VACUUM INTO` を実行）で安全にスナップショット取得できます（`DELETE` モード運用時は `TAMATSUZURA_SQLITE_JOURNAL_MODE=delete` を付与して実行してください）。
    - **文書ごとの一意 URL（ディープリンク）とサブディレクトリ配置時のベースパス解決**:
@@ -73,8 +74,8 @@ scripts/package-deploy.sh
 ```
 
 `scripts/build-server.sh` はデプロイ先サーバとの glibc 互換性確保のため、Docker が利用可能な環境では既定で Docker イメージ（Ubuntu 22.04 / 最大要求 `GLIBC_2.34`）を使用してビルドします（ホストの `stack` を強制する場合は `USE_DOCKER=0 scripts/build-server.sh`）。
-`scripts/build-client.sh` は既定で `WASM_OPT=1` を有効化し、`wasm-opt -Oz` による Wasm バイナリサイズ最適化（約 9.35 MB → 約 3.79 MB）および import/export 検証を自動適用します（一時的にスキップする場合は `WASM_OPT=0 scripts/build-client.sh`）。
-`deploy_assets/deploy.conf` を作成済みの場合はバンドルへ自動同梱され、生成アーカイブ `dist/tamatsuzura-deploy.tar.gz` のパーミッションは自動的に `0600` に制限されます。
+`scripts/build-client.sh` は既定で `WASM_OPT=1` を有効化し、`wasm-opt -Oz` による Wasm バイナリサイズ最適化（約 9.35 MB → 約 3.79 MB）、import/export 検証、および `index.html` の `<meta>` タグへのクライアントビルドメタデータ（Git コミットハッシュ・最終コミット日時・ビルド日時・`sw.js` 共通のキャッシュ世代）自動注入を行います（一時的に `wasm-opt` をスキップする場合は `WASM_OPT=0 scripts/build-client.sh`）。
+`scripts/package-deploy.sh` はバンドル内へビルドメタデータ（`build-meta.env`）を自動同梱します。`deploy_assets/deploy.conf` を作成済みの場合はバンドルへ自動同梱され、生成アーカイブ `dist/tamatsuzura-deploy.tar.gz` のパーミッションは自動的に `0600` に制限されます。
 
 ### 2-3. ホスト上での展開とインストール
 
@@ -90,7 +91,7 @@ cd deploy
 `setup.sh` は以下を実行します。
 - `deploy.conf` の全項目・HTTPS 整合・`INTERNAL_DIR` の公開領域外チェック（M32 以前の `deploy.conf` も安全な既定値でそのまま移行可能。`TRUST_PROXY_HEADERS=true` かつ `TRUSTED_PROXIES` 未指定時は許可リスト設定を促す警告を表示）
 - `INTERNAL_DIR/bin/tamatsuzura-cgi` へのアトミック配置と `INTERNAL_DIR/data/tamatsuzura.sqlite3` の初回準備（既存 DB は保持）
-- `PUBLIC_DIR/` へのクライアント資産コピー、および `0700` 一時ステージディレクトリ経由での `api.cgi`・`.htaccess` 原子的生成（HTTP→HTTPS リダイレクト、外部からの `api.cgi` 直接アクセス遮断、ドットファイル・DB 遮断、`/api/*` リライト、静的側と `api.cgi` の CSP/ヘッダ責務分離）
+- `PUBLIC_DIR/` へのクライアント資産コピー（`index.html` へのベースパス・デプロイ日時 `<meta>` 展開および `sw.js` への `DEPLOY_BASE_PATH` / `DEPLOY_TIMESTAMP` 反映による再デプロイ時キャッシュ更新）、および `0700` 一時ステージディレクトリ経由での `api.cgi`（`build-meta.env`・デプロイ日時環境変数含む）・`.htaccess` 原子的生成（HTTP→HTTPS リダイレクト、外部からの `api.cgi` 直接アクセス遮断、ドットファイル・DB 遮断、`/api/*` リライト、静的側と `api.cgi` の CSP/ヘッダ責務分離）
 - `PERMISSION_PRESET` (`own` / `group` / `other`) または個別上書きモードに応じたパーミッション設定
 
 ---

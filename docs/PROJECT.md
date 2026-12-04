@@ -10,7 +10,7 @@
 
 ## 現在地
 
-M0〜M37 すべて完了済み。現在は **M38: デプロイバージョン・更新日時・Service Worker 稼働状態の確認機能**（Phase 4）を進行中。
+M0〜M38 すべて完了済み。次は新マイルストーンの起票または [project/backlog.md](./project/backlog.md) の課題から着手対象を選定します。
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
 | --- | --- | --- | --- |
@@ -52,7 +52,7 @@ M0〜M37 すべて完了済み。現在は **M38: デプロイバージョン・
 | M35 | 整理パネルのフォルダ・タグ入力向け独自候補 UI 対応 | **完了** | [M35.md](./project/history/M35.md) |
 | M36 | 正常系メッセージのフローティング・トースト化と通知分類の整理 | **完了** | [M36.md](./project/history/M36.md) |
 | M37 | サブディレクトリ配置での Service Worker 更新デッドロック解消と無ノイズ自動移行 | **完了** | [M37.md](./project/history/M37.md) |
-| M38 | デプロイバージョン・更新日時・Service Worker 稼働状態の確認機能 | **進行中** | - |
+| M38 | デプロイバージョン・更新日時・Service Worker 稼働状態の確認機能 | **完了** | [M38.md](./project/history/M38.md) |
 
 ※ 詳細な目的・完了条件は [project/milestones.md](./project/milestones.md) を参照してください。
 
@@ -60,12 +60,8 @@ M0〜M37 すべて完了済み。現在は **M38: デプロイバージョン・
 
 ## 次のタスク
 
-**M38: デプロイバージョン・更新日時・Service Worker 稼働状態の確認機能**（[詳細](./project/milestones.md#m38-デプロイバージョン更新日時service-worker-稼働状態の確認機能)）
-
-- [x] **Phase 1**: マイルストーン計画起票・要件整理
-- [x] **Phase 2**: 共通型・認証済み `GET /api/system/version`・ビルド／デプロイメタデータ注入と単体テスト・OpenAPI 同期
-- [x] **Phase 3**: クライアント「バージョン情報」モーダル・SW 状態表示／手動更新確認実装と単体テスト
-- [ ] **Phase 4**: Playwright E2E 検証・ドキュメント同期・完了アーカイブ
+- 計画済みマイルストーン（M0〜M38）はすべて完了済みです。
+- 次の開発に着手する際は、[project/backlog.md](./project/backlog.md) を確認し、`add-milestone` スキルで新マイルストーンを起票してください。
 
 ---
 

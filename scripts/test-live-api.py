@@ -288,6 +288,10 @@ def run_suite(ctx: SuiteContext) -> int:
         expect(body.get("status") == "ok", f"unexpected health status: {body}")
         reg = body.get("registration_enabled")
         expect(isinstance(reg, bool), f"registration_enabled must be bool: {body}")
+        expect(
+            set(body.keys()) == {"status", "registration_enabled"},
+            f"unauthenticated /api/health must not expose extra metadata keys: {body}",
+        )
         ctx.registration_enabled = reg
 
         csp = resp.headers.get("content-security-policy", "")
@@ -384,9 +388,15 @@ def run_suite(ctx: SuiteContext) -> int:
             f"expected JSON nesting depth rejection, got {deep_err!r}",
         )
 
-        # Unauthenticated API rejection (MT-2)
+        # Unauthenticated API rejection (MT-2, MT-52)
         unauth = anon.request("GET", "/api/documents")
         expect_status(unauth, 401, "unauthenticated GET /api/documents")
+        unauth_ver = anon.request("GET", "/api/system/version")
+        expect_status(unauth_ver, 401, "unauthenticated GET /api/system/version")
+        expect(
+            unauth_ver.json().get("error") == "unauthorized",
+            f"unauthenticated GET /api/system/version expected unauthorized error code: {unauth_ver.json()}",
+        )
 
         # Per-document deep-link SPA fallback & 404/405 boundaries (MT-38 / M25)
         deep_resp = anon.request("GET", "/documents/550e8400-e29b-41d4-a716-446655440000")
@@ -543,6 +553,25 @@ def _run_authenticated_steps(
 ) -> int:
 
     def test_crud_csrf_and_isolation() -> str:
+        # Authenticated GET /api/system/version metadata diagnostics (MT-52)
+        ver_resp = alice.request("GET", "/api/system/version")
+        expect_status(ver_resp, 200, "authenticated GET /api/system/version")
+        expect(
+            "no-store" in ver_resp.headers.get("cache-control", "").lower(),
+            f"GET /api/system/version missing Cache-Control: no-store ({ver_resp.headers.get('cache-control')!r})",
+        )
+        expect(
+            bool(ver_resp.headers.get("x-tamatsuzura-user-id", "").strip()),
+            "authenticated GET /api/system/version missing X-TamaTsuzura-User-Id header",
+        )
+        ver_body = ver_resp.json()
+        for key in ("commit", "commit_date", "built_at", "deployed_at"):
+            expect(key in ver_body, f"GET /api/system/version missing key {key!r}: {ver_body}")
+            expect(
+                ver_body[key] is None or isinstance(ver_body[key], str),
+                f"GET /api/system/version[{key!r}] must be str or null: {ver_body}",
+            )
+
         # Missing CSRF -> 403
         no_csrf = alice.request("POST", "/api/documents", json_body={"title": "No CSRF"}, include_csrf=False)
         expect_status(no_csrf, 403, "POST /api/documents without X-CSRF-Token")
