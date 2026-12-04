@@ -10,7 +10,7 @@
 
 ## 現在地
 
-M0〜M37 すべて完了済み。次は新マイルストーンの起票または [project/backlog.md](./project/backlog.md) の課題から着手対象を選定します。
+M0〜M37 すべて完了済み。現在は **M38: デプロイバージョン・更新日時・Service Worker 稼働状態の確認機能**（Phase 2）を進行中。
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
 | --- | --- | --- | --- |
@@ -52,26 +52,24 @@ M0〜M37 すべて完了済み。次は新マイルストーンの起票また�
 | M35 | 整理パネルのフォルダ・タグ入力向け独自候補 UI 対応 | **完了** | [M35.md](./project/history/M35.md) |
 | M36 | 正常系メッセージのフローティング・トースト化と通知分類の整理 | **完了** | [M36.md](./project/history/M36.md) |
 | M37 | サブディレクトリ配置での Service Worker 更新デッドロック解消と無ノイズ自動移行 | **完了** | [M37.md](./project/history/M37.md) |
+| M38 | デプロイバージョン・更新日時・Service Worker 稼働状態の確認機能 | **進行中** | - |
 
-※ 各マイルストーンの詳細な目的・完了条件は [project/milestones.md](./project/milestones.md) を参照してください。
+※ 詳細な目的・完了条件は [project/milestones.md](./project/milestones.md) を参照してください。
 
 ---
 
 ## 次のタスク
 
-- 計画済みマイルストーン（M0〜M37）はすべて完了済みです。
-- 次の開発に着手する際は、[project/backlog.md](./project/backlog.md) を確認し、`add-milestone` スキルで新マイルストーンを起票してください。
+**M38: デプロイバージョン・更新日時・Service Worker 稼働状態の確認機能**（[詳細](./project/milestones.md#m38-デプロイバージョン更新日時service-worker-稼働状態の確認機能)）
+
+- [x] **Phase 1**: マイルストーン計画起票・要件整理
+- [ ] **Phase 2**: 共通型・認証済み `GET /api/system/version`・ビルド／デプロイメタデータ注入と単体テスト・OpenAPI 同期
+- [ ] **Phase 3**: クライアント「バージョン情報」モーダル・SW 状態表示／手動更新確認実装と単体テスト
+- [ ] **Phase 4**: Playwright E2E 検証・ドキュメント同期・完了アーカイブ
 
 ---
 
-## 未消化の課題 (Backlog)
+## 未消化の課題 / 品質と完了条件
 
-意図的に先送りした課題や技術的負債は [project/backlog.md](./project/backlog.md) に集約しています。
-マイルストーンの計画策定やタスク着手時には必ず確認してください。
-
----
-
-## 品質と完了条件
-
-各 Phase の実装および開発成果物は、[AGENTS.md](../AGENTS.md) に定める完了条件 (実装6条件、成果物のサブエージェントレビュー等) を満たすことで完了とします。
-手動検証が必要な項目は [MANUAL_TESTS.md](./MANUAL_TESTS.md) に手順化してください。
+- 先送り課題・技術的負債は [project/backlog.md](./project/backlog.md) を参照してください。
+- 完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md) に従います。

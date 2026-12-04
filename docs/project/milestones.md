@@ -706,3 +706,36 @@
     - Playwright を用いた実ブラウザ検証（サブディレクトリ配置における旧裸パス SW → 更新バナー → 新 `index.js` による `/editor/` 無ノイズ自動移行＆旧登録解除、および既存 Playwright E2E スイートのリグレッション確認）を実施する。
     - `deploy_assets/README.md`・`docs/DEPLOY.md`・`docs/MANUAL_TESTS.md`（MT-26 / MT-48 同期）・`docs/project/history/M37.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
 - **完了条件**: サブディレクトリ配置において M18〜M32 の旧裸パス SW（`/editor`）が残るブラウザでも `SecurityError` による更新デッドロックを起こさず、更新バナー経由で最新版へ自動更新された直後に無ノイズで末尾スラッシュ付きスコープ（`/editor/`）へ移行・旧登録が自動 `unregister()` されること、移行中・移行後ともに隣接パス（`/editor2/` 等）へ介入しないこと、および任意で `SW_ALLOW_LEGACY_BARE_SCOPE=false` による厳格ヘッダ運用へ切り替えられることが、`scripts/check.sh`・実ブラウザ検証・ドキュメントで一貫して確認できること。
+
+---
+
+## M38: デプロイバージョン・更新日時・Service Worker 稼働状態の確認機能
+- **目的**: M37 で解消したような Service Worker キャッシュ滞留やクライアント／サーバ間の更新ずれが将来再発した際に、ブラウザ上から「現在動作中のクライアント」と「接続先サーバ」のバージョン・更新日時・Service Worker 稼働状態を一目で確認・切り分けできるようにする。日常執筆の導線を圧迫しないようヘッダ「表示」設定パネル（モバイルは「メニュー」→「表示」）末尾の深い導線に「バージョン情報」モーダルを配置し、未ログイン・ログイン後・オフラインのいずれの状態でもクライアント側情報と Service Worker 状態の確認および手動更新チェックができ、ログイン済みオンライン時は認証済み API 経由で取得したサーバ側情報との突合も行えるようにする。
+- **前提・制約**:
+  - **セキュリティ境界（未認証への情報露出防止）**: サーバ側のバージョン／デプロイ情報（コミットハッシュ・最終コミット日時・ビルド日時・デプロイ日時）は未認証の `GET /api/health` には含めず、**認証済み専用エンドポイント（`GET /api/system/version`、セッション認証必須、`Cache-Control: no-store`・`X-TamaTsuzura-User-Id` 付き）** からのみ返却する（M32 の情報露出最小化方針を維持）。未ログイン時およびオフライン時はサーバ側取得を行わず、クライアント側情報と Service Worker 状態のみを表示する。
+  - **ビルド・デプロイメタデータの自動埋め込み（外部依存ゼロ・キャッシュ非破壊）**:
+    - **クライアント側**: `scripts/build-wasm.sh` で Git 短縮コミットハッシュ（未コミット変更時は `-dirty` 付与、Git 不在時は `unknown`）・最終コミット日時（ISO 8601）・クライアントビルド日時（UTC ISO 8601）・`sw.js` の `CACHE_VERSION`（12 桁アセットコンテンツハッシュ）を自動取得し、`dist/web/index.html` の `<meta>` タグ群へ埋め込む。
+    - **サーバ／デプロイ側**: Haskell バイナリのコンパイル時埋め込み（Template Haskell や外部パッケージ追加・ビルドキャッシュ無効化）を避け、`scripts/package-deploy.sh` がバンドル内にビルドメタデータ（コミットハッシュ・最終コミット日時・ビルド日時）を自動同梱し、`deploy_assets/setup.sh` 実行時にデプロイ日時（UTC ISO 8601）を生成して `index.html` のデプロイ日時 `<meta>` および `api.cgi` の環境変数（`TAMATSUZURA_BUILD_COMMIT`, `TAMATSUZURA_BUILD_COMMIT_DATE`, `TAMATSUZURA_BUILD_BUILT_AT`, `TAMATSUZURA_DEPLOYED_AT`）へ反映する。ローカル Warp 開発時（環境変数未設定時）は安全に未設定（`Nothing`）として扱う。あわせて同一ビルド再デプロイ時にも `sw.js` のキャッシュと `index.html` のデプロイ日時が乖離しないようキャッシュ世代整合を担保する。
+  - **UI 配置・表示項目・操作性**:
+    - ヘッダ「表示」設定パネル（`viewDisplaySettingsBar`）末尾に「バージョン情報」ボタンを配置し、クリックで専用モーダルを開く（通常ヘッダ・エディタツールバーへはボタンを増やさない）。
+    - モーダルは「クライアント（動作中）」「サーバ（接続先）」「Service Worker / 更新状態」の 3 セクションで構成し、コミットハッシュ・最終コミット日時・ビルド日時・デプロイ日時（ローカルタイムゾーン整形表示）・SW キャッシュ世代・SW 登録スコープ・コントローラ状態・待機更新有無・キャッシュ名一覧を表示する。
+    - クライアントとサーバ双方にバージョン情報（コミットハッシュまたはデプロイ日時）が存在し不一致の場合は視覚的な注意表示を出し、キャッシュ滞留や片側未更新を即座に判別できるようにする。
+    - モーダル内に手動で `registration.update()` を実行する「更新を確認」ボタンを配置し、新バージョン検出時は既存の SW 更新バナーと連動して適用でき、更新がない場合やオフライン／SW 非対応時はその旨を明示する。
+    - 既存モーダル規約（`role="dialog"`, `aria-modal="true"`, 背景クリック・`Escape` クローズ、全 UI 文言の `I18n` 分離、ダークモード、コンパクトモード、狭幅モバイル 360×640 対応）を遵守する。
+- **作業項目**:
+  - **Phase 1（マイルストーン計画起票・要件整理）**:
+    - `docs/project/milestones.md` および `docs/PROJECT.md` へ M38 の目的・前提・Phase 分割・完了条件を追記し、着手可能な状態へ同期する。
+  - **Phase 2（共通型・認証済みバージョン API・ビルド／デプロイメタデータ注入と単体テスト）**:
+    - `TamaTsuzura.Common.Api` へ `SystemVersionInfo` DTO（`commit` / `commitDate` / `builtAt` / `deployedAt`）および JSON 変換を追加する。
+    - `TamaTsuzura.Server.Config`・`TamaTsuzura.Server.Api`・`TamaTsuzura.Server.App` へビルド／デプロイ環境変数読み込みと認証済みエンドポイント `GET /api/system/version` を実装し、`docs/api/openapi.yaml` を同期更新する。
+    - `scripts/build-wasm.sh`・`src/client/web/index.html`・`src/client/web/sw.js`・`scripts/package-deploy.sh`・`deploy_assets/setup.sh`・`deploy_assets/templates/api.cgi.in` を更新し、クライアント `<meta>` タグおよびサーバ `api.cgi` 環境変数へのメタデータ自動埋め込みと `sw.js` キャッシュ世代整合（`--dry-run` 出力含む）を実装する。
+    - `src/common/test/Spec.hs`・`src/server/test/Spec.hs`・`src/client/web/sw.test.mjs` へ DTO・認証必須（401）／応答ヘッダ／環境変数反映・`setup.sh` メタデータ展開の単体テストを追加する。
+  - **Phase 3（クライアント「バージョン情報」モーダル・SW 状態表示／手動更新確認実装と単体テスト）**:
+    - `src/client/web/browser-bridge.js`・`src/client/web/index.js`・`TamaTsuzura.Client.Ffi` へ、`<meta>` タグからのクライアントバージョン情報取得、Service Worker 稼働状態（登録スコープ・コントローラ・待機更新・キャッシュ一覧）取得、および手動 `registration.update()` 実行ブリッジを実装する。
+    - `TamaTsuzura.Client.Api`・`TamaTsuzura.Client.App`・`TamaTsuzura.Client.View`・`TamaTsuzura.Client.I18n`・`src/client/web/styles.css` を更新し、「表示」設定パネル末尾の導線と「バージョン情報」モーダル（クライアント／サーバ情報・不一致警告・SW 状態・手動「更新を確認」・再取得・ローカル日時整形・未ログイン／オフライン対応・`Escape` クローズ・ダークモード／狭幅対応）を実装する。
+    - `src/client/test/Spec.hs` および `src/client/web/*.test.mjs` へバージョン情報取得・クライアント／サーバ不一致検知・未ログイン／オフライン状態遷移・SW 状態取得／手動更新確認・ビュー出力の単体テストを追加する。
+  - **Phase 4（Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - `e2e/` へバージョン情報モーダルの E2E テストを追加し、未ログイン／ログイン後双方から「表示」パネル経由で開けること、クライアント情報および SW 状態表示、ログイン済みオンライン時の `GET /api/system/version` 取得と未認証 401 保護、不一致警告・手動「更新を確認」動作、狭幅モバイル（360×640）でのレイアウト非破綻を検証する。
+    - ローカル Warp サーバに対する Playwright E2E 全件および関連 API 検証を実行しリグレッションなしを確認する。
+    - `docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/DEPLOY.md`・`deploy_assets/README.md`・`docs/project/features.md`・`docs/project/history/M38.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
+- **完了条件**: ビルドおよびデプロイ時にコミットハッシュ・最終コミット日時・ビルド日時・SW キャッシュ世代・デプロイ日時が自動埋め込みされ、ヘッダ「表示」設定パネル末尾から開く「バージョン情報」モーダルで未ログイン・オフライン状態を含めクライアント側情報と Service Worker 稼働状態の確認および手動「更新を確認」ができ、ログイン済みオンライン時は認証済み `GET /api/system/version` から取得したサーバ側情報およびクライアントとの一致／不一致状態を確認でき、未認証での `GET /api/system/version` は 401 で拒否されることが、`scripts/check.sh`（Haskell＋JS 単体テスト＋HLint）・Playwright E2E・OpenAPI 仕様・`docs/MANUAL_TESTS.md` で一貫して検証できること。
