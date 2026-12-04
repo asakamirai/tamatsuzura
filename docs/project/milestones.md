@@ -677,3 +677,32 @@
     - ローカル Warp サーバに対する Playwright E2E 全件（既存 `01`〜`14` 含む）を実行し、リグレッションなしを確認する。
     - `docs/MANUAL_TESTS.md`（トースト表示・レイアウト非変動・自動消去・ホバー停止・即時クローズ・スティッキー通知・モバイル／ソフトキーボード干渉回避の実機確認手順追加および既存バナー記述の同期）・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/history/M36.md`・`docs/PROJECT.md` を同期更新する。
 - **完了条件**: すべての `statusNotice` が画面レイアウトを押し出さないフローティング・トーストへ移行され、文書保存を含む通常の正常系通知は既存の「保存済み」ステータス表示と併用しつつ約 3〜4 秒で自動消去（ホバー／フォーカス中は一時停止、タップ／`×` ボタン／`Escape` で即時クローズ可能）され、注意喚起・操作案内系の通知は自動消去しないスティッキートーストとして確実に視認・手動クローズでき、エラー・競合・孤立ドラフト・オフライン表示バナーや既存 `Escape` 優先順位・モバイルボトム操作バー／ソフトキーボード操作と干渉しないことが、`scripts/check.sh`（Haskell 単体テスト＋JS 単体テスト＋HLint）・Playwright E2E・`docs/MANUAL_TESTS.md` で一貫して検証できること。
+
+---
+
+## M37: サブディレクトリ配置での Service Worker 更新デッドロック解消と無ノイズ自動移行
+- **目的**: サブディレクトリ配置（例: `PUBLIC_URL_PATH="/editor"`）で M18〜M32 以前の末尾スラッシュなし Service Worker スコープ（`scope: "/editor"`）が登録済みの既存ブラウザ（特にスマートフォン）に対し、M33 以降をデプロイした際に `Service-Worker-Allowed: /editor/` への縮小によって SW の更新チェックが `SecurityError` で失敗し続け、更新バナーが出ず旧 Cache-First アセットから永遠に脱出できなくなる更新デッドロックを解消する。あわせて、旧裸パススコープから末尾スラッシュ付きスコープ（`/editor/`）へ自動移行する瞬間の不要な重複バナー表示を抑止し、M33 の同一オリジン隣接パス非干渉（`/editor2/` 等へ介入しない）を維持したまま安全・無ノイズに自動移行できるようにする。
+- **前提・制約**:
+  - **API・DB・Haskell 業務ロジック非変更**: デプロイインストーラ（`deploy_assets/setup.sh`, `deploy_assets/deploy.conf.example`）、クライアント Service Worker 登録・移行ロジック（`src/client/web/index.js`）、テストおよびドキュメントで完結させる。
+  - **デプロイ設定の安全な既定値と厳格化オプション**:
+    - `deploy_assets/setup.sh` に `SW_ALLOW_LEGACY_BARE_SCOPE`（boolean、既定 `true`）を導入する。
+    - サブディレクトリ配置（`PUBLIC_URL_PATH` が非空）で `SW_ALLOW_LEGACY_BARE_SCOPE=true` のときは `.htaccess` の `Service-Worker-Allowed` を `${PUBLIC_URL_PATH}`（末尾スラッシュなし）として旧端末からの `sw.js` 更新取得を許可し、新 `index.js` 到達後に自動で末尾スラッシュ付きスコープ（`${PUBLIC_URL_PATH}/`）へ移行・旧登録を `unregister()` する。
+    - 新規構築環境または全端末移行完了後に HTTP ヘッダ単位でも末尾スラッシュ付きへ厳格化したい運用者向けに、`SW_ALLOW_LEGACY_BARE_SCOPE=false` で `Service-Worker-Allowed: ${PUBLIC_URL_PATH}/` を出力できるようにする。
+    - ルート配置（`PUBLIC_URL_PATH=""`）では従来どおり常に `Service-Worker-Allowed: /` とする。
+  - **セキュリティ境界の維持**:
+    - 新規アクセス端末は常に `index.js` により末尾スラッシュ付きスコープ（`${PUBLIC_URL_PATH}/`）のみで登録される。
+    - 移行途中の一時期間（旧裸パススコープ上で M33+ `sw.js` が動作する間）も、`sw.js` 側の `getScopeBasePath()` が末尾 `/` へ正規化して `!url.pathname.startsWith(scopeBase)` を即透過するため、同一オリジン隣接パス（例: `/editor2/`, `/editor-admin/`）への誤インターセプトは一切発生しない。
+  - **無ノイズ自動移行**:
+    - 旧裸パス登録（`/editor`）から末尾スラッシュ付き登録（`/editor/`）への初回移行時（`!hadActiveTrailingReg && hadLegacyBareReg`）は、同一バージョンのスコープ切替に伴う初回 `installing` / `clients.claim()` (`controllerchange`) で偽の更新バナーや「他のタブでアプリが更新されました」バナーを出さずに裏で移行・旧登録解除を完了させ、移行完了後の真正リリースでは通常どおり更新バナーおよび他タブ再読み込み案内が発火すること。
+- **作業項目**:
+  - **Phase 1（マイルストーン計画起票）**:
+    - `docs/project/milestones.md` および `docs/PROJECT.md` へ M37 の目的・前提・Phase 分割・完了条件を追記し、着手可能な状態へ同期する。
+  - **Phase 2（デプロイ設定・SW 無ノイズ自動移行実装と単体テスト）**:
+    - `deploy_assets/setup.sh`・`deploy_assets/deploy.conf.example` へ `SW_ALLOW_LEGACY_BARE_SCOPE`（既定 `true`・boolean バリデーション・Deployment plan 出力・`.htaccess` テンプレート展開）を実装する。
+    - `src/client/web/index.js` の Service Worker 登録・移行処理を整理し、旧裸パススコープからの初回移行検知、初回移行時の偽更新バナー／偽 `controllerchange` バナー抑止、および `updatefound` 経路を含む確実な旧登録 `unregister()` を実装する。
+    - `src/client/web/sw.test.mjs` へ、旧裸パススコープ上での `sw.js` 隣接パス非干渉検証、無ノイズ初回スコープ移行＆移行後の通常更新バナー発火検証、および `deploy_assets/setup.sh` 実実行による `.htaccess` 生成検証（サブディレクトリ既定 `true` / `false` / ルート配置 / 不正値拒否）を追加する。
+    - `scripts/check.sh`（ネイティブ＋Wasm 再ビルド・全テスト・HLint）および `deliverable-review` を通過させる。
+  - **Phase 3（実ブラウザ移行検証・ドキュメント同期・完了アーカイブ）**:
+    - Playwright を用いた実ブラウザ検証（サブディレクトリ配置における旧裸パス SW → 更新バナー → 新 `index.js` による `/editor/` 無ノイズ自動移行＆旧登録解除、および既存 Playwright E2E スイートのリグレッション確認）を実施する。
+    - `deploy_assets/README.md`・`docs/DEPLOY.md`・`docs/MANUAL_TESTS.md`（MT-26 / MT-48 同期）・`docs/project/history/M37.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
+- **完了条件**: サブディレクトリ配置において M18〜M32 の旧裸パス SW（`/editor`）が残るブラウザでも `SecurityError` による更新デッドロックを起こさず、更新バナー経由で最新版へ自動更新された直後に無ノイズで末尾スラッシュ付きスコープ（`/editor/`）へ移行・旧登録が自動 `unregister()` されること、移行中・移行後ともに隣接パス（`/editor2/` 等）へ介入しないこと、および任意で `SW_ALLOW_LEGACY_BARE_SCOPE=false` による厳格ヘッダ運用へ切り替えられることが、`scripts/check.sh`・実ブラウザ検証・ドキュメントで一貫して確認できること。
