@@ -693,7 +693,7 @@
     - 新規アクセス端末は常に `index.js` により末尾スラッシュ付きスコープ（`${PUBLIC_URL_PATH}/`）のみで登録される。
     - 移行途中の一時期間（旧裸パススコープ上で M33+ `sw.js` が動作する間）も、`sw.js` 側の `getScopeBasePath()` が末尾 `/` へ正規化して `!url.pathname.startsWith(scopeBase)` を即透過するため、同一オリジン隣接パス（例: `/editor2/`, `/editor-admin/`）への誤インターセプトは一切発生しない。
   - **無ノイズ自動移行**:
-    - 旧裸パス登録（`/editor`）から末尾スラッシュ付き登録（`/editor/`）への初回移行時（`!hadActiveTrailingReg && hadLegacyBareReg`）は、同一バージョンのスコープ切替に伴う初回 `installing` / `clients.claim()` (`controllerchange`) で偽の更新バナーや「他のタブでアプリが更新されました」バナーを出さずに裏で移行・旧登録解除を完了させ、移行完了後の真正リリースでは通常どおり更新バナーおよび他タブ再読み込み案内が発火すること。
+    - 旧裸パス登録（`/editor`）から末尾スラッシュ付き登録（`/editor/`）への初回移行時（`!hadActiveTrailingReg && hadLegacyBareReg`）は、同一バージョンのスコープ切替に伴う初回 `installing` / `clients.claim()` (`controllerchange`) で偽の更新バナーや「別タブで新しいバージョンへ更新されました」案内バナーを出さずに裏で移行・旧登録解除を完了させ、移行完了後の真正リリースでは通常どおり更新バナーおよび他タブ再読み込み案内が発火すること。
 - **作業項目**:
   - **Phase 1（マイルストーン計画起票）**:
     - `docs/project/milestones.md` および `docs/PROJECT.md` へ M37 の目的・前提・Phase 分割・完了条件を追記し、着手可能な状態へ同期する。

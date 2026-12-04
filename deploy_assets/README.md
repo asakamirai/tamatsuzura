@@ -63,6 +63,7 @@ vi deploy_assets/deploy.conf
 | `TRUST_PROXY_HEADERS` | リバースプロキシの `X-Forwarded-*` ヘッダ信頼（`true` / `false`） |
 | `TRUSTED_PROXIES` | 信頼プロキシ IP / CIDR 許可リスト（例: `"127.0.0.1,10.0.0.0/8,::1"`、`TRUST_PROXY_HEADERS=true` 時は設定を強く推奨。非空時はフェイルクローズ＋多段ホップ右→左ストリップ） |
 | `HSTS_INCLUDE_SUBDOMAINS` | HTTPS 時の HSTS へ `includeSubDomains` を付与するか（`true` / `false`、共有ドメイン副作用防止のため既定 `false`） |
+| `SW_ALLOW_LEGACY_BARE_SCOPE` | サブディレクトリ配置時に旧 M18〜M32 裸パス SW 登録からの自動更新移行を許可するか（`true`: `Service-Worker-Allowed: <PUBLIC_URL_PATH>` 既定 / `false`: `<PUBLIC_URL_PATH>/` 厳格化。ルート配置時は常に `/`） |
 | `PERMISSION_PRESET` | `own`（suexec 等で自アカウント実行、既定）・`group`（Web サーバと共有グループ/ACL で実行）・`other`（共有グループ/ACL 不可の別ユーザー環境向け） |
 
 ### 2. ビルドとバンドル作成 (開発環境)
@@ -94,7 +95,7 @@ curl -i https://example.com/editor/
 curl -i https://example.com/editor/documents/550e8400-e29b-41d4-a716-446655440000
 ```
 
-サブディレクトリ配置の場合、生成された `.htaccess` により末尾スラッシュなしのオンラインアクセス (`https://example.com/editor`) は自動的に `https://example.com/editor/` へ 301 リダイレクトされ、文書ディープリンク (`https://example.com/editor/documents/<docId>`) は `GET`/`HEAD` に限り `index.html` へ内部フォールバックされます。また `setup.sh` が `index.html` 内のアセット参照・`<meta name="tamatsuzura-api-base">`・`<meta name="tamatsuzura-app-base">`・`sw.js` のデプロイパスタグおよび `Service-Worker-Allowed: <PUBLIC_URL_PATH>/`（末尾スラッシュ付き）を `PUBLIC_URL_PATH` 基準へ自動展開するため、配下パスから直接アクセスしても CSS/JS/Wasm/Service Worker・API が正しく解決され、同一オリジンの隣接パス（例: `/editor2/`）へ Service Worker が誤介入しません。
+サブディレクトリ配置の場合、生成された `.htaccess` により末尾スラッシュなしのオンラインアクセス (`https://example.com/editor`) は自動的に `https://example.com/editor/` へ 301 リダイレクトされ、文書ディープリンク (`https://example.com/editor/documents/<docId>`) は `GET`/`HEAD` に限り `index.html` へ内部フォールバックされます。また `setup.sh` が `index.html` 内のアセット参照・`<meta name="tamatsuzura-api-base">`・`<meta name="tamatsuzura-app-base">`・`sw.js` のデプロイパスタグおよび `Service-Worker-Allowed` を `PUBLIC_URL_PATH` 基準へ自動展開するため、配下パスから直接アクセスしても CSS/JS/Wasm/Service Worker・API が正しく解決され、`index.js`（末尾 `/` スコープ登録＋旧裸パス登録の自動解除）と `sw.js`（末尾 `/` 正規化済み `scopeBase` ガード）により同一オリジンの隣接パス（例: `/editor2/`）へ Service Worker が誤介入しません。既定（`SW_ALLOW_LEGACY_BARE_SCOPE=true`）では M18〜M32 の旧裸パス SW（`<PUBLIC_URL_PATH>`）が残る端末からの自動更新デッドロックを防ぐため `Service-Worker-Allowed: <PUBLIC_URL_PATH>` を出力し、新規環境または全端末移行後は `SW_ALLOW_LEGACY_BARE_SCOPE=false` で `Service-Worker-Allowed: <PUBLIC_URL_PATH>/` へ厳格化できます。
 
 ## 更新 (2 回目以降)
 
@@ -103,7 +104,7 @@ curl -i https://example.com/editor/documents/550e8400-e29b-41d4-a716-44665544000
 - 既存の SQLite データベース (`<INTERNAL_DIR>/data/tamatsuzura.sqlite3`) は保持されます。
 - CGI バイナリ・管理 CLI・静的アセット（`PUBLIC_URL_PATH` 展開済み `index.html` / `sw.js` 含む）・`api.cgi`・`.htaccess` は一時ファイル／一時ステージディレクトリへ配置してから `mv` で原子的に差し替えます。
 - **M25 以前からの更新時**: 文書ごとの一意 URL（`/documents/<docId>`）の SPA フォールバックとアセット展開を有効化するため、必ず `./setup.sh` を再実行して `.htaccess`・`index.html`・`sw.js` を更新してください。
-- **M32 以前からの更新時**: 既存の `deploy.conf` のまま `./setup.sh` を再実行すれば新設環境変数（クォータ・セッション上限・IPv6 `/64`・`TAMATSUZURA_PUBLIC_ORIGIN`）および `.htaccess` の HTTP→HTTPS リダイレクト・外部 `api.cgi` 直アクセス遮断・厳格 API CSP 分離・末尾スラッシュ付き `Service-Worker-Allowed` スコープが自動的に反映されます。`TRUST_PROXY_HEADERS=true` を使用している環境では、あわせて `deploy.conf` に `TRUSTED_PROXIES`（リバースプロキシの IP/CIDR 一覧）を追記して再実行してください（旧 M18〜M31 の末尾スラッシュなし SW 登録が残るブラウザでは、更新後の初回アクセス時に `index.js` が自動的に旧 SW を `unregister()` します）。
+- **M32 以前からの更新時（および M33〜M36 適用済み環境での旧端末救済）**: 既存の `deploy.conf` のまま `./setup.sh` を再実行すれば新設環境変数（クォータ・セッション上限・IPv6 `/64`・`TAMATSUZURA_PUBLIC_ORIGIN`）および `.htaccess` の HTTP→HTTPS リダイレクト・外部 `api.cgi` 直アクセス遮断・厳格 API CSP 分離が自動的に反映されます。`TRUST_PROXY_HEADERS=true` を使用している環境では、あわせて `deploy.conf` に `TRUSTED_PROXIES`（リバースプロキシの IP/CIDR 一覧）を追記して再実行してください。サブディレクトリ配置では既定の `SW_ALLOW_LEGACY_BARE_SCOPE=true` により旧 M18〜M32 の末尾スラッシュなし SW 登録が残るブラウザ（すでに M33〜M36 を適用して更新デッドロック状態になっていた既存端末を含む）でも更新バナー経由で自動更新され、初回起動時に `index.js` が無ノイズで末尾スラッシュ付きスコープ（`<PUBLIC_URL_PATH>/`）へ移行して旧 SW を自動 `unregister()` します（全端末の移行完了後に HTTP ヘッダも厳格化したい場合は `SW_ALLOW_LEGACY_BARE_SCOPE=false` を設定して再実行してください）。
 
 ## 管理 CLI (`tamatsuzura-admin`) の利用
 
