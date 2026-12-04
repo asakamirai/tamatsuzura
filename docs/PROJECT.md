@@ -64,7 +64,7 @@ M0〜M39 完了済み。現在は **M40: ヘッダメニュー・表示設定バ
 
 ## 次のタスク（M40）
 
-- [ ] Phase 1: メニュー・表示設定バー・バナー・補助画面のコンパクト CSS 実装と単体テスト
+- [x] Phase 1: メニュー・表示設定バー・バナー・補助画面のコンパクト CSS 実装と単体テスト
 - [ ] Phase 2: Playwright E2E 検証・ドキュメント同期・完了アーカイブ
 
 ※ 先送り課題は [project/backlog.md](./project/backlog.md)、完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md) を参照。
