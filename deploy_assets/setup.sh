@@ -163,6 +163,8 @@ validate_bool "ALLOW_REGISTRATION" "${ALLOW_REGISTRATION}"
 validate_bool "TRUST_PROXY_HEADERS" "${TRUST_PROXY_HEADERS}"
 HSTS_INCLUDE_SUBDOMAINS="${HSTS_INCLUDE_SUBDOMAINS:-false}"
 validate_bool "HSTS_INCLUDE_SUBDOMAINS" "${HSTS_INCLUDE_SUBDOMAINS}"
+SW_ALLOW_LEGACY_BARE_SCOPE="${SW_ALLOW_LEGACY_BARE_SCOPE:-true}"
+validate_bool "SW_ALLOW_LEGACY_BARE_SCOPE" "${SW_ALLOW_LEGACY_BARE_SCOPE}"
 validate_uint_range "SESSION_TTL_SECONDS" "${SESSION_TTL_SECONDS}" 60 31536000
 validate_uint_range "DB_BUSY_TIMEOUT_MS" "${DB_BUSY_TIMEOUT_MS}" 0 300000
 MAX_SESSIONS_PER_USER="${MAX_SESSIONS_PER_USER:-30}"
@@ -384,6 +386,16 @@ admin_wrapper_path="${bin_dir}/tamatsuzura-admin"
 data_dir="${internal_dir}/data"
 db_path="${data_dir}/tamatsuzura.sqlite3"
 
+if [ -n "${PUBLIC_URL_PATH}" ]; then
+  if [ "${SW_ALLOW_LEGACY_BARE_SCOPE}" = "true" ]; then
+    sw_allowed_scope="${PUBLIC_URL_PATH}"
+  else
+    sw_allowed_scope="${PUBLIC_URL_PATH}/"
+  fi
+else
+  sw_allowed_scope="/"
+fi
+
 info "Deployment plan"
 echo "    Internal directory: ${internal_dir}"
 echo "    Public directory:   ${public_dir}"
@@ -393,6 +405,7 @@ echo "    Cookie:             ${COOKIE_NAME} (Path=${COOKIE_PATH}, Secure=${cook
 echo "    Rate limit / Quota: IPv6=/${RATE_LIMIT_IPV6_PREFIX_BITS}, Docs=${MAX_DOCUMENTS_PER_USER}, Revs=${MAX_REVISIONS_PER_DOCUMENT}, Storage=${MAX_USER_STORAGE_BYTES}B"
 echo "    SQLite:             ${db_path} (journal_mode=${SQLITE_JOURNAL_MODE}, busy_timeout=${DB_BUSY_TIMEOUT_MS}ms)"
 echo "    Proxy headers:      TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS}, TRUSTED_PROXIES=${TRUSTED_PROXIES:-<none>}, HSTS_INCLUDE_SUBDOMAINS=${HSTS_INCLUDE_SUBDOMAINS}"
+echo "    SW allowed scope:   ${sw_allowed_scope} (SW_ALLOW_LEGACY_BARE_SCOPE=${SW_ALLOW_LEGACY_BARE_SCOPE})"
 echo "    Admin CLI wrapper:  ${admin_wrapper_path} -> ${admin_bin_path}"
 echo "    Permissions:        ${PERMISSION_PRESET} (internal ${INTERNAL_DIR_MODE}/${INTERNAL_EXEC_MODE}, data ${DATA_DIR_MODE}/${DATA_FILE_MODE}, public ${PUBLIC_DIR_MODE}/${PUBLIC_FILE_MODE}/${PUBLIC_EXEC_MODE})"
 
@@ -599,11 +612,6 @@ render_template "${api_cgi_tpl}" "${public_dir}/api.cgi" "${PUBLIC_EXEC_MODE}" \
   '@INTERNAL_DIR@' "${internal_dir}" \
   '@CGI_BIN_PATH@' "${cgi_bin_path}"
 
-if [ -n "${PUBLIC_URL_PATH}" ]; then
-  sw_allowed_scope="${PUBLIC_URL_PATH}/"
-else
-  sw_allowed_scope="/"
-fi
 render_template "${htaccess_tpl}" "${public_dir}/.htaccess" "${PUBLIC_FILE_MODE}" \
   '@HTTPS_REDIRECT_DIRECTIVE@' "${https_redirect_directive}" \
   '@PUBLIC_ORIGIN@' "${PUBLIC_ORIGIN}" \

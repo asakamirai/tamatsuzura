@@ -10,7 +10,7 @@
 
 ## 現在地
 
-M0〜M36 すべて完了済み。現在は **M37: サブディレクトリ配置での Service Worker 更新デッドロック解消と無ノイズ自動移行**（Phase 2）を進行中。
+M0〜M36 すべて完了済み。現在は **M37: サブディレクトリ配置での Service Worker 更新デッドロック解消と無ノイズ自動移行**（Phase 3）を進行中。
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
 | --- | --- | --- | --- |
@@ -62,7 +62,7 @@ M0〜M36 すべて完了済み。現在は **M37: サブディレクトリ配置
 **M37: サブディレクトリ配置での Service Worker 更新デッドロック解消と無ノイズ自動移行**（[詳細](./project/milestones.md#m37-サブディレクトリ配置での-service-worker-更新デッドロック解消と無ノイズ自動移行)）
 
 - [x] **Phase 1**: マイルストーン計画起票・要件整理
-- [ ] **Phase 2**: `setup.sh` / `deploy.conf.example` の `SW_ALLOW_LEGACY_BARE_SCOPE` 対応、`index.js` 無ノイズ自動移行実装、単体テスト・ビルド検証
+- [x] **Phase 2**: `setup.sh` / `deploy.conf.example` の `SW_ALLOW_LEGACY_BARE_SCOPE` 対応、`index.js` 無ノイズ自動移行実装、単体テスト・ビルド検証
 - [ ] **Phase 3**: 実ブラウザ移行検証・既存 E2E 確認・ドキュメント同期・完了アーカイブ
 
 ---

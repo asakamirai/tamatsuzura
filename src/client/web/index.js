@@ -168,23 +168,63 @@ function showSwReloadRequiredBanner(isSameTabReloadCancelled) {
   mountSwBanner(banner);
 }
 
+function getLegacyBareScopeHref(baseDirUrl) {
+  if (
+    baseDirUrl &&
+    typeof baseDirUrl.pathname === "string" &&
+    baseDirUrl.pathname.length > 1 &&
+    baseDirUrl.pathname.endsWith("/")
+  ) {
+    return new URL(baseDirUrl.pathname.slice(0, -1), baseDirUrl.origin).href;
+  }
+  return null;
+}
+
 // Register the Service Worker under the trailing-slash app base scope (e.g. "/editor/" or "/")
 // so subdirectory deployments never collide with sibling prefixes on the same origin (e.g. "/editor-admin/").
-// Explicitly unregister any legacy M18-M31 bare-path scope ("/editor") registration once active.
-async function registerAndMigrateServiceWorker(swContainer, baseDirUrl) {
+// Explicitly unregister any legacy M18-M32 bare-path scope ("/editor") registration once active.
+async function registerAndMigrateServiceWorker(swContainer, baseDirUrl, options = {}) {
   const swScriptUrl = new URL("./sw.js", baseDirUrl).href;
-  const registration = await swContainer.register(swScriptUrl, {
-    scope: baseDirUrl.pathname,
-    updateViaCache: "none",
-  });
+  const legacyBareScopeHref = getLegacyBareScopeHref(baseDirUrl);
+  let isInitialLegacyScopeMigration = false;
 
-  if (
-    baseDirUrl.pathname.length > 1 &&
-    baseDirUrl.pathname.endsWith("/") &&
-    typeof swContainer.getRegistrations === "function"
-  ) {
-    const legacyBareScopeHref = new URL(baseDirUrl.pathname.slice(0, -1), baseDirUrl.origin).href;
+  if (legacyBareScopeHref && typeof swContainer.getRegistrations === "function") {
+    try {
+      const preRegs = await swContainer.getRegistrations();
+      const hadLegacyBareReg = preRegs.some((reg) => reg && reg.scope === legacyBareScopeHref);
+      const hadActiveTrailingReg = preRegs.some(
+        (reg) => reg && reg.scope === baseDirUrl.href && Boolean(reg.active)
+      );
+      isInitialLegacyScopeMigration = hadLegacyBareReg && !hadActiveTrailingReg;
+    } catch (_err) {
+      isInitialLegacyScopeMigration = false;
+    }
+  }
+
+  if (isInitialLegacyScopeMigration && typeof options.onLegacyScopeMigrationStart === "function") {
+    options.onLegacyScopeMigrationStart();
+  }
+
+  let registration;
+  try {
+    registration = await swContainer.register(swScriptUrl, {
+      scope: baseDirUrl.pathname,
+      updateViaCache: "none",
+    });
+  } catch (err) {
+    if (isInitialLegacyScopeMigration && typeof options.onLegacyScopeMigrationAbort === "function") {
+      options.onLegacyScopeMigrationAbort();
+    }
+    throw err;
+  }
+
+  if (legacyBareScopeHref && typeof swContainer.getRegistrations === "function") {
+    let legacyCleanupStarted = false;
     const unregisterLegacyBareScope = () => {
+      if (legacyCleanupStarted) {
+        return;
+      }
+      legacyCleanupStarted = true;
       swContainer
         .getRegistrations()
         .then((regs) =>
@@ -197,18 +237,148 @@ async function registerAndMigrateServiceWorker(swContainer, baseDirUrl) {
         .catch(() => {});
     };
 
-    if (registration.active) {
-      unregisterLegacyBareScope();
-    } else {
-      const pendingWorker = registration.installing || registration.waiting;
-      if (pendingWorker && typeof pendingWorker.addEventListener === "function") {
-        pendingWorker.addEventListener("statechange", () => {
-          if (pendingWorker.state === "activated") {
+    const watchForActivation = (worker) => {
+      if (!worker) {
+        return;
+      }
+      if (worker.state === "activated") {
+        unregisterLegacyBareScope();
+        return;
+      }
+      if (typeof worker.addEventListener === "function") {
+        worker.addEventListener("statechange", () => {
+          if (worker.state === "activated") {
             unregisterLegacyBareScope();
           }
         });
       }
+    };
+
+    if (registration.active) {
+      unregisterLegacyBareScope();
+    } else {
+      watchForActivation(registration.installing || registration.waiting);
+      if (typeof registration.addEventListener === "function") {
+        registration.addEventListener("updatefound", () => {
+          watchForActivation(registration.installing);
+        });
+      }
     }
+  }
+
+  return registration;
+}
+
+async function setupServiceWorkerLifecycle(swContainer, baseDirUrl, uiHooks) {
+  let prevController = swContainer.controller;
+  let userRequestedUpdate = false;
+  let suppressNextLegacyMigrationClaim = false;
+  let legacyMigrationWorker = null;
+  const markUserRequestedUpdate = () => {
+    userRequestedUpdate = true;
+  };
+  const trackLegacyMigrationWorker = (worker) => {
+    if (worker && worker.state === "redundant") {
+      suppressNextLegacyMigrationClaim = false;
+      legacyMigrationWorker = null;
+      return;
+    }
+    legacyMigrationWorker = worker || null;
+    if (legacyMigrationWorker && typeof legacyMigrationWorker.addEventListener === "function") {
+      const tracked = legacyMigrationWorker;
+      tracked.addEventListener("statechange", () => {
+        if (legacyMigrationWorker === tracked && tracked.state === "redundant") {
+          suppressNextLegacyMigrationClaim = false;
+          legacyMigrationWorker = null;
+        }
+      });
+    }
+  };
+
+  swContainer.addEventListener("controllerchange", () => {
+    if (!prevController) {
+      // Ignore the initial clients.claim() on first install so first-time visitors are never force-reloaded.
+      prevController = swContainer.controller;
+      return;
+    }
+    const nextController = swContainer.controller;
+    const isExpectedMigrationClaim = !legacyMigrationWorker || nextController === legacyMigrationWorker;
+    if (suppressNextLegacyMigrationClaim && !userRequestedUpdate && isExpectedMigrationClaim) {
+      // Seamless one-time scope migration from legacy bare scope ("/editor") to trailing-slash
+      // scope ("/editor/") running the same sw.js version: absorb the expected clients.claim()
+      // without showing a spurious "updated in another tab" reload banner.
+      suppressNextLegacyMigrationClaim = false;
+      legacyMigrationWorker = null;
+      prevController = nextController;
+      return;
+    }
+    prevController = nextController;
+    const shouldReload = userRequestedUpdate;
+    userRequestedUpdate = false;
+    if (shouldReload) {
+      uiHooks.reloadPage();
+      // Fallback in case the user cancels the browser's beforeunload prompt:
+      // the new SW is now active, so present a direct reload button instead of a dead SKIP_WAITING button.
+      uiHooks.scheduleReloadFallback(() => {
+        uiHooks.showReloadRequiredBanner(true);
+      });
+    } else {
+      // Do not force-reload background/other tabs that may have unsaved edits.
+      uiHooks.showReloadRequiredBanner(false);
+    }
+  });
+
+  const registration = await registerAndMigrateServiceWorker(swContainer, baseDirUrl, {
+    onLegacyScopeMigrationStart: () => {
+      suppressNextLegacyMigrationClaim = true;
+    },
+    onLegacyScopeMigrationAbort: () => {
+      suppressNextLegacyMigrationClaim = false;
+      legacyMigrationWorker = null;
+    },
+  });
+
+  if (suppressNextLegacyMigrationClaim) {
+    if (registration.active && swContainer.controller === registration.active) {
+      suppressNextLegacyMigrationClaim = false;
+    } else {
+      trackLegacyMigrationWorker(registration.installing || registration.waiting || registration.active);
+    }
+  }
+
+  const watchInstalling = (worker) => {
+    if (!worker) {
+      return;
+    }
+    worker.addEventListener("statechange", () => {
+      if (worker.state === "installed" && swContainer.controller) {
+        // During initial bare->trailing scope migration, the newly installed worker activates
+        // immediately without waiting and runs the same app version already active on this page.
+        if (suppressNextLegacyMigrationClaim && worker === legacyMigrationWorker) {
+          return;
+        }
+        uiHooks.showUpdateBanner(registration.waiting || worker, markUserRequestedUpdate);
+      }
+    });
+  };
+
+  if (registration.waiting && swContainer.controller) {
+    if (!(suppressNextLegacyMigrationClaim && registration.waiting === legacyMigrationWorker)) {
+      uiHooks.showUpdateBanner(registration.waiting, markUserRequestedUpdate);
+    }
+  }
+  if (registration.installing) {
+    watchInstalling(registration.installing);
+  }
+
+  if (typeof registration.addEventListener === "function") {
+    registration.addEventListener("updatefound", () => {
+      const installing = registration.installing;
+      if (suppressNextLegacyMigrationClaim && !legacyMigrationWorker && !registration.active) {
+        trackLegacyMigrationWorker(installing);
+      }
+      watchInstalling(installing);
+    });
   }
 
   return registration;
@@ -222,55 +392,15 @@ async function registerServiceWorker() {
     return null;
   }
   try {
-    let prevController = navigator.serviceWorker.controller;
-    let userRequestedUpdate = false;
-    const markUserRequestedUpdate = () => {
-      userRequestedUpdate = true;
-    };
-
-    navigator.serviceWorker.addEventListener("controllerchange", () => {
-      if (!prevController) {
-        // Ignore the initial clients.claim() on first install so first-time visitors are never force-reloaded.
-        prevController = navigator.serviceWorker.controller;
-        return;
-      }
-      const shouldReload = userRequestedUpdate;
-      userRequestedUpdate = false;
-      if (shouldReload) {
+    const registration = await setupServiceWorkerLifecycle(navigator.serviceWorker, APP_BASE_URL, {
+      showUpdateBanner: showSwUpdateBanner,
+      showReloadRequiredBanner: showSwReloadRequiredBanner,
+      reloadPage: () => {
         window.location.reload();
-        // Fallback in case the user cancels the browser's beforeunload prompt:
-        // the new SW is now active, so present a direct reload button instead of a dead SKIP_WAITING button.
-        setTimeout(() => {
-          showSwReloadRequiredBanner(true);
-        }, 1500);
-      } else {
-        // Do not force-reload background/other tabs that may have unsaved edits.
-        showSwReloadRequiredBanner(false);
-      }
-    });
-
-    const registration = await registerAndMigrateServiceWorker(navigator.serviceWorker, APP_BASE_URL);
-
-    const watchInstalling = (worker) => {
-      if (!worker) {
-        return;
-      }
-      worker.addEventListener("statechange", () => {
-        if (worker.state === "installed" && navigator.serviceWorker.controller) {
-          showSwUpdateBanner(registration.waiting || worker, markUserRequestedUpdate);
-        }
-      });
-    };
-
-    if (registration.waiting && navigator.serviceWorker.controller) {
-      showSwUpdateBanner(registration.waiting, markUserRequestedUpdate);
-    }
-    if (registration.installing) {
-      watchInstalling(registration.installing);
-    }
-
-    registration.addEventListener("updatefound", () => {
-      watchInstalling(registration.installing);
+      },
+      scheduleReloadFallback: (fn) => {
+        setTimeout(fn, 1500);
+      },
     });
 
     // Periodic & foreground-resume update check so long-lived mobile PWA tabs detect new releases.

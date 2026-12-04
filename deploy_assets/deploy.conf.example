@@ -78,6 +78,15 @@ TRUSTED_PROXIES=""
 # Keep false on shared hosting unless every subdomain under your domain supports HTTPS.
 HSTS_INCLUDE_SUBDOMAINS=false
 
+# Allow legacy M18-M32 bare-path Service Worker registrations (e.g. scope "/editor") on subdirectory
+# deployments to receive sw.js updates and automatically migrate to the trailing-slash scope ("/editor/").
+# true  -> Service-Worker-Allowed: <PUBLIC_URL_PATH> (default; prevents update deadlock on existing browsers;
+#          new browsers always register "<PUBLIC_URL_PATH>/" and sw.js still ignores sibling paths like "/editor2/")
+# false -> Service-Worker-Allowed: <PUBLIC_URL_PATH>/ (strict header; use only on fresh installs or after
+#          all existing clients have migrated to M33+)
+# Ignored when PUBLIC_URL_PATH="" (root deployments always use "/").
+SW_ALLOW_LEGACY_BARE_SCOPE=true
+
 # Permission preset for the hosting environment:
 #   own   : CGI runs as your own account (e.g. suexec). Tightest permissions (default).
 #   group : Web server / CGI runs as a separate user sharing a group or POSIX ACLs (750/750/770/660).
