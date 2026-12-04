@@ -90,6 +90,8 @@ module TamaTsuzura.Client.App
     , shouldGuardUnload
     , isNarrowCompactActive
     , isExtQuickBarExpanded
+    , isListFiltersExpanded
+    , activeDetailFilterCount
     , isMobileBottomToolbarActive
     , shouldAutoFocusEditorOnOpen
     , lookupClampedCursorPosition
@@ -150,7 +152,7 @@ import           Data.Function                   ((&))
 import           Data.List                       (find)
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
-import           Data.Maybe                      (isJust, isNothing)
+import           Data.Maybe                      (fromMaybe, isJust, isNothing)
 import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
@@ -1507,6 +1509,8 @@ data ClientState = ClientState
       -- ^ モバイルヘッダのオーバーフローメニューを展開中か
     , toolbarMenuOpen              :: !Bool
       -- ^ モバイルエディタツールバーの「その他」メニューを展開中か
+    , listFiltersExpandedOverride  :: !(Maybe Bool)
+      -- ^ 狭幅コンパクト時の文書一覧詳細フィルタ展開状態の手動上書き (セッション内のみ、未指定時は自動折りたたみ)
     , isNarrowViewport             :: !Bool
       -- ^ モバイル狭幅 (@max-width: 899px@) か (@ModeSplit@ フォールバック・手動コンパクト判定用)
     , isCompactViewport            :: !Bool
@@ -1587,6 +1591,8 @@ data ClientAction
       -- ^ Markdown 入力補助バーの展開・折りたたみ切替
     | ToggleExtQuickBar
       -- ^ エディタ下段の拡張クイックバーの展開・折りたたみ切替
+    | ToggleListFilters
+      -- ^ 文書一覧サイドバーの詳細フィルタ・並び順領域の展開・折りたたみ切替
     | ApplyMarkdownSnippet !Text !Text !Bool
       -- ^ Markdown 入力補助バーからスニペット挿入を実行 (前置, 後置, 行頭前置か)
     | ToggleInlineFormat !InlineFormatKind
@@ -2131,6 +2137,7 @@ initialClientStateWithBase initBasePath exts =
             , displaySettingsOpen          = False
             , headerMenuOpen               = False
             , toolbarMenuOpen              = False
+            , listFiltersExpandedOverride  = Nothing
             , isNarrowViewport             = False
             , isCompactViewport            = False
             , hasCoarsePointer             = False
@@ -2258,6 +2265,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , extensionsPanelOpen          = False
     , headerMenuOpen               = False
     , toolbarMenuOpen              = False
+    , listFiltersExpandedOverride  = Nothing
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
     , extensionParams              = Map.empty
     , customShortcuts              = Map.empty
@@ -2823,6 +2831,28 @@ isExtQuickBarExpanded state = case state.displaySettings.extQuickBarMode of
     ExtQuickBarExpanded  -> True
     ExtQuickBarCollapsed -> False
     ExtQuickBarAuto      -> not (isNarrowCompactActive state)
+
+-- | 文書一覧サイドバーの詳細フィルタ（フォルダ・タグ・並び順）を展開表示すべきかを判定する。
+-- 標準モードおよび PC 広幅では常に展開し、狭幅コンパクト時は既定で折りたたむ（手動トグルで切替可能）。
+isListFiltersExpanded :: ClientState -> Bool
+isListFiltersExpanded state
+    | not (isNarrowCompactActive state) = True
+    | otherwise                         = fromMaybe False state.listFiltersExpandedOverride
+
+-- | 詳細フィルタ領域内に隠れる非既定条件（フォルダ・タグ・並び順）の適用件数を数える。
+-- 折りたたみ時の可視インジケータ表示に用いる。
+activeDetailFilterCount :: FilterState -> Int
+activeDetailFilterCount flt =
+    folderCount + tagCount + sortCount
+  where
+    folderCount :: Int
+    folderCount = if isJust flt.selectedFolder then 1 else 0
+
+    tagCount :: Int
+    tagCount = if isJust flt.selectedTag then 1 else 0
+
+    sortCount :: Int
+    sortCount = if flt.sortOrder /= defaultDocumentSortOrder then 1 else 0
 
 -- | 現在のビューポート幅と表示設定から、スマートフォン向け下部固定操作バーを適用するか判定する。
 -- PC 広幅 (@>= 900px@) では設定値にかかわらず常に @False@ を返し、従来レイアウトを維持する。
@@ -4343,6 +4373,7 @@ mayAffectPreview action = case action of
     SetMobileToolbarPosition{}            -> False
     ToggleMdHelperBar                     -> False
     ToggleExtQuickBar                     -> False
+    ToggleListFilters                     -> False
     ToggleMetadataPanel                   -> False
     ToggleExtensionsPanel                 -> False
     UpdateExtensionParam{}                -> False
@@ -4492,6 +4523,7 @@ mayChangeSelectedDocument action = case action of
     SetMobileToolbarPosition{}                -> False
     ToggleMdHelperBar                         -> False
     ToggleExtQuickBar                         -> False
+    ToggleListFilters                         -> False
     ToggleMetadataPanel                       -> False
     ToggleExtensionsPanel                     -> False
     UpdateExtensionParam{}                    -> False
@@ -4859,7 +4891,7 @@ updateClientCore env action = case action of
         st <- get
         let nextDs :: DisplaySettings
             nextDs = st.displaySettings { layoutDensity = nextDensity }
-        modify (\ s -> s { displaySettings = nextDs })
+        modify (\ s -> s { displaySettings = nextDs, listFiltersExpandedOverride = Nothing })
         io_ (env.offlineStore.saveDisplaySettings nextDs)
     SetMobileToolbarPosition nextPos -> do
         st <- get
@@ -4888,6 +4920,8 @@ updateClientCore env action = case action of
                 }
         modify (\ s -> s { displaySettings = nextDs })
         io_ (env.offlineStore.saveDisplaySettings nextDs)
+    ToggleListFilters ->
+        modify (\ s -> s { listFiltersExpandedOverride = Just (not (isListFiltersExpanded s)) })
     ApplyMarkdownSnippet prefix suffix isLinePrefix -> do
         st <- get
         when (canRunMarkdownHelper st) $
@@ -11335,6 +11369,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , extensionsPanelOpen          = False
     , headerMenuOpen               = False
     , toolbarMenuOpen              = False
+    , listFiltersExpandedOverride  = Nothing
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
     , extensionParams              = Map.empty
     , customShortcuts              = Map.empty
@@ -11447,6 +11482,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , extensionsPanelOpen          = False
     , headerMenuOpen               = False
     , toolbarMenuOpen              = False
+    , listFiltersExpandedOverride  = Nothing
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
     , extensionParams              = Map.empty
     , customShortcuts              = Map.empty

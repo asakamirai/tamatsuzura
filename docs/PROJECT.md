@@ -64,7 +64,7 @@ M0〜M38 完了済み。現在は **M39: 文書一覧画面（サイドバー）
 
 ## 次のタスク（M39）
 
-- [ ] Phase 1: 文書一覧のフィルタ折りたたみ状態・ビュー・コンパクト CSS 実装と単体テスト
+- [x] Phase 1: 文書一覧のフィルタ折りたたみ状態・ビュー・コンパクト CSS 実装と単体テスト
 - [ ] Phase 2: Playwright E2E 検証・ドキュメント同期・完了アーカイブ
 
 ※ 先送り課題は [project/backlog.md](./project/backlog.md)、完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md) を参照。

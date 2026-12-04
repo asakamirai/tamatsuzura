@@ -549,10 +549,18 @@ data UiMessages = UiMessages
       -- ^ タグフィルタ「すべて」選択肢
     , filterIncludeSubfolders    :: !Text
       -- ^ サブフォルダを含めるチェックボックスラベル
-    , filterFolderLabel          :: !Text
+    , filterFolderLabel             :: !Text
       -- ^ フォルダフィルタのラベル
-    , filterTagLabel             :: !Text
+    , filterTagLabel                :: !Text
       -- ^ タグフィルタのラベル
+    , actionToggleListFilters       :: !Text
+      -- ^ 狭幅コンパクト時の詳細フィルタ開閉トグルボタン表記
+    , actionExpandListFiltersAria   :: !Text
+      -- ^ 詳細フィルタ展開ボタンのアクセシビリティラベル
+    , actionCollapseListFiltersAria :: !Text
+      -- ^ 詳細フィルタ折りたたみボタンのアクセシビリティラベル
+    , filterActiveCountSuffix       :: !Text
+      -- ^ 詳細フィルタ適用件数の読み上げ接尾辞 (例: 「件適用中」)
     , fieldTitleLabel            :: !Text
       -- ^ 文書タイトル入力ラベル
     , fieldTitlePlaceholder      :: !Text
@@ -1571,8 +1579,12 @@ jaMessages = UiMessages
     , filterAllFolders           = "すべてのフォルダ"
     , filterAllTags              = "すべてのタグ"
     , filterIncludeSubfolders    = "配下フォルダも含む"
-    , filterFolderLabel          = "フォルダ"
-    , filterTagLabel             = "タグ"
+    , filterFolderLabel             = "フォルダ"
+    , filterTagLabel                = "タグ"
+    , actionToggleListFilters       = "絞込"
+    , actionExpandListFiltersAria   = "詳細フィルタと並び順を展開"
+    , actionCollapseListFiltersAria = "詳細フィルタと並び順を折りたたむ"
+    , filterActiveCountSuffix       = "件適用中"
     , fieldTitleLabel            = "タイトル"
     , fieldTitlePlaceholder      = "タイトルを入力（省略可）"
     , fieldFormatLabel           = "形式"

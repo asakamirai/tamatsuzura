@@ -191,6 +191,8 @@ import           TamaTsuzura.Client.App
     , lookupClampedCursorPosition
     , shouldAutoFocusEditorOnOpen
     , isExtQuickBarExpanded
+    , isListFiltersExpanded
+    , activeDetailFilterCount
     , isMobileBottomToolbarActive
     , isNarrowCompactActive
     , shouldGuardUnload
@@ -13143,6 +13145,171 @@ spec = do
             let sAuthReset :: ClientState
                 sAuthReset = applyAuthSessionChecked jaMessages sOffModal.authSessionSeq (Right authSess) sOffModal
             sAuthReset.versionInfo.modalOpen `shouldBe` False
+
+    describe "M39 Phase 1: Document list compact filter collapse state and view rendering" $ do
+        it "computes isListFiltersExpanded from layout density, viewport width, and session override" $ do
+            stBase <- mkAuthenticatedState
+            let stAutoWide :: ClientState
+                stAutoWide = stBase
+                    { displaySettings   = defaultDisplaySettings { layoutDensity = DensityAuto }
+                    , isNarrowViewport  = False
+                    , isCompactViewport = False
+                    }
+                stAutoTablet :: ClientState
+                stAutoTablet = stAutoWide
+                    { isNarrowViewport  = True
+                    , isCompactViewport = False
+                    }
+                stAutoCompact :: ClientState
+                stAutoCompact = stAutoWide
+                    { isNarrowViewport  = True
+                    , isCompactViewport = True
+                    }
+                stCompactNarrow :: ClientState
+                stCompactNarrow = stAutoWide
+                    { displaySettings   = defaultDisplaySettings { layoutDensity = DensityCompact }
+                    , isNarrowViewport  = True
+                    , isCompactViewport = False
+                    }
+                stCompactWide :: ClientState
+                stCompactWide = stAutoWide
+                    { displaySettings   = defaultDisplaySettings { layoutDensity = DensityCompact }
+                    , isNarrowViewport  = False
+                    , isCompactViewport = False
+                    }
+                stStandardCompact :: ClientState
+                stStandardCompact = stAutoCompact
+                    { displaySettings = defaultDisplaySettings { layoutDensity = DensityStandard }
+                    }
+
+            isListFiltersExpanded stAutoWide        `shouldBe` True
+            isListFiltersExpanded stAutoTablet      `shouldBe` True
+            isListFiltersExpanded stAutoCompact     `shouldBe` False
+            isListFiltersExpanded stCompactNarrow   `shouldBe` False
+            isListFiltersExpanded stCompactWide     `shouldBe` True
+            isListFiltersExpanded stStandardCompact `shouldBe` True
+
+            (env, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            -- ToggleListFilters expands and collapses in narrow compact mode
+            (stExpanded, _) <- runUpdateStep env ToggleListFilters stAutoCompact
+            stExpanded.listFiltersExpandedOverride `shouldBe` Just True
+            isListFiltersExpanded stExpanded `shouldBe` True
+
+            (stCollapsed, _) <- runUpdateStep env ToggleListFilters stExpanded
+            stCollapsed.listFiltersExpandedOverride `shouldBe` Just False
+            isListFiltersExpanded stCollapsed `shouldBe` False
+
+            -- SetLayoutDensity resets session override cleanly
+            (stStandard, _) <- runUpdateStep env (SetLayoutDensity DensityStandard) stExpanded
+            stStandard.listFiltersExpandedOverride `shouldBe` Nothing
+            isListFiltersExpanded stStandard `shouldBe` True
+
+            -- Workspace resets clear listFiltersExpandedOverride
+            let stUnauth :: ClientState
+                stUnauth = resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing stExpanded
+            stUnauth.listFiltersExpandedOverride `shouldBe` Nothing
+            userProf <- case currentUserProfile stBase of
+                Just p  -> pure p
+                Nothing -> fail "Expected authenticated user profile"
+            let stOffReset :: ClientState
+                stOffReset = resetWorkspaceForOfflineCached userProf Nothing stExpanded
+            stOffReset.listFiltersExpandedOverride `shouldBe` Nothing
+            authSess <- case currentAuthSession stBase of
+                Just s  -> pure s
+                Nothing -> fail "Expected authenticated session"
+            let stAuthReset :: ClientState
+                stAuthReset = applyAuthSessionChecked jaMessages stExpanded.authSessionSeq (Right authSess) stExpanded
+            stAuthReset.listFiltersExpandedOverride `shouldBe` Nothing
+
+        it "counts active detail filters (folder, tag, non-default sort) independently of searchInput" $ do
+            fp  <- expectRight (mkFolderPath "work/notes")
+            tag <- expectRight (mkTag "memo")
+            let fltDefault :: FilterState
+                fltDefault = defaultFilterState
+                fltSearchOnly :: FilterState
+                fltSearchOnly = fltDefault { searchInput = "議事録" }
+                fltFolderOnly :: FilterState
+                fltFolderOnly = fltDefault { selectedFolder = Just fp }
+                fltTagOnly :: FilterState
+                fltTagOnly = fltDefault { selectedTag = Just tag }
+                fltSortOnly :: FilterState
+                fltSortOnly = fltDefault { sortOrder = SortTitleAsc }
+                fltAll :: FilterState
+                fltAll = fltDefault
+                    { selectedFolder = Just fp
+                    , selectedTag    = Just tag
+                    , sortOrder      = SortCreatedDesc
+                    }
+
+            activeDetailFilterCount fltDefault    `shouldBe` 0
+            activeDetailFilterCount fltSearchOnly `shouldBe` 0
+            activeDetailFilterCount fltFolderOnly `shouldBe` 1
+            activeDetailFilterCount fltTagOnly    `shouldBe` 1
+            activeDetailFilterCount fltSortOnly   `shouldBe` 1
+            activeDetailFilterCount fltAll        `shouldBe` 3
+
+        it "renders collapsible filter toggle, active count badge, and preserves M34 deep-links in viewClient" $ do
+            stBase <- mkAuthenticatedState
+            doc    <- mkSampleDocument "doc-m39-1" "一覧コンパクト文書"
+            fp     <- expectRight (mkFolderPath "work")
+            let stNarrowCompact :: ClientState
+                stNarrowCompact = stBase
+                    { displaySettings   = defaultDisplaySettings { layoutDensity = DensityAuto }
+                    , isNarrowViewport  = True
+                    , isCompactViewport = True
+                    , documentSummaries = [toDocumentSummary doc]
+                    , totalDocuments    = 1
+                    }
+                htmlCollapsed :: Text
+                htmlCollapsed = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stNarrowCompact (viewClient jaMessages stNarrowCompact)))
+
+            htmlCollapsed `shouldSatisfy` Txt.isInfixOf "tt-filters tt-filters-collapsed"
+            htmlCollapsed `shouldSatisfy` Txt.isInfixOf "tt-filter-toggle-btn"
+            htmlCollapsed `shouldSatisfy` Txt.isInfixOf "aria-expanded=\"false\""
+            htmlCollapsed `shouldSatisfy` Txt.isInfixOf "aria-controls=\"tt-list-filter-details\""
+            htmlCollapsed `shouldSatisfy` Txt.isInfixOf "id=\"tt-list-filter-details\""
+            htmlCollapsed `shouldSatisfy` (not . Txt.isInfixOf "tt-filter-selects")
+            htmlCollapsed `shouldSatisfy` (not . Txt.isInfixOf "tt-filter-active-badge")
+            htmlCollapsed `shouldSatisfy` Txt.isInfixOf "<a href=\"/documents/doc-m39-1\" class=\"tt-doc-select-btn\" draggable=\"false\" >"
+
+            let stFilteredCollapsed :: ClientState
+                stFilteredCollapsed = stNarrowCompact
+                    { filterState = defaultFilterState
+                        { selectedFolder = Just fp
+                        , sortOrder      = SortTitleAsc
+                        }
+                    }
+                htmlFilteredCollapsed :: Text
+                htmlFilteredCollapsed = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stFilteredCollapsed (viewClient jaMessages stFilteredCollapsed)))
+
+            htmlFilteredCollapsed `shouldSatisfy` Txt.isInfixOf "tt-filter-toggle-active"
+            htmlFilteredCollapsed `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-filter-active-badge\">2</span>"
+            htmlFilteredCollapsed `shouldSatisfy` Txt.isInfixOf ("aria-label=\"" <> jaMessages.actionExpandListFiltersAria <> "（2" <> jaMessages.filterActiveCountSuffix <> "）\"")
+            htmlFilteredCollapsed `shouldSatisfy` Txt.isInfixOf "tt-filter-subrow"
+            htmlFilteredCollapsed `shouldSatisfy` Txt.isInfixOf jaMessages.actionClearFilters
+
+            let stExpanded :: ClientState
+                stExpanded = stNarrowCompact { listFiltersExpandedOverride = Just True }
+                htmlExpanded :: Text
+                htmlExpanded = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stExpanded (viewClient jaMessages stExpanded)))
+
+            htmlExpanded `shouldSatisfy` Txt.isInfixOf "aria-expanded=\"true\""
+            htmlExpanded `shouldSatisfy` Txt.isInfixOf ("aria-label=\"" <> jaMessages.actionCollapseListFiltersAria <> "\"")
+            htmlExpanded `shouldSatisfy` Txt.isInfixOf "tt-filter-selects"
+
+            let stStandard :: ClientState
+                stStandard = stNarrowCompact
+                    { displaySettings = defaultDisplaySettings { layoutDensity = DensityStandard }
+                    }
+                htmlStandard :: Text
+                htmlStandard = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stStandard (viewClient jaMessages stStandard)))
+
+            htmlStandard `shouldSatisfy` (not . Txt.isInfixOf "tt-filter-toggle-btn")
+            htmlStandard `shouldSatisfy` Txt.isInfixOf "tt-filter-selects"
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

@@ -59,6 +59,7 @@ import           TamaTsuzura.Client.App
     , TagSuggestionItem(..)
     , VersionComparison(..)
     , VersionInfoModalState(..)
+    , activeDetailFilterCount
     , buildFolderSuggestionItems
     , buildTagSuggestionItems
     , compareClientAndServerVersion
@@ -68,7 +69,9 @@ import           TamaTsuzura.Client.App
     , isAccountSettingsBusy
     , isCurrentDocumentDirty
     , isExtQuickBarExpanded
+    , isListFiltersExpanded
     , isMobileBottomToolbarActive
+    , isNarrowCompactActive
     )
 import           TamaTsuzura.Client.DraftStorage (DraftSyncState(..), StoredDraft(..))
 import           TamaTsuzura.Client.EditorBridge
@@ -1025,62 +1028,121 @@ viewStatusTabs msgs currentStatus =
 
 viewListFilters :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewListFilters msgs state =
-    H.div_ [ HP.class_ "tt-filters" ]
+    H.div_ [ HP.class_ (ms filtersClass) ]
         [ H.form_ [ HP.class_ "tt-search-form", HE.onSubmit SubmitListSearch ]
-            [ H.input_
-                [ HP.type_ "search"
-                , HP.class_ "tt-input tt-search-input"
-                , HP.value_ (ms flt.searchInput)
-                , HP.placeholder_ (ms msgs.listSearchPlaceholder)
-                , HP.aria_ "label" (ms msgs.listSearchPlaceholder)
-                , HE.onInput (UpdateListSearchInput . toTextFromMiso)
-                ]
-            , H.button_
-                [ HP.type_ "submit"
-                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                ]
-                [ text (ms msgs.actionSearchRun) ]
-            ]
-        , H.div_ [ HP.class_ "tt-filter-selects" ]
-            [ H.select_
-                [ HP.class_ "tt-select"
-                , HP.value_ (ms (maybe "" toText flt.selectedFolder))
-                , HP.aria_ "label" (ms msgs.filterFolderLabel)
-                , HE.onChange (onFolderFilterChange . toTextFromMiso)
-                ]
-                ( H.option_
-                    [ HP.value_ ""
-                    , HP.selected_ (isNothing flt.selectedFolder)
+            ( [ H.input_
+                    [ HP.type_ "search"
+                    , HP.class_ "tt-input tt-search-input"
+                    , HP.value_ (ms flt.searchInput)
+                    , HP.placeholder_ (ms msgs.listSearchPlaceholder)
+                    , HP.aria_ "label" (ms msgs.listSearchPlaceholder)
+                    , HE.onInput (UpdateListSearchInput . toTextFromMiso)
                     ]
-                    [ text (ms msgs.filterAllFolders) ]
-                : map folderOption folderChoices
-                )
-            , H.select_
-                [ HP.class_ "tt-select"
-                , HP.value_ (ms (maybe "" toText flt.selectedTag))
-                , HP.aria_ "label" (ms msgs.filterTagLabel)
-                , HE.onChange (onTagFilterChange . toTextFromMiso)
-                ]
-                ( H.option_
-                    [ HP.value_ ""
-                    , HP.selected_ (isNothing flt.selectedTag)
+              , H.button_
+                    [ HP.type_ "submit"
+                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-search-submit-btn"
                     ]
-                    [ text (ms msgs.filterAllTags) ]
-                : map tagOption tagChoices
-                )
-            , H.select_
-                [ HP.class_ "tt-select"
-                , HP.value_ (ms (toText flt.sortOrder))
-                , HP.aria_ "label" (ms msgs.filterSortLabel)
-                , HE.onChange (onSortOrderChange . toTextFromMiso)
+                    [ text (ms msgs.actionSearchRun) ]
+              ]
+                <> [ viewFilterToggleBtn | narrowCompact ]
+            )
+        , if filtersExpanded
+            then H.div_ [ HP.id_ "tt-list-filter-details", HP.class_ "tt-filter-selects" ]
+                [ H.select_
+                    [ HP.class_ "tt-select"
+                    , HP.value_ (ms (maybe "" toText flt.selectedFolder))
+                    , HP.aria_ "label" (ms msgs.filterFolderLabel)
+                    , HE.onChange (onFolderFilterChange . toTextFromMiso)
+                    ]
+                    ( H.option_
+                        [ HP.value_ ""
+                        , HP.selected_ (isNothing flt.selectedFolder)
+                        ]
+                        [ text (ms msgs.filterAllFolders) ]
+                    : map folderOption folderChoices
+                    )
+                , H.select_
+                    [ HP.class_ "tt-select"
+                    , HP.value_ (ms (maybe "" toText flt.selectedTag))
+                    , HP.aria_ "label" (ms msgs.filterTagLabel)
+                    , HE.onChange (onTagFilterChange . toTextFromMiso)
+                    ]
+                    ( H.option_
+                        [ HP.value_ ""
+                        , HP.selected_ (isNothing flt.selectedTag)
+                        ]
+                        [ text (ms msgs.filterAllTags) ]
+                    : map tagOption tagChoices
+                    )
+                , H.select_
+                    [ HP.class_ "tt-select"
+                    , HP.value_ (ms (toText flt.sortOrder))
+                    , HP.aria_ "label" (ms msgs.filterSortLabel)
+                    , HE.onChange (onSortOrderChange . toTextFromMiso)
+                    ]
+                    (map sortOption allSortOrders)
                 ]
-                (map sortOption allSortOrders)
-            ]
+            else H.div_ [ HP.id_ "tt-list-filter-details", HP.class_ "tt-slot-empty" ] []
         , viewFilterSubRow
         ]
   where
     flt :: FilterState
     flt = state.filterState
+
+    narrowCompact :: Bool
+    narrowCompact = isNarrowCompactActive state
+
+    filtersExpanded :: Bool
+    filtersExpanded = isListFiltersExpanded state
+
+    detailFilterCount :: Int
+    detailFilterCount = activeDetailFilterCount flt
+
+    filtersClass :: Text
+    filtersClass =
+        if filtersExpanded
+            then "tt-filters"
+            else "tt-filters tt-filters-collapsed"
+
+    viewFilterToggleBtn :: View () () ClientState ClientAction
+    viewFilterToggleBtn =
+        let toggleClass :: Text
+            toggleClass =
+                "tt-btn tt-btn-secondary tt-btn-compact tt-filter-toggle-btn"
+                    <> if detailFilterCount > 0 then " tt-filter-toggle-active" else ""
+
+            baseAriaLabel :: Text
+            baseAriaLabel =
+                if filtersExpanded
+                    then msgs.actionCollapseListFiltersAria
+                    else msgs.actionExpandListFiltersAria
+
+            ariaLabel :: Text
+            ariaLabel
+                | detailFilterCount > 0 =
+                    baseAriaLabel <> "（" <> Txt.pack (show detailFilterCount) <> msgs.filterActiveCountSuffix <> "）"
+                | otherwise = baseAriaLabel
+
+            chevron :: Text
+            chevron = if filtersExpanded then "▾" else "▸"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms toggleClass)
+                , HP.aria_ "expanded" (if filtersExpanded then "true" else "false")
+                , HP.aria_ "controls" "tt-list-filter-details"
+                , HP.aria_ "label" (ms ariaLabel)
+                , HP.title_ (ms ariaLabel)
+                , HE.onClick ToggleListFilters
+                ]
+                ( [ H.span_ [ HP.class_ "tt-filter-toggle-label" ] [ text (ms msgs.actionToggleListFilters) ] ]
+                    <> [ H.span_ [ HP.class_ "tt-filter-active-badge" ]
+                            [ text (ms (Txt.pack (show detailFilterCount))) ]
+                       | detailFilterCount > 0
+                       ]
+                    <> [ H.span_ [ HP.class_ "tt-filter-toggle-chevron", HP.aria_ "hidden" "true" ]
+                            [ text (ms chevron) ]
+                       ]
+                )
 
     -- 絞り込み中のフォルダ・タグが候補一覧から消えた場合も現在の選択値を失わないよう選択肢へ含める
     folderChoices :: [FolderPath]
