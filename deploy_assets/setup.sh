@@ -370,14 +370,44 @@ for required_index_marker in \
   'href="/styles.css"' \
   'src="/index.js"' \
   '<meta name="tamatsuzura-api-base" content="">' \
-  '<meta name="tamatsuzura-app-base" content="">'; do
+  '<meta name="tamatsuzura-app-base" content="">' \
+  '<meta name="tamatsuzura-deployed-at" content="">'; do
   grep -qF "${required_index_marker}" "${web_src}/index.html" ||
     die "Client bundle ${web_src}/index.html is missing expected marker: ${required_index_marker}"
 done
 if [ -f "${web_src}/sw.js" ]; then
   grep -qF 'const DEPLOY_BASE_PATH = "";' "${web_src}/sw.js" ||
     die "Client bundle ${web_src}/sw.js is missing expected marker: const DEPLOY_BASE_PATH = \"\";"
+  grep -qF 'const DEPLOY_TIMESTAMP = "";' "${web_src}/sw.js" ||
+    die "Client bundle ${web_src}/sw.js is missing expected marker: const DEPLOY_TIMESTAMP = \"\";"
 fi
+
+# Read optional build-meta.env bundled by scripts/package-deploy.sh without executing it.
+BUILD_COMMIT=""
+BUILD_COMMIT_DATE=""
+BUILD_BUILT_AT=""
+build_meta_file="${bundle_dir}/build-meta.env"
+if [ -f "${build_meta_file}" ]; then
+  while IFS='=' read -r meta_key meta_raw || [ -n "${meta_key:-}" ]; do
+    case "${meta_key}" in
+      BUILD_COMMIT | BUILD_COMMIT_DATE | BUILD_BUILT_AT)
+        meta_val="${meta_raw#\'}"
+        meta_val="${meta_val%\'}"
+        meta_val="$(printf '%s' "${meta_val}" | LC_ALL=C tr -d '[:cntrl:]'\''"\\@' | cut -c 1-128)"
+        case "${meta_key}" in
+          BUILD_COMMIT)      BUILD_COMMIT="${meta_val}" ;;
+          BUILD_COMMIT_DATE) BUILD_COMMIT_DATE="${meta_val}" ;;
+          BUILD_BUILT_AT)    BUILD_BUILT_AT="${meta_val}" ;;
+        esac
+        ;;
+    esac
+  done <"${build_meta_file}"
+fi
+DEPLOYED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+validate_no_single_quote_or_newline "BUILD_COMMIT" "${BUILD_COMMIT}"
+validate_no_single_quote_or_newline "BUILD_COMMIT_DATE" "${BUILD_COMMIT_DATE}"
+validate_no_single_quote_or_newline "BUILD_BUILT_AT" "${BUILD_BUILT_AT}"
+validate_no_single_quote_or_newline "DEPLOYED_AT" "${DEPLOYED_AT}"
 
 bin_dir="${internal_dir}/bin"
 cgi_bin_path="${bin_dir}/tamatsuzura-cgi"
@@ -406,6 +436,7 @@ echo "    Rate limit / Quota: IPv6=/${RATE_LIMIT_IPV6_PREFIX_BITS}, Docs=${MAX_D
 echo "    SQLite:             ${db_path} (journal_mode=${SQLITE_JOURNAL_MODE}, busy_timeout=${DB_BUSY_TIMEOUT_MS}ms)"
 echo "    Proxy headers:      TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS}, TRUSTED_PROXIES=${TRUSTED_PROXIES:-<none>}, HSTS_INCLUDE_SUBDOMAINS=${HSTS_INCLUDE_SUBDOMAINS}"
 echo "    SW allowed scope:   ${sw_allowed_scope} (SW_ALLOW_LEGACY_BARE_SCOPE=${SW_ALLOW_LEGACY_BARE_SCOPE})"
+echo "    Build / Deploy:     commit=${BUILD_COMMIT:-<unset>}, built_at=${BUILD_BUILT_AT:-<unset>}, deployed_at=${DEPLOYED_AT}"
 echo "    Admin CLI wrapper:  ${admin_wrapper_path} -> ${admin_bin_path}"
 echo "    Permissions:        ${PERMISSION_PRESET} (internal ${INTERNAL_DIR_MODE}/${INTERNAL_EXEC_MODE}, data ${DATA_DIR_MODE}/${DATA_FILE_MODE}, public ${PUBLIC_DIR_MODE}/${PUBLIC_FILE_MODE}/${PUBLIC_EXEC_MODE})"
 
@@ -514,14 +545,18 @@ else
   index_html_content="$(replace_all_literal "${index_html_content}" 'src="/index.js"' "src=\"${PUBLIC_URL_PATH}/index.js\"")"
   index_html_content="$(replace_all_literal "${index_html_content}" '<meta name="tamatsuzura-api-base" content="">' "<meta name=\"tamatsuzura-api-base\" content=\"${PUBLIC_URL_PATH}\">")"
   index_html_content="$(replace_all_literal "${index_html_content}" '<meta name="tamatsuzura-app-base" content="">' "<meta name=\"tamatsuzura-app-base\" content=\"${PUBLIC_URL_PATH:-/}\">")"
+  index_html_content="$(replace_all_literal "${index_html_content}" '<meta name="tamatsuzura-deployed-at" content="">' "<meta name=\"tamatsuzura-deployed-at\" content=\"${DEPLOYED_AT}\">")"
   printf '%s\n' "${index_html_content}" >"${stage_assets_dir}/index.html"
 
-  # Tag the Service Worker cache name with the exact PUBLIC_URL_PATH (validated ASCII path chars,
-  # pure bash without Node.js on host) so changing PUBLIC_URL_PATH triggers a clean SW cache update
-  # for the rewritten index.html without /a/b vs /a_b collisions.
-  if [ -f "${stage_assets_dir}/sw.js" ] && [ -n "${PUBLIC_URL_PATH}" ]; then
+  # Tag the Service Worker cache name with the exact PUBLIC_URL_PATH and DEPLOYED_AT
+  # (validated ASCII chars, pure bash without Node.js on host) so changing PUBLIC_URL_PATH
+  # or redeploying triggers a clean SW cache update for the rewritten index.html.
+  if [ -f "${stage_assets_dir}/sw.js" ]; then
     sw_js_content="$(cat "${stage_assets_dir}/sw.js")"
-    sw_js_content="$(replace_all_literal "${sw_js_content}" 'const DEPLOY_BASE_PATH = "";' "const DEPLOY_BASE_PATH = \"${PUBLIC_URL_PATH}\";")"
+    if [ -n "${PUBLIC_URL_PATH}" ]; then
+      sw_js_content="$(replace_all_literal "${sw_js_content}" 'const DEPLOY_BASE_PATH = "";' "const DEPLOY_BASE_PATH = \"${PUBLIC_URL_PATH}\";")"
+    fi
+    sw_js_content="$(replace_all_literal "${sw_js_content}" 'const DEPLOY_TIMESTAMP = "";' "const DEPLOY_TIMESTAMP = \"${DEPLOYED_AT}\";")"
     printf '%s\n' "${sw_js_content}" >"${stage_assets_dir}/sw.js"
   fi
 
@@ -610,7 +645,11 @@ render_template "${api_cgi_tpl}" "${public_dir}/api.cgi" "${PUBLIC_EXEC_MODE}" \
   '@TRUSTED_PROXIES@' "${TRUSTED_PROXIES}" \
   '@HSTS_INCLUDE_SUBDOMAINS@' "${HSTS_INCLUDE_SUBDOMAINS}" \
   '@INTERNAL_DIR@' "${internal_dir}" \
-  '@CGI_BIN_PATH@' "${cgi_bin_path}"
+  '@CGI_BIN_PATH@' "${cgi_bin_path}" \
+  '@BUILD_COMMIT@' "${BUILD_COMMIT}" \
+  '@BUILD_COMMIT_DATE@' "${BUILD_COMMIT_DATE}" \
+  '@BUILD_BUILT_AT@' "${BUILD_BUILT_AT}" \
+  '@DEPLOYED_AT@' "${DEPLOYED_AT}"
 
 render_template "${htaccess_tpl}" "${public_dir}/.htaccess" "${PUBLIC_FILE_MODE}" \
   '@HTTPS_REDIRECT_DIRECTIVE@' "${https_redirect_directive}" \

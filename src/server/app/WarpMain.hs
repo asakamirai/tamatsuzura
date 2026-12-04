@@ -15,7 +15,7 @@ import qualified System.Environment        as Env
 import qualified System.Exit               as Exit
 import qualified System.IO                 as Sys
 import           TamaTsuzura.Server.App
-    ( mkWarpApplicationWithAuth
+    ( mkWarpApplicationWithAuthAndVersion
     , warpBadRequestResponse
     , warpExceptionResponse
     )
@@ -50,4 +50,4 @@ main = do
                                 . Warp.setServerName ""
                                 . Warp.setOnExceptionResponse onExceptionRes
                                 $ Warp.defaultSettings
-                    in  Warp.runSettings settings (mkWarpApplicationWithAuth cfg.staticDir cfg.auth cfg.storage)
+                    in  Warp.runSettings settings (mkWarpApplicationWithAuthAndVersion cfg.staticDir cfg.versionInfo cfg.auth cfg.storage)

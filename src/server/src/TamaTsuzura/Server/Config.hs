@@ -33,6 +33,10 @@ module TamaTsuzura.Server.Config
     , envTrustedProxies
     , envPublicOrigin
     , envHstsIncludeSubDomains
+    , envBuildCommit
+    , envBuildCommitDate
+    , envBuildBuiltAt
+    , envDeployedAt
     , envHttps
     , envRequestScheme
     , defaultDbRelativePath
@@ -49,6 +53,7 @@ module TamaTsuzura.Server.Config
     , resolveStorageQuotas
     , resolveRateLimitIpv6PrefixBits
     , resolveAuthConfig
+    , resolveSystemVersionInfo
     , resolveWarpConfig
     , resolveCgiConfig
     , loadWarpConfig
@@ -62,6 +67,7 @@ import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
 import qualified System.Environment               as Env
 import qualified System.OsPath                    as OS
+import           TamaTsuzura.Common.Api           (SystemVersionInfo(..))
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Auth.Cookie
     ( AuthConfig(..)
@@ -239,6 +245,22 @@ envPublicOrigin = "TAMATSUZURA_PUBLIC_ORIGIN"
 envHstsIncludeSubDomains :: String
 envHstsIncludeSubDomains = "TAMATSUZURA_HSTS_INCLUDE_SUBDOMAINS"
 
+-- | デプロイ済みビルドの Git 短縮コミットハッシュを指定する環境変数名。
+envBuildCommit :: String
+envBuildCommit = "TAMATSUZURA_BUILD_COMMIT"
+
+-- | デプロイ済みビルドの最終コミット日時 (ISO 8601) を指定する環境変数名。
+envBuildCommitDate :: String
+envBuildCommitDate = "TAMATSUZURA_BUILD_COMMIT_DATE"
+
+-- | デプロイバンドルまたはサーバのビルド日時 (UTC ISO 8601) を指定する環境変数名。
+envBuildBuiltAt :: String
+envBuildBuiltAt = "TAMATSUZURA_BUILD_BUILT_AT"
+
+-- | 対象ホストへのデプロイ日時 (UTC ISO 8601) を指定する環境変数名。
+envDeployedAt :: String
+envDeployedAt = "TAMATSUZURA_DEPLOYED_AT"
+
 -- | CGI/1.1 環境で HTTPS 接続を示す標準環境変数名 (@on@ / @1@)。
 envHttps :: String
 envHttps = "HTTPS"
@@ -277,30 +299,34 @@ emptyRawWarpOptions = RawWarpOptions
 
 -- | Warp スタンドアロンサーバの検証済み起動設定。
 data WarpConfig = WarpConfig
-    { port      :: !ServerPort
+    { port        :: !ServerPort
       -- ^ 待受ポート番号
-    , bindHost  :: !Text
+    , bindHost    :: !Text
       -- ^ 待受バインドホスト (@*@ / @127.0.0.1@ 等)
-    , storage   :: !StorageConfig
+    , storage     :: !StorageConfig
       -- ^ SQLite ストレージ設定
-    , staticDir :: !(Maybe OS.OsPath)
+    , staticDir   :: !(Maybe OS.OsPath)
       -- ^ 静的アセット配信ルートディレクトリ (未指定時は API 専用)
-    , auth      :: !AuthConfig
+    , auth        :: !AuthConfig
       -- ^ 認証・セッション・登録ポリシー設定
+    , versionInfo :: !SystemVersionInfo
+      -- ^ ビルド・デプロイバージョン情報 (環境変数由来、未設定項目は @Nothing@)
     } deriving (Eq, Show)
 
 -- | CGI エントリポイントの検証済み実行設定。
 data CgiConfig = CgiConfig
-    { scriptName :: !(Maybe Text)
+    { scriptName  :: !(Maybe Text)
       -- ^ CGI @SCRIPT_NAME@ の値 (例: @"/api"@ または @"/cgi-bin/tamatsuzura.cgi"@)
-    , remoteAddr :: !(Maybe Text)
+    , remoteAddr  :: !(Maybe Text)
       -- ^ CGI @REMOTE_ADDR@ を厳格正規化したピア IP (IPv4 / RFC 5952 IPv6)
-    , isHttps    :: !Bool
+    , isHttps     :: !Bool
       -- ^ CGI 環境変数 (@HTTPS=on@ / @HTTPS=1@ / @REQUEST_SCHEME=https@) から判定した HTTPS 状態
-    , storage    :: !StorageConfig
+    , storage     :: !StorageConfig
       -- ^ SQLite ストレージ設定
-    , auth       :: !AuthConfig
+    , auth        :: !AuthConfig
       -- ^ 認証・セッション・登録ポリシー設定
+    , versionInfo :: !SystemVersionInfo
+      -- ^ ビルド・デプロイバージョン情報 (環境変数由来、未設定項目は @Nothing@)
     } deriving (Eq, Show)
 
 -- | コマンドライン引数から待受ポートのみを解釈する簡易パーサ。
@@ -605,6 +631,29 @@ resolveAuthConfig envList = do
     resolveHstsSubDomains Nothing    = Right defaultAuthConfig.hstsIncludeSubDomains
     resolveHstsSubDomains (Just raw) = parseBoolEnv envHstsIncludeSubDomains raw
 
+-- | 環境変数一覧からサーバのビルド・デプロイバージョン情報 ('SystemVersionInfo') を解決する。
+-- 運用診断用の付加メタデータであるため、未設定・空文字・制御文字混入・過大長 (128 文字超) は
+-- 起動失敗させず安全に @Nothing@ へ正規化する。
+resolveSystemVersionInfo :: [(String, String)] -> SystemVersionInfo
+resolveSystemVersionInfo envList = SystemVersionInfo
+    { commit     = sanitizeMeta (lookup envBuildCommit envList)
+    , commitDate = sanitizeMeta (lookup envBuildCommitDate envList)
+    , builtAt    = sanitizeMeta (lookup envBuildBuiltAt envList)
+    , deployedAt = sanitizeMeta (lookup envDeployedAt envList)
+    }
+  where
+    maxMetaLength :: Int
+    maxMetaLength = 128
+
+    sanitizeMeta :: Maybe String -> Maybe Text
+    sanitizeMeta Nothing    = Nothing
+    sanitizeMeta (Just raw) =
+        let trimmed :: Text
+            trimmed = Txt.strip (Txt.pack raw)
+        in  if Txt.null trimmed || Txt.length trimmed > maxMetaLength || Txt.any Char.isControl trimmed
+                then Nothing
+                else Just trimmed
+
 -- | CLI 引数と環境変数一覧から Warp サーバ設定を解決する。
 -- 同一項目が双方にある場合は CLI 引数を優先し、未指定項目は安全な既定値を用いる。
 resolveWarpConfig ::
@@ -643,11 +692,12 @@ resolveWarpConfig args envList =
                                             eStatic <- resolveStaticDir mStaticDir
                                             pure $ fmap
                                                 (\ mDir -> WarpConfig
-                                                    { port      = port
-                                                    , bindHost  = bindHostVal
-                                                    , storage   = storageCfg { quotas = quotasCfg }
-                                                    , staticDir = mDir
-                                                    , auth      = authCfg
+                                                    { port        = port
+                                                    , bindHost    = bindHostVal
+                                                    , storage     = storageCfg { quotas = quotasCfg }
+                                                    , staticDir   = mDir
+                                                    , auth        = authCfg
+                                                    , versionInfo = resolveSystemVersionInfo envList
                                                     }
                                                 )
                                                 eStatic
@@ -705,11 +755,12 @@ resolveCgiConfig envList =
             eStorage <- resolveStorageConfigWithJournal mDbPath mTimeout mJournal
             pure $ fmap
                 (\ storageCfg -> CgiConfig
-                    { scriptName = mScriptName
-                    , remoteAddr = mRemoteAddr
-                    , isHttps    = httpsFlag
-                    , storage    = storageCfg { quotas = quotasCfg }
-                    , auth       = authCfg
+                    { scriptName  = mScriptName
+                    , remoteAddr  = mRemoteAddr
+                    , isHttps     = httpsFlag
+                    , storage     = storageCfg { quotas = quotasCfg }
+                    , auth        = authCfg
+                    , versionInfo = resolveSystemVersionInfo envList
                     }
                 )
                 eStorage

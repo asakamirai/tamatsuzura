@@ -27,11 +27,13 @@ import           TamaTsuzura.Common.Api
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
     , HealthStatus(..)
+    , SystemVersionInfo(..)
     , TagListResponse(..)
     , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
     , defaultDocumentListQuery
     , defaultDocumentSortOrder
+    , emptySystemVersionInfo
     , healthOk
     , listLimitValue
     , listOffsetValue
@@ -305,6 +307,34 @@ spec = do
                 `shouldBe` Just healthOk
             (Aeson.decode "{\"status\":\"ok\",\"registration_enabled\":false}" :: Maybe HealthStatus)
                 `shouldBe` Just HealthStatus { status = "ok", registrationEnabled = False }
+
+    describe "SystemVersionInfo JSON serialization" $ do
+        it "roundtrips populated and empty SystemVersionInfo through JSON" $ do
+            let populated :: SystemVersionInfo
+                populated = SystemVersionInfo
+                    { commit     = Just "942e559"
+                    , commitDate = Just "2026-12-04T12:15:56+09:00"
+                    , builtAt    = Just "2026-12-04T03:20:00Z"
+                    , deployedAt = Just "2026-12-04T03:25:00Z"
+                    }
+            (Aeson.decode (Aeson.encode populated) :: Maybe SystemVersionInfo) `shouldBe` Just populated
+            (Aeson.decode (Aeson.encode emptySystemVersionInfo) :: Maybe SystemVersionInfo) `shouldBe` Just emptySystemVersionInfo
+
+        it "matches OpenAPI snake_case fields and tolerates omitted or null fields" $ do
+            (Aeson.decode "{}" :: Maybe SystemVersionInfo) `shouldBe` Just emptySystemVersionInfo
+            (Aeson.decode "{\"commit\":null,\"commit_date\":null,\"built_at\":null,\"deployed_at\":null}" :: Maybe SystemVersionInfo)
+                `shouldBe` Just emptySystemVersionInfo
+            let partial :: SystemVersionInfo
+                partial = emptySystemVersionInfo { commit = Just "abc1234-dirty", deployedAt = Just "2026-12-04T03:25:00Z" }
+            Aeson.decode (Aeson.encode partial)
+                `shouldBe` Just
+                    ( Aeson.object
+                        [ "commit"      Aeson..= ("abc1234-dirty" :: Text)
+                        , "commit_date" Aeson..= (Nothing :: Maybe Text)
+                        , "built_at"    Aeson..= (Nothing :: Maybe Text)
+                        , "deployed_at" Aeson..= ("2026-12-04T03:25:00Z" :: Text)
+                        ]
+                    )
 
     describe "Account management DTOs (UpdateProfileRequest, ChangePasswordRequest, RevokeSessionsResponse)" $ do
         it "roundtrips UpdateProfileRequest, ChangePasswordRequest, and RevokeSessionsResponse through JSON and validates new password" $ do

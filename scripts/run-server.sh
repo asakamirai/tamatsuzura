@@ -81,6 +81,18 @@ run_in_docker() {
     if [ -n "${TAMATSUZURA_MAX_USER_STORAGE_BYTES+x}" ]; then
       docker_env_args+=(-e "TAMATSUZURA_MAX_USER_STORAGE_BYTES=${TAMATSUZURA_MAX_USER_STORAGE_BYTES}")
     fi
+    if [ -n "${TAMATSUZURA_BUILD_COMMIT+x}" ]; then
+      docker_env_args+=(-e "TAMATSUZURA_BUILD_COMMIT=${TAMATSUZURA_BUILD_COMMIT}")
+    fi
+    if [ -n "${TAMATSUZURA_BUILD_COMMIT_DATE+x}" ]; then
+      docker_env_args+=(-e "TAMATSUZURA_BUILD_COMMIT_DATE=${TAMATSUZURA_BUILD_COMMIT_DATE}")
+    fi
+    if [ -n "${TAMATSUZURA_BUILD_BUILT_AT+x}" ]; then
+      docker_env_args+=(-e "TAMATSUZURA_BUILD_BUILT_AT=${TAMATSUZURA_BUILD_BUILT_AT}")
+    fi
+    if [ -n "${TAMATSUZURA_DEPLOYED_AT+x}" ]; then
+      docker_env_args+=(-e "TAMATSUZURA_DEPLOYED_AT=${TAMATSUZURA_DEPLOYED_AT}")
+    fi
     if [ -n "${TAMATSUZURA_BIND_HOST+x}" ]; then
       docker_env_args+=(-e "TAMATSUZURA_BIND_HOST=${TAMATSUZURA_BIND_HOST}")
     else

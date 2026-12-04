@@ -34,7 +34,9 @@ import           TamaTsuzura.Common.Api
     , DocumentListResponse(..)
     , FolderListResponse(..)
     , HealthStatus(..)
+    , SystemVersionInfo(..)
     , TagListResponse(..)
+    , emptySystemVersionInfo
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
@@ -45,7 +47,7 @@ import           TamaTsuzura.Common.Auth
     )
 import           TamaTsuzura.Common.Document       (Document(..), DocumentSummary(..))
 import           TamaTsuzura.Common.Text           (ToText(..))
-import           TamaTsuzura.Server.App            (mkApplicationWithAuth, mkCgiApplication)
+import           TamaTsuzura.Server.App            (mkApplicationWithAuth, mkApplicationWithAuthAndVersion, mkCgiApplication)
 import           TamaTsuzura.Server.Auth.Cookie
     ( AuthConfig(..)
     , CookieSecureMode(..)
@@ -114,6 +116,7 @@ authApiSpec = do
     authLifecycleSpec
     csrfAndIsolationSpec
     walNonBlockingMeSpec
+    systemVersionSpec
 
 cookieUtilSpec :: Spec
 cookieUtilSpec = describe "Session cookie parsing and Set-Cookie formatting" $ do
@@ -365,11 +368,12 @@ originValidationSpec = describe "Origin / Referer / Sec-Fetch-Site / Proxy HTTPS
         withTempDbPath "cgi-remote-addr.sqlite3" $ \ dbPath -> do
             let cgiCfg :: CgiConfig
                 cgiCfg = CgiConfig
-                    { storage    = defaultStorageConfig dbPath
-                    , scriptName = Nothing
-                    , isHttps    = True
-                    , remoteAddr = Just "2001:db8:cafe:1::a"
-                    , auth       = defaultFastAuthConfig { trustProxyHeaders = False }
+                    { storage     = defaultStorageConfig dbPath
+                    , scriptName  = Nothing
+                    , isHttps     = True
+                    , remoteAddr  = Just "2001:db8:cafe:1::a"
+                    , auth        = defaultFastAuthConfig { trustProxyHeaders = False }
+                    , versionInfo = emptySystemVersionInfo
                     }
                 app1 :: Wai.Application
                 app1 = mkCgiApplication cgiCfg
@@ -1300,6 +1304,61 @@ walNonBlockingMeSpec = describe "CGI/WAL non-blocking read on authenticated GET 
             assertStatusCode 200 resMe
             meBody <- decodeBody resMe :: IO AuthSessionResponse
             meBody.user `shouldBe` alice.profile
+
+systemVersionSpec :: Spec
+systemVersionSpec = describe "Authenticated GET /api/system/version metadata diagnostics" $ do
+    it "protects GET /api/system/version with session auth, returns configured metadata, and keeps /api/health free of version details" $
+        withTempDbPath "system-version.sqlite3" $ \ dbPath -> do
+            let configuredVersion :: SystemVersionInfo
+                configuredVersion = SystemVersionInfo
+                    { commit     = Just "942e559"
+                    , commitDate = Just "2026-12-04T12:15:56+09:00"
+                    , builtAt    = Just "2026-12-04T03:20:00Z"
+                    , deployedAt = Just "2026-12-04T03:25:00Z"
+                    }
+                app :: Wai.Application
+                app = mkApplicationWithAuthAndVersion configuredVersion defaultFastAuthConfig (defaultStorageConfig dbPath)
+
+            -- Unauthenticated /api/system/version must be rejected with 401
+            resUnauth <- sendRequest app Http.methodGet "/api/system/version" [] Nothing
+            assertStatusCode 401 resUnauth
+            assertNoStoreHeader resUnauth
+            unauthErr <- decodeBody resUnauth :: IO ApiError
+            unauthErr.code `shouldBe` ErrUnauthorized
+
+            -- Unauthenticated /api/health must not expose commit/build/deploy details
+            resHealth <- sendRequest app Http.methodGet "/api/health" [] Nothing
+            assertStatusCode 200 resHealth
+            healthJson <- decodeBody resHealth :: IO Aeson.Value
+            healthJson `shouldBe` Aeson.object
+                [ "status" Aeson..= ("ok" :: Text)
+                , "registration_enabled" Aeson..= True
+                ]
+
+            -- Authenticated /api/system/version returns configured metadata with no-store & X-TamaTsuzura-User-Id
+            alice <- registerUser app "version_alice" "correct-horse-battery"
+            resAuthed <- sendRequest app Http.methodGet "/api/system/version" [(Http.hCookie, alice.cookieHeader)] Nothing
+            assertStatusCode 200 resAuthed
+            assertNoStoreHeader resAuthed
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resAuthed)
+                `shouldBe` Just (TxtEnc.encodeUtf8 (toText alice.profile.id))
+            verBody <- decodeBody resAuthed :: IO SystemVersionInfo
+            verBody `shouldBe` configuredVersion
+
+            -- CGI application also wires CgiConfig.versionInfo identically
+            let cgiApp :: Wai.Application
+                cgiApp = mkCgiApplication CgiConfig
+                    { storage     = defaultStorageConfig dbPath
+                    , scriptName  = Just "/api"
+                    , remoteAddr  = Just "127.0.0.1"
+                    , isHttps     = True
+                    , auth        = defaultFastAuthConfig
+                    , versionInfo = configuredVersion
+                    }
+            resCgi <- sendRequest cgiApp Http.methodGet "/system/version" [(Http.hCookie, alice.cookieHeader)] Nothing
+            assertStatusCode 200 resCgi
+            cgiVerBody <- decodeBody resCgi :: IO SystemVersionInfo
+            cgiVerBody `shouldBe` configuredVersion
 
 defaultFastAuthConfig :: AuthConfig
 defaultFastAuthConfig = defaultAuthConfig

@@ -89,6 +89,7 @@ import           TamaTsuzura.Common.Api
     , ListLimit
     , ListOffset
     , SearchQuery
+    , SystemVersionInfo
     , TagListResponse
     , UpdateDocumentRequest
     , defaultDocumentSortOrder
@@ -183,6 +184,10 @@ type TamaTsuzuraApi
     = "api"
         :> (    "health"
                   :> Get '[JSON] HealthStatus
+           :<|> "system"
+                  :> "version"
+                  :> SessionAuth
+                  :> Get '[JSON] SystemVersionInfo
            :<|> "auth"
                   :> AuthApi
            :<|> "documents"

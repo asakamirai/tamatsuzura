@@ -40,8 +40,10 @@ import           TamaTsuzura.Common.Api
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
     , HealthStatus(..)
+    , SystemVersionInfo(..)
     , TagListResponse(..)
     , defaultDocumentListQuery
+    , emptySystemVersionInfo
     , healthOk
     , listLimitValue
     , listOffsetValue
@@ -87,10 +89,14 @@ import           TamaTsuzura.Server.Config
     , WarpConfig(..)
     , defaultServerPort
     , envAllowRegistration
+    , envBuildBuiltAt
+    , envBuildCommit
+    , envBuildCommitDate
     , envCookieName
     , envCookieSecure
     , envDbBusyTimeoutMs
     , envDbPath
+    , envDeployedAt
     , envHstsIncludeSubDomains
     , envHttps
     , envMaxDocumentsPerUser
@@ -112,6 +118,7 @@ import           TamaTsuzura.Server.Config
     , resolveAuthConfig
     , resolveCgiConfig
     , resolveStorageQuotas
+    , resolveSystemVersionInfo
     , resolveWarpConfig
     , serverPortValue
     )
@@ -303,6 +310,39 @@ configSpec = describe "Server configuration and CGI path normalization" $ do
 
         cfgHttp <- mustRight =<< resolveCgiConfig []
         cfgHttp.isHttps `shouldBe` False
+
+    it "resolves and sanitizes SystemVersionInfo from build/deploy env vars in WarpConfig and CgiConfig" $ do
+        resolveSystemVersionInfo [] `shouldBe` emptySystemVersionInfo
+        let validEnv :: [(String, String)]
+            validEnv =
+                [ (envBuildCommit, "  942e559-dirty  ")
+                , (envBuildCommitDate, "2026-12-04T12:15:56+09:00")
+                , (envBuildBuiltAt, "2026-12-04T03:20:00Z")
+                , (envDeployedAt, "2026-12-04T03:25:00Z")
+                ]
+            expected :: SystemVersionInfo
+            expected = SystemVersionInfo
+                { commit     = Just "942e559-dirty"
+                , commitDate = Just "2026-12-04T12:15:56+09:00"
+                , builtAt    = Just "2026-12-04T03:20:00Z"
+                , deployedAt = Just "2026-12-04T03:25:00Z"
+                }
+        resolveSystemVersionInfo validEnv `shouldBe` expected
+
+        -- Blank, control-character, and overly long (>128) values normalize safely to Nothing
+        resolveSystemVersionInfo
+            [ (envBuildCommit, "   ")
+            , (envBuildCommitDate, "2026-12-04\nmalicious")
+            , (envBuildBuiltAt, replicate 129 'a')
+            , (envDeployedAt, "2026-12-04T03:25:00Z")
+            ]
+            `shouldBe` emptySystemVersionInfo { deployedAt = Just "2026-12-04T03:25:00Z" }
+
+        warpCfg <- mustRight =<< resolveWarpConfig [] validEnv
+        warpCfg.versionInfo `shouldBe` expected
+
+        cgiCfg <- mustRight =<< resolveCgiConfig validEnv
+        cgiCfg.versionInfo `shouldBe` expected
 
     it "normalizes CGI requests when SCRIPT_NAME consumes /api without double-prefixing" $ do
         let reqHealth :: Wai.Request

@@ -6,10 +6,12 @@ info:
     Designed to run identically on both shared-hosting CGI (wai-extra) and standalone Warp servers.
     All 2xx authenticated responses (except session-revoking endpoints `/api/auth/logout` and `/api/auth/sessions/revoke-all`)
     include `X-TamaTsuzura-User-Id` so multi-tab clients can detect cross-user session switches before caching or rendering responses.
-  version: 0.8.0
+  version: 0.9.0
 tags:
   - name: health
     description: Server health check
+  - name: system
+    description: Authenticated deployment version and build metadata diagnostics
   - name: auth
     description: User registration, login, logout, profile/password management, and session control
   - name: documents
@@ -36,6 +38,35 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HealthStatus'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/system/version:
+    get:
+      tags:
+        - system
+      summary: Retrieve server build and deployment version metadata
+      description: |
+        Returns the server's build and deployment metadata (commit hash, commit timestamp, build timestamp,
+        and deploy timestamp) sourced from runtime environment variables (`TAMATSUZURA_BUILD_COMMIT`,
+        `TAMATSUZURA_BUILD_COMMIT_DATE`, `TAMATSUZURA_BUILD_BUILT_AT`, `TAMATSUZURA_DEPLOYED_AT`).
+        Requires a valid authenticated session cookie so detailed build/deploy metadata is never exposed
+        on unauthenticated endpoints such as `/api/health`. Unset fields are returned as `null`.
+      operationId: getSystemVersion
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Server build and deployment metadata
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SystemVersionInfo'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/InternalServerError'
 
@@ -932,6 +963,39 @@ components:
           type: boolean
           description: Whether new user registration (POST /api/auth/register) is allowed by server configuration.
           example: true
+
+    SystemVersionInfo:
+      type: object
+      required:
+        - commit
+        - commit_date
+        - built_at
+        - deployed_at
+      properties:
+        commit:
+          type: string
+          nullable: true
+          maxLength: 128
+          description: Short Git commit hash (with optional `-dirty` suffix) injected at build/package time, or `null` when unset.
+          example: '942e559'
+        commit_date:
+          type: string
+          nullable: true
+          maxLength: 128
+          description: ISO 8601 timestamp of the latest Git commit, or `null` when unset.
+          example: '2026-12-04T12:15:56+09:00'
+        built_at:
+          type: string
+          nullable: true
+          maxLength: 128
+          description: UTC ISO 8601 timestamp when the server/deploy bundle was built, or `null` when unset.
+          example: '2026-12-04T03:20:00Z'
+        deployed_at:
+          type: string
+          nullable: true
+          maxLength: 128
+          description: UTC ISO 8601 timestamp when `deploy_assets/setup.sh` installed the release, or `null` on local dev servers.
+          example: '2026-12-04T03:25:00Z'
 
     UserId:
       type: string

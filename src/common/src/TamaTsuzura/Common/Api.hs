@@ -5,9 +5,11 @@
 {-# LANGUAGE OverloadedStrings          #-}
 
 module TamaTsuzura.Common.Api
-    ( -- * ヘルスチェック
+    ( -- * ヘルスチェック・バージョン情報
       HealthStatus(..)
     , healthOk
+    , SystemVersionInfo(..)
+    , emptySystemVersionInfo
       -- * 一覧クエリ・フィルタ型
     , DocumentStatusFilter(..)
     , defaultDocumentStatusFilter
@@ -106,6 +108,45 @@ healthOk :: HealthStatus
 healthOk = HealthStatus
     { status              = "ok"
     , registrationEnabled = True
+    }
+
+-- | サーバのビルド・デプロイバージョン情報 (@GET /api/system/version@) のレスポンス表現。
+-- 未認証エンドポイント (@/api/health@) とは分離し、認証済みセッション経由でのみ配信する。
+-- ローカル開発時など環境変数が未設定の項目は @Nothing@ (JSON @null@) となる。
+data SystemVersionInfo = SystemVersionInfo
+    { commit     :: !(Maybe Text)
+      -- ^ ビルド時の Git 短縮コミットハッシュ (例: @"a1b2c3d"@ / @"a1b2c3d-dirty"@)
+    , commitDate :: !(Maybe Text)
+      -- ^ 最終コミット日時 (ISO 8601 形式)
+    , builtAt    :: !(Maybe Text)
+      -- ^ サーバ／デプロイバンドルのビルド日時 (UTC ISO 8601 形式)
+    , deployedAt :: !(Maybe Text)
+      -- ^ 対象ホストへのデプロイ日時 (UTC ISO 8601 形式、ローカル起動時は @Nothing@)
+    } deriving (Eq, Show)
+
+instance ToJSON SystemVersionInfo where
+    toJSON info = Aeson.object
+        [ "commit"      Aeson..= info.commit
+        , "commit_date" Aeson..= info.commitDate
+        , "built_at"    Aeson..= info.builtAt
+        , "deployed_at" Aeson..= info.deployedAt
+        ]
+
+instance FromJSON SystemVersionInfo where
+    parseJSON = Aeson.withObject "SystemVersionInfo" $ \ obj ->
+        SystemVersionInfo
+            <$> obj Aeson..:? "commit"
+            <*> obj Aeson..:? "commit_date"
+            <*> obj Aeson..:? "built_at"
+            <*> obj Aeson..:? "deployed_at"
+
+-- | 全項目未設定の 'SystemVersionInfo'。
+emptySystemVersionInfo :: SystemVersionInfo
+emptySystemVersionInfo = SystemVersionInfo
+    { commit     = Nothing
+    , commitDate = Nothing
+    , builtAt    = Nothing
+    , deployedAt = Nothing
     }
 
 -- | 文書一覧 API (@GET /api/documents@) の論理削除ステータスフィルタ。

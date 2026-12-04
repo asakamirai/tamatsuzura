@@ -18,9 +18,36 @@ esac
 
 echo "Starting Wasm client build (WASM_OPT=${WASM_OPT})..."
 
+resolve_build_metadata() {
+  local commit="${TAMATSUZURA_BUILD_COMMIT:-}"
+  local commit_date="${TAMATSUZURA_BUILD_COMMIT_DATE:-}"
+  local built_at="${TAMATSUZURA_BUILD_BUILT_AT:-}"
+  if [ -z "${commit}" ] && command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    commit="$(git rev-parse --short HEAD 2>/dev/null || true)"
+    if [ -n "${commit}" ] && [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null || true)" ]; then
+      commit="${commit}-dirty"
+    fi
+  fi
+  if [ -z "${commit_date}" ] && command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    commit_date="$(git show -s --format=%cI HEAD 2>/dev/null || true)"
+  fi
+  if [ -z "${built_at}" ]; then
+    built_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  fi
+  export TAMATSUZURA_BUILD_COMMIT="${commit:-unknown}"
+  export TAMATSUZURA_BUILD_COMMIT_DATE="${commit_date}"
+  export TAMATSUZURA_BUILD_BUILT_AT="${built_at}"
+}
+
+resolve_build_metadata
+
 run_in_docker() {
   if command -v docker >/dev/null 2>&1 && [ -f "docker/docker-compose.yml" ]; then
-    docker compose -f docker/docker-compose.yml run --rm -T dev ghc-wasm-exec "$@"
+    docker compose -f docker/docker-compose.yml run --rm -T \
+      -e "TAMATSUZURA_BUILD_COMMIT=${TAMATSUZURA_BUILD_COMMIT}" \
+      -e "TAMATSUZURA_BUILD_COMMIT_DATE=${TAMATSUZURA_BUILD_COMMIT_DATE}" \
+      -e "TAMATSUZURA_BUILD_BUILT_AT=${TAMATSUZURA_BUILD_BUILT_AT}" \
+      dev ghc-wasm-exec "$@"
   else
     echo "Error: Docker or docker/docker-compose.yml is not available." >&2
     exit 1
@@ -137,6 +164,59 @@ bundle_wasm_assets() {
       await fs.access(iconPath);
     }
 
+    const indexPath = path.join(distDir, "index.html");
+    const rawIndexHtml = await fs.readFile(indexPath, "utf8");
+    const requiredIndexMarkers = [
+      "href=\"/manifest.webmanifest\"",
+      "href=\"/icons/icon.svg\"",
+      "href=\"/icons/icon-192.png\"",
+      "href=\"/styles.css\"",
+      "src=\"/index.js\"",
+      "<meta name=\"tamatsuzura-api-base\" content=\"\">",
+      "<meta name=\"tamatsuzura-app-base\" content=\"\">",
+      "<meta name=\"tamatsuzura-client-commit\" content=\"\">",
+      "<meta name=\"tamatsuzura-client-commit-date\" content=\"\">",
+      "<meta name=\"tamatsuzura-client-built-at\" content=\"\">",
+      "<meta name=\"tamatsuzura-cache-version\" content=\"\">",
+      "<meta name=\"tamatsuzura-deployed-at\" content=\"\">",
+    ];
+    for (const marker of requiredIndexMarkers) {
+      if (!rawIndexHtml.includes(marker)) {
+        throw new Error(`index.html is missing required expansion marker: ${marker}`);
+      }
+    }
+
+    const sanitizeAttr = (val) =>
+      String(val || "")
+        .replace(/[\r\n\u0000-\u001f\u007f]/g, "")
+        .trim()
+        .slice(0, 128)
+        .replace(/&/g, "&amp;")
+        .replace(/"/g, "&quot;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+
+    const buildCommit = sanitizeAttr(process.env.TAMATSUZURA_BUILD_COMMIT) || "unknown";
+    const buildCommitDate = sanitizeAttr(process.env.TAMATSUZURA_BUILD_COMMIT_DATE);
+    const buildBuiltAt =
+      sanitizeAttr(process.env.TAMATSUZURA_BUILD_BUILT_AT) ||
+      new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+
+    const indexWithBuildMeta = rawIndexHtml
+      .replace(
+        "<meta name=\"tamatsuzura-client-commit\" content=\"\">",
+        () => `<meta name="tamatsuzura-client-commit" content="${buildCommit}">`
+      )
+      .replace(
+        "<meta name=\"tamatsuzura-client-commit-date\" content=\"\">",
+        () => `<meta name="tamatsuzura-client-commit-date" content="${buildCommitDate}">`
+      )
+      .replace(
+        "<meta name=\"tamatsuzura-client-built-at\" content=\"\">",
+        () => `<meta name="tamatsuzura-client-built-at" content="${buildBuiltAt}">`
+      );
+    await fs.writeFile(indexPath, indexWithBuildMeta, "utf8");
+
     const shellFiles = [
       "index.html",
       "index.js",
@@ -163,21 +243,11 @@ bundle_wasm_assets() {
     const version = hash.digest("hex").slice(0, 12);
     const precacheUrls = ["./", ...shellFiles.map((rel) => `./${rel}`)];
 
-    const indexHtml = await fs.readFile(path.join(distDir, "index.html"), "utf8");
-    const requiredIndexMarkers = [
-      "href=\"/manifest.webmanifest\"",
-      "href=\"/icons/icon.svg\"",
-      "href=\"/icons/icon-192.png\"",
-      "href=\"/styles.css\"",
-      "src=\"/index.js\"",
-      "<meta name=\"tamatsuzura-api-base\" content=\"\">",
-      "<meta name=\"tamatsuzura-app-base\" content=\"\">",
-    ];
-    for (const marker of requiredIndexMarkers) {
-      if (!indexHtml.includes(marker)) {
-        throw new Error(`index.html is missing required setup.sh expansion marker: ${marker}`);
-      }
-    }
+    const finalIndexHtml = indexWithBuildMeta.replace(
+      "<meta name=\"tamatsuzura-cache-version\" content=\"\">",
+      () => `<meta name="tamatsuzura-cache-version" content="${version}">`
+    );
+    await fs.writeFile(indexPath, finalIndexHtml, "utf8");
 
     const swTemplate = await fs.readFile("./src/client/web/sw.js", "utf8");
     if (!swTemplate.includes("__TAMATSUZURA_CACHE_VERSION__")) {
@@ -189,11 +259,14 @@ bundle_wasm_assets() {
     if (!swTemplate.includes("const DEPLOY_BASE_PATH = \"\";")) {
       throw new Error("sw.js template is missing DEPLOY_BASE_PATH deploy tag marker");
     }
+    if (!swTemplate.includes("const DEPLOY_TIMESTAMP = \"\";")) {
+      throw new Error("sw.js template is missing DEPLOY_TIMESTAMP deploy tag marker");
+    }
     const swOut = swTemplate
       .replace("\"__TAMATSUZURA_CACHE_VERSION__\"", JSON.stringify(version))
       .replace("__TAMATSUZURA_APP_SHELL_ASSETS__", JSON.stringify(precacheUrls, null, 2));
     await fs.writeFile(path.join(distDir, "sw.js"), swOut, "utf8");
-    console.log(`Generated dist/web/sw.js (cache version: ${version}, ${precacheUrls.length} precached entries).`);
+    console.log(`Generated dist/web/sw.js (cache version: ${version}, commit: ${buildCommit}, ${precacheUrls.length} precached entries).`);
   '
 
   node --check "${dist_dir}/editor-bridge.js"

@@ -61,6 +61,38 @@ chmod 755 "${STAGE_DIR}/dist/server/tamatsuzura-cgi"
 cp "${ADMIN_BIN}" "${STAGE_DIR}/dist/server/tamatsuzura-admin"
 chmod 755 "${STAGE_DIR}/dist/server/tamatsuzura-admin"
 
+sanitize_meta_value() {
+  printf '%s' "$1" | LC_ALL=C tr -d '[:cntrl:]'\''"\\@' | cut -c 1-128
+}
+
+build_commit="${TAMATSUZURA_BUILD_COMMIT:-}"
+build_commit_date="${TAMATSUZURA_BUILD_COMMIT_DATE:-}"
+build_built_at="${TAMATSUZURA_BUILD_BUILT_AT:-}"
+if [ -z "${build_commit}" ] && command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  build_commit="$(git rev-parse --short HEAD 2>/dev/null || true)"
+  if [ -n "${build_commit}" ] && [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null || true)" ]; then
+    build_commit="${build_commit}-dirty"
+  fi
+fi
+if [ -z "${build_commit_date}" ] && command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  build_commit_date="$(git show -s --format=%cI HEAD 2>/dev/null || true)"
+fi
+if [ -z "${build_built_at}" ]; then
+  build_built_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+fi
+
+build_commit="$(sanitize_meta_value "${build_commit:-unknown}")"
+build_commit_date="$(sanitize_meta_value "${build_commit_date}")"
+build_built_at="$(sanitize_meta_value "${build_built_at}")"
+
+cat > "${STAGE_DIR}/build-meta.env" <<EOF
+BUILD_COMMIT='${build_commit}'
+BUILD_COMMIT_DATE='${build_commit_date}'
+BUILD_BUILT_AT='${build_built_at}'
+EOF
+chmod 644 "${STAGE_DIR}/build-meta.env"
+echo "==> Bundled build metadata (commit=${build_commit}, built_at=${build_built_at})."
+
 HAS_DEPLOY_CONF=0
 if [ -f "${ASSETS_DIR}/deploy.conf" ]; then
   install -m 600 "${ASSETS_DIR}/deploy.conf" "${STAGE_DIR}/deploy.conf"

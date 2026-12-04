@@ -653,3 +653,166 @@ describe("M37: Subdirectory SW legacy bare-scope deadlock fix and seamless migra
     }
   });
 });
+
+describe("M38: build/deploy metadata injection and SW deploy cache invalidation", () => {
+  it("injects build-meta.env and deploy timestamp safely in deploy_assets/setup.sh (including --dry-run and sanitization)", () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "tt-m38-setup-"));
+    try {
+      const bundleDir = path.join(tmpBase, "bundle");
+      fs.mkdirSync(path.join(bundleDir, "dist/server"), { recursive: true });
+      fs.mkdirSync(path.join(bundleDir, "dist/web/icons"), { recursive: true });
+      fs.mkdirSync(path.join(bundleDir, "templates"), { recursive: true });
+
+      fs.copyFileSync(path.join(REPO_ROOT, "deploy_assets/setup.sh"), path.join(bundleDir, "setup.sh"));
+      fs.chmodSync(path.join(bundleDir, "setup.sh"), 0o755);
+      for (const tpl of ["api.cgi.in", "admin-wrapper.sh.in", "htaccess.in"]) {
+        fs.copyFileSync(
+          path.join(REPO_ROOT, "deploy_assets/templates", tpl),
+          path.join(bundleDir, "templates", tpl)
+        );
+      }
+      fs.writeFileSync(path.join(bundleDir, "dist/server/tamatsuzura-cgi"), "#!/bin/sh\n", { mode: 0o755 });
+      fs.writeFileSync(path.join(bundleDir, "dist/server/tamatsuzura-admin"), "#!/bin/sh\n", { mode: 0o755 });
+      fs.copyFileSync(path.join(WEB_DIR, "index.html"), path.join(bundleDir, "dist/web/index.html"));
+      fs.copyFileSync(path.join(WEB_DIR, "sw.js"), path.join(bundleDir, "dist/web/sw.js"));
+      fs.writeFileSync(
+        path.join(bundleDir, "build-meta.env"),
+        [
+          "BUILD_COMMIT='942e559'",
+          "BUILD_COMMIT_DATE='2026-12-04T12:15:56+09:00'",
+          "BUILD_BUILT_AT='2026-12-04T03:20:00Z'",
+        ].join("\n") + "\n",
+        "utf8"
+      );
+
+      const runCase = (caseName, publicUrlPath, extraArgs = []) => {
+        const internalDir = path.join(tmpBase, `internal-${caseName}`);
+        const publicDir = path.join(tmpBase, `public-${caseName}`);
+        fs.writeFileSync(
+          path.join(bundleDir, "deploy.conf"),
+          [
+            `INTERNAL_DIR="${internalDir}"`,
+            `PUBLIC_DIR="${publicDir}"`,
+            `PUBLIC_URL_PATH="${publicUrlPath}"`,
+            `PUBLIC_ORIGIN="https://example.com"`,
+            `USE_HTTPS=true`,
+            `ALLOW_REGISTRATION=false`,
+            `COOKIE_NAME="tamatsuzura_session"`,
+            `SESSION_TTL_SECONDS=604800`,
+            `DB_BUSY_TIMEOUT_MS=5000`,
+            `TRUST_PROXY_HEADERS=false`,
+          ].join("\n") + "\n",
+          "utf8"
+        );
+        const res = spawnSync("bash", [path.join(bundleDir, "setup.sh"), ...extraArgs], {
+          cwd: bundleDir,
+          encoding: "utf8",
+        });
+        assert.equal(res.status, 0, res.stderr);
+        return { res, publicDir, internalDir };
+      };
+
+      // --dry-run prints Build / Deploy plan without writing target directories
+      const dryRun = runCase("dry", "/editor", ["--dry-run"]);
+      assert.match(
+        dryRun.res.stdout,
+        /Build \/ Deploy:\s+commit=942e559, built_at=2026-12-04T03:20:00Z, deployed_at=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z/
+      );
+      assert.equal(fs.existsSync(dryRun.publicDir), false);
+      assert.equal(fs.existsSync(dryRun.internalDir), false);
+
+      const subRun = runCase("sub", "/editor");
+      const apiCgi = fs.readFileSync(path.join(subRun.publicDir, "api.cgi"), "utf8");
+      const indexHtml = fs.readFileSync(path.join(subRun.publicDir, "index.html"), "utf8");
+      const swJs = fs.readFileSync(path.join(subRun.publicDir, "sw.js"), "utf8");
+
+      assert.match(apiCgi, /export TAMATSUZURA_BUILD_COMMIT='942e559'/);
+      assert.match(apiCgi, /export TAMATSUZURA_BUILD_COMMIT_DATE='2026-12-04T12:15:56\+09:00'/);
+      assert.match(apiCgi, /export TAMATSUZURA_BUILD_BUILT_AT='2026-12-04T03:20:00Z'/);
+      const deployMatch = apiCgi.match(/export TAMATSUZURA_DEPLOYED_AT='(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)'/);
+      assert.ok(deployMatch, "api.cgi should contain ISO UTC TAMATSUZURA_DEPLOYED_AT");
+      const deployedAt = deployMatch[1];
+
+      assert.ok(
+        indexHtml.includes(`<meta name="tamatsuzura-deployed-at" content="${deployedAt}">`),
+        "index.html should receive matching tamatsuzura-deployed-at meta"
+      );
+      assert.ok(
+        swJs.includes('const DEPLOY_BASE_PATH = "/editor";') &&
+          swJs.includes(`const DEPLOY_TIMESTAMP = "${deployedAt}";`),
+        "sw.js should receive DEPLOY_BASE_PATH and DEPLOY_TIMESTAMP on subdirectory deploy"
+      );
+
+      // Root deployment still injects DEPLOY_TIMESTAMP into sw.js so redeploys invalidate stale shell caches
+      const rootRun = runCase("root", "");
+      const rootSwJs = fs.readFileSync(path.join(rootRun.publicDir, "sw.js"), "utf8");
+      assert.match(rootSwJs, /const DEPLOY_BASE_PATH = "";/);
+      assert.match(rootSwJs, /const DEPLOY_TIMESTAMP = "\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z";/);
+
+      // Shell metacharacters, control chars, and @INTERNAL_DIR@ placeholders in build-meta.env are never executed or expanded
+      const pwnMarker = path.join(tmpBase, "pwned");
+      fs.writeFileSync(
+        path.join(bundleDir, "build-meta.env"),
+        `BUILD_COMMIT='$(touch ${pwnMarker})@INTERNAL_DIR@\x1b[31m'\n`,
+        "utf8"
+      );
+      const hostileRun = runCase("hostile", "/editor");
+      assert.equal(fs.existsSync(pwnMarker), false, "build-meta.env must not be executed as shell");
+      const hostileCgi = fs.readFileSync(path.join(hostileRun.publicDir, "api.cgi"), "utf8");
+      assert.equal(
+        hostileCgi.includes(`TAMATSUZURA_BUILD_COMMIT='${hostileRun.internalDir}`),
+        false,
+        "build metadata must not expand @INTERNAL_DIR@"
+      );
+      assert.equal(hostileCgi.includes("\x1b"), false, "control characters must be stripped");
+
+      // Without build-meta.env, setup.sh falls back cleanly with empty build values and a valid DEPLOYED_AT
+      fs.unlinkSync(path.join(bundleDir, "build-meta.env"));
+      const fallbackRun = runCase("fallback", "");
+      const fallbackCgi = fs.readFileSync(path.join(fallbackRun.publicDir, "api.cgi"), "utf8");
+      assert.match(fallbackCgi, /export TAMATSUZURA_BUILD_COMMIT=''/);
+      assert.match(fallbackCgi, /export TAMATSUZURA_DEPLOYED_AT='\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z'/);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  it("changes SW CACHE_NAME when DEPLOY_TIMESTAMP or DEPLOY_BASE_PATH is injected", async () => {
+    const evalCacheName = (basePath, deployTs) => {
+      const code = SW_TEMPLATE
+        .replace('"__TAMATSUZURA_CACHE_VERSION__"', JSON.stringify("abc123456789"))
+        .replace("__TAMATSUZURA_APP_SHELL_ASSETS__", JSON.stringify(["./", "./index.html"]))
+        .replace('const DEPLOY_BASE_PATH = "";', () => `const DEPLOY_BASE_PATH = ${JSON.stringify(basePath)};`)
+        .replace('const DEPLOY_TIMESTAMP = "";', () => `const DEPLOY_TIMESTAMP = ${JSON.stringify(deployTs)};`);
+      const listeners = new Map();
+      const ctx = vm.createContext({
+        self: {
+          location: { origin: "https://example.com", href: "https://example.com/" },
+          registration: { scope: "https://example.com/" },
+          clients: { claim: async () => {} },
+          skipWaiting: () => {},
+          addEventListener: (t, fn) => listeners.set(t, fn),
+        },
+        URL,
+        caches: { keys: async () => [], open: async () => ({ put: async () => {} }) },
+        fetch: async () => makeFakeResponse({ status: 200 }),
+      });
+      vm.runInContext(`${code}\nthis.__cacheName = CACHE_NAME;`, ctx);
+      return ctx.__cacheName;
+    };
+
+    assert.equal(evalCacheName("", ""), "tamatsuzura-shell-abc123456789");
+    assert.equal(
+      evalCacheName("", "2026-12-04T03:25:00Z"),
+      "tamatsuzura-shell-abc123456789-2026-12-04T03:25:00Z"
+    );
+    assert.equal(
+      evalCacheName("/editor", "2026-12-04T03:25:00Z"),
+      "tamatsuzura-shell-abc123456789-/editor@2026-12-04T03:25:00Z"
+    );
+    assert.notEqual(
+      evalCacheName("/editor", "2026-12-04T03:25:00Z"),
+      evalCacheName("/editor", "2026-12-04T03:26:00Z")
+    );
+  });
+});

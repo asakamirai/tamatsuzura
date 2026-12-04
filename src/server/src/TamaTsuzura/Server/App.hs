@@ -11,8 +11,10 @@ module TamaTsuzura.Server.App
     , validateJsonNestingDepth
     , mkApplication
     , mkApplicationWithAuth
+    , mkApplicationWithAuthAndVersion
     , mkWarpApplication
     , mkWarpApplicationWithAuth
+    , mkWarpApplicationWithAuthAndVersion
     , mkCgiApplication
     , configErrorApplication
     , catchUncaughtExceptionsMiddleware
@@ -65,8 +67,10 @@ import           TamaTsuzura.Common.Api
     , DocumentListResponse
     , FolderListResponse
     , HealthStatus(..)
+    , SystemVersionInfo
     , TagListResponse
     , UpdateDocumentRequest
+    , emptySystemVersionInfo
     , healthOk
     , validateCreateDocumentRequest
     , validateUpdateDocumentRequest
@@ -294,10 +298,15 @@ mkApplication = mkApplicationWithAuth defaultAuthConfig
 -- 1 HTTP リクエスト単位で単一の SQLite 接続を遅延初期化・共有 ('withRequestStorage') し、
 -- 認証とハンドラ・スライディングセッション延長間での多重 open/close を解消する。
 mkApplicationWithAuth :: AuthConfig -> StorageConfig -> Wai.Application
-mkApplicationWithAuth = mkApplicationWithAuthAndPeer Nothing
+mkApplicationWithAuth = mkApplicationWithAuthAndVersion emptySystemVersionInfo
 
-mkApplicationWithAuthAndPeer :: Maybe Text -> AuthConfig -> StorageConfig -> Wai.Application
-mkApplicationWithAuthAndPeer mCgiRemoteAddr authCfg storageCfg =
+-- | 指定した 'SystemVersionInfo'・'AuthConfig'・'StorageConfig' を用いて
+-- WAI / Servant アプリケーションを構築する。
+mkApplicationWithAuthAndVersion :: SystemVersionInfo -> AuthConfig -> StorageConfig -> Wai.Application
+mkApplicationWithAuthAndVersion = mkApplicationWithAuthPeerAndVersion Nothing
+
+mkApplicationWithAuthPeerAndVersion :: Maybe Text -> SystemVersionInfo -> AuthConfig -> StorageConfig -> Wai.Application
+mkApplicationWithAuthPeerAndVersion mCgiRemoteAddr versionInfo authCfg storageCfg =
     normalizeRequestSecurityMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies mCgiRemoteAddr
         . apiSecurityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
         . noStoreCacheMiddleware
@@ -346,7 +355,7 @@ mkApplicationWithAuthAndPeer mCgiRemoteAddr authCfg storageCfg =
                             :. csrfSessionAuthHandlerWithRunner authCfg storageRunner extendedCookieRef authUserIdRef
                             :. EmptyContext
                         )
-                        (serverHandlers authCfg storageRunner authUserIdRef)
+                        (serverHandlers versionInfo authCfg storageRunner authUserIdRef)
                 servantApp req respondWithAuthMeta
 
 -- | 既定の 'defaultAuthConfig' を用いた Warp 開発・スタンドアロン運用向け WAI アプリケーションを構築する。
@@ -356,18 +365,23 @@ mkWarpApplication mDir = mkWarpApplicationWithAuth mDir defaultAuthConfig
 
 -- | 指定した 'AuthConfig' を用いた Warp 開発・スタンドアロン運用向け WAI アプリケーションを構築する。
 mkWarpApplicationWithAuth :: Maybe OsPath -> AuthConfig -> StorageConfig -> Wai.Application
-mkWarpApplicationWithAuth Nothing authCfg storageCfg =
-    mkApplicationWithAuth authCfg storageCfg
-mkWarpApplicationWithAuth (Just dir) authCfg storageCfg =
+mkWarpApplicationWithAuth mDir = mkWarpApplicationWithAuthAndVersion mDir emptySystemVersionInfo
+
+-- | 指定した 'SystemVersionInfo' および 'AuthConfig' を用いた Warp 運用向け WAI アプリケーションを構築する。
+mkWarpApplicationWithAuthAndVersion :: Maybe OsPath -> SystemVersionInfo -> AuthConfig -> StorageConfig -> Wai.Application
+mkWarpApplicationWithAuthAndVersion Nothing versionInfo authCfg storageCfg =
+    mkApplicationWithAuthAndVersion versionInfo authCfg storageCfg
+mkWarpApplicationWithAuthAndVersion (Just dir) versionInfo authCfg storageCfg =
     normalizeRequestSecurityMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies Nothing
         . securityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
-        $ staticFilesMiddleware dir (mkApplicationWithAuth authCfg storageCfg)
+        $ staticFilesMiddleware dir (mkApplicationWithAuthAndVersion versionInfo authCfg storageCfg)
 
 -- | CGI 環境 (@SCRIPT_NAME@ による @/api@ マウント差分および @HTTPS@ / @REMOTE_ADDR@ 環境変数の吸収を含む) 向けの
 -- WAI アプリケーションを構築する。
 mkCgiApplication :: CgiConfig -> Wai.Application
 mkCgiApplication cgiCfg =
-    cgiRequestMiddleware cgiCfg.scriptName cgiCfg.isHttps (mkApplicationWithAuthAndPeer cgiCfg.remoteAddr cgiCfg.auth cgiCfg.storage)
+    cgiRequestMiddleware cgiCfg.scriptName cgiCfg.isHttps
+        (mkApplicationWithAuthPeerAndVersion cgiCfg.remoteAddr cgiCfg.versionInfo cgiCfg.auth cgiCfg.storage)
 
 -- | CGI 起動時の設定エラー発生時に、クライアントへ内部詳細を漏らさず
 -- 構造化 JSON の HTTP 500 レスポンスを返すフォールバックアプリケーション。
@@ -611,9 +625,10 @@ jsonErrorResponse status apiErr =
         [(Http.hContentType, jsonContentType)]
         (Aeson.encode apiErr)
 
-serverHandlers :: AuthConfig -> StorageRunner -> IORef (Maybe UserId) -> Server TamaTsuzuraApi
-serverHandlers authCfg storageRunner authUserIdRef =
+serverHandlers :: SystemVersionInfo -> AuthConfig -> StorageRunner -> IORef (Maybe UserId) -> Server TamaTsuzuraApi
+serverHandlers versionInfo authCfg storageRunner authUserIdRef =
     handleHealth authCfg storageRunner
+        :<|> handleSystemVersion versionInfo
         :<|> authHandlers authCfg storageRunner authUserIdRef
         :<|> documentsHandlers storageRunner
         :<|> handleListTags storageRunner
@@ -662,6 +677,9 @@ handleHealth authCfg storageRunner = do
         { status              = healthOk.status
         , registrationEnabled = authCfg.registrationPolicy == RegistrationOpen
         }
+
+handleSystemVersion :: SystemVersionInfo -> SessionAuthContext -> Handler SystemVersionInfo
+handleSystemVersion versionInfo _authCtx = pure versionInfo
 
 handleRegister ::
        AuthConfig
