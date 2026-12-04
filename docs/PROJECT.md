@@ -64,7 +64,7 @@ M0〜M40 完了済み。現在は **M41: エディタ内サブパネル群（検
 
 ## 次のタスク（M41）
 
-- [ ] Phase 1: エディタ内 4 サブパネルのコンパクト UI・CSS 実装と単体テスト
+- [x] Phase 1: エディタ内 4 サブパネルのコンパクト UI・CSS 実装と単体テスト
 - [ ] Phase 2: Playwright E2E 検証・ドキュメント同期・完了アーカイブ
 
 ※ 先送り課題は [project/backlog.md](./project/backlog.md)、完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md) を参照。
