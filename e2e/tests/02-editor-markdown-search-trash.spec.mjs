@@ -161,6 +161,13 @@ test.describe('MT-4 / MT-13 / MT-21 / MT-22 / MT-30 / MT-35 / MT-36: Editor, Mar
 
     // Return to list on mobile and verify filter selects fit within 390px
     await page.locator('.tt-editor-toolbar').getByRole('button', { name: '一覧へ' }).click();
+    const filterToggle = page.locator('.tt-filter-toggle-btn');
+    if (await filterToggle.isVisible().catch(() => false)) {
+      if ((await filterToggle.getAttribute('aria-expanded')) === 'false') {
+        await filterToggle.click();
+      }
+    }
+    await expect(page.locator('.tt-filter-selects')).toBeVisible();
     const overflowPx = await page.evaluate(() => {
       const el = document.querySelector('.tt-filter-selects');
       if (!el) return 0;
