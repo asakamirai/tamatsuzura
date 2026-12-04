@@ -28,6 +28,19 @@ module TamaTsuzura.Client.Ffi
     , resumeNoticeTimer
     , cancelNoticeTimer
     , noticeEventsSub
+      -- * ビルド・デプロイ診断・Service Worker 稼働状態 JSFFI
+    , ClientBuildInfo(..)
+    , emptyClientBuildInfo
+    , decodeClientBuildInfoJson
+    , ServiceWorkerStatus(..)
+    , emptyServiceWorkerStatus
+    , decodeServiceWorkerStatusJson
+    , SwUpdateOutcome(..)
+    , SwUpdateCheckResult(..)
+    , decodeSwUpdateCheckResultJson
+    , readClientBuildInfo
+    , readServiceWorkerStatus
+    , checkServiceWorkerUpdate
     ) where
 
 import           Data.Aeson            (FromJSON(..), ToJSON(..))
@@ -255,6 +268,18 @@ foreign import javascript unsafe
 foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraToast && typeof globalThis.__tamatsuzuraToast.subscribe === 'function') { globalThis.__tamatsuzuraToast.subscribe($1); }"
     jsSubscribeNoticeExpired :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { try { if (globalThis.__tamatsuzuraDiagnostics && typeof globalThis.__tamatsuzuraDiagnostics.readClientBuildInfoJson === 'function') { return globalThis.__tamatsuzuraDiagnostics.readClientBuildInfoJson(); } } catch (_err) {} return '{}'; })()"
+    jsReadClientBuildInfoJson :: IO JSVal
+
+foreign import javascript safe
+    "(async () => { try { if (globalThis.__tamatsuzuraDiagnostics && typeof globalThis.__tamatsuzuraDiagnostics.readServiceWorkerStatusJson === 'function') { return await globalThis.__tamatsuzuraDiagnostics.readServiceWorkerStatusJson(); } } catch (_err) {} return '{}'; })()"
+    jsReadServiceWorkerStatusJson :: IO JSVal
+
+foreign import javascript safe
+    "(async () => { try { if (globalThis.__tamatsuzuraDiagnostics && typeof globalThis.__tamatsuzuraDiagnostics.checkServiceWorkerUpdateJson === 'function') { return await globalThis.__tamatsuzuraDiagnostics.checkServiceWorkerUpdateJson(); } return '{\"outcome\":\"unsupported\"}'; } catch (err) { const msg = err && err.message ? String(err.message) : String(err || 'Service Worker update check failed'); return JSON.stringify({ outcome: 'error', detail: msg }); } })()"
+    jsCheckServiceWorkerUpdateJson :: IO JSVal
 #endif
 
 -- | ブラウザの Fetch API 経由で生 HTTP リクエストを実行する。
@@ -428,4 +453,203 @@ noticeEventsSub toAction sink _getModel = do
     jsSubscribeNoticeExpired cb
 #else
 noticeEventsSub _toAction _sink _getModel = pure ()
+#endif
+
+-- | HTML @\<meta\>@ タグから読み取ったクライアント側のビルド・デプロイ・SW キャッシュ世代情報。
+data ClientBuildInfo = ClientBuildInfo
+    { commit       :: !(Maybe Text)
+      -- ^ ビルド時の Git 短縮コミットハッシュ
+    , commitDate   :: !(Maybe Text)
+      -- ^ 最終コミット日時 (ISO 8601)
+    , builtAt      :: !(Maybe Text)
+      -- ^ クライアントビルド日時 (UTC ISO 8601)
+    , cacheVersion :: !(Maybe Text)
+      -- ^ @sw.js@ と一致する 12 桁アセットハッシュ世代
+    , deployedAt   :: !(Maybe Text)
+      -- ^ @setup.sh@ が埋め込んだデプロイ日時 (UTC ISO 8601、ローカル起動時は @Nothing@)
+    } deriving (Eq, Show)
+
+instance FromJSON ClientBuildInfo where
+    parseJSON = Aeson.withObject "ClientBuildInfo" $ \ obj -> do
+        mCommit       <- obj Aeson..:? "commit"
+        mCommitDate   <- obj Aeson..:? "commitDate"
+        mBuiltAt      <- obj Aeson..:? "builtAt"
+        mCacheVersion <- obj Aeson..:? "cacheVersion"
+        mDeployedAt   <- obj Aeson..:? "deployedAt"
+        pure ClientBuildInfo
+            { commit       = normalizeOptionalMeta mCommit
+            , commitDate   = normalizeOptionalMeta mCommitDate
+            , builtAt      = normalizeOptionalMeta mBuiltAt
+            , cacheVersion = normalizeOptionalMeta mCacheVersion
+            , deployedAt   = normalizeOptionalMeta mDeployedAt
+            }
+
+-- | 全項目未設定の 'ClientBuildInfo'。
+emptyClientBuildInfo :: ClientBuildInfo
+emptyClientBuildInfo = ClientBuildInfo
+    { commit       = Nothing
+    , commitDate   = Nothing
+    , builtAt      = Nothing
+    , cacheVersion = Nothing
+    , deployedAt   = Nothing
+    }
+
+-- | JS 診断ブリッジが返した JSON 文字列から 'ClientBuildInfo' を純粋にデコードする。
+decodeClientBuildInfoJson :: Text -> ClientBuildInfo
+decodeClientBuildInfoJson rawJson =
+    case Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson) of
+        Left _     -> emptyClientBuildInfo
+        Right info -> info
+
+-- | ブラウザの Service Worker 登録・制御・キャッシュ稼働状態。
+data ServiceWorkerStatus = ServiceWorkerStatus
+    { supported           :: !Bool
+      -- ^ ブラウザおよびセキュアコンテキストが Service Worker に対応しているか
+    , registered          :: !Bool
+      -- ^ 対象スコープの Service Worker が登録済みか
+    , scope               :: !(Maybe Text)
+      -- ^ 登録済み Service Worker のスコープ URL
+    , hasController       :: !Bool
+      -- ^ 現在のページが Service Worker によって制御されているか
+    , hasWaitingUpdate    :: !Bool
+      -- ^ 適用待ち (@waiting@) の新しい Service Worker があるか
+    , hasInstallingUpdate :: !Bool
+      -- ^ インストール中 (@installing@) の新しい Service Worker があるか
+    , cacheNames          :: ![Text]
+      -- ^ 利用中の App Shell Cache Storage 名一覧
+    } deriving (Eq, Show)
+
+instance FromJSON ServiceWorkerStatus where
+    parseJSON = Aeson.withObject "ServiceWorkerStatus" $ \ obj ->
+        ServiceWorkerStatus
+            <$> obj Aeson..:? "supported" Aeson..!= False
+            <*> obj Aeson..:? "registered" Aeson..!= False
+            <*> (normalizeOptionalMeta <$> obj Aeson..:? "scope")
+            <*> obj Aeson..:? "hasController" Aeson..!= False
+            <*> obj Aeson..:? "hasWaitingUpdate" Aeson..!= False
+            <*> obj Aeson..:? "hasInstallingUpdate" Aeson..!= False
+            <*> obj Aeson..:? "cacheNames" Aeson..!= []
+
+-- | 未対応・未登録状態の 'ServiceWorkerStatus'。
+emptyServiceWorkerStatus :: ServiceWorkerStatus
+emptyServiceWorkerStatus = ServiceWorkerStatus
+    { supported           = False
+    , registered          = False
+    , scope               = Nothing
+    , hasController       = False
+    , hasWaitingUpdate    = False
+    , hasInstallingUpdate = False
+    , cacheNames          = []
+    }
+
+-- | JS 診断ブリッジが返した JSON 文字列から 'ServiceWorkerStatus' を純粋にデコードする。
+decodeServiceWorkerStatusJson :: Text -> ServiceWorkerStatus
+decodeServiceWorkerStatusJson rawJson =
+    case Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson) of
+        Left _   -> emptyServiceWorkerStatus
+        Right st -> st
+
+-- | 手動 Service Worker 更新確認 (@registration.update()@) の結果分類。
+data SwUpdateOutcome
+    = SwUpdateUpToDate
+      -- ^ 更新確認が完了し、現在のバージョンが最新だった
+    | SwUpdateAvailable
+      -- ^ 新しい Service Worker の待機中またはインストール中を検知した
+    | SwUpdateOffline
+      -- ^ オフラインのため更新確認を実行できなかった
+    | SwUpdateNotRegistered
+      -- ^ Service Worker が未登録だった
+    | SwUpdateUnsupported
+      -- ^ ブラウザまたは非セキュアコンテキストのため Service Worker が利用不可
+    | SwUpdateFailed !Text
+      -- ^ @registration.update()@ 実行時にエラーが発生した (例: @SecurityError@ / ネットワーク障害)
+    deriving (Eq, Show)
+
+-- | 手動 Service Worker 更新確認の実行結果と更新後の稼働状態スナップショット。
+data SwUpdateCheckResult = SwUpdateCheckResult
+    { outcome :: !SwUpdateOutcome
+      -- ^ 更新確認の判定結果
+    , status  :: !ServiceWorkerStatus
+      -- ^ 更新確認後に再取得した Service Worker 状態
+    } deriving (Eq, Show)
+
+data RawSwUpdateCheckPayload = RawSwUpdateCheckPayload
+    { outcome :: !Text
+    , detail  :: !(Maybe Text)
+    , status  :: !(Maybe ServiceWorkerStatus)
+    }
+
+instance FromJSON RawSwUpdateCheckPayload where
+    parseJSON = Aeson.withObject "RawSwUpdateCheckPayload" $ \ obj ->
+        RawSwUpdateCheckPayload
+            <$> obj Aeson..:? "outcome" Aeson..!= "error"
+            <*> (normalizeOptionalMeta <$> obj Aeson..:? "detail")
+            <*> obj Aeson..:? "status"
+
+-- | JS 診断ブリッジが返した JSON 文字列から 'SwUpdateCheckResult' を純粋にデコードする。
+decodeSwUpdateCheckResultJson :: Text -> SwUpdateCheckResult
+decodeSwUpdateCheckResultJson rawJson =
+    case eRaw of
+        Left parseErr -> SwUpdateCheckResult
+            { outcome = SwUpdateFailed ("Malformed SW update response: " <> Txt.pack parseErr)
+            , status  = emptyServiceWorkerStatus
+            }
+        Right raw -> SwUpdateCheckResult
+            { outcome = parseOutcome raw.outcome raw.detail
+            , status  = fromMaybe emptyServiceWorkerStatus raw.status
+            }
+  where
+    eRaw :: Either String RawSwUpdateCheckPayload
+    eRaw = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
+
+    parseOutcome :: Text -> Maybe Text -> SwUpdateOutcome
+    parseOutcome tag mDetail = case tag of
+        "up_to_date"       -> SwUpdateUpToDate
+        "update_available" -> SwUpdateAvailable
+        "offline"          -> SwUpdateOffline
+        "not_registered"   -> SwUpdateNotRegistered
+        "unsupported"      -> SwUpdateUnsupported
+        _                  -> SwUpdateFailed (fromMaybe "Service Worker update check failed" mDetail)
+
+normalizeOptionalMeta :: Maybe Text -> Maybe Text
+normalizeOptionalMeta Nothing    = Nothing
+normalizeOptionalMeta (Just raw) =
+    let trimmed :: Text
+        trimmed = Txt.strip raw
+    in  if Txt.null trimmed then Nothing else Just trimmed
+
+-- | HTML @\<meta\>@ タグからクライアント側のビルド・デプロイ情報を読み取る。
+readClientBuildInfo :: IO ClientBuildInfo
+#ifdef WASM
+readClientBuildInfo = do
+    rawVal  <- jsReadClientBuildInfoJson
+    mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+    pure (maybe emptyClientBuildInfo decodeClientBuildInfoJson mRawTxt)
+#else
+readClientBuildInfo = pure emptyClientBuildInfo
+#endif
+
+-- | ブラウザの Service Worker 稼働状態およびキャッシュ名一覧を取得する。
+readServiceWorkerStatus :: IO ServiceWorkerStatus
+#ifdef WASM
+readServiceWorkerStatus = do
+    rawVal  <- jsReadServiceWorkerStatusJson
+    mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+    pure (maybe emptyServiceWorkerStatus decodeServiceWorkerStatusJson mRawTxt)
+#else
+readServiceWorkerStatus = pure emptyServiceWorkerStatus
+#endif
+
+-- | 手動で @registration.update()@ を実行して Service Worker 更新を確認する。
+checkServiceWorkerUpdate :: IO SwUpdateCheckResult
+#ifdef WASM
+checkServiceWorkerUpdate = do
+    rawVal  <- jsCheckServiceWorkerUpdateJson
+    mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+    pure $ case mRawTxt of
+        Nothing     -> SwUpdateCheckResult { outcome = SwUpdateUnsupported, status = emptyServiceWorkerStatus }
+        Just rawTxt -> decodeSwUpdateCheckResultJson rawTxt
+#else
+checkServiceWorkerUpdate =
+    pure SwUpdateCheckResult { outcome = SwUpdateUnsupported, status = emptyServiceWorkerStatus }
 #endif

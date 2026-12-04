@@ -3247,12 +3247,221 @@ class TamaTsuzuraToastBridge {
   }
 }
 
+const SHELL_CACHE_PREFIX = "tamatsuzura-shell-";
+
+function readMetaContent(doc, name) {
+  if (!doc || typeof doc.querySelector !== "function") {
+    return null;
+  }
+  const el = doc.querySelector(`meta[name="${name}"]`);
+  if (!el || typeof el.getAttribute !== "function") {
+    return null;
+  }
+  const raw = el.getAttribute("content");
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function readClientBuildInfoObject(doc = typeof document !== "undefined" ? document : null) {
+  return {
+    commit: readMetaContent(doc, "tamatsuzura-client-commit"),
+    commitDate: readMetaContent(doc, "tamatsuzura-client-commit-date"),
+    builtAt: readMetaContent(doc, "tamatsuzura-client-built-at"),
+    cacheVersion: readMetaContent(doc, "tamatsuzura-cache-version"),
+    deployedAt: readMetaContent(doc, "tamatsuzura-deployed-at"),
+  };
+}
+
+function getServiceWorkerContainerSafe(nav) {
+  if (!nav) {
+    return null;
+  }
+  try {
+    if (!("serviceWorker" in nav)) {
+      return null;
+    }
+    return nav.serviceWorker || null;
+  } catch (_err) {
+    // Restricted privacy / sandboxed iframe contexts may throw SecurityError when accessing navigator.serviceWorker
+    return null;
+  }
+}
+
+async function resolveCurrentSwRegistration(swContainer, swHook, derivedAppBase) {
+  if (swHook && typeof swHook.getRegistration === "function") {
+    try {
+      const reg = swHook.getRegistration();
+      if (reg) {
+        return reg;
+      }
+    } catch (_err) {
+      // Fallback to navigator.serviceWorker.getRegistration
+    }
+  }
+  if (!swContainer || typeof swContainer.getRegistration !== "function") {
+    return null;
+  }
+  try {
+    const scopeHint = typeof derivedAppBase === "string" && derivedAppBase.length > 0 ? derivedAppBase : undefined;
+    const reg = scopeHint
+      ? await swContainer.getRegistration(scopeHint)
+      : await swContainer.getRegistration();
+    return reg || null;
+  } catch (_err) {
+    return null;
+  }
+}
+
+async function readShellCacheNames(cachesObj) {
+  if (!cachesObj || typeof cachesObj.keys !== "function") {
+    return [];
+  }
+  try {
+    const keys = await cachesObj.keys();
+    if (!Array.isArray(keys)) {
+      return [];
+    }
+    return keys
+      .filter((key) => typeof key === "string" && key.startsWith(SHELL_CACHE_PREFIX))
+      .sort();
+  } catch (_err) {
+    return [];
+  }
+}
+
+async function readServiceWorkerStatusObject(env = {}) {
+  const nav = env.nav !== undefined ? env.nav : typeof navigator !== "undefined" ? navigator : null;
+  const win = env.win !== undefined ? env.win : typeof window !== "undefined" ? window : null;
+  const cachesObj = env.cachesObj !== undefined ? env.cachesObj : typeof caches !== "undefined" ? caches : null;
+  const swHook = env.swHook !== undefined ? env.swHook : typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraSw : null;
+  const derivedAppBase =
+    env.derivedAppBase !== undefined
+      ? env.derivedAppBase
+      : typeof globalThis !== "undefined"
+        ? globalThis.__TAMATSUZURA_DERIVED_APP_BASE__
+        : "";
+
+  let isSecure = true;
+  try {
+    isSecure = !win || win.isSecureContext !== false;
+  } catch (_err) {
+    isSecure = false;
+  }
+  const swContainer = isSecure ? getServiceWorkerContainerSafe(nav) : null;
+  if (!swContainer) {
+    return {
+      supported: false,
+      registered: false,
+      scope: null,
+      hasController: false,
+      hasWaitingUpdate: false,
+      hasInstallingUpdate: false,
+      cacheNames: [],
+    };
+  }
+  const [registration, cacheNames] = await Promise.all([
+    resolveCurrentSwRegistration(swContainer, swHook, derivedAppBase),
+    readShellCacheNames(cachesObj),
+  ]);
+  let hasController = false;
+  try {
+    hasController = Boolean(swContainer.controller);
+  } catch (_err) {
+    hasController = false;
+  }
+  return {
+    supported: true,
+    registered: Boolean(registration),
+    scope: registration && typeof registration.scope === "string" ? registration.scope : null,
+    hasController,
+    hasWaitingUpdate: Boolean(registration && registration.waiting),
+    hasInstallingUpdate: Boolean(registration && registration.installing),
+    cacheNames,
+  };
+}
+
+async function checkServiceWorkerUpdateObject(env = {}) {
+  const nav = env.nav !== undefined ? env.nav : typeof navigator !== "undefined" ? navigator : null;
+  const swHook = env.swHook !== undefined ? env.swHook : typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraSw : null;
+  const derivedAppBase =
+    env.derivedAppBase !== undefined
+      ? env.derivedAppBase
+      : typeof globalThis !== "undefined"
+        ? globalThis.__TAMATSUZURA_DERIVED_APP_BASE__
+        : "";
+
+  const initialStatus = await readServiceWorkerStatusObject(env);
+  if (!initialStatus.supported) {
+    return { outcome: "unsupported", detail: null, status: initialStatus };
+  }
+  if (nav && nav.onLine === false) {
+    return { outcome: "offline", detail: null, status: initialStatus };
+  }
+  const swContainer = getServiceWorkerContainerSafe(nav);
+  const registration = await resolveCurrentSwRegistration(swContainer, swHook, derivedAppBase);
+  if (!registration || typeof registration.update !== "function") {
+    return { outcome: "not_registered", detail: null, status: initialStatus };
+  }
+  try {
+    await registration.update();
+    const updatedStatus = await readServiceWorkerStatusObject(env);
+    if (updatedStatus.hasWaitingUpdate || updatedStatus.hasInstallingUpdate) {
+      if (updatedStatus.hasWaitingUpdate && swHook && typeof swHook.presentWaitingUpdate === "function") {
+        try {
+          swHook.presentWaitingUpdate();
+        } catch (_err) {
+          // Non-fatal: update status is still returned to the modal
+        }
+      }
+      return { outcome: "update_available", detail: null, status: updatedStatus };
+    }
+    return { outcome: "up_to_date", detail: null, status: updatedStatus };
+  } catch (err) {
+    const detail = err && err.message ? String(err.message) : String(err || "Service Worker update check failed");
+    const afterErrStatus = await readServiceWorkerStatusObject(env);
+    return { outcome: "error", detail, status: afterErrStatus };
+  }
+}
+
+class TamaTsuzuraDiagnosticsBridge {
+  readClientBuildInfoJson() {
+    try {
+      return JSON.stringify(readClientBuildInfoObject());
+    } catch (_err) {
+      return "{}";
+    }
+  }
+
+  async readServiceWorkerStatusJson() {
+    try {
+      const status = await readServiceWorkerStatusObject();
+      return JSON.stringify(status);
+    } catch (_err) {
+      return "{}";
+    }
+  }
+
+  async checkServiceWorkerUpdateJson() {
+    try {
+      const result = await checkServiceWorkerUpdateObject();
+      return JSON.stringify(result);
+    } catch (err) {
+      const detail = err && err.message ? String(err.message) : String(err || "Service Worker update check failed");
+      return JSON.stringify({ outcome: "error", detail });
+    }
+  }
+}
+
 globalThis.__tamatsuzuraStorage = new TamaTsuzuraDraftStorageBridge();
 globalThis.__tamatsuzuraFiles = new TamaTsuzuraFileTransferBridge();
 globalThis.__tamatsuzuraOffline = new TamaTsuzuraOfflineStoreBridge({
   draftStorageBridge: globalThis.__tamatsuzuraStorage,
 });
 globalThis.__tamatsuzuraToast = new TamaTsuzuraToastBridge();
+globalThis.__tamatsuzuraDiagnostics = new TamaTsuzuraDiagnosticsBridge();
 
 export {
   AUTH_PROFILE_KEY,
@@ -3265,16 +3474,21 @@ export {
   DRAFTS_STORE,
   MIN_TOAST_RESUME_MS,
   PENDING_SAVES_STORE,
+  SHELL_CACHE_PREFIX,
   SYNC_CONFLICTS_STORE,
+  TamaTsuzuraDiagnosticsBridge,
   TamaTsuzuraDraftStorageBridge,
   TamaTsuzuraOfflineStoreBridge,
   TamaTsuzuraToastBridge,
   USER_EXT_PREFS_STORE,
+  checkServiceWorkerUpdateObject,
   classifyDocumentLinkClick,
   compositeDocKey,
   handleDocumentListLinkClick,
   normalizeCompositeStoreRecord,
   openTamatsuzuraDb,
+  readClientBuildInfoObject,
+  readServiceWorkerStatusObject,
   resetSharedDbStateForTest,
   shouldDismissToastOnEscape,
   upgradeTamatsuzuraDb,

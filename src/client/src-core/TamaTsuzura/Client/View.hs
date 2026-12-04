@@ -9,6 +9,7 @@ module TamaTsuzura.Client.View
     , displayUserLabel
     , formatUtcTimestamp
     , formatLocalTimestamp
+    , formatIsoTimestampLocal
     , formatSearchMatchCounter
     ) where
 
@@ -20,7 +21,8 @@ import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           Data.Time.Clock                 (UTCTime)
 import           Data.Time.Format                (defaultTimeLocale, formatTime)
-import           Data.Time.LocalTime             (minutesToTimeZone, utcToZonedTime)
+import           Data.Time.Format.ISO8601        (iso8601ParseM)
+import           Data.Time.LocalTime             (ZonedTime, minutesToTimeZone, utcToZonedTime, zonedTimeToUTC)
 import           Miso                            (Attribute, Checked(..), View, boolProp, text, textProp)
 import qualified Miso.Html.Element               as H
 import qualified Miso.Html.Event                 as HE
@@ -50,12 +52,16 @@ import           TamaTsuzura.Client.App
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
     , SearchPanelState(..)
+    , ServerVersionLoadState(..)
     , ShortcutEditorOp(..)
     , ShortcutEditorState(..)
     , StatusNotice(..)
     , TagSuggestionItem(..)
+    , VersionComparison(..)
+    , VersionInfoModalState(..)
     , buildFolderSuggestionItems
     , buildTagSuggestionItems
+    , compareClientAndServerVersion
     , currentAuthSession
     , defaultRevBodyDisplayLimit
     , hasActiveFilters
@@ -71,6 +77,11 @@ import           TamaTsuzura.Client.EditorBridge
     , InlineFormatKind(..)
     , ListFormatKind(..)
     )
+import           TamaTsuzura.Client.Ffi
+    ( ClientBuildInfo(..)
+    , ServiceWorkerStatus(..)
+    , SwUpdateOutcome(..)
+    )
 import           TamaTsuzura.Client.FileTransfer
     ( ExportBoutenOption(..)
     , ExportConversionOptions(..)
@@ -79,6 +90,7 @@ import           TamaTsuzura.Client.FileTransfer
 import           TamaTsuzura.Client.I18n
     ( ShortcutUiMessages(..)
     , UiMessages(..)
+    , VersionUiMessages(..)
     , formatDocumentFormat
     , formatExtensionCategory
     , localizeCommandDescription
@@ -123,6 +135,7 @@ import           TamaTsuzura.Client.Shortcuts
 import           TamaTsuzura.Common.Api
     ( DocumentSortOrder(..)
     , DocumentStatusFilter(..)
+    , SystemVersionInfo(..)
     , defaultDocumentSortOrder
     , parseDocumentSortOrder
     )
@@ -405,6 +418,14 @@ viewDisplaySettingsBar msgs ds =
                 , toolbarPosBtn ToolbarBottomRight msgs.displayToolbarBottomRight msgs.displayToolbarBottomRightFull
                 , toolbarPosBtn ToolbarBottomLeft  msgs.displayToolbarBottomLeft  msgs.displayToolbarBottomLeftFull
                 ]
+            ]
+        , H.div_ [ HP.class_ "tt-display-setting-group tt-display-version-group" ]
+            [ H.button_
+                [ HP.type_ "button"
+                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-version-trigger-btn"
+                , HE.onClick OpenVersionInfoModal
+                ]
+                [ text (ms msgs.versionUi.actionOpenVersionInfo) ]
             ]
         ]
   where
@@ -2913,15 +2934,24 @@ viewExtensionQuickActions msgs state readOnly enabledCommands isExpanded =
             [ text (ms (localizeCommandLabel msgs entry.metadata.extensionId cmd)) ]
 
 viewModals :: UiMessages -> ClientState -> View () () ClientState ClientAction
-viewModals msgs state = case state.authState of
-    AuthAuthenticated{} -> modalsBody
-    AuthOfflineCached{} -> modalsBody
-    _                   -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+viewModals msgs state =
+    H.div_ [ HP.class_ "tt-modals" ]
+        ( authModals
+            <> [ if state.versionInfo.modalOpen
+                    then viewVersionInfoModal msgs state
+                    else H.div_ [ HP.class_ "tt-slot-empty" ] []
+               ]
+        )
   where
-    modalsBody :: View () () ClientState ClientAction
-    modalsBody =
-        H.div_ [ HP.class_ "tt-modals" ]
-            [ case state.pendingNavigation of
+    authModals :: [View () () ClientState ClientAction]
+    authModals = case state.authState of
+        AuthAuthenticated{} -> workspaceModals
+        AuthOfflineCached{} -> workspaceModals
+        _                   -> []
+
+    workspaceModals :: [View () () ClientState ClientAction]
+    workspaceModals =
+        [ case state.pendingNavigation of
                 Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 Just NavLogout ->
                     let hasPendingOrConflicts :: Bool
@@ -3061,6 +3091,190 @@ viewModals msgs state = case state.authState of
             , if state.shortcutsModalOpen
                 then viewShortcutsHelpModal msgs state
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
+        ]
+
+viewVersionInfoModal ::
+       UiMessages
+    -> ClientState
+    -> View () () ClientState ClientAction
+viewVersionInfoModal msgs state =
+    let vui :: VersionUiMessages
+        vui = msgs.versionUi
+
+        vi :: VersionInfoModalState
+        vi = state.versionInfo
+
+        clientInfo :: ClientBuildInfo
+        clientInfo = vi.clientBuildInfo
+
+        sw :: ServiceWorkerStatus
+        sw = vi.swStatus
+
+        tzOffset :: Int
+        tzOffset = state.tzOffsetMinutes
+
+        renderField :: Text -> Maybe Text -> Bool -> View () () ClientState ClientAction
+        renderField labelTxt mVal isIsoTime =
+            let (displayTxt, titleAttrs) = case mVal of
+                    Nothing -> (vui.versionValueUnknown, [])
+                    Just raw
+                        | isIsoTime ->
+                            let formatted :: Text
+                                formatted = formatIsoTimestampLocal tzOffset raw
+                            in  (formatted, [ HP.title_ (ms raw) ])
+                        | otherwise -> (raw, [])
+            in  H.div_ [ HP.class_ "tt-version-row" ]
+                    [ H.dt_ [ HP.class_ "tt-version-label" ] [ text (ms labelTxt) ]
+                    , H.dd_ ([ HP.class_ "tt-version-value" ] <> titleAttrs) [ text (ms displayTxt) ]
+                    ]
+
+        comparisonBanner :: View () () ClientState ClientAction
+        comparisonBanner = case vi.serverState of
+            ServerVersionLoaded srv -> case compareClientAndServerVersion clientInfo srv of
+                VersionNotComparable -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+                VersionMatch ->
+                    H.div_ [ HP.class_ "tt-version-status-box tt-version-status-match", HP.role_ "status" ]
+                        [ text (ms vui.versionMatchBadge) ]
+                VersionMismatchCommit ->
+                    H.div_ [ HP.class_ "tt-version-status-box tt-version-status-mismatch", HP.role_ "alert" ]
+                        [ text (ms vui.versionMismatchCommitWarn) ]
+                VersionMismatchDeploy ->
+                    H.div_ [ HP.class_ "tt-version-status-box tt-version-status-mismatch", HP.role_ "alert" ]
+                        [ text (ms vui.versionMismatchDeployWarn) ]
+                VersionMismatchBoth ->
+                    H.div_ [ HP.class_ "tt-version-status-box tt-version-status-mismatch", HP.role_ "alert" ]
+                        [ text (ms vui.versionMismatchBothWarn) ]
+            _ -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+
+        serverSectionBody :: [View () () ClientState ClientAction]
+        serverSectionBody = case vi.serverState of
+            ServerVersionIdle ->
+                [ H.p_ [ HP.class_ "tt-version-note" ] [ text (ms vui.versionServerLoading) ] ]
+            ServerVersionLoading ->
+                [ H.p_ [ HP.class_ "tt-version-note", HP.role_ "status" ] [ text (ms vui.versionServerLoading) ] ]
+            ServerVersionUnauthenticated ->
+                [ H.p_ [ HP.class_ "tt-version-note" ] [ text (ms vui.versionServerUnauthenticated) ] ]
+            ServerVersionOffline ->
+                [ H.p_ [ HP.class_ "tt-version-note" ] [ text (ms vui.versionServerOffline) ] ]
+            ServerVersionError errTxt ->
+                [ H.p_ [ HP.class_ "tt-version-note tt-version-error", HP.role_ "alert" ]
+                    [ text (ms (vui.versionServerErrorPrefix <> errTxt)) ]
+                ]
+            ServerVersionLoaded srv ->
+                [ H.dl_ [ HP.class_ "tt-version-dl" ]
+                    [ renderField vui.versionFieldCommit     srv.commit     False
+                    , renderField vui.versionFieldCommitDate srv.commitDate True
+                    , renderField vui.versionFieldBuiltAt    srv.builtAt    True
+                    , renderField vui.versionFieldDeployedAt srv.deployedAt True
+                    ]
+                ]
+
+        swStateLabel :: Text
+        swStateLabel
+            | not sw.supported  = vui.versionSwStateUnsupported
+            | not sw.registered = vui.versionSwStateNotRegistered
+            | sw.hasController  = vui.versionSwStateActive
+            | otherwise         = vui.versionSwStateRegistered
+
+        swPendingLabel :: Text
+        swPendingLabel
+            | sw.hasWaitingUpdate    = vui.versionSwPendingWaiting
+            | sw.hasInstallingUpdate = vui.versionSwPendingInstalling
+            | otherwise              = vui.versionSwPendingNone
+
+        swCachesView :: View () () ClientState ClientAction
+        swCachesView =
+            if null sw.cacheNames
+                then H.dd_ [ HP.class_ "tt-version-value" ] [ text (ms vui.versionSwCachesNone) ]
+                else H.dd_ [ HP.class_ "tt-version-value" ]
+                    [ H.ul_ [ HP.class_ "tt-version-cache-list" ]
+                        [ H.li_ [] [ H.code_ [] [ text (ms cname) ] ]
+                        | cname <- sw.cacheNames
+                        ]
+                    ]
+
+        swOutcomeView :: View () () ClientState ClientAction
+        swOutcomeView = case vi.swCheckOutcome of
+            Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+            Just outcome ->
+                let outcomeStyle :: (Text, Text, Text)
+                    outcomeStyle = case outcome of
+                        SwUpdateUpToDate ->
+                            ("tt-version-sw-outcome tt-version-sw-outcome-ok", vui.versionSwCheckUpToDate, "status")
+                        SwUpdateAvailable ->
+                            ("tt-version-sw-outcome tt-version-sw-outcome-info", vui.versionSwCheckUpdateAvailable, "status")
+                        SwUpdateOffline ->
+                            ("tt-version-sw-outcome tt-version-sw-outcome-warn", vui.versionSwCheckOffline, "status")
+                        SwUpdateNotRegistered ->
+                            ("tt-version-sw-outcome tt-version-sw-outcome-warn", vui.versionSwCheckNotRegistered, "status")
+                        SwUpdateUnsupported ->
+                            ("tt-version-sw-outcome tt-version-sw-outcome-warn", vui.versionSwCheckUnsupported, "status")
+                        SwUpdateFailed detail ->
+                            ("tt-version-sw-outcome tt-version-sw-outcome-error", vui.versionSwCheckFailedPrefix <> detail, "alert")
+                    (cls, msgTxt, roleAttr) = outcomeStyle
+                in  H.p_ [ HP.class_ (ms cls), HP.role_ (ms roleAttr) ] [ text (ms msgTxt) ]
+    in  H.div_
+            [ HP.class_ "tt-modal-backdrop"
+            , HP.role_ "dialog"
+            , HP.aria_ "modal" "true"
+            , HP.aria_ "label" (ms vui.versionModalTitle)
+            ]
+            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseVersionInfoModal ] []
+            , H.div_ [ HP.class_ "tt-modal-card tt-version-modal" ]
+                [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms vui.versionModalTitle) ]
+                , H.p_ [ HP.class_ "tt-modal-body tt-version-lead" ] [ text (ms vui.versionModalLead) ]
+                , comparisonBanner
+                , H.section_ [ HP.class_ "tt-version-section" ]
+                    [ H.h3_ [] [ text (ms vui.versionSectionClient) ]
+                    , H.dl_ [ HP.class_ "tt-version-dl" ]
+                        [ renderField vui.versionFieldCommit       clientInfo.commit       False
+                        , renderField vui.versionFieldCommitDate   clientInfo.commitDate   True
+                        , renderField vui.versionFieldBuiltAt      clientInfo.builtAt      True
+                        , renderField vui.versionFieldDeployedAt   clientInfo.deployedAt   True
+                        , renderField vui.versionFieldCacheVersion clientInfo.cacheVersion False
+                        ]
+                    ]
+                , H.section_ [ HP.class_ "tt-version-section" ]
+                    ( [ H.h3_ [] [ text (ms vui.versionSectionServer) ] ] <> serverSectionBody )
+                , H.section_ [ HP.class_ "tt-version-section" ]
+                    [ H.h3_ [] [ text (ms vui.versionSectionSw) ]
+                    , H.dl_ [ HP.class_ "tt-version-dl" ]
+                        [ renderField vui.versionFieldSwState         (Just swStateLabel)   False
+                        , renderField vui.versionFieldSwScope         sw.scope              False
+                        , renderField vui.versionFieldSwPendingUpdate (Just swPendingLabel) False
+                        , H.div_ [ HP.class_ "tt-version-row" ]
+                            [ H.dt_ [ HP.class_ "tt-version-label" ] [ text (ms vui.versionFieldSwCaches) ]
+                            , swCachesView
+                            ]
+                        ]
+                    , H.div_ [ HP.class_ "tt-version-sw-actions" ]
+                        [ H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-version-sw-check-btn"
+                              , HE.onClick TriggerSwUpdateCheck
+                              ] <> disabledAttr vi.isCheckingSw
+                            )
+                            [ text (ms (if vi.isCheckingSw then vui.versionActionCheckingSwUpdate else vui.versionActionCheckSwUpdate)) ]
+                        ]
+                    , swOutcomeView
+                    ]
+                , H.div_ [ HP.class_ "tt-modal-actions" ]
+                    [ H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-secondary tt-version-refresh-btn"
+                          , HE.onClick RefreshVersionInfo
+                          ] <> disabledAttr vi.isCheckingSw
+                        )
+                        [ text (ms vui.versionActionRefresh) ]
+                    , H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-secondary"
+                        , textProp "data-modal-close" "true"
+                        , HE.onClick CloseVersionInfoModal
+                        ]
+                        [ text (ms vui.versionActionClose) ]
+                    ]
+                ]
             ]
 
 viewShortcutsHelpModal ::
@@ -4312,6 +4526,28 @@ formatLocalTimestamp offsetMins utc =
         tz      = minutesToTimeZone clamped
         zoned   = utcToZonedTime tz utc
     in  Txt.pack (formatTime defaultTimeLocale "%Y-%m-%d %H:%M" zoned)
+
+-- | ISO 8601 日時文字列 (例: @2026-12-04T03:25:00Z@ または @2026-12-04T12:15:56+09:00@) を
+-- 指定タイムゾーンオフセット (分) のローカル日時 (@YYYY-MM-DD HH:MM:SS@) へ整形する。
+-- 解釈できない文字列は情報を欠落させないようそのまま返却する。
+formatIsoTimestampLocal :: Int -> Text -> Text
+formatIsoTimestampLocal offsetMins raw =
+    let rawStr :: String
+        rawStr = Txt.unpack (Txt.strip raw)
+
+        mUtc :: Maybe UTCTime
+        mUtc = case iso8601ParseM rawStr :: Maybe ZonedTime of
+            Just zt -> Just (zonedTimeToUTC zt)
+            Nothing -> iso8601ParseM rawStr :: Maybe UTCTime
+    in  case mUtc of
+            Nothing  -> raw
+            Just utc ->
+                let clamped :: Int
+                    clamped = max (-840) (min 840 offsetMins)
+
+                    tz      = minutesToTimeZone clamped
+                    zoned   = utcToZonedTime tz utc
+                in  Txt.pack (formatTime defaultTimeLocale "%Y-%m-%d %H:%M:%S" zoned)
 
 -- | エディタ内検索の一致件数・エラー表示文字列を整形する。
 formatSearchMatchCounter :: UiMessages -> SearchPanelState -> Text

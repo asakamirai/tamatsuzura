@@ -6,6 +6,7 @@
 module TamaTsuzura.Client.I18n
     ( UiMessages(..)
     , ShortcutUiMessages(..)
+    , VersionUiMessages(..)
     , jaMessages
     , formatDocumentFormat
     , formatExtensionCategory
@@ -1150,6 +1151,97 @@ data UiMessages = UiMessages
       -- ^ コマンドパレットショートカットの代替起動注記
     , shortcutUi                     :: !ShortcutUiMessages
       -- ^ ショートカットカスタマイズ UI・プレースホルダー分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
+    , versionUi                      :: !VersionUiMessages
+      -- ^ バージョン情報・Service Worker 稼働状態モーダル用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
+    } deriving (Eq, Show)
+
+-- | バージョン情報・デプロイ更新日時・Service Worker 稼働状態モーダル用の独立文言レコード。
+-- 巨大な 'UiMessages' へ直接フィールドを増やすことによる GHC Wasm バイナリ肥大化を避けるため分離している。
+data VersionUiMessages = VersionUiMessages
+    { actionOpenVersionInfo         :: !Text
+      -- ^ 「表示」設定パネル末尾に配置するバージョン情報モーダル起動ボタン
+    , versionModalTitle             :: !Text
+      -- ^ モーダル見出し
+    , versionModalLead              :: !Text
+      -- ^ モーダル冒頭の補助説明
+    , versionSectionClient          :: !Text
+      -- ^ クライアント情報セクション見出し
+    , versionSectionServer          :: !Text
+      -- ^ サーバ情報セクション見出し
+    , versionSectionSw              :: !Text
+      -- ^ Service Worker / 更新状態セクション見出し
+    , versionFieldCommit            :: !Text
+      -- ^ 項目ラベル: コミット
+    , versionFieldCommitDate        :: !Text
+      -- ^ 項目ラベル: 最終コミット日時
+    , versionFieldBuiltAt           :: !Text
+      -- ^ 項目ラベル: ビルド日時
+    , versionFieldDeployedAt        :: !Text
+      -- ^ 項目ラベル: デプロイ日時
+    , versionFieldCacheVersion      :: !Text
+      -- ^ 項目ラベル: キャッシュ世代
+    , versionFieldSwState           :: !Text
+      -- ^ 項目ラベル: Service Worker 状態
+    , versionFieldSwScope           :: !Text
+      -- ^ 項目ラベル: 登録スコープ
+    , versionFieldSwPendingUpdate   :: !Text
+      -- ^ 項目ラベル: 待機中の更新
+    , versionFieldSwCaches          :: !Text
+      -- ^ 項目ラベル: 利用中キャッシュ
+    , versionValueUnknown           :: !Text
+      -- ^ 未設定・取得不可時の既定表示
+    , versionMatchBadge             :: !Text
+      -- ^ クライアントとサーバのバージョンが一致している場合の表示
+    , versionMismatchCommitWarn     :: !Text
+      -- ^ コミットハッシュ不一致時の警告文言
+    , versionMismatchDeployWarn     :: !Text
+      -- ^ デプロイ日時不一致時の警告文言
+    , versionMismatchBothWarn       :: !Text
+      -- ^ コミットおよびデプロイ日時双方が不一致時の警告文言
+    , versionServerLoading          :: !Text
+      -- ^ サーバ情報取得中メッセージ
+    , versionServerUnauthenticated  :: !Text
+      -- ^ 未ログイン時のサーバ情報欄案内
+    , versionServerOffline          :: !Text
+      -- ^ オフライン時のサーバ情報欄案内
+    , versionServerErrorPrefix      :: !Text
+      -- ^ サーバ情報取得失敗時の前置メッセージ
+    , versionSwStateActive          :: !Text
+      -- ^ SW 状態: 有効 (制御中)
+    , versionSwStateRegistered      :: !Text
+      -- ^ SW 状態: 登録済み (未制御 / 次回再読み込みで有効)
+    , versionSwStateNotRegistered   :: !Text
+      -- ^ SW 状態: 未登録
+    , versionSwStateUnsupported     :: !Text
+      -- ^ SW 状態: 非対応または非 HTTPS 環境
+    , versionSwPendingWaiting       :: !Text
+      -- ^ 待機中更新: あり (更新バナーから適用可能)
+    , versionSwPendingInstalling    :: !Text
+      -- ^ 待機中更新: インストール中
+    , versionSwPendingNone          :: !Text
+      -- ^ 待機中更新: なし
+    , versionSwCachesNone           :: !Text
+      -- ^ キャッシュ一覧が空のときの表示
+    , versionActionRefresh          :: !Text
+      -- ^ バージョン・SW 情報の再取得ボタン
+    , versionActionCheckSwUpdate    :: !Text
+      -- ^ 手動 Service Worker 更新確認ボタン
+    , versionActionCheckingSwUpdate :: !Text
+      -- ^ 手動 Service Worker 更新確認中ボタンラベル
+    , versionActionClose            :: !Text
+      -- ^ モーダルを閉じるボタン
+    , versionSwCheckUpToDate        :: !Text
+      -- ^ 更新確認結果: 最新
+    , versionSwCheckUpdateAvailable :: !Text
+      -- ^ 更新確認結果: 新バージョン検出
+    , versionSwCheckOffline         :: !Text
+      -- ^ 更新確認結果: オフラインのため実行不可
+    , versionSwCheckNotRegistered   :: !Text
+      -- ^ 更新確認結果: Service Worker 未登録
+    , versionSwCheckUnsupported     :: !Text
+      -- ^ 更新確認結果: 非対応環境
+    , versionSwCheckFailedPrefix    :: !Text
+      -- ^ 更新確認結果: 失敗前置メッセージ
     } deriving (Eq, Show)
 
 -- | ショートカットカスタマイズ UI・検証エラー・動的プレースホルダー用の独立文言レコード。
@@ -1815,6 +1907,50 @@ jaMessages = UiMessages
         , errShortcutReservedKey          = "ブラウザまたは OS の予約キーのため割り当てできません。"
         , errShortcutUnsupportedKey       = "このキーはショートカットとして割り当てできません: "
         , errShortcutInvalidKey           = "無効なキー指定です。"
+        }
+    , versionUi                      = VersionUiMessages
+        { actionOpenVersionInfo         = "バージョン情報"
+        , versionModalTitle             = "バージョン情報"
+        , versionModalLead              = "動作中のクライアント、接続先サーバ、および Service Worker の稼働状態を確認できます。"
+        , versionSectionClient          = "クライアント（動作中）"
+        , versionSectionServer          = "サーバ（接続先）"
+        , versionSectionSw              = "Service Worker / 更新状態"
+        , versionFieldCommit            = "コミット"
+        , versionFieldCommitDate        = "最終コミット日時"
+        , versionFieldBuiltAt           = "ビルド日時"
+        , versionFieldDeployedAt        = "デプロイ日時"
+        , versionFieldCacheVersion      = "キャッシュ世代"
+        , versionFieldSwState           = "稼働状態"
+        , versionFieldSwScope           = "登録スコープ"
+        , versionFieldSwPendingUpdate   = "待機中の更新"
+        , versionFieldSwCaches          = "利用中キャッシュ"
+        , versionValueUnknown           = "—"
+        , versionMatchBadge             = "クライアントとサーバのバージョンは一致しています。"
+        , versionMismatchCommitWarn     = "クライアントとサーバのコミットが異なります。Service Worker の更新確認またはページ再読み込みをお試しください。"
+        , versionMismatchDeployWarn     = "クライアントとサーバのデプロイ日時が異なります。Service Worker の更新確認またはページ再読み込みをお試しください。"
+        , versionMismatchBothWarn       = "クライアントとサーバのコミットおよびデプロイ日時が異なります。Service Worker の更新確認またはページ再読み込みをお試しください。"
+        , versionServerLoading          = "サーバ情報を取得中..."
+        , versionServerUnauthenticated  = "ログイン後にオンライン状態で確認できます。"
+        , versionServerOffline          = "オフラインのためサーバ情報は取得できません。"
+        , versionServerErrorPrefix      = "サーバ情報の取得に失敗しました: "
+        , versionSwStateActive          = "有効（制御中）"
+        , versionSwStateRegistered      = "登録済み（未制御・再読み込みで有効化）"
+        , versionSwStateNotRegistered   = "未登録"
+        , versionSwStateUnsupported     = "非対応または非 HTTPS 環境"
+        , versionSwPendingWaiting       = "あり（画面上部の更新バナーから適用できます）"
+        , versionSwPendingInstalling    = "新しいバージョンをインストール中..."
+        , versionSwPendingNone          = "なし"
+        , versionSwCachesNone           = "なし"
+        , versionActionRefresh          = "再取得"
+        , versionActionCheckSwUpdate    = "更新を確認"
+        , versionActionCheckingSwUpdate = "確認中..."
+        , versionActionClose            = "閉じる"
+        , versionSwCheckUpToDate        = "更新を確認しました。現在のクライアントは最新です。"
+        , versionSwCheckUpdateAvailable = "新しいバージョンを検出しました。画面上部の更新バナーから適用してください。"
+        , versionSwCheckOffline         = "オフラインのため更新を確認できません。"
+        , versionSwCheckNotRegistered   = "Service Worker が未登録のため更新を確認できません。"
+        , versionSwCheckUnsupported     = "この環境では Service Worker を利用できません。"
+        , versionSwCheckFailedPrefix    = "更新の確認に失敗しました: "
         }
     }
 

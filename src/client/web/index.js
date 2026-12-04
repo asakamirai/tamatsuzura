@@ -381,6 +381,20 @@ async function setupServiceWorkerLifecycle(swContainer, baseDirUrl, uiHooks) {
     });
   }
 
+  if (typeof uiHooks.onPresentWaitingReady === "function") {
+    uiHooks.onPresentWaitingReady(() => {
+      if (
+        registration.waiting &&
+        swContainer.controller &&
+        !(suppressNextLegacyMigrationClaim && registration.waiting === legacyMigrationWorker)
+      ) {
+        uiHooks.showUpdateBanner(registration.waiting, markUserRequestedUpdate);
+        return true;
+      }
+      return false;
+    });
+  }
+
   return registration;
 }
 
@@ -392,6 +406,7 @@ async function registerServiceWorker() {
     return null;
   }
   try {
+    let presentWaitingUpdate = () => false;
     const registration = await setupServiceWorkerLifecycle(navigator.serviceWorker, APP_BASE_URL, {
       showUpdateBanner: showSwUpdateBanner,
       showReloadRequiredBanner: showSwReloadRequiredBanner,
@@ -401,7 +416,17 @@ async function registerServiceWorker() {
       scheduleReloadFallback: (fn) => {
         setTimeout(fn, 1500);
       },
+      onPresentWaitingReady: (fn) => {
+        presentWaitingUpdate = fn;
+      },
     });
+
+    if (typeof globalThis !== "undefined") {
+      globalThis.__tamatsuzuraSw = {
+        getRegistration: () => registration,
+        presentWaitingUpdate: () => presentWaitingUpdate(),
+      };
+    }
 
     // Periodic & foreground-resume update check so long-lived mobile PWA tabs detect new releases.
     const UPDATE_MIN_INTERVAL_MS = 5 * 60 * 1000;

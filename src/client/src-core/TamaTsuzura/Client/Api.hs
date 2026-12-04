@@ -36,6 +36,7 @@ module TamaTsuzura.Client.Api
     , percentEncodeQueryComponent
     , buildDocumentListQueryString
     , buildHealthRequest
+    , buildGetSystemVersionRequest
     , buildRegisterRequest
     , buildLoginRequest
     , buildLogoutRequest
@@ -70,6 +71,7 @@ module TamaTsuzura.Client.Api
     , revokeAllSessions
       -- * 文書 REST API クライアント操作
     , fetchHealth
+    , fetchSystemVersion
     , listDocuments
     , createDocument
     , createDocumentWithIdempotencyKey
@@ -112,6 +114,7 @@ import           TamaTsuzura.Common.Api
     , HealthStatus
     , ListLimit
     , ListOffset
+    , SystemVersionInfo
     , TagListResponse
     , UpdateDocumentRequest
     , defaultDocumentSortOrder
@@ -475,6 +478,15 @@ buildHealthRequest base = HttpRequest
     , body    = Nothing
     }
 
+-- | サーバのビルド・デプロイバージョン情報取得 (@GET /api/system/version@) リクエストを構築する。
+buildGetSystemVersionRequest :: ApiBaseUrl -> HttpRequest
+buildGetSystemVersionRequest base = HttpRequest
+    { method  = MethodGet
+    , url     = endpointUrl base "/api/system/version"
+    , headers = acceptJsonHeaders
+    , body    = Nothing
+    }
+
 -- | @POST /api/auth/register@ のリクエストをドメイン検証付きで構築する。
 buildRegisterRequest ::
        ApiBaseUrl
@@ -787,6 +799,11 @@ revokeAllSessions client csrf =
 fetchHealth :: ApiClient -> IO (Either ApiClientError HealthStatus)
 fetchHealth client =
     executeRequest client (buildHealthRequest client.baseUrl) (parseJsonResponse 200)
+
+-- | サーバのビルド・デプロイバージョン情報 (@GET /api/system/version@) を取得する (認証必須)。
+fetchSystemVersion :: ApiClient -> IO (Either ApiClientError SystemVersionInfo)
+fetchSystemVersion client =
+    executeRequest client (buildGetSystemVersionRequest client.baseUrl) (parseJsonResponse 200)
 
 -- | 文書サマリ一覧 (@GET /api/documents@) を取得する。
 listDocuments :: ApiClient -> DocumentListQuery -> IO (Either ApiClientError DocumentListResponse)

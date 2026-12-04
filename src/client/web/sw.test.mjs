@@ -815,4 +815,42 @@ describe("M38: build/deploy metadata injection and SW deploy cache invalidation"
       evalCacheName("/editor", "2026-12-04T03:26:00Z")
     );
   });
+
+  it("exposes onPresentWaitingReady hook in setupServiceWorkerLifecycle to re-show the update banner on manual check", async () => {
+    const { setupServiceWorkerLifecycle } = loadServiceWorkerHelpers();
+    const activeWorker = makeEventTargetMock({ state: "activated" });
+    const waitingWorker = makeEventTargetMock({ state: "installed" });
+    const rootReg = makeEventTargetMock({
+      scope: "https://example.com/",
+      active: activeWorker,
+      waiting: null,
+      installing: null,
+    });
+    const swContainer = makeEventTargetMock({
+      controller: activeWorker,
+      getRegistrations: async () => [rootReg],
+      register: async () => rootReg,
+    });
+    const shownWorkers = [];
+    let presentWaiting = null;
+    await setupServiceWorkerLifecycle(swContainer, new URL("https://example.com/"), {
+      showUpdateBanner: (worker, markRequested) => {
+        shownWorkers.push({ worker, markRequested });
+      },
+      showReloadRequiredBanner: () => {},
+      reloadPage: () => {},
+      scheduleReloadFallback: () => {},
+      onPresentWaitingReady: (fn) => {
+        presentWaiting = fn;
+      },
+    });
+    assert.equal(typeof presentWaiting, "function");
+    assert.equal(presentWaiting(), false);
+    assert.equal(shownWorkers.length, 0);
+
+    rootReg.waiting = waitingWorker;
+    assert.equal(presentWaiting(), true);
+    assert.equal(shownWorkers.length, 1);
+    assert.equal(shownWorkers[0].worker, waitingWorker);
+  });
 });

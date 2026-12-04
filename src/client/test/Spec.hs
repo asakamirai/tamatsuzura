@@ -8,7 +8,7 @@ module Main
     ( main
     ) where
 
-import           Control.Monad                        (foldM)
+import           Control.Monad                        (foldM, foldM_)
 import qualified Data.Aeson                           as Aeson
 import           Data.ByteString                      (ByteString)
 import qualified Data.ByteString                      as BS
@@ -41,6 +41,7 @@ import           TamaTsuzura.Client.Api
     , buildGetCurrentUserRequest
     , buildGetDocumentRequest
     , buildGetRevisionRequest
+    , buildGetSystemVersionRequest
     , buildHealthRequest
     , buildListDocumentsRequest
     , buildListFoldersRequest
@@ -63,6 +64,7 @@ import           TamaTsuzura.Client.Api
     , deriveApiBaseFromPathname
     , deriveAppBaseFromPathname
     , fetchHealth
+    , fetchSystemVersion
     , getCurrentUser
     , getDocument
     , getDocumentRevision
@@ -156,6 +158,7 @@ import           TamaTsuzura.Client.App
     , buildListQueryFromFilter
     , buildRecoveryRequestFromStoredDraft
     , currentAuthSession
+    , currentUserProfile
     , currentUserId
     , defaultFilterState
     , defaultNoticeAutoDismissMs
@@ -163,6 +166,12 @@ import           TamaTsuzura.Client.App
     , dismissNotice
     , expireNoticeIfMatches
     , noopNoticeTimerClient
+    , noopSystemDiagnosticsClient
+    , SystemDiagnosticsClient(..)
+    , ServerVersionLoadState(..)
+    , VersionComparison(..)
+    , VersionInfoModalState(..)
+    , compareClientAndServerVersion
     , setAutoDismissNotice
     , setNoticePaused
     , setStickyNotice
@@ -236,10 +245,19 @@ import           TamaTsuzura.Client.EditorBridge
     )
 import           TamaTsuzura.Client.ExtensionRegistry (bundledExtensions)
 import           TamaTsuzura.Client.Ffi
-    ( RawFetchResult(..)
+    ( ClientBuildInfo(..)
+    , RawFetchResult(..)
+    , ServiceWorkerStatus(..)
+    , SwUpdateCheckResult(..)
+    , SwUpdateOutcome(..)
+    , decodeClientBuildInfoJson
     , decodeFetchEnvelope
     , decodeFetchResultJson
+    , decodeServiceWorkerStatusJson
+    , decodeSwUpdateCheckResultJson
     , defaultFetchTimeoutMs
+    , emptyClientBuildInfo
+    , emptyServiceWorkerStatus
     , encodeFetchMetaJson
     , encodeFetchOptionsJson
     )
@@ -276,6 +294,7 @@ import           TamaTsuzura.Client.FileTransfer
 import           TamaTsuzura.Client.I18n
     ( ShortcutUiMessages(..)
     , UiMessages(..)
+    , VersionUiMessages(..)
     , formatApiClientError
     , formatDocumentFormat
     , formatExtensionCategory
@@ -422,6 +441,7 @@ import           TamaTsuzura.Client.Shortcuts
 import           TamaTsuzura.Client.View
     ( displayTitle
     , displayUserLabel
+    , formatIsoTimestampLocal
     , formatLocalTimestamp
     , formatSearchMatchCounter
     , formatUtcTimestamp
@@ -437,10 +457,12 @@ import           TamaTsuzura.Common.Api
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
     , HealthStatus(..)
+    , SystemVersionInfo(..)
     , TagListResponse(..)
     , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
     , defaultDocumentListQuery
+    , emptySystemVersionInfo
     , healthOk
     , mkListLimit
     , mkListOffset
@@ -12810,6 +12832,318 @@ spec = do
             stickyHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-state-saved-recent")
             stickyHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-banner-notice")
 
+    describe "M38 version info modal, client/server comparison, and SW diagnostics" $ do
+        it "decodes client build info, SW status, and SW update check JSON payloads safely" $ do
+            decodeClientBuildInfoJson "{\"commit\":\" 942e559 \",\"commitDate\":\"2026-12-04T12:15:56+09:00\",\"builtAt\":\"2026-12-04T03:20:00Z\",\"cacheVersion\":\"abc123def456\",\"deployedAt\":\"  \"}"
+                `shouldBe` ClientBuildInfo
+                    { commit       = Just "942e559"
+                    , commitDate   = Just "2026-12-04T12:15:56+09:00"
+                    , builtAt      = Just "2026-12-04T03:20:00Z"
+                    , cacheVersion = Just "abc123def456"
+                    , deployedAt   = Nothing
+                    }
+            decodeClientBuildInfoJson "not-json" `shouldBe` emptyClientBuildInfo
+
+            decodeServiceWorkerStatusJson "{\"supported\":true,\"registered\":true,\"scope\":\"https://example.com/editor/\",\"hasController\":true,\"hasWaitingUpdate\":true,\"hasInstallingUpdate\":false,\"cacheNames\":[\"tamatsuzura-shell-abc123\"]}"
+                `shouldBe` ServiceWorkerStatus
+                    { supported           = True
+                    , registered          = True
+                    , scope               = Just "https://example.com/editor/"
+                    , hasController       = True
+                    , hasWaitingUpdate    = True
+                    , hasInstallingUpdate = False
+                    , cacheNames          = ["tamatsuzura-shell-abc123"]
+                    }
+            decodeServiceWorkerStatusJson "broken" `shouldBe` emptyServiceWorkerStatus
+
+            let decodedUpd :: SwUpdateCheckResult
+                decodedUpd = decodeSwUpdateCheckResultJson "{\"outcome\":\"error\",\"detail\":\"SecurityError: scope denied\",\"status\":{\"supported\":true,\"registered\":true,\"scope\":\"https://example.com/editor/\",\"hasController\":true,\"hasWaitingUpdate\":false,\"hasInstallingUpdate\":false,\"cacheNames\":[]}}"
+            decodedUpd.outcome `shouldBe` SwUpdateFailed "SecurityError: scope denied"
+            decodedUpd.status.registered `shouldBe` True
+            (decodeSwUpdateCheckResultJson "{\"outcome\":\"up_to_date\"}").outcome `shouldBe` SwUpdateUpToDate
+            (decodeSwUpdateCheckResultJson "{\"outcome\":\"update_available\"}").outcome `shouldBe` SwUpdateAvailable
+            (decodeSwUpdateCheckResultJson "{\"outcome\":\"offline\"}").outcome `shouldBe` SwUpdateOffline
+            (decodeSwUpdateCheckResultJson "{\"outcome\":\"not_registered\"}").outcome `shouldBe` SwUpdateNotRegistered
+            (decodeSwUpdateCheckResultJson "{\"outcome\":\"unsupported\"}").outcome `shouldBe` SwUpdateUnsupported
+
+        it "compares client and server versions and formats ISO 8601 timestamps into local timezone" $ do
+            let mkCli :: Maybe Text -> Maybe Text -> ClientBuildInfo
+                mkCli mCommit mDeploy = ClientBuildInfo
+                    { commit       = mCommit
+                    , commitDate   = Just "2026-12-04T12:15:56+09:00"
+                    , builtAt      = Just "2026-12-04T03:20:00Z"
+                    , cacheVersion = Just "abc123def456"
+                    , deployedAt   = mDeploy
+                    }
+                mkSrv :: Maybe Text -> Maybe Text -> SystemVersionInfo
+                mkSrv mCommit mDeploy = SystemVersionInfo
+                    { commit     = mCommit
+                    , commitDate = Just "2026-12-04T12:15:56+09:00"
+                    , builtAt    = Just "2026-12-04T03:20:00Z"
+                    , deployedAt = mDeploy
+                    }
+                cli :: ClientBuildInfo
+                cli = mkCli (Just "942e559") (Just "2026-12-04T03:25:00Z")
+                srvSame :: SystemVersionInfo
+                srvSame = mkSrv (Just "942e559") (Just "2026-12-04T03:25:00Z")
+            compareClientAndServerVersion cli srvSame `shouldBe` VersionMatch
+            compareClientAndServerVersion cli (mkSrv (Just "deadbee") (Just "2026-12-04T03:25:00Z")) `shouldBe` VersionMismatchCommit
+            compareClientAndServerVersion cli (mkSrv (Just "942e559") (Just "2026-12-04T04:00:00Z")) `shouldBe` VersionMismatchDeploy
+            compareClientAndServerVersion cli (mkSrv (Just "deadbee") (Just "2026-12-04T04:00:00Z")) `shouldBe` VersionMismatchBoth
+            compareClientAndServerVersion emptyClientBuildInfo emptySystemVersionInfo `shouldBe` VersionNotComparable
+            compareClientAndServerVersion (mkCli (Just "unknown") Nothing) (mkSrv (Just "942e559") Nothing)
+                `shouldBe` VersionNotComparable
+
+            formatIsoTimestampLocal 540 "2026-12-04T03:25:00Z" `shouldBe` "2026-12-04 12:25:00"
+            formatIsoTimestampLocal 540 "2026-12-04T12:15:56+09:00" `shouldBe` "2026-12-04 12:15:56"
+            formatIsoTimestampLocal 0 "not-a-timestamp" `shouldBe` "not-a-timestamp"
+
+        it "opens version modal while unauthenticated or offline without calling /api/system/version and renders modal HTML" $ do
+            let sampleBuild :: ClientBuildInfo
+                sampleBuild = ClientBuildInfo
+                    { commit       = Just "942e559"
+                    , commitDate   = Just "2026-12-04T12:15:56+09:00"
+                    , builtAt      = Just "2026-12-04T03:20:00Z"
+                    , cacheVersion = Just "abc123def456"
+                    , deployedAt   = Just "2026-12-04T03:25:00Z"
+                    }
+                sampleSw :: ServiceWorkerStatus
+                sampleSw = ServiceWorkerStatus
+                    { supported           = True
+                    , registered          = True
+                    , scope               = Just "https://example.com/editor/"
+                    , hasController       = True
+                    , hasWaitingUpdate    = False
+                    , hasInstallingUpdate = False
+                    , cacheNames          = ["tamatsuzura-shell-abc123def456"]
+                    }
+            (baseEnv, reqRef, _) <- mkMockClientEnv (\ _ -> pure (Left "must not call server"))
+            let env :: ClientEnv
+                env = baseEnv
+                    { diagnostics = SystemDiagnosticsClient
+                        { readClientBuildInfo      = pure sampleBuild
+                        , readServiceWorkerStatus  = pure sampleSw
+                        , checkServiceWorkerUpdate = pure SwUpdateCheckResult { outcome = SwUpdateUpToDate, status = sampleSw }
+                        }
+                    }
+                unauthSt :: ClientState
+                unauthSt = (initialClientState bundledExtensions)
+                    { authState           = AuthUnauthenticated emptyAuthFormState
+                    , displaySettingsOpen = True
+                    , tzOffsetMinutes     = 540
+                    }
+            -- Display settings bar exposes the version info trigger button even before login
+            let barHtml :: Text
+                barHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () unauthSt (viewClient jaMessages unauthSt)))
+            barHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.actionOpenVersionInfo
+
+            (sOpened, effOpen) <- runUpdateStep env OpenVersionInfoModal unauthSt
+            sOpened.versionInfo.modalOpen `shouldBe` True
+            sOpened.versionInfo.serverState `shouldBe` ServerVersionUnauthenticated
+            sAfterDiag <- foldM (\ acc act -> fst <$> runUpdateStep env act acc) sOpened effOpen
+            readIORef reqRef >>= (`shouldBe` [])
+            sAfterDiag.versionInfo.clientBuildInfo `shouldBe` sampleBuild
+            sAfterDiag.versionInfo.swStatus `shouldBe` sampleSw
+
+            let modalHtml :: Text
+                modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sAfterDiag (viewClient jaMessages sAfterDiag)))
+            modalHtml `shouldSatisfy` Txt.isInfixOf "tt-version-modal"
+            modalHtml `shouldSatisfy` Txt.isInfixOf "942e559"
+            modalHtml `shouldSatisfy` Txt.isInfixOf "abc123def456"
+            modalHtml `shouldSatisfy` Txt.isInfixOf "2026-12-04 12:25:00"
+            modalHtml `shouldSatisfy` Txt.isInfixOf "https://example.com/editor/"
+            modalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.versionServerUnauthenticated
+            modalHtml `shouldSatisfy` Txt.isInfixOf "data-modal-close=\"true\""
+
+            -- Offline authenticated state sets ServerVersionOffline without hitting network
+            authSt <- mkAuthenticatedState
+            let offlineSt :: ClientState
+                offlineSt = authSt { networkStatus = NetworkOffline }
+            (sOff, effOff) <- runUpdateStep env OpenVersionInfoModal offlineSt
+            sOff.versionInfo.serverState `shouldBe` ServerVersionOffline
+            foldM_ (\ acc act -> fst <$> runUpdateStep env act acc) sOff effOff
+            readIORef reqRef >>= (`shouldBe` [])
+
+        it "fetches authenticated GET /api/system/version, renders mismatch warning, handles manual SW update check, and ignores stale responses after close" $ do
+            let cliBuild :: ClientBuildInfo
+                cliBuild = ClientBuildInfo
+                    { commit       = Just "old1111"
+                    , commitDate   = Just "2026-12-01T00:00:00Z"
+                    , builtAt      = Just "2026-12-01T00:05:00Z"
+                    , cacheVersion = Just "oldcache1234"
+                    , deployedAt   = Just "2026-12-01T00:10:00Z"
+                    }
+                srvInfo :: SystemVersionInfo
+                srvInfo = SystemVersionInfo
+                    { commit     = Just "new9999"
+                    , commitDate = Just "2026-12-04T12:15:56+09:00"
+                    , builtAt    = Just "2026-12-04T03:20:00Z"
+                    , deployedAt = Just "2026-12-04T03:25:00Z"
+                    }
+                swBefore :: ServiceWorkerStatus
+                swBefore = ServiceWorkerStatus
+                    { supported           = True
+                    , registered          = True
+                    , scope               = Just "https://example.com/"
+                    , hasController       = True
+                    , hasWaitingUpdate    = False
+                    , hasInstallingUpdate = False
+                    , cacheNames          = ["tamatsuzura-shell-oldcache1234"]
+                    }
+                swAfter :: ServiceWorkerStatus
+                swAfter = swBefore { hasWaitingUpdate = True }
+            (baseEnv, reqRef, _) <- mkMockClientEnv $ \ req ->
+                if req.url == "/api/system/version" && req.method == MethodGet
+                    then pure (Right (mkHttpResponse 200 (encodeStrict srvInfo)))
+                    else pure (Left ("unexpected request: " <> req.url))
+            let env :: ClientEnv
+                env = baseEnv
+                    { diagnostics = SystemDiagnosticsClient
+                        { readClientBuildInfo      = pure cliBuild
+                        , readServiceWorkerStatus  = pure swBefore
+                        , checkServiceWorkerUpdate = pure SwUpdateCheckResult { outcome = SwUpdateAvailable, status = swAfter }
+                        }
+                    }
+            authSt <- mkAuthenticatedState
+            (sOpen, effOpen) <- runUpdateStep env OpenVersionInfoModal authSt
+            sOpen.versionInfo.serverState `shouldBe` ServerVersionLoading
+            sLoaded <- foldM (\ acc act -> fst <$> runUpdateStep env act acc) sOpen effOpen
+            reqs <- readIORef reqRef
+            map (.url) reqs `shouldBe` ["/api/system/version"]
+            sLoaded.versionInfo.serverState `shouldBe` ServerVersionLoaded srvInfo
+
+            let mismatchHtml :: Text
+                mismatchHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sLoaded (viewClient jaMessages sLoaded)))
+            mismatchHtml `shouldSatisfy` Txt.isInfixOf "tt-version-status-mismatch"
+            mismatchHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.versionMismatchBothWarn
+            mismatchHtml `shouldSatisfy` Txt.isInfixOf "new9999"
+
+            -- Manual SW update check transitions isCheckingSw and updates status + outcome
+            (sChecking, effCheck) <- runUpdateStep env TriggerSwUpdateCheck sLoaded
+            sChecking.versionInfo.isCheckingSw `shouldBe` True
+            sChecked <- foldM (\ acc act -> fst <$> runUpdateStep env act acc) sChecking effCheck
+            sChecked.versionInfo.isCheckingSw `shouldBe` False
+            sChecked.versionInfo.swStatus `shouldBe` swAfter
+            sChecked.versionInfo.swCheckOutcome `shouldBe` Just SwUpdateAvailable
+            let checkedHtml :: Text
+                checkedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sChecked (viewClient jaMessages sChecked)))
+            checkedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.versionSwCheckUpdateAvailable
+
+            -- Closing modal increments fetchSeq so stale async responses are ignored
+            let staleSeq :: Int
+                staleSeq = sChecked.versionInfo.fetchSeq
+            (sClosed, _) <- runUpdateStep env CloseVersionInfoModal sChecked
+            sClosed.versionInfo.modalOpen `shouldBe` False
+            (sAfterStale, _) <- runUpdateStep env (ServerVersionLoadedResult sClosed.authSessionSeq staleSeq (Left (ClientNetworkError "late"))) sClosed
+            sAfterStale.versionInfo.serverState `shouldBe` ServerVersionLoaded srvInfo
+
+            -- Auth mismatch on /api/system/version resets workspace safely
+            (sOpen2, _) <- runUpdateStep env OpenVersionInfoModal authSt
+            (sReset, _) <- runUpdateStep env (ServerVersionLoadedResult sOpen2.authSessionSeq sOpen2.versionInfo.fetchSeq (Left (ClientAuthMismatch "other-user"))) sOpen2
+            case sReset.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected workspace reset on auth mismatch, got: " <> show other)
+            sReset.versionInfo.modalOpen `shouldBe` False
+
+            -- buildGetSystemVersionRequest & fetchSystemVersion unit check
+            let reqSpec :: HttpRequest
+                reqSpec = buildGetSystemVersionRequest (mkApiBaseUrl "/editor")
+            reqSpec.method `shouldBe` MethodGet
+            reqSpec.url `shouldBe` "/editor/api/system/version"
+            resDirect <- fetchSystemVersion env.apiClient
+            resDirect `shouldBe` Right srvInfo
+
+        it "handles RefreshVersionInfo, 401/error responses, AuthOfflineCached, workspace resets, modal blocking/auto-focus, and SW status race protection" $ do
+            doc <- mkSampleDocument "doc-m38-focus" "フォーカス確認"
+            authBase <- mkAuthenticatedState
+            let docSt :: ClientState
+                docSt = applyDocumentCreated jaMessages (Right doc) authBase
+            shouldAutoFocusEditorOnOpen docSt `shouldBe` True
+
+            let swInit :: ServiceWorkerStatus
+                swInit = ServiceWorkerStatus
+                    { supported           = True
+                    , registered          = True
+                    , scope               = Just "https://example.com/"
+                    , hasController       = True
+                    , hasWaitingUpdate    = False
+                    , hasInstallingUpdate = False
+                    , cacheNames          = ["tamatsuzura-shell-v1"]
+                    }
+                swNewer :: ServiceWorkerStatus
+                swNewer = swInit { hasWaitingUpdate = True }
+            (baseEnv, reqRef, _) <- mkMockClientEnv $ \ req ->
+                if req.url == "/api/system/version"
+                    then pure (Right (mkHttpResponse 500 (encodeStrict (ApiError ErrInternalServer "internal failure" Nothing))))
+                    else pure (Left "unexpected")
+            let env :: ClientEnv
+                env = baseEnv
+                    { diagnostics = SystemDiagnosticsClient
+                        { readClientBuildInfo      = pure emptyClientBuildInfo
+                        , readServiceWorkerStatus  = pure swInit
+                        , checkServiceWorkerUpdate = pure SwUpdateCheckResult { outcome = SwUpdateAvailable, status = swNewer }
+                        }
+                    }
+
+            -- Opening version modal suppresses editor auto-focus and blocks conflicting modals
+            (sOpen, effOpen) <- runUpdateStep env OpenVersionInfoModal docSt
+            shouldAutoFocusEditorOnOpen sOpen `shouldBe` False
+            (sBlockedShortcut, _) <- runUpdateStep env ToggleShortcutsModal sOpen
+            sBlockedShortcut.shortcutsModalOpen `shouldBe` False
+
+            -- Server error renders ServerVersionError cleanly
+            sErr <- foldM (\ acc act -> fst <$> runUpdateStep env act acc) sOpen effOpen
+            case sErr.versionInfo.serverState of
+                ServerVersionError _ -> pure ()
+                other                -> expectationFailure ("Expected ServerVersionError, got: " <> show other)
+            let errHtml :: Text
+                errHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sErr (viewClient jaMessages sErr)))
+            errHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.versionServerErrorPrefix
+
+            -- RefreshVersionInfo bumps fetchSeq and re-triggers /api/system/version
+            let prevSeq :: Int
+                prevSeq = sErr.versionInfo.fetchSeq
+            (sRefreshed, effRef) <- runUpdateStep env RefreshVersionInfo sErr
+            sRefreshed.versionInfo.fetchSeq `shouldBe` prevSeq + 1
+            sRefreshed.versionInfo.serverState `shouldBe` ServerVersionLoading
+            -- Late diagnostic result after manual SW check completes must not overwrite newer swStatus
+            (sChecking, effCheck) <- runUpdateStep env TriggerSwUpdateCheck sRefreshed
+            sChecked <- foldM (\ acc act -> fst <$> runUpdateStep env act acc) sChecking effCheck
+            sChecked.versionInfo.swStatus.hasWaitingUpdate `shouldBe` True
+            (sAfterLateDiag, _) <- runUpdateStep env (VersionDiagnosticsLoaded sChecked.versionInfo.fetchSeq emptyClientBuildInfo swInit) sChecked
+            sAfterLateDiag.versionInfo.swStatus.hasWaitingUpdate `shouldBe` True
+            foldM_ (\ acc act -> fst <$> runUpdateStep env act acc) sRefreshed effRef
+
+            -- HTTP 401 on /api/system/version resets workspace to unauthenticated and closes modal
+            (s401, _) <- runUpdateStep env
+                (ServerVersionLoadedResult sOpen.authSessionSeq sOpen.versionInfo.fetchSeq (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing))))
+                sOpen
+            case s401.authState of
+                AuthUnauthenticated{} -> pure ()
+                other                 -> expectationFailure ("Expected unauthenticated after 401, got: " <> show other)
+            s401.versionInfo.modalOpen `shouldBe` False
+
+            -- AuthOfflineCached opens modal without calling /api/system/version and workspace resets close modal
+            userProf <- case currentUserProfile authBase of
+                Just p  -> pure p
+                Nothing -> fail "Expected authenticated user profile"
+            let sOfflineReset :: ClientState
+                sOfflineReset = resetWorkspaceForOfflineCached userProf Nothing sOpen
+            sOfflineReset.versionInfo.modalOpen `shouldBe` False
+            writeIORef reqRef []
+            (sOffModal, effOffModal) <- runUpdateStep env OpenVersionInfoModal sOfflineReset
+            sOffModal.versionInfo.serverState `shouldBe` ServerVersionOffline
+            foldM_ (\ acc act -> fst <$> runUpdateStep env act acc) sOffModal effOffModal
+            readIORef reqRef >>= (`shouldBe` [])
+
+            -- AuthSessionChecked (resetWorkspaceForAuthenticated) closes open version modal cleanly
+            authSess <- case currentAuthSession authBase of
+                Just sess -> pure sess
+                Nothing   -> fail "Expected authenticated session"
+            let sAuthReset :: ClientState
+                sAuthReset = applyAuthSessionChecked jaMessages sOffModal.authSessionSeq (Right authSess) sOffModal
+            sAuthReset.versionInfo.modalOpen `shouldBe` False
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -13082,6 +13416,7 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
             , consumePendingBody = pure Nothing
             , delayMs            = \ _ -> pure ()
             , noticeTimer        = noopNoticeTimerClient
+            , diagnostics        = noopSystemDiagnosticsClient
             , draftStorage       = storage
             , offlineStore       = noopOfflineStore
             , fileTransfer       = transfer

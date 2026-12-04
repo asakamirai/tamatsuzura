@@ -9,11 +9,19 @@ module TamaTsuzura.Client.App
     , NoticeTimerClient(..)
     , noopNoticeTimerClient
     , browserNoticeTimerClient
+    , SystemDiagnosticsClient(..)
+    , noopSystemDiagnosticsClient
+    , browserSystemDiagnosticsClient
     , defaultNoticeAutoDismissMs
     , defaultClientEnv
     , defaultClientEnvWithBase
     , NoticePersistence(..)
     , StatusNotice(..)
+    , ServerVersionLoadState(..)
+    , VersionComparison(..)
+    , VersionInfoModalState(..)
+    , emptyVersionInfoModalState
+    , compareClientAndServerVersion
     , ConnectionStatus(..)
     , AuthFormMode(..)
     , AuthFormState(..)
@@ -159,6 +167,7 @@ import           TamaTsuzura.Client.Api
     , createDocumentWithIdempotencyKey
     , defaultAppBasePath
     , fetchHealth
+    , fetchSystemVersion
     , getCurrentUser
     , getDocument
     , getDocumentRevision
@@ -328,6 +337,7 @@ import           TamaTsuzura.Common.Api
     , FolderListResponse(..)
     , HealthStatus(..)
     , ListOffset
+    , SystemVersionInfo(..)
     , TagListResponse(..)
     , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
@@ -471,6 +481,37 @@ browserNoticeTimerClient = NoticeTimerClient
     , cancelTimer = Ffi.cancelNoticeTimer
     }
 
+-- | クライアントビルド情報および Service Worker 稼働状態取得・手動更新確認の抽象クライアント。
+-- 'ClientEnv' 経由で注入することで、ブラウザ JSFFI 依存を切り離した決定的な単体テストを可能にする。
+data SystemDiagnosticsClient = SystemDiagnosticsClient
+    { readClientBuildInfo      :: !(IO Ffi.ClientBuildInfo)
+      -- ^ HTML @\<meta\>@ タグからクライアントビルド・デプロイ情報を読み取る
+    , readServiceWorkerStatus  :: !(IO Ffi.ServiceWorkerStatus)
+      -- ^ ブラウザの Service Worker 登録・制御・キャッシュ状態を取得する
+    , checkServiceWorkerUpdate :: !(IO Ffi.SwUpdateCheckResult)
+      -- ^ 手動で @registration.update()@ を実行して更新有無を判定する
+    }
+
+-- | 何も行わないテスト用 'SystemDiagnosticsClient'。
+noopSystemDiagnosticsClient :: SystemDiagnosticsClient
+noopSystemDiagnosticsClient = SystemDiagnosticsClient
+    { readClientBuildInfo      = pure Ffi.emptyClientBuildInfo
+    , readServiceWorkerStatus  = pure Ffi.emptyServiceWorkerStatus
+    , checkServiceWorkerUpdate =
+        pure Ffi.SwUpdateCheckResult
+            { outcome = Ffi.SwUpdateUnsupported
+            , status  = Ffi.emptyServiceWorkerStatus
+            }
+    }
+
+-- | ブラウザ JSFFI 診断ブリッジを用いる標準 'SystemDiagnosticsClient'。
+browserSystemDiagnosticsClient :: SystemDiagnosticsClient
+browserSystemDiagnosticsClient = SystemDiagnosticsClient
+    { readClientBuildInfo      = Ffi.readClientBuildInfo
+    , readServiceWorkerStatus  = Ffi.readServiceWorkerStatus
+    , checkServiceWorkerUpdate = Ffi.checkServiceWorkerUpdate
+    }
+
 -- | Miso コンポーネント実行時に外部から注入される不変の依存環境。
 -- 関数を含む 'Extension' や 'HttpTransport'・エディタコマンド送出器・ローカルストレージ・
 -- ファイル入出力クライアントを 'ClientState' (Model) から切り離すことで、
@@ -490,6 +531,8 @@ data ClientEnv = ClientEnv
       -- ^ 指定ミリ秒待機するタイマー関数 (分割プレビューデバウンス用、テスト時はモック注入可)
     , noticeTimer        :: !NoticeTimerClient
       -- ^ 自動消去トーストのタイマー制御クライアント (テスト時はモック注入可)
+    , diagnostics        :: !SystemDiagnosticsClient
+      -- ^ ビルド情報・Service Worker 稼働状態・手動更新確認クライアント (テスト時はモック注入可)
     , draftStorage       :: !DraftStorage
       -- ^ IndexedDB ドラフト自動退避クライアント (テスト時はインメモリ注入可)
     , offlineStore       :: !OfflineStore
@@ -516,6 +559,7 @@ defaultClientEnvWithBase appBase client exts msgs = ClientEnv
     , consumePendingBody = consumePendingEditorBody
     , delayMs            = Ffi.delayMs
     , noticeTimer        = browserNoticeTimerClient
+    , diagnostics        = browserSystemDiagnosticsClient
     , draftStorage       = browserDraftStorage
     , offlineStore       = browserOfflineStore
     , fileTransfer       = browserFileTransferClient
@@ -617,6 +661,94 @@ emptyAccountSettingsState = AccountSettingsState
     , isRevokingSessions      = False
     , confirmRevokeAll        = False
     , panelError              = Nothing
+    }
+
+-- | サーバ側バージョン情報 (@GET /api/system/version@) の読み込み状態。
+data ServerVersionLoadState
+    = ServerVersionIdle
+      -- ^ 未取得 (モーダル未オープン)
+    | ServerVersionLoading
+      -- ^ @GET /api/system/version@ 取得中
+    | ServerVersionLoaded !SystemVersionInfo
+      -- ^ サーバ側メタデータ取得成功
+    | ServerVersionUnauthenticated
+      -- ^ 未ログインのため取得対象外
+    | ServerVersionOffline
+      -- ^ オフラインのため取得対象外
+    | ServerVersionError !Text
+      -- ^ 通信または HTTP エラー
+    deriving (Eq, Show)
+
+-- | クライアント側とサーバ側のバージョン突合判定結果。
+data VersionComparison
+    = VersionNotComparable
+      -- ^ 比較可能なコミットまたはデプロイ日時が双方に揃っていない (ローカル開発環境等)
+    | VersionMatch
+      -- ^ 比較可能なコミットおよびデプロイ日時がすべて一致している
+    | VersionMismatchCommit
+      -- ^ コミットハッシュが不一致
+    | VersionMismatchDeploy
+      -- ^ デプロイ日時が不一致
+    | VersionMismatchBoth
+      -- ^ コミットハッシュ・デプロイ日時の双方が不一致
+    deriving (Eq, Show)
+
+-- | クライアント側ビルド情報とサーバ側デプロイ情報を突合し、更新ずれの有無を純粋に判定する。
+-- @"unknown"@ は Git 非管理環境フォールバック値のため不一致判定の対象外とする。
+compareClientAndServerVersion :: Ffi.ClientBuildInfo -> SystemVersionInfo -> VersionComparison
+compareClientAndServerVersion clientInfo serverInfo =
+    let validCommit :: Maybe Text -> Maybe Text
+        validCommit (Just c) | not (Txt.null c) && c /= "unknown" = Just c
+        validCommit _                                             = Nothing
+
+        validDeploy :: Maybe Text -> Maybe Text
+        validDeploy (Just d) | not (Txt.null d) = Just d
+        validDeploy _                           = Nothing
+
+        commitCmp :: Maybe Bool
+        commitCmp = case (validCommit clientInfo.commit, validCommit serverInfo.commit) of
+            (Just c1, Just c2) -> Just (c1 /= c2)
+            _                  -> Nothing
+
+        deployCmp :: Maybe Bool
+        deployCmp = case (validDeploy clientInfo.deployedAt, validDeploy serverInfo.deployedAt) of
+            (Just d1, Just d2) -> Just (d1 /= d2)
+            _                  -> Nothing
+    in  case (commitCmp, deployCmp) of
+            (Nothing, Nothing)       -> VersionNotComparable
+            (Just True, Just True)   -> VersionMismatchBoth
+            (Just True, _)           -> VersionMismatchCommit
+            (_, Just True)           -> VersionMismatchDeploy
+            _                        -> VersionMatch
+
+-- | 「バージョン情報」モーダルの状態。
+data VersionInfoModalState = VersionInfoModalState
+    { modalOpen       :: !Bool
+      -- ^ モーダルを表示中か
+    , clientBuildInfo :: !Ffi.ClientBuildInfo
+      -- ^ HTML @\<meta\>@ タグから読み取ったクライアントビルド・デプロイ情報
+    , serverState     :: !ServerVersionLoadState
+      -- ^ @GET /api/system/version@ の取得状態
+    , swStatus        :: !Ffi.ServiceWorkerStatus
+      -- ^ ブラウザの Service Worker 登録・制御・キャッシュ状態
+    , isCheckingSw    :: !Bool
+      -- ^ 手動 @registration.update()@ を実行中か
+    , swCheckOutcome  :: !(Maybe Ffi.SwUpdateOutcome)
+      -- ^ 直近の手動更新確認結果
+    , fetchSeq        :: !Int
+      -- ^ 古い非同期応答を破棄するための世代トークン
+    } deriving (Eq, Show)
+
+-- | 既定の閉じた 'VersionInfoModalState'。
+emptyVersionInfoModalState :: VersionInfoModalState
+emptyVersionInfoModalState = VersionInfoModalState
+    { modalOpen       = False
+    , clientBuildInfo = Ffi.emptyClientBuildInfo
+    , serverState     = ServerVersionIdle
+    , swStatus        = Ffi.emptyServiceWorkerStatus
+    , isCheckingSw    = False
+    , swCheckOutcome  = Nothing
+    , fetchSeq        = 0
     }
 
 -- | アカウント設定モーダル内でいずれかの変更 API リクエストが進行中かを返す。
@@ -1413,6 +1545,8 @@ data ClientState = ClientState
       -- ^ 現在読み込み中の文書オープンがディープリンクまたは @popstate@ 由来か (失敗時にルート URL へ復帰)
     , appBasePath                  :: !AppBasePath
       -- ^ 同一オリジンのアプリベースパス (文書一覧リンクの @href@ 生成に利用)
+    , versionInfo                  :: !VersionInfoModalState
+      -- ^ バージョン情報・Service Worker 稼働状態モーダルの状態
     } deriving (Eq, Show)
 
 -- | クライアント MVU ループで処理するアクション。
@@ -1865,6 +1999,20 @@ data ClientAction
       -- ^ 自動消去トーストのタイマーを一時停止する (ブラウザ実行時は JS 側で直接一時停止し、本アクションは純粋 MVU 整合・テスト用)
     | ResumeNoticeAutoDismiss
       -- ^ 自動消去トーストのタイマーを再開する (ブラウザ実行時は JS 側で直接再開し、本アクションは純粋 MVU 整合・テスト用)
+    | OpenVersionInfoModal
+      -- ^ ヘッダ「表示」設定パネル末尾から「バージョン情報」モーダルを開き、クライアント・SW・サーバ情報を取得する
+    | CloseVersionInfoModal
+      -- ^ 「バージョン情報」モーダルを閉じる
+    | RefreshVersionInfo
+      -- ^ 「バージョン情報」モーダル内でクライアント・SW・サーバ情報を再取得する
+    | VersionDiagnosticsLoaded !Int !Ffi.ClientBuildInfo !Ffi.ServiceWorkerStatus
+      -- ^ クライアントメタデータおよび Service Worker 稼働状態の取得完了 (取得世代, ビルド情報, SW 状態)
+    | ServerVersionLoadedResult !Int !Int !(Either ApiClientError SystemVersionInfo)
+      -- ^ @GET /api/system/version@ の結果受信 (認証セッション世代, 取得世代, 結果)
+    | TriggerSwUpdateCheck
+      -- ^ 「バージョン情報」モーダル内から手動で @registration.update()@ を実行する
+    | SwUpdateCheckCompleted !Int !Ffi.SwUpdateCheckResult
+      -- ^ 手動 Service Worker 更新確認の完了通知 (取得世代, 判定結果と最新 SW 状態)
     deriving (Eq, Show)
 
 -- | 拡張一覧のメタデータ・コマンド情報を取り込んで初期クライアント状態を構築する。
@@ -2002,6 +2150,7 @@ initialClientStateWithBase initBasePath exts =
             , openingHistoryMode           = Nothing
             , openingFromDeepLink          = False
             , appBasePath                  = initBasePath
+            , versionInfo                  = emptyVersionInfoModalState
             }
   where
     toCatalogEntry :: Extension -> ExtensionCatalogEntry
@@ -2124,6 +2273,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , confirmPermanentDelete       = Nothing
     , lastError                    = mErr <|> state.pendingRouteError
     , pendingRouteError            = Nothing
+    , versionInfo                  = emptyVersionInfoModalState { fetchSeq = state.versionInfo.fetchSeq + 1 }
     }
 
 -- | 任意の表示名入力欄の生文字列を検証する。空白のみの入力は未設定 ('Nothing') とみなす。
@@ -2720,6 +2870,7 @@ shouldAutoFocusEditorOnOpen state = case state.selectedDocument of
             && not state.exportModalOpen
             && not state.shortcutsModalOpen
             && not state.accountSettings.accountModalOpen
+            && not state.versionInfo.modalOpen
             && not state.confirmEmptyTrash
             && isNothing state.confirmSoftDelete
             && isNothing state.confirmPermanentDelete
@@ -4245,6 +4396,13 @@ mayAffectPreview action = case action of
     NoticeAutoDismissExpired{}            -> False
     PauseNoticeAutoDismiss                -> False
     ResumeNoticeAutoDismiss               -> False
+    OpenVersionInfoModal                  -> False
+    CloseVersionInfoModal                 -> False
+    RefreshVersionInfo                    -> False
+    VersionDiagnosticsLoaded{}            -> False
+    ServerVersionLoadedResult{}           -> False
+    TriggerSwUpdateCheck                  -> False
+    SwUpdateCheckCompleted{}              -> False
     _                                     -> True
 
 shouldCloseOverflowMenus :: ClientAction -> Bool
@@ -4258,6 +4416,7 @@ shouldCloseOverflowMenus action = case action of
     EditorEventReceived EvtTogglePreview      -> True
     EditorEventReceived EvtOpenShortcutsHelp  -> True
     ToggleAccountSettings                     -> True
+    OpenVersionInfoModal                      -> True
     ExportCurrentDocument    -> True
     OpenExportModal          -> True
     SoftDeleteDocument{}     -> True
@@ -4361,6 +4520,13 @@ mayChangeSelectedDocument action = case action of
     NoticeAutoDismissExpired{}                -> False
     PauseNoticeAutoDismiss                    -> False
     ResumeNoticeAutoDismiss                   -> False
+    OpenVersionInfoModal                      -> False
+    CloseVersionInfoModal                     -> False
+    RefreshVersionInfo                        -> False
+    VersionDiagnosticsLoaded{}                -> False
+    ServerVersionLoadedResult{}               -> False
+    TriggerSwUpdateCheck                      -> False
+    SwUpdateCheckCompleted{}                  -> False
     _                                         -> True
 
 -- | Miso の MVU 更新関数。純粋な状態更新・認証状態管理・API 呼び出し・CodeMirror 6 コマンド送出を調停し、
@@ -4488,6 +4654,7 @@ isEditorPaneVisible st = not (st.isNarrowViewport && st.mobilePane == PaneList)
 hasBlockingModalOpen :: ClientState -> Bool
 hasBlockingModalOpen st =
     st.accountSettings.accountModalOpen
+        || st.versionInfo.modalOpen
         || isJust st.conflictMerge
         || isJust st.pendingNavigation
         || isJust st.confirmSoftDelete
@@ -4591,9 +4758,17 @@ updateClientCore env action = case action of
                                 -- popstate 時点でアドレスバーは既に遷移先へ移動済みのため、確認モーダル表示中は
                                 -- 現在編集中の文書 URL へ戻し、キャンセル時・リロード時の整合性を保つ。
                                 syncBrowserUrl HistoryReplace (currentAppRoute st)
-                                modify (\ s -> s { pendingNavigation = Just (NavPopStateRoute targetRoute), shortcutsModalOpen = False })
+                                modify $ \ s -> s
+                                    { pendingNavigation  = Just (NavPopStateRoute targetRoute)
+                                    , shortcutsModalOpen = False
+                                    , versionInfo        = closeVersionInfoState s.versionInfo
+                                    }
                             else do
-                                modify (\ s -> s { pendingDeepLinkDocId = Nothing, shortcutsModalOpen = False })
+                                modify $ \ s -> s
+                                    { pendingDeepLinkDocId = Nothing
+                                    , shortcutsModalOpen   = False
+                                    , versionInfo          = closeVersionInfoState s.versionInfo
+                                    }
                                 case targetRoute of
                                     RouteHome -> do
                                         flushSelectedCursorPosition
@@ -8894,6 +9069,107 @@ updateClientCore env action = case action of
         modify (setNoticePaused True)
     ResumeNoticeAutoDismiss ->
         modify (setNoticePaused False)
+    OpenVersionInfoModal -> do
+        st <- get
+        when (not (hasBlockingModalOpen st) || st.versionInfo.modalOpen) $ do
+            let nextFetchSeq :: Int
+                nextFetchSeq = st.versionInfo.fetchSeq + 1
+
+                initialServerState :: ServerVersionLoadState
+                initialServerState = determineServerVersionState st
+
+                shouldFetchServer :: Bool
+                shouldFetchServer = initialServerState == ServerVersionLoading
+            modify $ \ s -> s
+                { shortcutsModalOpen = False
+                , commandPaletteOpen = False
+                , exportModalOpen    = False
+                , versionInfo        = s.versionInfo
+                    { modalOpen      = True
+                    , serverState    = initialServerState
+                    , isCheckingSw   = False
+                    , swCheckOutcome = Nothing
+                    , fetchSeq       = nextFetchSeq
+                    }
+                }
+            io (VersionDiagnosticsLoaded nextFetchSeq <$> env.diagnostics.readClientBuildInfo <*> env.diagnostics.readServiceWorkerStatus)
+            when shouldFetchServer $
+                withAuthedApi (fmap (ServerVersionLoadedResult st.authSessionSeq nextFetchSeq) . fetchSystemVersion)
+    CloseVersionInfoModal ->
+        modify (\ s -> s { versionInfo = closeVersionInfoState s.versionInfo })
+    RefreshVersionInfo -> do
+        st <- get
+        when st.versionInfo.modalOpen $ do
+            let nextFetchSeq :: Int
+                nextFetchSeq = st.versionInfo.fetchSeq + 1
+
+                nextServerState :: ServerVersionLoadState
+                nextServerState = determineServerVersionState st
+
+                shouldFetchServer :: Bool
+                shouldFetchServer = nextServerState == ServerVersionLoading
+            modify $ \ s -> s
+                { versionInfo = s.versionInfo
+                    { serverState    = nextServerState
+                    , isCheckingSw   = False
+                    , swCheckOutcome = Nothing
+                    , fetchSeq       = nextFetchSeq
+                    }
+                }
+            io (VersionDiagnosticsLoaded nextFetchSeq <$> env.diagnostics.readClientBuildInfo <*> env.diagnostics.readServiceWorkerStatus)
+            when shouldFetchServer $
+                withAuthedApi (fmap (ServerVersionLoadedResult st.authSessionSeq nextFetchSeq) . fetchSystemVersion)
+    VersionDiagnosticsLoaded fSeq buildInfo swSt ->
+        modify $ \ s ->
+            if s.versionInfo.modalOpen && s.versionInfo.fetchSeq == fSeq
+                then
+                    let nextSwStatus :: Ffi.ServiceWorkerStatus
+                        nextSwStatus =
+                            if s.versionInfo.isCheckingSw || isJust s.versionInfo.swCheckOutcome
+                                then s.versionInfo.swStatus
+                                else swSt
+                    in  s
+                            { versionInfo = s.versionInfo
+                                { clientBuildInfo = buildInfo
+                                , swStatus        = nextSwStatus
+                                }
+                            }
+                else s
+    ServerVersionLoadedResult authSeq fSeq eRes ->
+        guardAuthResponse authSeq eRes $
+            modify $ \ s ->
+                if s.versionInfo.modalOpen && s.versionInfo.fetchSeq == fSeq
+                    then s
+                        { versionInfo = s.versionInfo
+                            { serverState = case eRes of
+                                Right info -> ServerVersionLoaded info
+                                Left err   -> ServerVersionError (formatApiClientError env.messages err)
+                            }
+                        }
+                    else s
+    TriggerSwUpdateCheck -> do
+        st <- get
+        when (st.versionInfo.modalOpen && not st.versionInfo.isCheckingSw) $ do
+            let curFetchSeq :: Int
+                curFetchSeq = st.versionInfo.fetchSeq
+            modify $ \ s -> s
+                { versionInfo = s.versionInfo
+                    { isCheckingSw   = True
+                    , swCheckOutcome = Nothing
+                    }
+                }
+            io (SwUpdateCheckCompleted curFetchSeq <$> env.diagnostics.checkServiceWorkerUpdate)
+    SwUpdateCheckCompleted fSeq res ->
+        modify $ \ s ->
+            if s.versionInfo.modalOpen && s.versionInfo.fetchSeq == fSeq
+                then s
+                    { versionInfo = s.versionInfo
+                        { isCheckingSw   = False
+                        , swStatus       = res.status
+                        , swCheckOutcome = Just res.outcome
+                        }
+                    }
+                else s
     ToggleAccountSettings ->
         modify $ \ s ->
             if s.accountSettings.accountModalOpen
@@ -8910,6 +9186,7 @@ updateClientCore env action = case action of
                                 , accountDisplayNameInput = maybe "" toText session.user.displayName
                                 }
                             , shortcutsModalOpen = False
+                            , versionInfo        = closeVersionInfoState s.versionInfo
                             }
                     _ -> s
     InputAccountDisplayName raw ->
@@ -9855,6 +10132,21 @@ updateClientCore env action = case action of
             || case st.authState of
                 AuthOfflineCached{} -> True
                 _                   -> False
+
+    determineServerVersionState :: ClientState -> ServerVersionLoadState
+    determineServerVersionState st
+        | st.networkStatus == NetworkOffline = ServerVersionOffline
+        | otherwise = case st.authState of
+            AuthAuthenticated{} -> ServerVersionLoading
+            AuthOfflineCached{} -> ServerVersionOffline
+            _                   -> ServerVersionUnauthenticated
+
+    closeVersionInfoState :: VersionInfoModalState -> VersionInfoModalState
+    closeVersionInfoState vi = vi
+        { modalOpen    = False
+        , isCheckingSw = False
+        , fetchSeq     = vi.fetchSeq + 1
+        }
 
     finalizeLocalLogout :: Maybe UserId -> NoticePersistence -> Text -> Effect () () ClientState ClientAction
     finalizeLocalLogout mPrevUid persist noticeMsg = do
@@ -11058,6 +11350,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , confirmPermanentDelete       = Nothing
     , lastError                    = state.pendingRouteError
     , pendingRouteError            = Nothing
+    , versionInfo                  = emptyVersionInfoModalState { fetchSeq = state.versionInfo.fetchSeq + 1 }
     }
 
 resetWorkspaceForAuthenticated ::
@@ -11169,6 +11462,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , confirmPermanentDelete       = Nothing
     , lastError                    = state.pendingRouteError
     , pendingRouteError            = Nothing
+    , versionInfo                  = emptyVersionInfoModalState { fetchSeq = state.versionInfo.fetchSeq + 1 }
     }
 
 filterDraftsForOwner :: UserId -> [StoredDraft] -> [StoredDraft]

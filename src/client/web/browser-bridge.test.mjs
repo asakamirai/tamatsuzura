@@ -13,12 +13,16 @@ import {
   MIN_TOAST_RESUME_MS,
   PENDING_SAVES_STORE,
   SYNC_CONFLICTS_STORE,
+  TamaTsuzuraDiagnosticsBridge,
   TamaTsuzuraDraftStorageBridge,
   TamaTsuzuraOfflineStoreBridge,
   TamaTsuzuraToastBridge,
   USER_EXT_PREFS_STORE,
+  checkServiceWorkerUpdateObject,
   classifyDocumentLinkClick,
   handleDocumentListLinkClick,
+  readClientBuildInfoObject,
+  readServiceWorkerStatusObject,
   resetSharedDbStateForTest,
   shouldDismissToastOnEscape,
 } from "./browser-bridge.js";
@@ -952,5 +956,196 @@ describe("M36 TamaTsuzuraToastBridge and Escape dismissal priority", () => {
     assert.equal(shouldDismissToastOnEscape(esc, mkDoc({ hasOverflow: true })), false);
     // Explicit focus inside the toast allows Escape to dismiss it directly even if a modal is open behind it.
     assert.equal(shouldDismissToastOnEscape(esc, mkDoc({ hasModal: true, focusInsideToast: true })), true);
+  });
+});
+
+describe("M38: client diagnostics and Service Worker update check bridge", () => {
+  it("reads and normalizes client build/deploy metadata from HTML meta tags", () => {
+    const metaValues = {
+      "tamatsuzura-client-commit": "  942e559-dirty  ",
+      "tamatsuzura-client-commit-date": "2026-12-04T12:15:56+09:00",
+      "tamatsuzura-client-built-at": "2026-12-04T03:20:00Z",
+      "tamatsuzura-cache-version": "abc123def456",
+      "tamatsuzura-deployed-at": "   ",
+    };
+    const fakeDoc = {
+      querySelector(sel) {
+        const m = sel.match(/^meta\[name="([^"]+)"\]$/);
+        if (!m || !(m[1] in metaValues)) return null;
+        return { getAttribute: (attr) => (attr === "content" ? metaValues[m[1]] : null) };
+      },
+    };
+    assert.deepEqual(readClientBuildInfoObject(fakeDoc), {
+      commit: "942e559-dirty",
+      commitDate: "2026-12-04T12:15:56+09:00",
+      builtAt: "2026-12-04T03:20:00Z",
+      cacheVersion: "abc123def456",
+      deployedAt: null,
+    });
+    assert.deepEqual(readClientBuildInfoObject(null), {
+      commit: null,
+      commitDate: null,
+      builtAt: null,
+      cacheVersion: null,
+      deployedAt: null,
+    });
+  });
+
+  it("reports Service Worker status and filters only tamatsuzura-shell-* cache keys", async () => {
+    const unsupported = await readServiceWorkerStatusObject({
+      nav: {},
+      win: { isSecureContext: true },
+      cachesObj: null,
+      swHook: null,
+    });
+    assert.equal(unsupported.supported, false);
+    assert.equal(unsupported.registered, false);
+
+    const insecure = await readServiceWorkerStatusObject({
+      nav: { serviceWorker: {} },
+      win: { isSecureContext: false },
+      cachesObj: null,
+      swHook: null,
+    });
+    assert.equal(insecure.supported, false);
+
+    const reg = {
+      scope: "https://example.com/editor/",
+      waiting: { state: "installed" },
+      installing: null,
+    };
+    const activeStatus = await readServiceWorkerStatusObject({
+      nav: {
+        serviceWorker: {
+          controller: { state: "activated" },
+          getRegistration: async () => reg,
+        },
+      },
+      win: { isSecureContext: true },
+      cachesObj: {
+        keys: async () => ["other-app-cache", "tamatsuzura-shell-bbb", "tamatsuzura-shell-aaa"],
+      },
+      swHook: null,
+      derivedAppBase: "/editor/",
+    });
+    assert.deepEqual(activeStatus, {
+      supported: true,
+      registered: true,
+      scope: "https://example.com/editor/",
+      hasController: true,
+      hasWaitingUpdate: true,
+      hasInstallingUpdate: false,
+      cacheNames: ["tamatsuzura-shell-aaa", "tamatsuzura-shell-bbb"],
+    });
+  });
+
+  it("handles manual SW update checks across offline, up-to-date, update-available, and SecurityError failure paths", async () => {
+    const offlineRes = await checkServiceWorkerUpdateObject({
+      nav: { onLine: false, serviceWorker: { controller: null, getRegistration: async () => null } },
+      win: { isSecureContext: true },
+      cachesObj: { keys: async () => [] },
+      swHook: null,
+    });
+    assert.equal(offlineRes.outcome, "offline");
+
+    const notRegRes = await checkServiceWorkerUpdateObject({
+      nav: { onLine: true, serviceWorker: { controller: null, getRegistration: async () => null } },
+      win: { isSecureContext: true },
+      cachesObj: { keys: async () => [] },
+      swHook: null,
+    });
+    assert.equal(notRegRes.outcome, "not_registered");
+
+    let updateCalls = 0;
+    let presentCalls = 0;
+    const reg = {
+      scope: "https://example.com/editor/",
+      waiting: null,
+      installing: null,
+      update: async () => {
+        updateCalls += 1;
+      },
+    };
+    const swHook = {
+      getRegistration: () => reg,
+      presentWaitingUpdate: () => {
+        presentCalls += 1;
+        return true;
+      },
+    };
+    const envBase = {
+      nav: { onLine: true, serviceWorker: { controller: { state: "activated" } } },
+      win: { isSecureContext: true },
+      cachesObj: { keys: async () => ["tamatsuzura-shell-v1"] },
+      swHook,
+    };
+
+    const upToDateRes = await checkServiceWorkerUpdateObject(envBase);
+    assert.equal(upToDateRes.outcome, "up_to_date");
+    assert.equal(updateCalls, 1);
+    assert.equal(presentCalls, 0);
+
+    // Waiting worker detected after update() triggers presentWaitingUpdate hook
+    reg.update = async () => {
+      reg.waiting = { state: "installed" };
+    };
+    const availRes = await checkServiceWorkerUpdateObject(envBase);
+    assert.equal(availRes.outcome, "update_available");
+    assert.equal(availRes.status.hasWaitingUpdate, true);
+    assert.equal(presentCalls, 1);
+
+    // SecurityError / network failure is surfaced cleanly in detail
+    reg.waiting = null;
+    reg.update = async () => {
+      throw new Error("SecurityError: The path of the provided scope is not under the max scope allowed");
+    };
+    const errRes = await checkServiceWorkerUpdateObject(envBase);
+    assert.equal(errRes.outcome, "error");
+    assert.match(errRes.detail, /SecurityError/);
+
+    // Installing worker reports update_available without calling presentWaitingUpdate
+    const presentBeforeInstalling = presentCalls;
+    reg.waiting = null;
+    reg.installing = { state: "installing" };
+    reg.update = async () => {};
+    const installingRes = await checkServiceWorkerUpdateObject(envBase);
+    assert.equal(installingRes.outcome, "update_available");
+    assert.equal(installingRes.status.hasInstallingUpdate, true);
+    assert.equal(presentCalls, presentBeforeInstalling);
+  });
+
+  it("survives SecurityError thrown by navigator.serviceWorker getter and exposes JSON wrappers on TamaTsuzuraDiagnosticsBridge", async () => {
+    const hostileNav = {};
+    Object.defineProperty(hostileNav, "serviceWorker", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        throw new Error("SecurityError: Access to serviceWorker is denied in this context");
+      },
+    });
+    const status = await readServiceWorkerStatusObject({
+      nav: hostileNav,
+      win: { isSecureContext: true },
+      cachesObj: null,
+      swHook: null,
+    });
+    assert.equal(status.supported, false);
+    assert.equal(status.registered, false);
+
+    const checkRes = await checkServiceWorkerUpdateObject({
+      nav: hostileNav,
+      win: { isSecureContext: true },
+      cachesObj: null,
+      swHook: null,
+    });
+    assert.equal(checkRes.outcome, "unsupported");
+
+    const bridge = new TamaTsuzuraDiagnosticsBridge();
+    const buildParsed = JSON.parse(bridge.readClientBuildInfoJson());
+    assert.equal(buildParsed.commit, null);
+    const swParsed = JSON.parse(await bridge.readServiceWorkerStatusJson());
+    assert.equal(typeof swParsed.supported, "boolean");
+    const updParsed = JSON.parse(await bridge.checkServiceWorkerUpdateJson());
+    assert.equal(typeof updParsed.outcome, "string");
   });
 });

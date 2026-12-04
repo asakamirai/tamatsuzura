@@ -2624,7 +2624,8 @@ body {
   .tt-modal-card.tt-account-modal,
   .tt-modal-card.tt-export-modal,
   .tt-modal-card.tt-merge-modal,
-  .tt-modal-card.tt-shortcuts-modal {
+  .tt-modal-card.tt-shortcuts-modal,
+  .tt-modal-card.tt-version-modal {
     max-height: calc(var(--tt-viewport-height, 100dvh) - 2rem);
   }
 
@@ -4089,5 +4090,175 @@ body {
   :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])):is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-save-btn {
     padding-left: 0.32rem;
     padding-right: 0.32rem;
+  }
+}
+
+/* ============================================================================
+ * M38: Version Info & Service Worker Diagnostics Modal
+ * ============================================================================ */
+
+.tt-display-version-group {
+  margin-left: auto;
+}
+
+.tt-version-trigger-btn {
+  font-size: 0.8rem;
+  opacity: 0.92;
+}
+
+.tt-version-modal {
+  max-width: 540px;
+  width: min(100%, 540px);
+  max-height: 88vh;
+  overflow-y: auto;
+}
+
+.tt-version-lead {
+  margin-top: 0;
+  color: var(--tt-muted);
+  font-size: 0.88rem;
+}
+
+.tt-version-status-box {
+  padding: 0.55rem 0.75rem;
+  border-radius: 8px;
+  font-size: 0.86rem;
+  line-height: 1.45;
+  margin-bottom: 0.5rem;
+}
+
+.tt-version-status-match {
+  background: var(--tt-ok-bg);
+  color: var(--tt-ok-text);
+  border: 1px solid var(--tt-ok-border, var(--tt-border));
+}
+
+.tt-version-status-mismatch {
+  background: var(--tt-warn-bg);
+  color: var(--tt-warn-text);
+  border: 1px solid var(--tt-warn-border, var(--tt-border));
+  font-weight: 600;
+}
+
+.tt-version-section {
+  padding-top: 10px;
+  margin-top: 10px;
+  border-top: 1px solid var(--tt-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tt-version-section h3 {
+  margin: 0;
+  font-size: 0.93rem;
+}
+
+.tt-version-dl {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tt-version-row {
+  display: grid;
+  grid-template-columns: minmax(7.5rem, 9.5rem) minmax(0, 1fr);
+  gap: 0.5rem;
+  align-items: baseline;
+  font-size: 0.86rem;
+}
+
+.tt-version-label {
+  margin: 0;
+  color: var(--tt-muted);
+  font-weight: 500;
+}
+
+.tt-version-value {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.83rem;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.tt-version-note {
+  margin: 0;
+  font-size: 0.86rem;
+  color: var(--tt-muted);
+}
+
+.tt-version-error {
+  color: var(--tt-err-text);
+}
+
+.tt-version-cache-list {
+  margin: 0;
+  padding-left: 1.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tt-version-cache-list code {
+  font-size: 0.78rem;
+  word-break: break-all;
+}
+
+.tt-version-sw-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.tt-version-sw-outcome {
+  margin: 2px 0 0;
+  padding: 0.45rem 0.65rem;
+  border-radius: 6px;
+  font-size: 0.84rem;
+  line-height: 1.4;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.tt-version-sw-outcome-ok {
+  background: var(--tt-ok-bg);
+  color: var(--tt-ok-text);
+  border: 1px solid var(--tt-ok-border);
+}
+
+.tt-version-sw-outcome-info {
+  background: var(--tt-primary-soft);
+  color: var(--tt-primary-text);
+  border: 1px solid var(--tt-primary-border);
+}
+
+.tt-version-sw-outcome-warn {
+  background: var(--tt-warn-bg);
+  color: var(--tt-warn-text);
+  border: 1px solid var(--tt-warn-border);
+}
+
+.tt-version-sw-outcome-error {
+  background: var(--tt-err-bg);
+  color: var(--tt-err-text);
+  border: 1px solid var(--tt-err-border);
+}
+
+@media (max-width: 520px) {
+  .tt-display-version-group {
+    margin-left: 0;
+  }
+
+  .tt-version-modal {
+    width: 100%;
+    max-width: none;
+  }
+
+  .tt-version-row {
+    grid-template-columns: 1fr;
+    gap: 0.12rem;
   }
 }
