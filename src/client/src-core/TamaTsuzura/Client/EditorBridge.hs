@@ -294,6 +294,8 @@ data EditorCommand
       -- ^ 検索パネルの検索語入力欄へフォーカスを移し選択状態にする
     | CmdFocusCommandPaletteInput
       -- ^ コマンドパレットの検索入力欄へフォーカスを移す
+    | CmdFocusMacroRepeatInput
+      -- ^ マクロ回数指定モーダルの回数入力欄 (または実行ボタン) へフォーカスを移す
     | CmdInsertMarkdownSnippet !Text !Text !Bool
       -- ^ 任意の Markdown 補助スニペットを単純挿入する (前置テキスト, 後置テキスト, 行頭前置モードか。標準装飾はスマート変換コマンド群を優先)
     | CmdToggleInlineFormat !InlineFormatKind
@@ -392,6 +394,9 @@ instance ToJSON EditorCommand where
         ]
     toJSON CmdFocusCommandPaletteInput = Aeson.object
         [ "type" Aeson..= ("focusCommandPaletteInput" :: Text)
+        ]
+    toJSON CmdFocusMacroRepeatInput = Aeson.object
+        [ "type" Aeson..= ("focusMacroRepeatInput" :: Text)
         ]
     toJSON (CmdInsertMarkdownSnippet prefix suffix isLinePrefix) = Aeson.object
         [ "type"         Aeson..= ("insertMarkdownSnippet" :: Text)

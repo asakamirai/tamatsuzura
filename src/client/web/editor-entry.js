@@ -3097,6 +3097,38 @@ class TamaTsuzuraEditorManager {
           }
         }
         break;
+      case "focusMacroRepeatInput":
+        if (typeof document !== "undefined") {
+          const tryFocusMacroRepeat = (remainingAttempts) => {
+            const inputEl = document.getElementById("tt-macro-repeat-count-input");
+            if (inputEl && !inputEl.disabled && typeof inputEl.focus === "function") {
+              inputEl.focus();
+              if (typeof inputEl.select === "function") {
+                inputEl.select();
+              }
+              return;
+            }
+            const runBtn = document.getElementById("tt-macro-repeat-run-btn");
+            if (runBtn && !runBtn.disabled && typeof runBtn.focus === "function") {
+              runBtn.focus();
+              return;
+            }
+            const untilEndEl = document.getElementById("tt-macro-repeat-until-end");
+            if (untilEndEl && !untilEndEl.disabled && typeof untilEndEl.focus === "function") {
+              untilEndEl.focus();
+              return;
+            }
+            if (remainingAttempts > 0 && typeof requestAnimationFrame === "function") {
+              requestAnimationFrame(() => tryFocusMacroRepeat(remainingAttempts - 1));
+            }
+          };
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => tryFocusMacroRepeat(2));
+          } else {
+            tryFocusMacroRepeat(0);
+          }
+        }
+        break;
       case "insertMarkdownSnippet":
         if (this.view && !this.currentReadOnly) {
           const prefix = typeof cmd.prefix === "string" ? cmd.prefix : "";

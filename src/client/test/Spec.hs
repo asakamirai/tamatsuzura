@@ -13772,6 +13772,129 @@ spec = do
                     stAfterDelayed.macroStore `shouldBe` defaultMacroStore
                 Nothing -> expectationFailure "Expected activeRecIdForDel"
 
+    describe "M43 Phase 3: Macro recording indicator, repeat modal, slot manager modal, and palette UI" $ do
+        it "renders REC indicator, toolbar/palette macro entries, repeat modal, and slot manager modal in viewClient" $ do
+            doc <- mkSampleDocument "doc-macro-ui-1" "UI Doc"
+            authBase <- mkAuthenticatedState
+            (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let stepsSample :: [MacroStep]
+                stepsSample =
+                    [ MacroInsertText "- "
+                    , MacroEditorCmd "cursorLineDown"
+                    , MacroExtensionCmd (ExtensionId "ruby-tools") (CommandId "strip-ruby")
+                    ]
+                storeWithSlots :: MacroStore
+                storeWithSlots = case saveMacroAsNewSlot "見出し整形" stepsSample (upsertRecordedMacro quickSlotId "クイックスロット" stepsSample defaultMacroStore) of
+                    Right (_, st) -> st
+                    Left _        -> defaultMacroStore
+                stBase :: ClientState
+                stBase = authBase
+                    { selectedDocument = Just doc
+                    , draft            = draftFromDocument doc
+                    , macroStore       = storeWithSlots
+                    , toolbarMenuOpen  = True
+                    }
+
+            -- 1. Recording indicator in statusbar & toolbar overflow menu macro buttons
+            let renderStateHtml :: ClientState -> Text
+                renderStateHtml st =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st (viewClient jaMessages st)))
+            (stRec, _) <- runActionQueue baseEnv
+                [ ToggleMacroRecording
+                , EditorEventReceived (EvtMacroRecordingStateChanged 1 True 4)
+                ]
+                stBase
+            let htmlRec :: Text
+                htmlRec = renderStateHtml stRec
+            htmlRec `shouldSatisfy` Txt.isInfixOf "tt-macro-rec-indicator"
+            htmlRec `shouldSatisfy` Txt.isInfixOf "REC"
+            htmlRec `shouldSatisfy` Txt.isInfixOf "4 操作"
+            htmlRec `shouldSatisfy` Txt.isInfixOf "録画停止"
+            htmlRec `shouldSatisfy` Txt.isInfixOf "マクロ管理"
+
+            -- 2. Command palette includes macro entries with shortcut hints
+            let stPalette :: ClientState
+                stPalette = stBase { commandPaletteOpen = True, commandPaletteQuery = "マクロ" }
+                htmlPalette :: Text
+                htmlPalette = renderStateHtml stPalette
+            htmlPalette `shouldSatisfy` Txt.isInfixOf "マクロ録画開始"
+            htmlPalette `shouldSatisfy` Txt.isInfixOf "Ctrl+Alt+Shift+R"
+            htmlPalette `shouldSatisfy` Txt.isInfixOf "マクロ管理"
+
+            -- 3. Repeat modal renders count input, until-end checkbox, slot selector, and emits CmdFocusMacroRepeatInput
+            writeIORef cmdRef []
+            (stRepeatOpen, _) <- runActionQueue baseEnv
+                [ OpenMacroRepeatModal Nothing
+                , UpdateMacroRepeatCountInput "0"
+                , ExecuteMacroRepeat
+                ]
+                stBase
+            cmdsFocus <- readIORef cmdRef
+            elem CmdFocusMacroRepeatInput cmdsFocus `shouldBe` True
+            stRepeatOpen.macroUiState.macroRepeatModalOpen `shouldBe` True
+            let htmlRepeat :: Text
+                htmlRepeat = renderStateHtml stRepeatOpen
+            htmlRepeat `shouldSatisfy` Txt.isInfixOf "tt-macro-repeat-modal"
+            htmlRepeat `shouldSatisfy` Txt.isInfixOf "tt-macro-repeat-count-input"
+            htmlRepeat `shouldSatisfy` Txt.isInfixOf "tt-macro-repeat-until-end"
+            htmlRepeat `shouldSatisfy` Txt.isInfixOf "末尾（最終行）まで繰り返す"
+            htmlRepeat `shouldSatisfy` Txt.isInfixOf "1〜10000"
+
+            -- 4. Slot manager modal renders active badge, step preview chips, and inline rename form
+            let namedId :: MacroSlotId
+                namedId = storeWithSlots.activeSlotId
+            (stManager, _) <- runActionQueue baseEnv
+                [ OpenMacroManagerModal
+                , StartRenameMacroSlot namedId
+                ]
+                stBase
+            let htmlManager :: Text
+                htmlManager = renderStateHtml stManager
+            htmlManager `shouldSatisfy` Txt.isInfixOf "tt-macro-manager-modal"
+            htmlManager `shouldSatisfy` Txt.isInfixOf "見出し整形"
+            htmlManager `shouldSatisfy` Txt.isInfixOf "tt-macro-active-badge"
+            htmlManager `shouldSatisfy` Txt.isInfixOf "tt-macro-step-chip"
+            htmlManager `shouldSatisfy` Txt.isInfixOf "ext:ruby-tools/strip-ruby"
+            htmlManager `shouldSatisfy` Txt.isInfixOf "tt-macro-rename-form"
+            htmlManager `shouldSatisfy` Txt.isInfixOf "role=\"group\""
+
+            -- 5. Critical regression: deleting quickSlotId while a named slot exists falls back to named slot in repeat modal
+            let storeNamedOnly :: MacroStore
+                storeNamedOnly = setActiveMacroSlot quickSlotId (deleteMacroSlot quickSlotId storeWithSlots)
+                stNamedOnly :: ClientState
+                stNamedOnly = stBase { macroStore = storeNamedOnly }
+            (stRepeatFallback, _) <- runActionQueue baseEnv [OpenMacroRepeatModal Nothing] stNamedOnly
+            stRepeatFallback.macroUiState.macroRepeatSlotId `shouldBe` namedId
+            let htmlFallback :: Text
+                htmlFallback = renderStateHtml stRepeatFallback
+            htmlFallback `shouldSatisfy` Txt.isInfixOf "見出し整形"
+            htmlFallback `shouldSatisfy` (not . Txt.isInfixOf "再生できるマクロ操作が記録されていません。")
+
+            -- 6. Empty store shows empty notices and disables repeat run / save-as-new buttons
+            let stEmptyStore :: ClientState
+                stEmptyStore = stBase { macroStore = defaultMacroStore }
+            (stEmptyRepeat, _) <- runActionQueue baseEnv [OpenMacroRepeatModal Nothing] stEmptyStore
+            let htmlEmptyRepeat :: Text
+                htmlEmptyRepeat = renderStateHtml stEmptyRepeat
+            htmlEmptyRepeat `shouldSatisfy` Txt.isInfixOf "再生できるマクロ操作が記録されていません。"
+            (stEmptyMgr, _) <- runActionQueue baseEnv [OpenMacroManagerModal] (stEmptyStore { commandPaletteOpen = True, commandPaletteQuery = "abc" })
+            stEmptyMgr.commandPaletteOpen `shouldBe` False
+            stEmptyMgr.commandPaletteQuery `shouldBe` ""
+            let htmlEmptyMgr :: Text
+                htmlEmptyMgr = renderStateHtml stEmptyMgr
+            htmlEmptyMgr `shouldSatisfy` Txt.isInfixOf "まだ記録されたマクロはありません。"
+
+            -- 7. Read-only / ModePreview guards and auto-closing repeat modal on document leave
+            let stTrashed :: ClientState
+                stTrashed = stBase { selectedDocument = Just (withDocDeletedAt (Just sampleUtcTime) doc) }
+            (stTrashedRepeat, _) <- runActionQueue baseEnv [OpenMacroRepeatModal Nothing] stTrashed
+            stTrashedRepeat.macroUiState.macroRepeatModalOpen `shouldBe` False
+            (stLeftDoc, _) <- runActionQueue baseEnv [SetEditorViewMode ModePreview] stRepeatOpen
+            stLeftDoc.macroUiState.macroRepeatModalOpen `shouldBe` False
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse

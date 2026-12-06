@@ -95,6 +95,7 @@ module TamaTsuzura.Client.App
     , isListFiltersExpanded
     , activeDetailFilterCount
     , isMobileBottomToolbarActive
+    , isEditorEditableForMacro
     , shouldAutoFocusEditorOnOpen
     , lookupClampedCursorPosition
     , buildListQueryFromFilter
@@ -4897,6 +4898,13 @@ updateClient env action = do
                 when (isJust stAfterDocCheck.macroUiState.macroActiveReplayId) $ do
                     modify (\ s -> s { macroUiState = s.macroUiState { macroActiveReplayId = Nothing } })
                     io_ (env.sendEditorCmd CmdMacroCancelReplay)
+                when stAfterDocCheck.macroUiState.macroRepeatModalOpen $
+                    modify $ \ s -> s
+                        { macroUiState = s.macroUiState
+                            { macroRepeatModalOpen = False
+                            , macroRepeatError     = Nothing
+                            }
+                        }
             when (mayChangeSelectedDocument action && stAfterDocCheck.selectedDocument /= st0.selectedDocument) $
                 modify (\ s -> s { selectedRefreshSeq = s.selectedRefreshSeq + 1 })
             stAfter <- get
@@ -5002,6 +5010,22 @@ canRunMarkdownHelper st =
 
 isEditorPaneVisible :: ClientState -> Bool
 isEditorPaneVisible st = not (st.isNarrowViewport && st.mobilePane == PaneList)
+
+-- | 現在エディタがキーボードマクロの録画・再生を受け付けられる状態かを判定する。
+-- ビュー層 ('View.hs') と更新層 ('App.hs') で判定を単一ソース化するために公開する。
+isEditorEditableForMacro :: ClientState -> Bool
+isEditorEditableForMacro stNow = case stNow.selectedDocument of
+    Just doc ->
+        not (isTrashed doc)
+            && isEditorPaneVisible stNow
+            && stNow.editorViewMode /= ModePreview
+            && not stNow.revisionHistory.isHistoryOpen
+            && not stNow.extensionsPanelOpen
+            && isNothing stNow.savingDocument
+            && isNothing stNow.mutatingDocumentId
+            && isNothing stNow.restoringRevisionDoc
+    Nothing ->
+        False
 
 hasBlockingModalOpen :: ClientState -> Bool
 hasBlockingModalOpen st =
@@ -9613,6 +9637,7 @@ updateClientCore env action = case action of
                 else s
     ToggleMacroRecording -> do
         st <- get
+        modify (\ s -> s { commandPaletteOpen = False, commandPaletteQuery = "" })
         if st.macroUiState.macroRecording
             then do
                 modify (\ s -> s { macroUiState = s.macroUiState { macroRecording = False, macroStepCount = 0 } })
@@ -9642,6 +9667,7 @@ updateClientCore env action = case action of
             io_ (env.sendEditorCmd CmdMacroStopRecording)
     PlayActiveMacroOnce -> do
         st <- get
+        modify (\ s -> s { commandPaletteOpen = False, commandPaletteQuery = "" })
         startMacroReplayForSlot st.macroStore.activeSlotId (MacroPlayCount 1)
     PlayMacroSlotOnce targetSlotId -> do
         modify $ \ s -> s
@@ -9657,13 +9683,22 @@ updateClientCore env action = case action of
         if not (isEditorEditableForMacro st)
             then modify (setAutoDismissNotice env.messages.macroUi.noticeCannotRecordReadOnly)
             else when (not (hasBlockingModalOpen st) || st.macroUiState.macroManagerModalOpen) $ do
-                let slotToUse :: MacroSlotId
-                    slotToUse = fromMaybe st.macroStore.activeSlotId mSlotId
+                let candidateSlot :: MacroSlotId
+                    candidateSlot = fromMaybe st.macroStore.activeSlotId mSlotId
+                    slotToUse :: MacroSlotId
+                    slotToUse = case findMacroSlot candidateSlot st.macroStore of
+                        Just _  -> candidateSlot
+                        Nothing -> case find (\ sl -> not (null sl.steps)) st.macroStore.slots of
+                            Just firstNonEmpty -> firstNonEmpty.slotId
+                            Nothing            -> case st.macroStore.slots of
+                                (firstSlot : _) -> firstSlot.slotId
+                                []              -> candidateSlot
                 modify $ \ s -> s
-                    { commandPaletteOpen = False
-                    , shortcutsModalOpen = False
-                    , exportModalOpen    = False
-                    , macroUiState       = s.macroUiState
+                    { commandPaletteOpen  = False
+                    , commandPaletteQuery = ""
+                    , shortcutsModalOpen  = False
+                    , exportModalOpen     = False
+                    , macroUiState        = s.macroUiState
                         { macroRepeatModalOpen  = True
                         , macroManagerModalOpen = False
                         , macroRepeatSlotId     = slotToUse
@@ -9672,6 +9707,7 @@ updateClientCore env action = case action of
                         , macroRepeatError      = Nothing
                         }
                     }
+                io_ (env.sendEditorCmd CmdFocusMacroRepeatInput)
     CloseMacroRepeatModal -> do
         modify $ \ s -> s
             { macroUiState = s.macroUiState
@@ -9745,9 +9781,10 @@ updateClientCore env action = case action of
         st <- get
         when (isJust (currentUserProfile st) && not (hasBlockingModalOpen st)) $
             modify $ \ s -> s
-                { commandPaletteOpen = False
-                , shortcutsModalOpen = False
-                , exportModalOpen    = False
+                { commandPaletteOpen  = False
+                , commandPaletteQuery = ""
+                , shortcutsModalOpen  = False
+                , exportModalOpen     = False
                 , macroUiState       = s.macroUiState
                     { macroManagerModalOpen = True
                     , macroRenamingSlotId   = Nothing
@@ -10508,20 +10545,6 @@ updateClientCore env action = case action of
             modify (\ s -> s { macroUiState = s.macroUiState { macroActiveReplayId = Nothing } })
             io_ (env.sendEditorCmd CmdMacroCancelReplay)
         io_ (env.sendEditorCmd CmdResetEditor)
-
-    isEditorEditableForMacro :: ClientState -> Bool
-    isEditorEditableForMacro stNow = case stNow.selectedDocument of
-        Just doc ->
-            not (isTrashed doc)
-                && isEditorPaneVisible stNow
-                && stNow.editorViewMode /= ModePreview
-                && not stNow.revisionHistory.isHistoryOpen
-                && not stNow.extensionsPanelOpen
-                && isNothing stNow.savingDocument
-                && isNothing stNow.mutatingDocumentId
-                && isNothing stNow.restoringRevisionDoc
-        Nothing ->
-            False
 
     startMacroReplayForSlot :: MacroSlotId -> MacroPlayMode -> Effect () () ClientState ClientAction
     startMacroReplayForSlot targetSlotId playMode = do
