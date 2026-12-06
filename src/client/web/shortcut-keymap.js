@@ -24,7 +24,12 @@ const MAC_OPTION_KEY_FALLBACK = {
   "\u0192": "F", // ƒ (Option+F)
   "\u03c0": "P", // π (Option+P)
   "\u00ae": "R", // ® (Option+R)
+  "\u2030": "R", // ‰ (Option+Shift+R)
   "\u2202": "D", // ∂ (Option+D)
+  "\u2248": "X", // ≈ (Option+X)
+  "\u02db": "X", // ˛ (Option+Shift+X)
+  "\u00b5": "M", // µ (Option+M)
+  "\u00c2": "M", // Â (Option+Shift+M)
 };
 
 export function isAltGraphPressed(event) {
@@ -215,6 +220,10 @@ export function buildDefaultShortcutBindings(isMacPlatform) {
     { chord: "Mod+Alt+P", target: "builtin:toggle_preview", markdownOnly: false },
     { chord: "Mod+Shift+P", target: "builtin:command_palette", markdownOnly: false },
     { chord: "Mod+/", target: "builtin:shortcuts_help", markdownOnly: false },
+    { chord: "Mod+Alt+Shift+R", target: "builtin:macro_toggle_record", markdownOnly: false },
+    { chord: "Mod+Alt+X", target: "builtin:macro_play_once", markdownOnly: false },
+    { chord: "Mod+Alt+Shift+X", target: "builtin:macro_play_repeat", markdownOnly: false },
+    { chord: "Mod+Alt+Shift+M", target: "builtin:macro_manager", markdownOnly: false },
   ];
   return bindings;
 }

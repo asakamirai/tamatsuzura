@@ -7,6 +7,7 @@ module TamaTsuzura.Client.I18n
     ( UiMessages(..)
     , ShortcutUiMessages(..)
     , VersionUiMessages(..)
+    , MacroUiMessages(..)
     , jaMessages
     , formatDocumentFormat
     , formatExtensionCategory
@@ -1161,6 +1162,8 @@ data UiMessages = UiMessages
       -- ^ ショートカットカスタマイズ UI・プレースホルダー分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     , versionUi                      :: !VersionUiMessages
       -- ^ バージョン情報・Service Worker 稼働状態モーダル用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
+    , macroUi                        :: !MacroUiMessages
+      -- ^ キーボードマクロ録画・再生・スロット管理 UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     } deriving (Eq, Show)
 
 -- | バージョン情報・デプロイ更新日時・Service Worker 稼働状態モーダル用の独立文言レコード。
@@ -1325,6 +1328,125 @@ data ShortcutUiMessages = ShortcutUiMessages
       -- ^ 検証エラー: 非サポートキー押下時の冒頭文言
     , errShortcutInvalidKey           :: !Text
       -- ^ 検証エラー: 不正キートークン
+    } deriving (Eq, Show)
+
+-- | キーボードマクロ録画・再生・複数スロット管理 UI およびショートカット表示用の独立文言レコード。
+-- 巨大な 'UiMessages' へ直接フィールドを増やすことによる GHC Wasm バイナリ肥大化を避けるため分離している。
+data MacroUiMessages = MacroUiMessages
+    { shortcutsCatMacro            :: !Text
+      -- ^ ショートカット一覧カテゴリ: キーボードマクロ
+    , shortcutLabelToggleRecord    :: !Text
+      -- ^ ショートカット名: マクロ録画 開始 / 停止
+    , shortcutLabelPlayOnce        :: !Text
+      -- ^ ショートカット名: マクロ再生 (1 回)
+    , shortcutLabelPlayRepeat      :: !Text
+      -- ^ ショートカット名: マクロを回数指定 / 末尾まで再生
+    , shortcutLabelManager         :: !Text
+      -- ^ ショートカット名: マクロ管理・スロット切替
+    , quickSlotDefaultName         :: !Text
+      -- ^ クイックスロットの既定表示名
+    , actionStartRecord            :: !Text
+      -- ^ 録画開始ボタン・メニューラベル
+    , actionStopRecord             :: !Text
+      -- ^ 録画停止ボタン・メニューラベル
+    , actionPlayOnce               :: !Text
+      -- ^ 1 回再生ボタン・メニューラベル
+    , actionPlayRepeat             :: !Text
+      -- ^ 回数指定再生ボタン・メニューラベル
+    , actionOpenManager            :: !Text
+      -- ^ マクロ管理モーダルを開くラベル
+    , recIndicatorLabel            :: !Text
+      -- ^ 録画中インジケータのバッジ文言
+    , recStepsSuffix               :: !Text
+      -- ^ ステップ数の単位接尾辞
+    , repeatModalTitle             :: !Text
+      -- ^ 回数指定再生モーダルの見出し
+    , repeatModalLead              :: !Text
+      -- ^ 回数指定再生モーダルの補足説明
+    , repeatSlotLabel              :: !Text
+      -- ^ 対象スロット選択ラベル
+    , repeatCountLabel             :: !Text
+      -- ^ 繰り返し回数入力ラベル
+    , repeatUntilEndLabel          :: !Text
+      -- ^ 末尾 (最終行) まで繰り返しチェックボックスラベル
+    , repeatActionRun              :: !Text
+      -- ^ 再生実行ボタン
+    , repeatActionCancel           :: !Text
+      -- ^ キャンセルボタン
+    , managerModalTitle            :: !Text
+      -- ^ マクロ管理モーダルの見出し
+    , managerModalLead             :: !Text
+      -- ^ マクロ管理モーダルの補足説明
+    , managerEmptyNotice           :: !Text
+      -- ^ 記録済みマクロがまだない場合の案内
+    , managerBadgeActive           :: !Text
+      -- ^ アクティブスロット表示バッジ
+    , managerSaveNewTitle          :: !Text
+      -- ^ アクティブマクロを新しい名前付きスロットへ保存する見出し
+    , managerSaveNewPlaceholder    :: !Text
+      -- ^ 新規スロット名入力のプレースホルダー
+    , managerActionSaveNew         :: !Text
+      -- ^ 新規スロット保存ボタン
+    , managerActionSelect          :: !Text
+      -- ^ アクティブ切替ボタン
+    , managerActionPlay            :: !Text
+      -- ^ 1 回再生ボタン
+    , managerActionRepeat          :: !Text
+      -- ^ 回数指定再生ボタン
+    , managerActionRename          :: !Text
+      -- ^ 名前変更ボタン
+    , managerActionRenameApply     :: !Text
+      -- ^ 名前変更確定ボタン
+    , managerActionRenameCancel    :: !Text
+      -- ^ 名前変更キャンセルボタン
+    , managerActionDelete          :: !Text
+      -- ^ 削除ボタン
+    , managerActionClose           :: !Text
+      -- ^ 閉じるボタン
+    , managerPreviewLabel          :: !Text
+      -- ^ ステップ内容プレビュー見出し
+    , noticeRecordStarted          :: !Text
+      -- ^ 録画開始時の通知
+    , noticeRecordStoppedPrefix    :: !Text
+      -- ^ 録画完了時の通知接頭辞
+    , noticeRecordStoppedSuffix    :: !Text
+      -- ^ 録画完了時の通知接尾辞
+    , noticeRecordEmpty            :: !Text
+      -- ^ 操作が 1 件も記録されず録画停止した際の通知
+    , noticeRecordTruncatedSuffix  :: !Text
+      -- ^ ステップ上限に達して一部切り詰められた際の補足
+    , noticeReplayCompletedPrefix  :: !Text
+      -- ^ 再生完了時の通知接頭辞
+    , noticeReplayCompletedSuffix  :: !Text
+      -- ^ 再生完了時の通知接尾辞
+    , noticeReplayReachedEndSuffix :: !Text
+      -- ^ 末尾到達で正常終了した際の接尾辞
+    , noticeReplayStalledSuffix    :: !Text
+      -- ^ 進捗なし・循環検知で安全停止した際の接尾辞
+    , noticeReplaySearchWrapped    :: !Text
+      -- ^ 検索折り返し・一致なしで安全停止した際の接尾辞
+    , noticeReplayMaxIterSuffix    :: !Text
+      -- ^ 上限回数到達で安全停止した際の接尾辞
+    , noticeReplaySizeLimitSuffix  :: !Text
+      -- ^ 5 MiB サイズ上限超過で安全停止した際の接尾辞
+    , noticeReplayExtErrorPrefix   :: !Text
+      -- ^ 拡張コマンドエラーで中断した際の接頭辞
+    , noticeReplayEmpty            :: !Text
+      -- ^ 再生対象マクロが空のときの通知
+    , noticeCannotRecordReadOnly   :: !Text
+      -- ^ 読み取り専用・プレビュー中は録画・再生できない旨の通知
+    , noticeSlotSaved              :: !Text
+      -- ^ 新規名前付きスロット保存時の通知
+    , noticeSlotRenamed            :: !Text
+      -- ^ スロット名前変更時の通知
+    , noticeSlotDeleted            :: !Text
+      -- ^ スロット削除時の通知
+    , errSlotNameRequired          :: !Text
+      -- ^ スロット名未入力エラー
+    , errSlotLimitReached          :: !Text
+      -- ^ 最大スロット数上限エラー
+    , errInvalidRepeatCount        :: !Text
+      -- ^ 不正な繰り返し回数入力エラー
     } deriving (Eq, Show)
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -1963,6 +2085,65 @@ jaMessages = UiMessages
         , versionSwCheckNotRegistered   = "Service Worker が未登録のため更新を確認できません。"
         , versionSwCheckUnsupported     = "この環境では Service Worker を利用できません。"
         , versionSwCheckFailedPrefix    = "更新の確認に失敗しました: "
+        }
+    , macroUi                        = MacroUiMessages
+        { shortcutsCatMacro            = "キーボードマクロ"
+        , shortcutLabelToggleRecord    = "マクロ録画 開始 / 停止"
+        , shortcutLabelPlayOnce        = "マクロ再生 (1 回)"
+        , shortcutLabelPlayRepeat      = "マクロ回数指定 / 末尾まで再生"
+        , shortcutLabelManager         = "マクロ管理・スロット切替"
+        , quickSlotDefaultName         = "クイックスロット"
+        , actionStartRecord            = "マクロ録画開始"
+        , actionStopRecord             = "録画停止"
+        , actionPlayOnce               = "マクロ再生"
+        , actionPlayRepeat             = "回数指定再生"
+        , actionOpenManager            = "マクロ管理"
+        , recIndicatorLabel            = "REC"
+        , recStepsSuffix               = " 操作"
+        , repeatModalTitle             = "マクロを繰り返し再生"
+        , repeatModalLead              = "現在のカーソル位置から選択中スロットの操作を繰り返し実行します（再生結果は 1 回の元に戻すで取り消せます）。"
+        , repeatSlotLabel              = "再生スロット"
+        , repeatCountLabel             = "繰り返し回数 (1〜10000)"
+        , repeatUntilEndLabel          = "末尾（最終行）まで繰り返す"
+        , repeatActionRun              = "再生する"
+        , repeatActionCancel           = "キャンセル"
+        , managerModalTitle            = "キーボードマクロ管理"
+        , managerModalLead             = "記録した操作を複数スロットへ保存・切り替え・再生できます。データはユーザー別にブラウザへ保存されます。"
+        , managerEmptyNotice           = "まだ記録されたマクロはありません。エディタ編集画面で録画を開始してください。"
+        , managerBadgeActive           = "使用中"
+        , managerSaveNewTitle          = "現在のマクロを名前付きスロットへ保存"
+        , managerSaveNewPlaceholder    = "スロット名（例: 箇条書き整形）"
+        , managerActionSaveNew         = "別名保存"
+        , managerActionSelect          = "使用"
+        , managerActionPlay            = "再生"
+        , managerActionRepeat          = "回数再生"
+        , managerActionRename          = "名前変更"
+        , managerActionRenameApply     = "決定"
+        , managerActionRenameCancel    = "取消"
+        , managerActionDelete          = "削除"
+        , managerActionClose           = "閉じる"
+        , managerPreviewLabel          = "記録手順"
+        , noticeRecordStarted          = "マクロ録画を開始しました。停止すると操作が保存されます。"
+        , noticeRecordStoppedPrefix    = "マクロを保存しました（"
+        , noticeRecordStoppedSuffix    = " 操作）。"
+        , noticeRecordEmpty            = "操作が記録されなかったため、録画を終了しました。"
+        , noticeRecordTruncatedSuffix  = " ※上限に達したため以降を省略"
+        , noticeReplayCompletedPrefix  = "マクロを "
+        , noticeReplayCompletedSuffix  = " 回再生しました。"
+        , noticeReplayReachedEndSuffix = " 回再生し、文書末尾まで完了しました。"
+        , noticeReplayStalledSuffix    = " 回再生後、進捗がないため安全停止しました。"
+        , noticeReplaySearchWrapped    = " 回再生後、検索一致終了（折り返し）のため停止しました。"
+        , noticeReplayMaxIterSuffix    = " 回で安全上限に達したため停止しました。"
+        , noticeReplaySizeLimitSuffix  = " 回で文書サイズ上限 (5 MiB) に達したため停止しました。"
+        , noticeReplayExtErrorPrefix   = "マクロ再生中の拡張コマンドで停止しました: "
+        , noticeReplayEmpty            = "再生できるマクロ操作が記録されていません。"
+        , noticeCannotRecordReadOnly   = "読み取り専用またはプレビュー表示中はマクロを録画・再生できません。"
+        , noticeSlotSaved              = "新しいマクロスロットを保存しました。"
+        , noticeSlotRenamed            = "マクロスロット名を変更しました。"
+        , noticeSlotDeleted            = "マクロスロットを削除しました。"
+        , errSlotNameRequired          = "スロット名を入力してください。"
+        , errSlotLimitReached          = "マクロスロットの上限（32 件）に達しています。不要なスロットを削除してください。"
+        , errInvalidRepeatCount        = "繰り返し回数は 1〜10000 の整数で入力してください。"
         }
     }
 

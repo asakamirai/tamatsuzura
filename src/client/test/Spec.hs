@@ -8,7 +8,7 @@ module Main
     ( main
     ) where
 
-import           Control.Monad                        (foldM, foldM_)
+import           Control.Monad                        (foldM, foldM_, forM_)
 import qualified Data.Aeson                           as Aeson
 import           Data.ByteString                      (ByteString)
 import qualified Data.ByteString                      as BS
@@ -375,6 +375,35 @@ import           TamaTsuzura.Client.OfflineSync
     , normalizeScrollTop
     , renameCursorPositionInMap
     , toCachedDocumentSummary
+    )
+import           TamaTsuzura.Client.Macro
+    ( MacroMarkdownAction(..)
+    , MacroPlayMode(..)
+    , MacroReplayExtResult(..)
+    , MacroReplayFinishedPayload(..)
+    , MacroReplayRequest(..)
+    , MacroSlot(..)
+    , MacroSlotId(..)
+    , MacroStep(..)
+    , MacroStopReason(..)
+    , MacroStore(..)
+    , defaultMacroStore
+    , deleteMacroSlot
+    , encodeMacroStoreValue
+    , findMacroSlot
+    , getActiveMacroSlot
+    , maxMacroRepeatCount
+    , maxMacroSlots
+    , maxMacroSteps
+    , parseMacroStoreValue
+    , quickSlotId
+    , renameMacroSlot
+    , sanitizeMacroStore
+    , saveMacroAsNewSlot
+    , setActiveMacroSlot
+    , summarizeMacroStep
+    , updateLastRepeatPrefs
+    , upsertRecordedMacro
     )
 import           TamaTsuzura.Client.Markdown
     ( HtmlBoutenStyle(..)
@@ -2629,6 +2658,7 @@ spec = do
                     { enabledIds      = Set.singleton extId1
                     , commandParams   = Map.singleton (extId1, CommandId "insert-toc") (Map.singleton "max_depth" "2")
                     , customShortcuts = Map.empty
+                    , keyboardMacros  = defaultMacroStore
                     }
                 prefsJson :: Text
                 prefsJson = encodeUserExtensionPrefsJson uidAlice samplePrefs
@@ -2636,11 +2666,11 @@ spec = do
                 wrappedPrefs = "{\"ok\":true,\"prefs\":" <> prefsJson <> "}"
             decodeUserExtensionPrefsJson wrappedPrefs `shouldBe` Right (Just samplePrefs)
 
-            -- Legacy JSON without extensionParams/customShortcuts decodes cleanly with empty maps
+            -- Legacy JSON without extensionParams/customShortcuts/keyboardMacros decodes cleanly with empty defaults
             let legacyPrefsJson :: Text
                 legacyPrefsJson = "{\"ok\":true,\"prefs\":{\"ownerId\":\"user-alice\",\"enabledExtensions\":[\"markdown-formatter\"]}}"
             decodeUserExtensionPrefsJson legacyPrefsJson
-                `shouldBe` Right (Just (UserExtensionPrefs (Set.singleton extId1) Map.empty Map.empty))
+                `shouldBe` Right (Just (UserExtensionPrefs (Set.singleton extId1) Map.empty Map.empty defaultMacroStore))
 
             -- 2. Per-user extension prefs persistence & cross-user guard
             authBase <- mkAuthenticatedState
@@ -2707,7 +2737,7 @@ spec = do
             (sExt1, _) <- runActionQueue env [ToggleExtensionEnabled extDisabledDefault] authBase
             Set.member extDisabledDefault sExt1.enabledExtensions `shouldBe` True
             savedExt <- readIORef savedExtPrefsRef
-            savedExt `shouldBe` [(uidAlice, UserExtensionPrefs sExt1.enabledExtensions Map.empty Map.empty)]
+            savedExt `shouldBe` [(uidAlice, UserExtensionPrefs sExt1.enabledExtensions Map.empty Map.empty defaultMacroStore)]
 
             -- UpdateExtensionParam persists extensionParams per user
             let tocKey :: (ExtensionId, CommandId)
@@ -2722,7 +2752,7 @@ spec = do
                     prefs.commandParams `shouldBe` Map.singleton tocKey (Map.singleton "max_depth" "2")
                 [] -> expectationFailure "Expected persisted extensionParams"
 
-            (sExtWrongUser, _) <- runActionQueue env [UserExtensionPrefsLoaded 1 sExt1.userPrefsMutationSeq uidBob (Right (Just (UserExtensionPrefs (Set.singleton extId1) Map.empty Map.empty)))] sExt1
+            (sExtWrongUser, _) <- runActionQueue env [UserExtensionPrefsLoaded 1 sExt1.userPrefsMutationSeq uidBob (Right (Just (UserExtensionPrefs (Set.singleton extId1) Map.empty Map.empty defaultMacroStore)))] sExt1
             sExtWrongUser.enabledExtensions `shouldBe` sExt1.enabledExtensions
 
             let unknownCmdKey :: (ExtensionId, CommandId)
@@ -2735,6 +2765,7 @@ spec = do
                         , (unknownCmdKey, Map.singleton "k" "v")
                         ]
                     , customShortcuts = Map.empty
+                    , keyboardMacros  = defaultMacroStore
                     }
             (sExtLoaded, _) <- runActionQueue env
                 [ UserExtensionPrefsLoaded 1 authBase.userPrefsMutationSeq uidAlice (Right (Just loadedPrefsWithUnknown)) ]
@@ -10817,7 +10848,7 @@ spec = do
                 macEntries = concatMap (.entries) macSections
 
             map (.category) stdSections
-                `shouldBe` [ShortcutCatGeneral, ShortcutCatInline, ShortcutCatBlock, ShortcutCatRuby, ShortcutCatViewTools]
+                `shouldBe` [ShortcutCatGeneral, ShortcutCatInline, ShortcutCatBlock, ShortcutCatRuby, ShortcutCatViewTools, ShortcutCatMacro]
             Set.fromList (map (.shortcutId) stdEntries) `shouldBe` Set.fromList allIds
             length stdEntries `shouldBe` length allIds
             Set.fromList (map (.shortcutId) macEntries) `shouldBe` Set.fromList allIds
@@ -11290,6 +11321,7 @@ spec = do
                         , (TargetBuiltin ScBouten, OverrideDisabled)
                         , (extTarget,              OverrideChord (KeyChord True False True (KeyLetter 'M')))
                         ]
+                    , keyboardMacros  = defaultMacroStore
                     }
                 encoded :: Text
                 encoded = "{\"ok\":true,\"prefs\":" <> encodeUserExtensionPrefsJson uidAlice prefs <> "}"
@@ -11371,6 +11403,7 @@ spec = do
                         , (TargetExtension (ExtensionId "unknown") (CommandId "x"), OverrideChord (KeyChord True False True (KeyLetter 'J')))
                         , (TargetExtension (ExtensionId "ruby-tools") (CommandId "strip-ruby"), OverrideChord (KeyChord True False True (KeyLetter 'R')))
                         ]
+                    , keyboardMacros  = defaultMacroStore
                     }
             -- Stale mutationSeq is ignored
             (sStale, _) <- runActionQueue baseEnv
@@ -11517,6 +11550,7 @@ spec = do
                     { enabledIds      = stAfterParam.enabledExtensions
                     , commandParams   = stAfterParam.extensionParams
                     , customShortcuts = Map.singleton (TargetBuiltin ScItalic) OverrideDisabled
+                    , keyboardMacros  = defaultMacroStore
                     }
             writeIORef reloadedPrefsRef (Just updatedFromOtherTab)
             (stOtherUserIgnored, _) <- runActionQueue env [TabEventReceived (TabUserPrefsUpdated uidBob)] stAfterParam
@@ -13310,6 +13344,226 @@ spec = do
 
             htmlStandard `shouldSatisfy` (not . Txt.isInfixOf "tt-filter-toggle-btn")
             htmlStandard `shouldSatisfy` Txt.isInfixOf "tt-filter-selects"
+
+    describe "M43 Phase 1: Keyboard macro model, slots, shortcuts, EditorBridge codecs, and UserExtensionPrefs persistence" $ do
+        it "manages quick and named macro slots with limits, sanitization, and JSON roundtrip" $ do
+            let step1 :: MacroStep
+                step1 = MacroInsertText "- "
+                step2 :: MacroStep
+                step2 = MacroEditorCmd "cursorLineDown"
+                step3 :: MacroStep
+                step3 = MacroMarkdownCmd (MacroInlineFormat "bold")
+                step4 :: MacroStep
+                step4 = MacroSearchMove True
+                step5 :: MacroStep
+                step5 = MacroExtensionCmd (ExtensionId "text-transform") (CommandId "to-upper")
+                recorded :: [MacroStep]
+                recorded = [step1, step2, step3, step4, step5]
+
+                -- Empty recording must not overwrite or create a slot
+                sEmpty :: MacroStore
+                sEmpty = upsertRecordedMacro quickSlotId "クイックスロット" [] defaultMacroStore
+            sEmpty.slots `shouldBe` []
+
+            let sQuick :: MacroStore
+                sQuick = upsertRecordedMacro quickSlotId "クイックスロット" recorded defaultMacroStore
+            fmap (.steps) (getActiveMacroSlot sQuick) `shouldBe` Just recorded
+            sQuick.activeSlotId `shouldBe` quickSlotId
+
+            -- Save as named slot, rename, switch active, update repeat prefs, delete
+            case saveMacroAsNewSlot "  箇条書き化  " recorded sQuick of
+                Left err -> expectationFailure ("Expected Right, got Left: " <> Txt.unpack err)
+                Right (savedSlot, sNamed) -> do
+                    savedSlot.name `shouldBe` "箇条書き化"
+                    sNamed.activeSlotId `shouldBe` savedSlot.slotId
+                    let sRenamed :: MacroStore
+                        sRenamed = renameMacroSlot savedSlot.slotId "リスト整形" sNamed
+                    fmap (.name) (findMacroSlot savedSlot.slotId sRenamed) `shouldBe` Just "リスト整形"
+
+                    let sBackQuick :: MacroStore
+                        sBackQuick = setActiveMacroSlot quickSlotId sRenamed
+                        sPrefs :: MacroStore
+                        sPrefs = updateLastRepeatPrefs 99999 True sBackQuick
+                    sPrefs.activeSlotId `shouldBe` quickSlotId
+                    sPrefs.lastRepeatCount `shouldBe` maxMacroRepeatCount
+                    sPrefs.lastRepeatUntilEnd `shouldBe` True
+
+                    -- JSON roundtrip
+                    parseMacroStoreValue (Just (encodeMacroStoreValue sPrefs)) `shouldBe` sPrefs
+
+                    -- Deleting active named slot falls back to quickSlotId
+                    let sActiveNamed :: MacroStore
+                        sActiveNamed = setActiveMacroSlot savedSlot.slotId sPrefs
+                        sDeleted :: MacroStore
+                        sDeleted = deleteMacroSlot savedSlot.slotId sActiveNamed
+                    sDeleted.activeSlotId `shouldBe` quickSlotId
+                    findMacroSlot savedSlot.slotId sDeleted `shouldBe` Nothing
+
+            -- Reject empty name or empty steps; enforce maxMacroSlots (reserving 1 slot for quickSlotId when absent)
+            saveMacroAsNewSlot "   " recorded sQuick `shouldBe` Left "empty_name"
+            saveMacroAsNewSlot "valid" [] sQuick `shouldBe` Left "empty_steps"
+            let namedAtCap :: [MacroSlot]
+                namedAtCap =
+                    [ MacroSlot (MacroSlotId ("slot-" <> Txt.pack (show i))) ("Slot " <> Txt.pack (show i)) [step1]
+                    | i <- [1 .. maxMacroSlots - 1]
+                    ]
+                storeWithoutQuickAtCap :: MacroStore
+                storeWithoutQuickAtCap = sanitizeMacroStore (defaultMacroStore { slots = namedAtCap })
+            saveMacroAsNewSlot "overflow-no-quick" [step1] storeWithoutQuickAtCap `shouldBe` Left "slot_limit_reached"
+            let storeAfterQuickRec :: MacroStore
+                storeAfterQuickRec = upsertRecordedMacro quickSlotId "クイックスロット" [step1] storeWithoutQuickAtCap
+            length storeAfterQuickRec.slots `shouldBe` maxMacroSlots
+            saveMacroAsNewSlot "overflow-with-quick" [step1] storeAfterQuickRec `shouldBe` Left "slot_limit_reached"
+
+            -- Roundtrip all 8 MacroMarkdownAction constructors
+            let allMdActions :: [MacroMarkdownAction]
+                allMdActions =
+                    [ MacroInlineFormat "bold"
+                    , MacroHeading 3
+                    , MacroListFormat "checklist"
+                    , MacroToggleBlockquote
+                    , MacroInsertLink
+                    , MacroInsertRuby "｜" "《" "》"
+                    , MacroInsertSnippet "> " "" True
+                    , MacroWrapSelection "(" ")"
+                    ]
+            forM_ allMdActions $ \ act ->
+                Aeson.eitherDecode (Aeson.encode (MacroMarkdownCmd act)) `shouldBe` Right (MacroMarkdownCmd act)
+
+            -- Sanitize caps steps and deduplicates slotIds
+            let hugeSteps :: [MacroStep]
+                hugeSteps = replicate (maxMacroSteps + 10) step2
+                dirtyStore :: MacroStore
+                dirtyStore = MacroStore
+                    { activeSlotId       = MacroSlotId "nonexistent"
+                    , slots              = [MacroSlot quickSlotId "Q" hugeSteps, MacroSlot quickSlotId "Dup" [step1]]
+                    , lastRepeatCount    = -5
+                    , lastRepeatUntilEnd = False
+                    }
+                cleaned :: MacroStore
+                cleaned = sanitizeMacroStore dirtyStore
+            cleaned.activeSlotId `shouldBe` quickSlotId
+            length cleaned.slots `shouldBe` 1
+            fmap (length . (.steps)) (findMacroSlot quickSlotId cleaned) `shouldBe` Just maxMacroSteps
+            cleaned.lastRepeatCount `shouldBe` 1
+
+            summarizeMacroStep step1 `shouldBe` "\"- \""
+            summarizeMacroStep step5 `shouldBe` "ext:text-transform/to-upper"
+
+        it "validates M43 macro shortcuts cleanly across Standard and Mac without collisions" $ do
+            let macroIds :: [ShortcutId]
+                macroIds = [ScMacroToggleRecord, ScMacroPlayOnce, ScMacroPlayRepeat, ScMacroManager]
+            forM_ [PlatformStandard, PlatformMac] $ \ plat -> do
+                forM_ macroIds $ \ scId -> do
+                    let chords :: [KeyChord]
+                        chords = defaultKeyChords plat scId
+                    length chords `shouldBe` 1
+                    forM_ chords $ \ ch -> validateKeyChord plat ch `shouldBe` Right ()
+                let allChords :: [KeyChord]
+                    allChords = concatMap (defaultKeyChords plat) [minBound .. maxBound]
+                length allChords `shouldBe` Set.size (Set.fromList allChords)
+
+            shortcutPrimaryKey PlatformStandard ScMacroToggleRecord `shouldBe` "Ctrl+Alt+Shift+R"
+            shortcutPrimaryKey PlatformMac ScMacroToggleRecord `shouldBe` "⌘⌥⇧R"
+            shortcutPrimaryKey PlatformStandard ScMacroPlayOnce `shouldBe` "Ctrl+Alt+X"
+            shortcutPrimaryKey PlatformMac ScMacroPlayOnce `shouldBe` "⌘⌥X"
+            shortcutPrimaryKey PlatformStandard ScMacroPlayRepeat `shouldBe` "Ctrl+Alt+Shift+X"
+            shortcutPrimaryKey PlatformMac ScMacroPlayRepeat `shouldBe` "⌘⌥⇧X"
+            shortcutPrimaryKey PlatformStandard ScMacroManager `shouldBe` "Ctrl+Alt+Shift+M"
+            shortcutPrimaryKey PlatformMac ScMacroManager `shouldBe` "⌘⌥⇧M"
+            -- macOS Cmd+Option+Q is reserved to avoid quitting Safari/Cocoa
+            validateKeyChord PlatformMac (KeyChord True True False (KeyLetter 'Q')) `shouldBe` Left ErrReservedBrowserKey
+            validateKeyChord PlatformMac (KeyChord True True True (KeyLetter 'Q')) `shouldBe` Left ErrReservedBrowserKey
+
+        it "encodes/decodes M43 EditorCommands, EditorEvents, and defensive UserExtensionPrefs keyboardMacros" $ do
+            let replayReq :: MacroReplayRequest
+                replayReq = MacroReplayRequest
+                    { replayId = 7
+                    , slotId   = quickSlotId
+                    , steps    = [MacroInsertText "ok", MacroExtensionCmd (ExtensionId "ruby-tools") (CommandId "strip-ruby")]
+                    , playMode = MacroPlayUntilEnd
+                    }
+            encodeEditorCommandJson (CmdMacroStartRecording quickSlotId)
+                `shouldSatisfy` (\ s -> Txt.isInfixOf "\"macroStartRecording\"" s && Txt.isInfixOf "\"quick\"" s)
+            encodeEditorCommandJson CmdMacroStopRecording `shouldSatisfy` Txt.isInfixOf "\"macroStopRecording\""
+            encodeEditorCommandJson CmdMacroCancelRecording `shouldSatisfy` Txt.isInfixOf "\"macroCancelRecording\""
+            encodeEditorCommandJson (CmdMacroPlay replayReq)
+                `shouldSatisfy` (\ s -> Txt.isInfixOf "\"macroPlay\"" s && Txt.isInfixOf "\"until_end\"" s)
+            encodeEditorCommandJson (CmdMacroReplayExtResult (MacroReplayExtResult 7 True (Just "next") (Just (1, 2)) Nothing))
+                `shouldSatisfy` (\ s -> Txt.isInfixOf "\"macroReplayExtResult\"" s && Txt.isInfixOf "\"next\"" s)
+            encodeEditorCommandJson CmdMacroCancelReplay `shouldSatisfy` Txt.isInfixOf "\"macroCancelReplay\""
+
+            decodeEditorEventJson "{\"type\":\"macroToggleRecordShortcut\"}" `shouldBe` Right EvtMacroToggleRecordShortcut
+            decodeEditorEventJson "{\"type\":\"macroPlayOnceShortcut\"}" `shouldBe` Right EvtMacroPlayOnceShortcut
+            decodeEditorEventJson "{\"type\":\"macroPlayRepeatShortcut\"}" `shouldBe` Right EvtMacroPlayRepeatShortcut
+            decodeEditorEventJson "{\"type\":\"macroOpenManagerShortcut\"}" `shouldBe` Right EvtMacroOpenManagerShortcut
+            decodeEditorEventJson "{\"type\":\"macroRecordingState\",\"recording\":true,\"stepCount\":3}"
+                `shouldBe` Right (EvtMacroRecordingStateChanged True 3)
+            decodeEditorEventJson "{\"type\":\"macroRecorded\",\"slotId\":\"quick\",\"steps\":[{\"type\":\"insertText\",\"text\":\"hi\"},{\"type\":\"editorCmd\",\"command\":\"badCmd\"}],\"truncated\":false}"
+                `shouldBe` Right (EvtMacroRecorded quickSlotId [MacroInsertText "hi"] False)
+            decodeEditorEventJson "{\"type\":\"macroReplayNeedExtension\",\"replayId\":7,\"extensionId\":\"ruby-tools\",\"commandId\":\"strip-ruby\",\"body\":\"abc\",\"anchor\":1,\"head\":2}"
+                `shouldBe` Right (EvtMacroReplayNeedExtension 7 (ExtensionId "ruby-tools") (CommandId "strip-ruby") "abc" 1 2)
+            decodeEditorEventJson "{\"type\":\"macroReplayFinished\",\"payload\":{\"replayId\":7,\"slotId\":\"quick\",\"completedIterations\":4,\"stopReason\":\"reached_end\",\"changed\":true}}"
+                `shouldBe` Right (EvtMacroReplayFinished (MacroReplayFinishedPayload 7 quickSlotId 4 MacroStopReachedEnd True))
+            decodeEditorEventJson "{\"type\":\"macroReplayFinished\",\"payload\":{\"replayId\":8,\"slotId\":\"quick\",\"completedIterations\":1,\"stopReason\":\"extension_error\",\"error\":\"unsupported\",\"changed\":false}}"
+                `shouldBe` Right (EvtMacroReplayFinished (MacroReplayFinishedPayload 8 quickSlotId 1 (MacroStopExtensionError "unsupported") False))
+            decodeEditorEventJson "{\"type\":\"macroReplayFinished\",\"payload\":{\"replayId\":9,\"slotId\":\"quick\",\"completedIterations\":0,\"stopReason\":\"cancelled\",\"changed\":false}}"
+                `shouldBe` Right (EvtMacroReplayFinished (MacroReplayFinishedPayload 9 quickSlotId 0 MacroStopCancelled False))
+            isLeftEither (decodeEditorEventJson "{\"type\":\"macroReplayFinished\",\"payload\":{\"replayId\":10,\"slotId\":\"quick\",\"completedIterations\":0,\"stopReason\":\"bogus_reason\",\"changed\":false}}")
+                `shouldBe` True
+
+            -- Defensive UserExtensionPrefs decode: malformed keyboardMacros metadata must preserve valid slots
+            uidAlice <- mkSampleUserId "user-alice"
+            uidBob <- mkSampleUserId "user-bob"
+            let storeWithSlot :: MacroStore
+                storeWithSlot = upsertRecordedMacro quickSlotId "クイックスロット" [MacroInsertText "hello"] defaultMacroStore
+                prefsWithMacros :: UserExtensionPrefs
+                prefsWithMacros = UserExtensionPrefs
+                    { enabledIds      = Set.singleton (ExtensionId "ruby-tools")
+                    , commandParams   = Map.empty
+                    , customShortcuts = Map.empty
+                    , keyboardMacros  = storeWithSlot
+                    }
+                wrapped :: Text
+                wrapped = "{\"ok\":true,\"prefs\":" <> encodeUserExtensionPrefsJson uidAlice prefsWithMacros <> "}"
+            decodeUserExtensionPrefsJson wrapped `shouldBe` Right (Just prefsWithMacros)
+
+            let corruptMacrosJson :: Text
+                corruptMacrosJson =
+                    "{\"ok\":true,\"prefs\":{\"ownerId\":\"user-alice\",\"enabledExtensions\":[\"ruby-tools\"],"
+                        <> "\"keyboardMacros\":{\"activeSlotId\":123,\"lastRepeatCount\":\"bad\",\"slots\":[123,{\"slotId\":\"s1\",\"name\":\"ok\",\"steps\":[{\"type\":\"insertText\",\"text\":\"x\"},{\"type\":\"unknown\"}]}]}}}"
+            case decodeUserExtensionPrefsJson corruptMacrosJson of
+                Right (Just decoded) -> do
+                    decoded.enabledIds `shouldBe` Set.singleton (ExtensionId "ruby-tools")
+                    decoded.keyboardMacros.activeSlotId `shouldBe` quickSlotId
+                    decoded.keyboardMacros.lastRepeatCount `shouldBe` 1
+                    fmap (.steps) (findMacroSlot (MacroSlotId "s1") decoded.keyboardMacros)
+                        `shouldBe` Just [MacroInsertText "x"]
+                other -> expectationFailure ("Expected defensive decode, got: " <> show other)
+
+            -- App integration: UserExtensionPrefsLoaded restores keyboardMacros, TabUserPrefsUpdated syncs same user only, and logout resets macroStore
+            authBase <- mkAuthenticatedState
+            reloadedRef <- newIORef (Just prefsWithMacros :: Maybe UserExtensionPrefs)
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let envWithReload :: ClientEnv
+                envWithReload = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { loadUserExtensionPrefs = \ _ -> Right <$> readIORef reloadedRef
+                        }
+                    }
+            (sOtherIgnored, _) <- runActionQueue envWithReload
+                [ TabEventReceived (TabUserPrefsUpdated uidBob) ]
+                authBase
+            sOtherIgnored.macroStore `shouldBe` defaultMacroStore
+            (sTabSynced, _) <- runActionQueue envWithReload
+                [ TabEventReceived (TabUserPrefsUpdated uidAlice) ]
+                authBase
+            sTabSynced.macroStore `shouldBe` storeWithSlot
+            (sLoggedOut, _) <- runActionQueue envWithReload [LoggedOut 1 (Right ())] sTabSynced
+            sLoggedOut.macroStore `shouldBe` defaultMacroStore
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

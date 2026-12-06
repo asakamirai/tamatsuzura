@@ -114,22 +114,30 @@ test("isFastPathPlainKey and isModifierOnlyKey classify hot-path typing and reco
   assert.equal(isModifierOnlyKey({ key: "b" }), false);
 });
 
-test("default bindings cover all 30 standard shortcuts cleanly and buildDispatchMap is first-wins", () => {
+test("default bindings cover all 34 standard shortcuts cleanly and buildDispatchMap is first-wins", () => {
   const stdBindings = buildDefaultShortcutBindings(false);
   const macBindings = buildDefaultShortcutBindings(true);
   const stdTargets = new Set(stdBindings.map((b) => b.target));
   const macTargets = new Set(macBindings.map((b) => b.target));
-  assert.equal(stdTargets.size, 30);
-  assert.equal(macTargets.size, 30);
+  assert.equal(stdTargets.size, 34);
+  assert.equal(macTargets.size, 34);
 
   const stdMap = buildDispatchMap(stdBindings);
   assert.equal(stdMap.get("Mod+H")?.target, "builtin:replace");
   assert.equal(stdMap.get("Alt+Shift+5")?.target, "builtin:strikethrough");
+  assert.equal(stdMap.get("Mod+Alt+Shift+R")?.target, "builtin:macro_toggle_record");
+  assert.equal(stdMap.get("Mod+Alt+X")?.target, "builtin:macro_play_once");
+  assert.equal(stdMap.get("Mod+Alt+Shift+X")?.target, "builtin:macro_play_repeat");
+  assert.equal(stdMap.get("Mod+Alt+Shift+M")?.target, "builtin:macro_manager");
 
   const macMap = buildDispatchMap(macBindings);
   assert.equal(macMap.get("Mod+H"), undefined);
   assert.equal(macMap.get("Mod+Alt+F")?.target, "builtin:replace");
   assert.equal(macMap.get("Mod+Shift+H")?.target, "builtin:replace");
+  assert.equal(macMap.get("Mod+Alt+Shift+R")?.target, "builtin:macro_toggle_record");
+  assert.equal(macMap.get("Mod+Alt+X")?.target, "builtin:macro_play_once");
+  assert.equal(macMap.get("Mod+Alt+Shift+X")?.target, "builtin:macro_play_repeat");
+  assert.equal(macMap.get("Mod+Alt+Shift+M")?.target, "builtin:macro_manager");
 
   const dupMap = buildDispatchMap([
     { chord: "Mod+B", target: "builtin:bold", markdownOnly: false },

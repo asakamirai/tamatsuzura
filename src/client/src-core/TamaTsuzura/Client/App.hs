@@ -245,6 +245,7 @@ import           TamaTsuzura.Client.I18n
     , formatValidationError
     , localizeExtensionSummary
     )
+import           TamaTsuzura.Client.Macro        (MacroStore(..), defaultMacroStore, sanitizeMacroStore)
 import           TamaTsuzura.Client.Markdown     (HtmlBoutenStyle(..), MarkdownBlock, parseMarkdown)
 import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
@@ -1520,7 +1521,9 @@ data ClientState = ClientState
     , shortcutPlatform             :: !ShortcutPlatform
       -- ^ 実行環境のショートカット表記プラットフォーム (@PlatformStandard@ / @PlatformMac@)
     , customShortcuts              :: !CustomShortcutMap
-      -- ^ ユーザー別のカスタムショートカット設定マップ (標準 30 操作 + 拡張コマンド)
+      -- ^ ユーザー別のカスタムショートカット設定マップ (標準 34 操作 + 拡張コマンド)
+    , macroStore                   :: !MacroStore
+      -- ^ ユーザー別のキーボードマクロ複数スロット・直前再生設定
     , userPrefsMutationSeq         :: !Int
       -- ^ 拡張設定・カスタムショートカットのローカル更新世代番号 (非同期読込の遅延到着による巻き戻し防止用)
     , registrationEnabled          :: !Bool
@@ -2143,6 +2146,7 @@ initialClientStateWithBase initBasePath exts =
             , hasCoarsePointer             = False
             , shortcutPlatform             = PlatformStandard
             , customShortcuts              = Map.empty
+            , macroStore                   = defaultMacroStore
             , userPrefsMutationSeq         = 0
             , registrationEnabled          = True
             , accountSettings              = emptyAccountSettingsState
@@ -2269,6 +2273,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
     , extensionParams              = Map.empty
     , customShortcuts              = Map.empty
+    , macroStore                   = defaultMacroStore
     , userPrefsMutationSeq         = state.userPrefsMutationSeq + 1
     , commandPaletteOpen           = False
     , commandPaletteQuery          = ""
@@ -4215,6 +4220,22 @@ applyEditorEvent evt state = case evt of
         state
     EvtShortcutRecordUnsupported{} ->
         state
+    EvtMacroToggleRecordShortcut ->
+        state
+    EvtMacroPlayOnceShortcut ->
+        state
+    EvtMacroPlayRepeatShortcut ->
+        state
+    EvtMacroOpenManagerShortcut ->
+        state
+    EvtMacroRecordingStateChanged{} ->
+        state
+    EvtMacroRecorded{} ->
+        state
+    EvtMacroReplayNeedExtension{} ->
+        state
+    EvtMacroReplayFinished{} ->
+        state
 
 -- | 表示中のエラーメッセージをクリアする。
 dismissError :: ClientState -> ClientState
@@ -4347,7 +4368,15 @@ mayAffectPreview action = case action of
     EditorEventReceived EvtOpenShortcutsHelp           -> False
     EditorEventReceived EvtShortcutKeyRecorded{}       -> False
     EditorEventReceived EvtShortcutRecordCancelled     -> False
-    EditorEventReceived EvtShortcutRecordUnsupported{} -> False
+    EditorEventReceived EvtShortcutRecordUnsupported{}  -> False
+    EditorEventReceived EvtMacroToggleRecordShortcut    -> False
+    EditorEventReceived EvtMacroPlayOnceShortcut        -> False
+    EditorEventReceived EvtMacroPlayRepeatShortcut      -> False
+    EditorEventReceived EvtMacroOpenManagerShortcut     -> False
+    EditorEventReceived EvtMacroRecordingStateChanged{} -> False
+    EditorEventReceived EvtMacroRecorded{}              -> False
+    EditorEventReceived EvtMacroReplayNeedExtension{}   -> False
+    EditorEventReceived EvtMacroReplayFinished{}        -> False
     FlushSplitPreview{}                   -> False
     UpdateSearchQuery{}                   -> False
     UpdateReplaceText{}                   -> False
@@ -4490,7 +4519,15 @@ mayChangeSelectedDocument action = case action of
     EditorEventReceived EvtOpenShortcutsHelp           -> False
     EditorEventReceived EvtShortcutKeyRecorded{}       -> False
     EditorEventReceived EvtShortcutRecordCancelled     -> False
-    EditorEventReceived EvtShortcutRecordUnsupported{} -> False
+    EditorEventReceived EvtShortcutRecordUnsupported{}  -> False
+    EditorEventReceived EvtMacroToggleRecordShortcut    -> False
+    EditorEventReceived EvtMacroPlayOnceShortcut        -> False
+    EditorEventReceived EvtMacroPlayRepeatShortcut      -> False
+    EditorEventReceived EvtMacroOpenManagerShortcut     -> False
+    EditorEventReceived EvtMacroRecordingStateChanged{} -> False
+    EditorEventReceived EvtMacroRecorded{}              -> False
+    EditorEventReceived EvtMacroReplayNeedExtension{}   -> False
+    EditorEventReceived EvtMacroReplayFinished{}        -> False
     FlushSplitPreview{}                       -> False
     UpdateDraftTitle{}                        -> False
     UpdateDraftFormat{}                       -> False
@@ -6548,6 +6585,7 @@ updateClientCore env action = case action of
                             { enabledExtensions = Set.intersection loadedPrefs.enabledIds allCatalogIds
                             , extensionParams   = sanitizedParams
                             , customShortcuts   = sanitizedShortcuts
+                            , macroStore        = sanitizeMacroStore loadedPrefs.keyboardMacros
                             , shortcutEditor    = s.shortcutEditor { pendingConflict = Nothing }
                             }
                 syncEditorShortcuts
@@ -9829,6 +9867,7 @@ updateClientCore env action = case action of
                     { enabledIds      = stNow.enabledExtensions
                     , commandParams   = stNow.extensionParams
                     , customShortcuts = stNow.customShortcuts
+                    , keyboardMacros  = stNow.macroStore
                     }
             io_ $ do
                 env.offlineStore.putUserExtensionPrefs uid prefs
@@ -11373,6 +11412,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
     , extensionParams              = Map.empty
     , customShortcuts              = Map.empty
+    , macroStore                   = defaultMacroStore
     , userPrefsMutationSeq         = state.userPrefsMutationSeq + 1
     , commandPaletteOpen           = False
     , commandPaletteQuery          = ""
@@ -11486,6 +11526,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
     , extensionParams              = Map.empty
     , customShortcuts              = Map.empty
+    , macroStore                   = defaultMacroStore
     , userPrefsMutationSeq         = state.userPrefsMutationSeq + 1
     , commandPaletteOpen           = False
     , commandPaletteQuery          = ""

@@ -1,0 +1,400 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  MAX_MACRO_STEPS,
+  MAX_MACRO_TEXT_CHARS,
+  appendRecordedStep,
+  clampUtf16Boundary,
+  computeLogicalLineMove,
+  computeMinimalDocChange,
+  createReplaySnapshot,
+  evaluateReplayContinuation,
+  mapKeyEventToEditorCommand,
+  normalizeMacroStep,
+  normalizeMacroSteps,
+  shouldRecordShortcutTarget,
+  snapshotFingerprint,
+  utf8ByteLength,
+} from "./macro-engine.js";
+
+function makeMockDoc(text) {
+  const linesArr = text.split("\n");
+  const lineMeta = [];
+  let offset = 0;
+  for (let i = 0; i < linesArr.length; i += 1) {
+    const content = linesArr[i];
+    const from = offset;
+    const to = offset + content.length;
+    lineMeta.push({ number: i + 1, from, to, text: content });
+    offset = to + 1;
+  }
+  return {
+    length: text.length,
+    lines: lineMeta.length,
+    toString: () => text,
+    sliceString: (a, b) => text.slice(a, b),
+    line: (n) => lineMeta[n - 1],
+    lineAt: (pos) => {
+      const p = Math.max(0, Math.min(text.length, pos));
+      for (const m of lineMeta) {
+        if (p >= m.from && p <= m.to) {
+          return m;
+        }
+      }
+      return lineMeta[lineMeta.length - 1];
+    },
+  };
+}
+
+test("normalizeMacroStep accepts valid steps, clamps long text, and rejects invalid entries", () => {
+  assert.deepEqual(normalizeMacroStep({ type: "insertText", text: "abc" }), {
+    type: "insertText",
+    text: "abc",
+  });
+  const longText = "x".repeat(MAX_MACRO_TEXT_CHARS + 50);
+  assert.equal(
+    normalizeMacroStep({ type: "insertText", text: longText }).text.length,
+    MAX_MACRO_TEXT_CHARS
+  );
+  assert.equal(normalizeMacroStep({ type: "insertText", text: "" }), null);
+  assert.deepEqual(normalizeMacroStep({ type: "editorCmd", command: "cursorLineDown" }), {
+    type: "editorCmd",
+    command: "cursorLineDown",
+  });
+  assert.equal(normalizeMacroStep({ type: "editorCmd", command: "unknownDangerousCmd" }), null);
+  assert.deepEqual(normalizeMacroStep({ type: "searchMove", forward: false }), {
+    type: "searchMove",
+    forward: false,
+  });
+  assert.deepEqual(
+    normalizeMacroStep({
+      type: "markdownCmd",
+      action: { kind: "heading", level: 2 },
+    }),
+    { type: "markdownCmd", action: { kind: "heading", level: 2 } }
+  );
+  assert.equal(
+    normalizeMacroStep({
+      type: "markdownCmd",
+      action: { kind: "heading", level: 9 },
+    }),
+    null
+  );
+  // Reject JS implicit numeric coercion for heading level
+  assert.equal(normalizeMacroStep({ type: "markdownCmd", action: { kind: "heading", level: "2" } }), null);
+  assert.equal(normalizeMacroStep({ type: "markdownCmd", action: { kind: "heading", level: null } }), null);
+  assert.equal(normalizeMacroStep({ type: "markdownCmd", action: { kind: "heading", level: false } }), null);
+  // All remaining markdown action kinds
+  assert.deepEqual(normalizeMacroStep({ type: "markdownCmd", action: { kind: "inlineFormat", format: "bold" } }), {
+    type: "markdownCmd",
+    action: { kind: "inlineFormat", format: "bold" },
+  });
+  assert.deepEqual(normalizeMacroStep({ type: "markdownCmd", action: { kind: "listFormat", format: "checklist" } }), {
+    type: "markdownCmd",
+    action: { kind: "listFormat", format: "checklist" },
+  });
+  assert.deepEqual(normalizeMacroStep({ type: "markdownCmd", action: { kind: "toggleBlockquote" } }), {
+    type: "markdownCmd",
+    action: { kind: "toggleBlockquote" },
+  });
+  assert.deepEqual(normalizeMacroStep({ type: "markdownCmd", action: { kind: "insertLink" } }), {
+    type: "markdownCmd",
+    action: { kind: "insertLink" },
+  });
+  assert.deepEqual(
+    normalizeMacroStep({ type: "markdownCmd", action: { kind: "insertRuby", opener: "｜", readOpen: "《", readClose: "》" } }),
+    { type: "markdownCmd", action: { kind: "insertRuby", opener: "｜", readOpen: "《", readClose: "》" } }
+  );
+  assert.deepEqual(
+    normalizeMacroStep({ type: "markdownCmd", action: { kind: "insertSnippet", prefix: "> ", suffix: "", isLinePrefix: true } }),
+    { type: "markdownCmd", action: { kind: "insertSnippet", prefix: "> ", suffix: "", isLinePrefix: true } }
+  );
+  assert.deepEqual(
+    normalizeMacroStep({ type: "markdownCmd", action: { kind: "wrapSelection", open: "(", close: ")" } }),
+    { type: "markdownCmd", action: { kind: "wrapSelection", open: "(", close: ")" } }
+  );
+  // Surrogate pair boundary protection on text truncation
+  const emojiEdge = "a".repeat(3) + "😀";
+  assert.equal(normalizeMacroStep({ type: "insertText", text: emojiEdge }, 4).text, "aaa");
+  assert.deepEqual(
+    normalizeMacroStep({
+      type: "extensionCmd",
+      extensionId: "text-transform",
+      commandId: "to-upper",
+    }),
+    { type: "extensionCmd", extensionId: "text-transform", commandId: "to-upper" }
+  );
+  assert.equal(
+    normalizeMacroStep({
+      type: "extensionCmd",
+      extensionId: "bad/id",
+      commandId: "cmd",
+    }),
+    null
+  );
+});
+
+test("appendRecordedStep coalesces adjacent plain text and enforces MAX_MACRO_STEPS", () => {
+  let steps = [];
+  let res = appendRecordedStep(steps, { type: "insertText", text: "a" });
+  steps = res.steps;
+  res = appendRecordedStep(steps, { type: "insertText", text: "bc" });
+  steps = res.steps;
+  assert.deepEqual(steps, [{ type: "insertText", text: "abc" }]);
+
+  // Newlines are not coalesced into the previous plain text chunk
+  res = appendRecordedStep(steps, { type: "insertText", text: "\n" });
+  steps = res.steps;
+  assert.equal(steps.length, 2);
+
+  // Enforce custom maxTextChars even for single insertText step
+  const singleCapped = appendRecordedStep([], { type: "insertText", text: "abcdef" }, { maxTextChars: 3 });
+  assert.deepEqual(singleCapped.steps, [{ type: "insertText", text: "abc" }]);
+
+  // Enforce step limit cleanly
+  const capped = appendRecordedStep(
+    [{ type: "editorCmd", command: "cursorCharRight" }],
+    { type: "editorCmd", command: "cursorLineDown" },
+    { maxSteps: 1 }
+  );
+  assert.equal(capped.added, false);
+  assert.equal(capped.truncated, true);
+  assert.equal(capped.steps.length, 1);
+
+  const many = Array.from({ length: MAX_MACRO_STEPS + 5 }, () => ({
+    type: "editorCmd",
+    command: "cursorCharRight",
+  }));
+  const norm = normalizeMacroSteps(many);
+  assert.equal(norm.steps.length, MAX_MACRO_STEPS);
+  assert.equal(norm.truncated, true);
+});
+
+test("shouldRecordShortcutTarget excludes save/undo/redo/macro recursion and allows editing/extensions", () => {
+  assert.equal(shouldRecordShortcutTarget("builtin:save"), false);
+  assert.equal(shouldRecordShortcutTarget("builtin:undo"), false);
+  assert.equal(shouldRecordShortcutTarget("builtin:redo"), false);
+  assert.equal(shouldRecordShortcutTarget("builtin:macro_toggle_record"), false);
+  assert.equal(shouldRecordShortcutTarget("builtin:macro_play_once"), false);
+  assert.equal(shouldRecordShortcutTarget("builtin:macro_play_repeat"), false);
+  assert.equal(shouldRecordShortcutTarget("builtin:macro_manager"), false);
+  assert.equal(shouldRecordShortcutTarget("builtin:bold"), true);
+  assert.equal(shouldRecordShortcutTarget("builtin:find_next"), true);
+  assert.equal(shouldRecordShortcutTarget("ext:text-transform/to-upper"), true);
+});
+
+test("computeMinimalDocChange computes minimal single-Undo diff without splitting surrogate pairs", () => {
+  assert.equal(computeMinimalDocChange("hello", "hello"), null);
+  assert.deepEqual(computeMinimalDocChange("abc def ghi", "abc XYZ ghi"), {
+    from: 4,
+    to: 7,
+    insert: "XYZ",
+  });
+  assert.deepEqual(computeMinimalDocChange("line1\nline2", "- line1\n- line2"), {
+    from: 0,
+    to: 6,
+    insert: "- line1\n- ",
+  });
+  // Shared high surrogate ("😀" \uD83D\uDE00 -> "😁" \uD83D\uDE01) must replace full pair
+  assert.deepEqual(computeMinimalDocChange("😀", "😁"), {
+    from: 0,
+    to: 2,
+    insert: "😁",
+  });
+  // Shared low surrogate ("\uD840\uDC00" -> "\uD850\uDC00") must replace full pair
+  assert.deepEqual(computeMinimalDocChange("\uD840\uDC00", "\uD850\uDC00"), {
+    from: 0,
+    to: 2,
+    insert: "\uD850\uDC00",
+  });
+});
+
+test("computeLogicalLineMove handles vertical/page movement and surrogate pairs safely", () => {
+  const doc = makeMockDoc("abcdef\n😀xyz\n12");
+  // Move down from col 1 on line 1 into line 2 right inside surrogate pair ("😀" is UTF-16 length 2)
+  const moved = computeLogicalLineMove(doc, { main: { anchor: 1, head: 1 } }, "down", false);
+  assert.equal(moved.head, 7); // clamped to start of "😀" (offset 7), not 8 (middle of surrogate)
+  // Extend selection down to line 3 (shorter line clamps to line end)
+  const extMoved = computeLogicalLineMove(doc, { main: { anchor: 4, head: 4 } }, "down", true);
+  assert.equal(extMoved.anchor, 4);
+  assert.equal(extMoved.head, 11);
+  // Boundary clamp on first line moving up moves to line start
+  const topMoved = computeLogicalLineMove(doc, { main: { anchor: 3, head: 3 } }, "up", false);
+  assert.equal(topMoved.head, 0);
+  // clampUtf16Boundary protects surrogate pair
+  assert.equal(clampUtf16Boundary("a😀b", 2), 1);
+  assert.equal(utf8ByteLength("あ"), 3);
+});
+
+test("evaluateReplayContinuation handles last-line processing, search wrap, stall, and size limits", () => {
+  const doc3 = makeMockDoc("line1\nline2\nline3");
+  const snapLine1 = createReplaySnapshot({ doc: doc3, selection: { main: { anchor: 0, head: 0 } } });
+  const snapLine2 = createReplaySnapshot({ doc: doc3, selection: { main: { anchor: 6, head: 6 } } });
+  const snapLine3 = createReplaySnapshot({ doc: doc3, selection: { main: { anchor: 12, head: 12 } } });
+
+  // Moving from line 1 -> line 2 continues in until_end mode
+  assert.deepEqual(
+    evaluateReplayContinuation(snapLine1, snapLine2, {
+      mode: "until_end",
+      targetCount: 0,
+      completedIterations: 1,
+      startedAtLastLine: false,
+      seenFingerprints: new Set(),
+    }),
+    { action: "continue", reason: null }
+  );
+
+  // Moving from line 2 -> line 3 continues so line 3 itself gets processed!
+  assert.deepEqual(
+    evaluateReplayContinuation(snapLine2, snapLine3, {
+      mode: "until_end",
+      targetCount: 0,
+      completedIterations: 2,
+      startedAtLastLine: false,
+      seenFingerprints: new Set(),
+    }),
+    { action: "continue", reason: null }
+  );
+
+  // After processing line 3 (startedAtLastLine=true) and hitting last-line boundary or EOF -> stops cleanly as reached_end
+  const doc3Edited = makeMockDoc("line1\nline2\n- line3");
+  const snapLine3Edited = createReplaySnapshot({
+    doc: doc3Edited,
+    selection: { main: { anchor: 19, head: 19 } },
+  });
+  assert.deepEqual(
+    evaluateReplayContinuation(snapLine3, snapLine3Edited, {
+      mode: "until_end",
+      targetCount: 0,
+      completedIterations: 3,
+      startedAtLastLine: true,
+      hitLastLineBoundary: true,
+      seenFingerprints: new Set(),
+    }),
+    { action: "stop", reason: "reached_end" }
+  );
+
+  // Intra-line / single-line macro advancing forward on last line must NOT stop after 1st match
+  const singleLineBefore = makeMockDoc("a,b,c");
+  const singleLineAfter = makeMockDoc("a, b,c");
+  const snapSingle0 = createReplaySnapshot({ doc: singleLineBefore, selection: { main: { anchor: 0, head: 0 } } });
+  const snapSingle1 = createReplaySnapshot({ doc: singleLineAfter, selection: { main: { anchor: 3, head: 3 } } });
+  assert.deepEqual(
+    evaluateReplayContinuation(snapSingle0, snapSingle1, {
+      mode: "until_end",
+      targetCount: 0,
+      completedIterations: 1,
+      startedAtLastLine: true,
+      hitLastLineBoundary: false,
+      seenFingerprints: new Set(),
+    }),
+    { action: "continue", reason: null }
+  );
+
+  // 2-step toggle cycle (A -> B -> A) stops on iteration 2 via seenFingerprints
+  const docA = makeMockDoc("A\nB");
+  const docB = makeMockDoc("B\nB");
+  const snapA = createReplaySnapshot({ doc: docA, selection: { main: { anchor: 0, head: 0 } } });
+  const snapB = createReplaySnapshot({ doc: docB, selection: { main: { anchor: 0, head: 0 } } });
+  const seenCycle = new Set([snapshotFingerprint(snapA)]);
+  assert.deepEqual(
+    evaluateReplayContinuation(snapA, snapB, {
+      mode: "until_end",
+      targetCount: 0,
+      completedIterations: 1,
+      seenFingerprints: seenCycle,
+    }),
+    { action: "continue", reason: null }
+  );
+  assert.deepEqual(
+    evaluateReplayContinuation(snapB, snapA, {
+      mode: "until_end",
+      targetCount: 0,
+      completedIterations: 2,
+      seenFingerprints: seenCycle,
+    }),
+    { action: "stop", reason: "stalled" }
+  );
+
+  // Fixed-count mode: completed, max_iterations, and no-op stall
+  assert.deepEqual(
+    evaluateReplayContinuation(snapLine1, snapLine2, {
+      mode: "count",
+      targetCount: 2,
+      completedIterations: 2,
+    }),
+    { action: "stop", reason: "completed" }
+  );
+  assert.deepEqual(
+    evaluateReplayContinuation(snapLine1, snapLine2, {
+      mode: "count",
+      targetCount: 100,
+      completedIterations: 5,
+      maxIterations: 5,
+    }),
+    { action: "stop", reason: "max_iterations" }
+  );
+  assert.deepEqual(
+    evaluateReplayContinuation(
+      snapLine1,
+      createReplaySnapshot({ doc: doc3, selection: { main: { anchor: 0, head: 0 } } }, snapLine1),
+      {
+        mode: "count",
+        targetCount: 5,
+        completedIterations: 1,
+      }
+    ),
+    { action: "stop", reason: "stalled" }
+  );
+
+  // Search wraparound stops immediately
+  assert.deepEqual(
+    evaluateReplayContinuation(snapLine1, snapLine2, {
+      mode: "until_end",
+      targetCount: 0,
+      completedIterations: 1,
+      searchWrapped: true,
+    }),
+    { action: "stop", reason: "search_wrapped" }
+  );
+
+  // Backward movement on unchanged document stops as stalled
+  assert.deepEqual(
+    evaluateReplayContinuation(snapLine2, snapLine1, {
+      mode: "until_end",
+      targetCount: 0,
+      completedIterations: 1,
+    }),
+    { action: "stop", reason: "stalled" }
+  );
+
+  // Size limit stops immediately
+  assert.deepEqual(
+    evaluateReplayContinuation(snapLine1, snapLine2, {
+      mode: "count",
+      targetCount: 10,
+      completedIterations: 1,
+      sizeLimitExceeded: true,
+    }),
+    { action: "stop", reason: "size_limit" }
+  );
+});
+
+test("mapKeyEventToEditorCommand maps standard navigation/deletion/editing keys on Win/Linux and macOS", () => {
+  assert.equal(mapKeyEventToEditorCommand({ key: "ArrowDown" }, false), "cursorLineDown");
+  assert.equal(mapKeyEventToEditorCommand({ key: "ArrowRight", shiftKey: true }, false), "selectCharRight");
+  assert.equal(mapKeyEventToEditorCommand({ key: "ArrowRight", ctrlKey: true }, false), "cursorGroupRight");
+  assert.equal(mapKeyEventToEditorCommand({ key: "ArrowRight", altKey: true }, true), "cursorGroupRight");
+  assert.equal(mapKeyEventToEditorCommand({ key: "ArrowLeft", metaKey: true }, true), "cursorLineStart");
+  assert.equal(mapKeyEventToEditorCommand({ key: "Backspace", ctrlKey: true }, false), "deleteGroupBackward");
+  assert.equal(mapKeyEventToEditorCommand({ key: "Backspace", metaKey: true }, true), "deleteToLineStart");
+  assert.equal(mapKeyEventToEditorCommand({ key: "Enter" }, false), "insertNewlineAndIndent");
+  assert.equal(mapKeyEventToEditorCommand({ key: "Tab", shiftKey: true }, false), "indentLess");
+  assert.equal(mapKeyEventToEditorCommand({ key: "a", ctrlKey: true }, false), "selectAll");
+  assert.equal(mapKeyEventToEditorCommand({ key: "k", ctrlKey: true }, true), "deleteToLineEnd");
+  assert.equal(mapKeyEventToEditorCommand({ key: "PageDown" }, false), "cursorPageDown");
+  assert.equal(mapKeyEventToEditorCommand({ key: "PageUp", shiftKey: true }, false), "selectPageUp");
+  assert.equal(mapKeyEventToEditorCommand({ key: "Enter", isComposing: true }, false), null);
+  assert.equal(mapKeyEventToEditorCommand({ key: "Backspace", keyCode: 229 }, false), null);
+  assert.equal(mapKeyEventToEditorCommand({ key: "a" }, false), null);
+});

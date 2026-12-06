@@ -39,10 +39,20 @@ import qualified Data.Aeson                  as Aeson
 import           Data.Aeson.Types            (Parser, parseMaybe)
 import qualified Data.ByteString.Lazy        as LazyBS
 import qualified Data.Char                   as Char
+import           Data.Maybe                  (mapMaybe)
 import           Data.Text                   (Text)
 import qualified Data.Text                   as Txt
 import qualified Data.Text.Encoding          as TxtEnc
 import           Miso.Effect                  (Sub)
+import           TamaTsuzura.Client.Macro
+    ( MacroReplayExtResult(..)
+    , MacroReplayFinishedPayload(..)
+    , MacroReplayRequest(..)
+    , MacroSlotId(..)
+    , MacroStep(..)
+    , quickSlotId
+    , sanitizeMacroSteps
+    )
 import           TamaTsuzura.Client.Shortcuts (ShortcutSyncBinding(..))
 import           TamaTsuzura.Common.Document  (DocumentFormat)
 import           TamaTsuzura.Common.Text      (ToText(..))
@@ -306,6 +316,18 @@ data EditorCommand
       -- ^ カスタムショートカットのディスパッチテーブル・動的ガード・プレースホルダーを JS 側へ同期する
     | CmdSetShortcutRecording !Bool
       -- ^ ショートカットキー録音モードの ON/OFF フラグを JS 側へ同期する
+    | CmdMacroStartRecording !MacroSlotId
+      -- ^ 指定スロットに対するキーボードマクロ録画を開始する
+    | CmdMacroStopRecording
+      -- ^ 進行中のキーボードマクロ録画を停止し記録済みステップを通知させる
+    | CmdMacroCancelRecording
+      -- ^ 進行中のキーボードマクロ録画を破棄して停止する (ログアウト・認証失効時等)
+    | CmdMacroPlay !MacroReplayRequest
+      -- ^ キーボードマクロの 1 回・回数指定・末尾まで再生を開始する
+    | CmdMacroReplayExtResult !MacroReplayExtResult
+      -- ^ 協調リプレイ中の同梱 Haskell 拡張コマンド実行結果を JS 側へ返す
+    | CmdMacroCancelReplay
+      -- ^ 実行中の協調マクロリプレイを中断する
     deriving (Eq, Show)
 
 instance ToJSON EditorCommand where
@@ -422,6 +444,27 @@ instance ToJSON EditorCommand where
         [ "type"      Aeson..= ("setShortcutRecording" :: Text)
         , "recording" Aeson..= recording
         ]
+    toJSON (CmdMacroStartRecording sid) = Aeson.object
+        [ "type"   Aeson..= ("macroStartRecording" :: Text)
+        , "slotId" Aeson..= sid
+        ]
+    toJSON CmdMacroStopRecording = Aeson.object
+        [ "type" Aeson..= ("macroStopRecording" :: Text)
+        ]
+    toJSON CmdMacroCancelRecording = Aeson.object
+        [ "type" Aeson..= ("macroCancelRecording" :: Text)
+        ]
+    toJSON (CmdMacroPlay req) = Aeson.object
+        [ "type"    Aeson..= ("macroPlay" :: Text)
+        , "request" Aeson..= req
+        ]
+    toJSON (CmdMacroReplayExtResult res) = Aeson.object
+        [ "type"   Aeson..= ("macroReplayExtResult" :: Text)
+        , "result" Aeson..= res
+        ]
+    toJSON CmdMacroCancelReplay = Aeson.object
+        [ "type" Aeson..= ("macroCancelReplay" :: Text)
+        ]
 
 -- | CodeMirror 6 から同期回収した未反映本文ペイロード。
 -- 遅延・切替直後の文書間汚染を防ぐため、エディタ側の @docId@ および @syncVersion@ を併送する。
@@ -470,6 +513,22 @@ data EditorEvent
       -- ^ キー録音モードが @Escape@ でキャンセルされた
     | EvtShortcutRecordUnsupported !Text
       -- ^ キー録音モードで非サポートキーが押下された (生キー表示文字列)
+    | EvtMacroToggleRecordShortcut
+      -- ^ マクロ録画開始 / 停止ショートカットが押された
+    | EvtMacroPlayOnceShortcut
+      -- ^ マクロ 1 回再生ショートカットが押された
+    | EvtMacroPlayRepeatShortcut
+      -- ^ マクロ回数指定 / 末尾まで再生ショートカットが押された
+    | EvtMacroOpenManagerShortcut
+      -- ^ マクロ管理モーダルを開くショートカットが押された
+    | EvtMacroRecordingStateChanged !Bool !Int
+      -- ^ マクロ録画状態の更新通知 (録画中か, 現在の記録ステップ数)
+    | EvtMacroRecorded !MacroSlotId ![MacroStep] !Bool
+      -- ^ マクロ録画停止時の記録ステップ確定通知 (対象スロット ID, 記録済みステップ列, 上限切り詰めが発生したか)
+    | EvtMacroReplayNeedExtension !Int !ExtensionId !CommandId !Text !Int !Int
+      -- ^ 協調リプレイ中に同梱 Haskell 拡張コマンド実行が必要になった通知 (replayId, extId, cmdId, 現在本文, anchor, head)
+    | EvtMacroReplayFinished !MacroReplayFinishedPayload
+      -- ^ マクロ再生の完了または安全停止通知
     deriving (Eq, Show)
 
 instance FromJSON EditorEvent where
@@ -537,6 +596,35 @@ instance FromJSON EditorEvent where
             "shortcutRecordUnsupported" ->
                 EvtShortcutRecordUnsupported
                     <$> obj Aeson..:? "rawKey" Aeson..!= ""
+            "macroToggleRecordShortcut" ->
+                pure EvtMacroToggleRecordShortcut
+            "macroPlayOnceShortcut" ->
+                pure EvtMacroPlayOnceShortcut
+            "macroPlayRepeatShortcut" ->
+                pure EvtMacroPlayRepeatShortcut
+            "macroOpenManagerShortcut" ->
+                pure EvtMacroOpenManagerShortcut
+            "macroRecordingState" ->
+                EvtMacroRecordingStateChanged
+                    <$> obj Aeson..:  "recording"
+                    <*> obj Aeson..:? "stepCount" Aeson..!= 0
+            "macroRecorded" -> do
+                sid       <- obj Aeson..:? "slotId" Aeson..!= quickSlotId
+                rawSteps  <- obj Aeson..:? "steps"  Aeson..!= ([] :: [Aeson.Value])
+                truncated <- obj Aeson..:? "truncated" Aeson..!= False
+                let parsedSteps :: [MacroStep]
+                    parsedSteps = sanitizeMacroSteps (mapMaybe (parseMaybe parseJSON) rawSteps)
+                pure (EvtMacroRecorded sid parsedSteps truncated)
+            "macroReplayNeedExtension" -> do
+                rid    <- obj Aeson..: "replayId"
+                extRaw <- obj Aeson..: "extensionId"
+                cmdRaw <- obj Aeson..: "commandId"
+                bodyTx <- obj Aeson..: "body"
+                anc    <- obj Aeson..:? "anchor" Aeson..!= 0
+                hd     <- obj Aeson..:? "head"   Aeson..!= 0
+                pure (EvtMacroReplayNeedExtension rid (ExtensionId extRaw) (CommandId cmdRaw) bodyTx anc hd)
+            "macroReplayFinished" ->
+                EvtMacroReplayFinished <$> obj Aeson..: "payload"
             other ->
                 fail ("Unknown editor event type: " <> Txt.unpack other)
 

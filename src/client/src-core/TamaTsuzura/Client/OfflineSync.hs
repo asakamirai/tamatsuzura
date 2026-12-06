@@ -120,6 +120,7 @@ import           Data.Time.Clock               (NominalDiffTime, UTCTime, addUTC
 import           Data.Time.Clock.POSIX         (utcTimeToPOSIXSeconds)
 import           Miso.Effect                   (Sub)
 import           TamaTsuzura.Client.Api        (ApiClientError(..))
+import           TamaTsuzura.Client.Macro     (MacroStore, encodeMacroStoreValue, parseMacroStoreValue)
 import           TamaTsuzura.Client.Shortcuts
     ( CustomShortcutMap
     , ShortcutOverride(..)
@@ -760,17 +761,19 @@ decodeDisplaySettingsJson :: Text -> DisplaySettings
 decodeDisplaySettingsJson rawJson =
     fromRight defaultDisplaySettings (Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson))
 
--- | ユーザー別に永続化する拡張機能・ショートカット設定（有効化集合、コマンド別パラメータ、カスタムショートカット）。
+-- | ユーザー別に永続化する拡張機能・ショートカット・キーボードマクロ設定。
 data UserExtensionPrefs = UserExtensionPrefs
     { enabledIds      :: !(Set ExtensionId)
       -- ^ 有効化された拡張機能 ID 集合
     , commandParams   :: !(Map (ExtensionId, CommandId) (Map Text Text))
       -- ^ コマンド別パラメータ設定マップ
     , customShortcuts :: !CustomShortcutMap
-      -- ^ カスタムショートカット設定マップ (標準 30 操作 + 拡張コマンド)
+      -- ^ カスタムショートカット設定マップ (標準 34 操作 + 拡張コマンド)
+    , keyboardMacros  :: !MacroStore
+      -- ^ 複数スロットのキーボードマクロ設定・手順データ
     } deriving (Eq, Show)
 
--- | ユーザー別の拡張機能・ショートカット設定を IndexedDB 保存用 JSON へエンコードする。
+-- | ユーザー別の拡張機能・ショートカット・キーボードマクロ設定を IndexedDB 保存用 JSON へエンコードする。
 encodeUserExtensionPrefsJson :: UserId -> UserExtensionPrefs -> Text
 encodeUserExtensionPrefsJson uid prefs =
     TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode $ Aeson.object
@@ -778,6 +781,7 @@ encodeUserExtensionPrefsJson uid prefs =
         , "enabledExtensions" Aeson..= map toText (Set.toList prefs.enabledIds)
         , "extensionParams"   Aeson..= encodedParams
         , "customShortcuts"   Aeson..= encodedShortcuts
+        , "keyboardMacros"    Aeson..= encodeMacroStoreValue prefs.keyboardMacros
         ]
   where
     encodedParams :: Map Text (Map Text Text)
@@ -803,6 +807,7 @@ data UserExtPrefsRecord = UserExtPrefsRecord
     { enabledRaw   :: ![Text]
     , paramsRaw    :: !(Map Text (Map Text Text))
     , shortcutsRaw :: !(Maybe Aeson.Value)
+    , macrosRaw    :: !(Maybe Aeson.Value)
     } deriving (Eq, Show)
 
 instance FromJSON UserExtPrefsRecord where
@@ -811,6 +816,7 @@ instance FromJSON UserExtPrefsRecord where
             <$> obj Aeson..:? "enabledExtensions" Aeson..!= []
             <*> obj Aeson..:? "extensionParams"   Aeson..!= Map.empty
             <*> obj Aeson..:? "customShortcuts"
+            <*> obj Aeson..:? "keyboardMacros"
 
 data UserExtPrefsPayload = UserExtPrefsPayload
     { ok     :: !Bool
@@ -855,6 +861,7 @@ decodeUserExtensionPrefsJson rawJson =
             , not (Map.null pMap)
             ]
         , customShortcuts = decodeCustomShortcutsValue rec.shortcutsRaw
+        , keyboardMacros  = parseMacroStoreValue rec.macrosRaw
         }
 
     decodeCustomShortcutsValue :: Maybe Aeson.Value -> CustomShortcutMap

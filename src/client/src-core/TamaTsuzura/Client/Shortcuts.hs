@@ -69,7 +69,7 @@ import           Data.Set                  (Set)
 import qualified Data.Set                  as Set
 import           Data.Text                 (Text)
 import qualified Data.Text                 as Txt
-import           TamaTsuzura.Client.I18n   (ShortcutUiMessages(..), UiMessages(..))
+import           TamaTsuzura.Client.I18n   (MacroUiMessages(..), ShortcutUiMessages(..), UiMessages(..))
 import           TamaTsuzura.Common.Text   (ToText(..))
 import           TamaTsuzura.ExtensionApi  (CommandId(..), ExtensionId(..))
 
@@ -98,9 +98,11 @@ data ShortcutCategory
       -- ^ ルビ・傍点 (TamaTsuzura 固有 Markdown 拡張)
     | ShortcutCatViewTools
       -- ^ プレビュー切替・コマンドパレット・ショートカット一覧ヘルプ
+    | ShortcutCatMacro
+      -- ^ キーボードマクロ録画・再生・管理
     deriving (Eq, Ord, Show, Enum, Bounded)
 
--- | サポート対象となる全標準ショートカット (30 操作) の型安全な識別子。
+-- | サポート対象となる全標準ショートカット (34 操作) の型安全な識別子。
 data ShortcutId
     = ScSave
       -- ^ 明示的保存
@@ -162,42 +164,54 @@ data ShortcutId
       -- ^ 拡張コマンドパレット
     | ScShortcutsHelp
       -- ^ ショートカット一覧ヘルプ
+    | ScMacroToggleRecord
+      -- ^ キーボードマクロ録画の開始 / 停止
+    | ScMacroPlayOnce
+      -- ^ キーボードマクロ 1 回再生
+    | ScMacroPlayRepeat
+      -- ^ キーボードマクロ回数指定 / 末尾まで再生
+    | ScMacroManager
+      -- ^ キーボードマクロ管理モーダルを開く
     deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | 'ShortcutId' を永続化・JS 同期用の不変識別子キーへ変換する。
 {-# NOINLINE shortcutIdToKey #-}
 shortcutIdToKey :: ShortcutId -> Text
 shortcutIdToKey scId = case scId of
-    ScSave           -> "save"
-    ScUndo           -> "undo"
-    ScRedo           -> "redo"
-    ScFind           -> "find"
-    ScReplace        -> "replace"
-    ScFindNext       -> "find_next"
-    ScFindPrevious   -> "find_previous"
-    ScBold           -> "bold"
-    ScItalic         -> "italic"
-    ScStrikethrough  -> "strikethrough"
-    ScInlineCode     -> "inline_code"
-    ScLink           -> "link"
-    ScNormalText     -> "normal_text"
-    ScHeading1       -> "heading_1"
-    ScHeading2       -> "heading_2"
-    ScHeading3       -> "heading_3"
-    ScHeading4       -> "heading_4"
-    ScHeading5       -> "heading_5"
-    ScHeading6       -> "heading_6"
-    ScOrderedList    -> "ordered_list"
-    ScBulletList     -> "bullet_list"
-    ScChecklist      -> "checklist"
-    ScBlockquote     -> "blockquote"
-    ScIndentMore     -> "indent_more"
-    ScIndentLess     -> "indent_less"
-    ScRuby           -> "ruby"
-    ScBouten         -> "bouten"
-    ScTogglePreview  -> "toggle_preview"
-    ScCommandPalette -> "command_palette"
-    ScShortcutsHelp  -> "shortcuts_help"
+    ScSave              -> "save"
+    ScUndo              -> "undo"
+    ScRedo              -> "redo"
+    ScFind              -> "find"
+    ScReplace           -> "replace"
+    ScFindNext          -> "find_next"
+    ScFindPrevious      -> "find_previous"
+    ScBold              -> "bold"
+    ScItalic            -> "italic"
+    ScStrikethrough     -> "strikethrough"
+    ScInlineCode        -> "inline_code"
+    ScLink              -> "link"
+    ScNormalText        -> "normal_text"
+    ScHeading1          -> "heading_1"
+    ScHeading2          -> "heading_2"
+    ScHeading3          -> "heading_3"
+    ScHeading4          -> "heading_4"
+    ScHeading5          -> "heading_5"
+    ScHeading6          -> "heading_6"
+    ScOrderedList       -> "ordered_list"
+    ScBulletList        -> "bullet_list"
+    ScChecklist         -> "checklist"
+    ScBlockquote        -> "blockquote"
+    ScIndentMore        -> "indent_more"
+    ScIndentLess        -> "indent_less"
+    ScRuby              -> "ruby"
+    ScBouten            -> "bouten"
+    ScTogglePreview     -> "toggle_preview"
+    ScCommandPalette    -> "command_palette"
+    ScShortcutsHelp     -> "shortcuts_help"
+    ScMacroToggleRecord -> "macro_toggle_record"
+    ScMacroPlayOnce     -> "macro_play_once"
+    ScMacroPlayRepeat   -> "macro_play_repeat"
+    ScMacroManager      -> "macro_manager"
 
 -- | 永続化・JS 同期用識別子キーから 'ShortcutId' を復元する。
 shortcutIdFromKey :: Text -> Maybe ShortcutId
@@ -250,11 +264,11 @@ data KeyChord = KeyChord
       -- ^ 主キー識別子
     } deriving (Eq, Ord, Show)
 
--- | カスタマイズ対象（標準 30 操作 + 拡張コマンド）。
+-- | カスタマイズ対象（標準 34 操作 + 拡張コマンド）。
 -- @client-core@ のパッケージ境界に従い、@tamatsuzura-extension-api@ の抽象識別子のみ使用する。
 data ShortcutTarget
     = TargetBuiltin !ShortcutId
-      -- ^ 標準ショートカット 30 操作
+      -- ^ 標準ショートカット 34 操作
     | TargetExtension !ExtensionId !CommandId
       -- ^ 同梱拡張機能のコマンド
     deriving (Eq, Ord, Show)
@@ -439,46 +453,50 @@ parseShortcutTarget raw
 {-# NOINLINE defaultKeyChords #-}
 defaultKeyChords :: ShortcutPlatform -> ShortcutId -> [KeyChord]
 defaultKeyChords platform scId = case scId of
-    ScSave           -> [mkMod (KeyLetter 'S')]
-    ScUndo           -> [mkMod (KeyLetter 'Z')]
-    ScRedo           -> case platform of
+    ScSave              -> [mkMod (KeyLetter 'S')]
+    ScUndo              -> [mkMod (KeyLetter 'Z')]
+    ScRedo              -> case platform of
         PlatformStandard -> [mkMod (KeyLetter 'Y'), mkModShift (KeyLetter 'Z')]
         PlatformMac      -> [mkModShift (KeyLetter 'Z'), mkMod (KeyLetter 'Y')]
-    ScFind           -> [mkMod (KeyLetter 'F')]
-    ScReplace        -> case platform of
+    ScFind              -> [mkMod (KeyLetter 'F')]
+    ScReplace           -> case platform of
         PlatformStandard -> [mkMod (KeyLetter 'H')]
         PlatformMac      -> [mkModAlt (KeyLetter 'F'), mkModShift (KeyLetter 'H')]
-    ScFindNext       -> case platform of
+    ScFindNext          -> case platform of
         PlatformStandard -> [mkBare (KeyFunction 3), mkMod (KeyLetter 'G')]
         PlatformMac      -> [mkMod (KeyLetter 'G'), mkBare (KeyFunction 3)]
-    ScFindPrevious   -> case platform of
+    ScFindPrevious      -> case platform of
         PlatformStandard -> [mkShift (KeyFunction 3), mkModShift (KeyLetter 'G')]
         PlatformMac      -> [mkModShift (KeyLetter 'G'), mkShift (KeyFunction 3)]
-    ScBold           -> [mkMod (KeyLetter 'B')]
-    ScItalic         -> [mkMod (KeyLetter 'I')]
-    ScStrikethrough  -> case platform of
+    ScBold              -> [mkMod (KeyLetter 'B')]
+    ScItalic            -> [mkMod (KeyLetter 'I')]
+    ScStrikethrough     -> case platform of
         PlatformStandard -> [mkAltShift (KeyDigit 5), mkModShift (KeyLetter 'X')]
         PlatformMac      -> [mkModShift (KeyLetter 'X')]
-    ScInlineCode     -> [mkMod (KeyLetter 'E')]
-    ScLink           -> [mkMod (KeyLetter 'K')]
-    ScNormalText     -> [mkModAlt (KeyDigit 0)]
-    ScHeading1       -> [mkModAlt (KeyDigit 1)]
-    ScHeading2       -> [mkModAlt (KeyDigit 2)]
-    ScHeading3       -> [mkModAlt (KeyDigit 3)]
-    ScHeading4       -> [mkModAlt (KeyDigit 4)]
-    ScHeading5       -> [mkModAlt (KeyDigit 5)]
-    ScHeading6       -> [mkModAlt (KeyDigit 6)]
-    ScOrderedList    -> [mkModShift (KeyDigit 7)]
-    ScBulletList     -> [mkModShift (KeyDigit 8)]
-    ScChecklist      -> [mkModShift (KeyDigit 9)]
-    ScBlockquote     -> [mkModShift (KeySymbol SymPeriod)]
-    ScIndentMore     -> [mkMod (KeySymbol SymBracketRight)]
-    ScIndentLess     -> [mkMod (KeySymbol SymBracketLeft)]
-    ScRuby           -> [mkModAlt (KeyLetter 'R')]
-    ScBouten         -> [mkModAlt (KeyLetter 'D')]
-    ScTogglePreview  -> [mkModAlt (KeyLetter 'P')]
-    ScCommandPalette -> [mkModShift (KeyLetter 'P')]
-    ScShortcutsHelp  -> [mkMod (KeySymbol SymSlash)]
+    ScInlineCode        -> [mkMod (KeyLetter 'E')]
+    ScLink              -> [mkMod (KeyLetter 'K')]
+    ScNormalText        -> [mkModAlt (KeyDigit 0)]
+    ScHeading1          -> [mkModAlt (KeyDigit 1)]
+    ScHeading2          -> [mkModAlt (KeyDigit 2)]
+    ScHeading3          -> [mkModAlt (KeyDigit 3)]
+    ScHeading4          -> [mkModAlt (KeyDigit 4)]
+    ScHeading5          -> [mkModAlt (KeyDigit 5)]
+    ScHeading6          -> [mkModAlt (KeyDigit 6)]
+    ScOrderedList       -> [mkModShift (KeyDigit 7)]
+    ScBulletList        -> [mkModShift (KeyDigit 8)]
+    ScChecklist         -> [mkModShift (KeyDigit 9)]
+    ScBlockquote        -> [mkModShift (KeySymbol SymPeriod)]
+    ScIndentMore        -> [mkMod (KeySymbol SymBracketRight)]
+    ScIndentLess        -> [mkMod (KeySymbol SymBracketLeft)]
+    ScRuby              -> [mkModAlt (KeyLetter 'R')]
+    ScBouten            -> [mkModAlt (KeyLetter 'D')]
+    ScTogglePreview     -> [mkModAlt (KeyLetter 'P')]
+    ScCommandPalette    -> [mkModShift (KeyLetter 'P')]
+    ScShortcutsHelp     -> [mkMod (KeySymbol SymSlash)]
+    ScMacroToggleRecord -> [mkModAltShift (KeyLetter 'R')]
+    ScMacroPlayOnce     -> [mkModAlt (KeyLetter 'X')]
+    ScMacroPlayRepeat   -> [mkModAltShift (KeyLetter 'X')]
+    ScMacroManager      -> [mkModAltShift (KeyLetter 'M')]
 
 -- | 変更・無効化の対象外として常に維持される基本キー表記を返す。
 -- @ScIndentMore@ / @ScIndentLess@ の @Tab@ / @Shift+Tab@ は CodeMirror の @indentWithTab@ で固定維持する。
@@ -539,6 +557,8 @@ validateKeyChord platform chord
 
     isReservedModChord :: ShortcutPlatform -> KeyChord -> Bool
     isReservedModChord plat c
+        | plat == PlatformMac && c.modPrimary && c.altKey && c.keyToken == KeyLetter 'Q' =
+            True
         | c.modPrimary && not c.altKey && not c.shiftKey = case c.keyToken of
             KeyLetter ch ->
                 ch `elem` (['C', 'V', 'X', 'A', 'W', 'T', 'N', 'R', 'Q', 'L']
@@ -573,7 +593,7 @@ effectivePrimaryKey platform customMap scId =
         (k : _) -> Just k
         []      -> Nothing
 
--- | 指定キーが他の操作（標準 30 操作および既知拡張コマンド、無効化中の拡張含む）と衝突する一覧を返す。
+-- | 指定キーが他の操作（標準 34 操作および既知拡張コマンド、無効化中の拡張含む）と衝突する一覧を返す。
 findConflictingTargets ::
        ShortcutPlatform
     -> CustomShortcutMap
@@ -807,36 +827,40 @@ shortcutKeyBindings platform =
 {-# NOINLINE shortcutLabel #-}
 shortcutLabel :: UiMessages -> ShortcutId -> Text
 shortcutLabel msgs scId = case scId of
-    ScSave           -> msgs.shortcutLabelSave
-    ScUndo           -> msgs.shortcutLabelUndo
-    ScRedo           -> msgs.shortcutLabelRedo
-    ScFind           -> msgs.shortcutLabelFind
-    ScReplace        -> msgs.shortcutLabelReplace
-    ScFindNext       -> msgs.shortcutLabelFindNext
-    ScFindPrevious   -> msgs.shortcutLabelFindPrev
-    ScBold           -> msgs.shortcutLabelBold
-    ScItalic         -> msgs.shortcutLabelItalic
-    ScStrikethrough  -> msgs.shortcutLabelStrikethrough
-    ScInlineCode     -> msgs.shortcutLabelInlineCode
-    ScLink           -> msgs.shortcutLabelLink
-    ScNormalText     -> msgs.shortcutLabelNormalText
-    ScHeading1       -> msgs.shortcutLabelHeading1
-    ScHeading2       -> msgs.shortcutLabelHeading2
-    ScHeading3       -> msgs.shortcutLabelHeading3
-    ScHeading4       -> msgs.shortcutLabelHeading4
-    ScHeading5       -> msgs.shortcutLabelHeading5
-    ScHeading6       -> msgs.shortcutLabelHeading6
-    ScOrderedList    -> msgs.shortcutLabelOrderedList
-    ScBulletList     -> msgs.shortcutLabelBulletList
-    ScChecklist      -> msgs.shortcutLabelChecklist
-    ScBlockquote     -> msgs.shortcutLabelBlockquote
-    ScIndentMore     -> msgs.shortcutLabelIndentMore
-    ScIndentLess     -> msgs.shortcutLabelIndentLess
-    ScRuby           -> msgs.shortcutLabelRuby
-    ScBouten         -> msgs.shortcutLabelBouten
-    ScTogglePreview  -> msgs.shortcutLabelTogglePreview
-    ScCommandPalette -> msgs.shortcutLabelCommandPalette
-    ScShortcutsHelp  -> msgs.shortcutLabelShortcutsHelp
+    ScSave              -> msgs.shortcutLabelSave
+    ScUndo              -> msgs.shortcutLabelUndo
+    ScRedo              -> msgs.shortcutLabelRedo
+    ScFind              -> msgs.shortcutLabelFind
+    ScReplace           -> msgs.shortcutLabelReplace
+    ScFindNext          -> msgs.shortcutLabelFindNext
+    ScFindPrevious      -> msgs.shortcutLabelFindPrev
+    ScBold              -> msgs.shortcutLabelBold
+    ScItalic            -> msgs.shortcutLabelItalic
+    ScStrikethrough     -> msgs.shortcutLabelStrikethrough
+    ScInlineCode        -> msgs.shortcutLabelInlineCode
+    ScLink              -> msgs.shortcutLabelLink
+    ScNormalText        -> msgs.shortcutLabelNormalText
+    ScHeading1          -> msgs.shortcutLabelHeading1
+    ScHeading2          -> msgs.shortcutLabelHeading2
+    ScHeading3          -> msgs.shortcutLabelHeading3
+    ScHeading4          -> msgs.shortcutLabelHeading4
+    ScHeading5          -> msgs.shortcutLabelHeading5
+    ScHeading6          -> msgs.shortcutLabelHeading6
+    ScOrderedList       -> msgs.shortcutLabelOrderedList
+    ScBulletList        -> msgs.shortcutLabelBulletList
+    ScChecklist         -> msgs.shortcutLabelChecklist
+    ScBlockquote        -> msgs.shortcutLabelBlockquote
+    ScIndentMore        -> msgs.shortcutLabelIndentMore
+    ScIndentLess        -> msgs.shortcutLabelIndentLess
+    ScRuby              -> msgs.shortcutLabelRuby
+    ScBouten            -> msgs.shortcutLabelBouten
+    ScTogglePreview     -> msgs.shortcutLabelTogglePreview
+    ScCommandPalette    -> msgs.shortcutLabelCommandPalette
+    ScShortcutsHelp     -> msgs.shortcutLabelShortcutsHelp
+    ScMacroToggleRecord -> msgs.macroUi.shortcutLabelToggleRecord
+    ScMacroPlayOnce     -> msgs.macroUi.shortcutLabelPlayOnce
+    ScMacroPlayRepeat   -> msgs.macroUi.shortcutLabelPlayRepeat
+    ScMacroManager      -> msgs.macroUi.shortcutLabelManager
 
 -- | ショートカット検証エラーをユーザー向けのローカライズ文言へ変換する。
 formatShortcutValidationError :: UiMessages -> ShortcutValidationError -> Text
@@ -859,6 +883,7 @@ shortcutCategoryLabel msgs cat = case cat of
     ShortcutCatBlock     -> msgs.shortcutsCatBlock
     ShortcutCatRuby      -> msgs.shortcutsCatRuby
     ShortcutCatViewTools -> msgs.shortcutsCatViewTools
+    ShortcutCatMacro     -> msgs.macroUi.shortcutsCatMacro
 
 -- | 既定ショートカットでボタンの @title@ ツールチップを「操作名 (ショートカットキー)」形式へ整形する。
 formatTitleWithShortcut :: ShortcutPlatform -> Text -> ShortcutId -> Text
@@ -961,6 +986,12 @@ shortcutCatalogWithCustom msgs platform customMap =
         [ mkEntry ShortcutCatViewTools ScTogglePreview  msgs.shortcutLabelTogglePreview  Nothing
         , mkEntry ShortcutCatViewTools ScCommandPalette msgs.shortcutLabelCommandPalette (Just msgs.shortcutNotePaletteFallback)
         , mkEntry ShortcutCatViewTools ScShortcutsHelp  msgs.shortcutLabelShortcutsHelp  Nothing
+        ]
+    , mkSection ShortcutCatMacro
+        [ mkEntry ShortcutCatMacro ScMacroToggleRecord msgs.macroUi.shortcutLabelToggleRecord Nothing
+        , mkEntry ShortcutCatMacro ScMacroPlayOnce     msgs.macroUi.shortcutLabelPlayOnce     Nothing
+        , mkEntry ShortcutCatMacro ScMacroPlayRepeat   msgs.macroUi.shortcutLabelPlayRepeat   Nothing
+        , mkEntry ShortcutCatMacro ScMacroManager      msgs.macroUi.shortcutLabelManager      Nothing
         ]
     ]
   where
@@ -1078,6 +1109,14 @@ mkModAlt tok = KeyChord
     { modPrimary = True
     , altKey     = True
     , shiftKey   = False
+    , keyToken   = tok
+    }
+
+mkModAltShift :: KeyToken -> KeyChord
+mkModAltShift tok = KeyChord
+    { modPrimary = True
+    , altKey     = True
+    , shiftKey   = True
     , keyToken   = tok
     }
 
