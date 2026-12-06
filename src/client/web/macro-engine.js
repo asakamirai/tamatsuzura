@@ -719,3 +719,442 @@ export function mapKeyEventToEditorCommand(event, isMacPlatform) {
   }
   return null;
 }
+
+function stepLeftCodePoint(doc, pos) {
+  if (pos <= 0) {
+    return 0;
+  }
+  if (pos >= 2) {
+    const pair = doc.sliceString(pos - 2, pos);
+    if (pair.length === 2) {
+      const c0 = pair.charCodeAt(0);
+      const c1 = pair.charCodeAt(1);
+      if (c0 >= 0xd800 && c0 <= 0xdbff && c1 >= 0xdc00 && c1 <= 0xdfff) {
+        return pos - 2;
+      }
+    }
+  }
+  return pos - 1;
+}
+
+function stepRightCodePoint(doc, pos) {
+  if (pos >= doc.length) {
+    return doc.length;
+  }
+  if (pos + 2 <= doc.length) {
+    const pair = doc.sliceString(pos, pos + 2);
+    if (pair.length === 2) {
+      const c0 = pair.charCodeAt(0);
+      const c1 = pair.charCodeAt(1);
+      if (c0 >= 0xd800 && c0 <= 0xdbff && c1 >= 0xdc00 && c1 <= 0xdfff) {
+        return pos + 2;
+      }
+    }
+  }
+  return pos + 1;
+}
+
+function classifyWordChar(ch) {
+  if (!ch || /\s/.test(ch)) {
+    return 0; // whitespace
+  }
+  if (/[\w]/.test(ch)) {
+    return 1; // ASCII word
+  }
+  const code = ch.charCodeAt(0);
+  if ((code >= 0x3040 && code <= 0x309f) || (code >= 0x30a0 && code <= 0x30ff)) {
+    return 2; // kana
+  }
+  if ((code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3400 && code <= 0x4dbf)) {
+    return 3; // kanji
+  }
+  return 4; // punctuation / other
+}
+
+function moveGroupLeftPos(doc, pos) {
+  if (pos <= 0) {
+    return 0;
+  }
+  let p = pos;
+  const line = doc.lineAt(p);
+  if (p === line.from) {
+    return p - 1;
+  }
+  while (p > line.from) {
+    const prev = stepLeftCodePoint(doc, p);
+    const ch = doc.sliceString(prev, p);
+    if (classifyWordChar(ch) !== 0) {
+      break;
+    }
+    p = prev;
+  }
+  if (p <= line.from) {
+    return line.from;
+  }
+  const firstPrev = stepLeftCodePoint(doc, p);
+  const targetCat = classifyWordChar(doc.sliceString(firstPrev, p));
+  p = firstPrev;
+  while (p > line.from) {
+    const prev = stepLeftCodePoint(doc, p);
+    const ch = doc.sliceString(prev, p);
+    if (classifyWordChar(ch) !== targetCat) {
+      break;
+    }
+    p = prev;
+  }
+  return p;
+}
+
+function moveGroupRightPos(doc, pos) {
+  if (pos >= doc.length) {
+    return doc.length;
+  }
+  let p = pos;
+  const line = doc.lineAt(p);
+  if (p === line.to) {
+    return Math.min(doc.length, p + 1);
+  }
+  while (p < line.to) {
+    const next = stepRightCodePoint(doc, p);
+    const ch = doc.sliceString(p, next);
+    if (classifyWordChar(ch) !== 0) {
+      break;
+    }
+    p = next;
+  }
+  if (p >= line.to) {
+    return line.to;
+  }
+  const firstNext = stepRightCodePoint(doc, p);
+  const targetCat = classifyWordChar(doc.sliceString(p, firstNext));
+  p = firstNext;
+  while (p < line.to) {
+    const next = stepRightCodePoint(doc, p);
+    const ch = doc.sliceString(p, next);
+    if (classifyWordChar(ch) !== targetCat) {
+      break;
+    }
+    p = next;
+  }
+  return p;
+}
+
+// Map a UTF-16 offset through a sorted, non-overlapping list of CodeMirror change specs.
+// Mirrors CodeMirror's ChangeDesc.mapPos semantics so indentMore/indentLess preserve
+// exact selection endpoints even when endpoints lie inside removed indentation.
+export function mapPosAfterChanges(pos, changes, assoc = 1) {
+  if (!Array.isArray(changes) || changes.length === 0) {
+    return pos;
+  }
+  let delta = 0;
+  for (const ch of changes) {
+    const from = ch.from;
+    const to = ch.to;
+    const insLen = typeof ch.insert === "string" ? ch.insert.length : 0;
+    if (pos < from) {
+      break;
+    }
+    if (pos > to) {
+      delta += insLen - (to - from);
+      continue;
+    }
+    // pos lies inside [from, to]
+    if (from === to) {
+      // Pure insertion at pos: assoc < 0 stays before insertion, assoc >= 0 moves after.
+      if (assoc >= 0) {
+        delta += insLen;
+      }
+      break;
+    }
+    // Deletion / replacement covering pos: collapse to start (assoc < 0) or end of replacement.
+    return from + delta + (assoc < 0 ? 0 : insLen);
+  }
+  return Math.max(0, pos + delta);
+}
+
+// Pure deterministic implementation of all 42 ALLOWED_EDITOR_COMMANDS on a
+// CodeMirror Text-like document so virtual EditorState macro replay never
+// depends on DOM layout or EditorView-only methods.
+export function applyEditorCommandToDoc(doc, selection, commandName) {
+  if (!ALLOWED_EDITOR_COMMANDS.has(commandName)) {
+    return null;
+  }
+  const main = selection && selection.main ? selection.main : { anchor: 0, head: 0 };
+  const from = Math.min(main.anchor, main.head);
+  const to = Math.max(main.anchor, main.head);
+  const empty = from === to;
+  const headLine = doc.lineAt(main.head);
+
+  const moveSel = (nextHead, extend) => ({
+    changes: null,
+    selection: extend
+      ? { anchor: main.anchor, head: nextHead }
+      : { anchor: nextHead, head: nextHead },
+    hitLastLineBoundary: false,
+  });
+
+  switch (commandName) {
+    case "cursorCharLeft":
+      return moveSel(empty ? stepLeftCodePoint(doc, main.head) : from, false);
+    case "selectCharLeft":
+      return moveSel(stepLeftCodePoint(doc, main.head), true);
+    case "cursorCharRight":
+      return moveSel(empty ? stepRightCodePoint(doc, main.head) : to, false);
+    case "selectCharRight":
+      return moveSel(stepRightCodePoint(doc, main.head), true);
+    case "cursorGroupLeft":
+      return moveSel(moveGroupLeftPos(doc, main.head), false);
+    case "selectGroupLeft":
+      return moveSel(moveGroupLeftPos(doc, main.head), true);
+    case "cursorGroupRight":
+      return moveSel(moveGroupRightPos(doc, main.head), false);
+    case "selectGroupRight":
+      return moveSel(moveGroupRightPos(doc, main.head), true);
+    case "cursorLineUp":
+    case "selectLineUp": {
+      const extend = commandName === "selectLineUp";
+      return {
+        changes: null,
+        selection: computeLogicalLineMove(doc, selection, "up", extend),
+        hitLastLineBoundary: false,
+      };
+    }
+    case "cursorLineDown":
+    case "selectLineDown": {
+      const extend = commandName === "selectLineDown";
+      return {
+        changes: null,
+        selection: computeLogicalLineMove(doc, selection, "down", extend),
+        hitLastLineBoundary: headLine.number >= doc.lines,
+      };
+    }
+    case "cursorPageUp":
+    case "selectPageUp": {
+      const extend = commandName === "selectPageUp";
+      return {
+        changes: null,
+        selection: computeLogicalLineMove(doc, selection, "pageUp", extend),
+        hitLastLineBoundary: false,
+      };
+    }
+    case "cursorPageDown":
+    case "selectPageDown": {
+      const extend = commandName === "selectPageDown";
+      return {
+        changes: null,
+        selection: computeLogicalLineMove(doc, selection, "pageDown", extend),
+        hitLastLineBoundary: headLine.number >= doc.lines,
+      };
+    }
+    case "cursorLineStart":
+    case "cursorLineBoundaryLeft":
+      return moveSel(headLine.from, false);
+    case "selectLineStart":
+    case "selectLineBoundaryLeft":
+      return moveSel(headLine.from, true);
+    case "cursorLineEnd":
+    case "cursorLineBoundaryRight":
+      return moveSel(headLine.to, false);
+    case "selectLineEnd":
+    case "selectLineBoundaryRight":
+      return moveSel(headLine.to, true);
+    case "cursorDocStart":
+      return moveSel(0, false);
+    case "selectDocStart":
+      return moveSel(0, true);
+    case "cursorDocEnd":
+      return moveSel(doc.length, false);
+    case "selectDocEnd":
+      return moveSel(doc.length, true);
+    case "selectAll":
+      return { changes: null, selection: { anchor: 0, head: doc.length }, hitLastLineBoundary: false };
+    case "deleteCharBackward": {
+      const delFrom = empty ? stepLeftCodePoint(doc, from) : from;
+      if (delFrom === to) {
+        return { changes: null, selection: { anchor: from, head: from }, hitLastLineBoundary: false };
+      }
+      return {
+        changes: { from: delFrom, to, insert: "" },
+        selection: { anchor: delFrom, head: delFrom },
+        hitLastLineBoundary: false,
+      };
+    }
+    case "deleteCharForward": {
+      const delTo = empty ? stepRightCodePoint(doc, to) : to;
+      if (from === delTo) {
+        return { changes: null, selection: { anchor: from, head: from }, hitLastLineBoundary: false };
+      }
+      return {
+        changes: { from, to: delTo, insert: "" },
+        selection: { anchor: from, head: from },
+        hitLastLineBoundary: false,
+      };
+    }
+    case "deleteGroupBackward": {
+      const delFrom = empty ? moveGroupLeftPos(doc, from) : from;
+      if (delFrom === to) {
+        return { changes: null, selection: { anchor: from, head: from }, hitLastLineBoundary: false };
+      }
+      return {
+        changes: { from: delFrom, to, insert: "" },
+        selection: { anchor: delFrom, head: delFrom },
+        hitLastLineBoundary: false,
+      };
+    }
+    case "deleteGroupForward": {
+      const delTo = empty ? moveGroupRightPos(doc, to) : to;
+      if (from === delTo) {
+        return { changes: null, selection: { anchor: from, head: from }, hitLastLineBoundary: false };
+      }
+      return {
+        changes: { from, to: delTo, insert: "" },
+        selection: { anchor: from, head: from },
+        hitLastLineBoundary: false,
+      };
+    }
+    case "deleteToLineEnd": {
+      if (!empty) {
+        return {
+          changes: { from, to, insert: "" },
+          selection: { anchor: from, head: from },
+          hitLastLineBoundary: false,
+        };
+      }
+      const delTo = from < headLine.to ? headLine.to : Math.min(doc.length, from + 1);
+      if (from === delTo) {
+        return { changes: null, selection: { anchor: from, head: from }, hitLastLineBoundary: false };
+      }
+      return {
+        changes: { from, to: delTo, insert: "" },
+        selection: { anchor: from, head: from },
+        hitLastLineBoundary: false,
+      };
+    }
+    case "deleteToLineStart": {
+      if (!empty) {
+        return {
+          changes: { from, to, insert: "" },
+          selection: { anchor: from, head: from },
+          hitLastLineBoundary: false,
+        };
+      }
+      const delFrom = headLine.from;
+      if (delFrom === from) {
+        return { changes: null, selection: { anchor: from, head: from }, hitLastLineBoundary: false };
+      }
+      return {
+        changes: { from: delFrom, to: from, insert: "" },
+        selection: { anchor: delFrom, head: delFrom },
+        hitLastLineBoundary: false,
+      };
+    }
+    case "deleteLine": {
+      const startLine = doc.lineAt(from);
+      const endPos = to > from && doc.lineAt(to).from === to ? to - 1 : to;
+      const endLine = doc.lineAt(endPos);
+      let delFrom = startLine.from;
+      let delTo = endLine.to;
+      if (endLine.number < doc.lines) {
+        delTo += 1;
+      } else if (startLine.number > 1) {
+        delFrom -= 1;
+      }
+      const nextPos = Math.min(delFrom, Math.max(0, doc.length - (delTo - delFrom)));
+      return {
+        changes: { from: delFrom, to: delTo, insert: "" },
+        selection: { anchor: nextPos, head: nextPos },
+        hitLastLineBoundary: false,
+      };
+    }
+    case "insertNewline":
+      return {
+        changes: { from, to, insert: "\n" },
+        selection: { anchor: from + 1, head: from + 1 },
+        hitLastLineBoundary: false,
+      };
+    case "insertNewlineAndIndent": {
+      const startLine = doc.lineAt(from);
+      const linePrefix = doc.sliceString(startLine.from, from);
+      const indentMatch = /^[ \t]*/.exec(linePrefix);
+      const indent = indentMatch ? indentMatch[0] : "";
+      const ins = "\n" + indent;
+      return {
+        changes: { from, to, insert: ins },
+        selection: { anchor: from + ins.length, head: from + ins.length },
+        hitLastLineBoundary: false,
+      };
+    }
+    case "insertTab":
+      return {
+        changes: { from, to, insert: "  " },
+        selection: { anchor: from + 2, head: from + 2 },
+        hitLastLineBoundary: false,
+      };
+    case "indentMore": {
+      const startLine = doc.lineAt(from);
+      const endPos = to > from && doc.lineAt(to).from === to ? to - 1 : to;
+      const endLine = doc.lineAt(endPos);
+      const changes = [];
+      for (let ln = startLine.number; ln <= endLine.number; ln += 1) {
+        const l = doc.line(ln);
+        changes.push({ from: l.from, to: l.from, insert: "  " });
+      }
+      return {
+        changes,
+        selection: {
+          anchor: mapPosAfterChanges(main.anchor, changes, 1),
+          head: mapPosAfterChanges(main.head, changes, 1),
+        },
+        hitLastLineBoundary: false,
+      };
+    }
+    case "indentLess": {
+      const startLine = doc.lineAt(from);
+      const endPos = to > from && doc.lineAt(to).from === to ? to - 1 : to;
+      const endLine = doc.lineAt(endPos);
+      const changes = [];
+      for (let ln = startLine.number; ln <= endLine.number; ln += 1) {
+        const l = doc.line(ln);
+        const headChars = doc.sliceString(l.from, Math.min(l.to, l.from + 2));
+        let removeLen = 0;
+        if (headChars.startsWith("\t")) {
+          removeLen = 1;
+        } else if (headChars.startsWith("  ")) {
+          removeLen = 2;
+        } else if (headChars.startsWith(" ")) {
+          removeLen = 1;
+        }
+        if (removeLen > 0) {
+          changes.push({ from: l.from, to: l.from + removeLen, insert: "" });
+        }
+      }
+      if (changes.length === 0) {
+        return { changes: null, selection: { anchor: main.anchor, head: main.head }, hitLastLineBoundary: false };
+      }
+      return {
+        changes,
+        selection: {
+          anchor: mapPosAfterChanges(main.anchor, changes, 1),
+          head: mapPosAfterChanges(main.head, changes, 1),
+        },
+        hitLastLineBoundary: false,
+      };
+    }
+    case "transposeChars": {
+      if (!empty || from <= headLine.from || from >= headLine.to) {
+        return { changes: null, selection: { anchor: main.anchor, head: main.head }, hitLastLineBoundary: false };
+      }
+      const prevStart = stepLeftCodePoint(doc, from);
+      const nextEnd = stepRightCodePoint(doc, from);
+      const leftChar = doc.sliceString(prevStart, from);
+      const rightChar = doc.sliceString(from, nextEnd);
+      return {
+        changes: { from: prevStart, to: nextEnd, insert: rightChar + leftChar },
+        selection: { anchor: nextEnd, head: nextEnd },
+        hitLastLineBoundary: false,
+      };
+    }
+    default:
+      return null;
+  }
+}

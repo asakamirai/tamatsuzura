@@ -121,6 +121,7 @@ import           TamaTsuzura.Client.App
     , SearchPanelState(..)
     , ShortcutEditorOp(..)
     , ShortcutEditorState(..)
+    , MacroUiState(..)
     , StatusNotice(..)
     , TagSuggestionItem(..)
     , emptyShortcutEditorState
@@ -13483,8 +13484,8 @@ spec = do
                     , steps    = [MacroInsertText "ok", MacroExtensionCmd (ExtensionId "ruby-tools") (CommandId "strip-ruby")]
                     , playMode = MacroPlayUntilEnd
                     }
-            encodeEditorCommandJson (CmdMacroStartRecording quickSlotId)
-                `shouldSatisfy` (\ s -> Txt.isInfixOf "\"macroStartRecording\"" s && Txt.isInfixOf "\"quick\"" s)
+            encodeEditorCommandJson (CmdMacroStartRecording 1 quickSlotId)
+                `shouldSatisfy` (\ s -> Txt.isInfixOf "\"macroStartRecording\"" s && Txt.isInfixOf "\"quick\"" s && Txt.isInfixOf "\"recordId\":1" s)
             encodeEditorCommandJson CmdMacroStopRecording `shouldSatisfy` Txt.isInfixOf "\"macroStopRecording\""
             encodeEditorCommandJson CmdMacroCancelRecording `shouldSatisfy` Txt.isInfixOf "\"macroCancelRecording\""
             encodeEditorCommandJson (CmdMacroPlay replayReq)
@@ -13497,10 +13498,10 @@ spec = do
             decodeEditorEventJson "{\"type\":\"macroPlayOnceShortcut\"}" `shouldBe` Right EvtMacroPlayOnceShortcut
             decodeEditorEventJson "{\"type\":\"macroPlayRepeatShortcut\"}" `shouldBe` Right EvtMacroPlayRepeatShortcut
             decodeEditorEventJson "{\"type\":\"macroOpenManagerShortcut\"}" `shouldBe` Right EvtMacroOpenManagerShortcut
-            decodeEditorEventJson "{\"type\":\"macroRecordingState\",\"recording\":true,\"stepCount\":3}"
-                `shouldBe` Right (EvtMacroRecordingStateChanged True 3)
-            decodeEditorEventJson "{\"type\":\"macroRecorded\",\"slotId\":\"quick\",\"steps\":[{\"type\":\"insertText\",\"text\":\"hi\"},{\"type\":\"editorCmd\",\"command\":\"badCmd\"}],\"truncated\":false}"
-                `shouldBe` Right (EvtMacroRecorded quickSlotId [MacroInsertText "hi"] False)
+            decodeEditorEventJson "{\"type\":\"macroRecordingState\",\"recordId\":2,\"recording\":true,\"stepCount\":3}"
+                `shouldBe` Right (EvtMacroRecordingStateChanged 2 True 3)
+            decodeEditorEventJson "{\"type\":\"macroRecorded\",\"recordId\":2,\"slotId\":\"quick\",\"steps\":[{\"type\":\"insertText\",\"text\":\"hi\"},{\"type\":\"editorCmd\",\"command\":\"badCmd\"}],\"truncated\":false}"
+                `shouldBe` Right (EvtMacroRecorded 2 quickSlotId [MacroInsertText "hi"] False)
             decodeEditorEventJson "{\"type\":\"macroReplayNeedExtension\",\"replayId\":7,\"extensionId\":\"ruby-tools\",\"commandId\":\"strip-ruby\",\"body\":\"abc\",\"anchor\":1,\"head\":2}"
                 `shouldBe` Right (EvtMacroReplayNeedExtension 7 (ExtensionId "ruby-tools") (CommandId "strip-ruby") "abc" 1 2)
             decodeEditorEventJson "{\"type\":\"macroReplayFinished\",\"payload\":{\"replayId\":7,\"slotId\":\"quick\",\"completedIterations\":4,\"stopReason\":\"reached_end\",\"changed\":true}}"
@@ -13564,6 +13565,212 @@ spec = do
             sTabSynced.macroStore `shouldBe` storeWithSlot
             (sLoggedOut, _) <- runActionQueue envWithReload [LoggedOut 1 (Right ())] sTabSynced
             sLoggedOut.macroStore `shouldBe` defaultMacroStore
+
+    describe "M43 Phase 2: Macro recording lifecycle, extension cooperative replay, and slot persistence" $ do
+        it "records steps including bundled extension commands, persists slots, and auto-stops on preview/doc switch" $ do
+            uidAlice <- mkSampleUserId "user-alice"
+            doc1 <- mkSampleDocument "doc-macro-1" "Macro Doc 1"
+            doc2 <- mkSampleDocument "doc-macro-2" "Macro Doc 2"
+            authBase <- mkAuthenticatedState
+            savedPrefsRef <- newIORef ([] :: [(UserId, UserExtensionPrefs)])
+            (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { putUserExtensionPrefs = \ u p -> modifyIORef' savedPrefsRef (<> [(u, p)])
+                        }
+                    }
+                stEditing :: ClientState
+                stEditing = authBase
+                    { selectedDocument  = Just (withDocBody (DocumentBody "｜漢字《かんじ》") doc1)
+                    , draft             = draftFromDocument (withDocBody (DocumentBody "｜漢字《かんじ》") doc1)
+                    , enabledExtensions = Set.fromList [ExtensionId "ruby-tools", ExtensionId "markdown-formatter"]
+                    }
+
+            -- 1. ToggleMacroRecording starts recording on active quickSlotId with monotonic recordId
+            (stRec1, _) <- runActionQueue env [ToggleMacroRecording] stEditing
+            stRec1.macroUiState.macroRecording `shouldBe` True
+            stRec1.macroUiState.macroActiveRecordId `shouldBe` Just 1
+            stRec1.macroUiState.macroRecordingSlot `shouldBe` Just quickSlotId
+            cmdsStart <- readIORef cmdRef
+            elem (CmdMacroStartRecording 1 quickSlotId) cmdsStart `shouldBe` True
+
+            -- 2. Running an enabled extension while recording emits CmdMacroAppendStep
+            writeIORef cmdRef []
+            (stRecExt, _) <- runActionQueue env
+                [ RunExtensionCommand (ExtensionId "ruby-tools") (CommandId "strip-ruby") ]
+                stRec1
+            stRecExt.draft.body `shouldBe` DocumentBody "漢字"
+            cmdsExt <- readIORef cmdRef
+            elem (CmdMacroAppendStep (MacroExtensionCmd (ExtensionId "ruby-tools") (CommandId "strip-ruby"))) cmdsExt
+                `shouldBe` True
+
+            -- 3. Switching to ModePreview auto-sends CmdMacroStopRecording and clears recording flag
+            writeIORef cmdRef []
+            (stPrev, _) <- runActionQueue env [SetEditorViewMode ModePreview] stRecExt
+            stPrev.editorViewMode `shouldBe` ModePreview
+            stPrev.macroUiState.macroRecording `shouldBe` False
+            cmdsPrev <- readIORef cmdRef
+            elem CmdMacroStopRecording cmdsPrev `shouldBe` True
+
+            -- 4. Receiving EvtMacroRecorded with matching recordId persists steps into UserExtensionPrefs
+            let recordedSteps :: [MacroStep]
+                recordedSteps =
+                    [ MacroInsertText "- "
+                    , MacroExtensionCmd (ExtensionId "ruby-tools") (CommandId "strip-ruby")
+                    , MacroEditorCmd "cursorLineDown"
+                    ]
+            -- Stale recordId is ignored
+            (stStaleRec, _) <- runActionQueue env
+                [ EditorEventReceived (EvtMacroRecorded 999 quickSlotId recordedSteps False) ]
+                stRecExt
+            stStaleRec.macroStore `shouldBe` defaultMacroStore
+
+            (stSaved, _) <- runActionQueue env
+                [ EditorEventReceived (EvtMacroRecorded 1 quickSlotId recordedSteps False) ]
+                stRecExt
+            stSaved.macroUiState.macroRecording `shouldBe` False
+            stSaved.macroUiState.macroActiveRecordId `shouldBe` Nothing
+            fmap (.steps) (getActiveMacroSlot stSaved.macroStore) `shouldBe` Just recordedSteps
+            savedPrefs <- readIORef savedPrefsRef
+            length savedPrefs `shouldBe` 1
+            case savedPrefs of
+                ((u, p) : _) -> do
+                    u `shouldBe` uidAlice
+                    fmap (.steps) (getActiveMacroSlot p.keyboardMacros) `shouldBe` Just recordedSteps
+                [] -> expectationFailure "Expected macroStore persisted"
+
+            -- 5. Cooperative replay: PlayActiveMacroOnce -> EvtMacroReplayNeedExtension -> CmdMacroReplayExtResult -> EvtMacroReplayFinished
+            writeIORef cmdRef []
+            (stPlaying, _) <- runActionQueue env [PlayActiveMacroOnce] stSaved
+            stPlaying.macroUiState.macroActiveReplayId `shouldBe` Just 1
+            cmdsPlay <- readIORef cmdRef
+            elem (CmdMacroPlay (MacroReplayRequest 1 quickSlotId recordedSteps (MacroPlayCount 1))) cmdsPlay
+                `shouldBe` True
+
+            writeIORef cmdRef []
+            (stNeedExt, _) <- runActionQueue env
+                [ EditorEventReceived (EvtMacroReplayNeedExtension 1 (ExtensionId "ruby-tools") (CommandId "strip-ruby") "｜猫《ねこ》" 0 0) ]
+                stPlaying
+            cmdsExtRes <- readIORef cmdRef
+            elem (CmdMacroReplayExtResult (MacroReplayExtResult 1 True (Just "猫") Nothing Nothing)) cmdsExtRes
+                `shouldBe` True
+
+            -- Disabled extension returns ok=False in cooperative replay
+            let isExtReplayErr :: EditorCommand -> Bool
+                isExtReplayErr (CmdMacroReplayExtResult r) = not r.ok
+                isExtReplayErr _                           = False
+                stExtDisabled :: ClientState
+                stExtDisabled = stNeedExt { enabledExtensions = Set.empty }
+            writeIORef cmdRef []
+            (_, _) <- runActionQueue env
+                [ EditorEventReceived (EvtMacroReplayNeedExtension 1 (ExtensionId "ruby-tools") (CommandId "strip-ruby") "｜猫《ねこ》" 0 0) ]
+                stExtDisabled
+            cmdsExtErr <- readIORef cmdRef
+            any isExtReplayErr cmdsExtErr `shouldBe` True
+
+            -- Markdown-only extension returns ok=False on FormatPlainText document
+            (stPlain, _) <- runActionQueue env [UpdateDraftFormat FormatPlainText] stNeedExt
+            writeIORef cmdRef []
+            (_, _) <- runActionQueue env
+                [ EditorEventReceived (EvtMacroReplayNeedExtension 1 (ExtensionId "markdown-formatter") (CommandId "format-markdown") "# h" 0 0) ]
+                stPlain
+            cmdsPlainErr <- readIORef cmdRef
+            any isExtReplayErr cmdsPlainErr `shouldBe` True
+
+            -- Replay finished clears active replay ID and shows appropriate notice
+            (stFinished, _) <- runActionQueue env
+                [ EditorEventReceived (EvtMacroReplayFinished (MacroReplayFinishedPayload 1 quickSlotId 3 MacroStopReachedEnd True)) ]
+                stNeedExt
+            stFinished.macroUiState.macroActiveReplayId `shouldBe` Nothing
+            statusNoticeMessage stFinished `shouldBe` Just "マクロを 3 回再生し、文書末尾まで完了しました。"
+
+            -- Switching documents while recording emits CmdMacroStopRecording (preserving steps)
+            (stRecDoc1, _) <- runActionQueue env [ToggleMacroRecording] stFinished
+            writeIORef cmdRef []
+            (stDoc2, _) <- runActionQueue env [DocumentLoaded 1 doc2.id (Right doc2)] (stRecDoc1 { openingDocumentId = Just doc2.id })
+            fmap (.id) stDoc2.selectedDocument `shouldBe` Just doc2.id
+            cmdsDocSwitch <- readIORef cmdRef
+            elem CmdMacroStopRecording cmdsDocSwitch `shouldBe` True
+
+            -- Slot management actions (save new, rename, select, repeat modal until_end, delete)
+            (stSlotOps, _) <- runActionQueue env
+                [ OpenMacroManagerModal
+                , UpdateMacroNewSlotName "整形マクロ"
+                , SaveActiveMacroAsNewSlot
+                , OpenMacroRepeatModal Nothing
+                , ToggleMacroRepeatUntilEnd
+                , ExecuteMacroRepeat
+                ]
+                stFinished
+            stSlotOps.macroUiState.macroRepeatModalOpen `shouldBe` False
+            stSlotOps.macroStore.lastRepeatUntilEnd `shouldBe` True
+            length stSlotOps.macroStore.slots `shouldBe` 2
+            let namedId :: MacroSlotId
+                namedId = stSlotOps.macroStore.activeSlotId
+            (stRenamedDel, _) <- runActionQueue env
+                [ StartRenameMacroSlot namedId
+                , UpdateMacroRenameInput "リネーム後"
+                , ConfirmRenameMacroSlot
+                ]
+                stSlotOps
+            fmap (.name) (findMacroSlot namedId stRenamedDel.macroStore) `shouldBe` Just "リネーム後"
+            (stDeleted, _) <- runActionQueue env [DeleteMacroSlotAct namedId] stRenamedDel
+            stDeleted.macroStore.activeSlotId `shouldBe` quickSlotId
+            findMacroSlot namedId stDeleted.macroStore `shouldBe` Nothing
+
+            -- C2 regression: DocumentSoftDeleted stops recording BEFORE CmdResetEditor and never sticks macroRecording=True
+            (stRecDel, _) <- runActionQueue env [ToggleMacroRecording] stFinished
+            let activeRecIdForDel :: Maybe Int
+                activeRecIdForDel = stRecDel.macroUiState.macroActiveRecordId
+            writeIORef cmdRef []
+            (stSoftDeleted, _) <- runActionQueue env
+                [ DocumentSoftDeleted 1 doc1.id (Right (withDocDeletedAt (Just sampleUtcTime) doc1)) ]
+                stRecDel
+            stSoftDeleted.macroUiState.macroRecording `shouldBe` False
+            cmdsAfterDel <- readIORef cmdRef
+            case break (== CmdMacroStopRecording) cmdsAfterDel of
+                (_, CmdMacroStopRecording : restCmds) ->
+                    elem CmdResetEditor restCmds `shouldBe` True
+                _ ->
+                    expectationFailure ("Expected CmdMacroStopRecording before CmdResetEditor, got: " <> show cmdsAfterDel)
+
+            -- C2 regression: Narrow mobile ReturnToList (clean doc, keeping selectedDocument) stops recording automatically
+            let cleanDoc1 :: Document
+                cleanDoc1 = withDocBody stRecDel.draft.body doc1
+                stNarrowRec :: ClientState
+                stNarrowRec = stRecDel
+                    { isNarrowViewport = True
+                    , mobilePane       = PaneEditor
+                    , selectedDocument = Just cleanDoc1
+                    , draftBodyDirty   = False
+                    , draftMetaDirty   = False
+                    }
+            writeIORef cmdRef []
+            (stReturnedList, _) <- runActionQueue env [ReturnToList] stNarrowRec
+            stReturnedList.mobilePane `shouldBe` PaneList
+            stReturnedList.macroUiState.macroRecording `shouldBe` False
+            cmdsReturn <- readIORef cmdRef
+            elem CmdMacroStopRecording cmdsReturn `shouldBe` True
+
+            -- M3 regression: Logout discards recording without CmdMacroStopRecording and ignores delayed EvtMacroRecorded
+            writeIORef cmdRef []
+            (stLoggedOutRec, _) <- runActionQueue env [LoggedOut 1 (Right ())] stRecDel
+            stLoggedOutRec.macroUiState.macroRecording `shouldBe` False
+            stLoggedOutRec.macroUiState.macroActiveRecordId `shouldBe` Nothing
+            cmdsLogout <- readIORef cmdRef
+            elem CmdMacroStopRecording cmdsLogout `shouldBe` False
+            elem CmdResetEditor cmdsLogout `shouldBe` True
+            case activeRecIdForDel of
+                Just oldRecId -> do
+                    (stAfterDelayed, _) <- runActionQueue env
+                        [ EditorEventReceived (EvtMacroRecorded oldRecId quickSlotId recordedSteps False) ]
+                        stLoggedOutRec
+                    stAfterDelayed.macroStore `shouldBe` defaultMacroStore
+                Nothing -> expectationFailure "Expected activeRecIdForDel"
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

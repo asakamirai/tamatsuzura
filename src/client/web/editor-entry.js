@@ -1,4 +1,4 @@
-import { Compartment, EditorState, Prec } from "@codemirror/state";
+import { Annotation, Compartment, EditorState, Prec } from "@codemirror/state";
 import {
   EditorView,
   crosshairCursor,
@@ -65,6 +65,26 @@ import {
   parseExtensionTarget,
   shouldExcludeBuiltInBinding,
 } from "./shortcut-keymap.js";
+import {
+  MAX_MACRO_DOC_BYTES,
+  MAX_MACRO_REPEAT_COUNT,
+  MAX_MACRO_STEPS,
+  QUICK_SLOT_ID,
+  appendRecordedStep,
+  applyEditorCommandToDoc,
+  clampUtf16Boundary,
+  computeMinimalDocChange,
+  createReplaySnapshot,
+  evaluateReplayContinuation,
+  mapKeyEventToEditorCommand,
+  normalizeMacroStep,
+  normalizeMacroSteps,
+  snapshotFingerprint,
+  utf8ByteLength,
+} from "./macro-engine.js";
+
+const autoCloseAnnotation = Annotation.define();
+const macroReplayAnnotation = Annotation.define();
 
 const MAX_MATCH_COUNT_SCAN = 10000;
 const BODY_SYNC_DEBOUNCE_MS = 180;
@@ -205,94 +225,121 @@ const AUTO_CLOSE_PAIRS = {
 
 const AUTO_CLOSE_CLOSERS = new Set(Object.values(AUTO_CLOSE_PAIRS));
 
-const autoCloseBracketsExtension = [
-  EditorView.inputHandler.of((view, from, to, text) => {
-    if (view.state.readOnly || view.composing || text.length !== 1 || view.state.selection.ranges.length > 1) {
-      return false;
-    }
-    const closer = AUTO_CLOSE_PAIRS[text];
-    if (closer) {
-      if (from !== to) {
-        const selected = view.state.sliceDoc(from, to);
+function buildAutoCloseBracketsExtension(onRecordStep) {
+  return [
+    EditorView.inputHandler.of((view, from, to, text) => {
+      if (view.state.readOnly || view.composing || text.length !== 1 || view.state.selection.ranges.length > 1) {
+        return false;
+      }
+      const closer = AUTO_CLOSE_PAIRS[text];
+      if (closer) {
+        if (from !== to) {
+          const selected = view.state.sliceDoc(from, to);
+          view.dispatch({
+            changes: { from, to, insert: text + selected + closer },
+            selection: { anchor: from + 1, head: to + 1 },
+            scrollIntoView: true,
+            annotations: autoCloseAnnotation.of(true),
+          });
+          if (typeof onRecordStep === "function") {
+            onRecordStep({
+              type: "markdownCmd",
+              action: { kind: "wrapSelection", open: text, close: closer },
+            });
+          }
+          return true;
+        }
+        const prevChar = from > 0 ? view.state.sliceDoc(from - 1, from) : "";
+        const nextChar = view.state.sliceDoc(to, to + 1);
+        if (text === closer) {
+          if (prevChar === "\\") {
+            return false;
+          }
+          // Do not auto-close on 3rd+ consecutive backtick (``` code fence),
+          // while still allowing 2nd backtick to skip over the auto-closed pair.
+          const prevTwo = from >= 2 ? view.state.sliceDoc(from - 2, from) : "";
+          if (text === "`" && (prevTwo === "``" || (prevChar === "`" && nextChar !== "`"))) {
+            return false;
+          }
+          // Skip over matching closing quote/backtick
+          if (nextChar === closer) {
+            view.dispatch({
+              selection: { anchor: to + 1 },
+              scrollIntoView: true,
+              annotations: autoCloseAnnotation.of(true),
+            });
+            if (typeof onRecordStep === "function") {
+              onRecordStep({ type: "editorCmd", command: "cursorCharRight" });
+            }
+            return true;
+          }
+          // Do not auto-close apostrophes or quotes right after a word character (e.g. don't)
+          if (/[\w]/.test(prevChar)) {
+            return false;
+          }
+        }
         view.dispatch({
-          changes: { from, to, insert: text + selected + closer },
-          selection: { anchor: from + 1, head: to + 1 },
+          changes: { from, to, insert: text + closer },
+          selection: { anchor: from + 1 },
           scrollIntoView: true,
+          annotations: autoCloseAnnotation.of(true),
         });
+        if (typeof onRecordStep === "function") {
+          onRecordStep({ type: "insertText", text: text + closer });
+          onRecordStep({ type: "editorCmd", command: "cursorCharLeft" });
+        }
         return true;
       }
-      const prevChar = from > 0 ? view.state.sliceDoc(from - 1, from) : "";
-      const nextChar = view.state.sliceDoc(to, to + 1);
-      if (text === closer) {
-        if (prevChar === "\\") {
-          return false;
-        }
-        // Do not auto-close on 3rd+ consecutive backtick (``` code fence),
-        // while still allowing 2nd backtick to skip over the auto-closed pair.
-        const prevTwo = from >= 2 ? view.state.sliceDoc(from - 2, from) : "";
-        if (text === "`" && (prevTwo === "``" || (prevChar === "`" && nextChar !== "`"))) {
-          return false;
-        }
-        // Skip over matching closing quote/backtick
-        if (nextChar === closer) {
+      if (from === to && AUTO_CLOSE_CLOSERS.has(text)) {
+        const nextChar = view.state.sliceDoc(to, to + 1);
+        if (nextChar === text) {
           view.dispatch({
             selection: { anchor: to + 1 },
             scrollIntoView: true,
+            annotations: autoCloseAnnotation.of(true),
           });
+          if (typeof onRecordStep === "function") {
+            onRecordStep({ type: "editorCmd", command: "cursorCharRight" });
+          }
           return true;
         }
-        // Do not auto-close apostrophes or quotes right after a word character (e.g. don't)
-        if (/[\w]/.test(prevChar)) {
-          return false;
-        }
       }
-      view.dispatch({
-        changes: { from, to, insert: text + closer },
-        selection: { anchor: from + 1 },
-        scrollIntoView: true,
-      });
-      return true;
-    }
-    if (from === to && AUTO_CLOSE_CLOSERS.has(text)) {
-      const nextChar = view.state.sliceDoc(to, to + 1);
-      if (nextChar === text) {
-        view.dispatch({
-          selection: { anchor: to + 1 },
-          scrollIntoView: true,
-        });
-        return true;
-      }
-    }
-    return false;
-  }),
-  Prec.high(
-    keymap.of([
-      {
-        key: "Backspace",
-        run: (view) => {
-          if (view.state.readOnly || view.composing || view.state.selection.ranges.length > 1) {
+      return false;
+    }),
+    Prec.high(
+      keymap.of([
+        {
+          key: "Backspace",
+          run: (view) => {
+            if (view.state.readOnly || view.composing || view.state.selection.ranges.length > 1) {
+              return false;
+            }
+            const sel = view.state.selection.main;
+            if (!sel.empty || sel.from === 0) {
+              return false;
+            }
+            const prevChar = view.state.sliceDoc(sel.from - 1, sel.from);
+            const nextChar = view.state.sliceDoc(sel.from, sel.from + 1);
+            if (AUTO_CLOSE_PAIRS[prevChar] === nextChar) {
+              view.dispatch({
+                changes: { from: sel.from - 1, to: sel.from + 1, insert: "" },
+                selection: { anchor: sel.from - 1 },
+                scrollIntoView: true,
+                annotations: autoCloseAnnotation.of(true),
+              });
+              if (typeof onRecordStep === "function") {
+                onRecordStep({ type: "editorCmd", command: "deleteCharForward" });
+                onRecordStep({ type: "editorCmd", command: "deleteCharBackward" });
+              }
+              return true;
+            }
             return false;
-          }
-          const sel = view.state.selection.main;
-          if (!sel.empty || sel.from === 0) {
-            return false;
-          }
-          const prevChar = view.state.sliceDoc(sel.from - 1, sel.from);
-          const nextChar = view.state.sliceDoc(sel.from, sel.from + 1);
-          if (AUTO_CLOSE_PAIRS[prevChar] === nextChar) {
-            view.dispatch({
-              changes: { from: sel.from - 1, to: sel.from + 1, insert: "" },
-              selection: { anchor: sel.from - 1 },
-              scrollIntoView: true,
-            });
-            return true;
-          }
-          return false;
+          },
         },
-      },
-    ])
-  ),
-];
+      ])
+    ),
+  ];
+}
 
 // Keep non-panel search keybindings (such as Mod-d / Mod-Shift-l multi-selection)
 // while excluding bindings that would open or close CodeMirror's hidden dummy search panel
@@ -389,6 +436,15 @@ class TamaTsuzuraEditorManager {
     this.shortcutDispatchMap = buildDispatchMap(buildDefaultShortcutBindings(isMacPlatform));
     this.activeGuardKeys = buildDefaultGuardKeys(isMacPlatform);
     this.isRecordingShortcut = false;
+    this.macroRecording = false;
+    this.macroRecordingId = 0;
+    this.macroRecordingSlotId = QUICK_SLOT_ID;
+    this.macroRecordedSteps = [];
+    this.macroRecordingTruncated = false;
+    this.macroPendingComposedText = "";
+    this.macroLastComposedText = "";
+    this.macroLastComposedAt = 0;
+    this.macroReplaySession = null;
 
     this.handleGlobalKeyDown = this.handleGlobalKeyDown.bind(this);
     this.handleGlobalMouseDown = this.handleGlobalMouseDown.bind(this);
@@ -801,14 +857,20 @@ class TamaTsuzuraEditorManager {
     if (!editContext || typeof editContext.addEventListener !== "function") {
       return;
     }
-    const onCompositionEnd = () => {
+    const onCompositionStart = () => {
+      this.macroPendingComposedText = "";
+    };
+    const onCompositionEnd = (event) => {
       if (this.pendingCompositionSync && !this.isApplyingRemote && this.view) {
         this.pendingCompositionSync = false;
         this.scheduleBodySync(this.view.state);
       }
+      this.recordMacroCompositionCommit(event);
     };
+    editContext.addEventListener("compositionstart", onCompositionStart);
     editContext.addEventListener("compositionend", onCompositionEnd);
     this.cleanupEditContext = () => {
+      editContext.removeEventListener("compositionstart", onCompositionStart);
       editContext.removeEventListener("compositionend", onCompositionEnd);
     };
   }
@@ -873,11 +935,12 @@ class TamaTsuzuraEditorManager {
       scrollIntoView: true,
       annotations: isolateHistory.of("full"),
     });
+    this.recordMacroStep({ type: "markdownCmd", action: { kind: "inlineFormat", format: kind } });
     this.view.focus();
     return true;
   }
 
-  applyLineBlockEdit(computeFn) {
+  applyLineBlockEdit(computeFn, macroAction = null) {
     if (!this.view || this.currentReadOnly || !this.isMarkdownFormatActive()) {
       return false;
     }
@@ -898,6 +961,9 @@ class TamaTsuzuraEditorManager {
       scrollIntoView: true,
       annotations: isolateHistory.of("full"),
     });
+    if (macroAction) {
+      this.recordMacroStep({ type: "markdownCmd", action: macroAction });
+    }
     this.view.focus();
     return true;
   }
@@ -921,6 +987,7 @@ class TamaTsuzuraEditorManager {
       scrollIntoView: true,
       annotations: isolateHistory.of("full"),
     });
+    this.recordMacroStep({ type: "markdownCmd", action: { kind: "insertLink" } });
     this.view.focus();
     return true;
   }
@@ -951,6 +1018,10 @@ class TamaTsuzuraEditorManager {
       selection: res.selection,
       scrollIntoView: true,
       annotations: isolateHistory.of("full"),
+    });
+    this.recordMacroStep({
+      type: "markdownCmd",
+      action: { kind: "insertRuby", opener, readOpen, readClose },
     });
     this.view.focus();
     return true;
@@ -1076,8 +1147,10 @@ class TamaTsuzuraEditorManager {
             replaceNext(this.view);
           } else if (event.shiftKey) {
             findPrevious(this.view);
+            this.recordMacroStep({ type: "searchMove", forward: false });
           } else {
             findNext(this.view);
+            this.recordMacroStep({ type: "searchMove", forward: true });
           }
           this.emitSearchStatus(this.view.state);
           return;
@@ -1142,6 +1215,50 @@ class TamaTsuzuraEditorManager {
       return;
     }
 
+    if (actionTarget === "builtin:macro_toggle_record") {
+      if (
+        hasVisibleEditorShell &&
+        !hasSidePanelOpen &&
+        (this.macroRecording || (!inNativeInput && this.isEditorEditableForShortcuts()))
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.flushPendingBeforeShortcutEmit();
+        this.emit({ type: "macroToggleRecordShortcut" });
+      }
+      return;
+    }
+
+    if (actionTarget === "builtin:macro_play_once") {
+      if (!inNativeInput && this.isEditorEditableForShortcuts()) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.flushPendingBeforeShortcutEmit();
+        this.emit({ type: "macroPlayOnceShortcut" });
+      }
+      return;
+    }
+
+    if (actionTarget === "builtin:macro_play_repeat") {
+      if (!inNativeInput && this.isEditorEditableForShortcuts()) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.flushPendingBeforeShortcutEmit();
+        this.emit({ type: "macroPlayRepeatShortcut" });
+      }
+      return;
+    }
+
+    if (actionTarget === "builtin:macro_manager") {
+      if (isAuthenticatedUi && hasVisibleEditorShell && !hasSidePanelOpen) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.flushPendingBeforeShortcutEmit();
+        this.emit({ type: "macroOpenManagerShortcut" });
+      }
+      return;
+    }
+
     if (actionTarget === "builtin:command_palette") {
       if (hasVisibleEditorShell) {
         event.preventDefault();
@@ -1197,8 +1314,10 @@ class TamaTsuzuraEditorManager {
           event.stopPropagation();
           if (actionTarget === "builtin:find_previous") {
             findPrevious(this.view);
+            this.recordMacroStep({ type: "searchMove", forward: false });
           } else {
             findNext(this.view);
+            this.recordMacroStep({ type: "searchMove", forward: true });
           }
           this.emitSearchStatus(this.view.state);
         }
@@ -1232,12 +1351,14 @@ class TamaTsuzuraEditorManager {
       event.preventDefault();
       event.stopPropagation();
       indentMore(this.view);
+      this.recordMacroStep({ type: "editorCmd", command: "indentMore" });
       return;
     }
     if (actionTarget === "builtin:indent_less") {
       event.preventDefault();
       event.stopPropagation();
       indentLess(this.view);
+      this.recordMacroStep({ type: "editorCmd", command: "indentLess" });
       return;
     }
 
@@ -1298,28 +1419,43 @@ class TamaTsuzuraEditorManager {
         event.preventDefault();
         event.stopPropagation();
         const level = actionTarget === "builtin:normal_text" ? 0 : Number(actionTarget.slice("builtin:heading_".length));
-        this.applyLineBlockEdit((slice, a, h, base) => computeSetHeadingLevel(slice, a, h, level, base));
+        this.applyLineBlockEdit(
+          (slice, a, h, base) => computeSetHeadingLevel(slice, a, h, level, base),
+          { kind: "heading", level }
+        );
         break;
       }
       case "builtin:ordered_list":
         event.preventDefault();
         event.stopPropagation();
-        this.applyLineBlockEdit((slice, a, h, base) => computeToggleListFormat(slice, a, h, "ordered", base));
+        this.applyLineBlockEdit(
+          (slice, a, h, base) => computeToggleListFormat(slice, a, h, "ordered", base),
+          { kind: "listFormat", format: "ordered" }
+        );
         break;
       case "builtin:bullet_list":
         event.preventDefault();
         event.stopPropagation();
-        this.applyLineBlockEdit((slice, a, h, base) => computeToggleListFormat(slice, a, h, "bullet", base));
+        this.applyLineBlockEdit(
+          (slice, a, h, base) => computeToggleListFormat(slice, a, h, "bullet", base),
+          { kind: "listFormat", format: "bullet" }
+        );
         break;
       case "builtin:checklist":
         event.preventDefault();
         event.stopPropagation();
-        this.applyLineBlockEdit((slice, a, h, base) => computeToggleListFormat(slice, a, h, "checklist", base));
+        this.applyLineBlockEdit(
+          (slice, a, h, base) => computeToggleListFormat(slice, a, h, "checklist", base),
+          { kind: "listFormat", format: "checklist" }
+        );
         break;
       case "builtin:blockquote":
         event.preventDefault();
         event.stopPropagation();
-        this.applyLineBlockEdit((slice, a, h, base) => computeToggleBlockquote(slice, a, h, base));
+        this.applyLineBlockEdit(
+          (slice, a, h, base) => computeToggleBlockquote(slice, a, h, base),
+          { kind: "toggleBlockquote" }
+        );
         break;
       case "builtin:ruby":
         event.preventDefault();
@@ -1487,11 +1623,72 @@ class TamaTsuzuraEditorManager {
       if (self.isApplyingRemote) {
         return;
       }
+      if (self.macroReplaySession && update.docChanged) {
+        const isReplayCommit = update.transactions.every((tr) => Boolean(tr.annotation(macroReplayAnnotation)));
+        if (!isReplayCommit) {
+          self.cancelMacroReplay(true);
+        }
+      }
       if (update.view.composing) {
         if (update.docChanged) {
           self.pendingCompositionSync = true;
+          if (self.macroRecording && !self.macroReplaySession) {
+            for (const tr of update.transactions) {
+              if (tr.isUserEvent("input.type.compose") && tr.docChanged) {
+                let composedChunk = "";
+                tr.changes.iterChanges((_fA, _tA, _fB, _tB, inserted) => {
+                  composedChunk += inserted.toString();
+                });
+                if (composedChunk.length > 0) {
+                  self.macroPendingComposedText = composedChunk;
+                }
+              }
+            }
+          }
         }
         return;
+      }
+      if (self.macroRecording && !self.macroReplaySession && update.docChanged) {
+        for (const tr of update.transactions) {
+          if (tr.annotation(autoCloseAnnotation) || tr.annotation(macroReplayAnnotation)) {
+            continue;
+          }
+          if (tr.isUserEvent("input.type.compose") && tr.docChanged) {
+            let composedChunk = "";
+            tr.changes.iterChanges((_fA, _tA, _fB, _tB, inserted) => {
+              composedChunk += inserted.toString();
+            });
+            if (composedChunk.length > 0) {
+              self.macroPendingComposedText = composedChunk;
+            }
+            continue;
+          }
+          const isPlainInput =
+            tr.isUserEvent("input.type") ||
+            tr.isUserEvent("input.paste") ||
+            tr.isUserEvent("input.drop");
+          if (isPlainInput && tr.docChanged) {
+            tr.changes.iterChanges((_fA, _tA, _fB, _tB, inserted) => {
+              const txt = inserted.toString();
+              if (txt.length > 0) {
+                // Skip delayed post-compositionend input.type flush that duplicates the committed IME text.
+                if (
+                  tr.isUserEvent("input.type") &&
+                  self.macroLastComposedText &&
+                  txt === self.macroLastComposedText &&
+                  Date.now() - self.macroLastComposedAt < 150
+                ) {
+                  self.macroLastComposedText = "";
+                  self.macroLastComposedAt = 0;
+                  return;
+                }
+                self.recordMacroStep({ type: "insertText", text: txt });
+              }
+            });
+          } else if (tr.isUserEvent("delete.cut") && tr.docChanged) {
+            self.recordMacroStep({ type: "editorCmd", command: "deleteCharBackward" });
+          }
+        }
       }
       if (update.docChanged || self.pendingCompositionSync) {
         self.pendingCompositionSync = false;
@@ -1514,8 +1711,55 @@ class TamaTsuzuraEditorManager {
       }
     });
 
+    // Use domEventObservers so macro keydown recording runs BEFORE CodeMirror keymaps
+    // consume Arrow/Enter/Tab/Backspace/Delete/Ctrl+A without interfering with editing.
+    const macroKeyObserver = EditorView.domEventObservers({
+      keydown: (event, view) => {
+        if (
+          !self.macroRecording ||
+          self.isApplyingRemote ||
+          self.macroReplaySession ||
+          !view ||
+          !view.state ||
+          view.state.readOnly ||
+          isImeComposing(event) ||
+          event.defaultPrevented
+        ) {
+          return;
+        }
+        const cmdName = mapKeyEventToEditorCommand(event, isMacPlatform);
+        if (!cmdName) {
+          return;
+        }
+        // Avoid double recording only for plain unmodified Backspace when autoCloseBracketsExtension
+        // deletes a matched pair (Shift+Backspace / macOS Ctrl+H are not handled by autoCloseBrackets).
+        if (
+          cmdName === "deleteCharBackward" &&
+          event.key === "Backspace" &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.altKey &&
+          !event.shiftKey
+        ) {
+          const sel = view.state.selection.main;
+          if (sel.empty && sel.from > 0 && view.state.selection.ranges.length === 1) {
+            const prevChar = view.state.sliceDoc(sel.from - 1, sel.from);
+            const nextChar = view.state.sliceDoc(sel.from, sel.from + 1);
+            if (AUTO_CLOSE_PAIRS[prevChar] === nextChar) {
+              return;
+            }
+          }
+        }
+        self.recordMacroStep({ type: "editorCmd", command: cmdName });
+      },
+    });
+
     const compositionHandlers = EditorView.domEventHandlers({
-      compositionend: (_event, view) => {
+      compositionstart: () => {
+        self.macroPendingComposedText = "";
+        return false;
+      },
+      compositionend: (event, view) => {
         if (self.pendingCompositionSync && !self.isApplyingRemote) {
           self.pendingCompositionSync = false;
           self.cancelPendingRestore();
@@ -1523,6 +1767,7 @@ class TamaTsuzuraEditorManager {
           self.scheduleBodySync(view.state);
           self.scheduleCursorPositionEmit();
         }
+        self.recordMacroCompositionCommit(event);
         return false;
       },
       blur: () => {
@@ -1542,7 +1787,8 @@ class TamaTsuzuraEditorManager {
       lineNumbers(),
       highlightActiveLineGutter(),
       highlightSpecialChars(),
-      autoCloseBracketsExtension,
+      macroKeyObserver,
+      buildAutoCloseBracketsExtension((step) => self.recordMacroStep(step)),
       history(),
       drawSelection(),
       dropCursor(),
@@ -1759,6 +2005,14 @@ class TamaTsuzuraEditorManager {
     this.currentSyncVersion = -1;
     this.activeSearch = null;
     this.isRecordingShortcut = false;
+    this.macroRecording = false;
+    this.macroRecordingId = 0;
+    this.macroRecordedSteps = [];
+    this.macroRecordingTruncated = false;
+    this.macroPendingComposedText = "";
+    this.macroLastComposedText = "";
+    this.macroLastComposedAt = 0;
+    this.macroReplaySession = null;
     if (this.view) {
       const nextState = EditorState.create({
         doc: "",
@@ -1797,6 +2051,9 @@ class TamaTsuzuraEditorManager {
     }
     if (typeof this.lastEmittedCursorKey === "string" && this.lastEmittedCursorKey.startsWith(`${oldDocId}:`)) {
       this.lastEmittedCursorKey = `${newDocId}${this.lastEmittedCursorKey.slice(oldDocId.length)}`;
+    }
+    if (this.macroReplaySession && this.macroReplaySession.docId === oldDocId) {
+      this.macroReplaySession.docId = newDocId;
     }
   }
 
@@ -1840,6 +2097,9 @@ class TamaTsuzuraEditorManager {
 
     const switchingDocument = this.currentDocId !== payload.docId;
     const mustResetState = switchingDocument || Boolean(payload.resetHistory);
+    if (this.macroReplaySession && (mustResetState || Boolean(payload.readOnly))) {
+      this.cancelMacroReplay(true);
+    }
     if (mustResetState) {
       if (switchingDocument && this.currentDocId && this.hasUserPositionDirty) {
         this.emitLiveCursorPosition(true);
@@ -1911,6 +2171,9 @@ class TamaTsuzuraEditorManager {
     const versionChanged = payload.version !== this.currentSyncVersion;
     const currentText = versionChanged ? this.view.state.doc.toString() : null;
     const shouldReplaceBody = versionChanged && currentText !== payload.body;
+    if (shouldReplaceBody && this.macroReplaySession) {
+      this.cancelMacroReplay(true);
+    }
     const hasExplicitSelection =
       versionChanged && Array.isArray(payload.selection) && payload.selection.length === 2;
     this.currentSyncVersion = payload.version;
@@ -2001,6 +2264,690 @@ class TamaTsuzuraEditorManager {
     this.emitSearchStatus(this.view.state);
   }
 
+  // --- Keyboard macro recording and cooperative virtual-state replay ---
+
+  recordMacroCompositionCommit(event) {
+    const rawData = event && typeof event.data === "string" ? event.data : "";
+    const committed = rawData.length > 0 ? rawData : this.macroPendingComposedText;
+    this.macroPendingComposedText = "";
+    if (!committed || !this.macroRecording || this.isApplyingRemote || this.macroReplaySession) {
+      return;
+    }
+    this.macroLastComposedText = committed;
+    this.macroLastComposedAt = Date.now();
+    this.recordMacroStep({ type: "insertText", text: committed });
+  }
+
+  recordMacroStep(rawStep) {
+    if (!this.macroRecording || this.isApplyingRemote || this.macroReplaySession) {
+      return;
+    }
+    const res = appendRecordedStep(this.macroRecordedSteps, rawStep, {
+      maxSteps: MAX_MACRO_STEPS,
+    });
+    if (res.truncated) {
+      this.macroRecordingTruncated = true;
+    }
+    if (res.added) {
+      this.macroRecordedSteps = res.steps;
+      this.emit({
+        type: "macroRecordingState",
+        recordId: this.macroRecordingId,
+        recording: true,
+        stepCount: this.macroRecordedSteps.length,
+      });
+    }
+  }
+
+  startMacroRecording(recordId, slotId) {
+    const recId = Number(recordId) || 0;
+    if (!this.view || this.currentReadOnly || this.macroReplaySession) {
+      this.emit({
+        type: "macroRecordingState",
+        recordId: recId,
+        recording: false,
+        stepCount: 0,
+      });
+      return;
+    }
+    this.macroRecording = true;
+    this.macroRecordingId = recId;
+    this.macroRecordingSlotId =
+      typeof slotId === "string" && slotId.trim().length > 0 ? slotId.trim() : QUICK_SLOT_ID;
+    this.macroRecordedSteps = [];
+    this.macroRecordingTruncated = false;
+    this.macroPendingComposedText = "";
+    this.macroLastComposedText = "";
+    this.macroLastComposedAt = 0;
+    this.emit({
+      type: "macroRecordingState",
+      recordId: this.macroRecordingId,
+      recording: true,
+      stepCount: 0,
+    });
+  }
+
+  stopMacroRecording() {
+    if (!this.macroRecording) {
+      this.emit({
+        type: "macroRecordingState",
+        recordId: this.macroRecordingId,
+        recording: false,
+        stepCount: 0,
+      });
+      return;
+    }
+    const recId = this.macroRecordingId;
+    const slotId = this.macroRecordingSlotId || QUICK_SLOT_ID;
+    const steps = this.macroRecordedSteps.slice();
+    const truncated = this.macroRecordingTruncated;
+    this.macroRecording = false;
+    this.macroRecordedSteps = [];
+    this.macroRecordingTruncated = false;
+    this.macroPendingComposedText = "";
+    this.macroLastComposedText = "";
+    this.macroLastComposedAt = 0;
+    this.emit({
+      type: "macroRecordingState",
+      recordId: recId,
+      recording: false,
+      stepCount: 0,
+    });
+    this.emit({
+      type: "macroRecorded",
+      recordId: recId,
+      slotId,
+      steps,
+      truncated,
+    });
+  }
+
+  cancelMacroRecording() {
+    const wasRecording = this.macroRecording;
+    const recId = this.macroRecordingId;
+    this.macroRecording = false;
+    this.macroRecordedSteps = [];
+    this.macroRecordingTruncated = false;
+    this.macroPendingComposedText = "";
+    this.macroLastComposedText = "";
+    this.macroLastComposedAt = 0;
+    if (wasRecording) {
+      this.emit({
+        type: "macroRecordingState",
+        recordId: recId,
+        recording: false,
+        stepCount: 0,
+      });
+    }
+  }
+
+  appendMacroStepFromWasm(rawStep) {
+    if (!this.macroRecording || this.macroReplaySession) {
+      return;
+    }
+    const normalized = normalizeMacroStep(rawStep);
+    if (!normalized) {
+      return;
+    }
+    const res = appendRecordedStep(this.macroRecordedSteps, normalized, {
+      maxSteps: MAX_MACRO_STEPS,
+      coalesceText: false,
+    });
+    if (res.truncated) {
+      this.macroRecordingTruncated = true;
+    }
+    if (res.added) {
+      this.macroRecordedSteps = res.steps;
+      this.emit({
+        type: "macroRecordingState",
+        recordId: this.macroRecordingId,
+        recording: true,
+        stepCount: this.macroRecordedSteps.length,
+      });
+    }
+  }
+
+  exceedsMacroDocLimit(docOrText) {
+    if (typeof docOrText === "string") {
+      if (docOrText.length > MAX_MACRO_DOC_BYTES) {
+        return true;
+      }
+      if (docOrText.length * 4 <= MAX_MACRO_DOC_BYTES) {
+        return false;
+      }
+      return utf8ByteLength(docOrText) > MAX_MACRO_DOC_BYTES;
+    }
+    if (!docOrText) {
+      return false;
+    }
+    if (docOrText.length > MAX_MACRO_DOC_BYTES) {
+      return true;
+    }
+    if (docOrText.length * 4 <= MAX_MACRO_DOC_BYTES) {
+      return false;
+    }
+    if (typeof docOrText.iter === "function") {
+      let totalBytes = 0;
+      const iter = docOrText.iter();
+      while (!iter.next().done) {
+        totalBytes += utf8ByteLength(iter.value);
+        if (totalBytes > MAX_MACRO_DOC_BYTES) {
+          return true;
+        }
+      }
+      return false;
+    }
+    return utf8ByteLength(docOrText.toString()) > MAX_MACRO_DOC_BYTES;
+  }
+
+  applyMarkdownActionToVirtualState(workState, action, format) {
+    if (!action || typeof action.kind !== "string") {
+      return { state: workState, sizeLimitExceeded: false };
+    }
+    const sel = workState.selection.main;
+    const from = Math.min(sel.anchor, sel.head);
+    const to = Math.max(sel.anchor, sel.head);
+
+    if (action.kind === "wrapSelection") {
+      const selected = workState.sliceDoc(from, to);
+      const insert = action.open + selected + action.close;
+      const nextState = workState.update({
+        changes: { from, to, insert },
+        selection: { anchor: from + action.open.length, head: to + action.open.length },
+      }).state;
+      if (this.exceedsMacroDocLimit(nextState.doc)) {
+        return { state: workState, sizeLimitExceeded: true };
+      }
+      return { state: nextState, sizeLimitExceeded: false };
+    }
+
+    if (format !== "markdown") {
+      return { state: workState, sizeLimitExceeded: false };
+    }
+
+    if (action.kind === "insertSnippet") {
+      let spec;
+      if (action.isLinePrefix) {
+        const startLine = workState.doc.lineAt(from).number;
+        const endPos = to > from && workState.doc.lineAt(to).from === to ? to - 1 : to;
+        const endLine = workState.doc.lineAt(endPos).number;
+        const changes = [];
+        for (let ln = startLine; ln <= endLine; ln += 1) {
+          const line = workState.doc.line(ln);
+          changes.push({ from: line.from, to: line.from, insert: action.prefix });
+        }
+        const addedTotal = action.prefix.length * (endLine - startLine + 1);
+        spec = {
+          changes,
+          selection: { anchor: from + action.prefix.length, head: to + addedTotal },
+        };
+      } else {
+        const selectedText = workState.sliceDoc(from, to);
+        const insertText = action.prefix + selectedText + action.suffix;
+        const cursorStart = from + action.prefix.length;
+        const cursorEnd = cursorStart + selectedText.length;
+        spec = {
+          changes: { from, to, insert: insertText },
+          selection: { anchor: cursorStart, head: cursorEnd },
+        };
+      }
+      const nextState = workState.update(spec).state;
+      if (this.exceedsMacroDocLimit(nextState.doc)) {
+        return { state: workState, sizeLimitExceeded: true };
+      }
+      return { state: nextState, sizeLimitExceeded: false };
+    }
+
+    let res = null;
+    if (action.kind === "inlineFormat") {
+      const sliceFrom = workState.doc.lineAt(from).from;
+      const sliceTo = workState.doc.lineAt(to).to;
+      const slice = workState.sliceDoc(sliceFrom, sliceTo);
+      res = computeToggleInlineFormat(
+        slice,
+        sel.anchor - sliceFrom,
+        sel.head - sliceFrom,
+        action.format,
+        sliceFrom
+      );
+    } else if (action.kind === "heading") {
+      const sliceFrom = workState.doc.lineAt(from).from;
+      const sliceTo = workState.doc.lineAt(to).to;
+      const slice = workState.sliceDoc(sliceFrom, sliceTo);
+      res = computeSetHeadingLevel(
+        slice,
+        sel.anchor - sliceFrom,
+        sel.head - sliceFrom,
+        action.level,
+        sliceFrom
+      );
+    } else if (action.kind === "listFormat") {
+      const sliceFrom = workState.doc.lineAt(from).from;
+      const sliceTo = workState.doc.lineAt(to).to;
+      const slice = workState.sliceDoc(sliceFrom, sliceTo);
+      res = computeToggleListFormat(
+        slice,
+        sel.anchor - sliceFrom,
+        sel.head - sliceFrom,
+        action.format,
+        sliceFrom
+      );
+    } else if (action.kind === "toggleBlockquote") {
+      const sliceFrom = workState.doc.lineAt(from).from;
+      const sliceTo = workState.doc.lineAt(to).to;
+      const slice = workState.sliceDoc(sliceFrom, sliceTo);
+      res = computeToggleBlockquote(
+        slice,
+        sel.anchor - sliceFrom,
+        sel.head - sliceFrom,
+        sliceFrom
+      );
+    } else if (action.kind === "insertLink") {
+      const slice = workState.sliceDoc(from, to);
+      res = computeInsertLink(slice, sel.anchor - from, sel.head - from, from);
+    } else if (action.kind === "insertRuby") {
+      const slice = workState.sliceDoc(from, to);
+      res = computeInsertRuby(
+        slice,
+        sel.anchor - from,
+        sel.head - from,
+        action.opener,
+        action.readOpen,
+        action.readClose,
+        from
+      );
+    }
+    if (!res) {
+      return { state: workState, sizeLimitExceeded: false };
+    }
+    const nextState = workState.update({
+      changes: res.changes,
+      selection: res.selection,
+    }).state;
+    if (this.exceedsMacroDocLimit(nextState.doc)) {
+      return { state: workState, sizeLimitExceeded: true };
+    }
+    return { state: nextState, sizeLimitExceeded: false };
+  }
+
+  applyStepToVirtualState(workState, step, format, searchQueryObj) {
+    if (step.type === "insertText") {
+      const sel = workState.selection.main;
+      const from = Math.min(sel.anchor, sel.head);
+      const to = Math.max(sel.anchor, sel.head);
+      const nextState = workState.update({
+        changes: { from, to, insert: step.text },
+        selection: { anchor: from + step.text.length, head: from + step.text.length },
+      }).state;
+      if (this.exceedsMacroDocLimit(nextState.doc)) {
+        return { state: workState, sizeLimitExceeded: true };
+      }
+      return { state: nextState };
+    }
+
+    if (step.type === "editorCmd") {
+      const res = applyEditorCommandToDoc(workState.doc, workState.selection, step.command);
+      if (!res) {
+        return { state: workState };
+      }
+      const spec = { selection: res.selection };
+      if (res.changes) {
+        spec.changes = res.changes;
+      }
+      const nextState = workState.update(spec).state;
+      if (res.changes && this.exceedsMacroDocLimit(nextState.doc)) {
+        return { state: workState, sizeLimitExceeded: true };
+      }
+      return { state: nextState, hitLastLineBoundary: Boolean(res.hitLastLineBoundary) };
+    }
+
+    if (step.type === "searchMove") {
+      if (!searchQueryObj || !searchQueryObj.valid) {
+        return { state: workState, searchWrapped: true };
+      }
+      const sel = workState.selection.main;
+      const from = Math.min(sel.anchor, sel.head);
+      const to = Math.max(sel.anchor, sel.head);
+      try {
+        if (step.forward) {
+          const cursor = searchQueryObj.getCursor(workState, to, workState.doc.length);
+          const next = cursor.next();
+          if (next.done) {
+            return { state: workState, searchWrapped: true };
+          }
+          const nextState = workState.update({
+            selection: { anchor: next.value.from, head: next.value.to },
+          }).state;
+          return { state: nextState };
+        }
+        const cursor = searchQueryObj.getCursor(workState, 0, from);
+        let lastMatch = null;
+        let scanned = 0;
+        let next = cursor.next();
+        while (!next.done && scanned < MAX_MATCH_COUNT_SCAN) {
+          lastMatch = next.value;
+          scanned += 1;
+          next = cursor.next();
+        }
+        if (!lastMatch) {
+          return { state: workState, searchWrapped: true };
+        }
+        const nextState = workState.update({
+          selection: { anchor: lastMatch.from, head: lastMatch.to },
+        }).state;
+        return { state: nextState };
+      } catch (_err) {
+        return { state: workState, searchWrapped: true };
+      }
+    }
+
+    if (step.type === "markdownCmd") {
+      return this.applyMarkdownActionToVirtualState(workState, step.action, format);
+    }
+
+    if (step.type === "extensionCmd") {
+      return {
+        state: workState,
+        needExtension: {
+          extensionId: step.extensionId,
+          commandId: step.commandId,
+        },
+      };
+    }
+
+    return { state: workState };
+  }
+
+  startMacroReplay(req) {
+    if (!req || typeof req !== "object") {
+      return;
+    }
+    const replayId = Number(req.replayId) || 0;
+    const slotId = typeof req.slotId === "string" && req.slotId ? req.slotId : QUICK_SLOT_ID;
+
+    if (!this.view || this.currentReadOnly) {
+      this.emit({
+        type: "macroReplayFinished",
+        payload: {
+          replayId,
+          slotId,
+          completedIterations: 0,
+          stopReason: "read_only",
+          error: "",
+          changed: false,
+        },
+      });
+      return;
+    }
+
+    // Never allow recursive macro replay while recording.
+    if (this.macroRecording) {
+      this.cancelMacroRecording();
+    }
+
+    if (this.macroReplaySession) {
+      this.cancelMacroReplay(true);
+    }
+
+    const { steps } = normalizeMacroSteps(req.steps);
+    if (steps.length === 0) {
+      this.emit({
+        type: "macroReplayFinished",
+        payload: {
+          replayId,
+          slotId,
+          completedIterations: 0,
+          stopReason: "empty",
+          error: "",
+          changed: false,
+        },
+      });
+      return;
+    }
+
+    this.flushPendingSearch();
+    const mode = req.mode === "until_end" ? "until_end" : "count";
+    const rawCount = Number(req.count) || 1;
+    const targetCount = Math.max(1, Math.min(MAX_MACRO_REPEAT_COUNT, Math.round(rawCount)));
+    const initialState = this.view.state;
+    const initialDoc = initialState.doc.toString();
+    const workState = EditorState.create({
+      doc: initialState.doc,
+      selection: initialState.selection,
+    });
+    const initSnap = createReplaySnapshot(workState);
+    const seenFingerprints = new Set();
+    const seenDocLengths = new Set();
+    if (mode === "until_end") {
+      seenDocLengths.add(initSnap.docLength);
+      seenFingerprints.add(snapshotFingerprint(initSnap));
+    }
+    const searchQueryObj =
+      this.activeSearch && this.activeSearch.query
+        ? buildSearchQueryObject(this.activeSearch)
+        : null;
+
+    this.macroReplaySession = {
+      replayId,
+      slotId,
+      docId: this.currentDocId,
+      format: this.currentFormat,
+      steps,
+      mode,
+      targetCount,
+      initialDoc,
+      initialSelection: {
+        anchor: initialState.selection.main.anchor,
+        head: initialState.selection.main.head,
+      },
+      workState,
+      iterStartWorkState: workState,
+      iterStartSnap: initSnap,
+      iterStartedAtLastLine: initSnap.atLastLine,
+      iterHitLastLineBoundary: false,
+      completedIterations: 0,
+      stepIndex: 0,
+      waitingExtension: false,
+      seenFingerprints,
+      seenDocLengths,
+      searchQueryObj,
+    };
+
+    this.runMacroReplayLoop();
+  }
+
+  runMacroReplayLoop() {
+    const session = this.macroReplaySession;
+    if (!session || session.waitingExtension) {
+      return;
+    }
+
+    while (this.macroReplaySession === session) {
+      if (session.stepIndex === 0) {
+        session.iterStartWorkState = session.workState;
+        session.iterStartSnap = createReplaySnapshot(session.workState, session.iterStartSnap);
+        session.iterStartedAtLastLine = session.iterStartSnap.atLastLine;
+        session.iterHitLastLineBoundary = false;
+      }
+
+      while (session.stepIndex < session.steps.length) {
+        const step = session.steps[session.stepIndex];
+        const outcome = this.applyStepToVirtualState(
+          session.workState,
+          step,
+          session.format,
+          session.searchQueryObj
+        );
+        session.workState = outcome.state;
+        if (outcome.hitLastLineBoundary) {
+          session.iterHitLastLineBoundary = true;
+        }
+        if (outcome.sizeLimitExceeded) {
+          // Roll back the incomplete iteration so only completed iterations commit atomically.
+          session.workState = session.iterStartWorkState;
+          this.finishMacroReplay("size_limit", "");
+          return;
+        }
+        if (outcome.searchWrapped) {
+          this.finishMacroReplay("search_wrapped", "");
+          return;
+        }
+        if (outcome.needExtension) {
+          session.waitingExtension = true;
+          const main = session.workState.selection.main;
+          this.emit({
+            type: "macroReplayNeedExtension",
+            replayId: session.replayId,
+            extensionId: outcome.needExtension.extensionId,
+            commandId: outcome.needExtension.commandId,
+            body: session.workState.doc.toString(),
+            anchor: main.anchor,
+            head: main.head,
+          });
+          return;
+        }
+        session.stepIndex += 1;
+      }
+
+      session.completedIterations += 1;
+      session.stepIndex = 0;
+
+      const nextSnap = createReplaySnapshot(session.workState, session.iterStartSnap);
+      const decision = evaluateReplayContinuation(session.iterStartSnap, nextSnap, {
+        mode: session.mode,
+        targetCount: session.targetCount,
+        completedIterations: session.completedIterations,
+        maxIterations: MAX_MACRO_REPEAT_COUNT,
+        startedAtLastLine: session.iterStartedAtLastLine,
+        hitLastLineBoundary: session.iterHitLastLineBoundary,
+        seenFingerprints: session.mode === "until_end" ? session.seenFingerprints : null,
+        seenDocLengths: session.mode === "until_end" ? session.seenDocLengths : null,
+      });
+      if (decision.action === "stop") {
+        this.finishMacroReplay(decision.reason, "");
+        return;
+      }
+    }
+  }
+
+  handleMacroReplayExtResult(res) {
+    const session = this.macroReplaySession;
+    if (!session || !session.waitingExtension || !res || res.replayId !== session.replayId) {
+      return;
+    }
+    session.waitingExtension = false;
+
+    if (!res.ok) {
+      const errDetail = typeof res.error === "string" ? res.error : "Extension command failed";
+      // Roll back the incomplete iteration so only completed iterations commit atomically.
+      session.workState = session.iterStartWorkState;
+      this.finishMacroReplay("extension_error", errDetail);
+      return;
+    }
+
+    const nextBody = typeof res.nextBody === "string" ? res.nextBody : session.workState.doc.toString();
+    if (this.exceedsMacroDocLimit(nextBody)) {
+      session.workState = session.iterStartWorkState;
+      this.finishMacroReplay("size_limit", "");
+      return;
+    }
+
+    const prevMain = session.workState.selection.main;
+    let anchor = prevMain.anchor;
+    let head = prevMain.head;
+    if (Array.isArray(res.selection) && res.selection.length === 2) {
+      anchor = clampUtf16Boundary(nextBody, Number(res.selection[0]) || 0);
+      head = clampUtf16Boundary(nextBody, Number(res.selection[1]) || 0);
+    } else {
+      anchor = clampUtf16Boundary(nextBody, anchor);
+      head = clampUtf16Boundary(nextBody, head);
+    }
+
+    session.workState = EditorState.create({
+      doc: nextBody,
+      selection: { anchor, head },
+    });
+    session.stepIndex += 1;
+    this.runMacroReplayLoop();
+  }
+
+  finishMacroReplay(stopReason, errorDetail) {
+    const session = this.macroReplaySession;
+    if (!session) {
+      return;
+    }
+    this.macroReplaySession = null;
+
+    let changed = false;
+    let effectiveReason = stopReason;
+    if (this.view && this.currentDocId === session.docId && !this.currentReadOnly) {
+      // Guard against concurrent edits/remote syncs while waiting on an async extension step.
+      if (this.view.state.doc.toString() !== session.initialDoc) {
+        effectiveReason = "cancelled";
+      } else {
+        const finalText = session.workState.doc.toString();
+        const minimalChange = computeMinimalDocChange(session.initialDoc, finalText);
+        const finalMain = session.workState.selection.main;
+        const finalSel = { anchor: finalMain.anchor, head: finalMain.head };
+        if (minimalChange) {
+          changed = true;
+          this.clearBodySyncTimer();
+          this.pendingCompositionSync = false;
+          this.view.dispatch({
+            changes: minimalChange,
+            selection: finalSel,
+            scrollIntoView: true,
+            annotations: [isolateHistory.of("full"), macroReplayAnnotation.of(true)],
+          });
+          this.emitBodyFromState(this.view.state);
+        } else if (
+          finalSel.anchor !== session.initialSelection.anchor ||
+          finalSel.head !== session.initialSelection.head
+        ) {
+          this.view.dispatch({
+            selection: finalSel,
+            scrollIntoView: true,
+            annotations: [macroReplayAnnotation.of(true)],
+          });
+        }
+        this.view.focus();
+      }
+    }
+
+    this.emit({
+      type: "macroReplayFinished",
+      payload: {
+        replayId: session.replayId,
+        slotId: session.slotId,
+        completedIterations: session.completedIterations,
+        stopReason: effectiveReason,
+        error: effectiveReason === "cancelled" ? "" : (typeof errorDetail === "string" ? errorDetail : ""),
+        changed,
+      },
+    });
+  }
+
+  cancelMacroReplay(emitFinished) {
+    const session = this.macroReplaySession;
+    if (!session) {
+      return;
+    }
+    this.macroReplaySession = null;
+    if (emitFinished) {
+      this.emit({
+        type: "macroReplayFinished",
+        payload: {
+          replayId: session.replayId,
+          slotId: session.slotId,
+          completedIterations: session.completedIterations,
+          stopReason: "cancelled",
+          error: "",
+          changed: false,
+        },
+      });
+    }
+  }
+
   dispatchCommand(commandJson) {
     let cmd;
     try {
@@ -2039,6 +2986,7 @@ class TamaTsuzuraEditorManager {
         this.flushPendingSearch();
         if (this.view && this.hasValidActiveSearch()) {
           findNext(this.view);
+          this.recordMacroStep({ type: "searchMove", forward: true });
           this.emitSearchStatus(this.view.state);
         }
         break;
@@ -2046,6 +2994,7 @@ class TamaTsuzuraEditorManager {
         this.flushPendingSearch();
         if (this.view && this.hasValidActiveSearch()) {
           findPrevious(this.view);
+          this.recordMacroStep({ type: "searchMove", forward: false });
           this.emitSearchStatus(this.view.state);
         }
         break;
@@ -2181,6 +3130,10 @@ class TamaTsuzuraEditorManager {
               scrollIntoView: true,
             });
           }
+          this.recordMacroStep({
+            type: "markdownCmd",
+            action: { kind: "insertSnippet", prefix, suffix, isLinePrefix },
+          });
           this.view.focus();
         }
         break;
@@ -2191,21 +3144,24 @@ class TamaTsuzuraEditorManager {
         break;
       case "setHeadingLevel":
         if (typeof cmd.level === "number") {
-          this.applyLineBlockEdit((slice, a, h, base) =>
-            computeSetHeadingLevel(slice, a, h, cmd.level, base)
+          this.applyLineBlockEdit(
+            (slice, a, h, base) => computeSetHeadingLevel(slice, a, h, cmd.level, base),
+            { kind: "heading", level: cmd.level }
           );
         }
         break;
       case "toggleListFormat":
         if (typeof cmd.kind === "string") {
-          this.applyLineBlockEdit((slice, a, h, base) =>
-            computeToggleListFormat(slice, a, h, cmd.kind, base)
+          this.applyLineBlockEdit(
+            (slice, a, h, base) => computeToggleListFormat(slice, a, h, cmd.kind, base),
+            { kind: "listFormat", format: cmd.kind }
           );
         }
         break;
       case "toggleBlockquote":
-        this.applyLineBlockEdit((slice, a, h, base) =>
-          computeToggleBlockquote(slice, a, h, base)
+        this.applyLineBlockEdit(
+          (slice, a, h, base) => computeToggleBlockquote(slice, a, h, base),
+          { kind: "toggleBlockquote" }
         );
         break;
       case "insertLink":
@@ -2221,12 +3177,14 @@ class TamaTsuzuraEditorManager {
       case "indentMore":
         if (this.view && !this.currentReadOnly) {
           indentMore(this.view);
+          this.recordMacroStep({ type: "editorCmd", command: "indentMore" });
           this.view.focus();
         }
         break;
       case "indentLess":
         if (this.view && !this.currentReadOnly) {
           indentLess(this.view);
+          this.recordMacroStep({ type: "editorCmd", command: "indentLess" });
           this.view.focus();
         }
         break;
@@ -2235,6 +3193,27 @@ class TamaTsuzuraEditorManager {
         break;
       case "setShortcutRecording":
         this.isRecordingShortcut = Boolean(cmd.recording);
+        break;
+      case "macroStartRecording":
+        this.startMacroRecording(cmd.recordId, cmd.slotId);
+        break;
+      case "macroStopRecording":
+        this.stopMacroRecording();
+        break;
+      case "macroCancelRecording":
+        this.cancelMacroRecording();
+        break;
+      case "macroAppendStep":
+        this.appendMacroStepFromWasm(cmd.step);
+        break;
+      case "macroPlay":
+        this.startMacroReplay(cmd.request);
+        break;
+      case "macroReplayExtResult":
+        this.handleMacroReplayExtResult(cmd.result);
+        break;
+      case "macroCancelReplay":
+        this.cancelMacroReplay(true);
         break;
       default:
         console.warn("[tamatsuzura] Unknown editor command:", cmd.type);

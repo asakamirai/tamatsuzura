@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  ALLOWED_EDITOR_COMMANDS,
   MAX_MACRO_STEPS,
   MAX_MACRO_TEXT_CHARS,
   appendRecordedStep,
+  applyEditorCommandToDoc,
   clampUtf16Boundary,
   computeLogicalLineMove,
   computeMinimalDocChange,
@@ -397,4 +399,103 @@ test("mapKeyEventToEditorCommand maps standard navigation/deletion/editing keys 
   assert.equal(mapKeyEventToEditorCommand({ key: "Enter", isComposing: true }, false), null);
   assert.equal(mapKeyEventToEditorCommand({ key: "Backspace", keyCode: 229 }, false), null);
   assert.equal(mapKeyEventToEditorCommand({ key: "a" }, false), null);
+});
+
+test("applyEditorCommandToDoc handles all 42 whitelisted commands deterministically including surrogate pairs and Japanese", () => {
+  const doc = makeMockDoc("  hello 😀world\n二行目\n三行目");
+  // Every whitelisted command returns a valid result object
+  for (const cmd of ALLOWED_EDITOR_COMMANDS) {
+    const res = applyEditorCommandToDoc(doc, { main: { anchor: 4, head: 4 } }, cmd);
+    assert.ok(res && res.selection, `command ${cmd} should return a result`);
+  }
+  assert.equal(applyEditorCommandToDoc(doc, { main: { anchor: 0, head: 0 } }, "invalidCmd"), null);
+
+  // Surrogate pair movement and deletion
+  const emojiDoc = makeMockDoc("a😀b");
+  assert.deepEqual(
+    applyEditorCommandToDoc(emojiDoc, { main: { anchor: 1, head: 1 } }, "cursorCharRight").selection,
+    { anchor: 3, head: 3 }
+  );
+  assert.deepEqual(
+    applyEditorCommandToDoc(emojiDoc, { main: { anchor: 3, head: 3 } }, "deleteCharBackward"),
+    { changes: { from: 1, to: 3, insert: "" }, selection: { anchor: 1, head: 1 }, hitLastLineBoundary: false }
+  );
+
+  // Last-line down boundary flag
+  const lastLinePos = doc.line(3).from;
+  assert.equal(
+    applyEditorCommandToDoc(doc, { main: { anchor: lastLinePos, head: lastLinePos } }, "cursorLineDown")
+      .hitLastLineBoundary,
+    true
+  );
+  assert.equal(
+    applyEditorCommandToDoc(doc, { main: { anchor: 0, head: 0 } }, "cursorLineDown").hitLastLineBoundary,
+    false
+  );
+
+  // Indent / unindent and auto-indent newline
+  const indentRes = applyEditorCommandToDoc(doc, { main: { anchor: 5, head: 5 } }, "insertNewlineAndIndent");
+  assert.deepEqual(indentRes.changes, { from: 5, to: 5, insert: "\n  " });
+  const lessRes = applyEditorCommandToDoc(doc, { main: { anchor: 2, head: 2 } }, "indentLess");
+  assert.deepEqual(lessRes.changes, [{ from: 0, to: 2, insert: "" }]);
+
+  // Transpose chars with surrogate pair
+  const trRes = applyEditorCommandToDoc(emojiDoc, { main: { anchor: 1, head: 1 } }, "transposeChars");
+  assert.deepEqual(trRes.changes, { from: 0, to: 3, insert: "😀a" });
+
+  // Multi-line indentLess when selection end lies inside the 2nd line's removed indentation
+  // must map head to start of line 2 (offset 3), never crossing newline back into line 1 (offset 2).
+  const indentDoc = makeMockDoc("aa\n  bb");
+  const multiLess = applyEditorCommandToDoc(indentDoc, { main: { anchor: 0, head: 4 } }, "indentLess");
+  assert.deepEqual(multiLess.changes, [{ from: 3, to: 5, insert: "" }]);
+  assert.deepEqual(multiLess.selection, { anchor: 0, head: 3 });
+
+  // Multi-line indentMore maps both endpoints accurately
+  const multiMore = applyEditorCommandToDoc(indentDoc, { main: { anchor: 1, head: 5 } }, "indentMore");
+  assert.deepEqual(multiMore.changes, [
+    { from: 0, to: 0, insert: "  " },
+    { from: 3, to: 3, insert: "  " },
+  ]);
+  assert.deepEqual(multiMore.selection, { anchor: 3, head: 9 });
+
+  // deleteLine on first, middle, last, and empty doc
+  const threeLines = makeMockDoc("L1\nL2\nL3");
+  assert.deepEqual(applyEditorCommandToDoc(threeLines, { main: { anchor: 0, head: 0 } }, "deleteLine").changes, {
+    from: 0,
+    to: 3,
+    insert: "",
+  });
+  assert.deepEqual(applyEditorCommandToDoc(threeLines, { main: { anchor: 4, head: 4 } }, "deleteLine").changes, {
+    from: 3,
+    to: 6,
+    insert: "",
+  });
+  assert.deepEqual(applyEditorCommandToDoc(threeLines, { main: { anchor: 7, head: 7 } }, "deleteLine").changes, {
+    from: 5,
+    to: 8,
+    insert: "",
+  });
+
+  // deleteToLineEnd mid-line vs at line end (deletes newline)
+  assert.deepEqual(applyEditorCommandToDoc(threeLines, { main: { anchor: 1, head: 1 } }, "deleteToLineEnd").changes, {
+    from: 1,
+    to: 2,
+    insert: "",
+  });
+  assert.deepEqual(applyEditorCommandToDoc(threeLines, { main: { anchor: 2, head: 2 } }, "deleteToLineEnd").changes, {
+    from: 2,
+    to: 3,
+    insert: "",
+  });
+
+  // Japanese + ASCII word movement
+  const jpDoc = makeMockDoc("漢字ひらがな abc");
+  assert.equal(
+    applyEditorCommandToDoc(jpDoc, { main: { anchor: 0, head: 0 } }, "cursorGroupRight").selection.head,
+    2
+  );
+  assert.equal(
+    applyEditorCommandToDoc(jpDoc, { main: { anchor: 10, head: 10 } }, "cursorGroupLeft").selection.head,
+    7
+  );
 });

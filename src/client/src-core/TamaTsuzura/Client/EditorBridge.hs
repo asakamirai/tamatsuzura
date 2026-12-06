@@ -316,12 +316,14 @@ data EditorCommand
       -- ^ カスタムショートカットのディスパッチテーブル・動的ガード・プレースホルダーを JS 側へ同期する
     | CmdSetShortcutRecording !Bool
       -- ^ ショートカットキー録音モードの ON/OFF フラグを JS 側へ同期する
-    | CmdMacroStartRecording !MacroSlotId
-      -- ^ 指定スロットに対するキーボードマクロ録画を開始する
+    | CmdMacroStartRecording !Int !MacroSlotId
+      -- ^ 指定録画世代 ID およびスロットに対するキーボードマクロ録画を開始する
     | CmdMacroStopRecording
       -- ^ 進行中のキーボードマクロ録画を停止し記録済みステップを通知させる
     | CmdMacroCancelRecording
       -- ^ 進行中のキーボードマクロ録画を破棄して停止する (ログアウト・認証失効時等)
+    | CmdMacroAppendStep !MacroStep
+      -- ^ 進行中のキーボードマクロ録画バッファへ Wasm 側操作 (同梱拡張コマンド等) を追記する
     | CmdMacroPlay !MacroReplayRequest
       -- ^ キーボードマクロの 1 回・回数指定・末尾まで再生を開始する
     | CmdMacroReplayExtResult !MacroReplayExtResult
@@ -444,15 +446,20 @@ instance ToJSON EditorCommand where
         [ "type"      Aeson..= ("setShortcutRecording" :: Text)
         , "recording" Aeson..= recording
         ]
-    toJSON (CmdMacroStartRecording sid) = Aeson.object
-        [ "type"   Aeson..= ("macroStartRecording" :: Text)
-        , "slotId" Aeson..= sid
+    toJSON (CmdMacroStartRecording recId sid) = Aeson.object
+        [ "type"     Aeson..= ("macroStartRecording" :: Text)
+        , "recordId" Aeson..= recId
+        , "slotId"   Aeson..= sid
         ]
     toJSON CmdMacroStopRecording = Aeson.object
         [ "type" Aeson..= ("macroStopRecording" :: Text)
         ]
     toJSON CmdMacroCancelRecording = Aeson.object
         [ "type" Aeson..= ("macroCancelRecording" :: Text)
+        ]
+    toJSON (CmdMacroAppendStep step) = Aeson.object
+        [ "type" Aeson..= ("macroAppendStep" :: Text)
+        , "step" Aeson..= step
         ]
     toJSON (CmdMacroPlay req) = Aeson.object
         [ "type"    Aeson..= ("macroPlay" :: Text)
@@ -521,10 +528,10 @@ data EditorEvent
       -- ^ マクロ回数指定 / 末尾まで再生ショートカットが押された
     | EvtMacroOpenManagerShortcut
       -- ^ マクロ管理モーダルを開くショートカットが押された
-    | EvtMacroRecordingStateChanged !Bool !Int
-      -- ^ マクロ録画状態の更新通知 (録画中か, 現在の記録ステップ数)
-    | EvtMacroRecorded !MacroSlotId ![MacroStep] !Bool
-      -- ^ マクロ録画停止時の記録ステップ確定通知 (対象スロット ID, 記録済みステップ列, 上限切り詰めが発生したか)
+    | EvtMacroRecordingStateChanged !Int !Bool !Int
+      -- ^ マクロ録画状態の更新通知 (録画世代 ID, 録画中か, 現在の記録ステップ数)
+    | EvtMacroRecorded !Int !MacroSlotId ![MacroStep] !Bool
+      -- ^ マクロ録画停止時の記録ステップ確定通知 (録画世代 ID, 対象スロット ID, 記録済みステップ列, 上限切り詰めが発生したか)
     | EvtMacroReplayNeedExtension !Int !ExtensionId !CommandId !Text !Int !Int
       -- ^ 協調リプレイ中に同梱 Haskell 拡張コマンド実行が必要になった通知 (replayId, extId, cmdId, 現在本文, anchor, head)
     | EvtMacroReplayFinished !MacroReplayFinishedPayload
@@ -606,15 +613,17 @@ instance FromJSON EditorEvent where
                 pure EvtMacroOpenManagerShortcut
             "macroRecordingState" ->
                 EvtMacroRecordingStateChanged
-                    <$> obj Aeson..:  "recording"
+                    <$> obj Aeson..:? "recordId"  Aeson..!= 0
+                    <*> obj Aeson..:  "recording"
                     <*> obj Aeson..:? "stepCount" Aeson..!= 0
             "macroRecorded" -> do
+                recId     <- obj Aeson..:? "recordId" Aeson..!= 0
                 sid       <- obj Aeson..:? "slotId" Aeson..!= quickSlotId
                 rawSteps  <- obj Aeson..:? "steps"  Aeson..!= ([] :: [Aeson.Value])
                 truncated <- obj Aeson..:? "truncated" Aeson..!= False
                 let parsedSteps :: [MacroStep]
                     parsedSteps = sanitizeMacroSteps (mapMaybe (parseMaybe parseJSON) rawSteps)
-                pure (EvtMacroRecorded sid parsedSteps truncated)
+                pure (EvtMacroRecorded recId sid parsedSteps truncated)
             "macroReplayNeedExtension" -> do
                 rid    <- obj Aeson..: "replayId"
                 extRaw <- obj Aeson..: "extensionId"
