@@ -382,6 +382,13 @@ export function computeMinimalDocChange(beforeText, afterText) {
 // Avoids DOM layout queries so virtual EditorState replay works reliably across thousands of iterations.
 export function computeLogicalLineMove(doc, selection, direction, extend, pageLines = 20) {
   const main = selection && selection.main ? selection.main : { anchor: 0, head: 0 };
+  if (!extend && main.anchor !== main.head) {
+    const collapsed =
+      direction === "up" || direction === "pageUp"
+        ? Math.min(main.anchor, main.head)
+        : Math.max(main.anchor, main.head);
+    return { anchor: collapsed, head: collapsed };
+  }
   const curLine = doc.lineAt(main.head);
   const col = main.head - curLine.from;
   let targetLineNo = curLine.number;
@@ -925,7 +932,7 @@ export function applyEditorCommandToDoc(doc, selection, commandName) {
       return {
         changes: null,
         selection: computeLogicalLineMove(doc, selection, "down", extend),
-        hitLastLineBoundary: headLine.number >= doc.lines,
+        hitLastLineBoundary: (extend || empty) && headLine.number >= doc.lines,
       };
     }
     case "cursorPageUp":
@@ -943,7 +950,7 @@ export function applyEditorCommandToDoc(doc, selection, commandName) {
       return {
         changes: null,
         selection: computeLogicalLineMove(doc, selection, "pageDown", extend),
-        hitLastLineBoundary: headLine.number >= doc.lines,
+        hitLastLineBoundary: (extend || empty) && headLine.number >= doc.lines,
       };
     }
     case "cursorLineStart":

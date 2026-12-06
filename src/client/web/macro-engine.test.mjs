@@ -223,6 +223,27 @@ test("computeLogicalLineMove handles vertical/page movement and surrogate pairs 
   // Boundary clamp on first line moving up moves to line start
   const topMoved = computeLogicalLineMove(doc, { main: { anchor: 3, head: 3 } }, "up", false);
   assert.equal(topMoved.head, 0);
+  // Non-empty selection collapses to range.to on down and range.from on up (matches @codemirror/commands)
+  assert.deepEqual(computeLogicalLineMove(doc, { main: { anchor: 1, head: 4 } }, "down", false), {
+    anchor: 4,
+    head: 4,
+  });
+  assert.deepEqual(computeLogicalLineMove(doc, { main: { anchor: 4, head: 1 } }, "up", false), {
+    anchor: 1,
+    head: 1,
+  });
+  assert.deepEqual(computeLogicalLineMove(doc, { main: { anchor: 1, head: 4 } }, "down", true), {
+    anchor: 1,
+    head: 11,
+  });
+  assert.deepEqual(computeLogicalLineMove(doc, { main: { anchor: 1, head: 4 } }, "pageDown", false), {
+    anchor: 4,
+    head: 4,
+  });
+  assert.deepEqual(computeLogicalLineMove(doc, { main: { anchor: 4, head: 1 } }, "pageUp", false), {
+    anchor: 1,
+    head: 1,
+  });
   // clampUtf16Boundary protects surrogate pair
   assert.equal(clampUtf16Boundary("a😀b", 2), 1);
   assert.equal(utf8ByteLength("あ"), 3);
@@ -425,6 +446,16 @@ test("applyEditorCommandToDoc handles all 42 whitelisted commands deterministica
   const lastLinePos = doc.line(3).from;
   assert.equal(
     applyEditorCommandToDoc(doc, { main: { anchor: lastLinePos, head: lastLinePos } }, "cursorLineDown")
+      .hitLastLineBoundary,
+    true
+  );
+  assert.equal(
+    applyEditorCommandToDoc(doc, { main: { anchor: lastLinePos, head: lastLinePos + 1 } }, "cursorLineDown")
+      .hitLastLineBoundary,
+    false
+  );
+  assert.equal(
+    applyEditorCommandToDoc(doc, { main: { anchor: lastLinePos, head: lastLinePos + 1 } }, "selectLineDown")
       .hitLastLineBoundary,
     true
   );

@@ -54,12 +54,18 @@
   - 一部ブラウザ環境（特に macOS Safari / Chrome の `Cmd+[` / `Cmd+]` による履歴の戻る／進む、Firefox / Chrome の `Ctrl+Shift+P` 等）では、ページ側の `preventDefault()` よりブラウザ自身の予約ショートカットが優先される場合があります。
 - **実装上の配慮**:
   - macOS / iPadOS では主修飾キーを `Cmd (⌘)` に統一し、リンク挿入は `Cmd+K` のみを受け付けて `Ctrl+K` を奪いません。拡張コマンドパレットは `Cmd+Shift+P`（Windows / Linux は `Ctrl+Shift+P`）へ移行しています。
-  - `Option` 併用ショートカット（`Cmd+Option+0`〜`6`・`Cmd+Option+P`・`Cmd+Option+R`・`Cmd+Option+D`・`Cmd+Option+F`）は `event.code` を併用して macOS 固有の特殊記号化を吸収しています。置換は `Cmd+Option+F` に加え Google ドキュメント準拠の `Cmd+Shift+H` にも対応しています。
-  - ブラウザ予約キーが優先される環境向けに、字下げ／字上げは `Tab` / `Shift+Tab`（`Cmd+]` / `Cmd+[` の代替・カスタマイズ対象外の固定基本キーとして常に維持）、コマンドパレットはツールバーの **コマンド** ボタン、ショートカット一覧は `Cmd+/` に加えヘッダメニューの **ショートカット** ボタンから常に利用できるよう代替導線を提供しています。
-  - PC ブラウザ向けのショートカットキーカスタマイズ機能（M31）では、OS・ブラウザ必須操作の破壊および特殊文字入力との衝突を防ぐため、修飾なし文字／`Shift` 単独・`Alt`（`Option`）単独・macOS の `Option+Shift` 単独・ブラウザ予約キー（`Mod+C`/`V`/`X`/`A`/`W`/`T`/`N`/`R`/`Q`/`L`/`0`、`F1`/`F5`/`F11`/`F12`、macOS の `Cmd+H`/`M`）・`[`/`]` への `Shift`/`Alt` 併用を割り当て禁止としています。また、カスタマイズ時に `Mod+/` を無効化した場合もヘッダの **ショートカット** ボタンからモーダルを開いて復元できます。
+  - `Option` 併用ショートカット（`Cmd+Option+0`〜`6`・`Cmd+Option+P`・`Cmd+Option+R`・`Cmd+Option+D`・`Cmd+Option+F`、および M43 キーボードマクロの `Cmd+Option+Shift+R` / `Cmd+Option+X` / `Cmd+Option+Shift+X` / `Cmd+Option+Shift+M`）は `event.code` を併用して macOS 固有の特殊記号化を吸収しています。置換は `Cmd+Option+F` に加え Google ドキュメント準拠の `Cmd+Shift+H` にも対応しています。
+  - ブラウザ予約キーが優先される環境向けに、字下げ／字上げは `Tab` / `Shift+Tab`（`Cmd+]` / `Cmd+[` の代替・カスタマイズ対象外の固定基本キーとして常に維持）、コマンドパレットはツールバーの **コマンド** ボタン、ショートカット一覧は `Cmd+/` に加えヘッダメニューの **ショートカット** ボタン、キーボードマクロ操作はツールバーの **その他** メニューおよびコマンドパレットから常に利用できるよう代替導線を提供しています。
+  - PC ブラウザ向けのショートカットキーカスタマイズ機能（M31）では、OS・ブラウザ必須操作の破壊および特殊文字入力との衝突を防ぐため、修飾なし文字／`Shift` 単独・`Alt`（`Option`）単独・macOS の `Option+Shift` 単独・ブラウザ予約キー（`Mod+C`/`V`/`X`/`A`/`W`/`T`/`N`/`R`/`Q`/`L`/`0`、`F1`/`F5`/`F11`/`F12`、macOS の `Cmd+H`/`M` および Safari/Chrome 終了・即時終了系の `Cmd+Option+Q` / `Cmd+Option+Shift+Q`）・`[`/`]` への `Shift`/`Alt` 併用を割り当て禁止としています。また、カスタマイズ時に `Mod+/` を無効化した場合もヘッダの **ショートカット** ボタンからモーダルを開いて復元できます。
 
 ### 2-8. 文書一覧リンクの長押しリンクプレビューと PWA スタンドアロン挙動（M34）
 - **現象**: 文書一覧（通常・ゴミ箱一覧）の正規 ID 行は `<a href="<base>/documents/<docId>">` として描画されるため、iOS Safari（通常ブラウザ）で一覧行を長押しすると、OS 標準のリンクプレビューおよびコンテキストメニュー（「新規タブで開く」「バックグラウンドで開く」「コピー」等）が表示されます。また PWA スタンドアロンモード（ホーム画面追加時）では OS 仕様上ブラウザタブバーを持たないため、長押しメニューの項目は OS／ブラウザ依存となります。
 - **実装上の配慮**:
   - 通常タップは `browser-bridge.js` の capture `click` ガードで `preventDefault()` されるため、通常ブラウザ・PWA スタンドアロン双方でフルリロードや外部ブラウザへの逸脱を起こさず SPA 遷移します。
   - `-webkit-user-select: none; user-select: none; -webkit-user-drag: none;` と `draggable="false"`（`boolProp`）により、クリック・タップ時の微ズレによるテキスト選択やドラッグ誤爆を防ぎつつ、通常ブラウザの長押し「新しいタブで開く」を妨げないよう `-webkit-touch-callout` は抑止していません。なお、複数タブで同時に大容量文書を開く場合は上記 §2-6 の iOS WebKit メモリ制約に留意してください。
+
+### 2-9. キーボードマクロ記録時の IME 変換・Android `EditContext` 挙動（M43）
+- **現象**: 日本語 IME 入力時、通常の `compositionstart`/`compositionend` に加えて Android Chrome 等では CodeMirror 6 が `EditContext` API 経路を使用する場合があり、未確定文字列の中間更新がトランザクションとして観測されたり、確定直後の DOM/トランザクション反映が二重発火する可能性があります。
+- **実装上の配慮**:
+  - `src/client/web/editor-entry.js` では `compositionstart`/`compositionend` に加え、CodeMirror の `view.composing` 状態遷移を監視して IME 変換途中のステップ記録を除外し、確定テキストのみを単一の `insertText` ステップとして記録しています（150ms の確定重複排除ウィンドウ付き）。
+  - また括弧自動補完（`autoCloseBrackets`）には専用トランザクション注釈を付与し、録画・再生時の閉じ括弧二重挿入を防いでいます。なお `color-mix()` に依存せず既存テーマ CSS 変数のみで録画インジケータおよびマクロモーダルのライト／ダーク配色を構成しており、Safari 16.4 以降を含む対象ブラウザ全体で一貫したコントラストを維持しています。
