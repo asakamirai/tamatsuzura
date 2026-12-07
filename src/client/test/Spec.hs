@@ -14851,6 +14851,115 @@ spec = do
                         && ((ws.readingTimeMinutes == 0) == (ws.netBodyChars == 0))
                         && wsCrlf == ws
 
+    describe "M46 Phase 2: Export conversion modal clipboard copy" $ do
+        it "renders copy button, flushes pending editor body, copies converted output for each target, and reports success/error/session guards" $ do
+            doc <- mkSampleDocument "doc-m46-export-copy" "形式変換コピー検証"
+            authBase <- mkAuthenticatedState
+            copiedRef <- newIORef ([] :: [Text])
+            copyResultRef <- newIORef (Right () :: Either Text ())
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let pendingBody :: Text
+                pendingBody = "# 第一章\n｜東京《とうきょう》の《《秘密》》と{銀河|ぎんが}"
+                env :: ClientEnv
+                env = baseEnv
+                    { consumePendingBody = pure (Just PendingEditorBody
+                        { body        = pendingBody
+                        , stats       = computeTextStats pendingBody
+                        , docId       = Just (toText doc.id)
+                        , syncVersion = Just 1
+                        })
+                    , fileTransfer = baseEnv.fileTransfer
+                        { copyText = \ txt -> do
+                            modifyIORef' copiedRef (<> [txt])
+                            readIORef copyResultRef
+                        }
+                    }
+                stDoc :: ClientState
+                stDoc = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { editorSyncVersion = 1
+                    , lastError         = Just "stale-error"
+                    }
+
+            -- Opening export modal renders the clipboard copy button alongside download
+            (stModalOpen, _) <- runActionQueue env [OpenExportModal] stDoc
+            stModalOpen.exportModalOpen `shouldBe` True
+            let modalHtml :: Text
+                modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stModalOpen (viewClient jaMessages stModalOpen)))
+            modalHtml `shouldSatisfy` Txt.isInfixOf "tt-export-copy-btn"
+            modalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionCopyConvertedExport
+
+            -- CopyConvertedExport flushes pending body, converts with selected target (Narou + stripMarkdown), closes modal, clears lastError, and shows toast
+            let stPendingNarou :: ClientState
+                stPendingNarou = stModalOpen
+                    { hasPendingEditorBody = True
+                    , exportOptions        = ExportConversionOptions
+                        { target          = ExportNarou
+                        , boutenOption    = ExportBoutenPreset
+                        , htmlBoutenStyle = HtmlBoutenCss
+                        , stripMarkdown   = True
+                        }
+                    }
+            (stCopiedNarou, _) <- runActionQueue env [CopyConvertedExport] stPendingNarou
+            stCopiedNarou.exportModalOpen `shouldBe` False
+            stCopiedNarou.lastError `shouldBe` Nothing
+            statusNoticeMessage stCopiedNarou `shouldBe` Just jaMessages.noticeConvertedExportCopied
+            copied1 <- readIORef copiedRef
+            let expectedNarou :: ExportSpec
+                expectedNarou = buildConvertedExportSpec stPendingNarou.draft.titleInput (DocumentBody pendingBody) FormatMarkdown stPendingNarou.exportOptions
+            copied1 `shouldBe` [expectedNarou.content]
+            expectedNarou.content `shouldSatisfy` Txt.isInfixOf "秘《・》密《・》"
+            expectedNarou.content `shouldSatisfy` Txt.isInfixOf "銀河《ぎんが》"
+            expectedNarou.content `shouldNotSatisfy` Txt.isInfixOf "# 第一章"
+
+            -- Original, Kakuyomu, Aozora, and PlainNoBouten targets all copy matching converted output
+            forM_ [ExportOriginal, ExportKakuyomu, ExportAozora, ExportPlainNoBouten] $ \ tgt -> do
+                writeIORef copiedRef []
+                (stTgt, _) <- runActionQueue env
+                    [ OpenExportModal
+                    , SetExportTarget tgt
+                    , CopyConvertedExport
+                    ] stCopiedNarou
+                stTgt.exportModalOpen `shouldBe` False
+                copiedTgt <- readIORef copiedRef
+                let expectedTgt :: ExportSpec
+                    expectedTgt = buildConvertedExportSpec stTgt.draft.titleInput stTgt.draft.body stTgt.draft.format stTgt.exportOptions
+                copiedTgt `shouldBe` [expectedTgt.content]
+
+            -- Standalone HTML export copy copies full standalone HTML document
+            writeIORef copiedRef []
+            (stCopiedHtml, _) <- runActionQueue env
+                [ OpenExportModal
+                , SetExportTarget ExportHtml
+                , CopyConvertedExport
+                ] stCopiedNarou
+            stCopiedHtml.exportModalOpen `shouldBe` False
+            copiedHtml <- readIORef copiedRef
+            case copiedHtml of
+                [htmlOut] -> do
+                    htmlOut `shouldSatisfy` Txt.isInfixOf "<!DOCTYPE html>"
+                    htmlOut `shouldSatisfy` Txt.isInfixOf "<ruby class=\"tt-md-ruby\">"
+                    htmlOut `shouldSatisfy` Txt.isInfixOf "class=\"tt-md-bouten\""
+                other -> expectationFailure ("Expected single HTML copy payload, got: " <> show (length other))
+
+            -- Copy failure closes modal and surfaces errCopyFailedPrefix error
+            writeIORef copyResultRef (Left "Clipboard permission denied")
+            (stCopyErr, _) <- runActionQueue env [OpenExportModal, CopyConvertedExport] stCopiedHtml
+            stCopyErr.exportModalOpen `shouldBe` False
+            stCopyErr.lastError `shouldBe` Just (jaMessages.errCopyFailedPrefix <> "Clipboard permission denied")
+
+            -- Stale authSessionSeq ConvertedExportCopied response is ignored
+            (stStaleIgnored, _) <- runActionQueue env [ConvertedExportCopied (stCopyErr.authSessionSeq + 99) (Right ())] stCopyErr
+            stStaleIgnored.lastError `shouldBe` Just (jaMessages.errCopyFailedPrefix <> "Clipboard permission denied")
+
+            -- CopyConvertedExport is a safe no-op when no document is selected
+            writeIORef copiedRef []
+            (stNoDoc, _) <- runActionQueue env [CopyConvertedExport] authBase
+            stNoDoc.exportModalOpen `shouldBe` False
+            readIORef copiedRef `shouldReturn` []
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse

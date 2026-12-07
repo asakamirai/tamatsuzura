@@ -1338,6 +1338,10 @@ body {
   text-emphasis-color: currentColor;
 }
 
+.tt-modal-card.tt-export-modal {
+  max-width: 480px;
+}
+
 .tt-export-form {
   display: flex;
   flex-direction: column;

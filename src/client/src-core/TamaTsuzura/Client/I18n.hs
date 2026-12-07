@@ -375,6 +375,8 @@ data UiMessages = UiMessages
       -- ^ Markdown 装飾除去チェックボックス補足
     , actionExecuteExport        :: !Text
       -- ^ 変換エクスポート実行ボタン
+    , actionCopyConvertedExport  :: !Text
+      -- ^ 形式変換結果をクリップボードへコピーするボタン
     , actionDiscardDraft         :: !Text
       -- ^ ローカル未保存ドラフト破棄ボタンラベル
     , actionApplyDraft           :: !Text
@@ -771,6 +773,8 @@ data UiMessages = UiMessages
       -- ^ プレビュー内コードブロックのコピーボタン aria-label
     , noticeCodeCopied                :: !Text
       -- ^ コードブロックのコピー完了通知
+    , noticeConvertedExportCopied     :: !Text
+      -- ^ 形式変換結果のクリップボードコピー完了通知
     , errCopyFailedPrefix             :: !Text
       -- ^ クリップボードコピー失敗時のエラー接頭辞
     , noticeBulkExportEmpty      :: !Text
@@ -1670,7 +1674,7 @@ jaMessages = UiMessages
     , actionExport               = "エクスポート"
     , actionExportConverted      = "形式変換出力"
     , exportModalTitle           = "形式変換エクスポート"
-    , exportModalDesc            = "HTML（ルビ・傍点付き単体ファイル）や小説投稿サイト向けテキストへ変換してダウンロードします。"
+    , exportModalDesc            = "HTML（ルビ・傍点付き単体ファイル）や小説投稿サイト向けテキストへ変換してダウンロードまたはコピーします。"
     , exportTargetLabel          = "出力形式"
     , exportTargetOriginal       = "原本のまま (.md / .txt)"
     , exportTargetHtml           = "スタンドアロン HTML (.html / ルビ・傍点対応)"
@@ -1691,6 +1695,7 @@ jaMessages = UiMessages
     , exportStripMarkdownLabel   = "Markdown 装飾記号（見出し #・太字 ** 等）を除去してプレーン化する"
     , exportStripMarkdownHint    = "オフの場合はルビ・傍点記法のみ変換し、他の本文テキストは維持します（コード領域は常に保護）。"
     , actionExecuteExport        = "変換してダウンロード"
+    , actionCopyConvertedExport  = "変換結果をコピー"
     , actionDiscardDraft         = "ドラフトを破棄"
     , actionApplyDraft           = "ドラフトを適用"
     , actionRecoverOrphanDraft   = "新規文書として復元"
@@ -1889,6 +1894,7 @@ jaMessages = UiMessages
     , actionCopyCode                  = "コピー"
     , actionCopyCodeAria              = "コードをコピー"
     , noticeCodeCopied                = "コードをクリップボードにコピーしました。"
+    , noticeConvertedExportCopied     = "変換結果をクリップボードにコピーしました。"
     , errCopyFailedPrefix             = "クリップボードへのコピーに失敗しました: "
     , noticeBulkExportEmpty      = "エクスポート対象の文書がありません。"
     , noticeBulkExportPrefix     = "全 "

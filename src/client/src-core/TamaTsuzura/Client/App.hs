@@ -2020,6 +2020,10 @@ data ClientAction
       -- ^ 外部テキスト出力時の Markdown 装飾除去チェックを切り替える
     | ExecuteConvertedExport
       -- ^ 形式変換エクスポートモーダルで選択した設定でファイルをダウンロードする
+    | CopyConvertedExport
+      -- ^ 形式変換エクスポートモーダルで選択した設定の変換結果をクリップボードへコピーする
+    | ConvertedExportCopied !Int !(Either Text ())
+      -- ^ 形式変換結果のクリップボードコピー完了結果受信 (認証世代番号, 成否)
     | ExportFinished !Text !(Either Text ())
       -- ^ エクスポート処理の結果受信 (ファイル名, 成否)
     | RequestImportDocument
@@ -4680,6 +4684,7 @@ requiresPendingBodyFlush action = case action of
     ExportCurrentDocument                -> True
     OpenExportModal                      -> True
     ExecuteConvertedExport               -> True
+    CopyConvertedExport                  -> True
     RunExtensionCommand{}                -> True
     UpdateDraftFormat{}                  -> True
     ConfirmSaveAndNavigate               -> True
@@ -4776,6 +4781,8 @@ mayAffectPreview action = case action of
     SetExportHtmlBoutenStyle{}            -> False
     ToggleExportStripMarkdown             -> False
     ExecuteConvertedExport                -> False
+    CopyConvertedExport                   -> False
+    ConvertedExportCopied{}               -> False
     CancelBulkExport                      -> False
     BulkExportPageLoaded{}                -> False
     OfflineBulkExportLoaded{}             -> False
@@ -4861,6 +4868,16 @@ mayAffectWritingStats action = case action of
     ResumeNoticeAutoDismiss                        -> False
     CopyPreviewCode{}                              -> False
     PreviewCodeCopied{}                            -> False
+    OpenExportModal                                -> False
+    CloseExportModal                               -> False
+    SetExportTarget{}                              -> False
+    SetExportBoutenOption{}                        -> False
+    SetExportHtmlBoutenStyle{}                     -> False
+    ToggleExportStripMarkdown                      -> False
+    ExecuteConvertedExport                         -> False
+    CopyConvertedExport                            -> False
+    ConvertedExportCopied{}                        -> False
+    ExportFinished{}                               -> False
     FlushSplitPreview{}                            -> False
     _                                              -> True
 
@@ -5020,6 +5037,10 @@ mayChangeSelectedDocument action = case action of
     SetExportBoutenOption{}                   -> False
     SetExportHtmlBoutenStyle{}                -> False
     ToggleExportStripMarkdown                 -> False
+    ExecuteConvertedExport                    -> False
+    CopyConvertedExport                       -> False
+    ConvertedExportCopied{}                   -> False
+    ExportFinished{}                          -> False
     DraftStorageEventReceived{}               -> False
     OfflineBodySearchFinished{}               -> False
     StoredDraftProbed{}                       -> False
@@ -8041,6 +8062,24 @@ updateClientCore env action = case action of
                     spec = buildConvertedExportSpec st.draft.titleInput st.draft.body st.draft.format st.exportOptions
                 modify (\ s -> s { exportModalOpen = False })
                 io (ExportFinished spec.fileName <$> env.fileTransfer.exportFile spec)
+    CopyConvertedExport -> do
+        st <- get
+        case st.selectedDocument of
+            Nothing -> pure ()
+            Just _  -> do
+                let spec :: ExportSpec
+                    spec = buildConvertedExportSpec st.draft.titleInput st.draft.body st.draft.format st.exportOptions
+                modify (\ s -> s { exportModalOpen = False })
+                io (ConvertedExportCopied st.authSessionSeq <$> env.fileTransfer.copyText spec.content)
+    ConvertedExportCopied seqNo eRes -> do
+        st <- get
+        when (seqNo == st.authSessionSeq) $ case eRes of
+            Right () ->
+                modify $ \ s -> setAutoDismissNotice env.messages.noticeConvertedExportCopied s
+                    { lastError = Nothing
+                    }
+            Left errTxt ->
+                modify (\ s -> s { lastError = Just (env.messages.errCopyFailedPrefix <> errTxt) })
     ExportFinished fileName eRes -> case eRes of
         Right () ->
             modify $ \ s -> setAutoDismissNotice (env.messages.noticeExportedPrefix <> fileName) s

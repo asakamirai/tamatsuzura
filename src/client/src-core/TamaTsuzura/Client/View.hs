@@ -4222,6 +4222,12 @@ viewExportModal msgs docFmt opts =
                     [ text (ms msgs.actionCancel) ]
                 , H.button_
                     [ HP.type_ "button"
+                    , HP.class_ "tt-btn tt-btn-secondary tt-export-copy-btn"
+                    , HE.onClick CopyConvertedExport
+                    ]
+                    [ text (ms msgs.actionCopyConvertedExport) ]
+                , H.button_
+                    [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-primary"
                     , HE.onClick ExecuteConvertedExport
                     ]
