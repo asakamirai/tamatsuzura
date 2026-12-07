@@ -85,6 +85,7 @@ import {
   applyEditorCommandToDoc,
   clampUtf16Boundary,
   computeMinimalDocChange,
+  countCodePointsFromIter,
   createReplaySnapshot,
   evaluateReplayContinuation,
   findLastMatchBefore,
@@ -151,6 +152,31 @@ function buildInitialSelection(doc, payload) {
   return undefined;
 }
 
+const docCodePointCache = new WeakMap();
+
+function countCodePointsInDoc(doc) {
+  if (!doc) {
+    return 0;
+  }
+  const cached = docCodePointCache.get(doc);
+  if (typeof cached === "number") {
+    return cached;
+  }
+  const count = countCodePointsFromIter(doc.iter());
+  docCodePointCache.set(doc, count);
+  return count;
+}
+
+function countCodePointsInRange(doc, from, to) {
+  if (!doc || to <= from) {
+    return 0;
+  }
+  if (from === 0 && to === doc.length) {
+    return countCodePointsInDoc(doc);
+  }
+  return countCodePointsFromIter(doc.iterRange(from, to));
+}
+
 function computeEditorStats(state) {
   const doc = state.doc;
   const sel = state.selection.main;
@@ -163,6 +189,8 @@ function computeEditorStats(state) {
     cursorCol: head - line.from + 1,
     selectionStart: sel.from,
     selectionEnd: sel.to,
+    codePointCount: countCodePointsInDoc(doc),
+    selectedCodePoints: countCodePointsInRange(doc, sel.from, sel.to),
   };
 }
 
@@ -1157,8 +1185,11 @@ class TamaTsuzuraEditorManager {
       const target = event.target;
       const inSearchPanel = Boolean(target && typeof target.closest === "function" && target.closest(".tt-search-panel"));
       const inEditorDom = Boolean(this.view && this.view.dom && target && this.view.dom.contains(target));
-      const hasActiveModal = Boolean(typeof document !== "undefined" && document.querySelector(".tt-modal-backdrop"));
-      if (!hasActiveModal && (inSearchPanel || (inEditorDom && this.activeSearch !== null))) {
+      const hasBlockingOverlay = Boolean(
+        typeof document !== "undefined" &&
+          document.querySelector(".tt-modal-backdrop, .tt-stats-popover, .tt-overflow-panel.tt-overflow-open")
+      );
+      if (!hasBlockingOverlay && (inSearchPanel || (inEditorDom && this.activeSearch !== null))) {
         event.preventDefault();
         event.stopPropagation();
         this.emit({ type: "closeSearch" });

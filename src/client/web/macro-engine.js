@@ -121,6 +121,30 @@ export function clampUtf16Boundary(text, rawOffset) {
   return clamped;
 }
 
+// Count Unicode code points across a CodeMirror TextIterator (or compatible chunk iterator),
+// preserving surrogate pairs split across chunk boundaries.
+export function countCodePointsFromIter(iter) {
+  if (!iter || typeof iter.next !== "function") {
+    return 0;
+  }
+  let count = 0;
+  let prevHigh = false;
+  while (!iter.next().done) {
+    const chunk = iter.value;
+    const len = typeof chunk === "string" ? chunk.length : 0;
+    for (let i = 0; i < len; i += 1) {
+      const code = chunk.charCodeAt(i);
+      if (prevHigh && code >= 0xdc00 && code <= 0xdfff) {
+        prevHigh = false;
+        continue;
+      }
+      count += 1;
+      prevHigh = code >= 0xd800 && code <= 0xdbff;
+    }
+  }
+  return count;
+}
+
 export function normalizeMacroMarkdownAction(raw) {
   if (!raw || typeof raw !== "object" || typeof raw.kind !== "string") {
     return null;

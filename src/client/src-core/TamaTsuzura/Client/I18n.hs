@@ -8,6 +8,7 @@ module TamaTsuzura.Client.I18n
     , ShortcutUiMessages(..)
     , VersionUiMessages(..)
     , MacroUiMessages(..)
+    , WritingStatsMessages(..)
     , jaMessages
     , formatDocumentFormat
     , formatExtensionCategory
@@ -1190,6 +1191,8 @@ data UiMessages = UiMessages
       -- ^ バージョン情報・Service Worker 稼働状態モーダル用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     , macroUi                        :: !MacroUiMessages
       -- ^ キーボードマクロ録画・再生・スロット管理 UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
+    , writingStatsUi                 :: !WritingStatsMessages
+      -- ^ 執筆統計ポップオーバー・選択文字数・目標進捗 UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     } deriving (Eq, Show)
 
 -- | バージョン情報・デプロイ更新日時・Service Worker 稼働状態モーダル用の独立文言レコード。
@@ -1473,6 +1476,55 @@ data MacroUiMessages = MacroUiMessages
       -- ^ 最大スロット数上限エラー
     , errInvalidRepeatCount        :: !Text
       -- ^ 不正な繰り返し回数入力エラー
+    } deriving (Eq, Show)
+
+-- | 執筆統計詳細ポップオーバー・選択文字数・原稿用紙換算・目標進捗 UI 用の独立文言レコード。
+-- 巨大な 'UiMessages' へ直接フィールドを増やすことによる GHC Wasm バイナリ肥大化を避けるため分離している。
+data WritingStatsMessages = WritingStatsMessages
+    { statsSelectionPrefix       :: !Text
+      -- ^ ステータスバーの選択文字数接頭辞
+    , statsDetailButtonAria      :: !Text
+      -- ^ 執筆統計ポップオーバー開閉ボタンの @aria-label@
+    , statsPopoverTitle          :: !Text
+      -- ^ 執筆統計ポップオーバーの見出し
+    , statsCloseAria             :: !Text
+      -- ^ 執筆統計ポップオーバーを閉じるボタンの @aria-label@
+    , statsRowSelection          :: !Text
+      -- ^ 詳細行: 選択中の文字数
+    , statsRowTotalChars         :: !Text
+      -- ^ 詳細行: 総文字数（改行含む）
+    , statsRowNoSpaceChars       :: !Text
+      -- ^ 詳細行: 空白・改行を除く文字数
+    , statsRowNetBodyChars       :: !Text
+      -- ^ 詳細行: ルビ・傍点記号を除いた純本文文字数
+    , statsRowManuscript400      :: !Text
+      -- ^ 詳細行: 400 字詰め原稿用紙換算
+    , statsRowReadingTime        :: !Text
+      -- ^ 詳細行: 推定読了時間
+    , statsManuscriptPageUnit    :: !Text
+      -- ^ 原稿用紙換算枚数の単位
+    , statsManuscriptLinesPrefix :: !Text
+      -- ^ 原稿用紙換算行数の前置括弧
+    , statsManuscriptLinesSuffix :: !Text
+      -- ^ 原稿用紙換算行数の後置括弧
+    , statsReadingApproxPrefix   :: !Text
+      -- ^ 推定読了時間の前置文言
+    , statsReadingMinUnit        :: !Text
+      -- ^ 推定読了時間の分単位
+    , statsGoalLabel             :: !Text
+      -- ^ 目標文字数セクションの見出し
+    , statsGoalPlaceholder       :: !Text
+      -- ^ 目標文字数入力欄のプレースホルダー
+    , statsGoalApply             :: !Text
+      -- ^ 目標文字数の設定ボタン
+    , statsGoalClear             :: !Text
+      -- ^ 目標文字数の解除ボタン
+    , statsGoalInvalidError      :: !Text
+      -- ^ 目標文字数の不正入力エラー
+    , statsGoalAchieved          :: !Text
+      -- ^ 目標文字数達成バッジ文言
+    , statsGoalBasisNote         :: !Text
+      -- ^ 進捗率の算出基準注記
     } deriving (Eq, Show)
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -2183,6 +2235,30 @@ jaMessages = UiMessages
         , errSlotNameRequired          = "スロット名を入力してください。"
         , errSlotLimitReached          = "マクロスロットの上限（32 件）に達しています。不要なスロットを削除してください。"
         , errInvalidRepeatCount        = "繰り返し回数は 1〜10000 の整数で入力してください。"
+        }
+    , writingStatsUi                 = WritingStatsMessages
+        { statsSelectionPrefix       = "選択"
+        , statsDetailButtonAria      = "執筆統計の詳細を表示"
+        , statsPopoverTitle          = "執筆統計"
+        , statsCloseAria             = "執筆統計を閉じる"
+        , statsRowSelection          = "選択中"
+        , statsRowTotalChars         = "総文字数（改行含む）"
+        , statsRowNoSpaceChars       = "空白・改行を除く"
+        , statsRowNetBodyChars       = "本文（ルビ・傍点記号除く）"
+        , statsRowManuscript400      = "400字原稿用紙 (20×20)"
+        , statsRowReadingTime        = "推定読了時間 (500字/分)"
+        , statsManuscriptPageUnit    = "枚"
+        , statsManuscriptLinesPrefix = "（"
+        , statsManuscriptLinesSuffix = "行）"
+        , statsReadingApproxPrefix   = "約 "
+        , statsReadingMinUnit        = "分"
+        , statsGoalLabel             = "目標文字数（この文書）"
+        , statsGoalPlaceholder       = "例: 3000"
+        , statsGoalApply             = "設定"
+        , statsGoalClear             = "解除"
+        , statsGoalInvalidError      = "目標文字数は 1〜10,000,000 の整数で入力してください。"
+        , statsGoalAchieved          = "達成"
+        , statsGoalBasisNote         = "本文文字数（ルビ・傍点記号除く）基準"
         }
     }
 

@@ -9,6 +9,7 @@ import {
   clampUtf16Boundary,
   computeLogicalLineMove,
   computeMinimalDocChange,
+  countCodePointsFromIter,
   createReplaySnapshot,
   evaluateReplayContinuation,
   findLastMatchBefore,
@@ -566,4 +567,37 @@ test("findLastMatchBefore locates the closest preceding match beyond 10,000 matc
     return idx !== -1 && idx + 6 <= end ? { from: idx, to: idx + 6 } : null;
   };
   assert.deepEqual(findLastMatchBefore(earlyDoc, earlyDoc.length, scanTarget, 256), { from: 0, to: 6 });
+});
+
+test("countCodePointsFromIter counts BMP, surrogate pairs, cross-chunk surrogates, consecutive highs, and lone surrogates", () => {
+  const makeChunkIter = (chunks) => {
+    let idx = 0;
+    const iter = {
+      value: "",
+      done: false,
+      next() {
+        if (idx >= chunks.length) {
+          iter.done = true;
+          iter.value = "";
+          return iter;
+        }
+        iter.value = chunks[idx];
+        idx += 1;
+        iter.done = false;
+        return iter;
+      },
+    };
+    return iter;
+  };
+
+  assert.equal(countCodePointsFromIter(null), 0);
+  assert.equal(countCodePointsFromIter(makeChunkIter([])), 0);
+  assert.equal(countCodePointsFromIter(makeChunkIter(["hello日本語"])), 8);
+  assert.equal(countCodePointsFromIter(makeChunkIter(["a😀𠀋b"])), 4);
+  // Surrogate pair split across chunk boundary (😀 = \uD83D\uDE00, 𠀋 = \uD840\uDC0B)
+  assert.equal(countCodePointsFromIter(makeChunkIter(["a\uD83D", "\uDE00\uD840", "\uDC0Bb"])), 4);
+  // Consecutive high surrogates followed by low surrogate: lone high + valid pair = 2
+  assert.equal(countCodePointsFromIter(makeChunkIter(["\uD83D", "\uD83D\uDE00"])), 2);
+  // Lone high surrogate and lone low surrogate each count as 1
+  assert.equal(countCodePointsFromIter(makeChunkIter(["\uD83D", "x", "\uDE00"])), 3);
 });

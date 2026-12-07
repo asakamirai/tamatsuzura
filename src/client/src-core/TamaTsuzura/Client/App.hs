@@ -98,6 +98,8 @@ module TamaTsuzura.Client.App
     , isEditorEditableForMacro
     , shouldAutoFocusEditorOnOpen
     , lookupClampedCursorPosition
+    , currentDocWritingGoal
+    , syncWritingStatsCache
     , buildListQueryFromFilter
     , hasActiveFilters
     , buildEditorSyncPayload
@@ -218,11 +220,17 @@ import           TamaTsuzura.Client.EditorBridge
     , ListFormatKind(..)
     , PendingEditorBody(..)
     , ShortcutSyncPayload(..)
+    , WritingStats(..)
     , computeTextStats
+    , computeWritingStats
     , consumePendingEditorBody
+    , countCodePointsInUtf16Range
     , dispatchEditorCommand
     , editorEventsSub
     , emptyEditorStats
+    , emptyWritingStats
+    , parseWritingGoalInput
+    , sanitizeWritingGoal
     )
 import qualified TamaTsuzura.Client.Ffi          as Ffi
 import           TamaTsuzura.Client.FileTransfer
@@ -244,6 +252,7 @@ import           TamaTsuzura.Client.I18n
     ( MacroUiMessages(..)
     , ShortcutUiMessages(..)
     , UiMessages(..)
+    , WritingStatsMessages(..)
     , formatApiClientError
     , formatExtensionError
     , formatFileImportError
@@ -325,10 +334,13 @@ import           TamaTsuzura.Client.OfflineSync
     , nextPendingSyncSaveExcluding
     , normalizeScrollTop
     , renameCursorPositionInMap
+    , renameWritingGoalInMap
+    , sanitizeWritingGoalsMap
     , sortDocumentSummaries
     , tabSyncEventsSub
     , tabVisibleSub
     , toCachedDocumentSummary
+    , upsertWritingGoal
     , viewportCompactSub
     , viewportNarrowSub
     )
@@ -1594,6 +1606,18 @@ data ClientState = ClientState
       -- ^ CodeMirror 6 へ外部変更を同期するたびにインクリメントされるバージョン番号
     , editorStats                  :: !EditorStats
       -- ^ エディタの行数・文字数・カーソル位置
+    , writingGoals                 :: !(Map DocumentId Int)
+      -- ^ 文書別の目標文字数マップ (IndexedDB @user_ext_prefs@ へユーザー別永続化)
+    , statsPopoverOpen             :: !Bool
+      -- ^ ステータスバーの執筆統計詳細ポップオーバーが開いているか
+    , goalInput                    :: !Text
+      -- ^ 執筆統計ポップオーバー内の目標文字数入力欄の文字列
+    , goalInputError               :: !(Maybe Text)
+      -- ^ 目標文字数入力の検証エラー文言
+    , cachedWritingStatsSource     :: !Text
+      -- ^ 'cachedWritingStats' の算出元となった本文スナップショット (同一本文での再計算を回避)
+    , cachedWritingStats           :: !WritingStats
+      -- ^ 遅延メモ化された詳細執筆統計 (ポップオーバー展開時または目標文字数設定時のみ更新)
     , canUndo                      :: !Bool
       -- ^ エディタで Undo 可能か
     , canRedo                      :: !Bool
@@ -2168,6 +2192,18 @@ data ClientAction
       -- ^ 「バージョン情報」モーダル内から手動で @registration.update()@ を実行する
     | SwUpdateCheckCompleted !Int !Ffi.SwUpdateCheckResult
       -- ^ 手動 Service Worker 更新確認の完了通知 (取得世代, 判定結果と最新 SW 状態)
+    | ToggleStatsPopover
+      -- ^ ステータスバーの執筆統計詳細ポップオーバーを開閉する
+    | CloseStatsPopover
+      -- ^ 執筆統計詳細ポップオーバーを閉じる
+    | UpdateWritingGoalInput !Text
+      -- ^ 目標文字数入力欄のテキストを更新する
+    | ApplyWritingGoal
+      -- ^ 目標文字数入力欄の値を検証して現在文書へ保存または解除する
+    | SetWritingGoalPreset !Int
+      -- ^ プリセット目標文字数を現在文書へ即時設定する
+    | ClearWritingGoal
+      -- ^ 現在文書の目標文字数設定を解除する
     | ToggleMacroRecording
       -- ^ キーボードマクロ録画の開始 / 停止を切り替える
     | StopMacroRecording
@@ -2303,6 +2339,12 @@ initialClientStateWithBase initBasePath exts =
             , mergeRequestSeq              = 0
             , editorSyncVersion            = 0
             , editorStats                  = emptyEditorStats
+            , writingGoals                 = Map.empty
+            , statsPopoverOpen             = False
+            , goalInput                    = ""
+            , goalInputError               = Nothing
+            , cachedWritingStatsSource     = ""
+            , cachedWritingStats           = emptyWritingStats
             , canUndo                      = False
             , canRedo                      = False
             , metadataPanelOpen            = False
@@ -2448,6 +2490,12 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , mergeRequestSeq              = state.mergeRequestSeq + 1
     , editorSyncVersion            = state.editorSyncVersion + 1
     , editorStats                  = emptyEditorStats
+    , writingGoals                 = Map.empty
+    , statsPopoverOpen             = False
+    , goalInput                    = ""
+    , goalInputError               = Nothing
+    , cachedWritingStatsSource     = ""
+    , cachedWritingStats           = emptyWritingStats
     , canUndo                      = False
     , canRedo                      = False
     , metadataPanelOpen            = False
@@ -3224,8 +3272,11 @@ applyExtensionCommand exts targetExtId targetCmdId state =
                         let bodyUnchanged :: Bool
                             bodyUnchanged = res.nextBody == state.draft.body
 
+                            nextBodyText :: Text
+                            nextBodyText = toText res.nextBody
+
                             baseStats :: EditorStats
-                            baseStats = computeTextStats (toText res.nextBody)
+                            baseStats = computeTextStats nextBodyText
 
                             -- CodeMirror 6 および拡張 API の選択範囲は UTF-16 コード単位であり、
                             -- computeTextStats が LF 正規化後の UTF-16 長を charCount に算出しているため再利用する。
@@ -3242,15 +3293,22 @@ applyExtensionCommand exts targetExtId targetCmdId state =
                                         template :: EditorStats
                                         template = if bodyUnchanged then state.editorStats else baseStats
                                     in  template
-                                            { selectionStart = anchorU16
-                                            , selectionEnd   = headU16
+                                            { selectionStart     = anchorU16
+                                            , selectionEnd       = headU16
+                                            , selectedCodePoints = countCodePointsInUtf16Range nextBodyText anchorU16 headU16
                                             }
                                 Nothing
                                     | bodyUnchanged -> state.editorStats
-                                    | otherwise     -> baseStats
-                                        { selectionStart = min maxUtf16 state.editorStats.selectionStart
-                                        , selectionEnd   = min maxUtf16 state.editorStats.selectionEnd
-                                        }
+                                    | otherwise ->
+                                        let anchorU16 :: Int
+                                            anchorU16 = max 0 (min maxUtf16 state.editorStats.selectionStart)
+                                            headU16 :: Int
+                                            headU16 = max 0 (min maxUtf16 state.editorStats.selectionEnd)
+                                        in  baseStats
+                                                { selectionStart     = anchorU16
+                                                , selectionEnd       = headU16
+                                                , selectedCodePoints = countCodePointsInUtf16Range nextBodyText anchorU16 headU16
+                                                }
 
                             shouldSyncEditor :: Bool
                             shouldSyncEditor = not bodyUnchanged || isJust res.nextSelection
@@ -4613,6 +4671,7 @@ splitPreviewDebounceMs = 350
 requiresPendingBodyFlush :: ClientAction -> Bool
 requiresPendingBodyFlush action = case action of
     SaveCurrentDocument                           -> True
+    ToggleStatsPopover                            -> True
     EditorEventReceived EvtSaveShortcut           -> True
     EditorEventReceived EvtTogglePreview          -> True
     EditorEventReceived EvtRunExtensionShortcut{} -> True
@@ -4704,6 +4763,12 @@ mayAffectPreview action = case action of
     InsertLinkSnippet                     -> False
     CopyPreviewCode{}                     -> False
     PreviewCodeCopied{}                   -> False
+    ToggleStatsPopover                    -> False
+    CloseStatsPopover                     -> False
+    UpdateWritingGoalInput{}              -> False
+    ApplyWritingGoal                      -> False
+    SetWritingGoalPreset{}                -> False
+    ClearWritingGoal                      -> False
     OpenExportModal                       -> False
     CloseExportModal                      -> False
     SetExportTarget{}                     -> False
@@ -4763,6 +4828,65 @@ mayAffectPreview action = case action of
     UpdateMacroRenameInput{}              -> False
     CancelRenameMacroSlot                 -> False
     _                                     -> True
+
+-- | 現在選択中の文書に設定されている目標文字数を取得する。
+currentDocWritingGoal :: ClientState -> Maybe Int
+currentDocWritingGoal state =
+    state.selectedDocument >>= (\ doc -> Map.lookup doc.id state.writingGoals)
+
+-- | 執筆統計キャッシュの再計算が必要なアクションかを判定する。
+-- カーソル移動・デバウンス前ダーティ通知・検索ステータス・メタデータ入力などでは
+-- 詳細統計算出（ルビ除去・原稿用紙換算）を一切走らせない。
+mayAffectWritingStats :: ClientAction -> Bool
+mayAffectWritingStats action = case action of
+    EditorEventReceived EvtCursorMoved{}           -> False
+    EditorEventReceived EvtCursorPositionChanged{} -> False
+    EditorEventReceived EvtBodyDirty{}             -> False
+    EditorEventReceived EvtHistoryState{}          -> False
+    EditorEventReceived EvtSearchStatus{}          -> False
+    EditorEventReceived EvtOpenSearch{}            -> False
+    EditorEventReceived EvtCloseSearch             -> False
+    UpdateWritingGoalInput{}                       -> False
+    CloseStatsPopover                              -> False
+    UpdateDraftTitle{}                             -> False
+    UpdateDraftFolder{}                            -> False
+    SelectDraftFolderSuggestion{}                  -> False
+    UpdateDraftTags{}                              -> False
+    ToggleDraftTagSuggestion{}                     -> False
+    UpdateListSearchInput{}                        -> False
+    DismissError                                   -> False
+    DismissNotice                                  -> False
+    NoticeAutoDismissExpired{}                     -> False
+    PauseNoticeAutoDismiss                         -> False
+    ResumeNoticeAutoDismiss                        -> False
+    CopyPreviewCode{}                              -> False
+    PreviewCodeCopied{}                            -> False
+    FlushSplitPreview{}                            -> False
+    _                                              -> True
+
+-- | 執筆統計詳細ポップオーバー展開中または現在文書に目標文字数が設定されている場合のみ、
+-- 本文変更差分に応じて 'cachedWritingStats' を遅延再計算・メモ化する。
+syncWritingStatsCache :: ClientState -> ClientState
+syncWritingStatsCache state = case state.selectedDocument of
+    Nothing ->
+        if Txt.null state.cachedWritingStatsSource && state.cachedWritingStats == emptyWritingStats
+            then state
+            else state
+                { cachedWritingStatsSource = ""
+                , cachedWritingStats       = emptyWritingStats
+                }
+    Just _
+        | not state.statsPopoverOpen && isNothing (currentDocWritingGoal state) ->
+            state
+        | otherwise ->
+            let rawBody :: Text
+                rawBody = toText state.draft.body
+            in  if rawBody == state.cachedWritingStatsSource
+                    then state
+                    else state
+                        { cachedWritingStatsSource = rawBody
+                        , cachedWritingStats       = computeWritingStats rawBody
+                        }
 
 shouldCloseOverflowMenus :: ClientAction -> Bool
 shouldCloseOverflowMenus action = case action of
@@ -4886,6 +5010,12 @@ mayChangeSelectedDocument action = case action of
     CloseExportModal                          -> False
     CopyPreviewCode{}                         -> False
     PreviewCodeCopied{}                       -> False
+    ToggleStatsPopover                        -> False
+    CloseStatsPopover                         -> False
+    UpdateWritingGoalInput{}                  -> False
+    ApplyWritingGoal                          -> False
+    SetWritingGoalPreset{}                    -> False
+    ClearWritingGoal                          -> False
     SetExportTarget{}                         -> False
     SetExportBoutenOption{}                   -> False
     SetExportHtmlBoutenStyle{}                -> False
@@ -4952,7 +5082,26 @@ updateClient env action = do
                 sameAuthSession :: Bool
                 sameAuthSession = st0.authSessionSeq == stAfterDocCheck.authSessionSeq
             when (fmap (.id) stAfterDocCheck.selectedDocument /= fmap (.id) st0.selectedDocument) $
-                modify (\ s -> s { previewRenderLimit = defaultPreviewRenderLimit })
+                modify $ \ s ->
+                    let nextGoalTxt :: Text
+                        nextGoalTxt = maybe "" (Txt.pack . show) (currentDocWritingGoal s)
+                    in  s
+                            { previewRenderLimit = defaultPreviewRenderLimit
+                            , statsPopoverOpen   = False
+                            , goalInput          = nextGoalTxt
+                            , goalInputError     = Nothing
+                            }
+            when ( ( not (isEditorPaneVisible stAfterDocCheck)
+                        || hasBlockingModalOpen stAfterDocCheck
+                        || stAfterDocCheck.commandPaletteOpen
+                        || stAfterDocCheck.shortcutsModalOpen
+                        || stAfterDocCheck.exportModalOpen
+                        || stAfterDocCheck.headerMenuOpen
+                        || stAfterDocCheck.toolbarMenuOpen
+                   )
+                   && stAfterDocCheck.statsPopoverOpen
+                 ) $
+                modify (\ s -> s { statsPopoverOpen = False, goalInputError = Nothing })
             when (sameAuthSession && (docChangedOrLeft || enteredPreview)) $ do
                 when stAfterDocCheck.macroUiState.macroRecording $ do
                     modify (\ s -> s { macroUiState = s.macroUiState { macroRecording = False, macroStepCount = 0 } })
@@ -4983,6 +5132,7 @@ updateClient env action = do
                             pure (FlushSplitPreview nextSeq)
                 _ ->
                     when (mayAffectPreview action) (modify syncPreviewCache)
+            when (mayAffectWritingStats action) (modify syncWritingStatsCache)
     stFinal <- get
     let shouldClearShortcutEditor :: Bool
         shouldClearShortcutEditor =
@@ -6361,6 +6511,7 @@ updateClientCore env action = case action of
                                         , confirmPermanentDelete   = if s.confirmPermanentDelete == Just docId then Nothing else s.confirmPermanentDelete
                                         , storedDrafts             = nextStoredDrafts
                                         , cursorPositions          = maybe s.cursorPositions (\ uid -> renameCursorPositionInMap uid docId doc.id s.cursorPositions) (currentUserId s)
+                                        , writingGoals             = renameWritingGoalInMap docId doc.id s.writingGoals
                                         , pendingSaves             = Map.delete docId (Map.delete doc.id s.pendingSaves)
                                         , cachedDocuments          = Map.delete docId s.cachedDocuments
                                         , cachedDocSummaries       = Map.delete docId s.cachedDocSummaries
@@ -6393,6 +6544,9 @@ updateClientCore env action = case action of
                                 for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                                 when (fmap (.id) stBefore.selectedDocument == Just docId) $
                                     env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id))
+                            when (Map.member docId stBefore.writingGoals && docId /= doc.id) $ do
+                                modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+                                persistCurrentUserPrefs
                             when (fmap (.id) stAfter.selectedDocument == Just doc.id && isShowingDocumentUrl stAfter) $
                                 syncBrowserUrl HistoryReplace (RouteDocument doc.id)
                             when wasSelectedBefore syncLocalDraftForCurrentState
@@ -6406,6 +6560,10 @@ updateClientCore env action = case action of
                                             if idChanged
                                                 then maybe base.cursorPositions (\ uid -> renameCursorPositionInMap uid docId doc.id base.cursorPositions) (currentUserId base)
                                                 else base.cursorPositions
+                                        , writingGoals             =
+                                            if idChanged
+                                                then renameWritingGoalInMap docId doc.id base.writingGoals
+                                                else base.writingGoals
                                         , cachedDocuments          = if idChanged then Map.delete docId base.cachedDocuments else base.cachedDocuments
                                         , cachedDocSummaries       = if idChanged then Map.delete docId base.cachedDocSummaries else base.cachedDocSummaries
                                         , syncConflicts            = Map.delete docId (Map.delete doc.id base.syncConflicts)
@@ -6439,6 +6597,9 @@ updateClientCore env action = case action of
                                         env.draftStorage.deleteStoredDraft uid docId
                                         env.offlineStore.renameCursorPosition uid docId doc.id
                                 for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
+                            when (idChanged && Map.member docId stBefore.writingGoals) $ do
+                                modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+                                persistCurrentUserPrefs
                             if fmap (.id) stAfter.selectedDocument == Just doc.id
                                 then do
                                     when idChanged $ do
@@ -6963,7 +7124,11 @@ updateClientCore env action = case action of
                         , conflictWriteRollbacks   = Map.delete docId s.conflictWriteRollbacks
                         , orphanedDrafts           = Map.delete docId s.orphanedDrafts
                         , cursorPositions          = Map.delete docId s.cursorPositions
+                        , writingGoals             = Map.delete docId s.writingGoals
                         }
+                    when (Map.member docId stBefore.writingGoals) $ do
+                        modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+                        persistCurrentUserPrefs
                     for_ (currentUserId stBefore) $ \ uid -> do
                         io_ (env.offlineStore.deleteCachedDocument uid docId)
                         io_ (env.offlineStore.deletePendingSave uid docId)
@@ -7061,11 +7226,19 @@ updateClientCore env action = case action of
                         sanitizedShortcuts :: CustomShortcutMap
                         sanitizedShortcuts =
                             sanitizeCustomShortcuts s.shortcutPlatform knownCmdKeys loadedPrefs.customShortcuts
+
+                        sanitizedGoals :: Map DocumentId Int
+                        sanitizedGoals = sanitizeWritingGoalsMap loadedPrefs.writingGoals
                     in  s
                             { enabledExtensions = Set.intersection loadedPrefs.enabledIds allCatalogIds
                             , extensionParams   = sanitizedParams
                             , customShortcuts   = sanitizedShortcuts
                             , macroStore        = sanitizeMacroStore loadedPrefs.keyboardMacros
+                            , writingGoals      = sanitizedGoals
+                            , goalInput         =
+                                if s.statsPopoverOpen
+                                    then s.goalInput
+                                    else maybe "" (Txt.pack . show) (s.selectedDocument >>= (\ doc -> Map.lookup doc.id sanitizedGoals))
                             , shortcutEditor    = s.shortcutEditor { pendingConflict = Nothing }
                             }
                 syncEditorShortcuts
@@ -7459,7 +7632,11 @@ updateClientCore env action = case action of
                                             , syncConflicts          = Map.delete did base.syncConflicts
                                             , conflictWriteRollbacks = Map.delete did base.conflictWriteRollbacks
                                             , cursorPositions        = Map.delete did base.cursorPositions
+                                            , writingGoals           = Map.delete did base.writingGoals
                                             }
+                                when (Map.member did st.writingGoals) $ do
+                                    modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+                                    persistCurrentUserPrefs
                                 for_ (currentUserId st) $ \ uid -> do
                                     io_ (env.offlineStore.deleteCachedDocument uid did)
                                     io_ (env.offlineStore.deletePendingSave uid did)
@@ -7770,6 +7947,71 @@ updateClientCore env action = case action of
             }
     PreviewCodeCopied (Left errTxt) ->
         modify (\ s -> s { lastError = Just (env.messages.errCopyFailedPrefix <> errTxt) })
+    ToggleStatsPopover -> do
+        st <- get
+        when (isJust st.selectedDocument && isEditorPaneVisible st) $ do
+            let opening :: Bool
+                opening = not st.statsPopoverOpen
+                nextGoalTxt :: Text
+                nextGoalTxt = maybe "" (Txt.pack . show) (currentDocWritingGoal st)
+            modify $ \ s -> s
+                { statsPopoverOpen = opening
+                , goalInput        = if opening then nextGoalTxt else s.goalInput
+                , goalInputError   = Nothing
+                , headerMenuOpen   = False
+                , toolbarMenuOpen  = False
+                }
+    CloseStatsPopover ->
+        modify (\ s -> s { statsPopoverOpen = False, goalInputError = Nothing })
+    UpdateWritingGoalInput rawTxt ->
+        modify (\ s -> s { goalInput = rawTxt, goalInputError = Nothing })
+    ApplyWritingGoal -> do
+        st <- get
+        case st.selectedDocument of
+            Nothing -> pure ()
+            Just doc -> case parseWritingGoalInput st.goalInput of
+                Nothing ->
+                    modify (\ s -> s { goalInputError = Just env.messages.writingStatsUi.statsGoalInvalidError })
+                Just Nothing -> do
+                    modify $ \ s -> s
+                        { writingGoals         = Map.delete doc.id s.writingGoals
+                        , goalInput            = ""
+                        , goalInputError       = Nothing
+                        , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                        }
+                    persistCurrentUserPrefs
+                Just (Just validGoal) -> do
+                    modify $ \ s -> s
+                        { writingGoals         = upsertWritingGoal doc.id validGoal s.writingGoals
+                        , goalInput            = Txt.pack (show validGoal)
+                        , goalInputError       = Nothing
+                        , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                        }
+                    persistCurrentUserPrefs
+    SetWritingGoalPreset presetVal -> do
+        st <- get
+        case (st.selectedDocument, sanitizeWritingGoal presetVal) of
+            (Just doc, Just validGoal) -> do
+                modify $ \ s -> s
+                    { writingGoals         = upsertWritingGoal doc.id validGoal s.writingGoals
+                    , goalInput            = Txt.pack (show validGoal)
+                    , goalInputError       = Nothing
+                    , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                    }
+                persistCurrentUserPrefs
+            _ -> pure ()
+    ClearWritingGoal -> do
+        st <- get
+        case st.selectedDocument of
+            Nothing -> pure ()
+            Just doc -> do
+                modify $ \ s -> s
+                    { writingGoals         = Map.delete doc.id s.writingGoals
+                    , goalInput            = ""
+                    , goalInputError       = Nothing
+                    , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                    }
+                persistCurrentUserPrefs
     OpenExportModal ->
         modify $ \ s ->
             if isJust s.selectedDocument
@@ -8492,6 +8734,7 @@ updateClientCore env action = case action of
                             { selectedDocument         = promotedDoc
                             , storedDrafts             = nextStoredDrafts
                             , cursorPositions          = maybe s.cursorPositions (\ oldId -> renameCursorPositionInMap uid oldId newDocId s.cursorPositions) mOldId
+                            , writingGoals             = maybe s.writingGoals (\ oldId -> renameWritingGoalInMap oldId newDocId s.writingGoals) mOldId
                             , cachedDocuments          = maybe id Map.delete mOldId s.cachedDocuments
                             , cachedDocSummaries       = maybe id Map.delete mOldId s.cachedDocSummaries
                             , pendingSaves             = maybe id Map.delete mOldId (Map.delete newDocId s.pendingSaves)
@@ -8604,6 +8847,7 @@ updateClientCore env action = case action of
                             , storedDrafts             = if isDirtySelected then s.storedDrafts else Map.delete docId s.storedDrafts
                             , orphanedDrafts           = if isPermanent then Map.delete docId s.orphanedDrafts else s.orphanedDrafts
                             , cursorPositions          = if isPermanent then Map.delete docId s.cursorPositions else s.cursorPositions
+                            , writingGoals             = if isPermanent then Map.delete docId s.writingGoals else s.writingGoals
                             , cachedDocuments          = nextCachedDocs
                             , cachedDocSummaries       = nextCachedSummaries
                             , selectedDocument         = nextSelectedDoc
@@ -8691,6 +8935,7 @@ updateClientCore env action = case action of
                             , draft               = emptyEditorDraft
                             , editorStats         = emptyEditorStats
                             , cursorPositions     = Map.delete docId s.cursorPositions
+                            , writingGoals        = Map.delete docId s.writingGoals
                             , extensionsPanelOpen = False
                             , mobilePane          = PaneList
                             }
@@ -8972,6 +9217,10 @@ updateClientCore env action = case action of
                                     if idChanged
                                         then maybe s.cursorPositions (\ uid -> renameCursorPositionInMap uid docId doc.id s.cursorPositions) (currentUserId s)
                                         else s.cursorPositions
+                                , writingGoals       =
+                                    if idChanged
+                                        then renameWritingGoalInMap docId doc.id s.writingGoals
+                                        else s.writingGoals
                                 , syncConflicts      = nextConflicts
                                 , documentSummaries  = nextSummaries
                                 , selectedDocument   = if isSameSelected then Just doc else s.selectedDocument
@@ -8999,6 +9248,9 @@ updateClientCore env action = case action of
                                 }
                                 & (if Map.null nextPending then setAutoDismissNotice env.messages.noticeSyncCompleted else id)
                     cacheDocumentLocally doc
+                    when (idChanged && Map.member docId stBefore.writingGoals) $ do
+                        modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+                        persistCurrentUserPrefs
                     stPostSync <- get
                     let mMigratedDraft :: Maybe StoredDraft
                         mMigratedDraft =
@@ -10599,9 +10851,13 @@ updateClientCore env action = case action of
                         Just sd | sd.docId == docId -> Nothing
                         other                       -> other
                     , mobilePane         = if wasSelected then PaneList else s.mobilePane
+                    , writingGoals       = Map.delete docId s.writingGoals
                     , lastError          = Nothing
                     }
                     & setAutoDismissNotice env.messages.noticeLocalDocDiscarded
+        when (Map.member docId stBefore.writingGoals) $ do
+            modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+            persistCurrentUserPrefs
         for_ (currentUserId stBefore) $ \ uid ->
             io_ $ do
                 env.offlineStore.deleteCachedDocument uid docId
@@ -10654,6 +10910,7 @@ updateClientCore env action = case action of
                     , commandParams   = stNow.extensionParams
                     , customShortcuts = stNow.customShortcuts
                     , keyboardMacros  = stNow.macroStore
+                    , writingGoals    = sanitizeWritingGoalsMap stNow.writingGoals
                     }
             io_ $ do
                 env.offlineStore.putUserExtensionPrefs uid prefs
@@ -12234,6 +12491,12 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , mergeRequestSeq              = state.mergeRequestSeq + 1
     , editorSyncVersion            = state.editorSyncVersion + 1
     , editorStats                  = emptyEditorStats
+    , writingGoals                 = Map.empty
+    , statsPopoverOpen             = False
+    , goalInput                    = ""
+    , goalInputError               = Nothing
+    , cachedWritingStatsSource     = ""
+    , cachedWritingStats           = emptyWritingStats
     , canUndo                      = False
     , canRedo                      = False
     , metadataPanelOpen            = False
@@ -12352,6 +12615,12 @@ resetWorkspaceForAuthenticated session mNotice state =
     , mergeRequestSeq              = state.mergeRequestSeq + 1
     , editorSyncVersion            = state.editorSyncVersion + 1
     , editorStats                  = emptyEditorStats
+    , writingGoals                 = Map.empty
+    , statsPopoverOpen             = False
+    , goalInput                    = ""
+    , goalInputError               = Nothing
+    , cachedWritingStatsSource     = ""
+    , cachedWritingStats           = emptyWritingStats
     , canUndo                      = False
     , canRedo                      = False
     , metadataPanelOpen            = False
@@ -12564,20 +12833,25 @@ normalizeViewMode FormatMarkdown  mode = mode
 
 clearSelectedDocumentState :: ClientState -> ClientState
 clearSelectedDocumentState s = clearDirtyFlags s
-    { selectedDocument    = Nothing
-    , draft               = emptyEditorDraft
-    , editorStats         = emptyEditorStats
-    , canUndo             = False
-    , canRedo             = False
-    , draftSyncState      = DraftSyncIdle
-    , restoredDraftDocId  = Nothing
-    , staleDraftPrompt    = Nothing
-    , revisionHistory     = resetRevisionHistory s.revisionHistory
-    , extensionsPanelOpen = False
-    , commandPaletteOpen  = False
-    , commandPaletteQuery = ""
-    , exportModalOpen     = False
-    , searchPanel         = emptySearchPanelState
+    { selectedDocument         = Nothing
+    , draft                    = emptyEditorDraft
+    , editorStats              = emptyEditorStats
+    , canUndo                  = False
+    , canRedo                  = False
+    , draftSyncState           = DraftSyncIdle
+    , restoredDraftDocId       = Nothing
+    , staleDraftPrompt         = Nothing
+    , revisionHistory          = resetRevisionHistory s.revisionHistory
+    , extensionsPanelOpen      = False
+    , commandPaletteOpen       = False
+    , commandPaletteQuery      = ""
+    , exportModalOpen          = False
+    , searchPanel              = emptySearchPanelState
+    , statsPopoverOpen         = False
+    , goalInput                = ""
+    , goalInputError           = Nothing
+    , cachedWritingStatsSource = ""
+    , cachedWritingStats       = emptyWritingStats
     }
 
 -- | 一覧取得・オフラインキャッシュ反映時に上書き消去すべきでないルーティング／ディープリンク由来エラーかを判定する。

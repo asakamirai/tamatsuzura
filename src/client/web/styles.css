@@ -7294,6 +7294,7 @@ body {
   .tt-truncate-bar,
   .tt-md-code-copy-btn,
   .tt-md-code-header-nolang,
+  .tt-stats-popover-layer,
   #tt-sw-update-banner,
   .cm-gutters,
   .cm-cursor,
@@ -7412,5 +7413,366 @@ body {
   .tt-md-preview img {
     break-inside: avoid;
     page-break-inside: avoid;
+  }
+}
+
+/* ============================================================================
+ * M46 Phase 1: Writing Statistics Trigger, Detail Popover & Goal Progress
+ * ============================================================================ */
+
+.tt-stats-trigger-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 0.3rem;
+  margin: 0;
+  padding: 0.04rem 0.18rem;
+  min-height: 0;
+  border: none;
+  border-bottom: 1px dotted var(--tt-border);
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.tt-stats-trigger-btn:hover,
+.tt-stats-trigger-open {
+  background: var(--tt-surface-muted);
+  border-bottom-color: var(--tt-primary-text);
+}
+
+.tt-stats-trigger-btn:focus-visible {
+  outline: 2px solid var(--tt-primary-text);
+  outline-offset: 1px;
+}
+
+.tt-status-selection {
+  color: var(--tt-primary-text);
+  font-weight: 600;
+}
+
+.tt-status-goal {
+  padding: 0 0.28rem;
+  border-radius: 999px;
+  background: var(--tt-primary-soft);
+  color: var(--tt-primary-text);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.tt-status-goal-done {
+  background: var(--tt-ok-bg);
+  color: var(--tt-ok-text);
+}
+
+.tt-stats-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 44;
+  background: transparent;
+}
+
+.tt-stats-popover {
+  position: fixed;
+  left: 0.75rem;
+  bottom: 2.9rem;
+  z-index: 46;
+  width: min(340px, calc(100vw - 1.5rem));
+  max-height: min(72dvh, calc(var(--tt-viewport-height, 100dvh) - 6.5rem), 460px);
+  overflow-y: auto;
+  padding: 0.75rem 0.85rem;
+  background: var(--tt-surface);
+  color: var(--tt-text);
+  border: 1px solid var(--tt-border);
+  border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+}
+
+.tt-editor-shell-bottom .tt-stats-popover {
+  bottom: calc(5.8rem + env(safe-area-inset-bottom, 0px));
+  max-height: min(68dvh, calc(var(--tt-viewport-height, 100dvh) - 8rem), 460px);
+}
+
+:root[data-layout-density="standard"] .tt-editor-shell-bottom .tt-stats-popover {
+  bottom: calc(7.5rem + env(safe-area-inset-bottom, 0px));
+  max-height: min(64dvh, calc(var(--tt-viewport-height, 100dvh) - 9.5rem), 460px);
+}
+
+.tt-stats-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.55rem;
+}
+
+.tt-stats-popover-title {
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: var(--tt-text);
+}
+
+.tt-stats-close-btn {
+  min-width: 28px;
+  padding: 0.1rem 0.45rem;
+  font-size: 1rem;
+  line-height: 1;
+}
+
+.tt-stats-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  margin: 0;
+  padding: 0;
+}
+
+.tt-stats-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.22rem 0.35rem;
+  border-radius: 6px;
+  font-size: 0.82rem;
+}
+
+.tt-stats-row-selection {
+  background: var(--tt-primary-soft);
+  color: var(--tt-primary-text);
+  font-weight: 600;
+}
+
+.tt-stats-row-emphasis {
+  background: var(--tt-surface-subtle);
+  font-weight: 600;
+}
+
+.tt-stats-term {
+  margin: 0;
+  color: var(--tt-muted);
+  font-size: 0.78rem;
+}
+
+.tt-stats-row-selection .tt-stats-term,
+.tt-stats-row-emphasis .tt-stats-term {
+  color: inherit;
+}
+
+.tt-stats-val {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.tt-stats-goal-section {
+  margin-top: 0.65rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--tt-border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.42rem;
+}
+
+.tt-stats-goal-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.25rem 0.5rem;
+}
+
+.tt-stats-goal-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--tt-text);
+}
+
+.tt-stats-goal-basis {
+  font-size: 0.7rem;
+  color: var(--tt-muted);
+}
+
+.tt-stats-goal-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.tt-stats-goal-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.tt-stats-goal-achieved {
+  padding: 0.05rem 0.38rem;
+  border-radius: 999px;
+  background: var(--tt-ok-bg);
+  color: var(--tt-ok-text);
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
+.tt-stats-goal-progress {
+  width: 100%;
+  height: 8px;
+  border: none;
+  border-radius: 999px;
+  overflow: hidden;
+  appearance: none;
+  background: var(--tt-surface-muted);
+  accent-color: var(--tt-primary);
+}
+
+.tt-stats-goal-progress::-webkit-progress-bar {
+  background: var(--tt-surface-muted);
+  border-radius: 999px;
+}
+
+.tt-stats-goal-progress::-webkit-progress-value {
+  background: var(--tt-primary);
+  border-radius: 999px;
+}
+
+.tt-stats-goal-progress::-moz-progress-bar {
+  background: var(--tt-primary);
+  border-radius: 999px;
+}
+
+.tt-stats-goal-progress-done {
+  accent-color: var(--tt-ok-text);
+}
+
+.tt-stats-goal-progress-done::-webkit-progress-value {
+  background: var(--tt-ok-text);
+}
+
+.tt-stats-goal-progress-done::-moz-progress-bar {
+  background: var(--tt-ok-text);
+}
+
+.tt-stats-goal-form {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.tt-stats-goal-input {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0.24rem 0.5rem;
+  font-size: 0.82rem;
+}
+
+.tt-stats-goal-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
+.tt-stats-preset-btn {
+  font-variant-numeric: tabular-nums;
+}
+
+.tt-stats-goal-error {
+  margin: 0;
+  font-size: 0.74rem;
+}
+
+/* M46 3-tier compact responsive rules */
+@media (pointer: coarse) {
+  .tt-stats-popover .tt-stats-goal-input,
+  .tt-stats-popover .tt-btn {
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 899px) {
+  .tt-stats-popover {
+    left: 0.5rem;
+    right: 0.5rem;
+    width: auto;
+    max-width: calc(100vw - 1rem);
+  }
+
+  :root[data-layout-density="standard"] .tt-stats-popover .tt-stats-goal-input,
+  :root[data-layout-density="standard"] .tt-stats-popover .tt-btn {
+    min-height: 44px;
+  }
+}
+
+:root[data-layout-density="compact"] .tt-stats-popover {
+  padding: 0.55rem 0.65rem;
+}
+
+:root[data-layout-density="compact"] .tt-stats-popover .tt-stats-row {
+  padding: 0.16rem 0.28rem;
+  font-size: 0.76rem;
+}
+
+:root[data-layout-density="compact"] .tt-stats-popover .tt-stats-goal-input {
+  min-height: 28px;
+  min-width: 0;
+  padding: 0.16rem 0.45rem;
+  font-size: 0.74rem;
+}
+
+:root[data-layout-density="compact"] .tt-stats-popover .tt-btn {
+  min-height: 28px;
+  min-width: auto;
+  padding: 0.16rem 0.45rem;
+  font-size: 0.74rem;
+}
+
+:root[data-layout-density="compact"] .tt-stats-popover .tt-stats-close-btn {
+  min-width: 28px;
+}
+
+@media (max-width: 600px) {
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-stats-popover {
+    padding: 0.55rem 0.65rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-stats-popover .tt-stats-row {
+    padding: 0.16rem 0.28rem;
+    font-size: 0.76rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-stats-popover .tt-stats-goal-input {
+    min-height: 28px;
+    min-width: 0;
+    padding: 0.16rem 0.45rem;
+    font-size: 0.74rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-stats-popover .tt-btn {
+    min-height: 28px;
+    min-width: auto;
+    padding: 0.16rem 0.45rem;
+    font-size: 0.74rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-stats-popover .tt-stats-close-btn {
+    min-width: 28px;
+  }
+}
+
+@media (max-width: 359px) {
+  :root:is([data-layout-density="auto"], [data-layout-density="compact"], :not([data-layout-density])) .tt-stats-popover {
+    left: 0.35rem;
+    right: 0.35rem;
+    max-width: calc(100vw - 0.7rem);
+    padding: 0.48rem 0.55rem;
   }
 }

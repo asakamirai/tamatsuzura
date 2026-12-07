@@ -630,6 +630,23 @@ function initMobileViewportAndFocusBridge() {
           return;
         }
       }
+      if (event.key === "Escape" && shouldCloseStatsPopoverOnEscape(event, document)) {
+        const closeBtn = document.querySelector('.tt-stats-popover [data-stats-popover-close="true"]:not(:disabled)');
+        const triggerBtn = document.querySelector(".tt-stats-trigger-btn");
+        if (closeBtn && typeof closeBtn.click === "function") {
+          event.preventDefault();
+          event.stopPropagation();
+          closeBtn.click();
+          if (triggerBtn && typeof triggerBtn.focus === "function" && typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => {
+              if (triggerBtn.isConnected) {
+                triggerBtn.focus();
+              }
+            });
+          }
+          return;
+        }
+      }
       if (event.key === "Escape" && shouldCloseOverflowMenuOnEscape(event, document)) {
         const openPanel = document.querySelector(".tt-overflow-panel.tt-overflow-open");
         const wrap = openPanel && typeof openPanel.closest === "function"
@@ -3317,6 +3334,32 @@ function defaultIsToastInteracted() {
   return isToastHovered() || isToastFocused();
 }
 
+function shouldCloseStatsPopoverOnEscape(
+  event,
+  rootDoc = typeof document !== "undefined" ? document : null
+) {
+  if (
+    !event ||
+    !rootDoc ||
+    event.key !== "Escape" ||
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.keyCode === 229
+  ) {
+    return false;
+  }
+  if (typeof rootDoc.querySelector !== "function") {
+    return false;
+  }
+  if (
+    rootDoc.querySelector(".tt-modal-backdrop") ||
+    rootDoc.querySelector('[data-shortcut-recording="true"]')
+  ) {
+    return false;
+  }
+  return Boolean(rootDoc.querySelector(".tt-stats-popover"));
+}
+
 function shouldCloseOverflowMenuOnEscape(
   event,
   rootDoc = typeof document !== "undefined" ? document : null
@@ -3373,7 +3416,8 @@ function shouldDismissToastOnEscape(
   if (
     rootDoc.querySelector(".tt-modal-backdrop") ||
     rootDoc.querySelector(".tt-search-panel") ||
-    rootDoc.querySelector(".tt-overflow-panel.tt-overflow-open")
+    rootDoc.querySelector(".tt-overflow-panel.tt-overflow-open") ||
+    rootDoc.querySelector(".tt-stats-popover")
   ) {
     return false;
   }
@@ -3754,6 +3798,7 @@ export {
   readServiceWorkerStatusObject,
   resetSharedDbStateForTest,
   shouldCloseOverflowMenuOnEscape,
+  shouldCloseStatsPopoverOnEscape,
   shouldDismissToastOnEscape,
   upgradeTamatsuzuraDb,
 };

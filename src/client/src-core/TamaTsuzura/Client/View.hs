@@ -65,6 +65,7 @@ import           TamaTsuzura.Client.App
     , buildTagSuggestionItems
     , compareClientAndServerVersion
     , currentAuthSession
+    , currentDocWritingGoal
     , defaultRevBodyDisplayLimit
     , hasActiveFilters
     , isAccountSettingsBusy
@@ -81,6 +82,8 @@ import           TamaTsuzura.Client.EditorBridge
     , HeadingLevel(..)
     , InlineFormatKind(..)
     , ListFormatKind(..)
+    , WritingStats(..)
+    , computeGoalProgressPercent
     )
 import           TamaTsuzura.Client.Ffi
     ( ClientBuildInfo(..)
@@ -97,6 +100,7 @@ import           TamaTsuzura.Client.I18n
     , ShortcutUiMessages(..)
     , UiMessages(..)
     , VersionUiMessages(..)
+    , WritingStatsMessages(..)
     , formatDocumentFormat
     , formatExtensionCategory
     , localizeCommandDescription
@@ -1508,6 +1512,7 @@ viewActiveEditor msgs state doc
                 [ mdHelperBarSlot
                 , viewEditorToolbar msgs state doc
                 ]
+            , viewWritingStatsPopover msgs state
             ]
     | otherwise =
         H.div_ [ HP.class_ (ms shellClass) ]
@@ -1521,6 +1526,7 @@ viewActiveEditor msgs state doc
             , mdHelperBarSlot
             , viewEditorWorkspace msgs state
             , viewEditorStatusBar msgs state readOnly
+            , viewWritingStatsPopover msgs state
             ]
   where
     readOnly :: Bool
@@ -2942,8 +2948,26 @@ viewEditorStatusBar msgs state readOnly =
                 <> revisionBadge
                 <> [ H.span_ [ HP.class_ "tt-status-metric" ]
                         [ text (ms (showInt stats.lineCount <> msgs.statsLinesUnit)) ]
-                   , H.span_ [ HP.class_ "tt-status-metric" ]
-                        [ text (ms (showInt stats.charCount <> msgs.statsCharsUnit)) ]
+                   , H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ (ms statsTriggerClass)
+                        , HP.aria_ "label" (ms statsTriggerAria)
+                        , HP.aria_ "haspopup" "dialog"
+                        , HP.aria_ "controls" "tt-stats-popover"
+                        , HP.aria_ "expanded" (if state.statsPopoverOpen then "true" else "false")
+                        , HP.title_ (ms statsUi.statsDetailButtonAria)
+                        , textProp "data-keep-editor-focus" "true"
+                        , HE.onClick ToggleStatsPopover
+                        ]
+                        ( [ H.span_ [ HP.class_ "tt-status-metric tt-status-chars" ]
+                                [ text (ms charsMetricText) ]
+                          ]
+                            <> [ H.span_ [ HP.class_ "tt-status-metric tt-status-selection" ]
+                                    [ text (ms selectionMetricText) ]
+                               | stats.selectedCodePoints > 0
+                               ]
+                            <> goalStatusPill
+                        )
                    , H.span_
                         [ HP.class_ "tt-status-metric tt-status-cursor"
                         , HP.title_ (ms cursorFullText)
@@ -2960,8 +2984,60 @@ viewEditorStatusBar msgs state readOnly =
     stats :: EditorStats
     stats = state.editorStats
 
+    statsUi :: WritingStatsMessages
+    statsUi = msgs.writingStatsUi
+
     showInt :: Int -> Text
     showInt = Txt.pack . show
+
+    statsTriggerClass :: Text
+    statsTriggerClass =
+        if state.statsPopoverOpen
+            then "tt-stats-trigger-btn tt-stats-trigger-open"
+            else "tt-stats-trigger-btn"
+
+    charsMetricText :: Text
+    charsMetricText = showInt stats.codePointCount <> msgs.statsCharsUnit
+
+    selectionMetricText :: Text
+    selectionMetricText = statsUi.statsSelectionPrefix <> " " <> showInt stats.selectedCodePoints
+
+    mGoalPillInfo :: Maybe (Text, Text)
+    mGoalPillInfo = case currentDocWritingGoal state of
+        Nothing -> Nothing
+        Just goalChars ->
+            let pct :: Int
+                pct = computeGoalProgressPercent state.cachedWritingStats.netBodyChars goalChars
+                achieved :: Bool
+                achieved = pct >= 100
+                pillClass :: Text
+                pillClass =
+                    if achieved
+                        then "tt-status-metric tt-status-goal tt-status-goal-done"
+                        else "tt-status-metric tt-status-goal"
+                pillText :: Text
+                pillText =
+                    if achieved
+                        then showInt pct <> "% " <> statsUi.statsGoalAchieved
+                        else showInt pct <> "%"
+            in  Just (pillClass, pillText)
+
+    statsTriggerAria :: Text
+    statsTriggerAria =
+        let visibleParts :: [Text]
+            visibleParts =
+                [ charsMetricText ]
+                    <> [ selectionMetricText | stats.selectedCodePoints > 0 ]
+                    <> [ pillText | Just (_, pillText) <- [mGoalPillInfo] ]
+        in  Txt.intercalate " " visibleParts <> "（" <> statsUi.statsDetailButtonAria <> "）"
+
+    goalStatusPill :: [View () () ClientState ClientAction]
+    goalStatusPill = case mGoalPillInfo of
+        Nothing -> []
+        Just (pillClass, pillText) ->
+            [ H.span_ [ HP.class_ (ms pillClass) ]
+                [ text (ms pillText) ]
+            ]
 
     cursorCoordText :: Text
     cursorCoordText = showInt stats.cursorLine <> ":" <> showInt stats.cursorCol
@@ -3033,6 +3109,207 @@ viewEditorStatusBar msgs state readOnly =
                     ]
                     [ text (ms msgs.draftStateFailed) ]
                 ]
+
+viewWritingStatsPopover :: UiMessages -> ClientState -> View () () ClientState ClientAction
+viewWritingStatsPopover msgs state
+    | not state.statsPopoverOpen = H.div_ [ HP.class_ "tt-slot-empty" ] []
+    | otherwise =
+        H.div_ [ HP.class_ "tt-stats-popover-layer" ]
+            [ H.div_
+                [ HP.class_ "tt-stats-backdrop"
+                , HE.onClick CloseStatsPopover
+                ]
+                []
+            , H.section_
+                [ HP.id_ "tt-stats-popover"
+                , HP.class_ "tt-stats-popover"
+                , HP.role_ "dialog"
+                , HP.aria_ "label" (ms ui.statsPopoverTitle)
+                ]
+                [ H.div_ [ HP.class_ "tt-stats-popover-head" ]
+                    [ H.h3_ [ HP.class_ "tt-stats-popover-title" ]
+                        [ text (ms ui.statsPopoverTitle) ]
+                    , H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-stats-close-btn"
+                        , HP.aria_ "label" (ms ui.statsCloseAria)
+                        , HP.title_ (ms ui.statsCloseAria)
+                        , textProp "data-stats-popover-close" "true"
+                        , HE.onClick CloseStatsPopover
+                        ]
+                        [ text "×" ]
+                    ]
+                , H.dl_ [ HP.class_ "tt-stats-grid" ]
+                    ( [ statRow "tt-stats-row tt-stats-row-selection" ui.statsRowSelection (formatCount stats.selectedCodePoints <> msgs.statsCharsUnit)
+                      | stats.selectedCodePoints > 0
+                      ]
+                        <> [ statRow "tt-stats-row" ui.statsRowTotalChars (formatCount wStats.totalCodePoints <> msgs.statsCharsUnit)
+                           , statRow "tt-stats-row" ui.statsRowNoSpaceChars (formatCount wStats.nonWhitespaceChars <> msgs.statsCharsUnit)
+                           , statRow "tt-stats-row tt-stats-row-emphasis" ui.statsRowNetBodyChars (formatCount wStats.netBodyChars <> msgs.statsCharsUnit)
+                           , statRow "tt-stats-row" ui.statsRowManuscript400 manuscriptLabel
+                           , statRow "tt-stats-row" ui.statsRowReadingTime readingTimeLabel
+                           ]
+                    )
+                , H.div_ [ HP.class_ "tt-stats-goal-section" ]
+                    ( [ H.div_ [ HP.class_ "tt-stats-goal-head" ]
+                            [ H.label_ [ HP.class_ "tt-stats-goal-label", HP.for_ "tt-stats-goal-input" ]
+                                [ text (ms ui.statsGoalLabel) ]
+                            , H.span_ [ HP.class_ "tt-stats-goal-basis" ]
+                                [ text (ms ui.statsGoalBasisNote) ]
+                            ]
+                      ]
+                        <> goalProgressView
+                        <> [ H.form_
+                                [ HP.class_ "tt-stats-goal-form"
+                                , HE.onSubmit ApplyWritingGoal
+                                ]
+                                ( [ H.input_
+                                        ( [ HP.id_ "tt-stats-goal-input"
+                                          , HP.type_ "text"
+                                          , textProp "inputmode" "numeric"
+                                          , HP.class_ "tt-input tt-stats-goal-input"
+                                          , HP.placeholder_ (ms ui.statsGoalPlaceholder)
+                                          , HP.value_ (ms state.goalInput)
+                                          , HE.onInput (UpdateWritingGoalInput . fromMisoString)
+                                          ]
+                                            <> [ HP.aria_ "invalid" "true"
+                                               | isJust state.goalInputError
+                                               ]
+                                            <> [ HP.aria_ "describedby" "tt-stats-goal-error"
+                                               | isJust state.goalInputError
+                                               ]
+                                        )
+                                  , H.button_
+                                        [ HP.type_ "submit"
+                                        , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
+                                        ]
+                                        [ text (ms ui.statsGoalApply) ]
+                                  ]
+                                    <> [ H.button_
+                                            [ HP.type_ "button"
+                                            , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
+                                            , HE.onClick ClearWritingGoal
+                                            ]
+                                            [ text (ms ui.statsGoalClear) ]
+                                       | isJust mGoal
+                                       ]
+                                )
+                           , H.div_ [ HP.class_ "tt-stats-goal-presets" ]
+                                (map presetBtn [2000, 5000, 10000])
+                           ]
+                        <> [ H.p_
+                                [ HP.id_ "tt-stats-goal-error"
+                                , HP.class_ "tt-field-error tt-stats-goal-error"
+                                , HP.role_ "alert"
+                                ]
+                                [ text (ms errTxt) ]
+                           | Just errTxt <- [state.goalInputError]
+                           ]
+                    )
+                ]
+            ]
+  where
+    ui :: WritingStatsMessages
+    ui = msgs.writingStatsUi
+
+    stats :: EditorStats
+    stats = state.editorStats
+
+    wStats :: WritingStats
+    wStats = state.cachedWritingStats
+
+    mGoal :: Maybe Int
+    mGoal = currentDocWritingGoal state
+
+    statRow :: Text -> Text -> Text -> View () () ClientState ClientAction
+    statRow rowCls labelTxt valueTxt =
+        H.div_ [ HP.class_ (ms rowCls) ]
+            [ H.dt_ [ HP.class_ "tt-stats-term" ] [ text (ms labelTxt) ]
+            , H.dd_ [ HP.class_ "tt-stats-val" ] [ text (ms valueTxt) ]
+            ]
+
+    manuscriptLabel :: Text
+    manuscriptLabel =
+        formatCount wStats.manuscriptPages400
+            <> ui.statsManuscriptPageUnit
+            <> ui.statsManuscriptLinesPrefix
+            <> formatCount wStats.manuscriptLines20
+            <> ui.statsManuscriptLinesSuffix
+
+    readingTimeLabel :: Text
+    readingTimeLabel
+        | wStats.readingTimeMinutes <= 0 = "0" <> ui.statsReadingMinUnit
+        | otherwise =
+            ui.statsReadingApproxPrefix
+                <> formatCount wStats.readingTimeMinutes
+                <> ui.statsReadingMinUnit
+
+    goalProgressView :: [View () () ClientState ClientAction]
+    goalProgressView = case mGoal of
+        Nothing -> []
+        Just goalChars ->
+            let pct :: Int
+                pct = computeGoalProgressPercent wStats.netBodyChars goalChars
+                barVal :: Int
+                barVal = min 100 (max 0 pct)
+                achieved :: Bool
+                achieved = pct >= 100
+                summaryText :: Text
+                summaryText =
+                    formatCount wStats.netBodyChars
+                        <> " / "
+                        <> formatCount goalChars
+                        <> msgs.statsCharsUnit
+                        <> " ("
+                        <> Txt.pack (show pct)
+                        <> "%)"
+                progressCls :: Text
+                progressCls =
+                    if achieved
+                        then "tt-stats-goal-progress tt-stats-goal-progress-done"
+                        else "tt-stats-goal-progress"
+            in  [ H.div_ [ HP.class_ "tt-stats-goal-progress-wrap" ]
+                    [ H.div_ [ HP.class_ "tt-stats-goal-progress-meta" ]
+                        ( [ H.span_ [ HP.class_ "tt-stats-goal-summary" ] [ text (ms summaryText) ] ]
+                            <> [ H.span_ [ HP.class_ "tt-stats-goal-achieved" ] [ text (ms ui.statsGoalAchieved) ]
+                               | achieved
+                               ]
+                        )
+                    , H.progress_
+                        [ HP.class_ (ms progressCls)
+                        , HP.value_ (ms (Txt.pack (show barVal)))
+                        , HP.max_ "100"
+                        , HP.aria_ "label" (ms ui.statsGoalLabel)
+                        , HP.aria_ "valuetext" (ms summaryText)
+                        ]
+                        []
+                    ]
+                ]
+
+    presetBtn :: Int -> View () () ClientState ClientAction
+    presetBtn n =
+        H.button_
+            [ HP.type_ "button"
+            , HP.class_ (if mGoal == Just n then "tt-btn tt-btn-primary tt-btn-xs tt-stats-preset-btn" else "tt-btn tt-btn-secondary tt-btn-xs tt-stats-preset-btn")
+            , HP.aria_ "pressed" (if mGoal == Just n then "true" else "false")
+            , HE.onClick (SetWritingGoalPreset n)
+            ]
+            [ text (ms (formatCount n)) ]
+
+    formatCount :: Int -> Text
+    formatCount n
+        | n < 0     = "-" <> formatNonNeg (abs n)
+        | otherwise = formatNonNeg n
+
+    formatNonNeg :: Int -> Text
+    formatNonNeg n =
+        let digits :: Text
+            digits = Txt.pack (show n)
+            revGroups :: Text -> [Text]
+            revGroups s
+                | Txt.length s <= 3 = [s]
+                | otherwise         = Txt.take 3 s : revGroups (Txt.drop 3 s)
+        in  Txt.reverse (Txt.intercalate "," (revGroups (Txt.reverse digits)))
 
 visibleExtensionQuickCommands :: ClientState -> [(ExtensionCatalogEntry, ExtensionCommandInfo)]
 visibleExtensionQuickCommands state =

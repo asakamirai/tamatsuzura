@@ -241,11 +241,18 @@ import           TamaTsuzura.Client.EditorBridge
     , ListFormatKind(..)
     , PendingEditorBody(..)
     , ShortcutSyncPayload(..)
+    , WritingStats(..)
+    , computeGoalProgressPercent
     , computeTextStats
+    , computeWritingStats
+    , countCodePointsInUtf16Range
     , decodeEditorEventJson
     , decodePendingBodyJson
     , emptyEditorStats
+    , emptyWritingStats
     , encodeEditorCommandJson
+    , maxStoredWritingGoals
+    , parseWritingGoalInput
     )
 import           TamaTsuzura.Client.ExtensionRegistry (bundledExtensions)
 import           TamaTsuzura.Client.Ffi
@@ -299,6 +306,7 @@ import           TamaTsuzura.Client.I18n
     ( ShortcutUiMessages(..)
     , UiMessages(..)
     , VersionUiMessages(..)
+    , WritingStatsMessages(..)
     , formatApiClientError
     , formatDocumentFormat
     , formatExtensionCategory
@@ -376,7 +384,10 @@ import           TamaTsuzura.Client.OfflineSync
     , noopOfflineStore
     , normalizeScrollTop
     , renameCursorPositionInMap
+    , renameWritingGoalInMap
+    , sanitizeWritingGoalsMap
     , toCachedDocumentSummary
+    , upsertWritingGoal
     )
 import           TamaTsuzura.Client.Macro
     ( MacroMarkdownAction(..)
@@ -562,7 +573,7 @@ import           TamaTsuzura.Common.Revision
 import           TamaTsuzura.Common.Ruby              (BoutenConvertMode(..), RubyStyle(..))
 import           TamaTsuzura.Common.Text              (ToText(..), stripInlineMarkdownForSlug)
 import           TamaTsuzura.Common.Validation        (ValidationError(..), maxDocumentBodyBytes)
-import           TamaTsuzura.ExtensionApi             (CommandId(..), ExtensionCategory(..), ExtensionError(..), ExtensionId(..), validateExtensionRegistry)
+import           TamaTsuzura.ExtensionApi             (CommandId(..), CommandName(..), Extension(..), ExtensionCategory(..), ExtensionCommand(..), ExtensionContext(..), ExtensionError(..), ExtensionId(..), ExtensionMetadata(..), ExtensionName(..), ExtensionResult(..), TextSelection(..), defaultExtensionVersion, validateExtensionRegistry)
 import           Test.Hspec                           (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldNotSatisfy, shouldReturn, shouldSatisfy)
 import           Test.QuickCheck                      (elements, forAll, listOf, property)
 
@@ -1235,7 +1246,7 @@ spec = do
                     , draft            = draftFromDocument doc
                     }
                 stats :: EditorStats
-                stats = EditorStats 3 12 2 5 0 0
+                stats = EditorStats 3 12 2 5 0 0 12 0
 
                 afterBody :: ClientState
                 afterBody = applyEditorEvent (EvtBodyChanged "新しい本文" stats Nothing Nothing) base
@@ -1550,14 +1561,14 @@ spec = do
                 `shouldBe` Right (EvtSearchStatus (EditorSearchStatus 1000 1 True Nothing))
             decodeEditorEventJson
                 "{\"type\":\"bodyChanged\",\"body\":\"abc\",\"stats\":{\"lineCount\":1,\"charCount\":3,\"cursorLine\":1,\"cursorCol\":4}}"
-                `shouldBe` Right (EvtBodyChanged "abc" (EditorStats 1 3 1 4 0 0) Nothing Nothing)
+                `shouldBe` Right (EvtBodyChanged "abc" (EditorStats 1 3 1 4 0 0 3 0) Nothing Nothing)
             decodeEditorEventJson "{\"type\":\"openCommandPalette\"}" `shouldBe` Right EvtOpenCommandPalette
             decodeEditorEventJson "{\"type\":\"unknownEvent\"}" `shouldSatisfy` isLeftEither
             decodeEditorEventJson "{broken" `shouldSatisfy` isLeftEither
 
         it "computes line and LF-normalized character statistics purely" $ do
-            computeTextStats "" `shouldBe` EditorStats 1 0 1 1 0 0
-            computeTextStats "一行目\r\n二行目\n三行目" `shouldBe` EditorStats 3 11 1 1 0 0
+            computeTextStats "" `shouldBe` EditorStats 1 0 1 1 0 0 0 0
+            computeTextStats "一行目\r\n二行目\n三行目" `shouldBe` EditorStats 3 11 1 1 0 0 11 0
 
     describe "TamaTsuzura.Client.Markdown pure parser, sanitizer, and Miso renderer" $ do
         it "sanitizes safe URLs and rejects dangerous schemes, backslash bypasses, and control chars" $ do
@@ -1910,9 +1921,9 @@ spec = do
             s4.cachedPreviewBlocks `shouldBe` parseMarkdown "# メモ化\n\nテスト"
 
             -- EvtCursorMoved preserves cache, EvtBodyChanged updates cache, EvtOpenSearch focuses input
-            (s5, _) <- runActionQueue env [EditorEventReceived (EvtCursorMoved (EditorStats 3 10 3 4 0 0))] s4
+            (s5, _) <- runActionQueue env [EditorEventReceived (EvtCursorMoved (EditorStats 3 10 3 4 0 0 10 0))] s4
             s5.cachedPreviewSource `shouldBe` "# メモ化\n\nテスト"
-            (s6, _) <- runActionQueue env [EditorEventReceived (EvtBodyChanged "# 更新後" (EditorStats 1 5 1 6 0 0) Nothing Nothing)] s5
+            (s6, _) <- runActionQueue env [EditorEventReceived (EvtBodyChanged "# 更新後" (EditorStats 1 5 1 6 0 0 5 0) Nothing Nothing)] s5
             s6.cachedPreviewSource `shouldBe` "# 更新後"
             s6.cachedPreviewBlocks `shouldBe` parseMarkdown "# 更新後"
 
@@ -2664,6 +2675,7 @@ spec = do
                     , commandParams   = Map.singleton (extId1, CommandId "insert-toc") (Map.singleton "max_depth" "2")
                     , customShortcuts = Map.empty
                     , keyboardMacros  = defaultMacroStore
+                    , writingGoals    = Map.empty
                     }
                 prefsJson :: Text
                 prefsJson = encodeUserExtensionPrefsJson uidAlice samplePrefs
@@ -2675,7 +2687,7 @@ spec = do
             let legacyPrefsJson :: Text
                 legacyPrefsJson = "{\"ok\":true,\"prefs\":{\"ownerId\":\"user-alice\",\"enabledExtensions\":[\"markdown-formatter\"]}}"
             decodeUserExtensionPrefsJson legacyPrefsJson
-                `shouldBe` Right (Just (UserExtensionPrefs (Set.singleton extId1) Map.empty Map.empty defaultMacroStore))
+                `shouldBe` Right (Just (UserExtensionPrefs (Set.singleton extId1) Map.empty Map.empty defaultMacroStore Map.empty))
 
             -- 2. Per-user extension prefs persistence & cross-user guard
             authBase <- mkAuthenticatedState
@@ -2742,7 +2754,7 @@ spec = do
             (sExt1, _) <- runActionQueue env [ToggleExtensionEnabled extDisabledDefault] authBase
             Set.member extDisabledDefault sExt1.enabledExtensions `shouldBe` True
             savedExt <- readIORef savedExtPrefsRef
-            savedExt `shouldBe` [(uidAlice, UserExtensionPrefs sExt1.enabledExtensions Map.empty Map.empty defaultMacroStore)]
+            savedExt `shouldBe` [(uidAlice, UserExtensionPrefs sExt1.enabledExtensions Map.empty Map.empty defaultMacroStore Map.empty)]
 
             -- UpdateExtensionParam persists extensionParams per user
             let tocKey :: (ExtensionId, CommandId)
@@ -2757,7 +2769,7 @@ spec = do
                     prefs.commandParams `shouldBe` Map.singleton tocKey (Map.singleton "max_depth" "2")
                 [] -> expectationFailure "Expected persisted extensionParams"
 
-            (sExtWrongUser, _) <- runActionQueue env [UserExtensionPrefsLoaded 1 sExt1.userPrefsMutationSeq uidBob (Right (Just (UserExtensionPrefs (Set.singleton extId1) Map.empty Map.empty defaultMacroStore)))] sExt1
+            (sExtWrongUser, _) <- runActionQueue env [UserExtensionPrefsLoaded 1 sExt1.userPrefsMutationSeq uidBob (Right (Just (UserExtensionPrefs (Set.singleton extId1) Map.empty Map.empty defaultMacroStore Map.empty)))] sExt1
             sExtWrongUser.enabledExtensions `shouldBe` sExt1.enabledExtensions
 
             let unknownCmdKey :: (ExtensionId, CommandId)
@@ -2771,6 +2783,7 @@ spec = do
                         ]
                     , customShortcuts = Map.empty
                     , keyboardMacros  = defaultMacroStore
+                    , writingGoals    = Map.empty
                     }
             (sExtLoaded, _) <- runActionQueue env
                 [ UserExtensionPrefsLoaded 1 authBase.userPrefsMutationSeq uidAlice (Right (Just loadedPrefsWithUnknown)) ]
@@ -3191,7 +3204,7 @@ spec = do
                     }
 
             -- Editing body queues local draft and marks pending
-            (sEdited, _) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "編集中1" (EditorStats 1 4 1 5 0 0) Nothing Nothing)) base
+            (sEdited, _) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "編集中1" (EditorStats 1 4 1 5 0 0 4 0) Nothing Nothing)) base
             sEdited.draftSyncState `shouldBe` DraftSyncPending
             Map.member doc.id sEdited.storedDrafts `shouldBe` True
             saved1 <- readIORef savedDraftsRef
@@ -3203,7 +3216,7 @@ spec = do
             sConfirmed.draftSyncState `shouldBe` DraftSyncSaved sampleLaterUtcTime
 
             -- Reverting body back to server version deletes local draft
-            (sReverted, _) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged (toText doc.body) (EditorStats 2 8 1 1 0 0) Nothing Nothing)) sConfirmed
+            (sReverted, _) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged (toText doc.body) (EditorStats 2 8 1 1 0 0 8 0) Nothing Nothing)) sConfirmed
             sReverted.draftSyncState `shouldBe` DraftSyncIdle
             Map.member doc.id sReverted.storedDrafts `shouldBe` False
             readIORef deletedIdsRef >>= (`shouldBe` [doc.id])
@@ -6514,10 +6527,10 @@ spec = do
             let dirtyJson :: Text
                 dirtyJson = "{\"type\":\"bodyDirty\",\"stats\":{\"lineCount\":2,\"charCount\":9,\"cursorLine\":2,\"cursorCol\":4},\"docId\":\"doc-m14-p1\",\"syncVersion\":1}"
             decodeEditorEventJson dirtyJson
-                `shouldBe` Right (EvtBodyDirty (EditorStats 2 9 2 4 0 0) (Just "doc-m14-p1") (Just 1))
+                `shouldBe` Right (EvtBodyDirty (EditorStats 2 9 2 4 0 0 9 0) (Just "doc-m14-p1") (Just 1))
             decodePendingBodyJson "" `shouldBe` Nothing
             decodePendingBodyJson "{\"body\":\"最新の本文\",\"stats\":{\"lineCount\":1,\"charCount\":5,\"cursorLine\":1,\"cursorCol\":6},\"docId\":\"doc-m14-p1\",\"syncVersion\":1}"
-                `shouldBe` Just (PendingEditorBody "最新の本文" (EditorStats 1 5 1 6 0 0) (Just "doc-m14-p1") (Just 1))
+                `shouldBe` Just (PendingEditorBody "最新の本文" (EditorStats 1 5 1 6 0 0 5 0) (Just "doc-m14-p1") (Just 1))
 
             -- 2. EvtBodyDirty marks document dirty immediately and flushes pending body before SaveCurrentDocument
             doc <- mkSampleDocument "doc-m14-p1" "M14P1"
@@ -6526,7 +6539,7 @@ spec = do
             savedBodyRef <- newIORef ("" :: Text)
             let sOpen :: ClientState
                 sOpen = applyDocumentCreated jaMessages (Right doc) authBase
-            pendingRef <- newIORef (Just (PendingEditorBody "デバウンス中の本文" (EditorStats 1 9 1 10 0 0) (Just (toText doc.id)) (Just sOpen.editorSyncVersion)))
+            pendingRef <- newIORef (Just (PendingEditorBody "デバウンス中の本文" (EditorStats 1 9 1 10 0 0 9 0) (Just (toText doc.id)) (Just sOpen.editorSyncVersion)))
             (baseEnv, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
                 (MethodPut, _) -> do
                     case req.body >>= Aeson.decodeStrict' of
@@ -6565,7 +6578,7 @@ spec = do
             (applyEditorEvent (EvtBodyDirty emptyEditorStats Nothing Nothing) sTrashed).hasPendingEditorBody `shouldBe` False
 
             -- First keystroke emits lightweight EvtBodyDirty -> dirty & beforeunload guard immediately True
-            (sDirty, _) <- runUpdateStep env (EditorEventReceived (EvtBodyDirty (EditorStats 1 9 1 10 0 0) (Just (toText doc.id)) (Just sOpen.editorSyncVersion))) sOpen
+            (sDirty, _) <- runUpdateStep env (EditorEventReceived (EvtBodyDirty (EditorStats 1 9 1 10 0 0 9 0) (Just (toText doc.id)) (Just sOpen.editorSyncVersion))) sOpen
             sDirty.hasPendingEditorBody `shouldBe` True
             isCurrentDocumentDirty sDirty `shouldBe` True
             sDirty.lastBeforeUnloadGuard `shouldBe` True
@@ -6607,7 +6620,7 @@ spec = do
             (sSplit, _) <- runUpdateStep env (SetEditorViewMode ModeSplit) sTitleReverted
             sSplit.hasCachedPreview `shouldBe` True
             sSplit.cachedPreviewSource `shouldBe` "デバウンス中の本文"
-            (sTyped1, emitted1) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "# 1回目" (EditorStats 1 5 1 6 0 0) Nothing Nothing)) sSplit
+            (sTyped1, emitted1) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "# 1回目" (EditorStats 1 5 1 6 0 0 5 0) Nothing Nothing)) sSplit
             -- Preview cache is NOT synchronously re-parsed in ModeSplit, and View renders cached AST
             sTyped1.cachedPreviewSource `shouldBe` "デバウンス中の本文"
             let splitHtmlBeforeFlush :: Text
@@ -6620,7 +6633,7 @@ spec = do
                 seq1 = sTyped1.previewDebounceSeq
             emitted1 `shouldSatisfy` elem (FlushSplitPreview seq1)
 
-            (sTyped2, emitted2) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "# 2回目" (EditorStats 1 5 1 6 0 0) Nothing Nothing)) sTyped1
+            (sTyped2, emitted2) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "# 2回目" (EditorStats 1 5 1 6 0 0 5 0) Nothing Nothing)) sTyped1
             let seq2 :: Int
                 seq2 = sTyped2.previewDebounceSeq
             seq2 `shouldBe` seq1 + 1
@@ -8973,7 +8986,7 @@ spec = do
             -- Surrogate-pair emoji (🎉 = 2 UTF-16 code units, 1 code point)
             let emojiBody :: Text
                 emojiBody = "🎉🎉\nabc"
-            computeTextStats emojiBody `shouldBe` EditorStats 2 8 1 1 0 0
+            computeTextStats emojiBody `shouldBe` EditorStats 2 8 1 1 0 0 6 0
 
             docEmoji <- do
                 d <- mkSampleDocument "doc-p2-emoji" "絵文字"
@@ -8984,12 +8997,14 @@ spec = do
                 sAtCursor = (applyDocumentCreated jaMessages (Right docEmoji) authBase)
                     { enabledExtensions = Set.singleton trimExtId
                     , editorStats       = EditorStats
-                        { lineCount      = 2
-                        , charCount      = 8
-                        , cursorLine     = 2
-                        , cursorCol      = 4
-                        , selectionStart = 8
-                        , selectionEnd   = 8
+                        { lineCount          = 2
+                        , charCount          = 8
+                        , cursorLine         = 2
+                        , cursorCol          = 4
+                        , selectionStart     = 8
+                        , selectionEnd       = 8
+                        , codePointCount     = 6
+                        , selectedCodePoints = 0
                         }
                     }
             -- No-op TrimTrailingSpaces must keep cursorLine=2, cursorCol=4, selectionEnd=8 and avoid editor sync
@@ -9014,12 +9029,14 @@ spec = do
                 sEmojiTrail = (applyDocumentCreated jaMessages (Right docEmojiTrail) authBase)
                     { enabledExtensions = Set.singleton trimExtId
                     , editorStats       = EditorStats
-                        { lineCount      = 2
-                        , charCount      = 11
-                        , cursorLine     = 2
-                        , cursorCol      = 4
-                        , selectionStart = 8
-                        , selectionEnd   = 8
+                        { lineCount          = 2
+                        , charCount          = 11
+                        , cursorLine         = 2
+                        , cursorCol          = 4
+                        , selectionStart     = 8
+                        , selectionEnd       = 8
+                        , codePointCount     = 9
+                        , selectedCodePoints = 0
                         }
                     }
             (sTrimmed, _) <- runActionQueue env0
@@ -10325,12 +10342,14 @@ spec = do
             -- 5. Metadata-only refresh preserves canUndo, canRedo, cursor/editorStats, and skips CmdSyncDocument
             let customStats :: EditorStats
                 customStats = EditorStats
-                    { lineCount      = 2
-                    , charCount      = 6
-                    , cursorLine     = 2
-                    , cursorCol      = 3
-                    , selectionStart = 5
-                    , selectionEnd   = 6
+                    { lineCount          = 2
+                    , charCount          = 6
+                    , cursorLine         = 2
+                    , cursorCol          = 3
+                    , selectionStart     = 5
+                    , selectionEnd       = 6
+                    , codePointCount     = 6
+                    , selectedCodePoints = 1
                     }
                 sWithCursor :: ClientState
                 sWithCursor = sCleanA
@@ -11357,6 +11376,7 @@ spec = do
                         , (extTarget,              OverrideChord (KeyChord True False True (KeyLetter 'M')))
                         ]
                     , keyboardMacros  = defaultMacroStore
+                    , writingGoals    = Map.empty
                     }
                 encoded :: Text
                 encoded = "{\"ok\":true,\"prefs\":" <> encodeUserExtensionPrefsJson uidAlice prefs <> "}"
@@ -11439,6 +11459,7 @@ spec = do
                         , (TargetExtension (ExtensionId "ruby-tools") (CommandId "strip-ruby"), OverrideChord (KeyChord True False True (KeyLetter 'R')))
                         ]
                     , keyboardMacros  = defaultMacroStore
+                    , writingGoals    = Map.empty
                     }
             -- Stale mutationSeq is ignored
             (sStale, _) <- runActionQueue baseEnv
@@ -11586,6 +11607,7 @@ spec = do
                     , commandParams   = stAfterParam.extensionParams
                     , customShortcuts = Map.singleton (TargetBuiltin ScItalic) OverrideDisabled
                     , keyboardMacros  = defaultMacroStore
+                    , writingGoals    = Map.empty
                     }
             writeIORef reloadedPrefsRef (Just updatedFromOtherTab)
             (stOtherUserIgnored, _) <- runActionQueue env [TabEventReceived (TabUserPrefsUpdated uidBob)] stAfterParam
@@ -13558,6 +13580,7 @@ spec = do
                     , commandParams   = Map.empty
                     , customShortcuts = Map.empty
                     , keyboardMacros  = storeWithSlot
+                    , writingGoals    = Map.empty
                     }
                 wrapped :: Text
                 wrapped = "{\"ok\":true,\"prefs\":" <> encodeUserExtensionPrefsJson uidAlice prefsWithMacros <> "}"
@@ -14427,6 +14450,406 @@ spec = do
                 `shouldBe` [docMeta.id]
             filterCachedSummariesSorted uid StatusActive "nonexistent" Nothing Nothing True SortUpdatedDesc [cachedSummary]
                 `shouldBe` []
+
+    describe "M46 Phase 1: Writing statistics, selection counts, goal persistence, and popover UI" $ do
+        it "computes Unicode code points, whitespace/ruby/bouten-excluded body counts, 20x20 manuscript pages, and reading time" $ do
+            computeWritingStats "" `shouldBe` emptyWritingStats
+            computeWritingStats "  \t\n\x3000" `shouldBe` WritingStats
+                { totalCodePoints    = 5
+                , nonWhitespaceChars = 0
+                , netBodyChars       = 0
+                , manuscriptLines20  = 0
+                , manuscriptPages400 = 0
+                , readingTimeMinutes = 0
+                }
+            -- Surrogate pairs (CJK Ext B 𠀋 and emoji 😀) count as 1 code point each
+            computeWritingStats "𠀋😀\r\nあ" `shouldBe` WritingStats
+                { totalCodePoints    = 4
+                , nonWhitespaceChars = 3
+                , netBodyChars       = 3
+                , manuscriptLines20  = 2
+                , manuscriptPages400 = 1
+                , readingTimeMinutes = 1
+                }
+            -- Ruby readings & markers and bouten delimiters are excluded while bouten base words remain counted
+            let rubySample :: Text
+                rubySample = "｜東京《とうきょう》の《《秘密》》と{銀河|ぎんが}と漢字《かんじ》　|渋谷《しぶや》"
+                rubyStats :: WritingStats
+                rubyStats = computeWritingStats rubySample
+            -- Net body: "東京の秘密と銀河と漢字渋谷" = 13 chars (fullwidth space excluded)
+            rubyStats.netBodyChars `shouldBe` 13
+            rubyStats.nonWhitespaceChars `shouldSatisfy` (> rubyStats.netBodyChars)
+            rubyStats.manuscriptLines20 `shouldBe` 1
+            rubyStats.manuscriptPages400 `shouldBe` 1
+            rubyStats.readingTimeMinutes `shouldBe` 1
+
+            -- 400-char (20x20) manuscript paper boundaries and 500-chars/min reading time
+            let chars400 :: Text
+                chars400 = Txt.replicate 400 "あ"
+                chars401 :: Text
+                chars401 = Txt.replicate 401 "あ"
+                chars501 :: Text
+                chars501 = Txt.replicate 501 "あ"
+                lines21 :: Text
+                lines21 = Txt.intercalate "\n" (replicate 21 "台詞")
+            (computeWritingStats chars400).manuscriptLines20 `shouldBe` 20
+            (computeWritingStats chars400).manuscriptPages400 `shouldBe` 1
+            (computeWritingStats chars400).readingTimeMinutes `shouldBe` 1
+            (computeWritingStats chars401).manuscriptLines20 `shouldBe` 21
+            (computeWritingStats chars401).manuscriptPages400 `shouldBe` 2
+            (computeWritingStats chars501).readingTimeMinutes `shouldBe` 2
+            (computeWritingStats lines21).manuscriptLines20 `shouldBe` 21
+            (computeWritingStats lines21).manuscriptPages400 `shouldBe` 2
+            -- Trailing newline does not add a phantom blank manuscript line
+            (computeWritingStats "あ\n").manuscriptLines20 `shouldBe` 1
+
+        it "decodes EditorStats Unicode code points/selection and parses writing goals defensively" $ do
+            let jsonExplicit :: Text
+                jsonExplicit = "{\"type\":\"cursorMoved\",\"stats\":{\"lineCount\":1,\"charCount\":4,\"cursorLine\":1,\"cursorCol\":5,\"selectionStart\":0,\"selectionEnd\":4,\"codePointCount\":2,\"selectedCodePoints\":2}}"
+            decodeEditorEventJson jsonExplicit
+                `shouldBe` Right (EvtCursorMoved (EditorStats 1 4 1 5 0 4 2 2))
+            parseWritingGoalInput "" `shouldBe` Just Nothing
+            parseWritingGoalInput "   " `shouldBe` Just Nothing
+            parseWritingGoalInput "\x3000\t" `shouldBe` Just Nothing
+            parseWritingGoalInput "," `shouldBe` Nothing
+            parseWritingGoalInput "，" `shouldBe` Nothing
+            parseWritingGoalInput " , " `shouldBe` Nothing
+            parseWritingGoalInput "1" `shouldBe` Just (Just 1)
+            parseWritingGoalInput "10000000" `shouldBe` Just (Just 10000000)
+            parseWritingGoalInput "3,000" `shouldBe` Just (Just 3000)
+            parseWritingGoalInput "００５，０００" `shouldBe` Just (Just 5000)
+            parseWritingGoalInput "0" `shouldBe` Nothing
+            parseWritingGoalInput "-10" `shouldBe` Nothing
+            parseWritingGoalInput "10000001" `shouldBe` Nothing
+            parseWritingGoalInput "abc" `shouldBe` Nothing
+            computeGoalProgressPercent 1500 3000 `shouldBe` 50
+            computeGoalProgressPercent 3300 3000 `shouldBe` 110
+            computeGoalProgressPercent 100 0 `shouldBe` 0
+            computeGoalProgressPercent 30000000 10000000 `shouldBe` 300
+
+            -- countCodePointsInUtf16Range handles surrogate pairs, reversed ranges, mid-surrogate bounds, and CRLF
+            countCodePointsInUtf16Range "a😀b" 0 4 `shouldBe` 3
+            countCodePointsInUtf16Range "a😀b" 1 3 `shouldBe` 1
+            countCodePointsInUtf16Range "a😀b" 4 1 `shouldBe` 2
+            countCodePointsInUtf16Range "a😀b" 1 2 `shouldBe` 1
+            countCodePointsInUtf16Range "a😀b" 2 4 `shouldBe` 2
+            countCodePointsInUtf16Range "a\r\n𠀋" 0 4 `shouldBe` 3
+            countCodePointsInUtf16Range "a😀b" 2 2 `shouldBe` 0
+            countCodePointsInUtf16Range "a😀b" 10 20 `shouldBe` 0
+
+            -- UserExtensionPrefs writingGoals roundtrip, defensive decode, cap upsert, and local-* key migration
+            uidAlice <- mkSampleUserId "user-alice"
+            docIdA <- expectRight (mkDocumentId "doc-goal-a")
+            docIdB <- expectRight (mkDocumentId "doc-goal-b")
+            localDocId <- expectRight (mkDocumentId "local-99999999-m46")
+            let prefsWithGoals :: UserExtensionPrefs
+                prefsWithGoals = UserExtensionPrefs
+                    { enabledIds      = Set.empty
+                    , commandParams   = Map.empty
+                    , customShortcuts = Map.empty
+                    , keyboardMacros  = defaultMacroStore
+                    , writingGoals    = Map.singleton docIdA 3000
+                    }
+                wrapped :: Text
+                wrapped = "{\"ok\":true,\"prefs\":" <> encodeUserExtensionPrefsJson uidAlice prefsWithGoals <> "}"
+            decodeUserExtensionPrefsJson wrapped `shouldBe` Right (Just prefsWithGoals)
+            renameWritingGoalInMap docIdA docIdB prefsWithGoals.writingGoals
+                `shouldBe` Map.singleton docIdB 3000
+            sanitizeWritingGoalsMap (Map.fromList [(docIdA, 3000), (docIdB, 0)])
+                `shouldBe` Map.singleton docIdA 3000
+
+            -- upsertWritingGoal retains newly added local-* doc even when 500 lexicographically smaller UUIDs exist
+            fullUuidIds <- mapM (\ i -> expectRight (mkDocumentId ("00000000-0000-0000-0000-" <> Txt.pack (show (100000000000 + i))))) [1 .. maxStoredWritingGoals]
+            let fullGoalsMap :: Map.Map DocumentId Int
+                fullGoalsMap = Map.fromList [ (did, 1000) | did <- fullUuidIds ]
+                upsertedMap :: Map.Map DocumentId Int
+                upsertedMap = upsertWritingGoal localDocId 4200 fullGoalsMap
+            Map.size upsertedMap `shouldBe` maxStoredWritingGoals
+            Map.lookup localDocId upsertedMap `shouldBe` Just 4200
+
+            let corruptGoals :: Text
+                corruptGoals =
+                    "{\"ok\":true,\"prefs\":{\"ownerId\":\"user-alice\",\"enabledExtensions\":[],"
+                        <> "\"writingGoals\":{\"doc-goal-a\":2500,\"bad id!\":1000,\"doc-zero\":0,\"doc-str\":\"3000\",\"doc-huge\":99999999}}}"
+            case decodeUserExtensionPrefsJson corruptGoals of
+                Right (Just decoded) -> decoded.writingGoals `shouldBe` Map.singleton docIdA 2500
+                other -> expectationFailure ("Expected defensive writingGoals decode, got: " <> show other)
+
+        it "lazily computes writing stats on popover/goal, persists goals per doc, cleans up on delete, and renders popover UI" $ do
+            uidAlice <- mkSampleUserId "user-alice"
+            doc <- mkSampleDocument "doc-m46-stats" "執筆統計文書"
+            authBase <- mkAuthenticatedState
+            savedPrefsRef <- newIORef ([] :: [(UserId, UserExtensionPrefs)])
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let bodyTxt :: Text
+                bodyTxt = "｜東京《とうきょう》の《《夜》》は𠀋静か"
+                fullDoc :: Document
+                fullDoc = withDocBody (DocumentBody bodyTxt) doc
+                env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { putUserExtensionPrefs = \ u p -> modifyIORef' savedPrefsRef (<> [(u, p)])
+                        }
+                    }
+                stOpen :: ClientState
+                stOpen = (applyDocumentCreated jaMessages (Right fullDoc) authBase)
+                    { editorStats = (computeTextStats bodyTxt)
+                        { selectionStart     = 0
+                        , selectionEnd       = 4
+                        , selectedCodePoints = 3
+                        }
+                    }
+
+            -- Cursor move must NOT trigger WritingStats recomputation when popover is closed and no goal is set
+            let sentinelStats :: WritingStats
+                sentinelStats = WritingStats 99 99 99 9 9 9
+                stWithSentinel :: ClientState
+                stWithSentinel = stOpen
+                    { cachedWritingStatsSource = "stale-source"
+                    , cachedWritingStats       = sentinelStats
+                    }
+            (stAfterCursor, _) <- runActionQueue env [EditorEventReceived (EvtCursorMoved stOpen.editorStats)] stWithSentinel
+            stAfterCursor.cachedWritingStats `shouldBe` sentinelStats
+
+            -- Opening popover lazily computes WritingStats and renders metrics + selection count
+            (stPopover, _) <- runActionQueue env [ToggleStatsPopover] stAfterCursor
+            stPopover.statsPopoverOpen `shouldBe` True
+            stPopover.cachedWritingStats `shouldBe` computeWritingStats bodyTxt
+            let popoverHtml :: Text
+                popoverHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPopover (viewClient jaMessages stPopover)))
+            popoverHtml `shouldSatisfy` Txt.isInfixOf "tt-stats-popover"
+            popoverHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-stats-popover\""
+            popoverHtml `shouldSatisfy` Txt.isInfixOf "aria-haspopup=\"dialog\""
+            popoverHtml `shouldSatisfy` Txt.isInfixOf "aria-controls=\"tt-stats-popover\""
+            popoverHtml `shouldSatisfy` Txt.isInfixOf "inputmode=\"numeric\""
+            popoverHtml `shouldSatisfy` Txt.isInfixOf "選択 3"
+            popoverHtml `shouldSatisfy` Txt.isInfixOf "400字原稿用紙"
+            popoverHtml `shouldSatisfy` Txt.isInfixOf "推定読了時間"
+            -- WCAG 2.5.3: trigger accessible name starts with visible char count metric
+            popoverHtml `shouldSatisfy` Txt.isInfixOf ("aria-label=\"" <> Txt.pack (show (computeTextStats bodyTxt).codePointCount) <> "文字")
+
+            -- Invalid goal sets validation error with aria-invalid/aria-describedby without persisting
+            (stBadGoal, _) <- runActionQueue env [UpdateWritingGoalInput "0", ApplyWritingGoal] stPopover
+            stBadGoal.goalInputError `shouldBe` Just jaMessages.writingStatsUi.statsGoalInvalidError
+            readIORef savedPrefsRef `shouldReturn` []
+            let badGoalHtml :: Text
+                badGoalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stBadGoal (viewClient jaMessages stBadGoal)))
+            badGoalHtml `shouldSatisfy` Txt.isInfixOf "aria-invalid=\"true\""
+            badGoalHtml `shouldSatisfy` Txt.isInfixOf "aria-describedby=\"tt-stats-goal-error\""
+            badGoalHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-stats-goal-error\""
+
+            -- Valid goal persists in UserExtensionPrefs and renders progress bar + statusbar pill
+            (stGoalSet, _) <- runActionQueue env [UpdateWritingGoalInput "20", ApplyWritingGoal] stBadGoal
+            stGoalSet.goalInputError `shouldBe` Nothing
+            Map.lookup doc.id stGoalSet.writingGoals `shouldBe` Just 20
+            saved1 <- readIORef savedPrefsRef
+            fmap (\ (_, p) -> p.writingGoals) saved1 `shouldBe` [Map.singleton doc.id 20]
+            let goalHtml :: Text
+                goalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stGoalSet (viewClient jaMessages stGoalSet)))
+            goalHtml `shouldSatisfy` Txt.isInfixOf "tt-stats-goal-progress"
+            goalHtml `shouldSatisfy` Txt.isInfixOf "aria-valuetext="
+            goalHtml `shouldSatisfy` Txt.isInfixOf "tt-status-goal"
+
+            -- Preset & ClearGoal update and persist cleanly
+            (stPreset, _) <- runActionQueue env [SetWritingGoalPreset 5000] stGoalSet
+            Map.lookup doc.id stPreset.writingGoals `shouldBe` Just 5000
+            let presetHtml :: Text
+                presetHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPreset (viewClient jaMessages stPreset)))
+            presetHtml `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"true\""
+            (stCleared, _) <- runActionQueue env [ClearWritingGoal] stPreset
+            Map.lookup doc.id stCleared.writingGoals `shouldBe` Nothing
+
+            -- Opening header/toolbar overflow menu automatically closes statsPopoverOpen
+            (stPopoverReopen, _) <- runActionQueue env [ToggleStatsPopover] stCleared
+            stPopoverReopen.statsPopoverOpen `shouldBe` False
+            (stPopoverOpenAgain, _) <- runActionQueue env [ToggleStatsPopover] stPopoverReopen
+            stPopoverOpenAgain.statsPopoverOpen `shouldBe` True
+            (stMenuOpened, _) <- runActionQueue env [ToggleHeaderMenu] stPopoverOpenAgain
+            stMenuOpened.headerMenuOpen `shouldBe` True
+            stMenuOpened.statsPopoverOpen `shouldBe` False
+            (stPopoverAgain2, _) <- runActionQueue env [ToggleStatsPopover] stMenuOpened
+            stPopoverAgain2.statsPopoverOpen `shouldBe` True
+            stPopoverAgain2.headerMenuOpen `shouldBe` False
+            (stToolbarMenuOpened, _) <- runActionQueue env [ToggleToolbarMenu] stPopoverAgain2
+            stToolbarMenuOpened.toolbarMenuOpen `shouldBe` True
+            stToolbarMenuOpened.statsPopoverOpen `shouldBe` False
+
+            -- EvtBodyDirty does NOT recompute WritingStats even with an active goal, while EvtBodyChanged DOES
+            (stGoalClosed, _) <- runActionQueue env [CloseStatsPopover, SetWritingGoalPreset 200] stToolbarMenuOpened
+            let stGoalWithSentinel :: ClientState
+                stGoalWithSentinel = stGoalClosed
+                    { cachedWritingStatsSource = "stale-dirty-source"
+                    , cachedWritingStats       = sentinelStats
+                    }
+            (stAfterDirty, _) <- runActionQueue env [EditorEventReceived (EvtBodyDirty stGoalClosed.editorStats (Just (toText doc.id)) (Just stGoalClosed.editorSyncVersion))] stGoalWithSentinel
+            stAfterDirty.cachedWritingStats `shouldBe` sentinelStats
+            let updatedBodyTxt :: Text
+                updatedBodyTxt = "あいうえおかきくけこ"
+            (stAfterChanged, _) <- runActionQueue env [EditorEventReceived (EvtBodyChanged updatedBodyTxt (computeTextStats updatedBodyTxt) (Just (toText doc.id)) (Just stGoalClosed.editorSyncVersion))] stAfterDirty
+            stAfterChanged.cachedWritingStats `shouldBe` computeWritingStats updatedBodyTxt
+
+            -- Permanent delete removes stored writing goal and persists updated prefs
+            (stWithGoalAgain, _) <- runActionQueue env [SetWritingGoalPreset 2000] stAfterChanged
+            writeIORef savedPrefsRef []
+            (stDeleted, _) <- runActionQueue env [DocumentPermanentlyDeleted stWithGoalAgain.authSessionSeq doc.id (Right ())] stWithGoalAgain
+            Map.member doc.id stDeleted.writingGoals `shouldBe` False
+            savedAfterDel <- readIORef savedPrefsRef
+            fmap (\ (u, p) -> (u, p.writingGoals)) savedAfterDel `shouldBe` [(uidAlice, Map.empty)]
+
+        it "flushes pending editor body on ToggleStatsPopover, updates selectedCodePoints on extensions, increments mutationSeq on local-* promotion, and cleans goals on cross-tab delete" $ do
+            uidAlice <- mkSampleUserId "user-alice"
+            localDoc <- mkSampleDocument "local-m46-promo" "ローカル執筆文書"
+            serverDoc <- mkSampleDocument "server-m46-promo" "ローカル執筆文書"
+            authBase <- mkAuthenticatedState
+            let flushedBody :: Text
+                flushedBody = "𠀋新しい本文テスト"
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let envFlush :: ClientEnv
+                envFlush = baseEnv
+                    { consumePendingBody = pure (Just PendingEditorBody
+                        { body        = flushedBody
+                        , stats       = computeTextStats flushedBody
+                        , docId       = Just (toText localDoc.id)
+                        , syncVersion = Just 1
+                        })
+                    }
+                stLocal :: ClientState
+                stLocal = (applyDocumentCreated jaMessages (Right localDoc) authBase)
+                    { hasPendingEditorBody = True
+                    , editorSyncVersion    = 1
+                    , writingGoals         = Map.singleton localDoc.id 3000
+                    }
+
+            -- ToggleStatsPopover flushes pending body before computing WritingStats
+            (stFlushedPop, _) <- runActionQueue envFlush [ToggleStatsPopover] stLocal
+            stFlushedPop.statsPopoverOpen `shouldBe` True
+            stFlushedPop.draft.body `shouldBe` DocumentBody flushedBody
+            stFlushedPop.cachedWritingStats `shouldBe` computeWritingStats flushedBody
+
+            -- DocumentSaved local-* promotion increments userPrefsMutationSeq so stale UserExtensionPrefsLoaded cannot revert migrated goal
+            let preSaveSeq :: Int
+                preSaveSeq = stFlushedPop.userPrefsMutationSeq
+                stSaving :: ClientState
+                stSaving = stFlushedPop { savingDocument = Just (localDoc.id, stFlushedPop.draft) }
+            (stPromoted, _) <- runActionQueue envFlush [DocumentSaved stSaving.authSessionSeq localDoc.id (Right serverDoc)] stSaving
+            Map.lookup serverDoc.id stPromoted.writingGoals `shouldBe` Just 3000
+            Map.member localDoc.id stPromoted.writingGoals `shouldBe` False
+            stPromoted.userPrefsMutationSeq `shouldSatisfy` (> preSaveSeq)
+            let stalePrefs :: UserExtensionPrefs
+                stalePrefs = UserExtensionPrefs Set.empty Map.empty Map.empty defaultMacroStore (Map.singleton localDoc.id 3000)
+            (stAfterStalePrefs, _) <- runActionQueue envFlush [UserExtensionPrefsLoaded stPromoted.authSessionSeq preSaveSeq uidAlice (Right (Just stalePrefs))] stPromoted
+            Map.lookup serverDoc.id stAfterStalePrefs.writingGoals `shouldBe` Just 3000
+
+            -- SyncItemCompleted local-* promotion also increments userPrefsMutationSeq
+            let localPending :: PendingSyncSave
+                localPending = PendingSyncSave
+                    { docId         = localDoc.id
+                    , ownerId       = uidAlice
+                    , title         = localDoc.title
+                    , body          = localDoc.body
+                    , format        = localDoc.format
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , baseRevision  = initialRevisionNumber
+                    , baseUpdatedAt = Just sampleUtcTime
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = True
+                    , queuedAt      = sampleUtcTime
+                    }
+                stSyncing :: ClientState
+                stSyncing = stLocal
+                    { pendingSaves = Map.singleton localDoc.id localPending
+                    , syncingDocId = Just localDoc.id
+                    }
+                preSyncSeq :: Int
+                preSyncSeq = stSyncing.userPrefsMutationSeq
+            (stSyncPromoted, _) <- runActionQueue envFlush [SyncItemCompleted stSyncing.authSessionSeq localDoc.id (Right serverDoc)] stSyncing
+            Map.lookup serverDoc.id stSyncPromoted.writingGoals `shouldBe` Just 3000
+            stSyncPromoted.userPrefsMutationSeq `shouldSatisfy` (> preSyncSeq)
+
+            -- Cross-tab permanent delete & TabDocReloaded 404 remove writingGoals
+            (stTabDeleted, _) <- runActionQueue envFlush [TabEventReceived (TabDocDeleted uidAlice serverDoc.id TabPermanentDelete)] stPromoted
+            Map.member serverDoc.id stTabDeleted.writingGoals `shouldBe` False
+            let notFoundErr :: ApiClientError
+                notFoundErr = ClientApiError 404 (ApiError ErrNotFound "not found" Nothing)
+            (stReload404, _) <- runActionQueue envFlush [TabDocReloaded stPromoted.authSessionSeq serverDoc.id True (Left notFoundErr)] stPromoted
+            Map.member serverDoc.id stReload404.writingGoals `shouldBe` False
+
+            -- applyExtensionCommand accurately recomputes selectedCodePoints across body-changed & body-unchanged branches
+            let mkMockExt :: ExtensionId -> CommandId -> (DocumentBody -> ExtensionResult) -> Extension
+                mkMockExt eid cid fn = Extension
+                    { metadata = ExtensionMetadata
+                        { extensionId    = eid
+                        , name           = ExtensionName "mock"
+                        , description    = "mock"
+                        , version        = defaultExtensionVersion
+                        , category       = CategoryTextTransform
+                        , defaultEnabled = True
+                        }
+                    , commands =
+                        [ ExtensionCommand
+                            { commandId    = cid
+                            , label        = CommandName "mock"
+                            , description  = "mock"
+                            , markdownOnly = False
+                            , paramSpecs   = []
+                            , runCommand   = \ ctx -> Right (fn ctx.body)
+                            }
+                        ]
+                    , transformBuffer = id
+                    }
+                extChangeBody :: Extension
+                extChangeBody = mkMockExt (ExtensionId "mock-ext") (CommandId "select-emoji") (\ _ ->
+                    ExtensionResult (DocumentBody "a😀𠀋b") Nothing (Just (TextSelection 1 5)))
+                extSameBodyCollapse :: Extension
+                extSameBodyCollapse = mkMockExt (ExtensionId "mock-ext") (CommandId "collapse") (\ b ->
+                    ExtensionResult b Nothing (Just (TextSelection 1 1)))
+                extKeepSelOnNewBody :: Extension
+                extKeepSelOnNewBody = mkMockExt (ExtensionId "mock-ext") (CommandId "replace-keep-sel") (\ _ ->
+                    ExtensionResult (DocumentBody "😀𠀋xyz") Nothing Nothing)
+                stInitExt :: ClientState
+                stInitExt = stLocal { draft = withDraftBody (DocumentBody "a😀𠀋b") stLocal.draft }
+            case applyExtensionCommand [extChangeBody] (ExtensionId "mock-ext") (CommandId "select-emoji") stLocal of
+                Right (stExt1, _, _) -> do
+                    stExt1.editorStats.selectionStart `shouldBe` 1
+                    stExt1.editorStats.selectionEnd `shouldBe` 5
+                    stExt1.editorStats.selectedCodePoints `shouldBe` 2
+                    case applyExtensionCommand [extKeepSelOnNewBody] (ExtensionId "mock-ext") (CommandId "replace-keep-sel") stExt1 of
+                        Right (stExtKeep, _, _) -> do
+                            stExtKeep.editorStats.selectionStart `shouldBe` 1
+                            stExtKeep.editorStats.selectionEnd `shouldBe` 5
+                            -- "😀𠀋xyz" [1, 5): lone low surrogate of 😀 + 𠀋 + 'x' = 3 code points
+                            stExtKeep.editorStats.selectedCodePoints `shouldBe` 3
+                        Left err -> expectationFailure ("Unexpected extension error: " <> show err)
+                    case applyExtensionCommand [extSameBodyCollapse] (ExtensionId "mock-ext") (CommandId "collapse") stExt1 of
+                        Right (stExt2, _, _) -> stExt2.editorStats.selectedCodePoints `shouldBe` 0
+                        Left err             -> expectationFailure ("Unexpected extension error: " <> show err)
+                Left err -> expectationFailure ("Unexpected extension error: " <> show err)
+            case applyExtensionCommand [extChangeBody] (ExtensionId "mock-ext") (CommandId "select-emoji") stInitExt of
+                Right (stExtSame, _, _) -> stExtSame.editorStats.selectedCodePoints `shouldBe` 2
+                Left err                -> expectationFailure ("Unexpected extension error: " <> show err)
+
+        it "satisfies QuickCheck invariants for computeWritingStats" $
+            property $ forAll (listOf (elements ['a', 'あ', ' ', '\x3000', '\n', '｜', '《', '》', '😀', '𠀋'])) $ \ chars ->
+                let body :: Text
+                    body = Txt.pack chars
+                    ws :: WritingStats
+                    ws = computeWritingStats body
+                    wsCrlf :: WritingStats
+                    wsCrlf = computeWritingStats (Txt.replace "\n" "\r\n" body)
+                in  ws.netBodyChars >= 0
+                        && ws.netBodyChars <= ws.nonWhitespaceChars
+                        && ws.nonWhitespaceChars <= ws.totalCodePoints
+                        && ((ws.manuscriptPages400 == 0) == (ws.manuscriptLines20 == 0))
+                        && ((ws.manuscriptLines20 == 0) == (ws.netBodyChars == 0))
+                        && ((ws.readingTimeMinutes == 0) == (ws.netBodyChars == 0))
+                        && wsCrlf == ws
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

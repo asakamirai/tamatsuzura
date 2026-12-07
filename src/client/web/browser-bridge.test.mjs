@@ -28,6 +28,7 @@ import {
   readServiceWorkerStatusObject,
   resetSharedDbStateForTest,
   shouldCloseOverflowMenuOnEscape,
+  shouldCloseStatsPopoverOnEscape,
   shouldDismissToastOnEscape,
 } from "./browser-bridge.js";
 
@@ -1339,6 +1340,51 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
       shouldCloseOverflowMenuOnEscape(
         { key: "Escape", isComposing: true },
         makeDoc([".tt-overflow-panel.tt-overflow-open"])
+      ),
+      false
+    );
+  });
+
+  it("shouldCloseStatsPopoverOnEscape closes popover with higher priority than toast and yields to modals/recording/IME", () => {
+    const makeDoc = (selectors) => ({
+      querySelector: (sel) => (selectors.includes(sel) ? {} : null),
+      activeElement: null,
+    });
+    assert.equal(
+      shouldCloseStatsPopoverOnEscape({ key: "Escape" }, makeDoc([".tt-stats-popover"])),
+      true
+    );
+    assert.equal(
+      shouldCloseStatsPopoverOnEscape({ key: "Escape" }, makeDoc([".tt-stats-popover", ".tt-modal-backdrop"])),
+      false
+    );
+    assert.equal(
+      shouldCloseStatsPopoverOnEscape(
+        { key: "Escape" },
+        makeDoc([".tt-stats-popover", '[data-shortcut-recording="true"]'])
+      ),
+      false
+    );
+    assert.equal(
+      shouldCloseStatsPopoverOnEscape({ key: "Escape", isComposing: true }, makeDoc([".tt-stats-popover"])),
+      false
+    );
+    assert.equal(
+      shouldCloseStatsPopoverOnEscape({ key: "Escape", keyCode: 229 }, makeDoc([".tt-stats-popover"])),
+      false
+    );
+    assert.equal(
+      shouldCloseStatsPopoverOnEscape({ key: "Escape", defaultPrevented: true }, makeDoc([".tt-stats-popover"])),
+      false
+    );
+    assert.equal(
+      shouldCloseStatsPopoverOnEscape({ key: "Escape" }, makeDoc([])),
+      false
+    );
+    assert.equal(
+      shouldDismissToastOnEscape(
+        { key: "Escape" },
+        makeDoc(['.tt-toast [data-toast-close="true"]:not(:disabled)', ".tt-stats-popover"])
       ),
       false
     );

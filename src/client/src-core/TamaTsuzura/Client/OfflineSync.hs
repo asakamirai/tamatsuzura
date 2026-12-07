@@ -33,6 +33,9 @@ module TamaTsuzura.Client.OfflineSync
     , DisplaySettings(..)
     , defaultDisplaySettings
     , UserExtensionPrefs(..)
+    , sanitizeWritingGoalsMap
+    , upsertWritingGoal
+    , renameWritingGoalInMap
     , DocumentCursorPosition(..)
     , maxStoredCursorPositions
     , normalizeScrollTop
@@ -119,8 +122,9 @@ import qualified Data.Text.Encoding            as TxtEnc
 import           Data.Time.Clock               (NominalDiffTime, UTCTime, addUTCTime)
 import           Data.Time.Clock.POSIX         (utcTimeToPOSIXSeconds)
 import           Miso.Effect                   (Sub)
-import           TamaTsuzura.Client.Api        (ApiClientError(..))
-import           TamaTsuzura.Client.Macro     (MacroStore, encodeMacroStoreValue, parseMacroStoreValue)
+import           TamaTsuzura.Client.Api          (ApiClientError(..))
+import           TamaTsuzura.Client.EditorBridge (maxStoredWritingGoals, sanitizeWritingGoal)
+import           TamaTsuzura.Client.Macro        (MacroStore, encodeMacroStoreValue, parseMacroStoreValue)
 import           TamaTsuzura.Client.Shortcuts
     ( CustomShortcutMap
     , ShortcutOverride(..)
@@ -761,7 +765,7 @@ decodeDisplaySettingsJson :: Text -> DisplaySettings
 decodeDisplaySettingsJson rawJson =
     fromRight defaultDisplaySettings (Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson))
 
--- | ユーザー別に永続化する拡張機能・ショートカット・キーボードマクロ設定。
+-- | ユーザー別に永続化する拡張機能・ショートカット・キーボードマクロ・文書別目標文字数設定。
 data UserExtensionPrefs = UserExtensionPrefs
     { enabledIds      :: !(Set ExtensionId)
       -- ^ 有効化された拡張機能 ID 集合
@@ -771,9 +775,52 @@ data UserExtensionPrefs = UserExtensionPrefs
       -- ^ カスタムショートカット設定マップ (標準 34 操作 + 拡張コマンド)
     , keyboardMacros  :: !MacroStore
       -- ^ 複数スロットのキーボードマクロ設定・手順データ
+    , writingGoals    :: !(Map DocumentId Int)
+      -- ^ 文書別の目標文字数マップ (正整数・最大 'maxStoredWritingGoals' 件)
     } deriving (Eq, Show)
 
--- | ユーザー別の拡張機能・ショートカット・キーボードマクロ設定を IndexedDB 保存用 JSON へエンコードする。
+-- | 文書別目標文字数マップを許可範囲および最大件数へ安全にサニタイズする。
+sanitizeWritingGoalsMap :: Map DocumentId Int -> Map DocumentId Int
+sanitizeWritingGoalsMap rawMap =
+    Map.fromList
+        ( take maxStoredWritingGoals
+            [ (did, validGoal)
+            | (did, g) <- Map.toList rawMap
+            , Just validGoal <- [sanitizeWritingGoal g]
+            ]
+        )
+
+-- | 指定文書の目標文字数を上限件数 ('maxStoredWritingGoals') 内で登録・更新する。
+-- 既存件数が上限に達している場合でも対象文書 (@local-*@ 仮 ID を含む) が辞書順で切り捨てられないよう、
+-- 他エントリを最大 @maxStoredWritingGoals - 1@ 件に抑えた上で当該文書を確実に保持する。
+upsertWritingGoal :: DocumentId -> Int -> Map DocumentId Int -> Map DocumentId Int
+upsertWritingGoal docId rawGoal rawMap =
+    case sanitizeWritingGoal rawGoal of
+        Nothing        -> sanitizeWritingGoalsMap rawMap
+        Just validGoal ->
+            let sanitizedOthers :: Map DocumentId Int
+                sanitizedOthers =
+                    Map.fromList
+                        ( take (max 0 (maxStoredWritingGoals - 1))
+                            [ (did, validOther)
+                            | (did, g) <- Map.toList (Map.delete docId rawMap)
+                            , Just validOther <- [sanitizeWritingGoal g]
+                            ]
+                        )
+            in  Map.insert docId validGoal sanitizedOthers
+
+-- | オフライン作成文書の ID 昇格 (@local-*@ → サーバ ID) 時に目標文字数エントリのキーを付け替える。
+renameWritingGoalInMap :: DocumentId -> DocumentId -> Map DocumentId Int -> Map DocumentId Int
+renameWritingGoalInMap oldId newId goalsMap
+    | oldId == newId = goalsMap
+    | otherwise = case Map.lookup oldId goalsMap of
+        Nothing -> goalsMap
+        Just g  ->
+            let withoutOld :: Map DocumentId Int
+                withoutOld = Map.delete oldId goalsMap
+            in  Map.insertWith (\ _ existing -> existing) newId g withoutOld
+
+-- | ユーザー別の拡張機能・ショートカット・キーボードマクロ・目標文字数設定を IndexedDB 保存用 JSON へエンコードする。
 encodeUserExtensionPrefsJson :: UserId -> UserExtensionPrefs -> Text
 encodeUserExtensionPrefsJson uid prefs =
     TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode $ Aeson.object
@@ -782,6 +829,7 @@ encodeUserExtensionPrefsJson uid prefs =
         , "extensionParams"   Aeson..= encodedParams
         , "customShortcuts"   Aeson..= encodedShortcuts
         , "keyboardMacros"    Aeson..= encodeMacroStoreValue prefs.keyboardMacros
+        , "writingGoals"      Aeson..= encodedGoals
         ]
   where
     encodedParams :: Map Text (Map Text Text)
@@ -798,6 +846,12 @@ encodeUserExtensionPrefsJson uid prefs =
         , Just val <- [encodeOverride target ov]
         ]
 
+    encodedGoals :: Aeson.Value
+    encodedGoals = Aeson.Object $ AesonKeyMap.fromList
+        [ (AesonKey.fromText (toText did), Aeson.toJSON goalVal)
+        | (did, goalVal) <- Map.toList (sanitizeWritingGoalsMap prefs.writingGoals)
+        ]
+
     encodeOverride :: ShortcutTarget -> ShortcutOverride -> Maybe Aeson.Value
     encodeOverride _                 (OverrideChord chord) = Just (Aeson.String (encodeKeyChord chord))
     encodeOverride TargetBuiltin{}   OverrideDisabled      = Just Aeson.Null
@@ -808,6 +862,7 @@ data UserExtPrefsRecord = UserExtPrefsRecord
     , paramsRaw    :: !(Map Text (Map Text Text))
     , shortcutsRaw :: !(Maybe Aeson.Value)
     , macrosRaw    :: !(Maybe Aeson.Value)
+    , goalsRaw     :: !(Maybe Aeson.Value)
     } deriving (Eq, Show)
 
 instance FromJSON UserExtPrefsRecord where
@@ -817,6 +872,7 @@ instance FromJSON UserExtPrefsRecord where
             <*> obj Aeson..:? "extensionParams"   Aeson..!= Map.empty
             <*> obj Aeson..:? "customShortcuts"
             <*> obj Aeson..:? "keyboardMacros"
+            <*> obj Aeson..:? "writingGoals"
 
 data UserExtPrefsPayload = UserExtPrefsPayload
     { ok     :: !Bool
@@ -862,7 +918,19 @@ decodeUserExtensionPrefsJson rawJson =
             ]
         , customShortcuts = decodeCustomShortcutsValue rec.shortcutsRaw
         , keyboardMacros  = parseMacroStoreValue rec.macrosRaw
+        , writingGoals    = decodeWritingGoalsValue rec.goalsRaw
         }
+
+    decodeWritingGoalsValue :: Maybe Aeson.Value -> Map DocumentId Int
+    decodeWritingGoalsValue (Just (Aeson.Object km)) =
+        sanitizeWritingGoalsMap $ Map.fromList
+            [ (did, validGoal)
+            | (k, v) <- AesonKeyMap.toList km
+            , Right did <- [mkDocumentId (AesonKey.toText k)]
+            , Just rawGoal <- [AesonTypes.parseMaybe parseJSON v :: Maybe Int]
+            , Just validGoal <- [sanitizeWritingGoal rawGoal]
+            ]
+    decodeWritingGoalsValue _ = Map.empty
 
     decodeCustomShortcutsValue :: Maybe Aeson.Value -> CustomShortcutMap
     decodeCustomShortcutsValue (Just (Aeson.Object km)) = Map.fromList

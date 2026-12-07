@@ -5,11 +5,20 @@
 {-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Client.EditorBridge
-    ( -- * エディタ統計・検索状態・コマンド/イベント型
+    ( -- * エディタ統計・執筆統計・検索状態・コマンド/イベント型
       EditorStats(..)
     , emptyEditorStats
     , computeTextStats
     , utf16TextLength
+    , countCodePointsInUtf16Range
+    , WritingStats(..)
+    , emptyWritingStats
+    , computeWritingStats
+    , maxWritingGoalChars
+    , maxStoredWritingGoals
+    , sanitizeWritingGoal
+    , parseWritingGoalInput
+    , computeGoalProgressPercent
     , EditorSyncPayload(..)
     , EditorSearchParams(..)
     , EditorSearchStatus(..)
@@ -39,7 +48,8 @@ import qualified Data.Aeson                  as Aeson
 import           Data.Aeson.Types            (Parser, parseMaybe)
 import qualified Data.ByteString.Lazy        as LazyBS
 import qualified Data.Char                   as Char
-import           Data.Maybe                  (mapMaybe)
+import qualified Data.List                   as List
+import           Data.Maybe                  (fromMaybe, mapMaybe)
 import           Data.Text                   (Text)
 import qualified Data.Text                   as Txt
 import qualified Data.Text.Encoding          as TxtEnc
@@ -55,6 +65,7 @@ import           TamaTsuzura.Client.Macro
     )
 import           TamaTsuzura.Client.Shortcuts (ShortcutSyncBinding(..))
 import           TamaTsuzura.Common.Document  (DocumentFormat)
+import           TamaTsuzura.Common.Ruby      (stripRubyText)
 import           TamaTsuzura.Common.Text      (ToText(..))
 import           TamaTsuzura.ExtensionApi     (CommandId(..), ExtensionId(..))
 #ifdef WASM
@@ -64,39 +75,56 @@ import           Miso.DSL                    (asyncCallback1, fromJSVal, toJSVal
 
 -- | CodeMirror 6 エディタの文書統計およびカーソル位置・選択範囲。
 data EditorStats = EditorStats
-    { lineCount      :: !Int
+    { lineCount          :: !Int
       -- ^ 総行数 (1 以上)
-    , charCount      :: !Int
-      -- ^ 総文字数 (0 以上)
-    , cursorLine     :: !Int
+    , charCount          :: !Int
+      -- ^ 総 UTF-16 コード単位長 (0 以上、CodeMirror オフセット・拡張選択範囲クランプ用)
+    , cursorLine         :: !Int
       -- ^ 現在のカーソル行 (1 始まり)
-    , cursorCol      :: !Int
+    , cursorCol          :: !Int
       -- ^ 現在のカーソル列 (1 始まり)
-    , selectionStart :: !Int
-      -- ^ 現在の選択開始オフセット (0 始まり)
-    , selectionEnd   :: !Int
-      -- ^ 現在の選択終了オフセット (0 始まり)
+    , selectionStart     :: !Int
+      -- ^ 現在の選択開始オフセット (0 始まり、UTF-16 単位)
+    , selectionEnd       :: !Int
+      -- ^ 現在の選択終了オフセット (0 始まり、UTF-16 単位)
+    , codePointCount     :: !Int
+      -- ^ Unicode コードポイント基準の総文字数 (サロゲートペアを 1 文字として計上)
+    , selectedCodePoints :: !Int
+      -- ^ 現在の選択範囲の Unicode コードポイント文字数 (未選択時は 0)
     } deriving (Eq, Show)
 
 instance FromJSON EditorStats where
-    parseJSON = Aeson.withObject "EditorStats" $ \ obj ->
-        EditorStats
-            <$> obj Aeson..:  "lineCount"
-            <*> obj Aeson..:  "charCount"
-            <*> obj Aeson..:  "cursorLine"
-            <*> obj Aeson..:  "cursorCol"
-            <*> obj Aeson..:? "selectionStart" Aeson..!= 0
-            <*> obj Aeson..:? "selectionEnd"   Aeson..!= 0
+    parseJSON = Aeson.withObject "EditorStats" $ \ obj -> do
+        linesCnt  <- obj Aeson..:  "lineCount"
+        u16Chars  <- obj Aeson..:  "charCount"
+        cLine     <- obj Aeson..:  "cursorLine"
+        cCol      <- obj Aeson..:  "cursorCol"
+        selStart  <- obj Aeson..:? "selectionStart"     Aeson..!= 0
+        selEnd    <- obj Aeson..:? "selectionEnd"       Aeson..!= 0
+        cpCount   <- obj Aeson..:? "codePointCount"     Aeson..!= u16Chars
+        selCp     <- obj Aeson..:? "selectedCodePoints" Aeson..!= abs (selEnd - selStart)
+        pure EditorStats
+            { lineCount          = linesCnt
+            , charCount          = u16Chars
+            , cursorLine         = cLine
+            , cursorCol          = cCol
+            , selectionStart     = selStart
+            , selectionEnd       = selEnd
+            , codePointCount     = max 0 cpCount
+            , selectedCodePoints = max 0 selCp
+            }
 
 -- | 空文書時の初期エディタ統計。
 emptyEditorStats :: EditorStats
 emptyEditorStats = EditorStats
-    { lineCount      = 1
-    , charCount      = 0
-    , cursorLine     = 1
-    , cursorCol      = 1
-    , selectionStart = 0
-    , selectionEnd   = 0
+    { lineCount          = 1
+    , charCount          = 0
+    , cursorLine         = 1
+    , cursorCol          = 1
+    , selectionStart     = 0
+    , selectionEnd       = 0
+    , codePointCount     = 0
+    , selectedCodePoints = 0
     }
 
 -- | テキストの UTF-16 コード単位長を算出する (CodeMirror 6 の @doc.length@・選択オフセットと一致)。
@@ -104,8 +132,42 @@ emptyEditorStats = EditorStats
 utf16TextLength :: Text -> Int
 utf16TextLength = Txt.foldl' (\ acc ch -> acc + if Char.ord ch > 0xFFFF then 2 else 1) 0
 
+-- | LF 正規化後のテキストにおける UTF-16 オフセット範囲 @[anchorU16, headU16)@ 内の
+-- Unicode コードポイント文字数を算出する (逆向き選択・範囲外オフセットも安全にクランプする)。
+-- サロゲートペアの途中を指す境界でも JS 側 @doc.iterRange@ のコードポイント走査と一致する。
+countCodePointsInUtf16Range :: Text -> Int -> Int -> Int
+countCodePointsInUtf16Range body anchorU16 headU16 =
+    let fromU16 :: Int
+        fromU16 = max 0 (min anchorU16 headU16)
+
+        toU16 :: Int
+        toU16 = max 0 (max anchorU16 headU16)
+    in  if toU16 <= fromU16
+            then 0
+            else
+                let normalized :: Text
+                    normalized = Txt.replace "\r" "\n" (Txt.replace "\r\n" "\n" body)
+                in  go fromU16 toU16 0 0 normalized
+  where
+    go :: Int -> Int -> Int -> Int -> Text -> Int
+    go fromU16 toU16 pos acc rest
+        | pos >= toU16 = acc
+        | otherwise = case Txt.uncons rest of
+            Nothing -> acc
+            Just (ch, more) ->
+                let w :: Int
+                    w = if Char.ord ch > 0xFFFF then 2 else 1
+
+                    nextPos :: Int
+                    nextPos = pos + w
+
+                    nextAcc :: Int
+                    nextAcc = if nextPos > fromU16 then acc + 1 else acc
+                in  nextPos `seq` nextAcc `seq` go fromU16 toU16 nextPos nextAcc more
+
 -- | 生テキストから行数・文字数を純粋に算出する (エディタ未マウント時の初期表示・テスト用)。
--- CodeMirror 6 の @doc.length@ と一致するよう改行コードを LF へ正規化した UTF-16 長を返す。
+-- CodeMirror 6 の @doc.length@ と一致するよう改行コードを LF へ正規化した UTF-16 長と
+-- Unicode コードポイント基準の実文字数の双方を算出する。
 computeTextStats :: Text -> EditorStats
 computeTextStats body =
     let normalized :: Text
@@ -114,13 +176,147 @@ computeTextStats body =
         linesCnt :: Int
         linesCnt = 1 + Txt.count "\n" normalized
     in  EditorStats
-            { lineCount      = linesCnt
-            , charCount      = utf16TextLength normalized
-            , cursorLine     = 1
-            , cursorCol      = 1
-            , selectionStart = 0
-            , selectionEnd   = 0
+            { lineCount          = linesCnt
+            , charCount          = utf16TextLength normalized
+            , cursorLine         = 1
+            , cursorCol          = 1
+            , selectionStart     = 0
+            , selectionEnd       = 0
+            , codePointCount     = Txt.length normalized
+            , selectedCodePoints = 0
             }
+
+-- | 執筆統計の詳細メトリクス（Unicode コードポイント基準）。
+data WritingStats = WritingStats
+    { totalCodePoints    :: !Int
+      -- ^ 改行を含む全文字数（LF 正規化後の Unicode コードポイント数、サロゲートペアを 1 文字として計上）
+    , nonWhitespaceChars :: !Int
+      -- ^ 半角／全角スペース・タブ・改行等の空白文字を除いた文字数
+    , netBodyChars       :: !Int
+      -- ^ 'TamaTsuzura.Common.Ruby.stripRubyText' でルビ記法・読みおよび傍点記号 (@《《...》》@) を除外し、
+      -- 空白・改行を除いた純本文文字数（傍点対象語自体は本文文字として計上）
+    , manuscriptLines20  :: !Int
+      -- ^ 400 字詰め原稿用紙 (20 字 × 20 行) 基準の換算行数（純本文 0 文字時は 0）
+    , manuscriptPages400 :: !Int
+      -- ^ 400 字詰め原稿用紙換算枚数（@ceiling (manuscriptLines20 / 20)@、純本文 0 文字時は 0）
+    , readingTimeMinutes :: !Int
+      -- ^ 推定読了時間（分、純本文文字数を 500 文字/分で切り上げ換算、0 文字時は 0）
+    } deriving (Eq, Show)
+
+-- | 空文書時の初期執筆統計。
+emptyWritingStats :: WritingStats
+emptyWritingStats = WritingStats
+    { totalCodePoints    = 0
+    , nonWhitespaceChars = 0
+    , netBodyChars       = 0
+    , manuscriptLines20  = 0
+    , manuscriptPages400 = 0
+    , readingTimeMinutes = 0
+    }
+
+-- | 生テキストから詳細な執筆統計（実文字数・空白除外・ルビ/傍点記号除外・400 字原稿用紙換算・読了時間）を算出する。
+computeWritingStats :: Text -> WritingStats
+computeWritingStats body =
+    let normalized :: Text
+        normalized = Txt.replace "\r" "\n" (Txt.replace "\r\n" "\n" body)
+
+        totalCp :: Int
+        totalCp = Txt.length normalized
+
+        noWs :: Int
+        noWs = countNonWhitespace normalized
+
+        stripped :: Text
+        stripped = stripRubyText True normalized
+
+        netBody :: Int
+        netBody = countNonWhitespace stripped
+
+        msLines :: Int
+        msLines
+            | netBody == 0 = 0
+            | otherwise    = List.foldl' (\ acc ln -> acc + lineToRows20 ln) 0 (splitLinesForManuscript stripped)
+
+        msPages :: Int
+        msPages
+            | msLines == 0 = 0
+            | otherwise    = (msLines + 19) `div` 20
+
+        readMin :: Int
+        readMin
+            | netBody == 0 = 0
+            | otherwise    = (netBody + 499) `div` 500
+    in  WritingStats
+            { totalCodePoints    = totalCp
+            , nonWhitespaceChars = noWs
+            , netBodyChars       = netBody
+            , manuscriptLines20  = msLines
+            , manuscriptPages400 = msPages
+            , readingTimeMinutes = readMin
+            }
+  where
+    countNonWhitespace :: Text -> Int
+    countNonWhitespace = Txt.foldl' (\ acc ch -> if Char.isSpace ch then acc else acc + 1) 0
+
+    splitLinesForManuscript :: Text -> [Text]
+    splitLinesForManuscript txt =
+        let trimmedTrailingNl :: Text
+            trimmedTrailingNl = fromMaybe txt (Txt.stripSuffix "\n" txt)
+        in  if Txt.null trimmedTrailingNl
+                then []
+                else Txt.splitOn "\n" trimmedTrailingNl
+
+    lineToRows20 :: Text -> Int
+    lineToRows20 ln =
+        let len :: Int
+            len = Txt.length ln
+        in  if len == 0 then 1 else (len + 19) `div` 20
+
+-- | 文書ごとの目標文字数の上限値。
+maxWritingGoalChars :: Int
+maxWritingGoalChars = 10000000
+
+-- | ユーザー設定内に保持する文書別目標文字数マップの最大件数。
+maxStoredWritingGoals :: Int
+maxStoredWritingGoals = 500
+
+-- | 目標文字数を許可範囲 (@1 .. maxWritingGoalChars@) へサニタイズする。
+sanitizeWritingGoal :: Int -> Maybe Int
+sanitizeWritingGoal n
+    | n >= 1 && n <= maxWritingGoalChars = Just n
+    | otherwise                          = Nothing
+
+-- | UI 入力テキストを任意の目標文字数へパースする。
+-- 空文字（空白のみ含む）は @Just Nothing@ (目標解除)、正整数（全角数字・カンマ区切り許容）は @Just (Just n)@、
+-- カンマのみ・範囲外・非数値は @Nothing@ を返す。
+parseWritingGoalInput :: Text -> Maybe (Maybe Int)
+parseWritingGoalInput raw
+    | Txt.null (Txt.strip raw) = Just Nothing
+    | otherwise =
+        let cleaned :: Text
+            cleaned = Txt.filter (\ ch -> ch /= ',' && ch /= '，' && not (Char.isSpace ch)) (Txt.map normalizeDigit raw)
+        in  if not (Txt.null cleaned) && Txt.all Char.isDigit cleaned
+                then
+                    let noZeros :: Text
+                        noZeros = Txt.dropWhile (== '0') cleaned
+                    in  if not (Txt.null noZeros) && Txt.length noZeros <= 9
+                            then fmap Just (sanitizeWritingGoal (Txt.foldl' (\ acc ch -> acc * 10 + (Char.ord ch - Char.ord '0')) 0 noZeros))
+                            else Nothing
+                else Nothing
+  where
+    normalizeDigit :: Char -> Char
+    normalizeDigit ch
+        | ch >= '０' && ch <= '９' = Char.chr (Char.ord '0' + (Char.ord ch - Char.ord '０'))
+        | otherwise                = ch
+
+-- | 現在文字数と目標文字数から達成率 (%) を算出する（100% 超もそのまま返す、32-bit Wasm での乗算オーバーフローを防止）。
+computeGoalProgressPercent :: Int -> Int -> Int
+computeGoalProgressPercent currentChars goalChars
+    | goalChars <= 0 = 0
+    | otherwise      =
+        let pct :: Integer
+            pct = (toInteger (max 0 currentChars) * 100) `div` toInteger goalChars
+        in  fromInteger (min (toInteger (maxBound :: Int)) pct)
 
 -- | CodeMirror 6 へ文書状態を一括同期するためのペイロード。
 data EditorSyncPayload = EditorSyncPayload
