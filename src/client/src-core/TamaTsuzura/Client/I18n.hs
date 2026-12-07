@@ -430,6 +430,14 @@ data UiMessages = UiMessages
       -- ^ 確認用パスワード入力欄ラベル
     , authPasswordConfirmPh      :: !Text
       -- ^ 確認用パスワード入力欄プレースホルダー
+    , actionShowPassword         :: !Text
+      -- ^ パスワード入力欄を平文表示するトグルボタンラベル
+    , actionHidePassword         :: !Text
+      -- ^ パスワード入力欄をマスク表示へ戻すトグルボタンラベル
+    , ariaShowPasswordSuffix     :: !Text
+      -- ^ パスワード表示ボタンの aria-label 接尾辞 (対象欄ラベルと連結)
+    , ariaHidePasswordSuffix     :: !Text
+      -- ^ パスワード非表示ボタンの aria-label 接尾辞 (対象欄ラベルと連結)
     , noticeLoggedIn             :: !Text
       -- ^ ログイン完了通知
     , noticeRegistered           :: !Text
@@ -1641,6 +1649,10 @@ jaMessages = UiMessages
     , authPasswordHint           = "8 文字以上（UTF-8 で最大 128 バイト）"
     , authPasswordConfirmLabel   = "パスワード（確認）"
     , authPasswordConfirmPh      = "もう一度パスワードを入力"
+    , actionShowPassword         = "表示"
+    , actionHidePassword         = "隠す"
+    , ariaShowPasswordSuffix     = "を表示"
+    , ariaHidePasswordSuffix     = "を隠す"
     , noticeLoggedIn             = "ログインしました。"
     , noticeRegistered           = "アカウントを作成してログインしました。"
     , noticeLoggedOut            = "ログアウトしました。"

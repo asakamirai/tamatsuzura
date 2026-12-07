@@ -1009,6 +1009,47 @@ body {
   color: var(--tt-muted);
 }
 
+/* Password input with per-field visibility toggle (M44) */
+.tt-password-input-wrap {
+  display: flex;
+  align-items: stretch;
+  gap: 0.35rem;
+  width: 100%;
+  min-width: 0;
+}
+
+.tt-password-input {
+  flex: 1 1 0;
+  min-width: 0;
+  width: auto;
+}
+
+/* Suppress browser-native reveal/clear controls (e.g. Edge) to avoid duplicate toggles */
+.tt-password-input::-ms-reveal,
+.tt-password-input::-ms-clear {
+  display: none;
+}
+
+.tt-password-toggle-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  min-width: 3.4rem;
+  padding: 0.45rem 0.65rem;
+  font-size: 0.84rem;
+  margin-top: 0;
+}
+
+.tt-password-toggle-btn-active {
+  background: var(--tt-primary-soft);
+  border-color: var(--tt-primary-border);
+  color: var(--tt-primary-text);
+}
+
+.tt-password-toggle-btn-active:hover:not(:disabled) {
+  background: var(--tt-primary-soft);
+  border-color: var(--tt-primary);
+}
+
 .tt-suggestion-list {
   display: flex;
   flex-wrap: wrap;
@@ -7011,5 +7052,71 @@ body {
     min-width: auto;
     padding: 0.14rem 0.46rem;
     font-size: 0.72rem;
+  }
+}
+
+/* ============================================================================
+ * Compact Layout Density for Password Visibility Toggle (M44)
+ * Placed after M40 (.tt-auth-card .tt-btn) and M42 (.tt-modal-card .tt-btn) so
+ * margin-top: 0 and compact toggle button heights align cleanly with inputs
+ * while Standard mode preserves 44px touch targets.
+ * ============================================================================ */
+
+:root[data-layout-density="compact"] .tt-password-input-wrap {
+  gap: 0.25rem;
+}
+
+:root[data-layout-density="compact"] .tt-auth-form .tt-password-toggle-btn {
+  min-height: 34px;
+  min-width: 3rem;
+  padding: 0.2rem 0.5rem;
+  font-size: 0.78rem;
+  border-radius: 6px;
+  margin-top: 0;
+}
+
+:root[data-layout-density="compact"] .tt-modal-card .tt-password-toggle-btn {
+  min-height: 32px;
+  min-width: 2.9rem;
+  padding: 0.18rem 0.45rem;
+  font-size: 0.76rem;
+  border-radius: 6px;
+  margin-top: 0;
+}
+
+@media (max-width: 600px) {
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-password-input-wrap {
+    gap: 0.25rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-auth-form .tt-password-toggle-btn {
+    min-height: 34px;
+    min-width: 3rem;
+    padding: 0.2rem 0.5rem;
+    font-size: 0.78rem;
+    border-radius: 6px;
+    margin-top: 0;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-modal-card .tt-password-toggle-btn {
+    min-height: 32px;
+    min-width: 2.9rem;
+    padding: 0.18rem 0.45rem;
+    font-size: 0.76rem;
+    border-radius: 6px;
+    margin-top: 0;
+  }
+}
+
+@media (max-width: 359px) {
+  :root:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])) .tt-password-input-wrap {
+    gap: 0.2rem;
+  }
+
+  :root:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])) .tt-auth-form .tt-password-toggle-btn,
+  :root:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])) .tt-modal-card .tt-password-toggle-btn {
+    min-width: 2.6rem;
+    padding: 0.16rem 0.4rem;
+    font-size: 0.74rem;
   }
 }

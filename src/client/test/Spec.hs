@@ -179,6 +179,7 @@ import           TamaTsuzura.Client.App
     , statusNoticeMessage
     , draftFromDocument
     , editorDraftFromStored
+    , emptyAccountSettingsState
     , emptyAuthFormState
     , emptyEditorDraft
     , emptyRevisionHistoryState
@@ -13894,6 +13895,317 @@ spec = do
             stTrashedRepeat.macroUiState.macroRepeatModalOpen `shouldBe` False
             (stLeftDoc, _) <- runActionQueue baseEnv [SetEditorViewMode ModePreview] stRepeatOpen
             stLeftDoc.macroUiState.macroRepeatModalOpen `shouldBe` False
+
+    describe "M44 password visibility toggles" $ do
+        it "toggles auth form password fields independently, redacts AuthFormState Show, and auto-resets on mode switch and submit" $ do
+            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "bad credentials" Nothing)))))
+            let unauthBase :: ClientState
+                unauthBase =
+                    (initialClientState bundledExtensions)
+                        { connectionStatus    = ConnOnline
+                        , registrationEnabled = True
+                        , authState           = AuthUnauthenticated emptyAuthFormState
+                        }
+
+            -- 1. AuthFormState Show redacts raw password and confirmation inputs
+            (stTyped, _) <- runActionQueue env
+                [ SwitchAuthMode AuthModeRegister
+                , UpdateAuthUsername "alice_m44"
+                , UpdateAuthPassword "secret-auth-pw-123"
+                , UpdateAuthPasswordConfirm "secret-confirm-pw-456"
+                ]
+                unauthBase
+            let shownAuth :: Text
+                shownAuth = Txt.pack (show stTyped.authState)
+            shownAuth `shouldSatisfy` (not . Txt.isInfixOf "secret-auth-pw-123")
+            shownAuth `shouldSatisfy` (not . Txt.isInfixOf "secret-confirm-pw-456")
+            shownAuth `shouldSatisfy` Txt.isInfixOf "<redacted>"
+
+            -- 2. Register mode toggles password and confirmation independently; mode switch resets both
+            (stRegToggled, _) <- runActionQueue env
+                [ ToggleAuthPasswordVisibility
+                , ToggleAuthPasswordConfirmVisibility
+                ]
+                stTyped
+            case stRegToggled.authState of
+                AuthUnauthenticated form -> do
+                    form.showPassword `shouldBe` True
+                    form.showPasswordConfirm `shouldBe` True
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            (stRegOneOff, _) <- runUpdateStep env ToggleAuthPasswordVisibility stRegToggled
+            case stRegOneOff.authState of
+                AuthUnauthenticated form -> do
+                    form.showPassword `shouldBe` False
+                    form.showPasswordConfirm `shouldBe` True
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            (stSwitchedLogin, _) <- runUpdateStep env (SwitchAuthMode AuthModeLogin) stRegToggled
+            case stSwitchedLogin.authState of
+                AuthUnauthenticated form -> do
+                    form.mode `shouldBe` AuthModeLogin
+                    form.showPassword `shouldBe` False
+                    form.showPasswordConfirm `shouldBe` False
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            -- 3. In login mode, confirm toggle is ignored; password toggle works and SwitchAuthMode resets it
+            (stLoginToggled, _) <- runActionQueue env
+                [ ToggleAuthPasswordVisibility
+                , ToggleAuthPasswordConfirmVisibility
+                ]
+                stSwitchedLogin
+            case stLoginToggled.authState of
+                AuthUnauthenticated form -> do
+                    form.showPassword `shouldBe` True
+                    form.showPasswordConfirm `shouldBe` False
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            -- 4. Submitting login resets showPassword immediately and blocks toggles while isSubmitting
+            (stSubmitting, _) <- runUpdateStep env SubmitAuthForm stLoginToggled
+            case stSubmitting.authState of
+                AuthUnauthenticated form -> do
+                    form.isSubmitting `shouldBe` True
+                    form.showPassword `shouldBe` False
+                    form.showPasswordConfirm `shouldBe` False
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            (stBlockedToggle, _) <- runUpdateStep env ToggleAuthPasswordVisibility stSubmitting
+            case stBlockedToggle.authState of
+                AuthUnauthenticated form -> form.showPassword `shouldBe` False
+                other                    -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            -- 5. applyAuthSubmitted error keeps visibility flags False even if set before call
+            let stManualShow :: ClientState
+                stManualShow = unauthBase
+                    { authState = AuthUnauthenticated emptyAuthFormState
+                        { showPassword        = True
+                        , showPasswordConfirm = True
+                        }
+                    }
+                stAfterErr :: ClientState
+                stAfterErr = applyAuthSubmitted jaMessages 0 AuthModeLogin (Left (ClientNetworkError "offline")) stManualShow
+            case stAfterErr.authState of
+                AuthUnauthenticated form -> do
+                    form.showPassword `shouldBe` False
+                    form.showPasswordConfirm `shouldBe` False
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            -- 6. applyHealthResult with registrationEnabled=False forces login mode and resets both visibility flags
+            let closedHealth :: HealthStatus
+                closedHealth = HealthStatus
+                    { status              = "ok"
+                    , registrationEnabled = False
+                    }
+                stHealthDisabled :: ClientState
+                stHealthDisabled = applyHealthResult jaMessages (Right closedHealth) stRegToggled
+            case stHealthDisabled.authState of
+                AuthUnauthenticated form -> do
+                    form.mode `shouldBe` AuthModeLogin
+                    form.passwordConfirmInput `shouldBe` ""
+                    form.showPassword `shouldBe` False
+                    form.showPasswordConfirm `shouldBe` False
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            -- 7. SubmitAuthForm in register mode resets both flags (both normal submit and registration-disabled fallback)
+            (stRegValid, _) <- runActionQueue env
+                [ UpdateAuthPassword "secret-auth-pw-123"
+                , UpdateAuthPasswordConfirm "secret-auth-pw-123"
+                , ToggleAuthPasswordVisibility
+                , ToggleAuthPasswordConfirmVisibility
+                ]
+                stTyped
+            (stRegSubmitting, _) <- runUpdateStep env SubmitAuthForm stRegValid
+            case stRegSubmitting.authState of
+                AuthUnauthenticated form -> do
+                    form.isSubmitting `shouldBe` True
+                    form.showPassword `shouldBe` False
+                    form.showPasswordConfirm `shouldBe` False
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+            (stRegFallback, _) <- runUpdateStep env SubmitAuthForm
+                (stRegValid { connectionStatus = stRegValid.connectionStatus, registrationEnabled = False })
+            case stRegFallback.authState of
+                AuthUnauthenticated form -> do
+                    form.mode `shouldBe` AuthModeLogin
+                    form.showPassword `shouldBe` False
+                    form.showPasswordConfirm `shouldBe` False
+                other -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+
+        it "toggles all three account settings password fields independently and resets on close, submit, and response" $ do
+            authBase <- mkAuthenticatedState
+            newSession <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            (envOk, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict newSession))))
+            (envBadCur, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "bad current" (Just "current_password"))))))
+
+            -- 1. Toggles ignored while modal is closed
+            (stClosedToggle, _) <- runActionQueue envOk
+                [ ToggleCurrentPasswordVisibility
+                , ToggleNewPasswordVisibility
+                , ToggleNewPasswordConfirmVisibility
+                ]
+                authBase
+            stClosedToggle.accountSettings.showCurrentPassword `shouldBe` False
+            stClosedToggle.accountSettings.showNewPassword `shouldBe` False
+            stClosedToggle.accountSettings.showNewPasswordConfirm `shouldBe` False
+
+            -- 2. Independent toggling when open
+            (stOpen, _) <- runActionQueue envOk
+                [ ToggleAccountSettings
+                , InputCurrentPassword "cur-pass-123"
+                , InputNewPassword "new-pass-456"
+                , InputNewPasswordConfirm "new-pass-456"
+                , ToggleCurrentPasswordVisibility
+                , ToggleNewPasswordConfirmVisibility
+                ]
+                authBase
+            stOpen.accountSettings.showCurrentPassword `shouldBe` True
+            stOpen.accountSettings.showNewPassword `shouldBe` False
+            stOpen.accountSettings.showNewPasswordConfirm `shouldBe` True
+
+            -- 3. Blocked while busy
+            let stBusy :: ClientState
+                stBusy = stOpen { accountSettings = stOpen.accountSettings { isSavingProfile = True } }
+            (stBusyAfter, _) <- runUpdateStep envOk ToggleNewPasswordVisibility stBusy
+            stBusyAfter.accountSettings.showNewPassword `shouldBe` False
+
+            -- 4. Closing modal resets all visibility flags
+            (stClosed, _) <- runUpdateStep envOk ToggleAccountSettings stOpen
+            stClosed.accountSettings.showCurrentPassword `shouldBe` False
+            stClosed.accountSettings.showNewPassword `shouldBe` False
+            stClosed.accountSettings.showNewPasswordConfirm `shouldBe` False
+
+            -- 5. SubmitChangePassword resets all flags immediately and PasswordChanged (401 current_password and 200) keeps them False
+            (stSubmittingPw, _) <- runUpdateStep envBadCur SubmitChangePassword stOpen
+            stSubmittingPw.accountSettings.isChangingPassword `shouldBe` True
+            stSubmittingPw.accountSettings.showCurrentPassword `shouldBe` False
+            stSubmittingPw.accountSettings.showNewPassword `shouldBe` False
+            stSubmittingPw.accountSettings.showNewPasswordConfirm `shouldBe` False
+
+            (stBadCurDone, _) <- runActionQueue envBadCur [SubmitChangePassword] stOpen
+            stBadCurDone.accountSettings.showCurrentPassword `shouldBe` False
+            stBadCurDone.accountSettings.showNewPassword `shouldBe` False
+            stBadCurDone.accountSettings.showNewPasswordConfirm `shouldBe` False
+
+            (stGoodDone, _) <- runActionQueue envOk [SubmitChangePassword] stOpen
+            stGoodDone.accountSettings.showCurrentPassword `shouldBe` False
+            stGoodDone.accountSettings.showNewPassword `shouldBe` False
+            stGoodDone.accountSettings.showNewPasswordConfirm `shouldBe` False
+
+            -- 6. Session expiration resets account settings modal and all visibility flags
+            let stSessionExpired :: ClientState
+                stSessionExpired = applySessionExpired jaMessages stOpen
+            stSessionExpired.accountSettings.accountModalOpen `shouldBe` False
+            stSessionExpired.accountSettings.showCurrentPassword `shouldBe` False
+            stSessionExpired.accountSettings.showNewPassword `shouldBe` False
+            stSessionExpired.accountSettings.showNewPasswordConfirm `shouldBe` False
+
+        it "renders accessible per-field password toggles with safe attributes across auth screen and account modal" $ do
+            authBase <- mkAuthenticatedState
+            let renderStateHtml :: ClientState -> Text
+                renderStateHtml st =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st (viewClient jaMessages st)))
+
+                regDefault :: ClientState
+                regDefault =
+                    (initialClientState bundledExtensions)
+                        { connectionStatus    = ConnOnline
+                        , registrationEnabled = True
+                        , authState           = AuthUnauthenticated emptyAuthFormState { mode = AuthModeRegister }
+                        }
+
+                regPwShown :: ClientState
+                regPwShown =
+                    regDefault
+                        { authState = AuthUnauthenticated emptyAuthFormState
+                            { mode         = AuthModeRegister
+                            , showPassword = True
+                            }
+                        }
+
+                htmlRegDefault :: Text
+                htmlRegDefault = renderStateHtml regDefault
+
+                htmlRegPwShown :: Text
+                htmlRegPwShown = renderStateHtml regPwShown
+
+            -- Auth screen default: both fields masked, label for/id linked, safe attrs present
+            htmlRegDefault `shouldSatisfy` Txt.isInfixOf "for=\"tt-auth-password\""
+            htmlRegDefault `shouldSatisfy` Txt.isInfixOf "id=\"tt-auth-password\""
+            htmlRegDefault `shouldSatisfy` Txt.isInfixOf "for=\"tt-auth-password-confirm\""
+            htmlRegDefault `shouldSatisfy` Txt.isInfixOf "id=\"tt-auth-password-confirm\""
+            htmlRegDefault `shouldSatisfy` Txt.isInfixOf "autocapitalize=\"none\""
+            htmlRegDefault `shouldSatisfy` Txt.isInfixOf "autocomplete=\"new-password\""
+            htmlRegDefault `shouldSatisfy` Txt.isInfixOf "aria-label=\"パスワードを表示\""
+            htmlRegDefault `shouldSatisfy` Txt.isInfixOf "aria-label=\"パスワード（確認）を表示\""
+            htmlRegDefault `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"false\""
+            htmlRegDefault `shouldSatisfy` (not . Txt.isInfixOf "tt-password-toggle-btn-active")
+
+            -- Auth screen with main password shown: main switches to text/active while confirm stays masked
+            htmlRegPwShown `shouldSatisfy` Txt.isInfixOf "aria-label=\"パスワードを隠す\""
+            htmlRegPwShown `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"true\""
+            htmlRegPwShown `shouldSatisfy` Txt.isInfixOf "tt-password-toggle-btn-active"
+            htmlRegPwShown `shouldSatisfy` Txt.isInfixOf "aria-label=\"パスワード（確認）を表示\""
+            htmlRegPwShown `shouldSatisfy` Txt.isInfixOf "type=\"text\""
+            htmlRegPwShown `shouldSatisfy` Txt.isInfixOf "type=\"password\""
+
+            -- Account settings modal: 3 independent fields with distinct ids, labels, and aria-labels
+            let accShown :: ClientState
+                accShown = authBase
+                    { accountSettings = emptyAccountSettingsState
+                        { accountModalOpen = True
+                        , showNewPassword  = True
+                        }
+                    }
+                htmlAcc :: Text
+                htmlAcc = renderStateHtml accShown
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "for=\"tt-account-current-password\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "id=\"tt-account-current-password\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "for=\"tt-account-new-password\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "id=\"tt-account-new-password\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "for=\"tt-account-new-password-confirm\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "id=\"tt-account-new-password-confirm\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "autocomplete=\"current-password\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "autocomplete=\"new-password\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "aria-label=\"現在のパスワードを表示\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "aria-label=\"新しいパスワードを隠す\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "aria-label=\"新しいパスワード（確認）を表示\""
+            htmlAcc `shouldSatisfy` Txt.isInfixOf "tt-password-toggle-btn-active"
+
+            -- Submitting state disables the toggle button itself as well as inputs (both auth screen and account modal)
+            let assertToggleDisabled :: Text -> Text -> IO ()
+                assertToggleDisabled ariaLbl htmlText =
+                    case Txt.breakOn ("aria-label=\"" <> ariaLbl <> "\"") htmlText of
+                        (_, rest)
+                            | Txt.null rest ->
+                                expectationFailure ("Expected toggle button with aria-label: " <> Txt.unpack ariaLbl)
+                            | otherwise ->
+                                let buttonTag :: Text
+                                    buttonTag = Txt.takeWhile (/= '>') rest
+                                in  buttonTag `shouldSatisfy` Txt.isInfixOf "disabled"
+
+                submittingAuth :: ClientState
+                submittingAuth = regDefault
+                    { authState = AuthUnauthenticated emptyAuthFormState
+                        { mode         = AuthModeLogin
+                        , isSubmitting = True
+                        }
+                    }
+                htmlSubmitting :: Text
+                htmlSubmitting = renderStateHtml submittingAuth
+
+                busyAcc :: ClientState
+                busyAcc = authBase
+                    { accountSettings = emptyAccountSettingsState
+                        { accountModalOpen   = True
+                        , isChangingPassword = True
+                        }
+                    }
+                htmlBusyAcc :: Text
+                htmlBusyAcc = renderStateHtml busyAcc
+            assertToggleDisabled "パスワードを表示" htmlSubmitting
+            assertToggleDisabled "現在のパスワードを表示" htmlBusyAcc
+            assertToggleDisabled "新しいパスワードを表示" htmlBusyAcc
+            assertToggleDisabled "新しいパスワード（確認）を表示" htmlBusyAcc
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

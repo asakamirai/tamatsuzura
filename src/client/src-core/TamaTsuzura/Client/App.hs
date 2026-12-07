@@ -631,11 +631,34 @@ data AuthFormState = AuthFormState
       -- ^ パスワード入力値
     , passwordConfirmInput :: !Text
       -- ^ 確認用パスワード入力値 (新規登録時のみ使用)
+    , showPassword         :: !Bool
+      -- ^ パスワード入力欄を平文表示中か (既定 False)
+    , showPasswordConfirm  :: !Bool
+      -- ^ 確認用パスワード入力欄を平文表示中か (既定 False)
     , isSubmitting         :: !Bool
       -- ^ ログインまたは登録リクエスト送信中フラグ
     , formError            :: !(Maybe Text)
       -- ^ フォーム検証または認証 API 失敗時の日本語エラーメッセージ
-    } deriving (Eq, Show)
+    } deriving (Eq)
+
+instance Show AuthFormState where
+    show form =
+        "AuthFormState {mode = "
+            <> show form.mode
+            <> ", usernameInput = "
+            <> show form.usernameInput
+            <> ", displayNameInput = "
+            <> show form.displayNameInput
+            <> ", passwordInput = \"<redacted>\", passwordConfirmInput = \"<redacted>\""
+            <> ", showPassword = "
+            <> show form.showPassword
+            <> ", showPasswordConfirm = "
+            <> show form.showPasswordConfirm
+            <> ", isSubmitting = "
+            <> show form.isSubmitting
+            <> ", formError = "
+            <> show form.formError
+            <> "}"
 
 -- | アカウント設定モーダル (表示名変更・パスワード変更・全端末セッション失効) の状態。
 data AccountSettingsState = AccountSettingsState
@@ -649,6 +672,12 @@ data AccountSettingsState = AccountSettingsState
       -- ^ 新しいパスワード入力値
     , newPasswordConfirmInput :: !Text
       -- ^ 新しいパスワード確認入力値
+    , showCurrentPassword     :: !Bool
+      -- ^ 現在のパスワード入力欄を平文表示中か (既定 False)
+    , showNewPassword         :: !Bool
+      -- ^ 新しいパスワード入力欄を平文表示中か (既定 False)
+    , showNewPasswordConfirm  :: !Bool
+      -- ^ 新しいパスワード確認入力欄を平文表示中か (既定 False)
     , isSavingProfile         :: !Bool
       -- ^ @PUT /api/auth/profile@ 送信中か
     , isChangingPassword      :: !Bool
@@ -668,6 +697,12 @@ instance Show AccountSettingsState where
             <> ", accountDisplayNameInput = "
             <> show acc.accountDisplayNameInput
             <> ", currentPasswordInput = \"<redacted>\", newPasswordInput = \"<redacted>\", newPasswordConfirmInput = \"<redacted>\""
+            <> ", showCurrentPassword = "
+            <> show acc.showCurrentPassword
+            <> ", showNewPassword = "
+            <> show acc.showNewPassword
+            <> ", showNewPasswordConfirm = "
+            <> show acc.showNewPasswordConfirm
             <> ", isSavingProfile = "
             <> show acc.isSavingProfile
             <> ", isChangingPassword = "
@@ -688,6 +723,9 @@ emptyAccountSettingsState = AccountSettingsState
     , currentPasswordInput    = ""
     , newPasswordInput        = ""
     , newPasswordConfirmInput = ""
+    , showCurrentPassword     = False
+    , showNewPassword         = False
+    , showNewPasswordConfirm  = False
     , isSavingProfile         = False
     , isChangingPassword      = False
     , isRevokingSessions      = False
@@ -796,6 +834,8 @@ emptyAuthFormState = AuthFormState
     , displayNameInput     = ""
     , passwordInput        = ""
     , passwordConfirmInput = ""
+    , showPassword         = False
+    , showPasswordConfirm  = False
     , isSubmitting         = False
     , formError            = Nothing
     }
@@ -1732,6 +1772,10 @@ data ClientAction
       -- ^ 認証フォームのパスワード入力変更
     | UpdateAuthPasswordConfirm !Text
       -- ^ 認証フォームの確認用パスワード入力変更
+    | ToggleAuthPasswordVisibility
+      -- ^ 認証フォームのパスワード表示/非表示切替
+    | ToggleAuthPasswordConfirmVisibility
+      -- ^ 認証フォームの確認用パスワード表示/非表示切替
     | SubmitAuthForm
       -- ^ ログインまたは新規登録フォームの送信
     | AuthSubmitted !Int !AuthFormMode !(Either ApiClientError AuthSessionResponse)
@@ -2074,6 +2118,12 @@ data ClientAction
       -- ^ 新しいパスワード入力変更
     | InputNewPasswordConfirm !Text
       -- ^ 新しいパスワード確認入力変更
+    | ToggleCurrentPasswordVisibility
+      -- ^ 現在のパスワード表示/非表示切替
+    | ToggleNewPasswordVisibility
+      -- ^ 新しいパスワード表示/非表示切替
+    | ToggleNewPasswordConfirmVisibility
+      -- ^ 新しいパスワード確認表示/非表示切替
     | SubmitChangePassword
       -- ^ @PUT /api/auth/password@ の送信
     | PasswordChanged !Int !(Either ApiClientError AuthSessionResponse)
@@ -2529,6 +2579,8 @@ applyAuthSubmitted msgs seqNo submittedMode result state
                         in  form
                                 { mode                 = if forceLogin then AuthModeLogin else form.mode
                                 , passwordConfirmInput = if forceLogin then "" else form.passwordConfirmInput
+                                , showPassword         = False
+                                , showPasswordConfirm  = False
                                 , isSubmitting         = False
                                 , formError            = Just errText
                                 }
@@ -3313,6 +3365,8 @@ applyHealthResult _ (Right health) state =
                     AuthUnauthenticated form
                         { mode                 = AuthModeLogin
                         , passwordConfirmInput = ""
+                        , showPassword         = False
+                        , showPasswordConfirm  = False
                         , formError            = Nothing
                         }
             other -> other
@@ -5463,6 +5517,8 @@ updateClientCore env action = case action of
                         { authState = AuthUnauthenticated form
                             { mode                 = nextMode
                             , passwordConfirmInput = ""
+                            , showPassword         = False
+                            , showPasswordConfirm  = False
                             , formError            = Nothing
                             }
                         }
@@ -5475,6 +5531,16 @@ updateClientCore env action = case action of
         updateAuthFormField (\ form -> form { passwordInput = txt, formError = Nothing })
     UpdateAuthPasswordConfirm txt ->
         updateAuthFormField (\ form -> form { passwordConfirmInput = txt, formError = Nothing })
+    ToggleAuthPasswordVisibility ->
+        updateAuthFormField $ \ form ->
+            if form.isSubmitting
+                then form
+                else form { showPassword = not form.showPassword }
+    ToggleAuthPasswordConfirmVisibility ->
+        updateAuthFormField $ \ form ->
+            if form.isSubmitting || form.mode /= AuthModeRegister
+                then form
+                else form { showPasswordConfirm = not form.showPasswordConfirm }
     SubmitAuthForm -> do
         st <- get
         case st.authState of
@@ -5489,8 +5555,10 @@ updateClientCore env action = case action of
                                     seqNo = st.authSessionSeq
                                 modify $ \ s -> s
                                     { authState    = AuthUnauthenticated form
-                                        { isSubmitting = True
-                                        , formError    = Nothing
+                                        { showPassword        = False
+                                        , showPasswordConfirm = False
+                                        , isSubmitting        = True
+                                        , formError           = Nothing
                                         }
                                     , lastError    = Nothing
                                     , statusNotice = Nothing
@@ -5501,6 +5569,8 @@ updateClientCore env action = case action of
                             updateAuthFormField $ \ f -> f
                                 { mode                 = AuthModeLogin
                                 , passwordConfirmInput = ""
+                                , showPassword         = False
+                                , showPasswordConfirm  = False
                                 , formError            = Nothing
                                 }
                         | otherwise ->
@@ -5512,8 +5582,10 @@ updateClientCore env action = case action of
                                     seqNo = st.authSessionSeq
                                 modify $ \ s -> s
                                     { authState    = AuthUnauthenticated form
-                                        { isSubmitting = True
-                                        , formError    = Nothing
+                                        { showPassword        = False
+                                        , showPasswordConfirm = False
+                                        , isSubmitting        = True
+                                        , formError           = Nothing
                                         }
                                     , lastError    = Nothing
                                     , statusNotice = Nothing
@@ -9984,6 +10056,21 @@ updateClientCore env action = case action of
         modify (\ s -> s { accountSettings = s.accountSettings { newPasswordInput = raw, panelError = Nothing } })
     InputNewPasswordConfirm raw ->
         modify (\ s -> s { accountSettings = s.accountSettings { newPasswordConfirmInput = raw, panelError = Nothing } })
+    ToggleCurrentPasswordVisibility ->
+        modify $ \ s ->
+            if s.accountSettings.accountModalOpen && not (isAccountSettingsBusy s.accountSettings)
+                then s { accountSettings = s.accountSettings { showCurrentPassword = not s.accountSettings.showCurrentPassword } }
+                else s
+    ToggleNewPasswordVisibility ->
+        modify $ \ s ->
+            if s.accountSettings.accountModalOpen && not (isAccountSettingsBusy s.accountSettings)
+                then s { accountSettings = s.accountSettings { showNewPassword = not s.accountSettings.showNewPassword } }
+                else s
+    ToggleNewPasswordConfirmVisibility ->
+        modify $ \ s ->
+            if s.accountSettings.accountModalOpen && not (isAccountSettingsBusy s.accountSettings)
+                then s { accountSettings = s.accountSettings { showNewPasswordConfirm = not s.accountSettings.showNewPasswordConfirm } }
+                else s
     SubmitChangePassword -> do
         st <- get
         case currentAuthSession st of
@@ -10009,8 +10096,11 @@ updateClientCore env action = case action of
                                             }
                                     modify $ \ s -> s
                                         { accountSettings = acc
-                                            { isChangingPassword = True
-                                            , panelError         = Nothing
+                                            { showCurrentPassword    = False
+                                            , showNewPassword        = False
+                                            , showNewPasswordConfirm = False
+                                            , isChangingPassword     = True
+                                            , panelError             = Nothing
                                             }
                                         }
                                     withAuthedApi (\ api -> PasswordChanged seqNo <$> changeUserPassword api session.csrfToken req)
@@ -10023,9 +10113,12 @@ updateClientCore env action = case action of
                     when (seqNo == st.authSessionSeq) $
                         modify $ \ s -> s
                             { accountSettings = s.accountSettings
-                                { isChangingPassword   = False
-                                , currentPasswordInput = ""
-                                , panelError           = Just env.messages.errCurrentPasswordIncorrect
+                                { isChangingPassword     = False
+                                , currentPasswordInput   = ""
+                                , showCurrentPassword    = False
+                                , showNewPassword        = False
+                                , showNewPasswordConfirm = False
+                                , panelError             = Just env.messages.errCurrentPasswordIncorrect
                                 }
                             }
             _ ->
@@ -10034,8 +10127,11 @@ updateClientCore env action = case action of
                         Left err ->
                             modify $ \ s -> s
                                 { accountSettings = s.accountSettings
-                                    { isChangingPassword = False
-                                    , panelError         = Just (formatApiClientError env.messages err)
+                                    { isChangingPassword     = False
+                                    , showCurrentPassword    = False
+                                    , showNewPassword        = False
+                                    , showNewPasswordConfirm = False
+                                    , panelError             = Just (formatApiClientError env.messages err)
                                     }
                                 }
                         Right newSession -> do
@@ -10046,6 +10142,9 @@ updateClientCore env action = case action of
                                     , currentPasswordInput    = ""
                                     , newPasswordInput        = ""
                                     , newPasswordConfirmInput = ""
+                                    , showCurrentPassword     = False
+                                    , showNewPassword         = False
+                                    , showNewPasswordConfirm  = False
                                     , panelError              = Nothing
                                     }
                                 }

@@ -286,19 +286,18 @@ viewAuthScreen msgs allowReg form =
                         ]
                   ]
                     <> displayNameField
-                    <> [ H.label_ [ HP.class_ "tt-field" ]
-                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.authPasswordLabel) ]
-                            , H.input_
-                                ( [ HP.type_ "password"
-                                  , HP.name_ "password"
-                                  , HP.class_ "tt-input"
-                                  , HP.value_ (ms form.passwordInput)
-                                  , HP.placeholder_ (ms msgs.authPasswordPlaceholder)
-                                  , textProp "autocomplete" passwordAutoComplete
-                                  , HE.onInput (UpdateAuthPassword . toTextFromMiso)
-                                  ] <> disabledAttr form.isSubmitting
-                                )
-                            ]
+                    <> [ viewPasswordField msgs PasswordFieldConfig
+                            { fieldId      = "tt-auth-password"
+                            , fieldName    = "password"
+                            , labelText    = msgs.authPasswordLabel
+                            , fieldValue   = form.passwordInput
+                            , placeholder  = Just msgs.authPasswordPlaceholder
+                            , autoComplete = passwordAutoComplete
+                            , isVisible    = form.showPassword
+                            , isDisabled   = form.isSubmitting
+                            , onInputAct   = UpdateAuthPassword
+                            , onToggleAct  = ToggleAuthPasswordVisibility
+                            }
                        ]
                     <> passwordRegisterFields
                     <> [ H.button_
@@ -381,19 +380,18 @@ viewAuthScreen msgs allowReg form =
         | not isRegister = []
         | otherwise =
             [ H.span_ [ HP.class_ "tt-auth-hint" ] [ text (ms msgs.authPasswordHint) ]
-            , H.label_ [ HP.class_ "tt-field" ]
-                [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.authPasswordConfirmLabel) ]
-                , H.input_
-                    ( [ HP.type_ "password"
-                      , HP.name_ "password_confirm"
-                      , HP.class_ "tt-input"
-                      , HP.value_ (ms form.passwordConfirmInput)
-                      , HP.placeholder_ (ms msgs.authPasswordConfirmPh)
-                      , textProp "autocomplete" "new-password"
-                      , HE.onInput (UpdateAuthPasswordConfirm . toTextFromMiso)
-                      ] <> disabledAttr form.isSubmitting
-                    )
-                ]
+            , viewPasswordField msgs PasswordFieldConfig
+                { fieldId      = "tt-auth-password-confirm"
+                , fieldName    = "password_confirm"
+                , labelText    = msgs.authPasswordConfirmLabel
+                , fieldValue   = form.passwordConfirmInput
+                , placeholder  = Just msgs.authPasswordConfirmPh
+                , autoComplete = "new-password"
+                , isVisible    = form.showPasswordConfirm
+                , isDisabled   = form.isSubmitting
+                , onInputAct   = UpdateAuthPasswordConfirm
+                , onToggleAct  = ToggleAuthPasswordConfirmVisibility
+                }
             ]
 
 viewDisplaySettingsBar ::
@@ -4495,43 +4493,43 @@ viewAccountSettingsModal msgs userProf acc =
                         [ HP.class_ "tt-account-form"
                         , HE.onSubmit SubmitChangePassword
                         ]
-                        [ H.label_ [ HP.class_ "tt-field" ]
-                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.accountCurrentPasswordLabel) ]
-                            , H.input_
-                                ( [ HP.type_ "password"
-                                  , HP.name_ "current_password"
-                                  , HP.class_ "tt-input"
-                                  , HP.value_ (ms acc.currentPasswordInput)
-                                  , HP.autocomplete_ "current-password"
-                                  , HE.onInput (InputCurrentPassword . fromMisoString)
-                                  ] <> disabledAttr busy
-                                )
-                            ]
-                        , H.label_ [ HP.class_ "tt-field" ]
-                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.accountNewPasswordLabel) ]
-                            , H.input_
-                                ( [ HP.type_ "password"
-                                  , HP.name_ "new_password"
-                                  , HP.class_ "tt-input"
-                                  , HP.value_ (ms acc.newPasswordInput)
-                                  , HP.autocomplete_ "new-password"
-                                  , HE.onInput (InputNewPassword . fromMisoString)
-                                  ] <> disabledAttr busy
-                                )
-                            ]
+                        [ viewPasswordField msgs PasswordFieldConfig
+                            { fieldId      = "tt-account-current-password"
+                            , fieldName    = "current_password"
+                            , labelText    = msgs.accountCurrentPasswordLabel
+                            , fieldValue   = acc.currentPasswordInput
+                            , placeholder  = Nothing
+                            , autoComplete = "current-password"
+                            , isVisible    = acc.showCurrentPassword
+                            , isDisabled   = busy
+                            , onInputAct   = InputCurrentPassword
+                            , onToggleAct  = ToggleCurrentPasswordVisibility
+                            }
+                        , viewPasswordField msgs PasswordFieldConfig
+                            { fieldId      = "tt-account-new-password"
+                            , fieldName    = "new_password"
+                            , labelText    = msgs.accountNewPasswordLabel
+                            , fieldValue   = acc.newPasswordInput
+                            , placeholder  = Nothing
+                            , autoComplete = "new-password"
+                            , isVisible    = acc.showNewPassword
+                            , isDisabled   = busy
+                            , onInputAct   = InputNewPassword
+                            , onToggleAct  = ToggleNewPasswordVisibility
+                            }
                         , H.span_ [ HP.class_ "tt-auth-hint" ] [ text (ms msgs.authPasswordHint) ]
-                        , H.label_ [ HP.class_ "tt-field" ]
-                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.accountNewPasswordConfirmLabel) ]
-                            , H.input_
-                                ( [ HP.type_ "password"
-                                  , HP.name_ "new_password_confirm"
-                                  , HP.class_ "tt-input"
-                                  , HP.value_ (ms acc.newPasswordConfirmInput)
-                                  , HP.autocomplete_ "new-password"
-                                  , HE.onInput (InputNewPasswordConfirm . fromMisoString)
-                                  ] <> disabledAttr busy
-                                )
-                            ]
+                        , viewPasswordField msgs PasswordFieldConfig
+                            { fieldId      = "tt-account-new-password-confirm"
+                            , fieldName    = "new_password_confirm"
+                            , labelText    = msgs.accountNewPasswordConfirmLabel
+                            , fieldValue   = acc.newPasswordConfirmInput
+                            , placeholder  = Nothing
+                            , autoComplete = "new-password"
+                            , isVisible    = acc.showNewPasswordConfirm
+                            , isDisabled   = busy
+                            , onInputAct   = InputNewPasswordConfirm
+                            , onToggleAct  = ToggleNewPasswordConfirmVisibility
+                            }
                         , H.button_
                             ( [ HP.type_ "submit"
                               , HP.class_ "tt-btn tt-btn-primary"
@@ -4999,6 +4997,82 @@ viewConfirmModal titleText bodyText confirmLabel cancelLabel onConfirm onCancel 
                 ]
             ]
         ]
+
+data PasswordFieldConfig = PasswordFieldConfig
+    { fieldId      :: !MisoString
+    , fieldName    :: !MisoString
+    , labelText    :: !Text
+    , fieldValue   :: !Text
+    , placeholder  :: !(Maybe Text)
+    , autoComplete :: !MisoString
+    , isVisible    :: !Bool
+    , isDisabled   :: !Bool
+    , onInputAct   :: !(Text -> ClientAction)
+    , onToggleAct  :: !ClientAction
+    }
+
+-- | 個別の表示/非表示トグルボタン付きパスワード入力欄を描画する。
+-- @\<label\>@ 内に @\<button\>@ をネストするとラベル押下時にボタン誤発火が起きるため、
+-- @for@ / @id@ による明示紐付けと横並びラッパーを採用している。
+viewPasswordField :: UiMessages -> PasswordFieldConfig -> View () () ClientState ClientAction
+viewPasswordField msgs cfg =
+    H.div_ [ HP.class_ "tt-field" ]
+        [ H.label_
+            [ HP.for_ cfg.fieldId
+            , HP.class_ "tt-field-label"
+            ]
+            [ text (ms cfg.labelText) ]
+        , H.div_ [ HP.class_ "tt-password-input-wrap" ]
+            [ H.input_
+                ( [ HP.id_ cfg.fieldId
+                  , HP.type_ inputType
+                  , HP.name_ cfg.fieldName
+                  , HP.class_ "tt-input tt-password-input"
+                  , HP.value_ (ms cfg.fieldValue)
+                  , HP.autocomplete_ cfg.autoComplete
+                  , textProp "autocapitalize" "none"
+                  -- Miso の diffProps は "spellcheck" / "autocorrect" が DOM プロパティとして存在する場合
+                  -- プロパティ代入を行うため、JS truthy 変換による意図しない有効化を防ぐべく boolProp False を渡す。
+                  , boolProp "autocorrect" False
+                  , boolProp "spellcheck" False
+                  , HE.onInput (cfg.onInputAct . toTextFromMiso)
+                  ]
+                    <> placeholderAttr
+                    <> disabledAttr cfg.isDisabled
+                )
+            , H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ (ms toggleBtnClass)
+                  , HP.aria_ "pressed" (if cfg.isVisible then "true" else "false")
+                  , HP.aria_ "label" (ms toggleAriaLabel)
+                  , HE.onClick cfg.onToggleAct
+                  ] <> disabledAttr cfg.isDisabled
+                )
+                [ text (ms toggleLabel) ]
+            ]
+        ]
+  where
+    inputType :: MisoString
+    inputType = if cfg.isVisible then "text" else "password"
+
+    placeholderAttr :: [Attribute ClientState ClientAction]
+    placeholderAttr = case cfg.placeholder of
+        Just ph -> [ HP.placeholder_ (ms ph) ]
+        Nothing -> []
+
+    toggleLabel :: Text
+    toggleLabel =
+        if cfg.isVisible then msgs.actionHidePassword else msgs.actionShowPassword
+
+    toggleAriaLabel :: Text
+    toggleAriaLabel =
+        cfg.labelText <> if cfg.isVisible then msgs.ariaHidePasswordSuffix else msgs.ariaShowPasswordSuffix
+
+    toggleBtnClass :: Text
+    toggleBtnClass =
+        if cfg.isVisible
+            then "tt-btn tt-btn-secondary tt-password-toggle-btn tt-password-toggle-btn-active"
+            else "tt-btn tt-btn-secondary tt-password-toggle-btn"
 
 disabledAttr :: Bool -> [Attribute ClientState ClientAction]
 disabledAttr True  = [ HP.disabled_ ]
