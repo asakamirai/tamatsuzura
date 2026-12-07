@@ -1739,10 +1739,16 @@ class TamaTsuzuraEditorManager {
         }
       }
       if (update.docChanged || self.pendingCompositionSync) {
+        const isMacroReplayCommit =
+          update.docChanged &&
+          update.transactions.length > 0 &&
+          update.transactions.every((tr) => Boolean(tr.annotation(macroReplayAnnotation)));
         self.pendingCompositionSync = false;
         self.cancelPendingRestore();
         self.hasUserPositionDirty = true;
-        self.scheduleBodySync(update.state);
+        if (!isMacroReplayCommit) {
+          self.scheduleBodySync(update.state);
+        }
         self.scheduleCursorPositionEmit();
       } else if (update.selectionSet) {
         self.cancelPendingRestore();
@@ -3107,6 +3113,7 @@ class TamaTsuzuraEditorManager {
             scrollIntoView: true,
             annotations: [isolateHistory.of("full"), macroReplayAnnotation.of(true)],
           });
+          this.clearBodySyncTimer();
           this.emitBodyFromState(this.view.state);
         } else if (
           finalSel.anchor !== session.initialSelection.anchor ||
@@ -3259,7 +3266,7 @@ class TamaTsuzuraEditorManager {
               this.focusRetryRafId = requestAnimationFrame(() => tryFocusEditor(remainingAttempts - 1));
             }
           };
-          tryFocusEditor(4);
+          tryFocusEditor(12);
         } else {
           this.pendingFocus = true;
         }

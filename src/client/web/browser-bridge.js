@@ -252,13 +252,12 @@ function handlePreviewAnchorClick(event) {
   if (!anchor) {
     return;
   }
-  // Always prevent native fragment navigation inside the preview pane so
-  // broken/empty "#..." anchors never pollute window.location.hash or History.
-  if (typeof event.preventDefault === "function") {
-    event.preventDefault();
-  }
   const targetId = extractPreviewAnchorTargetId(anchor.getAttribute("href"));
   if (!targetId || typeof document === "undefined") {
+    // Prevent empty "#" fragment clicks from mutating window.location.hash / History.
+    if (typeof event.preventDefault === "function") {
+      event.preventDefault();
+    }
     return;
   }
   const previewScope = anchor.closest(".tt-preview-pane") || anchor.closest(".tt-md-preview");
@@ -283,8 +282,13 @@ function handlePreviewAnchorClick(event) {
   const mySeq = previewAnchorJumpSeq;
   const existing = findTargetInPreview();
   if (existing) {
-    scrollToHeading(existing);
+    // Target heading is already rendered: allow native browser fragment scroll and
+    // #tt-md-h-... hash update (preserving M25 TOC anchor non-collision behavior).
     return;
+  }
+  // Target heading is not currently in preview DOM: prevent native broken-hash navigation.
+  if (typeof event.preventDefault === "function") {
+    event.preventDefault();
   }
   const expandAllBtn =
     (previewScope && typeof previewScope.querySelector === "function"
@@ -305,6 +309,17 @@ function handlePreviewAnchorClick(event) {
     const appeared = findTargetInPreview();
     if (appeared) {
       scrollToHeading(appeared);
+      if (
+        typeof window !== "undefined" &&
+        window.history &&
+        typeof window.history.replaceState === "function"
+      ) {
+        try {
+          window.history.replaceState(null, "", "#" + encodeURIComponent(targetId));
+        } catch (_histErr) {
+          // Ignore replaceState failures in restricted contexts
+        }
+      }
       return;
     }
     if (Date.now() < deadline && typeof requestAnimationFrame === "function") {

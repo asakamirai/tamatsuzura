@@ -54,7 +54,7 @@
   - 一部ブラウザ環境（特に macOS Safari / Chrome の `Cmd+[` / `Cmd+]` による履歴の戻る／進む、Firefox / Chrome の `Ctrl+Shift+P` 等）では、ページ側の `preventDefault()` よりブラウザ自身の予約ショートカットが優先される場合があります。
 - **実装上の配慮**:
   - macOS / iPadOS では主修飾キーを `Cmd (⌘)` に統一し、リンク挿入は `Cmd+K` のみを受け付けて `Ctrl+K` を奪いません。拡張コマンドパレットは `Cmd+Shift+P`（Windows / Linux は `Ctrl+Shift+P`）へ移行しています。
-  - `Option` 併用ショートカット（`Cmd+Option+0`〜`6`・`Cmd+Option+P`・`Cmd+Option+R`・`Cmd+Option+D`・`Cmd+Option+F`、および M43 キーボードマクロの `Cmd+Option+Shift+R` / `Cmd+Option+X` / `Cmd+Option+Shift+X` / `Cmd+Option+Shift+M`）は `event.code` を併用して macOS 固有の特殊記号化を吸収しています。置換は `Cmd+Option+F` に加え Google ドキュメント準拠の `Cmd+Shift+H` にも対応しています。
+  - `Option` 併用ショートカット（`Cmd+Option+0`〜`6`・`Cmd+Option+P`・`Cmd+Option+R`・`Cmd+Option+D`・`Cmd+Option+F`、および M43 キーボードマクロの `Cmd+Option+Shift+R` / `Cmd+Option+X` / `Cmd+Option+Shift+X` / `Cmd+Option+Shift+M`）は macOS に限り `event.code` を併用して macOS 固有の特殊記号化を吸収しています（Windows / Linux では非 QWERTY 配列での誤爆を防ぐため論理 ASCII `event.key` を優先します）。置換は `Cmd+Option+F` に加え Google ドキュメント準拠の `Cmd+Shift+H` にも対応し、CodeMirror 標準の未スタイル英語行ジャンプダイアログ (`Mod-Alt-g`) は抑止しています。
   - ブラウザ予約キーが優先される環境向けに、字下げ／字上げは `Tab` / `Shift+Tab`（`Cmd+]` / `Cmd+[` の代替・カスタマイズ対象外の固定基本キーとして常に維持）、コマンドパレットはツールバーの **コマンド** ボタン、ショートカット一覧は `Cmd+/` に加えヘッダメニューの **ショートカット** ボタン、キーボードマクロ操作はツールバーの **その他** メニューおよびコマンドパレットから常に利用できるよう代替導線を提供しています。
   - PC ブラウザ向けのショートカットキーカスタマイズ機能（M31）では、OS・ブラウザ必須操作の破壊および特殊文字入力との衝突を防ぐため、修飾なし文字／`Shift` 単独・`Alt`（`Option`）単独・macOS の `Option+Shift` 単独・ブラウザ予約キー（`Mod+C`/`V`/`X`/`A`/`W`/`T`/`N`/`R`/`Q`/`L`/`0`、`F1`/`F5`/`F11`/`F12`、macOS の `Cmd+H`/`M` および Safari/Chrome 終了・即時終了系の `Cmd+Option+Q` / `Cmd+Option+Shift+Q`）・`[`/`]` への `Shift`/`Alt` 併用を割り当て禁止としています。また、カスタマイズ時に `Mod+/` を無効化した場合もヘッダの **ショートカット** ボタンからモーダルを開いて復元できます。
 
@@ -69,3 +69,10 @@
 - **実装上の配慮**:
   - `src/client/web/editor-entry.js` では `compositionstart`/`compositionend` に加え、CodeMirror の `view.composing` 状態遷移を監視して IME 変換途中のステップ記録を除外し、確定テキストのみを単一の `insertText` ステップとして記録しています（150ms の確定重複排除ウィンドウ付き）。
   - また括弧自動補完（`autoCloseBrackets`）には専用トランザクション注釈を付与し、録画・再生時の閉じ括弧二重挿入を防いでいます。なお `color-mix()` に依存せず既存テーマ CSS 変数のみで録画インジケータおよびマクロモーダルのライト／ダーク配色を構成しており、Safari 16.4 以降を含む対象ブラウザ全体で一貫したコントラストを維持しています。
+
+### 2-10. 印刷プレビュー（`@media print`）とクリップボードコピーのフォールバック（M45）
+- **現象**:
+  - iOS Safari や非 HTTPS のローカル検証環境では、`navigator.clipboard.writeText` がユーザージェスチャ制約またはセキュアコンテキスト制約により利用できない・拒否される場合があります。また、編集モード（`ModeEdit`）の CodeMirror 6 は長文時に仮想ビューポート描画を行うため、数千行の文書を `ModeEdit` のまま印刷すると画面外の行が DOM に存在せず一部省略される場合があります。
+- **実装上の配慮・推奨運用**:
+  - `TamaTsuzuraFileTransferBridge.copyText` は `navigator.clipboard.writeText` 失敗時に、`font-size: 16px`・`focus({ preventScroll: true })` 付き非表示 `<textarea>` と `document.execCommand("copy")` によるフォールバックを実行し、iOS Safari の自動ズームやスクロールジャンプを抑止しながらコピーを試行します。
+  - `@media print` では `.tt-app` / `.tt-editor-pane` / `.tt-preview-pane` の `100dvh`・`overflow: hidden`・`flex` 制約を解除し、ダークモード変数も白背景・黒文字へリセットしたうえで、分割表示（`ModeSplit`）時はプレビューペインのみを重複なく印刷します。数千行におよぶ長文 Markdown を欠損なく印刷／PDF 保存したい場合は、**プレビュー** または **分割** 表示（あるいはスタンドアロン HTML 出力）からの印刷を推奨します。

@@ -1351,12 +1351,15 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
     assert.equal(extractPreviewAnchorTargetId("https://example.com"), null);
   });
 
-  it("handlePreviewAnchorClick scrolls inside preview, auto-expands truncated previews, prevents broken/empty hash navigation, and skips modified clicks", () => {
+  it("handlePreviewAnchorClick scrolls inside preview, auto-expands truncated previews, updates hash via replaceState, prevents broken/empty hash navigation, and skips modified clicks", () => {
     const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
     const prevRaf = Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame");
+    const prevWin = Object.getOwnPropertyDescriptor(globalThis, "window");
     try {
       const scrolled = [];
+      const replaceStateCalls = [];
       let expandClicks = 0;
+      let hasExpandBtn = true;
       const nodesById = new Map();
       const inPreviewNodes = new Set();
       let rafQueue = [];
@@ -1364,7 +1367,7 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
       const previewScope = {
         contains: (node) => inPreviewNodes.has(node),
         querySelector: (sel) => {
-          if (sel === '[data-preview-expand-all="true"]') {
+          if (sel === '[data-preview-expand-all="true"]' && hasExpandBtn) {
             return {
               click: () => {
                 expandClicks += 1;
@@ -1425,54 +1428,81 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
           return rafQueue.length;
         },
       });
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: {
+          history: {
+            replaceState: (state, title, url) => {
+              replaceStateCalls.push({ state, title, url });
+            },
+          },
+        },
+      });
 
-      // 1. Existing target in preview scrolls smoothly and prevents default
+      // 1. Existing target in preview allows native fragment jump & #tt-md-h-... hash update (M25 parity)
       makeHeading("tt-md-h-intro", true);
       const ev1 = makeAnchorClickEvent("#tt-md-h-intro");
       handlePreviewAnchorClick(ev1);
-      assert.equal(ev1.wasPrevented, true);
-      assert.deepEqual(scrolled, [{ id: "tt-md-h-intro", opts: { block: "start" } }]);
+      assert.equal(ev1.wasPrevented, false);
+      assert.equal(scrolled.length, 0);
+      assert.equal(replaceStateCalls.length, 0);
 
-      // 2. Modified click does NOT prevent default or scroll
+      // 2. Modified click does NOT prevent default, scroll, or replaceState
       const evMod = makeAnchorClickEvent("#tt-md-h-intro", { ctrlKey: true });
       handlePreviewAnchorClick(evMod);
       assert.equal(evMod.wasPrevented, false);
-      assert.equal(scrolled.length, 1);
+      assert.equal(scrolled.length, 0);
+      assert.equal(replaceStateCalls.length, 0);
 
-      // 3. Empty "#" and missing target still prevent default (no History/hash pollution)
+      // 3. Empty "#" and missing target without expand button prevent default without calling replaceState
       const evEmpty = makeAnchorClickEvent("#");
       handlePreviewAnchorClick(evEmpty);
       assert.equal(evEmpty.wasPrevented, true);
+      assert.equal(replaceStateCalls.length, 0);
 
-      // 4. Target outside preview is ignored (scoped to preview)
+      hasExpandBtn = false;
+      const evMissing = makeAnchorClickEvent("#tt-md-h-missing");
+      handlePreviewAnchorClick(evMissing);
+      assert.equal(evMissing.wasPrevented, true);
+      assert.equal(expandClicks, 0);
+      assert.equal(replaceStateCalls.length, 0);
+      hasExpandBtn = true;
+
+      // 4. Target outside preview is ignored (scoped to preview) and prevented
       makeHeading("tt-md-h-outside", false);
       const evOutside = makeAnchorClickEvent("#tt-md-h-outside");
       handlePreviewAnchorClick(evOutside);
       assert.equal(evOutside.wasPrevented, true);
-      assert.equal(scrolled.length, 1);
+      assert.equal(scrolled.length, 0);
+      assert.equal(replaceStateCalls.length, 0);
 
-      // 5. Truncated preview expands and scrolls once heading appears on rAF; newer click cancels older poll
+      // 5. Truncated preview expands, scrolls, and calls replaceState once non-ASCII heading appears on rAF
       rafQueue = [];
       expandClicks = 0;
-      const evLate = makeAnchorClickEvent("#tt-md-h-late-chapter");
+      const lateId = "tt-md-h-最終章-テスト";
+      const evLate = makeAnchorClickEvent("#" + encodeURIComponent(lateId));
       handlePreviewAnchorClick(evLate);
       assert.equal(evLate.wasPrevented, true);
       assert.equal(expandClicks, 1);
       assert.equal(rafQueue.length, 1);
 
-      // First rAF tick before heading renders schedules next tick
+      // First rAF tick before heading renders schedules next tick without replaceState
       const firstTick = rafQueue.shift();
       firstTick();
-      assert.equal(scrolled.length, 1);
+      assert.equal(scrolled.length, 0);
+      assert.equal(replaceStateCalls.length, 0);
       assert.equal(rafQueue.length, 1);
 
-      // Heading renders after Wasm expansion
-      makeHeading("tt-md-h-late-chapter", true);
+      // Heading renders after Wasm expansion -> scrolls and updates hash cleanly via replaceState
+      makeHeading(lateId, true);
       const secondTick = rafQueue.shift();
       secondTick();
-      assert.deepEqual(scrolled[1], { id: "tt-md-h-late-chapter", opts: { block: "start" } });
+      assert.deepEqual(scrolled[0], { id: lateId, opts: { block: "start" } });
+      assert.deepEqual(replaceStateCalls, [
+        { state: null, title: "", url: "#" + encodeURIComponent(lateId) },
+      ]);
 
-      // 6. Newer anchor click cancels stale in-flight rAF poll
+      // 6. Newer anchor click cancels stale in-flight rAF poll (no scroll or replaceState for stale target)
       rafQueue = [];
       const evStale = makeAnchorClickEvent("#tt-md-h-stale-heading");
       handlePreviewAnchorClick(evStale);
@@ -1483,6 +1513,7 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
       makeHeading("tt-md-h-stale-heading", true);
       staleTick();
       assert.equal(scrolled.some((s) => s.id === "tt-md-h-stale-heading"), false);
+      assert.equal(replaceStateCalls.length, 1);
     } finally {
       if (prevDoc) {
         Object.defineProperty(globalThis, "document", prevDoc);
@@ -1493,6 +1524,11 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
         Object.defineProperty(globalThis, "requestAnimationFrame", prevRaf);
       } else {
         delete globalThis.requestAnimationFrame;
+      }
+      if (prevWin) {
+        Object.defineProperty(globalThis, "window", prevWin);
+      } else {
+        delete globalThis.window;
       }
     }
   });
