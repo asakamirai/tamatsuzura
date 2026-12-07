@@ -423,15 +423,21 @@ import           TamaTsuzura.Client.Markdown
     ( CodeBlockCopyConfig(..)
     , HtmlBoutenStyle(..)
     , ListItem(..)
+    , LocatedMarkdownBlock(..)
     , MarkdownBlock(..)
     , MarkdownInline(..)
+    , OutlineHeading(..)
     , TableAlign(..)
+    , activeOutlineHeadingIndex
     , escapeHtmlText
+    , extractOutlineHeadings
+    , hasHeadingAnchorInBlocks
     , inlinesPlainText
     , mkSafeUrl
     , normalizeAnchorHref
     , parseInlines
     , parseMarkdown
+    , parseMarkdownLocated
     , renderBlocksAsNovelPlainText
     , renderMarkdownBlocksWithCodeCopy
     , renderMarkdownView
@@ -481,6 +487,8 @@ import           TamaTsuzura.Client.Shortcuts
     , resetShortcutTarget
     , sanitizeCustomShortcuts
     , shortcutCatalog
+    , shortcutIdFromKey
+    , shortcutIdToKey
     , shortcutKeyBindings
     , shortcutPlatformFromBool
     , shortcutPrimaryKey
@@ -15072,6 +15080,311 @@ spec = do
                     hiddenHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () hiddenSt (viewClient jaMessages hiddenSt)))
                 hiddenHtml `shouldNotSatisfy` Txt.isInfixOf "tt-fold-all-btn"
                 hiddenHtml `shouldNotSatisfy` Txt.isInfixOf "tt-unfold-all-btn"
+
+    describe "M47 Phase 2: Live outline panel, located Markdown AST, jump commands, and outline shortcut" $ do
+        it "tracks exact 1-based line ranges in parseMarkdownLocated across blocks and extracts outline headings matching preview slugs" $ do
+            let sampleMd :: Text
+                sampleMd = Txt.intercalate "\n"
+                    [ "<!--"
+                    , "comment"
+                    , "-->"
+                    , "# 第一章 *導入*"
+                    , ""
+                    , "段落 1"
+                    , "段落 2"
+                    , ""
+                    , "```markdown"
+                    , "# コード内見出し（無視）"
+                    , "```"
+                    , ""
+                    , "> # 引用見出し"
+                    , "> 本文"
+                    , ""
+                    , "## 引用見出し"
+                    , ""
+                    , "| A | B |"
+                    , "| - | - |"
+                    , "| 1 | 2 |"
+                    , ""
+                    , "- 項目 1"
+                    , "  - 子項目"
+                    , ""
+                    , "  - 続き"
+                    , ""
+                    , "### {漢字|かんじ}と《《傍点》》"
+                    , "---"
+                    ]
+                located :: [LocatedMarkdownBlock]
+                located = parseMarkdownLocated sampleMd
+            map (.block) located `shouldBe` parseMarkdown sampleMd
+            map (\ lb -> (lb.startLine, lb.endLine)) located
+                `shouldBe`
+                    [ (4, 4)
+                    , (6, 7)
+                    , (9, 11)
+                    , (13, 14)
+                    , (16, 16)
+                    , (18, 20)
+                    , (22, 25)
+                    , (27, 27)
+                    , (28, 28)
+                    ]
+
+            let headings :: [OutlineHeading]
+                headings = extractOutlineHeadings located
+            headings `shouldBe`
+                [ OutlineHeading 1 "第一章 導入" "tt-md-h-第一章-導入" 4
+                , OutlineHeading 2 "引用見出し" "tt-md-h-引用見出し-1" 16
+                , OutlineHeading 3 "漢字と傍点" "tt-md-h-漢字と傍点" 27
+                ]
+
+            -- Rendered preview HTML contains the exact same anchor IDs (including blockquote slug offset)
+            let previewHtml :: Text
+                previewHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () () (renderMarkdownView sampleMd)))
+            forM_ headings $ \ h ->
+                previewHtml `shouldSatisfy` Txt.isInfixOf ("id=\"" <> h.anchorId <> "\"")
+
+            -- CRLF line normalization preserves 1-based line numbers
+            let crlfHeadings :: [OutlineHeading]
+                crlfHeadings = extractOutlineHeadings (parseMarkdownLocated "# A\r\n\r\n## B\r\n")
+            map (.sourceLine) crlfHeadings `shouldBe` [1, 3]
+
+            -- activeOutlineHeadingIndex boundary checks
+            activeOutlineHeadingIndex 0 headings `shouldBe` Nothing
+            activeOutlineHeadingIndex 3 headings `shouldBe` Nothing
+            activeOutlineHeadingIndex 4 headings `shouldBe` Just 0
+            activeOutlineHeadingIndex 15 headings `shouldBe` Just 0
+            activeOutlineHeadingIndex 16 headings `shouldBe` Just 1
+            activeOutlineHeadingIndex 26 headings `shouldBe` Just 1
+            activeOutlineHeadingIndex 27 headings `shouldBe` Just 2
+            activeOutlineHeadingIndex 99 headings `shouldBe` Just 2
+            activeOutlineHeadingIndex 5 ([] :: [OutlineHeading]) `shouldBe` Nothing
+
+        it "maintains parseMarkdownLocated block parity, strictly increasing non-overlapping line ranges, and exact heading source lines (QuickCheck)" $
+            property $
+                forAll
+                    (listOf (elements
+                        [ ""
+                        , "# H1"
+                        , "## H2"
+                        , "plain text"
+                        , "```"
+                        , "```hs"
+                        , "# inside"
+                        , "> quote"
+                        , "> # qh"
+                        , "- item"
+                        , "  - nested"
+                        , "  ```"
+                        , "  code"
+                        , "  para"
+                        , "1. ordered"
+                        , "| a | b |"
+                        , "| - | - |"
+                        , "---"
+                        , "<!-- c -->"
+                        , "<!--"
+                        , "-->"
+                        ]))
+                    (\ ls ->
+                        let raw :: Text
+                            raw = Txt.intercalate "\n" ls
+                            totalLines :: Int
+                            totalLines = max 1 (length ls)
+                            located :: [LocatedMarkdownBlock]
+                            located = parseMarkdownLocated raw
+                            headings :: [OutlineHeading]
+                            headings = extractOutlineHeadings located
+                            lineMap :: Map.Map Int Text
+                            lineMap = Map.fromList (zip [1 :: Int ..] ls)
+                            validRange :: LocatedMarkdownBlock -> Bool
+                            validRange lb =
+                                lb.startLine >= 1
+                                    && lb.startLine <= lb.endLine
+                                    && lb.endLine <= totalLines
+                            strictlyOrdered :: [LocatedMarkdownBlock] -> Bool
+                            strictlyOrdered (a : b : rest) =
+                                a.endLine < b.startLine && strictlyOrdered (b : rest)
+                            strictlyOrdered _ = True
+                            headingLineMatches :: OutlineHeading -> Bool
+                            headingLineMatches h = case Map.lookup h.sourceLine lineMap of
+                                Nothing -> False
+                                Just ln ->
+                                    let trimmed :: Text
+                                        trimmed = Txt.dropWhile (== ' ') ln
+                                        (hashes, afterHashes) = Txt.span (== '#') trimmed
+                                    in  Txt.length hashes == h.level
+                                            && (Txt.null afterHashes || Txt.isPrefixOf " " afterHashes || Txt.isPrefixOf "\t" afterHashes)
+                        in  map (.block) located == parseMarkdown raw
+                                && all validRange located
+                                && strictlyOrdered located
+                                && all headingLineMatches headings
+                    )
+
+        it "integrates ScToggleOutline in shortcut catalog and EditorBridge codecs with zero conflicts" $ do
+            shortcutIdToKey ScToggleOutline `shouldBe` "toggle_outline"
+            shortcutIdFromKey "toggle_outline" `shouldBe` Just ScToggleOutline
+            encodeShortcutTarget (TargetBuiltin ScToggleOutline) `shouldBe` "builtin:toggle_outline"
+            parseShortcutTarget "builtin:toggle_outline" `shouldBe` Just (TargetBuiltin ScToggleOutline)
+
+            forM_ [PlatformStandard, PlatformMac] $ \ plat -> do
+                let chords = defaultKeyChords plat ScToggleOutline
+                map encodeKeyChord chords `shouldBe` ["Mod+Alt+O"]
+                forM_ chords $ \ ch ->
+                    findConflictingTargets plat Map.empty Set.empty (TargetBuiltin ScToggleOutline) ch
+                        `shouldBe` []
+                let allIds :: [ShortcutId]
+                    allIds = concatMap (map (.shortcutId) . (.entries)) (shortcutCatalog jaMessages plat)
+                ScToggleOutline `shouldSatisfy` (`elem` allIds)
+
+            let scrollCmdJson = encodeEditorCommandJson (CmdScrollToLine 42 True)
+            scrollCmdJson `shouldSatisfy` Txt.isInfixOf "\"type\":\"scrollToLine\""
+            scrollCmdJson `shouldSatisfy` Txt.isInfixOf "\"line\":42"
+            scrollCmdJson `shouldSatisfy` Txt.isInfixOf "\"focus\":true"
+
+            let anchorCmdJson = encodeEditorCommandJson (CmdScrollPreviewToAnchor "tt-md-h-intro")
+            anchorCmdJson `shouldSatisfy` Txt.isInfixOf "\"type\":\"scrollPreviewToAnchor\""
+            anchorCmdJson `shouldSatisfy` Txt.isInfixOf "\"anchorId\":\"tt-md-h-intro\""
+
+            decodeEditorEventJson "{\"type\":\"toggleOutline\"}" `shouldBe` Right EvtToggleOutline
+
+        it "toggles live outline, jumps across Edit/Split/Preview (including >250-block expansion), respects guards, and renders outline UI" $ do
+            (env, _, cmdsRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            authBase <- mkAuthenticatedState
+            docBase <- mkSampleDocument "doc-m47-p2" "Outline Doc"
+            let mdBody :: Text
+                mdBody = "# 第一章\n本文\n\n## 第一節\n詳細\n\n# \n末尾"
+                mdDoc :: Document
+                mdDoc = withDocBody (DocumentBody mdBody) docBase
+                plainDoc :: Document
+                plainDoc = Document
+                    { id        = docBase.id
+                    , title     = docBase.title
+                    , body      = DocumentBody "# Not markdown"
+                    , format    = FormatPlainText
+                    , folder    = docBase.folder
+                    , tags      = docBase.tags
+                    , revision  = docBase.revision
+                    , createdAt = docBase.createdAt
+                    , updatedAt = docBase.updatedAt
+                    , deletedAt = docBase.deletedAt
+                    }
+                stMd :: ClientState
+                stMd = (applyDocumentCreated jaMessages (Right mdDoc) authBase)
+                    { toolbarMenuOpen = True
+                    , headerMenuOpen  = True
+                    }
+
+            -- 1. ToggleOutlinePanel opens panel, closes overflow menus, and caches headings
+            (stOpen, _) <- runActionQueue env [ToggleOutlinePanel] stMd
+            stOpen.outlinePanelOpen `shouldBe` True
+            stOpen.toolbarMenuOpen `shouldBe` False
+            stOpen.headerMenuOpen `shouldBe` False
+            stOpen.hasCachedOutline `shouldBe` True
+            map (.sourceLine) stOpen.cachedOutlineHeadings `shouldBe` [1, 4, 7]
+
+            -- 2. JumpToOutlineHeading in ModeEdit (desktop): updates cursorLine, focuses editor, no preview command
+            writeIORef cmdsRef []
+            (stJumpedEdit, _) <- runActionQueue env [JumpToOutlineHeading 4 "tt-md-h-第一節"] stOpen
+            stJumpedEdit.editorStats.cursorLine `shouldBe` 4
+            readIORef cmdsRef `shouldReturn` [CmdScrollToLine 4 True]
+
+            -- 3. Rendered HTML highlights active heading (L4) and shows untitled fallback for bare '#'
+            let openHtml :: Text
+                openHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stJumpedEdit (viewClient jaMessages stJumpedEdit)))
+            openHtml `shouldSatisfy` Txt.isInfixOf "tt-workspace-has-outline"
+            openHtml `shouldSatisfy` Txt.isInfixOf "tt-outline-panel"
+            openHtml `shouldSatisfy` Txt.isInfixOf "tt-outline-level-2 tt-outline-item-active"
+            openHtml `shouldSatisfy` Txt.isInfixOf "aria-current=\"location\""
+            openHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.outlineUntitledHeading
+
+            -- 4. JumpToOutlineHeading in ModeSplit with >250 blocks keeps 250-block cap for early headings
+            --    and only expands previewRenderLimit to maxBound when targeting a truncated late heading
+            let bigBlocksBody :: Text
+                bigBlocksBody = Txt.intercalate "\n\n"
+                    (["# 冒頭"] <> [ "段落 " <> Txt.pack (show i) | i <- [1 :: Int .. 260] ] <> ["## 最終節"])
+                bigDoc :: Document
+                bigDoc = withDocBody (DocumentBody bigBlocksBody) docBase
+                stBig :: ClientState
+                stBig = applyDocumentCreated jaMessages (Right bigDoc) authBase
+            (stBigSplit, _) <- runActionQueue env [SetEditorViewMode ModeSplit, ToggleOutlinePanel] stBig
+            stBigSplit.previewRenderLimit `shouldBe` 250
+            hasHeadingAnchorInBlocks "tt-md-h-冒頭" (take 250 stBigSplit.cachedPreviewBlocks) `shouldBe` True
+            hasHeadingAnchorInBlocks "tt-md-h-最終節" (take 250 stBigSplit.cachedPreviewBlocks) `shouldBe` False
+
+            writeIORef cmdsRef []
+            (stBigEarly, _) <- runActionQueue env [JumpToOutlineHeading 1 "tt-md-h-冒頭"] stBigSplit
+            stBigEarly.previewRenderLimit `shouldBe` 250
+            readIORef cmdsRef `shouldReturn`
+                [ CmdScrollToLine 1 True
+                , CmdScrollPreviewToAnchor "tt-md-h-冒頭"
+                ]
+
+            writeIORef cmdsRef []
+            (stBigJumped, _) <- runActionQueue env [JumpToOutlineHeading 523 "tt-md-h-最終節"] stBigEarly
+            stBigJumped.previewRenderLimit `shouldBe` maxBound
+            readIORef cmdsRef `shouldReturn`
+                [ CmdScrollToLine 523 True
+                , CmdScrollPreviewToAnchor "tt-md-h-最終節"
+                ]
+
+            -- 5. JumpToOutlineHeading in ModePreview does NOT focus hidden editor, still syncs cursor + preview scroll
+            (stPrev, _) <- runActionQueue env [SetEditorViewMode ModePreview] stOpen
+            writeIORef cmdsRef []
+            (stPrevJumped, _) <- runActionQueue env [JumpToOutlineHeading 4 "tt-md-h-第一節"] stPrev
+            stPrevJumped.editorStats.cursorLine `shouldBe` 4
+            readIORef cmdsRef `shouldReturn`
+                [ CmdScrollToLine 4 False
+                , CmdScrollPreviewToAnchor "tt-md-h-第一節"
+                ]
+
+            -- 6. Narrow/coarse mobile jump does NOT force focus (avoids unwanted virtual keyboard popup)
+            let stMobile :: ClientState
+                stMobile = stOpen { isNarrowViewport = True, hasCoarsePointer = True, mobilePane = PaneEditor }
+            writeIORef cmdsRef []
+            (_, _) <- runActionQueue env [JumpToOutlineHeading 4 "tt-md-h-第一節"] stMobile
+            readIORef cmdsRef `shouldReturn` [CmdScrollToLine 4 False]
+
+            -- 7. Shortcut EvtToggleOutline toggles closed, and CloseOutlinePanel closes cleanly
+            (stClosedByShortcut, _) <- runActionQueue env [EditorEventReceived EvtToggleOutline] stOpen
+            stClosedByShortcut.outlinePanelOpen `shouldBe` False
+            (stReopened, _) <- runActionQueue env [EditorEventReceived EvtToggleOutline] stClosedByShortcut
+            stReopened.outlinePanelOpen `shouldBe` True
+            (stClosed, _) <- runActionQueue env [CloseOutlinePanel] stReopened
+            stClosed.outlinePanelOpen `shouldBe` False
+
+            -- 8. Guards block ToggleOutlinePanel and JumpToOutlineHeading for PlainText, History, Extensions, PaneList, unauthenticated
+            let stPlain :: ClientState
+                stPlain = applyDocumentCreated jaMessages (Right plainDoc) authBase
+                stHistory :: ClientState
+                stHistory = stMd { revisionHistory = stMd.revisionHistory { isHistoryOpen = True } }
+                stExt :: ClientState
+                stExt = stMd { extensionsPanelOpen = True }
+                stNarrowList :: ClientState
+                stNarrowList = stMd { isNarrowViewport = True, mobilePane = PaneList }
+            forM_ [stPlain, stHistory, stExt, stNarrowList, authBase] $ \ guardedSt -> do
+                writeIORef cmdsRef []
+                (stAfterToggle, _) <- runActionQueue env [ToggleOutlinePanel, JumpToOutlineHeading 1 "tt-md-h-x"] guardedSt
+                stAfterToggle.outlinePanelOpen `shouldBe` False
+                readIORef cmdsRef `shouldReturn` []
+
+            -- 9. Empty Markdown document shows outline empty hint when open; PlainText omits outline UI
+            let emptyMdDoc :: Document
+                emptyMdDoc = withDocBody (DocumentBody "見出しなしの本文のみ") docBase
+                stEmptyMd :: ClientState
+                stEmptyMd = applyDocumentCreated jaMessages (Right emptyMdDoc) authBase
+            (stEmptyOpen, _) <- runActionQueue env [ToggleOutlinePanel] stEmptyMd
+            let emptyHtml :: Text
+                emptyHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stEmptyOpen (viewClient jaMessages stEmptyOpen)))
+            emptyHtml `shouldSatisfy` Txt.isInfixOf "tt-outline-empty"
+            emptyHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.outlineEmptyHint
+            let plainHtml :: Text
+                plainHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPlain (viewClient jaMessages stPlain)))
+            plainHtml `shouldNotSatisfy` Txt.isInfixOf "tt-outline-toggle-btn"
+            plainHtml `shouldNotSatisfy` Txt.isInfixOf "tt-outline-panel"
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

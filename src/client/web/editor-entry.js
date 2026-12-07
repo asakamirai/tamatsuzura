@@ -39,10 +39,12 @@ import {
   foldAll,
   foldGutter,
   foldService,
+  foldedRanges,
   indentOnInput,
   syntaxHighlighting,
   syntaxTree,
   unfoldAll,
+  unfoldEffect,
 } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import {
@@ -1507,6 +1509,16 @@ class TamaTsuzuraEditorManager {
         event.stopPropagation();
         this.flushPendingBeforeShortcutEmit();
         this.emit({ type: "togglePreview" });
+      }
+      return;
+    }
+
+    if (actionTarget === "builtin:toggle_outline") {
+      if (hasVisibleEditorShell && !hasSidePanelOpen && this.isMarkdownFormatActive()) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.flushPendingBeforeShortcutEmit();
+        this.emit({ type: "toggleOutline" });
       }
       return;
     }
@@ -3704,6 +3716,50 @@ class TamaTsuzuraEditorManager {
           unfoldAll(this.view);
         }
         break;
+      case "scrollToLine": {
+        if (!this.view) {
+          break;
+        }
+        const rawLine = Number(cmd.line);
+        if (!Number.isFinite(rawLine)) {
+          break;
+        }
+        const doc = this.view.state.doc;
+        const clampedLine = Math.max(1, Math.min(doc.lines, Math.trunc(rawLine)));
+        const lineInfo = doc.line(clampedLine);
+        const pos = lineInfo.from;
+        const effects = [];
+        const folded = foldedRanges(this.view.state);
+        if (folded) {
+          folded.between(pos, pos, (from, to) => {
+            if (from < pos && pos <= to) {
+              effects.push(unfoldEffect.of({ from, to }));
+            }
+          });
+        }
+        effects.push(EditorView.scrollIntoView(pos, { y: "start", yMargin: 24 }));
+        this.cancelPendingRestore();
+        this.view.dispatch({
+          selection: { anchor: pos, head: pos },
+          effects,
+        });
+        if (cmd.focus && !this.currentReadOnly) {
+          this.view.focus();
+        }
+        this.emitLiveCursorPosition(true);
+        break;
+      }
+      case "scrollPreviewToAnchor": {
+        if (
+          typeof cmd.anchorId === "string" &&
+          cmd.anchorId.length > 0 &&
+          globalThis.__tamatsuzuraPreviewBridge &&
+          typeof globalThis.__tamatsuzuraPreviewBridge.scrollToAnchor === "function"
+        ) {
+          globalThis.__tamatsuzuraPreviewBridge.scrollToAnchor(cmd.anchorId);
+        }
+        break;
+      }
       default:
         console.warn("[tamatsuzura] Unknown editor command:", cmd.type);
     }

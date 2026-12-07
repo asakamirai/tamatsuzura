@@ -7306,6 +7306,7 @@ body {
   .tt-banner,
   .tt-toast-region,
   .tt-search-panel,
+  .tt-outline-panel,
   .tt-metadata-panel,
   .tt-history-panel,
   .tt-ext-panel,
@@ -7910,4 +7911,304 @@ body {
   user-select: none;
   pointer-events: none;
   margin-left: 1px;
+}
+
+/* ============================================================================
+ * M47 Phase 2: Live Outline Panel (Desktop Side Rail & Mobile Top Strip)
+ * ============================================================================ */
+
+.tt-outline-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 224px;
+  width: 224px;
+  min-width: 0;
+  min-height: 0;
+  background: var(--tt-surface-subtle);
+  border-right: 1px solid var(--tt-border);
+  overflow: hidden;
+}
+
+.tt-outline-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+  padding: 0.42rem 0.6rem;
+  border-bottom: 1px solid var(--tt-border);
+  background: var(--tt-surface);
+  flex-shrink: 0;
+}
+
+.tt-outline-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.tt-outline-title {
+  margin: 0;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--tt-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tt-outline-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.35rem;
+  padding: 0.05rem 0.35rem;
+  border-radius: 999px;
+  background: var(--tt-surface-muted);
+  color: var(--tt-surface-muted-text);
+  font-size: 0.7rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.tt-outline-close-btn {
+  flex-shrink: 0;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0.1rem 0.35rem;
+  line-height: 1;
+}
+
+.tt-outline-nav {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  padding: 0.3rem 0.35rem 0.5rem;
+}
+
+.tt-outline-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+}
+
+.tt-outline-li {
+  min-width: 0;
+}
+
+.tt-outline-item {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  padding: 0.3rem 0.5rem;
+  border: 1px solid transparent;
+  border-left: 3px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--tt-text);
+  font: inherit;
+  font-size: 0.82rem;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.tt-outline-item:hover {
+  background: var(--tt-surface);
+  border-color: var(--tt-border);
+}
+
+.tt-outline-item:focus-visible {
+  outline: 2px solid var(--tt-primary-text);
+  outline-offset: -2px;
+}
+
+.tt-outline-item-active {
+  background: var(--tt-primary-soft);
+  border-left-color: var(--tt-primary);
+  color: var(--tt-primary-text);
+  font-weight: 600;
+}
+
+.tt-outline-item-active:hover {
+  background: var(--tt-primary-soft);
+  border-left-color: var(--tt-primary);
+}
+
+.tt-outline-level-1 {
+  padding-left: 0.45rem;
+  font-weight: 600;
+}
+
+.tt-outline-level-2 {
+  padding-left: 1.05rem;
+}
+
+.tt-outline-level-3 {
+  padding-left: 1.65rem;
+  font-size: 0.8rem;
+}
+
+.tt-outline-level-4 {
+  padding-left: 2.2rem;
+  font-size: 0.78rem;
+}
+
+.tt-outline-level-5 {
+  padding-left: 2.7rem;
+  font-size: 0.77rem;
+}
+
+.tt-outline-level-6 {
+  padding-left: 3.15rem;
+  font-size: 0.76rem;
+}
+
+.tt-outline-item-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tt-outline-item-line {
+  flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.7rem;
+  color: var(--tt-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tt-outline-item-active .tt-outline-item-line {
+  color: var(--tt-primary-text);
+}
+
+.tt-outline-empty {
+  margin: 0;
+  padding: 0.75rem 0.65rem;
+  font-size: 0.78rem;
+  color: var(--tt-muted);
+  line-height: 1.45;
+}
+
+@media (min-width: 900px) {
+  .tt-workspace.tt-workspace-has-outline {
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .tt-workspace.tt-workspace-has-outline > .tt-cm-pane,
+  .tt-workspace.tt-workspace-has-outline > .tt-preview-pane {
+    min-height: 0;
+  }
+}
+
+@media (pointer: coarse) {
+  .tt-outline-close-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .tt-outline-item {
+    min-height: 44px;
+    padding-top: 0.45rem;
+    padding-bottom: 0.45rem;
+  }
+}
+
+@media (max-width: 899px) {
+  .tt-workspace.tt-workspace-has-outline {
+    flex-direction: column;
+  }
+
+  .tt-outline-panel {
+    width: 100%;
+    flex: 0 0 auto;
+    max-height: min(34dvh, 200px);
+    border-right: none;
+    border-bottom: 1px solid var(--tt-border);
+  }
+
+  :root[data-keyboard-open="true"] .tt-pane-editor .tt-outline-panel {
+    max-height: min(26dvh, 130px);
+  }
+
+  :root[data-layout-density="standard"] .tt-outline-close-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  :root[data-layout-density="standard"] .tt-outline-item {
+    min-height: 44px;
+    padding-top: 0.45rem;
+    padding-bottom: 0.45rem;
+  }
+}
+
+:root[data-layout-density="compact"] .tt-outline-header {
+  padding: 0.25rem 0.45rem;
+}
+
+:root[data-layout-density="compact"] .tt-outline-close-btn {
+  min-width: 28px;
+  min-height: 28px;
+}
+
+:root[data-layout-density="compact"] .tt-outline-nav {
+  padding: 0.2rem 0.25rem 0.35rem;
+}
+
+:root[data-layout-density="compact"] .tt-outline-item {
+  min-height: 28px;
+  padding-top: 0.18rem;
+  padding-bottom: 0.18rem;
+  padding-right: 0.4rem;
+  font-size: 0.78rem;
+}
+
+:root[data-layout-density="compact"] .tt-outline-level-1 { padding-left: 0.35rem; }
+:root[data-layout-density="compact"] .tt-outline-level-2 { padding-left: 0.8rem; }
+:root[data-layout-density="compact"] .tt-outline-level-3 { padding-left: 1.25rem; }
+:root[data-layout-density="compact"] .tt-outline-level-4 { padding-left: 1.65rem; }
+:root[data-layout-density="compact"] .tt-outline-level-5 { padding-left: 2.0rem; }
+:root[data-layout-density="compact"] .tt-outline-level-6 { padding-left: 2.35rem; }
+
+@media (max-width: 600px) {
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-header {
+    padding: 0.25rem 0.45rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-close-btn {
+    min-width: 28px;
+    min-height: 28px;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-nav {
+    padding: 0.2rem 0.25rem 0.35rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-item {
+    min-height: 28px;
+    padding-top: 0.2rem;
+    padding-bottom: 0.2rem;
+    padding-right: 0.4rem;
+    font-size: 0.78rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-level-1 { padding-left: 0.35rem; }
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-level-2 { padding-left: 0.8rem; }
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-level-3 { padding-left: 1.25rem; }
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-level-4 { padding-left: 1.65rem; }
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-level-5 { padding-left: 2.0rem; }
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-level-6 { padding-left: 2.35rem; }
 }

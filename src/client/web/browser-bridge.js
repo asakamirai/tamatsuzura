@@ -234,6 +234,99 @@ function extractPreviewAnchorTargetId(rawHref) {
 
 let previewAnchorJumpSeq = 0;
 
+function scrollPreviewToAnchorById(targetId, options = {}) {
+  const doc = options.doc || (typeof document !== "undefined" ? document : null);
+  if (typeof targetId !== "string" || !targetId || !doc) {
+    return false;
+  }
+  const previewScope =
+    options.previewScope ||
+    (typeof doc.querySelector === "function"
+      ? doc.querySelector(".tt-preview-pane") || doc.querySelector(".tt-md-preview")
+      : null);
+  const findTargetInPreview = () => {
+    const node = typeof doc.getElementById === "function" ? doc.getElementById(targetId) : null;
+    if (!node) {
+      return null;
+    }
+    if (previewScope && typeof previewScope.contains === "function") {
+      return previewScope.contains(node) ? node : null;
+    }
+    return node;
+  };
+  const scrollToHeading = (node) => {
+    if (node && typeof node.scrollIntoView === "function") {
+      node.scrollIntoView({ block: "start" });
+    }
+  };
+  const updateHashIfRequested = () => {
+    if (!options.updateHash) {
+      return;
+    }
+    if (
+      typeof window !== "undefined" &&
+      window.history &&
+      typeof window.history.replaceState === "function"
+    ) {
+      try {
+        window.history.replaceState(null, "", "#" + encodeURIComponent(targetId));
+      } catch (_histErr) {
+        // Ignore replaceState failures in restricted contexts
+      }
+    }
+  };
+
+  previewAnchorJumpSeq += 1;
+  const mySeq = previewAnchorJumpSeq;
+  const existing = findTargetInPreview();
+  if (existing) {
+    scrollToHeading(existing);
+    updateHashIfRequested();
+    return true;
+  }
+
+  if (options.clickExpandFallback !== false) {
+    const expandAllBtn =
+      (previewScope && typeof previewScope.querySelector === "function"
+        ? previewScope.querySelector('[data-preview-expand-all="true"]')
+        : null) ||
+      (typeof doc.querySelector === "function"
+        ? doc.querySelector('.tt-preview-pane [data-preview-expand-all="true"]')
+        : null);
+    if (expandAllBtn && typeof expandAllBtn.click === "function") {
+      expandAllBtn.click();
+    }
+  }
+
+  const raf =
+    typeof options.raf === "function"
+      ? options.raf
+      : typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame
+        : null;
+  if (!raf) {
+    return false;
+  }
+  const nowFn = typeof options.now === "function" ? options.now : Date.now;
+  const deadline = nowFn() + 2000;
+  const waitForHeading = () => {
+    if (mySeq !== previewAnchorJumpSeq) {
+      return;
+    }
+    const appeared = findTargetInPreview();
+    if (appeared) {
+      scrollToHeading(appeared);
+      updateHashIfRequested();
+      return;
+    }
+    if (nowFn() < deadline) {
+      raf(waitForHeading);
+    }
+  };
+  raf(waitForHeading);
+  return false;
+}
+
 function handlePreviewAnchorClick(event) {
   if (!event || event.defaultPrevented) {
     return;
@@ -263,29 +356,19 @@ function handlePreviewAnchorClick(event) {
     return;
   }
   const previewScope = anchor.closest(".tt-preview-pane") || anchor.closest(".tt-md-preview");
-  const findTargetInPreview = () => {
-    const node = typeof document.getElementById === "function"
-      ? document.getElementById(targetId)
-      : null;
-    if (!node) {
-      return null;
-    }
-    if (previewScope && typeof previewScope.contains === "function") {
-      return previewScope.contains(node) ? node : null;
-    }
-    return node;
-  };
-  const scrollToHeading = (node) => {
-    if (node && typeof node.scrollIntoView === "function") {
-      node.scrollIntoView({ block: "start" });
-    }
-  };
-  previewAnchorJumpSeq += 1;
-  const mySeq = previewAnchorJumpSeq;
-  const existing = findTargetInPreview();
-  if (existing) {
-    // Target heading is already rendered: allow native browser fragment scroll and
-    // #tt-md-h-... hash update (preserving M25 TOC anchor non-collision behavior).
+  const existingNode = typeof document.getElementById === "function"
+    ? document.getElementById(targetId)
+    : null;
+  const existsInPreview = Boolean(
+    existingNode &&
+      (!previewScope ||
+        typeof previewScope.contains !== "function" ||
+        previewScope.contains(existingNode))
+  );
+  if (existsInPreview) {
+    // Target heading is already rendered: bump seq to cancel any pending delayed jump and
+    // allow native browser fragment scroll + #tt-md-h-... hash update (M25 behavior).
+    previewAnchorJumpSeq += 1;
     return;
   }
   // Target heading is not currently in preview DOM: prevent native broken-hash navigation.
@@ -302,35 +385,11 @@ function handlePreviewAnchorClick(event) {
   if (!expandAllBtn || typeof expandAllBtn.click !== "function") {
     return;
   }
-  expandAllBtn.click();
-  const deadline = Date.now() + 2000;
-  const waitForHeading = () => {
-    if (mySeq !== previewAnchorJumpSeq) {
-      return;
-    }
-    const appeared = findTargetInPreview();
-    if (appeared) {
-      scrollToHeading(appeared);
-      if (
-        typeof window !== "undefined" &&
-        window.history &&
-        typeof window.history.replaceState === "function"
-      ) {
-        try {
-          window.history.replaceState(null, "", "#" + encodeURIComponent(targetId));
-        } catch (_histErr) {
-          // Ignore replaceState failures in restricted contexts
-        }
-      }
-      return;
-    }
-    if (Date.now() < deadline && typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(waitForHeading);
-    }
-  };
-  if (typeof requestAnimationFrame === "function") {
-    requestAnimationFrame(waitForHeading);
-  }
+  scrollPreviewToAnchorById(targetId, {
+    previewScope,
+    updateHash: true,
+    clickExpandFallback: true,
+  });
 }
 
 function handleDocumentListLinkClick(event) {
@@ -3768,6 +3827,13 @@ globalThis.__tamatsuzuraOffline = new TamaTsuzuraOfflineStoreBridge({
 });
 globalThis.__tamatsuzuraToast = new TamaTsuzuraToastBridge();
 globalThis.__tamatsuzuraDiagnostics = new TamaTsuzuraDiagnosticsBridge();
+globalThis.__tamatsuzuraPreviewBridge = {
+  scrollToAnchor: (targetId) =>
+    scrollPreviewToAnchorById(targetId, {
+      updateHash: false,
+      clickExpandFallback: false,
+    }),
+};
 
 export {
   AUTH_PROFILE_KEY,
@@ -3801,6 +3867,7 @@ export {
   readClientBuildInfoObject,
   readServiceWorkerStatusObject,
   resetSharedDbStateForTest,
+  scrollPreviewToAnchorById,
   shouldCloseOverflowMenuOnEscape,
   shouldCloseStatsPopoverOnEscape,
   shouldDismissToastOnEscape,

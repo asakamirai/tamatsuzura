@@ -534,6 +534,10 @@ data EditorCommand
       -- ^ Markdown 見出しセクションおよびフェンスドコードブロックをすべて折りたたむ
     | CmdUnfoldAll
       -- ^ エディタ内の折りたたみをすべて展開する
+    | CmdScrollToLine !Int !Bool
+      -- ^ 指定 1 始まり行番号へカーソル移動・スクロールする (行番号, 移動後にエディタへフォーカスするか)
+    | CmdScrollPreviewToAnchor !Text
+      -- ^ プレビューペイン内の指定見出しアンカー ID (@tt-md-h-...@) へスクロールする
     deriving (Eq, Show)
 
 instance ToJSON EditorCommand where
@@ -689,6 +693,15 @@ instance ToJSON EditorCommand where
     toJSON CmdUnfoldAll = Aeson.object
         [ "type" Aeson..= ("unfoldAll" :: Text)
         ]
+    toJSON (CmdScrollToLine lineNo shouldFocus) = Aeson.object
+        [ "type"  Aeson..= ("scrollToLine" :: Text)
+        , "line"  Aeson..= lineNo
+        , "focus" Aeson..= shouldFocus
+        ]
+    toJSON (CmdScrollPreviewToAnchor anchorId) = Aeson.object
+        [ "type"     Aeson..= ("scrollPreviewToAnchor" :: Text)
+        , "anchorId" Aeson..= anchorId
+        ]
 
 -- | CodeMirror 6 から同期回収した未反映本文ペイロード。
 -- 遅延・切替直後の文書間汚染を防ぐため、エディタ側の @docId@ および @syncVersion@ を併送する。
@@ -727,6 +740,8 @@ data EditorEvent
       -- ^ コマンドパレット起動ショートカット (@Ctrl+Shift+P@ / @Cmd+Shift+P@) が押された
     | EvtTogglePreview
       -- ^ 編集 / プレビュー切替ショートカット (@Ctrl+Alt+P@ / @Cmd+Option+P@) が押された
+    | EvtToggleOutline
+      -- ^ ライブアウトライン開閉ショートカット (@Ctrl+Alt+O@ / @Cmd+Option+O@) が押された
     | EvtOpenShortcutsHelp
       -- ^ ショートカット一覧ヘルプ起動ショートカット (@Ctrl+/@ / @Cmd+/@) が押された
     | EvtRunExtensionShortcut !ExtensionId !CommandId
@@ -806,6 +821,8 @@ instance FromJSON EditorEvent where
                 pure EvtOpenCommandPalette
             "togglePreview" ->
                 pure EvtTogglePreview
+            "toggleOutline" ->
+                pure EvtToggleOutline
             "openShortcutsHelp" ->
                 pure EvtOpenShortcutsHelp
             "runExtensionShortcut" -> do

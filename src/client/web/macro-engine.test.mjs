@@ -601,3 +601,8 @@ test("countCodePointsFromIter counts BMP, surrogate pairs, cross-chunk surrogate
   // Lone high surrogate and lone low surrogate each count as 1
   assert.equal(countCodePointsFromIter(makeChunkIter(["\uD83D", "x", "\uDE00"])), 3);
 });
+
+test("M47: builtin:toggle_outline is excluded from keyboard macro recording", () => {
+  assert.equal(shouldRecordShortcutTarget("builtin:toggle_outline"), false);
+  assert.equal(shouldRecordShortcutTarget("builtin:bold"), true);
+});

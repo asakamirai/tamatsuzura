@@ -29,6 +29,7 @@ import {
   readClientBuildInfoObject,
   readServiceWorkerStatusObject,
   resetSharedDbStateForTest,
+  scrollPreviewToAnchorById,
   shouldCloseOverflowMenuOnEscape,
   shouldCloseStatsPopoverOnEscape,
   shouldDismissToastOnEscape,
@@ -1604,5 +1605,81 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
         delete globalThis.window;
       }
     }
+  });
+
+  it("M47: scrollPreviewToAnchorById scrolls rendered headings, expands truncated previews without mutating hash, and cancels stale jumps", () => {
+    const nodesById = new Map();
+    const inPreviewNodes = new Set();
+    const scrolled = [];
+    let expandClicks = 0;
+    let rafQueue = [];
+
+    const expandBtn = {
+      click: () => {
+        expandClicks += 1;
+      },
+    };
+    const previewScope = {
+      contains: (node) => inPreviewNodes.has(node),
+      querySelector: (sel) => (sel === '[data-preview-expand-all="true"]' ? expandBtn : null),
+    };
+    const fakeDoc = {
+      getElementById: (id) => nodesById.get(id) || null,
+      querySelector: (sel) => (sel === ".tt-preview-pane" ? previewScope : null),
+    };
+    const makeHeading = (id, insidePreview) => {
+      const node = {
+        id,
+        scrollIntoView: (opts) => scrolled.push({ id, opts }),
+      };
+      nodesById.set(id, node);
+      if (insidePreview) {
+        inPreviewNodes.add(node);
+      }
+      return node;
+    };
+
+    // 1. Existing heading scrolls immediately
+    makeHeading("tt-md-h-ch1", true);
+    const immediate = scrollPreviewToAnchorById("tt-md-h-ch1", {
+      doc: fakeDoc,
+      raf: (cb) => rafQueue.push(cb),
+      updateHash: false,
+    });
+    assert.equal(immediate, true);
+    assert.deepEqual(scrolled, [{ id: "tt-md-h-ch1", opts: { block: "start" } }]);
+    assert.equal(expandClicks, 0);
+
+    // 2. Node outside preview scope is ignored and triggers fallback expand/poll
+    makeHeading("tt-md-h-external", false);
+    const extRes = scrollPreviewToAnchorById("tt-md-h-external", {
+      doc: fakeDoc,
+      raf: (cb) => rafQueue.push(cb),
+      now: () => 1000,
+      updateHash: false,
+    });
+    assert.equal(extRes, false);
+    assert.equal(expandClicks, 1);
+    assert.equal(rafQueue.length, 1);
+
+    // 3. Newer jump with clickExpandFallback: false skips duplicate expand button clicks and resolves on rAF
+    const staleCb = rafQueue.shift();
+    const delayedRes = scrollPreviewToAnchorById("tt-md-h-late", {
+      doc: fakeDoc,
+      raf: (cb) => rafQueue.push(cb),
+      now: () => 1000,
+      updateHash: false,
+      clickExpandFallback: false,
+    });
+    assert.equal(delayedRes, false);
+    assert.equal(expandClicks, 1);
+    makeHeading("tt-md-h-external", true);
+    staleCb();
+    assert.equal(scrolled.some((s) => s.id === "tt-md-h-external"), false);
+
+    makeHeading("tt-md-h-late", true);
+    const activeCb = rafQueue.shift();
+    activeCb();
+    assert.deepEqual(scrolled[scrolled.length - 1], { id: "tt-md-h-late", opts: { block: "start" } });
   });
 });

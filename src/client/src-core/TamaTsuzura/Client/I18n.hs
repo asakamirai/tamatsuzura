@@ -1537,20 +1537,36 @@ data WritingStatsMessages = WritingStatsMessages
 -- | 不可視文字可視化・コード折りたたみ・ライブアウトライン UI 用の独立文言レコード。
 -- 巨大な 'UiMessages' へ直接フィールドを増やすことによる GHC Wasm バイナリ肥大化を避けるため分離している。
 data EditorToolsMessages = EditorToolsMessages
-    { displayInvisiblesLabel :: !Text
+    { displayInvisiblesLabel     :: !Text
       -- ^ 表示設定バーの不可視文字グループラベル
-    , displayInvisiblesOff   :: !Text
+    , displayInvisiblesOff       :: !Text
       -- ^ 不可視文字非表示ボタンラベル
-    , displayInvisiblesOn    :: !Text
+    , displayInvisiblesOn        :: !Text
       -- ^ 不可視文字可視化ボタンラベル
-    , actionFoldAll          :: !Text
+    , actionFoldAll              :: !Text
       -- ^ すべて折りたたむボタンの簡潔ラベル
-    , actionFoldAllTitle     :: !Text
+    , actionFoldAllTitle         :: !Text
       -- ^ すべて折りたたむボタンのツールチップ
-    , actionUnfoldAll        :: !Text
+    , actionUnfoldAll            :: !Text
       -- ^ すべて展開ボタンの簡潔ラベル
-    , actionUnfoldAllTitle   :: !Text
+    , actionUnfoldAllTitle       :: !Text
       -- ^ すべて展開ボタンのツールチップ
+    , actionToggleOutline        :: !Text
+      -- ^ ライブアウトラインパネル開閉ボタンラベル
+    , actionCloseOutline         :: !Text
+      -- ^ ライブアウトラインパネルを閉じるボタンの aria-label / title
+    , outlinePanelHeading        :: !Text
+      -- ^ ライブアウトラインパネルの見出しタイトル
+    , outlinePanelAriaLabel      :: !Text
+      -- ^ ライブアウトライン領域 (aside / nav) の aria-label
+    , outlineEmptyHint           :: !Text
+      -- ^ 見出しが 1 件もない場合の案内メッセージ
+    , outlineUntitledHeading     :: !Text
+      -- ^ 空見出し (# のみ) に表示する代替タイトル
+    , outlineLinePrefix          :: !Text
+      -- ^ 行番号バッジ接頭辞 (例: "L")
+    , shortcutLabelToggleOutline :: !Text
+      -- ^ ショートカット一覧モーダル用のアウトライン開閉操作名
     } deriving (Eq, Show)
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -2289,13 +2305,21 @@ jaMessages = UiMessages
         , statsGoalBasisNote         = "本文文字数（ルビ・傍点記号除く）基準"
         }
     , editorToolsUi = EditorToolsMessages
-        { displayInvisiblesLabel = "不可視文字"
-        , displayInvisiblesOff   = "非表示"
-        , displayInvisiblesOn    = "表示"
-        , actionFoldAll          = "全折畳"
-        , actionFoldAllTitle     = "見出し・コードブロックをすべて折りたたむ"
-        , actionUnfoldAll        = "全展開"
-        , actionUnfoldAllTitle   = "折りたたみをすべて展開する"
+        { displayInvisiblesLabel     = "不可視文字"
+        , displayInvisiblesOff       = "非表示"
+        , displayInvisiblesOn        = "表示"
+        , actionFoldAll              = "全折畳"
+        , actionFoldAllTitle         = "見出し・コードブロックをすべて折りたたむ"
+        , actionUnfoldAll            = "全展開"
+        , actionUnfoldAllTitle       = "折りたたみをすべて展開する"
+        , actionToggleOutline        = "アウトライン"
+        , actionCloseOutline         = "アウトラインを閉じる"
+        , outlinePanelHeading        = "アウトライン"
+        , outlinePanelAriaLabel      = "見出しアウトライン"
+        , outlineEmptyHint           = "見出し（# 〜 ######）がありません。"
+        , outlineUntitledHeading     = "(見出しなし)"
+        , outlineLinePrefix          = "L"
+        , shortcutLabelToggleOutline = "アウトラインパネルの開閉"
         }
     }
 

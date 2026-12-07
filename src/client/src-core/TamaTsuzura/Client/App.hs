@@ -284,7 +284,15 @@ import           TamaTsuzura.Client.Macro
     , updateLastRepeatPrefs
     , upsertRecordedMacro
     )
-import           TamaTsuzura.Client.Markdown     (HtmlBoutenStyle(..), MarkdownBlock, parseMarkdown)
+import           TamaTsuzura.Client.Markdown
+    ( HtmlBoutenStyle(..)
+    , LocatedMarkdownBlock(..)
+    , MarkdownBlock
+    , OutlineHeading(..)
+    , extractOutlineHeadings
+    , hasHeadingAnchorInBlocks
+    , parseMarkdownLocated
+    )
 import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
     , CachedAuthProfile(..)
@@ -1544,6 +1552,14 @@ data ClientState = ClientState
       -- ^ メモ化済み Markdown プレビュー AST (プレビュー表示中かつ本文変更時のみ再パース)
     , previewRenderLimit           :: !Int
       -- ^ 大容量 Markdown プレビューの描画ブロック上限数 (VDOM 再描画負荷軽減用)
+    , outlinePanelOpen             :: !Bool
+      -- ^ ライブアウトラインパネルを開いているか
+    , hasCachedOutline             :: !Bool
+      -- ^ ライブアウトライン見出しキャッシュが現在文書で 1 回以上同期済みか
+    , cachedOutlineSource          :: !Text
+      -- ^ メモ化済みライブアウトラインの元本文テキスト
+    , cachedOutlineHeadings        :: ![OutlineHeading]
+      -- ^ メモ化済みライブアウトライン見出し一覧 (アウトライン表示中かつ本文変更時のみ再抽出)
     , storedDrafts                 :: !(Map DocumentId StoredDraft)
       -- ^ IndexedDB に退避されている現在ログイン中ユーザーの未保存ドラフト (文書 ID キー)
     , draftSyncState               :: !DraftSyncState
@@ -1675,7 +1691,7 @@ data ClientState = ClientState
     , shortcutPlatform             :: !ShortcutPlatform
       -- ^ 実行環境のショートカット表記プラットフォーム (@PlatformStandard@ / @PlatformMac@)
     , customShortcuts              :: !CustomShortcutMap
-      -- ^ ユーザー別のカスタムショートカット設定マップ (標準 34 操作 + 拡張コマンド)
+      -- ^ ユーザー別のカスタムショートカット設定マップ (標準 35 操作 + 拡張コマンド)
     , macroStore                   :: !MacroStore
       -- ^ ユーザー別のキーボードマクロ複数スロット・直前再生設定
     , macroUiState                 :: !MacroUiState
@@ -1752,6 +1768,12 @@ data ClientAction
       -- ^ Markdown 見出しセクションおよびフェンスドコードブロックをすべて折りたたむ
     | UnfoldAllEditor
       -- ^ エディタ内の折りたたみをすべて展開する
+    | ToggleOutlinePanel
+      -- ^ ライブアウトラインパネルの開閉を切り替える
+    | CloseOutlinePanel
+      -- ^ ライブアウトラインパネルを閉じる
+    | JumpToOutlineHeading !Int !Text
+      -- ^ ライブアウトラインの指定見出し（1 始まりソース行番号, プレビューアンカー ID）へジャンプする
     | ToggleMdHelperBar
       -- ^ Markdown 入力補助バーの展開・折りたたみ切替
     | ToggleExtQuickBar
@@ -2318,6 +2340,10 @@ initialClientStateWithBase initBasePath exts =
             , cachedPreviewSource          = ""
             , cachedPreviewBlocks          = []
             , previewRenderLimit           = defaultPreviewRenderLimit
+            , outlinePanelOpen             = False
+            , hasCachedOutline             = False
+            , cachedOutlineSource          = ""
+            , cachedOutlineHeadings        = []
             , storedDrafts                 = Map.empty
             , draftSyncState               = DraftSyncIdle
             , restoredDraftDocId           = Nothing
@@ -2470,6 +2496,10 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , cachedPreviewSource          = ""
     , cachedPreviewBlocks          = []
     , previewRenderLimit           = defaultPreviewRenderLimit
+    , outlinePanelOpen             = False
+    , hasCachedOutline             = False
+    , cachedOutlineSource          = ""
+    , cachedOutlineHeadings        = []
     , storedDrafts                 = Map.empty
     , draftSyncState               = DraftSyncIdle
     , restoredDraftDocId           = Nothing
@@ -3812,7 +3842,7 @@ applyDocumentLoaded msgs reqId result state
     | state.openingDocumentId /= Just reqId = state
     | otherwise = case result of
         Right doc ->
-            case reconcileDocumentWithDraft doc (Map.lookup doc.id state.storedDrafts) of
+            invalidateOutlineCache $ case reconcileDocumentWithDraft doc (Map.lookup doc.id state.storedDrafts) of
                 RestoreLocalDraft sd ->
                     setAutoDismissNotice msgs.noticeDraftRestored $ syncAllDirtyFlags state
                         { openingDocumentId   = Nothing
@@ -3986,7 +4016,7 @@ applyDocumentCreated _ (Right doc) state =
                     || state.filterState.sortOrder == SortCreatedDesc)
                 then state.serverListOffset + 1
                 else state.serverListOffset
-    in  clearDirtyFlags state
+    in  invalidateOutlineCache $ clearDirtyFlags state
             { documentSummaries  = sortDocumentSummaries state.filterState.sortOrder (summary : remaining)
             , totalDocuments     = nextTotal
             , serverListOffset   = nextServerOffset
@@ -4563,6 +4593,8 @@ applyEditorEvent evt state = case evt of
         state
     EvtTogglePreview ->
         state
+    EvtToggleOutline ->
+        state
     EvtOpenShortcutsHelp ->
         state
     EvtRunExtensionShortcut{} ->
@@ -4684,6 +4716,8 @@ requiresPendingBodyFlush action = case action of
     ToggleStatsPopover                            -> True
     EditorEventReceived EvtSaveShortcut           -> True
     EditorEventReceived EvtTogglePreview          -> True
+    EditorEventReceived EvtToggleOutline          -> True
+    ToggleOutlinePanel                            -> True
     EditorEventReceived EvtRunExtensionShortcut{} -> True
     SetEditorViewMode ModePreview        -> True
     SetEditorViewMode ModeSplit          -> True
@@ -4758,6 +4792,8 @@ mayAffectPreview action = case action of
     SetShowInvisibles{}                   -> False
     FoldAllEditor                         -> False
     UnfoldAllEditor                       -> False
+    CloseOutlinePanel                     -> False
+    JumpToOutlineHeading{}                -> False
     ToggleMdHelperBar                     -> False
     ToggleExtQuickBar                     -> False
     ToggleListFilters                     -> False
@@ -4873,6 +4909,10 @@ mayAffectWritingStats action = case action of
     SetShowInvisibles{}                            -> False
     FoldAllEditor                                  -> False
     UnfoldAllEditor                                -> False
+    ToggleOutlinePanel                             -> False
+    CloseOutlinePanel                              -> False
+    JumpToOutlineHeading{}                         -> False
+    EditorEventReceived EvtToggleOutline           -> False
     DismissError                                   -> False
     DismissNotice                                  -> False
     NoticeAutoDismissExpired{}                     -> False
@@ -4925,6 +4965,8 @@ shouldCloseOverflowMenus action = case action of
     ToggleCommandPalette                      -> True
     FoldAllEditor                             -> True
     UnfoldAllEditor                           -> True
+    ToggleOutlinePanel                        -> True
+    EditorEventReceived EvtToggleOutline      -> True
     ToggleShortcutsModal                      -> True
     EditorEventReceived EvtOpenCommandPalette -> True
     EditorEventReceived EvtTogglePreview      -> True
@@ -4978,6 +5020,7 @@ mayChangeSelectedDocument action = case action of
     EditorEventReceived EvtCloseSearch             -> False
     EditorEventReceived EvtOpenCommandPalette      -> False
     EditorEventReceived EvtTogglePreview           -> False
+    EditorEventReceived EvtToggleOutline           -> False
     EditorEventReceived EvtOpenShortcutsHelp           -> False
     EditorEventReceived EvtShortcutKeyRecorded{}       -> False
     EditorEventReceived EvtShortcutRecordCancelled     -> False
@@ -5023,6 +5066,9 @@ mayChangeSelectedDocument action = case action of
     SetShowInvisibles{}                       -> False
     FoldAllEditor                             -> False
     UnfoldAllEditor                           -> False
+    ToggleOutlinePanel                        -> False
+    CloseOutlinePanel                         -> False
+    JumpToOutlineHeading{}                    -> False
     ToggleMdHelperBar                         -> False
     ToggleExtQuickBar                         -> False
     ToggleListFilters                         -> False
@@ -5223,31 +5269,86 @@ updateClient env action = do
         modify (\ s -> s { lastSyncedCursorContextKey = nextCursorCtxKey })
         io_ (env.offlineStore.setActiveCursorContext nextCursorCtxKey)
 
--- | プレビュー表示中かつ本文が変更された場合のみ Markdown パース結果をキャッシュ更新する。
--- 文書未選択時は旧文書の AST を解放してメモリ残留を防ぐ。
-syncPreviewCache :: ClientState -> ClientState
-syncPreviewCache state
-    | isNothing state.selectedDocument =
-        if not state.hasCachedPreview && Txt.null state.cachedPreviewSource && null state.cachedPreviewBlocks
-            then state
-            else state
-                { hasCachedPreview    = False
-                , cachedPreviewSource = ""
-                , cachedPreviewBlocks = []
-                }
-    | state.editorViewMode == ModeEdit || state.draft.format /= FormatMarkdown =
-        state
-    | state.hasCachedPreview && state.cachedPreviewSource == rawBody =
+-- | 文書切替やアウトライン閉鎖時にライブアウトラインのキャッシュを O(1) で無効化・解放する。
+invalidateOutlineCache :: ClientState -> ClientState
+invalidateOutlineCache state
+    | not state.hasCachedOutline && Txt.null state.cachedOutlineSource && null state.cachedOutlineHeadings =
         state
     | otherwise =
         state
-            { hasCachedPreview    = True
-            , cachedPreviewSource = rawBody
-            , cachedPreviewBlocks = parseMarkdown rawBody
+            { hasCachedOutline      = False
+            , cachedOutlineSource   = ""
+            , cachedOutlineHeadings = []
             }
+
+-- | プレビュー表示中またはライブアウトライン表示中かつ本文が変更された場合のみ、
+-- ソース行番号付き Markdown AST ('parseMarkdownLocated') を 1 回だけパースしてキャッシュ更新する。
+-- 文書未選択時は旧文書の AST・見出し一覧を解放してメモリ残留を防ぐ。
+syncPreviewCache :: ClientState -> ClientState
+syncPreviewCache state
+    | isNothing state.selectedDocument =
+        if not state.hasCachedPreview
+            && Txt.null state.cachedPreviewSource
+            && null state.cachedPreviewBlocks
+            && not state.hasCachedOutline
+            && Txt.null state.cachedOutlineSource
+            && null state.cachedOutlineHeadings
+            then state
+            else state
+                { hasCachedPreview      = False
+                , cachedPreviewSource   = ""
+                , cachedPreviewBlocks   = []
+                , hasCachedOutline      = False
+                , cachedOutlineSource   = ""
+                , cachedOutlineHeadings = []
+                }
+    | state.draft.format /= FormatMarkdown =
+        if not state.hasCachedOutline && Txt.null state.cachedOutlineSource && null state.cachedOutlineHeadings
+            then state
+            else state
+                { hasCachedOutline      = False
+                , cachedOutlineSource   = ""
+                , cachedOutlineHeadings = []
+                }
+    | not previewStale && not outlineStale =
+        state
+    | otherwise =
+        let located :: [LocatedMarkdownBlock]
+            located = parseMarkdownLocated rawBody
+
+            withPreview :: ClientState
+            withPreview =
+                if previewStale
+                    then state
+                        { hasCachedPreview    = True
+                        , cachedPreviewSource = rawBody
+                        , cachedPreviewBlocks = map (.block) located
+                        }
+                    else state
+        in  if outlineStale
+                then withPreview
+                    { hasCachedOutline      = True
+                    , cachedOutlineSource   = rawBody
+                    , cachedOutlineHeadings = extractOutlineHeadings located
+                    }
+                else withPreview
   where
     rawBody :: Text
     rawBody = toText state.draft.body
+
+    needsPreview :: Bool
+    needsPreview = state.editorViewMode /= ModeEdit
+
+    needsOutline :: Bool
+    needsOutline = state.outlinePanelOpen
+
+    previewStale :: Bool
+    previewStale =
+        needsPreview && not (state.hasCachedPreview && state.cachedPreviewSource == rawBody)
+
+    outlineStale :: Bool
+    outlineStale =
+        needsOutline && not (state.hasCachedOutline && state.cachedOutlineSource == rawBody)
 
 canRunEditableHelper :: ClientState -> Bool
 canRunEditableHelper st =
@@ -5269,6 +5370,16 @@ canFoldMarkdownEditor st =
         && st.draft.format == FormatMarkdown
         && isEditorPaneVisible st
         && st.editorViewMode /= ModePreview
+        && not st.revisionHistory.isHistoryOpen
+        && not st.extensionsPanelOpen
+
+-- | ライブアウトラインパネルの開閉・ジャンプ操作を受け付けられる Markdown 表示コンテキストか判定する。
+-- 編集・分割・プレビューの全モードおよびゴミ箱内の読み取り専用 Markdown 文書で許可する。
+canToggleOutlinePanel :: ClientState -> Bool
+canToggleOutlinePanel st =
+    isJust st.selectedDocument
+        && st.draft.format == FormatMarkdown
+        && isEditorPaneVisible st
         && not st.revisionHistory.isHistoryOpen
         && not st.extensionsPanelOpen
 
@@ -5526,6 +5637,60 @@ updateClientCore env action = case action of
         st <- get
         when (canFoldMarkdownEditor st) $
             io_ (env.sendEditorCmd CmdUnfoldAll)
+    ToggleOutlinePanel -> do
+        st <- get
+        when (canToggleOutlinePanel st) $
+            let nextOpen :: Bool
+                nextOpen = not st.outlinePanelOpen
+            in  modify (\ s -> s
+                    { outlinePanelOpen      = nextOpen
+                    , hasCachedOutline      = nextOpen && s.hasCachedOutline
+                    , cachedOutlineSource   = if nextOpen then s.cachedOutlineSource else ""
+                    , cachedOutlineHeadings = if nextOpen then s.cachedOutlineHeadings else []
+                    , headerMenuOpen        = False
+                    , toolbarMenuOpen       = False
+                    })
+    CloseOutlinePanel ->
+        modify (\ s -> s
+            { outlinePanelOpen      = False
+            , hasCachedOutline      = False
+            , cachedOutlineSource   = ""
+            , cachedOutlineHeadings = []
+            })
+    JumpToOutlineHeading sourceLine anchorId -> do
+        st <- get
+        when (canToggleOutlinePanel st) $ do
+            let targetLine :: Int
+                targetLine = max 1 sourceLine
+
+                shouldFocusEditor :: Bool
+                shouldFocusEditor =
+                    st.editorViewMode /= ModePreview
+                        && not st.isNarrowViewport
+                        && not st.hasCoarsePointer
+                        && maybe False (not . isTrashed) st.selectedDocument
+
+                previewBlocks :: [MarkdownBlock]
+                previewBlocks =
+                    if st.hasCachedPreview
+                        then st.cachedPreviewBlocks
+                        else map (.block) (parseMarkdownLocated (toText st.draft.body))
+
+                shouldExpandPreview :: Bool
+                shouldExpandPreview =
+                    st.editorViewMode /= ModeEdit
+                        && st.previewRenderLimit < maxBound
+                        && not (Txt.null anchorId)
+                        && not (null (drop st.previewRenderLimit previewBlocks))
+                        && not (hasHeadingAnchorInBlocks anchorId (take st.previewRenderLimit previewBlocks))
+            modify $ \ s -> s
+                { editorStats        = s.editorStats { cursorLine = targetLine, cursorCol = 1 }
+                , previewRenderLimit = if shouldExpandPreview then maxBound else s.previewRenderLimit
+                }
+            io_ $ do
+                env.sendEditorCmd (CmdScrollToLine targetLine shouldFocusEditor)
+                when (st.editorViewMode /= ModeEdit && not (Txt.null anchorId)) $
+                    env.sendEditorCmd (CmdScrollPreviewToAnchor anchorId)
     ToggleMdHelperBar -> do
         st <- get
         let nextDs :: DisplaySettings
@@ -6810,6 +6975,19 @@ updateClientCore env action = case action of
                     }
                 when shouldCloseSearch (io_ (env.sendEditorCmd CmdClearSearch))
                 when shouldRestoreFocus (io_ (env.sendEditorCmd CmdFocus))
+        EvtToggleOutline -> do
+            st <- get
+            when (canToggleOutlinePanel st) $
+                let nextOpen :: Bool
+                    nextOpen = not st.outlinePanelOpen
+                in  modify (\ s -> s
+                        { outlinePanelOpen      = nextOpen
+                        , hasCachedOutline      = nextOpen && s.hasCachedOutline
+                        , cachedOutlineSource   = if nextOpen then s.cachedOutlineSource else ""
+                        , cachedOutlineHeadings = if nextOpen then s.cachedOutlineHeadings else []
+                        , headerMenuOpen        = False
+                        , toolbarMenuOpen       = False
+                        })
         EvtOpenShortcutsHelp -> do
             st <- get
             let opening :: Bool
@@ -12545,6 +12723,10 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , cachedPreviewSource          = ""
     , cachedPreviewBlocks          = []
     , previewRenderLimit           = defaultPreviewRenderLimit
+    , outlinePanelOpen             = False
+    , hasCachedOutline             = False
+    , cachedOutlineSource          = ""
+    , cachedOutlineHeadings        = []
     , storedDrafts                 = Map.empty
     , draftSyncState               = DraftSyncIdle
     , restoredDraftDocId           = Nothing
@@ -12669,6 +12851,10 @@ resetWorkspaceForAuthenticated session mNotice state =
     , cachedPreviewSource          = ""
     , cachedPreviewBlocks          = []
     , previewRenderLimit           = defaultPreviewRenderLimit
+    , outlinePanelOpen             = False
+    , hasCachedOutline             = False
+    , cachedOutlineSource          = ""
+    , cachedOutlineHeadings        = []
     , storedDrafts                 = Map.empty
     , draftSyncState               = DraftSyncIdle
     , restoredDraftDocId           = Nothing

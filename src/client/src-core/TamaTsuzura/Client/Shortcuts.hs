@@ -69,7 +69,7 @@ import           Data.Set                  (Set)
 import qualified Data.Set                  as Set
 import           Data.Text                 (Text)
 import qualified Data.Text                 as Txt
-import           TamaTsuzura.Client.I18n   (MacroUiMessages(..), ShortcutUiMessages(..), UiMessages(..))
+import           TamaTsuzura.Client.I18n   (EditorToolsMessages(..), MacroUiMessages(..), ShortcutUiMessages(..), UiMessages(..))
 import           TamaTsuzura.Common.Text   (ToText(..))
 import           TamaTsuzura.ExtensionApi  (CommandId(..), ExtensionId(..))
 
@@ -102,7 +102,7 @@ data ShortcutCategory
       -- ^ キーボードマクロ録画・再生・管理
     deriving (Eq, Ord, Show, Enum, Bounded)
 
--- | サポート対象となる全標準ショートカット (34 操作) の型安全な識別子。
+-- | サポート対象となる全標準ショートカット (35 操作) の型安全な識別子。
 data ShortcutId
     = ScSave
       -- ^ 明示的保存
@@ -160,6 +160,8 @@ data ShortcutId
       -- ^ 傍点トグル
     | ScTogglePreview
       -- ^ 編集 / プレビュー切替
+    | ScToggleOutline
+      -- ^ ライブアウトラインパネルの開閉
     | ScCommandPalette
       -- ^ 拡張コマンドパレット
     | ScShortcutsHelp
@@ -206,6 +208,7 @@ shortcutIdToKey scId = case scId of
     ScRuby              -> "ruby"
     ScBouten            -> "bouten"
     ScTogglePreview     -> "toggle_preview"
+    ScToggleOutline     -> "toggle_outline"
     ScCommandPalette    -> "command_palette"
     ScShortcutsHelp     -> "shortcuts_help"
     ScMacroToggleRecord -> "macro_toggle_record"
@@ -264,11 +267,11 @@ data KeyChord = KeyChord
       -- ^ 主キー識別子
     } deriving (Eq, Ord, Show)
 
--- | カスタマイズ対象（標準 34 操作 + 拡張コマンド）。
+-- | カスタマイズ対象（標準 35 操作 + 拡張コマンド）。
 -- @client-core@ のパッケージ境界に従い、@tamatsuzura-extension-api@ の抽象識別子のみ使用する。
 data ShortcutTarget
     = TargetBuiltin !ShortcutId
-      -- ^ 標準ショートカット 34 操作
+      -- ^ 標準ショートカット 35 操作
     | TargetExtension !ExtensionId !CommandId
       -- ^ 同梱拡張機能のコマンド
     deriving (Eq, Ord, Show)
@@ -491,6 +494,7 @@ defaultKeyChords platform scId = case scId of
     ScRuby              -> [mkModAlt (KeyLetter 'R')]
     ScBouten            -> [mkModAlt (KeyLetter 'D')]
     ScTogglePreview     -> [mkModAlt (KeyLetter 'P')]
+    ScToggleOutline     -> [mkModAlt (KeyLetter 'O')]
     ScCommandPalette    -> [mkModShift (KeyLetter 'P')]
     ScShortcutsHelp     -> [mkMod (KeySymbol SymSlash)]
     ScMacroToggleRecord -> [mkModAltShift (KeyLetter 'R')]
@@ -593,7 +597,7 @@ effectivePrimaryKey platform customMap scId =
         (k : _) -> Just k
         []      -> Nothing
 
--- | 指定キーが他の操作（標準 34 操作および既知拡張コマンド、無効化中の拡張含む）と衝突する一覧を返す。
+-- | 指定キーが他の操作（標準 35 操作および既知拡張コマンド、無効化中の拡張含む）と衝突する一覧を返す。
 findConflictingTargets ::
        ShortcutPlatform
     -> CustomShortcutMap
@@ -855,6 +859,7 @@ shortcutLabel msgs scId = case scId of
     ScRuby              -> msgs.shortcutLabelRuby
     ScBouten            -> msgs.shortcutLabelBouten
     ScTogglePreview     -> msgs.shortcutLabelTogglePreview
+    ScToggleOutline     -> msgs.editorToolsUi.shortcutLabelToggleOutline
     ScCommandPalette    -> msgs.shortcutLabelCommandPalette
     ScShortcutsHelp     -> msgs.shortcutLabelShortcutsHelp
     ScMacroToggleRecord -> msgs.macroUi.shortcutLabelToggleRecord
@@ -983,9 +988,10 @@ shortcutCatalogWithCustom msgs platform customMap =
         , mkEntry ShortcutCatRuby ScBouten msgs.shortcutLabelBouten Nothing
         ]
     , mkSection ShortcutCatViewTools
-        [ mkEntry ShortcutCatViewTools ScTogglePreview  msgs.shortcutLabelTogglePreview  Nothing
-        , mkEntry ShortcutCatViewTools ScCommandPalette msgs.shortcutLabelCommandPalette (Just msgs.shortcutNotePaletteFallback)
-        , mkEntry ShortcutCatViewTools ScShortcutsHelp  msgs.shortcutLabelShortcutsHelp  Nothing
+        [ mkEntry ShortcutCatViewTools ScTogglePreview  msgs.shortcutLabelTogglePreview               Nothing
+        , mkEntry ShortcutCatViewTools ScToggleOutline  msgs.editorToolsUi.shortcutLabelToggleOutline Nothing
+        , mkEntry ShortcutCatViewTools ScCommandPalette msgs.shortcutLabelCommandPalette              (Just msgs.shortcutNotePaletteFallback)
+        , mkEntry ShortcutCatViewTools ScShortcutsHelp  msgs.shortcutLabelShortcutsHelp               Nothing
         ]
     , mkSection ShortcutCatMacro
         [ mkEntry ShortcutCatMacro ScMacroToggleRecord msgs.macroUi.shortcutLabelToggleRecord Nothing

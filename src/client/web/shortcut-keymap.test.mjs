@@ -133,17 +133,18 @@ test("isFastPathPlainKey and isModifierOnlyKey classify hot-path typing and reco
   assert.equal(isModifierOnlyKey({ key: "b" }), false);
 });
 
-test("default bindings cover all 34 standard shortcuts cleanly and buildDispatchMap is first-wins", () => {
+test("default bindings cover all 35 standard shortcuts cleanly and buildDispatchMap is first-wins", () => {
   const stdBindings = buildDefaultShortcutBindings(false);
   const macBindings = buildDefaultShortcutBindings(true);
   const stdTargets = new Set(stdBindings.map((b) => b.target));
   const macTargets = new Set(macBindings.map((b) => b.target));
-  assert.equal(stdTargets.size, 34);
-  assert.equal(macTargets.size, 34);
+  assert.equal(stdTargets.size, 35);
+  assert.equal(macTargets.size, 35);
 
   const stdMap = buildDispatchMap(stdBindings);
   assert.equal(stdMap.get("Mod+H")?.target, "builtin:replace");
   assert.equal(stdMap.get("Alt+Shift+5")?.target, "builtin:strikethrough");
+  assert.equal(stdMap.get("Mod+Alt+O")?.target, "builtin:toggle_outline");
   assert.equal(stdMap.get("Mod+Alt+Shift+R")?.target, "builtin:macro_toggle_record");
   assert.equal(stdMap.get("Mod+Alt+X")?.target, "builtin:macro_play_once");
   assert.equal(stdMap.get("Mod+Alt+Shift+X")?.target, "builtin:macro_play_repeat");
@@ -153,10 +154,21 @@ test("default bindings cover all 34 standard shortcuts cleanly and buildDispatch
   assert.equal(macMap.get("Mod+H"), undefined);
   assert.equal(macMap.get("Mod+Alt+F")?.target, "builtin:replace");
   assert.equal(macMap.get("Mod+Shift+H")?.target, "builtin:replace");
+  assert.equal(macMap.get("Mod+Alt+O")?.target, "builtin:toggle_outline");
   assert.equal(macMap.get("Mod+Alt+Shift+R")?.target, "builtin:macro_toggle_record");
   assert.equal(macMap.get("Mod+Alt+X")?.target, "builtin:macro_play_once");
   assert.equal(macMap.get("Mod+Alt+Shift+X")?.target, "builtin:macro_play_repeat");
   assert.equal(macMap.get("Mod+Alt+Shift+M")?.target, "builtin:macro_manager");
+
+  // macOS Option+O (ø / Ø) fallback without event.code
+  assert.equal(
+    normalizeKeyEvent({ key: "\u00f8", code: "", metaKey: true, altKey: true, shiftKey: false, ctrlKey: false }, true),
+    "Mod+Alt+O"
+  );
+  assert.equal(
+    normalizeKeyEvent({ key: "\u00d8", code: "", metaKey: true, altKey: true, shiftKey: true, ctrlKey: false }, true),
+    "Mod+Alt+Shift+O"
+  );
 
   const dupMap = buildDispatchMap([
     { chord: "Mod+B", target: "builtin:bold", markdownOnly: false },

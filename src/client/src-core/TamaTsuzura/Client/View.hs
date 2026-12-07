@@ -124,7 +124,11 @@ import           TamaTsuzura.Client.Markdown
     ( CodeBlockCopyConfig(..)
     , HtmlBoutenStyle(..)
     , MarkdownBlock
+    , OutlineHeading(..)
+    , activeOutlineHeadingIndex
+    , extractOutlineHeadings
     , parseMarkdown
+    , parseMarkdownLocated
     , renderMarkdownBlocksWithCodeCopy
     )
 import           TamaTsuzura.Client.OfflineSync
@@ -1775,7 +1779,20 @@ viewEditorToolbar msgs state doc
                                   ] <> disabledAttr (state.editorViewMode == ModePreview)
                                 )
                                 [ text (ms msgs.actionSearchToggle) ]
-                          , H.button_
+                          ]
+                            <> [ H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ (ms outlineBtnClass)
+                                      , HP.aria_ "expanded" (if state.outlinePanelOpen then "true" else "false")
+                                      , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.editorToolsUi.actionToggleOutline ScToggleOutline))
+                                      , textProp "data-keep-editor-focus" "true"
+                                      , HE.onClick ToggleOutlinePanel
+                                      ] <> disabledAttr (state.revisionHistory.isHistoryOpen || state.extensionsPanelOpen)
+                                    )
+                                    [ text (ms msgs.editorToolsUi.actionToggleOutline) ]
+                               | state.draft.format == FormatMarkdown
+                               ]
+                            <> [ H.button_
                                 [ HP.type_ "button"
                                 , HP.class_ (ms metaBtnClass)
                                 , HE.onClick ToggleMetadataPanel
@@ -1972,6 +1989,12 @@ viewEditorToolbar msgs state doc
         if state.searchPanel.isOpen
             then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active"
             else "tt-btn tt-btn-secondary tt-btn-compact"
+
+    outlineBtnClass :: Text
+    outlineBtnClass =
+        if state.outlinePanelOpen
+            then "tt-btn tt-btn-secondary tt-btn-compact tt-outline-toggle-btn tt-btn-active"
+            else "tt-btn tt-btn-secondary tt-btn-compact tt-outline-toggle-btn"
 
     metaBtnClass :: Text
     metaBtnClass =
@@ -2907,13 +2930,14 @@ viewMarkdownHelperBar msgs platform customShortcuts =
             ]
             [ text (ms labelTxt) ]
 
--- | CodeMirror 6 ホストと Markdown プレビューのワークスペース。
--- 編集/プレビュー切替時も Custom Element @\<tt-codemirror-editor\>@ を DOM から破棄せず
--- CSS クラスで可視性のみ切り替えることで、CodeMirror 6 の Undo 履歴とカーソル位置を保持する。
+-- | CodeMirror 6 ホストと Markdown プレビュー、およびライブアウトラインパネルのワークスペース。
+-- 編集/プレビュー切替時やアウトライン開閉時も Custom Element @\<tt-codemirror-editor\>@ の
+-- 子インデックス (index 1) を不変に保ち、CodeMirror 6 の Undo 履歴とカーソル位置を保持する。
 viewEditorWorkspace :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewEditorWorkspace msgs state =
     H.div_ [ HP.class_ (ms workspaceClass) ]
-        [ H.div_ [ HP.class_ "tt-cm-pane" ]
+        [ outlinePanelSlot
+        , H.div_ [ HP.class_ "tt-cm-pane" ]
             [ H.nodeHtml "tt-codemirror-editor"
                 [ HP.id_ "tt-cm-editor"
                 , HP.class_ "tt-cm-host"
@@ -2927,11 +2951,28 @@ viewEditorWorkspace msgs state =
             ]
         ]
   where
+    isOutlineVisible :: Bool
+    isOutlineVisible =
+        state.outlinePanelOpen
+            && state.draft.format == FormatMarkdown
+            && not state.revisionHistory.isHistoryOpen
+            && not state.extensionsPanelOpen
+
+    outlinePanelSlot :: View () () ClientState ClientAction
+    outlinePanelSlot
+        | isOutlineVisible = viewOutlinePanel msgs state
+        | otherwise        = H.div_ [ HP.class_ "tt-slot-empty" ] []
+
     workspaceClass :: Text
-    workspaceClass = case state.editorViewMode of
-        ModeEdit    -> "tt-workspace tt-workspace-edit"
-        ModeSplit   -> "tt-workspace tt-workspace-split"
-        ModePreview -> "tt-workspace tt-workspace-preview"
+    workspaceClass =
+        let baseClass :: Text
+            baseClass = case state.editorViewMode of
+                ModeEdit    -> "tt-workspace tt-workspace-edit"
+                ModeSplit   -> "tt-workspace tt-workspace-split"
+                ModePreview -> "tt-workspace tt-workspace-preview"
+        in  if isOutlineVisible
+                then baseClass <> " tt-workspace-has-outline"
+                else baseClass
 
     shouldRenderPreview :: Bool
     shouldRenderPreview =
@@ -2988,6 +3029,97 @@ viewEditorWorkspace msgs state =
                               | isTruncated
                               ]
                             )
+
+-- | Markdown 見出しのライブアウトラインサブパネル。
+-- 現在カーソル行が属する見出しを強調し、クリック／タップで該当行・プレビューアンカーへジャンプする。
+viewOutlinePanel :: UiMessages -> ClientState -> View () () ClientState ClientAction
+viewOutlinePanel msgs state =
+    H.aside_
+        [ HP.class_ "tt-outline-panel"
+        , HP.aria_ "label" (ms toolsUi.outlinePanelAriaLabel)
+        ]
+        [ H.div_ [ HP.class_ "tt-outline-header" ]
+            [ H.div_ [ HP.class_ "tt-outline-title-wrap" ]
+                [ H.h2_ [ HP.class_ "tt-outline-title" ]
+                    [ text (ms toolsUi.outlinePanelHeading) ]
+                , H.span_ [ HP.class_ "tt-outline-count" ]
+                    [ text (ms (Txt.pack (show (length headings)))) ]
+                ]
+            , H.button_
+                [ HP.type_ "button"
+                , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-outline-close-btn"
+                , HP.aria_ "label" (ms toolsUi.actionCloseOutline)
+                , HP.title_ (ms toolsUi.actionCloseOutline)
+                , textProp "data-keep-editor-focus" "true"
+                , HE.onClick CloseOutlinePanel
+                ]
+                [ text (ms msgs.actionDismissError) ]
+            ]
+        , if null headings
+            then H.p_ [ HP.class_ "tt-outline-empty" ]
+                [ text (ms toolsUi.outlineEmptyHint) ]
+            else H.nav_
+                [ HP.class_ "tt-outline-nav"
+                , HP.aria_ "label" (ms toolsUi.outlinePanelAriaLabel)
+                ]
+                [ H.ul_ [ HP.class_ "tt-outline-list" ]
+                    (zipWith (viewOutlineItem activeIdx) [0 :: Int ..] headings)
+                ]
+        ]
+  where
+    toolsUi :: EditorToolsMessages
+    toolsUi = msgs.editorToolsUi
+
+    rawBody :: Text
+    rawBody = toText state.draft.body
+
+    headings :: [OutlineHeading]
+    headings
+        | state.hasCachedOutline = state.cachedOutlineHeadings
+        | otherwise              = extractOutlineHeadings (parseMarkdownLocated rawBody)
+
+    activeIdx :: Maybe Int
+    activeIdx = activeOutlineHeadingIndex state.editorStats.cursorLine headings
+
+    viewOutlineItem :: Maybe Int -> Int -> OutlineHeading -> View () () ClientState ClientAction
+    viewOutlineItem mActive idx heading =
+        let isActive :: Bool
+            isActive = mActive == Just idx
+
+            clampedLevel :: Int
+            clampedLevel = max 1 (min 6 heading.level)
+
+            displayText :: Text
+            displayText =
+                if Txt.null (Txt.strip heading.title)
+                    then toolsUi.outlineUntitledHeading
+                    else heading.title
+
+            lineLabel :: Text
+            lineLabel = toolsUi.outlineLinePrefix <> Txt.pack (show heading.sourceLine)
+
+            btnClass :: Text
+            btnClass =
+                "tt-outline-item tt-outline-level-"
+                    <> Txt.pack (show clampedLevel)
+                    <> if isActive then " tt-outline-item-active" else ""
+        in  H.li_ [ HP.class_ "tt-outline-li" ]
+                [ H.button_
+                    ( [ HP.type_ "button"
+                      , HP.class_ (ms btnClass)
+                      , HP.title_ (ms (displayText <> " (" <> lineLabel <> ")"))
+                      , textProp "data-outline-line" (ms (Txt.pack (show heading.sourceLine)))
+                      , textProp "data-outline-level" (ms (Txt.pack (show clampedLevel)))
+                      , textProp "data-keep-editor-focus" "true"
+                      , HE.onClick (JumpToOutlineHeading heading.sourceLine heading.anchorId)
+                      ] <> [ HP.aria_ "current" "location" | isActive ]
+                    )
+                    [ H.span_ [ HP.class_ "tt-outline-item-text" ]
+                        [ text (ms displayText) ]
+                    , H.span_ [ HP.class_ "tt-outline-item-line" ]
+                        [ text (ms lineLabel) ]
+                    ]
+                ]
 
 viewEditorStatusBar :: UiMessages -> ClientState -> Bool -> View () () ClientState ClientAction
 viewEditorStatusBar msgs state readOnly =

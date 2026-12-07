@@ -23,6 +23,8 @@ const CODE_DIGIT_RE = /^Digit([0-9])$/;
 const MAC_OPTION_KEY_FALLBACK = {
   "\u0192": "F", // ƒ (Option+F)
   "\u03c0": "P", // π (Option+P)
+  "\u00f8": "O", // ø (Option+O)
+  "\u00d8": "O", // Ø (Option+Shift+O)
   "\u00ae": "R", // ® (Option+R)
   "\u2030": "R", // ‰ (Option+Shift+R)
   "\u2202": "D", // ∂ (Option+D)
@@ -242,6 +244,7 @@ export function buildDefaultShortcutBindings(isMacPlatform) {
     { chord: "Mod+Alt+R", target: "builtin:ruby", markdownOnly: false },
     { chord: "Mod+Alt+D", target: "builtin:bouten", markdownOnly: false },
     { chord: "Mod+Alt+P", target: "builtin:toggle_preview", markdownOnly: false },
+    { chord: "Mod+Alt+O", target: "builtin:toggle_outline", markdownOnly: false },
     { chord: "Mod+Shift+P", target: "builtin:command_palette", markdownOnly: false },
     { chord: "Mod+/", target: "builtin:shortcuts_help", markdownOnly: false },
     { chord: "Mod+Alt+Shift+R", target: "builtin:macro_toggle_record", markdownOnly: false },
