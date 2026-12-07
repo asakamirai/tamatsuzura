@@ -135,7 +135,10 @@ import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
     , ConflictKind(..)
     , DisplaySettings(..)
+    , EditorContentWidth(..)
+    , EditorFontFamily(..)
     , EditorFontSize(..)
+    , EditorLineHeight(..)
     , LayoutDensity(..)
     , MobileToolbarPosition(..)
     , NetworkStatus(..)
@@ -227,23 +230,40 @@ viewClient msgs state =
     H.div_ [ HP.class_ (ms appClass) ]
         [ viewHeader msgs state
         , if state.displaySettingsOpen
-            then viewDisplaySettingsBar msgs state.displaySettings
+            then viewDisplaySettingsBar msgs state.displaySettings state.displayAdvancedOpen
             else H.div_ [ HP.class_ "tt-slot-empty" ] []
         , viewNotifications msgs state
         , viewMainBody msgs state
         , viewModals msgs state
         , viewNoticeToast msgs state.statusNotice
+        , if state.zenModeActive
+            then H.button_
+                [ HP.type_ "button"
+                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-zen-exit-btn"
+                , HP.aria_ "label" (ms msgs.editorToolsUi.actionExitZenModeAria)
+                , HP.title_ (ms msgs.editorToolsUi.actionExitZenModeAria)
+                , textProp "data-zen-exit" "true"
+                , textProp "data-keep-editor-focus" "true"
+                , HE.onClick ExitZenMode
+                ]
+                (viewAdaptiveLabel msgs.editorToolsUi.actionExitZenMode msgs.editorToolsUi.actionExitZenModeCompact)
+            else H.div_ [ HP.class_ "tt-slot-empty" ] []
         ]
   where
     appClass :: Text
-    appClass = case state.authState of
-        AuthAuthenticated{} -> case state.mobilePane of
-            PaneList   -> "tt-app tt-pane-list"
-            PaneEditor -> "tt-app tt-pane-editor"
-        AuthOfflineCached{} -> case state.mobilePane of
-            PaneList   -> "tt-app tt-pane-list"
-            PaneEditor -> "tt-app tt-pane-editor"
-        _ -> "tt-app tt-app-auth"
+    appClass =
+        let baseClass :: Text
+            baseClass = case state.authState of
+                AuthAuthenticated{} -> case state.mobilePane of
+                    PaneList   -> "tt-app tt-pane-list"
+                    PaneEditor -> "tt-app tt-pane-editor"
+                AuthOfflineCached{} -> case state.mobilePane of
+                    PaneList   -> "tt-app tt-pane-list"
+                    PaneEditor -> "tt-app tt-pane-editor"
+                _ -> "tt-app tt-app-auth"
+        in  if state.zenModeActive
+                then baseClass <> " tt-app-zen"
+                else baseClass
 
 viewMainBody :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewMainBody msgs state = case state.authState of
@@ -412,57 +432,121 @@ viewAuthScreen msgs allowReg form =
 viewDisplaySettingsBar ::
        UiMessages
     -> DisplaySettings
+    -> Bool
     -> View () () ClientState ClientAction
-viewDisplaySettingsBar msgs ds =
+viewDisplaySettingsBar msgs ds advancedOpen =
     H.div_ [ HP.class_ "tt-display-settings-bar", HP.role_ "region", HP.aria_ "label" (ms msgs.actionDisplaySettings) ]
-        [ H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayThemeLabel) ]
-            [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayThemeLabel) ]
-            , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                [ themeBtn ThemeSystem msgs.displayThemeSystem
-                , themeBtn ThemeLight  msgs.displayThemeLight
-                , themeBtn ThemeDark   msgs.displayThemeDark
+        ( [ H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayThemeLabel) ]
+                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayThemeLabel) ]
+                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                    [ themeBtn ThemeSystem msgs.displayThemeSystem
+                    , themeBtn ThemeLight  msgs.displayThemeLight
+                    , themeBtn ThemeDark   msgs.displayThemeDark
+                    ]
                 ]
-            ]
-        , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayFontSizeLabel) ]
-            [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayFontSizeLabel) ]
-            , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                [ sizeBtn FontSmall  msgs.displayFontSmall
-                , sizeBtn FontMedium msgs.displayFontMedium
-                , sizeBtn FontLarge  msgs.displayFontLarge
+          , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayFontSizeLabel) ]
+                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayFontSizeLabel) ]
+                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                    [ sizeBtn FontSmall  msgs.displayFontSmall
+                    , sizeBtn FontMedium msgs.displayFontMedium
+                    , sizeBtn FontLarge  msgs.displayFontLarge
+                    ]
                 ]
-            ]
-        , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayLayoutDensityLabel) ]
-            [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayLayoutDensityLabel) ]
-            , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                [ densityBtn DensityAuto     msgs.displayDensityAuto
-                , densityBtn DensityStandard msgs.displayDensityStandard
-                , densityBtn DensityCompact  msgs.displayDensityCompact
+          , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayLayoutDensityLabel) ]
+                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayLayoutDensityLabel) ]
+                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                    [ densityBtn DensityAuto     msgs.displayDensityAuto
+                    , densityBtn DensityStandard msgs.displayDensityStandard
+                    , densityBtn DensityCompact  msgs.displayDensityCompact
+                    ]
                 ]
-            ]
-        , H.div_ [ HP.class_ "tt-display-setting-group tt-mobile-only", HP.role_ "group", HP.aria_ "label" (ms msgs.displayMobileToolbarLabel) ]
-            [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayMobileToolbarLabel) ]
-            , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                [ toolbarPosBtn ToolbarTop         msgs.displayToolbarTop         msgs.displayToolbarTopFull
-                , toolbarPosBtn ToolbarBottomRight msgs.displayToolbarBottomRight msgs.displayToolbarBottomRightFull
-                , toolbarPosBtn ToolbarBottomLeft  msgs.displayToolbarBottomLeft  msgs.displayToolbarBottomLeftFull
+          , H.div_ [ HP.class_ "tt-display-setting-group tt-mobile-only", HP.role_ "group", HP.aria_ "label" (ms msgs.displayMobileToolbarLabel) ]
+                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayMobileToolbarLabel) ]
+                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                    [ toolbarPosBtn ToolbarTop         msgs.displayToolbarTop         msgs.displayToolbarTopFull
+                    , toolbarPosBtn ToolbarBottomRight msgs.displayToolbarBottomRight msgs.displayToolbarBottomRightFull
+                    , toolbarPosBtn ToolbarBottomLeft  msgs.displayToolbarBottomLeft  msgs.displayToolbarBottomLeftFull
+                    ]
                 ]
-            ]
-        , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayInvisiblesLabel) ]
-            [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayInvisiblesLabel) ]
-            , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                [ invisiblesBtn False toolsUi.displayInvisiblesOff
-                , invisiblesBtn True  toolsUi.displayInvisiblesOn
+          , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayInvisiblesLabel) ]
+                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayInvisiblesLabel) ]
+                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                    [ invisiblesBtn False toolsUi.displayInvisiblesOff
+                    , invisiblesBtn True  toolsUi.displayInvisiblesOn
+                    ]
                 ]
-            ]
-        , H.div_ [ HP.class_ "tt-display-setting-group tt-display-version-group" ]
-            [ H.button_
-                [ HP.type_ "button"
-                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-version-trigger-btn"
-                , HE.onClick OpenVersionInfoModal
+          , H.div_ [ HP.class_ "tt-display-setting-group tt-display-advanced-toggle-group" ]
+                [ H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ (if advancedOpen then "tt-btn tt-btn-secondary tt-btn-compact tt-display-advanced-toggle-btn tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact tt-display-advanced-toggle-btn")
+                    , HP.aria_ "expanded" (if advancedOpen then "true" else "false")
+                    , HE.onClick ToggleDisplayAdvancedSettings
+                    ]
+                    [ text (ms toolsUi.displayAdvancedToggle) ]
                 ]
-                [ text (ms msgs.versionUi.actionOpenVersionInfo) ]
-            ]
-        ]
+          , H.div_ [ HP.class_ "tt-display-setting-group tt-display-version-group" ]
+                [ H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-version-trigger-btn"
+                    , HE.onClick OpenVersionInfoModal
+                    ]
+                    [ text (ms msgs.versionUi.actionOpenVersionInfo) ]
+                ]
+          ]
+            <> [ H.div_
+                    [ HP.class_ "tt-display-advanced-section"
+                    , HP.role_ "group"
+                    , HP.aria_ "label" (ms toolsUi.displayAdvancedToggle)
+                    ]
+                    [ H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayFontFamilyLabel) ]
+                        [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayFontFamilyLabel) ]
+                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                            [ fontFamilyBtn FontFamilyMono  toolsUi.displayFontMono
+                            , fontFamilyBtn FontFamilySans  toolsUi.displayFontSans
+                            , fontFamilyBtn FontFamilySerif toolsUi.displayFontSerif
+                            ]
+                        ]
+                    , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayLineHeightLabel) ]
+                        [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayLineHeightLabel) ]
+                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                            [ lineHeightBtn LineHeightTight   toolsUi.displayLineHeightTight
+                            , lineHeightBtn LineHeightNormal  toolsUi.displayLineHeightNormal
+                            , lineHeightBtn LineHeightRelaxed toolsUi.displayLineHeightRelaxed
+                            ]
+                        ]
+                    , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayContentWidthLabel) ]
+                        [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayContentWidthLabel) ]
+                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                            [ contentWidthBtn ContentWidthFull     toolsUi.displayWidthFull
+                            , contentWidthBtn ContentWidthReadable toolsUi.displayWidthReadable
+                            ]
+                        ]
+                    , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayLineNumbersLabel) ]
+                        [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayLineNumbersLabel) ]
+                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                            [ lineNumbersBtn True  toolsUi.displayLineNumbersOn
+                            , lineNumbersBtn False toolsUi.displayLineNumbersOff
+                            ]
+                        ]
+                    , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayLineWrapLabel) ]
+                        [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayLineWrapLabel) ]
+                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                            [ lineWrapBtn True  toolsUi.displayToggleOn
+                            , lineWrapBtn False toolsUi.displayToggleOff
+                            ]
+                        ]
+                    , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayTypewriterAria) ]
+                        [ H.span_ [ HP.class_ "tt-display-setting-label", HP.title_ (ms toolsUi.displayTypewriterAria) ]
+                            [ text (ms toolsUi.displayTypewriterLabel) ]
+                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                            [ typewriterBtn False toolsUi.displayToggleOff
+                            , typewriterBtn True  toolsUi.displayToggleOn
+                            ]
+                        ]
+                    ]
+               | advancedOpen
+               ]
+        )
   where
     toolsUi :: EditorToolsMessages
     toolsUi = msgs.editorToolsUi
@@ -536,6 +620,90 @@ viewDisplaySettingsBar msgs ds =
                 , HP.class_ (ms cls)
                 , HP.aria_ "pressed" (if active then "true" else "false")
                 , HE.onClick (SetShowInvisibles enabled)
+                ]
+                [ text (ms labelTxt) ]
+
+    fontFamilyBtn :: EditorFontFamily -> Text -> View () () ClientState ClientAction
+    fontFamilyBtn fam labelTxt =
+        let active :: Bool
+            active = ds.fontFamily == fam
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.aria_ "pressed" (if active then "true" else "false")
+                , HE.onClick (SetEditorFontFamily fam)
+                ]
+                [ text (ms labelTxt) ]
+
+    lineHeightBtn :: EditorLineHeight -> Text -> View () () ClientState ClientAction
+    lineHeightBtn lh labelTxt =
+        let active :: Bool
+            active = ds.lineHeight == lh
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.aria_ "pressed" (if active then "true" else "false")
+                , HE.onClick (SetEditorLineHeight lh)
+                ]
+                [ text (ms labelTxt) ]
+
+    contentWidthBtn :: EditorContentWidth -> Text -> View () () ClientState ClientAction
+    contentWidthBtn widthMode labelTxt =
+        let active :: Bool
+            active = ds.contentWidth == widthMode
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.aria_ "pressed" (if active then "true" else "false")
+                , HE.onClick (SetEditorContentWidth widthMode)
+                ]
+                [ text (ms labelTxt) ]
+
+    lineNumbersBtn :: Bool -> Text -> View () () ClientState ClientAction
+    lineNumbersBtn enabled labelTxt =
+        let active :: Bool
+            active = ds.showLineNumbers == enabled
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.aria_ "pressed" (if active then "true" else "false")
+                , HE.onClick (SetShowLineNumbers enabled)
+                ]
+                [ text (ms labelTxt) ]
+
+    lineWrapBtn :: Bool -> Text -> View () () ClientState ClientAction
+    lineWrapBtn enabled labelTxt =
+        let active :: Bool
+            active = ds.lineWrapping == enabled
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.aria_ "pressed" (if active then "true" else "false")
+                , HE.onClick (SetLineWrapping enabled)
+                ]
+                [ text (ms labelTxt) ]
+
+    typewriterBtn :: Bool -> Text -> View () () ClientState ClientAction
+    typewriterBtn enabled labelTxt =
+        let active :: Bool
+            active = ds.typewriterScroll == enabled
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.aria_ "pressed" (if active then "true" else "false")
+                , HE.onClick (SetTypewriterScroll enabled)
                 ]
                 [ text (ms labelTxt) ]
 
@@ -1793,11 +1961,21 @@ viewEditorToolbar msgs state doc
                                | state.draft.format == FormatMarkdown
                                ]
                             <> [ H.button_
-                                [ HP.type_ "button"
-                                , HP.class_ (ms metaBtnClass)
-                                , HE.onClick ToggleMetadataPanel
-                                ]
-                                [ text (ms msgs.actionMetadataToggle) ]
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ (ms zenBtnClass)
+                                      , HP.aria_ "pressed" (if state.zenModeActive then "true" else "false")
+                                      , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.editorToolsUi.actionToggleZenModeTitle ScToggleZenMode))
+                                      , textProp "data-keep-editor-focus" "true"
+                                      , HE.onClick ToggleZenMode
+                                      ] <> disabledAttr (state.revisionHistory.isHistoryOpen || state.extensionsPanelOpen)
+                                    )
+                                    [ text (ms msgs.editorToolsUi.actionToggleZenMode) ]
+                               , H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ (ms metaBtnClass)
+                                    , HE.onClick ToggleMetadataPanel
+                                    ]
+                                    [ text (ms msgs.actionMetadataToggle) ]
                           , H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ (ms historyBtnClass)
@@ -1995,6 +2173,12 @@ viewEditorToolbar msgs state doc
         if state.outlinePanelOpen
             then "tt-btn tt-btn-secondary tt-btn-compact tt-outline-toggle-btn tt-btn-active"
             else "tt-btn tt-btn-secondary tt-btn-compact tt-outline-toggle-btn"
+
+    zenBtnClass :: Text
+    zenBtnClass =
+        if state.zenModeActive
+            then "tt-btn tt-btn-secondary tt-btn-compact tt-zen-toggle-btn tt-btn-active"
+            else "tt-btn tt-btn-secondary tt-btn-compact tt-zen-toggle-btn"
 
     metaBtnClass :: Text
     metaBtnClass =

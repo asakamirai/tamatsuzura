@@ -301,7 +301,10 @@ import           TamaTsuzura.Client.OfflineSync
     , ConflictKind(..)
     , DisplaySettings(..)
     , DocumentCursorPosition(..)
+    , EditorContentWidth(..)
+    , EditorFontFamily(..)
     , EditorFontSize(..)
+    , EditorLineHeight(..)
     , ExtQuickBarMode(..)
     , LayoutDensity(..)
     , MobileToolbarPosition(..)
@@ -1676,6 +1679,10 @@ data ClientState = ClientState
       -- ^ テーマ・エディタ文字サイズの表示設定
     , displaySettingsOpen          :: !Bool
       -- ^ 表示設定バーを展開中か
+    , displayAdvancedOpen          :: !Bool
+      -- ^ 表示設定バー内の詳細執筆設定（書体・行間・本文幅・行番号・折り返し・タイプライター）を展開中か
+    , zenModeActive                :: !Bool
+      -- ^ 集中（Zen）モード（ヘッダ・サイドバー・ツールバー・ステータスバー非表示）が有効か
     , headerMenuOpen               :: !Bool
       -- ^ モバイルヘッダのオーバーフローメニューを展開中か
     , toolbarMenuOpen              :: !Bool
@@ -1691,7 +1698,7 @@ data ClientState = ClientState
     , shortcutPlatform             :: !ShortcutPlatform
       -- ^ 実行環境のショートカット表記プラットフォーム (@PlatformStandard@ / @PlatformMac@)
     , customShortcuts              :: !CustomShortcutMap
-      -- ^ ユーザー別のカスタムショートカット設定マップ (標準 35 操作 + 拡張コマンド)
+      -- ^ ユーザー別のカスタムショートカット設定マップ (標準 36 操作 + 拡張コマンド)
     , macroStore                   :: !MacroStore
       -- ^ ユーザー別のキーボードマクロ複数スロット・直前再生設定
     , macroUiState                 :: !MacroUiState
@@ -1740,6 +1747,8 @@ data ClientAction
       -- ^ 起動時のローカルタイムゾーンオフセットと表示設定の読み込み完了
     | ToggleDisplaySettings
       -- ^ 表示設定バー (ダークモード・文字サイズ) の開閉
+    | ToggleDisplayAdvancedSettings
+      -- ^ 表示設定バー内の詳細執筆設定セクションの開閉
     | ToggleHeaderMenu
       -- ^ モバイルヘッダのオーバーフローメニュー開閉
     | ToggleToolbarMenu
@@ -1764,6 +1773,22 @@ data ClientAction
       -- ^ スマートフォン狭幅向けエディタ操作バー配置 (上部・下部右手・下部左手) の変更
     | SetShowInvisibles !Bool
       -- ^ エディタ内の不可視文字（全角・半角スペース・タブ・行末空白・改行）可視化の切替
+    | SetEditorFontFamily !EditorFontFamily
+      -- ^ エディタ・プレビュー書体 (等幅 / ゴシック / 明朝) の変更
+    | SetEditorLineHeight !EditorLineHeight
+      -- ^ エディタ・プレビュー行間 (狭め / 標準 / 広め) の変更
+    | SetEditorContentWidth !EditorContentWidth
+      -- ^ エディタ・プレビュー本文最大幅 (全幅 / 読書幅) の変更
+    | SetShowLineNumbers !Bool
+      -- ^ エディタ行番号ガター表示の切替
+    | SetLineWrapping !Bool
+      -- ^ エディタ長行折り返しの切替
+    | SetTypewriterScroll !Bool
+      -- ^ タイプライタースクロール (カーソル行の中央追従) の切替
+    | ToggleZenMode
+      -- ^ 集中（Zen）モードの切替
+    | ExitZenMode
+      -- ^ 集中（Zen）モードの解除
     | FoldAllEditor
       -- ^ Markdown 見出しセクションおよびフェンスドコードブロックをすべて折りたたむ
     | UnfoldAllEditor
@@ -2402,6 +2427,8 @@ initialClientStateWithBase initBasePath exts =
             , tzOffsetMinutes              = 0
             , displaySettings              = defaultDisplaySettings
             , displaySettingsOpen          = False
+            , displayAdvancedOpen          = False
+            , zenModeActive                = False
             , headerMenuOpen               = False
             , toolbarMenuOpen              = False
             , listFiltersExpandedOverride  = Nothing
@@ -2544,6 +2571,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , extensionsPanelOpen          = False
     , headerMenuOpen               = False
     , toolbarMenuOpen              = False
+    , zenModeActive                = False
     , listFiltersExpandedOverride  = Nothing
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
     , extensionParams              = Map.empty
@@ -4595,6 +4623,8 @@ applyEditorEvent evt state = case evt of
         state
     EvtToggleOutline ->
         state
+    EvtToggleZenMode ->
+        state
     EvtOpenShortcutsHelp ->
         state
     EvtRunExtensionShortcut{} ->
@@ -4778,6 +4808,7 @@ mayAffectPreview action = case action of
     FindNextMatch                         -> False
     FindPrevMatch                         -> False
     ToggleDisplaySettings                 -> False
+    ToggleDisplayAdvancedSettings         -> False
     ToggleHeaderMenu                      -> False
     ToggleToolbarMenu                     -> False
     CloseOverflowMenus                    -> False
@@ -4790,6 +4821,15 @@ mayAffectPreview action = case action of
     SetLayoutDensity{}                    -> False
     SetMobileToolbarPosition{}            -> False
     SetShowInvisibles{}                   -> False
+    SetEditorFontFamily{}                 -> False
+    SetEditorLineHeight{}                 -> False
+    SetEditorContentWidth{}               -> False
+    SetShowLineNumbers{}                  -> False
+    SetLineWrapping{}                     -> False
+    SetTypewriterScroll{}                 -> False
+    ToggleZenMode                         -> False
+    ExitZenMode                           -> False
+    EditorEventReceived EvtToggleZenMode  -> False
     FoldAllEditor                         -> False
     UnfoldAllEditor                       -> False
     CloseOutlinePanel                     -> False
@@ -4907,12 +4947,22 @@ mayAffectWritingStats action = case action of
     ToggleDraftTagSuggestion{}                     -> False
     UpdateListSearchInput{}                        -> False
     SetShowInvisibles{}                            -> False
+    SetEditorFontFamily{}                          -> False
+    SetEditorLineHeight{}                          -> False
+    SetEditorContentWidth{}                        -> False
+    SetShowLineNumbers{}                           -> False
+    SetLineWrapping{}                              -> False
+    SetTypewriterScroll{}                          -> False
+    ToggleDisplayAdvancedSettings                  -> False
+    ToggleZenMode                                  -> False
+    ExitZenMode                                    -> False
     FoldAllEditor                                  -> False
     UnfoldAllEditor                                -> False
     ToggleOutlinePanel                             -> False
     CloseOutlinePanel                              -> False
     JumpToOutlineHeading{}                         -> False
     EditorEventReceived EvtToggleOutline           -> False
+    EditorEventReceived EvtToggleZenMode           -> False
     DismissError                                   -> False
     DismissNotice                                  -> False
     NoticeAutoDismissExpired{}                     -> False
@@ -4966,7 +5016,9 @@ shouldCloseOverflowMenus action = case action of
     FoldAllEditor                             -> True
     UnfoldAllEditor                           -> True
     ToggleOutlinePanel                        -> True
+    ToggleZenMode                             -> True
     EditorEventReceived EvtToggleOutline      -> True
+    EditorEventReceived EvtToggleZenMode      -> True
     ToggleShortcutsModal                      -> True
     EditorEventReceived EvtOpenCommandPalette -> True
     EditorEventReceived EvtTogglePreview      -> True
@@ -5021,6 +5073,7 @@ mayChangeSelectedDocument action = case action of
     EditorEventReceived EvtOpenCommandPalette      -> False
     EditorEventReceived EvtTogglePreview           -> False
     EditorEventReceived EvtToggleOutline           -> False
+    EditorEventReceived EvtToggleZenMode           -> False
     EditorEventReceived EvtOpenShortcutsHelp           -> False
     EditorEventReceived EvtShortcutKeyRecorded{}       -> False
     EditorEventReceived EvtShortcutRecordCancelled     -> False
@@ -5052,6 +5105,7 @@ mayChangeSelectedDocument action = case action of
     FindNextMatch                             -> False
     FindPrevMatch                             -> False
     ToggleDisplaySettings                     -> False
+    ToggleDisplayAdvancedSettings             -> False
     ToggleHeaderMenu                          -> False
     ToggleToolbarMenu                         -> False
     CloseOverflowMenus                        -> False
@@ -5064,6 +5118,14 @@ mayChangeSelectedDocument action = case action of
     SetLayoutDensity{}                        -> False
     SetMobileToolbarPosition{}                -> False
     SetShowInvisibles{}                       -> False
+    SetEditorFontFamily{}                     -> False
+    SetEditorLineHeight{}                     -> False
+    SetEditorContentWidth{}                   -> False
+    SetShowLineNumbers{}                      -> False
+    SetLineWrapping{}                         -> False
+    SetTypewriterScroll{}                     -> False
+    ToggleZenMode                             -> False
+    ExitZenMode                               -> False
     FoldAllEditor                             -> False
     UnfoldAllEditor                           -> False
     ToggleOutlinePanel                        -> False
@@ -5217,6 +5279,9 @@ updateClient env action = do
                 _ ->
                     when (mayAffectPreview action) (modify syncPreviewCache)
             when (mayAffectWritingStats action) (modify syncWritingStatsCache)
+    stFinal0 <- get
+    when (stFinal0.zenModeActive && not (canToggleZenMode stFinal0)) $
+        modify (\ s -> s { zenModeActive = False })
     stFinal <- get
     let shouldClearShortcutEditor :: Bool
         shouldClearShortcutEditor =
@@ -5383,6 +5448,32 @@ canToggleOutlinePanel st =
         && not st.revisionHistory.isHistoryOpen
         && not st.extensionsPanelOpen
 
+-- | 集中（Zen）モードを有効・維持できる編集コンテキストか判定する。
+-- Markdown / プレーンテキスト双方で利用でき、文書未選択・一覧ペイン・履歴／拡張パネル展開時は解除する。
+canToggleZenMode :: ClientState -> Bool
+canToggleZenMode st =
+    isJust st.selectedDocument
+        && isEditorPaneVisible st
+        && not st.revisionHistory.isHistoryOpen
+        && not st.extensionsPanelOpen
+
+-- | 集中（Zen）モードの ON/OFF 遷移を純粋に適用する。
+-- ツールバーボタン ('ToggleZenMode') とショートカット ('EvtToggleZenMode') で単一ソース化し、
+-- 突入時は競合する表示バー・整理パネル・統計ポップオーバー・オーバーフローメニューを閉じる。
+toggleZenModeState :: ClientState -> ClientState
+toggleZenModeState s =
+    let nextZen :: Bool
+        nextZen = not s.zenModeActive
+    in  s
+            { zenModeActive       = nextZen
+            , displaySettingsOpen = not nextZen && s.displaySettingsOpen
+            , displayAdvancedOpen = not nextZen && s.displayAdvancedOpen
+            , metadataPanelOpen   = not nextZen && s.metadataPanelOpen
+            , statsPopoverOpen    = not nextZen && s.statsPopoverOpen
+            , headerMenuOpen      = False
+            , toolbarMenuOpen     = False
+            }
+
 isEditorPaneVisible :: ClientState -> Bool
 isEditorPaneVisible st = not (st.isNarrowViewport && st.mobilePane == PaneList)
 
@@ -5540,11 +5631,21 @@ updateClientCore env action = case action of
             { tzOffsetMinutes = tzOff
             , displaySettings = ds
             }
-        io_ (env.sendEditorCmd (CmdSetShowInvisibles ds.showInvisibles))
+        io_ $ do
+            env.sendEditorCmd (CmdSetShowInvisibles ds.showInvisibles)
+            env.sendEditorCmd (CmdSetEditorOptions ds.showLineNumbers ds.lineWrapping ds.typewriterScroll)
     ToggleDisplaySettings ->
+        modify $ \ st ->
+            let nextOpen :: Bool
+                nextOpen = not st.displaySettingsOpen
+            in  st
+                    { displaySettingsOpen = nextOpen
+                    , displayAdvancedOpen = nextOpen && st.displayAdvancedOpen
+                    , headerMenuOpen      = False
+                    }
+    ToggleDisplayAdvancedSettings ->
         modify $ \ st -> st
-            { displaySettingsOpen = not st.displaySettingsOpen
-            , headerMenuOpen      = False
+            { displayAdvancedOpen = not st.displayAdvancedOpen
             }
     ToggleHeaderMenu ->
         modify $ \ st -> st
@@ -5629,6 +5730,54 @@ updateClientCore env action = case action of
         io_ $ do
             env.offlineStore.saveDisplaySettings nextDs
             env.sendEditorCmd (CmdSetShowInvisibles enabled)
+    SetEditorFontFamily nextFamily -> do
+        st <- get
+        let nextDs :: DisplaySettings
+            nextDs = st.displaySettings { fontFamily = nextFamily }
+        modify (\ s -> s { displaySettings = nextDs })
+        io_ (env.offlineStore.saveDisplaySettings nextDs)
+    SetEditorLineHeight nextLh -> do
+        st <- get
+        let nextDs :: DisplaySettings
+            nextDs = st.displaySettings { lineHeight = nextLh }
+        modify (\ s -> s { displaySettings = nextDs })
+        io_ (env.offlineStore.saveDisplaySettings nextDs)
+    SetEditorContentWidth nextWidth -> do
+        st <- get
+        let nextDs :: DisplaySettings
+            nextDs = st.displaySettings { contentWidth = nextWidth }
+        modify (\ s -> s { displaySettings = nextDs })
+        io_ (env.offlineStore.saveDisplaySettings nextDs)
+    SetShowLineNumbers enabled -> do
+        st <- get
+        let nextDs :: DisplaySettings
+            nextDs = st.displaySettings { showLineNumbers = enabled }
+        modify (\ s -> s { displaySettings = nextDs })
+        io_ $ do
+            env.offlineStore.saveDisplaySettings nextDs
+            env.sendEditorCmd (CmdSetEditorOptions nextDs.showLineNumbers nextDs.lineWrapping nextDs.typewriterScroll)
+    SetLineWrapping enabled -> do
+        st <- get
+        let nextDs :: DisplaySettings
+            nextDs = st.displaySettings { lineWrapping = enabled }
+        modify (\ s -> s { displaySettings = nextDs })
+        io_ $ do
+            env.offlineStore.saveDisplaySettings nextDs
+            env.sendEditorCmd (CmdSetEditorOptions nextDs.showLineNumbers nextDs.lineWrapping nextDs.typewriterScroll)
+    SetTypewriterScroll enabled -> do
+        st <- get
+        let nextDs :: DisplaySettings
+            nextDs = st.displaySettings { typewriterScroll = enabled }
+        modify (\ s -> s { displaySettings = nextDs })
+        io_ $ do
+            env.offlineStore.saveDisplaySettings nextDs
+            env.sendEditorCmd (CmdSetEditorOptions nextDs.showLineNumbers nextDs.lineWrapping nextDs.typewriterScroll)
+    ToggleZenMode -> do
+        st <- get
+        when (canToggleZenMode st) $
+            modify toggleZenModeState
+    ExitZenMode ->
+        modify (\ s -> s { zenModeActive = False })
     FoldAllEditor -> do
         st <- get
         when (canFoldMarkdownEditor st) $
@@ -6988,6 +7137,10 @@ updateClientCore env action = case action of
                         , headerMenuOpen        = False
                         , toolbarMenuOpen       = False
                         })
+        EvtToggleZenMode -> do
+            st <- get
+            when (canToggleZenMode st) $
+                modify toggleZenModeState
         EvtOpenShortcutsHelp -> do
             st <- get
             let opening :: Bool
@@ -12771,6 +12924,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , extensionsPanelOpen          = False
     , headerMenuOpen               = False
     , toolbarMenuOpen              = False
+    , zenModeActive                = False
     , listFiltersExpandedOverride  = Nothing
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
     , extensionParams              = Map.empty
@@ -12899,6 +13053,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , extensionsPanelOpen          = False
     , headerMenuOpen               = False
     , toolbarMenuOpen              = False
+    , zenModeActive                = False
     , listFiltersExpandedOverride  = Nothing
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
     , extensionParams              = Map.empty

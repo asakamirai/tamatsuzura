@@ -530,6 +530,8 @@ data EditorCommand
       -- ^ 実行中の協調マクロリプレイを中断する
     | CmdSetShowInvisibles !Bool
       -- ^ エディタ内の不可視文字（全角・半角スペース・タブ・行末空白・改行）可視化を切り替える
+    | CmdSetEditorOptions !Bool !Bool !Bool
+      -- ^ エディタ動作表示設定を同期する (行番号表示, 行折り返し, タイプライタースクロール)
     | CmdFoldAll
       -- ^ Markdown 見出しセクションおよびフェンスドコードブロックをすべて折りたたむ
     | CmdUnfoldAll
@@ -687,6 +689,12 @@ instance ToJSON EditorCommand where
         [ "type"    Aeson..= ("setShowInvisibles" :: Text)
         , "enabled" Aeson..= enabled
         ]
+    toJSON (CmdSetEditorOptions showLn wrap typewriter) = Aeson.object
+        [ "type"             Aeson..= ("setEditorOptions" :: Text)
+        , "showLineNumbers"  Aeson..= showLn
+        , "lineWrapping"     Aeson..= wrap
+        , "typewriterScroll" Aeson..= typewriter
+        ]
     toJSON CmdFoldAll = Aeson.object
         [ "type" Aeson..= ("foldAll" :: Text)
         ]
@@ -742,6 +750,8 @@ data EditorEvent
       -- ^ 編集 / プレビュー切替ショートカット (@Ctrl+Alt+P@ / @Cmd+Option+P@) が押された
     | EvtToggleOutline
       -- ^ ライブアウトライン開閉ショートカット (@Ctrl+Alt+O@ / @Cmd+Option+O@) が押された
+    | EvtToggleZenMode
+      -- ^ 集中（Zen）モード切替ショートカット (@Ctrl+Alt+Z@ / @Cmd+Option+Z@) が押された
     | EvtOpenShortcutsHelp
       -- ^ ショートカット一覧ヘルプ起動ショートカット (@Ctrl+/@ / @Cmd+/@) が押された
     | EvtRunExtensionShortcut !ExtensionId !CommandId
@@ -823,6 +833,8 @@ instance FromJSON EditorEvent where
                 pure EvtTogglePreview
             "toggleOutline" ->
                 pure EvtToggleOutline
+            "toggleZenMode" ->
+                pure EvtToggleZenMode
             "openShortcutsHelp" ->
                 pure EvtOpenShortcutsHelp
             "runExtensionShortcut" -> do

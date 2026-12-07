@@ -1567,6 +1567,58 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ 行番号バッジ接頭辞 (例: "L")
     , shortcutLabelToggleOutline :: !Text
       -- ^ ショートカット一覧モーダル用のアウトライン開閉操作名
+    , displayAdvancedToggle      :: !Text
+      -- ^ 表示設定バー内の詳細執筆設定アコーディオン開閉ボタンラベル
+    , displayFontFamilyLabel     :: !Text
+      -- ^ 書体設定グループラベル
+    , displayFontMono            :: !Text
+      -- ^ 書体: 等幅ラベル
+    , displayFontSans            :: !Text
+      -- ^ 書体: ゴシックラベル
+    , displayFontSerif           :: !Text
+      -- ^ 書体: 明朝ラベル
+    , displayLineHeightLabel     :: !Text
+      -- ^ 行間設定グループラベル
+    , displayLineHeightTight     :: !Text
+      -- ^ 行間: 狭めラベル
+    , displayLineHeightNormal    :: !Text
+      -- ^ 行間: 標準ラベル
+    , displayLineHeightRelaxed   :: !Text
+      -- ^ 行間: 広めラベル
+    , displayContentWidthLabel   :: !Text
+      -- ^ 本文最大幅設定グループラベル
+    , displayWidthFull           :: !Text
+      -- ^ 本文最大幅: 全幅ラベル
+    , displayWidthReadable       :: !Text
+      -- ^ 本文最大幅: 中央寄せ読書幅ラベル
+    , displayLineNumbersLabel    :: !Text
+      -- ^ 行番号表示設定グループラベル
+    , displayLineNumbersOn       :: !Text
+      -- ^ 行番号表示ボタンラベル
+    , displayLineNumbersOff      :: !Text
+      -- ^ 行番号非表示ボタンラベル
+    , displayLineWrapLabel       :: !Text
+      -- ^ 行折り返し設定グループラベル
+    , displayTypewriterLabel     :: !Text
+      -- ^ タイプライタースクロール設定の短縮グループラベル
+    , displayTypewriterAria      :: !Text
+      -- ^ タイプライタースクロール設定の aria-label
+    , displayToggleOn            :: !Text
+      -- ^ 汎用 ON ボタンラベル
+    , displayToggleOff           :: !Text
+      -- ^ 汎用 OFF ボタンラベル
+    , actionToggleZenMode        :: !Text
+      -- ^ ツールバーの集中（Zen）モード切替ボタンラベル
+    , actionToggleZenModeTitle   :: !Text
+      -- ^ 集中（Zen）モード切替ボタンのツールチップ
+    , actionExitZenMode          :: !Text
+      -- ^ 集中モード中に表示する常時アクセス可能な解除ボタンの通常ラベル
+    , actionExitZenModeCompact   :: !Text
+      -- ^ 集中モード解除ボタンのコンパクト短縮ラベル
+    , actionExitZenModeAria      :: !Text
+      -- ^ 集中モード解除ボタンの aria-label / title
+    , shortcutLabelToggleZenMode :: !Text
+      -- ^ ショートカット一覧モーダル用の集中モード切替操作名
     } deriving (Eq, Show)
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -2320,6 +2372,32 @@ jaMessages = UiMessages
         , outlineUntitledHeading     = "(見出しなし)"
         , outlineLinePrefix          = "L"
         , shortcutLabelToggleOutline = "アウトラインパネルの開閉"
+        , displayAdvancedToggle      = "詳細設定"
+        , displayFontFamilyLabel     = "書体"
+        , displayFontMono            = "等幅"
+        , displayFontSans            = "ゴシック"
+        , displayFontSerif           = "明朝"
+        , displayLineHeightLabel     = "行間"
+        , displayLineHeightTight     = "狭め"
+        , displayLineHeightNormal    = "標準"
+        , displayLineHeightRelaxed   = "広め"
+        , displayContentWidthLabel   = "本文幅"
+        , displayWidthFull           = "全幅"
+        , displayWidthReadable       = "読書幅"
+        , displayLineNumbersLabel    = "行番号"
+        , displayLineNumbersOn       = "表示"
+        , displayLineNumbersOff      = "非表示"
+        , displayLineWrapLabel       = "折り返し"
+        , displayTypewriterLabel     = "中央追従"
+        , displayTypewriterAria      = "タイプライタースクロール"
+        , displayToggleOn            = "ON"
+        , displayToggleOff           = "OFF"
+        , actionToggleZenMode        = "集中"
+        , actionToggleZenModeTitle   = "集中（Zen）モードの切替"
+        , actionExitZenMode          = "集中モード解除 (Esc)"
+        , actionExitZenModeCompact   = "集中解除"
+        , actionExitZenModeAria      = "集中モードを解除"
+        , shortcutLabelToggleZenMode = "集中（Zen）モードの切替"
         }
     }
 

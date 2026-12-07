@@ -27,6 +27,9 @@ module TamaTsuzura.Client.OfflineSync
     , TabSyncEvent(..)
     , ThemeMode(..)
     , EditorFontSize(..)
+    , EditorFontFamily(..)
+    , EditorLineHeight(..)
+    , EditorContentWidth(..)
     , LayoutDensity(..)
     , ExtQuickBarMode(..)
     , MobileToolbarPosition(..)
@@ -708,12 +711,86 @@ instance FromJSON MobileToolbarPosition where
         "bottom-left"  -> pure ToolbarBottomLeft
         _              -> pure ToolbarTop
 
--- | ブラウザ単位で永続化する表示設定 (テーマ・エディタ文字サイズ・レイアウト密度・補助バー開閉・拡張クイックバー表示・スマホ操作バー配置・不可視文字可視化)。
+-- | エディタおよびプレビューの書体設定。
+data EditorFontFamily
+    = FontFamilyMono
+      -- ^ 等幅フォント (既定、Markdown・コード執筆向け)
+    | FontFamilySans
+      -- ^ ゴシック体 (メモ・一般文書向け)
+    | FontFamilySerif
+      -- ^ 明朝体 (小説・日本語長文執筆向け)
+    deriving (Eq, Ord, Enum, Bounded, Show)
+
+instance ToJSON EditorFontFamily where
+    toJSON FontFamilyMono  = Aeson.String "mono"
+    toJSON FontFamilySans  = Aeson.String "sans"
+    toJSON FontFamilySerif = Aeson.String "serif"
+
+instance FromJSON EditorFontFamily where
+    parseJSON = Aeson.withText "EditorFontFamily" $ \case
+        "mono"  -> pure FontFamilyMono
+        "sans"  -> pure FontFamilySans
+        "serif" -> pure FontFamilySerif
+        _       -> pure FontFamilyMono
+
+-- | エディタおよびプレビューの行間設定。
+data EditorLineHeight
+    = LineHeightTight
+      -- ^ 狭め (1.45)
+    | LineHeightNormal
+      -- ^ 標準 (1.7、既定)
+    | LineHeightRelaxed
+      -- ^ 広め (2.0)
+    deriving (Eq, Ord, Enum, Bounded, Show)
+
+instance ToJSON EditorLineHeight where
+    toJSON LineHeightTight   = Aeson.String "tight"
+    toJSON LineHeightNormal  = Aeson.String "normal"
+    toJSON LineHeightRelaxed = Aeson.String "relaxed"
+
+instance FromJSON EditorLineHeight where
+    parseJSON = Aeson.withText "EditorLineHeight" $ \case
+        "tight"   -> pure LineHeightTight
+        "normal"  -> pure LineHeightNormal
+        "relaxed" -> pure LineHeightRelaxed
+        _         -> pure LineHeightNormal
+
+-- | エディタおよびプレビューの本文最大幅設定。
+data EditorContentWidth
+    = ContentWidthFull
+      -- ^ ペイン全幅表示 (既定)
+    | ContentWidthReadable
+      -- ^ 中央寄せ読書幅 (最大 46rem)
+    deriving (Eq, Ord, Enum, Bounded, Show)
+
+instance ToJSON EditorContentWidth where
+    toJSON ContentWidthFull     = Aeson.String "full"
+    toJSON ContentWidthReadable = Aeson.String "readable"
+
+instance FromJSON EditorContentWidth where
+    parseJSON = Aeson.withText "EditorContentWidth" $ \case
+        "full"     -> pure ContentWidthFull
+        "readable" -> pure ContentWidthReadable
+        _          -> pure ContentWidthFull
+
+-- | ブラウザ単位で永続化する表示設定 (テーマ・文字サイズ・書体・行間・本文幅・行番号・折り返し・タイプライタースクロール・レイアウト密度・補助バー開閉・拡張クイックバー表示・スマホ操作バー配置・不可視文字可視化)。
 data DisplaySettings = DisplaySettings
     { theme                 :: !ThemeMode
       -- ^ 配色テーマ
     , fontSize              :: !EditorFontSize
-      -- ^ エディタ文字サイズ
+      -- ^ エディタ・プレビュー連動文字サイズ
+    , fontFamily            :: !EditorFontFamily
+      -- ^ 書体 (等幅 / ゴシック / 明朝)
+    , lineHeight            :: !EditorLineHeight
+      -- ^ 行間 (狭め / 標準 / 広め)
+    , contentWidth          :: !EditorContentWidth
+      -- ^ 本文最大幅 (全幅 / 中央寄せ読書幅)
+    , showLineNumbers       :: !Bool
+      -- ^ エディタ行番号ガターを表示するか (既定 'True')
+    , lineWrapping          :: !Bool
+      -- ^ エディタ長行を折り返すか (既定 'True')
+    , typewriterScroll      :: !Bool
+      -- ^ タイプライタースクロール (カーソル行を画面中央付近へ追従、任意オプトイン、既定 'False')
     , layoutDensity         :: !LayoutDensity
       -- ^ UI レイアウト密度 (小型画面向けコンパクト化)
     , mdHelperCollapsed     :: !Bool
@@ -726,11 +803,17 @@ data DisplaySettings = DisplaySettings
       -- ^ エディタ内の不可視文字（全角・半角スペース・タブ・行末空白・改行）を可視化するか
     } deriving (Eq, Show)
 
--- | 既定の表示設定 (システム追従・標準文字サイズ・自動レイアウト密度・補助バー展開・拡張クイックバー自動・操作バー上部・不可視文字非表示)。
+-- | 既定の表示設定 (システム追従・標準文字サイズ・等幅・標準行間・全幅・行番号表示・折り返しON・タイプライターOFF・自動レイアウト密度・補助バー展開・拡張クイックバー自動・操作バー上部・不可視文字非表示)。
 defaultDisplaySettings :: DisplaySettings
 defaultDisplaySettings = DisplaySettings
     { theme                 = ThemeSystem
     , fontSize              = FontMedium
+    , fontFamily            = FontFamilyMono
+    , lineHeight            = LineHeightNormal
+    , contentWidth          = ContentWidthFull
+    , showLineNumbers       = True
+    , lineWrapping          = True
+    , typewriterScroll      = False
     , layoutDensity         = DensityAuto
     , mdHelperCollapsed     = False
     , extQuickBarMode       = ExtQuickBarAuto
@@ -742,6 +825,12 @@ instance ToJSON DisplaySettings where
     toJSON ds = Aeson.object
         [ "theme"                 Aeson..= ds.theme
         , "fontSize"              Aeson..= ds.fontSize
+        , "fontFamily"            Aeson..= ds.fontFamily
+        , "lineHeight"            Aeson..= ds.lineHeight
+        , "contentWidth"          Aeson..= ds.contentWidth
+        , "showLineNumbers"       Aeson..= ds.showLineNumbers
+        , "lineWrapping"          Aeson..= ds.lineWrapping
+        , "typewriterScroll"      Aeson..= ds.typewriterScroll
         , "layoutDensity"         Aeson..= ds.layoutDensity
         , "mdHelperCollapsed"     Aeson..= ds.mdHelperCollapsed
         , "extQuickBarMode"       Aeson..= ds.extQuickBarMode
@@ -754,6 +843,12 @@ instance FromJSON DisplaySettings where
         DisplaySettings
             <$> obj Aeson..:? "theme"                 Aeson..!= ThemeSystem
             <*> obj Aeson..:? "fontSize"              Aeson..!= FontMedium
+            <*> obj Aeson..:? "fontFamily"            Aeson..!= FontFamilyMono
+            <*> obj Aeson..:? "lineHeight"            Aeson..!= LineHeightNormal
+            <*> obj Aeson..:? "contentWidth"          Aeson..!= ContentWidthFull
+            <*> obj Aeson..:? "showLineNumbers"       Aeson..!= True
+            <*> obj Aeson..:? "lineWrapping"          Aeson..!= True
+            <*> obj Aeson..:? "typewriterScroll"      Aeson..!= False
             <*> obj Aeson..:? "layoutDensity"         Aeson..!= DensityAuto
             <*> obj Aeson..:? "mdHelperCollapsed"     Aeson..!= False
             <*> obj Aeson..:? "extQuickBarMode"       Aeson..!= ExtQuickBarAuto
@@ -777,7 +872,7 @@ data UserExtensionPrefs = UserExtensionPrefs
     , commandParams   :: !(Map (ExtensionId, CommandId) (Map Text Text))
       -- ^ コマンド別パラメータ設定マップ
     , customShortcuts :: !CustomShortcutMap
-      -- ^ カスタムショートカット設定マップ (標準 34 操作 + 拡張コマンド)
+      -- ^ カスタムショートカット設定マップ (標準 36 操作 + 拡張コマンド)
     , keyboardMacros  :: !MacroStore
       -- ^ 複数スロットのキーボードマクロ設定・手順データ
     , writingGoals    :: !(Map DocumentId Int)
@@ -1802,7 +1897,7 @@ foreign import javascript unsafe
     jsGetTimezoneOffsetMinutes :: IO Int
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false })"
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false })"
     jsLoadDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe

@@ -4,9 +4,11 @@ import {
   buildMarkdownFoldIndex,
   collectInvisibleRangesForLine,
   computeMarkdownFoldRange,
+  computeTypewriterScrollTop,
   isClosingFence,
   parseAtxHeadingLevel,
   parseOpeningFence,
+  shouldTriggerTypewriterScroll,
 } from "./editor-extensions.js";
 
 function makeMockDoc(text, { withIterLines = false } = {}) {
@@ -203,4 +205,41 @@ test("collectInvisibleRangesForLine classifies fullwidth spaces, ASCII spaces, t
   const capped = collectInvisibleRangesForLine(" ".repeat(100), 0, false, { maxItems: 3 });
   assert.equal(capped.items.length, 3);
   assert.equal(capped.remainingBudget, 0);
+});
+
+test("M48: computeTypewriterScrollTop centers caret at 45% viewport height, respects deadzone, clamps >= 0, and rejects invalid inputs", () => {
+  // Viewport top=100, height=400 -> targetMidY = 100 + 180 = 280
+  // Caret top=350, height=20 -> caretMidY = 360 -> delta = +80 -> scrollTop 200 -> 280
+  assert.equal(computeTypewriterScrollTop(200, 100, 400, 350, 20), 280);
+
+  // Within deadzonePx (|delta| <= 2) returns null (no scroll jitter)
+  assert.equal(computeTypewriterScrollTop(200, 100, 400, 271, 20), null);
+
+  // Negative target scrollTop clamps cleanly to 0
+  assert.equal(computeTypewriterScrollTop(50, 100, 400, 120, 20), 0);
+  // Already at 0 and caret is above center -> clamped delta is 0 -> returns null
+  assert.equal(computeTypewriterScrollTop(0, 100, 400, 120, 20), null);
+
+  // Non-finite or zero-height viewport returns null safely
+  assert.equal(computeTypewriterScrollTop(0, 0, 0, 100, 20), null);
+  assert.equal(computeTypewriterScrollTop(Number.NaN, 0, 400, 100, 20), null);
+
+  // shouldTriggerTypewriterScroll allows keyboard typing/navigation and blocks pointer clicks, drag selections, remote syncs, and macro replays
+  const base = {
+    typewriterScroll: true,
+    isApplyingRemote: false,
+    macroReplayActive: false,
+    docChanged: false,
+    selectionSet: true,
+    selectionEmpty: true,
+    hasPointerSelectEvent: false,
+  };
+  assert.equal(shouldTriggerTypewriterScroll(base), true);
+  assert.equal(shouldTriggerTypewriterScroll({ ...base, docChanged: true, selectionSet: false }), true);
+  assert.equal(shouldTriggerTypewriterScroll({ ...base, hasPointerSelectEvent: true }), false);
+  assert.equal(shouldTriggerTypewriterScroll({ ...base, selectionEmpty: false }), false);
+  assert.equal(shouldTriggerTypewriterScroll({ ...base, macroReplayActive: true }), false);
+  assert.equal(shouldTriggerTypewriterScroll({ ...base, isApplyingRemote: true }), false);
+  assert.equal(shouldTriggerTypewriterScroll({ ...base, typewriterScroll: false }), false);
+  assert.equal(shouldTriggerTypewriterScroll({ ...base, docChanged: false, selectionSet: false }), false);
 });

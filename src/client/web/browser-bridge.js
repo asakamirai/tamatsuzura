@@ -154,6 +154,18 @@ function normalizeDisplaySettings(raw) {
   const fontSize = raw && (raw.fontSize === "small" || raw.fontSize === "medium" || raw.fontSize === "large")
     ? raw.fontSize
     : "medium";
+  const fontFamily = raw && (raw.fontFamily === "mono" || raw.fontFamily === "sans" || raw.fontFamily === "serif")
+    ? raw.fontFamily
+    : "mono";
+  const lineHeight = raw && (raw.lineHeight === "tight" || raw.lineHeight === "normal" || raw.lineHeight === "relaxed")
+    ? raw.lineHeight
+    : "normal";
+  const contentWidth = raw && (raw.contentWidth === "full" || raw.contentWidth === "readable")
+    ? raw.contentWidth
+    : "full";
+  const showLineNumbers = !(raw && raw.showLineNumbers === false);
+  const lineWrapping = !(raw && raw.lineWrapping === false);
+  const typewriterScroll = Boolean(raw && raw.typewriterScroll === true);
   const layoutDensity = raw && (raw.layoutDensity === "auto" || raw.layoutDensity === "standard" || raw.layoutDensity === "compact")
     ? raw.layoutDensity
     : "auto";
@@ -165,7 +177,21 @@ function normalizeDisplaySettings(raw) {
     ? raw.mobileToolbarPosition
     : "top";
   const showInvisibles = Boolean(raw && raw.showInvisibles === true);
-  return { theme, fontSize, layoutDensity, mdHelperCollapsed, extQuickBarMode, mobileToolbarPosition, showInvisibles };
+  return {
+    theme,
+    fontSize,
+    fontFamily,
+    lineHeight,
+    contentWidth,
+    showLineNumbers,
+    lineWrapping,
+    typewriterScroll,
+    layoutDensity,
+    mdHelperCollapsed,
+    extQuickBarMode,
+    mobileToolbarPosition,
+    showInvisibles,
+  };
 }
 
 function applyDisplaySettingsToDom(settings) {
@@ -176,6 +202,12 @@ function applyDisplaySettingsToDom(settings) {
   lastAppliedThemeSetting = normalized.theme;
   document.documentElement.dataset.theme = normalized.theme;
   document.documentElement.dataset.fontSize = normalized.fontSize;
+  document.documentElement.dataset.fontFamily = normalized.fontFamily;
+  document.documentElement.dataset.lineHeight = normalized.lineHeight;
+  document.documentElement.dataset.contentWidth = normalized.contentWidth;
+  document.documentElement.dataset.lineNumbers = normalized.showLineNumbers ? "true" : "false";
+  document.documentElement.dataset.lineWrap = normalized.lineWrapping ? "true" : "false";
+  document.documentElement.dataset.typewriterScroll = normalized.typewriterScroll ? "true" : "false";
   document.documentElement.dataset.layoutDensity = normalized.layoutDensity;
   document.documentElement.dataset.mobileToolbar = normalized.mobileToolbarPosition;
   document.documentElement.dataset.showInvisibles = normalized.showInvisibles ? "true" : "false";
@@ -747,6 +779,14 @@ function initMobileViewportAndFocusBridge() {
       }
       const backdrop = getTopModalBackdrop();
       if (!backdrop) {
+        if (event.key === "Escape" && shouldExitZenModeOnEscape(event, document)) {
+          const zenExitBtn = document.querySelector('[data-zen-exit="true"]:not(:disabled)');
+          if (zenExitBtn && typeof zenExitBtn.click === "function") {
+            event.preventDefault();
+            event.stopPropagation();
+            zenExitBtn.click();
+          }
+        }
         return;
       }
 
@@ -3485,6 +3525,40 @@ function shouldDismissToastOnEscape(
   return true;
 }
 
+function shouldExitZenModeOnEscape(
+  event,
+  rootDoc = typeof document !== "undefined" ? document : null
+) {
+  if (
+    !event ||
+    !rootDoc ||
+    event.defaultPrevented ||
+    event.key !== "Escape" ||
+    event.isComposing ||
+    event.keyCode === 229 ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.altKey ||
+    event.shiftKey
+  ) {
+    return false;
+  }
+  if (typeof rootDoc.querySelector !== "function") {
+    return false;
+  }
+  if (
+    rootDoc.querySelector(".tt-modal-backdrop") ||
+    rootDoc.querySelector('[data-shortcut-recording="true"]') ||
+    rootDoc.querySelector('.tt-toast [data-toast-close="true"]:not(:disabled)') ||
+    rootDoc.querySelector(".tt-stats-popover") ||
+    rootDoc.querySelector(".tt-overflow-panel.tt-overflow-open") ||
+    rootDoc.querySelector(".tt-search-panel")
+  ) {
+    return false;
+  }
+  return Boolean(rootDoc.querySelector('[data-zen-exit="true"]:not(:disabled)'));
+}
+
 class TamaTsuzuraToastBridge {
   constructor(options = {}) {
     this.setTimeoutFn =
@@ -3871,5 +3945,6 @@ export {
   shouldCloseOverflowMenuOnEscape,
   shouldCloseStatsPopoverOnEscape,
   shouldDismissToastOnEscape,
+  shouldExitZenModeOnEscape,
   upgradeTamatsuzuraDb,
 };

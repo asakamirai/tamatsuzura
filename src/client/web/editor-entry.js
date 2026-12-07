@@ -59,6 +59,8 @@ import {
   buildMarkdownFoldIndex,
   collectInvisibleRangesForLine,
   computeMarkdownFoldRange,
+  computeTypewriterScrollTop,
+  shouldTriggerTypewriterScroll,
 } from "./editor-extensions.js";
 import {
   SearchQuery,
@@ -656,12 +658,19 @@ class TamaTsuzuraEditorManager {
     this.languageCompartment = new Compartment();
     this.foldingCompartment = new Compartment();
     this.invisiblesCompartment = new Compartment();
+    this.lineNumbersCompartment = new Compartment();
+    this.lineWrappingCompartment = new Compartment();
     this.readOnlyCompartment = new Compartment();
     this.editableCompartment = new Compartment();
     this.placeholderCompartment = new Compartment();
     this.shortcutGuardCompartment = new Compartment();
     this.hasExplicitShowInvisibles = false;
     this.showInvisibles = false;
+    this.hasExplicitEditorOptions = false;
+    this.showLineNumbers = true;
+    this.lineWrapping = true;
+    this.typewriterScroll = false;
+    this.typewriterRafId = 0;
     this.shortcutDispatchMap = buildDispatchMap(buildDefaultShortcutBindings(isMacPlatform));
     this.activeGuardKeys = buildDefaultGuardKeys(isMacPlatform);
     this.isRecordingShortcut = false;
@@ -754,6 +763,58 @@ class TamaTsuzuraEditorManager {
     if (this.focusRetryRafId && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(this.focusRetryRafId);
       this.focusRetryRafId = 0;
+    }
+  }
+
+  cancelPendingTypewriter() {
+    if (this.typewriterRafId && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.typewriterRafId);
+      this.typewriterRafId = 0;
+    }
+  }
+
+  scheduleTypewriterCenter() {
+    if (!this.typewriterScroll || !this.view || !this.view.scrollDOM) {
+      return;
+    }
+    this.cancelPendingTypewriter();
+    const runCenter = () => {
+      this.typewriterRafId = 0;
+      if (
+        !this.typewriterScroll ||
+        !this.view ||
+        !this.view.scrollDOM ||
+        this.isApplyingRemote ||
+        this.macroReplaySession ||
+        !this.view.state.selection.main.empty
+      ) {
+        return;
+      }
+      const scroller = this.view.scrollDOM;
+      const scrollerRect = scroller.getBoundingClientRect();
+      if (!scrollerRect || scrollerRect.height <= 0) {
+        return;
+      }
+      const head = this.view.state.selection.main.head;
+      const coords = this.view.coordsAtPos(head);
+      if (!coords) {
+        return;
+      }
+      const nextTop = computeTypewriterScrollTop(
+        scroller.scrollTop,
+        scrollerRect.top,
+        scrollerRect.height,
+        coords.top,
+        coords.bottom - coords.top
+      );
+      if (nextTop !== null) {
+        scroller.scrollTop = nextTop;
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      this.typewriterRafId = requestAnimationFrame(runCenter);
+    } else {
+      runCenter();
     }
   }
 
@@ -1523,6 +1584,16 @@ class TamaTsuzuraEditorManager {
       return;
     }
 
+    if (actionTarget === "builtin:toggle_zen_mode") {
+      if (hasVisibleEditorShell && !hasSidePanelOpen) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.flushPendingBeforeShortcutEmit();
+        this.emit({ type: "toggleZenMode" });
+      }
+      return;
+    }
+
     if (actionTarget === "builtin:save") {
       if (hasVisibleEditorShell) {
         event.preventDefault();
@@ -1821,8 +1892,8 @@ class TamaTsuzuraEditorManager {
       ".cm-scroller": {
         overflow: "auto",
         fontFamily:
-          '"SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", "Noto Sans Mono CJK JP", monospace',
-        lineHeight: "1.7",
+          'var(--tt-editor-font-family, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", "Noto Sans Mono CJK JP", monospace)',
+        lineHeight: "var(--tt-editor-line-height, 1.7)",
       },
       ".cm-content": {
         padding: "12px 10px 64px",
@@ -1974,6 +2045,19 @@ class TamaTsuzuraEditorManager {
           self.emitSearchStatus(update.state);
         }
       }
+      if (
+        shouldTriggerTypewriterScroll({
+          typewriterScroll: self.typewriterScroll,
+          isApplyingRemote: self.isApplyingRemote,
+          macroReplayActive: Boolean(self.macroReplaySession),
+          docChanged: update.docChanged,
+          selectionSet: update.selectionSet,
+          selectionEmpty: update.state.selection.main.empty,
+          hasPointerSelectEvent: update.transactions.some((tr) => tr.isUserEvent("select.pointer")),
+        })
+      ) {
+        self.scheduleTypewriterCenter();
+      }
     });
 
     // Use domEventObservers so macro keydown recording runs BEFORE CodeMirror keymaps
@@ -2049,8 +2133,7 @@ class TamaTsuzuraEditorManager {
     const langExt = buildMarkdownLanguageExt(format);
 
     return [
-      lineNumbers(),
-      highlightActiveLineGutter(),
+      this.lineNumbersCompartment.of(this.showLineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : []),
       highlightSpecialChars(),
       macroKeyObserver,
       buildAutoCloseBracketsExtension((step) => self.recordMacroStep(step)),
@@ -2065,7 +2148,7 @@ class TamaTsuzuraEditorManager {
       crosshairCursor(),
       highlightActiveLine(),
       highlightSelectionMatches(),
-      EditorView.lineWrapping,
+      this.lineWrappingCompartment.of(this.lineWrapping ? EditorView.lineWrapping : []),
       search({
         createPanel: () => {
           const dummy = document.createElement("div");
@@ -2100,13 +2183,16 @@ class TamaTsuzuraEditorManager {
     hostElement.appendChild(container);
     this.hostElement = hostElement;
 
-    if (
-      !this.hasExplicitShowInvisibles &&
-      typeof document !== "undefined" &&
-      document.documentElement &&
-      document.documentElement.dataset
-    ) {
-      this.showInvisibles = document.documentElement.dataset.showInvisibles === "true";
+    if (typeof document !== "undefined" && document.documentElement && document.documentElement.dataset) {
+      const ds = document.documentElement.dataset;
+      if (!this.hasExplicitShowInvisibles) {
+        this.showInvisibles = ds.showInvisibles === "true";
+      }
+      if (!this.hasExplicitEditorOptions) {
+        this.showLineNumbers = ds.lineNumbers !== "false";
+        this.lineWrapping = ds.lineWrap !== "false";
+        this.typewriterScroll = ds.typewriterScroll === "true";
+      }
     }
 
     const initial = this.pendingSync || {
@@ -2181,6 +2267,10 @@ class TamaTsuzuraEditorManager {
               this.currentPlaceholder ? placeholder(this.currentPlaceholder) : []
             ),
             this.invisiblesCompartment.reconfigure(buildInvisiblesExt(this.showInvisibles)),
+            this.lineNumbersCompartment.reconfigure(
+              this.showLineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : []
+            ),
+            this.lineWrappingCompartment.reconfigure(this.lineWrapping ? EditorView.lineWrapping : []),
           ],
         });
       } finally {
@@ -2253,6 +2343,7 @@ class TamaTsuzuraEditorManager {
     this.clearCursorEmitTimer();
     this.cancelPendingRestore();
     this.cancelPendingFocusRetry();
+    this.cancelPendingTypewriter();
     this.clearPendingSearchDebounce();
     this.pendingCompositionSync = false;
     this.detachScrollListeners();
@@ -2271,6 +2362,7 @@ class TamaTsuzuraEditorManager {
     this.clearCursorEmitTimer();
     this.cancelPendingRestore();
     this.cancelPendingFocusRetry();
+    this.cancelPendingTypewriter();
     this.clearPendingSearchDebounce();
     this.pendingSync = null;
     this.pendingFocus = false;
@@ -2388,6 +2480,7 @@ class TamaTsuzuraEditorManager {
       this.clearCursorEmitTimer();
       this.cancelPendingRestore();
       this.cancelPendingFocusRetry();
+      this.cancelPendingTypewriter();
       this.pendingCompositionSync = false;
       const probe = EditorState.create({ doc: payload.body || "" });
       const initialSelection = buildInitialSelection(probe.doc, payload);
@@ -2462,6 +2555,9 @@ class TamaTsuzuraEditorManager {
     this.currentSyncVersion = payload.version;
 
     if (shouldReplaceBody || hasExplicitSelection || effects.length > 0) {
+      if (shouldReplaceBody || hasExplicitSelection) {
+        this.cancelPendingTypewriter();
+      }
       const spec = {};
       const prevScrollTop = this.view.scrollDOM ? this.view.scrollDOM.scrollTop : 0;
       const prevSel = this.view.state.selection.main;
@@ -3703,6 +3799,42 @@ class TamaTsuzuraEditorManager {
               this.isApplyingRemote = false;
             }
           }
+        }
+        break;
+      }
+      case "setEditorOptions": {
+        this.hasExplicitEditorOptions = true;
+        const nextShowLn = cmd.showLineNumbers !== false;
+        const nextWrap = cmd.lineWrapping !== false;
+        const nextTypewriter = Boolean(cmd.typewriterScroll);
+        const effects = [];
+        if (this.showLineNumbers !== nextShowLn) {
+          this.showLineNumbers = nextShowLn;
+          effects.push(
+            this.lineNumbersCompartment.reconfigure(
+              this.showLineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : []
+            )
+          );
+        }
+        if (this.lineWrapping !== nextWrap) {
+          this.lineWrapping = nextWrap;
+          effects.push(this.lineWrappingCompartment.reconfigure(this.lineWrapping ? EditorView.lineWrapping : []));
+        }
+        const typewriterTurnedOn = !this.typewriterScroll && nextTypewriter;
+        this.typewriterScroll = nextTypewriter;
+        if (!this.typewriterScroll) {
+          this.cancelPendingTypewriter();
+        }
+        if (this.view && effects.length > 0) {
+          this.isApplyingRemote = true;
+          try {
+            this.view.dispatch({ effects });
+          } finally {
+            this.isApplyingRemote = false;
+          }
+        }
+        if (typewriterTurnedOn && this.view) {
+          this.scheduleTypewriterCenter();
         }
         break;
       }

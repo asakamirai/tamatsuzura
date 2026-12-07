@@ -246,3 +246,65 @@ export function collectInvisibleRangesForLine(lineText, lineFrom, isLastLine, op
 
   return { items, remainingBudget };
 }
+
+/**
+ * Compute target scrollTop to keep the active caret line vertically centered (~45% viewport height)
+ * for opt-in typewriter scrolling. Returns null when already within deadzonePx or inputs are invalid.
+ */
+export function computeTypewriterScrollTop(
+  currentScrollTop,
+  scrollerTop,
+  scrollerHeight,
+  caretTop,
+  caretHeight,
+  deadzonePx = 2
+) {
+  if (
+    !Number.isFinite(currentScrollTop) ||
+    !Number.isFinite(scrollerTop) ||
+    !Number.isFinite(scrollerHeight) ||
+    !Number.isFinite(caretTop) ||
+    !Number.isFinite(caretHeight) ||
+    scrollerHeight <= 0
+  ) {
+    return null;
+  }
+  const safeCaretH = Math.max(0, caretHeight);
+  const caretMidY = caretTop + safeCaretH / 2;
+  const targetMidY = scrollerTop + scrollerHeight * 0.45;
+  const delta = caretMidY - targetMidY;
+  if (Math.abs(delta) <= deadzonePx) {
+    return null;
+  }
+  const nextScrollTop = Math.max(0, Math.round(currentScrollTop + delta));
+  if (Math.abs(nextScrollTop - currentScrollTop) <= deadzonePx) {
+    return null;
+  }
+  return nextScrollTop;
+}
+
+/**
+ * Determine whether a CodeMirror ViewUpdate should trigger typewriter re-centering.
+ * Excludes pointer-initiated clicks/drags ("select.pointer") so double/triple-click and
+ * drag selections never jump out from under the cursor, and skips remote syncs / macro replays.
+ */
+export function shouldTriggerTypewriterScroll({
+  typewriterScroll,
+  isApplyingRemote,
+  macroReplayActive,
+  docChanged,
+  selectionSet,
+  selectionEmpty,
+  hasPointerSelectEvent,
+}) {
+  if (!typewriterScroll || isApplyingRemote || macroReplayActive || !selectionEmpty) {
+    return false;
+  }
+  if (!docChanged && !selectionSet) {
+    return false;
+  }
+  if (!docChanged && hasPointerSelectEvent) {
+    return false;
+  }
+  return true;
+}

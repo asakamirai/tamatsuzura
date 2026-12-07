@@ -327,7 +327,10 @@ import           TamaTsuzura.Client.OfflineSync
     , ConflictKind(..)
     , DisplaySettings(..)
     , DocumentCursorPosition(..)
+    , EditorContentWidth(..)
+    , EditorFontFamily(..)
     , EditorFontSize(..)
+    , EditorLineHeight(..)
     , ExtQuickBarMode(..)
     , LayoutDensity(..)
     , MobileToolbarPosition(..)
@@ -1974,24 +1977,16 @@ spec = do
 
         it "persists DisplaySettings, loads preferences on Initialize, guards Markdown helper commands, and renders local timestamps" $ do
             let darkLarge :: DisplaySettings
-                darkLarge = DisplaySettings
-                    { theme                 = ThemeDark
-                    , fontSize              = FontLarge
-                    , layoutDensity         = DensityAuto
-                    , mdHelperCollapsed     = False
-                    , extQuickBarMode       = ExtQuickBarAuto
-                    , mobileToolbarPosition = ToolbarTop
-                    , showInvisibles        = False
+                darkLarge = defaultDisplaySettings
+                    { theme    = ThemeDark
+                    , fontSize = FontLarge
                     }
                 compactCollapsed :: DisplaySettings
-                compactCollapsed = DisplaySettings
-                    { theme                 = ThemeDark
-                    , fontSize              = FontLarge
-                    , layoutDensity         = DensityCompact
-                    , mdHelperCollapsed     = True
-                    , extQuickBarMode       = ExtQuickBarAuto
-                    , mobileToolbarPosition = ToolbarTop
-                    , showInvisibles        = False
+                compactCollapsed = defaultDisplaySettings
+                    { theme             = ThemeDark
+                    , fontSize          = FontLarge
+                    , layoutDensity     = DensityCompact
+                    , mdHelperCollapsed = True
                     }
             decodeDisplaySettingsJson (encodeDisplaySettingsJson darkLarge) `shouldBe` darkLarge
             decodeDisplaySettingsJson (encodeDisplaySettingsJson compactCollapsed) `shouldBe` compactCollapsed
@@ -2123,7 +2118,7 @@ spec = do
             -- 1. Exhaustive LayoutDensity x mdHelperCollapsed JSON roundtrips and legacy fallback
             let allCombinations :: [DisplaySettings]
                 allCombinations =
-                    [ DisplaySettings
+                    [ defaultDisplaySettings
                         { theme                 = tm
                         , fontSize              = fs
                         , layoutDensity         = ld
@@ -2144,14 +2139,9 @@ spec = do
                 (\ ds -> decodeDisplaySettingsJson (encodeDisplaySettingsJson ds) `shouldBe` ds)
                 allCombinations
             decodeDisplaySettingsJson "{\"theme\":\"light\",\"fontSize\":\"small\"}"
-                `shouldBe` DisplaySettings
-                    { theme                 = ThemeLight
-                    , fontSize              = FontSmall
-                    , layoutDensity         = DensityAuto
-                    , mdHelperCollapsed     = False
-                    , extQuickBarMode       = ExtQuickBarAuto
-                    , mobileToolbarPosition = ToolbarTop
-                    , showInvisibles        = False
+                `shouldBe` defaultDisplaySettings
+                    { theme    = ThemeLight
+                    , fontSize = FontSmall
                     }
 
             -- 2. Rendered View checks: adaptive labels, aria-label, role="status", helper toggle, and trashed read-only toolbar
@@ -15021,10 +15011,13 @@ spec = do
                         }
                     }
 
-            -- ClientPreferencesLoaded syncs showInvisibles to editor bridge immediately
+            -- ClientPreferencesLoaded syncs showInvisibles and editor options to editor bridge immediately
             (stLoaded, _) <- runActionQueue env [ClientPreferencesLoaded 540 dsInvOn] authBase
             stLoaded.displaySettings.showInvisibles `shouldBe` True
-            readIORef cmdsRef `shouldReturn` [CmdSetShowInvisibles True]
+            readIORef cmdsRef `shouldReturn`
+                [ CmdSetShowInvisibles True
+                , CmdSetEditorOptions True True False
+                ]
 
             -- SetShowInvisibles persists DisplaySettings and dispatches CmdSetShowInvisibles
             writeIORef cmdsRef []
@@ -15385,6 +15378,185 @@ spec = do
                 plainHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPlain (viewClient jaMessages stPlain)))
             plainHtml `shouldNotSatisfy` Txt.isInfixOf "tt-outline-toggle-btn"
             plainHtml `shouldNotSatisfy` Txt.isInfixOf "tt-outline-panel"
+
+    describe "M48 Phase 1: Writing typography settings, editor options, and Zen mode" $ do
+        it "roundtrips M48 DisplaySettings fields with backward-compatible defaults and integrates ScToggleZenMode with zero conflicts" $ do
+            -- 1. DisplaySettings M48 typography & editor option JSON codecs
+            defaultDisplaySettings.fontFamily `shouldBe` FontFamilyMono
+            defaultDisplaySettings.lineHeight `shouldBe` LineHeightNormal
+            defaultDisplaySettings.contentWidth `shouldBe` ContentWidthFull
+            defaultDisplaySettings.showLineNumbers `shouldBe` True
+            defaultDisplaySettings.lineWrapping `shouldBe` True
+            defaultDisplaySettings.typewriterScroll `shouldBe` False
+
+            let m48Combinations :: [DisplaySettings]
+                m48Combinations =
+                    [ defaultDisplaySettings
+                        { fontFamily       = fam
+                        , lineHeight       = lh
+                        , contentWidth     = cw
+                        , showLineNumbers  = ln
+                        , lineWrapping     = wr
+                        , typewriterScroll = tw
+                        }
+                    | fam <- [minBound .. maxBound]
+                    , lh  <- [minBound .. maxBound]
+                    , cw  <- [minBound .. maxBound]
+                    , ln  <- [False, True]
+                    , wr  <- [False, True]
+                    , tw  <- [False, True]
+                    ]
+            forM_ m48Combinations $ \ ds ->
+                decodeDisplaySettingsJson (encodeDisplaySettingsJson ds) `shouldBe` ds
+
+            -- Invalid/legacy JSON falls back cleanly to safe defaults
+            decodeDisplaySettingsJson "{\"fontFamily\":\"unknown\",\"lineHeight\":\"huge\",\"contentWidth\":\"tiny\"}"
+                `shouldBe` defaultDisplaySettings
+            decodeDisplaySettingsJson "{\"showLineNumbers\":false,\"lineWrapping\":false,\"typewriterScroll\":true}"
+                `shouldBe` defaultDisplaySettings
+                    { showLineNumbers  = False
+                    , lineWrapping     = False
+                    , typewriterScroll = True
+                    }
+
+            -- 2. ScToggleZenMode shortcut catalog, default chord, and EditorBridge codecs
+            shortcutIdToKey ScToggleZenMode `shouldBe` "toggle_zen_mode"
+            shortcutIdFromKey "toggle_zen_mode" `shouldBe` Just ScToggleZenMode
+            encodeShortcutTarget (TargetBuiltin ScToggleZenMode) `shouldBe` "builtin:toggle_zen_mode"
+            parseShortcutTarget "builtin:toggle_zen_mode" `shouldBe` Just (TargetBuiltin ScToggleZenMode)
+            forM_ [PlatformStandard, PlatformMac] $ \ plat -> do
+                let chords = defaultKeyChords plat ScToggleZenMode
+                map encodeKeyChord chords `shouldBe` ["Mod+Alt+Z"]
+                forM_ chords $ \ ch ->
+                    findConflictingTargets plat Map.empty Set.empty (TargetBuiltin ScToggleZenMode) ch
+                        `shouldBe` []
+                let allIds :: [ShortcutId]
+                    allIds = concatMap (map (.shortcutId) . (.entries)) (shortcutCatalog jaMessages plat)
+                ScToggleZenMode `shouldSatisfy` (`elem` allIds)
+
+            let optsJson = encodeEditorCommandJson (CmdSetEditorOptions False False True)
+            optsJson `shouldSatisfy` Txt.isInfixOf "\"type\":\"setEditorOptions\""
+            optsJson `shouldSatisfy` Txt.isInfixOf "\"showLineNumbers\":false"
+            optsJson `shouldSatisfy` Txt.isInfixOf "\"lineWrapping\":false"
+            optsJson `shouldSatisfy` Txt.isInfixOf "\"typewriterScroll\":true"
+            decodeEditorEventJson "{\"type\":\"toggleZenMode\"}" `shouldBe` Right EvtToggleZenMode
+
+        it "persists M48 display settings, toggles advanced display bar, manages Zen mode on Markdown/PlainText, and enforces auto-exit invariants" $ do
+            savedDsRef <- newIORef ([] :: [DisplaySettings])
+            (baseEnv, _, cmdsRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { saveDisplaySettings = \ ds -> modifyIORef' savedDsRef (<> [ds])
+                        }
+                    }
+            authBase <- mkAuthenticatedState
+            mdDoc <- mkSampleDocument "doc-m48-p1" "Zen執筆テスト"
+            let plainDoc :: Document
+                plainDoc = Document
+                    { id        = mdDoc.id
+                    , title     = mdDoc.title
+                    , body      = DocumentBody "プレーンテキスト本文"
+                    , format    = FormatPlainText
+                    , folder    = mdDoc.folder
+                    , tags      = mdDoc.tags
+                    , revision  = mdDoc.revision
+                    , createdAt = mdDoc.createdAt
+                    , updatedAt = mdDoc.updatedAt
+                    , deletedAt = mdDoc.deletedAt
+                    }
+                stMd :: ClientState
+                stMd = (applyDocumentCreated jaMessages (Right mdDoc) authBase)
+                    { displaySettingsOpen = True
+                    , metadataPanelOpen   = True
+                    , statsPopoverOpen    = True
+                    , toolbarMenuOpen     = True
+                    }
+
+            -- 1. Advanced display section is collapsed by default, expands via ToggleDisplayAdvancedSettings, and resets on bar close
+            let collapsedHtml :: Text
+                collapsedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stMd (viewClient jaMessages stMd)))
+            collapsedHtml `shouldSatisfy` Txt.isInfixOf "tt-display-advanced-toggle-btn"
+            collapsedHtml `shouldNotSatisfy` Txt.isInfixOf "tt-display-advanced-section"
+
+            (stAdvOpen, _) <- runActionQueue env [ToggleDisplayAdvancedSettings] stMd
+            stAdvOpen.displayAdvancedOpen `shouldBe` True
+            let expandedHtml :: Text
+                expandedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stAdvOpen (viewClient jaMessages stAdvOpen)))
+            expandedHtml `shouldSatisfy` Txt.isInfixOf "tt-display-advanced-section"
+            expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayFontFamilyLabel
+            expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayLineHeightLabel
+            expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayContentWidthLabel
+            expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayLineNumbersLabel
+            expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayLineWrapLabel
+            expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayTypewriterAria
+
+            (stBarClosed, _) <- runActionQueue env [ToggleDisplaySettings] stAdvOpen
+            stBarClosed.displaySettingsOpen `shouldBe` False
+            stBarClosed.displayAdvancedOpen `shouldBe` False
+
+            -- 2. Typography & editor option setters persist DisplaySettings and dispatch CmdSetEditorOptions
+            writeIORef cmdsRef []
+            writeIORef savedDsRef []
+            (stCustomized, _) <- runActionQueue env
+                [ SetEditorFontFamily FontFamilySerif
+                , SetEditorLineHeight LineHeightRelaxed
+                , SetEditorContentWidth ContentWidthReadable
+                , SetShowLineNumbers False
+                , SetLineWrapping False
+                , SetTypewriterScroll True
+                ]
+                stAdvOpen
+            stCustomized.displaySettings.fontFamily `shouldBe` FontFamilySerif
+            stCustomized.displaySettings.lineHeight `shouldBe` LineHeightRelaxed
+            stCustomized.displaySettings.contentWidth `shouldBe` ContentWidthReadable
+            stCustomized.displaySettings.showLineNumbers `shouldBe` False
+            stCustomized.displaySettings.lineWrapping `shouldBe` False
+            stCustomized.displaySettings.typewriterScroll `shouldBe` True
+            savedList <- readIORef savedDsRef
+            length savedList `shouldBe` 6
+            readIORef cmdsRef `shouldReturn`
+                [ CmdSetEditorOptions False True False
+                , CmdSetEditorOptions False False False
+                , CmdSetEditorOptions False False True
+                ]
+
+            -- 3. ToggleZenMode enters Zen mode, closes competing bars/popovers, renders tt-app-zen & exit button
+            (stZen, _) <- runActionQueue env [ToggleZenMode] stCustomized
+            stZen.zenModeActive `shouldBe` True
+            stZen.displaySettingsOpen `shouldBe` False
+            stZen.displayAdvancedOpen `shouldBe` False
+            stZen.metadataPanelOpen `shouldBe` False
+            stZen.statsPopoverOpen `shouldBe` False
+            stZen.toolbarMenuOpen `shouldBe` False
+            let zenHtml :: Text
+                zenHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stZen (viewClient jaMessages stZen)))
+            zenHtml `shouldSatisfy` Txt.isInfixOf "tt-app-zen"
+            zenHtml `shouldSatisfy` Txt.isInfixOf "data-zen-exit=\"true\""
+
+            -- 4. ExitZenMode and EvtToggleZenMode toggle cleanly; Zen mode also works on PlainText
+            (stExited, _) <- runActionQueue env [ExitZenMode] stZen
+            stExited.zenModeActive `shouldBe` False
+            (stViaShortcut, _) <- runActionQueue env [EditorEventReceived EvtToggleZenMode] stExited
+            stViaShortcut.zenModeActive `shouldBe` True
+            (stOffShortcut, _) <- runActionQueue env [EditorEventReceived EvtToggleZenMode] stViaShortcut
+            stOffShortcut.zenModeActive `shouldBe` False
+
+            let stPlain :: ClientState
+                stPlain = applyDocumentCreated jaMessages (Right plainDoc) authBase
+            (stPlainZen, _) <- runActionQueue env [ToggleZenMode] stPlain
+            stPlainZen.zenModeActive `shouldBe` True
+
+            -- 5. Auto-exit invariant: leaving editor or opening History/Extensions exits Zen mode automatically
+            (stAfterReturn, _) <- runActionQueue env [ReturnToList] (stZen { isNarrowViewport = True, mobilePane = PaneEditor })
+            stAfterReturn.zenModeActive `shouldBe` False
+            (stAfterExt, _) <- runActionQueue env [ToggleExtensionsPanel] stZen
+            stAfterExt.zenModeActive `shouldBe` False
+            (stUnauthBlocked, _) <- runActionQueue env [ToggleZenMode] authBase
+            stUnauthBlocked.zenModeActive `shouldBe` False
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

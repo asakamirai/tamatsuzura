@@ -33,6 +33,7 @@ import {
   shouldCloseOverflowMenuOnEscape,
   shouldCloseStatsPopoverOnEscape,
   shouldDismissToastOnEscape,
+  shouldExitZenModeOnEscape,
 } from "./browser-bridge.js";
 
 function serializeIdbKey(key) {
@@ -1681,5 +1682,91 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
     const activeCb = rafQueue.shift();
     activeCb();
     assert.deepEqual(scrolled[scrolled.length - 1], { id: "tt-md-h-late", opts: { block: "start" } });
+  });
+
+  it("M48: normalizeDisplaySettings, applyDisplaySettingsToDom, and lowest-priority shouldExitZenModeOnEscape", () => {
+    const defaults = normalizeDisplaySettings(null);
+    assert.equal(defaults.fontFamily, "mono");
+    assert.equal(defaults.lineHeight, "normal");
+    assert.equal(defaults.contentWidth, "full");
+    assert.equal(defaults.showLineNumbers, true);
+    assert.equal(defaults.lineWrapping, true);
+    assert.equal(defaults.typewriterScroll, false);
+
+    const custom = normalizeDisplaySettings({
+      fontFamily: "serif",
+      lineHeight: "relaxed",
+      contentWidth: "readable",
+      showLineNumbers: false,
+      lineWrapping: false,
+      typewriterScroll: true,
+    });
+    assert.equal(custom.fontFamily, "serif");
+    assert.equal(custom.lineHeight, "relaxed");
+    assert.equal(custom.contentWidth, "readable");
+    assert.equal(custom.showLineNumbers, false);
+    assert.equal(custom.lineWrapping, false);
+    assert.equal(custom.typewriterScroll, true);
+
+    const invalid = normalizeDisplaySettings({
+      fontFamily: "comic-sans",
+      lineHeight: "huge",
+      contentWidth: "narrow",
+      showLineNumbers: "false",
+      lineWrapping: 0,
+      typewriterScroll: "yes",
+    });
+    assert.equal(invalid.fontFamily, "mono");
+    assert.equal(invalid.lineHeight, "normal");
+    assert.equal(invalid.contentWidth, "full");
+    assert.equal(invalid.showLineNumbers, true);
+    assert.equal(invalid.lineWrapping, true);
+    assert.equal(invalid.typewriterScroll, false);
+
+    const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    try {
+      const mockDoc = {
+        documentElement: { dataset: {} },
+        querySelector: () => null,
+        head: null,
+      };
+      Object.defineProperty(globalThis, "document", { configurable: true, value: mockDoc });
+      applyDisplaySettingsToDom(custom);
+      assert.equal(mockDoc.documentElement.dataset.fontFamily, "serif");
+      assert.equal(mockDoc.documentElement.dataset.lineHeight, "relaxed");
+      assert.equal(mockDoc.documentElement.dataset.contentWidth, "readable");
+      assert.equal(mockDoc.documentElement.dataset.lineNumbers, "false");
+      assert.equal(mockDoc.documentElement.dataset.lineWrap, "false");
+      assert.equal(mockDoc.documentElement.dataset.typewriterScroll, "true");
+    } finally {
+      if (prevDoc) {
+        Object.defineProperty(globalThis, "document", prevDoc);
+      } else {
+        delete globalThis.document;
+      }
+    }
+
+    const mkDoc = (selectors) => ({
+      querySelector: (sel) => (selectors.includes(sel) ? { click: () => {} } : null),
+    });
+    const esc = { key: "Escape", isComposing: false, keyCode: 27, defaultPrevented: false };
+    assert.equal(shouldExitZenModeOnEscape(esc, mkDoc(['[data-zen-exit="true"]:not(:disabled)'])), true);
+    assert.equal(shouldExitZenModeOnEscape(esc, mkDoc([])), false);
+    assert.equal(shouldExitZenModeOnEscape({ ...esc, shiftKey: true }, mkDoc(['[data-zen-exit="true"]:not(:disabled)'])), false);
+    assert.equal(shouldExitZenModeOnEscape({ ...esc, isComposing: true }, mkDoc(['[data-zen-exit="true"]:not(:disabled)'])), false);
+    for (const blocking of [
+      ".tt-modal-backdrop",
+      '[data-shortcut-recording="true"]',
+      '.tt-toast [data-toast-close="true"]:not(:disabled)',
+      ".tt-stats-popover",
+      ".tt-overflow-panel.tt-overflow-open",
+      ".tt-search-panel",
+    ]) {
+      assert.equal(
+        shouldExitZenModeOnEscape(esc, mkDoc(['[data-zen-exit="true"]:not(:disabled)', blocking])),
+        false,
+        `Zen Escape must yield to ${blocking}`
+      );
+    }
   });
 });

@@ -63,6 +63,33 @@
   --tt-editor-font-size: 18px;
 }
 
+:root[data-font-family="mono"] {
+  --tt-editor-font-family: "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", "Noto Sans Mono CJK JP", monospace;
+  --tt-preview-font-family: inherit;
+}
+
+:root[data-font-family="sans"] {
+  --tt-editor-font-family: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "BIZ UDPGothic", "Noto Sans JP", "Yu Gothic UI", system-ui, -apple-system, sans-serif;
+  --tt-preview-font-family: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "BIZ UDPGothic", "Noto Sans JP", "Yu Gothic UI", system-ui, -apple-system, sans-serif;
+}
+
+:root[data-font-family="serif"] {
+  --tt-editor-font-family: "Hiragino Mincho ProN", "BIZ UDPMincho", "Yu Mincho", "Noto Serif JP", Georgia, serif;
+  --tt-preview-font-family: "Hiragino Mincho ProN", "BIZ UDPMincho", "Yu Mincho", "Noto Serif JP", Georgia, serif;
+}
+
+:root[data-line-height="tight"] {
+  --tt-editor-line-height: 1.45;
+}
+
+:root[data-line-height="normal"] {
+  --tt-editor-line-height: 1.7;
+}
+
+:root[data-line-height="relaxed"] {
+  --tt-editor-line-height: 2;
+}
+
 :root[data-theme="dark"] {
   color-scheme: dark;
   --tt-bg: #11161d;
@@ -1195,6 +1222,9 @@ body {
 .tt-md-preview {
   max-width: 780px;
   word-break: break-word;
+  font-size: var(--tt-editor-font-size, 16px);
+  line-height: var(--tt-editor-line-height, 1.7);
+  font-family: var(--tt-preview-font-family, inherit);
 }
 
 .tt-md-preview h1,
@@ -1206,13 +1236,13 @@ body {
 }
 
 .tt-md-preview h1 {
-  font-size: 1.55rem;
+  font-size: 1.55em;
   border-bottom: 1px solid var(--tt-border);
   padding-bottom: 0.3rem;
 }
 
 .tt-md-preview h2 {
-  font-size: 1.3rem;
+  font-size: 1.3em;
   border-bottom: 1px solid var(--tt-border);
   padding-bottom: 0.2rem;
 }
@@ -1240,7 +1270,7 @@ body {
   padding: 0.85rem 1rem;
   border-radius: 8px;
   overflow-x: auto;
-  font-size: 0.88rem;
+  font-size: 0.88em;
   line-height: 1.55;
 }
 
@@ -1283,7 +1313,7 @@ body {
 .tt-md-table {
   border-collapse: collapse;
   width: 100%;
-  font-size: 0.9rem;
+  font-size: 0.9em;
 }
 
 .tt-md-table th,
@@ -7315,6 +7345,7 @@ body {
   .tt-md-code-copy-btn,
   .tt-md-code-header-nolang,
   .tt-stats-popover-layer,
+  .tt-zen-exit-btn,
   #tt-sw-update-banner,
   .cm-gutters,
   .cm-cursor,
@@ -7363,6 +7394,21 @@ body {
 
   .cm-activeLine {
     background: transparent !important;
+  }
+
+  :root[data-typewriter-scroll="true"] .cm-content {
+    padding-top: 0 !important;
+    padding-bottom: 0 !important;
+  }
+
+  :root[data-content-width="readable"]:not([data-line-wrap="false"]) .cm-content {
+    max-width: none !important;
+    margin-left: 0 !important;
+    margin-right: 0 !important;
+  }
+
+  .tt-app-zen .tt-doc-header-fields {
+    display: block !important;
   }
 
   .tt-doc-header-fields {
@@ -8211,4 +8257,159 @@ body {
   :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-level-4 { padding-left: 1.65rem; }
   :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-level-5 { padding-left: 2.0rem; }
   :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-level-6 { padding-left: 2.35rem; }
+}
+
+/* ============================================================================
+ * M48 Phase 1: Writing Typography, Readable Width, Typewriter Scroll & Zen Mode
+ * ============================================================================ */
+
+:root[data-content-width="full"] .tt-md-preview {
+  max-width: none;
+}
+
+:root[data-content-width="readable"]:not([data-line-wrap="false"]) .cm-content {
+  max-width: var(--tt-readable-max-width, 46rem);
+  width: 100%;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+:root[data-content-width="readable"] .tt-md-preview {
+  max-width: var(--tt-readable-max-width, 46rem);
+  margin-left: auto;
+  margin-right: auto;
+}
+
+:root[data-typewriter-scroll="true"] .cm-content {
+  padding-top: 38vh;
+  padding-bottom: 48vh;
+}
+
+.tt-display-advanced-section {
+  flex: 1 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.9rem;
+  padding-top: 0.45rem;
+  margin-top: 0.15rem;
+  border-top: 1px dashed var(--tt-border);
+}
+
+/* Zen (distraction-free) mode */
+@media screen {
+  .tt-app-zen .tt-header,
+  .tt-app-zen .tt-display-settings-bar,
+  .tt-app-zen .tt-sidebar,
+  .tt-app-zen .tt-editor-toolbar,
+  .tt-app-zen .tt-editor-bottom-dock,
+  .tt-app-zen .tt-md-helper-bar,
+  .tt-app-zen .tt-statusbar,
+  .tt-app-zen .tt-doc-header-fields {
+    display: none !important;
+  }
+}
+
+.tt-app-zen .tt-editor-pane {
+  display: flex;
+  flex: 1;
+  width: 100%;
+}
+
+.tt-app-zen .tt-editor-scroll {
+  padding-bottom: 0;
+}
+
+/* Prevent top-right fixed .tt-zen-exit-btn from covering .tt-search-panel action buttons */
+.tt-app-zen .tt-search-panel {
+  padding-right: 12.5rem;
+}
+
+.tt-zen-exit-btn {
+  position: fixed;
+  top: calc(0.65rem + env(safe-area-inset-top, 0px));
+  right: calc(0.75rem + env(safe-area-inset-right, 0px));
+  z-index: 45;
+  opacity: 0.78;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
+  transition: opacity 0.14s ease, background-color 0.14s ease;
+}
+
+.tt-zen-exit-btn:hover,
+.tt-zen-exit-btn:focus-visible {
+  opacity: 1;
+}
+
+@media (pointer: coarse) {
+  .tt-zen-exit-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+@media (max-width: 899px) {
+  .tt-display-settings-bar {
+    max-height: calc(var(--tt-viewport-height, 100dvh) - 64px);
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .tt-app-zen .tt-search-panel {
+    padding-right: 0.65rem;
+    padding-top: 3.6rem;
+  }
+
+  :root[data-layout-density="standard"] .tt-zen-exit-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+:root[data-layout-density="compact"] .tt-display-advanced-section {
+  gap: 0.25rem 0.55rem;
+  padding-top: 0.3rem;
+}
+
+:root[data-layout-density="compact"] .tt-zen-exit-btn {
+  min-height: 30px;
+  padding: 0.2rem 0.55rem;
+  font-size: 0.76rem;
+}
+
+:root[data-layout-density="compact"] .tt-zen-exit-btn .tt-label-full {
+  display: none;
+}
+
+:root[data-layout-density="compact"] .tt-zen-exit-btn .tt-label-compact {
+  display: inline;
+}
+
+:root[data-layout-density="compact"] .tt-app-zen .tt-search-panel {
+  padding-right: 6.5rem;
+}
+
+@media (max-width: 600px) {
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-display-advanced-section {
+    gap: 0.25rem 0.55rem;
+    padding-top: 0.3rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-zen-exit-btn {
+    min-height: 30px;
+    padding: 0.2rem 0.55rem;
+    font-size: 0.76rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-zen-exit-btn .tt-label-full {
+    display: none;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-zen-exit-btn .tt-label-compact {
+    display: inline;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-app-zen .tt-search-panel {
+    padding-right: 0.5rem;
+    padding-top: 2.75rem;
+  }
 }
