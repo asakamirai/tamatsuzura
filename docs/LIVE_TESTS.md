@@ -116,7 +116,7 @@ scripts/cleanup-live-test-users.sh \
 
 ## 3. `docs/MANUAL_TESTS.md` との自動化カバレッジ対応表
 
-`docs/MANUAL_TESTS.md`（MT-1〜MT-59）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
+`docs/MANUAL_TESTS.md`（MT-1〜MT-60）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
 
 ### 外部から自動検証可能（本スイートでカバー）
 
@@ -173,6 +173,7 @@ scripts/cleanup-live-test-users.sh \
 | MT-57 | キーボードマクロ（Markdown・プレーンテキスト双方でのショートカット完結録画・1 回／回数指定／末尾まで繰り返し再生・単一 Undo・検索移動折り返し停止・同梱 Haskell 拡張コマンド協調再生・停滞停止・複数スロット保存／改名／切替／削除＆リロード永続化・M31 カスタムショートカット連携・M33 ログアウト IndexedDB 消去・360×640/320×568 コンパクト UI＆M28 ボトム操作バー非干渉・標準 44px 復帰）（`21-keyboard-macros.spec.mjs`） | E2E | `ModeSplit` 分割表示のプレビュー連動・日本語 IME 変換確定・Android EditContext・括弧自動補完実機打鍵・macOS 実機（`⌘⌥⇧R` / `⌘⌥Q` 予約保護）・マルチタブ同期およびダークモードの視覚確認はユニットテスト（`Spec.hs` / `macro-engine.test.mjs` / `shortcut-keymap.test.mjs`）および一部手動で補完 |
 | MT-58 | パスワード入力フォームの表示／非表示切替オプション（認証画面ログイン・新規登録 2 欄＋アカウント設定パスワード変更 3 欄での個別切替、入力値維持、`spellcheck`/`autocorrect`/`autocapitalize`/`autocomplete`、`<label for>` フォーカス非誤発火、モード切替・モーダル閉鎖・送信時の自動非表示リセット、`Enter` 送信互換、360×640/320×568 コンパクト表示＆横溢れゼロ・標準 44px 復帰）（`22-password-visibility-toggle.spec.mjs`） | E2E | Microsoft Edge 実機での標準リビールボタン（`::-ms-reveal`）重複抑止、ダークモードの視覚確認、およびパスワード変更 200 成功時の実ブラウザ自動リセット（共有アカウント非破壊方針のため E2E では 401 経路を検証し 200 経路は `Spec.hs` 単体テストで網羅）は一部手動で補完 |
 | MT-59 | エディタコア品質修正・GFM／コードブロックハイライト・プレビューコードコピー・PlainText ルビ/傍点解禁・マクロ回帰修正・`#anchor` 正規化／250 ブロック超自動展開ジャンプ・オーバーフロー `Escape` 閉鎖＆フォーカス復元・フィルタ中ゴミ箱一括文言・`@media print` 複数ページ／ダークモード白紙化印刷（`23-m45-editor-polish-and-print.spec.mjs`） | E2E | 実ブラウザの印刷プレビュー（PDF ページ分割目視）・スタンドアロン HTML の OS ダークモード印刷・非 QWERTY 物理配列・オフライン `folder`/`tags` 検索実機操作・Safari クリップボードフォールバック体感は単体テスト（`Spec.hs` / `browser-bridge.test.mjs` / `shortcut-keymap.test.mjs`）および一部手動で補完 |
+| MT-60 | 執筆統計の拡充（選択文字数・サロゲートペア対応 Unicode 実文字数・空白/ルビ/傍点除外純本文文字数・400 字詰め原稿用紙換算・推定読了時間・文書別目標文字数設定＆IndexedDB リロード永続化・`Escape` 優先閉鎖）と形式変換モーダルクリップボードコピー（なろう／HTML 変換コピー・失敗時エラーバナー・360×640/320×568 コンパクト＆標準 44px 復帰）（`24-m46-writing-stats-and-export-copy.spec.mjs`） | E2E | M28 下部操作バー展開＋実機ソフトキーボード表示中のポップオーバー追従、ダークモード／`@media print` 抑止目視、および iOS Safari `<textarea>` クリップボードフォールバック体感は単体テスト（`Spec.hs` / `browser-bridge.test.mjs` / `macro-engine.test.mjs`）および一部手動で補完 |
 
 ### 外部からの自動化対象外（引き続き手動検証またはローカル検証）
 
