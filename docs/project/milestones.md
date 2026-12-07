@@ -862,3 +862,33 @@
     - `e2e/` へキーボードマクロ総合 E2E テストを追加（Markdown・プレーンテキスト双方でのショートカット完結録画→1 回再生→回数指定再生→末尾まで繰り返し再生（最終行処理＆検索ラップアラウンド停止含む）、単一 Undo 取り消し、複数スロット保存・切替・リネーム・削除とリロード永続化、ログアウト後の IndexedDB 消去、同梱 Haskell 拡張コマンドを含むマクロの記録・複数回再生、停滞／上限安全停止、カスタムショートカット変更、および狭幅モバイル 360×640 コンパクト表示・M28 下部バー非干渉を検証）し、既存 E2E 全件のリグレッションなしを確認する。
     - `docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/BROWSER_COMPATIBILITY.md`・`docs/project/features.md`・`docs/project/backlog.md`・`docs/project/history/M43.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
 - **完了条件**: Markdown・プレーンテキスト双方の文書（通常編集・`ModeSplit` 含む）において、ショートカットキーのみ（および UI／コマンドパレット）で編集操作（文字入力・IME 確定・移動・選択・削除・インデント・検索移動・装飾ショートカット・同梱 Haskell 拡張コマンド）を複数スロットへ記録・IndexedDB 永続化し、現在カーソル位置から 1 回・任意回数・文書末尾（最終行含む）まで安全に繰り返し再生でき、単一 Undo・検索ラップアラウンド／停滞／上限ガード・M31 ショートカットカスタマイズ・M33 ユーザー分離／ログアウト消去・コンパクト UI／M28 下部バー整合が一貫して動作することが、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M44: パスワード入力フォームの表示／非表示切替オプション対応
+- **目的**: アプリ内の全パスワード入力欄（認証画面のログイン・新規登録 2 欄およびアカウント設定モーダルのパスワード変更 3 欄、計 5 欄）に対し、入力中のパスワードを一時的に可視化できる個別トグルボタンを提供する。モバイル端末のソフトキーボード入力時や長いパスフレーズ入力時のタイプミスを軽減しつつ、NIST SP 800-63B 等の認証ガイドラインに沿った安全な既定動作とコンパクト UI・アクセシビリティを両立する。
+- **前提・制約**:
+  - **API・DB 非変更**: クライアント（Miso 状態・ビュー・I18n・CSS・テスト・ドキュメント）のみで完結する。
+  - **対象フォーム（全 5 欄）と UI 方式**:
+    - 認証画面（`viewAuthScreen`）: パスワード（ログイン／新規登録共通）、パスワード（確認）（新規登録時）の 2 欄。
+    - アカウント設定モーダル（`viewAccountSettingsModal`）: 現在のパスワード、新しいパスワード、新しいパスワード（確認）の 3 欄。
+    - 各入力欄の横に個別の「表示 / 隠す」トグルボタン（`type="button"`）を配置し、欄ごとに独立して表示／非表示を切り替えられるようにする。
+  - **セキュリティ・入力保護・互換性**:
+    - 初期状態は必ず非表示（`type="password"`）とし、タブ切替（`SwitchAuthMode`）・フォーム送信開始／成功・モーダル閉鎖・パスワード変更成功・ログアウト時にはすべての表示フラグを確実に `False` へリセットする（`visibilitychange` での自動再マスクやタイマー再マスクは過剰複雑化を避けるため対象外とする）。
+    - 表示中（`type="text"`）にブラウザ・OS のスペルチェック・自動大文字化・自動修正／予測学習が働かないよう、`spellcheck="false"`・`autocapitalize="none"`・`autocorrect="off"` を付与し、`autocomplete`（`current-password` / `new-password`）と `name` 属性を維持する。
+    - Microsoft Edge 等のブラウザ標準リビールボタンとの二重表示を防ぐため、CSS で `::-ms-reveal` / `::-ms-clear` を抑止する。
+    - あわせて `AuthFormState` の `Show` インスタンスも `AccountSettingsState` と同様にパスワード値を `<redacted>` 出力へ統一する。
+  - **アクセシビリティ・コンパクト UI 整合**:
+    - `<label>` 内に `<button>` をネストせず（`<label for="...">` と `<input id="...">` の明示紐付け＋入力ラッパー）、ラベルクリック時のボタン誤発火を防ぐとともに、`aria-pressed` および欄ごとの明示的 `aria-label`・送信中 `disabled` 連動・`Enter` 送信互換を担保する。
+    - 標準モードでは 44px タッチターゲットを維持し、M26/M40/M42 の 3 段階コンパクト表示（`compact` 全幅・`compact` `< 900px`・`auto` `<= 600px`・`<= 359px` セーフガード）およびダークモードでも 320〜360px 狭幅で横溢れや入力領域圧迫が起きないレイアウトとする。
+- **作業項目**:
+  - **Phase 1（パスワード表示トグルの状態・ビュー・I18n・コンパクト CSS 実装と単体テスト）**:
+    - `TamaTsuzura.Client.App` の `AuthFormState` / `AccountSettingsState` に全 5 欄の個別表示フラグとトグルアクション、およびモード切替・送信・モーダル閉鎖・変更成功・ログアウト時の自動リセットを実装し、`AuthFormState` の `Show` を `<redacted>` 化する。
+    - `TamaTsuzura.Client.I18n` へ表示／隠すラベルおよび各欄向け `aria-label` 文言を追加する。
+    - `TamaTsuzura.Client.View` の認証画面・アカウント設定モーダル全 5 欄へ個別トグル付き入力コンポーネント（`<label for>` 紐付け、`type="button"`、`aria-pressed`、`spellcheck`/`autocapitalize`/`autocorrect` 保護、`autocomplete` 維持）を実装する。
+    - `src/client/web/styles.css` へ入力＋トグルラッパー、Edge `::-ms-reveal`/`::-ms-clear` 抑止、ダークモード、および 3 段階コンパクト CSS（320px 狭幅セーフガード含む）を追加する。
+    - `src/client/test/Spec.hs` へ 5 欄の個別切替・自動リセット・ビュー属性・`AuthFormState` レダクトの単体テストを追加し、`scripts/check.sh` を通過させる。
+  - **Phase 2（Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - `e2e/` へ認証画面（ログイン・新規登録）およびアカウント設定モーダル（パスワード変更）での個別表示／非表示切替、入力値維持、モード切替／モーダル閉鎖／送信時の自動非表示リセット、`Enter` キー送信、狭幅モバイル（360×640 / 320×568）コンパクト＆標準モード（44px 維持・横溢れゼロ）の E2E テストを追加し、既存 E2E 全件のリグレッションなしを確認する。
+    - `docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/history/M44.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
+- **完了条件**: 認証画面（ログイン・新規登録 2 欄）およびアカウント設定モーダル（パスワード変更 3 欄）の全 5 欄において、既定非表示のまま各欄個別に表示／非表示を切り替えられ、モード切替・送信・モーダル閉鎖時に自動で非表示へ戻り、`spellcheck`/`autocapitalize`/`autocorrect`・`autocomplete`・`aria-pressed`・`Enter` 送信・Edge 二重ボタン抑止・3 段階コンパクト表示および標準 44px 維持が一貫して動作することが、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
