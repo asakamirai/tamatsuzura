@@ -39,7 +39,8 @@ TamaTsuzura のマイルストーン計画を追加・変更・完了アーカ�
    - 新規マイルストーンで解消対象となる課題があれば整理・紐付けを行う。
    - スコープ調整により先送りした項目があれば「課題 / 出所 / 再検討のトリガ」を追記する。
 4. **`docs/project/history/`（完了アーカイブ時のみ）**:
-   - 完了したマイルストーンの詳細記録を `docs/project/history/M<N>.md` として作成し、`docs/PROJECT.md` の「完了記録」列から相対リンクする。
+   - 完了したマイルストーンの詳細記録を `docs/project/history/M<N>.md` として作成し、`docs/project/history/README.md` の完了履歴一覧へ追記する。
+   - `docs/PROJECT.md` を 80 行以内に保つため、完了済みマイルストーンは `docs/PROJECT.md` 上では範囲サマリ行から `docs/project/history/README.md` へリンク集約し、進行中・未着手のマイルストーンを個別行で管理する。
 
 ### 4. 整合性検証
 

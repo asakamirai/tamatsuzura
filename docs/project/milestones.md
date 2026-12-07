@@ -892,3 +892,314 @@
     - `e2e/` へ認証画面（ログイン・新規登録）およびアカウント設定モーダル（パスワード変更）での個別表示／非表示切替、入力値維持、モード切替／モーダル閉鎖／送信時の自動非表示リセット、`Enter` キー送信、狭幅モバイル（360×640 / 320×568）コンパクト＆標準モード（44px 維持・横溢れゼロ）の E2E テストを追加し、既存 E2E 全件のリグレッションなしを確認する。
     - `docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/history/M44.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
 - **完了条件**: 認証画面（ログイン・新規登録 2 欄）およびアカウント設定モーダル（パスワード変更 3 欄）の全 5 欄において、既定非表示のまま各欄個別に表示／非表示を切り替えられ、モード切替・送信・モーダル閉鎖時に自動で非表示へ戻り、`spellcheck`/`autocapitalize`/`autocorrect`・`autocomplete`・`aria-pressed`・`Enter` 送信・Edge 二重ボタン抑止・3 段階コンパクト表示および標準 44px 維持が一貫して動作することが、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M45: エディタコア品質修正・GFM／コードブロックハイライトと印刷対応
+- **目的**: コードベース精査で確認されたエディタコア・キーボードマクロ・Markdown プレビュー・ショートカット・オフライン検索・アクセシビリティの既知不具合および仕様ギャップを一括解消し、あわせて GFM／コードブロック内シンタックスハイライト、プレビュー内コードコピーボタン、および印刷用 CSS (`@media print`) を整備する。
+- **前提・制約**:
+  - **API・DB 非変更**: クライアント（CodeMirror 6・Miso・JS ブリッジ・CSS・テスト・ドキュメント）のみで完結する。
+  - **GFM・コードブロックハイライトとコードコピー**:
+    - `src/client/web/editor-entry.js` の `markdown()` 無引数呼び出しを `markdown({ base: markdownLanguage, codeLanguages: ... })` へ変更し、`~~打ち消し線~~`・テーブル・タスクリストのハイライトと主要言語のコードブロック内ハイライトを有効化する（既存推移依存の HTML/CSS/JS 等および `@codemirror/language-data` 導入時のバンドルサイズ影響を Phase 1 で評価し、適切な言語集合を確定する）。
+    - `TamaTsuzura.Client.Markdown` のプレビュー `<pre><code>` へ言語ラベル表示とワンクリックコピーボタン（`navigator.clipboard`＋フォールバック・トースト通知）を追加する。
+  - **PlainText でのルビ・傍点入力解禁**:
+    - `ruby-tools` 拡張およびエクスポート仕様と整合させるため、プレーンテキスト文書でも `Mod+Alt+R`（ルビ）・`Mod+Alt+D`（傍点）および入力補助導線が動作するよう `isMarkdownFormatActive()` 遮断を見直す。
+  - **マクロ・エディタ・Markdown・ショートカットの不具合修正**:
+    - キーボードマクロ: Markdown リスト／引用での Enter・Backspace 継続の録画／再生整合、日本語単語移動のカテゴリ判定統一と拡張漢字サロゲートペア誤分類修正、`deleteLine`（`Mod+Shift+K`）の録画キーマップ接続、逆方向検索 10,000 件超での誤ジャンプ修正、`EditContext` 変換確定テキスト蓄積の欠落防止。
+    - `syncDocument`: `computeMinimalDocChange` による最小差分適用化と `clampUtf16Offset` によるサロゲートペア境界保護。
+    - Markdown・ショートカット: プレビュー内 `#anchor` リンクの `slugifyHeading` 正規化および 250 ブロック制限超え見出しへのジャンプ対応、`markdown-edit.js` の前後空白付き太字・空見出し・空チェックリスト・`1)` リストのエッジケース修正、`Mod-Alt-g` の未スタイル英語行ジャンプダイアログの日本語化または抑止、非 QWERTY 配列での `shortcut-keymap.js` `event.code` 優先誤爆修正。
+  - **オフライン検索・ゴミ箱 UI・アクセシビリティ修正**:
+    - `browser-bridge.js` の `searchCachedDocumentIds` を `OfflineSync.hs` の仕様どおり `folder`/`tags` 検索にも対応させる。
+    - ゴミ箱一括操作ボタンの文言・確認表示をフィルタ適用状態と整合させ、フィルタ中の全件誤認を防ぐ。
+    - 主要ボタン・セグメント・パレット項目への `:focus-visible` 統一、およびオーバーフローメニューの `Escape` キー閉鎖を実装する。
+  - **印刷用 CSS (`@media print`)**:
+    - `src/client/web/styles.css` およびスタンドアロン HTML 出力（`TamaTsuzura.Client.Markdown`）へ `@media print` を追加し、`.tt-app` の `100dvh`/`overflow: hidden` 制約を解除してヘッダ・サイドバー・ツールバー・バナーを非表示化し、複数ページにまたがる本文／プレビューを白背景・黒文字で欠損なく印刷／PDF 保存できるようにする。
+- **作業項目**:
+  - **Phase 1（エディタコア GFM／コードハイライト・PlainText ルビ/傍点・マクロ／ショートカット／編集エッジケース修正）**:
+    - `src/client/web/editor-entry.js`・`macro-engine.js`・`markdown-edit.js`・`shortcut-keymap.js`（および必要に応じ `package.json`）を更新し、GFM／コードブロックハイライト・PlainText ルビ/傍点解禁・マクロ乖離／逆方向検索／`syncDocument`／`Mod-Alt-g`／非 QWERTY キー解決修正を実装する。
+    - `src/client/web/*.test.mjs` および `src/client/test/Spec.hs` へ回帰テストを追加し、`scripts/check.sh` を通過させる。
+  - **Phase 2（プレビュー `#anchor`・コードコピー・オフライン検索／ゴミ箱 UI・A11y・印刷 CSS 実装）**:
+    - `TamaTsuzura.Client.Markdown`・`View.hs`・`App.hs`・`I18n.hs`・`browser-bridge.js`・`styles.css` を更新し、プレビューコードコピー・`#anchor` 正規化／遅延見出しジャンプ・オフライン `folder`/`tags` 検索・ゴミ箱一括文言整合・`:focus-visible`・オーバーフローメニュー `Escape` 閉じ・`@media print` を実装する。
+    - Haskell / JS 単体テストを追加し、`scripts/check.sh` を通過させる。
+  - **Phase 3（Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - `e2e/` へ GFM／コードブロックハイライト・コードコピー・PlainText ルビ/傍点・マクロ回帰・`#anchor`・オーバーフロー `Escape`・`@media print` メディアエミュレーション（複数ページ非クリッピング）の E2E テストを追加し、既存 E2E 全件のリグレッションなしを確認する。
+    - `docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/BROWSER_COMPATIBILITY.md`・`docs/project/features.md`・`docs/project/history/M45.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
+- **完了条件**: エディタでの GFM／コードブロックハイライト・プレビューコードコピー・PlainText ルビ/傍点・マクロ／`#anchor`／オフライン検索／A11y 修正・複数ページ印刷用 CSS がすべて正常動作し、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M46: 執筆統計の拡充（選択文字数・本文実文字数・原稿用紙換算）と形式変換コピー出力
+- **目的**: 日常執筆および小説原稿作成で頻繁に必要となる精密な文字数統計（選択範囲文字数・実文字数・空白/改行/ルビ除外の本文文字数・400 字詰め原稿用紙換算・推定読了時間・目標文字数進捗）をステータスバーへ提供し、あわせて形式変換エクスポートモーダルから変換結果をワンタップでクリップボードへコピーできるようにする。
+- **前提・制約**:
+  - **API・DB 非変更**: クライアント完結とする。
+  - **執筆統計の拡充**:
+    - 既存 `EditorStats` の `selectionStart`/`selectionEnd` を活用し、テキスト選択中は選択文字数をステータスバーへ併記する。
+    - UTF-16 コード単位ではなく Unicode コードポイント基準の実文字数（サロゲートペアを 1 文字として計上）を算出する。
+    - 空白・改行除外文字数、`Common.Ruby` 連携によるルビ記法・読みおよび傍点記号（`《《...》》`）を除外した純本文文字数（傍点対象語自体は本文文字として計上）、400 字詰め原稿用紙換算枚数、推定読了時間、および任意の目標文字数と進捗率（保存先をローカル設定または文書別ローカルキャッシュとする方針を Phase 1 で確定）を提供する。
+    - 数 MB 文書での打鍵遅延を防ぐため、詳細統計算出はデバウンスまたは詳細パネル展開時計算とし、狭幅モバイルおよび M27/M40〜M42 コンパクト表示ではステータスバーの 1 行性を維持しつつタップ／クリックで統計詳細ポップオーバーを開閉できる設計とする。
+  - **形式変換モーダルのクリップボードコピー**:
+    - 既存のエクスポート変換モーダル（原本・HTML・小説家になろう・カクヨム・青空文庫・汎用テキスト）にダウンロードボタンと並べて「変換結果をコピー」ボタンを追加する（`navigator.clipboard.writeText`＋非対応環境フォールバック・コピー結果トースト通知・3 段階コンパクト表示対応）。
+- **作業項目**:
+  - **Phase 1（純粋統計算出ロジックとステータスバー詳細 UI・目標進捗実装）**:
+    - `TamaTsuzura.Client.EditorBridge`・`Common.Ruby`（必要時ヘルパ）・`OfflineSync.hs`・`browser-bridge.js`（目標文字数永続化時）・`App.hs`・`View.hs`・`I18n.hs`・`styles.css`・`editor-entry.js` を更新し、選択文字数・実文字数・空白/ルビ/傍点記号除外文字数・400 字原稿用紙換算・読了時間・目標文字数進捗およびステータスバー統計詳細ポップオーバーを実装する。
+    - `src/client/test/Spec.hs`・`src/common/test/Spec.hs` へサロゲートペア・ルビ/傍点・選択範囲・目標進捗の単体テストを追加し、`scripts/check.sh` を通過させる。
+  - **Phase 2（形式変換モーダルのクリップボードコピー機能実装）**:
+    - `browser-bridge.js`・`Ffi.hs`・`App.hs`・`View.hs`・`I18n.hs`・`styles.css` を更新し、形式変換結果のクリップボードコピー導線・エラーハンドリング・トースト通知・コンパクト CSS を実装する。
+    - 単体テストを追加し、`scripts/check.sh` を通過させる。
+  - **Phase 3（Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - `e2e/` へ選択文字数・実文字数・原稿用紙換算・目標進捗ポップオーバー・形式変換クリップボードコピーおよび 360×640 / 320×568 コンパクト表示の E2E テストを追加し、既存 E2E 全件のリグレッションなしを確認する。
+    - `docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/history/M46.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
+- **完了条件**: 選択文字数・Unicode 実文字数・空白/ルビ除外本文文字数・400 字詰め原稿用紙換算・読了時間・目標進捗が狭幅モバイルを含む全画面幅で確認でき、形式変換モーダルから変換結果をクリップボードへコピーできることが、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M47: ライブアウトラインパネル・コード折りたたみ・不可視文字可視化
+- **目的**: 長文 Markdown・技術文書・小説原稿の構造把握と編集効率を高めるため、見出し一覧から瞬時に移動できるライブアウトラインパネル、CodeMirror 6 のコード折りたたみ、および全角スペース・タブ・改行／行末空白の可視化トグルを提供する。
+- **前提・制約**:
+  - **API・DB 非変更**: クライアント完結とする。
+  - **ライブアウトライン（見出しナビゲーション）パネル**:
+    - 編集画面から開閉できるサブパネルとして Markdown 見出し（`#`〜`######`、ソース行番号付き）を階層インデント表示し、クリック／タップでエディタ該当行（プレビュー時は該当アンカー）へジャンプする。現在カーソル位置の属する見出しをアクティブ強調する。
+    - コードブロック内 `#` の誤認識や M48 との二重実装を避けるため、見出し抽出は `TamaTsuzura.Client.Markdown` にソース行番号付きで設計し（または M48 で利用する AST 行番号付与を前倒し整備して共有し）、M48 と共通利用する。
+    - M30/M31 ショートカット体系へアウトライン開閉を統合し、M41 準拠の 3 段階コンパクト表示および狭幅モバイル（320〜360px）・M28 下部操作バーと整合させる。
+  - **CodeMirror 6 コード折りたたみ (`foldGutter` / `codeFolding`)**:
+    - 既に依存導入済みの `@codemirror/language` の折りたたみ拡張を組み込み、Markdown 見出しセクション・フェンスドコードブロックの折りたたみ／展開および全折りたたみ・全展開コマンドを提供する（行番号ガター・ダークモード・コンパクト密度と整合）。
+  - **不可視文字の可視化トグル**:
+    - 全角スペース (`\u3000`)・半角スペース・タブ・行末空白（および必要に応じ改行記号）を視認できる CodeMirror 拡張と表示設定トグル（`DisplaySettings` 永続化）を追加する。
+- **作業項目**:
+  - **Phase 1（コード折りたたみ・不可視文字可視化拡張と表示設定永続化）**:
+    - `src/client/web/editor-entry.js`・`styles.css`・`OfflineSync.hs`・`App.hs`・`View.hs`・`I18n.hs` を更新し、コード折りたたみガター／コマンドおよび不可視文字可視化トグルを実装し、単体テストを追加する。
+  - **Phase 2（ライブアウトラインパネル・現在見出し追従・ジャンプ連携・ショートカット統合）**:
+    - `TamaTsuzura.Client.Markdown` のソース行番号付き見出し抽出・現在カーソル見出し算出・エディタ／プレビューへのジャンプブリッジ・アウトラインサブパネル UI・M30/M31 ショートカット統合（`Shortcuts.hs` および `src/client/web/shortcut-keymap.js` 同期）・コンパクト CSS を実装し、`scripts/check.sh` を通過させる。
+  - **Phase 3（Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - `e2e/` へライブアウトライン表示／ジャンプ／現在見出し強調、コード折りたたみ／展開、不可視文字（全角スペース・タブ・行末空白）表示トグル＆リロード永続化、および 360×640 コンパクト表示の E2E テストを追加し、既存 E2E 全件のリグレッションなしを確認する。
+    - `docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/history/M47.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
+- **完了条件**: 長文 Markdown においてライブアウトラインからのジャンプ・現在見出し追従、見出し／コードブロックの折りたたみ、全角スペースを含む不可視文字の可視化トグルがデスクトップおよびモバイル狭幅で安定動作することが、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M48: 執筆表示カスタマイズ拡充（フォント・行間・本文幅・Zen モード）と分割ペイン強化
+- **目的**: 利用端末や文書種別（小説・メモ・技術文書）に応じて執筆画面を柔軟に調整できるよう、フォント・行間・本文幅・行番号／折り返し・集中（Zen）モードを整備し、さらに分割表示のペイン幅ドラッグ調整・PC サイドバー折りたたみ・エディタ↔プレビューの双方向スクロール同期およびクリックジャンプを実装する。
+- **前提・制約**:
+  - **API・DB 非変更**: クライアント完結とする。
+  - **表示カスタマイズ拡充（`DisplaySettings` 拡張）**:
+    - フォントファミリ切替（等幅 / ゴシック / 明朝）、行間切替（狭め / 標準 / 広め 等）、本文最大幅（全幅 / 中央寄せ読書幅）、プレビュー文字サイズ連動、行番号 ON/OFF、行折り返し ON/OFF、タイプライタースクロール（任意オプトイン）を追加する。
+    - 既存表示設定バーの肥大化を防ぐため、設定項目のグルーピングまたは詳細表示設定 UI・コンパクト CSS を整理する。
+  - **集中（Zen）モード**:
+    - ヘッダ・サイドバー・ツールバー・ステータスバーを一時的に非表示にし、本文執筆に集中できるモードを提供する（ショートカットおよびメニューから切替、`Esc` または常時アクセス可能な解除ボタンで確実に復帰できること。なお `Esc` による解除は、モーダル・検索パネル・トースト・オーバーフローメニュー等の他オーバーレイが開いていないときのみ発動する優先順位とし、既存 `Escape` 消費と衝突させない）。
+  - **分割ペイン＆サイドバー強化**:
+    - `ModeSplit` のエディタ／プレビュー境界にドラッグ可能なリサイズハンドル（ダブルクリックで 50:50 リセット、キーボード調整対応、比率のローカル保持）を追加する。
+    - デスクトップ広幅（`>= 900px`）で文書一覧サイドバーを折りたたみ／展開できるトグルを追加する。
+  - **エディタ ↔ プレビュー双方向スクロール同期とクリックジャンプ**:
+    - `TamaTsuzura.Client.Markdown` の `MarkdownBlock` AST へソース行範囲（`startLine` / `endLine`）を付与し、分割表示時の双方向スクロール同期（ON/OFF トグル付き・相互イベント発火ループ抑止）およびプレビュー要素クリックでのエディタ該当行ジャンプを実装する。
+- **作業項目**:
+  - **Phase 1（表示カスタマイズ拡充・Zen モード・タイプライタースクロール実装）**:
+    - `OfflineSync.hs`・`App.hs`・`View.hs`・`I18n.hs`・`Shortcuts.hs`・`shortcut-keymap.js`・`editor-entry.js`・`browser-bridge.js`・`styles.css` を更新し、フォント・行間・本文最大幅・行番号／折り返しトグル・タイプライタースクロール・Zen モードを実装し、`scripts/check.sh` を通過させる。
+  - **Phase 2（分割ペイン幅ドラッグ調整・PC サイドバー折りたたみ・AST 行範囲付与＆スクロール同期／クリックジャンプ実装）**:
+    - `TamaTsuzura.Client.Markdown` へソース行範囲（`data-source-line` 等）を付与し、`editor-entry.js`・`browser-bridge.js`・`View.hs`・`styles.css` で分割リサイズハンドル・PC サイドバー折りたたみ・双方向スクロール同期・クリックジャンプを実装し、`scripts/check.sh` を通過させる。
+  - **Phase 3（Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - `e2e/` へフォント／行間／本文幅／行番号／折り返し切替とリロード永続化、Zen モード切替＆解除、分割ペイン幅リサイズ、PC サイドバー折りたたみ、およびエディタ↔プレビュー双方向スクロール同期／クリックジャンプの E2E テストを追加し、既存 E2E 全件のリグレッションなしを確認する。
+    - `docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/history/M48.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
+- **完了条件**: フォント・行間・本文幅・行番号・折り返し・Zen モード・分割ペイン幅調整・サイドバー折りたたみ・双方向スクロール同期／クリックジャンプがダークモード・コンパクト表示・リロード永続化を含めて破綻なく動作することが、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M49: 縦書きプレビュー表示と縦書き HTML 出力対応
+- **目的**: M24 のルビ・傍点対応および M48 の明朝フォント表示を小説・日本語文芸執筆向けに発展させ、プレビュー画面での縦書きレイアウト切替と縦書きスタンドアロン HTML 出力を提供する（[backlog.md](./backlog.md) から取り込み）。
+- **前提・制約**:
+  - **API・DB 非変更**: クライアント完結とする。
+  - **縦書きプレビュー組版（`writing-mode: vertical-rl`）**:
+    - プレビュー画面（`ModePreview` / `ModeSplit`）で横書き／縦書きを切り替え可能とし（表示設定へ永続化またはトグル提供）、ルビ・傍点・2 桁数字等の縦中横（`text-combine-upright`）・右から左への横スクロール・PC 縦マウスホイールから横スクロールへの変換補助に対応する。
+    - コードブロック・GFM テーブル・画像・水平線など縦書きで崩れやすい要素の安全な組版ルールを定義する。
+    - M48 で導入した `ModeSplit` の双方向スクロール同期・クリックジャンプとの軸不整合（縦書きプレビューは横スクロール `scrollLeft` かつブラウザ間で基準・符号差あり）を防ぐため、縦書き有効時の同期方針（要素位置ベースの横スクロール同期とするか、スクロール同期を安全に自動抑止してクリックジャンプのみ維持するか）を Phase 1 で確定する。
+    - 狭幅モバイル（320〜360px）・コンパクトレイアウト・ダークモード・M45 印刷 CSS (`@media print`) と整合させ、Safari / iOS 固有の挙動制約があれば `docs/BROWSER_COMPATIBILITY.md` へ文書化する。
+  - **縦書きスタンドアロン HTML エクスポート**:
+    - 形式変換エクスポートモーダルのスタンドアロン HTML 出力へ縦書きレイアウトオプションを追加し、ルビ・傍点・ダークモード対応を含めて単一 HTML として閲覧・印刷できるようにする。
+- **作業項目**:
+  - **Phase 1（縦書きプレビュー切替・組版 CSS・ホイール補助・縦書き HTML 出力実装）**:
+    - `OfflineSync.hs`・`App.hs`・`View.hs`・`I18n.hs`・`Markdown.hs`・`FileTransfer.hs`・`browser-bridge.js`・`styles.css` を更新し、縦書きプレビュー・縦中横・ホイール補助・縦書き HTML 出力を実装する。
+    - Haskell / JS 単体テストを追加し、`scripts/check.sh` を通過させる。
+  - **Phase 2（Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - `e2e/` へ縦書きプレビュー切替（`writing-mode: vertical-rl`・ルビ/傍点・ダークモード・狭幅モバイル非崩壊）および縦書きスタンドアロン HTML 出力検証の E2E テストを追加し、既存 E2E 全件のリグレッションなしを確認する。
+    - `docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/BROWSER_COMPATIBILITY.md`・`docs/project/features.md`・`docs/project/backlog.md`・`docs/project/history/M49.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
+- **完了条件**: ルビ・傍点を含む Markdown 文書をプレビューで縦書き／横書き切替でき、PC・モバイル双方で快適にスクロール閲覧でき、スタンドアロン HTML へも縦書き出力できることが、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M50: 文書クイックスイッチャーとコマンドパレット全面拡張
+- **目的**: 既存の拡張専用コマンドパレットをアプリ全体の中枢ランチャーへ発展させ、あわせてキーボードだけで文書を瞬時に検索・切替できる文書クイックスイッチャーを提供することで、PC・モバイル双方での文書往来および操作到達速度を飛躍的に高める。
+- **前提・制約**:
+  - **API・DB 非変更**: クライアント完結とする（一覧読み込み済み文書およびオフラインキャッシュ文書を対象とする）。
+  - **文書クイックスイッチャー**:
+    - 既定ショートカットは、M45 で整備した印刷機能（ブラウザ標準 `Ctrl+P` / `Cmd+P`）および macOS 規約（`Ctrl+P` を奪わず主修飾は `Mod`）との共存方針（別キー既定候補の選定、または `Mod+P` 採用時にメニュー／コマンドパレットから印刷導線を確保する方針）を Phase 1 で確定し、M31 カスタマイズ対象として統合する。あわせてヘッダ／一覧導線からも起動可能とし、タイトル・フォルダ・タグの複数語／ファジー検索、最近開いた文書 (MRU) の上位優先表示、キーボード完結での文書切替（未保存確認モーダル・オフライン閲覧・M25 ディープリンク URL 同期と整合）を提供する。
+  - **コマンドパレット全面拡張**:
+    - 文書未選択時・モバイル一覧画面からも起動可能とする。
+    - 同梱拡張コマンド・マクロ基本操作に加え、アプリ主要操作全般（新規作成・保存・ゴミ箱移動・エクスポート・インポート・リビジョン履歴・整理パネル・表示モード切替・アウトライン・Zen モード・縦書き・テーマ／密度切替・手動同期等）および **個別マクロスロットの直接実行** を検索・実行可能とし、最近使用したコマンド優先表示を備える。
+  - **アクセシビリティ・コンパクト UI 整合**:
+    - パレットへ `role="combobox"` / `role="listbox"` / `role="option"` / `aria-activedescendant` および候補件数ライブ通知を整備し、M42 準拠の 3 段階コンパクト表示および `dvh` / `--tt-viewport-height` 収まりを維持する。
+- **作業項目**:
+  - **Phase 1（クイックスイッチャー＆拡張コマンドパレットのデータモデル・ファジー検索／MRU・ショートカット統合）**:
+    - 既定キー・印刷ショートカット共存方針・ファジーマッチ／スコア算出・MRU 管理・`ShortcutId` 追加（M31 カスタマイズ連動）を設計・実装し、Haskell / JS 単体テストを追加して `scripts/check.sh` を通過させる。
+  - **Phase 2（アプリ操作全般／個別マクロスロット統合・ARIA 改善・UI／コンパクト CSS 実装）**:
+    - `App.hs`・`View.hs`・`I18n.hs`・`browser-bridge.js`・`editor-entry.js`・`styles.css` を更新し、文書未選択時起動・全アプリコマンド＆マクロスロット統合・ARIA combobox/listbox 対応・モバイル起動導線・コンパクト CSS を実装し、`scripts/check.sh` を通過させる。
+  - **Phase 3（Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - `e2e/` へ文書クイックスイッチャー（ファジー検索・MRU・未保存確認・オフライン切替）、拡張コマンドパレット（文書未選択時起動・アプリ操作実行・個別マクロスロット実行・ARIA 属性・キーボード操作）、および狭幅モバイル 360×640 コンパクト表示の E2E テストを追加し、既存 E2E 全件のリグレッションなしを確認する。
+    - `docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/BROWSER_COMPATIBILITY.md`・`docs/project/features.md`・`docs/project/history/M50.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
+- **完了条件**: キーボードおよびモバイル UI から文書クイックスイッチャーで瞬時に文書を切り替えられ、拡張コマンドパレットからアプリ主要操作・拡張コマンド・個別マクロスロットを文書選択有無を問わず検索・実行でき、ARIA 準拠・M31 カスタマイズ・コンパクト UI が一貫動作することが、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M51: ピン留め・フォルダ階層ツリー表示・文書複製機能
+- **目的**: 文書数が増えた状態でも重要文書へ即座に到達し、階層構造を見通しよく整理・再利用できるよう、ピン留め（お気に入り）、サイドバーの折りたたみフォルダ階層ツリー表示（件数・未分類対応）、および文書複製機能を実装する。
+- **前提・制約**:
+  - **SQLite スキーママイグレーション（v8）・REST API・OpenAPI 同期**:
+    - `documents` テーブルへ `is_pinned` 列（既定 `0`、インデックス整備）を追加する自動マイグレーション（`PRAGMA user_version = 8`）を実装する。
+    - `TamaTsuzura.Common.Document`（`Document` / `DocumentSummary`）・`Common.Api`・`docs/api/openapi.yaml` を同期更新し、一覧ソート時のピン留め優先表示、本文全再送を伴わない軽量ピン留め切替手段（`documents.revision` のインクリメント有無とオフライン保存キュー `expected_revision` への影響、およびゴミ箱文書に対するピン留め可否／論理削除時のピン解除有無を Phase 1 で確定）、およびルート直下（未分類 `folder IS NULL`）フィルタ・フォルダ別文書件数取得（ゴミ箱タブ整合含む）に対応する。
+    - オフラインキャッシュ・未同期保存キュー・3-way メタデータマージ・マルチタブ同期でも `is_pinned` を一貫保持する。
+  - **フォルダ階層ツリー表示**:
+    - 既存 `FolderPath` の `/` 区切り階層構造をサイドバー上で折りたたみツリーとして描画し、フォルダごとの件数表示・親フォルダ配下一括絞り込み・未分類（ルート直下）絞り込みを提供する（M39 狭幅コンパクト表示では詳細フィルタ折りたたみと整合し、縦領域を圧迫しない設計とする）。
+  - **文書複製**:
+    - 一覧／エディタメニュー／コマンドパレットから既存文書（タイトルへ複製ラベル付与、本文・形式・フォルダ・タグ引き継ぎ、`is_pinned = False` 既定）を新規文書として複製できる（オンライン／オフライン両対応）。
+- **作業項目**:
+  - **Phase 1（SQLite スキーマ v8・ピン留め／ルート直下フィルタ／フォルダ件数サーバ API・OpenAPI 同期）**:
+    - `Common.Document`・`Common.Api`・`Server.Storage.Schema`・`Server.Storage`・`Server.Api`・`Server.App`・`docs/api/openapi.yaml` を更新し、スキーママイグレーション（v7→v8）・ピン留め・未分類フィルタ・フォルダ件数 API を実装する。
+    - サーバ・共通単体テストを追加し、`scripts/check.sh` を通過させる。
+  - **Phase 2（クライアント ピン留め・フォルダ階層ツリー・文書複製・オフライン整合実装）**:
+    - `Client.Api`・`OfflineSync`・`App`・`View`・`I18n`・`browser-bridge.js`・`styles.css` を更新し、ピン留めトグル＆先頭固定・フォルダ階層ツリー UI（件数・開閉・未分類）・文書複製（オンライン／オフライン両対応）・3-way メタデータマージおよびコンパクト CSS を実装し、`scripts/check.sh` を通過させる。
+  - **Phase 3（実稼働 API テスト・Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - `scripts/test-live-api.py` へピン留め・未分類フィルタ・フォルダ件数検証を追加し、`e2e/` へピン留め切替＆並び順・フォルダ階層ツリー開閉＆絞り込み・文書複製（オンライン／オフライン）・360×640 コンパクト表示の E2E テストを追加して既存 E2E 全件のリグレッションなしを確認する。
+    - `docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/history/M51.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
+- **完了条件**: 既存 v7 SQLite DB から v8 へ自動移行され、ピン留めによる先頭固定、フォルダ階層ツリー（件数・未分類含む）での絞り込み、およびオンライン／オフライン双方での文書複製が一貫動作することが、`scripts/check.sh`・実稼働 API テスト・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M52: JSON バックアップ復元インポートとフォルダ階層 ZIP 一括エクスポート
+- **目的**: 既存の JSON 全件バックアップ出力に対して欠落している復元インポートを実現してバックアップ／リストアの対称性を確立するとともに、フォルダ階層と YAML Frontmatter を保持した汎用 ZIP 一括エクスポートを提供し、他ツール移行・ローカル保管の利便性を高める。
+- **前提・制約**:
+  - **JSON バックアップ復元インポート**:
+    - 既存の `tamatsuzura-backup-*.json`（`version: 1` および M51 `is_pinned` 等を含む後方互換スキーマ）を読み込み、タイトル・本文・形式・フォルダ・タグ・ピン留め状態を維持して一括インポートできる。
+    - 不正 JSON・サイズ上限（5 MiB／文書）・件数上限の厳格検証、既存文書との衝突処理選択（新規作成として取り込む／同一タイトル・フォルダ等をスキップ等、仕様を Phase 1 で確定）、共有ホスティング CGI 環境でのプロセス暴発を防ぐ直列／低並列リクエスト制御、サーバ側クォータ（`MAX_DOCUMENTS_PER_USER` / `MAX_USER_STORAGE_BYTES`）到達時の安全な部分成功・中断レポート、進捗表示・キャンセル、およびオフライン環境対応を備える。
+  - **フォルダ階層付き ZIP 一括エクスポート**:
+    - フォルダ階層をそのままディレクトリ構造へ展開し、YAML Frontmatter（タイトル・タグ・形式・ピン留め・作成/更新日時）付き `.md` / `.txt` ファイル群を単一 ZIP アーカイブとして出力する（全稼働中文書／現在フィルタ条件対象の切替対応）。
+    - パストラバーサル防止・OS 予約文字サニタイズ・同一フォルダ内同名ファイル連番化を純粋関数で保証する。
+    - 32-bit Wasm メモリ制約および共有ホスティング CGI の実行時間・メモリ制限を踏まえ、クライアント側ストリーミング ZIP 生成 vs サーバ側 ZIP 生成 API のトレードオフを Phase 1 で評価確定する（サーバ API を追加する場合は `docs/api/openapi.yaml` を同期）。
+- **作業項目**:
+  - **Phase 1（スキーマ・ZIP 生成方式設計と純粋ロジック・単体テスト実装）**:
+    - JSON バックアップ復元パーサ／バリデータ、ZIP 向けパスサニタイズ・YAML Frontmatter 生成・同名衝突解決ロジック、および ZIP 生成方式（クライアント／サーバ）を設計・実装し、Haskell / JS 単体テストを追加して `scripts/check.sh` を通過させる。
+  - **Phase 2（バックアップ復元インポート UI と ZIP 一括エクスポート UI 実装）**:
+    - 復元インポート導線（ファイル選択・衝突ポリシー確認・進捗・キャンセル・結果サマリ）と ZIP 一括エクスポート導線（対象範囲選択・進捗・キャンセル・コンパクト CSS）を実装し、`scripts/check.sh` を通過させる。
+  - **Phase 3（実稼働 API テスト・Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - サーバ API 追加時は `scripts/test-live-api.py` を拡充し、`e2e/` へ JSON バックアップ出力→復元インポート往復検証（フォルダ・タグ・形式・ピン留め一致・不正ファイル拒否）および ZIP 一括エクスポートのアーカイブ展開検証 E2E テストを追加して既存 E2E 全件のリグレッションなしを確認する。
+    - `docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/history/M52.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
+- **完了条件**: 出力した JSON バックアップからフォルダ・タグ・形式・ピン留めを含めて安全に復元インポートでき、フォルダ階層＋Frontmatter 付き ZIP アーカイブを一括エクスポートして正しく展開できることが、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M53: 保存前差分確認（Diff before Save）と文字単位インライン差分・Side-by-Side 比較
+- **目的**: 差分・リビジョン管理の実用性を大幅に高めるため、保存前の未保存変更差分確認、長文日本語段落でも変更箇所が一目で識別できる単語／文字単位インライン差分ハイライト、および広幅向け Side-by-Side（並べて比較）表示・行番号ガター・コンテキスト行数切替を実装する（[backlog.md](./backlog.md) から単語単位差分を取り込み）。
+- **前提・制約**:
+  - **保存前差分確認（Diff before Save）**:
+    - クライアント Wasm に同梱済みの `TamaTsuzura.Common.Diff` を用い、未保存変更がある状態で保存前に「直近保存版 vs 現在の未保存ドラフト」の差分を即時確認できるモーダル／パネルを提供する（オフライン時も利用可能とし、差分確認後にそのまま「この内容で保存」できる導線を備える）。
+  - **単語／文字単位インライン差分ハイライト**:
+    - `src/common/` に純粋関数として行ペア間の文字／単語レベル差分アルゴリズムを追加し（`hspec` + `QuickCheck` で可逆性・境界を検証）、リビジョン履歴差分・2 版比較・保存前差分・3-way マージ競合ブロックへ適用する。
+    - 数 MB 文書や極端に長い単一行での計算量爆発・Wasm OOM を防ぐ文字数／編集距離上限と行単位への安全フォールバックを必ず備える。
+  - **Side-by-Side 比較・行番号ガター・コンテキスト行数切替**:
+    - 広幅画面向けに Unified / Side-by-Side 表示切替と旧/新行番号ガターを提供し、狭幅モバイル（`< 900px`）およびコンパクト表示では横溢れを防ぐため Unified 表示へ自動フォールバックする。
+    - 既存 `Diff.generateDiffWithContext` を活用し、差分表示のコンテキスト行数切替に対応する（SQLite に保存済みの単一リビジョン差分は `defaultContextLines = 3` 固定であるため、切替対象範囲を保存前差分＋2 版比較 API とするか単一リビジョン再構成も含めるかを Phase 1 で確定し、サーバ比較 API へ任意 `context` クエリを追加する場合は `docs/api/openapi.yaml` を同期する）。なお 3-way マージのカスタムマージルール等のさらなる高度化は引き続き [backlog.md](./backlog.md) に残す。
+- **作業項目**:
+  - **Phase 1（`src/common/` インライン差分エンジンとコンテキスト行数 API 対応）**:
+    - `TamaTsuzura.Common.Diff`（または `Common.InlineDiff`）へ文字／単語単位インライン差分アルゴリズムと計算量上限ガードを実装し、`src/common/test/Spec.hs` へ `hspec` + `QuickCheck` テストを追加する。必要に応じサーバ比較 API の `context` クエリ・OpenAPI 同期とテストを実装し、`scripts/check.sh` を通過させる。
+  - **Phase 2（保存前差分モーダル・Side-by-Side／Unified 切替・行番号ガター・インライン差分 UI 実装）**:
+    - `App.hs`・`View.hs`・`I18n.hs`・`styles.css` を更新し、保存前差分確認モーダル（直接保存導線含む）、Unified / Side-by-Side 切替、行番号ガター、コンテキスト行数切替、および履歴／2 版比較／保存前差分／3-way マージへのインライン差分ハイライト適用とコンパクト CSS を実装し、`scripts/check.sh` を通過させる。
+  - **Phase 3（Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - `e2e/` へ保存前差分確認→そのまま保存、日本語長文段落のインライン文字差分ハイライト、広幅 Side-by-Side／行番号／コンテキスト切替、3-way マージのインライン強調、および 360×640 狭幅フォールバックの E2E テストを追加し、既存 E2E 全件のリグレッションなしを確認する。
+    - `docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/backlog.md`・`docs/project/history/M53.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
+- **完了条件**: 保存前に未保存ドラフトと最新版の差分を確認してそのまま保存でき、履歴・2 版比較・保存前差分・3-way マージで日本語を含む細粒度インライン差分と Side-by-Side／行番号／コンテキスト切替が安全・軽快に動作することが、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M54: ユーザー設定・ショートカット・マクロ・カーソル位置のマルチ端末サーバ同期
+- **目的**: PC とスマートフォンなど複数端末間で執筆環境と直前の執筆位置をシームレスに引き継げるよう、拡張機能設定・カスタムショートカット・キーボードマクロ・文書別カーソル／スクロール位置・端末共通表示設定のサーバ同期 API を整備し、あわせて `DisplaySettings` のユーザー分離とマクロ／ショートカット定義の JSON ファイル入出力を実現する（[backlog.md](./backlog.md) から同期課題 4 件およびマクロ定義入出力を一括取り込み）。
+- **前提・制約**:
+  - **SQLite スキーママイグレーション（v9・M51 完了前提）・API・セキュリティ・OpenAPI 同期**:
+    - `PRAGMA user_version = 9`（`v8→v9` 自動マイグレーション）としてユーザー別設定ストアテーブル（例: `user_preferences`、楽観ロック `version`/`updated_at`・サイズ上限・クォータ保護）および文書別カーソル位置同期用テーブル（または統合設計）を新設し、`GET/PUT /api/auth/preferences` 系 API と `docs/api/openapi.yaml` を整備する。
+    - 新規エンドポイントは既存の不変セキュリティ要件（`SessionCsrfAuth` による CSRF 検証、全認証 2xx 応答への `X-TamaTsuzura-User-Id` ヘッダ付与、`Cache-Control: no-store`）に準拠し、新規テーブルは `users(id)` / `documents(id)` に対する `ON DELETE CASCADE`（`tamatsuzura-admin delete-user` および文書完全削除時の孤立データ残留防止）を備える。
+    - CGI 環境での不要なプロセス起動・SQLite 書き込み負荷を抑えるため、カーソル位置同期はデバウンス・文書切替／保存／タブ非表示タイミング集約など軽量バッチ送信設計とする。
+  - **端末共通設定・端末固有設定・未ログイン表示の責務分離と永続化設計**:
+    - モバイル固有の操作設定（スマホ下部操作バー配置・レイアウト密度等）が PC 側へ誤波及しないよう、また未ログイン状態の認証画面・バージョン情報モーダルでのテーマ／レイアウト密度切替および Wasm 起動前の FOUC 防止（既存 M38/M40/M44 E2E 非破壊）を維持するため、① **認証済みユーザー同期設定**（拡張設定・カスタムショートカット・キーボードマクロ・文書別カーソル位置・テーマ／フォント／行間等の共通設定。ユーザー分離・マルチタブ同期・ログアウト時に `clearUserOfflineData` で完全消去）、② **非機密な端末ローカル／起動前 FOUC 用キャッシュおよび端末固有レイアウト設定**（モバイル下部バー配置・レイアウト密度・未ログイン時のテーマ／密度保持）、および ③ 既存 `localStorage("tamatsuzura_display_settings")` からの移行・整理とクライアント IndexedDB スキーマ方針（既存 `user_ext_prefs` 拡張 vs `DB_VERSION = 7` 新ストア）の責務境界を Phase 1 で確定する。
+  - **オフライン耐性と定義ファイル入出力**:
+    - オフライン時はローカル IndexedDB へ保持し、オンライン復帰時にバージョン／タイムスタンプ比較で安全にマージ同期する（409 競合時も設定消失を起こさない）。
+    - キーボードマクロおよびカスタムショートカット定義を JSON ファイルとしてエクスポート／インポート共有できる UI を提供する。
+- **作業項目**:
+  - **Phase 1（同期仕様設計・SQLite マイグレーション v9・設定／カーソル位置同期 API・OpenAPI 同期）**:
+    - 同期対象スキーマ・端末固有／未ログイン表示分離ルール・IndexedDB スキーマ方針・楽観ロック／マージ方針・CGI 通信抑制方針を確定し、サーバ側ストレージ（`v8→v9` 自動移行・`ON DELETE CASCADE`）・API（`SessionCsrfAuth`・`X-TamaTsuzura-User-Id`・`no-store`）・バリデーション・`docs/api/openapi.yaml` とサーバ単体テストを実装して `scripts/check.sh` を通過させる。
+  - **Phase 2（クライアント設定の責務分離・設定／拡張／ショートカット／マクロ／カーソル位置のサーバ同期統合）**:
+    - `OfflineSync.hs`・`Client.Api`・`App.hs`・`browser-bridge.js` を更新し、認証済みユーザー設定のユーザー分離＆マルチタブ同期・未ログイン／FOUC 防止設定との共存・ログイン／オンライン復帰時の設定＆カーソル位置同期・競合解決・ログアウト時の `clearUserOfflineData` 完全消去を実装し、`scripts/check.sh` を通過させる。
+  - **Phase 3（マクロ／ショートカット定義 JSON エクスポート／インポート UI・同期設定 UI 実装）**:
+    - マクロ管理モーダル・ショートカットモーダルへ JSON エクスポート／インポート導線を追加し、表示設定／アカウント画面へ同期状態・端末固有分離設定を整備し、`scripts/check.sh` を通過させる。
+  - **Phase 4（実稼働 API テスト・Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - `scripts/test-live-api.py` へ設定同期 API・楽観ロック・CSRF・所有者分離・削除カスケードテストを追加し、`e2e/` へ 2 ブラウザコンテキスト間での拡張設定・ショートカット・マクロ・カーソル位置・共通表示設定の同期（モバイル固有設定の非汚染・未ログイン画面表示設定の維持含む）、JSON 入出力往復、およびログアウト消去の E2E テストを追加して既存 E2E 全件のリグレッションなしを確認する。
+    - `docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/backlog.md`・`docs/project/history/M54.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
+- **完了条件**: 既存 v8 SQLite DB から v9 へ自動移行され、同一アカウントで別ブラウザ／別端末からログインした際に拡張設定・カスタムショートカット・キーボードマクロ・文書別カーソル位置・共通表示設定が CSRF／所有者分離／`ON DELETE CASCADE` を満たしつつ安全に同期され、端末固有のモバイル配置および未ログイン画面・FOUC 防止動作が損なわれず、マクロ／ショートカット定義の JSON 入出力と M33 ログアウト全消去が一貫動作することが、`scripts/check.sh`・実稼働 API テスト・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M55: フロントエンド配信最適化（事前圧縮・ハッシュキャッシュバスティング）と Wasm 起動・復旧体験改善
+- **目的**: モバイル回線を含む初回起動時間・更新時転送量を大幅に削減し、あわせて Wasm ロード時の進捗可視化・タイムアウト防御・障害時自己復旧 UI を整備する（[backlog.md](./backlog.md) からコンテンツハッシュ付きキャッシュバスティングを取り込み）。
+- **前提・制約**:
+  - **事前圧縮配信とコンテンツハッシュ付きキャッシュバスティング**:
+    - `scripts/build-wasm.sh`・`scripts/build-client.sh`・`scripts/package-deploy.sh` を更新し、`styles.css`・`browser-bridge.js`・`index.js` 等の `esbuild` 一括 minify、静的アセットへのコンテンツハッシュ付与（`index.html` / `sw.js` マニフェスト自動書換）、および `.wasm.br` / `.wasm.gz`（および JS/CSS）事前圧縮アセット生成を実装する。なおハッシュ付きファイル名移行後も、`deploy_assets/setup.sh` が共有ホスティング環境で Node.js 非依存の純粋 bash によりサブディレクトリ `PUBLIC_URL_PATH` 展開および `.tamatsuzura-assets.manifest` を用いた旧ハッシュ・`.br`/`.gz` サイドカーファイルの安全掃除を維持すること。
+    - Apache CGI（`deploy_assets/templates/htaccess.in`・`deploy_assets/setup.sh`）および Warp（`TamaTsuzura.Server.Static`）双方で `Accept-Encoding` に応じた事前圧縮配信と、ハッシュ付きアセットへの長期 `Cache-Control: public, max-age=31536000, immutable` を適用する（`index.html`・`sw.js`・`manifest.webmanifest` は `no-cache` 維持）。Apache `.htaccess` は共有ホスティングの制限付き `AllowOverride` 制約（`Options` / `Require` / `MultiViews` 非依存）を守りつつ `mod_rewrite` + `mod_headers` 等で `Content-Encoding`・`Vary: Accept-Encoding`・正しい MIME（`application/wasm` 等）を保証する。
+    - `src/client/web/sw.js` のプリキャッシュをファイル単位ハッシュ差分更新へ改善し、旧キャッシュから未変更アセットを引き継ぐことで 1 ファイル変更時の全アセット再ダウンロードを防ぐ（M37 サブディレクトリ移行互換を維持）。
+    - 本番 Wasm ビルドでの不要な `Show` インスタンス（`ClientState` / `ClientAction` 等）削減余地およびリンク最適化を検証・適用する（ネイティブ単体テスト `Spec.hs` の `shouldBe` 互換を維持するため `#ifndef WASM` 等で条件分岐する）。
+  - **Wasm 起動 UX・耐障害性・自己復旧**:
+    - `src/client/web/index.js` の Wasm 取得へダウンロード進捗／起動フェーズ表示、`fetch` タイムアウト、および `response.clone()` 不要化（iOS WebKit ピークメモリ削減）を導入する。なお `.wasm.br` / `.wasm.gz` 圧縮配信時は `Content-Length`（圧縮後サイズ）と `ReadableStream` 読込バイト数（展開後サイズ）が乖離し得るため、100% 超過を防ぐ上限クランプまたは圧縮応答時の不定進捗フォールバックを備える。
+    - 起動エラー画面および実行時 Wasm クラッシュ／未捕捉例外時の自己復旧 UI（「再読み込み」「SW 解除＋キャッシュ消去して再起動」「ローカルドラフト保護案内」）と、M38 バージョン情報モーダル内のキャッシュ再構築アクションを提供する。
+- **作業項目**:
+  - **Phase 1（ビルドパイプラインの minify・コンテンツハッシュ・事前圧縮・Wasm サイズ最適化）**:
+    - `scripts/build-wasm.sh`・`scripts/build-client.sh`・`scripts/package-deploy.sh`・`src/client/web/package.json` および必要に応じ `cabal.project.wasm` / Haskell ガードを更新し、ハッシュ付きアセット・事前圧縮ファイル生成とサイズ計測検証を行う。
+  - **Phase 2（Warp / Apache 事前圧縮＆`immutable` 配信と `sw.js` 差分キャッシュ更新）**:
+    - `TamaTsuzura.Server.Static`・`deploy_assets/templates/htaccess.in`・`deploy_assets/setup.sh`・`src/client/web/sw.js`・`sw.test.mjs` を更新し、サーバ単体テスト・JS テスト・`setup.sh --dry-run` を通過させる。
+  - **Phase 3（Wasm 起動進捗・タイムアウト・メモリ削減・自己復旧 UI 実装）**:
+    - `src/client/web/index.html`・`index.js`・`messages.js`・`View.hs`・`App.hs`・`I18n.hs`・`styles.css` を更新し、起動進捗表示・タイムアウト・起動／クラッシュ自己復旧 UI・診断モーダルキャッシュ再構築を実装し、`scripts/check.sh` を通過させる。
+  - **Phase 4（Playwright E2E・配信検証・ドキュメント同期・完了アーカイブ）**:
+    - `e2e/` および `scripts/test-live-api.py` へ圧縮配信／`immutable` ヘッダ・SW 差分更新・起動復旧フロー検証を追加し、既存 E2E 全件のリグレッションなしを確認する。
+    - `docs/DEPLOY.md`・`docs/DEV.md`・`docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/BROWSER_COMPATIBILITY.md`・`docs/project/backlog.md`・`docs/project/history/M55.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
+- **完了条件**: コンテンツハッシュ付き minified アセットおよび `.wasm.br`/`.wasm.gz` が Warp・Apache CGI 双方で正しく圧縮＋長期キャッシュ配信され、SW 差分更新・Wasm 起動進捗・タイムアウト・自己復旧 UI が破綻なく動作することが、`scripts/check.sh`・Playwright E2E・`setup.sh --dry-run`・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M56: クライアント／CSS 巨大ファイルのモジュール分割リファクタリング
+- **目的**: コードベース全体の約 50% を占める巨大 5 ファイル（`App.hs`・`styles.css`・`View.hs`・`browser-bridge.js`・`editor-entry.js`）および肥大化したサーバ認証ストレージを責務別モジュールへ分割し、長期的な保守性・ビルド／レビュー効率・拡張耐性を高める。
+- **前提・制約**:
+  - **外部振る舞い非変更**: 純粋な構造リファクタリングに徹し、API・SQLite スキーマ・UI 仕様・既存テストの期待挙動を変更しない。
+  - **対象モジュールと分割方針**:
+    - `src/client/web/styles.css`（7,000 行超）を機能別 CSS モジュール群（`tokens`, `layout`, `auth`, `list`, `editor`, `preview`, `modals`, `mobile` 等）へ分割し、M55 の `esbuild` パイプラインへ統合する。
+    - `src/client/web/browser-bridge.js`（3,400 行超）および `src/client/web/editor-entry.js`（3,200 行超）を機能別 ES モジュールへ分割し、`esbuild` バンドルと既存 `*.test.mjs` 全件パスを維持する。
+    - `src/client/src-core/TamaTsuzura/Client/View.hs`（5,100 行超）および `TamaTsuzura.Client.App`（12,700 行超）を機能別サブモジュール（`State`, `Action`, `Update/*`, `View/*`）へ分割し、`src/AGENTS.md`・`docs/coding_rules_haskell.md`・`-Wall -Werror`・`hlint` 警告ゼロを厳守する。
+    - `src/server/src/TamaTsuzura/Server/Storage/Auth.hs`（2,000 行超）から IPv6/CIDR パーサおよびレート制限ロジックを分離し、`Storage.hs` の重複トランザクション処理を共通化する。
+- **作業項目**:
+  - **Phase 1（Web フロントエンド CSS / JS のモジュール分割）**:
+    - `styles.css`・`browser-bridge.js`・`editor-entry.js` を機能別ファイルへ分割して `esbuild` バンドルへ統合し、サブディレクトリ化に伴うテスト探索パス（`scripts/test.sh` および `src/client/web/package.json`）も整合させて JS 単体テストおよび `scripts/check.sh` を通過させる。
+  - **Phase 2（Haskell クライアント `View.hs` / `App.hs` のモジュール分割）**:
+    - `TamaTsuzura.Client.View` および `TamaTsuzura.Client.App` を段階的に機能別サブモジュールへ分割し、`tamatsuzura-client.cabal` を更新してネイティブ・Wasm ビルドおよび `scripts/check.sh` を通過させる。
+  - **Phase 3（サーバストレージの責務分離）**:
+    - `Server/Storage/Auth.hs`・`Server/Storage.hs` の責務分離と重複整理を行い、`src/server/tamatsuzura-server.cabal` を更新して `scripts/check.sh` を通過させる。
+  - **Phase 4（全テスト・E2E リグレッション検証・ドキュメント同期・完了アーカイブ）**:
+    - 全単体テスト・Wasm ビルド＋サイズ確認・`scripts/test-live-api.sh`・Playwright E2E 全件を無改変パスで検証する。
+    - `docs/project/architecture.md`（必要時）・`docs/DEV.md`・`docs/project/history/M56.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
+- **完了条件**: 対象巨大ファイルが責務ごとの見通しの良いモジュール群へ分割され、`-Wall -Werror`・`hlint` 警告ゼロ・Wasm ビルド（サイズ退行なし）・全単体テスト・外部 API テスト・Playwright E2E 全件がリグレッションゼロで通過すること。
+
+---
+
+## M57: GitHub Actions CI ワークフロー整備と自動検証パイプライン構築
+- **目的**: push および Pull Request ごとにビルド・単体テスト・静的解析・Wasm ビルド・サイズ監視・API テスト・Playwright E2E・デプロイバンドル構築を自動検証する CI ワークフローを整備し、継続的な品質保証基盤を確立する（[backlog.md](./backlog.md) から取り込み）。
+- **前提・制約**:
+  - **既存スクリプトの単一ソース活用**: `scripts/check.sh`（または `SKIP_WASM=1` 併用）・`scripts/build-server.sh`・`scripts/build-client.sh`・`scripts/package-deploy.sh`・`scripts/test-live-api.sh`・`scripts/test-live-e2e.sh` を呼び出し、ローカル開発手順と CI 検証手順の二重管理を避ける。
+  - **実行効率とセキュリティ**: Stack / Cabal / pnpm / Playwright / Wasm ツールチェーンのキャッシュとジョブ並列化により実用的な実行時間へ収め、ワークフローには最小権限 `permissions`・アクションバージョン固定を適用する。
+- **作業項目**:
+  - **Phase 1（`.github/workflows/ci.yml` の構築とローカル検証）**:
+    - Native Haskell ビルド／テスト／HLint、JS 単体テスト（`pnpm test`）、Wasm クライアントビルド＋`wasm-opt`＋import/export 検証＋サイズサマリ、Warp サーバ起動での外部 API テストおよび Playwright E2E テスト、デプロイバンドル検証（`scripts/build-server.sh` → `scripts/build-client.sh` → `scripts/package-deploy.sh` → 展開・`deploy.conf.example` 複製による仮設定生成・`./setup.sh --dry-run`）を含む `.github/workflows/ci.yml` を作成する。
+    - YAML 構文・ワークフロー設定・ローカル実行スクリプト互換を検証する。
+  - **Phase 2（ドキュメント同期・完了アーカイブ）**:
+    - `docs/DEV.md` へ CI 構成・ジョブ一覧・ローカル再現手順を追記し、`docs/project/backlog.md`・`docs/project/history/M57.md`・`docs/PROJECT.md` を同期更新して完了アーカイブする。
+- **完了条件**: `.github/workflows/ci.yml` が既存スクリプト群と整合して定義され、Native・JS・Wasm・API・Playwright E2E・デプロイ梱包の自動検証フローおよび運用手順が `docs/DEV.md` に整備されていること。
