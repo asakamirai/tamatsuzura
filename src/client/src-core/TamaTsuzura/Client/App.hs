@@ -1746,6 +1746,12 @@ data ClientAction
       -- ^ UI レイアウト密度 (自動・標準・コンパクト) の変更
     | SetMobileToolbarPosition !MobileToolbarPosition
       -- ^ スマートフォン狭幅向けエディタ操作バー配置 (上部・下部右手・下部左手) の変更
+    | SetShowInvisibles !Bool
+      -- ^ エディタ内の不可視文字（全角・半角スペース・タブ・行末空白・改行）可視化の切替
+    | FoldAllEditor
+      -- ^ Markdown 見出しセクションおよびフェンスドコードブロックをすべて折りたたむ
+    | UnfoldAllEditor
+      -- ^ エディタ内の折りたたみをすべて展開する
     | ToggleMdHelperBar
       -- ^ Markdown 入力補助バーの展開・折りたたみ切替
     | ToggleExtQuickBar
@@ -4749,6 +4755,9 @@ mayAffectPreview action = case action of
     SetEditorFontSize{}                   -> False
     SetLayoutDensity{}                    -> False
     SetMobileToolbarPosition{}            -> False
+    SetShowInvisibles{}                   -> False
+    FoldAllEditor                         -> False
+    UnfoldAllEditor                       -> False
     ToggleMdHelperBar                     -> False
     ToggleExtQuickBar                     -> False
     ToggleListFilters                     -> False
@@ -4861,6 +4870,9 @@ mayAffectWritingStats action = case action of
     UpdateDraftTags{}                              -> False
     ToggleDraftTagSuggestion{}                     -> False
     UpdateListSearchInput{}                        -> False
+    SetShowInvisibles{}                            -> False
+    FoldAllEditor                                  -> False
+    UnfoldAllEditor                                -> False
     DismissError                                   -> False
     DismissNotice                                  -> False
     NoticeAutoDismissExpired{}                     -> False
@@ -4911,6 +4923,8 @@ shouldCloseOverflowMenus action = case action of
     ToggleRevisionHistory                     -> True
     ToggleExtensionsPanel                     -> True
     ToggleCommandPalette                      -> True
+    FoldAllEditor                             -> True
+    UnfoldAllEditor                           -> True
     ToggleShortcutsModal                      -> True
     EditorEventReceived EvtOpenCommandPalette -> True
     EditorEventReceived EvtTogglePreview      -> True
@@ -5006,6 +5020,9 @@ mayChangeSelectedDocument action = case action of
     SetEditorFontSize{}                       -> False
     SetLayoutDensity{}                        -> False
     SetMobileToolbarPosition{}                -> False
+    SetShowInvisibles{}                       -> False
+    FoldAllEditor                             -> False
+    UnfoldAllEditor                           -> False
     ToggleMdHelperBar                         -> False
     ToggleExtQuickBar                         -> False
     ToggleListFilters                         -> False
@@ -5244,6 +5261,17 @@ canRunMarkdownHelper :: ClientState -> Bool
 canRunMarkdownHelper st =
     canRunEditableHelper st && st.draft.format == FormatMarkdown
 
+-- | コード折りたたみ操作（全折畳・全展開）は本文を変更しない表示操作のため、
+-- ゴミ箱内の読み取り専用 Markdown 文書でもエディタ表示中であれば許可する。
+canFoldMarkdownEditor :: ClientState -> Bool
+canFoldMarkdownEditor st =
+    isJust st.selectedDocument
+        && st.draft.format == FormatMarkdown
+        && isEditorPaneVisible st
+        && st.editorViewMode /= ModePreview
+        && not st.revisionHistory.isHistoryOpen
+        && not st.extensionsPanelOpen
+
 isEditorPaneVisible :: ClientState -> Bool
 isEditorPaneVisible st = not (st.isNarrowViewport && st.mobilePane == PaneList)
 
@@ -5396,11 +5424,12 @@ updateClientCore env action = case action of
                                         resetEditorForDocumentLeave
                                     RouteDocument docId ->
                                         openDocumentWithMode Nothing True docId
-    ClientPreferencesLoaded tzOff ds ->
+    ClientPreferencesLoaded tzOff ds -> do
         modify $ \ st -> st
             { tzOffsetMinutes = tzOff
             , displaySettings = ds
             }
+        io_ (env.sendEditorCmd (CmdSetShowInvisibles ds.showInvisibles))
     ToggleDisplaySettings ->
         modify $ \ st -> st
             { displaySettingsOpen = not st.displaySettingsOpen
@@ -5481,6 +5510,22 @@ updateClientCore env action = case action of
             nextDs = st.displaySettings { mobileToolbarPosition = nextPos }
         modify (\ s -> s { displaySettings = nextDs })
         io_ (env.offlineStore.saveDisplaySettings nextDs)
+    SetShowInvisibles enabled -> do
+        st <- get
+        let nextDs :: DisplaySettings
+            nextDs = st.displaySettings { showInvisibles = enabled }
+        modify (\ s -> s { displaySettings = nextDs })
+        io_ $ do
+            env.offlineStore.saveDisplaySettings nextDs
+            env.sendEditorCmd (CmdSetShowInvisibles enabled)
+    FoldAllEditor -> do
+        st <- get
+        when (canFoldMarkdownEditor st) $
+            io_ (env.sendEditorCmd CmdFoldAll)
+    UnfoldAllEditor -> do
+        st <- get
+        when (canFoldMarkdownEditor st) $
+            io_ (env.sendEditorCmd CmdUnfoldAll)
     ToggleMdHelperBar -> do
         st <- get
         let nextDs :: DisplaySettings

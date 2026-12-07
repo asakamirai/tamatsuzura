@@ -528,6 +528,12 @@ data EditorCommand
       -- ^ 協調リプレイ中の同梱 Haskell 拡張コマンド実行結果を JS 側へ返す
     | CmdMacroCancelReplay
       -- ^ 実行中の協調マクロリプレイを中断する
+    | CmdSetShowInvisibles !Bool
+      -- ^ エディタ内の不可視文字（全角・半角スペース・タブ・行末空白・改行）可視化を切り替える
+    | CmdFoldAll
+      -- ^ Markdown 見出しセクションおよびフェンスドコードブロックをすべて折りたたむ
+    | CmdUnfoldAll
+      -- ^ エディタ内の折りたたみをすべて展開する
     deriving (Eq, Show)
 
 instance ToJSON EditorCommand where
@@ -672,6 +678,16 @@ instance ToJSON EditorCommand where
         ]
     toJSON CmdMacroCancelReplay = Aeson.object
         [ "type" Aeson..= ("macroCancelReplay" :: Text)
+        ]
+    toJSON (CmdSetShowInvisibles enabled) = Aeson.object
+        [ "type"    Aeson..= ("setShowInvisibles" :: Text)
+        , "enabled" Aeson..= enabled
+        ]
+    toJSON CmdFoldAll = Aeson.object
+        [ "type" Aeson..= ("foldAll" :: Text)
+        ]
+    toJSON CmdUnfoldAll = Aeson.object
+        [ "type" Aeson..= ("unfoldAll" :: Text)
         ]
 
 -- | CodeMirror 6 から同期回収した未反映本文ペイロード。

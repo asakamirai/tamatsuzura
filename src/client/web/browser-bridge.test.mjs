@@ -19,11 +19,13 @@ import {
   TamaTsuzuraOfflineStoreBridge,
   TamaTsuzuraToastBridge,
   USER_EXT_PREFS_STORE,
+  applyDisplaySettingsToDom,
   checkServiceWorkerUpdateObject,
   classifyDocumentLinkClick,
   extractPreviewAnchorTargetId,
   handleDocumentListLinkClick,
   handlePreviewAnchorClick,
+  normalizeDisplaySettings,
   readClientBuildInfoObject,
   readServiceWorkerStatusObject,
   resetSharedDbStateForTest,
@@ -1395,6 +1397,31 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
     assert.equal(extractPreviewAnchorTargetId("#tt-md-h-%E7%AC%AC1%E7%AB%A0"), "tt-md-h-第1章");
     assert.equal(extractPreviewAnchorTargetId("#"), null);
     assert.equal(extractPreviewAnchorTargetId("https://example.com"), null);
+  });
+
+  it("normalizeDisplaySettings and applyDisplaySettingsToDom preserve showInvisibles cleanly", () => {
+    assert.equal(normalizeDisplaySettings(null).showInvisibles, false);
+    assert.equal(normalizeDisplaySettings({ showInvisibles: "true" }).showInvisibles, false);
+    assert.equal(normalizeDisplaySettings({ showInvisibles: true }).showInvisibles, true);
+
+    const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    try {
+      const mockDoc = {
+        documentElement: { dataset: {} },
+        querySelector: () => null,
+      };
+      Object.defineProperty(globalThis, "document", { value: mockDoc, configurable: true, writable: true });
+      applyDisplaySettingsToDom({ theme: "dark", showInvisibles: true });
+      assert.equal(mockDoc.documentElement.dataset.showInvisibles, "true");
+      applyDisplaySettingsToDom({ theme: "light", showInvisibles: false });
+      assert.equal(mockDoc.documentElement.dataset.showInvisibles, "false");
+    } finally {
+      if (prevDoc) {
+        Object.defineProperty(globalThis, "document", prevDoc);
+      } else {
+        delete globalThis.document;
+      }
+    }
   });
 
   it("handlePreviewAnchorClick scrolls inside preview, auto-expands truncated previews, updates hash via replaceState, prevents broken/empty hash navigation, and skips modified clicks", () => {

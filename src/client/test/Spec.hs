@@ -303,7 +303,8 @@ import           TamaTsuzura.Client.FileTransfer
     , stripUtf8Bom
     )
 import           TamaTsuzura.Client.I18n
-    ( ShortcutUiMessages(..)
+    ( EditorToolsMessages(..)
+    , ShortcutUiMessages(..)
     , UiMessages(..)
     , VersionUiMessages(..)
     , WritingStatsMessages(..)
@@ -1972,6 +1973,7 @@ spec = do
                     , mdHelperCollapsed     = False
                     , extQuickBarMode       = ExtQuickBarAuto
                     , mobileToolbarPosition = ToolbarTop
+                    , showInvisibles        = False
                     }
                 compactCollapsed :: DisplaySettings
                 compactCollapsed = DisplaySettings
@@ -1981,6 +1983,7 @@ spec = do
                     , mdHelperCollapsed     = True
                     , extQuickBarMode       = ExtQuickBarAuto
                     , mobileToolbarPosition = ToolbarTop
+                    , showInvisibles        = False
                     }
             decodeDisplaySettingsJson (encodeDisplaySettingsJson darkLarge) `shouldBe` darkLarge
             decodeDisplaySettingsJson (encodeDisplaySettingsJson compactCollapsed) `shouldBe` compactCollapsed
@@ -2119,6 +2122,7 @@ spec = do
                         , mdHelperCollapsed     = collapsed
                         , extQuickBarMode       = extMode
                         , mobileToolbarPosition = tbPos
+                        , showInvisibles        = showInv
                         }
                     | tm        <- [ThemeSystem, ThemeLight, ThemeDark]
                     , fs        <- [FontSmall, FontMedium, FontLarge]
@@ -2126,6 +2130,7 @@ spec = do
                     , collapsed <- [False, True]
                     , extMode   <- [ExtQuickBarAuto, ExtQuickBarExpanded, ExtQuickBarCollapsed]
                     , tbPos     <- [ToolbarTop, ToolbarBottomRight, ToolbarBottomLeft]
+                    , showInv   <- [False, True]
                     ]
             mapM_
                 (\ ds -> decodeDisplaySettingsJson (encodeDisplaySettingsJson ds) `shouldBe` ds)
@@ -2138,6 +2143,7 @@ spec = do
                     , mdHelperCollapsed     = False
                     , extQuickBarMode       = ExtQuickBarAuto
                     , mobileToolbarPosition = ToolbarTop
+                    , showInvisibles        = False
                     }
 
             -- 2. Rendered View checks: adaptive labels, aria-label, role="status", helper toggle, and trashed read-only toolbar
@@ -14959,6 +14965,113 @@ spec = do
             (stNoDoc, _) <- runActionQueue env [CopyConvertedExport] authBase
             stNoDoc.exportModalOpen `shouldBe` False
             readIORef copiedRef `shouldReturn` []
+
+    describe "M47 Phase 1: Code folding commands and invisible whitespace visibility toggle" $ do
+        it "roundtrips showInvisibles in DisplaySettings, encodes fold/invisibles commands, persists toggle, guards fold commands, and renders UI controls" $ do
+            -- 1. DisplaySettings showInvisibles backward-compatible JSON codec
+            decodeDisplaySettingsJson "{}" `shouldBe` defaultDisplaySettings
+            defaultDisplaySettings.showInvisibles `shouldBe` False
+            let dsInvOn :: DisplaySettings
+                dsInvOn = defaultDisplaySettings { showInvisibles = True }
+            decodeDisplaySettingsJson (encodeDisplaySettingsJson dsInvOn) `shouldBe` dsInvOn
+            encodeDisplaySettingsJson dsInvOn `shouldSatisfy` Txt.isInfixOf "\"showInvisibles\":true"
+            decodeDisplaySettingsJson "{\"showInvisibles\":\"not-a-bool\"}" `shouldBe` defaultDisplaySettings
+
+            -- 2. EditorCommand JSON encoding for invisibles & fold commands
+            encodeEditorCommandJson (CmdSetShowInvisibles True)
+                `shouldBe` "{\"enabled\":true,\"type\":\"setShowInvisibles\"}"
+            encodeEditorCommandJson (CmdSetShowInvisibles False)
+                `shouldBe` "{\"enabled\":false,\"type\":\"setShowInvisibles\"}"
+            encodeEditorCommandJson CmdFoldAll `shouldBe` "{\"type\":\"foldAll\"}"
+            encodeEditorCommandJson CmdUnfoldAll `shouldBe` "{\"type\":\"unfoldAll\"}"
+
+            -- 3. App state updates, persistence, editor command dispatch, and format/mode guards
+            mdDoc <- mkSampleDocument "doc-m47-p1-md" "折りたたみ文書"
+            let plainDoc :: Document
+                plainDoc = Document
+                    { id        = mdDoc.id
+                    , title     = mdDoc.title
+                    , body      = mdDoc.body
+                    , format    = FormatPlainText
+                    , folder    = mdDoc.folder
+                    , tags      = mdDoc.tags
+                    , revision  = mdDoc.revision
+                    , createdAt = mdDoc.createdAt
+                    , updatedAt = mdDoc.updatedAt
+                    , deletedAt = mdDoc.deletedAt
+                    }
+            authBase <- mkAuthenticatedState
+            savedDsRef <- newIORef ([] :: [DisplaySettings])
+            (baseEnv, _, cmdsRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { saveDisplaySettings = \ ds -> modifyIORef' savedDsRef (<> [ds])
+                        }
+                    }
+
+            -- ClientPreferencesLoaded syncs showInvisibles to editor bridge immediately
+            (stLoaded, _) <- runActionQueue env [ClientPreferencesLoaded 540 dsInvOn] authBase
+            stLoaded.displaySettings.showInvisibles `shouldBe` True
+            readIORef cmdsRef `shouldReturn` [CmdSetShowInvisibles True]
+
+            -- SetShowInvisibles persists DisplaySettings and dispatches CmdSetShowInvisibles
+            writeIORef cmdsRef []
+            writeIORef savedDsRef []
+            let stMdOpen :: ClientState
+                stMdOpen = (applyDocumentCreated jaMessages (Right mdDoc) stLoaded)
+                    { displaySettingsOpen = True
+                    , toolbarMenuOpen     = True
+                    }
+            (stInvOff, _) <- runActionQueue env [SetShowInvisibles False] stMdOpen
+            stInvOff.displaySettings.showInvisibles `shouldBe` False
+            savedDs1 <- readIORef savedDsRef
+            map (.showInvisibles) savedDs1 `shouldBe` [False]
+            readIORef cmdsRef `shouldReturn` [CmdSetShowInvisibles False]
+
+            -- FoldAllEditor / UnfoldAllEditor dispatch on Markdown Edit/Split and close overflow menu
+            writeIORef cmdsRef []
+            (stFolded, _) <- runActionQueue env [FoldAllEditor, UnfoldAllEditor] stInvOff
+            stFolded.toolbarMenuOpen `shouldBe` False
+            readIORef cmdsRef `shouldReturn` [CmdFoldAll, CmdUnfoldAll]
+
+            -- Guarded in Preview mode, History/Extensions panels, narrow PaneList, no-doc, and PlainText documents
+            writeIORef cmdsRef []
+            (stPrev, _) <- runActionQueue env [FoldAllEditor, UnfoldAllEditor] (stInvOff { editorViewMode = ModePreview })
+            stPrev.toolbarMenuOpen `shouldBe` False
+            readIORef cmdsRef `shouldReturn` []
+
+            let stHistoryOpen :: ClientState
+                stHistoryOpen = stInvOff { revisionHistory = stInvOff.revisionHistory { isHistoryOpen = True } }
+                stExtOpen :: ClientState
+                stExtOpen = stInvOff { extensionsPanelOpen = True }
+                stNarrowList :: ClientState
+                stNarrowList = stInvOff { isNarrowViewport = True, mobilePane = PaneList }
+            forM_ [stHistoryOpen, stExtOpen, stNarrowList, authBase] $ \ guardedSt -> do
+                writeIORef cmdsRef []
+                (_, _) <- runActionQueue env [FoldAllEditor, UnfoldAllEditor] guardedSt
+                readIORef cmdsRef `shouldReturn` []
+
+            let stPlain :: ClientState
+                stPlain = applyDocumentCreated jaMessages (Right plainDoc) stInvOff
+            writeIORef cmdsRef []
+            (_, _) <- runActionQueue env [FoldAllEditor, UnfoldAllEditor] stPlain
+            readIORef cmdsRef `shouldReturn` []
+
+            -- 4. Rendered HTML includes invisible-char toggle in display bar and fold buttons only in Markdown Edit/Split
+            let mdHtml :: Text
+                mdHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stMdOpen (viewClient jaMessages stMdOpen)))
+            mdHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayInvisiblesLabel
+            mdHtml `shouldSatisfy` Txt.isInfixOf "tt-fold-all-btn"
+            mdHtml `shouldSatisfy` Txt.isInfixOf "tt-unfold-all-btn"
+            forM_ [stPlain, stPrev, stHistoryOpen, stExtOpen] $ \ hiddenSt -> do
+                let hiddenHtml :: Text
+                    hiddenHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () hiddenSt (viewClient jaMessages hiddenSt)))
+                hiddenHtml `shouldNotSatisfy` Txt.isInfixOf "tt-fold-all-btn"
+                hiddenHtml `shouldNotSatisfy` Txt.isInfixOf "tt-unfold-all-btn"
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

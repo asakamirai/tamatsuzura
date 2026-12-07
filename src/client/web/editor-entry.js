@@ -1,6 +1,9 @@
 import { Annotation, Compartment, EditorState, Prec } from "@codemirror/state";
 import {
+  Decoration,
   EditorView,
+  ViewPlugin,
+  WidgetType,
   crosshairCursor,
   drawSelection,
   dropCursor,
@@ -31,10 +34,15 @@ import {
   LanguageSupport,
   StreamLanguage,
   bracketMatching,
+  codeFolding,
   ensureSyntaxTree,
+  foldAll,
+  foldGutter,
+  foldService,
   indentOnInput,
   syntaxHighlighting,
   syntaxTree,
+  unfoldAll,
 } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import {
@@ -44,6 +52,12 @@ import {
   markdownLanguage,
 } from "@codemirror/lang-markdown";
 import { buildCodeLanguageDescriptions } from "./code-languages.js";
+import {
+  MAX_INVISIBLE_DECORATIONS,
+  buildMarkdownFoldIndex,
+  collectInvisibleRangesForLine,
+  computeMarkdownFoldRange,
+} from "./editor-extensions.js";
 import {
   SearchQuery,
   closeSearchPanel,
@@ -153,6 +167,156 @@ function buildInitialSelection(doc, payload) {
 }
 
 const docCodePointCache = new WeakMap();
+const docFoldIndexCache = new WeakMap();
+
+function getMarkdownFoldIndex(doc) {
+  if (!doc) {
+    return null;
+  }
+  const cached = docFoldIndexCache.get(doc);
+  if (cached) {
+    return cached;
+  }
+  const idx = buildMarkdownFoldIndex(doc);
+  docFoldIndexCache.set(doc, idx);
+  return idx;
+}
+
+const markdownFoldService = foldService.of((state, lineStart) => {
+  const doc = state.doc;
+  const lineNum = doc.lineAt(lineStart).number;
+  const idx = getMarkdownFoldIndex(doc);
+  return computeMarkdownFoldRange(doc, lineNum, idx);
+});
+
+function buildFoldingExt(format) {
+  if (format !== "markdown") {
+    return [];
+  }
+  return [
+    codeFolding({
+      placeholderDOM(view, onclick) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cm-foldPlaceholder tt-fold-placeholder";
+        btn.dataset.keepEditorFocus = "true";
+        btn.textContent = "…";
+        btn.setAttribute("aria-label", "折りたたまれた内容を展開");
+        btn.setAttribute("title", "クリックして展開");
+        btn.addEventListener("click", (event) => {
+          onclick(event);
+          if (view && typeof view.focus === "function") {
+            view.focus();
+          }
+        });
+        return btn;
+      },
+    }),
+    foldGutter({
+      markerDOM(open) {
+        const el = document.createElement("span");
+        el.className = open ? "tt-fold-marker tt-fold-marker-open" : "tt-fold-marker tt-fold-marker-closed";
+        el.textContent = open ? "▾" : "▸";
+        el.setAttribute("role", "button");
+        el.setAttribute("aria-label", open ? "セクションを折りたたむ" : "セクションを展開する");
+        el.setAttribute("title", open ? "折りたたむ" : "展開する");
+        return el;
+      },
+    }),
+    Prec.high(markdownFoldService),
+  ];
+}
+
+class NewlineMarkerWidget extends WidgetType {
+  toDOM() {
+    const span = document.createElement("span");
+    span.className = "tt-inv-newline";
+    span.textContent = "↵";
+    span.setAttribute("aria-hidden", "true");
+    return span;
+  }
+
+  eq(other) {
+    return other instanceof NewlineMarkerWidget;
+  }
+
+  ignoreEvent() {
+    return true;
+  }
+}
+
+const newlineMarkerWidget = new NewlineMarkerWidget();
+const invMarkSpace = Decoration.mark({ class: "tt-inv-space" });
+const invMarkSpaceTrailing = Decoration.mark({ class: "tt-inv-space tt-inv-trailing" });
+const invMarkTab = Decoration.mark({ class: "tt-inv-tab" });
+const invMarkTabTrailing = Decoration.mark({ class: "tt-inv-tab tt-inv-trailing" });
+const invMarkFullwidth = Decoration.mark({ class: "tt-inv-fullwidth-space" });
+const invMarkFullwidthTrailing = Decoration.mark({ class: "tt-inv-fullwidth-space tt-inv-trailing" });
+const invWidgetNewline = Decoration.widget({ widget: newlineMarkerWidget, side: 1 });
+
+function buildInvisibleDecorations(view) {
+  const doc = view.state.doc;
+  const viewportTo = view.viewport ? view.viewport.to : doc.length;
+  const ranges = [];
+  let budget = MAX_INVISIBLE_DECORATIONS;
+  for (const visible of view.visibleRanges) {
+    if (budget <= 0) {
+      break;
+    }
+    let pos = visible.from;
+    while (pos <= visible.to && budget > 0) {
+      const line = doc.lineAt(pos);
+      const sliceFrom = Math.max(line.from, visible.from);
+      const sliceTo = Math.min(line.to, visible.to);
+      // Suppress the line-end marker when a fold starts right at line.to (visible.to === line.to < viewportTo)
+      // so folded lines do not render a stray "↵" before the "[…]" placeholder.
+      const includeNewline = !(visible.to === line.to && line.to < viewportTo);
+      const res = collectInvisibleRangesForLine(line.text, line.from, line.number >= doc.lines, {
+        sliceFrom,
+        sliceTo,
+        includeNewline,
+        maxItems: budget,
+      });
+      budget = res.remainingBudget;
+      for (const item of res.items) {
+        if (item.kind === "newline") {
+          ranges.push(invWidgetNewline.range(item.from));
+        } else if (item.kind === "space") {
+          ranges.push((item.trailing ? invMarkSpaceTrailing : invMarkSpace).range(item.from, item.to));
+        } else if (item.kind === "tab") {
+          ranges.push((item.trailing ? invMarkTabTrailing : invMarkTab).range(item.from, item.to));
+        } else if (item.kind === "fullwidth") {
+          ranges.push((item.trailing ? invMarkFullwidthTrailing : invMarkFullwidth).range(item.from, item.to));
+        }
+      }
+      if (line.to >= visible.to || line.number >= doc.lines) {
+        break;
+      }
+      pos = line.to + 1;
+    }
+  }
+  return Decoration.set(ranges, true);
+}
+
+const invisiblesViewPlugin = ViewPlugin.fromClass(
+  class {
+    constructor(view) {
+      this.decorations = buildInvisibleDecorations(view);
+    }
+    update(update) {
+      if (update.docChanged || update.viewportChanged) {
+        this.decorations = buildInvisibleDecorations(update.view);
+      }
+    }
+  },
+  {
+    decorations: (plugin) => plugin.decorations,
+  }
+);
+
+function buildInvisiblesExt(enabled) {
+  return enabled ? invisiblesViewPlugin : [];
+}
 
 function countCodePointsInDoc(doc) {
   if (!doc) {
@@ -488,10 +652,14 @@ class TamaTsuzuraEditorManager {
     this.cleanupScrollListeners = null;
 
     this.languageCompartment = new Compartment();
+    this.foldingCompartment = new Compartment();
+    this.invisiblesCompartment = new Compartment();
     this.readOnlyCompartment = new Compartment();
     this.editableCompartment = new Compartment();
     this.placeholderCompartment = new Compartment();
     this.shortcutGuardCompartment = new Compartment();
+    this.hasExplicitShowInvisibles = false;
+    this.showInvisibles = false;
     this.shortcutDispatchMap = buildDispatchMap(buildDefaultShortcutBindings(isMacPlatform));
     this.activeGuardKeys = buildDefaultGuardKeys(isMacPlatform);
     this.isRecordingShortcut = false;
@@ -1895,6 +2063,8 @@ class TamaTsuzuraEditorManager {
       }),
       editorTheme,
       this.languageCompartment.of(langExt),
+      this.foldingCompartment.of(buildFoldingExt(format)),
+      this.invisiblesCompartment.of(buildInvisiblesExt(this.showInvisibles)),
       this.readOnlyCompartment.of(EditorState.readOnly.of(Boolean(readOnly))),
       this.editableCompartment.of(EditorView.editable.of(!readOnly)),
       this.placeholderCompartment.of(placeholderText ? placeholder(placeholderText) : []),
@@ -1917,6 +2087,15 @@ class TamaTsuzuraEditorManager {
     hostElement.textContent = "";
     hostElement.appendChild(container);
     this.hostElement = hostElement;
+
+    if (
+      !this.hasExplicitShowInvisibles &&
+      typeof document !== "undefined" &&
+      document.documentElement &&
+      document.documentElement.dataset
+    ) {
+      this.showInvisibles = document.documentElement.dataset.showInvisibles === "true";
+    }
 
     const initial = this.pendingSync || {
       docId: this.currentDocId || "",
@@ -1989,6 +2168,7 @@ class TamaTsuzuraEditorManager {
             this.placeholderCompartment.reconfigure(
               this.currentPlaceholder ? placeholder(this.currentPlaceholder) : []
             ),
+            this.invisiblesCompartment.reconfigure(buildInvisiblesExt(this.showInvisibles)),
           ],
         });
       } finally {
@@ -2241,6 +2421,9 @@ class TamaTsuzuraEditorManager {
     if (this.currentFormat !== payload.format) {
       effects.push(
         this.languageCompartment.reconfigure(buildMarkdownLanguageExt(payload.format))
+      );
+      effects.push(
+        this.foldingCompartment.reconfigure(buildFoldingExt(payload.format))
       );
       this.currentFormat = payload.format;
     }
@@ -3492,6 +3675,34 @@ class TamaTsuzuraEditorManager {
         break;
       case "macroCancelReplay":
         this.cancelMacroReplay(true);
+        break;
+      case "setShowInvisibles": {
+        this.hasExplicitShowInvisibles = true;
+        const nextEnabled = Boolean(cmd.enabled);
+        if (this.showInvisibles !== nextEnabled) {
+          this.showInvisibles = nextEnabled;
+          if (this.view) {
+            this.isApplyingRemote = true;
+            try {
+              this.view.dispatch({
+                effects: this.invisiblesCompartment.reconfigure(buildInvisiblesExt(this.showInvisibles)),
+              });
+            } finally {
+              this.isApplyingRemote = false;
+            }
+          }
+        }
+        break;
+      }
+      case "foldAll":
+        if (this.view && this.currentFormat === "markdown") {
+          foldAll(this.view);
+        }
+        break;
+      case "unfoldAll":
+        if (this.view) {
+          unfoldAll(this.view);
+        }
         break;
       default:
         console.warn("[tamatsuzura] Unknown editor command:", cmd.type);

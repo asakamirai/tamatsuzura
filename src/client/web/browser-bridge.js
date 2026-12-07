@@ -164,7 +164,8 @@ function normalizeDisplaySettings(raw) {
   const mobileToolbarPosition = raw && (raw.mobileToolbarPosition === "top" || raw.mobileToolbarPosition === "bottom-right" || raw.mobileToolbarPosition === "bottom-left")
     ? raw.mobileToolbarPosition
     : "top";
-  return { theme, fontSize, layoutDensity, mdHelperCollapsed, extQuickBarMode, mobileToolbarPosition };
+  const showInvisibles = Boolean(raw && raw.showInvisibles === true);
+  return { theme, fontSize, layoutDensity, mdHelperCollapsed, extQuickBarMode, mobileToolbarPosition, showInvisibles };
 }
 
 function applyDisplaySettingsToDom(settings) {
@@ -177,6 +178,7 @@ function applyDisplaySettingsToDom(settings) {
   document.documentElement.dataset.fontSize = normalized.fontSize;
   document.documentElement.dataset.layoutDensity = normalized.layoutDensity;
   document.documentElement.dataset.mobileToolbar = normalized.mobileToolbarPosition;
+  document.documentElement.dataset.showInvisibles = normalized.showInvisibles ? "true" : "false";
   updateThemeColorMeta(normalized.theme);
 }
 
@@ -3786,6 +3788,7 @@ export {
   TamaTsuzuraOfflineStoreBridge,
   TamaTsuzuraToastBridge,
   USER_EXT_PREFS_STORE,
+  applyDisplaySettingsToDom,
   checkServiceWorkerUpdateObject,
   classifyDocumentLinkClick,
   compositeDocKey,
@@ -3793,6 +3796,7 @@ export {
   handleDocumentListLinkClick,
   handlePreviewAnchorClick,
   normalizeCompositeStoreRecord,
+  normalizeDisplaySettings,
   openTamatsuzuraDb,
   readClientBuildInfoObject,
   readServiceWorkerStatusObject,

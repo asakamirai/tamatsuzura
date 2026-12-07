@@ -708,7 +708,7 @@ instance FromJSON MobileToolbarPosition where
         "bottom-left"  -> pure ToolbarBottomLeft
         _              -> pure ToolbarTop
 
--- | ブラウザ単位で永続化する表示設定 (テーマ・エディタ文字サイズ・レイアウト密度・補助バー開閉・拡張クイックバー表示・スマホ操作バー配置)。
+-- | ブラウザ単位で永続化する表示設定 (テーマ・エディタ文字サイズ・レイアウト密度・補助バー開閉・拡張クイックバー表示・スマホ操作バー配置・不可視文字可視化)。
 data DisplaySettings = DisplaySettings
     { theme                 :: !ThemeMode
       -- ^ 配色テーマ
@@ -722,9 +722,11 @@ data DisplaySettings = DisplaySettings
       -- ^ エディタ下段の拡張クイックバー表示モード (自動／展開／折りたたみ)
     , mobileToolbarPosition :: !MobileToolbarPosition
       -- ^ スマートフォン狭幅向けエディタ操作バーの配置 (上部／下部・右手／下部・左手)
+    , showInvisibles        :: !Bool
+      -- ^ エディタ内の不可視文字（全角・半角スペース・タブ・行末空白・改行）を可視化するか
     } deriving (Eq, Show)
 
--- | 既定の表示設定 (システム追従・標準文字サイズ・自動レイアウト密度・補助バー展開・拡張クイックバー自動・操作バー上部)。
+-- | 既定の表示設定 (システム追従・標準文字サイズ・自動レイアウト密度・補助バー展開・拡張クイックバー自動・操作バー上部・不可視文字非表示)。
 defaultDisplaySettings :: DisplaySettings
 defaultDisplaySettings = DisplaySettings
     { theme                 = ThemeSystem
@@ -733,6 +735,7 @@ defaultDisplaySettings = DisplaySettings
     , mdHelperCollapsed     = False
     , extQuickBarMode       = ExtQuickBarAuto
     , mobileToolbarPosition = ToolbarTop
+    , showInvisibles        = False
     }
 
 instance ToJSON DisplaySettings where
@@ -743,6 +746,7 @@ instance ToJSON DisplaySettings where
         , "mdHelperCollapsed"     Aeson..= ds.mdHelperCollapsed
         , "extQuickBarMode"       Aeson..= ds.extQuickBarMode
         , "mobileToolbarPosition" Aeson..= ds.mobileToolbarPosition
+        , "showInvisibles"        Aeson..= ds.showInvisibles
         ]
 
 instance FromJSON DisplaySettings where
@@ -754,6 +758,7 @@ instance FromJSON DisplaySettings where
             <*> obj Aeson..:? "mdHelperCollapsed"     Aeson..!= False
             <*> obj Aeson..:? "extQuickBarMode"       Aeson..!= ExtQuickBarAuto
             <*> obj Aeson..:? "mobileToolbarPosition" Aeson..!= ToolbarTop
+            <*> obj Aeson..:? "showInvisibles"        Aeson..!= False
 
 -- | 'DisplaySettings' を JSON 文字列へエンコードする。
 encodeDisplaySettingsJson :: DisplaySettings -> Text
@@ -1797,7 +1802,7 @@ foreign import javascript unsafe
     jsGetTimezoneOffsetMinutes :: IO Int
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top' })"
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false })"
     jsLoadDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe

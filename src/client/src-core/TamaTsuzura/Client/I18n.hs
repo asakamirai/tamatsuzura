@@ -9,6 +9,7 @@ module TamaTsuzura.Client.I18n
     , VersionUiMessages(..)
     , MacroUiMessages(..)
     , WritingStatsMessages(..)
+    , EditorToolsMessages(..)
     , jaMessages
     , formatDocumentFormat
     , formatExtensionCategory
@@ -1197,6 +1198,8 @@ data UiMessages = UiMessages
       -- ^ キーボードマクロ録画・再生・スロット管理 UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     , writingStatsUi                 :: !WritingStatsMessages
       -- ^ 執筆統計ポップオーバー・選択文字数・目標進捗 UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
+    , editorToolsUi                  :: !EditorToolsMessages
+      -- ^ 不可視文字可視化・コード折りたたみ・アウトライン UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     } deriving (Eq, Show)
 
 -- | バージョン情報・デプロイ更新日時・Service Worker 稼働状態モーダル用の独立文言レコード。
@@ -1529,6 +1532,25 @@ data WritingStatsMessages = WritingStatsMessages
       -- ^ 目標文字数達成バッジ文言
     , statsGoalBasisNote         :: !Text
       -- ^ 進捗率の算出基準注記
+    } deriving (Eq, Show)
+
+-- | 不可視文字可視化・コード折りたたみ・ライブアウトライン UI 用の独立文言レコード。
+-- 巨大な 'UiMessages' へ直接フィールドを増やすことによる GHC Wasm バイナリ肥大化を避けるため分離している。
+data EditorToolsMessages = EditorToolsMessages
+    { displayInvisiblesLabel :: !Text
+      -- ^ 表示設定バーの不可視文字グループラベル
+    , displayInvisiblesOff   :: !Text
+      -- ^ 不可視文字非表示ボタンラベル
+    , displayInvisiblesOn    :: !Text
+      -- ^ 不可視文字可視化ボタンラベル
+    , actionFoldAll          :: !Text
+      -- ^ すべて折りたたむボタンの簡潔ラベル
+    , actionFoldAllTitle     :: !Text
+      -- ^ すべて折りたたむボタンのツールチップ
+    , actionUnfoldAll        :: !Text
+      -- ^ すべて展開ボタンの簡潔ラベル
+    , actionUnfoldAllTitle   :: !Text
+      -- ^ すべて展開ボタンのツールチップ
     } deriving (Eq, Show)
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -2265,6 +2287,15 @@ jaMessages = UiMessages
         , statsGoalInvalidError      = "目標文字数は 1〜10,000,000 の整数で入力してください。"
         , statsGoalAchieved          = "達成"
         , statsGoalBasisNote         = "本文文字数（ルビ・傍点記号除く）基準"
+        }
+    , editorToolsUi = EditorToolsMessages
+        { displayInvisiblesLabel = "不可視文字"
+        , displayInvisiblesOff   = "非表示"
+        , displayInvisiblesOn    = "表示"
+        , actionFoldAll          = "全折畳"
+        , actionFoldAllTitle     = "見出し・コードブロックをすべて折りたたむ"
+        , actionUnfoldAll        = "全展開"
+        , actionUnfoldAllTitle   = "折りたたみをすべて展開する"
         }
     }
 

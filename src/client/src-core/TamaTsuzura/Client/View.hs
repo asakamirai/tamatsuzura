@@ -96,7 +96,8 @@ import           TamaTsuzura.Client.FileTransfer
     , ExportTarget(..)
     )
 import           TamaTsuzura.Client.I18n
-    ( MacroUiMessages(..)
+    ( EditorToolsMessages(..)
+    , MacroUiMessages(..)
     , ShortcutUiMessages(..)
     , UiMessages(..)
     , VersionUiMessages(..)
@@ -442,6 +443,13 @@ viewDisplaySettingsBar msgs ds =
                 , toolbarPosBtn ToolbarBottomLeft  msgs.displayToolbarBottomLeft  msgs.displayToolbarBottomLeftFull
                 ]
             ]
+        , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayInvisiblesLabel) ]
+            [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayInvisiblesLabel) ]
+            , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                [ invisiblesBtn False toolsUi.displayInvisiblesOff
+                , invisiblesBtn True  toolsUi.displayInvisiblesOn
+                ]
+            ]
         , H.div_ [ HP.class_ "tt-display-setting-group tt-display-version-group" ]
             [ H.button_
                 [ HP.type_ "button"
@@ -452,6 +460,9 @@ viewDisplaySettingsBar msgs ds =
             ]
         ]
   where
+    toolsUi :: EditorToolsMessages
+    toolsUi = msgs.editorToolsUi
+
     themeBtn :: ThemeMode -> Text -> View () () ClientState ClientAction
     themeBtn mode labelTxt =
         let active :: Bool
@@ -509,6 +520,20 @@ viewDisplaySettingsBar msgs ds =
                 , HE.onClick (SetMobileToolbarPosition pos)
                 ]
                 [ text (ms shortTxt) ]
+
+    invisiblesBtn :: Bool -> Text -> View () () ClientState ClientAction
+    invisiblesBtn enabled labelTxt =
+        let active :: Bool
+            active = ds.showInvisibles == enabled
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.aria_ "pressed" (if active then "true" else "false")
+                , HE.onClick (SetShowInvisibles enabled)
+                ]
+                [ text (ms labelTxt) ]
 
 -- | 標準表示用の通常ラベルとコンパクト表示用の短縮／記号ラベルを併置する。
 -- CSS メディアクエリおよび @data-layout-density@ だけで即座に切り替えるため両方を描画し、
@@ -1777,6 +1802,30 @@ viewEditorToolbar msgs state doc
                                 ]
                                 [ text (ms msgs.actionCommandPalette) ]
                           ]
+                            <> ( if state.draft.format == FormatMarkdown
+                                     && state.editorViewMode /= ModePreview
+                                     && not state.revisionHistory.isHistoryOpen
+                                     && not state.extensionsPanelOpen
+                                     then
+                                         [ H.button_
+                                             [ HP.type_ "button"
+                                             , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-fold-all-btn"
+                                             , HP.title_ (ms msgs.editorToolsUi.actionFoldAllTitle)
+                                             , textProp "data-keep-editor-focus" "true"
+                                             , HE.onClick FoldAllEditor
+                                             ]
+                                             [ text (ms msgs.editorToolsUi.actionFoldAll) ]
+                                         , H.button_
+                                             [ HP.type_ "button"
+                                             , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-unfold-all-btn"
+                                             , HP.title_ (ms msgs.editorToolsUi.actionUnfoldAllTitle)
+                                             , textProp "data-keep-editor-focus" "true"
+                                             , HE.onClick UnfoldAllEditor
+                                             ]
+                                             [ text (ms msgs.editorToolsUi.actionUnfoldAll) ]
+                                         ]
+                                     else []
+                               )
                             <> ( if not readOnly
                                      && state.draft.format == FormatPlainText
                                      && state.editorViewMode /= ModePreview
