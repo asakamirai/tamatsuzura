@@ -2093,6 +2093,39 @@ spec = do
             normalizeRubyText defaultRubyConvertOptions hostilePipes `shouldBe` hostilePipes
             normalizeRubyText defaultRubyConvertOptions denseRuby `shouldBe` Txt.replicate 1000 "漢《a》"
 
+            -- Unclosed '{' before ruby/bouten must not collide with RubyHalfPipeAozora's ASCII '|' into a new brace ruby
+            let halfPipeOpts :: RubyConvertOptions
+                halfPipeOpts = RubyConvertOptions RubyHalfPipeAozora BoutenToRubyDots False
+                halfPipeKeepOpts :: RubyConvertOptions
+                halfPipeKeepOpts = RubyConvertOptions RubyHalfPipeAozora BoutenKeepKakuyomu False
+                openBraceCollision :: Text
+                openBraceCollision = "{a｜1字漢}}《}｜》"
+                openBraceChained :: Text
+                openBraceChained = "{a｜漢《かん》｜次}《つぎ》"
+            normalizeRubyText halfPipeOpts openBraceCollision `shouldBe` openBraceCollision
+            normalizeRubyText halfPipeOpts openBraceChained `shouldBe` openBraceChained
+            -- BoutenToRubyDots under openBrace falls back to fullwidth '｜' to preserve emphasis without colliding with '{'
+            normalizeRubyText halfPipeOpts "{a《《漢》》}" `shouldBe` "{a｜漢《・》}"
+            normalizeRubyText halfPipeOpts (normalizeRubyText halfPipeOpts "{a《《漢》》}") `shouldBe` "{a｜漢《・》}"
+            -- Bouten containing '{' or '}' tracks token-aware openBrace without leaking '{' from formatted ruby tokens
+            normalizeRubyText halfPipeOpts "《《{》》｜漢《かん》" `shouldBe` "|{《・》|漢《かん》"
+            normalizeRubyText halfPipeOpts (normalizeRubyText halfPipeOpts "《《{》》｜漢《かん》") `shouldBe` "|{《・》|漢《かん》"
+            normalizeRubyText halfPipeOpts "{a《《b}c{》》｜漢《かん》" `shouldBe` "{a｜b《・》｜}《・》|c《・》|{《・》|漢《かん》"
+            normalizeRubyText halfPipeOpts (normalizeRubyText halfPipeOpts "{a《《b}c{》》｜漢《かん》") `shouldBe` "{a｜b《・》｜}《・》|c《・》|{《・》|漢《かん》"
+            normalizeRubyText halfPipeKeepOpts "《《{》》｜漢《かん》" `shouldBe` "《《{》》|漢《かん》"
+            -- Escaped '\{' must not trigger openBrace suppression
+            normalizeRubyText halfPipeOpts "\\{《《漢》》}" `shouldBe` "\\{|漢《・》}"
+            normalizeRubyText halfPipeOpts "\\{｜漢《かん》}" `shouldBe` "\\{|漢《かん》}"
+            -- openBrace reset paths: '}', inline code, ASCII '|', escaped '\}', and '}' across 256-char flush boundary
+            normalizeRubyText halfPipeOpts "{a}｜漢《かん》" `shouldBe` "{a}|漢《かん》"
+            normalizeRubyText halfPipeOpts "{a`x`｜漢《かん》" `shouldBe` "{a`x`|漢《かん》"
+            normalizeRubyText halfPipeOpts "{a|b｜漢《かん》" `shouldBe` "{a|b|漢《かん》"
+            normalizeRubyText halfPipeOpts "{a\\}｜漢《かん》" `shouldBe` "{a\\}|漢《かん》"
+            let flushedBraceReset :: Text
+                flushedBraceReset = "{" <> Txt.replicate 210 "a" <> "}" <> Txt.replicate 80 "b" <> "｜漢《かん》"
+            normalizeRubyText halfPipeOpts flushedBraceReset
+                `shouldBe` ("{" <> Txt.replicate 210 "a" <> "}" <> Txt.replicate 80 "b" <> "|漢《かん》")
+
         it "satisfies strict idempotency for normalizeRubyText across all RubyStyle, BoutenConvertMode, and backslash-escape combinations (QuickCheck)" $
             forAll (listOf (elements ("漢字々あa 1｜|《》{}\\_`*\n" :: [Char]))) $ \ rawChars ->
                 let txt :: Text
