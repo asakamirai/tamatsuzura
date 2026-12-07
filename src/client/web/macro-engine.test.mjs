@@ -11,6 +11,7 @@ import {
   computeMinimalDocChange,
   createReplaySnapshot,
   evaluateReplayContinuation,
+  findLastMatchBefore,
   mapKeyEventToEditorCommand,
   normalizeMacroStep,
   normalizeMacroSteps,
@@ -414,6 +415,8 @@ test("mapKeyEventToEditorCommand maps standard navigation/deletion/editing keys 
   assert.equal(mapKeyEventToEditorCommand({ key: "Enter" }, false), "insertNewlineAndIndent");
   assert.equal(mapKeyEventToEditorCommand({ key: "Tab", shiftKey: true }, false), "indentLess");
   assert.equal(mapKeyEventToEditorCommand({ key: "a", ctrlKey: true }, false), "selectAll");
+  assert.equal(mapKeyEventToEditorCommand({ key: "K", ctrlKey: true, shiftKey: true }, false), "deleteLine");
+  assert.equal(mapKeyEventToEditorCommand({ key: "k", metaKey: true, shiftKey: true }, true), "deleteLine");
   assert.equal(mapKeyEventToEditorCommand({ key: "k", ctrlKey: true }, true), "deleteToLineEnd");
   assert.equal(mapKeyEventToEditorCommand({ key: "PageDown" }, false), "cursorPageDown");
   assert.equal(mapKeyEventToEditorCommand({ key: "PageUp", shiftKey: true }, false), "selectPageUp");
@@ -519,14 +522,48 @@ test("applyEditorCommandToDoc handles all 42 whitelisted commands deterministica
     insert: "",
   });
 
-  // Japanese + ASCII word movement
-  const jpDoc = makeMockDoc("漢字ひらがな abc");
+  // Japanese + ASCII + surrogate-pair CJK Ext B word movement (aligned with CodeMirror charCategorizer)
+  const jpDoc = makeMockDoc("𠮷野ひらがな。abc");
+  // "𠮷" (2) + "野" (1) + "ひらがな" (4) = 7 UTF-16 code units before "。"
   assert.equal(
     applyEditorCommandToDoc(jpDoc, { main: { anchor: 0, head: 0 } }, "cursorGroupRight").selection.head,
-    2
-  );
-  assert.equal(
-    applyEditorCommandToDoc(jpDoc, { main: { anchor: 10, head: 10 } }, "cursorGroupLeft").selection.head,
     7
   );
+  assert.equal(
+    applyEditorCommandToDoc(jpDoc, { main: { anchor: 7, head: 7 } }, "cursorGroupRight").selection.head,
+    8
+  );
+  assert.equal(
+    applyEditorCommandToDoc(jpDoc, { main: { anchor: 11, head: 11 } }, "cursorGroupLeft").selection.head,
+    8
+  );
+  assert.equal(
+    applyEditorCommandToDoc(jpDoc, { main: { anchor: 7, head: 7 } }, "cursorGroupLeft").selection.head,
+    0
+  );
+});
+
+test("findLastMatchBefore locates the closest preceding match beyond 10,000 matches without truncation", () => {
+  const count = 10050;
+  const text = "a\n".repeat(count);
+  const doc = makeMockDoc(text);
+  const scanRange = (start, end) => {
+    let last = null;
+    let idx = text.indexOf("a", start);
+    while (idx !== -1 && idx + 1 <= end) {
+      last = { from: idx, to: idx + 1 };
+      idx = text.indexOf("a", idx + 1);
+    }
+    return last;
+  };
+  const lastBeforeEnd = findLastMatchBefore(doc, text.length, scanRange, 512);
+  assert.deepEqual(lastBeforeEnd, { from: (count - 1) * 2, to: (count - 1) * 2 + 1 });
+
+  // Match strictly at the very start of the document is still found after window expansion
+  const earlyDoc = makeMockDoc("TARGET" + "x\n".repeat(1000));
+  const scanTarget = (start, end) => {
+    const idx = earlyDoc.toString().indexOf("TARGET", start);
+    return idx !== -1 && idx + 6 <= end ? { from: idx, to: idx + 6 } : null;
+  };
+  assert.deepEqual(findLastMatchBefore(earlyDoc, earlyDoc.length, scanTarget, 256), { from: 0, to: 6 });
 });

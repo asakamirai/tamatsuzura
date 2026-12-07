@@ -5053,14 +5053,17 @@ syncPreviewCache state
     rawBody :: Text
     rawBody = toText state.draft.body
 
-canRunMarkdownHelper :: ClientState -> Bool
-canRunMarkdownHelper st =
+canRunEditableHelper :: ClientState -> Bool
+canRunEditableHelper st =
     maybe False (not . isTrashed) st.selectedDocument
         && isEditorPaneVisible st
-        && st.draft.format == FormatMarkdown
         && st.editorViewMode /= ModePreview
         && not st.revisionHistory.isHistoryOpen
         && not st.extensionsPanelOpen
+
+canRunMarkdownHelper :: ClientState -> Bool
+canRunMarkdownHelper st =
+    canRunEditableHelper st && st.draft.format == FormatMarkdown
 
 isEditorPaneVisible :: ClientState -> Bool
 isEditorPaneVisible st = not (st.isNarrowViewport && st.mobilePane == PaneList)
@@ -5328,7 +5331,12 @@ updateClientCore env action = case action of
             io_ (env.sendEditorCmd (CmdInsertMarkdownSnippet prefix suffix isLinePrefix))
     ToggleInlineFormat kind -> do
         st <- get
-        when (canRunMarkdownHelper st) $
+        let allowed :: Bool
+            allowed = case kind of
+                InlineFmtBouten -> canRunEditableHelper st
+                _               -> canRunMarkdownHelper st
+        when allowed $ do
+            modify (\ s -> s { toolbarMenuOpen = False })
             io_ (env.sendEditorCmd (CmdToggleInlineFormat kind))
     SetHeadingLevel level -> do
         st <- get
@@ -5364,7 +5372,8 @@ updateClientCore env action = case action of
     ShortcutEditorAct op -> handleShortcutEditorOp op
     ApplyRubySnippet opener readOpen readClose -> do
         st <- get
-        when (canRunMarkdownHelper st) $
+        when (canRunEditableHelper st) $ do
+            modify (\ s -> s { toolbarMenuOpen = False })
             io_ (env.sendEditorCmd (CmdInsertRubySnippet opener readOpen readClose))
     EditorIndentMore -> do
         st <- get

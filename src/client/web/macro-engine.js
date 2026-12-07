@@ -710,6 +710,9 @@ export function mapKeyEventToEditorCommand(event, isMacPlatform) {
   if ((key === "a" || key === "A") && docMod && !shift) {
     return "selectAll";
   }
+  if ((key === "k" || key === "K") && docMod && shift) {
+    return "deleteLine";
+  }
   // macOS Emacs-style Ctrl bindings supported natively by CodeMirror defaultKeymap
   if (isMacPlatform && ctrl && !meta && !alt) {
     const lower = key.toLowerCase();
@@ -765,17 +768,41 @@ function classifyWordChar(ch) {
   if (!ch || /\s/.test(ch)) {
     return 0; // whitespace
   }
-  if (/[\w]/.test(ch)) {
-    return 1; // ASCII word
+  // Match CodeMirror 6 EditorState.charCategorizer: ASCII word characters and Unicode letters/numbers
+  // (including hiragana, katakana, prolonged sound mark, BMP kanji, and surrogate-pair CJK Ext B-I)
+  // belong to the same Word category so virtual macro replay matches live Ctrl/Option+Arrow stops.
+  if (/[\p{L}\p{N}_]/u.test(ch)) {
+    return 1; // word
   }
-  const code = ch.charCodeAt(0);
-  if ((code >= 0x3040 && code <= 0x309f) || (code >= 0x30a0 && code <= 0x30ff)) {
-    return 2; // kana
+  return 2; // punctuation / other
+}
+
+// Find the closest match strictly ending at or before beforeOffset by scanning backwards
+// in expanding line-aligned windows. Avoids truncating at a forward match-count cap when
+// more than 10,000 matches precede the cursor in large documents.
+export function findLastMatchBefore(doc, beforeOffset, scanRangeFn, initialWindow = 65536) {
+  if (!doc || typeof scanRangeFn !== "function" || !Number.isFinite(beforeOffset) || beforeOffset <= 0) {
+    return null;
   }
-  if ((code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3400 && code <= 0x4dbf)) {
-    return 3; // kanji
+  const limitOffset = Math.min(doc.length, Math.max(0, Math.round(beforeOffset)));
+  if (limitOffset <= 0) {
+    return null;
   }
-  return 4; // punctuation / other
+  let windowSize = Number.isFinite(initialWindow) ? Math.max(256, Math.round(initialWindow)) : 65536;
+  while (true) {
+    let start = Math.max(0, limitOffset - windowSize);
+    if (start > 0 && typeof doc.lineAt === "function") {
+      start = doc.lineAt(start).from;
+    }
+    const match = scanRangeFn(start, limitOffset);
+    if (match && (start === 0 || match.from > start)) {
+      return match;
+    }
+    if (start === 0) {
+      return match || null;
+    }
+    windowSize *= 4;
+  }
 }
 
 function moveGroupLeftPos(doc, pos) {

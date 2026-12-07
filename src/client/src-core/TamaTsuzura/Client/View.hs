@@ -1749,7 +1749,31 @@ viewEditorToolbar msgs state doc
                                 , HE.onClick ToggleCommandPalette
                                 ]
                                 [ text (ms msgs.actionCommandPalette) ]
-                          , H.button_
+                          ]
+                            <> ( if not readOnly
+                                     && state.draft.format == FormatPlainText
+                                     && state.editorViewMode /= ModePreview
+                                     && not state.revisionHistory.isHistoryOpen
+                                     && not state.extensionsPanelOpen
+                                     then
+                                         [ H.button_
+                                             [ HP.type_ "button"
+                                             , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                             , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.mdHelperRuby ScRuby))
+                                             , HE.onClick (ApplyRubySnippet "｜" "《" "》")
+                                             ]
+                                             [ text (ms msgs.mdHelperRuby) ]
+                                         , H.button_
+                                             [ HP.type_ "button"
+                                             , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                             , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.mdHelperBouten ScBouten))
+                                             , HE.onClick (ToggleInlineFormat InlineFmtBouten)
+                                             ]
+                                             [ text (ms msgs.mdHelperBouten) ]
+                                         ]
+                                     else []
+                               )
+                            <> [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ (if state.macroUiState.macroRecording then "tt-btn tt-btn-danger-ghost tt-btn-compact" else "tt-btn tt-btn-secondary tt-btn-compact")
                                   , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts (if state.macroUiState.macroRecording then msgs.macroUi.actionStopRecord else msgs.macroUi.actionStartRecord) ScMacroToggleRecord))

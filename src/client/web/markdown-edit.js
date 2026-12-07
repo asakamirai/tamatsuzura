@@ -210,6 +210,103 @@ export function computeToggleInlineFormat(sliceText, relFrom, relTo, kind, baseO
   }
 
   // Non-empty selection: 3) Wrap with markers
+  const trimSpacesForMarker =
+    kind === "bold" || kind === "italic" || kind === "strikethrough";
+  if (trimSpacesForMarker) {
+    // CommonMark forbids leading/trailing Unicode whitespace (including fullwidth \u3000)
+    // inside emphasis delimiters and does not allow one emphasis span across blank lines.
+    const wsEdgeRe = /^([ \t\u3000\n]*)([\s\S]*?)([ \t\u3000\n]*)$/;
+    const isChunkWrapped = (core) => {
+      if (isStar) {
+        const innerLeft = countRightChar(core, 0, "*");
+        const innerRight = countLeftChar(core, core.length, "*");
+        if (kind === "bold") {
+          return innerLeft >= 2 && innerRight >= 2 && core.length >= 4 && !core.slice(2, -2).includes("**");
+        }
+        return innerLeft % 2 === 1 && innerRight % 2 === 1 && core.length >= 2 && !hasSingleStarDelimiter(core.slice(1, -1));
+      }
+      if (core.startsWith(open) && core.endsWith(close) && core.length >= open.length + close.length) {
+        const inner = core.slice(open.length, core.length - close.length);
+        return !inner.includes(open) && !inner.includes(close);
+      }
+      return false;
+    };
+
+    if (/\n[ \t\u3000]*\n/.test(selected)) {
+      const parts = selected.split(/(\n[ \t\u3000]*\n+)/);
+      const nonEmptyChunks = [];
+      for (let i = 0; i < parts.length; i += 2) {
+        const m = wsEdgeRe.exec(parts[i]);
+        if (m && m[2].length > 0) {
+          nonEmptyChunks.push(m[2]);
+        }
+      }
+      if (nonEmptyChunks.length >= 2) {
+        const allAlreadyWrapped = nonEmptyChunks.every(isChunkWrapped);
+        const rebuilt = parts
+          .map((part, idx) => {
+            if (idx % 2 === 1) {
+              return part;
+            }
+            const m = wsEdgeRe.exec(part);
+            if (!m || m[2].length === 0) {
+              return part;
+            }
+            const transformed = allAlreadyWrapped
+              ? m[2].slice(open.length, m[2].length - close.length)
+              : open + m[2] + close;
+            return m[1] + transformed + m[3];
+          })
+          .join("");
+        return {
+          changes: [
+            { from: baseOffset + from, to: baseOffset + to, insert: rebuilt },
+          ],
+          selection: mkSelection(baseOffset + from, baseOffset + from + rebuilt.length),
+        };
+      }
+    }
+    const wsMatch = wsEdgeRe.exec(selected);
+    const leadingWs = wsMatch ? wsMatch[1] : "";
+    const core = wsMatch ? wsMatch[2] : selected;
+    const trailingWs = wsMatch ? wsMatch[3] : "";
+    if (core.length === 0) {
+      return null;
+    }
+    if (leadingWs.length > 0 || trailingWs.length > 0) {
+      const coreFrom = from + leadingWs.length;
+      const coreTo = to - trailingWs.length;
+      if (isChunkWrapped(core)) {
+        const inner = core.slice(open.length, core.length - close.length);
+        return {
+          changes: [
+            {
+              from: baseOffset + coreFrom,
+              to: baseOffset + coreTo,
+              insert: inner,
+            },
+          ],
+          selection: mkSelection(
+            baseOffset + coreFrom,
+            baseOffset + coreFrom + inner.length,
+          ),
+        };
+      }
+      return {
+        changes: [
+          {
+            from: baseOffset + coreFrom,
+            to: baseOffset + coreTo,
+            insert: open + core + close,
+          },
+        ],
+        selection: mkSelection(
+          baseOffset + coreFrom + open.length,
+          baseOffset + coreFrom + open.length + core.length,
+        ),
+      };
+    }
+  }
   return {
     changes: [
       { from: baseOffset + from, to: baseOffset + to, insert: open + selected + close },
@@ -299,7 +396,7 @@ export function computeSetHeadingLevel(sliceText, relFrom, relTo, level, baseOff
   const parsed = [];
   for (let i = startIdx; i <= endIdx; i += 1) {
     const line = lines[i];
-    const match = /^([ \t]*)(#{1,6}[ \t]+)?(.*)$/.exec(line.text);
+    const match = /^([ \t]*)(#{1,6}(?:[ \t]+|$))?(.*)$/.exec(line.text);
     const indent = match ? match[1] : "";
     const marker = match && match[2] ? match[2] : "";
     const existingLevel = marker ? marker.trim().length : 0;
@@ -321,7 +418,7 @@ export function computeSetHeadingLevel(sliceText, relFrom, relTo, level, baseOff
 }
 
 function parseListLine(lineText) {
-  let match = /^([ \t]*)([-*+][ \t]+\[[ xX]\][ \t]+)(.*)$/.exec(lineText);
+  let match = /^([ \t]*)([-*+][ \t]+\[[ xX]\](?:[ \t]+|$))(.*)$/.exec(lineText);
   if (match) {
     return { indent: match[1], marker: match[2], kind: "checklist" };
   }
@@ -329,7 +426,7 @@ function parseListLine(lineText) {
   if (match) {
     return { indent: match[1], marker: match[2], kind: "bullet" };
   }
-  match = /^([ \t]*)(\d+\.[ \t]+)(.*)$/.exec(lineText);
+  match = /^([ \t]*)(\d+[.)][ \t]+)(.*)$/.exec(lineText);
   if (match) {
     return { indent: match[1], marker: match[2], kind: "ordered" };
   }

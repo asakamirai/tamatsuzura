@@ -188,6 +188,44 @@ describe("computeToggleInlineFormat", () => {
     assert.equal(revUnwrap.text, emojiDoc);
     assert.deepEqual(revUnwrap.selection, { anchor: 3, head: 1 });
   });
+
+  it("keeps leading/trailing spaces outside emphasis markers and wraps paragraphs separately across blank lines", () => {
+    const padded = "hello world ";
+    const wrapped = applyEditResult(padded, computeToggleInlineFormat(padded, 5, 12, "bold"));
+    assert.equal(wrapped.text, "hello **world** ");
+    assert.deepEqual(wrapped.selection, { anchor: 8, head: 13 });
+    const unwrapped = applyEditResult(
+      wrapped.text,
+      computeToggleInlineFormat(wrapped.text, wrapped.selection.anchor, wrapped.selection.head, "bold"),
+    );
+    assert.equal(unwrapped.text, padded);
+
+    // Whitespace-only selection returns null instead of generating invalid ** **
+    assert.equal(computeToggleInlineFormat("   ", 0, 3, "bold"), null);
+
+    // Multi-paragraph selection wraps each non-empty paragraph individually and unwraps symmetrically on second toggle
+    const multiPara = "first para\n\nsecond para";
+    const wrappedPara = applyEditResult(
+      multiPara,
+      computeToggleInlineFormat(multiPara, 0, multiPara.length, "italic"),
+    );
+    assert.equal(wrappedPara.text, "*first para*\n\n*second para*");
+    const unwrappedPara = applyEditResult(
+      wrappedPara.text,
+      computeToggleInlineFormat(wrappedPara.text, wrappedPara.selection.anchor, wrappedPara.selection.head, "italic"),
+    );
+    assert.equal(unwrappedPara.text, multiPara);
+
+    // Fullwidth Japanese space (\u3000) is kept outside markers and trailing blank line stays single-paragraph
+    const fwDoc = "\u3000吾輩は猫である\n\n";
+    const wrappedFw = applyEditResult(fwDoc, computeToggleInlineFormat(fwDoc, 0, fwDoc.length, "bold"));
+    assert.equal(wrappedFw.text, "\u3000**吾輩は猫である**\n\n");
+    const unwrappedFw = applyEditResult(
+      wrappedFw.text,
+      computeToggleInlineFormat(wrappedFw.text, wrappedFw.selection.anchor, wrappedFw.selection.head, "bold"),
+    );
+    assert.equal(unwrappedFw.text, fwDoc);
+  });
 });
 
 describe("computeSetHeadingLevel", () => {
@@ -241,6 +279,13 @@ describe("computeSetHeadingLevel", () => {
     const cleared = applyEditResult(toH2.text, computeSetHeadingLevel(slice2, slice2.length, 5, 0, baseOffset));
     assert.equal(cleared.text, "prefix\n  🎉Title");
     assert.deepEqual(cleared.selection, { anchor: baseOffset + 9, head: baseOffset + 2 });
+  });
+
+  it("recognizes empty headings without trailing space while ignoring hashtags", () => {
+    assert.equal(applyEditResult("###", computeSetHeadingLevel("###", 3, 3, 2)).text, "## ");
+    assert.equal(applyEditResult("###", computeSetHeadingLevel("###", 3, 3, 3)).text, "");
+    assert.equal(applyEditResult("###", computeSetHeadingLevel("###", 3, 3, 0)).text, "");
+    assert.equal(applyEditResult("#hashtag", computeSetHeadingLevel("#hashtag", 0, 0, 2)).text, "## #hashtag");
   });
 });
 
@@ -298,6 +343,16 @@ describe("computeToggleListFormat", () => {
     const revBullet = applyEditResult(fullDoc, computeToggleListFormat(slice, slice.length, 0, "bullet", baseOffset));
     assert.equal(revBullet.text, "intro\n- 🎉one\n- two");
     assert.deepEqual(revBullet.selection, { anchor: baseOffset + 13, head: baseOffset + 2 });
+  });
+
+  it("handles bare empty checklist items (- [ ]) and parenthesis ordered lists (1) )", () => {
+    // Bare "- [ ]" without trailing space is classified as checklist, not bullet
+    assert.equal(applyEditResult("- [ ]", computeToggleListFormat("- [ ]", 5, 5, "checklist")).text, "");
+    assert.equal(applyEditResult("- [x]", computeToggleListFormat("- [x]", 5, 5, "bullet")).text, "- ");
+
+    // "1) item" is recognized as ordered list and toggles off cleanly
+    assert.equal(applyEditResult("1) alpha\n2) beta", computeToggleListFormat("1) alpha\n2) beta", 0, 16, "ordered")).text, "alpha\nbeta");
+    assert.equal(applyEditResult("1) alpha", computeToggleListFormat("1) alpha", 0, 8, "bullet")).text, "- alpha");
   });
 });
 

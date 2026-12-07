@@ -70,7 +70,7 @@ export function isFastPathPlainKey(event) {
   );
 }
 
-function resolveKeyToken(event, altKey, shiftKey) {
+function resolveKeyToken(event, altKey, shiftKey, isMacPlatform) {
   const key = typeof event.key === "string" ? event.key : "";
   const code = typeof event.code === "string" ? event.code : "";
 
@@ -91,19 +91,43 @@ function resolveKeyToken(event, altKey, shiftKey) {
     return code;
   }
 
-  // Letters A..Z (prefer event.code to bypass macOS Option symbol substitution)
+  // Non-QWERTY layouts (Dvorak / Colemak / AZERTY / QWERTZ): respect logical ASCII event.key
+  // for letters and supported punctuation before falling back to physical event.code.
+  // On macOS with Option/Alt held, event.key is substituted with special symbols (π, ®, ∂, etc.),
+  // so macOS Option chords fall through to event.code while Win/Linux Mod+Alt+* stays layout-aware.
+  if ((!altKey || !isMacPlatform) && key.length === 1) {
+    const upper = key.toUpperCase();
+    if (upper >= "A" && upper <= "Z") {
+      return upper;
+    }
+    if (!shiftKey && key >= "0" && key <= "9") {
+      return key;
+    }
+    if (key === "/") {
+      return "/";
+    }
+    if (key === "." || key === ">") {
+      return ".";
+    }
+    if (key === "," || key === "<") {
+      return ",";
+    }
+  }
+
+  // Letters A..Z (use event.code when Alt/Option is held to bypass macOS Option symbol substitution,
+  // or when logical event.key is non-ASCII such as IME/non-Latin keyboard layers)
   const letterCode = CODE_LETTER_RE.exec(code);
   if (letterCode) {
     return letterCode[1];
   }
 
-  // Digits 0..9 (prefer event.code to bypass JIS/US Shift+Digit and macOS Option symbols)
+  // Digits 0..9 (prefer event.code for Shift+Digit and Alt+Digit across JIS/US/AZERTY layouts)
   const digitCode = CODE_DIGIT_RE.exec(code);
   if (digitCode) {
     return digitCode[1];
   }
 
-  // Punctuation with stable physical positions across JIS/US layouts
+  // Punctuation fallback by physical position (e.g. macOS Option+Slash/Period/Comma)
   if (code === "Slash" || key === "/") {
     return "/";
   }
@@ -149,7 +173,7 @@ export function normalizeKeyEvent(event, isMacPlatform) {
   const altKey = Boolean(event.altKey);
   const shiftKey = Boolean(event.shiftKey);
 
-  const token = resolveKeyToken(event, altKey, shiftKey);
+  const token = resolveKeyToken(event, altKey, shiftKey, isMacPlatform);
   if (!token) {
     return null;
   }

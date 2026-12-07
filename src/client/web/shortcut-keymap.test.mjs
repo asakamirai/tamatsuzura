@@ -101,6 +101,25 @@ test("normalizeKeyEvent handles function keys, punctuation, and synthetic events
   assert.equal(normalizeKeyEvent({ key: "Tab", code: "Tab" }, false), null);
 });
 
+test("normalizeKeyEvent respects logical ASCII event.key on non-QWERTY layouts including Win/Linux Mod+Alt+*", () => {
+  // Dvorak: logical "o" sits on physical KeyS — must resolve to Mod+O, never misfiring Mod+S (Save)
+  assert.equal(normalizeKeyEvent({ key: "o", code: "KeyS", ctrlKey: true }, false), "Mod+O");
+  assert.equal(normalizeKeyEvent({ key: "s", code: "Semicolon", ctrlKey: true }, false), "Mod+S");
+  // Dvorak Win/Linux Ctrl+Alt+R (key: "r", code: "KeyP") must resolve to Mod+Alt+R, not Mod+Alt+P
+  assert.equal(normalizeKeyEvent({ key: "r", code: "KeyP", ctrlKey: true, altKey: true }, false), "Mod+Alt+R");
+  // AZERTY: logical "z" sits on KeyW, logical "M" sits on Semicolon
+  assert.equal(normalizeKeyEvent({ key: "z", code: "KeyW", ctrlKey: true }, false), "Mod+Z");
+  assert.equal(
+    normalizeKeyEvent({ key: "M", code: "Semicolon", ctrlKey: true, altKey: true, shiftKey: true }, false),
+    "Mod+Alt+Shift+M"
+  );
+  // Dvorak punctuation: logical "." sits on physical KeyE, logical "/" sits on BracketLeft
+  assert.equal(normalizeKeyEvent({ key: ">", code: "KeyE", ctrlKey: true, shiftKey: true }, false), "Mod+Shift+.");
+  assert.equal(normalizeKeyEvent({ key: "/", code: "BracketLeft", ctrlKey: true }, false), "Mod+/");
+  // macOS Option symbol substitution still falls back to event.code when Alt is held
+  assert.equal(normalizeKeyEvent({ key: "\u00ae", code: "KeyR", metaKey: true, altKey: true }, true), "Mod+Alt+R");
+});
+
 test("isFastPathPlainKey and isModifierOnlyKey classify hot-path typing and recording keys", () => {
   assert.equal(isFastPathPlainKey({ key: "a", code: "KeyA", ctrlKey: false, metaKey: false, altKey: false }), true);
   assert.equal(isFastPathPlainKey({ key: "A", code: "KeyA", shiftKey: true, ctrlKey: false, metaKey: false, altKey: false }), true);

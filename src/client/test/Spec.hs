@@ -11045,13 +11045,43 @@ spec = do
                 , CmdInsertLink
                 ]
 
-            -- Guarded in plain text, ModePreview, and trashed read-only documents
+            -- Guarded in plain text (Markdown-only formats), ModePreview, and trashed read-only documents
             writeIORef cmdRef []
             _ <- runUpdateStep env (ToggleInlineFormat InlineFmtBold) (mdSt { draft = withDraftFormat FormatPlainText mdSt.draft })
             _ <- runUpdateStep env (SetHeadingLevel Heading1) (mdSt { editorViewMode = ModePreview })
             _ <- runUpdateStep env InsertLinkSnippet (mdSt { selectedDocument = Just (withDocDeletedAt (Just sampleUtcTime) docMd) })
             guardedCmds <- readIORef cmdRef
             guardedCmds `shouldBe` []
+
+            -- M45: Ruby and bouten helpers work in PlainText while still guarded in read-only trashed docs
+            writeIORef cmdRef []
+            let plainEditSt :: ClientState
+                plainEditSt = mdSt { draft = withDraftFormat FormatPlainText mdSt.draft, toolbarMenuOpen = True }
+            (plainAfter, _) <- runActionQueue env
+                [ ApplyRubySnippet "｜" "《" "》"
+                , ToggleInlineFormat InlineFmtBouten
+                ]
+                plainEditSt
+            plainAfter.toolbarMenuOpen `shouldBe` False
+            plainCmds <- readIORef cmdRef
+            plainCmds `shouldBe`
+                [ CmdInsertRubySnippet "｜" "《" "》"
+                , CmdToggleInlineFormat InlineFmtBouten
+                ]
+            let plainViewHtml :: Text
+                plainViewHtml =
+                    TxtEnc.decodeUtf8Lenient
+                        (LazyBS.toStrict (toHtmlWith () () plainEditSt (viewClient jaMessages plainEditSt)))
+            plainViewHtml `shouldSatisfy` Txt.isInfixOf ">ルビ</button>"
+            plainViewHtml `shouldSatisfy` Txt.isInfixOf ">傍点</button>"
+            writeIORef cmdRef []
+            _ <- runActionQueue env
+                [ ApplyRubySnippet "｜" "《" "》"
+                , ToggleInlineFormat InlineFmtBouten
+                ]
+                (plainEditSt { selectedDocument = Just (withDocDeletedAt (Just sampleUtcTime) docMd) })
+            readOnlyPlainCmds <- readIORef cmdRef
+            readOnlyPlainCmds `shouldBe` []
 
         it "toggles shortcuts help modal when authenticated (even with no document selected) and coordinates with other modals" $ do
             (env, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))

@@ -27,12 +27,23 @@ import {
 } from "@codemirror/commands";
 import {
   HighlightStyle,
+  LanguageDescription,
+  LanguageSupport,
+  StreamLanguage,
   bracketMatching,
+  ensureSyntaxTree,
   indentOnInput,
   syntaxHighlighting,
+  syntaxTree,
 } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
-import { markdown } from "@codemirror/lang-markdown";
+import {
+  deleteMarkupBackward,
+  insertNewlineContinueMarkup,
+  markdown,
+  markdownLanguage,
+} from "@codemirror/lang-markdown";
+import { buildCodeLanguageDescriptions } from "./code-languages.js";
 import {
   SearchQuery,
   closeSearchPanel,
@@ -76,12 +87,25 @@ import {
   computeMinimalDocChange,
   createReplaySnapshot,
   evaluateReplayContinuation,
+  findLastMatchBefore,
   mapKeyEventToEditorCommand,
   normalizeMacroStep,
   normalizeMacroSteps,
   snapshotFingerprint,
   utf8ByteLength,
 } from "./macro-engine.js";
+
+const CODE_LANGUAGES = buildCodeLanguageDescriptions(
+  StreamLanguage,
+  LanguageDescription,
+  LanguageSupport
+);
+
+function buildMarkdownLanguageExt(format) {
+  return format === "markdown"
+    ? markdown({ base: markdownLanguage, codeLanguages: CODE_LANGUAGES })
+    : [];
+}
 
 const autoCloseAnnotation = Annotation.define();
 const macroReplayAnnotation = Annotation.define();
@@ -346,7 +370,13 @@ function buildAutoCloseBracketsExtension(onRecordStep) {
 // independently of Miso's SearchPanelState.
 const filteredSearchKeymap = searchKeymap.filter((binding) => {
   const key = (binding.key || "").toLowerCase();
-  return key !== "escape" && key !== "mod-f" && key !== "f3" && key !== "mod-g";
+  return (
+    key !== "escape" &&
+    key !== "mod-f" &&
+    key !== "f3" &&
+    key !== "mod-g" &&
+    key !== "mod-alt-g"
+  );
 });
 
 // Exclude built-in CodeMirror bindings that overlap with TamaTsuzura's customizable
@@ -390,9 +420,10 @@ const cssVarHighlightStyle = HighlightStyle.define([
   { tag: tags.strikethrough, textDecoration: "line-through" },
   { tag: [tags.link, tags.url], color: "var(--tt-syn-link, #1f5f99)", textDecoration: "underline" },
   { tag: [tags.meta, tags.processingInstruction, tags.punctuation], color: "var(--tt-syn-meta, #5a6577)" },
-  { tag: [tags.keyword, tags.operatorKeyword], color: "var(--tt-syn-keyword, #7c2d8a)" },
-  { tag: [tags.string, tags.special(tags.string)], color: "var(--tt-syn-string, #9f1d2c)" },
-  { tag: [tags.number, tags.bool, tags.atom, tags.literal], color: "var(--tt-syn-literal, #146c43)" },
+  { tag: [tags.keyword, tags.operatorKeyword, tags.tagName], color: "var(--tt-syn-keyword, #7c2d8a)" },
+  { tag: [tags.propertyName, tags.attributeName, tags.typeName, tags.className], color: "var(--tt-syn-heading, #174b7a)" },
+  { tag: [tags.string, tags.special(tags.string), tags.deleted], color: "var(--tt-syn-string, #9f1d2c)" },
+  { tag: [tags.number, tags.bool, tags.atom, tags.literal, tags.inserted], color: "var(--tt-syn-literal, #146c43)" },
   { tag: tags.comment, color: "var(--tt-syn-comment, #6b7280)", fontStyle: "italic" },
   { tag: tags.monospace, color: "var(--tt-syn-code, #1e3a5f)" },
 ]);
@@ -442,6 +473,9 @@ class TamaTsuzuraEditorManager {
     this.macroRecordedSteps = [];
     this.macroRecordingTruncated = false;
     this.macroPendingComposedText = "";
+    this.macroComposeActive = false;
+    this.macroComposeStartOffset = -1;
+    this.macroComposeSuffixLen = -1;
     this.macroLastComposedText = "";
     this.macroLastComposedAt = 0;
     this.macroReplaySession = null;
@@ -858,14 +892,14 @@ class TamaTsuzuraEditorManager {
       return;
     }
     const onCompositionStart = () => {
-      this.macroPendingComposedText = "";
+      this.beginMacroCompositionTracking(this.view);
     };
     const onCompositionEnd = (event) => {
       if (this.pendingCompositionSync && !this.isApplyingRemote && this.view) {
         this.pendingCompositionSync = false;
         this.scheduleBodySync(this.view.state);
       }
-      this.recordMacroCompositionCommit(event);
+      this.recordMacroCompositionCommit(event, this.view);
     };
     editContext.addEventListener("compositionstart", onCompositionStart);
     editContext.addEventListener("compositionend", onCompositionEnd);
@@ -909,7 +943,7 @@ class TamaTsuzuraEditorManager {
   }
 
   applyInlineFormat(kind) {
-    if (!this.view || this.currentReadOnly || !this.isMarkdownFormatActive()) {
+    if (!this.view || this.currentReadOnly || (kind !== "bouten" && !this.isMarkdownFormatActive())) {
       return false;
     }
     const state = this.view.state;
@@ -993,7 +1027,7 @@ class TamaTsuzuraEditorManager {
   }
 
   applyInsertRuby(opener, readOpen, readClose) {
-    if (!this.view || this.currentReadOnly || !this.isMarkdownFormatActive()) {
+    if (!this.view || this.currentReadOnly) {
       return false;
     }
     const state = this.view.state;
@@ -1378,7 +1412,21 @@ class TamaTsuzuraEditorManager {
       return;
     }
 
-    // Markdown formatting, headings, lists, blockquote, link, ruby, bouten (Markdown format only)
+    // Ruby and bouten shortcuts work in both Markdown and PlainText formats (aligned with ruby-tools & export).
+    if (actionTarget === "builtin:ruby") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.applyInsertRuby("｜", "《", "》");
+      return;
+    }
+    if (actionTarget === "builtin:bouten") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.applyInlineFormat("bouten");
+      return;
+    }
+
+    // Markdown formatting, headings, lists, blockquote, link (Markdown format only)
     if (!this.isMarkdownFormatActive()) {
       return;
     }
@@ -1456,16 +1504,6 @@ class TamaTsuzuraEditorManager {
           (slice, a, h, base) => computeToggleBlockquote(slice, a, h, base),
           { kind: "toggleBlockquote" }
         );
-        break;
-      case "builtin:ruby":
-        event.preventDefault();
-        event.stopPropagation();
-        this.applyInsertRuby("｜", "《", "》");
-        break;
-      case "builtin:bouten":
-        event.preventDefault();
-        event.stopPropagation();
-        this.applyInlineFormat("bouten");
         break;
       default:
         break;
@@ -1635,6 +1673,7 @@ class TamaTsuzuraEditorManager {
           if (self.macroRecording && !self.macroReplaySession) {
             for (const tr of update.transactions) {
               if (tr.isUserEvent("input.type.compose") && tr.docChanged) {
+                self.captureComposeAnchorFromTransaction(tr);
                 let composedChunk = "";
                 tr.changes.iterChanges((_fA, _tA, _fB, _tB, inserted) => {
                   composedChunk += inserted.toString();
@@ -1649,11 +1688,14 @@ class TamaTsuzuraEditorManager {
         return;
       }
       if (self.macroRecording && !self.macroReplaySession && update.docChanged) {
+        let hasComposeTx = false;
         for (const tr of update.transactions) {
           if (tr.annotation(autoCloseAnnotation) || tr.annotation(macroReplayAnnotation)) {
             continue;
           }
           if (tr.isUserEvent("input.type.compose") && tr.docChanged) {
+            hasComposeTx = true;
+            self.captureComposeAnchorFromTransaction(tr);
             let composedChunk = "";
             tr.changes.iterChanges((_fA, _tA, _fB, _tB, inserted) => {
               composedChunk += inserted.toString();
@@ -1662,6 +1704,9 @@ class TamaTsuzuraEditorManager {
               self.macroPendingComposedText = composedChunk;
             }
             continue;
+          }
+          if (self.macroComposeActive && tr.docChanged) {
+            self.resetMacroCompositionTracking();
           }
           const isPlainInput =
             tr.isUserEvent("input.type") ||
@@ -1688,6 +1733,9 @@ class TamaTsuzuraEditorManager {
           } else if (tr.isUserEvent("delete.cut") && tr.docChanged) {
             self.recordMacroStep({ type: "editorCmd", command: "deleteCharBackward" });
           }
+        }
+        if (!hasComposeTx && self.macroComposeActive) {
+          self.resetMacroCompositionTracking();
         }
       }
       if (update.docChanged || self.pendingCompositionSync) {
@@ -1755,8 +1803,8 @@ class TamaTsuzuraEditorManager {
     });
 
     const compositionHandlers = EditorView.domEventHandlers({
-      compositionstart: () => {
-        self.macroPendingComposedText = "";
+      compositionstart: (_event, view) => {
+        self.beginMacroCompositionTracking(view);
         return false;
       },
       compositionend: (event, view) => {
@@ -1767,7 +1815,7 @@ class TamaTsuzuraEditorManager {
           self.scheduleBodySync(view.state);
           self.scheduleCursorPositionEmit();
         }
-        self.recordMacroCompositionCommit(event);
+        self.recordMacroCompositionCommit(event, view);
         return false;
       },
       blur: () => {
@@ -1781,7 +1829,7 @@ class TamaTsuzuraEditorManager {
       },
     });
 
-    const langExt = format === "markdown" ? markdown() : [];
+    const langExt = buildMarkdownLanguageExt(format);
 
     return [
       lineNumbers(),
@@ -2010,6 +2058,9 @@ class TamaTsuzuraEditorManager {
     this.macroRecordedSteps = [];
     this.macroRecordingTruncated = false;
     this.macroPendingComposedText = "";
+    this.macroComposeActive = false;
+    this.macroComposeStartOffset = -1;
+    this.macroComposeSuffixLen = -1;
     this.macroLastComposedText = "";
     this.macroLastComposedAt = 0;
     this.macroReplaySession = null;
@@ -2152,7 +2203,7 @@ class TamaTsuzuraEditorManager {
     const effects = [];
     if (this.currentFormat !== payload.format) {
       effects.push(
-        this.languageCompartment.reconfigure(payload.format === "markdown" ? markdown() : [])
+        this.languageCompartment.reconfigure(buildMarkdownLanguageExt(payload.format))
       );
       this.currentFormat = payload.format;
     }
@@ -2186,21 +2237,22 @@ class TamaTsuzuraEditorManager {
         this.clearBodySyncTimer();
         this.pendingCompositionSync = false;
         const nextBody = payload.body || "";
-        const nextLen = nextBody.length;
-        spec.changes = { from: 0, to: currentText.length, insert: nextBody };
+        const minimalChange = computeMinimalDocChange(currentText, nextBody);
+        if (minimalChange) {
+          spec.changes = minimalChange;
+        }
         if (hasExplicitSelection) {
-          const anchor = Math.max(0, Math.min(nextLen, Number(payload.selection[0]) || 0));
-          const head = Math.max(0, Math.min(nextLen, Number(payload.selection[1]) || 0));
+          const anchor = clampUtf16Boundary(nextBody, Number(payload.selection[0]) || 0);
+          const head = clampUtf16Boundary(nextBody, Number(payload.selection[1]) || 0);
           spec.selection = { anchor, head };
         } else {
-          const anchor = Math.max(0, Math.min(nextLen, prevSel.anchor));
-          const head = Math.max(0, Math.min(nextLen, prevSel.head));
+          const anchor = clampUtf16Boundary(nextBody, prevSel.anchor);
+          const head = clampUtf16Boundary(nextBody, prevSel.head);
           spec.selection = { anchor, head };
         }
       } else if (hasExplicitSelection) {
-        const docLen = this.view.state.doc.length;
-        const anchor = Math.max(0, Math.min(docLen, Number(payload.selection[0]) || 0));
-        const head = Math.max(0, Math.min(docLen, Number(payload.selection[1]) || 0));
+        const anchor = clampUtf16Offset(this.view.state.doc, Number(payload.selection[0]) || 0);
+        const head = clampUtf16Offset(this.view.state.doc, Number(payload.selection[1]) || 0);
         spec.selection = { anchor, head };
       }
       if (effects.length > 0) {
@@ -2266,10 +2318,62 @@ class TamaTsuzuraEditorManager {
 
   // --- Keyboard macro recording and cooperative virtual-state replay ---
 
-  recordMacroCompositionCommit(event) {
-    const rawData = event && typeof event.data === "string" ? event.data : "";
-    const committed = rawData.length > 0 ? rawData : this.macroPendingComposedText;
+  beginMacroCompositionTracking(view) {
     this.macroPendingComposedText = "";
+    const targetView = view || this.view;
+    if (targetView && targetView.state) {
+      const sel = targetView.state.selection.main;
+      this.macroComposeActive = true;
+      this.macroComposeStartOffset = sel.from;
+      this.macroComposeSuffixLen = targetView.state.doc.length - sel.to;
+    } else {
+      this.macroComposeActive = false;
+      this.macroComposeStartOffset = -1;
+      this.macroComposeSuffixLen = -1;
+    }
+  }
+
+  captureComposeAnchorFromTransaction(tr) {
+    if (this.macroComposeActive || !tr || !tr.startState) {
+      return;
+    }
+    const sel = tr.startState.selection.main;
+    this.macroComposeActive = true;
+    this.macroComposeStartOffset = sel.from;
+    this.macroComposeSuffixLen = tr.startState.doc.length - sel.to;
+  }
+
+  resetMacroCompositionTracking() {
+    this.macroPendingComposedText = "";
+    this.macroComposeActive = false;
+    this.macroComposeStartOffset = -1;
+    this.macroComposeSuffixLen = -1;
+  }
+
+  recordMacroCompositionCommit(event, view) {
+    const rawData = event && typeof event.data === "string" ? event.data : "";
+    let committed = rawData;
+    let resolvedFromSpan = false;
+    const targetView = view || this.view;
+    if (
+      committed.length === 0 &&
+      this.macroComposeActive &&
+      targetView &&
+      targetView.state &&
+      this.macroComposeStartOffset >= 0 &&
+      this.macroComposeSuffixLen >= 0
+    ) {
+      const docLen = targetView.state.doc.length;
+      const endOffset = docLen - this.macroComposeSuffixLen;
+      if (endOffset >= this.macroComposeStartOffset && endOffset <= docLen) {
+        committed = targetView.state.sliceDoc(this.macroComposeStartOffset, endOffset);
+        resolvedFromSpan = true;
+      }
+    }
+    if (committed.length === 0 && !resolvedFromSpan) {
+      committed = this.macroPendingComposedText;
+    }
+    this.resetMacroCompositionTracking();
     if (!committed || !this.macroRecording || this.isApplyingRemote || this.macroReplaySession) {
       return;
     }
@@ -2316,7 +2420,7 @@ class TamaTsuzuraEditorManager {
       typeof slotId === "string" && slotId.trim().length > 0 ? slotId.trim() : QUICK_SLOT_ID;
     this.macroRecordedSteps = [];
     this.macroRecordingTruncated = false;
-    this.macroPendingComposedText = "";
+    this.resetMacroCompositionTracking();
     this.macroLastComposedText = "";
     this.macroLastComposedAt = 0;
     this.emit({
@@ -2344,7 +2448,7 @@ class TamaTsuzuraEditorManager {
     this.macroRecording = false;
     this.macroRecordedSteps = [];
     this.macroRecordingTruncated = false;
-    this.macroPendingComposedText = "";
+    this.resetMacroCompositionTracking();
     this.macroLastComposedText = "";
     this.macroLastComposedAt = 0;
     this.emit({
@@ -2368,7 +2472,7 @@ class TamaTsuzuraEditorManager {
     this.macroRecording = false;
     this.macroRecordedSteps = [];
     this.macroRecordingTruncated = false;
-    this.macroPendingComposedText = "";
+    this.resetMacroCompositionTracking();
     this.macroLastComposedText = "";
     this.macroLastComposedAt = 0;
     if (wasRecording) {
@@ -2461,7 +2565,10 @@ class TamaTsuzuraEditorManager {
       return { state: nextState, sizeLimitExceeded: false };
     }
 
-    if (format !== "markdown") {
+    const allowInPlainText =
+      action.kind === "insertRuby" ||
+      (action.kind === "inlineFormat" && action.format === "bouten");
+    if (format !== "markdown" && !allowInPlainText) {
       return { state: workState, sizeLimitExceeded: false };
     }
 
@@ -2570,6 +2677,88 @@ class TamaTsuzuraEditorManager {
     return { state: nextState, sizeLimitExceeded: false };
   }
 
+  createMacroWorkState(doc, selection, format) {
+    return EditorState.create({
+      doc,
+      selection,
+      extensions: format === "markdown" ? [markdown({ base: markdownLanguage })] : [],
+    });
+  }
+
+  runVirtualMarkdownCommand(workState, mdCmd) {
+    const main = workState.selection.main;
+    const needUpto = Math.min(workState.doc.length, main.to + 256);
+    let stateForCmd = workState;
+    if (syntaxTree(stateForCmd).length < main.to) {
+      ensureSyntaxTree(stateForCmd, needUpto, 100);
+      stateForCmd = stateForCmd.update({}).state;
+    }
+    if (syntaxTree(stateForCmd).length >= main.to) {
+      let nextState = stateForCmd;
+      const handled = mdCmd({
+        state: stateForCmd,
+        dispatch: (tr) => {
+          nextState = tr.state;
+        },
+      });
+      return handled ? { handled: true, state: nextState } : { handled: false, state: workState };
+    }
+    // Fallback for multi-MB documents where full-document parse from offset 0 exceeds budget:
+    // parse a local line-aligned window around the cursor so list/blockquote markup continues accurately.
+    const startLineNum = workState.doc.lineAt(main.from).number;
+    let sliceStartLine = startLineNum;
+    const minLineFrom = Math.max(0, main.from - 2048);
+    const hardMinFrom = Math.max(0, main.from - 8192);
+    while (sliceStartLine > 1) {
+      const prevLine = workState.doc.line(sliceStartLine - 1);
+      if (prevLine.from < minLineFrom && prevLine.text.trim().length === 0) {
+        break;
+      }
+      if (prevLine.from < hardMinFrom) {
+        break;
+      }
+      sliceStartLine -= 1;
+    }
+    const endLineNum = Math.min(workState.doc.lines, workState.doc.lineAt(main.to).number + 2);
+    const sliceFrom = workState.doc.line(sliceStartLine).from;
+    const sliceTo = workState.doc.line(endLineNum).to;
+    const sliceText = workState.sliceDoc(sliceFrom, sliceTo);
+    let localState = this.createMacroWorkState(
+      sliceText,
+      { anchor: main.anchor - sliceFrom, head: main.head - sliceFrom },
+      "markdown"
+    );
+    ensureSyntaxTree(localState, sliceText.length, 50);
+    localState = localState.update({}).state;
+    let localNext = localState;
+    const handled = mdCmd({
+      state: localState,
+      dispatch: (tr) => {
+        localNext = tr.state;
+      },
+    });
+    if (!handled) {
+      return { handled: false, state: workState };
+    }
+    const localNewText = localNext.doc.toString();
+    const localDiff = computeMinimalDocChange(sliceText, localNewText);
+    const localSel = localNext.selection.main;
+    const spec = {
+      selection: {
+        anchor: sliceFrom + localSel.anchor,
+        head: sliceFrom + localSel.head,
+      },
+    };
+    if (localDiff) {
+      spec.changes = {
+        from: sliceFrom + localDiff.from,
+        to: sliceFrom + localDiff.to,
+        insert: localDiff.insert,
+      };
+    }
+    return { handled: true, state: workState.update(spec).state };
+  }
+
   applyStepToVirtualState(workState, step, format, searchQueryObj) {
     if (step.type === "insertText") {
       const sel = workState.selection.main;
@@ -2586,6 +2775,22 @@ class TamaTsuzuraEditorManager {
     }
 
     if (step.type === "editorCmd") {
+      if (
+        format === "markdown" &&
+        (step.command === "insertNewlineAndIndent" || step.command === "deleteCharBackward")
+      ) {
+        const mdCmd =
+          step.command === "insertNewlineAndIndent"
+            ? insertNewlineContinueMarkup
+            : deleteMarkupBackward;
+        const mdOutcome = this.runVirtualMarkdownCommand(workState, mdCmd);
+        if (mdOutcome.handled) {
+          if (this.exceedsMacroDocLimit(mdOutcome.state.doc)) {
+            return { state: workState, sizeLimitExceeded: true };
+          }
+          return { state: mdOutcome.state, hitLastLineBoundary: false };
+        }
+      }
       const res = applyEditorCommandToDoc(workState.doc, workState.selection, step.command);
       if (!res) {
         return { state: workState };
@@ -2620,15 +2825,16 @@ class TamaTsuzuraEditorManager {
           }).state;
           return { state: nextState };
         }
-        const cursor = searchQueryObj.getCursor(workState, 0, from);
-        let lastMatch = null;
-        let scanned = 0;
-        let next = cursor.next();
-        while (!next.done && scanned < MAX_MATCH_COUNT_SCAN) {
-          lastMatch = next.value;
-          scanned += 1;
-          next = cursor.next();
-        }
+        const lastMatch = findLastMatchBefore(workState.doc, from, (start, end) => {
+          const cursor = searchQueryObj.getCursor(workState, start, end);
+          let last = null;
+          let next = cursor.next();
+          while (!next.done) {
+            last = next.value;
+            next = cursor.next();
+          }
+          return last;
+        });
         if (!lastMatch) {
           return { state: workState, searchWrapped: true };
         }
@@ -2711,10 +2917,11 @@ class TamaTsuzuraEditorManager {
     const targetCount = Math.max(1, Math.min(MAX_MACRO_REPEAT_COUNT, Math.round(rawCount)));
     const initialState = this.view.state;
     const initialDoc = initialState.doc.toString();
-    const workState = EditorState.create({
-      doc: initialState.doc,
-      selection: initialState.selection,
-    });
+    const workState = this.createMacroWorkState(
+      initialState.doc,
+      initialState.selection,
+      this.currentFormat
+    );
     const initSnap = createReplaySnapshot(workState);
     const seenFingerprints = new Set();
     const seenDocLengths = new Set();
@@ -2863,10 +3070,11 @@ class TamaTsuzuraEditorManager {
       head = clampUtf16Boundary(nextBody, head);
     }
 
-    session.workState = EditorState.create({
-      doc: nextBody,
-      selection: { anchor, head },
-    });
+    session.workState = this.createMacroWorkState(
+      nextBody,
+      { anchor, head },
+      session.format
+    );
     session.stepIndex += 1;
     this.runMacroReplayLoop();
   }
