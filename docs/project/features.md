@@ -26,6 +26,9 @@
   - セッション ID を `HttpOnly` / `SameSite=Lax`（HTTPS 運用時は `Secure` 付与）Cookie で保持し、セッション実体は SQLite テーブルに永続化する（インメモリキャッシュ非依存）。状態変更 API には適切な CSRF 対策（`SameSite` + Origin 検証または CSRF トークン）を施す。
   - パスワードは安全なハッシュ関数（Argon2 / scrypt 等）で保存する。
 - **将来の登録制限**: セルフホスト運用でのクローズド化（新規登録無効化フラグ・招待制・CLI ユーザー作成）を後付けしやすいよう、登録許可判定を設定層に分離する（[backlog.md](./backlog.md)）。
+- **パスワード入力フォームの表示／非表示切替（M44）**:
+  - 認証画面（ログイン・新規登録 2 欄）およびアカウント設定モーダル（パスワード変更 3 欄）の全 5 パスワード入力欄に対し、NIST SP 800-63B 等の認証ガイドラインに沿った個別の「表示 / 隠す」トグルボタン（`type="button"`・`aria-pressed`・欄別 `aria-label`・`<label for>` 明示紐付け）を提供する。
+  - 初期状態は必ず非表示（`type="password"`）とし、モード切替・登録無効フォールバック・送信開始／応答・モーダル閉鎖・セッション失効・ログアウト時に自動で非表示へリセットする。表示中（`type="text"`）の入力保護として `spellcheck`/`autocorrect` 無効化（Miso `diffProps` の DOM プロパティ代入対策で `boolProp False`）・`autocapitalize="none"`・`autocomplete` 維持、Edge ネイティブ `::-ms-reveal` 抑止、および 3 段階コンパクト表示／標準 44px 維持を統一する。
 
 ---
 

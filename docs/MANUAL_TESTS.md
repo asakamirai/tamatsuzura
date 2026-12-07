@@ -1747,7 +1747,7 @@
    - 確認項目: 非表示時・表示時（強調配色）の双方でボタン文字と枠線のコントラストが明瞭であること。
    - （Microsoft Edge 利用時）パスワード入力欄に文字を入力した際、ブラウザ標準の目アイコン（`::-ms-reveal`）が重複表示されないこと。
 
-**再実施が必要になる変更**: `src/client/src-core/TamaTsuzura/Client/{App,I18n,View}.hs`、`src/client/web/styles.css`（M44 セクション）、または認証・アカウント設定フォーム構造の変更時。
+**再実施が必要になる変更**: `src/client/src-core/TamaTsuzura/Client/{App,I18n,View}.hs`、`src/client/web/styles.css`（M44 セクション）、`e2e/tests/22-password-visibility-toggle.spec.mjs`、または認証・アカウント設定フォーム構造の変更時。
 
 ---
 
