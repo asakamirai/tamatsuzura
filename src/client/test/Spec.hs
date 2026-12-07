@@ -408,7 +408,8 @@ import           TamaTsuzura.Client.Macro
     , upsertRecordedMacro
     )
 import           TamaTsuzura.Client.Markdown
-    ( HtmlBoutenStyle(..)
+    ( CodeBlockCopyConfig(..)
+    , HtmlBoutenStyle(..)
     , ListItem(..)
     , MarkdownBlock(..)
     , MarkdownInline(..)
@@ -416,9 +417,11 @@ import           TamaTsuzura.Client.Markdown
     , escapeHtmlText
     , inlinesPlainText
     , mkSafeUrl
+    , normalizeAnchorHref
     , parseInlines
     , parseMarkdown
     , renderBlocksAsNovelPlainText
+    , renderMarkdownBlocksWithCodeCopy
     , renderMarkdownView
     , renderStandaloneHtmlDocument
     )
@@ -14237,6 +14240,194 @@ spec = do
             assertToggleDisabled "新しいパスワードを表示" htmlBusyAcc
             assertToggleDisabled "新しいパスワード（確認）を表示" htmlBusyAcc
 
+    describe "M45 Phase 2: preview anchor normalization, code copy, filtered trash labels, and standalone print CSS" $ do
+        it "normalizes heading #anchor links via slugifyHeading and emits print CSS in standalone HTML" $ do
+            normalizeAnchorHref "#My-Heading" `shouldBe` "#tt-md-h-my-heading"
+            normalizeAnchorHref "#第1章 概要" `shouldBe` "#tt-md-h-第1章-概要"
+            normalizeAnchorHref "#%E7%AC%AC1%E7%AB%A0-%E6%A6%82%E8%A6%81" `shouldBe` "#tt-md-h-第1章-概要"
+            normalizeAnchorHref "#hello%20world" `shouldBe` "#tt-md-h-hello-world"
+            normalizeAnchorHref "#tt-md-h-%E7%AC%AC1%E7%AB%A0" `shouldBe` "#tt-md-h-第1章"
+            normalizeAnchorHref "#tt-md-h-My-Heading" `shouldBe` "#tt-md-h-my-heading"
+            normalizeAnchorHref "#TT-MD-H-Foo" `shouldBe` "#tt-md-h-foo"
+            normalizeAnchorHref "#tt-md-h-見出し-1" `shouldBe` "#tt-md-h-見出し-1"
+            normalizeAnchorHref "#my-heading-2" `shouldBe` "#tt-md-h-my-heading-2"
+            normalizeAnchorHref "#100%ZZ" `shouldBe` "#tt-md-h-100zz"
+            normalizeAnchorHref "#" `shouldBe` "#"
+            normalizeAnchorHref "https://example.com" `shouldBe` "https://example.com"
+
+            let srcMd :: Text
+                srcMd = "# My Heading\n\n[Jump](#My-Heading)\n\n```haskell\nmain = pure ()\n```\n\n```\nplain code\n```"
+                previewHtml :: Text
+                previewHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () () (renderMarkdownView srcMd)))
+            previewHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-h-my-heading\""
+            previewHtml `shouldSatisfy` Txt.isInfixOf "href=\"#tt-md-h-my-heading\""
+
+            let copyHtml :: Text
+                copyHtml = TxtEnc.decodeUtf8Lenient
+                    ( LazyBS.toStrict
+                        ( toHtmlWith () () ()
+                            ( renderMarkdownBlocksWithCodeCopy
+                                ( Just CodeBlockCopyConfig
+                                    { copyLabel     = jaMessages.actionCopyCode
+                                    , copyAriaLabel = jaMessages.actionCopyCodeAria
+                                    , onCopy        = CopyPreviewCode
+                                    }
+                                )
+                                (parseMarkdown srcMd)
+                            )
+                        )
+                    )
+            copyHtml `shouldSatisfy` Txt.isInfixOf "tt-md-code-block"
+            copyHtml `shouldSatisfy` Txt.isInfixOf "tt-md-code-lang"
+            copyHtml `shouldSatisfy` Txt.isInfixOf ">haskell<"
+            copyHtml `shouldSatisfy` Txt.isInfixOf "tt-md-code-copy-btn"
+            copyHtml `shouldSatisfy` Txt.isInfixOf "aria-label=\"コードをコピー\""
+            copyHtml `shouldSatisfy` Txt.isInfixOf "tt-md-code-header-nolang"
+
+            let standalone :: Text
+                standalone = renderStandaloneHtmlDocument "Test" HtmlBoutenCss (parseMarkdown srcMd)
+            standalone `shouldSatisfy` Txt.isInfixOf "href=\"#tt-md-h-my-heading\""
+            standalone `shouldSatisfy` Txt.isInfixOf "@media print"
+            standalone `shouldSatisfy` Txt.isInfixOf "blockquote { color: #1f2937;"
+
+        it "dispatches CopyPreviewCode to FileTransferClient.copyText and surfaces toast/error notices" $ do
+            copiedRef <- newIORef ([] :: [Text])
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
+            let okEnv :: ClientEnv
+                okEnv = baseEnv
+                    { fileTransfer = baseEnv.fileTransfer
+                        { copyText = \ txt -> do
+                            modifyIORef' copiedRef (\ xs -> xs <> [txt])
+                            pure (Right ())
+                        }
+                    }
+                failEnv :: ClientEnv
+                failEnv = baseEnv
+                    { fileTransfer = baseEnv.fileTransfer
+                        { copyText = \ _ -> pure (Left "clipboard blocked")
+                        }
+                    }
+            authBase <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-copy-check" "コピー確認"
+            let sentinelBlocks :: [MarkdownBlock]
+                sentinelBlocks = [MdParagraph [InlineText "sentinel"]]
+                copyStart :: ClientState
+                copyStart = authBase
+                    { selectedDocument    = Just doc
+                    , draft               = draftFromDocument doc
+                    , editorViewMode      = ModePreview
+                    , cachedPreviewSource = "stale-source-to-detect-recompute"
+                    , cachedPreviewBlocks = sentinelBlocks
+                    , lastError           = Just "stale copy error"
+                    }
+            (stOk, _) <- runActionQueue okEnv [CopyPreviewCode "let x = 1;"] copyStart
+            copiedTexts <- readIORef copiedRef
+            copiedTexts `shouldBe` ["let x = 1;"]
+            fmap (.message) stOk.statusNotice `shouldBe` Just jaMessages.noticeCodeCopied
+            stOk.lastError `shouldBe` Nothing
+            isCurrentDocumentDirty stOk `shouldBe` False
+            stOk.cachedPreviewBlocks `shouldBe` sentinelBlocks
+
+            (stFail, _) <- runActionQueue failEnv [CopyPreviewCode "let x = 1;"] authBase
+            stFail.lastError `shouldBe` Just (jaMessages.errCopyFailedPrefix <> "clipboard blocked")
+
+        it "switches bulk trash button and confirmation modal labels when trash search/filter is active" $ do
+            doc <- mkSampleDocument "doc-trash-filter" "ゴミ箱文書"
+            authBase <- mkAuthenticatedState
+            let trashedDoc :: Document
+                trashedDoc = withDocDeletedAt (Just sampleUtcTime) doc
+                trashBase :: ClientState
+                trashBase = authBase
+                    { filterState       = withFilterStatus StatusTrashed authBase.filterState
+                    , documentSummaries = [toDocumentSummary trashedDoc]
+                    , totalDocuments    = 1
+                    , confirmEmptyTrash = True
+                    }
+                renderStateHtml :: ClientState -> Text
+                renderStateHtml st =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st (viewClient jaMessages st)))
+                unfilteredHtml :: Text
+                unfilteredHtml = renderStateHtml trashBase
+                filteredHtml :: Text
+                filteredHtml = renderStateHtml trashBase
+                    { filterState = trashBase.filterState { searchInput = "キーワード" }
+                    }
+            unfilteredHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionRestoreAllTrash
+            unfilteredHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionEmptyTrash
+            unfilteredHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmEmptyTrashTitle
+            filteredHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionRestoreFilteredTrash
+            filteredHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionEmptyFilteredTrash
+            filteredHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmEmptyFilteredTrashTitle
+            filteredHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionConfirmEmptyFilteredTrash
+
+            fpTrash <- expectRight (mkFolderPath "work/archive")
+            tagTrash <- expectRight (mkTag "退避")
+            let folderFilteredHtml :: Text
+                folderFilteredHtml = renderStateHtml trashBase
+                    { filterState = trashBase.filterState { selectedFolder = Just fpTrash }
+                    }
+                tagFilteredHtml :: Text
+                tagFilteredHtml = renderStateHtml trashBase
+                    { filterState = trashBase.filterState { selectedTag = Just tagTrash }
+                    }
+            folderFilteredHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionRestoreFilteredTrash
+            folderFilteredHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmEmptyFilteredTrashTitle
+            tagFilteredHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionEmptyFilteredTrash
+            tagFilteredHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionConfirmEmptyFilteredTrash
+
+            -- Preview expand-all button carries data-preview-expand-all marker for >250 block anchor jump
+            let bigMd :: Text
+                bigMd = Txt.unlines (map (\ i -> "段落 " <> Txt.pack (show (i :: Int)) <> "\n") [1 .. 260])
+                bigDoc :: Document
+                bigDoc = withDocBody (DocumentBody bigMd) doc
+                previewSt :: ClientState
+                previewSt = authBase
+                    { selectedDocument = Just bigDoc
+                    , draft            = withDraftBody (DocumentBody bigMd) (draftFromDocument bigDoc)
+                    , editorViewMode   = ModePreview
+                    }
+                bigPreviewHtml :: Text
+                bigPreviewHtml = renderStateHtml previewSt
+            bigPreviewHtml `shouldSatisfy` Txt.isInfixOf "data-preview-expand-all=\"true\""
+
+        it "matches folder and tag metadata in filterCachedDocumentsSorted and filterCachedSummariesSorted" $ do
+            uid <- mkSampleUserId "user-offline-search"
+            fp <- expectRight (mkFolderPath "Novel/Arc-One")
+            tagJp <- expectRight (mkTag "設定資料")
+            tagEn <- expectRight (mkTag "DraftTag")
+            tagSet <- expectRight (mkTagSet [tagJp, tagEn])
+            baseDoc <- mkSampleDocument "doc-meta-search" "無題メモ"
+            let docMeta :: Document
+                docMeta = Document
+                    { id        = baseDoc.id
+                    , title     = baseDoc.title
+                    , body      = DocumentBody "本文には一致しない文字列"
+                    , format    = baseDoc.format
+                    , folder    = Just fp
+                    , tags      = tagSet
+                    , revision  = baseDoc.revision
+                    , createdAt = baseDoc.createdAt
+                    , updatedAt = baseDoc.updatedAt
+                    , deletedAt = baseDoc.deletedAt
+                    }
+                cached :: CachedDocument
+                cached = CachedDocument uid docMeta sampleUtcTime
+                cachedSummary :: CachedDocumentSummary
+                cachedSummary = toCachedDocumentSummary cached
+            map (.id) (filterCachedDocuments uid StatusActive "arc-one" Nothing Nothing True [cached])
+                `shouldBe` [docMeta.id]
+            map (.id) (filterCachedDocuments uid StatusActive "drafttag" Nothing Nothing True [cached])
+                `shouldBe` [docMeta.id]
+            map (.id) (filterCachedDocuments uid StatusActive "設定資料" Nothing Nothing True [cached])
+                `shouldBe` [docMeta.id]
+            map (.id) (filterCachedSummariesSorted uid StatusActive "arc-one" Nothing Nothing True SortUpdatedDesc [cachedSummary])
+                `shouldBe` [docMeta.id]
+            map (.id) (filterCachedSummariesSorted uid StatusActive "設定資料" Nothing Nothing True SortUpdatedDesc [cachedSummary])
+                `shouldBe` [docMeta.id]
+            filterCachedSummariesSorted uid StatusActive "nonexistent" Nothing Nothing True SortUpdatedDesc [cachedSummary]
+                `shouldBe` []
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -14498,6 +14689,7 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
             , abortBulkExport = \ h -> do
                 (nextH, active) <- readIORef bulkStreamRef
                 writeIORef bulkStreamRef (nextH, Map.delete h active)
+            , copyText = \ _ -> pure (Right ())
             }
 
         env :: ClientEnv

@@ -115,7 +115,13 @@ import           TamaTsuzura.Client.Macro
     , quickSlotId
     , summarizeMacroStep
     )
-import           TamaTsuzura.Client.Markdown     (HtmlBoutenStyle(..), MarkdownBlock, parseMarkdown, renderMarkdownBlocks)
+import           TamaTsuzura.Client.Markdown
+    ( CodeBlockCopyConfig(..)
+    , HtmlBoutenStyle(..)
+    , MarkdownBlock
+    , parseMarkdown
+    , renderMarkdownBlocksWithCodeCopy
+    )
 import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
     , ConflictKind(..)
@@ -964,39 +970,54 @@ viewListPane msgs state =
             && not (null state.documentSummaries)
             && isJust (currentAuthSession state)
             && state.networkStatus == NetworkOnline
-            then H.div_ [ HP.class_ "tt-trash-bulk-bar" ]
-                ( [ H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                          , HE.onClick RequestRestoreAllTrash
-                          ] <> disabledAttr state.isBulkTrashMutating
+            then
+                let hasTrashFilter :: Bool
+                    hasTrashFilter = hasActiveFilters state.filterState
+
+                    restoreBtnLabel :: Text
+                    restoreBtnLabel =
+                        if hasTrashFilter
+                            then msgs.actionRestoreFilteredTrash
+                            else msgs.actionRestoreAllTrash
+
+                    emptyBtnLabel :: Text
+                    emptyBtnLabel =
+                        if hasTrashFilter
+                            then msgs.actionEmptyFilteredTrash
+                            else msgs.actionEmptyTrash
+                in  H.div_ [ HP.class_ "tt-trash-bulk-bar" ]
+                        ( [ H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                                  , HE.onClick RequestRestoreAllTrash
+                                  ] <> disabledAttr state.isBulkTrashMutating
+                                )
+                                [ text (ms restoreBtnLabel) ]
+                          , H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs"
+                                  , HE.onClick RequestEmptyTrash
+                                  ] <> disabledAttr state.isBulkTrashMutating
+                                )
+                                [ text (ms emptyBtnLabel) ]
+                          ]
+                            <> ( if state.isBulkTrashMutating
+                                    then
+                                        [ H.span_ [ HP.class_ "tt-count" ]
+                                            [ text (ms (Txt.pack (show doneCnt) <> " / " <> Txt.pack (show totalCnt) <> msgs.documentsCountUnit)) ]
+                                        | Just (doneCnt, totalCnt) <- [state.bulkTrashProgress]
+                                        , totalCnt > 0
+                                        ]
+                                            <> [ H.button_
+                                                    [ HP.type_ "button"
+                                                    , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
+                                                    , HE.onClick CancelBulkTrash
+                                                    ]
+                                                    [ text (ms msgs.actionCancelBulkTrash) ]
+                                               ]
+                                    else []
+                               )
                         )
-                        [ text (ms msgs.actionRestoreAllTrash) ]
-                  , H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs"
-                          , HE.onClick RequestEmptyTrash
-                          ] <> disabledAttr state.isBulkTrashMutating
-                        )
-                        [ text (ms msgs.actionEmptyTrash) ]
-                  ]
-                    <> ( if state.isBulkTrashMutating
-                            then
-                                [ H.span_ [ HP.class_ "tt-count" ]
-                                    [ text (ms (Txt.pack (show doneCnt) <> " / " <> Txt.pack (show totalCnt) <> msgs.documentsCountUnit)) ]
-                                | Just (doneCnt, totalCnt) <- [state.bulkTrashProgress]
-                                , totalCnt > 0
-                                ]
-                                    <> [ H.button_
-                                            [ HP.type_ "button"
-                                            , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                                            , HE.onClick CancelBulkTrash
-                                            ]
-                                            [ text (ms msgs.actionCancelBulkTrash) ]
-                                       ]
-                            else []
-                       )
-                )
             else H.div_ [ HP.class_ "tt-slot-empty" ] []
         , viewDocumentListBody msgs state
         ]
@@ -2883,8 +2904,14 @@ viewEditorWorkspace msgs state =
                     let (visibleBlocks, remainingBlocks) = splitAt state.previewRenderLimit blocks
                         isTruncated :: Bool
                         isTruncated = not (null remainingBlocks)
+                        codeCopyCfg :: CodeBlockCopyConfig ClientAction
+                        codeCopyCfg = CodeBlockCopyConfig
+                            { copyLabel     = msgs.actionCopyCode
+                            , copyAriaLabel = msgs.actionCopyCodeAria
+                            , onCopy        = CopyPreviewCode
+                            }
                     in  H.div_ []
-                            ( renderMarkdownBlocks visibleBlocks
+                            ( renderMarkdownBlocksWithCodeCopy (Just codeCopyCfg) visibleBlocks
                             : [ H.div_ [ HP.class_ "tt-truncate-bar" ]
                                     [ H.span_ [] [ text (ms msgs.previewTruncatedNotice) ]
                                     , H.div_ [ HP.class_ "tt-truncate-actions" ]
@@ -2897,6 +2924,7 @@ viewEditorWorkspace msgs state =
                                         , H.button_
                                             [ HP.type_ "button"
                                             , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                                            , textProp "data-preview-expand-all" "true"
                                             , HE.onClick (ExpandPreviewBlocks True)
                                             ]
                                             [ text (ms msgs.actionShowAllContent) ]
@@ -3207,14 +3235,17 @@ viewModals msgs state =
                             CancelPermanentDelete
                             "tt-btn tt-btn-danger"
             , if state.confirmEmptyTrash
-                then viewConfirmModal
-                    msgs.confirmEmptyTrashTitle
-                    msgs.confirmEmptyTrashBody
-                    msgs.actionConfirmEmptyTrash
-                    msgs.actionCancel
-                    ConfirmEmptyTrash
-                    CancelEmptyTrash
-                    "tt-btn tt-btn-danger"
+                then
+                    let hasTrashFilter :: Bool
+                        hasTrashFilter = hasActiveFilters state.filterState
+                    in  viewConfirmModal
+                            (if hasTrashFilter then msgs.confirmEmptyFilteredTrashTitle else msgs.confirmEmptyTrashTitle)
+                            (if hasTrashFilter then msgs.confirmEmptyFilteredTrashBody else msgs.confirmEmptyTrashBody)
+                            (if hasTrashFilter then msgs.actionConfirmEmptyFilteredTrash else msgs.actionConfirmEmptyTrash)
+                            msgs.actionCancel
+                            ConfirmEmptyTrash
+                            CancelEmptyTrash
+                            "tt-btn tt-btn-danger"
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
             , case state.revisionHistory.confirmRestoreRev of
                 Nothing    -> H.div_ [ HP.class_ "tt-slot-empty" ] []

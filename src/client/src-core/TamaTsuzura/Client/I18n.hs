@@ -744,16 +744,34 @@ data UiMessages = UiMessages
       -- ^ ゴミ箱一括操作キャンセル完了通知
     , actionCancelBulkTrash      :: !Text
       -- ^ 実行中のゴミ箱一括操作を中断するボタンラベル
-    , actionRestoreAllTrash      :: !Text
+    , actionRestoreAllTrash           :: !Text
       -- ^ ゴミ箱内の文書をすべて復元するボタンラベル
-    , actionEmptyTrash           :: !Text
+    , actionRestoreFilteredTrash      :: !Text
+      -- ^ 検索・フィルタ適用中のゴミ箱文書を一括復元するボタンラベル
+    , actionEmptyTrash                :: !Text
       -- ^ ゴミ箱を空にするボタンラベル
-    , confirmEmptyTrashTitle     :: !Text
+    , actionEmptyFilteredTrash        :: !Text
+      -- ^ 検索・フィルタ適用中のゴミ箱文書を完全削除するボタンラベル
+    , confirmEmptyTrashTitle          :: !Text
       -- ^ ゴミ箱を空にする確認ダイアログタイトル
-    , confirmEmptyTrashBody      :: !Text
+    , confirmEmptyTrashBody           :: !Text
       -- ^ ゴミ箱を空にする確認ダイアログ本文
-    , actionConfirmEmptyTrash    :: !Text
+    , actionConfirmEmptyTrash         :: !Text
       -- ^ ゴミ箱を空にする確定ボタンラベル
+    , confirmEmptyFilteredTrashTitle  :: !Text
+      -- ^ 絞り込み中のゴミ箱完全削除確認ダイアログタイトル
+    , confirmEmptyFilteredTrashBody   :: !Text
+      -- ^ 絞り込み中のゴミ箱完全削除確認ダイアログ本文
+    , actionConfirmEmptyFilteredTrash :: !Text
+      -- ^ 絞り込み中のゴミ箱完全削除確定ボタンラベル
+    , actionCopyCode                  :: !Text
+      -- ^ プレビュー内コードブロックのコピーボタンラベル
+    , actionCopyCodeAria              :: !Text
+      -- ^ プレビュー内コードブロックのコピーボタン aria-label
+    , noticeCodeCopied                :: !Text
+      -- ^ コードブロックのコピー完了通知
+    , errCopyFailedPrefix             :: !Text
+      -- ^ クリップボードコピー失敗時のエラー接頭辞
     , noticeBulkExportEmpty      :: !Text
       -- ^ 一括エクスポート対象が 0 件のときの通知
     , noticeBulkExportPrefix     :: !Text
@@ -1806,11 +1824,20 @@ jaMessages = UiMessages
     , noticeBulkExportCancelled  = "一括エクスポートをキャンセルしました。"
     , noticeBulkTrashCancelled   = "ゴミ箱の一括操作を中断しました。"
     , actionCancelBulkTrash      = "中断"
-    , actionRestoreAllTrash      = "すべて復元"
-    , actionEmptyTrash           = "ゴミ箱を空にする"
-    , confirmEmptyTrashTitle     = "ゴミ箱を空にしますか？"
-    , confirmEmptyTrashBody      = "ゴミ箱内のすべての文書が完全に削除され、元に戻せなくなります。"
-    , actionConfirmEmptyTrash    = "すべて完全に削除する"
+    , actionRestoreAllTrash           = "すべて復元"
+    , actionRestoreFilteredTrash      = "絞込結果を復元"
+    , actionEmptyTrash                = "ゴミ箱を空にする"
+    , actionEmptyFilteredTrash        = "絞込結果を完全削除"
+    , confirmEmptyTrashTitle          = "ゴミ箱を空にしますか？"
+    , confirmEmptyTrashBody           = "ゴミ箱内のすべての文書が完全に削除され、元に戻せなくなります。"
+    , actionConfirmEmptyTrash         = "すべて完全に削除する"
+    , confirmEmptyFilteredTrashTitle  = "絞り込んだゴミ箱文書を完全削除しますか？"
+    , confirmEmptyFilteredTrashBody   = "現在の検索・フィルタ条件に一致するゴミ箱内の文書が完全に削除され、元に戻せなくなります。"
+    , actionConfirmEmptyFilteredTrash = "絞込結果を完全に削除する"
+    , actionCopyCode                  = "コピー"
+    , actionCopyCodeAria              = "コードをコピー"
+    , noticeCodeCopied                = "コードをクリップボードにコピーしました。"
+    , errCopyFailedPrefix             = "クリップボードへのコピーに失敗しました: "
     , noticeBulkExportEmpty      = "エクスポート対象の文書がありません。"
     , noticeBulkExportPrefix     = "全 "
     , noticeBulkExportSuffix     = " 件の文書をバックアップへエクスポートしました。"

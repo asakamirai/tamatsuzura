@@ -7120,3 +7120,297 @@ body {
     font-size: 0.74rem;
   }
 }
+
+/* ============================================================================
+ * M45 Phase 2: Preview Code Block Header/Copy, Unified :focus-visible, Print CSS
+ * ============================================================================ */
+
+.tt-md-code-block {
+  margin: 0.85em 0;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--tt-border);
+  background: #0f172a;
+}
+
+.tt-md-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.3rem 0.65rem;
+  background: #1e293b;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+}
+
+.tt-md-code-lang {
+  font-family: "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: #cbd5e1;
+  letter-spacing: 0.02em;
+  min-height: 1em;
+}
+
+.tt-md-code-copy-btn {
+  min-height: 28px;
+  padding: 0.16rem 0.55rem;
+  font-size: 0.74rem;
+  color: #e2e8f0;
+  border-color: rgba(148, 163, 184, 0.35);
+  background: rgba(15, 23, 42, 0.45);
+}
+
+.tt-md-code-copy-btn:hover {
+  background: rgba(51, 65, 85, 0.85);
+  color: #ffffff;
+}
+
+.tt-md-code-block .tt-md-pre {
+  margin: 0;
+  border-radius: 0;
+}
+
+:root[data-layout-density="compact"] .tt-md-code-header {
+  padding: 0.2rem 0.5rem;
+}
+
+:root[data-layout-density="compact"] .tt-md-code-copy-btn {
+  min-height: 24px;
+  padding: 0.1rem 0.45rem;
+  font-size: 0.7rem;
+}
+
+@media (max-width: 600px) {
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-md-code-header {
+    padding: 0.2rem 0.5rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-md-code-copy-btn {
+    min-height: 24px;
+    padding: 0.1rem 0.45rem;
+    font-size: 0.7rem;
+  }
+}
+
+/* Unified keyboard focus ring across core interactive controls */
+.tt-btn:focus-visible,
+.tt-seg-btn:focus-visible {
+  outline: 2px solid var(--tt-primary-text);
+  outline-offset: 2px;
+}
+
+.tt-mode-btn:focus-visible {
+  outline: 2px solid var(--tt-primary-text);
+  outline-offset: -2px;
+}
+
+.tt-mode-btn-active:focus-visible {
+  outline-color: #ffffff;
+  outline-offset: -3px;
+}
+
+.tt-md-code-copy-btn:focus-visible {
+  outline: 2px solid #93c5fd;
+  outline-offset: 1px;
+}
+
+.tt-command-palette-item:focus-visible {
+  outline: 2px solid var(--tt-primary-text);
+  outline-offset: -2px;
+}
+
+@media print {
+  :root,
+  :root[data-theme="dark"],
+  :root:not([data-theme="light"]) {
+    color-scheme: light !important;
+    --tt-bg: #ffffff;
+    --tt-surface: #ffffff;
+    --tt-surface-subtle: #f8fafc;
+    --tt-surface-muted: #f1f5f9;
+    --tt-surface-muted-text: #000000;
+    --tt-border: #cbd5e1;
+    --tt-text: #000000;
+    --tt-muted: #334155;
+    --tt-primary-text: #1e3a8a;
+    --tt-cm-active-line: transparent;
+    --tt-syn-heading: #111827;
+    --tt-syn-link: #1e3a8a;
+    --tt-syn-meta: #475569;
+    --tt-syn-keyword: #4c1d95;
+    --tt-syn-string: #7f1d1d;
+    --tt-syn-literal: #14532d;
+    --tt-syn-comment: #475569;
+    --tt-syn-code: #0f172a;
+  }
+
+  html,
+  body,
+  .tt-app,
+  .tt-shell,
+  .tt-editor-pane,
+  .tt-editor-shell,
+  .tt-editor-scroll,
+  .tt-workspace,
+  .tt-cm-pane,
+  .tt-cm-host,
+  .tt-cm-inner,
+  .tt-preview-pane,
+  .tt-md-code-block,
+  .tt-md-table-wrap,
+  .cm-editor,
+  .cm-scroller {
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    position: static !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    box-shadow: none !important;
+  }
+
+  .tt-app,
+  :root[data-vv-offset="true"] .tt-app {
+    transform: none !important;
+  }
+
+  .tt-header,
+  .tt-display-settings-bar,
+  .tt-sidebar,
+  .tt-notifications,
+  .tt-editor-toolbar,
+  .tt-editor-bottom-dock,
+  .tt-md-helper-bar,
+  .tt-statusbar,
+  .tt-banner,
+  .tt-toast-region,
+  .tt-search-panel,
+  .tt-metadata-panel,
+  .tt-history-panel,
+  .tt-ext-panel,
+  .tt-modal-backdrop,
+  .tt-truncate-bar,
+  .tt-md-code-copy-btn,
+  .tt-md-code-header-nolang,
+  #tt-sw-update-banner,
+  .cm-gutters,
+  .cm-cursor,
+  .cm-dropCursor {
+    display: none !important;
+  }
+
+  .tt-app,
+  .tt-shell,
+  .tt-editor-pane,
+  .tt-pane-list .tt-editor-pane,
+  .tt-pane-editor .tt-editor-pane,
+  .tt-editor-shell,
+  .tt-editor-scroll,
+  .tt-workspace {
+    display: block !important;
+    width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    border: none !important;
+  }
+
+  /* In Split mode, print the rendered Markdown preview once instead of duplicating raw + preview */
+  .tt-workspace-split .tt-cm-pane {
+    display: none !important;
+  }
+
+  .tt-workspace-split .tt-preview-pane,
+  .tt-workspace-preview .tt-preview-pane,
+  .tt-workspace-edit .tt-cm-pane {
+    display: block !important;
+    width: 100% !important;
+    padding: 0 !important;
+    border: none !important;
+  }
+
+  .cm-activeLine {
+    background: transparent !important;
+  }
+
+  .tt-doc-header-fields {
+    border: none !important;
+    padding: 0 0 0.5rem 0 !important;
+    margin: 0 0 0.75rem 0 !important;
+    border-bottom: 1px solid #cbd5e1 !important;
+    background: transparent !important;
+  }
+
+  .tt-title-input {
+    border: none !important;
+    padding: 0 !important;
+    background: transparent !important;
+    color: #000000 !important;
+    font-size: 1.45rem !important;
+    font-weight: 700 !important;
+  }
+
+  .tt-md-preview {
+    max-width: none !important;
+    color: #000000 !important;
+  }
+
+  .tt-md-preview a {
+    color: #000000 !important;
+  }
+
+  .tt-md-quote {
+    background: #f8fafc !important;
+    color: #1f2937 !important;
+    border-left-color: #64748b !important;
+  }
+
+  .tt-md-table th {
+    background: #f1f5f9 !important;
+    color: #000000 !important;
+  }
+
+  .tt-md-code-block {
+    background: #f8fafc !important;
+    border: 1px solid #cbd5e1 !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .tt-md-code-header {
+    background: #f1f5f9 !important;
+    border-bottom: 1px solid #cbd5e1 !important;
+  }
+
+  .tt-md-code-lang {
+    color: #334155 !important;
+  }
+
+  .tt-md-pre,
+  .tt-md-inline-code {
+    background: #f8fafc !important;
+    color: #000000 !important;
+    white-space: pre-wrap !important;
+    word-break: break-word !important;
+    overflow: visible !important;
+  }
+
+  .tt-md-preview h1,
+  .tt-md-preview h2,
+  .tt-md-preview h3,
+  .tt-md-preview h4,
+  .tt-md-preview h5,
+  .tt-md-preview h6 {
+    color: #000000 !important;
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  .tt-md-quote,
+  .tt-md-table tr,
+  .tt-md-preview img {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}

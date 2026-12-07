@@ -15,15 +15,19 @@ import {
   SYNC_CONFLICTS_STORE,
   TamaTsuzuraDiagnosticsBridge,
   TamaTsuzuraDraftStorageBridge,
+  TamaTsuzuraFileTransferBridge,
   TamaTsuzuraOfflineStoreBridge,
   TamaTsuzuraToastBridge,
   USER_EXT_PREFS_STORE,
   checkServiceWorkerUpdateObject,
   classifyDocumentLinkClick,
+  extractPreviewAnchorTargetId,
   handleDocumentListLinkClick,
+  handlePreviewAnchorClick,
   readClientBuildInfoObject,
   readServiceWorkerStatusObject,
   resetSharedDbStateForTest,
+  shouldCloseOverflowMenuOnEscape,
   shouldDismissToastOnEscape,
 } from "./browser-bridge.js";
 
@@ -1147,5 +1151,349 @@ describe("M38: client diagnostics and Service Worker update check bridge", () =>
     assert.equal(typeof swParsed.supported, "boolean");
     const updParsed = JSON.parse(await bridge.checkServiceWorkerUpdateJson());
     assert.equal(typeof updParsed.outcome, "string");
+  });
+});
+
+describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escape, and preview anchor helper", () => {
+  let prevIndexedDb;
+
+  beforeEach(() => {
+    prevIndexedDb = globalThis.indexedDB;
+    resetSharedDbStateForTest();
+    globalThis.indexedDB = createFakeIndexedDb();
+  });
+
+  afterEach(() => {
+    resetSharedDbStateForTest();
+    globalThis.indexedDB = prevIndexedDb;
+  });
+
+  it("searchCachedDocumentIds matches folder and tag metadata in addition to title and body", async () => {
+    const offline = new TamaTsuzuraOfflineStoreBridge();
+    const putRes = JSON.parse(
+      await offline.putCachedDocument(
+        JSON.stringify({
+          ownerId: "u1",
+          docId: "doc-folder-tag",
+          cachedAt: "2026-12-01T00:00:00Z",
+          document: {
+            id: "doc-folder-tag",
+            title: "無題メモ",
+            body: "本文にはヒットしない文字列",
+            format: "markdown",
+            folder: "Novel/Arc-One",
+            tags: ["設定資料", "DraftTag"],
+            revision: 1,
+            created_at: "2026-12-01T00:00:00Z",
+            updated_at: "2026-12-01T00:00:00Z",
+            deleted_at: null,
+          },
+        })
+      )
+    );
+    assert.equal(putRes.ok, true);
+    const byFolder = JSON.parse(await offline.searchCachedDocumentIds("u1", "arc-one"));
+    assert.equal(byFolder.ok, true);
+    assert.deepEqual(byFolder.items, ["doc-folder-tag"]);
+
+    const byTag = JSON.parse(await offline.searchCachedDocumentIds("u1", "drafttag"));
+    assert.equal(byTag.ok, true);
+    assert.deepEqual(byTag.items, ["doc-folder-tag"]);
+
+    const byJpTag = JSON.parse(await offline.searchCachedDocumentIds("u1", "設定資料"));
+    assert.equal(byJpTag.ok, true);
+    assert.deepEqual(byJpTag.items, ["doc-folder-tag"]);
+
+    const noMatch = JSON.parse(await offline.searchCachedDocumentIds("u1", "nonexistent"));
+    assert.equal(noMatch.ok, true);
+    assert.deepEqual(noMatch.items, []);
+  });
+
+  it("TamaTsuzuraFileTransferBridge.copyText uses navigator.clipboard, textarea fallback, and handles errors gracefully", async () => {
+    const files = new TamaTsuzuraFileTransferBridge();
+    const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    try {
+      let copiedValue = null;
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: {
+          clipboard: {
+            writeText: async (txt) => {
+              copiedValue = txt;
+            },
+          },
+        },
+      });
+      const okRes = JSON.parse(await files.copyText("const a = 1;"));
+      assert.equal(okRes.ok, true);
+      assert.equal(copiedValue, "const a = 1;");
+
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: {
+          clipboard: {
+            writeText: async () => {
+              throw new Error("Permission denied");
+            },
+          },
+        },
+      });
+      const failRes = JSON.parse(await files.copyText("fail"));
+      assert.equal(failRes.ok, false);
+      assert.match(failRes.error, /Permission denied/);
+
+      // Textarea + execCommand("copy") fallback (success & failure)
+      let appended = null;
+      let removed = false;
+      let focusOpts = null;
+      let prevFocusRestored = null;
+      let execResult = true;
+      const prevActiveEl = {
+        isConnected: true,
+        focus: (opts) => {
+          prevFocusRestored = opts;
+        },
+      };
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: {},
+      });
+      Object.defineProperty(globalThis, "document", {
+        configurable: true,
+        value: {
+          activeElement: prevActiveEl,
+          body: {
+            appendChild: (node) => {
+              appended = node;
+            },
+          },
+          createElement: (tag) => {
+            assert.equal(tag, "textarea");
+            return {
+              value: "",
+              style: {},
+              setAttribute: () => {},
+              focus: (opts) => {
+                focusOpts = opts;
+              },
+              select: () => {},
+              setSelectionRange: () => {},
+              remove: () => {
+                removed = true;
+              },
+            };
+          },
+          execCommand: (cmd) => {
+            assert.equal(cmd, "copy");
+            return execResult;
+          },
+        },
+      });
+      const fallbackOk = JSON.parse(await files.copyText("fallback-code"));
+      assert.equal(fallbackOk.ok, true);
+      assert.equal(appended.value, "fallback-code");
+      assert.equal(appended.style.fontSize, "16px");
+      assert.deepEqual(focusOpts, { preventScroll: true });
+      assert.equal(removed, true);
+      assert.deepEqual(prevFocusRestored, { preventScroll: true });
+
+      execResult = false;
+      const fallbackFail = JSON.parse(await files.copyText("fallback-fail"));
+      assert.equal(fallbackFail.ok, false);
+      assert.equal(fallbackFail.error, "Clipboard copy failed");
+    } finally {
+      if (prevNav) {
+        Object.defineProperty(globalThis, "navigator", prevNav);
+      } else {
+        delete globalThis.navigator;
+      }
+      if (prevDoc) {
+        Object.defineProperty(globalThis, "document", prevDoc);
+      } else {
+        delete globalThis.document;
+      }
+    }
+  });
+
+  it("shouldCloseOverflowMenuOnEscape closes open menus only when no modal/recording blocks Escape", () => {
+    const makeDoc = (selectors) => ({
+      querySelector: (sel) => (selectors.includes(sel) ? {} : null),
+    });
+    assert.equal(
+      shouldCloseOverflowMenuOnEscape({ key: "Escape" }, makeDoc([".tt-overflow-panel.tt-overflow-open"])),
+      true
+    );
+    assert.equal(
+      shouldCloseOverflowMenuOnEscape({ key: "Escape" }, makeDoc([])),
+      false
+    );
+    assert.equal(
+      shouldCloseOverflowMenuOnEscape(
+        { key: "Escape" },
+        makeDoc([".tt-overflow-panel.tt-overflow-open", ".tt-modal-backdrop"])
+      ),
+      false
+    );
+    assert.equal(
+      shouldCloseOverflowMenuOnEscape(
+        { key: "Escape", isComposing: true },
+        makeDoc([".tt-overflow-panel.tt-overflow-open"])
+      ),
+      false
+    );
+  });
+
+  it("extractPreviewAnchorTargetId decodes valid hash anchors and ignores non-anchors", () => {
+    assert.equal(extractPreviewAnchorTargetId("#tt-md-h-my-heading"), "tt-md-h-my-heading");
+    assert.equal(extractPreviewAnchorTargetId("#tt-md-h-%E7%AC%AC1%E7%AB%A0"), "tt-md-h-第1章");
+    assert.equal(extractPreviewAnchorTargetId("#"), null);
+    assert.equal(extractPreviewAnchorTargetId("https://example.com"), null);
+  });
+
+  it("handlePreviewAnchorClick scrolls inside preview, auto-expands truncated previews, prevents broken/empty hash navigation, and skips modified clicks", () => {
+    const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const prevRaf = Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame");
+    try {
+      const scrolled = [];
+      let expandClicks = 0;
+      const nodesById = new Map();
+      const inPreviewNodes = new Set();
+      let rafQueue = [];
+
+      const previewScope = {
+        contains: (node) => inPreviewNodes.has(node),
+        querySelector: (sel) => {
+          if (sel === '[data-preview-expand-all="true"]') {
+            return {
+              click: () => {
+                expandClicks += 1;
+              },
+            };
+          }
+          return null;
+        },
+      };
+
+      const makeHeading = (id, insidePreview = true) => {
+        const node = {
+          id,
+          scrollIntoView: (opts) => scrolled.push({ id, opts }),
+        };
+        nodesById.set(id, node);
+        if (insidePreview) {
+          inPreviewNodes.add(node);
+        }
+        return node;
+      };
+
+      const makeAnchorClickEvent = (href, extra = {}) => {
+        let prevented = false;
+        const anchor = {
+          getAttribute: (name) => (name === "href" ? href : null),
+          closest: (sel) => {
+            if (sel === '.tt-md-preview a[href^="#"]') return anchor;
+            if (sel === ".tt-preview-pane" || sel === ".tt-md-preview") return previewScope;
+            return null;
+          },
+        };
+        return {
+          button: 0,
+          defaultPrevented: false,
+          target: anchor,
+          preventDefault: () => {
+            prevented = true;
+          },
+          get wasPrevented() {
+            return prevented;
+          },
+          ...extra,
+        };
+      };
+
+      Object.defineProperty(globalThis, "document", {
+        configurable: true,
+        value: {
+          getElementById: (id) => nodesById.get(id) || null,
+          querySelector: () => null,
+        },
+      });
+      Object.defineProperty(globalThis, "requestAnimationFrame", {
+        configurable: true,
+        value: (cb) => {
+          rafQueue.push(cb);
+          return rafQueue.length;
+        },
+      });
+
+      // 1. Existing target in preview scrolls smoothly and prevents default
+      makeHeading("tt-md-h-intro", true);
+      const ev1 = makeAnchorClickEvent("#tt-md-h-intro");
+      handlePreviewAnchorClick(ev1);
+      assert.equal(ev1.wasPrevented, true);
+      assert.deepEqual(scrolled, [{ id: "tt-md-h-intro", opts: { block: "start" } }]);
+
+      // 2. Modified click does NOT prevent default or scroll
+      const evMod = makeAnchorClickEvent("#tt-md-h-intro", { ctrlKey: true });
+      handlePreviewAnchorClick(evMod);
+      assert.equal(evMod.wasPrevented, false);
+      assert.equal(scrolled.length, 1);
+
+      // 3. Empty "#" and missing target still prevent default (no History/hash pollution)
+      const evEmpty = makeAnchorClickEvent("#");
+      handlePreviewAnchorClick(evEmpty);
+      assert.equal(evEmpty.wasPrevented, true);
+
+      // 4. Target outside preview is ignored (scoped to preview)
+      makeHeading("tt-md-h-outside", false);
+      const evOutside = makeAnchorClickEvent("#tt-md-h-outside");
+      handlePreviewAnchorClick(evOutside);
+      assert.equal(evOutside.wasPrevented, true);
+      assert.equal(scrolled.length, 1);
+
+      // 5. Truncated preview expands and scrolls once heading appears on rAF; newer click cancels older poll
+      rafQueue = [];
+      expandClicks = 0;
+      const evLate = makeAnchorClickEvent("#tt-md-h-late-chapter");
+      handlePreviewAnchorClick(evLate);
+      assert.equal(evLate.wasPrevented, true);
+      assert.equal(expandClicks, 1);
+      assert.equal(rafQueue.length, 1);
+
+      // First rAF tick before heading renders schedules next tick
+      const firstTick = rafQueue.shift();
+      firstTick();
+      assert.equal(scrolled.length, 1);
+      assert.equal(rafQueue.length, 1);
+
+      // Heading renders after Wasm expansion
+      makeHeading("tt-md-h-late-chapter", true);
+      const secondTick = rafQueue.shift();
+      secondTick();
+      assert.deepEqual(scrolled[1], { id: "tt-md-h-late-chapter", opts: { block: "start" } });
+
+      // 6. Newer anchor click cancels stale in-flight rAF poll
+      rafQueue = [];
+      const evStale = makeAnchorClickEvent("#tt-md-h-stale-heading");
+      handlePreviewAnchorClick(evStale);
+      assert.equal(rafQueue.length, 1);
+      const staleTick = rafQueue.shift();
+      const evNewer = makeAnchorClickEvent("#tt-md-h-intro");
+      handlePreviewAnchorClick(evNewer);
+      makeHeading("tt-md-h-stale-heading", true);
+      staleTick();
+      assert.equal(scrolled.some((s) => s.id === "tt-md-h-stale-heading"), false);
+    } finally {
+      if (prevDoc) {
+        Object.defineProperty(globalThis, "document", prevDoc);
+      } else {
+        delete globalThis.document;
+      }
+      if (prevRaf) {
+        Object.defineProperty(globalThis, "requestAnimationFrame", prevRaf);
+      } else {
+        delete globalThis.requestAnimationFrame;
+      }
+    }
   });
 });

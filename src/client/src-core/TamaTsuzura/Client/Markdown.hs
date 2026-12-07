@@ -3,6 +3,7 @@
 {-# LANGUAGE NoFieldSelectors           #-}
 {-# LANGUAGE OverloadedRecordDot        #-}
 {-# LANGUAGE OverloadedStrings          #-}
+{-# LANGUAGE ScopedTypeVariables        #-}
 
 module TamaTsuzura.Client.Markdown
     ( -- * 安全な URL 型
@@ -14,10 +15,13 @@ module TamaTsuzura.Client.Markdown
     , MarkdownInline(..)
     , MarkdownBlock(..)
       -- * 純粋パーサ・Miso レンダラ
+    , CodeBlockCopyConfig(..)
     , parseMarkdown
     , parseInlines
     , inlinesPlainText
+    , normalizeAnchorHref
     , renderMarkdownBlocks
+    , renderMarkdownBlocksWithCodeCopy
     , renderMarkdownView
       -- * スタンドアロン HTML / 小説サイト向け AST シリアライザ
     , HtmlBoutenStyle(..)
@@ -27,6 +31,7 @@ module TamaTsuzura.Client.Markdown
     , renderBlocksAsNovelPlainText
     ) where
 
+import qualified Data.ByteString         as BS
 import qualified Data.Char               as Char
 import           Data.IntSet             (IntSet)
 import qualified Data.IntSet             as IntSet
@@ -35,8 +40,11 @@ import           Data.Set                (Set)
 import qualified Data.Set                as Set
 import           Data.Text               (Text)
 import qualified Data.Text               as Txt
+import qualified Data.Text.Encoding      as TxtEnc
+import           Data.Word               (Word8)
 import           Miso                    (Attribute, View, text)
 import qualified Miso.Html.Element       as H
+import qualified Miso.Html.Event         as HE
 import qualified Miso.Html.Property      as HP
 import qualified Miso.Property           as MP
 import           Miso.String             (ms)
@@ -60,6 +68,7 @@ import           TamaTsuzura.Common.Text
     ( ToText(..)
     , assignUniqueSlug
     , headingAnchorPrefix
+    , slugifyHeading
     , toHeadingAnchorId
     )
 
@@ -1462,31 +1471,93 @@ stripUpTo3Spaces = go (0 :: Int)
             Just (' ', rest) -> go (n + 1) rest
             _                -> s
 
+-- | プレビュー内フェンスドコードブロックへ言語ラベルおよびコピーボタンを付与するための設定。
+data CodeBlockCopyConfig action = CodeBlockCopyConfig
+    { copyLabel     :: !Text
+      -- ^ コピーボタンの表示ラベル
+    , copyAriaLabel :: !Text
+      -- ^ コピーボタンの @aria-label@
+    , onCopy        :: !(Text -> action)
+      -- ^ コピー対象コード本文を受け取る Miso アクション生成関数
+    }
+
+-- | Markdown の @#...@ ページ内アンカーリンクを、見出し DOM @id@ 生成規約
+-- ('slugifyHeading' + 'toHeadingAnchorId') に一致するよう正規化する。
+-- パーセントエンコード済み UTF-8（例: @#%E7%AC%AC1%E7%AB%A0@, @#hello%20world@）や
+-- 大文字小文字混在の既付与プレフィックス (@#TT-MD-H-...@) も安全に復元した上で正規化する。
+-- 非アンカー URL や空フラグメント (@"#"@) はそのまま返す。
+normalizeAnchorHref :: Text -> Text
+normalizeAnchorHref rawHref = case Txt.stripPrefix "#" rawHref of
+    Just frag | not (Txt.null frag) ->
+        let decoded :: Text
+            decoded = percentDecodeUtf8Lenient frag
+
+            prefixLen :: Int
+            prefixLen = Txt.length headingAnchorPrefix
+
+            rawSlug :: Text
+            rawSlug =
+                if Txt.toLower (Txt.take prefixLen decoded) == headingAnchorPrefix
+                    then Txt.drop prefixLen decoded
+                    else decoded
+        in  "#" <> toHeadingAnchorId (slugifyHeading rawSlug)
+    _ -> rawHref
+
+percentDecodeUtf8Lenient :: Text -> Text
+percentDecodeUtf8Lenient raw
+    | not (Txt.any (== '%') raw) = raw
+    | otherwise =
+        TxtEnc.decodeUtf8Lenient (BS.pack (decodeBytes (BS.unpack (TxtEnc.encodeUtf8 raw))))
+  where
+    decodeBytes :: [Word8] -> [Word8]
+    decodeBytes [] = []
+    decodeBytes (0x25 : hi : lo : rest)
+        | Just h <- hexNibble hi
+        , Just l <- hexNibble lo =
+            (h * 16 + l) : decodeBytes rest
+    decodeBytes (b : rest) = b : decodeBytes rest
+
+    hexNibble :: Word8 -> Maybe Word8
+    hexNibble w
+        | w >= 0x30 && w <= 0x39 = Just (w - 0x30)
+        | w >= 0x41 && w <= 0x46 = Just (w - 0x41 + 10)
+        | w >= 0x61 && w <= 0x66 = Just (w - 0x61 + 10)
+        | otherwise              = Nothing
+
 -- | パース済み Markdown ブロック AST を安全な Miso 'View' ツリーへレンダリングする。
 -- 各見出しへ決定的な @id@ アンカー属性を付与し、TOC リンクと一致させる。
 renderMarkdownBlocks :: [MarkdownBlock] -> View context props model action
-renderMarkdownBlocks blocks =
-    H.div_ [ HP.class_ "tt-md-preview" ] (fst (renderBlocksWithSlugs Set.empty blocks))
+renderMarkdownBlocks = renderMarkdownBlocksWithCodeCopy Nothing
+
+-- | コードブロックの言語ラベルおよびワンクリックコピー設定を指定して Markdown ブロック AST を描画する。
+renderMarkdownBlocksWithCodeCopy ::
+       Maybe (CodeBlockCopyConfig action)
+    -> [MarkdownBlock]
+    -> View context props model action
+renderMarkdownBlocksWithCodeCopy mCopyCfg blocks =
+    H.div_ [ HP.class_ "tt-md-preview" ] (fst (renderBlocksWithSlugs mCopyCfg Set.empty blocks))
 
 -- | Markdown テキストを直接安全な Miso 'View' へレンダリングする。
 renderMarkdownView :: Text -> View context props model action
 renderMarkdownView = renderMarkdownBlocks . parseMarkdown
 
 renderBlocksWithSlugs ::
-       Set Text
+       Maybe (CodeBlockCopyConfig action)
+    -> Set Text
     -> [MarkdownBlock]
     -> ([View context props model action], Set Text)
-renderBlocksWithSlugs used [] = ([], used)
-renderBlocksWithSlugs used (b : bs) =
-    let (v, used1) = renderBlockWithSlugs used b
-        (vs, used2) = renderBlocksWithSlugs used1 bs
+renderBlocksWithSlugs _ used [] = ([], used)
+renderBlocksWithSlugs mCopyCfg used (b : bs) =
+    let (v, used1) = renderBlockWithSlugs mCopyCfg used b
+        (vs, used2) = renderBlocksWithSlugs mCopyCfg used1 bs
     in  (v : vs, used2)
 
 renderBlockWithSlugs ::
-       Set Text
+       Maybe (CodeBlockCopyConfig action)
+    -> Set Text
     -> MarkdownBlock
     -> (View context props model action, Set Text)
-renderBlockWithSlugs used (MdHeading level inlines) =
+renderBlockWithSlugs _ used (MdHeading level inlines) =
     let (uniqueSlug, nextUsed) = assignUniqueSlug used (inlinesPlainText inlines)
 
         idAttr :: [Attribute model action]
@@ -1504,11 +1575,11 @@ renderBlockWithSlugs used (MdHeading level inlines) =
             5 -> H.h5_ idAttr children
             _ -> H.h6_ idAttr children
     in  (viewNode, nextUsed)
-renderBlockWithSlugs used (MdBlockQuote innerBlocks) =
-    let (innerViews, nextUsed) = renderBlocksWithSlugs used innerBlocks
+renderBlockWithSlugs mCopyCfg used (MdBlockQuote innerBlocks) =
+    let (innerViews, nextUsed) = renderBlocksWithSlugs mCopyCfg used innerBlocks
     in  (H.blockquote_ [ HP.class_ "tt-md-quote" ] innerViews, nextUsed)
-renderBlockWithSlugs used other =
-    (renderBlock other, used)
+renderBlockWithSlugs mCopyCfg used other =
+    (renderBlock mCopyCfg other, used)
 
 -- | パース済みインライン AST リストからプレーンな表示テキストを抽出する。
 -- 'TamaTsuzura.Common.Text.stripInlineMarkdownForSlug' と同一の文字列を返し、
@@ -1529,29 +1600,62 @@ inlinesPlainText = Txt.concat . map go
     go InlineSoftBreak       = " "
     go InlineHardBreak       = " "
 
-renderBlock :: MarkdownBlock -> View context props model action
-renderBlock (MdHeading level inlines) =
-    fst (renderBlockWithSlugs Set.empty (MdHeading level inlines))
-renderBlock (MdParagraph inlines) =
+renderBlock ::
+       forall context props model action.
+       Maybe (CodeBlockCopyConfig action)
+    -> MarkdownBlock
+    -> View context props model action
+renderBlock mCopyCfg (MdHeading level inlines) =
+    fst (renderBlockWithSlugs mCopyCfg Set.empty (MdHeading level inlines))
+renderBlock _ (MdParagraph inlines) =
     H.p_ [] (map renderInline inlines)
-renderBlock (MdCodeBlock mLang codeBody) =
+renderBlock mCopyCfg (MdCodeBlock mLang codeBody) =
     let codeAttrs :: [Attribute model action]
         codeAttrs = case mLang of
             Nothing   -> []
             Just lang -> [ HP.class_ (ms ("language-" <> lang)) ]
-    in  H.pre_ [ HP.class_ "tt-md-pre" ]
-            [ H.code_ codeAttrs [ text (ms codeBody) ] ]
-renderBlock (MdBlockQuote innerBlocks) =
-    H.blockquote_ [ HP.class_ "tt-md-quote" ] (map renderBlock innerBlocks)
-renderBlock (MdUnorderedList items) =
-    H.ul_ [ HP.class_ "tt-md-list" ] (map renderListItem items)
-renderBlock (MdOrderedList startNum items) =
+
+        preNode :: View context props model action
+        preNode =
+            H.pre_ [ HP.class_ "tt-md-pre" ]
+                [ H.code_ codeAttrs [ text (ms codeBody) ] ]
+    in  case mCopyCfg of
+            Nothing -> preNode
+            Just cfg ->
+                let langLabel :: Text
+                    langLabel = fromMaybe "" mLang
+
+                    headerClass :: Text
+                    headerClass =
+                        if isNothing mLang
+                            then "tt-md-code-header tt-md-code-header-nolang"
+                            else "tt-md-code-header"
+                in  H.div_ [ HP.class_ "tt-md-code-block" ]
+                        [ H.div_ [ HP.class_ (ms headerClass) ]
+                            [ H.span_ [ HP.class_ "tt-md-code-lang" ]
+                                [ text (ms langLabel) ]
+                            , H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-md-code-copy-btn"
+                                , HP.aria_ "label" (ms cfg.copyAriaLabel)
+                                , HP.title_ (ms cfg.copyAriaLabel)
+                                , HE.onClick (cfg.onCopy codeBody)
+                                ]
+                                [ text (ms cfg.copyLabel) ]
+                            ]
+                        , preNode
+                        ]
+renderBlock mCopyCfg (MdBlockQuote innerBlocks) =
+    H.blockquote_ [ HP.class_ "tt-md-quote" ] (map (renderBlock mCopyCfg) innerBlocks)
+renderBlock mCopyCfg (MdUnorderedList items) =
+    H.ul_ [ HP.class_ "tt-md-list" ] (map (renderListItem mCopyCfg) items)
+renderBlock mCopyCfg (MdOrderedList startNum items) =
     let listAttrs :: [Attribute model action]
         listAttrs =
             [ HP.class_ "tt-md-list" ]
                 <> [ MP.textProp "start" (ms (Txt.pack (show startNum))) | startNum /= 1 ]
-    in  H.ol_ listAttrs (map renderListItem items)
-renderBlock (MdTable aligns headers rows) =
+    in  H.ol_ listAttrs (map (renderListItem mCopyCfg) items)
+renderBlock _ (MdTable aligns headers rows) =
     H.div_ [ HP.class_ "tt-md-table-wrap" ]
         [ H.table_ [ HP.class_ "tt-md-table" ]
             [ H.thead_ []
@@ -1581,16 +1685,20 @@ renderBlock (MdTable aligns headers rows) =
     alignClassAttr AlignLeft    = [ HP.class_ "tt-md-align-left" ]
     alignClassAttr AlignCenter  = [ HP.class_ "tt-md-align-center" ]
     alignClassAttr AlignRight   = [ HP.class_ "tt-md-align-right" ]
-renderBlock MdThematicBreak =
+renderBlock _ MdThematicBreak =
     H.hr_ [ HP.class_ "tt-md-hr" ]
 
-renderListItem :: ListItem -> View context props model action
-renderListItem item =
+renderListItem ::
+       forall context props model action.
+       Maybe (CodeBlockCopyConfig action)
+    -> ListItem
+    -> View context props model action
+renderListItem mCopyCfg item =
     let inlineViews :: [View context props model action]
         inlineViews = map renderInline item.content
 
         childViews :: [View context props model action]
-        childViews = map renderBlock item.children
+        childViews = map (renderBlock mCopyCfg) item.children
     in  case item.taskChecked of
             Nothing ->
                 H.li_ [] (inlineViews <> childViews)
@@ -1624,11 +1732,7 @@ renderInlineWith _ (InlineLink safeUrl labelInlines) =
         rawHref = toText safeUrl
 
         hrefTxt :: Text
-        hrefTxt = case Txt.stripPrefix "#" rawHref of
-            Just frag
-                | not (Txt.null frag) && not (Txt.isPrefixOf headingAnchorPrefix frag) ->
-                    "#" <> toHeadingAnchorId frag
-            _ -> rawHref
+        hrefTxt = normalizeAnchorHref rawHref
 
         -- フラグメントアンカー (#...) と mailto: 以外はすべて別タブで開き、
         -- 相対パスリンクによる同一タブ SPA 離脱（未保存状態の喪失等）を防止する。
@@ -1863,6 +1967,7 @@ wrapStandaloneHtmlDocument docTitle bodyHtml =
             , ".tt-md-ruby { ruby-position: over; }\n"
             , ".tt-md-ruby rt { font-size: 0.58em; line-height: 1.1; }\n"
             , ".tt-md-bouten { -webkit-text-emphasis: filled dot; text-emphasis: filled dot; -webkit-text-emphasis-position: over right; text-emphasis-position: over right; -webkit-text-emphasis-color: currentColor; text-emphasis-color: currentColor; }\n"
+            , "@media print { body { max-width: none; margin: 0; padding: 0; color: #000000; background: #ffffff; } a { color: #000000; text-decoration: underline; } blockquote { color: #1f2937; border-color: #9ca3af; } th, td { border-color: #d1d5db; } pre { background: #f8fafc; color: #000000; border: 1px solid #d1d5db; white-space: pre-wrap; word-break: break-word; overflow: visible; } code { background: #f3f4f6; color: #000000; } h1, h2, h3, h4, h5, h6 { break-after: avoid; page-break-after: avoid; } pre, blockquote, tr, img { break-inside: avoid; page-break-inside: avoid; } }\n"
             , "</style>\n</head>\n<body>\n<main class=\"tt-md-preview\">\n"
             , bodyHtml
             , "</main>\n</body>\n</html>\n"
@@ -1987,11 +2092,7 @@ renderHtmlInline bStyle (InlineLink safeUrl labelInlines) =
     let rawHref :: Text
         rawHref = toText safeUrl
         hrefTxt :: Text
-        hrefTxt = case Txt.stripPrefix "#" rawHref of
-            Just frag
-                | not (Txt.null frag) && not (Txt.isPrefixOf headingAnchorPrefix frag) ->
-                    "#" <> toHeadingAnchorId frag
-            _ -> rawHref
+        hrefTxt = normalizeAnchorHref rawHref
         safeHref :: Text
         safeHref = escapeHtmlText hrefTxt
         targetAttrs :: Text

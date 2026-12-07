@@ -194,6 +194,8 @@ data FileTransferClient = FileTransferClient
       -- ^ 進行中の一括エクスポートを完結させ、Blob ダウンロードを実行する (ハンドル, 総件数)
     , abortBulkExport     :: !(Int -> IO ())
       -- ^ キャンセル・エラー時に進行中の一括エクスポートチャンクを解放する
+    , copyText            :: !(Text -> IO (Either Text ()))
+      -- ^ テキストをブラウザのクリップボードへコピーする
     }
 
 -- | ファイル選択ダイアログの @accept@ 属性値。
@@ -498,13 +500,17 @@ instance FromJSON ExportJsPayload where
 
 -- | JSFFI の @exportTextFile()@ 応答 JSON をデコードする。
 decodeExportResultJson :: Text -> Either Text ()
-decodeExportResultJson rawJson =
+decodeExportResultJson = decodeOkResultJson "export" "File export failed"
+
+-- | JSFFI の @{ ok, error }@ 応答 JSON を汎用デコードする。
+decodeOkResultJson :: Text -> Text -> Text -> Either Text ()
+decodeOkResultJson label defaultErr rawJson =
     case ePayload of
         Left parseErr ->
-            Left ("Malformed JSFFI export payload: " <> Txt.pack parseErr)
+            Left ("Malformed JSFFI " <> label <> " payload: " <> Txt.pack parseErr)
         Right payload
             | payload.ok -> Right ()
-            | otherwise  -> Left (fromMaybe "File export failed" payload.errMsg)
+            | otherwise  -> Left (fromMaybe defaultErr payload.errMsg)
   where
     ePayload :: Either String ExportJsPayload
     ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
@@ -601,6 +607,10 @@ foreign import javascript unsafe
 foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.abortBulkExport === 'function') { globalThis.__tamatsuzuraFiles.abortBulkExport($1); }"
     jsAbortBulkExport :: Int -> IO ()
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.copyText === 'function') { return await globalThis.__tamatsuzuraFiles.copyText($1); } return JSON.stringify({ ok: false, error: 'Clipboard bridge is unavailable' }); })()"
+    jsCopyText :: JSVal -> IO JSVal
 #endif
 
 -- | ブラウザの Blob / File API ブリッジを用いる標準 'FileTransferClient'。
@@ -613,6 +623,7 @@ browserFileTransferClient = FileTransferClient
     , appendBulkExportDoc = appendBulkExportDocBrowser
     , finishBulkExport    = finishBulkExportBrowser
     , abortBulkExport     = abortBulkExportBrowser
+    , copyText            = copyTextBrowser
     }
 
 data BulkBeginJsPayload = BulkBeginJsPayload
@@ -716,4 +727,18 @@ pickImportFileBrowser = do
 #else
 pickImportFileBrowser =
     pure FilePickCancelled
+#endif
+
+copyTextBrowser :: Text -> IO (Either Text ())
+#ifdef WASM
+copyTextBrowser txt = do
+    txtVal  <- toJSVal txt
+    rawVal  <- jsCopyText txtVal
+    mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+    pure $ case mRawTxt of
+        Nothing     -> Left "JSFFI copyText returned a non-string value"
+        Just rawTxt -> decodeOkResultJson "clipboard" "Clipboard copy failed" rawTxt
+#else
+copyTextBrowser _txt =
+    pure (Left "Browser clipboard copy is only available in the WebAssembly runtime")
 #endif

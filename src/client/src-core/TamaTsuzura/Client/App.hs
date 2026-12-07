@@ -1978,6 +1978,10 @@ data ClientAction
       -- ^ 孤立ドラフトをローカルから破棄する
     | ExportCurrentDocument
       -- ^ 現在編集中の文書を Markdown またはプレーンテキストとしてダウンロードする
+    | CopyPreviewCode !Text
+      -- ^ Markdown プレビュー内コードブロックの本文をクリップボードへコピーする
+    | PreviewCodeCopied !(Either Text ())
+      -- ^ プレビューコードブロックのクリップボードコピー結果
     | OpenExportModal
       -- ^ 形式変換エクスポートモーダルを開く
     | CloseExportModal
@@ -4698,6 +4702,8 @@ mayAffectPreview action = case action of
     ToggleListFormat{}                    -> False
     ToggleBlockquote                      -> False
     InsertLinkSnippet                     -> False
+    CopyPreviewCode{}                     -> False
+    PreviewCodeCopied{}                   -> False
     OpenExportModal                       -> False
     CloseExportModal                      -> False
     SetExportTarget{}                     -> False
@@ -4878,6 +4884,8 @@ mayChangeSelectedDocument action = case action of
     InsertLinkSnippet                         -> False
     OpenExportModal                           -> False
     CloseExportModal                          -> False
+    CopyPreviewCode{}                         -> False
+    PreviewCodeCopied{}                       -> False
     SetExportTarget{}                         -> False
     SetExportBoutenOption{}                   -> False
     SetExportHtmlBoutenStyle{}                -> False
@@ -7754,6 +7762,14 @@ updateClientCore env action = case action of
                 let spec :: ExportSpec
                     spec = buildExportSpec st.draft.titleInput st.draft.body st.draft.format
                 io (ExportFinished spec.fileName <$> env.fileTransfer.exportFile spec)
+    CopyPreviewCode codeTxt ->
+        io (PreviewCodeCopied <$> env.fileTransfer.copyText codeTxt)
+    PreviewCodeCopied (Right ()) ->
+        modify $ \ s -> setAutoDismissNotice env.messages.noticeCodeCopied s
+            { lastError = Nothing
+            }
+    PreviewCodeCopied (Left errTxt) ->
+        modify (\ s -> s { lastError = Just (env.messages.errCopyFailedPrefix <> errTxt) })
     OpenExportModal ->
         modify $ \ s ->
             if isJust s.selectedDocument

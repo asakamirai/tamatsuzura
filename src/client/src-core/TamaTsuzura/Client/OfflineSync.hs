@@ -1472,6 +1472,8 @@ filterCachedDocumentsSorted uid statusFilter rawSearch mTag mFolder includeSubfo
         | otherwise =
             Txt.isInfixOf normalizedSearch (Txt.toCaseFold (toText doc.title))
                 || Txt.isInfixOf normalizedSearch (Txt.toCaseFold (toText doc.body))
+                || maybe False (Txt.isInfixOf normalizedSearch . Txt.toCaseFold . toText) doc.folder
+                || any (Txt.isInfixOf normalizedSearch . Txt.toCaseFold . toText) (tagSetToList doc.tags)
 
 -- | オフライン時に本文抜きキャッシュメタデータ一覧 ('CachedDocumentSummary') から
 -- 指定フィルタ条件とソート順に一致するサマリ一覧を構築する。
@@ -1521,6 +1523,8 @@ filterCachedSummariesSorted uid statusFilter rawSearch mTag mFolder includeSubfo
         | Txt.null normalizedSearch = True
         | otherwise =
             Txt.isInfixOf normalizedSearch (Txt.toCaseFold (toText s.title))
+                || maybe False (Txt.isInfixOf normalizedSearch . Txt.toCaseFold . toText) s.folder
+                || any (Txt.isInfixOf normalizedSearch . Txt.toCaseFold . toText) (tagSetToList s.tags)
 
 -- | キャッシュ済み文書の軽量メタデータ一覧から、稼働中文書が保有する一意・ソート済みの
 -- タグ一覧およびフォルダ一覧を再集計する (オフライン起動・オフライン保存時のフィルタ補完用)。

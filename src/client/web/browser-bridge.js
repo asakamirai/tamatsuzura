@@ -217,6 +217,105 @@ function findDocumentListAnchor(target) {
   return el.closest("a.tt-doc-select-btn[href]");
 }
 
+function extractPreviewAnchorTargetId(rawHref) {
+  if (typeof rawHref !== "string" || !rawHref.startsWith("#") || rawHref.length <= 1) {
+    return null;
+  }
+  const rawFrag = rawHref.slice(1);
+  try {
+    const decoded = decodeURIComponent(rawFrag);
+    return decoded.length > 0 ? decoded : null;
+  } catch (_err) {
+    return rawFrag;
+  }
+}
+
+let previewAnchorJumpSeq = 0;
+
+function handlePreviewAnchorClick(event) {
+  if (!event || event.defaultPrevented) {
+    return;
+  }
+  const isModified = Boolean(event.ctrlKey || event.metaKey || event.shiftKey || event.altKey);
+  const isPrimaryButton = event.button === undefined || event.button === 0;
+  if (!isPrimaryButton || isModified) {
+    return;
+  }
+  const rawTarget = event.target;
+  const el = rawTarget && typeof rawTarget.closest === "function"
+    ? rawTarget
+    : rawTarget && rawTarget.parentElement;
+  if (!el || typeof el.closest !== "function") {
+    return;
+  }
+  const anchor = el.closest('.tt-md-preview a[href^="#"]');
+  if (!anchor) {
+    return;
+  }
+  // Always prevent native fragment navigation inside the preview pane so
+  // broken/empty "#..." anchors never pollute window.location.hash or History.
+  if (typeof event.preventDefault === "function") {
+    event.preventDefault();
+  }
+  const targetId = extractPreviewAnchorTargetId(anchor.getAttribute("href"));
+  if (!targetId || typeof document === "undefined") {
+    return;
+  }
+  const previewScope = anchor.closest(".tt-preview-pane") || anchor.closest(".tt-md-preview");
+  const findTargetInPreview = () => {
+    const node = typeof document.getElementById === "function"
+      ? document.getElementById(targetId)
+      : null;
+    if (!node) {
+      return null;
+    }
+    if (previewScope && typeof previewScope.contains === "function") {
+      return previewScope.contains(node) ? node : null;
+    }
+    return node;
+  };
+  const scrollToHeading = (node) => {
+    if (node && typeof node.scrollIntoView === "function") {
+      node.scrollIntoView({ block: "start" });
+    }
+  };
+  previewAnchorJumpSeq += 1;
+  const mySeq = previewAnchorJumpSeq;
+  const existing = findTargetInPreview();
+  if (existing) {
+    scrollToHeading(existing);
+    return;
+  }
+  const expandAllBtn =
+    (previewScope && typeof previewScope.querySelector === "function"
+      ? previewScope.querySelector('[data-preview-expand-all="true"]')
+      : null) ||
+    (typeof document.querySelector === "function"
+      ? document.querySelector('.tt-preview-pane [data-preview-expand-all="true"]')
+      : null);
+  if (!expandAllBtn || typeof expandAllBtn.click !== "function") {
+    return;
+  }
+  expandAllBtn.click();
+  const deadline = Date.now() + 2000;
+  const waitForHeading = () => {
+    if (mySeq !== previewAnchorJumpSeq) {
+      return;
+    }
+    const appeared = findTargetInPreview();
+    if (appeared) {
+      scrollToHeading(appeared);
+      return;
+    }
+    if (Date.now() < deadline && typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(waitForHeading);
+    }
+  };
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(waitForHeading);
+  }
+}
+
 function handleDocumentListLinkClick(event) {
   const anchor = findDocumentListAnchor(event && event.target);
   if (!anchor) {
@@ -445,6 +544,9 @@ function initMobileViewportAndFocusBridge() {
     // Preserve SPA navigation on unmodified primary clicks for document-list links while
     // allowing Ctrl/Cmd/Shift/middle-click to open a new tab without switching the source tab.
     document.addEventListener("click", handleDocumentListLinkClick, true);
+    // Support smooth in-preview anchor jumps, automatically expanding truncated >250-block
+    // previews when the target heading has not yet been rendered into the DOM.
+    document.addEventListener("click", handlePreviewAnchorClick, false);
 
     // Modal Escape close, Tab focus trap, and Command Palette Arrow/Enter keyboard navigation
     const FOCUSABLE_SELECTOR = [
@@ -510,6 +612,43 @@ function initMobileViewportAndFocusBridge() {
           event.preventDefault();
           event.stopPropagation();
           toastCloseBtn.click();
+          return;
+        }
+      }
+      if (event.key === "Escape" && shouldCloseOverflowMenuOnEscape(event, document)) {
+        const openPanel = document.querySelector(".tt-overflow-panel.tt-overflow-open");
+        const wrap = openPanel && typeof openPanel.closest === "function"
+          ? openPanel.closest(".tt-overflow-wrap")
+          : null;
+        let triggerBtn = null;
+        if (wrap) {
+          try {
+            triggerBtn = wrap.querySelector(':scope > button[aria-expanded="true"]');
+          } catch (_scopeErr) {
+            triggerBtn = null;
+          }
+          if (!triggerBtn) {
+            triggerBtn = wrap.querySelector('button[aria-expanded="true"]');
+          }
+        } else {
+          triggerBtn = document.querySelector('.tt-overflow-wrap > button[aria-expanded="true"]') ||
+            document.querySelector('.tt-overflow-wrap button[aria-expanded="true"]');
+        }
+        const closeTarget =
+          (wrap && wrap.querySelector(".tt-overflow-backdrop")) ||
+          document.querySelector(".tt-overflow-backdrop") ||
+          triggerBtn;
+        if (closeTarget && typeof closeTarget.click === "function") {
+          event.preventDefault();
+          event.stopPropagation();
+          closeTarget.click();
+          if (triggerBtn && typeof triggerBtn.focus === "function" && typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => {
+              if (triggerBtn.isConnected) {
+                triggerBtn.focus();
+              }
+            });
+          }
           return;
         }
       }
@@ -1512,6 +1651,76 @@ class TamaTsuzuraFileTransferBridge {
     }
   }
 
+  async copyText(text) {
+    const value = typeof text === "string" ? text : String(text ?? "");
+    let clipboardErr = null;
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function"
+    ) {
+      try {
+        await navigator.clipboard.writeText(value);
+        return JSON.stringify({ ok: true });
+      } catch (err) {
+        clipboardErr = err;
+      }
+    }
+    let fallbackAttempted = false;
+    if (
+      typeof document !== "undefined" &&
+      document.body &&
+      typeof document.createElement === "function" &&
+      typeof document.execCommand === "function"
+    ) {
+      fallbackAttempted = true;
+      let ta = null;
+      const prevActive = document.activeElement;
+      try {
+        ta = document.createElement("textarea");
+        ta.value = value;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "0";
+        ta.style.left = "0";
+        ta.style.width = "1px";
+        ta.style.height = "1px";
+        ta.style.padding = "0";
+        ta.style.border = "0";
+        ta.style.fontSize = "16px";
+        ta.style.opacity = "0";
+        ta.style.pointerEvents = "none";
+        document.body.appendChild(ta);
+        ta.focus({ preventScroll: true });
+        ta.select();
+        ta.setSelectionRange(0, value.length);
+        const copied = Boolean(document.execCommand("copy"));
+        if (copied) {
+          return JSON.stringify({ ok: true });
+        }
+      } catch (err) {
+        clipboardErr = clipboardErr || err;
+      } finally {
+        if (ta && typeof ta.remove === "function") {
+          ta.remove();
+        }
+        if (prevActive && prevActive.isConnected && typeof prevActive.focus === "function") {
+          try {
+            prevActive.focus({ preventScroll: true });
+          } catch (_focusErr) {
+            // Ignore focus restoration failures
+          }
+        }
+      }
+    }
+    const detail = clipboardErr && clipboardErr.message
+      ? String(clipboardErr.message)
+      : fallbackAttempted
+        ? "Clipboard copy failed"
+        : "Clipboard API is unavailable";
+    return JSON.stringify({ ok: false, error: detail });
+  }
+
   pickTextFile(accept, maxBytes) {
     if (typeof document === "undefined") {
       return Promise.resolve(
@@ -2326,7 +2535,17 @@ class TamaTsuzuraOfflineStoreBridge {
             const doc = item.document;
             const title = typeof doc.title === "string" ? doc.title.toLowerCase() : "";
             const body = typeof doc.body === "string" ? doc.body.toLowerCase() : "";
-            if (title.includes(needle) || body.includes(needle)) {
+            const folder = typeof doc.folder === "string" ? doc.folder.toLowerCase() : "";
+            const tags = Array.isArray(doc.tags) ? doc.tags : [];
+            const tagMatched = tags.some(
+              (t) => typeof t === "string" && t.toLowerCase().includes(needle)
+            );
+            if (
+              title.includes(needle) ||
+              body.includes(needle) ||
+              folder.includes(needle) ||
+              tagMatched
+            ) {
               ids.push(item.docId);
             }
           }
@@ -3083,6 +3302,32 @@ function defaultIsToastInteracted() {
   return isToastHovered() || isToastFocused();
 }
 
+function shouldCloseOverflowMenuOnEscape(
+  event,
+  rootDoc = typeof document !== "undefined" ? document : null
+) {
+  if (
+    !event ||
+    !rootDoc ||
+    event.key !== "Escape" ||
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.keyCode === 229
+  ) {
+    return false;
+  }
+  if (typeof rootDoc.querySelector !== "function") {
+    return false;
+  }
+  if (
+    rootDoc.querySelector(".tt-modal-backdrop") ||
+    rootDoc.querySelector('[data-shortcut-recording="true"]')
+  ) {
+    return false;
+  }
+  return Boolean(rootDoc.querySelector(".tt-overflow-panel.tt-overflow-open"));
+}
+
 function shouldDismissToastOnEscape(
   event,
   rootDoc = typeof document !== "undefined" ? document : null
@@ -3478,18 +3723,22 @@ export {
   SYNC_CONFLICTS_STORE,
   TamaTsuzuraDiagnosticsBridge,
   TamaTsuzuraDraftStorageBridge,
+  TamaTsuzuraFileTransferBridge,
   TamaTsuzuraOfflineStoreBridge,
   TamaTsuzuraToastBridge,
   USER_EXT_PREFS_STORE,
   checkServiceWorkerUpdateObject,
   classifyDocumentLinkClick,
   compositeDocKey,
+  extractPreviewAnchorTargetId,
   handleDocumentListLinkClick,
+  handlePreviewAnchorClick,
   normalizeCompositeStoreRecord,
   openTamatsuzuraDb,
   readClientBuildInfoObject,
   readServiceWorkerStatusObject,
   resetSharedDbStateForTest,
+  shouldCloseOverflowMenuOnEscape,
   shouldDismissToastOnEscape,
   upgradeTamatsuzuraDb,
 };
