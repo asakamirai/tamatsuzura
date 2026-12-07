@@ -337,6 +337,7 @@ import           TamaTsuzura.Client.OfflineSync
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
+    , PreviewWritingDirection(..)
     , SyncConflict(..)
     , SyncStatus(..)
     , TabDeleteKind(..)
@@ -427,6 +428,7 @@ import           TamaTsuzura.Client.Macro
 import           TamaTsuzura.Client.Markdown
     ( CodeBlockCopyConfig(..)
     , HtmlBoutenStyle(..)
+    , HtmlWritingDirection(..)
     , ListItem(..)
     , LocatedMarkdownBlock(..)
     , MarkdownBlock(..)
@@ -445,10 +447,14 @@ import           TamaTsuzura.Client.Markdown
     , parseMarkdownLocated
     , renderLocatedMarkdownBlocks
     , renderLocatedMarkdownBlocksWithCodeCopy
+    , renderLocatedMarkdownBlocksWithOptions
     , renderBlocksAsNovelPlainText
     , renderMarkdownBlocksWithCodeCopy
     , renderMarkdownView
+    , renderPlainTextAsHtmlDocumentWithLayout
     , renderStandaloneHtmlDocument
+    , renderStandaloneHtmlDocumentWithLayout
+    , splitTateChuYoko
     )
 import           TamaTsuzura.Client.Routing
     ( AppRoute(..)
@@ -14903,7 +14909,7 @@ spec = do
             let stPendingNarou :: ClientState
                 stPendingNarou = stModalOpen
                     { hasPendingEditorBody = True
-                    , exportOptions        = ExportConversionOptions
+                    , exportOptions        = defaultExportConversionOptions
                         { target          = ExportNarou
                         , boutenOption    = ExportBoutenPreset
                         , htmlBoutenStyle = HtmlBoutenCss
@@ -15731,6 +15737,272 @@ spec = do
                     (LazyBS.toStrict (toHtmlWith () () stPlainSplit (viewClient jaMessages stPlainSplit)))
             plainSplitHtml `shouldNotSatisfy` Txt.isInfixOf "data-split-resizer=\"true\""
             plainSplitHtml `shouldNotSatisfy` Txt.isInfixOf "tt-scroll-sync-btn"
+
+    describe "M49 Phase 1: Vertical preview writing direction, tate-chu-yoko, and vertical standalone HTML export" $ do
+        it "splits 2-digit numbers and 2-char !/? pairs for tate-chu-yoko without splitting 3+ runs, letters, decimals, or losing characters" $ do
+            splitTateChuYoko "第12章は！？本当に99点!!"
+                `shouldBe`
+                    [ (False, "第")
+                    , (True,  "12")
+                    , (False, "章は！？本当に")
+                    , (True,  "99")
+                    , (False, "点")
+                    , (True,  "!!")
+                    ]
+            splitTateChuYoko "ASCII!?と?!と??は縦中横、!!!や2026やv12や12pxや12.5や1,23は対象外"
+                `shouldBe`
+                    [ (False, "ASCII")
+                    , (True,  "!?")
+                    , (False, "と")
+                    , (True,  "?!")
+                    , (False, "と")
+                    , (True,  "??")
+                    , (False, "は縦中横、!!!や2026やv12や12pxや12.5や1,23は対象外")
+                    ]
+            splitTateChuYoko "1" `shouldBe` [(False, "1")]
+            splitTateChuYoko "00" `shouldBe` [(True, "00")]
+            splitTateChuYoko "" `shouldBe` []
+            -- Additional decimal, thousands-separator, and punctuation-run edge cases
+            splitTateChuYoko "1.23と1,000と12,345と!?!!は対象外"
+                `shouldBe` [(False, "1.23と1,000と12,345と!?!!は対象外")]
+            -- Linear O(n) stress check with thousands of non-TCY triggers (regression guard against O(K^2) coalescePlain)
+            let bigInput :: Text
+                bigInput = Txt.replicate 3000 "1 2026 ! "
+            Txt.concat (map snd (splitTateChuYoko bigInput)) `shouldBe` bigInput
+            splitTateChuYoko bigInput `shouldBe` [(False, bigInput)]
+
+        it "preserves exact original text on concatenation for arbitrary inputs (QuickCheck)" $
+            property $ forAll
+                (listOf (elements ("あいう1234567890!?.,abAB \n" :: String)))
+                (\ rawStr ->
+                    let txt :: Text
+                        txt = Txt.pack rawStr
+                        parts :: [(Bool, Text)]
+                        parts = splitTateChuYoko txt
+                    in  Txt.concat (map snd parts) == txt
+                        && all (\ (isTcy, seg) -> not (Txt.null seg) && (not isTcy || Txt.length seg == 2)) parts
+                )
+
+        it "emits .tt-md-tcy only in vertical preview and skips inline code, code blocks, GFM tables, and ruby readings" $ do
+            let md :: Text
+                md = Txt.unlines
+                    [ "# 第12話 決戦!?"
+                    , ""
+                    , "｜漢字《99》と《《傍点12》》と`42`の本文25文字。"
+                    , ""
+                    , "```txt"
+                    , "code 88 !?"
+                    , "```"
+                    , ""
+                    , "| 番号 | メモ |"
+                    , "| --- | --- |"
+                    , "| 77 | OK!? |"
+                    ]
+                located :: [LocatedMarkdownBlock]
+                located = parseMarkdownLocated md
+                horizHtml :: Text
+                horizHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () () (renderLocatedMarkdownBlocksWithOptions Nothing False located)))
+                vertHtml :: Text
+                vertHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () () (renderLocatedMarkdownBlocksWithOptions Nothing True located)))
+
+            horizHtml `shouldNotSatisfy` Txt.isInfixOf "tt-md-preview-vertical"
+            horizHtml `shouldNotSatisfy` Txt.isInfixOf "tt-md-tcy"
+
+            vertHtml `shouldSatisfy` Txt.isInfixOf "tt-md-preview-vertical"
+            vertHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">12</span>"
+            vertHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">!?</span>"
+            vertHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">25</span>"
+            -- Inline code, fenced code block, table cells, and ruby <rt> must NOT contain tt-md-tcy
+            vertHtml `shouldSatisfy` Txt.isInfixOf "<code class=\"tt-md-inline-code\">42</code>"
+            vertHtml `shouldSatisfy` Txt.isInfixOf "code 88 !?"
+            vertHtml `shouldSatisfy` Txt.isInfixOf "<td>77</td>"
+            vertHtml `shouldSatisfy` Txt.isInfixOf "<td>OK!?</td>"
+            vertHtml `shouldSatisfy` Txt.isInfixOf "<rt>99</rt>"
+
+        it "generates standalone vertical HTML for Markdown and PlainText with vertical-rl CSS, tate-chu-yoko, ruby/bouten, and dark/print rules" $ do
+            let md :: Text
+                md = "# 第一章\n\n｜銀河《ぎんが》の12隻が《《発進》》!!\n\n| 列A | 列B |\n| --- | --- |\n| 12 | OK |\n\n```hs\nx = 99\n```"
+                vertMdHtml :: Text
+                vertMdHtml = renderStandaloneHtmlDocumentWithLayout "銀河紀行" HtmlBoutenCss HtmlWritingVertical (parseMarkdown md)
+                horizMdHtml :: Text
+                horizMdHtml = renderStandaloneHtmlDocumentWithLayout "銀河紀行" HtmlBoutenCss HtmlWritingHorizontal (parseMarkdown md)
+                vertPlainHtml :: Text
+                vertPlainHtml = renderPlainTextAsHtmlDocumentWithLayout "覚え書き" HtmlBoutenCss HtmlWritingVertical "12月24日のメモ!?"
+
+            horizMdHtml `shouldNotSatisfy` Txt.isInfixOf "writing-mode: vertical-rl"
+            horizMdHtml `shouldNotSatisfy` Txt.isInfixOf "tt-md-tcy"
+
+            vertMdHtml `shouldSatisfy` Txt.isInfixOf "<!DOCTYPE html>"
+            vertMdHtml `shouldSatisfy` Txt.isInfixOf "writing-mode: vertical-rl;"
+            vertMdHtml `shouldSatisfy` Txt.isInfixOf "text-combine-upright: all;"
+            vertMdHtml `shouldSatisfy` Txt.isInfixOf "-webkit-text-combine: horizontal;"
+            vertMdHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">12</span>"
+            vertMdHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">!!</span>"
+            vertMdHtml `shouldSatisfy` Txt.isInfixOf "<ruby class=\"tt-md-ruby\">銀河<rp>（</rp><rt>ぎんが</rt><rp>）</rp></ruby>"
+            vertMdHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-bouten\">発進</span>"
+            vertMdHtml `shouldSatisfy` Txt.isInfixOf "<div class=\"tt-md-table-wrap\">\n<table>"
+            vertMdHtml `shouldSatisfy` Txt.isInfixOf "<td>12</td>"
+            vertMdHtml `shouldSatisfy` Txt.isInfixOf "x = 99"
+            vertMdHtml `shouldNotSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">99</span>"
+            vertMdHtml `shouldSatisfy` Txt.isInfixOf "@media (prefers-color-scheme: dark)"
+            vertMdHtml `shouldSatisfy` Txt.isInfixOf "@media print"
+            vertMdHtml `shouldSatisfy` Txt.isInfixOf "blockquote { color: #1f2937; border-color: #9ca3af; }"
+            vertMdHtml `shouldNotSatisfy` Txt.isInfixOf "<script"
+
+            vertPlainHtml `shouldSatisfy` Txt.isInfixOf "writing-mode: vertical-rl;"
+            vertPlainHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">12</span>"
+            vertPlainHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">24</span>"
+            vertPlainHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">!?</span>"
+
+            -- PlainText > 256-char line: TCY tokens straddling the internal chunk flush boundary are classified identically to short lines
+            let longPlainLine :: Text
+                longPlainLine = Txt.replicate 235 "あ" <> "2026年12月!?と12.5と!!!" <> Txt.replicate 40 "い"
+                longVertHtml :: Text
+                longVertHtml = renderPlainTextAsHtmlDocumentWithLayout "長文テスト" HtmlBoutenCss HtmlWritingVertical longPlainLine
+            longVertHtml `shouldSatisfy` Txt.isInfixOf "2026年<span class=\"tt-md-tcy\">12</span>月<span class=\"tt-md-tcy\">!?</span>と12.5と!!!"
+            longVertHtml `shouldNotSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">20</span>"
+            longVertHtml `shouldNotSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">26</span>"
+
+            -- XSS escaping around TCY tokens in vertical standalone HTML (Markdown & PlainText)
+            let xssVertMd :: Text
+                xssVertMd = renderStandaloneHtmlDocumentWithLayout "<script>12</script>" HtmlBoutenCss HtmlWritingVertical (parseMarkdown "<script>12</script> & 34")
+                xssVertPlain :: Text
+                xssVertPlain = renderPlainTextAsHtmlDocumentWithLayout "XSS" HtmlBoutenCss HtmlWritingVertical "<script>12</script> & 34"
+            xssVertMd `shouldNotSatisfy` Txt.isInfixOf "<script>"
+            xssVertMd `shouldSatisfy` Txt.isInfixOf "&lt;script&gt;<span class=\"tt-md-tcy\">12</span>&lt;/script&gt; &amp; <span class=\"tt-md-tcy\">34</span>"
+            xssVertPlain `shouldNotSatisfy` Txt.isInfixOf "<script>"
+            xssVertPlain `shouldSatisfy` Txt.isInfixOf "&lt;script&gt;<span class=\"tt-md-tcy\">12</span>&lt;/script&gt; &amp; <span class=\"tt-md-tcy\">34</span>"
+
+            -- Bouten styles (RubyDots / Strip) & FormatPlainText vertical HTML via FileTransfer.buildConvertedExportSpec
+            let dotsVert :: Text
+                dotsVert = renderStandaloneHtmlDocumentWithLayout "傍点" HtmlBoutenRubyDots HtmlWritingVertical (parseMarkdown "《《重要12》》")
+                stripVert :: Text
+                stripVert = renderStandaloneHtmlDocumentWithLayout "傍点除去" HtmlBoutenStrip HtmlWritingVertical (parseMarkdown "《《重要12》》")
+            dotsVert `shouldSatisfy` Txt.isInfixOf "<rt>・</rt>"
+            dotsVert `shouldNotSatisfy` Txt.isInfixOf "<span class=\"tt-md-bouten\">"
+            stripVert `shouldSatisfy` Txt.isInfixOf "重要<span class=\"tt-md-tcy\">12</span>"
+            stripVert `shouldNotSatisfy` Txt.isInfixOf "<span class=\"tt-md-bouten\">"
+
+            let specVert :: ExportSpec
+                specVert = buildConvertedExportSpec
+                    "縦書き出力"
+                    (DocumentBody md)
+                    FormatMarkdown
+                    defaultExportConversionOptions
+                        { target               = ExportHtml
+                        , htmlBoutenStyle      = HtmlBoutenCss
+                        , htmlWritingDirection = HtmlWritingVertical
+                        }
+                specVertPlain :: ExportSpec
+                specVertPlain = buildConvertedExportSpec
+                    "縦書きメモ"
+                    (DocumentBody "第12回会議!?")
+                    FormatPlainText
+                    defaultExportConversionOptions
+                        { target               = ExportHtml
+                        , htmlBoutenStyle      = HtmlBoutenCss
+                        , htmlWritingDirection = HtmlWritingVertical
+                        }
+            specVert.fileName `shouldBe` "縦書き出力.html"
+            specVert.content `shouldSatisfy` Txt.isInfixOf "writing-mode: vertical-rl;"
+            specVert.content `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">12</span>"
+            specVertPlain.fileName `shouldBe` "縦書きメモ.html"
+            specVertPlain.content `shouldSatisfy` Txt.isInfixOf "writing-mode: vertical-rl;"
+            specVertPlain.content `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">12</span>"
+            specVertPlain.content `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-tcy\">!?</span>"
+
+        it "roundtrips previewWritingDirection in DisplaySettings, updates MVU actions, disables scroll-sync in vertical ModeSplit, and renders export HTML writing direction option" $ do
+            -- 1. DisplaySettings JSON roundtrip & backward-compatible default
+            let customDs :: DisplaySettings
+                customDs = defaultDisplaySettings { previewWritingDirection = WritingVertical }
+            decodeDisplaySettingsJson (encodeDisplaySettingsJson customDs) `shouldBe` customDs
+            (decodeDisplaySettingsJson "{\"theme\":\"dark\"}").previewWritingDirection `shouldBe` WritingHorizontal
+            (decodeDisplaySettingsJson "{\"previewWritingDirection\":\"unknown\"}").previewWritingDirection `shouldBe` WritingHorizontal
+
+            -- 2. MVU SetPreviewWritingDirection & SetExportHtmlWritingDirection + View integration
+            savedDsRef <- newIORef ([] :: [DisplaySettings])
+            (baseEnv, _, _, _, _, exportsRef) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { saveDisplaySettings = \ ds -> modifyIORef' savedDsRef (<> [ds])
+                        }
+                    }
+            authBase <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-m49-p1" "縦書き検証"
+            let stBase :: ClientState
+                stBase = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { displaySettingsOpen = True
+                    , displayAdvancedOpen = True
+                    }
+
+            -- ModeEdit omits vertical toggle button
+            let editHtml :: Text
+                editHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () stBase (viewClient jaMessages stBase)))
+            editHtml `shouldNotSatisfy` Txt.isInfixOf "tt-vertical-preview-btn"
+            editHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayPreviewWritingLabel
+
+            -- ModeSplit + WritingVertical renders active vertical button and disables scroll-sync button while preserving scrollSyncEnabled
+            (stVertSplit, _) <- runActionQueue env
+                [ SetEditorViewMode ModeSplit
+                , SetPreviewWritingDirection WritingVertical
+                ]
+                stBase
+            stVertSplit.displaySettings.previewWritingDirection `shouldBe` WritingVertical
+            stVertSplit.displaySettings.scrollSyncEnabled `shouldBe` True
+            savedDs <- readIORef savedDsRef
+            map (.previewWritingDirection) savedDs `shouldBe` [WritingVertical]
+
+            let vertSplitHtml :: Text
+                vertSplitHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () stVertSplit (viewClient jaMessages stVertSplit)))
+            vertSplitHtml `shouldSatisfy` Txt.isInfixOf "tt-vertical-preview-btn tt-btn-active"
+            vertSplitHtml `shouldSatisfy` Txt.isInfixOf "tt-md-preview-vertical"
+            vertSplitHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.actionScrollSyncPausedVertical
+            vertSplitHtml `shouldSatisfy` Txt.isInfixOf "tt-scroll-sync-btn\" aria-label"
+            vertSplitHtml `shouldSatisfy` Txt.isInfixOf ("disabled>" <> jaMessages.editorToolsUi.actionScrollSyncShort <> "</button>")
+
+            -- Returning to WritingHorizontal restores active non-disabled scroll-sync button while preserving scrollSyncEnabled
+            (stHorizSplit, _) <- runActionQueue env [SetPreviewWritingDirection WritingHorizontal] stVertSplit
+            stHorizSplit.displaySettings.scrollSyncEnabled `shouldBe` True
+            let horizSplitHtml :: Text
+                horizSplitHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () stHorizSplit (viewClient jaMessages stHorizSplit)))
+            horizSplitHtml `shouldSatisfy` Txt.isInfixOf "tt-scroll-sync-btn tt-btn-active"
+            horizSplitHtml `shouldNotSatisfy` Txt.isInfixOf ("disabled>" <> jaMessages.editorToolsUi.actionScrollSyncShort <> "</button>")
+
+            -- Export modal renders HTML writing direction select only when ExportHtml is chosen and exports vertical HTML
+            (stExportModal, _) <- runActionQueue env
+                [ OpenExportModal
+                , SetExportTarget ExportHtml
+                , SetExportHtmlWritingDirection HtmlWritingVertical
+                ]
+                stVertSplit
+            stExportModal.exportOptions.htmlWritingDirection `shouldBe` HtmlWritingVertical
+            let modalHtml :: Text
+                modalHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () stExportModal (viewClient jaMessages stExportModal)))
+            modalHtml `shouldSatisfy` Txt.isInfixOf "tt-export-html-writing-select"
+            modalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.exportHtmlWritingVertical
+
+            (stNarouModal, _) <- runActionQueue env [SetExportTarget ExportNarou] stExportModal
+            let narouModalHtml :: Text
+                narouModalHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () stNarouModal (viewClient jaMessages stNarouModal)))
+            narouModalHtml `shouldNotSatisfy` Txt.isInfixOf "tt-export-html-writing-select"
+
+            (_, _) <- runActionQueue env [ExecuteConvertedExport] stExportModal
+            exported <- readIORef exportsRef
+            length exported `shouldBe` 1
+            case exported of
+                [sp] -> sp.content `shouldSatisfy` Txt.isInfixOf "writing-mode: vertical-rl;"
+                _    -> expectationFailure "Expected exactly one exported HTML spec"
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

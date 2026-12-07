@@ -394,6 +394,99 @@ function findPreviewClickJumpLine(event, options = {}) {
   return Number.isFinite(parsed) && parsed >= 1 ? parsed : null;
 }
 
+function computeVerticalWheelScrollDelta(event, options = {}) {
+  if (!event || event.defaultPrevented || event.ctrlKey || event.metaKey) {
+    return null;
+  }
+  if (!options.isVertical || options.hasScrollableIslandInDirection) {
+    return null;
+  }
+  const deltaY = Number(event.deltaY);
+  const deltaX = Number(event.deltaX || 0);
+  if (!Number.isFinite(deltaY) || !Number.isFinite(deltaX) || deltaY === 0) {
+    return null;
+  }
+  if (Math.abs(deltaY) <= Math.abs(deltaX)) {
+    return null;
+  }
+  const lineSize = Number.isFinite(options.lineSize) && options.lineSize > 0 ? options.lineSize : 32;
+  const pageSize = Number.isFinite(options.pageSize) && options.pageSize > 0 ? options.pageSize : 320;
+  let deltaPx = deltaY;
+  if (event.deltaMode === 1) {
+    deltaPx = deltaY * lineSize;
+  } else if (event.deltaMode === 2) {
+    deltaPx = deltaY * pageSize;
+  }
+  if (!Number.isFinite(deltaPx) || deltaPx === 0) {
+    return null;
+  }
+  // In vertical-rl writing mode, moving forward (right-to-left) decreases scrollLeft across modern browsers.
+  return -deltaPx;
+}
+
+function isInsideScrollableHorizontalIsland(el, previewPane, deltaY) {
+  let node = el;
+  while (node && node !== previewPane) {
+    if (
+      typeof node.matches === "function" &&
+      node.matches(".tt-md-pre, .tt-md-code-block, .tt-md-table-wrap, .tt-md-ext-img-wrap")
+    ) {
+      const overflowY = (node.scrollHeight || 0) - (node.clientHeight || 0);
+      if (overflowY > 1) {
+        if (deltaY > 0 && (node.scrollTop || 0) + (node.clientHeight || 0) < (node.scrollHeight || 0) - 1) {
+          return true;
+        }
+        if (deltaY < 0 && (node.scrollTop || 0) > 1) {
+          return true;
+        }
+      }
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
+function handleVerticalPreviewWheel(event) {
+  if (typeof document === "undefined" || !document.documentElement) {
+    return;
+  }
+  if (document.documentElement.dataset.previewWriting !== "vertical") {
+    return;
+  }
+  const rawTarget = event.target;
+  const el =
+    rawTarget && typeof rawTarget.closest === "function"
+      ? rawTarget
+      : rawTarget && rawTarget.parentElement;
+  if (!el || typeof el.closest !== "function") {
+    return;
+  }
+  const previewPane = el.closest(".tt-preview-pane");
+  if (!previewPane) {
+    return;
+  }
+  if ((previewPane.scrollWidth || 0) <= (previewPane.clientWidth || 0) + 1) {
+    return;
+  }
+  const deltaLeft = computeVerticalWheelScrollDelta(event, {
+    isVertical: true,
+    pageSize: Math.max(240, Math.round((previewPane.clientWidth || 320) * 0.85)),
+    hasScrollableIslandInDirection: isInsideScrollableHorizontalIsland(
+      el,
+      previewPane,
+      event.deltaY
+    ),
+  });
+  if (deltaLeft === null || deltaLeft === 0) {
+    return;
+  }
+  const before = previewPane.scrollLeft;
+  previewPane.scrollLeft = before + deltaLeft;
+  if (previewPane.scrollLeft !== before) {
+    event.preventDefault();
+  }
+}
+
 function updateThemeColorMeta(theme) {
   if (typeof document === "undefined") {
     return;
@@ -448,6 +541,10 @@ function normalizeDisplaySettings(raw) {
   const sidebarCollapsed = Boolean(raw && raw.sidebarCollapsed === true);
   const splitRatioPercent = clampSplitRatioPercent(raw && raw.splitRatioPercent);
   const scrollSyncEnabled = !(raw && raw.scrollSyncEnabled === false);
+  const previewWritingDirection =
+    raw && (raw.previewWritingDirection === "horizontal" || raw.previewWritingDirection === "vertical")
+      ? raw.previewWritingDirection
+      : "horizontal";
   return {
     theme,
     fontSize,
@@ -465,6 +562,7 @@ function normalizeDisplaySettings(raw) {
     sidebarCollapsed,
     splitRatioPercent,
     scrollSyncEnabled,
+    previewWritingDirection,
   };
 }
 
@@ -487,6 +585,7 @@ function applyDisplaySettingsToDom(settings) {
   document.documentElement.dataset.showInvisibles = normalized.showInvisibles ? "true" : "false";
   document.documentElement.dataset.sidebarCollapsed = normalized.sidebarCollapsed ? "true" : "false";
   document.documentElement.dataset.scrollSync = normalized.scrollSyncEnabled ? "true" : "false";
+  document.documentElement.dataset.previewWriting = normalized.previewWritingDirection;
   if (document.documentElement.style && typeof document.documentElement.style.setProperty === "function") {
     document.documentElement.style.setProperty("--tt-split-ratio", String(normalized.splitRatioPercent));
   }
@@ -570,7 +669,17 @@ function scrollPreviewToAnchorById(targetId, options = {}) {
       if (options.suppressScrollSync && previewScrollSyncGuard) {
         previewScrollSyncGuard.suppress(250);
       }
-      node.scrollIntoView({ block: "start" });
+      const isVertical = Boolean(
+        doc &&
+        doc.documentElement &&
+        doc.documentElement.dataset &&
+        doc.documentElement.dataset.previewWriting === "vertical"
+      );
+      if (isVertical) {
+        node.scrollIntoView({ block: "start", inline: "start" });
+      } else {
+        node.scrollIntoView({ block: "start" });
+      }
     }
   };
   const updateHashIfRequested = () => {
@@ -733,7 +842,11 @@ function isSplitScrollSyncActive() {
   if (!rootEl) {
     return false;
   }
-  if (rootEl.dataset.scrollSync === "false" || rootEl.dataset.splitDragging === "true") {
+  if (
+    rootEl.dataset.scrollSync === "false" ||
+    rootEl.dataset.splitDragging === "true" ||
+    rootEl.dataset.previewWriting === "vertical"
+  ) {
     return false;
   }
   if (window.innerWidth < 900) {
@@ -1147,6 +1260,7 @@ function initMobileViewportAndFocusBridge() {
       }
     };
     document.addEventListener("wheel", onPreviewUserInteract, { passive: true });
+    document.addEventListener("wheel", handleVerticalPreviewWheel, { passive: false });
     document.addEventListener("touchstart", onPreviewUserInteract, { passive: true });
     document.addEventListener("pointerdown", onPreviewUserInteract, { passive: true });
 
@@ -4610,11 +4724,14 @@ export {
   computeKeyboardSplitRatio,
   computePreviewScrollTopForEditorLine,
   computeSplitRatioFromPointer,
+  computeVerticalWheelScrollDelta,
   createScrollSyncGuard,
   extractPreviewAnchorTargetId,
   findPreviewClickJumpLine,
   handleDocumentListLinkClick,
   handlePreviewAnchorClick,
+  isInsideScrollableHorizontalIsland,
+  isSplitScrollSyncActive,
   normalizeCompositeStoreRecord,
   normalizeDisplaySettings,
   openTamatsuzuraDb,

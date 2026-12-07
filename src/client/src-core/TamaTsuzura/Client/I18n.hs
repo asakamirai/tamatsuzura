@@ -1537,104 +1537,124 @@ data WritingStatsMessages = WritingStatsMessages
 -- | 不可視文字可視化・コード折りたたみ・ライブアウトライン UI 用の独立文言レコード。
 -- 巨大な 'UiMessages' へ直接フィールドを増やすことによる GHC Wasm バイナリ肥大化を避けるため分離している。
 data EditorToolsMessages = EditorToolsMessages
-    { displayInvisiblesLabel     :: !Text
+    { displayInvisiblesLabel         :: !Text
       -- ^ 表示設定バーの不可視文字グループラベル
-    , displayInvisiblesOff       :: !Text
+    , displayInvisiblesOff           :: !Text
       -- ^ 不可視文字非表示ボタンラベル
-    , displayInvisiblesOn        :: !Text
+    , displayInvisiblesOn            :: !Text
       -- ^ 不可視文字可視化ボタンラベル
-    , actionFoldAll              :: !Text
+    , actionFoldAll                  :: !Text
       -- ^ すべて折りたたむボタンの簡潔ラベル
-    , actionFoldAllTitle         :: !Text
+    , actionFoldAllTitle             :: !Text
       -- ^ すべて折りたたむボタンのツールチップ
-    , actionUnfoldAll            :: !Text
+    , actionUnfoldAll                :: !Text
       -- ^ すべて展開ボタンの簡潔ラベル
-    , actionUnfoldAllTitle       :: !Text
+    , actionUnfoldAllTitle           :: !Text
       -- ^ すべて展開ボタンのツールチップ
-    , actionToggleOutline        :: !Text
+    , actionToggleOutline            :: !Text
       -- ^ ライブアウトラインパネル開閉ボタンラベル
-    , actionCloseOutline         :: !Text
+    , actionCloseOutline             :: !Text
       -- ^ ライブアウトラインパネルを閉じるボタンの aria-label / title
-    , outlinePanelHeading        :: !Text
+    , outlinePanelHeading            :: !Text
       -- ^ ライブアウトラインパネルの見出しタイトル
-    , outlinePanelAriaLabel      :: !Text
+    , outlinePanelAriaLabel          :: !Text
       -- ^ ライブアウトライン領域 (aside / nav) の aria-label
-    , outlineEmptyHint           :: !Text
+    , outlineEmptyHint               :: !Text
       -- ^ 見出しが 1 件もない場合の案内メッセージ
-    , outlineUntitledHeading     :: !Text
+    , outlineUntitledHeading         :: !Text
       -- ^ 空見出し (# のみ) に表示する代替タイトル
-    , outlineLinePrefix          :: !Text
+    , outlineLinePrefix              :: !Text
       -- ^ 行番号バッジ接頭辞 (例: "L")
-    , shortcutLabelToggleOutline :: !Text
+    , shortcutLabelToggleOutline     :: !Text
       -- ^ ショートカット一覧モーダル用のアウトライン開閉操作名
-    , displayAdvancedToggle      :: !Text
+    , displayAdvancedToggle          :: !Text
       -- ^ 表示設定バー内の詳細執筆設定アコーディオン開閉ボタンラベル
-    , displayFontFamilyLabel     :: !Text
+    , displayFontFamilyLabel         :: !Text
       -- ^ 書体設定グループラベル
-    , displayFontMono            :: !Text
+    , displayFontMono                :: !Text
       -- ^ 書体: 等幅ラベル
-    , displayFontSans            :: !Text
+    , displayFontSans                :: !Text
       -- ^ 書体: ゴシックラベル
-    , displayFontSerif           :: !Text
+    , displayFontSerif               :: !Text
       -- ^ 書体: 明朝ラベル
-    , displayLineHeightLabel     :: !Text
+    , displayLineHeightLabel         :: !Text
       -- ^ 行間設定グループラベル
-    , displayLineHeightTight     :: !Text
+    , displayLineHeightTight         :: !Text
       -- ^ 行間: 狭めラベル
-    , displayLineHeightNormal    :: !Text
+    , displayLineHeightNormal        :: !Text
       -- ^ 行間: 標準ラベル
-    , displayLineHeightRelaxed   :: !Text
+    , displayLineHeightRelaxed       :: !Text
       -- ^ 行間: 広めラベル
-    , displayContentWidthLabel   :: !Text
+    , displayContentWidthLabel       :: !Text
       -- ^ 本文最大幅設定グループラベル
-    , displayWidthFull           :: !Text
+    , displayWidthFull               :: !Text
       -- ^ 本文最大幅: 全幅ラベル
-    , displayWidthReadable       :: !Text
+    , displayWidthReadable           :: !Text
       -- ^ 本文最大幅: 中央寄せ読書幅ラベル
-    , displayLineNumbersLabel    :: !Text
+    , displayLineNumbersLabel        :: !Text
       -- ^ 行番号表示設定グループラベル
-    , displayLineNumbersOn       :: !Text
+    , displayLineNumbersOn           :: !Text
       -- ^ 行番号表示ボタンラベル
-    , displayLineNumbersOff      :: !Text
+    , displayLineNumbersOff          :: !Text
       -- ^ 行番号非表示ボタンラベル
-    , displayLineWrapLabel       :: !Text
+    , displayLineWrapLabel           :: !Text
       -- ^ 行折り返し設定グループラベル
-    , displayTypewriterLabel     :: !Text
+    , displayTypewriterLabel         :: !Text
       -- ^ タイプライタースクロール設定の短縮グループラベル
-    , displayTypewriterAria      :: !Text
+    , displayTypewriterAria          :: !Text
       -- ^ タイプライタースクロール設定の aria-label
-    , displayToggleOn            :: !Text
+    , displayToggleOn                :: !Text
       -- ^ 汎用 ON ボタンラベル
-    , displayToggleOff           :: !Text
+    , displayToggleOff               :: !Text
       -- ^ 汎用 OFF ボタンラベル
-    , actionToggleZenMode        :: !Text
+    , actionToggleZenMode            :: !Text
       -- ^ ツールバーの集中（Zen）モード切替ボタンラベル
-    , actionToggleZenModeTitle   :: !Text
+    , actionToggleZenModeTitle       :: !Text
       -- ^ 集中（Zen）モード切替ボタンのツールチップ
-    , actionExitZenMode          :: !Text
+    , actionExitZenMode              :: !Text
       -- ^ 集中モード中に表示する常時アクセス可能な解除ボタンの通常ラベル
-    , actionExitZenModeCompact   :: !Text
+    , actionExitZenModeCompact       :: !Text
       -- ^ 集中モード解除ボタンのコンパクト短縮ラベル
-    , actionExitZenModeAria      :: !Text
+    , actionExitZenModeAria          :: !Text
       -- ^ 集中モード解除ボタンの aria-label / title
-    , shortcutLabelToggleZenMode :: !Text
+    , shortcutLabelToggleZenMode     :: !Text
       -- ^ ショートカット一覧モーダル用の集中モード切替操作名
-    , actionCollapseSidebar      :: !Text
+    , actionCollapseSidebar          :: !Text
       -- ^ デスクトップサイドバーを折りたたむボタンの aria-label / title
-    , actionExpandSidebar        :: !Text
+    , actionExpandSidebar            :: !Text
       -- ^ デスクトップサイドバーを展開するボタンの aria-label / title
-    , actionSidebarShort         :: !Text
+    , actionSidebarShort             :: !Text
       -- ^ デスクトップサイドバー開閉ボタンの簡潔ラベル
-    , displayScrollSyncLabel     :: !Text
+    , displayScrollSyncLabel         :: !Text
       -- ^ 表示設定バーの分割スクロール同期ラベル
-    , actionScrollSyncShort      :: !Text
+    , actionScrollSyncShort          :: !Text
       -- ^ 分割モードツールバーのスクロール同期トグル簡潔ラベル
-    , actionScrollSyncAria       :: !Text
+    , actionScrollSyncAria           :: !Text
       -- ^ スクロール同期トグルの aria-label / title
-    , splitResizerAriaLabel      :: !Text
+    , splitResizerAriaLabel          :: !Text
       -- ^ 分割ペインリサイズハンドルの aria-label
-    , splitResizerTitle          :: !Text
+    , splitResizerTitle              :: !Text
       -- ^ 分割ペインリサイズハンドルのツールチップ
+    , displayPreviewWritingLabel     :: !Text
+      -- ^ 表示設定バーのプレビュー組版（書字方向）グループラベル
+    , displayWritingHorizontal       :: !Text
+      -- ^ プレビュー組版: 横書きラベル
+    , displayWritingVertical         :: !Text
+      -- ^ プレビュー組版: 縦書きラベル
+    , actionVerticalPreview          :: !Text
+      -- ^ ツールバーの縦書きプレビュー切替ボタン通常ラベル
+    , actionVerticalPreviewCompact   :: !Text
+      -- ^ ツールバーの縦書きプレビュー切替ボタンコンパクト短縮ラベル
+    , actionVerticalPreviewAria      :: !Text
+      -- ^ 縦書きプレビュー切替ボタンの aria-label / title
+    , actionScrollSyncPausedVertical :: !Text
+      -- ^ 縦書きプレビュー表示中にスクロール同期が一時停止している旨の案内 (aria-label / title)
+    , exportHtmlWritingLabel         :: !Text
+      -- ^ 形式変換エクスポートモーダルの HTML 書字方向選択ラベル
+    , exportHtmlWritingHorizontal    :: !Text
+      -- ^ スタンドアロン HTML 出力: 横書き選択肢
+    , exportHtmlWritingVertical      :: !Text
+      -- ^ スタンドアロン HTML 出力: 縦書き選択肢
     } deriving (Eq, Show)
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -2373,55 +2393,65 @@ jaMessages = UiMessages
         , statsGoalBasisNote         = "本文文字数（ルビ・傍点記号除く）基準"
         }
     , editorToolsUi = EditorToolsMessages
-        { displayInvisiblesLabel     = "不可視文字"
-        , displayInvisiblesOff       = "非表示"
-        , displayInvisiblesOn        = "表示"
-        , actionFoldAll              = "全折畳"
-        , actionFoldAllTitle         = "見出し・コードブロックをすべて折りたたむ"
-        , actionUnfoldAll            = "全展開"
-        , actionUnfoldAllTitle       = "折りたたみをすべて展開する"
-        , actionToggleOutline        = "アウトライン"
-        , actionCloseOutline         = "アウトラインを閉じる"
-        , outlinePanelHeading        = "アウトライン"
-        , outlinePanelAriaLabel      = "見出しアウトライン"
-        , outlineEmptyHint           = "見出し（# 〜 ######）がありません。"
-        , outlineUntitledHeading     = "(見出しなし)"
-        , outlineLinePrefix          = "L"
-        , shortcutLabelToggleOutline = "アウトラインパネルの開閉"
-        , displayAdvancedToggle      = "詳細設定"
-        , displayFontFamilyLabel     = "書体"
-        , displayFontMono            = "等幅"
-        , displayFontSans            = "ゴシック"
-        , displayFontSerif           = "明朝"
-        , displayLineHeightLabel     = "行間"
-        , displayLineHeightTight     = "狭め"
-        , displayLineHeightNormal    = "標準"
-        , displayLineHeightRelaxed   = "広め"
-        , displayContentWidthLabel   = "本文幅"
-        , displayWidthFull           = "全幅"
-        , displayWidthReadable       = "読書幅"
-        , displayLineNumbersLabel    = "行番号"
-        , displayLineNumbersOn       = "表示"
-        , displayLineNumbersOff      = "非表示"
-        , displayLineWrapLabel       = "折り返し"
-        , displayTypewriterLabel     = "中央追従"
-        , displayTypewriterAria      = "タイプライタースクロール"
-        , displayToggleOn            = "ON"
-        , displayToggleOff           = "OFF"
-        , actionToggleZenMode        = "集中"
-        , actionToggleZenModeTitle   = "集中（Zen）モードの切替"
-        , actionExitZenMode          = "集中モード解除 (Esc)"
-        , actionExitZenModeCompact   = "集中解除"
-        , actionExitZenModeAria      = "集中モードを解除"
-        , shortcutLabelToggleZenMode = "集中（Zen）モードの切替"
-        , actionCollapseSidebar      = "サイドバーを折りたたむ"
-        , actionExpandSidebar        = "サイドバーを展開"
-        , actionSidebarShort         = "サイドバー"
-        , displayScrollSyncLabel     = "スクロール同期"
-        , actionScrollSyncShort      = "同期"
-        , actionScrollSyncAria       = "エディタとプレビューのスクロール同期"
-        , splitResizerAriaLabel      = "エディタとプレビューの分割比率調整"
-        , splitResizerTitle          = "ドラッグで幅調整・ダブルクリックで 50:50 にリセット"
+        { displayInvisiblesLabel         = "不可視文字"
+        , displayInvisiblesOff           = "非表示"
+        , displayInvisiblesOn            = "表示"
+        , actionFoldAll                  = "全折畳"
+        , actionFoldAllTitle             = "見出し・コードブロックをすべて折りたたむ"
+        , actionUnfoldAll                = "全展開"
+        , actionUnfoldAllTitle           = "折りたたみをすべて展開する"
+        , actionToggleOutline            = "アウトライン"
+        , actionCloseOutline             = "アウトラインを閉じる"
+        , outlinePanelHeading            = "アウトライン"
+        , outlinePanelAriaLabel          = "見出しアウトライン"
+        , outlineEmptyHint               = "見出し（# 〜 ######）がありません。"
+        , outlineUntitledHeading         = "(見出しなし)"
+        , outlineLinePrefix              = "L"
+        , shortcutLabelToggleOutline     = "アウトラインパネルの開閉"
+        , displayAdvancedToggle          = "詳細設定"
+        , displayFontFamilyLabel         = "書体"
+        , displayFontMono                = "等幅"
+        , displayFontSans                = "ゴシック"
+        , displayFontSerif               = "明朝"
+        , displayLineHeightLabel         = "行間"
+        , displayLineHeightTight         = "狭め"
+        , displayLineHeightNormal        = "標準"
+        , displayLineHeightRelaxed       = "広め"
+        , displayContentWidthLabel       = "本文幅"
+        , displayWidthFull               = "全幅"
+        , displayWidthReadable           = "読書幅"
+        , displayLineNumbersLabel        = "行番号"
+        , displayLineNumbersOn           = "表示"
+        , displayLineNumbersOff          = "非表示"
+        , displayLineWrapLabel           = "折り返し"
+        , displayTypewriterLabel         = "中央追従"
+        , displayTypewriterAria          = "タイプライタースクロール"
+        , displayToggleOn                = "ON"
+        , displayToggleOff               = "OFF"
+        , actionToggleZenMode            = "集中"
+        , actionToggleZenModeTitle       = "集中（Zen）モードの切替"
+        , actionExitZenMode              = "集中モード解除 (Esc)"
+        , actionExitZenModeCompact       = "集中解除"
+        , actionExitZenModeAria          = "集中モードを解除"
+        , shortcutLabelToggleZenMode     = "集中（Zen）モードの切替"
+        , actionCollapseSidebar          = "サイドバーを折りたたむ"
+        , actionExpandSidebar            = "サイドバーを展開"
+        , actionSidebarShort             = "サイドバー"
+        , displayScrollSyncLabel         = "スクロール同期"
+        , actionScrollSyncShort          = "同期"
+        , actionScrollSyncAria           = "エディタとプレビューのスクロール同期"
+        , splitResizerAriaLabel          = "エディタとプレビューの分割比率調整"
+        , splitResizerTitle              = "ドラッグで幅調整・ダブルクリックで 50:50 にリセット"
+        , displayPreviewWritingLabel     = "プレビュー組版"
+        , displayWritingHorizontal       = "横書き"
+        , displayWritingVertical         = "縦書き"
+        , actionVerticalPreview          = "縦書き"
+        , actionVerticalPreviewCompact   = "縦書"
+        , actionVerticalPreviewAria      = "縦書きプレビュー切替"
+        , actionScrollSyncPausedVertical = "縦書きプレビュー表示中はスクロール同期を一時停止しています（クリックジャンプは利用可能）"
+        , exportHtmlWritingLabel         = "HTML の書字方向"
+        , exportHtmlWritingHorizontal    = "横書き（標準）"
+        , exportHtmlWritingVertical      = "縦書き（小説・日本語文芸向け）"
         }
     }
 

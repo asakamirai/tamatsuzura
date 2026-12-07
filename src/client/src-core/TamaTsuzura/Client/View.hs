@@ -123,12 +123,13 @@ import           TamaTsuzura.Client.Macro
 import           TamaTsuzura.Client.Markdown
     ( CodeBlockCopyConfig(..)
     , HtmlBoutenStyle(..)
+    , HtmlWritingDirection(..)
     , LocatedMarkdownBlock
     , OutlineHeading(..)
     , activeOutlineHeadingIndex
     , extractOutlineHeadings
     , parseMarkdownLocated
-    , renderLocatedMarkdownBlocksWithCodeCopy
+    , renderLocatedMarkdownBlocksWithOptions
     )
 import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
@@ -142,6 +143,7 @@ import           TamaTsuzura.Client.OfflineSync
     , MobileToolbarPosition(..)
     , NetworkStatus(..)
     , PendingSyncSave(..)
+    , PreviewWritingDirection(..)
     , SyncConflict(..)
     , SyncStatus(..)
     , ThemeMode(..)
@@ -552,6 +554,13 @@ viewDisplaySettingsBar msgs ds advancedOpen =
                             , scrollSyncBtn False toolsUi.displayToggleOff
                             ]
                         ]
+                    , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayPreviewWritingLabel) ]
+                        [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayPreviewWritingLabel) ]
+                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                            [ previewWritingBtn WritingHorizontal toolsUi.displayWritingHorizontal
+                            , previewWritingBtn WritingVertical   toolsUi.displayWritingVertical
+                            ]
+                        ]
                     ]
                | advancedOpen
                ]
@@ -727,6 +736,20 @@ viewDisplaySettingsBar msgs ds advancedOpen =
                 , HP.class_ (ms cls)
                 , HP.aria_ "pressed" (if active then "true" else "false")
                 , HE.onClick (SetScrollSyncEnabled enabled)
+                ]
+                [ text (ms labelTxt) ]
+
+    previewWritingBtn :: PreviewWritingDirection -> Text -> View () () ClientState ClientAction
+    previewWritingBtn dir labelTxt =
+        let active :: Bool
+            active = ds.previewWritingDirection == dir
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.aria_ "pressed" (if active then "true" else "false")
+                , HE.onClick (SetPreviewWritingDirection dir)
                 ]
                 [ text (ms labelTxt) ]
 
@@ -2331,20 +2354,57 @@ viewEditorToolbar msgs state doc
             ]
                 <> [ H.button_
                         [ HP.type_ "button"
-                        , HP.class_ (ms scrollSyncToggleClass)
-                        , HP.aria_ "label" (ms msgs.editorToolsUi.actionScrollSyncAria)
-                        , HP.title_ (ms msgs.editorToolsUi.actionScrollSyncAria)
-                        , HP.aria_ "pressed" (if state.displaySettings.scrollSyncEnabled then "true" else "false")
+                        , HP.class_ (ms verticalToggleClass)
+                        , HP.aria_ "label" (ms msgs.editorToolsUi.actionVerticalPreviewAria)
+                        , HP.title_ (ms msgs.editorToolsUi.actionVerticalPreviewAria)
+                        , HP.aria_ "pressed" (if isVerticalPreview then "true" else "false")
                         , textProp "data-keep-editor-focus" "true"
-                        , HE.onClick (SetScrollSyncEnabled (not state.displaySettings.scrollSyncEnabled))
+                        , HE.onClick (SetPreviewWritingDirection nextWritingDir)
                         ]
+                        (viewAdaptiveLabel msgs.editorToolsUi.actionVerticalPreview msgs.editorToolsUi.actionVerticalPreviewCompact)
+                   | state.editorViewMode /= ModeEdit
+                   ]
+                <> [ H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ (ms scrollSyncToggleClass)
+                          , HP.aria_ "label" (ms scrollSyncLabel)
+                          , HP.title_ (ms scrollSyncLabel)
+                          , HP.aria_ "pressed" (if syncEffectivelyActive then "true" else "false")
+                          , textProp "data-keep-editor-focus" "true"
+                          , HE.onClick (SetScrollSyncEnabled (not state.displaySettings.scrollSyncEnabled))
+                          ] <> disabledAttr isVerticalPreview
+                        )
                         [ text (ms msgs.editorToolsUi.actionScrollSyncShort) ]
                    | state.editorViewMode == ModeSplit
                    ]
       where
+        isVerticalPreview :: Bool
+        isVerticalPreview =
+            state.displaySettings.previewWritingDirection == WritingVertical
+
+        nextWritingDir :: PreviewWritingDirection
+        nextWritingDir =
+            if isVerticalPreview then WritingHorizontal else WritingVertical
+
+        verticalToggleClass :: Text
+        verticalToggleClass =
+            if isVerticalPreview
+                then "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-action-btn tt-vertical-preview-btn tt-btn-active"
+                else "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-action-btn tt-vertical-preview-btn"
+
+        syncEffectivelyActive :: Bool
+        syncEffectivelyActive =
+            state.displaySettings.scrollSyncEnabled && not isVerticalPreview
+
+        scrollSyncLabel :: Text
+        scrollSyncLabel =
+            if isVerticalPreview
+                then msgs.editorToolsUi.actionScrollSyncPausedVertical
+                else msgs.editorToolsUi.actionScrollSyncAria
+
         scrollSyncToggleClass :: Text
         scrollSyncToggleClass =
-            if state.displaySettings.scrollSyncEnabled
+            if syncEffectivelyActive
                 then "tt-btn tt-btn-secondary tt-btn-compact tt-desktop-only tt-scroll-sync-btn tt-btn-active"
                 else "tt-btn tt-btn-secondary tt-btn-compact tt-desktop-only tt-scroll-sync-btn"
 
@@ -3282,8 +3342,11 @@ viewEditorWorkspace msgs state =
                             , copyAriaLabel = msgs.actionCopyCodeAria
                             , onCopy        = CopyPreviewCode
                             }
-                    in  H.div_ []
-                            ( renderLocatedMarkdownBlocksWithCodeCopy (Just codeCopyCfg) visibleBlocks
+                        isVerticalPreview :: Bool
+                        isVerticalPreview =
+                            state.displaySettings.previewWritingDirection == WritingVertical
+                    in  H.div_ [ HP.class_ "tt-preview-content-wrap" ]
+                            ( renderLocatedMarkdownBlocksWithOptions (Just codeCopyCfg) isVerticalPreview visibleBlocks
                             : [ H.div_ [ HP.class_ "tt-truncate-bar" ]
                                     [ H.span_ [] [ text (ms msgs.previewTruncatedNotice) ]
                                     , H.div_ [ HP.class_ "tt-truncate-actions" ]
@@ -4626,6 +4689,19 @@ viewExportModal msgs docFmt opts =
                         ]
                   ]
                     <> [ H.label_ [ HP.class_ "tt-field" ]
+                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.editorToolsUi.exportHtmlWritingLabel) ]
+                            , H.select_
+                                [ HP.class_ "tt-select tt-export-html-writing-select"
+                                , HP.value_ (ms (encodeHtmlWriting opts.htmlWritingDirection))
+                                , HE.onChange (SetExportHtmlWritingDirection . decodeHtmlWriting . fromMisoString)
+                                ]
+                                [ htmlWritingOpt HtmlWritingHorizontal msgs.editorToolsUi.exportHtmlWritingHorizontal
+                                , htmlWritingOpt HtmlWritingVertical   msgs.editorToolsUi.exportHtmlWritingVertical
+                                ]
+                            ]
+                       | opts.target == ExportHtml
+                       ]
+                    <> [ H.label_ [ HP.class_ "tt-field" ]
                             [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.exportHtmlBoutenLabel) ]
                             , H.select_
                                 [ HP.class_ "tt-select"
@@ -4714,6 +4790,14 @@ viewExportModal msgs docFmt opts =
             ]
             [ text (ms lbl) ]
 
+    htmlWritingOpt :: HtmlWritingDirection -> Text -> View () () ClientState ClientAction
+    htmlWritingOpt dir lbl =
+        H.option_
+            [ HP.value_ (ms (encodeHtmlWriting dir))
+            , HP.selected_ (opts.htmlWritingDirection == dir)
+            ]
+            [ text (ms lbl) ]
+
     boutenOpt :: ExportBoutenOption -> Text -> View () () ClientState ClientAction
     boutenOpt bo lbl =
         H.option_
@@ -4748,6 +4832,14 @@ viewExportModal msgs docFmt opts =
     decodeHtmlBouten "ruby_dots" = HtmlBoutenRubyDots
     decodeHtmlBouten "strip"     = HtmlBoutenStrip
     decodeHtmlBouten _           = HtmlBoutenCss
+
+    encodeHtmlWriting :: HtmlWritingDirection -> Text
+    encodeHtmlWriting HtmlWritingHorizontal = "horizontal"
+    encodeHtmlWriting HtmlWritingVertical   = "vertical"
+
+    decodeHtmlWriting :: Text -> HtmlWritingDirection
+    decodeHtmlWriting "vertical" = HtmlWritingVertical
+    decodeHtmlWriting _          = HtmlWritingHorizontal
 
     encodeBoutenOption :: ExportBoutenOption -> Text
     encodeBoutenOption ExportBoutenPreset     = "preset"

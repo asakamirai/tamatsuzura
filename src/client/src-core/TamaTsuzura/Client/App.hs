@@ -286,6 +286,7 @@ import           TamaTsuzura.Client.Macro
     )
 import           TamaTsuzura.Client.Markdown
     ( HtmlBoutenStyle(..)
+    , HtmlWritingDirection(..)
     , LocatedMarkdownBlock(..)
     , MarkdownBlock
     , OutlineHeading(..)
@@ -311,6 +312,7 @@ import           TamaTsuzura.Client.OfflineSync
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
+    , PreviewWritingDirection(..)
     , SyncConflict(..)
     , TabDeleteKind(..)
     , TabSyncEvent(..)
@@ -1795,6 +1797,8 @@ data ClientAction
       -- ^ 分割ペイン幅比率を既定 50:50 へリセットする
     | SetScrollSyncEnabled !Bool
       -- ^ 分割表示時のエディタ↔プレビュー双方向スクロール同期の ON/OFF 切替
+    | SetPreviewWritingDirection !PreviewWritingDirection
+      -- ^ Markdown プレビューの書字方向 (横書き / 縦書き) の変更
     | ToggleZenMode
       -- ^ 集中（Zen）モードの切替
     | ExitZenMode
@@ -2079,6 +2083,8 @@ data ClientAction
       -- ^ 外部小説サイト向けテキスト出力時の傍点変換オプションを変更する
     | SetExportHtmlBoutenStyle !HtmlBoutenStyle
       -- ^ HTML 出力時の傍点表現スタイルを変更する
+    | SetExportHtmlWritingDirection !HtmlWritingDirection
+      -- ^ スタンドアロン HTML 出力時の書字方向 (横書き / 縦書き) を変更する
     | ToggleExportStripMarkdown
       -- ^ 外部テキスト出力時の Markdown 装飾除去チェックを切り替える
     | ExecuteConvertedExport
@@ -4843,6 +4849,7 @@ mayAffectPreview action = case action of
     SetSplitRatioPercent{}                -> False
     ResetSplitRatio                       -> False
     SetScrollSyncEnabled{}                -> False
+    SetPreviewWritingDirection{}          -> False
     ToggleZenMode                         -> False
     ExitZenMode                           -> False
     EditorEventReceived EvtToggleZenMode  -> False
@@ -4881,6 +4888,7 @@ mayAffectPreview action = case action of
     SetExportTarget{}                     -> False
     SetExportBoutenOption{}               -> False
     SetExportHtmlBoutenStyle{}            -> False
+    SetExportHtmlWritingDirection{}       -> False
     ToggleExportStripMarkdown             -> False
     ExecuteConvertedExport                -> False
     CopyConvertedExport                   -> False
@@ -4974,6 +4982,7 @@ mayAffectWritingStats action = case action of
     SetSplitRatioPercent{}                         -> False
     ResetSplitRatio                                -> False
     SetScrollSyncEnabled{}                         -> False
+    SetPreviewWritingDirection{}                   -> False
     ToggleDisplayAdvancedSettings                  -> False
     ToggleZenMode                                  -> False
     ExitZenMode                                    -> False
@@ -4997,6 +5006,7 @@ mayAffectWritingStats action = case action of
     SetExportTarget{}                              -> False
     SetExportBoutenOption{}                        -> False
     SetExportHtmlBoutenStyle{}                     -> False
+    SetExportHtmlWritingDirection{}                -> False
     ToggleExportStripMarkdown                      -> False
     ExecuteConvertedExport                         -> False
     CopyConvertedExport                            -> False
@@ -5151,6 +5161,7 @@ mayChangeSelectedDocument action = case action of
     SetSplitRatioPercent{}                    -> False
     ResetSplitRatio                           -> False
     SetScrollSyncEnabled{}                    -> False
+    SetPreviewWritingDirection{}              -> False
     ToggleZenMode                             -> False
     ExitZenMode                               -> False
     FoldAllEditor                             -> False
@@ -5188,6 +5199,7 @@ mayChangeSelectedDocument action = case action of
     SetExportTarget{}                         -> False
     SetExportBoutenOption{}                   -> False
     SetExportHtmlBoutenStyle{}                -> False
+    SetExportHtmlWritingDirection{}           -> False
     ToggleExportStripMarkdown                 -> False
     ExecuteConvertedExport                    -> False
     CopyConvertedExport                       -> False
@@ -5824,6 +5836,12 @@ updateClientCore env action = case action of
         st <- get
         let nextDs :: DisplaySettings
             nextDs = st.displaySettings { scrollSyncEnabled = enabled }
+        modify (\ s -> s { displaySettings = nextDs })
+        io_ (env.offlineStore.saveDisplaySettings nextDs)
+    SetPreviewWritingDirection dir -> do
+        st <- get
+        let nextDs :: DisplaySettings
+            nextDs = st.displaySettings { previewWritingDirection = dir }
         modify (\ s -> s { displaySettings = nextDs })
         io_ (env.offlineStore.saveDisplaySettings nextDs)
     ToggleZenMode -> do
@@ -8491,6 +8509,8 @@ updateClientCore env action = case action of
         modify (\ s -> s { exportOptions = s.exportOptions { boutenOption = bOpt } })
     SetExportHtmlBoutenStyle hStyle ->
         modify (\ s -> s { exportOptions = s.exportOptions { htmlBoutenStyle = hStyle } })
+    SetExportHtmlWritingDirection hDir ->
+        modify (\ s -> s { exportOptions = s.exportOptions { htmlWritingDirection = hDir } })
     ToggleExportStripMarkdown ->
         modify (\ s -> s { exportOptions = s.exportOptions { stripMarkdown = not s.exportOptions.stripMarkdown } })
     ExecuteConvertedExport -> do

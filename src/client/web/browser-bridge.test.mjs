@@ -30,11 +30,14 @@ import {
   computeKeyboardSplitRatio,
   computePreviewScrollTopForEditorLine,
   computeSplitRatioFromPointer,
+  computeVerticalWheelScrollDelta,
   createScrollSyncGuard,
   extractPreviewAnchorTargetId,
   findPreviewClickJumpLine,
   handleDocumentListLinkClick,
   handlePreviewAnchorClick,
+  isInsideScrollableHorizontalIsland,
+  isSplitScrollSyncActive,
   normalizeDisplaySettings,
   readClientBuildInfoObject,
   readServiceWorkerStatusObject,
@@ -1963,5 +1966,140 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
       findPreviewClickJumpLine({ button: 0, target: makeClickTarget({ sourceLine: null }) }),
       null
     );
+  });
+});
+
+describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync suppression", () => {
+  it("normalizes previewWritingDirection, suppresses split scroll sync in vertical mode, and converts vertical wheel input safely", () => {
+    // 1. normalizeDisplaySettings defaults and preserves previewWritingDirection
+    assert.equal(normalizeDisplaySettings(null).previewWritingDirection, "horizontal");
+    assert.equal(normalizeDisplaySettings({ previewWritingDirection: "vertical" }).previewWritingDirection, "vertical");
+    assert.equal(normalizeDisplaySettings({ previewWritingDirection: "horizontal" }).previewWritingDirection, "horizontal");
+    assert.equal(normalizeDisplaySettings({ previewWritingDirection: "diagonal" }).previewWritingDirection, "horizontal");
+
+    // 2. applyDisplaySettingsToDom syncs data-preview-writing and isSplitScrollSyncActive suppresses vertical split sync
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    try {
+      const mockPreviewPane = { offsetParent: {} };
+      const mockWorkspace = {
+        offsetParent: {},
+        querySelector: (sel) => (sel === ".tt-preview-pane" ? mockPreviewPane : null),
+      };
+      const mockRoot = {
+        dataset: {},
+        style: { setProperty: () => {} },
+      };
+      globalThis.window = { innerWidth: 1280 };
+      globalThis.document = {
+        documentElement: mockRoot,
+        head: null,
+        querySelector: (sel) => (sel === ".tt-workspace-split" ? mockWorkspace : null),
+      };
+      applyDisplaySettingsToDom({ previewWritingDirection: "horizontal", scrollSyncEnabled: true });
+      assert.equal(mockRoot.dataset.previewWriting, "horizontal");
+      assert.equal(isSplitScrollSyncActive(), true);
+
+      applyDisplaySettingsToDom({ previewWritingDirection: "vertical", scrollSyncEnabled: true });
+      assert.equal(mockRoot.dataset.previewWriting, "vertical");
+      assert.equal(isSplitScrollSyncActive(), false);
+    } finally {
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+    }
+
+    // 3. computeVerticalWheelScrollDelta translates vertical mouse wheel to RTL horizontal scroll
+    assert.equal(
+      computeVerticalWheelScrollDelta({ deltaY: 120, deltaX: 0, deltaMode: 0 }, { isVertical: true }),
+      -120
+    );
+    assert.equal(
+      computeVerticalWheelScrollDelta({ deltaY: -80, deltaX: 0, deltaMode: 0 }, { isVertical: true }),
+      80
+    );
+    assert.equal(
+      computeVerticalWheelScrollDelta({ deltaY: 3, deltaX: 0, deltaMode: 1 }, { isVertical: true, lineSize: 32 }),
+      -96
+    );
+    assert.equal(
+      computeVerticalWheelScrollDelta({ deltaY: 1, deltaX: 0, deltaMode: 2 }, { isVertical: true, pageSize: 400 }),
+      -400
+    );
+
+    // 4. Safely bypasses horizontal mode, pinch-zoom (ctrl/meta), horizontal-dominant trackpad swipes, and scrollable islands
+    assert.equal(
+      computeVerticalWheelScrollDelta({ deltaY: 120, deltaX: 0, deltaMode: 0 }, { isVertical: false }),
+      null
+    );
+    assert.equal(
+      computeVerticalWheelScrollDelta({ deltaY: 120, deltaX: 0, ctrlKey: true }, { isVertical: true }),
+      null
+    );
+    assert.equal(
+      computeVerticalWheelScrollDelta({ deltaY: 120, deltaX: 0, metaKey: true }, { isVertical: true }),
+      null
+    );
+    assert.equal(
+      computeVerticalWheelScrollDelta({ deltaY: 20, deltaX: 80 }, { isVertical: true }),
+      null
+    );
+    assert.equal(
+      computeVerticalWheelScrollDelta(
+        { deltaY: 120, deltaX: 0 },
+        { isVertical: true, hasScrollableIslandInDirection: true }
+      ),
+      null
+    );
+    assert.equal(
+      computeVerticalWheelScrollDelta({ deltaY: 120, deltaX: 0, defaultPrevented: true }, { isVertical: true }),
+      null
+    );
+
+    // 5. isInsideScrollableHorizontalIsland respects scroll bounds in both directions
+    const previewPane = { parentElement: null };
+    const makeIsland = ({ scrollHeight, clientHeight, scrollTop }) => ({
+      matches: (sel) => sel.includes(".tt-md-pre"),
+      scrollHeight,
+      clientHeight,
+      scrollTop,
+      parentElement: previewPane,
+    });
+    const makeChild = (island) => ({
+      matches: () => false,
+      parentElement: island,
+    });
+    // Mid-scroll tall code block: blocks wheel-to-horizontal in both directions
+    const midIsland = makeIsland({ scrollHeight: 400, clientHeight: 150, scrollTop: 50 });
+    assert.equal(isInsideScrollableHorizontalIsland(makeChild(midIsland), previewPane, 60), true);
+    assert.equal(isInsideScrollableHorizontalIsland(makeChild(midIsland), previewPane, -60), true);
+    // At top edge: wheeling up yields to vertical preview horizontal scroll, wheeling down scrolls island
+    const topIsland = makeIsland({ scrollHeight: 400, clientHeight: 150, scrollTop: 0 });
+    assert.equal(isInsideScrollableHorizontalIsland(makeChild(topIsland), previewPane, -60), false);
+    assert.equal(isInsideScrollableHorizontalIsland(makeChild(topIsland), previewPane, 60), true);
+    // At bottom edge: wheeling down yields to vertical preview horizontal scroll, wheeling up scrolls island
+    const bottomIsland = makeIsland({ scrollHeight: 400, clientHeight: 150, scrollTop: 250 });
+    assert.equal(isInsideScrollableHorizontalIsland(makeChild(bottomIsland), previewPane, 60), false);
+    assert.equal(isInsideScrollableHorizontalIsland(makeChild(bottomIsland), previewPane, -60), true);
+    // Non-overflowing island never traps vertical preview wheel
+    const shortIsland = makeIsland({ scrollHeight: 120, clientHeight: 150, scrollTop: 0 });
+    assert.equal(isInsideScrollableHorizontalIsland(makeChild(shortIsland), previewPane, 60), false);
+
+    // 6. scrollPreviewToAnchorById passes inline: "start" when vertical writing is active
+    let lastScrollArg = null;
+    const mockTarget = {
+      scrollIntoView: (arg) => {
+        lastScrollArg = arg;
+      },
+    };
+    const mockVerticalDoc = {
+      documentElement: { dataset: { previewWriting: "vertical" } },
+      getElementById: (id) => (id === "tt-md-h-ch1" ? mockTarget : null),
+      querySelector: () => null,
+    };
+    assert.equal(
+      scrollPreviewToAnchorById("tt-md-h-ch1", { doc: mockVerticalDoc, updateHash: false }),
+      true
+    );
+    assert.deepEqual(lastScrollArg, { block: "start", inline: "start" });
   });
 });

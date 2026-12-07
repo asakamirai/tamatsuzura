@@ -30,6 +30,7 @@ module TamaTsuzura.Client.OfflineSync
     , EditorFontFamily(..)
     , EditorLineHeight(..)
     , EditorContentWidth(..)
+    , PreviewWritingDirection(..)
     , LayoutDensity(..)
     , ExtQuickBarMode(..)
     , MobileToolbarPosition(..)
@@ -777,6 +778,24 @@ instance FromJSON EditorContentWidth where
         "readable" -> pure ContentWidthReadable
         _          -> pure ContentWidthFull
 
+-- | Markdown プレビューの書字方向設定。
+data PreviewWritingDirection
+    = WritingHorizontal
+      -- ^ 横書き (既定)
+    | WritingVertical
+      -- ^ 縦書き (@writing-mode: vertical-rl@・小説・日本語文芸向け)
+    deriving (Eq, Ord, Enum, Bounded, Show)
+
+instance ToJSON PreviewWritingDirection where
+    toJSON WritingHorizontal = Aeson.String "horizontal"
+    toJSON WritingVertical   = Aeson.String "vertical"
+
+instance FromJSON PreviewWritingDirection where
+    parseJSON = Aeson.withText "PreviewWritingDirection" $ \case
+        "horizontal" -> pure WritingHorizontal
+        "vertical"   -> pure WritingVertical
+        _            -> pure WritingHorizontal
+
 -- | 分割ペイン幅比率 (%) の最小値。
 minSplitRatioPercent :: Int
 minSplitRatioPercent = 20
@@ -793,102 +812,107 @@ defaultSplitRatioPercent = 50
 clampSplitRatioPercent :: Int -> Int
 clampSplitRatioPercent = min maxSplitRatioPercent . max minSplitRatioPercent
 
--- | ブラウザ単位で永続化する表示設定 (テーマ・文字サイズ・書体・行間・本文幅・行番号・折り返し・タイプライタースクロール・レイアウト密度・補助バー開閉・拡張クイックバー表示・スマホ操作バー配置・不可視文字可視化・PC サイドバー折りたたみ・分割ペイン比率・スクロール同期)。
+-- | ブラウザ単位で永続化する表示設定 (テーマ・文字サイズ・書体・行間・本文幅・行番号・折り返し・タイプライタースクロール・レイアウト密度・補助バー開閉・拡張クイックバー表示・スマホ操作バー配置・不可視文字可視化・PC サイドバー折りたたみ・分割ペイン比率・スクロール同期・プレビュー書字方向)。
 data DisplaySettings = DisplaySettings
-    { theme                 :: !ThemeMode
+    { theme                   :: !ThemeMode
       -- ^ 配色テーマ
-    , fontSize              :: !EditorFontSize
+    , fontSize                :: !EditorFontSize
       -- ^ エディタ・プレビュー連動文字サイズ
-    , fontFamily            :: !EditorFontFamily
+    , fontFamily              :: !EditorFontFamily
       -- ^ 書体 (等幅 / ゴシック / 明朝)
-    , lineHeight            :: !EditorLineHeight
+    , lineHeight              :: !EditorLineHeight
       -- ^ 行間 (狭め / 標準 / 広め)
-    , contentWidth          :: !EditorContentWidth
+    , contentWidth            :: !EditorContentWidth
       -- ^ 本文最大幅 (全幅 / 中央寄せ読書幅)
-    , showLineNumbers       :: !Bool
+    , showLineNumbers         :: !Bool
       -- ^ エディタ行番号ガターを表示するか (既定 'True')
-    , lineWrapping          :: !Bool
+    , lineWrapping            :: !Bool
       -- ^ エディタ長行を折り返すか (既定 'True')
-    , typewriterScroll      :: !Bool
+    , typewriterScroll        :: !Bool
       -- ^ タイプライタースクロール (カーソル行を画面中央付近へ追従、任意オプトイン、既定 'False')
-    , layoutDensity         :: !LayoutDensity
+    , layoutDensity           :: !LayoutDensity
       -- ^ UI レイアウト密度 (小型画面向けコンパクト化)
-    , mdHelperCollapsed     :: !Bool
+    , mdHelperCollapsed       :: !Bool
       -- ^ Markdown 入力補助バーを折りたたんでいるか
-    , extQuickBarMode       :: !ExtQuickBarMode
+    , extQuickBarMode         :: !ExtQuickBarMode
       -- ^ エディタ下段の拡張クイックバー表示モード (自動／展開／折りたたみ)
-    , mobileToolbarPosition :: !MobileToolbarPosition
+    , mobileToolbarPosition   :: !MobileToolbarPosition
       -- ^ スマートフォン狭幅向けエディタ操作バーの配置 (上部／下部・右手／下部・左手)
-    , showInvisibles        :: !Bool
+    , showInvisibles          :: !Bool
       -- ^ エディタ内の不可視文字（全角・半角スペース・タブ・行末空白・改行）を可視化するか
-    , sidebarCollapsed      :: !Bool
+    , sidebarCollapsed        :: !Bool
       -- ^ デスクトップ広幅 (@>= 900px@) で文書一覧サイドバーを折りたたんでいるか (既定 'False')
-    , splitRatioPercent     :: !Int
+    , splitRatioPercent       :: !Int
       -- ^ 分割表示時のエディタペイン幅比率 (@20..80@、既定 @50@)
-    , scrollSyncEnabled     :: !Bool
+    , scrollSyncEnabled       :: !Bool
       -- ^ 分割表示時のエディタ↔プレビュー双方向スクロール同期を有効にするか (既定 'True')
+    , previewWritingDirection :: !PreviewWritingDirection
+      -- ^ Markdown プレビューの書字方向 (横書き / 縦書き、既定 'WritingHorizontal')
     } deriving (Eq, Show)
 
--- | 既定の表示設定 (システム追従・標準文字サイズ・等幅・標準行間・全幅・行番号表示・折り返しON・タイプライターOFF・自動レイアウト密度・補助バー展開・拡張クイックバー自動・操作バー上部・不可視文字非表示・サイドバー展開・分割比率 50%・スクロール同期ON)。
+-- | 既定の表示設定 (システム追従・標準文字サイズ・等幅・標準行間・全幅・行番号表示・折り返しON・タイプライターOFF・自動レイアウト密度・補助バー展開・拡張クイックバー自動・操作バー上部・不可視文字非表示・サイドバー展開・分割比率 50%・スクロール同期ON・横書きプレビュー)。
 defaultDisplaySettings :: DisplaySettings
 defaultDisplaySettings = DisplaySettings
-    { theme                 = ThemeSystem
-    , fontSize              = FontMedium
-    , fontFamily            = FontFamilyMono
-    , lineHeight            = LineHeightNormal
-    , contentWidth          = ContentWidthFull
-    , showLineNumbers       = True
-    , lineWrapping          = True
-    , typewriterScroll      = False
-    , layoutDensity         = DensityAuto
-    , mdHelperCollapsed     = False
-    , extQuickBarMode       = ExtQuickBarAuto
-    , mobileToolbarPosition = ToolbarTop
-    , showInvisibles        = False
-    , sidebarCollapsed      = False
-    , splitRatioPercent     = defaultSplitRatioPercent
-    , scrollSyncEnabled     = True
+    { theme                   = ThemeSystem
+    , fontSize                = FontMedium
+    , fontFamily              = FontFamilyMono
+    , lineHeight              = LineHeightNormal
+    , contentWidth            = ContentWidthFull
+    , showLineNumbers         = True
+    , lineWrapping            = True
+    , typewriterScroll        = False
+    , layoutDensity           = DensityAuto
+    , mdHelperCollapsed       = False
+    , extQuickBarMode         = ExtQuickBarAuto
+    , mobileToolbarPosition   = ToolbarTop
+    , showInvisibles          = False
+    , sidebarCollapsed        = False
+    , splitRatioPercent       = defaultSplitRatioPercent
+    , scrollSyncEnabled       = True
+    , previewWritingDirection = WritingHorizontal
     }
 
 instance ToJSON DisplaySettings where
     toJSON ds = Aeson.object
-        [ "theme"                 Aeson..= ds.theme
-        , "fontSize"              Aeson..= ds.fontSize
-        , "fontFamily"            Aeson..= ds.fontFamily
-        , "lineHeight"            Aeson..= ds.lineHeight
-        , "contentWidth"          Aeson..= ds.contentWidth
-        , "showLineNumbers"       Aeson..= ds.showLineNumbers
-        , "lineWrapping"          Aeson..= ds.lineWrapping
-        , "typewriterScroll"      Aeson..= ds.typewriterScroll
-        , "layoutDensity"         Aeson..= ds.layoutDensity
-        , "mdHelperCollapsed"     Aeson..= ds.mdHelperCollapsed
-        , "extQuickBarMode"       Aeson..= ds.extQuickBarMode
-        , "mobileToolbarPosition" Aeson..= ds.mobileToolbarPosition
-        , "showInvisibles"        Aeson..= ds.showInvisibles
-        , "sidebarCollapsed"      Aeson..= ds.sidebarCollapsed
-        , "splitRatioPercent"     Aeson..= clampSplitRatioPercent ds.splitRatioPercent
-        , "scrollSyncEnabled"     Aeson..= ds.scrollSyncEnabled
+        [ "theme"                   Aeson..= ds.theme
+        , "fontSize"                Aeson..= ds.fontSize
+        , "fontFamily"              Aeson..= ds.fontFamily
+        , "lineHeight"              Aeson..= ds.lineHeight
+        , "contentWidth"            Aeson..= ds.contentWidth
+        , "showLineNumbers"         Aeson..= ds.showLineNumbers
+        , "lineWrapping"            Aeson..= ds.lineWrapping
+        , "typewriterScroll"        Aeson..= ds.typewriterScroll
+        , "layoutDensity"           Aeson..= ds.layoutDensity
+        , "mdHelperCollapsed"       Aeson..= ds.mdHelperCollapsed
+        , "extQuickBarMode"         Aeson..= ds.extQuickBarMode
+        , "mobileToolbarPosition"   Aeson..= ds.mobileToolbarPosition
+        , "showInvisibles"          Aeson..= ds.showInvisibles
+        , "sidebarCollapsed"        Aeson..= ds.sidebarCollapsed
+        , "splitRatioPercent"       Aeson..= clampSplitRatioPercent ds.splitRatioPercent
+        , "scrollSyncEnabled"       Aeson..= ds.scrollSyncEnabled
+        , "previewWritingDirection" Aeson..= ds.previewWritingDirection
         ]
 
 instance FromJSON DisplaySettings where
     parseJSON = Aeson.withObject "DisplaySettings" $ \ obj ->
         DisplaySettings
-            <$> obj Aeson..:? "theme"                 Aeson..!= ThemeSystem
-            <*> obj Aeson..:? "fontSize"              Aeson..!= FontMedium
-            <*> obj Aeson..:? "fontFamily"            Aeson..!= FontFamilyMono
-            <*> obj Aeson..:? "lineHeight"            Aeson..!= LineHeightNormal
-            <*> obj Aeson..:? "contentWidth"          Aeson..!= ContentWidthFull
-            <*> obj Aeson..:? "showLineNumbers"       Aeson..!= True
-            <*> obj Aeson..:? "lineWrapping"          Aeson..!= True
-            <*> obj Aeson..:? "typewriterScroll"      Aeson..!= False
-            <*> obj Aeson..:? "layoutDensity"         Aeson..!= DensityAuto
-            <*> obj Aeson..:? "mdHelperCollapsed"     Aeson..!= False
-            <*> obj Aeson..:? "extQuickBarMode"       Aeson..!= ExtQuickBarAuto
-            <*> obj Aeson..:? "mobileToolbarPosition" Aeson..!= ToolbarTop
-            <*> obj Aeson..:? "showInvisibles"        Aeson..!= False
-            <*> obj Aeson..:? "sidebarCollapsed"      Aeson..!= False
+            <$> obj Aeson..:? "theme"                   Aeson..!= ThemeSystem
+            <*> obj Aeson..:? "fontSize"                Aeson..!= FontMedium
+            <*> obj Aeson..:? "fontFamily"              Aeson..!= FontFamilyMono
+            <*> obj Aeson..:? "lineHeight"              Aeson..!= LineHeightNormal
+            <*> obj Aeson..:? "contentWidth"            Aeson..!= ContentWidthFull
+            <*> obj Aeson..:? "showLineNumbers"         Aeson..!= True
+            <*> obj Aeson..:? "lineWrapping"            Aeson..!= True
+            <*> obj Aeson..:? "typewriterScroll"        Aeson..!= False
+            <*> obj Aeson..:? "layoutDensity"           Aeson..!= DensityAuto
+            <*> obj Aeson..:? "mdHelperCollapsed"       Aeson..!= False
+            <*> obj Aeson..:? "extQuickBarMode"         Aeson..!= ExtQuickBarAuto
+            <*> obj Aeson..:? "mobileToolbarPosition"   Aeson..!= ToolbarTop
+            <*> obj Aeson..:? "showInvisibles"          Aeson..!= False
+            <*> obj Aeson..:? "sidebarCollapsed"        Aeson..!= False
             <*> (clampSplitRatioPercent <$> (obj Aeson..:? "splitRatioPercent" Aeson..!= defaultSplitRatioPercent))
-            <*> obj Aeson..:? "scrollSyncEnabled"     Aeson..!= True
+            <*> obj Aeson..:? "scrollSyncEnabled"       Aeson..!= True
+            <*> obj Aeson..:? "previewWritingDirection" Aeson..!= WritingHorizontal
 
 -- | 'DisplaySettings' を JSON 文字列へエンコードする。
 encodeDisplaySettingsJson :: DisplaySettings -> Text
@@ -1932,7 +1956,7 @@ foreign import javascript unsafe
     jsGetTimezoneOffsetMinutes :: IO Int
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true })"
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal' })"
     jsLoadDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe

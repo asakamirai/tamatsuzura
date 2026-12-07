@@ -8530,3 +8530,258 @@ body {
     }
   }
 }
+
+/* ============================================================================
+ * M49: Vertical Markdown Preview (writing-mode: vertical-rl) & Tate-Chu-Yoko
+ * ============================================================================ */
+
+.tt-md-tcy {
+  -webkit-text-combine: horizontal;
+  text-combine-upright: all;
+}
+
+.tt-scroll-sync-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.tt-vertical-preview-btn {
+  white-space: nowrap;
+}
+
+:root[data-preview-writing="vertical"] .tt-preview-pane {
+  writing-mode: vertical-rl;
+  -webkit-writing-mode: vertical-rl;
+  text-orientation: mixed;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  padding: 1.25rem 1.5rem 1.25rem 2.25rem;
+}
+
+:root[data-preview-writing="vertical"] .tt-preview-content-wrap {
+  inline-size: 100%;
+  min-inline-size: 100%;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview.tt-md-preview-vertical {
+  max-width: none;
+  margin: 0;
+  inline-size: 100%;
+  min-inline-size: 100%;
+  word-break: normal;
+  overflow-wrap: break-word;
+  font-feature-settings: "vhal" 1, "pkna" 0;
+}
+
+:root[data-preview-writing="vertical"]:is([data-font-family="mono"], :not([data-font-family])) .tt-md-preview.tt-md-preview-vertical {
+  font-family: "Hiragino Mincho ProN", "Yu Mincho", "BIZ UDPMincho", "Noto Serif JP", Georgia, serif;
+}
+
+:root[data-preview-writing="vertical"][data-content-width="readable"] .tt-md-preview.tt-md-preview-vertical {
+  max-width: none;
+  inline-size: min(100%, 40rem);
+  min-inline-size: 0;
+  max-inline-size: 40rem;
+  margin-block: 0;
+  margin-inline: auto;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical h1,
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical h2 {
+  border-bottom: none;
+  padding-bottom: 0;
+  border-left: 1px solid var(--tt-border);
+  padding-left: 0.35rem;
+  margin: 0 1.2em 0 0.55em;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical h3,
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical h4,
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical h5,
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical h6 {
+  margin: 0 1em 0 0.45em;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical p {
+  margin: 0 0.55em;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-inline-code {
+  padding: 0.2rem 0.14rem;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-quote {
+  margin: 0 0.85em;
+  padding: 0.9rem 0.55rem;
+  border-left: none;
+  border-top: 4px solid var(--tt-primary);
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-list {
+  padding-left: 0;
+  padding-top: 1.5rem;
+  margin: 0 0.55em;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-list .tt-md-list {
+  margin: 0 0.25em;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-task-item {
+  margin-left: 0;
+  margin-top: -1.2rem;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-list .tt-md-list > .tt-md-task-item {
+  margin-top: 0;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-task-box {
+  margin-right: 0;
+  margin-bottom: 0.45rem;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-hr {
+  border-top: none;
+  border-left: 1px solid var(--tt-border);
+  width: 0;
+  height: auto;
+  margin: 0 1.4rem;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-ruby {
+  ruby-position: over;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-bouten {
+  -webkit-text-emphasis-position: over right;
+  text-emphasis-position: over right;
+}
+
+/* Safe horizontal-tb islands inside vertical preview for code, tables, images & controls */
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-code-block,
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-pre,
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-table-wrap,
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-ext-img-wrap,
+:root[data-preview-writing="vertical"] .tt-preview-pane > .tt-empty,
+:root[data-preview-writing="vertical"] .tt-preview-pane .tt-truncate-bar {
+  writing-mode: horizontal-tb;
+  -webkit-writing-mode: horizontal-tb;
+  text-orientation: mixed;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-code-block,
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-table-wrap,
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-ext-img-wrap {
+  max-width: min(36rem, 78vw);
+  max-height: 100%;
+  overflow: auto;
+  margin: 0 0.9rem;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-code-block .tt-md-pre {
+  margin: 0;
+  max-height: min(60vh, 100%);
+  overflow: auto;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-table {
+  width: auto;
+  min-width: 100%;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-img {
+  max-height: min(65vh, 100%);
+  max-width: min(36rem, 78vw);
+  object-fit: contain;
+}
+
+:root[data-preview-writing="vertical"] .tt-preview-pane .tt-truncate-bar {
+  max-width: min(26rem, 78vw);
+  margin: 0 1rem;
+}
+
+@media (min-width: 900px) {
+  :root[data-preview-writing="vertical"] .tt-workspace-preview,
+  :root[data-preview-writing="vertical"] .tt-workspace-split {
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  :root[data-preview-writing="vertical"] .tt-workspace-preview > .tt-preview-pane,
+  :root[data-preview-writing="vertical"] .tt-workspace-split > .tt-preview-pane {
+    height: 100%;
+    min-height: 0;
+    max-height: 100%;
+  }
+}
+
+@media (max-width: 899px) {
+  :root[data-preview-writing="vertical"] .tt-workspace-preview {
+    flex: 1 0 auto;
+    min-height: 240px;
+    width: 100%;
+    max-width: 100%;
+    overflow-x: hidden;
+    overflow-y: visible;
+  }
+
+  :root[data-preview-writing="vertical"] .tt-workspace-preview > .tt-preview-pane {
+    flex: 1 1 auto;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    height: min(68dvh, calc(var(--tt-viewport-height, 100dvh) - 170px));
+    min-height: 240px;
+    padding: 0.9rem 1rem 0.9rem 1.5rem;
+  }
+
+  :root[data-preview-writing="vertical"] .tt-app-zen .tt-workspace-preview {
+    flex: 1 1 0;
+    min-height: 0;
+  }
+
+  :root[data-preview-writing="vertical"] .tt-app-zen .tt-workspace-preview > .tt-preview-pane {
+    height: 100%;
+    min-height: 0;
+  }
+
+  :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-code-block,
+  :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-table-wrap,
+  :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-ext-img-wrap {
+    max-width: min(84vw, 24rem);
+  }
+}
+
+@media print {
+  :root[data-preview-writing="vertical"] .tt-preview-pane {
+    writing-mode: vertical-rl !important;
+    -webkit-writing-mode: vertical-rl !important;
+    overflow: visible !important;
+    width: auto !important;
+    height: auto !important;
+    max-height: none !important;
+    padding: 0 !important;
+  }
+
+  :root[data-preview-writing="vertical"] .tt-preview-content-wrap,
+  :root[data-preview-writing="vertical"] .tt-md-preview.tt-md-preview-vertical {
+    inline-size: auto !important;
+    min-inline-size: 0 !important;
+    max-inline-size: none !important;
+    max-height: none !important;
+  }
+
+  :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-quote {
+    border-left: none !important;
+    border-top: 4px solid #64748b !important;
+  }
+
+  :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-code-block,
+  :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-table-wrap {
+    max-width: 100% !important;
+    max-height: none !important;
+    overflow: visible !important;
+  }
+}

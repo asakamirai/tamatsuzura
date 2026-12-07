@@ -55,10 +55,11 @@ import           Data.Time.Clock               (UTCTime)
 import           Data.Time.Format              (defaultTimeLocale, formatTime)
 import           TamaTsuzura.Client.Markdown
     ( HtmlBoutenStyle(..)
+    , HtmlWritingDirection(..)
     , parseMarkdown
     , renderBlocksAsNovelPlainText
-    , renderPlainTextAsHtmlDocument
-    , renderStandaloneHtmlDocument
+    , renderPlainTextAsHtmlDocumentWithLayout
+    , renderStandaloneHtmlDocumentWithLayout
     )
 import           TamaTsuzura.Common.Api        (CreateDocumentRequest(..))
 import           TamaTsuzura.Common.Document
@@ -129,23 +130,26 @@ data ExportBoutenOption
 
 -- | 形式変換エクスポートの選択オプション一式。
 data ExportConversionOptions = ExportConversionOptions
-    { target          :: !ExportTarget
+    { target               :: !ExportTarget
       -- ^ 出力先ターゲット形式
-    , boutenOption    :: !ExportBoutenOption
+    , boutenOption         :: !ExportBoutenOption
       -- ^ テキスト出力時の傍点変換モード (傍点記法の有無へ対応)
-    , htmlBoutenStyle :: !HtmlBoutenStyle
+    , htmlBoutenStyle      :: !HtmlBoutenStyle
       -- ^ HTML 出力時の傍点表現スタイル
-    , stripMarkdown   :: !Bool
+    , htmlWritingDirection :: !HtmlWritingDirection
+      -- ^ HTML 出力時の書字方向レイアウト (横書き / 縦書き)
+    , stripMarkdown        :: !Bool
       -- ^ 外部テキスト出力時に Markdown 装飾記号を除去するか ('FormatMarkdown' 時のみ有効)
     } deriving (Eq, Show)
 
--- | 形式変換エクスポートの既定オプション (HTML スタンドアロン出力・既定傍点・装飾保持)。
+-- | 形式変換エクスポートの既定オプション (HTML スタンドアロン出力・既定傍点・横書き・装飾保持)。
 defaultExportConversionOptions :: ExportConversionOptions
 defaultExportConversionOptions = ExportConversionOptions
-    { target          = ExportHtml
-    , boutenOption    = ExportBoutenPreset
-    , htmlBoutenStyle = HtmlBoutenCss
-    , stripMarkdown   = False
+    { target               = ExportHtml
+    , boutenOption         = ExportBoutenPreset
+    , htmlBoutenStyle      = HtmlBoutenCss
+    , htmlWritingDirection = HtmlWritingHorizontal
+    , stripMarkdown        = False
     }
 
 -- | ブラウザのファイル選択から読み込まれたテキストファイル。
@@ -332,8 +336,18 @@ buildConvertedExportSpec titleInput body fmt opts = case opts.target of
     ExportHtml ->
         let htmlContent :: Text
             htmlContent = case fmt of
-                FormatMarkdown  -> renderStandaloneHtmlDocument titleInput opts.htmlBoutenStyle (parseMarkdown (toText body))
-                FormatPlainText -> renderPlainTextAsHtmlDocument titleInput opts.htmlBoutenStyle (toText body)
+                FormatMarkdown ->
+                    renderStandaloneHtmlDocumentWithLayout
+                        titleInput
+                        opts.htmlBoutenStyle
+                        opts.htmlWritingDirection
+                        (parseMarkdown (toText body))
+                FormatPlainText ->
+                    renderPlainTextAsHtmlDocumentWithLayout
+                        titleInput
+                        opts.htmlBoutenStyle
+                        opts.htmlWritingDirection
+                        (toText body)
         in  ExportSpec
                 { fileName = buildConvertedExportFileName titleInput fmt ExportHtml
                 , mimeType = "text/html;charset=utf-8"

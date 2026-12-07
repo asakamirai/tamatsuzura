@@ -30,12 +30,17 @@ module TamaTsuzura.Client.Markdown
     , renderMarkdownBlocksWithCodeCopy
     , renderLocatedMarkdownBlocks
     , renderLocatedMarkdownBlocksWithCodeCopy
+    , renderLocatedMarkdownBlocksWithOptions
     , renderMarkdownView
       -- * スタンドアロン HTML / 小説サイト向け AST シリアライザ
     , HtmlBoutenStyle(..)
+    , HtmlWritingDirection(..)
+    , splitTateChuYoko
     , escapeHtmlText
     , renderStandaloneHtmlDocument
+    , renderStandaloneHtmlDocumentWithLayout
     , renderPlainTextAsHtmlDocument
+    , renderPlainTextAsHtmlDocumentWithLayout
     , renderBlocksAsNovelPlainText
     ) where
 
@@ -1744,7 +1749,7 @@ renderMarkdownBlocksWithCodeCopy ::
     -> [MarkdownBlock]
     -> View context props model action
 renderMarkdownBlocksWithCodeCopy mCopyCfg blocks =
-    H.div_ [ HP.class_ "tt-md-preview" ] (fst (renderBlocksWithSlugs mCopyCfg Set.empty blocks))
+    H.div_ [ HP.class_ "tt-md-preview" ] (fst (renderBlocksWithSlugs mCopyCfg False Set.empty blocks))
 
 -- | ソース行範囲付きブロック AST を安全な Miso 'View' ツリーへレンダリングする。
 -- 各トップレベルブロックのルート要素へ @data-source-line@ / @data-source-line-end@ を付与する。
@@ -1757,8 +1762,20 @@ renderLocatedMarkdownBlocksWithCodeCopy ::
        Maybe (CodeBlockCopyConfig action)
     -> [LocatedMarkdownBlock]
     -> View context props model action
-renderLocatedMarkdownBlocksWithCodeCopy mCopyCfg locatedBlocks =
-    H.div_ [ HP.class_ "tt-md-preview" ] (fst (renderLocatedBlocksWithSlugs mCopyCfg Set.empty locatedBlocks))
+renderLocatedMarkdownBlocksWithCodeCopy mCopyCfg =
+    renderLocatedMarkdownBlocksWithOptions mCopyCfg False
+
+-- | コードブロックコピー設定および縦書き向け縦中横 (@\<span class="tt-md-tcy"\>@) 有効フラグを指定して、
+-- ソース行範囲付き Markdown ブロック AST を描画する。
+renderLocatedMarkdownBlocksWithOptions ::
+       Maybe (CodeBlockCopyConfig action)
+    -> Bool
+    -> [LocatedMarkdownBlock]
+    -> View context props model action
+renderLocatedMarkdownBlocksWithOptions mCopyCfg useTcy locatedBlocks =
+    H.div_
+        [ HP.class_ (if useTcy then "tt-md-preview tt-md-preview-vertical" else "tt-md-preview") ]
+        (fst (renderLocatedBlocksWithSlugs mCopyCfg useTcy Set.empty locatedBlocks))
 
 -- | Markdown テキストを直接安全な Miso 'View' へレンダリングする。
 renderMarkdownView :: Text -> View context props model action
@@ -1777,41 +1794,44 @@ sourceLineAttrs startLn endLn =
 
 renderLocatedBlocksWithSlugs ::
        Maybe (CodeBlockCopyConfig action)
+    -> Bool
     -> Set Text
     -> [LocatedMarkdownBlock]
     -> ([View context props model action], Set Text)
-renderLocatedBlocksWithSlugs _ used [] = ([], used)
-renderLocatedBlocksWithSlugs mCopyCfg used (lb : lbs) =
-    let (v, used1) = renderBlockWithSlugs mCopyCfg (sourceLineAttrs lb.startLine lb.endLine) used lb.block
-        (vs, used2) = renderLocatedBlocksWithSlugs mCopyCfg used1 lbs
+renderLocatedBlocksWithSlugs _ _ used [] = ([], used)
+renderLocatedBlocksWithSlugs mCopyCfg useTcy used (lb : lbs) =
+    let (v, used1) = renderBlockWithSlugs mCopyCfg useTcy (sourceLineAttrs lb.startLine lb.endLine) used lb.block
+        (vs, used2) = renderLocatedBlocksWithSlugs mCopyCfg useTcy used1 lbs
     in  (v : vs, used2)
 
 renderBlocksWithSlugs ::
        Maybe (CodeBlockCopyConfig action)
+    -> Bool
     -> Set Text
     -> [MarkdownBlock]
     -> ([View context props model action], Set Text)
-renderBlocksWithSlugs _ used [] = ([], used)
-renderBlocksWithSlugs mCopyCfg used (b : bs) =
-    let (v, used1) = renderBlockWithSlugs mCopyCfg [] used b
-        (vs, used2) = renderBlocksWithSlugs mCopyCfg used1 bs
+renderBlocksWithSlugs _ _ used [] = ([], used)
+renderBlocksWithSlugs mCopyCfg useTcy used (b : bs) =
+    let (v, used1) = renderBlockWithSlugs mCopyCfg useTcy [] used b
+        (vs, used2) = renderBlocksWithSlugs mCopyCfg useTcy used1 bs
     in  (v : vs, used2)
 
 renderBlockWithSlugs ::
        forall context props model action.
        Maybe (CodeBlockCopyConfig action)
+    -> Bool
     -> [Attribute model action]
     -> Set Text
     -> MarkdownBlock
     -> (View context props model action, Set Text)
-renderBlockWithSlugs _ extraAttrs used (MdHeading level inlines) =
+renderBlockWithSlugs _ useTcy extraAttrs used (MdHeading level inlines) =
     let (uniqueSlug, nextUsed) = assignUniqueSlug used (inlinesPlainText inlines)
 
         headingAttrs :: [Attribute model action]
         headingAttrs = HP.id_ (ms (toHeadingAnchorId uniqueSlug)) : extraAttrs
 
         children :: [View context props model action]
-        children = map renderInline inlines
+        children = concatMap (renderInlineViews useTcy False) inlines
 
         viewNode :: View context props model action
         viewNode = case level of
@@ -1822,11 +1842,11 @@ renderBlockWithSlugs _ extraAttrs used (MdHeading level inlines) =
             5 -> H.h5_ headingAttrs children
             _ -> H.h6_ headingAttrs children
     in  (viewNode, nextUsed)
-renderBlockWithSlugs mCopyCfg extraAttrs used (MdBlockQuote innerBlocks) =
-    let (innerViews, nextUsed) = renderBlocksWithSlugs mCopyCfg used innerBlocks
+renderBlockWithSlugs mCopyCfg useTcy extraAttrs used (MdBlockQuote innerBlocks) =
+    let (innerViews, nextUsed) = renderBlocksWithSlugs mCopyCfg useTcy used innerBlocks
     in  (H.blockquote_ (HP.class_ "tt-md-quote" : extraAttrs) innerViews, nextUsed)
-renderBlockWithSlugs mCopyCfg extraAttrs used other =
-    (renderBlock mCopyCfg extraAttrs other, used)
+renderBlockWithSlugs mCopyCfg useTcy extraAttrs used other =
+    (renderBlock mCopyCfg useTcy extraAttrs other, used)
 
 -- | パース済みインライン AST リストからプレーンな表示テキストを抽出する。
 -- 'TamaTsuzura.Common.Text.stripInlineMarkdownForSlug' と同一の文字列を返し、
@@ -1850,14 +1870,15 @@ inlinesPlainText = Txt.concat . map go
 renderBlock ::
        forall context props model action.
        Maybe (CodeBlockCopyConfig action)
+    -> Bool
     -> [Attribute model action]
     -> MarkdownBlock
     -> View context props model action
-renderBlock mCopyCfg extraAttrs (MdHeading level inlines) =
-    fst (renderBlockWithSlugs mCopyCfg extraAttrs Set.empty (MdHeading level inlines))
-renderBlock _ extraAttrs (MdParagraph inlines) =
-    H.p_ extraAttrs (map renderInline inlines)
-renderBlock mCopyCfg extraAttrs (MdCodeBlock mLang codeBody) =
+renderBlock mCopyCfg useTcy extraAttrs (MdHeading level inlines) =
+    fst (renderBlockWithSlugs mCopyCfg useTcy extraAttrs Set.empty (MdHeading level inlines))
+renderBlock _ useTcy extraAttrs (MdParagraph inlines) =
+    H.p_ extraAttrs (concatMap (renderInlineViews useTcy False) inlines)
+renderBlock mCopyCfg _ extraAttrs (MdCodeBlock mLang codeBody) =
     let codeAttrs :: [Attribute model action]
         codeAttrs = case mLang of
             Nothing   -> []
@@ -1893,17 +1914,17 @@ renderBlock mCopyCfg extraAttrs (MdCodeBlock mLang codeBody) =
                             ]
                         , preNode []
                         ]
-renderBlock mCopyCfg extraAttrs (MdBlockQuote innerBlocks) =
-    H.blockquote_ (HP.class_ "tt-md-quote" : extraAttrs) (map (renderBlock mCopyCfg []) innerBlocks)
-renderBlock mCopyCfg extraAttrs (MdUnorderedList items) =
-    H.ul_ (HP.class_ "tt-md-list" : extraAttrs) (map (renderListItem mCopyCfg) items)
-renderBlock mCopyCfg extraAttrs (MdOrderedList startNum items) =
+renderBlock mCopyCfg useTcy extraAttrs (MdBlockQuote innerBlocks) =
+    H.blockquote_ (HP.class_ "tt-md-quote" : extraAttrs) (map (renderBlock mCopyCfg useTcy []) innerBlocks)
+renderBlock mCopyCfg useTcy extraAttrs (MdUnorderedList items) =
+    H.ul_ (HP.class_ "tt-md-list" : extraAttrs) (map (renderListItem mCopyCfg useTcy) items)
+renderBlock mCopyCfg useTcy extraAttrs (MdOrderedList startNum items) =
     let listAttrs :: [Attribute model action]
         listAttrs =
             (HP.class_ "tt-md-list" : extraAttrs)
                 <> [ MP.textProp "start" (ms (Txt.pack (show startNum))) | startNum /= 1 ]
-    in  H.ol_ listAttrs (map (renderListItem mCopyCfg) items)
-renderBlock _ extraAttrs (MdTable aligns headers rows) =
+    in  H.ol_ listAttrs (map (renderListItem mCopyCfg useTcy) items)
+renderBlock _ _ extraAttrs (MdTable aligns headers rows) =
     H.div_ (HP.class_ "tt-md-table-wrap" : extraAttrs)
         [ H.table_ [ HP.class_ "tt-md-table" ]
             [ H.thead_ []
@@ -1918,7 +1939,7 @@ renderBlock _ extraAttrs (MdTable aligns headers rows) =
 
     renderHeaderCell :: TableAlign -> [MarkdownInline] -> View context props model action
     renderHeaderCell align cellInlines =
-        H.th_ (alignClassAttr align) (map renderInline cellInlines)
+        H.th_ (alignClassAttr align) (concatMap (renderInlineViews False False) cellInlines)
 
     renderBodyRow :: [TableAlign] -> [[MarkdownInline]] -> View context props model action
     renderBodyRow colAligns cells =
@@ -1926,27 +1947,28 @@ renderBlock _ extraAttrs (MdTable aligns headers rows) =
 
     renderBodyCell :: TableAlign -> [MarkdownInline] -> View context props model action
     renderBodyCell align cellInlines =
-        H.td_ (alignClassAttr align) (map renderInline cellInlines)
+        H.td_ (alignClassAttr align) (concatMap (renderInlineViews False False) cellInlines)
 
     alignClassAttr :: TableAlign -> [Attribute model action]
     alignClassAttr AlignDefault = []
     alignClassAttr AlignLeft    = [ HP.class_ "tt-md-align-left" ]
     alignClassAttr AlignCenter  = [ HP.class_ "tt-md-align-center" ]
     alignClassAttr AlignRight   = [ HP.class_ "tt-md-align-right" ]
-renderBlock _ extraAttrs MdThematicBreak =
+renderBlock _ _ extraAttrs MdThematicBreak =
     H.hr_ (HP.class_ "tt-md-hr" : extraAttrs)
 
 renderListItem ::
        forall context props model action.
        Maybe (CodeBlockCopyConfig action)
+    -> Bool
     -> ListItem
     -> View context props model action
-renderListItem mCopyCfg item =
+renderListItem mCopyCfg useTcy item =
     let inlineViews :: [View context props model action]
-        inlineViews = map renderInline item.content
+        inlineViews = concatMap (renderInlineViews useTcy False) item.content
 
         childViews :: [View context props model action]
-        childViews = map (renderBlock mCopyCfg []) item.children
+        childViews = map (renderBlock mCopyCfg useTcy []) item.children
     in  case item.taskChecked of
             Nothing ->
                 H.li_ [] (inlineViews <> childViews)
@@ -1961,21 +1983,29 @@ renderListItem mCopyCfg item =
                     : (inlineViews <> childViews)
                     )
 
-renderInline :: MarkdownInline -> View context props model action
-renderInline = renderInlineWith False
+renderInlineViews :: Bool -> Bool -> MarkdownInline -> [View context props model action]
+renderInlineViews useTcy _ (InlineText txt)
+    | not useTcy = [ text (ms txt) ]
+    | otherwise  = map renderTcyPart (splitTateChuYoko txt)
+  where
+    renderTcyPart :: (Bool, Text) -> View context props model action
+    renderTcyPart (True, chunk)  = H.span_ [ HP.class_ "tt-md-tcy" ] [ text (ms chunk) ]
+    renderTcyPart (False, chunk) = text (ms chunk)
+renderInlineViews useTcy insideLink other =
+    [ renderInlineWith useTcy insideLink other ]
 
-renderInlineWith :: Bool -> MarkdownInline -> View context props model action
-renderInlineWith _ (InlineText txt) =
+renderInlineWith :: Bool -> Bool -> MarkdownInline -> View context props model action
+renderInlineWith _ _ (InlineText txt) =
     text (ms txt)
-renderInlineWith _ (InlineCode codeText) =
+renderInlineWith _ _ (InlineCode codeText) =
     H.code_ [ HP.class_ "tt-md-inline-code" ] [ text (ms codeText) ]
-renderInlineWith insideLink (InlineEmph inlines) =
-    H.em_ [] (map (renderInlineWith insideLink) inlines)
-renderInlineWith insideLink (InlineStrong inlines) =
-    H.strong_ [] (map (renderInlineWith insideLink) inlines)
-renderInlineWith insideLink (InlineStrike inlines) =
-    H.del_ [] (map (renderInlineWith insideLink) inlines)
-renderInlineWith _ (InlineLink safeUrl labelInlines) =
+renderInlineWith useTcy insideLink (InlineEmph inlines) =
+    H.em_ [] (concatMap (renderInlineViews useTcy insideLink) inlines)
+renderInlineWith useTcy insideLink (InlineStrong inlines) =
+    H.strong_ [] (concatMap (renderInlineViews useTcy insideLink) inlines)
+renderInlineWith useTcy insideLink (InlineStrike inlines) =
+    H.del_ [] (concatMap (renderInlineViews useTcy insideLink) inlines)
+renderInlineWith useTcy _ (InlineLink safeUrl labelInlines) =
     let rawHref :: Text
         rawHref = toText safeUrl
 
@@ -1994,8 +2024,8 @@ renderInlineWith _ (InlineLink safeUrl labelInlines) =
             if openInNewTab
                 then [ HP.target_ "_blank", HP.rel_ "noopener noreferrer" ]
                 else []
-    in  H.a_ ([ HP.href_ (ms hrefTxt) ] <> linkTargetAttrs) (map (renderInlineWith True) labelInlines)
-renderInlineWith insideLink (InlineImage safeUrl altText) =
+    in  H.a_ ([ HP.href_ (ms hrefTxt) ] <> linkTargetAttrs) (concatMap (renderInlineViews useTcy True) labelInlines)
+renderInlineWith _ insideLink (InlineImage safeUrl altText) =
     let srcTxt :: Text
         srcTxt = toText safeUrl
 
@@ -2023,18 +2053,20 @@ renderInlineWith insideLink (InlineImage safeUrl altText) =
                         [ text (ms (if Txt.null altText then srcTxt else altText)) ]
                     ]
             else imgNode
-renderInlineWith _ (InlineRuby base reading) =
+renderInlineWith useTcy _ (InlineRuby base reading) =
     H.nodeHtml "ruby" [ HP.class_ "tt-md-ruby" ]
-        [ text (ms base)
-        , H.nodeHtml "rp" [] [ text "（" ]
-        , H.nodeHtml "rt" [] [ text (ms reading) ]
-        , H.nodeHtml "rp" [] [ text "）" ]
-        ]
-renderInlineWith _ (InlineBouten body) =
-    H.span_ [ HP.class_ "tt-md-bouten" ] [ text (ms body) ]
-renderInlineWith _ InlineSoftBreak =
+        ( (if useTcy then renderInlineViews True False (InlineText base) else [ text (ms base) ])
+            <> [ H.nodeHtml "rp" [] [ text "（" ]
+               , H.nodeHtml "rt" [] [ text (ms reading) ]
+               , H.nodeHtml "rp" [] [ text "）" ]
+               ]
+        )
+renderInlineWith useTcy _ (InlineBouten body) =
+    H.span_ [ HP.class_ "tt-md-bouten" ]
+        (if useTcy then renderInlineViews True False (InlineText body) else [ text (ms body) ])
+renderInlineWith _ _ InlineSoftBreak =
     text " "
-renderInlineWith _ InlineHardBreak =
+renderInlineWith _ _ InlineHardBreak =
     H.br_ []
 
 isExternalUrl :: Text -> Bool
@@ -2051,6 +2083,94 @@ data HtmlBoutenStyle
     | HtmlBoutenStrip
       -- ^ 傍点装飾を除去し本文テキストのみ描画
     deriving (Eq, Ord, Enum, Bounded, Show)
+
+-- | スタンドアロン HTML 出力時の書字方向レイアウト。
+data HtmlWritingDirection
+    = HtmlWritingHorizontal
+      -- ^ 横書きレイアウト (既定)
+    | HtmlWritingVertical
+      -- ^ 縦書きレイアウト (@writing-mode: vertical-rl@・縦中横対応・日本語文芸向け)
+    deriving (Eq, Ord, Enum, Bounded, Show)
+
+-- | 縦書き組版向けに、テキスト中の独立した 2 桁半角数字 (@00@〜@99@) および
+-- 2 文字の感嘆符／疑問符 (@!!@, @!?, @?!@, @??@) を縦中横トークン (@True@) として O(n) 分割する。
+-- 英字隣接 (@v12@, @12px@)・3 桁以上 (@2026@, @100@)・小数／桁区切り隣接 (@12.5@, @1,23@)・
+-- 3 連以上の記号 (@!!!@) は誤って分割せず、@Txt.concat (map snd (splitTateChuYoko t)) == t@ を常に満たす。
+splitTateChuYoko :: Text -> [(Bool, Text)]
+splitTateChuYoko raw
+    | Txt.null raw = []
+    | otherwise    = coalescePlain (go Nothing Nothing [] raw)
+  where
+    isAsciiDigit :: Char -> Bool
+    isAsciiDigit = Char.isDigit
+
+    isAsciiAlpha :: Char -> Bool
+    isAsciiAlpha c = Char.isAsciiUpper c || Char.isAsciiLower c
+
+    isAsciiAlphaNum :: Char -> Bool
+    isAsciiAlphaNum c = isAsciiDigit c || isAsciiAlpha c
+
+    isBangQuest :: Char -> Bool
+    isBangQuest c = c == '!' || c == '?'
+
+    isTrigger :: Char -> Bool
+    isTrigger c = isAsciiDigit c || isBangQuest c
+
+    isNumSep :: Char -> Bool
+    isNumSep c = c == '.' || c == ','
+
+    lastTwoChars :: Maybe Char -> Maybe Char -> Text -> (Maybe Char, Maybe Char)
+    lastTwoChars p2 p1 chunk = case Txt.unsnoc chunk of
+        Nothing -> (p2, p1)
+        Just (initChunk, c1) -> case Txt.unsnoc initChunk of
+            Nothing        -> (p1, Just c1)
+            Just (_, c2)   -> (Just c2, Just c1)
+
+    go :: Maybe Char -> Maybe Char -> [(Bool, Text)] -> Text -> [(Bool, Text)]
+    go prev2 prev1 acc remTxt
+        | Txt.null remTxt = reverse acc
+        | otherwise =
+            let (plain, rest) = Txt.break isTrigger remTxt
+                acc1 :: [(Bool, Text)]
+                acc1 = if Txt.null plain then acc else (False, plain) : acc
+                (p2, p1) = lastTwoChars prev2 prev1 plain
+            in  case Txt.uncons rest of
+                    Nothing -> reverse acc1
+                    Just (ch, _)
+                        | isAsciiDigit ch ->
+                            let (digits, afterDigits) = Txt.span isAsciiDigit rest
+                                prevBlocked :: Bool
+                                prevBlocked = case p1 of
+                                    Just c
+                                        | isAsciiAlphaNum c -> True
+                                        | isNumSep c        -> maybe False isAsciiDigit p2
+                                    _ -> False
+                                nextBlocked :: Bool
+                                nextBlocked = case Txt.uncons afterDigits of
+                                    Just (n1, afterN1)
+                                        | isAsciiAlpha n1 -> True
+                                        | isNumSep n1     -> maybe False (isAsciiDigit . fst) (Txt.uncons afterN1)
+                                    _ -> False
+                                isTcy :: Bool
+                                isTcy = Txt.length digits == 2 && not prevBlocked && not nextBlocked
+                                (np2, np1) = lastTwoChars p2 p1 digits
+                            in  go np2 np1 ((isTcy, digits) : acc1) afterDigits
+                        | otherwise ->
+                            let (marks, afterMarks) = Txt.span isBangQuest rest
+                                prevBlocked :: Bool
+                                prevBlocked = maybe False isBangQuest p1
+                                isTcy :: Bool
+                                isTcy = Txt.length marks == 2 && not prevBlocked
+                                (np2, np1) = lastTwoChars p2 p1 marks
+                            in  go np2 np1 ((isTcy, marks) : acc1) afterMarks
+
+    coalescePlain :: [(Bool, Text)] -> [(Bool, Text)]
+    coalescePlain [] = []
+    coalescePlain xs@(x : rest)
+        | fst x     = x : coalescePlain rest
+        | otherwise =
+            let (plains, afterPlains) = break fst xs
+            in  (False, Txt.concat (map snd plains)) : coalescePlain afterPlains
 
 -- | HTML テキストノードおよび属性値向けに @&@, @<@, @>@, @"@, @'@ を厳格にエスケープする。
 escapeHtmlText :: Text -> Text
@@ -2072,16 +2192,42 @@ sanitizeHtmlLangClass =
 -- | パース済み Markdown ブロック AST を外部リソース依存のない安全なスタンドアロン HTML5 文書へシリアライズする。
 -- テキスト・属性値・見出し ID・言語クラス名をすべて厳格にエスケープし、TOC アンカー ID をプレビューと一致させる。
 renderStandaloneHtmlDocument :: Text -> HtmlBoutenStyle -> [MarkdownBlock] -> Text
-renderStandaloneHtmlDocument docTitle boutenStyle blocks =
-    let bodyHtml :: Text
-        bodyHtml = Txt.concat (fst (renderHtmlBlocksWithSlugs boutenStyle Set.empty blocks))
-    in  wrapStandaloneHtmlDocument docTitle bodyHtml
+renderStandaloneHtmlDocument docTitle boutenStyle =
+    renderStandaloneHtmlDocumentWithLayout docTitle boutenStyle HtmlWritingHorizontal
+
+-- | 書字方向（横書き／縦書き）を指定して Markdown ブロック AST を安全なスタンドアロン HTML5 文書へシリアライズする。
+renderStandaloneHtmlDocumentWithLayout ::
+       Text
+    -> HtmlBoutenStyle
+    -> HtmlWritingDirection
+    -> [MarkdownBlock]
+    -> Text
+renderStandaloneHtmlDocumentWithLayout docTitle boutenStyle writingDir blocks =
+    let useTcy :: Bool
+        useTcy = writingDir == HtmlWritingVertical
+
+        bodyHtml :: Text
+        bodyHtml = Txt.concat (fst (renderHtmlBlocksWithSlugs boutenStyle useTcy Set.empty blocks))
+    in  wrapStandaloneHtmlDocument writingDir docTitle bodyHtml
 
 -- | プレーンテキスト文書内のルビ・傍点記法のみを解釈し、安全なスタンドアロン HTML5 文書へ変換する。
 -- 空行で段落を分割し、段落内の改行は @<br>@ として保持する。
 renderPlainTextAsHtmlDocument :: Text -> HtmlBoutenStyle -> Text -> Text
-renderPlainTextAsHtmlDocument docTitle boutenStyle rawBody =
-    let normalized :: Text
+renderPlainTextAsHtmlDocument docTitle boutenStyle =
+    renderPlainTextAsHtmlDocumentWithLayout docTitle boutenStyle HtmlWritingHorizontal
+
+-- | 書字方向（横書き／縦書き）を指定してプレーンテキスト文書を安全なスタンドアロン HTML5 文書へ変換する。
+renderPlainTextAsHtmlDocumentWithLayout ::
+       Text
+    -> HtmlBoutenStyle
+    -> HtmlWritingDirection
+    -> Text
+    -> Text
+renderPlainTextAsHtmlDocumentWithLayout docTitle boutenStyle writingDir rawBody =
+    let useTcy :: Bool
+        useTcy = writingDir == HtmlWritingVertical
+
+        normalized :: Text
         normalized = Txt.replace "\r" "\n" (Txt.replace "\r\n" "\n" rawBody)
 
         paragraphs :: [[Text]]
@@ -2089,11 +2235,11 @@ renderPlainTextAsHtmlDocument docTitle boutenStyle rawBody =
 
         renderParagraph :: [Text] -> Text
         renderParagraph pLines =
-            "<p>" <> Txt.intercalate "<br>\n" (map (renderPlainLineAsHtml boutenStyle) pLines) <> "</p>\n"
+            "<p>" <> Txt.intercalate "<br>\n" (map (renderPlainLineAsHtml boutenStyle useTcy) pLines) <> "</p>\n"
 
         bodyHtml :: Text
         bodyHtml = Txt.concat (map renderParagraph paragraphs)
-    in  wrapStandaloneHtmlDocument docTitle bodyHtml
+    in  wrapStandaloneHtmlDocument writingDir docTitle bodyHtml
   where
     splitNonEmptyParagraphs :: [Text] -> [[Text]]
     splitNonEmptyParagraphs [] = []
@@ -2104,72 +2250,98 @@ renderPlainTextAsHtmlDocument docTitle boutenStyle rawBody =
                 ([], _)        -> []
                 (chunk, later) -> chunk : splitNonEmptyParagraphs later
 
-renderPlainLineAsHtml :: HtmlBoutenStyle -> Text -> Text
-renderPlainLineAsHtml boutenStyle src =
-    Txt.concat (go False False False "" src)
+escapeHtmlTextWithTcy :: Bool -> Text -> Text
+escapeHtmlTextWithTcy False txt = escapeHtmlText txt
+escapeHtmlTextWithTcy True  txt = Txt.concat (map renderPart (splitTateChuYoko txt))
   where
-    flushPlain :: Text -> [Text] -> [Text]
+    renderPart :: (Bool, Text) -> Text
+    renderPart (True, chunk)  = "<span class=\"tt-md-tcy\">" <> escapeHtmlText chunk <> "</span>"
+    renderPart (False, chunk) = escapeHtmlText chunk
+
+renderPlainLineAsHtml :: HtmlBoutenStyle -> Bool -> Text -> Text
+renderPlainLineAsHtml boutenStyle useTcy src =
+    Txt.concat (renderSegments (go False False False "" src))
+  where
+    flushPlain :: Text -> [Either Text Text] -> [Either Text Text]
     flushPlain pending restOut
         | Txt.null pending = restOut
-        | otherwise        = escapeHtmlText pending : restOut
+        | otherwise        = Left pending : restOut
 
-    go :: Bool -> Bool -> Bool -> Text -> Text -> [Text]
+    renderSegments :: [Either Text Text] -> [Text]
+    renderSegments [] = []
+    renderSegments (Right htmlChunk : rest) =
+        htmlChunk : renderSegments rest
+    renderSegments segs =
+        let (leftChunks, afterLefts) = collectLefts segs
+            combinedPlain :: Text
+            combinedPlain = Txt.concat leftChunks
+        in  if Txt.null combinedPlain
+                then renderSegments afterLefts
+                else escapeHtmlTextWithTcy useTcy combinedPlain : renderSegments afterLefts
+
+    collectLefts :: [Either Text Text] -> ([Text], [Either Text Text])
+    collectLefts (Left t : rest) =
+        let (ts, remSegs) = collectLefts rest
+        in  (t : ts, remSegs)
+    collectLefts other = ([], other)
+
+    go :: Bool -> Bool -> Bool -> Text -> Text -> [Either Text Text]
     go _ _ _ pending txt | Txt.null txt = flushPlain pending []
     go noBouten noAngle noBrace pending txt = case Txt.uncons txt of
         Nothing -> flushPlain pending []
         Just ('\\', rest) ->
             case Txt.uncons rest of
                 Just (ch, afterEsc) | isRubyEscapeChar ch || ch == '\\' || ch == '|' || ch == '{' || ch == '}' ->
-                    flushPlain pending (escapeHtmlText (Txt.singleton ch) : go noBouten noAngle noBrace "" afterEsc)
+                    flushPlain pending (Right (escapeHtmlText (Txt.singleton ch)) : go noBouten noAngle noBrace "" afterEsc)
                 _ ->
-                    flushPlain pending ("\\" : go noBouten noAngle noBrace "" rest)
+                    flushPlain pending (Right "\\" : go noBouten noAngle noBrace "" rest)
         Just ('《', _)
             | Txt.isPrefixOf "《《" txt ->
                 if noBouten
-                    then flushPlain pending ("《《" : go True noAngle noBrace "" (Txt.drop 2 txt))
+                    then flushPlain pending (Left "《《" : go True noAngle noBrace "" (Txt.drop 2 txt))
                     else case matchBoutenAt txt of
                         MatchFound body afterClose ->
-                            flushPlain pending (renderHtmlBouten boutenStyle body : go noBouten noAngle noBrace "" afterClose)
+                            flushPlain pending (Right (renderHtmlBouten boutenStyle useTcy body) : go noBouten noAngle noBrace "" afterClose)
                         MatchRejected ->
-                            flushPlain pending ("《《" : go noBouten noAngle noBrace "" (Txt.drop 2 txt))
+                            flushPlain pending (Left "《《" : go noBouten noAngle noBrace "" (Txt.drop 2 txt))
                         MatchUnclosedEof ->
-                            flushPlain pending ("《《" : go True noAngle noBrace "" (Txt.drop 2 txt))
+                            flushPlain pending (Left "《《" : go True noAngle noBrace "" (Txt.drop 2 txt))
             | otherwise ->
                 if noAngle
-                    then flushPlain pending ("《" : go noBouten True noBrace "" (Txt.drop 1 txt))
+                    then flushPlain pending (Left "《" : go noBouten True noBrace "" (Txt.drop 1 txt))
                     else case matchKanjiShorthandRubyAt pending txt of
                         MatchFound (prefixBeforeKanji, kanjiBase, reading) afterClose ->
-                            flushPlain prefixBeforeKanji (renderHtmlRuby kanjiBase reading : go noBouten noAngle noBrace "" afterClose)
+                            flushPlain prefixBeforeKanji (Right (renderHtmlRuby useTcy kanjiBase reading) : go noBouten noAngle noBrace "" afterClose)
                         MatchRejected ->
-                            flushPlain pending ("《" : go noBouten noAngle noBrace "" (Txt.drop 1 txt))
+                            flushPlain pending (Left "《" : go noBouten noAngle noBrace "" (Txt.drop 1 txt))
                         MatchUnclosedEof ->
-                            flushPlain pending ("《" : go noBouten True noBrace "" (Txt.drop 1 txt))
+                            flushPlain pending (Left "《" : go noBouten True noBrace "" (Txt.drop 1 txt))
         Just (opener, restAfterOpener)
             | opener == '｜' || opener == '|' ->
                 case matchAozoraEscapeAt txt of
                     Just (literalAngle, afterEsc) ->
-                        flushPlain pending (escapeHtmlText literalAngle : go noBouten noAngle noBrace "" afterEsc)
+                        flushPlain pending (Right (escapeHtmlText literalAngle) : go noBouten noAngle noBrace "" afterEsc)
                     Nothing
                         | noAngle ->
-                            flushPlain pending (escapeHtmlText (Txt.singleton opener) : go noBouten True noBrace "" restAfterOpener)
+                            flushPlain pending (Left (Txt.singleton opener) : go noBouten True noBrace "" restAfterOpener)
                         | otherwise ->
                             case matchExplicitAozoraRubyAt txt of
                                 MatchFound (base, reading) afterClose ->
-                                    flushPlain pending (renderHtmlRuby base reading : go noBouten noAngle noBrace "" afterClose)
+                                    flushPlain pending (Right (renderHtmlRuby useTcy base reading) : go noBouten noAngle noBrace "" afterClose)
                                 MatchRejected ->
-                                    flushPlain pending (escapeHtmlText (Txt.singleton opener) : go noBouten noAngle noBrace "" restAfterOpener)
+                                    flushPlain pending (Left (Txt.singleton opener) : go noBouten noAngle noBrace "" restAfterOpener)
                                 MatchUnclosedEof ->
-                                    flushPlain pending (escapeHtmlText (Txt.singleton opener) : go noBouten True noBrace "" restAfterOpener)
+                                    flushPlain pending (Left (Txt.singleton opener) : go noBouten True noBrace "" restAfterOpener)
         Just ('{', restAfterBrace) ->
             if noBrace
-                then flushPlain pending ("{" : go noBouten noAngle True "" restAfterBrace)
+                then flushPlain pending (Left "{" : go noBouten noAngle True "" restAfterBrace)
                 else case matchBraceRubyAt txt of
                     MatchFound (base, reading) afterClose ->
-                        flushPlain pending (renderHtmlRuby base reading : go noBouten noAngle noBrace "" afterClose)
+                        flushPlain pending (Right (renderHtmlRuby useTcy base reading) : go noBouten noAngle noBrace "" afterClose)
                     MatchRejected ->
-                        flushPlain pending ("{" : go noBouten noAngle noBrace "" restAfterBrace)
+                        flushPlain pending (Left "{" : go noBouten noAngle noBrace "" restAfterBrace)
                     MatchUnclosedEof ->
-                        flushPlain pending ("{" : go noBouten noAngle True "" restAfterBrace)
+                        flushPlain pending (Left "{" : go noBouten noAngle True "" restAfterBrace)
         Just (ch, rest) ->
             let (plain, remTxt) = Txt.break isPlainSpecial rest
                 chunk :: Text
@@ -2184,107 +2356,144 @@ renderPlainLineAsHtml boutenStyle src =
                             keepTail = Txt.takeEnd keepLen nextPending
                             flushHead :: Text
                             flushHead = Txt.dropEnd keepLen nextPending
-                        in  escapeHtmlText flushHead : go noBouten noAngle noBrace keepTail remTxt
+                        in  Left flushHead : go noBouten noAngle noBrace keepTail remTxt
                     else
                         go noBouten noAngle noBrace nextPending remTxt
 
     isPlainSpecial :: Char -> Bool
     isPlainSpecial c = c == '\\' || c == '《' || c == '｜' || c == '|' || c == '{'
 
-wrapStandaloneHtmlDocument :: Text -> Text -> Text
-wrapStandaloneHtmlDocument docTitle bodyHtml =
+wrapStandaloneHtmlDocument :: HtmlWritingDirection -> Text -> Text -> Text
+wrapStandaloneHtmlDocument writingDir docTitle bodyHtml =
     let safeTitle :: Text
         safeTitle = escapeHtmlText (if Txt.null (Txt.strip docTitle) then "Untitled" else Txt.strip docTitle)
-    in  Txt.concat
-            [ "<!DOCTYPE html>\n<html lang=\"ja\">\n<head>\n<meta charset=\"utf-8\">\n"
-            , "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
-            , "<title>", safeTitle, "</title>\n"
-            , "<style>\n"
-            , ":root { color-scheme: light dark; }\n"
-            , "body { max-width: 48rem; margin: 2rem auto; padding: 0 1.25rem; line-height: 1.9; font-family: system-ui, -apple-system, sans-serif; color: #1f2937; background: #ffffff; }\n"
-            , "@media (prefers-color-scheme: dark) { body { color: #e5e7eb; background: #111827; } a { color: #93c5fd; } pre, code { background: #1f2937; } blockquote { border-color: #4b5563; color: #d1d5db; } th, td { border-color: #374151; } }\n"
-            , "h1, h2, h3, h4, h5, h6 { line-height: 1.4; margin-top: 1.6em; }\n"
-            , "p { margin: 0.9em 0; }\n"
-            , "pre { overflow-x: auto; padding: 0.85rem 1rem; border-radius: 6px; background: #f3f4f6; }\n"
-            , "code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; padding: 0.1em 0.3em; border-radius: 4px; background: #f3f4f6; }\n"
-            , "pre code { padding: 0; background: transparent; }\n"
-            , "blockquote { margin: 1em 0; padding: 0.25rem 1rem; border-left: 3px solid #cbd5e1; color: #4b5563; }\n"
-            , "table { border-collapse: collapse; width: 100%; margin: 1em 0; }\n"
-            , "th, td { border: 1px solid #d1d5db; padding: 0.45rem 0.65rem; }\n"
-            , "img { max-width: 100%; height: auto; }\n"
-            , ".tt-md-ruby { ruby-position: over; }\n"
-            , ".tt-md-ruby rt { font-size: 0.58em; line-height: 1.1; }\n"
-            , ".tt-md-bouten { -webkit-text-emphasis: filled dot; text-emphasis: filled dot; -webkit-text-emphasis-position: over right; text-emphasis-position: over right; -webkit-text-emphasis-color: currentColor; text-emphasis-color: currentColor; }\n"
-            , "@media print { body { max-width: none; margin: 0; padding: 0; color: #000000; background: #ffffff; } a { color: #000000; text-decoration: underline; } blockquote { color: #1f2937; border-color: #9ca3af; } th, td { border-color: #d1d5db; } pre { background: #f8fafc; color: #000000; border: 1px solid #d1d5db; white-space: pre-wrap; word-break: break-word; overflow: visible; } code { background: #f3f4f6; color: #000000; } h1, h2, h3, h4, h5, h6 { break-after: avoid; page-break-after: avoid; } pre, blockquote, tr, img { break-inside: avoid; page-break-inside: avoid; } }\n"
-            , "</style>\n</head>\n<body>\n<main class=\"tt-md-preview\">\n"
-            , bodyHtml
-            , "</main>\n</body>\n</html>\n"
-            ]
 
-renderHtmlRuby :: Text -> Text -> Text
-renderHtmlRuby base reading =
+        mainClass :: Text
+        mainClass = case writingDir of
+            HtmlWritingHorizontal -> "tt-md-preview"
+            HtmlWritingVertical   -> "tt-md-preview tt-md-preview-vertical"
+
+        layoutCss :: [Text]
+        layoutCss = case writingDir of
+            HtmlWritingHorizontal ->
+                [ "body { max-width: 48rem; margin: 2rem auto; padding: 0 1.25rem; line-height: 1.9; font-family: system-ui, -apple-system, sans-serif; color: #1f2937; background: #ffffff; }\n"
+                , "@media (prefers-color-scheme: dark) { body { color: #e5e7eb; background: #111827; } a { color: #93c5fd; } pre, code { background: #1f2937; } blockquote { border-color: #4b5563; color: #d1d5db; } th, td { border-color: #374151; } }\n"
+                , "h1, h2, h3, h4, h5, h6 { line-height: 1.4; margin-top: 1.6em; }\n"
+                , "p { margin: 0.9em 0; }\n"
+                , "pre { overflow-x: auto; padding: 0.85rem 1rem; border-radius: 6px; background: #f3f4f6; }\n"
+                , "code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; padding: 0.1em 0.3em; border-radius: 4px; background: #f3f4f6; }\n"
+                , "pre code { padding: 0; background: transparent; }\n"
+                , "blockquote { margin: 1em 0; padding: 0.25rem 1rem; border-left: 3px solid #cbd5e1; color: #4b5563; }\n"
+                , ".tt-md-table-wrap { overflow-x: auto; margin: 1em 0; }\n"
+                , "table { border-collapse: collapse; width: 100%; }\n"
+                , "th, td { border: 1px solid #d1d5db; padding: 0.45rem 0.65rem; }\n"
+                , "img { max-width: 100%; height: auto; }\n"
+                , ".tt-md-ruby { ruby-position: over; }\n"
+                , ".tt-md-ruby rt { font-size: 0.58em; line-height: 1.1; }\n"
+                , ".tt-md-bouten { -webkit-text-emphasis: filled dot; text-emphasis: filled dot; -webkit-text-emphasis-position: over right; text-emphasis-position: over right; -webkit-text-emphasis-color: currentColor; text-emphasis-color: currentColor; }\n"
+                , "@media print { body { max-width: none; margin: 0; padding: 0; color: #000000; background: #ffffff; } a { color: #000000; text-decoration: underline; } blockquote { color: #1f2937; border-color: #9ca3af; } th, td { border-color: #d1d5db; } pre { background: #f8fafc; color: #000000; border: 1px solid #d1d5db; white-space: pre-wrap; word-break: break-word; overflow: visible; } code { background: #f3f4f6; color: #000000; } h1, h2, h3, h4, h5, h6 { break-after: avoid; page-break-after: avoid; } pre, blockquote, tr, img { break-inside: avoid; page-break-inside: avoid; } }\n"
+                ]
+            HtmlWritingVertical ->
+                [ "html { writing-mode: vertical-rl; -webkit-writing-mode: vertical-rl; text-orientation: mixed; height: 100%; }\n"
+                , "body { margin: 0; padding: 2rem 2.25rem; box-sizing: border-box; height: 100dvh; line-height: 2.0; font-size: 17px; font-family: \"Hiragino Mincho ProN\", \"BIZ UDPMincho\", \"Yu Mincho\", \"Noto Serif JP\", Georgia, serif; color: #1f2937; background: #ffffff; overflow-x: auto; overflow-y: hidden; }\n"
+                , "@media (prefers-color-scheme: dark) { body { color: #e5e7eb; background: #111827; } a { color: #93c5fd; } h1 { border-color: #374151; } pre, code { background: #1f2937; } blockquote { border-color: #4b5563; color: #d1d5db; } th, td { border-color: #374151; } hr { border-color: #374151; } }\n"
+                , ".tt-md-preview-vertical { max-height: 38rem; margin-block: 0; margin-inline: auto; }\n"
+                , "h1, h2, h3, h4, h5, h6 { line-height: 1.5; margin: 0 1.4em 0 0.7em; }\n"
+                , "h1 { border-left: 1px solid #cbd5e1; padding-left: 0.4em; }\n"
+                , "p { margin: 0 0.9em; text-align: justify; }\n"
+                , "pre { writing-mode: horizontal-tb; -webkit-writing-mode: horizontal-tb; max-width: min(38rem, 85vw); max-height: 100%; overflow: auto; padding: 0.85rem 1rem; margin: 0 1rem; border-radius: 6px; background: #f3f4f6; }\n"
+                , "code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; padding: 0.15em 0.1em; border-radius: 4px; background: #f3f4f6; }\n"
+                , "pre code { padding: 0; background: transparent; }\n"
+                , "blockquote { margin: 0 1em; padding: 0.65rem 0.25rem 0.25rem; border-top: 3px solid #cbd5e1; color: #4b5563; }\n"
+                , ".tt-md-table-wrap { writing-mode: horizontal-tb; -webkit-writing-mode: horizontal-tb; max-width: min(40rem, 85vw); max-height: 100%; overflow: auto; margin: 0 1rem; }\n"
+                , "table { border-collapse: collapse; width: auto; min-width: 100%; }\n"
+                , "th, td { border: 1px solid #d1d5db; padding: 0.45rem 0.65rem; }\n"
+                , "hr { border: none; border-left: 1px solid #cbd5e1; width: 1px; height: auto; margin: 0 1.25rem; }\n"
+                , "img { writing-mode: horizontal-tb; max-height: 100%; max-width: min(38rem, 85vw); object-fit: contain; }\n"
+                , ".tt-md-ruby { ruby-position: over; }\n"
+                , ".tt-md-ruby rt { font-size: 0.56em; line-height: 1.1; }\n"
+                , ".tt-md-bouten { -webkit-text-emphasis: filled dot; text-emphasis: filled dot; -webkit-text-emphasis-position: over right; text-emphasis-position: over right; -webkit-text-emphasis-color: currentColor; text-emphasis-color: currentColor; }\n"
+                , ".tt-md-tcy { -webkit-text-combine: horizontal; text-combine-upright: all; }\n"
+                , "@media print { html, body { height: auto; overflow: visible; padding: 0; color: #000000; background: #ffffff; } .tt-md-preview-vertical { max-height: none; } a { color: #000000; text-decoration: underline; } h1 { border-color: #cbd5e1; } blockquote { color: #1f2937; border-color: #9ca3af; } .tt-md-table-wrap { max-width: none; max-height: none; overflow: visible; } th, td { border-color: #d1d5db; } hr { border-color: #cbd5e1; } pre { background: #f8fafc; color: #000000; border: 1px solid #d1d5db; max-width: none; max-height: none; white-space: pre-wrap; word-break: break-word; overflow: visible; } code { background: #f3f4f6; color: #000000; } h1, h2, h3, h4, h5, h6 { break-after: avoid; page-break-after: avoid; } pre, blockquote, tr, img { break-inside: avoid; page-break-inside: avoid; } }\n"
+                ]
+    in  Txt.concat
+            ( [ "<!DOCTYPE html>\n<html lang=\"ja\">\n<head>\n<meta charset=\"utf-8\">\n"
+              , "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+              , "<title>", safeTitle, "</title>\n"
+              , "<style>\n"
+              , ":root { color-scheme: light dark; }\n"
+              ]
+                <> layoutCss
+                <> [ "</style>\n</head>\n<body>\n<main class=\"", mainClass, "\">\n"
+                   , bodyHtml
+                   , "</main>\n</body>\n</html>\n"
+                   ]
+            )
+
+renderHtmlRuby :: Bool -> Text -> Text -> Text
+renderHtmlRuby useTcy base reading =
     "<ruby class=\"tt-md-ruby\">"
-        <> escapeHtmlText base
+        <> escapeHtmlTextWithTcy useTcy base
         <> "<rp>（</rp><rt>"
         <> escapeHtmlText reading
         <> "</rt><rp>）</rp></ruby>"
 
-renderHtmlBouten :: HtmlBoutenStyle -> Text -> Text
-renderHtmlBouten HtmlBoutenCss body =
-    "<span class=\"tt-md-bouten\">" <> escapeHtmlText body <> "</span>"
-renderHtmlBouten HtmlBoutenStrip body =
-    escapeHtmlText body
-renderHtmlBouten HtmlBoutenRubyDots body =
+renderHtmlBouten :: HtmlBoutenStyle -> Bool -> Text -> Text
+renderHtmlBouten HtmlBoutenCss useTcy body =
+    "<span class=\"tt-md-bouten\">" <> escapeHtmlTextWithTcy useTcy body <> "</span>"
+renderHtmlBouten HtmlBoutenStrip useTcy body =
+    escapeHtmlTextWithTcy useTcy body
+renderHtmlBouten HtmlBoutenRubyDots _ body =
     Txt.concatMap renderChar body
   where
     renderChar :: Char -> Text
     renderChar ch
         | Char.isSpace ch = escapeHtmlText (Txt.singleton ch)
-        | otherwise       = renderHtmlRuby (Txt.singleton ch) "・"
+        | otherwise       = renderHtmlRuby False (Txt.singleton ch) "・"
 
-renderHtmlBlocksWithSlugs :: HtmlBoutenStyle -> Set Text -> [MarkdownBlock] -> ([Text], Set Text)
-renderHtmlBlocksWithSlugs _ used [] = ([], used)
-renderHtmlBlocksWithSlugs bStyle used (b : bs) =
-    let (h, used1) = renderHtmlBlockWithSlugs bStyle used b
-        (hs, used2) = renderHtmlBlocksWithSlugs bStyle used1 bs
+renderHtmlBlocksWithSlugs :: HtmlBoutenStyle -> Bool -> Set Text -> [MarkdownBlock] -> ([Text], Set Text)
+renderHtmlBlocksWithSlugs _ _ used [] = ([], used)
+renderHtmlBlocksWithSlugs bStyle useTcy used (b : bs) =
+    let (h, used1) = renderHtmlBlockWithSlugs bStyle useTcy used b
+        (hs, used2) = renderHtmlBlocksWithSlugs bStyle useTcy used1 bs
     in  (h : hs, used2)
 
-renderHtmlBlockWithSlugs :: HtmlBoutenStyle -> Set Text -> MarkdownBlock -> (Text, Set Text)
-renderHtmlBlockWithSlugs bStyle used (MdHeading level inlines) =
+renderHtmlBlockWithSlugs :: HtmlBoutenStyle -> Bool -> Set Text -> MarkdownBlock -> (Text, Set Text)
+renderHtmlBlockWithSlugs bStyle useTcy used (MdHeading level inlines) =
     let (uniqueSlug, nextUsed) = assignUniqueSlug used (inlinesPlainText inlines)
         safeId :: Text
         safeId = escapeHtmlText (toHeadingAnchorId uniqueSlug)
         tagNum :: Text
         tagNum = Txt.pack (show (max 1 (min 6 level)))
         inner :: Text
-        inner = Txt.concat (map (renderHtmlInline bStyle) inlines)
+        inner = Txt.concat (map (renderHtmlInline bStyle useTcy) inlines)
     in  ("<h" <> tagNum <> " id=\"" <> safeId <> "\">" <> inner <> "</h" <> tagNum <> ">\n", nextUsed)
-renderHtmlBlockWithSlugs bStyle used (MdBlockQuote innerBlocks) =
-    let (innerHtmls, nextUsed) = renderHtmlBlocksWithSlugs bStyle used innerBlocks
+renderHtmlBlockWithSlugs bStyle useTcy used (MdBlockQuote innerBlocks) =
+    let (innerHtmls, nextUsed) = renderHtmlBlocksWithSlugs bStyle useTcy used innerBlocks
     in  ("<blockquote>\n" <> Txt.concat innerHtmls <> "</blockquote>\n", nextUsed)
-renderHtmlBlockWithSlugs bStyle used other =
-    (renderHtmlBlock bStyle other, used)
+renderHtmlBlockWithSlugs bStyle useTcy used other =
+    (renderHtmlBlock bStyle useTcy other, used)
 
-renderHtmlBlock :: HtmlBoutenStyle -> MarkdownBlock -> Text
-renderHtmlBlock bStyle (MdHeading level inlines) =
-    fst (renderHtmlBlockWithSlugs bStyle Set.empty (MdHeading level inlines))
-renderHtmlBlock bStyle (MdParagraph inlines) =
-    "<p>" <> Txt.concat (map (renderHtmlInline bStyle) inlines) <> "</p>\n"
-renderHtmlBlock _ (MdCodeBlock mLang codeBody) =
+renderHtmlBlock :: HtmlBoutenStyle -> Bool -> MarkdownBlock -> Text
+renderHtmlBlock bStyle useTcy (MdHeading level inlines) =
+    fst (renderHtmlBlockWithSlugs bStyle useTcy Set.empty (MdHeading level inlines))
+renderHtmlBlock bStyle useTcy (MdParagraph inlines) =
+    "<p>" <> Txt.concat (map (renderHtmlInline bStyle useTcy) inlines) <> "</p>\n"
+renderHtmlBlock _ _ (MdCodeBlock mLang codeBody) =
     let langAttr :: Text
         langAttr = case fmap sanitizeHtmlLangClass mLang of
             Just cleaned | not (Txt.null cleaned) -> " class=\"language-" <> escapeHtmlText cleaned <> "\""
             _                                     -> ""
     in  "<pre><code" <> langAttr <> ">" <> escapeHtmlText codeBody <> "</code></pre>\n"
-renderHtmlBlock bStyle (MdBlockQuote innerBlocks) =
-    "<blockquote>\n" <> Txt.concat (map (renderHtmlBlock bStyle) innerBlocks) <> "</blockquote>\n"
-renderHtmlBlock bStyle (MdUnorderedList items) =
-    "<ul>\n" <> Txt.concat (map (renderHtmlListItem bStyle) items) <> "</ul>\n"
-renderHtmlBlock bStyle (MdOrderedList startNum items) =
+renderHtmlBlock bStyle useTcy (MdBlockQuote innerBlocks) =
+    "<blockquote>\n" <> Txt.concat (map (renderHtmlBlock bStyle useTcy) innerBlocks) <> "</blockquote>\n"
+renderHtmlBlock bStyle useTcy (MdUnorderedList items) =
+    "<ul>\n" <> Txt.concat (map (renderHtmlListItem bStyle useTcy) items) <> "</ul>\n"
+renderHtmlBlock bStyle useTcy (MdOrderedList startNum items) =
     let startAttr :: Text
         startAttr = if startNum /= 1 then " start=\"" <> Txt.pack (show startNum) <> "\"" else ""
-    in  "<ol" <> startAttr <> ">\n" <> Txt.concat (map (renderHtmlListItem bStyle) items) <> "</ol>\n"
-renderHtmlBlock bStyle (MdTable aligns headers rows) =
+    in  "<ol" <> startAttr <> ">\n" <> Txt.concat (map (renderHtmlListItem bStyle useTcy) items) <> "</ol>\n"
+renderHtmlBlock bStyle _ (MdTable aligns headers rows) =
     let paddedAligns :: [TableAlign]
         paddedAligns = aligns <> repeat AlignDefault
 
@@ -2297,7 +2506,7 @@ renderHtmlBlock bStyle (MdTable aligns headers rows) =
         renderCell :: Text -> TableAlign -> [MarkdownInline] -> Text
         renderCell tag align cellInlines =
             "<" <> tag <> alignAttr align <> ">"
-                <> Txt.concat (map (renderHtmlInline bStyle) cellInlines)
+                <> Txt.concat (map (renderHtmlInline bStyle False) cellInlines)
                 <> "</" <> tag <> ">"
 
         headerRow :: Text
@@ -2308,35 +2517,35 @@ renderHtmlBlock bStyle (MdTable aligns headers rows) =
             [ "<tr>" <> Txt.concat (zipWith (renderCell "td") paddedAligns rowCells) <> "</tr>\n"
             | rowCells <- rows
             ]
-    in  "<table>\n<thead>\n" <> headerRow <> "</thead>\n<tbody>\n" <> bodyRows <> "</tbody>\n</table>\n"
-renderHtmlBlock _ MdThematicBreak =
+    in  "<div class=\"tt-md-table-wrap\">\n<table>\n<thead>\n" <> headerRow <> "</thead>\n<tbody>\n" <> bodyRows <> "</tbody>\n</table>\n</div>\n"
+renderHtmlBlock _ _ MdThematicBreak =
     "<hr>\n"
 
-renderHtmlListItem :: HtmlBoutenStyle -> ListItem -> Text
-renderHtmlListItem bStyle item =
+renderHtmlListItem :: HtmlBoutenStyle -> Bool -> ListItem -> Text
+renderHtmlListItem bStyle useTcy item =
     let checkHtml :: Text
         checkHtml = case item.taskChecked of
             Nothing    -> ""
             Just True  -> "<input type=\"checkbox\" checked disabled> "
             Just False -> "<input type=\"checkbox\" disabled> "
         inlinesHtml :: Text
-        inlinesHtml = Txt.concat (map (renderHtmlInline bStyle) item.content)
+        inlinesHtml = Txt.concat (map (renderHtmlInline bStyle useTcy) item.content)
         childrenHtml :: Text
-        childrenHtml = Txt.concat (map (renderHtmlBlock bStyle) item.children)
+        childrenHtml = Txt.concat (map (renderHtmlBlock bStyle useTcy) item.children)
     in  "<li>" <> checkHtml <> inlinesHtml <> childrenHtml <> "</li>\n"
 
-renderHtmlInline :: HtmlBoutenStyle -> MarkdownInline -> Text
-renderHtmlInline _ (InlineText txt) =
-    escapeHtmlText txt
-renderHtmlInline _ (InlineCode codeText) =
+renderHtmlInline :: HtmlBoutenStyle -> Bool -> MarkdownInline -> Text
+renderHtmlInline _ useTcy (InlineText txt) =
+    escapeHtmlTextWithTcy useTcy txt
+renderHtmlInline _ _ (InlineCode codeText) =
     "<code>" <> escapeHtmlText codeText <> "</code>"
-renderHtmlInline bStyle (InlineEmph inlines) =
-    "<em>" <> Txt.concat (map (renderHtmlInline bStyle) inlines) <> "</em>"
-renderHtmlInline bStyle (InlineStrong inlines) =
-    "<strong>" <> Txt.concat (map (renderHtmlInline bStyle) inlines) <> "</strong>"
-renderHtmlInline bStyle (InlineStrike inlines) =
-    "<del>" <> Txt.concat (map (renderHtmlInline bStyle) inlines) <> "</del>"
-renderHtmlInline bStyle (InlineLink safeUrl labelInlines) =
+renderHtmlInline bStyle useTcy (InlineEmph inlines) =
+    "<em>" <> Txt.concat (map (renderHtmlInline bStyle useTcy) inlines) <> "</em>"
+renderHtmlInline bStyle useTcy (InlineStrong inlines) =
+    "<strong>" <> Txt.concat (map (renderHtmlInline bStyle useTcy) inlines) <> "</strong>"
+renderHtmlInline bStyle useTcy (InlineStrike inlines) =
+    "<del>" <> Txt.concat (map (renderHtmlInline bStyle useTcy) inlines) <> "</del>"
+renderHtmlInline bStyle useTcy (InlineLink safeUrl labelInlines) =
     let rawHref :: Text
         rawHref = toText safeUrl
         hrefTxt :: Text
@@ -2349,17 +2558,17 @@ renderHtmlInline bStyle (InlineLink safeUrl labelInlines) =
                 then " target=\"_blank\" rel=\"noopener noreferrer\""
                 else ""
     in  "<a href=\"" <> safeHref <> "\"" <> targetAttrs <> ">"
-            <> Txt.concat (map (renderHtmlInline bStyle) labelInlines)
+            <> Txt.concat (map (renderHtmlInline bStyle useTcy) labelInlines)
             <> "</a>"
-renderHtmlInline _ (InlineImage safeUrl altText) =
+renderHtmlInline _ _ (InlineImage safeUrl altText) =
     "<img src=\"" <> escapeHtmlText (toText safeUrl) <> "\" alt=\"" <> escapeHtmlText altText <> "\" referrerpolicy=\"no-referrer\">"
-renderHtmlInline _ (InlineRuby base reading) =
-    renderHtmlRuby base reading
-renderHtmlInline bStyle (InlineBouten body) =
-    renderHtmlBouten bStyle body
-renderHtmlInline _ InlineSoftBreak =
+renderHtmlInline _ useTcy (InlineRuby base reading) =
+    renderHtmlRuby useTcy base reading
+renderHtmlInline bStyle useTcy (InlineBouten body) =
+    renderHtmlBouten bStyle useTcy body
+renderHtmlInline _ _ InlineSoftBreak =
     " "
-renderHtmlInline _ InlineHardBreak =
+renderHtmlInline _ _ InlineHardBreak =
     "<br>\n"
 
 -- | パース済み Markdown AST を外部小説サイト投稿向けのプレーンテキストへ直接シリアライズする。
