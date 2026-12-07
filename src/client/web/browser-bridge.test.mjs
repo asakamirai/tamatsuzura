@@ -9,7 +9,10 @@ import {
   CURSOR_POSITIONS_STORE,
   DB_NAME,
   DB_VERSION,
+  DEFAULT_SPLIT_RATIO_PERCENT,
   DRAFTS_STORE,
+  MAX_SPLIT_RATIO_PERCENT,
+  MIN_SPLIT_RATIO_PERCENT,
   MIN_TOAST_RESUME_MS,
   PENDING_SAVES_STORE,
   SYNC_CONFLICTS_STORE,
@@ -21,8 +24,15 @@ import {
   USER_EXT_PREFS_STORE,
   applyDisplaySettingsToDom,
   checkServiceWorkerUpdateObject,
+  clampSplitRatioPercent,
   classifyDocumentLinkClick,
+  computeEditorLineForPreviewScrollTop,
+  computeKeyboardSplitRatio,
+  computePreviewScrollTopForEditorLine,
+  computeSplitRatioFromPointer,
+  createScrollSyncGuard,
   extractPreviewAnchorTargetId,
+  findPreviewClickJumpLine,
   handleDocumentListLinkClick,
   handlePreviewAnchorClick,
   normalizeDisplaySettings,
@@ -1768,5 +1778,190 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
         `Zen Escape must yield to ${blocking}`
       );
     }
+  });
+
+  it("M48 Phase 2: split ratio helpers, DisplaySettings DOM sync, bidirectional scroll sync math, anti-loop guard, and preview click-to-jump", () => {
+    // 1. Split ratio clamping, pointer calculation, and keyboard steps
+    assert.equal(clampSplitRatioPercent(null), DEFAULT_SPLIT_RATIO_PERCENT);
+    assert.equal(clampSplitRatioPercent(undefined), DEFAULT_SPLIT_RATIO_PERCENT);
+    assert.equal(clampSplitRatioPercent(false), DEFAULT_SPLIT_RATIO_PERCENT);
+    assert.equal(clampSplitRatioPercent(""), DEFAULT_SPLIT_RATIO_PERCENT);
+    assert.equal(clampSplitRatioPercent("bad"), DEFAULT_SPLIT_RATIO_PERCENT);
+    assert.equal(clampSplitRatioPercent(5), MIN_SPLIT_RATIO_PERCENT);
+    assert.equal(clampSplitRatioPercent(95), MAX_SPLIT_RATIO_PERCENT);
+    assert.equal(clampSplitRatioPercent(63.6), 64);
+
+    assert.equal(computeSplitRatioFromPointer(500, 100, 900), 50);
+    assert.equal(computeSplitRatioFromPointer(100, 100, 900), 20);
+    assert.equal(computeSplitRatioFromPointer(900, 100, 900), 80);
+    assert.equal(computeSplitRatioFromPointer(300, 100, 900), 25);
+    assert.equal(computeSplitRatioFromPointer(300, 500, 500), null);
+
+    assert.equal(computeKeyboardSplitRatio(50, "ArrowLeft"), 45);
+    assert.equal(computeKeyboardSplitRatio(50, "ArrowRight"), 55);
+    assert.equal(computeKeyboardSplitRatio(22, "ArrowLeft"), 20);
+    assert.equal(computeKeyboardSplitRatio(78, "ArrowRight"), 80);
+    assert.equal(computeKeyboardSplitRatio(50, "Home"), 20);
+    assert.equal(computeKeyboardSplitRatio(50, "End"), 80);
+    assert.equal(computeKeyboardSplitRatio(65, "Enter"), 50);
+    assert.equal(computeKeyboardSplitRatio(30, "0"), 50);
+    assert.equal(computeKeyboardSplitRatio(50, "Tab"), null);
+
+    // 2. DisplaySettings Phase 2 fields and DOM CSS variable application
+    const defaults = normalizeDisplaySettings(null);
+    assert.equal(defaults.sidebarCollapsed, false);
+    assert.equal(defaults.splitRatioPercent, 50);
+    assert.equal(defaults.scrollSyncEnabled, true);
+
+    const custom = normalizeDisplaySettings({
+      sidebarCollapsed: true,
+      splitRatioPercent: 68,
+      scrollSyncEnabled: false,
+    });
+    assert.equal(custom.sidebarCollapsed, true);
+    assert.equal(custom.splitRatioPercent, 68);
+    assert.equal(custom.scrollSyncEnabled, false);
+
+    const styleProps = new Map();
+    const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    try {
+      const mockDoc = {
+        documentElement: {
+          dataset: {},
+          style: {
+            setProperty: (k, v) => styleProps.set(k, v),
+          },
+        },
+        querySelector: () => null,
+        head: null,
+      };
+      Object.defineProperty(globalThis, "document", { configurable: true, value: mockDoc });
+      applyDisplaySettingsToDom(custom);
+      assert.equal(mockDoc.documentElement.dataset.sidebarCollapsed, "true");
+      assert.equal(mockDoc.documentElement.dataset.scrollSync, "false");
+      assert.equal(styleProps.get("--tt-split-ratio"), "68");
+    } finally {
+      if (prevDoc) {
+        Object.defineProperty(globalThis, "document", prevDoc);
+      } else {
+        delete globalThis.document;
+      }
+    }
+
+    // 3. Bidirectional scroll interpolation math (editor <-> preview)
+    // Continuous inclusive block interval: [startLine, endLine + 1]
+    const blocks = [
+      { startLine: 1, endLine: 1, top: 0, bottom: 40 },    // [1, 2)
+      { startLine: 3, endLine: 3, top: 60, bottom: 260 },  // [3, 4) single-line wrapped prose paragraph
+      { startLine: 4, endLine: 6, top: 280, bottom: 430 }, // [4, 7) adjacent block with no blank line
+      { startLine: 9, endLine: 10, top: 470, bottom: 570 }, // [9, 11) after blank-line gap [7, 9)
+    ];
+    // Single-line heading & blank-line gap [2, 3)
+    assert.equal(computePreviewScrollTopForEditorLine(1, blocks, 500, 0), 0);
+    assert.equal(computePreviewScrollTopForEditorLine(1.5, blocks, 500, 0.05), 20);
+    assert.equal(computePreviewScrollTopForEditorLine(2.5, blocks, 500, 0.1), 50);
+    // Single-line wrapped paragraph [3, 4): smooth intra-paragraph interpolation (no teleport)
+    assert.equal(computePreviewScrollTopForEditorLine(3, blocks, 500, 0.2), 60);
+    assert.equal(computePreviewScrollTopForEditorLine(3.5, blocks, 500, 0.3), 160);
+    // Adjacent block with no blank line: line 4.0 lands cleanly on block 2's top, line 5.5 is midpoint
+    assert.equal(computePreviewScrollTopForEditorLine(4, blocks, 500, 0.4), 280);
+    assert.equal(computePreviewScrollTopForEditorLine(5.5, blocks, 500, 0.55), 355);
+    // Gap [7, 9) between block 2 and block 3
+    assert.equal(computePreviewScrollTopForEditorLine(8, blocks, 500, 0.7), 450);
+    // Multi-line block 3 [9, 11) and bottom clamp
+    assert.equal(computePreviewScrollTopForEditorLine(10, blocks, 500, 0.85), 500);
+    assert.equal(computePreviewScrollTopForEditorLine(20, blocks, 500, 1.0), 500);
+    assert.equal(computePreviewScrollTopForEditorLine(5, [], 400, 0.25), 100);
+
+    // Reverse direction (preview -> editor) is the continuous inverse
+    assert.equal(computeEditorLineForPreviewScrollTop(0, blocks, 12, 500), 1);
+    assert.equal(computeEditorLineForPreviewScrollTop(20, blocks, 12, 500), 1.5);
+    assert.equal(computeEditorLineForPreviewScrollTop(50, blocks, 12, 500), 2.5);
+    assert.equal(computeEditorLineForPreviewScrollTop(160, blocks, 12, 500), 3.5);
+    assert.equal(computeEditorLineForPreviewScrollTop(270, blocks, 12, 500), 4);
+    assert.equal(computeEditorLineForPreviewScrollTop(355, blocks, 12, 500), 5.5);
+    assert.equal(computeEditorLineForPreviewScrollTop(450, blocks, 12, 500), 8);
+    assert.equal(computeEditorLineForPreviewScrollTop(520, blocks, 12, 500), 10);
+    assert.equal(computeEditorLineForPreviewScrollTop(620, blocks, 12, 500), 11);
+    // Single-line wrapped document (totalLines === 1) still interpolates smoothly across [1, 2]
+    assert.equal(
+      computeEditorLineForPreviewScrollTop(100, [{ startLine: 1, endLine: 1, top: 0, bottom: 200 }], 1, 200),
+      1.5
+    );
+    assert.equal(computeEditorLineForPreviewScrollTop(200, [], 20, 400), 11);
+
+    // 4. Anti-loop scroll sync guard
+    let fakeNow = 1000;
+    const guard = createScrollSyncGuard({ nowFn: () => fakeNow, lockMs: 180 });
+    assert.equal(guard.shouldAccept("editor", 120), true);
+    guard.recordSync("editor", "preview", 240);
+    // Reverse echo from preview within lockMs must be rejected
+    fakeNow = 1050;
+    assert.equal(guard.shouldAccept("preview", 240), false);
+    assert.equal(guard.shouldAccept("preview", 250), false);
+    // Direct user interaction on preview immediately unlocks opposite-pane lock
+    guard.notifyUserInteract("preview");
+    assert.equal(guard.shouldAccept("preview", 260), true);
+    guard.recordSync("preview", "editor", 140);
+    // Reverse echo on editor is rejected until lock expires
+    fakeNow = 1100;
+    assert.equal(guard.shouldAccept("editor", 140), false);
+    fakeNow = 1260;
+    assert.equal(guard.shouldAccept("editor", 140), true);
+    // Explicit jump suppression blocks both directions until expiry
+    guard.suppress(250);
+    fakeNow = 1400;
+    assert.equal(guard.shouldAccept("editor", 300), false);
+    assert.equal(guard.shouldAccept("preview", 300), false);
+    fakeNow = 1520;
+    assert.equal(guard.shouldAccept("editor", 300), true);
+
+    // 5. Preview click-to-jump resolver
+    const makeClickTarget = ({ inSplit = true, interactive = false, sourceLine = "12" } = {}) => ({
+      closest: (sel) => {
+        if (sel === ".tt-workspace-split") {
+          return inSplit ? {} : null;
+        }
+        if (sel.includes("a, button")) {
+          return interactive ? {} : null;
+        }
+        if (sel === ".tt-md-preview [data-source-line]") {
+          return sourceLine !== null ? { getAttribute: () => sourceLine } : null;
+        }
+        return null;
+      },
+    });
+
+    assert.equal(
+      findPreviewClickJumpLine({ button: 0, target: makeClickTarget({ sourceLine: "18" }) }),
+      18
+    );
+    assert.equal(
+      findPreviewClickJumpLine({ button: 0, target: makeClickTarget({ inSplit: false, sourceLine: "18" }) }),
+      null
+    );
+    assert.equal(
+      findPreviewClickJumpLine({ button: 0, target: makeClickTarget({ interactive: true, sourceLine: "18" }) }),
+      null
+    );
+    assert.equal(
+      findPreviewClickJumpLine({ button: 1, target: makeClickTarget({ sourceLine: "18" }) }),
+      null
+    );
+    assert.equal(
+      findPreviewClickJumpLine({ button: 0, ctrlKey: true, target: makeClickTarget({ sourceLine: "18" }) }),
+      null
+    );
+    assert.equal(
+      findPreviewClickJumpLine(
+        { button: 0, target: makeClickTarget({ sourceLine: "18" }) },
+        { selection: { isCollapsed: false, toString: () => "selected" } }
+      ),
+      null
+    );
+    assert.equal(
+      findPreviewClickJumpLine({ button: 0, target: makeClickTarget({ sourceLine: null }) }),
+      null
+    );
   });
 });

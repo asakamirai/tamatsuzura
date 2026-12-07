@@ -349,6 +349,7 @@ import           TamaTsuzura.Client.OfflineSync
     , cachedAuthEffectiveExpiry
     , clampCursorOffsetToBody
     , clampCursorPositionToBody
+    , clampSplitRatioPercent
     , computeSyncStatus
     , decodeCachedAuthProfileJson
     , decodeCachedDocumentListJson
@@ -363,6 +364,7 @@ import           TamaTsuzura.Client.OfflineSync
     , decodeUserExtensionPrefsJson
     , defaultDisplaySettings
     , defaultMaxOfflineAuthTtlSeconds
+    , defaultSplitRatioPercent
     , encodeCachedAuthProfileJson
     , encodeCachedDocumentJson
     , encodeDisplaySettingsJson
@@ -441,6 +443,8 @@ import           TamaTsuzura.Client.Markdown
     , parseInlines
     , parseMarkdown
     , parseMarkdownLocated
+    , renderLocatedMarkdownBlocks
+    , renderLocatedMarkdownBlocksWithCodeCopy
     , renderBlocksAsNovelPlainText
     , renderMarkdownBlocksWithCodeCopy
     , renderMarkdownView
@@ -1930,14 +1934,14 @@ spec = do
             -- Switching to ModePreview populates cachedPreviewSource & cachedPreviewBlocks
             (s4, _) <- runActionQueue env [SetEditorViewMode ModePreview] s3
             s4.cachedPreviewSource `shouldBe` "# メモ化\n\nテスト"
-            s4.cachedPreviewBlocks `shouldBe` parseMarkdown "# メモ化\n\nテスト"
+            s4.cachedPreviewBlocks `shouldBe` parseMarkdownLocated "# メモ化\n\nテスト"
 
             -- EvtCursorMoved preserves cache, EvtBodyChanged updates cache, EvtOpenSearch focuses input
             (s5, _) <- runActionQueue env [EditorEventReceived (EvtCursorMoved (EditorStats 3 10 3 4 0 0 10 0))] s4
             s5.cachedPreviewSource `shouldBe` "# メモ化\n\nテスト"
             (s6, _) <- runActionQueue env [EditorEventReceived (EvtBodyChanged "# 更新後" (EditorStats 1 5 1 6 0 0 5 0) Nothing Nothing)] s5
             s6.cachedPreviewSource `shouldBe` "# 更新後"
-            s6.cachedPreviewBlocks `shouldBe` parseMarkdown "# 更新後"
+            s6.cachedPreviewBlocks `shouldBe` parseMarkdownLocated "# 更新後"
 
             writeIORef cmdRef []
             (s7, _) <- runActionQueue env [SetEditorViewMode ModeSplit, EditorEventReceived (EvtOpenSearch True Nothing)] s6
@@ -2949,7 +2953,7 @@ spec = do
             onlineHtml `shouldSatisfy` Txt.isInfixOf jaMessages.statusOnline
             onlineHtml `shouldSatisfy` Txt.isInfixOf "設計メモ"
             onlineHtml `shouldSatisfy` Txt.isInfixOf "<tt-codemirror-editor"
-            onlineHtml `shouldSatisfy` Txt.isInfixOf "<h1 id=\"tt-md-h-見出し\">見出し</h1>"
+            onlineHtml `shouldSatisfy` Txt.isInfixOf "<h1 id=\"tt-md-h-見出し\" data-source-line=\"1\" data-source-line-end=\"1\">見出し</h1>"
             onlineHtml `shouldSatisfy` Txt.isInfixOf jaMessages.searchReplaceAllLabel
             onlineHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmUnsavedTitle
             onlineHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmPermanentDelTitle
@@ -6650,7 +6654,7 @@ spec = do
             -- Latest FlushSplitPreview updates cachedPreviewSource & cachedPreviewBlocks
             (sAfterLatestFlush, _) <- runUpdateStep env (FlushSplitPreview seq2) sAfterStaleFlush
             sAfterLatestFlush.cachedPreviewSource `shouldBe` "# 2回目"
-            sAfterLatestFlush.cachedPreviewBlocks `shouldBe` parseMarkdown "# 2回目"
+            sAfterLatestFlush.cachedPreviewBlocks `shouldBe` parseMarkdownLocated "# 2回目"
 
         it "supports M14 Phase 2: fetch envelope without double-JSON, timeout meta, on-demand cached_docs, and LRU eviction" $ do
             -- 1. Ffi fetch meta + lightweight envelope (no double-JSON escaping of large bodies)
@@ -14337,8 +14341,8 @@ spec = do
                     }
             authBase <- mkAuthenticatedState
             doc <- mkSampleDocument "doc-copy-check" "コピー確認"
-            let sentinelBlocks :: [MarkdownBlock]
-                sentinelBlocks = [MdParagraph [InlineText "sentinel"]]
+            let sentinelBlocks :: [LocatedMarkdownBlock]
+                sentinelBlocks = [LocatedMarkdownBlock 1 1 (MdParagraph [InlineText "sentinel"])]
                 copyStart :: ClientState
                 copyStart = authBase
                     { selectedDocument    = Just doc
@@ -15305,8 +15309,8 @@ spec = do
                 stBig = applyDocumentCreated jaMessages (Right bigDoc) authBase
             (stBigSplit, _) <- runActionQueue env [SetEditorViewMode ModeSplit, ToggleOutlinePanel] stBig
             stBigSplit.previewRenderLimit `shouldBe` 250
-            hasHeadingAnchorInBlocks "tt-md-h-冒頭" (take 250 stBigSplit.cachedPreviewBlocks) `shouldBe` True
-            hasHeadingAnchorInBlocks "tt-md-h-最終節" (take 250 stBigSplit.cachedPreviewBlocks) `shouldBe` False
+            hasHeadingAnchorInBlocks "tt-md-h-冒頭" (map (.block) (take 250 stBigSplit.cachedPreviewBlocks)) `shouldBe` True
+            hasHeadingAnchorInBlocks "tt-md-h-最終節" (map (.block) (take 250 stBigSplit.cachedPreviewBlocks)) `shouldBe` False
 
             writeIORef cmdsRef []
             (stBigEarly, _) <- runActionQueue env [JumpToOutlineHeading 1 "tt-md-h-冒頭"] stBigSplit
@@ -15557,6 +15561,176 @@ spec = do
             stAfterExt.zenModeActive `shouldBe` False
             (stUnauthBlocked, _) <- runActionQueue env [ToggleZenMode] authBase
             stUnauthBlocked.zenModeActive `shouldBe` False
+
+    describe "M48 Phase 2: Split pane resize, desktop sidebar collapse, AST source-line attributes, and scroll sync" $ do
+        it "roundtrips M48 Phase 2 DisplaySettings with split ratio clamping and attaches data-source-line to every top-level Markdown block" $ do
+            -- 1. DisplaySettings Phase 2 defaults, clamping, and backward-compatible JSON codecs
+            defaultDisplaySettings.sidebarCollapsed `shouldBe` False
+            defaultDisplaySettings.splitRatioPercent `shouldBe` defaultSplitRatioPercent
+            defaultDisplaySettings.scrollSyncEnabled `shouldBe` True
+            clampSplitRatioPercent 5 `shouldBe` 20
+            clampSplitRatioPercent 50 `shouldBe` 50
+            clampSplitRatioPercent 95 `shouldBe` 80
+
+            let customDs :: DisplaySettings
+                customDs = defaultDisplaySettings
+                    { sidebarCollapsed  = True
+                    , splitRatioPercent = 65
+                    , scrollSyncEnabled = False
+                    }
+            decodeDisplaySettingsJson (encodeDisplaySettingsJson customDs) `shouldBe` customDs
+            decodeDisplaySettingsJson "{\"sidebarCollapsed\":true,\"splitRatioPercent\":5,\"scrollSyncEnabled\":false}"
+                `shouldBe` defaultDisplaySettings
+                    { sidebarCollapsed  = True
+                    , splitRatioPercent = 20
+                    , scrollSyncEnabled = False
+                    }
+            decodeDisplaySettingsJson "{\"splitRatioPercent\":99}"
+                `shouldBe` defaultDisplaySettings { splitRatioPercent = 80 }
+            decodeEditorEventJson "{\"type\":\"splitRatioChanged\",\"ratio\":62}"
+                `shouldBe` Right (EvtSplitRatioChanged 62)
+
+            -- 2. renderLocatedMarkdownBlocks / renderLocatedMarkdownBlocksWithCodeCopy attach accurate source-line attrs
+            let sampleDoc :: Text
+                sampleDoc = Txt.unlines
+                    [ "# 見出し1"
+                    , ""
+                    , "段落の1行目"
+                    , "段落の2行目"
+                    , ""
+                    , "```haskell"
+                    , "main = pure ()"
+                    , "```"
+                    , ""
+                    , "> # 引用内見出し"
+                    , "> 引用2行目"
+                    , ""
+                    , "- 箇条書きA"
+                    , "  - ネスト項目"
+                    , "- 箇条書きB"
+                    , ""
+                    , "1. 番号1"
+                    , "2. 番号2"
+                    , ""
+                    , "| 列A | 列B |"
+                    , "| --- | --- |"
+                    , "| 値1 | 値2 |"
+                    , ""
+                    , "---"
+                    ]
+                locatedBlocks :: [LocatedMarkdownBlock]
+                locatedBlocks = parseMarkdownLocated sampleDoc
+                copyCfg :: CodeBlockCopyConfig ClientAction
+                copyCfg = CodeBlockCopyConfig
+                    { copyLabel     = "コピー"
+                    , copyAriaLabel = "コードをコピー"
+                    , onCopy        = CopyPreviewCode
+                    }
+                renderedNoCopy :: Text
+                renderedNoCopy = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () (initialClientState bundledExtensions) (renderLocatedMarkdownBlocks locatedBlocks)))
+                renderedWithCopy :: Text
+                renderedWithCopy = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () (initialClientState bundledExtensions) (renderLocatedMarkdownBlocksWithCodeCopy (Just copyCfg) locatedBlocks)))
+
+            -- Heading (line 1..1), paragraph (3..4), code block (6..8), quote (10..11),
+            -- unordered list with nested child (13..15), ordered list (17..18), table (20..22), thematic break (24..24)
+            forM_ [renderedNoCopy, renderedWithCopy] $ \ html -> do
+                html `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-h-見出し1\""
+                html `shouldSatisfy` Txt.isInfixOf "id=\"tt-md-h-引用内見出し\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line=\"1\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line=\"3\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line-end=\"4\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line=\"6\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line-end=\"8\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line=\"10\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line-end=\"11\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line=\"13\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line-end=\"15\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line=\"17\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line-end=\"18\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line=\"20\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line-end=\"22\""
+                html `shouldSatisfy` Txt.isInfixOf "data-source-line=\"24\""
+            -- Top-level block count equals data-source-line attribute count (nested quoted headings & nested lists do not duplicate)
+            Txt.count "data-source-line=\"" renderedWithCopy `shouldBe` length locatedBlocks
+
+        it "toggles desktop sidebar collapse, persists split pane ratios and scroll sync, and renders split resizer only in Markdown ModeSplit" $ do
+            savedDsRef <- newIORef ([] :: [DisplaySettings])
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { saveDisplaySettings = \ ds -> modifyIORef' savedDsRef (<> [ds])
+                        }
+                    }
+            authBase <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-m48-p2" "分割ペイン検証"
+            let stBase :: ClientState
+                stBase = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { displaySettingsOpen = True
+                    , displayAdvancedOpen = True
+                    }
+
+            -- 1. ToggleDesktopSidebar persists collapsed/expanded state and renders accessible header button + sidebar id
+            (stCollapsed, _) <- runActionQueue env [ToggleDesktopSidebar] stBase
+            stCollapsed.displaySettings.sidebarCollapsed `shouldBe` True
+            let collapsedHtml :: Text
+                collapsedHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () stCollapsed (viewClient jaMessages stCollapsed)))
+            collapsedHtml `shouldSatisfy` Txt.isInfixOf "tt-sidebar-toggle-btn"
+            collapsedHtml `shouldSatisfy` Txt.isInfixOf "id=\"tt-doc-sidebar\""
+            collapsedHtml `shouldSatisfy` Txt.isInfixOf "aria-expanded=\"false\""
+            collapsedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.actionExpandSidebar
+            -- ModeEdit omits split resizer and toolbar scroll-sync quick button
+            collapsedHtml `shouldNotSatisfy` Txt.isInfixOf "data-split-resizer=\"true\""
+            collapsedHtml `shouldNotSatisfy` Txt.isInfixOf "tt-scroll-sync-btn"
+
+            -- 2. Split ratio setters, ResetSplitRatio, EvtSplitRatioChanged, and SetScrollSyncEnabled
+            writeIORef savedDsRef []
+            (stSplit, _) <- runActionQueue env
+                [ SetEditorViewMode ModeSplit
+                , SetSplitRatioPercent 92
+                , EditorEventReceived (EvtSplitRatioChanged 35)
+                , SetScrollSyncEnabled False
+                ]
+                stCollapsed
+            stSplit.displaySettings.splitRatioPercent `shouldBe` 35
+            stSplit.displaySettings.scrollSyncEnabled `shouldBe` False
+            savedSteps <- readIORef savedDsRef
+            map (.splitRatioPercent) savedSteps `shouldBe` [80, 35, 35]
+            map (.scrollSyncEnabled) savedSteps `shouldBe` [True, True, False]
+
+            -- Duplicate EvtSplitRatioChanged with identical ratio does not trigger redundant storage write
+            writeIORef savedDsRef []
+            (stSameRatio, _) <- runActionQueue env [EditorEventReceived (EvtSplitRatioChanged 35)] stSplit
+            stSameRatio.displaySettings.splitRatioPercent `shouldBe` 35
+            readIORef savedDsRef `shouldReturn` []
+
+            -- ModeSplit renders split resizer with ARIA range, scroll-sync toggle button, and data-source-line preview blocks
+            let splitHtml :: Text
+                splitHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () stSplit (viewClient jaMessages stSplit)))
+            splitHtml `shouldSatisfy` Txt.isInfixOf "data-split-resizer=\"true\""
+            splitHtml `shouldSatisfy` Txt.isInfixOf "role=\"separator\""
+            splitHtml `shouldSatisfy` Txt.isInfixOf "aria-valuenow=\"35\""
+            splitHtml `shouldSatisfy` Txt.isInfixOf "tt-scroll-sync-btn"
+            splitHtml `shouldSatisfy` Txt.isInfixOf "data-source-line=\"1\""
+            splitHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayScrollSyncLabel
+
+            -- 3. ResetSplitRatio restores 50%; PlainText omits split resizer even if ModeSplit was previously set
+            (stReset, _) <- runActionQueue env [ResetSplitRatio] stSplit
+            stReset.displaySettings.splitRatioPercent `shouldBe` 50
+            let stPlainSplit :: ClientState
+                stPlainSplit = stReset { draft = withDraftFormat FormatPlainText stReset.draft }
+                plainSplitHtml :: Text
+                plainSplitHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () stPlainSplit (viewClient jaMessages stPlainSplit)))
+            plainSplitHtml `shouldNotSatisfy` Txt.isInfixOf "data-split-resizer=\"true\""
+            plainSplitHtml `shouldNotSatisfy` Txt.isInfixOf "tt-scroll-sync-btn"
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

@@ -321,9 +321,11 @@ import           TamaTsuzura.Client.OfflineSync
     , buildSyncCreateRequest
     , buildSyncUpdateRequest
     , clampCursorOffsetToBody
+    , clampSplitRatioPercent
     , coarsePointerSub
     , collectCachedTagsAndFolders
     , defaultDisplaySettings
+    , defaultSplitRatioPercent
     , enqueuePendingSave
     , filterCachedDocumentsSorted
     , filterCachedSummariesSorted
@@ -1551,8 +1553,8 @@ data ClientState = ClientState
       -- ^ プレビュー AST キャッシュが現在文書で 1 回以上同期済みか (空文書での不要フォールバック防止)
     , cachedPreviewSource          :: !Text
       -- ^ メモ化済み Markdown プレビューの元本文テキスト
-    , cachedPreviewBlocks          :: ![MarkdownBlock]
-      -- ^ メモ化済み Markdown プレビュー AST (プレビュー表示中かつ本文変更時のみ再パース)
+    , cachedPreviewBlocks          :: ![LocatedMarkdownBlock]
+      -- ^ メモ化済みソース行範囲付き Markdown プレビュー AST (プレビュー表示中かつ本文変更時のみ再パース)
     , previewRenderLimit           :: !Int
       -- ^ 大容量 Markdown プレビューの描画ブロック上限数 (VDOM 再描画負荷軽減用)
     , outlinePanelOpen             :: !Bool
@@ -1785,6 +1787,14 @@ data ClientAction
       -- ^ エディタ長行折り返しの切替
     | SetTypewriterScroll !Bool
       -- ^ タイプライタースクロール (カーソル行の中央追従) の切替
+    | ToggleDesktopSidebar
+      -- ^ デスクトップ広幅 (@>= 900px@) での文書一覧サイドバー折りたたみ／展開の切替
+    | SetSplitRatioPercent !Int
+      -- ^ 分割ペイン幅比率 (%) の設定 (20〜80 へクランプしてローカル永続化)
+    | ResetSplitRatio
+      -- ^ 分割ペイン幅比率を既定 50:50 へリセットする
+    | SetScrollSyncEnabled !Bool
+      -- ^ 分割表示時のエディタ↔プレビュー双方向スクロール同期の ON/OFF 切替
     | ToggleZenMode
       -- ^ 集中（Zen）モードの切替
     | ExitZenMode
@@ -4625,6 +4635,8 @@ applyEditorEvent evt state = case evt of
         state
     EvtToggleZenMode ->
         state
+    EvtSplitRatioChanged{} ->
+        state
     EvtOpenShortcutsHelp ->
         state
     EvtRunExtensionShortcut{} ->
@@ -4827,9 +4839,14 @@ mayAffectPreview action = case action of
     SetShowLineNumbers{}                  -> False
     SetLineWrapping{}                     -> False
     SetTypewriterScroll{}                 -> False
+    ToggleDesktopSidebar                  -> False
+    SetSplitRatioPercent{}                -> False
+    ResetSplitRatio                       -> False
+    SetScrollSyncEnabled{}                -> False
     ToggleZenMode                         -> False
     ExitZenMode                           -> False
     EditorEventReceived EvtToggleZenMode  -> False
+    EditorEventReceived EvtSplitRatioChanged{} -> False
     FoldAllEditor                         -> False
     UnfoldAllEditor                       -> False
     CloseOutlinePanel                     -> False
@@ -4953,6 +4970,10 @@ mayAffectWritingStats action = case action of
     SetShowLineNumbers{}                           -> False
     SetLineWrapping{}                              -> False
     SetTypewriterScroll{}                          -> False
+    ToggleDesktopSidebar                           -> False
+    SetSplitRatioPercent{}                         -> False
+    ResetSplitRatio                                -> False
+    SetScrollSyncEnabled{}                         -> False
     ToggleDisplayAdvancedSettings                  -> False
     ToggleZenMode                                  -> False
     ExitZenMode                                    -> False
@@ -4963,6 +4984,7 @@ mayAffectWritingStats action = case action of
     JumpToOutlineHeading{}                         -> False
     EditorEventReceived EvtToggleOutline           -> False
     EditorEventReceived EvtToggleZenMode           -> False
+    EditorEventReceived EvtSplitRatioChanged{}     -> False
     DismissError                                   -> False
     DismissNotice                                  -> False
     NoticeAutoDismissExpired{}                     -> False
@@ -5074,6 +5096,7 @@ mayChangeSelectedDocument action = case action of
     EditorEventReceived EvtTogglePreview           -> False
     EditorEventReceived EvtToggleOutline           -> False
     EditorEventReceived EvtToggleZenMode           -> False
+    EditorEventReceived EvtSplitRatioChanged{}     -> False
     EditorEventReceived EvtOpenShortcutsHelp           -> False
     EditorEventReceived EvtShortcutKeyRecorded{}       -> False
     EditorEventReceived EvtShortcutRecordCancelled     -> False
@@ -5124,6 +5147,10 @@ mayChangeSelectedDocument action = case action of
     SetShowLineNumbers{}                      -> False
     SetLineWrapping{}                         -> False
     SetTypewriterScroll{}                     -> False
+    ToggleDesktopSidebar                      -> False
+    SetSplitRatioPercent{}                    -> False
+    ResetSplitRatio                           -> False
+    SetScrollSyncEnabled{}                    -> False
     ToggleZenMode                             -> False
     ExitZenMode                               -> False
     FoldAllEditor                             -> False
@@ -5387,7 +5414,7 @@ syncPreviewCache state
                     then state
                         { hasCachedPreview    = True
                         , cachedPreviewSource = rawBody
-                        , cachedPreviewBlocks = map (.block) located
+                        , cachedPreviewBlocks = located
                         }
                     else state
         in  if outlineStale
@@ -5772,6 +5799,33 @@ updateClientCore env action = case action of
         io_ $ do
             env.offlineStore.saveDisplaySettings nextDs
             env.sendEditorCmd (CmdSetEditorOptions nextDs.showLineNumbers nextDs.lineWrapping nextDs.typewriterScroll)
+    ToggleDesktopSidebar -> do
+        st <- get
+        let nextDs :: DisplaySettings
+            nextDs = st.displaySettings { sidebarCollapsed = not st.displaySettings.sidebarCollapsed }
+        modify (\ s -> s { displaySettings = nextDs })
+        io_ (env.offlineStore.saveDisplaySettings nextDs)
+    SetSplitRatioPercent rawRatio -> do
+        st <- get
+        let clampedRatio :: Int
+            clampedRatio = clampSplitRatioPercent rawRatio
+
+            nextDs :: DisplaySettings
+            nextDs = st.displaySettings { splitRatioPercent = clampedRatio }
+        modify (\ s -> s { displaySettings = nextDs })
+        io_ (env.offlineStore.saveDisplaySettings nextDs)
+    ResetSplitRatio -> do
+        st <- get
+        let nextDs :: DisplaySettings
+            nextDs = st.displaySettings { splitRatioPercent = defaultSplitRatioPercent }
+        modify (\ s -> s { displaySettings = nextDs })
+        io_ (env.offlineStore.saveDisplaySettings nextDs)
+    SetScrollSyncEnabled enabled -> do
+        st <- get
+        let nextDs :: DisplaySettings
+            nextDs = st.displaySettings { scrollSyncEnabled = enabled }
+        modify (\ s -> s { displaySettings = nextDs })
+        io_ (env.offlineStore.saveDisplaySettings nextDs)
     ToggleZenMode -> do
         st <- get
         when (canToggleZenMode st) $
@@ -5822,7 +5876,7 @@ updateClientCore env action = case action of
                 previewBlocks :: [MarkdownBlock]
                 previewBlocks =
                     if st.hasCachedPreview
-                        then st.cachedPreviewBlocks
+                        then map (.block) st.cachedPreviewBlocks
                         else map (.block) (parseMarkdownLocated (toText st.draft.body))
 
                 shouldExpandPreview :: Bool
@@ -7141,6 +7195,16 @@ updateClientCore env action = case action of
             st <- get
             when (canToggleZenMode st) $
                 modify toggleZenModeState
+        EvtSplitRatioChanged rawRatio -> do
+            st <- get
+            let clampedRatio :: Int
+                clampedRatio = clampSplitRatioPercent rawRatio
+
+                nextDs :: DisplaySettings
+                nextDs = st.displaySettings { splitRatioPercent = clampedRatio }
+            when (st.displaySettings.splitRatioPercent /= clampedRatio) $ do
+                modify (\ s -> s { displaySettings = nextDs })
+                io_ (env.offlineStore.saveDisplaySettings nextDs)
         EvtOpenShortcutsHelp -> do
             st <- get
             let opening :: Bool

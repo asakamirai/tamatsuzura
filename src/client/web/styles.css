@@ -7346,6 +7346,7 @@ body {
   .tt-md-code-header-nolang,
   .tt-stats-popover-layer,
   .tt-zen-exit-btn,
+  .tt-split-resizer,
   #tt-sw-update-banner,
   .cm-gutters,
   .cm-cursor,
@@ -8356,7 +8357,12 @@ body {
 
   .tt-app-zen .tt-search-panel {
     padding-right: 0.65rem;
-    padding-top: 3.6rem;
+    padding-top: calc(3.6rem + env(safe-area-inset-top, 0px));
+  }
+
+  :root[data-layout-density="compact"] .tt-app-zen .tt-search-panel {
+    padding-right: 0.5rem;
+    padding-top: calc(2.75rem + env(safe-area-inset-top, 0px));
   }
 
   :root[data-layout-density="standard"] .tt-zen-exit-btn {
@@ -8384,8 +8390,10 @@ body {
   display: inline;
 }
 
-:root[data-layout-density="compact"] .tt-app-zen .tt-search-panel {
-  padding-right: 6.5rem;
+@media (min-width: 900px) {
+  :root[data-layout-density="compact"] .tt-app-zen .tt-search-panel {
+    padding-right: 6.5rem;
+  }
 }
 
 @media (max-width: 600px) {
@@ -8410,6 +8418,115 @@ body {
 
   :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-app-zen .tt-search-panel {
     padding-right: 0.5rem;
-    padding-top: 2.75rem;
+    padding-top: calc(2.75rem + env(safe-area-inset-top, 0px));
+  }
+}
+
+/* ============================================================================
+ * M48 Phase 2: Desktop Sidebar Collapse, Split Pane Resize & Scroll Sync UI
+ * ============================================================================ */
+
+.tt-split-resizer {
+  display: none;
+}
+
+:root[data-split-dragging="true"] {
+  cursor: col-resize;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+@media (min-width: 900px) {
+  :root[data-sidebar-collapsed="true"] .tt-shell > .tt-sidebar {
+    display: none;
+  }
+
+  .tt-workspace-split {
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .tt-workspace-split > .tt-cm-pane {
+    flex-grow: var(--tt-split-ratio, 50);
+    flex-shrink: 1;
+    flex-basis: 0%;
+    min-width: 0;
+    min-height: 0;
+    border-bottom: none;
+    border-right: none;
+  }
+
+  .tt-workspace-split > .tt-preview-pane {
+    flex-grow: calc(100 - var(--tt-split-ratio, 50));
+    flex-shrink: 1;
+    flex-basis: 0%;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .tt-workspace-split .tt-cm-host,
+  .tt-workspace-split .tt-cm-inner {
+    min-height: 0;
+  }
+
+  .tt-workspace-split > .tt-split-resizer {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 10px;
+    width: 10px;
+    cursor: col-resize;
+    background: var(--tt-surface-subtle);
+    border-left: 1px solid var(--tt-border);
+    border-right: 1px solid var(--tt-border);
+    touch-action: none;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .tt-workspace-split > .tt-split-resizer:hover,
+  .tt-workspace-split > .tt-split-resizer:focus-visible,
+  :root[data-split-dragging="true"] .tt-workspace-split > .tt-split-resizer {
+    background: var(--tt-primary-soft, rgba(31, 95, 153, 0.14));
+    border-color: var(--tt-primary);
+    outline: none;
+  }
+
+  .tt-workspace-split > .tt-split-resizer:focus-visible {
+    box-shadow: inset 0 0 0 2px var(--tt-primary);
+  }
+
+  .tt-split-resizer-grip {
+    width: 2px;
+    height: 36px;
+    border-radius: 999px;
+    background: var(--tt-muted);
+    opacity: 0.65;
+    pointer-events: none;
+  }
+
+  .tt-workspace-split > .tt-split-resizer:hover .tt-split-resizer-grip,
+  .tt-workspace-split > .tt-split-resizer:focus-visible .tt-split-resizer-grip,
+  :root[data-split-dragging="true"] .tt-split-resizer-grip {
+    background: var(--tt-primary);
+    opacity: 1;
+  }
+
+  .tt-workspace-split .tt-md-preview > [data-source-line] {
+    border-radius: 4px;
+    transition: background-color 0.12s ease;
+  }
+
+  .tt-workspace-split .tt-md-preview > [data-source-line]:hover {
+    background-color: rgba(31, 95, 153, 0.05);
+  }
+
+  :root[data-theme="dark"] .tt-workspace-split .tt-md-preview > [data-source-line]:hover {
+    background-color: rgba(148, 163, 184, 0.09);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:is([data-theme="system"], :not([data-theme])) .tt-workspace-split .tt-md-preview > [data-source-line]:hover {
+      background-color: rgba(148, 163, 184, 0.09);
+    }
   }
 }

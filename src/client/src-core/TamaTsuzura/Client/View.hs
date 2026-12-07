@@ -123,13 +123,12 @@ import           TamaTsuzura.Client.Macro
 import           TamaTsuzura.Client.Markdown
     ( CodeBlockCopyConfig(..)
     , HtmlBoutenStyle(..)
-    , MarkdownBlock
+    , LocatedMarkdownBlock
     , OutlineHeading(..)
     , activeOutlineHeadingIndex
     , extractOutlineHeadings
-    , parseMarkdown
     , parseMarkdownLocated
-    , renderMarkdownBlocksWithCodeCopy
+    , renderLocatedMarkdownBlocksWithCodeCopy
     )
 import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
@@ -149,6 +148,8 @@ import           TamaTsuzura.Client.OfflineSync
     , computeSyncStatus
     , isLocalDocumentId
     , isMergeableConflict
+    , maxSplitRatioPercent
+    , minSplitRatioPercent
     )
 import           TamaTsuzura.Client.Routing      (AppRoute(..), formatAppRoute)
 import           TamaTsuzura.Client.Shortcuts
@@ -543,6 +544,14 @@ viewDisplaySettingsBar msgs ds advancedOpen =
                             , typewriterBtn True  toolsUi.displayToggleOn
                             ]
                         ]
+                    , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.actionScrollSyncAria) ]
+                        [ H.span_ [ HP.class_ "tt-display-setting-label", HP.title_ (ms toolsUi.actionScrollSyncAria) ]
+                            [ text (ms toolsUi.displayScrollSyncLabel) ]
+                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                            [ scrollSyncBtn True  toolsUi.displayToggleOn
+                            , scrollSyncBtn False toolsUi.displayToggleOff
+                            ]
+                        ]
                     ]
                | advancedOpen
                ]
@@ -707,6 +716,20 @@ viewDisplaySettingsBar msgs ds advancedOpen =
                 ]
                 [ text (ms labelTxt) ]
 
+    scrollSyncBtn :: Bool -> Text -> View () () ClientState ClientAction
+    scrollSyncBtn enabled labelTxt =
+        let active :: Bool
+            active = ds.scrollSyncEnabled == enabled
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.aria_ "pressed" (if active then "true" else "false")
+                , HE.onClick (SetScrollSyncEnabled enabled)
+                ]
+                [ text (ms labelTxt) ]
+
 -- | 標準表示用の通常ラベルとコンパクト表示用の短縮／記号ラベルを併置する。
 -- CSS メディアクエリおよび @data-layout-density@ だけで即座に切り替えるため両方を描画し、
 -- コンパクト記号側へ @aria-hidden=\"true\"@ を付与してボタン本体の @aria-label@ と整合させる。
@@ -786,9 +809,37 @@ viewHeader msgs state =
 
     headerPrimaryActions :: [View () () ClientState ClientAction]
     headerPrimaryActions = case state.authState of
-        AuthAuthenticated{} -> [ createDocButton ]
-        AuthOfflineCached{} -> [ createDocButton ]
+        AuthAuthenticated{} -> [ sidebarToggleButton, createDocButton ]
+        AuthOfflineCached{} -> [ sidebarToggleButton, createDocButton ]
         _                   -> []
+
+    sidebarToggleButton :: View () () ClientState ClientAction
+    sidebarToggleButton =
+        let isExpanded :: Bool
+            isExpanded = not state.displaySettings.sidebarCollapsed
+
+            ariaLabelText :: Text
+            ariaLabelText =
+                if isExpanded
+                    then msgs.editorToolsUi.actionCollapseSidebar
+                    else msgs.editorToolsUi.actionExpandSidebar
+
+            btnClass :: Text
+            btnClass =
+                if isExpanded
+                    then "tt-btn tt-btn-secondary tt-btn-compact tt-desktop-only tt-sidebar-toggle-btn tt-btn-active"
+                    else "tt-btn tt-btn-secondary tt-btn-compact tt-desktop-only tt-sidebar-toggle-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms btnClass)
+                , HP.aria_ "label" (ms ariaLabelText)
+                , HP.title_ (ms ariaLabelText)
+                , HP.aria_ "expanded" (if isExpanded then "true" else "false")
+                , HP.aria_ "controls" "tt-doc-sidebar"
+                , textProp "data-keep-editor-focus" "true"
+                , HE.onClick ToggleDesktopSidebar
+                ]
+                [ text (ms msgs.editorToolsUi.actionSidebarShort) ]
 
     headerSecondaryActions :: [View () () ClientState ClientAction]
     headerSecondaryActions = case state.authState of
@@ -1139,7 +1190,7 @@ viewNoticeToast msgs mNotice =
 
 viewListPane :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewListPane msgs state =
-    H.aside_ [ HP.class_ "tt-sidebar" ]
+    H.aside_ [ HP.id_ "tt-doc-sidebar", HP.class_ "tt-sidebar" ]
         [ viewStatusTabs msgs state.filterState.status
         , viewListFilters msgs state
         , H.div_ [ HP.class_ "tt-section-header tt-list-header" ]
@@ -2278,6 +2329,24 @@ viewEditorToolbar msgs state doc
                 , modeBtn ModePreview msgs.modePreviewLabel (Just msgs.modePreviewCompact) ""
                 ]
             ]
+                <> [ H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ (ms scrollSyncToggleClass)
+                        , HP.aria_ "label" (ms msgs.editorToolsUi.actionScrollSyncAria)
+                        , HP.title_ (ms msgs.editorToolsUi.actionScrollSyncAria)
+                        , HP.aria_ "pressed" (if state.displaySettings.scrollSyncEnabled then "true" else "false")
+                        , textProp "data-keep-editor-focus" "true"
+                        , HE.onClick (SetScrollSyncEnabled (not state.displaySettings.scrollSyncEnabled))
+                        ]
+                        [ text (ms msgs.editorToolsUi.actionScrollSyncShort) ]
+                   | state.editorViewMode == ModeSplit
+                   ]
+      where
+        scrollSyncToggleClass :: Text
+        scrollSyncToggleClass =
+            if state.displaySettings.scrollSyncEnabled
+                then "tt-btn tt-btn-secondary tt-btn-compact tt-desktop-only tt-scroll-sync-btn tt-btn-active"
+                else "tt-btn tt-btn-secondary tt-btn-compact tt-desktop-only tt-scroll-sync-btn"
 
     modeBtn :: EditorViewMode -> Text -> Maybe Text -> Text -> View () () ClientState ClientAction
     modeBtn mode labelText mCompactLabel extraClass =
@@ -3114,8 +3183,8 @@ viewMarkdownHelperBar msgs platform customShortcuts =
             ]
             [ text (ms labelTxt) ]
 
--- | CodeMirror 6 ホストと Markdown プレビュー、およびライブアウトラインパネルのワークスペース。
--- 編集/プレビュー切替時やアウトライン開閉時も Custom Element @\<tt-codemirror-editor\>@ の
+-- | CodeMirror 6 ホストと Markdown プレビュー、分割リサイズハンドル、およびライブアウトラインパネルのワークスペース。
+-- 編集/プレビュー切替・分割リサイズ・アウトライン開閉時も Custom Element @\<tt-codemirror-editor\>@ の
 -- 子インデックス (index 1) を不変に保ち、CodeMirror 6 の Undo 履歴とカーソル位置を保持する。
 viewEditorWorkspace :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewEditorWorkspace msgs state =
@@ -3128,6 +3197,7 @@ viewEditorWorkspace msgs state =
                 ]
                 []
             ]
+        , splitResizerSlot
         , H.div_ [ HP.class_ "tt-preview-pane" ]
             [ if shouldRenderPreview
                 then viewMarkdownContent
@@ -3146,6 +3216,28 @@ viewEditorWorkspace msgs state =
     outlinePanelSlot
         | isOutlineVisible = viewOutlinePanel msgs state
         | otherwise        = H.div_ [ HP.class_ "tt-slot-empty" ] []
+
+    splitResizerSlot :: View () () ClientState ClientAction
+    splitResizerSlot
+        | state.draft.format == FormatMarkdown && state.editorViewMode == ModeSplit =
+            let ratioTxt :: Text
+                ratioTxt = Txt.pack (show state.displaySettings.splitRatioPercent)
+            in  H.div_
+                    [ HP.class_ "tt-split-resizer tt-desktop-only"
+                    , HP.role_ "separator"
+                    , HP.aria_ "orientation" "vertical"
+                    , HP.aria_ "label" (ms msgs.editorToolsUi.splitResizerAriaLabel)
+                    , HP.aria_ "valuemin" (ms (Txt.pack (show minSplitRatioPercent)))
+                    , HP.aria_ "valuemax" (ms (Txt.pack (show maxSplitRatioPercent)))
+                    , HP.aria_ "valuenow" (ms ratioTxt)
+                    , HP.aria_ "valuetext" (ms (ratioTxt <> "%"))
+                    , HP.title_ (ms msgs.editorToolsUi.splitResizerTitle)
+                    , textProp "tabindex" "0"
+                    , textProp "data-split-resizer" "true"
+                    ]
+                    [ H.span_ [ HP.class_ "tt-split-resizer-grip", HP.aria_ "hidden" "true" ] [] ]
+        | otherwise =
+            H.div_ [ HP.class_ "tt-slot-empty" ] []
 
     workspaceClass :: Text
     workspaceClass =
@@ -3167,17 +3259,17 @@ viewEditorWorkspace msgs state =
         let rawBody :: Text
             rawBody = toText state.draft.body
 
-            blocks :: [MarkdownBlock]
+            blocks :: [LocatedMarkdownBlock]
             blocks = case state.editorViewMode of
                 -- 分割モード中はデバウンス更新を尊重し、キャッシュ済み AST をそのまま描画する。
                 -- ただし未キャッシュ初期状態 (テスト等で直接 ModeSplit を構築した場合) のみフォールバックする。
                 ModeSplit
                     | not state.hasCachedPreview
-                        && not (Txt.null rawBody) -> parseMarkdown rawBody
+                        && not (Txt.null rawBody) -> parseMarkdownLocated rawBody
                     | otherwise                   -> state.cachedPreviewBlocks
                 _
                     | state.cachedPreviewSource == rawBody -> state.cachedPreviewBlocks
-                    | otherwise                            -> parseMarkdown rawBody
+                    | otherwise                            -> parseMarkdownLocated rawBody
         in  if null blocks && Txt.null (Txt.strip rawBody)
                 then H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.previewEmptyHint) ]
                 else
@@ -3191,7 +3283,7 @@ viewEditorWorkspace msgs state =
                             , onCopy        = CopyPreviewCode
                             }
                     in  H.div_ []
-                            ( renderMarkdownBlocksWithCodeCopy (Just codeCopyCfg) visibleBlocks
+                            ( renderLocatedMarkdownBlocksWithCodeCopy (Just codeCopyCfg) visibleBlocks
                             : [ H.div_ [ HP.class_ "tt-truncate-bar" ]
                                     [ H.span_ [] [ text (ms msgs.previewTruncatedNotice) ]
                                     , H.div_ [ HP.class_ "tt-truncate-actions" ]

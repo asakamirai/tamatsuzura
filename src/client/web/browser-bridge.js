@@ -124,7 +124,275 @@ function toCachedDocSummary(rec) {
 
 const LIGHT_THEME_COLOR = "#1f5f99";
 const DARK_THEME_COLOR = "#181f29";
+const MIN_SPLIT_RATIO_PERCENT = 20;
+const MAX_SPLIT_RATIO_PERCENT = 80;
+const DEFAULT_SPLIT_RATIO_PERCENT = 50;
 let lastAppliedThemeSetting = "system";
+
+function clampSplitRatioPercent(raw) {
+  if (typeof raw === "boolean" || raw === null || raw === undefined) {
+    return DEFAULT_SPLIT_RATIO_PERCENT;
+  }
+  if (typeof raw === "string" && raw.trim() === "") {
+    return DEFAULT_SPLIT_RATIO_PERCENT;
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num)) {
+    return DEFAULT_SPLIT_RATIO_PERCENT;
+  }
+  return Math.min(MAX_SPLIT_RATIO_PERCENT, Math.max(MIN_SPLIT_RATIO_PERCENT, Math.round(num)));
+}
+
+function computeSplitRatioFromPointer(clientX, leftPx, rightPx) {
+  if (!Number.isFinite(clientX) || !Number.isFinite(leftPx) || !Number.isFinite(rightPx)) {
+    return null;
+  }
+  const width = rightPx - leftPx;
+  if (width <= 0) {
+    return null;
+  }
+  const rawPct = ((clientX - leftPx) / width) * 100;
+  return clampSplitRatioPercent(rawPct);
+}
+
+function computeKeyboardSplitRatio(currentRatio, key, step = 5) {
+  const base = clampSplitRatioPercent(currentRatio);
+  const delta = Number.isFinite(step) && step > 0 ? Math.round(step) : 5;
+  switch (key) {
+    case "ArrowLeft":
+      return clampSplitRatioPercent(base - delta);
+    case "ArrowRight":
+      return clampSplitRatioPercent(base + delta);
+    case "Home":
+      return MIN_SPLIT_RATIO_PERCENT;
+    case "End":
+      return MAX_SPLIT_RATIO_PERCENT;
+    case "Enter":
+    case "0":
+      return DEFAULT_SPLIT_RATIO_PERCENT;
+    default:
+      return null;
+  }
+}
+
+function clampUnitInterval(val) {
+  if (!Number.isFinite(val)) {
+    return 0;
+  }
+  return Math.max(0, Math.min(1, val));
+}
+
+function computePreviewScrollTopForEditorLine(
+  editorTopLine,
+  blocks,
+  previewMaxScrollTop,
+  editorScrollRatio = 0
+) {
+  if (!Number.isFinite(previewMaxScrollTop) || previewMaxScrollTop <= 0) {
+    return 0;
+  }
+  const ratio = clampUnitInterval(editorScrollRatio);
+  if (ratio <= 0 && (!Number.isFinite(editorTopLine) || editorTopLine <= 1)) {
+    return 0;
+  }
+  if (ratio >= 0.999) {
+    return Math.round(previewMaxScrollTop);
+  }
+  if (!Array.isArray(blocks) || blocks.length === 0 || !Number.isFinite(editorTopLine)) {
+    return Math.round(previewMaxScrollTop * ratio);
+  }
+  const clampedLine = Math.max(1, editorTopLine);
+  const first = blocks[0];
+  if (clampedLine <= first.startLine) {
+    if (first.startLine <= 1) {
+      return Math.max(0, Math.min(Math.round(previewMaxScrollTop), Math.round(first.top)));
+    }
+    const frac = clampUnitInterval((clampedLine - 1) / (first.startLine - 1));
+    return Math.max(0, Math.min(Math.round(previewMaxScrollTop), Math.round(first.top * frac)));
+  }
+
+  for (let i = 0; i < blocks.length; i += 1) {
+    const cur = blocks[i];
+    const curEndExcl = Math.max(cur.startLine, cur.endLine) + 1;
+    if (clampedLine < curEndExcl) {
+      const lineSpan = Math.max(1, curEndExcl - cur.startLine);
+      const frac = clampUnitInterval((clampedLine - cur.startLine) / lineSpan);
+      const target = cur.top + Math.max(0, cur.bottom - cur.top) * frac;
+      return Math.max(0, Math.min(Math.round(previewMaxScrollTop), Math.round(target)));
+    }
+    if (i + 1 < blocks.length) {
+      const next = blocks[i + 1];
+      if (clampedLine < next.startLine) {
+        const span = Math.max(1, next.startLine - curEndExcl);
+        const frac = clampUnitInterval((clampedLine - curEndExcl) / span);
+        const target = cur.bottom + (next.top - cur.bottom) * frac;
+        return Math.max(0, Math.min(Math.round(previewMaxScrollTop), Math.round(target)));
+      }
+    }
+  }
+
+  return Math.round(previewMaxScrollTop);
+}
+
+function computeEditorLineForPreviewScrollTop(
+  previewScrollTop,
+  blocks,
+  totalLines,
+  previewMaxScrollTop = 0
+) {
+  const safeTotal = Number.isFinite(totalLines) && totalLines >= 1 ? Math.round(totalLines) : 1;
+  const maxLinePos = safeTotal + 1;
+  if (!Number.isFinite(previewScrollTop) || previewScrollTop <= 1) {
+    return 1;
+  }
+  if (!Array.isArray(blocks) || blocks.length === 0) {
+    if (!Number.isFinite(previewMaxScrollTop) || previewMaxScrollTop <= 0) {
+      return 1;
+    }
+    const ratio = clampUnitInterval(previewScrollTop / previewMaxScrollTop);
+    return 1 + (maxLinePos - 1) * ratio;
+  }
+
+  const first = blocks[0];
+  if (previewScrollTop <= first.top) {
+    if (first.top <= 0) {
+      return Math.min(maxLinePos, Math.max(1, first.startLine));
+    }
+    const frac = clampUnitInterval(previewScrollTop / first.top);
+    const line = 1 + (Math.max(1, first.startLine) - 1) * frac;
+    return Math.min(maxLinePos, Math.max(1, line));
+  }
+
+  for (let i = 0; i < blocks.length; i += 1) {
+    const cur = blocks[i];
+    const curEndExcl = Math.max(cur.startLine, cur.endLine) + 1;
+    if (previewScrollTop <= cur.bottom) {
+      const height = cur.bottom - cur.top;
+      const lineSpan = Math.max(1, curEndExcl - cur.startLine);
+      const frac = height > 0 ? clampUnitInterval((previewScrollTop - cur.top) / height) : 0;
+      const line = cur.startLine + lineSpan * frac;
+      return Math.min(maxLinePos, Math.max(1, line));
+    }
+    if (i + 1 < blocks.length) {
+      const next = blocks[i + 1];
+      if (previewScrollTop < next.top) {
+        const gap = next.top - cur.bottom;
+        const frac = gap > 0 ? clampUnitInterval((previewScrollTop - cur.bottom) / gap) : 0;
+        const line =
+          next.startLine > curEndExcl
+            ? curEndExcl + (next.startLine - curEndExcl) * frac
+            : curEndExcl;
+        return Math.min(maxLinePos, Math.max(1, line));
+      }
+    }
+  }
+
+  const last = blocks[blocks.length - 1];
+  const lastEndExcl = Math.max(last.startLine, last.endLine) + 1;
+  return Math.min(maxLinePos, Math.max(1, lastEndExcl));
+}
+
+function createScrollSyncGuard(options = {}) {
+  const nowFn = typeof options.nowFn === "function" ? options.nowFn : () => Date.now();
+  const lockMs = Number.isFinite(options.lockMs) && options.lockMs > 0 ? options.lockMs : 180;
+  let activeSource = null;
+  let lockUntilMs = 0;
+  let suppressedUntilMs = 0;
+  const lastProgrammaticTop = { editor: null, preview: null };
+
+  return {
+    suppress(durationMs = 250) {
+      const dur = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 250;
+      suppressedUntilMs = Math.max(suppressedUntilMs, nowFn() + dur);
+    },
+    notifyUserInteract(source) {
+      if (source !== "editor" && source !== "preview") {
+        return;
+      }
+      suppressedUntilMs = 0;
+      if (activeSource && activeSource !== source) {
+        activeSource = null;
+        lockUntilMs = 0;
+        lastProgrammaticTop[source] = null;
+      }
+    },
+    shouldAccept(source, currentScrollTop) {
+      if (source !== "editor" && source !== "preview") {
+        return false;
+      }
+      const now = nowFn();
+      if (now < suppressedUntilMs) {
+        return false;
+      }
+      if (activeSource && activeSource !== source && now < lockUntilMs) {
+        return false;
+      }
+      if (
+        lastProgrammaticTop[source] !== null &&
+        now < lockUntilMs &&
+        Number.isFinite(currentScrollTop) &&
+        Math.abs(currentScrollTop - lastProgrammaticTop[source]) <= 2
+      ) {
+        return false;
+      }
+      return true;
+    },
+    recordSync(source, targetPane, targetScrollTop) {
+      activeSource = source;
+      lockUntilMs = nowFn() + lockMs;
+      if (targetPane === "editor" || targetPane === "preview") {
+        lastProgrammaticTop[targetPane] = Number.isFinite(targetScrollTop) ? targetScrollTop : null;
+      }
+    },
+    reset() {
+      activeSource = null;
+      lockUntilMs = 0;
+      suppressedUntilMs = 0;
+      lastProgrammaticTop.editor = null;
+      lastProgrammaticTop.preview = null;
+    },
+  };
+}
+
+function findPreviewClickJumpLine(event, options = {}) {
+  if (!event || event.defaultPrevented) {
+    return null;
+  }
+  const isModified = Boolean(event.ctrlKey || event.metaKey || event.shiftKey || event.altKey);
+  const isPrimaryButton = event.button === undefined || event.button === 0;
+  if (!isPrimaryButton || isModified) {
+    return null;
+  }
+  const selection = options.selection;
+  if (selection) {
+    if (typeof selection.isCollapsed === "boolean" && !selection.isCollapsed) {
+      return null;
+    }
+    if (typeof selection.toString === "function" && selection.toString().length > 0) {
+      return null;
+    }
+  }
+  const rawTarget = event.target;
+  const el =
+    rawTarget && typeof rawTarget.closest === "function"
+      ? rawTarget
+      : rawTarget && rawTarget.parentElement;
+  if (!el || typeof el.closest !== "function") {
+    return null;
+  }
+  if (options.requireSplit !== false && !el.closest(".tt-workspace-split")) {
+    return null;
+  }
+  if (el.closest("a, button, input, textarea, select, label, summary, [data-preview-expand-all]")) {
+    return null;
+  }
+  const sourceBlock = el.closest(".tt-md-preview [data-source-line]");
+  if (!sourceBlock || typeof sourceBlock.getAttribute !== "function") {
+    return null;
+  }
+  const parsed = Number.parseInt(sourceBlock.getAttribute("data-source-line") || "", 10);
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : null;
+}
 
 function updateThemeColorMeta(theme) {
   if (typeof document === "undefined") {
@@ -177,6 +445,9 @@ function normalizeDisplaySettings(raw) {
     ? raw.mobileToolbarPosition
     : "top";
   const showInvisibles = Boolean(raw && raw.showInvisibles === true);
+  const sidebarCollapsed = Boolean(raw && raw.sidebarCollapsed === true);
+  const splitRatioPercent = clampSplitRatioPercent(raw && raw.splitRatioPercent);
+  const scrollSyncEnabled = !(raw && raw.scrollSyncEnabled === false);
   return {
     theme,
     fontSize,
@@ -191,6 +462,9 @@ function normalizeDisplaySettings(raw) {
     extQuickBarMode,
     mobileToolbarPosition,
     showInvisibles,
+    sidebarCollapsed,
+    splitRatioPercent,
+    scrollSyncEnabled,
   };
 }
 
@@ -211,6 +485,11 @@ function applyDisplaySettingsToDom(settings) {
   document.documentElement.dataset.layoutDensity = normalized.layoutDensity;
   document.documentElement.dataset.mobileToolbar = normalized.mobileToolbarPosition;
   document.documentElement.dataset.showInvisibles = normalized.showInvisibles ? "true" : "false";
+  document.documentElement.dataset.sidebarCollapsed = normalized.sidebarCollapsed ? "true" : "false";
+  document.documentElement.dataset.scrollSync = normalized.scrollSyncEnabled ? "true" : "false";
+  if (document.documentElement.style && typeof document.documentElement.style.setProperty === "function") {
+    document.documentElement.style.setProperty("--tt-split-ratio", String(normalized.splitRatioPercent));
+  }
   updateThemeColorMeta(normalized.theme);
 }
 
@@ -288,6 +567,9 @@ function scrollPreviewToAnchorById(targetId, options = {}) {
   };
   const scrollToHeading = (node) => {
     if (node && typeof node.scrollIntoView === "function") {
+      if (options.suppressScrollSync && previewScrollSyncGuard) {
+        previewScrollSyncGuard.suppress(250);
+      }
       node.scrollIntoView({ block: "start" });
     }
   };
@@ -422,6 +704,189 @@ function handlePreviewAnchorClick(event) {
     updateHash: true,
     clickExpandFallback: true,
   });
+}
+
+function handlePreviewBlockClick(event) {
+  const selection =
+    typeof window !== "undefined" && typeof window.getSelection === "function"
+      ? window.getSelection()
+      : null;
+  const lineNo = findPreviewClickJumpLine(event, { selection, requireSplit: true });
+  if (lineNo === null) {
+    return;
+  }
+  const editor = typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
+  if (editor && typeof editor.jumpToSourceLine === "function") {
+    editor.jumpToSourceLine(lineNo, true);
+  }
+}
+
+const previewScrollSyncGuard = createScrollSyncGuard();
+let editorToPreviewRafId = 0;
+let previewToEditorRafId = 0;
+
+function isSplitScrollSyncActive() {
+  if (typeof document === "undefined" || typeof window === "undefined") {
+    return false;
+  }
+  const rootEl = document.documentElement;
+  if (!rootEl) {
+    return false;
+  }
+  if (rootEl.dataset.scrollSync === "false" || rootEl.dataset.splitDragging === "true") {
+    return false;
+  }
+  if (window.innerWidth < 900) {
+    return false;
+  }
+  const workspace = document.querySelector(".tt-workspace-split");
+  if (!workspace || workspace.offsetParent === null) {
+    return false;
+  }
+  const previewPane = workspace.querySelector(".tt-preview-pane");
+  return Boolean(previewPane && previewPane.offsetParent !== null);
+}
+
+function collectPreviewSourceBlocks(previewPane) {
+  if (!previewPane || typeof previewPane.querySelectorAll !== "function") {
+    return [];
+  }
+  const paneRect = previewPane.getBoundingClientRect();
+  const baseScrollTop = previewPane.scrollTop || 0;
+  const nodes = previewPane.querySelectorAll(".tt-md-preview [data-source-line]");
+  const blocks = [];
+  for (const node of nodes) {
+    const startLine = Number.parseInt(node.getAttribute("data-source-line") || "", 10);
+    if (!Number.isFinite(startLine) || startLine < 1) {
+      continue;
+    }
+    const rawEnd = Number.parseInt(node.getAttribute("data-source-line-end") || "", 10);
+    const endLine = Number.isFinite(rawEnd) && rawEnd >= startLine ? rawEnd : startLine;
+    const rect = node.getBoundingClientRect();
+    const top = Math.max(0, rect.top - paneRect.top + baseScrollTop);
+    const bottom = Math.max(top, rect.bottom - paneRect.top + baseScrollTop);
+    blocks.push({ startLine, endLine, top, bottom });
+  }
+  return blocks;
+}
+
+function scheduleEditorToPreviewScrollSync() {
+  if (!isSplitScrollSyncActive()) {
+    return;
+  }
+  const runSync = () => {
+    editorToPreviewRafId = 0;
+    if (!isSplitScrollSyncActive()) {
+      return;
+    }
+    const editor = typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
+    if (!editor || typeof editor.getTopVisibleLineInfo !== "function") {
+      return;
+    }
+    const info = editor.getTopVisibleLineInfo();
+    if (!info) {
+      return;
+    }
+    if (!previewScrollSyncGuard.shouldAccept("editor", info.scrollTop)) {
+      return;
+    }
+    const previewPane = document.querySelector(".tt-workspace-split .tt-preview-pane");
+    if (!previewPane) {
+      return;
+    }
+    const previewMaxScroll = Math.max(0, previewPane.scrollHeight - previewPane.clientHeight);
+    const blocks = collectPreviewSourceBlocks(previewPane);
+    const targetTop = computePreviewScrollTopForEditorLine(
+      info.line,
+      blocks,
+      previewMaxScroll,
+      info.scrollRatio
+    );
+    if (Math.abs(previewPane.scrollTop - targetTop) > 1) {
+      previewScrollSyncGuard.recordSync("editor", "preview", targetTop);
+      previewPane.scrollTop = targetTop;
+    }
+  };
+  if (editorToPreviewRafId) {
+    return;
+  }
+  if (typeof requestAnimationFrame === "function") {
+    editorToPreviewRafId = requestAnimationFrame(runSync);
+  } else {
+    runSync();
+  }
+}
+
+function schedulePreviewToEditorScrollSync(previewPane) {
+  if (!previewPane || !isSplitScrollSyncActive()) {
+    return;
+  }
+  const runSync = () => {
+    previewToEditorRafId = 0;
+    if (!previewPane.isConnected || !isSplitScrollSyncActive()) {
+      return;
+    }
+    if (!previewScrollSyncGuard.shouldAccept("preview", previewPane.scrollTop)) {
+      return;
+    }
+    const editor = typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
+    if (
+      !editor ||
+      typeof editor.getTopVisibleLineInfo !== "function" ||
+      typeof editor.scrollToFractionalLine !== "function"
+    ) {
+      return;
+    }
+    const info = editor.getTopVisibleLineInfo();
+    if (!info) {
+      return;
+    }
+    const previewMaxScroll = Math.max(0, previewPane.scrollHeight - previewPane.clientHeight);
+    const blocks = collectPreviewSourceBlocks(previewPane);
+    const targetLine = computeEditorLineForPreviewScrollTop(
+      previewPane.scrollTop,
+      blocks,
+      info.totalLines,
+      previewMaxScroll
+    );
+    const appliedTop = editor.scrollToFractionalLine(targetLine);
+    if (appliedTop !== null) {
+      previewScrollSyncGuard.recordSync("preview", "editor", appliedTop);
+    }
+  };
+  if (previewToEditorRafId) {
+    return;
+  }
+  if (typeof requestAnimationFrame === "function") {
+    previewToEditorRafId = requestAnimationFrame(runSync);
+  } else {
+    runSync();
+  }
+}
+
+function applySplitRatioVisual(resizerEl, ratio) {
+  const clamped = clampSplitRatioPercent(ratio);
+  if (
+    typeof document !== "undefined" &&
+    document.documentElement &&
+    document.documentElement.style &&
+    typeof document.documentElement.style.setProperty === "function"
+  ) {
+    document.documentElement.style.setProperty("--tt-split-ratio", String(clamped));
+  }
+  if (resizerEl && typeof resizerEl.setAttribute === "function") {
+    resizerEl.setAttribute("aria-valuenow", String(clamped));
+    resizerEl.setAttribute("aria-valuetext", `${clamped}%`);
+  }
+  return clamped;
+}
+
+function emitSplitRatioChanged(ratio) {
+  const clamped = clampSplitRatioPercent(ratio);
+  const editor = typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
+  if (editor && typeof editor.emit === "function") {
+    editor.emit({ type: "splitRatioChanged", ratio: clamped });
+  }
 }
 
 function handleDocumentListLinkClick(event) {
@@ -655,6 +1120,184 @@ function initMobileViewportAndFocusBridge() {
     // Support smooth in-preview anchor jumps, automatically expanding truncated >250-block
     // previews when the target heading has not yet been rendered into the DOM.
     document.addEventListener("click", handlePreviewAnchorClick, false);
+    // Support Split-mode preview click-to-jump to the corresponding source line in CodeMirror.
+    document.addEventListener("click", handlePreviewBlockClick, false);
+
+    // Bidirectional Split-pane scroll sync: listen to .tt-preview-pane scroll in capture phase
+    // (scroll does not bubble) and direct user interactions for instant driver handoff.
+    document.addEventListener(
+      "scroll",
+      (event) => {
+        const target = event.target;
+        if (target && target.classList && target.classList.contains("tt-preview-pane")) {
+          schedulePreviewToEditorScrollSync(target);
+        }
+      },
+      { capture: true, passive: true }
+    );
+
+    const onPreviewUserInteract = (event) => {
+      const target = event.target;
+      const el =
+        target && typeof target.closest === "function"
+          ? target
+          : target && target.parentElement;
+      if (el && typeof el.closest === "function" && el.closest(".tt-preview-pane")) {
+        previewScrollSyncGuard.notifyUserInteract("preview");
+      }
+    };
+    document.addEventListener("wheel", onPreviewUserInteract, { passive: true });
+    document.addEventListener("touchstart", onPreviewUserInteract, { passive: true });
+    document.addEventListener("pointerdown", onPreviewUserInteract, { passive: true });
+
+    // Split-pane drag resize, double-click 50:50 reset, and keyboard Arrow/Home/End/Enter/0 control.
+    let activeSplitDrag = null;
+
+    const finishSplitDrag = (commit) => {
+      if (!activeSplitDrag) {
+        return;
+      }
+      const drag = activeSplitDrag;
+      activeSplitDrag = null;
+      if (typeof window !== "undefined") {
+        window.removeEventListener("pointermove", drag.onMove);
+        window.removeEventListener("pointerup", drag.onUp);
+        window.removeEventListener("pointercancel", drag.onCancel);
+      }
+      if (document.documentElement) {
+        delete document.documentElement.dataset.splitDragging;
+      }
+      previewScrollSyncGuard.suppress(150);
+      if (
+        drag.resizer &&
+        typeof drag.resizer.releasePointerCapture === "function" &&
+        drag.pointerId !== undefined
+      ) {
+        try {
+          drag.resizer.releasePointerCapture(drag.pointerId);
+        } catch (_capErr) {
+          // Ignore if capture was already released
+        }
+      }
+      if (commit) {
+        applySplitRatioVisual(drag.resizer, drag.currentRatio);
+        emitSplitRatioChanged(drag.currentRatio);
+      } else {
+        applySplitRatioVisual(drag.resizer, drag.initialRatio);
+      }
+    };
+
+    document.addEventListener("pointerdown", (event) => {
+      if (event.button !== undefined && event.button !== 0) {
+        return;
+      }
+      const rawTarget = event.target;
+      const resizer =
+        rawTarget && typeof rawTarget.closest === "function"
+          ? rawTarget.closest('[data-split-resizer="true"]')
+          : null;
+      if (!resizer || typeof window === "undefined" || window.innerWidth < 900) {
+        return;
+      }
+      const workspace = resizer.closest(".tt-workspace-split");
+      if (!workspace) {
+        return;
+      }
+      const cmPane = workspace.querySelector(".tt-cm-pane");
+      const previewPane = workspace.querySelector(".tt-preview-pane");
+      if (!cmPane || !previewPane) {
+        return;
+      }
+      const cmRect = cmPane.getBoundingClientRect();
+      const previewRect = previewPane.getBoundingClientRect();
+      if (previewRect.right - cmRect.left <= 0) {
+        return;
+      }
+      event.preventDefault();
+      if (typeof resizer.focus === "function") {
+        try {
+          resizer.focus({ preventScroll: true });
+        } catch (_focusErr) {
+          resizer.focus();
+        }
+      }
+      finishSplitDrag(false);
+      const initialRatio = clampSplitRatioPercent(resizer.getAttribute("aria-valuenow"));
+      const dragState = {
+        resizer,
+        pointerId: event.pointerId,
+        leftPx: cmRect.left,
+        rightPx: previewRect.right,
+        initialRatio,
+        currentRatio: initialRatio,
+        onMove: null,
+        onUp: null,
+        onCancel: null,
+      };
+      dragState.onMove = (moveEvt) => {
+        if (dragState.pointerId !== undefined && moveEvt.pointerId !== dragState.pointerId) {
+          return;
+        }
+        const nextRatio = computeSplitRatioFromPointer(
+          moveEvt.clientX,
+          dragState.leftPx,
+          dragState.rightPx
+        );
+        if (nextRatio !== null && nextRatio !== dragState.currentRatio) {
+          dragState.currentRatio = nextRatio;
+          applySplitRatioVisual(dragState.resizer, nextRatio);
+        }
+      };
+      dragState.onUp = (upEvt) => {
+        if (dragState.pointerId !== undefined && upEvt.pointerId !== dragState.pointerId) {
+          return;
+        }
+        finishSplitDrag(true);
+      };
+      dragState.onCancel = (cancelEvt) => {
+        if (dragState.pointerId !== undefined && cancelEvt.pointerId !== dragState.pointerId) {
+          return;
+        }
+        finishSplitDrag(false);
+      };
+      activeSplitDrag = dragState;
+      if (document.documentElement) {
+        document.documentElement.dataset.splitDragging = "true";
+      }
+      if (typeof resizer.setPointerCapture === "function" && event.pointerId !== undefined) {
+        try {
+          resizer.setPointerCapture(event.pointerId);
+        } catch (_capErr) {
+          // Ignore pointer capture errors on synthetic events
+        }
+      }
+      window.addEventListener("pointermove", dragState.onMove);
+      window.addEventListener("pointerup", dragState.onUp);
+      window.addEventListener("pointercancel", dragState.onCancel);
+    });
+
+    document.addEventListener("dblclick", (event) => {
+      const rawTarget = event.target;
+      const resizer =
+        rawTarget && typeof rawTarget.closest === "function"
+          ? rawTarget.closest('[data-split-resizer="true"]')
+          : null;
+      if (!resizer) {
+        return;
+      }
+      event.preventDefault();
+      if (typeof resizer.focus === "function") {
+        try {
+          resizer.focus({ preventScroll: true });
+        } catch (_focusErr) {
+          resizer.focus();
+        }
+      }
+      finishSplitDrag(false);
+      previewScrollSyncGuard.suppress(150);
+      applySplitRatioVisual(resizer, DEFAULT_SPLIT_RATIO_PERCENT);
+      emitSplitRatioChanged(DEFAULT_SPLIT_RATIO_PERCENT);
+    });
 
     // Modal Escape close, Tab focus trap, and Command Palette Arrow/Enter keyboard navigation
     const FOCUSABLE_SELECTOR = [
@@ -713,6 +1356,29 @@ function initMobileViewportAndFocusBridge() {
     document.addEventListener("keydown", (event) => {
       if (event.isComposing || event.keyCode === 229) {
         return;
+      }
+      const keyTarget = event.target;
+      if (
+        keyTarget &&
+        typeof keyTarget.closest === "function" &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !event.shiftKey
+      ) {
+        const resizer = keyTarget.closest('[data-split-resizer="true"]');
+        if (resizer) {
+          const curRatio = clampSplitRatioPercent(resizer.getAttribute("aria-valuenow"));
+          const nextRatio = computeKeyboardSplitRatio(curRatio, event.key);
+          if (nextRatio !== null) {
+            event.preventDefault();
+            event.stopPropagation();
+            previewScrollSyncGuard.suppress(150);
+            applySplitRatioVisual(resizer, nextRatio);
+            emitSplitRatioChanged(nextRatio);
+            return;
+          }
+        }
       }
       if (event.key === "Escape" && shouldDismissToastOnEscape(event, document)) {
         const toastCloseBtn = document.querySelector('.tt-toast [data-toast-close="true"]:not(:disabled)');
@@ -3906,7 +4572,11 @@ globalThis.__tamatsuzuraPreviewBridge = {
     scrollPreviewToAnchorById(targetId, {
       updateHash: false,
       clickExpandFallback: false,
+      suppressScrollSync: true,
     }),
+  onEditorScroll: () => scheduleEditorToPreviewScrollSync(),
+  onEditorUserInteract: () => previewScrollSyncGuard.notifyUserInteract("editor"),
+  suppressScrollSync: (durationMs) => previewScrollSyncGuard.suppress(durationMs),
 };
 
 export {
@@ -3917,7 +4587,10 @@ export {
   CURSOR_POSITIONS_STORE,
   DB_NAME,
   DB_VERSION,
+  DEFAULT_SPLIT_RATIO_PERCENT,
   DRAFTS_STORE,
+  MAX_SPLIT_RATIO_PERCENT,
+  MIN_SPLIT_RATIO_PERCENT,
   MIN_TOAST_RESUME_MS,
   PENDING_SAVES_STORE,
   SHELL_CACHE_PREFIX,
@@ -3930,9 +4603,16 @@ export {
   USER_EXT_PREFS_STORE,
   applyDisplaySettingsToDom,
   checkServiceWorkerUpdateObject,
+  clampSplitRatioPercent,
   classifyDocumentLinkClick,
   compositeDocKey,
+  computeEditorLineForPreviewScrollTop,
+  computeKeyboardSplitRatio,
+  computePreviewScrollTopForEditorLine,
+  computeSplitRatioFromPointer,
+  createScrollSyncGuard,
   extractPreviewAnchorTargetId,
+  findPreviewClickJumpLine,
   handleDocumentListLinkClick,
   handlePreviewAnchorClick,
   normalizeCompositeStoreRecord,

@@ -1619,6 +1619,22 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ 集中モード解除ボタンの aria-label / title
     , shortcutLabelToggleZenMode :: !Text
       -- ^ ショートカット一覧モーダル用の集中モード切替操作名
+    , actionCollapseSidebar      :: !Text
+      -- ^ デスクトップサイドバーを折りたたむボタンの aria-label / title
+    , actionExpandSidebar        :: !Text
+      -- ^ デスクトップサイドバーを展開するボタンの aria-label / title
+    , actionSidebarShort         :: !Text
+      -- ^ デスクトップサイドバー開閉ボタンの簡潔ラベル
+    , displayScrollSyncLabel     :: !Text
+      -- ^ 表示設定バーの分割スクロール同期ラベル
+    , actionScrollSyncShort      :: !Text
+      -- ^ 分割モードツールバーのスクロール同期トグル簡潔ラベル
+    , actionScrollSyncAria       :: !Text
+      -- ^ スクロール同期トグルの aria-label / title
+    , splitResizerAriaLabel      :: !Text
+      -- ^ 分割ペインリサイズハンドルの aria-label
+    , splitResizerTitle          :: !Text
+      -- ^ 分割ペインリサイズハンドルのツールチップ
     } deriving (Eq, Show)
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -2398,6 +2414,14 @@ jaMessages = UiMessages
         , actionExitZenModeCompact   = "集中解除"
         , actionExitZenModeAria      = "集中モードを解除"
         , shortcutLabelToggleZenMode = "集中（Zen）モードの切替"
+        , actionCollapseSidebar      = "サイドバーを折りたたむ"
+        , actionExpandSidebar        = "サイドバーを展開"
+        , actionSidebarShort         = "サイドバー"
+        , displayScrollSyncLabel     = "スクロール同期"
+        , actionScrollSyncShort      = "同期"
+        , actionScrollSyncAria       = "エディタとプレビューのスクロール同期"
+        , splitResizerAriaLabel      = "エディタとプレビューの分割比率調整"
+        , splitResizerTitle          = "ドラッグで幅調整・ダブルクリックで 50:50 にリセット"
         }
     }
 

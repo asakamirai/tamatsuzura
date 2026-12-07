@@ -35,6 +35,10 @@ module TamaTsuzura.Client.OfflineSync
     , MobileToolbarPosition(..)
     , DisplaySettings(..)
     , defaultDisplaySettings
+    , minSplitRatioPercent
+    , maxSplitRatioPercent
+    , defaultSplitRatioPercent
+    , clampSplitRatioPercent
     , UserExtensionPrefs(..)
     , sanitizeWritingGoalsMap
     , upsertWritingGoal
@@ -773,7 +777,23 @@ instance FromJSON EditorContentWidth where
         "readable" -> pure ContentWidthReadable
         _          -> pure ContentWidthFull
 
--- | ブラウザ単位で永続化する表示設定 (テーマ・文字サイズ・書体・行間・本文幅・行番号・折り返し・タイプライタースクロール・レイアウト密度・補助バー開閉・拡張クイックバー表示・スマホ操作バー配置・不可視文字可視化)。
+-- | 分割ペイン幅比率 (%) の最小値。
+minSplitRatioPercent :: Int
+minSplitRatioPercent = 20
+
+-- | 分割ペイン幅比率 (%) の最大値。
+maxSplitRatioPercent :: Int
+maxSplitRatioPercent = 80
+
+-- | 分割ペイン幅比率 (%) の既定値 (50:50)。
+defaultSplitRatioPercent :: Int
+defaultSplitRatioPercent = 50
+
+-- | 分割ペイン幅比率 (%) を安全範囲 (@20..80@) へクランプする。
+clampSplitRatioPercent :: Int -> Int
+clampSplitRatioPercent = min maxSplitRatioPercent . max minSplitRatioPercent
+
+-- | ブラウザ単位で永続化する表示設定 (テーマ・文字サイズ・書体・行間・本文幅・行番号・折り返し・タイプライタースクロール・レイアウト密度・補助バー開閉・拡張クイックバー表示・スマホ操作バー配置・不可視文字可視化・PC サイドバー折りたたみ・分割ペイン比率・スクロール同期)。
 data DisplaySettings = DisplaySettings
     { theme                 :: !ThemeMode
       -- ^ 配色テーマ
@@ -801,9 +821,15 @@ data DisplaySettings = DisplaySettings
       -- ^ スマートフォン狭幅向けエディタ操作バーの配置 (上部／下部・右手／下部・左手)
     , showInvisibles        :: !Bool
       -- ^ エディタ内の不可視文字（全角・半角スペース・タブ・行末空白・改行）を可視化するか
+    , sidebarCollapsed      :: !Bool
+      -- ^ デスクトップ広幅 (@>= 900px@) で文書一覧サイドバーを折りたたんでいるか (既定 'False')
+    , splitRatioPercent     :: !Int
+      -- ^ 分割表示時のエディタペイン幅比率 (@20..80@、既定 @50@)
+    , scrollSyncEnabled     :: !Bool
+      -- ^ 分割表示時のエディタ↔プレビュー双方向スクロール同期を有効にするか (既定 'True')
     } deriving (Eq, Show)
 
--- | 既定の表示設定 (システム追従・標準文字サイズ・等幅・標準行間・全幅・行番号表示・折り返しON・タイプライターOFF・自動レイアウト密度・補助バー展開・拡張クイックバー自動・操作バー上部・不可視文字非表示)。
+-- | 既定の表示設定 (システム追従・標準文字サイズ・等幅・標準行間・全幅・行番号表示・折り返しON・タイプライターOFF・自動レイアウト密度・補助バー展開・拡張クイックバー自動・操作バー上部・不可視文字非表示・サイドバー展開・分割比率 50%・スクロール同期ON)。
 defaultDisplaySettings :: DisplaySettings
 defaultDisplaySettings = DisplaySettings
     { theme                 = ThemeSystem
@@ -819,6 +845,9 @@ defaultDisplaySettings = DisplaySettings
     , extQuickBarMode       = ExtQuickBarAuto
     , mobileToolbarPosition = ToolbarTop
     , showInvisibles        = False
+    , sidebarCollapsed      = False
+    , splitRatioPercent     = defaultSplitRatioPercent
+    , scrollSyncEnabled     = True
     }
 
 instance ToJSON DisplaySettings where
@@ -836,6 +865,9 @@ instance ToJSON DisplaySettings where
         , "extQuickBarMode"       Aeson..= ds.extQuickBarMode
         , "mobileToolbarPosition" Aeson..= ds.mobileToolbarPosition
         , "showInvisibles"        Aeson..= ds.showInvisibles
+        , "sidebarCollapsed"      Aeson..= ds.sidebarCollapsed
+        , "splitRatioPercent"     Aeson..= clampSplitRatioPercent ds.splitRatioPercent
+        , "scrollSyncEnabled"     Aeson..= ds.scrollSyncEnabled
         ]
 
 instance FromJSON DisplaySettings where
@@ -854,6 +886,9 @@ instance FromJSON DisplaySettings where
             <*> obj Aeson..:? "extQuickBarMode"       Aeson..!= ExtQuickBarAuto
             <*> obj Aeson..:? "mobileToolbarPosition" Aeson..!= ToolbarTop
             <*> obj Aeson..:? "showInvisibles"        Aeson..!= False
+            <*> obj Aeson..:? "sidebarCollapsed"      Aeson..!= False
+            <*> (clampSplitRatioPercent <$> (obj Aeson..:? "splitRatioPercent" Aeson..!= defaultSplitRatioPercent))
+            <*> obj Aeson..:? "scrollSyncEnabled"     Aeson..!= True
 
 -- | 'DisplaySettings' を JSON 文字列へエンコードする。
 encodeDisplaySettingsJson :: DisplaySettings -> Text
@@ -1897,7 +1932,7 @@ foreign import javascript unsafe
     jsGetTimezoneOffsetMinutes :: IO Int
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false })"
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true })"
     jsLoadDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe

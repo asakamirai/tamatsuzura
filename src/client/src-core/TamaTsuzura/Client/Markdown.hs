@@ -28,6 +28,8 @@ module TamaTsuzura.Client.Markdown
     , normalizeAnchorHref
     , renderMarkdownBlocks
     , renderMarkdownBlocksWithCodeCopy
+    , renderLocatedMarkdownBlocks
+    , renderLocatedMarkdownBlocksWithCodeCopy
     , renderMarkdownView
       -- * スタンドアロン HTML / 小説サイト向け AST シリアライザ
     , HtmlBoutenStyle(..)
@@ -1744,9 +1746,45 @@ renderMarkdownBlocksWithCodeCopy ::
 renderMarkdownBlocksWithCodeCopy mCopyCfg blocks =
     H.div_ [ HP.class_ "tt-md-preview" ] (fst (renderBlocksWithSlugs mCopyCfg Set.empty blocks))
 
+-- | ソース行範囲付きブロック AST を安全な Miso 'View' ツリーへレンダリングする。
+-- 各トップレベルブロックのルート要素へ @data-source-line@ / @data-source-line-end@ を付与する。
+renderLocatedMarkdownBlocks :: [LocatedMarkdownBlock] -> View context props model action
+renderLocatedMarkdownBlocks = renderLocatedMarkdownBlocksWithCodeCopy Nothing
+
+-- | コードブロックコピー設定を指定し、ソース行範囲 (@data-source-line@ / @data-source-line-end@) 付きで
+-- Markdown ブロック AST を描画する。M48 の分割ペイン双方向スクロール同期・クリックジャンプで利用する。
+renderLocatedMarkdownBlocksWithCodeCopy ::
+       Maybe (CodeBlockCopyConfig action)
+    -> [LocatedMarkdownBlock]
+    -> View context props model action
+renderLocatedMarkdownBlocksWithCodeCopy mCopyCfg locatedBlocks =
+    H.div_ [ HP.class_ "tt-md-preview" ] (fst (renderLocatedBlocksWithSlugs mCopyCfg Set.empty locatedBlocks))
+
 -- | Markdown テキストを直接安全な Miso 'View' へレンダリングする。
 renderMarkdownView :: Text -> View context props model action
 renderMarkdownView = renderMarkdownBlocks . parseMarkdown
+
+sourceLineAttrs :: Int -> Int -> [Attribute model action]
+sourceLineAttrs startLn endLn =
+    let safeStart :: Int
+        safeStart = max 1 startLn
+
+        safeEnd :: Int
+        safeEnd = max safeStart endLn
+    in  [ MP.textProp "data-source-line" (ms (Txt.pack (show safeStart)))
+        , MP.textProp "data-source-line-end" (ms (Txt.pack (show safeEnd)))
+        ]
+
+renderLocatedBlocksWithSlugs ::
+       Maybe (CodeBlockCopyConfig action)
+    -> Set Text
+    -> [LocatedMarkdownBlock]
+    -> ([View context props model action], Set Text)
+renderLocatedBlocksWithSlugs _ used [] = ([], used)
+renderLocatedBlocksWithSlugs mCopyCfg used (lb : lbs) =
+    let (v, used1) = renderBlockWithSlugs mCopyCfg (sourceLineAttrs lb.startLine lb.endLine) used lb.block
+        (vs, used2) = renderLocatedBlocksWithSlugs mCopyCfg used1 lbs
+    in  (v : vs, used2)
 
 renderBlocksWithSlugs ::
        Maybe (CodeBlockCopyConfig action)
@@ -1755,38 +1793,40 @@ renderBlocksWithSlugs ::
     -> ([View context props model action], Set Text)
 renderBlocksWithSlugs _ used [] = ([], used)
 renderBlocksWithSlugs mCopyCfg used (b : bs) =
-    let (v, used1) = renderBlockWithSlugs mCopyCfg used b
+    let (v, used1) = renderBlockWithSlugs mCopyCfg [] used b
         (vs, used2) = renderBlocksWithSlugs mCopyCfg used1 bs
     in  (v : vs, used2)
 
 renderBlockWithSlugs ::
+       forall context props model action.
        Maybe (CodeBlockCopyConfig action)
+    -> [Attribute model action]
     -> Set Text
     -> MarkdownBlock
     -> (View context props model action, Set Text)
-renderBlockWithSlugs _ used (MdHeading level inlines) =
+renderBlockWithSlugs _ extraAttrs used (MdHeading level inlines) =
     let (uniqueSlug, nextUsed) = assignUniqueSlug used (inlinesPlainText inlines)
 
-        idAttr :: [Attribute model action]
-        idAttr = [ HP.id_ (ms (toHeadingAnchorId uniqueSlug)) ]
+        headingAttrs :: [Attribute model action]
+        headingAttrs = HP.id_ (ms (toHeadingAnchorId uniqueSlug)) : extraAttrs
 
         children :: [View context props model action]
         children = map renderInline inlines
 
         viewNode :: View context props model action
         viewNode = case level of
-            1 -> H.h1_ idAttr children
-            2 -> H.h2_ idAttr children
-            3 -> H.h3_ idAttr children
-            4 -> H.h4_ idAttr children
-            5 -> H.h5_ idAttr children
-            _ -> H.h6_ idAttr children
+            1 -> H.h1_ headingAttrs children
+            2 -> H.h2_ headingAttrs children
+            3 -> H.h3_ headingAttrs children
+            4 -> H.h4_ headingAttrs children
+            5 -> H.h5_ headingAttrs children
+            _ -> H.h6_ headingAttrs children
     in  (viewNode, nextUsed)
-renderBlockWithSlugs mCopyCfg used (MdBlockQuote innerBlocks) =
+renderBlockWithSlugs mCopyCfg extraAttrs used (MdBlockQuote innerBlocks) =
     let (innerViews, nextUsed) = renderBlocksWithSlugs mCopyCfg used innerBlocks
-    in  (H.blockquote_ [ HP.class_ "tt-md-quote" ] innerViews, nextUsed)
-renderBlockWithSlugs mCopyCfg used other =
-    (renderBlock mCopyCfg other, used)
+    in  (H.blockquote_ (HP.class_ "tt-md-quote" : extraAttrs) innerViews, nextUsed)
+renderBlockWithSlugs mCopyCfg extraAttrs used other =
+    (renderBlock mCopyCfg extraAttrs other, used)
 
 -- | パース済みインライン AST リストからプレーンな表示テキストを抽出する。
 -- 'TamaTsuzura.Common.Text.stripInlineMarkdownForSlug' と同一の文字列を返し、
@@ -1810,24 +1850,25 @@ inlinesPlainText = Txt.concat . map go
 renderBlock ::
        forall context props model action.
        Maybe (CodeBlockCopyConfig action)
+    -> [Attribute model action]
     -> MarkdownBlock
     -> View context props model action
-renderBlock mCopyCfg (MdHeading level inlines) =
-    fst (renderBlockWithSlugs mCopyCfg Set.empty (MdHeading level inlines))
-renderBlock _ (MdParagraph inlines) =
-    H.p_ [] (map renderInline inlines)
-renderBlock mCopyCfg (MdCodeBlock mLang codeBody) =
+renderBlock mCopyCfg extraAttrs (MdHeading level inlines) =
+    fst (renderBlockWithSlugs mCopyCfg extraAttrs Set.empty (MdHeading level inlines))
+renderBlock _ extraAttrs (MdParagraph inlines) =
+    H.p_ extraAttrs (map renderInline inlines)
+renderBlock mCopyCfg extraAttrs (MdCodeBlock mLang codeBody) =
     let codeAttrs :: [Attribute model action]
         codeAttrs = case mLang of
             Nothing   -> []
             Just lang -> [ HP.class_ (ms ("language-" <> lang)) ]
 
-        preNode :: View context props model action
-        preNode =
-            H.pre_ [ HP.class_ "tt-md-pre" ]
+        preNode :: [Attribute model action] -> View context props model action
+        preNode preAttrs =
+            H.pre_ (HP.class_ "tt-md-pre" : preAttrs)
                 [ H.code_ codeAttrs [ text (ms codeBody) ] ]
     in  case mCopyCfg of
-            Nothing -> preNode
+            Nothing -> preNode extraAttrs
             Just cfg ->
                 let langLabel :: Text
                     langLabel = fromMaybe "" mLang
@@ -1837,7 +1878,7 @@ renderBlock mCopyCfg (MdCodeBlock mLang codeBody) =
                         if isNothing mLang
                             then "tt-md-code-header tt-md-code-header-nolang"
                             else "tt-md-code-header"
-                in  H.div_ [ HP.class_ "tt-md-code-block" ]
+                in  H.div_ (HP.class_ "tt-md-code-block" : extraAttrs)
                         [ H.div_ [ HP.class_ (ms headerClass) ]
                             [ H.span_ [ HP.class_ "tt-md-code-lang" ]
                                 [ text (ms langLabel) ]
@@ -1850,20 +1891,20 @@ renderBlock mCopyCfg (MdCodeBlock mLang codeBody) =
                                 ]
                                 [ text (ms cfg.copyLabel) ]
                             ]
-                        , preNode
+                        , preNode []
                         ]
-renderBlock mCopyCfg (MdBlockQuote innerBlocks) =
-    H.blockquote_ [ HP.class_ "tt-md-quote" ] (map (renderBlock mCopyCfg) innerBlocks)
-renderBlock mCopyCfg (MdUnorderedList items) =
-    H.ul_ [ HP.class_ "tt-md-list" ] (map (renderListItem mCopyCfg) items)
-renderBlock mCopyCfg (MdOrderedList startNum items) =
+renderBlock mCopyCfg extraAttrs (MdBlockQuote innerBlocks) =
+    H.blockquote_ (HP.class_ "tt-md-quote" : extraAttrs) (map (renderBlock mCopyCfg []) innerBlocks)
+renderBlock mCopyCfg extraAttrs (MdUnorderedList items) =
+    H.ul_ (HP.class_ "tt-md-list" : extraAttrs) (map (renderListItem mCopyCfg) items)
+renderBlock mCopyCfg extraAttrs (MdOrderedList startNum items) =
     let listAttrs :: [Attribute model action]
         listAttrs =
-            [ HP.class_ "tt-md-list" ]
+            (HP.class_ "tt-md-list" : extraAttrs)
                 <> [ MP.textProp "start" (ms (Txt.pack (show startNum))) | startNum /= 1 ]
     in  H.ol_ listAttrs (map (renderListItem mCopyCfg) items)
-renderBlock _ (MdTable aligns headers rows) =
-    H.div_ [ HP.class_ "tt-md-table-wrap" ]
+renderBlock _ extraAttrs (MdTable aligns headers rows) =
+    H.div_ (HP.class_ "tt-md-table-wrap" : extraAttrs)
         [ H.table_ [ HP.class_ "tt-md-table" ]
             [ H.thead_ []
                 [ H.tr_ [] (zipWith renderHeaderCell paddedAligns headers) ]
@@ -1892,8 +1933,8 @@ renderBlock _ (MdTable aligns headers rows) =
     alignClassAttr AlignLeft    = [ HP.class_ "tt-md-align-left" ]
     alignClassAttr AlignCenter  = [ HP.class_ "tt-md-align-center" ]
     alignClassAttr AlignRight   = [ HP.class_ "tt-md-align-right" ]
-renderBlock _ MdThematicBreak =
-    H.hr_ [ HP.class_ "tt-md-hr" ]
+renderBlock _ extraAttrs MdThematicBreak =
+    H.hr_ (HP.class_ "tt-md-hr" : extraAttrs)
 
 renderListItem ::
        forall context props model action.
@@ -1905,7 +1946,7 @@ renderListItem mCopyCfg item =
         inlineViews = map renderInline item.content
 
         childViews :: [View context props model action]
-        childViews = map (renderBlock mCopyCfg) item.children
+        childViews = map (renderBlock mCopyCfg []) item.children
     in  case item.taskChecked of
             Nothing ->
                 H.li_ [] (inlineViews <> childViews)

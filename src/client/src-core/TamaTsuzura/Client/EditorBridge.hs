@@ -752,6 +752,8 @@ data EditorEvent
       -- ^ ライブアウトライン開閉ショートカット (@Ctrl+Alt+O@ / @Cmd+Option+O@) が押された
     | EvtToggleZenMode
       -- ^ 集中（Zen）モード切替ショートカット (@Ctrl+Alt+Z@ / @Cmd+Option+Z@) が押された
+    | EvtSplitRatioChanged !Int
+      -- ^ 分割ペイン幅リサイズハンドルで比率 (%) が確定変更された (20〜80 へクランプ)
     | EvtOpenShortcutsHelp
       -- ^ ショートカット一覧ヘルプ起動ショートカット (@Ctrl+/@ / @Cmd+/@) が押された
     | EvtRunExtensionShortcut !ExtensionId !CommandId
@@ -835,6 +837,9 @@ instance FromJSON EditorEvent where
                 pure EvtToggleOutline
             "toggleZenMode" ->
                 pure EvtToggleZenMode
+            "splitRatioChanged" ->
+                EvtSplitRatioChanged
+                    <$> obj Aeson..: "ratio"
             "openShortcutsHelp" ->
                 pure EvtOpenShortcutsHelp
             "runExtensionShortcut" -> do

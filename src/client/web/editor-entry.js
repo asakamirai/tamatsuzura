@@ -882,6 +882,113 @@ class TamaTsuzuraEditorManager {
     }, CURSOR_POS_EMIT_DEBOUNCE_MS);
   }
 
+  getTopVisibleLineInfo() {
+    if (!this.view || !this.view.scrollDOM || this.isApplyingRemote || this.isRestoringPosition) {
+      return null;
+    }
+    const scroller = this.view.scrollDOM;
+    const scrollTop = Math.max(0, scroller.scrollTop);
+    const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    const scrollRatio = maxScroll > 0 ? Math.max(0, Math.min(1, scrollTop / maxScroll)) : 0;
+    const paddingTop =
+      this.view.documentPadding && Number.isFinite(this.view.documentPadding.top)
+        ? this.view.documentPadding.top
+        : 0;
+    const contentY = Math.max(0, scrollTop - paddingTop);
+    try {
+      const block = this.view.lineBlockAtHeight(contentY);
+      const line = this.view.state.doc.lineAt(block.from);
+      const frac =
+        block.height > 0 ? Math.max(0, Math.min(1, (contentY - block.top) / block.height)) : 0;
+      return {
+        line: line.number + frac,
+        totalLines: this.view.state.doc.lines,
+        scrollTop,
+        maxScroll,
+        scrollRatio,
+      };
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  scrollToFractionalLine(fractionalLine) {
+    if (!this.view || !this.view.scrollDOM || !Number.isFinite(fractionalLine)) {
+      return null;
+    }
+    const doc = this.view.state.doc;
+    if (doc.lines <= 0) {
+      return null;
+    }
+    const clamped = Math.max(1, Math.min(doc.lines + 1, fractionalLine));
+    const intLine = Math.max(1, Math.min(doc.lines, Math.floor(clamped)));
+    const frac = Math.max(0, Math.min(1, clamped - intLine));
+    const scroller = this.view.scrollDOM;
+    const paddingTop =
+      this.view.documentPadding && Number.isFinite(this.view.documentPadding.top)
+        ? this.view.documentPadding.top
+        : 0;
+    try {
+      const lineInfo = doc.line(intLine);
+      const block = this.view.lineBlockAt(lineInfo.from);
+      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      const targetTop =
+        clamped <= 1.0001
+          ? 0
+          : Math.max(0, Math.min(maxScroll, Math.round(paddingTop + block.top + block.height * frac)));
+      if (Math.abs(scroller.scrollTop - targetTop) <= 1) {
+        return null;
+      }
+      scroller.scrollTop = targetTop;
+      return Math.round(scroller.scrollTop);
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  jumpToSourceLine(rawLine, shouldFocus) {
+    if (!this.view) {
+      return false;
+    }
+    const numLine = Number(rawLine);
+    if (!Number.isFinite(numLine)) {
+      return false;
+    }
+    if (
+      globalThis.__tamatsuzuraPreviewBridge &&
+      typeof globalThis.__tamatsuzuraPreviewBridge.suppressScrollSync === "function"
+    ) {
+      globalThis.__tamatsuzuraPreviewBridge.suppressScrollSync(250);
+    }
+    const doc = this.view.state.doc;
+    const clampedLine = Math.max(1, Math.min(doc.lines, Math.trunc(numLine)));
+    const lineInfo = doc.line(clampedLine);
+    const pos = lineInfo.from;
+    const effects = [];
+    const folded = foldedRanges(this.view.state);
+    if (folded) {
+      folded.between(pos, pos, (from, to) => {
+        if (from < pos && pos <= to) {
+          effects.push(unfoldEffect.of({ from, to }));
+        }
+      });
+    }
+    effects.push(EditorView.scrollIntoView(pos, { y: "start", yMargin: 24 }));
+    this.cancelPendingRestore();
+    this.view.dispatch({
+      selection: { anchor: pos, head: pos },
+      effects,
+    });
+    // Cancel any typewriter re-centering scheduled synchronously by updateListener
+    // during dispatch so explicit outline / preview click jumps keep y: "start".
+    this.cancelPendingTypewriter();
+    if (shouldFocus && !this.currentReadOnly) {
+      this.view.focus();
+    }
+    this.emitLiveCursorPosition(true);
+    return true;
+  }
+
   detachScrollListeners() {
     if (typeof this.cleanupScrollListeners === "function") {
       try {
@@ -903,6 +1010,12 @@ class TamaTsuzuraEditorManager {
       if (this.isRestoringPosition) {
         this.cancelPendingRestore();
       }
+      if (
+        globalThis.__tamatsuzuraPreviewBridge &&
+        typeof globalThis.__tamatsuzuraPreviewBridge.onEditorUserInteract === "function"
+      ) {
+        globalThis.__tamatsuzuraPreviewBridge.onEditorUserInteract();
+      }
     };
     const onScroll = () => {
       if (this.isApplyingRemote || this.isRestoringPosition || !this.view || !this.currentDocId) {
@@ -910,6 +1023,12 @@ class TamaTsuzuraEditorManager {
       }
       this.hasUserPositionDirty = true;
       this.scheduleCursorPositionEmit();
+      if (
+        globalThis.__tamatsuzuraPreviewBridge &&
+        typeof globalThis.__tamatsuzuraPreviewBridge.onEditorScroll === "function"
+      ) {
+        globalThis.__tamatsuzuraPreviewBridge.onEditorScroll();
+      }
     };
     scroller.addEventListener("scroll", onScroll, { passive: true });
     scroller.addEventListener("wheel", onUserInteract, { passive: true });
@@ -3848,39 +3967,9 @@ class TamaTsuzuraEditorManager {
           unfoldAll(this.view);
         }
         break;
-      case "scrollToLine": {
-        if (!this.view) {
-          break;
-        }
-        const rawLine = Number(cmd.line);
-        if (!Number.isFinite(rawLine)) {
-          break;
-        }
-        const doc = this.view.state.doc;
-        const clampedLine = Math.max(1, Math.min(doc.lines, Math.trunc(rawLine)));
-        const lineInfo = doc.line(clampedLine);
-        const pos = lineInfo.from;
-        const effects = [];
-        const folded = foldedRanges(this.view.state);
-        if (folded) {
-          folded.between(pos, pos, (from, to) => {
-            if (from < pos && pos <= to) {
-              effects.push(unfoldEffect.of({ from, to }));
-            }
-          });
-        }
-        effects.push(EditorView.scrollIntoView(pos, { y: "start", yMargin: 24 }));
-        this.cancelPendingRestore();
-        this.view.dispatch({
-          selection: { anchor: pos, head: pos },
-          effects,
-        });
-        if (cmd.focus && !this.currentReadOnly) {
-          this.view.focus();
-        }
-        this.emitLiveCursorPosition(true);
+      case "scrollToLine":
+        this.jumpToSourceLine(cmd.line, Boolean(cmd.focus));
         break;
-      }
       case "scrollPreviewToAnchor": {
         if (
           typeof cmd.anchorId === "string" &&
@@ -3888,6 +3977,9 @@ class TamaTsuzuraEditorManager {
           globalThis.__tamatsuzuraPreviewBridge &&
           typeof globalThis.__tamatsuzuraPreviewBridge.scrollToAnchor === "function"
         ) {
+          if (typeof globalThis.__tamatsuzuraPreviewBridge.suppressScrollSync === "function") {
+            globalThis.__tamatsuzuraPreviewBridge.suppressScrollSync(250);
+          }
           globalThis.__tamatsuzuraPreviewBridge.scrollToAnchor(cmd.anchorId);
         }
         break;
