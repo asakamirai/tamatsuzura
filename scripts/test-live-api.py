@@ -794,6 +794,172 @@ def _run_authenticated_steps(
 
     run_step(ctx, "Revisions, 2-way compare, rollback & optimistic locks (MT-6/MT-10/MT-20)", test_revisions_and_optimistic_lock)
 
+    # 4b. M51 Pinning, unfoldered filter, and status-aware folder counts (MT-65)
+    def test_m51_pin_folders_unfoldered() -> str:
+        marker = f"m51-{secrets.token_hex(4)}"
+        folder_a = f"{marker}/part1"
+        folder_b = f"{marker}/part2"
+        created_ids: List[str] = []
+        try:
+            r_root = alice.request(
+                "POST",
+                "/api/documents",
+                json_body={
+                    "title": f"ZZZ-{marker}-root",
+                    "body": "ルート未分類文書",
+                    "format": "markdown",
+                    "tags": [marker],
+                },
+                include_csrf=True,
+            )
+            expect_status(r_root, 201, "create M51 root doc")
+            doc_root = r_root.json()
+            created_ids.append(doc_root["id"])
+            expect(doc_root.get("is_pinned") is False, "new doc should default is_pinned=False")
+
+            r_foldered = alice.request(
+                "POST",
+                "/api/documents",
+                json_body={
+                    "title": f"AAA-{marker}-foldered",
+                    "body": "フォルダ配下文書",
+                    "format": "markdown",
+                    "folder": folder_a,
+                    "tags": [marker],
+                },
+                include_csrf=True,
+            )
+            expect_status(r_foldered, 201, "create M51 foldered doc")
+            doc_foldered = r_foldered.json()
+            created_ids.append(doc_foldered["id"])
+
+            r_trash = alice.request(
+                "POST",
+                "/api/documents",
+                json_body={
+                    "title": f"MMM-{marker}-trash",
+                    "body": "ゴミ箱確認用文書",
+                    "format": "plain_text",
+                    "folder": folder_b,
+                    "tags": [marker],
+                },
+                include_csrf=True,
+            )
+            expect_status(r_trash, 201, "create M51 trash candidate")
+            doc_trash = r_trash.json()
+            created_ids.append(doc_trash["id"])
+
+            # Pin doc_root -> preserves revision & updated_at, enforces no-store & user header
+            old_rev = doc_root["revision"]
+            old_upd = doc_root["updated_at"]
+            time.sleep(0.02)
+            pin_resp = alice.request(
+                "PUT",
+                f"/api/documents/{doc_root['id']}/pin",
+                json_body={"is_pinned": True},
+                include_csrf=True,
+            )
+            expect_status(pin_resp, 200, "PUT /api/documents/{id}/pin true")
+            pinned_sum = pin_resp.json()
+            expect(pinned_sum.get("is_pinned") is True, "expected is_pinned=True after pin")
+            expect(pinned_sum.get("revision") == old_rev, "pin must not increment revision")
+            expect(pinned_sum.get("updated_at") == old_upd, "pin must not alter updated_at")
+            expect("no-store" in pin_resp.headers.get("cache-control", "").lower(), "pin response must be Cache-Control: no-store")
+            expect(bool(pin_resp.headers.get("x-tamatsuzura-user-id", "")), "pin response must include X-TamaTsuzura-User-Id")
+
+            # Pinned-first sorting even under title_asc where AAA < ZZZ
+            sorted_list = alice.request(
+                "GET",
+                "/api/documents?" + urllib.parse.urlencode({"tag": marker, "sort": "title_asc"}),
+            )
+            expect_status(sorted_list, 200, "GET pinned-first sorted list")
+            sorted_ids = [d["id"] for d in sorted_list.json()["documents"]]
+            expect(sorted_ids[0] == doc_root["id"], f"pinned doc must sort first under title_asc, got {sorted_ids}")
+
+            # PUT without is_pinned preserves concurrent pin flag
+            upd_no_pin = alice.request(
+                "PUT",
+                f"/api/documents/{doc_root['id']}",
+                json_body={
+                    "title": doc_root["title"],
+                    "body": "ピン保持確認本文",
+                    "format": "markdown",
+                    "folder": None,
+                    "tags": [marker],
+                    "base_revision": old_rev,
+                },
+                include_csrf=True,
+            )
+            expect_status(upd_no_pin, 200, "PUT without is_pinned preserves pin")
+            expect(upd_no_pin.json().get("is_pinned") is True, "PUT omitting is_pinned must preserve is_pinned=True")
+
+            # unfoldered=true excludes foldered doc; combining with folder -> 400 field=unfoldered
+            unf_resp = alice.request(
+                "GET",
+                "/api/documents?" + urllib.parse.urlencode({"tag": marker, "unfoldered": "true"}),
+            )
+            expect_status(unf_resp, 200, "GET /api/documents?unfoldered=true")
+            unf_ids = [d["id"] for d in unf_resp.json()["documents"]]
+            expect(unf_ids == [doc_root["id"]], f"expected only root doc for unfoldered=true, got {unf_ids}")
+
+            bad_combo = alice.request(
+                "GET",
+                "/api/documents?" + urllib.parse.urlencode({"folder": folder_a, "unfoldered": "true"}),
+            )
+            expect_status(bad_combo, 400, "GET folder + unfoldered=true conflict")
+            expect(bad_combo.json().get("field") == "unfoldered", f"expected field=unfoldered, got {bad_combo.json()}")
+
+            # Soft-deleting trashed doc clears pin & blocks subsequent pin with 409 deleted_at
+            pin_before_trash = alice.request(
+                "PUT",
+                f"/api/documents/{doc_trash['id']}/pin",
+                json_body={"is_pinned": True},
+                include_csrf=True,
+            )
+            expect_status(pin_before_trash, 200, "pin before soft-delete")
+            del_trash = alice.request("DELETE", f"/api/documents/{doc_trash['id']}", include_csrf=True)
+            expect_status(del_trash, 200, "soft-delete pinned doc")
+            expect(del_trash.json().get("is_pinned") is False, "soft-delete must clear is_pinned")
+            pin_trashed = alice.request(
+                "PUT",
+                f"/api/documents/{doc_trash['id']}/pin",
+                json_body={"is_pinned": True},
+                include_csrf=True,
+            )
+            expect_status(pin_trashed, 409, "pin trashed doc must return 409")
+            expect(pin_trashed.json().get("field") == "deleted_at", f"expected field=deleted_at, got {pin_trashed.json()}")
+
+            # GET /api/folders?status=active|trashed|all returns folder_counts / root_count / total_count
+            f_active = alice.request("GET", "/api/folders?status=active")
+            expect_status(f_active, 200, "GET /api/folders?status=active")
+            fa = f_active.json()
+            fa_counts = {e["folder"]: e["count"] for e in fa.get("folder_counts", [])}
+            expect(fa_counts.get(folder_a) == 1, f"expected active count 1 for {folder_a}, got {fa_counts}")
+            expect(folder_b not in fa_counts, f"trashed folder {folder_b} must not appear in active folders")
+            expect(fa.get("root_count", -1) >= 1 and fa.get("total_count", -1) >= 2, f"unexpected active totals: {fa}")
+
+            f_trashed = alice.request("GET", "/api/folders?status=trashed")
+            expect_status(f_trashed, 200, "GET /api/folders?status=trashed")
+            ft_counts = {e["folder"]: e["count"] for e in f_trashed.json().get("folder_counts", [])}
+            expect(ft_counts.get(folder_b) == 1, f"expected trashed count 1 for {folder_b}, got {ft_counts}")
+
+            # Owner isolation on PUT /api/documents/{id}/pin
+            if not using_existing_account:
+                bob_pin = bob.request(
+                    "PUT",
+                    f"/api/documents/{doc_root['id']}/pin",
+                    json_body={"is_pinned": False},
+                    include_csrf=True,
+                )
+                expect_status(bob_pin, 404, "other user pin must return 404")
+
+            return "pin 200/409, pinned-first sort, unfoldered=true, folder counts & owner isolation ok"
+        finally:
+            for did in created_ids:
+                cleanup_doc_best_effort(alice, did)
+
+    run_step(ctx, "M51 Pinning, unfoldered filter & folder counts API (MT-65)", test_m51_pin_folders_unfoldered)
+
     # 5. Pagination (>50 docs) & sort orders (MT-12)
     if ctx.skip_pagination:
         skip_step(ctx, "Pagination (>50 docs) & sort order (MT-12)", "--skip-pagination specified")
