@@ -2112,6 +2112,30 @@
 
 ---
 
+### MT-69: 事前圧縮・コンテンツハッシュ `immutable` 配信、SW 差分更新、および Wasm 起動進捗・タイムアウト・自己復旧 UI（M55）
+
+**確認したいこと**: （1）本番ビルド（`scripts/build-client.sh`）で全静的アセットが `esbuild` 一括 minify・12 桁コンテンツハッシュ付与・`.br`/`.gz` 事前圧縮され、Warp および Apache CGI 双方で `Accept-Encoding` に応じた `Content-Encoding: br` / `gzip`・`Vary: Accept-Encoding`・`Cache-Control: public, max-age=31536000, immutable`・正しい MIME（`.wasm` は `application/wasm`）で配信される一方、`index.html`・`sw.js` は無圧縮かつ `Cache-Control: no-cache` を維持すること、（2）`deploy_assets/setup.sh` が Node.js 非依存の純粋 bash によりサブディレクトリ `PUBLIC_URL_PATH` 展開および `.tamatsuzura-assets.manifest` を用いた旧ハッシュ・サイドカー掃除を安全に行えること、（3）Service Worker（`sw.js`）が 1 ファイルのみ更新された再デプロイ時に旧キャッシュから未変更ハッシュアセットを引き継ぐこと、（4）Wasm 起動時に `response.clone()` を使用せず進捗・起動フェーズ（ダウンロード中→初期化中→起動中）を表示し、圧縮応答時は 100% を超過しない不定進捗フォールバックで動作すること、（5）Wasm 取得失敗（HTTP 503 等）・タイムアウト・実行時致命的 Wasm クラッシュ（`WebAssembly.RuntimeError` / `WASI proc_exit(...)`）発生時にローカル IndexedDB ドラフト保護を明示した自己復旧 UI（「再読み込み」「キャッシュを消去して再起動」）が表示されて安全復旧できること、および（6）M38 バージョン情報モーダル内の **キャッシュを再構築** がインライン確認・未保存警告・オフライン遮断・IndexedDB ドラフト保持・狭幅 320px/360px 破綻ゼロを満たすこと。
+
+**手順**:
+1. **事前圧縮・`immutable` 配信と `setup.sh --dry-run` 検証**:
+   - `scripts/build-server.sh`・`scripts/build-client.sh`・`scripts/package-deploy.sh` を実行し、`dist/web/` に 12 桁ハッシュ付きアセットおよび `.br`/`.gz` サイドカー（`index.html.{br,gz}` / `sw.js.{br,gz}` は不在）が生成されることを確認する。
+   - 生成された `dist/tamatsuzura-deploy.tar.gz` を一時ディレクトリへ展開し、`deploy.conf.example` をコピーして `./setup.sh --dry-run` がエラーゼロで完了することを確認する（実 Apache 環境がある場合は実デプロイ後 `curl -I -H 'Accept-Encoding: br'` / `'Accept-Encoding: br;q=0, gzip'` で二重圧縮なし・`Content-Type: application/wasm`・`Vary: Accept-Encoding`・`immutable` を確認し、再デプロイで旧ハッシュと `.br`/`.gz` が自動削除されることも確認する）。
+2. **ブラウザでの圧縮配信・SW 差分プリキャッシュ・起動進捗確認**:
+   - ブラウザの DevTools Network パネルを開いた状態でサイトへ初回アクセス（必要に応じスロットリング `Slow 3G` を設定）し、`styles.<12hex>.css`・`index.<12hex>.js`・`tamatsuzura-client.<12hex>.wasm` が `Content-Encoding: br`（または `gzip`）・`Cache-Control: public, max-age=31536000, immutable` で配信され、起動画面に進捗バーとフェーズ表示（「アプリケーションをダウンロードしています...」→「WebAssembly モジュールを初期化しています...」→「エディタを起動しています...」）が 100% 超過なく表示されることを確認する。
+   - DevTools Application → Cache Storage で `tamatsuzura-shell-*` にハッシュ付きアセットがキャッシュされ、`index.html` / `sw.js` は `no-cache` であることを確認する。
+3. **起動エラー・タイムアウト・実行時 Wasm クラッシュ自己復旧 UI の確認**:
+   - DevTools の Request Blocking で `tamatsuzura-client.*.wasm` をブロックして再読み込み（または `globalThis.__TAMATSUZURA_BOOT_TIMEOUT_MS__ = 150` とスロットリングでタイムアウト再現）し、起動エラー画面に「ローカルに保存された未送信のドラフト・オフラインデータはブラウザ内（IndexedDB）に保護されており...」の案内と **再読み込み**・**キャッシュを消去して再起動** ボタンが表示されることを確認する（狭幅 360px で横溢れゼロ・ボタン高さ 44px 以上）。ブロック解除後に **再読み込み** で正常起動することを確認する。
+   - 正常起動後に DevTools Console で `window.dispatchEvent(new ErrorEvent('error', { error: new WebAssembly.RuntimeError('unreachable'), message: 'WebAssembly.RuntimeError: unreachable' }))` を実行し、`#tt-recovery-overlay` が全面オーバーレイ表示され、**キャッシュを消去して再起動** で SW 解除・App Shell キャッシュ消去・再起動が完了することを確認する。
+4. **バージョン情報モーダル「キャッシュを再構築」とオフライン保護・ドラフト保持**:
+   - ログイン後に文書を編集（未保存状態のまま）し、ヘッダ **表示** → **バージョン情報** を開いて **キャッシュを再構築** を押下する。
+   - 確認項目: インライン確認ボックスにローカルドラフト保持案内および「未保存または保存処理中の変更があります」警告が表示され、320×568 幅でもモーダルが横溢れしないこと、**キャンセル** で閉じられること。
+   - ブラウザをオフラインへ切り替えて **キャッシュを再構築** → **再構築して再読み込み** を押下し、「オフラインのためキャッシュを再構築できません」と表示されてキャッシュが消去されないことを確認する。
+   - オンラインへ復帰させて **キャッシュを再構築** → **再構築して再読み込み** を押下し、ページ再読み込み後も直前の未保存編集が IndexedDB に保持されていることを確認する。
+
+**再実施が必要になる変更**: `src/client/web/{build-assets.mjs,index.html,index.js,messages.js,browser-bridge.js,sw.js,styles.css}`、`src/client/src-core/TamaTsuzura/Client/{Ffi,I18n,App,View}.hs`、`src/server/src/TamaTsuzura/Server/Static.hs`、`deploy_assets/{setup.sh,templates/htaccess.in}`、`scripts/{build-wasm.sh,build-client.sh,package-deploy.sh,test-live-api.py}`、`e2e/tests/33-m55-delivery-and-boot-recovery.spec.mjs` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

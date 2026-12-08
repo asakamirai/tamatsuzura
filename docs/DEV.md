@@ -38,9 +38,9 @@
 | --- | --- |
 | `scripts/check.sh` | build（ネイティブ + Wasm）→ test → lint を一括実行 |
 | `scripts/build.sh` | プロジェクト全体のビルド（ネイティブ + Wasm。`SKIP_WASM=1` でネイティブのみ可） |
-| `scripts/build-wasm.sh` | GHC Wasm クライアント（`cabal.project.wasm`）単体ビルド、`post-link.mjs` 生成、CodeMirror 6 バンドル (`editor-bridge.js`) 出力、および `dist/web/` への配信アセット一式出力（`WASM_OPT=1` 指定で `wasm-opt -Oz` 最適化を適用。開発時の既定は `0`） |
+| `scripts/build-wasm.sh` | GHC Wasm クライアント（`cabal.project.wasm`）単体ビルド、`post-link.mjs` 生成、`src/client/web/build-assets.mjs` による `esbuild` 一括 minify（JS/CSS）・12 桁コンテンツハッシュ付与・`.br`/`.gz` 事前圧縮サイドカー生成（開発時 br q4/gz 6、`WASM_OPT=1` または `PRECOMPRESS_MAX=1` 指定時は br q11/gz 9）・Wasm import/export 検証、および `dist/web/` への原子的アセット出力（`WASM_OPT=1` 指定で `wasm-opt -Oz` 最適化を適用。開発時の既定は `0`） |
 | `scripts/build-server.sh` | 共有ホスティング CGI 用 `tamatsuzura-cgi` バイナリをビルドし `dist/server/tamatsuzura-cgi` へ出力（glibc 互換性確保のため Docker 利用可能時は Docker を優先。`USE_DOCKER=0` でホスト `stack` を強制可） |
-| `scripts/build-client.sh` | 本番・デプロイ向け Wasm クライアントビルド（既定で `WASM_OPT=1` を有効化して `scripts/build-wasm.sh` を呼び出し、`dist/web/` へ最適化済み Wasm を出力） |
+| `scripts/build-client.sh` | 本番・デプロイ向け Wasm クライアントビルド（既定で `WASM_OPT=1` を有効化して `scripts/build-wasm.sh` を呼び出し、`wasm-opt -Oz` 最適化・ハッシュ化・最高圧縮事前サイドカー [br q11/gz 9、単独指定は `PRECOMPRESS_MAX=1`] 付きアセット一式を `dist/web/` へ出力） |
 | `scripts/package-deploy.sh` | `deploy_assets/` とビルド済みサーバ・クライアント資産から `dist/tamatsuzura-deploy.tar.gz` を生成 |
 | `scripts/test.sh` | テストスイートの実行 |
 | `scripts/lint.sh` | 静的解析 (Lint) の実行 |

@@ -398,8 +398,11 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
       }
       if (swControlling) {
         await page.evaluate(async (originBase) => {
+          const cssHref =
+            document.querySelector('link[rel="stylesheet"]')?.getAttribute('href') || '/styles.css';
+          const cssUrl = new URL(cssHref, window.location.origin);
           const targets = [
-            `${originBase}/styles.css?cache_bust=m33`,
+            `${cssUrl.origin}${cssUrl.pathname}?cache_bust=m33`,
             `${originBase}/nonexistent-secret-m33.txt`,
             `${originBase}/api/health`,
             `${originBase}/api.cgi/api/health`,

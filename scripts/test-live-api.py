@@ -14,6 +14,7 @@ with `scripts/cleanup-live-test-users.sh`.
 from __future__ import annotations
 
 import argparse
+import gzip
 import http.cookiejar
 import json
 import os
@@ -349,14 +350,167 @@ def run_suite(ctx: SuiteContext) -> int:
             expect_status(cond, 304, "GET / with If-None-Match")
             etag_note = "304-ok"
 
-        # Manifest and messages.js (MT-8, MT-31)
+        # Manifest and M55 content-hashed / pre-compressed immutable assets (MT-8, MT-31, MT-69)
         mf = anon.request("GET", "/manifest.webmanifest")
         expect_status(mf, 200, "GET /manifest.webmanifest")
         mf_json = mf.json()
         expect(mf_json.get("name") == "TamaTsuzura", f"unexpected manifest name: {mf_json.get('name')!r}")
+        mf_cc = mf.headers.get("cache-control", "").lower()
+        expect(
+            "no-cache" in mf_cc and "immutable" not in mf_cc,
+            f"GET /manifest.webmanifest must have no-cache (not immutable), got {mf_cc!r}",
+        )
 
-        msg_js = anon.request("GET", "/messages.js")
-        expect_status(msg_js, 200, "GET /messages.js")
+        parsed_base = urllib.parse.urlparse(ctx.base_url)
+        expected_base_path = parsed_base.path.rstrip("/")
+        root_html = root_resp.text()
+        css_match = re.search(r'<link[^>]+rel="stylesheet"[^>]+href="([^"]+)"', root_html)
+        expect(css_match is not None, "index.html missing stylesheet link")
+        css_href = css_match.group(1)
+        expect(
+            re.fullmatch(rf"{re.escape(expected_base_path)}/styles\.[0-9a-f]{{12}}\.css", css_href) is not None,
+            f"expected 12-hex content-hashed styles.css href under {expected_base_path!r}, got {css_href!r}",
+        )
+        root_script_match = re.search(r'<script[^>]+type="module"[^>]+src="([^"]+)"', root_html)
+        expect(root_script_match is not None, "index.html missing module script tag")
+        root_script_src = root_script_match.group(1)
+        expect(
+            re.fullmatch(rf"{re.escape(expected_base_path)}/index\.[0-9a-f]{{12}}\.js", root_script_src) is not None,
+            f"expected 12-hex content-hashed index.js src under {expected_base_path!r}, got {root_script_src!r}",
+        )
+
+        def strip_base(asset_href: str) -> str:
+            if expected_base_path and asset_href.startswith(expected_base_path + "/"):
+                return asset_href[len(expected_base_path):]
+            return asset_href
+
+        css_rel = strip_base(css_href)
+        index_js_rel = strip_base(root_script_src)
+
+        # Verify immutable caching & Accept-Encoding negotiation (br / gzip / identity) on hashed CSS
+        css_identity = anon.request("GET", css_rel, headers={"Accept-Encoding": "identity"})
+        expect_status(css_identity, 200, f"GET {css_rel} (identity)")
+        expect(
+            "text/css" in css_identity.headers.get("content-type", "").lower(),
+            f"expected text/css on {css_rel}, got {css_identity.headers.get('content-type')!r}",
+        )
+        css_cc = css_identity.headers.get("cache-control", "").lower()
+        expect(
+            "immutable" in css_cc and "max-age=31536000" in css_cc,
+            f"hashed CSS missing 1-year immutable Cache-Control: {css_cc!r}",
+        )
+        expect(
+            "accept-encoding" in css_identity.headers.get("vary", "").lower(),
+            f"hashed CSS missing Vary: Accept-Encoding: {css_identity.headers.get('vary')!r}",
+        )
+        expect(
+            css_identity.headers.get("content-encoding", "").lower() in ("", "identity"),
+            f"identity request returned unexpected Content-Encoding: {css_identity.headers.get('content-encoding')!r}",
+        )
+
+        css_br = anon.request("GET", css_rel, headers={"Accept-Encoding": "br, gzip"})
+        expect_status(css_br, 200, f"GET {css_rel} (br)")
+        expect(
+            css_br.headers.get("content-encoding", "").lower() == "br",
+            f"expected Content-Encoding: br on {css_rel}, got {css_br.headers.get('content-encoding')!r}",
+        )
+        expect(
+            "accept-encoding" in css_br.headers.get("vary", "").lower(),
+            f"br CSS missing Vary: Accept-Encoding: {css_br.headers.get('vary')!r}",
+        )
+        expect(
+            len(css_br.body) < len(css_identity.body),
+            f"expected brotli CSS ({len(css_br.body)} B) smaller than identity ({len(css_identity.body)} B)",
+        )
+        css_br_etag = css_br.headers.get("etag")
+        if css_br_etag:
+            css_br_304 = anon.request(
+                "GET",
+                css_rel,
+                headers={"Accept-Encoding": "br, gzip", "If-None-Match": css_br_etag},
+            )
+            expect_status(css_br_304, 304, f"GET {css_rel} (br) If-None-Match 304")
+
+        css_gz = anon.request("GET", css_rel, headers={"Accept-Encoding": "br;q=0, gzip"})
+        expect_status(css_gz, 200, f"GET {css_rel} (gzip)")
+        expect(
+            css_gz.headers.get("content-encoding", "").lower() == "gzip",
+            f"expected Content-Encoding: gzip on {css_rel}, got {css_gz.headers.get('content-encoding')!r}",
+        )
+        expect(
+            gzip.decompress(css_gz.body) == css_identity.body,
+            f"gzip-decompressed {css_rel} did not match identity body",
+        )
+        if css_br_etag and css_gz.headers.get("etag"):
+            expect(
+                css_gz.headers.get("etag") != css_br_etag,
+                f"br and gzip ETags must differ on {css_rel} (both {css_br_etag!r})",
+            )
+
+        # Fetch hashed index.js to resolve hashed messages.js and tamatsuzura-client.wasm
+        idx_js = anon.request("GET", index_js_rel, headers={"Accept-Encoding": "identity"})
+        expect_status(idx_js, 200, f"GET {index_js_rel}")
+        idx_text = idx_js.text()
+        msg_match = re.search(r"messages\.[0-9a-f]{12}\.js", idx_text)
+        expect(msg_match is not None, f"hashed index.js ({index_js_rel}) missing hashed messages.<12hex>.js import")
+        msg_js = anon.request("GET", "/" + msg_match.group(0), headers={"Accept-Encoding": "identity"})
+        expect_status(msg_js, 200, f"GET /{msg_match.group(0)}")
+
+        wasm_match = re.search(r"tamatsuzura-client\.[0-9a-f]{12}\.wasm", idx_text)
+        expect(wasm_match is not None, f"hashed index.js ({index_js_rel}) missing hashed tamatsuzura-client.<12hex>.wasm reference")
+        wasm_rel = "/" + wasm_match.group(0)
+        wasm_head_br = anon.request("HEAD", wasm_rel, headers={"Accept-Encoding": "br, gzip"})
+        expect_status(wasm_head_br, 200, f"HEAD {wasm_rel} (br)")
+        expect(
+            "application/wasm" in wasm_head_br.headers.get("content-type", "").lower(),
+            f"expected application/wasm on {wasm_rel}, got {wasm_head_br.headers.get('content-type')!r}",
+        )
+        expect(
+            wasm_head_br.headers.get("content-encoding", "").lower() == "br",
+            f"expected Content-Encoding: br on {wasm_rel}, got {wasm_head_br.headers.get('content-encoding')!r}",
+        )
+        wasm_br_cc = wasm_head_br.headers.get("cache-control", "").lower()
+        expect(
+            "immutable" in wasm_br_cc and "max-age=31536000" in wasm_br_cc,
+            f"hashed Wasm missing 1-year immutable Cache-Control: {wasm_br_cc!r}",
+        )
+        expect(
+            "accept-encoding" in wasm_head_br.headers.get("vary", "").lower(),
+            f"hashed Wasm missing Vary: Accept-Encoding: {wasm_head_br.headers.get('vary')!r}",
+        )
+        wasm_head_gz = anon.request("HEAD", wasm_rel, headers={"Accept-Encoding": "br;q=0, gzip"})
+        expect_status(wasm_head_gz, 200, f"HEAD {wasm_rel} (gzip)")
+        expect(
+            "application/wasm" in wasm_head_gz.headers.get("content-type", "").lower(),
+            f"expected application/wasm on {wasm_rel} (gzip), got {wasm_head_gz.headers.get('content-type')!r}",
+        )
+        expect(
+            wasm_head_gz.headers.get("content-encoding", "").lower() == "gzip",
+            f"expected Content-Encoding: gzip on {wasm_rel}, got {wasm_head_gz.headers.get('content-encoding')!r}",
+        )
+        wasm_gz_cc = wasm_head_gz.headers.get("cache-control", "").lower()
+        expect(
+            "immutable" in wasm_gz_cc and "max-age=31536000" in wasm_gz_cc,
+            f"hashed Wasm (gzip) missing 1-year immutable Cache-Control: {wasm_gz_cc!r}",
+        )
+        expect(
+            "accept-encoding" in wasm_head_gz.headers.get("vary", "").lower(),
+            f"hashed Wasm (gzip) missing Vary: Accept-Encoding: {wasm_head_gz.headers.get('vary')!r}",
+        )
+
+        # Entrypoints (index.html and sw.js) must remain mutable (no-cache, never immutable)
+        root_cc = root_resp.headers.get("cache-control", "").lower()
+        expect(
+            "no-cache" in root_cc and "immutable" not in root_cc,
+            f"GET / must have no-cache (not immutable), got {root_cc!r}",
+        )
+        sw_resp = anon.request("GET", "/sw.js", headers={"Accept-Encoding": "br, gzip"})
+        expect_status(sw_resp, 200, "GET /sw.js")
+        sw_cc = sw_resp.headers.get("cache-control", "").lower()
+        expect(
+            "no-cache" in sw_cc and "immutable" not in sw_cc,
+            f"GET /sw.js must have no-cache (not immutable), got {sw_cc!r}",
+        )
 
         # Direct DB / dotfile / api.cgi exposure block (MT-11, M32)
         db_probe = anon.request("GET", "/tamatsuzura.sqlite3")
@@ -414,11 +568,9 @@ def run_suite(ctx: SuiteContext) -> int:
             script_src.startswith("/") and not script_src.startswith("//"),
             f"deep-link index.html script src must be root-relative (got {script_src!r})",
         )
-        parsed_base = urllib.parse.urlparse(ctx.base_url)
-        expected_base_path = parsed_base.path.rstrip("/")
         expect(
-            script_src == f"{expected_base_path}/index.js",
-            f"expected script src {expected_base_path}/index.js, got {script_src!r}",
+            script_src == root_script_src,
+            f"expected deep-link script src {root_script_src!r}, got {script_src!r}",
         )
 
         deep_slash = anon.request("GET", "/documents/doc_123/")
@@ -442,9 +594,9 @@ def run_suite(ctx: SuiteContext) -> int:
             bad_resp = anon.request("GET", bad_path)
             expect_status(bad_resp, 404, f"invalid deep-link path {bad_path}")
 
-        return f"etag={etag_note}, sqlite_block={db_probe.status}, deep_link_post={deep_post.status}"
+        return f"etag={etag_note}, precompress=br+gzip, sqlite_block={db_probe.status}, deep_link_post={deep_post.status}"
 
-    run_step(ctx, "Static assets, ETag 304, DB access block, deep-link fallback & unauth 401 (MT-2/MT-11/MT-18/MT-31/MT-38)", test_static_and_unauth)
+    run_step(ctx, "Static assets, M55 br/gzip/immutable, ETag 304, DB block, deep-link & unauth 401 (MT-2/MT-11/MT-18/MT-31/MT-38/MT-69)", test_static_and_unauth)
 
     # Decide authentication mode
     alice = ctx.new_client()
