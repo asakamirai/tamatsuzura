@@ -32,7 +32,9 @@ library
     TamaTsuzura.Server.Storage
     TamaTsuzura.Server.Storage.Auth
     TamaTsuzura.Server.Storage.FileMode
+    TamaTsuzura.Server.Storage.IpCidr
     TamaTsuzura.Server.Storage.Preferences
+    TamaTsuzura.Server.Storage.RateLimit
     TamaTsuzura.Server.Storage.Revision
     TamaTsuzura.Server.Storage.Schema
     TamaTsuzura.Server.Storage.Types

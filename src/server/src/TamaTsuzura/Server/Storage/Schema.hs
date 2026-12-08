@@ -17,6 +17,8 @@ module TamaTsuzura.Server.Storage.Schema
       -- * トランザクション・例外境界
     , withImmediateTransaction
     , withReadTransaction
+    , runImmediateTx
+    , runReadTx
     , catchSqliteErrors
       -- * SQLite 値変換ユーティリティ
     , truncateToMicros
@@ -278,17 +280,7 @@ withImmediateTransaction ::
        SQLite.Connection
     -> IO (Either StorageError a)
     -> IO (Either StorageError a)
-withImmediateTransaction conn action =
-    mask $ \ restore -> do
-        SQLite.execute_ conn "BEGIN IMMEDIATE"
-        eRes <- restore action `onException` rollbackQuietly conn
-        case eRes of
-            Right val -> do
-                SQLite.execute_ conn "COMMIT" `onException` rollbackQuietly conn
-                pure (Right val)
-            Left err  -> do
-                rollbackQuietly conn
-                pure (Left err)
+withImmediateTransaction = withTransactionSql "BEGIN IMMEDIATE"
 
 -- | 複数クエリ間で一貫したスナップショットを得るための読み取り専用トランザクション。
 -- 書き込みロックを取得せず読み取りスナップショットを固定し、終了時に必ずトランザクションを閉じる。
@@ -296,9 +288,30 @@ withReadTransaction ::
        SQLite.Connection
     -> IO (Either StorageError a)
     -> IO (Either StorageError a)
-withReadTransaction conn action =
+withReadTransaction = withTransactionSql "BEGIN"
+
+-- | 'StorageHandle' に対して SQLite 例外捕捉付きの @BEGIN IMMEDIATE@ トランザクションを実行する。
+runImmediateTx ::
+       StorageHandle
+    -> IO (Either StorageError a)
+    -> IO (Either StorageError a)
+runImmediateTx handle = catchSqliteErrors . withImmediateTransaction handle.connection
+
+-- | 'StorageHandle' に対して SQLite 例外捕捉付きの読み取り専用トランザクションを実行する。
+runReadTx ::
+       StorageHandle
+    -> IO (Either StorageError a)
+    -> IO (Either StorageError a)
+runReadTx handle = catchSqliteErrors . withReadTransaction handle.connection
+
+withTransactionSql ::
+       SQLite.Query
+    -> SQLite.Connection
+    -> IO (Either StorageError a)
+    -> IO (Either StorageError a)
+withTransactionSql beginSql conn action =
     mask $ \ restore -> do
-        SQLite.execute_ conn "BEGIN"
+        SQLite.execute_ conn beginSql
         eRes <- restore action `onException` rollbackQuietly conn
         case eRes of
             Right val -> do
