@@ -105,6 +105,8 @@ module TamaTsuzura.Client.App
     , buildEditorSyncPayload
     , buildEditorSyncPayloadForOpen
     , buildShortcutSyncPayload
+    , buildQuickDocCandidates
+    , buildPaletteCommands
       -- * 純粋な状態初期化・遷移関数
     , initialClientState
     , resetWorkspaceForUnauthenticated
@@ -250,6 +252,7 @@ import           TamaTsuzura.Client.FileTransfer
     )
 import           TamaTsuzura.Client.I18n
     ( MacroUiMessages(..)
+    , PaletteUiMessages(..)
     , ShortcutUiMessages(..)
     , UiMessages(..)
     , WritingStatsMessages(..)
@@ -259,6 +262,9 @@ import           TamaTsuzura.Client.I18n
     , formatLoginApiError
     , formatRegisterApiError
     , formatValidationError
+    , localizeCommandDescription
+    , localizeCommandLabel
+    , localizeExtensionName
     , localizeExtensionSummary
     )
 import           TamaTsuzura.Client.Macro
@@ -281,6 +287,7 @@ import           TamaTsuzura.Client.Macro
     , sanitizeMacroStore
     , saveMacroAsNewSlot
     , setActiveMacroSlot
+    , summarizeMacroStep
     , updateLastRepeatPrefs
     , upsertRecordedMacro
     )
@@ -359,6 +366,26 @@ import           TamaTsuzura.Client.OfflineSync
     , viewportCompactSub
     , viewportNarrowSub
     )
+import           TamaTsuzura.Client.QuickPalette
+    ( AppCommandCategory(..)
+    , AppCommandId(..)
+    , MacroBasicCommand(..)
+    , PaletteCommandKey(..)
+    , PaletteMode(..)
+    , QuickCommandCandidate(..)
+    , QuickDocCandidate(..)
+    , clampActiveIndex
+    , macroBasicCommandKey
+    , maxRecentCommands
+    , maxRecentDocuments
+    , mergeQuickDocSummaries
+    , moveActiveIndex
+    , rankQuickCommandCandidates
+    , rankQuickDocCandidates
+    , recordMruItem
+    , removeMruItem
+    , renameMruItem
+    )
 import           TamaTsuzura.Client.Routing
     ( AppRoute(..)
     , BrowserRouter(..)
@@ -372,6 +399,7 @@ import           TamaTsuzura.Client.Routing
 import           TamaTsuzura.Client.Shortcuts
     ( CustomShortcutMap
     , KeyChord
+    , ShortcutId(..)
     , ShortcutOverride(..)
     , ShortcutPlatform(..)
     , ShortcutTarget(..)
@@ -1658,9 +1686,17 @@ data ClientState = ClientState
     , extensionParams              :: !(Map (ExtensionId, CommandId) (Map Text Text))
       -- ^ 拡張コマンドごとのユーザー設定パラメータ値
     , commandPaletteOpen           :: !Bool
-      -- ^ 拡張コマンドパレットモーダルを開いているか
+      -- ^ 統合コマンドパレット／文書クイックスイッチャーモーダルを開いているか
     , commandPaletteQuery          :: !Text
-      -- ^ コマンドパレットの絞り込みクエリ
+      -- ^ パレットの絞り込みクエリ
+    , paletteMode                  :: !PaletteMode
+      -- ^ パレットの表示モード (コマンドパレット / 文書クイックスイッチャー)
+    , paletteActiveIndex           :: !Int
+      -- ^ パレット内のキーボード選択中候補インデックス (0 始まり)
+    , recentDocIds                 :: ![DocumentId]
+      -- ^ 最近開いた文書 ID の MRU リスト (先頭が最新、最大 'maxRecentDocuments' 件)
+    , recentCmdKeys                :: ![PaletteCommandKey]
+      -- ^ 最近実行したコマンドキーの MRU リスト (先頭が最新、最大 'maxRecentCommands' 件)
     , pendingNavigation            :: !(Maybe PendingNavigation)
       -- ^ 未保存変更破棄の確認ダイアログ待ち遷移
     , pendingNavAfterSave          :: !(Maybe (DocumentId, PendingNavigation))
@@ -2003,10 +2039,28 @@ data ClientAction
       -- ^ 拡張コマンドの設定パラメータを更新する (拡張 ID, コマンド ID, キー, 値)
     | ToggleCommandPalette
       -- ^ 拡張コマンドパレットモーダルの開閉
+    | OpenQuickSwitcher
+      -- ^ 文書クイックスイッチャーモーダルの開閉
+    | SetPaletteMode !PaletteMode
+      -- ^ パレットモード (文書切替 / コマンド) の切替
     | CloseCommandPalette
-      -- ^ 拡張コマンドパレットモーダルを閉じる
+      -- ^ 拡張コマンドパレット／文書クイックスイッチャーモーダルを閉じる
     | UpdateCommandPaletteQuery !Text
-      -- ^ コマンドパレットの検索クエリを更新する
+      -- ^ パレットの検索クエリを更新し選択インデックスを先頭へリセットする
+    | PaletteMoveSelection !Int
+      -- ^ パレット内のキーボード選択インデックスを循環移動する
+    | PaletteConfirmSelection
+      -- ^ パレット内で現在ハイライト中の候補を確定実行する
+    | SelectQuickSwitcherDocument !DocumentId
+      -- ^ 文書クイックスイッチャーから指定文書へ切り替える
+    | ExecutePaletteAppCommand !AppCommandId
+      -- ^ コマンドパレットからアプリ主要操作を実行する
+    | ExecutePaletteExtensionCommand !ExtensionId !CommandId
+      -- ^ コマンドパレットから同梱拡張コマンドを実行し MRU へ記録する
+    | ExecutePaletteMacroBasic !MacroBasicCommand
+      -- ^ コマンドパレットからマクロ基本操作を実行し MRU へ記録する
+    | ExecutePaletteMacroSlot !MacroSlotId
+      -- ^ コマンドパレットから個別マクロスロットを直接 1 回再生し MRU へ記録する
     | UserExtensionPrefsLoaded !Int !Int !UserId !(Either Text (Maybe UserExtensionPrefs))
       -- ^ IndexedDB からユーザー別の拡張機能・ショートカット設定を読み込んだ結果 (認証世代, ローカル変更世代, 所有者, 結果)
     | RequestBulkExport
@@ -2432,6 +2486,10 @@ initialClientStateWithBase initBasePath exts =
             , extensionParams              = Map.empty
             , commandPaletteOpen           = False
             , commandPaletteQuery          = ""
+            , paletteMode                  = PaletteModeCommands
+            , paletteActiveIndex           = 0
+            , recentDocIds                 = []
+            , recentCmdKeys                = []
             , pendingNavigation            = Nothing
             , pendingNavAfterSave          = Nothing
             , pendingImportDiscardDocId    = Nothing
@@ -2600,6 +2658,10 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , userPrefsMutationSeq         = state.userPrefsMutationSeq + 1
     , commandPaletteOpen           = False
     , commandPaletteQuery          = ""
+    , paletteMode                  = PaletteModeCommands
+    , paletteActiveIndex           = 0
+    , recentDocIds                 = []
+    , recentCmdKeys                = []
     , exportModalOpen              = False
     , shortcutsModalOpen           = False
     , shortcutEditor               = emptyShortcutEditorState
@@ -3318,6 +3380,386 @@ buildShortcutSyncPayload msgs state =
             , placeholder = formatEditorPlaceholderWithCustom msgs state.shortcutPlatform state.customShortcuts
             }
 
+-- | 範囲外でも例外を投げない安全なリスト添字参照。
+safeIndexList :: Int -> [a] -> Maybe a
+safeIndexList idx xs
+    | idx < 0   = Nothing
+    | otherwise = case drop idx xs of
+        (y : _) -> Just y
+        []      -> Nothing
+
+-- | 文書クイックスイッチャー向けのランキング済み文書候補一覧を純粋に構築する。
+-- 一覧読み込み済み文書・現在ユーザー所有のオフラインキャッシュ文書・現在選択中文書を統合し、
+-- ゴミ箱文書を除外した上で複数語／ファジー検索および MRU 優先順位を適用する。
+buildQuickDocCandidates :: UiMessages -> ClientState -> [QuickDocCandidate]
+buildQuickDocCandidates msgs state =
+    let mUid :: Maybe UserId
+        mUid = currentUserId state
+
+        ownerCachedSummaries :: [CachedDocumentSummary]
+        ownerCachedSummaries =
+            [ cd
+            | cd <- Map.elems state.cachedDocSummaries
+            , mUid == Just cd.ownerId
+            ]
+
+        cachedDocIdSet :: Set DocumentId
+        cachedDocIdSet = Set.fromList (map (\ cd -> cd.summary.id) ownerCachedSummaries)
+
+        mergedActiveDocs :: [DocumentSummary]
+        mergedActiveDocs =
+            mergeQuickDocSummaries
+                state.documentSummaries
+                (map (.summary) ownerCachedSummaries)
+                (toDocumentSummary <$> state.selectedDocument)
+
+        mCurrentId :: Maybe DocumentId
+        mCurrentId = fmap (.id) state.selectedDocument
+    in  rankQuickDocCandidates
+            state.commandPaletteQuery
+            msgs.untitledDocument
+            state.recentDocIds
+            mCurrentId
+            cachedDocIdSet
+            mergedActiveDocs
+
+-- | マクロ録画／再生を実行不可とする編集コンテキストか判定する共通ガード。
+cannotRunMacroInPalette :: ClientState -> Bool
+cannotRunMacroInPalette state =
+    let hasDoc :: Bool
+        hasDoc = isJust state.selectedDocument
+        readOnly :: Bool
+        readOnly = maybe True isTrashed state.selectedDocument
+        isBusy :: Bool
+        isBusy =
+            isJust state.savingDocument
+                || isJust state.mutatingDocumentId
+                || isJust state.restoringRevisionDoc
+    in  not hasDoc
+            || readOnly
+            || isBusy
+            || state.editorViewMode == ModePreview
+            || state.revisionHistory.isHistoryOpen
+            || state.extensionsPanelOpen
+
+-- | 指定したアプリ標準コマンドが現在のクライアント状態で実行不可か判定する。
+-- 'buildPaletteCommands' の表示制御と 'ExecutePaletteAppCommand' の実行ガードの単一ソースとして共有する。
+isAppCommandDisabled :: ClientState -> AppCommandId -> Bool
+isAppCommandDisabled state appCmdId =
+    let isAuthed :: Bool
+        isAuthed = isJust (currentUserProfile state)
+        hasDoc :: Bool
+        hasDoc = isJust state.selectedDocument
+        readOnly :: Bool
+        readOnly = maybe True isTrashed state.selectedDocument
+        isMarkdown :: Bool
+        isMarkdown = hasDoc && state.draft.format == FormatMarkdown
+        isBusy :: Bool
+        isBusy =
+            isJust state.savingDocument
+                || isJust state.mutatingDocumentId
+                || isJust state.restoringRevisionDoc
+        isCreatingOrImporting :: Bool
+        isCreatingOrImporting = state.isCreatingDocument || state.isImportingDocument
+        isOffline :: Bool
+        isOffline = state.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
+        isLocalDoc :: Bool
+        isLocalDoc = maybe False (isLocalDocumentId . (.id)) state.selectedDocument
+        sidePanelOpen :: Bool
+        sidePanelOpen = state.revisionHistory.isHistoryOpen || state.extensionsPanelOpen
+    in  case appCmdId of
+            AppCmdOpenQuickSwitcher     -> not isAuthed || hasBlockingModalOpen state
+            AppCmdNewDocument           -> not isAuthed || isCreatingOrImporting
+            AppCmdSaveDocument          -> not hasDoc || readOnly || isBusy
+            AppCmdMoveToTrash           -> not hasDoc || readOnly || isBusy || (isOffline && not isLocalDoc)
+            AppCmdExportOriginal        -> not hasDoc
+            AppCmdOpenExportModal       -> not hasDoc
+            AppCmdImportDocument        -> not isAuthed || isCreatingOrImporting
+            AppCmdPrintDocument         -> not hasDoc
+            AppCmdToggleSearch          -> not hasDoc || state.editorViewMode == ModePreview || sidePanelOpen
+            AppCmdToggleReplace         -> not hasDoc || readOnly || state.editorViewMode == ModePreview || sidePanelOpen
+            AppCmdToggleMetadata        -> not hasDoc
+            AppCmdToggleHistory         -> not hasDoc || isOffline || isLocalDoc
+            AppCmdToggleExtensions      -> not isAuthed
+            AppCmdToggleOutline         -> not isMarkdown || sidePanelOpen
+            AppCmdFoldAll               -> not isMarkdown || state.editorViewMode == ModePreview || sidePanelOpen
+            AppCmdUnfoldAll             -> not isMarkdown || state.editorViewMode == ModePreview || sidePanelOpen
+            AppCmdModeEdit              -> not isMarkdown || sidePanelOpen
+            AppCmdModeSplit             -> not isMarkdown || state.isNarrowViewport || sidePanelOpen
+            AppCmdModePreview           -> not isMarkdown || sidePanelOpen
+            AppCmdToggleVerticalPreview -> not isMarkdown || sidePanelOpen
+            AppCmdToggleZenMode         -> not hasDoc || sidePanelOpen
+            AppCmdToggleDesktopSidebar  -> not isAuthed || state.isNarrowViewport
+            AppCmdCycleTheme            -> not isAuthed
+            AppCmdCycleLayoutDensity    -> not isAuthed
+            AppCmdToggleDisplaySettings -> not isAuthed
+            AppCmdSyncNow               -> not isAuthed || isJust state.savingDocument || isJust state.syncingDocId
+            AppCmdOpenShortcutsHelp     -> not isAuthed
+            AppCmdOpenAccountSettings   -> isOffline
+            AppCmdOpenVersionInfo       -> not isAuthed
+
+-- | 指定した同梱拡張コマンドが現在のクライアント状態で実行不可か判定する。
+isExtensionCommandDisabled :: ClientState -> ExtensionId -> CommandId -> Bool
+isExtensionCommandDisabled state extId cmdId =
+    let hasDoc :: Bool
+        hasDoc = isJust state.selectedDocument
+        readOnly :: Bool
+        readOnly = maybe True isTrashed state.selectedDocument
+        isBusy :: Bool
+        isBusy =
+            isJust state.savingDocument
+                || isJust state.mutatingDocumentId
+                || isJust state.restoringRevisionDoc
+        cmdEligible :: Bool
+        cmdEligible =
+            Set.member extId state.enabledExtensions
+                && any
+                    (\ entry ->
+                        entry.metadata.extensionId == extId
+                            && any
+                                (\ cmd ->
+                                    cmd.commandId == cmdId
+                                        && (not cmd.markdownOnly || state.draft.format == FormatMarkdown)
+                                )
+                                entry.commands
+                    )
+                    state.extensionCatalog
+    in  not hasDoc
+            || readOnly
+            || isBusy
+            || state.revisionHistory.isHistoryOpen
+            || state.extensionsPanelOpen
+            || not cmdEligible
+
+-- | 指定したマクロ基本操作が現在のクライアント状態で実行不可か判定する。
+isMacroBasicCommandDisabled :: ClientState -> MacroBasicCommand -> Bool
+isMacroBasicCommandDisabled state macroCmd =
+    let isAuthed :: Bool
+        isAuthed = isJust (currentUserProfile state)
+        cannotRun :: Bool
+        cannotRun = cannotRunMacroInPalette state
+        activeEmpty :: Bool
+        activeEmpty = maybe True (null . (.steps)) (getActiveMacroSlot state.macroStore)
+    in  case macroCmd of
+            MacroBasicToggleRecord -> not isAuthed || (not state.macroUiState.macroRecording && cannotRun)
+            MacroBasicPlayActive   -> cannotRun || activeEmpty
+            MacroBasicPlayRepeat   -> cannotRun
+            MacroBasicOpenManager  -> not isAuthed
+
+-- | 指定した個別マクロスロット実行コマンドが現在のクライアント状態で実行不可か判定する。
+isMacroSlotCommandDisabled :: ClientState -> MacroSlotId -> Bool
+isMacroSlotCommandDisabled state targetSlotId =
+    cannotRunMacroInPalette state
+        || maybe True (null . (.steps)) (findMacroSlot targetSlotId state.macroStore)
+
+-- | 拡張コマンドパレット向けのランキング済み全コマンド候補一覧を純粋に構築する。
+-- アプリ主要操作全般・同梱拡張コマンド・マクロ基本操作・および操作記録済みの個別マクロスロットを統合し、
+-- 現在コンテキストでの実行可否判定・複数語／ファジー検索・MRU 優先順位を適用する。
+buildPaletteCommands :: UiMessages -> ClientState -> [QuickCommandCandidate ClientAction]
+buildPaletteCommands msgs state =
+    let pUi :: PaletteUiMessages
+        pUi = msgs.paletteUi
+
+        mUi :: MacroUiMessages
+        mUi = msgs.macroUi
+
+        isRecording :: Bool
+        isRecording = state.macroUiState.macroRecording
+
+        mkApp ::
+               AppCommandId
+            -> AppCommandCategory
+            -> Text
+            -> Text
+            -> Text
+            -> [Text]
+            -> Maybe ShortcutId
+            -> QuickCommandCandidate ClientAction
+        mkApp cmdId cat catTxt lbl desc kws mSc =
+            QuickCommandCandidate
+                { key          = PalKeyApp cmdId
+                , category     = cat
+                , categoryName = catTxt
+                , label        = lbl
+                , description  = desc
+                , keywords     = kws
+                , shortcutId   = mSc
+                , isDisabled   = isAppCommandDisabled state cmdId
+                , isRecent     = False
+                , action       = ExecutePaletteAppCommand cmdId
+                }
+
+        appEntries :: [QuickCommandCandidate ClientAction]
+        appEntries =
+            [ mkApp AppCmdOpenQuickSwitcher PalCatDocument pUi.catDocument pUi.cmdOpenQuickSwitcher pUi.cmdOpenQuickSwitcherDesc
+                ["quick", "switch", "open", "doc", "file", "クイック", "切替"] (Just ScQuickSwitcher)
+            , mkApp AppCmdNewDocument PalCatDocument pUi.catDocument pUi.cmdNewDocument pUi.cmdNewDocumentDesc
+                ["new", "create", "doc", "新規", "作成"] Nothing
+            , mkApp AppCmdSaveDocument PalCatDocument pUi.catDocument pUi.cmdSaveDocument pUi.cmdSaveDocumentDesc
+                ["save", "保存"] (Just ScSave)
+            , mkApp AppCmdMoveToTrash PalCatDocument pUi.catDocument pUi.cmdMoveToTrash pUi.cmdMoveToTrashDesc
+                ["trash", "delete", "remove", "ゴミ箱", "削除"] Nothing
+            , mkApp AppCmdExportOriginal PalCatDocument pUi.catDocument pUi.cmdExportOriginal pUi.cmdExportOriginalDesc
+                ["export", "download", "markdown", "出力", "原本"] Nothing
+            , mkApp AppCmdOpenExportModal PalCatDocument pUi.catDocument pUi.cmdOpenExportModal pUi.cmdOpenExportModalDesc
+                ["export", "html", "narou", "kakuyomu", "aozora", "copy", "変換", "縦書き", "なろう", "カクヨム", "青空"] Nothing
+            , mkApp AppCmdImportDocument PalCatDocument pUi.catDocument pUi.cmdImportDocument pUi.cmdImportDocumentDesc
+                ["import", "load", "upload", "取込", "インポート"] Nothing
+            , mkApp AppCmdPrintDocument PalCatDocument pUi.catDocument pUi.cmdPrintDocument pUi.cmdPrintDocumentDesc
+                ["print", "pdf", "印刷"] Nothing
+            , mkApp AppCmdToggleSearch PalCatEditor pUi.catEditor pUi.cmdToggleSearch pUi.cmdToggleSearchDesc
+                ["find", "search", "検索"] (Just ScFind)
+            , mkApp AppCmdToggleReplace PalCatEditor pUi.catEditor pUi.cmdToggleReplace pUi.cmdToggleReplaceDesc
+                ["replace", "find", "置換", "検索"] (Just ScReplace)
+            , mkApp AppCmdToggleMetadata PalCatEditor pUi.catEditor pUi.cmdToggleMetadata pUi.cmdToggleMetadataDesc
+                ["metadata", "folder", "tag", "整理", "フォルダ", "タグ"] Nothing
+            , mkApp AppCmdToggleHistory PalCatEditor pUi.catEditor pUi.cmdToggleHistory pUi.cmdToggleHistoryDesc
+                ["history", "revision", "diff", "履歴", "差分"] Nothing
+            , mkApp AppCmdToggleExtensions PalCatEditor pUi.catEditor pUi.cmdToggleExtensions pUi.cmdToggleExtensionsDesc
+                ["extensions", "plugin", "拡張"] Nothing
+            , mkApp AppCmdFoldAll PalCatEditor pUi.catEditor pUi.cmdFoldAll pUi.cmdFoldAllDesc
+                ["fold", "collapse", "折畳", "折りたたむ"] Nothing
+            , mkApp AppCmdUnfoldAll PalCatEditor pUi.catEditor pUi.cmdUnfoldAll pUi.cmdUnfoldAllDesc
+                ["unfold", "expand", "展開"] Nothing
+            , mkApp AppCmdModeEdit PalCatView pUi.catView pUi.cmdModeEdit pUi.cmdModeEditDesc
+                ["edit", "mode", "編集"] Nothing
+            , mkApp AppCmdModeSplit PalCatView pUi.catView pUi.cmdModeSplit pUi.cmdModeSplitDesc
+                ["split", "mode", "分割"] Nothing
+            , mkApp AppCmdModePreview PalCatView pUi.catView pUi.cmdModePreview pUi.cmdModePreviewDesc
+                ["preview", "mode", "プレビュー", "閲覧"] (Just ScTogglePreview)
+            , mkApp AppCmdToggleOutline PalCatView pUi.catView pUi.cmdToggleOutline pUi.cmdToggleOutlineDesc
+                ["outline", "headings", "toc", "アウトライン", "見出し"] (Just ScToggleOutline)
+            , mkApp AppCmdToggleVerticalPreview PalCatView pUi.catView pUi.cmdToggleVerticalPreview pUi.cmdToggleVerticalPreviewDesc
+                ["vertical", "tategaki", "writing", "縦書き", "横書き", "組版"] Nothing
+            , mkApp AppCmdToggleZenMode PalCatView pUi.catView pUi.cmdToggleZenMode pUi.cmdToggleZenModeDesc
+                ["zen", "focus", "集中"] (Just ScToggleZenMode)
+            , mkApp AppCmdToggleDesktopSidebar PalCatView pUi.catView pUi.cmdToggleDesktopSidebar pUi.cmdToggleDesktopSidebarDesc
+                ["sidebar", "list", "サイドバー", "一覧"] Nothing
+            , mkApp AppCmdCycleTheme PalCatView pUi.catView pUi.cmdCycleTheme pUi.cmdCycleThemeDesc
+                ["theme", "dark", "light", "テーマ", "ダーク", "ライト"] Nothing
+            , mkApp AppCmdCycleLayoutDensity PalCatView pUi.catView pUi.cmdCycleLayoutDensity pUi.cmdCycleLayoutDensityDesc
+                ["density", "compact", "standard", "密度", "コンパクト"] Nothing
+            , mkApp AppCmdToggleDisplaySettings PalCatView pUi.catView pUi.cmdToggleDisplaySettings pUi.cmdToggleDisplaySettingsDesc
+                ["display", "settings", "font", "表示設定", "フォント"] Nothing
+            , mkApp AppCmdSyncNow PalCatSyncAccount pUi.catSyncAccount pUi.cmdSyncNow pUi.cmdSyncNowDesc
+                ["sync", "offline", "同期"] Nothing
+            , mkApp AppCmdOpenShortcutsHelp PalCatSyncAccount pUi.catSyncAccount pUi.cmdOpenShortcutsHelp pUi.cmdOpenShortcutsHelpDesc
+                ["shortcuts", "keymap", "help", "ショートカット", "キー"] (Just ScShortcutsHelp)
+            , mkApp AppCmdOpenAccountSettings PalCatSyncAccount pUi.catSyncAccount pUi.cmdOpenAccountSettings pUi.cmdOpenAccountSettingsDesc
+                ["account", "profile", "password", "アカウント", "パスワード"] Nothing
+            , mkApp AppCmdOpenVersionInfo PalCatSyncAccount pUi.catSyncAccount pUi.cmdOpenVersionInfo pUi.cmdOpenVersionInfoDesc
+                ["version", "about", "sw", "バージョン"] Nothing
+            ]
+
+        extEntries :: [QuickCommandCandidate ClientAction]
+        extEntries =
+            [ QuickCommandCandidate
+                { key          = PalKeyExt extId cmdId
+                , category     = PalCatExtension
+                , categoryName = pUi.catExtension
+                , label        = localizeCommandLabel msgs extId cmd
+                , description  = extName <> " — " <> localizeCommandDescription msgs extId cmd
+                , keywords     = [extName, toText extId, toText cmdId]
+                , shortcutId   = Nothing
+                , isDisabled   = isExtensionCommandDisabled state extId cmdId
+                , isRecent     = False
+                , action       = ExecutePaletteExtensionCommand extId cmdId
+                }
+            | entry <- state.extensionCatalog
+            , let extId = entry.metadata.extensionId
+            , Set.member extId state.enabledExtensions
+            , let extName = localizeExtensionName msgs entry.metadata
+            , cmd <- entry.commands
+            , let cmdId = cmd.commandId
+            ]
+
+        macroBasicEntries :: [QuickCommandCandidate ClientAction]
+        macroBasicEntries =
+            [ QuickCommandCandidate
+                { key          = macroBasicCommandKey MacroBasicToggleRecord
+                , category     = PalCatMacro
+                , categoryName = pUi.catMacro
+                , label        = if isRecording then mUi.actionStopRecord else mUi.actionStartRecord
+                , description  = mUi.shortcutsCatMacro
+                , keywords     = ["macro", "record", "マクロ", "録画"]
+                , shortcutId   = Just ScMacroToggleRecord
+                , isDisabled   = isMacroBasicCommandDisabled state MacroBasicToggleRecord
+                , isRecent     = False
+                , action       = ExecutePaletteMacroBasic MacroBasicToggleRecord
+                }
+            , QuickCommandCandidate
+                { key          = macroBasicCommandKey MacroBasicPlayActive
+                , category     = PalCatMacro
+                , categoryName = pUi.catMacro
+                , label        = mUi.actionPlayOnce
+                , description  = mUi.shortcutsCatMacro
+                , keywords     = ["macro", "play", "マクロ", "再生"]
+                , shortcutId   = Just ScMacroPlayOnce
+                , isDisabled   = isMacroBasicCommandDisabled state MacroBasicPlayActive
+                , isRecent     = False
+                , action       = ExecutePaletteMacroBasic MacroBasicPlayActive
+                }
+            , QuickCommandCandidate
+                { key          = macroBasicCommandKey MacroBasicPlayRepeat
+                , category     = PalCatMacro
+                , categoryName = pUi.catMacro
+                , label        = mUi.actionPlayRepeat
+                , description  = mUi.shortcutsCatMacro
+                , keywords     = ["macro", "repeat", "マクロ", "繰り返し"]
+                , shortcutId   = Just ScMacroPlayRepeat
+                , isDisabled   = isMacroBasicCommandDisabled state MacroBasicPlayRepeat
+                , isRecent     = False
+                , action       = ExecutePaletteMacroBasic MacroBasicPlayRepeat
+                }
+            , QuickCommandCandidate
+                { key          = macroBasicCommandKey MacroBasicOpenManager
+                , category     = PalCatMacro
+                , categoryName = pUi.catMacro
+                , label        = mUi.actionOpenManager
+                , description  = mUi.shortcutsCatMacro
+                , keywords     = ["macro", "manager", "slot", "マクロ", "管理"]
+                , shortcutId   = Just ScMacroManager
+                , isDisabled   = isMacroBasicCommandDisabled state MacroBasicOpenManager
+                , isRecent     = False
+                , action       = ExecutePaletteMacroBasic MacroBasicOpenManager
+                }
+            ]
+
+        macroSlotDisplayTitle :: MacroSlot -> Text
+        macroSlotDisplayTitle slot
+            | not (Txt.null (Txt.strip slot.name)) = slot.name
+            | slot.slotId == quickSlotId           = mUi.quickSlotDefaultName
+            | otherwise                            = toText slot.slotId
+
+        macroSlotEntries :: [QuickCommandCandidate ClientAction]
+        macroSlotEntries =
+            [ let slotTitle :: Text
+                  slotTitle = macroSlotDisplayTitle slot
+                  stepSummary :: Text
+                  stepSummary = Txt.intercalate " → " (map summarizeMacroStep (take 3 slot.steps))
+                  stepCountTxt :: Text
+                  stepCountTxt = Txt.pack (show (length slot.steps)) <> mUi.recStepsSuffix
+              in  QuickCommandCandidate
+                      { key          = PalKeyMacroRunSlot slot.slotId
+                      , category     = PalCatMacro
+                      , categoryName = pUi.catMacro
+                      , label        = pUi.cmdRunMacroSlotPrefix <> slotTitle
+                      , description  = pUi.cmdRunMacroSlotDescPrefix <> stepCountTxt
+                          <> if Txt.null stepSummary then "" else " (" <> stepSummary <> ")"
+                      , keywords     = ["macro", "slot", "run", "play", "マクロ", "スロット", slotTitle]
+                      , shortcutId   = Nothing
+                      , isDisabled   = isMacroSlotCommandDisabled state slot.slotId
+                      , isRecent     = False
+                      , action       = ExecutePaletteMacroSlot slot.slotId
+                      }
+            | slot <- state.macroStore.slots
+            , not (null slot.steps)
+            ]
+    in  rankQuickCommandCandidates
+            state.commandPaletteQuery
+            state.recentCmdKeys
+            (appEntries <> extEntries <> macroBasicEntries <> macroSlotEntries)
+
 -- | 拡張レジストリ内の該当コマンドを検索し、フォーマット制約を検証した上で現在の本文へ純粋に適用する。
 -- 有効化状態 ('enabledExtensions') および選択文書・ゴミ箱・通信中ガードの判定は
 -- 'updateClient' の 'RunExtensionCommand' 側で実施する。
@@ -3886,7 +4328,12 @@ applyDocumentLoaded msgs reqId result state
     | state.openingDocumentId /= Just reqId = state
     | otherwise = case result of
         Right doc ->
-            invalidateOutlineCache $ case reconcileDocumentWithDraft doc (Map.lookup doc.id state.storedDrafts) of
+            let nextRecent :: [DocumentId]
+                nextRecent =
+                    if isTrashed doc
+                        then removeMruItem doc.id state.recentDocIds
+                        else recordMruItem maxRecentDocuments doc.id state.recentDocIds
+            in  invalidateOutlineCache $ case reconcileDocumentWithDraft doc (Map.lookup doc.id state.storedDrafts) of
                 RestoreLocalDraft sd ->
                     setAutoDismissNotice msgs.noticeDraftRestored $ syncAllDirtyFlags state
                         { openingDocumentId   = Nothing
@@ -3894,6 +4341,7 @@ applyDocumentLoaded msgs reqId result state
                         , openingHistoryMode  = Nothing
                         , openingFromDeepLink = False
                         , selectedDocument    = Just doc
+                        , recentDocIds        = nextRecent
                         , draft               = editorDraftFromStored sd
                         , draftSyncState      = DraftSyncSaved sd.savedAt
                         , restoredDraftDocId  = Just doc.id
@@ -3907,6 +4355,7 @@ applyDocumentLoaded msgs reqId result state
                         , extensionsPanelOpen = False
                         , commandPaletteOpen  = False
                         , commandPaletteQuery = ""
+                        , paletteActiveIndex  = 0
                         , exportModalOpen     = False
                         , mobilePane          = PaneEditor
                         , lastError           = Nothing
@@ -3918,6 +4367,7 @@ applyDocumentLoaded msgs reqId result state
                         , openingHistoryMode  = Nothing
                         , openingFromDeepLink = False
                         , selectedDocument    = Just doc
+                        , recentDocIds        = nextRecent
                         , draft               = draftFromDocument doc
                         , draftSyncState      = DraftSyncIdle
                         , restoredDraftDocId  = Nothing
@@ -3931,6 +4381,7 @@ applyDocumentLoaded msgs reqId result state
                         , extensionsPanelOpen = False
                         , commandPaletteOpen  = False
                         , commandPaletteQuery = ""
+                        , paletteActiveIndex  = 0
                         , exportModalOpen     = False
                         , mobilePane          = PaneEditor
                         , lastError           = Nothing
@@ -3942,6 +4393,7 @@ applyDocumentLoaded msgs reqId result state
                         , openingHistoryMode  = Nothing
                         , openingFromDeepLink = False
                         , selectedDocument    = Just doc
+                        , recentDocIds        = nextRecent
                         , draft               = draftFromDocument doc
                         , storedDrafts        = Map.delete doc.id state.storedDrafts
                         , draftSyncState      = DraftSyncIdle
@@ -3956,6 +4408,7 @@ applyDocumentLoaded msgs reqId result state
                         , extensionsPanelOpen = False
                         , commandPaletteOpen  = False
                         , commandPaletteQuery = ""
+                        , paletteActiveIndex  = 0
                         , exportModalOpen     = False
                         , mobilePane          = PaneEditor
                         , lastError           = Nothing
@@ -3967,6 +4420,7 @@ applyDocumentLoaded msgs reqId result state
                         , openingHistoryMode  = Nothing
                         , openingFromDeepLink = False
                         , selectedDocument    = Just doc
+                        , recentDocIds        = nextRecent
                         , draft               = draftFromDocument doc
                         , draftSyncState      = DraftSyncIdle
                         , restoredDraftDocId  = Nothing
@@ -3980,6 +4434,7 @@ applyDocumentLoaded msgs reqId result state
                         , extensionsPanelOpen = False
                         , commandPaletteOpen  = False
                         , commandPaletteQuery = ""
+                        , paletteActiveIndex  = 0
                         , exportModalOpen     = False
                         , mobilePane          = PaneEditor
                         , lastError           = Nothing
@@ -4068,6 +4523,7 @@ applyDocumentCreated _ (Right doc) state =
             , openingDocumentId  = Nothing
             , autoOpeningDraftId = Nothing
             , selectedDocument   = Just doc
+            , recentDocIds       = recordMruItem maxRecentDocuments doc.id state.recentDocIds
             , draft              = draftFromDocument doc
             , draftSyncState     = DraftSyncIdle
             , restoredDraftDocId = Nothing
@@ -4243,6 +4699,7 @@ applyDocumentSoftDeleted msgs targetId result state = case result of
                 , selectedDocument   = if wasSelected then Nothing else state.selectedDocument
                 , draft              = if wasSelected then emptyEditorDraft else state.draft
                 , storedDrafts       = Map.delete targetId state.storedDrafts
+                , recentDocIds       = removeMruItem targetId state.recentDocIds
                 , draftSyncState     = if wasSelected then DraftSyncIdle else state.draftSyncState
                 , restoredDraftDocId = if wasSelected then Nothing else state.restoredDraftDocId
                 , staleDraftPrompt   = if wasSelected then Nothing else state.staleDraftPrompt
@@ -4344,6 +4801,7 @@ applyDocumentPermanentlyDeleted msgs targetId result state = case result of
                 , selectedDocument       = if wasSelected then Nothing else state.selectedDocument
                 , draft                  = if wasSelected then emptyEditorDraft else state.draft
                 , storedDrafts           = Map.delete targetId state.storedDrafts
+                , recentDocIds           = removeMruItem targetId state.recentDocIds
                 , draftSyncState         = if wasSelected then DraftSyncIdle else state.draftSyncState
                 , restoredDraftDocId     = if wasSelected then Nothing else state.restoredDraftDocId
                 , staleDraftPrompt       = if wasSelected then Nothing else state.staleDraftPrompt
@@ -4637,6 +5095,8 @@ applyEditorEvent evt state = case evt of
         state
     EvtOpenQuickSwitcher ->
         state
+    EvtPaletteKeyNav{} ->
+        state
     EvtTogglePreview ->
         state
     EvtToggleOutline ->
@@ -4805,6 +5265,7 @@ mayAffectPreview action = case action of
     EditorEventReceived EvtSaveShortcut                -> False
     EditorEventReceived EvtOpenCommandPalette          -> False
     EditorEventReceived EvtOpenQuickSwitcher           -> False
+    EditorEventReceived EvtPaletteKeyNav{}             -> False
     EditorEventReceived EvtOpenShortcutsHelp           -> False
     EditorEventReceived EvtShortcutKeyRecorded{}       -> False
     EditorEventReceived EvtShortcutRecordCancelled     -> False
@@ -4868,8 +5329,11 @@ mayAffectPreview action = case action of
     ToggleExtensionsPanel                 -> False
     UpdateExtensionParam{}                -> False
     ToggleCommandPalette                  -> False
+    OpenQuickSwitcher                     -> False
+    SetPaletteMode{}                      -> False
     CloseCommandPalette                   -> False
     UpdateCommandPaletteQuery{}           -> False
+    PaletteMoveSelection{}                -> False
     ToggleShortcutsModal                  -> False
     CloseShortcutsModal                   -> False
     ShortcutEditorAct{}                   -> False
@@ -4998,6 +5462,13 @@ mayAffectWritingStats action = case action of
     EditorEventReceived EvtToggleZenMode           -> False
     EditorEventReceived EvtOpenCommandPalette      -> False
     EditorEventReceived EvtOpenQuickSwitcher       -> False
+    EditorEventReceived EvtPaletteKeyNav{}         -> False
+    ToggleCommandPalette                           -> False
+    OpenQuickSwitcher                              -> False
+    SetPaletteMode{}                               -> False
+    CloseCommandPalette                            -> False
+    UpdateCommandPaletteQuery{}                    -> False
+    PaletteMoveSelection{}                         -> False
     EditorEventReceived EvtSplitRatioChanged{}     -> False
     DismissError                                   -> False
     DismissNotice                                  -> False
@@ -5050,6 +5521,7 @@ shouldCloseOverflowMenus action = case action of
     ToggleRevisionHistory                     -> True
     ToggleExtensionsPanel                     -> True
     ToggleCommandPalette                      -> True
+    OpenQuickSwitcher                         -> True
     FoldAllEditor                             -> True
     UnfoldAllEditor                           -> True
     ToggleOutlinePanel                        -> True
@@ -5110,6 +5582,7 @@ mayChangeSelectedDocument action = case action of
     EditorEventReceived EvtCloseSearch             -> False
     EditorEventReceived EvtOpenCommandPalette      -> False
     EditorEventReceived EvtOpenQuickSwitcher       -> False
+    EditorEventReceived EvtPaletteKeyNav{}         -> False
     EditorEventReceived EvtTogglePreview           -> False
     EditorEventReceived EvtToggleOutline           -> False
     EditorEventReceived EvtToggleZenMode           -> False
@@ -5183,8 +5656,11 @@ mayChangeSelectedDocument action = case action of
     ToggleExtensionsPanel                     -> False
     UpdateExtensionParam{}                    -> False
     ToggleCommandPalette                      -> False
+    OpenQuickSwitcher                         -> False
+    SetPaletteMode{}                          -> False
     CloseCommandPalette                       -> False
     UpdateCommandPaletteQuery{}               -> False
+    PaletteMoveSelection{}                    -> False
     ToggleShortcutsModal                      -> False
     CloseShortcutsModal                       -> False
     ShortcutEditorAct{}                       -> False
@@ -6554,6 +7030,7 @@ updateClientCore env action = case action of
                                                     , serverListOffset   = max 0 (s.serverListOffset - removedCount)
                                                     , cachedDocuments    = Map.delete docId s.cachedDocuments
                                                     , cachedDocSummaries = Map.delete docId s.cachedDocSummaries
+                                                    , recentDocIds       = removeMruItem docId s.recentDocIds
                                                     , storedDrafts       = case mOrphanDraft of
                                                         Just _  -> s.storedDrafts
                                                         Nothing -> Map.delete docId s.storedDrafts
@@ -6971,6 +7448,7 @@ updateClientCore env action = case action of
                                         , storedDrafts             = nextStoredDrafts
                                         , cursorPositions          = maybe s.cursorPositions (\ uid -> renameCursorPositionInMap uid docId doc.id s.cursorPositions) (currentUserId s)
                                         , writingGoals             = renameWritingGoalInMap docId doc.id s.writingGoals
+                                        , recentDocIds             = renameMruItem docId doc.id s.recentDocIds
                                         , pendingSaves             = Map.delete docId (Map.delete doc.id s.pendingSaves)
                                         , cachedDocuments          = Map.delete docId s.cachedDocuments
                                         , cachedDocSummaries       = Map.delete docId s.cachedDocSummaries
@@ -7023,6 +7501,10 @@ updateClientCore env action = case action of
                                             if idChanged
                                                 then renameWritingGoalInMap docId doc.id base.writingGoals
                                                 else base.writingGoals
+                                        , recentDocIds             =
+                                            if idChanged
+                                                then renameMruItem docId doc.id base.recentDocIds
+                                                else base.recentDocIds
                                         , cachedDocuments          = if idChanged then Map.delete docId base.cachedDocuments else base.cachedDocuments
                                         , cachedDocSummaries       = if idChanged then Map.delete docId base.cachedDocSummaries else base.cachedDocSummaries
                                         , syncConflicts            = Map.delete docId (Map.delete doc.id base.syncConflicts)
@@ -7165,21 +7647,15 @@ updateClientCore env action = case action of
                             then env.offlineStore.flushCursorPosition persistedPos
                             else env.offlineStore.putCursorPosition persistedPos
                 _ -> pure ()
-        EvtOpenCommandPalette -> do
-            st <- get
-            when (isJust st.selectedDocument && isEditorPaneVisible st) $ do
-                let opening :: Bool
-                    opening = not st.commandPaletteOpen
-                modify $ \ s -> s
-                    { commandPaletteOpen  = opening
-                    , commandPaletteQuery = ""
-                    , exportModalOpen     = not opening && s.exportModalOpen
-                    , shortcutsModalOpen  = not opening && s.shortcutsModalOpen
-                    }
-                when opening (io_ (env.sendEditorCmd CmdFocusCommandPaletteInput))
+        EvtOpenCommandPalette ->
+            openOrTogglePalette PaletteModeCommands
         EvtOpenQuickSwitcher ->
-            -- Phase 2 でクイックスイッチャーモーダル UI 起動へ接続する
-            pure ()
+            openOrTogglePalette PaletteModeQuickSwitcher
+        EvtPaletteKeyNav navKey -> case navKey of
+            "next"    -> updateClient env (PaletteMoveSelection 1)
+            "prev"    -> updateClient env (PaletteMoveSelection (-1))
+            "confirm" -> updateClient env PaletteConfirmSelection
+            _         -> pure ()
         EvtTogglePreview -> do
             st <- get
             when (isJust st.selectedDocument
@@ -7644,22 +8120,210 @@ updateClientCore env action = case action of
                 nextParams = Map.insert key nextMap stBefore.extensionParams
             modify (\ s -> s { extensionParams = nextParams, userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
             persistCurrentUserPrefs
-    ToggleCommandPalette -> do
+    ToggleCommandPalette ->
+        openOrTogglePalette PaletteModeCommands
+    OpenQuickSwitcher ->
+        openOrTogglePalette PaletteModeQuickSwitcher
+    SetPaletteMode nextMode -> do
         st <- get
-        when (isJust st.selectedDocument) $ do
-            let opening :: Bool
-                opening = not st.commandPaletteOpen
+        when (isJust (currentUserProfile st) && not (hasBlockingModalOpen st)) $ do
             modify $ \ s -> s
-                { commandPaletteOpen  = opening
+                { commandPaletteOpen  = True
+                , paletteMode         = nextMode
                 , commandPaletteQuery = ""
-                , exportModalOpen     = not opening && s.exportModalOpen
-                , shortcutsModalOpen  = not opening && s.shortcutsModalOpen
+                , paletteActiveIndex  = 0
+                , exportModalOpen     = False
+                , shortcutsModalOpen  = False
                 }
-            when opening (io_ (env.sendEditorCmd CmdFocusCommandPaletteInput))
+            io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
     CloseCommandPalette ->
-        modify (\ s -> s { commandPaletteOpen = False, commandPaletteQuery = "" })
+        modify (\ s -> s { commandPaletteOpen = False, commandPaletteQuery = "", paletteActiveIndex = 0 })
     UpdateCommandPaletteQuery q ->
-        modify (\ s -> s { commandPaletteQuery = q })
+        modify (\ s -> s { commandPaletteQuery = q, paletteActiveIndex = 0 })
+    PaletteMoveSelection delta -> do
+        st <- get
+        when st.commandPaletteOpen $ do
+            let itemCount :: Int
+                itemCount = case st.paletteMode of
+                    PaletteModeQuickSwitcher -> length (buildQuickDocCandidates env.messages st)
+                    PaletteModeCommands      -> length (buildPaletteCommands env.messages st)
+                nextIdx :: Int
+                nextIdx = moveActiveIndex itemCount st.paletteActiveIndex delta
+            modify (\ s -> s { paletteActiveIndex = nextIdx })
+            when (itemCount > 0) (io_ (env.sendEditorCmd CmdScrollActivePaletteOption))
+    PaletteConfirmSelection -> do
+        st <- get
+        when st.commandPaletteOpen $ case st.paletteMode of
+            PaletteModeQuickSwitcher ->
+                let docs :: [QuickDocCandidate]
+                    docs = buildQuickDocCandidates env.messages st
+                    idx :: Int
+                    idx = clampActiveIndex (length docs) st.paletteActiveIndex
+                in  case safeIndexList idx docs of
+                        Nothing   -> pure ()
+                        Just cand -> updateClient env (SelectQuickSwitcherDocument cand.summary.id)
+            PaletteModeCommands ->
+                let cmds :: [QuickCommandCandidate ClientAction]
+                    cmds = buildPaletteCommands env.messages st
+                    idx :: Int
+                    idx = clampActiveIndex (length cmds) st.paletteActiveIndex
+                in  case safeIndexList idx cmds of
+                        Nothing -> pure ()
+                        Just cand
+                            | cand.isDisabled -> pure ()
+                            | otherwise       -> updateClient env cand.action
+    SelectQuickSwitcherDocument docId -> do
+        modify (\ s -> s { commandPaletteOpen = False, commandPaletteQuery = "", paletteActiveIndex = 0 })
+        updateClient env (RequestOpenDocument docId)
+    ExecutePaletteAppCommand appCmdId -> do
+        st <- get
+        unless (isAppCommandDisabled st appCmdId) $ do
+            let nextRecent :: [PaletteCommandKey]
+                nextRecent = recordMruItem maxRecentCommands (PalKeyApp appCmdId) st.recentCmdKeys
+            case appCmdId of
+                AppCmdOpenQuickSwitcher -> do
+                    modify $ \ s -> s
+                        { commandPaletteOpen  = True
+                        , paletteMode         = PaletteModeQuickSwitcher
+                        , commandPaletteQuery = ""
+                        , paletteActiveIndex  = 0
+                        , recentCmdKeys       = nextRecent
+                        }
+                    io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
+                _ -> do
+                    modify $ \ s -> s
+                        { commandPaletteOpen  = False
+                        , commandPaletteQuery = ""
+                        , paletteActiveIndex  = 0
+                        , recentCmdKeys       = nextRecent
+                        }
+                    case appCmdId of
+                        AppCmdNewDocument ->
+                            updateClient env RequestCreateDocument
+                        AppCmdSaveDocument ->
+                            updateClient env SaveCurrentDocument
+                        AppCmdMoveToTrash ->
+                            for_ st.selectedDocument (\ d -> updateClient env (SoftDeleteDocument d.id))
+                        AppCmdExportOriginal ->
+                            updateClient env ExportCurrentDocument
+                        AppCmdOpenExportModal ->
+                            updateClient env OpenExportModal
+                        AppCmdImportDocument ->
+                            updateClient env RequestImportDocument
+                        AppCmdPrintDocument -> do
+                            modify (\ s -> s { mobilePane = PaneEditor })
+                            io_ (env.sendEditorCmd CmdPrintWindow)
+                        AppCmdToggleSearch -> do
+                            modify (\ s -> s { mobilePane = PaneEditor })
+                            updateClient env (ToggleSearchPanel False)
+                        AppCmdToggleReplace -> do
+                            modify (\ s -> s { mobilePane = PaneEditor })
+                            updateClient env (ToggleSearchPanel True)
+                        AppCmdToggleMetadata -> do
+                            modify (\ s -> s { mobilePane = PaneEditor })
+                            updateClient env ToggleMetadataPanel
+                        AppCmdToggleHistory -> do
+                            modify (\ s -> s { mobilePane = PaneEditor })
+                            updateClient env ToggleRevisionHistory
+                        AppCmdToggleExtensions ->
+                            updateClient env ToggleExtensionsPanel
+                        AppCmdToggleOutline -> do
+                            modify (\ s -> s { mobilePane = PaneEditor })
+                            updateClient env ToggleOutlinePanel
+                        AppCmdFoldAll -> do
+                            modify (\ s -> s { mobilePane = PaneEditor })
+                            updateClient env FoldAllEditor
+                        AppCmdUnfoldAll -> do
+                            modify (\ s -> s { mobilePane = PaneEditor })
+                            updateClient env UnfoldAllEditor
+                        AppCmdModeEdit -> do
+                            modify (\ s -> s { mobilePane = PaneEditor })
+                            updateClient env (SetEditorViewMode ModeEdit)
+                        AppCmdModeSplit -> do
+                            modify (\ s -> s { mobilePane = PaneEditor })
+                            updateClient env (SetEditorViewMode ModeSplit)
+                        AppCmdModePreview -> do
+                            modify (\ s -> s { mobilePane = PaneEditor })
+                            updateClient env (SetEditorViewMode ModePreview)
+                        AppCmdToggleVerticalPreview -> do
+                            let nextDir :: PreviewWritingDirection
+                                nextDir = case st.displaySettings.previewWritingDirection of
+                                    WritingHorizontal -> WritingVertical
+                                    WritingVertical   -> WritingHorizontal
+                            modify (\ s -> s { mobilePane = PaneEditor })
+                            updateClient env (SetPreviewWritingDirection nextDir)
+                            when (nextDir == WritingVertical && st.editorViewMode == ModeEdit) $
+                                updateClient env (SetEditorViewMode ModePreview)
+                        AppCmdToggleZenMode -> do
+                            modify (\ s -> s { mobilePane = PaneEditor })
+                            updateClient env ToggleZenMode
+                        AppCmdToggleDesktopSidebar ->
+                            updateClient env ToggleDesktopSidebar
+                        AppCmdCycleTheme ->
+                            let nextTheme :: ThemeMode
+                                nextTheme = case st.displaySettings.theme of
+                                    ThemeSystem -> ThemeLight
+                                    ThemeLight  -> ThemeDark
+                                    ThemeDark   -> ThemeSystem
+                            in  updateClient env (SetThemeMode nextTheme)
+                        AppCmdCycleLayoutDensity ->
+                            let nextDensity :: LayoutDensity
+                                nextDensity = case st.displaySettings.layoutDensity of
+                                    DensityAuto     -> DensityStandard
+                                    DensityStandard -> DensityCompact
+                                    DensityCompact  -> DensityAuto
+                            in  updateClient env (SetLayoutDensity nextDensity)
+                        AppCmdToggleDisplaySettings ->
+                            updateClient env ToggleDisplaySettings
+                        AppCmdSyncNow ->
+                            updateClient env TriggerSyncQueue
+                        AppCmdOpenShortcutsHelp ->
+                            updateClient env ToggleShortcutsModal
+                        AppCmdOpenAccountSettings ->
+                            updateClient env ToggleAccountSettings
+                        AppCmdOpenVersionInfo ->
+                            updateClient env OpenVersionInfoModal
+    ExecutePaletteExtensionCommand extId cmdId -> do
+        st <- get
+        unless (isExtensionCommandDisabled st extId cmdId) $ do
+            modify $ \ s -> s
+                { commandPaletteOpen  = False
+                , commandPaletteQuery = ""
+                , paletteActiveIndex  = 0
+                , recentCmdKeys       = recordMruItem maxRecentCommands (PalKeyExt extId cmdId) s.recentCmdKeys
+                , mobilePane          = PaneEditor
+                }
+            updateClient env (RunExtensionCommand extId cmdId)
+    ExecutePaletteMacroBasic macroCmd -> do
+        st <- get
+        unless (isMacroBasicCommandDisabled st macroCmd) $ do
+            let palKey :: PaletteCommandKey
+                palKey = macroBasicCommandKey macroCmd
+                switchToEditor :: Bool
+                switchToEditor = macroCmd /= MacroBasicOpenManager && isJust st.selectedDocument
+            modify $ \ s -> s
+                { commandPaletteOpen  = False
+                , commandPaletteQuery = ""
+                , paletteActiveIndex  = 0
+                , recentCmdKeys       = recordMruItem maxRecentCommands palKey s.recentCmdKeys
+                , mobilePane          = if switchToEditor then PaneEditor else s.mobilePane
+                }
+            case macroCmd of
+                MacroBasicToggleRecord -> updateClient env ToggleMacroRecording
+                MacroBasicPlayActive   -> updateClient env PlayActiveMacroOnce
+                MacroBasicPlayRepeat   -> updateClient env (OpenMacroRepeatModal Nothing)
+                MacroBasicOpenManager  -> updateClient env OpenMacroManagerModal
+    ExecutePaletteMacroSlot targetSlotId -> do
+        st <- get
+        unless (isMacroSlotCommandDisabled st targetSlotId) $ do
+            modify $ \ s -> s
+                { commandPaletteOpen  = False
+                , commandPaletteQuery = ""
+                , paletteActiveIndex  = 0
+                , recentCmdKeys       = recordMruItem maxRecentCommands (PalKeyMacroRunSlot targetSlotId) s.recentCmdKeys
+                , mobilePane          = PaneEditor
+                }
+            updateClient env (PlayMacroSlotOnce targetSlotId)
     ToggleExtensionsPanel -> do
         st <- get
         when (isJust (currentUserProfile st)) $
@@ -8122,6 +8786,7 @@ updateClientCore env action = case action of
                                             , conflictWriteRollbacks = Map.delete did base.conflictWriteRollbacks
                                             , cursorPositions        = Map.delete did base.cursorPositions
                                             , writingGoals           = Map.delete did base.writingGoals
+                                            , recentDocIds           = removeMruItem did base.recentDocIds
                                             }
                                 when (Map.member did st.writingGoals) $ do
                                     modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
@@ -9244,6 +9909,7 @@ updateClientCore env action = case action of
                             , storedDrafts             = nextStoredDrafts
                             , cursorPositions          = maybe s.cursorPositions (\ oldId -> renameCursorPositionInMap uid oldId newDocId s.cursorPositions) mOldId
                             , writingGoals             = maybe s.writingGoals (\ oldId -> renameWritingGoalInMap oldId newDocId s.writingGoals) mOldId
+                            , recentDocIds             = maybe s.recentDocIds (\ oldId -> renameMruItem oldId newDocId s.recentDocIds) mOldId
                             , cachedDocuments          = maybe id Map.delete mOldId s.cachedDocuments
                             , cachedDocSummaries       = maybe id Map.delete mOldId s.cachedDocSummaries
                             , pendingSaves             = maybe id Map.delete mOldId (Map.delete newDocId s.pendingSaves)
@@ -9357,6 +10023,7 @@ updateClientCore env action = case action of
                             , orphanedDrafts           = if isPermanent then Map.delete docId s.orphanedDrafts else s.orphanedDrafts
                             , cursorPositions          = if isPermanent then Map.delete docId s.cursorPositions else s.cursorPositions
                             , writingGoals             = if isPermanent then Map.delete docId s.writingGoals else s.writingGoals
+                            , recentDocIds             = removeMruItem docId s.recentDocIds
                             , cachedDocuments          = nextCachedDocs
                             , cachedDocSummaries       = nextCachedSummaries
                             , selectedDocument         = nextSelectedDoc
@@ -9730,6 +10397,10 @@ updateClientCore env action = case action of
                                     if idChanged
                                         then renameWritingGoalInMap docId doc.id s.writingGoals
                                         else s.writingGoals
+                                , recentDocIds       =
+                                    if idChanged
+                                        then renameMruItem docId doc.id s.recentDocIds
+                                        else s.recentDocIds
                                 , syncConflicts      = nextConflicts
                                 , documentSummaries  = nextSummaries
                                 , selectedDocument   = if isSameSelected then Just doc else s.selectedDocument
@@ -10751,6 +11422,7 @@ updateClientCore env action = case action of
             io_ (env.sendEditorCmd CmdMacroCancelRecording)
         modify $ \ s -> setAutoDismissNotice env.messages.macroUi.noticeSlotDeleted s
             { macroStore           = deleteMacroSlot sid s.macroStore
+            , recentCmdKeys        = removeMruItem (PalKeyMacroRunSlot sid) s.recentCmdKeys
             , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
             , macroUiState         = s.macroUiState
                 { macroRecording      = not deletingRecordingSlot && s.macroUiState.macroRecording
@@ -11361,6 +12033,7 @@ updateClientCore env action = case action of
                         other                       -> other
                     , mobilePane         = if wasSelected then PaneList else s.mobilePane
                     , writingGoals       = Map.delete docId s.writingGoals
+                    , recentDocIds       = removeMruItem docId s.recentDocIds
                     , lastError          = Nothing
                     }
                     & setAutoDismissNotice env.messages.noticeLocalDocDiscarded
@@ -11424,6 +12097,27 @@ updateClientCore env action = case action of
             io_ $ do
                 env.offlineStore.putUserExtensionPrefs uid prefs
                 env.offlineStore.broadcastTabEvent (TabUserPrefsUpdated uid)
+
+    openOrTogglePalette :: PaletteMode -> Effect () () ClientState ClientAction
+    openOrTogglePalette targetMode = do
+        st <- get
+        let closing :: Bool
+            closing = st.commandPaletteOpen && st.paletteMode == targetMode
+            opening :: Bool
+            opening = not closing
+        when (isJust (currentUserProfile st) && (not opening || not (hasBlockingModalOpen st))) $ do
+            modify $ \ s -> s
+                { commandPaletteOpen  = opening
+                , paletteMode         = if opening then targetMode else s.paletteMode
+                , commandPaletteQuery = ""
+                , paletteActiveIndex  = 0
+                , exportModalOpen     = not opening && s.exportModalOpen
+                , shortcutsModalOpen  = not opening && s.shortcutsModalOpen
+                , headerMenuOpen      = False
+                , toolbarMenuOpen     = False
+                , statsPopoverOpen    = False
+                }
+            when opening (io_ (env.sendEditorCmd CmdFocusCommandPaletteInput))
 
     resetEditorForDocumentLeave :: Effect () () ClientState ClientAction
     resetEditorForDocumentLeave = do
@@ -13031,6 +13725,10 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , userPrefsMutationSeq         = state.userPrefsMutationSeq + 1
     , commandPaletteOpen           = False
     , commandPaletteQuery          = ""
+    , paletteMode                  = PaletteModeCommands
+    , paletteActiveIndex           = 0
+    , recentDocIds                 = []
+    , recentCmdKeys                = []
     , exportModalOpen              = False
     , shortcutsModalOpen           = False
     , shortcutEditor               = emptyShortcutEditorState
@@ -13160,6 +13858,10 @@ resetWorkspaceForAuthenticated session mNotice state =
     , userPrefsMutationSeq         = state.userPrefsMutationSeq + 1
     , commandPaletteOpen           = False
     , commandPaletteQuery          = ""
+    , paletteMode                  = PaletteModeCommands
+    , paletteActiveIndex           = 0
+    , recentDocIds                 = []
+    , recentCmdKeys                = []
     , exportModalOpen              = False
     , shortcutsModalOpen           = False
     , shortcutEditor               = emptyShortcutEditorState

@@ -10,6 +10,7 @@ module TamaTsuzura.Client.I18n
     , MacroUiMessages(..)
     , WritingStatsMessages(..)
     , EditorToolsMessages(..)
+    , PaletteUiMessages(..)
     , jaMessages
     , formatDocumentFormat
     , formatExtensionCategory
@@ -1200,6 +1201,8 @@ data UiMessages = UiMessages
       -- ^ 執筆統計ポップオーバー・選択文字数・目標進捗 UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     , editorToolsUi                  :: !EditorToolsMessages
       -- ^ 不可視文字可視化・コード折りたたみ・アウトライン UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
+    , paletteUi                      :: !PaletteUiMessages
+      -- ^ 文書クイックスイッチャーおよび拡張コマンドパレット用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     } deriving (Eq, Show)
 
 -- | バージョン情報・デプロイ更新日時・Service Worker 稼働状態モーダル用の独立文言レコード。
@@ -1659,6 +1662,175 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ ショートカット一覧モーダル用の文書クイックスイッチャー起動操作名
     , shortcutNoteQuickSwitcher      :: !Text
       -- ^ 文書クイックスイッチャーの印刷ショートカット共存および代替導線注記
+    } deriving (Eq, Show)
+
+-- | 文書クイックスイッチャーおよび拡張コマンドパレット用の独立文言レコード。
+-- 巨大な 'UiMessages' へ直接フィールドを増やすことによる GHC Wasm バイナリ肥大化を避けるため分離している。
+data PaletteUiMessages = PaletteUiMessages
+    { actionOpenQuickSwitcher         :: !Text
+      -- ^ ヘッダ／一覧に配置する文書クイックスイッチャー起動ボタンラベル
+    , actionOpenQuickSwitcherAria     :: !Text
+      -- ^ 文書クイックスイッチャー起動ボタンの aria-label
+    , actionOpenCommandPaletteAria    :: !Text
+      -- ^ コマンドパレット起動ボタンの aria-label
+    , tabQuickSwitcher                :: !Text
+      -- ^ パレットモード切替タブ: 文書切替
+    , tabCommandPalette               :: !Text
+      -- ^ パレットモード切替タブ: コマンド
+    , quickSwitcherTitle              :: !Text
+      -- ^ 文書クイックスイッチャーモード時のモーダル見出し
+    , quickSwitcherPlaceholder        :: !Text
+      -- ^ 文書クイックスイッチャー検索欄プレースホルダー
+    , quickSwitcherEmpty              :: !Text
+      -- ^ 一致する文書がない場合の案内
+    , commandPaletteSearchPlaceholder :: !Text
+      -- ^ 拡張コマンドパレット検索欄プレースホルダー
+    , statusMatchesSuffix             :: !Text
+      -- ^ 候補件数ライブ通知の接尾辞 (例: " 件の候補")
+    , statusKeyboardHint              :: !Text
+      -- ^ PC 向けキーボード操作ヒント
+    , listboxQuickSwitcherAria        :: !Text
+      -- ^ 文書候補リストボックスの aria-label
+    , listboxCommandPaletteAria       :: !Text
+      -- ^ コマンド候補リストボックスの aria-label
+    , badgeCurrentDoc                 :: !Text
+      -- ^ 現在開いている文書を示すバッジ
+    , badgeRecentItem                 :: !Text
+      -- ^ 最近開いた文書／最近使用したコマンドを示すバッジ
+    , badgeOfflineCached              :: !Text
+      -- ^ オフラインキャッシュ済み文書を示すバッジ
+    , catDocument                     :: !Text
+      -- ^ コマンドカテゴリ: 文書
+    , catEditor                       :: !Text
+      -- ^ コマンドカテゴリ: 編集・パネル
+    , catView                         :: !Text
+      -- ^ コマンドカテゴリ: 表示
+    , catSyncAccount                  :: !Text
+      -- ^ コマンドカテゴリ: 同期・設定
+    , catExtension                    :: !Text
+      -- ^ コマンドカテゴリ: 拡張機能
+    , catMacro                        :: !Text
+      -- ^ コマンドカテゴリ: マクロ
+    , cmdNewDocument                  :: !Text
+      -- ^ コマンド: 新規文書を作成
+    , cmdNewDocumentDesc              :: !Text
+      -- ^ 説明: 新規文書を作成
+    , cmdSaveDocument                 :: !Text
+      -- ^ コマンド: 現在の文書を保存
+    , cmdSaveDocumentDesc             :: !Text
+      -- ^ 説明: 現在の文書を保存
+    , cmdOpenQuickSwitcher            :: !Text
+      -- ^ コマンド: 文書を切り替え (クイックスイッチャー)
+    , cmdOpenQuickSwitcherDesc        :: !Text
+      -- ^ 説明: 文書を切り替え
+    , cmdMoveToTrash                  :: !Text
+      -- ^ コマンド: 現在の文書をゴミ箱へ移動
+    , cmdMoveToTrashDesc              :: !Text
+      -- ^ 説明: 現在の文書をゴミ箱へ移動
+    , cmdExportOriginal               :: !Text
+      -- ^ コマンド: 原本エクスポート
+    , cmdExportOriginalDesc           :: !Text
+      -- ^ 説明: 原本エクスポート
+    , cmdOpenExportModal              :: !Text
+      -- ^ コマンド: 形式変換出力モーダルを開く
+    , cmdOpenExportModalDesc          :: !Text
+      -- ^ 説明: 形式変換出力モーダルを開く
+    , cmdImportDocument               :: !Text
+      -- ^ コマンド: ファイルからインポート
+    , cmdImportDocumentDesc           :: !Text
+      -- ^ 説明: ファイルからインポート
+    , cmdPrintDocument                :: !Text
+      -- ^ コマンド: 現在の文書を印刷
+    , cmdPrintDocumentDesc            :: !Text
+      -- ^ 説明: 現在の文書を印刷
+    , cmdToggleSearch                 :: !Text
+      -- ^ コマンド: 文書内検索を開く
+    , cmdToggleSearchDesc             :: !Text
+      -- ^ 説明: 文書内検索を開く
+    , cmdToggleReplace                :: !Text
+      -- ^ コマンド: 検索と置換を開く
+    , cmdToggleReplaceDesc            :: !Text
+      -- ^ 説明: 検索と置換を開く
+    , cmdToggleMetadata               :: !Text
+      -- ^ コマンド: 整理パネル（フォルダ・タグ）を開閉
+    , cmdToggleMetadataDesc           :: !Text
+      -- ^ 説明: 整理パネルを開閉
+    , cmdToggleHistory                :: !Text
+      -- ^ コマンド: リビジョン履歴パネルを開閉
+    , cmdToggleHistoryDesc            :: !Text
+      -- ^ 説明: リビジョン履歴パネルを開閉
+    , cmdToggleExtensions             :: !Text
+      -- ^ コマンド: 拡張機能管理パネルを開閉
+    , cmdToggleExtensionsDesc         :: !Text
+      -- ^ 説明: 拡張機能管理パネルを開閉
+    , cmdToggleOutline                :: !Text
+      -- ^ コマンド: ライブアウトラインを開閉
+    , cmdToggleOutlineDesc            :: !Text
+      -- ^ 説明: ライブアウトラインを開閉
+    , cmdFoldAll                      :: !Text
+      -- ^ コマンド: 見出し・コードをすべて折りたたむ
+    , cmdFoldAllDesc                  :: !Text
+      -- ^ 説明: すべて折りたたむ
+    , cmdUnfoldAll                    :: !Text
+      -- ^ コマンド: 折りたたみをすべて展開する
+    , cmdUnfoldAllDesc                :: !Text
+      -- ^ 説明: すべて展開
+    , cmdModeEdit                     :: !Text
+      -- ^ コマンド: 表示モードを編集へ切替
+    , cmdModeEditDesc                 :: !Text
+      -- ^ 説明: 編集モード
+    , cmdModeSplit                    :: !Text
+      -- ^ コマンド: 表示モードを分割へ切替
+    , cmdModeSplitDesc                :: !Text
+      -- ^ 説明: 分割モード
+    , cmdModePreview                  :: !Text
+      -- ^ コマンド: 表示モードをプレビューへ切替
+    , cmdModePreviewDesc              :: !Text
+      -- ^ 説明: プレビューモード
+    , cmdToggleVerticalPreview        :: !Text
+      -- ^ コマンド: 縦書き／横書きプレビューを切替
+    , cmdToggleVerticalPreviewDesc    :: !Text
+      -- ^ 説明: 縦書き／横書き切替
+    , cmdToggleZenMode                :: !Text
+      -- ^ コマンド: 集中（Zen）モードを切替
+    , cmdToggleZenModeDesc            :: !Text
+      -- ^ 説明: 集中モード切替
+    , cmdToggleDesktopSidebar         :: !Text
+      -- ^ コマンド: サイドバーの折りたたみ／展開を切替
+    , cmdToggleDesktopSidebarDesc     :: !Text
+      -- ^ 説明: サイドバー切替
+    , cmdCycleTheme                   :: !Text
+      -- ^ コマンド: 配色テーマを切替
+    , cmdCycleThemeDesc               :: !Text
+      -- ^ 説明: 配色テーマ切替
+    , cmdCycleLayoutDensity           :: !Text
+      -- ^ コマンド: レイアウト密度を切替
+    , cmdCycleLayoutDensityDesc       :: !Text
+      -- ^ 説明: レイアウト密度切替
+    , cmdToggleDisplaySettings        :: !Text
+      -- ^ コマンド: 表示設定パネルを開閉
+    , cmdToggleDisplaySettingsDesc    :: !Text
+      -- ^ 説明: 表示設定パネル開閉
+    , cmdSyncNow                      :: !Text
+      -- ^ コマンド: 今すぐ同期（手動同期）
+    , cmdSyncNowDesc                  :: !Text
+      -- ^ 説明: 手動同期
+    , cmdOpenShortcutsHelp            :: !Text
+      -- ^ コマンド: ショートカット一覧を表示
+    , cmdOpenShortcutsHelpDesc        :: !Text
+      -- ^ 説明: ショートカット一覧
+    , cmdOpenAccountSettings          :: !Text
+      -- ^ コマンド: アカウント設定を開く
+    , cmdOpenAccountSettingsDesc      :: !Text
+      -- ^ 説明: アカウント設定
+    , cmdOpenVersionInfo              :: !Text
+      -- ^ コマンド: バージョン情報を表示
+    , cmdOpenVersionInfoDesc          :: !Text
+      -- ^ 説明: バージョン情報
+    , cmdRunMacroSlotPrefix           :: !Text
+      -- ^ 個別マクロスロット直接実行コマンドの接頭辞 (例: "マクロ実行: ")
+    , cmdRunMacroSlotDescPrefix       :: !Text
+      -- ^ 個別マクロスロット説明の接頭辞
     } deriving (Eq, Show)
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -2458,6 +2630,90 @@ jaMessages = UiMessages
         , exportHtmlWritingVertical      = "縦書き（小説・日本語文芸向け）"
         , shortcutLabelQuickSwitcher     = "文書クイックスイッチャー"
         , shortcutNoteQuickSwitcher      = "ブラウザ標準の印刷 (Ctrl+P / ⌘P) を維持しています。設定から任意のキーへ変更でき、ヘッダ・一覧からも開けます。"
+        }
+    , paletteUi = PaletteUiMessages
+        { actionOpenQuickSwitcher         = "クイック切替"
+        , actionOpenQuickSwitcherAria     = "文書クイックスイッチャーを開く"
+        , actionOpenCommandPaletteAria    = "コマンドパレットを開く"
+        , tabQuickSwitcher                = "文書切替"
+        , tabCommandPalette               = "コマンド"
+        , quickSwitcherTitle              = "文書クイックスイッチャー"
+        , quickSwitcherPlaceholder        = "タイトル・フォルダ・タグで文書を検索..."
+        , quickSwitcherEmpty              = "一致する文書がありません。"
+        , commandPaletteSearchPlaceholder = "操作・拡張コマンド・マクロを検索..."
+        , statusMatchesSuffix             = " 件の候補"
+        , statusKeyboardHint              = "↑↓ 選択 / Enter 実行 / Esc 閉じる"
+        , listboxQuickSwitcherAria        = "文書候補一覧"
+        , listboxCommandPaletteAria       = "コマンド候補一覧"
+        , badgeCurrentDoc                 = "現在"
+        , badgeRecentItem                 = "最近"
+        , badgeOfflineCached              = "オフライン"
+        , catDocument                     = "文書"
+        , catEditor                       = "編集・パネル"
+        , catView                         = "表示"
+        , catSyncAccount                  = "同期・設定"
+        , catExtension                    = "拡張機能"
+        , catMacro                        = "マクロ"
+        , cmdNewDocument                  = "新規文書を作成"
+        , cmdNewDocumentDesc              = "新しい空の文書を作成する"
+        , cmdSaveDocument                 = "現在の文書を保存"
+        , cmdSaveDocumentDesc             = "編集中の文書をサーバへ明示保存する"
+        , cmdOpenQuickSwitcher            = "文書クイックスイッチャーを開く"
+        , cmdOpenQuickSwitcherDesc        = "タイトル・フォルダ・タグ検索で別の文書へ瞬時に切り替える"
+        , cmdMoveToTrash                  = "現在の文書をゴミ箱へ移動"
+        , cmdMoveToTrashDesc              = "開いている文書をゴミ箱へ論理削除する"
+        , cmdExportOriginal               = "原本エクスポート"
+        , cmdExportOriginalDesc           = "現在の文書を Markdown / テキスト形式でダウンロードする"
+        , cmdOpenExportModal              = "形式変換出力モーダルを開く"
+        , cmdOpenExportModalDesc          = "スタンドアロン HTML や小説投稿サイト向けに形式変換・コピーする"
+        , cmdImportDocument               = "ファイルからインポート"
+        , cmdImportDocumentDesc           = "ローカルの .md / .txt ファイルを新規文書として読み込む"
+        , cmdPrintDocument                = "現在の文書を印刷"
+        , cmdPrintDocumentDesc            = "ブラウザの印刷／PDF 保存ダイアログを開く"
+        , cmdToggleSearch                 = "文書内検索を開く"
+        , cmdToggleSearchDesc             = "エディタ内の検索パネルを開く"
+        , cmdToggleReplace                = "検索と置換を開く"
+        , cmdToggleReplaceDesc            = "エディタ内の検索・置換パネルを開く"
+        , cmdToggleMetadata               = "整理パネル（フォルダ・タグ）の開閉"
+        , cmdToggleMetadataDesc           = "フォルダパス・タグ・形式の設定パネルを切り替える"
+        , cmdToggleHistory                = "リビジョン履歴の開閉"
+        , cmdToggleHistoryDesc            = "過去リビジョン一覧・差分比較・復元パネルを切り替える"
+        , cmdToggleExtensions             = "拡張機能管理の開閉"
+        , cmdToggleExtensionsDesc         = "同梱拡張機能の有効化・パラメータ設定パネルを切り替える"
+        , cmdToggleOutline                = "ライブアウトラインの開閉"
+        , cmdToggleOutlineDesc            = "Markdown 見出し一覧パネルを切り替える"
+        , cmdFoldAll                      = "見出し・コードをすべて折りたたむ"
+        , cmdFoldAllDesc                  = "Markdown 見出しセクションとコードブロックを一括折りたたみする"
+        , cmdUnfoldAll                    = "折りたたみをすべて展開する"
+        , cmdUnfoldAllDesc                = "エディタ内の折りたたみをすべて展開する"
+        , cmdModeEdit                     = "表示モード: 編集"
+        , cmdModeEditDesc                 = "エディタ単独の編集表示へ切り替える"
+        , cmdModeSplit                    = "表示モード: 分割"
+        , cmdModeSplitDesc                = "エディタとプレビューの分割表示へ切り替える"
+        , cmdModePreview                  = "表示モード: プレビュー"
+        , cmdModePreviewDesc              = "Markdown プレビュー表示へ切り替える"
+        , cmdToggleVerticalPreview        = "縦書き／横書きプレビュー切替"
+        , cmdToggleVerticalPreviewDesc    = "プレビューの縦書き（vertical-rl）と横書きを切り替える"
+        , cmdToggleZenMode                = "集中（Zen）モード切替"
+        , cmdToggleZenModeDesc            = "周囲の UI を隠して執筆へ集中する"
+        , cmdToggleDesktopSidebar         = "サイドバー折りたたみ／展開"
+        , cmdToggleDesktopSidebarDesc     = "PC 画面の文書一覧サイドバーの表示を切り替える"
+        , cmdCycleTheme                   = "配色テーマを切替"
+        , cmdCycleThemeDesc               = "自動 → ライト → ダークの順に配色テーマを切り替える"
+        , cmdCycleLayoutDensity           = "レイアウト密度を切替"
+        , cmdCycleLayoutDensityDesc       = "自動 → 標準 → コンパクトの順に UI 密度を切り替える"
+        , cmdToggleDisplaySettings        = "表示設定パネルの開閉"
+        , cmdToggleDisplaySettingsDesc    = "テーマ・書体・行間・本文幅などの表示設定バーを切り替える"
+        , cmdSyncNow                      = "今すぐ同期（手動同期）"
+        , cmdSyncNowDesc                  = "未同期の保存キューをサーバへ再送する"
+        , cmdOpenShortcutsHelp            = "ショートカット一覧を表示"
+        , cmdOpenShortcutsHelpDesc        = "キーボードショートカットの確認・カスタマイズ画面を開く"
+        , cmdOpenAccountSettings          = "アカウント設定を開く"
+        , cmdOpenAccountSettingsDesc      = "表示名変更・パスワード変更・全端末ログアウトを開く"
+        , cmdOpenVersionInfo              = "バージョン情報を表示"
+        , cmdOpenVersionInfoDesc          = "クライアント／サーバのバージョンと Service Worker 状態を確認する"
+        , cmdRunMacroSlotPrefix           = "マクロ実行: "
+        , cmdRunMacroSlotDescPrefix       = "登録済みマクロスロットを 1 回再生 — "
         }
     }
 

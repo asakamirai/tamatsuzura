@@ -1550,6 +1550,34 @@ class TamaTsuzuraEditorManager {
       }
     }
 
+    // Keyboard navigation inside the unified Quick Switcher / Command Palette combobox input.
+    // Respect IME composition (isComposing / keyCode 229) so confirming kanji never triggers premature selection.
+    if (event.target && event.target.id === "tt-command-palette-input") {
+      if (event.isComposing || event.keyCode === 229) {
+        return;
+      }
+      if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          event.stopPropagation();
+          this.emit({ type: "paletteKeyNav", nav: "next" });
+          return;
+        }
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          event.stopPropagation();
+          this.emit({ type: "paletteKeyNav", nav: "prev" });
+          return;
+        }
+        if (event.key === "Enter") {
+          event.preventDefault();
+          event.stopPropagation();
+          this.emit({ type: "paletteKeyNav", nav: "confirm" });
+          return;
+        }
+      }
+    }
+
     if (event.key === "Enter" && this.view) {
       const target = event.target;
       const targetId = target && typeof target.id === "string" ? target.id : "";
@@ -1626,14 +1654,25 @@ class TamaTsuzuraEditorManager {
       return;
     }
 
-    // Quick Switcher works on any authenticated screen (even with no document selected or on list pane)
-    // and toggles/switches cleanly when the palette modal is already open.
+    // Quick Switcher and Command Palette work on any authenticated screen
+    // (including when no document is selected or on the mobile document list screen)
+    // and toggle/switch cleanly when the palette modal is already open.
     if (actionTarget === "builtin:quick_switcher") {
       if (isAuthenticatedUi && (!hasActiveModal || hasCommandPaletteModal)) {
         event.preventDefault();
         event.stopPropagation();
         this.flushPendingBeforeShortcutEmit();
         this.emit({ type: "openQuickSwitcher" });
+      }
+      return;
+    }
+
+    if (actionTarget === "builtin:command_palette") {
+      if (isAuthenticatedUi && (!hasActiveModal || hasCommandPaletteModal)) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.flushPendingBeforeShortcutEmit();
+        this.emit({ type: "openCommandPalette" });
       }
       return;
     }
@@ -1683,15 +1722,6 @@ class TamaTsuzuraEditorManager {
         event.stopPropagation();
         this.flushPendingBeforeShortcutEmit();
         this.emit({ type: "macroOpenManagerShortcut" });
-      }
-      return;
-    }
-
-    if (actionTarget === "builtin:command_palette") {
-      if (hasVisibleEditorShell) {
-        event.preventDefault();
-        event.stopPropagation();
-        this.emit({ type: "openCommandPalette" });
       }
       return;
     }
@@ -3744,6 +3774,39 @@ class TamaTsuzuraEditorManager {
             requestAnimationFrame(() => tryFocus(2));
           } else {
             tryFocus(0);
+          }
+        }
+        break;
+      case "scrollActivePaletteOption":
+        if (typeof document !== "undefined") {
+          const scrollActive = () => {
+            const activeEl = document.querySelector('#tt-command-palette-listbox [role="option"][aria-selected="true"]');
+            if (activeEl && typeof activeEl.scrollIntoView === "function") {
+              activeEl.scrollIntoView({ block: "nearest" });
+            }
+          };
+          // Wait two animation frames so Miso's async VDOM patch lands aria-selected="true" before scrolling.
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => requestAnimationFrame(scrollActive));
+          } else {
+            scrollActive();
+          }
+        }
+        break;
+      case "printWindow":
+        if (typeof window !== "undefined" && typeof window.print === "function") {
+          const runPrint = () => {
+            try {
+              window.print();
+            } catch (_printErr) {
+              // Ignore print failures in restricted embedded frames
+            }
+          };
+          // Wait two animation frames so Miso paints the closed palette modal before blocking window.print().
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => requestAnimationFrame(runPrint));
+          } else {
+            runPrint();
           }
         }
         break;

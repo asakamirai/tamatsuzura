@@ -1971,6 +1971,8 @@ body {
 .tt-command-palette-meta {
   font-size: 0.76rem;
   color: var(--tt-muted);
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 /* Keyboard shortcuts help modal (M30) */
@@ -8783,5 +8785,310 @@ body {
     max-width: 100% !important;
     max-height: none !important;
     overflow: visible !important;
+  }
+}
+
+/* ============================================================================
+ * M50: Quick Switcher & Expanded Command Palette (ARIA Combobox + Compact UI)
+ * ============================================================================ */
+
+.tt-command-palette {
+  max-height: min(78dvh, calc(var(--tt-viewport-height, 100dvh) - 2rem));
+}
+
+.tt-palette-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.tt-palette-title {
+  margin: 0;
+}
+
+.tt-palette-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--tt-border);
+  border-radius: 8px;
+  background: var(--tt-surface-muted);
+  flex-shrink: 0;
+}
+
+.tt-palette-tab {
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--tt-muted);
+  padding: 0.28rem 0.65rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  line-height: 1.25;
+  cursor: pointer;
+  white-space: nowrap;
+  touch-action: manipulation;
+}
+
+.tt-palette-tab:hover {
+  color: var(--tt-text);
+}
+
+.tt-palette-tab-active {
+  background: var(--tt-surface);
+  color: var(--tt-primary-text);
+  border-color: var(--tt-border);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.tt-palette-tab:focus-visible {
+  outline: 2px solid var(--tt-primary-text);
+  outline-offset: -2px;
+}
+
+.tt-palette-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.74rem;
+  color: var(--tt-muted);
+  line-height: 1.3;
+  min-height: 1.05rem;
+}
+
+.tt-palette-status-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.tt-palette-kbd-hint {
+  white-space: nowrap;
+}
+
+.tt-command-palette-list {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.tt-command-palette-list-empty {
+  display: none;
+}
+
+.tt-palette-empty-msg {
+  margin: 0.25rem 0;
+}
+
+.tt-command-palette-option {
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.tt-command-palette-head {
+  flex-wrap: wrap;
+}
+
+.tt-palette-cmd-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38rem;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.tt-palette-item-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.tt-palette-cat-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.06rem 0.38rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  line-height: 1.25;
+  background: var(--tt-surface-muted);
+  color: var(--tt-muted);
+  border: 1px solid var(--tt-border);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.tt-palette-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.24rem;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.tt-palette-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.05rem 0.36rem;
+  border-radius: 999px;
+  font-size: 0.66rem;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.tt-palette-badge-current {
+  background: var(--tt-primary-soft);
+  color: var(--tt-primary-text);
+}
+
+.tt-palette-badge-recent {
+  background: var(--tt-surface-muted);
+  color: var(--tt-text);
+  border: 1px solid var(--tt-border);
+}
+
+.tt-palette-badge-offline {
+  background: var(--tt-warn-bg);
+  color: var(--tt-warn-text);
+}
+
+.tt-command-palette-item-active:disabled {
+  border-color: var(--tt-primary);
+  background: var(--tt-surface-subtle);
+}
+
+.tt-editor-empty .tt-modal-actions {
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+:root[data-theme="dark"] .tt-palette-tab-active {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .tt-palette-tab-active {
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  }
+}
+
+/* Narrow / touch Standard mode preserves >= 44px touch targets */
+@media (max-width: 899px) {
+  .tt-palette-tab {
+    min-height: 44px;
+    padding: 0.35rem 0.72rem;
+  }
+
+  .tt-command-palette-item {
+    min-height: 44px;
+  }
+}
+
+@media (pointer: coarse) {
+  .tt-palette-kbd-hint {
+    display: none;
+  }
+
+  .tt-palette-tab {
+    min-height: 44px;
+    padding: 0.35rem 0.72rem;
+  }
+
+  .tt-command-palette-item {
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 599px) {
+  .tt-palette-kbd-hint {
+    display: none;
+  }
+}
+
+/* Compact density overrides (explicit compact, all widths) */
+:root[data-layout-density="compact"] .tt-palette-header {
+  gap: 0.35rem;
+}
+
+:root[data-layout-density="compact"] .tt-palette-header .tt-palette-title {
+  margin: 0;
+}
+
+:root[data-layout-density="compact"] .tt-palette-empty-msg {
+  margin: 0.2rem 0;
+}
+
+:root[data-layout-density="compact"] .tt-palette-tab {
+  min-height: 28px;
+  padding: 0.18rem 0.5rem;
+  font-size: 0.74rem;
+}
+
+:root[data-layout-density="compact"] .tt-palette-status-row {
+  font-size: 0.68rem;
+}
+
+:root[data-layout-density="compact"] .tt-command-palette-item {
+  min-height: 32px;
+  padding: 0.34rem 0.48rem;
+}
+
+:root[data-layout-density="compact"] .tt-palette-cat-badge,
+:root[data-layout-density="compact"] .tt-palette-badge {
+  font-size: 0.64rem;
+  padding: 0.04rem 0.3rem;
+}
+
+/* Auto density compact overrides on narrow screens (<= 600px) */
+@media (max-width: 600px) {
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-palette-header {
+    gap: 0.35rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-palette-header .tt-palette-title {
+    margin: 0;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-palette-empty-msg {
+    margin: 0.2rem 0;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-palette-tab {
+    min-height: 28px;
+    padding: 0.18rem 0.5rem;
+    font-size: 0.74rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-palette-status-row {
+    font-size: 0.68rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-command-palette-item {
+    min-height: 32px;
+    padding: 0.34rem 0.48rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-palette-cat-badge,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-palette-badge {
+    font-size: 0.64rem;
+    padding: 0.04rem 0.3rem;
+  }
+}
+
+/* Ultra-narrow (<= 359px) safeguards */
+@media (max-width: 359px) {
+  .tt-palette-header {
+    gap: 0.25rem;
+  }
+
+  .tt-command-palette-head {
+    gap: 0.25rem;
+  }
+
+  :root:is([data-layout-density="compact"], [data-layout-density="auto"], :not([data-layout-density])) .tt-palette-tab {
+    padding: 0.16rem 0.42rem;
+    font-size: 0.7rem;
   }
 }

@@ -154,6 +154,8 @@ import           TamaTsuzura.Client.App
     , buildEditorSyncPayload
     , buildEditorSyncPayloadForOpen
     , buildFolderSuggestionItems
+    , buildPaletteCommands
+    , buildQuickDocCandidates
     , buildShortcutSyncPayload
     , buildTagSuggestionItems
     , buildListQueryFromFilter
@@ -304,6 +306,7 @@ import           TamaTsuzura.Client.FileTransfer
     )
 import           TamaTsuzura.Client.I18n
     ( EditorToolsMessages(..)
+    , PaletteUiMessages(..)
     , ShortcutUiMessages(..)
     , UiMessages(..)
     , VersionUiMessages(..)
@@ -459,6 +462,7 @@ import           TamaTsuzura.Client.Markdown
 import           TamaTsuzura.Client.QuickPalette
     ( AppCommandCategory(..)
     , AppCommandId(..)
+    , MacroBasicCommand(..)
     , PaletteCommandKey(..)
     , PaletteMode(..)
     , PaletteUiState(..)
@@ -620,7 +624,7 @@ import           TamaTsuzura.Common.Ruby              (BoutenConvertMode(..), Ru
 import           TamaTsuzura.Common.Text              (ToText(..), stripInlineMarkdownForSlug)
 import           TamaTsuzura.Common.Validation        (ValidationError(..), maxDocumentBodyBytes)
 import           TamaTsuzura.ExtensionApi             (CommandId(..), CommandName(..), Extension(..), ExtensionCategory(..), ExtensionCommand(..), ExtensionContext(..), ExtensionError(..), ExtensionId(..), ExtensionMetadata(..), ExtensionName(..), ExtensionResult(..), TextSelection(..), defaultExtensionVersion, validateExtensionRegistry)
-import           Test.Hspec                           (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldNotSatisfy, shouldReturn, shouldSatisfy)
+import           Test.Hspec                           (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldContain, shouldNotSatisfy, shouldReturn, shouldSatisfy)
 import           Test.QuickCheck                      (elements, forAll, listOf, property)
 
 main :: IO ()
@@ -11039,11 +11043,13 @@ spec = do
             narrowCmds <- readIORef cmdRef
             narrowCmds `shouldNotSatisfy` elem CmdFocus
 
-            -- Narrow PaneList (hidden editor shell) guards EvtTogglePreview and EvtOpenCommandPalette
+            -- Narrow PaneList (hidden editor shell) keeps EvtTogglePreview guarded,
+            -- while M50 allows EvtOpenCommandPalette on any authenticated screen including mobile PaneList
             (sListPrev, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) (baseSt { isNarrowViewport = True, mobilePane = PaneList })
             sListPrev.editorViewMode `shouldBe` ModeEdit
             (sListPal, _) <- runUpdateStep env (EditorEventReceived EvtOpenCommandPalette) (baseSt { isNarrowViewport = True, mobilePane = PaneList })
-            sListPal.commandPaletteOpen `shouldBe` False
+            sListPal.commandPaletteOpen `shouldBe` True
+            sListPal.paletteMode `shouldBe` PaletteModeCommands
 
             -- Trashed (read-only) Markdown document can still toggle preview (and does not CmdFocus on return)
             let trashedDoc :: Document
@@ -16258,6 +16264,439 @@ spec = do
             (stAfterEvt, _) <- runActionQueue env [EditorEventReceived EvtOpenQuickSwitcher] stWithMenus
             stAfterEvt.headerMenuOpen `shouldBe` False
             stAfterEvt.toolbarMenuOpen `shouldBe` False
+
+    describe "M50 Phase 2: Quick switcher unselected launch, expanded app/macro palette commands, ARIA combobox HTML, and EditorBridge codecs" $ do
+        it "encodes CmdScrollActivePaletteOption / CmdPrintWindow and decodes EvtPaletteKeyNav JSON cleanly" $ do
+            encodeEditorCommandJson CmdScrollActivePaletteOption `shouldBe` "{\"type\":\"scrollActivePaletteOption\"}"
+            encodeEditorCommandJson CmdPrintWindow `shouldBe` "{\"type\":\"printWindow\"}"
+            decodeEditorEventJson "{\"type\":\"paletteKeyNav\",\"nav\":\"next\"}" `shouldBe` Right (EvtPaletteKeyNav "next")
+            decodeEditorEventJson "{\"type\":\"paletteKeyNav\",\"nav\":\"prev\"}" `shouldBe` Right (EvtPaletteKeyNav "prev")
+            decodeEditorEventJson "{\"type\":\"paletteKeyNav\",\"nav\":\"confirm\"}" `shouldBe` Right (EvtPaletteKeyNav "confirm")
+            decodeEditorEventJson "{\"type\":\"paletteKeyNav\"}" `shouldSatisfy` isLeftEither
+
+        it "opens Quick Switcher & Command Palette with no document selected, respects blocking modals, switches modes, and navigates via keyboard events" $ do
+            (env, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            authBase <- mkAuthenticatedState
+            docA <- mkSampleDocument "m50-p2-doc-a" "銀河鉄道の夜"
+            docB <- mkSampleDocument "m50-p2-doc-b" "注文の多い料理店"
+            let stNoDoc :: ClientState
+                stNoDoc = authBase
+                    { selectedDocument  = Nothing
+                    , documentSummaries = [toDocumentSummary docA, toDocumentSummary docB]
+                    , mobilePane        = PaneList
+                    }
+
+            -- 1. Unselected document + mobile PaneList can launch Quick Switcher and Command Palette
+            (stQuick, _) <- runActionQueue env [EditorEventReceived EvtOpenQuickSwitcher] stNoDoc
+            stQuick.commandPaletteOpen `shouldBe` True
+            stQuick.paletteMode `shouldBe` PaletteModeQuickSwitcher
+            stQuick.paletteActiveIndex `shouldBe` 0
+            cmdsOpen <- readIORef cmdRef
+            cmdsOpen `shouldContain` [CmdFocusCommandPaletteInput]
+
+            -- 2. Switching to Commands mode clears query & resets active index; pressing same shortcut again toggles closed
+            (stWithQuery, _) <- runActionQueue env [UpdateCommandPaletteQuery "銀河", EditorEventReceived (EvtPaletteKeyNav "next")] stQuick
+            stWithQuery.commandPaletteQuery `shouldBe` "銀河"
+            (stCmdMode, _) <- runActionQueue env [SetPaletteMode PaletteModeCommands] stWithQuery
+            stCmdMode.commandPaletteOpen `shouldBe` True
+            stCmdMode.paletteMode `shouldBe` PaletteModeCommands
+            stCmdMode.commandPaletteQuery `shouldBe` ""
+            stCmdMode.paletteActiveIndex `shouldBe` 0
+
+            -- 3. ArrowDown / ArrowUp emit CmdScrollActivePaletteOption and wrap safely
+            writeIORef cmdRef []
+            (stNav1, _) <- runActionQueue env [EditorEventReceived (EvtPaletteKeyNav "next")] stCmdMode
+            stNav1.paletteActiveIndex `shouldBe` 1
+            cmdsNav <- readIORef cmdRef
+            cmdsNav `shouldContain` [CmdScrollActivePaletteOption]
+            (stNav0, _) <- runActionQueue env [EditorEventReceived (EvtPaletteKeyNav "prev")] stNav1
+            stNav0.paletteActiveIndex `shouldBe` 0
+
+            -- 4. ToggleCommandPalette while already in PaletteModeCommands closes the palette
+            (stClosed, _) <- runActionQueue env [ToggleCommandPalette] stNav0
+            stClosed.commandPaletteOpen `shouldBe` False
+
+            -- 5. Blocking modal (e.g. confirmEmptyTrash) prevents opening palette over destructive confirmation
+            let stBlocking :: ClientState
+                stBlocking = stNoDoc { confirmEmptyTrash = True }
+            (stBlocked, _) <- runActionQueue env [OpenQuickSwitcher] stBlocking
+            stBlocked.commandPaletteOpen `shouldBe` False
+
+        it "merges owner-scoped cached docs, tracks MRU across open/create/delete, and guards dirty switches via pendingNavigation" $ do
+            doc1 <- mkSampleDocument "m50-p2-doc-1" "第一話"
+            doc2 <- mkSampleDocument "m50-p2-doc-2" "第二話"
+            doc3 <- mkSampleDocument "m50-p2-doc-3" "オフライン保存文書"
+            docTrash <- mkSampleDocument "m50-p2-doc-trash" "ゴミ箱文書"
+            docOther <- mkSampleDocument "m50-p2-doc-other" "他ユーザー文書"
+            otherUid <- mkSampleUserId "user-bob"
+            authBase <- mkAuthenticatedState
+            let aliceUid :: UserId
+                aliceUid = fromMaybe otherUid (currentUserId authBase)
+                trashedDoc :: Document
+                trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) docTrash
+                stWithCache :: ClientState
+                stWithCache = authBase
+                    { documentSummaries = [toDocumentSummary doc1, toDocumentSummary doc2, toDocumentSummary trashedDoc]
+                    , cachedDocSummaries = Map.fromList
+                        [ (doc3.id, CachedDocumentSummary aliceUid (toDocumentSummary doc3) sampleLaterUtcTime)
+                        , (docOther.id, CachedDocumentSummary otherUid (toDocumentSummary docOther) sampleLaterUtcTime)
+                        ]
+                    , openingDocumentId = Just doc2.id
+                    }
+
+            -- Opening an active doc records MRU; trashed doc is excluded from candidates & MRU
+            let stOpened2 :: ClientState
+                stOpened2 = applyDocumentLoaded jaMessages doc2.id (Right doc2) stWithCache
+            stOpened2.recentDocIds `shouldBe` [doc2.id]
+            let cands :: [QuickDocCandidate]
+                cands = buildQuickDocCandidates jaMessages stOpened2
+            Set.fromList (map (\ c -> c.summary.id) cands) `shouldBe` Set.fromList [doc1.id, doc2.id, doc3.id]
+            fmap (\ c -> (c.summary.id, c.isCurrent, c.isRecent)) (take 1 cands) `shouldBe` [(doc2.id, True, True)]
+            any (\ c -> c.summary.id == doc3.id && c.isCached) cands `shouldBe` True
+
+            -- Soft delete removes document from MRU; create adds to MRU
+            let stSoftDel :: ClientState
+                stSoftDel = applyDocumentSoftDeleted jaMessages doc2.id (Right (withDocDeletedAt (Just sampleLaterUtcTime) doc2)) stOpened2
+            stSoftDel.recentDocIds `shouldBe` []
+            doc4 <- mkSampleDocument "m50-p2-doc-4" "新規作成文書"
+            let stCreated :: ClientState
+                stCreated = applyDocumentCreated jaMessages (Right doc4) stSoftDel
+            stCreated.recentDocIds `shouldBe` [doc4.id]
+
+            -- Selecting another doc while current draft is dirty opens unsaved navigation confirmation (M18/M25)
+            (env, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let stDirty :: ClientState
+                stDirty = stOpened2
+                    { draft              = draftFromDocument (withDocBody (DocumentBody "未保存の編集内容") doc2)
+                    , draftBodyDirty     = True
+                    , commandPaletteOpen = True
+                    , paletteMode        = PaletteModeQuickSwitcher
+                    }
+            (stAfterDirtySelect, _) <- runActionQueue env [SelectQuickSwitcherDocument doc1.id] stDirty
+            stAfterDirtySelect.commandPaletteOpen `shouldBe` False
+            stAfterDirtySelect.pendingNavigation `shouldBe` Just (NavOpenDocument doc1.id)
+
+            -- Selecting the already-open doc returns to PaneEditor and pushes M25 deep-link URL without triggering confirmation
+            routeLogRef <- newIORef ([] :: [(HistoryMode, Text)])
+            let recordingRouter :: BrowserRouter
+                recordingRouter = BrowserRouter
+                    { appBasePath       = defaultAppBasePath
+                    , readPathname      = pure "/"
+                    , updateBrowserPath = \ mode path -> modifyIORef' routeLogRef (\ xs -> xs <> [(mode, path)])
+                    }
+                envWithRouter :: ClientEnv
+                envWithRouter = env { router = recordingRouter }
+                stMobileList :: ClientState
+                stMobileList = stDirty { mobilePane = PaneList }
+            (stBackToEditor, _) <- runActionQueue envWithRouter [SelectQuickSwitcherDocument doc2.id] stMobileList
+            stBackToEditor.mobilePane `shouldBe` PaneEditor
+            stBackToEditor.pendingNavigation `shouldBe` Nothing
+            pushedRoutes <- readIORef routeLogRef
+            pushedRoutes `shouldContain` [(HistoryPush, "/documents/m50-p2-doc-2")]
+
+            -- MRU lifecycle: trashed load, TabDocDeleted, local discard, TabDocSaved ID promotion, and logout reset
+            let stTrashedLoad :: ClientState
+                stTrashedLoad = applyDocumentLoaded jaMessages doc2.id (Right (withDocDeletedAt (Just sampleLaterUtcTime) doc2))
+                    (stOpened2 { openingDocumentId = Just doc2.id })
+            stTrashedLoad.recentDocIds `shouldBe` []
+
+            localId <- expectRight (mkLocalDocumentId sampleLaterUtcTime 1)
+            let stWithLocalMru :: ClientState
+                stWithLocalMru = stOpened2 { commandPaletteOpen = False, recentDocIds = [localId, doc2.id] }
+            (stPromoted, _) <- runActionQueue env [TabEventReceived (TabDocSaved aliceUid (Just localId) doc1.id initialRevisionNumber)] stWithLocalMru
+            stPromoted.recentDocIds `shouldBe` [doc1.id, doc2.id]
+
+            (stTabDeleted, _) <- runActionQueue env [TabEventReceived (TabDocDeleted aliceUid doc1.id TabPermanentDelete)] stPromoted
+            stTabDeleted.recentDocIds `shouldBe` [doc2.id]
+
+            localDoc <- mkSampleDocument (toText localId) "オフライン下書き"
+            let stLocalSelected :: ClientState
+                stLocalSelected = stOpened2
+                    { selectedDocument  = Just localDoc
+                    , documentSummaries = [toDocumentSummary localDoc]
+                    , recentDocIds      = [localId, doc2.id]
+                    }
+            (stLocalDiscarded, _) <- runActionQueue env [ConfirmSoftDeleteDocument localId] stLocalSelected
+            stLocalDiscarded.recentDocIds `shouldBe` [doc2.id]
+
+            let stResetUnauth :: ClientState
+                stResetUnauth = resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing (stOpened2 { commandPaletteOpen = False, recentCmdKeys = [PalKeyApp AppCmdPrintDocument] })
+            stResetUnauth.recentDocIds `shouldBe` []
+            stResetUnauth.recentCmdKeys `shouldBe` []
+
+        it "exposes all 29 app commands, bundled extensions, and non-empty named macro slots, executing app/macro/extension actions with MRU updates" $ do
+            (env, _, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            authBase <- mkAuthenticatedState
+            doc <- mkSampleDocument "m50-p2-cmd-doc" "コマンド実行文書"
+            let namedSlot :: MacroSlot
+                namedSlot = MacroSlot
+                    { slotId = MacroSlotId "slot-ruby-wrap"
+                    , name   = "括弧一括挿入"
+                    , steps  = [MacroInsertText "「」"]
+                    }
+                emptySlot :: MacroSlot
+                emptySlot = MacroSlot
+                    { slotId = MacroSlotId "slot-empty"
+                    , name   = "空スロット"
+                    , steps  = []
+                    }
+                stReady :: ClientState
+                stReady = authBase
+                    { selectedDocument = Just doc
+                    , draft            = draftFromDocument doc
+                    , editorViewMode   = ModeEdit
+                    , mobilePane       = PaneList
+                    , macroStore       = defaultMacroStore
+                        { activeSlotId = namedSlot.slotId
+                        , slots        = [namedSlot, emptySlot]
+                        }
+                    }
+
+            -- Every AppCommandId constructor must be present in buildPaletteCommands
+            let allCmds :: [QuickCommandCandidate ClientAction]
+                allCmds = buildPaletteCommands jaMessages stReady
+                allAppIds :: [AppCommandId]
+                allAppIds = [minBound .. maxBound]
+            forM_ allAppIds $ \ appId ->
+                any (\ c -> c.key == PalKeyApp appId) allCmds `shouldBe` True
+
+            -- Non-empty named macro slot is included directly, while empty slot is omitted
+            any (\ c -> c.key == PalKeyMacroRunSlot namedSlot.slotId && Txt.isInfixOf "括弧一括挿入" c.label && not c.isDisabled) allCmds
+                `shouldBe` True
+            any (\ c -> c.key == PalKeyMacroRunSlot emptySlot.slotId) allCmds `shouldBe` False
+
+            -- Without a document selected, doc-scoped commands (e.g. Print, Save) are disabled while global commands stay enabled
+            let stNoDoc :: ClientState
+                stNoDoc = stReady { selectedDocument = Nothing }
+                noDocCmds :: [QuickCommandCandidate ClientAction]
+                noDocCmds = buildPaletteCommands jaMessages stNoDoc
+            any (\ c -> c.key == PalKeyApp AppCmdPrintDocument && c.isDisabled) noDocCmds `shouldBe` True
+            any (\ c -> c.key == PalKeyApp AppCmdCycleTheme && not c.isDisabled) noDocCmds `shouldBe` True
+
+            -- Executing AppCmdPrintDocument emits CmdPrintWindow and records MRU
+            writeIORef cmdRef []
+            (stPrinted, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdPrintDocument] stReady
+            cmdsPrint <- readIORef cmdRef
+            cmdsPrint `shouldContain` [CmdPrintWindow]
+            stPrinted.mobilePane `shouldBe` PaneEditor
+            take 1 stPrinted.recentCmdKeys `shouldBe` [PalKeyApp AppCmdPrintDocument]
+
+            -- Executing AppCmdCycleTheme & AppCmdCycleLayoutDensity cycle cleanly
+            (stTheme1, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] stReady
+            stTheme1.displaySettings.theme `shouldBe` ThemeLight
+            (stTheme2, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] stTheme1
+            stTheme2.displaySettings.theme `shouldBe` ThemeDark
+            (stDensity1, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleLayoutDensity] stReady
+            stDensity1.displaySettings.layoutDensity `shouldBe` DensityStandard
+
+            -- Executing AppCmdToggleVerticalPreview switches horizontal -> vertical and ModeEdit -> ModePreview
+            (stVert, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdToggleVerticalPreview] stReady
+            stVert.displaySettings.previewWritingDirection `shouldBe` WritingVertical
+            stVert.editorViewMode `shouldBe` ModePreview
+
+            -- Executing ExecutePaletteMacroSlot starts replay for that specific slot and boosts it in MRU
+            writeIORef cmdRef []
+            (stSlotRun, _) <- runActionQueue env [ExecutePaletteMacroSlot namedSlot.slotId] stReady
+            take 1 stSlotRun.recentCmdKeys `shouldBe` [PalKeyMacroRunSlot namedSlot.slotId]
+            cmdsSlot <- readIORef cmdRef
+            let isMacroPlayCmd :: EditorCommand -> Bool
+                isMacroPlayCmd CmdMacroPlay{} = True
+                isMacroPlayCmd _              = False
+            any isMacroPlayCmd cmdsSlot `shouldBe` True
+            let rankedAfterSlot :: [QuickCommandCandidate ClientAction]
+                rankedAfterSlot = buildPaletteCommands jaMessages stSlotRun
+            fmap (.key) (take 1 rankedAfterSlot) `shouldBe` [PalKeyMacroRunSlot namedSlot.slotId]
+
+            -- Deleting a macro slot prunes its MRU entry from recentCmdKeys
+            (stAfterSlotDelete, _) <- runActionQueue env [DeleteMacroSlotAct namedSlot.slotId] stSlotRun
+            stAfterSlotDelete.recentCmdKeys `shouldNotSatisfy` elem (PalKeyMacroRunSlot namedSlot.slotId)
+
+            -- AppCmdSyncNow stays enabled while offline (aligned with viewSyncStatusIndicator / TriggerSyncQueue)
+            let stOffline :: ClientState
+                stOffline = stReady { networkStatus = NetworkOffline }
+                offlineCmds :: [QuickCommandCandidate ClientAction]
+                offlineCmds = buildPaletteCommands jaMessages stOffline
+            any (\ c -> c.key == PalKeyApp AppCmdSyncNow && not c.isDisabled) offlineCmds `shouldBe` True
+
+            -- ExecutePaletteExtensionCommand executes enabled extension, closes palette, switches to PaneEditor, and records MRU
+            let extIdTrim :: ExtensionId
+                extIdTrim = ExtensionId "trim-trailing-spaces"
+                cmdIdTrim :: CommandId
+                cmdIdTrim = CommandId "trim"
+                stWithTrailing :: ClientState
+                stWithTrailing = stReady
+                    { draft              = draftFromDocument (withDocBody (DocumentBody "abc   \ndef  ") doc)
+                    , commandPaletteOpen = True
+                    , paletteMode        = PaletteModeCommands
+                    , mobilePane         = PaneList
+                    }
+            (stExtDone, _) <- runActionQueue env [ExecutePaletteExtensionCommand extIdTrim cmdIdTrim] stWithTrailing
+            stExtDone.commandPaletteOpen `shouldBe` False
+            stExtDone.mobilePane `shouldBe` PaneEditor
+            stExtDone.draft.body `shouldBe` DocumentBody "abc\ndef"
+            take 1 stExtDone.recentCmdKeys `shouldBe` [PalKeyExt extIdTrim cmdIdTrim]
+
+            -- ExecutePaletteMacroBasic MacroBasicOpenManager opens manager modal and records MRU
+            (stMacroMgr, _) <- runActionQueue env [ExecutePaletteMacroBasic MacroBasicOpenManager] (stReady { commandPaletteOpen = True })
+            stMacroMgr.commandPaletteOpen `shouldBe` False
+            stMacroMgr.macroUiState.macroManagerModalOpen `shouldBe` True
+            take 1 stMacroMgr.recentCmdKeys `shouldBe` [PalKeyMacroOpenManager]
+
+            -- Keyboard confirm (EvtPaletteKeyNav "confirm") executes enabled command and blocks disabled commands without mutating MRU
+            let stConfirmEnabled :: ClientState
+                stConfirmEnabled = stNoDoc
+                    { commandPaletteOpen  = True
+                    , paletteMode         = PaletteModeCommands
+                    , commandPaletteQuery = "配色テーマ"
+                    , paletteActiveIndex  = 0
+                    }
+            (stConfirmedTheme, _) <- runActionQueue env [EditorEventReceived (EvtPaletteKeyNav "confirm")] stConfirmEnabled
+            stConfirmedTheme.commandPaletteOpen `shouldBe` False
+            stConfirmedTheme.displaySettings.theme `shouldBe` ThemeLight
+            take 1 stConfirmedTheme.recentCmdKeys `shouldBe` [PalKeyApp AppCmdCycleTheme]
+
+            writeIORef cmdRef []
+            let stConfirmDisabled :: ClientState
+                stConfirmDisabled = stNoDoc
+                    { commandPaletteOpen  = True
+                    , paletteMode         = PaletteModeCommands
+                    , commandPaletteQuery = "現在の文書を印刷"
+                    , paletteActiveIndex  = 0
+                    , mobilePane          = PaneList
+                    }
+            (stStillOpen, _) <- runActionQueue env [EditorEventReceived (EvtPaletteKeyNav "confirm")] stConfirmDisabled
+            stStillOpen.commandPaletteOpen `shouldBe` True
+            stStillOpen.recentCmdKeys `shouldBe` []
+            stStillOpen.mobilePane `shouldBe` PaneList
+            readIORef cmdRef `shouldReturn` []
+
+            -- Direct dispatch of disabled app/extension/macro commands is a complete no-op (no MRU pollution or pane flip)
+            let stPreviewNoMacro :: ClientState
+                stPreviewNoMacro = stReady
+                    { editorViewMode      = ModePreview
+                    , extensionsPanelOpen = True
+                    , mobilePane          = PaneList
+                    , commandPaletteOpen  = True
+                    }
+            (stNoOpApp, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdPrintDocument] (stNoDoc { mobilePane = PaneList })
+            stNoOpApp.recentCmdKeys `shouldBe` []
+            stNoOpApp.mobilePane `shouldBe` PaneList
+            (stNoOpExt, _) <- runActionQueue env [ExecutePaletteExtensionCommand extIdTrim cmdIdTrim] stPreviewNoMacro
+            stNoOpExt.recentCmdKeys `shouldBe` []
+            stNoOpExt.mobilePane `shouldBe` PaneList
+            stNoOpExt.commandPaletteOpen `shouldBe` True
+            (stNoOpMacroBasic, _) <- runActionQueue env [ExecutePaletteMacroBasic MacroBasicPlayActive] stPreviewNoMacro
+            stNoOpMacroBasic.recentCmdKeys `shouldBe` []
+            stNoOpMacroBasic.mobilePane `shouldBe` PaneList
+            (stNoOpMacroSlot, _) <- runActionQueue env [ExecutePaletteMacroSlot emptySlot.slotId] stReady
+            stNoOpMacroSlot.recentCmdKeys `shouldBe` []
+            stNoOpMacroSlot.mobilePane `shouldBe` PaneList
+
+        it "renders WAI-ARIA 1.2 combobox/listbox markup, unselected launch triggers, empty-match safety, and custom shortcut/macro items in View.hs" $ do
+            authBase <- mkAuthenticatedState
+            docA <- mkSampleDocument "m50-p2-view-a" "走れメロス"
+            let renderClientHtml :: ClientState -> Text
+                renderClientHtml s =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s (viewClient jaMessages s)))
+
+                namedSlot :: MacroSlot
+                namedSlot = MacroSlot
+                    { slotId = MacroSlotId "slot-view-test"
+                    , name   = "定型挨拶マクロ"
+                    , steps  = [MacroInsertText "こんにちは"]
+                    }
+                stNoDocClosed :: ClientState
+                stNoDocClosed = authBase
+                    { selectedDocument  = Nothing
+                    , documentSummaries = [toDocumentSummary docA]
+                    }
+                htmlTriggers :: Text
+                htmlTriggers = renderClientHtml stNoDocClosed
+
+            -- Header, sidebar list header, and empty-editor triggers are rendered even with no document selected
+            Txt.isInfixOf "tt-quick-switcher-trigger-btn" htmlTriggers `shouldBe` True
+            Txt.isInfixOf "tt-header-palette-btn" htmlTriggers `shouldBe` True
+            Txt.isInfixOf "tt-list-quick-switcher-btn" htmlTriggers `shouldBe` True
+            Txt.isInfixOf "tt-empty-quick-switcher-btn" htmlTriggers `shouldBe` True
+            Txt.isInfixOf "tt-empty-command-palette-btn" htmlTriggers `shouldBe` True
+
+            -- Quick Switcher modal renders when authenticated even with selectedDocument == Nothing
+            let stQuickOpen :: ClientState
+                stQuickOpen = stNoDocClosed
+                    { commandPaletteOpen = True
+                    , paletteMode        = PaletteModeQuickSwitcher
+                    , paletteActiveIndex = 0
+                    , recentDocIds       = [docA.id]
+                    }
+                htmlQuick :: Text
+                htmlQuick = renderClientHtml stQuickOpen
+            Txt.isInfixOf "role=\"combobox\"" htmlQuick `shouldBe` True
+            Txt.isInfixOf ("aria-label=\"" <> jaMessages.paletteUi.quickSwitcherPlaceholder <> "\"") htmlQuick `shouldBe` True
+            Txt.isInfixOf "aria-expanded=\"true\"" htmlQuick `shouldBe` True
+            Txt.isInfixOf "aria-haspopup=\"listbox\"" htmlQuick `shouldBe` True
+            Txt.isInfixOf "aria-controls=\"tt-command-palette-listbox\"" htmlQuick `shouldBe` True
+            Txt.isInfixOf "aria-activedescendant=\"tt-palette-opt-0\"" htmlQuick `shouldBe` True
+            Txt.isInfixOf "id=\"tt-command-palette-listbox\"" htmlQuick `shouldBe` True
+            Txt.isInfixOf "role=\"listbox\"" htmlQuick `shouldBe` True
+            Txt.isInfixOf "id=\"tt-palette-opt-0\"" htmlQuick `shouldBe` True
+            Txt.isInfixOf "role=\"option\"" htmlQuick `shouldBe` True
+            Txt.isInfixOf "aria-selected=\"true\"" htmlQuick `shouldBe` True
+            Txt.isInfixOf "role=\"status\"" htmlQuick `shouldBe` True
+            Txt.isInfixOf "aria-live=\"polite\"" htmlQuick `shouldBe` True
+            Txt.isInfixOf "走れメロス" htmlQuick `shouldBe` True
+            Txt.isInfixOf jaMessages.paletteUi.badgeRecentItem htmlQuick `shouldBe` True
+
+            -- 0-match query omits aria-activedescendant, marks aria-expanded="false", and retains #tt-command-palette-listbox in DOM
+            let stZeroMatch :: ClientState
+                stZeroMatch = stQuickOpen { commandPaletteQuery = "該当しない文書名xyz" }
+                htmlZero :: Text
+                htmlZero = renderClientHtml stZeroMatch
+            Txt.isInfixOf "aria-activedescendant=" htmlZero `shouldBe` False
+            Txt.isInfixOf "aria-expanded=\"false\"" htmlZero `shouldBe` True
+            Txt.isInfixOf "id=\"tt-command-palette-listbox\"" htmlZero `shouldBe` True
+            Txt.isInfixOf jaMessages.paletteUi.quickSwitcherEmpty htmlZero `shouldBe` True
+
+            -- Command mode with no doc selected renders aria-disabled="true" on doc-scoped commands
+            let stCmdNoDoc :: ClientState
+                stCmdNoDoc = stNoDocClosed
+                    { commandPaletteOpen = True
+                    , paletteMode        = PaletteModeCommands
+                    }
+                htmlCmdNoDoc :: Text
+                htmlCmdNoDoc = renderClientHtml stCmdNoDoc
+            Txt.isInfixOf "aria-disabled=\"true\"" htmlCmdNoDoc `shouldBe` True
+
+            -- Command mode renders named macro slot item + category badges + keyboard hint
+            let stCmdOpen :: ClientState
+                stCmdOpen = stNoDocClosed
+                    { selectedDocument   = Just docA
+                    , draft              = draftFromDocument docA
+                    , commandPaletteOpen = True
+                    , paletteMode        = PaletteModeCommands
+                    , macroStore         = defaultMacroStore
+                        { activeSlotId = namedSlot.slotId
+                        , slots        = [namedSlot]
+                        }
+                    }
+                htmlCmd :: Text
+                htmlCmd = renderClientHtml stCmdOpen
+            Txt.isInfixOf "定型挨拶マクロ" htmlCmd `shouldBe` True
+            Txt.isInfixOf "tt-palette-cat-badge" htmlCmd `shouldBe` True
+            Txt.isInfixOf jaMessages.paletteUi.cmdPrintDocument htmlCmd `shouldBe` True
+
+            -- Unauthenticated user never renders the palette modal
+            let stUnauth :: ClientState
+                stUnauth = (initialClientState bundledExtensions) { commandPaletteOpen = True }
+            Txt.isInfixOf "tt-command-palette" (renderClientHtml stUnauth) `shouldBe` False
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

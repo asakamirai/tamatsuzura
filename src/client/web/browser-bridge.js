@@ -1413,13 +1413,13 @@ function initMobileViewportAndFocusBridge() {
       emitSplitRatioChanged(DEFAULT_SPLIT_RATIO_PERCENT);
     });
 
-    // Modal Escape close, Tab focus trap, and Command Palette Arrow/Enter keyboard navigation
+    // Modal Escape close and Tab focus trap (Command Palette Arrow/Enter navigation is owned by Miso + editor-entry.js)
     const FOCUSABLE_SELECTOR = [
-      'a[href]',
-      'button:not([disabled])',
-      'input:not([disabled]):not([type="hidden"])',
-      'select:not([disabled])',
-      'textarea:not([disabled])',
+      'a[href]:not([tabindex="-1"])',
+      'button:not([disabled]):not([tabindex="-1"])',
+      'input:not([disabled]):not([type="hidden"]):not([tabindex="-1"])',
+      'select:not([disabled]):not([tabindex="-1"])',
+      'textarea:not([disabled]):not([tabindex="-1"])',
       '[tabindex]:not([tabindex="-1"])',
     ].join(", ");
 
@@ -1606,50 +1606,6 @@ function initMobileViewportAndFocusBridge() {
           first.focus();
         }
         return;
-      }
-
-      // Command Palette keyboard navigation (ArrowDown / ArrowUp / Enter)
-      const palette = backdrop.querySelector(".tt-command-palette");
-      if (palette && (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Enter")) {
-        const items = Array.from(palette.querySelectorAll(".tt-command-palette-item:not(:disabled)"));
-        if (items.length === 0) {
-          return;
-        }
-        let activeIdx = items.findIndex((el) => el.classList.contains("tt-command-palette-item-active"));
-        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-          event.preventDefault();
-          event.stopPropagation();
-          items.forEach((el) => el.classList.remove("tt-command-palette-item-active"));
-          if (event.key === "ArrowDown") {
-            activeIdx = activeIdx < 0 ? 0 : (activeIdx + 1) % items.length;
-          } else {
-            activeIdx = activeIdx <= 0 ? items.length - 1 : activeIdx - 1;
-          }
-          items[activeIdx].classList.add("tt-command-palette-item-active");
-          if (typeof items[activeIdx].scrollIntoView === "function") {
-            items[activeIdx].scrollIntoView({ block: "nearest" });
-          }
-        } else if (event.key === "Enter" && event.target && event.target.id === "tt-command-palette-input") {
-          event.preventDefault();
-          event.stopPropagation();
-          const chosen = activeIdx >= 0 ? items[activeIdx] : items[0];
-          if (chosen && typeof chosen.click === "function") {
-            chosen.click();
-          }
-        }
-      }
-    });
-
-    // Reset command palette active highlight whenever the filter query changes so VDOM reuse
-    // does not leave the active class stuck on a different filtered item.
-    document.addEventListener("input", (event) => {
-      if (event.target && event.target.id === "tt-command-palette-input") {
-        const palette = document.querySelector(".tt-command-palette");
-        if (palette) {
-          palette
-            .querySelectorAll(".tt-command-palette-item-active")
-            .forEach((el) => el.classList.remove("tt-command-palette-item-active"));
-        }
       }
     });
 

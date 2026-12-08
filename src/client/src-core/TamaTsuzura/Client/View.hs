@@ -62,10 +62,13 @@ import           TamaTsuzura.Client.App
     , VersionInfoModalState(..)
     , activeDetailFilterCount
     , buildFolderSuggestionItems
+    , buildPaletteCommands
+    , buildQuickDocCandidates
     , buildTagSuggestionItems
     , compareClientAndServerVersion
     , currentAuthSession
     , currentDocWritingGoal
+    , currentUserProfile
     , defaultRevBodyDisplayLimit
     , hasActiveFilters
     , isAccountSettingsBusy
@@ -98,6 +101,7 @@ import           TamaTsuzura.Client.FileTransfer
 import           TamaTsuzura.Client.I18n
     ( EditorToolsMessages(..)
     , MacroUiMessages(..)
+    , PaletteUiMessages(..)
     , ShortcutUiMessages(..)
     , UiMessages(..)
     , VersionUiMessages(..)
@@ -152,6 +156,13 @@ import           TamaTsuzura.Client.OfflineSync
     , isMergeableConflict
     , maxSplitRatioPercent
     , minSplitRatioPercent
+    )
+import           TamaTsuzura.Client.QuickPalette
+    ( PaletteCommandKey(..)
+    , PaletteMode(..)
+    , QuickCommandCandidate(..)
+    , QuickDocCandidate(..)
+    , clampActiveIndex
     )
 import           TamaTsuzura.Client.Routing      (AppRoute(..), formatAppRoute)
 import           TamaTsuzura.Client.Shortcuts
@@ -905,6 +916,32 @@ viewHeader msgs state =
                 [ text (ms (displayUserLabel userProf)) ]
         , H.button_
             [ HP.type_ "button"
+            , HP.class_
+                ( if state.commandPaletteOpen && state.paletteMode == PaletteModeQuickSwitcher
+                    then "tt-btn tt-btn-secondary tt-btn-compact tt-quick-switcher-trigger-btn tt-btn-active"
+                    else "tt-btn tt-btn-secondary tt-btn-compact tt-quick-switcher-trigger-btn"
+                )
+            , HP.aria_ "label" (ms msgs.paletteUi.actionOpenQuickSwitcherAria)
+            , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.paletteUi.actionOpenQuickSwitcher ScQuickSwitcher))
+            , HP.aria_ "expanded" (if state.commandPaletteOpen && state.paletteMode == PaletteModeQuickSwitcher then "true" else "false")
+            , HE.onClick OpenQuickSwitcher
+            ]
+            [ text (ms msgs.paletteUi.actionOpenQuickSwitcher) ]
+        , H.button_
+            [ HP.type_ "button"
+            , HP.class_
+                ( if state.commandPaletteOpen && state.paletteMode == PaletteModeCommands
+                    then "tt-btn tt-btn-secondary tt-btn-compact tt-header-palette-btn tt-btn-active"
+                    else "tt-btn tt-btn-secondary tt-btn-compact tt-header-palette-btn"
+                )
+            , HP.aria_ "label" (ms msgs.paletteUi.actionOpenCommandPaletteAria)
+            , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionCommandPalette ScCommandPalette))
+            , HP.aria_ "expanded" (if state.commandPaletteOpen && state.paletteMode == PaletteModeCommands then "true" else "false")
+            , HE.onClick ToggleCommandPalette
+            ]
+            [ text (ms msgs.actionCommandPalette) ]
+        , H.button_
+            [ HP.type_ "button"
             , HP.class_ (if state.extensionsPanelOpen then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact")
             , HP.aria_ "expanded" (if state.extensionsPanelOpen then "true" else "false")
             , HE.onClick ToggleExtensionsPanel
@@ -1230,6 +1267,15 @@ viewListPane msgs state =
                             )
                             [ text (ms bulkExportBtnLabel) ]
                        | state.filterState.status /= StatusTrashed
+                       ]
+                    <> [ H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-list-quick-switcher-btn"
+                            , HP.aria_ "label" (ms msgs.paletteUi.actionOpenQuickSwitcherAria)
+                            , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.paletteUi.actionOpenQuickSwitcher ScQuickSwitcher))
+                            , HE.onClick OpenQuickSwitcher
+                            ]
+                            [ text (ms msgs.paletteUi.actionOpenQuickSwitcher) ]
                        ]
                     <> [ H.button_
                             [ HP.type_ "button"
@@ -1735,6 +1781,22 @@ viewEditorPane msgs state =
                                   ] <> disabledAttr (state.isCreatingDocument || state.isImportingDocument)
                                 )
                                 [ text (ms msgs.actionNewDocument) ]
+                            , H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-secondary tt-empty-quick-switcher-btn"
+                                , HP.aria_ "label" (ms msgs.paletteUi.actionOpenQuickSwitcherAria)
+                                , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.paletteUi.actionOpenQuickSwitcher ScQuickSwitcher))
+                                , HE.onClick OpenQuickSwitcher
+                                ]
+                                [ text (ms msgs.paletteUi.actionOpenQuickSwitcher) ]
+                            , H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-secondary tt-empty-command-palette-btn"
+                                , HP.aria_ "label" (ms msgs.paletteUi.actionOpenCommandPaletteAria)
+                                , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionCommandPalette ScCommandPalette))
+                                , HE.onClick ToggleCommandPalette
+                                ]
+                                [ text (ms msgs.actionCommandPalette) ]
                             , H.button_
                                 [ HP.type_ "button"
                                 , HP.class_ "tt-btn tt-btn-secondary"
@@ -4061,7 +4123,7 @@ viewModals msgs state =
             , case (state.accountSettings.accountModalOpen, currentAuthSession state) of
                 (True, Just session) -> viewAccountSettingsModal msgs session.user state.accountSettings
                 _                    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-            , if state.commandPaletteOpen && isJust state.selectedDocument
+            , if state.commandPaletteOpen && isJust (currentUserProfile state)
                 then viewCommandPaletteModal msgs state
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
             , if state.exportModalOpen && isJust state.selectedDocument
@@ -4857,165 +4919,262 @@ viewExportModal msgs docFmt opts =
 
 viewCommandPaletteModal :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewCommandPaletteModal msgs state =
-    let readOnly :: Bool
-        readOnly = maybe True isTrashed state.selectedDocument
+    let pUi :: PaletteUiMessages
+        pUi = msgs.paletteUi
 
-        isBusy :: Bool
-        isBusy = isJust state.savingDocument || isJust state.mutatingDocumentId || isJust state.restoringRevisionDoc
+        isQuickMode :: Bool
+        isQuickMode = state.paletteMode == PaletteModeQuickSwitcher
 
-        queryLower :: Text
-        queryLower = Txt.toLower (Txt.strip state.commandPaletteQuery)
+        dialogTitle :: Text
+        dialogTitle =
+            if isQuickMode
+                then pUi.quickSwitcherTitle
+                else msgs.commandPaletteTitle
 
-        matchesQuery :: ExtensionCatalogEntry -> ExtensionCommandInfo -> Bool
-        matchesQuery entry cmd =
-            let extId :: ExtensionId
-                extId = entry.metadata.extensionId
-                lbl :: Text
-                lbl = localizeCommandLabel msgs extId cmd
-                extName :: Text
-                extName = localizeExtensionName msgs entry.metadata
-                desc :: Text
-                desc = localizeCommandDescription msgs extId cmd
-            in  Txt.null queryLower
-                    || Txt.isInfixOf queryLower (Txt.toLower lbl)
-                    || Txt.isInfixOf queryLower (Txt.toLower extName)
-                    || Txt.isInfixOf queryLower (Txt.toLower desc)
+        inputPlaceholder :: Text
+        inputPlaceholder =
+            if isQuickMode
+                then pUi.quickSwitcherPlaceholder
+                else pUi.commandPaletteSearchPlaceholder
 
-        allCommands :: [(ExtensionCatalogEntry, ExtensionCommandInfo)]
-        allCommands =
-            [ (entry, cmd)
-            | entry <- state.extensionCatalog
-            , Set.member entry.metadata.extensionId state.enabledExtensions
-            , cmd <- entry.commands
-            , matchesQuery entry cmd
+        listboxAria :: Text
+        listboxAria =
+            if isQuickMode
+                then pUi.listboxQuickSwitcherAria
+                else pUi.listboxCommandPaletteAria
+
+        emptyMsg :: Text
+        emptyMsg =
+            if isQuickMode
+                then pUi.quickSwitcherEmpty
+                else msgs.commandPaletteEmpty
+
+        docCandidates :: [QuickDocCandidate]
+        docCandidates =
+            if isQuickMode
+                then buildQuickDocCandidates msgs state
+                else []
+
+        cmdCandidates :: [QuickCommandCandidate ClientAction]
+        cmdCandidates =
+            if isQuickMode
+                then []
+                else buildPaletteCommands msgs state
+
+        totalCount :: Int
+        totalCount =
+            if isQuickMode
+                then length docCandidates
+                else length cmdCandidates
+
+        activeIdx :: Int
+        activeIdx = clampActiveIndex totalCount state.paletteActiveIndex
+
+        optionIdFor :: Int -> Text
+        optionIdFor idx = "tt-palette-opt-" <> Txt.pack (show idx)
+
+        activeDescAttr :: [Attribute ClientState ClientAction]
+        activeDescAttr =
+            [ HP.aria_ "activedescendant" (ms (optionIdFor activeIdx))
+            | totalCount > 0
             ]
 
-        renderPaletteItem :: (ExtensionCatalogEntry, ExtensionCommandInfo) -> View () () ClientState ClientAction
-        renderPaletteItem (entry, cmd) =
-            let extId :: ExtensionId
-                extId = entry.metadata.extensionId
-                cmdId :: CommandId
-                cmdId = cmd.commandId
-                formatIncompatible :: Bool
-                formatIncompatible = cmd.markdownOnly && state.draft.format /= FormatMarkdown
-                isDisabled :: Bool
-                isDisabled = readOnly || isBusy || formatIncompatible
-                lbl :: Text
-                lbl = localizeCommandLabel msgs extId cmd
-                extName :: Text
-                extName = localizeExtensionName msgs entry.metadata
-                desc :: Text
-                desc = localizeCommandDescription msgs extId cmd
-                shortcutLabels :: [Text]
-                shortcutLabels = map (formatKeyChordDisplay state.shortcutPlatform)
-                    (effectiveKeyChords state.shortcutPlatform state.customShortcuts (TargetExtension extId cmdId))
-            in  H.li_ []
+        renderDocOption :: Int -> QuickDocCandidate -> View () () ClientState ClientAction
+        renderDocOption idx cand =
+            let isActive :: Bool
+                isActive = idx == activeIdx
+
+                btnClass :: Text
+                btnClass =
+                    if isActive
+                        then "tt-command-palette-item tt-command-palette-item-active"
+                        else "tt-command-palette-item"
+
+                folderParts :: [Text]
+                folderParts = maybe [] (\ fp -> [toText fp]) cand.summary.folder
+
+                tagParts :: [Text]
+                tagParts = map (("#" <>) . toText) (tagSetToList cand.summary.tags)
+
+                timePart :: Text
+                timePart = formatLocalTimestamp state.tzOffsetMinutes cand.summary.updatedAt
+
+                metaText :: Text
+                metaText = Txt.intercalate " · " (folderParts <> tagParts <> [timePart])
+
+                badges :: [View () () ClientState ClientAction]
+                badges =
+                    [ H.span_ [ HP.class_ "tt-palette-badge tt-palette-badge-current" ] [ text (ms pUi.badgeCurrentDoc) ]
+                    | cand.isCurrent
+                    ]
+                        <> [ H.span_ [ HP.class_ "tt-palette-badge tt-palette-badge-recent" ] [ text (ms pUi.badgeRecentItem) ]
+                           | cand.isRecent
+                           ]
+                        <> [ H.span_ [ HP.class_ "tt-palette-badge tt-palette-badge-offline" ] [ text (ms pUi.badgeOfflineCached) ]
+                           | cand.isCached
+                           ]
+            in  H.li_
+                    [ HP.id_ (ms (optionIdFor idx))
+                    , HP.class_ "tt-command-palette-option"
+                    , HP.role_ "option"
+                    , HP.aria_ "selected" (if isActive then "true" else "false")
+                    ]
                     [ H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-command-palette-item"
-                          , HE.onClick (RunExtensionCommand extId cmdId)
-                          ] <> disabledAttr isDisabled
-                        )
+                        [ HP.type_ "button"
+                        , textProp "tabindex" "-1"
+                        , HP.class_ (ms btnClass)
+                        , HE.onClick (SelectQuickSwitcherDocument cand.summary.id)
+                        ]
                         [ H.span_ [ HP.class_ "tt-command-palette-head" ]
-                            ( H.strong_ [] [ text (ms lbl) ]
-                                : [ H.nodeHtml "kbd" [ HP.class_ "tt-kbd" ] [ text (ms k) ]
-                                  | k <- shortcutLabels
+                            ( H.strong_ [ HP.class_ "tt-palette-item-title" ]
+                                [ text (ms (displayTitle msgs cand.summary.title)) ]
+                                : [ H.span_ [ HP.class_ "tt-palette-badges" ] badges
+                                  | not (null badges)
                                   ]
                             )
                         , H.span_ [ HP.class_ "tt-command-palette-meta" ]
-                            [ text (ms (extName <> " — " <> desc)) ]
+                            [ text (ms metaText) ]
                         ]
                     ]
-        macroPaletteEntries :: [(Text, Text, ShortcutId, Bool, ClientAction)]
-        macroPaletteEntries =
-            let ui :: MacroUiMessages
-                ui = msgs.macroUi
-                isRec :: Bool
-                isRec = state.macroUiState.macroRecording
-                cannotEdit :: Bool
-                cannotEdit = readOnly || isBusy || state.editorViewMode == ModePreview
-                activeEmpty :: Bool
-                activeEmpty = maybe True (null . (.steps)) (getActiveMacroSlot state.macroStore)
-                rawItems :: [(Text, Text, ShortcutId, Bool, ClientAction)]
-                rawItems =
-                    [ ( if isRec then ui.actionStopRecord else ui.actionStartRecord
-                      , ui.shortcutsCatMacro
-                      , ScMacroToggleRecord
-                      , not isRec && cannotEdit
-                      , ToggleMacroRecording
-                      )
-                    , ( ui.actionPlayOnce
-                      , ui.shortcutsCatMacro
-                      , ScMacroPlayOnce
-                      , cannotEdit || activeEmpty
-                      , PlayActiveMacroOnce
-                      )
-                    , ( ui.actionPlayRepeat
-                      , ui.shortcutsCatMacro
-                      , ScMacroPlayRepeat
-                      , cannotEdit
-                      , OpenMacroRepeatModal Nothing
-                      )
-                    , ( ui.actionOpenManager
-                      , ui.shortcutsCatMacro
-                      , ScMacroManager
-                      , False
-                      , OpenMacroManagerModal
-                      )
-                    ]
-            in  [ item
-                | item@(lbl, catTxt, _, _, _) <- rawItems
-                , Txt.null queryLower
-                    || Txt.isInfixOf queryLower (Txt.toLower lbl)
-                    || Txt.isInfixOf queryLower (Txt.toLower catTxt)
-                ]
 
-        renderMacroPaletteItem :: (Text, Text, ShortcutId, Bool, ClientAction) -> View () () ClientState ClientAction
-        renderMacroPaletteItem (lbl, catTxt, scId, isDisabled, act) =
-            let shortcutLabels :: [Text]
-                shortcutLabels = map (formatKeyChordDisplay state.shortcutPlatform)
-                    (effectiveKeyChords state.shortcutPlatform state.customShortcuts (TargetBuiltin scId))
-            in  H.li_ []
+        renderCmdOption :: Int -> QuickCommandCandidate ClientAction -> View () () ClientState ClientAction
+        renderCmdOption idx cand =
+            let isActive :: Bool
+                isActive = idx == activeIdx
+
+                btnClass :: Text
+                btnClass =
+                    if isActive
+                        then "tt-command-palette-item tt-command-palette-item-active"
+                        else "tt-command-palette-item"
+
+                shortcutLabels :: [Text]
+                shortcutLabels = case cand.shortcutId of
+                    Just scId ->
+                        map (formatKeyChordDisplay state.shortcutPlatform)
+                            (effectiveKeyChords state.shortcutPlatform state.customShortcuts (TargetBuiltin scId))
+                    Nothing -> case cand.key of
+                        PalKeyExt extId cmdId ->
+                            map (formatKeyChordDisplay state.shortcutPlatform)
+                                (effectiveKeyChords state.shortcutPlatform state.customShortcuts (TargetExtension extId cmdId))
+                        _ -> []
+
+                rightBadges :: [View () () ClientState ClientAction]
+                rightBadges =
+                    [ H.span_ [ HP.class_ "tt-palette-badge tt-palette-badge-recent" ] [ text (ms pUi.badgeRecentItem) ]
+                    | cand.isRecent
+                    ]
+                        <> [ H.nodeHtml "kbd" [ HP.class_ "tt-kbd" ] [ text (ms k) ]
+                           | k <- shortcutLabels
+                           ]
+            in  H.li_
+                    ( [ HP.id_ (ms (optionIdFor idx))
+                      , HP.class_ "tt-command-palette-option"
+                      , HP.role_ "option"
+                      , HP.aria_ "selected" (if isActive then "true" else "false")
+                      ]
+                        <> [ HP.aria_ "disabled" "true" | cand.isDisabled ]
+                    )
                     [ H.button_
                         ( [ HP.type_ "button"
-                          , HP.class_ "tt-command-palette-item"
-                          , HE.onClick act
-                          ] <> disabledAttr isDisabled
+                          , textProp "tabindex" "-1"
+                          , HP.class_ (ms btnClass)
+                          , HE.onClick cand.action
+                          ] <> disabledAttr cand.isDisabled
                         )
                         [ H.span_ [ HP.class_ "tt-command-palette-head" ]
-                            ( H.strong_ [] [ text (ms lbl) ]
-                                : [ H.nodeHtml "kbd" [ HP.class_ "tt-kbd" ] [ text (ms k) ]
-                                  | k <- shortcutLabels
+                            ( H.span_ [ HP.class_ "tt-palette-cmd-title-group" ]
+                                [ H.span_ [ HP.class_ "tt-palette-cat-badge" ] [ text (ms cand.categoryName) ]
+                                , H.strong_ [ HP.class_ "tt-palette-item-title" ] [ text (ms cand.label) ]
+                                ]
+                                : [ H.span_ [ HP.class_ "tt-palette-badges" ] rightBadges
+                                  | not (null rightBadges)
                                   ]
                             )
                         , H.span_ [ HP.class_ "tt-command-palette-meta" ]
-                            [ text (ms catTxt) ]
+                            [ text (ms cand.description) ]
                         ]
                     ]
 
         allPaletteNodes :: [View () () ClientState ClientAction]
         allPaletteNodes =
-            map renderPaletteItem allCommands <> map renderMacroPaletteItem macroPaletteEntries
+            if isQuickMode
+                then zipWith renderDocOption [0..] docCandidates
+                else zipWith renderCmdOption [0..] cmdCandidates
+
+        statusCountText :: Text
+        statusCountText = Txt.pack (show totalCount) <> pUi.statusMatchesSuffix
     in  H.div_
             [ HP.class_ "tt-modal-backdrop"
             , HP.role_ "dialog"
             , HP.aria_ "modal" "true"
-            , HP.aria_ "label" (ms msgs.commandPaletteTitle)
+            , HP.aria_ "label" (ms dialogTitle)
             ]
             [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseCommandPalette ] []
             , H.div_ [ HP.class_ "tt-modal-card tt-command-palette" ]
-                [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms msgs.commandPaletteTitle) ]
-                , H.input_
-                    [ HP.id_ "tt-command-palette-input"
-                    , HP.type_ "search"
-                    , HP.class_ "tt-input"
-                    , HP.value_ (ms state.commandPaletteQuery)
-                    , HP.placeholder_ (ms msgs.commandPalettePlaceholder)
-                    , HE.onInput (UpdateCommandPaletteQuery . toTextFromMiso)
+                [ H.div_ [ HP.class_ "tt-palette-header" ]
+                    [ H.h2_ [ HP.class_ "tt-modal-title tt-palette-title" ] [ text (ms dialogTitle) ]
+                    , H.div_
+                        [ HP.class_ "tt-palette-tabs"
+                        , HP.role_ "tablist"
+                        , HP.aria_ "label" (ms dialogTitle)
+                        ]
+                        [ H.button_
+                            [ HP.type_ "button"
+                            , HP.role_ "tab"
+                            , HP.aria_ "selected" (if isQuickMode then "true" else "false")
+                            , HP.class_ (if isQuickMode then "tt-palette-tab tt-palette-tab-active" else "tt-palette-tab")
+                            , HE.onClick (SetPaletteMode PaletteModeQuickSwitcher)
+                            ]
+                            [ text (ms pUi.tabQuickSwitcher) ]
+                        , H.button_
+                            [ HP.type_ "button"
+                            , HP.role_ "tab"
+                            , HP.aria_ "selected" (if not isQuickMode then "true" else "false")
+                            , HP.class_ (if not isQuickMode then "tt-palette-tab tt-palette-tab-active" else "tt-palette-tab")
+                            , HE.onClick (SetPaletteMode PaletteModeCommands)
+                            ]
+                            [ text (ms pUi.tabCommandPalette) ]
+                        ]
                     ]
+                , H.input_
+                    ( [ HP.id_ "tt-command-palette-input"
+                      , HP.type_ "search"
+                      , HP.class_ "tt-input"
+                      , HP.role_ "combobox"
+                      , HP.aria_ "label" (ms inputPlaceholder)
+                      , HP.aria_ "expanded" (if totalCount > 0 then "true" else "false")
+                      , HP.aria_ "haspopup" "listbox"
+                      , HP.aria_ "autocomplete" "list"
+                      , HP.aria_ "controls" "tt-command-palette-listbox"
+                      , textProp "autocomplete" "off"
+                      , textProp "spellcheck" "false"
+                      , HP.value_ (ms state.commandPaletteQuery)
+                      , HP.placeholder_ (ms inputPlaceholder)
+                      , HE.onInput (UpdateCommandPaletteQuery . toTextFromMiso)
+                      ] <> activeDescAttr
+                    )
+                , H.div_ [ HP.class_ "tt-palette-status-row" ]
+                    [ H.span_
+                        [ HP.class_ "tt-palette-status-count"
+                        , HP.role_ "status"
+                        , HP.aria_ "live" "polite"
+                        , HP.aria_ "atomic" "true"
+                        ]
+                        [ text (ms statusCountText) ]
+                    , H.span_ [ HP.class_ "tt-palette-kbd-hint" ]
+                        [ text (ms pUi.statusKeyboardHint) ]
+                    ]
+                , H.ul_
+                    [ HP.id_ "tt-command-palette-listbox"
+                    , HP.class_ (if null allPaletteNodes then "tt-command-palette-list tt-command-palette-list-empty" else "tt-command-palette-list")
+                    , HP.role_ "listbox"
+                    , HP.aria_ "label" (ms listboxAria)
+                    ]
+                    allPaletteNodes
                 , if null allPaletteNodes
-                    then H.p_ [ HP.class_ "tt-modal-body" ] [ text (ms msgs.commandPaletteEmpty) ]
-                    else H.ul_ [ HP.class_ "tt-command-palette-list" ] allPaletteNodes
+                    then H.p_ [ HP.class_ "tt-modal-body tt-palette-empty-msg" ] [ text (ms emptyMsg) ]
+                    else H.div_ [ HP.class_ "tt-slot-empty" ] []
                 , H.div_ [ HP.class_ "tt-modal-actions" ]
                     [ H.button_
                         [ HP.type_ "button"

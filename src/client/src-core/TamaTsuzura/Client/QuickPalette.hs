@@ -13,6 +13,8 @@ module TamaTsuzura.Client.QuickPalette
       PaletteMode(..)
     , AppCommandCategory(..)
     , AppCommandId(..)
+    , MacroBasicCommand(..)
+    , macroBasicCommandKey
     , PaletteCommandKey(..)
     , PaletteUiState(..)
     , initialPaletteUiState
@@ -140,6 +142,25 @@ data AppCommandId
     | AppCmdOpenVersionInfo
       -- ^ バージョン情報を表示
     deriving (Eq, Ord, Show, Enum, Bounded)
+
+-- | コマンドパレットから起動するマクロ基本操作 (4 種) の型安全識別子。
+data MacroBasicCommand
+    = MacroBasicToggleRecord
+      -- ^ マクロ録画開始／停止
+    | MacroBasicPlayActive
+      -- ^ アクティブマクロ 1 回再生
+    | MacroBasicPlayRepeat
+      -- ^ マクロ回数指定／末尾まで再生モーダル
+    | MacroBasicOpenManager
+      -- ^ マクロ管理モーダル
+    deriving (Eq, Ord, Show, Enum, Bounded)
+
+-- | 'MacroBasicCommand' に対応する MRU 追跡用 'PaletteCommandKey' を返す。
+macroBasicCommandKey :: MacroBasicCommand -> PaletteCommandKey
+macroBasicCommandKey MacroBasicToggleRecord = PalKeyMacroToggleRecord
+macroBasicCommandKey MacroBasicPlayActive   = PalKeyMacroPlayActive
+macroBasicCommandKey MacroBasicPlayRepeat   = PalKeyMacroPlayRepeat
+macroBasicCommandKey MacroBasicOpenManager  = PalKeyMacroOpenManager
 
 -- | コマンド MRU 優先表示のための一意なコマンド識別キー。
 data PaletteCommandKey

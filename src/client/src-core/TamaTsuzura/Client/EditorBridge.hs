@@ -489,7 +489,11 @@ data EditorCommand
     | CmdFocusSearchInput
       -- ^ 検索パネルの検索語入力欄へフォーカスを移し選択状態にする
     | CmdFocusCommandPaletteInput
-      -- ^ コマンドパレットの検索入力欄へフォーカスを移す
+      -- ^ コマンドパレット / クイックスイッチャーの検索入力欄へフォーカスを移す
+    | CmdScrollActivePaletteOption
+      -- ^ パレットで選択中の候補項目を可視領域へスクロールする
+    | CmdPrintWindow
+      -- ^ ブラウザの印刷ダイアログ (@window.print()@) を起動する
     | CmdFocusMacroRepeatInput
       -- ^ マクロ回数指定モーダルの回数入力欄 (または実行ボタン) へフォーカスを移す
     | CmdInsertMarkdownSnippet !Text !Text !Bool
@@ -602,6 +606,12 @@ instance ToJSON EditorCommand where
         ]
     toJSON CmdFocusCommandPaletteInput = Aeson.object
         [ "type" Aeson..= ("focusCommandPaletteInput" :: Text)
+        ]
+    toJSON CmdScrollActivePaletteOption = Aeson.object
+        [ "type" Aeson..= ("scrollActivePaletteOption" :: Text)
+        ]
+    toJSON CmdPrintWindow = Aeson.object
+        [ "type" Aeson..= ("printWindow" :: Text)
         ]
     toJSON CmdFocusMacroRepeatInput = Aeson.object
         [ "type" Aeson..= ("focusMacroRepeatInput" :: Text)
@@ -748,6 +758,8 @@ data EditorEvent
       -- ^ コマンドパレット起動ショートカット (@Ctrl+Shift+P@ / @Cmd+Shift+P@) が押された
     | EvtOpenQuickSwitcher
       -- ^ 文書クイックスイッチャー起動ショートカット (@Ctrl+Alt+K@ / @Cmd+Option+K@) が押された
+    | EvtPaletteKeyNav !Text
+      -- ^ パレット検索入力欄でのキーボード選択操作 (@"next"@ / @"prev"@ / @"confirm"@)
     | EvtTogglePreview
       -- ^ 編集 / プレビュー切替ショートカット (@Ctrl+Alt+P@ / @Cmd+Option+P@) が押された
     | EvtToggleOutline
@@ -835,6 +847,8 @@ instance FromJSON EditorEvent where
                 pure EvtOpenCommandPalette
             "openQuickSwitcher" ->
                 pure EvtOpenQuickSwitcher
+            "paletteKeyNav" ->
+                EvtPaletteKeyNav <$> obj Aeson..: "nav"
             "togglePreview" ->
                 pure EvtTogglePreview
             "toggleOutline" ->
