@@ -40,6 +40,28 @@ library client-core
     TamaTsuzura.Client.Routing
     TamaTsuzura.Client.Shortcuts
     TamaTsuzura.Client.View
+  other-modules:
+    TamaTsuzura.Client.Action
+    TamaTsuzura.Client.Logic
+    TamaTsuzura.Client.State
+    TamaTsuzura.Client.State.Helpers
+    TamaTsuzura.Client.Update.Auth
+    TamaTsuzura.Client.Update.BackupExport
+    TamaTsuzura.Client.Update.Core
+    TamaTsuzura.Client.Update.Display
+    TamaTsuzura.Client.Update.Documents
+    TamaTsuzura.Client.Update.Editor
+    TamaTsuzura.Client.Update.Nav
+    TamaTsuzura.Client.Update.OfflineSync
+    TamaTsuzura.Client.Update.PrefsSync
+    TamaTsuzura.Client.Update.Revisions
+    TamaTsuzura.Client.View.Chrome
+    TamaTsuzura.Client.View.Common
+    TamaTsuzura.Client.View.Diff
+    TamaTsuzura.Client.View.Editor
+    TamaTsuzura.Client.View.List
+    TamaTsuzura.Client.View.Modals
+    TamaTsuzura.Client.View.Modals.Tools
   build-depends:
       aeson                     >= 2.1  && < 2.3
     , base                      >= 4.18 && < 5

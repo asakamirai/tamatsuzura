@@ -1,0 +1,999 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
+
+module TamaTsuzura.Client.Update.Display
+    ( handleClientPreferencesLoaded
+    , handleGuestDisplaySettingsLoaded
+    , handleSetSyncDisplaySettings
+    , handleToggleDisplaySettings
+    , handleToggleDisplayAdvancedSettings
+    , handleToggleHeaderMenu
+    , handleToggleToolbarMenu
+    , handleCloseOverflowMenus
+    , handleViewportNarrowChanged
+    , handleViewportCompactChanged
+    , handleCoarsePointerChanged
+    , handlePlatformDetected
+    , handleSetThemeMode
+    , handleSetEditorFontSize
+    , handleSetLayoutDensity
+    , handleSetMobileToolbarPosition
+    , handleSetShowInvisibles
+    , handleSetEditorFontFamily
+    , handleSetEditorLineHeight
+    , handleSetEditorContentWidth
+    , handleSetShowLineNumbers
+    , handleSetLineWrapping
+    , handleSetTypewriterScroll
+    , handleToggleDesktopSidebar
+    , handleSetSplitRatioPercent
+    , handleResetSplitRatio
+    , handleSetScrollSyncEnabled
+    , handleSetPreviewWritingDirection
+    , handleToggleZenMode
+    , handleExitZenMode
+    , handleFoldAllEditor
+    , handleUnfoldAllEditor
+    , handleToggleOutlinePanel
+    , handleCloseOutlinePanel
+    , handleJumpToOutlineHeading
+    , handleToggleMdHelperBar
+    , handleToggleExtQuickBar
+    , handleToggleListFilters
+    , handleApplyMarkdownSnippet
+    , handleToggleInlineFormat
+    , handleSetHeadingLevel
+    , handleToggleListFormat
+    , handleToggleBlockquote
+    , handleInsertLinkSnippet
+    , handleToggleShortcutsModal
+    , handleCloseShortcutsModal
+    , handleShortcutEditorAct
+    , handleApplyRubySnippet
+    , handleEditorIndentMore
+    , handleEditorIndentLess
+    , handleDismissError
+    , handleDismissNotice
+    , handleNoticeAutoDismissExpired
+    , handlePauseNoticeAutoDismiss
+    , handleResumeNoticeAutoDismiss
+    , handleOpenVersionInfoModal
+    , handleCloseVersionInfoModal
+    , handleRefreshVersionInfo
+    , handleVersionDiagnosticsLoaded
+    , handleServerVersionLoadedResult
+    , handleTriggerSwUpdateCheck
+    , handleSwUpdateCheckCompleted
+    , handleRequestRebuildAppCache
+    , handleCancelRebuildAppCache
+    , handleConfirmRebuildAppCache
+    , handleAppCacheRebuildCompleted
+    ) where
+
+import           Control.Monad                   (unless, when)
+import           Control.Monad.State.Class       (get)
+import           Data.Foldable                   (for_)
+import qualified Data.Map.Strict                 as Map
+import           Data.Maybe                      (isJust)
+import           Data.Set                        (Set)
+import qualified Data.Set                        as Set
+import           Data.Text                       (Text)
+import qualified Data.Text                       as Txt
+import           Miso                            (Effect, io, io_, modify)
+import           TamaTsuzura.Client.Api
+    ( ApiClientError(..)
+    , fetchSystemVersion
+    )
+import           TamaTsuzura.Client.EditorBridge
+    ( EditorCommand(..)
+    , EditorStats(..)
+    , HeadingLevel(..)
+    , InlineFormatKind(..)
+    , ListFormatKind(..)
+    )
+import qualified TamaTsuzura.Client.Ffi          as Ffi
+import           TamaTsuzura.Client.FileTransfer
+    ( FileTransferClient(..)
+    )
+import           TamaTsuzura.Client.I18n
+    ( formatApiClientError
+    )
+import           TamaTsuzura.Client.Markdown
+    ( LocatedMarkdownBlock(..)
+    , MarkdownBlock
+    , hasHeadingAnchorInBlocks
+    , parseMarkdownLocated
+    )
+import           TamaTsuzura.Client.OfflineSync
+    ( DisplaySettings(..)
+    , EditorContentWidth(..)
+    , EditorFontFamily(..)
+    , EditorFontSize(..)
+    , EditorLineHeight(..)
+    , ExtQuickBarMode(..)
+    , LayoutDensity(..)
+    , MobileToolbarPosition(..)
+    , NetworkStatus(..)
+    , OfflineStore(..)
+    , PreviewWritingDirection(..)
+    , ThemeMode(..)
+    , applySyncedDisplaySettings
+    , clampSplitRatioPercent
+    , defaultSplitRatioPercent
+    , extractSyncedDisplaySettings
+    )
+import           TamaTsuzura.Client.PrefsTransfer
+    ( buildShortcutsExportSpec
+    )
+import           TamaTsuzura.Client.Shortcuts
+    ( CustomShortcutMap
+    , ShortcutOverride(..)
+    , ShortcutPlatform(..)
+    , ShortcutTarget(..)
+    , applyShortcutOverride
+    , resetShortcutTarget
+    , sanitizeCustomShortcuts
+    )
+import           TamaTsuzura.Common.Document
+    ( isTrashed
+    )
+import           TamaTsuzura.Common.Preferences
+    ( UserPreferencesPayload(..)
+    )
+import           TamaTsuzura.Common.Text         (ToText(..))
+import           TamaTsuzura.ExtensionApi
+    ( CommandId
+    , ExtensionCommandInfo(..)
+    , ExtensionId
+    , ExtensionMetadata(..)
+    )
+
+import           TamaTsuzura.Common.Api          (SystemVersionInfo(..))
+import           TamaTsuzura.Client.Action
+    ( ClientAction(..)
+    )
+import           TamaTsuzura.Client.State
+    ( SystemDiagnosticsClient(..)
+    , ClientEnv(..)
+    , ServerVersionLoadState(..)
+    , VersionInfoModalState(..)
+    , AuthState(..)
+    , currentUserProfile
+    , currentUserId
+    , EditorViewMode(..)
+    , EditorDraft(..)
+    , ExtensionCatalogEntry(..)
+    , PendingShortcutConflict(..)
+    , ShortcutEditorOp(..)
+    , ShortcutEditorState(..)
+    , emptyShortcutEditorState
+    , ClientState(..)
+    )
+import           TamaTsuzura.Client.State.Helpers
+    ( isExtQuickBarExpanded
+    , isListFiltersExpanded
+    , dismissError
+    , dismissNotice
+    , expireNoticeIfMatches
+    , setNoticePaused
+    , canRunEditableHelper
+    , canRunMarkdownHelper
+    , canFoldMarkdownEditor
+    , canToggleOutlinePanel
+    , canToggleZenMode
+    , toggleZenModeState
+    , hasBlockingModalOpen
+    )
+import           TamaTsuzura.Client.Update.Core
+    ( syncDisplaySettingsToDomAndEditor
+    , knownExtensionCommandKeys
+    , syncEditorShortcuts
+    , withAuthedApi
+    , guardAuthResponse
+    , closeVersionInfoState
+    )
+import           TamaTsuzura.Client.Update.PrefsSync
+    ( persistCurrentUserPrefs
+    , applySyncedDisplayUpdate
+    , applyDeviceLocalDisplayUpdate
+    , triggerPreferencesPullOnly
+    )
+
+-- | 'ClientPreferencesLoaded' アクションを処理する: 起動時のローカルタイムゾーンオフセットと表示設定の読み込み完了
+handleClientPreferencesLoaded :: ClientEnv -> Int -> DisplaySettings -> Effect () () ClientState ClientAction
+handleClientPreferencesLoaded env tzOff ds = do
+    modify $ \ st ->
+        let effectiveDs :: DisplaySettings
+            effectiveDs =
+                if st.prefsLocalLoaded || st.prefsServerLoaded || st.userPrefsMutationSeq > 0
+                    then applySyncedDisplaySettings (extractSyncedDisplaySettings st.displaySettings) ds
+                    else ds
+        in  st
+                { tzOffsetMinutes = tzOff
+                , displaySettings = effectiveDs
+                }
+    stAfter <- get
+    let effDs :: DisplaySettings
+        effDs = stAfter.displaySettings
+    io_ $ do
+        env.sendEditorCmd (CmdSetShowInvisibles effDs.showInvisibles)
+        env.sendEditorCmd (CmdSetEditorOptions effDs.showLineNumbers effDs.lineWrapping effDs.typewriterScroll)
+
+-- | 'GuestDisplaySettingsLoaded' アクションを処理する: 起動時の未ログイン用ゲスト基準表示設定の読み込み完了
+handleGuestDisplaySettingsLoaded :: DisplaySettings -> Effect () () ClientState ClientAction
+handleGuestDisplaySettingsLoaded guestDs =
+    modify (\ st -> st { guestDisplaySettings = guestDs })
+
+-- | 'SetSyncDisplaySettings' アクションを処理する: 端末共通表示設定 (11 項目) のマルチ端末サーバ同期 ON/OFF を切り替える (端末固有設定)
+handleSetSyncDisplaySettings :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+handleSetSyncDisplaySettings env enabled = do
+    st <- get
+    unless st.isLoggingOut $ do
+        let nextDs :: DisplaySettings
+            nextDs = st.displaySettings { syncDisplaySettings = enabled }
+        modify $ \ s -> s
+            { displaySettings                = nextDs
+            , prefsUserDisplayLoadedOrEdited = not enabled && s.prefsUserDisplayLoadedOrEdited
+            , prefsPreEditDisplay            = if enabled then Nothing else s.prefsPreEditDisplay
+            }
+        io_ (env.offlineStore.saveDisplaySettings nextDs)
+        when (enabled && isJust (currentUserId st)) $ do
+            stAfter <- get
+            case stAfter.authState of
+                AuthAuthenticated{}
+                    | stAfter.networkStatus == NetworkOnline && not stAfter.isLoggingOut ->
+                        if stAfter.prefsPushInFlight
+                            then modify (\ s -> s { prefsNeedPullAfterPush = True })
+                            else triggerPreferencesPullOnly env
+                _ ->
+                    for_ (stAfter.prefsLastSyncedPayload >>= (.display)) $ \ cachedSd -> do
+                        modify $ \ s -> s
+                            { displaySettings                = applySyncedDisplaySettings cachedSd s.displaySettings
+                            , prefsUserDisplayLoadedOrEdited = True
+                            }
+                        syncDisplaySettingsToDomAndEditor env
+
+-- | 'ToggleDisplaySettings' アクションを処理する: 表示設定バー (ダークモード・文字サイズ) の開閉
+handleToggleDisplaySettings :: Effect () () ClientState ClientAction
+handleToggleDisplaySettings =
+    modify $ \ st ->
+        let nextOpen :: Bool
+            nextOpen = not st.displaySettingsOpen
+        in  st
+                { displaySettingsOpen = nextOpen
+                , displayAdvancedOpen = nextOpen && st.displayAdvancedOpen
+                , headerMenuOpen      = False
+                }
+
+-- | 'ToggleDisplayAdvancedSettings' アクションを処理する: 表示設定バー内の詳細執筆設定セクションの開閉
+handleToggleDisplayAdvancedSettings :: Effect () () ClientState ClientAction
+handleToggleDisplayAdvancedSettings =
+    modify $ \ st -> st
+        { displayAdvancedOpen = not st.displayAdvancedOpen
+        }
+
+-- | 'ToggleHeaderMenu' アクションを処理する: モバイルヘッダのオーバーフローメニュー開閉
+handleToggleHeaderMenu :: Effect () () ClientState ClientAction
+handleToggleHeaderMenu =
+    modify $ \ st -> st
+        { headerMenuOpen  = not st.headerMenuOpen
+        , toolbarMenuOpen = False
+        }
+
+-- | 'ToggleToolbarMenu' アクションを処理する: モバイルエディタツールバーの「その他」メニュー開閉
+handleToggleToolbarMenu :: Effect () () ClientState ClientAction
+handleToggleToolbarMenu =
+    modify $ \ st -> st
+        { toolbarMenuOpen = not st.toolbarMenuOpen
+        , headerMenuOpen  = False
+        }
+
+-- | 'CloseOverflowMenus' アクションを処理する: ヘッダ・ツールバーのオーバーフローメニューを閉じる
+handleCloseOverflowMenus :: Effect () () ClientState ClientAction
+handleCloseOverflowMenus =
+    modify $ \ st -> st
+        { headerMenuOpen  = False
+        , toolbarMenuOpen = False
+        }
+
+-- | 'ViewportNarrowChanged' アクションを処理する: ビューポート幅のモバイル狭幅 (@max-width: 899px@) 変化通知
+handleViewportNarrowChanged :: Bool -> Effect () () ClientState ClientAction
+handleViewportNarrowChanged isNarrow =
+    modify $ \ st -> st
+        { isNarrowViewport  = isNarrow
+        , isCompactViewport = isNarrow && st.isCompactViewport
+        , editorViewMode    =
+            if isNarrow && st.editorViewMode == ModeSplit
+                then ModeEdit
+                else st.editorViewMode
+        , headerMenuOpen    = isNarrow && st.headerMenuOpen
+        , toolbarMenuOpen   = isNarrow && st.toolbarMenuOpen
+        }
+
+-- | 'ViewportCompactChanged' アクションを処理する: ビューポート幅の小型スマートフォン幅 (@max-width: 600px@) 変化通知
+handleViewportCompactChanged :: Bool -> Effect () () ClientState ClientAction
+handleViewportCompactChanged isCompact =
+    modify $ \ st -> st
+        { isCompactViewport = isCompact
+        , isNarrowViewport  = st.isNarrowViewport || isCompact
+        , editorViewMode    =
+            if isCompact && st.editorViewMode == ModeSplit
+                then ModeEdit
+                else st.editorViewMode
+        }
+
+-- | 'CoarsePointerChanged' アクションを処理する: 主入力装置の粗ポインタ (@pointer: coarse@) 変化通知
+handleCoarsePointerChanged :: Bool -> Effect () () ClientState ClientAction
+handleCoarsePointerChanged isCoarse =
+    modify (\ st -> st { hasCoarsePointer = isCoarse })
+
+-- | 'PlatformDetected' アクションを処理する: 起動時のショートカット表記プラットフォーム判定結果通知
+handlePlatformDetected :: ClientEnv -> ShortcutPlatform -> Effect () () ClientState ClientAction
+handlePlatformDetected env platform = do
+    modify $ \ st ->
+        let knownCmdKeys :: Set (ExtensionId, CommandId)
+            knownCmdKeys = Set.fromList
+                [ (entry.metadata.extensionId, cmd.commandId)
+                | entry <- st.extensionCatalog
+                , cmd <- entry.commands
+                ]
+        in  st
+                { shortcutPlatform = platform
+                , customShortcuts  = sanitizeCustomShortcuts platform knownCmdKeys st.customShortcuts
+                , shortcutEditor   = st.shortcutEditor { pendingConflict = Nothing }
+                }
+    syncEditorShortcuts env
+
+-- | 'SetThemeMode' アクションを処理する: 配色テーマの変更
+handleSetThemeMode :: ClientEnv -> ThemeMode -> Effect () () ClientState ClientAction
+handleSetThemeMode env nextTheme =
+    applySyncedDisplayUpdate env (\ ds -> ds { theme = nextTheme }) Nothing
+
+-- | 'SetEditorFontSize' アクションを処理する: エディタ文字サイズの変更
+handleSetEditorFontSize :: ClientEnv -> EditorFontSize -> Effect () () ClientState ClientAction
+handleSetEditorFontSize env nextSize =
+    applySyncedDisplayUpdate env (\ ds -> ds { fontSize = nextSize }) Nothing
+
+-- | 'SetLayoutDensity' アクションを処理する: UI レイアウト密度 (自動・標準・コンパクト) の変更
+handleSetLayoutDensity :: ClientEnv -> LayoutDensity -> Effect () () ClientState ClientAction
+handleSetLayoutDensity env nextDensity = do
+    modify (\ s -> s { listFiltersExpandedOverride = Nothing })
+    applyDeviceLocalDisplayUpdate env (\ ds -> ds { layoutDensity = nextDensity })
+
+-- | 'SetMobileToolbarPosition' アクションを処理する: スマートフォン狭幅向けエディタ操作バー配置 (上部・下部右手・下部左手) の変更
+handleSetMobileToolbarPosition :: ClientEnv -> MobileToolbarPosition -> Effect () () ClientState ClientAction
+handleSetMobileToolbarPosition env nextPos =
+    applyDeviceLocalDisplayUpdate env (\ ds -> ds { mobileToolbarPosition = nextPos })
+
+-- | 'SetShowInvisibles' アクションを処理する: エディタ内の不可視文字（全角・半角スペース・タブ・行末空白・改行）可視化の切替
+handleSetShowInvisibles :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+handleSetShowInvisibles env enabled =
+    applySyncedDisplayUpdate env
+        (\ ds -> ds { showInvisibles = enabled })
+        (Just (\ ds -> CmdSetShowInvisibles ds.showInvisibles))
+
+-- | 'SetEditorFontFamily' アクションを処理する: エディタ・プレビュー書体 (等幅 / ゴシック / 明朝) の変更
+handleSetEditorFontFamily :: ClientEnv -> EditorFontFamily -> Effect () () ClientState ClientAction
+handleSetEditorFontFamily env nextFamily =
+    applySyncedDisplayUpdate env (\ ds -> ds { fontFamily = nextFamily }) Nothing
+
+-- | 'SetEditorLineHeight' アクションを処理する: エディタ・プレビュー行間 (狭め / 標準 / 広め) の変更
+handleSetEditorLineHeight :: ClientEnv -> EditorLineHeight -> Effect () () ClientState ClientAction
+handleSetEditorLineHeight env nextLh =
+    applySyncedDisplayUpdate env (\ ds -> ds { lineHeight = nextLh }) Nothing
+
+-- | 'SetEditorContentWidth' アクションを処理する: エディタ・プレビュー本文最大幅 (全幅 / 読書幅) の変更
+handleSetEditorContentWidth :: ClientEnv -> EditorContentWidth -> Effect () () ClientState ClientAction
+handleSetEditorContentWidth env nextWidth =
+    applySyncedDisplayUpdate env (\ ds -> ds { contentWidth = nextWidth }) Nothing
+
+-- | 'SetShowLineNumbers' アクションを処理する: エディタ行番号ガター表示の切替
+handleSetShowLineNumbers :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+handleSetShowLineNumbers env enabled =
+    applySyncedDisplayUpdate env
+        (\ ds -> ds { showLineNumbers = enabled })
+        (Just (\ ds -> CmdSetEditorOptions ds.showLineNumbers ds.lineWrapping ds.typewriterScroll))
+
+-- | 'SetLineWrapping' アクションを処理する: エディタ長行折り返しの切替
+handleSetLineWrapping :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+handleSetLineWrapping env enabled =
+    applySyncedDisplayUpdate env
+        (\ ds -> ds { lineWrapping = enabled })
+        (Just (\ ds -> CmdSetEditorOptions ds.showLineNumbers ds.lineWrapping ds.typewriterScroll))
+
+-- | 'SetTypewriterScroll' アクションを処理する: タイプライタースクロール (カーソル行の中央追従) の切替
+handleSetTypewriterScroll :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+handleSetTypewriterScroll env enabled =
+    applySyncedDisplayUpdate env
+        (\ ds -> ds { typewriterScroll = enabled })
+        (Just (\ ds -> CmdSetEditorOptions ds.showLineNumbers ds.lineWrapping ds.typewriterScroll))
+
+-- | 'ToggleDesktopSidebar' アクションを処理する: デスクトップ広幅 (@>= 900px@) での文書一覧サイドバー折りたたみ／展開の切替
+handleToggleDesktopSidebar :: ClientEnv -> Effect () () ClientState ClientAction
+handleToggleDesktopSidebar env =
+    applyDeviceLocalDisplayUpdate env (\ ds -> ds { sidebarCollapsed = not ds.sidebarCollapsed })
+
+-- | 'SetSplitRatioPercent' アクションを処理する: 分割ペイン幅比率 (%) の設定 (20〜80 へクランプしてローカル永続化)
+handleSetSplitRatioPercent :: ClientEnv -> Int -> Effect () () ClientState ClientAction
+handleSetSplitRatioPercent env rawRatio =
+    applyDeviceLocalDisplayUpdate env (\ ds -> ds { splitRatioPercent = clampSplitRatioPercent rawRatio })
+
+-- | 'ResetSplitRatio' アクションを処理する: 分割ペイン幅比率を既定 50:50 へリセットする
+handleResetSplitRatio :: ClientEnv -> Effect () () ClientState ClientAction
+handleResetSplitRatio env =
+    applyDeviceLocalDisplayUpdate env (\ ds -> ds { splitRatioPercent = defaultSplitRatioPercent })
+
+-- | 'SetScrollSyncEnabled' アクションを処理する: 分割表示時のエディタ↔プレビュー双方向スクロール同期の ON/OFF 切替
+handleSetScrollSyncEnabled :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+handleSetScrollSyncEnabled env enabled =
+    applySyncedDisplayUpdate env (\ ds -> ds { scrollSyncEnabled = enabled }) Nothing
+
+-- | 'SetPreviewWritingDirection' アクションを処理する: Markdown プレビューの書字方向 (横書き / 縦書き) の変更
+handleSetPreviewWritingDirection ::
+       ClientEnv
+    -> PreviewWritingDirection
+    -> Effect () () ClientState ClientAction
+handleSetPreviewWritingDirection env dir =
+    applySyncedDisplayUpdate env (\ ds -> ds { previewWritingDirection = dir }) Nothing
+
+-- | 'ToggleZenMode' アクションを処理する: 集中（Zen）モードの切替
+handleToggleZenMode :: Effect () () ClientState ClientAction
+handleToggleZenMode = do
+    st <- get
+    when (canToggleZenMode st) $
+        modify toggleZenModeState
+
+-- | 'ExitZenMode' アクションを処理する: 集中（Zen）モードの解除
+handleExitZenMode :: Effect () () ClientState ClientAction
+handleExitZenMode =
+    modify (\ s -> s { zenModeActive = False })
+
+-- | 'FoldAllEditor' アクションを処理する: Markdown 見出しセクションおよびフェンスドコードブロックをすべて折りたたむ
+handleFoldAllEditor :: ClientEnv -> Effect () () ClientState ClientAction
+handleFoldAllEditor env = do
+    st <- get
+    when (canFoldMarkdownEditor st) $
+        io_ (env.sendEditorCmd CmdFoldAll)
+
+-- | 'UnfoldAllEditor' アクションを処理する: エディタ内の折りたたみをすべて展開する
+handleUnfoldAllEditor :: ClientEnv -> Effect () () ClientState ClientAction
+handleUnfoldAllEditor env = do
+    st <- get
+    when (canFoldMarkdownEditor st) $
+        io_ (env.sendEditorCmd CmdUnfoldAll)
+
+-- | 'ToggleOutlinePanel' アクションを処理する: ライブアウトラインパネルの開閉を切り替える
+handleToggleOutlinePanel :: Effect () () ClientState ClientAction
+handleToggleOutlinePanel = do
+    st <- get
+    when (canToggleOutlinePanel st) $
+        let nextOpen :: Bool
+            nextOpen = not st.outlinePanelOpen
+        in  modify (\ s -> s
+                { outlinePanelOpen      = nextOpen
+                , hasCachedOutline      = nextOpen && s.hasCachedOutline
+                , cachedOutlineSource   = if nextOpen then s.cachedOutlineSource else ""
+                , cachedOutlineHeadings = if nextOpen then s.cachedOutlineHeadings else []
+                , headerMenuOpen        = False
+                , toolbarMenuOpen       = False
+                })
+
+-- | 'CloseOutlinePanel' アクションを処理する: ライブアウトラインパネルを閉じる
+handleCloseOutlinePanel :: Effect () () ClientState ClientAction
+handleCloseOutlinePanel =
+    modify (\ s -> s
+        { outlinePanelOpen      = False
+        , hasCachedOutline      = False
+        , cachedOutlineSource   = ""
+        , cachedOutlineHeadings = []
+        })
+
+-- | 'JumpToOutlineHeading' アクションを処理する: ライブアウトラインの指定見出し（1 始まりソース行番号, プレビューアンカー ID）へジャンプする
+handleJumpToOutlineHeading :: ClientEnv -> Int -> Text -> Effect () () ClientState ClientAction
+handleJumpToOutlineHeading env sourceLine anchorId = do
+    st <- get
+    when (canToggleOutlinePanel st) $ do
+        let targetLine :: Int
+            targetLine = max 1 sourceLine
+
+            shouldFocusEditor :: Bool
+            shouldFocusEditor =
+                st.editorViewMode /= ModePreview
+                    && not st.isNarrowViewport
+                    && not st.hasCoarsePointer
+                    && maybe False (not . isTrashed) st.selectedDocument
+
+            previewBlocks :: [MarkdownBlock]
+            previewBlocks =
+                if st.hasCachedPreview
+                    then map (.block) st.cachedPreviewBlocks
+                    else map (.block) (parseMarkdownLocated (toText st.draft.body))
+
+            shouldExpandPreview :: Bool
+            shouldExpandPreview =
+                st.editorViewMode /= ModeEdit
+                    && st.previewRenderLimit < maxBound
+                    && not (Txt.null anchorId)
+                    && not (null (drop st.previewRenderLimit previewBlocks))
+                    && not (hasHeadingAnchorInBlocks anchorId (take st.previewRenderLimit previewBlocks))
+        modify $ \ s -> s
+            { editorStats        = s.editorStats { cursorLine = targetLine, cursorCol = 1 }
+            , previewRenderLimit = if shouldExpandPreview then maxBound else s.previewRenderLimit
+            }
+        io_ $ do
+            env.sendEditorCmd (CmdScrollToLine targetLine shouldFocusEditor)
+            when (st.editorViewMode /= ModeEdit && not (Txt.null anchorId)) $
+                env.sendEditorCmd (CmdScrollPreviewToAnchor anchorId)
+
+-- | 'ToggleMdHelperBar' アクションを処理する: Markdown 入力補助バーの展開・折りたたみ切替
+handleToggleMdHelperBar :: ClientEnv -> Effect () () ClientState ClientAction
+handleToggleMdHelperBar env =
+    applyDeviceLocalDisplayUpdate env (\ ds -> ds { mdHelperCollapsed = not ds.mdHelperCollapsed })
+
+-- | 'ToggleExtQuickBar' アクションを処理する: エディタ下段の拡張クイックバーの展開・折りたたみ切替
+handleToggleExtQuickBar :: ClientEnv -> Effect () () ClientState ClientAction
+handleToggleExtQuickBar env = do
+    st <- get
+    let nextMode :: ExtQuickBarMode
+        nextMode =
+            if isExtQuickBarExpanded st
+                then ExtQuickBarCollapsed
+                else ExtQuickBarExpanded
+    applyDeviceLocalDisplayUpdate env (\ ds -> ds { extQuickBarMode = nextMode })
+
+-- | 'ToggleListFilters' アクションを処理する: 文書一覧サイドバーの詳細フィルタ・並び順領域の展開・折りたたみ切替
+handleToggleListFilters :: Effect () () ClientState ClientAction
+handleToggleListFilters =
+    modify (\ s -> s { listFiltersExpandedOverride = Just (not (isListFiltersExpanded s)) })
+
+-- | 'ApplyMarkdownSnippet' アクションを処理する: Markdown 入力補助バーからスニペット挿入を実行 (前置, 後置, 行頭前置か)
+handleApplyMarkdownSnippet :: ClientEnv -> Text -> Text -> Bool -> Effect () () ClientState ClientAction
+handleApplyMarkdownSnippet env prefix suffix isLinePrefix = do
+    st <- get
+    when (canRunMarkdownHelper st) $
+        io_ (env.sendEditorCmd (CmdInsertMarkdownSnippet prefix suffix isLinePrefix))
+
+-- | 'ToggleInlineFormat' アクションを処理する: Markdown インライン装飾 (太字・斜体・取り消し線・コード・傍点) をトグル適用する
+handleToggleInlineFormat :: ClientEnv -> InlineFormatKind -> Effect () () ClientState ClientAction
+handleToggleInlineFormat env kind = do
+    st <- get
+    let allowed :: Bool
+        allowed = case kind of
+            InlineFmtBouten -> canRunEditableHelper st
+            _               -> canRunMarkdownHelper st
+    when allowed $ do
+        modify (\ s -> s { toolbarMenuOpen = False })
+        io_ (env.sendEditorCmd (CmdToggleInlineFormat kind))
+
+-- | 'SetHeadingLevel' アクションを処理する: 選択行の見出しレベル (0..6) を設定・切替・解除する
+handleSetHeadingLevel :: ClientEnv -> HeadingLevel -> Effect () () ClientState ClientAction
+handleSetHeadingLevel env level = do
+    st <- get
+    when (canRunMarkdownHelper st) $
+        io_ (env.sendEditorCmd (CmdSetHeadingLevel level))
+
+-- | 'ToggleListFormat' アクションを処理する: 選択行のリスト書式 (箇条書き・番号付き・チェックリスト) を切替・トグル解除する
+handleToggleListFormat :: ClientEnv -> ListFormatKind -> Effect () () ClientState ClientAction
+handleToggleListFormat env kind = do
+    st <- get
+    when (canRunMarkdownHelper st) $
+        io_ (env.sendEditorCmd (CmdToggleListFormat kind))
+
+-- | 'ToggleBlockquote' アクションを処理する: 選択行の引用 (@> @) をトグル適用・解除する
+handleToggleBlockquote :: ClientEnv -> Effect () () ClientState ClientAction
+handleToggleBlockquote env = do
+    st <- get
+    when (canRunMarkdownHelper st) $
+        io_ (env.sendEditorCmd CmdToggleBlockquote)
+
+-- | 'InsertLinkSnippet' アクションを処理する: 選択テキスト (URL 判定付き) へ Markdown リンクをスマート挿入する
+handleInsertLinkSnippet :: ClientEnv -> Effect () () ClientState ClientAction
+handleInsertLinkSnippet env = do
+    st <- get
+    when (canRunMarkdownHelper st) $
+        io_ (env.sendEditorCmd CmdInsertLink)
+
+-- | 'ToggleShortcutsModal' アクションを処理する: キーボードショートカット一覧ヘルプモーダルの開閉を切り替える
+handleToggleShortcutsModal :: Effect () () ClientState ClientAction
+handleToggleShortcutsModal = do
+    st <- get
+    let opening :: Bool
+        opening = not st.shortcutsModalOpen
+    when (isJust (currentUserProfile st) && (not opening || not (hasBlockingModalOpen st))) $
+        modify $ \ s -> s
+            { shortcutsModalOpen  = opening
+            , commandPaletteOpen  = not opening && s.commandPaletteOpen
+            , commandPaletteQuery = if opening then "" else s.commandPaletteQuery
+            , exportModalOpen     = not opening && s.exportModalOpen
+            , headerMenuOpen      = False
+            , toolbarMenuOpen     = False
+            }
+
+-- | 'CloseShortcutsModal' アクションを処理する: キーボードショートカット一覧ヘルプモーダルを閉じる
+handleCloseShortcutsModal :: Effect () () ClientState ClientAction
+handleCloseShortcutsModal =
+    modify (\ s -> s { shortcutsModalOpen = False })
+
+-- | 'ShortcutEditorAct' アクションを処理する: ショートカット一覧モーダル内のカスタマイズ編集・録音・リセット操作
+handleShortcutEditorAct :: ClientEnv -> ShortcutEditorOp -> Effect () () ClientState ClientAction
+handleShortcutEditorAct = handleShortcutEditorOp
+
+-- | 'ApplyRubySnippet' アクションを処理する: Markdown 入力補助バーからルビスニペット挿入を実行 (親文字開始記号, 読み開始記号, 読み終了記号)
+handleApplyRubySnippet :: ClientEnv -> Text -> Text -> Text -> Effect () () ClientState ClientAction
+handleApplyRubySnippet env opener readOpen readClose = do
+    st <- get
+    when (canRunEditableHelper st) $ do
+        modify (\ s -> s { toolbarMenuOpen = False })
+        io_ (env.sendEditorCmd (CmdInsertRubySnippet opener readOpen readClose))
+
+-- | 'EditorIndentMore' アクションを処理する: 選択行のインデントを 1 段深くする
+handleEditorIndentMore :: ClientEnv -> Effect () () ClientState ClientAction
+handleEditorIndentMore env = do
+    st <- get
+    when (canRunMarkdownHelper st) $
+        io_ (env.sendEditorCmd CmdIndentMore)
+
+-- | 'EditorIndentLess' アクションを処理する: 選択行のインデントを 1 段浅くする
+handleEditorIndentLess :: ClientEnv -> Effect () () ClientState ClientAction
+handleEditorIndentLess env = do
+    st <- get
+    when (canRunMarkdownHelper st) $
+        io_ (env.sendEditorCmd CmdIndentLess)
+
+-- | 'DismissError' アクションを処理する: 表示中のエラーバナーを閉じる
+handleDismissError :: Effect () () ClientState ClientAction
+handleDismissError =
+    modify dismissError
+
+-- | 'DismissNotice' アクションを処理する: 表示中の通知トーストを手動で閉じる
+handleDismissNotice :: Effect () () ClientState ClientAction
+handleDismissNotice =
+    modify dismissNotice
+
+-- | 'NoticeAutoDismissExpired' アクションを処理する: 自動消去トーストのタイマーが満了した (通知世代番号)
+handleNoticeAutoDismissExpired :: Int -> Effect () () ClientState ClientAction
+handleNoticeAutoDismissExpired seqNo =
+    modify (expireNoticeIfMatches seqNo)
+
+-- | 'PauseNoticeAutoDismiss' アクションを処理する: 自動消去トーストのタイマーを一時停止する (ブラウザ実行時は JS 側で直接一時停止し、本アクションは純粋 MVU 整合・テスト用)
+handlePauseNoticeAutoDismiss :: Effect () () ClientState ClientAction
+handlePauseNoticeAutoDismiss =
+    modify (setNoticePaused True)
+
+-- | 'ResumeNoticeAutoDismiss' アクションを処理する: 自動消去トーストのタイマーを再開する (ブラウザ実行時は JS 側で直接再開し、本アクションは純粋 MVU 整合・テスト用)
+handleResumeNoticeAutoDismiss :: Effect () () ClientState ClientAction
+handleResumeNoticeAutoDismiss =
+    modify (setNoticePaused False)
+
+-- | 'OpenVersionInfoModal' アクションを処理する: ヘッダ「表示」設定パネル末尾から「バージョン情報」モーダルを開き、クライアント・SW・サーバ情報を取得する
+handleOpenVersionInfoModal :: ClientEnv -> Effect () () ClientState ClientAction
+handleOpenVersionInfoModal env = do
+    st <- get
+    when ((not (hasBlockingModalOpen st) || st.versionInfo.modalOpen) && not st.versionInfo.isRebuildingCache) $ do
+        let nextFetchSeq :: Int
+            nextFetchSeq = st.versionInfo.fetchSeq + 1
+
+            initialServerState :: ServerVersionLoadState
+            initialServerState = determineServerVersionState st
+
+            shouldFetchServer :: Bool
+            shouldFetchServer = initialServerState == ServerVersionLoading
+        modify $ \ s -> s
+            { shortcutsModalOpen = False
+            , commandPaletteOpen = False
+            , exportModalOpen    = False
+            , versionInfo        = s.versionInfo
+                { modalOpen              = True
+                , serverState            = initialServerState
+                , isCheckingSw           = False
+                , swCheckOutcome         = Nothing
+                , confirmingCacheRebuild = False
+                , isRebuildingCache      = False
+                , cacheRebuildOutcome    = Nothing
+                , fetchSeq               = nextFetchSeq
+                }
+            }
+        io (VersionDiagnosticsLoaded nextFetchSeq <$> env.diagnostics.readClientBuildInfo <*> env.diagnostics.readServiceWorkerStatus)
+        when shouldFetchServer $
+            withAuthedApi env (fmap (ServerVersionLoadedResult st.authSessionSeq nextFetchSeq) . fetchSystemVersion)
+
+-- | 'CloseVersionInfoModal' アクションを処理する: 「バージョン情報」モーダルを閉じる
+handleCloseVersionInfoModal :: Effect () () ClientState ClientAction
+handleCloseVersionInfoModal = do
+    st <- get
+    unless st.versionInfo.isRebuildingCache $
+        modify (\ s -> s { versionInfo = closeVersionInfoState s.versionInfo })
+
+-- | 'RefreshVersionInfo' アクションを処理する: 「バージョン情報」モーダル内でクライアント・SW・サーバ情報を再取得する
+handleRefreshVersionInfo :: ClientEnv -> Effect () () ClientState ClientAction
+handleRefreshVersionInfo env = do
+    st <- get
+    when (st.versionInfo.modalOpen && not st.versionInfo.isRebuildingCache) $ do
+        let nextFetchSeq :: Int
+            nextFetchSeq = st.versionInfo.fetchSeq + 1
+
+            nextServerState :: ServerVersionLoadState
+            nextServerState = determineServerVersionState st
+
+            shouldFetchServer :: Bool
+            shouldFetchServer = nextServerState == ServerVersionLoading
+        modify $ \ s -> s
+            { versionInfo = s.versionInfo
+                { serverState            = nextServerState
+                , isCheckingSw           = False
+                , swCheckOutcome         = Nothing
+                , confirmingCacheRebuild = False
+                , isRebuildingCache      = False
+                , cacheRebuildOutcome    = Nothing
+                , fetchSeq               = nextFetchSeq
+                }
+            }
+        io (VersionDiagnosticsLoaded nextFetchSeq <$> env.diagnostics.readClientBuildInfo <*> env.diagnostics.readServiceWorkerStatus)
+        when shouldFetchServer $
+            withAuthedApi env (fmap (ServerVersionLoadedResult st.authSessionSeq nextFetchSeq) . fetchSystemVersion)
+
+-- | 'VersionDiagnosticsLoaded' アクションを処理する: クライアントメタデータおよび Service Worker 稼働状態の取得完了 (取得世代, ビルド情報, SW 状態)
+handleVersionDiagnosticsLoaded ::
+       Int
+    -> Ffi.ClientBuildInfo
+    -> Ffi.ServiceWorkerStatus
+    -> Effect () () ClientState ClientAction
+handleVersionDiagnosticsLoaded fSeq buildInfo swSt =
+    modify $ \ s ->
+        if s.versionInfo.modalOpen && s.versionInfo.fetchSeq == fSeq
+            then
+                let nextSwStatus :: Ffi.ServiceWorkerStatus
+                    nextSwStatus =
+                        if s.versionInfo.isCheckingSw || isJust s.versionInfo.swCheckOutcome
+                            then s.versionInfo.swStatus
+                            else swSt
+                in  s
+                        { versionInfo = s.versionInfo
+                            { clientBuildInfo = buildInfo
+                            , swStatus        = nextSwStatus
+                            }
+                        }
+            else s
+
+-- | 'ServerVersionLoadedResult' アクションを処理する: @GET /api/system/version@ の結果受信 (認証セッション世代, 取得世代, 結果)
+handleServerVersionLoadedResult ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Either ApiClientError SystemVersionInfo
+    -> Effect () () ClientState ClientAction
+handleServerVersionLoadedResult env authSeq fSeq eRes =
+    guardAuthResponse env authSeq eRes $
+        modify $ \ s ->
+            if s.versionInfo.modalOpen && s.versionInfo.fetchSeq == fSeq
+                then s
+                    { versionInfo = s.versionInfo
+                        { serverState = case eRes of
+                            Right info -> ServerVersionLoaded info
+                            Left err   -> ServerVersionError (formatApiClientError env.messages err)
+                        }
+                    }
+                else s
+
+-- | 'TriggerSwUpdateCheck' アクションを処理する: 「バージョン情報」モーダル内から手動で @registration.update()@ を実行する
+handleTriggerSwUpdateCheck :: ClientEnv -> Effect () () ClientState ClientAction
+handleTriggerSwUpdateCheck env = do
+    st <- get
+    when (st.versionInfo.modalOpen && not st.versionInfo.isCheckingSw && not st.versionInfo.isRebuildingCache) $ do
+        let curFetchSeq :: Int
+            curFetchSeq = st.versionInfo.fetchSeq
+        modify $ \ s -> s
+            { versionInfo = s.versionInfo
+                { isCheckingSw   = True
+                , swCheckOutcome = Nothing
+                }
+            }
+        io (SwUpdateCheckCompleted curFetchSeq <$> env.diagnostics.checkServiceWorkerUpdate)
+
+-- | 'SwUpdateCheckCompleted' アクションを処理する: 手動 Service Worker 更新確認の完了通知 (取得世代, 判定結果と最新 SW 状態)
+handleSwUpdateCheckCompleted :: Int -> Ffi.SwUpdateCheckResult -> Effect () () ClientState ClientAction
+handleSwUpdateCheckCompleted fSeq res =
+    modify $ \ s ->
+        if s.versionInfo.modalOpen && s.versionInfo.fetchSeq == fSeq
+            then s
+                { versionInfo = s.versionInfo
+                    { isCheckingSw   = False
+                    , swStatus       = res.status
+                    , swCheckOutcome = Just res.outcome
+                    }
+                }
+            else s
+
+-- | 'RequestRebuildAppCache' アクションを処理する: 「バージョン情報」モーダル内でキャッシュ再構築の確認ステップを開く
+handleRequestRebuildAppCache :: Effect () () ClientState ClientAction
+handleRequestRebuildAppCache = do
+    st <- get
+    when (st.versionInfo.modalOpen && not st.versionInfo.isCheckingSw && not st.versionInfo.isRebuildingCache) $
+        modify $ \ s -> s
+            { versionInfo = s.versionInfo
+                { confirmingCacheRebuild = True
+                , cacheRebuildOutcome    = Nothing
+                }
+            }
+
+-- | 'CancelRebuildAppCache' アクションを処理する: キャッシュ再構築の確認ステップをキャンセルする
+handleCancelRebuildAppCache :: Effect () () ClientState ClientAction
+handleCancelRebuildAppCache =
+    modify $ \ s -> s
+        { versionInfo = s.versionInfo { confirmingCacheRebuild = False }
+        }
+
+-- | 'ConfirmRebuildAppCache' アクションを処理する: キャッシュ再構築を確定し、SW 解除・キャッシュ消去・ページ再読み込みを実行する
+handleConfirmRebuildAppCache :: ClientEnv -> Effect () () ClientState ClientAction
+handleConfirmRebuildAppCache env = do
+    st <- get
+    when
+        ( st.versionInfo.modalOpen
+            && st.versionInfo.confirmingCacheRebuild
+            && not st.versionInfo.isCheckingSw
+            && not st.versionInfo.isRebuildingCache
+        )
+        $ if st.networkStatus == NetworkOffline
+            then
+                modify $ \ s -> s
+                    { versionInfo = s.versionInfo
+                        { confirmingCacheRebuild = False
+                        , cacheRebuildOutcome    = Just Ffi.CacheRebuildOffline
+                        }
+                    }
+            else do
+                let curFetchSeq :: Int
+                    curFetchSeq = st.versionInfo.fetchSeq
+                modify $ \ s -> s
+                    { versionInfo = s.versionInfo
+                        { confirmingCacheRebuild = False
+                        , isRebuildingCache      = True
+                        , cacheRebuildOutcome    = Nothing
+                        }
+                    }
+                io (AppCacheRebuildCompleted curFetchSeq <$> env.diagnostics.rebuildAppCache)
+
+-- | 'AppCacheRebuildCompleted' アクションを処理する: キャッシュ再構築処理の完了通知 (取得世代, 実行結果)
+handleAppCacheRebuildCompleted :: Int -> Ffi.CacheRebuildResult -> Effect () () ClientState ClientAction
+handleAppCacheRebuildCompleted fSeq res =
+    modify $ \ s ->
+        if s.versionInfo.modalOpen && s.versionInfo.fetchSeq == fSeq
+            then s
+                { versionInfo = s.versionInfo
+                    { isRebuildingCache      = False
+                    , confirmingCacheRebuild = False
+                    , cacheRebuildOutcome    = Just res.outcome
+                    }
+                }
+            else s
+
+handleShortcutEditorOp :: ClientEnv -> ShortcutEditorOp -> Effect () () ClientState ClientAction
+handleShortcutEditorOp env op = do
+    st <- get
+    let stopRecordingIfNeeded :: Effect () () ClientState ClientAction
+        stopRecordingIfNeeded =
+            when (isJust st.shortcutEditor.recordingTarget) $
+                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+
+        commitCustomMap :: CustomShortcutMap -> Effect () () ClientState ClientAction
+        commitCustomMap nextCustom = do
+            modify $ \ s -> s
+                { customShortcuts        = nextCustom
+                , userPrefsMutationSeq   = s.userPrefsMutationSeq + 1
+                , shortcutsTransferError = Nothing
+                , shortcutEditor         = s.shortcutEditor
+                    { recordingTarget = Nothing
+                    , pendingConflict = Nothing
+                    , validationError = Nothing
+                    }
+                }
+            stopRecordingIfNeeded
+            persistCurrentUserPrefs env
+            syncEditorShortcuts env
+    case op of
+        OpToggleEditMode ->
+            when st.shortcutsModalOpen $ do
+                let canEnter :: Bool
+                    canEnter = not (st.isNarrowViewport && st.hasCoarsePointer)
+
+                    nextEdit :: Bool
+                    nextEdit = not st.shortcutEditor.isEditMode && canEnter
+                modify $ \ s -> s
+                    { shortcutEditor         = emptyShortcutEditorState { isEditMode = nextEdit }
+                    , shortcutsTransferError = Nothing
+                    }
+                stopRecordingIfNeeded
+        OpStartRecording target -> do
+            let canEdit :: Bool
+                canEdit = st.shortcutsModalOpen && not (st.isNarrowViewport && st.hasCoarsePointer)
+
+                knownTarget :: Bool
+                knownTarget = case target of
+                    TargetBuiltin{}             -> True
+                    TargetExtension extId cmdId -> Set.member (extId, cmdId) (knownExtensionCommandKeys st)
+            when (canEdit && knownTarget) $ do
+                modify $ \ s -> s
+                    { shortcutEditor = ShortcutEditorState
+                        { isEditMode      = True
+                        , recordingTarget = Just target
+                        , pendingConflict = Nothing
+                        , validationError = Nothing
+                        }
+                    }
+                io_ (env.sendEditorCmd (CmdSetShortcutRecording True))
+        OpCancelRecording ->
+            when (isJust st.shortcutEditor.recordingTarget) $ do
+                modify $ \ s -> s
+                    { shortcutEditor = s.shortcutEditor
+                        { recordingTarget = Nothing
+                        , validationError = Nothing
+                        }
+                    }
+                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+        OpConfirmConflict -> case st.shortcutEditor.pendingConflict of
+            Nothing -> pure ()
+            Just pending ->
+                commitCustomMap $ applyShortcutOverride
+                    st.shortcutPlatform
+                    st.customShortcuts
+                    (knownExtensionCommandKeys st)
+                    pending.conflictTarget
+                    (OverrideChord pending.conflictChord)
+        OpCancelConflict ->
+            modify $ \ s -> s
+                { shortcutEditor = s.shortcutEditor
+                    { pendingConflict = Nothing
+                    , validationError = Nothing
+                    }
+                }
+        OpDisableTarget target ->
+            when st.shortcutsModalOpen $
+                commitCustomMap $ applyShortcutOverride
+                    st.shortcutPlatform
+                    st.customShortcuts
+                    (knownExtensionCommandKeys st)
+                    target
+                    OverrideDisabled
+        OpResetTarget target ->
+            when st.shortcutsModalOpen $
+                commitCustomMap $ resetShortcutTarget
+                    st.shortcutPlatform
+                    st.customShortcuts
+                    (knownExtensionCommandKeys st)
+                    target
+        OpResetAll ->
+            when st.shortcutsModalOpen (commitCustomMap Map.empty)
+        OpExportShortcutsJson ->
+            when (st.shortcutsModalOpen && isJust (currentUserProfile st) && not st.isLoggingOut) $ do
+                let seqNo :: Int
+                    seqNo = st.authSessionSeq
+
+                    customSnapshot :: CustomShortcutMap
+                    customSnapshot = st.customShortcuts
+                modify $ \ s -> s
+                    { shortcutsTransferError = Nothing
+                    , shortcutEditor         = s.shortcutEditor { recordingTarget = Nothing }
+                    }
+                stopRecordingIfNeeded
+                io $ do
+                    now <- env.getCurrentUtcTime
+                    ShortcutsJsonExported seqNo <$> env.fileTransfer.exportFile (buildShortcutsExportSpec now customSnapshot)
+        OpImportShortcutsJson ->
+            when (st.shortcutsModalOpen && isJust (currentUserProfile st) && not st.isLoggingOut) $ do
+                let seqNo :: Int
+                    seqNo = st.authSessionSeq
+                modify $ \ s -> s
+                    { shortcutEditor = s.shortcutEditor { recordingTarget = Nothing }
+                    }
+                stopRecordingIfNeeded
+                io (ShortcutsJsonFilePicked seqNo <$> env.fileTransfer.pickPrefsJsonFile)
+
+determineServerVersionState :: ClientState -> ServerVersionLoadState
+determineServerVersionState st
+    | st.networkStatus == NetworkOffline = ServerVersionOffline
+    | otherwise = case st.authState of
+        AuthAuthenticated{} -> ServerVersionLoading
+        AuthOfflineCached{} -> ServerVersionOffline
+        _                   -> ServerVersionUnauthenticated

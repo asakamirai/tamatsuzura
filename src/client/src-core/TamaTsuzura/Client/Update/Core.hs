@@ -1,0 +1,1358 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
+
+module TamaTsuzura.Client.Update.Core
+    ( syncBrowserUrl
+    , isShowingDocumentUrl
+    , currentAppRoute
+    , cacheAuthProfileLocally
+    , triggerRevalidateOfflineAuth
+    , createLocalOfflineDocument
+    , executeDuplicateDocument
+    , duplicateDocumentOffline
+    , createLocalDuplicateFromDoc
+    , syncDisplaySettingsToDomAndEditor
+    , resetEditorForDocumentLeave
+    , knownExtensionCommandKeys
+    , syncEditorShortcuts
+    , triggerRefreshWorkspace
+    , refreshSelectedDocumentIfClean
+    , reloadTagsAndFolders
+    , reloadDocumentsForCurrentFilter
+    , handleSessionExpired
+    , handleAuthUserMismatch
+    , withAuthedApi
+    , guardAuthResponse
+    , isOfflineLogoutContext
+    , closeVersionInfoState
+    , closeVersionInfoIfIdle
+    , closeBackupZipIfIdle
+    , finalizeLocalLogout
+    , executeLogout
+    , syncLocalDraftForCurrentState
+    , syncLocalDraftMetaForCurrentState
+    , triggerSaveCurrentDocument
+    , cacheDocumentLocally
+    , markConflictInTrash
+    , applyConflictToEditor
+    , queueOfflineDraftSave
+    , stashSaveConflictFromDraft
+    , draftFromPendingSave
+    , releaseSyncLockIfHeld
+    , triggerSyncNext
+    , executeSyncNextItem
+    , refreshOfflineSummariesInState
+    , syncEditorFromCurrentState
+    , syncEditorForOpen
+    , syncEditorWithSelection
+    , loadRevisionListForDocument
+    ) where
+
+import           Control.Applicative             ((<|>))
+import           Control.Monad                   (unless, when)
+import           Control.Monad.State.Class       (get)
+import           Data.Either                     (isRight)
+import           Data.Foldable                   (for_)
+import           Data.Function                   ((&))
+import           Data.Map.Strict                 (Map)
+import qualified Data.Map.Strict                 as Map
+import           Data.Maybe                      (isJust, isNothing)
+import           Data.Set                        (Set)
+import qualified Data.Set                        as Set
+import           Data.Text                       (Text)
+import qualified Data.Text                       as Txt
+import           Data.Time.Clock                 (UTCTime)
+import           Miso                            (Effect, io, io_, modify)
+import           TamaTsuzura.Client.Api
+    ( ApiClient
+    , ApiClientError(..)
+    , createDocument
+    , createDocumentWithIdempotencyKey
+    , fetchHealth
+    , getCurrentUser
+    , getDocument
+    , isAuthMismatchError
+    , isUnauthorizedError
+    , listDocumentRevisions
+    , listDocuments
+    , listFoldersWithStatus
+    , listTags
+    , logoutUser
+    , updateDocument
+    , withExpectedUserId
+    )
+import           TamaTsuzura.Client.DraftStorage
+    ( DraftStorage(..)
+    , DraftSyncState(..)
+    , StoredDraft(..)
+    )
+import           TamaTsuzura.Client.EditorBridge
+    ( EditorCommand(..)
+    , EditorStats(..)
+    , PendingEditorBody(..)
+    , computeTextStats
+    )
+import           TamaTsuzura.Client.FileTransfer
+    ( FileTransferClient(..)
+    )
+import           TamaTsuzura.Client.FolderTree
+    ( buildDuplicateDocumentRequest
+    , collectFolderListFromSummaries
+    )
+import           TamaTsuzura.Client.I18n
+    ( OrganizeUiMessages(..)
+    , UiMessages(..)
+    , formatValidationError
+    )
+import           TamaTsuzura.Client.OfflineSync
+    ( BaseMetadataSnapshot(..)
+    , CachedAuthProfile(..)
+    , CachedDocument(..)
+    , ConflictKind(..)
+    , DisplaySettings(..)
+    , DocumentCursorPosition(..)
+    , NetworkStatus(..)
+    , OfflineStore(..)
+    , PendingSyncSave(..)
+    , SyncConflict(..)
+    , TabSyncEvent(..)
+    , buildSyncCreateRequest
+    , buildSyncUpdateRequest
+    , clampCursorOffsetToBody
+    , collectCachedTagsAndFolders
+    , enqueuePendingSave
+    , isLocalDocumentId
+    , mergeBaseMetadata
+    , mkLocalDocumentId
+    , nextPendingSyncSaveExcluding
+    , normalizeScrollTop
+    , sortDocumentSummaries
+    )
+import           TamaTsuzura.Client.Routing
+    ( AppRoute(..)
+    , BrowserRouter(..)
+    , HistoryMode(..)
+    , formatAppRoute
+    )
+import           TamaTsuzura.Common.Api
+    ( CreateDocumentRequest(..)
+    , DocumentStatusFilter(..)
+    , FolderListResponse(..)
+    , ListOffset
+    , UpdateDocumentRequest(..)
+    , mkListOffset
+    )
+import           TamaTsuzura.Common.Auth
+    ( AuthSessionResponse(..)
+    , UserId
+    , UserProfile(..)
+    )
+import           TamaTsuzura.Common.Document
+    ( Document(..)
+    , DocumentBody(..)
+    , DocumentId
+    , DocumentSummary(..)
+    , RevisionNumber
+    , initialRevisionNumber
+    , isTrashed
+    , toDocumentSummary
+    )
+import           TamaTsuzura.Common.Text         (ToText(..))
+import           TamaTsuzura.ExtensionApi
+    ( CommandId
+    , ExtensionCommandInfo(..)
+    , ExtensionId
+    , ExtensionMetadata(..)
+    )
+
+import           TamaTsuzura.Client.Action
+    ( ClientAction(..)
+    )
+import           TamaTsuzura.Client.Logic
+    ( applySessionExpired
+    )
+import           TamaTsuzura.Client.State
+    ( NoticePersistence(..)
+    , ClientEnv(..)
+    , ConnectionStatus(..)
+    , emptyAuthFormState
+    , VersionInfoModalState(..)
+    , AuthState(..)
+    , currentAuthSession
+    , currentUserProfile
+    , currentUserId
+    , MobilePane(..)
+    , PendingNavigation(..)
+    , FilterState(..)
+    , EditorDraft(..)
+    , RevisionHistoryState(..)
+    , resetRevisionHistory
+    , closeDiffBeforeSaveState
+    , MergeSession(..)
+    , ConflictMergeState(..)
+    , ExtensionCatalogEntry(..)
+    , MacroUiState(..)
+    , BackupZipModalState(..)
+    , ClientState(..)
+    )
+import           TamaTsuzura.Client.State.Helpers
+    ( resetWorkspaceForUnauthenticated
+    , draftFromDocument
+    , toStoredDraft
+    , buildCreateRequestFromFilter
+    , formatTagsInput
+    , validateEditorDraft
+    , mergeDraftAfterSave
+    , isDraftDirty
+    , documentFromPendingSave
+    , insertCachedDocWithLru
+    , filterOfflineSummariesForState
+    , isCurrentDocumentDirty
+    , syncDirtyFlagsKeepPending
+    , syncAllDirtyFlags
+    , overlayPendingSaveOnDocument
+    , buildListQueryFromFilter
+    , buildEditorSyncPayloadForOpen
+    , buildEditorSyncPayloadWithSelection
+    , buildShortcutSyncPayload
+    , setAutoDismissNotice
+    , normalizeViewMode
+    )
+
+-- | 現在のルート状態（認証画面・一覧・文書詳細・ゴミ箱）に応じてブラウザの履歴 URL を同期する。
+syncBrowserUrl :: ClientEnv -> HistoryMode -> AppRoute -> Effect () () ClientState ClientAction
+syncBrowserUrl env mode route =
+    io_ (env.router.updateBrowserPath mode (formatAppRoute env.router.appBasePath route))
+
+-- | ブラウザの現在 URL が個別文書詳細パスを指しているかを判定する。
+isShowingDocumentUrl :: ClientState -> Bool
+isShowingDocumentUrl st =
+    isJust st.selectedDocument && (st.mobilePane == PaneEditor || not st.isNarrowViewport)
+
+-- | 現在のクライアント状態から対応する 'AppRoute' を導出する。
+currentAppRoute :: ClientState -> AppRoute
+currentAppRoute st = case st.selectedDocument of
+    Just doc | st.mobilePane == PaneEditor || not st.isNarrowViewport -> RouteDocument doc.id
+    _                                                                 -> RouteHome
+
+-- | 認証済みユーザープロフィールとオフライン許容期限を IndexedDB へローカルキャッシュする。
+cacheAuthProfileLocally :: ClientEnv -> UserProfile -> Maybe UTCTime -> Effect () () ClientState ClientAction
+cacheAuthProfileLocally env profile mSessionExpiresAt =
+    io_ $ do
+        now <- env.getCurrentUtcTime
+        env.offlineStore.putCachedAuthProfile CachedAuthProfile
+            { user             = profile
+            , cachedAt         = now
+            , sessionExpiresAt = mSessionExpiresAt
+            }
+
+-- | オフラインキャッシュ認証状態からオンライン復帰時に @GET /api/auth/me@ でセッション再検証を発行する。
+triggerRevalidateOfflineAuth :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+triggerRevalidateOfflineAuth env isManual = do
+    st <- get
+    case st.authState of
+        AuthOfflineCached{} | not st.isRevalidatingAuth -> do
+            let seqNo :: Int
+                seqNo = st.authSessionSeq
+            modify (\ s -> s { isRevalidatingAuth = True })
+            io (AuthSessionRevalidated seqNo isManual <$> getCurrentUser env.apiClient)
+        _ -> pure ()
+
+-- | オフライン時にローカル一時 ID (@local-*@) を採番して新規文書を未同期キューとキャッシュへ作成する。
+createLocalOfflineDocument :: ClientEnv -> Effect () () ClientState ClientAction
+createLocalOfflineDocument env = do
+    st <- get
+    case currentUserId st of
+        Nothing -> pure ()
+        Just uid -> do
+            let authSeq :: Int
+                authSeq = st.authSessionSeq
+
+                nextLocalSeq :: Int
+                nextLocalSeq = st.localDocSeq + 1
+
+                initialReq :: CreateDocumentRequest
+                initialReq = buildCreateRequestFromFilter st.filterState
+            modify $ \ s -> s
+                { isCreatingDocument = True
+                , localDocSeq        = nextLocalSeq
+                , lastError          = Nothing
+                , statusNotice       = Nothing
+                }
+            io $ do
+                now <- env.getCurrentUtcTime
+                case mkLocalDocumentId now nextLocalSeq of
+                    Left vErr ->
+                        pure (DocumentCreated authSeq (Left (ClientValidationError vErr)))
+                    Right localId ->
+                        let localDoc :: Document
+                            localDoc = Document
+                                { id        = localId
+                                , title     = initialReq.title
+                                , body      = initialReq.body
+                                , format    = initialReq.format
+                                , folder    = initialReq.folder
+                                , tags      = initialReq.tags
+                                , isPinned  = False
+                                , revision  = initialRevisionNumber
+                                , createdAt = now
+                                , updatedAt = now
+                                , deletedAt = Nothing
+                                }
+
+                            pendingItem :: PendingSyncSave
+                            pendingItem = PendingSyncSave
+                                { docId         = localId
+                                , ownerId       = uid
+                                , title         = initialReq.title
+                                , body          = initialReq.body
+                                , format        = initialReq.format
+                                , folder        = initialReq.folder
+                                , tags          = initialReq.tags
+                                , isPinned      = Nothing
+                                , baseRevision  = initialRevisionNumber
+                                , baseUpdatedAt = Nothing
+                                , baseMetadata  = Nothing
+                                , isLocalCreate = True
+                                , queuedAt      = now
+                                }
+                        in  pure (LocalDocumentCreated authSeq localDoc pendingItem)
+
+-- | 指定文書をオンライン API またはオフラインフォールバックで複製する。
+executeDuplicateDocument :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
+executeDuplicateDocument env targetId = do
+    st <- get
+    case currentUserId st of
+        Nothing -> pure ()
+        Just uid ->
+            case currentAuthSession st of
+                Just session
+                    | st.networkStatus == NetworkOnline ->
+                        let overlayIfPending :: Document -> Document
+                            overlayIfPending d = case Map.lookup targetId st.pendingSaves of
+                                Just ps | ps.ownerId == uid -> overlayPendingSaveOnDocument ps d
+                                _                           -> d
+
+                            mInMemoryDoc :: Maybe Document
+                            mInMemoryDoc = case st.selectedDocument of
+                                Just selDoc | selDoc.id == targetId -> Just selDoc
+                                _
+                                    | isLocalDocumentId targetId ->
+                                        case Map.lookup targetId st.cachedDocuments of
+                                            Just cd | cd.ownerId == uid -> Just (overlayIfPending cd.document)
+                                            _ -> case Map.lookup targetId st.pendingSaves of
+                                                Just ps | ps.ownerId == uid -> Just (documentFromPendingSave ps)
+                                                _                           -> Nothing
+                                    | otherwise -> Nothing
+                        in  case mInMemoryDoc of
+                                Just srcDoc
+                                    | isTrashed srcDoc -> pure ()
+                                    | otherwise ->
+                                        case buildDuplicateDocumentRequest env.messages.organizeUi.duplicateUntitledLabel env.messages.organizeUi.duplicateTitleSuffix srcDoc of
+                                            Left vErr ->
+                                                modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
+                                            Right createReq -> do
+                                                modify $ \ s -> s
+                                                    { duplicatingDocId = Just targetId
+                                                    , lastError        = Nothing
+                                                    , statusNotice     = Nothing
+                                                    }
+                                                withAuthedApi env (\ api -> DocumentDuplicated st.authSessionSeq <$> createDocument api session.csrfToken createReq)
+                                Nothing
+                                    | isLocalDocumentId targetId ->
+                                        duplicateDocumentOffline env uid targetId
+                                    | otherwise -> do
+                                        modify $ \ s -> s
+                                            { duplicatingDocId = Just targetId
+                                            , lastError        = Nothing
+                                            , statusNotice     = Nothing
+                                            }
+                                        withAuthedApi env (\ api -> DuplicateSourceLoaded st.authSessionSeq targetId <$> getDocument api targetId)
+                _ -> duplicateDocumentOffline env uid targetId
+
+-- | オフライン時にキャッシュ／未同期保存から元文書を取得してローカル複製フローを開始する。
+duplicateDocumentOffline :: ClientEnv -> UserId -> DocumentId -> Effect () () ClientState ClientAction
+duplicateDocumentOffline env uid targetId = do
+    st <- get
+    let overlayIfPending :: Document -> Document
+        overlayIfPending d = case Map.lookup targetId st.pendingSaves of
+            Just ps | ps.ownerId == uid -> overlayPendingSaveOnDocument ps d
+            _                           -> d
+
+        mDoc :: Maybe Document
+        mDoc = case st.selectedDocument of
+            Just selDoc | selDoc.id == targetId -> Just selDoc
+            _ -> case Map.lookup targetId st.cachedDocuments of
+                Just cd | cd.ownerId == uid -> Just (overlayIfPending cd.document)
+                _ -> case Map.lookup targetId st.pendingSaves of
+                    Just ps | ps.ownerId == uid -> Just (documentFromPendingSave ps)
+                    _                           -> Nothing
+    case mDoc of
+        Just doc
+            | isTrashed doc ->
+                modify (\ s -> s { duplicatingDocId = Nothing })
+            | otherwise ->
+                createLocalDuplicateFromDoc env uid doc
+        Nothing -> do
+            modify $ \ s -> s
+                { duplicatingDocId = Just targetId
+                , lastError        = Nothing
+                , statusNotice     = Nothing
+                }
+            io (OfflineDuplicateSourceLoaded st.authSessionSeq targetId <$> env.offlineStore.getCachedDocument uid targetId)
+
+-- | 元文書から複製用ペイロードを生成し、オフライン新規文書としてローカル作成する。
+createLocalDuplicateFromDoc :: ClientEnv -> UserId -> Document -> Effect () () ClientState ClientAction
+createLocalDuplicateFromDoc env uid sourceDoc = do
+    st <- get
+    case buildDuplicateDocumentRequest env.messages.organizeUi.duplicateUntitledLabel env.messages.organizeUi.duplicateTitleSuffix sourceDoc of
+        Left vErr ->
+            modify $ \ s -> s
+                { duplicatingDocId = Nothing
+                , lastError        = Just (formatValidationError env.messages vErr)
+                }
+        Right createReq -> do
+            let authSeq :: Int
+                authSeq = st.authSessionSeq
+
+                nextLocalSeq :: Int
+                nextLocalSeq = st.localDocSeq + 1
+            modify $ \ s -> s
+                { duplicatingDocId = Just sourceDoc.id
+                , localDocSeq      = nextLocalSeq
+                , lastError        = Nothing
+                , statusNotice     = Nothing
+                }
+            io $ do
+                now <- env.getCurrentUtcTime
+                case mkLocalDocumentId now nextLocalSeq of
+                    Left vErr ->
+                        pure (DocumentDuplicated authSeq (Left (ClientValidationError vErr)))
+                    Right localId ->
+                        let localDoc :: Document
+                            localDoc = Document
+                                { id        = localId
+                                , title     = createReq.title
+                                , body      = createReq.body
+                                , format    = createReq.format
+                                , folder    = createReq.folder
+                                , tags      = createReq.tags
+                                , isPinned  = False
+                                , revision  = initialRevisionNumber
+                                , createdAt = now
+                                , updatedAt = now
+                                , deletedAt = Nothing
+                                }
+
+                            pendingItem :: PendingSyncSave
+                            pendingItem = PendingSyncSave
+                                { docId         = localId
+                                , ownerId       = uid
+                                , title         = createReq.title
+                                , body          = createReq.body
+                                , format        = createReq.format
+                                , folder        = createReq.folder
+                                , tags          = createReq.tags
+                                , isPinned      = Nothing
+                                , baseRevision  = initialRevisionNumber
+                                , baseUpdatedAt = Nothing
+                                , baseMetadata  = Nothing
+                                , isLocalCreate = True
+                                , queuedAt      = now
+                                }
+                        in  pure (LocalDocumentDuplicated authSeq localDoc pendingItem)
+
+-- | 現在の表示設定（テーマ・文字サイズ・行間・幅・折り返し・不可視文字等）を DOM と CodeMirror へ即時反映する。
+syncDisplaySettingsToDomAndEditor :: ClientEnv -> Effect () () ClientState ClientAction
+syncDisplaySettingsToDomAndEditor env = do
+    stNow <- get
+    let ds :: DisplaySettings
+        ds = stNow.displaySettings
+    io_ $ do
+        env.offlineStore.saveDisplaySettings ds
+        env.sendEditorCmd (CmdSetShowInvisibles ds.showInvisibles)
+        env.sendEditorCmd (CmdSetEditorOptions ds.showLineNumbers ds.lineWrapping ds.typewriterScroll)
+
+-- | 文書を閉じる／一覧へ戻る際に CodeMirror エディタ表示と検索・アウトライン状態をリセットする。
+resetEditorForDocumentLeave :: ClientEnv -> Effect () () ClientState ClientAction
+resetEditorForDocumentLeave env = do
+    stNow <- get
+    when stNow.macroUiState.macroRecording $ do
+        modify (\ s -> s { macroUiState = s.macroUiState { macroRecording = False, macroStepCount = 0 } })
+        io_ (env.sendEditorCmd CmdMacroStopRecording)
+    when (isJust stNow.macroUiState.macroActiveReplayId) $ do
+        modify (\ s -> s { macroUiState = s.macroUiState { macroActiveReplayId = Nothing } })
+        io_ (env.sendEditorCmd CmdMacroCancelReplay)
+    io_ (env.sendEditorCmd CmdResetEditor)
+
+-- | 登録済み拡張カタログから有効な拡張コマンドキー集合を生成する。
+knownExtensionCommandKeys :: ClientState -> Set (ExtensionId, CommandId)
+knownExtensionCommandKeys stNow = Set.fromList
+    [ (entry.metadata.extensionId, cmd.commandId)
+    | entry <- stNow.extensionCatalog
+    , cmd <- entry.commands
+    ]
+
+-- | 現在のカスタムショートカット設定を CodeMirror キーマップブリッジへ同期する。
+syncEditorShortcuts :: ClientEnv -> Effect () () ClientState ClientAction
+syncEditorShortcuts env = do
+    stNow <- get
+    io_ (env.sendEditorCmd (CmdSyncShortcuts (buildShortcutSyncPayload env.messages stNow)))
+
+-- | 文書一覧・タグ・フォルダおよびクリーンな選択文書をサーバから再取得する。
+triggerRefreshWorkspace :: ClientEnv -> Effect () () ClientState ClientAction
+triggerRefreshWorkspace env = do
+    st <- get
+    case currentAuthSession st of
+        Nothing -> pure ()
+        Just _ -> case buildListQueryFromFilter st.filterState of
+            Left vErr ->
+                modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
+            Right listQuery -> do
+                let authSeq :: Int
+                    authSeq = st.authSessionSeq
+
+                    nextSeq :: Int
+                    nextSeq = st.listRequestSeq + 1
+                modify $ \ s -> s
+                    { connectionStatus       = ConnChecking
+                    , listRequestSeq         = nextSeq
+                    , isLoadingDocuments     = True
+                    , isLoadingMoreDocuments = False
+                    , lastError              = Nothing
+                    }
+                io (HealthChecked <$> fetchHealth env.apiClient)
+                withAuthedApi env (\ api -> DocumentsLoaded authSeq nextSeq <$> listDocuments api listQuery)
+                withAuthedApi env (fmap (TagsLoaded authSeq) . listTags)
+                withAuthedApi env (\ api -> FoldersLoaded authSeq st.filterState.status <$> listFoldersWithStatus api st.filterState.status)
+                refreshSelectedDocumentIfClean env
+
+-- | オンラインかつ認証済みで、現在選択中の文書が未編集・未同期キューなしの場合に限り、
+-- サーバから最新版を非破壊で再取得する。オフライン時やローカル未同期変更あり時は通信を行わず
+-- ローカル保持中の内容をそのまま利用可能に保つ。
+refreshSelectedDocumentIfClean :: ClientEnv -> Effect () () ClientState ClientAction
+refreshSelectedDocumentIfClean env = do
+    st <- get
+    case (currentAuthSession st, st.selectedDocument) of
+        (Just _, Just doc)
+            | st.networkStatus == NetworkOnline
+                && not (isLocalDocumentId doc.id)
+                && not (Map.member doc.id st.pendingSaves)
+                && not (isCurrentDocumentDirty st)
+                && not (isDraftDirty doc st.draft)
+                && not st.hasPendingEditorBody
+                && isNothing st.openingDocumentId
+                && isNothing st.savingDocument
+                && isNothing st.mutatingDocumentId
+                && isNothing st.restoringRevisionDoc
+                && isNothing st.conflictMerge
+                && st.syncingDocId /= Just doc.id -> do
+                let nextRefreshSeq :: Int
+                    nextRefreshSeq = st.selectedRefreshSeq + 1
+                modify (\ s -> s { selectedRefreshSeq = nextRefreshSeq })
+                withAuthedApi env (\ api -> SelectedDocumentRefreshed st.authSessionSeq nextRefreshSeq doc.id <$> getDocument api doc.id)
+        _ -> pure ()
+
+-- | 現在のステータスフィルタに合わせてタグ一覧とフォルダ一覧をサーバから再取得する。
+reloadTagsAndFolders :: ClientEnv -> Effect () () ClientState ClientAction
+reloadTagsAndFolders env = do
+    st <- get
+    let targetStatus :: DocumentStatusFilter
+        targetStatus = st.filterState.status
+    withAuthedApi env (fmap (TagsLoaded st.authSessionSeq) . listTags)
+    withAuthedApi env (\ api -> FoldersLoaded st.authSessionSeq targetStatus <$> listFoldersWithStatus api targetStatus)
+
+-- | 現在のフィルタ・ソート条件で文書一覧を先頭ページから再取得する（オフライン時はキャッシュ検索へ切替）。
+reloadDocumentsForCurrentFilter :: ClientEnv -> Effect () () ClientState ClientAction
+reloadDocumentsForCurrentFilter env = do
+    st <- get
+    case (currentAuthSession st, currentUserId st) of
+        (_, Nothing) -> pure ()
+        (Nothing, Just uid) ->
+            applyLocalCachedList uid st
+        (Just _, Just uid)
+            | st.networkStatus == NetworkOffline ->
+                applyLocalCachedList uid st
+            | otherwise -> case buildListQueryFromFilter st.filterState of
+                Left vErr ->
+                    modify (\ s -> s { pendingNavAfterSave = Nothing, lastError = Just (formatValidationError env.messages vErr) })
+                Right listQuery -> do
+                    let authSeq :: Int
+                        authSeq = st.authSessionSeq
+
+                        nextSeq :: Int
+                        nextSeq = st.listRequestSeq + 1
+                    modify $ \ s -> s
+                        { listRequestSeq         = nextSeq
+                        , isLoadingDocuments     = True
+                        , isLoadingMoreDocuments = False
+                        , lastError              = Nothing
+                        }
+                    withAuthedApi env (\ api -> DocumentsLoaded authSeq nextSeq <$> listDocuments api listQuery)
+  where
+    applyLocalCachedList :: UserId -> ClientState -> Effect () () ClientState ClientAction
+    applyLocalCachedList uid st = do
+        let nextSeq :: Int
+            nextSeq = st.listRequestSeq + 1
+
+            cachedSummaries :: [DocumentSummary]
+            cachedSummaries = filterOfflineSummariesForState uid st
+
+            (cachedTags, _) = collectCachedTagsAndFolders uid st.cachedDocSummaries
+
+            cachedFolderRes :: FolderListResponse
+            cachedFolderRes = collectFolderListFromSummaries uid st.filterState.status st.cachedDocSummaries
+
+            searchQuery :: Text
+            searchQuery = Txt.strip st.filterState.searchInput
+        modify $ \ s -> s
+            { listRequestSeq         = nextSeq
+            , documentSummaries      = cachedSummaries
+            , totalDocuments         = length cachedSummaries
+            , availableTags          = if null s.availableTags then cachedTags else s.availableTags
+            , availableFolders       = cachedFolderRes.folders
+            , folderCountsResponse   = cachedFolderRes
+            , isLoadingDocuments     = False
+            , isLoadingMoreDocuments = False
+            , isServingOfflineCache  = True
+            , lastError              = Nothing
+            }
+        unless (Txt.null searchQuery) $
+            io (OfflineBodySearchFinished st.authSessionSeq nextSeq <$> env.offlineStore.searchCachedDocumentIds uid searchQuery)
+
+-- | 401 セッション失効を検知した際に同期ロックを解放し、未認証状態へ安全にリセットする。
+handleSessionExpired :: ClientEnv -> Effect () () ClientState ClientAction
+handleSessionExpired env = do
+    st <- get
+    maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
+    maybe (pure ()) (io_ . env.fileTransfer.abortZipExport) st.backupZip.zipExportHandle
+    releaseSyncLockIfHeld env
+    modify (\ s -> (applySessionExpired env.messages s) { pendingDeepLinkDocId = Nothing })
+    syncBrowserUrl env HistoryReplace RouteHome
+    case (currentUserId st, st.selectedDocument) of
+        (Just uid, Just doc) -> do
+            io_ $ do
+                mPending <- if not (isTrashed doc) then env.consumePendingBody else pure Nothing
+                let finalDraft :: EditorDraft
+                    finalDraft = case mPending of
+                        Just p
+                            | p.docId == Just (toText doc.id)
+                                && p.syncVersion == Just st.editorSyncVersion ->
+                                EditorDraft
+                                    { titleInput  = st.draft.titleInput
+                                    , body        = DocumentBody p.body
+                                    , format      = st.draft.format
+                                    , folderInput = st.draft.folderInput
+                                    , tagsInput   = st.draft.tagsInput
+                                    }
+                        _ -> st.draft
+                now <- env.getCurrentUtcTime
+                let (fallbackOffset, fallbackScroll) = case Map.lookup doc.id st.cursorPositions of
+                        Just pos | pos.ownerId == uid -> (pos.cursorOffset, pos.scrollTop)
+                        _                             -> (st.editorStats.selectionEnd, 0)
+                env.offlineStore.flushCursorPosition DocumentCursorPosition
+                    { ownerId      = uid
+                    , docId        = doc.id
+                    , cursorOffset = clampCursorOffsetToBody (toText finalDraft.body) fallbackOffset
+                    , scrollTop    = normalizeScrollTop fallbackScroll
+                    , updatedAt    = now
+                    }
+                when (not (isTrashed doc) && isDraftDirty doc finalDraft) $
+                    env.draftStorage.saveDraftImmediately (toStoredDraft uid doc finalDraft now)
+                env.draftStorage.setActiveDraftContext Nothing
+                env.offlineStore.setActiveCursorContext Nothing
+                env.offlineStore.deleteCachedAuthProfile
+                env.offlineStore.clearUserCachedDocs uid
+                env.offlineStore.broadcastTabEvent (TabAuthStateChanged Nothing)
+                env.sendEditorCmd CmdResetEditor
+                env.sendEditorCmd (CmdSetShortcutRecording False)
+            syncDisplaySettingsToDomAndEditor env
+            syncEditorShortcuts env
+        _ -> do
+            io_ $ do
+                env.draftStorage.setActiveDraftContext Nothing
+                env.offlineStore.setActiveCursorContext Nothing
+                env.offlineStore.deleteCachedAuthProfile
+                for_ (currentUserId st) env.offlineStore.clearUserCachedDocs
+                env.offlineStore.broadcastTabEvent (TabAuthStateChanged Nothing)
+                env.sendEditorCmd CmdResetEditor
+                env.sendEditorCmd (CmdSetShortcutRecording False)
+            syncDisplaySettingsToDomAndEditor env
+            syncEditorShortcuts env
+
+-- | 他タブでのアカウント切替によるユーザー不一致を検知し、表示中データを即座に破棄して再認証を促す。
+handleAuthUserMismatch :: ClientEnv -> Effect () () ClientState ClientAction
+handleAuthUserMismatch env = do
+    st <- get
+    let mPrevUid :: Maybe UserId
+        mPrevUid = currentUserId st
+    maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
+    maybe (pure ()) (io_ . env.fileTransfer.abortZipExport) st.backupZip.zipExportHandle
+    releaseSyncLockIfHeld env
+    modify $ \ s ->
+        (resetWorkspaceForUnauthenticated
+            emptyAuthFormState
+            (Just env.messages.errSessionSwitchedOtherTab)
+            Nothing
+            s)
+            { pendingDeepLinkDocId = Nothing
+            }
+    io_ $ do
+        for_ mPrevUid env.offlineStore.cancelPendingLocalWrites
+        env.draftStorage.setActiveDraftContext Nothing
+        env.offlineStore.setActiveCursorContext Nothing
+        env.sendEditorCmd CmdResetEditor
+        env.sendEditorCmd (CmdSetShortcutRecording False)
+    syncDisplaySettingsToDomAndEditor env
+    syncEditorShortcuts env
+    syncBrowserUrl env HistoryReplace RouteHome
+
+authedApiClient :: ClientEnv -> ClientState -> ApiClient
+authedApiClient env st = withExpectedUserId (currentUserId st) env.apiClient
+
+-- | 現在の認証済みユーザー ID 検証を付与した 'ApiClient' で API 呼び出しを実行する。
+withAuthedApi :: ClientEnv -> (ApiClient -> IO ClientAction) -> Effect () () ClientState ClientAction
+withAuthedApi env runCall = do
+    stCur <- get
+    io (runCall (authedApiClient env stCur))
+
+-- | API 応答のセッション世代一致・401 失効・ユーザー不一致を共通検査し、有効な応答のみ後続処理へ渡す。
+guardAuthResponse ::
+       ClientEnv
+    -> Int
+    -> Either ApiClientError a
+    -> Effect () () ClientState ClientAction
+    -> Effect () () ClientState ClientAction
+guardAuthResponse env seqNo eRes onAuthorized = do
+    st <- get
+    case st.authState of
+        AuthAuthenticated{}
+            | seqNo == st.authSessionSeq -> case eRes of
+                Left err | isUnauthorizedError err -> handleSessionExpired env
+                Left err | isAuthMismatchError err -> handleAuthUserMismatch env
+                _                                  -> onAuthorized
+        _ -> pure ()
+
+-- | 現在のログアウト要求がオフライン状態またはオフラインキャッシュ認証下で行われたかを判定する。
+isOfflineLogoutContext :: ClientState -> Bool
+isOfflineLogoutContext st =
+    st.networkStatus == NetworkOffline
+        || case st.authState of
+            AuthOfflineCached{} -> True
+            _                   -> False
+
+-- | バージョン情報モーダルの表示状態と一時メッセージを閉鎖状態へリセットする。
+closeVersionInfoState :: VersionInfoModalState -> VersionInfoModalState
+closeVersionInfoState vi = vi
+    { modalOpen              = False
+    , isCheckingSw           = False
+    , confirmingCacheRebuild = False
+    , isRebuildingCache      = False
+    , fetchSeq               = vi.fetchSeq + 1
+    }
+
+-- | キャッシュ再構築処理が進行中でない場合のみバージョン情報モーダルを閉じる。
+closeVersionInfoIfIdle :: VersionInfoModalState -> VersionInfoModalState
+closeVersionInfoIfIdle vi
+    | vi.isRebuildingCache = vi
+    | otherwise            = closeVersionInfoState vi
+
+-- | バックアップ復元・ZIP 出力がいずれも進行中でない場合のみバックアップ／ZIP モーダルを閉じる。
+closeBackupZipIfIdle :: BackupZipModalState -> BackupZipModalState
+closeBackupZipIfIdle bz
+    | bz.isZipExporting || bz.isRestoring = bz
+    | otherwise                           = bz { backupModalOpen = False }
+
+-- | ローカルのオフライン認証キャッシュと同期ロックを解放し、未認証画面へ遷移する。
+finalizeLocalLogout :: ClientEnv -> Maybe UserId -> NoticePersistence -> Text -> Effect () () ClientState ClientAction
+finalizeLocalLogout env mPrevUid persist noticeMsg = do
+    stCur <- get
+    maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) stCur.bulkExportHandle
+    maybe (pure ()) (io_ . env.fileTransfer.abortZipExport) stCur.backupZip.zipExportHandle
+    releaseSyncLockIfHeld env
+    modify $ \ s ->
+        (resetWorkspaceForUnauthenticated
+            emptyAuthFormState
+            Nothing
+            (Just (persist, noticeMsg))
+            s)
+            { pendingDeepLinkDocId = Nothing
+            }
+    io_ $ do
+        env.draftStorage.setActiveDraftContext Nothing
+        env.offlineStore.setActiveCursorContext Nothing
+        maybe
+            env.offlineStore.deleteCachedAuthProfile
+            env.offlineStore.clearUserOfflineData
+            mPrevUid
+        env.offlineStore.broadcastTabEvent (TabAuthStateChanged Nothing)
+        env.sendEditorCmd CmdResetEditor
+        env.sendEditorCmd (CmdSetShortcutRecording False)
+    syncDisplaySettingsToDomAndEditor env
+    syncEditorShortcuts env
+    syncBrowserUrl env HistoryReplace RouteHome
+
+-- | サーバへログアウト API を送信し（オフライン時は即時ローカル終了）、セッションを破棄する。
+executeLogout :: ClientEnv -> Effect () () ClientState ClientAction
+executeLogout env = do
+    st <- get
+    case st.authState of
+        AuthAuthenticated session
+            | not st.isLoggingOut ->
+                if st.networkStatus == NetworkOffline
+                    then modify (\ s -> s { pendingNavigation = Just NavLogout })
+                    else do
+                        modify $ \ s -> s
+                            { isLoggingOut = True
+                            , lastError    = Nothing
+                            , statusNotice = Nothing
+                            }
+                        withAuthedApi env (\ api -> LoggedOut st.authSessionSeq <$> logoutUser api session.csrfToken)
+        AuthOfflineCached{}
+            | not st.isLoggingOut ->
+                modify (\ s -> s { pendingNavigation = Just NavLogout })
+        _ -> pure ()
+
+-- | 現在選択中文書の編集中ドラフト（本文＋メタデータ）を IndexedDB のローカルドラフト領域へ同期保存する。
+syncLocalDraftForCurrentState :: ClientEnv -> Effect () () ClientState ClientAction
+syncLocalDraftForCurrentState env = syncLocalDraftWith env False
+
+-- | タイトル・形式・フォルダ・タグ等のメタデータ入力時は、5 MiB 本文の毎打鍵 JSON 化を避けて
+-- 軽量メタデータパッチ ('scheduleSaveDraftMeta') のみを JS ドラフトブリッジへ送る。
+syncLocalDraftMetaForCurrentState :: ClientEnv -> Effect () () ClientState ClientAction
+syncLocalDraftMetaForCurrentState env = syncLocalDraftWith env True
+
+syncLocalDraftWith :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+syncLocalDraftWith env isMetaOnly = do
+    st <- get
+    case (currentUserId st, st.selectedDocument) of
+        (Just uid, Just doc) | not (isTrashed doc) ->
+            if st.draftBodyDirty || st.draftMetaDirty
+                then do
+                    let provisional :: StoredDraft
+                        provisional = toStoredDraft uid doc st.draft doc.updatedAt
+                    modify $ \ s -> s
+                        { storedDrafts     = Map.insert doc.id provisional s.storedDrafts
+                        , draftSyncState   = DraftSyncPending
+                        , staleDraftPrompt = Nothing
+                        }
+                    io_ $ do
+                        now <- env.getCurrentUtcTime
+                        let sd = toStoredDraft uid doc st.draft now
+                        if isMetaOnly
+                            then env.draftStorage.scheduleSaveDraftMeta sd
+                            else env.draftStorage.scheduleSaveDraft sd
+                else do
+                    modify $ \ s -> s
+                        { storedDrafts       = Map.delete doc.id s.storedDrafts
+                        , draftSyncState     = DraftSyncIdle
+                        , restoredDraftDocId = Nothing
+                        }
+                    io_ (env.draftStorage.deleteStoredDraft uid doc.id)
+        _ -> pure ()
+
+-- | 現在選択中文書のドラフトを検証し、オンライン保存またはオフライン未同期保存キュー投入を実行する。
+triggerSaveCurrentDocument :: ClientEnv -> Effect () () ClientState ClientAction
+triggerSaveCurrentDocument env = do
+    st <- get
+    case (currentUserProfile st, st.selectedDocument) of
+        (Just _, Just doc)
+            | not (isTrashed doc)
+                && ( isCurrentDocumentDirty st
+                        || isDraftDirty doc st.draft
+                        || ( st.networkStatus == NetworkOnline
+                                && isJust (currentAuthSession st)
+                                && (isLocalDocumentId doc.id || Map.member doc.id st.pendingSaves)
+                           )
+                   )
+                && isNothing st.savingDocument
+                && isNothing st.restoringRevisionDoc
+                && isNothing st.conflictMerge
+                && st.syncingDocId /= Just doc.id ->
+                case validateEditorDraft st.draft of
+                    Left vErr ->
+                        modify (\ s -> s { pendingNavAfterSave = Nothing, lastError = Just (formatValidationError env.messages vErr) })
+                    Right updateReq ->
+                        case currentAuthSession st of
+                            Just session | st.networkStatus == NetworkOnline -> do
+                                let isLocalNew :: Bool
+                                    isLocalNew =
+                                        isLocalDocumentId doc.id
+                                            || maybe False (.isLocalCreate) (Map.lookup doc.id st.pendingSaves)
+                                modify $ \ s -> s
+                                    { savingDocument     = Just (doc.id, st.draft)
+                                    , savingBaseDocument = Just doc
+                                    , lastError          = Nothing
+                                    , statusNotice       = Nothing
+                                    }
+                                if isLocalNew
+                                    then
+                                        let createReq :: CreateDocumentRequest
+                                            createReq = CreateDocumentRequest
+                                                { title    = updateReq.title
+                                                , body     = updateReq.body
+                                                , format   = updateReq.format
+                                                , folder   = updateReq.folder
+                                                , tags     = updateReq.tags
+                                                , isPinned = doc.isPinned
+                                                }
+                                        in  withAuthedApi env (\ api -> DocumentSaved st.authSessionSeq doc.id <$> createDocumentWithIdempotencyKey api session.csrfToken (Just (toText doc.id)) createReq)
+                                    else
+                                        let expectedRev :: RevisionNumber
+                                            expectedRev = case Map.lookup doc.id st.pendingSaves of
+                                                Just prev -> prev.baseRevision
+                                                Nothing   -> doc.revision
+
+                                            expectedUpdatedAt :: Maybe UTCTime
+                                            expectedUpdatedAt = case Map.lookup doc.id st.pendingSaves of
+                                                Just prev -> prev.baseUpdatedAt <|> Just doc.updatedAt
+                                                Nothing   -> Just doc.updatedAt
+
+                                            reqWithRev :: UpdateDocumentRequest
+                                            reqWithRev = UpdateDocumentRequest
+                                                { title         = updateReq.title
+                                                , body          = updateReq.body
+                                                , format        = updateReq.format
+                                                , folder        = updateReq.folder
+                                                , tags          = updateReq.tags
+                                                , isPinned      = Map.lookup doc.id st.pendingSaves >>= (.isPinned)
+                                                , baseRevision  = Just expectedRev
+                                                , baseUpdatedAt = expectedUpdatedAt
+                                                }
+                                        in  withAuthedApi env (\ api -> DocumentSaved st.authSessionSeq doc.id <$> updateDocument api session.csrfToken doc.id reqWithRev)
+                            _ -> queueOfflineDraftSave env doc.id (Just doc) st.draft
+        _ -> modify (\ s -> s { pendingNavAfterSave = Nothing })
+
+-- | 取得・保存済み文書を IndexedDB のオフラインキャッシュへ格納し、メモリ内 LRU キャッシュも更新する。
+cacheDocumentLocally :: ClientEnv -> Document -> Effect () () ClientState ClientAction
+cacheDocumentLocally env doc = do
+    st <- get
+    for_ (currentUserId st) $ \ uid -> do
+        let provisional :: CachedDocument
+            provisional = CachedDocument
+                { ownerId  = uid
+                , document = doc
+                , cachedAt = doc.updatedAt
+                }
+        modify (insertCachedDocWithLru provisional)
+        io $ do
+            now <- env.getCurrentUtcTime
+            CachedDocWriteChecked st.authSessionSeq <$> env.offlineStore.putCachedDocument CachedDocument
+                { ownerId  = provisional.ownerId
+                , document = provisional.document
+                , cachedAt = now
+                }
+
+-- | 同期競合対象文書がサーバ側でゴミ箱移動済みになったことを競合レコードへ記録する。
+markConflictInTrash :: ClientEnv -> DocumentId -> SyncConflict -> Effect () () ClientState ClientAction
+markConflictInTrash env docId conflict = do
+    st <- get
+    let updatedConflict :: SyncConflict
+        updatedConflict = conflict
+            { kind   = ConflictInTrash
+            , reason = env.messages.errSyncInTrashReason
+            }
+    modify $ \ s -> s
+        { conflictMerge = case s.conflictMerge of
+            Just (MergeLoading _ mid) | mid == docId      -> Nothing
+            Just (MergeReady ms)      | ms.docId == docId -> Nothing
+            other                                         -> other
+        , syncConflicts        = Map.insert docId updatedConflict s.syncConflicts
+        , pendingOfflineWrites = s.pendingOfflineWrites + 1
+        , lastError            = Just env.messages.errSyncInTrashReason
+        }
+    io $ do
+        eWrite <- env.offlineStore.putSyncConflict updatedConflict
+        when (isRight eWrite) $
+            for_ (currentUserId st) (env.offlineStore.broadcastTabEvent . TabPendingUpdated)
+        pure (OfflineWriteChecked st.authSessionSeq (Just docId) eWrite)
+
+-- | 競合中のローカル編集内容をエディタへ再適用し、ブラウザ URL・CodeMirror・ローカルドラフトを同期する。
+applyConflictToEditor :: ClientEnv -> Document -> SyncConflict -> Effect () () ClientState ClientAction
+applyConflictToEditor env baseDoc conflict = do
+    let localDraft :: EditorDraft
+        localDraft = draftFromPendingSave conflict.localSave
+    modify $ \ s -> syncAllDirtyFlags s
+        { openingDocumentId    = Nothing
+        , autoOpeningDraftId   = Nothing
+        , openingHistoryMode   = Nothing
+        , openingFromDeepLink  = False
+        , pendingDeepLinkDocId = Nothing
+        , selectedDocument     = Just baseDoc
+        , draft                = localDraft
+        , restoredDraftDocId   = Nothing
+        , staleDraftPrompt     = Nothing
+        , editorSyncVersion    = s.editorSyncVersion + 1
+        , editorStats          = computeTextStats (toText localDraft.body)
+        , editorViewMode       = normalizeViewMode localDraft.format s.editorViewMode
+        , canUndo              = False
+        , canRedo              = False
+        , revisionHistory      = resetRevisionHistory s.revisionHistory
+        , extensionsPanelOpen  = False
+        , commandPaletteOpen   = False
+        , commandPaletteQuery  = ""
+        , exportModalOpen      = False
+        , diffBeforeSave       = closeDiffBeforeSaveState s.diffBeforeSave
+        , mobilePane           = PaneEditor
+        , lastError            = Nothing
+        }
+    syncBrowserUrl env HistoryPush (RouteDocument baseDoc.id)
+    syncEditorFromCurrentState env True
+    syncLocalDraftForCurrentState env
+
+resolveDocumentForOfflineOp :: DocumentId -> Maybe Document -> ClientState -> Maybe Document
+resolveDocumentForOfflineOp docId mFallbackDoc st =
+    case st.selectedDocument of
+        Just selDoc | selDoc.id == docId -> Just selDoc
+        _ -> case fmap (.document) (Map.lookup docId st.cachedDocuments) of
+            Just cachedDoc -> Just cachedDoc
+            Nothing        -> case mFallbackDoc of
+                Just fbDoc | fbDoc.id == docId -> Just fbDoc
+                _                              -> Nothing
+
+-- | オフラインまたはネットワーク失敗時に現在の編集ドラフトを未同期保存キュー ('PendingSyncSave') へ積む。
+queueOfflineDraftSave :: ClientEnv -> DocumentId -> Maybe Document -> EditorDraft -> Effect () () ClientState ClientAction
+queueOfflineDraftSave env docId mFallbackDoc targetDraft = do
+    st <- get
+    case (currentUserId st, resolveDocumentForOfflineOp docId mFallbackDoc st) of
+        (Just uid, Just doc) ->
+            case validateEditorDraft targetDraft of
+                Left vErr ->
+                    modify (\ s -> s { pendingNavAfterSave = Nothing, lastError = Just (formatValidationError env.messages vErr) })
+                Right validReq -> do
+                    let baseRev :: RevisionNumber
+                        baseRev = case Map.lookup doc.id st.pendingSaves of
+                            Just prev -> prev.baseRevision
+                            Nothing   -> doc.revision
+
+                        baseUpdAt :: Maybe UTCTime
+                        baseUpdAt = case Map.lookup doc.id st.pendingSaves of
+                            Just prev -> prev.baseUpdatedAt <|> Just doc.updatedAt
+                            Nothing   -> Just doc.updatedAt
+
+                        baseMeta :: Maybe BaseMetadataSnapshot
+                        baseMeta = mergeBaseMetadata
+                            (Map.lookup doc.id st.pendingSaves >>= (.baseMetadata))
+                            (Just (BaseMetadataSnapshot doc.folder doc.tags (Just doc.isPinned)))
+
+                        pendingItem :: PendingSyncSave
+                        pendingItem = PendingSyncSave
+                            { docId         = doc.id
+                            , ownerId       = uid
+                            , title         = validReq.title
+                            , body          = validReq.body
+                            , format        = validReq.format
+                            , folder        = validReq.folder
+                            , tags          = validReq.tags
+                            , isPinned      = Map.lookup doc.id st.pendingSaves >>= (.isPinned)
+                            , baseRevision  = baseRev
+                            , baseUpdatedAt = baseUpdAt
+                            , baseMetadata  = baseMeta
+                            , isLocalCreate =
+                                isLocalDocumentId doc.id
+                                    || maybe False (.isLocalCreate) (Map.lookup doc.id st.pendingSaves)
+                            , queuedAt      = doc.updatedAt
+                            }
+
+                        -- ローカル表示とオフラインキャッシュを更新しつつ、サーバ確定リビジョン番号は維持する
+                        localDoc :: Document
+                        localDoc = Document
+                            { id        = doc.id
+                            , title     = validReq.title
+                            , body      = validReq.body
+                            , format    = validReq.format
+                            , folder    = validReq.folder
+                            , tags      = validReq.tags
+                            , isPinned  = doc.isPinned
+                            , revision  = doc.revision
+                            , createdAt = doc.createdAt
+                            , updatedAt = doc.updatedAt
+                            , deletedAt = doc.deletedAt
+                            }
+
+                        isSameSelected :: Bool
+                        isSameSelected = fmap (.id) st.selectedDocument == Just doc.id
+
+                        mergedDraft :: EditorDraft
+                        mergedDraft =
+                            if isSameSelected
+                                then mergeDraftAfterSave targetDraft (draftFromDocument localDoc) st.draft
+                                else st.draft
+
+                        stillDirty :: Bool
+                        stillDirty = isSameSelected && isDraftDirty localDoc mergedDraft
+
+                        summary :: DocumentSummary
+                        summary = toDocumentSummary localDoc
+
+                        nextSummaries :: [DocumentSummary]
+                        nextSummaries = case st.filterState.status of
+                            StatusTrashed -> st.documentSummaries
+                            _             ->
+                                if any (\ item -> item.id == doc.id) st.documentSummaries
+                                    then sortDocumentSummaries st.filterState.sortOrder
+                                        (summary : filter (\ item -> item.id /= doc.id) st.documentSummaries)
+                                    else st.documentSummaries
+
+                        nextCached :: CachedDocument
+                        nextCached = CachedDocument
+                            { ownerId  = uid
+                            , document = localDoc
+                            , cachedAt = doc.updatedAt
+                            }
+
+                        nextQueue :: Map DocumentId PendingSyncSave
+                        nextQueue = enqueuePendingSave pendingItem st.pendingSaves
+                    let prevPending :: Maybe PendingSyncSave
+                        prevPending = Map.lookup doc.id st.pendingSaves
+                    modify $ \ s ->
+                        let withCache :: ClientState
+                            withCache = insertCachedDocWithLru nextCached $ (if isSameSelected then syncDirtyFlagsKeepPending else id) s
+                                { selectedDocument     = if isSameSelected then Just localDoc else s.selectedDocument
+                                , draft                = mergedDraft
+                                , documentSummaries    = nextSummaries
+                                , pendingSaves         = nextQueue
+                                , pendingOfflineWrites = s.pendingOfflineWrites + 1
+                                , pendingSaveRollbacks = Map.insertWith (\ _ old -> old) doc.id (doc, prevPending) s.pendingSaveRollbacks
+                                , syncSkippedDocIds    = Set.delete doc.id s.syncSkippedDocIds
+                                , storedDrafts         = if stillDirty then s.storedDrafts else Map.delete doc.id s.storedDrafts
+                                , draftSyncState       = if not isSameSelected then s.draftSyncState else if stillDirty then DraftSyncPending else DraftSyncIdle
+                                , restoredDraftDocId   = if not isSameSelected || stillDirty then s.restoredDraftDocId else Nothing
+                                , staleDraftPrompt     = if isSameSelected then Nothing else s.staleDraftPrompt
+                                , diffBeforeSave       = if isSameSelected then closeDiffBeforeSaveState s.diffBeforeSave else s.diffBeforeSave
+                                , lastError            = Nothing
+                                }
+                                & setAutoDismissNotice env.messages.noticeSavedOffline
+                            cachedFolderRes :: FolderListResponse
+                            cachedFolderRes = collectFolderListFromSummaries uid withCache.filterState.status withCache.cachedDocSummaries
+                        in  if withCache.isServingOfflineCache || withCache.networkStatus == NetworkOffline || isNothing (currentAuthSession withCache)
+                                then withCache
+                                    { availableFolders     = cachedFolderRes.folders
+                                    , folderCountsResponse = cachedFolderRes
+                                    }
+                                else withCache
+                    io $ do
+                        now <- env.getCurrentUtcTime
+                        let storedPending :: PendingSyncSave
+                            storedPending = pendingItem { queuedAt = now }
+                        eWrite <- env.offlineStore.putPendingSave storedPending
+                        eCache <- env.offlineStore.putCachedDocument CachedDocument
+                            { ownerId  = nextCached.ownerId
+                            , document = nextCached.document
+                            , cachedAt = now
+                            }
+                        when (isRight eWrite && not stillDirty) (env.draftStorage.deleteStoredDraft uid doc.id)
+                        when (isRight eWrite) (env.offlineStore.broadcastTabEvent (TabPendingUpdated uid))
+                        pure (PendingSavePersisted st.authSessionSeq doc.id now eWrite eCache)
+                    when stillDirty (syncLocalDraftForCurrentState env)
+        _ -> modify (\ s -> s { pendingNavAfterSave = Nothing })
+
+-- | 保存時 409 競合発生時のローカルドラフト内容を 'SyncConflict' として IndexedDB へ退避する。
+stashSaveConflictFromDraft :: ClientEnv -> DocumentId -> Maybe Document -> EditorDraft -> ConflictKind -> Text -> Effect () () ClientState ClientAction
+stashSaveConflictFromDraft env docId mFallbackDoc targetDraft conflictKind reasonText = do
+    st <- get
+    case (currentUserId st, resolveDocumentForOfflineOp docId mFallbackDoc st) of
+        (Just uid, Just doc) ->
+            case validateEditorDraft targetDraft of
+                Left _ -> pure ()
+                Right validReq -> do
+                    let baseRev :: RevisionNumber
+                        baseRev = case Map.lookup doc.id st.pendingSaves of
+                            Just prev -> prev.baseRevision
+                            Nothing   -> doc.revision
+
+                        baseUpdAt :: Maybe UTCTime
+                        baseUpdAt = case Map.lookup doc.id st.pendingSaves of
+                            Just prev -> prev.baseUpdatedAt <|> Just doc.updatedAt
+                            Nothing   -> Just doc.updatedAt
+
+                        baseMeta :: Maybe BaseMetadataSnapshot
+                        baseMeta = mergeBaseMetadata
+                            (Map.lookup doc.id st.pendingSaves >>= (.baseMetadata))
+                            (Just (BaseMetadataSnapshot doc.folder doc.tags (Just doc.isPinned)))
+
+                        localItem :: PendingSyncSave
+                        localItem = PendingSyncSave
+                            { docId         = doc.id
+                            , ownerId       = uid
+                            , title         = validReq.title
+                            , body          = validReq.body
+                            , format        = validReq.format
+                            , folder        = validReq.folder
+                            , tags          = validReq.tags
+                            , isPinned      = Map.lookup doc.id st.pendingSaves >>= (.isPinned)
+                            , baseRevision  = baseRev
+                            , baseUpdatedAt = baseUpdAt
+                            , baseMetadata  = baseMeta
+                            , isLocalCreate = False
+                            , queuedAt      = doc.updatedAt
+                            }
+
+                        conflict :: SyncConflict
+                        conflict = SyncConflict
+                            { docId      = doc.id
+                            , ownerId    = uid
+                            , localSave  = localItem
+                            , detectedAt = doc.updatedAt
+                            , reason     = reasonText
+                            , kind       = conflictKind
+                            }
+                    modify $ \ s -> s
+                        { pendingSaves           = Map.delete doc.id s.pendingSaves
+                        , syncConflicts          = Map.insert doc.id conflict s.syncConflicts
+                        , conflictWriteRollbacks = Map.insertWith (\ _ old -> old) doc.id (Map.lookup doc.id s.pendingSaves, Map.lookup doc.id s.syncConflicts) s.conflictWriteRollbacks
+                        , pendingOfflineWrites   = s.pendingOfflineWrites + 1
+                        , lastError              = Nothing
+                        }
+                    io $ do
+                        now <- env.getCurrentUtcTime
+                        eWrite <- env.offlineStore.putSyncConflict conflict { detectedAt = now }
+                        when (isRight eWrite) $ do
+                            env.offlineStore.deletePendingSave uid doc.id
+                            env.offlineStore.broadcastTabEvent (TabPendingUpdated uid)
+                        pure (SyncConflictPersisted st.authSessionSeq doc.id eWrite)
+        _ -> pure ()
+
+-- | 未同期保存エントリ ('PendingSyncSave') からエディタ表示用の 'EditorDraft' を復元する。
+draftFromPendingSave :: PendingSyncSave -> EditorDraft
+draftFromPendingSave ps = EditorDraft
+    { titleInput  = toText ps.title
+    , body        = ps.body
+    , format      = ps.format
+    , folderInput = maybe "" toText ps.folder
+    , tagsInput   = formatTagsInput ps.tags
+    }
+
+-- | タブ間排他同期ロックを保持中であれば解放し、他タブの同期を阻害しないようにする。
+releaseSyncLockIfHeld :: ClientEnv -> Effect () () ClientState ClientAction
+releaseSyncLockIfHeld env = do
+    st <- get
+    when (st.syncLockHeld || st.syncLockRequesting) $ do
+        modify (\ s -> s { syncLockHeld = False, syncLockRequesting = False })
+        io_ $ do
+            env.offlineStore.releaseSyncLock
+            for_ (currentUserId st) (env.offlineStore.broadcastTabEvent . TabSyncLockReleased)
+
+-- | オンラインかつ未同期キューに残りがある場合、タブ間ロック取得または次アイテム送信を開始する。
+triggerSyncNext :: ClientEnv -> Effect () () ClientState ClientAction
+triggerSyncNext env = do
+    st <- get
+    case st.authState of
+        AuthAuthenticated session
+            | st.networkStatus == NetworkOnline
+                && not st.offlineStoreLoading
+                && not st.draftsLoading
+                && not st.cursorPositionsLoading
+                && isNothing st.syncingDocId
+                && isNothing st.savingDocument ->
+                case nextPendingSyncSaveExcluding st.syncSkippedDocIds st.pendingSaves of
+                    Nothing -> releaseSyncLockIfHeld env
+                    Just _
+                        | st.syncLockHeld -> executeSyncNextItem env
+                        | not st.syncLockRequesting -> do
+                            modify (\ s -> s { syncLockRequesting = True })
+                            io (SyncLockAcquired st.authSessionSeq <$> env.offlineStore.acquireSyncLock session.user.id)
+                        | otherwise -> pure ()
+        AuthOfflineCached{}
+            | st.networkStatus == NetworkOnline ->
+                triggerRevalidateOfflineAuth env False
+        _ -> releaseSyncLockIfHeld env
+
+-- | 未同期保存キューから次の 1 件を取り出し、新規作成または更新 API リクエストを送信する。
+executeSyncNextItem :: ClientEnv -> Effect () () ClientState ClientAction
+executeSyncNextItem env = do
+    st <- get
+    case st.authState of
+        AuthAuthenticated session
+            | st.networkStatus == NetworkOnline
+                && not st.offlineStoreLoading
+                && not st.draftsLoading
+                && not st.cursorPositionsLoading
+                && isNothing st.syncingDocId
+                && isNothing st.savingDocument ->
+                case nextPendingSyncSaveExcluding st.syncSkippedDocIds st.pendingSaves of
+                    Nothing -> releaseSyncLockIfHeld env
+                    Just item -> do
+                        modify $ \ s -> s
+                            { syncingDocId = Just item.docId
+                            , syncingItem  = Just item
+                            }
+                        if item.isLocalCreate || isLocalDocumentId item.docId
+                            then withAuthedApi env (\ api -> SyncItemCompleted st.authSessionSeq item.docId <$> createDocumentWithIdempotencyKey api session.csrfToken (Just (toText item.docId)) (buildSyncCreateRequest item))
+                            else withAuthedApi env (\ api -> SyncItemCompleted st.authSessionSeq item.docId <$> updateDocument api session.csrfToken item.docId (buildSyncUpdateRequest item))
+        _ -> releaseSyncLockIfHeld env
+
+-- | オフラインキャッシュ表示中の場合、キャッシュ済みサマリ一覧を現在フィルタで再構築して状態へ反映する。
+refreshOfflineSummariesInState :: ClientState -> ClientState
+refreshOfflineSummariesInState base = case currentUserId base of
+    Nothing  -> base
+    Just uid ->
+        let useOfflineView :: Bool
+            useOfflineView = base.isServingOfflineCache || base.networkStatus == NetworkOffline || isNothing (currentAuthSession base)
+
+            (cachedTags, _) = collectCachedTagsAndFolders uid base.cachedDocSummaries
+            cachedFolderRes :: FolderListResponse
+            cachedFolderRes = collectFolderListFromSummaries uid base.filterState.status base.cachedDocSummaries
+            activeSummaries :: [DocumentSummary]
+            activeSummaries = filterOfflineSummariesForState uid base
+        in  if useOfflineView
+                then base
+                    { availableTags         = cachedTags
+                    , availableFolders      = cachedFolderRes.folders
+                    , folderCountsResponse  = cachedFolderRes
+                    , documentSummaries     = activeSummaries
+                    , totalDocuments        = length activeSummaries
+                    , isServingOfflineCache = True
+                    }
+                else base
+
+-- | 現在の選択文書・編集ドラフト・設定内容で CodeMirror エディタ表示を同期する。
+syncEditorFromCurrentState :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+syncEditorFromCurrentState env shouldResetHistory =
+    syncEditorWithSelection env shouldResetHistory Nothing
+
+-- | 文書オープン時に保存済みカーソル位置・スクロール位置を復元しつつ CodeMirror エディタを同期する。
+syncEditorForOpen :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+syncEditorForOpen env shouldResetHistory = do
+    st <- get
+    case buildEditorSyncPayloadForOpen env.messages shouldResetHistory st of
+        Nothing      -> pure ()
+        Just payload -> io_ (env.sendEditorCmd (CmdSyncDocument payload))
+
+-- | 指定した選択範囲・スクロール位置を伴って CodeMirror エディタ表示を同期する。
+syncEditorWithSelection :: ClientEnv -> Bool -> Maybe (Int, Int) -> Effect () () ClientState ClientAction
+syncEditorWithSelection env shouldResetHistory mSel = do
+    st <- get
+    case buildEditorSyncPayloadWithSelection env.messages shouldResetHistory mSel st of
+        Nothing      -> pure ()
+        Just payload -> io_ (env.sendEditorCmd (CmdSyncDocument payload))
+
+-- | 指定文書のリビジョン履歴一覧をサーバから取得する。
+loadRevisionListForDocument :: ClientEnv -> DocumentId -> Bool -> Effect () () ClientState ClientAction
+loadRevisionListForDocument env docId isAppend = do
+    st <- get
+    case currentAuthSession st of
+        Nothing -> pure ()
+        Just _ -> do
+            let authSeq :: Int
+                authSeq = st.authSessionSeq
+
+                nextListSeq :: Int
+                nextListSeq = st.revisionHistory.listRequestSeq + 1
+
+                mOffset :: Maybe ListOffset
+                mOffset =
+                    if isAppend
+                        then either (const Nothing) Just (mkListOffset (length st.revisionHistory.revisions))
+                        else Nothing
+            modify $ \ s -> s
+                { revisionHistory = s.revisionHistory
+                    { documentId     = Just docId
+                    , listRequestSeq = nextListSeq
+                    , isLoadingList  = not isAppend
+                    , isLoadingMore  = isAppend
+                    }
+                }
+            withAuthedApi env (\ api -> RevisionListLoaded authSeq nextListSeq docId isAppend <$> listDocumentRevisions api docId Nothing mOffset)

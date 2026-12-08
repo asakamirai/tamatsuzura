@@ -1,0 +1,2678 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
+
+module TamaTsuzura.Client.Update.BackupExport
+    ( handleRequestBulkExport
+    , handleOfflineBulkExportLoaded
+    , handleOfflineBulkExportStreamStarted
+    , handleOfflineBulkExportDocLoaded
+    , handleOfflineBulkExportDocAppended
+    , handleCancelBulkExport
+    , handleBulkExportStreamStarted
+    , handleBulkExportPageLoaded
+    , handleBulkExportDocLoaded
+    , handleBulkExportDocAppended
+    , handleBulkExportFinished
+    , handleOpenBackupZipModal
+    , handleCloseBackupZipModal
+    , handleSetZipExportScope
+    , handleRequestZipExport
+    , handleCancelZipExport
+    , handleZipExportPageLoaded
+    , handleZipExportStreamStarted
+    , handleZipExportDocLoaded
+    , handleZipExportDocAppended
+    , handleOfflineZipExportLoaded
+    , handleOfflineZipExportStreamStarted
+    , handleOfflineZipExportDocLoaded
+    , handleOfflineZipExportDocAppended
+    , handleZipExportFinished
+    , handleRequestPickBackupJsonFile
+    , handleBackupJsonFilePicked
+    , handleClearBackupRestoreFile
+    , handleSetBackupRestoreConflictPolicy
+    , handleBackupRestoreExistingPageLoaded
+    , handleBackupRestoreExistingOfflineLoaded
+    , handleStartBackupRestore
+    , handleCancelBackupRestore
+    , handleBackupRestoreItemCompleted
+    , handleBackupRestoreOfflineItemSaved
+    , handleMultiImportFinished
+    , handleExportCurrentDocument
+    , handleOpenExportModal
+    , handleCloseExportModal
+    , handleSetExportTarget
+    , handleSetExportBoutenOption
+    , handleSetExportHtmlBoutenStyle
+    , handleSetExportHtmlWritingDirection
+    , handleToggleExportStripMarkdown
+    , handleExecuteConvertedExport
+    , handleCopyConvertedExport
+    , handleConvertedExportCopied
+    , handleExportFinished
+    , handleRequestImportDocument
+    , handleImportFilePicked
+    , handleOfflineImportCreated
+    , handleDocumentImported
+    ) where
+
+import           Control.Applicative             ((<|>))
+import           Control.Monad                   (unless, when)
+import           Control.Monad.State.Class       (get)
+import           Data.Either                     (fromRight, isRight)
+import           Data.Foldable                   (for_)
+import           Data.Function                   ((&))
+import           Data.Map.Strict                 (Map)
+import qualified Data.Map.Strict                 as Map
+import           Data.Maybe                      (fromMaybe, isJust, isNothing)
+import           Data.Set                        (Set)
+import qualified Data.Set                        as Set
+import           Data.Text                       (Text)
+import qualified Data.Text                       as Txt
+import           Miso                            (Effect, io, io_, modify)
+import           TamaTsuzura.Client.Api
+    ( ApiClient
+    , ApiClientError(..)
+    , createDocument
+    , getDocument
+    , isAuthMismatchError
+    , isUnauthorizedError
+    , listDocuments
+    )
+import           TamaTsuzura.Client.BackupZip
+    ( BackupDocumentEntry(..)
+    , BackupRestoreConflictPolicy(..)
+    , BackupRestorePlan(..)
+    , ZipExportScope(..)
+    , backupEntryToCreateRequest
+    , collectZipDirectoryPaths
+    , parseBackupBundleJson
+    , planBackupRestore
+    , prepareZipEntry
+    )
+import           TamaTsuzura.Client.DraftStorage
+    ( DraftStorage(..)
+    )
+import           TamaTsuzura.Client.EditorBridge
+    ( EditorCommand(..)
+    )
+import           TamaTsuzura.Client.FileTransfer
+    ( ExportBoutenOption(..)
+    , ExportConversionOptions(..)
+    , ExportSpec(..)
+    , ExportTarget(..)
+    , FileImportError(..)
+    , FilePickResult(..)
+    , FileTransferClient(..)
+    , ImportedFile(..)
+    , buildConvertedExportSpec
+    , buildExportSpec
+    , prepareImportedDocumentRequest
+    )
+import           TamaTsuzura.Client.FolderTree
+    ( collectFolderListFromSummaries
+    )
+import           TamaTsuzura.Client.I18n
+    ( BackupZipUiMessages(..)
+    , UiMessages(..)
+    , formatApiClientError
+    , formatBackupParseError
+    , formatFileImportError
+    )
+import           TamaTsuzura.Client.Markdown     (HtmlBoutenStyle, HtmlWritingDirection)
+import           TamaTsuzura.Client.OfflineSync
+    ( BaseMetadataSnapshot(..)
+    , CachedDocument(..)
+    , CachedDocumentSummary(..)
+    , NetworkStatus(..)
+    , OfflineStore(..)
+    , PendingSyncSave(..)
+    , TabSyncEvent(..)
+    , collectCachedTagsAndFolders
+    , enqueuePendingSave
+    , filterCachedDocumentsWithFilter
+    , filterCachedSummariesWithFilter
+    , mkLocalDocumentId
+    )
+import           TamaTsuzura.Client.Routing
+    ( AppRoute(..)
+    , HistoryMode(..)
+    )
+import           TamaTsuzura.Common.Api
+    ( ApiError(..)
+    , CreateDocumentRequest(..)
+    , DocumentListQuery(..)
+    , DocumentListResponse(..)
+    , DocumentStatusFilter(..)
+    , FolderFilter(..)
+    , FolderListResponse(..)
+    , ListOffset
+    , defaultDocumentListQuery
+    , defaultListLimitValue
+    , defaultListOffsetValue
+    , mkListLimit
+    , mkListOffset
+    )
+import           TamaTsuzura.Common.Auth
+    ( AuthSessionResponse(..)
+    , CsrfToken
+    , UserId
+    )
+import           TamaTsuzura.Common.Document
+    ( Document(..)
+    , DocumentId
+    , DocumentSummary(..)
+    , FolderPath
+    , TagSet
+    , emptyTagSet
+    , initialRevisionNumber
+    , isSummaryTrashed
+    , isTrashed
+    , mkTagSetFromTexts
+    , toDocumentSummary
+    )
+import           TamaTsuzura.Common.Text         (ToText(..))
+
+import           TamaTsuzura.Client.Action
+    ( ClientAction(..)
+    )
+import           TamaTsuzura.Client.Logic
+    ( applyDocumentCreated
+    )
+import           TamaTsuzura.Client.State
+    ( NoticePersistence(..)
+    , ClientEnv(..)
+    , AuthState(..)
+    , currentAuthSession
+    , currentUserProfile
+    , currentUserId
+    , PendingNavigation(..)
+    , FilterState(..)
+    , defaultFilterState
+    , selectedFolderPath
+    , filterStateToFolderFilter
+    , EditorDraft(..)
+    , BackupRestoreReport(..)
+    , BackupZipModalState(..)
+    , isBackupRestoreQuotaError
+    , ClientState(..)
+    )
+import           TamaTsuzura.Client.State.Helpers
+    ( insertCachedDocWithLru
+    , filterOfflineSummariesForState
+    , isCurrentDocumentDirty
+    , findOwnedPendingSave
+    , overlayPendingSaveOnDocument
+    , pendingSaveToDocument
+    , buildListQueryFromFilter
+    , setAutoDismissNotice
+    , setMaybeNotice
+    , hasBlockingModalOpen
+    , setFilterStatus
+    )
+import           TamaTsuzura.Client.Update.Core
+    ( syncBrowserUrl
+    , reloadTagsAndFolders
+    , reloadDocumentsForCurrentFilter
+    , handleSessionExpired
+    , handleAuthUserMismatch
+    , withAuthedApi
+    , guardAuthResponse
+    , cacheDocumentLocally
+    , refreshOfflineSummariesInState
+    , syncEditorFromCurrentState
+    )
+import           TamaTsuzura.Client.Update.Nav
+    ( executeNavigation
+    )
+
+-- | 'RequestBulkExport' アクションを処理する: 稼働中文書を JSON バックアップとして一括エクスポートする
+handleRequestBulkExport :: ClientEnv -> Effect () () ClientState ClientAction
+handleRequestBulkExport env = do
+    st <- get
+    when (not st.isBulkExporting && not st.isLoggingOut) $ case st.authState of
+        AuthAuthenticated _ | st.networkStatus == NetworkOnline -> do
+            let seqNo :: Int
+                seqNo = st.authSessionSeq
+
+                nextExportSeq :: Int
+                nextExportSeq = st.bulkExportSeq + 1
+
+                firstQuery :: DocumentListQuery
+                firstQuery = defaultDocumentListQuery
+                    { status = StatusActive
+                    , limit  = fromRight defaultListLimitValue (mkListLimit 100)
+                    , offset = defaultListOffsetValue
+                    }
+            modify $ \ s -> s
+                { isBulkExporting    = True
+                , bulkExportSeq      = nextExportSeq
+                , bulkExportProgress = Just (0, 0)
+                , lastError          = Nothing
+                , statusNotice       = Nothing
+                }
+            withAuthedApi env (\ api -> BulkExportPageLoaded seqNo nextExportSeq [] <$> listDocuments api firstQuery)
+        _ | isJust (currentUserId st) -> do
+            let seqNo :: Int
+                seqNo = st.authSessionSeq
+
+                nextExportSeq :: Int
+                nextExportSeq = st.bulkExportSeq + 1
+            modify $ \ s -> s
+                { isBulkExporting    = True
+                , bulkExportSeq      = nextExportSeq
+                , bulkExportProgress = Just (0, 0)
+                , lastError          = Nothing
+                , statusNotice       = Nothing
+                }
+            io (OfflineBulkExportLoaded seqNo nextExportSeq <$> env.offlineStore.listCachedDocumentSummaries)
+        _ -> pure ()
+
+-- | 'OfflineBulkExportLoaded' アクションを処理する: オフライン一括エクスポート用のキャッシュサマリ一覧読込結果 (認証世代, 出力世代, 結果)
+handleOfflineBulkExportLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Either Text [CachedDocumentSummary]
+    -> Effect () () ClientState ClientAction
+handleOfflineBulkExportLoaded env seqNo exportSeq eStored = do
+    st <- get
+    when (st.authSessionSeq == seqNo && st.isBulkExporting && st.bulkExportSeq == exportSeq) $
+        case currentUserId st of
+            Nothing -> pure ()
+            Just uid -> case eStored of
+                Left err ->
+                    io (pure (BulkExportFinished seqNo (Right (Left err))))
+                Right summaries -> do
+                    let memActiveIds :: Set DocumentId
+                        memActiveIds = Set.fromList
+                            [ cd.document.id
+                            | cd <- Map.elems st.cachedDocuments
+                            , cd.ownerId == uid
+                            , not (isTrashed cd.document)
+                            ]
+
+                        storedActiveIds :: Set DocumentId
+                        storedActiveIds = Set.fromList
+                            [ cs.summary.id
+                            | cs <- summaries
+                            , cs.ownerId == uid
+                            , isNothing cs.summary.deletedAt
+                            ]
+
+                        cachedIdSet :: Set DocumentId
+                        cachedIdSet = Set.union memActiveIds storedActiveIds
+
+                        cachedIds :: [DocumentId]
+                        cachedIds = Set.toList cachedIdSet
+
+                        localOnlyPending :: [PendingSyncSave]
+                        localOnlyPending =
+                            [ ps
+                            | ps <- Map.elems st.pendingSaves
+                            , ps.ownerId == uid
+                            , not (Set.member ps.docId cachedIdSet)
+                            ]
+
+                        totalCnt :: Int
+                        totalCnt = length cachedIds + length localOnlyPending
+                    if totalCnt == 0
+                        then io (pure (BulkExportFinished seqNo (Right (Right 0))))
+                        else do
+                            modify (\ s -> s { bulkExportProgress = Just (0, totalCnt) })
+                            io $ do
+                                now <- env.getCurrentUtcTime
+                                eHandle <- env.fileTransfer.beginBulkExport now
+                                pure (OfflineBulkExportStreamStarted seqNo exportSeq cachedIds localOnlyPending eHandle)
+
+-- | 'OfflineBulkExportStreamStarted' アクションを処理する: オフラインストリーミング一括エクスポート開始結果 (認証世代, 出力世代, 対象ID一覧, ローカル専用未同期, ハンドル結果)
+handleOfflineBulkExportStreamStarted ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> [DocumentId]
+    -> [PendingSyncSave]
+    -> Either Text Int
+    -> Effect () () ClientState ClientAction
+handleOfflineBulkExportStreamStarted env seqNo exportSeq cachedIds localOnlyPending eHandle = do
+    st <- get
+    if not (st.authSessionSeq == seqNo && st.isBulkExporting && st.bulkExportSeq == exportSeq)
+        then case eHandle of
+            Right h -> io_ (env.fileTransfer.abortBulkExport h)
+            Left _  -> pure ()
+        else case eHandle of
+            Left err ->
+                io (pure (BulkExportFinished seqNo (Right (Left err))))
+            Right handle -> do
+                let totalCnt :: Int
+                    totalCnt = length cachedIds + length localOnlyPending
+                modify (\ s -> s { bulkExportHandle = Just handle })
+                stepOfflineBulkExport env seqNo exportSeq handle 0 totalCnt cachedIds localOnlyPending
+
+-- | 'OfflineBulkExportDocLoaded' アクションを処理する: オフライン一括エクスポート用の単一キャッシュ文書読込結果
+handleOfflineBulkExportDocLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> DocumentId
+    -> [DocumentId]
+    -> [PendingSyncSave]
+    -> Either Text (Maybe CachedDocument)
+    -> Effect () () ClientState ClientAction
+handleOfflineBulkExportDocLoaded env seqNo exportSeq handle doneCnt totalCnt targetId rest localOnlyPending eCached = do
+    st <- get
+    if not (st.authSessionSeq == seqNo && st.isBulkExporting && st.bulkExportSeq == exportSeq)
+        then io_ (env.fileTransfer.abortBulkExport handle)
+        else case eCached of
+            Left err -> do
+                io_ (env.fileTransfer.abortBulkExport handle)
+                io (pure (BulkExportFinished seqNo (Right (Left err))))
+            Right (Just cd) | Just cd.ownerId == currentUserId st && not (isTrashed cd.document) -> do
+                let effectiveDoc :: Document
+                    effectiveDoc = case findOwnedPendingSave cd.ownerId targetId st.pendingSaves of
+                        Just ps -> overlayPendingSaveOnDocument ps cd.document
+                        Nothing -> cd.document
+                io (OfflineBulkExportDocAppended seqNo exportSeq handle (doneCnt + 1) totalCnt rest localOnlyPending <$> env.fileTransfer.appendBulkExportDoc handle effectiveDoc)
+            Right _ ->
+                -- 削除済みまたはキャッシュ消失済みの場合は総件数から除外して次へ進む
+                stepOfflineBulkExport env seqNo exportSeq handle doneCnt (max doneCnt (totalCnt - 1)) rest localOnlyPending
+
+-- | 'OfflineBulkExportDocAppended' アクションを処理する: オフライン一括エクスポート用の単一文書ストリーム追記結果
+handleOfflineBulkExportDocAppended ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> [DocumentId]
+    -> [PendingSyncSave]
+    -> Either Text ()
+    -> Effect () () ClientState ClientAction
+handleOfflineBulkExportDocAppended env seqNo exportSeq handle doneCnt totalCnt rest localOnlyPending eAppend = do
+    st <- get
+    if not (st.authSessionSeq == seqNo && st.isBulkExporting && st.bulkExportSeq == exportSeq)
+        then io_ (env.fileTransfer.abortBulkExport handle)
+        else case eAppend of
+            Left err -> do
+                io_ (env.fileTransfer.abortBulkExport handle)
+                io (pure (BulkExportFinished seqNo (Right (Left err))))
+            Right () ->
+                stepOfflineBulkExport env seqNo exportSeq handle doneCnt totalCnt rest localOnlyPending
+
+-- | 'CancelBulkExport' アクションを処理する: 実行中の一括エクスポートをキャンセルする
+handleCancelBulkExport :: ClientEnv -> Effect () () ClientState ClientAction
+handleCancelBulkExport env = do
+    st <- get
+    when st.isBulkExporting $ do
+        modify $ \ s -> setAutoDismissNotice env.messages.noticeBulkExportCancelled s
+            { isBulkExporting    = False
+            , bulkExportSeq      = s.bulkExportSeq + 1
+            , bulkExportProgress = Nothing
+            , bulkExportHandle   = Nothing
+            }
+        maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
+
+-- | 'BulkExportStreamStarted' アクションを処理する: ストリーミング一括エクスポート開始結果 (認証世代, 出力世代, サーバサマリ, 未同期ローカル専用文書, ハンドル結果)
+handleBulkExportStreamStarted ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> [DocumentSummary]
+    -> [PendingSyncSave]
+    -> Either Text Int
+    -> Effect () () ClientState ClientAction
+handleBulkExportStreamStarted env seqNo exportSeq deduped localOnlyPending eHandle = do
+    st <- get
+    if not (st.authSessionSeq == seqNo && st.isBulkExporting && st.bulkExportSeq == exportSeq)
+        then case eHandle of
+            Right h -> io_ (env.fileTransfer.abortBulkExport h)
+            Left _  -> pure ()
+        else case eHandle of
+            Left err ->
+                io (pure (BulkExportFinished seqNo (Right (Left err))))
+            Right handle -> do
+                let totalCnt :: Int
+                    totalCnt = length deduped + length localOnlyPending
+                modify (\ s -> s { bulkExportHandle = Just handle })
+                stepBulkExportBodyFetch env seqNo exportSeq handle 0 totalCnt deduped localOnlyPending
+
+-- | 'BulkExportPageLoaded' アクションを処理する: 一括エクスポート用の文書一覧ページ取得結果 (認証世代, 出力世代, 収集済みサマリ, 結果)
+handleBulkExportPageLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> [DocumentSummary]
+    -> Either ApiClientError DocumentListResponse
+    -> Effect () () ClientState ClientAction
+handleBulkExportPageLoaded env seqNo exportSeq accSummaries ePage =
+    guardAuthResponse env seqNo ePage $ do
+        st <- get
+        when (st.isBulkExporting && st.bulkExportSeq == exportSeq) $
+            case ePage of
+                Left apiErr ->
+                    modify $ \ s -> s
+                        { isBulkExporting    = False
+                        , bulkExportProgress = Nothing
+                        , bulkExportHandle   = Nothing
+                        , lastError          = Just (formatApiClientError env.messages apiErr)
+                        }
+                Right page ->
+                    let merged :: [DocumentSummary]
+                        merged = accSummaries <> page.documents
+
+                        nextOff :: Int
+                        nextOff = length merged
+                    in  if not (null page.documents) && nextOff < page.total
+                            then case mkListOffset nextOff of
+                                Left _ -> startBulkExportBodyFetch env seqNo exportSeq merged
+                                Right off ->
+                                    let nextQuery :: DocumentListQuery
+                                        nextQuery = defaultDocumentListQuery
+                                            { status = StatusActive
+                                            , limit  = fromRight defaultListLimitValue (mkListLimit 100)
+                                            , offset = off
+                                            }
+                                    in  withAuthedApi env (\ api -> BulkExportPageLoaded seqNo exportSeq merged <$> listDocuments api nextQuery)
+                            else startBulkExportBodyFetch env seqNo exportSeq merged
+
+-- | 'BulkExportDocLoaded' アクションを処理する: 一括エクスポート用の単一文書本文取得結果 (認証世代, 出力世代, JSハンドル, 完了件数, 総件数, 残サマリ, 未同期ローカル専用文書, 結果)
+handleBulkExportDocLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> [DocumentSummary]
+    -> [PendingSyncSave]
+    -> Either ApiClientError Document
+    -> Effect () () ClientState ClientAction
+handleBulkExportDocLoaded env seqNo exportSeq handle doneCnt totalCnt remaining localOnlyPending eDoc =
+    guardAuthResponse env seqNo eDoc $ do
+        st <- get
+        if not (st.isBulkExporting && st.bulkExportSeq == exportSeq)
+            then io_ (env.fileTransfer.abortBulkExport handle)
+            else case eDoc of
+                Left apiErr -> do
+                    modify $ \ s -> s
+                        { isBulkExporting    = False
+                        , bulkExportProgress = Nothing
+                        , bulkExportHandle   = Nothing
+                        , lastError          = Just (formatApiClientError env.messages apiErr)
+                        }
+                    io_ (env.fileTransfer.abortBulkExport handle)
+                Right doc -> do
+                    let uidMay :: Maybe UserId
+                        uidMay = currentUserId st
+
+                        effectiveDoc :: Document
+                        effectiveDoc = case uidMay >>= \ uid -> findOwnedPendingSave uid doc.id st.pendingSaves of
+                            Just ps -> overlayPendingSaveOnDocument ps doc
+                            Nothing -> doc
+                    io (BulkExportDocAppended seqNo exportSeq handle (doneCnt + 1) totalCnt remaining localOnlyPending <$> env.fileTransfer.appendBulkExportDoc handle effectiveDoc)
+
+-- | 'BulkExportDocAppended' アクションを処理する: 一括エクスポート用の単一文書ストリーム追記結果 (認証世代, 出力世代, JSハンドル, 完了件数, 総件数, 残サマリ, 未同期ローカル専用文書, 結果)
+handleBulkExportDocAppended ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> [DocumentSummary]
+    -> [PendingSyncSave]
+    -> Either Text ()
+    -> Effect () () ClientState ClientAction
+handleBulkExportDocAppended env seqNo exportSeq handle doneCnt totalCnt remaining localOnlyPending eAppend = do
+    st <- get
+    if not (st.authSessionSeq == seqNo && st.isBulkExporting && st.bulkExportSeq == exportSeq)
+        then io_ (env.fileTransfer.abortBulkExport handle)
+        else case eAppend of
+            Left err -> do
+                io_ (env.fileTransfer.abortBulkExport handle)
+                io (pure (BulkExportFinished seqNo (Right (Left err))))
+            Right () ->
+                stepBulkExportBodyFetch env seqNo exportSeq handle doneCnt totalCnt remaining localOnlyPending
+
+-- | 'BulkExportFinished' アクションを処理する: 全文書一括エクスポートの完了結果 (セッション世代番号, 認証エラー / 実行結果件数)
+handleBulkExportFinished ::
+       ClientEnv
+    -> Int
+    -> Either ApiClientError (Either Text Int)
+    -> Effect () () ClientState ClientAction
+handleBulkExportFinished env seqNo eResult = do
+    st <- get
+    when (st.authSessionSeq == seqNo && isJust (currentUserProfile st)) $
+        case eResult of
+            Left apiErr | isAuthMismatchError apiErr -> do
+                maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
+                handleAuthUserMismatch env
+            Left apiErr | isUnauthorizedError apiErr && isJust (currentAuthSession st) -> do
+                maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) st.bulkExportHandle
+                handleSessionExpired env
+            _ | st.isBulkExporting ->
+                modify $ \ s ->
+                    let base :: ClientState
+                        base = s { isBulkExporting = False, bulkExportProgress = Nothing, bulkExportHandle = Nothing }
+                    in  case eResult of
+                            Left apiErr ->
+                                base { lastError = Just (formatApiClientError env.messages apiErr) }
+                            Right (Left exportErr) ->
+                                base { lastError = Just (env.messages.errExportFailedPrefix <> " (" <> exportErr <> ")") }
+                            Right (Right 0) ->
+                                setAutoDismissNotice env.messages.noticeBulkExportEmpty base
+                            Right (Right cnt) ->
+                                setAutoDismissNotice
+                                    ( env.messages.noticeBulkExportPrefix
+                                        <> Txt.pack (show cnt)
+                                        <> env.messages.noticeBulkExportSuffix
+                                    )
+                                    base
+            _ -> pure ()
+
+-- | 'OpenBackupZipModal' アクションを処理する: バックアップ復元・フォルダ階層 ZIP 一括出力モーダルを開く
+handleOpenBackupZipModal :: ClientEnv -> Effect () () ClientState ClientAction
+handleOpenBackupZipModal env = do
+    st <- get
+    when (isJust (currentUserProfile st) && not st.isLoggingOut && (not (hasBlockingModalOpen st) || st.backupZip.backupModalOpen)) $ do
+        let shouldRefreshExisting :: Bool
+            shouldRefreshExisting =
+                not st.backupZip.backupModalOpen
+                    && isJust st.backupZip.parsedBundle
+                    && not st.backupZip.isRestoring
+                    && not st.backupZip.isLoadingExisting
+        modify $ \ s -> s
+            { backupZip           = s.backupZip
+                { backupModalOpen = True
+                , zipExportError  = Nothing
+                }
+            , commandPaletteOpen  = False
+            , commandPaletteQuery = ""
+            , shortcutsModalOpen  = False
+            , exportModalOpen     = False
+            , headerMenuOpen      = False
+            , toolbarMenuOpen     = False
+            }
+        when shouldRefreshExisting $
+            refreshBackupRestoreExistingSummaries env st.authSessionSeq
+
+-- | 'CloseBackupZipModal' アクションを処理する: バックアップ復元・フォルダ階層 ZIP 一括出力モーダルを閉じる
+handleCloseBackupZipModal :: Effect () () ClientState ClientAction
+handleCloseBackupZipModal = do
+    st <- get
+    when (not st.backupZip.isZipExporting && not st.backupZip.isRestoring) $
+        modify (\ s -> s { backupZip = s.backupZip { backupModalOpen = False } })
+
+-- | 'SetZipExportScope' アクションを処理する: ZIP 一括出力の対象範囲を切り替える (稼働中全文書 / 現在絞込条件)
+handleSetZipExportScope :: ZipExportScope -> Effect () () ClientState ClientAction
+handleSetZipExportScope nextScope =
+    modify $ \ s ->
+        if s.backupZip.isZipExporting || s.backupZip.isRestoring
+            then s
+            else s { backupZip = s.backupZip { zipScope = nextScope, zipExportError = Nothing } }
+
+-- | 'RequestZipExport' アクションを処理する: フォルダ階層＋YAML Frontmatter 付き ZIP 一括エクスポートを開始する
+handleRequestZipExport :: ClientEnv -> Effect () () ClientState ClientAction
+handleRequestZipExport env = do
+    st <- get
+    when (not st.backupZip.isZipExporting && not st.backupZip.isRestoring && not st.isLoggingOut) $ do
+        let effectiveScope :: ZipExportScope
+            effectiveScope = case (st.backupZip.zipScope, st.filterState.status) of
+                (ZipScopeCurrentFilter, StatusTrashed) -> ZipScopeAllActive
+                (sc, _)                                -> sc
+
+            nextZipSeq :: Int
+            nextZipSeq = st.backupZip.zipExportSeq + 1
+        case st.authState of
+            AuthAuthenticated _ | st.networkStatus == NetworkOnline -> do
+                let seqNo :: Int
+                    seqNo = st.authSessionSeq
+
+                    firstQuery :: DocumentListQuery
+                    firstQuery = buildZipListQuery effectiveScope st.filterState defaultListOffsetValue
+                modify $ \ s -> s
+                    { backupZip    = s.backupZip
+                        { isZipExporting    = True
+                        , zipExportSeq      = nextZipSeq
+                        , zipExportProgress = Just (0, 0)
+                        , zipExportError    = Nothing
+                        }
+                    , lastError    = Nothing
+                    , statusNotice = Nothing
+                    }
+                withAuthedApi env (\ api -> ZipExportPageLoaded seqNo nextZipSeq effectiveScope [] <$> listDocuments api firstQuery)
+            _ | Just uid <- currentUserId st -> do
+                let seqNo :: Int
+                    seqNo = st.authSessionSeq
+
+                    trimmedQuery :: Text
+                    trimmedQuery = Txt.strip st.filterState.searchInput
+                modify $ \ s -> s
+                    { backupZip    = s.backupZip
+                        { isZipExporting    = True
+                        , zipExportSeq      = nextZipSeq
+                        , zipExportProgress = Just (0, 0)
+                        , zipExportError    = Nothing
+                        }
+                    , lastError    = Nothing
+                    , statusNotice = Nothing
+                    }
+                io $ do
+                    eStored <- env.offlineStore.listCachedDocumentSummaries
+                    mBodyIds <- if effectiveScope == ZipScopeCurrentFilter && not (Txt.null trimmedQuery)
+                        then do
+                            eBody <- env.offlineStore.searchCachedDocumentIds uid trimmedQuery
+                            pure $ case eBody of
+                                Right ids -> Just (Set.fromList ids)
+                                Left _    -> Nothing
+                        else pure Nothing
+                    pure (OfflineZipExportLoaded seqNo nextZipSeq effectiveScope mBodyIds eStored)
+            _ -> pure ()
+
+-- | 'CancelZipExport' アクションを処理する: 進行中の ZIP 一括エクスポートをキャンセルする
+handleCancelZipExport :: ClientEnv -> Effect () () ClientState ClientAction
+handleCancelZipExport env = do
+    st <- get
+    when st.backupZip.isZipExporting $ do
+        modify $ \ s -> setAutoDismissNotice env.messages.backupZipUi.noticeZipExportCancelled s
+            { backupZip = s.backupZip
+                { isZipExporting    = False
+                , zipExportSeq      = s.backupZip.zipExportSeq + 1
+                , zipExportProgress = Nothing
+                , zipExportHandle   = Nothing
+                , zipExportError    = Nothing
+                }
+            }
+        maybe (pure ()) (io_ . env.fileTransfer.abortZipExport) st.backupZip.zipExportHandle
+
+-- | 'ZipExportPageLoaded' アクションを処理する: ZIP 出力用の文書一覧ページ取得結果 (認証世代, ZIP世代, 対象範囲, 蓄積サマリ, 結果)
+handleZipExportPageLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> ZipExportScope
+    -> [DocumentSummary]
+    -> Either ApiClientError DocumentListResponse
+    -> Effect () () ClientState ClientAction
+handleZipExportPageLoaded env seqNo zipSeq effectiveScope accSummaries ePage =
+    guardAuthResponse env seqNo ePage $ do
+        st <- get
+        when (st.backupZip.isZipExporting && st.backupZip.zipExportSeq == zipSeq) $
+            case ePage of
+                Left apiErr ->
+                    modify $ \ s -> s
+                        { backupZip = s.backupZip
+                            { isZipExporting    = False
+                            , zipExportProgress = Nothing
+                            , zipExportHandle   = Nothing
+                            , zipExportError    = Just (formatApiClientError env.messages apiErr)
+                            }
+                        }
+                Right page ->
+                    let merged :: [DocumentSummary]
+                        merged = accSummaries <> page.documents
+
+                        nextOff :: Int
+                        nextOff = length merged
+                    in  if not (null page.documents) && nextOff < page.total
+                            then case mkListOffset nextOff of
+                                Left _ -> startZipExportBodyFetch env seqNo zipSeq effectiveScope merged
+                                Right off ->
+                                    let nextQuery :: DocumentListQuery
+                                        nextQuery = buildZipListQuery effectiveScope st.filterState off
+                                    in  withAuthedApi env (\ api -> ZipExportPageLoaded seqNo zipSeq effectiveScope merged <$> listDocuments api nextQuery)
+                            else startZipExportBodyFetch env seqNo zipSeq effectiveScope merged
+
+-- | 'ZipExportStreamStarted' アクションを処理する: ZIP ストリーミング出力の開始結果 (認証世代, ZIP世代, 対象サマリ, ローカル専用未同期, 予約パス集合, ハンドル)
+handleZipExportStreamStarted ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> [DocumentSummary]
+    -> [PendingSyncSave]
+    -> Set Text
+    -> Either Text Int
+    -> Effect () () ClientState ClientAction
+handleZipExportStreamStarted env seqNo zipSeq deduped localOnlyPending usedSeed eHandle = do
+    st <- get
+    if not (st.authSessionSeq == seqNo && st.backupZip.isZipExporting && st.backupZip.zipExportSeq == zipSeq)
+        then case eHandle of
+            Right h -> io_ (env.fileTransfer.abortZipExport h)
+            Left _  -> pure ()
+        else case eHandle of
+            Left err ->
+                io (pure (ZipExportFinished seqNo zipSeq (Right (Left err))))
+            Right handle -> do
+                let totalCnt :: Int
+                    totalCnt = length deduped + length localOnlyPending
+                modify (\ s -> s { backupZip = s.backupZip { zipExportHandle = Just handle } })
+                stepZipExportBodyFetch env seqNo zipSeq handle 0 totalCnt usedSeed deduped localOnlyPending
+
+-- | 'ZipExportDocLoaded' アクションを処理する: ZIP 出力用の単一文書本文取得結果
+handleZipExportDocLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Set Text
+    -> [DocumentSummary]
+    -> [PendingSyncSave]
+    -> Either ApiClientError Document
+    -> Effect () () ClientState ClientAction
+handleZipExportDocLoaded env seqNo zipSeq handle doneCnt totalCnt usedPaths remaining localOnlyPending eDoc =
+    guardAuthResponse env seqNo eDoc $ do
+        st <- get
+        if not (st.backupZip.isZipExporting && st.backupZip.zipExportSeq == zipSeq)
+            then io_ (env.fileTransfer.abortZipExport handle)
+            else case eDoc of
+                Left apiErr -> do
+                    modify $ \ s -> s
+                        { backupZip = s.backupZip
+                            { isZipExporting    = False
+                            , zipExportProgress = Nothing
+                            , zipExportHandle   = Nothing
+                            , zipExportError    = Just (formatApiClientError env.messages apiErr)
+                            }
+                        }
+                    io_ (env.fileTransfer.abortZipExport handle)
+                Right doc -> do
+                    let uidMay :: Maybe UserId
+                        uidMay = currentUserId st
+
+                        effectiveDoc :: Document
+                        effectiveDoc = case uidMay >>= \ uid -> findOwnedPendingSave uid doc.id st.pendingSaves of
+                            Just ps -> overlayPendingSaveOnDocument ps doc
+                            Nothing -> doc
+
+                        (entrySpec, nextUsed) = prepareZipEntry usedPaths effectiveDoc
+                    io (ZipExportDocAppended seqNo zipSeq handle (doneCnt + 1) totalCnt nextUsed remaining localOnlyPending <$> env.fileTransfer.appendZipExportEntry handle entrySpec)
+
+-- | 'ZipExportDocAppended' アクションを処理する: ZIP 出力用の単一エントリ追記結果
+handleZipExportDocAppended ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Set Text
+    -> [DocumentSummary]
+    -> [PendingSyncSave]
+    -> Either Text ()
+    -> Effect () () ClientState ClientAction
+handleZipExportDocAppended env seqNo zipSeq handle doneCnt totalCnt usedPaths remaining localOnlyPending eAppend = do
+    st <- get
+    if not (st.authSessionSeq == seqNo && st.backupZip.isZipExporting && st.backupZip.zipExportSeq == zipSeq)
+        then io_ (env.fileTransfer.abortZipExport handle)
+        else case eAppend of
+            Left err -> do
+                io_ (env.fileTransfer.abortZipExport handle)
+                io (pure (ZipExportFinished seqNo zipSeq (Right (Left err))))
+            Right () ->
+                stepZipExportBodyFetch env seqNo zipSeq handle doneCnt totalCnt usedPaths remaining localOnlyPending
+
+-- | 'OfflineZipExportLoaded' アクションを処理する: オフライン ZIP 出力用のキャッシュサマリ一覧および本文検索一致 ID 取得結果
+handleOfflineZipExportLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> ZipExportScope
+    -> Maybe (Set DocumentId)
+    -> Either Text [CachedDocumentSummary]
+    -> Effect () () ClientState ClientAction
+handleOfflineZipExportLoaded env seqNo zipSeq effectiveScope mBodyMatchIds eStored = do
+    st <- get
+    when (st.authSessionSeq == seqNo && st.backupZip.isZipExporting && st.backupZip.zipExportSeq == zipSeq) $
+        case currentUserId st of
+            Nothing -> pure ()
+            Just uid -> case eStored of
+                Left err ->
+                    io (pure (ZipExportFinished seqNo zipSeq (Right (Left err))))
+                Right storedSummaries -> do
+                    let (targetIds, localOnlyPending, effectiveFolders) =
+                            selectOfflineZipTargets uid effectiveScope mBodyMatchIds st storedSummaries
+
+                        totalCnt :: Int
+                        totalCnt = length targetIds + length localOnlyPending
+                    if totalCnt == 0
+                        then io (pure (ZipExportFinished seqNo zipSeq (Right (Right 0))))
+                        else do
+                            let usedSeed :: Set Text
+                                usedSeed = collectZipDirectoryPaths effectiveFolders
+                            modify (\ s -> s { backupZip = s.backupZip { zipExportProgress = Just (0, totalCnt) } })
+                            io $ do
+                                now <- env.getCurrentUtcTime
+                                eHandle <- env.fileTransfer.beginZipExport now
+                                pure (OfflineZipExportStreamStarted seqNo zipSeq targetIds localOnlyPending usedSeed eHandle)
+
+-- | 'OfflineZipExportStreamStarted' アクションを処理する: オフライン ZIP ストリーミング開始結果
+handleOfflineZipExportStreamStarted ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> [DocumentId]
+    -> [PendingSyncSave]
+    -> Set Text
+    -> Either Text Int
+    -> Effect () () ClientState ClientAction
+handleOfflineZipExportStreamStarted env seqNo zipSeq targetIds localOnlyPending usedSeed eHandle = do
+    st <- get
+    if not (st.authSessionSeq == seqNo && st.backupZip.isZipExporting && st.backupZip.zipExportSeq == zipSeq)
+        then case eHandle of
+            Right h -> io_ (env.fileTransfer.abortZipExport h)
+            Left _  -> pure ()
+        else case eHandle of
+            Left err ->
+                io (pure (ZipExportFinished seqNo zipSeq (Right (Left err))))
+            Right handle -> do
+                let totalCnt :: Int
+                    totalCnt = length targetIds + length localOnlyPending
+                modify (\ s -> s { backupZip = s.backupZip { zipExportHandle = Just handle } })
+                stepOfflineZipExport env seqNo zipSeq handle 0 totalCnt usedSeed targetIds localOnlyPending
+
+-- | 'OfflineZipExportDocLoaded' アクションを処理する: オフライン ZIP 出力用の単一キャッシュ文書読込結果
+handleOfflineZipExportDocLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Set Text
+    -> DocumentId
+    -> [DocumentId]
+    -> [PendingSyncSave]
+    -> Either Text (Maybe CachedDocument)
+    -> Effect () () ClientState ClientAction
+handleOfflineZipExportDocLoaded env seqNo zipSeq handle doneCnt totalCnt usedPaths targetId rest localOnlyPending eCached = do
+    st <- get
+    if not (st.authSessionSeq == seqNo && st.backupZip.isZipExporting && st.backupZip.zipExportSeq == zipSeq)
+        then io_ (env.fileTransfer.abortZipExport handle)
+        else case eCached of
+            Left err -> do
+                io_ (env.fileTransfer.abortZipExport handle)
+                io (pure (ZipExportFinished seqNo zipSeq (Right (Left err))))
+            Right (Just cd) | Just cd.ownerId == currentUserId st && not (isTrashed cd.document) -> do
+                let effectiveDoc :: Document
+                    effectiveDoc = case findOwnedPendingSave cd.ownerId targetId st.pendingSaves of
+                        Just ps -> overlayPendingSaveOnDocument ps cd.document
+                        Nothing -> cd.document
+
+                    (entrySpec, nextUsed) = prepareZipEntry usedPaths effectiveDoc
+                io (OfflineZipExportDocAppended seqNo zipSeq handle (doneCnt + 1) totalCnt nextUsed rest localOnlyPending <$> env.fileTransfer.appendZipExportEntry handle entrySpec)
+            Right _ ->
+                stepOfflineZipExport env seqNo zipSeq handle doneCnt (max doneCnt (totalCnt - 1)) usedPaths rest localOnlyPending
+
+-- | 'OfflineZipExportDocAppended' アクションを処理する: オフライン ZIP 出力用の単一エントリ追記結果
+handleOfflineZipExportDocAppended ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Set Text
+    -> [DocumentId]
+    -> [PendingSyncSave]
+    -> Either Text ()
+    -> Effect () () ClientState ClientAction
+handleOfflineZipExportDocAppended env seqNo zipSeq handle doneCnt totalCnt usedPaths rest localOnlyPending eAppend = do
+    st <- get
+    if not (st.authSessionSeq == seqNo && st.backupZip.isZipExporting && st.backupZip.zipExportSeq == zipSeq)
+        then io_ (env.fileTransfer.abortZipExport handle)
+        else case eAppend of
+            Left err -> do
+                io_ (env.fileTransfer.abortZipExport handle)
+                io (pure (ZipExportFinished seqNo zipSeq (Right (Left err))))
+            Right () ->
+                stepOfflineZipExport env seqNo zipSeq handle doneCnt totalCnt usedPaths rest localOnlyPending
+
+-- | 'ZipExportFinished' アクションを処理する: フォルダ階層 ZIP 一括エクスポートの完了結果 (認証世代, ZIP世代, 結果件数)
+handleZipExportFinished ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Either ApiClientError (Either Text Int)
+    -> Effect () () ClientState ClientAction
+handleZipExportFinished env seqNo zipSeq eResult = do
+    st <- get
+    when (st.authSessionSeq == seqNo && isJust (currentUserProfile st)) $
+        case eResult of
+            Left apiErr | isAuthMismatchError apiErr -> do
+                maybe (pure ()) (io_ . env.fileTransfer.abortZipExport) st.backupZip.zipExportHandle
+                handleAuthUserMismatch env
+            Left apiErr | isUnauthorizedError apiErr && isJust (currentAuthSession st) -> do
+                maybe (pure ()) (io_ . env.fileTransfer.abortZipExport) st.backupZip.zipExportHandle
+                handleSessionExpired env
+            _ | st.backupZip.isZipExporting && st.backupZip.zipExportSeq == zipSeq ->
+                modify $ \ s ->
+                    let bUi :: BackupZipUiMessages
+                        bUi = env.messages.backupZipUi
+
+                        baseBz :: BackupZipModalState
+                        baseBz = s.backupZip
+                            { isZipExporting    = False
+                            , zipExportProgress = Nothing
+                            , zipExportHandle   = Nothing
+                            }
+                    in  case eResult of
+                            Left apiErr ->
+                                s { backupZip = baseBz { zipExportError = Just (formatApiClientError env.messages apiErr) } }
+                            Right (Left exportErr) ->
+                                s { backupZip = baseBz { zipExportError = Just (env.messages.errExportFailedPrefix <> " (" <> exportErr <> ")") } }
+                            Right (Right 0) ->
+                                setAutoDismissNotice bUi.noticeZipExportEmpty (s { backupZip = baseBz { zipExportError = Nothing } })
+                            Right (Right cnt) ->
+                                setAutoDismissNotice
+                                    (bUi.noticeZipExportDonePrefix <> Txt.pack (show cnt) <> bUi.noticeZipExportDoneSuffix)
+                                    (s { backupZip = baseBz { zipExportError = Nothing } })
+            _ -> pure ()
+
+-- | 'RequestPickBackupJsonFile' アクションを処理する: 復元対象の JSON バックアップファイル選択ダイアログを開く
+handleRequestPickBackupJsonFile :: ClientEnv -> Effect () () ClientState ClientAction
+handleRequestPickBackupJsonFile env = do
+    st <- get
+    when (isJust (currentUserProfile st) && not st.backupZip.isRestoring && not st.backupZip.isZipExporting && not st.isLoggingOut) $ do
+        let seqNo :: Int
+            seqNo = st.authSessionSeq
+        io (BackupJsonFilePicked seqNo <$> env.fileTransfer.pickBackupJsonFile)
+
+-- | 'BackupJsonFilePicked' アクションを処理する: バックアップ JSON ファイル選択結果 (認証世代, 選択結果)
+handleBackupJsonFilePicked :: ClientEnv -> Int -> FilePickResult -> Effect () () ClientState ClientAction
+handleBackupJsonFilePicked env seqNo pickRes = do
+    st <- get
+    when (st.authSessionSeq == seqNo && isJust (currentUserProfile st) && not st.backupZip.isRestoring && not st.backupZip.isZipExporting) $
+        case pickRes of
+            FilePickCancelled -> pure ()
+            FilePickError importErr ->
+                let errMsg :: Text
+                    errMsg = case importErr of
+                        ImportFileTooLarge{} -> env.messages.backupZipUi.errBackupFileTooLarge
+                        other                -> formatFileImportError env.messages other
+                in  modify $ \ s -> s
+                        { backupZip = s.backupZip
+                            { selectedFileName   = Nothing
+                            , parsedBundle       = Nothing
+                            , parseError         = Just errMsg
+                            , existingSummaries  = Nothing
+                            , isLoadingExisting  = False
+                            , restoreExistingSeq = s.backupZip.restoreExistingSeq + 1
+                            , restoreFirstError  = Nothing
+                            , restoreReport      = Nothing
+                            }
+                        }
+            FilePickSelected imported ->
+                applyPickedBackupFile env seqNo imported
+            FilePickSelectedMany (imported : _) _ ->
+                applyPickedBackupFile env seqNo imported
+            FilePickSelectedMany [] (firstErr : _) ->
+                let errMsg :: Text
+                    errMsg = case firstErr of
+                        ImportFileTooLarge{} -> env.messages.backupZipUi.errBackupFileTooLarge
+                        other                -> formatFileImportError env.messages other
+                in  modify $ \ s -> s
+                        { backupZip = s.backupZip
+                            { selectedFileName   = Nothing
+                            , parsedBundle       = Nothing
+                            , parseError         = Just errMsg
+                            , existingSummaries  = Nothing
+                            , isLoadingExisting  = False
+                            , restoreExistingSeq = s.backupZip.restoreExistingSeq + 1
+                            , restoreFirstError  = Nothing
+                            , restoreReport      = Nothing
+                            }
+                        }
+            FilePickSelectedMany [] [] -> pure ()
+
+-- | 'ClearBackupRestoreFile' アクションを処理する: 選択済みのバックアップファイルとプレビューをクリアする
+handleClearBackupRestoreFile :: Effect () () ClientState ClientAction
+handleClearBackupRestoreFile = do
+    st <- get
+    unless (st.backupZip.isRestoring || st.backupZip.isZipExporting) $
+        modify $ \ s -> s
+            { backupZip = s.backupZip
+                { selectedFileName   = Nothing
+                , parsedBundle       = Nothing
+                , parseError         = Nothing
+                , existingSummaries  = Nothing
+                , isLoadingExisting  = False
+                , restoreExistingSeq = s.backupZip.restoreExistingSeq + 1
+                , restoreFirstError  = Nothing
+                , restoreReport      = Nothing
+                }
+            }
+
+-- | 'SetBackupRestoreConflictPolicy' アクションを処理する: バックアップ復元時の重複衝突ポリシーを切り替える
+handleSetBackupRestoreConflictPolicy :: BackupRestoreConflictPolicy -> Effect () () ClientState ClientAction
+handleSetBackupRestoreConflictPolicy nextPolicy =
+    modify $ \ s ->
+        if s.backupZip.isRestoring || s.backupZip.isZipExporting
+            then s
+            else s { backupZip = s.backupZip { conflictPolicy = nextPolicy } }
+
+-- | 'BackupRestoreExistingPageLoaded' アクションを処理する: 重複スキップ判定用の稼働中文書サマリ一覧取得結果 (オンライン)
+handleBackupRestoreExistingPageLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> [DocumentSummary]
+    -> Either ApiClientError DocumentListResponse
+    -> Effect () () ClientState ClientAction
+handleBackupRestoreExistingPageLoaded env seqNo existingSeq accSummaries ePage =
+    guardAuthResponse env seqNo ePage $ do
+        st <- get
+        when (st.backupZip.restoreExistingSeq == existingSeq && st.backupZip.isLoadingExisting) $
+            case ePage of
+                Left _ ->
+                    -- 既存一覧取得が失敗した場合も現在の画面サマリ + ローカル未同期で安全にフォールバックする
+                    let fallbackSums :: [DocumentSummary]
+                        fallbackSums = overlayLocalPendingSummaries (currentUserId st) st.pendingSaves st.documentSummaries
+                    in  modify $ \ s -> s
+                            { backupZip = s.backupZip
+                                { existingSummaries = Just fallbackSums
+                                , isLoadingExisting = False
+                                }
+                            }
+                Right page ->
+                    let merged :: [DocumentSummary]
+                        merged = accSummaries <> page.documents
+
+                        nextOff :: Int
+                        nextOff = length merged
+                    in  if not (null page.documents) && nextOff < page.total
+                            then case mkListOffset nextOff of
+                                Left _ ->
+                                    let finalSums :: [DocumentSummary]
+                                        finalSums = overlayLocalPendingSummaries (currentUserId st) st.pendingSaves merged
+                                    in  modify $ \ s -> s
+                                            { backupZip = s.backupZip
+                                                { existingSummaries = Just finalSums
+                                                , isLoadingExisting = False
+                                                }
+                                            }
+                                Right off ->
+                                    let nextQuery :: DocumentListQuery
+                                        nextQuery = defaultDocumentListQuery
+                                            { status = StatusActive
+                                            , limit  = fromRight defaultListLimitValue (mkListLimit 100)
+                                            , offset = off
+                                            }
+                                    in  withAuthedApi env (\ api -> BackupRestoreExistingPageLoaded seqNo existingSeq merged <$> listDocuments api nextQuery)
+                            else
+                                let finalSums :: [DocumentSummary]
+                                    finalSums = overlayLocalPendingSummaries (currentUserId st) st.pendingSaves merged
+                                in  modify $ \ s -> s
+                                        { backupZip = s.backupZip
+                                            { existingSummaries = Just finalSums
+                                            , isLoadingExisting = False
+                                            }
+                                        }
+
+-- | 'BackupRestoreExistingOfflineLoaded' アクションを処理する: 重複スキップ判定用のキャッシュサマリ一覧取得結果 (オフライン)
+handleBackupRestoreExistingOfflineLoaded ::
+       Int
+    -> Int
+    -> Either Text [CachedDocumentSummary]
+    -> Effect () () ClientState ClientAction
+handleBackupRestoreExistingOfflineLoaded seqNo existingSeq eStored = do
+    st <- get
+    when (st.authSessionSeq == seqNo && st.backupZip.restoreExistingSeq == existingSeq && st.backupZip.isLoadingExisting) $ do
+        let uidMay :: Maybe UserId
+            uidMay = currentUserId st
+
+            baseSums :: [DocumentSummary]
+            baseSums = case (uidMay, eStored) of
+                (Just uid, Right stored) ->
+                    let storedMap :: Map DocumentId DocumentSummary
+                        storedMap = Map.fromList
+                            [ (cs.summary.id, cs.summary)
+                            | cs <- stored
+                            , cs.ownerId == uid
+                            , not (isSummaryTrashed cs.summary)
+                            ]
+
+                        memMap :: Map DocumentId DocumentSummary
+                        memMap = Map.fromList
+                            [ (cd.document.id, toDocumentSummary cd.document)
+                            | cd <- Map.elems st.cachedDocuments
+                            , cd.ownerId == uid
+                            , not (isTrashed cd.document)
+                            ]
+                    in  Map.elems (Map.union memMap storedMap)
+                _ -> st.documentSummaries
+
+            finalSums :: [DocumentSummary]
+            finalSums = overlayLocalPendingSummaries uidMay st.pendingSaves baseSums
+        modify $ \ s -> s
+            { backupZip = s.backupZip
+                { existingSummaries = Just finalSums
+                , isLoadingExisting = False
+                }
+            }
+
+-- | 'StartBackupRestore' アクションを処理する: 検証済みバックアップからの直列復元インポートを開始する
+handleStartBackupRestore :: ClientEnv -> Effect () () ClientState ClientAction
+handleStartBackupRestore env = do
+    st <- get
+    when (isJust (currentUserId st) && not st.backupZip.isRestoring && not st.backupZip.isZipExporting && not st.backupZip.isLoadingExisting && not st.isLoggingOut) $
+        case st.backupZip.parsedBundle of
+            Nothing -> pure ()
+            Just bundle -> do
+                let existing :: [DocumentSummary]
+                    existing = fromMaybe st.documentSummaries st.backupZip.existingSummaries
+
+                    plan :: BackupRestorePlan
+                    plan = planBackupRestore st.backupZip.conflictPolicy existing bundle
+
+                    totalToCreate :: Int
+                    totalToCreate = length plan.entriesToImport
+                if totalToCreate == 0
+                    then pure ()
+                    else do
+                        let seqNo :: Int
+                            seqNo = st.authSessionSeq
+
+                            nextRestoreSeq :: Int
+                            nextRestoreSeq = st.backupZip.restoreSeq + 1
+                        modify $ \ s -> s
+                            { backupZip = s.backupZip
+                                { isRestoring       = True
+                                , restoreSeq        = nextRestoreSeq
+                                , restoreProgress   = Just (0, totalToCreate)
+                                , restoreLiveCounts = (0, plan.skippedCount, 0)
+                                , restoreFirstError = Nothing
+                                , restoreReport     = Nothing
+                                }
+                            , lastError    = Nothing
+                            , statusNotice = Nothing
+                            }
+                        stepBackupRestore env seqNo nextRestoreSeq totalToCreate 0 plan.skippedCount 0 Nothing plan.entriesToImport
+
+-- | 'CancelBackupRestore' アクションを処理する: 進行中のバックアップ復元インポートを中断する
+handleCancelBackupRestore :: ClientEnv -> Effect () () ClientState ClientAction
+handleCancelBackupRestore env = do
+    st <- get
+    when st.backupZip.isRestoring $ do
+        let (createdCnt, skippedCnt, failedCnt) = st.backupZip.restoreLiveCounts
+            totalCnt :: Int
+            totalCnt = maybe 0 snd st.backupZip.restoreProgress
+
+            remCnt :: Int
+            remCnt = max 0 (totalCnt - createdCnt - failedCnt)
+
+            report :: BackupRestoreReport
+            report = BackupRestoreReport
+                { createdCount   = createdCnt
+                , skippedCount   = skippedCnt
+                , failedCount    = failedCnt
+                , remainingCount = remCnt
+                , stoppedByQuota = False
+                , wasCancelled   = True
+                , stoppedOffline = False
+                , firstError     = st.backupZip.restoreFirstError
+                }
+        modify $ \ s -> setAutoDismissNotice env.messages.backupZipUi.restoreReportCancelled s
+            { backupZip = s.backupZip
+                { isRestoring       = False
+                , restoreSeq        = s.backupZip.restoreSeq + 1
+                , restoreProgress   = Nothing
+                , restoreFirstError = Nothing
+                , restoreReport     = Just report
+                }
+            }
+        refreshAfterBackupRestore env (createdCnt > 0)
+
+-- | 'BackupRestoreItemCompleted' アクションを処理する: オンライン復元 1 件完了応答 (認証世代, 復元世代, 予定総数, 作成数, スキップ数, 失敗数, 先頭エラー, 残エントリ, API結果)
+handleBackupRestoreItemCompleted ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Maybe Text
+    -> [BackupDocumentEntry]
+    -> Either ApiClientError Document
+    -> Effect () () ClientState ClientAction
+handleBackupRestoreItemCompleted env seqNo rSeq totalCnt createdCnt skippedCnt failedCnt mFirstErr rest eDoc =
+    guardAuthResponse env seqNo eDoc $ do
+        st <- get
+        if st.backupZip.isRestoring && st.backupZip.restoreSeq == rSeq
+            then case eDoc of
+                Right createdDoc -> do
+                    let nextCreated :: Int
+                        nextCreated = createdCnt + 1
+
+                        doneCnt :: Int
+                        doneCnt = nextCreated + failedCnt
+
+                        createdSummary :: DocumentSummary
+                        createdSummary = toDocumentSummary createdDoc
+                    modify $ \ s -> s
+                        { backupZip = s.backupZip
+                            { restoreProgress   = Just (doneCnt, totalCnt)
+                            , restoreLiveCounts = (nextCreated, skippedCnt, failedCnt)
+                            , existingSummaries = fmap (createdSummary :) s.backupZip.existingSummaries
+                            }
+                        }
+                    stepBackupRestore env seqNo rSeq totalCnt nextCreated skippedCnt failedCnt mFirstErr rest
+                Left apiErr ->
+                    let nextFailed :: Int
+                        nextFailed = failedCnt + 1
+                    in  if isBackupRestoreQuotaError apiErr
+                            then
+                                let quotaDetail :: Maybe Text
+                                    quotaDetail = mFirstErr <|> formatBackupRestoreQuotaDetail apiErr
+                                in  finishBackupRestore env BackupRestoreReport
+                                        { createdCount   = createdCnt
+                                        , skippedCount   = skippedCnt
+                                        , failedCount    = nextFailed
+                                        , remainingCount = length rest
+                                        , stoppedByQuota = True
+                                        , wasCancelled   = False
+                                        , stoppedOffline = False
+                                        , firstError     = quotaDetail
+                                        }
+                            else
+                                let errDetail :: Text
+                                    errDetail = formatApiClientError env.messages apiErr
+
+                                    nextFirstErr :: Maybe Text
+                                    nextFirstErr = mFirstErr <|> Just errDetail
+                                in  if isBackupRestoreNetworkError apiErr
+                                        then finishBackupRestore env BackupRestoreReport
+                                            { createdCount   = createdCnt
+                                            , skippedCount   = skippedCnt
+                                            , failedCount    = nextFailed
+                                            , remainingCount = length rest
+                                            , stoppedByQuota = False
+                                            , wasCancelled   = False
+                                            , stoppedOffline = True
+                                            , firstError     = nextFirstErr
+                                            }
+                                        else do
+                                            let doneCnt :: Int
+                                                doneCnt = createdCnt + nextFailed
+                                            modify $ \ s -> s
+                                                { backupZip = s.backupZip
+                                                    { restoreProgress   = Just (doneCnt, totalCnt)
+                                                    , restoreLiveCounts = (createdCnt, skippedCnt, nextFailed)
+                                                    , restoreFirstError = nextFirstErr
+                                                    }
+                                                }
+                                            stepBackupRestore env seqNo rSeq totalCnt createdCnt skippedCnt nextFailed nextFirstErr rest
+            else case eDoc of
+                -- キャンセル直前にサーバ側で作成完了していた 1 件は重複判定キャッシュ・一覧・キャンセルレポートへ反映する
+                Right createdDoc -> do
+                    let createdSummary :: DocumentSummary
+                        createdSummary = toDocumentSummary createdDoc
+                    modify $ \ s -> s
+                        { backupZip = s.backupZip
+                            { existingSummaries = fmap (createdSummary :) s.backupZip.existingSummaries
+                            , restoreReport     = reconcileCancelledRestoreReport s.backupZip.restoreSeq rSeq s.backupZip.restoreReport
+                            }
+                        }
+                    refreshAfterBackupRestore env True
+                Left _ -> pure ()
+
+-- | 'BackupRestoreOfflineItemSaved' アクションを処理する: オフライン復元 1 件永続化応答 (認証世代, 復元世代, 予定総数, 作成数, スキップ数, 失敗数, 先頭エラー, 残エントリ, 永続化結果)
+handleBackupRestoreOfflineItemSaved ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Maybe Text
+    -> [BackupDocumentEntry]
+    -> Either Text (Document, PendingSyncSave, CachedDocument)
+    -> Effect () () ClientState ClientAction
+handleBackupRestoreOfflineItemSaved env seqNo rSeq totalCnt createdCnt skippedCnt failedCnt mFirstErr rest eSaved = do
+    st <- get
+    when (st.authSessionSeq == seqNo) $
+        if st.backupZip.isRestoring && st.backupZip.restoreSeq == rSeq
+            then case eSaved of
+                Left dbErr ->
+                    finishBackupRestore env BackupRestoreReport
+                        { createdCount   = createdCnt
+                        , skippedCount   = skippedCnt
+                        , failedCount    = failedCnt + 1
+                        , remainingCount = length rest
+                        , stoppedByQuota = False
+                        , wasCancelled   = False
+                        , stoppedOffline = False
+                        , firstError     = mFirstErr <|> Just dbErr
+                        }
+                Right (localDoc, pendingItem, cachedRec) -> do
+                    let nextCreated :: Int
+                        nextCreated = createdCnt + 1
+
+                        doneCnt :: Int
+                        doneCnt = nextCreated + failedCnt
+
+                        createdSummary :: DocumentSummary
+                        createdSummary = toDocumentSummary localDoc
+                    modify $ \ s ->
+                        let withLru :: ClientState
+                            withLru = insertCachedDocWithLru cachedRec s
+
+                            withPending :: ClientState
+                            withPending = withLru
+                                { pendingSaves = enqueuePendingSave pendingItem withLru.pendingSaves
+                                , backupZip    = withLru.backupZip
+                                    { restoreProgress   = Just (doneCnt, totalCnt)
+                                    , restoreLiveCounts = (nextCreated, skippedCnt, failedCnt)
+                                    , existingSummaries = fmap (createdSummary :) withLru.backupZip.existingSummaries
+                                    }
+                                }
+                        in  refreshOfflineSummariesInState withPending
+                    stepBackupRestore env seqNo rSeq totalCnt nextCreated skippedCnt failedCnt mFirstErr rest
+            else case eSaved of
+                -- キャンセル直前に IndexedDB へ永続化完了していた 1 件はメモリ状態・キャンセルレポートへも反映して整合性を保つ
+                Right (localDoc, pendingItem, cachedRec) -> do
+                    let createdSummary :: DocumentSummary
+                        createdSummary = toDocumentSummary localDoc
+                    modify $ \ s ->
+                        let withLru :: ClientState
+                            withLru = insertCachedDocWithLru cachedRec s
+
+                            withPending :: ClientState
+                            withPending = withLru
+                                { pendingSaves = enqueuePendingSave pendingItem withLru.pendingSaves
+                                , backupZip    = withLru.backupZip
+                                    { existingSummaries = fmap (createdSummary :) withLru.backupZip.existingSummaries
+                                    , restoreReport     = reconcileCancelledRestoreReport withLru.backupZip.restoreSeq rSeq withLru.backupZip.restoreReport
+                                    }
+                                }
+                        in  refreshOfflineSummariesInState withPending
+                    for_ (currentUserId st) (io_ . env.offlineStore.broadcastTabEvent . TabPendingUpdated)
+                Left _ -> pure ()
+
+-- | 'MultiImportFinished' アクションを処理する: 複数ファイル一括インポートの完了結果 (セッション世代番号, 認証エラー / (作成文書一覧, 失敗件数, 先頭エラー))
+handleMultiImportFinished ::
+       ClientEnv
+    -> Int
+    -> Either ApiClientError ([Document], Int, Maybe Text)
+    -> Effect () () ClientState ClientAction
+handleMultiImportFinished env seqNo eRes =
+    guardAuthResponse env seqNo eRes $ do
+        stBefore <- get
+        let shouldReloadList :: Bool
+            shouldReloadList = stBefore.pendingListReloadAfterImport
+        case eRes of
+            Left apiErr ->
+                modify $ \ s -> s
+                    { isImportingDocument          = False
+                    , pendingListReloadAfterImport = False
+                    , pendingImportDiscardDocId    = Nothing
+                    , lastError                    = Just (formatApiClientError env.messages apiErr)
+                    }
+            Right (createdDocs, failCount, mFirstErr) -> do
+                let lastCreated :: Maybe Document
+                    lastCreated = case reverse createdDocs of
+                        (d : _) -> Just d
+                        []      -> Nothing
+
+                    okCount :: Int
+                    okCount = length createdDocs
+
+                    mDiscardOldId :: Maybe DocumentId
+                    mDiscardOldId = if okCount > 0 then stBefore.pendingImportDiscardDocId else Nothing
+
+                    failSuffix :: Text
+                    failSuffix
+                        | failCount == 0 = ""
+                        | otherwise =
+                            env.messages.noticeBulkFailCountPrefix
+                                <> Txt.pack (show failCount)
+                                <> env.messages.noticeBulkFailCountSuffix
+                                <> maybe "" (": " <>) mFirstErr
+                                <> env.messages.noticeBulkFailDetailClose
+
+                    summaryNotice :: Maybe (NoticePersistence, Text)
+                    summaryNotice
+                        | okCount == 0 = Nothing
+                        | otherwise =
+                            let persist :: NoticePersistence
+                                persist = if failCount > 0 then NoticeSticky else NoticeAutoDismiss
+                            in  Just (persist, Txt.pack (show okCount) <> env.messages.noticeMultiImportSuffix <> failSuffix)
+
+                    summaryErr :: Maybe Text
+                    summaryErr
+                        | okCount > 0 || failCount == 0 = Nothing
+                        | otherwise = Just $ case mFirstErr of
+                            Just detail -> detail
+                            Nothing     -> env.messages.errImportFailedPrefix <> " (" <> Txt.pack (show failCount) <> ")"
+                modify $ \ s ->
+                    let base :: ClientState
+                        base = case lastCreated of
+                            Just doc -> applyDocumentCreated env.messages (Right doc) s
+                            Nothing  -> s
+                    in  base
+                            { isImportingDocument          = False
+                            , pendingListReloadAfterImport = False
+                            , pendingImportDiscardDocId    = Nothing
+                            , storedDrafts                 = maybe base.storedDrafts (`Map.delete` base.storedDrafts) mDiscardOldId
+                            , filterState                  = if shouldReloadList && okCount > 0 then defaultFilterState else base.filterState
+                            , lastError                    = summaryErr
+                            }
+                            & setMaybeNotice summaryNotice
+                for_ (currentUserId stBefore) $ \ uid ->
+                    for_ mDiscardOldId (io_ . env.draftStorage.deleteStoredDraft uid)
+                for_ lastCreated $ \ doc -> do
+                    modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                    syncBrowserUrl env HistoryPush (RouteDocument doc.id)
+                    syncEditorFromCurrentState env False
+                for_ createdDocs (cacheDocumentLocally env)
+                when (okCount > 0) $ do
+                    reloadDocumentsForCurrentFilter env
+                    reloadTagsAndFolders env
+
+-- | 'ExportCurrentDocument' アクションを処理する: 現在編集中の文書を Markdown またはプレーンテキストとしてダウンロードする
+handleExportCurrentDocument :: ClientEnv -> Effect () () ClientState ClientAction
+handleExportCurrentDocument env = do
+    st <- get
+    case st.selectedDocument of
+        Nothing -> pure ()
+        Just _  -> do
+            let spec :: ExportSpec
+                spec = buildExportSpec st.draft.titleInput st.draft.body st.draft.format
+            io (ExportFinished spec.fileName <$> env.fileTransfer.exportFile spec)
+
+-- | 'OpenExportModal' アクションを処理する: 形式変換エクスポートモーダルを開く
+handleOpenExportModal :: Effect () () ClientState ClientAction
+handleOpenExportModal =
+    modify $ \ s ->
+        if isJust s.selectedDocument
+            then s
+                { exportModalOpen     = True
+                , commandPaletteOpen  = False
+                , commandPaletteQuery = ""
+                , shortcutsModalOpen  = False
+                }
+            else s
+
+-- | 'CloseExportModal' アクションを処理する: 形式変換エクスポートモーダルを閉じる
+handleCloseExportModal :: Effect () () ClientState ClientAction
+handleCloseExportModal =
+    modify (\ s -> s { exportModalOpen = False })
+
+-- | 'SetExportTarget' アクションを処理する: 形式変換エクスポートの出力形式ターゲットを変更する
+handleSetExportTarget :: ExportTarget -> Effect () () ClientState ClientAction
+handleSetExportTarget tgt =
+    modify (\ s -> s { exportOptions = s.exportOptions { target = tgt } })
+
+-- | 'SetExportBoutenOption' アクションを処理する: 外部小説サイト向けテキスト出力時の傍点変換オプションを変更する
+handleSetExportBoutenOption :: ExportBoutenOption -> Effect () () ClientState ClientAction
+handleSetExportBoutenOption bOpt =
+    modify (\ s -> s { exportOptions = s.exportOptions { boutenOption = bOpt } })
+
+-- | 'SetExportHtmlBoutenStyle' アクションを処理する: HTML 出力時の傍点表現スタイルを変更する
+handleSetExportHtmlBoutenStyle :: HtmlBoutenStyle -> Effect () () ClientState ClientAction
+handleSetExportHtmlBoutenStyle hStyle =
+    modify (\ s -> s { exportOptions = s.exportOptions { htmlBoutenStyle = hStyle } })
+
+-- | 'SetExportHtmlWritingDirection' アクションを処理する: スタンドアロン HTML 出力時の書字方向 (横書き / 縦書き) を変更する
+handleSetExportHtmlWritingDirection :: HtmlWritingDirection -> Effect () () ClientState ClientAction
+handleSetExportHtmlWritingDirection hDir =
+    modify (\ s -> s { exportOptions = s.exportOptions { htmlWritingDirection = hDir } })
+
+-- | 'ToggleExportStripMarkdown' アクションを処理する: 外部テキスト出力時の Markdown 装飾除去チェックを切り替える
+handleToggleExportStripMarkdown :: Effect () () ClientState ClientAction
+handleToggleExportStripMarkdown =
+    modify (\ s -> s { exportOptions = s.exportOptions { stripMarkdown = not s.exportOptions.stripMarkdown } })
+
+-- | 'ExecuteConvertedExport' アクションを処理する: 形式変換エクスポートモーダルで選択した設定でファイルをダウンロードする
+handleExecuteConvertedExport :: ClientEnv -> Effect () () ClientState ClientAction
+handleExecuteConvertedExport env = do
+    st <- get
+    case st.selectedDocument of
+        Nothing -> pure ()
+        Just _  -> do
+            let spec :: ExportSpec
+                spec = buildConvertedExportSpec st.draft.titleInput st.draft.body st.draft.format st.exportOptions
+            modify (\ s -> s { exportModalOpen = False })
+            io (ExportFinished spec.fileName <$> env.fileTransfer.exportFile spec)
+
+-- | 'CopyConvertedExport' アクションを処理する: 形式変換エクスポートモーダルで選択した設定の変換結果をクリップボードへコピーする
+handleCopyConvertedExport :: ClientEnv -> Effect () () ClientState ClientAction
+handleCopyConvertedExport env = do
+    st <- get
+    case st.selectedDocument of
+        Nothing -> pure ()
+        Just _  -> do
+            let spec :: ExportSpec
+                spec = buildConvertedExportSpec st.draft.titleInput st.draft.body st.draft.format st.exportOptions
+            modify (\ s -> s { exportModalOpen = False })
+            io (ConvertedExportCopied st.authSessionSeq <$> env.fileTransfer.copyText spec.content)
+
+-- | 'ConvertedExportCopied' アクションを処理する: 形式変換結果のクリップボードコピー完了結果受信 (認証世代番号, 成否)
+handleConvertedExportCopied :: ClientEnv -> Int -> Either Text () -> Effect () () ClientState ClientAction
+handleConvertedExportCopied env seqNo eRes = do
+    st <- get
+    when (seqNo == st.authSessionSeq) $ case eRes of
+        Right () ->
+            modify $ \ s -> setAutoDismissNotice env.messages.noticeConvertedExportCopied s
+                { lastError = Nothing
+                }
+        Left errTxt ->
+            modify (\ s -> s { lastError = Just (env.messages.errCopyFailedPrefix <> errTxt) })
+
+-- | 'ExportFinished' アクションを処理する: エクスポート処理の結果受信 (ファイル名, 成否)
+handleExportFinished :: ClientEnv -> Text -> Either Text () -> Effect () () ClientState ClientAction
+handleExportFinished env fileName eRes = case eRes of
+    Right () ->
+        modify $ \ s -> setAutoDismissNotice (env.messages.noticeExportedPrefix <> fileName) s
+            { lastError = Nothing
+            }
+    Left errMsg ->
+        modify $ \ s -> s
+            { lastError = Just (env.messages.errExportFailedPrefix <> " (" <> errMsg <> ")")
+            }
+
+-- | 'RequestImportDocument' アクションを処理する: ローカルファイルからのインポート開始要求 (未保存変更があれば確認ダイアログ)
+handleRequestImportDocument :: ClientEnv -> Effect () () ClientState ClientAction
+handleRequestImportDocument env = do
+    st <- get
+    if isNothing (currentUserProfile st) || st.isImportingDocument || st.isCreatingDocument
+        then pure ()
+        else if isCurrentDocumentDirty st
+            then modify (\ s -> s { pendingNavigation = Just NavImportDocument })
+            else do
+                modify (\ s -> s { pendingImportDiscardDocId = Nothing })
+                executeNavigation env NavImportDocument
+
+-- | 'ImportFilePicked' アクションを処理する: ファイル選択ダイアログからの読み込み結果受信
+handleImportFilePicked :: ClientEnv -> FilePickResult -> Effect () () ClientState ClientAction
+handleImportFilePicked env pickRes = case pickRes of
+    FilePickCancelled ->
+        modify (\ s -> s { pendingImportDiscardDocId = Nothing })
+    FilePickError err ->
+        modify (\ s -> s { pendingImportDiscardDocId = Nothing, lastError = Just (formatFileImportError env.messages err) })
+    FilePickSelectedMany importedFiles readErrors -> do
+        st <- get
+        let fromTrash :: Bool
+            fromTrash = st.filterState.status == StatusTrashed
+
+            targetFolder :: Maybe FolderPath
+            targetFolder = if fromTrash then Nothing else selectedFolderPath st.filterState
+
+            targetTags :: TagSet
+            targetTags =
+                if fromTrash
+                    then emptyTagSet
+                    else case st.filterState.selectedTag of
+                        Nothing -> emptyTagSet
+                        Just t  -> fromRight emptyTagSet (mkTagSetFromTexts [toText t])
+
+            seqNo :: Int
+            seqNo = st.authSessionSeq
+        case currentAuthSession st of
+            Just session
+                | st.networkStatus == NetworkOnline
+                    && not st.isImportingDocument
+                    && not st.isCreatingDocument -> do
+                    modify $ \ s -> s
+                        { isImportingDocument          = True
+                        , pendingListReloadAfterImport = fromTrash
+                        , lastError                    = Nothing
+                        , statusNotice                 = Nothing
+                        }
+                    withAuthedApi env $ \ api -> MultiImportFinished seqNo <$>
+                        runMultiImport env.messages api session.csrfToken targetFolder targetTags importedFiles readErrors
+            _ | Just uid <- currentUserId st
+              , not st.isImportingDocument
+              , not st.isCreatingDocument ->
+                runOfflineLocalImport env uid seqNo fromTrash targetFolder targetTags importedFiles (map (formatFileImportError env.messages) readErrors)
+            _ -> modify (\ s -> s { pendingImportDiscardDocId = Nothing })
+    FilePickSelected imported -> do
+        st <- get
+        let fromTrash :: Bool
+            fromTrash = st.filterState.status == StatusTrashed
+
+            targetFolder :: Maybe FolderPath
+            targetFolder = if fromTrash then Nothing else selectedFolderPath st.filterState
+
+            targetTags :: TagSet
+            targetTags =
+                if fromTrash
+                    then emptyTagSet
+                    else case st.filterState.selectedTag of
+                        Nothing -> emptyTagSet
+                        Just t  -> fromRight emptyTagSet (mkTagSetFromTexts [toText t])
+        case currentAuthSession st of
+            Just session
+                | st.networkStatus == NetworkOnline
+                    && not st.isImportingDocument
+                    && not st.isCreatingDocument ->
+                    case prepareImportedDocumentRequest imported targetFolder targetTags of
+                        Left err ->
+                            modify (\ s -> s { pendingImportDiscardDocId = Nothing, lastError = Just (formatFileImportError env.messages err) })
+                        Right createReq -> do
+                            modify $ \ s -> s
+                                { isImportingDocument          = True
+                                , pendingListReloadAfterImport = fromTrash
+                                , lastError                    = Nothing
+                                , statusNotice                 = Nothing
+                                }
+                            withAuthedApi env (\ api -> DocumentImported st.authSessionSeq imported.fileName <$> createDocument api session.csrfToken createReq)
+            _ | Just uid <- currentUserId st
+              , not st.isImportingDocument
+              , not st.isCreatingDocument ->
+                runOfflineLocalImport env uid st.authSessionSeq fromTrash targetFolder targetTags [imported] []
+            _ -> modify (\ s -> s { pendingImportDiscardDocId = Nothing })
+
+-- | 'OfflineImportCreated' アクションを処理する: オフラインインポート (@local-*@) の作成・永続化完了応答 (認証世代, 作成レコード群, 失敗件数, 先頭エラー)
+handleOfflineImportCreated ::
+       ClientEnv
+    -> Int
+    -> [(Document, PendingSyncSave, CachedDocument)]
+    -> Int
+    -> Maybe Text
+    -> Effect () () ClientState ClientAction
+handleOfflineImportCreated env seqNo createdTuples failCount mFirstErr = do
+    stBefore <- get
+    when (seqNo == stBefore.authSessionSeq && isJust (currentUserProfile stBefore)) $ do
+        let okCount :: Int
+            okCount = length createdTuples
+
+            mDiscardOldId :: Maybe DocumentId
+            mDiscardOldId = if okCount > 0 then stBefore.pendingImportDiscardDocId else Nothing
+
+            mLastDoc :: Maybe Document
+            mLastDoc = case reverse createdTuples of
+                ((d, _, _) : _) -> Just d
+                []              -> Nothing
+
+            failSuffix :: Text
+            failSuffix
+                | failCount == 0 = ""
+                | otherwise =
+                    env.messages.noticeBulkFailCountPrefix
+                        <> Txt.pack (show failCount)
+                        <> env.messages.noticeBulkFailCountSuffix
+                        <> maybe "" (": " <>) mFirstErr
+                        <> env.messages.noticeBulkFailDetailClose
+
+            summaryNotice :: Maybe (NoticePersistence, Text)
+            summaryNotice
+                | okCount == 0 = Nothing
+                | otherwise =
+                    let persist :: NoticePersistence
+                        persist = if failCount > 0 then NoticeSticky else NoticeAutoDismiss
+                    in  Just (persist, Txt.pack (show okCount) <> env.messages.noticeMultiImportSuffix <> failSuffix)
+
+            summaryErr :: Maybe Text
+            summaryErr
+                | okCount > 0 || failCount == 0 = Nothing
+                | otherwise = Just $ case mFirstErr of
+                    Just detail -> detail
+                    Nothing     -> env.messages.errImportFailedPrefix <> " (" <> Txt.pack (show failCount) <> ")"
+        modify $ \ s ->
+            let withSelected :: ClientState
+                withSelected = case mLastDoc of
+                    Just doc -> applyDocumentCreated env.messages (Right doc) s
+                    Nothing  -> s
+
+                withCaches :: ClientState
+                withCaches = foldl'
+                    (\ acc (_, ps, cd) ->
+                        let accLru :: ClientState
+                            accLru = insertCachedDocWithLru cd acc
+                        in  accLru { pendingSaves = enqueuePendingSave ps accLru.pendingSaves }
+                    )
+                    withSelected
+                    createdTuples
+
+                nextFilter :: FilterState
+                nextFilter =
+                    if stBefore.pendingListReloadAfterImport && okCount > 0
+                        then defaultFilterState
+                        else withCaches.filterState
+
+                base :: ClientState
+                base = withCaches
+                    { isImportingDocument          = False
+                    , pendingListReloadAfterImport = False
+                    , pendingImportDiscardDocId    = Nothing
+                    , storedDrafts                 = maybe withCaches.storedDrafts (`Map.delete` withCaches.storedDrafts) mDiscardOldId
+                    , filterState                  = nextFilter
+                    , pendingOfflineWrites         = withCaches.pendingOfflineWrites + okCount
+                    , lastError                    = summaryErr
+                    }
+                    & setMaybeNotice summaryNotice
+            in  case currentUserId base of
+                    Just uid | okCount > 0 ->
+                        let (cachedTags, _) = collectCachedTagsAndFolders uid base.cachedDocSummaries
+                            cachedFolderRes :: FolderListResponse
+                            cachedFolderRes = collectFolderListFromSummaries uid base.filterState.status base.cachedDocSummaries
+                            activeSummaries :: [DocumentSummary]
+                            activeSummaries = filterOfflineSummariesForState uid base
+                        in  base
+                                { availableTags         = cachedTags
+                                , availableFolders      = cachedFolderRes.folders
+                                , folderCountsResponse  = cachedFolderRes
+                                , documentSummaries     = if base.isServingOfflineCache || base.networkStatus == NetworkOffline then activeSummaries else base.documentSummaries
+                                , totalDocuments        = if base.isServingOfflineCache || base.networkStatus == NetworkOffline then length activeSummaries else base.totalDocuments
+                                , isServingOfflineCache = base.isServingOfflineCache || base.networkStatus == NetworkOffline || isNothing (currentAuthSession base)
+                                }
+                    _ -> base
+        for_ (currentUserId stBefore) $ \ uid ->
+            for_ mDiscardOldId (io_ . env.draftStorage.deleteStoredDraft uid)
+        for_ createdTuples $ \ (doc, ps, cd) ->
+            io $ do
+                eCache <- env.offlineStore.putCachedDocument cd
+                eWrite <- env.offlineStore.putPendingSave ps
+                when (isRight eWrite) (env.offlineStore.broadcastTabEvent (TabPendingUpdated ps.ownerId))
+                pure (OfflineWriteChecked seqNo (Just doc.id) (eWrite >> eCache))
+        for_ mLastDoc $ \ doc -> do
+            modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+            syncBrowserUrl env HistoryPush (RouteDocument doc.id)
+            syncEditorFromCurrentState env False
+            io_ (env.sendEditorCmd CmdFocus)
+
+-- | 'DocumentImported' アクションを処理する: インポートに伴う @POST /api/documents@ の結果受信 (認証セッション世代番号, 元ファイル名, 結果)
+handleDocumentImported ::
+       ClientEnv
+    -> Int
+    -> Text
+    -> Either ApiClientError Document
+    -> Effect () () ClientState ClientAction
+handleDocumentImported env seqNo fileName eDoc =
+    guardAuthResponse env seqNo eDoc $ do
+        stBefore <- get
+        let shouldReloadList :: Bool
+            shouldReloadList = stBefore.pendingListReloadAfterImport
+
+            mDiscardOldId :: Maybe DocumentId
+            mDiscardOldId = case eDoc of
+                Right _ -> stBefore.pendingImportDiscardDocId
+                Left _  -> Nothing
+        modify $ \ s ->
+            let base :: ClientState
+                base = (applyDocumentCreated env.messages eDoc s)
+                    { isImportingDocument          = False
+                    , pendingListReloadAfterImport = False
+                    , pendingImportDiscardDocId    = Nothing
+                    , storedDrafts                 = maybe s.storedDrafts (`Map.delete` s.storedDrafts) mDiscardOldId
+                    }
+            in  case eDoc of
+                    Right _ -> setAutoDismissNotice (env.messages.noticeImportedPrefix <> fileName) base
+                        { filterState = if shouldReloadList then defaultFilterState else base.filterState
+                        }
+                    Left _ -> base
+        for_ (currentUserId stBefore) $ \ uid ->
+            for_ mDiscardOldId (io_ . env.draftStorage.deleteStoredDraft uid)
+        syncEditorFromCurrentState env False
+        case eDoc of
+            Right doc -> do
+                modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                cacheDocumentLocally env doc
+                syncBrowserUrl env HistoryPush (RouteDocument doc.id)
+                when shouldReloadList (reloadDocumentsForCurrentFilter env)
+                reloadTagsAndFolders env
+                io_ (env.sendEditorCmd CmdFocus)
+            Left _ -> pure ()
+
+runOfflineLocalImport ::
+       ClientEnv
+    -> UserId
+    -> Int
+    -> Bool
+    -> Maybe FolderPath
+    -> TagSet
+    -> [ImportedFile]
+    -> [Text]
+    -> Effect () () ClientState ClientAction
+runOfflineLocalImport env uid seqNo fromTrash targetFolder targetTags importedFiles readErrors = do
+    st <- get
+    let startSeq :: Int
+        startSeq = st.localDocSeq
+
+        fileCount :: Int
+        fileCount = length importedFiles
+    modify $ \ s -> s
+        { isImportingDocument          = True
+        , pendingListReloadAfterImport = fromTrash
+        , localDocSeq                  = startSeq + fileCount
+        , lastError                    = Nothing
+        , statusNotice                 = Nothing
+        }
+    io $ do
+        now <- env.getCurrentUtcTime
+        let stepFile ::
+                   (Int, [(Document, PendingSyncSave, CachedDocument)], Int, Maybe Text)
+                -> ImportedFile
+                -> (Int, [(Document, PendingSyncSave, CachedDocument)], Int, Maybe Text)
+            stepFile (seqIdx, accDocs, accFail, accErr) imported =
+                case prepareImportedDocumentRequest imported targetFolder targetTags of
+                    Left importErr ->
+                        let msg :: Text
+                            msg = formatFileImportError env.messages importErr
+                        in  (seqIdx + 1, accDocs, accFail + 1, accErr <|> Just msg)
+                    Right createReq ->
+                        case mkLocalDocumentId now seqIdx of
+                            Left _ ->
+                                (seqIdx + 1, accDocs, accFail + 1, accErr <|> Just env.messages.errImportFailedPrefix)
+                            Right localId ->
+                                let localDoc :: Document
+                                    localDoc = Document
+                                        { id        = localId
+                                        , title     = createReq.title
+                                        , body      = createReq.body
+                                        , format    = createReq.format
+                                        , folder    = createReq.folder
+                                        , tags      = createReq.tags
+                                        , isPinned  = False
+                                        , revision  = initialRevisionNumber
+                                        , createdAt = now
+                                        , updatedAt = now
+                                        , deletedAt = Nothing
+                                        }
+
+                                    pendingItem :: PendingSyncSave
+                                    pendingItem = PendingSyncSave
+                                        { docId         = localId
+                                        , ownerId       = uid
+                                        , title         = createReq.title
+                                        , body          = createReq.body
+                                        , format        = createReq.format
+                                        , folder        = createReq.folder
+                                        , tags          = createReq.tags
+                                        , isPinned      = Nothing
+                                        , baseRevision  = initialRevisionNumber
+                                        , baseUpdatedAt = Just now
+                                        , baseMetadata  = Just (BaseMetadataSnapshot createReq.folder createReq.tags (Just False))
+                                        , isLocalCreate = True
+                                        , queuedAt      = now
+                                        }
+
+                                    cachedRec :: CachedDocument
+                                    cachedRec = CachedDocument
+                                        { ownerId  = uid
+                                        , document = localDoc
+                                        , cachedAt = now
+                                        }
+                                in  (seqIdx + 1, (localDoc, pendingItem, cachedRec) : accDocs, accFail, accErr)
+
+            initReadErr :: Maybe Text
+            initReadErr = case readErrors of
+                (e : _) -> Just e
+                []      -> Nothing
+
+            (_, createdTuplesRev, totalFails, mFirstErr) =
+                foldl' stepFile (startSeq + 1, [], length readErrors, initReadErr) importedFiles
+        pure (OfflineImportCreated seqNo (reverse createdTuplesRev) totalFails mFirstErr)
+
+startBulkExportBodyFetch :: ClientEnv -> Int -> Int -> [DocumentSummary] -> Effect () () ClientState ClientAction
+startBulkExportBodyFetch env seqNo exportSeq summaries = do
+    st <- get
+    let deduped :: [DocumentSummary]
+        deduped = go Set.empty summaries
+          where
+            go :: Set DocumentId -> [DocumentSummary] -> [DocumentSummary]
+            go _ [] = []
+            go seen (x : xs)
+                | Set.member x.id seen = go seen xs
+                | otherwise            = x : go (Set.insert x.id seen) xs
+
+        seenServerIds :: Set DocumentId
+        seenServerIds = Set.fromList (map (.id) deduped)
+
+        localOnlyPending :: [PendingSyncSave]
+        localOnlyPending = case currentUserId st of
+            Nothing  -> []
+            Just uid ->
+                [ ps
+                | ps <- Map.elems st.pendingSaves
+                , ps.ownerId == uid
+                , not (Set.member ps.docId seenServerIds)
+                ]
+
+        totalCnt :: Int
+        totalCnt = length deduped + length localOnlyPending
+    if totalCnt == 0
+        then io (pure (BulkExportFinished seqNo (Right (Right 0))))
+        else do
+            modify (\ s -> s { bulkExportProgress = Just (0, totalCnt) })
+            io $ do
+                now <- env.getCurrentUtcTime
+                eHandle <- env.fileTransfer.beginBulkExport now
+                pure (BulkExportStreamStarted seqNo exportSeq deduped localOnlyPending eHandle)
+
+stepBulkExportBodyFetch ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> [DocumentSummary]
+    -> [PendingSyncSave]
+    -> Effect () () ClientState ClientAction
+stepBulkExportBodyFetch env seqNo exportSeq handle doneCnt totalCnt remaining localOnlyPending = do
+    st <- get
+    when (st.isBulkExporting && st.bulkExportSeq == exportSeq) $
+        case remaining of
+            [] -> do
+                modify (\ s -> s { bulkExportProgress = Just (totalCnt, totalCnt) })
+                io $ do
+                    eRest <- appendPendingDocs handle localOnlyPending
+                    case eRest of
+                        Left err -> do
+                            env.fileTransfer.abortBulkExport handle
+                            pure (BulkExportFinished seqNo (Right (Left err)))
+                        Right () -> do
+                            eFinish <- env.fileTransfer.finishBulkExport handle totalCnt
+                            pure $ BulkExportFinished seqNo $ Right $ case eFinish of
+                                Left err -> Left err
+                                Right () -> Right totalCnt
+            (summary : rest) -> do
+                modify (\ s -> s { bulkExportProgress = Just (doneCnt, totalCnt) })
+                let uidMay :: Maybe UserId
+                    uidMay = currentUserId st
+
+                    mPending :: Maybe PendingSyncSave
+                    mPending = uidMay >>= \ uid -> findOwnedPendingSave uid summary.id st.pendingSaves
+                case Map.lookup summary.id st.cachedDocuments of
+                    Just cd
+                        | cd.document.revision == summary.revision
+                            && cd.document.updatedAt == summary.updatedAt
+                            && cd.document.deletedAt == summary.deletedAt ->
+                            let effectiveDoc :: Document
+                                effectiveDoc = maybe cd.document (`overlayPendingSaveOnDocument` cd.document) mPending
+                            in  io (BulkExportDocAppended seqNo exportSeq handle (doneCnt + 1) totalCnt rest localOnlyPending <$> env.fileTransfer.appendBulkExportDoc handle effectiveDoc)
+                    _ ->
+                        withAuthedApi env (\ api -> BulkExportDocLoaded seqNo exportSeq handle doneCnt totalCnt rest localOnlyPending <$> getDocument api summary.id)
+  where
+    appendPendingDocs :: Int -> [PendingSyncSave] -> IO (Either Text ())
+    appendPendingDocs _ [] = pure (Right ())
+    appendPendingDocs h (ps : pss) = do
+        eRes <- env.fileTransfer.appendBulkExportDoc h (pendingSaveToDocument ps)
+        case eRes of
+            Left err -> pure (Left err)
+            Right () -> appendPendingDocs h pss
+
+stepOfflineBulkExport ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> [DocumentId]
+    -> [PendingSyncSave]
+    -> Effect () () ClientState ClientAction
+stepOfflineBulkExport env seqNo exportSeq handle doneCnt totalCnt remaining localOnlyPending = do
+    st <- get
+    when (st.isBulkExporting && st.bulkExportSeq == exportSeq) $
+        case remaining of
+            [] -> do
+                modify (\ s -> s { bulkExportProgress = Just (totalCnt, totalCnt) })
+                io $ do
+                    eRest <- appendPendingDocs handle localOnlyPending
+                    case eRest of
+                        Left err -> do
+                            env.fileTransfer.abortBulkExport handle
+                            pure (BulkExportFinished seqNo (Right (Left err)))
+                        Right () -> do
+                            eFinish <- env.fileTransfer.finishBulkExport handle totalCnt
+                            pure $ BulkExportFinished seqNo $ Right $ case eFinish of
+                                Left err -> Left err
+                                Right () -> Right totalCnt
+            (targetId : rest) -> do
+                modify (\ s -> s { bulkExportProgress = Just (doneCnt, totalCnt) })
+                let uidMay :: Maybe UserId
+                    uidMay = currentUserId st
+
+                    mPending :: Maybe PendingSyncSave
+                    mPending = uidMay >>= \ uid -> findOwnedPendingSave uid targetId st.pendingSaves
+                case (uidMay, Map.lookup targetId st.cachedDocuments) of
+                    (Just uid, Just cd) | cd.ownerId == uid && not (isTrashed cd.document) ->
+                        let effectiveDoc :: Document
+                            effectiveDoc = maybe cd.document (`overlayPendingSaveOnDocument` cd.document) mPending
+                        in  io (OfflineBulkExportDocAppended seqNo exportSeq handle (doneCnt + 1) totalCnt rest localOnlyPending <$> env.fileTransfer.appendBulkExportDoc handle effectiveDoc)
+                    (Just uid, _) ->
+                        io (OfflineBulkExportDocLoaded seqNo exportSeq handle doneCnt totalCnt targetId rest localOnlyPending <$> env.offlineStore.getCachedDocument uid targetId)
+                    (Nothing, _) ->
+                        io_ (env.fileTransfer.abortBulkExport handle)
+  where
+    appendPendingDocs :: Int -> [PendingSyncSave] -> IO (Either Text ())
+    appendPendingDocs _ [] = pure (Right ())
+    appendPendingDocs h (ps : pss) = do
+        eRes <- env.fileTransfer.appendBulkExportDoc h (pendingSaveToDocument ps)
+        case eRes of
+            Left err -> pure (Left err)
+            Right () -> appendPendingDocs h pss
+
+buildZipListQuery :: ZipExportScope -> FilterState -> ListOffset -> DocumentListQuery
+buildZipListQuery ZipScopeAllActive _ off = defaultDocumentListQuery
+    { status = StatusActive
+    , limit  = fromRight defaultListLimitValue (mkListLimit 100)
+    , offset = off
+    }
+buildZipListQuery ZipScopeCurrentFilter flt off =
+    let baseQuery :: DocumentListQuery
+        baseQuery = case buildListQueryFromFilter (setFilterStatus StatusActive flt) of
+            Right q -> q
+            Left _  -> defaultDocumentListQuery
+    in  baseQuery
+            { status = StatusActive
+            , limit  = fromRight defaultListLimitValue (mkListLimit 100)
+            , offset = off
+            }
+
+filterPendingSavesForZipScope :: UserId -> ZipExportScope -> FilterState -> [PendingSyncSave] -> [PendingSyncSave]
+filterPendingSavesForZipScope _ ZipScopeAllActive _ pss = pss
+filterPendingSavesForZipScope uid ZipScopeCurrentFilter flt pss =
+    let folderFlt :: FolderFilter
+        folderFlt = filterStateToFolderFilter flt
+
+        matchedIds :: Set DocumentId
+        matchedIds = Set.fromList $ map (.id) $ filterCachedDocumentsWithFilter
+            uid
+            StatusActive
+            flt.searchInput
+            flt.selectedTag
+            folderFlt
+            flt.sortOrder
+            [ CachedDocument uid (pendingSaveToDocument ps) ps.queuedAt | ps <- pss ]
+    in  filter (\ ps -> Set.member ps.docId matchedIds) pss
+
+selectOfflineZipTargets ::
+       UserId
+    -> ZipExportScope
+    -> Maybe (Set DocumentId)
+    -> ClientState
+    -> [CachedDocumentSummary]
+    -> ([DocumentId], [PendingSyncSave], [Maybe FolderPath])
+selectOfflineZipTargets uid effectiveScope mBodyMatchIds st storedSummaries =
+    let memActive :: Map DocumentId Document
+        memActive = Map.fromList
+            [ (cd.document.id, effectiveDoc)
+            | cd <- Map.elems st.cachedDocuments
+            , cd.ownerId == uid
+            , not (isTrashed cd.document)
+            , let effectiveDoc = case findOwnedPendingSave uid cd.document.id st.pendingSaves of
+                      Just ps -> overlayPendingSaveOnDocument ps cd.document
+                      Nothing -> cd.document
+            ]
+
+        storedActive :: Map DocumentId DocumentSummary
+        storedActive = Map.fromList
+            [ (cs.summary.id, effectiveSummary)
+            | cs <- storedSummaries
+            , cs.ownerId == uid
+            , not (isSummaryTrashed cs.summary)
+            , let effectiveSummary = case findOwnedPendingSave uid cs.summary.id st.pendingSaves of
+                      Just ps ->
+                          DocumentSummary
+                              { id        = cs.summary.id
+                              , title     = ps.title
+                              , format    = ps.format
+                              , folder    = ps.folder
+                              , tags      = ps.tags
+                              , isPinned  = fromMaybe cs.summary.isPinned ps.isPinned
+                              , revision  = cs.summary.revision
+                              , createdAt = cs.summary.createdAt
+                              , updatedAt = ps.queuedAt
+                              , deletedAt = cs.summary.deletedAt
+                              }
+                      Nothing -> cs.summary
+            ]
+
+        allCachedIdSet :: Set DocumentId
+        allCachedIdSet = Set.union (Map.keysSet memActive) (Map.keysSet storedActive)
+
+        rawLocalOnly :: [PendingSyncSave]
+        rawLocalOnly =
+            [ ps
+            | ps <- Map.elems st.pendingSaves
+            , ps.ownerId == uid
+            , not (Set.member ps.docId allCachedIdSet)
+            ]
+
+        (selectedCachedIds, selectedLocalOnly) = case effectiveScope of
+            ZipScopeAllActive ->
+                (Set.toList allCachedIdSet, rawLocalOnly)
+            ZipScopeCurrentFilter ->
+                let folderFlt :: FolderFilter
+                    folderFlt = filterStateToFolderFilter st.filterState
+
+                    memMatched :: [DocumentSummary]
+                    memMatched = filterCachedDocumentsWithFilter
+                        uid
+                        StatusActive
+                        st.filterState.searchInput
+                        st.filterState.selectedTag
+                        folderFlt
+                        st.filterState.sortOrder
+                        [ CachedDocument uid doc doc.updatedAt | doc <- Map.elems memActive ]
+
+                    summaryOnly :: [CachedDocumentSummary]
+                    summaryOnly =
+                        [ CachedDocumentSummary uid sm sm.updatedAt
+                        | (did, sm) <- Map.toList storedActive
+                        , not (Map.member did memActive)
+                        ]
+
+                    metaMatched :: [DocumentSummary]
+                    metaMatched = filterCachedSummariesWithFilter
+                        uid
+                        StatusActive
+                        st.filterState.searchInput
+                        st.filterState.selectedTag
+                        folderFlt
+                        st.filterState.sortOrder
+                        summaryOnly
+
+                    -- IndexedDB 本文検索で一致したサマリもフォルダ・タグ条件を満たす限り対象へ含める
+                    bodyOnlyMatched :: [DocumentSummary]
+                    bodyOnlyMatched = case mBodyMatchIds of
+                        Nothing -> []
+                        Just bodyIdSet ->
+                            let bodySummaries :: [CachedDocumentSummary]
+                                bodySummaries =
+                                    [ cs
+                                    | cs <- summaryOnly
+                                    , Set.member cs.summary.id bodyIdSet
+                                    ]
+                            in  filterCachedSummariesWithFilter
+                                    uid
+                                    StatusActive
+                                    ""
+                                    st.filterState.selectedTag
+                                    folderFlt
+                                    st.filterState.sortOrder
+                                    bodySummaries
+
+                    matchedCachedIdSet :: Set DocumentId
+                    matchedCachedIdSet = Set.fromList (map (.id) (memMatched <> metaMatched <> bodyOnlyMatched))
+                in  (Set.toList matchedCachedIdSet, filterPendingSavesForZipScope uid ZipScopeCurrentFilter st.filterState rawLocalOnly)
+
+        cachedFolders :: [Maybe FolderPath]
+        cachedFolders =
+            [ case Map.lookup did memActive of
+                Just d  -> d.folder
+                Nothing -> Map.lookup did storedActive >>= (.folder)
+            | did <- selectedCachedIds
+            ]
+
+        localFolders :: [Maybe FolderPath]
+        localFolders = map (.folder) selectedLocalOnly
+    in  (selectedCachedIds, selectedLocalOnly, cachedFolders <> localFolders)
+
+startZipExportBodyFetch ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> ZipExportScope
+    -> [DocumentSummary]
+    -> Effect () () ClientState ClientAction
+startZipExportBodyFetch env seqNo zipSeq effectiveScope summaries = do
+    st <- get
+    let deduped :: [DocumentSummary]
+        deduped = go Set.empty summaries
+          where
+            go :: Set DocumentId -> [DocumentSummary] -> [DocumentSummary]
+            go _ [] = []
+            go seen (x : xs)
+                | Set.member x.id seen = go seen xs
+                | otherwise            = x : go (Set.insert x.id seen) xs
+
+        seenServerIds :: Set DocumentId
+        seenServerIds = Set.fromList (map (.id) deduped)
+
+        localOnlyPending :: [PendingSyncSave]
+        localOnlyPending = case currentUserId st of
+            Nothing  -> []
+            Just uid ->
+                let rawLocal :: [PendingSyncSave]
+                    rawLocal =
+                        [ ps
+                        | ps <- Map.elems st.pendingSaves
+                        , ps.ownerId == uid
+                        , not (Set.member ps.docId seenServerIds)
+                        ]
+                in  filterPendingSavesForZipScope uid effectiveScope st.filterState rawLocal
+
+        totalCnt :: Int
+        totalCnt = length deduped + length localOnlyPending
+    if totalCnt == 0
+        then io (pure (ZipExportFinished seqNo zipSeq (Right (Right 0))))
+        else do
+            let effectiveSummaryFolders :: [Maybe FolderPath]
+                effectiveSummaryFolders =
+                    [ case currentUserId st >>= \ uid -> findOwnedPendingSave uid sm.id st.pendingSaves of
+                        Just ps -> ps.folder
+                        Nothing -> sm.folder
+                    | sm <- deduped
+                    ]
+
+                usedSeed :: Set Text
+                usedSeed = collectZipDirectoryPaths (effectiveSummaryFolders <> map (.folder) localOnlyPending)
+            modify (\ s -> s { backupZip = s.backupZip { zipExportProgress = Just (0, totalCnt) } })
+            io $ do
+                now <- env.getCurrentUtcTime
+                eHandle <- env.fileTransfer.beginZipExport now
+                pure (ZipExportStreamStarted seqNo zipSeq deduped localOnlyPending usedSeed eHandle)
+
+stepZipExportBodyFetch ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Set Text
+    -> [DocumentSummary]
+    -> [PendingSyncSave]
+    -> Effect () () ClientState ClientAction
+stepZipExportBodyFetch env seqNo zipSeq handle doneCnt totalCnt usedPaths remaining localOnlyPending = do
+    st <- get
+    when (st.backupZip.isZipExporting && st.backupZip.zipExportSeq == zipSeq) $
+        case remaining of
+            [] -> do
+                modify (\ s -> s { backupZip = s.backupZip { zipExportProgress = Just (totalCnt, totalCnt) } })
+                io $ do
+                    eRest <- appendPendingZipDocs env handle usedPaths localOnlyPending
+                    case eRest of
+                        Left err -> do
+                            env.fileTransfer.abortZipExport handle
+                            pure (ZipExportFinished seqNo zipSeq (Right (Left err)))
+                        Right () -> do
+                            eFinish <- env.fileTransfer.finishZipExport handle
+                            pure $ ZipExportFinished seqNo zipSeq $ Right $ case eFinish of
+                                Left err -> Left err
+                                Right () -> Right totalCnt
+            (summary : rest) -> do
+                modify (\ s -> s { backupZip = s.backupZip { zipExportProgress = Just (doneCnt, totalCnt) } })
+                let uidMay :: Maybe UserId
+                    uidMay = currentUserId st
+
+                    mPending :: Maybe PendingSyncSave
+                    mPending = uidMay >>= \ uid -> findOwnedPendingSave uid summary.id st.pendingSaves
+                case Map.lookup summary.id st.cachedDocuments of
+                    Just cd
+                        | Just cd.ownerId == uidMay
+                            && cd.document.revision == summary.revision
+                            && cd.document.updatedAt == summary.updatedAt
+                            && cd.document.deletedAt == summary.deletedAt ->
+                            let pinSyncedDoc :: Document
+                                pinSyncedDoc = Document
+                                    { id        = cd.document.id
+                                    , title     = cd.document.title
+                                    , body      = cd.document.body
+                                    , format    = cd.document.format
+                                    , folder    = cd.document.folder
+                                    , tags      = cd.document.tags
+                                    , isPinned  = summary.isPinned
+                                    , revision  = cd.document.revision
+                                    , createdAt = cd.document.createdAt
+                                    , updatedAt = cd.document.updatedAt
+                                    , deletedAt = cd.document.deletedAt
+                                    }
+
+                                effectiveDoc :: Document
+                                effectiveDoc = maybe pinSyncedDoc (`overlayPendingSaveOnDocument` pinSyncedDoc) mPending
+
+                                (entrySpec, nextUsed) = prepareZipEntry usedPaths effectiveDoc
+                            in  io (ZipExportDocAppended seqNo zipSeq handle (doneCnt + 1) totalCnt nextUsed rest localOnlyPending <$> env.fileTransfer.appendZipExportEntry handle entrySpec)
+                    _ ->
+                        withAuthedApi env (\ api -> ZipExportDocLoaded seqNo zipSeq handle doneCnt totalCnt usedPaths rest localOnlyPending <$> getDocument api summary.id)
+
+stepOfflineZipExport ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Set Text
+    -> [DocumentId]
+    -> [PendingSyncSave]
+    -> Effect () () ClientState ClientAction
+stepOfflineZipExport env seqNo zipSeq handle doneCnt totalCnt usedPaths remaining localOnlyPending = do
+    st <- get
+    when (st.backupZip.isZipExporting && st.backupZip.zipExportSeq == zipSeq) $
+        case remaining of
+            [] ->
+                if totalCnt == 0
+                    then do
+                        io_ (env.fileTransfer.abortZipExport handle)
+                        io (pure (ZipExportFinished seqNo zipSeq (Right (Right 0))))
+                    else do
+                        modify (\ s -> s { backupZip = s.backupZip { zipExportProgress = Just (totalCnt, totalCnt) } })
+                        io $ do
+                            eRest <- appendPendingZipDocs env handle usedPaths localOnlyPending
+                            case eRest of
+                                Left err -> do
+                                    env.fileTransfer.abortZipExport handle
+                                    pure (ZipExportFinished seqNo zipSeq (Right (Left err)))
+                                Right () -> do
+                                    eFinish <- env.fileTransfer.finishZipExport handle
+                                    pure $ ZipExportFinished seqNo zipSeq $ Right $ case eFinish of
+                                        Left err -> Left err
+                                        Right () -> Right totalCnt
+            (targetId : rest) -> do
+                modify (\ s -> s { backupZip = s.backupZip { zipExportProgress = Just (doneCnt, totalCnt) } })
+                let uidMay :: Maybe UserId
+                    uidMay = currentUserId st
+
+                    mPending :: Maybe PendingSyncSave
+                    mPending = uidMay >>= \ uid -> findOwnedPendingSave uid targetId st.pendingSaves
+                case (uidMay, Map.lookup targetId st.cachedDocuments) of
+                    (Just uid, Just cd) | cd.ownerId == uid && not (isTrashed cd.document) ->
+                        let effectiveDoc :: Document
+                            effectiveDoc = maybe cd.document (`overlayPendingSaveOnDocument` cd.document) mPending
+
+                            (entrySpec, nextUsed) = prepareZipEntry usedPaths effectiveDoc
+                        in  io (OfflineZipExportDocAppended seqNo zipSeq handle (doneCnt + 1) totalCnt nextUsed rest localOnlyPending <$> env.fileTransfer.appendZipExportEntry handle entrySpec)
+                    (Just uid, _) ->
+                        io (OfflineZipExportDocLoaded seqNo zipSeq handle doneCnt totalCnt usedPaths targetId rest localOnlyPending <$> env.offlineStore.getCachedDocument uid targetId)
+                    (Nothing, _) ->
+                        io_ (env.fileTransfer.abortZipExport handle)
+
+appendPendingZipDocs :: ClientEnv -> Int -> Set Text -> [PendingSyncSave] -> IO (Either Text ())
+appendPendingZipDocs _ _ _ [] = pure (Right ())
+appendPendingZipDocs env h used (ps : pss) = do
+    let (entrySpec, nextUsed) = prepareZipEntry used (pendingSaveToDocument ps)
+    eRes <- env.fileTransfer.appendZipExportEntry h entrySpec
+    case eRes of
+        Left err -> pure (Left err)
+        Right () -> appendPendingZipDocs env h nextUsed pss
+
+applyPickedBackupFile :: ClientEnv -> Int -> ImportedFile -> Effect () () ClientState ClientAction
+applyPickedBackupFile env seqNo imported =
+    case parseBackupBundleJson imported.content of
+        Left parseErr ->
+            modify $ \ s -> s
+                { backupZip = s.backupZip
+                    { selectedFileName   = Just imported.fileName
+                    , parsedBundle       = Nothing
+                    , parseError         = Just (formatBackupParseError env.messages.backupZipUi parseErr)
+                    , existingSummaries  = Nothing
+                    , isLoadingExisting  = False
+                    , restoreExistingSeq = s.backupZip.restoreExistingSeq + 1
+                    , restoreFirstError  = Nothing
+                    , restoreReport      = Nothing
+                    }
+                }
+        Right bundle -> do
+            modify $ \ s -> s
+                { backupZip = s.backupZip
+                    { selectedFileName  = Just imported.fileName
+                    , parsedBundle      = Just bundle
+                    , parseError        = Nothing
+                    , restoreFirstError = Nothing
+                    , restoreReport     = Nothing
+                    }
+                }
+            refreshBackupRestoreExistingSummaries env seqNo
+
+refreshBackupRestoreExistingSummaries :: ClientEnv -> Int -> Effect () () ClientState ClientAction
+refreshBackupRestoreExistingSummaries env seqNo = do
+    st <- get
+    let nextExistingSeq :: Int
+        nextExistingSeq = st.backupZip.restoreExistingSeq + 1
+    modify $ \ s -> s
+        { backupZip = s.backupZip
+            { existingSummaries  = Nothing
+            , isLoadingExisting  = True
+            , restoreExistingSeq = nextExistingSeq
+            }
+        }
+    case st.authState of
+        AuthAuthenticated _ | st.networkStatus == NetworkOnline ->
+            let firstQuery :: DocumentListQuery
+                firstQuery = defaultDocumentListQuery
+                    { status = StatusActive
+                    , limit  = fromRight defaultListLimitValue (mkListLimit 100)
+                    , offset = defaultListOffsetValue
+                    }
+            in  withAuthedApi env (\ api -> BackupRestoreExistingPageLoaded seqNo nextExistingSeq [] <$> listDocuments api firstQuery)
+        _ ->
+            io (BackupRestoreExistingOfflineLoaded seqNo nextExistingSeq <$> env.offlineStore.listCachedDocumentSummaries)
+
+formatBackupRestoreQuotaDetail :: ApiClientError -> Maybe Text
+formatBackupRestoreQuotaDetail (ClientApiError _ apiErr)
+    | not (Txt.null (Txt.strip apiErr.message)) = Just apiErr.message
+    | otherwise                                 = Nothing
+formatBackupRestoreQuotaDetail (ClientHttpError _ detail)
+    | not (Txt.null (Txt.strip detail)) = Just detail
+    | otherwise                         = Nothing
+formatBackupRestoreQuotaDetail _ = Nothing
+
+reconcileCancelledRestoreReport :: Int -> Int -> Maybe BackupRestoreReport -> Maybe BackupRestoreReport
+reconcileCancelledRestoreReport curRestoreSeq itemRestoreSeq mReport
+    | curRestoreSeq == itemRestoreSeq + 1
+    , Just rep <- mReport
+    , rep.wasCancelled =
+        Just BackupRestoreReport
+            { createdCount   = rep.createdCount + 1
+            , skippedCount   = rep.skippedCount
+            , failedCount    = rep.failedCount
+            , remainingCount = max 0 (rep.remainingCount - 1)
+            , stoppedByQuota = rep.stoppedByQuota
+            , wasCancelled   = rep.wasCancelled
+            , stoppedOffline = rep.stoppedOffline
+            , firstError     = rep.firstError
+            }
+    | otherwise = mReport
+
+overlayLocalPendingSummaries :: Maybe UserId -> Map DocumentId PendingSyncSave -> [DocumentSummary] -> [DocumentSummary]
+overlayLocalPendingSummaries Nothing _ baseSums = baseSums
+overlayLocalPendingSummaries (Just uid) pendingMap baseSums =
+    let baseMap :: Map DocumentId DocumentSummary
+        baseMap = Map.fromList [(sm.id, sm) | sm <- baseSums, not (isSummaryTrashed sm)]
+
+        applyPending :: Map DocumentId DocumentSummary -> PendingSyncSave -> Map DocumentId DocumentSummary
+        applyPending acc ps
+            | ps.ownerId /= uid = acc
+            | otherwise = case Map.lookup ps.docId acc of
+                Just existing -> Map.insert ps.docId
+                    DocumentSummary
+                        { id        = existing.id
+                        , title     = ps.title
+                        , format    = ps.format
+                        , folder    = ps.folder
+                        , tags      = ps.tags
+                        , isPinned  = fromMaybe existing.isPinned ps.isPinned
+                        , revision  = existing.revision
+                        , createdAt = existing.createdAt
+                        , updatedAt = ps.queuedAt
+                        , deletedAt = existing.deletedAt
+                        }
+                    acc
+                Nothing ->
+                    Map.insert ps.docId (toDocumentSummary (pendingSaveToDocument ps)) acc
+    in  Map.elems (foldl' applyPending baseMap (Map.elems pendingMap))
+
+isBackupRestoreNetworkError :: ApiClientError -> Bool
+isBackupRestoreNetworkError ClientNetworkError{} = True
+isBackupRestoreNetworkError _                    = False
+
+stepBackupRestore ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Maybe Text
+    -> [BackupDocumentEntry]
+    -> Effect () () ClientState ClientAction
+stepBackupRestore env seqNo rSeq totalCnt createdCnt skippedCnt failedCnt mFirstErr entries = do
+    st <- get
+    when (st.backupZip.isRestoring && st.backupZip.restoreSeq == rSeq) $
+        case entries of
+            [] ->
+                finishBackupRestore env BackupRestoreReport
+                    { createdCount   = createdCnt
+                    , skippedCount   = skippedCnt
+                    , failedCount    = failedCnt
+                    , remainingCount = 0
+                    , stoppedByQuota = False
+                    , wasCancelled   = False
+                    , stoppedOffline = False
+                    , firstError     = mFirstErr
+                    }
+            (entry : rest) ->
+                case st.authState of
+                    AuthAuthenticated session | st.networkStatus == NetworkOnline ->
+                        let req :: CreateDocumentRequest
+                            req = backupEntryToCreateRequest entry
+                        in  withAuthedApi env (\ api -> BackupRestoreItemCompleted seqNo rSeq totalCnt createdCnt skippedCnt failedCnt mFirstErr rest <$> createDocument api session.csrfToken req)
+                    _ -> case currentUserId st of
+                        Nothing -> pure ()
+                        Just uid -> do
+                            let nextSeq :: Int
+                                nextSeq = st.localDocSeq + 1
+                            modify (\ s -> s { localDocSeq = nextSeq })
+                            io $ do
+                                now <- env.getCurrentUtcTime
+                                case mkLocalDocumentId now nextSeq of
+                                    Left _ ->
+                                        pure (BackupRestoreOfflineItemSaved seqNo rSeq totalCnt createdCnt skippedCnt failedCnt mFirstErr rest (Left env.messages.errImportFailedPrefix))
+                                    Right localId -> do
+                                        let localDoc :: Document
+                                            localDoc = Document
+                                                { id        = localId
+                                                , title     = entry.title
+                                                , body      = entry.body
+                                                , format    = entry.format
+                                                , folder    = entry.folder
+                                                , tags      = entry.tags
+                                                , isPinned  = entry.isPinned
+                                                , revision  = initialRevisionNumber
+                                                , createdAt = now
+                                                , updatedAt = now
+                                                , deletedAt = Nothing
+                                                }
+
+                                            pendingItem :: PendingSyncSave
+                                            pendingItem = PendingSyncSave
+                                                { docId         = localId
+                                                , ownerId       = uid
+                                                , title         = entry.title
+                                                , body          = entry.body
+                                                , format        = entry.format
+                                                , folder        = entry.folder
+                                                , tags          = entry.tags
+                                                , isPinned      = Just entry.isPinned
+                                                , baseRevision  = initialRevisionNumber
+                                                , baseUpdatedAt = Just now
+                                                , baseMetadata  = Just (BaseMetadataSnapshot entry.folder entry.tags (Just entry.isPinned))
+                                                , isLocalCreate = True
+                                                , queuedAt      = now
+                                                }
+
+                                            cachedRec :: CachedDocument
+                                            cachedRec = CachedDocument
+                                                { ownerId  = uid
+                                                , document = localDoc
+                                                , cachedAt = now
+                                                }
+                                        eCache <- env.offlineStore.putCachedDocument cachedRec
+                                        eRes <- case eCache of
+                                            Left err -> pure (Left err)
+                                            Right () -> do
+                                                ePend <- env.offlineStore.putPendingSave pendingItem
+                                                case ePend of
+                                                    Left err -> do
+                                                        -- pending_saves 書込失敗時は直前の cached_docs 仮文書をロールバックして孤立文書を防ぐ
+                                                        _ <- env.offlineStore.deleteCachedDocument uid localId
+                                                        pure (Left err)
+                                                    Right () -> pure (Right (localDoc, pendingItem, cachedRec))
+                                        pure (BackupRestoreOfflineItemSaved seqNo rSeq totalCnt createdCnt skippedCnt failedCnt mFirstErr rest eRes)
+
+finishBackupRestore :: ClientEnv -> BackupRestoreReport -> Effect () () ClientState ClientAction
+finishBackupRestore env report = do
+    let bUi :: BackupZipUiMessages
+        bUi = env.messages.backupZipUi
+
+        isPartial :: Bool
+        isPartial = report.stoppedByQuota || report.stoppedOffline || report.wasCancelled || report.failedCount > 0
+
+        noticeTuple :: Maybe (NoticePersistence, Text)
+        noticeTuple
+            | report.createdCount > 0 && isPartial =
+                Just (NoticeSticky, bUi.noticeRestoreDonePrefix <> Txt.pack (show report.createdCount) <> bUi.noticeRestorePartialSuffix)
+            | report.createdCount > 0 =
+                Just (NoticeAutoDismiss, bUi.noticeRestoreDonePrefix <> Txt.pack (show report.createdCount) <> bUi.noticeRestoreDoneSuffix)
+            | otherwise = Nothing
+    modify $ \ s ->
+        setMaybeNotice noticeTuple s
+            { backupZip = s.backupZip
+                { isRestoring       = False
+                , restoreProgress   = Nothing
+                , restoreFirstError = Nothing
+                , restoreReport     = Just report
+                }
+            }
+    refreshAfterBackupRestore env (report.createdCount > 0)
+
+refreshAfterBackupRestore :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+refreshAfterBackupRestore env hasCreated = when hasCreated $ do
+    st <- get
+    case st.authState of
+        AuthAuthenticated _ | st.networkStatus == NetworkOnline -> do
+            reloadDocumentsForCurrentFilter env
+            reloadTagsAndFolders env
+        _ ->
+            for_ (currentUserId st) (io_ . env.offlineStore.broadcastTabEvent . TabPendingUpdated)
+
+runMultiImport ::
+       UiMessages
+    -> ApiClient
+    -> CsrfToken
+    -> Maybe FolderPath
+    -> TagSet
+    -> [ImportedFile]
+    -> [FileImportError]
+    -> IO (Either ApiClientError ([Document], Int, Maybe Text))
+runMultiImport msgs client csrf folder tags files initialErrors =
+    let initFailCount :: Int
+        initFailCount = length initialErrors
+
+        initFirstErr :: Maybe Text
+        initFirstErr = case initialErrors of
+            (e : _) -> Just (formatFileImportError msgs e)
+            []      -> Nothing
+    in  go files [] initFailCount initFirstErr
+  where
+    go ::
+           [ImportedFile]
+        -> [Document]
+        -> Int
+        -> Maybe Text
+        -> IO (Either ApiClientError ([Document], Int, Maybe Text))
+    go [] acc failCnt mErr = pure (Right (reverse acc, failCnt, mErr))
+    go (imported : rest) acc failCnt mErr =
+        case prepareImportedDocumentRequest imported folder tags of
+            Left importErr ->
+                let nextErr :: Maybe Text
+                    nextErr = mErr <|> Just (formatFileImportError msgs importErr)
+                in  go rest acc (failCnt + 1) nextErr
+            Right createReq -> do
+                eCreated <- createDocument client csrf createReq
+                case eCreated of
+                    Left apiErr
+                        | isUnauthorizedError apiErr || isAuthMismatchError apiErr -> pure (Left apiErr)
+                        | otherwise ->
+                            let nextErr :: Maybe Text
+                                nextErr = mErr <|> Just (formatApiClientError msgs apiErr)
+                            in  go rest acc (failCnt + 1) nextErr
+                    Right doc ->
+                        go rest (doc : acc) failCnt mErr

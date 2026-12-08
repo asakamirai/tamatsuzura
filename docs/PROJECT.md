@@ -27,7 +27,7 @@ M0〜M55 完了済み。現在は **M56: クライアント／CSS 巨大ファ�
 **M56: クライアント／CSS 巨大ファイルのモジュール分割リファクタリング**
 
 - [x] Phase 1: Web フロントエンド CSS / JS（`styles.css`・`browser-bridge.js`・`editor-entry.js`）の機能別モジュール分割と `esbuild`／テスト探索統合
-- [ ] Phase 2: Haskell クライアント `View.hs` / `App.hs` の機能別サブモジュール分割と `tamatsuzura-client.cabal` 更新
+- [x] Phase 2: Haskell クライアント `View.hs` / `App.hs` の機能別サブモジュール分割と `tamatsuzura-client.cabal` 更新
 - [ ] Phase 3: サーバストレージ（`Server/Storage/Auth.hs`・`Server/Storage.hs`）の責務分離・重複整理と `tamatsuzura-server.cabal` 更新
 - [ ] Phase 4: 全単体テスト・Wasm サイズ非退行確認・実稼働 API／Playwright E2E 全件リグレッション検証・ドキュメント同期・完了アーカイブ (`M56.md`)
 

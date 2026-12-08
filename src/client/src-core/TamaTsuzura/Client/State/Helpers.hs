@@ -1,0 +1,2172 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
+
+module TamaTsuzura.Client.State.Helpers
+    ( resetWorkspaceForUnauthenticated
+    , draftFromDocument
+    , editorDraftFromStored
+    , toStoredDraft
+    , reconcileDocumentWithDraft
+    , buildRecoveryRequestFromStoredDraft
+    , diffBeforeSaveHasChanges
+    , buildDiffBeforeSaveState
+    , resetWorkspaceForOfflineCached
+    , resetWorkspaceForAuthenticated
+    , filterDraftsForOwner
+    , buildCreateRequestFromFilter
+    , parseDisplayNameInput
+    , validateLoginForm
+    , validateRegisterForm
+    , parseFolderInput
+    , parseTagsInput
+    , formatTagsInput
+    , buildFolderSuggestionItems
+    , applyFolderSuggestion
+    , buildTagSuggestionItems
+    , applyTagSuggestion
+    , validateEditorDraft
+    , mergeDraftAfterSave
+    , isDraftDirty
+    , applyPendingSaveToDocument
+    , documentFromPendingSave
+    , insertCachedDocWithLru
+    , touchCachedDoc
+    , filterOfflineSummariesForState
+    , isCurrentDocumentDirty
+    , syncDirtyFlagsKeepPending
+    , syncAllDirtyFlags
+    , syncBodyDirtyFlag
+    , syncMetaDirtyFlag
+    , clearDirtyFlags
+    , shouldGuardUnload
+    , findOwnedPendingSave
+    , overlayPendingSaveOnDocument
+    , pendingSaveToDocument
+    , applyPendingSavesToBulkDocs
+    , isNarrowCompactActive
+    , canUseSideBySideDiff
+    , effectiveDiffDisplayMode
+    , isExtQuickBarExpanded
+    , isListFiltersExpanded
+    , activeDetailFilterCount
+    , isMobileBottomToolbarActive
+    , buildListQueryFromFilter
+    , hasActiveFilters
+    , shouldAutoFocusEditorOnOpen
+    , lookupClampedCursorPosition
+    , buildEditorSyncPayload
+    , buildEditorSyncPayloadForOpen
+    , buildEditorSyncPayloadWithSelection
+    , buildShortcutSyncPayload
+    , safeIndexList
+    , buildQuickDocCandidates
+    , dismissError
+    , dismissNotice
+    , setStatusNotice
+    , setAutoDismissNotice
+    , setStickyNotice
+    , setAutoDismissNoticeIfEmpty
+    , setMaybeNotice
+    , clearAutoDismissNotice
+    , expireNoticeIfMatches
+    , setNoticePaused
+    , statusNoticeMessage
+    , nextEditorViewModeForToggle
+    , splitPreviewDebounceMs
+    , currentDocWritingGoal
+    , syncWritingStatsCache
+    , invalidateOutlineCache
+    , syncPreviewCache
+    , canRunEditableHelper
+    , canRunMarkdownHelper
+    , canFoldMarkdownEditor
+    , canToggleOutlinePanel
+    , canToggleZenMode
+    , toggleZenModeState
+    , isEditorPaneVisible
+    , isEditorEditableForMacro
+    , hasBlockingModalOpen
+    , setDraftTitle
+    , setDraftBody
+    , setDraftFormat
+    , setDraftFolder
+    , setDraftTags
+    , setFilterStatus
+    , setFilterIncludeSubfolders
+    , setSearchQueryText
+    , setSearchReplaceText
+    , toggleSearchCase
+    , toggleSearchWholeWord
+    , toggleSearchRegexMode
+    , setSearchStatus
+    , normalizeViewMode
+    , clearSelectedDocumentState
+    , isStickyRouteError
+    ) where
+
+import           Control.Applicative             ((<|>))
+import           Control.Monad                   (when)
+import           Data.Either                     (fromRight)
+import           Data.Map.Strict                 (Map)
+import qualified Data.Map.Strict                 as Map
+import           Data.Maybe                      (fromMaybe, isJust, isNothing)
+import           Data.Set                        (Set)
+import qualified Data.Set                        as Set
+import           Data.Text                       (Text)
+import qualified Data.Text                       as Txt
+import           Data.Time.Clock                 (UTCTime)
+import           TamaTsuzura.Client.DraftStorage
+    ( DraftSyncState(..)
+    , StoredDraft(..)
+    )
+import           TamaTsuzura.Client.EditorBridge
+    ( EditorSearchStatus(..)
+    , EditorSyncPayload(..)
+    , ShortcutSyncPayload(..)
+    , computeWritingStats
+    , emptyEditorStats
+    , emptyWritingStats
+    )
+import           TamaTsuzura.Client.FolderTree
+    ( FolderSelection(..)
+    )
+import           TamaTsuzura.Client.I18n
+    ( UiMessages(..)
+    , formatValidationError
+    )
+import           TamaTsuzura.Client.Macro
+    ( defaultMacroStore
+    )
+import           TamaTsuzura.Client.Markdown
+    ( LocatedMarkdownBlock(..)
+    , extractOutlineHeadings
+    , parseMarkdownLocated
+    )
+import           TamaTsuzura.Client.OfflineSync
+    ( CachedDocument(..)
+    , CachedDocumentSummary(..)
+    , DisplaySettings(..)
+    , DocumentCursorPosition(..)
+    , ExtQuickBarMode(..)
+    , LayoutDensity(..)
+    , MobileToolbarPosition(..)
+    , NetworkStatus(..)
+    , PendingSyncSave(..)
+    , clampCursorOffsetToBody
+    , filterCachedDocumentsWithFilter
+    , filterCachedSummariesWithFilter
+    , insertCachedDocumentLru
+    , maxInMemoryCachedDocs
+    , normalizeScrollTop
+    , resetSyncedDisplayToBaseline
+    , sortDocumentSummaries
+    , toCachedDocumentSummary
+    )
+import           TamaTsuzura.Client.QuickPalette
+    ( PaletteMode(..)
+    , QuickDocCandidate(..)
+    , mergeQuickDocSummaries
+    , rankQuickDocCandidates
+    )
+import           TamaTsuzura.Client.Shortcuts
+    ( buildShortcutSyncEntries
+    , formatEditorPlaceholderWithCustom
+    )
+import           TamaTsuzura.Common.Api
+    ( CreateDocumentRequest(..)
+    , DocumentListQuery(..)
+    , DocumentStatusFilter(..)
+    , FolderFilter(..)
+    , UpdateDocumentRequest(..)
+    , defaultCreateDocumentRequest
+    , defaultDocumentListQuery
+    , defaultDocumentSortOrder
+    , emptyFolderListResponse
+    , mkSearchQuery
+    )
+import           TamaTsuzura.Common.Auth
+    ( AuthSessionResponse(..)
+    , DisplayName
+    , LoginRequest(..)
+    , RegisterRequest(..)
+    , UserId
+    , UserProfile(..)
+    , mkDisplayName
+    , mkPassword
+    , mkUsername
+    , validateNewPassword
+    , validateRegisterRequest
+    )
+import           TamaTsuzura.Common.Diff
+    ( DiffHunk(..)
+    , DiffLine(..)
+    , DiffLineKind(..)
+    , ParsedDiff(..)
+    , generateDiffWithContext
+    )
+import           TamaTsuzura.Common.Document
+    ( Document(..)
+    , DocumentBody(..)
+    , DocumentFormat(..)
+    , DocumentId
+    , DocumentSummary(..)
+    , DocumentTitle
+    , FolderPath
+    , Tag
+    , TagSet
+    , emptyDocumentTitle
+    , emptyTagSet
+    , isTrashed
+    , mkDocumentTitle
+    , mkFolderPath
+    , mkTagSetFromTexts
+    , tagSetToList
+    , toDocumentSummary
+    , validateDocumentBody
+    )
+import           TamaTsuzura.Common.InlineDiff   (DiffDisplayMode(..))
+import           TamaTsuzura.Common.Text         (ToText(..))
+import           TamaTsuzura.Common.Validation
+    ( ValidationError
+    , minDiffContextLines
+    )
+import           TamaTsuzura.ExtensionApi
+    ( CommandId
+    , ExtensionCommandInfo(..)
+    , ExtensionId
+    , ExtensionMetadata(..)
+    )
+
+import           TamaTsuzura.Client.State
+    ( NoticePersistence(..)
+    , StatusNotice(..)
+    , AuthFormState(..)
+    , AccountSettingsState(..)
+    , emptyAccountSettingsState
+    , VersionInfoModalState(..)
+    , emptyVersionInfoModalState
+    , AuthState(..)
+    , currentUserId
+    , MobilePane(..)
+    , EditorViewMode(..)
+    , FilterState(..)
+    , defaultFilterState
+    , selectedFolderPath
+    , filterStateToFolderFilter
+    , EditorDraft(..)
+    , emptyEditorDraft
+    , DraftReconcileResult(..)
+    , SearchPanelState(..)
+    , emptySearchPanelState
+    , RevisionHistoryState(..)
+    , resetRevisionHistory
+    , PrefsSyncStatus(..)
+    , DiffBeforeSaveContext(..)
+    , DiffBeforeSaveState(..)
+    , initialDiffBeforeSaveState
+    , closeDiffBeforeSaveState
+    , MergeSession(..)
+    , defaultPreviewRenderLimit
+    , defaultDiffLineLimit
+    , ConflictMergeState(..)
+    , ExtensionCatalogEntry(..)
+    , defaultEnabledExtensions
+    , emptyShortcutEditorState
+    , MacroUiState(..)
+    , emptyMacroUiState
+    , BackupZipModalState(..)
+    , resetBackupZipModalState
+    , FolderSuggestionItem(..)
+    , TagSuggestionItem(..)
+    , ClientState(..)
+    )
+
+-- | サーバから取得した 'Document' から編集ドラフトを初期化する。
+draftFromDocument :: Document -> EditorDraft
+draftFromDocument doc = EditorDraft
+    { titleInput  = toText doc.title
+    , body        = doc.body
+    , format      = doc.format
+    , folderInput = maybe "" toText doc.folder
+    , tagsInput   = formatTagsInput doc.tags
+    }
+
+-- | IndexedDB に退避された 'StoredDraft' をエディタ上の 'EditorDraft' へ復元変換する。
+editorDraftFromStored :: StoredDraft -> EditorDraft
+editorDraftFromStored sd = EditorDraft
+    { titleInput  = sd.titleInput
+    , body        = sd.body
+    , format      = sd.format
+    , folderInput = sd.folderInput
+    , tagsInput   = sd.tagsInput
+    }
+
+-- | 現在の認証済みユーザー ID・保存済み 'Document'・編集中 'EditorDraft' から
+-- IndexedDB 退避用 'StoredDraft' を構築する。
+-- 所有者 ID を常に記録することで、同一ブラウザで別ユーザーへ切り替えた際のドラフト誤露出を防ぐ。
+toStoredDraft :: UserId -> Document -> EditorDraft -> UTCTime -> StoredDraft
+toStoredDraft ownerUid doc currentDraft now = StoredDraft
+    { docId         = doc.id
+    , ownerId       = Just ownerUid
+    , titleInput    = currentDraft.titleInput
+    , body          = currentDraft.body
+    , format        = currentDraft.format
+    , folderInput   = currentDraft.folderInput
+    , tagsInput     = currentDraft.tagsInput
+    , baseUpdatedAt = doc.updatedAt
+    , savedAt       = now
+    }
+
+-- | サーバ文書とローカルドラフトを照合し、自動復元・自動掃除・警告提示のいずれを取るか判定する。
+reconcileDocumentWithDraft :: Document -> Maybe StoredDraft -> DraftReconcileResult
+reconcileDocumentWithDraft _ Nothing = NoLocalDraft
+reconcileDocumentWithDraft doc (Just sd)
+    | isTrashed doc = PromptStaleLocalDraft sd
+    | not (isDraftDirty doc (editorDraftFromStored sd)) = RedundantLocalDraft
+    | sd.baseUpdatedAt == doc.updatedAt = RestoreLocalDraft sd
+    | otherwise = PromptStaleLocalDraft sd
+
+-- | サーバ上で削除済み (404) となった孤立ドラフトから新規作成リクエストを安全に構築する。
+-- タイトル・フォルダ・タグに編集途中の不正値が含まれていた場合でも本文救出を優先して既定値へフォールバックする。
+buildRecoveryRequestFromStoredDraft :: StoredDraft -> Either ValidationError CreateDocumentRequest
+buildRecoveryRequestFromStoredDraft sd = do
+    validBody <- validateDocumentBody sd.body
+    let validTitle :: DocumentTitle
+        validTitle = fromRight emptyDocumentTitle (mkDocumentTitle sd.titleInput)
+
+        validFolder :: Maybe FolderPath
+        validFolder = fromRight Nothing (parseFolderInput sd.folderInput)
+
+        validTags :: TagSet
+        validTags = fromRight emptyTagSet (parseTagsInput sd.tagsInput)
+    Right CreateDocumentRequest
+        { title    = validTitle
+        , body     = validBody
+        , format   = sd.format
+        , folder   = validFolder
+        , tags     = validTags
+        , isPinned = False
+        }
+
+-- | 保存前差分確認モーダルに本文またはメタデータの変更が含まれるか判定する。
+diffBeforeSaveHasChanges :: DiffBeforeSaveState -> Bool
+diffBeforeSaveHasChanges ds =
+    not (null ds.saveDiffParsed.hunks)
+        || isJust ds.saveDiffTitleChange
+        || isJust ds.saveDiffFmtChange
+        || isJust ds.saveDiffFolderChange
+        || isJust ds.saveDiffTagsChange
+
+-- | 直近保存済み 'Document' と現在の 'EditorDraft' から保存前差分モーダル状態を純粋に構築する。
+buildDiffBeforeSaveState :: DiffBeforeSaveContext -> Document -> EditorDraft -> DiffBeforeSaveState
+buildDiffBeforeSaveState ctxOpt doc currentDraft =
+    let ctxInt :: Int
+        ctxInt = case ctxOpt of
+            SaveDiffContextLines n -> max minDiffContextLines n
+            SaveDiffContextFull    -> maxBound
+
+        parsed :: ParsedDiff
+        parsed = generateDiffWithContext ctxInt (toText doc.body) (toText currentDraft.body)
+
+        (addCnt, remCnt) = countParsedDiffChanges parsed
+
+        mTitleChange :: Maybe (Text, Text)
+        mTitleChange =
+            if mkDocumentTitle currentDraft.titleInput /= Right doc.title
+                then Just (toText doc.title, either (const currentDraft.titleInput) toText (mkDocumentTitle currentDraft.titleInput))
+                else Nothing
+
+        mFmtChange :: Maybe (DocumentFormat, DocumentFormat)
+        mFmtChange =
+            if currentDraft.format /= doc.format
+                then Just (doc.format, currentDraft.format)
+                else Nothing
+
+        mFolderChange :: Maybe (Maybe FolderPath, Text)
+        mFolderChange =
+            if parseFolderInput currentDraft.folderInput /= Right doc.folder
+                then Just (doc.folder, either (const currentDraft.folderInput) (maybe "" toText) (parseFolderInput currentDraft.folderInput))
+                else Nothing
+
+        mTagsChange :: Maybe (TagSet, Text)
+        mTagsChange =
+            if parseTagsInput currentDraft.tagsInput /= Right doc.tags
+                then Just (doc.tags, either (const currentDraft.tagsInput) formatTagsInput (parseTagsInput currentDraft.tagsInput))
+                else Nothing
+
+        mValErr :: Maybe ValidationError
+        mValErr = either Just (const Nothing) (validateEditorDraft currentDraft)
+    in  DiffBeforeSaveState
+            { diffModalOpen        = True
+            , saveDiffContext      = ctxOpt
+            , saveDiffLineLimit    = defaultDiffLineLimit
+            , saveDiffParsed       = parsed
+            , saveDiffAddedCount   = addCnt
+            , saveDiffRemovedCount = remCnt
+            , saveDiffTitleChange  = mTitleChange
+            , saveDiffFmtChange    = mFmtChange
+            , saveDiffFolderChange = mFolderChange
+            , saveDiffTagsChange   = mTagsChange
+            , saveDiffValidation   = mValErr
+            }
+  where
+    countParsedDiffChanges :: ParsedDiff -> (Int, Int)
+    countParsedDiffChanges pd = foldl' stepHunk (0, 0) pd.hunks
+
+    stepHunk :: (Int, Int) -> DiffHunk -> (Int, Int)
+    stepHunk acc h = foldl' stepLine acc h.lines
+
+    stepLine :: (Int, Int) -> DiffLine -> (Int, Int)
+    stepLine (!adds, !rems) dl = case dl.kind of
+        AddedLine   -> (adds + 1, rems)
+        RemovedLine -> (adds, rems + 1)
+        ContextLine -> (adds, rems)
+
+-- | ワークスペース上の全ユーザーデータを破棄し、未認証状態へ戻すための純粋リセット関数。
+-- 接続状態および拡張メタデータは保持しつつ、文書一覧・選択文書・編集ドラフト・フィルタ・
+-- 進行中リクエストフラグをすべて初期化し、@listRequestSeq@ と @authSessionSeq@ を進めて
+-- 旧セッションの遅延応答による状態汚染を構造的に遮断する。
+resetWorkspaceForUnauthenticated ::
+       AuthFormState
+    -> Maybe Text
+    -> Maybe (NoticePersistence, Text)
+    -> ClientState
+    -> ClientState
+resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
+    setMaybeNotice mNotice state
+    { authState                    = AuthUnauthenticated nextForm
+    , authSessionSeq               = state.authSessionSeq + 1
+    , displaySettings              =
+        if isJust (currentUserId state)
+            then resetSyncedDisplayToBaseline state.guestDisplaySettings state.displaySettings
+            else state.displaySettings
+    , isLoggingOut                 = False
+    , isRevalidatingAuth           = False
+    , isCheckingVisibilityAuth     = False
+    , mobilePane                   = PaneList
+    , editorViewMode               = ModeEdit
+    , filterState                  = defaultFilterState
+    , availableTags                = []
+    , availableFolders             = []
+    , folderCountsResponse         = emptyFolderListResponse
+    , collapsedFolders             = Set.empty
+    , pinningDocIds                = Set.empty
+    , duplicatingDocId             = Nothing
+    , documentSummaries            = []
+    , totalDocuments               = 0
+    , serverListOffset             = 0
+    , listRequestSeq               = state.listRequestSeq + 1
+    , isLoadingDocuments           = False
+    , isLoadingMoreDocuments       = False
+    , isCreatingDocument           = False
+    , isImportingDocument          = False
+    , isBulkExporting              = False
+    , bulkExportSeq                = state.bulkExportSeq + 1
+    , bulkExportProgress           = Nothing
+    , bulkExportHandle             = Nothing
+    , isBulkTrashMutating          = False
+    , bulkTrashSeq                 = state.bulkTrashSeq + 1
+    , bulkTrashProgress            = Nothing
+    , confirmEmptyTrash            = False
+    , confirmSoftDelete            = Nothing
+    , accountSettings              = emptyAccountSettingsState
+    , pendingListReloadAfterCreate = False
+    , pendingListReloadAfterImport = False
+    , openingDocumentId            = Nothing
+    , selectedRefreshSeq           = state.selectedRefreshSeq + 1
+    , autoOpeningDraftId           = Nothing
+    , openingHistoryMode           = Nothing
+    , openingFromDeepLink          = False
+    , savingDocument               = Nothing
+    , savingBaseDocument           = Nothing
+    , mutatingDocumentId           = Nothing
+    , restoringRevisionDoc         = Nothing
+    , selectedDocument             = Nothing
+    , draft                        = emptyEditorDraft
+    , draftBodyDirty               = False
+    , draftMetaDirty               = False
+    , hasPendingEditorBody         = False
+    , previewDebounceSeq           = state.previewDebounceSeq + 1
+    , hasCachedPreview             = False
+    , cachedPreviewSource          = ""
+    , cachedPreviewBlocks          = []
+    , previewRenderLimit           = defaultPreviewRenderLimit
+    , outlinePanelOpen             = False
+    , hasCachedOutline             = False
+    , cachedOutlineSource          = ""
+    , cachedOutlineHeadings        = []
+    , storedDrafts                 = Map.empty
+    , draftSyncState               = DraftSyncIdle
+    , restoredDraftDocId           = Nothing
+    , staleDraftPrompt             = Nothing
+    , orphanedDrafts               = Map.empty
+    , cachedDocuments              = Map.empty
+    , cachedDocSummaries           = Map.empty
+    , cacheAccessSeq               = 0
+    , cacheAccessOrder             = Map.empty
+    , pendingSaves                 = Map.empty
+    , syncConflicts                = Map.empty
+    , syncingDocId                 = Nothing
+    , syncingItem                  = Nothing
+    , syncSkippedDocIds            = Set.empty
+    , syncLockHeld                 = False
+    , syncLockRequesting           = False
+    , retrySyncAfterLockFail       = False
+    , isServingOfflineCache        = False
+    , offlineStoreLoading          = False
+    , draftsLoading                = False
+    , cursorPositionsLoading       = False
+    , cursorPositions              = Map.empty
+    , dirtyCursorDocIds            = Set.empty
+    , cursorPushInFlight           = False
+    , cursorTouchedInSession       = Set.empty
+    , cursorNeedsStamp             = Set.empty
+    , cursorPendingServerResp      = Nothing
+    , pendingOfflineWrites         = 0
+    , failedOfflineWriteDocIds     = Set.empty
+    , pendingSaveRollbacks         = Map.empty
+    , conflictWriteRollbacks       = Map.empty
+    , conflictMerge                = Nothing
+    , mergeRequestSeq              = state.mergeRequestSeq + 1
+    , editorSyncVersion            = state.editorSyncVersion + 1
+    , editorStats                  = emptyEditorStats
+    , writingGoals                 = Map.empty
+    , statsPopoverOpen             = False
+    , goalInput                    = ""
+    , goalInputError               = Nothing
+    , cachedWritingStatsSource     = ""
+    , cachedWritingStats           = emptyWritingStats
+    , canUndo                      = False
+    , canRedo                      = False
+    , metadataPanelOpen            = False
+    , searchPanel                  = emptySearchPanelState
+    , revisionHistory              = resetRevisionHistory state.revisionHistory
+    , extensionsPanelOpen          = False
+    , headerMenuOpen               = False
+    , toolbarMenuOpen              = False
+    , zenModeActive                = False
+    , listFiltersExpandedOverride  = Nothing
+    , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
+    , extensionParams              = Map.empty
+    , customShortcuts              = Map.empty
+    , macroStore                   = defaultMacroStore
+    , macroUiState                 = emptyMacroUiState
+        { macroRecordSeq = state.macroUiState.macroRecordSeq + 1
+        , macroReplaySeq = state.macroUiState.macroReplaySeq + 1
+        }
+    , userPrefsMutationSeq         = state.userPrefsMutationSeq + 1
+    , prefsVersion                 = 0
+    , prefsDirty                   = False
+    , prefsLastSyncedPayload       = Nothing
+    , prefsLocalLoaded             = False
+    , prefsLocalLoading            = False
+    , prefsLocalBasePayload        = Nothing
+    , prefsPreEditDisplay          = Nothing
+    , prefsUserDisplayLoadedOrEdited = False
+    , prefsServerLoaded            = False
+    , prefsPendingServerResp       = Nothing
+    , prefsPushInFlight            = False
+    , prefsNeedPullAfterPush       = False
+    , prefsConflictRetries         = 0
+    , prefsSyncStatus              = PrefsSyncIdle
+    , commandPaletteOpen           = False
+    , commandPaletteQuery          = ""
+    , paletteMode                  = PaletteModeCommands
+    , paletteActiveIndex           = 0
+    , recentDocIds                 = []
+    , recentCmdKeys                = []
+    , exportModalOpen              = False
+    , shortcutsModalOpen           = False
+    , shortcutEditor               = emptyShortcutEditorState
+    , shortcutsTransferError       = Nothing
+    , pendingNavigation            = Nothing
+    , pendingNavAfterSave          = Nothing
+    , pendingImportDiscardDocId    = Nothing
+    , confirmPermanentDelete       = Nothing
+    , lastError                    = mErr <|> state.pendingRouteError
+    , pendingRouteError            = Nothing
+    , versionInfo                  = emptyVersionInfoModalState { fetchSeq = state.versionInfo.fetchSeq + 1 }
+    , backupZip                    = resetBackupZipModalState state.backupZip
+    , diffViewMode                 = DiffModeUnified
+    , diffBeforeSave               = initialDiffBeforeSaveState
+    }
+
+-- | 任意の表示名入力欄の生文字列を検証する。空白のみの入力は未設定 ('Nothing') とみなす。
+parseDisplayNameInput :: Text -> Either ValidationError (Maybe DisplayName)
+parseDisplayNameInput raw =
+    let trimmed :: Text
+        trimmed = Txt.strip raw
+    in  if Txt.null trimmed
+            then Right Nothing
+            else Just <$> mkDisplayName trimmed
+
+-- | ログインフォームの入力値を検証して 'LoginRequest' を構築する。
+validateLoginForm :: UiMessages -> AuthFormState -> Either Text LoginRequest
+validateLoginForm msgs form = do
+    validUser <- mapValErr (mkUsername form.usernameInput)
+    validPass <- mapValErr (mkPassword form.passwordInput)
+    Right LoginRequest
+        { username = validUser
+        , password = validPass
+        }
+  where
+    mapValErr :: Either ValidationError a -> Either Text a
+    mapValErr = either (Left . formatValidationError msgs) Right
+
+-- | 新規ユーザー登録フォームの入力値を検証して 'RegisterRequest' を構築する。
+-- パスワード確認欄の一致確認と 'validateRegisterRequest' の最小文字数検証を送信前に完了させる。
+validateRegisterForm :: UiMessages -> AuthFormState -> Either Text RegisterRequest
+validateRegisterForm msgs form = do
+    validUser    <- mapValErr (mkUsername form.usernameInput)
+    validDisplay <- mapValErr (parseDisplayNameInput form.displayNameInput)
+    rawPass      <- mapValErr (mkPassword form.passwordInput)
+    validPass    <- mapValErr (validateNewPassword rawPass)
+    when (form.passwordInput /= form.passwordConfirmInput) $
+        Left (msgs.errValidationPrefix <> " (" <> msgs.valPasswordMismatch <> ")")
+    let req :: RegisterRequest
+        req = RegisterRequest
+            { username    = validUser
+            , displayName = validDisplay
+            , password    = validPass
+            }
+    mapValErr (validateRegisterRequest req)
+  where
+    mapValErr :: Either ValidationError a -> Either Text a
+    mapValErr = either (Left . formatValidationError msgs) Right
+
+-- | フォルダ入力欄の生文字列を検証する。空白のみの入力はルート ('Nothing') とみなす。
+parseFolderInput :: Text -> Either ValidationError (Maybe FolderPath)
+parseFolderInput raw =
+    let trimmed :: Text
+        trimmed = Txt.strip raw
+    in  if Txt.null trimmed
+            then Right Nothing
+            else Just <$> mkFolderPath trimmed
+
+-- | タグ入力欄の区切り文字 (半角カンマ・全角読点・全角カンマ) を判定する。
+isTagInputDelimiter :: Char -> Bool
+isTagInputDelimiter ch = ch == ',' || ch == '、' || ch == '，'
+
+-- | カンマ区切り (全角読点・全角カンマ含む) のタグ入力文字列を検証して 'TagSet' へ変換する。
+-- 空入力および区切り文字のみによる空要素は除去する。
+parseTagsInput :: Text -> Either ValidationError TagSet
+parseTagsInput raw =
+    let parts :: [Text]
+        parts = filter (not . Txt.null) (map Txt.strip (Txt.split isTagInputDelimiter raw))
+    in  if null parts
+            then Right emptyTagSet
+            else mkTagSetFromTexts parts
+
+-- | 'TagSet' を編集フォーム用のカンマ区切りテキストへ整形する。
+formatTagsInput :: TagSet -> Text
+formatTagsInput tags = Txt.intercalate ", " (map toText (tagSetToList tags))
+
+-- | 整理パネルのフォルダ候補リストを生成する。
+-- 入力が空、または正規化後に既存フォルダと完全一致している場合は全既存フォルダを表示して
+-- 現在選択中をハイライトする（他フォルダへの切替や再タップ解除を容易にするため）。
+-- 途中入力中（既存フォルダと不一致の非空文字列）の場合は大文字・小文字を区別しない部分一致で絞り込む。
+buildFolderSuggestionItems :: Text -> [FolderPath] -> [FolderSuggestionItem]
+buildFolderSuggestionItems rawInput folders =
+    let trimmed :: Text
+        trimmed = Txt.strip rawInput
+
+        mCurrent :: Maybe FolderPath
+        mCurrent = case parseFolderInput rawInput of
+            Right (Just fp) -> Just fp
+            _               -> Nothing
+
+        isExactExisting :: Bool
+        isExactExisting = case mCurrent of
+            Just fp -> fp `elem` folders
+            Nothing -> False
+
+        queryFold :: Text
+        queryFold = Txt.toCaseFold trimmed
+    in  if Txt.null trimmed || isExactExisting
+            then map (\ fp -> FolderSuggestionItem { folder = fp, isActive = mCurrent == Just fp }) folders
+            else
+                [ FolderSuggestionItem { folder = fp, isActive = False }
+                | fp <- folders
+                , queryFold `Txt.isInfixOf` Txt.toCaseFold (toText fp)
+                ]
+
+-- | フォルダ候補タップ後の入力文字列を計算する。
+-- 現在すでに同じフォルダが設定されていれば解除（空欄＝ルート）し、それ以外は選択フォルダパスを設定する。
+applyFolderSuggestion :: Text -> FolderPath -> Text
+applyFolderSuggestion rawInput target =
+    case parseFolderInput rawInput of
+        Right (Just current) | current == target -> ""
+        _                                        -> toText target
+
+-- | カンマ区切りタグ入力文字列を「確定済み非空パート列」と「末尾のトリム済みトークン」へ分解する。
+splitTagsInputParts :: Text -> ([Text], Text)
+splitTagsInputParts rawInput =
+    let rawParts :: [Text]
+        rawParts = map Txt.strip (Txt.split isTagInputDelimiter rawInput)
+    in  case reverse rawParts of
+            []              -> ([], "")
+            trailing : rest -> (reverse (filter (not . Txt.null) rest), trailing)
+
+-- | 順序を保ったままテキスト列から重複を除去する。
+dedupTextsPreserveOrder :: [Text] -> [Text]
+dedupTextsPreserveOrder = go Set.empty
+  where
+    go :: Set Text -> [Text] -> [Text]
+    go _    []       = []
+    go seen (x : xs)
+        | Set.member x seen = go seen xs
+        | otherwise         = x : go (Set.insert x seen) xs
+
+-- | 整理パネルのタグ候補リストを生成する。
+-- 末尾トークンが空、または既存タグと完全一致している場合は全既存タグを表示し、
+-- 設定済みタグをアクティブとして返す（複数タグの連続ワンタップ追加・解除を可能にするため）。
+-- 末尾トークンが既存タグと不一致の非空文字列（入力途中）の場合は、未選択既存タグを部分一致で絞り込む。
+buildTagSuggestionItems :: Text -> [Tag] -> [TagSuggestionItem]
+buildTagSuggestionItems rawInput tags =
+    let availableSet :: Set Text
+        availableSet = Set.fromList (map toText tags)
+
+        (precedingParts, trailingToken) = splitTagsInputParts rawInput
+
+        isTrailingFiltering :: Bool
+        isTrailingFiltering = not (Txt.null trailingToken) && not (Set.member trailingToken availableSet)
+
+        selectedSet :: Set Text
+        selectedSet =
+            if isTrailingFiltering || Txt.null trailingToken
+                then Set.fromList precedingParts
+                else Set.fromList (trailingToken : precedingParts)
+
+        queryFold :: Text
+        queryFold = Txt.toCaseFold trailingToken
+    in  if not isTrailingFiltering
+            then map (\ tg -> TagSuggestionItem { tag = tg, isActive = Set.member (toText tg) selectedSet }) tags
+            else
+                [ TagSuggestionItem { tag = tg, isActive = False }
+                | tg <- tags
+                , not (Set.member (toText tg) selectedSet)
+                , queryFold `Txt.isInfixOf` Txt.toCaseFold (toText tg)
+                ]
+
+-- | タグ候補タップ後の入力文字列を計算する。
+-- 既に入力済みのタグなら除去（トグル解除）し、末尾トークンが未確定の絞り込み入力中なら
+-- その末尾トークンを候補タグで置換、それ以外は末尾へ重複なく追加する。
+applyTagSuggestion :: [Tag] -> Text -> Tag -> Text
+applyTagSuggestion knownTags rawInput targetTag =
+    let target :: Text
+        target = toText targetTag
+
+        availableSet :: Set Text
+        availableSet = Set.fromList (map toText knownTags)
+
+        (precedingParts, trailingToken) = splitTagsInputParts rawInput
+
+        isTrailingFiltering :: Bool
+        isTrailingFiltering = not (Txt.null trailingToken) && not (Set.member trailingToken availableSet)
+
+        allEnteredParts :: [Text]
+        allEnteredParts =
+            if Txt.null trailingToken
+                then precedingParts
+                else precedingParts <> [trailingToken]
+
+        nextParts :: [Text]
+        nextParts
+            | not isTrailingFiltering && target `elem` allEnteredParts =
+                filter (/= target) allEnteredParts
+            | isTrailingFiltering && target `elem` precedingParts =
+                filter (/= target) allEnteredParts
+            | isTrailingFiltering =
+                dedupTextsPreserveOrder (precedingParts <> [target])
+            | otherwise =
+                dedupTextsPreserveOrder (allEnteredParts <> [target])
+    in  Txt.intercalate ", " nextParts
+
+-- | 現在の 'EditorDraft' を厳格検証し、@PUT /api/documents/{id}@ 用 'UpdateDocumentRequest' を生成する。
+validateEditorDraft :: EditorDraft -> Either ValidationError UpdateDocumentRequest
+validateEditorDraft currentDraft = do
+    validTitle  <- mkDocumentTitle currentDraft.titleInput
+    validBody   <- validateDocumentBody currentDraft.body
+    validFolder <- parseFolderInput currentDraft.folderInput
+    validTags   <- parseTagsInput currentDraft.tagsInput
+    Right UpdateDocumentRequest
+        { title         = validTitle
+        , body          = validBody
+        , format        = currentDraft.format
+        , folder        = validFolder
+        , tags          = validTags
+        , isPinned      = Nothing
+        , baseRevision  = Nothing
+        , baseUpdatedAt = Nothing
+        }
+
+-- | 保存送信時点のドラフト (@sentDraft@)、サーバ正規化済みドラフト (@savedDraft@)、
+-- および応答到着時点の現在ドラフト (@currentDraft@) をフィールド単位で合成する。
+-- 保存通信中にユーザーが追記したフィールドは保持し、未変更フィールドのみサーバ正規化値へ揃えることで
+-- Model と CodeMirror 6 の乖離や追加入力の無言消失を防ぐ。
+mergeDraftAfterSave :: EditorDraft -> EditorDraft -> EditorDraft -> EditorDraft
+mergeDraftAfterSave sentDraft savedDraft currentDraft = EditorDraft
+    { titleInput  =
+        if currentDraft.titleInput == sentDraft.titleInput
+            then savedDraft.titleInput
+            else currentDraft.titleInput
+    , body        =
+        if currentDraft.body == sentDraft.body
+            then savedDraft.body
+            else currentDraft.body
+    , format      =
+        if currentDraft.format == sentDraft.format
+            then savedDraft.format
+            else currentDraft.format
+    , folderInput =
+        if currentDraft.folderInput == sentDraft.folderInput
+            then savedDraft.folderInput
+            else currentDraft.folderInput
+    , tagsInput   =
+        if currentDraft.tagsInput == sentDraft.tagsInput
+            then savedDraft.tagsInput
+            else currentDraft.tagsInput
+    }
+
+-- | 保存済み 'Document' の本文と現在の 'EditorDraft' 本文に差分があるか判定する。
+isDraftBodyDirty :: Document -> EditorDraft -> Bool
+isDraftBodyDirty doc currentDraft =
+    not (isTrashed doc) && currentDraft.body /= doc.body
+
+-- | 保存済み 'Document' のメタデータと現在の 'EditorDraft' メタデータに差分があるか判定する。
+-- 本文比較を行わないため、数 MB の文書編集中にタイトル・フォルダ・タグを入力しても O(1) で判定できる。
+isDraftMetaDirty :: Document -> EditorDraft -> Bool
+isDraftMetaDirty doc currentDraft
+    | isTrashed doc = False
+    | otherwise =
+        currentDraft.format /= doc.format
+            || mkDocumentTitle currentDraft.titleInput /= Right doc.title
+            || parseFolderInput currentDraft.folderInput /= Right doc.folder
+            || parseTagsInput currentDraft.tagsInput /= Right doc.tags
+
+-- | 保存済み 'Document' と現在の 'EditorDraft' を比較し、未保存変更があるか判定する。
+-- ゴミ箱内の文書は読み取り専用のため常に 'False' を返す。
+-- タイトル・フォルダ・タグに未検証/不正な入力がある場合も変更あり ('True') とみなす。
+isDraftDirty :: Document -> EditorDraft -> Bool
+isDraftDirty doc currentDraft
+    | isTrashed doc = False
+    | otherwise     = isDraftBodyDirty doc currentDraft || isDraftMetaDirty doc currentDraft
+
+-- | サーバまたはキャッシュの 'Document' へ未同期保存キュー ('PendingSyncSave') の最新内容を上書き適用する。
+-- 未同期のオフライン保存がある文書をオンラインで開いた際、サーバ旧版でローカル変更が巻き戻るのを防ぐ。
+applyPendingSaveToDocument :: PendingSyncSave -> Document -> Document
+applyPendingSaveToDocument ps doc = Document
+    { id        = doc.id
+    , title     = ps.title
+    , body      = ps.body
+    , format    = ps.format
+    , folder    = ps.folder
+    , tags      = ps.tags
+    , isPinned  = fromMaybe doc.isPinned ps.isPinned
+    , revision  = doc.revision
+    , createdAt = doc.createdAt
+    , updatedAt = doc.updatedAt
+    , deletedAt = doc.deletedAt
+    }
+
+-- | キャッシュから LRU 退避された場合でも未同期保存キュー ('PendingSyncSave') 単体から閲覧・編集用の 'Document' を復元する。
+documentFromPendingSave :: PendingSyncSave -> Document
+documentFromPendingSave ps = Document
+    { id        = ps.docId
+    , title     = ps.title
+    , body      = ps.body
+    , format    = ps.format
+    , folder    = ps.folder
+    , tags      = ps.tags
+    , isPinned  = fromMaybe False ps.isPinned
+    , revision  = ps.baseRevision
+    , createdAt = ps.queuedAt
+    , updatedAt = ps.queuedAt
+    , deletedAt = Nothing
+    }
+
+-- | メモリ上のキャッシュマップへ LRU 上限付きで文書を追加し、軽量メタデータマップおよびアクセス順位も同時更新する。
+insertCachedDocWithLru :: CachedDocument -> ClientState -> ClientState
+insertCachedDocWithLru cd state =
+    let baseProtected :: Set DocumentId
+        baseProtected = maybe
+            (Map.keysSet state.pendingSaves)
+            (\ sel -> Set.insert sel.id (Map.keysSet state.pendingSaves))
+            state.selectedDocument
+
+        protected :: Set DocumentId
+        protected = maybe
+            baseProtected
+            (\ (savingId, _) -> Set.insert savingId baseProtected)
+            state.savingDocument
+
+        nextTick :: Int
+        nextTick = state.cacheAccessSeq + 1
+
+        (nextCached, nextOrder) =
+            insertCachedDocumentLru maxInMemoryCachedDocs protected state.cacheAccessOrder nextTick cd state.cachedDocuments
+    in  state
+            { cachedDocuments    = nextCached
+            , cachedDocSummaries = Map.insert cd.document.id (toCachedDocumentSummary cd) state.cachedDocSummaries
+            , cacheAccessSeq     = nextTick
+            , cacheAccessOrder   = nextOrder
+            }
+
+-- | メモリ上本文キャッシュにヒットした文書の LRU アクセス順位を最新へ更新する。
+touchCachedDoc :: DocumentId -> ClientState -> ClientState
+touchCachedDoc docId state =
+    let nextTick :: Int
+        nextTick = state.cacheAccessSeq + 1
+    in  state
+            { cacheAccessSeq   = nextTick
+            , cacheAccessOrder = Map.insert docId nextTick state.cacheAccessOrder
+            }
+
+-- | 軽量メタデータキャッシュとメモリ上本文キャッシュを統合し、現在のフィルタ・ソート順でオフライン一覧を構築する。
+-- 本文がメモリ上に存在する文書については本文検索も行い、それ以外はメタデータ (タイトル等) 検索で補完する。
+filterOfflineSummariesForState :: UserId -> ClientState -> [DocumentSummary]
+filterOfflineSummariesForState uid state =
+    let folderFlt :: FolderFilter
+        folderFlt = filterStateToFolderFilter state.filterState
+
+        bodyMatched :: [DocumentSummary]
+        bodyMatched = filterCachedDocumentsWithFilter
+            uid
+            state.filterState.status
+            state.filterState.searchInput
+            state.filterState.selectedTag
+            folderFlt
+            state.filterState.sortOrder
+            (Map.elems state.cachedDocuments)
+
+        summaryOnly :: [CachedDocumentSummary]
+        summaryOnly = Map.elems (Map.difference state.cachedDocSummaries state.cachedDocuments)
+
+        metaMatched :: [DocumentSummary]
+        metaMatched = filterCachedSummariesWithFilter
+            uid
+            state.filterState.status
+            state.filterState.searchInput
+            state.filterState.selectedTag
+            folderFlt
+            state.filterState.sortOrder
+            summaryOnly
+
+        combined :: Map DocumentId DocumentSummary
+        combined = Map.fromList [ (s.id, s) | s <- metaMatched <> bodyMatched ]
+    in  sortDocumentSummaries state.filterState.sortOrder (Map.elems combined)
+
+-- | 現在選択中の文書に未保存変更があるかどうかを増分管理キャッシュから O(1) で返す。
+isCurrentDocumentDirty :: ClientState -> Bool
+isCurrentDocumentDirty state =
+    state.hasPendingEditorBody || state.draftBodyDirty || state.draftMetaDirty
+
+-- | 本文・メタデータ双方のダーティキャッシュを再計算しつつ、CodeMirror 側の未同期本文フラグは維持する。
+-- エディタをリセットしない保存・バックグラウンド同期完了時に、通信中の追加入力による未保存状態を保護する。
+syncDirtyFlagsKeepPending :: ClientState -> ClientState
+syncDirtyFlagsKeepPending state = case state.selectedDocument of
+    Nothing  -> clearDirtyFlags state
+    Just doc -> state
+        { draftBodyDirty = isDraftBodyDirty doc state.draft
+        , draftMetaDirty = isDraftMetaDirty doc state.draft
+        }
+
+-- | 本文・メタデータ双方のダーティキャッシュを選択中ドキュメントとドラフトから再計算する。
+syncAllDirtyFlags :: ClientState -> ClientState
+syncAllDirtyFlags state = case state.selectedDocument of
+    Nothing  -> clearDirtyFlags state
+    Just doc -> state
+        { draftBodyDirty       = isDraftBodyDirty doc state.draft
+        , draftMetaDirty       = isDraftMetaDirty doc state.draft
+        , hasPendingEditorBody = False
+        }
+
+-- | 本文ダーティキャッシュのみを再計算し、メタデータ側の再検証を避ける。
+syncBodyDirtyFlag :: ClientState -> ClientState
+syncBodyDirtyFlag state = case state.selectedDocument of
+    Nothing  -> clearDirtyFlags state
+    Just doc -> state
+        { draftBodyDirty       = isDraftBodyDirty doc state.draft
+        , hasPendingEditorBody = False
+        }
+
+-- | メタデータダーティキャッシュのみを再計算し、数 MB 本文の比較を回避する。
+syncMetaDirtyFlag :: ClientState -> ClientState
+syncMetaDirtyFlag state = case state.selectedDocument of
+    Nothing  -> clearDirtyFlags state
+    Just doc -> state
+        { draftMetaDirty = isDraftMetaDirty doc state.draft
+        }
+
+-- | ダーティキャッシュおよび未同期本文フラグをすべてクリアする。
+clearDirtyFlags :: ClientState -> ClientState
+clearDirtyFlags state = state
+    { draftBodyDirty       = False
+    , draftMetaDirty       = False
+    , hasPendingEditorBody = False
+    }
+
+-- | 未保存変更または保存・同期・削除・復元通信中のためブラウザ離脱確認 (@beforeunload@) を
+-- 有効にすべき状態か判定する。
+shouldGuardUnload :: ClientState -> Bool
+shouldGuardUnload state =
+    isCurrentDocumentDirty state
+        || state.pendingOfflineWrites > 0
+        || not (Set.null state.failedOfflineWriteDocIds)
+        || isJust state.savingDocument
+        || isJust state.syncingDocId
+        || isJust state.mutatingDocumentId
+        || not (Set.null state.pinningDocIds)
+        || isJust state.duplicatingDocId
+        || isJust state.restoringRevisionDoc
+        || state.isBulkTrashMutating
+        || state.isImportingDocument
+        || state.backupZip.isRestoring
+        || case state.conflictMerge of
+            Just (MergeReady ms) -> ms.isSavingMerge
+            _                    -> False
+
+-- | 現在のレイアウト密度設定とビューポート幅において、狭幅コンパクト表示が有効かを判定する。
+-- @styles.css@ の 3 段階ルール（@compact@ は @<= 899px@、@auto@ は @<= 600px@）と同期させる。
+isNarrowCompactActive :: ClientState -> Bool
+isNarrowCompactActive state = case state.displaySettings.layoutDensity of
+    DensityStandard -> False
+    DensityCompact  -> state.isNarrowViewport || state.isCompactViewport
+    DensityAuto     -> state.isCompactViewport
+
+-- | 現在の画面幅およびレイアウト密度で Side-by-Side (並べて比較) 表示が利用可能かを判定する。
+-- 狭幅モバイル (@< 900px@) およびコンパクト表示では横溢れを防ぐため @False@ を返す。
+canUseSideBySideDiff :: ClientState -> Bool
+canUseSideBySideDiff state =
+    not state.isNarrowViewport
+        && state.displaySettings.layoutDensity /= DensityCompact
+
+-- | 現在の画面幅・密度設定と希望モードから実効的な差分表示モードを決定する。
+effectiveDiffDisplayMode :: ClientState -> DiffDisplayMode
+effectiveDiffDisplayMode state
+    | canUseSideBySideDiff state = state.diffViewMode
+    | otherwise                  = DiffModeUnified
+
+-- | エディタ下段の拡張クイックバーを現在展開表示すべきかを判定する。
+isExtQuickBarExpanded :: ClientState -> Bool
+isExtQuickBarExpanded state = case state.displaySettings.extQuickBarMode of
+    ExtQuickBarExpanded  -> True
+    ExtQuickBarCollapsed -> False
+    ExtQuickBarAuto      -> not (isNarrowCompactActive state)
+
+-- | 文書一覧サイドバーの詳細フィルタ（フォルダ・タグ・並び順）を展開表示すべきかを判定する。
+-- 標準モードおよび PC 広幅では常に展開し、狭幅コンパクト時は既定で折りたたむ（手動トグルで切替可能）。
+isListFiltersExpanded :: ClientState -> Bool
+isListFiltersExpanded state
+    | not (isNarrowCompactActive state) = True
+    | otherwise                         = fromMaybe False state.listFiltersExpandedOverride
+
+-- | 詳細フィルタ領域内に隠れる非既定条件（フォルダ・タグ・並び順）の適用件数を数える。
+-- 折りたたみ時の可視インジケータ表示に用いる。
+activeDetailFilterCount :: FilterState -> Int
+activeDetailFilterCount flt =
+    folderCount + tagCount + sortCount
+  where
+    folderCount :: Int
+    folderCount = if flt.folderSelection /= FolderSelectAll then 1 else 0
+
+    tagCount :: Int
+    tagCount = if isJust flt.selectedTag then 1 else 0
+
+    sortCount :: Int
+    sortCount = if flt.sortOrder /= defaultDocumentSortOrder then 1 else 0
+
+-- | 現在のビューポート幅と表示設定から、スマートフォン向け下部固定操作バーを適用するか判定する。
+-- PC 広幅 (@>= 900px@) では設定値にかかわらず常に @False@ を返し、従来レイアウトを維持する。
+isMobileBottomToolbarActive :: ClientState -> Bool
+isMobileBottomToolbarActive state =
+    (state.isNarrowViewport || state.isCompactViewport)
+        && state.displaySettings.mobileToolbarPosition /= ToolbarTop
+
+-- | 現在のフィルタ状態から @GET /api/documents@ 用の検証済み 'DocumentListQuery' を構築する。
+buildListQueryFromFilter :: FilterState -> Either ValidationError DocumentListQuery
+buildListQueryFromFilter flt = do
+    mSearch <- mkSearchQuery flt.searchInput
+    Right defaultDocumentListQuery
+        { status       = flt.status
+        , tag          = flt.selectedTag
+        , folderFilter = filterStateToFolderFilter flt
+        , search       = mSearch
+        , sort         = flt.sortOrder
+        }
+
+-- | 検索語・タグ・フォルダのいずれかのフィルタが適用されているか判定する。
+hasActiveFilters :: FilterState -> Bool
+hasActiveFilters flt =
+    not (Txt.null (Txt.strip flt.searchInput))
+        || isJust flt.selectedTag
+        || flt.folderSelection /= FolderSelectAll
+
+-- | 文書オープン時に CodeMirror 6 エディタへ自動フォーカスしてよいかを純粋に判定する。
+-- PC 広幅・非粗ポインタかつ編集可能な通常執筆状態のみ 'True' とし、
+-- モバイル狭幅・タッチ環境（ソフトキーボードの誤展開防止）や、
+-- ゴミ箱の読み取り専用文書・プレビューモード・モーダル／補助パネル展開中は 'False' を返す。
+shouldAutoFocusEditorOnOpen :: ClientState -> Bool
+shouldAutoFocusEditorOnOpen state = case state.selectedDocument of
+    Nothing  -> False
+    Just doc ->
+        not (isTrashed doc)
+            && not state.isNarrowViewport
+            && not state.hasCoarsePointer
+            && state.editorViewMode /= ModePreview
+            && not state.revisionHistory.isHistoryOpen
+            && not state.extensionsPanelOpen
+            && not state.searchPanel.isOpen
+            && not state.commandPaletteOpen
+            && not state.exportModalOpen
+            && not state.shortcutsModalOpen
+            && not state.accountSettings.accountModalOpen
+            && not state.versionInfo.modalOpen
+            && not state.backupZip.backupModalOpen
+            && not state.diffBeforeSave.diffModalOpen
+            && not state.confirmEmptyTrash
+            && isNothing state.confirmSoftDelete
+            && isNothing state.confirmPermanentDelete
+            && isNothing state.pendingNavigation
+            && isNothing state.conflictMerge
+
+-- | 指定文書の記憶済みカーソル・スクロール位置を現在ユーザー所有分で参照し、
+-- 現在の本文長へ安全にクランプした @(cursorOffset, scrollTop)@ を返す。
+lookupClampedCursorPosition :: DocumentId -> Text -> ClientState -> Maybe (Int, Int)
+lookupClampedCursorPosition docId bodyText state = do
+    uid <- currentUserId state
+    pos <- Map.lookup docId state.cursorPositions
+    if pos.ownerId == uid
+        then Just (clampCursorOffsetToBody bodyText pos.cursorOffset, normalizeScrollTop pos.scrollTop)
+        else Nothing
+
+-- | 現在のクライアント状態から CodeMirror 6 同期ペイロードを構築する (非オープン更新向け、自動フォーカスなし)。
+buildEditorSyncPayload :: UiMessages -> Bool -> ClientState -> Maybe EditorSyncPayload
+buildEditorSyncPayload msgs shouldResetHistory =
+    buildEditorSyncPayloadWithSelection msgs shouldResetHistory Nothing
+
+-- | 文書オープン／再オープン向けに、記憶済みカーソル・スクロール位置の復元および
+-- 環境別の自動フォーカス判定を組み込んだ CodeMirror 6 同期ペイロードを構築する。
+buildEditorSyncPayloadForOpen :: UiMessages -> Bool -> ClientState -> Maybe EditorSyncPayload
+buildEditorSyncPayloadForOpen msgs shouldResetHistory state = case state.selectedDocument of
+    Nothing  -> Nothing
+    Just doc ->
+        let bodyText :: Text
+            bodyText = toText state.draft.body
+
+            mRestored :: Maybe (Int, Int)
+            mRestored = lookupClampedCursorPosition doc.id bodyText state
+        in  Just EditorSyncPayload
+                { docId               = toText doc.id
+                , version             = state.editorSyncVersion
+                , body                = bodyText
+                , format              = state.draft.format
+                , readOnly            = isTrashed doc
+                , placeholder         = formatEditorPlaceholderWithCustom msgs state.shortcutPlatform state.customShortcuts
+                , resetHistory        = shouldResetHistory
+                , selection           = Nothing
+                , initialCursorOffset = fmap fst mRestored
+                , initialScrollTop    = fmap snd mRestored
+                , autoFocus           = shouldAutoFocusEditorOnOpen state
+                }
+
+-- | 任意の選択範囲指定付きで CodeMirror 6 同期ペイロードを構築する。
+buildEditorSyncPayloadWithSelection ::
+       UiMessages
+    -> Bool
+    -> Maybe (Int, Int)
+    -> ClientState
+    -> Maybe EditorSyncPayload
+buildEditorSyncPayloadWithSelection msgs shouldResetHistory mSel state = case state.selectedDocument of
+    Nothing  -> Nothing
+    Just doc -> Just EditorSyncPayload
+        { docId               = toText doc.id
+        , version             = state.editorSyncVersion
+        , body                = toText state.draft.body
+        , format              = state.draft.format
+        , readOnly            = isTrashed doc
+        , placeholder         = formatEditorPlaceholderWithCustom msgs state.shortcutPlatform state.customShortcuts
+        , resetHistory        = shouldResetHistory
+        , selection           = mSel
+        , initialCursorOffset = Nothing
+        , initialScrollTop    = Nothing
+        , autoFocus           = False
+        }
+
+-- | 現在のプラットフォーム・有効拡張・カスタムショートカットから JS 側ディスパッチ同期ペイロードを構築する。
+buildShortcutSyncPayload :: UiMessages -> ClientState -> ShortcutSyncPayload
+buildShortcutSyncPayload msgs state =
+    let enabledExtCmds :: [(ExtensionId, CommandId, Bool)]
+        enabledExtCmds =
+            [ (entry.metadata.extensionId, cmd.commandId, cmd.markdownOnly)
+            | entry <- state.extensionCatalog
+            , Set.member entry.metadata.extensionId state.enabledExtensions
+            , cmd <- entry.commands
+            ]
+
+        (bs, gks) = buildShortcutSyncEntries state.shortcutPlatform state.customShortcuts enabledExtCmds
+    in  ShortcutSyncPayload
+            { bindings    = bs
+            , guardKeys   = gks
+            , placeholder = formatEditorPlaceholderWithCustom msgs state.shortcutPlatform state.customShortcuts
+            }
+
+-- | 範囲外でも例外を投げない安全なリスト添字参照。
+safeIndexList :: Int -> [a] -> Maybe a
+safeIndexList idx xs
+    | idx < 0   = Nothing
+    | otherwise = case drop idx xs of
+        (y : _) -> Just y
+        []      -> Nothing
+
+-- | 文書クイックスイッチャー向けのランキング済み文書候補一覧を純粋に構築する。
+-- 一覧読み込み済み文書・現在ユーザー所有のオフラインキャッシュ文書・現在選択中文書を統合し、
+-- ゴミ箱文書を除外した上で複数語／ファジー検索および MRU 優先順位を適用する。
+buildQuickDocCandidates :: UiMessages -> ClientState -> [QuickDocCandidate]
+buildQuickDocCandidates msgs state =
+    let mUid :: Maybe UserId
+        mUid = currentUserId state
+
+        ownerCachedSummaries :: [CachedDocumentSummary]
+        ownerCachedSummaries =
+            [ cd
+            | cd <- Map.elems state.cachedDocSummaries
+            , mUid == Just cd.ownerId
+            ]
+
+        cachedDocIdSet :: Set DocumentId
+        cachedDocIdSet = Set.fromList (map (\ cd -> cd.summary.id) ownerCachedSummaries)
+
+        mergedActiveDocs :: [DocumentSummary]
+        mergedActiveDocs =
+            mergeQuickDocSummaries
+                state.documentSummaries
+                (map (.summary) ownerCachedSummaries)
+                (toDocumentSummary <$> state.selectedDocument)
+
+        mCurrentId :: Maybe DocumentId
+        mCurrentId = fmap (.id) state.selectedDocument
+    in  rankQuickDocCandidates
+            state.commandPaletteQuery
+            msgs.untitledDocument
+            state.recentDocIds
+            mCurrentId
+            cachedDocIdSet
+            mergedActiveDocs
+
+-- | 表示中のエラーメッセージをクリアする。
+dismissError :: ClientState -> ClientState
+dismissError state = state { lastError = Nothing, pendingRouteError = Nothing }
+
+-- | 表示中の通知トーストをクリアする。
+dismissNotice :: ClientState -> ClientState
+dismissNotice state = state { statusNotice = Nothing }
+
+-- | 指定した持続方式で通知トーストを発行し、単調増加の世代トークンを進める。
+setStatusNotice :: NoticePersistence -> Text -> ClientState -> ClientState
+setStatusNotice persist msg state =
+    let nextSeq :: Int
+        nextSeq = state.noticeSeqCounter + 1
+    in  state
+            { statusNotice     = Just StatusNotice
+                { message     = msg
+                , persistence = persist
+                , noticeSeq   = nextSeq
+                , isPaused    = False
+                }
+            , noticeSeqCounter = nextSeq
+            }
+
+-- | 一定時間後に自動消去される通常の正常系通知を発行する。
+setAutoDismissNotice :: Text -> ClientState -> ClientState
+setAutoDismissNotice = setStatusNotice NoticeAutoDismiss
+
+-- | 手動クローズまで表示を維持する注意喚起・次アクション案内通知を発行する。
+setStickyNotice :: Text -> ClientState -> ClientState
+setStickyNotice = setStatusNotice NoticeSticky
+
+-- | すでに通知が表示されていない場合のみ自動消去通知を発行する。
+setAutoDismissNoticeIfEmpty :: Text -> ClientState -> ClientState
+setAutoDismissNoticeIfEmpty msg state = case state.statusNotice of
+    Just _  -> state
+    Nothing -> setAutoDismissNotice msg state
+
+-- | 任意の通知設定 ('Just (persist, msg)') があれば発行し、'Nothing' なら通知をクリアする。
+setMaybeNotice :: Maybe (NoticePersistence, Text) -> ClientState -> ClientState
+setMaybeNotice Nothing               state = state { statusNotice = Nothing }
+setMaybeNotice (Just (persist, msg)) state = setStatusNotice persist msg state
+
+-- | 自動消去対象の正常系通知のみをクリアし、スティッキー通知は維持する。
+clearAutoDismissNotice :: ClientState -> ClientState
+clearAutoDismissNotice state = case state.statusNotice of
+    Just n | n.persistence == NoticeAutoDismiss -> state { statusNotice = Nothing }
+    _                                           -> state
+
+-- | 指定世代の自動消去通知が未停止のまま表示中であれば消去する。
+-- 世代不一致・スティッキー通知・ホバー／フォーカス一時停止中の場合は何もしない。
+expireNoticeIfMatches :: Int -> ClientState -> ClientState
+expireNoticeIfMatches seqNo state = case state.statusNotice of
+    Just n
+        | n.noticeSeq == seqNo
+        , n.persistence == NoticeAutoDismiss
+        , not n.isPaused ->
+            state { statusNotice = Nothing }
+    _ -> state
+
+-- | 自動消去トーストのホバー／フォーカス一時停止状態を切り替える。
+-- スティッキー通知や非表示時は状態を変更しない。
+setNoticePaused :: Bool -> ClientState -> ClientState
+setNoticePaused paused state = case state.statusNotice of
+    Just n | n.persistence == NoticeAutoDismiss ->
+        state { statusNotice = Just n { isPaused = paused } }
+    _ -> state
+
+-- | 表示中の通知文言のみを取り出す。
+statusNoticeMessage :: ClientState -> Maybe Text
+statusNoticeMessage state = (.message) <$> state.statusNotice
+
+-- | 編集 / プレビュー切替ショートカット (@Ctrl+Alt+P@ / @Cmd+Option+P@) 押下時の次モードを算出する。
+-- 広幅時は @ModeEdit -> ModeSplit -> ModePreview -> ModeEdit@、狭幅時は @ModeEdit <-> ModePreview@ を巡回し、
+-- プレーンテキスト文書では常に @ModeEdit@ を維持する。
+nextEditorViewModeForToggle :: Bool -> DocumentFormat -> EditorViewMode -> EditorViewMode
+nextEditorViewModeForToggle _        FormatPlainText _           = ModeEdit
+nextEditorViewModeForToggle True     FormatMarkdown  ModeEdit    = ModePreview
+nextEditorViewModeForToggle True     FormatMarkdown  ModeSplit   = ModePreview
+nextEditorViewModeForToggle True     FormatMarkdown  ModePreview = ModeEdit
+nextEditorViewModeForToggle False    FormatMarkdown  ModeEdit    = ModeSplit
+nextEditorViewModeForToggle False    FormatMarkdown  ModeSplit   = ModePreview
+nextEditorViewModeForToggle False    FormatMarkdown  ModePreview = ModeEdit
+
+-- | 分割プレビュー更新のデバウンス待機時間 (ミリ秒)。
+splitPreviewDebounceMs :: Int
+splitPreviewDebounceMs = 350
+
+-- | 現在選択中の文書に設定されている目標文字数を取得する。
+currentDocWritingGoal :: ClientState -> Maybe Int
+currentDocWritingGoal state =
+    state.selectedDocument >>= (\ doc -> Map.lookup doc.id state.writingGoals)
+
+
+-- | 執筆統計詳細ポップオーバー展開中または現在文書に目標文字数が設定されている場合のみ、
+-- 本文変更差分に応じて 'cachedWritingStats' を遅延再計算・メモ化する。
+syncWritingStatsCache :: ClientState -> ClientState
+syncWritingStatsCache state = case state.selectedDocument of
+    Nothing ->
+        if Txt.null state.cachedWritingStatsSource && state.cachedWritingStats == emptyWritingStats
+            then state
+            else state
+                { cachedWritingStatsSource = ""
+                , cachedWritingStats       = emptyWritingStats
+                }
+    Just _
+        | not state.statsPopoverOpen && isNothing (currentDocWritingGoal state) ->
+            state
+        | otherwise ->
+            let rawBody :: Text
+                rawBody = toText state.draft.body
+            in  if rawBody == state.cachedWritingStatsSource
+                    then state
+                    else state
+                        { cachedWritingStatsSource = rawBody
+                        , cachedWritingStats       = computeWritingStats rawBody
+                        }
+
+-- | 文書切替やアウトライン閉鎖時にライブアウトラインのキャッシュを O(1) で無効化・解放する。
+invalidateOutlineCache :: ClientState -> ClientState
+invalidateOutlineCache state
+    | not state.hasCachedOutline && Txt.null state.cachedOutlineSource && null state.cachedOutlineHeadings =
+        state
+    | otherwise =
+        state
+            { hasCachedOutline      = False
+            , cachedOutlineSource   = ""
+            , cachedOutlineHeadings = []
+            }
+
+-- | プレビュー表示中またはライブアウトライン表示中かつ本文が変更された場合のみ、
+-- ソース行番号付き Markdown AST ('parseMarkdownLocated') を 1 回だけパースしてキャッシュ更新する。
+-- 文書未選択時は旧文書の AST・見出し一覧を解放してメモリ残留を防ぐ。
+syncPreviewCache :: ClientState -> ClientState
+syncPreviewCache state
+    | isNothing state.selectedDocument =
+        if not state.hasCachedPreview
+            && Txt.null state.cachedPreviewSource
+            && null state.cachedPreviewBlocks
+            && not state.hasCachedOutline
+            && Txt.null state.cachedOutlineSource
+            && null state.cachedOutlineHeadings
+            then state
+            else state
+                { hasCachedPreview      = False
+                , cachedPreviewSource   = ""
+                , cachedPreviewBlocks   = []
+                , hasCachedOutline      = False
+                , cachedOutlineSource   = ""
+                , cachedOutlineHeadings = []
+                }
+    | state.draft.format /= FormatMarkdown =
+        if not state.hasCachedOutline && Txt.null state.cachedOutlineSource && null state.cachedOutlineHeadings
+            then state
+            else state
+                { hasCachedOutline      = False
+                , cachedOutlineSource   = ""
+                , cachedOutlineHeadings = []
+                }
+    | not previewStale && not outlineStale =
+        state
+    | otherwise =
+        let located :: [LocatedMarkdownBlock]
+            located = parseMarkdownLocated rawBody
+
+            withPreview :: ClientState
+            withPreview =
+                if previewStale
+                    then state
+                        { hasCachedPreview    = True
+                        , cachedPreviewSource = rawBody
+                        , cachedPreviewBlocks = located
+                        }
+                    else state
+        in  if outlineStale
+                then withPreview
+                    { hasCachedOutline      = True
+                    , cachedOutlineSource   = rawBody
+                    , cachedOutlineHeadings = extractOutlineHeadings located
+                    }
+                else withPreview
+  where
+    rawBody :: Text
+    rawBody = toText state.draft.body
+
+    needsPreview :: Bool
+    needsPreview = state.editorViewMode /= ModeEdit
+
+    needsOutline :: Bool
+    needsOutline = state.outlinePanelOpen
+
+    previewStale :: Bool
+    previewStale =
+        needsPreview && not (state.hasCachedPreview && state.cachedPreviewSource == rawBody)
+
+    outlineStale :: Bool
+    outlineStale =
+        needsOutline && not (state.hasCachedOutline && state.cachedOutlineSource == rawBody)
+
+-- | 選択文書が編集可能状態（ゴミ箱外・エディタ表示中・非プレビュー専用・履歴閉鎖中）かを判定する。
+canRunEditableHelper :: ClientState -> Bool
+canRunEditableHelper st =
+    maybe False (not . isTrashed) st.selectedDocument
+        && isEditorPaneVisible st
+        && st.editorViewMode /= ModePreview
+        && not st.revisionHistory.isHistoryOpen
+        && not st.extensionsPanelOpen
+
+-- | 選択文書が編集可能な Markdown 文書であり、Markdown 補助操作を実行できるかを判定する。
+canRunMarkdownHelper :: ClientState -> Bool
+canRunMarkdownHelper st =
+    canRunEditableHelper st && st.draft.format == FormatMarkdown
+
+-- | コード折りたたみ操作（全折畳・全展開）は本文を変更しない表示操作のため、
+-- ゴミ箱内の読み取り専用 Markdown 文書でもエディタ表示中であれば許可する。
+canFoldMarkdownEditor :: ClientState -> Bool
+canFoldMarkdownEditor st =
+    isJust st.selectedDocument
+        && st.draft.format == FormatMarkdown
+        && isEditorPaneVisible st
+        && st.editorViewMode /= ModePreview
+        && not st.revisionHistory.isHistoryOpen
+        && not st.extensionsPanelOpen
+
+-- | ライブアウトラインパネルの開閉・ジャンプ操作を受け付けられる Markdown 表示コンテキストか判定する。
+-- 編集・分割・プレビューの全モードおよびゴミ箱内の読み取り専用 Markdown 文書で許可する。
+canToggleOutlinePanel :: ClientState -> Bool
+canToggleOutlinePanel st =
+    isJust st.selectedDocument
+        && st.draft.format == FormatMarkdown
+        && isEditorPaneVisible st
+        && not st.revisionHistory.isHistoryOpen
+        && not st.extensionsPanelOpen
+
+-- | 集中（Zen）モードを有効・維持できる編集コンテキストか判定する。
+-- Markdown / プレーンテキスト双方で利用でき、文書未選択・一覧ペイン・履歴／拡張パネル展開時は解除する。
+canToggleZenMode :: ClientState -> Bool
+canToggleZenMode st =
+    isJust st.selectedDocument
+        && isEditorPaneVisible st
+        && not st.revisionHistory.isHistoryOpen
+        && not st.extensionsPanelOpen
+
+-- | 集中（Zen）モードの ON/OFF 遷移を純粋に適用する。
+-- ツールバーボタン ('ToggleZenMode') とショートカット ('EvtToggleZenMode') で単一ソース化し、
+-- 突入時は競合する表示バー・整理パネル・統計ポップオーバー・オーバーフローメニューを閉じる。
+toggleZenModeState :: ClientState -> ClientState
+toggleZenModeState s =
+    let nextZen :: Bool
+        nextZen = not s.zenModeActive
+    in  s
+            { zenModeActive       = nextZen
+            , displaySettingsOpen = not nextZen && s.displaySettingsOpen
+            , displayAdvancedOpen = not nextZen && s.displayAdvancedOpen
+            , metadataPanelOpen   = not nextZen && s.metadataPanelOpen
+            , statsPopoverOpen    = not nextZen && s.statsPopoverOpen
+            , headerMenuOpen      = False
+            , toolbarMenuOpen     = False
+            }
+
+-- | 現在の画面幅・モバイルペイン選択状態でエディタペインが画面上に表示されているかを判定する。
+isEditorPaneVisible :: ClientState -> Bool
+isEditorPaneVisible st = not (st.isNarrowViewport && st.mobilePane == PaneList)
+
+-- | 現在エディタがキーボードマクロの録画・再生を受け付けられる状態かを判定する。
+-- ビュー層 ('View.hs') と更新層 ('App.hs') で判定を単一ソース化するために公開する。
+isEditorEditableForMacro :: ClientState -> Bool
+isEditorEditableForMacro stNow = case stNow.selectedDocument of
+    Just doc ->
+        not (isTrashed doc)
+            && isEditorPaneVisible stNow
+            && stNow.editorViewMode /= ModePreview
+            && not stNow.revisionHistory.isHistoryOpen
+            && not stNow.extensionsPanelOpen
+            && isNothing stNow.savingDocument
+            && isNothing stNow.mutatingDocumentId
+            && isNothing stNow.restoringRevisionDoc
+    Nothing ->
+        False
+
+-- | 背景キーボード操作やショートカット実行を抑止すべきモーダルダイアログが開いているかを判定する。
+hasBlockingModalOpen :: ClientState -> Bool
+hasBlockingModalOpen st =
+    st.accountSettings.accountModalOpen
+        || st.versionInfo.modalOpen
+        || st.backupZip.backupModalOpen
+        || st.diffBeforeSave.diffModalOpen
+        || st.macroUiState.macroRepeatModalOpen
+        || st.macroUiState.macroManagerModalOpen
+        || isJust st.conflictMerge
+        || isJust st.pendingNavigation
+        || isJust st.confirmSoftDelete
+        || isJust st.confirmPermanentDelete
+        || st.confirmEmptyTrash
+        || isJust st.revisionHistory.confirmRestoreRev
+
+-- | オフライン起動時にキャッシュ済みユーザープロフィールからローカルワークスペースを初期化する。
+-- CSRF トークンを持たない 'AuthOfflineCached' 状態とし、オフラインキャッシュ一覧表示モードを有効化する。
+resetWorkspaceForOfflineCached ::
+       UserProfile
+    -> Maybe (NoticePersistence, Text)
+    -> ClientState
+    -> ClientState
+resetWorkspaceForOfflineCached profile mNotice state =
+    setMaybeNotice mNotice state
+    { authState                    = AuthOfflineCached profile
+    , authSessionSeq               = state.authSessionSeq + 1
+    , displaySettings              =
+        case currentUserId state of
+            Just prevUid | prevUid /= profile.id ->
+                resetSyncedDisplayToBaseline state.guestDisplaySettings state.displaySettings
+            _ -> state.displaySettings
+    , isLoggingOut                 = False
+    , isRevalidatingAuth           = False
+    , isCheckingVisibilityAuth     = False
+    , networkStatus                = NetworkOffline
+    , mobilePane                   = PaneList
+    , editorViewMode               = ModeEdit
+    , filterState                  = defaultFilterState
+    , availableTags                = []
+    , availableFolders             = []
+    , folderCountsResponse         = emptyFolderListResponse
+    , collapsedFolders             = Set.empty
+    , pinningDocIds                = Set.empty
+    , duplicatingDocId             = Nothing
+    , documentSummaries            = []
+    , totalDocuments               = 0
+    , serverListOffset             = 0
+    , listRequestSeq               = state.listRequestSeq + 1
+    , isLoadingDocuments           = False
+    , isLoadingMoreDocuments       = False
+    , isCreatingDocument           = False
+    , isImportingDocument          = False
+    , isBulkExporting              = False
+    , bulkExportSeq                = state.bulkExportSeq + 1
+    , bulkExportProgress           = Nothing
+    , bulkExportHandle             = Nothing
+    , isBulkTrashMutating          = False
+    , bulkTrashSeq                 = state.bulkTrashSeq + 1
+    , bulkTrashProgress            = Nothing
+    , confirmEmptyTrash            = False
+    , confirmSoftDelete            = Nothing
+    , accountSettings              = emptyAccountSettingsState
+    , pendingListReloadAfterCreate = False
+    , pendingListReloadAfterImport = False
+    , openingDocumentId            = Nothing
+    , selectedRefreshSeq           = state.selectedRefreshSeq + 1
+    , autoOpeningDraftId           = Nothing
+    , openingHistoryMode           = Nothing
+    , openingFromDeepLink          = False
+    , savingDocument               = Nothing
+    , savingBaseDocument           = Nothing
+    , mutatingDocumentId           = Nothing
+    , restoringRevisionDoc         = Nothing
+    , selectedDocument             = Nothing
+    , draft                        = emptyEditorDraft
+    , draftBodyDirty               = False
+    , draftMetaDirty               = False
+    , hasPendingEditorBody         = False
+    , previewDebounceSeq           = state.previewDebounceSeq + 1
+    , hasCachedPreview             = False
+    , cachedPreviewSource          = ""
+    , cachedPreviewBlocks          = []
+    , previewRenderLimit           = defaultPreviewRenderLimit
+    , outlinePanelOpen             = False
+    , hasCachedOutline             = False
+    , cachedOutlineSource          = ""
+    , cachedOutlineHeadings        = []
+    , storedDrafts                 = Map.empty
+    , draftSyncState               = DraftSyncIdle
+    , restoredDraftDocId           = Nothing
+    , staleDraftPrompt             = Nothing
+    , orphanedDrafts               = Map.empty
+    , cachedDocuments              = Map.empty
+    , cachedDocSummaries           = Map.empty
+    , cacheAccessSeq               = 0
+    , cacheAccessOrder             = Map.empty
+    , pendingSaves                 = Map.empty
+    , syncConflicts                = Map.empty
+    , syncingDocId                 = Nothing
+    , syncingItem                  = Nothing
+    , syncSkippedDocIds            = Set.empty
+    , syncLockHeld                 = False
+    , syncLockRequesting           = False
+    , retrySyncAfterLockFail       = False
+    , isServingOfflineCache        = True
+    , offlineStoreLoading          = False
+    , draftsLoading                = False
+    , cursorPositionsLoading       = False
+    , cursorPositions              = Map.empty
+    , dirtyCursorDocIds            = Set.empty
+    , cursorPushInFlight           = False
+    , cursorTouchedInSession       = Set.empty
+    , cursorNeedsStamp             = Set.empty
+    , cursorPendingServerResp      = Nothing
+    , pendingOfflineWrites         = 0
+    , failedOfflineWriteDocIds     = Set.empty
+    , pendingSaveRollbacks         = Map.empty
+    , conflictWriteRollbacks       = Map.empty
+    , conflictMerge                = Nothing
+    , mergeRequestSeq              = state.mergeRequestSeq + 1
+    , editorSyncVersion            = state.editorSyncVersion + 1
+    , editorStats                  = emptyEditorStats
+    , writingGoals                 = Map.empty
+    , statsPopoverOpen             = False
+    , goalInput                    = ""
+    , goalInputError               = Nothing
+    , cachedWritingStatsSource     = ""
+    , cachedWritingStats           = emptyWritingStats
+    , canUndo                      = False
+    , canRedo                      = False
+    , metadataPanelOpen            = False
+    , searchPanel                  = emptySearchPanelState
+    , revisionHistory              = resetRevisionHistory state.revisionHistory
+    , extensionsPanelOpen          = False
+    , headerMenuOpen               = False
+    , toolbarMenuOpen              = False
+    , zenModeActive                = False
+    , listFiltersExpandedOverride  = Nothing
+    , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
+    , extensionParams              = Map.empty
+    , customShortcuts              = Map.empty
+    , macroStore                   = defaultMacroStore
+    , macroUiState                 = emptyMacroUiState
+        { macroRecordSeq = state.macroUiState.macroRecordSeq + 1
+        , macroReplaySeq = state.macroUiState.macroReplaySeq + 1
+        }
+    , userPrefsMutationSeq         = state.userPrefsMutationSeq + 1
+    , prefsVersion                 = 0
+    , prefsDirty                   = False
+    , prefsLastSyncedPayload       = Nothing
+    , prefsLocalLoaded             = False
+    , prefsLocalLoading            = False
+    , prefsLocalBasePayload        = Nothing
+    , prefsPreEditDisplay          = Nothing
+    , prefsUserDisplayLoadedOrEdited = False
+    , prefsServerLoaded            = False
+    , prefsPendingServerResp       = Nothing
+    , prefsPushInFlight            = False
+    , prefsNeedPullAfterPush       = False
+    , prefsConflictRetries         = 0
+    , prefsSyncStatus              = PrefsSyncIdle
+    , commandPaletteOpen           = False
+    , commandPaletteQuery          = ""
+    , paletteMode                  = PaletteModeCommands
+    , paletteActiveIndex           = 0
+    , recentDocIds                 = []
+    , recentCmdKeys                = []
+    , exportModalOpen              = False
+    , shortcutsModalOpen           = False
+    , shortcutEditor               = emptyShortcutEditorState
+    , shortcutsTransferError       = Nothing
+    , pendingNavigation            = Nothing
+    , pendingNavAfterSave          = Nothing
+    , pendingImportDiscardDocId    = Nothing
+    , confirmPermanentDelete       = Nothing
+    , lastError                    = state.pendingRouteError
+    , pendingRouteError            = Nothing
+    , versionInfo                  = emptyVersionInfoModalState { fetchSeq = state.versionInfo.fetchSeq + 1 }
+    , backupZip                    = resetBackupZipModalState state.backupZip
+    , diffViewMode                 = DiffModeUnified
+    , diffBeforeSave               = initialDiffBeforeSaveState
+    }
+
+-- | 新たな認証セッション確立時にワークスペース上の旧ユーザー状態を初期化し、新セッションの実行準備を整える。
+resetWorkspaceForAuthenticated ::
+       AuthSessionResponse
+    -> Maybe (NoticePersistence, Text)
+    -> ClientState
+    -> ClientState
+resetWorkspaceForAuthenticated session mNotice state =
+    setMaybeNotice mNotice state
+    { authState                    = AuthAuthenticated session
+    , authSessionSeq               = state.authSessionSeq + 1
+    , displaySettings              =
+        case currentUserId state of
+            Just prevUid | prevUid /= session.user.id ->
+                resetSyncedDisplayToBaseline state.guestDisplaySettings state.displaySettings
+            _ -> state.displaySettings
+    , isLoggingOut                 = False
+    , isRevalidatingAuth           = False
+    , isCheckingVisibilityAuth     = False
+    , mobilePane                   = PaneList
+    , editorViewMode               = ModeEdit
+    , filterState                  = defaultFilterState
+    , availableTags                = []
+    , availableFolders             = []
+    , folderCountsResponse         = emptyFolderListResponse
+    , collapsedFolders             = Set.empty
+    , pinningDocIds                = Set.empty
+    , duplicatingDocId             = Nothing
+    , documentSummaries            = []
+    , totalDocuments               = 0
+    , serverListOffset             = 0
+    , listRequestSeq               = state.listRequestSeq + 1
+    , isLoadingDocuments           = False
+    , isLoadingMoreDocuments       = False
+    , isCreatingDocument           = False
+    , isImportingDocument          = False
+    , isBulkExporting              = False
+    , bulkExportSeq                = state.bulkExportSeq + 1
+    , bulkExportProgress           = Nothing
+    , bulkExportHandle             = Nothing
+    , isBulkTrashMutating          = False
+    , bulkTrashSeq                 = state.bulkTrashSeq + 1
+    , bulkTrashProgress            = Nothing
+    , confirmEmptyTrash            = False
+    , confirmSoftDelete            = Nothing
+    , accountSettings              = emptyAccountSettingsState
+    , pendingListReloadAfterCreate = False
+    , pendingListReloadAfterImport = False
+    , openingDocumentId            = Nothing
+    , selectedRefreshSeq           = state.selectedRefreshSeq + 1
+    , autoOpeningDraftId           = Nothing
+    , openingHistoryMode           = Nothing
+    , openingFromDeepLink          = False
+    , savingDocument               = Nothing
+    , savingBaseDocument           = Nothing
+    , mutatingDocumentId           = Nothing
+    , restoringRevisionDoc         = Nothing
+    , selectedDocument             = Nothing
+    , draft                        = emptyEditorDraft
+    , draftBodyDirty               = False
+    , draftMetaDirty               = False
+    , hasPendingEditorBody         = False
+    , previewDebounceSeq           = state.previewDebounceSeq + 1
+    , hasCachedPreview             = False
+    , cachedPreviewSource          = ""
+    , cachedPreviewBlocks          = []
+    , previewRenderLimit           = defaultPreviewRenderLimit
+    , outlinePanelOpen             = False
+    , hasCachedOutline             = False
+    , cachedOutlineSource          = ""
+    , cachedOutlineHeadings        = []
+    , storedDrafts                 = Map.empty
+    , draftSyncState               = DraftSyncIdle
+    , restoredDraftDocId           = Nothing
+    , staleDraftPrompt             = Nothing
+    , orphanedDrafts               = Map.empty
+    , cachedDocuments              = Map.empty
+    , cachedDocSummaries           = Map.empty
+    , cacheAccessSeq               = 0
+    , cacheAccessOrder             = Map.empty
+    , pendingSaves                 = Map.empty
+    , syncConflicts                = Map.empty
+    , syncingDocId                 = Nothing
+    , syncingItem                  = Nothing
+    , syncSkippedDocIds            = Set.empty
+    , syncLockHeld                 = False
+    , syncLockRequesting           = False
+    , retrySyncAfterLockFail       = False
+    , isServingOfflineCache        = False
+    , offlineStoreLoading          = False
+    , draftsLoading                = False
+    , cursorPositionsLoading       = False
+    , cursorPositions              = Map.empty
+    , dirtyCursorDocIds            = Set.empty
+    , cursorPushInFlight           = False
+    , cursorTouchedInSession       = Set.empty
+    , cursorNeedsStamp             = Set.empty
+    , cursorPendingServerResp      = Nothing
+    , pendingOfflineWrites         = 0
+    , failedOfflineWriteDocIds     = Set.empty
+    , pendingSaveRollbacks         = Map.empty
+    , conflictWriteRollbacks       = Map.empty
+    , conflictMerge                = Nothing
+    , mergeRequestSeq              = state.mergeRequestSeq + 1
+    , editorSyncVersion            = state.editorSyncVersion + 1
+    , editorStats                  = emptyEditorStats
+    , writingGoals                 = Map.empty
+    , statsPopoverOpen             = False
+    , goalInput                    = ""
+    , goalInputError               = Nothing
+    , cachedWritingStatsSource     = ""
+    , cachedWritingStats           = emptyWritingStats
+    , canUndo                      = False
+    , canRedo                      = False
+    , metadataPanelOpen            = False
+    , searchPanel                  = emptySearchPanelState
+    , revisionHistory              = resetRevisionHistory state.revisionHistory
+    , extensionsPanelOpen          = False
+    , headerMenuOpen               = False
+    , toolbarMenuOpen              = False
+    , zenModeActive                = False
+    , listFiltersExpandedOverride  = Nothing
+    , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
+    , extensionParams              = Map.empty
+    , customShortcuts              = Map.empty
+    , macroStore                   = defaultMacroStore
+    , macroUiState                 = emptyMacroUiState
+        { macroRecordSeq = state.macroUiState.macroRecordSeq + 1
+        , macroReplaySeq = state.macroUiState.macroReplaySeq + 1
+        }
+    , userPrefsMutationSeq         = state.userPrefsMutationSeq + 1
+    , prefsVersion                 = 0
+    , prefsDirty                   = False
+    , prefsLastSyncedPayload       = Nothing
+    , prefsLocalLoaded             = False
+    , prefsLocalLoading            = False
+    , prefsLocalBasePayload        = Nothing
+    , prefsPreEditDisplay          = Nothing
+    , prefsUserDisplayLoadedOrEdited = False
+    , prefsServerLoaded            = False
+    , prefsPendingServerResp       = Nothing
+    , prefsPushInFlight            = False
+    , prefsNeedPullAfterPush       = False
+    , prefsConflictRetries         = 0
+    , prefsSyncStatus              = PrefsSyncIdle
+    , commandPaletteOpen           = False
+    , commandPaletteQuery          = ""
+    , paletteMode                  = PaletteModeCommands
+    , paletteActiveIndex           = 0
+    , recentDocIds                 = []
+    , recentCmdKeys                = []
+    , exportModalOpen              = False
+    , shortcutsModalOpen           = False
+    , shortcutEditor               = emptyShortcutEditorState
+    , shortcutsTransferError       = Nothing
+    , pendingNavigation            = Nothing
+    , pendingNavAfterSave          = Nothing
+    , pendingImportDiscardDocId    = Nothing
+    , confirmPermanentDelete       = Nothing
+    , lastError                    = state.pendingRouteError
+    , pendingRouteError            = Nothing
+    , versionInfo                  = emptyVersionInfoModalState { fetchSeq = state.versionInfo.fetchSeq + 1 }
+    , backupZip                    = resetBackupZipModalState state.backupZip
+    , diffViewMode                 = DiffModeUnified
+    , diffBeforeSave               = initialDiffBeforeSaveState
+    }
+
+-- | IndexedDB から読み込んだドラフト一覧を、指定された所有ユーザー ID に一致するものだけに絞り込む。
+filterDraftsForOwner :: UserId -> [StoredDraft] -> [StoredDraft]
+filterDraftsForOwner uid = filter (\ sd -> sd.ownerId == Just uid)
+
+-- | 現在のフォルダ・タグフィルタ選択状態を引き継いで新規文書作成リクエストを構築する。
+buildCreateRequestFromFilter :: FilterState -> CreateDocumentRequest
+buildCreateRequestFromFilter flt
+    | flt.status == StatusTrashed = defaultCreateDocumentRequest
+    | otherwise =
+        let initialTags :: TagSet
+            initialTags = case flt.selectedTag of
+                Nothing -> emptyTagSet
+                Just t  -> fromRight emptyTagSet (mkTagSetFromTexts [toText t])
+        in  CreateDocumentRequest
+                { title    = defaultCreateDocumentRequest.title
+                , body     = defaultCreateDocumentRequest.body
+                , format   = defaultCreateDocumentRequest.format
+                , folder   = selectedFolderPath flt
+                , tags     = initialTags
+                , isPinned = False
+                }
+
+-- | 編集ドラフトのタイトル入力文字列を更新する。
+setDraftTitle :: Text -> EditorDraft -> EditorDraft
+setDraftTitle nextTitle d = EditorDraft
+    { titleInput  = nextTitle
+    , body        = d.body
+    , format      = d.format
+    , folderInput = d.folderInput
+    , tagsInput   = d.tagsInput
+    }
+
+-- | 編集ドラフトの本文を更新する。
+setDraftBody :: DocumentBody -> EditorDraft -> EditorDraft
+setDraftBody nextBody d = EditorDraft
+    { titleInput  = d.titleInput
+    , body        = nextBody
+    , format      = d.format
+    , folderInput = d.folderInput
+    , tagsInput   = d.tagsInput
+    }
+
+-- | 編集ドラフトのフォーマット種別を更新する。
+setDraftFormat :: DocumentFormat -> EditorDraft -> EditorDraft
+setDraftFormat nextFmt d = EditorDraft
+    { titleInput  = d.titleInput
+    , body        = d.body
+    , format      = nextFmt
+    , folderInput = d.folderInput
+    , tagsInput   = d.tagsInput
+    }
+
+-- | 編集ドラフトのフォルダ入力文字列を更新する。
+setDraftFolder :: Text -> EditorDraft -> EditorDraft
+setDraftFolder nextFolder d = EditorDraft
+    { titleInput  = d.titleInput
+    , body        = d.body
+    , format      = d.format
+    , folderInput = nextFolder
+    , tagsInput   = d.tagsInput
+    }
+
+-- | 編集ドラフトのタグ入力文字列を更新する。
+setDraftTags :: Text -> EditorDraft -> EditorDraft
+setDraftTags nextTags d = EditorDraft
+    { titleInput  = d.titleInput
+    , body        = d.body
+    , format      = d.format
+    , folderInput = d.folderInput
+    , tagsInput   = nextTags
+    }
+
+-- | 一覧フィルタのステータス種別（通常／ゴミ箱）を更新する。
+setFilterStatus :: DocumentStatusFilter -> FilterState -> FilterState
+setFilterStatus nextStatus flt = FilterState
+    { status            = nextStatus
+    , searchInput       = flt.searchInput
+    , selectedTag       = flt.selectedTag
+    , folderSelection   = flt.folderSelection
+    , includeSubfolders = flt.includeSubfolders
+    , sortOrder         = flt.sortOrder
+    }
+
+-- | 一覧フィルタの配下フォルダ包含フラグを更新する。
+setFilterIncludeSubfolders :: Bool -> FilterState -> FilterState
+setFilterIncludeSubfolders inc flt = FilterState
+    { status            = flt.status
+    , searchInput       = flt.searchInput
+    , selectedTag       = flt.selectedTag
+    , folderSelection   = flt.folderSelection
+    , includeSubfolders = inc
+    , sortOrder         = flt.sortOrder
+    }
+
+-- | 検索パネルの検索クエリ文字列を更新する。
+setSearchQueryText :: Text -> SearchPanelState -> SearchPanelState
+setSearchQueryText nextQuery sp = SearchPanelState
+    { isOpen        = sp.isOpen
+    , showReplace   = sp.showReplace
+    , query         = nextQuery
+    , replacement   = sp.replacement
+    , caseSensitive = sp.caseSensitive
+    , wholeWord     = sp.wholeWord
+    , useRegex      = sp.useRegex
+    , matchCount    = sp.matchCount
+    , activeMatch   = sp.activeMatch
+    , matchCapped   = sp.matchCapped
+    , regexError    = sp.regexError
+    }
+
+-- | 検索パネルの置換文字列を更新する。
+setSearchReplaceText :: Text -> SearchPanelState -> SearchPanelState
+setSearchReplaceText nextReplace sp = SearchPanelState
+    { isOpen        = sp.isOpen
+    , showReplace   = sp.showReplace
+    , query         = sp.query
+    , replacement   = nextReplace
+    , caseSensitive = sp.caseSensitive
+    , wholeWord     = sp.wholeWord
+    , useRegex      = sp.useRegex
+    , matchCount    = sp.matchCount
+    , activeMatch   = sp.activeMatch
+    , matchCapped   = sp.matchCapped
+    , regexError    = sp.regexError
+    }
+
+-- | 検索パネルの大文字／小文字区別フラグを反転する。
+toggleSearchCase :: SearchPanelState -> SearchPanelState
+toggleSearchCase sp = SearchPanelState
+    { isOpen        = sp.isOpen
+    , showReplace   = sp.showReplace
+    , query         = sp.query
+    , replacement   = sp.replacement
+    , caseSensitive = not sp.caseSensitive
+    , wholeWord     = sp.wholeWord
+    , useRegex      = sp.useRegex
+    , matchCount    = sp.matchCount
+    , activeMatch   = sp.activeMatch
+    , matchCapped   = sp.matchCapped
+    , regexError    = sp.regexError
+    }
+
+-- | 検索パネルの単語単位一致フラグを反転する。
+toggleSearchWholeWord :: SearchPanelState -> SearchPanelState
+toggleSearchWholeWord sp = SearchPanelState
+    { isOpen        = sp.isOpen
+    , showReplace   = sp.showReplace
+    , query         = sp.query
+    , replacement   = sp.replacement
+    , caseSensitive = sp.caseSensitive
+    , wholeWord     = not sp.wholeWord
+    , useRegex      = sp.useRegex
+    , matchCount    = sp.matchCount
+    , activeMatch   = sp.activeMatch
+    , matchCapped   = sp.matchCapped
+    , regexError    = sp.regexError
+    }
+
+-- | 検索パネルの正規表現検索フラグを反転する。
+toggleSearchRegexMode :: SearchPanelState -> SearchPanelState
+toggleSearchRegexMode sp = SearchPanelState
+    { isOpen        = sp.isOpen
+    , showReplace   = sp.showReplace
+    , query         = sp.query
+    , replacement   = sp.replacement
+    , caseSensitive = sp.caseSensitive
+    , wholeWord     = sp.wholeWord
+    , useRegex      = not sp.useRegex
+    , matchCount    = sp.matchCount
+    , activeMatch   = sp.activeMatch
+    , matchCapped   = sp.matchCapped
+    , regexError    = sp.regexError
+    }
+
+-- | CodeMirror 6 から通知された最新の一致件数・位置ステータスを検索パネルへ反映する。
+setSearchStatus :: EditorSearchStatus -> SearchPanelState -> SearchPanelState
+setSearchStatus st sp = SearchPanelState
+    { isOpen        = sp.isOpen
+    , showReplace   = sp.showReplace
+    , query         = sp.query
+    , replacement   = sp.replacement
+    , caseSensitive = sp.caseSensitive
+    , wholeWord     = sp.wholeWord
+    , useRegex      = sp.useRegex
+    , matchCount    = st.matchCount
+    , activeMatch   = st.activeMatch
+    , matchCapped   = st.matchCapped
+    , regexError    = st.regexError
+    }
+
+-- | 文書フォーマットに応じて表示モードを正規化する（プレーンテキスト時は常に 'ModeEdit'）。
+normalizeViewMode :: DocumentFormat -> EditorViewMode -> EditorViewMode
+normalizeViewMode FormatPlainText _    = ModeEdit
+normalizeViewMode FormatMarkdown  mode = mode
+
+-- | 現在選択中の文書・編集ドラフト・ダーティフラグ・関連パネル状態をすべてクリアする。
+clearSelectedDocumentState :: ClientState -> ClientState
+clearSelectedDocumentState s = clearDirtyFlags s
+    { selectedDocument         = Nothing
+    , draft                    = emptyEditorDraft
+    , editorStats              = emptyEditorStats
+    , canUndo                  = False
+    , canRedo                  = False
+    , draftSyncState           = DraftSyncIdle
+    , restoredDraftDocId       = Nothing
+    , staleDraftPrompt         = Nothing
+    , revisionHistory          = resetRevisionHistory s.revisionHistory
+    , extensionsPanelOpen      = False
+    , commandPaletteOpen       = False
+    , commandPaletteQuery      = ""
+    , exportModalOpen          = False
+    , diffBeforeSave           = closeDiffBeforeSaveState s.diffBeforeSave
+    , searchPanel              = emptySearchPanelState
+    , statsPopoverOpen         = False
+    , goalInput                = ""
+    , goalInputError           = Nothing
+    , cachedWritingStatsSource = ""
+    , cachedWritingStats       = emptyWritingStats
+    }
+
+-- | 一覧取得・オフラインキャッシュ反映時に上書き消去すべきでないルーティング／ディープリンク由来エラーかを判定する。
+isStickyRouteError :: UiMessages -> Maybe Text -> Bool
+isStickyRouteError msgs mErr =
+    mErr == Just msgs.errInvalidDocumentUrl
+        || mErr == Just msgs.errDeepLinkUnavailable
+        || mErr == Just msgs.errDeepLinkOfflineUnavailable
+
+-- | 所有者一致の未同期保存キューエントリを検索する。
+findOwnedPendingSave :: UserId -> DocumentId -> Map DocumentId PendingSyncSave -> Maybe PendingSyncSave
+findOwnedPendingSave uid targetId pendingMap =
+    case Map.lookup targetId pendingMap of
+        Just ps | ps.ownerId == uid -> Just ps
+        _                           -> Nothing
+
+-- | 未同期保存キュー ('PendingSyncSave') の最新内容を既存 'Document' へ上書き合成する。
+overlayPendingSaveOnDocument :: PendingSyncSave -> Document -> Document
+overlayPendingSaveOnDocument ps doc = Document
+    { id        = doc.id
+    , title     = ps.title
+    , body      = ps.body
+    , format    = ps.format
+    , folder    = ps.folder
+    , tags      = ps.tags
+    , isPinned  = fromMaybe doc.isPinned ps.isPinned
+    , revision  = doc.revision
+    , createdAt = doc.createdAt
+    , updatedAt = ps.queuedAt
+    , deletedAt = doc.deletedAt
+    }
+
+-- | サーバ未同期のローカル新規文書 ('PendingSyncSave') をエクスポート用 'Document' へ変換する。
+pendingSaveToDocument :: PendingSyncSave -> Document
+pendingSaveToDocument ps = Document
+    { id        = ps.docId
+    , title     = ps.title
+    , body      = ps.body
+    , format    = ps.format
+    , folder    = ps.folder
+    , tags      = ps.tags
+    , isPinned  = fromMaybe False ps.isPinned
+    , revision  = ps.baseRevision
+    , createdAt = ps.queuedAt
+    , updatedAt = ps.queuedAt
+    , deletedAt = Nothing
+    }
+
+-- | 一括エクスポート対象文書一覧へ、該当ユーザーの未同期保存キュー ('pendingSaves') を
+-- 上書き合成およびローカル新規文書の追加として反映する。
+applyPendingSavesToBulkDocs :: UserId -> Map DocumentId PendingSyncSave -> [Document] -> [Document]
+applyPendingSavesToBulkDocs uid pendingMap baseDocs =
+    let baseMap :: Map DocumentId Document
+        baseMap = Map.fromList [(d.id, d) | d <- baseDocs]
+
+        ownedPending :: [PendingSyncSave]
+        ownedPending = [ps | ps <- Map.elems pendingMap, ps.ownerId == uid]
+
+        mergedMap :: Map DocumentId Document
+        mergedMap = foldl' applyOne baseMap ownedPending
+    in  Map.elems mergedMap
+  where
+    applyOne :: Map DocumentId Document -> PendingSyncSave -> Map DocumentId Document
+    applyOne acc ps = case Map.lookup ps.docId acc of
+        Just existing -> Map.insert ps.docId (overlayPendingSaveOnDocument ps existing) acc
+        Nothing       -> Map.insert ps.docId (pendingSaveToDocument ps) acc
+

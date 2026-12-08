@@ -1,0 +1,1976 @@
+{-# LANGUAGE CPP                   #-}
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE StandaloneDeriving    #-}
+
+module TamaTsuzura.Client.State
+    ( defaultNoticeAutoDismissMs
+    , NoticePersistence(..)
+    , StatusNotice(..)
+    , NoticeTimerClient(..)
+    , noopNoticeTimerClient
+    , browserNoticeTimerClient
+    , SystemDiagnosticsClient(..)
+    , noopSystemDiagnosticsClient
+    , browserSystemDiagnosticsClient
+    , ClientEnv(..)
+    , defaultClientEnv
+    , defaultClientEnvWithBase
+    , ConnectionStatus(..)
+    , AuthFormMode(..)
+    , AuthFormState(..)
+    , emptyAuthFormState
+    , AccountSettingsState(..)
+    , emptyAccountSettingsState
+    , isAccountSettingsBusy
+    , ServerVersionLoadState(..)
+    , VersionComparison(..)
+    , VersionInfoModalState(..)
+    , emptyVersionInfoModalState
+    , compareClientAndServerVersion
+    , AuthState(..)
+    , currentAuthSession
+    , currentUserProfile
+    , currentUserId
+    , MobilePane(..)
+    , EditorViewMode(..)
+    , PendingNavigation(..)
+    , FilterState(..)
+    , defaultFilterState
+    , selectedFolderPath
+    , filterStateToFolderFilter
+    , EditorDraft(..)
+    , emptyEditorDraft
+    , DraftReconcileResult(..)
+    , SearchPanelState(..)
+    , emptySearchPanelState
+    , RevisionDetailTab(..)
+    , RevisionHistoryState(..)
+    , emptyRevisionHistoryState
+    , resetRevisionHistory
+    , PrefsSyncStatus(..)
+    , maxPrefsConflictRetries
+    , DiffBeforeSaveContext(..)
+    , DiffBeforeSaveState(..)
+    , initialDiffBeforeSaveState
+    , closeDiffBeforeSaveState
+    , MetadataField(..)
+    , MetadataChoice(..)
+    , MergeSession(..)
+    , defaultPreviewRenderLimit
+    , defaultRevBodyDisplayLimit
+    , defaultDiffLineLimit
+    , initialMergeMetadataChoices
+    , initialMergeMetadataChoicesFromBase
+    , resolveMergeMetadata
+    , ConflictMergeState(..)
+    , ExtensionCatalogEntry(..)
+    , defaultEnabledExtensions
+    , PendingShortcutConflict(..)
+    , ShortcutEditorOp(..)
+    , ShortcutEditorState(..)
+    , emptyShortcutEditorState
+    , MacroUiState(..)
+    , emptyMacroUiState
+    , BackupRestoreReport(..)
+    , BackupZipModalState(..)
+    , initialBackupZipModalState
+    , resetBackupZipModalState
+    , isBackupRestoreQuotaError
+    , FolderSuggestionItem(..)
+    , TagSuggestionItem(..)
+    , ClientState(..)
+    , initialClientState
+    , initialClientStateWithBase
+    ) where
+
+import           Data.Map.Strict                 (Map)
+import qualified Data.Map.Strict                 as Map
+import           Data.Set                        (Set)
+import qualified Data.Set                        as Set
+import           Data.Text                       (Text)
+import qualified Data.Text                       as Txt
+import           Data.Time.Clock                 (UTCTime, getCurrentTime)
+import           TamaTsuzura.Client.Api
+    ( ApiClient
+    , ApiClientError(..)
+    , AppBasePath
+    , defaultAppBasePath
+    )
+import           TamaTsuzura.Client.BackupZip
+    ( BackupRestoreConflictPolicy(..)
+    , ParsedBackupBundle(..)
+    , ZipExportScope(..)
+    )
+import           TamaTsuzura.Client.DraftStorage
+    ( DraftStorage(..)
+    , DraftSyncState(..)
+    , StoredDraft(..)
+    , browserDraftStorage
+    )
+import           TamaTsuzura.Client.EditorBridge
+    ( EditorCommand(..)
+    , EditorStats(..)
+    , PendingEditorBody(..)
+    , WritingStats(..)
+    , consumePendingEditorBody
+    , dispatchEditorCommand
+    , emptyEditorStats
+    , emptyWritingStats
+    )
+import qualified TamaTsuzura.Client.Ffi          as Ffi
+import           TamaTsuzura.Client.FileTransfer
+    ( ExportConversionOptions(..)
+    , FileTransferClient(..)
+    , browserFileTransferClient
+    , defaultExportConversionOptions
+    )
+import           TamaTsuzura.Client.FolderTree
+    ( FolderSelection(..)
+    , folderSelectionToFilter
+    , selectedFolderPathFromSelection
+    )
+import           TamaTsuzura.Client.I18n
+    ( UiMessages(..)
+    )
+import           TamaTsuzura.Client.Macro
+    ( MacroSlotId(..)
+    , MacroStore(..)
+    , defaultMacroStore
+    , quickSlotId
+    )
+import           TamaTsuzura.Client.Markdown
+    ( LocatedMarkdownBlock(..)
+    , OutlineHeading(..)
+    )
+import           TamaTsuzura.Client.OfflineSync
+    ( BaseMetadataSnapshot(..)
+    , CachedDocument(..)
+    , CachedDocumentSummary(..)
+    , DisplaySettings(..)
+    , DocumentCursorPosition(..)
+    , NetworkStatus(..)
+    , OfflineStore(..)
+    , PendingSyncSave(..)
+    , SyncConflict(..)
+    , browserOfflineStore
+    , defaultDisplaySettings
+    )
+import           TamaTsuzura.Client.QuickPalette
+    ( PaletteCommandKey(..)
+    , PaletteMode(..)
+    )
+import           TamaTsuzura.Client.Routing
+    ( AppRoute(..)
+    , BrowserRouter(..)
+    , HistoryMode(..)
+    , browserRouter
+    )
+import           TamaTsuzura.Client.Shortcuts
+    ( CustomShortcutMap
+    , KeyChord
+    , ShortcutPlatform(..)
+    , ShortcutTarget(..)
+    )
+import           TamaTsuzura.Common.Api
+    ( ApiError(..)
+    , ApiErrorCode(..)
+    , DocumentSortOrder(..)
+    , DocumentStatusFilter(..)
+    , FolderFilter(..)
+    , FolderListResponse(..)
+    , SystemVersionInfo(..)
+    , defaultDocumentSortOrder
+    , emptyFolderListResponse
+    )
+import           TamaTsuzura.Common.Auth
+    ( AuthSessionResponse(..)
+    , UserId
+    , UserProfile(..)
+    )
+import           TamaTsuzura.Common.Diff
+    ( ParsedDiff(..)
+    , defaultContextLines
+    )
+import           TamaTsuzura.Common.Document
+    ( Document(..)
+    , DocumentBody(..)
+    , DocumentFormat(..)
+    , DocumentId
+    , DocumentSummary(..)
+    , DocumentTitle
+    , FolderPath
+    , RevisionNumber
+    , Tag
+    , TagSet
+    , defaultDocumentFormat
+    , emptyDocumentBody
+    )
+import           TamaTsuzura.Common.InlineDiff   (DiffDisplayMode(..))
+import           TamaTsuzura.Common.Merge
+    ( ConflictChoice(..)
+    , MergeOutcome(..)
+    )
+import           TamaTsuzura.Common.Preferences
+    ( CursorPositionsResponse(..)
+    , SyncedDisplaySettings
+    , UserPreferencesPayload(..)
+    , UserPreferencesResponse(..)
+    )
+import           TamaTsuzura.Common.Revision
+    ( RevisionCompareResponse(..)
+    , RevisionDetail(..)
+    , RevisionSummary(..)
+    )
+import           TamaTsuzura.Common.Validation
+    ( ValidationError
+    )
+import           TamaTsuzura.ExtensionApi
+    ( CommandId
+    , Extension(..)
+    , ExtensionCommandInfo(..)
+    , ExtensionId
+    , ExtensionMetadata(..)
+    , toExtensionCommandInfo
+    )
+
+-- | 自動消去トーストの既定表示時間 (ミリ秒)。
+defaultNoticeAutoDismissMs :: Int
+defaultNoticeAutoDismissMs = 3500
+
+-- | 通知トーストの持続方式。
+-- 通常の正常系完了通知は一定時間で自動消去し、確認や次アクションを要する
+-- 注意喚起・操作案内通知は手動で閉じるまで維持する。
+data NoticePersistence
+    = NoticeAutoDismiss
+      -- ^ 既定の自動消去時間後に自動で消える通常の正常系通知
+    | NoticeSticky
+      -- ^ ユーザーが明示的に閉じるまで表示を維持する注意喚起・操作案内通知
+    deriving (Eq)
+
+-- | フローティング・トーストとして表示する通知メッセージ。
+-- 'noticeSeq' と 'persistence' を通知本体に同居させることで、非表示時の一時停止状態や
+-- 古いタイマー発火による新しい通知の誤消去を型・状態遷移レベルで防ぐ。
+data StatusNotice = StatusNotice
+    { message     :: !Text
+      -- ^ ユーザーへ表示する通知文言
+    , persistence :: !NoticePersistence
+      -- ^ 自動消去か手動クローズまで維持するか
+    , noticeSeq   :: !Int
+      -- ^ 通知発行ごとに単調増加する世代トークン
+    , isPaused    :: !Bool
+      -- ^ ホバーまたはフォーカスにより自動消去カウントを一時停止中か
+    } deriving (Eq)
+
+-- | 自動消去トーストのタイマー制御インターフェース (テスト時はモック注入可)。
+data NoticeTimerClient = NoticeTimerClient
+    { startTimer  :: !(Int -> Int -> IO ())
+      -- ^ 指定世代の自動消去タイマーを指定ミリ秒で開始 (またはリセット) する
+    , pauseTimer  :: !(Int -> IO ())
+      -- ^ 指定世代の自動消去タイマーを一時停止する
+    , resumeTimer :: !(Int -> IO ())
+      -- ^ 一時停止中の指定世代タイマーを再開する
+    , cancelTimer :: !(IO ())
+      -- ^ 稼働中の自動消去タイマーを破棄する
+    }
+
+-- | 何も行わないテスト用 'NoticeTimerClient'。
+noopNoticeTimerClient :: NoticeTimerClient
+noopNoticeTimerClient = NoticeTimerClient
+    { startTimer  = \ _ _ -> pure ()
+    , pauseTimer  = \ _ -> pure ()
+    , resumeTimer = \ _ -> pure ()
+    , cancelTimer = pure ()
+    }
+
+-- | ブラウザの JS トーストブリッジを用いる標準 'NoticeTimerClient'。
+browserNoticeTimerClient :: NoticeTimerClient
+browserNoticeTimerClient = NoticeTimerClient
+    { startTimer  = Ffi.startNoticeTimer
+    , pauseTimer  = Ffi.pauseNoticeTimer
+    , resumeTimer = Ffi.resumeNoticeTimer
+    , cancelTimer = Ffi.cancelNoticeTimer
+    }
+
+-- | クライアントビルド情報および Service Worker 稼働状態取得・手動更新確認の抽象クライアント。
+-- 'ClientEnv' 経由で注入することで、ブラウザ JSFFI 依存を切り離した決定的な単体テストを可能にする。
+data SystemDiagnosticsClient = SystemDiagnosticsClient
+    { readClientBuildInfo      :: !(IO Ffi.ClientBuildInfo)
+      -- ^ HTML @\<meta\>@ タグからクライアントビルド・デプロイ情報を読み取る
+    , readServiceWorkerStatus  :: !(IO Ffi.ServiceWorkerStatus)
+      -- ^ ブラウザの Service Worker 登録・制御・キャッシュ状態を取得する
+    , checkServiceWorkerUpdate :: !(IO Ffi.SwUpdateCheckResult)
+      -- ^ 手動で @registration.update()@ を実行して更新有無を判定する
+    , rebuildAppCache          :: !(IO Ffi.CacheRebuildResult)
+      -- ^ Service Worker 解除および App Shell キャッシュ消去を実行してページを再読み込みする
+    }
+
+-- | 何も行わないテスト用 'SystemDiagnosticsClient'。
+noopSystemDiagnosticsClient :: SystemDiagnosticsClient
+noopSystemDiagnosticsClient = SystemDiagnosticsClient
+    { readClientBuildInfo      = pure Ffi.emptyClientBuildInfo
+    , readServiceWorkerStatus  = pure Ffi.emptyServiceWorkerStatus
+    , checkServiceWorkerUpdate =
+        pure Ffi.SwUpdateCheckResult
+            { outcome = Ffi.SwUpdateUnsupported
+            , status  = Ffi.emptyServiceWorkerStatus
+            }
+    , rebuildAppCache          =
+        pure Ffi.CacheRebuildResult
+            { outcome           = Ffi.CacheRebuildFailed "Unsupported"
+            , unregisteredCount = 0
+            , deletedCaches     = []
+            }
+    }
+
+-- | ブラウザ JSFFI 診断ブリッジを用いる標準 'SystemDiagnosticsClient'。
+browserSystemDiagnosticsClient :: SystemDiagnosticsClient
+browserSystemDiagnosticsClient = SystemDiagnosticsClient
+    { readClientBuildInfo      = Ffi.readClientBuildInfo
+    , readServiceWorkerStatus  = Ffi.readServiceWorkerStatus
+    , checkServiceWorkerUpdate = Ffi.checkServiceWorkerUpdate
+    , rebuildAppCache          = Ffi.rebuildAppCache
+    }
+
+-- | Miso コンポーネント実行時に外部から注入される不変の依存環境。
+-- 関数を含む 'Extension' や 'HttpTransport'・エディタコマンド送出器・ローカルストレージ・
+-- ファイル入出力クライアントを 'ClientState' (Model) から切り離すことで、
+-- Model の純粋な同値比較 ('Eq') と単体テスト容易性を両立する。
+data ClientEnv = ClientEnv
+    { apiClient          :: !ApiClient
+      -- ^ REST API 通信クライアント
+    , extensions         :: ![Extension]
+      -- ^ 結線層から注入された同梱拡張一覧
+    , messages           :: !UiMessages
+      -- ^ UI 表示文言カタログ
+    , sendEditorCmd      :: !(EditorCommand -> IO ())
+      -- ^ CodeMirror 6 ブリッジへのコマンド送出関数 (テスト時はモック注入可)
+    , consumePendingBody :: !(IO (Maybe PendingEditorBody))
+      -- ^ CodeMirror 6 側でデバウンス待ちの未同期本文を同期回収する関数 (テスト時はモック注入可)
+    , delayMs            :: !(Int -> IO ())
+      -- ^ 指定ミリ秒待機するタイマー関数 (分割プレビューデバウンス用、テスト時はモック注入可)
+    , noticeTimer        :: !NoticeTimerClient
+      -- ^ 自動消去トーストのタイマー制御クライアント (テスト時はモック注入可)
+    , diagnostics        :: !SystemDiagnosticsClient
+      -- ^ ビルド情報・Service Worker 稼働状態・手動更新確認クライアント (テスト時はモック注入可)
+    , draftStorage       :: !DraftStorage
+      -- ^ IndexedDB ドラフト自動退避クライアント (テスト時はインメモリ注入可)
+    , offlineStore       :: !OfflineStore
+      -- ^ IndexedDB オフライン文書キャッシュ・未同期保存キュー・競合退避ストア (テスト時はインメモリ注入可)
+    , fileTransfer       :: !FileTransferClient
+      -- ^ ローカルファイルのエクスポート・インポートクライアント (テスト時はモック注入可)
+    , getCurrentUtcTime  :: !(IO UTCTime)
+      -- ^ ドラフト退避時刻の取得関数 (テスト時は決定的クロック注入可)
+    , router             :: !BrowserRouter
+      -- ^ ブラウザ URL 読み取り・History API 更新クライアント (テスト時はモック注入可)
+    }
+
+-- | 既定のオリジンルート ('defaultAppBasePath') を用いて標準のブラウザ JSFFI 'ClientEnv' を構築する。
+defaultClientEnv :: ApiClient -> [Extension] -> UiMessages -> ClientEnv
+defaultClientEnv = defaultClientEnvWithBase defaultAppBasePath
+
+-- | 指定した同一オリジン 'AppBasePath' を用いて標準のブラウザ JSFFI 'ClientEnv' を構築する。
+defaultClientEnvWithBase :: AppBasePath -> ApiClient -> [Extension] -> UiMessages -> ClientEnv
+defaultClientEnvWithBase appBase client exts msgs = ClientEnv
+    { apiClient          = client
+    , extensions         = exts
+    , messages           = msgs
+    , sendEditorCmd      = dispatchEditorCommand
+    , consumePendingBody = consumePendingEditorBody
+    , delayMs            = Ffi.delayMs
+    , noticeTimer        = browserNoticeTimerClient
+    , diagnostics        = browserSystemDiagnosticsClient
+    , draftStorage       = browserDraftStorage
+    , offlineStore       = browserOfflineStore
+    , fileTransfer       = browserFileTransferClient
+    , getCurrentUtcTime  = getCurrentTime
+    , router             = browserRouter appBase
+    }
+
+-- | サーバとの接続状態。
+data ConnectionStatus
+    = ConnChecking
+      -- ^ 初回または再確認のヘルスチェック実行中
+    | ConnOnline
+      -- ^ サーバ疎通確認済み
+    | ConnError !Text
+      -- ^ 接続失敗 (ユーザー向け説明メッセージ)
+    deriving (Eq)
+
+-- | 未認証画面で表示する認証フォームのモード。
+data AuthFormMode
+    = AuthModeLogin
+      -- ^ 既存アカウントでのログインフォーム
+    | AuthModeRegister
+      -- ^ 新規アカウント作成フォーム
+    deriving (Eq)
+
+-- | ログイン・新規登録フォームの入力状態。
+-- 認証成功時に 'AuthAuthenticated' へ置き換えることで、生パスワード文字列が
+-- 認証済みワークスペースのメモリ上に残留しない構造とする。
+data AuthFormState = AuthFormState
+    { mode                 :: !AuthFormMode
+      -- ^ 現在の表示タブ (ログイン / 新規登録)
+    , usernameInput        :: !Text
+      -- ^ ユーザー名入力値
+    , displayNameInput     :: !Text
+      -- ^ 任意の表示名入力値 (新規登録時のみ使用)
+    , passwordInput        :: !Text
+      -- ^ パスワード入力値
+    , passwordConfirmInput :: !Text
+      -- ^ 確認用パスワード入力値 (新規登録時のみ使用)
+    , showPassword         :: !Bool
+      -- ^ パスワード入力欄を平文表示中か (既定 False)
+    , showPasswordConfirm  :: !Bool
+      -- ^ 確認用パスワード入力欄を平文表示中か (既定 False)
+    , isSubmitting         :: !Bool
+      -- ^ ログインまたは登録リクエスト送信中フラグ
+    , formError            :: !(Maybe Text)
+      -- ^ フォーム検証または認証 API 失敗時の日本語エラーメッセージ
+    } deriving (Eq)
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略し、ネイティブテスト時のパスワードマスク表示のみ維持する。
+#ifndef WASM
+instance Show AuthFormState where
+    show form =
+        "AuthFormState {mode = "
+            <> show form.mode
+            <> ", usernameInput = "
+            <> show form.usernameInput
+            <> ", displayNameInput = "
+            <> show form.displayNameInput
+            <> ", passwordInput = \"<redacted>\", passwordConfirmInput = \"<redacted>\""
+            <> ", showPassword = "
+            <> show form.showPassword
+            <> ", showPasswordConfirm = "
+            <> show form.showPasswordConfirm
+            <> ", isSubmitting = "
+            <> show form.isSubmitting
+            <> ", formError = "
+            <> show form.formError
+            <> "}"
+#endif
+
+-- | アカウント設定モーダル (表示名変更・パスワード変更・全端末セッション失効) の状態。
+data AccountSettingsState = AccountSettingsState
+    { accountModalOpen        :: !Bool
+      -- ^ アカウント設定モーダルを表示中か
+    , accountDisplayNameInput :: !Text
+      -- ^ 表示名の編集入力値
+    , currentPasswordInput    :: !Text
+      -- ^ 現在のパスワード入力値
+    , newPasswordInput        :: !Text
+      -- ^ 新しいパスワード入力値
+    , newPasswordConfirmInput :: !Text
+      -- ^ 新しいパスワード確認入力値
+    , showCurrentPassword     :: !Bool
+      -- ^ 現在のパスワード入力欄を平文表示中か (既定 False)
+    , showNewPassword         :: !Bool
+      -- ^ 新しいパスワード入力欄を平文表示中か (既定 False)
+    , showNewPasswordConfirm  :: !Bool
+      -- ^ 新しいパスワード確認入力欄を平文表示中か (既定 False)
+    , isSavingProfile         :: !Bool
+      -- ^ @PUT /api/auth/profile@ 送信中か
+    , isChangingPassword      :: !Bool
+      -- ^ @PUT /api/auth/password@ 送信中か
+    , isRevokingSessions      :: !Bool
+      -- ^ @POST /api/auth/sessions/revoke-all@ 送信中か
+    , confirmRevokeAll        :: !Bool
+      -- ^ 全端末ログアウトの二段階確認表示中か
+    , panelError              :: !(Maybe Text)
+      -- ^ アカウント設定モーダル内のエラーメッセージ
+    } deriving (Eq)
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略し、ネイティブテスト時のパスワードマスク表示のみ維持する。
+#ifndef WASM
+instance Show AccountSettingsState where
+    show acc =
+        "AccountSettingsState {accountModalOpen = "
+            <> show acc.accountModalOpen
+            <> ", accountDisplayNameInput = "
+            <> show acc.accountDisplayNameInput
+            <> ", currentPasswordInput = \"<redacted>\", newPasswordInput = \"<redacted>\", newPasswordConfirmInput = \"<redacted>\""
+            <> ", showCurrentPassword = "
+            <> show acc.showCurrentPassword
+            <> ", showNewPassword = "
+            <> show acc.showNewPassword
+            <> ", showNewPasswordConfirm = "
+            <> show acc.showNewPasswordConfirm
+            <> ", isSavingProfile = "
+            <> show acc.isSavingProfile
+            <> ", isChangingPassword = "
+            <> show acc.isChangingPassword
+            <> ", isRevokingSessions = "
+            <> show acc.isRevokingSessions
+            <> ", confirmRevokeAll = "
+            <> show acc.confirmRevokeAll
+            <> ", panelError = "
+            <> show acc.panelError
+            <> "}"
+#endif
+
+-- | 既定の閉じたアカウント設定状態。
+emptyAccountSettingsState :: AccountSettingsState
+emptyAccountSettingsState = AccountSettingsState
+    { accountModalOpen        = False
+    , accountDisplayNameInput = ""
+    , currentPasswordInput    = ""
+    , newPasswordInput        = ""
+    , newPasswordConfirmInput = ""
+    , showCurrentPassword     = False
+    , showNewPassword         = False
+    , showNewPasswordConfirm  = False
+    , isSavingProfile         = False
+    , isChangingPassword      = False
+    , isRevokingSessions      = False
+    , confirmRevokeAll        = False
+    , panelError              = Nothing
+    }
+
+-- | サーバ側バージョン情報 (@GET /api/system/version@) の読み込み状態。
+data ServerVersionLoadState
+    = ServerVersionIdle
+      -- ^ 未取得 (モーダル未オープン)
+    | ServerVersionLoading
+      -- ^ @GET /api/system/version@ 取得中
+    | ServerVersionLoaded !SystemVersionInfo
+      -- ^ サーバ側メタデータ取得成功
+    | ServerVersionUnauthenticated
+      -- ^ 未ログインのため取得対象外
+    | ServerVersionOffline
+      -- ^ オフラインのため取得対象外
+    | ServerVersionError !Text
+      -- ^ 通信または HTTP エラー
+    deriving (Eq)
+
+-- | クライアント側とサーバ側のバージョン突合判定結果。
+data VersionComparison
+    = VersionNotComparable
+      -- ^ 比較可能なコミットまたはデプロイ日時が双方に揃っていない (ローカル開発環境等)
+    | VersionMatch
+      -- ^ 比較可能なコミットおよびデプロイ日時がすべて一致している
+    | VersionMismatchCommit
+      -- ^ コミットハッシュが不一致
+    | VersionMismatchDeploy
+      -- ^ デプロイ日時が不一致
+    | VersionMismatchBoth
+      -- ^ コミットハッシュ・デプロイ日時の双方が不一致
+    deriving (Eq)
+
+-- | クライアント側ビルド情報とサーバ側デプロイ情報を突合し、更新ずれの有無を純粋に判定する。
+-- @"unknown"@ は Git 非管理環境フォールバック値のため不一致判定の対象外とする。
+compareClientAndServerVersion :: Ffi.ClientBuildInfo -> SystemVersionInfo -> VersionComparison
+compareClientAndServerVersion clientInfo serverInfo =
+    let validCommit :: Maybe Text -> Maybe Text
+        validCommit (Just c) | not (Txt.null c) && c /= "unknown" = Just c
+        validCommit _                                             = Nothing
+
+        validDeploy :: Maybe Text -> Maybe Text
+        validDeploy (Just d) | not (Txt.null d) = Just d
+        validDeploy _                           = Nothing
+
+        commitCmp :: Maybe Bool
+        commitCmp = case (validCommit clientInfo.commit, validCommit serverInfo.commit) of
+            (Just c1, Just c2) -> Just (c1 /= c2)
+            _                  -> Nothing
+
+        deployCmp :: Maybe Bool
+        deployCmp = case (validDeploy clientInfo.deployedAt, validDeploy serverInfo.deployedAt) of
+            (Just d1, Just d2) -> Just (d1 /= d2)
+            _                  -> Nothing
+    in  case (commitCmp, deployCmp) of
+            (Nothing, Nothing)       -> VersionNotComparable
+            (Just True, Just True)   -> VersionMismatchBoth
+            (Just True, _)           -> VersionMismatchCommit
+            (_, Just True)           -> VersionMismatchDeploy
+            _                        -> VersionMatch
+
+-- | 「バージョン情報」モーダルの状態。
+data VersionInfoModalState = VersionInfoModalState
+    { modalOpen              :: !Bool
+      -- ^ モーダルを表示中か
+    , clientBuildInfo        :: !Ffi.ClientBuildInfo
+      -- ^ HTML @\<meta\>@ タグから読み取ったクライアントビルド・デプロイ情報
+    , serverState            :: !ServerVersionLoadState
+      -- ^ @GET /api/system/version@ の取得状態
+    , swStatus               :: !Ffi.ServiceWorkerStatus
+      -- ^ ブラウザの Service Worker 登録・制御・キャッシュ状態
+    , isCheckingSw           :: !Bool
+      -- ^ 手動 @registration.update()@ を実行中か
+    , swCheckOutcome         :: !(Maybe Ffi.SwUpdateOutcome)
+      -- ^ 直近の手動更新確認結果
+    , confirmingCacheRebuild :: !Bool
+      -- ^ キャッシュ再構築のインライン確認ステップを表示中か
+    , isRebuildingCache      :: !Bool
+      -- ^ Service Worker 解除および App Shell キャッシュ再構築を実行中か
+    , cacheRebuildOutcome    :: !(Maybe Ffi.CacheRebuildOutcome)
+      -- ^ 直近のキャッシュ再構築結果
+    , fetchSeq               :: !Int
+      -- ^ 古い非同期応答を破棄するための世代トークン
+    } deriving (Eq)
+
+-- | 既定の閉じた 'VersionInfoModalState'。
+emptyVersionInfoModalState :: VersionInfoModalState
+emptyVersionInfoModalState = VersionInfoModalState
+    { modalOpen              = False
+    , clientBuildInfo        = Ffi.emptyClientBuildInfo
+    , serverState            = ServerVersionIdle
+    , swStatus               = Ffi.emptyServiceWorkerStatus
+    , isCheckingSw           = False
+    , swCheckOutcome         = Nothing
+    , confirmingCacheRebuild = False
+    , isRebuildingCache      = False
+    , cacheRebuildOutcome    = Nothing
+    , fetchSeq               = 0
+    }
+
+-- | アカウント設定モーダル内でいずれかの変更 API リクエストが進行中かを返す。
+isAccountSettingsBusy :: AccountSettingsState -> Bool
+isAccountSettingsBusy acc =
+    acc.isSavingProfile || acc.isChangingPassword || acc.isRevokingSessions
+
+-- | 既定の空ログインフォーム状態。
+emptyAuthFormState :: AuthFormState
+emptyAuthFormState = AuthFormState
+    { mode                 = AuthModeLogin
+    , usernameInput        = ""
+    , displayNameInput     = ""
+    , passwordInput        = ""
+    , passwordConfirmInput = ""
+    , showPassword         = False
+    , showPasswordConfirm  = False
+    , isSubmitting         = False
+    , formError            = Nothing
+    }
+
+-- | クライアント全体の認証ライフサイクル状態。
+-- 'AuthAuthenticated' にのみ 'AuthSessionResponse' ('UserProfile' + 'CsrfToken') を保持させることで、
+-- 未認証状態で CSRF トークンやユーザー情報を誤参照できないことを型レベルで保証する。
+data AuthState
+    = AuthChecking
+      -- ^ 起動時または手動再確認時の @GET /api/auth/me@ 実行中
+    | AuthUnauthenticated !AuthFormState
+      -- ^ 未認証状態 (ログイン・新規登録画面を表示)
+    | AuthAuthenticated !AuthSessionResponse
+      -- ^ 認証済み状態 (公開プロフィールとセッション紐づき CSRF トークンを保持)
+    | AuthOfflineCached !UserProfile
+      -- ^ オフライン起動時にキャッシュ済みプロフィールから復元したローカルセッション。
+      -- CSRF トークンを持たないため、オンライン復帰時に @GET /api/auth/me@ で再認証して昇格する。
+    deriving (Eq)
+
+-- | 現在のクライアント状態から認証済みセッション情報 (CSRF トークン付き) を取り出す。
+currentAuthSession :: ClientState -> Maybe AuthSessionResponse
+currentAuthSession state = case state.authState of
+    AuthAuthenticated session -> Just session
+    _                         -> Nothing
+
+-- | 現在のクライアント状態からユーザープロフィールを取り出す (オンライン認証・オフラインキャッシュ復元双方)。
+currentUserProfile :: ClientState -> Maybe UserProfile
+currentUserProfile state = case state.authState of
+    AuthAuthenticated session -> Just session.user
+    AuthOfflineCached profile -> Just profile
+    _                         -> Nothing
+
+-- | 現在のクライアント状態からユーザー ID を取り出す (オンライン認証・オフラインキャッシュ復元双方)。
+currentUserId :: ClientState -> Maybe UserId
+currentUserId state = fmap (.id) (currentUserProfile state)
+
+-- | モバイル幅表示時のアクティブペイン。
+data MobilePane
+    = PaneList
+      -- ^ 文書一覧・整理フィルタ画面
+    | PaneEditor
+      -- ^ エディタ・プレビュー画面
+    deriving (Eq)
+
+-- | エディタ領域の表示モード。
+data EditorViewMode
+    = ModeEdit
+      -- ^ エディタ単体表示 (既定値)
+    | ModeSplit
+      -- ^ エディタ + Markdown プレビューの左右分割表示 (広幅画面向け)
+    | ModePreview
+      -- ^ Markdown プレビュー単体表示
+    deriving (Eq)
+
+-- | 未保存変更がある状態で画面遷移またはログアウトを試みた際に確認待ちとする遷移先。
+data PendingNavigation
+    = NavOpenDocument !DocumentId
+      -- ^ 別の文書を開く
+    | NavCreateDocument
+      -- ^ 新規文書を作成する
+    | NavDuplicateDocument !DocumentId
+      -- ^ 指定文書を複製して新規作成する
+    | NavSwitchStatus !DocumentStatusFilter
+      -- ^ 稼働中 / ゴミ箱タブを切り替える
+    | NavReturnToList
+      -- ^ モバイルで一覧画面へ戻る
+    | NavImportDocument
+      -- ^ ローカルファイルから新規文書をインポートする
+    | NavRecoverOrphanedDraft !DocumentId
+      -- ^ 孤立ドラフトを新規文書として復元する
+    | NavApplyConflictLocal !DocumentId
+      -- ^ 競合退避されたローカル変更をエディタへ反映する
+    | NavRecoverConflictAsNew !DocumentId
+      -- ^ 競合退避されたローカル変更を別名の新規文書として保存する
+    | NavLogout
+      -- ^ 未保存変更を破棄してログアウトする
+    | NavPopStateRoute !AppRoute
+      -- ^ ブラウザの戻る／進む (@popstate@) によるルート遷移を確認後に続行する
+    deriving (Eq)
+
+-- | 文書一覧の検索・整理フィルタ状態。
+data FilterState = FilterState
+    { status            :: !DocumentStatusFilter
+      -- ^ 稼働中 / ゴミ箱 / すべて
+    , searchInput       :: !Text
+      -- ^ 検索入力欄の現在値
+    , selectedTag       :: !(Maybe Tag)
+      -- ^ 絞り込み対象タグ
+    , folderSelection   :: !FolderSelection
+      -- ^ フォルダ絞り込み選択 (すべて / 未分類ルート / 指定フォルダ)
+    , includeSubfolders :: !Bool
+      -- ^ フォルダ絞り込み時にサブフォルダを含めるか
+    , sortOrder         :: !DocumentSortOrder
+      -- ^ 文書一覧のソート順 (既定: 'SortUpdatedDesc')
+    } deriving (Eq)
+
+-- | 既定のフィルタ状態 (稼働中・条件なし・更新日時降順)。
+defaultFilterState :: FilterState
+defaultFilterState = FilterState
+    { status            = StatusActive
+    , searchInput       = ""
+    , selectedTag       = Nothing
+    , folderSelection   = FolderSelectAll
+    , includeSubfolders = True
+    , sortOrder         = defaultDocumentSortOrder
+    }
+
+-- | 'FilterState' から現在選択中の具体フォルダパスを取り出す (すべて・未分類時は 'Nothing')。
+selectedFolderPath :: FilterState -> Maybe FolderPath
+selectedFolderPath flt = selectedFolderPathFromSelection flt.folderSelection
+
+-- | 'FilterState' から API / オフラインフィルタ共通の 'FolderFilter' を構築する。
+filterStateToFolderFilter :: FilterState -> FolderFilter
+filterStateToFolderFilter flt = folderSelectionToFilter flt.folderSelection flt.includeSubfolders
+
+-- | エディタで現在編集中の未確定ドラフト状態。
+-- タイトル・フォルダ・タグは入力途中の未完成文字列を壊さずに保持するため生 'Text' とし、
+-- 保存時および変更検出時に 'validateEditorDraft' でドメイン型へ厳格検証する。
+data EditorDraft = EditorDraft
+    { titleInput  :: !Text
+      -- ^ 編集中タイトル入力文字列
+    , body        :: !DocumentBody
+      -- ^ 編集中本文
+    , format      :: !DocumentFormat
+      -- ^ 編集中フォーマット種別
+    , folderInput :: !Text
+      -- ^ 編集中フォルダパス入力文字列 (空欄でルート)
+    , tagsInput   :: !Text
+      -- ^ 編集中タグ一覧入力文字列 (カンマ区切り)
+    } deriving (Eq)
+
+-- | 空の編集ドラフト。
+emptyEditorDraft :: EditorDraft
+emptyEditorDraft = EditorDraft
+    { titleInput  = ""
+    , body        = emptyDocumentBody
+    , format      = defaultDocumentFormat
+    , folderInput = ""
+    , tagsInput   = ""
+    }
+
+-- | サーバから取得した 'Document' とローカル 'StoredDraft' の照合結果。
+data DraftReconcileResult
+    = NoLocalDraft
+      -- ^ ローカルドラフトは存在しない
+    | RedundantLocalDraft
+      -- ^ ローカルドラフトの内容がサーバ版と同一のため自動削除してよい
+    | RestoreLocalDraft !StoredDraft
+      -- ^ 同一ベース版からの未保存変更であり安全に自動復元できる
+    | PromptStaleLocalDraft !StoredDraft
+      -- ^ サーバ側が更新済み、またはゴミ箱内文書のため自動上書きせずユーザー判断を促す
+    deriving (Eq)
+
+-- | エディタ内検索・置換パネルの状態。
+data SearchPanelState = SearchPanelState
+    { isOpen        :: !Bool
+      -- ^ 検索バーを展開中か
+    , showReplace   :: !Bool
+      -- ^ 置換入力行を展開中か
+    , query         :: !Text
+      -- ^ 検索文字列または正規表現
+    , replacement   :: !Text
+      -- ^ 置換後文字列
+    , caseSensitive :: !Bool
+      -- ^ 大文字・小文字を区別するか
+    , wholeWord     :: !Bool
+      -- ^ 単語単位で一致させるか
+    , useRegex      :: !Bool
+      -- ^ 正規表現モードを有効にするか
+    , matchCount    :: !Int
+      -- ^ 一致件数
+    , activeMatch   :: !Int
+      -- ^ 現在選択中の一致番号 (1 始まり、未選択時は 0)
+    , matchCapped   :: !Bool
+      -- ^ 一致件数が走査上限を超過したか
+    , regexError    :: !(Maybe Text)
+      -- ^ 正規表現エラー詳細
+    } deriving (Eq)
+
+-- | 閉じた状態の初期検索パネル。
+emptySearchPanelState :: SearchPanelState
+emptySearchPanelState = SearchPanelState
+    { isOpen        = False
+    , showReplace   = False
+    , query         = ""
+    , replacement   = ""
+    , caseSensitive = False
+    , wholeWord     = False
+    , useRegex      = False
+    , matchCount    = 0
+    , activeMatch   = 0
+    , matchCapped   = False
+    , regexError    = Nothing
+    }
+
+-- | リビジョン詳細ビューの表示タブ。
+data RevisionDetailTab
+    = RevTabBody
+      -- ^ 再構成済み本文スナップショット表示
+    | RevTabDiff
+      -- ^ 親リビジョンからの unified diff 表示
+    | RevTabCompare
+      -- ^ 任意 2 リビジョン間の差分比較表示
+    deriving (Eq)
+
+-- | 編集履歴パネル (過去リビジョン一覧・詳細閲覧・任意 2 版比較・復元) の状態。
+-- 文書切替やログアウト時に 'resetRevisionHistory' で世代番号を進めつつ初期化することで、
+-- 旧文書の遅延 API 応答による履歴混入を構造的に防ぐ。
+data RevisionHistoryState = RevisionHistoryState
+    { isHistoryOpen       :: !Bool
+      -- ^ 履歴パネルを開いているか
+    , documentId          :: !(Maybe DocumentId)
+      -- ^ 履歴を保持している対象文書 ID
+    , listRequestSeq      :: !Int
+      -- ^ 履歴一覧取得の世代番号
+    , isLoadingList       :: !Bool
+      -- ^ 履歴一覧取得中フラグ
+    , isLoadingMore       :: !Bool
+      -- ^ 追加ページ取得中フラグ
+    , revisions           :: ![RevisionSummary]
+      -- ^ リビジョンサマリ一覧 (リビジョン番号降順)
+    , totalRevisions      :: !Int
+      -- ^ サーバ側の総リビジョン件数
+    , selectedRevision    :: !(Maybe RevisionNumber)
+      -- ^ 選択中のリビジョン番号
+    , detailRequestSeq    :: !Int
+      -- ^ リビジョン詳細取得の世代番号
+    , isLoadingDetail     :: !Bool
+      -- ^ リビジョン詳細取得中フラグ
+    , revisionDetail      :: !(Maybe RevisionDetail)
+      -- ^ 取得済みの選択リビジョン詳細
+    , activeTab           :: !RevisionDetailTab
+      -- ^ 詳細ビューの表示タブ (本文 / 差分 / 2 版比較)
+    , compareFromRev      :: !(Maybe RevisionNumber)
+      -- ^ 任意 2 版比較の比較元リビジョン番号
+    , compareToRev        :: !(Maybe RevisionNumber)
+      -- ^ 任意 2 版比較の比較先リビジョン番号
+    , compareContextLines :: !Int
+      -- ^ 任意 2 版比較 API (@context@) のコンテキスト行数 (@minDiffContextLines .. maxDiffContextLines@)
+    , compareRequestSeq   :: !Int
+      -- ^ 任意 2 版比較取得の世代番号
+    , isLoadingCompare    :: !Bool
+      -- ^ 任意 2 版比較取得中フラグ
+    , compareResult       :: !(Maybe RevisionCompareResponse)
+      -- ^ 取得済みの任意 2 版比較レスポンス
+    , confirmRestoreRev   :: !(Maybe RevisionNumber)
+      -- ^ 復元確認モーダル表示中の対象リビジョン番号
+    , bodyDisplayLimit    :: !Int
+      -- ^ 大容量リビジョン本文の初期表示文字数上限 (VDOM 負荷軽減用)
+    , diffLineLimit       :: !Int
+      -- ^ 大容量差分の初期表示行数上限 (VDOM 負荷軽減用)
+    } deriving (Eq)
+
+-- | 大容量 Markdown プレビューの既定初期描画ブロック数上限。
+defaultPreviewRenderLimit :: Int
+defaultPreviewRenderLimit = 250
+
+-- | 大容量リビジョン本文の既定初期表示文字数上限。
+defaultRevBodyDisplayLimit :: Int
+defaultRevBodyDisplayLimit = 50000
+
+-- | 大容量統一差分の既定初期表示行数上限。
+defaultDiffLineLimit :: Int
+defaultDiffLineLimit = 400
+
+-- | 閉じた状態の初期リビジョン履歴状態。
+emptyRevisionHistoryState :: RevisionHistoryState
+emptyRevisionHistoryState = RevisionHistoryState
+    { isHistoryOpen       = False
+    , documentId          = Nothing
+    , listRequestSeq      = 0
+    , isLoadingList       = False
+    , isLoadingMore       = False
+    , revisions           = []
+    , totalRevisions      = 0
+    , selectedRevision    = Nothing
+    , detailRequestSeq    = 0
+    , isLoadingDetail     = False
+    , revisionDetail      = Nothing
+    , activeTab           = RevTabBody
+    , compareFromRev      = Nothing
+    , compareToRev        = Nothing
+    , compareContextLines = defaultContextLines
+    , compareRequestSeq   = 0
+    , isLoadingCompare    = False
+    , compareResult       = Nothing
+    , confirmRestoreRev   = Nothing
+    , bodyDisplayLimit    = defaultRevBodyDisplayLimit
+    , diffLineLimit       = defaultDiffLineLimit
+    }
+
+-- | 履歴パネルを閉じ、進行中の非同期応答を無効化するよう世代番号を進めて初期化する。
+resetRevisionHistory :: RevisionHistoryState -> RevisionHistoryState
+resetRevisionHistory rh = emptyRevisionHistoryState
+    { listRequestSeq    = rh.listRequestSeq + 1
+    , detailRequestSeq  = rh.detailRequestSeq + 1
+    , compareRequestSeq = rh.compareRequestSeq + 1
+    }
+
+-- | ユーザー設定マルチ端末同期の現在ステータス (M54)。
+data PrefsSyncStatus
+    = PrefsSyncIdle
+      -- ^ 未ログインまたは同期未開始
+    | PrefsSyncSyncing
+      -- ^ サーバと設定を送受信中
+    | PrefsSyncSynced !Int !(Maybe UTCTime)
+      -- ^ 同期済み (サーババージョン, 最終同期日時)
+    | PrefsSyncPending
+      -- ^ オフライン等で未送信のローカル設定変更が待機中
+    | PrefsSyncError !Text
+      -- ^ 同期エラー (競合リトライ上限到達・サイズ上限超過・通信障害等)
+    deriving (Eq)
+
+-- | ユーザー設定 @PUT@ の 409 競合時に自動プル→3-way マージ→再送信を行う最大回数。
+maxPrefsConflictRetries :: Int
+maxPrefsConflictRetries = 2
+
+-- | 保存前差分確認モーダルで選択可能なコンテキスト行数オプション (M53)。
+data DiffBeforeSaveContext
+    = SaveDiffContextLines !Int
+      -- ^ 変更箇所の前後指定行数 (0 / 3 / 5 / 10 / 20)
+    | SaveDiffContextFull
+      -- ^ 文書全文をコンテキストとして表示
+    deriving (Eq)
+
+-- | 保存前差分確認モーダル (直近保存版 vs 現在の未保存ドラフト) のキャッシュ済み状態 (M53)。
+-- 通知タイマやビューポート変更ごとに大規模文書の Myers 差分を再計算しないよう、
+-- モーダルを開いた時点およびコンテキスト行数変更時に 1 回だけ構造化差分を算出して保持する。
+data DiffBeforeSaveState = DiffBeforeSaveState
+    { diffModalOpen        :: !Bool
+      -- ^ 保存前差分確認モーダルを開いているか
+    , saveDiffContext      :: !DiffBeforeSaveContext
+      -- ^ 選択中のコンテキスト行数オプション
+    , saveDiffLineLimit    :: !Int
+      -- ^ 大容量差分の初期表示行数上限
+    , saveDiffParsed       :: !ParsedDiff
+      -- ^ 算出済みの本文構造化差分
+    , saveDiffAddedCount   :: !Int
+      -- ^ 算出済み差分内の追加行数合計
+    , saveDiffRemovedCount :: !Int
+      -- ^ 算出済み差分内の削除行数合計
+    , saveDiffTitleChange  :: !(Maybe (Text, Text))
+      -- ^ タイトル変更ありの場合 @(保存済みタイトル, ドラフト表示タイトル)@
+    , saveDiffFmtChange    :: !(Maybe (DocumentFormat, DocumentFormat))
+      -- ^ 形式変更ありの場合 @(保存済み形式, ドラフト形式)@
+    , saveDiffFolderChange :: !(Maybe (Maybe FolderPath, Text))
+      -- ^ フォルダ変更ありの場合 @(保存済みフォルダ, ドラフト表示フォルダ)@
+    , saveDiffTagsChange   :: !(Maybe (TagSet, Text))
+      -- ^ タグ変更ありの場合 @(保存済みタグ集合, ドラフト表示タグ)@
+    , saveDiffValidation   :: !(Maybe ValidationError)
+      -- ^ ドラフト入力に検証エラーがある場合はその先頭エラー
+    } deriving (Eq)
+
+-- | 保存前差分確認モーダルの初期状態。
+initialDiffBeforeSaveState :: DiffBeforeSaveState
+initialDiffBeforeSaveState = DiffBeforeSaveState
+    { diffModalOpen        = False
+    , saveDiffContext      = SaveDiffContextLines defaultContextLines
+    , saveDiffLineLimit    = defaultDiffLineLimit
+    , saveDiffParsed       = ParsedDiff []
+    , saveDiffAddedCount   = 0
+    , saveDiffRemovedCount = 0
+    , saveDiffTitleChange  = Nothing
+    , saveDiffFmtChange    = Nothing
+    , saveDiffFolderChange = Nothing
+    , saveDiffTagsChange   = Nothing
+    , saveDiffValidation   = Nothing
+    }
+
+-- | 保存前差分確認モーダルを閉じ、キャッシュ済み差分を解放する (コンテキスト行数設定は維持)。
+closeDiffBeforeSaveState :: DiffBeforeSaveState -> DiffBeforeSaveState
+closeDiffBeforeSaveState ds = initialDiffBeforeSaveState
+    { saveDiffContext = ds.saveDiffContext
+    }
+
+-- | 3-way マージ解決モーダルで比較・選択するメタデータ項目。
+data MetadataField
+    = MetaFieldTitle
+      -- ^ 文書タイトル
+    | MetaFieldFormat
+      -- ^ 文書フォーマット (Markdown / プレーンテキスト)
+    | MetaFieldFolder
+      -- ^ フォルダパス
+    | MetaFieldTags
+      -- ^ タグ集合
+    | MetaFieldPinned
+      -- ^ ピン留め状態
+    deriving (Eq, Ord)
+
+-- | メタデータ項目ごとの採用方針。
+data MetadataChoice
+    = MetaChooseOurs
+      -- ^ ローカル側メタデータを採用
+    | MetaChooseTheirs
+      -- ^ サーバ側メタデータを採用
+    deriving (Eq)
+
+-- | 3-way マージ手動解決セッションの確定状態。
+data MergeSession = MergeSession
+    { docId                 :: !DocumentId
+      -- ^ マージ対象文書 ID
+    , baseRevision          :: !RevisionNumber
+      -- ^ 共通祖先リビジョン番号
+    , baseTitle             :: !DocumentTitle
+      -- ^ 共通祖先リビジョンのタイトル (メタデータ競合 UI の BASE 表示および一括選択時の未変更保護用)
+    , baseFormat            :: !DocumentFormat
+      -- ^ 共通祖先リビジョンのフォーマット種別 (メタデータ競合 UI の BASE 表示および一括選択時の未変更保護用)
+    , serverDocument        :: !Document
+      -- ^ サーバ側の最新文書スナップショット (@base_revision@ 基準)
+    , localSave             :: !PendingSyncSave
+      -- ^ 競合退避されたローカル変更
+    , baseBody              :: !DocumentBody
+      -- ^ 共通祖先リビジョンの再構成済み本文
+    , mergeOutcome          :: !MergeOutcome
+      -- ^ 純粋 3-way マージ ('mergeThreeWay') の構造化結果
+    , choices               :: !(Map Int ConflictChoice)
+      -- ^ 競合ブロックインデックスごとの選択済み解決方針
+    , metadataChoices       :: !(Map MetadataField MetadataChoice)
+      -- ^ メタデータ項目ごとの採用方針 (未選択項目は既定でローカル側を採用)
+    , isSavingMerge         :: !Bool
+      -- ^ マージ結果保存 (@PUT@) 実行中フラグ
+    , expandedCleanRegions  :: !(Set Int)
+      -- ^ 展開表示している無競合 ('MergeClean') 領域のインデックス集合
+    , lastJumpedConflictIdx :: !(Maybe Int)
+      -- ^ 「次の未解決競合へ」で直近ジャンプした競合ブロック番号
+    } deriving (Eq)
+
+-- | 共通祖先リビジョン ('RevisionDetail') とローカル編集開始時のメタデータスナップショットから、
+-- 3-way マージ時のメタデータ既定採用方針を自動算出する。
+-- ローカル側で変更せずサーバ側のみで変更された項目は 'MetaChooseTheirs' を既定とし、
+-- サーバ側メタデータ変更のサイレント巻き戻りを防止する。
+initialMergeMetadataChoices ::
+       RevisionDetail
+    -> PendingSyncSave
+    -> Document
+    -> Map MetadataField MetadataChoice
+initialMergeMetadataChoices baseDetail =
+    initialMergeMetadataChoicesFromBase baseDetail.title baseDetail.format
+
+-- | ベース版（タイトル・フォーマット）とローカル／サーバ版の差分を比較し、3-way マージの初期メタデータ採用方針を生成する。
+initialMergeMetadataChoicesFromBase ::
+       DocumentTitle
+    -> DocumentFormat
+    -> PendingSyncSave
+    -> Document
+    -> Map MetadataField MetadataChoice
+initialMergeMetadataChoicesFromBase baseTitleVal baseFormatVal localSave serverDoc =
+    Map.fromList $
+        [ (MetaFieldTitle,  choose3 baseTitleVal  localSave.title  serverDoc.title)
+        , (MetaFieldFormat, choose3 baseFormatVal localSave.format serverDoc.format)
+        ]
+            <> case localSave.baseMetadata of
+                Nothing -> []
+                Just bm ->
+                    [ (MetaFieldFolder, choose3 bm.folder localSave.folder serverDoc.folder)
+                    , (MetaFieldTags,   choose3 bm.tags   localSave.tags   serverDoc.tags)
+                    ]
+            <> case localSave.isPinned of
+                Nothing ->
+                    [ (MetaFieldPinned, MetaChooseTheirs) ]
+                Just localPin -> case localSave.baseMetadata >>= (.isPinned) of
+                    Just basePin -> [ (MetaFieldPinned, choose3 basePin localPin serverDoc.isPinned) ]
+                    Nothing      -> [ (MetaFieldPinned, MetaChooseOurs) ]
+  where
+    choose3 :: Eq a => a -> a -> a -> MetadataChoice
+    choose3 baseVal oursVal theirsVal
+        | oursVal == baseVal && theirsVal /= baseVal = MetaChooseTheirs
+        | otherwise                                  = MetaChooseOurs
+
+-- | 'MergeSession' のメタデータ選択方針から保存用のタイトル・形式・フォルダ・タグ・ピン留め方針を決定する。
+-- ローカル側でピン留めを明示変更していない場合 (@localSave.isPinned == Nothing@) は 'Nothing' を返し、
+-- サーバ側の最新ピン留め状態を保護する。
+resolveMergeMetadata :: MergeSession -> (DocumentTitle, DocumentFormat, Maybe FolderPath, TagSet, Maybe Bool)
+resolveMergeMetadata ms =
+    let resolvedPinned :: Maybe Bool
+        resolvedPinned = case ms.localSave.isPinned of
+            Nothing       -> Nothing
+            Just localPin -> Just (pick MetaFieldPinned localPin ms.serverDocument.isPinned)
+    in  ( pick MetaFieldTitle  ms.localSave.title  ms.serverDocument.title
+        , pick MetaFieldFormat ms.localSave.format ms.serverDocument.format
+        , pick MetaFieldFolder ms.localSave.folder ms.serverDocument.folder
+        , pick MetaFieldTags   ms.localSave.tags   ms.serverDocument.tags
+        , resolvedPinned
+        )
+  where
+    pick :: MetadataField -> a -> a -> a
+    pick field ours theirs = case Map.lookup field ms.metadataChoices of
+        Just MetaChooseTheirs -> theirs
+        _                     -> ours
+
+-- | 競合 3-way マージ解決モーダルのライフサイクル状態。
+data ConflictMergeState
+    = MergeLoading !Int !DocumentId
+      -- ^ 共通祖先リビジョンおよびサーバ最新文書を取得中 (リクエスト世代番号, 文書 ID)
+    | MergeReady !MergeSession
+      -- ^ 3-way マージ結果を表示・手動解決中
+    deriving (Eq)
+
+-- | Miso Model 内で保持する拡張機能の純粋カタログエントリ (メタデータ＋コマンドメタデータ)。
+-- 実行関数を含めないことで 'ClientState' の 'Eq' / 'Show' 導出を維持する。
+data ExtensionCatalogEntry = ExtensionCatalogEntry
+    { metadata :: !ExtensionMetadata
+      -- ^ 拡張機能の基本メタデータ
+    , commands :: ![ExtensionCommandInfo]
+      -- ^ 拡張機能が提供するコマンドメタデータ一覧
+    } deriving (Eq)
+
+-- | カタログから既定有効 (@defaultEnabled == True@) な拡張 ID 集合を算出する。
+defaultEnabledExtensions :: [ExtensionCatalogEntry] -> Set ExtensionId
+defaultEnabledExtensions entries =
+    Set.fromList
+        [ entry.metadata.extensionId
+        | entry <- entries
+        , entry.metadata.defaultEnabled
+        ]
+
+-- | ショートカットキー録音時に検出された重複競合の保留状態。
+data PendingShortcutConflict = PendingShortcutConflict
+    { conflictTarget     :: !ShortcutTarget
+      -- ^ 新たにキーを割り当てようとしている対象操作
+    , conflictChord      :: !KeyChord
+      -- ^ 割り当て候補の正規化キーコード
+    , conflictingTargets :: ![ShortcutTarget]
+      -- ^ 同一キーが既に割り当てられている他操作一覧
+    } deriving (Eq)
+
+-- | ショートカット一覧モーダル内のカスタマイズ編集操作種別。
+-- 'ClientAction' のコンストラクタ数増加による Wasm コードサイズ肥大化を抑えるため 1 型へ集約する。
+data ShortcutEditorOp
+    = OpToggleEditMode
+      -- ^ 閲覧モード / カスタマイズ編集モードを切り替える
+    | OpStartRecording !ShortcutTarget
+      -- ^ 指定操作に対するキー録音を開始する
+    | OpCancelRecording
+      -- ^ 進行中のキー録音をキャンセルする
+    | OpConfirmConflict
+      -- ^ 保留中の重複競合について上書き適用を確定する
+    | OpCancelConflict
+      -- ^ 保留中の重複競合確認をキャンセルする
+    | OpDisableTarget !ShortcutTarget
+      -- ^ 指定操作のショートカットを無効化 (拡張コマンドは割り当て解除) する
+    | OpResetTarget !ShortcutTarget
+      -- ^ 指定操作のショートカットを既定値へ戻す
+    | OpResetAll
+      -- ^ すべてのカスタムショートカットを既定値へ一括リセットする
+    | OpExportShortcutsJson
+      -- ^ カスタムショートカット定義を JSON ファイルへエクスポートする
+    | OpImportShortcutsJson
+      -- ^ JSON ファイルからカスタムショートカット定義をインポートする
+    deriving (Eq)
+
+-- | ショートカット一覧モーダル内のカスタマイズ編集状態。
+data ShortcutEditorState = ShortcutEditorState
+    { isEditMode      :: !Bool
+      -- ^ カスタマイズ編集モードを有効にしているか
+    , recordingTarget :: !(Maybe ShortcutTarget)
+      -- ^ 現在キー録音待機中の対象操作
+    , pendingConflict :: !(Maybe PendingShortcutConflict)
+      -- ^ 重複確認バナーで上書き可否の選択待ちになっている競合情報
+    , validationError :: !(Maybe Text)
+      -- ^ 禁止キー・非サポートキー等のインライン検証エラー文言
+    } deriving (Eq)
+
+-- | ショートカット編集状態の初期値 (閲覧モード・録音なし・エラーなし)。
+emptyShortcutEditorState :: ShortcutEditorState
+emptyShortcutEditorState = ShortcutEditorState
+    { isEditMode      = False
+    , recordingTarget = Nothing
+    , pendingConflict = Nothing
+    , validationError = Nothing
+    }
+
+-- | キーボードマクロの録画・協調リプレイ・回数指定モーダル・複数スロット管理モーダルの実行状態。
+-- 巨大な 'ClientState' への直接フィールド増加を抑え、認証切替時のリセット漏れを防ぐため分離している。
+data MacroUiState = MacroUiState
+    { macroRecording        :: !Bool
+      -- ^ 現在マクロ録画中か
+    , macroStepCount        :: !Int
+      -- ^ 録画中の累積ステップ数
+    , macroRecordSeq        :: !Int
+      -- ^ 録画セッション世代番号 (認証切替を跨いで単調増加)
+    , macroActiveRecordId   :: !(Maybe Int)
+      -- ^ 現在有効な録画セッション ID (停止要求後の EvtMacroRecorded 照合にも使用)
+    , macroRecordingSlot    :: !(Maybe MacroSlotId)
+      -- ^ 録画先スロット ID
+    , macroReplaySeq        :: !Int
+      -- ^ 協調リプレイ世代番号 (単調増加)
+    , macroActiveReplayId   :: !(Maybe Int)
+      -- ^ 現在進行中のリプレイセッション ID
+    , macroRepeatModalOpen  :: !Bool
+      -- ^ 回数指定 / 末尾まで再生モーダルを開いているか
+    , macroRepeatSlotId     :: !MacroSlotId
+      -- ^ 回数指定モーダルで選択中のスロット ID
+    , macroRepeatCountInput :: !Text
+      -- ^ 回数入力欄の生文字列
+    , macroRepeatUntilEnd   :: !Bool
+      -- ^ 「末尾 (最終行) まで繰り返す」チェック状態
+    , macroRepeatError      :: !(Maybe Text)
+      -- ^ 回数指定モーダル内のバリデーションエラー
+    , macroManagerModalOpen :: !Bool
+      -- ^ マクロ管理・スロット切替モーダルを開いているか
+    , macroNewSlotName      :: !Text
+      -- ^ 新規名前付きスロット保存欄の入力値
+    , macroRenamingSlotId   :: !(Maybe MacroSlotId)
+      -- ^ インライン名前変更中のスロット ID
+    , macroRenameInput      :: !Text
+      -- ^ インライン名前変更欄の入力値
+    , macroManagerError     :: !(Maybe Text)
+      -- ^ マクロ管理モーダル内のエラーメッセージ
+    } deriving (Eq)
+
+-- | キーボードマクロ実行・UI 状態の初期値。
+emptyMacroUiState :: MacroUiState
+emptyMacroUiState = MacroUiState
+    { macroRecording        = False
+    , macroStepCount        = 0
+    , macroRecordSeq        = 0
+    , macroActiveRecordId   = Nothing
+    , macroRecordingSlot    = Nothing
+    , macroReplaySeq        = 0
+    , macroActiveReplayId   = Nothing
+    , macroRepeatModalOpen  = False
+    , macroRepeatSlotId     = quickSlotId
+    , macroRepeatCountInput = "1"
+    , macroRepeatUntilEnd   = False
+    , macroRepeatError      = Nothing
+    , macroManagerModalOpen = False
+    , macroNewSlotName      = ""
+    , macroRenamingSlotId   = Nothing
+    , macroRenameInput      = ""
+    , macroManagerError     = Nothing
+    }
+
+-- | JSON バックアップ復元インポートの完了・中断・キャンセル時の実行結果サマリ (M52)。
+data BackupRestoreReport = BackupRestoreReport
+    { createdCount   :: !Int
+      -- ^ 正常に新規作成できた文書件数
+    , skippedCount   :: !Int
+      -- ^ 衝突ポリシーにより重複スキップされた件数
+    , failedCount    :: !Int
+      -- ^ エラーにより作成失敗した件数
+    , remainingCount :: !Int
+      -- ^ クォータ到達・キャンセル・通信エラーで未処理となった残件数
+    , stoppedByQuota :: !Bool
+      -- ^ サーバ側クォータ (HTTP 403 / 413) 到達により安全中断したか
+    , wasCancelled   :: !Bool
+      -- ^ ユーザー操作によりキャンセルされたか
+    , stoppedOffline :: !Bool
+      -- ^ 通信エラーにより中断されたか
+    , firstError     :: !(Maybe Text)
+      -- ^ 最初に発生したエラー詳細
+    } deriving (Eq)
+
+-- | JSON バックアップ復元インポートおよびフォルダ階層 ZIP 一括出力モーダルの状態 (M52)。
+data BackupZipModalState = BackupZipModalState
+    { backupModalOpen    :: !Bool
+      -- ^ モーダルが開いているか
+    , zipScope           :: !ZipExportScope
+      -- ^ ZIP 出力の対象範囲 (稼働中全文書 / 現在絞込条件)
+    , isZipExporting     :: !Bool
+      -- ^ ZIP ストリーミング出力が実行中か
+    , zipExportSeq       :: !Int
+      -- ^ キャンセル・再実行・セッション切替時の古い非同期応答を棄却する世代番号
+    , zipExportProgress  :: !(Maybe (Int, Int))
+      -- ^ ZIP 出力の進捗 (完了件数, 総件数)
+    , zipExportHandle    :: !(Maybe Int)
+      -- ^ JS 側 'StreamingZipWriter' のアクティブハンドル
+    , zipExportError     :: !(Maybe Text)
+      -- ^ ZIP 出力で発生した直近エラー
+    , selectedFileName   :: !(Maybe Text)
+      -- ^ 選択されたバックアップ JSON ファイル名
+    , parsedBundle       :: !(Maybe ParsedBackupBundle)
+      -- ^ 解析・検証済みのバックアップバンドル
+    , parseError         :: !(Maybe Text)
+      -- ^ ファイル選択・JSON 解析で発生したエラー
+    , conflictPolicy     :: !BackupRestoreConflictPolicy
+      -- ^ 既存文書との衝突処理ポリシー
+    , existingSummaries  :: !(Maybe [DocumentSummary])
+      -- ^ 重複判定用に取得した全稼働中文書サマリ一覧
+    , isLoadingExisting  :: !Bool
+      -- ^ 重複判定用の既存文書サマリを取得中か
+    , restoreExistingSeq :: !Int
+      -- ^ 既存文書サマリ取得の世代番号
+    , isRestoring        :: !Bool
+      -- ^ バックアップ復元直列ループが実行中か
+    , restoreSeq         :: !Int
+      -- ^ 復元キャンセル・セッション切替時の世代番号
+    , restoreProgress    :: !(Maybe (Int, Int))
+      -- ^ バックアップ復元の進捗 (処理済み件数, 実行予定件数)
+    , restoreLiveCounts  :: !(Int, Int, Int)
+      -- ^ 復元実行中の (作成済み, スキップ済み, 失敗済み) カウンタ (キャンセル時の正確な集計用)
+    , restoreFirstError  :: !(Maybe Text)
+      -- ^ 復元実行中に発生した先頭エラー (キャンセル中断時のレポート引き継ぎ用)
+    , restoreReport      :: !(Maybe BackupRestoreReport)
+      -- ^ 直近の復元完了・中断レポート
+    } deriving (Eq)
+
+-- | バックアップ復元・ZIP 一括出力モーダルの初期状態。
+initialBackupZipModalState :: BackupZipModalState
+initialBackupZipModalState = BackupZipModalState
+    { backupModalOpen    = False
+    , zipScope           = ZipScopeAllActive
+    , isZipExporting     = False
+    , zipExportSeq       = 0
+    , zipExportProgress  = Nothing
+    , zipExportHandle    = Nothing
+    , zipExportError     = Nothing
+    , selectedFileName   = Nothing
+    , parsedBundle       = Nothing
+    , parseError         = Nothing
+    , conflictPolicy     = BackupConflictCreateAll
+    , existingSummaries  = Nothing
+    , isLoadingExisting  = False
+    , restoreExistingSeq = 0
+    , isRestoring        = False
+    , restoreSeq         = 0
+    , restoreProgress    = Nothing
+    , restoreLiveCounts  = (0, 0, 0)
+    , restoreFirstError  = Nothing
+    , restoreReport      = Nothing
+    }
+
+-- | 認証状態切替・ログアウト時に進行中の世代番号をインクリメントして状態を安全初期化する。
+resetBackupZipModalState :: BackupZipModalState -> BackupZipModalState
+resetBackupZipModalState bz = initialBackupZipModalState
+    { zipExportSeq       = bz.zipExportSeq + 1
+    , restoreExistingSeq = bz.restoreExistingSeq + 1
+    , restoreSeq         = bz.restoreSeq + 1
+    }
+
+-- | API エラーがサーバ側クォータ (文書数上限・容量上限: HTTP 403 / 413) 到達かどうかを判定する。
+isBackupRestoreQuotaError :: ApiClientError -> Bool
+isBackupRestoreQuotaError (ClientApiError status apiErr) =
+    status == 403 || status == 413 || apiErr.code == ErrForbidden || apiErr.code == ErrPayloadTooLarge
+isBackupRestoreQuotaError (ClientHttpError status _) =
+    status == 403 || status == 413
+isBackupRestoreQuotaError _ = False
+
+-- | クライアントコアの状態モデル (Miso Model)。
+-- 本モジュールは 'tamatsuzura-common' と 'tamatsuzura-extension-api' のみに依存し、
+-- 同梱拡張の具体実装には依存しない。
+data ClientState = ClientState
+    { connectionStatus             :: !ConnectionStatus
+      -- ^ API サーバの疎通状態
+    , networkStatus                :: !NetworkStatus
+      -- ^ ブラウザのネットワークオンライン / オフライン状態
+    , authState                    :: !AuthState
+      -- ^ 認証セッション状態 (確認中 / 未認証フォーム / 認証済み)
+    , authSessionSeq               :: !Int
+      -- ^ 認証セッション世代番号 (ログアウト・401 失効・再ログイン時の古い非同期応答を完全に無視する)
+    , isLoggingOut                 :: !Bool
+      -- ^ ログアウト API 実行中フラグ
+    , isRevalidatingAuth           :: !Bool
+      -- ^ オフラインキャッシュ認証からの @GET /api/auth/me@ 再認証実行中フラグ (二重送信防止)
+    , isCheckingVisibilityAuth     :: !Bool
+      -- ^ タブフォアグラウンド復帰時 (@visibilitychange: visible@) の認証整合チェック実行中フラグ (二重送信防止)
+    , mobilePane                   :: !MobilePane
+      -- ^ モバイル画面での現在表示ペイン
+    , editorViewMode               :: !EditorViewMode
+      -- ^ 編集 / 分割 / プレビューの表示モード
+    , filterState                  :: !FilterState
+      -- ^ 文書一覧のフィルタ・検索状態
+    , availableTags                :: ![Tag]
+      -- ^ サーバから取得した既存タグ一覧
+    , availableFolders             :: ![FolderPath]
+      -- ^ サーバから取得した既存フォルダ一覧
+    , folderCountsResponse         :: !FolderListResponse
+      -- ^ フォルダ階層ツリー表示用のフォルダ別件数・ルート未分類件数・合計件数
+    , collapsedFolders             :: !(Set FolderPath)
+      -- ^ サイドバーのフォルダ階層ツリーで折りたたまれている親フォルダパス集合
+    , pinningDocIds                :: !(Set DocumentId)
+      -- ^ 現在 @PUT /api/documents/{id}/pin@ またはオフラインピン読込中の文書 ID 集合 (連打防止)
+    , duplicatingDocId             :: !(Maybe DocumentId)
+      -- ^ 現在複製処理中の元文書 ID (二重送信防止)
+    , documentSummaries            :: ![DocumentSummary]
+      -- ^ 取得済みの文書サマリ一覧
+    , totalDocuments               :: !Int
+      -- ^ サーバ側の総一致文書件数
+    , serverListOffset             :: !Int
+      -- ^ サーバ一覧ページネーションの現在取得済みオフセット (重複・削除ずれによる無限取得防止用)
+    , listRequestSeq               :: !Int
+      -- ^ 文書一覧取得リクエストの世代番号 (古い非同期応答の破棄に使用)
+    , isLoadingDocuments           :: !Bool
+      -- ^ 文書一覧読み込み中フラグ
+    , isLoadingMoreDocuments       :: !Bool
+      -- ^ 文書一覧の次ページ追加読み込み中フラグ
+    , isCreatingDocument           :: !Bool
+      -- ^ 新規文書作成中フラグ
+    , isImportingDocument          :: !Bool
+      -- ^ ローカルファイルインポート中フラグ
+    , isBulkExporting              :: !Bool
+      -- ^ 全文書一括エクスポート実行中フラグ
+    , bulkExportSeq                :: !Int
+      -- ^ 一括エクスポートのキャンセル・世代管理用単調増加番号
+    , bulkExportProgress           :: !(Maybe (Int, Int))
+      -- ^ 一括エクスポートの進捗 (完了件数, 総件数)
+    , bulkExportHandle             :: !(Maybe Int)
+      -- ^ 進行中のストリーミング一括エクスポート JS ハンドル (キャンセル・異常終了時の解放用)
+    , isBulkTrashMutating          :: !Bool
+      -- ^ ゴミ箱一括復元・一括完全削除実行中フラグ
+    , bulkTrashSeq                 :: !Int
+      -- ^ ゴミ箱一括操作のキャンセル・世代管理番号
+    , bulkTrashProgress            :: !(Maybe (Int, Int))
+      -- ^ ゴミ箱一括操作の進捗 (完了件数, 総件数)
+    , confirmEmptyTrash            :: !Bool
+      -- ^ 「ゴミ箱を空にする」二段階確認ダイアログ表示中か
+    , confirmSoftDelete            :: !(Maybe DocumentId)
+      -- ^ 未保存変更付き文書のゴミ箱移動確認ダイアログ対象文書 ID
+    , pendingListReloadAfterCreate :: !Bool
+      -- ^ ゴミ箱タブからの新規作成完了後に稼働中一覧を再取得するフラグ (POST/GET レース防止)
+    , pendingListReloadAfterImport :: !Bool
+      -- ^ ゴミ箱タブからのインポート完了後に稼働中一覧を再取得するフラグ
+    , openingDocumentId            :: !(Maybe DocumentId)
+      -- ^ 現在 GET 中の文書 ID (レース時の古い応答を無視するためのガード)
+    , selectedRefreshSeq           :: !Int
+      -- ^ 選択中文書の最新化 GET リクエスト世代番号 (同一文書再オープン・手動更新時の古い応答破棄用)
+    , autoOpeningDraftId           :: !(Maybe DocumentId)
+      -- ^ 起動時の自動ドラフト復元で GET 中の文書 ID
+    , savingDocument               :: !(Maybe (DocumentId, EditorDraft))
+      -- ^ 現在 PUT 保存中の (文書 ID, 送信時点のドラフト) (二重送信防止および保存中追加入力の保持)
+    , savingBaseDocument           :: !(Maybe Document)
+      -- ^ 保存送信開始時点のベース文書スナップショット (LRU 追い出し後の保存失敗時でも退避・キュー投入を保証)
+    , mutatingDocumentId           :: !(Maybe DocumentId)
+      -- ^ 現在ゴミ箱移動・復元・完全削除中の文書 ID
+    , restoringRevisionDoc         :: !(Maybe DocumentId)
+      -- ^ 現在過去リビジョン復元中の文書 ID (パネル開閉・文書切替を跨いで二重送信と競合を防止)
+    , selectedDocument             :: !(Maybe Document)
+      -- ^ 現在開いている保存済み文書スナップショット
+    , draft                        :: !EditorDraft
+      -- ^ 現在編集中のドラフト内容
+    , draftBodyDirty               :: !Bool
+      -- ^ 選択文書の本文と @draft.body@ に差分があるか (増分管理キャッシュ)
+    , draftMetaDirty               :: !Bool
+      -- ^ 選択文書のメタデータと @draft@ のタイトル/形式/フォルダ/タグに差分があるか (増分管理キャッシュ)
+    , hasPendingEditorBody         :: !Bool
+      -- ^ CodeMirror 6 側でデバウンス待ちの未同期本文変更があるか
+    , lastBeforeUnloadGuard        :: !Bool
+      -- ^ 直近ブラウザ側へ同期した @beforeunload@ 離脱確認ガード値
+    , lastSyncedDraftContextKey    :: !(Maybe (DocumentId, UserId, Text, DocumentFormat, Text, Text, UTCTime))
+      -- ^ 直近ブラウザ側ドラフトブリッジへ同期した軽量ドラフト文脈キー (本文コピーなしで離脱時 180ms 未送信分を同期フラッシュするため)
+    , lastSyncedCursorContextKey   :: !(Maybe (UserId, DocumentId))
+      -- ^ 直近ブラウザ側オフラインブリッジへ同期したカーソル回収文脈 @(ownerId, docId)@ (@pagehide@ / @visibilitychange@ 同期回収用)
+    , previewDebounceSeq           :: !Int
+      -- ^ 分割プレビュー更新デバウンスの世代番号 (古いタイマー応答を無視する)
+    , hasCachedPreview             :: !Bool
+      -- ^ プレビュー AST キャッシュが現在文書で 1 回以上同期済みか (空文書での不要フォールバック防止)
+    , cachedPreviewSource          :: !Text
+      -- ^ メモ化済み Markdown プレビューの元本文テキスト
+    , cachedPreviewBlocks          :: ![LocatedMarkdownBlock]
+      -- ^ メモ化済みソース行範囲付き Markdown プレビュー AST (プレビュー表示中かつ本文変更時のみ再パース)
+    , previewRenderLimit           :: !Int
+      -- ^ 大容量 Markdown プレビューの描画ブロック上限数 (VDOM 再描画負荷軽減用)
+    , outlinePanelOpen             :: !Bool
+      -- ^ ライブアウトラインパネルを開いているか
+    , hasCachedOutline             :: !Bool
+      -- ^ ライブアウトライン見出しキャッシュが現在文書で 1 回以上同期済みか
+    , cachedOutlineSource          :: !Text
+      -- ^ メモ化済みライブアウトラインの元本文テキスト
+    , cachedOutlineHeadings        :: ![OutlineHeading]
+      -- ^ メモ化済みライブアウトライン見出し一覧 (アウトライン表示中かつ本文変更時のみ再抽出)
+    , storedDrafts                 :: !(Map DocumentId StoredDraft)
+      -- ^ IndexedDB に退避されている現在ログイン中ユーザーの未保存ドラフト (文書 ID キー)
+    , draftSyncState               :: !DraftSyncState
+      -- ^ 現在編集中文書のローカルドラフト退避ステータス
+    , restoredDraftDocId           :: !(Maybe DocumentId)
+      -- ^ 未保存ドラフト復元バナーを表示中の対象文書 ID
+    , staleDraftPrompt             :: !(Maybe StoredDraft)
+      -- ^ サーバ側更新済みまたはゴミ箱内文書に残存する未適用ドラフト
+    , orphanedDrafts               :: !(Map DocumentId StoredDraft)
+      -- ^ サーバ側で 404 だった未保存ドラフト一覧 (複数件を個別に新規文書として救出可能)
+    , cachedDocuments              :: !(Map DocumentId CachedDocument)
+      -- ^ メモリ上に LRU 制限付きでキャッシュされている現在ログイン中ユーザーの本文付き文書 (文書 ID キー)
+    , cachedDocSummaries           :: !(Map DocumentId CachedDocumentSummary)
+      -- ^ 起動時に IndexedDB から読み込んだ本文抜きの軽量キャッシュメタデータ一覧 (32-bit Wasm メモリ最適化用)
+    , cacheAccessSeq               :: !Int
+      -- ^ メモリ上本文キャッシュの LRU アクセス順位用単調増加カウンタ
+    , cacheAccessOrder             :: !(Map DocumentId Int)
+      -- ^ メモリ上本文キャッシュの各文書 ID に対する直近アクセス順位
+    , pendingSaves                 :: !(Map DocumentId PendingSyncSave)
+      -- ^ オフライン中に保存された現在ログイン中ユーザーの未同期保存キュー (文書 ID キー)
+    , syncConflicts                :: !(Map DocumentId SyncConflict)
+      -- ^ 409 競合等でサーバを上書きせず安全退避されたローカル変更 (文書 ID キー)
+    , syncingDocId                 :: !(Maybe DocumentId)
+      -- ^ 現在バックグラウンド同期 PUT/POST 実行中の文書 ID
+    , syncingItem                  :: !(Maybe PendingSyncSave)
+      -- ^ 現在バックグラウンド同期中のスナップショット (同期完了時に後続保存を誤削除しないため保持)
+    , syncSkippedDocIds            :: !(Set DocumentId)
+      -- ^ 現在の同期パス内で一時エラー (5xx 等) となった文書 ID (Head-of-line blocking 回避用)
+    , syncLockHeld                 :: !Bool
+      -- ^ 本タブがクロス・タブ排他同期ロック (@navigator.locks@ / リース) を保持しているか
+    , syncLockRequesting           :: !Bool
+      -- ^ クロス・タブ排他同期ロック取得を非同期実行中か
+    , retrySyncAfterLockFail       :: !Bool
+      -- ^ ロック取得中に他タブの @TabSyncLockReleased@ を受信した場合の再試行フラグ
+    , isServingOfflineCache        :: !Bool
+      -- ^ 現在の文書一覧がオフラインキャッシュから表示されているか
+    , offlineStoreLoading          :: !Bool
+      -- ^ 起動時の IndexedDB オフラインストア読み込み (@OfflineSummariesLoaded@) 完了待ちか
+    , draftsLoading                :: !Bool
+      -- ^ 起動時の IndexedDB ドラフト一覧読み込み (@DraftsLoaded@) 完了待ちか
+    , cursorPositionsLoading       :: !Bool
+      -- ^ 起動時の IndexedDB カーソル・スクロール位置一覧読み込み (@CursorPositionsLoaded@) 完了待ちか
+    , cursorPositions              :: !(Map DocumentId DocumentCursorPosition)
+      -- ^ 現在ログイン中ユーザーの文書別カーソル・スクロール位置キャッシュ (文書 ID キー)
+    , dirtyCursorDocIds            :: !(Set DocumentId)
+      -- ^ サーバ未送信のカーソル・スクロール位置変更がある文書 ID 集合 (バッチ同期用)
+    , cursorPushInFlight           :: !Bool
+      -- ^ @PUT /api/auth/preferences/cursors@ バッチ送信実行中フラグ (二重送信抑止)
+    , cursorTouchedInSession       :: !(Set DocumentId)
+      -- ^ 現セッション内でユーザーが明示的にカーソル移動した文書 ID (遅延サーバ応答による巻き戻し防止)
+    , cursorNeedsStamp             :: !(Set DocumentId)
+      -- ^ 移動日時未添付イベントにより 'CursorPositionTimestamped' 待機中の文書 ID 集合
+    , cursorPendingServerResp      :: !(Maybe CursorPositionsResponse)
+      -- ^ 'CursorPositionsLoaded' 完了前に先行到着した 'ServerCursorPositionsLoaded' の保留応答 (IndexedDB 上書きレース防止)
+    , pendingOfflineWrites         :: !Int
+      -- ^ 完了待ちの重要 IndexedDB 書き込み件数 (@beforeunload@ 早期解除防止用)
+    , failedOfflineWriteDocIds     :: !(Set DocumentId)
+      -- ^ 重要 IndexedDB 書き込み失敗が未解消の文書 ID 集合 (文書単位で離脱保護を維持)
+    , pendingSaveRollbacks         :: !(Map DocumentId (Document, Maybe PendingSyncSave))
+      -- ^ オフライン保存の IndexedDB 書き込み失敗時に保存前状態へロールバックするためのスナップショット
+    , conflictWriteRollbacks       :: !(Map DocumentId (Maybe PendingSyncSave, Maybe SyncConflict))
+      -- ^ 競合退避の IndexedDB 書き込み失敗時に保存前状態へロールバックするためのスナップショット
+    , localDocSeq                  :: !Int
+      -- ^ オフライン新規文書作成時のローカル仮 ID 生成用単調増加連番
+    , conflictMerge                :: !(Maybe ConflictMergeState)
+      -- ^ 競合解決用 3-way マージモーダルの現在状態
+    , mergeRequestSeq              :: !Int
+      -- ^ 3-way マージ読み込みリクエストの世代番号
+    , editorSyncVersion            :: !Int
+      -- ^ CodeMirror 6 へ外部変更を同期するたびにインクリメントされるバージョン番号
+    , editorStats                  :: !EditorStats
+      -- ^ エディタの行数・文字数・カーソル位置
+    , writingGoals                 :: !(Map DocumentId Int)
+      -- ^ 文書別の目標文字数マップ (IndexedDB @user_ext_prefs@ へユーザー別永続化)
+    , statsPopoverOpen             :: !Bool
+      -- ^ ステータスバーの執筆統計詳細ポップオーバーが開いているか
+    , goalInput                    :: !Text
+      -- ^ 執筆統計ポップオーバー内の目標文字数入力欄の文字列
+    , goalInputError               :: !(Maybe Text)
+      -- ^ 目標文字数入力の検証エラー文言
+    , cachedWritingStatsSource     :: !Text
+      -- ^ 'cachedWritingStats' の算出元となった本文スナップショット (同一本文での再計算を回避)
+    , cachedWritingStats           :: !WritingStats
+      -- ^ 遅延メモ化された詳細執筆統計 (ポップオーバー展開時または目標文字数設定時のみ更新)
+    , canUndo                      :: !Bool
+      -- ^ エディタで Undo 可能か
+    , canRedo                      :: !Bool
+      -- ^ エディタで Redo 可能か
+    , metadataPanelOpen            :: !Bool
+      -- ^ フォルダ・タグ・形式の整理パネルを開いているか
+    , searchPanel                  :: !SearchPanelState
+      -- ^ エディタ内検索・置換パネルの状態
+    , revisionHistory              :: !RevisionHistoryState
+      -- ^ 過去リビジョン履歴閲覧・復元パネルの状態
+    , extensionsPanelOpen          :: !Bool
+      -- ^ 拡張機能管理・コマンド実行パネルを開いているか
+    , enabledExtensions            :: !(Set ExtensionId)
+      -- ^ 現在有効化されている拡張機能 ID の集合
+    , extensionParams              :: !(Map (ExtensionId, CommandId) (Map Text Text))
+      -- ^ 拡張コマンドごとのユーザー設定パラメータ値
+    , commandPaletteOpen           :: !Bool
+      -- ^ 統合コマンドパレット／文書クイックスイッチャーモーダルを開いているか
+    , commandPaletteQuery          :: !Text
+      -- ^ パレットの絞り込みクエリ
+    , paletteMode                  :: !PaletteMode
+      -- ^ パレットの表示モード (コマンドパレット / 文書クイックスイッチャー)
+    , paletteActiveIndex           :: !Int
+      -- ^ パレット内のキーボード選択中候補インデックス (0 始まり)
+    , recentDocIds                 :: ![DocumentId]
+      -- ^ 最近開いた文書 ID の MRU リスト (先頭が最新、最大 'maxRecentDocuments' 件)
+    , recentCmdKeys                :: ![PaletteCommandKey]
+      -- ^ 最近実行したコマンドキーの MRU リスト (先頭が最新、最大 'maxRecentCommands' 件)
+    , pendingNavigation            :: !(Maybe PendingNavigation)
+      -- ^ 未保存変更破棄の確認ダイアログ待ち遷移
+    , pendingNavAfterSave          :: !(Maybe (DocumentId, PendingNavigation))
+      -- ^ 「保存して移動」選択後、対象文書の保存完了時に実行する遷移先
+    , pendingImportDiscardDocId    :: !(Maybe DocumentId)
+      -- ^ 未保存確認モーダルでインポート続行を選んだ際に、実際のインポート成功時のみ破棄する旧文書 ID
+    , confirmPermanentDelete       :: !(Maybe DocumentId)
+      -- ^ 完全削除の二段階確認対象文書 ID
+    , lastError                    :: !(Maybe Text)
+      -- ^ 直近発生したユーザー向けエラーメッセージ
+    , statusNotice                 :: !(Maybe StatusNotice)
+      -- ^ フローティング・トーストとして表示中の通知 (自動消去またはスティッキー)
+    , noticeSeqCounter             :: !Int
+      -- ^ 通知トースト発行ごとに単調増加する世代カウンタ (セッション横断で単調増加し旧タイマー誤消去を防ぐ)
+    , extensionCatalog             :: ![ExtensionCatalogEntry]
+      -- ^ 結線層から登録された拡張機能のカタログ (メタデータ＋コマンド一覧)
+    , tzOffsetMinutes              :: !Int
+      -- ^ ブラウザのローカルタイムゾーンの UTC からのオフセット (分、JST は +540)
+    , displaySettings              :: !DisplaySettings
+      -- ^ テーマ・エディタ文字サイズの表示設定
+    , guestDisplaySettings         :: !DisplaySettings
+      -- ^ 未ログイン状態でのゲスト基準表示設定 (ログアウト・アカウント切替時の同期設定分離・復元用)
+    , displaySettingsOpen          :: !Bool
+      -- ^ 表示設定バーを展開中か
+    , displayAdvancedOpen          :: !Bool
+      -- ^ 表示設定バー内の詳細執筆設定（書体・行間・本文幅・行番号・折り返し・タイプライター）を展開中か
+    , zenModeActive                :: !Bool
+      -- ^ 集中（Zen）モード（ヘッダ・サイドバー・ツールバー・ステータスバー非表示）が有効か
+    , headerMenuOpen               :: !Bool
+      -- ^ モバイルヘッダのオーバーフローメニューを展開中か
+    , toolbarMenuOpen              :: !Bool
+      -- ^ モバイルエディタツールバーの「その他」メニューを展開中か
+    , listFiltersExpandedOverride  :: !(Maybe Bool)
+      -- ^ 狭幅コンパクト時の文書一覧詳細フィルタ展開状態の手動上書き (セッション内のみ、未指定時は自動折りたたみ)
+    , isNarrowViewport             :: !Bool
+      -- ^ モバイル狭幅 (@max-width: 899px@) か (@ModeSplit@ フォールバック・手動コンパクト判定用)
+    , isCompactViewport            :: !Bool
+      -- ^ 小型スマートフォン幅 (@max-width: 600px@) か (拡張クイックバー自動折りたたみ判定用)
+    , hasCoarsePointer             :: !Bool
+      -- ^ 主入力装置がタッチ等の粗ポインタ (@pointer: coarse@) か (文書オープン時の自動フォーカス抑止判定用)
+    , shortcutPlatform             :: !ShortcutPlatform
+      -- ^ 実行環境のショートカット表記プラットフォーム (@PlatformStandard@ / @PlatformMac@)
+    , customShortcuts              :: !CustomShortcutMap
+      -- ^ ユーザー別のカスタムショートカット設定マップ (標準 37 操作 + 拡張コマンド)
+    , macroStore                   :: !MacroStore
+      -- ^ ユーザー別のキーボードマクロ複数スロット・直前再生設定
+    , macroUiState                 :: !MacroUiState
+      -- ^ キーボードマクロ録画・再生・モーダルの実行時状態
+    , userPrefsMutationSeq         :: !Int
+      -- ^ 拡張設定・カスタムショートカット・同期表示設定のローカル更新世代番号 (非同期読込の遅延到着による巻き戻し防止用)
+    , prefsVersion                 :: !Int
+      -- ^ サーバ側ユーザー設定同期の最終確定バージョン (0 は未保存)
+    , prefsDirty                   :: !Bool
+      -- ^ サーバ未送信のローカル設定変更があるか
+    , prefsLastSyncedPayload       :: !(Maybe UserPreferencesPayload)
+      -- ^ 直近同期確定時の共通祖先ペイロード (409 競合・オフライン復帰時の 3-way マージ用)
+    , prefsLocalLoaded             :: !Bool
+      -- ^ 現認証セッションで IndexedDB @user_ext_prefs@ 読込が完了したか
+    , prefsLocalLoading            :: !Bool
+      -- ^ 起動時の IndexedDB @user_ext_prefs@ 読込が現在進行中か (未完了中の上書き破壊を防止)
+    , prefsLocalBasePayload        :: !(Maybe UserPreferencesPayload)
+      -- ^ 初回サーバ同期前の 3-way マージ基準となるローカル初期スナップショット
+    , prefsPreEditDisplay          :: !(Maybe SyncedDisplaySettings)
+      -- ^ セッション内で初回表示設定編集を行う直前の 11 項目スナップショット (未編集項目のサーバ値保護用)
+    , prefsUserDisplayLoadedOrEdited :: !Bool
+      -- ^ 現認証セッションでユーザー固有表示設定が読込または明示編集済みか (ゲスト設定の誤同期防止)
+    , prefsServerLoaded            :: !Bool
+      -- ^ 現認証セッションで @GET /api/auth/preferences@ 読込が完了したか
+    , prefsPendingServerResp       :: !(Maybe UserPreferencesResponse)
+      -- ^ IndexedDB 読込完了前に到着したサーバ設定応答の保留バッファ
+    , prefsPushInFlight            :: !Bool
+      -- ^ @PUT /api/auth/preferences@ 実行中フラグ (単一直列化・連打集約ゲート)
+    , prefsNeedPullAfterPush       :: !Bool
+      -- ^ 進行中の設定 @PUT@ 完了後にサーバ設定再取得を行うべきか (表示設定同期の再有効化時)
+    , prefsConflictRetries         :: !Int
+      -- ^ 連続 409 競合に対する自動マージ再試行カウンタ (上限 'maxPrefsConflictRetries')
+    , prefsSyncStatus              :: !PrefsSyncStatus
+      -- ^ マルチ端末ユーザー設定同期の現在ステータス
+    , registrationEnabled          :: !Bool
+      -- ^ サーバの @GET /api/health@ が報告する新規登録可否フラグ (既定 'True')
+    , accountSettings              :: !AccountSettingsState
+      -- ^ アカウント設定モーダル (表示名・パスワード・全端末セッション管理) の状態
+    , exportModalOpen              :: !Bool
+      -- ^ 形式変換エクスポートモーダルを開いているか
+    , shortcutsModalOpen           :: !Bool
+      -- ^ キーボードショートカット一覧ヘルプモーダルを開いているか
+    , shortcutEditor               :: !ShortcutEditorState
+      -- ^ ショートカット一覧モーダル内のカスタマイズ編集・キー録音状態
+    , shortcutsTransferError       :: !(Maybe Text)
+      -- ^ ショートカット定義 JSON エクスポート／インポート時のエラー文言 (モバイルタッチ端末でも表示維持)
+    , exportOptions                :: !ExportConversionOptions
+      -- ^ 形式変換エクスポートモーダルで選択中の出力オプション
+    , initialRoutePending          :: !Bool
+      -- ^ 'Initialize' で発行した初期 URL パス読み取り ('InitialRouteLoaded') の到着待ちか
+    , pendingDeepLinkDocId         :: !(Maybe DocumentId)
+      -- ^ 起動時 URL (@/documents/<docId>@) から指定された保留中のディープリンク文書 ID
+    , pendingRouteError            :: !(Maybe Text)
+      -- ^ 起動時 URL 解析で検出したエラー文言 (認証ブートストラップ完了直後のリセットで消えないよう保持)
+    , suppressInitialDraftAutoOpen :: !Bool
+      -- ^ 起動時の不正 URL 復帰直後に既存ドラフト自動復元がエラーを打ち消して別文書へ遷移するのを抑止するフラグ
+    , openingHistoryMode           :: !(Maybe HistoryMode)
+      -- ^ 現在読み込み中 ('openingDocumentId') の文書オープン成功時に適用する History API 更新モード
+    , openingFromDeepLink          :: !Bool
+      -- ^ 現在読み込み中の文書オープンがディープリンクまたは @popstate@ 由来か (失敗時にルート URL へ復帰)
+    , appBasePath                  :: !AppBasePath
+      -- ^ 同一オリジンのアプリベースパス (文書一覧リンクの @href@ 生成に利用)
+    , versionInfo                  :: !VersionInfoModalState
+      -- ^ バージョン情報・Service Worker 稼働状態モーダルの状態
+    , backupZip                    :: !BackupZipModalState
+      -- ^ JSON バックアップ復元インポートおよびフォルダ階層 ZIP 一括出力モーダルの状態
+    , diffViewMode                 :: !DiffDisplayMode
+      -- ^ 差分表示の希望レイアウトモード (Unified / Side-by-Side。狭幅・コンパクト時は実効 Unified へフォールバック)
+    , diffBeforeSave               :: !DiffBeforeSaveState
+      -- ^ 保存前差分確認モーダルの状態
+    } deriving (Eq)
+
+-- | 拡張一覧のメタデータ・コマンド情報を取り込んで初期クライアント状態を構築する。
+-- アプリベースパスは既定値 ('defaultAppBasePath') を用いる。
+initialClientState :: [Extension] -> ClientState
+initialClientState = initialClientStateWithBase defaultAppBasePath
+
+-- | 指定されたアプリベースパスと拡張一覧のメタデータ・コマンド情報から初期クライアント状態を構築する。
+initialClientStateWithBase :: AppBasePath -> [Extension] -> ClientState
+initialClientStateWithBase initBasePath exts =
+    let catalog :: [ExtensionCatalogEntry]
+        catalog = map toCatalogEntry exts
+    in  ClientState
+            { connectionStatus             = ConnChecking
+            , networkStatus                = NetworkOnline
+            , authState                    = AuthChecking
+            , authSessionSeq               = 0
+            , isLoggingOut                 = False
+            , isRevalidatingAuth           = False
+            , isCheckingVisibilityAuth     = False
+            , mobilePane                   = PaneList
+            , editorViewMode               = ModeEdit
+            , filterState                  = defaultFilterState
+            , availableTags                = []
+            , availableFolders             = []
+            , folderCountsResponse         = emptyFolderListResponse
+            , collapsedFolders             = Set.empty
+            , pinningDocIds                = Set.empty
+            , duplicatingDocId             = Nothing
+            , documentSummaries            = []
+            , totalDocuments               = 0
+            , serverListOffset             = 0
+            , listRequestSeq               = 0
+            , isLoadingDocuments           = False
+            , isLoadingMoreDocuments       = False
+            , isCreatingDocument           = False
+            , isImportingDocument          = False
+            , isBulkExporting              = False
+            , bulkExportSeq                = 0
+            , bulkExportProgress           = Nothing
+            , bulkExportHandle             = Nothing
+            , isBulkTrashMutating          = False
+            , bulkTrashSeq                 = 0
+            , bulkTrashProgress            = Nothing
+            , confirmEmptyTrash            = False
+            , confirmSoftDelete            = Nothing
+            , pendingListReloadAfterCreate = False
+            , pendingListReloadAfterImport = False
+            , openingDocumentId            = Nothing
+            , selectedRefreshSeq           = 0
+            , autoOpeningDraftId           = Nothing
+            , savingDocument               = Nothing
+            , savingBaseDocument           = Nothing
+            , mutatingDocumentId           = Nothing
+            , restoringRevisionDoc         = Nothing
+            , selectedDocument             = Nothing
+            , draft                        = emptyEditorDraft
+            , draftBodyDirty               = False
+            , draftMetaDirty               = False
+            , hasPendingEditorBody         = False
+            , lastBeforeUnloadGuard        = False
+            , lastSyncedDraftContextKey    = Nothing
+            , lastSyncedCursorContextKey   = Nothing
+            , previewDebounceSeq           = 0
+            , hasCachedPreview             = False
+            , cachedPreviewSource          = ""
+            , cachedPreviewBlocks          = []
+            , previewRenderLimit           = defaultPreviewRenderLimit
+            , outlinePanelOpen             = False
+            , hasCachedOutline             = False
+            , cachedOutlineSource          = ""
+            , cachedOutlineHeadings        = []
+            , storedDrafts                 = Map.empty
+            , draftSyncState               = DraftSyncIdle
+            , restoredDraftDocId           = Nothing
+            , staleDraftPrompt             = Nothing
+            , orphanedDrafts               = Map.empty
+            , cachedDocuments              = Map.empty
+            , cachedDocSummaries           = Map.empty
+            , cacheAccessSeq               = 0
+            , cacheAccessOrder             = Map.empty
+            , pendingSaves                 = Map.empty
+            , syncConflicts                = Map.empty
+            , syncingDocId                 = Nothing
+            , syncingItem                  = Nothing
+            , syncSkippedDocIds            = Set.empty
+            , syncLockHeld                 = False
+            , syncLockRequesting           = False
+            , retrySyncAfterLockFail       = False
+            , isServingOfflineCache        = False
+            , offlineStoreLoading          = False
+            , draftsLoading                = False
+            , cursorPositionsLoading       = False
+            , cursorPositions              = Map.empty
+            , dirtyCursorDocIds            = Set.empty
+            , cursorPushInFlight           = False
+            , cursorTouchedInSession       = Set.empty
+            , cursorNeedsStamp             = Set.empty
+            , cursorPendingServerResp      = Nothing
+            , pendingOfflineWrites         = 0
+            , failedOfflineWriteDocIds     = Set.empty
+            , pendingSaveRollbacks         = Map.empty
+            , conflictWriteRollbacks       = Map.empty
+            , localDocSeq                  = 0
+            , conflictMerge                = Nothing
+            , mergeRequestSeq              = 0
+            , editorSyncVersion            = 0
+            , editorStats                  = emptyEditorStats
+            , writingGoals                 = Map.empty
+            , statsPopoverOpen             = False
+            , goalInput                    = ""
+            , goalInputError               = Nothing
+            , cachedWritingStatsSource     = ""
+            , cachedWritingStats           = emptyWritingStats
+            , canUndo                      = False
+            , canRedo                      = False
+            , metadataPanelOpen            = False
+            , searchPanel                  = emptySearchPanelState
+            , revisionHistory              = emptyRevisionHistoryState
+            , extensionsPanelOpen          = False
+            , enabledExtensions            = defaultEnabledExtensions catalog
+            , extensionParams              = Map.empty
+            , commandPaletteOpen           = False
+            , commandPaletteQuery          = ""
+            , paletteMode                  = PaletteModeCommands
+            , paletteActiveIndex           = 0
+            , recentDocIds                 = []
+            , recentCmdKeys                = []
+            , pendingNavigation            = Nothing
+            , pendingNavAfterSave          = Nothing
+            , pendingImportDiscardDocId    = Nothing
+            , confirmPermanentDelete       = Nothing
+            , lastError                    = Nothing
+            , statusNotice                 = Nothing
+            , noticeSeqCounter             = 0
+            , extensionCatalog             = catalog
+            , tzOffsetMinutes              = 0
+            , displaySettings              = defaultDisplaySettings
+            , guestDisplaySettings         = defaultDisplaySettings
+            , displaySettingsOpen          = False
+            , displayAdvancedOpen          = False
+            , zenModeActive                = False
+            , headerMenuOpen               = False
+            , toolbarMenuOpen              = False
+            , listFiltersExpandedOverride  = Nothing
+            , isNarrowViewport             = False
+            , isCompactViewport            = False
+            , hasCoarsePointer             = False
+            , shortcutPlatform             = PlatformStandard
+            , customShortcuts              = Map.empty
+            , macroStore                   = defaultMacroStore
+            , macroUiState                 = emptyMacroUiState
+            , userPrefsMutationSeq         = 0
+            , prefsVersion                 = 0
+            , prefsDirty                   = False
+            , prefsLastSyncedPayload       = Nothing
+            , prefsLocalLoaded             = False
+            , prefsLocalLoading            = False
+            , prefsLocalBasePayload        = Nothing
+            , prefsPreEditDisplay          = Nothing
+            , prefsUserDisplayLoadedOrEdited = False
+            , prefsServerLoaded            = False
+            , prefsPendingServerResp       = Nothing
+            , prefsPushInFlight            = False
+            , prefsNeedPullAfterPush       = False
+            , prefsConflictRetries         = 0
+            , prefsSyncStatus              = PrefsSyncIdle
+            , registrationEnabled          = True
+            , accountSettings              = emptyAccountSettingsState
+            , exportModalOpen              = False
+            , shortcutsModalOpen           = False
+            , shortcutEditor               = emptyShortcutEditorState
+            , shortcutsTransferError       = Nothing
+            , exportOptions                = defaultExportConversionOptions
+            , initialRoutePending          = False
+            , pendingDeepLinkDocId         = Nothing
+            , pendingRouteError            = Nothing
+            , suppressInitialDraftAutoOpen = False
+            , openingHistoryMode           = Nothing
+            , openingFromDeepLink          = False
+            , appBasePath                  = initBasePath
+            , versionInfo                  = emptyVersionInfoModalState
+            , backupZip                    = initialBackupZipModalState
+            , diffViewMode                 = DiffModeUnified
+            , diffBeforeSave               = initialDiffBeforeSaveState
+            }
+  where
+    toCatalogEntry :: Extension -> ExtensionCatalogEntry
+    toCatalogEntry ext = ExtensionCatalogEntry
+        { metadata = ext.metadata
+        , commands = map toExtensionCommandInfo ext.commands
+        }
+
+-- | 整理パネルのフォルダ候補 1 件の表示情報。
+data FolderSuggestionItem = FolderSuggestionItem
+    { folder   :: !FolderPath
+      -- ^ 候補となる既存フォルダパス
+    , isActive :: !Bool
+      -- ^ 現在の入力値と正規化一致し選択中であるか
+    } deriving (Eq)
+
+-- | 整理パネルのタグ候補 1 件の表示情報。
+data TagSuggestionItem = TagSuggestionItem
+    { tag      :: !Tag
+      -- ^ 候補となる既存タグ
+    , isActive :: !Bool
+      -- ^ 現在の入力値に既に含まれているか
+    } deriving (Eq)
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
+#ifndef WASM
+deriving instance Show NoticePersistence
+deriving instance Show StatusNotice
+deriving instance Show ConnectionStatus
+deriving instance Show AuthFormMode
+deriving instance Show ServerVersionLoadState
+deriving instance Show VersionComparison
+deriving instance Show VersionInfoModalState
+deriving instance Show AuthState
+deriving instance Show MobilePane
+deriving instance Show EditorViewMode
+deriving instance Show PendingNavigation
+deriving instance Show FilterState
+deriving instance Show EditorDraft
+deriving instance Show DraftReconcileResult
+deriving instance Show SearchPanelState
+deriving instance Show RevisionDetailTab
+deriving instance Show RevisionHistoryState
+deriving instance Show PrefsSyncStatus
+deriving instance Show DiffBeforeSaveContext
+deriving instance Show DiffBeforeSaveState
+deriving instance Show MetadataField
+deriving instance Show MetadataChoice
+deriving instance Show MergeSession
+deriving instance Show ConflictMergeState
+deriving instance Show ExtensionCatalogEntry
+deriving instance Show PendingShortcutConflict
+deriving instance Show ShortcutEditorOp
+deriving instance Show ShortcutEditorState
+deriving instance Show MacroUiState
+deriving instance Show BackupRestoreReport
+deriving instance Show BackupZipModalState
+deriving instance Show ClientState
+deriving instance Show FolderSuggestionItem
+deriving instance Show TagSuggestionItem
+#endif
+

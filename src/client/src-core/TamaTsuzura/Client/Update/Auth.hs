@@ -1,0 +1,1045 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
+
+module TamaTsuzura.Client.Update.Auth
+    ( handleInitialize
+    , handleInitialRouteLoaded
+    , handleBrowserPopState
+    , handleRefreshAll
+    , handleHealthChecked
+    , handleAuthSessionChecked
+    , handleOfflineAuthProfileLoaded
+    , handleAuthSessionRevalidated
+    , handleSwitchAuthMode
+    , handleUpdateAuthUsername
+    , handleUpdateAuthDisplayName
+    , handleUpdateAuthPassword
+    , handleUpdateAuthPasswordConfirm
+    , handleToggleAuthPasswordVisibility
+    , handleToggleAuthPasswordConfirmVisibility
+    , handleSubmitAuthForm
+    , handleAuthSubmitted
+    , handleRequestLogout
+    , handleLoggedOut
+    , handleToggleAccountSettings
+    , handleInputAccountDisplayName
+    , handleSubmitAccountProfile
+    , handleAccountProfileUpdated
+    , handleInputCurrentPassword
+    , handleInputNewPassword
+    , handleInputNewPasswordConfirm
+    , handleToggleCurrentPasswordVisibility
+    , handleToggleNewPasswordVisibility
+    , handleToggleNewPasswordConfirmVisibility
+    , handleSubmitChangePassword
+    , handlePasswordChanged
+    , handleRequestRevokeAllSessions
+    , handleCancelRevokeAllSessions
+    , handleConfirmRevokeAllSessions
+    , handleAllSessionsRevoked
+    , handleTabBecameVisible
+    , handleVisibilityAuthChecked
+    , handleTabBecameHidden
+    , handleBootCachedAuthScrubChecked
+    ) where
+
+import           Control.Monad                   (unless, when)
+import           Control.Monad.State.Class       (get)
+import           Data.Function                   ((&))
+import qualified Data.Map.Strict                 as Map
+import           Data.Maybe                      (isJust, isNothing)
+import qualified Data.Set                        as Set
+import           Data.Text                       (Text)
+import           Data.Time.Clock                 (UTCTime)
+import           Miso                            (Effect, io, io_, modify)
+import           TamaTsuzura.Client.Api
+    ( ApiClientError(..)
+    , changeUserPassword
+    , getCurrentUser
+    , isAuthMismatchError
+    , isUnauthorizedError
+    , loginUser
+    , registerUser
+    , revokeAllSessions
+    , updateUserProfile
+    )
+import           TamaTsuzura.Client.DraftStorage
+    ( DraftStorage(..)
+    )
+import           TamaTsuzura.Client.EditorBridge
+    ( EditorCommand(..)
+    )
+import           TamaTsuzura.Client.FileTransfer
+    ( FileTransferClient(..)
+    )
+import           TamaTsuzura.Client.I18n
+    ( UiMessages(..)
+    , formatApiClientError
+    , formatValidationError
+    )
+import           TamaTsuzura.Client.OfflineSync
+    ( CachedAuthProfile(..)
+    , NetworkStatus(..)
+    , OfflineStore(..)
+    , TabSyncEvent(..)
+    , isCachedAuthProfileExpired
+    , isNetworkError
+    , resetSyncedDisplayToBaseline
+    )
+import           TamaTsuzura.Client.Routing
+    ( AppRoute(..)
+    , BrowserRouter(..)
+    , HistoryMode(..)
+    , RouteParseResult(..)
+    , parseAppRoute
+    )
+import           TamaTsuzura.Client.Shortcuts
+    ( shortcutPlatformFromBool
+    )
+import           TamaTsuzura.Common.Api
+    ( ApiError(..)
+    , HealthStatus(..)
+    )
+import           TamaTsuzura.Common.Auth
+    ( AuthSessionResponse(..)
+    , ChangePasswordRequest(..)
+    , RevokeSessionsResponse(..)
+    , UpdateProfileRequest(..)
+    , UserId
+    , UserProfile(..)
+    , mkPassword
+    , validateNewPassword
+    )
+import           TamaTsuzura.Common.Document
+    ( Document(..)
+    )
+import           TamaTsuzura.Common.Text         (ToText(..))
+
+import           TamaTsuzura.Client.Action
+    ( ClientAction(..)
+    )
+import           TamaTsuzura.Client.Logic
+    ( applyAuthSessionChecked
+    , applyAuthSubmitted
+    , applyHealthResult
+    )
+import           TamaTsuzura.Client.State
+    ( NoticePersistence(..)
+    , ClientEnv(..)
+    , ConnectionStatus(..)
+    , AuthFormMode(..)
+    , AuthFormState(..)
+    , emptyAuthFormState
+    , AccountSettingsState(..)
+    , emptyAccountSettingsState
+    , isAccountSettingsBusy
+    , VersionInfoModalState(..)
+    , AuthState(..)
+    , currentAuthSession
+    , currentUserProfile
+    , currentUserId
+    , MobilePane(..)
+    , PendingNavigation(..)
+    , PrefsSyncStatus(..)
+    , BackupZipModalState(..)
+    , ClientState(..)
+    )
+import           TamaTsuzura.Client.State.Helpers
+    ( resetWorkspaceForUnauthenticated
+    , resetWorkspaceForOfflineCached
+    , resetWorkspaceForAuthenticated
+    , parseDisplayNameInput
+    , validateLoginForm
+    , validateRegisterForm
+    , isCurrentDocumentDirty
+    , setAutoDismissNotice
+    , clearSelectedDocumentState
+    )
+import           TamaTsuzura.Client.Update.Core
+    ( syncBrowserUrl
+    , currentAppRoute
+    , cacheAuthProfileLocally
+    , triggerRevalidateOfflineAuth
+    , syncDisplaySettingsToDomAndEditor
+    , resetEditorForDocumentLeave
+    , syncEditorShortcuts
+    , triggerRefreshWorkspace
+    , refreshSelectedDocumentIfClean
+    , reloadTagsAndFolders
+    , reloadDocumentsForCurrentFilter
+    , handleSessionExpired
+    , handleAuthUserMismatch
+    , withAuthedApi
+    , guardAuthResponse
+    , closeVersionInfoIfIdle
+    , closeBackupZipIfIdle
+    , finalizeLocalLogout
+    , executeLogout
+    , releaseSyncLockIfHeld
+    , triggerSyncNext
+    )
+import           TamaTsuzura.Client.Update.PrefsSync
+    ( triggerPreferencesAndCursorsSync
+    , pushUserPreferencesToServer
+    , flushDirtyCursorsToServer
+    , flushSelectedCursorPosition
+    )
+import           TamaTsuzura.Client.Update.Nav
+    ( triggerSessionBootstrap
+    , loadOfflineWorkspace
+    , reconcileFailedDeepLinkRoute
+    , openDocumentWithMode
+    , maybeOpenInitialDocument
+    , loadAuthenticatedWorkspace
+    )
+
+-- | 'Initialize' アクションを処理する: マウント時の初回ヘルスチェック・認証セッション確認 (@GET /api/auth/me@) トリガ
+handleInitialize :: ClientEnv -> Effect () () ClientState ClientAction
+handleInitialize env = do
+    modify (\ s -> s { initialRoutePending = True, appBasePath = env.router.appBasePath })
+    io $
+        ClientPreferencesLoaded
+            <$> env.offlineStore.getTimezoneOffsetMinutes
+            <*> env.offlineStore.loadDisplaySettings
+    io (GuestDisplaySettingsLoaded <$> env.offlineStore.loadGuestDisplaySettings)
+    io (ViewportNarrowChanged <$> env.offlineStore.isViewportNarrow)
+    io (ViewportCompactChanged <$> env.offlineStore.isViewportCompact)
+    io (CoarsePointerChanged <$> env.offlineStore.isCoarsePointer)
+    io (PlatformDetected . shortcutPlatformFromBool <$> env.offlineStore.isMacPlatform)
+    io (InitialRouteLoaded <$> env.router.readPathname)
+    triggerSessionBootstrap env
+
+-- | 'InitialRouteLoaded' アクションを処理する: 起動時に読み取ったブラウザ初期パス (@window.location.pathname@)
+handleInitialRouteLoaded :: ClientEnv -> Text -> Effect () () ClientState ClientAction
+handleInitialRouteLoaded env rawPath = do
+    modify (\ s -> s { initialRoutePending = False })
+    case parseAppRoute env.router.appBasePath rawPath of
+        InvalidDocumentRoute{} -> do
+            modify $ \ s -> s
+                { pendingDeepLinkDocId         = Nothing
+                , suppressInitialDraftAutoOpen = True
+                , pendingRouteError            =
+                    if s.authState == AuthChecking
+                        then Just env.messages.errInvalidDocumentUrl
+                        else Nothing
+                , lastError                    = Just env.messages.errInvalidDocumentUrl
+                }
+            syncBrowserUrl env HistoryReplace RouteHome
+        ParsedRoute (RouteDocument docId) -> do
+            modify (\ s -> s { pendingDeepLinkDocId = Just docId, suppressInitialDraftAutoOpen = False })
+            stNow <- get
+            when (isJust (currentUserProfile stNow)
+                    && not stNow.offlineStoreLoading
+                    && not stNow.draftsLoading
+                    && not stNow.cursorPositionsLoading) $
+                maybeOpenInitialDocument env stNow.authSessionSeq
+        ParsedRoute RouteHome -> do
+            modify (\ s -> s { pendingDeepLinkDocId = Nothing, suppressInitialDraftAutoOpen = False })
+            stNow <- get
+            when (isJust (currentUserProfile stNow)
+                    && not stNow.offlineStoreLoading
+                    && not stNow.draftsLoading
+                    && not stNow.cursorPositionsLoading) $
+                maybeOpenInitialDocument env stNow.authSessionSeq
+
+-- | 'BrowserPopState' アクションを処理する: ブラウザの戻る／進む (@popstate@) イベントで通知された遷移先パス
+handleBrowserPopState :: ClientEnv -> Text -> Effect () () ClientState ClientAction
+handleBrowserPopState env rawPath = do
+    st <- get
+    case parseAppRoute env.router.appBasePath rawPath of
+        InvalidDocumentRoute{} -> do
+            modify $ \ s -> s
+                { pendingDeepLinkDocId = Nothing
+                , pendingRouteError    =
+                    if s.authState == AuthChecking
+                        then Just env.messages.errInvalidDocumentUrl
+                        else Nothing
+                , lastError            = Just env.messages.errInvalidDocumentUrl
+                }
+            reconcileFailedDeepLinkRoute env
+        ParsedRoute targetRoute -> case currentUserProfile st of
+            Nothing ->
+                case targetRoute of
+                    RouteDocument docId ->
+                        modify (\ s -> s { pendingDeepLinkDocId = Just docId })
+                    RouteHome ->
+                        modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+            Just _ -> do
+                let sameRoute :: Bool
+                    sameRoute = case targetRoute of
+                        RouteDocument docId -> fmap (.id) st.selectedDocument == Just docId
+                        RouteHome           -> isNothing st.selectedDocument && st.mobilePane == PaneList
+                if sameRoute
+                    then do
+                        let staleInFlightOpen :: Bool
+                            staleInFlightOpen = case (targetRoute, st.openingDocumentId) of
+                                (RouteDocument docId, Just openId) -> openId /= docId
+                                (RouteHome,           Just _)      -> True
+                                _                                  -> False
+                        when staleInFlightOpen $
+                            modify $ \ s -> s
+                                { openingDocumentId   = Nothing
+                                , autoOpeningDraftId  = Nothing
+                                , openingHistoryMode  = Nothing
+                                , openingFromDeepLink = False
+                                }
+                        case targetRoute of
+                            RouteDocument _ | st.mobilePane == PaneList -> do
+                                modify (\ s -> s { mobilePane = PaneEditor, pendingDeepLinkDocId = Nothing })
+                                refreshSelectedDocumentIfClean env
+                            _ ->
+                                -- 同一文書上でのページ内 #heading TOC アンカー遷移による popstate では
+                                -- 未保存確認や URL 上書きを行わず、ハッシュ付き URL を保護する。
+                                pure ()
+                    else if isCurrentDocumentDirty st
+                        then do
+                            -- popstate 時点でアドレスバーは既に遷移先へ移動済みのため、確認モーダル表示中は
+                            -- 現在編集中の文書 URL へ戻し、キャンセル時・リロード時の整合性を保つ。
+                            syncBrowserUrl env HistoryReplace (currentAppRoute st)
+                            modify $ \ s -> s
+                                { pendingNavigation  = Just (NavPopStateRoute targetRoute)
+                                , shortcutsModalOpen = False
+                                , versionInfo        = closeVersionInfoIfIdle s.versionInfo
+                                , backupZip          = closeBackupZipIfIdle s.backupZip
+                                }
+                        else do
+                            modify $ \ s -> s
+                                { pendingDeepLinkDocId = Nothing
+                                , shortcutsModalOpen   = False
+                                , versionInfo          = closeVersionInfoIfIdle s.versionInfo
+                                , backupZip            = closeBackupZipIfIdle s.backupZip
+                                }
+                            case targetRoute of
+                                RouteHome -> do
+                                    flushSelectedCursorPosition env
+                                    modify $ \ s -> (clearSelectedDocumentState s)
+                                        { openingDocumentId   = Nothing
+                                        , autoOpeningDraftId  = Nothing
+                                        , openingHistoryMode  = Nothing
+                                        , openingFromDeepLink = False
+                                        , mobilePane          = PaneList
+                                        }
+                                    resetEditorForDocumentLeave env
+                                RouteDocument docId ->
+                                    openDocumentWithMode env Nothing True docId
+
+-- | 'RefreshAll' アクションを処理する: 認証済み時は一覧・タグ・フォルダ再取得、未認証時は接続・セッション再確認
+handleRefreshAll :: ClientEnv -> Effect () () ClientState ClientAction
+handleRefreshAll env = do
+    st <- get
+    case st.authState of
+        AuthAuthenticated{}
+            | not st.isLoggingOut -> triggerRefreshWorkspace env
+            | otherwise           -> pure ()
+        AuthOfflineCached{}
+            | not st.isLoggingOut -> triggerRevalidateOfflineAuth env True
+            | otherwise           -> pure ()
+        AuthChecking ->
+            pure ()
+        AuthUnauthenticated form
+            | form.isSubmitting -> pure ()
+            | otherwise         -> triggerSessionBootstrap env
+
+-- | 'HealthChecked' アクションを処理する: @GET /api/health@ の結果受信
+handleHealthChecked ::
+       ClientEnv
+    -> Either ApiClientError HealthStatus
+    -> Effect () () ClientState ClientAction
+handleHealthChecked env eHealth = do
+    modify (applyHealthResult env.messages eHealth)
+    case eHealth of
+        Right _ -> do
+            st <- get
+            case st.authState of
+                AuthAuthenticated{} -> do
+                    unless (Map.null st.pendingSaves) (triggerSyncNext env)
+                    when (st.prefsDirty || not (Set.null st.dirtyCursorDocIds)) $
+                        triggerPreferencesAndCursorsSync env
+                AuthOfflineCached{} ->
+                    triggerRevalidateOfflineAuth env False
+                _ -> pure ()
+        Left _ -> pure ()
+
+-- | 'AuthSessionChecked' アクションを処理する: @GET /api/auth/me@ の結果受信 (認証セッション世代番号, 結果)
+handleAuthSessionChecked ::
+       ClientEnv
+    -> Int
+    -> Either ApiClientError AuthSessionResponse
+    -> Effect () () ClientState ClientAction
+handleAuthSessionChecked env seqNo eSession = do
+    stBefore <- get
+    when (seqNo == stBefore.authSessionSeq) $ case eSession of
+        Right session -> do
+            modify (applyAuthSessionChecked env.messages seqNo (Right session))
+            stAfterAuth <- get
+            let nextAuthSeq :: Int
+                nextAuthSeq = stAfterAuth.authSessionSeq
+            io $ do
+                ePrevCached <- env.offlineStore.loadCachedAuthProfile
+                now <- env.getCurrentUtcTime
+                env.offlineStore.putCachedAuthProfile CachedAuthProfile
+                    { user             = session.user
+                    , cachedAt         = now
+                    , sessionExpiresAt = session.sessionExpiresAt
+                    }
+                case ePrevCached of
+                    Right (Just prevCap) | prevCap.user.id /= session.user.id -> do
+                        env.offlineStore.clearUserCachedDocs prevCap.user.id
+                        pure (BootCachedAuthScrubChecked nextAuthSeq (Just prevCap.user.id))
+                    _ ->
+                        pure (BootCachedAuthScrubChecked nextAuthSeq Nothing)
+        Left err
+            | isUnauthorizedError err -> do
+                modify (applyAuthSessionChecked env.messages seqNo (Left err))
+                stAfterUnauth <- get
+                let nextAuthSeq :: Int
+                    nextAuthSeq = stAfterUnauth.authSessionSeq
+                io $ do
+                    eCached <- env.offlineStore.loadCachedAuthProfile
+                    env.offlineStore.deleteCachedAuthProfile
+                    case eCached of
+                        Right (Just cap) -> do
+                            env.offlineStore.clearUserCachedDocs cap.user.id
+                            pure (BootCachedAuthScrubChecked nextAuthSeq (Just cap.user.id))
+                        _ ->
+                            pure (BootCachedAuthScrubChecked nextAuthSeq Nothing)
+                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                syncEditorShortcuts env
+            | isNetworkError err ->
+                io $ do
+                    now <- env.getCurrentUtcTime
+                    OfflineAuthProfileLoaded seqNo now <$> env.offlineStore.loadCachedAuthProfile
+            | otherwise -> do
+                modify (applyAuthSessionChecked env.messages seqNo (Left err))
+                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                syncEditorShortcuts env
+
+-- | 'OfflineAuthProfileLoaded' アクションを処理する: オフライン起動時の IndexedDB キャッシュ済み認証プロフィール読み込み結果 (世代番号, 検証時刻, 結果)
+handleOfflineAuthProfileLoaded ::
+       ClientEnv
+    -> Int
+    -> UTCTime
+    -> Either Text (Maybe CachedAuthProfile)
+    -> Effect () () ClientState ClientAction
+handleOfflineAuthProfileLoaded env seqNo now eCachedProfile = do
+    stBefore <- get
+    when (seqNo == stBefore.authSessionSeq && stBefore.authState == AuthChecking) $
+        case eCachedProfile of
+            Right (Just cached)
+                | isCachedAuthProfileExpired now cached -> do
+                    modify $ \ s ->
+                        (resetWorkspaceForUnauthenticated
+                            emptyAuthFormState
+                            (Just env.messages.errOfflineAuthExpired)
+                            Nothing
+                            s)
+                            { displaySettings = resetSyncedDisplayToBaseline s.guestDisplaySettings s.displaySettings
+                            }
+                    io_ $ do
+                        env.offlineStore.deleteCachedAuthProfile
+                        env.offlineStore.clearUserCachedDocs cached.user.id
+                        env.sendEditorCmd CmdResetEditor
+                        env.sendEditorCmd (CmdSetShortcutRecording False)
+                    syncDisplaySettingsToDomAndEditor env
+                    syncEditorShortcuts env
+                | otherwise -> do
+                    modify (resetWorkspaceForOfflineCached cached.user (Just (NoticeSticky, env.messages.noticeOfflineAuthRestored)))
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                    syncEditorShortcuts env
+                    loadOfflineWorkspace env
+            _ -> do
+                modify $ resetWorkspaceForUnauthenticated
+                    emptyAuthFormState
+                    (Just (formatApiClientError env.messages (ClientNetworkError "offline")))
+                    Nothing
+                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                syncEditorShortcuts env
+
+-- | 'AuthSessionRevalidated' アクションを処理する: オフラインキャッシュ認証状態からのオンライン復帰時 @GET /api/auth/me@ 再認証結果 (世代番号, 手動再読込由来か, 結果)
+handleAuthSessionRevalidated ::
+       ClientEnv
+    -> Int
+    -> Bool
+    -> Either ApiClientError AuthSessionResponse
+    -> Effect () () ClientState ClientAction
+handleAuthSessionRevalidated env seqNo isManual eSession = do
+    stBefore <- get
+    case stBefore.authState of
+        AuthOfflineCached cachedUser | seqNo == stBefore.authSessionSeq -> case eSession of
+            Right session
+                | session.user.id == cachedUser.id -> do
+                    modify $ \ s -> setAutoDismissNotice env.messages.noticeOfflineAuthRevalidated s
+                        { authState          = AuthAuthenticated session
+                        , isRevalidatingAuth = False
+                        , connectionStatus   = ConnOnline
+                        , networkStatus      = NetworkOnline
+                        , lastError          = Nothing
+                        }
+                    cacheAuthProfileLocally env session.user session.sessionExpiresAt
+                    stAfter <- get
+                    if not (Map.null stAfter.pendingSaves)
+                        then triggerSyncNext env
+                        else do
+                            reloadDocumentsForCurrentFilter env
+                            reloadTagsAndFolders env
+                            refreshSelectedDocumentIfClean env
+                    triggerPreferencesAndCursorsSync env
+                | otherwise -> do
+                    flushSelectedCursorPosition env
+                    io_ (env.draftStorage.setActiveDraftContext Nothing)
+                    io_ (env.offlineStore.setActiveCursorContext Nothing)
+                    stCur <- get
+                    maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) stCur.bulkExportHandle
+                    maybe (pure ()) (io_ . env.fileTransfer.abortZipExport) stCur.backupZip.zipExportHandle
+                    releaseSyncLockIfHeld env
+                    modify $ \ s ->
+                        (resetWorkspaceForAuthenticated session (Just (NoticeAutoDismiss, env.messages.noticeLoggedIn)) s)
+                            { connectionStatus     = ConnOnline
+                            , networkStatus        = NetworkOnline
+                            , pendingDeepLinkDocId = Nothing
+                            }
+                    cacheAuthProfileLocally env session.user session.sessionExpiresAt
+                    io_ (env.offlineStore.broadcastTabEvent (TabAuthStateChanged (Just session.user.id)))
+                    io_ (env.sendEditorCmd CmdResetEditor)
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                    syncDisplaySettingsToDomAndEditor env
+                    syncEditorShortcuts env
+                    syncBrowserUrl env HistoryReplace RouteHome
+                    loadAuthenticatedWorkspace env
+            Left err
+                | isUnauthorizedError err ->
+                    handleSessionExpired env
+                | otherwise ->
+                    modify $ \ s -> s
+                        { isRevalidatingAuth = False
+                        , lastError          =
+                            if isManual
+                                then Just (formatApiClientError env.messages err)
+                                else s.lastError
+                        }
+        _ -> pure ()
+
+-- | 'SwitchAuthMode' アクションを処理する: ログイン / 新規登録タブの切替
+handleSwitchAuthMode :: AuthFormMode -> Effect () () ClientState ClientAction
+handleSwitchAuthMode nextMode =
+    modify $ \ st -> case st.authState of
+        AuthUnauthenticated form
+            | not form.isSubmitting
+                && (nextMode /= AuthModeRegister || st.registrationEnabled) ->
+                st
+                    { authState = AuthUnauthenticated form
+                        { mode                 = nextMode
+                        , passwordConfirmInput = ""
+                        , showPassword         = False
+                        , showPasswordConfirm  = False
+                        , formError            = Nothing
+                        }
+                    }
+        _ -> st
+
+-- | 'UpdateAuthUsername' アクションを処理する: 認証フォームのユーザー名入力変更
+handleUpdateAuthUsername :: Text -> Effect () () ClientState ClientAction
+handleUpdateAuthUsername txt =
+    updateAuthFormField (\ form -> form { usernameInput = txt, formError = Nothing })
+
+-- | 'UpdateAuthDisplayName' アクションを処理する: 認証フォームの表示名入力変更
+handleUpdateAuthDisplayName :: Text -> Effect () () ClientState ClientAction
+handleUpdateAuthDisplayName txt =
+    updateAuthFormField (\ form -> form { displayNameInput = txt, formError = Nothing })
+
+-- | 'UpdateAuthPassword' アクションを処理する: 認証フォームのパスワード入力変更
+handleUpdateAuthPassword :: Text -> Effect () () ClientState ClientAction
+handleUpdateAuthPassword txt =
+    updateAuthFormField (\ form -> form { passwordInput = txt, formError = Nothing })
+
+-- | 'UpdateAuthPasswordConfirm' アクションを処理する: 認証フォームの確認用パスワード入力変更
+handleUpdateAuthPasswordConfirm :: Text -> Effect () () ClientState ClientAction
+handleUpdateAuthPasswordConfirm txt =
+    updateAuthFormField (\ form -> form { passwordConfirmInput = txt, formError = Nothing })
+
+-- | 'ToggleAuthPasswordVisibility' アクションを処理する: 認証フォームのパスワード表示/非表示切替
+handleToggleAuthPasswordVisibility :: Effect () () ClientState ClientAction
+handleToggleAuthPasswordVisibility =
+    updateAuthFormField $ \ form ->
+        if form.isSubmitting
+            then form
+            else form { showPassword = not form.showPassword }
+
+-- | 'ToggleAuthPasswordConfirmVisibility' アクションを処理する: 認証フォームの確認用パスワード表示/非表示切替
+handleToggleAuthPasswordConfirmVisibility :: Effect () () ClientState ClientAction
+handleToggleAuthPasswordConfirmVisibility =
+    updateAuthFormField $ \ form ->
+        if form.isSubmitting || form.mode /= AuthModeRegister
+            then form
+            else form { showPasswordConfirm = not form.showPasswordConfirm }
+
+-- | 'SubmitAuthForm' アクションを処理する: ログインまたは新規登録フォームの送信
+handleSubmitAuthForm :: ClientEnv -> Effect () () ClientState ClientAction
+handleSubmitAuthForm env = do
+    st <- get
+    case st.authState of
+        AuthUnauthenticated form
+            | not form.isSubmitting -> case form.mode of
+                AuthModeLogin ->
+                    case validateLoginForm env.messages form of
+                        Left errMsg ->
+                            updateAuthFormField (\ f -> f { formError = Just errMsg })
+                        Right loginReq -> do
+                            let seqNo :: Int
+                                seqNo = st.authSessionSeq
+                            modify $ \ s -> s
+                                { authState    = AuthUnauthenticated form
+                                    { showPassword        = False
+                                    , showPasswordConfirm = False
+                                    , isSubmitting        = True
+                                    , formError           = Nothing
+                                    }
+                                , lastError    = Nothing
+                                , statusNotice = Nothing
+                                }
+                            io (AuthSubmitted seqNo AuthModeLogin <$> loginUser env.apiClient loginReq)
+                AuthModeRegister
+                    | not st.registrationEnabled ->
+                        updateAuthFormField $ \ f -> f
+                            { mode                 = AuthModeLogin
+                            , passwordConfirmInput = ""
+                            , showPassword         = False
+                            , showPasswordConfirm  = False
+                            , formError            = Nothing
+                            }
+                    | otherwise ->
+                        case validateRegisterForm env.messages form of
+                        Left errMsg ->
+                            updateAuthFormField (\ f -> f { formError = Just errMsg })
+                        Right regReq -> do
+                            let seqNo :: Int
+                                seqNo = st.authSessionSeq
+                            modify $ \ s -> s
+                                { authState    = AuthUnauthenticated form
+                                    { showPassword        = False
+                                    , showPasswordConfirm = False
+                                    , isSubmitting        = True
+                                    , formError           = Nothing
+                                    }
+                                , lastError    = Nothing
+                                , statusNotice = Nothing
+                                }
+                            io (AuthSubmitted seqNo AuthModeRegister <$> registerUser env.apiClient regReq)
+        _ -> pure ()
+
+-- | 'AuthSubmitted' アクションを処理する: @POST /api/auth/login@ または @POST /api/auth/register@ の結果受信
+handleAuthSubmitted ::
+       ClientEnv
+    -> Int
+    -> AuthFormMode
+    -> Either ApiClientError AuthSessionResponse
+    -> Effect () () ClientState ClientAction
+handleAuthSubmitted env seqNo submittedMode eSession = do
+    stBefore <- get
+    when (seqNo == stBefore.authSessionSeq) $ do
+        modify (applyAuthSubmitted env.messages seqNo submittedMode eSession)
+        case eSession of
+            Right session -> do
+                when (submittedMode == AuthModeRegister) $ do
+                    -- 新規登録直後のユーザーは既存文書を所有しないため、未ログイン時に保持していた
+                    -- ディープリンク URL を破棄してルートへ戻し、不要な 404 エラーを防ぐ。
+                    modify (\ s -> s { pendingDeepLinkDocId = Nothing })
+                    syncBrowserUrl env HistoryReplace RouteHome
+                cacheAuthProfileLocally env session.user session.sessionExpiresAt
+                io_ (env.offlineStore.broadcastTabEvent (TabAuthStateChanged (Just session.user.id)))
+                loadAuthenticatedWorkspace env
+            Left _  -> pure ()
+
+-- | 'RequestLogout' アクションを処理する: ログアウト要求 (未保存変更があれば確認ダイアログ)
+handleRequestLogout :: ClientEnv -> Effect () () ClientState ClientAction
+handleRequestLogout env = do
+    st <- get
+    case st.authState of
+        AuthAuthenticated{}
+            | not st.isLoggingOut ->
+                if st.networkStatus == NetworkOffline
+                    then modify (\ s -> s { pendingNavigation = Just NavLogout })
+                    else
+                        let hasLogoutBlockers :: Bool
+                            hasLogoutBlockers =
+                                isCurrentDocumentDirty st
+                                    || not (Map.null st.pendingSaves)
+                                    || not (Map.null st.syncConflicts)
+                                    || not (Map.null st.storedDrafts)
+                                    || not (Map.null st.orphanedDrafts)
+                        in  if hasLogoutBlockers
+                                then modify (\ s -> s { pendingNavigation = Just NavLogout })
+                                else executeLogout env
+        AuthOfflineCached{}
+            | not st.isLoggingOut ->
+                modify (\ s -> s { pendingNavigation = Just NavLogout })
+        _ -> pure ()
+
+-- | 'LoggedOut' アクションを処理する: @POST /api/auth/logout@ の結果受信 (認証セッション世代番号, 結果)
+handleLoggedOut :: ClientEnv -> Int -> Either ApiClientError () -> Effect () () ClientState ClientAction
+handleLoggedOut env seqNo eUnit = do
+    st <- get
+    when (seqNo == st.authSessionSeq) $ case eUnit of
+        Right () ->
+            finalizeLocalLogout env (currentUserId st) NoticeAutoDismiss env.messages.noticeLoggedOut
+        Left err
+            | isUnauthorizedError err || isAuthMismatchError err ->
+                finalizeLocalLogout env (currentUserId st) NoticeAutoDismiss env.messages.noticeLoggedOut
+            | otherwise ->
+                modify $ \ s -> s
+                    { isLoggingOut = False
+                    , lastError    = Just (formatApiClientError env.messages err)
+                    }
+
+-- | 'ToggleAccountSettings' アクションを処理する: アカウント設定モーダルの開閉
+handleToggleAccountSettings :: Effect () () ClientState ClientAction
+handleToggleAccountSettings =
+    modify $ \ s ->
+        if s.accountSettings.accountModalOpen
+            then
+                if isAccountSettingsBusy s.accountSettings
+                    then s
+                    else s { accountSettings = emptyAccountSettingsState }
+            else case currentAuthSession s of
+                Just session
+                    | s.networkStatus == NetworkOnline && not s.versionInfo.isRebuildingCache ->
+                    s
+                        { accountSettings = emptyAccountSettingsState
+                            { accountModalOpen        = True
+                            , accountDisplayNameInput = maybe "" toText session.user.displayName
+                            }
+                        , shortcutsModalOpen = False
+                        , versionInfo        = closeVersionInfoIfIdle s.versionInfo
+                        }
+                _ -> s
+
+-- | 'InputAccountDisplayName' アクションを処理する: アカウント設定の表示名入力変更
+handleInputAccountDisplayName :: Text -> Effect () () ClientState ClientAction
+handleInputAccountDisplayName raw =
+    modify (\ s -> s { accountSettings = s.accountSettings { accountDisplayNameInput = raw, panelError = Nothing } })
+
+-- | 'SubmitAccountProfile' アクションを処理する: @PUT /api/auth/profile@ の送信
+handleSubmitAccountProfile :: ClientEnv -> Effect () () ClientState ClientAction
+handleSubmitAccountProfile env = do
+    st <- get
+    case currentAuthSession st of
+        Just session | not (isAccountSettingsBusy st.accountSettings) ->
+            case parseDisplayNameInput st.accountSettings.accountDisplayNameInput of
+                Left vErr ->
+                    modify (\ s -> s { accountSettings = s.accountSettings { panelError = Just (formatValidationError env.messages vErr) } })
+                Right mDisp -> do
+                    let seqNo :: Int
+                        seqNo = st.authSessionSeq
+
+                        req :: UpdateProfileRequest
+                        req = UpdateProfileRequest { displayName = mDisp }
+                    modify $ \ s -> s
+                        { accountSettings = s.accountSettings
+                            { isSavingProfile = True
+                            , panelError      = Nothing
+                            }
+                        }
+                    withAuthedApi env (\ api -> AccountProfileUpdated seqNo <$> updateUserProfile api session.csrfToken req)
+        _ -> pure ()
+
+-- | 'AccountProfileUpdated' アクションを処理する: @PUT /api/auth/profile@ の応答受信 (認証世代, 結果)
+handleAccountProfileUpdated ::
+       ClientEnv
+    -> Int
+    -> Either ApiClientError UserProfile
+    -> Effect () () ClientState ClientAction
+handleAccountProfileUpdated env seqNo eRes =
+    guardAuthResponse env seqNo eRes $
+        case eRes of
+            Left err ->
+                modify $ \ s -> s
+                    { accountSettings = s.accountSettings
+                        { isSavingProfile = False
+                        , panelError      = Just (formatApiClientError env.messages err)
+                        }
+                    }
+            Right updatedProfile -> do
+                modify $ \ s ->
+                    let nextAuth :: AuthState
+                        nextAuth = case s.authState of
+                            AuthAuthenticated sess ->
+                                AuthAuthenticated AuthSessionResponse
+                                    { user             = updatedProfile
+                                    , csrfToken        = sess.csrfToken
+                                    , sessionExpiresAt = sess.sessionExpiresAt
+                                    }
+                            other -> other
+                    in  s
+                            { authState       = nextAuth
+                            , accountSettings = s.accountSettings
+                                { isSavingProfile         = False
+                                , accountDisplayNameInput = maybe "" toText updatedProfile.displayName
+                                , panelError              = Nothing
+                                }
+                            }
+                            & setAutoDismissNotice env.messages.noticeProfileUpdated
+                stAfterProfile <- get
+                cacheAuthProfileLocally env updatedProfile (currentAuthSession stAfterProfile >>= (.sessionExpiresAt))
+
+-- | 'InputCurrentPassword' アクションを処理する: 現在のパスワード入力変更
+handleInputCurrentPassword :: Text -> Effect () () ClientState ClientAction
+handleInputCurrentPassword raw =
+    modify (\ s -> s { accountSettings = s.accountSettings { currentPasswordInput = raw, panelError = Nothing } })
+
+-- | 'InputNewPassword' アクションを処理する: 新しいパスワード入力変更
+handleInputNewPassword :: Text -> Effect () () ClientState ClientAction
+handleInputNewPassword raw =
+    modify (\ s -> s { accountSettings = s.accountSettings { newPasswordInput = raw, panelError = Nothing } })
+
+-- | 'InputNewPasswordConfirm' アクションを処理する: 新しいパスワード確認入力変更
+handleInputNewPasswordConfirm :: Text -> Effect () () ClientState ClientAction
+handleInputNewPasswordConfirm raw =
+    modify (\ s -> s { accountSettings = s.accountSettings { newPasswordConfirmInput = raw, panelError = Nothing } })
+
+-- | 'ToggleCurrentPasswordVisibility' アクションを処理する: 現在のパスワード表示/非表示切替
+handleToggleCurrentPasswordVisibility :: Effect () () ClientState ClientAction
+handleToggleCurrentPasswordVisibility =
+    modify $ \ s ->
+        if s.accountSettings.accountModalOpen && not (isAccountSettingsBusy s.accountSettings)
+            then s { accountSettings = s.accountSettings { showCurrentPassword = not s.accountSettings.showCurrentPassword } }
+            else s
+
+-- | 'ToggleNewPasswordVisibility' アクションを処理する: 新しいパスワード表示/非表示切替
+handleToggleNewPasswordVisibility :: Effect () () ClientState ClientAction
+handleToggleNewPasswordVisibility =
+    modify $ \ s ->
+        if s.accountSettings.accountModalOpen && not (isAccountSettingsBusy s.accountSettings)
+            then s { accountSettings = s.accountSettings { showNewPassword = not s.accountSettings.showNewPassword } }
+            else s
+
+-- | 'ToggleNewPasswordConfirmVisibility' アクションを処理する: 新しいパスワード確認表示/非表示切替
+handleToggleNewPasswordConfirmVisibility :: Effect () () ClientState ClientAction
+handleToggleNewPasswordConfirmVisibility =
+    modify $ \ s ->
+        if s.accountSettings.accountModalOpen && not (isAccountSettingsBusy s.accountSettings)
+            then s { accountSettings = s.accountSettings { showNewPasswordConfirm = not s.accountSettings.showNewPasswordConfirm } }
+            else s
+
+-- | 'SubmitChangePassword' アクションを処理する: @PUT /api/auth/password@ の送信
+handleSubmitChangePassword :: ClientEnv -> Effect () () ClientState ClientAction
+handleSubmitChangePassword env = do
+    st <- get
+    case currentAuthSession st of
+        Just session | not (isAccountSettingsBusy st.accountSettings) ->
+            let acc :: AccountSettingsState
+                acc = st.accountSettings
+            in  if acc.newPasswordInput /= acc.newPasswordConfirmInput
+                    then modify (\ s -> s { accountSettings = acc { panelError = Just env.messages.valPasswordMismatch } })
+                    else case mkPassword acc.currentPasswordInput of
+                        Left vErr ->
+                            modify (\ s -> s { accountSettings = acc { panelError = Just (formatValidationError env.messages vErr) } })
+                        Right curPw -> case mkPassword acc.newPasswordInput >>= validateNewPassword of
+                            Left vErr ->
+                                modify (\ s -> s { accountSettings = acc { panelError = Just (formatValidationError env.messages vErr) } })
+                            Right newPw -> do
+                                let seqNo :: Int
+                                    seqNo = st.authSessionSeq
+
+                                    req :: ChangePasswordRequest
+                                    req = ChangePasswordRequest
+                                        { currentPassword = curPw
+                                        , newPassword     = newPw
+                                        }
+                                modify $ \ s -> s
+                                    { accountSettings = acc
+                                        { showCurrentPassword    = False
+                                        , showNewPassword        = False
+                                        , showNewPasswordConfirm = False
+                                        , isChangingPassword     = True
+                                        , panelError             = Nothing
+                                        }
+                                    }
+                                withAuthedApi env (\ api -> PasswordChanged seqNo <$> changeUserPassword api session.csrfToken req)
+        _ -> pure ()
+
+-- | 'PasswordChanged' アクションを処理する: @PUT /api/auth/password@ の応答受信 (認証世代, 結果)
+handlePasswordChanged ::
+       ClientEnv
+    -> Int
+    -> Either ApiClientError AuthSessionResponse
+    -> Effect () () ClientState ClientAction
+handlePasswordChanged env seqNo eRes =
+    case eRes of
+        Left (ClientApiError 401 apiErr)
+            | apiErr.field == Just "current_password" -> do
+                st <- get
+                when (seqNo == st.authSessionSeq) $
+                    modify $ \ s -> s
+                        { accountSettings = s.accountSettings
+                            { isChangingPassword     = False
+                            , currentPasswordInput   = ""
+                            , showCurrentPassword    = False
+                            , showNewPassword        = False
+                            , showNewPasswordConfirm = False
+                            , panelError             = Just env.messages.errCurrentPasswordIncorrect
+                            }
+                        }
+        _ ->
+            guardAuthResponse env seqNo eRes $
+                case eRes of
+                    Left err ->
+                        modify $ \ s -> s
+                            { accountSettings = s.accountSettings
+                                { isChangingPassword     = False
+                                , showCurrentPassword    = False
+                                , showNewPassword        = False
+                                , showNewPasswordConfirm = False
+                                , panelError             = Just (formatApiClientError env.messages err)
+                                }
+                            }
+                    Right newSession -> do
+                        modify $ \ s -> s
+                            { authState       = AuthAuthenticated newSession
+                            , accountSettings = s.accountSettings
+                                { isChangingPassword      = False
+                                , currentPasswordInput    = ""
+                                , newPasswordInput        = ""
+                                , newPasswordConfirmInput = ""
+                                , showCurrentPassword     = False
+                                , showNewPassword         = False
+                                , showNewPasswordConfirm  = False
+                                , panelError              = Nothing
+                                }
+                            }
+                            & setAutoDismissNotice env.messages.noticePasswordChanged
+                        cacheAuthProfileLocally env newSession.user newSession.sessionExpiresAt
+
+-- | 'RequestRevokeAllSessions' アクションを処理する: 全端末セッション失効の確認ステップを開く
+handleRequestRevokeAllSessions :: Effect () () ClientState ClientAction
+handleRequestRevokeAllSessions =
+    modify $ \ s ->
+        if isAccountSettingsBusy s.accountSettings
+            then s
+            else s { accountSettings = s.accountSettings { confirmRevokeAll = True, panelError = Nothing } }
+
+-- | 'CancelRevokeAllSessions' アクションを処理する: 全端末セッション失効の確認ステップを閉じる
+handleCancelRevokeAllSessions :: Effect () () ClientState ClientAction
+handleCancelRevokeAllSessions =
+    modify (\ s -> s { accountSettings = s.accountSettings { confirmRevokeAll = False } })
+
+-- | 'ConfirmRevokeAllSessions' アクションを処理する: @POST /api/auth/sessions/revoke-all@ を実行する
+handleConfirmRevokeAllSessions :: ClientEnv -> Effect () () ClientState ClientAction
+handleConfirmRevokeAllSessions env = do
+    st <- get
+    case currentAuthSession st of
+        Just session | not (isAccountSettingsBusy st.accountSettings) -> do
+            let seqNo :: Int
+                seqNo = st.authSessionSeq
+            modify $ \ s -> s
+                { accountSettings = s.accountSettings
+                    { isRevokingSessions = True
+                    , confirmRevokeAll   = False
+                    , panelError         = Nothing
+                    }
+                }
+            withAuthedApi env (\ api -> AllSessionsRevoked seqNo <$> revokeAllSessions api session.csrfToken)
+        _ -> pure ()
+
+-- | 'AllSessionsRevoked' アクションを処理する: @POST /api/auth/sessions/revoke-all@ の応答受信 (認証世代, 結果)
+handleAllSessionsRevoked ::
+       ClientEnv
+    -> Int
+    -> Either ApiClientError RevokeSessionsResponse
+    -> Effect () () ClientState ClientAction
+handleAllSessionsRevoked env seqNo eRes =
+    guardAuthResponse env seqNo eRes $
+        case eRes of
+            Left err ->
+                modify $ \ s -> s
+                    { accountSettings = s.accountSettings
+                        { isRevokingSessions = False
+                        , panelError         = Just (formatApiClientError env.messages err)
+                        }
+                    }
+            Right _ -> do
+                stCur <- get
+                finalizeLocalLogout env (currentUserId stCur) NoticeAutoDismiss env.messages.noticeAllSessionsRevoked
+
+-- | 'TabBecameVisible' アクションを処理する: ブラウザタブがフォアグラウンドへ復帰した (@visibilitychange: visible@)
+handleTabBecameVisible :: ClientEnv -> Effect () () ClientState ClientAction
+handleTabBecameVisible env = do
+    st <- get
+    case st.authState of
+        AuthAuthenticated{}
+            | st.networkStatus == NetworkOnline
+                && not st.isLoggingOut
+                && not st.isCheckingVisibilityAuth -> do
+                let seqNo :: Int
+                    seqNo = st.authSessionSeq
+                modify (\ s -> s { isCheckingVisibilityAuth = True })
+                withAuthedApi env (fmap (VisibilityAuthChecked seqNo) . getCurrentUser)
+        _ -> pure ()
+
+-- | 'VisibilityAuthChecked' アクションを処理する: タブ復帰時の軽量 @GET /api/auth/me@ 認証整合チェック結果 (認証世代, 結果)
+handleVisibilityAuthChecked ::
+       ClientEnv
+    -> Int
+    -> Either ApiClientError AuthSessionResponse
+    -> Effect () () ClientState ClientAction
+handleVisibilityAuthChecked env seqNo eSession = do
+    stBefore <- get
+    when (seqNo == stBefore.authSessionSeq) $ do
+        modify (\ s -> s { isCheckingVisibilityAuth = False })
+        case stBefore.authState of
+            AuthAuthenticated curSession -> case eSession of
+                Right serverSession
+                    | serverSession.user.id /= curSession.user.id ->
+                        handleAuthUserMismatch env
+                    | otherwise -> do
+                        modify (\ s -> s { authState = AuthAuthenticated serverSession })
+                        cacheAuthProfileLocally env serverSession.user serverSession.sessionExpiresAt
+                        when (stBefore.networkStatus == NetworkOnline) $
+                            triggerPreferencesAndCursorsSync env
+                Left err
+                    | isUnauthorizedError err -> handleSessionExpired env
+                    | isAuthMismatchError err -> handleAuthUserMismatch env
+                    | otherwise               -> pure ()
+            _ -> pure ()
+
+-- | 'TabBecameHidden' アクションを処理する: ブラウザタブが非表示または離脱 (@visibilitychange: hidden@ / @pagehide@) になった (カーソルバッチ同期トリガ)
+handleTabBecameHidden :: ClientEnv -> Effect () () ClientState ClientAction
+handleTabBecameHidden env = do
+    flushDirtyCursorsToServer env
+    stNow <- get
+    let isErrorStatus :: Bool
+        isErrorStatus = case stNow.prefsSyncStatus of
+            PrefsSyncError{} -> True
+            _                -> False
+    when (stNow.prefsDirty
+            && not isErrorStatus
+            && not stNow.prefsPushInFlight
+            && stNow.prefsLocalLoaded
+            && stNow.prefsServerLoaded
+            && stNow.networkStatus == NetworkOnline
+            && isJust (currentAuthSession stNow)) $
+        pushUserPreferencesToServer env
+
+-- | 'BootCachedAuthScrubChecked' アクションを処理する: 起動時 401 または別ユーザー認証時にキャッシュ済み前回ユーザーを検知し、残留表示設定をゲスト基準へ戻す (認証世代, 前回キャッシュ所有者)
+handleBootCachedAuthScrubChecked :: ClientEnv -> Int -> Maybe UserId -> Effect () () ClientState ClientAction
+handleBootCachedAuthScrubChecked env seqNo mPrevUid = do
+    st <- get
+    when (seqNo == st.authSessionSeq) $ case (st.authState, mPrevUid) of
+        (AuthUnauthenticated{}, Just _) -> do
+            modify (\ s -> s { displaySettings = resetSyncedDisplayToBaseline s.guestDisplaySettings s.displaySettings })
+            syncDisplaySettingsToDomAndEditor env
+        (AuthAuthenticated session, Just prevUid) -> do
+            when (prevUid /= session.user.id && not st.prefsUserDisplayLoadedOrEdited) $ do
+                modify (\ s -> s { displaySettings = resetSyncedDisplayToBaseline s.guestDisplaySettings s.displaySettings })
+                syncDisplaySettingsToDomAndEditor env
+            loadAuthenticatedWorkspace env
+        (AuthAuthenticated{}, Nothing) ->
+            loadAuthenticatedWorkspace env
+        _ -> pure ()
+
+updateAuthFormField :: (AuthFormState -> AuthFormState) -> Effect () () ClientState ClientAction
+updateAuthFormField fn =
+    modify $ \ st -> case st.authState of
+        AuthUnauthenticated form -> st { authState = AuthUnauthenticated (fn form) }
+        _                        -> st

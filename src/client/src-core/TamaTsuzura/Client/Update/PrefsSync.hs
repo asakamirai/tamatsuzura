@@ -1,0 +1,875 @@
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
+
+module TamaTsuzura.Client.Update.PrefsSync
+    ( persistCurrentUserPrefs
+    , applySyncedDisplayUpdate
+    , applyDeviceLocalDisplayUpdate
+    , currentUserExtensionPrefs
+    , defaultSessionBaselinePayload
+    , triggerPreferencesPullOnly
+    , triggerPreferencesAndCursorsSync
+    , applyServerPayloadToState
+    , reconcileServerUserPreferences
+    , pushUserPreferencesToServer
+    , flushDirtyCursorsToServer
+    , renameDocIdInSet
+    , mergeLoadedCursorPositions
+    , reconcileServerCursorPositions
+    , flushSelectedCursorPosition
+    , handleServerUserPreferencesLoaded
+    , handleServerUserPreferencesSaved
+    , handleServerCursorPositionsLoaded
+    , handleServerCursorPositionsSaved
+    , handleTriggerSyncPreferencesNow
+    , handleCursorPositionTimestamped
+    ) where
+
+import           Control.Applicative             ((<|>))
+import           Control.Monad                   (unless, when)
+import           Control.Monad.State.Class       (get)
+import           Data.Foldable                   (for_)
+import           Data.List                       (sortOn)
+import           Data.Map.Strict                 (Map)
+import qualified Data.Map.Strict                 as Map
+import           Data.Maybe                      (fromMaybe, isJust, isNothing, mapMaybe)
+import           Data.Ord                        (Down(..))
+import           Data.Set                        (Set)
+import qualified Data.Set                        as Set
+import           Data.Text                       (Text)
+import qualified Data.Text                       as Txt
+import           Data.Time.Clock                 (UTCTime)
+import           Miso                            (Effect, io_, modify)
+import           TamaTsuzura.Client.Api
+    ( ApiClientError(..)
+    , fetchUserCursorPositions
+    , fetchUserPreferences
+    , updateUserPreferences
+    , upsertUserCursorPositions
+    )
+import           TamaTsuzura.Client.EditorBridge
+    ( EditorCommand(..)
+    , EditorStats(..)
+    )
+import           TamaTsuzura.Client.I18n
+    ( formatApiClientError
+    )
+import           TamaTsuzura.Client.Macro
+    ( defaultMacroStore
+    , sanitizeMacroStore
+    )
+import           TamaTsuzura.Client.OfflineSync
+    ( DisplaySettings(..)
+    , DocumentCursorPosition(..)
+    , NetworkStatus(..)
+    , OfflineStore(..)
+    , TabSyncEvent(..)
+    , UserExtensionPrefs(..)
+    , applySyncedDisplaySettings
+    , clampCursorOffsetToBody
+    , extractSyncedDisplaySettings
+    , isConflictError
+    , isLocalDocumentId
+    , isNetworkError
+    , mergeServerCursorPositions
+    , normalizeScrollTop
+    , sanitizeWritingGoalsMap
+    , serverPayloadToUserExtensionPrefs
+    , toSyncedCursorPosition
+    , userExtensionPrefsToServerPayload
+    )
+import           TamaTsuzura.Client.Shortcuts
+    ( CustomShortcutMap
+    , sanitizeCustomShortcuts
+    )
+import           TamaTsuzura.Common.Auth
+    ( AuthSessionResponse(..)
+    , UserId
+    , UserProfile(..)
+    )
+import           TamaTsuzura.Common.Document
+    ( Document(..)
+    , DocumentId
+    )
+import           TamaTsuzura.Common.Preferences
+    ( BatchUpsertCursorsRequest(..)
+    , BatchUpsertCursorsResponse(..)
+    , CursorPositionsResponse(..)
+    , SyncedCursorPosition(..)
+    , SyncedDisplaySettings
+    , UpdateUserPreferencesRequest(..)
+    , UserPreferencesPayload(..)
+    , UserPreferencesResponse(..)
+    , maxCursorSyncBatchSize
+    , mergeUserPreferencesPayload
+    )
+import           TamaTsuzura.Common.Text         (ToText(..))
+import           TamaTsuzura.ExtensionApi
+    ( CommandId
+    , ExtensionId
+    , ExtensionMetadata(..)
+    )
+
+import           TamaTsuzura.Client.Action
+    ( ClientAction(..)
+    )
+import           TamaTsuzura.Client.State
+    ( ClientEnv(..)
+    , AuthState(..)
+    , currentAuthSession
+    , currentUserId
+    , EditorDraft(..)
+    , PrefsSyncStatus(..)
+    , maxPrefsConflictRetries
+    , ExtensionCatalogEntry(..)
+    , defaultEnabledExtensions
+    , ShortcutEditorState(..)
+    , ClientState(..)
+    )
+import           TamaTsuzura.Client.State.Helpers
+    ( isCurrentDocumentDirty
+    )
+import           TamaTsuzura.Client.Update.Core
+    ( syncDisplaySettingsToDomAndEditor
+    , knownExtensionCommandKeys
+    , syncEditorShortcuts
+    , withAuthedApi
+    , guardAuthResponse
+    , syncEditorForOpen
+    )
+
+-- | 現在のユーザー設定（拡張・ショートカット・マクロ・目標文字数・同期表示設定）をローカル保存し、必要に応じサーバへプッシュする。
+persistCurrentUserPrefs :: ClientEnv -> Effect () () ClientState ClientAction
+persistCurrentUserPrefs env = do
+    stBefore <- get
+    for_ (currentUserId stBefore) $ \ uid -> do
+        let isOnlineAuthed :: Bool
+            isOnlineAuthed =
+                isJust (currentAuthSession stBefore)
+                    && stBefore.networkStatus == NetworkOnline
+                    && not stBefore.isLoggingOut
+        modify $ \ s -> s
+            { prefsDirty           = True
+            , prefsConflictRetries = 0
+            , prefsSyncStatus      =
+                if isOnlineAuthed && s.prefsLocalLoaded
+                    then PrefsSyncSyncing
+                    else PrefsSyncPending
+            }
+        stNow <- get
+        -- 起動時の IndexedDB user_ext_prefs 読込進行中 (prefsLocalLoading == True) は
+        -- 未読込の既定値で既存の IndexedDB 設定を上書き破壊しないよう永続化を遅延し、
+        -- UserExtensionPrefsLoaded 到着時の 3-way マージ後に一括永続化する。
+        unless stNow.prefsLocalLoading $ do
+            let prefs :: UserExtensionPrefs
+                prefs = currentUserExtensionPrefs stNow
+            io_ $ do
+                env.offlineStore.putUserExtensionPrefs uid prefs
+                env.offlineStore.broadcastTabEvent (TabUserPrefsUpdated uid)
+        when (isOnlineAuthed && stNow.prefsLocalLoaded && not stNow.prefsLocalLoading && not stNow.prefsPushInFlight) $
+            if stNow.prefsServerLoaded
+                then pushUserPreferencesToServer env
+                else withAuthedApi env (fmap (ServerUserPreferencesLoaded stNow.authSessionSeq uid) . fetchUserPreferences)
+
+-- | マルチ端末同期対象の表示設定フィールドを更新し、DOM／CodeMirror 反映およびローカル／サーバ永続化を行う。
+applySyncedDisplayUpdate ::
+       ClientEnv
+    -> (DisplaySettings -> DisplaySettings)
+    -> Maybe (DisplaySettings -> EditorCommand)
+    -> Effect () () ClientState ClientAction
+applySyncedDisplayUpdate env updateFn mEditorCmd = do
+    st <- get
+    let nextDs :: DisplaySettings
+        nextDs = updateFn st.displaySettings
+
+        isAuthed :: Bool
+        isAuthed = isJust (currentUserId st)
+    if isAuthed
+        then do
+            let preEditSnap :: Maybe SyncedDisplaySettings
+                preEditSnap = case st.prefsPreEditDisplay of
+                    Just existing -> Just existing
+                    Nothing       -> Just (extractSyncedDisplaySettings st.displaySettings)
+            modify $ \ s -> s
+                { displaySettings                = nextDs
+                , prefsPreEditDisplay            =
+                    if nextDs.syncDisplaySettings
+                        then preEditSnap
+                        else s.prefsPreEditDisplay
+                , prefsUserDisplayLoadedOrEdited =
+                    s.prefsUserDisplayLoadedOrEdited || nextDs.syncDisplaySettings
+                }
+            io_ $ do
+                env.offlineStore.saveDisplaySettings nextDs
+                for_ mEditorCmd (\ mkCmd -> env.sendEditorCmd (mkCmd nextDs))
+            when nextDs.syncDisplaySettings $ do
+                modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
+                persistCurrentUserPrefs env
+        else do
+            modify (\ s -> s { displaySettings = nextDs, guestDisplaySettings = nextDs })
+            io_ $ do
+                env.offlineStore.saveDisplaySettings nextDs
+                env.offlineStore.saveGuestDisplaySettings nextDs
+                for_ mEditorCmd (\ mkCmd -> env.sendEditorCmd (mkCmd nextDs))
+
+-- | 端末ローカル専用の表示設定（サイドバー開閉・分割比率等）のみを更新してローカル保存・DOM 反映する。
+applyDeviceLocalDisplayUpdate ::
+       ClientEnv
+    -> (DisplaySettings -> DisplaySettings)
+    -> Effect () () ClientState ClientAction
+applyDeviceLocalDisplayUpdate env updateFn = do
+    st <- get
+    let nextDs :: DisplaySettings
+        nextDs = updateFn st.displaySettings
+
+        isAuthed :: Bool
+        isAuthed = isJust (currentUserId st)
+    if isAuthed
+        then do
+            modify (\ s -> s { displaySettings = nextDs })
+            io_ (env.offlineStore.saveDisplaySettings nextDs)
+        else do
+            modify (\ s -> s { displaySettings = nextDs, guestDisplaySettings = nextDs })
+            io_ $ do
+                env.offlineStore.saveDisplaySettings nextDs
+                env.offlineStore.saveGuestDisplaySettings nextDs
+
+-- | 現在のクライアント状態から IndexedDB 保存用の 'UserExtensionPrefs' スナップショットを組み立てる。
+currentUserExtensionPrefs :: ClientState -> UserExtensionPrefs
+currentUserExtensionPrefs stNow =
+    let syncedDisp :: Maybe SyncedDisplaySettings
+        syncedDisp
+            | stNow.displaySettings.syncDisplaySettings && stNow.prefsUserDisplayLoadedOrEdited =
+                Just (extractSyncedDisplaySettings stNow.displaySettings)
+            | otherwise =
+                stNow.prefsLastSyncedPayload >>= (.display)
+    in  UserExtensionPrefs
+            { enabledIds        = stNow.enabledExtensions
+            , commandParams     = stNow.extensionParams
+            , customShortcuts   = stNow.customShortcuts
+            , keyboardMacros    = stNow.macroStore
+            , writingGoals      = sanitizeWritingGoalsMap stNow.writingGoals
+            , syncedDisplay     = syncedDisp
+            , prefsVersion      = max 0 stNow.prefsVersion
+            , prefsDirty        = stNow.prefsDirty
+            , lastSyncedPayload = stNow.prefsLastSyncedPayload
+            }
+
+-- | 未変更判定の基準となるゲスト表示設定ベースの初期 'UserPreferencesPayload' を生成する。
+defaultSessionBaselinePayload :: ClientState -> UserPreferencesPayload
+defaultSessionBaselinePayload stNow =
+    let baseDisplay :: Maybe SyncedDisplaySettings
+        baseDisplay = case stNow.prefsPreEditDisplay of
+            Just preEdit -> Just preEdit
+            Nothing ->
+                if stNow.prefsUserDisplayLoadedOrEdited
+                    then Just (extractSyncedDisplaySettings stNow.guestDisplaySettings)
+                    else Nothing
+    in  userExtensionPrefsToServerPayload UserExtensionPrefs
+            { enabledIds        = defaultEnabledExtensions stNow.extensionCatalog
+            , commandParams     = Map.empty
+            , customShortcuts   = Map.empty
+            , keyboardMacros    = defaultMacroStore
+            , writingGoals      = Map.empty
+            , syncedDisplay     = baseDisplay
+            , prefsVersion      = 0
+            , prefsDirty        = False
+            , lastSyncedPayload = Nothing
+            }
+
+hasLocalPrefCustomizations :: ClientState -> Bool
+hasLocalPrefCustomizations stNow =
+    stNow.prefsDirty
+        || stNow.enabledExtensions /= defaultEnabledExtensions stNow.extensionCatalog
+        || not (Map.null stNow.extensionParams)
+        || not (Map.null stNow.customShortcuts)
+        || stNow.macroStore /= defaultMacroStore
+        || not (Map.null (Map.filterWithKey (\ did _ -> not (isLocalDocumentId did)) stNow.writingGoals))
+        || (stNow.displaySettings.syncDisplaySettings
+                && extractSyncedDisplaySettings stNow.displaySettings /= extractSyncedDisplaySettings stNow.guestDisplaySettings)
+
+-- | サーバ上の最新ユーザー設定 (@GET /api/me/preferences@) のみをプル取得する。
+triggerPreferencesPullOnly :: ClientEnv -> Effect () () ClientState ClientAction
+triggerPreferencesPullOnly env = do
+    stNow <- get
+    case stNow.authState of
+        AuthAuthenticated session
+            | stNow.networkStatus == NetworkOnline
+                && not stNow.isLoggingOut
+                && not stNow.prefsPushInFlight -> do
+                modify (\ s -> s { prefsSyncStatus = PrefsSyncSyncing })
+                withAuthedApi env (fmap (ServerUserPreferencesLoaded stNow.authSessionSeq session.user.id) . fetchUserPreferences)
+        _ -> pure ()
+
+-- | サーバとのユーザー設定プルおよびダーティなカーソル位置の一括同期を開始する。
+triggerPreferencesAndCursorsSync :: ClientEnv -> Effect () () ClientState ClientAction
+triggerPreferencesAndCursorsSync env = do
+    stNow <- get
+    case stNow.authState of
+        AuthAuthenticated session
+            | stNow.networkStatus == NetworkOnline && not stNow.isLoggingOut -> do
+                unless stNow.prefsPushInFlight $ do
+                    modify (\ s -> s { prefsSyncStatus = PrefsSyncSyncing })
+                    withAuthedApi env (fmap (ServerUserPreferencesLoaded stNow.authSessionSeq session.user.id) . fetchUserPreferences)
+                flushDirtyCursorsToServer env
+                withAuthedApi env (fmap (ServerCursorPositionsLoaded stNow.authSessionSeq session.user.id) . fetchUserCursorPositions)
+        _ -> pure ()
+
+-- | サーバから取得またはマージした 'UserPreferencesPayload' をクライアント状態の各設定フィールドへ反映する。
+applyServerPayloadToState ::
+       Int
+    -> Maybe UTCTime
+    -> Bool
+    -> Maybe UserPreferencesPayload
+    -> UserPreferencesPayload
+    -> ClientState
+    -> ClientState
+applyServerPayloadToState nextVer mUpdatedAt nextDirty nextLastSynced payload s =
+    let converted :: UserExtensionPrefs
+        converted = serverPayloadToUserExtensionPrefs nextVer payload s.writingGoals
+
+        allCatalogIds :: Set ExtensionId
+        allCatalogIds = Set.fromList (map (\ entry -> entry.metadata.extensionId) s.extensionCatalog)
+
+        knownCmdKeys :: Set (ExtensionId, CommandId)
+        knownCmdKeys = knownExtensionCommandKeys s
+
+        sanitizedParams :: Map (ExtensionId, CommandId) (Map Text Text)
+        sanitizedParams = Map.restrictKeys converted.commandParams knownCmdKeys
+
+        sanitizedShortcuts :: CustomShortcutMap
+        sanitizedShortcuts =
+            sanitizeCustomShortcuts s.shortcutPlatform knownCmdKeys converted.customShortcuts
+
+        sanitizedGoals :: Map DocumentId Int
+        sanitizedGoals = sanitizeWritingGoalsMap converted.writingGoals
+
+        nextDisplay :: DisplaySettings
+        nextDisplay = case converted.syncedDisplay of
+            Just sd | s.displaySettings.syncDisplaySettings ->
+                applySyncedDisplaySettings sd s.displaySettings
+            _ -> s.displaySettings
+    in  s
+            { enabledExtensions              = Set.intersection converted.enabledIds allCatalogIds
+            , extensionParams                = sanitizedParams
+            , customShortcuts                = sanitizedShortcuts
+            , macroStore                     = sanitizeMacroStore converted.keyboardMacros
+            , writingGoals                   = sanitizedGoals
+            , displaySettings                = nextDisplay
+            , prefsVersion                   = max 0 nextVer
+            , prefsDirty                     = nextDirty
+            , prefsLastSyncedPayload         = nextLastSynced
+            , prefsUserDisplayLoadedOrEdited =
+                s.prefsUserDisplayLoadedOrEdited || isJust converted.syncedDisplay
+            , prefsServerLoaded              = True
+            , prefsSyncStatus                =
+                if nextDirty
+                    then PrefsSyncPending
+                    else PrefsSyncSynced (max 0 nextVer) mUpdatedAt
+            , goalInput                      =
+                if s.statsPopoverOpen
+                    then s.goalInput
+                    else maybe "" (Txt.pack . show) (s.selectedDocument >>= (\ doc -> Map.lookup doc.id sanitizedGoals))
+            , shortcutEditor                 = s.shortcutEditor { pendingConflict = Nothing }
+            }
+
+-- | ローカル設定とサーバ設定のバージョン・ダーティ状態を突き合わせ、採用・マージ・再プッシュを調停する。
+reconcileServerUserPreferences ::
+       ClientEnv
+    -> UserId
+    -> UserPreferencesResponse
+    -> Effect () () ClientState ClientAction
+reconcileServerUserPreferences env uid srvResp = do
+    st <- get
+    let localPayload :: UserPreferencesPayload
+        localPayload = userExtensionPrefsToServerPayload (currentUserExtensionPrefs st)
+    if srvResp.version <= 0
+        then if hasLocalPrefCustomizations st
+            then do
+                let hasCustomDisplay :: Bool
+                    hasCustomDisplay =
+                        st.displaySettings.syncDisplaySettings
+                            && extractSyncedDisplaySettings st.displaySettings /= extractSyncedDisplaySettings st.guestDisplaySettings
+                modify $ \ s -> s
+                    { prefsVersion                   = 0
+                    , prefsDirty                     = True
+                    , prefsServerLoaded              = True
+                    , prefsUserDisplayLoadedOrEdited = s.prefsUserDisplayLoadedOrEdited || hasCustomDisplay
+                    , prefsSyncStatus                = PrefsSyncSyncing
+                    }
+                stAfter <- get
+                io_ (env.offlineStore.putUserExtensionPrefs uid (currentUserExtensionPrefs stAfter))
+                pushUserPreferencesToServer env
+            else
+                modify $ \ s -> s
+                    { prefsVersion           = 0
+                    , prefsDirty             = False
+                    , prefsServerLoaded      = True
+                    , prefsConflictRetries   = 0
+                    , prefsSyncStatus        = PrefsSyncSynced 0 Nothing
+                    }
+        else if not st.prefsDirty
+            then do
+                let prevDisplay :: DisplaySettings
+                    prevDisplay = st.displaySettings
+                modify $ \ s ->
+                    (applyServerPayloadToState
+                        srvResp.version
+                        srvResp.updatedAt
+                        False
+                        (Just srvResp.preferences)
+                        srvResp.preferences
+                        s)
+                        { prefsConflictRetries = 0
+                        , prefsPreEditDisplay  = Nothing
+                        }
+                stAfter <- get
+                io_ (env.offlineStore.putUserExtensionPrefs uid (currentUserExtensionPrefs stAfter))
+                when (stAfter.displaySettings /= prevDisplay) $
+                    syncDisplaySettingsToDomAndEditor env
+                syncEditorShortcuts env
+            else do
+                let effectiveBase :: Maybe UserPreferencesPayload
+                    effectiveBase = case st.prefsLastSyncedPayload of
+                        Just lastSynced -> Just lastSynced
+                        Nothing ->
+                            let base0 :: UserPreferencesPayload
+                                base0 = fromMaybe (defaultSessionBaselinePayload st) st.prefsLocalBasePayload
+                                baseDisp :: Maybe SyncedDisplaySettings
+                                baseDisp = base0.display <|> st.prefsPreEditDisplay
+                            in  Just UserPreferencesPayload
+                                    { display           = baseDisp
+                                    , enabledExtensions = base0.enabledExtensions
+                                    , extensionParams   = base0.extensionParams
+                                    , customShortcuts   = base0.customShortcuts
+                                    , keyboardMacros    = base0.keyboardMacros
+                                    , writingGoals      = base0.writingGoals
+                                    }
+
+                    mergedPayload :: UserPreferencesPayload
+                    mergedPayload = mergeUserPreferencesPayload
+                        effectiveBase
+                        srvResp.preferences
+                        localPayload
+
+                    alreadyMatchesServer :: Bool
+                    alreadyMatchesServer = mergedPayload == srvResp.preferences
+
+                    prevDisplay :: DisplaySettings
+                    prevDisplay = st.displaySettings
+                modify $ \ s ->
+                    (applyServerPayloadToState
+                        srvResp.version
+                        srvResp.updatedAt
+                        (not alreadyMatchesServer)
+                        (Just srvResp.preferences)
+                        mergedPayload
+                        s)
+                        { prefsConflictRetries = if alreadyMatchesServer then 0 else s.prefsConflictRetries
+                        , prefsPreEditDisplay  = Nothing
+                        }
+                stAfter <- get
+                io_ (env.offlineStore.putUserExtensionPrefs uid (currentUserExtensionPrefs stAfter))
+                when (stAfter.displaySettings /= prevDisplay) $
+                    syncDisplaySettingsToDomAndEditor env
+                syncEditorShortcuts env
+                unless alreadyMatchesServer $
+                    pushUserPreferencesToServer env
+
+-- | 現在のローカルユーザー設定を楽観ロック付きでサーバへ保存 (@PUT /api/me/preferences@) する。
+pushUserPreferencesToServer :: ClientEnv -> Effect () () ClientState ClientAction
+pushUserPreferencesToServer env = do
+    st <- get
+    case st.authState of
+        AuthAuthenticated session
+            | st.networkStatus == NetworkOnline
+                && not st.isLoggingOut
+                && st.prefsLocalLoaded
+                && st.prefsServerLoaded
+                && not st.prefsPushInFlight -> do
+                let authSeq :: Int
+                    authSeq = st.authSessionSeq
+
+                    sentMutSeq :: Int
+                    sentMutSeq = st.userPrefsMutationSeq
+
+                    uid :: UserId
+                    uid = session.user.id
+
+                    payload :: UserPreferencesPayload
+                    payload = userExtensionPrefsToServerPayload (currentUserExtensionPrefs st)
+
+                    req :: UpdateUserPreferencesRequest
+                    req = UpdateUserPreferencesRequest
+                        { baseVersion = Just (max 0 st.prefsVersion)
+                        , preferences = payload
+                        }
+                modify $ \ s -> s
+                    { prefsPushInFlight = True
+                    , prefsSyncStatus   = PrefsSyncSyncing
+                    }
+                withAuthedApi env (\ api -> ServerUserPreferencesSaved authSeq sentMutSeq uid <$> updateUserPreferences api session.csrfToken req)
+        _ -> pure ()
+
+-- | 変更済みの文書カーソル位置をバッチ上限単位でサーバへ送信 (@PUT /api/me/cursors@) する。
+flushDirtyCursorsToServer :: ClientEnv -> Effect () () ClientState ClientAction
+flushDirtyCursorsToServer env = do
+    st <- get
+    case st.authState of
+        AuthAuthenticated session
+            | st.networkStatus == NetworkOnline
+                && not st.isLoggingOut
+                && not st.cursorPushInFlight
+                && not (Set.null st.dirtyCursorDocIds) -> do
+                let uid :: UserId
+                    uid = session.user.id
+
+                    candidates :: [DocumentCursorPosition]
+                    candidates =
+                        take maxCursorSyncBatchSize
+                            $ sortOn (Down . (.updatedAt))
+                            $ mapMaybe
+                                (\ did ->
+                                    if isLocalDocumentId did
+                                        then Nothing
+                                        else case Map.lookup did st.cursorPositions of
+                                            Just pos | pos.ownerId == uid -> Just pos
+                                            _                             -> Nothing)
+                                (Set.toList st.dirtyCursorDocIds)
+                if null candidates
+                    then
+                        modify (\ s -> s { dirtyCursorDocIds = Set.empty })
+                    else do
+                        let authSeq :: Int
+                            authSeq = st.authSessionSeq
+
+                            needsStampSet :: Set DocumentId
+                            needsStampSet = st.cursorNeedsStamp
+                        modify (\ s -> s { cursorPushInFlight = True })
+                        withAuthedApi env $ \ api -> do
+                            now <- env.getCurrentUtcTime
+                            let stamped :: [DocumentCursorPosition]
+                                stamped = map
+                                    (\ pos -> DocumentCursorPosition
+                                        { ownerId      = pos.ownerId
+                                        , docId        = pos.docId
+                                        , cursorOffset = pos.cursorOffset
+                                        , scrollTop    = pos.scrollTop
+                                        , updatedAt    =
+                                            if Set.member pos.docId needsStampSet
+                                                then max pos.updatedAt now
+                                                else pos.updatedAt
+                                        })
+                                    candidates
+
+                                sentSnapshot :: Map DocumentId (Int, Int, UTCTime)
+                                sentSnapshot = Map.fromList
+                                    [ (pos.docId, (pos.cursorOffset, pos.scrollTop, pos.updatedAt))
+                                    | pos <- stamped
+                                    ]
+
+                                req :: BatchUpsertCursorsRequest
+                                req = BatchUpsertCursorsRequest
+                                    { cursors = map toSyncedCursorPosition stamped
+                                    }
+                            ServerCursorPositionsSaved authSeq uid sentSnapshot
+                                <$> upsertUserCursorPositions api session.csrfToken req
+        _ -> pure ()
+
+-- | ローカル一時文書 ID のサーバ採番 ID 昇格に伴い、ID 集合内の該当要素を付け替える。
+renameDocIdInSet :: DocumentId -> DocumentId -> Set DocumentId -> Set DocumentId
+renameDocIdInSet oldId newId docIds
+    | oldId == newId          = docIds
+    | Set.member oldId docIds = Set.insert newId (Set.delete oldId docIds)
+    | otherwise               = docIds
+
+-- | IndexedDB から読み込んだカーソル位置マップを現在のメモリ上カーソルマップへ安全に統合する。
+mergeLoadedCursorPositions ::
+       Set DocumentId
+    -> Map DocumentId DocumentCursorPosition
+    -> Map DocumentId DocumentCursorPosition
+    -> Map DocumentId DocumentCursorPosition
+mergeLoadedCursorPositions dirtyIds =
+    Map.unionWithKey pickWinner
+  where
+    pickWinner :: DocumentId -> DocumentCursorPosition -> DocumentCursorPosition -> DocumentCursorPosition
+    pickWinner did cur loaded
+        | Set.member did dirtyIds          = cur
+        | loaded.updatedAt > cur.updatedAt = loaded
+        | otherwise                        = cur
+
+-- | サーバから取得したカーソル位置群をローカルとタイムスタンプ比較マージし、必要ならエディタ反映および再送信する。
+reconcileServerCursorPositions :: ClientEnv -> UserId -> CursorPositionsResponse -> Effect () () ClientState ClientAction
+reconcileServerCursorPositions env uid srvResp = do
+    st <- get
+    let eligibleServer :: [SyncedCursorPosition]
+        eligibleServer =
+            filter (\ pos -> not (Set.member pos.documentId st.dirtyCursorDocIds)) srvResp.cursors
+
+        (mergedMap, updatedEntries) =
+            mergeServerCursorPositions uid eligibleServer st.cursorPositions
+
+        serverTimes :: Map DocumentId UTCTime
+        serverTimes = Map.fromListWith max
+            [ (c.documentId, c.updatedAt)
+            | c <- srvResp.cursors
+            ]
+
+        locallyNewerIds :: Set DocumentId
+        locallyNewerIds = Set.fromList
+            [ did
+            | (did, locPos) <- Map.toList mergedMap
+            , not (isLocalDocumentId did)
+            , Just srvAt <- [Map.lookup did serverTimes]
+            , locPos.updatedAt > srvAt
+            ]
+    modify $ \ s -> s
+        { cursorPositions   = mergedMap
+        , dirtyCursorDocIds = Set.union s.dirtyCursorDocIds locallyNewerIds
+        }
+    unless (null updatedEntries) $
+        io_ (env.offlineStore.putCursorPositions updatedEntries)
+    stAfter <- get
+    case stAfter.selectedDocument of
+        Just selDoc
+            | any (\ p -> p.docId == selDoc.id) updatedEntries
+                && not (Set.member selDoc.id stAfter.cursorTouchedInSession)
+                && not (Set.member selDoc.id stAfter.dirtyCursorDocIds)
+                && not (isCurrentDocumentDirty stAfter)
+                && not stAfter.hasPendingEditorBody
+                && isNothing stAfter.savingDocument
+                && not stAfter.canUndo
+                && not stAfter.canRedo ->
+                syncEditorForOpen env True
+        _ -> pure ()
+    unless (Set.null stAfter.dirtyCursorDocIds) $
+        flushDirtyCursorsToServer env
+
+-- | 文書切替・離脱前に現在選択中文書の最新カーソル位置を即時確定し、ローカル保存およびサーバ同期対象へ登録する。
+flushSelectedCursorPosition :: ClientEnv -> Effect () () ClientState ClientAction
+flushSelectedCursorPosition env = do
+    st <- get
+    case (currentUserId st, st.selectedDocument) of
+        (Just uid, Just doc) ->
+            let (fallbackOffset, fallbackScroll) = case Map.lookup doc.id st.cursorPositions of
+                    Just pos | pos.ownerId == uid -> (pos.cursorOffset, pos.scrollTop)
+                    _                             -> (st.editorStats.selectionEnd, 0)
+            in  io_ $ do
+                    now <- env.getCurrentUtcTime
+                    env.offlineStore.flushCursorPosition DocumentCursorPosition
+                        { ownerId      = uid
+                        , docId        = doc.id
+                        , cursorOffset = clampCursorOffsetToBody (toText st.draft.body) fallbackOffset
+                        , scrollTop    = normalizeScrollTop fallbackScroll
+                        , updatedAt    = now
+                        }
+        _ -> pure ()
+    flushDirtyCursorsToServer env
+
+-- | 'ServerUserPreferencesLoaded' アクションを処理する: @GET /api/auth/preferences@ の応答受信 (認証世代, ユーザー ID, 結果)
+handleServerUserPreferencesLoaded ::
+       ClientEnv
+    -> Int
+    -> UserId
+    -> Either ApiClientError UserPreferencesResponse
+    -> Effect () () ClientState ClientAction
+handleServerUserPreferencesLoaded env seqNo uid eRes =
+    guardAuthResponse env seqNo eRes $ do
+        st <- get
+        when (currentUserId st == Just uid && not st.prefsPushInFlight) $ case eRes of
+            Right srvResp ->
+                if st.prefsLocalLoaded
+                    then reconcileServerUserPreferences env uid srvResp
+                    else modify (\ s -> s { prefsPendingServerResp = Just srvResp })
+            Left err ->
+                modify $ \ s -> s
+                    { prefsSyncStatus =
+                        if isNetworkError err
+                            then if s.prefsDirty then PrefsSyncPending else PrefsSyncIdle
+                            else PrefsSyncError (formatApiClientError env.messages err)
+                    }
+
+-- | 'ServerUserPreferencesSaved' アクションを処理する: @PUT /api/auth/preferences@ の応答受信 (認証世代, 送信時変更世代, ユーザー ID, 結果)
+handleServerUserPreferencesSaved ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> UserId
+    -> Either ApiClientError UserPreferencesResponse
+    -> Effect () () ClientState ClientAction
+handleServerUserPreferencesSaved env seqNo sentMutSeq uid eRes =
+    guardAuthResponse env seqNo eRes $ do
+        stBefore <- get
+        when (currentUserId stBefore == Just uid) $ do
+            modify (\ s -> s { prefsPushInFlight = False })
+            case eRes of
+                Right srvResp -> do
+                    let hasNewerLocalMutation :: Bool
+                        hasNewerLocalMutation = stBefore.userPrefsMutationSeq /= sentMutSeq
+
+                        needDeferredPull :: Bool
+                        needDeferredPull = stBefore.prefsNeedPullAfterPush && not hasNewerLocalMutation
+                    modify $ \ s -> s
+                        { prefsVersion           = srvResp.version
+                        , prefsDirty             = hasNewerLocalMutation
+                        , prefsLastSyncedPayload = Just srvResp.preferences
+                        , prefsServerLoaded      = True
+                        , prefsNeedPullAfterPush = stBefore.prefsNeedPullAfterPush && hasNewerLocalMutation
+                        , prefsConflictRetries   = 0
+                        , prefsSyncStatus        =
+                            if hasNewerLocalMutation
+                                then PrefsSyncPending
+                                else PrefsSyncSynced srvResp.version srvResp.updatedAt
+                        }
+                    stAfter <- get
+                    io_ $ do
+                        env.offlineStore.putUserExtensionPrefs uid (currentUserExtensionPrefs stAfter)
+                        env.offlineStore.broadcastTabEvent (TabUserPrefsUpdated uid)
+                    if hasNewerLocalMutation && stAfter.networkStatus == NetworkOnline
+                        then pushUserPreferencesToServer env
+                        else when (needDeferredPull && stAfter.networkStatus == NetworkOnline) $
+                            triggerPreferencesPullOnly env
+                Left err
+                    | isConflictError err && stBefore.prefsConflictRetries < maxPrefsConflictRetries -> do
+                        modify $ \ s -> s
+                            { prefsDirty             = True
+                            , prefsNeedPullAfterPush = False
+                            , prefsConflictRetries   = s.prefsConflictRetries + 1
+                            , prefsSyncStatus        = PrefsSyncSyncing
+                            }
+                        withAuthedApi env (fmap (ServerUserPreferencesLoaded stBefore.authSessionSeq uid) . fetchUserPreferences)
+                    | isNetworkError err ->
+                        modify $ \ s -> s
+                            { prefsDirty             = True
+                            , prefsNeedPullAfterPush = False
+                            , prefsConflictRetries   = 0
+                            , prefsSyncStatus        = PrefsSyncPending
+                            }
+                    | otherwise -> do
+                        modify $ \ s -> s
+                            { prefsDirty             = True
+                            , prefsNeedPullAfterPush = False
+                            , prefsConflictRetries   = 0
+                            , prefsSyncStatus        = PrefsSyncError (formatApiClientError env.messages err)
+                            }
+                        stErr <- get
+                        io_ (env.offlineStore.putUserExtensionPrefs uid (currentUserExtensionPrefs stErr))
+
+-- | 'ServerCursorPositionsLoaded' アクションを処理する: @GET /api/auth/preferences/cursors@ の応答受信 (認証世代, ユーザー ID, 結果)
+handleServerCursorPositionsLoaded ::
+       ClientEnv
+    -> Int
+    -> UserId
+    -> Either ApiClientError CursorPositionsResponse
+    -> Effect () () ClientState ClientAction
+handleServerCursorPositionsLoaded env seqNo uid eRes =
+    guardAuthResponse env seqNo eRes $ do
+        st <- get
+        when (currentUserId st == Just uid) $ case eRes of
+            Right srvResp ->
+                if st.cursorPositionsLoading
+                    then modify (\ s -> s { cursorPendingServerResp = Just srvResp })
+                    else reconcileServerCursorPositions env uid srvResp
+            Left _ -> pure ()
+
+-- | 'ServerCursorPositionsSaved' アクションを処理する: @PUT /api/auth/preferences/cursors@ の応答受信 (認証世代, ユーザー ID, 送信スナップショット, 結果)
+handleServerCursorPositionsSaved ::
+       ClientEnv
+    -> Int
+    -> UserId
+    -> Map DocumentId (Int, Int, UTCTime)
+    -> Either ApiClientError BatchUpsertCursorsResponse
+    -> Effect () () ClientState ClientAction
+handleServerCursorPositionsSaved env seqNo uid sentSnapshot eRes =
+    guardAuthResponse env seqNo eRes $ do
+        stBefore <- get
+        when (currentUserId stBefore == Just uid) $ do
+            modify (\ s -> s { cursorPushInFlight = False })
+            case eRes of
+                Right _ -> do
+                    modify $ \ s ->
+                        let reconcileOne ::
+                                   (Set DocumentId, Set DocumentId, Map DocumentId DocumentCursorPosition)
+                                -> (DocumentId, (Int, Int, UTCTime))
+                                -> (Set DocumentId, Set DocumentId, Map DocumentId DocumentCursorPosition)
+                            reconcileOne (dirtyAcc, stampAcc, posAcc) (docId, (sentOff, sentScroll, sentAt)) =
+                                case Map.lookup docId posAcc of
+                                    Nothing ->
+                                        (Set.delete docId dirtyAcc, Set.delete docId stampAcc, posAcc)
+                                    Just curPos
+                                        | curPos.cursorOffset == sentOff && curPos.scrollTop == sentScroll ->
+                                            let stamped :: DocumentCursorPosition
+                                                stamped = DocumentCursorPosition
+                                                    { ownerId      = curPos.ownerId
+                                                    , docId        = curPos.docId
+                                                    , cursorOffset = curPos.cursorOffset
+                                                    , scrollTop    = curPos.scrollTop
+                                                    , updatedAt    = max curPos.updatedAt sentAt
+                                                    }
+                                            in  ( Set.delete docId dirtyAcc
+                                                , Set.delete docId stampAcc
+                                                , Map.insert docId stamped posAcc
+                                                )
+                                        | otherwise ->
+                                            (dirtyAcc, stampAcc, posAcc)
+
+                            (nextDirty, nextNeedsStamp, nextPositions) =
+                                foldl' reconcileOne (s.dirtyCursorDocIds, s.cursorNeedsStamp, s.cursorPositions) (Map.toList sentSnapshot)
+                        in  s
+                                { dirtyCursorDocIds = nextDirty
+                                , cursorNeedsStamp  = nextNeedsStamp
+                                , cursorPositions   = nextPositions
+                                }
+                    stAfter <- get
+                    let hasValidRemaining :: Bool
+                        hasValidRemaining =
+                            any (\ did -> not (isLocalDocumentId did) && Map.member did stAfter.cursorPositions)
+                                (Set.toList stAfter.dirtyCursorDocIds)
+                    when hasValidRemaining (flushDirtyCursorsToServer env)
+                Left _ -> pure ()
+
+-- | 'TriggerSyncPreferencesNow' アクションを処理する: ユーザー設定・カーソル位置のサーバ同期を手動トリガする
+handleTriggerSyncPreferencesNow :: ClientEnv -> Effect () () ClientState ClientAction
+handleTriggerSyncPreferencesNow env = do
+    st <- get
+    case st.authState of
+        AuthAuthenticated{}
+            | st.networkStatus == NetworkOnline
+                && not st.isLoggingOut
+                && not st.prefsPushInFlight
+                && st.prefsSyncStatus /= PrefsSyncSyncing -> do
+                modify (\ s -> s { prefsConflictRetries = 0 })
+                triggerPreferencesAndCursorsSync env
+        _ -> pure ()
+
+-- | 'CursorPositionTimestamped' アクションを処理する: タイムスタンプ未添付の 'EvtCursorPositionChanged' に対する移動時刻確定通知 (認証世代, 所有者, 文書 ID, オフセット, スクロール, 移動 UTC 日時)
+handleCursorPositionTimestamped ::
+       Int
+    -> UserId
+    -> DocumentId
+    -> Int
+    -> Int
+    -> UTCTime
+    -> Effect () () ClientState ClientAction
+handleCursorPositionTimestamped seqNo uid docId off scr movedAt = do
+    st <- get
+    when (seqNo == st.authSessionSeq && currentUserId st == Just uid) $
+        modify $ \ s -> case Map.lookup docId s.cursorPositions of
+            Just curPos
+                | curPos.ownerId == uid
+                    && curPos.cursorOffset == off
+                    && curPos.scrollTop == scr ->
+                    s
+                        { cursorPositions  = Map.insert docId DocumentCursorPosition
+                            { ownerId      = curPos.ownerId
+                            , docId        = curPos.docId
+                            , cursorOffset = curPos.cursorOffset
+                            , scrollTop    = curPos.scrollTop
+                            , updatedAt    = max curPos.updatedAt movedAt
+                            }
+                            s.cursorPositions
+                        , cursorNeedsStamp = Set.delete docId s.cursorNeedsStamp
+                        }
+            _ -> s
