@@ -102,6 +102,8 @@ import           TamaTsuzura.Client.App
     , AuthFormMode(..)
     , AuthFormState(..)
     , AuthState(..)
+    , BackupRestoreReport(..)
+    , BackupZipModalState(..)
     , ClientAction(..)
     , ClientEnv(..)
     , ClientState(..)
@@ -236,6 +238,7 @@ import           TamaTsuzura.Client.BackupZip
     , BackupRestorePlan(..)
     , ParsedBackupBundle(..)
     , ZipEntrySpec(..)
+    , ZipExportScope(..)
     , backupEntryToCreateRequest
     , buildZipEntryPath
     , buildZipExportFileName
@@ -348,7 +351,8 @@ import           TamaTsuzura.Client.FolderTree
     , toggleCollapsedFolder
     )
 import           TamaTsuzura.Client.I18n
-    ( EditorToolsMessages(..)
+    ( BackupZipUiMessages(..)
+    , EditorToolsMessages(..)
     , OrganizeUiMessages(..)
     , PaletteUiMessages(..)
     , ShortcutUiMessages(..)
@@ -356,6 +360,8 @@ import           TamaTsuzura.Client.I18n
     , VersionUiMessages(..)
     , WritingStatsMessages(..)
     , formatApiClientError
+    , formatBackupEntryIssue
+    , formatBackupParseError
     , formatDocumentFormat
     , formatExtensionCategory
     , formatExtensionError
@@ -17705,6 +17711,607 @@ spec = do
                     lowerPaths = map Txt.toLower revPaths
                 in  Set.size (Set.fromList lowerPaths) == length lowerPaths
                         && all (\ p -> not (Txt.isPrefixOf "/" p) && not (Txt.isInfixOf "\\" p) && not (Set.member (Txt.toLower p) dirSeed)) revPaths
+
+    describe "M52 Phase 2: Backup Restore Modal, Folder-Hierarchy ZIP Export MVU & Offline/Quota Handling" $ do
+        it "orchestrates online/offline ZIP export (AllActive & CurrentFilter + cancel), online/offline JSON backup restore (conflict skip, quota stop, cancel), palette command, and modal view HTML" $ do
+            authBase <- mkAuthenticatedState
+            uid <- mkSampleUserId "user-alice"
+            fpWork <- expectRight (mkFolderPath "仕事/企画")
+            fpDiary <- expectRight (mkFolderPath "日記")
+            tagDraft <- expectRight (mkTagSetFromTexts ["下書き", "長編"])
+            docBase1 <- mkSampleDocument "doc-z1" "企画書"
+            docBase2 <- mkSampleDocument "doc-z2" "日記メモ"
+            localId1 <- expectRight (mkLocalDocumentId sampleUtcTime 55)
+            titleLocal <- expectRight (mkDocumentTitle "オフライン草案")
+            let doc1 :: Document
+                doc1 = Document
+                    { id        = docBase1.id
+                    , title     = docBase1.title
+                    , body      = DocumentBody "# 企画書\n本文A"
+                    , format    = FormatMarkdown
+                    , folder    = Just fpWork
+                    , tags      = tagDraft
+                    , isPinned  = True
+                    , revision  = docBase1.revision
+                    , createdAt = docBase1.createdAt
+                    , updatedAt = docBase1.updatedAt
+                    , deletedAt = Nothing
+                    }
+                doc2 :: Document
+                doc2 = Document
+                    { id        = docBase2.id
+                    , title     = docBase2.title
+                    , body      = DocumentBody "日記テキスト"
+                    , format    = FormatPlainText
+                    , folder    = Just fpDiary
+                    , tags      = emptyTagSet
+                    , isPinned  = False
+                    , revision  = docBase2.revision
+                    , createdAt = docBase2.createdAt
+                    , updatedAt = docBase2.updatedAt
+                    , deletedAt = Nothing
+                    }
+                pendingLocal :: PendingSyncSave
+                pendingLocal = PendingSyncSave
+                    { docId         = localId1
+                    , ownerId       = uid
+                    , title         = titleLocal
+                    , body          = DocumentBody "ローカル未同期本文"
+                    , format        = FormatMarkdown
+                    , folder        = Just fpWork
+                    , tags          = emptyTagSet
+                    , isPinned      = Just False
+                    , baseRevision  = initialRevisionNumber
+                    , baseUpdatedAt = Just sampleLaterUtcTime
+                    , baseMetadata  = Just (BaseMetadataSnapshot (Just fpWork) emptyTagSet (Just False))
+                    , isLocalCreate = True
+                    , queuedAt      = sampleLaterUtcTime
+                    }
+
+            -- 1. Online ZIP export (AllActive + CurrentFilter + Cancel)
+            zipEntriesRef <- newIORef ([] :: [ZipEntrySpec])
+            zipFinishedRef <- newIORef (0 :: Int)
+            zipAbortedRef <- newIORef ([] :: [Int])
+            createCallCountRef <- newIORef (0 :: Int)
+            createdReqsRef <- newIORef ([] :: [CreateDocumentRequest])
+            quotaModeRef <- newIORef False
+
+            let apiHandler :: HttpRequest -> IO (Either Text HttpResponse)
+                apiHandler req = case (req.method, req.url) of
+                    (MethodGet, url)
+                        | Txt.isInfixOf "/api/documents/doc-z1" url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict doc1)))
+                        | Txt.isInfixOf "/api/documents/doc-z2" url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict doc2)))
+                        | Txt.isInfixOf "/api/documents" url ->
+                            let docsList :: [DocumentSummary]
+                                docsList
+                                    | Txt.isInfixOf "folder=" url = [toDocumentSummary doc1]
+                                    | otherwise                   = [toDocumentSummary doc1, toDocumentSummary doc2]
+                            in  pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse docsList (length docsList)))))
+                        | Txt.isInfixOf "/api/tags" url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                        | Txt.isInfixOf "/api/folders" url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                        | otherwise ->
+                            pure (Left ("unexpected GET: " <> url))
+                    (MethodPost, url)
+                        | Txt.isInfixOf "/api/documents" url -> do
+                            cnt <- readIORef createCallCountRef
+                            writeIORef createCallCountRef (cnt + 1)
+                            quotaOn <- readIORef quotaModeRef
+                            if quotaOn && cnt >= 1
+                                then pure (Right (mkHttpResponse 403 (encodeStrict (ApiError ErrForbidden "User document quota reached" Nothing))))
+                                else case req.body >>= Aeson.decodeStrict' of
+                                    Nothing -> pure (Left "malformed create request body")
+                                    Just (cReq :: CreateDocumentRequest) -> do
+                                        modifyIORef' createdReqsRef (<> [cReq])
+                                        newId <- expectRight (mkDocumentId ("restored-" <> Txt.pack (show (cnt + 1))))
+                                        let createdDoc :: Document
+                                            createdDoc = Document
+                                                { id        = newId
+                                                , title     = cReq.title
+                                                , body      = cReq.body
+                                                , format    = cReq.format
+                                                , folder    = cReq.folder
+                                                , tags      = cReq.tags
+                                                , isPinned  = cReq.isPinned
+                                                , revision  = initialRevisionNumber
+                                                , createdAt = sampleLaterUtcTime
+                                                , updatedAt = sampleLaterUtcTime
+                                                , deletedAt = Nothing
+                                                }
+                                        pure (Right (mkHttpResponse 201 (encodeStrict createdDoc)))
+                        | otherwise ->
+                            pure (Left ("unexpected POST: " <> url))
+                    _ -> pure (Left ("unexpected method: " <> req.url))
+
+            (baseEnv, _reqRef, _cmdRef, _draftsRef, _delRef, _expRef) <-
+                mkFullMockClientEnv apiHandler (pure (Right [])) (pure FilePickCancelled)
+
+            let backupJsonText :: Text
+                backupJsonText = (buildBulkExportSpec sampleUtcTime [doc1, doc2]).content
+
+                backupPickRefIO :: FilePickResult -> FileTransferClient
+                backupPickRefIO pickRes = baseEnv.fileTransfer
+                    { pickBackupJsonFile   = pure pickRes
+                    , beginZipExport       = \ _ -> pure (Right 77)
+                    , appendZipExportEntry = \ _ zipEntry -> do
+                        modifyIORef' zipEntriesRef (<> [zipEntry])
+                        pure (Right ())
+                    , finishZipExport      = \ _ -> do
+                        modifyIORef' zipFinishedRef (+ 1)
+                        pure (Right ())
+                    , abortZipExport       = \ h -> modifyIORef' zipAbortedRef (<> [h])
+                    }
+
+                env :: ClientEnv
+                env = baseEnv { fileTransfer = backupPickRefIO (FilePickSelected (ImportedFile "backup.json" backupJsonText)) }
+
+            -- Open via Command Palette (AppCmdOpenBackupZipModal)
+            (stModalOpen, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdOpenBackupZipModal]
+                (authBase { pendingSaves = Map.singleton localId1 pendingLocal })
+            stModalOpen.backupZip.backupModalOpen `shouldBe` True
+
+            -- Online ZIP export: AllActive includes server doc1, doc2 + local pendingSave
+            (stZipDone, _) <- runActionQueue env [RequestZipExport] stModalOpen
+            stZipDone.backupZip.isZipExporting `shouldBe` False
+            zipEntries1 <- readIORef zipEntriesRef
+            map (.entryPath) zipEntries1 `shouldBe` ["仕事/企画/企画書.md", "日記/日記メモ.txt", "仕事/企画/オフライン草案.md"]
+            zipFin1 <- readIORef zipFinishedRef
+            zipFin1 `shouldBe` 1
+            statusNoticeMessage stZipDone `shouldBe` Just (jaMessages.backupZipUi.noticeZipExportDonePrefix <> "3" <> jaMessages.backupZipUi.noticeZipExportDoneSuffix)
+
+            -- Online ZIP export: CurrentFilter exports only folder-matched docs
+            writeIORef zipEntriesRef []
+            let stFiltered :: ClientState
+                stFiltered = stZipDone
+                    { filterState = defaultFilterState { folderSelection = FolderSelectPath fpWork }
+                    }
+            (stZipFiltered, _) <- runActionQueue env [SetZipExportScope ZipScopeCurrentFilter, RequestZipExport] stFiltered
+            stZipFiltered.backupZip.isZipExporting `shouldBe` False
+            zipEntries2 <- readIORef zipEntriesRef
+            map (.entryPath) zipEntries2 `shouldBe` ["仕事/企画/企画書.md", "仕事/企画/オフライン草案.md"]
+
+            -- CancelZipExport aborts active handle and ignores stale callbacks
+            let stZipBusy :: ClientState
+                stZipBusy = stModalOpen
+                    { backupZip = stModalOpen.backupZip
+                        { isZipExporting    = True
+                        , zipExportSeq      = 5
+                        , zipExportProgress = Just (1, 3)
+                        , zipExportHandle   = Just 99
+                        }
+                    }
+            -- CloseBackupZipModal is ignored while exporting
+            (stStillOpen, _) <- runUpdateStep env CloseBackupZipModal stZipBusy
+            stStillOpen.backupZip.backupModalOpen `shouldBe` True
+            (stZipCancelled, _) <- runActionQueue env [CancelZipExport] stZipBusy
+            stZipCancelled.backupZip.isZipExporting `shouldBe` False
+            abortedHandles <- readIORef zipAbortedRef
+            abortedHandles `shouldBe` [99]
+            statusNoticeMessage stZipCancelled `shouldBe` Just jaMessages.backupZipUi.noticeZipExportCancelled
+
+            -- 2. Online JSON Backup Restore: invalid JSON rejected cleanly without API calls
+            let envBadJson :: ClientEnv
+                envBadJson = baseEnv { fileTransfer = backupPickRefIO (FilePickSelected (ImportedFile "broken.json" "{not-json")) }
+            (stBadJson, _) <- runActionQueue envBadJson [RequestPickBackupJsonFile] stModalOpen
+            stBadJson.backupZip.parsedBundle `shouldBe` Nothing
+            stBadJson.backupZip.parseError `shouldBe` Just jaMessages.backupZipUi.errBackupMalformedJson
+
+            -- 3. Online JSON Backup Restore: valid file + SkipDuplicate skips existing doc1 & doc2 -> 0 to create; CreateAll imports both preserving is_pinned
+            (stPicked, _) <- runActionQueue env [RequestPickBackupJsonFile] stModalOpen
+            stPicked.backupZip.isLoadingExisting `shouldBe` False
+            fmap (.totalCount) stPicked.backupZip.parsedBundle `shouldBe` Just 2
+            (stPolicySkip, _) <- runUpdateStep env (SetBackupRestoreConflictPolicy BackupConflictSkipDuplicate) stPicked
+            stPolicySkip.backupZip.conflictPolicy `shouldBe` BackupConflictSkipDuplicate
+
+            -- Switch back to CreateAll and run restore
+            (stRestored, _) <- runActionQueue env [SetBackupRestoreConflictPolicy BackupConflictCreateAll, StartBackupRestore] stPolicySkip
+            stRestored.backupZip.isRestoring `shouldBe` False
+            createdReqs <- readIORef createdReqsRef
+            length createdReqs `shouldBe` 2
+            map (\ r -> (toText r.title, r.isPinned, r.folder, r.format)) createdReqs
+                `shouldBe` [("企画書", True, Just fpWork, FormatMarkdown), ("日記メモ", False, Just fpDiary, FormatPlainText)]
+            stRestored.backupZip.restoreReport `shouldBe` Just BackupRestoreReport
+                { createdCount   = 2
+                , skippedCount   = 0
+                , failedCount    = 0
+                , remainingCount = 0
+                , stoppedByQuota = False
+                , wasCancelled   = False
+                , stoppedOffline = False
+                , firstError     = Nothing
+                }
+
+            -- 4. Online JSON Backup Restore: quota error (403) stops immediately after 1st creation and skips remaining entries
+            writeIORef createCallCountRef 0
+            writeIORef createdReqsRef []
+            writeIORef quotaModeRef True
+            let threeDocJson :: Text
+                threeDocJson = (buildBulkExportSpec sampleUtcTime [doc1, doc2, doc1]).content
+                envQuota :: ClientEnv
+                envQuota = baseEnv { fileTransfer = backupPickRefIO (FilePickSelected (ImportedFile "quota.json" threeDocJson)) }
+            (stQuotaPicked, _) <- runActionQueue envQuota [RequestPickBackupJsonFile] stModalOpen
+            (stQuotaStopped, _) <- runActionQueue envQuota [StartBackupRestore] stQuotaPicked
+            stQuotaStopped.backupZip.isRestoring `shouldBe` False
+            quotaCalls <- readIORef createCallCountRef
+            quotaCalls `shouldBe` 2 -- 1st succeeded, 2nd hit 403, 3rd was NEVER sent
+            case stQuotaStopped.backupZip.restoreReport of
+                Just rep -> do
+                    rep.createdCount `shouldBe` 1
+                    rep.failedCount `shouldBe` 1
+                    rep.remainingCount `shouldBe` 1
+                    rep.stoppedByQuota `shouldBe` True
+                Nothing -> expectationFailure "Expected quota partial-success report"
+
+            -- 5. Offline ZIP export & Offline JSON backup restore (preserves isPinned = True & creates local-* in pendingSaves)
+            savedCachedRef <- newIORef ([] :: [CachedDocument])
+            savedPendingRef <- newIORef ([] :: [PendingSyncSave])
+            broadcastsRef <- newIORef ([] :: [TabSyncEvent])
+            writeIORef zipEntriesRef []
+            let offlineStoreMock :: OfflineStore
+                offlineStoreMock = noopOfflineStore
+                    { listCachedDocumentSummaries = pure (Right [CachedDocumentSummary uid (toDocumentSummary doc1) sampleUtcTime])
+                    , getCachedDocument           = \ _ did ->
+                        if did == doc1.id then pure (Right (Just (CachedDocument uid doc1 sampleUtcTime))) else pure (Right Nothing)
+                    , putCachedDocument           = \ cd -> modifyIORef' savedCachedRef (<> [cd]) >> pure (Right ())
+                    , putPendingSave              = \ ps -> modifyIORef' savedPendingRef (<> [ps]) >> pure (Right ())
+                    , broadcastTabEvent           = \ ev -> modifyIORef' broadcastsRef (<> [ev])
+                    }
+                envOffline :: ClientEnv
+                envOffline = env { offlineStore = offlineStoreMock }
+                stOfflineOpen :: ClientState
+                stOfflineOpen = stModalOpen
+                    { networkStatus   = NetworkOffline
+                    , cachedDocuments = Map.singleton doc1.id (CachedDocument uid doc1 sampleUtcTime)
+                    , pendingSaves    = Map.singleton localId1 pendingLocal
+                    }
+            (stOffZip, _) <- runActionQueue envOffline [RequestZipExport] stOfflineOpen
+            stOffZip.backupZip.isZipExporting `shouldBe` False
+            offZipEntries <- readIORef zipEntriesRef
+            length offZipEntries `shouldBe` 2
+
+            (stOffPicked, _) <- runActionQueue envOffline [RequestPickBackupJsonFile] stOfflineOpen
+            (stOffRestored, _) <- runActionQueue envOffline [StartBackupRestore] stOffPicked
+            stOffRestored.backupZip.isRestoring `shouldBe` False
+            offPending <- readIORef savedPendingRef
+            length offPending `shouldBe` 2
+            any (\ ps -> ps.isLocalCreate && ps.isPinned == Just True && ps.folder == Just fpWork) offPending `shouldBe` True
+            offBroadcasts <- readIORef broadcastsRef
+            elem (TabPendingUpdated uid) offBroadcasts `shouldBe` True
+
+            -- 6. View HTML rendering verifies sidebar keeps 一括保存 alongside 復元・ZIP and modal renders preview/report
+            let sidebarAndModalHtml :: Text
+                sidebarAndModalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stQuotaStopped (viewClient jaMessages stQuotaStopped)))
+            sidebarAndModalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionBulkExport
+            sidebarAndModalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.backupZipUi.actionOpenBackupZipModal
+            sidebarAndModalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.backupZipUi.modalTitle
+            sidebarAndModalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.backupZipUi.restoreReportQuotaStopped
+            sidebarAndModalHtml `shouldSatisfy` Txt.isInfixOf "tt-backup-zip-modal"
+
+        it "enforces mutual exclusion, shouldGuardUnload, SkipDuplicate execution, modal reopen refresh, HTTP 413/network stop, post-cancel reconciliation, offline rollback, cache-hit pin sync, and I18n formatters" $ do
+            authBase <- mkAuthenticatedState
+            uid <- mkSampleUserId "user-alice"
+            otherUid <- mkSampleUserId "user-bob"
+            fpWork <- expectRight (mkFolderPath "仕事")
+            doc1 <- mkSampleDocument "doc-e1" "既存タイトル"
+            doc2 <- mkSampleDocument "doc-e2" "新規タイトル"
+            docBodyOnly <- mkSampleDocument "doc-body-only" "タイトル不一致"
+            let doc1Work :: Document
+                doc1Work = Document
+                    { id        = doc1.id
+                    , title     = doc1.title
+                    , body      = DocumentBody "本文1"
+                    , format    = FormatMarkdown
+                    , folder    = Just fpWork
+                    , tags      = emptyTagSet
+                    , isPinned  = False
+                    , revision  = doc1.revision
+                    , createdAt = doc1.createdAt
+                    , updatedAt = doc1.updatedAt
+                    , deletedAt = Nothing
+                    }
+                doc2New :: Document
+                doc2New = Document
+                    { id        = doc2.id
+                    , title     = doc2.title
+                    , body      = DocumentBody "本文2"
+                    , format    = FormatMarkdown
+                    , folder    = Just fpWork
+                    , tags      = emptyTagSet
+                    , isPinned  = True
+                    , revision  = doc2.revision
+                    , createdAt = doc2.createdAt
+                    , updatedAt = doc2.updatedAt
+                    , deletedAt = Nothing
+                    }
+                docBodyOnlyFull :: Document
+                docBodyOnlyFull = Document
+                    { id        = docBodyOnly.id
+                    , title     = docBodyOnly.title
+                    , body      = DocumentBody "ここだけに特別キーワードが入る"
+                    , format    = FormatMarkdown
+                    , folder    = Just fpWork
+                    , tags      = emptyTagSet
+                    , isPinned  = False
+                    , revision  = docBodyOnly.revision
+                    , createdAt = docBodyOnly.createdAt
+                    , updatedAt = docBodyOnly.updatedAt
+                    , deletedAt = Nothing
+                    }
+
+            listCallsRef <- newIORef (0 :: Int)
+            postModeRef <- newIORef ("ok" :: Text)
+            postedTitlesRef <- newIORef ([] :: [Text])
+            zipEntriesRef <- newIORef ([] :: [ZipEntrySpec])
+            zipAbortedRef <- newIORef ([] :: [Int])
+
+            let serverHandler :: HttpRequest -> IO (Either Text HttpResponse)
+                serverHandler req = case (req.method, req.url) of
+                    (MethodGet, url)
+                        | Txt.isInfixOf "/api/documents/doc-e1" url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict doc1Work)))
+                        | Txt.isInfixOf "/api/documents" url -> do
+                            modifyIORef' listCallsRef (+ 1)
+                            let baseSum1 :: DocumentSummary
+                                baseSum1 = toDocumentSummary doc1Work
+                                sum1Pinned :: DocumentSummary
+                                sum1Pinned = DocumentSummary
+                                    { id        = baseSum1.id
+                                    , title     = baseSum1.title
+                                    , format    = baseSum1.format
+                                    , folder    = baseSum1.folder
+                                    , tags      = baseSum1.tags
+                                    , isPinned  = True
+                                    , revision  = baseSum1.revision
+                                    , createdAt = baseSum1.createdAt
+                                    , updatedAt = baseSum1.updatedAt
+                                    , deletedAt = baseSum1.deletedAt
+                                    }
+                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [sum1Pinned] 1))))
+                        | Txt.isInfixOf "/api/tags" url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                        | Txt.isInfixOf "/api/folders" url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                        | otherwise ->
+                            pure (Left ("unexpected GET: " <> url))
+                    (MethodPost, url)
+                        | Txt.isInfixOf "/api/documents" url -> do
+                            mode <- readIORef postModeRef
+                            case mode of
+                                "quota413" ->
+                                    pure (Right (mkHttpResponse 413 (encodeStrict (ApiError ErrPayloadTooLarge "Document count limit (500) reached" Nothing))))
+                                "neterr" ->
+                                    pure (Left "network disconnected")
+                                _ -> case req.body >>= Aeson.decodeStrict' of
+                                    Nothing -> pure (Left "bad create body")
+                                    Just (cReq :: CreateDocumentRequest) -> do
+                                        modifyIORef' postedTitlesRef (<> [toText cReq.title])
+                                        newId <- expectRight (mkDocumentId "restored-skip-1")
+                                        let created :: Document
+                                            created = Document
+                                                { id        = newId
+                                                , title     = cReq.title
+                                                , body      = cReq.body
+                                                , format    = cReq.format
+                                                , folder    = cReq.folder
+                                                , tags      = cReq.tags
+                                                , isPinned  = cReq.isPinned
+                                                , revision  = initialRevisionNumber
+                                                , createdAt = sampleLaterUtcTime
+                                                , updatedAt = sampleLaterUtcTime
+                                                , deletedAt = Nothing
+                                                }
+                                        pure (Right (mkHttpResponse 201 (encodeStrict created)))
+                        | otherwise -> pure (Left ("unexpected POST: " <> url))
+                    _ -> pure (Left ("unexpected: " <> req.url))
+
+            (baseEnv, _reqRef, _cmdRef, _draftsRef, _delRef, _expRef) <-
+                mkFullMockClientEnv serverHandler (pure (Right [])) (pure FilePickCancelled)
+
+            let twoDocJson :: Text
+                twoDocJson = (buildBulkExportSpec sampleUtcTime [doc1Work, doc2New]).content
+                envWithPick :: FilePickResult -> ClientEnv
+                envWithPick pRes = baseEnv
+                    { fileTransfer = baseEnv.fileTransfer
+                        { pickBackupJsonFile   = pure pRes
+                        , beginZipExport       = \ _ -> pure (Right 55)
+                        , appendZipExportEntry = \ _ ze -> modifyIORef' zipEntriesRef (<> [ze]) >> pure (Right ())
+                        , finishZipExport      = \ _ -> pure (Right ())
+                        , abortZipExport       = \ h -> modifyIORef' zipAbortedRef (<> [h])
+                        }
+                    }
+                env :: ClientEnv
+                env = envWithPick (FilePickSelected (ImportedFile "two.json" twoDocJson))
+
+            -- 1. SkipDuplicate execution: doc1Work skipped (existing), doc2New created
+            (stOpen, _) <- runActionQueue env [OpenBackupZipModal, RequestPickBackupJsonFile] authBase
+            listCalls1 <- readIORef listCallsRef
+            listCalls1 `shouldBe` 1
+            (stSkipRun, _) <- runActionQueue env [SetBackupRestoreConflictPolicy BackupConflictSkipDuplicate, StartBackupRestore] stOpen
+            posted1 <- readIORef postedTitlesRef
+            posted1 `shouldBe` ["新規タイトル"]
+            stSkipRun.backupZip.restoreReport `shouldBe` Just BackupRestoreReport
+                { createdCount   = 1
+                , skippedCount   = 1
+                , failedCount    = 0
+                , remainingCount = 0
+                , stoppedByQuota = False
+                , wasCancelled   = False
+                , stoppedOffline = False
+                , firstError     = Nothing
+                }
+
+            -- Second SkipDuplicate run with both now in existingSummaries -> 0 to create, no POST sent
+            writeIORef postedTitlesRef []
+            (stSkipZero, _) <- runActionQueue env [StartBackupRestore] stSkipRun
+            posted2 <- readIORef postedTitlesRef
+            posted2 `shouldBe` []
+            stSkipZero.backupZip.isRestoring `shouldBe` False
+
+            -- 2. Re-opening modal with a parsedBundle refreshes existingSummaries
+            listCallsBeforeReopen <- readIORef listCallsRef
+            (stReopened, _) <- runActionQueue env [CloseBackupZipModal, OpenBackupZipModal] stSkipZero
+            listCallsAfterReopen <- readIORef listCallsRef
+            listCallsAfterReopen `shouldBe` (listCallsBeforeReopen + 1)
+            stReopened.backupZip.backupModalOpen `shouldBe` True
+
+            -- 3. Picking an errored file clears stale selectedFileName
+            let envErrPick :: ClientEnv
+                envErrPick = envWithPick (FilePickError (ImportInvalidUtf8 "bad utf8"))
+            (stErrCleared, _) <- runActionQueue envErrPick [RequestPickBackupJsonFile] stReopened
+            stErrCleared.backupZip.selectedFileName `shouldBe` Nothing
+            stErrCleared.backupZip.parsedBundle `shouldBe` Nothing
+
+            -- 4. HTTP 413 (UserQuotaExceeded) stops immediately and preserves server quota message (not misleading 5 MiB string)
+            writeIORef postModeRef "quota413"
+            (st413, _) <- runActionQueue env [SetBackupRestoreConflictPolicy BackupConflictCreateAll, StartBackupRestore] stOpen
+            case st413.backupZip.restoreReport of
+                Just rep -> do
+                    rep.stoppedByQuota `shouldBe` True
+                    rep.createdCount `shouldBe` 0
+                    rep.failedCount `shouldBe` 1
+                    rep.remainingCount `shouldBe` 1
+                    rep.firstError `shouldBe` Just "Document count limit (500) reached"
+                Nothing -> expectationFailure "Expected 413 quota report"
+
+            -- 5. ClientNetworkError stops restore with stoppedOffline = True
+            writeIORef postModeRef "neterr"
+            (stNetStop, _) <- runActionQueue env [SetBackupRestoreConflictPolicy BackupConflictCreateAll, StartBackupRestore] stOpen
+            case stNetStop.backupZip.restoreReport of
+                Just rep -> do
+                    rep.stoppedOffline `shouldBe` True
+                    rep.failedCount `shouldBe` 1
+                    rep.remainingCount `shouldBe` 1
+                Nothing -> expectationFailure "Expected network stop report"
+
+            -- 6. shouldGuardUnload + mutual exclusion while isRestoring or isZipExporting
+            let stRestoring :: ClientState
+                stRestoring = stOpen
+                    { backupZip = stOpen.backupZip
+                        { isRestoring       = True
+                        , restoreSeq        = 10
+                        , restoreProgress   = Just (0, 2)
+                        , restoreLiveCounts = (0, 0, 1)
+                        , restoreFirstError = Just "earlier non-fatal error"
+                        }
+                    }
+            shouldGuardUnload stRestoring `shouldBe` True
+            (stNoZipDuringRestore, _) <- runUpdateStep env RequestZipExport stRestoring
+            stNoZipDuringRestore.backupZip.isZipExporting `shouldBe` False
+
+            let stZipping :: ClientState
+                stZipping = stOpen { backupZip = stOpen.backupZip { isZipExporting = True, zipExportSeq = 4 } }
+            (stNoRestoreDuringZip, _) <- runUpdateStep env StartBackupRestore stZipping
+            stNoRestoreDuringZip.backupZip.isRestoring `shouldBe` False
+
+            -- 7. Online CancelBackupRestore preserves restoreFirstError and reconciles a post-cancel in-flight creation
+            writeIORef postModeRef "ok"
+            (stCancelled, _) <- runActionQueue env [CancelBackupRestore] stRestoring
+            case stCancelled.backupZip.restoreReport of
+                Just rep -> do
+                    rep.wasCancelled `shouldBe` True
+                    rep.firstError `shouldBe` Just "earlier non-fatal error"
+                    rep.createdCount `shouldBe` 0
+                    rep.remainingCount `shouldBe` 1
+                Nothing -> expectationFailure "Expected cancelled report"
+            (stReconciled, _) <- runActionQueue env
+                [BackupRestoreItemCompleted stCancelled.authSessionSeq 10 2 0 0 1 Nothing [] (Right doc2New)]
+                stCancelled
+            case stReconciled.backupZip.restoreReport of
+                Just rep -> do
+                    rep.createdCount `shouldBe` 1
+                    rep.remainingCount `shouldBe` 0
+                Nothing -> expectationFailure "Expected reconciled cancel report"
+            any (\ sm -> sm.id == doc2New.id) (fromMaybe [] stReconciled.backupZip.existingSummaries) `shouldBe` True
+
+            -- 8. Online ZIP export cache-hit overlays updated summary.isPinned and rejects foreign ownerId
+            writeIORef zipEntriesRef []
+            let stWithStalePinCache :: ClientState
+                stWithStalePinCache = stOpen
+                    { cachedDocuments = Map.singleton doc1Work.id (CachedDocument uid doc1Work sampleUtcTime)
+                    }
+            (stPinZipDone, _) <- runActionQueue env [RequestZipExport] stWithStalePinCache
+            stPinZipDone.backupZip.isZipExporting `shouldBe` False
+            pinEntries <- readIORef zipEntriesRef
+            case pinEntries of
+                [singleEntry] -> singleEntry.content `shouldSatisfy` Txt.isInfixOf "is_pinned: true\n"
+                other         -> expectationFailure ("Expected 1 ZIP entry, got: " <> show (length other))
+
+            -- Foreign cached doc is not used as cache hit (falls back to GET)
+            writeIORef zipEntriesRef []
+            let stForeignCache :: ClientState
+                stForeignCache = stOpen
+                    { cachedDocuments = Map.singleton doc1Work.id (CachedDocument otherUid (withDocBody (DocumentBody "SECRET_BOB_BODY") doc1Work) sampleUtcTime)
+                    }
+            (_stForeignZip, _) <- runActionQueue env [RequestZipExport] stForeignCache
+            foreignEntries <- readIORef zipEntriesRef
+            case foreignEntries of
+                [singleEntry] -> singleEntry.content `shouldSatisfy` (not . Txt.isInfixOf "SECRET_BOB_BODY")
+                other         -> expectationFailure ("Expected 1 ZIP entry, got: " <> show (length other))
+
+            -- Stale zipExportSeq aborts JS handle
+            writeIORef zipAbortedRef []
+            (_stStaleAborted, _) <- runUpdateStep env
+                (ZipExportStreamStarted stOpen.authSessionSeq 999 [] [] Set.empty (Right 88))
+                stOpen
+            abortedAfterStale <- readIORef zipAbortedRef
+            abortedAfterStale `shouldBe` [88]
+
+            -- 9. Offline ZIP export with ZipScopeCurrentFilter uses searchCachedDocumentIds for body-only matches beyond in-memory LRU
+            writeIORef zipEntriesRef []
+            deletedCachedRef <- newIORef ([] :: [(UserId, DocumentId)])
+            let offlineMock :: OfflineStore
+                offlineMock = noopOfflineStore
+                    { listCachedDocumentSummaries = pure (Right [CachedDocumentSummary uid (toDocumentSummary docBodyOnlyFull) sampleUtcTime])
+                    , searchCachedDocumentIds     = \ _ q ->
+                        if q == "特別キーワード" then pure (Right [docBodyOnlyFull.id]) else pure (Right [])
+                    , getCachedDocument           = \ _ did ->
+                        if did == docBodyOnlyFull.id then pure (Right (Just (CachedDocument uid docBodyOnlyFull sampleUtcTime))) else pure (Right Nothing)
+                    , putCachedDocument           = \ _ -> pure (Right ())
+                    , putPendingSave              = \ _ -> pure (Left "IndexedDB quota exceeded")
+                    , deleteCachedDocument        = \ u did -> modifyIORef' deletedCachedRef (<> [(u, did)])
+                    }
+                envOffBody :: ClientEnv
+                envOffBody = env { offlineStore = offlineMock }
+                stOffSearch :: ClientState
+                stOffSearch = stOpen
+                    { networkStatus = NetworkOffline
+                    , filterState   = defaultFilterState { searchInput = "特別キーワード", folderSelection = FolderSelectPath fpWork }
+                    }
+            (stOffBodyZip, _) <- runActionQueue envOffBody [SetZipExportScope ZipScopeCurrentFilter, RequestZipExport] stOffSearch
+            stOffBodyZip.backupZip.isZipExporting `shouldBe` False
+            offBodyEntries <- readIORef zipEntriesRef
+            map (.entryPath) offBodyEntries `shouldBe` ["仕事/タイトル不一致.md"]
+
+            -- 10. Offline backup restore rolls back putCachedDocument via deleteCachedDocument when putPendingSave fails
+            (stOffRollback, _) <- runActionQueue envOffBody [SetBackupRestoreConflictPolicy BackupConflictCreateAll, StartBackupRestore] stOffSearch
+            stOffRollback.backupZip.isRestoring `shouldBe` False
+            rolledBack <- readIORef deletedCachedRef
+            length rolledBack `shouldBe` 1
+            case stOffRollback.backupZip.restoreReport of
+                Just rep -> do
+                    rep.createdCount `shouldBe` 0
+                    rep.failedCount `shouldBe` 1
+                    rep.remainingCount `shouldBe` 1
+                    rep.firstError `shouldBe` Just "IndexedDB quota exceeded"
+                Nothing -> expectationFailure "Expected offline rollback report"
+
+            -- 11. I18n formatBackupParseError and formatBackupEntryIssue cover every constructor cleanly
+            let bUi :: BackupZipUiMessages
+                bUi = jaMessages.backupZipUi
+            formatBackupParseError bUi (BackupFileTooLarge 60 50) `shouldBe` bUi.errBackupFileTooLarge
+            formatBackupParseError bUi (BackupMalformedJson "bad") `shouldBe` bUi.errBackupMalformedJson
+            formatBackupParseError bUi BackupMissingVersion `shouldBe` bUi.errBackupMissingVersion
+            formatBackupParseError bUi (BackupUnsupportedVersion 3) `shouldSatisfy` Txt.isInfixOf "3"
+            formatBackupParseError bUi BackupMissingDocuments `shouldBe` bUi.errBackupMissingDocuments
+            formatBackupParseError bUi BackupEmptyDocuments `shouldBe` bUi.errBackupEmptyDocuments
+            formatBackupParseError bUi (BackupTooManyDocuments 2001 2000) `shouldSatisfy` Txt.isInfixOf "2000"
+            formatBackupEntryIssue jaMessages (BackupEntryIssue 1 Nothing BackupEntryNotObject) `shouldSatisfy` Txt.isInfixOf "#1:"
+            formatBackupEntryIssue jaMessages (BackupEntryIssue 2 (Just "題名") (BackupEntryMissingField "body")) `shouldSatisfy` Txt.isInfixOf "body"
+            formatBackupEntryIssue jaMessages (BackupEntryIssue 3 Nothing (BackupEntryInvalidField "tags" "bad")) `shouldSatisfy` Txt.isInfixOf "tags"
+            formatBackupEntryIssue jaMessages (BackupEntryIssue 4 Nothing (BackupEntryValidationFailed TitleContainsControlChar)) `shouldSatisfy` Txt.isInfixOf "#4:"
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

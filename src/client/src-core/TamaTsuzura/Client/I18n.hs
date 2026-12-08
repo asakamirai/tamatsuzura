@@ -12,6 +12,7 @@ module TamaTsuzura.Client.I18n
     , EditorToolsMessages(..)
     , PaletteUiMessages(..)
     , OrganizeUiMessages(..)
+    , BackupZipUiMessages(..)
     , jaMessages
     , formatDocumentFormat
     , formatExtensionCategory
@@ -28,6 +29,8 @@ module TamaTsuzura.Client.I18n
     , formatRegisterApiError
     , formatValidationError
     , formatFileImportError
+    , formatBackupParseError
+    , formatBackupEntryIssue
     ) where
 
 import           Data.Map.Strict                 (Map)
@@ -36,6 +39,11 @@ import           Data.Maybe                      (fromMaybe)
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           TamaTsuzura.Client.Api          (ApiClientError(..))
+import           TamaTsuzura.Client.BackupZip
+    ( BackupEntryError(..)
+    , BackupEntryIssue(..)
+    , BackupParseError(..)
+    )
 import           TamaTsuzura.Client.FileTransfer (FileImportError(..))
 import           TamaTsuzura.Common.Api          (ApiError(..), ApiErrorCode(..))
 import           TamaTsuzura.Common.Document     (DocumentFormat(..))
@@ -1206,6 +1214,8 @@ data UiMessages = UiMessages
       -- ^ 文書クイックスイッチャーおよび拡張コマンドパレット用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     , organizeUi                     :: !OrganizeUiMessages
       -- ^ ピン留め・折りたたみフォルダ階層ツリー・文書複製 UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
+    , backupZipUi                    :: !BackupZipUiMessages
+      -- ^ JSON バックアップ復元インポートおよびフォルダ階層 ZIP 一括出力モーダル用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     } deriving (Eq, Show)
 
 -- | バージョン情報・デプロイ更新日時・Service Worker 稼働状態モーダル用の独立文言レコード。
@@ -1898,6 +1908,136 @@ data OrganizeUiMessages = OrganizeUiMessages
       -- ^ 3-way マージモーダルのピン留め ON 表示
     , mergeMetaPinnedFalse           :: !Text
       -- ^ 3-way マージモーダルのピン留め OFF 表示
+    } deriving (Eq, Show)
+
+-- | JSON バックアップ復元インポートおよびフォルダ階層 ZIP 一括出力モーダル用の独立文言レコード (M52)。
+data BackupZipUiMessages = BackupZipUiMessages
+    { actionOpenBackupZipModal          :: !Text
+      -- ^ サイドバー一覧ヘッダに配置するコンパクトな起動ボタンラベル
+    , actionOpenBackupZipModalAria      :: !Text
+      -- ^ 起動ボタンの aria-label / title
+    , modalTitle                        :: !Text
+      -- ^ モーダル見出し
+    , modalLead                         :: !Text
+      -- ^ モーダル冒頭の補助説明
+    , zipSectionTitle                   :: !Text
+      -- ^ ZIP 一括出力セクション見出し
+    , zipSectionDesc                    :: !Text
+      -- ^ ZIP 一括出力セクションの説明文
+    , zipScopeLabel                     :: !Text
+      -- ^ ZIP 出力対象範囲ラジオ群のラベル
+    , zipScopeAllActive                 :: !Text
+      -- ^ 選択肢: 稼働中のすべての文書
+    , zipScopeCurrentFilter             :: !Text
+      -- ^ 選択肢: 現在の絞込条件に一致する文書
+    , zipScopeTrashHint                 :: !Text
+      -- ^ ゴミ箱タブ表示中に稼働中全文書へフォールバックする旨の注記
+    , actionStartZipExport              :: !Text
+      -- ^ ZIP 出力実行ボタン
+    , actionZipExporting                :: !Text
+      -- ^ ZIP 出力中の進捗ラベル接頭辞
+    , noticeZipExportEmpty              :: !Text
+      -- ^ ZIP 出力対象が 0 件のときの通知
+    , noticeZipExportCancelled          :: !Text
+      -- ^ ZIP 出力キャンセル通知
+    , noticeZipExportDonePrefix         :: !Text
+      -- ^ ZIP 出力完了通知の接頭辞
+    , noticeZipExportDoneSuffix         :: !Text
+      -- ^ ZIP 出力完了通知の接尾辞
+    , restoreSectionTitle               :: !Text
+      -- ^ JSON バックアップ復元セクション見出し
+    , restoreSectionDesc                :: !Text
+      -- ^ JSON バックアップ復元セクションの説明文
+    , actionPickBackupFile              :: !Text
+      -- ^ JSON ファイル選択ボタン (未選択時)
+    , actionChangeBackupFile            :: !Text
+      -- ^ JSON ファイル再選択ボタン (選択済み時)
+    , actionClearBackupFile             :: !Text
+      -- ^ 選択済みバックアップのクリアボタン
+    , restoreLoadingExisting            :: !Text
+      -- ^ 重複判定用の既存文書サマリ取得中メッセージ
+    , restorePreviewFileLabel           :: !Text
+      -- ^ 選択中ファイル名の接頭辞
+    , restorePreviewTotalLabel          :: !Text
+      -- ^ プレビュー統計: 総件数
+    , restorePreviewValidLabel          :: !Text
+      -- ^ プレビュー統計: 復元可能
+    , restorePreviewImportCountLabel    :: !Text
+      -- ^ プレビュー統計: 作成予定
+    , restorePreviewSkipLabel           :: !Text
+      -- ^ プレビュー統計: 重複スキップ
+    , restorePreviewInvalidLabel        :: !Text
+      -- ^ プレビュー統計: 検証エラー
+    , restoreIssuesHeading              :: !Text
+      -- ^ 個別検証エラー一覧の見出し
+    , restoreIssuesMorePrefix           :: !Text
+      -- ^ 6 件目以降の省略表示接頭辞 (例: "他 ")
+    , restoreIssuesMoreSuffix           :: !Text
+      -- ^ 6 件目以降の省略表示接尾辞 (例: " 件のエラー")
+    , restorePolicyLabel                :: !Text
+      -- ^ 衝突処理ポリシーラジオ群のラベル
+    , restorePolicyCreateAll            :: !Text
+      -- ^ 選択肢: すべて新規文書として取り込む
+    , restorePolicySkipDuplicate        :: !Text
+      -- ^ 選択肢: 既存文書と重複するエントリをスキップ
+    , actionStartRestore                :: !Text
+      -- ^ 復元実行ボタン
+    , actionRestoring                   :: !Text
+      -- ^ 復元処理中の進捗ラベル接頭辞
+    , restoreOfflineHint                :: !Text
+      -- ^ オフライン時のローカル復元・自動同期案内
+    , restoreNoImportableHint           :: !Text
+      -- ^ 作成対象が 0 件のときの案内
+    , restoreReportHeading              :: !Text
+      -- ^ 復元結果レポート見出し
+    , restoreReportCreatedLabel         :: !Text
+      -- ^ レポート項目: 作成
+    , restoreReportSkippedLabel         :: !Text
+      -- ^ レポート項目: 重複スキップ
+    , restoreReportFailedLabel          :: !Text
+      -- ^ レポート項目: 失敗
+    , restoreReportRemainingLabel       :: !Text
+      -- ^ レポート項目: 未処理
+    , restoreReportQuotaStopped         :: !Text
+      -- ^ クォータ上限到達による安全中断メッセージ
+    , restoreReportCancelled            :: !Text
+      -- ^ ユーザーキャンセルによる中断メッセージ
+    , restoreReportOfflineStopped       :: !Text
+      -- ^ 通信エラーによる中断メッセージ
+    , noticeRestoreDonePrefix           :: !Text
+      -- ^ 復元完了トースト接頭辞
+    , noticeRestoreDoneSuffix           :: !Text
+      -- ^ 復元完了トースト接尾辞
+    , noticeRestorePartialSuffix        :: !Text
+      -- ^ 部分成功・中断時のトースト接尾辞
+    , errBackupFileTooLarge             :: !Text
+      -- ^ バックアップファイル全体サイズ超過エラー
+    , errBackupMalformedJson            :: !Text
+      -- ^ JSON 構文不正エラー
+    , errBackupMissingVersion           :: !Text
+      -- ^ version フィールド欠落エラー
+    , errBackupUnsupportedVersionPrefix :: !Text
+      -- ^ 未対応バージョン接頭辞
+    , errBackupUnsupportedVersionSuffix :: !Text
+      -- ^ 未対応バージョン接尾辞
+    , errBackupMissingDocuments         :: !Text
+      -- ^ documents 配列欠落エラー
+    , errBackupEmptyDocuments           :: !Text
+      -- ^ documents 配列空エラー
+    , errBackupTooManyDocumentsPrefix   :: !Text
+      -- ^ 文書件数上限超過接頭辞
+    , errBackupTooManyDocumentsSuffix   :: !Text
+      -- ^ 文書件数上限超過接尾辞
+    , errEntryNotObject                 :: !Text
+      -- ^ 個別エントリが JSON オブジェクトではない
+    , errEntryMissingFieldPrefix        :: !Text
+      -- ^ 個別エントリの必須フィールド欠落接頭辞
+    , errEntryInvalidFieldPrefix        :: !Text
+      -- ^ 個別エントリのフィールド型/書式不正接頭辞
+    , cmdOpenBackupZipModal             :: !Text
+      -- ^ コマンドパレット項目名
+    , cmdOpenBackupZipModalDesc         :: !Text
+      -- ^ コマンドパレット説明文
     } deriving (Eq, Show)
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -2814,6 +2954,71 @@ jaMessages = UiMessages
         , mergeMetaPinnedTrue            = "ピン留め"
         , mergeMetaPinnedFalse           = "通常"
         }
+    , backupZipUi = BackupZipUiMessages
+        { actionOpenBackupZipModal          = "復元・ZIP"
+        , actionOpenBackupZipModalAria      = "JSON バックアップ復元とフォルダ階層 ZIP 一括出力を開く"
+        , modalTitle                        = "バックアップ復元・ZIP 一括出力"
+        , modalLead                         = "フォルダ階層と YAML Frontmatter を保持した ZIP 一括出力、または JSON バックアップからの復元インポートを実行できます。"
+        , zipSectionTitle                   = "フォルダ階層 ZIP 一括出力"
+        , zipSectionDesc                    = "各文書のフォルダ階層をディレクトリ構造へ展開し、タイトル・タグ・ピン留め等の YAML Frontmatter を付与した .md / .txt ファイル群を ZIP 出力します。"
+        , zipScopeLabel                     = "出力対象範囲"
+        , zipScopeAllActive                 = "稼働中のすべての文書"
+        , zipScopeCurrentFilter             = "現在の絞込条件に一致する文書"
+        , zipScopeTrashHint                 = "ゴミ箱タブ表示中のため「稼働中のすべての文書」を出力対象とします。"
+        , actionStartZipExport              = "ZIP を出力"
+        , actionZipExporting                = "ZIP 出力中..."
+        , noticeZipExportEmpty              = "ZIP 出力対象の文書がありません。"
+        , noticeZipExportCancelled          = "ZIP 一括エクスポートをキャンセルしました。"
+        , noticeZipExportDonePrefix         = "全 "
+        , noticeZipExportDoneSuffix         = " 件の文書をフォルダ階層 ZIP へ出力しました。"
+        , restoreSectionTitle               = "JSON バックアップ復元インポート"
+        , restoreSectionDesc                = "一括保存で出力した tamatsuzura-backup-*.json を読み込み、タイトル・本文・形式・フォルダ・タグ・ピン留め状態を維持して新規文書として復元します。"
+        , actionPickBackupFile              = "JSON ファイルを選択"
+        , actionChangeBackupFile            = "別のファイルを選択"
+        , actionClearBackupFile             = "クリア"
+        , restoreLoadingExisting            = "既存文書との重複を確認しています..."
+        , restorePreviewFileLabel           = "選択ファイル: "
+        , restorePreviewTotalLabel          = "総件数"
+        , restorePreviewValidLabel          = "復元可能"
+        , restorePreviewImportCountLabel    = "作成予定"
+        , restorePreviewSkipLabel           = "重複スキップ"
+        , restorePreviewInvalidLabel        = "検証エラー"
+        , restoreIssuesHeading              = "検証エラーとなったエントリ:"
+        , restoreIssuesMorePrefix           = "他 "
+        , restoreIssuesMoreSuffix           = " 件のエラー"
+        , restorePolicyLabel                = "既存文書との重複時の扱い"
+        , restorePolicyCreateAll            = "すべて新規文書として取り込む（安全・既定）"
+        , restorePolicySkipDuplicate        = "既存の稼働中文書と重複するエントリをスキップ（タイトル・フォルダ・形式一致）"
+        , actionStartRestore                = "復元を実行"
+        , actionRestoring                   = "復元中..."
+        , restoreOfflineHint                = "オフライン中です。復元した文書はローカルに作成され、オンライン復帰後に自動同期されます。"
+        , restoreNoImportableHint           = "作成対象の文書がありません（すべて重複スキップまたは検証エラーです）。"
+        , restoreReportHeading              = "復元結果"
+        , restoreReportCreatedLabel         = "作成"
+        , restoreReportSkippedLabel         = "重複スキップ"
+        , restoreReportFailedLabel          = "失敗"
+        , restoreReportRemainingLabel       = "未処理"
+        , restoreReportQuotaStopped         = "サーバの保存上限（文書件数または容量クォータ）に達したため、残りの復元を安全に中断しました。"
+        , restoreReportCancelled            = "復元インポートをキャンセルしました。"
+        , restoreReportOfflineStopped       = "通信エラーが発生したため、残りの復元を中断しました。"
+        , noticeRestoreDonePrefix           = "バックアップから "
+        , noticeRestoreDoneSuffix           = " 件の文書を復元しました。"
+        , noticeRestorePartialSuffix        = " 件を作成して中断しました（詳細はモーダル内を確認してください）。"
+        , errBackupFileTooLarge             = "バックアップファイルが上限 (50 MiB) を超えています。"
+        , errBackupMalformedJson            = "JSON バックアップファイルの形式が不正です。"
+        , errBackupMissingVersion           = "バックアップ JSON に version フィールドがありません。"
+        , errBackupUnsupportedVersionPrefix = "未対応のバックアップバージョン (version: "
+        , errBackupUnsupportedVersionSuffix = ") です。現在は version 1 のみ対応しています。"
+        , errBackupMissingDocuments         = "バックアップ JSON に documents 配列がありません。"
+        , errBackupEmptyDocuments           = "バックアップ JSON に復元対象の文書が含まれていません。"
+        , errBackupTooManyDocumentsPrefix   = "バックアップ内の文書件数が上限 ("
+        , errBackupTooManyDocumentsSuffix   = " 件) を超えています。"
+        , errEntryNotObject                 = "文書エントリが JSON オブジェクトではありません"
+        , errEntryMissingFieldPrefix        = "必須フィールド不足: "
+        , errEntryInvalidFieldPrefix        = "フィールド書式不正: "
+        , cmdOpenBackupZipModal             = "バックアップ復元・ZIP 一括出力を開く"
+        , cmdOpenBackupZipModalDesc         = "フォルダ階層 ZIP 一括出力および JSON バックアップ復元インポートを開く"
+        }
     }
 
 -- | 文書フォーマットをユーザー向け表示文字列へ変換する。
@@ -3064,3 +3269,45 @@ formatFileImportError msgs err = case err of
         formatValidationError msgs vErr
     ImportReadFailed detail ->
         msgs.errImportFailedPrefix <> " (" <> detail <> ")"
+
+-- | 'BackupParseError' をユーザー向けの表示文言へ整形する。
+formatBackupParseError :: BackupZipUiMessages -> BackupParseError -> Text
+formatBackupParseError bUi err = case err of
+    BackupFileTooLarge{} ->
+        bUi.errBackupFileTooLarge
+    BackupMalformedJson{} ->
+        bUi.errBackupMalformedJson
+    BackupMissingVersion ->
+        bUi.errBackupMissingVersion
+    BackupUnsupportedVersion ver ->
+        bUi.errBackupUnsupportedVersionPrefix <> Txt.pack (show ver) <> bUi.errBackupUnsupportedVersionSuffix
+    BackupMissingDocuments ->
+        bUi.errBackupMissingDocuments
+    BackupEmptyDocuments ->
+        bUi.errBackupEmptyDocuments
+    BackupTooManyDocuments _actual limit ->
+        bUi.errBackupTooManyDocumentsPrefix <> Txt.pack (show limit) <> bUi.errBackupTooManyDocumentsSuffix
+
+-- | 個別バックアップエントリの検証失敗診断を 1 行の日本語表示文言へ整形する。
+formatBackupEntryIssue :: UiMessages -> BackupEntryIssue -> Text
+formatBackupEntryIssue msgs issue =
+    let bUi :: BackupZipUiMessages
+        bUi = msgs.backupZipUi
+
+        titleHint :: Text
+        titleHint = case issue.rawTitle of
+            Just raw | not (Txt.null (Txt.strip raw)) ->
+                "「" <> Txt.take 32 (Txt.strip raw) <> "」"
+            _ -> ""
+
+        detail :: Text
+        detail = case issue.reason of
+            BackupEntryNotObject ->
+                bUi.errEntryNotObject
+            BackupEntryMissingField fieldName ->
+                bUi.errEntryMissingFieldPrefix <> fieldName
+            BackupEntryInvalidField fieldName _ ->
+                bUi.errEntryInvalidFieldPrefix <> fieldName
+            BackupEntryValidationFailed vErr ->
+                formatValidationError msgs vErr
+    in  "#" <> Txt.pack (show issue.entryIndex) <> titleHint <> ": " <> detail
