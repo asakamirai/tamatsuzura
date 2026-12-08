@@ -711,6 +711,10 @@ class TamaTsuzuraEditorManager {
       globalThis.__tamatsuzuraStorage.capturePendingEditorBody();
     }
     this.flushPendingBodySync();
+    if (this.currentDocId && this.hasUserPositionDirty) {
+      this.emitLiveCursorPosition(true);
+      this.hasUserPositionDirty = false;
+    }
   }
 
   handleVisibilityChange() {
@@ -723,6 +727,10 @@ class TamaTsuzuraEditorManager {
         globalThis.__tamatsuzuraStorage.capturePendingEditorBody();
       }
       this.flushPendingBodySync();
+      if (this.currentDocId && this.hasUserPositionDirty) {
+        this.emitLiveCursorPosition(true);
+        this.hasUserPositionDirty = false;
+      }
     }
   }
 
@@ -868,6 +876,7 @@ class TamaTsuzuraEditorManager {
       cursorOffset: live.cursorOffset,
       scrollTop: live.scrollTop,
       immediate: Boolean(immediate),
+      updatedAt: new Date().toISOString(),
     });
   }
 

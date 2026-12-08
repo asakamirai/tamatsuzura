@@ -20,6 +20,7 @@ const COMPOSITE_DOC_STORES = [
   SYNC_CONFLICTS_STORE,
 ];
 const DISPLAY_SETTINGS_STORAGE_KEY = "tamatsuzura_display_settings";
+const GUEST_DISPLAY_SETTINGS_STORAGE_KEY = "tamatsuzura_guest_display_settings";
 const MAX_CACHED_DOCS_COUNT = 200;
 const MAX_CACHED_DOCS_BYTES = 24 * 1024 * 1024;
 const MAX_CURSOR_POSITIONS_COUNT = 500;
@@ -548,6 +549,7 @@ function normalizeDisplaySettings(raw) {
     raw && (raw.previewWritingDirection === "horizontal" || raw.previewWritingDirection === "vertical")
       ? raw.previewWritingDirection
       : "horizontal";
+  const syncDisplaySettings = !(raw && raw.syncDisplaySettings === false);
   return {
     theme,
     fontSize,
@@ -566,6 +568,7 @@ function normalizeDisplaySettings(raw) {
     splitRatioPercent,
     scrollSyncEnabled,
     previewWritingDirection,
+    syncDisplaySettings,
   };
 }
 
@@ -1680,6 +1683,48 @@ function readDisplaySettingsFromStorage() {
   } catch (_err) {
     return fallback;
   }
+}
+
+function readGuestDisplaySettingsFromStorage() {
+  const fallback = normalizeDisplaySettings(null);
+  try {
+    if (typeof localStorage === "undefined") {
+      return fallback;
+    }
+    const raw = localStorage.getItem(GUEST_DISPLAY_SETTINGS_STORAGE_KEY);
+    if (!raw) {
+      return fallback;
+    }
+    return normalizeDisplaySettings(JSON.parse(raw));
+  } catch (_err) {
+    return fallback;
+  }
+}
+
+function scrubSyncedDisplaySettingsToGuest() {
+  const current = readDisplaySettingsFromStorage();
+  const guest = readGuestDisplaySettingsFromStorage();
+  // Preserve the 7 device-local layout settings while restoring the 11 synced fields
+  // to the unauthenticated guest baseline so User A's display overrides never leak after logout.
+  const scrubbed = normalizeDisplaySettings({
+    ...guest,
+    layoutDensity: current.layoutDensity,
+    mdHelperCollapsed: current.mdHelperCollapsed,
+    extQuickBarMode: current.extQuickBarMode,
+    mobileToolbarPosition: current.mobileToolbarPosition,
+    sidebarCollapsed: current.sidebarCollapsed,
+    splitRatioPercent: current.splitRatioPercent,
+    syncDisplaySettings: current.syncDisplaySettings,
+  });
+  applyDisplaySettingsToDom(scrubbed);
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(DISPLAY_SETTINGS_STORAGE_KEY, JSON.stringify(scrubbed));
+    }
+  } catch (_err) {
+    // Ignore storage write errors during logout cleanup
+  }
+  return scrubbed;
 }
 
 applyDisplaySettingsToDom(readDisplaySettingsFromStorage());
@@ -2908,6 +2953,7 @@ class TamaTsuzuraOfflineStoreBridge {
     this.networkListeners = new Set();
     this.tabEventListeners = new Set();
     this.visibilityListeners = new Set();
+    this.tabHiddenListeners = new Set();
     this.syncChannel = null;
     this.syncLockRelease = null;
     this.syncLockKey = null;
@@ -2967,11 +3013,32 @@ class TamaTsuzuraOfflineStoreBridge {
     }
     this.pendingCursorTimers.clear();
     this.pendingCursorRecords.clear();
+    this.tabHiddenListeners.clear();
     this.releaseSyncLock();
   }
 
+  emitLiveEditorCursorBeforeHide() {
+    const editor =
+      typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
+    if (
+      editor &&
+      editor.currentDocId &&
+      editor.hasUserPositionDirty &&
+      typeof editor.emitLiveCursorPosition === "function"
+    ) {
+      try {
+        editor.emitLiveCursorPosition(true);
+        editor.hasUserPositionDirty = false;
+      } catch (_err) {
+        // Ignore bridge flush errors
+      }
+    }
+  }
+
   handlePageHide() {
+    this.emitLiveEditorCursorBeforeHide();
     this.flushPendingCursorPositions();
+    this.emitTabHidden();
     this.releaseSyncLock();
   }
 
@@ -2984,10 +3051,32 @@ class TamaTsuzuraOfflineStoreBridge {
       return;
     }
     if (document.visibilityState === "hidden") {
+      this.emitLiveEditorCursorBeforeHide();
       this.flushPendingCursorPositions();
+      this.emitTabHidden();
     } else if (document.visibilityState === "visible") {
       this.emitTabVisible();
     }
+  }
+
+  emitTabHidden() {
+    for (const listener of this.tabHiddenListeners) {
+      try {
+        listener();
+      } catch (err) {
+        console.error("[tamatsuzura] Tab hidden listener failed:", err);
+      }
+    }
+  }
+
+  subscribeTabHidden(callback) {
+    if (typeof callback !== "function") {
+      return () => {};
+    }
+    this.tabHiddenListeners.add(callback);
+    return () => {
+      this.tabHiddenListeners.delete(callback);
+    };
   }
 
   emitTabVisible() {
@@ -3021,6 +3110,7 @@ class TamaTsuzuraOfflineStoreBridge {
       draftBridge.cancelAllPendingForOwner(ownerId);
     }
     this.cancelAllPendingCursorsForOwner(ownerId);
+    scrubSyncedDisplaySettingsToGuest();
   }
 
   handleOnline() {
@@ -3308,6 +3398,22 @@ class TamaTsuzuraOfflineStoreBridge {
       }
     } catch (err) {
       console.error("[tamatsuzura] Failed to save display settings:", err);
+    }
+  }
+
+  loadGuestDisplaySettings() {
+    const settings = readGuestDisplaySettingsFromStorage();
+    return JSON.stringify(settings);
+  }
+
+  saveGuestDisplaySettings(jsonStr) {
+    try {
+      const settings = normalizeDisplaySettings(JSON.parse(jsonStr));
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(GUEST_DISPLAY_SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+      }
+    } catch (err) {
+      console.error("[tamatsuzura] Failed to save guest display settings:", err);
     }
   }
 
@@ -3669,6 +3775,7 @@ class TamaTsuzuraOfflineStoreBridge {
       draftBridge.cancelAllPendingForOwner(ownerId);
     }
     this.cancelAllPendingCursorsForOwner(ownerId);
+    scrubSyncedDisplaySettingsToGuest();
 
     const compositeStores = [
       DRAFTS_STORE,
@@ -4064,6 +4171,29 @@ class TamaTsuzuraOfflineStoreBridge {
       this.persistCursorRecords([latest], true);
     }, CURSOR_SAVE_DEBOUNCE_MS);
     this.pendingCursorTimers.set(key, timer);
+  }
+
+  putCursorPositions(jsonArrayStr) {
+    let parsed;
+    try {
+      parsed = JSON.parse(jsonArrayStr);
+    } catch (_err) {
+      return;
+    }
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      return;
+    }
+    const records = [];
+    for (const item of parsed) {
+      const record = normalizeCursorRecord(item);
+      if (record) {
+        this.cancelPendingCursor(record.ownerId, record.docId);
+        records.push(record);
+      }
+    }
+    if (records.length > 0) {
+      this.persistCursorRecords(records, true);
+    }
   }
 
   flushCursorPosition(jsonStr) {
@@ -4749,7 +4879,9 @@ export {
   DB_NAME,
   DB_VERSION,
   DEFAULT_SPLIT_RATIO_PERCENT,
+  DISPLAY_SETTINGS_STORAGE_KEY,
   DRAFTS_STORE,
+  GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
   MAX_SPLIT_RATIO_PERCENT,
   MIN_SPLIT_RATIO_PERCENT,
   MIN_TOAST_RESUME_MS,
@@ -4785,6 +4917,7 @@ export {
   readClientBuildInfoObject,
   readServiceWorkerStatusObject,
   resetSharedDbStateForTest,
+  scrubSyncedDisplaySettingsToGuest,
   scrollPreviewToAnchorById,
   shouldCloseOverflowMenuOnEscape,
   shouldCloseStatsPopoverOnEscape,

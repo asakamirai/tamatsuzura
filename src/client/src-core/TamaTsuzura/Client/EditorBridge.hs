@@ -53,7 +53,8 @@ import           Data.Maybe                  (fromMaybe, mapMaybe)
 import           Data.Text                   (Text)
 import qualified Data.Text                   as Txt
 import qualified Data.Text.Encoding          as TxtEnc
-import           Miso.Effect                  (Sub)
+import           Data.Time.Clock             (UTCTime)
+import           Miso.Effect                 (Sub)
 import           TamaTsuzura.Client.Macro
     ( MacroReplayExtResult(..)
     , MacroReplayFinishedPayload(..)
@@ -742,8 +743,8 @@ data EditorEvent
       -- ^ エディタ本文が変更された (更新後本文, 最新統計, 文書 ID, 同期バージョン)
     | EvtCursorMoved !EditorStats
       -- ^ カーソル・選択範囲が移動した
-    | EvtCursorPositionChanged !Text !Int !Int !Bool
-      -- ^ 文書ごとのカーソル・スクロール位置が更新された (文書 ID, UTF-16 カーソルオフセット, スクロール位置 px, 即時フラッシュか)
+    | EvtCursorPositionChanged !Text !Int !Int !Bool !(Maybe UTCTime)
+      -- ^ 文書ごとのカーソル・スクロール位置が更新された (文書 ID, UTF-16 カーソルオフセット, スクロール位置 px, 即時フラッシュか, 移動発生 UTC 日時)
     | EvtSaveShortcut
       -- ^ 明示的保存ショートカット (@Ctrl+S@ / @Cmd+S@) が押された
     | EvtOpenSearch !Bool !(Maybe Text)
@@ -820,6 +821,7 @@ instance FromJSON EditorEvent where
                     <*> obj Aeson..:  "cursorOffset"
                     <*> obj Aeson..:  "scrollTop"
                     <*> obj Aeson..:? "immediate" Aeson..!= False
+                    <*> ((>>= parseMaybe parseJSON) <$> obj Aeson..:? "updatedAt")
             "saveShortcut" ->
                 pure EvtSaveShortcut
             "openSearch" ->

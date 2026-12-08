@@ -10,7 +10,9 @@ import {
   DB_NAME,
   DB_VERSION,
   DEFAULT_SPLIT_RATIO_PERCENT,
+  DISPLAY_SETTINGS_STORAGE_KEY,
   DRAFTS_STORE,
+  GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
   MAX_SPLIT_RATIO_PERCENT,
   MIN_SPLIT_RATIO_PERCENT,
   MIN_TOAST_RESUME_MS,
@@ -42,6 +44,7 @@ import {
   readClientBuildInfoObject,
   readServiceWorkerStatusObject,
   resetSharedDbStateForTest,
+  scrubSyncedDisplaySettingsToGuest,
   scrollPreviewToAnchorById,
   shouldCloseOverflowMenuOnEscape,
   shouldCloseStatsPopoverOnEscape,
@@ -2144,5 +2147,156 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
     };
     const legacySummary = toCachedDocSummary(legacyRec);
     assert.equal(legacySummary.summary.is_pinned, false);
+  });
+
+  it("M54: syncDisplaySettings defaults true, scrubSyncedDisplaySettingsToGuest isolates user display overrides while keeping 7 device-local fields, and tabHidden emits on hidden/pagehide", () => {
+    assert.equal(normalizeDisplaySettings(null).syncDisplaySettings, true);
+    assert.equal(normalizeDisplaySettings({ syncDisplaySettings: false }).syncDisplaySettings, false);
+    assert.equal(normalizeDisplaySettings({ syncDisplaySettings: "false" }).syncDisplaySettings, true);
+
+    const prevLs = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const storageMap = new Map();
+    const mockStorage = {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: (k) => storageMap.delete(k),
+    };
+    const mockDoc = {
+      visibilityState: "visible",
+      documentElement: { dataset: {}, style: { setProperty: () => {} } },
+      head: null,
+      querySelector: () => null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    try {
+      Object.defineProperty(globalThis, "localStorage", { configurable: true, value: mockStorage });
+      Object.defineProperty(globalThis, "document", { configurable: true, value: mockDoc });
+
+      const bridge = new TamaTsuzuraOfflineStoreBridge();
+      // Guest sets light theme before login
+      bridge.saveGuestDisplaySettings(JSON.stringify({ theme: "light", layoutDensity: "standard" }));
+      // Authenticated User A applies dark + serif + vertical + device-local bottom-right & splitRatio 68
+      bridge.saveDisplaySettings(JSON.stringify({
+        theme: "dark",
+        fontSize: "large",
+        fontFamily: "serif",
+        lineHeight: "relaxed",
+        contentWidth: "readable",
+        showLineNumbers: false,
+        lineWrapping: false,
+        typewriterScroll: true,
+        showInvisibles: true,
+        scrollSyncEnabled: false,
+        previewWritingDirection: "vertical",
+        layoutDensity: "compact",
+        mdHelperCollapsed: true,
+        extQuickBarMode: "collapsed",
+        mobileToolbarPosition: "bottom-right",
+        sidebarCollapsed: true,
+        splitRatioPercent: 68,
+        syncDisplaySettings: false,
+      }));
+
+      // Logout scrubbing restores the 11 synced fields to guest baseline while preserving all 7 device-local fields
+      const scrubbed = scrubSyncedDisplaySettingsToGuest();
+      assert.equal(scrubbed.theme, "light");
+      assert.equal(scrubbed.fontSize, "medium");
+      assert.equal(scrubbed.fontFamily, "mono");
+      assert.equal(scrubbed.lineHeight, "normal");
+      assert.equal(scrubbed.contentWidth, "full");
+      assert.equal(scrubbed.showLineNumbers, true);
+      assert.equal(scrubbed.lineWrapping, true);
+      assert.equal(scrubbed.typewriterScroll, false);
+      assert.equal(scrubbed.showInvisibles, false);
+      assert.equal(scrubbed.scrollSyncEnabled, true);
+      assert.equal(scrubbed.previewWritingDirection, "horizontal");
+      assert.equal(scrubbed.layoutDensity, "compact");
+      assert.equal(scrubbed.mdHelperCollapsed, true);
+      assert.equal(scrubbed.extQuickBarMode, "collapsed");
+      assert.equal(scrubbed.mobileToolbarPosition, "bottom-right");
+      assert.equal(scrubbed.sidebarCollapsed, true);
+      assert.equal(scrubbed.splitRatioPercent, 68);
+      assert.equal(scrubbed.syncDisplaySettings, false);
+
+      const persisted = JSON.parse(mockStorage.getItem(DISPLAY_SETTINGS_STORAGE_KEY));
+      assert.equal(persisted.theme, "light");
+      assert.equal(persisted.mobileToolbarPosition, "bottom-right");
+      const guestLoaded = JSON.parse(bridge.loadGuestDisplaySettings());
+      assert.equal(guestLoaded.theme, "light");
+      assert.equal(storageMap.has(GUEST_DISPLAY_SETTINGS_STORAGE_KEY), true);
+
+      // subscribeTabHidden fires on visibilityState === "hidden" and pagehide,
+      // flushes dirty live editor cursor before notifying listeners, and dispose() clears listeners
+      let hiddenCount = 0;
+      const callOrder = [];
+      const prevEditor = Object.getOwnPropertyDescriptor(globalThis, "__tamatsuzuraEditor");
+      Object.defineProperty(globalThis, "__tamatsuzuraEditor", {
+        configurable: true,
+        value: {
+          currentDocId: "doc-live-hide",
+          hasUserPositionDirty: true,
+          emitLiveCursorPosition: (imm) => {
+            callOrder.push(`emitLiveCursor:${imm}`);
+          },
+        },
+      });
+      try {
+        const unsub = bridge.subscribeTabHidden(() => {
+          hiddenCount += 1;
+          callOrder.push(`tabHidden:${hiddenCount}`);
+        });
+        mockDoc.visibilityState = "hidden";
+        bridge.handleVisibilityChange();
+        assert.equal(hiddenCount, 1);
+        assert.deepEqual(callOrder, ["emitLiveCursor:true", "tabHidden:1"]);
+        assert.equal(globalThis.__tamatsuzuraEditor.hasUserPositionDirty, false);
+        bridge.handlePageHide();
+        assert.equal(hiddenCount, 2);
+        assert.deepEqual(callOrder, ["emitLiveCursor:true", "tabHidden:1", "tabHidden:2"]);
+        unsub();
+        bridge.handlePageHide();
+        assert.equal(hiddenCount, 2);
+
+        // Batch putCursorPositions invokes persistCursorRecords once with all valid records
+        const persistedBatches = [];
+        bridge.persistCursorRecords = (recs, prune) => {
+          persistedBatches.push({ count: recs.length, prune });
+        };
+        bridge.putCursorPositions(JSON.stringify([
+          { ownerId: "u1", docId: "d1", cursorOffset: 10, scrollTop: 20, updatedAt: "2026-11-20T09:30:00Z" },
+          { ownerId: "u1", docId: "d2", cursorOffset: 30, scrollTop: 40, updatedAt: "2026-11-20T09:31:00Z" },
+          { ownerId: "", docId: "bad", cursorOffset: 0, scrollTop: 0, updatedAt: "2026-11-20T09:31:00Z" },
+        ]));
+        assert.deepEqual(persistedBatches, [{ count: 2, prune: true }]);
+
+        // dispose() clears tabHiddenListeners
+        let afterDisposeCount = 0;
+        bridge.subscribeTabHidden(() => {
+          afterDisposeCount += 1;
+        });
+        bridge.dispose();
+        bridge.emitTabHidden();
+        assert.equal(afterDisposeCount, 0);
+      } finally {
+        if (prevEditor) {
+          Object.defineProperty(globalThis, "__tamatsuzuraEditor", prevEditor);
+        } else {
+          delete globalThis.__tamatsuzuraEditor;
+        }
+      }
+    } finally {
+      if (prevLs) {
+        Object.defineProperty(globalThis, "localStorage", prevLs);
+      } else {
+        delete globalThis.localStorage;
+      }
+      if (prevDoc) {
+        Object.defineProperty(globalThis, "document", prevDoc);
+      } else {
+        delete globalThis.document;
+      }
+    }
   });
 });

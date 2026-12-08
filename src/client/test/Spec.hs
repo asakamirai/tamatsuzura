@@ -44,12 +44,14 @@ import           TamaTsuzura.Client.Api
     , buildGetDocumentRequest
     , buildGetRevisionRequest
     , buildGetSystemVersionRequest
+    , buildGetUserPreferencesRequest
     , buildHealthRequest
     , buildListDocumentsRequest
     , buildListFoldersRequest
     , buildListFoldersRequestWithStatus
     , buildListRevisionsRequest
     , buildListTagsRequest
+    , buildListUserCursorPositionsRequest
     , buildLoginRequest
     , buildLogoutRequest
     , buildPermanentDeleteDocumentRequest
@@ -60,6 +62,8 @@ import           TamaTsuzura.Client.Api
     , buildSetDocumentPinnedRequest
     , buildSoftDeleteDocumentRequest
     , buildUpdateDocumentRequest
+    , buildUpdateUserPreferencesRequest
+    , buildUpsertUserCursorPositionsRequest
     , compareDocumentRevisions
     , createDocument
     , csrfHeaderName
@@ -125,6 +129,7 @@ import           TamaTsuzura.Client.App
     , NoticeTimerClient(..)
     , PendingNavigation(..)
     , PendingShortcutConflict(..)
+    , PrefsSyncStatus(..)
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
     , SearchPanelState(..)
@@ -217,6 +222,7 @@ import           TamaTsuzura.Client.App
     , defaultRevBodyDisplayLimit
     , diffBeforeSaveHasChanges
     , effectiveDiffDisplayMode
+    , maxPrefsConflictRetries
     , mergeDraftAfterSave
     , mkClientComponent
     , nextEditorViewModeForToggle
@@ -404,6 +410,7 @@ import           TamaTsuzura.Client.OfflineSync
     , TabSyncEvent(..)
     , ThemeMode(..)
     , UserExtensionPrefs(..)
+    , applySyncedDisplaySettings
     , buildConflictRecoveryRequest
     , buildSyncCreateRequest
     , buildSyncUpdateRequest
@@ -426,6 +433,7 @@ import           TamaTsuzura.Client.OfflineSync
     , defaultDisplaySettings
     , defaultMaxOfflineAuthTtlSeconds
     , defaultSplitRatioPercent
+    , defaultUserExtensionPrefs
     , encodeCachedAuthProfileJson
     , encodeCachedDocumentJson
     , encodeDisplaySettingsJson
@@ -435,6 +443,7 @@ import           TamaTsuzura.Client.OfflineSync
     , encodeTabSyncEventJson
     , encodeUserExtensionPrefsJson
     , enqueuePendingSave
+    , extractSyncedDisplaySettings
     , filterCachedDocuments
     , filterCachedDocumentsWithFilter
     , filterCachedSummariesSorted
@@ -448,6 +457,7 @@ import           TamaTsuzura.Client.OfflineSync
     , maxStoredCursorPositions
     , mergeBaseMetadata
     , mergeLoadedPendingSaves
+    , mergeServerCursorPositions
     , mkLocalDocumentId
     , nextPendingSyncSave
     , nextPendingSyncSaveExcluding
@@ -455,11 +465,16 @@ import           TamaTsuzura.Client.OfflineSync
     , normalizeScrollTop
     , renameCursorPositionInMap
     , renameWritingGoalInMap
+    , resetSyncedDisplayToBaseline
     , sanitizeWritingGoalsMap
+    , serverPayloadToUserExtensionPrefs
     , sortDocumentSummaries
     , toCachedDocumentSummary
+    , toSyncedCursorPosition
     , upsertWritingGoal
+    , userExtensionPrefsToServerPayload
     )
+import qualified TamaTsuzura.Common.Preferences       as Prefs
 import           TamaTsuzura.Client.Macro
     ( MacroMarkdownAction(..)
     , MacroPlayMode(..)
@@ -2779,12 +2794,9 @@ spec = do
             let extId1 :: ExtensionId
                 extId1 = ExtensionId "markdown-formatter"
                 samplePrefs :: UserExtensionPrefs
-                samplePrefs = UserExtensionPrefs
-                    { enabledIds      = Set.singleton extId1
-                    , commandParams   = Map.singleton (extId1, CommandId "insert-toc") (Map.singleton "max_depth" "2")
-                    , customShortcuts = Map.empty
-                    , keyboardMacros  = defaultMacroStore
-                    , writingGoals    = Map.empty
+                samplePrefs = defaultUserExtensionPrefs
+                    { enabledIds    = Set.singleton extId1
+                    , commandParams = Map.singleton (extId1, CommandId "insert-toc") (Map.singleton "max_depth" "2")
                     }
                 prefsJson :: Text
                 prefsJson = encodeUserExtensionPrefsJson uidAlice samplePrefs
@@ -2796,7 +2808,7 @@ spec = do
             let legacyPrefsJson :: Text
                 legacyPrefsJson = "{\"ok\":true,\"prefs\":{\"ownerId\":\"user-alice\",\"enabledExtensions\":[\"markdown-formatter\"]}}"
             decodeUserExtensionPrefsJson legacyPrefsJson
-                `shouldBe` Right (Just (UserExtensionPrefs (Set.singleton extId1) Map.empty Map.empty defaultMacroStore Map.empty))
+                `shouldBe` Right (Just (defaultUserExtensionPrefs { enabledIds = Set.singleton extId1 }))
 
             -- 2. Per-user extension prefs persistence & cross-user guard
             authBase <- mkAuthenticatedState
@@ -2864,7 +2876,21 @@ spec = do
             (sExt1, _) <- runActionQueue env [ToggleExtensionEnabled extDisabledDefault] authBase
             Set.member extDisabledDefault sExt1.enabledExtensions `shouldBe` True
             savedExt <- readIORef savedExtPrefsRef
-            savedExt `shouldBe` [(uidAlice, UserExtensionPrefs sExt1.enabledExtensions Map.empty Map.empty defaultMacroStore Map.empty)]
+            savedExt `shouldBe`
+                [ ( uidAlice
+                  , UserExtensionPrefs
+                        { enabledIds        = sExt1.enabledExtensions
+                        , commandParams     = Map.empty
+                        , customShortcuts   = Map.empty
+                        , keyboardMacros    = defaultMacroStore
+                        , writingGoals      = Map.empty
+                        , syncedDisplay     = Nothing
+                        , prefsVersion      = 0
+                        , prefsDirty        = True
+                        , lastSyncedPayload = Nothing
+                        }
+                  )
+                ]
 
             -- UpdateExtensionParam persists extensionParams per user
             let tocKey :: (ExtensionId, CommandId)
@@ -2879,21 +2905,18 @@ spec = do
                     prefs.commandParams `shouldBe` Map.singleton tocKey (Map.singleton "max_depth" "2")
                 [] -> expectationFailure "Expected persisted extensionParams"
 
-            (sExtWrongUser, _) <- runActionQueue env [UserExtensionPrefsLoaded 1 sExt1.userPrefsMutationSeq uidBob (Right (Just (UserExtensionPrefs (Set.singleton extId1) Map.empty Map.empty defaultMacroStore Map.empty)))] sExt1
+            (sExtWrongUser, _) <- runActionQueue env [UserExtensionPrefsLoaded 1 sExt1.userPrefsMutationSeq uidBob (Right (Just (defaultUserExtensionPrefs { enabledIds = Set.singleton extId1 })))] sExt1
             sExtWrongUser.enabledExtensions `shouldBe` sExt1.enabledExtensions
 
             let unknownCmdKey :: (ExtensionId, CommandId)
                 unknownCmdKey = (extUnknown, CommandId "nope")
                 loadedPrefsWithUnknown :: UserExtensionPrefs
-                loadedPrefsWithUnknown = UserExtensionPrefs
-                    { enabledIds      = Set.fromList [extDisabledDefault, extUnknown]
-                    , commandParams   = Map.fromList
+                loadedPrefsWithUnknown = defaultUserExtensionPrefs
+                    { enabledIds    = Set.fromList [extDisabledDefault, extUnknown]
+                    , commandParams = Map.fromList
                         [ (tocKey, Map.singleton "max_depth" "4")
                         , (unknownCmdKey, Map.singleton "k" "v")
                         ]
-                    , customShortcuts = Map.empty
-                    , keyboardMacros  = defaultMacroStore
-                    , writingGoals    = Map.empty
                     }
             (sExtLoaded, _) <- runActionQueue env
                 [ UserExtensionPrefsLoaded 1 authBase.userPrefsMutationSeq uidAlice (Right (Just loadedPrefsWithUnknown)) ]
@@ -10702,9 +10725,9 @@ spec = do
             Txt.isInfixOf "\"autoFocus\":true" encoded `shouldBe` True
 
             decodeEditorEventJson "{\"type\":\"cursorPositionChanged\",\"docId\":\"doc-restore\",\"cursorOffset\":42,\"scrollTop\":310}"
-                `shouldBe` Right (EvtCursorPositionChanged "doc-restore" 42 310 False)
-            decodeEditorEventJson "{\"type\":\"cursorPositionChanged\",\"docId\":\"doc-restore\",\"cursorOffset\":42,\"scrollTop\":310,\"immediate\":true}"
-                `shouldBe` Right (EvtCursorPositionChanged "doc-restore" 42 310 True)
+                `shouldBe` Right (EvtCursorPositionChanged "doc-restore" 42 310 False Nothing)
+            decodeEditorEventJson "{\"type\":\"cursorPositionChanged\",\"docId\":\"doc-restore\",\"cursorOffset\":42,\"scrollTop\":310,\"immediate\":true,\"updatedAt\":\"2026-11-20T09:30:00Z\"}"
+                `shouldBe` Right (EvtCursorPositionChanged "doc-restore" 42 310 True (Just sampleUtcTime))
 
         it "evaluates shouldAutoFocusEditorOnOpen and buildEditorSyncPayloadForOpen across PC, mobile, read-only, preview, and modal states" $ do
             sessionAlice <- mkSampleAuthSession "user-alice-focus" "alice_focus" Nothing
@@ -10845,7 +10868,7 @@ spec = do
                     }
             -- Debounced cursor move persists via putCursorPosition and registers activeCursorContext
             (sMoved, _) <- runActionQueue env
-                [ EditorEventReceived (EvtCursorPositionChanged (toText docB.id) 5 120 False) ]
+                [ EditorEventReceived (EvtCursorPositionChanged (toText docB.id) 5 120 False Nothing) ]
                 startState
             fmap (\ p -> (p.cursorOffset, p.scrollTop)) (Map.lookup docB.id sMoved.cursorPositions)
                 `shouldBe` Just (5, 120)
@@ -10856,7 +10879,7 @@ spec = do
 
             -- Immediate cursor move persists via flushCursorPosition
             (sFlushed, _) <- runActionQueue env
-                [ EditorEventReceived (EvtCursorPositionChanged (toText docB.id) 6 140 True) ]
+                [ EditorEventReceived (EvtCursorPositionChanged (toText docB.id) 6 140 True Nothing) ]
                 sMoved
             flushes <- readIORef flushesRef
             map (\ p -> (p.docId, p.cursorOffset, p.scrollTop)) flushes `shouldBe` [(docB.id, 6, 140)]
@@ -10892,7 +10915,7 @@ spec = do
             let clearedState :: ClientState
                 clearedState = sPermDeleted { selectedDocument = Nothing }
             (sAfterStray, _) <- runActionQueue env
-                [ EditorEventReceived (EvtCursorPositionChanged (toText serverDoc.id) 6 140 True) ]
+                [ EditorEventReceived (EvtCursorPositionChanged (toText serverDoc.id) 6 140 True Nothing) ]
                 clearedState
             Map.member serverDoc.id sAfterStray.cursorPositions `shouldBe` False
 
@@ -10950,7 +10973,7 @@ spec = do
             -- 2. Move cursor in Doc A -> switch to Doc B -> switch back to Doc A restores Doc A's cursor/scroll
             let sOnlineA = sSplitOpened { networkStatus = NetworkOnline, editorViewMode = ModeEdit }
             (sMovedA, _) <- runActionQueue env
-                [ EditorEventReceived (EvtCursorPositionChanged (toText docA.id) 18 260 False) ]
+                [ EditorEventReceived (EvtCursorPositionChanged (toText docA.id) 18 260 False Nothing) ]
                 sOnlineA
             (sOpenedB, _) <- runActionQueue env [RequestOpenDocument docB.id] sMovedA
             fmap (.id) sOpenedB.selectedDocument `shouldBe` Just docB.id
@@ -11525,7 +11548,7 @@ spec = do
                 extTarget :: ShortcutTarget
                 extTarget = TargetExtension extFmt (CommandId "format-markdown")
                 prefs :: UserExtensionPrefs
-                prefs = UserExtensionPrefs
+                prefs = defaultUserExtensionPrefs
                     { enabledIds      = Set.singleton extFmt
                     , commandParams   = Map.singleton (extFmt, CommandId "insert-toc") (Map.singleton "max_depth" "3")
                     , customShortcuts = Map.fromList
@@ -11533,8 +11556,6 @@ spec = do
                         , (TargetBuiltin ScBouten, OverrideDisabled)
                         , (extTarget,              OverrideChord (KeyChord True False True (KeyLetter 'M')))
                         ]
-                    , keyboardMacros  = defaultMacroStore
-                    , writingGoals    = Map.empty
                     }
                 encoded :: Text
                 encoded = "{\"ok\":true,\"prefs\":" <> encodeUserExtensionPrefsJson uidAlice prefs <> "}"
@@ -11607,17 +11628,14 @@ spec = do
                     , draft            = draftFromDocument (withDocBody (DocumentBody "｜漢字《かんじ》") doc)
                     }
                 loadedWithForbidden :: UserExtensionPrefs
-                loadedWithForbidden = UserExtensionPrefs
+                loadedWithForbidden = defaultUserExtensionPrefs
                     { enabledIds      = Set.singleton (ExtensionId "ruby-tools")
-                    , commandParams   = Map.empty
                     , customShortcuts = Map.fromList
                         -- Cmd+H is forbidden on macOS, unknown extension is dropped, Mod+Shift+R is valid
                         [ (TargetBuiltin ScBold, OverrideChord (KeyChord True False False (KeyLetter 'H')))
                         , (TargetExtension (ExtensionId "unknown") (CommandId "x"), OverrideChord (KeyChord True False True (KeyLetter 'J')))
                         , (TargetExtension (ExtensionId "ruby-tools") (CommandId "strip-ruby"), OverrideChord (KeyChord True False True (KeyLetter 'R')))
                         ]
-                    , keyboardMacros  = defaultMacroStore
-                    , writingGoals    = Map.empty
                     }
             -- Stale mutationSeq is ignored
             (sStale, _) <- runActionQueue baseEnv
@@ -11761,12 +11779,10 @@ spec = do
 
             -- TabUserPrefsUpdated reloads prefs for matching user and ignores other users
             let updatedFromOtherTab :: UserExtensionPrefs
-                updatedFromOtherTab = UserExtensionPrefs
+                updatedFromOtherTab = defaultUserExtensionPrefs
                     { enabledIds      = stAfterParam.enabledExtensions
                     , commandParams   = stAfterParam.extensionParams
                     , customShortcuts = Map.singleton (TargetBuiltin ScItalic) OverrideDisabled
-                    , keyboardMacros  = defaultMacroStore
-                    , writingGoals    = Map.empty
                     }
             writeIORef reloadedPrefsRef (Just updatedFromOtherTab)
             (stOtherUserIgnored, _) <- runActionQueue env [TabEventReceived (TabUserPrefsUpdated uidBob)] stAfterParam
@@ -13734,12 +13750,9 @@ spec = do
             let storeWithSlot :: MacroStore
                 storeWithSlot = upsertRecordedMacro quickSlotId "クイックスロット" [MacroInsertText "hello"] defaultMacroStore
                 prefsWithMacros :: UserExtensionPrefs
-                prefsWithMacros = UserExtensionPrefs
-                    { enabledIds      = Set.singleton (ExtensionId "ruby-tools")
-                    , commandParams   = Map.empty
-                    , customShortcuts = Map.empty
-                    , keyboardMacros  = storeWithSlot
-                    , writingGoals    = Map.empty
+                prefsWithMacros = defaultUserExtensionPrefs
+                    { enabledIds     = Set.singleton (ExtensionId "ruby-tools")
+                    , keyboardMacros = storeWithSlot
                     }
                 wrapped :: Text
                 wrapped = "{\"ok\":true,\"prefs\":" <> encodeUserExtensionPrefsJson uidAlice prefsWithMacros <> "}"
@@ -14703,12 +14716,9 @@ spec = do
             docIdB <- expectRight (mkDocumentId "doc-goal-b")
             localDocId <- expectRight (mkDocumentId "local-99999999-m46")
             let prefsWithGoals :: UserExtensionPrefs
-                prefsWithGoals = UserExtensionPrefs
-                    { enabledIds      = Set.empty
-                    , commandParams   = Map.empty
-                    , customShortcuts = Map.empty
-                    , keyboardMacros  = defaultMacroStore
-                    , writingGoals    = Map.singleton docIdA 3000
+                prefsWithGoals = defaultUserExtensionPrefs
+                    { enabledIds   = Set.empty
+                    , writingGoals = Map.singleton docIdA 3000
                     }
                 wrapped :: Text
                 wrapped = "{\"ok\":true,\"prefs\":" <> encodeUserExtensionPrefsJson uidAlice prefsWithGoals <> "}"
@@ -14902,7 +14912,10 @@ spec = do
             Map.member localDoc.id stPromoted.writingGoals `shouldBe` False
             stPromoted.userPrefsMutationSeq `shouldSatisfy` (> preSaveSeq)
             let stalePrefs :: UserExtensionPrefs
-                stalePrefs = UserExtensionPrefs Set.empty Map.empty Map.empty defaultMacroStore (Map.singleton localDoc.id 3000)
+                stalePrefs = defaultUserExtensionPrefs
+                    { enabledIds   = Set.empty
+                    , writingGoals = Map.singleton localDoc.id 3000
+                    }
             (stAfterStalePrefs, _) <- runActionQueue envFlush [UserExtensionPrefsLoaded stPromoted.authSessionSeq preSaveSeq uidAlice (Right (Just stalePrefs))] stPromoted
             Map.lookup serverDoc.id stAfterStalePrefs.writingGoals `shouldBe` Just 3000
 
@@ -18785,6 +18798,977 @@ spec = do
             fallbackMergeHtml `shouldSatisfy` Txt.isInfixOf jaMessages.mergeEmptyBlockHint
             fallbackMergeHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-merge-inline-ours")
             fallbackMergeHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-merge-inline-theirs")
+
+    describe "M54 Phase 2: Multi-device user preferences & cursor sync, device-local separation, and 409 merge" $ do
+        it "builds preferences/cursor API requests, preserves local-only writingGoals & device-local fields, and merges cursors LWW" $ do
+            csrf <- mkSampleCsrfToken
+            uidAlice <- mkSampleUserId "user-alice"
+            docSrv <- expectRight (mkDocumentId "doc-srv-m54")
+            docLocal <- expectRight (mkDocumentId "local-m54-draft")
+
+            -- 1. API request builders
+            let getPrefsReq :: HttpRequest
+                getPrefsReq = buildGetUserPreferencesRequest defaultApiBaseUrl
+            getPrefsReq.method `shouldBe` MethodGet
+            getPrefsReq.url `shouldBe` "/api/auth/preferences"
+
+            let putPrefsReq :: HttpRequest
+                putPrefsReq = buildUpdateUserPreferencesRequest defaultApiBaseUrl csrf
+                    (Prefs.UpdateUserPreferencesRequest (Just 3) Prefs.emptyUserPreferencesPayload)
+            putPrefsReq.method `shouldBe` MethodPut
+            putPrefsReq.url `shouldBe` "/api/auth/preferences"
+            lookup csrfHeaderName putPrefsReq.headers `shouldBe` Just (toText csrf)
+
+            let getCursorsReq :: HttpRequest
+                getCursorsReq = buildListUserCursorPositionsRequest defaultApiBaseUrl
+            getCursorsReq.method `shouldBe` MethodGet
+            getCursorsReq.url `shouldBe` "/api/auth/preferences/cursors"
+
+            let putCursorsReq :: HttpRequest
+                putCursorsReq = buildUpsertUserCursorPositionsRequest defaultApiBaseUrl csrf
+                    (Prefs.BatchUpsertCursorsRequest [Prefs.SyncedCursorPosition docSrv 42 180 sampleLaterUtcTime])
+            putCursorsReq.method `shouldBe` MethodPut
+            putCursorsReq.url `shouldBe` "/api/auth/preferences/cursors"
+            lookup csrfHeaderName putCursorsReq.headers `shouldBe` Just (toText csrf)
+
+            -- 2. DisplaySettings 11-synced vs 7-device-local separation
+            let customDeviceLocal :: DisplaySettings
+                customDeviceLocal = defaultDisplaySettings
+                    { theme                 = ThemeLight
+                    , fontFamily            = FontFamilyMono
+                    , layoutDensity         = DensityCompact
+                    , mdHelperCollapsed     = True
+                    , extQuickBarMode       = ExtQuickBarCollapsed
+                    , mobileToolbarPosition = ToolbarBottomLeft
+                    , sidebarCollapsed      = True
+                    , splitRatioPercent     = 64
+                    , syncDisplaySettings   = False
+                    }
+                remoteSynced :: Prefs.SyncedDisplaySettings
+                remoteSynced = Prefs.defaultSyncedDisplaySettings
+                    { Prefs.theme      = Prefs.SyncedThemeDark
+                    , Prefs.fontFamily = Prefs.SyncedFontSerif
+                    }
+                applied :: DisplaySettings
+                applied = applySyncedDisplaySettings remoteSynced customDeviceLocal
+            extractSyncedDisplaySettings applied `shouldBe` remoteSynced
+            applied.theme `shouldBe` ThemeDark
+            applied.fontFamily `shouldBe` FontFamilySerif
+            applied.layoutDensity `shouldBe` DensityCompact
+            applied.mdHelperCollapsed `shouldBe` True
+            applied.extQuickBarMode `shouldBe` ExtQuickBarCollapsed
+            applied.mobileToolbarPosition `shouldBe` ToolbarBottomLeft
+            applied.sidebarCollapsed `shouldBe` True
+            applied.splitRatioPercent `shouldBe` 64
+            applied.syncDisplaySettings `shouldBe` False
+
+            let guestBaseline :: DisplaySettings
+                guestBaseline = defaultDisplaySettings { theme = ThemeLight, fontFamily = FontFamilySans }
+                scrubbed :: DisplaySettings
+                scrubbed = resetSyncedDisplayToBaseline guestBaseline applied
+            scrubbed.theme `shouldBe` ThemeLight
+            scrubbed.fontFamily `shouldBe` FontFamilySans
+            scrubbed.mobileToolbarPosition `shouldBe` ToolbarBottomLeft
+            scrubbed.splitRatioPercent `shouldBe` 64
+            scrubbed.syncDisplaySettings `shouldBe` False
+
+            -- 3. UserExtensionPrefs <-> UserPreferencesPayload keeps local-* writingGoals local-only
+            let localPrefs :: UserExtensionPrefs
+                localPrefs = UserExtensionPrefs
+                    { enabledIds        = Set.singleton (ExtensionId "ruby-tools")
+                    , commandParams     = Map.singleton (ExtensionId "markdown-formatter", CommandId "insert-toc") (Map.singleton "max_depth" "3")
+                    , customShortcuts   = Map.singleton (TargetBuiltin ScBold) (OverrideChord (KeyChord True False True (KeyLetter 'B')))
+                    , keyboardMacros    = upsertRecordedMacro quickSlotId "クイック" [MacroInsertText "abc"] defaultMacroStore
+                    , writingGoals      = Map.fromList [(docSrv, 5000), (docLocal, 1200)]
+                    , syncedDisplay     = Just remoteSynced
+                    , prefsVersion      = 2
+                    , prefsDirty        = True
+                    , lastSyncedPayload = Nothing
+                    }
+                serverPayload :: Prefs.UserPreferencesPayload
+                serverPayload = userExtensionPrefsToServerPayload localPrefs
+            Map.lookup docSrv serverPayload.writingGoals `shouldBe` Just 5000
+            Map.member docLocal serverPayload.writingGoals `shouldBe` False
+            let restored :: UserExtensionPrefs
+                restored = serverPayloadToUserExtensionPrefs 4 serverPayload (Map.singleton docLocal 1200)
+            Map.lookup docSrv restored.writingGoals `shouldBe` Just 5000
+            Map.lookup docLocal restored.writingGoals `shouldBe` Just 1200
+            restored.prefsVersion `shouldBe` 4
+            restored.prefsDirty `shouldBe` False
+            restored.syncedDisplay `shouldBe` Just remoteSynced
+
+            -- 4. LWW cursor merge
+            let localPosNewer :: DocumentCursorPosition
+                localPosNewer = DocumentCursorPosition uidAlice docSrv 100 300 sampleLaterUtcTime
+                srvPosOlder :: Prefs.SyncedCursorPosition
+                srvPosOlder = Prefs.SyncedCursorPosition docSrv 20 50 sampleUtcTime
+                (keptLocal, updatedNone) = mergeServerCursorPositions uidAlice [srvPosOlder] (Map.singleton docSrv localPosNewer)
+            fmap (.cursorOffset) (Map.lookup docSrv keptLocal) `shouldBe` Just 100
+            updatedNone `shouldBe` []
+            let srvPosNewer :: Prefs.SyncedCursorPosition
+                srvPosNewer = Prefs.SyncedCursorPosition docSrv 240 600 (addUTCTime 60 sampleLaterUtcTime)
+                (adoptedSrv, updatedOne) = mergeServerCursorPositions uidAlice [srvPosNewer] (Map.singleton docSrv localPosNewer)
+            fmap (.cursorOffset) (Map.lookup docSrv adoptedSrv) `shouldBe` Just 240
+            length updatedOne `shouldBe` 1
+
+        it "reconciles server preferences in both arrival orders, upgrades v0 local prefs, merges offline dirty changes, and retries 409 conflicts" $ do
+            uidAlice <- mkSampleUserId "user-alice"
+            doc1 <- mkSampleDocument "doc-m54-sync-1" "設定同期テスト"
+            authBase <- mkAuthenticatedState
+            let remoteDisp :: Prefs.SyncedDisplaySettings
+                remoteDisp = Prefs.defaultSyncedDisplaySettings
+                    { Prefs.theme      = Prefs.SyncedThemeDark
+                    , Prefs.fontFamily = Prefs.SyncedFontSerif
+                    }
+                remotePayloadV2 :: Prefs.UserPreferencesPayload
+                remotePayloadV2 = Prefs.UserPreferencesPayload
+                    { Prefs.display           = Just remoteDisp
+                    , Prefs.enabledExtensions = ["ruby-tools", "markdown-formatter"]
+                    , Prefs.extensionParams   = Map.empty
+                    , Prefs.customShortcuts   = Map.singleton "builtin:bold" (Just "Mod+Shift+B")
+                    , Prefs.keyboardMacros    = Just (encodeMacroStoreValue (upsertRecordedMacro quickSlotId "クイック" [MacroInsertText "srv"] defaultMacroStore))
+                    , Prefs.writingGoals      = Map.singleton doc1.id 4000
+                    }
+                remoteRespV2 :: Prefs.UserPreferencesResponse
+                remoteRespV2 = Prefs.UserPreferencesResponse
+                    { Prefs.version     = 2
+                    , Prefs.updatedAt   = Just sampleLaterUtcTime
+                    , Prefs.preferences = remotePayloadV2
+                    }
+
+            -- A. Server response arrives BEFORE IndexedDB UserExtensionPrefsLoaded -> buffered and applied once local load completes
+            savedDsRef <- newIORef ([] :: [DisplaySettings])
+            savedPrefsRef <- newIORef ([] :: [(UserId, UserExtensionPrefs)])
+            (baseEnv, reqRef, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodPut, "/api/auth/preferences") ->
+                        case req.body >>= Aeson.decodeStrict' of
+                            Just (putReq :: Prefs.UpdateUserPreferencesRequest) ->
+                                pure $ Right $ mkHttpResponse 200 $ encodeStrict $ Prefs.UserPreferencesResponse
+                                    { Prefs.version     = maybe 1 (+ 1) putReq.baseVersion
+                                    , Prefs.updatedAt   = Just sampleLaterUtcTime
+                                    , Prefs.preferences = putReq.preferences
+                                    }
+                            Nothing ->
+                                pure (Right (mkHttpResponse 400 "{}"))
+                    _ -> pure (Right (mkHttpResponse 200 "{}"))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { saveDisplaySettings   = \ ds -> modifyIORef' savedDsRef (<> [ds])
+                        , putUserExtensionPrefs = \ u p -> modifyIORef' savedPrefsRef (<> [(u, p)])
+                        }
+                    }
+            (stBuffered, _) <- runActionQueue env
+                [ ServerUserPreferencesLoaded 1 uidAlice (Right remoteRespV2) ]
+                authBase
+            stBuffered.prefsPendingServerResp `shouldBe` Just remoteRespV2
+            stBuffered.displaySettings.theme `shouldBe` ThemeSystem
+
+            (stReconciled, _) <- runActionQueue env
+                [ UserExtensionPrefsLoaded 1 stBuffered.userPrefsMutationSeq uidAlice (Right Nothing) ]
+                stBuffered
+            stReconciled.prefsPendingServerResp `shouldBe` Nothing
+            stReconciled.prefsLocalLoaded `shouldBe` True
+            stReconciled.prefsServerLoaded `shouldBe` True
+            stReconciled.prefsVersion `shouldBe` 2
+            stReconciled.prefsDirty `shouldBe` False
+            stReconciled.displaySettings.theme `shouldBe` ThemeDark
+            stReconciled.displaySettings.fontFamily `shouldBe` FontFamilySerif
+            Map.lookup doc1.id stReconciled.writingGoals `shouldBe` Just 4000
+            Map.member (TargetBuiltin ScBold) stReconciled.customShortcuts `shouldBe` True
+            stReconciled.prefsSyncStatus `shouldBe` PrefsSyncSynced 2 (Just sampleLaterUtcTime)
+
+            -- B. Brand-new v0 user with default settings does NOT trigger unnecessary PUT; pre-M54 v0 user with customizations DOES migrate to v1
+            writeIORef reqRef []
+            let v0Resp :: Prefs.UserPreferencesResponse
+                v0Resp = Prefs.UserPreferencesResponse 0 Nothing Prefs.emptyUserPreferencesPayload
+            (stFreshV0, _) <- runActionQueue env
+                [ UserExtensionPrefsLoaded 1 authBase.userPrefsMutationSeq uidAlice (Right Nothing)
+                , ServerUserPreferencesLoaded 1 uidAlice (Right v0Resp)
+                ]
+                authBase
+            stFreshV0.prefsVersion `shouldBe` 0
+            stFreshV0.prefsDirty `shouldBe` False
+            stFreshV0.prefsSyncStatus `shouldBe` PrefsSyncSynced 0 Nothing
+            reqsFresh <- readIORef reqRef
+            any (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") reqsFresh `shouldBe` False
+
+            let preM54Prefs :: UserExtensionPrefs
+                preM54Prefs = defaultUserExtensionPrefs
+                    { enabledIds   = Set.singleton (ExtensionId "ruby-tools")
+                    , writingGoals = Map.singleton doc1.id 2500
+                    }
+            (stUpgraded, _) <- runActionQueue env
+                [ UserExtensionPrefsLoaded 1 authBase.userPrefsMutationSeq uidAlice (Right (Just preM54Prefs))
+                , ServerUserPreferencesLoaded 1 uidAlice (Right v0Resp)
+                ]
+                authBase
+            stUpgraded.prefsVersion `shouldBe` 1
+            stUpgraded.prefsDirty `shouldBe` False
+            reqsUpgrade <- readIORef reqRef
+            any (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") reqsUpgrade `shouldBe` True
+
+            -- C. Offline dirty edit + reconnect 3-way merge preserves both remote and local changes
+            writeIORef reqRef []
+            let basePayloadV1 :: Prefs.UserPreferencesPayload
+                basePayloadV1 = Prefs.UserPreferencesPayload
+                    { Prefs.display           = Just Prefs.defaultSyncedDisplaySettings
+                    , Prefs.enabledExtensions = ["ruby-tools", "markdown-formatter"]
+                    , Prefs.extensionParams   = Map.empty
+                    , Prefs.customShortcuts   = Map.empty
+                    , Prefs.keyboardMacros    = Just (encodeMacroStoreValue defaultMacroStore)
+                    , Prefs.writingGoals      = Map.empty
+                    }
+                stOfflineBase :: ClientState
+                stOfflineBase = authBase
+                    { networkStatus          = NetworkOffline
+                    , prefsLocalLoaded       = True
+                    , prefsServerLoaded      = True
+                    , prefsVersion           = 1
+                    , prefsLastSyncedPayload = Just basePayloadV1
+                    , enabledExtensions      = Set.fromList [ExtensionId "ruby-tools", ExtensionId "markdown-formatter"]
+                    }
+            (stOfflineDirty, _) <- runActionQueue env
+                [ SetEditorFontFamily FontFamilySans ]
+                stOfflineBase
+            stOfflineDirty.prefsDirty `shouldBe` True
+            stOfflineDirty.prefsSyncStatus `shouldBe` PrefsSyncPending
+
+            let remoteEditedV2 :: Prefs.UserPreferencesResponse
+                remoteEditedV2 = Prefs.UserPreferencesResponse
+                    { Prefs.version     = 2
+                    , Prefs.updatedAt   = Just sampleLaterUtcTime
+                    , Prefs.preferences = Prefs.UserPreferencesPayload
+                        { Prefs.display           = Just (Prefs.defaultSyncedDisplaySettings { Prefs.theme = Prefs.SyncedThemeDark })
+                        , Prefs.enabledExtensions = basePayloadV1.enabledExtensions
+                        , Prefs.extensionParams   = basePayloadV1.extensionParams
+                        , Prefs.customShortcuts   = Map.singleton "builtin:italic" (Just "Mod+Shift+I")
+                        , Prefs.keyboardMacros    = basePayloadV1.keyboardMacros
+                        , Prefs.writingGoals      = basePayloadV1.writingGoals
+                        }
+                    }
+            (stMerged, _) <- runActionQueue env
+                [ ServerUserPreferencesLoaded 1 uidAlice (Right remoteEditedV2) ]
+                (stOfflineDirty { networkStatus = NetworkOnline })
+            stMerged.prefsVersion `shouldBe` 3
+            stMerged.prefsDirty `shouldBe` False
+            -- Both local fontFamily=Sans AND remote theme=Dark + shortcut preserved!
+            stMerged.displaySettings.fontFamily `shouldBe` FontFamilySans
+            stMerged.displaySettings.theme `shouldBe` ThemeDark
+            Map.member (TargetBuiltin ScItalic) stMerged.customShortcuts `shouldBe` True
+
+            -- D. 409 Conflict auto-pull -> 3-way merge -> retry succeeds, and retry cap stops infinite loop
+            conflictCountRef <- newIORef (0 :: Int)
+            (conflictEnv, conflictReqRef, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodPut, "/api/auth/preferences") -> do
+                        cnt <- readIORef conflictCountRef
+                        writeIORef conflictCountRef (cnt + 1)
+                        if cnt == 0
+                            then pure $ Right $ mkHttpResponse 409 $ encodeStrict $ ApiError
+                                { code    = ErrConflict
+                                , message = "Version conflict"
+                                , field   = Just "base_version"
+                                }
+                            else case req.body >>= Aeson.decodeStrict' of
+                                Just (putReq :: Prefs.UpdateUserPreferencesRequest) ->
+                                    pure $ Right $ mkHttpResponse 200 $ encodeStrict $ Prefs.UserPreferencesResponse
+                                        { Prefs.version     = maybe 1 (+ 1) putReq.baseVersion
+                                        , Prefs.updatedAt   = Just sampleLaterUtcTime
+                                        , Prefs.preferences = putReq.preferences
+                                        }
+                                Nothing -> pure (Right (mkHttpResponse 400 "{}"))
+                    (MethodGet, "/api/auth/preferences") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict remoteEditedV2)))
+                    _ -> pure (Right (mkHttpResponse 200 "{}"))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let stReadyV1 :: ClientState
+                stReadyV1 = stOfflineBase { networkStatus = NetworkOnline }
+            (stAfter409Retry, _) <- runActionQueue conflictEnv
+                [ SetEditorFontFamily FontFamilySerif ]
+                stReadyV1
+            stAfter409Retry.prefsVersion `shouldBe` 3
+            stAfter409Retry.prefsDirty `shouldBe` False
+            stAfter409Retry.displaySettings.fontFamily `shouldBe` FontFamilySerif
+            stAfter409Retry.displaySettings.theme `shouldBe` ThemeDark
+            Map.member (TargetBuiltin ScItalic) stAfter409Retry.customShortcuts `shouldBe` True
+            cReqs <- readIORef conflictReqRef
+            length (filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") cReqs) `shouldBe` 2
+            length (filter (\ r -> r.method == MethodGet && r.url == "/api/auth/preferences") cReqs) `shouldBe` 1
+
+            -- Persistent 409 hits maxPrefsConflictRetries cap and surfaces PrefsSyncError
+            (always409Env, always409ReqRef, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodPut, "/api/auth/preferences") ->
+                        pure $ Right $ mkHttpResponse 409 $ encodeStrict $ ApiError
+                            { code    = ErrConflict
+                            , message = "Persistent conflict"
+                            , field   = Just "base_version"
+                            }
+                    (MethodGet, "/api/auth/preferences") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict remoteEditedV2)))
+                    _ -> pure (Right (mkHttpResponse 200 "{}"))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+            (stCapped409, _) <- runActionQueue always409Env
+                [ SetEditorFontFamily FontFamilySerif ]
+                stReadyV1
+            stCapped409.prefsDirty `shouldBe` True
+            stCapped409.prefsPushInFlight `shouldBe` False
+            case stCapped409.prefsSyncStatus of
+                PrefsSyncError _ -> pure ()
+                other -> expectationFailure ("Expected PrefsSyncError after retry cap, got: " <> show other)
+            capReqs <- readIORef always409ReqRef
+            length (filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") capReqs) `shouldBe` (maxPrefsConflictRetries + 1)
+
+        it "coalesces in-flight preference pushes, isolates device-local settings & sync opt-out, scrubs guest baseline on logout, and syncs cursors cleanly" $ do
+            uidAlice <- mkSampleUserId "user-alice"
+            doc1 <- mkSampleDocument "doc-m54-cur-1" "カーソル同期文書 1"
+            doc2 <- mkSampleDocument "doc-m54-cur-2" "カーソル同期文書 2"
+            localDoc <- mkSampleDocument "local-m54-cur-3" "ローカル文書"
+            authBase <- mkAuthenticatedState
+
+            savedGuestRef <- newIORef ([] :: [DisplaySettings])
+            savedDsRef <- newIORef ([] :: [DisplaySettings])
+            putCursorRef <- newIORef ([] :: [DocumentCursorPosition])
+            (baseEnv, reqRef, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodPut, "/api/auth/preferences") ->
+                        case req.body >>= Aeson.decodeStrict' of
+                            Just (putReq :: Prefs.UpdateUserPreferencesRequest) ->
+                                pure $ Right $ mkHttpResponse 200 $ encodeStrict $ Prefs.UserPreferencesResponse
+                                    { Prefs.version     = maybe 1 (+ 1) putReq.baseVersion
+                                    , Prefs.updatedAt   = Just sampleLaterUtcTime
+                                    , Prefs.preferences = putReq.preferences
+                                    }
+                            Nothing -> pure (Right (mkHttpResponse 400 "{}"))
+                    (MethodPut, "/api/auth/preferences/cursors") ->
+                        pure $ Right $ mkHttpResponse 200 $ encodeStrict $ Prefs.BatchUpsertCursorsResponse 1 0
+                    _ -> pure (Right (mkHttpResponse 200 "{}"))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { saveDisplaySettings      = \ ds -> modifyIORef' savedDsRef (<> [ds])
+                        , saveGuestDisplaySettings = \ ds -> modifyIORef' savedGuestRef (<> [ds])
+                        , putCursorPosition        = \ p -> modifyIORef' putCursorRef (<> [p])
+                        }
+                    }
+
+            -- 1. Device-local settings NEVER mark prefsDirty or fire PUT /api/auth/preferences
+            let stReady :: ClientState
+                stReady = authBase
+                    { prefsLocalLoaded       = True
+                    , prefsServerLoaded      = True
+                    , prefsVersion           = 1
+                    , prefsLastSyncedPayload = Just Prefs.emptyUserPreferencesPayload
+                        { Prefs.display = Just (Prefs.defaultSyncedDisplaySettings { Prefs.theme = Prefs.SyncedThemeDark })
+                        }
+                    , displaySettings        = defaultDisplaySettings { theme = ThemeDark }
+                    }
+            (stLocalOnly, _) <- runActionQueue env
+                [ SetMobileToolbarPosition ToolbarBottomRight
+                , SetLayoutDensity DensityCompact
+                , ToggleDesktopSidebar
+                , SetSplitRatioPercent 65
+                , ToggleMdHelperBar
+                , ToggleExtQuickBar
+                ]
+                stReady
+            stLocalOnly.prefsDirty `shouldBe` False
+            stLocalOnly.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            stLocalOnly.displaySettings.splitRatioPercent `shouldBe` 65
+            reqsLocal <- readIORef reqRef
+            any (\ r -> r.url == "/api/auth/preferences") reqsLocal `shouldBe` False
+
+            -- 2. In-flight push coalescing: mutation while prefsPushInFlight==True defers until first PUT completes, then flushes
+            (stStep1, emitted1) <- runUpdateStep env (SetShowInvisibles True) stLocalOnly
+            stStep1.prefsPushInFlight `shouldBe` True
+            length emitted1 `shouldBe` 1
+            (stStep2, emitted2) <- runUpdateStep env (SetEditorFontSize FontLarge) stStep1
+            -- Second mutation must NOT launch a concurrent PUT while first is in flight
+            emitted2 `shouldBe` []
+            stStep2.prefsPushInFlight `shouldBe` True
+            -- Deliver first PUT response -> immediately triggers coalesced second PUT and settles clean at v3
+            (stSettled, _) <- runActionQueue env emitted1 stStep2
+            stSettled.prefsPushInFlight `shouldBe` False
+            stSettled.prefsDirty `shouldBe` False
+            stSettled.prefsVersion `shouldBe` 3
+            stSettled.displaySettings.showInvisibles `shouldBe` True
+            stSettled.displaySettings.fontSize `shouldBe` FontLarge
+
+            -- 3. syncDisplaySettings == False opt-out keeps local display isolated AND preserves server's display on push
+            writeIORef reqRef []
+            let stOptOut :: ClientState
+                stOptOut = stSettled
+                    { displaySettings = stSettled.displaySettings { syncDisplaySettings = False, theme = ThemeLight }
+                    }
+            (stOptOutPulled, _) <- runActionQueue env
+                [ ServerUserPreferencesLoaded 1 uidAlice (Right (Prefs.UserPreferencesResponse 4 (Just sampleLaterUtcTime)
+                    Prefs.emptyUserPreferencesPayload { Prefs.display = Just (Prefs.defaultSyncedDisplaySettings { Prefs.theme = Prefs.SyncedThemeDark }) }))
+                ]
+                stOptOut
+            -- Local theme remains Light despite remote Dark
+            stOptOutPulled.displaySettings.theme `shouldBe` ThemeLight
+            -- Editing an extension while opted out preserves server's Dark display in the PUT payload!
+            (stOptOutPushed, _) <- runActionQueue env [ToggleExtensionEnabled (ExtensionId "text-transform")] stOptOutPulled
+            stOptOutPushed.prefsVersion `shouldBe` 5
+            optOutReqs <- readIORef reqRef
+            case [ r | r <- optOutReqs, r.method == MethodPut, r.url == "/api/auth/preferences" ] of
+                [putReq] ->
+                    case putReq.body >>= Aeson.decodeStrict' of
+                        Just (decoded :: Prefs.UpdateUserPreferencesRequest) ->
+                            fmap (.theme) decoded.preferences.display `shouldBe` Just Prefs.SyncedThemeDark
+                        Nothing -> expectationFailure "Expected valid UpdateUserPreferencesRequest body"
+                other -> expectationFailure ("Expected 1 preferences PUT, got " <> show (length other))
+
+            -- 4. Guest display baseline & logout scrubbing (preserves device-local 7 fields, restores 11 synced fields)
+            let stGuest :: ClientState
+                stGuest = (initialClientState bundledExtensions) { authState = AuthUnauthenticated emptyAuthFormState }
+            (stGuestDark, _) <- runActionQueue env [SetThemeMode ThemeDark] stGuest
+            stGuestDark.guestDisplaySettings.theme `shouldBe` ThemeDark
+            guestSaves <- readIORef savedGuestRef
+            map (.theme) guestSaves `shouldBe` [ThemeDark]
+
+            let stUserA :: ClientState
+                stUserA = stLocalOnly
+                    { guestDisplaySettings = stGuestDark.guestDisplaySettings
+                    , displaySettings      = stLocalOnly.displaySettings { theme = ThemeLight, fontFamily = FontFamilySerif }
+                    }
+            (stLoggedOut, _) <- runActionQueue env [LoggedOut 1 (Right ())] stUserA
+            -- Synced fields scrubbed back to guest baseline (Dark / Mono), device-local preserved (BottomRight / 65%)
+            stLoggedOut.displaySettings.theme `shouldBe` ThemeDark
+            stLoggedOut.displaySettings.fontFamily `shouldBe` FontFamilyMono
+            stLoggedOut.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            stLoggedOut.displaySettings.splitRatioPercent `shouldBe` 65
+
+            -- 5. Cursor sync batching, local-* exclusion, TabBecameHidden flush, and LWW restore guard
+            writeIORef reqRef []
+            writeIORef cmdRef []
+            let doc1Long :: Document
+                doc1Long = withDocBody (DocumentBody "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") doc1
+                stDoc1 :: ClientState
+                stDoc1 = applyDocumentCreated jaMessages (Right doc1Long) stReady
+            -- Moving cursor marks doc1 dirty & touched
+            (stMoved, _) <- runActionQueue env
+                [ EditorEventReceived (EvtCursorPositionChanged (toText doc1Long.id) 25 120 False (Just sampleUtcTime)) ]
+                stDoc1
+            Set.member doc1Long.id stMoved.dirtyCursorDocIds `shouldBe` True
+            Set.member doc1Long.id stMoved.cursorTouchedInSession `shouldBe` True
+
+            -- TabBecameHidden flushes dirty cursor batch to server and clears dirtyCursorDocIds
+            (stHiddenFlushed, _) <- runActionQueue env [TabBecameHidden] stMoved
+            Set.null stHiddenFlushed.dirtyCursorDocIds `shouldBe` True
+            curReqs <- readIORef reqRef
+            length (filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences/cursors") curReqs) `shouldBe` 1
+
+            -- local-* document cursor is NOT added to dirtyCursorDocIds until promoted
+            let stLocalDoc :: ClientState
+                stLocalDoc = applyDocumentCreated jaMessages (Right localDoc) stReady
+            (stLocalMoved, _) <- runActionQueue env
+                [ EditorEventReceived (EvtCursorPositionChanged (toText localDoc.id) 4 0 False (Just sampleUtcTime)) ]
+                stLocalDoc
+            Set.member localDoc.id stLocalMoved.dirtyCursorDocIds `shouldBe` False
+
+            -- ServerCursorPositionsLoaded restores untouched open doc via CmdSyncDocument, but NEVER jumps a touched doc
+            writeIORef cmdRef []
+            let doc2Long :: Document
+                doc2Long = withDocBody (DocumentBody "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") doc2
+                stDoc2Untouched :: ClientState
+                stDoc2Untouched = applyDocumentCreated jaMessages (Right doc2Long) stReady
+                srvCursorDoc2 :: Prefs.SyncedCursorPosition
+                srvCursorDoc2 = Prefs.SyncedCursorPosition doc2Long.id 30 240 (addUTCTime 120 sampleLaterUtcTime)
+            (stDoc2Restored, _) <- runActionQueue env
+                [ ServerCursorPositionsLoaded 1 uidAlice (Right (Prefs.CursorPositionsResponse [srvCursorDoc2])) ]
+                stDoc2Untouched
+            fmap (.cursorOffset) (Map.lookup doc2Long.id stDoc2Restored.cursorPositions) `shouldBe` Just 30
+            cmdsRestored <- readIORef cmdRef
+            let hasRestoredCursorCmd :: EditorCommand -> Bool
+                hasRestoredCursorCmd (CmdSyncDocument p) = p.initialCursorOffset == Just 30 && p.initialScrollTop == Just 240
+                hasRestoredCursorCmd _                   = False
+            any hasRestoredCursorCmd cmdsRestored `shouldBe` True
+
+            -- Touched doc does NOT receive CmdSyncDocument jump when server returns newer cursor
+            writeIORef cmdRef []
+            let stDoc2Touched :: ClientState
+                stDoc2Touched = stDoc2Untouched { cursorTouchedInSession = Set.singleton doc2Long.id }
+            (stDoc2NoJump, _) <- runActionQueue env
+                [ ServerCursorPositionsLoaded 1 uidAlice (Right (Prefs.CursorPositionsResponse [srvCursorDoc2])) ]
+                stDoc2Touched
+            fmap (.cursorOffset) (Map.lookup doc2Long.id stDoc2NoJump.cursorPositions) `shouldBe` Just 30
+            cmdsNoJump <- readIORef cmdRef
+            any hasRestoredCursorCmd cmdsNoJump `shouldBe` False
+
+        it "enforces cross-user boot/401/mismatch scrubbing, pre-load race safety, cursor LWW/batching/retry, multi-tab convergence, and opt-in reconciliation" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            sessionBob <- mkSampleAuthSession "user-bob" "bob" (Just "ボブ")
+            let uidAlice = sessionAlice.user.id
+                uidBob = sessionBob.user.id
+            docA <- mkSampleDocument "doc-m54-sec-a" "セキュリティ文書 A"
+            localDoc <- mkSampleDocument "local-m54-promo" "ローカル文書"
+            promotedDoc <- mkSampleDocument "doc-m54-promoted" "ローカル文書"
+
+            -- 1. Pure helpers: toSyncedCursorPosition clamps upper bounds & mergeServerCursorPositions dedupes duplicate docIds
+            let hugePos :: DocumentCursorPosition
+                hugePos = DocumentCursorPosition uidAlice docA.id 999999999 999999999 sampleUtcTime
+                clampedSynced :: Prefs.SyncedCursorPosition
+                clampedSynced = toSyncedCursorPosition hugePos
+            clampedSynced.cursorOffset `shouldBe` Prefs.maxCursorOffsetValue
+            clampedSynced.scrollTop `shouldBe` Prefs.maxScrollTopValue
+
+            let dupNewer :: Prefs.SyncedCursorPosition
+                dupNewer = Prefs.SyncedCursorPosition docA.id 80 200 sampleLaterUtcTime
+                dupOlder :: Prefs.SyncedCursorPosition
+                dupOlder = Prefs.SyncedCursorPosition docA.id 10 20 sampleUtcTime
+                (mergedDup, updatedDup) = mergeServerCursorPositions uidAlice [dupOlder, dupNewer, dupOlder] Map.empty
+            fmap (.cursorOffset) (Map.lookup docA.id mergedDup) `shouldBe` Just 80
+            length updatedDup `shouldBe` 1
+            map (.cursorOffset) updatedDup `shouldBe` [80]
+
+            -- 2. Boot 401 with cached User A profile scrubs User A's synced display back to guest baseline (preserving device-local)
+            cachedProfileRef <- newIORef (Just (CachedAuthProfile sessionAlice.user sampleUtcTime Nothing) :: Maybe CachedAuthProfile)
+            savedDsRef <- newIORef ([] :: [DisplaySettings])
+            savedPrefsRef <- newIORef ([] :: [(UserId, UserExtensionPrefs)])
+            reloadedPrefsRef <- newIORef (Nothing :: Maybe UserExtensionPrefs)
+            flushedCursorsRef <- newIORef ([] :: [DocumentCursorPosition])
+            batchCursorsRef <- newIORef ([] :: [[DocumentCursorPosition]])
+            failCursorPutRef <- newIORef False
+            let defaultServerPrefsV5 :: Prefs.UserPreferencesResponse
+                defaultServerPrefsV5 = Prefs.UserPreferencesResponse
+                    { Prefs.version     = 5
+                    , Prefs.updatedAt   = Just sampleLaterUtcTime
+                    , Prefs.preferences = Prefs.UserPreferencesPayload
+                        { Prefs.display           = Just (Prefs.defaultSyncedDisplaySettings
+                            { Prefs.theme      = Prefs.SyncedThemeDark
+                            , Prefs.fontFamily = Prefs.SyncedFontSerif
+                            })
+                        , Prefs.enabledExtensions = []
+                        , Prefs.extensionParams   = Map.empty
+                        , Prefs.customShortcuts   = Map.empty
+                        , Prefs.keyboardMacros    = Just (encodeMacroStoreValue (defaultMacroStore { lastRepeatCount = 7 }))
+                        , Prefs.writingGoals      = Map.empty
+                        }
+                    }
+            serverPrefsRespRef <- newIORef defaultServerPrefsV5
+            (baseEnv, reqRef, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodPut, "/api/auth/preferences") ->
+                        case req.body >>= Aeson.decodeStrict' of
+                            Just (putReq :: Prefs.UpdateUserPreferencesRequest) ->
+                                pure $ Right $ mkHttpResponse 200 $ encodeStrict $ Prefs.UserPreferencesResponse
+                                    { Prefs.version     = maybe 1 (+ 1) putReq.baseVersion
+                                    , Prefs.updatedAt   = Just sampleLaterUtcTime
+                                    , Prefs.preferences = putReq.preferences
+                                    }
+                            Nothing -> pure (Right (mkHttpResponse 400 "{}"))
+                    (MethodGet, "/api/auth/preferences") -> do
+                        resp <- readIORef serverPrefsRespRef
+                        pure (Right (mkHttpResponse 200 (encodeStrict resp)))
+                    (MethodGet, "/api/auth/preferences/cursors") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (Prefs.CursorPositionsResponse []))))
+                    (MethodPut, "/api/auth/preferences/cursors") -> do
+                        shouldFail <- readIORef failCursorPutRef
+                        if shouldFail
+                            then pure (Right (mkHttpResponse 500 "{}"))
+                            else pure (Right (mkHttpResponse 200 (encodeStrict (Prefs.BatchUpsertCursorsResponse 1 0))))
+                    _ -> pure (Right (mkHttpResponse 200 "{}"))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { getCurrentUtcTime = pure (addUTCTime 600 sampleUtcTime)
+                    , offlineStore = baseEnv.offlineStore
+                        { loadCachedAuthProfile  = Right <$> readIORef cachedProfileRef
+                        , saveDisplaySettings    = \ ds -> modifyIORef' savedDsRef (<> [ds])
+                        , putUserExtensionPrefs  = \ u p -> modifyIORef' savedPrefsRef (<> [(u, p)])
+                        , loadUserExtensionPrefs = \ _ -> Right <$> readIORef reloadedPrefsRef
+                        , flushCursorPosition    = \ p -> modifyIORef' flushedCursorsRef (<> [p])
+                        , putCursorPositions     = \ ps -> modifyIORef' batchCursorsRef (<> [ps])
+                        }
+                    }
+                userADisplay :: DisplaySettings
+                userADisplay = defaultDisplaySettings
+                    { theme                 = ThemeDark
+                    , fontFamily            = FontFamilySerif
+                    , mobileToolbarPosition = ToolbarBottomRight
+                    , splitRatioPercent     = 70
+                    }
+                guestBaselineDs :: DisplaySettings
+                guestBaselineDs = defaultDisplaySettings { theme = ThemeLight, fontFamily = FontFamilyMono }
+                bootCheckingWithUserA :: ClientState
+                bootCheckingWithUserA = (initialClientState bundledExtensions)
+                    { authState            = AuthChecking
+                    , authSessionSeq       = 1
+                    , displaySettings      = userADisplay
+                    , guestDisplaySettings = guestBaselineDs
+                    }
+            (stBoot401, _) <- runActionQueue env
+                [ AuthSessionChecked 1 (Left (ClientApiError 401 (ApiError ErrUnauthorized "Expired" Nothing))) ]
+                bootCheckingWithUserA
+            stBoot401.displaySettings.theme `shouldBe` ThemeLight
+            stBoot401.displaySettings.fontFamily `shouldBe` FontFamilyMono
+            stBoot401.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            stBoot401.displaySettings.splitRatioPercent `shouldBe` 70
+
+            -- 3. Guest with no cached profile retains guest display on 401 AND does NOT auto-upload guest theme to brand-new v0 User B
+            writeIORef cachedProfileRef Nothing
+            writeIORef reqRef []
+            let guestDarkDs :: DisplaySettings
+                guestDarkDs = defaultDisplaySettings { theme = ThemeDark }
+                bootGuest :: ClientState
+                bootGuest = (initialClientState bundledExtensions)
+                    { authState            = AuthChecking
+                    , authSessionSeq       = 1
+                    , displaySettings      = guestDarkDs
+                    , guestDisplaySettings = guestDarkDs
+                    }
+            (stGuest401, _) <- runActionQueue env
+                [ AuthSessionChecked 1 (Left (ClientApiError 401 (ApiError ErrUnauthorized "Unauth" Nothing))) ]
+                bootGuest
+            stGuest401.displaySettings.theme `shouldBe` ThemeDark
+            let stUserBFromGuest :: ClientState
+                stUserBFromGuest = (mkAuthenticatedStateFor sessionBob)
+                    { displaySettings      = guestDarkDs
+                    , guestDisplaySettings = guestDarkDs
+                    , prefsLocalLoaded     = True
+                    }
+            (stUserBV0, _) <- runActionQueue env
+                [ ServerUserPreferencesLoaded 1 uidBob (Right (Prefs.UserPreferencesResponse 0 Nothing Prefs.emptyUserPreferencesPayload)) ]
+                stUserBFromGuest
+            stUserBV0.prefsVersion `shouldBe` 0
+            stUserBV0.prefsDirty `shouldBe` False
+            reqsGuestV0 <- readIORef reqRef
+            any (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") reqsGuestV0 `shouldBe` False
+
+            -- 4. Boot AuthSessionChecked with different user (User A cached -> brand-new v0 User B session) scrubs User A display and NEVER uploads User A's display to User B
+            writeIORef cachedProfileRef (Just (CachedAuthProfile sessionAlice.user sampleUtcTime Nothing))
+            writeIORef serverPrefsRespRef (Prefs.UserPreferencesResponse 0 Nothing Prefs.emptyUserPreferencesPayload)
+            writeIORef reqRef []
+            (stBootSwap, _) <- runActionQueue env
+                [ AuthSessionChecked 1 (Right sessionBob) ]
+                bootCheckingWithUserA
+            stBootSwap.displaySettings.theme `shouldBe` ThemeLight
+            stBootSwap.displaySettings.fontFamily `shouldBe` FontFamilyMono
+            stBootSwap.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            swapReqs <- readIORef reqRef
+            any (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") swapReqs `shouldBe` False
+            writeIORef serverPrefsRespRef defaultServerPrefsV5
+
+            -- 5. Mid-session 401, other-tab mismatch, and expired offline auth all scrub synced display to guest baseline
+            let stAuthUserA :: ClientState
+                stAuthUserA = (mkAuthenticatedStateFor sessionAlice)
+                    { displaySettings      = userADisplay
+                    , guestDisplaySettings = guestBaselineDs
+                    }
+            (stMid401, _) <- runActionQueue env
+                [ DocumentsLoaded 1 0 (Left (ClientApiError 401 (ApiError ErrUnauthorized "Expired" Nothing))) ]
+                stAuthUserA
+            stMid401.displaySettings.theme `shouldBe` ThemeLight
+            stMid401.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+
+            (stMismatch, _) <- runActionQueue env
+                [ TabEventReceived (TabAuthStateChanged (Just uidBob)) ]
+                stAuthUserA
+            stMismatch.displaySettings.theme `shouldBe` ThemeLight
+            stMismatch.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+
+            let expiredCap :: CachedAuthProfile
+                expiredCap = CachedAuthProfile sessionAlice.user sampleUtcTime (Just sampleUtcTime)
+            (stExpiredOff, _) <- runActionQueue env
+                [ OfflineAuthProfileLoaded 1 sampleLaterUtcTime (Right (Just expiredCap)) ]
+                bootCheckingWithUserA
+            stExpiredOff.displaySettings.theme `shouldBe` ThemeLight
+            stExpiredOff.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+
+            -- 6. Pre-local-load mutation (prefsLocalLoading == True) does NOT wipe IndexedDB; merges on UserExtensionPrefsLoaded
+            writeIORef savedPrefsRef []
+            let stBootLoading :: ClientState
+                stBootLoading = (mkAuthenticatedStateFor sessionAlice)
+                    { prefsLocalLoading = True
+                    , prefsLocalLoaded  = False
+                    , networkStatus     = NetworkOffline
+                    }
+                preBootMutSeq :: Int
+                preBootMutSeq = stBootLoading.userPrefsMutationSeq
+            (stMutDuringBoot, _) <- runActionQueue env [SetThemeMode ThemeDark] stBootLoading
+            stMutDuringBoot.prefsDirty `shouldBe` True
+            -- Must NOT have written uninitialized defaults to IndexedDB while prefsLocalLoading == True
+            readIORef savedPrefsRef `shouldReturn` []
+            let existingIdbPrefs :: UserExtensionPrefs
+                existingIdbPrefs = UserExtensionPrefs
+                    { enabledIds        = Set.singleton (ExtensionId "ruby-tools")
+                    , commandParams     = Map.empty
+                    , customShortcuts   = Map.singleton (TargetBuiltin ScBold) (OverrideChord (KeyChord True False True (KeyLetter 'B')))
+                    , keyboardMacros    = upsertRecordedMacro quickSlotId "クイック" [MacroInsertText "keep-me"] defaultMacroStore
+                    , writingGoals      = Map.fromList [(docA.id, 3500), (localDoc.id, 999)]
+                    , syncedDisplay     = Just (Prefs.defaultSyncedDisplaySettings { Prefs.fontFamily = Prefs.SyncedFontSerif })
+                    , prefsVersion      = 3
+                    , prefsDirty        = False
+                    , lastSyncedPayload = Nothing
+                    }
+            (stAfterBootMerge, _) <- runActionQueue env
+                [ UserExtensionPrefsLoaded 1 preBootMutSeq uidAlice (Right (Just existingIdbPrefs)) ]
+                stMutDuringBoot
+            stAfterBootMerge.prefsLocalLoaded `shouldBe` True
+            stAfterBootMerge.prefsLocalLoading `shouldBe` False
+            stAfterBootMerge.prefsVersion `shouldBe` 3
+            -- User's Dark toggle AND all existing IndexedDB shortcuts/macros/goals/local-goals/fontFamily preserved!
+            stAfterBootMerge.displaySettings.theme `shouldBe` ThemeDark
+            stAfterBootMerge.displaySettings.fontFamily `shouldBe` FontFamilySerif
+            Map.member (TargetBuiltin ScBold) stAfterBootMerge.customShortcuts `shouldBe` True
+            Map.lookup docA.id stAfterBootMerge.writingGoals `shouldBe` Just 3500
+            Map.lookup localDoc.id stAfterBootMerge.writingGoals `shouldBe` Just 999
+            fmap (.steps) (findMacroSlot quickSlotId stAfterBootMerge.macroStore) `shouldBe` Just [MacroInsertText "keep-me"]
+            savedBoot <- readIORef savedPrefsRef
+            length savedBoot `shouldBe` 1
+
+            -- 7. Pre-server-load partial mutation (writing goal OR 1 display field) preserves untouched server v5 fields!
+            writeIORef reqRef []
+            let stPreSrv :: ClientState
+                stPreSrv = applyDocumentCreated jaMessages (Right docA) ((mkAuthenticatedStateFor sessionAlice)
+                    { prefsLocalLoaded  = False
+                    , prefsServerLoaded = False
+                    , networkStatus     = NetworkOffline
+                    })
+            (stPreSrvLoaded, _) <- runActionQueue env
+                [ UserExtensionPrefsLoaded 1 stPreSrv.userPrefsMutationSeq uidAlice (Right Nothing)
+                , SetWritingGoalPreset 2000
+                , SetThemeMode ThemeLight
+                ]
+                stPreSrv
+            let srvV5Resp :: Prefs.UserPreferencesResponse
+                srvV5Resp = Prefs.UserPreferencesResponse
+                    { Prefs.version     = 5
+                    , Prefs.updatedAt   = Just sampleLaterUtcTime
+                    , Prefs.preferences = Prefs.UserPreferencesPayload
+                        { Prefs.display           = Just (Prefs.defaultSyncedDisplaySettings
+                            { Prefs.theme      = Prefs.SyncedThemeDark
+                            , Prefs.fontFamily = Prefs.SyncedFontSerif
+                            })
+                        , Prefs.enabledExtensions = []
+                        , Prefs.extensionParams   = Map.empty
+                        , Prefs.customShortcuts   = Map.empty
+                        , Prefs.keyboardMacros    = Just (encodeMacroStoreValue (defaultMacroStore { lastRepeatCount = 7 }))
+                        , Prefs.writingGoals      = Map.empty
+                        }
+                    }
+            (stPreSrvMerged, _) <- runActionQueue env
+                [ ServerUserPreferencesLoaded 1 uidAlice (Right srvV5Resp) ]
+                (stPreSrvLoaded { networkStatus = NetworkOnline })
+            stPreSrvMerged.prefsVersion `shouldBe` 6
+            -- Local edits win (theme=Light, goal=2000) while untouched server fields survive (fontFamily=Serif, enabledExtensions=[], lastRepeatCount=7)
+            stPreSrvMerged.displaySettings.theme `shouldBe` ThemeLight
+            stPreSrvMerged.displaySettings.fontFamily `shouldBe` FontFamilySerif
+            stPreSrvMerged.enabledExtensions `shouldBe` Set.empty
+            stPreSrvMerged.macroStore.lastRepeatCount `shouldBe` 7
+            Map.lookup docA.id stPreSrvMerged.writingGoals `shouldBe` Just 2000
+
+            -- 8. Late ClientPreferencesLoaded preserves already-loaded synced display while adopting device-local fields
+            let lateLocalDs :: DisplaySettings
+                lateLocalDs = defaultDisplaySettings
+                    { theme                 = ThemeSystem
+                    , mobileToolbarPosition = ToolbarBottomLeft
+                    }
+            (stAfterLateCli, _) <- runActionQueue env [ClientPreferencesLoaded 540 lateLocalDs] stPreSrvMerged
+            stAfterLateCli.displaySettings.theme `shouldBe` ThemeLight
+            stAfterLateCli.displaySettings.fontFamily `shouldBe` FontFamilySerif
+            stAfterLateCli.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomLeft
+
+            -- 9. Multi-tab TabUserPrefsUpdated converges PrefsSyncPending -> PrefsSyncSynced and ignores reload during in-flight push
+            let tab2Synced :: UserExtensionPrefs
+                tab2Synced = defaultUserExtensionPrefs
+                    { enabledIds   = Set.singleton (ExtensionId "ruby-tools")
+                    , prefsVersion = 4
+                    , prefsDirty   = False
+                    }
+            writeIORef reloadedPrefsRef (Just tab2Synced)
+            let stTab2Pending :: ClientState
+                stTab2Pending = (mkAuthenticatedStateFor sessionAlice)
+                    { prefsLocalLoaded = True
+                    , prefsSyncStatus  = PrefsSyncPending
+                    }
+            (stTab2Converged, _) <- runActionQueue env [TabEventReceived (TabUserPrefsUpdated uidAlice)] stTab2Pending
+            stTab2Converged.prefsVersion `shouldBe` 4
+            stTab2Converged.prefsSyncStatus `shouldBe` PrefsSyncSynced 4 Nothing
+
+            -- While prefsPushInFlight == True, TabUserPrefsUpdated must NOT overwrite in-flight state
+            let stTab2InFlight :: ClientState
+                stTab2InFlight = stTab2Pending { prefsPushInFlight = True }
+            (stTab2Protected, _) <- runActionQueue env [TabEventReceived (TabUserPrefsUpdated uidAlice)] stTab2InFlight
+            stTab2Protected.prefsVersion `shouldBe` 0
+            stTab2Protected.prefsSyncStatus `shouldBe` PrefsSyncPending
+
+            -- 10. Re-enabling SetSyncDisplaySettings True reconciles server display even when prefsDirty or prefsPushInFlight (including coalesced PUT #2)
+            writeIORef reqRef []
+            let stOptOutDirtyIdle :: ClientState
+                stOptOutDirtyIdle = (mkAuthenticatedStateFor sessionAlice)
+                    { prefsLocalLoaded       = True
+                    , prefsServerLoaded      = True
+                    , prefsVersion           = 4
+                    , prefsDirty             = True
+                    , prefsLastSyncedPayload = Just defaultServerPrefsV5.preferences
+                    , displaySettings        = defaultDisplaySettings { syncDisplaySettings = False, theme = ThemeLight }
+                    }
+            (stOptInDirtyDone, _) <- runActionQueue env [SetSyncDisplaySettings True] stOptOutDirtyIdle
+            stOptInDirtyDone.displaySettings.theme `shouldBe` ThemeDark
+            stOptInDirtyDone.displaySettings.fontFamily `shouldBe` FontFamilySerif
+
+            writeIORef reqRef []
+            let stOptOutInFlight :: ClientState
+                stOptOutInFlight = (mkAuthenticatedStateFor sessionAlice)
+                    { prefsLocalLoaded       = True
+                    , prefsServerLoaded      = True
+                    , prefsVersion           = 4
+                    , prefsDirty             = True
+                    , prefsPushInFlight      = True
+                    , prefsLastSyncedPayload = Just defaultServerPrefsV5.preferences
+                    , displaySettings        = defaultDisplaySettings { syncDisplaySettings = False, theme = ThemeLight }
+                    }
+                sentMutSeq1 :: Int
+                sentMutSeq1 = stOptOutInFlight.userPrefsMutationSeq
+            -- Simulate concurrent non-display edit + re-enabling display sync while PUT #1 is in flight
+            (stOptInCoalesced, _) <- runActionQueue env
+                [ ToggleExtensionEnabled (ExtensionId "text-transform")
+                , SetSyncDisplaySettings True
+                ]
+                stOptOutInFlight
+            stOptInCoalesced.prefsNeedPullAfterPush `shouldBe` True
+            -- Deliver PUT #1 completion -> launches coalesced PUT #2 (preserving server Dark display!), then deferred GET pull adopts Dark/Serif!
+            (stOptInDone, _) <- runActionQueue env
+                [ ServerUserPreferencesSaved 1 sentMutSeq1 uidAlice
+                    (Right (Prefs.UserPreferencesResponse 5 (Just sampleLaterUtcTime) defaultServerPrefsV5.preferences))
+                ]
+                stOptInCoalesced
+            stOptInDone.prefsNeedPullAfterPush `shouldBe` False
+            stOptInDone.displaySettings.theme `shouldBe` ThemeDark
+            stOptInDone.displaySettings.fontFamily `shouldBe` FontFamilySerif
+            optInPutReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") <$> readIORef reqRef
+            length optInPutReqs `shouldBe` 1
+            case optInPutReqs of
+                [put2] -> case put2.body >>= Aeson.decodeStrict' of
+                    Just (decodedPut2 :: Prefs.UpdateUserPreferencesRequest) ->
+                        fmap (.theme) decodedPut2.preferences.display `shouldBe` Just Prefs.SyncedThemeDark
+                    Nothing -> expectationFailure "Expected UpdateUserPreferencesRequest body on coalesced PUT #2"
+                _ -> expectationFailure "Expected exactly 1 coalesced preferences PUT"
+
+            -- 11. Cursor LWW offline move timestamp fidelity (10:00 move flushed at 10:10 sends 10:00, NOT 10:10!)
+            writeIORef reqRef []
+            writeIORef flushedCursorsRef []
+            let docALong :: Document
+                docALong = withDocBody (DocumentBody "0123456789abcdefghijklmnopqrstuvwxyz") docA
+                stCurOffline :: ClientState
+                stCurOffline = applyDocumentCreated jaMessages (Right docALong) ((mkAuthenticatedStateFor sessionAlice)
+                    { networkStatus = NetworkOffline
+                    })
+            (stMoved1000, _) <- runActionQueue env
+                [ EditorEventReceived (EvtCursorPositionChanged (toText docALong.id) 15 90 False (Just sampleUtcTime)) ]
+                stCurOffline
+            (stReconnFlush, _) <- runActionQueue env [TabBecameHidden] (stMoved1000 { networkStatus = NetworkOnline })
+            Set.null stReconnFlush.dirtyCursorDocIds `shouldBe` True
+            -- TabBecameHidden must NOT call flushSelectedCursorPosition (avoids overwriting live JS capture or bumping untouched docs)
+            readIORef flushedCursorsRef `shouldReturn` []
+            curPutReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences/cursors") <$> readIORef reqRef
+            case curPutReqs of
+                [cReq] -> case cReq.body >>= Aeson.decodeStrict' of
+                    Just (batch :: Prefs.BatchUpsertCursorsRequest) ->
+                        map (.updatedAt) batch.cursors `shouldBe` [sampleUtcTime]
+                    Nothing -> expectationFailure "Expected BatchUpsertCursorsRequest JSON"
+                other -> expectationFailure ("Expected 1 cursor PUT, got " <> show (length other))
+
+            -- 12. TabBecameHidden skips preference auto-push when prefsSyncStatus is PrefsSyncError
+            writeIORef reqRef []
+            let stPrefsErr :: ClientState
+                stPrefsErr = (mkAuthenticatedStateFor sessionAlice)
+                    { prefsLocalLoaded  = True
+                    , prefsServerLoaded = True
+                    , prefsDirty        = True
+                    , prefsSyncStatus   = PrefsSyncError "413 payload too large"
+                    }
+            _ <- runActionQueue env [TabBecameHidden] stPrefsErr
+            errReqs <- readIORef reqRef
+            any (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") errReqs `shouldBe` False
+
+            -- 13. Cursor batch draining (>50 dirty docs), failed PUT retry preservation, concurrent move re-flush, local-* promotion, permanent delete cleanup
+            manyIds <- mapM (\ i -> expectRight (mkDocumentId ("doc-m54-batch-" <> Txt.pack (show i)))) ([1 .. 55] :: [Int])
+            let manyPositions :: Map.Map DocumentId DocumentCursorPosition
+                manyPositions = Map.fromList
+                    [ (did, DocumentCursorPosition uidAlice did i (i * 10) (addUTCTime (fromIntegral i) sampleUtcTime))
+                    | (i, did) <- zip [1 ..] manyIds
+                    ]
+                stManyDirty :: ClientState
+                stManyDirty = (mkAuthenticatedStateFor sessionAlice)
+                    { cursorPositions   = manyPositions
+                    , dirtyCursorDocIds = Set.fromList manyIds
+                    }
+            -- Failed PUT preserves dirtyCursorDocIds for later retry
+            writeIORef failCursorPutRef True
+            (stFailedBatch, _) <- runActionQueue env [TabBecameHidden] stManyDirty
+            Set.size stFailedBatch.dirtyCursorDocIds `shouldBe` 55
+            stFailedBatch.cursorPushInFlight `shouldBe` False
+
+            -- Successful PUT drains 55 dirty docs in 2 batches (50 + 5)
+            writeIORef failCursorPutRef False
+            writeIORef reqRef []
+            (stDrainedBatch, _) <- runActionQueue env [TabBecameHidden] stFailedBatch
+            Set.null stDrainedBatch.dirtyCursorDocIds `shouldBe` True
+            batchPutReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences/cursors") <$> readIORef reqRef
+            length batchPutReqs `shouldBe` 2
+
+            -- Concurrent cursor move while PUT is in flight triggers follow-up PUT
+            writeIORef reqRef []
+            let stCurStart :: ClientState
+                stCurStart = applyDocumentCreated jaMessages (Right docALong) (mkAuthenticatedStateFor sessionAlice)
+            (stCurM1, _) <- runActionQueue env
+                [ EditorEventReceived (EvtCursorPositionChanged (toText docALong.id) 5 10 False (Just sampleUtcTime)) ]
+                stCurStart
+            (stCurInFlight, emittedCur1) <- runUpdateStep env TabBecameHidden stCurM1
+            stCurInFlight.cursorPushInFlight `shouldBe` True
+            (stCurM2, _) <- runActionQueue env
+                [ EditorEventReceived (EvtCursorPositionChanged (toText docALong.id) 20 80 False (Just sampleLaterUtcTime)) ]
+                stCurInFlight
+            (stCurFinal, _) <- runActionQueue env emittedCur1 stCurM2
+            Set.null stCurFinal.dirtyCursorDocIds `shouldBe` True
+            reFlushReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences/cursors") <$> readIORef reqRef
+            length reFlushReqs `shouldBe` 2
+
+            -- local-* promotion via DocumentSaved promotes cursor into dirtyCursorDocIds and flushes to server; permanent delete cleans sets
+            writeIORef reqRef []
+            let stLocSavedBase :: ClientState
+                stLocSavedBase = (applyDocumentCreated jaMessages (Right localDoc) (mkAuthenticatedStateFor sessionAlice))
+                    { cursorPositions        = Map.singleton localDoc.id (DocumentCursorPosition uidAlice localDoc.id 3 40 sampleUtcTime)
+                    , cursorTouchedInSession = Set.singleton localDoc.id
+                    , savingDocument         = Just (localDoc.id, draftFromDocument localDoc)
+                    }
+            (stLocPromoted, _) <- runActionQueue env [DocumentSaved 1 localDoc.id (Right promotedDoc)] stLocSavedBase
+            Set.member promotedDoc.id stLocPromoted.cursorTouchedInSession `shouldBe` True
+            Set.null stLocPromoted.dirtyCursorDocIds `shouldBe` True
+            promoReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences/cursors") <$> readIORef reqRef
+            length promoReqs `shouldBe` 1
+
+            let stBeforePermDel :: ClientState
+                stBeforePermDel = stLocPromoted { dirtyCursorDocIds = Set.singleton promotedDoc.id }
+            (stAfterPermDel, _) <- runActionQueue env [DocumentPermanentlyDeleted 1 promotedDoc.id (Right ())] stBeforePermDel
+            Set.member promotedDoc.id stAfterPermDel.dirtyCursorDocIds `shouldBe` False
+            Set.member promotedDoc.id stAfterPermDel.cursorTouchedInSession `shouldBe` False
+
+            -- ServerCursorPositionsLoaded persists updates via single batch putCursorPositions call
+            writeIORef batchCursorsRef []
+            _ <- runActionQueue env
+                [ ServerCursorPositionsLoaded 1 uidAlice (Right (Prefs.CursorPositionsResponse [dupNewer])) ]
+                (mkAuthenticatedStateFor sessionAlice)
+            batchWrites <- readIORef batchCursorsRef
+            length batchWrites `shouldBe` 1
+            map (map (.cursorOffset)) batchWrites `shouldBe` [[80]]
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

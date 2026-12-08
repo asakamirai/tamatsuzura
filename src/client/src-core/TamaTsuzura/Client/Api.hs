@@ -44,6 +44,10 @@ module TamaTsuzura.Client.Api
     , buildUpdateProfileRequest
     , buildChangePasswordRequest
     , buildRevokeAllSessionsRequest
+    , buildGetUserPreferencesRequest
+    , buildUpdateUserPreferencesRequest
+    , buildListUserCursorPositionsRequest
+    , buildUpsertUserCursorPositionsRequest
     , buildListDocumentsRequest
     , buildCreateDocumentRequest
     , buildCreateDocumentRequestWithKey
@@ -72,6 +76,10 @@ module TamaTsuzura.Client.Api
     , updateUserProfile
     , changeUserPassword
     , revokeAllSessions
+    , fetchUserPreferences
+    , updateUserPreferences
+    , fetchUserCursorPositions
+    , upsertUserCursorPositions
       -- * 文書 REST API クライアント操作
     , fetchHealth
     , fetchSystemVersion
@@ -145,6 +153,13 @@ import           TamaTsuzura.Common.Auth
     , validateRegisterRequest
     )
 import           TamaTsuzura.Common.Document   (Document, DocumentId, DocumentSummary, RevisionNumber, mkDocumentId)
+import           TamaTsuzura.Common.Preferences
+    ( BatchUpsertCursorsRequest
+    , BatchUpsertCursorsResponse
+    , CursorPositionsResponse
+    , UpdateUserPreferencesRequest
+    , UserPreferencesResponse
+    )
 import           TamaTsuzura.Common.Revision
     ( RestoreRevisionRequest
     , RevisionCompareResponse
@@ -573,6 +588,50 @@ buildRevokeAllSessionsRequest base csrf = HttpRequest
     , body    = Nothing
     }
 
+-- | @GET /api/auth/preferences@ のリクエストを構築する。
+buildGetUserPreferencesRequest :: ApiBaseUrl -> HttpRequest
+buildGetUserPreferencesRequest base = HttpRequest
+    { method  = MethodGet
+    , url     = endpointUrl base "/api/auth/preferences"
+    , headers = acceptJsonHeaders
+    , body    = Nothing
+    }
+
+-- | @PUT /api/auth/preferences@ のリクエストを CSRF ヘッダ付きで構築する。
+buildUpdateUserPreferencesRequest ::
+       ApiBaseUrl
+    -> CsrfToken
+    -> UpdateUserPreferencesRequest
+    -> HttpRequest
+buildUpdateUserPreferencesRequest base csrf req = HttpRequest
+    { method  = MethodPut
+    , url     = endpointUrl base "/api/auth/preferences"
+    , headers = withCsrfHeader csrf jsonBodyHeaders
+    , body    = Just (encodeJsonBody req)
+    }
+
+-- | @GET /api/auth/preferences/cursors@ のリクエストを構築する。
+buildListUserCursorPositionsRequest :: ApiBaseUrl -> HttpRequest
+buildListUserCursorPositionsRequest base = HttpRequest
+    { method  = MethodGet
+    , url     = endpointUrl base "/api/auth/preferences/cursors"
+    , headers = acceptJsonHeaders
+    , body    = Nothing
+    }
+
+-- | @PUT /api/auth/preferences/cursors@ のリクエストを CSRF ヘッダ付きで構築する。
+buildUpsertUserCursorPositionsRequest ::
+       ApiBaseUrl
+    -> CsrfToken
+    -> BatchUpsertCursorsRequest
+    -> HttpRequest
+buildUpsertUserCursorPositionsRequest base csrf req = HttpRequest
+    { method  = MethodPut
+    , url     = endpointUrl base "/api/auth/preferences/cursors"
+    , headers = withCsrfHeader csrf jsonBodyHeaders
+    , body    = Just (encodeJsonBody req)
+    }
+
 -- | @GET /api/documents@ のリクエストを構築する。
 buildListDocumentsRequest :: ApiBaseUrl -> DocumentListQuery -> HttpRequest
 buildListDocumentsRequest base query = HttpRequest
@@ -846,6 +905,34 @@ changeUserPassword client csrf req =
 revokeAllSessions :: ApiClient -> CsrfToken -> IO (Either ApiClientError RevokeSessionsResponse)
 revokeAllSessions client csrf =
     executeRequest client (buildRevokeAllSessionsRequest client.baseUrl csrf) (parseJsonResponse 200)
+
+-- | サーバ同期済みユーザー設定 (@GET /api/auth/preferences@) を取得する。
+fetchUserPreferences :: ApiClient -> IO (Either ApiClientError UserPreferencesResponse)
+fetchUserPreferences client =
+    executeRequest client (buildGetUserPreferencesRequest client.baseUrl) (parseJsonResponse 200)
+
+-- | ユーザー設定を楽観ロック付きでサーバへ保存 (@PUT /api/auth/preferences@) する。
+updateUserPreferences ::
+       ApiClient
+    -> CsrfToken
+    -> UpdateUserPreferencesRequest
+    -> IO (Either ApiClientError UserPreferencesResponse)
+updateUserPreferences client csrf req =
+    executeRequest client (buildUpdateUserPreferencesRequest client.baseUrl csrf req) (parseJsonResponse 200)
+
+-- | サーバ同期済みカーソル位置一覧 (@GET /api/auth/preferences/cursors@) を取得する。
+fetchUserCursorPositions :: ApiClient -> IO (Either ApiClientError CursorPositionsResponse)
+fetchUserCursorPositions client =
+    executeRequest client (buildListUserCursorPositionsRequest client.baseUrl) (parseJsonResponse 200)
+
+-- | 文書別カーソル位置バッチを LWW 方式でサーバへ保存 (@PUT /api/auth/preferences/cursors@) する。
+upsertUserCursorPositions ::
+       ApiClient
+    -> CsrfToken
+    -> BatchUpsertCursorsRequest
+    -> IO (Either ApiClientError BatchUpsertCursorsResponse)
+upsertUserCursorPositions client csrf req =
+    executeRequest client (buildUpsertUserCursorPositionsRequest client.baseUrl csrf req) (parseJsonResponse 200)
 
 -- | ヘルスチェック (@GET /api/health@) を実行する。
 fetchHealth :: ApiClient -> IO (Either ApiClientError HealthStatus)

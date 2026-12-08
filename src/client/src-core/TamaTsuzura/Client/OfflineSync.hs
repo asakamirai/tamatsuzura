@@ -36,15 +36,24 @@ module TamaTsuzura.Client.OfflineSync
     , MobileToolbarPosition(..)
     , DisplaySettings(..)
     , defaultDisplaySettings
+    , extractSyncedDisplaySettings
+    , applySyncedDisplaySettings
+    , resetSyncedDisplayToBaseline
     , minSplitRatioPercent
     , maxSplitRatioPercent
     , defaultSplitRatioPercent
     , clampSplitRatioPercent
     , UserExtensionPrefs(..)
+    , defaultUserExtensionPrefs
+    , userExtensionPrefsToServerPayload
+    , serverPayloadToUserExtensionPrefs
     , sanitizeWritingGoalsMap
     , upsertWritingGoal
     , renameWritingGoalInMap
     , DocumentCursorPosition(..)
+    , toSyncedCursorPosition
+    , fromSyncedCursorPosition
+    , mergeServerCursorPositions
     , maxStoredCursorPositions
     , normalizeScrollTop
     , clampCursorOffsetToBody
@@ -58,6 +67,7 @@ module TamaTsuzura.Client.OfflineSync
     , encodeUserExtensionPrefsJson
     , decodeUserExtensionPrefsJson
     , encodeDocumentCursorPositionJson
+    , encodeDocumentCursorPositionListJson
     , decodeDocumentCursorPositionListJson
     , encodeCachedAuthProfileJson
     , decodeCachedAuthProfileJson
@@ -106,6 +116,7 @@ module TamaTsuzura.Client.OfflineSync
     , networkStatusSub
     , tabSyncEventsSub
     , tabVisibleSub
+    , tabHiddenSub
     , viewportNarrowSub
     , viewportCompactSub
     , coarsePointerSub
@@ -135,7 +146,7 @@ import           Data.Time.Clock.POSIX         (utcTimeToPOSIXSeconds)
 import           Miso.Effect                   (Sub)
 import           TamaTsuzura.Client.Api          (ApiClientError(..))
 import           TamaTsuzura.Client.EditorBridge (maxStoredWritingGoals, sanitizeWritingGoal)
-import           TamaTsuzura.Client.Macro        (MacroStore, encodeMacroStoreValue, parseMacroStoreValue)
+import           TamaTsuzura.Client.Macro        (MacroStore, defaultMacroStore, encodeMacroStoreValue, parseMacroStoreValue)
 import           TamaTsuzura.Client.Shortcuts
     ( CustomShortcutMap
     , ShortcutOverride(..)
@@ -175,6 +186,19 @@ import           TamaTsuzura.Common.Document
     , mkDocumentTitle
     , toDocumentSummary
     , validateDocumentBody
+    )
+import           TamaTsuzura.Common.Preferences
+    ( SyncedContentWidth(..)
+    , SyncedCursorPosition(..)
+    , SyncedDisplaySettings(..)
+    , SyncedFontFamily(..)
+    , SyncedFontSize(..)
+    , SyncedLineHeight(..)
+    , SyncedThemeMode(..)
+    , SyncedWritingDirection(..)
+    , UserPreferencesPayload(..)
+    , maxCursorOffsetValue
+    , maxScrollTopValue
     )
 import           TamaTsuzura.Common.Text       (ToText(..))
 import           TamaTsuzura.Common.Validation (ValidationError, maxDocumentTitleLength)
@@ -871,9 +895,11 @@ data DisplaySettings = DisplaySettings
       -- ^ 分割表示時のエディタ↔プレビュー双方向スクロール同期を有効にするか (既定 'True')
     , previewWritingDirection :: !PreviewWritingDirection
       -- ^ Markdown プレビューの書字方向 (横書き / 縦書き、既定 'WritingHorizontal')
+    , syncDisplaySettings     :: !Bool
+      -- ^ 端末共通の表示設定 (11 項目) をマルチ端末間でサーバ同期するか (端末固有オプトアウト設定、既定 'True')
     } deriving (Eq, Show)
 
--- | 既定の表示設定 (システム追従・標準文字サイズ・等幅・標準行間・全幅・行番号表示・折り返しON・タイプライターOFF・自動レイアウト密度・補助バー展開・拡張クイックバー自動・操作バー上部・不可視文字非表示・サイドバー展開・分割比率 50%・スクロール同期ON・横書きプレビュー)。
+-- | 既定の表示設定 (システム追従・標準文字サイズ・等幅・標準行間・全幅・行番号表示・折り返しON・タイプライターOFF・自動レイアウト密度・補助バー展開・拡張クイックバー自動・操作バー上部・不可視文字非表示・サイドバー展開・分割比率 50%・スクロール同期ON・横書きプレビュー・表示設定同期ON)。
 defaultDisplaySettings :: DisplaySettings
 defaultDisplaySettings = DisplaySettings
     { theme                   = ThemeSystem
@@ -893,7 +919,87 @@ defaultDisplaySettings = DisplaySettings
     , splitRatioPercent       = defaultSplitRatioPercent
     , scrollSyncEnabled       = True
     , previewWritingDirection = WritingHorizontal
+    , syncDisplaySettings     = True
     }
+
+-- | 'DisplaySettings' からマルチ端末同期対象となる端末共通 11 項目を抽出する。
+-- モバイル下部バー配置・レイアウト密度・サイドバー開閉・分割比率等の端末固有 7 項目は含めない。
+extractSyncedDisplaySettings :: DisplaySettings -> SyncedDisplaySettings
+extractSyncedDisplaySettings ds = SyncedDisplaySettings
+    { theme = case ds.theme of
+        ThemeSystem -> SyncedThemeSystem
+        ThemeLight  -> SyncedThemeLight
+        ThemeDark   -> SyncedThemeDark
+    , fontSize = case ds.fontSize of
+        FontSmall  -> SyncedFontSmall
+        FontMedium -> SyncedFontMedium
+        FontLarge  -> SyncedFontLarge
+    , fontFamily = case ds.fontFamily of
+        FontFamilyMono  -> SyncedFontMono
+        FontFamilySans  -> SyncedFontSans
+        FontFamilySerif -> SyncedFontSerif
+    , lineHeight = case ds.lineHeight of
+        LineHeightTight   -> SyncedLineTight
+        LineHeightNormal  -> SyncedLineNormal
+        LineHeightRelaxed -> SyncedLineRelaxed
+    , contentWidth = case ds.contentWidth of
+        ContentWidthFull     -> SyncedWidthFull
+        ContentWidthReadable -> SyncedWidthReadable
+    , showLineNumbers         = ds.showLineNumbers
+    , lineWrapping            = ds.lineWrapping
+    , typewriterScroll        = ds.typewriterScroll
+    , showInvisibles          = ds.showInvisibles
+    , scrollSyncEnabled       = ds.scrollSyncEnabled
+    , previewWritingDirection = case ds.previewWritingDirection of
+        WritingHorizontal -> SyncedWritingHorizontal
+        WritingVertical   -> SyncedWritingVertical
+    }
+
+-- | サーバまたはユーザー別 IndexedDB の端末共通 11 項目 ('SyncedDisplaySettings') を
+-- 現在の 'DisplaySettings' へ適用する。端末固有レイアウト 7 項目は一切変更しない。
+applySyncedDisplaySettings :: SyncedDisplaySettings -> DisplaySettings -> DisplaySettings
+applySyncedDisplaySettings sd ds = DisplaySettings
+    { theme = case sd.theme of
+        SyncedThemeSystem -> ThemeSystem
+        SyncedThemeLight  -> ThemeLight
+        SyncedThemeDark   -> ThemeDark
+    , fontSize = case sd.fontSize of
+        SyncedFontSmall  -> FontSmall
+        SyncedFontMedium -> FontMedium
+        SyncedFontLarge  -> FontLarge
+    , fontFamily = case sd.fontFamily of
+        SyncedFontMono  -> FontFamilyMono
+        SyncedFontSans  -> FontFamilySans
+        SyncedFontSerif -> FontFamilySerif
+    , lineHeight = case sd.lineHeight of
+        SyncedLineTight   -> LineHeightTight
+        SyncedLineNormal  -> LineHeightNormal
+        SyncedLineRelaxed -> LineHeightRelaxed
+    , contentWidth = case sd.contentWidth of
+        SyncedWidthFull     -> ContentWidthFull
+        SyncedWidthReadable -> ContentWidthReadable
+    , showLineNumbers         = sd.showLineNumbers
+    , lineWrapping            = sd.lineWrapping
+    , typewriterScroll        = sd.typewriterScroll
+    , layoutDensity           = ds.layoutDensity
+    , mdHelperCollapsed       = ds.mdHelperCollapsed
+    , extQuickBarMode         = ds.extQuickBarMode
+    , mobileToolbarPosition   = ds.mobileToolbarPosition
+    , showInvisibles          = sd.showInvisibles
+    , sidebarCollapsed        = ds.sidebarCollapsed
+    , splitRatioPercent       = ds.splitRatioPercent
+    , scrollSyncEnabled       = sd.scrollSyncEnabled
+    , previewWritingDirection = case sd.previewWritingDirection of
+        SyncedWritingHorizontal -> WritingHorizontal
+        SyncedWritingVertical   -> WritingVertical
+    , syncDisplaySettings     = ds.syncDisplaySettings
+    }
+
+-- | ログアウト・アカウント切替・401 失効時に、端末固有 7 項目を保持したまま
+-- ユーザー固有の同期済み 11 項目だけを未ログイン時ゲスト基準設定へ安全に復元する。
+resetSyncedDisplayToBaseline :: DisplaySettings -> DisplaySettings -> DisplaySettings
+resetSyncedDisplayToBaseline guestBaseline =
+    applySyncedDisplaySettings (extractSyncedDisplaySettings guestBaseline)
 
 instance ToJSON DisplaySettings where
     toJSON ds = Aeson.object
@@ -914,6 +1020,7 @@ instance ToJSON DisplaySettings where
         , "splitRatioPercent"       Aeson..= clampSplitRatioPercent ds.splitRatioPercent
         , "scrollSyncEnabled"       Aeson..= ds.scrollSyncEnabled
         , "previewWritingDirection" Aeson..= ds.previewWritingDirection
+        , "syncDisplaySettings"     Aeson..= ds.syncDisplaySettings
         ]
 
 instance FromJSON DisplaySettings where
@@ -936,6 +1043,7 @@ instance FromJSON DisplaySettings where
             <*> (clampSplitRatioPercent <$> (obj Aeson..:? "splitRatioPercent" Aeson..!= defaultSplitRatioPercent))
             <*> obj Aeson..:? "scrollSyncEnabled"       Aeson..!= True
             <*> obj Aeson..:? "previewWritingDirection" Aeson..!= WritingHorizontal
+            <*> obj Aeson..:? "syncDisplaySettings"     Aeson..!= True
 
 -- | 'DisplaySettings' を JSON 文字列へエンコードする。
 encodeDisplaySettingsJson :: DisplaySettings -> Text
@@ -947,19 +1055,108 @@ decodeDisplaySettingsJson :: Text -> DisplaySettings
 decodeDisplaySettingsJson rawJson =
     fromRight defaultDisplaySettings (Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson))
 
--- | ユーザー別に永続化する拡張機能・ショートカット・キーボードマクロ・文書別目標文字数設定。
+-- | ユーザー別に永続化する拡張機能・ショートカット・キーボードマクロ・文書別目標文字数・
+-- 端末共通表示設定およびマルチ端末同期メタデータ ('prefsVersion', 'prefsDirty', 'lastSyncedPayload')。
 data UserExtensionPrefs = UserExtensionPrefs
-    { enabledIds      :: !(Set ExtensionId)
+    { enabledIds        :: !(Set ExtensionId)
       -- ^ 有効化された拡張機能 ID 集合
-    , commandParams   :: !(Map (ExtensionId, CommandId) (Map Text Text))
+    , commandParams     :: !(Map (ExtensionId, CommandId) (Map Text Text))
       -- ^ コマンド別パラメータ設定マップ
-    , customShortcuts :: !CustomShortcutMap
+    , customShortcuts   :: !CustomShortcutMap
       -- ^ カスタムショートカット設定マップ (標準 37 操作 + 拡張コマンド)
-    , keyboardMacros  :: !MacroStore
+    , keyboardMacros    :: !MacroStore
       -- ^ 複数スロットのキーボードマクロ設定・手順データ
-    , writingGoals    :: !(Map DocumentId Int)
+    , writingGoals      :: !(Map DocumentId Int)
       -- ^ 文書別の目標文字数マップ (正整数・最大 'maxStoredWritingGoals' 件)
+    , syncedDisplay     :: !(Maybe SyncedDisplaySettings)
+      -- ^ ユーザー別の端末共通表示設定 (11 項目、M54 以前の旧レコードは 'Nothing')
+    , prefsVersion      :: !Int
+      -- ^ サーバ側設定同期の最終確定バージョン (0 は未同期)
+    , prefsDirty        :: !Bool
+      -- ^ サーバ未送信のローカル設定変更があるか
+    , lastSyncedPayload :: !(Maybe UserPreferencesPayload)
+      -- ^ 直近同期確定時の共通祖先ペイロード (409 競合時・オフライン復帰時の 3-way マージ用)
     } deriving (Eq, Show)
+
+-- | 空の既定 'UserExtensionPrefs'。
+defaultUserExtensionPrefs :: UserExtensionPrefs
+defaultUserExtensionPrefs = UserExtensionPrefs
+    { enabledIds        = Set.empty
+    , commandParams     = Map.empty
+    , customShortcuts   = Map.empty
+    , keyboardMacros    = defaultMacroStore
+    , writingGoals      = Map.empty
+    , syncedDisplay     = Nothing
+    , prefsVersion      = 0
+    , prefsDirty        = False
+    , lastSyncedPayload = Nothing
+    }
+
+-- | ローカル 'UserExtensionPrefs' をサーバ送信用の 'UserPreferencesPayload' へ変換する。
+-- 未同期ローカル仮文書 (@local-*@) の目標文字数は他端末へ不要な仮キーを送らないよう除外する。
+userExtensionPrefsToServerPayload :: UserExtensionPrefs -> UserPreferencesPayload
+userExtensionPrefsToServerPayload prefs = UserPreferencesPayload
+    { display           = prefs.syncedDisplay
+    , enabledExtensions = map toText (Set.toAscList prefs.enabledIds)
+    , extensionParams   = Map.fromList
+        [ (toText extId <> "/" <> toText cmdId, pMap)
+        | ((extId, cmdId), pMap) <- Map.toList prefs.commandParams
+        , not (Map.null pMap)
+        ]
+    , customShortcuts   = Map.fromList
+        [ (encodeShortcutTarget target, val)
+        | (target, ov) <- Map.toList prefs.customShortcuts
+        , Just val <- [encodeOverrideMaybe target ov]
+        ]
+    , keyboardMacros    = Just (encodeMacroStoreValue prefs.keyboardMacros)
+    , writingGoals      = sanitizeWritingGoalsMap
+        (Map.filterWithKey (\ did _ -> not (isLocalDocumentId did)) prefs.writingGoals)
+    }
+  where
+    encodeOverrideMaybe :: ShortcutTarget -> ShortcutOverride -> Maybe (Maybe Text)
+    encodeOverrideMaybe _                 (OverrideChord chord) = Just (Just (encodeKeyChord chord))
+    encodeOverrideMaybe TargetBuiltin{}   OverrideDisabled      = Just Nothing
+    encodeOverrideMaybe TargetExtension{} OverrideDisabled      = Nothing
+
+-- | サーバから取得した 'UserPreferencesPayload' とバージョン番号から 'UserExtensionPrefs' を復元する。
+-- ローカルのみに存在する未同期仮文書 (@local-*@) の目標文字数は保持する。
+serverPayloadToUserExtensionPrefs ::
+       Int
+    -> UserPreferencesPayload
+    -> Map DocumentId Int
+    -> UserExtensionPrefs
+serverPayloadToUserExtensionPrefs ver payload existingLocalGoals =
+    let localOnlyGoals :: Map DocumentId Int
+        localOnlyGoals = Map.filterWithKey (\ did _ -> isLocalDocumentId did) existingLocalGoals
+    in  UserExtensionPrefs
+            { enabledIds        = Set.fromList [ExtensionId rawId | rawId <- payload.enabledExtensions, not (Txt.null (Txt.strip rawId))]
+            , commandParams     = Map.fromList
+                [ ((ExtensionId extRaw, CommandId cmdRaw), pMap)
+                | (keyTxt, pMap) <- Map.toList payload.extensionParams
+                , let (extRaw, afterSlash) = Txt.breakOn "/" keyTxt
+                , not (Txt.null (Txt.strip extRaw))
+                , Just cmdRaw <- [Txt.stripPrefix "/" afterSlash]
+                , not (Txt.null (Txt.strip cmdRaw))
+                , not (Map.null pMap)
+                ]
+            , customShortcuts   = Map.fromList
+                [ (target, ov)
+                | (rawTarget, mChord) <- Map.toList payload.customShortcuts
+                , Just target <- [parseShortcutTarget rawTarget]
+                , Just ov <- [decodeMaybeChord target mChord]
+                ]
+            , keyboardMacros    = parseMacroStoreValue payload.keyboardMacros
+            , writingGoals      = sanitizeWritingGoalsMap (Map.union localOnlyGoals payload.writingGoals)
+            , syncedDisplay     = payload.display
+            , prefsVersion      = max 0 ver
+            , prefsDirty        = False
+            , lastSyncedPayload = Just payload
+            }
+  where
+    decodeMaybeChord :: ShortcutTarget -> Maybe Text -> Maybe ShortcutOverride
+    decodeMaybeChord TargetBuiltin{}   Nothing     = Just OverrideDisabled
+    decodeMaybeChord TargetExtension{} Nothing     = Nothing
+    decodeMaybeChord _                 (Just rawC) = OverrideChord <$> parseKeyChord rawC
 
 -- | 文書別目標文字数マップを許可範囲および最大件数へ安全にサニタイズする。
 sanitizeWritingGoalsMap :: Map DocumentId Int -> Map DocumentId Int
@@ -1002,17 +1199,21 @@ renameWritingGoalInMap oldId newId goalsMap
                 withoutOld = Map.delete oldId goalsMap
             in  Map.insertWith (\ _ existing -> existing) newId g withoutOld
 
--- | ユーザー別の拡張機能・ショートカット・キーボードマクロ・目標文字数設定を IndexedDB 保存用 JSON へエンコードする。
+-- | ユーザー別の拡張機能・ショートカット・キーボードマクロ・目標文字数・同期メタデータ設定を IndexedDB 保存用 JSON へエンコードする。
 encodeUserExtensionPrefsJson :: UserId -> UserExtensionPrefs -> Text
 encodeUserExtensionPrefsJson uid prefs =
-    TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode $ Aeson.object
+    TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode $ Aeson.object $
         [ "ownerId"           Aeson..= uid
         , "enabledExtensions" Aeson..= map toText (Set.toList prefs.enabledIds)
         , "extensionParams"   Aeson..= encodedParams
         , "customShortcuts"   Aeson..= encodedShortcuts
         , "keyboardMacros"    Aeson..= encodeMacroStoreValue prefs.keyboardMacros
         , "writingGoals"      Aeson..= encodedGoals
+        , "prefsVersion"      Aeson..= max 0 prefs.prefsVersion
+        , "prefsDirty"        Aeson..= prefs.prefsDirty
         ]
+            <> maybe [] (\ sd -> ["syncedDisplay" Aeson..= sd]) prefs.syncedDisplay
+            <> maybe [] (\ bp -> ["lastSyncedPayload" Aeson..= bp]) prefs.lastSyncedPayload
   where
     encodedParams :: Map Text (Map Text Text)
     encodedParams = Map.fromList
@@ -1040,11 +1241,15 @@ encodeUserExtensionPrefsJson uid prefs =
     encodeOverride TargetExtension{} OverrideDisabled      = Nothing
 
 data UserExtPrefsRecord = UserExtPrefsRecord
-    { enabledRaw   :: ![Text]
-    , paramsRaw    :: !(Map Text (Map Text Text))
-    , shortcutsRaw :: !(Maybe Aeson.Value)
-    , macrosRaw    :: !(Maybe Aeson.Value)
-    , goalsRaw     :: !(Maybe Aeson.Value)
+    { enabledRaw        :: ![Text]
+    , paramsRaw         :: !(Map Text (Map Text Text))
+    , shortcutsRaw      :: !(Maybe Aeson.Value)
+    , macrosRaw         :: !(Maybe Aeson.Value)
+    , goalsRaw          :: !(Maybe Aeson.Value)
+    , syncedDisplayRaw  :: !(Maybe SyncedDisplaySettings)
+    , prefsVersionRaw   :: !Int
+    , prefsDirtyRaw     :: !Bool
+    , lastSyncedRaw     :: !(Maybe UserPreferencesPayload)
     } deriving (Eq, Show)
 
 instance FromJSON UserExtPrefsRecord where
@@ -1055,6 +1260,10 @@ instance FromJSON UserExtPrefsRecord where
             <*> obj Aeson..:? "customShortcuts"
             <*> obj Aeson..:? "keyboardMacros"
             <*> obj Aeson..:? "writingGoals"
+            <*> ((>>= AesonTypes.parseMaybe parseJSON) <$> obj Aeson..:? "syncedDisplay")
+            <*> (max 0 <$> obj Aeson..:? "prefsVersion" Aeson..!= 0)
+            <*> obj Aeson..:? "prefsDirty"        Aeson..!= False
+            <*> ((>>= AesonTypes.parseMaybe parseJSON) <$> obj Aeson..:? "lastSyncedPayload")
 
 data UserExtPrefsPayload = UserExtPrefsPayload
     { ok     :: !Bool
@@ -1088,8 +1297,8 @@ decodeUserExtensionPrefsJson rawJson =
 
     toPrefs :: UserExtPrefsRecord -> UserExtensionPrefs
     toPrefs rec = UserExtensionPrefs
-        { enabledIds      = Set.fromList [ExtensionId rawId | rawId <- rec.enabledRaw, not (Txt.null (Txt.strip rawId))]
-        , commandParams   = Map.fromList
+        { enabledIds        = Set.fromList [ExtensionId rawId | rawId <- rec.enabledRaw, not (Txt.null (Txt.strip rawId))]
+        , commandParams     = Map.fromList
             [ ((ExtensionId extRaw, CommandId cmdRaw), pMap)
             | (keyTxt, pMap) <- Map.toList rec.paramsRaw
             , let (extRaw, afterSlash) = Txt.breakOn "/" keyTxt
@@ -1098,9 +1307,13 @@ decodeUserExtensionPrefsJson rawJson =
             , not (Txt.null (Txt.strip cmdRaw))
             , not (Map.null pMap)
             ]
-        , customShortcuts = decodeCustomShortcutsValue rec.shortcutsRaw
-        , keyboardMacros  = parseMacroStoreValue rec.macrosRaw
-        , writingGoals    = decodeWritingGoalsValue rec.goalsRaw
+        , customShortcuts   = decodeCustomShortcutsValue rec.shortcutsRaw
+        , keyboardMacros    = parseMacroStoreValue rec.macrosRaw
+        , writingGoals      = decodeWritingGoalsValue rec.goalsRaw
+        , syncedDisplay     = rec.syncedDisplayRaw
+        , prefsVersion      = rec.prefsVersionRaw
+        , prefsDirty        = rec.prefsDirtyRaw
+        , lastSyncedPayload = rec.lastSyncedRaw
         }
 
     decodeWritingGoalsValue :: Maybe Aeson.Value -> Map DocumentId Int
@@ -1128,6 +1341,52 @@ decodeUserExtensionPrefsJson rawJson =
     decodeOverride TargetExtension{} Aeson.Null        = Nothing
     decodeOverride _                 (Aeson.String tx) = OverrideChord <$> parseKeyChord tx
     decodeOverride _                 _                 = Nothing
+
+-- | クライアントの 'DocumentCursorPosition' をサーバ同期用 'SyncedCursorPosition' へ変換する。
+-- 上限 ('maxCursorOffsetValue' / 'maxScrollTopValue') へも安全クランプし、破損レコードによるバッチ全体 400 拒否を防ぐ。
+toSyncedCursorPosition :: DocumentCursorPosition -> SyncedCursorPosition
+toSyncedCursorPosition pos = SyncedCursorPosition
+    { documentId   = pos.docId
+    , cursorOffset = min maxCursorOffsetValue (max 0 pos.cursorOffset)
+    , scrollTop    = min maxScrollTopValue (max 0 pos.scrollTop)
+    , updatedAt    = pos.updatedAt
+    }
+
+-- | サーバ同期用 'SyncedCursorPosition' をユーザー所有者付きの 'DocumentCursorPosition' へ変換する。
+fromSyncedCursorPosition :: UserId -> SyncedCursorPosition -> DocumentCursorPosition
+fromSyncedCursorPosition uid pos = DocumentCursorPosition
+    { ownerId      = uid
+    , docId        = pos.documentId
+    , cursorOffset = min maxCursorOffsetValue (max 0 pos.cursorOffset)
+    , scrollTop    = min maxScrollTopValue (max 0 pos.scrollTop)
+    , updatedAt    = pos.updatedAt
+    }
+
+-- | サーバから取得したカーソル位置一覧をローカルマップへ LWW (@updatedAt@) でマージする。
+-- 戻り値は @(マージ後マップ, ローカルより新しく IndexedDB へ書き戻すべき重複排除済みエントリ一覧)@。
+mergeServerCursorPositions ::
+       UserId
+    -> [SyncedCursorPosition]
+    -> Map DocumentId DocumentCursorPosition
+    -> (Map DocumentId DocumentCursorPosition, [DocumentCursorPosition])
+mergeServerCursorPositions uid serverList localMap =
+    let (mergedMap, updatedMap) = foldl' step (localMap, Map.empty) serverList
+    in  (mergedMap, Map.elems updatedMap)
+  where
+    step ::
+           (Map DocumentId DocumentCursorPosition, Map DocumentId DocumentCursorPosition)
+        -> SyncedCursorPosition
+        -> (Map DocumentId DocumentCursorPosition, Map DocumentId DocumentCursorPosition)
+    step (accMap, updatedAcc) srvPos =
+        let incoming :: DocumentCursorPosition
+            incoming = fromSyncedCursorPosition uid srvPos
+        in  case Map.lookup srvPos.documentId accMap of
+                Just existing | existing.updatedAt >= incoming.updatedAt ->
+                    (accMap, updatedAcc)
+                _ ->
+                    ( Map.insert srvPos.documentId incoming accMap
+                    , Map.insert srvPos.documentId incoming updatedAcc
+                    )
 
 -- | IndexedDB のカーソル位置ストアで保持する最大レコード件数 (LRU 追い出し上限)。
 -- 起動時の省メモリ方針 (M14) に従い、古い文書の記録が無制限に肥大化するのを防ぐ。
@@ -1213,9 +1472,12 @@ clampCursorOffsetToBody body rawOffset
 
 -- | 保存済みカーソル・スクロール位置を現在の本文長へ安全にクランプ・正規化する。
 clampCursorPositionToBody :: Text -> DocumentCursorPosition -> DocumentCursorPosition
-clampCursorPositionToBody body pos = pos
-    { cursorOffset = clampCursorOffsetToBody body pos.cursorOffset
+clampCursorPositionToBody body pos = DocumentCursorPosition
+    { ownerId      = pos.ownerId
+    , docId        = pos.docId
+    , cursorOffset = clampCursorOffsetToBody body pos.cursorOffset
     , scrollTop    = normalizeScrollTop pos.scrollTop
+    , updatedAt    = pos.updatedAt
     }
 
 -- | 読み込んだカーソル位置レコード一覧から指定ユーザーの所有分のみを抽出し、
@@ -1230,9 +1492,12 @@ filterCursorPositionsForUser uid =
         | otherwise          = Map.insertWith pickNewer pos.docId normalized acc
       where
         normalized :: DocumentCursorPosition
-        normalized = pos
-            { cursorOffset = max 0 pos.cursorOffset
+        normalized = DocumentCursorPosition
+            { ownerId      = pos.ownerId
+            , docId        = pos.docId
+            , cursorOffset = max 0 pos.cursorOffset
             , scrollTop    = normalizeScrollTop pos.scrollTop
+            , updatedAt    = pos.updatedAt
             }
 
         pickNewer :: DocumentCursorPosition -> DocumentCursorPosition -> DocumentCursorPosition
@@ -1266,6 +1531,11 @@ renameCursorPositionInMap uid oldDocId newDocId cursorMap
 -- | 'DocumentCursorPosition' を IndexedDB 保存用 JSON テキストへエンコードする。
 encodeDocumentCursorPositionJson :: DocumentCursorPosition -> Text
 encodeDocumentCursorPositionJson =
+    TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode
+
+-- | 複数件の 'DocumentCursorPosition' を一括 IndexedDB 保存用 JSON 配列テキストへエンコードする。
+encodeDocumentCursorPositionListJson :: [DocumentCursorPosition] -> Text
+encodeDocumentCursorPositionListJson =
     TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode
 
 -- | JSFFI の @listCursorPositions()@ 応答 JSON をデコードする。
@@ -1322,6 +1592,10 @@ data OfflineStore = OfflineStore
       -- ^ 永続化済み表示設定を読み込む
     , saveDisplaySettings         :: !(DisplaySettings -> IO ())
       -- ^ 表示設定を DOM と localStorage へ保存・反映する
+    , loadGuestDisplaySettings    :: !(IO DisplaySettings)
+      -- ^ 未ログイン時ゲスト基準表示設定を読み込む
+    , saveGuestDisplaySettings    :: !(DisplaySettings -> IO ())
+      -- ^ 未ログイン時ゲスト基準表示設定を localStorage へ保存する
     , putUserExtensionPrefs       :: !(UserId -> UserExtensionPrefs -> IO ())
       -- ^ ユーザー別の拡張機能設定（有効化状態・コマンドパラメータ）を IndexedDB へ永続化する
     , loadUserExtensionPrefs      :: !(UserId -> IO (Either Text (Maybe UserExtensionPrefs)))
@@ -1344,6 +1618,8 @@ data OfflineStore = OfflineStore
       -- ^ 指定ユーザー所有の文書別カーソル・スクロール位置一覧を読み込む
     , putCursorPosition           :: !(DocumentCursorPosition -> IO ())
       -- ^ 文書別カーソル・スクロール位置をデバウンス付きで IndexedDB へ永続化する
+    , putCursorPositions          :: !([DocumentCursorPosition] -> IO ())
+      -- ^ 複数文書のカーソル・スクロール位置を単一トランザクション＋単一 LRU 整理で IndexedDB へ一括永続化する (サーバ同期受信時)
     , flushCursorPosition         :: !(DocumentCursorPosition -> IO ())
       -- ^ 文書別カーソル・スクロール位置をデバウンスを待たず即座に IndexedDB へ書き込む (文書切替・クローズ時)
     , deleteCursorPosition        :: !(UserId -> DocumentId -> IO ())
@@ -1917,6 +2193,8 @@ noopOfflineStore = OfflineStore
     , getTimezoneOffsetMinutes    = pure 0
     , loadDisplaySettings         = pure defaultDisplaySettings
     , saveDisplaySettings         = \ _ -> pure ()
+    , loadGuestDisplaySettings    = pure defaultDisplaySettings
+    , saveGuestDisplaySettings    = \ _ -> pure ()
     , putUserExtensionPrefs       = \ _ _ -> pure ()
     , loadUserExtensionPrefs      = \ _ -> pure (Right Nothing)
     , acquireSyncLock             = \ _ -> pure True
@@ -1928,6 +2206,7 @@ noopOfflineStore = OfflineStore
     , isMacPlatform               = pure False
     , listCursorPositions         = \ _ -> pure (Right [])
     , putCursorPosition           = \ _ -> pure ()
+    , putCursorPositions          = \ _ -> pure ()
     , flushCursorPosition         = \ _ -> pure ()
     , deleteCursorPosition        = \ _ _ -> pure ()
     , renameCursorPosition        = \ _ _ _ -> pure ()
@@ -2012,6 +2291,10 @@ foreign import javascript unsafe
     jsSubscribeTabVisible :: JSVal -> IO ()
 
 foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeTabHidden === 'function') { globalThis.__tamatsuzuraOffline.subscribeTabHidden($1); }"
+    jsSubscribeTabHidden :: JSVal -> IO ()
+
+foreign import javascript unsafe
     "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.isOnline === 'function') ? globalThis.__tamatsuzuraOffline.isOnline() : true"
     jsIsBrowserOnline :: IO Bool
 
@@ -2028,12 +2311,20 @@ foreign import javascript unsafe
     jsGetTimezoneOffsetMinutes :: IO Int
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal' })"
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true })"
     jsLoadDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.saveDisplaySettings === 'function') { globalThis.__tamatsuzuraOffline.saveDisplaySettings($1); }"
     jsSaveDisplaySettings :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true })"
+    jsLoadGuestDisplaySettings :: IO JSVal
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.saveGuestDisplaySettings === 'function') { globalThis.__tamatsuzuraOffline.saveGuestDisplaySettings($1); }"
+    jsSaveGuestDisplaySettings :: JSVal -> IO ()
 
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putUserExtPrefs === 'function') { return await globalThis.__tamatsuzuraOffline.putUserExtPrefs($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
@@ -2096,6 +2387,10 @@ foreign import javascript unsafe
     jsPutCursorPosition :: JSVal -> IO ()
 
 foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putCursorPositions === 'function') { globalThis.__tamatsuzuraOffline.putCursorPositions($1); }"
+    jsPutCursorPositions :: JSVal -> IO ()
+
+foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.flushCursorPosition === 'function') { globalThis.__tamatsuzuraOffline.flushCursorPosition($1); }"
     jsFlushCursorPosition :: JSVal -> IO ()
 
@@ -2140,6 +2435,8 @@ browserOfflineStore = OfflineStore
     , getTimezoneOffsetMinutes    = jsGetTimezoneOffsetMinutes
     , loadDisplaySettings         = loadDisplaySettingsBrowser
     , saveDisplaySettings         = saveDisplaySettingsBrowser
+    , loadGuestDisplaySettings    = loadGuestDisplaySettingsBrowser
+    , saveGuestDisplaySettings    = saveGuestDisplaySettingsBrowser
     , putUserExtensionPrefs       = putUserExtPrefsBrowser
     , loadUserExtensionPrefs      = loadUserExtPrefsBrowser
     , acquireSyncLock             = acquireSyncLockBrowser
@@ -2151,6 +2448,7 @@ browserOfflineStore = OfflineStore
     , isMacPlatform               = jsIsMacPlatform
     , listCursorPositions         = listCursorPositionsBrowser
     , putCursorPosition           = putCursorPositionBrowser
+    , putCursorPositions          = putCursorPositionsBrowser
     , flushCursorPosition         = flushCursorPositionBrowser
     , deleteCursorPosition        = deleteCursorPositionBrowser
     , renameCursorPosition        = renameCursorPositionBrowser
@@ -2170,6 +2468,12 @@ browserOfflineStore = OfflineStore
     putCursorPositionBrowser pos = do
         val <- toJSVal (encodeDocumentCursorPositionJson pos)
         jsPutCursorPosition val
+
+    putCursorPositionsBrowser :: [DocumentCursorPosition] -> IO ()
+    putCursorPositionsBrowser [] = pure ()
+    putCursorPositionsBrowser positions = do
+        val <- toJSVal (encodeDocumentCursorPositionListJson positions)
+        jsPutCursorPositions val
 
     flushCursorPositionBrowser :: DocumentCursorPosition -> IO ()
     flushCursorPositionBrowser pos = do
@@ -2220,6 +2524,17 @@ browserOfflineStore = OfflineStore
     saveDisplaySettingsBrowser ds = do
         val <- toJSVal (encodeDisplaySettingsJson ds)
         jsSaveDisplaySettings val
+
+    loadGuestDisplaySettingsBrowser :: IO DisplaySettings
+    loadGuestDisplaySettingsBrowser = do
+        rawVal  <- jsLoadGuestDisplaySettings
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure (maybe defaultDisplaySettings decodeDisplaySettingsJson mRawTxt)
+
+    saveGuestDisplaySettingsBrowser :: DisplaySettings -> IO ()
+    saveGuestDisplaySettingsBrowser ds = do
+        val <- toJSVal (encodeDisplaySettingsJson ds)
+        jsSaveGuestDisplaySettings val
 
     putUserExtPrefsBrowser :: UserId -> UserExtensionPrefs -> IO ()
     putUserExtPrefsBrowser uid prefs = do
@@ -2409,6 +2724,17 @@ tabVisibleSub action sink _getModel = do
     jsSubscribeTabVisible cb
 #else
 tabVisibleSub _action _sink _getModel = pure ()
+#endif
+
+-- | タブが非表示または離脱 (@visibilitychange: hidden@ / @pagehide@) になった際に発火する Miso Subscription。
+-- カーソル位置バッチ同期を CGI 負荷を抑えて送信するために用いる。
+tabHiddenSub :: action -> Sub model action
+#ifdef WASM
+tabHiddenSub action sink _getModel = do
+    cb <- asyncCallback1 (\ _ -> sink action)
+    jsSubscribeTabHidden cb
+#else
+tabHiddenSub _action _sink _getModel = pure ()
 #endif
 
 -- | モバイル狭幅 (@max-width: 899px@) の変化を購読する Miso Subscription。
