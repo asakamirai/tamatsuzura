@@ -1,0 +1,576 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+
+import { getBootMessages } from "./messages.js";
+
+const WEB_DIR = path.dirname(fileURLToPath(import.meta.url));
+const INDEX_HTML_SOURCE = fs.readFileSync(path.join(WEB_DIR, "index.html"), "utf8");
+const INDEX_JS_SOURCE = fs.readFileSync(path.join(WEB_DIR, "index.js"), "utf8");
+
+// Minimal valid WebAssembly module: magic header (\0asm) + version 1 (8 bytes)
+const MINIMAL_VALID_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+
+function createFakeElement(tag, ownerDoc) {
+  const attrs = new Map();
+  const listeners = new Map();
+  const children = [];
+  const el = {
+    tagName: tag.toUpperCase(),
+    id: "",
+    className: "",
+    type: "",
+    disabled: false,
+    _textContent: "",
+    _value: undefined,
+    parentNode: null,
+    children,
+    get textContent() {
+      return this._textContent;
+    },
+    set textContent(val) {
+      this._textContent = String(val ?? "");
+      if (this._textContent === "") {
+        this.children.length = 0;
+      }
+    },
+    get value() {
+      return this._value;
+    },
+    set value(v) {
+      this._value = v;
+      attrs.set("value", String(v));
+    },
+    setAttribute(name, val) {
+      attrs.set(name, String(val));
+      if (name === "id") {
+        this.id = String(val);
+      }
+      if (name === "class") {
+        this.className = String(val);
+      }
+      if (name === "value") {
+        this._value = Number(val);
+      }
+    },
+    getAttribute(name) {
+      return attrs.has(name) ? attrs.get(name) : null;
+    },
+    hasAttribute(name) {
+      return attrs.has(name);
+    },
+    removeAttribute(name) {
+      attrs.delete(name);
+      if (name === "value") {
+        this._value = undefined;
+      }
+    },
+    appendChild(child) {
+      child.parentNode = this;
+      this.children.push(child);
+      if (child.id) {
+        ownerDoc._registerById(child);
+      }
+      return child;
+    },
+    remove() {
+      if (this.parentNode) {
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx >= 0) {
+          this.parentNode.children.splice(idx, 1);
+        }
+        this.parentNode = null;
+      }
+      if (this.id && ownerDoc._byId.get(this.id) === this) {
+        ownerDoc._byId.delete(this.id);
+      }
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) {
+        listeners.set(type, []);
+      }
+      listeners.get(type).push(fn);
+    },
+    async click() {
+      if (this.disabled) {
+        return;
+      }
+      const list = listeners.get("click") || [];
+      for (const fn of list) {
+        await fn({ target: this, currentTarget: this });
+      }
+    },
+    findAll(predicate) {
+      const out = [];
+      const walk = (node) => {
+        if (predicate(node)) {
+          out.push(node);
+        }
+        for (const child of node.children) {
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    },
+  };
+  return el;
+}
+
+function createFakeDocument({ withBootStatus = true } = {}) {
+  const doc = {
+    _byId: new Map(),
+    _registerById(node) {
+      if (node.id) {
+        this._byId.set(node.id, node);
+      }
+      for (const child of node.children) {
+        this._registerById(child);
+      }
+    },
+    createElement(tag) {
+      return createFakeElement(tag, doc);
+    },
+    getElementById(id) {
+      const hit = this._byId.get(id);
+      if (hit) {
+        return hit;
+      }
+      const search = (root) => {
+        if (!root) {
+          return null;
+        }
+        if (root.id === id) {
+          return root;
+        }
+        for (const c of root.children) {
+          const found = search(c);
+          if (found) {
+            return found;
+          }
+        }
+        return null;
+      };
+      return search(this.documentElement) || search(this.body);
+    },
+  };
+  doc.documentElement = createFakeElement("html", doc);
+  doc.body = createFakeElement("body", doc);
+  doc.documentElement.appendChild(doc.body);
+
+  if (withBootStatus) {
+    const bootStatus = doc.createElement("div");
+    bootStatus.id = "tt-boot-status";
+    bootStatus.className = "tt-boot-screen";
+    const phase = doc.createElement("p");
+    phase.id = "tt-boot-phase";
+    const progress = doc.createElement("progress");
+    progress.id = "tt-boot-progress";
+    const detail = doc.createElement("p");
+    detail.id = "tt-boot-detail";
+    bootStatus.appendChild(phase);
+    bootStatus.appendChild(progress);
+    bootStatus.appendChild(detail);
+    doc.body.appendChild(bootStatus);
+  }
+  return doc;
+}
+
+function loadIndexBootHelpers({ doc, win, clearCacheStub } = {}) {
+  const stripped = INDEX_JS_SOURCE.replace(/^import\s+[\s\S]*?;\s*$/gm, "")
+    .replace(/const APP_BASE_URL = new URL\("\.\/", import\.meta\.url\);/, 'const APP_BASE_URL = new URL("https://example.com/");')
+    .replace(/installFatalCrashHandlers\(\);\s*boot\(\)\.catch\(renderBootError\);\s*$/, "");
+
+  const storageGuardCalls = [];
+  let flushCalls = 0;
+  const consoleErrors = [];
+  const sandbox = {
+    URL,
+    Response,
+    ReadableStream,
+    Headers,
+    AbortController,
+    WebAssembly,
+    Uint8Array,
+    Error,
+    Number,
+    Math,
+    Array,
+    Boolean,
+    String,
+    Promise,
+    setTimeout,
+    clearTimeout,
+    console: {
+      error: (...args) => consoleErrors.push(args),
+      warn: () => {},
+      log: () => {},
+    },
+    document: doc,
+    window: win,
+    getBootMessages,
+    clearAppShellCacheAndServiceWorkers:
+      clearCacheStub || (async () => ({ unregisteredCount: 0, deletedCaches: [], errors: [] })),
+    flushPendingDraftsBestEffort: async (storageBridge) => {
+      if (storageBridge && typeof storageBridge.flushPending === "function") {
+        await storageBridge.flushPending();
+      }
+    },
+    BrowserWasiShim: class {},
+    ghcWasmJsffi: () => ({}),
+    __tamatsuzuraStorage: {
+      setBeforeUnloadGuard: (v) => storageGuardCalls.push(v),
+      flushPending: async () => {
+        flushCalls += 1;
+        return true;
+      },
+    },
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(
+    `${stripped}\nthis.__exports = { resolveBootTimeoutMs, formatBootBytes, computeBootProgress, updateBootProgressUi, isFatalWasmCrashError, renderRecoveryUi, resetRecoveryUiStateForTest, installFatalCrashHandlers, instantiateWasm };`,
+    sandbox
+  );
+  return { ...sandbox.__exports, sandbox, storageGuardCalls, getFlushCalls: () => flushCalls, consoleErrors };
+}
+
+describe("M55 Phase 3: Wasm boot progress, streaming without response.clone(), timeout, and crash self-recovery UI", () => {
+  it("index.html includes boot progress elements without inline scripts and index.js never calls response.clone()", () => {
+    assert.match(INDEX_HTML_SOURCE, /id="tt-boot-status"/);
+    assert.match(INDEX_HTML_SOURCE, /id="tt-boot-phase"/);
+    assert.match(INDEX_HTML_SOURCE, /id="tt-boot-progress"/);
+    assert.match(INDEX_HTML_SOURCE, /id="tt-boot-detail"/);
+    assert.doesNotMatch(INDEX_HTML_SOURCE, /<script(?![^>]*\bsrc=)/i, "CSP forbids inline scripts");
+    const codeWithoutComments = INDEX_JS_SOURCE.replace(/\/\/[^\n]*/g, "");
+    assert.doesNotMatch(
+      codeWithoutComments,
+      /response\.clone\s*\(/,
+      "response.clone() must be eliminated for iOS WebKit peak memory"
+    );
+  });
+
+  it("computeBootProgress clamps determinate progress to 0..100% and falls back to indeterminate on compressed or overflowing streams", () => {
+    const { computeBootProgress, formatBootBytes } = loadIndexBootHelpers({ doc: createFakeDocument() });
+    assert.deepEqual({ ...computeBootProgress(0, 1000) }, {
+      determinate: true,
+      percent: 0,
+      loadedBytes: 0,
+      totalBytes: 1000,
+    });
+    assert.deepEqual({ ...computeBootProgress(500, 1000) }, {
+      determinate: true,
+      percent: 50,
+      loadedBytes: 500,
+      totalBytes: 1000,
+    });
+    assert.deepEqual({ ...computeBootProgress(1000, 1000) }, {
+      determinate: true,
+      percent: 100,
+      loadedBytes: 1000,
+      totalBytes: 1000,
+    });
+    // Compressed stream (totalBytes === null)
+    assert.deepEqual({ ...computeBootProgress(2048, null) }, {
+      determinate: false,
+      percent: null,
+      loadedBytes: 2048,
+      totalBytes: null,
+    });
+    // Proxy-stripped Content-Encoding where decompressed loadedBytes exceeds compressed Content-Length
+    assert.deepEqual({ ...computeBootProgress(2000, 1000) }, {
+      determinate: false,
+      percent: null,
+      loadedBytes: 2000,
+      totalBytes: null,
+    });
+
+    assert.equal(formatBootBytes(512), "512 B");
+    assert.equal(formatBootBytes(2048), "2 KB");
+    assert.equal(formatBootBytes(2 * 1024 * 1024), "2.0 MB");
+  });
+
+  it("instantiateWasm streams application/wasm with live progress, handles zero-length chunks, and never invokes response.clone()", async () => {
+    const doc = createFakeDocument();
+    const { instantiateWasm } = loadIndexBootHelpers({ doc });
+    const progressEvents = [];
+
+    const chunkedStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(0));
+        controller.enqueue(MINIMAL_VALID_WASM.slice(0, 4));
+        controller.enqueue(MINIMAL_VALID_WASM.slice(4));
+        controller.close();
+      },
+    });
+    const fakeResponse = {
+      ok: true,
+      status: 200,
+      headers: new Headers({
+        "Content-Type": "application/wasm",
+        "Content-Length": String(MINIMAL_VALID_WASM.byteLength),
+      }),
+      body: chunkedStream,
+      clone() {
+        throw new Error("response.clone() must not be called");
+      },
+    };
+
+    const result = await instantiateWasm("https://example.com/tamatsuzura-client.wasm", {}, {
+      fetchImpl: async () => fakeResponse,
+      onProgress: (evt) => progressEvents.push(evt),
+      timeoutMs: 5000,
+    });
+    assert.ok(result.instance instanceof WebAssembly.Instance);
+    assert.deepEqual(
+      progressEvents.map((e) => [e.phase, e.loadedBytes, e.totalBytes]),
+      [
+        ["downloading", 0, 8],
+        ["downloading", 4, 8],
+        ["downloading", 8, 8],
+        ["initializing", 8, 8],
+      ]
+    );
+  });
+
+  it("instantiateWasm switches to indeterminate progress when Content-Encoding is br/gzip so percentage never exceeds 100%", async () => {
+    const doc = createFakeDocument();
+    const { instantiateWasm, updateBootProgressUi } = loadIndexBootHelpers({ doc });
+    const progressEvents = [];
+
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(MINIMAL_VALID_WASM);
+        controller.close();
+      },
+    });
+    // Content-Length (4) is smaller than decompressed Wasm (8) as happens with .wasm.br
+    const fakeResponse = {
+      ok: true,
+      status: 200,
+      headers: new Headers({
+        "Content-Type": "application/wasm",
+        "Content-Encoding": "br",
+        "Content-Length": "4",
+      }),
+      body: stream,
+    };
+
+    await instantiateWasm("https://example.com/tamatsuzura-client.wasm", {}, {
+      fetchImpl: async () => fakeResponse,
+      onProgress: (evt) => {
+        progressEvents.push(evt);
+        updateBootProgressUi(evt);
+      },
+      timeoutMs: 5000,
+    });
+    assert.equal(progressEvents[0].totalBytes, null);
+    assert.equal(progressEvents[1].totalBytes, null);
+    assert.equal(doc.getElementById("tt-boot-progress").hasAttribute("value"), false);
+  });
+
+  it("instantiateWasm falls back cleanly when Content-Type is not application/wasm (still without response.clone())", async () => {
+    const doc = createFakeDocument();
+    const { instantiateWasm } = loadIndexBootHelpers({ doc });
+    const phases = [];
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(MINIMAL_VALID_WASM);
+        controller.close();
+      },
+    });
+    const fakeResponse = {
+      ok: true,
+      status: 200,
+      headers: new Headers({ "Content-Type": "application/octet-stream" }),
+      body: stream,
+      clone() {
+        throw new Error("response.clone() must not be called");
+      },
+    };
+    const res = await instantiateWasm("https://example.com/tamatsuzura-client.wasm", {}, {
+      fetchImpl: async () => fakeResponse,
+      onProgress: (evt) => phases.push(evt.phase),
+      timeoutMs: 5000,
+    });
+    assert.ok(res.instance instanceof WebAssembly.Instance);
+    assert.deepEqual(phases, ["downloading", "downloading", "initializing"]);
+  });
+
+  it("instantiateWasm aborts stalled downloads and throws BootTimeoutError", async () => {
+    const doc = createFakeDocument();
+    const { instantiateWasm } = loadIndexBootHelpers({ doc });
+
+    let receivedSignal = null;
+    await assert.rejects(
+      () =>
+        instantiateWasm("https://example.com/tamatsuzura-client.wasm", {}, {
+          timeoutMs: 30,
+          fetchImpl: (_url, init) => {
+            receivedSignal = init.signal;
+            return new Promise((_resolve, reject) => {
+              init.signal.addEventListener("abort", () => {
+                const abortErr = new Error("Aborted");
+                abortErr.name = "AbortError";
+                reject(abortErr);
+              });
+            });
+          },
+        }),
+      (err) => {
+        assert.equal(err.code, "BOOT_TIMEOUT");
+        assert.match(err.message, /タイムアウト/);
+        return true;
+      }
+    );
+    assert.equal(receivedSignal.aborted, true);
+
+    // Mid-stream stall timeout (headers resolve immediately, first chunk arrives, second chunk stalls forever)
+    let readerCancelled = false;
+    const stalledStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(MINIMAL_VALID_WASM.slice(0, 4));
+      },
+      pull() {
+        return new Promise(() => {});
+      },
+      cancel() {
+        readerCancelled = true;
+      },
+    });
+    await assert.rejects(
+      () =>
+        instantiateWasm("https://example.com/tamatsuzura-client.wasm", {}, {
+          timeoutMs: 30,
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            headers: new Headers({
+              "Content-Type": "application/wasm",
+              "Content-Length": String(MINIMAL_VALID_WASM.byteLength),
+            }),
+            body: stalledStream,
+          }),
+        }),
+      (err) => {
+        assert.equal(err.code, "BOOT_TIMEOUT");
+        return true;
+      }
+    );
+    assert.equal(readerCancelled, true);
+  });
+
+  it("isFatalWasmCrashError and installFatalCrashHandlers distinguish fatal Wasm traps from benign runtime errors", () => {
+    const listeners = new Map();
+    const fakeWin = {
+      addEventListener(type, fn) {
+        listeners.set(type, fn);
+      },
+      removeEventListener(type) {
+        listeners.delete(type);
+      },
+    };
+    const { isFatalWasmCrashError, installFatalCrashHandlers } = loadIndexBootHelpers({
+      doc: createFakeDocument(),
+      win: fakeWin,
+    });
+
+    assert.equal(isFatalWasmCrashError(new WebAssembly.RuntimeError("unreachable")), true);
+    assert.equal(isFatalWasmCrashError(new WebAssembly.CompileError("bad magic")), true);
+    assert.equal(isFatalWasmCrashError(new WebAssembly.LinkError("missing import")), true);
+    assert.equal(isFatalWasmCrashError(new Error("WASI proc_exit(1)")), true);
+    assert.equal(
+      isFatalWasmCrashError({ error: { message: "boom", stack: "at wasm-function[12]:0x44" } }),
+      true
+    );
+    assert.equal(
+      isFatalWasmCrashError({ error: { message: "boom", stack: "foo@[wasm code]\nbar@index.js:1" } }),
+      true
+    );
+    assert.equal(isFatalWasmCrashError({ message: "memory access out of bounds" }), true);
+    assert.equal(isFatalWasmCrashError(new Error("ResizeObserver loop limit exceeded")), false);
+    assert.equal(isFatalWasmCrashError(new TypeError("Cannot read properties of undefined")), false);
+    assert.equal(isFatalWasmCrashError(null), false);
+
+    const reported = [];
+    const uninstall = installFatalCrashHandlers(fakeWin, (err) => reported.push(err));
+    listeners.get("error")({ error: new Error("non-fatal ui error"), message: "non-fatal ui error" });
+    listeners.get("unhandledrejection")({ reason: new Error("ordinary fetch reject") });
+    assert.equal(reported.length, 0);
+
+    const fatalTrap = new WebAssembly.RuntimeError("unreachable");
+    listeners.get("unhandledrejection")({ reason: fatalTrap });
+    assert.equal(reported.length, 1);
+    assert.equal(reported[0], fatalTrap);
+
+    uninstall();
+    assert.equal(listeners.size, 0);
+  });
+
+  it("renderRecoveryUi renders boot error and crash overlay with local draft safety note and working reload / cache-clear recovery", async () => {
+    const bootDoc = createFakeDocument({ withBootStatus: true });
+    const { renderRecoveryUi, storageGuardCalls, getFlushCalls } = loadIndexBootHelpers({ doc: bootDoc });
+    const msgs = getBootMessages();
+
+    let reloadCount = 0;
+    let clearCalls = 0;
+    let failClear = true;
+    const card = renderRecoveryUi(new Error("<script>bad</script> HTTP 503"), {
+      isCrash: false,
+      reloadFn: () => {
+        reloadCount += 1;
+      },
+      clearCacheFn: async () => {
+        clearCalls += 1;
+        if (failClear) {
+          return { unregisteredCount: 0, deletedCaches: [], errors: ["Cache locked"] };
+        }
+        return { unregisteredCount: 1, deletedCaches: ["tamatsuzura-shell-v1"], errors: [] };
+      },
+    });
+
+    assert.equal(card.getAttribute("data-recovery-mode"), "boot");
+    const headings = card.findAll((n) => n.tagName === "H1");
+    assert.equal(headings[0].textContent, msgs.bootErrorHeading);
+    const notes = card.findAll((n) => n.className.includes("tt-recovery-draft-note"));
+    assert.match(notes[0].textContent, /IndexedDB/);
+    const clearBtn = card.findAll((n) => n.getAttribute("data-recovery-action") === "clear-cache")[0];
+    const reloadBtn = card.findAll((n) => n.getAttribute("data-recovery-action") === "reload")[0];
+
+    // First click hits error -> displays failure status and re-enables buttons without reloading
+    await clearBtn.click();
+    assert.equal(clearCalls, 1);
+    assert.equal(reloadCount, 0);
+    assert.equal(clearBtn.disabled, false);
+    const statusLine = card.findAll((n) => n.className.includes("tt-recovery-status"))[0];
+    assert.match(statusLine.textContent, /Cache locked/);
+
+    // Second click succeeds -> disables unload guard and triggers reload
+    failClear = false;
+    await clearBtn.click();
+    assert.equal(clearCalls, 2);
+    assert.equal(reloadCount, 1);
+    assert.deepEqual(storageGuardCalls, [false]);
+
+    // Reload button flushes pending drafts, clears unload guard, and reloads
+    reloadBtn.disabled = false;
+    await reloadBtn.click();
+    assert.equal(reloadCount, 2);
+    assert.equal(getFlushCalls(), 3);
+
+    // Runtime crash mounts overlay on <html> even after <body> was taken over by Miso
+    const crashDoc = createFakeDocument({ withBootStatus: false });
+    const crashCtx = loadIndexBootHelpers({ doc: crashDoc });
+    const overlay = crashCtx.renderRecoveryUi(new WebAssembly.RuntimeError("unreachable"), {
+      isCrash: true,
+      reloadFn: () => {},
+    });
+    assert.equal(overlay.id, "tt-recovery-overlay");
+    assert.equal(overlay.getAttribute("role"), "alertdialog");
+    assert.equal(crashDoc.documentElement.children.includes(overlay), true);
+    assert.equal(overlay.children[0].getAttribute("data-recovery-mode"), "crash");
+  });
+});

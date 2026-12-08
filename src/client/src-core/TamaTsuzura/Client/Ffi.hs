@@ -38,9 +38,13 @@ module TamaTsuzura.Client.Ffi
     , SwUpdateOutcome(..)
     , SwUpdateCheckResult(..)
     , decodeSwUpdateCheckResultJson
+    , CacheRebuildOutcome(..)
+    , CacheRebuildResult(..)
+    , decodeCacheRebuildResultJson
     , readClientBuildInfo
     , readServiceWorkerStatus
     , checkServiceWorkerUpdate
+    , rebuildAppCache
     ) where
 
 import           Data.Aeson            (FromJSON(..), ToJSON(..))
@@ -280,6 +284,10 @@ foreign import javascript safe
 foreign import javascript safe
     "(async () => { try { if (globalThis.__tamatsuzuraDiagnostics && typeof globalThis.__tamatsuzuraDiagnostics.checkServiceWorkerUpdateJson === 'function') { return await globalThis.__tamatsuzuraDiagnostics.checkServiceWorkerUpdateJson(); } return '{\"outcome\":\"unsupported\"}'; } catch (err) { const msg = err && err.message ? String(err.message) : String(err || 'Service Worker update check failed'); return JSON.stringify({ outcome: 'error', detail: msg }); } })()"
     jsCheckServiceWorkerUpdateJson :: IO JSVal
+
+foreign import javascript safe
+    "(async () => { try { if (globalThis.__tamatsuzuraDiagnostics && typeof globalThis.__tamatsuzuraDiagnostics.rebuildAppCacheJson === 'function') { return await globalThis.__tamatsuzuraDiagnostics.rebuildAppCacheJson(); } return '{\"outcome\":\"error\",\"unregisteredCount\":0,\"deletedCaches\":[],\"detail\":\"Diagnostics bridge unavailable\"}'; } catch (err) { const msg = err && err.message ? String(err.message) : String(err || 'App cache rebuild failed'); return JSON.stringify({ outcome: 'error', unregisteredCount: 0, deletedCaches: [], detail: msg }); } })()"
+    jsRebuildAppCacheJson :: IO JSVal
 #endif
 
 -- | ブラウザの Fetch API 経由で生 HTTP リクエストを実行する。
@@ -640,6 +648,65 @@ readServiceWorkerStatus = do
 readServiceWorkerStatus = pure emptyServiceWorkerStatus
 #endif
 
+-- | アプリキャッシュ再構築（Service Worker 解除 + App Shell Cache 消去 + 再読み込み）の結果分類。
+data CacheRebuildOutcome
+    = CacheRebuildReloaded
+      -- ^ キャッシュ消去および SW 解除が完了し、ページ再読み込みを開始した
+    | CacheRebuildOffline
+      -- ^ オフラインのためキャッシュ消去を中断した (オフライン起動手段の保護)
+    | CacheRebuildFailed !Text
+      -- ^ SW 解除・Cache Storage 消去・再読み込みのいずれかでエラーが発生した
+    deriving (Eq, Show)
+
+-- | アプリキャッシュ再構築の実行結果。
+data CacheRebuildResult = CacheRebuildResult
+    { outcome           :: !CacheRebuildOutcome
+      -- ^ 再構築処理の成否・中断理由
+    , unregisteredCount :: !Int
+      -- ^ 登録解除した Service Worker 数
+    , deletedCaches     :: ![Text]
+      -- ^ 削除した App Shell Cache Storage 名一覧
+    } deriving (Eq, Show)
+
+data RawCacheRebuildPayload = RawCacheRebuildPayload
+    { outcome           :: !Text
+    , unregisteredCount :: !Int
+    , deletedCaches     :: ![Text]
+    , detail            :: !(Maybe Text)
+    }
+
+instance FromJSON RawCacheRebuildPayload where
+    parseJSON = Aeson.withObject "RawCacheRebuildPayload" $ \ obj ->
+        RawCacheRebuildPayload
+            <$> obj Aeson..:? "outcome" Aeson..!= "error"
+            <*> obj Aeson..:? "unregisteredCount" Aeson..!= 0
+            <*> obj Aeson..:? "deletedCaches" Aeson..!= []
+            <*> (normalizeOptionalMeta <$> obj Aeson..:? "detail")
+
+-- | JS 診断ブリッジが返した JSON 文字列から 'CacheRebuildResult' を純粋にデコードする。
+decodeCacheRebuildResultJson :: Text -> CacheRebuildResult
+decodeCacheRebuildResultJson rawJson =
+    case eRaw of
+        Left parseErr -> CacheRebuildResult
+            { outcome           = CacheRebuildFailed ("Malformed cache rebuild response: " <> Txt.pack parseErr)
+            , unregisteredCount = 0
+            , deletedCaches     = []
+            }
+        Right raw -> CacheRebuildResult
+            { outcome           = parseOutcome raw.outcome raw.detail
+            , unregisteredCount = max 0 raw.unregisteredCount
+            , deletedCaches     = raw.deletedCaches
+            }
+  where
+    eRaw :: Either String RawCacheRebuildPayload
+    eRaw = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
+
+    parseOutcome :: Text -> Maybe Text -> CacheRebuildOutcome
+    parseOutcome tag mDetail = case tag of
+        "reloaded" -> CacheRebuildReloaded
+        "offline"  -> CacheRebuildOffline
+        _          -> CacheRebuildFailed (fromMaybe "App cache rebuild failed" mDetail)
+
 -- | 手動で @registration.update()@ を実行して Service Worker 更新を確認する。
 checkServiceWorkerUpdate :: IO SwUpdateCheckResult
 #ifdef WASM
@@ -652,4 +719,27 @@ checkServiceWorkerUpdate = do
 #else
 checkServiceWorkerUpdate =
     pure SwUpdateCheckResult { outcome = SwUpdateUnsupported, status = emptyServiceWorkerStatus }
+#endif
+
+-- | Service Worker 登録解除および App Shell キャッシュ消去を実行してページを再読み込みする。
+-- ローカル IndexedDB のドラフト・オフラインデータは一切消去しない。
+rebuildAppCache :: IO CacheRebuildResult
+#ifdef WASM
+rebuildAppCache = do
+    rawVal  <- jsRebuildAppCacheJson
+    mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+    pure $ case mRawTxt of
+        Nothing     -> CacheRebuildResult
+            { outcome           = CacheRebuildFailed "JSFFI cache rebuild returned a non-string value"
+            , unregisteredCount = 0
+            , deletedCaches     = []
+            }
+        Just rawTxt -> decodeCacheRebuildResultJson rawTxt
+#else
+rebuildAppCache =
+    pure CacheRebuildResult
+        { outcome           = CacheRebuildFailed "Browser Cache API is only available in the WebAssembly runtime"
+        , unregisteredCount = 0
+        , deletedCaches     = []
+        }
 #endif

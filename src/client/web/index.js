@@ -1,5 +1,5 @@
 import "./editor-bridge.js";
-import "./browser-bridge.js";
+import { clearAppShellCacheAndServiceWorkers, flushPendingDraftsBestEffort } from "./browser-bridge.js";
 import { BrowserWasiShim } from "./wasi-shim.js";
 import ghcWasmJsffi from "./ghc_wasm_jsffi.js";
 import { getBootMessages } from "./messages.js";
@@ -12,42 +12,522 @@ if (typeof globalThis !== "undefined") {
   globalThis.__TAMATSUZURA_DERIVED_APP_BASE__ = APP_BASE_URL.pathname;
 }
 
-function renderBootError(error) {
-  const msgs = getBootMessages();
-  const detail = error && error.message ? error.message : String(error);
-  console.error("[tamatsuzura] Failed to boot Wasm client:", error);
+const DEFAULT_BOOT_TIMEOUT_MS = 60000;
+const FATAL_WASM_MESSAGE_PATTERN =
+  /WebAssembly\.(?:RuntimeError|CompileError|LinkError)|WASI proc_exit\(|wasm-function\[|\[wasm code\]|memory access out of bounds|table index is out of bounds|null function or function signature mismatch|integer divide by zero|integer overflow|unreachable executed|ExitStatus|GHC RTS/i;
 
-  const root = document.getElementById("tt-boot-status") || document.body;
-  root.textContent = "";
-
-  const box = document.createElement("div");
-  box.className = "tt-boot-screen tt-boot-error";
-
-  const heading = document.createElement("h1");
-  heading.textContent = msgs.bootErrorHeading;
-
-  const body = document.createElement("p");
-  body.textContent = `${msgs.bootErrorBodyPrefix}${detail}`;
-
-  box.appendChild(heading);
-  box.appendChild(body);
-  root.appendChild(box);
+function resolveBootTimeoutMs(overrideMs) {
+  if (typeof overrideMs === "number" && Number.isFinite(overrideMs) && overrideMs > 0) {
+    return overrideMs;
+  }
+  const globalOverride =
+    typeof globalThis !== "undefined" ? Number(globalThis.__TAMATSUZURA_BOOT_TIMEOUT_MS__) : NaN;
+  if (Number.isFinite(globalOverride) && globalOverride > 0) {
+    return globalOverride;
+  }
+  return DEFAULT_BOOT_TIMEOUT_MS;
 }
 
-async function instantiateWasm(url, imports) {
-  const response = await fetch(url, { credentials: "same-origin" });
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status} while fetching ${url}`);
+function formatBootBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) {
+    return "0 B";
   }
-  if (typeof WebAssembly.instantiateStreaming === "function") {
-    try {
-      return await WebAssembly.instantiateStreaming(response.clone(), imports);
-    } catch (_streamingErr) {
-      // Fallback for servers that do not send application/wasm Content-Type
+  if (n < 1024) {
+    return `${Math.round(n)} B`;
+  }
+  if (n < 1024 * 1024) {
+    return `${Math.round(n / 1024)} KB`;
+  }
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function computeBootProgress(loadedBytes, totalBytes) {
+  const loaded = Math.max(0, Number.isFinite(loadedBytes) ? loadedBytes : 0);
+  const total =
+    totalBytes !== null && totalBytes !== undefined && Number.isFinite(totalBytes) && totalBytes > 0
+      ? totalBytes
+      : null;
+  if (total !== null && loaded <= total) {
+    const percent = Math.min(100, Math.max(0, Math.round((loaded / total) * 100)));
+    return { determinate: true, percent, loadedBytes: loaded, totalBytes: total };
+  }
+  // When Content-Encoding is compressed (e.g. .wasm.br / .wasm.gz) or Content-Length is
+  // unknown / exceeded by decompressed stream bytes, fall back to indeterminate mode so
+  // progress never overflows 100%.
+  return { determinate: false, percent: null, loadedBytes: loaded, totalBytes: null };
+}
+
+function updateBootProgressUi({ phase, loadedBytes = 0, totalBytes = null }) {
+  if (typeof document === "undefined") {
+    return;
+  }
+  const msgs = getBootMessages();
+  const phaseEl = document.getElementById("tt-boot-phase");
+  const progressEl = document.getElementById("tt-boot-progress");
+  const detailEl = document.getElementById("tt-boot-detail");
+  if (!phaseEl && !progressEl && !detailEl) {
+    return;
+  }
+
+  if (phase === "downloading") {
+    const progress = computeBootProgress(loadedBytes, totalBytes);
+    if (phaseEl) {
+      phaseEl.textContent = msgs.bootPhaseDownloading;
+    }
+    if (progressEl) {
+      if (progress.determinate) {
+        progressEl.value = progress.percent;
+      } else {
+        progressEl.removeAttribute("value");
+      }
+    }
+    if (detailEl) {
+      if (progress.determinate) {
+        detailEl.textContent = `${progress.percent}% (${formatBootBytes(progress.loadedBytes)} / ${formatBootBytes(progress.totalBytes)})`;
+      } else if (progress.loadedBytes > 0) {
+        detailEl.textContent = `${msgs.bootProgressDownloadedPrefix}${formatBootBytes(progress.loadedBytes)}`;
+      } else {
+        detailEl.textContent = "";
+      }
+    }
+    return;
+  }
+
+  if (phase === "initializing") {
+    if (phaseEl) {
+      phaseEl.textContent = msgs.bootPhaseInitializing;
+    }
+    if (progressEl) {
+      progressEl.removeAttribute("value");
+    }
+    if (detailEl) {
+      detailEl.textContent = "";
+    }
+    return;
+  }
+
+  if (phase === "launching") {
+    if (phaseEl) {
+      phaseEl.textContent = msgs.bootPhaseLaunching;
+    }
+    if (progressEl) {
+      progressEl.value = 100;
+    }
+    if (detailEl) {
+      detailEl.textContent = "";
     }
   }
-  const bytes = await response.arrayBuffer();
-  return WebAssembly.instantiate(bytes, imports);
+}
+
+function isFatalWasmCrashError(errOrEvent) {
+  if (!errOrEvent) {
+    return false;
+  }
+  const err =
+    errOrEvent.error !== undefined && errOrEvent.error !== null
+      ? errOrEvent.error
+      : errOrEvent.reason !== undefined && errOrEvent.reason !== null
+        ? errOrEvent.reason
+        : errOrEvent;
+
+  if (typeof WebAssembly !== "undefined") {
+    if (
+      (typeof WebAssembly.RuntimeError === "function" && err instanceof WebAssembly.RuntimeError) ||
+      (typeof WebAssembly.CompileError === "function" && err instanceof WebAssembly.CompileError) ||
+      (typeof WebAssembly.LinkError === "function" && err instanceof WebAssembly.LinkError)
+    ) {
+      return true;
+    }
+  }
+
+  const errName = err && typeof err.name === "string" ? err.name : "";
+  if (
+    errName === "RuntimeError" ||
+    errName === "WebAssembly.RuntimeError" ||
+    errName === "CompileError" ||
+    errName === "LinkError"
+  ) {
+    return true;
+  }
+
+  const errMsg = err && typeof err.message === "string" ? err.message : typeof err === "string" ? err : "";
+  const eventMsg = typeof errOrEvent.message === "string" ? errOrEvent.message : "";
+  const stack = err && typeof err.stack === "string" ? err.stack : "";
+
+  if (
+    FATAL_WASM_MESSAGE_PATTERN.test(errMsg) ||
+    FATAL_WASM_MESSAGE_PATTERN.test(eventMsg) ||
+    stack.includes("wasm-function[") ||
+    stack.includes("[wasm code]")
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+let recoveryScreenMounted = false;
+
+function resetRecoveryUiStateForTest() {
+  recoveryScreenMounted = false;
+}
+
+function renderRecoveryUi(error, options = {}) {
+  if (typeof document === "undefined") {
+    return null;
+  }
+  const isCrash = Boolean(options.isCrash);
+  if (recoveryScreenMounted && !options.force) {
+    return document.getElementById("tt-recovery-overlay") || document.getElementById("tt-recovery-card");
+  }
+  recoveryScreenMounted = true;
+
+  const msgs = getBootMessages();
+  const detail = error && error.message ? String(error.message) : String(error || "Unknown error");
+  if (isCrash) {
+    console.error("[tamatsuzura] Fatal Wasm runtime error:", error);
+  } else {
+    console.error("[tamatsuzura] Failed to boot Wasm client:", error);
+  }
+
+  const reloadFn =
+    typeof options.reloadFn === "function"
+      ? options.reloadFn
+      : () => {
+          if (typeof window !== "undefined" && window.location && typeof window.location.reload === "function") {
+            window.location.reload();
+          }
+        };
+  const clearCacheFn =
+    typeof options.clearCacheFn === "function"
+      ? options.clearCacheFn
+      : () => clearAppShellCacheAndServiceWorkers({ baseDirUrl: APP_BASE_URL });
+  const disableUnloadGuard = () => {
+    if (
+      typeof globalThis !== "undefined" &&
+      globalThis.__tamatsuzuraStorage &&
+      typeof globalThis.__tamatsuzuraStorage.setBeforeUnloadGuard === "function"
+    ) {
+      try {
+        globalThis.__tamatsuzuraStorage.setBeforeUnloadGuard(false);
+      } catch (_err) {
+        // Non-fatal during recovery reload
+      }
+    }
+  };
+
+  const card = document.createElement("div");
+  card.id = "tt-recovery-card";
+  card.className = "tt-boot-screen tt-boot-error tt-recovery-card";
+  card.setAttribute("role", "alert");
+  card.setAttribute("data-recovery-mode", isCrash ? "crash" : "boot");
+
+  const heading = document.createElement("h1");
+  heading.className = "tt-recovery-heading";
+  heading.textContent = isCrash ? msgs.bootCrashHeading : msgs.bootErrorHeading;
+
+  const body = document.createElement("p");
+  body.className = "tt-recovery-detail";
+  const prefix = isCrash ? msgs.bootCrashBodyPrefix : msgs.bootErrorBodyPrefix;
+  body.textContent = error && error.code === "BOOT_TIMEOUT" ? detail : `${prefix}${detail}`;
+
+  const draftNote = document.createElement("p");
+  draftNote.className = "tt-recovery-draft-note";
+  draftNote.textContent = msgs.bootDraftSafeNote;
+
+  const actions = document.createElement("div");
+  actions.className = "tt-recovery-actions";
+
+  const statusLine = document.createElement("p");
+  statusLine.className = "tt-recovery-status";
+  statusLine.setAttribute("role", "status");
+
+  const flushPendingDraftsBeforeReload = async () => {
+    const storageBridge =
+      typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraStorage : null;
+    if (typeof flushPendingDraftsBestEffort === "function") {
+      await flushPendingDraftsBestEffort(storageBridge);
+    } else if (storageBridge && typeof storageBridge.flushPending === "function") {
+      try {
+        await Promise.resolve(storageBridge.flushPending());
+      } catch (_err) {
+        // Non-fatal during recovery reload
+      }
+    }
+  };
+
+  const reloadBtn = document.createElement("button");
+  reloadBtn.type = "button";
+  reloadBtn.className = "tt-btn tt-btn-primary tt-recovery-reload-btn";
+  reloadBtn.setAttribute("data-recovery-action", "reload");
+  reloadBtn.textContent = msgs.bootReloadButton;
+  reloadBtn.addEventListener("click", async () => {
+    reloadBtn.disabled = true;
+    clearBtn.disabled = true;
+    await flushPendingDraftsBeforeReload();
+    disableUnloadGuard();
+    reloadFn();
+  });
+
+  const clearBtn = document.createElement("button");
+  clearBtn.type = "button";
+  clearBtn.className = "tt-btn tt-btn-secondary tt-recovery-clear-btn";
+  clearBtn.setAttribute("data-recovery-action", "clear-cache");
+  clearBtn.textContent = msgs.bootClearCacheButton;
+  clearBtn.addEventListener("click", async () => {
+    reloadBtn.disabled = true;
+    clearBtn.disabled = true;
+    statusLine.textContent = msgs.bootClearingCache;
+    try {
+      await flushPendingDraftsBeforeReload();
+      const result = await clearCacheFn();
+      if (result && Array.isArray(result.errors) && result.errors.length > 0) {
+        throw new Error(result.errors.join("; "));
+      }
+      disableUnloadGuard();
+      reloadFn();
+    } catch (clearErr) {
+      const errMsg = clearErr && clearErr.message ? String(clearErr.message) : String(clearErr);
+      statusLine.textContent = `${msgs.bootClearCacheFailedPrefix}${errMsg}`;
+      reloadBtn.disabled = false;
+      clearBtn.disabled = false;
+    }
+  });
+
+  actions.appendChild(reloadBtn);
+  actions.appendChild(clearBtn);
+  card.appendChild(heading);
+  card.appendChild(body);
+  card.appendChild(draftNote);
+  card.appendChild(actions);
+  card.appendChild(statusLine);
+
+  const bootStatusEl = document.getElementById("tt-boot-status");
+  if (!isCrash && bootStatusEl) {
+    bootStatusEl.textContent = "";
+    bootStatusEl.className = "tt-boot-error-host";
+    bootStatusEl.appendChild(card);
+    return card;
+  }
+
+  // Mount runtime crash (or post-boot failure) recovery overlay on <html> so Miso's
+  // VDOM on <body> can never clobber or race with the recovery controls.
+  const existingOverlay = document.getElementById("tt-recovery-overlay");
+  if (existingOverlay) {
+    existingOverlay.remove();
+  }
+  const overlay = document.createElement("div");
+  overlay.id = "tt-recovery-overlay";
+  overlay.className = "tt-recovery-overlay";
+  overlay.setAttribute("role", "alertdialog");
+  overlay.setAttribute("aria-modal", "true");
+  overlay.appendChild(card);
+  const host = document.documentElement || document.body;
+  if (host) {
+    host.appendChild(overlay);
+  }
+  return overlay;
+}
+
+function renderBootError(error) {
+  return renderRecoveryUi(error, { isCrash: false });
+}
+
+function installFatalCrashHandlers(win = typeof window !== "undefined" ? window : null, onCrash = null) {
+  if (!win || typeof win.addEventListener !== "function") {
+    return () => {};
+  }
+  const report =
+    typeof onCrash === "function"
+      ? onCrash
+      : (err) => {
+          renderRecoveryUi(err, { isCrash: true });
+        };
+  const onError = (event) => {
+    if (isFatalWasmCrashError(event)) {
+      report(event && event.error ? event.error : new Error((event && event.message) || "Wasm runtime error"));
+    }
+  };
+  const onUnhandledRejection = (event) => {
+    if (isFatalWasmCrashError(event)) {
+      report(event && event.reason !== undefined ? event.reason : new Error("Unhandled Wasm runtime rejection"));
+    }
+  };
+  win.addEventListener("error", onError);
+  win.addEventListener("unhandledrejection", onUnhandledRejection);
+  return () => {
+    if (typeof win.removeEventListener === "function") {
+      win.removeEventListener("error", onError);
+      win.removeEventListener("unhandledrejection", onUnhandledRejection);
+    }
+  };
+}
+
+function makeBootTimeoutError() {
+  const msgs = getBootMessages();
+  const err = new Error(msgs.bootTimeoutError);
+  err.name = "BootTimeoutError";
+  err.code = "BOOT_TIMEOUT";
+  return err;
+}
+
+async function instantiateWasm(url, imports, options = {}) {
+  const fetchImpl = typeof options.fetchImpl === "function" ? options.fetchImpl : fetch;
+  const onProgress = typeof options.onProgress === "function" ? options.onProgress : updateBootProgressUi;
+  const timeoutMs = resolveBootTimeoutMs(options.timeoutMs);
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  let timedOut = false;
+  let timeoutId = null;
+  let activeReader = null;
+
+  const clearBootTimer = () => {
+    if (timeoutId !== null) {
+      clearTimeout(timeoutId);
+      timeoutId = null;
+    }
+  };
+
+  timeoutId = setTimeout(() => {
+    timedOut = true;
+    if (activeReader && typeof activeReader.cancel === "function") {
+      activeReader.cancel(makeBootTimeoutError()).catch(() => {});
+    }
+    if (controller) {
+      controller.abort();
+    }
+  }, timeoutMs);
+
+  try {
+    const fetchInit = controller
+      ? { credentials: "same-origin", signal: controller.signal }
+      : { credentials: "same-origin" };
+    const response = await fetchImpl(url, fetchInit);
+    if (timedOut) {
+      throw makeBootTimeoutError();
+    }
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} while fetching ${url}`);
+    }
+
+    const getHeader = (name) =>
+      response.headers && typeof response.headers.get === "function"
+        ? response.headers.get(name) || ""
+        : "";
+    const contentType = getHeader("content-type").split(";")[0].trim().toLowerCase();
+    const contentEncoding = getHeader("content-encoding").trim().toLowerCase();
+    const isCompressed = contentEncoding !== "" && contentEncoding !== "identity";
+    const rawLen = Number(getHeader("content-length"));
+    const totalBytes = !isCompressed && Number.isFinite(rawLen) && rawLen > 0 ? rawLen : null;
+    const hasReadableBody = Boolean(response.body && typeof response.body.getReader === "function");
+
+    onProgress({ phase: "downloading", loadedBytes: 0, totalBytes });
+
+    // Single-pass streaming compilation without response.clone() to keep peak memory low
+    // on iOS Safari / WebKit while reporting live download progress.
+    if (
+      contentType === "application/wasm" &&
+      typeof WebAssembly.instantiateStreaming === "function" &&
+      hasReadableBody &&
+      typeof ReadableStream === "function" &&
+      typeof Response === "function"
+    ) {
+      const reader = response.body.getReader();
+      activeReader = reader;
+      let loadedBytes = 0;
+      const trackedStream = new ReadableStream({
+        async pull(streamController) {
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (timedOut) {
+                clearBootTimer();
+                streamController.error(makeBootTimeoutError());
+                return;
+              }
+              if (done) {
+                clearBootTimer();
+                activeReader = null;
+                onProgress({ phase: "initializing", loadedBytes, totalBytes });
+                streamController.close();
+                return;
+              }
+              if (value && value.byteLength) {
+                loadedBytes += value.byteLength;
+                onProgress({ phase: "downloading", loadedBytes, totalBytes });
+                streamController.enqueue(value);
+                return;
+              }
+            }
+          } catch (readErr) {
+            clearBootTimer();
+            activeReader = null;
+            streamController.error(timedOut ? makeBootTimeoutError() : readErr);
+          }
+        },
+        cancel(reason) {
+          clearBootTimer();
+          activeReader = null;
+          return reader.cancel(reason).catch(() => {});
+        },
+      });
+      const trackedResponse = new Response(trackedStream, {
+        status: 200,
+        headers: { "Content-Type": "application/wasm" },
+      });
+      return await WebAssembly.instantiateStreaming(trackedResponse, imports);
+    }
+
+    // Fallback for non-application/wasm MIME or runtimes without instantiateStreaming,
+    // still avoiding response.clone().
+    if (hasReadableBody) {
+      const reader = response.body.getReader();
+      activeReader = reader;
+      const chunks = [];
+      let loadedBytes = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (timedOut) {
+          throw makeBootTimeoutError();
+        }
+        if (done) {
+          break;
+        }
+        if (value && value.byteLength) {
+          chunks.push(value);
+          loadedBytes += value.byteLength;
+          onProgress({ phase: "downloading", loadedBytes, totalBytes });
+        }
+      }
+      clearBootTimer();
+      activeReader = null;
+      onProgress({ phase: "initializing", loadedBytes, totalBytes });
+      const bytes = new Uint8Array(loadedBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      chunks.length = 0;
+      return await WebAssembly.instantiate(bytes, imports);
+    }
+
+    const bytes = await response.arrayBuffer();
+    if (timedOut) {
+      throw makeBootTimeoutError();
+    }
+    clearBootTimer();
+    onProgress({ phase: "initializing", loadedBytes: bytes.byteLength, totalBytes });
+    return await WebAssembly.instantiate(bytes, imports);
+  } catch (err) {
+    if (timedOut) {
+      throw makeBootTimeoutError();
+    }
+    throw err;
+  } finally {
+    clearBootTimer();
+    activeReader = null;
+  }
 }
 
 function mountSwBanner(banner) {
@@ -480,6 +960,8 @@ async function boot() {
   Object.assign(wasmExports, instance.exports);
   wasi.initialize(instance);
 
+  updateBootProgressUi({ phase: "launching" });
+
   // Register Service Worker after Wasm download/instantiation to avoid competing for first-load bandwidth.
   registerServiceWorker();
 
@@ -492,4 +974,5 @@ async function boot() {
   await instance.exports.hs_start();
 }
 
+installFatalCrashHandlers();
 boot().catch(renderBootError);

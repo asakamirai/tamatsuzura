@@ -29,7 +29,7 @@ M0〜M54 完了済み。現在は **M55: フロントエンド配信最適化（
 
 - [x] Phase 1: ビルドパイプラインの minify・コンテンツハッシュ・事前圧縮（`.br`/`.gz`）・Wasm サイズ最適化
 - [x] Phase 2: Warp / Apache 事前圧縮＆`immutable` 配信と `sw.js` 差分キャッシュ更新・`setup.sh --dry-run` 検証
-- [ ] Phase 3: Wasm 起動進捗・タイムアウト・メモリ削減・起動／クラッシュ自己復旧 UI・診断キャッシュ再構築
+- [x] Phase 3: Wasm 起動進捗・タイムアウト・メモリ削減・起動／クラッシュ自己復旧 UI・診断キャッシュ再構築
 - [ ] Phase 4: 実稼働 API・Playwright E2E 配信＆復旧検証・ドキュメント同期・完了アーカイブ (`M55.md`)
 
 ※ 先送り課題は [project/backlog.md](./project/backlog.md)、完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md) を参照。

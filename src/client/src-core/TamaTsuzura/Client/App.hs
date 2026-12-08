@@ -676,6 +676,8 @@ data SystemDiagnosticsClient = SystemDiagnosticsClient
       -- ^ ブラウザの Service Worker 登録・制御・キャッシュ状態を取得する
     , checkServiceWorkerUpdate :: !(IO Ffi.SwUpdateCheckResult)
       -- ^ 手動で @registration.update()@ を実行して更新有無を判定する
+    , rebuildAppCache          :: !(IO Ffi.CacheRebuildResult)
+      -- ^ Service Worker 解除および App Shell キャッシュ消去を実行してページを再読み込みする
     }
 
 -- | 何も行わないテスト用 'SystemDiagnosticsClient'。
@@ -688,6 +690,12 @@ noopSystemDiagnosticsClient = SystemDiagnosticsClient
             { outcome = Ffi.SwUpdateUnsupported
             , status  = Ffi.emptyServiceWorkerStatus
             }
+    , rebuildAppCache          =
+        pure Ffi.CacheRebuildResult
+            { outcome           = Ffi.CacheRebuildFailed "Unsupported"
+            , unregisteredCount = 0
+            , deletedCaches     = []
+            }
     }
 
 -- | ブラウザ JSFFI 診断ブリッジを用いる標準 'SystemDiagnosticsClient'。
@@ -696,6 +704,7 @@ browserSystemDiagnosticsClient = SystemDiagnosticsClient
     { readClientBuildInfo      = Ffi.readClientBuildInfo
     , readServiceWorkerStatus  = Ffi.readServiceWorkerStatus
     , checkServiceWorkerUpdate = Ffi.checkServiceWorkerUpdate
+    , rebuildAppCache          = Ffi.rebuildAppCache
     }
 
 -- | Miso コンポーネント実行時に外部から注入される不変の依存環境。
@@ -953,32 +962,41 @@ compareClientAndServerVersion clientInfo serverInfo =
 
 -- | 「バージョン情報」モーダルの状態。
 data VersionInfoModalState = VersionInfoModalState
-    { modalOpen       :: !Bool
+    { modalOpen              :: !Bool
       -- ^ モーダルを表示中か
-    , clientBuildInfo :: !Ffi.ClientBuildInfo
+    , clientBuildInfo        :: !Ffi.ClientBuildInfo
       -- ^ HTML @\<meta\>@ タグから読み取ったクライアントビルド・デプロイ情報
-    , serverState     :: !ServerVersionLoadState
+    , serverState            :: !ServerVersionLoadState
       -- ^ @GET /api/system/version@ の取得状態
-    , swStatus        :: !Ffi.ServiceWorkerStatus
+    , swStatus               :: !Ffi.ServiceWorkerStatus
       -- ^ ブラウザの Service Worker 登録・制御・キャッシュ状態
-    , isCheckingSw    :: !Bool
+    , isCheckingSw           :: !Bool
       -- ^ 手動 @registration.update()@ を実行中か
-    , swCheckOutcome  :: !(Maybe Ffi.SwUpdateOutcome)
+    , swCheckOutcome         :: !(Maybe Ffi.SwUpdateOutcome)
       -- ^ 直近の手動更新確認結果
-    , fetchSeq        :: !Int
+    , confirmingCacheRebuild :: !Bool
+      -- ^ キャッシュ再構築のインライン確認ステップを表示中か
+    , isRebuildingCache      :: !Bool
+      -- ^ Service Worker 解除および App Shell キャッシュ再構築を実行中か
+    , cacheRebuildOutcome    :: !(Maybe Ffi.CacheRebuildOutcome)
+      -- ^ 直近のキャッシュ再構築結果
+    , fetchSeq               :: !Int
       -- ^ 古い非同期応答を破棄するための世代トークン
     } deriving (Eq)
 
 -- | 既定の閉じた 'VersionInfoModalState'。
 emptyVersionInfoModalState :: VersionInfoModalState
 emptyVersionInfoModalState = VersionInfoModalState
-    { modalOpen       = False
-    , clientBuildInfo = Ffi.emptyClientBuildInfo
-    , serverState     = ServerVersionIdle
-    , swStatus        = Ffi.emptyServiceWorkerStatus
-    , isCheckingSw    = False
-    , swCheckOutcome  = Nothing
-    , fetchSeq        = 0
+    { modalOpen              = False
+    , clientBuildInfo        = Ffi.emptyClientBuildInfo
+    , serverState            = ServerVersionIdle
+    , swStatus               = Ffi.emptyServiceWorkerStatus
+    , isCheckingSw           = False
+    , swCheckOutcome         = Nothing
+    , confirmingCacheRebuild = False
+    , isRebuildingCache      = False
+    , cacheRebuildOutcome    = Nothing
+    , fetchSeq               = 0
     }
 
 -- | アカウント設定モーダル内でいずれかの変更 API リクエストが進行中かを返す。
@@ -2868,6 +2886,14 @@ data ClientAction
       -- ^ 「バージョン情報」モーダル内から手動で @registration.update()@ を実行する
     | SwUpdateCheckCompleted !Int !Ffi.SwUpdateCheckResult
       -- ^ 手動 Service Worker 更新確認の完了通知 (取得世代, 判定結果と最新 SW 状態)
+    | RequestRebuildAppCache
+      -- ^ 「バージョン情報」モーダル内でキャッシュ再構築の確認ステップを開く
+    | CancelRebuildAppCache
+      -- ^ キャッシュ再構築の確認ステップをキャンセルする
+    | ConfirmRebuildAppCache
+      -- ^ キャッシュ再構築を確定し、SW 解除・キャッシュ消去・ページ再読み込みを実行する
+    | AppCacheRebuildCompleted !Int !Ffi.CacheRebuildResult
+      -- ^ キャッシュ再構築処理の完了通知 (取得世代, 実行結果)
     | ToggleStatsPopover
       -- ^ ステータスバーの執筆統計詳細ポップオーバーを開閉する
     | CloseStatsPopover
@@ -6087,6 +6113,7 @@ requiresPendingBodyFlush action = case action of
     ApplyConflictLocalCopy{}             -> True
     RecoverConflictAsNewDocument{}       -> True
     RequestLogout                        -> True
+    ConfirmRebuildAppCache               -> True
     BrowserPopState{}                    -> True
     _                                    -> False
 
@@ -6273,6 +6300,10 @@ mayAffectPreview action = case action of
     ServerVersionLoadedResult{}           -> False
     TriggerSwUpdateCheck                  -> False
     SwUpdateCheckCompleted{}              -> False
+    RequestRebuildAppCache                -> False
+    CancelRebuildAppCache                 -> False
+    ConfirmRebuildAppCache                -> False
+    AppCacheRebuildCompleted{}            -> False
     OpenMacroRepeatModal{}                -> False
     CloseMacroRepeatModal                 -> False
     UpdateMacroRepeatSlot{}               -> False
@@ -6410,6 +6441,10 @@ mayAffectWritingStats action = case action of
     MacrosJsonFilePicked{}                         -> False
     ShortcutsJsonExported{}                        -> False
     ShortcutsJsonFilePicked{}                      -> False
+    RequestRebuildAppCache                         -> False
+    CancelRebuildAppCache                          -> False
+    ConfirmRebuildAppCache                         -> False
+    AppCacheRebuildCompleted{}                     -> False
     FlushSplitPreview{}                            -> False
     _                                              -> True
 
@@ -6695,6 +6730,10 @@ mayChangeSelectedDocument action = case action of
     ServerVersionLoadedResult{}               -> False
     TriggerSwUpdateCheck                      -> False
     SwUpdateCheckCompleted{}                  -> False
+    RequestRebuildAppCache                    -> False
+    CancelRebuildAppCache                     -> False
+    ConfirmRebuildAppCache                    -> False
+    AppCacheRebuildCompleted{}                -> False
     _                                         -> True
 
 -- | Miso の MVU 更新関数。純粋な状態更新・認証状態管理・API 呼び出し・CodeMirror 6 コマンド送出を調停し、
@@ -7111,14 +7150,14 @@ updateClientCore env action = case action of
                                 modify $ \ s -> s
                                     { pendingNavigation  = Just (NavPopStateRoute targetRoute)
                                     , shortcutsModalOpen = False
-                                    , versionInfo        = closeVersionInfoState s.versionInfo
+                                    , versionInfo        = closeVersionInfoIfIdle s.versionInfo
                                     , backupZip          = closeBackupZipIfIdle s.backupZip
                                     }
                             else do
                                 modify $ \ s -> s
                                     { pendingDeepLinkDocId = Nothing
                                     , shortcutsModalOpen   = False
-                                    , versionInfo          = closeVersionInfoState s.versionInfo
+                                    , versionInfo          = closeVersionInfoIfIdle s.versionInfo
                                     , backupZip            = closeBackupZipIfIdle s.backupZip
                                     }
                                 case targetRoute of
@@ -13245,7 +13284,7 @@ updateClientCore env action = case action of
         modify (setNoticePaused False)
     OpenVersionInfoModal -> do
         st <- get
-        when (not (hasBlockingModalOpen st) || st.versionInfo.modalOpen) $ do
+        when ((not (hasBlockingModalOpen st) || st.versionInfo.modalOpen) && not st.versionInfo.isRebuildingCache) $ do
             let nextFetchSeq :: Int
                 nextFetchSeq = st.versionInfo.fetchSeq + 1
 
@@ -13259,21 +13298,26 @@ updateClientCore env action = case action of
                 , commandPaletteOpen = False
                 , exportModalOpen    = False
                 , versionInfo        = s.versionInfo
-                    { modalOpen      = True
-                    , serverState    = initialServerState
-                    , isCheckingSw   = False
-                    , swCheckOutcome = Nothing
-                    , fetchSeq       = nextFetchSeq
+                    { modalOpen              = True
+                    , serverState            = initialServerState
+                    , isCheckingSw           = False
+                    , swCheckOutcome         = Nothing
+                    , confirmingCacheRebuild = False
+                    , isRebuildingCache      = False
+                    , cacheRebuildOutcome    = Nothing
+                    , fetchSeq               = nextFetchSeq
                     }
                 }
             io (VersionDiagnosticsLoaded nextFetchSeq <$> env.diagnostics.readClientBuildInfo <*> env.diagnostics.readServiceWorkerStatus)
             when shouldFetchServer $
                 withAuthedApi (fmap (ServerVersionLoadedResult st.authSessionSeq nextFetchSeq) . fetchSystemVersion)
-    CloseVersionInfoModal ->
-        modify (\ s -> s { versionInfo = closeVersionInfoState s.versionInfo })
+    CloseVersionInfoModal -> do
+        st <- get
+        unless st.versionInfo.isRebuildingCache $
+            modify (\ s -> s { versionInfo = closeVersionInfoState s.versionInfo })
     RefreshVersionInfo -> do
         st <- get
-        when st.versionInfo.modalOpen $ do
+        when (st.versionInfo.modalOpen && not st.versionInfo.isRebuildingCache) $ do
             let nextFetchSeq :: Int
                 nextFetchSeq = st.versionInfo.fetchSeq + 1
 
@@ -13284,10 +13328,13 @@ updateClientCore env action = case action of
                 shouldFetchServer = nextServerState == ServerVersionLoading
             modify $ \ s -> s
                 { versionInfo = s.versionInfo
-                    { serverState    = nextServerState
-                    , isCheckingSw   = False
-                    , swCheckOutcome = Nothing
-                    , fetchSeq       = nextFetchSeq
+                    { serverState            = nextServerState
+                    , isCheckingSw           = False
+                    , swCheckOutcome         = Nothing
+                    , confirmingCacheRebuild = False
+                    , isRebuildingCache      = False
+                    , cacheRebuildOutcome    = Nothing
+                    , fetchSeq               = nextFetchSeq
                     }
                 }
             io (VersionDiagnosticsLoaded nextFetchSeq <$> env.diagnostics.readClientBuildInfo <*> env.diagnostics.readServiceWorkerStatus)
@@ -13323,7 +13370,7 @@ updateClientCore env action = case action of
                     else s
     TriggerSwUpdateCheck -> do
         st <- get
-        when (st.versionInfo.modalOpen && not st.versionInfo.isCheckingSw) $ do
+        when (st.versionInfo.modalOpen && not st.versionInfo.isCheckingSw && not st.versionInfo.isRebuildingCache) $ do
             let curFetchSeq :: Int
                 curFetchSeq = st.versionInfo.fetchSeq
             modify $ \ s -> s
@@ -13341,6 +13388,57 @@ updateClientCore env action = case action of
                         { isCheckingSw   = False
                         , swStatus       = res.status
                         , swCheckOutcome = Just res.outcome
+                        }
+                    }
+                else s
+    RequestRebuildAppCache -> do
+        st <- get
+        when (st.versionInfo.modalOpen && not st.versionInfo.isCheckingSw && not st.versionInfo.isRebuildingCache) $
+            modify $ \ s -> s
+                { versionInfo = s.versionInfo
+                    { confirmingCacheRebuild = True
+                    , cacheRebuildOutcome    = Nothing
+                    }
+                }
+    CancelRebuildAppCache ->
+        modify $ \ s -> s
+            { versionInfo = s.versionInfo { confirmingCacheRebuild = False }
+            }
+    ConfirmRebuildAppCache -> do
+        st <- get
+        when
+            ( st.versionInfo.modalOpen
+                && st.versionInfo.confirmingCacheRebuild
+                && not st.versionInfo.isCheckingSw
+                && not st.versionInfo.isRebuildingCache
+            )
+            $ if st.networkStatus == NetworkOffline
+                then
+                    modify $ \ s -> s
+                        { versionInfo = s.versionInfo
+                            { confirmingCacheRebuild = False
+                            , cacheRebuildOutcome    = Just Ffi.CacheRebuildOffline
+                            }
+                        }
+                else do
+                    let curFetchSeq :: Int
+                        curFetchSeq = st.versionInfo.fetchSeq
+                    modify $ \ s -> s
+                        { versionInfo = s.versionInfo
+                            { confirmingCacheRebuild = False
+                            , isRebuildingCache      = True
+                            , cacheRebuildOutcome    = Nothing
+                            }
+                        }
+                    io (AppCacheRebuildCompleted curFetchSeq <$> env.diagnostics.rebuildAppCache)
+    AppCacheRebuildCompleted fSeq res ->
+        modify $ \ s ->
+            if s.versionInfo.modalOpen && s.versionInfo.fetchSeq == fSeq
+                then s
+                    { versionInfo = s.versionInfo
+                        { isRebuildingCache      = False
+                        , confirmingCacheRebuild = False
+                        , cacheRebuildOutcome    = Just res.outcome
                         }
                     }
                 else s
@@ -13702,14 +13800,14 @@ updateClientCore env action = case action of
                         else s { accountSettings = emptyAccountSettingsState }
                 else case currentAuthSession s of
                     Just session
-                        | s.networkStatus == NetworkOnline ->
+                        | s.networkStatus == NetworkOnline && not s.versionInfo.isRebuildingCache ->
                         s
                             { accountSettings = emptyAccountSettingsState
                                 { accountModalOpen        = True
                                 , accountDisplayNameInput = maybe "" toText session.user.displayName
                                 }
                             , shortcutsModalOpen = False
-                            , versionInfo        = closeVersionInfoState s.versionInfo
+                            , versionInfo        = closeVersionInfoIfIdle s.versionInfo
                             }
                     _ -> s
     InputAccountDisplayName raw ->
@@ -15867,10 +15965,17 @@ updateClientCore env action = case action of
 
     closeVersionInfoState :: VersionInfoModalState -> VersionInfoModalState
     closeVersionInfoState vi = vi
-        { modalOpen    = False
-        , isCheckingSw = False
-        , fetchSeq     = vi.fetchSeq + 1
+        { modalOpen              = False
+        , isCheckingSw           = False
+        , confirmingCacheRebuild = False
+        , isRebuildingCache      = False
+        , fetchSeq               = vi.fetchSeq + 1
         }
+
+    closeVersionInfoIfIdle :: VersionInfoModalState -> VersionInfoModalState
+    closeVersionInfoIfIdle vi
+        | vi.isRebuildingCache = vi
+        | otherwise            = closeVersionInfoState vi
 
     closeBackupZipIfIdle :: BackupZipModalState -> BackupZipModalState
     closeBackupZipIfIdle bz

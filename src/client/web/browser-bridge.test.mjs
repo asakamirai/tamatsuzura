@@ -28,6 +28,7 @@ import {
   checkServiceWorkerUpdateObject,
   clampSplitRatioPercent,
   classifyDocumentLinkClick,
+  clearAppShellCacheAndServiceWorkers,
   computeEditorLineForPreviewScrollTop,
   computeKeyboardSplitRatio,
   computePreviewScrollTopForEditorLine,
@@ -39,10 +40,12 @@ import {
   handleDocumentListLinkClick,
   handlePreviewAnchorClick,
   isInsideScrollableHorizontalIsland,
+  isOwnedShellCacheName,
   isSplitScrollSyncActive,
   normalizeDisplaySettings,
   readClientBuildInfoObject,
   readServiceWorkerStatusObject,
+  rebuildAppCacheAndReloadObject,
   resetSharedDbStateForTest,
   scrubSyncedDisplaySettingsToGuest,
   scrollPreviewToAnchorById,
@@ -1173,6 +1176,277 @@ describe("M38: client diagnostics and Service Worker update check bridge", () =>
     assert.equal(typeof swParsed.supported, "boolean");
     const updParsed = JSON.parse(await bridge.checkServiceWorkerUpdateJson());
     assert.equal(typeof updParsed.outcome, "string");
+    const rebuildParsed = JSON.parse(await bridge.rebuildAppCacheJson());
+    assert.equal(typeof rebuildParsed.outcome, "string");
+  });
+
+  it("isOwnedShellCacheName isolates sibling subdirectory caches and root timestamped caches while matching own and legacy caches", () => {
+    assert.equal(isOwnedShellCacheName("tamatsuzura-shell-abc123", "/"), true);
+    assert.equal(isOwnedShellCacheName("tamatsuzura-shell-abc123-20260401T000000Z", "/"), true);
+    assert.equal(isOwnedShellCacheName("tamatsuzura-shell-abc123-2026-04-01T00:00:00Z", "/"), true);
+    assert.equal(isOwnedShellCacheName("tamatsuzura-shell-abc123-2026-04-01T00:00:00Z", "/editor/"), false);
+    assert.equal(isOwnedShellCacheName("tamatsuzura-shell-abc123-20260401T000000Z", "/editor/"), false);
+    assert.equal(isOwnedShellCacheName("tamatsuzura-shell-abc123-/editor", "/"), false);
+    assert.equal(isOwnedShellCacheName("tamatsuzura-shell-abc123-/editor", "/editor/"), true);
+    assert.equal(isOwnedShellCacheName("tamatsuzura-shell-abc123-/editor@20260401T000000Z", "/editor/"), true);
+    assert.equal(isOwnedShellCacheName("tamatsuzura-shell-abc123-/other@20260401T000000Z", "/editor/"), false);
+    assert.equal(isOwnedShellCacheName("tamatsuzura-shell-abc123", "/editor/"), true);
+    assert.equal(isOwnedShellCacheName("unrelated-cache", "/"), false);
+  });
+
+  it("clearAppShellCacheAndServiceWorkers and rebuildAppCacheAndReloadObject protect offline sessions, sibling scopes, and IndexedDB", async () => {
+    const unregisteredScopes = [];
+    const deletedCacheKeys = [];
+    const makeReg = (scope) => ({
+      scope,
+      unregister: async () => {
+        unregisteredScopes.push(scope);
+        return true;
+      },
+    });
+    const ownTrailing = makeReg("https://example.com/editor/");
+    const ownLegacyBare = makeReg("https://example.com/editor");
+    const siblingAdmin = makeReg("https://example.com/editor-admin/");
+
+    const fakeCaches = {
+      keys: async () => [
+        "tamatsuzura-shell-v1-/editor@2026",
+        "tamatsuzura-shell-legacy",
+        "tamatsuzura-shell-v1-/editor-admin@2026",
+        "other-app-v1",
+      ],
+      delete: async (key) => {
+        deletedCacheKeys.push(key);
+        return true;
+      },
+    };
+
+    // Offline guard refuses to wipe caches or reload
+    let reloadCount = 0;
+    let guardValues = [];
+    const fakeStorage = {
+      setBeforeUnloadGuard: (val) => {
+        guardValues.push(val);
+      },
+    };
+    const offlineRes = await rebuildAppCacheAndReloadObject({
+      nav: { onLine: false, serviceWorker: { getRegistrations: async () => [ownTrailing] } },
+      win: { isSecureContext: true, location: { origin: "https://example.com" } },
+      cachesObj: fakeCaches,
+      derivedAppBase: "/editor/",
+      storageBridge: fakeStorage,
+      reloadFn: () => {
+        reloadCount += 1;
+      },
+    });
+    assert.equal(offlineRes.outcome, "offline");
+    assert.equal(reloadCount, 0);
+    assert.deepEqual(unregisteredScopes, []);
+    assert.deepEqual(deletedCacheKeys, []);
+
+    // Online rebuild unregisters own + legacy bare SW scopes, deletes owned caches only, clears unload guard, and reloads
+    const onlineRes = await rebuildAppCacheAndReloadObject({
+      nav: {
+        onLine: true,
+        serviceWorker: {
+          getRegistrations: async () => [ownTrailing, ownLegacyBare, siblingAdmin],
+        },
+      },
+      win: { isSecureContext: true, location: { origin: "https://example.com" } },
+      cachesObj: fakeCaches,
+      swHook: { getRegistration: () => ownTrailing },
+      derivedAppBase: "/editor/",
+      storageBridge: fakeStorage,
+      reloadFn: () => {
+        reloadCount += 1;
+      },
+    });
+    assert.equal(onlineRes.outcome, "reloaded");
+    assert.equal(onlineRes.unregisteredCount, 2);
+    assert.deepEqual(unregisteredScopes.sort(), [
+      "https://example.com/editor",
+      "https://example.com/editor/",
+    ]);
+    assert.deepEqual(onlineRes.deletedCaches, [
+      "tamatsuzura-shell-legacy",
+      "tamatsuzura-shell-v1-/editor@2026",
+    ]);
+    assert.deepEqual(deletedCacheKeys.sort(), [
+      "tamatsuzura-shell-legacy",
+      "tamatsuzura-shell-v1-/editor@2026",
+    ]);
+    assert.deepEqual(guardValues, [false]);
+    assert.equal(reloadCount, 1);
+
+    // Clear helper also surfaces storage errors without triggering reload
+    const errRes = await rebuildAppCacheAndReloadObject({
+      nav: {
+        onLine: true,
+        serviceWorker: {
+          getRegistrations: async () => {
+            throw new Error("SW lookup denied");
+          },
+        },
+      },
+      win: { isSecureContext: true, location: { origin: "https://example.com" } },
+      cachesObj: { keys: async () => [], delete: async () => true },
+      derivedAppBase: "/",
+      storageBridge: fakeStorage,
+      reloadFn: () => {
+        reloadCount += 1;
+      },
+    });
+    assert.equal(errRes.outcome, "error");
+    assert.match(errRes.detail, /SW lookup denied/);
+    assert.equal(reloadCount, 1);
+
+    // Standalone clear helper works even when caches API is absent
+    const noCacheClear = await clearAppShellCacheAndServiceWorkers({
+      nav: {},
+      win: { isSecureContext: true, location: { origin: "https://example.com" } },
+      cachesObj: null,
+      derivedAppBase: "/",
+    });
+    assert.equal(noCacheClear.unregisteredCount, 0);
+    assert.deepEqual(noCacheClear.deletedCaches, []);
+    assert.deepEqual(noCacheClear.errors, []);
+
+    // Fallback getRegistration() must NOT unregister a parent "/" SW scope when running under "/editor/"
+    let parentUnregistered = false;
+    const parentReg = {
+      scope: "https://example.com/",
+      unregister: async () => {
+        parentUnregistered = true;
+        return true;
+      },
+    };
+    const fallbackScopeRes = await clearAppShellCacheAndServiceWorkers({
+      nav: {
+        serviceWorker: {
+          getRegistration: async () => parentReg,
+        },
+      },
+      win: { isSecureContext: true, location: { origin: "https://example.com" } },
+      cachesObj: null,
+      derivedAppBase: "/editor/",
+    });
+    assert.equal(parentUnregistered, false);
+    assert.equal(fallbackScopeRes.unregisteredCount, 0);
+
+    // Debounced unsaved drafts are flushed and committed to IndexedDB BEFORE reloadFn executes
+    const prevIdb = globalThis.indexedDB;
+    resetSharedDbStateForTest();
+    globalThis.indexedDB = createFakeIndexedDb();
+    try {
+      const storage = new TamaTsuzuraDraftStorageBridge();
+      storage.scheduleSave(
+        JSON.stringify({
+          ownerId: "user-m55",
+          docId: "doc-m55-unsaved",
+          title: "未保存ドラフト",
+          body: "リロード前に IndexedDB へ確定される本文",
+          format: "markdown",
+          folder: "",
+          tags: [],
+          baseRevision: 1,
+          savedAt: "2026-12-08T19:00:00Z",
+        }),
+        400
+      );
+      let draftPersistedAtReloadTime = null;
+      const flushedRes = await rebuildAppCacheAndReloadObject({
+        nav: { onLine: true },
+        win: { isSecureContext: true, location: { origin: "https://example.com" } },
+        cachesObj: { keys: async () => [], delete: async () => true },
+        derivedAppBase: "/",
+        storageBridge: storage,
+        reloadFn: () => {
+          // Capture synchronous pending state at the exact instant reloadFn is invoked
+          draftPersistedAtReloadTime = storage.pendingRecords.size === 0;
+        },
+      });
+      assert.equal(flushedRes.outcome, "reloaded");
+      assert.equal(draftPersistedAtReloadTime, true);
+      const listRes = JSON.parse(await storage.listDrafts());
+      assert.equal(listRes.ok, true);
+      const savedDraft = listRes.drafts.find(
+        (d) => d.ownerId === "user-m55" && d.docId === "doc-m55-unsaved"
+      );
+      assert.ok(savedDraft, "Flushed draft must be persisted in IndexedDB");
+      assert.equal(savedDraft.body, "リロード前に IndexedDB へ確定される本文");
+
+      // Stale cached resolvedDb throwing synchronously from db.transaction() must recover via openDb() retry
+      const baseIdb = createFakeIndexedDb();
+      let openCount = 0;
+      resetSharedDbStateForTest();
+      globalThis.indexedDB = {
+        open(name, version) {
+          openCount += 1;
+          const req = baseIdb.open(name, version);
+          if (openCount === 1) {
+            const origHandlerSetter = Object.getOwnPropertyDescriptor(req, "onsuccess");
+            const wrapDbOnSuccess = (origFn) => (ev) => {
+              const db = req.result;
+              let firstTx = true;
+              const origTx = db.transaction.bind(db);
+              db.transaction = (...args) => {
+                if (firstTx) {
+                  firstTx = false;
+                  const err = new Error("The database connection is closing.");
+                  err.name = "InvalidStateError";
+                  throw err;
+                }
+                return origTx(...args);
+              };
+              if (typeof origFn === "function") {
+                origFn(ev);
+              }
+            };
+            let currentHandler = null;
+            Object.defineProperty(req, "onsuccess", {
+              configurable: true,
+              get: () => currentHandler,
+              set: (fn) => {
+                currentHandler = wrapDbOnSuccess(fn);
+                if (origHandlerSetter && origHandlerSetter.set) {
+                  origHandlerSetter.set.call(req, currentHandler);
+                }
+              },
+            });
+          }
+          return req;
+        },
+      };
+      const retryStorage = new TamaTsuzuraDraftStorageBridge();
+      // Warm resolvedDb on connection #1 (whose transaction() will throw synchronously)
+      await retryStorage.openDb();
+      retryStorage.scheduleSave(
+        JSON.stringify({
+          ownerId: "user-m55",
+          docId: "doc-m55-stale-retry",
+          title: "stale DB recovery",
+          body: "再接続リトライ後に永続化される本文",
+          format: "markdown",
+          folder: "",
+          tags: [],
+          baseRevision: 1,
+          savedAt: "2026-12-08T19:01:00Z",
+        }),
+        400
+      );
+      const retryFlushed = await retryStorage.flushPending();
+      assert.equal(retryFlushed, true);
+      assert.equal(openCount, 2, "flushPending must reopen DB after synchronous transaction() throw");
+      const retryList = JSON.parse(await retryStorage.listDrafts());
+      const retriedDraft = retryList.drafts.find(
+        (d) => d.ownerId === "user-m55" && d.docId === "doc-m55-stale-retry"
+      );
+      assert.ok(retriedDraft, "Draft must persist after stale resolvedDb retry");
+      assert.equal(retriedDraft.body, "再接続リトライ後に永続化される本文");
+    } finally {
+      resetSharedDbStateForTest();
+      globalThis.indexedDB = prevIdb;
+    }
   });
 });
 

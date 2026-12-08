@@ -2278,7 +2278,7 @@ class TamaTsuzuraDraftStorageBridge {
   flushPending() {
     this.capturePendingEditorBody();
     if (this.pendingRecords.size === 0) {
-      return;
+      return Promise.resolve(true);
     }
     const entries = [];
     for (const [key, record] of this.pendingRecords.entries()) {
@@ -2299,7 +2299,7 @@ class TamaTsuzuraDraftStorageBridge {
     this.pendingRecords.clear();
 
     if (entries.length === 0) {
-      return;
+      return Promise.resolve(true);
     }
 
     const activeEntries = () =>
@@ -2326,94 +2326,106 @@ class TamaTsuzuraDraftStorageBridge {
     const startFlushTx = (db) => {
       const validEntries = activeEntries();
       if (validEntries.length === 0) {
-        return;
+        return Promise.resolve(true);
       }
-      let settled = false;
-      const failOnce = (err) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        emitFlushFailed(err);
-      };
+      // Open transaction and object stores BEFORE constructing the Promise so a closed/stale
+      // cached resolvedDb throws synchronously to the catch (_syncErr) retry path below.
       const tx = db.transaction([DRAFTS_STORE, CACHED_DOCS_STORE], "readwrite");
       const store = tx.objectStore(DRAFTS_STORE);
       const cacheStore = tx.objectStore(CACHED_DOCS_STORE);
-      for (const entry of validEntries) {
-        const cleanRecord = { ...entry.record };
-        const needsLookup = Boolean(cleanRecord.__needsBodyLookup);
-        delete cleanRecord.__needsBodyLookup;
-        if (!needsLookup) {
-          store.put(cleanRecord);
-        } else {
-          const liveNow = this.resolveBodyForMetaSave(cleanRecord.ownerId, cleanRecord.docId);
-          if (liveNow !== null) {
-            cleanRecord.body = liveNow;
-            store.put(cleanRecord);
-          } else {
-            const draftReq = store.get([cleanRecord.ownerId, cleanRecord.docId]);
-            draftReq.onsuccess = () => {
-              const existing = draftReq.result;
-              if (existing && existing.ownerId === cleanRecord.ownerId && typeof existing.body === "string") {
-                cleanRecord.body = existing.body;
+      return new Promise((resolve) => {
+        let settled = false;
+        const failOnce = (err) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          emitFlushFailed(err);
+          resolve(false);
+        };
+        tx.oncomplete = () => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          for (const entry of validEntries) {
+            if (
+              this.docWriteGen.get(entry.key) === entry.docGen &&
+              this.getOwnerClearGen(entry.record.ownerId) === entry.ownerGen &&
+              !this.pendingRecords.has(entry.key)
+            ) {
+              this.emit({
+                type: "draftSaved",
+                docId: entry.record.docId,
+                savedAt: entry.record.savedAt,
+              });
+            }
+          }
+          resolve(true);
+        };
+        tx.onerror = () => failOnce(tx.error || new Error("IndexedDB flush failed"));
+        tx.onabort = () => failOnce(tx.error || new Error("IndexedDB flush aborted"));
+        try {
+          for (const entry of validEntries) {
+            const cleanRecord = { ...entry.record };
+            const needsLookup = Boolean(cleanRecord.__needsBodyLookup);
+            delete cleanRecord.__needsBodyLookup;
+            if (!needsLookup) {
+              store.put(cleanRecord);
+            } else {
+              const liveNow = this.resolveBodyForMetaSave(cleanRecord.ownerId, cleanRecord.docId);
+              if (liveNow !== null) {
+                cleanRecord.body = liveNow;
                 store.put(cleanRecord);
-                return;
+              } else {
+                const draftReq = store.get([cleanRecord.ownerId, cleanRecord.docId]);
+                draftReq.onsuccess = () => {
+                  const existing = draftReq.result;
+                  if (existing && existing.ownerId === cleanRecord.ownerId && typeof existing.body === "string") {
+                    cleanRecord.body = existing.body;
+                    store.put(cleanRecord);
+                    return;
+                  }
+                  const cacheReq = cacheStore.get([cleanRecord.ownerId, cleanRecord.docId]);
+                  cacheReq.onsuccess = () => {
+                    const cached = cacheReq.result;
+                    if (
+                      cached &&
+                      cached.ownerId === cleanRecord.ownerId &&
+                      cached.document &&
+                      typeof cached.document.body === "string"
+                    ) {
+                      cleanRecord.body = cached.document.body;
+                      store.put(cleanRecord);
+                    }
+                  };
+                };
               }
-              const cacheReq = cacheStore.get([cleanRecord.ownerId, cleanRecord.docId]);
-              cacheReq.onsuccess = () => {
-                const cached = cacheReq.result;
-                if (
-                  cached &&
-                  cached.ownerId === cleanRecord.ownerId &&
-                  cached.document &&
-                  typeof cached.document.body === "string"
-                ) {
-                  cleanRecord.body = cached.document.body;
-                  store.put(cleanRecord);
-                }
-              };
-            };
+            }
           }
+        } catch (putErr) {
+          failOnce(putErr);
         }
-      }
-      tx.oncomplete = () => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        for (const entry of validEntries) {
-          if (
-            this.docWriteGen.get(entry.key) === entry.docGen &&
-            this.getOwnerClearGen(entry.record.ownerId) === entry.ownerGen &&
-            !this.pendingRecords.has(entry.key)
-          ) {
-            this.emit({
-              type: "draftSaved",
-              docId: entry.record.docId,
-              savedAt: entry.record.savedAt,
-            });
-          }
-        }
-      };
-      tx.onerror = () => failOnce(tx.error || new Error("IndexedDB flush failed"));
-      tx.onabort = () => failOnce(tx.error || new Error("IndexedDB flush aborted"));
+      });
     };
 
     // Start the IndexedDB transaction synchronously inside pagehide/beforeunload when the DB
     // handle is already resolved, avoiding microtask deferral that browsers may drop on unload.
     if (resolvedDb) {
       try {
-        startFlushTx(resolvedDb);
-        return;
+        return startFlushTx(resolvedDb);
       } catch (_syncErr) {
         resolvedDb = null;
         sharedDbPromise = null;
       }
     }
 
-    this.openDb()
+    return this.openDb()
       .then(startFlushTx)
-      .catch(emitFlushFailed);
+      .catch((err) => {
+        emitFlushFailed(err);
+        return false;
+      });
   }
 
   deleteDraft(ownerId, docId) {
@@ -4863,6 +4875,274 @@ async function checkServiceWorkerUpdateObject(env = {}) {
   }
 }
 
+function normalizeAppBasePathname(rawPath) {
+  if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
+    return "/";
+  }
+  let p = rawPath.trim().split("?")[0].split("#")[0];
+  if (!p.startsWith("/")) {
+    p = `/${p}`;
+  }
+  if (!p.endsWith("/")) {
+    p = `${p}/`;
+  }
+  return p;
+}
+
+function isOwnedShellCacheName(cacheName, baseDirPathname = "/") {
+  if (typeof cacheName !== "string" || !cacheName.startsWith(SHELL_CACHE_PREFIX)) {
+    return false;
+  }
+  const normalizedBase = normalizeAppBasePathname(baseDirPathname).replace(/\/+$/, "");
+  const slashIdx = cacheName.indexOf("-/", SHELL_CACHE_PREFIX.length);
+  if (slashIdx >= 0) {
+    const suffixAfterDash = cacheName.slice(slashIdx + 1);
+    const deployPathPart = suffixAfterDash.split("@")[0].replace(/\/+$/, "");
+    return deployPathPart === normalizedBase;
+  }
+  const rest = cacheName.slice(SHELL_CACHE_PREFIX.length);
+  // M38+ root deployments with DEPLOY_TIMESTAMP append "-<timestamp>" (no leading "/").
+  // Restrict timestamped root caches to root ("") deployments so a co-located subdirectory
+  // deployment (e.g. "/editor/") never deletes the root deployment's active cache.
+  if (rest.includes("-")) {
+    return normalizedBase === "";
+  }
+  // Unsuffixed pre-M38 / dev shell cache (e.g. "tamatsuzura-shell-<hash>").
+  return true;
+}
+
+async function flushPendingDraftsBestEffort(storageBridge, timeoutMs = 2000) {
+  if (!storageBridge || typeof storageBridge.flushPending !== "function") {
+    return;
+  }
+  let timer = null;
+  try {
+    const flushPromise = Promise.resolve(storageBridge.flushPending()).catch(() => false);
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs);
+    });
+    await Promise.race([flushPromise, timeoutPromise]);
+  } catch (_err) {
+    // Best-effort flush must never block recovery reload
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+function resolveAppScopeTarget(derivedAppBase, baseDirUrl, win) {
+  let resolvedUrl = null;
+  if (baseDirUrl && typeof baseDirUrl.href === "string" && typeof baseDirUrl.pathname === "string") {
+    resolvedUrl = baseDirUrl;
+  } else {
+    const origin =
+      win && win.location && typeof win.location.origin === "string" && win.location.origin !== "null"
+        ? win.location.origin
+        : null;
+    const basePathname = normalizeAppBasePathname(derivedAppBase);
+    if (origin) {
+      try {
+        resolvedUrl = new URL(basePathname, origin);
+      } catch (_err) {
+        resolvedUrl = null;
+      }
+    }
+  }
+  const pathname = resolvedUrl
+    ? normalizeAppBasePathname(resolvedUrl.pathname)
+    : normalizeAppBasePathname(derivedAppBase);
+  const href = resolvedUrl ? resolvedUrl.href : null;
+  let legacyBareHref = null;
+  if (resolvedUrl && pathname.length > 1 && pathname.endsWith("/")) {
+    try {
+      legacyBareHref = new URL(pathname.slice(0, -1), resolvedUrl.origin).href;
+    } catch (_err) {
+      legacyBareHref = null;
+    }
+  }
+  return { pathname, href, legacyBareHref };
+}
+
+async function clearAppShellCacheAndServiceWorkers(env = {}) {
+  const nav = env.nav !== undefined ? env.nav : typeof navigator !== "undefined" ? navigator : null;
+  const win = env.win !== undefined ? env.win : typeof window !== "undefined" ? window : null;
+  const cachesObj = env.cachesObj !== undefined ? env.cachesObj : typeof caches !== "undefined" ? caches : null;
+  const swHook = env.swHook !== undefined ? env.swHook : typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraSw : null;
+  const derivedAppBase =
+    env.derivedAppBase !== undefined
+      ? env.derivedAppBase
+      : typeof globalThis !== "undefined"
+        ? globalThis.__TAMATSUZURA_DERIVED_APP_BASE__
+        : "";
+  const target = resolveAppScopeTarget(derivedAppBase, env.baseDirUrl || null, win);
+  const errors = [];
+  let unregisteredCount = 0;
+
+  // 1. Unregister only Service Worker registrations matching this app's scope (or M37 legacy bare scope).
+  let isSecure = true;
+  try {
+    isSecure = !win || win.isSecureContext !== false;
+  } catch (_err) {
+    isSecure = false;
+  }
+  const swContainer = isSecure ? getServiceWorkerContainerSafe(nav) : null;
+  const isRegistrationInScope = (reg) => {
+    if (!reg || typeof reg.unregister !== "function") {
+      return false;
+    }
+    if (!target.href) {
+      return true;
+    }
+    return reg.scope === target.href || (Boolean(target.legacyBareHref) && reg.scope === target.legacyBareHref);
+  };
+
+  const regsToUnregister = new Set();
+  if (swHook && typeof swHook.getRegistration === "function") {
+    try {
+      const hookedReg = swHook.getRegistration();
+      if (
+        hookedReg &&
+        typeof hookedReg.unregister === "function" &&
+        (typeof hookedReg.scope !== "string" || isRegistrationInScope(hookedReg))
+      ) {
+        regsToUnregister.add(hookedReg);
+      }
+    } catch (_err) {
+      // Ignore hook errors and fall back to container lookup
+    }
+  }
+  if (swContainer && typeof swContainer.getRegistrations === "function") {
+    try {
+      const regs = await swContainer.getRegistrations();
+      if (Array.isArray(regs)) {
+        for (const reg of regs) {
+          if (isRegistrationInScope(reg)) {
+            regsToUnregister.add(reg);
+          }
+        }
+      }
+    } catch (err) {
+      errors.push(err && err.message ? String(err.message) : String(err));
+    }
+  } else if (swContainer && typeof swContainer.getRegistration === "function" && regsToUnregister.size === 0) {
+    try {
+      const reg = await resolveCurrentSwRegistration(swContainer, swHook, target.pathname);
+      // Verify exact scope match because getRegistration(path) returns longest-prefix parent scopes.
+      if (isRegistrationInScope(reg)) {
+        regsToUnregister.add(reg);
+      }
+    } catch (err) {
+      errors.push(err && err.message ? String(err.message) : String(err));
+    }
+  }
+
+  for (const reg of regsToUnregister) {
+    try {
+      const removed = await reg.unregister();
+      if (removed !== false) {
+        unregisteredCount += 1;
+      }
+    } catch (err) {
+      errors.push(err && err.message ? String(err.message) : String(err));
+    }
+  }
+
+  // 2. Delete only Cache Storage entries owned by this TamaTsuzura deployment (never touch IndexedDB).
+  const deletedCaches = [];
+  if (cachesObj && typeof cachesObj.keys === "function" && typeof cachesObj.delete === "function") {
+    try {
+      const keys = await cachesObj.keys();
+      if (Array.isArray(keys)) {
+        const ownedKeys = keys.filter((key) => isOwnedShellCacheName(key, target.pathname));
+        for (const key of ownedKeys) {
+          try {
+            const deleted = await cachesObj.delete(key);
+            if (deleted !== false) {
+              deletedCaches.push(key);
+            }
+          } catch (err) {
+            errors.push(err && err.message ? String(err.message) : String(err));
+          }
+        }
+      }
+    } catch (err) {
+      errors.push(err && err.message ? String(err.message) : String(err));
+    }
+  }
+
+  deletedCaches.sort();
+  return { unregisteredCount, deletedCaches, errors };
+}
+
+async function rebuildAppCacheAndReloadObject(env = {}) {
+  const nav = env.nav !== undefined ? env.nav : typeof navigator !== "undefined" ? navigator : null;
+  const win = env.win !== undefined ? env.win : typeof window !== "undefined" ? window : null;
+  const storageBridge =
+    env.storageBridge !== undefined
+      ? env.storageBridge
+      : typeof globalThis !== "undefined"
+        ? globalThis.__tamatsuzuraStorage
+        : null;
+  const reloadFn =
+    typeof env.reloadFn === "function"
+      ? env.reloadFn
+      : () => {
+          if (win && win.location && typeof win.location.reload === "function") {
+            win.location.reload();
+          }
+        };
+
+  if (nav && nav.onLine === false) {
+    return {
+      outcome: "offline",
+      unregisteredCount: 0,
+      deletedCaches: [],
+      detail: null,
+    };
+  }
+
+  const cleared = await clearAppShellCacheAndServiceWorkers(env);
+  if (cleared.errors.length > 0) {
+    return {
+      outcome: "error",
+      unregisteredCount: cleared.unregisteredCount,
+      deletedCaches: cleared.deletedCaches,
+      detail: cleared.errors.join("; "),
+    };
+  }
+
+  // Commit any debounced local draft writes to IndexedDB before reloading so unsaved
+  // edits survive reliably even on iOS Safari where unload-time IDB transactions may abort.
+  await flushPendingDraftsBestEffort(storageBridge);
+
+  if (storageBridge && typeof storageBridge.setBeforeUnloadGuard === "function") {
+    try {
+      storageBridge.setBeforeUnloadGuard(false);
+    } catch (_err) {
+      // Non-fatal: reload will proceed
+    }
+  }
+
+  try {
+    reloadFn();
+  } catch (err) {
+    return {
+      outcome: "error",
+      unregisteredCount: cleared.unregisteredCount,
+      deletedCaches: cleared.deletedCaches,
+      detail: err && err.message ? String(err.message) : String(err || "Reload failed"),
+    };
+  }
+
+  return {
+    outcome: "reloaded",
+    unregisteredCount: cleared.unregisteredCount,
+    deletedCaches: cleared.deletedCaches,
+    detail: null,
+  };
+}
+
 class TamaTsuzuraDiagnosticsBridge {
   readClientBuildInfoJson() {
     try {
@@ -4888,6 +5168,16 @@ class TamaTsuzuraDiagnosticsBridge {
     } catch (err) {
       const detail = err && err.message ? String(err.message) : String(err || "Service Worker update check failed");
       return JSON.stringify({ outcome: "error", detail });
+    }
+  }
+
+  async rebuildAppCacheJson() {
+    try {
+      const result = await rebuildAppCacheAndReloadObject();
+      return JSON.stringify(result);
+    } catch (err) {
+      const detail = err && err.message ? String(err.message) : String(err || "App cache rebuild failed");
+      return JSON.stringify({ outcome: "error", unregisteredCount: 0, deletedCaches: [], detail });
     }
   }
 }
@@ -4939,6 +5229,7 @@ export {
   checkServiceWorkerUpdateObject,
   clampSplitRatioPercent,
   classifyDocumentLinkClick,
+  clearAppShellCacheAndServiceWorkers,
   compositeDocKey,
   computeEditorLineForPreviewScrollTop,
   computeKeyboardSplitRatio,
@@ -4948,15 +5239,18 @@ export {
   createScrollSyncGuard,
   extractPreviewAnchorTargetId,
   findPreviewClickJumpLine,
+  flushPendingDraftsBestEffort,
   handleDocumentListLinkClick,
   handlePreviewAnchorClick,
   isInsideScrollableHorizontalIsland,
+  isOwnedShellCacheName,
   isSplitScrollSyncActive,
   normalizeCompositeStoreRecord,
   normalizeDisplaySettings,
   openTamatsuzuraDb,
   readClientBuildInfoObject,
   readServiceWorkerStatusObject,
+  rebuildAppCacheAndReloadObject,
   resetSharedDbStateForTest,
   scrubSyncedDisplaySettingsToGuest,
   scrollPreviewToAnchorById,

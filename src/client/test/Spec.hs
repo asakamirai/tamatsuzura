@@ -303,11 +303,14 @@ import           TamaTsuzura.Client.EditorBridge
     )
 import           TamaTsuzura.Client.ExtensionRegistry (bundledExtensions)
 import           TamaTsuzura.Client.Ffi
-    ( ClientBuildInfo(..)
+    ( CacheRebuildOutcome(..)
+    , CacheRebuildResult(..)
+    , ClientBuildInfo(..)
     , RawFetchResult(..)
     , ServiceWorkerStatus(..)
     , SwUpdateCheckResult(..)
     , SwUpdateOutcome(..)
+    , decodeCacheRebuildResultJson
     , decodeClientBuildInfoJson
     , decodeFetchEnvelope
     , decodeFetchResultJson
@@ -13212,6 +13215,7 @@ spec = do
                         { readClientBuildInfo      = pure sampleBuild
                         , readServiceWorkerStatus  = pure sampleSw
                         , checkServiceWorkerUpdate = pure SwUpdateCheckResult { outcome = SwUpdateUpToDate, status = sampleSw }
+                        , rebuildAppCache          = pure CacheRebuildResult { outcome = CacheRebuildReloaded, unregisteredCount = 1, deletedCaches = ["tamatsuzura-shell-abc123def456"] }
                         }
                     }
                 unauthSt :: ClientState
@@ -13290,6 +13294,7 @@ spec = do
                         { readClientBuildInfo      = pure cliBuild
                         , readServiceWorkerStatus  = pure swBefore
                         , checkServiceWorkerUpdate = pure SwUpdateCheckResult { outcome = SwUpdateAvailable, status = swAfter }
+                        , rebuildAppCache          = pure CacheRebuildResult { outcome = CacheRebuildReloaded, unregisteredCount = 1, deletedCaches = ["tamatsuzura-shell-oldcache1234"] }
                         }
                     }
             authSt <- mkAuthenticatedState
@@ -13370,6 +13375,7 @@ spec = do
                         { readClientBuildInfo      = pure emptyClientBuildInfo
                         , readServiceWorkerStatus  = pure swInit
                         , checkServiceWorkerUpdate = pure SwUpdateCheckResult { outcome = SwUpdateAvailable, status = swNewer }
+                        , rebuildAppCache          = pure CacheRebuildResult { outcome = CacheRebuildFailed "cache error", unregisteredCount = 0, deletedCaches = [] }
                         }
                     }
 
@@ -13431,6 +13437,134 @@ spec = do
             let sAuthReset :: ClientState
                 sAuthReset = applyAuthSessionChecked jaMessages sOffModal.authSessionSeq (Right authSess) sOffModal
             sAuthReset.versionInfo.modalOpen `shouldBe` False
+
+        it "supports M55 Phase 3 cache rebuild confirmation, unsaved-change warning, offline guard, pending-body flush, and result decoding" $ do
+            -- Pure JSON decoder coverage
+            decodeCacheRebuildResultJson "{\"outcome\":\"reloaded\",\"unregisteredCount\":2,\"deletedCaches\":[\"tamatsuzura-shell-a\"]}"
+                `shouldBe` CacheRebuildResult
+                    { outcome           = CacheRebuildReloaded
+                    , unregisteredCount = 2
+                    , deletedCaches     = ["tamatsuzura-shell-a"]
+                    }
+            decodeCacheRebuildResultJson "{\"outcome\":\"offline\",\"unregisteredCount\":0,\"deletedCaches\":[]}"
+                `shouldBe` CacheRebuildResult
+                    { outcome           = CacheRebuildOffline
+                    , unregisteredCount = 0
+                    , deletedCaches     = []
+                    }
+            decodeCacheRebuildResultJson "{\"outcome\":\"error\",\"unregisteredCount\":0,\"deletedCaches\":[],\"detail\":\"Storage unavailable\"}"
+                `shouldBe` CacheRebuildResult
+                    { outcome           = CacheRebuildFailed "Storage unavailable"
+                    , unregisteredCount = 0
+                    , deletedCaches     = []
+                    }
+            case (decodeCacheRebuildResultJson "{invalid").outcome of
+                CacheRebuildFailed msg -> msg `shouldSatisfy` Txt.isInfixOf "Malformed"
+                other                  -> expectationFailure ("Expected CacheRebuildFailed, got: " <> show other)
+
+            -- MVU flow: inline confirmation, unsaved warning, cancel, confirm, failure, stale fetchSeq guard
+            rebuildCallsRef <- newIORef (0 :: Int)
+            rebuildResRef <- newIORef CacheRebuildResult
+                { outcome           = CacheRebuildReloaded
+                , unregisteredCount = 1
+                , deletedCaches     = ["tamatsuzura-shell-v1"]
+                }
+            doc <- mkSampleDocument "doc-m55-rebuild" "キャッシュ再構築テスト"
+            authBase <- mkAuthenticatedState
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict emptySystemVersionInfo))))
+            pendingFlushCallsRef <- newIORef (0 :: Int)
+            let env :: ClientEnv
+                env = baseEnv
+                    { consumePendingBody = do
+                        modifyIORef' pendingFlushCallsRef (+ 1)
+                        pure Nothing
+                    , diagnostics = noopSystemDiagnosticsClient
+                        { rebuildAppCache = do
+                            modifyIORef' rebuildCallsRef (+ 1)
+                            readIORef rebuildResRef
+                        }
+                    }
+            let openedSt :: ClientState
+                openedSt = applyDocumentCreated jaMessages (Right doc) authBase
+            (dirtyDocSt, _) <- runUpdateStep env (UpdateDraftTitle "未保存のタイトル") openedSt
+            (sOpen, _) <- runUpdateStep env OpenVersionInfoModal dirtyDocSt
+            (sAsk, _) <- runUpdateStep env RequestRebuildAppCache sOpen
+            sAsk.versionInfo.confirmingCacheRebuild `shouldBe` True
+            let confirmHtml :: Text
+                confirmHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sAsk (viewClient jaMessages sAsk)))
+            confirmHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.versionRebuildConfirmPrompt
+            confirmHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.versionRebuildUnsavedWarn
+            confirmHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.versionRebuildConfirmAction
+
+            -- Cancel closes confirmation without triggering rebuild
+            (sCancelled, _) <- runUpdateStep env CancelRebuildAppCache sAsk
+            sCancelled.versionInfo.confirmingCacheRebuild `shouldBe` False
+            readIORef rebuildCallsRef >>= (`shouldBe` 0)
+
+            -- Offline state blocks cache rebuild without invoking JS bridge
+            (sAskOff, _) <- runUpdateStep env RequestRebuildAppCache (sOpen { networkStatus = NetworkOffline })
+            (sOffBlocked, effOffBlocked) <- runUpdateStep env ConfirmRebuildAppCache sAskOff
+            effOffBlocked `shouldBe` []
+            sOffBlocked.versionInfo.isRebuildingCache `shouldBe` False
+            sOffBlocked.versionInfo.cacheRebuildOutcome `shouldBe` Just CacheRebuildOffline
+            readIORef rebuildCallsRef >>= (`shouldBe` 0)
+            let offHtml :: Text
+                offHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sOffBlocked (viewClient jaMessages sOffBlocked)))
+            offHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.versionRebuildOutcomeOffline
+
+            -- Online confirmation flushes pending editor body first, then runs diagnostics.rebuildAppCache
+            (sPendingFlush, effPending) <- runUpdateStep env ConfirmRebuildAppCache (sAsk { hasPendingEditorBody = True })
+            readIORef rebuildCallsRef >>= (`shouldBe` 0)
+            sRebuilding <- case effPending of
+                [PendingBodySynced nextAct mPending] -> do
+                    readIORef pendingFlushCallsRef >>= (`shouldBe` 1)
+                    (sFlushed, effAfterFlush) <- runUpdateStep env (PendingBodySynced nextAct mPending) sPendingFlush
+                    sFlushed.versionInfo.isRebuildingCache `shouldBe` True
+                    sFlushed.versionInfo.confirmingCacheRebuild `shouldBe` False
+                    (sCloseBlocked, _) <- runUpdateStep env CloseVersionInfoModal sFlushed
+                    sCloseBlocked.versionInfo.modalOpen `shouldBe` True
+                    (sReopenBlocked, _) <- runUpdateStep env OpenVersionInfoModal sFlushed
+                    sReopenBlocked.versionInfo.isRebuildingCache `shouldBe` True
+                    sReopenBlocked.versionInfo.fetchSeq `shouldBe` sFlushed.versionInfo.fetchSeq
+                    (sPopBlocked, _) <- runUpdateStep env (BrowserPopState "/") sFlushed
+                    sPopBlocked.versionInfo.modalOpen `shouldBe` True
+                    sPopBlocked.versionInfo.isRebuildingCache `shouldBe` True
+                    (sAccBlocked, _) <- runUpdateStep env ToggleAccountSettings sFlushed
+                    sAccBlocked.versionInfo.modalOpen `shouldBe` True
+                    sAccBlocked.accountSettings.accountModalOpen `shouldBe` False
+                    foldM (\ acc act -> fst <$> runUpdateStep env act acc) sFlushed effAfterFlush
+                other -> do
+                    expectationFailure ("Expected PendingBodySynced before cache rebuild, got: " <> show other)
+                    pure sPendingFlush
+            readIORef rebuildCallsRef >>= (`shouldBe` 1)
+            sRebuilding.versionInfo.isRebuildingCache `shouldBe` False
+            sRebuilding.versionInfo.cacheRebuildOutcome `shouldBe` Just CacheRebuildReloaded
+            let sDone :: ClientState
+                sDone = sRebuilding
+            let doneHtml :: Text
+                doneHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sDone (viewClient jaMessages sDone)))
+            doneHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.versionRebuildOutcomeReloading
+
+            -- Error outcome renders failure banner and stale fetchSeq responses are ignored
+            writeIORef rebuildResRef CacheRebuildResult
+                { outcome           = CacheRebuildFailed "QuotaDenied"
+                , unregisteredCount = 0
+                , deletedCaches     = []
+                }
+            (sAsk2, _) <- runUpdateStep env RequestRebuildAppCache sDone
+            (sReb2, effReb2) <- runUpdateStep env ConfirmRebuildAppCache sAsk2
+            sFailed <- foldM (\ acc act -> fst <$> runUpdateStep env act acc) sReb2 effReb2
+            sFailed.versionInfo.cacheRebuildOutcome `shouldBe` Just (CacheRebuildFailed "QuotaDenied")
+            let failedHtml :: Text
+                failedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sFailed (viewClient jaMessages sFailed)))
+            failedHtml `shouldSatisfy` Txt.isInfixOf "QuotaDenied"
+
+            let staleSeq :: Int
+                staleSeq = sFailed.versionInfo.fetchSeq
+            (sClosed, _) <- runUpdateStep env CloseVersionInfoModal sFailed
+            sClosed.versionInfo.modalOpen `shouldBe` False
+            (sAfterStale, _) <- runUpdateStep env (AppCacheRebuildCompleted staleSeq (CacheRebuildResult CacheRebuildReloaded 1 [])) sClosed
+            sAfterStale.versionInfo.cacheRebuildOutcome `shouldBe` Just (CacheRebuildFailed "QuotaDenied")
 
     describe "M39 Phase 1: Document list compact filter collapse state and view rendering" $ do
         it "computes isListFiltersExpanded from layout density, viewport width, and session override" $ do

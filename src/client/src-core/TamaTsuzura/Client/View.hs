@@ -87,6 +87,7 @@ import           TamaTsuzura.Client.App
     , isMobileBottomToolbarActive
     , isNarrowCompactActive
     , selectedFolderPath
+    , shouldGuardUnload
     )
 import           TamaTsuzura.Client.BackupZip
     ( BackupEntryIssue
@@ -106,7 +107,8 @@ import           TamaTsuzura.Client.EditorBridge
     , computeGoalProgressPercent
     )
 import           TamaTsuzura.Client.Ffi
-    ( ClientBuildInfo(..)
+    ( CacheRebuildOutcome(..)
+    , ClientBuildInfo(..)
     , ServiceWorkerStatus(..)
     , SwUpdateOutcome(..)
     )
@@ -5117,6 +5119,51 @@ viewVersionInfoModal msgs state =
                             ("tt-version-sw-outcome tt-version-sw-outcome-error", vui.versionSwCheckFailedPrefix <> detail, "alert")
                     (cls, msgTxt, roleAttr) = outcomeStyle
                 in  H.p_ [ HP.class_ (ms cls), HP.role_ (ms roleAttr) ] [ text (ms msgTxt) ]
+
+        isBusy :: Bool
+        isBusy = vi.isCheckingSw || vi.isRebuildingCache
+
+        cacheRebuildConfirmView :: View () () ClientState ClientAction
+        cacheRebuildConfirmView =
+            if vi.confirmingCacheRebuild
+                then H.div_ [ HP.class_ "tt-version-rebuild-confirm", HP.role_ "alert" ]
+                    ( [ H.p_ [ HP.class_ "tt-version-rebuild-prompt" ] [ text (ms vui.versionRebuildConfirmPrompt) ] ]
+                        <> [ H.p_ [ HP.class_ "tt-version-rebuild-warn" ] [ text (ms vui.versionRebuildUnsavedWarn) ]
+                           | shouldGuardUnload state
+                           ]
+                        <> [ H.div_ [ HP.class_ "tt-version-rebuild-actions" ]
+                                [ H.button_
+                                    ( [ HP.type_ "button"
+                                      , HP.class_ "tt-btn tt-btn-danger tt-btn-compact tt-version-cache-rebuild-confirm-btn"
+                                      , HE.onClick ConfirmRebuildAppCache
+                                      ] <> disabledAttr isBusy
+                                    )
+                                    [ text (ms vui.versionRebuildConfirmAction) ]
+                                , H.button_
+                                    [ HP.type_ "button"
+                                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-version-cache-rebuild-cancel-btn"
+                                    , HE.onClick CancelRebuildAppCache
+                                    ]
+                                    [ text (ms vui.versionRebuildCancelAction) ]
+                                ]
+                           ]
+                    )
+                else H.div_ [ HP.class_ "tt-slot-empty" ] []
+
+        cacheRebuildOutcomeView :: View () () ClientState ClientAction
+        cacheRebuildOutcomeView = case vi.cacheRebuildOutcome of
+            Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+            Just outcome ->
+                let outcomeStyle :: (Text, Text, Text)
+                    outcomeStyle = case outcome of
+                        CacheRebuildReloaded ->
+                            ("tt-version-rebuild-outcome tt-version-sw-outcome-info", vui.versionRebuildOutcomeReloading, "status")
+                        CacheRebuildOffline ->
+                            ("tt-version-rebuild-outcome tt-version-sw-outcome-warn", vui.versionRebuildOutcomeOffline, "status")
+                        CacheRebuildFailed detail ->
+                            ("tt-version-rebuild-outcome tt-version-sw-outcome-error", vui.versionRebuildOutcomeFailedPrefix <> detail, "alert")
+                    (cls, msgTxt, roleAttr) = outcomeStyle
+                in  H.p_ [ HP.class_ (ms cls), HP.role_ (ms roleAttr) ] [ text (ms msgTxt) ]
     in  H.div_
             [ HP.class_ "tt-modal-backdrop"
             , HP.role_ "dialog"
@@ -5156,26 +5203,36 @@ viewVersionInfoModal msgs state =
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-version-sw-check-btn"
                               , HE.onClick TriggerSwUpdateCheck
-                              ] <> disabledAttr vi.isCheckingSw
+                              ] <> disabledAttr isBusy
                             )
                             [ text (ms (if vi.isCheckingSw then vui.versionActionCheckingSwUpdate else vui.versionActionCheckSwUpdate)) ]
+                        , H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-version-cache-rebuild-btn"
+                              , HE.onClick RequestRebuildAppCache
+                              ] <> disabledAttr (isBusy || vi.confirmingCacheRebuild)
+                            )
+                            [ text (ms (if vi.isRebuildingCache then vui.versionActionRebuildingCache else vui.versionActionRebuildCache)) ]
                         ]
+                    , cacheRebuildConfirmView
                     , swOutcomeView
+                    , cacheRebuildOutcomeView
                     ]
                 , H.div_ [ HP.class_ "tt-modal-actions" ]
                     [ H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary tt-version-refresh-btn"
                           , HE.onClick RefreshVersionInfo
-                          ] <> disabledAttr vi.isCheckingSw
+                          ] <> disabledAttr isBusy
                         )
                         [ text (ms vui.versionActionRefresh) ]
                     , H.button_
-                        [ HP.type_ "button"
-                        , HP.class_ "tt-btn tt-btn-secondary"
-                        , textProp "data-modal-close" "true"
-                        , HE.onClick CloseVersionInfoModal
-                        ]
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-secondary"
+                          , textProp "data-modal-close" "true"
+                          , HE.onClick CloseVersionInfoModal
+                          ] <> disabledAttr vi.isRebuildingCache
+                        )
                         [ text (ms vui.versionActionClose) ]
                     ]
                 ]

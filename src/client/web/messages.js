@@ -3,8 +3,23 @@
 // globalThis.__TAMATSUZURA_BOOT_MESSAGES__ before index.js executes.
 
 export const BOOT_MESSAGES = Object.freeze({
+  bootPhaseStartingApp: "TamaTsuzura を起動しています...",
+  bootPhaseDownloading: "アプリケーションをダウンロードしています...",
+  bootPhaseInitializing: "WebAssembly モジュールを初期化しています...",
+  bootPhaseLaunching: "エディタを起動しています...",
+  bootProgressDownloadedPrefix: "読み込み済み: ",
+  bootTimeoutError:
+    "WebAssembly モジュールの読み込みがタイムアウトしました。通信環境をご確認のうえ、再読み込みまたはキャッシュを消去して再起動をお試しください。",
   bootErrorHeading: "TamaTsuzura の起動に失敗しました",
   bootErrorBodyPrefix: "WebAssembly モジュールの読み込み中にエラーが発生しました: ",
+  bootCrashHeading: "アプリケーションの実行中に予期しないエラーが発生しました",
+  bootCrashBodyPrefix: "WebAssembly ランタイムで致命的なエラーが発生しました: ",
+  bootDraftSafeNote:
+    "※ ローカルに保存された未送信のドラフト・オフラインデータはブラウザ内（IndexedDB）に保護されており、キャッシュを消去しても削除されません。",
+  bootReloadButton: "再読み込み",
+  bootClearCacheButton: "キャッシュを消去して再起動",
+  bootClearingCache: "Service Worker とアプリキャッシュを消去しています...",
+  bootClearCacheFailedPrefix: "キャッシュの消去に失敗しました: ",
   swUpdateAvailable: "新しいバージョンが利用可能です。再読み込みして更新してください。",
   swUpdateNow: "今すぐ更新",
   swUpdateLater: "あとで",

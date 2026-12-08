@@ -21,8 +21,12 @@
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <div id="tt-boot-status" class="tt-boot-screen">
-    <p>TamaTsuzura を起動しています...</p>
+  <div id="tt-boot-status" class="tt-boot-screen" role="status" aria-live="polite">
+    <p id="tt-boot-phase" class="tt-boot-phase">TamaTsuzura を起動しています...</p>
+    <div class="tt-boot-progress-wrap">
+      <progress id="tt-boot-progress" class="tt-boot-progress" max="100"></progress>
+      <p id="tt-boot-detail" class="tt-boot-detail"></p>
+    </div>
   </div>
   <noscript>
     <div class="tt-boot-screen">
