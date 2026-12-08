@@ -32,6 +32,7 @@ async function openDisplaySettingsOnViewport(page) {
   if (await bar.isVisible().catch(() => false)) {
     return;
   }
+  await page.locator('.tt-header').waitFor({ state: 'visible', timeout: 10_000 });
   const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
   if (await menuBtn.isVisible().catch(() => false)) {
     await menuBtn.click();
@@ -692,6 +693,7 @@ test.describe('MT-62: Writing Typography, Editor Options, Zen Mode, Sidebar Coll
         );
         expect(standardZenHeight).toBeGreaterThanOrEqual(44);
         await mobilePage.locator('[data-zen-exit="true"]').click();
+        await expect(mobilePage.locator('.tt-app.tt-app-zen')).toHaveCount(0);
         await setDisplayOption(mobilePage, 'レイアウト', '自動', { closeAfter: true });
 
         expect(mobileErrors.consoleErrors).toEqual([]);

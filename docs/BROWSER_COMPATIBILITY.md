@@ -76,3 +76,13 @@
 - **実装上の配慮・推奨運用**:
   - `TamaTsuzuraFileTransferBridge.copyText` は `navigator.clipboard.writeText` 失敗時に、`font-size: 16px`・`focus({ preventScroll: true })` 付き非表示 `<textarea>` と `document.execCommand("copy")` によるフォールバックを実行し、iOS Safari の自動ズームやスクロールジャンプを抑止しながらコピーを試行します。
   - `@media print` では `.tt-app` / `.tt-editor-pane` / `.tt-preview-pane` の `100dvh`・`overflow: hidden`・`flex` 制約を解除し、ダークモード変数も白背景・黒文字へリセットしたうえで、分割表示（`ModeSplit`）時はプレビューペインのみを重複なく印刷します。数千行におよぶ長文 Markdown を欠損なく印刷／PDF 保存したい場合は、**プレビュー** または **分割** 表示（あるいはスタンドアロン HTML 出力）からの印刷を推奨します。
+
+### 2-11. 縦書きプレビュー（`writing-mode: vertical-rl`）・縦中横・`scrollLeft` および縦書き印刷（M49）
+- **現象**:
+  - CSS の自動桁指定 `text-combine-upright: digits 2` は Chromium 系および Safari / WebKit で未実装です。
+  - `writing-mode: vertical-rl` コンテナにおける横スクロール座標 `scrollLeft` の基準・符号仕様はブラウザ世代間で差異があり（現行 Chrome / Firefox / Safari 15.4+ は右端 `0` から左へ負値、旧 WebKit は右端正値から左へ `0`）、縦書きプレビューと横書き CodeMirror エディタの間で連続スクロール同期を強行するとスクロール方向の逆転やガタつきを生じやすくなります。
+  - Safari / iOS WebKit では、極端に長い `writing-mode: vertical-rl` 文書をブラウザから複数ページ印刷（PDF 保存）する際にページ分割位置が他ブラウザと異なったり一部列が折り返される場合があります。
+- **実装上の配慮・推奨運用**:
+  - 縦中横は `digits 2` に依存せず、`TamaTsuzura.Client.Markdown.splitTateChuYoko` が独立した 2 桁半角数字および 2 文字感嘆符／疑問符（`!?` / `!!` 等）を明示的に `<span class="tt-md-tcy">` へ包んだうえで `-webkit-text-combine: horizontal; text-combine-upright: all;` を適用し、Chrome・Firefox・Safari 全ブラウザで一貫描画しています（コード・GFM テーブル・`<rt>` ルビ読みは除外）。
+  - `ModeSplit` の縦書きプレビュー有効時は、横書きエディタとの連続双方向スクロール同期を自動一時停止（ツールバー **同期** ボタンを無効化し横書き復帰時に元の設定を自動復元）する一方、プレビュー要素のクリックジャンプ（`[data-source-line]`）およびアウトライン／目次アンカージャンプ（`scrollIntoView({ block: "start", inline: "start" })`）を維持しています。また PC 縦マウスホイール補助は読み進め方向（右→左）へ `scrollLeft` を減算する実装とし、現行負値系・旧 WebKit 正値系の双方で正しい向きへスクロールします（`Ctrl`/`Meta` ピンチズーム、トラックパッド横スワイプ、および内部縦スクロール可能なコード／テーブルアイランドには非干渉）。
+  - 縦書き長文を綺麗に複数ページ印刷／PDF 保存したい場合は、**形式変換出力** の縦書きスタンドアロン HTML を書き出してデスクトップ Chromium / Firefox 等から印刷することを推奨します。
