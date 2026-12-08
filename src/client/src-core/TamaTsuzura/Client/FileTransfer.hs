@@ -93,6 +93,7 @@ import           TamaTsuzura.Client.BackupZip
     , buildZipExportFileName
     , maxBackupFileBytes
     )
+import           TamaTsuzura.Common.Preferences (maxUserPreferencesBytes)
 #else
 import           TamaTsuzura.Client.BackupZip  (ZipEntrySpec)
 #endif
@@ -200,7 +201,9 @@ data FileTransferClient = FileTransferClient
     , pickImportFile       :: !(IO FilePickResult)
       -- ^ ファイル選択ダイアログを開き、選択されたテキストファイルを読み込む
     , pickBackupJsonFile   :: !(IO FilePickResult)
-      -- ^ 単一の JSON バックアップファイル (@.json@) を選択・読み込む
+      -- ^ 単一の JSON バックアップファイル (@.json@、上限 50 MiB) を選択・読み込む
+    , pickPrefsJsonFile    :: !(IO FilePickResult)
+      -- ^ 単一の設定定義 JSON ファイル (@.json@、上限 256 KiB) を選択・読み込む
     , beginBulkExport      :: !(UTCTime -> IO (Either Text Int))
       -- ^ 32-bit Wasm メモリ負荷を抑えるためのストリーミング一括エクスポートを開始し、チャンクハンドルを返す
     , appendBulkExportDoc  :: !(Int -> Document -> IO (Either Text ()))
@@ -680,6 +683,7 @@ browserFileTransferClient = FileTransferClient
     { exportFile           = exportFileBrowser
     , pickImportFile       = pickImportFileBrowser
     , pickBackupJsonFile   = pickBackupJsonFileBrowser
+    , pickPrefsJsonFile    = pickPrefsJsonFileBrowser
     , beginBulkExport      = beginBulkExportBrowser
     , appendBulkExportDoc  = appendBulkExportDocBrowser
     , finishBulkExport     = finishBulkExportBrowser
@@ -805,6 +809,20 @@ pickBackupJsonFileBrowser = do
         Just rawTxt -> decodeFilePickResultJson rawTxt
 #else
 pickBackupJsonFileBrowser =
+    pure FilePickCancelled
+#endif
+
+pickPrefsJsonFileBrowser :: IO FilePickResult
+#ifdef WASM
+pickPrefsJsonFileBrowser = do
+    acceptVal <- toJSVal backupFileAcceptFilter
+    rawVal    <- jsPickSingleTextFile acceptVal maxUserPreferencesBytes
+    mRawTxt   <- fromJSVal rawVal :: IO (Maybe Text)
+    pure $ case mRawTxt of
+        Nothing     -> FilePickError (ImportReadFailed "JSFFI pickSingleTextFile returned a non-string value")
+        Just rawTxt -> decodeFilePickResultJson rawTxt
+#else
+pickPrefsJsonFileBrowser =
     pure FilePickCancelled
 #endif
 

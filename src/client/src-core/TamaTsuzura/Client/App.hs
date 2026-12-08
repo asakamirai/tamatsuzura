@@ -300,6 +300,7 @@ import           TamaTsuzura.Client.I18n
     , MacroUiMessages(..)
     , OrganizeUiMessages(..)
     , PaletteUiMessages(..)
+    , PrefsSyncUiMessages(..)
     , ShortcutUiMessages(..)
     , UiMessages(..)
     , WritingStatsMessages(..)
@@ -422,6 +423,16 @@ import           TamaTsuzura.Client.OfflineSync
     , userExtensionPrefsToServerPayload
     , viewportCompactSub
     , viewportNarrowSub
+    )
+import           TamaTsuzura.Client.PrefsTransfer
+    ( MacroImportResult(..)
+    , ShortcutImportResult(..)
+    , buildMacrosExportSpec
+    , buildShortcutsExportSpec
+    , formatPrefsTransferError
+    , mergeImportedMacroStoreWithCount
+    , parseMacrosImportJson
+    , parseShortcutsImportJson
     )
 import           TamaTsuzura.Client.QuickPalette
     ( AppCommandCategory(..)
@@ -1662,6 +1673,10 @@ data ShortcutEditorOp
       -- ^ 指定操作のショートカットを既定値へ戻す
     | OpResetAll
       -- ^ すべてのカスタムショートカットを既定値へ一括リセットする
+    | OpExportShortcutsJson
+      -- ^ カスタムショートカット定義を JSON ファイルへエクスポートする
+    | OpImportShortcutsJson
+      -- ^ JSON ファイルからカスタムショートカット定義をインポートする
     deriving (Eq, Show)
 
 -- | ショートカット一覧モーダル内のカスタマイズ編集状態。
@@ -2171,6 +2186,8 @@ data ClientState = ClientState
       -- ^ キーボードショートカット一覧ヘルプモーダルを開いているか
     , shortcutEditor               :: !ShortcutEditorState
       -- ^ ショートカット一覧モーダル内のカスタマイズ編集・キー録音状態
+    , shortcutsTransferError       :: !(Maybe Text)
+      -- ^ ショートカット定義 JSON エクスポート／インポート時のエラー文言 (モバイルタッチ端末でも表示維持)
     , exportOptions                :: !ExportConversionOptions
       -- ^ 形式変換エクスポートモーダルで選択中の出力オプション
     , initialRoutePending          :: !Bool
@@ -2893,6 +2910,18 @@ data ClientAction
       -- ^ マクロスロット名前変更をキャンセルする
     | DeleteMacroSlotAct !MacroSlotId
       -- ^ 指定マクロスロットを削除する
+    | ExportMacrosJson
+      -- ^ 登録済みキーボードマクロ定義を JSON ファイルへエクスポートする
+    | MacrosJsonExported !Int !(Either Text ())
+      -- ^ マクロ定義 JSON エクスポートの完了結果 (認証セッション世代番号, 結果)
+    | RequestImportMacrosJson
+      -- ^ キーボードマクロ定義 JSON ファイルの選択ダイアログを開く
+    | MacrosJsonFilePicked !Int !FilePickResult
+      -- ^ マクロ定義 JSON ファイル選択結果の受信 (認証セッション世代番号, 結果)
+    | ShortcutsJsonExported !Int !(Either Text ())
+      -- ^ ショートカット定義 JSON エクスポートの完了結果 (認証セッション世代番号, 結果)
+    | ShortcutsJsonFilePicked !Int !FilePickResult
+      -- ^ ショートカット定義 JSON ファイル選択結果の受信 (認証セッション世代番号, 結果)
     deriving (Eq, Show)
 
 -- | 拡張一覧のメタデータ・コマンド情報を取り込んで初期クライアント状態を構築する。
@@ -3064,6 +3093,7 @@ initialClientStateWithBase initBasePath exts =
             , exportModalOpen              = False
             , shortcutsModalOpen           = False
             , shortcutEditor               = emptyShortcutEditorState
+            , shortcutsTransferError       = Nothing
             , exportOptions                = defaultExportConversionOptions
             , initialRoutePending          = False
             , pendingDeepLinkDocId         = Nothing
@@ -3239,6 +3269,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , exportModalOpen              = False
     , shortcutsModalOpen           = False
     , shortcutEditor               = emptyShortcutEditorState
+    , shortcutsTransferError       = Nothing
     , pendingNavigation            = Nothing
     , pendingNavAfterSave          = Nothing
     , pendingImportDiscardDocId    = Nothing
@@ -6203,6 +6234,12 @@ mayAffectPreview action = case action of
     StartRenameMacroSlot{}                -> False
     UpdateMacroRenameInput{}              -> False
     CancelRenameMacroSlot                 -> False
+    ExportMacrosJson                      -> False
+    MacrosJsonExported{}                  -> False
+    RequestImportMacrosJson               -> False
+    MacrosJsonFilePicked{}                -> False
+    ShortcutsJsonExported{}               -> False
+    ShortcutsJsonFilePicked{}             -> False
     SetDiffDisplayMode{}                  -> False
     SetCompareContextLines{}              -> False
     OpenDiffBeforeSaveModal               -> False
@@ -6316,6 +6353,12 @@ mayAffectWritingStats action = case action of
     CloseDiffBeforeSaveModal                       -> False
     SetDiffBeforeSaveContext{}                     -> False
     ExpandDiffBeforeSave{}                         -> False
+    ExportMacrosJson                               -> False
+    MacrosJsonExported{}                           -> False
+    RequestImportMacrosJson                        -> False
+    MacrosJsonFilePicked{}                         -> False
+    ShortcutsJsonExported{}                        -> False
+    ShortcutsJsonFilePicked{}                      -> False
     FlushSplitPreview{}                            -> False
     _                                              -> True
 
@@ -6590,6 +6633,12 @@ mayChangeSelectedDocument action = case action of
     ConfirmRenameMacroSlot                    -> False
     CancelRenameMacroSlot                     -> False
     DeleteMacroSlotAct{}                      -> False
+    ExportMacrosJson                          -> False
+    MacrosJsonExported{}                      -> False
+    RequestImportMacrosJson                   -> False
+    MacrosJsonFilePicked{}                    -> False
+    ShortcutsJsonExported{}                   -> False
+    ShortcutsJsonFilePicked{}                 -> False
     RefreshVersionInfo                        -> False
     VersionDiagnosticsLoaded{}                -> False
     ServerVersionLoadedResult{}               -> False
@@ -6692,6 +6741,8 @@ updateClient env action = do
         modify (\ s -> s { shortcutEditor = emptyShortcutEditorState })
         when (isJust st0.shortcutEditor.recordingTarget || isJust stFinal.shortcutEditor.recordingTarget || (st0.shortcutsModalOpen && not stFinal.shortcutsModalOpen)) $
             io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+    when (not stFinal.shortcutsModalOpen && isJust stFinal.shortcutsTransferError) $
+        modify (\ s -> s { shortcutsTransferError = Nothing })
     let nextGuard :: Bool
         nextGuard = shouldGuardUnload stFinal
     when (prevGuard /= nextGuard) $ do
@@ -7053,29 +7104,30 @@ updateClientCore env action = case action of
         modify (\ st -> st { guestDisplaySettings = guestDs })
     SetSyncDisplaySettings enabled -> do
         st <- get
-        let nextDs :: DisplaySettings
-            nextDs = st.displaySettings { syncDisplaySettings = enabled }
-        modify $ \ s -> s
-            { displaySettings                = nextDs
-            , prefsUserDisplayLoadedOrEdited = not enabled && s.prefsUserDisplayLoadedOrEdited
-            , prefsPreEditDisplay            = if enabled then Nothing else s.prefsPreEditDisplay
-            }
-        io_ (env.offlineStore.saveDisplaySettings nextDs)
-        when (enabled && isJust (currentUserId st)) $ do
-            stAfter <- get
-            case stAfter.authState of
-                AuthAuthenticated{}
-                    | stAfter.networkStatus == NetworkOnline && not stAfter.isLoggingOut ->
-                        if stAfter.prefsPushInFlight
-                            then modify (\ s -> s { prefsNeedPullAfterPush = True })
-                            else triggerPreferencesPullOnly
-                _ ->
-                    for_ (stAfter.prefsLastSyncedPayload >>= (.display)) $ \ cachedSd -> do
-                        modify $ \ s -> s
-                            { displaySettings                = applySyncedDisplaySettings cachedSd s.displaySettings
-                            , prefsUserDisplayLoadedOrEdited = True
-                            }
-                        syncDisplaySettingsToDomAndEditor
+        unless st.isLoggingOut $ do
+            let nextDs :: DisplaySettings
+                nextDs = st.displaySettings { syncDisplaySettings = enabled }
+            modify $ \ s -> s
+                { displaySettings                = nextDs
+                , prefsUserDisplayLoadedOrEdited = not enabled && s.prefsUserDisplayLoadedOrEdited
+                , prefsPreEditDisplay            = if enabled then Nothing else s.prefsPreEditDisplay
+                }
+            io_ (env.offlineStore.saveDisplaySettings nextDs)
+            when (enabled && isJust (currentUserId st)) $ do
+                stAfter <- get
+                case stAfter.authState of
+                    AuthAuthenticated{}
+                        | stAfter.networkStatus == NetworkOnline && not stAfter.isLoggingOut ->
+                            if stAfter.prefsPushInFlight
+                                then modify (\ s -> s { prefsNeedPullAfterPush = True })
+                                else triggerPreferencesPullOnly
+                    _ ->
+                        for_ (stAfter.prefsLastSyncedPayload >>= (.display)) $ \ cachedSd -> do
+                            modify $ \ s -> s
+                                { displaySettings                = applySyncedDisplaySettings cachedSd s.displaySettings
+                                , prefsUserDisplayLoadedOrEdited = True
+                                }
+                            syncDisplaySettingsToDomAndEditor
     ToggleDisplaySettings ->
         modify $ \ st ->
             let nextOpen :: Bool
@@ -13507,6 +13559,85 @@ updateClientCore env action = case action of
                 }
             }
         persistCurrentUserPrefs
+    ExportMacrosJson -> do
+        st <- get
+        when (isJust (currentUserProfile st) && not st.isLoggingOut && not (null st.macroStore.slots)) $ do
+            let seqNo :: Int
+                seqNo = st.authSessionSeq
+
+                storeSnapshot :: MacroStore
+                storeSnapshot = st.macroStore
+            modify (\ s -> s { macroUiState = s.macroUiState { macroManagerError = Nothing } })
+            io $ do
+                now <- env.getCurrentUtcTime
+                MacrosJsonExported seqNo <$> env.fileTransfer.exportFile (buildMacrosExportSpec now storeSnapshot)
+    MacrosJsonExported seqNo res -> do
+        st <- get
+        when (st.authSessionSeq == seqNo && isJust (currentUserProfile st)) $ case res of
+            Right () ->
+                modify $ \ s -> setAutoDismissNotice env.messages.prefsSyncUi.noticeMacrosExported s
+                    { macroUiState = s.macroUiState { macroManagerError = Nothing } }
+            Left errTxt ->
+                when st.macroUiState.macroManagerModalOpen $
+                    modify $ \ s -> s
+                        { macroUiState = s.macroUiState
+                            { macroManagerError = Just (env.messages.errExportFailedPrefix <> " (" <> errTxt <> ")")
+                            }
+                        }
+    RequestImportMacrosJson -> do
+        st <- get
+        when (st.macroUiState.macroManagerModalOpen && isJust (currentUserProfile st) && not st.isLoggingOut && isNothing st.macroUiState.macroActiveReplayId) $ do
+            let seqNo :: Int
+                seqNo = st.authSessionSeq
+            io (MacrosJsonFilePicked seqNo <$> env.fileTransfer.pickPrefsJsonFile)
+    MacrosJsonFilePicked seqNo pickRes -> do
+        st <- get
+        when (st.authSessionSeq == seqNo && st.macroUiState.macroManagerModalOpen && isJust (currentUserProfile st) && not st.isLoggingOut && isNothing st.macroUiState.macroActiveReplayId) $
+            case pickRes of
+                FilePickCancelled -> pure ()
+                FilePickError importErr ->
+                    let errMsg :: Text
+                        errMsg = formatPrefsPickError env.messages importErr
+                    in  modify (\ s -> s { macroUiState = s.macroUiState { macroManagerError = Just errMsg } })
+                FilePickSelectedMany [] (firstErr : _) ->
+                    let errMsg :: Text
+                        errMsg = formatPrefsPickError env.messages firstErr
+                    in  modify (\ s -> s { macroUiState = s.macroUiState { macroManagerError = Just errMsg } })
+                FilePickSelectedMany [] [] -> pure ()
+                FilePickSelected imported ->
+                    applyImportedMacrosFile imported.content
+                FilePickSelectedMany (imported : _) _ ->
+                    applyImportedMacrosFile imported.content
+    ShortcutsJsonExported seqNo res -> do
+        st <- get
+        when (st.authSessionSeq == seqNo && isJust (currentUserProfile st)) $ case res of
+            Right () ->
+                modify $ \ s -> setAutoDismissNotice env.messages.prefsSyncUi.noticeShortcutsExported s
+                    { shortcutsTransferError = Nothing }
+            Left errTxt ->
+                when st.shortcutsModalOpen $
+                    modify $ \ s -> s
+                        { shortcutsTransferError = Just (env.messages.errExportFailedPrefix <> " (" <> errTxt <> ")") }
+    ShortcutsJsonFilePicked seqNo pickRes -> do
+        st <- get
+        when (st.authSessionSeq == seqNo && st.shortcutsModalOpen && isJust (currentUserProfile st) && not st.isLoggingOut) $
+            case pickRes of
+                FilePickCancelled -> pure ()
+                FilePickError importErr ->
+                    modify $ \ s -> s
+                        { shortcutsTransferError = Just (formatPrefsPickError env.messages importErr)
+                        , shortcutEditor         = s.shortcutEditor { pendingConflict = Nothing }
+                        }
+                FilePickSelectedMany [] (firstErr : _) ->
+                    modify $ \ s -> s
+                        { shortcutsTransferError = Just (formatPrefsPickError env.messages firstErr)
+                        , shortcutEditor         = s.shortcutEditor { pendingConflict = Nothing }
+                        }
+                FilePickSelectedMany [] [] -> pure ()
+                FilePickSelected imported ->
+                    applyImportedShortcutsFile imported.content
+                FilePickSelectedMany (imported : _) _ ->
+                    applyImportedShortcutsFile imported.content
     ToggleAccountSettings ->
         modify $ \ s ->
             if s.accountSettings.accountModalOpen
@@ -13915,7 +14046,10 @@ updateClientCore env action = case action of
         st <- get
         case st.authState of
             AuthAuthenticated{}
-                | st.networkStatus == NetworkOnline && not st.isLoggingOut -> do
+                | st.networkStatus == NetworkOnline
+                    && not st.isLoggingOut
+                    && not st.prefsPushInFlight
+                    && st.prefsSyncStatus /= PrefsSyncSyncing -> do
                     modify (\ s -> s { prefsConflictRetries = 0 })
                     triggerPreferencesAndCursorsSync
             _ -> pure ()
@@ -15183,9 +15317,10 @@ updateClientCore env action = case action of
             commitCustomMap :: CustomShortcutMap -> Effect () () ClientState ClientAction
             commitCustomMap nextCustom = do
                 modify $ \ s -> s
-                    { customShortcuts      = nextCustom
-                    , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
-                    , shortcutEditor       = s.shortcutEditor
+                    { customShortcuts        = nextCustom
+                    , userPrefsMutationSeq   = s.userPrefsMutationSeq + 1
+                    , shortcutsTransferError = Nothing
+                    , shortcutEditor         = s.shortcutEditor
                         { recordingTarget = Nothing
                         , pendingConflict = Nothing
                         , validationError = Nothing
@@ -15202,7 +15337,10 @@ updateClientCore env action = case action of
 
                         nextEdit :: Bool
                         nextEdit = not st.shortcutEditor.isEditMode && canEnter
-                    modify (\ s -> s { shortcutEditor = emptyShortcutEditorState { isEditMode = nextEdit } })
+                    modify $ \ s -> s
+                        { shortcutEditor         = emptyShortcutEditorState { isEditMode = nextEdit }
+                        , shortcutsTransferError = Nothing
+                        }
                     stopRecordingIfNeeded
             OpStartRecording target -> do
                 let canEdit :: Bool
@@ -15264,6 +15402,136 @@ updateClientCore env action = case action of
                         target
             OpResetAll ->
                 when st.shortcutsModalOpen (commitCustomMap Map.empty)
+            OpExportShortcutsJson ->
+                when (st.shortcutsModalOpen && isJust (currentUserProfile st) && not st.isLoggingOut) $ do
+                    let seqNo :: Int
+                        seqNo = st.authSessionSeq
+
+                        customSnapshot :: CustomShortcutMap
+                        customSnapshot = st.customShortcuts
+                    modify $ \ s -> s
+                        { shortcutsTransferError = Nothing
+                        , shortcutEditor         = s.shortcutEditor { recordingTarget = Nothing }
+                        }
+                    stopRecordingIfNeeded
+                    io $ do
+                        now <- env.getCurrentUtcTime
+                        ShortcutsJsonExported seqNo <$> env.fileTransfer.exportFile (buildShortcutsExportSpec now customSnapshot)
+            OpImportShortcutsJson ->
+                when (st.shortcutsModalOpen && isJust (currentUserProfile st) && not st.isLoggingOut) $ do
+                    let seqNo :: Int
+                        seqNo = st.authSessionSeq
+                    modify $ \ s -> s
+                        { shortcutEditor = s.shortcutEditor { recordingTarget = Nothing }
+                        }
+                    stopRecordingIfNeeded
+                    io (ShortcutsJsonFilePicked seqNo <$> env.fileTransfer.pickPrefsJsonFile)
+
+    formatPrefsPickError :: UiMessages -> FileImportError -> Text
+    formatPrefsPickError msgs importErr = case importErr of
+        ImportFileTooLarge{} -> msgs.prefsSyncUi.errTransferFileTooLarge
+        other                -> formatFileImportError msgs other
+
+    applyImportedMacrosFile :: Text -> Effect () () ClientState ClientAction
+    applyImportedMacrosFile rawContent = do
+        st <- get
+        let pUi :: PrefsSyncUiMessages
+            pUi = env.messages.prefsSyncUi
+        case parseMacrosImportJson rawContent of
+            Left err ->
+                modify (\ s -> s { macroUiState = s.macroUiState { macroManagerError = Just (formatPrefsTransferError env.messages err) } })
+            Right res ->
+                let (mergedStore, droppedByLimit) = mergeImportedMacroStoreWithCount st.macroStore res.importedStore
+                    appliedSlots :: Int
+                    appliedSlots = max 0 (res.importedSlotCount - droppedByLimit)
+                in  if appliedSlots <= 0
+                        then modify (\ s -> s { macroUiState = s.macroUiState { macroManagerError = Just env.messages.macroUi.errSlotLimitReached } })
+                        else do
+                            when st.macroUiState.macroRecording $
+                                io_ (env.sendEditorCmd CmdMacroCancelRecording)
+                            let totalSkippedSlots :: Int
+                                totalSkippedSlots = res.skippedSlotCount + droppedByLimit
+
+                                skippedParts :: [Text]
+                                skippedParts =
+                                    [ Txt.pack (show totalSkippedSlots) <> pUi.noticeMacrosSkippedSlotsUnit
+                                    | totalSkippedSlots > 0
+                                    ]
+                                        <> [ Txt.pack (show res.skippedStepCount) <> pUi.noticeMacrosSkippedStepsUnit
+                                           | res.skippedStepCount > 0
+                                           ]
+
+                                skippedNote :: Text
+                                skippedNote
+                                    | null skippedParts = ""
+                                    | otherwise =
+                                        pUi.noticeMacrosSkippedPrefix
+                                            <> Txt.intercalate "・" skippedParts
+                                            <> pUi.noticeMacrosSkippedSuffix
+
+                                noticeMsg :: Text
+                                noticeMsg =
+                                    pUi.noticeMacrosImportedPrefix
+                                        <> Txt.pack (show appliedSlots)
+                                        <> pUi.noticeMacrosImportedSuffix
+                                        <> skippedNote
+                            modify $ \ s -> setAutoDismissNotice noticeMsg s
+                                { macroStore           = mergedStore
+                                , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                                , macroUiState         = s.macroUiState
+                                    { macroRecording      = False
+                                    , macroStepCount      = 0
+                                    , macroActiveRecordId = Nothing
+                                    , macroRecordingSlot  = Nothing
+                                    , macroRenamingSlotId = Nothing
+                                    , macroRenameInput    = ""
+                                    , macroManagerError   = Nothing
+                                    }
+                                }
+                            persistCurrentUserPrefs
+
+    applyImportedShortcutsFile :: Text -> Effect () () ClientState ClientAction
+    applyImportedShortcutsFile rawContent = do
+        st <- get
+        let pUi :: PrefsSyncUiMessages
+            pUi = env.messages.prefsSyncUi
+        case parseShortcutsImportJson st.shortcutPlatform (knownExtensionCommandKeys st) rawContent of
+            Left err ->
+                modify $ \ s -> s
+                    { shortcutsTransferError = Just (formatPrefsTransferError env.messages err)
+                    , shortcutEditor         = s.shortcutEditor { pendingConflict = Nothing }
+                    }
+            Right res -> do
+                when (isJust st.shortcutEditor.recordingTarget) $
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                let skippedNote :: Text
+                    skippedNote
+                        | res.skippedCount <= 0 = ""
+                        | otherwise =
+                            pUi.noticeShortcutsSkippedPrefix
+                                <> Txt.pack (show res.skippedCount)
+                                <> pUi.noticeShortcutsSkippedSuffix
+
+                    noticeMsg :: Text
+                    noticeMsg
+                        | res.rawEntryCount == 0 = pUi.noticeShortcutsImportedDefault
+                        | otherwise =
+                            pUi.noticeShortcutsImportedPrefix
+                                <> Txt.pack (show res.appliedCount)
+                                <> pUi.noticeShortcutsImportedSuffix
+                                <> skippedNote
+                modify $ \ s -> setAutoDismissNotice noticeMsg s
+                    { customShortcuts        = res.importedShortcuts
+                    , userPrefsMutationSeq   = s.userPrefsMutationSeq + 1
+                    , shortcutsTransferError = Nothing
+                    , shortcutEditor         = s.shortcutEditor
+                        { recordingTarget = Nothing
+                        , pendingConflict = Nothing
+                        , validationError = Nothing
+                        }
+                    }
+                persistCurrentUserPrefs
+                syncEditorShortcuts
 
     syncEditorShortcuts :: Effect () () ClientState ClientAction
     syncEditorShortcuts = do
@@ -17407,6 +17675,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , exportModalOpen              = False
     , shortcutsModalOpen           = False
     , shortcutEditor               = emptyShortcutEditorState
+    , shortcutsTransferError       = Nothing
     , pendingNavigation            = Nothing
     , pendingNavAfterSave          = Nothing
     , pendingImportDiscardDocId    = Nothing
@@ -17570,6 +17839,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , exportModalOpen              = False
     , shortcutsModalOpen           = False
     , shortcutEditor               = emptyShortcutEditorState
+    , shortcutsTransferError       = Nothing
     , pendingNavigation            = Nothing
     , pendingNavAfterSave          = Nothing
     , pendingImportDiscardDocId    = Nothing

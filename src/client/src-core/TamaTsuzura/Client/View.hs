@@ -54,6 +54,7 @@ import           TamaTsuzura.Client.App
     , NoticePersistence(..)
     , PendingNavigation(..)
     , PendingShortcutConflict(..)
+    , PrefsSyncStatus(..)
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
     , SearchPanelState(..)
@@ -128,6 +129,7 @@ import           TamaTsuzura.Client.I18n
     , MacroUiMessages(..)
     , OrganizeUiMessages(..)
     , PaletteUiMessages(..)
+    , PrefsSyncUiMessages(..)
     , ShortcutUiMessages(..)
     , UiMessages(..)
     , VersionUiMessages(..)
@@ -286,7 +288,7 @@ viewClient msgs state =
     H.div_ [ HP.class_ (ms appClass) ]
         [ viewHeader msgs state
         , if state.displaySettingsOpen
-            then viewDisplaySettingsBar msgs state.displaySettings state.displayAdvancedOpen
+            then viewDisplaySettingsBar msgs state
             else H.div_ [ HP.class_ "tt-slot-empty" ] []
         , viewNotifications msgs state
         , viewMainBody msgs state
@@ -487,10 +489,9 @@ viewAuthScreen msgs allowReg form =
 
 viewDisplaySettingsBar ::
        UiMessages
-    -> DisplaySettings
-    -> Bool
+    -> ClientState
     -> View () () ClientState ClientAction
-viewDisplaySettingsBar msgs ds advancedOpen =
+viewDisplaySettingsBar msgs state =
     H.div_ [ HP.class_ "tt-display-settings-bar", HP.role_ "region", HP.aria_ "label" (ms msgs.actionDisplaySettings) ]
         ( [ H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayThemeLabel) ]
                 [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayThemeLabel) ]
@@ -554,7 +555,7 @@ viewDisplaySettingsBar msgs ds advancedOpen =
                     , HP.role_ "group"
                     , HP.aria_ "label" (ms toolsUi.displayAdvancedToggle)
                     ]
-                    [ H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayFontFamilyLabel) ]
+                    ( [ H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayFontFamilyLabel) ]
                         [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayFontFamilyLabel) ]
                         , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
                             [ fontFamilyBtn FontFamilyMono  toolsUi.displayFontMono
@@ -615,12 +616,50 @@ viewDisplaySettingsBar msgs ds advancedOpen =
                             ]
                         ]
                     ]
+                        <> ( if isJust (currentUserProfile state)
+                                then
+                                    [ H.div_
+                                        [ HP.class_ "tt-display-setting-group tt-display-sync-group"
+                                        , HP.role_ "group"
+                                        , HP.aria_ "label" (ms pUi.syncDisplayToggleLabel)
+                                        ]
+                                        [ H.span_ [ HP.class_ "tt-display-setting-label", HP.title_ (ms pUi.syncDisplayHint) ]
+                                            [ text (ms pUi.syncDisplayToggleLabel) ]
+                                        , viewSyncDisplaySegmented pUi ds.syncDisplaySettings state.isLoggingOut
+                                        ]
+                                    , H.div_
+                                        [ HP.class_ "tt-display-setting-group tt-display-sync-status-group"
+                                        , HP.role_ "group"
+                                        , HP.aria_ "label" (ms pUi.syncStatusLabel)
+                                        ]
+                                        [ viewPrefsSyncBadge msgs state False
+                                        , H.button_
+                                            ( [ HP.type_ "button"
+                                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-prefs-sync-now-btn"
+                                              , HE.onClick TriggerSyncPreferencesNow
+                                              ] <> disabledAttr (not (canSyncPrefsNow state))
+                                            )
+                                            [ text (ms (if isPrefsSyncBusy state then pUi.syncActionSyncing else pUi.syncActionNow)) ]
+                                        ]
+                                    ]
+                                else []
+                           )
+                    )
                | advancedOpen
                ]
         )
   where
+    ds :: DisplaySettings
+    ds = state.displaySettings
+
+    advancedOpen :: Bool
+    advancedOpen = state.displayAdvancedOpen
+
     toolsUi :: EditorToolsMessages
     toolsUi = msgs.editorToolsUi
+
+    pUi :: PrefsSyncUiMessages
+    pUi = msgs.prefsSyncUi
 
     themeBtn :: ThemeMode -> Text -> View () () ClientState ClientAction
     themeBtn mode labelTxt =
@@ -804,6 +843,87 @@ viewDisplaySettingsBar msgs ds advancedOpen =
                 , HP.aria_ "pressed" (if active then "true" else "false")
                 , HE.onClick (SetPreviewWritingDirection dir)
                 ]
+                [ text (ms labelTxt) ]
+
+isPrefsSyncBusy :: ClientState -> Bool
+isPrefsSyncBusy state =
+    state.prefsSyncStatus == PrefsSyncSyncing || state.prefsPushInFlight
+
+canSyncPrefsNow :: ClientState -> Bool
+canSyncPrefsNow state =
+    isJust (currentAuthSession state)
+        && state.networkStatus == NetworkOnline
+        && not state.isLoggingOut
+        && not (isPrefsSyncBusy state)
+
+viewPrefsSyncBadge ::
+       UiMessages
+    -> ClientState
+    -> Bool
+    -> View () () ClientState ClientAction
+viewPrefsSyncBadge msgs state showTimestamp =
+    let pUi :: PrefsSyncUiMessages
+        pUi = msgs.prefsSyncUi
+
+        stateCls :: Text
+        labelTxt :: Text
+        mTitle :: Maybe Text
+        (stateCls, labelTxt, mTitle) = case state.prefsSyncStatus of
+            PrefsSyncIdle ->
+                ("is-idle", pUi.syncStatusIdle, Nothing)
+            PrefsSyncSyncing ->
+                ("is-syncing", pUi.syncStatusSyncing, Nothing)
+            PrefsSyncSynced ver mTime ->
+                let verPart :: Text
+                    verPart = pUi.syncVersionPrefix <> Txt.pack (show ver)
+
+                    detailPart :: Text
+                    detailPart = case (showTimestamp, mTime) of
+                        (True, Just utc) -> verPart <> " · " <> formatLocalTimestamp state.tzOffsetMinutes utc
+                        _                -> verPart
+                in  ("is-synced", pUi.syncStatusSynced <> " (" <> detailPart <> ")", Nothing)
+            PrefsSyncPending ->
+                let txt :: Text
+                    txt
+                        | state.networkStatus == NetworkOffline || isNothing (currentAuthSession state) =
+                            pUi.syncStatusPending <> " (" <> pUi.syncOfflineTag <> ")"
+                        | otherwise =
+                            pUi.syncStatusPending
+                in  ("is-pending", txt, Nothing)
+            PrefsSyncError errDetail ->
+                ("is-error", pUi.syncStatusError, Just errDetail)
+    in  H.span_
+            ( [ HP.class_ (ms ("tt-badge tt-prefs-sync-badge " <> stateCls))
+              , HP.aria_ "live" "polite"
+              ]
+                <> maybe [] (\ t -> [HP.title_ (ms t)]) mTitle
+            )
+            [ text (ms labelTxt) ]
+
+viewSyncDisplaySegmented ::
+       PrefsSyncUiMessages
+    -> Bool
+    -> Bool
+    -> View () () ClientState ClientAction
+viewSyncDisplaySegmented pUi syncEnabled isDisabled =
+    H.div_ [ HP.class_ "tt-segmented tt-display-segmented tt-sync-display-segmented" ]
+        [ mkBtn True  "tt-sync-display-on"  pUi.syncDisplayOn
+        , mkBtn False "tt-sync-display-off" pUi.syncDisplayOff
+        ]
+  where
+    mkBtn :: Bool -> Text -> Text -> View () () ClientState ClientAction
+    mkBtn val extraCls labelTxt =
+        let active :: Bool
+            active = syncEnabled == val
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active " <> extraCls else "tt-seg-btn " <> extraCls
+        in  H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ (ms cls)
+                  , HP.aria_ "pressed" (if active then "true" else "false")
+                  , HE.onClick (SetSyncDisplaySettings val)
+                  ] <> disabledAttr isDisabled
+                )
                 [ text (ms labelTxt) ]
 
 -- | 標準表示用の通常ラベルとコンパクト表示用の短縮／記号ラベルを併置する。
@@ -4852,7 +4972,7 @@ viewModals msgs state =
                 Nothing         -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 Just mergeState -> viewConflictMergeModal msgs state.lastError mergeState
             , case (state.accountSettings.accountModalOpen, currentAuthSession state) of
-                (True, Just session) -> viewAccountSettingsModal msgs session.user state.accountSettings
+                (True, Just session) -> viewAccountSettingsModal msgs state session.user state.accountSettings
                 _                    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
             , if state.commandPaletteOpen && isJust (currentUserProfile state)
                 then viewCommandPaletteModal msgs state
@@ -5106,6 +5226,29 @@ viewShortcutsHelpModal msgs state =
               , H.p_ [ HP.class_ "tt-modal-body tt-shortcuts-subtitle" ]
                     [ text (ms msgs.shortcutsModalSubtitle) ]
               ]
+                <> [ H.div_
+                        [ HP.class_ "tt-prefs-transfer-bar"
+                        , HP.role_ "group"
+                        , HP.aria_ "label" (ms pUi.transferBarAriaShortcuts)
+                        ]
+                        [ H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-export-btn"
+                              , HE.onClick (ShortcutEditorAct OpExportShortcutsJson)
+                              ] <> disabledAttr state.isLoggingOut
+                            )
+                            [ text (ms pUi.actionExportShortcutsJson) ]
+                        , H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-import-btn"
+                              , HE.onClick (ShortcutEditorAct OpImportShortcutsJson)
+                              ] <> disabledAttr state.isLoggingOut
+                            )
+                            [ text (ms pUi.actionImportShortcutsJson) ]
+                        ]
+                   | isJust (currentUserProfile state)
+                   ]
+                <> maybe [] renderTransferError state.shortcutsTransferError
                 <> (if canCustomize then maybe [] renderValidationError state.shortcutEditor.validationError else [])
                 <> (if canCustomize then maybe [] renderConflictBanner state.shortcutEditor.pendingConflict else [])
                 <> [ H.div_ [ HP.class_ "tt-shortcuts-grid" ]
@@ -5121,6 +5264,9 @@ viewShortcutsHelpModal msgs state =
     scUi :: ShortcutUiMessages
     scUi = msgs.shortcutUi
 
+    pUi :: PrefsSyncUiMessages
+    pUi = msgs.prefsSyncUi
+
     platform :: ShortcutPlatform
     platform = state.shortcutPlatform
 
@@ -5135,6 +5281,15 @@ viewShortcutsHelpModal msgs state =
         if isEditMode
             then "tt-modal-card tt-shortcuts-modal tt-shortcuts-modal-editing"
             else "tt-modal-card tt-shortcuts-modal"
+
+    renderTransferError :: Text -> [View () () ClientState ClientAction]
+    renderTransferError errTxt =
+        [ H.div_
+            [ HP.class_ "tt-prefs-transfer-error"
+            , HP.role_ "alert"
+            ]
+            [ text (ms errTxt) ]
+        ]
 
     renderValidationError :: Text -> [View () () ClientState ClientAction]
     renderValidationError errTxt =
@@ -6364,6 +6519,9 @@ viewMacroManagerModal msgs state =
     let ui :: MacroUiMessages
         ui = msgs.macroUi
 
+        pUi :: PrefsSyncUiMessages
+        pUi = msgs.prefsSyncUi
+
         msUi :: MacroUiState
         msUi = state.macroUiState
 
@@ -6492,53 +6650,81 @@ viewMacroManagerModal msgs state =
             ]
             [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseMacroManagerModal ] []
             , H.div_ [ HP.class_ "tt-modal-card tt-macro-manager-modal" ]
-                [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms ui.managerModalTitle) ]
-                , H.p_ [ HP.class_ "tt-modal-body tt-macro-modal-lead" ] [ text (ms ui.managerModalLead) ]
-                , viewMacroModalError msUi.macroManagerError
-                , H.form_
-                    [ HP.class_ "tt-macro-save-form"
-                    , boolProp "noValidate" True
-                    , HE.onSubmit SaveActiveMacroAsNewSlot
-                    ]
-                    [ H.input_
-                        [ HP.id_ "tt-macro-new-slot-input"
-                        , HP.type_ "text"
-                        , HP.class_ "tt-input"
-                        , HP.value_ (ms msUi.macroNewSlotName)
-                        , HP.placeholder_ (ms ui.managerSaveNewPlaceholder)
-                        , HP.aria_ "label" (ms ui.managerSaveNewTitle)
-                        , HE.onInput (UpdateMacroNewSlotName . toTextFromMiso)
-                        ]
-                    , H.button_
-                        ( [ HP.type_ "submit"
-                          , HP.class_ "tt-btn tt-btn-primary tt-btn-compact"
-                          ] <> disabledAttr (not hasActiveSteps)
-                        )
-                        [ text (ms ui.managerActionSaveNew) ]
-                    ]
-                , if null slots
-                    then H.p_ [ HP.class_ "tt-macro-empty-hint" ] [ text (ms ui.managerEmptyNotice) ]
-                    else H.ul_ [ HP.class_ "tt-macro-slot-list" ] (map renderSlotCard slots)
-                , H.div_ [ HP.class_ "tt-modal-actions" ]
-                    [ H.button_
-                        [ HP.type_ "button"
-                        , HP.class_ "tt-btn tt-btn-secondary"
-                        , textProp "data-modal-close" "true"
-                        , HE.onClick CloseMacroManagerModal
-                        ]
-                        [ text (ms ui.managerActionClose) ]
-                    ]
-                ]
+                ( [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms ui.managerModalTitle) ]
+                  , H.p_ [ HP.class_ "tt-modal-body tt-macro-modal-lead" ] [ text (ms ui.managerModalLead) ]
+                  , viewMacroModalError msUi.macroManagerError
+                  ]
+                    <> [ H.div_
+                            [ HP.class_ "tt-prefs-transfer-bar"
+                            , HP.role_ "group"
+                            , HP.aria_ "label" (ms pUi.transferBarAriaMacros)
+                            ]
+                            [ H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-macro-export-btn"
+                                  , HE.onClick ExportMacrosJson
+                                  ] <> disabledAttr (null slots || state.isLoggingOut)
+                                )
+                                [ text (ms pUi.actionExportMacrosJson) ]
+                            , H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-macro-import-btn"
+                                  , HE.onClick RequestImportMacrosJson
+                                  ] <> disabledAttr (isJust msUi.macroActiveReplayId || state.isLoggingOut)
+                                )
+                                [ text (ms pUi.actionImportMacrosJson) ]
+                            ]
+                       | isJust (currentUserProfile state)
+                       ]
+                    <> [ H.form_
+                            [ HP.class_ "tt-macro-save-form"
+                            , boolProp "noValidate" True
+                            , HE.onSubmit SaveActiveMacroAsNewSlot
+                            ]
+                            [ H.input_
+                                [ HP.id_ "tt-macro-new-slot-input"
+                                , HP.type_ "text"
+                                , HP.class_ "tt-input"
+                                , HP.value_ (ms msUi.macroNewSlotName)
+                                , HP.placeholder_ (ms ui.managerSaveNewPlaceholder)
+                                , HP.aria_ "label" (ms ui.managerSaveNewTitle)
+                                , HE.onInput (UpdateMacroNewSlotName . toTextFromMiso)
+                                ]
+                            , H.button_
+                                ( [ HP.type_ "submit"
+                                  , HP.class_ "tt-btn tt-btn-primary tt-btn-compact"
+                                  ] <> disabledAttr (not hasActiveSteps)
+                                )
+                                [ text (ms ui.managerActionSaveNew) ]
+                            ]
+                       , if null slots
+                            then H.p_ [ HP.class_ "tt-macro-empty-hint" ] [ text (ms ui.managerEmptyNotice) ]
+                            else H.ul_ [ HP.class_ "tt-macro-slot-list" ] (map renderSlotCard slots)
+                       , H.div_ [ HP.class_ "tt-modal-actions" ]
+                            [ H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-secondary"
+                                , textProp "data-modal-close" "true"
+                                , HE.onClick CloseMacroManagerModal
+                                ]
+                                [ text (ms ui.managerActionClose) ]
+                            ]
+                       ]
+                )
             ]
 
 viewAccountSettingsModal ::
        UiMessages
+    -> ClientState
     -> UserProfile
     -> AccountSettingsState
     -> View () () ClientState ClientAction
-viewAccountSettingsModal msgs userProf acc =
+viewAccountSettingsModal msgs state userProf acc =
     let busy :: Bool
         busy = isAccountSettingsBusy acc
+
+        pUi :: PrefsSyncUiMessages
+        pUi = msgs.prefsSyncUi
     in  H.div_ [ HP.class_ "tt-modal-backdrop", HP.role_ "dialog", HP.aria_ "modal" "true", HP.aria_ "label" (ms msgs.accountSettingsTitle) ]
             ( [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick ToggleAccountSettings ] [] | not busy ]
                 <> [ H.div_ [ HP.class_ "tt-modal-card tt-account-modal" ]
@@ -6625,6 +6811,46 @@ viewAccountSettingsModal msgs userProf acc =
                             [ text (ms (if acc.isChangingPassword then msgs.accountChangingPassword else msgs.accountChangePassword)) ]
                         ]
                     ]
+                , H.section_ [ HP.class_ "tt-account-section tt-account-sync-section" ]
+                    ( [ H.h3_ [] [ text (ms pUi.syncSectionTitle) ]
+                      , H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms pUi.syncSectionDesc) ]
+                      , H.div_ [ HP.class_ "tt-prefs-sync-status-row" ]
+                            [ viewPrefsSyncBadge msgs state True
+                            , H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-prefs-sync-now-btn"
+                                  , HE.onClick TriggerSyncPreferencesNow
+                                  ] <> disabledAttr (busy || not (canSyncPrefsNow state))
+                                )
+                                [ text (ms (if isPrefsSyncBusy state then pUi.syncActionSyncing else pUi.syncActionNow)) ]
+                            ]
+                      ]
+                        <> case state.prefsSyncStatus of
+                            PrefsSyncError errDetail ->
+                                [ H.div_
+                                    [ HP.class_ "tt-prefs-sync-error"
+                                    , HP.role_ "alert"
+                                    ]
+                                    [ text (ms errDetail) ]
+                                ]
+                            _ -> []
+                        <> [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms pUi.syncOfflineHint) ]
+                           | state.networkStatus == NetworkOffline
+                           ]
+                        <> [ H.div_
+                                [ HP.class_ "tt-prefs-sync-display-row"
+                                , HP.role_ "group"
+                                , HP.aria_ "label" (ms pUi.syncDisplayAccountLabel)
+                                ]
+                                [ H.span_ [ HP.class_ "tt-prefs-sync-display-label" ] [ text (ms pUi.syncDisplayAccountLabel) ]
+                                , viewSyncDisplaySegmented pUi state.displaySettings.syncDisplaySettings (busy || state.isLoggingOut)
+                                ]
+                           , H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms pUi.syncDisplayHint) ]
+                           ]
+                        <> [ H.p_ [ HP.class_ "tt-auth-hint tt-prefs-sync-local-note" ] [ text (ms pUi.syncDisplayLocalOnlyNote) ]
+                           | not state.displaySettings.syncDisplaySettings
+                           ]
+                    )
                 , H.section_ [ HP.class_ "tt-account-section" ]
                     [ H.h3_ [] [ text (ms msgs.accountSessionsSectionTitle) ]
                     , H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms msgs.accountSessionsHint) ]

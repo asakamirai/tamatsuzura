@@ -200,6 +200,7 @@ import           TamaTsuzura.Client.App
     , emptyAccountSettingsState
     , emptyAuthFormState
     , emptyEditorDraft
+    , emptyMacroUiState
     , emptyRevisionHistoryState
     , emptySearchPanelState
     , formatTagsInput
@@ -366,8 +367,10 @@ import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
     , DiffUiMessages(..)
     , EditorToolsMessages(..)
+    , MacroUiMessages(..)
     , OrganizeUiMessages(..)
     , PaletteUiMessages(..)
+    , PrefsSyncUiMessages(..)
     , ShortcutUiMessages(..)
     , UiMessages(..)
     , VersionUiMessages(..)
@@ -473,6 +476,23 @@ import           TamaTsuzura.Client.OfflineSync
     , toSyncedCursorPosition
     , upsertWritingGoal
     , userExtensionPrefsToServerPayload
+    )
+import           TamaTsuzura.Client.PrefsTransfer
+    ( MacroImportResult(..)
+    , PrefsTransferError(..)
+    , ShortcutImportResult(..)
+    , buildMacrosExportFileName
+    , buildMacrosExportSpec
+    , buildShortcutsExportFileName
+    , buildShortcutsExportSpec
+    , formatPrefsTransferError
+    , macrosTransferKind
+    , maxPrefsTransferFileBytes
+    , mergeImportedMacroStore
+    , mergeImportedMacroStoreWithCount
+    , parseMacrosImportJson
+    , parseShortcutsImportJson
+    , shortcutsTransferKind
     )
 import qualified TamaTsuzura.Common.Preferences       as Prefs
 import           TamaTsuzura.Client.Macro
@@ -709,7 +729,7 @@ import           TamaTsuzura.Common.Text              (ToText(..), stripInlineMa
 import           TamaTsuzura.Common.Validation        (ValidationError(..), maxDocumentBodyBytes, maxDocumentTitleLength)
 import           TamaTsuzura.ExtensionApi             (CommandId(..), CommandName(..), Extension(..), ExtensionCategory(..), ExtensionCommand(..), ExtensionContext(..), ExtensionError(..), ExtensionId(..), ExtensionMetadata(..), ExtensionName(..), ExtensionResult(..), TextSelection(..), defaultExtensionVersion, validateExtensionRegistry)
 import           Test.Hspec                           (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldContain, shouldNotSatisfy, shouldReturn, shouldSatisfy)
-import           Test.QuickCheck                      (elements, forAll, listOf, property)
+import           Test.QuickCheck                      (Gen, arbitrary, chooseInt, elements, forAll, listOf, property, resize)
 
 main :: IO ()
 main = hspec spec
@@ -19770,6 +19790,564 @@ spec = do
             length batchWrites `shouldBe` 1
             map (map (.cursorOffset)) batchWrites `shouldBe` [[80]]
 
+    describe "M54 Phase 3: Macro/Shortcut JSON transfer, sync status UI, and device display separation UI" $ do
+        it "round-trips macro JSON export/import with BOM, rejects invalid payloads, and enforces idempotent merge + 32-slot cap" $ do
+            let sampleStore :: MacroStore
+                sampleStore = MacroStore
+                    { activeSlotId = MacroSlotId "slot-1"
+                    , slots =
+                        [ MacroSlot
+                            { slotId = quickSlotId
+                            , name   = "クイック"
+                            , steps  = [MacroInsertText "「」", MacroEditorCmd "cursorCharLeft"]
+                            }
+                        , MacroSlot
+                            { slotId = MacroSlotId "slot-1"
+                            , name   = "強調と拡張"
+                            , steps  =
+                                [ MacroMarkdownCmd (MacroInlineFormat "bold")
+                                , MacroExtensionCmd (ExtensionId "ruby-tools") (CommandId "normalize-ruby")
+                                ]
+                            }
+                        ]
+                    , lastRepeatCount    = 5
+                    , lastRepeatUntilEnd = True
+                    }
+                macroExportSpec :: ExportSpec
+                macroExportSpec = buildMacrosExportSpec sampleUtcTime sampleStore
+            buildMacrosExportFileName sampleUtcTime `shouldBe` "tamatsuzura-macros-20261120-093000.json"
+            macroExportSpec.fileName `shouldBe` "tamatsuzura-macros-20261120-093000.json"
+            macroExportSpec.mimeType `shouldBe` "application/json;charset=utf-8"
+
+            -- Round-trip with leading UTF-8 BOM
+            parsed <- expectRight (parseMacrosImportJson ("\xFEFF" <> macroExportSpec.content))
+            parsed.importedStore `shouldBe` sampleStore
+            parsed.importedSlotCount `shouldBe` 2
+            parsed.skippedSlotCount `shouldBe` 0
+            parsed.skippedStepCount `shouldBe` 0
+
+            -- Reject oversized (> 256 KiB), malformed JSON, wrong kind, unsupported version, empty slots
+            let bigJson :: Text
+                bigJson = Txt.replicate (maxPrefsTransferFileBytes + 16) "a"
+            case parseMacrosImportJson bigJson of
+                Left (PrefsTransferFileTooLarge _ lim) -> lim `shouldBe` maxPrefsTransferFileBytes
+                other -> expectationFailure ("Expected PrefsTransferFileTooLarge, got: " <> show other)
+            case parseMacrosImportJson "{broken" of
+                Left PrefsTransferInvalidJson{} -> pure ()
+                other -> expectationFailure ("Expected PrefsTransferInvalidJson, got: " <> show other)
+            parseMacrosImportJson "{\"kind\":\"tamatsuzura-shortcuts\",\"version\":1,\"macros\":{\"slots\":[]}}"
+                `shouldBe` Left (PrefsTransferUnsupportedKind macrosTransferKind shortcutsTransferKind)
+            parseMacrosImportJson "{\"kind\":\"tamatsuzura-macros\",\"version\":2,\"macros\":{\"slots\":[]}}"
+                `shouldBe` Left (PrefsTransferUnsupportedVersion 2)
+            parseMacrosImportJson "{\"kind\":\"tamatsuzura-macros\",\"version\":1,\"macros\":{\"slots\":[]}}"
+                `shouldBe` Left (PrefsTransferEmptyContent macrosTransferKind)
+            case parseMacrosImportJson "{\"kind\":\"tamatsuzura-macros\",\"version\":1,\"macros\":{}}" of
+                Left PrefsTransferInvalidPayload{} -> pure ()
+                other -> expectationFailure ("Expected PrefsTransferInvalidPayload, got: " <> show other)
+
+            -- Partial invalid steps & duplicate/empty slots are safely skipped and accurately counted
+            let noisyMacroJson :: Text
+                noisyMacroJson =
+                    "{\"kind\":\"tamatsuzura-macros\",\"version\":1,\"macros\":{\"activeSlotId\":\"slot-a\",\"slots\":["
+                    <> "{\"slotId\":\"slot-a\",\"name\":\"有効\",\"steps\":[{\"type\":\"insertText\",\"text\":\"OK\"},{\"type\":\"editorCmd\",\"command\":\"forbiddenCmd\"}]},"
+                    <> "{\"slotId\":\"slot-a\",\"name\":\"重複\",\"steps\":[{\"type\":\"insertText\",\"text\":\"DUP\"}]},"
+                    <> "{\"slotId\":\"slot-empty\",\"name\":\"空\",\"steps\":[{\"type\":\"editorCmd\",\"command\":\"unknown\"}]}"
+                    <> "]}}"
+            noisyRes <- expectRight (parseMacrosImportJson noisyMacroJson)
+            noisyRes.importedSlotCount `shouldBe` 1
+            noisyRes.skippedSlotCount `shouldBe` 2
+            noisyRes.skippedStepCount `shouldBe` 1
+            map (.slotId) noisyRes.importedStore.slots `shouldBe` [MacroSlotId "slot-a"]
+
+            -- Control-char slotId / activeSlotId rejected; control chars & NUL stripped from slot name so server validator always accepts
+            let ctrlMacroJson :: Text
+                ctrlMacroJson =
+                    "{\"kind\":\"tamatsuzura-macros\",\"version\":1,\"macros\":{\"slots\":["
+                    <> "{\"slotId\":\"slot\\n1\",\"name\":\"不良ID\",\"steps\":[{\"type\":\"insertText\",\"text\":\"x\"}]},"
+                    <> "{\"slotId\":\"slot\\u00002\",\"name\":\"NULID\",\"steps\":[{\"type\":\"insertText\",\"text\":\"x\"}]},"
+                    <> "{\"slotId\":\"slot-ok\",\"name\":\"正常\\u0000名前\\t1\",\"steps\":[{\"type\":\"insertText\",\"text\":\"ok\"}]}"
+                    <> "]}}"
+            ctrlRes <- expectRight (parseMacrosImportJson ctrlMacroJson)
+            ctrlRes.importedSlotCount `shouldBe` 1
+            ctrlRes.skippedSlotCount `shouldBe` 2
+            map (.slotId) ctrlRes.importedStore.slots `shouldBe` [MacroSlotId "slot-ok"]
+            map (.name) ctrlRes.importedStore.slots `shouldBe` ["正常名前1"]
+            let serverCheckPayload :: Prefs.UserPreferencesPayload
+                serverCheckPayload = userExtensionPrefsToServerPayload
+                    defaultUserExtensionPrefs
+                        { enabledIds     = Set.empty
+                        , keyboardMacros = ctrlRes.importedStore
+                        }
+            isLeftEither (Prefs.validateUserPreferencesPayload serverCheckPayload) `shouldBe` False
+            case parseMacrosImportJson "{\"kind\":\"tamatsuzura-macros\",\"version\":1,\"macros\":{\"activeSlotId\":\"bad\\nid\",\"slots\":[{\"slotId\":\"s1\",\"name\":\"n\",\"steps\":[{\"type\":\"insertText\",\"text\":\"a\"}]}]}}" of
+                Left PrefsTransferInvalidPayload{} -> pure ()
+                other -> expectationFailure ("Expected PrefsTransferInvalidPayload for control-char activeSlotId, got: " <> show other)
+
+            -- Merge upserts matching slotId, preserves non-colliding existing slots, prepends quickSlotId, and respects 32-slot cap without deleting existing slots
+            let existingStore :: MacroStore
+                existingStore = MacroStore
+                    { activeSlotId = MacroSlotId "slot-keep"
+                    , slots =
+                        [ MacroSlot (MacroSlotId "slot-keep") "既存維持" [MacroInsertText "keep"]
+                        , MacroSlot (MacroSlotId "slot-1") "旧版" [MacroInsertText "old"]
+                        ]
+                    , lastRepeatCount    = 1
+                    , lastRepeatUntilEnd = False
+                    }
+                (mergedOnce, dropped0) = mergeImportedMacroStoreWithCount existingStore sampleStore
+            dropped0 `shouldBe` 0
+            map (.slotId) mergedOnce.slots `shouldBe` [quickSlotId, MacroSlotId "slot-keep", MacroSlotId "slot-1"]
+            fmap (.name) (findMacroSlot (MacroSlotId "slot-1") mergedOnce) `shouldBe` Just "強調と拡張"
+            mergeImportedMacroStore mergedOnce sampleStore `shouldBe` mergedOnce
+
+            -- 32-slot full store preserves all 32 existing slots and reports droppedByLimit for new slots
+            let fullExisting :: MacroStore
+                fullExisting = MacroStore
+                    { activeSlotId = MacroSlotId "slot-1"
+                    , slots =
+                        [ MacroSlot (MacroSlotId ("slot-" <> Txt.pack (show i))) ("S" <> Txt.pack (show i)) [MacroInsertText "x"]
+                        | i <- [1 :: Int .. maxMacroSlots]
+                        ]
+                    , lastRepeatCount    = 1
+                    , lastRepeatUntilEnd = False
+                    }
+                extraImport :: MacroStore
+                extraImport = MacroStore
+                    { activeSlotId = MacroSlotId "slot-new"
+                    , slots =
+                        [ MacroSlot (MacroSlotId "slot-new-1") "新1" [MacroInsertText "a"]
+                        , MacroSlot (MacroSlotId "slot-new-2") "新2" [MacroInsertText "b"]
+                        ]
+                    , lastRepeatCount    = 2
+                    , lastRepeatUntilEnd = False
+                    }
+                (mergedFull, dropped2) = mergeImportedMacroStoreWithCount fullExisting extraImport
+            length mergedFull.slots `shouldBe` maxMacroSlots
+            dropped2 `shouldBe` 2
+            map (.slotId) mergedFull.slots `shouldBe` map (.slotId) fullExisting.slots
+
+        it "satisfies QuickCheck idempotency and maxMacroSlots bound for mergeImportedMacroStore" $
+            let genSlotId :: Gen MacroSlotId
+                genSlotId = elements (quickSlotId : [MacroSlotId ("s-" <> Txt.pack (show i)) | i <- [1 :: Int .. 40]])
+                genSlot :: Gen MacroSlot
+                genSlot = do
+                    sid <- genSlotId
+                    nm  <- elements ["A", "B", "日本語", ""]
+                    stp <- elements [MacroInsertText "t", MacroEditorCmd "cursorLineEnd"]
+                    pure (MacroSlot sid nm [stp])
+                genStore :: Gen MacroStore
+                genStore = do
+                    sl  <- resize 36 (listOf genSlot)
+                    act <- genSlotId
+                    cnt <- chooseInt (1, 10)
+                    MacroStore act sl cnt <$> arbitrary
+            in  property $ forAll ((,) <$> genStore <*> genStore) $ \ (a, b) ->
+                    let m1 = mergeImportedMacroStore a b
+                        m2 = mergeImportedMacroStore m1 b
+                    in  m1 == m2 && length m1.slots <= maxMacroSlots
+
+        it "round-trips shortcut JSON export/import, sanitizes reserved/unknown/conflicting keys, and rejects all-invalid files" $ do
+            let knownExts :: Set.Set (ExtensionId, CommandId)
+                knownExts = Set.fromList
+                    [ (ExtensionId "ruby-tools", CommandId "normalize-ruby")
+                    , (ExtensionId "trim-trailing-spaces", CommandId "trim")
+                    ]
+                sampleCustom :: CustomShortcutMap
+                sampleCustom = Map.fromList
+                    [ (TargetBuiltin ScBold, OverrideChord (KeyChord True True False (KeyLetter 'B')))
+                    , (TargetBuiltin ScItalic, OverrideDisabled)
+                    , (TargetExtension (ExtensionId "ruby-tools") (CommandId "normalize-ruby"), OverrideChord (KeyChord True True False (KeyLetter 'J')))
+                    ]
+                shortcutExportSpec :: ExportSpec
+                shortcutExportSpec = buildShortcutsExportSpec sampleUtcTime sampleCustom
+            buildShortcutsExportFileName sampleUtcTime `shouldBe` "tamatsuzura-shortcuts-20261120-093000.json"
+            shortcutExportSpec.fileName `shouldBe` "tamatsuzura-shortcuts-20261120-093000.json"
+
+            -- Round-trip with BOM
+            res <- expectRight (parseShortcutsImportJson PlatformStandard knownExts ("\xFEFF" <> shortcutExportSpec.content))
+            res.importedShortcuts `shouldBe` sampleCustom
+            res.rawEntryCount `shouldBe` 3
+            res.appliedCount `shouldBe` 3
+            res.skippedCount `shouldBe` 0
+
+            -- Explicit empty {} is accepted as default reset
+            emptyRes <- expectRight (parseShortcutsImportJson PlatformStandard knownExts "{\"kind\":\"tamatsuzura-shortcuts\",\"version\":1,\"shortcuts\":{}}")
+            emptyRes.importedShortcuts `shouldBe` Map.empty
+            emptyRes.rawEntryCount `shouldBe` 0
+            emptyRes.appliedCount `shouldBe` 0
+            emptyRes.skippedCount `shouldBe` 0
+
+            -- Non-empty object where ALL entries are invalid/reserved/unknown is rejected with PrefsTransferEmptyContent
+            let allInvalidJson :: Text
+                allInvalidJson =
+                    "{\"kind\":\"tamatsuzura-shortcuts\",\"version\":1,\"shortcuts\":{"
+                    <> "\"builtin:bold\":\"Mod+C\","
+                    <> "\"ext:unknown-ext/cmd\":\"Mod+Alt+K\","
+                    <> "\"builtin:nonexistent\":\"Mod+Alt+J\""
+                    <> "}}"
+            parseShortcutsImportJson PlatformStandard knownExts allInvalidJson
+                `shouldBe` Left (PrefsTransferEmptyContent shortcutsTransferKind)
+
+            -- Wrong kind (importing macro file into shortcuts) is rejected
+            let macroSpec :: ExportSpec
+                macroSpec = buildMacrosExportSpec sampleUtcTime defaultMacroStore
+            parseShortcutsImportJson PlatformStandard knownExts macroSpec.content
+                `shouldBe` Left (PrefsTransferUnsupportedKind shortcutsTransferKind macrosTransferKind)
+
+            -- Mixed valid + OS-reserved + unknown-ext + conflicting chord applies valid ones and counts skipped accurately
+            let mixedJson :: Text
+                mixedJson =
+                    "{\"kind\":\"tamatsuzura-shortcuts\",\"version\":1,\"shortcuts\":{"
+                    <> "\"builtin:bold\":\"Mod+Alt+B\","
+                    <> "\"builtin:italic\":\"Mod+W\","
+                    <> "\"ext:unknown-ext/foo\":\"Mod+Alt+Y\","
+                    <> "\"ext:ruby-tools/normalize-ruby\":\"Mod+Alt+B\""
+                    <> "}}"
+            mixedRes <- expectRight (parseShortcutsImportJson PlatformStandard knownExts mixedJson)
+            mixedRes.rawEntryCount `shouldBe` 4
+            mixedRes.appliedCount `shouldBe` 1
+            mixedRes.skippedCount `shouldBe` 3
+            Map.lookup (TargetBuiltin ScBold) mixedRes.importedShortcuts
+                `shouldBe` Just (OverrideChord (KeyChord True True False (KeyLetter 'B')))
+            Map.lookup (TargetExtension (ExtensionId "ruby-tools") (CommandId "normalize-ruby")) mixedRes.importedShortcuts
+                `shouldBe` Nothing
+
+            -- Reject shortcut objects exceeding maxCustomShortcutsCount
+            let tooManyEntries :: [Text]
+                tooManyEntries =
+                    [ "\"ext:dummy/cmd-" <> Txt.pack (show i) <> "\":\"Mod+Alt+A\""
+                    | i <- [1 :: Int .. Prefs.maxCustomShortcutsCount + 1]
+                    ]
+                tooManyJson :: Text
+                tooManyJson =
+                    "{\"kind\":\"tamatsuzura-shortcuts\",\"version\":1,\"shortcuts\":{"
+                    <> Txt.intercalate "," tooManyEntries
+                    <> "}}"
+            case parseShortcutsImportJson PlatformStandard knownExts tooManyJson of
+                Left PrefsTransferInvalidPayload{} -> pure ()
+                other -> expectationFailure ("Expected PrefsTransferInvalidPayload for too many shortcuts, got: " <> show other)
+
+            -- Distinct localized error messages for every PrefsTransferError case
+            let errMsgs :: [Text]
+                errMsgs =
+                    [ formatPrefsTransferError jaMessages (PrefsTransferFileTooLarge 300000 maxPrefsTransferFileBytes)
+                    , formatPrefsTransferError jaMessages (PrefsTransferInvalidJson "bad")
+                    , formatPrefsTransferError jaMessages (PrefsTransferUnsupportedKind macrosTransferKind shortcutsTransferKind)
+                    , formatPrefsTransferError jaMessages (PrefsTransferUnsupportedKind shortcutsTransferKind macrosTransferKind)
+                    , formatPrefsTransferError jaMessages (PrefsTransferUnsupportedVersion 99)
+                    , formatPrefsTransferError jaMessages (PrefsTransferEmptyContent macrosTransferKind)
+                    , formatPrefsTransferError jaMessages (PrefsTransferEmptyContent shortcutsTransferKind)
+                    , formatPrefsTransferError jaMessages (PrefsTransferInvalidPayload "missing")
+                    ]
+            any Txt.null errMsgs `shouldBe` False
+            length (Set.fromList errMsgs) `shouldBe` length errMsgs
+
+        it "handles MVU macro and shortcut JSON export/import flows, server sync persistence, mobile error persistence, and double-sync guard" $ do
+            sessionAlice <- mkSampleAuthSession "user-p3" "alicep3" (Just "アリス")
+            savedPrefsRef <- newIORef ([] :: [(UserId, UserExtensionPrefs)])
+            pickResultRef <- newIORef FilePickCancelled
+            let prefsPutResp :: Prefs.UserPreferencesResponse
+                prefsPutResp = Prefs.UserPreferencesResponse 2 (Just sampleLaterUtcTime) Prefs.emptyUserPreferencesPayload
+
+                handler :: HttpRequest -> IO (Either Text HttpResponse)
+                handler req
+                    | req.method == MethodPut && req.url == "/api/auth/preferences" =
+                        pure (Right (mkHttpResponse 200 (encodeStrict prefsPutResp)))
+                    | req.method == MethodGet && req.url == "/api/auth/preferences" =
+                        pure (Right (mkHttpResponse 200 (encodeStrict prefsPutResp)))
+                    | otherwise =
+                        pure (Right (mkHttpResponse 200 "{}"))
+            (baseEnv, reqRef, cmdRef, _, _, exportsRef) <- mkFullMockClientEnv handler (pure (Right [])) (readIORef pickResultRef)
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { putUserExtensionPrefs = \ uid prefs ->
+                            modifyIORef' savedPrefsRef (\ xs -> xs <> [(uid, prefs)])
+                        }
+                    , fileTransfer = baseEnv.fileTransfer
+                        { pickPrefsJsonFile = readIORef pickResultRef
+                        }
+                    }
+
+                initMacros :: MacroStore
+                initMacros = MacroStore
+                    { activeSlotId = MacroSlotId "slot-1"
+                    , slots = [MacroSlot (MacroSlotId "slot-1") "既存マクロ" [MacroInsertText "hello"]]
+                    , lastRepeatCount    = 2
+                    , lastRepeatUntilEnd = False
+                    }
+                stAuth :: ClientState
+                stAuth = (mkAuthenticatedStateFor sessionAlice)
+                    { macroStore          = initMacros
+                    , prefsLocalLoaded    = True
+                    , prefsServerLoaded   = True
+                    , prefsVersion        = 1
+                    , macroUiState        = emptyMacroUiState { macroManagerModalOpen = True }
+                    , shortcutsModalOpen  = True
+                    }
+
+            -- 1) Macro export writes JSON spec and displays notice
+            (stAfterMacroExp, _) <- runActionQueue env [ExportMacrosJson] stAuth
+            stAfterMacroExp.macroUiState.macroManagerError `shouldBe` Nothing
+            statusNoticeMessage stAfterMacroExp `shouldBe` Just jaMessages.prefsSyncUi.noticeMacrosExported
+            macroExports <- readIORef exportsRef
+            length macroExports `shouldBe` 1
+
+            -- 2) Macro import merges new slot, cancels active recording, persists to IndexedDB, and pushes PUT /api/auth/preferences
+            let importedMacroStore :: MacroStore
+                importedMacroStore = MacroStore
+                    { activeSlotId = MacroSlotId "slot-2"
+                    , slots = [MacroSlot (MacroSlotId "slot-2") "共有マクロ" [MacroMarkdownCmd (MacroInlineFormat "bold")]]
+                    , lastRepeatCount    = 3
+                    , lastRepeatUntilEnd = False
+                    }
+                macroFileJson :: Text
+                macroFileJson = (buildMacrosExportSpec sampleLaterUtcTime importedMacroStore).content
+            writeIORef pickResultRef (FilePickSelected (ImportedFile "macros.json" macroFileJson))
+            writeIORef reqRef []
+            writeIORef cmdRef []
+            writeIORef savedPrefsRef []
+            let stRecording :: ClientState
+                stRecording = stAfterMacroExp
+                    { macroUiState = stAfterMacroExp.macroUiState { macroRecording = True, macroStepCount = 2 }
+                    }
+            (stAfterMacroImp, _) <- runActionQueue env [RequestImportMacrosJson] stRecording
+            stAfterMacroImp.macroUiState.macroRecording `shouldBe` False
+            stAfterMacroImp.macroUiState.macroManagerError `shouldBe` Nothing
+            map (.slotId) stAfterMacroImp.macroStore.slots `shouldBe` [MacroSlotId "slot-1", MacroSlotId "slot-2"]
+            stAfterMacroImp.userPrefsMutationSeq `shouldSatisfy` (> stRecording.userPrefsMutationSeq)
+            cmdsAfterMacroImp <- readIORef cmdRef
+            (CmdMacroCancelRecording `elem` cmdsAfterMacroImp) `shouldBe` True
+            savedAfterMacroImp <- readIORef savedPrefsRef
+            length savedAfterMacroImp `shouldSatisfy` (>= 1)
+            putsAfterMacroImp <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") <$> readIORef reqRef
+            length putsAfterMacroImp `shouldBe` 1
+
+            -- 3) Invalid macro import sets macroManagerError without mutating macroStore;
+            --    JS 256 KiB ImportFileTooLarge maps cleanly; 32-slot full store surfaces errSlotLimitReached
+            writeIORef pickResultRef (FilePickSelected (ImportedFile "bad.json" "{invalid"))
+            (stBadMacro, _) <- runActionQueue env [RequestImportMacrosJson] stAfterMacroImp
+            stBadMacro.macroUiState.macroManagerError `shouldBe` Just jaMessages.prefsSyncUi.errTransferInvalidJson
+            stBadMacro.macroStore `shouldBe` stAfterMacroImp.macroStore
+
+            writeIORef pickResultRef (FilePickError (ImportFileTooLarge 300000 maxPrefsTransferFileBytes))
+            (stTooBigMacro, _) <- runActionQueue env [RequestImportMacrosJson] stAfterMacroImp
+            stTooBigMacro.macroUiState.macroManagerError `shouldBe` Just jaMessages.prefsSyncUi.errTransferFileTooLarge
+
+            let stFullMacros :: ClientState
+                stFullMacros = stAfterMacroImp
+                    { macroStore = MacroStore
+                        { activeSlotId = MacroSlotId "slot-1"
+                        , slots =
+                            [ MacroSlot (MacroSlotId ("full-" <> Txt.pack (show i))) ("F" <> Txt.pack (show i)) [MacroInsertText "x"]
+                            | i <- [1 :: Int .. maxMacroSlots]
+                            ]
+                        , lastRepeatCount    = 1
+                        , lastRepeatUntilEnd = False
+                        }
+                    }
+            writeIORef pickResultRef (FilePickSelected (ImportedFile "macros.json" macroFileJson))
+            (stLimitMacro, _) <- runActionQueue env [RequestImportMacrosJson] stFullMacros
+            stLimitMacro.macroUiState.macroManagerError `shouldBe` Just jaMessages.macroUi.errSlotLimitReached
+            stLimitMacro.macroStore `shouldBe` stFullMacros.macroStore
+
+            -- Stale authSessionSeq, closed modal, and active replay ignore MacrosJsonFilePicked
+            (stStaleMacro, _) <- runActionQueue env
+                [MacrosJsonFilePicked 999 (FilePickSelected (ImportedFile "macros.json" macroFileJson))]
+                stAuth
+            stStaleMacro.macroStore `shouldBe` stAuth.macroStore
+
+            let stClosedMacroModal :: ClientState
+                stClosedMacroModal = stAuth { macroUiState = emptyMacroUiState { macroManagerModalOpen = False } }
+            (stClosedMacroRes, _) <- runActionQueue env
+                [ MacrosJsonFilePicked 1 (FilePickSelected (ImportedFile "macros.json" macroFileJson))
+                , MacrosJsonExported 1 (Left "disk error")
+                ]
+                stClosedMacroModal
+            stClosedMacroRes.macroStore `shouldBe` stClosedMacroModal.macroStore
+            stClosedMacroRes.macroUiState.macroManagerError `shouldBe` Nothing
+
+            let stReplayingMacro :: ClientState
+                stReplayingMacro = stAuth { macroUiState = stAuth.macroUiState { macroActiveReplayId = Just 7 } }
+            (stReplayRes, _) <- runActionQueue env
+                [MacrosJsonFilePicked 1 (FilePickSelected (ImportedFile "macros.json" macroFileJson))]
+                stReplayingMacro
+            stReplayRes.macroStore `shouldBe` stReplayingMacro.macroStore
+
+            -- 4) Shortcut export & import work on mobile touch (isNarrowViewport && hasCoarsePointer),
+            --    sync shortcuts to editor + server, and preserve shortcutsTransferError until modal close
+            let stMobileShortcuts :: ClientState
+                stMobileShortcuts = stAuth
+                    { isNarrowViewport = True
+                    , hasCoarsePointer = True
+                    , customShortcuts  = Map.singleton (TargetBuiltin ScBold) (OverrideChord (KeyChord True True False (KeyLetter 'B')))
+                    }
+            writeIORef exportsRef []
+            (stAfterScExp, _) <- runActionQueue env [ShortcutEditorAct OpExportShortcutsJson] stMobileShortcuts
+            stAfterScExp.shortcutsTransferError `shouldBe` Nothing
+            scExports <- readIORef exportsRef
+            length scExports `shouldBe` 1
+            let exportedScText :: Text
+                exportedScText = case scExports of
+                    (firstSpec : _) -> firstSpec.content
+                    []              -> ""
+
+            -- Import invalid JSON on mobile touch -> shortcutsTransferError is NOT wiped by mobile touch invariant!
+            writeIORef pickResultRef (FilePickSelected (ImportedFile "wrong.json" macroFileJson))
+            (stMobileScErr, _) <- runActionQueue env [ShortcutEditorAct OpImportShortcutsJson] stAfterScExp
+            stMobileScErr.shortcutsTransferError `shouldBe` Just jaMessages.prefsSyncUi.errTransferWrongKindShortcuts
+
+            -- Import valid shortcuts JSON on mobile touch -> replaces customShortcuts, clears error, syncs editor & server
+            writeIORef pickResultRef (FilePickSelected (ImportedFile "shortcuts.json" exportedScText))
+            writeIORef cmdRef []
+            writeIORef reqRef []
+            (stMobileScOk, _) <- runActionQueue env [ShortcutEditorAct OpImportShortcutsJson]
+                (stMobileScErr { customShortcuts = Map.empty, shortcutsModalOpen = True })
+            stMobileScOk.shortcutsTransferError `shouldBe` Nothing
+            stMobileScOk.customShortcuts `shouldBe` stMobileShortcuts.customShortcuts
+            scCmds <- readIORef cmdRef
+            let isSyncShortcutsCmd :: EditorCommand -> Bool
+                isSyncShortcutsCmd CmdSyncShortcuts{} = True
+                isSyncShortcutsCmd _                  = False
+            any isSyncShortcutsCmd scCmds `shouldBe` True
+            scPuts <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") <$> readIORef reqRef
+            length scPuts `shouldBe` 1
+
+            -- Closing shortcuts modal clears shortcutsTransferError; late async error after close never leaks into next open
+            (stClosedSc, _) <- runActionQueue env [CloseShortcutsModal] stMobileScErr
+            stClosedSc.shortcutsTransferError `shouldBe` Nothing
+            (stLateScErr, _) <- runActionQueue env
+                [ ShortcutsJsonExported 1 (Left "export failed")
+                , ShortcutsJsonFilePicked 1 (FilePickSelected (ImportedFile "shortcuts.json" exportedScText))
+                ]
+                stClosedSc
+            stLateScErr.shortcutsTransferError `shouldBe` Nothing
+            stLateScErr.customShortcuts `shouldBe` stClosedSc.customShortcuts
+
+            -- 5) TriggerSyncPreferencesNow ignores redundant triggers while syncing or push in flight;
+            --    SetSyncDisplaySettings is ignored during logout
+            writeIORef reqRef []
+            let stBusySync :: ClientState
+                stBusySync = stAuth { prefsSyncStatus = PrefsSyncSyncing }
+            _ <- runActionQueue env [TriggerSyncPreferencesNow] stBusySync
+            let stPushBusy :: ClientState
+                stPushBusy = stAuth { prefsPushInFlight = True }
+            _ <- runActionQueue env [TriggerSyncPreferencesNow] stPushBusy
+            busyReqs <- readIORef reqRef
+            busyReqs `shouldBe` []
+
+            let stLoggingOut :: ClientState
+                stLoggingOut = stAuth { isLoggingOut = True }
+            (stAfterLogoutToggle, _) <- runActionQueue env [SetSyncDisplaySettings False] stLoggingOut
+            stAfterLogoutToggle.displaySettings.syncDisplaySettings `shouldBe` True
+
+        it "renders sync status, device display separation, and JSON transfer controls across all 4 views while keeping unauthenticated display bar clean" $ do
+            sessionAlice <- mkSampleAuthSession "user-v3" "alicev3" (Just "アリス")
+            let renderHtml :: ClientState -> Text
+                renderHtml s =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s (viewClient jaMessages s)))
+
+                -- 1) Unauthenticated display settings bar (advanced open) hides sync controls
+                stUnauthDisp :: ClientState
+                stUnauthDisp = (initialClientState bundledExtensions)
+                    { authState           = AuthUnauthenticated emptyAuthFormState
+                    , displaySettingsOpen = True
+                    , displayAdvancedOpen = True
+                    }
+                htmlUnauthDisp :: Text
+                htmlUnauthDisp = renderHtml stUnauthDisp
+            Txt.isInfixOf "tt-display-advanced-section" htmlUnauthDisp `shouldBe` True
+            Txt.isInfixOf "tt-display-sync-group" htmlUnauthDisp `shouldBe` False
+            Txt.isInfixOf "tt-display-sync-status-group" htmlUnauthDisp `shouldBe` False
+
+            -- 2) Authenticated display settings bar (advanced open) shows display sync toggle, badge, and manual sync button
+            let stAuthDisp :: ClientState
+                stAuthDisp = (mkAuthenticatedStateFor sessionAlice)
+                    { displaySettingsOpen = True
+                    , displayAdvancedOpen = True
+                    , prefsSyncStatus     = PrefsSyncSynced 3 (Just sampleUtcTime)
+                    }
+                htmlAuthDisp :: Text
+                htmlAuthDisp = renderHtml stAuthDisp
+            Txt.isInfixOf "tt-display-sync-group" htmlAuthDisp `shouldBe` True
+            Txt.isInfixOf "tt-sync-display-on" htmlAuthDisp `shouldBe` True
+            Txt.isInfixOf "tt-sync-display-off" htmlAuthDisp `shouldBe` True
+            Txt.isInfixOf "tt-prefs-sync-badge is-synced" htmlAuthDisp `shouldBe` True
+            Txt.isInfixOf "v3" htmlAuthDisp `shouldBe` True
+            Txt.isInfixOf "tt-prefs-sync-now-btn" htmlAuthDisp `shouldBe` True
+
+            -- 2b) AuthOfflineCached disables manual sync button and shows offline tag on PrefsSyncPending
+            let stOfflineCachedDisp :: ClientState
+                stOfflineCachedDisp = (initialClientState bundledExtensions)
+                    { authState           = AuthOfflineCached sessionAlice.user
+                    , networkStatus       = NetworkOnline
+                    , displaySettingsOpen = True
+                    , displayAdvancedOpen = True
+                    , prefsSyncStatus     = PrefsSyncPending
+                    }
+                htmlOfflineCachedDisp :: Text
+                htmlOfflineCachedDisp = renderHtml stOfflineCachedDisp
+            Txt.isInfixOf ("disabled>" <> jaMessages.prefsSyncUi.syncActionNow <> "</button>") htmlOfflineCachedDisp `shouldBe` True
+            Txt.isInfixOf ("disabled>" <> jaMessages.prefsSyncUi.syncActionNow <> "</button>") htmlAuthDisp `shouldBe` False
+            Txt.isInfixOf ("(" <> jaMessages.prefsSyncUi.syncOfflineTag <> ")") htmlOfflineCachedDisp `shouldBe` True
+
+            -- 3) Account settings modal renders sync section, error detail on PrefsSyncError, and local-only note when syncDisplaySettings = False
+            let stAccount :: ClientState
+                stAccount = (mkAuthenticatedStateFor sessionAlice)
+                    { accountSettings = emptyAccountSettingsState { accountModalOpen = True }
+                    , displaySettings = defaultDisplaySettings { syncDisplaySettings = False }
+                    , prefsSyncStatus = PrefsSyncError "同期競合エラー詳細"
+                    }
+                htmlAccount :: Text
+                htmlAccount = renderHtml stAccount
+            Txt.isInfixOf "tt-account-sync-section" htmlAccount `shouldBe` True
+            Txt.isInfixOf "tt-prefs-sync-badge is-error" htmlAccount `shouldBe` True
+            Txt.isInfixOf "tt-prefs-sync-error" htmlAccount `shouldBe` True
+            Txt.isInfixOf "同期競合エラー詳細" htmlAccount `shouldBe` True
+            Txt.isInfixOf "tt-prefs-sync-local-note" htmlAccount `shouldBe` True
+
+            -- 4) Macro manager modal renders JSON transfer bar (export disabled when empty, enabled when non-empty)
+            let stMacroEmpty :: ClientState
+                stMacroEmpty = (mkAuthenticatedStateFor sessionAlice)
+                    { macroUiState = emptyMacroUiState { macroManagerModalOpen = True }
+                    }
+                htmlMacroEmpty :: Text
+                htmlMacroEmpty = renderHtml stMacroEmpty
+            Txt.isInfixOf "tt-prefs-transfer-bar" htmlMacroEmpty `shouldBe` True
+            Txt.isInfixOf ("disabled>" <> jaMessages.prefsSyncUi.actionExportMacrosJson <> "</button>") htmlMacroEmpty `shouldBe` True
+            Txt.isInfixOf "tt-macro-import-btn" htmlMacroEmpty `shouldBe` True
+
+            let stMacroPopulated :: ClientState
+                stMacroPopulated = stMacroEmpty
+                    { macroStore = MacroStore
+                        { activeSlotId       = quickSlotId
+                        , slots              = [MacroSlot quickSlotId "Q" [MacroInsertText "x"]]
+                        , lastRepeatCount    = 1
+                        , lastRepeatUntilEnd = False
+                        }
+                    }
+                htmlMacroPopulated :: Text
+                htmlMacroPopulated = renderHtml stMacroPopulated
+            Txt.isInfixOf "tt-macro-export-btn" htmlMacroPopulated `shouldBe` True
+            Txt.isInfixOf ("disabled>" <> jaMessages.prefsSyncUi.actionExportMacrosJson <> "</button>") htmlMacroPopulated `shouldBe` False
+
+            -- 5) Shortcuts modal renders JSON transfer bar & transfer error on mobile touch while keeping key-edit boxes hidden
+            let stMobileScView :: ClientState
+                stMobileScView = (mkAuthenticatedStateFor sessionAlice)
+                    { shortcutsModalOpen     = True
+                    , isNarrowViewport       = True
+                    , hasCoarsePointer       = True
+                    , shortcutsTransferError = Just "種別不一致テスト"
+                    }
+                htmlMobileScView :: Text
+                htmlMobileScView = renderHtml stMobileScView
+            Txt.isInfixOf "tt-shortcuts-export-btn" htmlMobileScView `shouldBe` True
+            Txt.isInfixOf "tt-shortcuts-import-btn" htmlMobileScView `shouldBe` True
+            Txt.isInfixOf "tt-prefs-transfer-error" htmlMobileScView `shouldBe` True
+            Txt.isInfixOf "種別不一致テスト" htmlMobileScView `shouldBe` True
+            Txt.isInfixOf "tt-shortcuts-edit-toggle" htmlMobileScView `shouldBe` False
+            Txt.isInfixOf "tt-shortcuts-error-box" htmlMobileScView `shouldBe` False
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -20005,6 +20583,7 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
                 pure (Right ())
             , pickImportFile = pickFileIo
             , pickBackupJsonFile = pure FilePickCancelled
+            , pickPrefsJsonFile = pure FilePickCancelled
             , beginBulkExport = \ exportedAt -> do
                 (nextH, active) <- readIORef bulkStreamRef
                 let fName :: Text

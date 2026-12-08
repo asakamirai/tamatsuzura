@@ -49,6 +49,7 @@ module TamaTsuzura.Client.Macro
 import           Data.Aeson               (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson               as Aeson
 import           Data.Aeson.Types         (Parser, parseMaybe)
+import qualified Data.Char                as Char
 import           Data.List                (find)
 import           Data.Maybe               (fromMaybe, mapMaybe)
 import           Data.Set                 (Set)
@@ -95,7 +96,7 @@ instance FromJSON MacroSlotId where
     parseJSON = Aeson.withText "MacroSlotId" $ \ raw ->
         let trimmed :: Text
             trimmed = Txt.strip raw
-        in  if Txt.null trimmed || Txt.length trimmed > 64
+        in  if Txt.null trimmed || Txt.length trimmed > 64 || Txt.any Char.isControl trimmed
                 then fail "Invalid MacroSlotId"
                 else pure (MacroSlotId trimmed)
 
@@ -449,10 +450,10 @@ defaultMacroStore = MacroStore
     , lastRepeatUntilEnd = False
     }
 
--- | マクロスロット名を前後の空白除去と上限切り詰めで正規化する。
+-- | マクロスロット名から制御文字（NUL 含む）および前後空白を除去し上限文字数へ正規化する。
 sanitizeMacroSlotName :: Text -> Text
 sanitizeMacroSlotName =
-    Txt.take maxMacroNameLength . Txt.strip
+    Txt.take maxMacroNameLength . Txt.strip . Txt.filter (not . Char.isControl)
 
 -- | マクロステップ列を上限件数とテキスト長上限で正規化する。
 sanitizeMacroSteps :: [MacroStep] -> [MacroStep]

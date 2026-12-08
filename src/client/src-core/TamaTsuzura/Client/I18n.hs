@@ -14,6 +14,7 @@ module TamaTsuzura.Client.I18n
     , OrganizeUiMessages(..)
     , BackupZipUiMessages(..)
     , DiffUiMessages(..)
+    , PrefsSyncUiMessages(..)
     , jaMessages
     , formatDocumentFormat
     , formatExtensionCategory
@@ -1219,6 +1220,8 @@ data UiMessages = UiMessages
       -- ^ JSON バックアップ復元インポートおよびフォルダ階層 ZIP 一括出力モーダル用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     , diffUi                         :: !DiffUiMessages
       -- ^ 保存前差分モーダル・Unified/Side-by-Side 切替・コンテキスト行数切替用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
+    , prefsSyncUi                    :: !PrefsSyncUiMessages
+      -- ^ 設定マルチ端末同期ステータス・端末分離トグル・マクロ／ショートカット JSON 入出力 UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     } deriving (Eq, Show)
 
 -- | バージョン情報・デプロイ更新日時・Service Worker 稼働状態モーダル用の独立文言レコード。
@@ -2111,6 +2114,104 @@ data DiffUiMessages = DiffUiMessages
       -- ^ コマンドパレット項目名
     , cmdOpenDiffBeforeSaveDesc     :: !Text
       -- ^ コマンドパレット説明文
+    } deriving (Eq, Show)
+
+-- | ユーザー設定マルチ端末同期 UI およびマクロ／ショートカット JSON 入出力 UI 用の独立文言レコード (M54)。
+data PrefsSyncUiMessages = PrefsSyncUiMessages
+    { syncSectionTitle                    :: !Text
+      -- ^ アカウント設定モーダル内の設定同期セクション見出し
+    , syncSectionDesc                     :: !Text
+      -- ^ 設定同期セクションの補足説明
+    , syncStatusLabel                     :: !Text
+      -- ^ 設定同期ステータスのグループラベル
+    , syncStatusIdle                      :: !Text
+      -- ^ 同期ステータス: 未同期
+    , syncStatusSyncing                   :: !Text
+      -- ^ 同期ステータス: 同期中
+    , syncStatusSynced                    :: !Text
+      -- ^ 同期ステータス: 同期済み
+    , syncStatusPending                   :: !Text
+      -- ^ 同期ステータス: 未送信あり
+    , syncStatusError                     :: !Text
+      -- ^ 同期ステータス: 同期エラー
+    , syncVersionPrefix                   :: !Text
+      -- ^ バージョン番号接頭辞 (例: "v")
+    , syncActionNow                       :: !Text
+      -- ^ 今すぐ同期ボタンラベル
+    , syncActionSyncing                   :: !Text
+      -- ^ 同期実行中ボタンラベル
+    , syncDisplayToggleLabel              :: !Text
+      -- ^ 表示設定バー内の同期トグルラベル
+    , syncDisplayAccountLabel             :: !Text
+      -- ^ アカウント設定モーダル内の表示設定同期トグルラベル
+    , syncDisplayOn                       :: !Text
+      -- ^ 表示設定同期 ON ボタンラベル
+    , syncDisplayOff                      :: !Text
+      -- ^ 表示設定同期 OFF (端末独立) ボタンラベル
+    , syncDisplayHint                     :: !Text
+      -- ^ 同期対象 11 項目と端末固有 7 項目の説明文
+    , syncDisplayLocalOnlyNote            :: !Text
+      -- ^ 表示設定同期 OFF 時の案内文
+    , syncOfflineHint                     :: !Text
+      -- ^ オフライン時の設定同期案内文
+    , syncOfflineTag                      :: !Text
+      -- ^ オフライン状態を示す簡潔バッジ文言
+    , actionExportMacrosJson              :: !Text
+      -- ^ マクロ管理モーダル: JSON エクスポートボタン
+    , actionImportMacrosJson              :: !Text
+      -- ^ マクロ管理モーダル: JSON インポートボタン
+    , actionExportShortcutsJson           :: !Text
+      -- ^ ショートカットモーダル: JSON エクスポートボタン
+    , actionImportShortcutsJson           :: !Text
+      -- ^ ショートカットモーダル: JSON インポートボタン
+    , transferBarAriaMacros               :: !Text
+      -- ^ マクロ定義入出力バーの aria-label
+    , transferBarAriaShortcuts            :: !Text
+      -- ^ ショートカット定義入出力バーの aria-label
+    , noticeMacrosExported                :: !Text
+      -- ^ マクロ JSON エクスポート完了通知
+    , noticeMacrosImportedPrefix          :: !Text
+      -- ^ マクロ JSON インポート完了通知の接頭辞
+    , noticeMacrosImportedSuffix          :: !Text
+      -- ^ マクロ JSON インポート完了通知の接尾辞
+    , noticeMacrosSkippedPrefix           :: !Text
+      -- ^ マクロ JSON インポート除外件数注記の接頭辞
+    , noticeMacrosSkippedSlotsUnit        :: !Text
+      -- ^ 除外スロット件数の単位
+    , noticeMacrosSkippedStepsUnit        :: !Text
+      -- ^ 除外ステップ件数の単位
+    , noticeMacrosSkippedSuffix           :: !Text
+      -- ^ マクロ JSON インポート除外件数注記の接尾辞
+    , noticeShortcutsExported             :: !Text
+      -- ^ ショートカット JSON エクスポート完了通知
+    , noticeShortcutsImportedPrefix       :: !Text
+      -- ^ ショートカット JSON インポート完了通知の接頭辞
+    , noticeShortcutsImportedSuffix       :: !Text
+      -- ^ ショートカット JSON インポート完了通知の接尾辞
+    , noticeShortcutsImportedDefault      :: !Text
+      -- ^ カスタム 0 件 (既定設定) のショートカット JSON インポート完了通知
+    , noticeShortcutsSkippedPrefix        :: !Text
+      -- ^ ショートカット JSON インポート除外件数注記の接頭辞
+    , noticeShortcutsSkippedSuffix        :: !Text
+      -- ^ ショートカット JSON インポート除外件数注記の接尾辞
+    , errTransferFileTooLarge             :: !Text
+      -- ^ 定義ファイルサイズ上限 (256 KiB) 超過エラー
+    , errTransferInvalidJson              :: !Text
+      -- ^ 定義 JSON 構文不正エラー
+    , errTransferWrongKindMacros          :: !Text
+      -- ^ マクロ定義以外の JSON 種別エラー
+    , errTransferWrongKindShortcuts       :: !Text
+      -- ^ ショートカット定義以外の JSON 種別エラー
+    , errTransferUnsupportedVersionPrefix :: !Text
+      -- ^ 未対応スキーマバージョンエラーの接頭辞
+    , errTransferUnsupportedVersionSuffix :: !Text
+      -- ^ 未対応スキーマバージョンエラーの接尾辞
+    , errTransferEmptyMacros              :: !Text
+      -- ^ 有効なマクロスロットが 0 件のときのエラー
+    , errTransferEmptyShortcuts           :: !Text
+      -- ^ 有効なショートカット定義が 0 件のときのエラー
+    , errTransferInvalidPayload           :: !Text
+      -- ^ 定義 JSON の必須フィールド不足・型不正・件数超過エラー
     } deriving (Eq, Show)
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -3126,6 +3227,55 @@ jaMessages = UiMessages
         , diffSbsNewHeader              = "変更後"
         , cmdOpenDiffBeforeSave         = "保存前の差分を確認"
         , cmdOpenDiffBeforeSaveDesc     = "直近の保存内容と現在の未保存ドラフトの差分を確認しそのまま保存する"
+        }
+    , prefsSyncUi = PrefsSyncUiMessages
+        { syncSectionTitle                    = "設定・カーソル位置のマルチ端末同期"
+        , syncSectionDesc                     = "拡張機能設定・カスタムショートカット・キーボードマクロ・文書別カーソル位置・共通表示設定を同一アカウントの別端末と自動同期します。"
+        , syncStatusLabel                     = "同期状態"
+        , syncStatusIdle                      = "未同期"
+        , syncStatusSyncing                   = "同期中..."
+        , syncStatusSynced                    = "同期済み"
+        , syncStatusPending                   = "未送信あり"
+        , syncStatusError                     = "同期エラー"
+        , syncVersionPrefix                   = "v"
+        , syncActionNow                       = "今すぐ同期"
+        , syncActionSyncing                   = "同期中..."
+        , syncDisplayToggleLabel              = "表示設定を同期"
+        , syncDisplayAccountLabel             = "この端末で共通表示設定を同期"
+        , syncDisplayOn                       = "同期する"
+        , syncDisplayOff                      = "この端末のみ"
+        , syncDisplayHint                     = "テーマ・文字サイズ・書体・行間・本文幅・行番号・折り返し・タイプライター・不可視文字・スクロール同期・縦書き設定を端末間で同期します。レイアウト密度・操作バー配置・サイドバー開閉・分割比率は常にこの端末固有として保持されます。"
+        , syncDisplayLocalOnlyNote            = "現在この端末では表示設定を同期せず独立保持しています（拡張・ショートカット・マクロ・カーソル位置の同期は継続されます）。"
+        , syncOfflineHint                     = "オフライン中です。設定変更はローカルに保存され、オンライン復帰時に自動同期されます。"
+        , syncOfflineTag                      = "オフライン"
+        , actionExportMacrosJson              = "JSON エクスポート"
+        , actionImportMacrosJson              = "JSON インポート"
+        , actionExportShortcutsJson           = "JSON エクスポート"
+        , actionImportShortcutsJson           = "JSON インポート"
+        , transferBarAriaMacros               = "マクロ定義の JSON エクスポート・インポート"
+        , transferBarAriaShortcuts            = "ショートカット定義の JSON エクスポート・インポート"
+        , noticeMacrosExported                = "マクロ定義を JSON ファイルへエクスポートしました。"
+        , noticeMacrosImportedPrefix          = "マクロを "
+        , noticeMacrosImportedSuffix          = " 件インポートしました。"
+        , noticeMacrosSkippedPrefix           = "（除外: "
+        , noticeMacrosSkippedSlotsUnit        = " スロット"
+        , noticeMacrosSkippedStepsUnit        = " ステップ"
+        , noticeMacrosSkippedSuffix           = "）"
+        , noticeShortcutsExported             = "ショートカット定義を JSON ファイルへエクスポートしました。"
+        , noticeShortcutsImportedPrefix       = "カスタムショートカットを "
+        , noticeShortcutsImportedSuffix       = " 件インポートしました。"
+        , noticeShortcutsImportedDefault      = "既定のショートカット設定（カスタム 0 件）をインポートしました。"
+        , noticeShortcutsSkippedPrefix        = "（対象外・競合のため "
+        , noticeShortcutsSkippedSuffix        = " 件を除外）"
+        , errTransferFileTooLarge             = "定義ファイルが上限 (256 KiB) を超えています。"
+        , errTransferInvalidJson              = "JSON ファイルの形式が不正です。"
+        , errTransferWrongKindMacros          = "マクロ定義ファイルではありません（種別が一致しません）。"
+        , errTransferWrongKindShortcuts       = "ショートカット定義ファイルではありません（種別が一致しません）。"
+        , errTransferUnsupportedVersionPrefix = "未対応の定義バージョン (version: "
+        , errTransferUnsupportedVersionSuffix = ") です。現在は version 1 のみ対応しています。"
+        , errTransferEmptyMacros              = "取り込める有効なマクロスロットが含まれていません。"
+        , errTransferEmptyShortcuts           = "現在の環境で有効なショートカット定義が含まれていません。"
+        , errTransferInvalidPayload           = "定義ファイルの必須項目または上限値が不正です。"
         }
     }
 

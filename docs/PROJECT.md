@@ -30,7 +30,7 @@ M0〜M53 完了済み。現在は **M54: ユーザー設定・ショートカッ
 
 - [x] Phase 1: 同期仕様設計・SQLite マイグレーション v9・設定／カーソル位置同期 API・OpenAPI 同期・サーバ単体テスト
 - [x] Phase 2: クライアント設定の責務分離（認証済みユーザー同期 vs 端末固有／未ログイン FOUC 防止）・サーバ同期統合・オフライン競合解決・ログアウト消去
-- [ ] Phase 3: マクロ／ショートカット定義 JSON エクスポート／インポート UI・同期状態／端末分離設定 UI・コンパクト CSS
+- [x] Phase 3: マクロ／ショートカット定義 JSON エクスポート／インポート UI・同期状態／端末分離設定 UI・コンパクト CSS
 - [ ] Phase 4: 実稼働 API テスト・Playwright E2E 検証（2 ブラウザ間同期・JSON 往復・ログアウト消去）・ドキュメント同期・完了アーカイブ (`M54.md`)
 
 ※ 先送り課題は [project/backlog.md](./project/backlog.md)、完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md) を参照。
