@@ -316,6 +316,150 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
 
+  /api/auth/preferences:
+    get:
+      tags:
+        - auth
+      summary: Retrieve synced user preferences across devices
+      description: |
+        Returns the authenticated user's multi-device synced preferences (device-common display settings,
+        enabled extensions, extension command parameters, custom keyboard shortcuts, keyboard macros,
+        and per-document writing goals) alongside an optimistic-lock `version` counter.
+        When the user has never saved preferences to the server, returns `version: 0`, `updated_at: null`,
+        and an empty `preferences` payload without acquiring a SQLite write lock.
+        Device-local layout preferences (`layoutDensity`, `mobileToolbarPosition`, `sidebarCollapsed`, etc.)
+        are intentionally excluded from server sync to prevent mobile/desktop layout pollution.
+      operationId: getUserPreferences
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Current user preferences (or version 0 empty defaults)
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserPreferencesResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    put:
+      tags:
+        - auth
+      summary: Update synced user preferences with optimistic locking
+      description: |
+        Validates and persists the authenticated user's synced preferences payload (canonical UTF-8 JSON <= 256 KiB;
+        raw HTTP body <= 512 KiB; also accounted toward the per-user total storage quota).
+        When `base_version` is supplied and does not match the current server `version` (0 if unset),
+        returns `409 Conflict` (`field: "base_version"`) so the client can pull, 3-way merge, and retry without loss.
+        Requires both a valid session cookie and matching `X-CSRF-Token` header.
+      operationId: updateUserPreferences
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateUserPreferencesRequest'
+      responses:
+        '200':
+          description: User preferences persisted with incremented version
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserPreferencesResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/auth/preferences/cursors:
+    get:
+      tags:
+        - auth
+      summary: List synced per-document cursor and scroll positions
+      description: |
+        Returns up to 500 most recently updated per-document cursor and scroll positions belonging to the
+        authenticated user, ordered by `updated_at DESC, document_id ASC`.
+        Rows are automatically removed via SQLite `ON DELETE CASCADE` when either the user or the target document is permanently deleted.
+      operationId: listUserCursorPositions
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Synced cursor positions list
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CursorPositionsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    put:
+      tags:
+        - auth
+      summary: Batch upsert per-document cursor and scroll positions (LWW)
+      description: |
+        Applies a lightweight batch (up to 50 entries; raw HTTP body <= 64 KiB) of per-document cursor and scroll
+        positions inside a single SQLite transaction to minimize shared-hosting CGI process overhead.
+        Duplicate `document_id` entries within the same batch are collapsed to the entry with the newest `updated_at`
+        before applying and counting `applied_count` / `skipped_count`.
+        Uses Last-Write-Wins (`updated_at`, clamped to at most +5 minutes ahead of server clock) per `(user_id, document_id)`
+        and enforces an LRU cap of 500 stored positions per user.
+        Entries targeting deleted or non-owned document IDs are silently skipped (counted in `skipped_count`)
+        without leaking document existence across users.
+        Requires both a valid session cookie and matching `X-CSRF-Token` header.
+      operationId: upsertUserCursorPositions
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchUpsertCursorsRequest'
+      responses:
+        '200':
+          description: Batch upsert summary
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchUpsertCursorsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
   /api/documents:
     get:
       tags:
@@ -993,7 +1137,7 @@ components:
           schema:
             $ref: '#/components/schemas/ApiError'
     Conflict:
-      description: Resource state conflict (e.g. duplicate username, `base_revision` or `base_updated_at` mismatch, updating a trashed document, or permanently deleting an active document)
+      description: Resource state conflict (e.g. duplicate username, `base_revision` / `base_updated_at` / `base_version` mismatch, updating a trashed document, or permanently deleting an active document)
       content:
         application/json:
           schema:
@@ -1005,7 +1149,7 @@ components:
           schema:
             $ref: '#/components/schemas/ApiError'
     PayloadTooLarge:
-      description: Request payload exceeds maximum allowed size (16 KiB for auth and restore/delete endpoints, 5 MiB body / 16 MiB raw for documents), or user storage/document/revision quota or revision rewind memory budget is exceeded
+      description: Request payload exceeds maximum allowed size (16 KiB for auth and restore/delete endpoints, 256 KiB canonical / 512 KiB raw for user preferences, 64 KiB raw for cursor batches, 5 MiB body / 16 MiB raw for documents), or user storage/document/revision quota or revision rewind memory budget is exceeded
       content:
         application/json:
           schema:
@@ -1689,6 +1833,210 @@ components:
           minimum: 0
           description: Total number of documents matching the requested status (`root_count + sum(folder_counts)`)
           example: 8
+
+    SyncedDisplaySettings:
+      type: object
+      description: Device-common display preferences synced across devices (11 fields; excludes device-local layout settings)
+      properties:
+        theme:
+          type: string
+          enum:
+            - system
+            - light
+            - dark
+          default: system
+        font_size:
+          type: string
+          enum:
+            - small
+            - medium
+            - large
+          default: medium
+        font_family:
+          type: string
+          enum:
+            - mono
+            - sans
+            - serif
+          default: mono
+        line_height:
+          type: string
+          enum:
+            - tight
+            - normal
+            - relaxed
+          default: normal
+        content_width:
+          type: string
+          enum:
+            - full
+            - readable
+          default: full
+        show_line_numbers:
+          type: boolean
+          default: true
+        line_wrapping:
+          type: boolean
+          default: true
+        typewriter_scroll:
+          type: boolean
+          default: false
+        show_invisibles:
+          type: boolean
+          default: false
+        scroll_sync_enabled:
+          type: boolean
+          default: true
+        preview_writing_direction:
+          type: string
+          enum:
+            - horizontal
+            - vertical
+          default: horizontal
+
+    UserPreferencesPayload:
+      type: object
+      description: Full multi-device synced user preference bundle (canonical JSON <= 256 KiB)
+      properties:
+        display:
+          allOf:
+            - $ref: '#/components/schemas/SyncedDisplaySettings'
+          nullable: true
+          description: Device-common display settings (`null` when not yet synced)
+        enabled_extensions:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+          default: []
+        extension_params:
+          type: object
+          maxProperties: 64
+          description: Command parameter overrides keyed by `<extId>/<cmdId>` (max 64 commands, max 32 keys each)
+          additionalProperties:
+            type: object
+            maxProperties: 32
+            additionalProperties:
+              type: string
+              maxLength: 1024
+        custom_shortcuts:
+          type: object
+          maxProperties: 128
+          description: Custom shortcut overrides keyed by target ID (`null` disables a built-in shortcut; max 128 entries)
+          additionalProperties:
+            type: string
+            nullable: true
+            minLength: 1
+            maxLength: 64
+        keyboard_macros:
+          type: object
+          nullable: true
+          description: "Keyboard macro store JSON (`{ activeSlotId, slots: [{ slotId, name, steps }], lastRepeatCount, lastRepeatUntilEnd }`, max 32 unique slots)"
+        writing_goals:
+          type: object
+          maxProperties: 500
+          description: Per-document writing character goals keyed by `DocumentId` (1..10000000, max 500 entries)
+          additionalProperties:
+            type: integer
+            minimum: 1
+            maximum: 10000000
+
+    UserPreferencesResponse:
+      type: object
+      required:
+        - version
+        - updated_at
+        - preferences
+      properties:
+        version:
+          type: integer
+          minimum: 0
+          description: Monotonic optimistic-lock version (`0` when no preferences have been stored on the server yet)
+          example: 1
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Last update UTC timestamp (`null` when `version == 0`)
+        preferences:
+          $ref: '#/components/schemas/UserPreferencesPayload'
+
+    UpdateUserPreferencesRequest:
+      type: object
+      required:
+        - preferences
+      properties:
+        base_version:
+          type: integer
+          minimum: 0
+          nullable: true
+          description: Expected current server `version` for optimistic locking (returns `409 Conflict` on mismatch)
+        preferences:
+          $ref: '#/components/schemas/UserPreferencesPayload'
+
+    SyncedCursorPosition:
+      type: object
+      required:
+        - document_id
+        - cursor_offset
+        - scroll_top
+        - updated_at
+      properties:
+        document_id:
+          $ref: '#/components/schemas/DocumentId'
+        cursor_offset:
+          type: integer
+          minimum: 0
+          maximum: 100000000
+          description: CodeMirror 6 UTF-16 character offset
+        scroll_top:
+          type: integer
+          minimum: 0
+          maximum: 100000000
+          description: Editor vertical scroll offset in pixels
+        updated_at:
+          type: string
+          format: date-time
+          description: Client update timestamp (UTC; clamped to server clock + 5 minutes for LWW safety)
+
+    CursorPositionsResponse:
+      type: object
+      required:
+        - cursors
+      properties:
+        cursors:
+          type: array
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/SyncedCursorPosition'
+
+    BatchUpsertCursorsRequest:
+      type: object
+      required:
+        - cursors
+      properties:
+        cursors:
+          type: array
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/SyncedCursorPosition'
+
+    BatchUpsertCursorsResponse:
+      type: object
+      required:
+        - applied_count
+        - skipped_count
+      properties:
+        applied_count:
+          type: integer
+          minimum: 0
+          description: Number of cursor positions inserted or updated via LWW
+        skipped_count:
+          type: integer
+          minimum: 0
+          description: Number of entries skipped due to older timestamps or non-owned/deleted documents
 
     ApiErrorCode:
       type: string

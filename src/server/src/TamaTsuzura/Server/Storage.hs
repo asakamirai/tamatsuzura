@@ -40,6 +40,13 @@ module TamaTsuzura.Server.Storage
     , compareDocumentRevisionsWithContext
     , restoreDocumentRevision
     , restoreDocumentRevisionAt
+      -- * ユーザー設定・カーソル位置同期 (所有者分離)
+    , getUserPreferences
+    , upsertUserPreferences
+    , upsertUserPreferencesAt
+    , listUserCursorPositions
+    , upsertUserCursorPositions
+    , upsertUserCursorPositionsAt
       -- re-export
     , StorageTarget(..)
     , JournalMode(..)
@@ -128,6 +135,14 @@ import           TamaTsuzura.Common.Document
 import           TamaTsuzura.Common.Revision         (RestoreRevisionRequest(..), RevisionSummary(..))
 import           TamaTsuzura.Common.Text             (ToText(..))
 import           TamaTsuzura.Server.Storage.FileMode (setOwnerOnlyDirMode, setOwnerOnlyFileMode)
+import           TamaTsuzura.Server.Storage.Preferences
+    ( getUserPreferences
+    , listUserCursorPositions
+    , upsertUserCursorPositions
+    , upsertUserCursorPositionsAt
+    , upsertUserPreferences
+    , upsertUserPreferencesAt
+    )
 import           TamaTsuzura.Server.Storage.Revision
     ( PreparedRevision(..)
     , compareDocumentRevisions
@@ -154,6 +169,7 @@ import           TamaTsuzura.Server.Storage.Schema
     , mapValidationToCorrupted
     , parseSqliteUtcTime
     , truncateToMicros
+    , userStorageBytesInTx
     , withImmediateTransaction
     , withReadTransaction
     )
@@ -1554,21 +1570,6 @@ preparedRevisionAddedBytes newTitle prep =
     utf8ByteLen (toText newTitle)
         + utf8ByteLen (toText prep.bodyDiff)
         + maybe 0 utf8ByteLen prep.snapshotBody
-
-userStorageBytesInTx :: SQLite.Connection -> UserId -> IO Int64
-userStorageBytesInTx conn ownerId = do
-    rows <- SQLite.query
-        conn
-        "SELECT COALESCE((SELECT SUM(LENGTH(CAST(title AS BLOB)) + LENGTH(CAST(body AS BLOB))) FROM documents WHERE owner_id = ?), 0)\
-        \     + COALESCE((SELECT SUM(LENGTH(CAST(r.title AS BLOB)) + LENGTH(CAST(r.diff AS BLOB)) + COALESCE(LENGTH(CAST(r.snapshot_body AS BLOB)), 0))\
-        \                 FROM document_revisions r\
-        \                 INNER JOIN documents d ON d.id = r.document_id\
-        \                 WHERE d.owner_id = ?), 0)"
-        (toText ownerId, toText ownerId)
-        :: IO [Only Int64]
-    pure $ case rows of
-        [Only totalBytes] -> totalBytes
-        _                 -> 0
 
 checkCreateQuotaInTx ::
        SQLite.Connection

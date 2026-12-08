@@ -17,6 +17,7 @@ module TamaTsuzura.Server.Api
       -- * Servant API 型定義
     , TamaTsuzuraApi
     , AuthApi
+    , AuthPreferencesApi
     , DocumentsApi
     , DocumentByIdApi
     , DocumentRevisionsApi
@@ -128,6 +129,13 @@ import           TamaTsuzura.Common.Document
     , mkFolderPath
     , mkRevisionNumber
     , mkTag
+    )
+import           TamaTsuzura.Common.Preferences
+    ( BatchUpsertCursorsRequest
+    , BatchUpsertCursorsResponse
+    , CursorPositionsResponse
+    , UpdateUserPreferencesRequest
+    , UserPreferencesResponse
     )
 import           TamaTsuzura.Common.Revision
     ( RestoreRevisionRequest
@@ -251,6 +259,23 @@ type AuthApi
         :> SessionCsrfAuth
         :> IsSecure
         :> Post '[JSON] (Headers '[Header "Set-Cookie" Text] RevokeSessionsResponse)
+      :<|> "preferences"
+        :> AuthPreferencesApi
+
+-- | ユーザー設定・文書別カーソル位置同期 (@/api/auth/preferences...@) の Servant 型定義。
+type AuthPreferencesApi
+    =      SessionAuth
+        :> Get '[JSON] UserPreferencesResponse
+      :<|> SessionCsrfAuth
+        :> ReqBody '[JSON] UpdateUserPreferencesRequest
+        :> Put '[JSON] UserPreferencesResponse
+      :<|> "cursors"
+        :> SessionAuth
+        :> Get '[JSON] CursorPositionsResponse
+      :<|> "cursors"
+        :> SessionCsrfAuth
+        :> ReqBody '[JSON] BatchUpsertCursorsRequest
+        :> Put '[JSON] BatchUpsertCursorsResponse
 
 -- | 文書コレクション配下 (@/api/documents...@) の Servant 型定義。
 type DocumentsApi

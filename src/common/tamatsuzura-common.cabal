@@ -27,6 +27,7 @@ library
     TamaTsuzura.Common.Document
     TamaTsuzura.Common.InlineDiff
     TamaTsuzura.Common.Merge
+    TamaTsuzura.Common.Preferences
     TamaTsuzura.Common.Revision
     TamaTsuzura.Common.Ruby
     TamaTsuzura.Common.Text

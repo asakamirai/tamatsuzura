@@ -131,7 +131,7 @@ data UserStorageQuotas = UserStorageQuotas
     , maxRevisionsPerDocument     :: !Int
       -- ^ 1 文書あたりの最大リビジョン数 (既定 5,000)
     , maxTotalStorageBytesPerUser :: !Int64
-      -- ^ 1 ユーザーあたりの合計保存バイト数上限 (文書＋リビジョン履歴合計、既定 256 MiB)
+      -- ^ 1 ユーザーあたりの合計保存バイト数上限 (文書＋リビジョン履歴＋ユーザー設定合計、既定 256 MiB)
     } deriving (Eq, Show)
 
 -- | ユーザーあたり最大文書数の下限 (1 件)。
@@ -243,6 +243,8 @@ data StorageError
       -- ^ 楽観的排他制御の @base_revision@ が現在の最新リビジョンと一致しない (文書 ID, 期待リビジョン, 現在リビジョン、HTTP 409 相当)
     | UpdatedAtConflict !DocumentId !UTCTime !UTCTime
       -- ^ 楽観的排他制御の @base_updated_at@ が現在の最新更新日時と一致しない (文書 ID, 期待日時, 現在日時、HTTP 409 相当)
+    | PreferencesVersionConflict !Int !Int
+      -- ^ ユーザー設定同期の楽観ロック @base_version@ が現在バージョンと一致しない (期待バージョン, 現在バージョン、HTTP 409 相当)
     | UsernameAlreadyExists !Username
       -- ^ 既に登録済みのユーザー名で新規登録を試みた (HTTP 409 相当)
     | UserIdAlreadyExists !UserId
@@ -290,6 +292,11 @@ instance ToText StorageError where
             <> Txt.pack (show expectedAt)
             <> ", current updated_at is "
             <> Txt.pack (show actualAt)
+    toText (PreferencesVersionConflict expectedVer actualVer) =
+        "Preferences version conflict: expected base_version "
+            <> Txt.pack (show expectedVer)
+            <> ", current version is "
+            <> Txt.pack (show actualVer)
     toText (UsernameAlreadyExists uname) =
         "Username is already registered: " <> toText uname
     toText (UserIdAlreadyExists uid) =
@@ -328,84 +335,89 @@ instance Exception StorageError
 -- インフラ詳細 ('SqliteOperationError' / 'CorruptedData' / 'UnsupportedSchemaVersion') は
 -- クライアントへ内部情報を漏洩させないよう汎用メッセージにマスクする。
 storageErrorToApiError :: StorageError -> ApiError
-storageErrorToApiError err@DocumentNotFound{}        = ApiError
+storageErrorToApiError err@DocumentNotFound{}           = ApiError
     { code    = ErrNotFound
     , message = toText err
     , field   = Nothing
     }
-storageErrorToApiError err@DocumentInTrash{}         = ApiError
+storageErrorToApiError err@DocumentInTrash{}            = ApiError
     { code    = ErrConflict
     , message = toText err
     , field   = Just "deleted_at"
     }
-storageErrorToApiError err@DocumentNotTrashed{}      = ApiError
+storageErrorToApiError err@DocumentNotTrashed{}         = ApiError
     { code    = ErrConflict
     , message = toText err
     , field   = Nothing
     }
-storageErrorToApiError err@DocumentIdAlreadyExists{} = ApiError
+storageErrorToApiError err@DocumentIdAlreadyExists{}    = ApiError
     { code    = ErrConflict
     , message = toText err
     , field   = Nothing
     }
-storageErrorToApiError err@RevisionNotFound{}        = ApiError
+storageErrorToApiError err@RevisionNotFound{}           = ApiError
     { code    = ErrNotFound
     , message = toText err
     , field   = Nothing
     }
-storageErrorToApiError err@RevisionConflict{}        = ApiError
+storageErrorToApiError err@RevisionConflict{}           = ApiError
     { code    = ErrConflict
     , message = toText err
     , field   = Just "base_revision"
     }
-storageErrorToApiError err@UpdatedAtConflict{}       = ApiError
+storageErrorToApiError err@UpdatedAtConflict{}          = ApiError
     { code    = ErrConflict
     , message = toText err
     , field   = Just "base_updated_at"
     }
-storageErrorToApiError err@UsernameAlreadyExists{}   = ApiError
+storageErrorToApiError err@PreferencesVersionConflict{} = ApiError
+    { code    = ErrConflict
+    , message = toText err
+    , field   = Just "base_version"
+    }
+storageErrorToApiError err@UsernameAlreadyExists{}      = ApiError
     { code    = ErrConflict
     , message = toText err
     , field   = Just "username"
     }
-storageErrorToApiError err@UserIdAlreadyExists{}     = ApiError
+storageErrorToApiError err@UserIdAlreadyExists{}        = ApiError
     { code    = ErrConflict
     , message = toText err
     , field   = Nothing
     }
-storageErrorToApiError err@UserNotFound{}            = ApiError
+storageErrorToApiError err@UserNotFound{}               = ApiError
     { code    = ErrNotFound
     , message = toText err
     , field   = Nothing
     }
-storageErrorToApiError err@SessionNotFound           = ApiError
+storageErrorToApiError err@SessionNotFound              = ApiError
     { code    = ErrUnauthorized
     , message = toText err
     , field   = Nothing
     }
-storageErrorToApiError (StorageValidationError err)    =
+storageErrorToApiError (StorageValidationError err)     =
     validationErrorToApiError err
-storageErrorToApiError err@UserQuotaExceeded{}         = ApiError
+storageErrorToApiError err@UserQuotaExceeded{}          = ApiError
     { code    = ErrPayloadTooLarge
     , message = toText err
     , field   = Nothing
     }
-storageErrorToApiError err@RewindMemoryLimitExceeded{} = ApiError
+storageErrorToApiError err@RewindMemoryLimitExceeded{}  = ApiError
     { code    = ErrPayloadTooLarge
     , message = toText err
     , field   = Nothing
     }
-storageErrorToApiError UnsupportedSchemaVersion{}      = ApiError
+storageErrorToApiError UnsupportedSchemaVersion{}       = ApiError
     { code    = ErrInternalServer
     , message = "Internal server error"
     , field   = Nothing
     }
-storageErrorToApiError CorruptedData{}                 = ApiError
+storageErrorToApiError CorruptedData{}                  = ApiError
     { code    = ErrInternalServer
     , message = "Internal server error"
     , field   = Nothing
     }
-storageErrorToApiError SqliteOperationError{}          = ApiError
+storageErrorToApiError SqliteOperationError{}           = ApiError
     { code    = ErrInternalServer
     , message = "Internal server error"
     , field   = Nothing

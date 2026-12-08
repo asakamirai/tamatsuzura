@@ -46,6 +46,21 @@ import           TamaTsuzura.Common.Auth
     , mkUserId
     )
 import           TamaTsuzura.Common.Document       (Document(..), DocumentSummary(..))
+import           TamaTsuzura.Common.Preferences
+    ( BatchUpsertCursorsRequest(..)
+    , BatchUpsertCursorsResponse(..)
+    , CursorPositionsResponse(..)
+    , SyncedCursorPosition(..)
+    , SyncedDisplaySettings(..)
+    , SyncedFontFamily(..)
+    , SyncedThemeMode(..)
+    , UpdateUserPreferencesRequest(..)
+    , UserPreferencesPayload(..)
+    , UserPreferencesResponse(..)
+    , defaultSyncedDisplaySettings
+    , emptyUserPreferencesPayload
+    , maxUserPreferencesBytes
+    )
 import           TamaTsuzura.Common.Text           (ToText(..))
 import           TamaTsuzura.Server.App            (mkApplicationWithAuth, mkApplicationWithAuthAndVersion, mkCgiApplication)
 import           TamaTsuzura.Server.Auth.Cookie
@@ -1359,6 +1374,213 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
             assertStatusCode 200 resCgi
             cgiVerBody <- decodeBody resCgi :: IO SystemVersionInfo
             cgiVerBody `shouldBe` configuredVersion
+
+    it "serves /api/auth/preferences and /api/auth/preferences/cursors with auth, CSRF, optimistic lock, isolation, security headers, and cascade" $
+        withFastTestApp defaultFastAuthConfig $ \ app dbPath -> do
+            -- Unauthenticated requests return 401
+            assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/auth/preferences" [] Nothing
+            assertStatusCode 401 =<< sendRequest app Http.methodPut "/api/auth/preferences" []
+                (Just (Aeson.encode (UpdateUserPreferencesRequest (Just 0) emptyUserPreferencesPayload)))
+            assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/auth/preferences/cursors" [] Nothing
+            assertStatusCode 401 =<< sendRequest app Http.methodPut "/api/auth/preferences/cursors" []
+                (Just (Aeson.encode (BatchUpsertCursorsRequest [])))
+
+            alice <- registerUser app "pref_alice" "alice-pass-1234"
+            bob <- registerUser app "pref_bob" "bob-pass-12345"
+
+            -- Initial GET /api/auth/preferences returns version=0, X-TamaTsuzura-User-Id, and Cache-Control: no-store
+            resGet0 <- sendRequest app Http.methodGet "/api/auth/preferences" [(Http.hCookie, alice.cookieHeader)] Nothing
+            assertStatusCode 200 resGet0
+            assertNoStoreHeader resGet0
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resGet0)
+                `shouldBe` Just (TxtEnc.encodeUtf8 (toText alice.profile.id))
+            pref0 <- decodeBody resGet0 :: IO UserPreferencesResponse
+            pref0.version `shouldBe` 0
+            pref0.updatedAt `shouldBe` Nothing
+
+            -- PUT without CSRF returns 403
+            let req1 :: UpdateUserPreferencesRequest
+                req1 = UpdateUserPreferencesRequest
+                    { baseVersion = Just 0
+                    , preferences = emptyUserPreferencesPayload
+                        { display           = Just defaultSyncedDisplaySettings
+                            { theme      = SyncedThemeDark
+                            , fontFamily = SyncedFontSerif
+                            }
+                        , enabledExtensions = ["ruby-tools", "markdown-formatter"]
+                        }
+                    }
+            resNoCsrf <- sendRequest app Http.methodPut "/api/auth/preferences"
+                [(Http.hCookie, alice.cookieHeader)]
+                (Just (Aeson.encode req1))
+            assertStatusCode 403 resNoCsrf
+
+            -- Valid PUT persists version=1 with X-TamaTsuzura-User-Id & Cache-Control: no-store
+            resPut1 <- sendRequest app Http.methodPut "/api/auth/preferences"
+                [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
+                (Just (Aeson.encode req1))
+            assertStatusCode 200 resPut1
+            assertNoStoreHeader resPut1
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resPut1)
+                `shouldBe` Just (TxtEnc.encodeUtf8 (toText alice.profile.id))
+            pref1 <- decodeBody resPut1 :: IO UserPreferencesResponse
+            pref1.version `shouldBe` 1
+            pref1.preferences.enabledExtensions `shouldBe` ["markdown-formatter", "ruby-tools"]
+
+            -- Stale base_version returns 409 Conflict with field=base_version
+            resStale <- sendRequest app Http.methodPut "/api/auth/preferences"
+                [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
+                (Just (Aeson.encode req1))
+            assertStatusCode 409 resStale
+            staleErr <- decodeBody resStale :: IO ApiError
+            staleErr.code `shouldBe` ErrConflict
+            staleErr.field `shouldBe` Just "base_version"
+
+            -- Valid > 16 KiB preferences PUT (e.g. 24 KiB macro store) succeeds via dedicated 512 KiB route limit
+            let mediumPayload :: UpdateUserPreferencesRequest
+                mediumPayload = UpdateUserPreferencesRequest
+                    { baseVersion = Just 1
+                    , preferences = req1.preferences
+                        { keyboardMacros = Just $ Aeson.object
+                            [ "activeSlotId"       Aeson..= ("slot-med" :: Text)
+                            , "slots"              Aeson..=
+                                [ Aeson.object
+                                    [ "slotId" Aeson..= ("slot-med" :: Text)
+                                    , "name"   Aeson..= ("中規模マクロ" :: Text)
+                                    , "steps"  Aeson..= [Aeson.object ["kind" Aeson..= ("insertText" :: Text), "text" Aeson..= Txt.replicate 24000 "m"]]
+                                    ]
+                                ]
+                            , "lastRepeatCount"    Aeson..= (2 :: Int)
+                            , "lastRepeatUntilEnd" Aeson..= False
+                            ]
+                        }
+                    }
+            resMedium <- sendRequest app Http.methodPut "/api/auth/preferences"
+                [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
+                (Just (Aeson.encode mediumPayload))
+            assertStatusCode 200 resMedium
+            prefMed <- decodeBody resMedium :: IO UserPreferencesResponse
+            prefMed.version `shouldBe` 2
+
+            -- Oversized payload (> 256 KiB canonical, still below 512 KiB HTTP cap) returns 413 with field=preferences
+            let bigPayload :: UpdateUserPreferencesRequest
+                bigPayload = UpdateUserPreferencesRequest
+                    { baseVersion = Just 2
+                    , preferences = emptyUserPreferencesPayload
+                        { keyboardMacros = Just $ Aeson.object
+                            [ "activeSlotId" Aeson..= ("quick" :: Text)
+                            , "slots"        Aeson..=
+                                [ Aeson.object
+                                    [ "slotId" Aeson..= ("x" :: Text)
+                                    , "name"   Aeson..= ("Big" :: Text)
+                                    , "steps"  Aeson..= [Aeson.object ["kind" Aeson..= ("insertText" :: Text), "text" Aeson..= Txt.replicate (maxUserPreferencesBytes + 512) "a"]]
+                                    ]
+                                ]
+                            ]
+                        }
+                    }
+            resBig <- sendRequest app Http.methodPut "/api/auth/preferences"
+                [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
+                (Just (Aeson.encode bigPayload))
+            assertStatusCode 413 resBig
+            bigErr <- decodeBody resBig :: IO ApiError
+            bigErr.code `shouldBe` ErrPayloadTooLarge
+            bigErr.field `shouldBe` Just "preferences"
+
+            -- Oversized cursor batch (> 64 KiB raw HTTP limit) rejected with 413 at middleware layer
+            let hugeCursorRaw :: LazyBS.ByteString
+                hugeCursorRaw = "{\"cursors\":[{\"document_id\":\"" <> LazyBS.replicate 70000 97 <> "\",\"cursor_offset\":0,\"scroll_top\":0,\"updated_at\":\"2026-12-08T00:00:00Z\"}]}"
+            resHugeCursor <- sendRequest app Http.methodPut "/api/auth/preferences/cursors"
+                [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
+                (Just hugeCursorRaw)
+            assertStatusCode 413 resHugeCursor
+
+            -- CGI SCRIPT_NAME=/api routing works identically for /auth/preferences (>16 KiB body limit included)
+            let cgiPrefApp :: Wai.Application
+                cgiPrefApp = mkCgiApplication CgiConfig
+                    { storage     = defaultStorageConfig dbPath
+                    , scriptName  = Just "/api"
+                    , remoteAddr  = Just "127.0.0.1"
+                    , isHttps     = True
+                    , auth        = defaultFastAuthConfig
+                    , versionInfo = emptySystemVersionInfo
+                    }
+            resCgiPref <- sendRequest cgiPrefApp Http.methodGet "/auth/preferences" [(Http.hCookie, alice.cookieHeader)] Nothing
+            assertStatusCode 200 resCgiPref
+            cgiPrefBody <- decodeBody resCgiPref :: IO UserPreferencesResponse
+            cgiPrefBody.version `shouldBe` 2
+            resCgiPut <- sendRequest cgiPrefApp Http.methodPut "/auth/preferences"
+                [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
+                (Just (Aeson.encode (UpdateUserPreferencesRequest (Just 2) mediumPayload.preferences)))
+            assertStatusCode 200 resCgiPut
+            cgiPutBody <- decodeBody resCgiPut :: IO UserPreferencesResponse
+            cgiPutBody.version `shouldBe` 3
+
+            -- Owner isolation: Bob still sees version=0
+            resBobGet <- sendRequest app Http.methodGet "/api/auth/preferences" [(Http.hCookie, bob.cookieHeader)] Nothing
+            assertStatusCode 200 resBobGet
+            bobPref <- decodeBody resBobGet :: IO UserPreferencesResponse
+            bobPref.version `shouldBe` 0
+
+            -- Create docs for Alice and Bob to test cursor sync, isolation, CSRF, and permanent delete cascade
+            resAliceDoc <- sendRequest app Http.methodPost "/api/documents"
+                [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
+                (Just "{\"title\":\"Alice Cursor\",\"body\":\"hello world\",\"format\":\"markdown\"}")
+            assertStatusCode 201 resAliceDoc
+            aliceDoc <- decodeBody resAliceDoc :: IO Document
+
+            resBobDoc <- sendRequest app Http.methodPost "/api/documents"
+                [(Http.hCookie, bob.cookieHeader), (csrfHeaderName, bob.csrfToken)]
+                (Just "{\"title\":\"Bob Cursor\",\"body\":\"secret\",\"format\":\"markdown\"}")
+            assertStatusCode 201 resBobDoc
+            bobDoc <- decodeBody resBobDoc :: IO Document
+
+            now <- getCurrentTime
+            let cursorBatch :: BatchUpsertCursorsRequest
+                cursorBatch = BatchUpsertCursorsRequest
+                    [ SyncedCursorPosition aliceDoc.id 42 180 now
+                    , SyncedCursorPosition bobDoc.id 10 20 now
+                    ]
+            -- PUT cursors without CSRF returns 403
+            resCurNoCsrf <- sendRequest app Http.methodPut "/api/auth/preferences/cursors"
+                [(Http.hCookie, alice.cookieHeader)]
+                (Just (Aeson.encode cursorBatch))
+            assertStatusCode 403 resCurNoCsrf
+
+            -- Valid PUT cursors applies Alice's doc and silently skips Bob's doc
+            resCurPut <- sendRequest app Http.methodPut "/api/auth/preferences/cursors"
+                [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
+                (Just (Aeson.encode cursorBatch))
+            assertStatusCode 200 resCurPut
+            assertNoStoreHeader resCurPut
+            lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resCurPut)
+                `shouldBe` Just (TxtEnc.encodeUtf8 (toText alice.profile.id))
+            curPutBody <- decodeBody resCurPut :: IO BatchUpsertCursorsResponse
+            curPutBody `shouldBe` BatchUpsertCursorsResponse { appliedCount = 1, skippedCount = 1 }
+
+            -- GET cursors returns Alice's doc only
+            resCurGet <- sendRequest app Http.methodGet "/api/auth/preferences/cursors"
+                [(Http.hCookie, alice.cookieHeader)]
+                Nothing
+            assertStatusCode 200 resCurGet
+            assertNoStoreHeader resCurGet
+            curGetBody <- decodeBody resCurGet :: IO CursorPositionsResponse
+            map (.documentId) curGetBody.cursors `shouldBe` [aliceDoc.id]
+            map (.cursorOffset) curGetBody.cursors `shouldBe` [42]
+
+            -- Permanent delete of Alice's doc cascades removal of cursor position
+            let docPath :: ByteString
+                docPath = "/api/documents/" <> TxtEnc.encodeUtf8 (toText aliceDoc.id)
+            assertStatusCode 200 =<< sendRequest app Http.methodDelete docPath
+                [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)] Nothing
+            assertStatusCode 204 =<< sendRequest app Http.methodDelete (docPath <> "/permanent")
+                [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)] Nothing
+            resCurAfter <- sendRequest app Http.methodGet "/api/auth/preferences/cursors"
+                [(Http.hCookie, alice.cookieHeader)]
+                Nothing
+            assertStatusCode 200 resCurAfter
+            curAfterBody <- decodeBody resCurAfter :: IO CursorPositionsResponse
+            curAfterBody.cursors `shouldBe` []
 
 defaultFastAuthConfig :: AuthConfig
 defaultFastAuthConfig = defaultAuthConfig

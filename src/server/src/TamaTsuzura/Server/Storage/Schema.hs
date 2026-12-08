@@ -25,12 +25,14 @@ module TamaTsuzura.Server.Storage.Schema
     , asciiToLower
     , escapeLikePattern
     , mapValidationToCorrupted
+    , userStorageBytesInTx
     ) where
 
 import           Control.Exception                  (Handler(..), IOException, catches, finally, mask, onException, try)
 import           Control.Monad                      (unless)
 import           Data.Bifunctor                     (first)
 import qualified Data.Char                          as Char
+import           Data.Int                           (Int64)
 import           Data.Text                          (Text)
 import qualified Data.Text                          as Txt
 import           Data.Time.Clock
@@ -46,6 +48,7 @@ import qualified Database.SQLite.Simple             as SQLite
 import qualified System.Directory.OsPath            as DirOS
 import           System.OsPath                      (OsPath, (</>))
 import qualified System.OsPath                      as OS
+import           TamaTsuzura.Common.Auth            (UserId)
 import           TamaTsuzura.Common.Text            (ToText(..))
 import           TamaTsuzura.Server.Storage.FileMode
     ( setOwnerOnlyDirMode
@@ -82,9 +85,10 @@ data StorageHandle = StorageHandle
 -- v5 でリビジョンチェックポイント用の @document_revisions.snapshot_body@ 列および部分インデックスを追加し、
 -- v6 で CGI 互換ブルートフォース防御テーブル @auth_rate_limits@ を追加し、
 -- v7 でオフライン新規作成の冪等同期用 @documents.client_request_id@ 列および部分一意インデックスを追加し、
--- v8 で一覧ピン留め機能用の @documents.is_pinned@ 列およびピン優先ソート用インデックスを追加した。
+-- v8 で一覧ピン留め機能用の @documents.is_pinned@ 列およびピン優先ソート用インデックスを追加し、
+-- v9 でユーザー別設定同期テーブル @user_preferences@ および文書別カーソル位置同期テーブル @user_cursor_positions@ を追加した。
 currentSchemaVersion :: Int
-currentSchemaVersion = 8
+currentSchemaVersion = 9
 
 -- | 実効 SQLite ジャーナルモードに応じた安全な @PRAGMA synchronous@ 文を選択する。
 -- WAL 非対応環境 (一部 NFS 等) で @PRAGMA journal_mode = WAL@ が別モードへフォールバックした場合に
@@ -154,7 +158,7 @@ configureConnection cfg conn = catchSqliteErrors $ do
 -- | データベーススキーマを冪等に初期化および段階マイグレーションする。
 -- 読み取り専用リクエストが不要な書き込みロックを取らないよう、まずトランザクション外で
 -- @PRAGMA user_version@ を確認する (ダブルチェックロッキング)。
--- 未初期化 (@0@) または移行対象バージョン (@4@ / @5@ / @6@ / @7@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
+-- 未初期化 (@0@) または移行対象バージョン (@4@ / @5@ / @6@ / @7@ / @8@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
 -- 再確認した上で初期スキーマ作成または段階マイグレーションを原子的に適用する。
 initializeSchema :: SQLite.Connection -> IO (Either StorageError ())
 initializeSchema conn = catchSqliteErrors $ do
@@ -164,7 +168,7 @@ initializeSchema conn = catchSqliteErrors $ do
         Right version
             | version == currentSchemaVersion ->
                 pure (Right ())
-            | version == 0 || version == 4 || version == 5 || version == 6 || version == 7 ->
+            | version == 0 || version == 4 || version == 5 || version == 6 || version == 7 || version == 8 ->
                 withImmediateTransaction conn $ do
                     eRechecked <- readSingleIntPragma conn "PRAGMA user_version"
                     case eRechecked of
@@ -178,18 +182,25 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV5ToV6 conn
                                 migrateV6ToV7 conn
                                 migrateV7ToV8 conn
+                                migrateV8ToV9 conn
                                 pure (Right ())
                             | rechecked == 5 -> do
                                 migrateV5ToV6 conn
                                 migrateV6ToV7 conn
                                 migrateV7ToV8 conn
+                                migrateV8ToV9 conn
                                 pure (Right ())
                             | rechecked == 6 -> do
                                 migrateV6ToV7 conn
                                 migrateV7ToV8 conn
+                                migrateV8ToV9 conn
                                 pure (Right ())
                             | rechecked == 7 -> do
                                 migrateV7ToV8 conn
+                                migrateV8ToV9 conn
+                                pure (Right ())
+                            | rechecked == 8 -> do
+                                migrateV8ToV9 conn
                                 pure (Right ())
                             | rechecked == currentSchemaVersion ->
                                 pure (Right ())
@@ -378,6 +389,24 @@ mapValidationToCorrupted :: Text -> Either ValidationError a -> Either StorageEr
 mapValidationToCorrupted columnName =
     first (\ err -> CorruptedData ("Invalid " <> columnName <> " in database: " <> toText err))
 
+-- | 対象ユーザーの現在の総ストレージ使用量 (文書・リビジョン履歴・ユーザー同期設定の UTF-8 バイト合計) を
+-- トランザクション内で集計する。
+userStorageBytesInTx :: SQLite.Connection -> UserId -> IO Int64
+userStorageBytesInTx conn ownerId = do
+    rows <- SQLite.query
+        conn
+        "SELECT COALESCE((SELECT SUM(LENGTH(CAST(title AS BLOB)) + LENGTH(CAST(body AS BLOB))) FROM documents WHERE owner_id = ?), 0)\
+        \     + COALESCE((SELECT SUM(LENGTH(CAST(r.title AS BLOB)) + LENGTH(CAST(r.diff AS BLOB)) + COALESCE(LENGTH(CAST(r.snapshot_body AS BLOB)), 0))\
+        \                 FROM document_revisions r\
+        \                 INNER JOIN documents d ON d.id = r.document_id\
+        \                 WHERE d.owner_id = ?), 0)\
+        \     + COALESCE((SELECT LENGTH(CAST(preferences_json AS BLOB)) FROM user_preferences WHERE user_id = ?), 0)"
+        (toText ownerId, toText ownerId, toText ownerId)
+        :: IO [Only Int64]
+    pure $ case rows of
+        [Only totalBytes] -> totalBytes
+        _                 -> 0
+
 applyInitialSchema :: SQLite.Connection -> IO ()
 applyInitialSchema conn = do
     SQLite.execute_ conn createUsersTableSql
@@ -396,6 +425,10 @@ applyInitialSchema conn = do
     SQLite.execute_ conn createSessionsExpiresIndexSql
     SQLite.execute_ conn createAuthRateLimitsTableSql
     SQLite.execute_ conn createAuthRateLimitsLockedIndexSql
+    SQLite.execute_ conn createUserPreferencesTableSql
+    SQLite.execute_ conn createUserCursorPositionsTableSql
+    SQLite.execute_ conn createUserCursorPositionsUpdatedIndexSql
+    SQLite.execute_ conn createUserCursorPositionsDocumentIndexSql
     SQLite.execute_ conn (SQLite.Query ("PRAGMA user_version = " <> Txt.pack (show currentSchemaVersion)))
 
 -- | v4 スキーマから v5 スキーマへ既存データを無損失で段階マイグレーションする。
@@ -430,7 +463,50 @@ migrateV7ToV8 conn = do
     unless hasPinnedCol $
         SQLite.execute_ conn "ALTER TABLE documents ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1))"
     SQLite.execute_ conn createOwnerDeletedPinnedUpdatedIndexSql
-    SQLite.execute_ conn (SQLite.Query ("PRAGMA user_version = " <> Txt.pack (show currentSchemaVersion)))
+    SQLite.execute_ conn "PRAGMA user_version = 8"
+
+-- | v8 スキーマから v9 スキーマへユーザー設定同期テーブル (@user_preferences@) および
+-- 文書別カーソル位置同期テーブル (@user_cursor_positions@) を追加する。
+migrateV8ToV9 :: SQLite.Connection -> IO ()
+migrateV8ToV9 conn = do
+    SQLite.execute_ conn createUserPreferencesTableSql
+    SQLite.execute_ conn createUserCursorPositionsTableSql
+    SQLite.execute_ conn createUserCursorPositionsUpdatedIndexSql
+    SQLite.execute_ conn createUserCursorPositionsDocumentIndexSql
+    SQLite.execute_ conn "PRAGMA user_version = 9"
+
+createUserPreferencesTableSql :: SQLite.Query
+createUserPreferencesTableSql =
+    "CREATE TABLE IF NOT EXISTS user_preferences (\
+    \ user_id TEXT PRIMARY KEY NOT NULL,\
+    \ preferences_json TEXT NOT NULL,\
+    \ version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),\
+    \ updated_at TEXT NOT NULL,\
+    \ FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE\
+    \)"
+
+createUserCursorPositionsTableSql :: SQLite.Query
+createUserCursorPositionsTableSql =
+    "CREATE TABLE IF NOT EXISTS user_cursor_positions (\
+    \ user_id TEXT NOT NULL,\
+    \ document_id TEXT NOT NULL,\
+    \ cursor_offset INTEGER NOT NULL CHECK (cursor_offset >= 0),\
+    \ scroll_top INTEGER NOT NULL CHECK (scroll_top >= 0),\
+    \ updated_at TEXT NOT NULL,\
+    \ PRIMARY KEY (user_id, document_id),\
+    \ FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,\
+    \ FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE\
+    \)"
+
+createUserCursorPositionsUpdatedIndexSql :: SQLite.Query
+createUserCursorPositionsUpdatedIndexSql =
+    "CREATE INDEX IF NOT EXISTS idx_user_cursor_positions_user_updated\
+    \ ON user_cursor_positions (user_id, updated_at DESC, document_id ASC)"
+
+createUserCursorPositionsDocumentIndexSql :: SQLite.Query
+createUserCursorPositionsDocumentIndexSql =
+    "CREATE INDEX IF NOT EXISTS idx_user_cursor_positions_document\
+    \ ON user_cursor_positions (document_id)"
 
 createAuthRateLimitsTableSql :: SQLite.Query
 createAuthRateLimitsTableSql =

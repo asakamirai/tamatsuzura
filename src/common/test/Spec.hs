@@ -172,6 +172,34 @@ import           TamaTsuzura.Common.Merge
     , resolveMergeOutcome
     , splitLinesPreserveNewlines
     )
+import           TamaTsuzura.Common.Preferences
+    ( BatchUpsertCursorsRequest(..)
+    , BatchUpsertCursorsResponse(..)
+    , CursorPositionsResponse(..)
+    , SyncedContentWidth(..)
+    , SyncedCursorPosition(..)
+    , SyncedDisplaySettings(..)
+    , SyncedFontFamily(..)
+    , SyncedFontSize(..)
+    , SyncedLineHeight(..)
+    , SyncedThemeMode(..)
+    , SyncedWritingDirection(..)
+    , UpdateUserPreferencesRequest(..)
+    , UserPreferencesPayload(..)
+    , UserPreferencesResponse(..)
+    , defaultSyncedDisplaySettings
+    , emptyUserPreferencesPayload
+    , maxCursorSyncBatchSize
+    , maxEnabledExtensionsCount
+    , maxMacroSlotsCount
+    , maxUserPreferencesBytes
+    , maxWritingGoalsCount
+    , mergeSyncedDisplaySettings
+    , mergeUserPreferencesPayload
+    , validateBatchUpsertCursorsRequest
+    , validateUpdateUserPreferencesRequest
+    , validateUserPreferencesPayload
+    )
 import           TamaTsuzura.Common.Revision
     ( ContentHash
     , RestoreRevisionRequest(..)
@@ -240,7 +268,7 @@ import           TamaTsuzura.Common.Validation
     , validationErrorField
     )
 import           Test.Hspec                    (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldSatisfy)
-import           Test.QuickCheck               (Gen, chooseInt, elements, forAll, listOf, listOf1, property, vectorOf)
+import           Test.QuickCheck               (Gen, arbitrary, chooseInt, elements, forAll, listOf, listOf1, property, vectorOf)
 
 main :: IO ()
 main = hspec spec
@@ -2738,3 +2766,341 @@ spec = do
                             && all isCoalesced view.theirsLines
                             && Txt.concat (concatMap (map (.text)) view.oursLines) == a
                             && Txt.concat (concatMap (map (.text)) view.theirsLines) == b
+
+    describe "M54 User Preferences & Cursor Sync (Common.Preferences)" $ do
+        it "round-trips SyncedDisplaySettings, UserPreferencesResponse, and cursor DTOs through JSON and rejects invalid enums" $ do
+            let disp :: SyncedDisplaySettings
+                disp = defaultSyncedDisplaySettings
+                    { theme                   = SyncedThemeDark
+                    , fontSize                = SyncedFontLarge
+                    , fontFamily              = SyncedFontSerif
+                    , lineHeight              = SyncedLineRelaxed
+                    , contentWidth            = SyncedWidthReadable
+                    , showLineNumbers         = False
+                    , lineWrapping            = False
+                    , typewriterScroll        = True
+                    , showInvisibles          = True
+                    , scrollSyncEnabled       = False
+                    , previewWritingDirection = SyncedWritingVertical
+                    }
+            Aeson.decode (Aeson.encode disp) `shouldBe` Just disp
+            (Aeson.decode "{\"theme\":\"neon\"}" :: Maybe SyncedDisplaySettings) `shouldBe` Nothing
+            (Aeson.decode "{\"font_size\":\"giant\"}" :: Maybe SyncedDisplaySettings) `shouldBe` Nothing
+            (Aeson.decode "{\"preview_writing_direction\":\"diagonal\"}" :: Maybe SyncedDisplaySettings) `shouldBe` Nothing
+            -- Non-nullable fields must reject explicit JSON null while accepting omitted keys
+            (Aeson.decode "{\"theme\":null}" :: Maybe SyncedDisplaySettings) `shouldBe` Nothing
+            (Aeson.decode "{\"show_line_numbers\":null}" :: Maybe SyncedDisplaySettings) `shouldBe` Nothing
+            (Aeson.decode "{}" :: Maybe SyncedDisplaySettings) `shouldBe` Just defaultSyncedDisplaySettings
+            (Aeson.decode "{\"enabled_extensions\":null}" :: Maybe UserPreferencesPayload) `shouldBe` Nothing
+            (Aeson.decode "{\"extension_params\":null}" :: Maybe UserPreferencesPayload) `shouldBe` Nothing
+            (Aeson.decode "{\"custom_shortcuts\":null}" :: Maybe UserPreferencesPayload) `shouldBe` Nothing
+            (Aeson.decode "{\"writing_goals\":null}" :: Maybe UserPreferencesPayload) `shouldBe` Nothing
+            (Aeson.decode "{\"display\":null,\"keyboard_macros\":null}" :: Maybe UserPreferencesPayload)
+                `shouldBe` Just emptyUserPreferencesPayload
+
+            Right doc1 <- pure (mkDocumentId "doc-m54-1")
+            let ts :: UTCTime
+                ts = UTCTime (fromGregorian 2026 12 8) (secondsToDiffTime 3600)
+                macroJson :: Aeson.Value
+                macroJson = Aeson.object
+                    [ "activeSlotId"       Aeson..= ("slot-a" :: Text)
+                    , "slots"              Aeson..= [Aeson.object ["slotId" Aeson..= ("slot-a" :: Text), "name" Aeson..= ("挨拶" :: Text), "steps" Aeson..= ([] :: [Aeson.Value])]]
+                    , "lastRepeatCount"    Aeson..= (3 :: Int)
+                    , "lastRepeatUntilEnd" Aeson..= False
+                    ]
+                payload :: UserPreferencesPayload
+                payload = UserPreferencesPayload
+                    { display           = Just disp
+                    , enabledExtensions = ["markdown-formatter", "ruby-tools"]
+                    , extensionParams   = Map.singleton "markdown-formatter/normalize" (Map.singleton "mode" "safe")
+                    , customShortcuts   = Map.fromList [("builtin:bold", Just "Mod-Shift-KeyB"), ("builtin:italic", Nothing)]
+                    , keyboardMacros    = Just macroJson
+                    , writingGoals      = Map.singleton doc1 4000
+                    }
+                resp :: UserPreferencesResponse
+                resp = UserPreferencesResponse
+                    { version     = 3
+                    , updatedAt   = Just ts
+                    , preferences = payload
+                    }
+            Aeson.decode (Aeson.encode resp) `shouldBe` Just resp
+
+            let cursor :: SyncedCursorPosition
+                cursor = SyncedCursorPosition
+                    { documentId   = doc1
+                    , cursorOffset = 123
+                    , scrollTop    = 456
+                    , updatedAt    = ts
+                    }
+                cursorListResp :: CursorPositionsResponse
+                cursorListResp = CursorPositionsResponse { cursors = [cursor] }
+                batchReq :: BatchUpsertCursorsRequest
+                batchReq = BatchUpsertCursorsRequest { cursors = [cursor] }
+                batchResp :: BatchUpsertCursorsResponse
+                batchResp = BatchUpsertCursorsResponse { appliedCount = 1, skippedCount = 0 }
+            Aeson.decode (Aeson.encode cursorListResp) `shouldBe` Just cursorListResp
+            Aeson.decode (Aeson.encode batchReq) `shouldBe` Just batchReq
+            Aeson.decode (Aeson.encode batchResp) `shouldBe` Just batchResp
+
+        it "validates preferences bounds, macro structure, deduplicates extensions, and returns ErrPayloadTooLarge above 256 KiB" $ do
+            Right doc1 <- pure (mkDocumentId "doc-goal-1")
+            let raw :: UserPreferencesPayload
+                raw = emptyUserPreferencesPayload
+                    { enabledExtensions = ["ruby-tools", "markdown-formatter", "ruby-tools"]
+                    , extensionParams   = Map.fromList
+                        [ ("ext/cmd", Map.singleton "k" "v")
+                        , ("ext/empty", Map.empty)
+                        ]
+                    , customShortcuts   = Map.singleton "builtin:bold" (Just " Mod-Shift-KeyB ")
+                    , keyboardMacros    = Just $ Aeson.object
+                        [ "activeSlotId"       Aeson..= ("quick" :: Text)
+                        , "slots"              Aeson..= [Aeson.object ["slotId" Aeson..= ("slot-1" :: Text), "name" Aeson..= ("M1" :: Text), "steps" Aeson..= ([] :: [Aeson.Value])]]
+                        , "lastRepeatCount"    Aeson..= (5 :: Int)
+                        , "lastRepeatUntilEnd" Aeson..= True
+                        ]
+                    , writingGoals      = Map.singleton doc1 2500
+                    }
+            case validateUpdateUserPreferencesRequest (UpdateUserPreferencesRequest (Just 0) raw) of
+                Left err -> fail ("Expected valid preferences, got: " <> show err)
+                Right (normReq, _, byteLen) -> do
+                    normReq.preferences.enabledExtensions `shouldBe` ["markdown-formatter", "ruby-tools"]
+                    Map.member "ext/empty" normReq.preferences.extensionParams `shouldBe` False
+                    Map.lookup "builtin:bold" normReq.preferences.customShortcuts `shouldBe` Just (Just "Mod-Shift-KeyB")
+                    byteLen `shouldSatisfy` (> 0)
+                    byteLen `shouldSatisfy` (<= maxUserPreferencesBytes)
+
+            -- Negative base_version rejected
+            case validateUpdateUserPreferencesRequest (UpdateUserPreferencesRequest (Just (-1)) emptyUserPreferencesPayload) of
+                Left err -> do
+                    err.code `shouldBe` ErrValidation
+                    err.field `shouldBe` Just "base_version"
+                Right _ -> fail "Expected negative base_version rejection"
+
+            -- Too many extensions / macro slots / invalid goal rejected
+            let tooManyExts :: UserPreferencesPayload
+                tooManyExts = emptyUserPreferencesPayload
+                    { enabledExtensions = [Txt.pack ("ext-" <> show i) | i <- [1 .. maxEnabledExtensionsCount + 1]]
+                    }
+            validateUserPreferencesPayload tooManyExts `shouldSatisfy` isLeft
+
+            let tooManySlots :: UserPreferencesPayload
+                tooManySlots = emptyUserPreferencesPayload
+                    { keyboardMacros = Just $ Aeson.object
+                        [ "slots" Aeson..= [Aeson.object ["slotId" Aeson..= Txt.pack ("s" <> show i)] | i <- [1 .. maxMacroSlotsCount + 1]]
+                        ]
+                    }
+            validateUserPreferencesPayload tooManySlots `shouldSatisfy` isLeft
+
+            -- Malformed macro payloads (non-object slot, missing/duplicate/control slotId, invalid repeat count/flag/activeSlotId)
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { keyboardMacros = Just (Aeson.object ["slots" Aeson..= [1 :: Int]]) })
+                `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { keyboardMacros = Just (Aeson.object ["slots" Aeson..= [Aeson.object ["name" Aeson..= ("no-id" :: Text)]]]) })
+                `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { keyboardMacros = Just (Aeson.object ["slots" Aeson..= [Aeson.object ["slotId" Aeson..= ("dup" :: Text)], Aeson.object ["slotId" Aeson..= ("dup" :: Text)]]]) })
+                `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { keyboardMacros = Just (Aeson.object ["slots" Aeson..= [Aeson.object ["slotId" Aeson..= ("bad\nid" :: Text)]]]) })
+                `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { keyboardMacros = Just (Aeson.object ["lastRepeatCount" Aeson..= (0 :: Int)]) })
+                `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { keyboardMacros = Just (Aeson.object ["lastRepeatUntilEnd" Aeson..= ("yes" :: Text)]) })
+                `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { keyboardMacros = Just (Aeson.object ["activeSlotId" Aeson..= (123 :: Int)]) })
+                `shouldSatisfy` isLeft
+
+            let badGoal :: UserPreferencesPayload
+                badGoal = emptyUserPreferencesPayload { writingGoals = Map.singleton doc1 0 }
+            validateUserPreferencesPayload badGoal `shouldSatisfy` isLeft
+
+            -- Oversized payload (> 256 KiB) rejected with ErrPayloadTooLarge
+            let oversizedMacros :: Aeson.Value
+                oversizedMacros = Aeson.object
+                    [ "activeSlotId" Aeson..= ("quick" :: Text)
+                    , "slots"        Aeson..=
+                        [ Aeson.object
+                            [ "slotId" Aeson..= ("big" :: Text)
+                            , "name"   Aeson..= ("Big" :: Text)
+                            , "steps"  Aeson..= [Aeson.object ["kind" Aeson..= ("insertText" :: Text), "text" Aeson..= Txt.replicate (maxUserPreferencesBytes + 1024) "a"]]
+                            ]
+                        ]
+                    ]
+                oversized :: UserPreferencesPayload
+                oversized = emptyUserPreferencesPayload { keyboardMacros = Just oversizedMacros }
+            case validateUserPreferencesPayload oversized of
+                Left err -> do
+                    err.code `shouldBe` ErrPayloadTooLarge
+                    err.field `shouldBe` Just "preferences"
+                Right _  -> fail "Expected ErrPayloadTooLarge for >256 KiB preferences"
+
+        it "validates and deduplicates batch cursor upsert requests keeping the latest timestamp" $ do
+            Right doc1 <- pure (mkDocumentId "doc-cur-1")
+            let t1 :: UTCTime
+                t1 = UTCTime (fromGregorian 2026 12 8) (secondsToDiffTime 100)
+                t2 :: UTCTime
+                t2 = UTCTime (fromGregorian 2026 12 8) (secondsToDiffTime 200)
+                dupReq :: BatchUpsertCursorsRequest
+                dupReq = BatchUpsertCursorsRequest
+                    { cursors =
+                        [ SyncedCursorPosition doc1 10 20 t1
+                        , SyncedCursorPosition doc1 99 88 t2
+                        , SyncedCursorPosition doc1 5 5 t1
+                        ]
+                    }
+            case validateBatchUpsertCursorsRequest dupReq of
+                Left err  -> fail ("Expected valid batch, got: " <> show err)
+                Right res -> res.cursors `shouldBe` [SyncedCursorPosition doc1 99 88 t2]
+
+            -- Reject > 50 entries and negative offset/scroll
+            let tooMany :: BatchUpsertCursorsRequest
+                tooMany = BatchUpsertCursorsRequest
+                    (replicate (maxCursorSyncBatchSize + 1) (SyncedCursorPosition doc1 0 0 t1))
+            validateBatchUpsertCursorsRequest tooMany `shouldSatisfy` isLeft
+            validateBatchUpsertCursorsRequest (BatchUpsertCursorsRequest [SyncedCursorPosition doc1 (-1) 0 t1])
+                `shouldSatisfy` isLeft
+            validateBatchUpsertCursorsRequest (BatchUpsertCursorsRequest [SyncedCursorPosition doc1 0 (-1) t1])
+                `shouldSatisfy` isLeft
+
+        it "performs lossless 3-way merge across concurrent display, nested extension params, shortcuts, goals, and real MacroStore JSON" $ do
+            Right doc1 <- pure (mkDocumentId "doc-m-1")
+            Right doc2 <- pure (mkDocumentId "doc-m-2")
+            let slotA :: Aeson.Value
+                slotA = Aeson.object ["slotId" Aeson..= ("slot-a" :: Text), "name" Aeson..= ("共通" :: Text), "steps" Aeson..= ([] :: [Aeson.Value])]
+                slotB :: Aeson.Value
+                slotB = Aeson.object ["slotId" Aeson..= ("slot-b" :: Text), "name" Aeson..= ("端末B追加" :: Text), "steps" Aeson..= ([] :: [Aeson.Value])]
+                slotC :: Aeson.Value
+                slotC = Aeson.object ["slotId" Aeson..= ("slot-c" :: Text), "name" Aeson..= ("端末A追加" :: Text), "steps" Aeson..= ([] :: [Aeson.Value])]
+                baseP :: UserPreferencesPayload
+                baseP = UserPreferencesPayload
+                    { display           = Just defaultSyncedDisplaySettings
+                    , enabledExtensions = ["markdown-formatter"]
+                    , extensionParams   = Map.singleton "ext/a" (Map.fromList [("k1", "1"), ("k2", "2")])
+                    , customShortcuts   = Map.singleton "builtin:bold" (Just "Mod-KeyB")
+                    , keyboardMacros    = Just $ Aeson.object
+                        [ "activeSlotId"       Aeson..= ("quick" :: Text)
+                        , "slots"              Aeson..= [slotA]
+                        , "lastRepeatCount"    Aeson..= (1 :: Int)
+                        , "lastRepeatUntilEnd" Aeson..= False
+                        ]
+                    , writingGoals      = Map.singleton doc1 1000
+                    }
+                serverP :: UserPreferencesPayload
+                serverP = baseP
+                    { display           = Just defaultSyncedDisplaySettings { fontFamily = SyncedFontSerif }
+                    , enabledExtensions = ["markdown-formatter", "ruby-tools"]
+                    , extensionParams   = Map.singleton "ext/a" (Map.fromList [("k1", "1"), ("k2", "server-2")])
+                    , customShortcuts   = Map.fromList [("builtin:bold", Just "Mod-KeyB"), ("builtin:italic", Just "Mod-Shift-KeyI")]
+                    , keyboardMacros    = Just $ Aeson.object
+                        [ "activeSlotId"       Aeson..= ("quick" :: Text)
+                        , "slots"              Aeson..= [slotA, slotB]
+                        , "lastRepeatCount"    Aeson..= (7 :: Int)
+                        , "lastRepeatUntilEnd" Aeson..= False
+                        ]
+                    , writingGoals      = Map.fromList [(doc1, 1000), (doc2, 2000)]
+                    }
+                localP :: UserPreferencesPayload
+                localP = baseP
+                    { display           = Just defaultSyncedDisplaySettings { theme = SyncedThemeDark }
+                    , enabledExtensions = ["markdown-formatter", "text-stats"]
+                    , extensionParams   = Map.singleton "ext/a" (Map.fromList [("k1", "local-1"), ("k2", "2")])
+                    , customShortcuts   = Map.fromList [("builtin:bold", Just "Mod-Shift-KeyB")]
+                    , keyboardMacros    = Just $ Aeson.object
+                        [ "activeSlotId"       Aeson..= ("quick" :: Text)
+                        , "slots"              Aeson..= [slotA, slotC]
+                        , "lastRepeatCount"    Aeson..= (1 :: Int)
+                        , "lastRepeatUntilEnd" Aeson..= True
+                        ]
+                    , writingGoals      = Map.singleton doc1 3000
+                    }
+                merged :: UserPreferencesPayload
+                merged = mergeUserPreferencesPayload (Just baseP) serverP localP
+            merged.display `shouldBe` Just defaultSyncedDisplaySettings
+                { theme      = SyncedThemeDark
+                , fontFamily = SyncedFontSerif
+                }
+            merged.enabledExtensions `shouldBe` ["markdown-formatter", "ruby-tools", "text-stats"]
+            -- Nested extensionParams merge preserves both local k1 and server k2 edits
+            merged.extensionParams `shouldBe` Map.singleton "ext/a" (Map.fromList [("k1", "local-1"), ("k2", "server-2")])
+            merged.customShortcuts `shouldBe` Map.fromList
+                [ ("builtin:bold", Just "Mod-Shift-KeyB")
+                , ("builtin:italic", Just "Mod-Shift-KeyI")
+                ]
+            merged.writingGoals `shouldBe` Map.fromList [(doc1, 3000), (doc2, 2000)]
+            -- MacroStore preserves all 3 slots, "quick" activeSlotId (even though absent from slots), server lastRepeatCount=7, and local lastRepeatUntilEnd=True
+            merged.keyboardMacros `shouldBe` Just (Aeson.object
+                [ "activeSlotId"       Aeson..= ("quick" :: Text)
+                , "slots"              Aeson..= [slotA, slotB, slotC]
+                , "lastRepeatCount"    Aeson..= (7 :: Int)
+                , "lastRepeatUntilEnd" Aeson..= True
+                ])
+
+        it "satisfies 3-way merge idempotency, single-side preservation, and cap invariants over arbitrary payloads (QuickCheck)" $
+            let genDisp :: Gen SyncedDisplaySettings
+                genDisp = SyncedDisplaySettings
+                    <$> elements [minBound .. maxBound]
+                    <*> elements [minBound .. maxBound]
+                    <*> elements [minBound .. maxBound]
+                    <*> elements [minBound .. maxBound]
+                    <*> elements [minBound .. maxBound]
+                    <*> arbitrary
+                    <*> arbitrary
+                    <*> arbitrary
+                    <*> arbitrary
+                    <*> arbitrary
+                    <*> elements [minBound .. maxBound]
+
+                genExts :: Gen [Text]
+                genExts = Set.toAscList . Set.fromList <$> listOf (elements ["markdown-formatter", "ruby-tools", "text-stats", "ext-x"])
+
+                genParams :: Gen (Map.Map Text (Map.Map Text Text))
+                genParams = do
+                    pairs <- listOf $ do
+                        cmd <- elements ["ext/a", "ext/b"]
+                        inner <- Map.fromList <$> listOf1 ((,) <$> elements ["k1", "k2", "k3"] <*> elements ["v1", "v2", "v3"])
+                        pure (cmd, inner)
+                    pure (Map.fromList pairs)
+
+                genShorts :: Gen (Map.Map Text (Maybe Text))
+                genShorts = Map.fromList <$> listOf
+                    ((,) <$> elements ["builtin:bold", "builtin:italic", "ext:ruby-tools/strip"]
+                         <*> elements [Nothing, Just "Mod-Shift-KeyB", Just "Mod-Alt-KeyR"])
+
+                genMacros :: Gen (Maybe Aeson.Value)
+                genMacros = do
+                    slotIds <- Set.toAscList . Set.fromList <$> listOf (elements (["slot-1", "slot-2", "slot-3"] :: [Text]))
+                    let slotsJson :: [Aeson.Value]
+                        slotsJson = [Aeson.object ["slotId" Aeson..= sid, "name" Aeson..= sid, "steps" Aeson..= ([] :: [Aeson.Value])] | sid <- slotIds]
+                    activeSid <- elements ("quick" : slotIds)
+                    repCnt <- elements [1 :: Int, 3, 10]
+                    untilEnd <- arbitrary :: Gen Bool
+                    pure $ Just $ Aeson.object
+                        [ "activeSlotId"       Aeson..= activeSid
+                        , "slots"              Aeson..= slotsJson
+                        , "lastRepeatCount"    Aeson..= repCnt
+                        , "lastRepeatUntilEnd" Aeson..= untilEnd
+                        ]
+
+                genGoals :: Gen (Map.Map DocumentId Int)
+                genGoals = do
+                    let docIds :: [DocumentId]
+                        docIds = [did | rawId <- ["doc-q1", "doc-q2", "doc-q3"], Right did <- [mkDocumentId rawId]]
+                    Map.fromList <$> listOf ((,) <$> elements docIds <*> elements [500, 1000, 4000])
+
+                genPayload :: Gen UserPreferencesPayload
+                genPayload = UserPreferencesPayload . Just
+                    <$> genDisp
+                    <*> genExts
+                    <*> genParams
+                    <*> genShorts
+                    <*> genMacros
+                    <*> genGoals
+            in  forAll ((,,) <$> genPayload <*> genPayload <*> genPayload) $ \ (b, s, l) ->
+                    let mSame = mergeUserPreferencesPayload (Just b) b b
+                        mSrv  = mergeUserPreferencesPayload (Just b) s b
+                        mLoc  = mergeUserPreferencesPayload (Just b) b l
+                        mBoth = mergeUserPreferencesPayload (Just b) s l
+                    in  mSame == b
+                            && mSrv == s
+                            && mLoc == l
+                            && length mBoth.enabledExtensions <= maxEnabledExtensionsCount
+                            && Map.size mBoth.writingGoals <= maxWritingGoalsCount
+                            && maybe True (\ (bd, sd, ld) -> mergeSyncedDisplaySettings (Just bd) sd bd == sd && mergeSyncedDisplaySettings (Just bd) bd ld == ld)
+                                ((,,) <$> b.display <*> s.display <*> l.display)

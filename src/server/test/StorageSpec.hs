@@ -9,6 +9,7 @@ module StorageSpec
 
 import           Control.Concurrent                (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay, tryPutMVar)
 import           Control.Exception                 (SomeException, bracket, finally, throwIO, try)
+import qualified Data.Map.Strict                   as Map
 import           Data.Maybe                        (isJust)
 import           Data.Text                         (Text)
 import qualified Data.Text                         as Txt
@@ -68,6 +69,21 @@ import           TamaTsuzura.Common.Document
     , tagSetToList
     , toDocumentSummary
     )
+import           TamaTsuzura.Common.Preferences
+    ( BatchUpsertCursorsRequest(..)
+    , BatchUpsertCursorsResponse(..)
+    , CursorPositionsResponse(..)
+    , SyncedCursorPosition(..)
+    , SyncedDisplaySettings(..)
+    , SyncedFontFamily(..)
+    , SyncedThemeMode(..)
+    , UpdateUserPreferencesRequest(..)
+    , UserPreferencesPayload(..)
+    , UserPreferencesResponse(..)
+    , defaultSyncedDisplaySettings
+    , emptyUserPreferencesPayload
+    , maxStoredUserCursors
+    )
 import           TamaTsuzura.Common.Revision       (defaultRestoreRevisionRequest)
 import           TamaTsuzura.Common.Text           (ToText(..))
 import           TamaTsuzura.Common.Validation     (ValidationError(..), maxDocumentBodyBytes)
@@ -93,11 +109,13 @@ import           TamaTsuzura.Server.Storage
     , defaultStorageConfig
     , defaultUserStorageQuotas
     , getDocument
+    , getUserPreferences
     , inMemoryStorageConfig
     , inspectStoragePragmas
     , listDocuments
     , listFolders
     , listTags
+    , listUserCursorPositions
     , maxBusyTimeoutMs
     , mkBusyTimeoutMs
     , mkUserStorageQuotas
@@ -111,10 +129,12 @@ import           TamaTsuzura.Server.Storage
     , storageErrorToApiError
     , updateDocument
     , updateDocumentAt
+    , upsertUserCursorPositionsAt
+    , upsertUserPreferencesAt
     , withRequestStorage
     , withStorage
     )
-import           TamaTsuzura.Server.Storage.Auth   (StoredUser(..), createUserWith)
+import           TamaTsuzura.Server.Storage.Auth   (StoredUser(..), createUserWith, deleteUserById)
 import           TamaTsuzura.Server.Storage.FileMode (getPosixPermissionBits, setPosixPermissionBits)
 import           TamaTsuzura.Server.Storage.Schema
     ( StorageHandle(..)
@@ -528,6 +548,76 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
                 -- Migrated v7 doc can now be pinned cleanly
                 pinnedSummary <- mustRight =<< withStorage (defaultStorageConfig v7Path) (\ h -> setDocumentPinned h v7Owner v7DocId True)
                 pinnedSummary.isPinned `shouldBe` True
+
+            -- Verify direct v8 -> v9 migration adds user_preferences and user_cursor_positions without data loss, idempotently
+            withTempDbPath "migrate-v8-to-v9.sqlite3" $ \ v8Path -> do
+                v8Str <- OS.decodeFS v8Path
+                SQLite.withConnection v8Str $ \ conn -> do
+                    SQLite.execute_ conn
+                        "CREATE TABLE users (\
+                        \ id TEXT PRIMARY KEY NOT NULL, username TEXT NOT NULL UNIQUE,\
+                        \ display_name TEXT, password_hash TEXT NOT NULL,\
+                        \ created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                    SQLite.execute_ conn
+                        "CREATE TABLE documents (\
+                        \ id TEXT PRIMARY KEY NOT NULL, owner_id TEXT NOT NULL,\
+                        \ title TEXT NOT NULL, body TEXT NOT NULL,\
+                        \ format TEXT NOT NULL, folder TEXT,\
+                        \ is_pinned INTEGER NOT NULL DEFAULT 0,\
+                        \ revision INTEGER NOT NULL DEFAULT 1,\
+                        \ created_at TEXT NOT NULL, updated_at TEXT NOT NULL,\
+                        \ deleted_at TEXT, client_request_id TEXT)"
+                    SQLite.execute_ conn
+                        "CREATE TABLE document_tags (document_id TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (document_id, tag))"
+                    SQLite.execute_ conn
+                        "CREATE TABLE document_revisions (\
+                        \ id TEXT PRIMARY KEY NOT NULL, document_id TEXT NOT NULL,\
+                        \ revision INTEGER NOT NULL, parent_revision_id TEXT,\
+                        \ title TEXT NOT NULL, format TEXT NOT NULL, diff TEXT NOT NULL,\
+                        \ content_hash TEXT NOT NULL, created_at TEXT NOT NULL, snapshot_body TEXT)"
+                    SQLite.execute_ conn
+                        "CREATE TABLE auth_rate_limits (\
+                        \ rate_key TEXT PRIMARY KEY NOT NULL, failure_count INTEGER NOT NULL,\
+                        \ locked_until TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                    SQLite.execute_ conn
+                        "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)\
+                        \ VALUES ('user-v8', 'v8_user', 'V8', 'dummyhash', '2026-12-08T00:00:00.000000Z', '2026-12-08T00:00:00.000000Z')"
+                    SQLite.execute_ conn
+                        "INSERT INTO documents (id, owner_id, title, body, format, folder, is_pinned, revision, created_at, updated_at, deleted_at, client_request_id)\
+                        \ VALUES ('doc-v8', 'user-v8', 'V8ピン文書', 'v8-body\n', 'markdown', 'drafts', 1, 1, '2026-12-08T00:00:00.000000Z', '2026-12-08T00:00:00.000000Z', NULL, NULL)"
+                    SQLite.execute_ conn "PRAGMA user_version = 8"
+                v8Pragmas <- mustRight =<< withStorage (defaultStorageConfig v8Path) inspectStoragePragmas
+                v8Pragmas.userVersion `shouldBe` currentSchemaVersion
+                v8Pragmas2 <- mustRight =<< withStorage (defaultStorageConfig v8Path) inspectStoragePragmas
+                v8Pragmas2.userVersion `shouldBe` currentSchemaVersion
+                v8Owner <- mustRight (mkUserId "user-v8")
+                v8DocId <- mustRight (mkDocumentId "doc-v8")
+                fetchedV8 <- mustRight =<< withStorage (defaultStorageConfig v8Path) (\ h -> getDocument h v8Owner v8DocId)
+                fetchedV8.isPinned `shouldBe` True
+                toText fetchedV8.title `shouldBe` "V8ピン文書"
+                -- Newly migrated v9 tables accept preferences & cursors cleanly
+                initPrefs <- mustRight =<< withStorage (defaultStorageConfig v8Path) (`getUserPreferences` v8Owner)
+                initPrefs.version `shouldBe` 0
+                savedPrefs <- mustRight =<< withStorage (defaultStorageConfig v8Path) (\ h ->
+                    upsertUserPreferencesAt h v8Owner (utcAt 2026 12 8 10 0 0 0)
+                        (UpdateUserPreferencesRequest (Just 0) emptyUserPreferencesPayload
+                            { display = Just defaultSyncedDisplaySettings { theme = SyncedThemeDark }
+                            }))
+                savedPrefs.version `shouldBe` 1
+                batchRes <- mustRight =<< withStorage (defaultStorageConfig v8Path) (\ h ->
+                    upsertUserCursorPositionsAt h v8Owner (utcAt 2026 12 8 10 0 0 0)
+                        (BatchUpsertCursorsRequest [SyncedCursorPosition v8DocId 4 12 (utcAt 2026 12 8 10 0 0 0)]))
+                batchRes `shouldBe` BatchUpsertCursorsResponse { appliedCount = 1, skippedCount = 0 }
+                -- Verify both user_cursor_positions indexes (user_updated and document_id CASCADE index) exist after v8 -> v9 migration
+                v9IdxRows <- SQLite.withConnection v8Str $ \ conn ->
+                    SQLite.query_
+                        conn
+                        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'user_cursor_positions' AND name LIKE 'idx_%' ORDER BY name ASC"
+                        :: IO [Only Text]
+                v9IdxRows `shouldBe`
+                    [ Only "idx_user_cursor_positions_document"
+                    , Only "idx_user_cursor_positions_user_updated"
+                    ]
 
     it "allows non-blocking WAL reads during active write locks while writers wait up to busy_timeout" $
         withTempDbPath "lock.sqlite3" $ \ dbPath -> do
@@ -1649,6 +1739,136 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
             defaultUserStorageQuotas.maxDocumentsPerUser `shouldBe` 5000
             mkUserStorageQuotas 0 10 2048 `shouldSatisfy` isLeft
             mkUserStorageQuotas 10 10 512 `shouldSatisfy` isLeft
+
+    it "persists user preferences with optimistic locking, quota enforcement, LWW cursors, 500 LRU pruning, and ON DELETE CASCADE" $
+        withTempDbPath "m54-prefs-cursors.sqlite3" $ \ dbPath -> do
+            let baseCfg :: StorageConfig
+                baseCfg = defaultStorageConfig dbPath
+            (alice, bob, aliceDoc1, aliceDoc2, bobDoc) <- mustRight =<< withStorage baseCfg (\ h -> do
+                a <- seedUser h "user-m54-a" "m54_alice"
+                b <- seedUser h "user-m54-b" "m54_bob"
+                d1 <- seedDoc h a "doc-m54-a1" (utcAt 2026 12 8 9 0 0 0) "Alice 1" "body1" Nothing []
+                d2 <- seedDoc h a "doc-m54-a2" (utcAt 2026 12 8 9 0 1 0) "Alice 2" "body2" Nothing []
+                db <- seedDoc h b "doc-m54-b1" (utcAt 2026 12 8 9 0 2 0) "Bob 1" "bodyb" Nothing []
+                pure (Right (a, b, d1, d2, db)))
+
+            -- 1. Preferences default version=0, upsert increments version, stale base_version returns PreferencesVersionConflict
+            p0 <- mustRight =<< withStorage baseCfg (`getUserPreferences` alice)
+            p0.version `shouldBe` 0
+            p0.updatedAt `shouldBe` Nothing
+            p0.preferences `shouldBe` emptyUserPreferencesPayload
+
+            let payload1 :: UserPreferencesPayload
+                payload1 = emptyUserPreferencesPayload
+                    { display           = Just defaultSyncedDisplaySettings { theme = SyncedThemeDark, fontFamily = SyncedFontSerif }
+                    , enabledExtensions = ["markdown-formatter"]
+                    , writingGoals      = Map.singleton aliceDoc1.id 2000
+                    }
+            p1 <- mustRight =<< withStorage baseCfg (\ h ->
+                upsertUserPreferencesAt h alice (utcAt 2026 12 8 10 0 0 0)
+                    (UpdateUserPreferencesRequest (Just 0) payload1))
+            p1.version `shouldBe` 1
+            eConflict <- withStorage baseCfg (\ h ->
+                upsertUserPreferencesAt h alice (utcAt 2026 12 8 10 0 1 0)
+                    (UpdateUserPreferencesRequest (Just 0) emptyUserPreferencesPayload))
+            eConflict `shouldBe` Left (PreferencesVersionConflict 0 1)
+
+            -- Tight user storage quota rejects oversized preferences growth
+            tightQuotas <- mustRight (mkUserStorageQuotas 100 100 1024)
+            let tightCfg :: StorageConfig
+                tightCfg = StorageConfig
+                    { target        = StorageFile dbPath
+                    , busyTimeoutMs = defaultBusyTimeoutMs
+                    , journalMode   = defaultJournalMode
+                    , quotas        = tightQuotas
+                    }
+                heavyPayload :: UserPreferencesPayload
+                heavyPayload = payload1
+                    { extensionParams = Map.singleton "ext/cmd" (Map.fromList
+                        [ ("k1", Txt.replicate 600 "x")
+                        , ("k2", Txt.replicate 600 "y")
+                        ])
+                    }
+            eQuota <- withStorage tightCfg (\ h ->
+                upsertUserPreferencesAt h alice (utcAt 2026 12 8 10 0 2 0)
+                    (UpdateUserPreferencesRequest (Just 1) heavyPayload))
+            eQuota `shouldSatisfy` isUserQuotaExceeded
+
+            -- 2. Cursor LWW, future-skew clamping, foreign-doc silent skip, and document permanent-delete CASCADE
+            let tNow :: UTCTime
+                tNow = utcAt 2026 12 8 11 0 0 0
+                tOlder :: UTCTime
+                tOlder = utcAt 2026 12 8 10 50 0 0
+                tWayFuture :: UTCTime
+                tWayFuture = utcAt 2027 1 1 0 0 0 0
+                tClamped :: UTCTime
+                tClamped = utcAt 2026 12 8 11 5 0 0
+            b1 <- mustRight =<< withStorage baseCfg (\ h ->
+                upsertUserCursorPositionsAt h alice tNow $ BatchUpsertCursorsRequest
+                    [ SyncedCursorPosition aliceDoc1.id 50 120 tWayFuture
+                    , SyncedCursorPosition aliceDoc2.id 15 30 tNow
+                    , SyncedCursorPosition bobDoc.id 999 999 tNow
+                    ])
+            b1 `shouldBe` BatchUpsertCursorsResponse { appliedCount = 2, skippedCount = 1 }
+
+            -- Older timestamp must be skipped (LWW), future timestamp was clamped to now + 300s
+            b2 <- mustRight =<< withStorage baseCfg (\ h ->
+                upsertUserCursorPositionsAt h alice tNow $ BatchUpsertCursorsRequest
+                    [ SyncedCursorPosition aliceDoc1.id 1 1 tOlder
+                    ])
+            b2 `shouldBe` BatchUpsertCursorsResponse { appliedCount = 0, skippedCount = 1 }
+
+            cList <- mustRight =<< withStorage baseCfg (`listUserCursorPositions` alice)
+            cList.cursors `shouldBe`
+                [ SyncedCursorPosition aliceDoc1.id 50 120 tClamped
+                , SyncedCursorPosition aliceDoc2.id 15 30 tNow
+                ]
+
+            -- Permanently deleting aliceDoc2 cascades removal of its cursor row
+            _ <- mustRight =<< withStorage baseCfg (\ h -> softDeleteDocumentAt h alice aliceDoc2.id (utcAt 2026 12 8 11 1 0 0))
+            _ <- mustRight =<< withStorage baseCfg (\ h -> permanentDeleteDocument h alice aliceDoc2.id)
+            cListAfterDocDel <- mustRight =<< withStorage baseCfg (`listUserCursorPositions` alice)
+            map (.documentId) cListAfterDocDel.cursors `shouldBe` [aliceDoc1.id]
+
+            -- 3. Deleting user cascades removal of both user_preferences and user_cursor_positions
+            _ <- mustRight =<< withStorage baseCfg (`deleteUserById` alice)
+            dbStr <- OS.decodeFS dbPath
+            (prefCnt, curCnt) <- SQLite.withConnection dbStr $ \ conn -> do
+                [Only pc] <- SQLite.query conn "SELECT COUNT(*) FROM user_preferences WHERE user_id = ?" (Only (toText alice)) :: IO [Only Int]
+                [Only cc] <- SQLite.query conn "SELECT COUNT(*) FROM user_cursor_positions WHERE user_id = ?" (Only (toText alice)) :: IO [Only Int]
+                pure (pc, cc)
+            prefCnt `shouldBe` 0
+            curCnt `shouldBe` 0
+
+            -- 4. LRU pruning caps stored cursors at maxStoredUserCursors (500)
+            let extraCount :: Int
+                extraCount = maxStoredUserCursors + 5
+            SQLite.withConnection dbStr $ \ conn -> do
+                SQLite.execute_ conn "BEGIN IMMEDIATE"
+                mapM_ (\ i -> do
+                    let did :: Text
+                        did = "doc-lru-" <> Txt.pack (show i)
+                        tsSql :: Text
+                        tsSql = formatSqliteUtcTime (utcAt 2026 12 8 12 (i `div` 60) (i `mod` 60) 0)
+                    SQLite.execute conn
+                        "INSERT INTO documents (id, owner_id, title, body, format, folder, is_pinned, revision, created_at, updated_at)\
+                        \ VALUES (?, ?, 'T', '', 'markdown', NULL, 0, 1, ?, ?)"
+                        (did, toText bob, tsSql, tsSql)
+                    SQLite.execute conn
+                        "INSERT INTO user_cursor_positions (user_id, document_id, cursor_offset, scroll_top, updated_at)\
+                        \ VALUES (?, ?, ?, 0, ?)"
+                        (toText bob, did, i, tsSql)
+                    ) [1 .. extraCount]
+                SQLite.execute_ conn "COMMIT"
+            -- Applying one more cursor triggers LRU prune down to 500
+            _ <- mustRight =<< withStorage baseCfg (\ h ->
+                upsertUserCursorPositionsAt h bob (utcAt 2026 12 8 14 0 0 0)
+                    (BatchUpsertCursorsRequest [SyncedCursorPosition bobDoc.id 7 8 (utcAt 2026 12 8 14 0 0 0)]))
+            bobCursors <- mustRight =<< withStorage baseCfg (`listUserCursorPositions` bob)
+            length bobCursors.cursors `shouldBe` maxStoredUserCursors
+            case bobCursors.cursors of
+                (firstCur : _) -> firstCur.documentId `shouldBe` bobDoc.id
+                []             -> fail "Expected non-empty cursor list after LRU prune"
 
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do

@@ -90,6 +90,15 @@ import           TamaTsuzura.Common.Auth
     , validateRegisterRequest
     )
 import           TamaTsuzura.Common.Document      (Document, DocumentId, DocumentSummary, RevisionNumber)
+import           TamaTsuzura.Common.Preferences
+    ( BatchUpsertCursorsRequest
+    , BatchUpsertCursorsResponse
+    , CursorPositionsResponse
+    , UpdateUserPreferencesRequest
+    , UserPreferencesResponse
+    , validateBatchUpsertCursorsRequest
+    , validateUpdateUserPreferencesRequest
+    )
 import           TamaTsuzura.Common.Revision
     ( RestoreRevisionRequest
     , RevisionCompareResponse
@@ -99,6 +108,7 @@ import           TamaTsuzura.Common.Revision
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Api
     ( AuthApi
+    , AuthPreferencesApi
     , CompareRevisionsQuery(..)
     , CsrfVerifiedSession(..)
     , DocumentByIdApi
@@ -202,6 +212,15 @@ maxRawRequestBodyBytes = 16 * 1024 * 1024
 -- 認証ペイロードに不要な巨大ボディを早期遮断し DoS 攻撃面を縮小する。
 maxAuthRequestBodyBytes :: Int
 maxAuthRequestBodyBytes = 16 * 1024
+
+-- | ユーザー設定同期 (@PUT /api/auth/preferences@) に対する生リクエストボディ上限 (512 KiB)。
+-- 正規 JSON 上限 (256 KiB) に対して整形空白・エスケープ分の余裕を確保しつつ過大ボディを遮断する。
+maxPreferencesRequestBodyBytes :: Int
+maxPreferencesRequestBodyBytes = 512 * 1024
+
+-- | カーソル位置バッチ同期 (@PUT /api/auth/preferences/cursors@) に対する生リクエストボディ上限 (64 KiB)。
+maxCursorRequestBodyBytes :: Int
+maxCursorRequestBodyBytes = 64 * 1024
 
 -- | 成功時にもリセットされない Argon2id 実行スロットリング (固定窓) の上限設定。
 argon2UserBurstMaxRequests :: Int
@@ -493,10 +512,7 @@ cgiRequestMiddleware mScriptName cgiHttps app req =
 limitRequestBodyMiddleware :: Int -> Int -> Int -> Wai.Middleware
 limitRequestBodyMiddleware defaultMaxBytes smallMaxBytes maxNestDepth app req respond =
     let maxBytes :: Int
-        maxBytes =
-            if usesLargeBodyLimit (Wai.requestMethod req) (Wai.pathInfo req)
-                then defaultMaxBytes
-                else smallMaxBytes
+        maxBytes = resolveRouteBodyLimit (Wai.requestMethod req) (Wai.pathInfo req)
 
         scanJsonDepth :: Bool
         scanJsonDepth = isJsonContentTypeHeader (Wai.requestHeaders req)
@@ -512,13 +528,15 @@ limitRequestBodyMiddleware defaultMaxBytes smallMaxBytes maxNestDepth app req re
                 (app guardedReq respond `catch` handleTooLarge maxBytes) `catch` handleTooDeep
   where
     -- 本文サイズ上限 (defaultMaxBytes) を許可するのは文書作成・文書更新の 2 ルートのみに限定し、
-    -- それ以外の全エンドポイント (認証・復元・完全削除・末尾スラッシュ含む) は安全側で smallMaxBytes (16 KiB) を適用する。
-    usesLargeBodyLimit :: Http.Method -> [Text] -> Bool
-    usesLargeBodyLimit method pathSegs =
+    -- 設定同期・カーソルバッチ同期には専用上限を適用、それ以外の全エンドポイントは安全側で smallMaxBytes (16 KiB) を適用する。
+    resolveRouteBodyLimit :: Http.Method -> [Text] -> Int
+    resolveRouteBodyLimit method pathSegs =
         case (method, filter (not . Txt.null) pathSegs) of
-            (m, ["api", "documents"])    | m == Http.methodPost -> True
-            (m, ["api", "documents", _]) | m == Http.methodPut  -> True
-            _                                                   -> False
+            (m, ["api", "documents"])                       | m == Http.methodPost -> defaultMaxBytes
+            (m, ["api", "documents", _])                    | m == Http.methodPut  -> defaultMaxBytes
+            (m, ["api", "auth", "preferences"])             | m == Http.methodPut  -> min defaultMaxBytes maxPreferencesRequestBodyBytes
+            (m, ["api", "auth", "preferences", "cursors"])  | m == Http.methodPut  -> min defaultMaxBytes maxCursorRequestBodyBytes
+            _                                                                      -> smallMaxBytes
 
     isJsonContentTypeHeader :: Http.RequestHeaders -> Bool
     isJsonContentTypeHeader hdrs = case lookup Http.hContentType hdrs of
@@ -646,6 +664,14 @@ authHandlers authCfg storageRunner authUserIdRef =
         :<|> handleUpdateProfile storageRunner
         :<|> handleChangePassword authCfg storageRunner
         :<|> handleRevokeAllSessions authCfg storageRunner
+        :<|> authPreferencesHandlers storageRunner
+
+authPreferencesHandlers :: StorageRunner -> Server AuthPreferencesApi
+authPreferencesHandlers storageRunner =
+    handleGetUserPreferences storageRunner
+        :<|> handleUpsertUserPreferences storageRunner
+        :<|> handleListUserCursorPositions storageRunner
+        :<|> handleUpsertUserCursorPositions storageRunner
 
 documentsHandlers :: StorageRunner -> Server DocumentsApi
 documentsHandlers storageRunner =
@@ -1000,6 +1026,42 @@ handleRevokeAllSessions authCfg storageRunner csrfSession isSec = do
     pure $ Servant.addHeader clearHeader RevokeSessionsResponse
         { revokedCount = count
         }
+
+handleGetUserPreferences ::
+       StorageRunner
+    -> SessionAuthContext
+    -> Handler UserPreferencesResponse
+handleGetUserPreferences storageRunner authCtx =
+    runStorage storageRunner (`Storage.getUserPreferences` authCtx.authenticated.user.id)
+
+handleUpsertUserPreferences ::
+       StorageRunner
+    -> CsrfVerifiedSession
+    -> UpdateUserPreferencesRequest
+    -> Handler UserPreferencesResponse
+handleUpsertUserPreferences storageRunner csrfSession req =
+    case validateUpdateUserPreferencesRequest req of
+        Left apiErr -> Servant.throwError (apiErrorToServerError apiErr)
+        Right (validReq, _, _) ->
+            runStorage storageRunner (\ handle -> Storage.upsertUserPreferences handle csrfSession.authenticated.user.id validReq)
+
+handleListUserCursorPositions ::
+       StorageRunner
+    -> SessionAuthContext
+    -> Handler CursorPositionsResponse
+handleListUserCursorPositions storageRunner authCtx =
+    runStorage storageRunner (`Storage.listUserCursorPositions` authCtx.authenticated.user.id)
+
+handleUpsertUserCursorPositions ::
+       StorageRunner
+    -> CsrfVerifiedSession
+    -> BatchUpsertCursorsRequest
+    -> Handler BatchUpsertCursorsResponse
+handleUpsertUserCursorPositions storageRunner csrfSession req =
+    case validateBatchUpsertCursorsRequest req of
+        Left apiErr -> Servant.throwError (apiErrorToServerError apiErr)
+        Right validReq ->
+            runStorage storageRunner (\ handle -> Storage.upsertUserCursorPositions handle csrfSession.authenticated.user.id validReq)
 
 handleListDocuments ::
        StorageRunner
