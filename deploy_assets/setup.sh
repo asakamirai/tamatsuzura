@@ -367,14 +367,16 @@ for required_index_marker in \
   'href="/manifest.webmanifest"' \
   'href="/icons/icon.svg"' \
   'href="/icons/icon-192.png"' \
-  'href="/styles.css"' \
-  'src="/index.js"' \
   '<meta name="tamatsuzura-api-base" content="">' \
   '<meta name="tamatsuzura-app-base" content="">' \
   '<meta name="tamatsuzura-deployed-at" content="">'; do
   grep -qF "${required_index_marker}" "${web_src}/index.html" ||
     die "Client bundle ${web_src}/index.html is missing expected marker: ${required_index_marker}"
 done
+LC_ALL=C grep -qE 'href="/styles(\.[0-9a-f]{12})?\.css"' "${web_src}/index.html" ||
+  die "Client bundle ${web_src}/index.html is missing expected styles.css marker"
+LC_ALL=C grep -qE 'src="/index(\.[0-9a-f]{12})?\.js"' "${web_src}/index.html" ||
+  die "Client bundle ${web_src}/index.html is missing expected index.js marker"
 if [ -f "${web_src}/sw.js" ]; then
   grep -qF 'const DEPLOY_BASE_PATH = "";' "${web_src}/sw.js" ||
     die "Client bundle ${web_src}/sw.js is missing expected marker: const DEPLOY_BASE_PATH = \"\";"
@@ -541,8 +543,8 @@ else
   index_html_content="$(replace_all_literal "${index_html_content}" 'href="/manifest.webmanifest"' "href=\"${PUBLIC_URL_PATH}/manifest.webmanifest\"")"
   index_html_content="$(replace_all_literal "${index_html_content}" 'href="/icons/icon.svg"' "href=\"${PUBLIC_URL_PATH}/icons/icon.svg\"")"
   index_html_content="$(replace_all_literal "${index_html_content}" 'href="/icons/icon-192.png"' "href=\"${PUBLIC_URL_PATH}/icons/icon-192.png\"")"
-  index_html_content="$(replace_all_literal "${index_html_content}" 'href="/styles.css"' "href=\"${PUBLIC_URL_PATH}/styles.css\"")"
-  index_html_content="$(replace_all_literal "${index_html_content}" 'src="/index.js"' "src=\"${PUBLIC_URL_PATH}/index.js\"")"
+  index_html_content="$(replace_all_literal "${index_html_content}" 'href="/styles.' "href=\"${PUBLIC_URL_PATH}/styles.")"
+  index_html_content="$(replace_all_literal "${index_html_content}" 'src="/index.' "src=\"${PUBLIC_URL_PATH}/index.")"
   index_html_content="$(replace_all_literal "${index_html_content}" '<meta name="tamatsuzura-api-base" content="">' "<meta name=\"tamatsuzura-api-base\" content=\"${PUBLIC_URL_PATH}\">")"
   index_html_content="$(replace_all_literal "${index_html_content}" '<meta name="tamatsuzura-app-base" content="">' "<meta name=\"tamatsuzura-app-base\" content=\"${PUBLIC_URL_PATH:-/}\">")"
   index_html_content="$(replace_all_literal "${index_html_content}" '<meta name="tamatsuzura-deployed-at" content="">' "<meta name=\"tamatsuzura-deployed-at\" content=\"${DEPLOYED_AT}\">")"
@@ -568,13 +570,25 @@ else
       warn "Could not chmod directory: ${public_dir}/${clean_dir}"
   done < <(cd "${stage_assets_dir}" && find . -mindepth 1 -type d)
 
-  # Apply permissions inside staging dir and atomically move each file into public_dir
+  # Apply permissions inside staging dir and atomically move non-entrypoint assets
+  # (hashed JS/CSS/Wasm, .br/.gz sidecars, icons, manifest) BEFORE index.html and sw.js
+  # so live requests never see a new index.html referencing not-yet-installed hashed files.
   while IFS= read -r rel_file; do
     clean_file="${rel_file#./}"
+    case "${clean_file}" in
+      index.html | sw.js) continue ;;
+    esac
     chmod "${PUBLIC_FILE_MODE}" "${stage_assets_dir}/${clean_file}" ||
       warn "Could not chmod staged file: ${stage_assets_dir}/${clean_file}"
     mv -f "${stage_assets_dir}/${clean_file}" "${public_dir}/${clean_file}"
   done < <(cd "${stage_assets_dir}" && find . -type f)
+  for entry_file in index.html sw.js; do
+    if [ -f "${stage_assets_dir}/${entry_file}" ]; then
+      chmod "${PUBLIC_FILE_MODE}" "${stage_assets_dir}/${entry_file}" ||
+        warn "Could not chmod staged file: ${stage_assets_dir}/${entry_file}"
+      mv -f "${stage_assets_dir}/${entry_file}" "${public_dir}/${entry_file}"
+    fi
+  done
 
   rm -rf "${stage_assets_dir}"
 

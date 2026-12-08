@@ -13,6 +13,23 @@ const CACHE_NAME = CACHE_SUFFIX
 
 const APP_SHELL_ASSETS = __TAMATSUZURA_APP_SHELL_ASSETS__;
 const DOCUMENT_ROUTE_PATTERN = /^documents\/[A-Za-z0-9_-]{1,64}\/?$/;
+const HASHED_BASENAME_PATTERN = /^[^/.][^/]*\.[0-9a-f]{12}\.(?:js|mjs|css|wasm)$/;
+
+function isContentHashedAsset(assetUrlOrPath) {
+  if (typeof assetUrlOrPath !== "string" || assetUrlOrPath.length === 0) {
+    return false;
+  }
+  try {
+    const pathname = assetUrlOrPath.includes("://")
+      ? new URL(assetUrlOrPath).pathname
+      : assetUrlOrPath.split("?")[0].split("#")[0];
+    const lastSlash = pathname.lastIndexOf("/");
+    const basename = lastSlash >= 0 ? pathname.slice(lastSlash + 1) : pathname;
+    return HASHED_BASENAME_PATTERN.test(basename);
+  } catch (_err) {
+    return false;
+  }
+}
 
 function getScopeBasePath() {
   try {
@@ -108,18 +125,53 @@ function isHtmlResponse(response) {
   return contentType.includes("text/html");
 }
 
-async function precacheAppShell(cache, isInitialInstall) {
-  // On first visit (no previous shell cache), allow reusing the HTTP cache populated
-  // moments earlier by index.js to avoid downloading the multi-megabyte Wasm binary twice.
-  // On subsequent updates, force cache revalidation so old/new Wasm+JS are never mixed.
-  const fetchCacheMode = isInitialInstall ? "default" : "no-cache";
+async function findReusableHashedResponse(previousCaches, canonicalUrl) {
+  for (const prevCache of previousCaches) {
+    try {
+      const matched = await prevCache.match(canonicalUrl, { ignoreVary: true });
+      if (matched && isCacheableShellResponse(matched)) {
+        return matched;
+      }
+    } catch (_err) {
+      // Ignore individual legacy cache read failures and fall back to network fetch
+    }
+  }
+  return null;
+}
+
+async function precacheAppShell(cache, previousCacheNames) {
+  const scopeBase = getScopeBasePath();
+  const baseUrl = new URL(scopeBase, self.location.origin);
+  const hasExistingShellCache = Array.isArray(previousCacheNames) && previousCacheNames.length > 0;
+  const previousCaches = hasExistingShellCache
+    ? await Promise.all(previousCacheNames.map((name) => caches.open(name)))
+    : [];
+
   await Promise.all(
     APP_SHELL_ASSETS.map(async (asset) => {
-      const response = await fetch(asset, { cache: fetchCacheMode });
+      const canonicalUrl = new URL(asset, baseUrl).href;
+      const isHashed = isContentHashedAsset(asset);
+      // Carry forward unchanged 12-hex content-hashed assets directly from prior shell caches
+      // under the exact same scope-resolved URL so single-file releases skip re-downloading Wasm/JS.
+      if (isHashed && previousCaches.length > 0) {
+        const reused = await findReusableHashedResponse(previousCaches, canonicalUrl);
+        if (reused) {
+          try {
+            await cache.put(canonicalUrl, reused.clone());
+            return;
+          } catch (_copyErr) {
+            // Fall through to network fetch if a legacy cached entry cannot be cloned/stored
+          }
+        }
+      }
+      // On first install or for content-hashed immutable assets, allow reusing the HTTP cache;
+      // non-hashed mutable entrypoints (index.html, manifest, icons) always revalidate on updates.
+      const fetchCacheMode = !hasExistingShellCache || isHashed ? "default" : "no-cache";
+      const response = await fetch(canonicalUrl, { cache: fetchCacheMode });
       if (!isCacheableShellResponse(response)) {
         throw new Error(`Failed to precache ${asset}: HTTP ${response.status}`);
       }
-      await cache.put(asset, response);
+      await cache.put(canonicalUrl, response);
     })
   );
 }
@@ -130,12 +182,12 @@ self.addEventListener("install", (event) => {
   // mix old HTML/JS with newly cached Wasm assets.
   event.waitUntil(
     caches.keys().then((keys) => {
-      const hasExistingShellCache = keys.some(
+      const previousCacheNames = keys.filter(
         (key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME
       );
       return caches
         .open(CACHE_NAME)
-        .then((cache) => precacheAppShell(cache, !hasExistingShellCache));
+        .then((cache) => precacheAppShell(cache, previousCacheNames));
     })
   );
 });
@@ -192,11 +244,16 @@ self.addEventListener("fetch", (event) => {
     if (!isAppShellNavigatePath(url.pathname, scopeBase)) {
       return;
     }
+    const baseUrl = new URL(scopeBase, self.location.origin);
+    const indexHtmlUrl = new URL("./index.html", baseUrl).href;
+    const rootUrl = new URL("./", baseUrl).href;
     event.respondWith(
       caches.open(CACHE_NAME).then((cache) =>
         cache
-          .match("./index.html")
-          .then((cached) => cached || cache.match("./"))
+          .match(indexHtmlUrl, { ignoreVary: true })
+          .then((cached) => cached || cache.match(rootUrl, { ignoreVary: true }))
+          .then((cached) => cached || cache.match("./index.html", { ignoreVary: true }))
+          .then((cached) => cached || cache.match("./", { ignoreVary: true }))
           .then((cached) => {
             if (cached) {
               return cached;
@@ -204,12 +261,16 @@ self.addEventListener("fetch", (event) => {
             return fetch(request)
               .then((response) => {
                 if (isHtmlResponse(response)) {
-                  cache.put("./index.html", response.clone()).catch(() => {});
+                  cache.put(indexHtmlUrl, response.clone()).catch(() => {});
                 }
                 return response;
               })
               .catch(() =>
-                cache.match("./index.html").then((fallback) => fallback || cache.match("./"))
+                cache
+                  .match(indexHtmlUrl, { ignoreVary: true })
+                  .then((fallback) => fallback || cache.match(rootUrl, { ignoreVary: true }))
+                  .then((fallback) => fallback || cache.match("./index.html", { ignoreVary: true }))
+                  .then((fallback) => fallback || cache.match("./", { ignoreVary: true }))
               );
           })
       )
@@ -228,7 +289,7 @@ self.addEventListener("fetch", (event) => {
 
   event.respondWith(
     caches.open(CACHE_NAME).then((cache) =>
-      cache.match(canonicalAssetUrl).then((cached) => {
+      cache.match(canonicalAssetUrl, { ignoreVary: true }).then((cached) => {
         if (cached) {
           return cached;
         }

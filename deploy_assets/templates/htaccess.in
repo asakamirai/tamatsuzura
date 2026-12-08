@@ -42,16 +42,60 @@ RewriteCond %{REQUEST_FILENAME} !-f
 RewriteCond %{REQUEST_FILENAME} !-d
 RewriteRule "^documents/[A-Za-z0-9_-]{1,64}/?$" "@PUBLIC_URL_PATH@/index.html" [L]
 
+# Serve pre-compressed Brotli (.br) / Gzip (.gz) sidecars for static assets
+# (excluding index.html and sw.js, which setup.sh expands in place) using mod_rewrite
+# without MultiViews or Options. Guarded by mod_headers.c so hosts without mod_headers
+# never deliver compressed bytes without a Content-Encoding header.
+# Pass 2 sets no-gzip=1 and no-brotli=1 on the serving request itself (without an
+# internal redirect) so Apache mod_deflate / mod_brotli never double-compress sidecars.
+<IfModule mod_headers.c>
+  RewriteRule "\.(?:br|gz)$" "-" [E=no-gzip:1,E=no-brotli:1,L]
+
+  RewriteCond %{HTTP:Accept-Encoding} (^|[,\s])br([,\s;]|$) [NC]
+  RewriteCond %{HTTP:Accept-Encoding} !(^|[,\s])br\s*;\s*q=0(\.0*)?([,\s;]|$) [NC]
+  RewriteCond %{REQUEST_URI} !/sw\.js$ [NC]
+  RewriteCond %{REQUEST_FILENAME}.br -f
+  RewriteRule "^(.+\.(?:wasm|m?js|css|svg|webmanifest))$" "@PUBLIC_URL_PATH@/$1.br" [L]
+
+  RewriteCond %{HTTP:Accept-Encoding} (^|[,\s])(x-)?gzip([,\s;]|$) [NC]
+  RewriteCond %{HTTP:Accept-Encoding} !(^|[,\s])(x-)?gzip\s*;\s*q=0(\.0*)?([,\s;]|$) [NC]
+  RewriteCond %{REQUEST_URI} !/sw\.js$ [NC]
+  RewriteCond %{REQUEST_FILENAME}.gz -f
+  RewriteRule "^(.+\.(?:wasm|m?js|css|svg|webmanifest))$" "@PUBLIC_URL_PATH@/$1.gz" [L]
+</IfModule>
+
 <IfModule mod_mime.c>
   AddHandler cgi-script .cgi
   AddType application/wasm .wasm
   AddType "application/manifest+json; charset=utf-8" .webmanifest
+  # Neutralize common distro mime.conf defaults (AddEncoding x-gzip .gz / AddLanguage br .br)
+  # so mod_headers controls Content-Encoding cleanly without spurious Content-Language headers.
+  RemoveEncoding .br .gz
+  RemoveLanguage .br
 </IfModule>
+
+# Ensure exact MIME types on pre-compressed .br / .gz sidecars so WebAssembly.instantiateStreaming
+# and strict X-Content-Type-Options: nosniff work reliably across shared-hosting Apache setups.
+<FilesMatch "\.wasm\.(br|gz)$">
+  ForceType application/wasm
+</FilesMatch>
+<FilesMatch "\.m?js\.(br|gz)$">
+  ForceType "text/javascript; charset=utf-8"
+</FilesMatch>
+<FilesMatch "\.css\.(br|gz)$">
+  ForceType "text/css; charset=utf-8"
+</FilesMatch>
+<FilesMatch "\.svg\.(br|gz)$">
+  ForceType image/svg+xml
+</FilesMatch>
+<FilesMatch "\.webmanifest\.(br|gz)$">
+  ForceType "application/manifest+json; charset=utf-8"
+</FilesMatch>
 
 # Separate static web-app headers from api.cgi so Apache never duplicates 2xx CGI headers
 # or overrides api.cgi's strict API CSP ("default-src 'none'; frame-ancestors 'none'").
-# Ensure browsers revalidate the PWA Service Worker and non-hashed app-shell assets
-# so stale JS/HTML is never mixed with a newly deployed Wasm binary.
+# Keep entrypoints (index.html, sw.js, manifest.webmanifest) on no-cache while granting
+# long-term immutable caching to 12-hex content-hashed JS / CSS / Wasm assets.
 <IfModule mod_headers.c>
   <FilesMatch "^(?!api\.cgi$)">
     Header always set X-Content-Type-Options "nosniff"
@@ -62,8 +106,24 @@ RewriteRule "^documents/[A-Za-z0-9_-]{1,64}/?$" "@PUBLIC_URL_PATH@/index.html" [
     @HSTS_DIRECTIVE@
   </FilesMatch>
 
-  <FilesMatch "^(sw\.js|.*\.(html|js|css|wasm|webmanifest))$">
+  <FilesMatch "\.br$">
+    Header set Content-Encoding "br"
+    Header merge Vary "Accept-Encoding"
+  </FilesMatch>
+  <FilesMatch "\.gz$">
+    Header set Content-Encoding "gzip"
+    Header merge Vary "Accept-Encoding"
+  </FilesMatch>
+  <FilesMatch "^(?!sw\.js$).*\.(wasm|m?js|css|svg|webmanifest)$">
+    Header merge Vary "Accept-Encoding"
+  </FilesMatch>
+
+  <FilesMatch "^(sw\.js|.*\.(html|m?js|css|wasm|webmanifest)(\.(br|gz))?)$">
     Header set Cache-Control "no-cache"
+  </FilesMatch>
+
+  <FilesMatch "^.+\.[0-9a-f]{12}\.(m?js|css|wasm)(\.(br|gz))?$">
+    Header set Cache-Control "public, max-age=31536000, immutable"
   </FilesMatch>
 
   <Files "sw.js">

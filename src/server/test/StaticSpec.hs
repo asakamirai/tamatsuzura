@@ -35,9 +35,15 @@ import           TamaTsuzura.Server.Config
     , resolveWarpConfig
     )
 import           TamaTsuzura.Server.Static
-    ( cacheControlForOsPath
+    ( PrecompressedEncoding(..)
+    , cacheControlForOsPath
     , contentTypeForOsPath
+    , encodingSidecarSuffix
+    , formatWeakETagForEncoding
+    , isContentHashedOsPath
     , isDocumentRouteSegments
+    , isPrecompressibleOsPath
+    , negotiateAcceptEncoding
     , resolveStaticAssetPath
     )
 import           TamaTsuzura.Server.Storage (defaultStorageConfig)
@@ -358,6 +364,184 @@ staticSpec = describe "Warp development static asset serving" $ do
                 `shouldBe` [("Content-Security-Policy", defaultApiContentSecurityPolicy)]
             filter ((== "Permissions-Policy") . fst) healthHdrs
                 `shouldBe` [("Permissions-Policy", defaultPermissionsPolicy)]
+
+    it "M55 Phase 2: detects content-hashed immutable assets and negotiates Accept-Encoding (.br / .gz / identity) per RFC 9110" $ do
+        hashedWasm <- OS.encodeFS "tamatsuzura-client.a842dcb1004a.wasm"
+        hashedCss  <- OS.encodeFS "styles.4ac8a3b918bd.css"
+        hashedJs   <- OS.encodeFS "index.33dc41fbe3b9.js"
+        upperHash  <- OS.encodeFS "styles.4AC8A3B918BD.css"
+        shortHash  <- OS.encodeFS "styles.4ac8a3.css"
+        dotHash    <- OS.encodeFS ".4ac8a3b918bd.css"
+        plainHtml  <- OS.encodeFS "index.html"
+        swFile     <- OS.encodeFS "sw.js"
+        pngFile    <- OS.encodeFS "icon-192.png"
+
+        isContentHashedOsPath hashedWasm `shouldBe` True
+        isContentHashedOsPath hashedCss  `shouldBe` True
+        isContentHashedOsPath hashedJs   `shouldBe` True
+        isContentHashedOsPath upperHash  `shouldBe` False
+        isContentHashedOsPath shortHash  `shouldBe` False
+        isContentHashedOsPath dotHash    `shouldBe` False
+        isContentHashedOsPath plainHtml  `shouldBe` False
+        isContentHashedOsPath swFile     `shouldBe` False
+
+        cacheControlForOsPath hashedWasm `shouldBe` "public, max-age=31536000, immutable"
+        cacheControlForOsPath hashedCss  `shouldBe` "public, max-age=31536000, immutable"
+        cacheControlForOsPath hashedJs   `shouldBe` "public, max-age=31536000, immutable"
+        cacheControlForOsPath plainHtml  `shouldBe` "no-cache"
+        cacheControlForOsPath swFile     `shouldBe` "no-cache"
+
+        isPrecompressibleOsPath hashedWasm `shouldBe` True
+        isPrecompressibleOsPath plainHtml  `shouldBe` False
+        isPrecompressibleOsPath swFile     `shouldBe` False
+        isPrecompressibleOsPath pngFile    `shouldBe` False
+
+        -- Accept-Encoding negotiation with q-weights and q=0 rejection
+        negotiateAcceptEncoding True True Nothing `shouldBe` EncodingIdentity
+        negotiateAcceptEncoding True True (Just "gzip, deflate, br, zstd") `shouldBe` EncodingBrotli
+        negotiateAcceptEncoding False True (Just "gzip, deflate, br") `shouldBe` EncodingGzip
+        negotiateAcceptEncoding True True (Just "br;q=0, gzip;q=1") `shouldBe` EncodingGzip
+        negotiateAcceptEncoding True True (Just "br;q=0.5, gzip;q=0.9") `shouldBe` EncodingGzip
+        negotiateAcceptEncoding True True (Just "br;q=0.8, gzip;q=0.8") `shouldBe` EncodingBrotli
+        negotiateAcceptEncoding True True (Just "br;q=0, gzip;q=0") `shouldBe` EncodingIdentity
+        negotiateAcceptEncoding True True (Just "x-gzip") `shouldBe` EncodingGzip
+        negotiateAcceptEncoding True True (Just "x-gzip;q=0, gzip;q=1") `shouldBe` EncodingGzip
+        negotiateAcceptEncoding True True (Just "br;q=1, br;q=0") `shouldBe` EncodingIdentity
+        negotiateAcceptEncoding True True (Just "identity;q=1.0, gzip;q=0.5") `shouldBe` EncodingIdentity
+        negotiateAcceptEncoding True True (Just "identity;q=0.5, gzip;q=0.5") `shouldBe` EncodingGzip
+        negotiateAcceptEncoding True False (Just "*") `shouldBe` EncodingBrotli
+
+        encodingSidecarSuffix EncodingIdentity `shouldBe` Nothing
+        encodingSidecarSuffix EncodingGzip     `shouldBe` Just ".gz"
+        encodingSidecarSuffix EncodingBrotli   `shouldBe` Just ".br"
+
+        -- Representation-distinct ETags
+        formatWeakETagForEncoding EncodingIdentity 100 1 `shouldBe` "W/\"100-1\""
+        formatWeakETagForEncoding EncodingGzip 40 1 `shouldBe` "W/\"40-1-gzip\""
+        formatWeakETagForEncoding EncodingBrotli 25 1 `shouldBe` "W/\"25-1-br\""
+
+    it "M55 Phase 2: serves pre-compressed .br/.gz sidecars with immutable Cache-Control, Vary, distinct ETags, and symlink escape protection" $
+        withTempStaticDir $ \ rootDir dbPath -> do
+            writeStaticFile rootDir "index.html" "<html><body>OK</body></html>"
+            writeStaticFile rootDir "index.html.br" "SHOULD_NEVER_BE_SERVED"
+            writeStaticFile rootDir "sw.js" "self.addEventListener('fetch', () => {});"
+            writeStaticFile rootDir "sw.js.br" "SHOULD_NEVER_BE_SERVED"
+            writeStaticFile rootDir "tamatsuzura-client.a842dcb1004a.wasm" "RAW_WASM_BYTES"
+            writeStaticFile rootDir "tamatsuzura-client.a842dcb1004a.wasm.br" "BR_WASM"
+            writeStaticFile rootDir "tamatsuzura-client.a842dcb1004a.wasm.gz" "GZ_WASM_1"
+            -- Sidecar symlink pointing outside rootDir or to a sensitive file (.sqlite3 / .env) inside rootDir must be ignored
+            writeStaticFile rootDir "styles.4ac8a3b918bd.css" "body{margin:0}"
+            writeStaticFile rootDir "data.sqlite3" "SQLITE_SECRET"
+            writeStaticFile rootDir ".env" "ENV_SECRET"
+            writeStaticFile rootDir "app.111122223333.js" "export const safe = 1;"
+            let parentDir :: OsPath
+                parentDir = OS.takeDirectory rootDir
+            writeStaticFile parentDir "outside-sidecar.br" "SECRET_BR"
+            outSidecarSeg <- OS.encodeFS "outside-sidecar.br"
+            cssBrSeg      <- OS.encodeFS "styles.4ac8a3b918bd.css.br"
+            sqliteSeg     <- OS.encodeFS "data.sqlite3"
+            envSeg        <- OS.encodeFS ".env"
+            appBrSeg      <- OS.encodeFS "app.111122223333.js.br"
+            appGzSeg      <- OS.encodeFS "app.111122223333.js.gz"
+            DirOS.createFileLink (parentDir OS.</> outSidecarSeg) (rootDir OS.</> cssBrSeg)
+            DirOS.createFileLink (rootDir OS.</> sqliteSeg) (rootDir OS.</> appBrSeg)
+            DirOS.createFileLink (rootDir OS.</> envSeg) (rootDir OS.</> appGzSeg)
+
+            let app :: Wai.Application
+                app = mkWarpApplication (Just rootDir) (defaultStorageConfig dbPath)
+
+                runWithHeaders :: Http.Method -> BS.ByteString -> Http.RequestHeaders -> IO WaiTest.SResponse
+                runWithHeaders m rawPath hdrs =
+                    WaiTest.runSession
+                        (WaiTest.request
+                            (WaiTest.setPath WaiTest.defaultRequest rawPath)
+                                { Wai.requestMethod  = m
+                                , Wai.requestHeaders = hdrs
+                                }
+                        )
+                        app
+
+            -- 1. Brotli preferred when client sends br + gzip
+            resBr <- runWithHeaders Http.methodGet "/tamatsuzura-client.a842dcb1004a.wasm" [(Http.hAcceptEncoding, "gzip, deflate, br")]
+            WaiTest.simpleStatus resBr `shouldBe` Http.status200
+            WaiTest.simpleBody resBr `shouldBe` "BR_WASM"
+            lookup Http.hContentType (WaiTest.simpleHeaders resBr) `shouldBe` Just "application/wasm"
+            lookup Http.hContentEncoding (WaiTest.simpleHeaders resBr) `shouldBe` Just "br"
+            lookup Http.hVary (WaiTest.simpleHeaders resBr) `shouldBe` Just "Accept-Encoding"
+            lookup Http.hCacheControl (WaiTest.simpleHeaders resBr) `shouldBe` Just "public, max-age=31536000, immutable"
+
+            -- 2. Gzip selected when br is forbidden (br;q=0)
+            resGz <- runWithHeaders Http.methodGet "/tamatsuzura-client.a842dcb1004a.wasm" [(Http.hAcceptEncoding, "br;q=0, gzip")]
+            WaiTest.simpleStatus resGz `shouldBe` Http.status200
+            WaiTest.simpleBody resGz `shouldBe` "GZ_WASM_1"
+            lookup Http.hContentType (WaiTest.simpleHeaders resGz) `shouldBe` Just "application/wasm"
+            lookup Http.hContentEncoding (WaiTest.simpleHeaders resGz) `shouldBe` Just "gzip"
+            lookup Http.hVary (WaiTest.simpleHeaders resGz) `shouldBe` Just "Accept-Encoding"
+
+            -- 3. Identity served when no Accept-Encoding, STILL carries Vary: Accept-Encoding
+            resId <- runWithHeaders Http.methodGet "/tamatsuzura-client.a842dcb1004a.wasm" []
+            WaiTest.simpleStatus resId `shouldBe` Http.status200
+            WaiTest.simpleBody resId `shouldBe` "RAW_WASM_BYTES"
+            lookup Http.hContentEncoding (WaiTest.simpleHeaders resId) `shouldBe` Nothing
+            lookup Http.hVary (WaiTest.simpleHeaders resId) `shouldBe` Just "Accept-Encoding"
+
+            -- 4. Representation-distinct ETags: Brotli ETag yields 304 for br, 200 for gzip
+            case (lookup "ETag" (WaiTest.simpleHeaders resBr), lookup "ETag" (WaiTest.simpleHeaders resGz)) of
+                (Just etagBr, Just etagGz) -> do
+                    (etagBr == etagGz) `shouldBe` False
+                    res304Br <- runWithHeaders Http.methodGet "/tamatsuzura-client.a842dcb1004a.wasm"
+                        [ (Http.hAcceptEncoding, "br")
+                        , (Http.hIfNoneMatch, etagBr)
+                        ]
+                    WaiTest.simpleStatus res304Br `shouldBe` Http.status304
+                    lookup Http.hVary (WaiTest.simpleHeaders res304Br) `shouldBe` Just "Accept-Encoding"
+                    lookup Http.hContentEncoding (WaiTest.simpleHeaders res304Br) `shouldBe` Just "br"
+
+                    res200Gz <- runWithHeaders Http.methodGet "/tamatsuzura-client.a842dcb1004a.wasm"
+                        [ (Http.hAcceptEncoding, "gzip")
+                        , (Http.hIfNoneMatch, etagBr)
+                        ]
+                    WaiTest.simpleStatus res200Gz `shouldBe` Http.status200
+                    WaiTest.simpleBody res200Gz `shouldBe` "GZ_WASM_1"
+                _ -> expectationFailure "Expected ETag headers on both br and gzip responses"
+
+            -- 5. HEAD reports compressed Content-Length for Brotli variant
+            resHeadBr <- runWithHeaders Http.methodHead "/tamatsuzura-client.a842dcb1004a.wasm" [(Http.hAcceptEncoding, "br")]
+            WaiTest.simpleStatus resHeadBr `shouldBe` Http.status200
+            WaiTest.simpleBody resHeadBr `shouldBe` LazyBS.empty
+            lookup Http.hContentEncoding (WaiTest.simpleHeaders resHeadBr) `shouldBe` Just "br"
+            lookup Http.hContentLength (WaiTest.simpleHeaders resHeadBr) `shouldBe` Just "7"
+
+            -- 6. Escaping .br symlink and in-root sensitive (.sqlite3 / .env) sidecar symlinks fall back to identity
+            resCss <- runWithHeaders Http.methodGet "/styles.4ac8a3b918bd.css" [(Http.hAcceptEncoding, "br")]
+            WaiTest.simpleStatus resCss `shouldBe` Http.status200
+            WaiTest.simpleBody resCss `shouldBe` "body{margin:0}"
+            lookup Http.hContentEncoding (WaiTest.simpleHeaders resCss) `shouldBe` Nothing
+
+            resSensBr <- runWithHeaders Http.methodGet "/app.111122223333.js" [(Http.hAcceptEncoding, "br, gzip")]
+            WaiTest.simpleStatus resSensBr `shouldBe` Http.status200
+            WaiTest.simpleBody resSensBr `shouldBe` "export const safe = 1;"
+            lookup Http.hContentEncoding (WaiTest.simpleHeaders resSensBr) `shouldBe` Nothing
+
+            -- 6b. Multiple Accept-Encoding headers are combined per RFC 9110 §5.3
+            resMultiHdr <- runWithHeaders Http.methodGet "/tamatsuzura-client.a842dcb1004a.wasm"
+                [ (Http.hAcceptEncoding, "gzip")
+                , (Http.hAcceptEncoding, "br")
+                ]
+            WaiTest.simpleStatus resMultiHdr `shouldBe` Http.status200
+            WaiTest.simpleBody resMultiHdr `shouldBe` "BR_WASM"
+            lookup Http.hContentEncoding (WaiTest.simpleHeaders resMultiHdr) `shouldBe` Just "br"
+
+            -- 7. index.html and sw.js never serve .br sidecars and remain no-cache
+            resHtml <- runWithHeaders Http.methodGet "/" [(Http.hAcceptEncoding, "br")]
+            WaiTest.simpleBody resHtml `shouldBe` "<html><body>OK</body></html>"
+            lookup Http.hContentEncoding (WaiTest.simpleHeaders resHtml) `shouldBe` Nothing
+            lookup Http.hCacheControl (WaiTest.simpleHeaders resHtml) `shouldBe` Just "no-cache"
+
+            resSw <- runWithHeaders Http.methodGet "/sw.js" [(Http.hAcceptEncoding, "br")]
+            WaiTest.simpleBody resSw `shouldBe` "self.addEventListener('fetch', () => {});"
+            lookup Http.hContentEncoding (WaiTest.simpleHeaders resSw) `shouldBe` Nothing
+            lookup Http.hCacheControl (WaiTest.simpleHeaders resSw) `shouldBe` Just "no-cache"
 
 withTempStaticDir :: (OsPath -> OsPath -> IO a) -> IO a
 withTempStaticDir action = bracket acquire release (uncurry action)

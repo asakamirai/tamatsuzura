@@ -4,17 +4,28 @@ module TamaTsuzura.Server.Static
     ( staticFilesMiddleware
     , resolveStaticAssetPath
     , isDocumentRouteSegments
+    , isContentHashedOsPath
+    , isPrecompressibleOsPath
+    , PrecompressedEncoding(..)
+    , encodingHeaderValue
+    , encodingSidecarSuffix
+    , negotiateAcceptEncoding
     , contentTypeForOsPath
     , cacheControlForOsPath
     , formatWeakETag
+    , formatWeakETagForEncoding
     , matchesIfNoneMatch
     ) where
 
+import           Control.Applicative             ((<|>))
 import           Control.Exception               (IOException, try)
 import           Data.ByteString                 (ByteString)
 import qualified Data.ByteString.Char8           as BS8
 import qualified Data.Char                       as Char
-import           Data.Either                     (isRight)
+import           Data.Either                     (fromRight, isRight)
+import           Data.List                       (sortBy)
+import           Data.Maybe                      (fromMaybe, isJust, mapMaybe)
+import           Data.Ord                        (Down(..), comparing)
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           Data.Time.Clock                 (UTCTime)
@@ -25,10 +36,167 @@ import qualified System.Directory.OsPath         as Dir
 import qualified System.OsPath                   as OS
 import           TamaTsuzura.Common.Document     (mkDocumentId)
 
+-- | 静的アセット配信時に選択される事前圧縮エンコーディング種別。
+data PrecompressedEncoding
+    = EncodingIdentity
+      -- ^ 非圧縮の原本ファイル
+    | EncodingGzip
+      -- ^ 事前圧縮 @.gz@ サイドカー
+    | EncodingBrotli
+      -- ^ 事前圧縮 @.br@ サイドカー
+    deriving (Eq, Ord, Show)
+
+-- | 事前圧縮エンコーディングに対応する @Content-Encoding@ ヘッダ値。
+-- 非圧縮 ('EncodingIdentity') は 'Nothing' を返す。
+encodingHeaderValue :: PrecompressedEncoding -> Maybe ByteString
+encodingHeaderValue EncodingIdentity = Nothing
+encodingHeaderValue EncodingGzip     = Just "gzip"
+encodingHeaderValue EncodingBrotli   = Just "br"
+
+-- | 事前圧縮エンコーディングに対応するサイドカーファイル拡張子。
+encodingSidecarSuffix :: PrecompressedEncoding -> Maybe String
+encodingSidecarSuffix EncodingIdentity = Nothing
+encodingSidecarSuffix EncodingGzip     = Just ".gz"
+encodingSidecarSuffix EncodingBrotli   = Just ".br"
+
+-- | ファイル名が 12 桁の小文字 16 進コンテンツハッシュを含むイミュータブル対象アセット
+-- （@<name>.<12hex>.{js,mjs,css,wasm}@）かを判定する。
+isContentHashedOsPath :: OS.OsPath -> Bool
+isContentHashedOsPath path =
+    case OS.decodeUtf (OS.takeFileName path) of
+        Left _     -> False
+        Right name ->
+            let txt :: Text
+                txt = Txt.pack name
+
+                ext :: Text
+                ext = Txt.toLower (Txt.pack (fromRight "" (OS.decodeUtf (OS.takeExtension path))))
+            in  ext `elem` [".js", ".mjs", ".css", ".wasm"] && hasHex12Stem txt ext
+  where
+    hasHex12Stem :: Text -> Text -> Bool
+    hasHex12Stem fullName ext =
+        let stem :: Text
+            stem = Txt.dropEnd (Txt.length ext) fullName
+
+            (prefix, dotHash) = Txt.breakOnEnd "." stem
+        in  Txt.length prefix > 1
+                && Txt.length dotHash == 12
+                && Txt.all isLowerHex dotHash
+
+    isLowerHex :: Char -> Bool
+    isLowerHex c = Char.isDigit c || (c >= 'a' && c <= 'f')
+
+-- | 静的アセットが事前圧縮サイドカー（@.br@ / @.gz@）交渉対象かを判定する。
+-- @index.html@ や @sw.js@、既圧縮のバイナリ画像等は対象外とする。
+isPrecompressibleOsPath :: OS.OsPath -> Bool
+isPrecompressibleOsPath path =
+    case OS.decodeUtf (OS.takeFileName path) of
+        Left _             -> False
+        Right "sw.js"      -> False
+        Right "index.html" -> False
+        Right _            ->
+            case OS.decodeUtf (OS.takeExtension path) of
+                Left _    -> False
+                Right ext -> Txt.toLower (Txt.pack ext) `elem`
+                    [ ".wasm"
+                    , ".js"
+                    , ".mjs"
+                    , ".css"
+                    , ".svg"
+                    , ".webmanifest"
+                    ]
+
+-- | RFC 9110 §12.5.3 に従って @Accept-Encoding@ ヘッダを解析し、利用可能な事前圧縮サイドカー
+-- （@hasBr@ / @hasGz@）から最適なエンコーディングを選択する。
+-- @q=0@ で明示拒否されたエンコーディングは選択せず、明示的な @identity;q=...@ 優先指定を尊重しつつ、
+-- 同一品質値では Brotli > Gzip > Identity の順で優先する。
+negotiateAcceptEncoding :: Bool -> Bool -> Maybe ByteString -> PrecompressedEncoding
+negotiateAcceptEncoding _ _ Nothing = EncodingIdentity
+negotiateAcceptEncoding hasBr hasGz (Just rawHeader) =
+    let parsed :: [(ByteString, Int)]
+        parsed = mapMaybe parseEntry (BS8.split ',' rawHeader)
+
+        lookupExactQ :: ByteString -> Maybe Int
+        lookupExactQ name =
+            case [q | (tok, q) <- parsed, tok == name] of
+                []       -> Nothing
+                qs@(_:_) -> Just (minimum qs)
+
+        wildcardQ :: Int
+        wildcardQ = fromMaybe 0 (lookupExactQ "*")
+
+        brQ :: Int
+        brQ
+            | not hasBr = 0
+            | otherwise = fromMaybe wildcardQ (lookupExactQ "br")
+
+        gzQ :: Int
+        gzQ
+            | not hasGz = 0
+            | otherwise = fromMaybe wildcardQ (lookupExactQ "gzip" <|> lookupExactQ "x-gzip")
+
+        mIdentityQ :: Maybe Int
+        mIdentityQ = lookupExactQ "identity"
+
+        candidates :: [(PrecompressedEncoding, Int, Int)]
+        candidates =
+            [ (EncodingBrotli, brQ, 2) | brQ > 0 ]
+                <> [ (EncodingGzip, gzQ, 1) | gzQ > 0 ]
+                <> [ (EncodingIdentity, idQ, 0) | Just idQ <- [mIdentityQ], idQ > 0 ]
+    in  case sortBy (comparing (\ (_, q, prio) -> (Down q, Down prio))) candidates of
+            ((enc, _, _) : _) -> enc
+            []                -> EncodingIdentity
+  where
+    parseEntry :: ByteString -> Maybe (ByteString, Int)
+    parseEntry rawItem =
+        case BS8.split ';' rawItem of
+            []               -> Nothing
+            (rawTok : params) ->
+                let tok :: ByteString
+                    tok = BS8.map Char.toLower (trimBs rawTok)
+                in  if BS8.null tok
+                        then Nothing
+                        else Just (tok, parseQuality params)
+
+    parseQuality :: [ByteString] -> Int
+    parseQuality []       = 1000
+    parseQuality (p : ps) =
+        let trimmed :: ByteString
+            trimmed = trimBs p
+        in  case BS8.break (== '=') trimmed of
+                (k, rest)
+                    | BS8.map Char.toLower (trimBs k) == "q" && not (BS8.null rest) ->
+                        parseQValue (trimBs (BS8.drop 1 rest))
+                    | otherwise ->
+                        parseQuality ps
+
+    -- 0.000〜1.000 を整数 0〜1000 へ変換する（不正値は 0 扱い）。
+    parseQValue :: ByteString -> Int
+    parseQValue val
+        | val `elem` ["1", "1.", "1.0", "1.00", "1.000"] = 1000
+        | val == "0" || val == "0."                      = 0
+        | BS8.isPrefixOf "0." val =
+            let frac :: String
+                frac = BS8.unpack (BS8.drop 2 val)
+            in  if not (null frac) && length frac <= 3 && all Char.isDigit frac
+                    then readMilli frac
+                    else 0
+        | otherwise = 0
+
+    readMilli :: String -> Int
+    readMilli digits =
+        let padded :: String
+            padded = take 3 (digits <> "000")
+        in  foldl' (\ acc ch -> acc * 10 + (Char.ord ch - Char.ord '0')) 0 padded
+
+    trimBs :: ByteString -> ByteString
+    trimBs = BS8.dropWhileEnd Char.isSpace . BS8.dropWhile Char.isSpace
+
 -- | Warp 開発・スタンドアロン運用時に静的アセット (@dist/web/@ 等) を配信するミドルウェア。
 -- @/api@ および @/api/...@ へのリクエストは一切介入せず内側の REST API アプリへ委譲する。
 -- パストラバーサルおよびシンボリックリンクによるルート外脱出を厳格に拒否し、
--- @ETag@ / @If-None-Match@ による @304 Not Modified@ 条件付き応答に対応する。
+-- @Accept-Encoding@ に応じた事前圧縮サイドカー (@.br@ / @.gz@) 配信、ハッシュ付きアセットの
+-- @immutable@ 長期キャッシュ、および @ETag@ / @If-None-Match@ による @304 Not Modified@ に対応する。
 staticFilesMiddleware :: OS.OsPath -> Wai.Middleware
 staticFilesMiddleware rootDir apiApp req respond
     | isApiPath (Wai.pathInfo req) = apiApp req respond
@@ -40,17 +208,38 @@ staticFilesMiddleware rootDir apiApp req respond
             Nothing ->
                 respond notFoundResponse
             Just filePath -> do
-                mEtag <- computeFileETag filePath
+                let mCombinedAcceptEnc :: Maybe ByteString
+                    mCombinedAcceptEnc =
+                        case [v | (k, v) <- Wai.requestHeaders req, k == Http.hAcceptEncoding] of
+                            []   -> Nothing
+                            vals -> Just (BS8.intercalate ", " vals)
+                (chosenEnc, servedPath, hasAnyCompressed) <-
+                    resolveNegotiatedVariant rootDir filePath mCombinedAcceptEnc
+                mMeta <- readFileMeta servedPath
                 let mime :: ByteString
                     mime = contentTypeForOsPath filePath
 
                     cacheControl :: ByteString
                     cacheControl = cacheControlForOsPath filePath
 
+                    mEtag :: Maybe ByteString
+                    mEtag = fmap (uncurry (formatWeakETagForEncoding chosenEnc)) mMeta
+
                     etagHeaders :: Http.ResponseHeaders
                     etagHeaders = case mEtag of
                         Just etag -> [("ETag", etag)]
                         Nothing   -> []
+
+                    encodingHeaders :: Http.ResponseHeaders
+                    encodingHeaders = case encodingHeaderValue chosenEnc of
+                        Just encVal -> [(Http.hContentEncoding, encVal)]
+                        Nothing     -> []
+
+                    varyHeaders :: Http.ResponseHeaders
+                    varyHeaders =
+                        [ (Http.hVary, "Accept-Encoding")
+                        | hasAnyCompressed || isPrecompressibleOsPath filePath
+                        ]
 
                     swScopeHeaders :: Http.ResponseHeaders
                     swScopeHeaders =
@@ -58,38 +247,90 @@ staticFilesMiddleware rootDir apiApp req respond
                             Right "sw.js" -> [("Service-Worker-Allowed", "/")]
                             _             -> []
 
-                    headers :: Http.ResponseHeaders
-                    headers =
+                    headLengthHeaders :: Http.ResponseHeaders
+                    headLengthHeaders = case mMeta of
+                        Just (sz, _) -> [(Http.hContentLength, BS8.pack (show sz))]
+                        Nothing      -> []
+
+                    baseHeaders :: Http.ResponseHeaders
+                    baseHeaders =
                         [ (Http.hContentType, mime)
                         , (Http.hCacheControl, cacheControl)
                         , ("X-Content-Type-Options", "nosniff")
-                        ] <> swScopeHeaders <> etagHeaders
+                        ] <> encodingHeaders <> varyHeaders <> swScopeHeaders <> etagHeaders
+
+                    notModifiedHeaders :: Http.ResponseHeaders
+                    notModifiedHeaders =
+                        (Http.hCacheControl, cacheControl) : encodingHeaders <> varyHeaders <> swScopeHeaders <> etagHeaders
 
                     isNotModified :: Bool
                     isNotModified = case (mEtag, lookup Http.hIfNoneMatch (Wai.requestHeaders req)) of
                         (Just etag, Just inm) -> matchesIfNoneMatch etag inm
                         _                     -> False
                 if isNotModified
-                    then respond (Wai.responseLBS Http.status304 ((Http.hCacheControl, cacheControl) : swScopeHeaders <> etagHeaders) "")
+                    then respond (Wai.responseLBS Http.status304 notModifiedHeaders "")
                     else if method == Http.methodHead
-                        then respond (Wai.responseLBS Http.status200 headers "")
+                        then respond (Wai.responseLBS Http.status200 (baseHeaders <> headLengthHeaders) "")
                         else do
                             -- Wai.responseFile は String ベースの FilePath のみ受け付けるため境界でデコードする
-                            eFilePath <- try (OS.decodeFS filePath) :: IO (Either IOException FilePath)
+                            eFilePath <- try (OS.decodeFS servedPath) :: IO (Either IOException FilePath)
                             case eFilePath of
                                 Left _        -> respond notFoundResponse
-                                Right rawPath -> respond (Wai.responseFile Http.status200 headers rawPath Nothing)
+                                Right rawPath -> respond (Wai.responseFile Http.status200 baseHeaders rawPath Nothing)
   where
-    computeFileETag :: OS.OsPath -> IO (Maybe ByteString)
-    computeFileETag path = do
+    readFileMeta :: OS.OsPath -> IO (Maybe (Integer, Integer))
+    readFileMeta path = do
         eMeta <- try ((,) <$> Dir.getFileSize path <*> Dir.getModificationTime path)
             :: IO (Either IOException (Integer, UTCTime))
         pure $ case eMeta of
             Left _            -> Nothing
-            Right (sz, mtime) ->
-                let micros :: Integer
-                    micros = floor (utcTimeToPOSIXSeconds mtime * 1000000)
-                in  Just (formatWeakETag sz micros)
+            Right (sz, mtime) -> Just (sz, floor (utcTimeToPOSIXSeconds mtime * 1000000))
+
+    resolveNegotiatedVariant ::
+           OS.OsPath
+        -> OS.OsPath
+        -> Maybe ByteString
+        -> IO (PrecompressedEncoding, OS.OsPath, Bool)
+    resolveNegotiatedVariant root basePath mAcceptEnc
+        | not (isPrecompressibleOsPath basePath) =
+            pure (EncodingIdentity, basePath, False)
+        | otherwise = do
+            mBrPath <- maybe (pure Nothing) (resolveSafeSidecar root basePath) (encodingSidecarSuffix EncodingBrotli)
+            mGzPath <- maybe (pure Nothing) (resolveSafeSidecar root basePath) (encodingSidecarSuffix EncodingGzip)
+            let hasBr :: Bool
+                hasBr = isJust mBrPath
+
+                hasGz :: Bool
+                hasGz = isJust mGzPath
+
+                chosen :: PrecompressedEncoding
+                chosen = negotiateAcceptEncoding hasBr hasGz mAcceptEnc
+            pure $ case (chosen, mBrPath, mGzPath) of
+                (EncodingBrotli, Just brP, _) -> (EncodingBrotli, brP, True)
+                (EncodingGzip, _, Just gzP)   -> (EncodingGzip, gzP, True)
+                _                             -> (EncodingIdentity, basePath, hasBr || hasGz)
+
+    resolveSafeSidecar :: OS.OsPath -> OS.OsPath -> String -> IO (Maybe OS.OsPath)
+    resolveSafeSidecar root basePath suffix = do
+        eRootCanon <- try (Dir.canonicalizePath root) :: IO (Either IOException OS.OsPath)
+        eSuffixOs  <- try (OS.encodeFS suffix) :: IO (Either IOException OS.OsPath)
+        case (eRootCanon, eSuffixOs) of
+            (Right rootCanon, Right suffixOs) -> do
+                let candidate :: OS.OsPath
+                    candidate = basePath <> suffixOs
+                exists <- Dir.doesFileExist candidate
+                if not exists
+                    then pure Nothing
+                    else do
+                        eCanon <- try (Dir.canonicalizePath candidate) :: IO (Either IOException OS.OsPath)
+                        case eCanon of
+                            Right canon
+                                | isContainedIn rootCanon canon && isSafeCanonicalTarget rootCanon canon ->
+                                    pure (Just canon)
+                            _ ->
+                                pure Nothing
+            _ -> pure Nothing
+
     method :: Http.Method
     method = Wai.requestMethod req
 
@@ -169,11 +410,6 @@ resolveStaticAssetPath rootDir rawSegments = do
         | all isSafeSegment segs && not (isSensitiveFileName (lastSegment segs)) = Just segs
         | otherwise                                                              = Nothing
 
-    lastSegment :: [Text] -> Text
-    lastSegment []       = ""
-    lastSegment [x]      = x
-    lastSegment (_ : xs) = lastSegment xs
-
     isSafeSegment :: Text -> Bool
     isSafeSegment seg =
         not (Txt.null seg)
@@ -184,69 +420,74 @@ resolveStaticAssetPath rootDir rawSegments = do
     isForbiddenChar ch =
         Char.isControl ch || ch == '/' || ch == '\\'
 
-    -- 防御的措置として、ドットファイルおよび CGI・SQLite・バックアップ系拡張子の静的配信を拒否する。
-    isSensitiveFileName :: Text -> Bool
-    isSensitiveFileName rawName =
-        let lowerName :: Text
-            lowerName = Txt.toLower rawName
-        in  Txt.isPrefixOf "." lowerName
-                || any (`Txt.isSuffixOf` lowerName) sensitiveFileSuffixes
+    -- WAI の pathInfo は Text セグメントで渡されるため、境界で OsPath へエンコードする
+    encodeSegment :: Text -> IO (Either IOException OS.OsPath)
+    encodeSegment seg = try (OS.encodeFS (Txt.unpack seg))
 
-    sensitiveFileSuffixes :: [Text]
-    sensitiveFileSuffixes =
-        [ ".cgi"
-        , ".sqlite"
-        , ".sqlite-wal"
-        , ".sqlite-shm"
-        , ".sqlite-journal"
-        , ".sqlite3"
-        , ".sqlite3-wal"
-        , ".sqlite3-shm"
-        , ".sqlite3-journal"
-        , ".db"
-        , ".db-wal"
-        , ".db-shm"
-        , ".db-journal"
-        , ".bak"
-        , ".swp"
-        ]
+lastSegment :: [Text] -> Text
+lastSegment []       = ""
+lastSegment [x]      = x
+lastSegment (_ : xs) = lastSegment xs
 
-    -- シンボリックリンク解決後の実ファイル名・相対ディレクトリにもドットファイルや機密拡張子が含まれないことを検証する。
-    isSafeCanonicalTarget :: OS.OsPath -> OS.OsPath -> Bool
-    isSafeCanonicalTarget base target =
-        let baseLen :: Int
-            baseLen = length (OS.splitDirectories base)
+-- 防御的措置として、ドットファイルおよび CGI・SQLite・バックアップ系拡張子の静的配信を拒否する。
+isSensitiveFileName :: Text -> Bool
+isSensitiveFileName rawName =
+    let lowerName :: Text
+        lowerName = Txt.toLower rawName
+    in  Txt.isPrefixOf "." lowerName
+            || any (`Txt.isSuffixOf` lowerName) sensitiveFileSuffixes
 
-            relParts :: [OS.OsPath]
-            relParts = drop baseLen (OS.splitDirectories target)
+sensitiveFileSuffixes :: [Text]
+sensitiveFileSuffixes =
+    [ ".cgi"
+    , ".sqlite"
+    , ".sqlite-wal"
+    , ".sqlite-shm"
+    , ".sqlite-journal"
+    , ".sqlite3"
+    , ".sqlite3-wal"
+    , ".sqlite3-shm"
+    , ".sqlite3-journal"
+    , ".db"
+    , ".db-wal"
+    , ".db-shm"
+    , ".db-journal"
+    , ".bak"
+    , ".swp"
+    ]
 
-            decodedParts :: Maybe [Text]
-            decodedParts = traverse decodePart relParts
-        in  case decodedParts of
-                Nothing    -> False
-                Just []    -> False
-                Just parts ->
-                    not (any (Txt.isPrefixOf ".") parts)
-                        && not (isSensitiveFileName (lastSegment parts))
+-- シンボリックリンク解決後の実ファイル名・相対ディレクトリにもドットファイルや機密拡張子が含まれないことを検証する。
+isSafeCanonicalTarget :: OS.OsPath -> OS.OsPath -> Bool
+isSafeCanonicalTarget base target =
+    let baseLen :: Int
+        baseLen = length (OS.splitDirectories base)
 
+        relParts :: [OS.OsPath]
+        relParts = drop baseLen (OS.splitDirectories target)
+
+        decodedParts :: Maybe [Text]
+        decodedParts = traverse decodePart relParts
+    in  case decodedParts of
+            Nothing    -> False
+            Just []    -> False
+            Just parts ->
+                not (any (Txt.isPrefixOf ".") parts)
+                    && not (isSensitiveFileName (lastSegment parts))
+  where
     decodePart :: OS.OsPath -> Maybe Text
     decodePart p = case OS.decodeUtf p of
         Left _  -> Nothing
         Right s -> Just (Txt.dropWhileEnd (\ ch -> ch == '/' || ch == '\\') (Txt.pack s))
 
-    -- WAI の pathInfo は Text セグメントで渡されるため、境界で OsPath へエンコードする
-    encodeSegment :: Text -> IO (Either IOException OS.OsPath)
-    encodeSegment seg = try (OS.encodeFS (Txt.unpack seg))
+isContainedIn :: OS.OsPath -> OS.OsPath -> Bool
+isContainedIn base target =
+    let baseParts :: [OS.OsPath]
+        baseParts = OS.splitDirectories base
 
-    isContainedIn :: OS.OsPath -> OS.OsPath -> Bool
-    isContainedIn base target =
-        let baseParts :: [OS.OsPath]
-            baseParts = OS.splitDirectories base
-
-            targetParts :: [OS.OsPath]
-            targetParts = OS.splitDirectories target
-        in  length targetParts > length baseParts
-                && take (length baseParts) targetParts == baseParts
+        targetParts :: [OS.OsPath]
+        targetParts = OS.splitDirectories target
+    in  length targetParts > length baseParts
+            && take (length baseParts) targetParts == baseParts
 
 -- | 静的ファイルの拡張子からブラウザ向けの安全な @Content-Type@ を判定する。
 -- WebAssembly ストリーミングコンパイル (@WebAssembly.instantiateStreaming@) に必須な @application/wasm@ を明示する。
@@ -271,24 +512,26 @@ contentTypeForOsPath path =
             _              -> "application/octet-stream"
 
 -- | 静的アセットに付与する @Cache-Control@ ヘッダ値を返す。
--- @sw.js@・HTML・Web App Manifest はブラウザの再検証を妨げないよう @no-cache@ とする。
--- 現行アセットはファイル名にコンテンツハッシュを含まないため、その他アセットも更新漏れ防止を優先し @no-cache@ を返す（オフライン高速起動は Service Worker のバージョン付きキャッシュが担う）。
+-- @sw.js@・HTML・Web App Manifest およびハッシュ非付与アセットは再検証漏れ防止のため @no-cache@ とし、
+-- 12 桁のコンテンツハッシュを含む JS / CSS / Wasm アセットへは長期イミュータブルキャッシュを付与する。
 cacheControlForOsPath :: OS.OsPath -> ByteString
-cacheControlForOsPath path =
-    case OS.decodeUtf (OS.takeFileName path) of
-        Right "sw.js" -> "no-cache"
-        _             -> case OS.decodeUtf (OS.takeExtension path) of
-            Right ext -> case Txt.toLower (Txt.pack ext) of
-                ".html"        -> "no-cache"
-                ".htm"         -> "no-cache"
-                ".webmanifest" -> "no-cache"
-                _              -> "no-cache"
-            Left _    -> "no-cache"
+cacheControlForOsPath path
+    | isContentHashedOsPath path = "public, max-age=31536000, immutable"
+    | otherwise                  = "no-cache"
 
 -- | ファイルサイズと更新日時 (マイクロ秒) から Weak @ETag@ ヘッダ値を生成する。
 formatWeakETag :: Integer -> Integer -> ByteString
-formatWeakETag fileSize mtimeMicros =
-    BS8.pack ("W/\"" <> show fileSize <> "-" <> show mtimeMicros <> "\"")
+formatWeakETag = formatWeakETagForEncoding EncodingIdentity
+
+-- | エンコーディング表現ごとに一意な Weak @ETag@ ヘッダ値を生成する（RFC 9110 §8.8.3.3 準拠）。
+formatWeakETagForEncoding :: PrecompressedEncoding -> Integer -> Integer -> ByteString
+formatWeakETagForEncoding enc fileSize mtimeMicros =
+    let suffix :: String
+        suffix = case enc of
+            EncodingIdentity -> ""
+            EncodingGzip     -> "-gzip"
+            EncodingBrotli   -> "-br"
+    in  BS8.pack ("W/\"" <> show fileSize <> "-" <> show mtimeMicros <> suffix <> "\"")
 
 -- | @If-None-Match@ ヘッダ値が指定した @ETag@ と一致するかを RFC 9110 の弱比較で判定する。
 matchesIfNoneMatch :: ByteString -> ByteString -> Bool

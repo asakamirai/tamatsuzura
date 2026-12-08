@@ -854,3 +854,251 @@ describe("M38: build/deploy metadata injection and SW deploy cache invalidation"
     assert.equal(shownWorkers[0].worker, waitingWorker);
   });
 });
+
+describe("M55 Phase 2: SW per-file hash diff precaching and hashed setup.sh / .htaccess delivery", () => {
+  it("reuses unchanged 12-hex hashed Wasm/JS assets from prior shell caches, fetches only changed hashed CSS, and always revalidates mutable entrypoints", async () => {
+    const scope = "https://example.com/editor/";
+    const listeners = new Map();
+    const cacheMap = new Map();
+    const fetchCalls = [];
+
+    const getOrCreateCache = (name) => {
+      if (!cacheMap.has(name)) {
+        cacheMap.set(name, new Map());
+      }
+      const entries = cacheMap.get(name);
+      return {
+        match: async (reqOrKey) => {
+          const key = typeof reqOrKey === "string" ? reqOrKey : reqOrKey.url;
+          return entries.get(key) || undefined;
+        },
+        put: async (reqOrKey, res) => {
+          const key = typeof reqOrKey === "string" ? reqOrKey : reqOrKey.url;
+          entries.set(key, res);
+        },
+      };
+    };
+
+    // Seed prior release cache (same /editor/ scope) + another app on the same origin (/other/)
+    const prevCache = getOrCreateCache("tamatsuzura-shell-oldver123456-/editor@2026-12-08T00:00:00Z");
+    await prevCache.put(
+      "https://example.com/editor/tamatsuzura-client.a842dcb1004a.wasm",
+      makeFakeResponse({ status: 200, headers: { "content-type": "application/wasm" }, body: "CACHED_WASM" })
+    );
+    await prevCache.put(
+      "https://example.com/editor/editor-bridge.e5a936620b7b.js",
+      makeFakeResponse({ status: 200, headers: { "content-type": "text/javascript" }, body: "CACHED_EDITOR" })
+    );
+    await prevCache.put(
+      "https://example.com/editor/index.html",
+      makeFakeResponse({ status: 200, headers: { "content-type": "text/html" }, body: "STALE_HTML" })
+    );
+    const siblingAppCache = getOrCreateCache("tamatsuzura-shell-otherver9999-/other@2026-12-08T00:00:00Z");
+    await siblingAppCache.put(
+      "https://example.com/other/styles.111122223333.css",
+      makeFakeResponse({ status: 200, headers: { "content-type": "text/css" }, body: "OTHER_APP_CSS" })
+    );
+
+    const nextAssets = [
+      "./",
+      "./index.html",
+      "./manifest.webmanifest",
+      "./tamatsuzura-client.a842dcb1004a.wasm",
+      "./editor-bridge.e5a936620b7b.js",
+      "./styles.111122223333.css",
+    ];
+    const swCode = SW_TEMPLATE
+      .replace('"__TAMATSUZURA_CACHE_VERSION__"', JSON.stringify("newver654321"))
+      .replace("__TAMATSUZURA_APP_SHELL_ASSETS__", JSON.stringify(nextAssets))
+      .replace('const DEPLOY_BASE_PATH = "";', 'const DEPLOY_BASE_PATH = "/editor";');
+
+    const context = vm.createContext({
+      self: {
+        location: { origin: "https://example.com", href: scope },
+        registration: { scope },
+        clients: { claim: async () => {} },
+        skipWaiting: () => {},
+        addEventListener: (type, fn) => listeners.set(type, fn),
+      },
+      URL,
+      caches: {
+        open: async (name) => getOrCreateCache(name),
+        keys: async () => Array.from(cacheMap.keys()),
+        delete: async (name) => cacheMap.delete(name),
+      },
+      fetch: async (url, init = {}) => {
+        fetchCalls.push({ url, cache: init.cache || "default" });
+        return makeFakeResponse({
+          status: 200,
+          headers: { "content-type": url.endsWith(".html") || url.endsWith("/") ? "text/html" : "text/css" },
+          body: `FRESH:${url}`,
+        });
+      },
+    });
+    vm.runInContext(swCode, context);
+
+    // Run install
+    let installWait = null;
+    listeners.get("install")({ waitUntil: (p) => { installWait = p; } });
+    await installWait;
+
+    const fetchedUrls = fetchCalls.map((c) => c.url).sort();
+    assert.deepEqual(fetchedUrls, [
+      "https://example.com/editor/",
+      "https://example.com/editor/index.html",
+      "https://example.com/editor/manifest.webmanifest",
+      "https://example.com/editor/styles.111122223333.css",
+    ]);
+
+    // Unchanged hashed Wasm & editor-bridge were carried forward with 0 network requests
+    const newCacheName = "tamatsuzura-shell-newver654321-/editor";
+    const newEntries = cacheMap.get(newCacheName);
+    assert.equal(newEntries.get("https://example.com/editor/tamatsuzura-client.a842dcb1004a.wasm").body, "CACHED_WASM");
+    assert.equal(newEntries.get("https://example.com/editor/editor-bridge.e5a936620b7b.js").body, "CACHED_EDITOR");
+    // Sibling /other/ cache entry did NOT cross-contaminate /editor/styles.111122223333.css
+    assert.equal(
+      newEntries.get("https://example.com/editor/styles.111122223333.css").body,
+      "FRESH:https://example.com/editor/styles.111122223333.css"
+    );
+    // Mutable entrypoints used cache: "no-cache" while newly hashed CSS used "default"
+    const callByUrl = new Map(fetchCalls.map((c) => [c.url, c.cache]));
+    assert.equal(callByUrl.get("https://example.com/editor/index.html"), "no-cache");
+    assert.equal(callByUrl.get("https://example.com/editor/manifest.webmanifest"), "no-cache");
+    assert.equal(callByUrl.get("https://example.com/editor/styles.111122223333.css"), "default");
+
+    // Navigate request resolves freshly cached index.html under canonical scope URL
+    let navPromise = null;
+    listeners.get("fetch")({
+      request: { url: "https://example.com/editor/documents/doc-abc", method: "GET", mode: "navigate" },
+      respondWith: (p) => { navPromise = Promise.resolve(p); },
+    });
+    const navRes = await navPromise;
+    assert.equal(navRes.body, "FRESH:https://example.com/editor/index.html");
+  });
+
+  it("deploy_assets/setup.sh handles hashed assets, .br/.gz sidecars, .htaccess compression/immutable rules, --dry-run, and stale cleanup", () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "tt-m55-setup-"));
+    try {
+      const bundleDir = path.join(tmpBase, "bundle");
+      const internalDir = path.join(tmpBase, "internal");
+      const publicDir = path.join(tmpBase, "public");
+      fs.mkdirSync(path.join(bundleDir, "dist/server"), { recursive: true });
+      fs.mkdirSync(path.join(bundleDir, "dist/web/icons"), { recursive: true });
+      fs.mkdirSync(path.join(bundleDir, "templates"), { recursive: true });
+
+      fs.copyFileSync(path.join(REPO_ROOT, "deploy_assets/setup.sh"), path.join(bundleDir, "setup.sh"));
+      fs.chmodSync(path.join(bundleDir, "setup.sh"), 0o755);
+      for (const tpl of ["api.cgi.in", "admin-wrapper.sh.in", "htaccess.in"]) {
+        fs.copyFileSync(
+          path.join(REPO_ROOT, "deploy_assets/templates", tpl),
+          path.join(bundleDir, "templates", tpl)
+        );
+      }
+      fs.writeFileSync(path.join(bundleDir, "dist/server/tamatsuzura-cgi"), "#!/bin/sh\n", { mode: 0o755 });
+      fs.writeFileSync(path.join(bundleDir, "dist/server/tamatsuzura-admin"), "#!/bin/sh\n", { mode: 0o755 });
+
+      const writeReleaseBundle = (cssHash, jsHash, wasmHash) => {
+        const webDir = path.join(bundleDir, "dist/web");
+        fs.rmSync(webDir, { recursive: true, force: true });
+        fs.mkdirSync(path.join(webDir, "icons"), { recursive: true });
+        const html = fs
+          .readFileSync(path.join(WEB_DIR, "index.html"), "utf8")
+          .replace('href="/styles.css"', `href="/styles.${cssHash}.css"`)
+          .replace('src="/index.js"', `src="/index.${jsHash}.js"`);
+        fs.writeFileSync(path.join(webDir, "index.html"), html, "utf8");
+        fs.copyFileSync(path.join(WEB_DIR, "sw.js"), path.join(webDir, "sw.js"));
+        for (const f of [
+          `styles.${cssHash}.css`,
+          `styles.${cssHash}.css.br`,
+          `styles.${cssHash}.css.gz`,
+          `index.${jsHash}.js`,
+          `index.${jsHash}.js.br`,
+          `index.${jsHash}.js.gz`,
+          `tamatsuzura-client.${wasmHash}.wasm`,
+          `tamatsuzura-client.${wasmHash}.wasm.br`,
+          `tamatsuzura-client.${wasmHash}.wasm.gz`,
+        ]) {
+          fs.writeFileSync(path.join(webDir, f), "asset-bytes", "utf8");
+        }
+      };
+
+      fs.writeFileSync(
+        path.join(bundleDir, "deploy.conf"),
+        [
+          `INTERNAL_DIR="${internalDir}"`,
+          `PUBLIC_DIR="${publicDir}"`,
+          'PUBLIC_URL_PATH="/editor"',
+          'PUBLIC_ORIGIN="https://example.com"',
+          "USE_HTTPS=true",
+          "ALLOW_REGISTRATION=false",
+          'COOKIE_NAME="tamatsuzura_session"',
+          "SESSION_TTL_SECONDS=604800",
+          "DB_BUSY_TIMEOUT_MS=5000",
+          "TRUST_PROXY_HEADERS=false",
+        ].join("\n") + "\n",
+        "utf8"
+      );
+
+      // Release 1: --dry-run succeeds and writes nothing
+      writeReleaseBundle("aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc");
+      const dryRes = spawnSync("bash", [path.join(bundleDir, "setup.sh"), "--dry-run"], {
+        cwd: bundleDir,
+        encoding: "utf8",
+      });
+      assert.equal(dryRes.status, 0, dryRes.stderr);
+      assert.equal(fs.existsSync(publicDir), false);
+
+      // Release 1: real install expands PUBLIC_URL_PATH on hashed CSS/JS and generates hardened .htaccess
+      const rel1 = spawnSync("bash", [path.join(bundleDir, "setup.sh")], {
+        cwd: bundleDir,
+        encoding: "utf8",
+      });
+      assert.equal(rel1.status, 0, rel1.stderr);
+      const html1 = fs.readFileSync(path.join(publicDir, "index.html"), "utf8");
+      assert.ok(html1.includes('href="/editor/styles.aaaaaaaaaaaa.css"'));
+      assert.ok(html1.includes('src="/editor/index.bbbbbbbbbbbb.js"'));
+      assert.ok(fs.existsSync(path.join(publicDir, "tamatsuzura-client.cccccccccccc.wasm.br")));
+      assert.ok(fs.existsSync(path.join(publicDir, "tamatsuzura-client.cccccccccccc.wasm.gz")));
+
+      const ht = fs.readFileSync(path.join(publicDir, ".htaccess"), "utf8");
+      assert.match(ht, /<IfModule mod_headers\.c>\s+RewriteRule "\\\.\(\?:br\|gz\)\$" "-" \[E=no-gzip:1,E=no-brotli:1,L\]/);
+      assert.match(ht, /RewriteCond %\{REQUEST_FILENAME\}\.br -f/);
+      assert.match(ht, /RewriteCond %\{REQUEST_FILENAME\}\.gz -f/);
+      assert.match(ht, /RewriteRule "\^\(\.\+\\\.\(\?:wasm\|m\?js\|css\|svg\|webmanifest\)\)\$" "\/editor\/\$1\.br" \[L\]/);
+      assert.match(ht, /RewriteRule "\^\(\.\+\\\.\(\?:wasm\|m\?js\|css\|svg\|webmanifest\)\)\$" "\/editor\/\$1\.gz" \[L\]/);
+      assert.match(ht, /RemoveEncoding \.br \.gz/);
+      assert.match(ht, /RemoveLanguage \.br/);
+      assert.match(ht, /ForceType application\/wasm/);
+      assert.match(ht, /Header set Content-Encoding "br"/);
+      assert.match(ht, /Header set Content-Encoding "gzip"/);
+      assert.match(ht, /Header merge Vary "Accept-Encoding"/);
+      assert.match(ht, /Header set Cache-Control "public, max-age=31536000, immutable"/);
+      const htDirectives = ht
+        .split("\n")
+        .filter((line) => !/^\s*#/.test(line))
+        .join("\n");
+      assert.doesNotMatch(htDirectives, /^\s*(Options|Require)\b/m);
+      assert.doesNotMatch(htDirectives, /\bMultiViews\b/);
+
+      // Release 2: new hashes clean up old hashed files AND old .br/.gz sidecars via .tamatsuzura-assets.manifest
+      writeReleaseBundle("111111111111", "222222222222", "333333333333");
+      const rel2 = spawnSync("bash", [path.join(bundleDir, "setup.sh")], {
+        cwd: bundleDir,
+        encoding: "utf8",
+      });
+      assert.equal(rel2.status, 0, rel2.stderr);
+      assert.equal(fs.existsSync(path.join(publicDir, "styles.aaaaaaaaaaaa.css")), false);
+      assert.equal(fs.existsSync(path.join(publicDir, "styles.aaaaaaaaaaaa.css.br")), false);
+      assert.equal(fs.existsSync(path.join(publicDir, "tamatsuzura-client.cccccccccccc.wasm.gz")), false);
+      assert.ok(fs.existsSync(path.join(publicDir, "styles.111111111111.css.br")));
+      assert.ok(fs.existsSync(path.join(publicDir, "tamatsuzura-client.333333333333.wasm.br")));
+      assert.ok(fs.existsSync(path.join(publicDir, ".htaccess")));
+      assert.ok(fs.existsSync(path.join(publicDir, "api.cgi")));
+      const html2 = fs.readFileSync(path.join(publicDir, "index.html"), "utf8");
+      assert.ok(html2.includes('href="/editor/styles.111111111111.css"'));
+      assert.ok(html2.includes('src="/editor/index.222222222222.js"'));
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+});

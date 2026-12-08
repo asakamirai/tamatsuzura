@@ -28,7 +28,7 @@ M0〜M54 完了済み。現在は **M55: フロントエンド配信最適化（
 **M55: フロントエンド配信最適化（事前圧縮・ハッシュキャッシュバスティング）と Wasm 起動・復旧体験改善**
 
 - [x] Phase 1: ビルドパイプラインの minify・コンテンツハッシュ・事前圧縮（`.br`/`.gz`）・Wasm サイズ最適化
-- [ ] Phase 2: Warp / Apache 事前圧縮＆`immutable` 配信と `sw.js` 差分キャッシュ更新・`setup.sh --dry-run` 検証
+- [x] Phase 2: Warp / Apache 事前圧縮＆`immutable` 配信と `sw.js` 差分キャッシュ更新・`setup.sh --dry-run` 検証
 - [ ] Phase 3: Wasm 起動進捗・タイムアウト・メモリ削減・起動／クラッシュ自己復旧 UI・診断キャッシュ再構築
 - [ ] Phase 4: 実稼働 API・Playwright E2E 配信＆復旧検証・ドキュメント同期・完了アーカイブ (`M55.md`)
 
