@@ -86,3 +86,45 @@ M56 で大規模ファイルを責務別の非循環モジュール群へ分割�
   - 公開ファサード `App.hs` / `View.hs` を維持しつつ、`client-core` の内部 `other-modules` として状態・アクション・純粋ロジック層（`State.hs`, `State/Helpers.hs`, `Action.hs`, `Logic.hs`）、ドメイン更新層（`Update/{Core,PrefsSync,Nav,Auth,Display,Documents,Editor,Revisions,BackupExport,OfflineSync}.hs`）、およびビュー層（`View/{Common,Chrome,List,Diff,Editor,Modals}.hs`, `View/Modals/Tools.hs`）へ非循環に分割しています。
 - **Haskell サーバストレージ (`src/server/src/TamaTsuzura/Server/`)**:
   - `Storage/IpCidr.hs`（純粋な IPv4/IPv6/RFC 5952 正規化・CIDR・信頼プロキシ判定）、`Storage/RateLimit.hs`（SQLite ブルートフォース／バースト制限）、`Storage/Auth.hs`（ユーザー・セッション CRUD＋再エクスポート）、`Storage/Schema.hs`（スキーマ初期化・共通トランザクションラッパ `runImmediateTx`/`runReadTx`）、`Storage.hs`（文書 CRUD・楽観リトライ共通化）、および既存の `Storage/{Revision,Preferences,FileMode,Types}.hs` へ責務分離しています。
+
+---
+
+## 6. GitHub Actions CI パイプライン
+
+`.github/workflows/ci.yml` は `main` ブランチへの `push`・`pull_request` および手動実行 (`workflow_dispatch`) ごとに、既存スクリプト群（`scripts/*`）を単一ソースとして呼び出す 5 ジョブ構成の自動検証を実行します。
+
+- **セキュリティ・再現性ポリシー**:
+  - ワークフロー権限は最小限の `permissions: { contents: read }` のみとし、すべての `actions/checkout` で `persist-credentials: false` を設定します。
+  - 利用する外部アクションはすべて 40 桁コミット SHA で固定し、Node.js (`20.20.2`) はバージョンを、Stack (`3.11.1`)・HLint (`3.8`)・スタンドアロン `pnpm` (`12.21.0`)・`ghc-wasm-meta`（GHC 9.12、コミット固定）はバージョンおよび SHA-256 チェックサムを `docker/Dockerfile` と完全同期します。
+  - `main` 以外のブランチ／PR では `concurrency` により旧実行を自動キャンセルし、全ジョブへ `timeout-minutes` を設定しています。
+
+| ジョブ | 依存 | 主な実行内容・使用スクリプト | キャッシュ・成果物・ガード |
+| --- | --- | --- | --- |
+| `js-unit-tests` | なし | `pnpm --dir src/client/web install --frozen-lockfile --prefer-offline` → `pnpm --dir src/client/web test` | `~/.pnpm-store` キャッシュ（`pnpm_config_store_dir`） |
+| `native-check` | なし | `SKIP_WASM=1 USE_DOCKER=0 scripts/build.sh` → `USE_DOCKER=0 scripts/test.sh` → `USE_DOCKER=0 scripts/lint.sh` → Warp バイナリ退避 → `STACK_WORK=.stack-work-release USE_DOCKER=0 scripts/build-server.sh` | Stack/HLint バイナリ・`~/.stack`・`.stack-work`／`.stack-work-release` キャッシュ、成果物 `cgi-server-bins` / `warp-server-bin` |
+| `wasm-client` | なし | `USE_DOCKER=0 WASM_OPT=1 scripts/build-client.sh`（`wasm-opt -Oz`・`esbuild`・ハッシュ・事前圧縮 br11/gz9・Wasm import/export 検証） | `~/.ghc-wasm`・`dist-newstyle`・`~/.pnpm-store` キャッシュ、`$GITHUB_STEP_SUMMARY` サイズ表出力、Wasm 上限ガード（raw 16 MiB / Brotli 2.5 MiB）、成果物 `dist-web` |
+| `live-api-and-e2e` | `native-check`, `wasm-client` | ローカル Warp サーバ（`TAMATSUZURA_COOKIE_SECURE=never`）を**別々の新規 SQLite DB** で起動し `scripts/test-live-api.sh` と `USE_DOCKER=0 scripts/test-live-e2e.sh` を順に実行（IP 登録レート制限の干渉を防止） | `~/.cache/ms-playwright` キャッシュ、失敗時に Warp サーバログ末尾をステップログ出力し、Playwright 失敗アーティファクト（`playwright-failure-artifacts`）をアップロード |
+| `deploy-bundle` | `native-check`, `wasm-client` | `scripts/package-deploy.sh` で `dist/tamatsuzura-deploy.tar.gz` を生成し、一時ディレクトリへ展開・`deploy.conf` 非同梱確認・`deploy.conf.example` から仮設定を生成してサブディレクトリ（`/editor`）およびオリジンルート（`""`）双方で `./setup.sh --dry-run` を検証 | 一時展開ディレクトリを `trap` で自動掃除 |
+
+### ローカルでの CI 再現手順
+
+ローカル環境では以下のコマンドで各 CI ジョブと同一の検証を再現できます（Docker 経由にする場合は `USE_DOCKER=1` を指定してください。実稼働 API / Playwright E2E の詳細は [LIVE_TESTS.md](./LIVE_TESTS.md) を参照）。
+
+```bash
+# 1. Native ビルド・Haskell/JS 全単体テスト・HLint（+ Wasm 開発ビルド）
+scripts/check.sh
+
+# 2. 本番 Wasm ビルド（wasm-opt -Oz + br11/gz9 事前圧縮 + import/export 検証）
+scripts/build-client.sh
+
+# 3. サーバ CGI/Admin ビルド + デプロイバンドル生成
+scripts/build-server.sh
+scripts/package-deploy.sh
+
+# 4. ローカル Warp 起動での Live API / Playwright E2E（別々の新規 SQLite DB で実行）
+TAMATSUZURA_COOKIE_SECURE=never stack exec tamatsuzura-server -- \
+  --host 127.0.0.1 --port 18570 --db-path /tmp/tt-ci-api.sqlite3 --static-dir dist/web
+scripts/test-live-api.sh http://127.0.0.1:18570
+# （Warp を新規 DB /tmp/tt-ci-e2e.sqlite3 で再起動後）
+scripts/test-live-e2e.sh http://127.0.0.1:18570
+```

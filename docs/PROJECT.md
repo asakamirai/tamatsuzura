@@ -10,22 +10,19 @@
 
 ## 現在地
 
-M0〜M56 完了済み。現在は **M57: GitHub Actions CI ワークフロー整備と自動検証パイプライン構築** を進行中。
+計画済みの全マイルストーン（**M0〜M57・全 58 件**）が完了・アーカイブ済み。
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
 | --- | --- | --- | --- |
-| M0〜M56 | 基盤・MVP・認証・差分・拡張・PWA・性能・セキュリティ・コンパクト UI・マクロ・パスワード表示切替・品質修正＆印刷対応・執筆統計＆形式変換コピー・ライブアウトライン＆折りたたみ＆不可視文字・執筆表示カスタマイズ＆Zen＆分割ペイン強化・縦書きプレビュー＆縦書き HTML 出力・文書クイックスイッチャー＆拡張コマンドパレット・ピン留め＆フォルダ階層ツリー＆文書複製・JSON バックアップ復元＆フォルダ階層 ZIP 一括出力・保存前差分確認＆インライン差分＆Side-by-Side 比較・ユーザー設定／ショートカット／マクロ／カーソル位置のマルチ端末サーバ同期・フロントエンド事前圧縮＆ハッシュキャッシュバスティング＆Wasm 起動・復旧体験改善・クライアント／CSS／サーバストレージのモジュール分割リファクタリング（全 57 件） | **完了** | [完了履歴一覧](./project/history/README.md) |
-| M57 | GitHub Actions CI ワークフロー整備と自動検証パイプライン構築 | 進行中 | - |
+| M0〜M57 | 基盤・MVP・認証・差分・拡張・PWA・性能・セキュリティ・コンパクト UI・マクロ・パスワード表示切替・品質修正＆印刷対応・執筆統計＆形式変換コピー・ライブアウトライン＆折りたたみ＆不可視文字・執筆表示カスタマイズ＆Zen＆分割ペイン強化・縦書きプレビュー＆縦書き HTML 出力・文書クイックスイッチャー＆拡張コマンドパレット・ピン留め＆フォルダ階層ツリー＆文書複製・JSON バックアップ復元＆フォルダ階層 ZIP 一括出力・保存前差分確認＆インライン差分＆Side-by-Side 比較・ユーザー設定／ショートカット／マクロ／カーソル位置のマルチ端末サーバ同期・フロントエンド事前圧縮＆ハッシュキャッシュバスティング＆Wasm 起動・復旧体験改善・クライアント／CSS／サーバストレージのモジュール分割リファクタリング・GitHub Actions CI ワークフロー整備（全 58 件） | **完了** | [完了履歴一覧](./project/history/README.md) |
 
-※ 詳細な目的・完了条件は [project/milestones.md](./project/milestones.md) を参照してください。
+※ 各マイルストーンの詳細は [project/milestones.md](./project/milestones.md) を参照してください。
 
 ---
 
 ## 次のタスク
 
-**M57: GitHub Actions CI ワークフロー整備と自動検証パイプライン構築**
+現在進行中のマイルストーンはありません（M0〜M57 完了済み）。
+新たな機能追加・改善に着手する際は [project/backlog.md](./project/backlog.md) を確認のうえ、`add-milestone` スキルで新規マイルストーンを定義してください。
 
-- [x] Phase 1: `.github/workflows/ci.yml` の構築（Native / JS / Wasm＋サイズ監視 / Live API＋Playwright E2E / デプロイバンドル＋`setup.sh --dry-run`）と構文・ローカル互換検証
-- [ ] Phase 2: `docs/DEV.md`・`docs/project/backlog.md`・`docs/project/history/M57.md`・`docs/PROJECT.md` の同期更新と完了アーカイブ
-
-※ 先送り課題は [project/backlog.md](./project/backlog.md)、完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md) を参照。
+※ 完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md)、実稼働テスト手順は [LIVE_TESTS.md](./LIVE_TESTS.md) を参照。
