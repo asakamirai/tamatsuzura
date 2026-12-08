@@ -416,10 +416,14 @@ test.describe('MT-44: Standard Keyboard Shortcuts on Desktop & Narrow Viewports 
       await page.keyboard.press('Escape');
       await expect(helpModal).toBeHidden();
 
-      // Return to list (PaneList) on narrow viewport: hidden editor shell must NOT trigger command palette or preview toggle
+      // Return to list (PaneList) on narrow viewport:
+      // M50 enables Command Palette on any authenticated screen including mobile PaneList,
+      // while editor-only preview toggle (Ctrl+Alt+P) remains guarded when editor shell is hidden.
       await page.locator('.tt-editor-toolbar').getByRole('button', { name: '一覧へ' }).click();
       await expect(page.locator('.tt-pane-list')).toBeVisible();
       await page.keyboard.press('Control+Shift+KeyP');
+      await expect(page.locator('.tt-command-palette')).toBeVisible();
+      await page.keyboard.press('Escape');
       await expect(page.locator('.tt-command-palette')).toBeHidden();
       await page.keyboard.press('Control+Alt+KeyP');
       await expect(page.locator('.tt-workspace-preview')).toHaveCount(0);

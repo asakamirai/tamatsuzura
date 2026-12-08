@@ -188,7 +188,7 @@ test.describe('MT-5 / MT-6 / MT-7 / MT-10 / MT-14 / MT-23 / MT-31: Drafts, Trans
 
       // Command palette execution for fullwidth->halfwidth
       await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'コマンド' }).click();
-      await page.getByPlaceholder('コマンド名・拡張機能名で絞り込み...').fill('全角');
+      await page.locator('#tt-command-palette-input').fill('全角');
       await page.locator('.tt-modal-card').getByRole('button', { name: /全角英数を半角へ統一/ }).click();
       await expect(page.locator('.tt-toast')).toContainText('全角英数字を半角へ統一しました');
 
