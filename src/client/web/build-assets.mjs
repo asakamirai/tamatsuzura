@@ -313,7 +313,7 @@ export async function buildWebAssets({
       Buffer.from(editorBuild.outputFiles[0].contents)
     );
 
-    // 3d. CSS bundle (supports future M56 @import modularization seamlessly)
+    // 3d. CSS bundle (resolves styles/*.css @import modules in exact cascade order)
     const cssBuild = await esbuild.build({
       entryPoints: [path.join(webSrcDir, "styles.css")],
       bundle: true,
@@ -348,17 +348,35 @@ export async function buildWebAssets({
       await minifyJsModule(rawMessages, "messages.js")
     );
 
-    // 3f. browser-bridge.js (imports ./zip-writer.js)
-    const rawBrowserBridge = await fs.readFile(path.join(webSrcDir, "browser-bridge.js"), "utf8");
+    // 3f. browser-bridge.js (bundles ./bridge/*.js modules while keeping ./zip-writer.js external for hashing)
+    const externalZipWriterPlugin = {
+      name: "external-zip-writer",
+      setup(build) {
+        build.onResolve({ filter: /(?:^|\/)zip-writer\.js$/ }, () => ({
+          path: "./zip-writer.js",
+          external: true,
+        }));
+      },
+    };
+    const bridgeBuild = await esbuild.build({
+      entryPoints: [path.join(webSrcDir, "browser-bridge.js")],
+      bundle: true,
+      format: "esm",
+      minify: true,
+      target: "es2020",
+      plugins: [externalZipWriterPlugin],
+      write: false,
+    });
+    if (!bridgeBuild.outputFiles || bridgeBuild.outputFiles.length === 0) {
+      throw new Error("esbuild produced no output for browser-bridge.js");
+    }
+    const bundledBrowserBridge = Buffer.from(bridgeBuild.outputFiles[0].contents).toString("utf8");
     const rewrittenBrowserBridge = rewriteExactReplacements(
-      rawBrowserBridge,
+      bundledBrowserBridge,
       [["./zip-writer.js", `./${hashedZipWriter}`]],
       "browser-bridge.js"
     );
-    const hashedBrowserBridge = await emitHashed(
-      "browser-bridge.js",
-      await minifyJsModule(rewrittenBrowserBridge, "browser-bridge.js")
-    );
+    const hashedBrowserBridge = await emitHashed("browser-bridge.js", rewrittenBrowserBridge);
 
     // 3g. index.js (imports all hashed JS modules and fetches hashed Wasm binary)
     const rawIndexJs = await fs.readFile(path.join(webSrcDir, "index.js"), "utf8");

@@ -163,12 +163,14 @@ describe("M55 build-assets pipeline helpers", () => {
       await fs.writeFile(path.join(wasmStageDir, "ghc_wasm_jsffi.js"), "export default function () { return {}; }\n".repeat(4));
 
       // Lightweight stub esbuild so this unit test runs cleanly even without node_modules on host
+      const buildCalls = [];
       const stubEsbuild = {
         async transform(code) {
           return { code: code.replace(/\/\*[\s\S]*?\*\//g, "").trim() };
         },
-        async build({ entryPoints }) {
-          const content = await fs.readFile(entryPoints[0], "utf8");
+        async build(opts) {
+          buildCalls.push(opts);
+          const content = await fs.readFile(opts.entryPoints[0], "utf8");
           return {
             outputFiles: [{ contents: Buffer.from(content.replace(/\/\*[\s\S]*?\*\//g, "").trim(), "utf8") }],
           };
@@ -185,6 +187,23 @@ describe("M55 build-assets pipeline helpers", () => {
         maxCompression: false,
         esbuild: stubEsbuild,
       });
+
+      const bridgeBuildCall = buildCalls.find((c) => c.entryPoints[0].endsWith("browser-bridge.js"));
+      assert.ok(bridgeBuildCall, "browser-bridge.js must be bundled via esbuild.build()");
+      assert.equal(bridgeBuildCall.bundle, true);
+      assert.ok(Array.isArray(bridgeBuildCall.plugins) && bridgeBuildCall.plugins.length > 0);
+      // Verify the external-zip-writer plugin externalizes both ./zip-writer.js and ../zip-writer.js
+      let capturedResolver = null;
+      bridgeBuildCall.plugins[0].setup({
+        onResolve(opts, cb) {
+          capturedResolver = { opts, cb };
+        },
+      });
+      assert.ok(capturedResolver, "external-zip-writer plugin must register onResolve");
+      assert.ok(capturedResolver.opts.filter.test("./zip-writer.js"));
+      assert.ok(capturedResolver.opts.filter.test("../zip-writer.js"));
+      assert.equal(capturedResolver.opts.filter.test("./not-zip-writer.js"), false);
+      assert.deepEqual(capturedResolver.cb(), { path: "./zip-writer.js", external: true });
 
       // Stale files, symlinks, and obsolete subdirectories purged
       await assert.rejects(() => fs.access(path.join(distDir, "styles.000000000000.css")));

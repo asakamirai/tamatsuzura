@@ -1,0 +1,561 @@
+// CodeMirror 6 language, folding, invisibles, stats, search query, auto-close brackets, and keymap extensions.
+
+import { Annotation, Prec } from "@codemirror/state";
+import { Decoration, EditorView, ViewPlugin, WidgetType, keymap } from "@codemirror/view";
+import { defaultKeymap, historyKeymap, redo, undo } from "@codemirror/commands";
+import {
+  HighlightStyle,
+  LanguageDescription,
+  LanguageSupport,
+  StreamLanguage,
+  codeFolding,
+  foldGutter,
+  foldService,
+} from "@codemirror/language";
+import { tags } from "@lezer/highlight";
+import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
+import { SearchQuery, searchKeymap } from "@codemirror/search";
+import { buildCodeLanguageDescriptions } from "../code-languages.js";
+import {
+  MAX_INVISIBLE_DECORATIONS,
+  buildMarkdownFoldIndex,
+  collectInvisibleRangesForLine,
+  computeMarkdownFoldRange,
+} from "../editor-extensions.js";
+import { shouldExcludeBuiltInBinding } from "../shortcut-keymap.js";
+import { countCodePointsFromIter } from "../macro-engine.js";
+
+const CODE_LANGUAGES = buildCodeLanguageDescriptions(
+  StreamLanguage,
+  LanguageDescription,
+  LanguageSupport
+);
+
+function buildMarkdownLanguageExt(format) {
+  return format === "markdown"
+    ? markdown({ base: markdownLanguage, codeLanguages: CODE_LANGUAGES })
+    : [];
+}
+
+const autoCloseAnnotation = Annotation.define();
+const macroReplayAnnotation = Annotation.define();
+
+const MAX_MATCH_COUNT_SCAN = 10000;
+const BODY_SYNC_DEBOUNCE_MS = 180;
+const CURSOR_POS_EMIT_DEBOUNCE_MS = 250;
+
+function clampUtf16Offset(doc, rawOffset) {
+  const len = doc.length;
+  const num = Number(rawOffset);
+  if (!Number.isFinite(num) || num <= 0) {
+    return 0;
+  }
+  const clamped = Math.min(len, Math.round(num));
+  if (clamped > 0 && clamped < len) {
+    const pair = doc.sliceString(clamped - 1, clamped + 1);
+    if (pair.length === 2) {
+      const c0 = pair.charCodeAt(0);
+      const c1 = pair.charCodeAt(1);
+      if (c0 >= 0xd800 && c0 <= 0xdbff && c1 >= 0xdc00 && c1 <= 0xdfff) {
+        return clamped - 1;
+      }
+    }
+  }
+  return clamped;
+}
+
+function buildInitialSelection(doc, payload) {
+  if (!payload || typeof payload !== "object") {
+    return undefined;
+  }
+  if (Array.isArray(payload.selection) && payload.selection.length === 2) {
+    return {
+      anchor: clampUtf16Offset(doc, payload.selection[0]),
+      head: clampUtf16Offset(doc, payload.selection[1]),
+    };
+  }
+  if (typeof payload.initialCursorOffset === "number" && Number.isFinite(payload.initialCursorOffset)) {
+    const pos = clampUtf16Offset(doc, payload.initialCursorOffset);
+    return { anchor: pos, head: pos };
+  }
+  return undefined;
+}
+
+const docCodePointCache = new WeakMap();
+const docFoldIndexCache = new WeakMap();
+
+function getMarkdownFoldIndex(doc) {
+  if (!doc) {
+    return null;
+  }
+  const cached = docFoldIndexCache.get(doc);
+  if (cached) {
+    return cached;
+  }
+  const idx = buildMarkdownFoldIndex(doc);
+  docFoldIndexCache.set(doc, idx);
+  return idx;
+}
+
+const markdownFoldService = foldService.of((state, lineStart) => {
+  const doc = state.doc;
+  const lineNum = doc.lineAt(lineStart).number;
+  const idx = getMarkdownFoldIndex(doc);
+  return computeMarkdownFoldRange(doc, lineNum, idx);
+});
+
+function buildFoldingExt(format) {
+  if (format !== "markdown") {
+    return [];
+  }
+  return [
+    codeFolding({
+      placeholderDOM(view, onclick) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cm-foldPlaceholder tt-fold-placeholder";
+        btn.dataset.keepEditorFocus = "true";
+        btn.textContent = "…";
+        btn.setAttribute("aria-label", "折りたたまれた内容を展開");
+        btn.setAttribute("title", "クリックして展開");
+        btn.addEventListener("click", (event) => {
+          onclick(event);
+          if (view && typeof view.focus === "function") {
+            view.focus();
+          }
+        });
+        return btn;
+      },
+    }),
+    foldGutter({
+      markerDOM(open) {
+        const el = document.createElement("span");
+        el.className = open ? "tt-fold-marker tt-fold-marker-open" : "tt-fold-marker tt-fold-marker-closed";
+        el.textContent = open ? "▾" : "▸";
+        el.setAttribute("role", "button");
+        el.setAttribute("aria-label", open ? "セクションを折りたたむ" : "セクションを展開する");
+        el.setAttribute("title", open ? "折りたたむ" : "展開する");
+        return el;
+      },
+    }),
+    Prec.high(markdownFoldService),
+  ];
+}
+
+class NewlineMarkerWidget extends WidgetType {
+  toDOM() {
+    const span = document.createElement("span");
+    span.className = "tt-inv-newline";
+    span.textContent = "↵";
+    span.setAttribute("aria-hidden", "true");
+    return span;
+  }
+
+  eq(other) {
+    return other instanceof NewlineMarkerWidget;
+  }
+
+  ignoreEvent() {
+    return true;
+  }
+}
+
+const newlineMarkerWidget = new NewlineMarkerWidget();
+const invMarkSpace = Decoration.mark({ class: "tt-inv-space" });
+const invMarkSpaceTrailing = Decoration.mark({ class: "tt-inv-space tt-inv-trailing" });
+const invMarkTab = Decoration.mark({ class: "tt-inv-tab" });
+const invMarkTabTrailing = Decoration.mark({ class: "tt-inv-tab tt-inv-trailing" });
+const invMarkFullwidth = Decoration.mark({ class: "tt-inv-fullwidth-space" });
+const invMarkFullwidthTrailing = Decoration.mark({ class: "tt-inv-fullwidth-space tt-inv-trailing" });
+const invWidgetNewline = Decoration.widget({ widget: newlineMarkerWidget, side: 1 });
+
+function buildInvisibleDecorations(view) {
+  const doc = view.state.doc;
+  const viewportTo = view.viewport ? view.viewport.to : doc.length;
+  const ranges = [];
+  let budget = MAX_INVISIBLE_DECORATIONS;
+  for (const visible of view.visibleRanges) {
+    if (budget <= 0) {
+      break;
+    }
+    let pos = visible.from;
+    while (pos <= visible.to && budget > 0) {
+      const line = doc.lineAt(pos);
+      const sliceFrom = Math.max(line.from, visible.from);
+      const sliceTo = Math.min(line.to, visible.to);
+      // Suppress the line-end marker when a fold starts right at line.to (visible.to === line.to < viewportTo)
+      // so folded lines do not render a stray "↵" before the "[…]" placeholder.
+      const includeNewline = !(visible.to === line.to && line.to < viewportTo);
+      const res = collectInvisibleRangesForLine(line.text, line.from, line.number >= doc.lines, {
+        sliceFrom,
+        sliceTo,
+        includeNewline,
+        maxItems: budget,
+      });
+      budget = res.remainingBudget;
+      for (const item of res.items) {
+        if (item.kind === "newline") {
+          ranges.push(invWidgetNewline.range(item.from));
+        } else if (item.kind === "space") {
+          ranges.push((item.trailing ? invMarkSpaceTrailing : invMarkSpace).range(item.from, item.to));
+        } else if (item.kind === "tab") {
+          ranges.push((item.trailing ? invMarkTabTrailing : invMarkTab).range(item.from, item.to));
+        } else if (item.kind === "fullwidth") {
+          ranges.push((item.trailing ? invMarkFullwidthTrailing : invMarkFullwidth).range(item.from, item.to));
+        }
+      }
+      if (line.to >= visible.to || line.number >= doc.lines) {
+        break;
+      }
+      pos = line.to + 1;
+    }
+  }
+  return Decoration.set(ranges, true);
+}
+
+const invisiblesViewPlugin = ViewPlugin.fromClass(
+  class {
+    constructor(view) {
+      this.decorations = buildInvisibleDecorations(view);
+    }
+    update(update) {
+      if (update.docChanged || update.viewportChanged) {
+        this.decorations = buildInvisibleDecorations(update.view);
+      }
+    }
+  },
+  {
+    decorations: (plugin) => plugin.decorations,
+  }
+);
+
+function buildInvisiblesExt(enabled) {
+  return enabled ? invisiblesViewPlugin : [];
+}
+
+function countCodePointsInDoc(doc) {
+  if (!doc) {
+    return 0;
+  }
+  const cached = docCodePointCache.get(doc);
+  if (typeof cached === "number") {
+    return cached;
+  }
+  const count = countCodePointsFromIter(doc.iter());
+  docCodePointCache.set(doc, count);
+  return count;
+}
+
+function countCodePointsInRange(doc, from, to) {
+  if (!doc || to <= from) {
+    return 0;
+  }
+  if (from === 0 && to === doc.length) {
+    return countCodePointsInDoc(doc);
+  }
+  return countCodePointsFromIter(doc.iterRange(from, to));
+}
+
+function computeEditorStats(state) {
+  const doc = state.doc;
+  const sel = state.selection.main;
+  const head = sel.head;
+  const line = doc.lineAt(head);
+  return {
+    lineCount: doc.lines,
+    charCount: doc.length,
+    cursorLine: line.number,
+    cursorCol: head - line.from + 1,
+    selectionStart: sel.from,
+    selectionEnd: sel.to,
+    codePointCount: countCodePointsInDoc(doc),
+    selectedCodePoints: countCodePointsInRange(doc, sel.from, sel.to),
+  };
+}
+
+function buildSearchQueryObject(params) {
+  return new SearchQuery({
+    search: params.query || "",
+    replace: params.replacement || "",
+    caseSensitive: Boolean(params.caseSensitive),
+    regexp: Boolean(params.useRegex),
+    wholeWord: Boolean(params.wholeWord),
+  });
+}
+
+function computeSearchStatus(state, params) {
+  if (!params || !params.query) {
+    return { matchCount: 0, activeMatch: 0, matchCapped: false, regexError: null };
+  }
+  const sq = buildSearchQueryObject(params);
+  if (!sq.valid) {
+    return {
+      matchCount: 0,
+      activeMatch: 0,
+      matchCapped: false,
+      regexError: "Invalid regular expression",
+    };
+  }
+  let cursor;
+  try {
+    cursor = sq.getCursor(state);
+  } catch (err) {
+    const detail = err && err.message ? String(err.message) : "Invalid regular expression";
+    return { matchCount: 0, activeMatch: 0, matchCapped: false, regexError: detail };
+  }
+
+  const selFrom = state.selection.main.from;
+  const selTo = state.selection.main.to;
+  let matchCount = 0;
+  let activeMatch = 0;
+
+  let next = cursor.next();
+  while (!next.done && matchCount < MAX_MATCH_COUNT_SCAN) {
+    matchCount += 1;
+    const { from, to } = next.value;
+    if (activeMatch === 0 && from === selFrom && to === selTo) {
+      activeMatch = matchCount;
+    }
+    next = cursor.next();
+  }
+  return { matchCount, activeMatch, matchCapped: !next.done, regexError: null };
+}
+
+function isImeComposing(event) {
+  return Boolean(event && (event.isComposing || event.keyCode === 229));
+}
+
+function isNativeInputTarget(target) {
+  if (!target || typeof target.tagName !== "string") {
+    return false;
+  }
+  const tag = target.tagName.toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+    return true;
+  }
+  if (target.isContentEditable) {
+    return !(typeof target.closest === "function" && target.closest(".cm-editor"));
+  }
+  return false;
+}
+
+const isMacPlatform =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
+
+const AUTO_CLOSE_PAIRS = {
+  "(": ")",
+  "[": "]",
+  "{": "}",
+  "`": "`",
+  '"': '"',
+  "'": "'",
+  "「": "」",
+  "（": "）",
+};
+
+const AUTO_CLOSE_CLOSERS = new Set(Object.values(AUTO_CLOSE_PAIRS));
+
+function buildAutoCloseBracketsExtension(onRecordStep) {
+  return [
+    EditorView.inputHandler.of((view, from, to, text) => {
+      if (view.state.readOnly || view.composing || text.length !== 1 || view.state.selection.ranges.length > 1) {
+        return false;
+      }
+      const closer = AUTO_CLOSE_PAIRS[text];
+      if (closer) {
+        if (from !== to) {
+          const selected = view.state.sliceDoc(from, to);
+          view.dispatch({
+            changes: { from, to, insert: text + selected + closer },
+            selection: { anchor: from + 1, head: to + 1 },
+            scrollIntoView: true,
+            annotations: autoCloseAnnotation.of(true),
+          });
+          if (typeof onRecordStep === "function") {
+            onRecordStep({
+              type: "markdownCmd",
+              action: { kind: "wrapSelection", open: text, close: closer },
+            });
+          }
+          return true;
+        }
+        const prevChar = from > 0 ? view.state.sliceDoc(from - 1, from) : "";
+        const nextChar = view.state.sliceDoc(to, to + 1);
+        if (text === closer) {
+          if (prevChar === "\\") {
+            return false;
+          }
+          // Do not auto-close on 3rd+ consecutive backtick (``` code fence),
+          // while still allowing 2nd backtick to skip over the auto-closed pair.
+          const prevTwo = from >= 2 ? view.state.sliceDoc(from - 2, from) : "";
+          if (text === "`" && (prevTwo === "``" || (prevChar === "`" && nextChar !== "`"))) {
+            return false;
+          }
+          // Skip over matching closing quote/backtick
+          if (nextChar === closer) {
+            view.dispatch({
+              selection: { anchor: to + 1 },
+              scrollIntoView: true,
+              annotations: autoCloseAnnotation.of(true),
+            });
+            if (typeof onRecordStep === "function") {
+              onRecordStep({ type: "editorCmd", command: "cursorCharRight" });
+            }
+            return true;
+          }
+          // Do not auto-close apostrophes or quotes right after a word character (e.g. don't)
+          if (/[\w]/.test(prevChar)) {
+            return false;
+          }
+        }
+        view.dispatch({
+          changes: { from, to, insert: text + closer },
+          selection: { anchor: from + 1 },
+          scrollIntoView: true,
+          annotations: autoCloseAnnotation.of(true),
+        });
+        if (typeof onRecordStep === "function") {
+          onRecordStep({ type: "insertText", text: text + closer });
+          onRecordStep({ type: "editorCmd", command: "cursorCharLeft" });
+        }
+        return true;
+      }
+      if (from === to && AUTO_CLOSE_CLOSERS.has(text)) {
+        const nextChar = view.state.sliceDoc(to, to + 1);
+        if (nextChar === text) {
+          view.dispatch({
+            selection: { anchor: to + 1 },
+            scrollIntoView: true,
+            annotations: autoCloseAnnotation.of(true),
+          });
+          if (typeof onRecordStep === "function") {
+            onRecordStep({ type: "editorCmd", command: "cursorCharRight" });
+          }
+          return true;
+        }
+      }
+      return false;
+    }),
+    Prec.high(
+      keymap.of([
+        {
+          key: "Backspace",
+          run: (view) => {
+            if (view.state.readOnly || view.composing || view.state.selection.ranges.length > 1) {
+              return false;
+            }
+            const sel = view.state.selection.main;
+            if (!sel.empty || sel.from === 0) {
+              return false;
+            }
+            const prevChar = view.state.sliceDoc(sel.from - 1, sel.from);
+            const nextChar = view.state.sliceDoc(sel.from, sel.from + 1);
+            if (AUTO_CLOSE_PAIRS[prevChar] === nextChar) {
+              view.dispatch({
+                changes: { from: sel.from - 1, to: sel.from + 1, insert: "" },
+                selection: { anchor: sel.from - 1 },
+                scrollIntoView: true,
+                annotations: autoCloseAnnotation.of(true),
+              });
+              if (typeof onRecordStep === "function") {
+                onRecordStep({ type: "editorCmd", command: "deleteCharForward" });
+                onRecordStep({ type: "editorCmd", command: "deleteCharBackward" });
+              }
+              return true;
+            }
+            return false;
+          },
+        },
+      ])
+    ),
+  ];
+}
+
+// Keep non-panel search keybindings (such as Mod-d / Mod-Shift-l multi-selection)
+// while excluding bindings that would open or close CodeMirror's hidden dummy search panel
+// independently of Miso's SearchPanelState.
+const filteredSearchKeymap = searchKeymap.filter((binding) => {
+  const key = (binding.key || "").toLowerCase();
+  return (
+    key !== "escape" &&
+    key !== "mod-f" &&
+    key !== "f3" &&
+    key !== "mod-g" &&
+    key !== "mod-alt-g"
+  );
+});
+
+// Exclude built-in CodeMirror bindings that overlap with TamaTsuzura's customizable
+// shortcut targets (including OS-specific properties such as linux: "Ctrl-Shift-z"
+// and defaultKeymap's Mod-/ toggleComment / Mod-i selectParentSyntax / Mod-[ / Mod-])
+// so remapped or disabled shortcuts never leak through CodeMirror's defaults.
+const EXCLUDED_DEFAULT_KEYS = new Set(["mod-/", "mod-]", "mod-[", "mod-i"]);
+const filteredDefaultKeymap = defaultKeymap.filter(
+  (binding) => !shouldExcludeBuiltInBinding(binding, EXCLUDED_DEFAULT_KEYS, null)
+);
+
+const EXCLUDED_HISTORY_KEYS = new Set([
+  "mod-z",
+  "mod-y",
+  "mod-shift-z",
+  "ctrl-shift-z",
+  "ctrl-y",
+]);
+const EXCLUDED_HISTORY_FNS = new Set([undo, redo]);
+const filteredHistoryKeymap = historyKeymap.filter(
+  (binding) => !shouldExcludeBuiltInBinding(binding, EXCLUDED_HISTORY_KEYS, EXCLUDED_HISTORY_FNS)
+);
+// Prevent native browser contenteditable undo/redo (which can otherwise jump focus
+// back to another <input> such as the title field and undo it) when Mod-z / Mod-y /
+// Mod-Shift-z have been remapped away or disabled inside CodeMirror.
+const suppressNativeHistoryKeymap = Prec.low(
+  keymap.of([
+    { key: "Mod-z", run: () => true, preventDefault: true },
+    { key: "Mod-y", run: () => true, preventDefault: true },
+    { key: "Mod-Shift-z", run: () => true, preventDefault: true },
+    { linux: "Ctrl-Shift-z", run: () => true, preventDefault: true },
+  ])
+);
+
+// Theme-aware highlight style backed by CSS custom properties so switching
+// light/dark mode updates syntax colors immediately with WCAG AA contrast.
+const cssVarHighlightStyle = HighlightStyle.define([
+  { tag: tags.heading, color: "var(--tt-syn-heading, #174b7a)", fontWeight: "700" },
+  { tag: tags.strong, fontWeight: "700" },
+  { tag: tags.emphasis, fontStyle: "italic" },
+  { tag: tags.strikethrough, textDecoration: "line-through" },
+  { tag: [tags.link, tags.url], color: "var(--tt-syn-link, #1f5f99)", textDecoration: "underline" },
+  { tag: [tags.meta, tags.processingInstruction, tags.punctuation], color: "var(--tt-syn-meta, #5a6577)" },
+  { tag: [tags.keyword, tags.operatorKeyword, tags.tagName], color: "var(--tt-syn-keyword, #7c2d8a)" },
+  { tag: [tags.propertyName, tags.attributeName, tags.typeName, tags.className], color: "var(--tt-syn-heading, #174b7a)" },
+  { tag: [tags.string, tags.special(tags.string), tags.deleted], color: "var(--tt-syn-string, #9f1d2c)" },
+  { tag: [tags.number, tags.bool, tags.atom, tags.literal, tags.inserted], color: "var(--tt-syn-literal, #146c43)" },
+  { tag: tags.comment, color: "var(--tt-syn-comment, #6b7280)", fontStyle: "italic" },
+  { tag: tags.monospace, color: "var(--tt-syn-code, #1e3a5f)" },
+]);
+
+export {
+  AUTO_CLOSE_PAIRS,
+  BODY_SYNC_DEBOUNCE_MS,
+  CURSOR_POS_EMIT_DEBOUNCE_MS,
+  autoCloseAnnotation,
+  buildAutoCloseBracketsExtension,
+  buildFoldingExt,
+  buildInitialSelection,
+  buildInvisiblesExt,
+  buildMarkdownLanguageExt,
+  buildSearchQueryObject,
+  clampUtf16Offset,
+  computeEditorStats,
+  computeSearchStatus,
+  cssVarHighlightStyle,
+  filteredDefaultKeymap,
+  filteredHistoryKeymap,
+  filteredSearchKeymap,
+  isImeComposing,
+  isMacPlatform,
+  isNativeInputTarget,
+  macroReplayAnnotation,
+  suppressNativeHistoryKeymap,
+};

@@ -53,7 +53,7 @@ fi
 JS_TEST_FILES=()
 while IFS= read -r f; do
   JS_TEST_FILES+=("$f")
-done < <(find src/client/web -maxdepth 1 -name '*.test.mjs' | sort)
+done < <(find src/client/web -path '*/node_modules' -prune -o -name '*.test.mjs' -print | sort)
 
 if [ "${#JS_TEST_FILES[@]}" -gt 0 ]; then
   echo "Running client JS unit tests (${JS_TEST_FILES[*]})..."

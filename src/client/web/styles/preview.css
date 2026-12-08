@@ -1,0 +1,201 @@
+/* Markdown Preview Typography */
+.tt-md-preview {
+  max-width: 780px;
+  word-break: break-word;
+  font-size: var(--tt-editor-font-size, 16px);
+  line-height: var(--tt-editor-line-height, 1.7);
+  font-family: var(--tt-preview-font-family, inherit);
+}
+
+.tt-md-preview h1,
+.tt-md-preview h2,
+.tt-md-preview h3,
+.tt-md-preview h4 {
+  margin: 1.2em 0 0.5em;
+  line-height: 1.3;
+}
+
+.tt-md-preview h1 {
+  font-size: 1.55em;
+  border-bottom: 1px solid var(--tt-border);
+  padding-bottom: 0.3rem;
+}
+
+.tt-md-preview h2 {
+  font-size: 1.3em;
+  border-bottom: 1px solid var(--tt-border);
+  padding-bottom: 0.2rem;
+}
+
+.tt-md-preview p {
+  margin: 0.65em 0;
+}
+
+.tt-md-preview a {
+  color: var(--tt-primary-text);
+}
+
+.tt-md-inline-code {
+  background: var(--tt-surface-muted);
+  color: var(--tt-surface-muted-text);
+  padding: 0.1rem 0.35rem;
+  border-radius: 4px;
+  font-family: "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+  font-size: 0.9em;
+}
+
+.tt-md-pre {
+  background: #0f172a;
+  color: #f8fafc;
+  padding: 0.85rem 1rem;
+  border-radius: 8px;
+  overflow-x: auto;
+  font-size: 0.88em;
+  line-height: 1.55;
+}
+
+.tt-md-quote {
+  margin: 0.75em 0;
+  padding: 0.25rem 0.9rem;
+  border-left: 4px solid var(--tt-primary);
+  background: var(--tt-surface-subtle);
+  color: var(--tt-muted);
+}
+
+.tt-md-list {
+  padding-left: 1.5rem;
+  margin: 0.5em 0;
+}
+
+.tt-md-list .tt-md-list {
+  margin: 0.25em 0;
+}
+
+.tt-md-task-item {
+  list-style: none;
+  margin-left: -1.2rem;
+}
+
+.tt-md-list .tt-md-list > .tt-md-task-item {
+  margin-left: 0;
+}
+
+.tt-md-task-box {
+  margin-right: 0.45rem;
+  vertical-align: middle;
+}
+
+.tt-md-table-wrap {
+  overflow-x: auto;
+  margin: 0.75em 0;
+}
+
+.tt-md-table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 0.9em;
+}
+
+.tt-md-table th,
+.tt-md-table td {
+  border: 1px solid var(--tt-border);
+  padding: 0.45rem 0.65rem;
+}
+
+.tt-md-table th {
+  background: var(--tt-surface-subtle);
+}
+
+.tt-md-align-left {
+  text-align: left;
+}
+
+.tt-md-align-center {
+  text-align: center;
+}
+
+.tt-md-align-right {
+  text-align: right;
+}
+
+.tt-md-hr {
+  border: none;
+  border-top: 1px solid var(--tt-border);
+  margin: 1.25rem 0;
+}
+
+.tt-md-img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+}
+
+.tt-md-ext-img-wrap {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.2rem;
+  max-width: 100%;
+}
+
+.tt-md-ext-img-link {
+  font-size: 0.78rem;
+  color: var(--tt-primary-text);
+  word-break: break-all;
+}
+
+.tt-md-ruby {
+  ruby-position: over;
+}
+
+.tt-md-ruby rt {
+  font-size: 0.58em;
+  line-height: 1.1;
+  color: inherit;
+}
+
+.tt-md-bouten {
+  -webkit-text-emphasis: filled dot;
+  text-emphasis: filled dot;
+  -webkit-text-emphasis-position: over right;
+  text-emphasis-position: over right;
+  -webkit-text-emphasis-color: currentColor;
+  text-emphasis-color: currentColor;
+}
+
+.tt-modal-card.tt-export-modal {
+  max-width: 480px;
+}
+
+.tt-export-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.tt-export-checkbox-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.tt-checkbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.tt-checkbox-row input[type="checkbox"] {
+  margin-top: 0.2rem;
+  flex-shrink: 0;
+}
+
+.tt-field-hint {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--tt-muted);
+  line-height: 1.4;
+}

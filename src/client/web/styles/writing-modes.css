@@ -1,0 +1,931 @@
+/* ============================================================================
+ * M47 Phase 1: Code Folding Gutter / Placeholder & Invisible Whitespace Marks
+ * ============================================================================ */
+
+.cm-foldGutter {
+  width: 16px;
+}
+
+.cm-foldGutter .cm-gutterElement {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.tt-fold-marker {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  color: var(--tt-muted);
+  font-size: 0.75rem;
+  line-height: 1;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: pointer;
+}
+
+.tt-fold-marker:hover,
+.tt-fold-marker-closed {
+  color: var(--tt-primary-text);
+}
+
+.cm-foldPlaceholder.tt-fold-placeholder {
+  display: inline-flex;
+  align-items: center;
+  margin: 0 0.2rem;
+  padding: 0 0.36rem;
+  border: 1px solid var(--tt-border);
+  border-radius: 4px;
+  background: var(--tt-surface-muted);
+  color: var(--tt-surface-muted-text);
+  font: inherit;
+  font-size: 0.8em;
+  line-height: 1.25;
+  cursor: pointer;
+  vertical-align: baseline;
+}
+
+.cm-foldPlaceholder.tt-fold-placeholder:hover {
+  border-color: var(--tt-primary-text);
+  color: var(--tt-primary-text);
+}
+
+.cm-foldPlaceholder.tt-fold-placeholder:focus-visible {
+  outline: 2px solid var(--tt-primary-text);
+  outline-offset: 1px;
+}
+
+:root[data-layout-density="compact"] .cm-foldGutter {
+  width: 13px;
+}
+
+@media (max-width: 600px) {
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .cm-foldGutter {
+    width: 13px;
+  }
+}
+
+/* CSP-safe invisible character indicators (zero data: URIs) */
+.tt-inv-space {
+  background-image: radial-gradient(circle, var(--tt-inv-char) 1.3px, transparent 1.5px);
+  background-position: center;
+  background-repeat: no-repeat;
+}
+
+.tt-inv-tab {
+  background-image: linear-gradient(var(--tt-inv-char), var(--tt-inv-char));
+  background-size: calc(100% - 4px) 1.5px;
+  background-position: center;
+  background-repeat: no-repeat;
+  box-shadow: inset -2px 0 0 var(--tt-inv-char);
+}
+
+.tt-inv-fullwidth-space {
+  background-color: var(--tt-inv-fullwidth-bg);
+  box-shadow: inset 0 0 0 1px var(--tt-inv-fullwidth);
+  border-radius: 2px;
+}
+
+.tt-inv-trailing {
+  background-color: var(--tt-inv-trailing-bg);
+  border-bottom: 1.5px solid var(--tt-inv-trailing-border);
+}
+
+.tt-inv-newline {
+  display: inline;
+  color: var(--tt-inv-char);
+  font-size: 0.78em;
+  -webkit-user-select: none;
+  user-select: none;
+  pointer-events: none;
+  margin-left: 1px;
+}
+
+/* ============================================================================
+ * M47 Phase 2: Live Outline Panel (Desktop Side Rail & Mobile Top Strip)
+ * ============================================================================ */
+
+.tt-outline-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 224px;
+  width: 224px;
+  min-width: 0;
+  min-height: 0;
+  background: var(--tt-surface-subtle);
+  border-right: 1px solid var(--tt-border);
+  overflow: hidden;
+}
+
+.tt-outline-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+  padding: 0.42rem 0.6rem;
+  border-bottom: 1px solid var(--tt-border);
+  background: var(--tt-surface);
+  flex-shrink: 0;
+}
+
+.tt-outline-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.tt-outline-title {
+  margin: 0;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--tt-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tt-outline-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.35rem;
+  padding: 0.05rem 0.35rem;
+  border-radius: 999px;
+  background: var(--tt-surface-muted);
+  color: var(--tt-surface-muted-text);
+  font-size: 0.7rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.tt-outline-close-btn {
+  flex-shrink: 0;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0.1rem 0.35rem;
+  line-height: 1;
+}
+
+.tt-outline-nav {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  padding: 0.3rem 0.35rem 0.5rem;
+}
+
+.tt-outline-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+}
+
+.tt-outline-li {
+  min-width: 0;
+}
+
+.tt-outline-item {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  padding: 0.3rem 0.5rem;
+  border: 1px solid transparent;
+  border-left: 3px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--tt-text);
+  font: inherit;
+  font-size: 0.82rem;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.tt-outline-item:hover {
+  background: var(--tt-surface);
+  border-color: var(--tt-border);
+}
+
+.tt-outline-item:focus-visible {
+  outline: 2px solid var(--tt-primary-text);
+  outline-offset: -2px;
+}
+
+.tt-outline-item-active {
+  background: var(--tt-primary-soft);
+  border-left-color: var(--tt-primary);
+  color: var(--tt-primary-text);
+  font-weight: 600;
+}
+
+.tt-outline-item-active:hover {
+  background: var(--tt-primary-soft);
+  border-left-color: var(--tt-primary);
+}
+
+.tt-outline-level-1 {
+  padding-left: 0.45rem;
+  font-weight: 600;
+}
+
+.tt-outline-level-2 {
+  padding-left: 1.05rem;
+}
+
+.tt-outline-level-3 {
+  padding-left: 1.65rem;
+  font-size: 0.8rem;
+}
+
+.tt-outline-level-4 {
+  padding-left: 2.2rem;
+  font-size: 0.78rem;
+}
+
+.tt-outline-level-5 {
+  padding-left: 2.7rem;
+  font-size: 0.77rem;
+}
+
+.tt-outline-level-6 {
+  padding-left: 3.15rem;
+  font-size: 0.76rem;
+}
+
+.tt-outline-item-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tt-outline-item-line {
+  flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.7rem;
+  color: var(--tt-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tt-outline-item-active .tt-outline-item-line {
+  color: var(--tt-primary-text);
+}
+
+.tt-outline-empty {
+  margin: 0;
+  padding: 0.75rem 0.65rem;
+  font-size: 0.78rem;
+  color: var(--tt-muted);
+  line-height: 1.45;
+}
+
+@media (min-width: 900px) {
+  .tt-workspace.tt-workspace-has-outline {
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .tt-workspace.tt-workspace-has-outline > .tt-cm-pane,
+  .tt-workspace.tt-workspace-has-outline > .tt-preview-pane {
+    min-height: 0;
+  }
+}
+
+@media (pointer: coarse) {
+  .tt-outline-close-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .tt-outline-item {
+    min-height: 44px;
+    padding-top: 0.45rem;
+    padding-bottom: 0.45rem;
+  }
+}
+
+@media (max-width: 899px) {
+  .tt-workspace.tt-workspace-has-outline {
+    flex-direction: column;
+  }
+
+  .tt-outline-panel {
+    width: 100%;
+    flex: 0 0 auto;
+    max-height: min(34dvh, 200px);
+    border-right: none;
+    border-bottom: 1px solid var(--tt-border);
+  }
+
+  :root[data-keyboard-open="true"] .tt-pane-editor .tt-outline-panel {
+    max-height: min(26dvh, 130px);
+  }
+
+  :root[data-layout-density="standard"] .tt-outline-close-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  :root[data-layout-density="standard"] .tt-outline-item {
+    min-height: 44px;
+    padding-top: 0.45rem;
+    padding-bottom: 0.45rem;
+  }
+}
+
+:root[data-layout-density="compact"] .tt-outline-header {
+  padding: 0.25rem 0.45rem;
+}
+
+:root[data-layout-density="compact"] .tt-outline-close-btn {
+  min-width: 28px;
+  min-height: 28px;
+}
+
+:root[data-layout-density="compact"] .tt-outline-nav {
+  padding: 0.2rem 0.25rem 0.35rem;
+}
+
+:root[data-layout-density="compact"] .tt-outline-item {
+  min-height: 28px;
+  padding-top: 0.18rem;
+  padding-bottom: 0.18rem;
+  padding-right: 0.4rem;
+  font-size: 0.78rem;
+}
+
+:root[data-layout-density="compact"] .tt-outline-level-1 { padding-left: 0.35rem; }
+:root[data-layout-density="compact"] .tt-outline-level-2 { padding-left: 0.8rem; }
+:root[data-layout-density="compact"] .tt-outline-level-3 { padding-left: 1.25rem; }
+:root[data-layout-density="compact"] .tt-outline-level-4 { padding-left: 1.65rem; }
+:root[data-layout-density="compact"] .tt-outline-level-5 { padding-left: 2.0rem; }
+:root[data-layout-density="compact"] .tt-outline-level-6 { padding-left: 2.35rem; }
+
+@media (max-width: 600px) {
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-header {
+    padding: 0.25rem 0.45rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-close-btn {
+    min-width: 28px;
+    min-height: 28px;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-nav {
+    padding: 0.2rem 0.25rem 0.35rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-item {
+    min-height: 28px;
+    padding-top: 0.2rem;
+    padding-bottom: 0.2rem;
+    padding-right: 0.4rem;
+    font-size: 0.78rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-level-1 { padding-left: 0.35rem; }
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-level-2 { padding-left: 0.8rem; }
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-level-3 { padding-left: 1.25rem; }
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-level-4 { padding-left: 1.65rem; }
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-level-5 { padding-left: 2.0rem; }
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-outline-level-6 { padding-left: 2.35rem; }
+}
+
+/* ============================================================================
+ * M48 Phase 1: Writing Typography, Readable Width, Typewriter Scroll & Zen Mode
+ * ============================================================================ */
+
+:root[data-content-width="full"] .tt-md-preview {
+  max-width: none;
+}
+
+:root[data-content-width="readable"]:not([data-line-wrap="false"]) .cm-content {
+  max-width: var(--tt-readable-max-width, 46rem);
+  width: 100%;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+:root[data-content-width="readable"] .tt-md-preview {
+  max-width: var(--tt-readable-max-width, 46rem);
+  margin-left: auto;
+  margin-right: auto;
+}
+
+:root[data-typewriter-scroll="true"] .cm-content {
+  padding-top: 38vh;
+  padding-bottom: 48vh;
+}
+
+.tt-display-advanced-section {
+  flex: 1 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.9rem;
+  padding-top: 0.45rem;
+  margin-top: 0.15rem;
+  border-top: 1px dashed var(--tt-border);
+}
+
+/* Zen (distraction-free) mode */
+@media screen {
+  .tt-app-zen .tt-header,
+  .tt-app-zen .tt-display-settings-bar,
+  .tt-app-zen .tt-sidebar,
+  .tt-app-zen .tt-editor-toolbar,
+  .tt-app-zen .tt-editor-bottom-dock,
+  .tt-app-zen .tt-md-helper-bar,
+  .tt-app-zen .tt-statusbar,
+  .tt-app-zen .tt-doc-header-fields {
+    display: none !important;
+  }
+}
+
+.tt-app-zen .tt-editor-pane {
+  display: flex;
+  flex: 1;
+  width: 100%;
+}
+
+.tt-app-zen .tt-editor-scroll {
+  padding-bottom: 0;
+}
+
+/* Prevent top-right fixed .tt-zen-exit-btn from covering .tt-search-panel action buttons */
+.tt-app-zen .tt-search-panel {
+  padding-right: 12.5rem;
+}
+
+.tt-zen-exit-btn {
+  position: fixed;
+  top: calc(0.65rem + env(safe-area-inset-top, 0px));
+  right: calc(0.75rem + env(safe-area-inset-right, 0px));
+  z-index: 45;
+  opacity: 0.78;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
+  transition: opacity 0.14s ease, background-color 0.14s ease;
+}
+
+.tt-zen-exit-btn:hover,
+.tt-zen-exit-btn:focus-visible {
+  opacity: 1;
+}
+
+@media (pointer: coarse) {
+  .tt-zen-exit-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+@media (max-width: 899px) {
+  .tt-display-settings-bar {
+    max-height: calc(var(--tt-viewport-height, 100dvh) - 64px);
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .tt-app-zen .tt-search-panel {
+    padding-right: 0.65rem;
+    padding-top: calc(3.6rem + env(safe-area-inset-top, 0px));
+  }
+
+  :root[data-layout-density="compact"] .tt-app-zen .tt-search-panel {
+    padding-right: 0.5rem;
+    padding-top: calc(2.75rem + env(safe-area-inset-top, 0px));
+  }
+
+  :root[data-layout-density="standard"] .tt-zen-exit-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+:root[data-layout-density="compact"] .tt-display-advanced-section {
+  gap: 0.25rem 0.55rem;
+  padding-top: 0.3rem;
+}
+
+:root[data-layout-density="compact"] .tt-zen-exit-btn {
+  min-height: 30px;
+  padding: 0.2rem 0.55rem;
+  font-size: 0.76rem;
+}
+
+:root[data-layout-density="compact"] .tt-zen-exit-btn .tt-label-full {
+  display: none;
+}
+
+:root[data-layout-density="compact"] .tt-zen-exit-btn .tt-label-compact {
+  display: inline;
+}
+
+@media (min-width: 900px) {
+  :root[data-layout-density="compact"] .tt-app-zen .tt-search-panel {
+    padding-right: 6.5rem;
+  }
+}
+
+@media (max-width: 600px) {
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-display-advanced-section {
+    gap: 0.25rem 0.55rem;
+    padding-top: 0.3rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-zen-exit-btn {
+    min-height: 30px;
+    padding: 0.2rem 0.55rem;
+    font-size: 0.76rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-zen-exit-btn .tt-label-full {
+    display: none;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-zen-exit-btn .tt-label-compact {
+    display: inline;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-app-zen .tt-search-panel {
+    padding-right: 0.5rem;
+    padding-top: calc(2.75rem + env(safe-area-inset-top, 0px));
+  }
+}
+
+/* ============================================================================
+ * M48 Phase 2: Desktop Sidebar Collapse, Split Pane Resize & Scroll Sync UI
+ * ============================================================================ */
+
+.tt-split-resizer {
+  display: none;
+}
+
+:root[data-split-dragging="true"] {
+  cursor: col-resize;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+@media (min-width: 900px) {
+  :root[data-sidebar-collapsed="true"] .tt-shell > .tt-sidebar {
+    display: none;
+  }
+
+  .tt-workspace-split {
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .tt-workspace-split > .tt-cm-pane {
+    flex-grow: var(--tt-split-ratio, 50);
+    flex-shrink: 1;
+    flex-basis: 0%;
+    min-width: 0;
+    min-height: 0;
+    border-bottom: none;
+    border-right: none;
+  }
+
+  .tt-workspace-split > .tt-preview-pane {
+    flex-grow: calc(100 - var(--tt-split-ratio, 50));
+    flex-shrink: 1;
+    flex-basis: 0%;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .tt-workspace-split .tt-cm-host,
+  .tt-workspace-split .tt-cm-inner {
+    min-height: 0;
+  }
+
+  .tt-workspace-split > .tt-split-resizer {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 10px;
+    width: 10px;
+    cursor: col-resize;
+    background: var(--tt-surface-subtle);
+    border-left: 1px solid var(--tt-border);
+    border-right: 1px solid var(--tt-border);
+    touch-action: none;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .tt-workspace-split > .tt-split-resizer:hover,
+  .tt-workspace-split > .tt-split-resizer:focus-visible,
+  :root[data-split-dragging="true"] .tt-workspace-split > .tt-split-resizer {
+    background: var(--tt-primary-soft, rgba(31, 95, 153, 0.14));
+    border-color: var(--tt-primary);
+    outline: none;
+  }
+
+  .tt-workspace-split > .tt-split-resizer:focus-visible {
+    box-shadow: inset 0 0 0 2px var(--tt-primary);
+  }
+
+  .tt-split-resizer-grip {
+    width: 2px;
+    height: 36px;
+    border-radius: 999px;
+    background: var(--tt-muted);
+    opacity: 0.65;
+    pointer-events: none;
+  }
+
+  .tt-workspace-split > .tt-split-resizer:hover .tt-split-resizer-grip,
+  .tt-workspace-split > .tt-split-resizer:focus-visible .tt-split-resizer-grip,
+  :root[data-split-dragging="true"] .tt-split-resizer-grip {
+    background: var(--tt-primary);
+    opacity: 1;
+  }
+
+  .tt-workspace-split .tt-md-preview > [data-source-line] {
+    border-radius: 4px;
+    transition: background-color 0.12s ease;
+  }
+
+  .tt-workspace-split .tt-md-preview > [data-source-line]:hover {
+    background-color: rgba(31, 95, 153, 0.05);
+  }
+
+  :root[data-theme="dark"] .tt-workspace-split .tt-md-preview > [data-source-line]:hover {
+    background-color: rgba(148, 163, 184, 0.09);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:is([data-theme="system"], :not([data-theme])) .tt-workspace-split .tt-md-preview > [data-source-line]:hover {
+      background-color: rgba(148, 163, 184, 0.09);
+    }
+  }
+}
+
+/* ============================================================================
+ * M49: Vertical Markdown Preview (writing-mode: vertical-rl) & Tate-Chu-Yoko
+ * ============================================================================ */
+
+.tt-md-tcy {
+  -webkit-text-combine: horizontal;
+  text-combine-upright: all;
+}
+
+.tt-scroll-sync-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.tt-vertical-preview-btn {
+  white-space: nowrap;
+}
+
+:root[data-preview-writing="vertical"] .tt-preview-pane {
+  writing-mode: vertical-rl;
+  -webkit-writing-mode: vertical-rl;
+  text-orientation: mixed;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  padding: 1.25rem 1.5rem 1.25rem 2.25rem;
+}
+
+:root[data-preview-writing="vertical"] .tt-preview-content-wrap {
+  inline-size: 100%;
+  min-inline-size: 100%;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview.tt-md-preview-vertical {
+  max-width: none;
+  margin: 0;
+  inline-size: 100%;
+  min-inline-size: 100%;
+  word-break: normal;
+  overflow-wrap: break-word;
+  font-feature-settings: "vhal" 1, "pkna" 0;
+}
+
+:root[data-preview-writing="vertical"]:is([data-font-family="mono"], :not([data-font-family])) .tt-md-preview.tt-md-preview-vertical {
+  font-family: "Hiragino Mincho ProN", "Yu Mincho", "BIZ UDPMincho", "Noto Serif JP", Georgia, serif;
+}
+
+:root[data-preview-writing="vertical"][data-content-width="readable"] .tt-md-preview.tt-md-preview-vertical {
+  max-width: none;
+  inline-size: min(100%, 40rem);
+  min-inline-size: 0;
+  max-inline-size: 40rem;
+  margin-block: 0;
+  margin-inline: auto;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical h1,
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical h2 {
+  border-bottom: none;
+  padding-bottom: 0;
+  border-left: 1px solid var(--tt-border);
+  padding-left: 0.35rem;
+  margin: 0 1.2em 0 0.55em;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical h3,
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical h4,
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical h5,
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical h6 {
+  margin: 0 1em 0 0.45em;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical p {
+  margin: 0 0.55em;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-inline-code {
+  padding: 0.2rem 0.14rem;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-quote {
+  margin: 0 0.85em;
+  padding: 0.9rem 0.55rem;
+  border-left: none;
+  border-top: 4px solid var(--tt-primary);
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-list {
+  padding-left: 0;
+  padding-top: 1.5rem;
+  margin: 0 0.55em;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-list .tt-md-list {
+  margin: 0 0.25em;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-task-item {
+  margin-left: 0;
+  margin-top: -1.2rem;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-list .tt-md-list > .tt-md-task-item {
+  margin-top: 0;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-task-box {
+  margin-right: 0;
+  margin-bottom: 0.45rem;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-hr {
+  border-top: none;
+  border-left: 1px solid var(--tt-border);
+  width: 0;
+  height: auto;
+  margin: 0 1.4rem;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-ruby {
+  ruby-position: over;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-bouten {
+  -webkit-text-emphasis-position: over right;
+  text-emphasis-position: over right;
+}
+
+/* Safe horizontal-tb islands inside vertical preview for code, tables, images & controls */
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-code-block,
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-pre,
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-table-wrap,
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-ext-img-wrap,
+:root[data-preview-writing="vertical"] .tt-preview-pane > .tt-empty,
+:root[data-preview-writing="vertical"] .tt-preview-pane .tt-truncate-bar {
+  writing-mode: horizontal-tb;
+  -webkit-writing-mode: horizontal-tb;
+  text-orientation: mixed;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-code-block,
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-table-wrap,
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-ext-img-wrap {
+  max-width: min(36rem, 78vw);
+  max-height: 100%;
+  overflow: auto;
+  margin: 0 0.9rem;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-code-block .tt-md-pre {
+  margin: 0;
+  max-height: min(60vh, 100%);
+  overflow: auto;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-table {
+  width: auto;
+  min-width: 100%;
+}
+
+:root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-img {
+  max-height: min(65vh, 100%);
+  max-width: min(36rem, 78vw);
+  object-fit: contain;
+}
+
+:root[data-preview-writing="vertical"] .tt-preview-pane .tt-truncate-bar {
+  max-width: min(26rem, 78vw);
+  margin: 0 1rem;
+}
+
+@media (min-width: 900px) {
+  :root[data-preview-writing="vertical"] .tt-workspace-preview,
+  :root[data-preview-writing="vertical"] .tt-workspace-split {
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  :root[data-preview-writing="vertical"] .tt-workspace-preview > .tt-preview-pane,
+  :root[data-preview-writing="vertical"] .tt-workspace-split > .tt-preview-pane {
+    height: 100%;
+    min-height: 0;
+    max-height: 100%;
+  }
+}
+
+@media (max-width: 899px) {
+  :root[data-preview-writing="vertical"] .tt-workspace-preview {
+    flex: 1 0 auto;
+    min-height: 240px;
+    width: 100%;
+    max-width: 100%;
+    overflow-x: hidden;
+    overflow-y: visible;
+  }
+
+  :root[data-preview-writing="vertical"] .tt-workspace-preview > .tt-preview-pane {
+    flex: 1 1 auto;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    height: min(68dvh, calc(var(--tt-viewport-height, 100dvh) - 170px));
+    min-height: 240px;
+    padding: 0.9rem 1rem 0.9rem 1.5rem;
+  }
+
+  :root[data-preview-writing="vertical"] .tt-app-zen .tt-workspace-preview {
+    flex: 1 1 0;
+    min-height: 0;
+  }
+
+  :root[data-preview-writing="vertical"] .tt-app-zen .tt-workspace-preview > .tt-preview-pane {
+    height: 100%;
+    min-height: 0;
+  }
+
+  :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-code-block,
+  :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-table-wrap,
+  :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-ext-img-wrap {
+    max-width: min(84vw, 24rem);
+  }
+}
+
+@media print {
+  :root[data-preview-writing="vertical"] .tt-preview-pane {
+    writing-mode: vertical-rl !important;
+    -webkit-writing-mode: vertical-rl !important;
+    overflow: visible !important;
+    width: auto !important;
+    height: auto !important;
+    max-height: none !important;
+    padding: 0 !important;
+  }
+
+  :root[data-preview-writing="vertical"] .tt-preview-content-wrap,
+  :root[data-preview-writing="vertical"] .tt-md-preview.tt-md-preview-vertical {
+    inline-size: auto !important;
+    min-inline-size: 0 !important;
+    max-inline-size: none !important;
+    max-height: none !important;
+  }
+
+  :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-quote {
+    border-left: none !important;
+    border-top: 4px solid #64748b !important;
+  }
+
+  :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-code-block,
+  :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-table-wrap {
+    max-width: 100% !important;
+    max-height: none !important;
+    overflow: visible !important;
+  }
+}

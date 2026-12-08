@@ -1,0 +1,684 @@
+// Debounced local IndexedDB draft storage bridge with synchronous unload/pagehide flush.
+
+import {
+  CACHED_DOCS_STORE,
+  DRAFTS_STORE,
+  compositeDocKey,
+  getResolvedDb,
+  invalidateSharedDb,
+  isNonEmptyString,
+  openTamatsuzuraDb,
+} from "./db.js";
+
+class TamaTsuzuraDraftStorageBridge {
+  constructor() {
+    this.listeners = new Set();
+    this.pendingTimers = new Map();
+    this.pendingRecords = new Map();
+    this.docWriteGen = new Map();
+    this.ownerClearGen = new Map();
+    this.activeDraftContext = null;
+    this.shouldGuardUnload = false;
+
+    this.handleLifecycleFlush = this.handleLifecycleFlush.bind(this);
+    this.handleBeforeUnload = this.handleBeforeUnload.bind(this);
+    this.handleVisibilityChange = this.handleVisibilityChange.bind(this);
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("pagehide", this.handleLifecycleFlush);
+      window.addEventListener("beforeunload", this.handleBeforeUnload);
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", this.handleVisibilityChange);
+    }
+  }
+
+  getOwnerClearGen(ownerId) {
+    return this.ownerClearGen.get(ownerId) || 0;
+  }
+
+  bumpOwnerClearGen(ownerId) {
+    const next = this.getOwnerClearGen(ownerId) + 1;
+    this.ownerClearGen.set(ownerId, next);
+    return next;
+  }
+
+  setBeforeUnloadGuard(enabled) {
+    this.shouldGuardUnload = Boolean(enabled);
+  }
+
+  setActiveDraftContext(draftJson) {
+    if (typeof draftJson !== "string" || draftJson.length === 0) {
+      this.activeDraftContext = null;
+      return;
+    }
+    try {
+      const record = JSON.parse(draftJson);
+      if (record && isNonEmptyString(record.ownerId) && isNonEmptyString(record.docId)) {
+        this.activeDraftContext = record;
+      } else {
+        this.activeDraftContext = null;
+      }
+    } catch (_err) {
+      this.activeDraftContext = null;
+    }
+  }
+
+  // Synchronously pull any unsent CodeMirror 6 body (within the 180ms editor debounce window)
+  // directly into pendingRecords so pagehide/beforeunload/visibilitychange can flush it to
+  // IndexedDB in the same synchronous turn without waiting for an async JS -> Wasm -> JS roundtrip.
+  capturePendingEditorBody() {
+    const editor =
+      typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
+    if (
+      !editor ||
+      !(editor.hasPendingBodySync || editor.pendingCompositionSync) ||
+      !editor.view ||
+      typeof editor.currentDocId !== "string" ||
+      editor.currentDocId.length === 0
+    ) {
+      return;
+    }
+    const docId = editor.currentDocId;
+    if (
+      !this.activeDraftContext ||
+      this.activeDraftContext.docId !== docId ||
+      !isNonEmptyString(this.activeDraftContext.ownerId)
+    ) {
+      return;
+    }
+    const ownerId = this.activeDraftContext.ownerId;
+    const key = compositeDocKey(ownerId, docId);
+    const baseRecord = this.pendingRecords.get(key) || this.activeDraftContext;
+    if (!baseRecord) {
+      return;
+    }
+    try {
+      const liveBody = editor.view.state.doc.toString();
+      this.pendingRecords.set(key, {
+        ...baseRecord,
+        ownerId,
+        docId,
+        body: liveBody,
+        savedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.error("[tamatsuzura] Failed to capture pending editor body:", err);
+    }
+  }
+
+  handleLifecycleFlush() {
+    this.flushPending();
+  }
+
+  handleBeforeUnload(event) {
+    this.flushPending();
+    if (this.shouldGuardUnload && event) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  }
+
+  handleVisibilityChange() {
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      this.flushPending();
+    }
+  }
+
+  subscribe(callback) {
+    if (typeof callback !== "function") {
+      return () => {};
+    }
+    this.listeners.add(callback);
+    return () => {
+      this.listeners.delete(callback);
+    };
+  }
+
+  emit(payload) {
+    const serialized = JSON.stringify(payload);
+    for (const listener of this.listeners) {
+      try {
+        listener(serialized);
+      } catch (err) {
+        console.error("[tamatsuzura] Storage listener failed:", err);
+      }
+    }
+  }
+
+  openDb() {
+    return openTamatsuzuraDb();
+  }
+
+  cancelPending(ownerId, docId) {
+    const key = compositeDocKey(ownerId, docId);
+    const timer = this.pendingTimers.get(key);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.pendingTimers.delete(key);
+    }
+    this.pendingRecords.delete(key);
+  }
+
+  cancelAllPendingForOwner(ownerId) {
+    if (!isNonEmptyString(ownerId)) {
+      return;
+    }
+    this.bumpOwnerClearGen(ownerId);
+    const prefix = String(ownerId) + "\0";
+    for (const [key, timer] of Array.from(this.pendingTimers.entries())) {
+      if (key.startsWith(prefix)) {
+        clearTimeout(timer);
+        this.pendingTimers.delete(key);
+        this.bumpDocWriteGen(key);
+      }
+    }
+    for (const key of Array.from(this.pendingRecords.keys())) {
+      if (key.startsWith(prefix)) {
+        this.pendingRecords.delete(key);
+        this.bumpDocWriteGen(key);
+      }
+    }
+    for (const key of Array.from(this.docWriteGen.keys())) {
+      if (key.startsWith(prefix)) {
+        this.bumpDocWriteGen(key);
+      }
+    }
+    if (this.activeDraftContext && this.activeDraftContext.ownerId === ownerId) {
+      this.activeDraftContext = null;
+    }
+  }
+
+  writeRecord(record, expectedKey, expectedDocGen, expectedOwnerGen) {
+    return this.openDb().then((db) => {
+      if (
+        expectedKey !== undefined &&
+        (this.docWriteGen.get(expectedKey) !== expectedDocGen ||
+          this.getOwnerClearGen(record.ownerId) !== expectedOwnerGen)
+      ) {
+        return false;
+      }
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(DRAFTS_STORE, "readwrite");
+        const store = tx.objectStore(DRAFTS_STORE);
+        store.put(record);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error || new Error("IndexedDB write failed"));
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB write aborted"));
+      });
+    });
+  }
+
+  bumpDocWriteGen(key) {
+    const next = (this.docWriteGen.get(key) || 0) + 1;
+    this.docWriteGen.set(key, next);
+    return next;
+  }
+
+  resolveBodyForMetaSave(ownerId, docId) {
+    const key = compositeDocKey(ownerId, docId);
+    const pending = this.pendingRecords.get(key);
+    if (pending && !pending.__needsBodyLookup && typeof pending.body === "string") {
+      return pending.body;
+    }
+    const editor =
+      typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
+    const ownerMatchesActiveContext = Boolean(
+      this.activeDraftContext &&
+        this.activeDraftContext.ownerId === ownerId &&
+        this.activeDraftContext.docId === docId
+    );
+    if (ownerMatchesActiveContext && editor && editor.view && editor.currentDocId === docId) {
+      try {
+        return editor.view.state.doc.toString();
+      } catch (_err) {
+        // Fall through to pendingSync
+      }
+    }
+    if (
+      ownerMatchesActiveContext &&
+      editor &&
+      editor.pendingSync &&
+      editor.pendingSync.docId === docId &&
+      typeof editor.pendingSync.body === "string"
+    ) {
+      return editor.pendingSync.body;
+    }
+    return null;
+  }
+
+  readExistingDraftBody(ownerId, docId) {
+    if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
+      return Promise.resolve(null);
+    }
+    return this.openDb()
+      .then(
+        (db) =>
+          new Promise((resolve) => {
+            const tx = db.transaction([DRAFTS_STORE, CACHED_DOCS_STORE], "readonly");
+            const draftReq = tx.objectStore(DRAFTS_STORE).get([ownerId, docId]);
+            draftReq.onsuccess = () => {
+              const row = draftReq.result;
+              if (row && row.ownerId === ownerId && typeof row.body === "string") {
+                resolve(row.body);
+                return;
+              }
+              const cacheReq = tx.objectStore(CACHED_DOCS_STORE).get([ownerId, docId]);
+              cacheReq.onsuccess = () => {
+                const cached = cacheReq.result;
+                if (
+                  cached &&
+                  cached.ownerId === ownerId &&
+                  cached.document &&
+                  typeof cached.document.body === "string"
+                ) {
+                  resolve(cached.document.body);
+                } else {
+                  resolve(null);
+                }
+              };
+              cacheReq.onerror = () => resolve(null);
+            };
+            draftReq.onerror = () => resolve(null);
+          })
+      )
+      .catch(() => null);
+  }
+
+  scheduleSaveMeta(metaJson, debounceMs) {
+    let meta;
+    try {
+      meta = JSON.parse(metaJson);
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error("[tamatsuzura] Invalid draft metadata JSON:", err);
+      this.emit({ type: "draftSaveFailed", docId: "", error: msg });
+      return;
+    }
+
+    if (!meta || !isNonEmptyString(meta.ownerId) || !isNonEmptyString(meta.docId)) {
+      return;
+    }
+
+    const ownerId = meta.ownerId;
+    const docId = meta.docId;
+    const key = compositeDocKey(ownerId, docId);
+    const myOwnerGen = this.getOwnerClearGen(ownerId);
+    const myGen = this.bumpDocWriteGen(key);
+    const resolvedBody = this.resolveBodyForMetaSave(ownerId, docId);
+    if (
+      this.activeDraftContext &&
+      this.activeDraftContext.ownerId === ownerId &&
+      this.activeDraftContext.docId === docId
+    ) {
+      this.activeDraftContext = {
+        ...this.activeDraftContext,
+        ...meta,
+      };
+    }
+
+    const record = {
+      ...meta,
+      body: resolvedBody !== null ? resolvedBody : "",
+      __needsBodyLookup: resolvedBody === null,
+    };
+
+    this.cancelPending(ownerId, docId);
+    this.pendingRecords.set(key, record);
+
+    const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+    const delay = !isHidden && typeof debounceMs === "number" && debounceMs > 0 ? debounceMs : 0;
+    const executeWrite = () => {
+      this.pendingTimers.delete(key);
+      const latest = this.pendingRecords.get(key);
+      if (
+        !latest ||
+        this.docWriteGen.get(key) !== myGen ||
+        this.getOwnerClearGen(ownerId) !== myOwnerGen
+      ) {
+        return;
+      }
+      this.pendingRecords.delete(key);
+      const finalizeRecord = async () => {
+        const cleanRecord = { ...latest };
+        const needsLookup = Boolean(cleanRecord.__needsBodyLookup);
+        delete cleanRecord.__needsBodyLookup;
+        if (needsLookup) {
+          const liveNow = this.resolveBodyForMetaSave(ownerId, docId);
+          if (liveNow !== null) {
+            cleanRecord.body = liveNow;
+          } else {
+            const storedBody = await this.readExistingDraftBody(ownerId, docId);
+            if (storedBody === null) {
+              return null;
+            }
+            cleanRecord.body = storedBody;
+          }
+        }
+        if (
+          this.docWriteGen.get(key) !== myGen ||
+          this.getOwnerClearGen(ownerId) !== myOwnerGen
+        ) {
+          return null;
+        }
+        return cleanRecord;
+      };
+      finalizeRecord()
+        .then((cleanRecord) => {
+          if (!cleanRecord) {
+            return false;
+          }
+          return this.writeRecord(cleanRecord, key, myGen, myOwnerGen);
+        })
+        .then((didWrite) => {
+          if (
+            didWrite &&
+            this.docWriteGen.get(key) === myGen &&
+            this.getOwnerClearGen(ownerId) === myOwnerGen &&
+            !this.pendingRecords.has(key)
+          ) {
+            this.emit({
+              type: "draftSaved",
+              docId,
+              savedAt: latest.savedAt,
+            });
+          }
+        })
+        .catch((err) => {
+          if (
+            this.docWriteGen.get(key) !== myGen ||
+            this.getOwnerClearGen(ownerId) !== myOwnerGen
+          ) {
+            return;
+          }
+          const msg = err && err.message ? String(err.message) : String(err);
+          console.error("[tamatsuzura] Failed to persist draft metadata:", err);
+          this.emit({
+            type: "draftSaveFailed",
+            docId,
+            error: msg,
+          });
+        });
+    };
+
+    if (delay === 0) {
+      this.flushPending();
+    } else {
+      const timer = setTimeout(executeWrite, delay);
+      this.pendingTimers.set(key, timer);
+    }
+  }
+
+  scheduleSave(draftJson, debounceMs) {
+    let record;
+    try {
+      record = JSON.parse(draftJson);
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error("[tamatsuzura] Invalid draft JSON:", err);
+      this.emit({ type: "draftSaveFailed", docId: "", error: msg });
+      return;
+    }
+
+    if (!record || !isNonEmptyString(record.ownerId) || !isNonEmptyString(record.docId)) {
+      return;
+    }
+
+    const ownerId = record.ownerId;
+    const docId = record.docId;
+    const key = compositeDocKey(ownerId, docId);
+    const myOwnerGen = this.getOwnerClearGen(ownerId);
+    const myGen = this.bumpDocWriteGen(key);
+    this.cancelPending(ownerId, docId);
+    this.pendingRecords.set(key, record);
+
+    const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+    const delay = !isHidden && typeof debounceMs === "number" && debounceMs > 0 ? debounceMs : 0;
+    const executeWrite = () => {
+      this.pendingTimers.delete(key);
+      const latest = this.pendingRecords.get(key);
+      if (
+        !latest ||
+        this.docWriteGen.get(key) !== myGen ||
+        this.getOwnerClearGen(ownerId) !== myOwnerGen
+      ) {
+        return;
+      }
+      this.pendingRecords.delete(key);
+      this.writeRecord(latest, key, myGen, myOwnerGen)
+        .then((didWrite) => {
+          // Only emit saved if no newer draft or owner clear superseded this entry while writing
+          if (
+            didWrite &&
+            this.docWriteGen.get(key) === myGen &&
+            this.getOwnerClearGen(ownerId) === myOwnerGen &&
+            !this.pendingRecords.has(key)
+          ) {
+            this.emit({
+              type: "draftSaved",
+              docId,
+              savedAt: latest.savedAt,
+            });
+          }
+        })
+        .catch((err) => {
+          if (
+            this.docWriteGen.get(key) !== myGen ||
+            this.getOwnerClearGen(ownerId) !== myOwnerGen
+          ) {
+            return;
+          }
+          const msg = err && err.message ? String(err.message) : String(err);
+          console.error("[tamatsuzura] Failed to persist draft:", err);
+          this.emit({
+            type: "draftSaveFailed",
+            docId,
+            error: msg,
+          });
+        });
+    };
+
+    if (delay === 0) {
+      this.flushPending();
+    } else {
+      const timer = setTimeout(executeWrite, delay);
+      this.pendingTimers.set(key, timer);
+    }
+  }
+
+  flushPending() {
+    this.capturePendingEditorBody();
+    if (this.pendingRecords.size === 0) {
+      return Promise.resolve(true);
+    }
+    const entries = [];
+    for (const [key, record] of this.pendingRecords.entries()) {
+      if (!record || !isNonEmptyString(record.ownerId) || !isNonEmptyString(record.docId)) {
+        continue;
+      }
+      entries.push({
+        key,
+        record,
+        ownerGen: this.getOwnerClearGen(record.ownerId),
+        docGen: this.bumpDocWriteGen(key),
+      });
+    }
+    for (const timer of this.pendingTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.pendingTimers.clear();
+    this.pendingRecords.clear();
+
+    if (entries.length === 0) {
+      return Promise.resolve(true);
+    }
+
+    const activeEntries = () =>
+      entries.filter(
+        (entry) =>
+          this.docWriteGen.get(entry.key) === entry.docGen &&
+          this.getOwnerClearGen(entry.record.ownerId) === entry.ownerGen
+      );
+
+    const emitFlushFailed = (err) => {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error("[tamatsuzura] Failed to flush pending drafts:", err);
+      for (const entry of activeEntries()) {
+        if (!this.pendingRecords.has(entry.key)) {
+          this.emit({
+            type: "draftSaveFailed",
+            docId: entry.record.docId,
+            error: msg,
+          });
+        }
+      }
+    };
+
+    const startFlushTx = (db) => {
+      const validEntries = activeEntries();
+      if (validEntries.length === 0) {
+        return Promise.resolve(true);
+      }
+      // Open transaction and object stores BEFORE constructing the Promise so a closed/stale
+      // cached resolvedDb throws synchronously to the catch (_syncErr) retry path below.
+      const tx = db.transaction([DRAFTS_STORE, CACHED_DOCS_STORE], "readwrite");
+      const store = tx.objectStore(DRAFTS_STORE);
+      const cacheStore = tx.objectStore(CACHED_DOCS_STORE);
+      return new Promise((resolve) => {
+        let settled = false;
+        const failOnce = (err) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          emitFlushFailed(err);
+          resolve(false);
+        };
+        tx.oncomplete = () => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          for (const entry of validEntries) {
+            if (
+              this.docWriteGen.get(entry.key) === entry.docGen &&
+              this.getOwnerClearGen(entry.record.ownerId) === entry.ownerGen &&
+              !this.pendingRecords.has(entry.key)
+            ) {
+              this.emit({
+                type: "draftSaved",
+                docId: entry.record.docId,
+                savedAt: entry.record.savedAt,
+              });
+            }
+          }
+          resolve(true);
+        };
+        tx.onerror = () => failOnce(tx.error || new Error("IndexedDB flush failed"));
+        tx.onabort = () => failOnce(tx.error || new Error("IndexedDB flush aborted"));
+        try {
+          for (const entry of validEntries) {
+            const cleanRecord = { ...entry.record };
+            const needsLookup = Boolean(cleanRecord.__needsBodyLookup);
+            delete cleanRecord.__needsBodyLookup;
+            if (!needsLookup) {
+              store.put(cleanRecord);
+            } else {
+              const liveNow = this.resolveBodyForMetaSave(cleanRecord.ownerId, cleanRecord.docId);
+              if (liveNow !== null) {
+                cleanRecord.body = liveNow;
+                store.put(cleanRecord);
+              } else {
+                const draftReq = store.get([cleanRecord.ownerId, cleanRecord.docId]);
+                draftReq.onsuccess = () => {
+                  const existing = draftReq.result;
+                  if (existing && existing.ownerId === cleanRecord.ownerId && typeof existing.body === "string") {
+                    cleanRecord.body = existing.body;
+                    store.put(cleanRecord);
+                    return;
+                  }
+                  const cacheReq = cacheStore.get([cleanRecord.ownerId, cleanRecord.docId]);
+                  cacheReq.onsuccess = () => {
+                    const cached = cacheReq.result;
+                    if (
+                      cached &&
+                      cached.ownerId === cleanRecord.ownerId &&
+                      cached.document &&
+                      typeof cached.document.body === "string"
+                    ) {
+                      cleanRecord.body = cached.document.body;
+                      store.put(cleanRecord);
+                    }
+                  };
+                };
+              }
+            }
+          }
+        } catch (putErr) {
+          failOnce(putErr);
+        }
+      });
+    };
+
+    // Start the IndexedDB transaction synchronously inside pagehide/beforeunload when the DB
+    // handle is already resolved, avoiding microtask deferral that browsers may drop on unload.
+    const cachedDb = getResolvedDb();
+    if (cachedDb) {
+      try {
+        return startFlushTx(cachedDb);
+      } catch (_syncErr) {
+        invalidateSharedDb();
+      }
+    }
+
+    return this.openDb()
+      .then(startFlushTx)
+      .catch((err) => {
+        emitFlushFailed(err);
+        return false;
+      });
+  }
+
+  deleteDraft(ownerId, docId) {
+    if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
+      return Promise.resolve();
+    }
+    const key = compositeDocKey(ownerId, docId);
+    this.bumpDocWriteGen(key);
+    this.cancelPending(ownerId, docId);
+    return this.openDb()
+      .then(
+        (db) =>
+          new Promise((resolve, reject) => {
+            const tx = db.transaction(DRAFTS_STORE, "readwrite");
+            const store = tx.objectStore(DRAFTS_STORE);
+            store.delete([ownerId, docId]);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error || new Error("IndexedDB delete failed"));
+            tx.onabort = () => reject(tx.error || new Error("IndexedDB delete aborted"));
+          })
+      )
+      .catch((err) => {
+        console.error("[tamatsuzura] Failed to delete draft:", err);
+      });
+  }
+
+  async listDrafts() {
+    try {
+      const db = await this.openDb();
+      const drafts = await new Promise((resolve, reject) => {
+        const tx = db.transaction(DRAFTS_STORE, "readonly");
+        const store = tx.objectStore(DRAFTS_STORE);
+        const req = store.getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+        req.onerror = () => reject(req.error || new Error("IndexedDB read failed"));
+      });
+      return JSON.stringify({ ok: true, drafts });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+}
+
+export { TamaTsuzuraDraftStorageBridge };

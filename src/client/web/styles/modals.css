@@ -1,0 +1,613 @@
+/* Modals */
+.tt-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.48);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  z-index: 50;
+}
+
+.tt-modal-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+}
+
+.tt-modal-card {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  max-width: 420px;
+  background: var(--tt-surface);
+  border-radius: var(--tt-radius);
+  padding: 1.25rem;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.25);
+}
+
+.tt-modal-title {
+  margin: 0 0 0.5rem;
+  font-size: 1.05rem;
+}
+
+.tt-modal-body {
+  margin: 0 0 1.1rem;
+  font-size: 0.92rem;
+  color: var(--tt-muted);
+}
+
+.tt-modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+.tt-ext-params {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-top: 0.35rem;
+}
+
+.tt-ext-param-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-size: 0.78rem;
+  color: var(--tt-muted);
+}
+
+.tt-command-palette {
+  width: min(560px, 94vw);
+  max-width: 560px;
+  max-height: 78vh;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.tt-command-palette-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  max-height: 50vh;
+}
+
+.tt-command-palette-item {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.15rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--tt-border);
+  border-radius: 6px;
+  background: var(--tt-surface);
+  color: var(--tt-text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.tt-command-palette-item:hover:not(:disabled),
+.tt-command-palette-item-active:not(:disabled) {
+  background: var(--tt-primary-soft);
+  border-color: var(--tt-primary);
+}
+
+.tt-command-palette-item:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.tt-command-palette-meta {
+  font-size: 0.76rem;
+  color: var(--tt-muted);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+/* Keyboard shortcuts help modal (M30) */
+.tt-shortcuts-modal {
+  width: min(760px, 94vw);
+  max-width: 760px;
+  max-height: 84vh;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.tt-shortcuts-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  flex-shrink: 0;
+}
+
+.tt-shortcuts-header .tt-modal-title {
+  margin: 0;
+}
+
+.tt-shortcuts-subtitle {
+  margin: 0;
+  font-size: 0.84rem;
+  line-height: 1.5;
+  flex-shrink: 0;
+}
+
+.tt-shortcuts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 0.15rem;
+}
+
+.tt-shortcuts-section {
+  border: 1px solid var(--tt-border);
+  border-radius: 8px;
+  padding: 0.7rem 0.8rem;
+  background: var(--tt-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.tt-shortcuts-section-title {
+  margin: 0;
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--tt-text);
+  padding-bottom: 0.3rem;
+  border-bottom: 1px solid var(--tt-border);
+}
+
+.tt-shortcuts-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.38rem;
+}
+
+.tt-shortcuts-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.tt-shortcuts-row-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.5rem;
+}
+
+.tt-shortcuts-label {
+  font-size: 0.82rem;
+  color: var(--tt-text);
+}
+
+.tt-shortcuts-keys {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.25rem;
+  max-width: 100%;
+}
+
+.tt-kbd {
+  display: inline-block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.74rem;
+  line-height: 1.2;
+  padding: 0.16rem 0.42rem;
+  border-radius: 5px;
+  border: 1px solid var(--tt-border);
+  border-bottom-width: 2px;
+  background: var(--tt-surface);
+  color: var(--tt-text);
+  white-space: nowrap;
+}
+
+.tt-shortcuts-key-sep {
+  font-size: 0.72rem;
+  color: var(--tt-muted);
+}
+
+.tt-shortcuts-row-note {
+  font-size: 0.73rem;
+  color: var(--tt-muted);
+  line-height: 1.35;
+}
+
+.tt-shortcuts-footer-note {
+  margin: 0;
+  font-size: 0.76rem;
+  color: var(--tt-muted);
+  line-height: 1.45;
+  flex-shrink: 0;
+}
+
+/* M31: Shortcut customization controls inside shortcuts modal */
+.tt-shortcuts-header-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.4rem;
+}
+
+.tt-shortcuts-modal-editing {
+  width: min(820px, 96vw);
+  max-width: 820px;
+}
+
+.tt-shortcuts-ext-section {
+  grid-column: 1 / -1;
+}
+
+.tt-shortcuts-error-box,
+.tt-shortcuts-conflict-box {
+  border-radius: 7px;
+  padding: 0.55rem 0.75rem;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  flex-shrink: 0;
+}
+
+.tt-shortcuts-error-box {
+  background: var(--tt-err-bg);
+  color: var(--tt-err-text);
+  border: 1px solid var(--tt-err-border);
+}
+
+.tt-shortcuts-conflict-box {
+  background: var(--tt-warn-bg);
+  color: var(--tt-warn-text);
+  border: 1px solid var(--tt-warn-border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.tt-shortcuts-conflict-msg {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
+.tt-shortcuts-conflict-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.tt-shortcuts-badge {
+  display: inline-block;
+  margin-left: 0.35rem;
+  padding: 0.05rem 0.36rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  vertical-align: middle;
+}
+
+.tt-shortcuts-badge-custom {
+  background: var(--tt-primary-soft);
+  color: var(--tt-primary-text);
+}
+
+.tt-shortcuts-badge-disabled {
+  background: var(--tt-surface);
+  color: var(--tt-muted);
+  border: 1px solid var(--tt-border);
+}
+
+.tt-shortcuts-badge-fixed {
+  background: var(--tt-surface);
+  color: var(--tt-muted);
+  border: 1px solid var(--tt-border);
+  margin-left: 0.25rem;
+}
+
+.tt-shortcuts-empty-key {
+  font-size: 0.74rem;
+  color: var(--tt-muted);
+  font-style: italic;
+}
+
+.tt-shortcuts-row-recording {
+  background: var(--tt-primary-soft);
+  border-radius: 6px;
+  padding: 0.35rem 0.45rem;
+}
+
+.tt-shortcuts-recording-pill {
+  display: inline-block;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--tt-primary-text);
+  background: var(--tt-surface);
+  border: 1px dashed var(--tt-primary);
+  border-radius: 5px;
+  padding: 0.16rem 0.45rem;
+}
+
+.tt-shortcuts-row-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin-top: 0.15rem;
+}
+
+.tt-shortcuts-row-actions .tt-btn-xs {
+  padding: 0.16rem 0.48rem;
+  font-size: 0.72rem;
+  min-height: 1.65rem;
+  line-height: 1.2;
+}
+
+.tt-command-palette-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  width: 100%;
+}
+
+@media (max-width: 767px) {
+  .tt-shortcuts-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Offline / Sync status badges & conflict cards */
+.tt-badge-offline {
+  background: var(--tt-warn-bg);
+  color: var(--tt-warn-text);
+}
+
+.tt-badge-syncing {
+  background: var(--tt-primary-soft);
+  color: var(--tt-primary-text);
+}
+
+.tt-badge-pending {
+  background: var(--tt-warn-bg);
+  color: var(--tt-warn-text);
+}
+
+.tt-badge-conflict {
+  background: var(--tt-err-bg);
+  color: var(--tt-err-text);
+}
+
+.tt-doc-sync-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: var(--tt-primary-soft);
+  color: var(--tt-primary-text);
+}
+
+.tt-doc-conflict-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background: var(--tt-err-bg);
+  color: var(--tt-err-text);
+}
+
+.tt-conflict-banner {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+
+.tt-conflict-meta {
+  font-size: 0.82rem;
+  color: var(--tt-muted);
+}
+
+/* Revision compare controls & 3-way merge modal */
+.tt-compare-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0;
+  border-bottom: 1px solid var(--tt-border);
+  margin-bottom: 0.6rem;
+}
+
+.tt-compare-select-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.84rem;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.tt-compare-select-group > span {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.tt-compare-select-group .tt-select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.tt-compare-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+  margin-bottom: 0.5rem;
+  font-size: 0.82rem;
+  color: var(--tt-muted);
+}
+
+.tt-merge-modal {
+  max-width: 780px;
+  max-height: 90dvh;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.tt-merge-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.85rem;
+}
+
+.tt-merge-bulk-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.tt-merge-regions {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding-right: 0.25rem;
+}
+
+.tt-merge-clean {
+  margin: 0;
+  padding: 0.5rem 0.65rem;
+  background: var(--tt-surface-subtle);
+  border: 1px solid var(--tt-border);
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.tt-merge-clean-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.tt-merge-clean-fold-bar,
+.tt-truncate-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  padding: 0.4rem 0.65rem;
+  background: var(--tt-surface-muted);
+  border: 1px solid var(--tt-border);
+  border-radius: 6px;
+  font-size: 0.8rem;
+  color: var(--tt-muted);
+}
+
+.tt-truncate-bar {
+  margin-top: 0.75rem;
+}
+
+.tt-truncate-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.tt-merge-conflict-card {
+  border: 1px solid var(--tt-err-text);
+  border-radius: 8px;
+  background: var(--tt-surface);
+  padding: 0.65rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.tt-merge-conflict-card-resolved {
+  border-color: var(--tt-ok-text);
+}
+
+.tt-merge-sides {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.45rem;
+}
+
+@media (min-width: 700px) {
+  .tt-merge-sides {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.tt-merge-side {
+  border: 1px solid var(--tt-border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.tt-merge-side-label {
+  padding: 0.2rem 0.5rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  background: var(--tt-surface-subtle);
+  border-bottom: 1px solid var(--tt-border);
+}
+
+.tt-merge-side-ours .tt-merge-side-label {
+  background: var(--tt-primary-soft);
+  color: var(--tt-primary-text);
+}
+
+.tt-merge-side-theirs .tt-merge-side-label {
+  background: var(--tt-warn-bg);
+  color: var(--tt-warn-text);
+}
+
+.tt-merge-side-pre {
+  margin: 0;
+  padding: 0.45rem 0.55rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.tt-merge-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}

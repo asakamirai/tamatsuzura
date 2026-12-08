@@ -1,0 +1,217 @@
+/* Segmented Tabs (Active / Trash) */
+.tt-segmented {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.25rem;
+  padding: 0.25rem;
+  background: var(--tt-surface-muted);
+  border-radius: 10px;
+}
+
+.tt-display-segmented {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  max-width: 100%;
+}
+
+.tt-seg-btn {
+  min-height: 36px;
+  padding: 0.2rem 0.6rem;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--tt-muted);
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tt-seg-btn-active {
+  background: var(--tt-surface);
+  color: var(--tt-text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.tt-seg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* List Filters */
+.tt-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.tt-search-form {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.tt-search-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.tt-filter-selects {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0.4rem;
+}
+
+.tt-filter-selects .tt-select {
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+
+.tt-filter-selects > :nth-child(3) {
+  grid-column: 1 / -1;
+}
+
+.tt-filter-subrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.85rem;
+  color: var(--tt-muted);
+}
+
+.tt-checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  cursor: pointer;
+}
+
+/* Document List */
+.tt-section-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.tt-section-heading {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.tt-count {
+  font-size: 0.82rem;
+  color: var(--tt-muted);
+}
+
+.tt-empty {
+  margin: 0.5rem 0;
+  color: var(--tt-muted);
+  font-size: 0.92rem;
+}
+
+.tt-doc-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.tt-doc-item {
+  background: var(--tt-surface);
+  border: 1px solid var(--tt-border);
+  border-radius: var(--tt-radius);
+  overflow: hidden;
+}
+
+.tt-doc-item-active {
+  border-color: var(--tt-primary);
+  box-shadow: 0 0 0 1px var(--tt-primary);
+}
+
+.tt-doc-select-btn {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: 0.7rem 0.75rem;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: 1.4;
+  text-decoration: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.tt-doc-select-btn:visited {
+  color: inherit;
+}
+
+.tt-doc-select-btn:hover {
+  background: var(--tt-surface-subtle);
+}
+
+.tt-doc-select-btn:focus-visible {
+  outline: 2px solid var(--tt-primary-text);
+  outline-offset: -2px;
+  border-radius: calc(var(--tt-radius) - 1px);
+}
+
+.tt-doc-title {
+  font-weight: 600;
+  font-size: 0.96rem;
+  word-break: break-word;
+}
+
+.tt-doc-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  font-size: 0.78rem;
+  color: var(--tt-muted);
+}
+
+.tt-doc-folder {
+  background: var(--tt-surface-muted);
+  color: var(--tt-surface-muted-text);
+  padding: 0.05rem 0.4rem;
+  border-radius: 4px;
+}
+
+.tt-doc-draft-badge {
+  background: var(--tt-warn-bg);
+  color: var(--tt-warn-text);
+  padding: 0.05rem 0.45rem;
+  border-radius: 999px;
+  font-weight: 600;
+}
+
+.tt-tag-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin-top: 0.15rem;
+}
+
+.tt-tag-chip {
+  font-size: 0.75rem;
+  color: var(--tt-primary-text);
+  background: var(--tt-primary-soft);
+  padding: 0.05rem 0.45rem;
+  border-radius: 999px;
+}
+
+.tt-doc-row-actions {
+  display: flex;
+  gap: 0.4rem;
+  padding: 0 0.75rem 0.65rem;
+}

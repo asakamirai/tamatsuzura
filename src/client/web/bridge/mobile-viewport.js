@@ -1,0 +1,672 @@
+// Visual viewport soft-keyboard tracking, overflow menus, split resizer, and global Escape/click delegation.
+
+import {
+  DEFAULT_SPLIT_RATIO_PERCENT,
+  applySplitRatioVisual,
+  clampSplitRatioPercent,
+  computeKeyboardSplitRatio,
+  computeSplitRatioFromPointer,
+  emitSplitRatioChanged,
+  getLastAppliedThemeSetting,
+  handleDocumentListLinkClick,
+  handlePreviewAnchorClick,
+  handlePreviewBlockClick,
+  handleVerticalPreviewWheel,
+  previewScrollSyncGuard,
+  schedulePreviewToEditorScrollSync,
+  updateThemeColorMeta,
+} from "./layout-scroll.js";
+import {
+  isToastFocused,
+  isToastHovered,
+  shouldCloseOverflowMenuOnEscape,
+  shouldCloseStatsPopoverOnEscape,
+  shouldDismissToastOnEscape,
+  shouldExitZenModeOnEscape,
+} from "./toast-escape.js";
+
+function initMobileViewportAndFocusBridge() {
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    try {
+      const darkMq = window.matchMedia("(prefers-color-scheme: dark)");
+      const onSchemeChange = () => updateThemeColorMeta(getLastAppliedThemeSetting());
+      if (typeof darkMq.addEventListener === "function") {
+        darkMq.addEventListener("change", onSchemeChange);
+      }
+    } catch (_err) {
+      // Ignore matchMedia errors
+    }
+  }
+
+  // Track visualViewport height/pageTop and soft-keyboard state so mobile (<900px) layout
+  // follows the soft keyboard smoothly on both Android (resizes-content) and iOS Safari (visual viewport pan).
+  if (typeof window !== "undefined" && typeof document !== "undefined" && document.documentElement) {
+    const rootEl = document.documentElement;
+    const NON_TEXT_INPUT_TYPES = new Set([
+      "button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit",
+    ]);
+    const baselineHeights = { portrait: 0, landscape: 0 };
+    let viewportSyncRaf = 0;
+
+    const getOrientationKey = () => {
+      try {
+        if (window.screen && window.screen.orientation && typeof window.screen.orientation.type === "string") {
+          return window.screen.orientation.type.startsWith("landscape") ? "landscape" : "portrait";
+        }
+      } catch (_err) {
+        // Ignore screen.orientation access errors
+      }
+      if (typeof window.orientation === "number") {
+        return Math.abs(window.orientation) === 90 ? "landscape" : "portrait";
+      }
+      if (window.screen && typeof window.screen.width === "number" && typeof window.screen.height === "number") {
+        return window.screen.width > window.screen.height ? "landscape" : "portrait";
+      }
+      return window.innerWidth > window.innerHeight ? "landscape" : "portrait";
+    };
+
+    const isCodeMirrorEditorElement = (el) => {
+      if (!el || el === document.body || el === rootEl) {
+        return false;
+      }
+      if (typeof el.closest === "function") {
+        const cmContent = el.closest(".cm-content");
+        return Boolean(
+          cmContent &&
+          cmContent.getAttribute("contenteditable") !== "false" &&
+          cmContent.closest(".tt-cm-host")
+        );
+      }
+      return false;
+    };
+
+    const isEditableElement = (el) => {
+      if (!el || el === document.body || el === rootEl) {
+        return false;
+      }
+      const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+      if (tag === "TEXTAREA") {
+        return !el.readOnly && !el.disabled;
+      }
+      if (tag === "INPUT") {
+        const inputType = typeof el.type === "string" ? el.type.toLowerCase() : "text";
+        return !NON_TEXT_INPUT_TYPES.has(inputType) && !el.readOnly && !el.disabled;
+      }
+      if (el.isContentEditable) {
+        return true;
+      }
+      return isCodeMirrorEditorElement(el);
+    };
+
+    const syncViewportMetrics = () => {
+      viewportSyncRaf = 0;
+      const vv = window.visualViewport;
+      const isPinchZoomed = Boolean(vv && typeof vv.scale === "number" && Number.isFinite(vv.scale) && vv.scale > 1.05);
+      const isNarrow = window.innerWidth < 900;
+
+      if (isPinchZoomed) {
+        rootEl.style.removeProperty("--tt-viewport-height");
+        rootEl.style.setProperty("--tt-viewport-offset-top", "0px");
+        delete rootEl.dataset.vvOffset;
+        delete rootEl.dataset.keyboardOpen;
+        delete rootEl.dataset.keyboardTarget;
+        return;
+      }
+
+      const height = vv && typeof vv.height === "number" && vv.height > 0 ? Math.round(vv.height) : window.innerHeight;
+      const rawTop = vv && typeof vv.pageTop === "number" && Number.isFinite(vv.pageTop)
+        ? Math.round(vv.pageTop)
+        : (vv && typeof vv.offsetTop === "number" && Number.isFinite(vv.offsetTop) ? Math.round(vv.offsetTop) : 0);
+      const offsetTop = rawTop > 0 ? rawTop : 0;
+
+      if (height > 100) {
+        rootEl.style.setProperty("--tt-viewport-height", `${height}px`);
+      }
+      rootEl.style.setProperty("--tt-viewport-offset-top", `${offsetTop}px`);
+      if (offsetTop > 0 && isNarrow) {
+        rootEl.dataset.vvOffset = "true";
+      } else {
+        delete rootEl.dataset.vvOffset;
+      }
+
+      const orientationKey = getOrientationKey();
+      const editableFocused = isEditableElement(document.activeElement);
+      const candidateFullHeight = Math.max(window.innerHeight || 0, height || 0);
+      if (!editableFocused && offsetTop === 0) {
+        baselineHeights[orientationKey] = candidateFullHeight;
+      } else if (baselineHeights[orientationKey] > 0 && candidateFullHeight > baselineHeights[orientationKey]) {
+        baselineHeights[orientationKey] = candidateFullHeight;
+      }
+
+      const recordedBaseline = baselineHeights[orientationKey];
+      let keyboardLikelyOpen = false;
+      if (isNarrow && editableFocused) {
+        if (recordedBaseline > 0) {
+          const heightDrop = recordedBaseline - height;
+          keyboardLikelyOpen =
+            heightDrop >= 120 || (height > 100 && height < 480 && recordedBaseline >= 540);
+        } else {
+          // Focus held across orientation change before an unfocused baseline was measured:
+          // do not record the shrunk height as baseline; infer keyboard state from innerHeight/screen.
+          const innerDrop = (window.innerHeight || 0) - height;
+          const screenW = window.screen ? (window.screen.availWidth || window.screen.width || 0) : 0;
+          const screenH = window.screen ? (window.screen.availHeight || window.screen.height || 0) : 0;
+          const screenOrientationHeight = orientationKey === "landscape"
+            ? Math.min(screenW, screenH)
+            : Math.max(screenW, screenH);
+          const screenDrop = screenOrientationHeight - height;
+          keyboardLikelyOpen =
+            innerDrop >= 120 ||
+            (orientationKey === "landscape"
+              ? (height > 80 && screenOrientationHeight > 0 && screenDrop >= 120)
+              : (height > 100 && height < 480 && screenOrientationHeight >= 540 && screenDrop >= 160));
+        }
+      }
+
+      if (keyboardLikelyOpen) {
+        rootEl.dataset.keyboardOpen = "true";
+        rootEl.dataset.keyboardTarget = isCodeMirrorEditorElement(document.activeElement) ? "editor" : "other";
+      } else {
+        delete rootEl.dataset.keyboardOpen;
+        delete rootEl.dataset.keyboardTarget;
+      }
+    };
+
+    const scheduleViewportSync = () => {
+      if (viewportSyncRaf !== 0) {
+        return;
+      }
+      if (typeof window.requestAnimationFrame === "function") {
+        viewportSyncRaf = window.requestAnimationFrame(syncViewportMetrics);
+      } else {
+        syncViewportMetrics();
+      }
+    };
+
+    const resetBaselinesAndSync = () => {
+      if (!isEditableElement(document.activeElement)) {
+        baselineHeights.portrait = 0;
+        baselineHeights.landscape = 0;
+      }
+      scheduleViewportSync();
+      window.setTimeout(() => {
+        if (!isEditableElement(document.activeElement)) {
+          baselineHeights.portrait = 0;
+          baselineHeights.landscape = 0;
+        }
+        scheduleViewportSync();
+      }, 150);
+    };
+
+    syncViewportMetrics();
+    if (window.visualViewport && typeof window.visualViewport.addEventListener === "function") {
+      window.visualViewport.addEventListener("resize", scheduleViewportSync);
+      window.visualViewport.addEventListener("scroll", scheduleViewportSync);
+    }
+    window.addEventListener("resize", scheduleViewportSync);
+    window.addEventListener("orientationchange", resetBaselinesAndSync);
+    try {
+      if (window.screen && window.screen.orientation && typeof window.screen.orientation.addEventListener === "function") {
+        window.screen.orientation.addEventListener("change", resetBaselinesAndSync);
+      }
+    } catch (_err) {
+      // Ignore screen.orientation listener errors
+    }
+    document.addEventListener("focusin", scheduleViewportSync, true);
+    document.addEventListener("focusout", () => {
+      window.setTimeout(scheduleViewportSync, 80);
+    }, true);
+  }
+
+  // Keep CodeMirror editor focused (prevent soft keyboard collapse) on Undo/Redo and MD helper taps
+  if (typeof document !== "undefined") {
+    document.addEventListener(
+      "mousedown",
+      (event) => {
+        const target = event.target && typeof event.target.closest === "function"
+          ? event.target.closest('[data-keep-editor-focus="true"]')
+          : null;
+        if (target && !target.disabled) {
+          event.preventDefault();
+        }
+      },
+      true
+    );
+
+    // Preserve SPA navigation on unmodified primary clicks for document-list links while
+    // allowing Ctrl/Cmd/Shift/middle-click to open a new tab without switching the source tab.
+    document.addEventListener("click", handleDocumentListLinkClick, true);
+    // Support smooth in-preview anchor jumps, automatically expanding truncated >250-block
+    // previews when the target heading has not yet been rendered into the DOM.
+    document.addEventListener("click", handlePreviewAnchorClick, false);
+    // Support Split-mode preview click-to-jump to the corresponding source line in CodeMirror.
+    document.addEventListener("click", handlePreviewBlockClick, false);
+
+    // Bidirectional Split-pane scroll sync: listen to .tt-preview-pane scroll in capture phase
+    // (scroll does not bubble) and direct user interactions for instant driver handoff.
+    document.addEventListener(
+      "scroll",
+      (event) => {
+        const target = event.target;
+        if (target && target.classList && target.classList.contains("tt-preview-pane")) {
+          schedulePreviewToEditorScrollSync(target);
+        }
+      },
+      { capture: true, passive: true }
+    );
+
+    const onPreviewUserInteract = (event) => {
+      const target = event.target;
+      const el =
+        target && typeof target.closest === "function"
+          ? target
+          : target && target.parentElement;
+      if (el && typeof el.closest === "function" && el.closest(".tt-preview-pane")) {
+        previewScrollSyncGuard.notifyUserInteract("preview");
+      }
+    };
+    document.addEventListener("wheel", onPreviewUserInteract, { passive: true });
+    document.addEventListener("wheel", handleVerticalPreviewWheel, { passive: false });
+    document.addEventListener("touchstart", onPreviewUserInteract, { passive: true });
+    document.addEventListener("pointerdown", onPreviewUserInteract, { passive: true });
+
+    // Split-pane drag resize, double-click 50:50 reset, and keyboard Arrow/Home/End/Enter/0 control.
+    let activeSplitDrag = null;
+
+    const finishSplitDrag = (commit) => {
+      if (!activeSplitDrag) {
+        return;
+      }
+      const drag = activeSplitDrag;
+      activeSplitDrag = null;
+      if (typeof window !== "undefined") {
+        window.removeEventListener("pointermove", drag.onMove);
+        window.removeEventListener("pointerup", drag.onUp);
+        window.removeEventListener("pointercancel", drag.onCancel);
+      }
+      if (document.documentElement) {
+        delete document.documentElement.dataset.splitDragging;
+      }
+      previewScrollSyncGuard.suppress(150);
+      if (
+        drag.resizer &&
+        typeof drag.resizer.releasePointerCapture === "function" &&
+        drag.pointerId !== undefined
+      ) {
+        try {
+          drag.resizer.releasePointerCapture(drag.pointerId);
+        } catch (_capErr) {
+          // Ignore if capture was already released
+        }
+      }
+      if (commit) {
+        applySplitRatioVisual(drag.resizer, drag.currentRatio);
+        emitSplitRatioChanged(drag.currentRatio);
+      } else {
+        applySplitRatioVisual(drag.resizer, drag.initialRatio);
+      }
+    };
+
+    document.addEventListener("pointerdown", (event) => {
+      if (event.button !== undefined && event.button !== 0) {
+        return;
+      }
+      const rawTarget = event.target;
+      const resizer =
+        rawTarget && typeof rawTarget.closest === "function"
+          ? rawTarget.closest('[data-split-resizer="true"]')
+          : null;
+      if (!resizer || typeof window === "undefined" || window.innerWidth < 900) {
+        return;
+      }
+      const workspace = resizer.closest(".tt-workspace-split");
+      if (!workspace) {
+        return;
+      }
+      const cmPane = workspace.querySelector(".tt-cm-pane");
+      const previewPane = workspace.querySelector(".tt-preview-pane");
+      if (!cmPane || !previewPane) {
+        return;
+      }
+      const cmRect = cmPane.getBoundingClientRect();
+      const previewRect = previewPane.getBoundingClientRect();
+      if (previewRect.right - cmRect.left <= 0) {
+        return;
+      }
+      event.preventDefault();
+      if (typeof resizer.focus === "function") {
+        try {
+          resizer.focus({ preventScroll: true });
+        } catch (_focusErr) {
+          resizer.focus();
+        }
+      }
+      finishSplitDrag(false);
+      const initialRatio = clampSplitRatioPercent(resizer.getAttribute("aria-valuenow"));
+      const dragState = {
+        resizer,
+        pointerId: event.pointerId,
+        leftPx: cmRect.left,
+        rightPx: previewRect.right,
+        initialRatio,
+        currentRatio: initialRatio,
+        onMove: null,
+        onUp: null,
+        onCancel: null,
+      };
+      dragState.onMove = (moveEvt) => {
+        if (dragState.pointerId !== undefined && moveEvt.pointerId !== dragState.pointerId) {
+          return;
+        }
+        const nextRatio = computeSplitRatioFromPointer(
+          moveEvt.clientX,
+          dragState.leftPx,
+          dragState.rightPx
+        );
+        if (nextRatio !== null && nextRatio !== dragState.currentRatio) {
+          dragState.currentRatio = nextRatio;
+          applySplitRatioVisual(dragState.resizer, nextRatio);
+        }
+      };
+      dragState.onUp = (upEvt) => {
+        if (dragState.pointerId !== undefined && upEvt.pointerId !== dragState.pointerId) {
+          return;
+        }
+        finishSplitDrag(true);
+      };
+      dragState.onCancel = (cancelEvt) => {
+        if (dragState.pointerId !== undefined && cancelEvt.pointerId !== dragState.pointerId) {
+          return;
+        }
+        finishSplitDrag(false);
+      };
+      activeSplitDrag = dragState;
+      if (document.documentElement) {
+        document.documentElement.dataset.splitDragging = "true";
+      }
+      if (typeof resizer.setPointerCapture === "function" && event.pointerId !== undefined) {
+        try {
+          resizer.setPointerCapture(event.pointerId);
+        } catch (_capErr) {
+          // Ignore pointer capture errors on synthetic events
+        }
+      }
+      window.addEventListener("pointermove", dragState.onMove);
+      window.addEventListener("pointerup", dragState.onUp);
+      window.addEventListener("pointercancel", dragState.onCancel);
+    });
+
+    document.addEventListener("dblclick", (event) => {
+      const rawTarget = event.target;
+      const resizer =
+        rawTarget && typeof rawTarget.closest === "function"
+          ? rawTarget.closest('[data-split-resizer="true"]')
+          : null;
+      if (!resizer) {
+        return;
+      }
+      event.preventDefault();
+      if (typeof resizer.focus === "function") {
+        try {
+          resizer.focus({ preventScroll: true });
+        } catch (_focusErr) {
+          resizer.focus();
+        }
+      }
+      finishSplitDrag(false);
+      previewScrollSyncGuard.suppress(150);
+      applySplitRatioVisual(resizer, DEFAULT_SPLIT_RATIO_PERCENT);
+      emitSplitRatioChanged(DEFAULT_SPLIT_RATIO_PERCENT);
+    });
+
+    // Modal Escape close and Tab focus trap (Command Palette Arrow/Enter navigation is owned by Miso + editor-entry.js)
+    const FOCUSABLE_SELECTOR = [
+      'a[href]:not([tabindex="-1"])',
+      'button:not([disabled]):not([tabindex="-1"])',
+      'input:not([disabled]):not([type="hidden"]):not([tabindex="-1"])',
+      'select:not([disabled]):not([tabindex="-1"])',
+      'textarea:not([disabled]):not([tabindex="-1"])',
+      '[tabindex]:not([tabindex="-1"])',
+    ].join(", ");
+
+    let lastFocusedBeforeModal = null;
+    let wasModalOpen = false;
+
+    const getTopModalBackdrop = () => {
+      const backdrops = document.querySelectorAll(".tt-modal-backdrop");
+      return backdrops.length > 0 ? backdrops[backdrops.length - 1] : null;
+    };
+
+    const getModalFocusables = (backdrop) => {
+      const card = backdrop.querySelector(".tt-modal-card") || backdrop;
+      return Array.from(card.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+        (el) => el.offsetParent !== null || el === document.activeElement
+      );
+    };
+
+    if (typeof MutationObserver === "function" && document.body) {
+      const modalObserver = new MutationObserver(() => {
+        const backdrop = getTopModalBackdrop();
+        const isOpen = Boolean(backdrop);
+        if (isOpen && !wasModalOpen) {
+          wasModalOpen = true;
+          if (document.activeElement && !backdrop.contains(document.activeElement)) {
+            lastFocusedBeforeModal = document.activeElement;
+          }
+          const focusables = getModalFocusables(backdrop);
+          const preferred = backdrop.querySelector("input:not([disabled]), textarea:not([disabled])") || focusables[0];
+          if (preferred && typeof preferred.focus === "function" && !backdrop.contains(document.activeElement)) {
+            preferred.focus();
+          }
+        } else if (!isOpen && wasModalOpen) {
+          wasModalOpen = false;
+          if (
+            lastFocusedBeforeModal &&
+            document.contains(lastFocusedBeforeModal) &&
+            typeof lastFocusedBeforeModal.focus === "function"
+          ) {
+            lastFocusedBeforeModal.focus();
+          }
+          lastFocusedBeforeModal = null;
+        }
+      });
+      modalObserver.observe(document.body, { childList: true, subtree: true });
+    }
+
+    document.addEventListener("keydown", (event) => {
+      if (event.isComposing || event.keyCode === 229) {
+        return;
+      }
+      const keyTarget = event.target;
+      if (
+        keyTarget &&
+        typeof keyTarget.closest === "function" &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !event.shiftKey
+      ) {
+        const resizer = keyTarget.closest('[data-split-resizer="true"]');
+        if (resizer) {
+          const curRatio = clampSplitRatioPercent(resizer.getAttribute("aria-valuenow"));
+          const nextRatio = computeKeyboardSplitRatio(curRatio, event.key);
+          if (nextRatio !== null) {
+            event.preventDefault();
+            event.stopPropagation();
+            previewScrollSyncGuard.suppress(150);
+            applySplitRatioVisual(resizer, nextRatio);
+            emitSplitRatioChanged(nextRatio);
+            return;
+          }
+        }
+      }
+      if (event.key === "Escape" && shouldDismissToastOnEscape(event, document)) {
+        const toastCloseBtn = document.querySelector('.tt-toast [data-toast-close="true"]:not(:disabled)');
+        if (toastCloseBtn && typeof toastCloseBtn.click === "function") {
+          event.preventDefault();
+          event.stopPropagation();
+          toastCloseBtn.click();
+          return;
+        }
+      }
+      if (event.key === "Escape" && shouldCloseStatsPopoverOnEscape(event, document)) {
+        const closeBtn = document.querySelector('.tt-stats-popover [data-stats-popover-close="true"]:not(:disabled)');
+        const triggerBtn = document.querySelector(".tt-stats-trigger-btn");
+        if (closeBtn && typeof closeBtn.click === "function") {
+          event.preventDefault();
+          event.stopPropagation();
+          closeBtn.click();
+          if (triggerBtn && typeof triggerBtn.focus === "function" && typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => {
+              if (triggerBtn.isConnected) {
+                triggerBtn.focus();
+              }
+            });
+          }
+          return;
+        }
+      }
+      if (event.key === "Escape" && shouldCloseOverflowMenuOnEscape(event, document)) {
+        const openPanel = document.querySelector(".tt-overflow-panel.tt-overflow-open");
+        const wrap = openPanel && typeof openPanel.closest === "function"
+          ? openPanel.closest(".tt-overflow-wrap")
+          : null;
+        let triggerBtn = null;
+        if (wrap) {
+          try {
+            triggerBtn = wrap.querySelector(':scope > button[aria-expanded="true"]');
+          } catch (_scopeErr) {
+            triggerBtn = null;
+          }
+          if (!triggerBtn) {
+            triggerBtn = wrap.querySelector('button[aria-expanded="true"]');
+          }
+        } else {
+          triggerBtn = document.querySelector('.tt-overflow-wrap > button[aria-expanded="true"]') ||
+            document.querySelector('.tt-overflow-wrap button[aria-expanded="true"]');
+        }
+        const closeTarget =
+          (wrap && wrap.querySelector(".tt-overflow-backdrop")) ||
+          document.querySelector(".tt-overflow-backdrop") ||
+          triggerBtn;
+        if (closeTarget && typeof closeTarget.click === "function") {
+          event.preventDefault();
+          event.stopPropagation();
+          closeTarget.click();
+          if (triggerBtn && typeof triggerBtn.focus === "function" && typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => {
+              if (triggerBtn.isConnected) {
+                triggerBtn.focus();
+              }
+            });
+          }
+          return;
+        }
+      }
+      const backdrop = getTopModalBackdrop();
+      if (!backdrop) {
+        if (event.key === "Escape" && shouldExitZenModeOnEscape(event, document)) {
+          const zenExitBtn = document.querySelector('[data-zen-exit="true"]:not(:disabled)');
+          if (zenExitBtn && typeof zenExitBtn.click === "function") {
+            event.preventDefault();
+            event.stopPropagation();
+            zenExitBtn.click();
+          }
+        }
+        return;
+      }
+
+      // Yield Escape and Tab while shortcut key recording is active inside the shortcuts modal.
+      if (backdrop.querySelector('[data-shortcut-recording="true"]')) {
+        return;
+      }
+
+      if (event.key === "Escape") {
+        const closeBtn = backdrop.querySelector('[data-modal-close="true"]:not(:disabled)');
+        if (closeBtn && typeof closeBtn.click === "function") {
+          event.preventDefault();
+          event.stopPropagation();
+          closeBtn.click();
+        }
+        return;
+      }
+
+      // Focus trap inside active modal
+      if (event.key === "Tab") {
+        const focusables = getModalFocusables(backdrop);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (!backdrop.contains(active)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        } else if (event.shiftKey && active === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          first.focus();
+        }
+        return;
+      }
+    });
+
+    // Pause auto-dismiss toast countdown directly in JS while mouse/pen hovers or keyboard
+    // focus is inside the toast (avoiding Wasm MVU churn; ignore touch to prevent sticky hover).
+    document.addEventListener("pointerover", (event) => {
+      if (event.pointerType === "touch") {
+        return;
+      }
+      const target = event.target;
+      if (target && typeof target.closest === "function" && target.closest(".tt-toast")) {
+        if (globalThis.__tamatsuzuraToast) {
+          globalThis.__tamatsuzuraToast.pauseCurrent();
+        }
+      }
+    });
+
+    document.addEventListener("pointerout", (event) => {
+      if (event.pointerType === "touch") {
+        return;
+      }
+      const target = event.target;
+      if (target && typeof target.closest === "function" && target.closest(".tt-toast")) {
+        const related = event.relatedTarget;
+        const stillInside = Boolean(
+          related && typeof related.closest === "function" && related.closest(".tt-toast")
+        );
+        if (!stillInside && !isToastFocused(document) && globalThis.__tamatsuzuraToast) {
+          globalThis.__tamatsuzuraToast.resumeCurrent();
+        }
+      }
+    });
+
+    document.addEventListener("focusin", (event) => {
+      const target = event.target;
+      if (target && typeof target.closest === "function" && target.closest(".tt-toast")) {
+        if (globalThis.__tamatsuzuraToast) {
+          globalThis.__tamatsuzuraToast.pauseCurrent();
+        }
+      }
+    });
+
+    document.addEventListener("focusout", (event) => {
+      const target = event.target;
+      if (target && typeof target.closest === "function" && target.closest(".tt-toast")) {
+        const related = event.relatedTarget;
+        const stillInside = Boolean(
+          related && typeof related.closest === "function" && related.closest(".tt-toast")
+        );
+        if (!stillInside && !isToastHovered(document) && globalThis.__tamatsuzuraToast) {
+          globalThis.__tamatsuzuraToast.resumeCurrent();
+        }
+      }
+    });
+  }
+}
+
+export { initMobileViewportAndFocusBridge };
