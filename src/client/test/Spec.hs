@@ -456,6 +456,30 @@ import           TamaTsuzura.Client.Markdown
     , renderStandaloneHtmlDocumentWithLayout
     , splitTateChuYoko
     )
+import           TamaTsuzura.Client.QuickPalette
+    ( AppCommandCategory(..)
+    , AppCommandId(..)
+    , PaletteCommandKey(..)
+    , PaletteMode(..)
+    , PaletteUiState(..)
+    , QuickCommandCandidate(..)
+    , QuickDocCandidate(..)
+    , clampActiveIndex
+    , initialPaletteUiState
+    , matchFuzzyToken
+    , maxRecentCommands
+    , maxRecentDocuments
+    , mergeQuickDocSummaries
+    , moveActiveIndex
+    , mruRankBonus
+    , rankQuickCommandCandidates
+    , rankQuickDocCandidates
+    , recordMruItem
+    , removeMruItem
+    , renameMruItem
+    , scoreMultiFieldQuery
+    , tokenizePaletteQuery
+    )
 import           TamaTsuzura.Client.Routing
     ( AppRoute(..)
     , BrowserRouter(..)
@@ -16003,6 +16027,237 @@ spec = do
             case exported of
                 [sp] -> sp.content `shouldSatisfy` Txt.isInfixOf "writing-mode: vertical-rl;"
                 _    -> expectationFailure "Expected exactly one exported HTML spec"
+
+    describe "M50 Phase 1: Quick switcher & command palette data model, fuzzy/MRU ranking, and ScQuickSwitcher shortcut" $ do
+        it "tokenizes ASCII/full-width whitespace and ranks exact > prefix > boundary > substring > fuzzy subsequence matches" $ do
+            tokenizePaletteQuery "  小説\x3000第一章  draft  " `shouldBe` ["小説", "第一章", "draft"]
+            tokenizePaletteQuery "   \x3000  " `shouldBe` []
+
+            let sExact = matchFuzzyToken "alpha" "alpha"
+                sPrefix = matchFuzzyToken "alpha" "alphabet"
+                sBoundary = matchFuzzyToken "alpha" "novel/alpha-v2"
+                sSubstr = matchFuzzyToken "alpha" "xxalphaxx"
+                sFuzzy = matchFuzzyToken "alp" "a_long_path"
+                sMiss = matchFuzzyToken "xyz" "alphabet"
+            sExact `shouldSatisfy` isJust
+            sPrefix `shouldSatisfy` isJust
+            sBoundary `shouldSatisfy` isJust
+            sSubstr `shouldSatisfy` isJust
+            sFuzzy `shouldSatisfy` isJust
+            sMiss `shouldBe` Nothing
+            sExact `shouldSatisfy` (> sPrefix)
+            sPrefix `shouldSatisfy` (> sBoundary)
+            sBoundary `shouldSatisfy` (> sSubstr)
+            sSubstr `shouldSatisfy` (> sFuzzy)
+            -- Strictly disjoint score bands even for a late substring (pos >= 50) vs a high-scoring fuzzy subsequence
+            let sLateSubstr = matchFuzzyToken "abcdef" (Txt.replicate 60 "x" <> "abcdef")
+                sStrongFuzzy = matchFuzzyToken "abcdef" "a_bcdef"
+            sLateSubstr `shouldSatisfy` isJust
+            sStrongFuzzy `shouldSatisfy` isJust
+            sLateSubstr `shouldSatisfy` (> sStrongFuzzy)
+            -- Boundary occurrence later in string outranks earlier non-boundary substring (breakOnAll)
+            matchFuzzyToken "art" "cart/art" `shouldSatisfy` (> matchFuzzyToken "art" "cart/other")
+            -- Case-insensitive ASCII & Japanese fuzzy match
+            matchFuzzyToken "MD" "markdown" `shouldSatisfy` isJust
+            matchFuzzyToken "一章" "第一の章" `shouldSatisfy` isJust
+            -- Single-char non-substring returns Nothing
+            matchFuzzyToken "z" "abc" `shouldBe` Nothing
+
+        it "satisfies QuickCheck reflexivity and empty-query matching for matchFuzzyToken" $
+            property $ forAll
+                (listOf (elements ("abc123あいう/- " :: String)))
+                (\ rawStr ->
+                    let txt :: Text
+                        txt = Txt.pack rawStr
+                    in  (Txt.null txt || isJust (matchFuzzyToken txt txt))
+                            && isJust (matchFuzzyToken "" txt)
+                )
+
+        it "satisfies QuickCheck bounded-length, deduplication, and recency properties for recordMruItem" $
+            property $ forAll
+                (listOf (elements ([1 .. 10] :: [Int])))
+                (\ xs ->
+                    let mru :: [Int]
+                        mru = foldl' (flip (recordMruItem 4)) [] xs
+                    in  length mru <= 4
+                            && length mru == Set.size (Set.fromList mru)
+                            && take 1 mru == take 1 (reverse xs)
+                )
+
+        it "satisfies QuickCheck bounds invariants for clampActiveIndex and moveActiveIndex" $
+            property $ forAll
+                (elements ([0 .. 20] :: [Int]))
+                (\ cnt ->
+                    all (\ idx ->
+                            let c = clampActiveIndex cnt idx
+                                m1 = moveActiveIndex cnt idx 1
+                                m2 = moveActiveIndex cnt idx (-1)
+                            in  if cnt <= 0
+                                    then c == 0 && m1 == 0 && m2 == 0
+                                    else c >= 0 && c < cnt && m1 >= 0 && m1 < cnt && m2 >= 0 && m2 < cnt
+                        )
+                        [-30, -3, -1, 0, 1, cnt - 1, cnt, cnt + 5]
+                )
+
+        it "handles negative count and large negative delta safely in clampActiveIndex and moveActiveIndex" $ do
+            clampActiveIndex (-5) 2 `shouldBe` 0
+            moveActiveIndex (-5) 2 (-10) `shouldBe` 0
+            moveActiveIndex 5 1 (-7) `shouldBe` 4
+            moveActiveIndex 5 4 2 `shouldBe` 1
+
+        it "manages MRU rename/remove/boost, merges active server+cached summaries without stale trashed docs, and ranks docs & commands accurately" $ do
+            -- 1. MRU operations including offline local-* -> server ID promotion
+            docIdA <- expectRight (mkDocumentId "doc-a")
+            docIdB <- expectRight (mkDocumentId "doc-b")
+            docIdC <- expectRight (mkDocumentId "doc-c")
+            localId <- expectRight (mkDocumentId "local-123")
+            let mru1 = recordMruItem maxRecentDocuments docIdA []
+                mru2 = recordMruItem maxRecentDocuments localId mru1
+                mru3 = recordMruItem maxRecentDocuments docIdB mru2
+                mruPromoted = renameMruItem localId docIdC mru3
+            mruPromoted `shouldBe` [docIdB, docIdC, docIdA]
+            renameMruItem docIdC docIdB mruPromoted `shouldBe` [docIdB, docIdA]
+            removeMruItem docIdB mruPromoted `shouldBe` [docIdC, docIdA]
+            mruRankBonus mruPromoted docIdB `shouldSatisfy` (> mruRankBonus mruPromoted docIdC)
+            mruRankBonus mruPromoted docIdC `shouldSatisfy` (> mruRankBonus mruPromoted docIdA)
+            mruRankBonus mruPromoted localId `shouldBe` 0
+
+            -- 2. mergeQuickDocSummaries prefers fresher (updatedAt, revision) and equal-timestamp precedence (mSelected > serverDocs > cachedDocs)
+            rawDocA <- mkSampleDocument "doc-a" "銀河鉄道の夜"
+            rawDocB <- mkSampleDocument "doc-b" "設計メモ"
+            rawDocC <- mkSampleDocument "doc-c" "銀河旅行記"
+            rawDocUuid <- mkSampleDocument "550e8400-e29b-41d4-a716-44665544cafe" "春の随筆"
+            rawDocUntitled <- mkSampleDocument "doc-untitled" ""
+            folderNovel <- expectRight (mkFolderPath "小説/SF")
+            folderWork <- expectRight (mkFolderPath "仕事/メモ")
+            tagsSf <- expectRight (mkTagSetFromTexts ["SF", "長編"])
+            tagsNote <- expectRight (mkTagSetFromTexts ["設計"])
+            let mkSum :: Document -> Maybe FolderPath -> TagSet -> UTCTime -> Maybe UTCTime -> DocumentSummary
+                mkSum d mFol tSet upd mDel =
+                    let base = toDocumentSummary d
+                    in  DocumentSummary
+                            { id        = base.id
+                            , title     = base.title
+                            , format    = base.format
+                            , folder    = mFol
+                            , tags      = tSet
+                            , revision  = base.revision
+                            , createdAt = base.createdAt
+                            , updatedAt = upd
+                            , deletedAt = mDel
+                            }
+                sumA = mkSum rawDocA (Just folderNovel) tagsSf sampleUtcTime Nothing
+                sumB = mkSum rawDocB (Just folderWork) tagsNote sampleLaterUtcTime Nothing
+                sumC = mkSum rawDocC (Just folderNovel) tagsSf sampleUtcTime Nothing
+                sumUuid = mkSum rawDocUuid Nothing emptyTagSet sampleUtcTime Nothing
+                sumUntitled = mkSum rawDocUntitled Nothing emptyTagSet sampleUtcTime Nothing
+                sumBTrashedNewer = mkSum rawDocB (Just folderWork) tagsNote (addUTCTime 60 sampleLaterUtcTime) (Just (addUTCTime 60 sampleLaterUtcTime))
+                sumATrashedSameTime = mkSum rawDocA (Just folderNovel) tagsSf sampleUtcTime (Just sampleUtcTime)
+                merged = mergeQuickDocSummaries [sumA, sumB] [sumBTrashedNewer, sumC] Nothing
+            map (.id) merged `shouldBe` [docIdA, docIdC]
+            -- Equal updatedAt: active serverDocs overrides stale trashed cachedDocs; active mSelected is included; trashed mSelected is excluded
+            map (.id) (mergeQuickDocSummaries [sumA] [sumATrashedSameTime] (Just sumC)) `shouldBe` [docIdA, docIdC]
+            map (.id) (mergeQuickDocSummaries [sumA] [] (Just sumATrashedSameTime)) `shouldBe` []
+
+            -- 3. rankQuickDocCandidates: empty query puts MRU first; multi-word query matches across title + folder + tags; UUIDv4 IDs do NOT trigger false positives
+            let activeDocs = [sumA, sumB, sumC]
+                rankedEmpty = rankQuickDocCandidates "" "無題" [docIdC, docIdA] (Just docIdA) (Set.singleton docIdC) activeDocs
+            map (.summary.id) rankedEmpty `shouldBe` [docIdC, docIdA, docIdB]
+            map (.isRecent) rankedEmpty `shouldBe` [True, True, False]
+            map (.isCurrent) rankedEmpty `shouldBe` [False, True, False]
+            map (.isCached) rankedEmpty `shouldBe` [True, False, False]
+
+            let rankedMulti = rankQuickDocCandidates "小説　長編 鉄道" "無題" [] Nothing Set.empty activeDocs
+            map (.summary.id) rankedMulti `shouldBe` [docIdA]
+
+            let rankedFuzzy = rankQuickDocCandidates "sf 銀河" "無題" [docIdC] Nothing Set.empty activeDocs
+            map (.summary.id) rankedFuzzy `shouldBe` [docIdC, docIdA]
+
+            -- Regression guard: opaque UUIDv4 DocumentId must not cause false matches on hex digits or "cafe"
+            rankQuickDocCandidates "4" "無題" [] Nothing Set.empty [sumUuid] `shouldBe` []
+            rankQuickDocCandidates "cafe" "無題" [] Nothing Set.empty [sumUuid] `shouldBe` []
+            -- Blank-titled document matches untitledLabel fallback
+            map (.summary.id) (rankQuickDocCandidates "無題" "無題" [] Nothing Set.empty [sumUuid, sumUntitled])
+                `shouldBe` [sumUntitled.id]
+
+            -- 4. rankQuickCommandCandidates: enabled before disabled, MRU prioritized, multi-field keyword search
+            let cmdNew = QuickCommandCandidate
+                    { key          = PalKeyApp AppCmdNewDocument
+                    , category     = PalCatDocument
+                    , categoryName = "文書"
+                    , label        = "新規文書を作成"
+                    , description  = "新しい空の文書を作成する"
+                    , keywords     = ["new", "create"]
+                    , shortcutId   = Nothing
+                    , isDisabled   = False
+                    , isRecent     = False
+                    , action       = "new" :: Text
+                    }
+                cmdPrint = QuickCommandCandidate
+                    { key          = PalKeyApp AppCmdPrintDocument
+                    , category     = PalCatDocument
+                    , categoryName = "文書"
+                    , label        = "現在の文書を印刷"
+                    , description  = "ブラウザ印刷ダイアログを開く"
+                    , keywords     = ["print", "pdf"]
+                    , shortcutId   = Nothing
+                    , isDisabled   = False
+                    , isRecent     = False
+                    , action       = "print" :: Text
+                    }
+                cmdSaveDisabled = QuickCommandCandidate
+                    { key          = PalKeyApp AppCmdSaveDocument
+                    , category     = PalCatDocument
+                    , categoryName = "文書"
+                    , label        = "現在の文書を保存"
+                    , description  = "サーバへ明示保存する"
+                    , keywords     = ["save"]
+                    , shortcutId   = Just ScSave
+                    , isDisabled   = True
+                    , isRecent     = False
+                    , action       = "save" :: Text
+                    }
+                rankedCmds = rankQuickCommandCandidates "" [PalKeyApp AppCmdPrintDocument, PalKeyApp AppCmdSaveDocument] [cmdNew, cmdSaveDisabled, cmdPrint]
+            map (.action) rankedCmds `shouldBe` ["print", "new", "save"]
+            map (.isRecent) rankedCmds `shouldBe` [True, False, True]
+            map (.action) (rankQuickCommandCandidates "pdf 印刷" [] [cmdNew, cmdPrint, cmdSaveDisabled]) `shouldBe` ["print"]
+            scoreMultiFieldQuery ["missing"] [(3, "label")] `shouldBe` Nothing
+            initialPaletteUiState.paletteMode `shouldBe` PaletteModeCommands
+            maxRecentCommands `shouldBe` 32
+
+        it "integrates ScQuickSwitcher (Mod+Alt+K) into the 37-shortcut catalog without hijacking Mod+P print or conflicting with any existing binding" $ do
+            shortcutIdToKey ScQuickSwitcher `shouldBe` "quick_switcher"
+            shortcutIdFromKey "quick_switcher" `shouldBe` Just ScQuickSwitcher
+            encodeShortcutTarget (TargetBuiltin ScQuickSwitcher) `shouldBe` "builtin:quick_switcher"
+            parseShortcutTarget "builtin:quick_switcher" `shouldBe` Just (TargetBuiltin ScQuickSwitcher)
+            decodeEditorEventJson "{\"type\":\"openQuickSwitcher\"}" `shouldBe` Right EvtOpenQuickSwitcher
+            shortcutPrimaryKey PlatformStandard ScQuickSwitcher `shouldBe` "Ctrl+Alt+K"
+            shortcutPrimaryKey PlatformMac ScQuickSwitcher `shouldBe` "⌘⌥K"
+            forM_ [PlatformStandard, PlatformMac] $ \ plat -> do
+                let chords = defaultKeyChords plat ScQuickSwitcher
+                chords `shouldBe` [KeyChord True True False (KeyLetter 'K')]
+                forM_ chords $ \ ch -> do
+                    validateKeyChord plat ch `shouldBe` Right ()
+                    findConflictingTargets plat Map.empty Set.empty (TargetBuiltin ScQuickSwitcher) ch `shouldBe` []
+                -- Native Mod+P print is untouched by default, while users may optionally rebind ScQuickSwitcher to Mod+P in M31
+                let modP = KeyChord True False False (KeyLetter 'P')
+                validateKeyChord plat modP `shouldBe` Right ()
+                findConflictingTargets plat Map.empty Set.empty (TargetBuiltin ScQuickSwitcher) modP `shouldBe` []
+                let allIds = concatMap (map (.shortcutId) . (.entries)) (shortcutCatalog jaMessages plat)
+                ScQuickSwitcher `shouldSatisfy` (`elem` allIds)
+                length allIds `shouldBe` 37
+
+            -- App.hs closes overflow menus and avoids unnecessary preview/stats/selectedDoc work on EvtOpenQuickSwitcher
+            (env, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 204 "")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            authBase <- mkAuthenticatedState
+            let stWithMenus :: ClientState
+                stWithMenus = authBase { headerMenuOpen = True, toolbarMenuOpen = True }
+            (stAfterEvt, _) <- runActionQueue env [EditorEventReceived EvtOpenQuickSwitcher] stWithMenus
+            stAfterEvt.headerMenuOpen `shouldBe` False
+            stAfterEvt.toolbarMenuOpen `shouldBe` False
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

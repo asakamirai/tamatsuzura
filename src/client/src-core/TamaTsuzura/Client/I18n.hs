@@ -1655,6 +1655,10 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ スタンドアロン HTML 出力: 横書き選択肢
     , exportHtmlWritingVertical      :: !Text
       -- ^ スタンドアロン HTML 出力: 縦書き選択肢
+    , shortcutLabelQuickSwitcher     :: !Text
+      -- ^ ショートカット一覧モーダル用の文書クイックスイッチャー起動操作名
+    , shortcutNoteQuickSwitcher      :: !Text
+      -- ^ 文書クイックスイッチャーの印刷ショートカット共存および代替導線注記
     } deriving (Eq, Show)
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -2452,6 +2456,8 @@ jaMessages = UiMessages
         , exportHtmlWritingLabel         = "HTML の書字方向"
         , exportHtmlWritingHorizontal    = "横書き（標準）"
         , exportHtmlWritingVertical      = "縦書き（小説・日本語文芸向け）"
+        , shortcutLabelQuickSwitcher     = "文書クイックスイッチャー"
+        , shortcutNoteQuickSwitcher      = "ブラウザ標準の印刷 (Ctrl+P / ⌘P) を維持しています。設定から任意のキーへ変更でき、ヘッダ・一覧からも開けます。"
         }
     }
 

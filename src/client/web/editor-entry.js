@@ -1593,6 +1593,7 @@ class TamaTsuzuraEditorManager {
     const inNativeInput = isNativeInputTarget(target);
     const hasActiveModal = Boolean(typeof document !== "undefined" && document.querySelector(".tt-modal-backdrop"));
     const hasShortcutsModal = Boolean(typeof document !== "undefined" && document.querySelector(".tt-shortcuts-modal"));
+    const hasCommandPaletteModal = Boolean(typeof document !== "undefined" && document.querySelector(".tt-command-palette"));
     const editorShellEl = typeof document !== "undefined" ? document.querySelector(".tt-editor-shell") : null;
     const hasVisibleEditorShell = Boolean(editorShellEl && editorShellEl.offsetParent !== null);
     const hasSidePanelOpen = Boolean(typeof document !== "undefined" && document.querySelector(".tt-history-open, .tt-extensions-open"));
@@ -1621,6 +1622,18 @@ class TamaTsuzuraEditorManager {
         event.preventDefault();
         event.stopPropagation();
         this.emit({ type: "openShortcutsHelp" });
+      }
+      return;
+    }
+
+    // Quick Switcher works on any authenticated screen (even with no document selected or on list pane)
+    // and toggles/switches cleanly when the palette modal is already open.
+    if (actionTarget === "builtin:quick_switcher") {
+      if (isAuthenticatedUi && (!hasActiveModal || hasCommandPaletteModal)) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.flushPendingBeforeShortcutEmit();
+        this.emit({ type: "openQuickSwitcher" });
       }
       return;
     }

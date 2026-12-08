@@ -931,7 +931,7 @@ data UserExtensionPrefs = UserExtensionPrefs
     , commandParams   :: !(Map (ExtensionId, CommandId) (Map Text Text))
       -- ^ コマンド別パラメータ設定マップ
     , customShortcuts :: !CustomShortcutMap
-      -- ^ カスタムショートカット設定マップ (標準 36 操作 + 拡張コマンド)
+      -- ^ カスタムショートカット設定マップ (標準 37 操作 + 拡張コマンド)
     , keyboardMacros  :: !MacroStore
       -- ^ 複数スロットのキーボードマクロ設定・手順データ
     , writingGoals    :: !(Map DocumentId Int)

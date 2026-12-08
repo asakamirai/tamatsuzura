@@ -102,7 +102,7 @@ data ShortcutCategory
       -- ^ キーボードマクロ録画・再生・管理
     deriving (Eq, Ord, Show, Enum, Bounded)
 
--- | サポート対象となる全標準ショートカット (36 操作) の型安全な識別子。
+-- | サポート対象となる全標準ショートカット (37 操作) の型安全な識別子。
 data ShortcutId
     = ScSave
       -- ^ 明示的保存
@@ -164,6 +164,8 @@ data ShortcutId
       -- ^ ライブアウトラインパネルの開閉
     | ScToggleZenMode
       -- ^ 集中（Zen）モードの切替
+    | ScQuickSwitcher
+      -- ^ 文書クイックスイッチャー
     | ScCommandPalette
       -- ^ 拡張コマンドパレット
     | ScShortcutsHelp
@@ -212,6 +214,7 @@ shortcutIdToKey scId = case scId of
     ScTogglePreview     -> "toggle_preview"
     ScToggleOutline     -> "toggle_outline"
     ScToggleZenMode     -> "toggle_zen_mode"
+    ScQuickSwitcher     -> "quick_switcher"
     ScCommandPalette    -> "command_palette"
     ScShortcutsHelp     -> "shortcuts_help"
     ScMacroToggleRecord -> "macro_toggle_record"
@@ -270,11 +273,11 @@ data KeyChord = KeyChord
       -- ^ 主キー識別子
     } deriving (Eq, Ord, Show)
 
--- | カスタマイズ対象（標準 36 操作 + 拡張コマンド）。
+-- | カスタマイズ対象（標準 37 操作 + 拡張コマンド）。
 -- @client-core@ のパッケージ境界に従い、@tamatsuzura-extension-api@ の抽象識別子のみ使用する。
 data ShortcutTarget
     = TargetBuiltin !ShortcutId
-      -- ^ 標準ショートカット 36 操作
+      -- ^ 標準ショートカット 37 操作
     | TargetExtension !ExtensionId !CommandId
       -- ^ 同梱拡張機能のコマンド
     deriving (Eq, Ord, Show)
@@ -499,6 +502,7 @@ defaultKeyChords platform scId = case scId of
     ScTogglePreview     -> [mkModAlt (KeyLetter 'P')]
     ScToggleOutline     -> [mkModAlt (KeyLetter 'O')]
     ScToggleZenMode     -> [mkModAlt (KeyLetter 'Z')]
+    ScQuickSwitcher     -> [mkModAlt (KeyLetter 'K')]
     ScCommandPalette    -> [mkModShift (KeyLetter 'P')]
     ScShortcutsHelp     -> [mkMod (KeySymbol SymSlash)]
     ScMacroToggleRecord -> [mkModAltShift (KeyLetter 'R')]
@@ -601,7 +605,7 @@ effectivePrimaryKey platform customMap scId =
         (k : _) -> Just k
         []      -> Nothing
 
--- | 指定キーが他の操作（標準 36 操作および既知拡張コマンド、無効化中の拡張含む）と衝突する一覧を返す。
+-- | 指定キーが他の操作（標準 37 操作および既知拡張コマンド、無効化中の拡張含む）と衝突する一覧を返す。
 findConflictingTargets ::
        ShortcutPlatform
     -> CustomShortcutMap
@@ -865,6 +869,7 @@ shortcutLabel msgs scId = case scId of
     ScTogglePreview     -> msgs.shortcutLabelTogglePreview
     ScToggleOutline     -> msgs.editorToolsUi.shortcutLabelToggleOutline
     ScToggleZenMode     -> msgs.editorToolsUi.shortcutLabelToggleZenMode
+    ScQuickSwitcher     -> msgs.editorToolsUi.shortcutLabelQuickSwitcher
     ScCommandPalette    -> msgs.shortcutLabelCommandPalette
     ScShortcutsHelp     -> msgs.shortcutLabelShortcutsHelp
     ScMacroToggleRecord -> msgs.macroUi.shortcutLabelToggleRecord
@@ -996,6 +1001,7 @@ shortcutCatalogWithCustom msgs platform customMap =
         [ mkEntry ShortcutCatViewTools ScTogglePreview  msgs.shortcutLabelTogglePreview               Nothing
         , mkEntry ShortcutCatViewTools ScToggleOutline  msgs.editorToolsUi.shortcutLabelToggleOutline Nothing
         , mkEntry ShortcutCatViewTools ScToggleZenMode  msgs.editorToolsUi.shortcutLabelToggleZenMode Nothing
+        , mkEntry ShortcutCatViewTools ScQuickSwitcher  msgs.editorToolsUi.shortcutLabelQuickSwitcher (Just msgs.editorToolsUi.shortcutNoteQuickSwitcher)
         , mkEntry ShortcutCatViewTools ScCommandPalette msgs.shortcutLabelCommandPalette              (Just msgs.shortcutNotePaletteFallback)
         , mkEntry ShortcutCatViewTools ScShortcutsHelp  msgs.shortcutLabelShortcutsHelp               Nothing
         ]

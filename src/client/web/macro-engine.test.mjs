@@ -602,8 +602,9 @@ test("countCodePointsFromIter counts BMP, surrogate pairs, cross-chunk surrogate
   assert.equal(countCodePointsFromIter(makeChunkIter(["\uD83D", "x", "\uDE00"])), 3);
 });
 
-test("M47/M48: builtin:toggle_outline and builtin:toggle_zen_mode are excluded from keyboard macro recording", () => {
+test("M47/M48/M50: builtin:toggle_outline, builtin:toggle_zen_mode, and builtin:quick_switcher are excluded from keyboard macro recording", () => {
   assert.equal(shouldRecordShortcutTarget("builtin:toggle_outline"), false);
   assert.equal(shouldRecordShortcutTarget("builtin:toggle_zen_mode"), false);
+  assert.equal(shouldRecordShortcutTarget("builtin:quick_switcher"), false);
   assert.equal(shouldRecordShortcutTarget("builtin:bold"), true);
 });

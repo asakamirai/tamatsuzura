@@ -1702,7 +1702,7 @@ data ClientState = ClientState
     , shortcutPlatform             :: !ShortcutPlatform
       -- ^ 実行環境のショートカット表記プラットフォーム (@PlatformStandard@ / @PlatformMac@)
     , customShortcuts              :: !CustomShortcutMap
-      -- ^ ユーザー別のカスタムショートカット設定マップ (標準 36 操作 + 拡張コマンド)
+      -- ^ ユーザー別のカスタムショートカット設定マップ (標準 37 操作 + 拡張コマンド)
     , macroStore                   :: !MacroStore
       -- ^ ユーザー別のキーボードマクロ複数スロット・直前再生設定
     , macroUiState                 :: !MacroUiState
@@ -4635,6 +4635,8 @@ applyEditorEvent evt state = case evt of
             }
     EvtOpenCommandPalette ->
         state
+    EvtOpenQuickSwitcher ->
+        state
     EvtTogglePreview ->
         state
     EvtToggleOutline ->
@@ -4802,6 +4804,7 @@ mayAffectPreview action = case action of
     EditorEventReceived EvtCloseSearch                 -> False
     EditorEventReceived EvtSaveShortcut                -> False
     EditorEventReceived EvtOpenCommandPalette          -> False
+    EditorEventReceived EvtOpenQuickSwitcher           -> False
     EditorEventReceived EvtOpenShortcutsHelp           -> False
     EditorEventReceived EvtShortcutKeyRecorded{}       -> False
     EditorEventReceived EvtShortcutRecordCancelled     -> False
@@ -4993,6 +4996,8 @@ mayAffectWritingStats action = case action of
     JumpToOutlineHeading{}                         -> False
     EditorEventReceived EvtToggleOutline           -> False
     EditorEventReceived EvtToggleZenMode           -> False
+    EditorEventReceived EvtOpenCommandPalette      -> False
+    EditorEventReceived EvtOpenQuickSwitcher       -> False
     EditorEventReceived EvtSplitRatioChanged{}     -> False
     DismissError                                   -> False
     DismissNotice                                  -> False
@@ -5053,6 +5058,7 @@ shouldCloseOverflowMenus action = case action of
     EditorEventReceived EvtToggleZenMode      -> True
     ToggleShortcutsModal                      -> True
     EditorEventReceived EvtOpenCommandPalette -> True
+    EditorEventReceived EvtOpenQuickSwitcher  -> True
     EditorEventReceived EvtTogglePreview      -> True
     EditorEventReceived EvtOpenShortcutsHelp  -> True
     ToggleAccountSettings                           -> True
@@ -5103,6 +5109,7 @@ mayChangeSelectedDocument action = case action of
     EditorEventReceived EvtOpenSearch{}            -> False
     EditorEventReceived EvtCloseSearch             -> False
     EditorEventReceived EvtOpenCommandPalette      -> False
+    EditorEventReceived EvtOpenQuickSwitcher       -> False
     EditorEventReceived EvtTogglePreview           -> False
     EditorEventReceived EvtToggleOutline           -> False
     EditorEventReceived EvtToggleZenMode           -> False
@@ -7170,6 +7177,9 @@ updateClientCore env action = case action of
                     , shortcutsModalOpen  = not opening && s.shortcutsModalOpen
                     }
                 when opening (io_ (env.sendEditorCmd CmdFocusCommandPaletteInput))
+        EvtOpenQuickSwitcher ->
+            -- Phase 2 でクイックスイッチャーモーダル UI 起動へ接続する
+            pure ()
         EvtTogglePreview -> do
             st <- get
             when (isJust st.selectedDocument

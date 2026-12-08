@@ -27,6 +27,8 @@ const MAC_OPTION_KEY_FALLBACK = {
   "\u00d8": "O", // Ø (Option+Shift+O)
   "\u03a9": "Z", // Ω (Option+Z)
   "\u00b8": "Z", // ¸ (Option+Shift+Z)
+  "\u02da": "K", // ˚ (Option+K)
+  "\uf8ff": "K", //  (Option+Shift+K)
   "\u00ae": "R", // ® (Option+R)
   "\u2030": "R", // ‰ (Option+Shift+R)
   "\u2202": "D", // ∂ (Option+D)
@@ -248,6 +250,7 @@ export function buildDefaultShortcutBindings(isMacPlatform) {
     { chord: "Mod+Alt+P", target: "builtin:toggle_preview", markdownOnly: false },
     { chord: "Mod+Alt+O", target: "builtin:toggle_outline", markdownOnly: false },
     { chord: "Mod+Alt+Z", target: "builtin:toggle_zen_mode", markdownOnly: false },
+    { chord: "Mod+Alt+K", target: "builtin:quick_switcher", markdownOnly: false },
     { chord: "Mod+Shift+P", target: "builtin:command_palette", markdownOnly: false },
     { chord: "Mod+/", target: "builtin:shortcuts_help", markdownOnly: false },
     { chord: "Mod+Alt+Shift+R", target: "builtin:macro_toggle_record", markdownOnly: false },

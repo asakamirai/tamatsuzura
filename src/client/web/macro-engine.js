@@ -75,6 +75,7 @@ const EXCLUDED_SHORTCUT_TARGETS = new Set([
   "builtin:toggle_preview",
   "builtin:toggle_outline",
   "builtin:toggle_zen_mode",
+  "builtin:quick_switcher",
   "builtin:command_palette",
   "builtin:shortcuts_help",
   "builtin:macro_toggle_record",

@@ -33,6 +33,7 @@ library client-core
     TamaTsuzura.Client.Macro
     TamaTsuzura.Client.Markdown
     TamaTsuzura.Client.OfflineSync
+    TamaTsuzura.Client.QuickPalette
     TamaTsuzura.Client.Routing
     TamaTsuzura.Client.Shortcuts
     TamaTsuzura.Client.View
@@ -69,6 +70,7 @@ library
     , TamaTsuzura.Client.Macro
     , TamaTsuzura.Client.Markdown
     , TamaTsuzura.Client.OfflineSync
+    , TamaTsuzura.Client.QuickPalette
     , TamaTsuzura.Client.Routing
     , TamaTsuzura.Client.Shortcuts
     , TamaTsuzura.Client.View
