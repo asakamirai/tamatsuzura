@@ -31,6 +31,7 @@ module TamaTsuzura.Server.Api
     , RevisionListQuery(..)
     , defaultRevisionListQuery
     , parseRevisionListQuery
+    , CompareRevisionsQuery(..)
     , parseCompareRevisionsQuery
     , parseFoldersStatusQuery
     , parseDocumentIdParam
@@ -115,6 +116,7 @@ import           TamaTsuzura.Common.Auth
     , UpdateProfileRequest
     , UserProfile
     )
+import           TamaTsuzura.Common.Diff          (defaultContextLines)
 import           TamaTsuzura.Common.Document
     ( Document
     , DocumentId
@@ -133,7 +135,13 @@ import           TamaTsuzura.Common.Revision
     , RevisionDetail
     , RevisionListResponse
     )
-import           TamaTsuzura.Common.Validation    (maxListLimit, minListLimit, minRevisionNumber)
+import           TamaTsuzura.Common.Validation
+    ( maxDiffContextLines
+    , maxListLimit
+    , minDiffContextLines
+    , minListLimit
+    , minRevisionNumber
+    )
 import           TamaTsuzura.Server.Storage.Auth  (AuthenticatedSession)
 import           Text.Read                        (readMaybe)
 
@@ -296,6 +304,7 @@ type DocumentRevisionsApi
         :> SessionAuth
         :> QueryParam "from" Text
         :> QueryParam "to" Text
+        :> QueryParam "context" Text
         :> Get '[JSON] RevisionCompareResponse
       :<|> Capture "revision" Text
         :> DocumentRevisionByNumberApi
@@ -480,15 +489,31 @@ parseDocumentIdParam raw = first validationErrorToApiError (mkDocumentId raw)
 parseRevisionNumberParam :: Text -> Either ApiError RevisionNumber
 parseRevisionNumberParam = parseNamedRevisionNumber "revision"
 
--- | @GET /api/documents/{id}/revisions/compare@ の必須クエリパラメータ (@from@, @to@) を検証する。
+-- | @GET /api/documents/{id}/revisions/compare@ の検証済みクエリパラメータ。
+data CompareRevisionsQuery = CompareRevisionsQuery
+    { fromRevision :: !RevisionNumber
+      -- ^ 比較元リビジョン番号 (1 始まり)
+    , toRevision   :: !RevisionNumber
+      -- ^ 比較先リビジョン番号 (1 始まり)
+    , contextLines :: !Int
+      -- ^ unified diff のコンテキスト行数 (@minDiffContextLines .. maxDiffContextLines@、既定 @defaultContextLines@)
+    } deriving (Eq, Show)
+
+-- | @GET /api/documents/{id}/revisions/compare@ のクエリパラメータ (@from@, @to@, 任意 @context@) を検証する。
 parseCompareRevisionsQuery ::
        Maybe Text
     -> Maybe Text
-    -> Either ApiError (RevisionNumber, RevisionNumber)
-parseCompareRevisionsQuery mFrom mTo = do
+    -> Maybe Text
+    -> Either ApiError CompareRevisionsQuery
+parseCompareRevisionsQuery mFrom mTo mContext = do
     fromRev <- parseRequired "from" mFrom
     toRev   <- parseRequired "to" mTo
-    Right (fromRev, toRev)
+    ctx     <- parseContextParam mContext
+    Right CompareRevisionsQuery
+        { fromRevision = fromRev
+        , toRevision   = toRev
+        , contextLines = ctx
+        }
   where
     parseRequired :: Text -> Maybe Text -> Either ApiError RevisionNumber
     parseRequired paramName Nothing       = Left ApiError
@@ -497,6 +522,26 @@ parseCompareRevisionsQuery mFrom mTo = do
         , field   = Just paramName
         }
     parseRequired paramName (Just rawVal) = parseNamedRevisionNumber paramName rawVal
+
+    parseContextParam :: Maybe Text -> Either ApiError Int
+    parseContextParam Nothing       = Right defaultContextLines
+    parseContextParam (Just rawVal) =
+        parseBoundedInteger
+            "context"
+            rawVal
+            (toInteger minDiffContextLines)
+            (toInteger maxDiffContextLines)
+            contextRangeMessage
+
+    contextRangeMessage :: Text -> Text
+    contextRangeMessage rawVal =
+        "Diff context lines "
+            <> rawVal
+            <> " is out of range ("
+            <> Txt.pack (show minDiffContextLines)
+            <> ".."
+            <> Txt.pack (show maxDiffContextLines)
+            <> ")"
 
 parseNamedRevisionNumber :: Text -> Text -> Either ApiError RevisionNumber
 parseNamedRevisionNumber paramName raw = do

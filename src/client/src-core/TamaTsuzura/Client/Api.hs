@@ -60,6 +60,7 @@ module TamaTsuzura.Client.Api
     , buildListRevisionsRequest
     , buildGetRevisionRequest
     , buildCompareRevisionsRequest
+    , buildCompareRevisionsRequestWithContext
     , buildRestoreRevisionRequest
     , parseJsonResponse
     , parseNoContentResponse
@@ -90,6 +91,7 @@ module TamaTsuzura.Client.Api
     , listDocumentRevisions
     , getDocumentRevision
     , compareDocumentRevisions
+    , compareDocumentRevisionsWithContext
     , restoreDocumentRevision
     ) where
 
@@ -748,15 +750,31 @@ buildCompareRevisionsRequest ::
     -> RevisionNumber
     -> RevisionNumber
     -> HttpRequest
-buildCompareRevisionsRequest base docId fromRev toRev = HttpRequest
-    { method  = MethodGet
-    , url     = documentEndpointUrl
-        base
-        docId
-        ("/revisions/compare?from=" <> toText fromRev <> "&to=" <> toText toRev)
-    , headers = acceptJsonHeaders
-    , body    = Nothing
-    }
+buildCompareRevisionsRequest base docId fromRev toRev =
+    buildCompareRevisionsRequestWithContext base docId fromRev toRev Nothing
+
+-- | @GET /api/documents/{id}/revisions/compare?from={r1}&to={r2}[&context={n}]@ のリクエストを構築する。
+buildCompareRevisionsRequestWithContext ::
+       ApiBaseUrl
+    -> DocumentId
+    -> RevisionNumber
+    -> RevisionNumber
+    -> Maybe Int
+    -> HttpRequest
+buildCompareRevisionsRequestWithContext base docId fromRev toRev mContext =
+    let contextSuffix :: Text
+        contextSuffix = case mContext of
+            Nothing  -> ""
+            Just ctx -> "&context=" <> Txt.pack (show ctx)
+    in  HttpRequest
+            { method  = MethodGet
+            , url     = documentEndpointUrl
+                base
+                docId
+                ("/revisions/compare?from=" <> toText fromRev <> "&to=" <> toText toRev <> contextSuffix)
+            , headers = acceptJsonHeaders
+            , body    = Nothing
+            }
 
 -- | @POST /api/documents/{id}/revisions/{revision}/restore@ のリクエストを CSRF ヘッダ付きで構築する。
 buildRestoreRevisionRequest ::
@@ -952,7 +970,22 @@ compareDocumentRevisions ::
     -> RevisionNumber
     -> IO (Either ApiClientError RevisionCompareResponse)
 compareDocumentRevisions client docId fromRev toRev =
-    executeRequest client (buildCompareRevisionsRequest client.baseUrl docId fromRev toRev) (parseJsonResponse 200)
+    compareDocumentRevisionsWithContext client docId fromRev toRev Nothing
+
+-- | コンテキスト行数を指定して任意 2 リビジョン間の差分比較
+-- (@GET /api/documents/{id}/revisions/compare?from={r1}&to={r2}[&context={n}]@) を取得する。
+compareDocumentRevisionsWithContext ::
+       ApiClient
+    -> DocumentId
+    -> RevisionNumber
+    -> RevisionNumber
+    -> Maybe Int
+    -> IO (Either ApiClientError RevisionCompareResponse)
+compareDocumentRevisionsWithContext client docId fromRev toRev mContext =
+    executeRequest
+        client
+        (buildCompareRevisionsRequestWithContext client.baseUrl docId fromRev toRev mContext)
+        (parseJsonResponse 200)
 
 -- | 稼働中文書を過去リビジョンへ復元 (@POST /api/documents/{id}/revisions/{revision}/restore@) する。
 restoreDocumentRevision ::

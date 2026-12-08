@@ -51,7 +51,12 @@ import           TamaTsuzura.Common.Auth
     , mkUserId
     , mkUsername
     )
-import           TamaTsuzura.Common.Diff            (emptyUnifiedDiff, generateUnifiedDiff)
+import           TamaTsuzura.Common.Diff
+    ( defaultContextLines
+    , emptyUnifiedDiff
+    , generateUnifiedDiff
+    , generateUnifiedDiffWithContext
+    )
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
@@ -76,7 +81,8 @@ import           TamaTsuzura.Common.Revision
     )
 import           TamaTsuzura.Common.Text            (ToText(..))
 import           TamaTsuzura.Server.Api
-    ( RawRevisionListQuery(..)
+    ( CompareRevisionsQuery(..)
+    , RawRevisionListQuery(..)
     , RevisionListQuery(..)
     , defaultRevisionListQuery
     , emptyRawRevisionListQuery
@@ -96,6 +102,7 @@ import           TamaTsuzura.Server.Storage
     , StorageError(..)
     , StorageHandle
     , compareDocumentRevisions
+    , compareDocumentRevisionsWithContext
     , createDocumentWith
     , defaultStorageConfig
     , getDocument
@@ -739,6 +746,38 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
             cmpFwd.bodyDiff `shouldBe` generateUnifiedDiff "rev-5\n" "rev-25\n"
             cmpRev.bodyDiff `shouldBe` generateUnifiedDiff "rev-25\n" "rev-5\n"
 
+            -- Direct storage compareDocumentRevisionsWithContext clamps out-of-range context to [0, 50]
+            docClampId <- mustRight (mkDocumentId "doc-ctx-clamp")
+            let clampLines :: [Text]
+                clampLines = ["pad-" <> Txt.pack (show i) | i <- [1 .. 60 :: Int]]
+                clampBody1 :: Text
+                clampBody1 = Txt.unlines (clampLines <> ["mid-v1"] <> clampLines)
+                clampBody2 :: Text
+                clampBody2 = Txt.unlines (clampLines <> ["mid-v2"] <> clampLines)
+            _ <- mustRight =<< withStorage baseCfg (\ h -> createDocumentWith h ownerId docClampId (utcAt 2026 11 22 0 5 0) CreateDocumentRequest
+                { title    = emptyDocumentTitle
+                , body     = DocumentBody clampBody1
+                , format   = FormatMarkdown
+                , folder   = Nothing
+                , tags     = emptyTagSet
+                , isPinned = False
+                })
+            _ <- mustRight =<< withStorage baseCfg (\ h -> updateDocumentAt h ownerId docClampId (utcAt 2026 11 22 0 5 1) UpdateDocumentRequest
+                { title         = emptyDocumentTitle
+                , body          = DocumentBody clampBody2
+                , format        = FormatMarkdown
+                , folder        = Nothing
+                , tags          = emptyTagSet
+                , isPinned      = Nothing
+                , baseRevision  = Nothing
+                , baseUpdatedAt = Nothing
+                })
+            r2 <- mustRight (mkRevisionNumber 2)
+            cmpClampNeg <- mustRight =<< withStorage baseCfg (\ h -> compareDocumentRevisionsWithContext h ownerId docClampId r1 r2 (-5))
+            cmpClampMax <- mustRight =<< withStorage baseCfg (\ h -> compareDocumentRevisionsWithContext h ownerId docClampId r1 r2 999)
+            cmpClampNeg.bodyDiff `shouldBe` generateUnifiedDiffWithContext 0 clampBody1 clampBody2
+            cmpClampMax.bodyDiff `shouldBe` generateUnifiedDiffWithContext 50 clampBody1 clampBody2
+
             -- Tampering with r20 checkpoint snapshot_body must be caught by content_hash verification
             SQLite.withConnection dbStr $ \ conn ->
                 SQLite.execute
@@ -1099,10 +1138,21 @@ revisionApiSpec = describe "Revision history HTTP REST API endpoints" $ do
 
     it "compares any two revisions with metadata flags, handles reverse/same revision, validates params, and enforces owner isolation" $
         withTestApp $ \ app -> do
-            assertFieldError "from" (parseCompareRevisionsQuery Nothing (Just "2"))
-            assertFieldError "to"   (parseCompareRevisionsQuery (Just "1") Nothing)
-            assertFieldError "from" (parseCompareRevisionsQuery (Just "0") (Just "2"))
-            assertFieldError "to"   (parseCompareRevisionsQuery (Just "1") (Just "abc"))
+            assertFieldError "from"    (parseCompareRevisionsQuery Nothing (Just "2") Nothing)
+            assertFieldError "to"      (parseCompareRevisionsQuery (Just "1") Nothing Nothing)
+            assertFieldError "from"    (parseCompareRevisionsQuery (Just "0") (Just "2") Nothing)
+            assertFieldError "to"      (parseCompareRevisionsQuery (Just "1") (Just "abc") Nothing)
+            assertFieldError "context" (parseCompareRevisionsQuery (Just "1") (Just "2") (Just "-1"))
+            assertFieldError "context" (parseCompareRevisionsQuery (Just "1") (Just "2") (Just "51"))
+            assertFieldError "context" (parseCompareRevisionsQuery (Just "1") (Just "2") (Just "abc"))
+            assertFieldError "context" (parseCompareRevisionsQuery (Just "1") (Just "2") (Just ""))
+            assertFieldError "context" (parseCompareRevisionsQuery (Just "1") (Just "2") (Just "99999999999999999999999"))
+            parsedDefCtx <- mustRight (parseCompareRevisionsQuery (Just "1") (Just "2") Nothing)
+            parsedDefCtx.contextLines `shouldBe` defaultContextLines
+            parsedZeroCtx <- mustRight (parseCompareRevisionsQuery (Just "1") (Just "2") (Just "0"))
+            parsedZeroCtx.contextLines `shouldBe` 0
+            parsedMaxCtx <- mustRight (parseCompareRevisionsQuery (Just "1") (Just "2") (Just "50"))
+            parsedMaxCtx.contextLines `shouldBe` 50
 
             WaiTest.runSession
                 ( do
@@ -1160,6 +1210,58 @@ revisionApiSpec = describe "Revision history HTTP REST API endpoints" $ do
                     liftEq cmpFwd.titleChanged True
                     liftEq cmpFwd.formatChanged True
                     liftEq cmpFwd.bodyDiff (generateUnifiedDiff "line1\nline2\n" "line1\nline2-v3\nline3\n")
+
+                    -- 1b. Custom context query on multi-line body verifies distinct 0 / 3 / 10 contexts & 400 validation
+                    let bodyLong1 :: Text
+                        bodyLong1 = Txt.unlines ["ctx1", "ctx2", "ctx3", "ctx4", "ctx5", "target-v1", "ctx6", "ctx7", "ctx8", "ctx9", "ctx10"]
+                        bodyLong2 :: Text
+                        bodyLong2 = Txt.unlines ["ctx1", "ctx2", "ctx3", "ctx4", "ctx5", "target-v2", "ctx6", "ctx7", "ctx8", "ctx9", "ctx10"]
+                        payloadCtx1 :: LazyBS.ByteString
+                        payloadCtx1 = Aeson.encode $ Aeson.object
+                            [ "title"  Aeson..= ("コンテキスト確認" :: Text)
+                            , "body"   Aeson..= bodyLong1
+                            , "format" Aeson..= ("markdown" :: Text)
+                            ]
+                        payloadCtx2 :: LazyBS.ByteString
+                        payloadCtx2 = Aeson.encode $ Aeson.object
+                            [ "title"  Aeson..= ("コンテキスト確認" :: Text)
+                            , "body"   Aeson..= bodyLong2
+                            , "format" Aeson..= ("markdown" :: Text)
+                            , "tags"   Aeson..= ([] :: [Text])
+                            ]
+                    resCtxDoc <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite (Just payloadCtx1)
+                    WaiTest.assertStatus 201 resCtxDoc
+                    ctxDoc <- liftDecode resCtxDoc :: WaiTest.Session Document
+                    let ctxDocPath :: ByteString
+                        ctxDocPath = "/api/documents/" <> TxtEnc.encodeUtf8 (toText ctxDoc.id)
+                        ctxCmpBase :: ByteString
+                        ctxCmpBase = ctxDocPath <> "/revisions/compare"
+                    resCtxUpd <- sendJsonRequest Http.methodPut ctxDocPath aliceWrite (Just payloadCtx2)
+                    WaiTest.assertStatus 200 resCtxUpd
+
+                    resCtx0 <- sendJsonRequest Http.methodGet (ctxCmpBase <> "?from=1&to=2&context=0") aliceRead Nothing
+                    WaiTest.assertStatus 200 resCtx0
+                    cmpCtx0 <- liftDecode resCtx0 :: WaiTest.Session RevisionCompareResponse
+                    liftEq cmpCtx0.bodyDiff (generateUnifiedDiffWithContext 0 bodyLong1 bodyLong2)
+
+                    resCtxDef <- sendJsonRequest Http.methodGet (ctxCmpBase <> "?from=1&to=2") aliceRead Nothing
+                    WaiTest.assertStatus 200 resCtxDef
+                    cmpCtxDef <- liftDecode resCtxDef :: WaiTest.Session RevisionCompareResponse
+                    liftEq cmpCtxDef.bodyDiff (generateUnifiedDiffWithContext 3 bodyLong1 bodyLong2)
+
+                    resCtx10 <- sendJsonRequest Http.methodGet (ctxCmpBase <> "?from=1&to=2&context=10") aliceRead Nothing
+                    WaiTest.assertStatus 200 resCtx10
+                    cmpCtx10 <- liftDecode resCtx10 :: WaiTest.Session RevisionCompareResponse
+                    liftEq cmpCtx10.bodyDiff (generateUnifiedDiffWithContext 10 bodyLong1 bodyLong2)
+                    liftEq (cmpCtx0.bodyDiff /= cmpCtxDef.bodyDiff && cmpCtxDef.bodyDiff /= cmpCtx10.bodyDiff) True
+
+                    resCtxNeg <- sendJsonRequest Http.methodGet (ctxCmpBase <> "?from=1&to=2&context=-1") aliceRead Nothing
+                    WaiTest.assertStatus 400 resCtxNeg
+                    errCtxNeg <- liftDecode resCtxNeg :: WaiTest.Session ApiError
+                    liftEq errCtxNeg.code ErrValidation
+                    liftEq errCtxNeg.field (Just "context")
+                    resCtxOver <- sendJsonRequest Http.methodGet (ctxCmpBase <> "?from=1&to=2&context=51") aliceRead Nothing
+                    WaiTest.assertStatus 400 resCtxOver
 
                     -- 2. Reverse comparison r3 -> r1
                     resRev <- sendJsonRequest Http.methodGet (cmpBase <> "?from=3&to=1") aliceRead Nothing

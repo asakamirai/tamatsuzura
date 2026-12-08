@@ -37,6 +37,7 @@ module TamaTsuzura.Server.Storage
     , listDocumentRevisions
     , getDocumentRevision
     , compareDocumentRevisions
+    , compareDocumentRevisionsWithContext
     , restoreDocumentRevision
     , restoreDocumentRevisionAt
       -- re-export
@@ -130,6 +131,7 @@ import           TamaTsuzura.Server.Storage.FileMode (setOwnerOnlyDirMode, setOw
 import           TamaTsuzura.Server.Storage.Revision
     ( PreparedRevision(..)
     , compareDocumentRevisions
+    , compareDocumentRevisionsWithContext
     , computeRevisionContentHash
     , getDocumentRevision
     , insertInitialRevisionInTx

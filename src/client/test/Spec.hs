@@ -37,6 +37,7 @@ import           TamaTsuzura.Client.Api
     , HttpResponse(..)
     , HttpTransport(..)
     , buildCompareRevisionsRequest
+    , buildCompareRevisionsRequestWithContext
     , buildCreateDocumentRequest
     , buildDocumentListQueryString
     , buildGetCurrentUserRequest
@@ -5839,8 +5840,14 @@ spec = do
 
                 req :: HttpRequest
                 req = buildCompareRevisionsRequest (mkApiBaseUrl "/app") doc.id rev1 rev2
+                reqCtx0 :: HttpRequest
+                reqCtx0 = buildCompareRevisionsRequestWithContext (mkApiBaseUrl "/app") doc.id rev1 rev2 (Just 0)
+                reqCtx10 :: HttpRequest
+                reqCtx10 = buildCompareRevisionsRequestWithContext (mkApiBaseUrl "/app") doc.id rev1 rev2 (Just 10)
             req.method `shouldBe` MethodGet
             req.url `shouldBe` "/app/api/documents/doc-m7-cmp/revisions/compare?from=1&to=2"
+            reqCtx0.url `shouldBe` "/app/api/documents/doc-m7-cmp/revisions/compare?from=1&to=2&context=0"
+            reqCtx10.url `shouldBe` "/app/api/documents/doc-m7-cmp/revisions/compare?from=1&to=2&context=10"
 
             authBase <- mkAuthenticatedState
             (env, _, _) <- mkMockClientEnv $ \ httpReq ->

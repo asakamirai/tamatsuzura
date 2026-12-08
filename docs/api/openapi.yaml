@@ -845,6 +845,15 @@ paths:
           description: 1-based target revision number to compare to
           schema:
             $ref: '#/components/schemas/RevisionNumber'
+        - name: context
+          in: query
+          required: false
+          description: Number of unchanged context lines included around each diff hunk (0..50; defaults to 3)
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 50
+            default: 3
       responses:
         '200':
           description: Comparison summary and unified diff between the two revisions

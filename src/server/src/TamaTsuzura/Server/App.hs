@@ -99,6 +99,7 @@ import           TamaTsuzura.Common.Revision
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Api
     ( AuthApi
+    , CompareRevisionsQuery(..)
     , CsrfVerifiedSession(..)
     , DocumentByIdApi
     , DocumentRevisionByNumberApi
@@ -1171,13 +1172,15 @@ handleCompareDocumentRevisions ::
     -> SessionAuthContext
     -> Maybe Text
     -> Maybe Text
+    -> Maybe Text
     -> Handler RevisionCompareResponse
-handleCompareDocumentRevisions storageRunner rawId sessionCtx mFrom mTo = do
+handleCompareDocumentRevisions storageRunner rawId sessionCtx mFrom mTo mContext = do
     let ownerId :: UserId
         ownerId = sessionCtx.authenticated.user.id
     docId <- parseIdOrThrow rawId
-    (fromRev, toRev) <- either (Servant.throwError . apiErrorToServerError) pure (parseCompareRevisionsQuery mFrom mTo)
-    runStorage storageRunner (\ handle -> Storage.compareDocumentRevisions handle ownerId docId fromRev toRev)
+    cmpQuery <- either (Servant.throwError . apiErrorToServerError) pure (parseCompareRevisionsQuery mFrom mTo mContext)
+    runStorage storageRunner
+        (\ handle -> Storage.compareDocumentRevisionsWithContext handle ownerId docId cmpQuery.fromRevision cmpQuery.toRevision cmpQuery.contextLines)
 
 handleGetDocumentRevision ::
        StorageRunner

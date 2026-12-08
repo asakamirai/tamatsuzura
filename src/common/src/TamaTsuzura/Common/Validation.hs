@@ -24,6 +24,8 @@ module TamaTsuzura.Common.Validation
     , maxRevisionIdLength
     , minRevisionNumber
     , contentHashHexLength
+    , minDiffContextLines
+    , maxDiffContextLines
       -- * バリデーションエラー型
     , ValidationError(..)
     , validationErrorField
@@ -117,6 +119,15 @@ maxRevisionIdLength = 64
 -- | リビジョン番号の最小値 (1 始まりの単調増加連番)。
 minRevisionNumber :: Int
 minRevisionNumber = 1
+
+-- | リビジョン比較 API (@context@ クエリ) の最小コンテキスト行数 (0 で変更行のみ)。
+minDiffContextLines :: Int
+minDiffContextLines = 0
+
+-- | リビジョン比較 API (@context@ クエリ) の最大コンテキスト行数。
+-- モバイル・共有ホスティング CGI での過剰なレスポンス膨張を防ぐ上限。
+maxDiffContextLines :: Int
+maxDiffContextLines = 50
 
 -- | コンテンツハッシュ (SHA-256 小文字 16 進表現) の固定文字数。
 contentHashHexLength :: Int

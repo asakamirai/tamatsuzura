@@ -80,6 +80,9 @@ import           TamaTsuzura.Common.Auth
     )
 import           TamaTsuzura.Common.Diff
     ( DiffError(..)
+    , DiffHunk(..)
+    , DiffLine(..)
+    , DiffLineKind(..)
     , ParsedDiff(..)
     , UnifiedDiff(..)
     , applyParsedDiff
@@ -135,6 +138,26 @@ import           TamaTsuzura.Common.Document
     , tagSetSize
     , tagSetToList
     , toDocumentSummary
+    )
+import           TamaTsuzura.Common.InlineDiff
+    ( ConflictInlineView(..)
+    , DiffSideCell(..)
+    , InlineDiffResult(..)
+    , InlineSegment(..)
+    , InlineSegmentKind(..)
+    , SideBySideDisplayRow(..)
+    , SideBySideHunkView(..)
+    , UnifiedDisplayRow(..)
+    , UnifiedHunkView(..)
+    , buildSideBySideDiffView
+    , buildUnifiedDiffView
+    , computeConflictInline
+    , computeInlineDiff
+    , maxConflictInlineLines
+    , maxInlineHalfDistance
+    , maxInlineLineChars
+    , maxInlinePairsPerDiff
+    , tokenizeInline
     )
 import           TamaTsuzura.Common.Merge
     ( ConflictBlock(..)
@@ -2240,3 +2263,478 @@ spec = do
                         , convBs <- [False, True]
                         ]
                 in  all (\ opts -> let once = normalizeRubyText opts txt in normalizeRubyText opts once == once) allOpts
+
+    describe "TamaTsuzura.Common.InlineDiff (M53 char/word inline diff & Side-by-Side)" $ do
+        it "tokenizes Japanese per character, ASCII words as units, and snake_case/ruby delimiters cleanly" $ do
+            tokenizeInline "" `shouldBe` []
+            tokenizeInline "吾輩は猫" `shouldBe` ["吾", "輩", "は", "猫"]
+            tokenizeInline "hello world_2026" `shouldBe` ["hello", " ", "world", "_", "2026"]
+            tokenizeInline "｜漢字《かんじ》" `shouldBe` ["｜", "漢", "字", "《", "か", "ん", "じ", "》"]
+
+        it "reconstructs arbitrary strings from tokenizeInline with non-empty tokens (QuickCheck)" $
+            forAll (listOf (elements ("abc123_ -あ漢｜《》。\t" :: [Char]))) $ \ chars ->
+                let txt :: Text
+                    txt = Txt.pack chars
+                    toks :: [Text]
+                    toks = tokenizeInline txt
+                in  Txt.concat toks == txt && not (any Txt.null toks)
+
+        it "highlights Japanese paragraph edits, English word edits, and ruby/snake_case edits accurately" $ do
+            let jpRes :: InlineDiffResult
+                jpRes = computeInlineDiff
+                    "吾輩は猫である。名前はまだ無い。"
+                    "吾輩は黒猫である。名前はもうある。"
+            jpRes.isFallback `shouldBe` False
+            jpRes.oldSegments `shouldBe`
+                [ InlineSegment InlineEqual "吾輩は猫である。名前は"
+                , InlineSegment InlineChanged "まだ無い"
+                , InlineSegment InlineEqual "。"
+                ]
+            jpRes.newSegments `shouldBe`
+                [ InlineSegment InlineEqual "吾輩は"
+                , InlineSegment InlineChanged "黒"
+                , InlineSegment InlineEqual "猫である。名前は"
+                , InlineSegment InlineChanged "もうある"
+                , InlineSegment InlineEqual "。"
+                ]
+
+            let enRes :: InlineDiffResult
+                enRes = computeInlineDiff "The quick brown fox jumps" "The quick red fox leaps"
+            enRes.isFallback `shouldBe` False
+            enRes.oldSegments `shouldBe`
+                [ InlineSegment InlineEqual "The quick "
+                , InlineSegment InlineChanged "brown"
+                , InlineSegment InlineEqual " fox "
+                , InlineSegment InlineChanged "jumps"
+                ]
+            enRes.newSegments `shouldBe`
+                [ InlineSegment InlineEqual "The quick "
+                , InlineSegment InlineChanged "red"
+                , InlineSegment InlineEqual " fox "
+                , InlineSegment InlineChanged "leaps"
+                ]
+
+            let snakeRes :: InlineDiffResult
+                snakeRes = computeInlineDiff "render_old_view" "render_new_view"
+            snakeRes.isFallback `shouldBe` False
+            snakeRes.oldSegments `shouldBe`
+                [ InlineSegment InlineEqual "render_"
+                , InlineSegment InlineChanged "old"
+                , InlineSegment InlineEqual "_view"
+                ]
+            snakeRes.newSegments `shouldBe`
+                [ InlineSegment InlineEqual "render_"
+                , InlineSegment InlineChanged "new"
+                , InlineSegment InlineEqual "_view"
+                ]
+
+            -- Pure suffix extension on a short sentence preserves inline diff
+            let extRes :: InlineDiffResult
+                extRes = computeInlineDiff "段落の冒頭。" "段落の冒頭。ここに長い追記文章を入れました。さらに続けて書きます。"
+            extRes.isFallback `shouldBe` False
+            extRes.oldSegments `shouldBe` [InlineSegment InlineEqual "段落の冒頭。"]
+            extRes.newSegments `shouldBe`
+                [ InlineSegment InlineEqual "段落の冒頭。"
+                , InlineSegment InlineChanged "ここに長い追記文章を入れました。さらに続けて書きます。"
+                ]
+
+        it "handles identical lines, empty lines, whitespace-only matches, low-similarity, and maxInlineLineChars fallback safely" $ do
+            computeInlineDiff "" "" `shouldBe` InlineDiffResult [] [] False
+            computeInlineDiff "同一行" "同一行" `shouldBe`
+                InlineDiffResult [InlineSegment InlineEqual "同一行"] [InlineSegment InlineEqual "同一行"] False
+
+            let emptySide :: InlineDiffResult
+                emptySide = computeInlineDiff "" "新規追加"
+            emptySide.isFallback `shouldBe` True
+            emptySide.oldSegments `shouldBe` []
+            emptySide.newSegments `shouldBe` [InlineSegment InlineChanged "新規追加"]
+
+            -- Whitespace-only coincidence falls back to line-level
+            let wsOnly :: InlineDiffResult
+                wsOnly = computeInlineDiff "a b" "x y"
+            wsOnly.isFallback `shouldBe` True
+
+            -- Completely unrelated long lines sharing only particles fall back cleanly
+            let unrelated :: InlineDiffResult
+                unrelated = computeInlineDiff
+                    "これは最初のまったく無関係な文章であり一致しない要素ばかり並ぶ。"
+                    "別の話題について述べる新規の記述で共通点はごく僅かに留まる。"
+            unrelated.isFallback `shouldBe` True
+
+            -- Single line exceeding maxInlineLineChars falls back immediately without OOM
+            let overLongOld :: Text
+                overLongOld = Txt.replicate (maxInlineLineChars + 10) "あ"
+                overLongNew :: Text
+                overLongNew = "い" <> Txt.replicate (maxInlineLineChars + 9) "あ"
+                overRes :: InlineDiffResult
+                overRes = computeInlineDiff overLongOld overLongNew
+            overRes.isFallback `shouldBe` True
+            Txt.concat (map (.text) overRes.oldSegments) `shouldBe` overLongOld
+            Txt.concat (map (.text) overRes.newSegments) `shouldBe` overLongNew
+
+            -- Lines within maxInlineLineChars with > 2*maxInlineHalfDistance scattered edits hit Myers cap and fall back cleanly
+            let scatteredCount :: Int
+                scatteredCount = maxInlineHalfDistance + 40
+                scatteredOld :: Text
+                scatteredOld = Txt.concat (replicate scatteredCount "共通あ")
+                scatteredNew :: Text
+                scatteredNew = Txt.concat (replicate scatteredCount "共通い")
+                scatteredRes :: InlineDiffResult
+                scatteredRes = computeInlineDiff scatteredOld scatteredNew
+            Txt.length scatteredOld `shouldSatisfy` (<= maxInlineLineChars)
+            scatteredRes.isFallback `shouldBe` True
+            Txt.concat (map (.text) scatteredRes.oldSegments) `shouldBe` scatteredOld
+            Txt.concat (map (.text) scatteredRes.newSegments) `shouldBe` scatteredNew
+
+        it "preserves exact old/new reconstruction, equal-text equality, and coalesced segments for computeInlineDiff (QuickCheck)" $
+            let genInlineLine :: Gen Text
+                genInlineLine = do
+                    len <- chooseInt (0, 32)
+                    chars <- vectorOf len (elements ("ab12 _-あいう猫犬。" :: [Char]))
+                    pure (Txt.pack chars)
+
+                isCoalesced :: [InlineSegment] -> Bool
+                isCoalesced [] = True
+                isCoalesced [s] = not (Txt.null s.text)
+                isCoalesced (s1 : s2 : rest) =
+                    not (Txt.null s1.text)
+                        && s1.kind /= s2.kind
+                        && isCoalesced (s2 : rest)
+            in  forAll ((,) <$> genInlineLine <*> genInlineLine) $ \ (a, b) ->
+                    let res :: InlineDiffResult
+                        res = computeInlineDiff a b
+
+                        oldEq :: Text
+                        oldEq = Txt.concat [s.text | s <- res.oldSegments, s.kind == InlineEqual]
+
+                        newEq :: Text
+                        newEq = Txt.concat [s.text | s <- res.newSegments, s.kind == InlineEqual]
+                    in  Txt.concat (map (.text) res.oldSegments) == a
+                            && Txt.concat (map (.text) res.newSegments) == b
+                            && oldEq == newEq
+                            && isCoalesced res.oldSegments
+                            && isCoalesced res.newSegments
+
+        it "aligns unequal change blocks smartly and computes accurate line numbers for Unified and Side-by-Side views" $ do
+            let oldTxt :: Text
+                oldTxt = "前置き\n吾輩は猫である。\n結び\n"
+                newTxt :: Text
+                newTxt = "前置き\n新規の冒頭行。\n吾輩は犬である。\n結び\n"
+                parsed :: ParsedDiff
+                parsed = generateDiffWithContext 1 oldTxt newTxt
+
+                (uHunks, uTrunc) = buildUnifiedDiffView 100 parsed
+                (sHunks, sTrunc) = buildSideBySideDiffView 100 parsed
+            uTrunc `shouldBe` False
+            sTrunc `shouldBe` False
+            length uHunks `shouldBe` 1
+            length sHunks `shouldBe` 1
+
+            -- Unified rows preserve exact order and attach inline segments to the matched pair
+            case uHunks of
+                [uh] -> do
+                    map (\ r -> (r.oldLineNo, r.newLineNo, r.kind, r.hasInline)) uh.rows `shouldBe`
+                        [ (Just 1, Just 1, ContextLine, False)
+                        , (Just 2, Nothing, RemovedLine, True)
+                        , (Nothing, Just 2, AddedLine, False)
+                        , (Nothing, Just 3, AddedLine, True)
+                        , (Just 3, Just 4, ContextLine, False)
+                        ]
+                _ -> expectationFailure "Expected exactly 1 unified hunk"
+
+            -- Side-by-Side inserts empty left padding opposite the newly inserted line and pairs the edited line
+            case sHunks of
+                [sh] -> case sh.rows of
+                    [ SbsContextRow 1 1 "前置き" True
+                        , SbsChangeRow Nothing (Just insertedCell)
+                        , SbsChangeRow (Just oldCell) (Just newCell)
+                        , SbsContextRow 3 4 "結び" True
+                        ] -> do
+                            insertedCell.lineNumber `shouldBe` 2
+                            insertedCell.content `shouldBe` "新規の冒頭行。"
+                            insertedCell.hasInline `shouldBe` False
+                            oldCell.lineNumber `shouldBe` 2
+                            oldCell.hasInline `shouldBe` True
+                            newCell.lineNumber `shouldBe` 3
+                            newCell.hasInline `shouldBe` True
+                    other -> expectationFailure ("Unexpected Side-by-Side rows: " <> show other)
+                _ -> expectationFailure "Expected exactly 1 side-by-side hunk"
+
+            -- Pure insertion at file start (oldCount == 0) starts new line numbering at 1
+            let insParsed :: ParsedDiff
+                insParsed = generateDiffWithContext 0 "" "first\nsecond\n"
+                (insSbs, _) = buildSideBySideDiffView 10 insParsed
+            case insSbs of
+                [sh] -> case sh.rows of
+                    [SbsChangeRow Nothing (Just c1), SbsChangeRow Nothing (Just c2)] -> do
+                        c1.lineNumber `shouldBe` 1
+                        c2.lineNumber `shouldBe` 2
+                    other -> expectationFailure ("Unexpected insertion rows: " <> show other)
+                _ -> expectationFailure "Expected 1 hunk for pure insertion"
+
+            -- Pure deletion at file start (newCount == 0) starts old line numbering at 1
+            let delParsed :: ParsedDiff
+                delParsed = generateDiffWithContext 0 "gone1\ngone2\n" ""
+                (delUni, _) = buildUnifiedDiffView 10 delParsed
+                (delSbs, _) = buildSideBySideDiffView 10 delParsed
+            case delUni of
+                [uh] -> map (\ r -> (r.oldLineNo, r.newLineNo, r.kind)) uh.rows `shouldBe`
+                    [ (Just 1, Nothing, RemovedLine)
+                    , (Just 2, Nothing, RemovedLine)
+                    ]
+                _ -> expectationFailure "Expected 1 unified hunk for pure deletion"
+            case delSbs of
+                [sh] -> case sh.rows of
+                    [SbsChangeRow (Just c1) Nothing, SbsChangeRow (Just c2) Nothing] -> do
+                        c1.lineNumber `shouldBe` 1
+                        c2.lineNumber `shouldBe` 2
+                    other -> expectationFailure ("Unexpected deletion rows: " <> show other)
+                _ -> expectationFailure "Expected 1 side-by-side hunk for pure deletion"
+
+            -- Mid-file pure insertion (oldCount == 0, oldStart > 0) and pure deletion (newCount == 0, newStart > 0)
+            let midInsParsed :: ParsedDiff
+                midInsParsed = generateDiffWithContext 0 "a\nb\nc\n" "a\nb\ninserted\nc\n"
+                (midInsUni, _) = buildUnifiedDiffView 10 midInsParsed
+            case midInsUni of
+                [uh] -> map (\ r -> (r.oldLineNo, r.newLineNo, r.content)) uh.rows `shouldBe`
+                    [(Nothing, Just 3, "inserted")]
+                _ -> expectationFailure "Expected 1 unified hunk for mid-file insertion"
+
+            let midDelParsed :: ParsedDiff
+                midDelParsed = generateDiffWithContext 0 "a\nb\nremoved\nc\n" "a\nb\nc\n"
+                (midDelUni, _) = buildUnifiedDiffView 10 midDelParsed
+            case midDelUni of
+                [uh] -> map (\ r -> (r.oldLineNo, r.newLineNo, r.content)) uh.rows `shouldBe`
+                    [(Just 3, Nothing, "removed")]
+                _ -> expectationFailure "Expected 1 unified hunk for mid-file deletion"
+
+        it "enforces row budget truncation on pure insertions, unequal blocks, zero/negative budgets, and maxInlinePairsPerDiff cap" $ do
+            let makeLines :: Text -> Int -> Text
+                makeLines prefix count =
+                    Txt.unlines [prefix <> " 行番号 " <> Txt.pack (show i) | i <- [1 .. count]]
+                totalPairs :: Int
+                totalPairs = maxInlinePairsPerDiff + 20
+                bigDiff :: ParsedDiff
+                bigDiff = generateDiffWithContext 0 (makeLines "旧版" totalPairs) (makeLines "新版" totalPairs)
+
+                -- Pure insertion > maxSmartPairBlockSize truncated at budget = 10 must emit exact 10 rows
+                pureInsDiff :: ParsedDiff
+                pureInsDiff = generateDiffWithContext 0 "" (makeLines "追加" 25)
+                (uPureIns, uPureInsTrunc) = buildUnifiedDiffView 10 pureInsDiff
+                (sPureIns, sPureInsTrunc) = buildSideBySideDiffView 10 pureInsDiff
+            uPureInsTrunc `shouldBe` True
+            sum (map (length . (.rows)) uPureIns) `shouldBe` 10
+            sPureInsTrunc `shouldBe` True
+            sum (map (length . (.rows)) sPureIns) `shouldBe` 10
+
+            -- Unequal large block (3 removed + 25 added) truncated at budget = 10 must emit exact 10 rows (3 rem + 7 add)
+            let unequalDiff :: ParsedDiff
+                unequalDiff = generateDiffWithContext 0 (makeLines "削除" 3) (makeLines "追加" 25)
+                (uUnequal, uUnequalTrunc) = buildUnifiedDiffView 10 unequalDiff
+                (sUnequal, sUnequalTrunc) = buildSideBySideDiffView 10 unequalDiff
+            uUnequalTrunc `shouldBe` True
+            sum (map (length . (.rows)) uUnequal) `shouldBe` 10
+            sUnequalTrunc `shouldBe` True
+            sum (map (length . (.rows)) sUnequal) `shouldBe` 10
+
+            -- Zero and negative budgets emit 0 rows with truncated = True on non-empty diffs
+            buildUnifiedDiffView 0 pureInsDiff `shouldBe` ([], True)
+            buildUnifiedDiffView (-5) pureInsDiff `shouldBe` ([], True)
+            buildSideBySideDiffView 0 pureInsDiff `shouldBe` ([], True)
+            buildSideBySideDiffView (-5) pureInsDiff `shouldBe` ([], True)
+            buildUnifiedDiffView 0 (ParsedDiff []) `shouldBe` ([], False)
+            buildSideBySideDiffView 0 (ParsedDiff []) `shouldBe` ([], False)
+
+            -- Row budget truncates strictly at budget
+            let (uClip, uTrunc) = buildUnifiedDiffView 5 bigDiff
+                (sClip, sTrunc) = buildSideBySideDiffView 5 bigDiff
+            uTrunc `shouldBe` True
+            sum (map (length . (.rows)) uClip) `shouldBe` 5
+            sTrunc `shouldBe` True
+            sum (map (length . (.rows)) sClip) `shouldBe` 5
+
+            -- Full Side-by-Side renders all rows while capping inline evaluations at maxInlinePairsPerDiff
+            let (sAll, sAllTrunc) = buildSideBySideDiffView maxBound bigDiff
+                allRows :: [SideBySideDisplayRow]
+                allRows = concatMap (.rows) sAll
+                inlineRowsCount :: Int
+                inlineRowsCount = length
+                    [ ()
+                    | SbsChangeRow (Just l) (Just r) <- allRows
+                    , l.hasInline || r.hasInline
+                    ]
+            sAllTrunc `shouldBe` False
+            length allRows `shouldBe` totalPairs
+            inlineRowsCount `shouldSatisfy` (<= maxInlinePairsPerDiff)
+
+        it "satisfies exact row-budget truncation invariants across arbitrary budgets for Unified and Side-by-Side (QuickCheck)" $
+            forAll ((,,) <$> genDiffText <*> genDiffText <*> chooseInt (-2, 40)) $ \ (oldTxt, newTxt, budget) ->
+                let parsed :: ParsedDiff
+                    parsed = generateDiffWithContext 1 oldTxt newTxt
+
+                    (uHunks, uTrunc) = buildUnifiedDiffView budget parsed
+                    (sHunks, sTrunc) = buildSideBySideDiffView budget parsed
+
+                    uTotal :: Int
+                    uTotal = sum (map (length . (.rows)) uHunks)
+
+                    sTotal :: Int
+                    sTotal = sum (map (length . (.rows)) sHunks)
+
+                    checkBudget :: Int -> Bool -> Bool -> Bool -> Bool
+                    checkBudget total trunc nonEmptyHunksOk hasHunks
+                        | budget <= 0 = total == 0 && trunc == hasHunks
+                        | trunc       = total == budget && nonEmptyHunksOk
+                        | otherwise   = total <= budget && nonEmptyHunksOk
+                in  checkBudget uTotal uTrunc (not (any (null . (.rows)) uHunks)) (not (null parsed.hunks))
+                        && checkBudget sTotal sTrunc (not (any (null . (.rows)) sHunks)) (not (null parsed.hunks))
+
+        it "preserves exact hunk lines and monotonic line numbers for both Unified and Side-by-Side projections (QuickCheck)" $
+            forAll ((,) <$> genDiffText <*> genDiffText) $ \ (oldTxt, newTxt) ->
+                let parsed :: ParsedDiff
+                    parsed = generateDiffWithContext 2 oldTxt newTxt
+
+                    (uHunks, uTrunc) = buildUnifiedDiffView maxBound parsed
+                    (sHunks, sTrunc) = buildSideBySideDiffView maxBound parsed
+
+                    checkUnifiedHunk :: UnifiedHunkView -> Bool
+                    checkUnifiedHunk uh =
+                        let expectedLines :: [(DiffLineKind, Text, Bool)]
+                            expectedLines = map (\ dl -> (dl.kind, dl.content, dl.hasNewline)) uh.hunk.lines
+                            actualLines :: [(DiffLineKind, Text, Bool)]
+                            actualLines = map (\ r -> (r.kind, r.content, r.hasNewline)) uh.rows
+                            segOk :: Bool
+                            segOk = all (\ r -> Txt.concat (map (.text) r.segments) == r.content) uh.rows
+                            oldNos :: [Int]
+                            oldNos = [n | r <- uh.rows, Just n <- [r.oldLineNo]]
+                            newNos :: [Int]
+                            newNos = [n | r <- uh.rows, Just n <- [r.newLineNo]]
+                        in  actualLines == expectedLines
+                                && segOk
+                                && isStrictlyAscending oldNos
+                                && isStrictlyAscending newNos
+                                && length oldNos == uh.hunk.oldCount
+                                && length newNos == uh.hunk.newCount
+
+                    checkSbsHunk :: SideBySideHunkView -> Bool
+                    checkSbsHunk sh =
+                        let expectedOld :: [(Text, Bool)]
+                            expectedOld = [(dl.content, dl.hasNewline) | dl <- sh.hunk.lines, dl.kind /= AddedLine]
+                            expectedNew :: [(Text, Bool)]
+                            expectedNew = [(dl.content, dl.hasNewline) | dl <- sh.hunk.lines, dl.kind /= RemovedLine]
+
+                            actualOld :: [(Text, Bool)]
+                            actualOld = concatMap extractOld sh.rows
+                            actualNew :: [(Text, Bool)]
+                            actualNew = concatMap extractNew sh.rows
+
+                            oldNos :: [Int]
+                            oldNos = concatMap extractOldNo sh.rows
+                            newNos :: [Int]
+                            newNos = concatMap extractNewNo sh.rows
+
+                            segOk :: Bool
+                            segOk = all checkSbsSeg sh.rows
+                        in  actualOld == expectedOld
+                                && actualNew == expectedNew
+                                && isStrictlyAscending oldNos
+                                && isStrictlyAscending newNos
+                                && segOk
+
+                    extractOld :: SideBySideDisplayRow -> [(Text, Bool)]
+                    extractOld (SbsContextRow _ _ c nl)          = [(c, nl)]
+                    extractOld (SbsChangeRow (Just cell) _)      = [(cell.content, cell.hasNewline)]
+                    extractOld (SbsChangeRow Nothing _)          = []
+
+                    extractNew :: SideBySideDisplayRow -> [(Text, Bool)]
+                    extractNew (SbsContextRow _ _ c nl)          = [(c, nl)]
+                    extractNew (SbsChangeRow _ (Just cell))      = [(cell.content, cell.hasNewline)]
+                    extractNew (SbsChangeRow _ Nothing)          = []
+
+                    extractOldNo :: SideBySideDisplayRow -> [Int]
+                    extractOldNo (SbsContextRow o _ _ _)         = [o]
+                    extractOldNo (SbsChangeRow (Just cell) _)    = [cell.lineNumber]
+                    extractOldNo (SbsChangeRow Nothing _)        = []
+
+                    extractNewNo :: SideBySideDisplayRow -> [Int]
+                    extractNewNo (SbsContextRow _ n _ _)         = [n]
+                    extractNewNo (SbsChangeRow _ (Just cell))    = [cell.lineNumber]
+                    extractNewNo (SbsChangeRow _ Nothing)        = []
+
+                    checkSbsSeg :: SideBySideDisplayRow -> Bool
+                    checkSbsSeg SbsContextRow{} = True
+                    checkSbsSeg (SbsChangeRow mL mR) =
+                        maybe True (\ c -> Txt.concat (map (.text) c.segments) == c.content) mL
+                            && maybe True (\ c -> Txt.concat (map (.text) c.segments) == c.content) mR
+                in  not uTrunc
+                        && not sTrunc
+                        && length uHunks == length parsed.hunks
+                        && length sHunks == length parsed.hunks
+                        && all checkUnifiedHunk uHunks
+                        && all checkSbsHunk sHunks
+
+        it "computes inline diff for 3-way merge conflict blocks with exact reconstruction and fallback limits" $ do
+            let singleView :: ConflictInlineView
+                singleView = computeConflictInline ["吾輩は黒猫である。\n"] ["吾輩は白猫である。\n"]
+            singleView.isFallback `shouldBe` False
+            singleView.oursLines `shouldBe`
+                [ [ InlineSegment InlineEqual "吾輩は"
+                  , InlineSegment InlineChanged "黒"
+                  , InlineSegment InlineEqual "猫である。\n"
+                  ]
+                ]
+            singleView.theirsLines `shouldBe`
+                [ [ InlineSegment InlineEqual "吾輩は"
+                  , InlineSegment InlineChanged "白"
+                  , InlineSegment InlineEqual "猫である。\n"
+                  ]
+                ]
+
+            -- Multi-line conflict with shared context line, inline-edited pair, and unpaired extra line
+            let multiView :: ConflictInlineView
+                multiView = computeConflictInline
+                    ["共通行\n", "ローカル版テキスト\n"]
+                    ["共通行\n", "新規挿入行\n", "サーバ版テキスト\n"]
+            multiView.isFallback `shouldBe` False
+            length multiView.oursLines `shouldBe` 2
+            length multiView.theirsLines `shouldBe` 3
+            Txt.concat (concatMap (map (.text)) multiView.oursLines) `shouldBe` "共通行\nローカル版テキスト\n"
+            Txt.concat (concatMap (map (.text)) multiView.theirsLines) `shouldBe` "共通行\n新規挿入行\nサーバ版テキスト\n"
+
+            -- EOF trailing-newline-only difference preserves exact newline tokens on both sides
+            let eofView :: ConflictInlineView
+                eofView = computeConflictInline ["abc\n"] ["abc"]
+            eofView.isFallback `shouldBe` False
+            eofView.oursLines `shouldBe` [[InlineSegment InlineEqual "abc\n"]]
+            eofView.theirsLines `shouldBe` [[InlineSegment InlineEqual "abc"]]
+
+            -- Empty side or > maxConflictInlineLines falls back safely
+            (computeConflictInline [] ["追加\n"]).isFallback `shouldBe` True
+            let tooMany :: [Text]
+                tooMany = [Txt.pack (show i) <> "\n" | i <- [1 .. maxConflictInlineLines + 1]]
+                manyView :: ConflictInlineView
+                manyView = computeConflictInline tooMany (map ("x" <>) tooMany)
+            manyView.isFallback `shouldBe` True
+            Txt.concat (concatMap (map (.text)) manyView.oursLines) `shouldBe` Txt.concat tooMany
+
+        it "reconstructs exact ours/theirs text with coalesced segments for computeConflictInline across arbitrary line lists (QuickCheck)" $
+            let isCoalesced :: [InlineSegment] -> Bool
+                isCoalesced [] = True
+                isCoalesced [s] = not (Txt.null s.text)
+                isCoalesced (s1 : s2 : rest) =
+                    not (Txt.null s1.text)
+                        && s1.kind /= s2.kind
+                        && isCoalesced (s2 : rest)
+            in  forAll ((,) <$> genDiffText <*> genDiffText) $ \ (a, b) ->
+                    let oLines :: [Text]
+                        oLines = splitLinesPreserveNewlines a
+                        tLines :: [Text]
+                        tLines = splitLinesPreserveNewlines b
+                        view :: ConflictInlineView
+                        view = computeConflictInline oLines tLines
+                    in  length view.oursLines == length oLines
+                            && length view.theirsLines == length tLines
+                            && all isCoalesced view.oursLines
+                            && all isCoalesced view.theirsLines
+                            && Txt.concat (concatMap (map (.text)) view.oursLines) == a
+                            && Txt.concat (concatMap (map (.text)) view.theirsLines) == b

@@ -21,6 +21,7 @@ module TamaTsuzura.Server.Storage.Revision
     , listDocumentRevisions
     , getDocumentRevision
     , compareDocumentRevisions
+    , compareDocumentRevisionsWithContext
     ) where
 
 import           Control.Exception                 (evaluate)
@@ -50,8 +51,10 @@ import           TamaTsuzura.Common.Auth           (UserId)
 import           TamaTsuzura.Common.Diff
     ( UnifiedDiff(..)
     , applyUnifiedDiffReverse
+    , defaultContextLines
     , emptyUnifiedDiff
     , generateUnifiedDiff
+    , generateUnifiedDiffWithContext
     )
 import           TamaTsuzura.Common.Document
     ( DocumentBody(..)
@@ -79,6 +82,7 @@ import           TamaTsuzura.Common.Revision
     , revisionContentCanonicalText
     )
 import           TamaTsuzura.Common.Text           (ToText(..))
+import           TamaTsuzura.Common.Validation     (maxDiffContextLines, minDiffContextLines)
 import           TamaTsuzura.Server.Storage.Schema
     ( StorageHandle(..)
     , catchSqliteErrors
@@ -340,10 +344,8 @@ getDocumentRevision handle ownerId docId targetRev =
                 Right (currentBody, currentRev) ->
                     reconstructRevisionDetailInTx handle.connection docId currentBody currentRev targetRev
 
--- | 所有者本人の文書について、任意の 2 リビジョン (@fromRev@ から @toRev@) を
--- 同一読み取りトランザクション内で再構成し、トランザクション終了後に差分比較レスポンスを生成する。
--- 高いリビジョン番号を先に再構成してそこから低いリビジョンへ続けて巻き戻すことで同一区間の二重巻き戻しを解消し、
--- さらに重い unified diff 計算を SQLite 読み取りトランザクション外で正格評価することでロック保持時間を最小化する。
+-- | 所有者本人の文書について、既定コンテキスト行数 ('defaultContextLines') で
+-- 任意の 2 リビジョン (@fromRev@ から @toRev@) を比較する。
 compareDocumentRevisions ::
        StorageHandle
     -> UserId
@@ -352,7 +354,25 @@ compareDocumentRevisions ::
     -> RevisionNumber
     -> IO (Either StorageError RevisionCompareResponse)
 compareDocumentRevisions handle ownerId docId fromRev toRev =
+    compareDocumentRevisionsWithContext handle ownerId docId fromRev toRev defaultContextLines
+
+-- | 所有者本人の文書について、指定コンテキスト行数 (@minDiffContextLines .. maxDiffContextLines@ にクランプ) で
+-- 任意の 2 リビジョン (@fromRev@ から @toRev@) を同一読み取りトランザクション内で再構成し、
+-- トランザクション終了後に差分比較レスポンスを生成する。
+-- 高いリビジョン番号を先に再構成してそこから低いリビジョンへ続けて巻き戻すことで同一区間の二重巻き戻しを解消し、
+-- さらに重い unified diff 計算を SQLite 読み取りトランザクション外で正格評価することでロック保持時間を最小化する。
+compareDocumentRevisionsWithContext ::
+       StorageHandle
+    -> UserId
+    -> DocumentId
+    -> RevisionNumber
+    -> RevisionNumber
+    -> Int
+    -> IO (Either StorageError RevisionCompareResponse)
+compareDocumentRevisionsWithContext handle ownerId docId fromRev toRev rawContextLines =
     catchSqliteErrors $ do
+        let clampedContext :: Int
+            clampedContext = max minDiffContextLines (min maxDiffContextLines rawContextLines)
         eSnapshots <- withReadTransaction handle.connection $ do
             eMeta <- fetchCurrentDocMetaInTx handle.connection ownerId docId
             case eMeta of
@@ -398,7 +418,7 @@ compareDocumentRevisions handle ownerId docId fromRev toRev =
                     }
             Right (Right (fromSummary, fromBody, toSummary, toBody)) -> do
                 -- SQLite 読み取りトランザクション解放後に unified diff を正格評価する
-                bodyDiff <- evaluate (generateUnifiedDiff (toText fromBody) (toText toBody))
+                bodyDiff <- evaluate (generateUnifiedDiffWithContext clampedContext (toText fromBody) (toText toBody))
                 _ <- evaluate (Txt.length (toText bodyDiff))
                 pure $ Right RevisionCompareResponse
                     { documentId    = docId
