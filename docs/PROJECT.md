@@ -30,7 +30,7 @@ M0〜M52 完了済み。現在は **M53: 保存前差分確認（Diff before Sav
 **M53: 保存前差分確認（Diff before Save）と文字単位インライン差分・Side-by-Side 比較**
 
 - [x] Phase 1: `src/common/` インライン差分エンジン（文字／単語単位・計算量上限フォールバック）とコンテキスト行数 API 対応・単体／QuickCheck テスト
-- [ ] Phase 2: 保存前差分モーダル（直接保存導線）・Side-by-Side／Unified 切替・行番号ガター・コンテキスト行数切替・インライン差分 UI ＆コンパクト CSS
+- [x] Phase 2: 保存前差分モーダル（直接保存導線）・Side-by-Side／Unified 切替・行番号ガター・コンテキスト行数切替・インライン差分 UI ＆コンパクト CSS
 - [ ] Phase 3: Playwright E2E 検証・ドキュメント同期・完了アーカイブ (`M53.md`)
 
 ※ 先送り課題は [project/backlog.md](./project/backlog.md)、完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md) を参照。

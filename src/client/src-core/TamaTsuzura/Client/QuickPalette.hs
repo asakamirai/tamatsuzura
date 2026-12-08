@@ -87,6 +87,8 @@ data AppCommandId
       -- ^ 新規文書を作成
     | AppCmdSaveDocument
       -- ^ 現在の文書を保存
+    | AppCmdOpenDiffBeforeSave
+      -- ^ 保存前の未保存変更差分モーダルを開く
     | AppCmdOpenQuickSwitcher
       -- ^ 文書クイックスイッチャーを開く
     | AppCmdTogglePinDocument

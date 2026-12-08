@@ -77,6 +77,14 @@ module TamaTsuzura.Client.App
     , initialBackupZipModalState
     , resetBackupZipModalState
     , isBackupRestoreQuotaError
+    , DiffBeforeSaveContext(..)
+    , DiffBeforeSaveState(..)
+    , initialDiffBeforeSaveState
+    , closeDiffBeforeSaveState
+    , buildDiffBeforeSaveState
+    , diffBeforeSaveHasChanges
+    , canUseSideBySideDiff
+    , effectiveDiffDisplayMode
     , FolderSuggestionItem(..)
     , TagSuggestionItem(..)
     , ClientState(..)
@@ -182,7 +190,7 @@ import           TamaTsuzura.Client.Api
     , ApiClientError(..)
     , AppBasePath
     , changeUserPassword
-    , compareDocumentRevisions
+    , compareDocumentRevisionsWithContext
     , createDocument
     , createDocumentWithIdempotencyKey
     , defaultAppBasePath
@@ -281,6 +289,7 @@ import           TamaTsuzura.Client.FolderTree
     )
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
+    , DiffUiMessages(..)
     , MacroUiMessages(..)
     , OrganizeUiMessages(..)
     , PaletteUiMessages(..)
@@ -490,6 +499,14 @@ import           TamaTsuzura.Common.Auth
     , validateNewPassword
     , validateRegisterRequest
     )
+import           TamaTsuzura.Common.Diff
+    ( DiffHunk(..)
+    , DiffLine(..)
+    , DiffLineKind(..)
+    , ParsedDiff(..)
+    , defaultContextLines
+    , generateDiffWithContext
+    )
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
@@ -516,6 +533,7 @@ import           TamaTsuzura.Common.Document
     , toDocumentSummary
     , validateDocumentBody
     )
+import           TamaTsuzura.Common.InlineDiff   (DiffDisplayMode(..))
 import           TamaTsuzura.Common.Merge
     ( ConflictBlock(..)
     , ConflictChoice(..)
@@ -532,7 +550,11 @@ import           TamaTsuzura.Common.Revision
     , RevisionSummary(..)
     )
 import           TamaTsuzura.Common.Text         (ToText(..))
-import           TamaTsuzura.Common.Validation   (ValidationError)
+import           TamaTsuzura.Common.Validation
+    ( ValidationError
+    , maxDiffContextLines
+    , minDiffContextLines
+    )
 import           TamaTsuzura.ExtensionApi
     ( CommandId
     , Extension(..)
@@ -1204,45 +1226,47 @@ data RevisionDetailTab
 -- 文書切替やログアウト時に 'resetRevisionHistory' で世代番号を進めつつ初期化することで、
 -- 旧文書の遅延 API 応答による履歴混入を構造的に防ぐ。
 data RevisionHistoryState = RevisionHistoryState
-    { isHistoryOpen     :: !Bool
+    { isHistoryOpen       :: !Bool
       -- ^ 履歴パネルを開いているか
-    , documentId        :: !(Maybe DocumentId)
+    , documentId          :: !(Maybe DocumentId)
       -- ^ 履歴を保持している対象文書 ID
-    , listRequestSeq    :: !Int
+    , listRequestSeq      :: !Int
       -- ^ 履歴一覧取得の世代番号
-    , isLoadingList     :: !Bool
+    , isLoadingList       :: !Bool
       -- ^ 履歴一覧取得中フラグ
-    , isLoadingMore     :: !Bool
+    , isLoadingMore       :: !Bool
       -- ^ 追加ページ取得中フラグ
-    , revisions         :: ![RevisionSummary]
+    , revisions           :: ![RevisionSummary]
       -- ^ リビジョンサマリ一覧 (リビジョン番号降順)
-    , totalRevisions    :: !Int
+    , totalRevisions      :: !Int
       -- ^ サーバ側の総リビジョン件数
-    , selectedRevision  :: !(Maybe RevisionNumber)
+    , selectedRevision    :: !(Maybe RevisionNumber)
       -- ^ 選択中のリビジョン番号
-    , detailRequestSeq  :: !Int
+    , detailRequestSeq    :: !Int
       -- ^ リビジョン詳細取得の世代番号
-    , isLoadingDetail   :: !Bool
+    , isLoadingDetail     :: !Bool
       -- ^ リビジョン詳細取得中フラグ
-    , revisionDetail    :: !(Maybe RevisionDetail)
+    , revisionDetail      :: !(Maybe RevisionDetail)
       -- ^ 取得済みの選択リビジョン詳細
-    , activeTab         :: !RevisionDetailTab
+    , activeTab           :: !RevisionDetailTab
       -- ^ 詳細ビューの表示タブ (本文 / 差分 / 2 版比較)
-    , compareFromRev    :: !(Maybe RevisionNumber)
+    , compareFromRev      :: !(Maybe RevisionNumber)
       -- ^ 任意 2 版比較の比較元リビジョン番号
-    , compareToRev      :: !(Maybe RevisionNumber)
+    , compareToRev        :: !(Maybe RevisionNumber)
       -- ^ 任意 2 版比較の比較先リビジョン番号
-    , compareRequestSeq :: !Int
+    , compareContextLines :: !Int
+      -- ^ 任意 2 版比較 API (@context@) のコンテキスト行数 (@minDiffContextLines .. maxDiffContextLines@)
+    , compareRequestSeq   :: !Int
       -- ^ 任意 2 版比較取得の世代番号
-    , isLoadingCompare  :: !Bool
+    , isLoadingCompare    :: !Bool
       -- ^ 任意 2 版比較取得中フラグ
-    , compareResult     :: !(Maybe RevisionCompareResponse)
+    , compareResult       :: !(Maybe RevisionCompareResponse)
       -- ^ 取得済みの任意 2 版比較レスポンス
-    , confirmRestoreRev :: !(Maybe RevisionNumber)
+    , confirmRestoreRev   :: !(Maybe RevisionNumber)
       -- ^ 復元確認モーダル表示中の対象リビジョン番号
-    , bodyDisplayLimit  :: !Int
+    , bodyDisplayLimit    :: !Int
       -- ^ 大容量リビジョン本文の初期表示文字数上限 (VDOM 負荷軽減用)
-    , diffLineLimit     :: !Int
+    , diffLineLimit       :: !Int
       -- ^ 大容量差分の初期表示行数上限 (VDOM 負荷軽減用)
     } deriving (Eq, Show)
 
@@ -1261,26 +1285,27 @@ defaultDiffLineLimit = 400
 -- | 閉じた状態の初期リビジョン履歴状態。
 emptyRevisionHistoryState :: RevisionHistoryState
 emptyRevisionHistoryState = RevisionHistoryState
-    { isHistoryOpen     = False
-    , documentId        = Nothing
-    , listRequestSeq    = 0
-    , isLoadingList     = False
-    , isLoadingMore     = False
-    , revisions         = []
-    , totalRevisions    = 0
-    , selectedRevision  = Nothing
-    , detailRequestSeq  = 0
-    , isLoadingDetail   = False
-    , revisionDetail    = Nothing
-    , activeTab         = RevTabBody
-    , compareFromRev    = Nothing
-    , compareToRev      = Nothing
-    , compareRequestSeq = 0
-    , isLoadingCompare  = False
-    , compareResult     = Nothing
-    , confirmRestoreRev = Nothing
-    , bodyDisplayLimit  = defaultRevBodyDisplayLimit
-    , diffLineLimit     = defaultDiffLineLimit
+    { isHistoryOpen       = False
+    , documentId          = Nothing
+    , listRequestSeq      = 0
+    , isLoadingList       = False
+    , isLoadingMore       = False
+    , revisions           = []
+    , totalRevisions      = 0
+    , selectedRevision    = Nothing
+    , detailRequestSeq    = 0
+    , isLoadingDetail     = False
+    , revisionDetail      = Nothing
+    , activeTab           = RevTabBody
+    , compareFromRev      = Nothing
+    , compareToRev        = Nothing
+    , compareContextLines = defaultContextLines
+    , compareRequestSeq   = 0
+    , isLoadingCompare    = False
+    , compareResult       = Nothing
+    , confirmRestoreRev   = Nothing
+    , bodyDisplayLimit    = defaultRevBodyDisplayLimit
+    , diffLineLimit       = defaultDiffLineLimit
     }
 
 -- | 履歴パネルを閉じ、進行中の非同期応答を無効化するよう世代番号を進めて初期化する。
@@ -1290,6 +1315,138 @@ resetRevisionHistory rh = emptyRevisionHistoryState
     , detailRequestSeq  = rh.detailRequestSeq + 1
     , compareRequestSeq = rh.compareRequestSeq + 1
     }
+
+-- | 保存前差分確認モーダルで選択可能なコンテキスト行数オプション (M53)。
+data DiffBeforeSaveContext
+    = SaveDiffContextLines !Int
+      -- ^ 変更箇所の前後指定行数 (0 / 3 / 5 / 10 / 20)
+    | SaveDiffContextFull
+      -- ^ 文書全文をコンテキストとして表示
+    deriving (Eq, Show)
+
+-- | 保存前差分確認モーダル (直近保存版 vs 現在の未保存ドラフト) のキャッシュ済み状態 (M53)。
+-- 通知タイマやビューポート変更ごとに大規模文書の Myers 差分を再計算しないよう、
+-- モーダルを開いた時点およびコンテキスト行数変更時に 1 回だけ構造化差分を算出して保持する。
+data DiffBeforeSaveState = DiffBeforeSaveState
+    { diffModalOpen        :: !Bool
+      -- ^ 保存前差分確認モーダルを開いているか
+    , saveDiffContext      :: !DiffBeforeSaveContext
+      -- ^ 選択中のコンテキスト行数オプション
+    , saveDiffLineLimit    :: !Int
+      -- ^ 大容量差分の初期表示行数上限
+    , saveDiffParsed       :: !ParsedDiff
+      -- ^ 算出済みの本文構造化差分
+    , saveDiffAddedCount   :: !Int
+      -- ^ 算出済み差分内の追加行数合計
+    , saveDiffRemovedCount :: !Int
+      -- ^ 算出済み差分内の削除行数合計
+    , saveDiffTitleChange  :: !(Maybe (Text, Text))
+      -- ^ タイトル変更ありの場合 @(保存済みタイトル, ドラフト表示タイトル)@
+    , saveDiffFmtChange    :: !(Maybe (DocumentFormat, DocumentFormat))
+      -- ^ 形式変更ありの場合 @(保存済み形式, ドラフト形式)@
+    , saveDiffFolderChange :: !(Maybe (Maybe FolderPath, Text))
+      -- ^ フォルダ変更ありの場合 @(保存済みフォルダ, ドラフト表示フォルダ)@
+    , saveDiffTagsChange   :: !(Maybe (TagSet, Text))
+      -- ^ タグ変更ありの場合 @(保存済みタグ集合, ドラフト表示タグ)@
+    , saveDiffValidation   :: !(Maybe ValidationError)
+      -- ^ ドラフト入力に検証エラーがある場合はその先頭エラー
+    } deriving (Eq, Show)
+
+-- | 保存前差分確認モーダルの初期状態。
+initialDiffBeforeSaveState :: DiffBeforeSaveState
+initialDiffBeforeSaveState = DiffBeforeSaveState
+    { diffModalOpen        = False
+    , saveDiffContext      = SaveDiffContextLines defaultContextLines
+    , saveDiffLineLimit    = defaultDiffLineLimit
+    , saveDiffParsed       = ParsedDiff []
+    , saveDiffAddedCount   = 0
+    , saveDiffRemovedCount = 0
+    , saveDiffTitleChange  = Nothing
+    , saveDiffFmtChange    = Nothing
+    , saveDiffFolderChange = Nothing
+    , saveDiffTagsChange   = Nothing
+    , saveDiffValidation   = Nothing
+    }
+
+-- | 保存前差分確認モーダルを閉じ、キャッシュ済み差分を解放する (コンテキスト行数設定は維持)。
+closeDiffBeforeSaveState :: DiffBeforeSaveState -> DiffBeforeSaveState
+closeDiffBeforeSaveState ds = initialDiffBeforeSaveState
+    { saveDiffContext = ds.saveDiffContext
+    }
+
+-- | 保存前差分確認モーダルに本文またはメタデータの変更が含まれるか判定する。
+diffBeforeSaveHasChanges :: DiffBeforeSaveState -> Bool
+diffBeforeSaveHasChanges ds =
+    not (null ds.saveDiffParsed.hunks)
+        || isJust ds.saveDiffTitleChange
+        || isJust ds.saveDiffFmtChange
+        || isJust ds.saveDiffFolderChange
+        || isJust ds.saveDiffTagsChange
+
+-- | 直近保存済み 'Document' と現在の 'EditorDraft' から保存前差分モーダル状態を純粋に構築する。
+buildDiffBeforeSaveState :: DiffBeforeSaveContext -> Document -> EditorDraft -> DiffBeforeSaveState
+buildDiffBeforeSaveState ctxOpt doc currentDraft =
+    let ctxInt :: Int
+        ctxInt = case ctxOpt of
+            SaveDiffContextLines n -> max minDiffContextLines n
+            SaveDiffContextFull    -> maxBound
+
+        parsed :: ParsedDiff
+        parsed = generateDiffWithContext ctxInt (toText doc.body) (toText currentDraft.body)
+
+        (addCnt, remCnt) = countParsedDiffChanges parsed
+
+        mTitleChange :: Maybe (Text, Text)
+        mTitleChange =
+            if mkDocumentTitle currentDraft.titleInput /= Right doc.title
+                then Just (toText doc.title, either (const currentDraft.titleInput) toText (mkDocumentTitle currentDraft.titleInput))
+                else Nothing
+
+        mFmtChange :: Maybe (DocumentFormat, DocumentFormat)
+        mFmtChange =
+            if currentDraft.format /= doc.format
+                then Just (doc.format, currentDraft.format)
+                else Nothing
+
+        mFolderChange :: Maybe (Maybe FolderPath, Text)
+        mFolderChange =
+            if parseFolderInput currentDraft.folderInput /= Right doc.folder
+                then Just (doc.folder, either (const currentDraft.folderInput) (maybe "" toText) (parseFolderInput currentDraft.folderInput))
+                else Nothing
+
+        mTagsChange :: Maybe (TagSet, Text)
+        mTagsChange =
+            if parseTagsInput currentDraft.tagsInput /= Right doc.tags
+                then Just (doc.tags, either (const currentDraft.tagsInput) formatTagsInput (parseTagsInput currentDraft.tagsInput))
+                else Nothing
+
+        mValErr :: Maybe ValidationError
+        mValErr = either Just (const Nothing) (validateEditorDraft currentDraft)
+    in  DiffBeforeSaveState
+            { diffModalOpen        = True
+            , saveDiffContext      = ctxOpt
+            , saveDiffLineLimit    = defaultDiffLineLimit
+            , saveDiffParsed       = parsed
+            , saveDiffAddedCount   = addCnt
+            , saveDiffRemovedCount = remCnt
+            , saveDiffTitleChange  = mTitleChange
+            , saveDiffFmtChange    = mFmtChange
+            , saveDiffFolderChange = mFolderChange
+            , saveDiffTagsChange   = mTagsChange
+            , saveDiffValidation   = mValErr
+            }
+  where
+    countParsedDiffChanges :: ParsedDiff -> (Int, Int)
+    countParsedDiffChanges pd = foldl' stepHunk (0, 0) pd.hunks
+
+    stepHunk :: (Int, Int) -> DiffHunk -> (Int, Int)
+    stepHunk acc h = foldl' stepLine acc h.lines
+
+    stepLine :: (Int, Int) -> DiffLine -> (Int, Int)
+    stepLine (!adds, !rems) dl = case dl.kind of
+        AddedLine   -> (adds + 1, rems)
+        RemovedLine -> (adds, rems + 1)
+        ContextLine -> (adds, rems)
 
 -- | 3-way マージ解決モーダルで比較・選択するメタデータ項目。
 data MetadataField
@@ -1951,6 +2108,10 @@ data ClientState = ClientState
       -- ^ バージョン情報・Service Worker 稼働状態モーダルの状態
     , backupZip                    :: !BackupZipModalState
       -- ^ JSON バックアップ復元インポートおよびフォルダ階層 ZIP 一括出力モーダルの状態
+    , diffViewMode                 :: !DiffDisplayMode
+      -- ^ 差分表示の希望レイアウトモード (Unified / Side-by-Side。狭幅・コンパクト時は実効 Unified へフォールバック)
+    , diffBeforeSave               :: !DiffBeforeSaveState
+      -- ^ 保存前差分確認モーダルの状態
     } deriving (Eq, Show)
 
 -- | クライアント MVU ループで処理するアクション。
@@ -2417,6 +2578,20 @@ data ClientAction
       -- ^ 任意 2 版比較の比較元リビジョン番号を選択する
     | SetCompareToRevision !RevisionNumber
       -- ^ 任意 2 版比較の比較先リビジョン番号を選択する
+    | SetCompareContextLines !Int
+      -- ^ 任意 2 版比較 API (@context@) のコンテキスト行数を変更する
+    | SetDiffDisplayMode !DiffDisplayMode
+      -- ^ 差分表示レイアウトモード (Unified / Side-by-Side) を切り替える
+    | OpenDiffBeforeSaveModal
+      -- ^ 保存前差分確認モーダルを開き、直近保存版と未保存ドラフトの差分を表示する
+    | CloseDiffBeforeSaveModal
+      -- ^ 保存前差分確認モーダルを閉じる
+    | SetDiffBeforeSaveContext !DiffBeforeSaveContext
+      -- ^ 保存前差分確認モーダルのコンテキスト行数オプションを変更して差分を再計算する
+    | ExpandDiffBeforeSave !Bool
+      -- ^ 保存前差分確認モーダルの表示行数上限を拡張する ('True' で全表示)
+    | SaveFromDiffBeforeSave
+      -- ^ 保存前差分確認モーダルを閉じてそのまま現在のドラフトを保存する
     | CompareRevisions
       -- ^ 現在選択中の比較元・比較先リビジョンで比較 API を実行する
     | RevisionsCompared !Int !Int !DocumentId !(Either ApiClientError RevisionCompareResponse)
@@ -2777,6 +2952,8 @@ initialClientStateWithBase initBasePath exts =
             , appBasePath                  = initBasePath
             , versionInfo                  = emptyVersionInfoModalState
             , backupZip                    = initialBackupZipModalState
+            , diffViewMode                 = DiffModeUnified
+            , diffBeforeSave               = initialDiffBeforeSaveState
             }
   where
     toCatalogEntry :: Extension -> ExtensionCatalogEntry
@@ -2926,6 +3103,8 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , pendingRouteError            = Nothing
     , versionInfo                  = emptyVersionInfoModalState { fetchSeq = state.versionInfo.fetchSeq + 1 }
     , backupZip                    = resetBackupZipModalState state.backupZip
+    , diffViewMode                 = DiffModeUnified
+    , diffBeforeSave               = initialDiffBeforeSaveState
     }
 
 -- | 任意の表示名入力欄の生文字列を検証する。空白のみの入力は未設定 ('Nothing') とみなす。
@@ -3478,6 +3657,19 @@ isNarrowCompactActive state = case state.displaySettings.layoutDensity of
     DensityCompact  -> state.isNarrowViewport || state.isCompactViewport
     DensityAuto     -> state.isCompactViewport
 
+-- | 現在の画面幅およびレイアウト密度で Side-by-Side (並べて比較) 表示が利用可能かを判定する。
+-- 狭幅モバイル (@< 900px@) およびコンパクト表示では横溢れを防ぐため @False@ を返す。
+canUseSideBySideDiff :: ClientState -> Bool
+canUseSideBySideDiff state =
+    not state.isNarrowViewport
+        && state.displaySettings.layoutDensity /= DensityCompact
+
+-- | 現在の画面幅・密度設定と希望モードから実効的な差分表示モードを決定する。
+effectiveDiffDisplayMode :: ClientState -> DiffDisplayMode
+effectiveDiffDisplayMode state
+    | canUseSideBySideDiff state = state.diffViewMode
+    | otherwise                  = DiffModeUnified
+
 -- | エディタ下段の拡張クイックバーを現在展開表示すべきかを判定する。
 isExtQuickBarExpanded :: ClientState -> Bool
 isExtQuickBarExpanded state = case state.displaySettings.extQuickBarMode of
@@ -3554,6 +3746,7 @@ shouldAutoFocusEditorOnOpen state = case state.selectedDocument of
             && not state.accountSettings.accountModalOpen
             && not state.versionInfo.modalOpen
             && not state.backupZip.backupModalOpen
+            && not state.diffBeforeSave.diffModalOpen
             && not state.confirmEmptyTrash
             && isNothing state.confirmSoftDelete
             && isNothing state.confirmPermanentDelete
@@ -3739,6 +3932,7 @@ isAppCommandDisabled state appCmdId =
             AppCmdOpenQuickSwitcher     -> not isAuthed || hasBlockingModalOpen state
             AppCmdNewDocument           -> not isAuthed || isCreatingOrImporting
             AppCmdSaveDocument          -> not hasDoc || readOnly || isBusy
+            AppCmdOpenDiffBeforeSave    -> not hasDoc || readOnly || isBusy || (hasBlockingModalOpen state && not state.diffBeforeSave.diffModalOpen)
             AppCmdTogglePinDocument     -> not hasDoc || readOnly || isBusy || isPinningSelected || state.isBulkTrashMutating || isSyncingSelected
             AppCmdDuplicateDocument     -> not hasDoc || readOnly || isBusy || isCreatingOrImporting || state.isBulkTrashMutating
             AppCmdMoveToTrash           -> not hasDoc || readOnly || isBusy || (isOffline && not isLocalDoc)
@@ -3868,6 +4062,8 @@ buildPaletteCommands msgs state =
                 ["new", "create", "doc", "新規", "作成"] Nothing
             , mkApp AppCmdSaveDocument PalCatDocument pUi.catDocument pUi.cmdSaveDocument pUi.cmdSaveDocumentDesc
                 ["save", "保存"] (Just ScSave)
+            , mkApp AppCmdOpenDiffBeforeSave PalCatDocument pUi.catDocument msgs.diffUi.cmdOpenDiffBeforeSave msgs.diffUi.cmdOpenDiffBeforeSaveDesc
+                ["diff", "save", "changes", "compare", "preview", "差分", "保存前", "変更"] Nothing
             , mkApp AppCmdTogglePinDocument PalCatDocument pUi.catDocument pUi.cmdTogglePinDocument pUi.cmdTogglePinDocumentDesc
                 ["pin", "unpin", "favorite", "star", "ピン", "ピン留め", "固定", "お気に入り"] Nothing
             , mkApp AppCmdDuplicateDocument PalCatDocument pUi.catDocument pUi.cmdDuplicateDocument pUi.cmdDuplicateDocumentDesc
@@ -4647,6 +4843,7 @@ applyDocumentLoaded msgs reqId result state
                         , commandPaletteQuery = ""
                         , paletteActiveIndex  = 0
                         , exportModalOpen     = False
+                        , diffBeforeSave      = closeDiffBeforeSaveState state.diffBeforeSave
                         , mobilePane          = PaneEditor
                         , lastError           = Nothing
                         }
@@ -4673,6 +4870,7 @@ applyDocumentLoaded msgs reqId result state
                         , commandPaletteQuery = ""
                         , paletteActiveIndex  = 0
                         , exportModalOpen     = False
+                        , diffBeforeSave      = closeDiffBeforeSaveState state.diffBeforeSave
                         , mobilePane          = PaneEditor
                         , lastError           = Nothing
                         }
@@ -4700,6 +4898,7 @@ applyDocumentLoaded msgs reqId result state
                         , commandPaletteQuery = ""
                         , paletteActiveIndex  = 0
                         , exportModalOpen     = False
+                        , diffBeforeSave      = closeDiffBeforeSaveState state.diffBeforeSave
                         , mobilePane          = PaneEditor
                         , lastError           = Nothing
                         }
@@ -4726,6 +4925,7 @@ applyDocumentLoaded msgs reqId result state
                         , commandPaletteQuery = ""
                         , paletteActiveIndex  = 0
                         , exportModalOpen     = False
+                        , diffBeforeSave      = closeDiffBeforeSaveState state.diffBeforeSave
                         , mobilePane          = PaneEditor
                         , lastError           = Nothing
                         }
@@ -4828,6 +5028,7 @@ applyDocumentCreated _ (Right doc) state =
             , commandPaletteOpen  = False
             , commandPaletteQuery = ""
             , exportModalOpen     = False
+            , diffBeforeSave      = closeDiffBeforeSaveState state.diffBeforeSave
             , mobilePane          = PaneEditor
             , lastError          = Nothing
             , statusNotice       = Nothing
@@ -4934,6 +5135,10 @@ applyDocumentSaved msgs savedId result state = case state.savingDocument of
                         , draftSyncState     = nextDraftSyncState
                         , restoredDraftDocId = nextRestoredDocId
                         , staleDraftPrompt   = nextStalePrompt
+                        , diffBeforeSave     =
+                            if isSameSelected
+                                then closeDiffBeforeSaveState state.diffBeforeSave
+                                else state.diffBeforeSave
                         , connectionStatus   = ConnOnline
                         , networkStatus      = NetworkOnline
                         , lastError          = Nothing
@@ -5113,6 +5318,7 @@ applyDocumentSoftDeleted msgs targetId result state = case result of
                 , canRedo             = not wasSelected && state.canRedo
                 , revisionHistory     = if wasSelected then resetRevisionHistory state.revisionHistory else state.revisionHistory
                 , extensionsPanelOpen = not wasSelected && state.extensionsPanelOpen
+                , diffBeforeSave      = if wasSelected then closeDiffBeforeSaveState state.diffBeforeSave else state.diffBeforeSave
                 , mobilePane          = if wasSelected then PaneList else state.mobilePane
                 , lastError          = Nothing
                 }
@@ -5638,6 +5844,8 @@ requiresPendingBodyFlush action = case action of
     SetEditorViewMode ModeSplit          -> True
     ExportCurrentDocument                -> True
     OpenExportModal                      -> True
+    OpenDiffBeforeSaveModal              -> True
+    SaveFromDiffBeforeSave               -> True
     ExecuteConvertedExport               -> True
     CopyConvertedExport                  -> True
     RunExtensionCommand{}                -> True
@@ -5841,6 +6049,12 @@ mayAffectPreview action = case action of
     StartRenameMacroSlot{}                -> False
     UpdateMacroRenameInput{}              -> False
     CancelRenameMacroSlot                 -> False
+    SetDiffDisplayMode{}                  -> False
+    SetCompareContextLines{}              -> False
+    OpenDiffBeforeSaveModal               -> False
+    CloseDiffBeforeSaveModal              -> False
+    SetDiffBeforeSaveContext{}            -> False
+    ExpandDiffBeforeSave{}                -> False
     _                                     -> True
 
 -- | 現在選択中の文書に設定されている目標文字数を取得する。
@@ -5942,6 +6156,12 @@ mayAffectWritingStats action = case action of
     CancelBackupRestore                            -> False
     BackupRestoreItemCompleted{}                   -> False
     BackupRestoreOfflineItemSaved{}                -> False
+    SetDiffDisplayMode{}                           -> False
+    SetCompareContextLines{}                       -> False
+    OpenDiffBeforeSaveModal                        -> False
+    CloseDiffBeforeSaveModal                       -> False
+    SetDiffBeforeSaveContext{}                     -> False
+    ExpandDiffBeforeSave{}                         -> False
     FlushSplitPreview{}                            -> False
     _                                              -> True
 
@@ -6000,6 +6220,7 @@ shouldCloseOverflowMenus action = case action of
     ExportCurrentDocument    -> True
     OpenExportModal          -> True
     OpenBackupZipModal       -> True
+    OpenDiffBeforeSaveModal  -> True
     SoftDeleteDocument{}     -> True
     TogglePinDocument{}      -> True
     DuplicateDocument{}      -> True
@@ -6152,6 +6373,12 @@ mayChangeSelectedDocument action = case action of
     CancelBackupRestore                       -> False
     BackupRestoreItemCompleted{}              -> False
     BackupRestoreOfflineItemSaved{}           -> False
+    SetDiffDisplayMode{}                      -> False
+    SetCompareContextLines{}                  -> False
+    OpenDiffBeforeSaveModal                   -> False
+    CloseDiffBeforeSaveModal                  -> False
+    SetDiffBeforeSaveContext{}                -> False
+    ExpandDiffBeforeSave{}                    -> False
     CopyPreviewCode{}                         -> False
     PreviewCodeCopied{}                       -> False
     ToggleStatsPopover                        -> False
@@ -6285,6 +6512,13 @@ updateClient env action = do
     stFinal0 <- get
     when (stFinal0.zenModeActive && not (canToggleZenMode stFinal0)) $
         modify (\ s -> s { zenModeActive = False })
+    when (stFinal0.diffBeforeSave.diffModalOpen
+            && (isNothing stFinal0.selectedDocument
+                || maybe False isTrashed stFinal0.selectedDocument
+                || fmap (.id) stFinal0.selectedDocument /= fmap (.id) st0.selectedDocument
+                || fmap (.revision) stFinal0.selectedDocument /= fmap (.revision) st0.selectedDocument
+                || fmap (.updatedAt) stFinal0.selectedDocument /= fmap (.updatedAt) st0.selectedDocument)) $
+        modify (\ s -> s { diffBeforeSave = closeDiffBeforeSaveState s.diffBeforeSave })
     stFinal <- get
     let shouldClearShortcutEditor :: Bool
         shouldClearShortcutEditor =
@@ -6501,6 +6735,7 @@ hasBlockingModalOpen st =
     st.accountSettings.accountModalOpen
         || st.versionInfo.modalOpen
         || st.backupZip.backupModalOpen
+        || st.diffBeforeSave.diffModalOpen
         || st.macroUiState.macroRepeatModalOpen
         || st.macroUiState.macroManagerModalOpen
         || isJust st.conflictMerge
@@ -8920,6 +9155,8 @@ updateClientCore env action = case action of
                             updateClient env RequestCreateDocument
                         AppCmdSaveDocument ->
                             updateClient env SaveCurrentDocument
+                        AppCmdOpenDiffBeforeSave ->
+                            updateClient env OpenDiffBeforeSaveModal
                         AppCmdTogglePinDocument ->
                             for_ st.selectedDocument (\ d -> updateClient env (TogglePinDocument d.id))
                         AppCmdDuplicateDocument ->
@@ -10364,8 +10601,9 @@ updateClientCore env action = case action of
                         , commandPaletteOpen  = False
                         , commandPaletteQuery = ""
                         , exportModalOpen     = False
-                        , restoredDraftDocId = Just doc.id
-                        , staleDraftPrompt   = Nothing
+                        , diffBeforeSave      = closeDiffBeforeSaveState s.diffBeforeSave
+                        , restoredDraftDocId  = Just doc.id
+                        , staleDraftPrompt    = Nothing
                         }
                     syncLocalDraftForCurrentState
                     syncEditorFromCurrentState True
@@ -10396,6 +10634,7 @@ updateClientCore env action = case action of
                                 , editorSyncVersion  = s.editorSyncVersion + 1
                                 , editorStats        = computeTextStats (toText serverDraft.body)
                                 , editorViewMode     = normalizeViewMode serverDraft.format s.editorViewMode
+                                , diffBeforeSave     = closeDiffBeforeSaveState s.diffBeforeSave
                                 , canUndo            = False
                                 , canRedo            = False
                                 }
@@ -10916,6 +11155,99 @@ updateClientCore env action = case action of
         modify $ \ s -> s
             { revisionHistory = s.revisionHistory { compareToRev = Just revNo }
             }
+    SetCompareContextLines rawCtx -> do
+        stBefore <- get
+        let clampedCtx :: Int
+            clampedCtx = max minDiffContextLines (min maxDiffContextLines rawCtx)
+        when (clampedCtx /= stBefore.revisionHistory.compareContextLines) $ do
+            modify $ \ s -> s
+                { revisionHistory = s.revisionHistory
+                    { compareContextLines = clampedCtx
+                    , diffLineLimit       = defaultDiffLineLimit
+                    }
+                }
+            st <- get
+            case (st.selectedDocument, st.revisionHistory.compareFromRev, st.revisionHistory.compareToRev) of
+                (Just doc, Just fromRev, Just toRev)
+                    | st.revisionHistory.isHistoryOpen
+                        && (isJust st.revisionHistory.compareResult || st.revisionHistory.isLoadingCompare)
+                        && st.networkStatus == NetworkOnline
+                        && isJust (currentAuthSession st) ->
+                        loadRevisionCompare doc.id fromRev toRev
+                _ -> pure ()
+    SetDiffDisplayMode mode ->
+        modify (\ s -> s { diffViewMode = mode })
+    OpenDiffBeforeSaveModal -> do
+        st <- get
+        case (currentUserProfile st, st.selectedDocument) of
+            (Just _, Just doc)
+                | not (isTrashed doc)
+                    && isNothing st.savingDocument
+                    && isNothing st.mutatingDocumentId
+                    && isNothing st.restoringRevisionDoc
+                    && st.syncingDocId /= Just doc.id
+                    && (not (hasBlockingModalOpen st) || st.diffBeforeSave.diffModalOpen) ->
+                    let nextDiffState :: DiffBeforeSaveState
+                        nextDiffState = buildDiffBeforeSaveState st.diffBeforeSave.saveDiffContext doc st.draft
+                    in  modify $ \ s -> s
+                            { diffBeforeSave      = nextDiffState
+                            , commandPaletteOpen  = False
+                            , commandPaletteQuery = ""
+                            , shortcutsModalOpen  = False
+                            , exportModalOpen     = False
+                            , headerMenuOpen      = False
+                            , toolbarMenuOpen     = False
+                            , statsPopoverOpen    = False
+                            }
+            _ -> pure ()
+    CloseDiffBeforeSaveModal ->
+        modify (\ s -> s { diffBeforeSave = closeDiffBeforeSaveState s.diffBeforeSave })
+    SetDiffBeforeSaveContext rawCtx -> do
+        let normalizedCtx :: DiffBeforeSaveContext
+            normalizedCtx = case rawCtx of
+                SaveDiffContextLines n -> SaveDiffContextLines (max minDiffContextLines n)
+                SaveDiffContextFull    -> SaveDiffContextFull
+        st <- get
+        case st.selectedDocument of
+            Just doc | st.diffBeforeSave.diffModalOpen && not (isTrashed doc) ->
+                modify $ \ s -> s
+                    { diffBeforeSave = buildDiffBeforeSaveState normalizedCtx doc s.draft
+                    }
+            _ ->
+                modify $ \ s -> s
+                    { diffBeforeSave = s.diffBeforeSave { saveDiffContext = normalizedCtx }
+                    }
+    ExpandDiffBeforeSave showAll ->
+        modify $ \ s ->
+            let cur :: Int
+                cur = s.diffBeforeSave.saveDiffLineLimit
+                nextLim :: Int
+                nextLim
+                    | showAll                                = maxBound
+                    | cur > maxBound - defaultDiffLineLimit  = maxBound
+                    | otherwise                              = cur + defaultDiffLineLimit
+            in  s { diffBeforeSave = s.diffBeforeSave { saveDiffLineLimit = nextLim } }
+    SaveFromDiffBeforeSave -> do
+        st <- get
+        case (currentUserProfile st, st.selectedDocument) of
+            (Just _, Just doc)
+                | st.diffBeforeSave.diffModalOpen
+                    && not (isTrashed doc)
+                    && isNothing st.savingDocument
+                    && isNothing st.mutatingDocumentId
+                    && isNothing st.restoringRevisionDoc
+                    && isNothing st.conflictMerge
+                    && st.syncingDocId /= Just doc.id ->
+                    case validateEditorDraft st.draft of
+                        Left vErr ->
+                            modify $ \ s -> s
+                                { diffBeforeSave = s.diffBeforeSave { saveDiffValidation = Just vErr }
+                                , lastError      = Just (formatValidationError env.messages vErr)
+                                }
+                        Right _ -> do
+                            modify (\ s -> s { diffBeforeSave = closeDiffBeforeSaveState s.diffBeforeSave })
+                            triggerSaveCurrentDocument
+            _ -> pure ()
     CompareRevisions -> do
         st <- get
         case (st.selectedDocument, st.revisionHistory.compareFromRev, st.revisionHistory.compareToRev) of
@@ -11177,6 +11509,10 @@ updateClientCore env action = case action of
                             , pendingOfflineWrites     = max 0 (s.pendingOfflineWrites - 1)
                             , failedOfflineWriteDocIds = Set.insert docId s.failedOfflineWriteDocIds
                             , pendingNavAfterSave      = Nothing
+                            , diffBeforeSave           =
+                                if isSelected
+                                    then closeDiffBeforeSaveState s.diffBeforeSave
+                                    else s.diffBeforeSave
                             , lastError                = Just (env.messages.errOfflinePersistPrefix <> " (" <> errMsg <> ")")
                             , statusNotice             = Nothing
                             }
@@ -14274,6 +14610,7 @@ updateClientCore env action = case action of
                 , commandPaletteOpen  = False
                 , commandPaletteQuery = ""
                 , exportModalOpen     = False
+                , diffBeforeSave      = closeDiffBeforeSaveState s.diffBeforeSave
                 , mobilePane          = PaneList
                 }
                 & clearAutoDismissNotice
@@ -14302,6 +14639,7 @@ updateClientCore env action = case action of
                         , commandPaletteOpen   = False
                         , commandPaletteQuery  = ""
                         , exportModalOpen      = False
+                        , diffBeforeSave       = closeDiffBeforeSaveState s.diffBeforeSave
                         , pendingDeepLinkDocId = Nothing
                         , mobilePane           = PaneList
                         }
@@ -14560,6 +14898,7 @@ updateClientCore env action = case action of
             , commandPaletteOpen   = False
             , commandPaletteQuery  = ""
             , exportModalOpen      = False
+            , diffBeforeSave       = closeDiffBeforeSaveState s.diffBeforeSave
             , mobilePane           = PaneEditor
             , lastError            = Nothing
             }
@@ -14685,6 +15024,7 @@ updateClientCore env action = case action of
                                     , draftSyncState       = if not isSameSelected then s.draftSyncState else if stillDirty then DraftSyncPending else DraftSyncIdle
                                     , restoredDraftDocId   = if not isSameSelected || stillDirty then s.restoredDraftDocId else Nothing
                                     , staleDraftPrompt     = if isSameSelected then Nothing else s.staleDraftPrompt
+                                    , diffBeforeSave       = if isSameSelected then closeDiffBeforeSaveState s.diffBeforeSave else s.diffBeforeSave
                                     , lastError            = Nothing
                                     }
                                     & setAutoDismissNotice env.messages.noticeSavedOffline
@@ -15847,6 +16187,14 @@ updateClientCore env action = case action of
 
                     nextCmpSeq :: Int
                     nextCmpSeq = st.revisionHistory.compareRequestSeq + 1
+
+                    ctxLines :: Int
+                    ctxLines = st.revisionHistory.compareContextLines
+
+                    mContextParam :: Maybe Int
+                    mContextParam
+                        | ctxLines == defaultContextLines = Nothing
+                        | otherwise                       = Just ctxLines
                 modify $ \ s -> s
                     { revisionHistory = s.revisionHistory
                         { documentId        = Just docId
@@ -15857,7 +16205,7 @@ updateClientCore env action = case action of
                         }
                     , lastError = Nothing
                     }
-                withAuthedApi (\ api -> RevisionsCompared authSeq nextCmpSeq docId <$> compareDocumentRevisions api docId fromRev toRev)
+                withAuthedApi (\ api -> RevisionsCompared authSeq nextCmpSeq docId <$> compareDocumentRevisionsWithContext api docId fromRev toRev mContextParam)
 
     defaultComparePair ::
            Maybe RevisionNumber
@@ -16027,6 +16375,8 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , pendingRouteError            = Nothing
     , versionInfo                  = emptyVersionInfoModalState { fetchSeq = state.versionInfo.fetchSeq + 1 }
     , backupZip                    = resetBackupZipModalState state.backupZip
+    , diffViewMode                 = DiffModeUnified
+    , diffBeforeSave               = initialDiffBeforeSaveState
     }
 
 resetWorkspaceForAuthenticated ::
@@ -16165,6 +16515,8 @@ resetWorkspaceForAuthenticated session mNotice state =
     , pendingRouteError            = Nothing
     , versionInfo                  = emptyVersionInfoModalState { fetchSeq = state.versionInfo.fetchSeq + 1 }
     , backupZip                    = resetBackupZipModalState state.backupZip
+    , diffViewMode                 = DiffModeUnified
+    , diffBeforeSave               = initialDiffBeforeSaveState
     }
 
 filterDraftsForOwner :: UserId -> [StoredDraft] -> [StoredDraft]
@@ -16361,6 +16713,7 @@ clearSelectedDocumentState s = clearDirtyFlags s
     , commandPaletteOpen       = False
     , commandPaletteQuery      = ""
     , exportModalOpen          = False
+    , diffBeforeSave           = closeDiffBeforeSaveState s.diffBeforeSave
     , searchPanel              = emptySearchPanelState
     , statsPopoverOpen         = False
     , goalInput                = ""

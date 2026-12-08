@@ -39,6 +39,8 @@ import           TamaTsuzura.Client.App
     , ClientState(..)
     , ConflictMergeState(..)
     , ConnectionStatus(..)
+    , DiffBeforeSaveContext(..)
+    , DiffBeforeSaveState(..)
     , EditorDraft(..)
     , EditorViewMode(..)
     , ExtensionCatalogEntry(..)
@@ -67,11 +69,14 @@ import           TamaTsuzura.Client.App
     , buildPaletteCommands
     , buildQuickDocCandidates
     , buildTagSuggestionItems
+    , canUseSideBySideDiff
     , compareClientAndServerVersion
     , currentAuthSession
     , currentDocWritingGoal
     , currentUserProfile
     , defaultRevBodyDisplayLimit
+    , diffBeforeSaveHasChanges
+    , effectiveDiffDisplayMode
     , hasActiveFilters
     , isAccountSettingsBusy
     , isCurrentDocumentDirty
@@ -118,6 +123,7 @@ import           TamaTsuzura.Client.FolderTree
     )
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
+    , DiffUiMessages(..)
     , EditorToolsMessages(..)
     , MacroUiMessages(..)
     , OrganizeUiMessages(..)
@@ -129,6 +135,7 @@ import           TamaTsuzura.Client.I18n
     , formatBackupEntryIssue
     , formatDocumentFormat
     , formatExtensionCategory
+    , formatValidationError
     , localizeCommandDescription
     , localizeCommandLabel
     , localizeExtensionDescription
@@ -211,7 +218,6 @@ import           TamaTsuzura.Common.Api
 import           TamaTsuzura.Common.Auth         (AuthSessionResponse(..), UserProfile(..))
 import           TamaTsuzura.Common.Diff
     ( DiffHunk(..)
-    , DiffLine(..)
     , DiffLineKind(..)
     , ParsedDiff(..)
     , UnifiedDiff
@@ -234,6 +240,20 @@ import           TamaTsuzura.Common.Document
     , mkTag
     , parseDocumentFormat
     , tagSetToList
+    )
+import           TamaTsuzura.Common.InlineDiff
+    ( ConflictInlineView(..)
+    , DiffDisplayMode(..)
+    , DiffSideCell(..)
+    , InlineSegment(..)
+    , InlineSegmentKind(..)
+    , SideBySideDisplayRow(..)
+    , SideBySideHunkView(..)
+    , UnifiedDisplayRow(..)
+    , UnifiedHunkView(..)
+    , buildSideBySideDiffView
+    , buildUnifiedDiffView
+    , computeConflictInline
     )
 import           TamaTsuzura.Common.Merge
     ( ConflictBlock(..)
@@ -2365,6 +2385,14 @@ viewEditorToolbar msgs state doc
                                     [ text (ms msgs.actionMetadataToggle) ]
                           , H.button_
                                 ( [ HP.type_ "button"
+                                  , HP.class_ (if state.diffBeforeSave.diffModalOpen then "tt-btn tt-btn-secondary tt-btn-compact tt-diff-before-save-btn tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact tt-diff-before-save-btn")
+                                  , HP.title_ (ms msgs.diffUi.actionOpenDiffBeforeSaveTitle)
+                                  , HE.onClick OpenDiffBeforeSaveModal
+                                  ] <> disabledAttr (readOnly || isBusy || not isDirty)
+                                )
+                                [ text (ms msgs.diffUi.actionOpenDiffBeforeSave) ]
+                          , H.button_
+                                ( [ HP.type_ "button"
                                   , HP.class_ (ms historyBtnClass)
                                   , HE.onClick ToggleRevisionHistory
                                   ] <> disabledAttr (isLocalDocumentId doc.id || isOfflineAuth)
@@ -3191,7 +3219,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                                 RevTabBody ->
                                     viewRevisionBodyPre msgs rh.bodyDisplayLimit (toText detail.body)
                                 RevTabDiff ->
-                                    viewUnifiedDiff msgs rh.diffLineLimit detail.diff
+                                    viewRichDiff msgs state rh.diffLineLimit ExpandRevisionDiff detail.diff
                                 RevTabCompare ->
                                     viewRevisionCompareTab
                             ]
@@ -3221,6 +3249,16 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                         ]
                         (map (revOption rh.compareToRev) rh.revisions)
                     ]
+                , H.label_ [ HP.class_ "tt-compare-select-group tt-diff-context-group" ]
+                    [ H.span_ [] [ text (ms msgs.diffUi.diffContextLabel) ]
+                    , H.select_
+                        [ HP.class_ "tt-select tt-diff-context-select"
+                        , HP.value_ (ms (Txt.pack (show rh.compareContextLines)))
+                        , HP.aria_ "label" (ms msgs.diffUi.diffContextLabel)
+                        , HE.onChange (onCompareContextChange . toTextFromMiso)
+                        ]
+                        (map (contextOption rh.compareContextLines) compareContextChoices)
+                    ]
                 , H.button_
                     ( [ HP.type_ "button"
                       , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
@@ -3247,6 +3285,27 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                 mkAct
                 (readMaybe (Txt.unpack rawTxt) >>= either (const Nothing) Just . mkRevisionNumber)
 
+        compareContextChoices :: [(Int, Text)]
+        compareContextChoices =
+            [ (0,  msgs.diffUi.diffContextOptZero)
+            , (3,  msgs.diffUi.diffContextOptThree)
+            , (5,  msgs.diffUi.diffContextOptFive)
+            , (10, msgs.diffUi.diffContextOptTen)
+            , (20, msgs.diffUi.diffContextOptTwenty)
+            ]
+
+        contextOption :: Int -> (Int, Text) -> View () () ClientState ClientAction
+        contextOption curCtx (val, labelTxt) =
+            H.option_
+                [ HP.value_ (ms (Txt.pack (show val)))
+                , HP.selected_ (curCtx == val)
+                ]
+                [ text (ms labelTxt) ]
+
+        onCompareContextChange :: Text -> ClientAction
+        onCompareContextChange rawTxt =
+            SetCompareContextLines (fromMaybe rh.compareContextLines (readMaybe (Txt.unpack rawTxt)))
+
         viewCompareResultBody :: View () () ClientState ClientAction
         viewCompareResultBody
             | rh.isLoadingCompare =
@@ -3269,7 +3328,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                                    | cmp.formatChanged
                                    ]
                             )
-                        , viewUnifiedDiff msgs rh.diffLineLimit cmp.bodyDiff
+                        , viewRichDiff msgs state rh.diffLineLimit ExpandRevisionDiff cmp.bodyDiff
                         ]
 
     viewRestoreActionBar ::
@@ -3337,96 +3396,465 @@ viewRevisionBodyPre msgs charLimit rawBody =
               ]
             )
 
-viewUnifiedDiff :: UiMessages -> Int -> UnifiedDiff -> View () () ClientState ClientAction
-viewUnifiedDiff msgs lineLimit diff
+viewRichDiff ::
+       UiMessages
+    -> ClientState
+    -> Int
+    -> (Bool -> ClientAction)
+    -> UnifiedDiff
+    -> View () () ClientState ClientAction
+viewRichDiff msgs state lineLimit onExpand diff
     | Txt.null (toText diff) =
         H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.historyDiffEmpty) ]
     | otherwise = case parseUnifiedDiff diff of
         Left _ ->
             H.pre_ [ HP.class_ "tt-diff-raw" ] [ text (ms (Txt.take defaultRevBodyDisplayLimit (toText diff))) ]
-        Right parsed
-            | null parsed.hunks ->
-                H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.historyDiffEmpty) ]
-            | otherwise ->
-                let (hunkViews, isTruncated) = takeHunkViews lineLimit parsed.hunks
-                in  H.div_ []
-                        ( H.div_ [ HP.class_ "tt-diff-view" ] hunkViews
-                        : [ H.div_ [ HP.class_ "tt-truncate-bar" ]
-                                [ H.span_ [] [ text (ms msgs.diffTruncatedNotice) ]
-                                , H.div_ [ HP.class_ "tt-truncate-actions" ]
-                                    [ H.button_
-                                        [ HP.type_ "button"
-                                        , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                        , HE.onClick (ExpandRevisionDiff False)
-                                        ]
-                                        [ text (ms msgs.actionShowMoreContent) ]
-                                    , H.button_
-                                        [ HP.type_ "button"
-                                        , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                        , HE.onClick (ExpandRevisionDiff True)
-                                        ]
-                                        [ text (ms msgs.actionShowAllContent) ]
-                                    ]
-                                ]
-                          | isTruncated
-                          ]
+        Right parsed ->
+            viewRichParsedDiff msgs state lineLimit onExpand Nothing parsed
+
+viewRichParsedDiff ::
+       UiMessages
+    -> ClientState
+    -> Int
+    -> (Bool -> ClientAction)
+    -> Maybe (View () () ClientState ClientAction)
+    -> ParsedDiff
+    -> View () () ClientState ClientAction
+viewRichParsedDiff msgs state lineLimit onExpand mExtraControl parsed
+    | null parsed.hunks =
+        H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.historyDiffEmpty) ]
+    | otherwise =
+        let effMode :: DiffDisplayMode
+            effMode = effectiveDiffDisplayMode state
+
+            (diffBodyView, isTruncated) = case effMode of
+                DiffModeUnified ->
+                    let (uHunks, trunc) = buildUnifiedDiffView lineLimit parsed
+                    in  ( H.div_ [ HP.class_ "tt-diff-view tt-diff-view-unified" ]
+                              (map viewUnifiedHunk uHunks)
+                        , trunc
                         )
-  where
-    takeHunkViews :: Int -> [DiffHunk] -> ([View () () ClientState ClientAction], Bool)
-    takeHunkViews _ [] = ([], False)
-    takeHunkViews budget (h : hs)
-        | budget <= 0 = ([], True)
-        | otherwise =
-            let (visibleLines, restLines) = splitAt budget h.lines
-                used :: Int
-                used = length visibleLines
-                hunkView :: View () () ClientState ClientAction
-                hunkView = viewDiffHunk h visibleLines
-            in  if not (null restLines)
-                    then ([hunkView], True)
-                    else
-                        let (moreViews, moreTrunc) = takeHunkViews (budget - used) hs
-                        in  (hunkView : moreViews, moreTrunc)
-
-    viewDiffHunk :: DiffHunk -> [DiffLine] -> View () () ClientState ClientAction
-    viewDiffHunk hunk visibleLines =
-        let headerText :: Text
-            headerText =
-                "@@ -"
-                    <> formatRange hunk.oldStart hunk.oldCount
-                    <> " +"
-                    <> formatRange hunk.newStart hunk.newCount
-                    <> " @@"
-        in  H.div_ [ HP.class_ "tt-diff-hunk" ]
-                ( H.div_ [ HP.class_ "tt-diff-hunk-header" ] [ text (ms headerText) ]
-                : concatMap viewDiffLine visibleLines
+                DiffModeSideBySide ->
+                    let (sHunks, trunc) = buildSideBySideDiffView lineLimit parsed
+                    in  ( H.div_ [ HP.class_ "tt-diff-view tt-diff-view-sbs" ]
+                              ( H.div_ [ HP.class_ "tt-diff-sbs-header" ]
+                                  [ H.div_ [ HP.class_ "tt-diff-sbs-header-cell" ] [ text (ms msgs.diffUi.diffSbsOldHeader) ]
+                                  , H.div_ [ HP.class_ "tt-diff-sbs-header-cell" ] [ text (ms msgs.diffUi.diffSbsNewHeader) ]
+                                  ]
+                              : map viewSideBySideHunk sHunks
+                              )
+                        , trunc
+                        )
+        in  H.div_ [ HP.class_ "tt-diff-container" ]
+                ( viewDiffControlsBar msgs state mExtraControl
+                : diffBodyView
+                : [ H.div_ [ HP.class_ "tt-truncate-bar" ]
+                        [ H.span_ [] [ text (ms msgs.diffTruncatedNotice) ]
+                        , H.div_ [ HP.class_ "tt-truncate-actions" ]
+                            [ H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                                , HE.onClick (onExpand False)
+                                ]
+                                [ text (ms msgs.actionShowMoreContent) ]
+                            , H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                                , HE.onClick (onExpand True)
+                                ]
+                                [ text (ms msgs.actionShowAllContent) ]
+                            ]
+                        ]
+                  | isTruncated
+                  ]
                 )
-
+  where
     formatRange :: Int -> Int -> Text
     formatRange start count
         | count == 1 = Txt.pack (show start)
         | otherwise  = Txt.pack (show start) <> "," <> Txt.pack (show count)
 
-    viewDiffLine :: DiffLine -> [View () () ClientState ClientAction]
-    viewDiffLine dl =
-        let (lineClass, prefix) = case dl.kind of
-                ContextLine -> ("tt-diff-line tt-diff-ctx", " ")
-                RemovedLine -> ("tt-diff-line tt-diff-del", "-")
-                AddedLine   -> ("tt-diff-line tt-diff-add", "+")
+    hunkHeaderText :: DiffHunk -> Text
+    hunkHeaderText hunk =
+        "@@ -"
+            <> formatRange hunk.oldStart hunk.oldCount
+            <> " +"
+            <> formatRange hunk.newStart hunk.newCount
+            <> " @@"
+
+    renderInlineText :: Text -> Bool -> [InlineSegment] -> Text -> [View () () ClientState ClientAction]
+    renderInlineText markClass hasInl segs rawContent
+        | not hasInl = [ text (ms rawContent) ]
+        | otherwise  = map renderSeg segs
+      where
+        renderSeg :: InlineSegment -> View () () ClientState ClientAction
+        renderSeg seg = case seg.kind of
+            InlineEqual   -> text (ms seg.text)
+            InlineChanged -> H.mark_ [ HP.class_ (ms markClass) ] [ text (ms seg.text) ]
+
+    viewUnifiedHunk :: UnifiedHunkView -> View () () ClientState ClientAction
+    viewUnifiedHunk uh =
+        H.div_ [ HP.class_ "tt-diff-hunk" ]
+            ( H.div_ [ HP.class_ "tt-diff-hunk-header" ] [ text (ms (hunkHeaderText uh.hunk)) ]
+            : concatMap viewUnifiedRow uh.rows
+            )
+
+    viewUnifiedRow :: UnifiedDisplayRow -> [View () () ClientState ClientAction]
+    viewUnifiedRow row =
+        let (lineClass, prefix, markClass) = case row.kind of
+                ContextLine -> ("tt-diff-line tt-diff-ctx", " ", "")
+                RemovedLine -> ("tt-diff-line tt-diff-del", "-", "tt-diff-inline-del")
+                AddedLine   -> ("tt-diff-line tt-diff-add", "+", "tt-diff-inline-add")
+
+            oldGutterTxt :: Text
+            oldGutterTxt = maybe "" (Txt.pack . show) row.oldLineNo
+
+            newGutterTxt :: Text
+            newGutterTxt = maybe "" (Txt.pack . show) row.newLineNo
 
             baseRow :: View () () ClientState ClientAction
             baseRow =
                 H.div_ [ HP.class_ lineClass ]
-                    [ H.span_ [ HP.class_ "tt-diff-prefix" ] [ text prefix ]
-                    , H.span_ [ HP.class_ "tt-diff-text" ] [ text (ms dl.content) ]
+                    [ H.span_ [ HP.class_ "tt-diff-gutter tt-diff-gutter-old", HP.aria_ "hidden" "true" ]
+                        [ text (ms oldGutterTxt) ]
+                    , H.span_ [ HP.class_ "tt-diff-gutter tt-diff-gutter-new", HP.aria_ "hidden" "true" ]
+                        [ text (ms newGutterTxt) ]
+                    , H.span_ [ HP.class_ "tt-diff-prefix" ] [ text prefix ]
+                    , H.span_ [ HP.class_ "tt-diff-text" ]
+                        (renderInlineText markClass row.hasInline row.segments row.content)
                     ]
-        in  if dl.hasNewline
+        in  if row.hasNewline
                 then [baseRow]
                 else
                     [ baseRow
                     , H.div_ [ HP.class_ "tt-diff-line tt-diff-meta" ]
                         [ text (ms msgs.diffNoTrailingNewline) ]
                     ]
+
+    viewSideBySideHunk :: SideBySideHunkView -> View () () ClientState ClientAction
+    viewSideBySideHunk sh =
+        H.div_ [ HP.class_ "tt-diff-hunk" ]
+            ( H.div_ [ HP.class_ "tt-diff-hunk-header" ] [ text (ms (hunkHeaderText sh.hunk)) ]
+            : concatMap viewSideBySideRow sh.rows
+            )
+
+    viewSideBySideRow :: SideBySideDisplayRow -> [View () () ClientState ClientAction]
+    viewSideBySideRow row = case row of
+        SbsContextRow oldNo newNo contentTxt hasNl ->
+            let mainRow :: View () () ClientState ClientAction
+                mainRow =
+                    H.div_ [ HP.class_ "tt-diff-sbs-row" ]
+                        [ H.div_ [ HP.class_ "tt-diff-sbs-cell tt-diff-ctx" ]
+                            [ H.span_ [ HP.class_ "tt-diff-gutter", HP.aria_ "hidden" "true" ]
+                                [ text (ms (Txt.pack (show oldNo))) ]
+                            , H.span_ [ HP.class_ "tt-diff-prefix" ] [ text " " ]
+                            , H.span_ [ HP.class_ "tt-diff-text" ] [ text (ms contentTxt) ]
+                            ]
+                        , H.div_ [ HP.class_ "tt-diff-sbs-cell tt-diff-ctx" ]
+                            [ H.span_ [ HP.class_ "tt-diff-gutter", HP.aria_ "hidden" "true" ]
+                                [ text (ms (Txt.pack (show newNo))) ]
+                            , H.span_ [ HP.class_ "tt-diff-prefix" ] [ text " " ]
+                            , H.span_ [ HP.class_ "tt-diff-text" ] [ text (ms contentTxt) ]
+                            ]
+                        ]
+            in  if hasNl
+                    then [mainRow]
+                    else [mainRow, viewSbsMetaRow True True]
+        SbsChangeRow mLeft mRight ->
+            let mainRow :: View () () ClientState ClientAction
+                mainRow =
+                    H.div_ [ HP.class_ "tt-diff-sbs-row" ]
+                        [ viewSbsCell "tt-diff-del" "-" "tt-diff-inline-del" mLeft
+                        , viewSbsCell "tt-diff-add" "+" "tt-diff-inline-add" mRight
+                        ]
+
+                leftNoNl :: Bool
+                leftNoNl = maybe False (not . (.hasNewline)) mLeft
+
+                rightNoNl :: Bool
+                rightNoNl = maybe False (not . (.hasNewline)) mRight
+            in  if leftNoNl || rightNoNl
+                    then [mainRow, viewSbsMetaRow leftNoNl rightNoNl]
+                    else [mainRow]
+
+    viewSbsCell :: Text -> MisoString -> Text -> Maybe DiffSideCell -> View () () ClientState ClientAction
+    viewSbsCell _         _      _         Nothing =
+        H.div_ [ HP.class_ "tt-diff-sbs-cell tt-diff-sbs-empty", HP.aria_ "hidden" "true" ] []
+    viewSbsCell kindClass prefix markClass (Just cell) =
+        H.div_ [ HP.class_ (ms ("tt-diff-sbs-cell " <> kindClass)) ]
+            [ H.span_ [ HP.class_ "tt-diff-gutter", HP.aria_ "hidden" "true" ]
+                [ text (ms (Txt.pack (show cell.lineNumber))) ]
+            , H.span_ [ HP.class_ "tt-diff-prefix" ] [ text prefix ]
+            , H.span_ [ HP.class_ "tt-diff-text" ]
+                (renderInlineText markClass cell.hasInline cell.segments cell.content)
+            ]
+
+    viewSbsMetaRow :: Bool -> Bool -> View () () ClientState ClientAction
+    viewSbsMetaRow showLeft showRight =
+        H.div_ [ HP.class_ "tt-diff-sbs-row tt-diff-sbs-meta-row" ]
+            [ H.div_ [ HP.class_ "tt-diff-sbs-cell tt-diff-meta" ]
+                [ text (if showLeft then ms msgs.diffNoTrailingNewline else "") ]
+            , H.div_ [ HP.class_ "tt-diff-sbs-cell tt-diff-meta" ]
+                [ text (if showRight then ms msgs.diffNoTrailingNewline else "") ]
+            ]
+
+viewDiffControlsBar ::
+       UiMessages
+    -> ClientState
+    -> Maybe (View () () ClientState ClientAction)
+    -> View () () ClientState ClientAction
+viewDiffControlsBar msgs state mExtraControl =
+    let dUi :: DiffUiMessages
+        dUi = msgs.diffUi
+
+        sbsAllowed :: Bool
+        sbsAllowed = canUseSideBySideDiff state
+
+        effMode :: DiffDisplayMode
+        effMode = effectiveDiffDisplayMode state
+
+        isFallbackActive :: Bool
+        isFallbackActive = state.diffViewMode == DiffModeSideBySide && not sbsAllowed
+
+        modeBtn :: DiffDisplayMode -> Text -> Bool -> Maybe Text -> View () () ClientState ClientAction
+        modeBtn mode labelTxt isDisabled mTitle =
+            let isActive :: Bool
+                isActive = effMode == mode
+
+                cls :: Text
+                cls = if isActive then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+
+                titleAttrs :: [Attribute ClientState ClientAction]
+                titleAttrs = maybe [] (\ t -> [ HP.title_ (ms t) ]) mTitle
+            in  H.button_
+                    ( [ HP.type_ "button"
+                      , HP.class_ (ms cls)
+                      , HP.aria_ "pressed" (if isActive then "true" else "false")
+                      , HE.onClick (SetDiffDisplayMode mode)
+                      ] <> titleAttrs <> disabledAttr isDisabled
+                    )
+                    [ text (ms labelTxt) ]
+    in  H.div_ [ HP.class_ "tt-diff-controls" ]
+            ( [ H.div_ [ HP.class_ "tt-diff-controls-left" ]
+                    ( [ H.div_
+                            [ HP.class_ "tt-segmented tt-diff-mode-switch"
+                            , HP.role_ "group"
+                            , HP.aria_ "label" (ms dUi.diffModeGroupAria)
+                            ]
+                            [ modeBtn DiffModeUnified    dUi.diffModeUnifiedLabel    False Nothing
+                            , modeBtn DiffModeSideBySide dUi.diffModeSideBySideLabel (not sbsAllowed)
+                                (if sbsAllowed then Nothing else Just dUi.diffModeSbsDisabledTitle)
+                            ]
+                      ]
+                        <> [ H.span_ [ HP.class_ "tt-diff-fallback-note", HP.role_ "status" ]
+                                [ text (ms dUi.diffModeFallbackNote) ]
+                           | isFallbackActive
+                           ]
+                    )
+              ]
+                <> maybe [] pure mExtraControl
+            )
+
+viewDiffBeforeSaveModal ::
+       UiMessages
+    -> ClientState
+    -> Document
+    -> View () () ClientState ClientAction
+viewDiffBeforeSaveModal msgs state doc =
+    let dUi :: DiffUiMessages
+        dUi = msgs.diffUi
+
+        ds :: DiffBeforeSaveState
+        ds = state.diffBeforeSave
+
+        hasChanges :: Bool
+        hasChanges = diffBeforeSaveHasChanges ds
+
+        hasMetaChanges :: Bool
+        hasMetaChanges =
+            isJust ds.saveDiffTitleChange
+                || isJust ds.saveDiffFmtChange
+                || isJust ds.saveDiffFolderChange
+                || isJust ds.saveDiffTagsChange
+
+        isOffline :: Bool
+        isOffline = isNothing (currentAuthSession state) || state.networkStatus == NetworkOffline
+
+        isBusy :: Bool
+        isBusy =
+            isJust state.savingDocument
+                || isJust state.mutatingDocumentId
+                || isJust state.restoringRevisionDoc
+                || state.syncingDocId == Just doc.id
+
+        saveBtnLabel :: Text
+        saveBtnLabel
+            | isOffline = dUi.actionSaveFromDiffOffline
+            | otherwise = dUi.actionSaveFromDiff
+
+        leadText :: Text
+        leadText
+            | isOffline = dUi.saveDiffOfflineLead
+            | otherwise = dUi.saveDiffModalLead
+
+        contextValueText :: DiffBeforeSaveContext -> Text
+        contextValueText (SaveDiffContextLines n) = Txt.pack (show n)
+        contextValueText SaveDiffContextFull      = "full"
+
+        parseContextValue :: Text -> DiffBeforeSaveContext
+        parseContextValue "full" = SaveDiffContextFull
+        parseContextValue rawTxt =
+            maybe ds.saveDiffContext SaveDiffContextLines (readMaybe (Txt.unpack rawTxt))
+
+        contextOptions :: [(Text, Text)]
+        contextOptions =
+            [ ("0",    dUi.diffContextOptZero)
+            , ("3",    dUi.diffContextOptThree)
+            , ("5",    dUi.diffContextOptFive)
+            , ("10",   dUi.diffContextOptTen)
+            , ("20",   dUi.diffContextOptTwenty)
+            , ("full", dUi.diffContextOptFull)
+            ]
+
+        curCtxVal :: Text
+        curCtxVal = contextValueText ds.saveDiffContext
+
+        contextSelector :: View () () ClientState ClientAction
+        contextSelector =
+            H.label_ [ HP.class_ "tt-diff-context-group" ]
+                [ H.span_ [] [ text (ms dUi.diffContextLabel) ]
+                , H.select_
+                    [ HP.class_ "tt-select tt-diff-context-select"
+                    , HP.value_ (ms curCtxVal)
+                    , HP.aria_ "label" (ms dUi.diffContextLabel)
+                    , HE.onChange (SetDiffBeforeSaveContext . parseContextValue . toTextFromMiso)
+                    ]
+                    [ H.option_
+                        [ HP.value_ (ms val)
+                        , HP.selected_ (curCtxVal == val)
+                        ]
+                        [ text (ms lbl) ]
+                    | (val, lbl) <- contextOptions
+                    ]
+                ]
+
+        formatFolderDisplay :: Maybe FolderPath -> Text
+        formatFolderDisplay Nothing   = dUi.saveDiffMetaRootFolder
+        formatFolderDisplay (Just fp) = toText fp
+
+        formatRawFolderDisplay :: Text -> Text
+        formatRawFolderDisplay txt
+            | Txt.null (Txt.strip txt) = dUi.saveDiffMetaRootFolder
+            | otherwise                = txt
+
+        formatTagSetDisplay :: TagSet -> Text
+        formatTagSetDisplay ts = case tagSetToList ts of
+            [] -> dUi.saveDiffMetaNoTags
+            xs -> Txt.intercalate ", " (map toText xs)
+
+        formatRawTagsDisplay :: Text -> Text
+        formatRawTagsDisplay txt
+            | Txt.null (Txt.strip txt) = dUi.saveDiffMetaNoTags
+            | otherwise                = txt
+
+        metaChangeRows :: [View () () ClientState ClientAction]
+        metaChangeRows =
+            [ metaRow dUi.saveDiffMetaTitle (displayTitleRaw oldT) (displayTitleRaw newT)
+            | Just (oldT, newT) <- [ds.saveDiffTitleChange]
+            ]
+                <> [ metaRow dUi.saveDiffMetaFormat (formatDocumentFormat msgs oldF) (formatDocumentFormat msgs newF)
+                   | Just (oldF, newF) <- [ds.saveDiffFmtChange]
+                   ]
+                <> [ metaRow dUi.saveDiffMetaFolder (formatFolderDisplay oldFl) (formatRawFolderDisplay newFl)
+                   | Just (oldFl, newFl) <- [ds.saveDiffFolderChange]
+                   ]
+                <> [ metaRow dUi.saveDiffMetaTags (formatTagSetDisplay oldTg) (formatRawTagsDisplay newTg)
+                   | Just (oldTg, newTg) <- [ds.saveDiffTagsChange]
+                   ]
+          where
+            displayTitleRaw :: Text -> Text
+            displayTitleRaw t
+                | Txt.null (Txt.strip t) = msgs.untitledDocument
+                | otherwise              = t
+
+            metaRow :: Text -> Text -> Text -> View () () ClientState ClientAction
+            metaRow labelTxt beforeTxt afterTxt =
+                H.div_ [ HP.class_ "tt-save-diff-meta-row" ]
+                    [ H.span_ [ HP.class_ "tt-save-diff-meta-label" ] [ text (ms labelTxt) ]
+                    , H.span_ [ HP.class_ "tt-save-diff-meta-before" ] [ text (ms beforeTxt) ]
+                    , H.span_ [ HP.class_ "tt-save-diff-meta-arrow", HP.aria_ "hidden" "true" ] [ text "→" ]
+                    , H.span_ [ HP.class_ "tt-save-diff-meta-after" ] [ text (ms afterTxt) ]
+                    ]
+
+        bodyDiffSection :: View () () ClientState ClientAction
+        bodyDiffSection
+            | not hasChanges =
+                H.p_ [ HP.class_ "tt-empty" ] [ text (ms dUi.saveDiffNoChanges) ]
+            | null ds.saveDiffParsed.hunks =
+                H.p_ [ HP.class_ "tt-empty" ] [ text (ms dUi.saveDiffBodyUnchanged) ]
+            | otherwise =
+                viewRichParsedDiff msgs state ds.saveDiffLineLimit ExpandDiffBeforeSave (Just contextSelector) ds.saveDiffParsed
+    in  H.div_
+            [ HP.class_ "tt-modal-backdrop"
+            , HP.role_ "dialog"
+            , HP.aria_ "modal" "true"
+            , HP.aria_ "label" (ms dUi.saveDiffModalTitle)
+            ]
+            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseDiffBeforeSaveModal ] []
+            , H.div_ [ HP.class_ "tt-modal-card tt-save-diff-modal" ]
+                [ H.div_ [ HP.class_ "tt-save-diff-header" ]
+                    [ H.div_ [ HP.class_ "tt-save-diff-title-group" ]
+                        [ H.h2_ [ HP.class_ "tt-modal-title" ]
+                            [ text (ms (dUi.saveDiffModalTitle <> " — " <> displayTitle msgs doc.title)) ]
+                        , H.div_ [ HP.class_ "tt-save-diff-stats" ]
+                            [ H.span_ [ HP.class_ "tt-rev-num" ]
+                                [ text (ms ("r" <> toText doc.revision)) ]
+                            , H.span_ [ HP.class_ "tt-diff-stat-pill tt-diff-stat-add" ]
+                                [ text (ms ("+" <> Txt.pack (show ds.saveDiffAddedCount) <> " " <> dUi.diffStatsLinesUnit)) ]
+                            , H.span_ [ HP.class_ "tt-diff-stat-pill tt-diff-stat-del" ]
+                                [ text (ms ("-" <> Txt.pack (show ds.saveDiffRemovedCount) <> " " <> dUi.diffStatsLinesUnit)) ]
+                            ]
+                        ]
+                    , H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
+                        , textProp "data-modal-close" "true"
+                        , HE.onClick CloseDiffBeforeSaveModal
+                        ]
+                        [ text (ms msgs.actionDismissError) ]
+                    ]
+                , H.p_ [ HP.class_ "tt-modal-body tt-save-diff-lead" ] [ text (ms leadText) ]
+                , case ds.saveDiffValidation of
+                    Nothing   -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+                    Just vErr ->
+                        H.div_ [ HP.class_ "tt-banner tt-banner-error", HP.role_ "alert" ]
+                            [ text (ms (formatValidationError msgs vErr)) ]
+                , H.div_ [ HP.class_ "tt-save-diff-body" ]
+                    ( [ H.div_ [ HP.class_ "tt-save-diff-meta" ]
+                            ( H.div_ [ HP.class_ "tt-save-diff-meta-heading" ] [ text (ms dUi.saveDiffMetaHeading) ]
+                            : metaChangeRows
+                            )
+                      | hasMetaChanges
+                      ]
+                        <> [ bodyDiffSection ]
+                    )
+                , H.div_ [ HP.class_ "tt-modal-actions tt-save-diff-actions" ]
+                    [ H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-secondary"
+                        , HE.onClick CloseDiffBeforeSaveModal
+                        ]
+                        [ text (ms msgs.actionCancel) ]
+                    , H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-primary tt-save-diff-submit-btn"
+                          , HE.onClick SaveFromDiffBeforeSave
+                          ] <> disabledAttr (not hasChanges || isJust ds.saveDiffValidation || isBusy)
+                        )
+                        [ text (ms saveBtnLabel) ]
+                    ]
+                ]
+            ]
 
 viewExtensionsPanel ::
        UiMessages
@@ -4435,6 +4863,9 @@ viewModals msgs state =
             , if state.backupZip.backupModalOpen && isJust (currentUserProfile state)
                 then viewBackupZipModal msgs state
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
+            , case (state.diffBeforeSave.diffModalOpen, state.selectedDocument) of
+                (True, Just doc) -> viewDiffBeforeSaveModal msgs state doc
+                _                -> H.div_ [ HP.class_ "tt-slot-empty" ] []
             , if state.shortcutsModalOpen
                 then viewShortcutsHelpModal msgs state
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
@@ -6507,6 +6938,24 @@ viewConflictMergeModal msgs mErr mergeState =
                     joined = Txt.concat ls
                 in  if Txt.null joined then msgs.mergeEmptyBlockHint else joined
 
+            conflictInline :: ConflictInlineView
+            conflictInline = computeConflictInline cb.oursLines cb.theirsLines
+
+            renderConflictSide :: Text -> [Text] -> [[InlineSegment]] -> [View () () ClientState ClientAction]
+            renderConflictSide markClass rawLines inlineLineSegs =
+                let joined :: Text
+                    joined = Txt.concat rawLines
+                in  if Txt.null joined
+                        then [ text (ms msgs.mergeEmptyBlockHint) ]
+                        else if conflictInline.isFallback
+                            then [ text (ms joined) ]
+                            else concatMap (map (renderMergeSeg markClass)) inlineLineSegs
+
+            renderMergeSeg :: Text -> InlineSegment -> View () () ClientState ClientAction
+            renderMergeSeg markClass seg = case seg.kind of
+                InlineEqual   -> text (ms seg.text)
+                InlineChanged -> H.mark_ [ HP.class_ (ms markClass) ] [ text (ms seg.text) ]
+
             isCustomSelected :: Bool
             isCustomSelected = case mSelected of
                 Just ChooseCustom{} -> True
@@ -6547,11 +6996,13 @@ viewConflictMergeModal msgs mErr mergeState =
                 [ H.div_ [ HP.class_ "tt-merge-sides" ]
                     [ H.div_ [ HP.class_ "tt-merge-side tt-merge-side-ours" ]
                         [ H.div_ [ HP.class_ "tt-merge-side-label" ] [ text (ms msgs.mergeLabelOurs) ]
-                        , H.pre_ [ HP.class_ "tt-merge-side-pre" ] [ text (ms (renderLines cb.oursLines)) ]
+                        , H.pre_ [ HP.class_ "tt-merge-side-pre" ]
+                            (renderConflictSide "tt-merge-inline-ours" cb.oursLines conflictInline.oursLines)
                         ]
                     , H.div_ [ HP.class_ "tt-merge-side tt-merge-side-theirs" ]
                         [ H.div_ [ HP.class_ "tt-merge-side-label" ] [ text (ms msgs.mergeLabelTheirs) ]
-                        , H.pre_ [ HP.class_ "tt-merge-side-pre" ] [ text (ms (renderLines cb.theirsLines)) ]
+                        , H.pre_ [ HP.class_ "tt-merge-side-pre" ]
+                            (renderConflictSide "tt-merge-inline-theirs" cb.theirsLines conflictInline.theirsLines)
                         ]
                     ]
                 , H.div_ [ HP.class_ "tt-merge-side" ]

@@ -13,6 +13,7 @@ module TamaTsuzura.Client.I18n
     , PaletteUiMessages(..)
     , OrganizeUiMessages(..)
     , BackupZipUiMessages(..)
+    , DiffUiMessages(..)
     , jaMessages
     , formatDocumentFormat
     , formatExtensionCategory
@@ -1216,6 +1217,8 @@ data UiMessages = UiMessages
       -- ^ ピン留め・折りたたみフォルダ階層ツリー・文書複製 UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     , backupZipUi                    :: !BackupZipUiMessages
       -- ^ JSON バックアップ復元インポートおよびフォルダ階層 ZIP 一括出力モーダル用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
+    , diffUi                         :: !DiffUiMessages
+      -- ^ 保存前差分モーダル・Unified/Side-by-Side 切替・コンテキスト行数切替用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     } deriving (Eq, Show)
 
 -- | バージョン情報・デプロイ更新日時・Service Worker 稼働状態モーダル用の独立文言レコード。
@@ -2037,6 +2040,76 @@ data BackupZipUiMessages = BackupZipUiMessages
     , cmdOpenBackupZipModal             :: !Text
       -- ^ コマンドパレット項目名
     , cmdOpenBackupZipModalDesc         :: !Text
+      -- ^ コマンドパレット説明文
+    } deriving (Eq, Show)
+
+-- | 保存前差分確認モーダル・Unified / Side-by-Side 切替・コンテキスト行数切替用の独立文言レコード (M53)。
+data DiffUiMessages = DiffUiMessages
+    { actionOpenDiffBeforeSave      :: !Text
+      -- ^ ツールバーに配置する「差分確認」ボタンラベル
+    , actionOpenDiffBeforeSaveTitle :: !Text
+      -- ^ 「差分確認」ボタンの title ツールチップ
+    , saveDiffModalTitle            :: !Text
+      -- ^ 保存前差分確認モーダルの見出し
+    , saveDiffModalLead             :: !Text
+      -- ^ 保存前差分確認モーダルの補足説明
+    , saveDiffOfflineLead           :: !Text
+      -- ^ オフライン時の保存前差分確認モーダルの補足説明
+    , saveDiffNoChanges             :: !Text
+      -- ^ 直近保存版と差分がない場合の案内
+    , saveDiffBodyUnchanged         :: !Text
+      -- ^ メタデータのみ変更され本文に差分がない場合の案内
+    , saveDiffMetaHeading           :: !Text
+      -- ^ タイトル・形式・フォルダ・タグ変更一覧の見出し
+    , saveDiffMetaTitle             :: !Text
+      -- ^ メタデータ差分: タイトルラベル
+    , saveDiffMetaFormat            :: !Text
+      -- ^ メタデータ差分: 形式ラベル
+    , saveDiffMetaFolder            :: !Text
+      -- ^ メタデータ差分: フォルダラベル
+    , saveDiffMetaTags              :: !Text
+      -- ^ メタデータ差分: タグラベル
+    , saveDiffMetaRootFolder        :: !Text
+      -- ^ フォルダ未指定 (ルート) 表記
+    , saveDiffMetaNoTags            :: !Text
+      -- ^ タグ未設定表記
+    , actionSaveFromDiff            :: !Text
+      -- ^ 保存前差分モーダル内の直接保存ボタンラベル
+    , actionSaveFromDiffOffline     :: !Text
+      -- ^ オフライン時の保存前差分モーダル内直接保存ボタンラベル
+    , diffModeGroupAria             :: !Text
+      -- ^ Unified / Side-by-Side 切替グループの aria-label
+    , diffModeUnifiedLabel          :: !Text
+      -- ^ Unified 表示切替ボタンラベル
+    , diffModeSideBySideLabel       :: !Text
+      -- ^ Side-by-Side 表示切替ボタンラベル
+    , diffModeSbsDisabledTitle      :: !Text
+      -- ^ 狭幅・コンパクト表示で Side-by-Side が無効化されている際のツールチップ
+    , diffModeFallbackNote          :: !Text
+      -- ^ Side-by-Side 選択中に狭幅・コンパクト表示へ自動フォールバックした際の補足表示
+    , diffContextLabel              :: !Text
+      -- ^ コンテキスト行数セレクタのラベル
+    , diffContextOptZero            :: !Text
+      -- ^ コンテキスト 0 行 (変更行のみ)
+    , diffContextOptThree           :: !Text
+      -- ^ コンテキスト 3 行 (標準)
+    , diffContextOptFive            :: !Text
+      -- ^ コンテキスト 5 行
+    , diffContextOptTen             :: !Text
+      -- ^ コンテキスト 10 行
+    , diffContextOptTwenty          :: !Text
+      -- ^ コンテキスト 20 行
+    , diffContextOptFull            :: !Text
+      -- ^ 保存前差分向けの全文コンテキスト表示
+    , diffStatsLinesUnit            :: !Text
+      -- ^ 差分行数統計の単位接尾辞
+    , diffSbsOldHeader              :: !Text
+      -- ^ Side-by-Side 左カラム (変更前) ヘッダ
+    , diffSbsNewHeader              :: !Text
+      -- ^ Side-by-Side 右カラム (変更後) ヘッダ
+    , cmdOpenDiffBeforeSave         :: !Text
+      -- ^ コマンドパレット項目名
+    , cmdOpenDiffBeforeSaveDesc     :: !Text
       -- ^ コマンドパレット説明文
     } deriving (Eq, Show)
 
@@ -3018,6 +3091,41 @@ jaMessages = UiMessages
         , errEntryInvalidFieldPrefix        = "フィールド書式不正: "
         , cmdOpenBackupZipModal             = "バックアップ復元・ZIP 一括出力を開く"
         , cmdOpenBackupZipModalDesc         = "フォルダ階層 ZIP 一括出力および JSON バックアップ復元インポートを開く"
+        }
+    , diffUi = DiffUiMessages
+        { actionOpenDiffBeforeSave      = "差分確認"
+        , actionOpenDiffBeforeSaveTitle = "直近の保存内容と現在の未保存ドラフトの差分を確認する"
+        , saveDiffModalTitle            = "保存前の変更差分"
+        , saveDiffModalLead             = "直近の保存版と現在の未保存ドラフトの差分を確認し、そのまま保存できます。"
+        , saveDiffOfflineLead           = "オフライン中です。ローカルキャッシュ版との差分を確認し、未同期保存キューへ保存できます。"
+        , saveDiffNoChanges             = "直近の保存内容から変更はありません。"
+        , saveDiffBodyUnchanged         = "本文に変更はありません（メタデータのみ変更されています）。"
+        , saveDiffMetaHeading           = "メタデータの変更"
+        , saveDiffMetaTitle             = "タイトル"
+        , saveDiffMetaFormat            = "形式"
+        , saveDiffMetaFolder            = "フォルダ"
+        , saveDiffMetaTags              = "タグ"
+        , saveDiffMetaRootFolder        = "（ルート）"
+        , saveDiffMetaNoTags            = "（なし）"
+        , actionSaveFromDiff            = "この内容で保存"
+        , actionSaveFromDiffOffline     = "この内容でオフライン保存"
+        , diffModeGroupAria             = "差分表示レイアウト切替"
+        , diffModeUnifiedLabel          = "統合 (Unified)"
+        , diffModeSideBySideLabel       = "並べて比較"
+        , diffModeSbsDisabledTitle      = "狭幅画面 (< 900px) またはコンパクト表示では統合 (Unified) 表示に自動切替されます"
+        , diffModeFallbackNote          = "狭幅・コンパクト表示のため統合表示へ自動切替中"
+        , diffContextLabel              = "前後行数"
+        , diffContextOptZero            = "変更のみ (0行)"
+        , diffContextOptThree           = "前後 3 行 (標準)"
+        , diffContextOptFive            = "前後 5 行"
+        , diffContextOptTen             = "前後 10 行"
+        , diffContextOptTwenty          = "前後 20 行"
+        , diffContextOptFull            = "全文表示"
+        , diffStatsLinesUnit            = "行"
+        , diffSbsOldHeader              = "変更前"
+        , diffSbsNewHeader              = "変更後"
+        , cmdOpenDiffBeforeSave         = "保存前の差分を確認"
+        , cmdOpenDiffBeforeSaveDesc     = "直近の保存内容と現在の未保存ドラフトの差分を確認しそのまま保存する"
         }
     }
 
