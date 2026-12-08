@@ -3,6 +3,7 @@
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE StandaloneDeriving    #-}
 
 module TamaTsuzura.Client.EditorBridge
     ( -- * エディタ統計・執筆統計・検索状態・コマンド/イベント型
@@ -92,7 +93,7 @@ data EditorStats = EditorStats
       -- ^ Unicode コードポイント基準の総文字数 (サロゲートペアを 1 文字として計上)
     , selectedCodePoints :: !Int
       -- ^ 現在の選択範囲の Unicode コードポイント文字数 (未選択時は 0)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance FromJSON EditorStats where
     parseJSON = Aeson.withObject "EditorStats" $ \ obj -> do
@@ -202,7 +203,7 @@ data WritingStats = WritingStats
       -- ^ 400 字詰め原稿用紙換算枚数（@ceiling (manuscriptLines20 / 20)@、純本文 0 文字時は 0）
     , readingTimeMinutes :: !Int
       -- ^ 推定読了時間（分、純本文文字数を 500 文字/分で切り上げ換算、0 文字時は 0）
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 空文書時の初期執筆統計。
 emptyWritingStats :: WritingStats
@@ -343,7 +344,7 @@ data EditorSyncPayload = EditorSyncPayload
       -- ^ 文書オープン時に復元する保存済みエディタ内スクロール位置 (px)
     , autoFocus           :: !Bool
       -- ^ 文書オープン時にエディタへ自動フォーカスするか (PC 広幅・非タッチ・編集可能時のみ 'True')
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | CodeMirror 6 検索・置換パネルへ渡す検索条件。
 data EditorSearchParams = EditorSearchParams
@@ -357,7 +358,7 @@ data EditorSearchParams = EditorSearchParams
       -- ^ 正規表現モードを有効にするか
     , wholeWord     :: !Bool
       -- ^ 単語単位で一致させるか
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | CodeMirror 6 から通知される検索一致状況。
 data EditorSearchStatus = EditorSearchStatus
@@ -369,7 +370,7 @@ data EditorSearchStatus = EditorSearchStatus
       -- ^ 一致件数が走査上限を超過したか ('True' の場合 @10000+@ のように表示)
     , regexError  :: !(Maybe Text)
       -- ^ 正規表現が不正な場合のエラー詳細
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 検索未実行時の初期一致状況。
 emptyEditorSearchStatus :: EditorSearchStatus
@@ -393,7 +394,7 @@ data InlineFormatKind
       -- ^ インラインコード (@`...`@)
     | InlineFmtBouten
       -- ^ カクヨム形式傍点 (@《《...》》@)
-    deriving (Eq, Ord, Show, Enum, Bounded)
+    deriving (Eq, Ord, Enum, Bounded)
 
 -- | 'InlineFormatKind' を JS ブリッジ JSON プロトコルの種別文字列へ変換する。
 inlineFormatKindToText :: InlineFormatKind -> Text
@@ -412,7 +413,7 @@ data ListFormatKind
       -- ^ 番号付きリスト (@1. @)
     | ListChecklist
       -- ^ チェックリスト (@- [ ] @)
-    deriving (Eq, Ord, Show, Enum, Bounded)
+    deriving (Eq, Ord, Enum, Bounded)
 
 -- | 'ListFormatKind' を JS ブリッジ JSON プロトコルの種別文字列へ変換する。
 listFormatKindToText :: ListFormatKind -> Text
@@ -438,7 +439,7 @@ data HeadingLevel
       -- ^ 見出し 5 (@##### @)
     | Heading6
       -- ^ 見出し 6 (@###### @)
-    deriving (Eq, Ord, Show, Enum, Bounded)
+    deriving (Eq, Ord, Enum, Bounded)
 
 -- | 'HeadingLevel' を JS ブリッジ JSON プロトコルの整数レベル (@0..6@) へ変換する。
 headingLevelToInt :: HeadingLevel -> Int
@@ -459,7 +460,7 @@ data ShortcutSyncPayload = ShortcutSyncPayload
       -- ^ CodeMirror の動的 @guardKeymap@ へ登録するキー文字列一覧
     , placeholder :: !Text
       -- ^ カスタムショートカットを反映した最新の本文プレースホルダー文言
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | Haskell (Miso) から CodeMirror 6 ブリッジへ送信するコマンド。
 data EditorCommand
@@ -545,7 +546,7 @@ data EditorCommand
       -- ^ 指定 1 始まり行番号へカーソル移動・スクロールする (行番号, 移動後にエディタへフォーカスするか)
     | CmdScrollPreviewToAnchor !Text
       -- ^ プレビューペイン内の指定見出しアンカー ID (@tt-md-h-...@) へスクロールする
-    deriving (Eq, Show)
+    deriving (Eq)
 
 instance ToJSON EditorCommand where
     toJSON (CmdSyncDocument payload) = Aeson.object
@@ -733,7 +734,7 @@ data PendingEditorBody = PendingEditorBody
       -- ^ エディタが現在保持している文書 ID
     , syncVersion :: !(Maybe Int)
       -- ^ エディタが現在同期済みのバージョン番号
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | CodeMirror 6 ブリッジから Haskell (Miso) へ通知されるイベント。
 data EditorEvent
@@ -795,7 +796,23 @@ data EditorEvent
       -- ^ 協調リプレイ中に同梱 Haskell 拡張コマンド実行が必要になった通知 (replayId, extId, cmdId, 現在本文, anchor, head)
     | EvtMacroReplayFinished !MacroReplayFinishedPayload
       -- ^ マクロ再生の完了または安全停止通知
-    deriving (Eq, Show)
+    deriving (Eq)
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
+#ifndef WASM
+deriving instance Show EditorStats
+deriving instance Show WritingStats
+deriving instance Show EditorSyncPayload
+deriving instance Show EditorSearchParams
+deriving instance Show EditorSearchStatus
+deriving instance Show InlineFormatKind
+deriving instance Show ListFormatKind
+deriving instance Show HeadingLevel
+deriving instance Show ShortcutSyncPayload
+deriving instance Show EditorCommand
+deriving instance Show PendingEditorBody
+deriving instance Show EditorEvent
+#endif
 
 instance FromJSON EditorEvent where
     parseJSON = Aeson.withObject "EditorEvent" $ \ obj -> do

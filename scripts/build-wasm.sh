@@ -47,6 +47,7 @@ run_in_docker() {
       -e "TAMATSUZURA_BUILD_COMMIT=${TAMATSUZURA_BUILD_COMMIT}" \
       -e "TAMATSUZURA_BUILD_COMMIT_DATE=${TAMATSUZURA_BUILD_COMMIT_DATE}" \
       -e "TAMATSUZURA_BUILD_BUILT_AT=${TAMATSUZURA_BUILD_BUILT_AT}" \
+      -e "PRECOMPRESS_MAX=${PRECOMPRESS_MAX:-0}" \
       dev ghc-wasm-exec "$@"
   else
     echo "Error: Docker or docker/docker-compose.yml is not available." >&2
@@ -58,6 +59,7 @@ bundle_wasm_assets() {
   local builddir="$1"
   local enable_wasm_opt="${2:-0}"
   local dist_dir="dist/web"
+  local wasm_stage_dir="dist/.wasm-stage.$$"
   local wasm_bin
   wasm_bin="$(wasm32-wasi-cabal --project-file=cabal.project.wasm --builddir="${builddir}" list-bin exe:tamatsuzura-client | tail -n 1)"
   if [ -z "${wasm_bin}" ] || [ ! -f "${wasm_bin}" ]; then
@@ -72,8 +74,13 @@ bundle_wasm_assets() {
     exit 1
   fi
 
-  mkdir -p "${dist_dir}"
-  local tmp_wasm="${dist_dir}/tamatsuzura-client.wasm.tmp"
+  rm -rf "${wasm_stage_dir}"
+  mkdir -p "${wasm_stage_dir}" "${dist_dir}"
+  _BUNDLE_WASM_STAGE_DIR="${wasm_stage_dir}"
+  trap 'if [ -n "${_BUNDLE_WASM_STAGE_DIR:-}" ]; then rm -rf "${_BUNDLE_WASM_STAGE_DIR}"; _BUNDLE_WASM_STAGE_DIR=""; fi' EXIT RETURN
+
+  local staged_wasm="${wasm_stage_dir}/tamatsuzura-client.wasm"
+  local tmp_wasm="${staged_wasm}.tmp"
   rm -f "${tmp_wasm}"
 
   if [ "${enable_wasm_opt}" = "1" ]; then
@@ -102,188 +109,86 @@ bundle_wasm_assets() {
       rm -f "${tmp_wasm}"
       exit 1
     fi
-    mv "${tmp_wasm}" "${dist_dir}/tamatsuzura-client.wasm"
-    opt_bytes="$(wc -c < "${dist_dir}/tamatsuzura-client.wasm" | tr -d ' ')"
+    mv "${tmp_wasm}" "${staged_wasm}"
+    opt_bytes="$(wc -c < "${staged_wasm}" | tr -d ' ')"
     echo "Optimized tamatsuzura-client.wasm with wasm-opt -Oz: ${orig_bytes} -> ${opt_bytes} bytes."
   else
     cp "${wasm_bin}" "${tmp_wasm}"
-    mv "${tmp_wasm}" "${dist_dir}/tamatsuzura-client.wasm"
+    mv "${tmp_wasm}" "${staged_wasm}"
   fi
 
-  node "${post_link}" -i "${dist_dir}/tamatsuzura-client.wasm" -o "${dist_dir}/ghc_wasm_jsffi.js"
+  node "${post_link}" -i "${staged_wasm}" -o "${wasm_stage_dir}/ghc_wasm_jsffi.js"
 
-  if [ -d "src/client/web" ]; then
-    cp src/client/web/index.html src/client/web/index.js src/client/web/messages.js src/client/web/browser-bridge.js src/client/web/zip-writer.js src/client/web/wasi-shim.js src/client/web/styles.css src/client/web/manifest.webmanifest "${dist_dir}/"
-    mkdir -p "${dist_dir}/icons"
-    cp src/client/web/icons/icon.svg src/client/web/icons/icon-192.png src/client/web/icons/icon-512.png "${dist_dir}/icons/"
-    if [ -f "src/client/web/package.json" ]; then
-      local need_install=0
-      if [ ! -d "src/client/web/node_modules" ] || [ ! -x "src/client/web/node_modules/.bin/esbuild" ]; then
-        need_install=1
-      elif [ -f "src/client/web/pnpm-lock.yaml" ] && [ ! -f "src/client/web/node_modules/.modules.yaml" ]; then
-        need_install=1
-      elif [ -f "src/client/web/pnpm-lock.yaml" ] && [ "src/client/web/pnpm-lock.yaml" -nt "src/client/web/node_modules/.modules.yaml" ]; then
-        need_install=1
-      elif [ "src/client/web/package.json" -nt "src/client/web/node_modules/.modules.yaml" ]; then
-        need_install=1
-      fi
-      if [ "${need_install}" = "1" ]; then
-        if [ -f "src/client/web/pnpm-lock.yaml" ]; then
-          pnpm --dir src/client/web install --frozen-lockfile --prefer-offline
-        else
-          pnpm --dir src/client/web install --prefer-offline
-        fi
-      fi
-      pnpm --dir src/client/web run build
+  if [ -d "src/client/web" ] && [ -f "src/client/web/package.json" ]; then
+    local need_install=0
+    if [ ! -d "src/client/web/node_modules" ] || [ ! -x "src/client/web/node_modules/.bin/esbuild" ]; then
+      need_install=1
+    elif [ -f "src/client/web/pnpm-lock.yaml" ] && [ ! -f "src/client/web/node_modules/.modules.yaml" ]; then
+      need_install=1
+    elif [ -f "src/client/web/pnpm-lock.yaml" ] && [ "src/client/web/pnpm-lock.yaml" -nt "src/client/web/node_modules/.modules.yaml" ]; then
+      need_install=1
+    elif [ "src/client/web/package.json" -nt "src/client/web/node_modules/.modules.yaml" ]; then
+      need_install=1
     fi
-  fi
-
-  if [ ! -s "${dist_dir}/editor-bridge.js" ]; then
-    echo "Error: Built CodeMirror 6 bundle not found: ${dist_dir}/editor-bridge.js" >&2
+    if [ "${need_install}" = "1" ]; then
+      if [ -f "src/client/web/pnpm-lock.yaml" ]; then
+        pnpm --dir src/client/web install --frozen-lockfile --prefer-offline
+      else
+        pnpm --dir src/client/web install --prefer-offline
+      fi
+    fi
+    WASM_OPT="${enable_wasm_opt}" \
+      WASM_STAGE_DIR="$(pwd)/${wasm_stage_dir}" \
+      DIST_WEB_DIR="$(pwd)/${dist_dir}" \
+      pnpm --dir src/client/web run build:assets
+  else
+    echo "Error: src/client/web/package.json not found." >&2
     exit 1
   fi
 
-  # Generate Service Worker with deterministic content hash across all app-shell assets
+  local js_count=0
+  local js_file
+  for js_file in "${dist_dir}"/*.js; do
+    [ -f "${js_file}" ] || continue
+    node --check "${js_file}"
+    js_count=$((js_count + 1))
+  done
+  if [ "${js_count}" -lt 8 ]; then
+    echo "Error: Expected at least 8 JS files in ${dist_dir}, found ${js_count}" >&2
+    exit 1
+  fi
+
+  # Verify that exactly one hashed copy exists for each core runtime asset and that
+  # every import required by tamatsuzura-client.<hash>.wasm is satisfied by wasi-shim and ghc_wasm_jsffi.
   node --input-type=module -e '
-    import crypto from "node:crypto";
     import fs from "node:fs/promises";
     import path from "node:path";
+    import { pathToFileURL } from "node:url";
 
     const distDir = path.resolve("./dist/web");
-    const manifestPath = path.join(distDir, "manifest.webmanifest");
-    const manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
-    if (!manifest.name || !manifest.start_url || !Array.isArray(manifest.icons) || manifest.icons.length === 0) {
-      throw new Error("Invalid manifest.webmanifest: missing required fields");
-    }
-    for (const icon of manifest.icons) {
-      const iconPath = path.resolve(distDir, icon.src);
-      const relToDist = path.relative(distDir, iconPath);
-      if (!relToDist || relToDist.startsWith("..") || path.isAbsolute(relToDist)) {
-        throw new Error(`Invalid manifest icon path outside dist/web: ${icon.src}`);
+    const entries = await fs.readdir(distDir);
+    const findUnique = (pattern, label) => {
+      const matches = entries.filter((name) => pattern.test(name));
+      if (matches.length !== 1) {
+        throw new Error(`Expected exactly 1 ${label} in dist/web, found ${matches.length}: ${matches.join(", ")}`);
       }
-      await fs.access(iconPath);
-    }
+      return path.join(distDir, matches[0]);
+    };
 
-    const indexPath = path.join(distDir, "index.html");
-    const rawIndexHtml = await fs.readFile(indexPath, "utf8");
-    const requiredIndexMarkers = [
-      "href=\"/manifest.webmanifest\"",
-      "href=\"/icons/icon.svg\"",
-      "href=\"/icons/icon-192.png\"",
-      "href=\"/styles.css\"",
-      "src=\"/index.js\"",
-      "<meta name=\"tamatsuzura-api-base\" content=\"\">",
-      "<meta name=\"tamatsuzura-app-base\" content=\"\">",
-      "<meta name=\"tamatsuzura-client-commit\" content=\"\">",
-      "<meta name=\"tamatsuzura-client-commit-date\" content=\"\">",
-      "<meta name=\"tamatsuzura-client-built-at\" content=\"\">",
-      "<meta name=\"tamatsuzura-cache-version\" content=\"\">",
-      "<meta name=\"tamatsuzura-deployed-at\" content=\"\">",
-    ];
-    for (const marker of requiredIndexMarkers) {
-      if (!rawIndexHtml.includes(marker)) {
-        throw new Error(`index.html is missing required expansion marker: ${marker}`);
-      }
-    }
+    const wasmPath = findUnique(/^tamatsuzura-client\.[0-9a-f]{12}\.wasm$/, "hashed Wasm binary");
+    const wasiPath = findUnique(/^wasi-shim\.[0-9a-f]{12}\.js$/, "hashed wasi-shim.js");
+    const jsffiPath = findUnique(/^ghc_wasm_jsffi\.[0-9a-f]{12}\.js$/, "hashed ghc_wasm_jsffi.js");
+    findUnique(/^styles\.[0-9a-f]{12}\.css$/, "hashed styles.css");
+    findUnique(/^index\.[0-9a-f]{12}\.js$/, "hashed index.js");
+    findUnique(/^editor-bridge\.[0-9a-f]{12}\.js$/, "hashed editor-bridge.js");
+    findUnique(/^browser-bridge\.[0-9a-f]{12}\.js$/, "hashed browser-bridge.js");
+    findUnique(/^messages\.[0-9a-f]{12}\.js$/, "hashed messages.js");
+    findUnique(/^zip-writer\.[0-9a-f]{12}\.js$/, "hashed zip-writer.js");
 
-    const sanitizeAttr = (val) =>
-      String(val || "")
-        .replace(/[\r\n\u0000-\u001f\u007f]/g, "")
-        .trim()
-        .slice(0, 128)
-        .replace(/&/g, "&amp;")
-        .replace(/"/g, "&quot;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;");
+    const { BrowserWasiShim } = await import(pathToFileURL(wasiPath).href);
+    const { default: ghcWasmJsffi } = await import(pathToFileURL(jsffiPath).href);
 
-    const buildCommit = sanitizeAttr(process.env.TAMATSUZURA_BUILD_COMMIT) || "unknown";
-    const buildCommitDate = sanitizeAttr(process.env.TAMATSUZURA_BUILD_COMMIT_DATE);
-    const buildBuiltAt =
-      sanitizeAttr(process.env.TAMATSUZURA_BUILD_BUILT_AT) ||
-      new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
-
-    const indexWithBuildMeta = rawIndexHtml
-      .replace(
-        "<meta name=\"tamatsuzura-client-commit\" content=\"\">",
-        () => `<meta name="tamatsuzura-client-commit" content="${buildCommit}">`
-      )
-      .replace(
-        "<meta name=\"tamatsuzura-client-commit-date\" content=\"\">",
-        () => `<meta name="tamatsuzura-client-commit-date" content="${buildCommitDate}">`
-      )
-      .replace(
-        "<meta name=\"tamatsuzura-client-built-at\" content=\"\">",
-        () => `<meta name="tamatsuzura-client-built-at" content="${buildBuiltAt}">`
-      );
-    await fs.writeFile(indexPath, indexWithBuildMeta, "utf8");
-
-    const shellFiles = [
-      "index.html",
-      "index.js",
-      "messages.js",
-      "editor-bridge.js",
-      "browser-bridge.js",
-      "zip-writer.js",
-      "wasi-shim.js",
-      "ghc_wasm_jsffi.js",
-      "styles.css",
-      "tamatsuzura-client.wasm",
-      "manifest.webmanifest",
-      "icons/icon.svg",
-      "icons/icon-192.png",
-      "icons/icon-512.png",
-    ];
-    const hash = crypto.createHash("sha256");
-    for (const rel of shellFiles) {
-      const fullPath = path.join(distDir, rel);
-      const data = await fs.readFile(fullPath);
-      hash.update(rel);
-      hash.update("\0");
-      hash.update(data);
-    }
-    const version = hash.digest("hex").slice(0, 12);
-    const precacheUrls = ["./", ...shellFiles.map((rel) => `./${rel}`)];
-
-    const finalIndexHtml = indexWithBuildMeta.replace(
-      "<meta name=\"tamatsuzura-cache-version\" content=\"\">",
-      () => `<meta name="tamatsuzura-cache-version" content="${version}">`
-    );
-    await fs.writeFile(indexPath, finalIndexHtml, "utf8");
-
-    const swTemplate = await fs.readFile("./src/client/web/sw.js", "utf8");
-    if (!swTemplate.includes("__TAMATSUZURA_CACHE_VERSION__")) {
-      throw new Error("sw.js template is missing __TAMATSUZURA_CACHE_VERSION__ placeholder");
-    }
-    if (!swTemplate.includes("__TAMATSUZURA_APP_SHELL_ASSETS__")) {
-      throw new Error("sw.js template is missing __TAMATSUZURA_APP_SHELL_ASSETS__ placeholder");
-    }
-    if (!swTemplate.includes("const DEPLOY_BASE_PATH = \"\";")) {
-      throw new Error("sw.js template is missing DEPLOY_BASE_PATH deploy tag marker");
-    }
-    if (!swTemplate.includes("const DEPLOY_TIMESTAMP = \"\";")) {
-      throw new Error("sw.js template is missing DEPLOY_TIMESTAMP deploy tag marker");
-    }
-    const swOut = swTemplate
-      .replace("\"__TAMATSUZURA_CACHE_VERSION__\"", JSON.stringify(version))
-      .replace("__TAMATSUZURA_APP_SHELL_ASSETS__", JSON.stringify(precacheUrls, null, 2));
-    await fs.writeFile(path.join(distDir, "sw.js"), swOut, "utf8");
-    console.log(`Generated dist/web/sw.js (cache version: ${version}, commit: ${buildCommit}, ${precacheUrls.length} precached entries).`);
-  '
-
-  node --check "${dist_dir}/editor-bridge.js"
-  node --check "${dist_dir}/browser-bridge.js"
-  node --check "${dist_dir}/zip-writer.js"
-  node --check "${dist_dir}/messages.js"
-  node --check "${dist_dir}/index.js"
-  node --check "${dist_dir}/sw.js"
-
-  # Verify that every import required by tamatsuzura-client.wasm is satisfied by wasi-shim.js and ghc_wasm_jsffi.js
-  node --input-type=module -e '
-    import fs from "node:fs/promises";
-    import { BrowserWasiShim } from "./dist/web/wasi-shim.js";
-    import ghcWasmJsffi from "./dist/web/ghc_wasm_jsffi.js";
-
-    const bytes = await fs.readFile("./dist/web/tamatsuzura-client.wasm");
+    const bytes = await fs.readFile(wasmPath);
     const mod = await WebAssembly.compile(bytes);
     const wasi = new BrowserWasiShim();
     const providers = {

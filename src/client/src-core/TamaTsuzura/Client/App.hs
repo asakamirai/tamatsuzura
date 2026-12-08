@@ -1,7 +1,9 @@
+{-# LANGUAGE CPP                   #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE StandaloneDeriving    #-}
 
 module TamaTsuzura.Client.App
     ( -- * ランタイム環境・認証・状態・アクション型
@@ -619,7 +621,7 @@ data NoticePersistence
       -- ^ 既定の自動消去時間後に自動で消える通常の正常系通知
     | NoticeSticky
       -- ^ ユーザーが明示的に閉じるまで表示を維持する注意喚起・操作案内通知
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | フローティング・トーストとして表示する通知メッセージ。
 -- 'noticeSeq' と 'persistence' を通知本体に同居させることで、非表示時の一時停止状態や
@@ -633,7 +635,7 @@ data StatusNotice = StatusNotice
       -- ^ 通知発行ごとに単調増加する世代トークン
     , isPaused    :: !Bool
       -- ^ ホバーまたはフォーカスにより自動消去カウントを一時停止中か
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 自動消去トーストのタイマー制御インターフェース (テスト時はモック注入可)。
 data NoticeTimerClient = NoticeTimerClient
@@ -759,7 +761,7 @@ data ConnectionStatus
       -- ^ サーバ疎通確認済み
     | ConnError !Text
       -- ^ 接続失敗 (ユーザー向け説明メッセージ)
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | 未認証画面で表示する認証フォームのモード。
 data AuthFormMode
@@ -767,7 +769,7 @@ data AuthFormMode
       -- ^ 既存アカウントでのログインフォーム
     | AuthModeRegister
       -- ^ 新規アカウント作成フォーム
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | ログイン・新規登録フォームの入力状態。
 -- 認証成功時に 'AuthAuthenticated' へ置き換えることで、生パスワード文字列が
@@ -793,6 +795,8 @@ data AuthFormState = AuthFormState
       -- ^ フォーム検証または認証 API 失敗時の日本語エラーメッセージ
     } deriving (Eq)
 
+-- Wasm ビルド時は不要な Show 辞書生成を省略し、ネイティブテスト時のパスワードマスク表示のみ維持する。
+#ifndef WASM
 instance Show AuthFormState where
     show form =
         "AuthFormState {mode = "
@@ -811,6 +815,7 @@ instance Show AuthFormState where
             <> ", formError = "
             <> show form.formError
             <> "}"
+#endif
 
 -- | アカウント設定モーダル (表示名変更・パスワード変更・全端末セッション失効) の状態。
 data AccountSettingsState = AccountSettingsState
@@ -842,6 +847,8 @@ data AccountSettingsState = AccountSettingsState
       -- ^ アカウント設定モーダル内のエラーメッセージ
     } deriving (Eq)
 
+-- Wasm ビルド時は不要な Show 辞書生成を省略し、ネイティブテスト時のパスワードマスク表示のみ維持する。
+#ifndef WASM
 instance Show AccountSettingsState where
     show acc =
         "AccountSettingsState {accountModalOpen = "
@@ -866,6 +873,7 @@ instance Show AccountSettingsState where
             <> ", panelError = "
             <> show acc.panelError
             <> "}"
+#endif
 
 -- | 既定の閉じたアカウント設定状態。
 emptyAccountSettingsState :: AccountSettingsState
@@ -899,7 +907,7 @@ data ServerVersionLoadState
       -- ^ オフラインのため取得対象外
     | ServerVersionError !Text
       -- ^ 通信または HTTP エラー
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | クライアント側とサーバ側のバージョン突合判定結果。
 data VersionComparison
@@ -913,7 +921,7 @@ data VersionComparison
       -- ^ デプロイ日時が不一致
     | VersionMismatchBoth
       -- ^ コミットハッシュ・デプロイ日時の双方が不一致
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | クライアント側ビルド情報とサーバ側デプロイ情報を突合し、更新ずれの有無を純粋に判定する。
 -- @"unknown"@ は Git 非管理環境フォールバック値のため不一致判定の対象外とする。
@@ -959,7 +967,7 @@ data VersionInfoModalState = VersionInfoModalState
       -- ^ 直近の手動更新確認結果
     , fetchSeq        :: !Int
       -- ^ 古い非同期応答を破棄するための世代トークン
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 既定の閉じた 'VersionInfoModalState'。
 emptyVersionInfoModalState :: VersionInfoModalState
@@ -1005,7 +1013,7 @@ data AuthState
     | AuthOfflineCached !UserProfile
       -- ^ オフライン起動時にキャッシュ済みプロフィールから復元したローカルセッション。
       -- CSRF トークンを持たないため、オンライン復帰時に @GET /api/auth/me@ で再認証して昇格する。
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | 現在のクライアント状態から認証済みセッション情報 (CSRF トークン付き) を取り出す。
 currentAuthSession :: ClientState -> Maybe AuthSessionResponse
@@ -1030,7 +1038,7 @@ data MobilePane
       -- ^ 文書一覧・整理フィルタ画面
     | PaneEditor
       -- ^ エディタ・プレビュー画面
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | エディタ領域の表示モード。
 data EditorViewMode
@@ -1040,7 +1048,7 @@ data EditorViewMode
       -- ^ エディタ + Markdown プレビューの左右分割表示 (広幅画面向け)
     | ModePreview
       -- ^ Markdown プレビュー単体表示
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | 未保存変更がある状態で画面遷移またはログアウトを試みた際に確認待ちとする遷移先。
 data PendingNavigation
@@ -1066,7 +1074,7 @@ data PendingNavigation
       -- ^ 未保存変更を破棄してログアウトする
     | NavPopStateRoute !AppRoute
       -- ^ ブラウザの戻る／進む (@popstate@) によるルート遷移を確認後に続行する
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | 文書一覧の検索・整理フィルタ状態。
 data FilterState = FilterState
@@ -1082,7 +1090,7 @@ data FilterState = FilterState
       -- ^ フォルダ絞り込み時にサブフォルダを含めるか
     , sortOrder         :: !DocumentSortOrder
       -- ^ 文書一覧のソート順 (既定: 'SortUpdatedDesc')
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 既定のフィルタ状態 (稼働中・条件なし・更新日時降順)。
 defaultFilterState :: FilterState
@@ -1117,7 +1125,7 @@ data EditorDraft = EditorDraft
       -- ^ 編集中フォルダパス入力文字列 (空欄でルート)
     , tagsInput   :: !Text
       -- ^ 編集中タグ一覧入力文字列 (カンマ区切り)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 空の編集ドラフト。
 emptyEditorDraft :: EditorDraft
@@ -1175,7 +1183,7 @@ data DraftReconcileResult
       -- ^ 同一ベース版からの未保存変更であり安全に自動復元できる
     | PromptStaleLocalDraft !StoredDraft
       -- ^ サーバ側が更新済み、またはゴミ箱内文書のため自動上書きせずユーザー判断を促す
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | サーバ文書とローカルドラフトを照合し、自動復元・自動掃除・警告提示のいずれを取るか判定する。
 reconcileDocumentWithDraft :: Document -> Maybe StoredDraft -> DraftReconcileResult
@@ -1232,7 +1240,7 @@ data SearchPanelState = SearchPanelState
       -- ^ 一致件数が走査上限を超過したか
     , regexError    :: !(Maybe Text)
       -- ^ 正規表現エラー詳細
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 閉じた状態の初期検索パネル。
 emptySearchPanelState :: SearchPanelState
@@ -1258,7 +1266,7 @@ data RevisionDetailTab
       -- ^ 親リビジョンからの unified diff 表示
     | RevTabCompare
       -- ^ 任意 2 リビジョン間の差分比較表示
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | 編集履歴パネル (過去リビジョン一覧・詳細閲覧・任意 2 版比較・復元) の状態。
 -- 文書切替やログアウト時に 'resetRevisionHistory' で世代番号を進めつつ初期化することで、
@@ -1306,7 +1314,7 @@ data RevisionHistoryState = RevisionHistoryState
       -- ^ 大容量リビジョン本文の初期表示文字数上限 (VDOM 負荷軽減用)
     , diffLineLimit       :: !Int
       -- ^ 大容量差分の初期表示行数上限 (VDOM 負荷軽減用)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 大容量 Markdown プレビューの既定初期描画ブロック数上限。
 defaultPreviewRenderLimit :: Int
@@ -1366,7 +1374,7 @@ data PrefsSyncStatus
       -- ^ オフライン等で未送信のローカル設定変更が待機中
     | PrefsSyncError !Text
       -- ^ 同期エラー (競合リトライ上限到達・サイズ上限超過・通信障害等)
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | ユーザー設定 @PUT@ の 409 競合時に自動プル→3-way マージ→再送信を行う最大回数。
 maxPrefsConflictRetries :: Int
@@ -1378,7 +1386,7 @@ data DiffBeforeSaveContext
       -- ^ 変更箇所の前後指定行数 (0 / 3 / 5 / 10 / 20)
     | SaveDiffContextFull
       -- ^ 文書全文をコンテキストとして表示
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | 保存前差分確認モーダル (直近保存版 vs 現在の未保存ドラフト) のキャッシュ済み状態 (M53)。
 -- 通知タイマやビューポート変更ごとに大規模文書の Myers 差分を再計算しないよう、
@@ -1406,7 +1414,7 @@ data DiffBeforeSaveState = DiffBeforeSaveState
       -- ^ タグ変更ありの場合 @(保存済みタグ集合, ドラフト表示タグ)@
     , saveDiffValidation   :: !(Maybe ValidationError)
       -- ^ ドラフト入力に検証エラーがある場合はその先頭エラー
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 保存前差分確認モーダルの初期状態。
 initialDiffBeforeSaveState :: DiffBeforeSaveState
@@ -1516,7 +1524,7 @@ data MetadataField
       -- ^ タグ集合
     | MetaFieldPinned
       -- ^ ピン留め状態
-    deriving (Eq, Ord, Show)
+    deriving (Eq, Ord)
 
 -- | メタデータ項目ごとの採用方針。
 data MetadataChoice
@@ -1524,7 +1532,7 @@ data MetadataChoice
       -- ^ ローカル側メタデータを採用
     | MetaChooseTheirs
       -- ^ サーバ側メタデータを採用
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | 3-way マージ手動解決セッションの確定状態。
 data MergeSession = MergeSession
@@ -1554,7 +1562,7 @@ data MergeSession = MergeSession
       -- ^ 展開表示している無競合 ('MergeClean') 領域のインデックス集合
     , lastJumpedConflictIdx :: !(Maybe Int)
       -- ^ 「次の未解決競合へ」で直近ジャンプした競合ブロック番号
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 共通祖先リビジョン ('RevisionDetail') とローカル編集開始時のメタデータスナップショットから、
 -- 3-way マージ時のメタデータ既定採用方針を自動算出する。
@@ -1624,7 +1632,7 @@ data ConflictMergeState
       -- ^ 共通祖先リビジョンおよびサーバ最新文書を取得中 (リクエスト世代番号, 文書 ID)
     | MergeReady !MergeSession
       -- ^ 3-way マージ結果を表示・手動解決中
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | Miso Model 内で保持する拡張機能の純粋カタログエントリ (メタデータ＋コマンドメタデータ)。
 -- 実行関数を含めないことで 'ClientState' の 'Eq' / 'Show' 導出を維持する。
@@ -1633,7 +1641,7 @@ data ExtensionCatalogEntry = ExtensionCatalogEntry
       -- ^ 拡張機能の基本メタデータ
     , commands :: ![ExtensionCommandInfo]
       -- ^ 拡張機能が提供するコマンドメタデータ一覧
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | カタログから既定有効 (@defaultEnabled == True@) な拡張 ID 集合を算出する。
 defaultEnabledExtensions :: [ExtensionCatalogEntry] -> Set ExtensionId
@@ -1652,7 +1660,7 @@ data PendingShortcutConflict = PendingShortcutConflict
       -- ^ 割り当て候補の正規化キーコード
     , conflictingTargets :: ![ShortcutTarget]
       -- ^ 同一キーが既に割り当てられている他操作一覧
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | ショートカット一覧モーダル内のカスタマイズ編集操作種別。
 -- 'ClientAction' のコンストラクタ数増加による Wasm コードサイズ肥大化を抑えるため 1 型へ集約する。
@@ -1677,7 +1685,7 @@ data ShortcutEditorOp
       -- ^ カスタムショートカット定義を JSON ファイルへエクスポートする
     | OpImportShortcutsJson
       -- ^ JSON ファイルからカスタムショートカット定義をインポートする
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | ショートカット一覧モーダル内のカスタマイズ編集状態。
 data ShortcutEditorState = ShortcutEditorState
@@ -1689,7 +1697,7 @@ data ShortcutEditorState = ShortcutEditorState
       -- ^ 重複確認バナーで上書き可否の選択待ちになっている競合情報
     , validationError :: !(Maybe Text)
       -- ^ 禁止キー・非サポートキー等のインライン検証エラー文言
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | ショートカット編集状態の初期値 (閲覧モード・録音なし・エラーなし)。
 emptyShortcutEditorState :: ShortcutEditorState
@@ -1737,7 +1745,7 @@ data MacroUiState = MacroUiState
       -- ^ インライン名前変更欄の入力値
     , macroManagerError     :: !(Maybe Text)
       -- ^ マクロ管理モーダル内のエラーメッセージ
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | キーボードマクロ実行・UI 状態の初期値。
 emptyMacroUiState :: MacroUiState
@@ -1779,7 +1787,7 @@ data BackupRestoreReport = BackupRestoreReport
       -- ^ 通信エラーにより中断されたか
     , firstError     :: !(Maybe Text)
       -- ^ 最初に発生したエラー詳細
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | JSON バックアップ復元インポートおよびフォルダ階層 ZIP 一括出力モーダルの状態 (M52)。
 data BackupZipModalState = BackupZipModalState
@@ -1823,7 +1831,7 @@ data BackupZipModalState = BackupZipModalState
       -- ^ 復元実行中に発生した先頭エラー (キャンセル中断時のレポート引き継ぎ用)
     , restoreReport      :: !(Maybe BackupRestoreReport)
       -- ^ 直近の復元完了・中断レポート
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | バックアップ復元・ZIP 一括出力モーダルの初期状態。
 initialBackupZipModalState :: BackupZipModalState
@@ -2214,7 +2222,7 @@ data ClientState = ClientState
       -- ^ 差分表示の希望レイアウトモード (Unified / Side-by-Side。狭幅・コンパクト時は実効 Unified へフォールバック)
     , diffBeforeSave               :: !DiffBeforeSaveState
       -- ^ 保存前差分確認モーダルの状態
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | クライアント MVU ループで処理するアクション。
 data ClientAction
@@ -2924,7 +2932,7 @@ data ClientAction
       -- ^ ショートカット定義 JSON エクスポートの完了結果 (認証セッション世代番号, 結果)
     | ShortcutsJsonFilePicked !Int !FilePickResult
       -- ^ ショートカット定義 JSON ファイル選択結果の受信 (認証セッション世代番号, 結果)
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | 拡張一覧のメタデータ・コマンド情報を取り込んで初期クライアント状態を構築する。
 -- アプリベースパスは既定値 ('defaultAppBasePath') を用いる。
@@ -3426,7 +3434,7 @@ data FolderSuggestionItem = FolderSuggestionItem
       -- ^ 候補となる既存フォルダパス
     , isActive :: !Bool
       -- ^ 現在の入力値と正規化一致し選択中であるか
-    } deriving (Show, Eq)
+    } deriving (Eq)
 
 -- | 整理パネルのタグ候補 1 件の表示情報。
 data TagSuggestionItem = TagSuggestionItem
@@ -3434,7 +3442,46 @@ data TagSuggestionItem = TagSuggestionItem
       -- ^ 候補となる既存タグ
     , isActive :: !Bool
       -- ^ 現在の入力値に既に含まれているか
-    } deriving (Show, Eq)
+    } deriving (Eq)
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
+#ifndef WASM
+deriving instance Show NoticePersistence
+deriving instance Show StatusNotice
+deriving instance Show ConnectionStatus
+deriving instance Show AuthFormMode
+deriving instance Show ServerVersionLoadState
+deriving instance Show VersionComparison
+deriving instance Show VersionInfoModalState
+deriving instance Show AuthState
+deriving instance Show MobilePane
+deriving instance Show EditorViewMode
+deriving instance Show PendingNavigation
+deriving instance Show FilterState
+deriving instance Show EditorDraft
+deriving instance Show DraftReconcileResult
+deriving instance Show SearchPanelState
+deriving instance Show RevisionDetailTab
+deriving instance Show RevisionHistoryState
+deriving instance Show PrefsSyncStatus
+deriving instance Show DiffBeforeSaveContext
+deriving instance Show DiffBeforeSaveState
+deriving instance Show MetadataField
+deriving instance Show MetadataChoice
+deriving instance Show MergeSession
+deriving instance Show ConflictMergeState
+deriving instance Show ExtensionCatalogEntry
+deriving instance Show PendingShortcutConflict
+deriving instance Show ShortcutEditorOp
+deriving instance Show ShortcutEditorState
+deriving instance Show MacroUiState
+deriving instance Show BackupRestoreReport
+deriving instance Show BackupZipModalState
+deriving instance Show ClientState
+deriving instance Show ClientAction
+deriving instance Show FolderSuggestionItem
+deriving instance Show TagSuggestionItem
+#endif
 
 -- | フォルダ入力欄の生文字列を検証する。空白のみの入力はルート ('Nothing') とみなす。
 parseFolderInput :: Text -> Either ValidationError (Maybe FolderPath)

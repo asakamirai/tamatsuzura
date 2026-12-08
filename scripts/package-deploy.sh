@@ -26,10 +26,53 @@ if [ ! -f "${ADMIN_BIN}" ]; then
   exit 1
 fi
 
-if [ ! -f "${WEB_DIR}/index.html" ]; then
-  echo "Error: ${WEB_DIR}/index.html not found. Run scripts/build-client.sh first." >&2
+if [ ! -f "${WEB_DIR}/index.html" ] || [ ! -f "${WEB_DIR}/sw.js" ]; then
+  echo "Error: ${WEB_DIR}/index.html or ${WEB_DIR}/sw.js not found. Run scripts/build-client.sh first." >&2
   exit 1
 fi
+
+verify_unique_asset() {
+  local pattern="$1"
+  local label="$2"
+  local matches=()
+  local f
+  local prev_nullglob
+  prev_nullglob="$(shopt -p nullglob || true)"
+  shopt -s nullglob
+  # shellcheck disable=SC2086
+  for f in ${pattern}; do
+    if [ -f "${f}" ]; then
+      matches+=("${f}")
+    fi
+  done
+  eval "${prev_nullglob}"
+  if [ "${#matches[@]}" -ne 1 ]; then
+    echo "Error: Expected exactly 1 ${label} in ${WEB_DIR}, found ${#matches[@]}. Run scripts/build-client.sh first." >&2
+    exit 1
+  fi
+  printf '%s' "${matches[0]}"
+}
+
+hex12='[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+wasm_asset="$(LC_ALL=C verify_unique_asset "${WEB_DIR}/tamatsuzura-client.${hex12}.wasm" "hashed Wasm binary")"
+index_asset="$(LC_ALL=C verify_unique_asset "${WEB_DIR}/index.${hex12}.js" "hashed index.js")"
+styles_asset="$(LC_ALL=C verify_unique_asset "${WEB_DIR}/styles.${hex12}.css" "hashed styles.css")"
+for compressed_asset in "${wasm_asset}" "${index_asset}" "${styles_asset}"; do
+  if [ ! -s "${compressed_asset}.br" ] || [ ! -s "${compressed_asset}.gz" ]; then
+    echo "Error: Missing non-empty pre-compressed sidecars (.br/.gz) for ${compressed_asset}. Run scripts/build-client.sh first." >&2
+    exit 1
+  fi
+done
+for forbidden_sidecar in \
+  "${WEB_DIR}/index.html.br" \
+  "${WEB_DIR}/index.html.gz" \
+  "${WEB_DIR}/sw.js.br" \
+  "${WEB_DIR}/sw.js.gz"; do
+  if [ -e "${forbidden_sidecar}" ]; then
+    echo "Error: Unexpected pre-compressed sidecar for host-expanded file: ${forbidden_sidecar}" >&2
+    exit 1
+  fi
+done
 
 for req in \
   "${ASSETS_DIR}/setup.sh" \

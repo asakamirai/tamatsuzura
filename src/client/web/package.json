@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "esbuild ./editor-entry.js --bundle --format=esm --minify --outfile=../../../dist/web/editor-bridge.js",
+    "build:assets": "node ./build-assets.mjs",
     "test": "node --test ./*.test.mjs"
   },
   "dependencies": {

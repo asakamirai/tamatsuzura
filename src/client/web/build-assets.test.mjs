@@ -1,0 +1,318 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import zlib from "node:zlib";
+
+import {
+  buildWebAssets,
+  hashedAssetName,
+  isCompressibleAsset,
+  precompressAsset,
+  rewriteExactReplacements,
+  sanitizeMetaAttr,
+  shortHash,
+} from "./build-assets.mjs";
+
+describe("M55 build-assets pipeline helpers", () => {
+  it("shortHash & hashedAssetName produce deterministic 12-hex content-hashed filenames", () => {
+    const h1 = shortHash(Buffer.from("hello tamatsuzura"));
+    const h2 = shortHash(Buffer.from("hello tamatsuzura"));
+    const h3 = shortHash(Buffer.from("hello tamatsuzura!"));
+    assert.match(h1, /^[0-9a-f]{12}$/);
+    assert.equal(h1, h2);
+    assert.notEqual(h1, h3);
+
+    assert.equal(hashedAssetName("styles.css", h1), `styles.${h1}.css`);
+    assert.equal(hashedAssetName("tamatsuzura-client.wasm", h1), `tamatsuzura-client.${h1}.wasm`);
+    assert.throws(() => hashedAssetName("styles.css", "short"));
+    assert.throws(() => hashedAssetName("noext", h1));
+  });
+
+  it("sanitizeMetaAttr strips control chars and escapes HTML attributes safely", () => {
+    assert.equal(sanitizeMetaAttr(' abc\r\n"<> & \u0000 '), "abc&quot;&lt;&gt; &amp;");
+    assert.equal(sanitizeMetaAttr("x".repeat(200)).length, 128);
+  });
+
+  it("rewriteExactReplacements preserves $& literally and fails loudly when marker is absent", () => {
+    const out = rewriteExactReplacements(
+      'import "./a.js"; import "./a.js";',
+      [["./a.js", "./a.$&123456.js"]],
+      "test.js"
+    );
+    assert.equal(out, 'import "./a.$&123456.js"; import "./a.$&123456.js";');
+    assert.throws(
+      () => rewriteExactReplacements("no marker", [["./missing.js", "./x.js"]], "test.js"),
+      /missing required marker/
+    );
+  });
+
+  it("isCompressibleAsset excludes index.html, sw.js, and binary PNG icons", () => {
+    assert.equal(isCompressibleAsset("tamatsuzura-client.0123456789ab.wasm"), true);
+    assert.equal(isCompressibleAsset("index.0123456789ab.js"), true);
+    assert.equal(isCompressibleAsset("styles.0123456789ab.css"), true);
+    assert.equal(isCompressibleAsset("icons/icon.svg"), true);
+    assert.equal(isCompressibleAsset("manifest.webmanifest"), true);
+    assert.equal(isCompressibleAsset("index.html"), false);
+    assert.equal(isCompressibleAsset("sw.js"), false);
+    assert.equal(isCompressibleAsset("icons/icon-192.png"), false);
+    assert.equal(isCompressibleAsset("icons/icon-512.png"), false);
+  });
+
+  it("precompressAsset round-trips Brotli and gzip payloads and skips bloated outputs", () => {
+    const sample = Buffer.from("body { color: #111; background: #fff; }\n".repeat(40), "utf8");
+    const { br, gz } = precompressAsset(sample, { isText: true, maxCompression: false });
+    assert.ok(br && br.length < sample.length);
+    assert.ok(gz && gz.length < sample.length);
+    assert.deepEqual(zlib.brotliDecompressSync(br), sample);
+    assert.deepEqual(zlib.gunzipSync(gz), sample);
+
+    const tiny = Buffer.from("a", "utf8");
+    const tinyOut = precompressAsset(tiny, { isText: true, maxCompression: false });
+    assert.equal(tinyOut.gz, null);
+
+    // Binary maxCompression mode (Brotli q11 / gzip 9) also round-trips cleanly
+    const binarySample = Buffer.alloc(4096, 0x2a);
+    const binOut = precompressAsset(binarySample, { isText: false, maxCompression: true });
+    assert.ok(binOut.br && binOut.br.length < binarySample.length);
+    assert.ok(binOut.gz && binOut.gz.length < binarySample.length);
+    assert.deepEqual(zlib.brotliDecompressSync(binOut.br), binarySample);
+    assert.deepEqual(zlib.gunzipSync(binOut.gz), binarySample);
+  });
+
+  it("buildWebAssets minifies, hashes in topological order, rewrites HTML/SW, pre-compresses, and purges stale files", async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tt-build-assets-test-"));
+    try {
+      const webSrcDir = path.join(tmpRoot, "web-src");
+      const wasmStageDir = path.join(tmpRoot, "wasm-stage");
+      const distDir = path.join(tmpRoot, "dist-web");
+      await fs.mkdir(path.join(webSrcDir, "icons"), { recursive: true });
+      await fs.mkdir(wasmStageDir, { recursive: true });
+      await fs.mkdir(distDir, { recursive: true });
+
+      // Seed stale asset, symlink, and obsolete subdirectory to confirm full cleanup
+      await fs.writeFile(path.join(distDir, "styles.000000000000.css"), "/* stale */");
+      await fs.writeFile(path.join(distDir, "styles.000000000000.css.br"), "stale");
+      await fs.mkdir(path.join(distDir, "stale-sub"), { recursive: true });
+      await fs.writeFile(path.join(distDir, "stale-sub", "old.js"), "/* old */");
+      await fs.symlink(path.join(distDir, "styles.000000000000.css"), path.join(distDir, "stale-link.css"));
+
+      await fs.writeFile(
+        path.join(webSrcDir, "manifest.webmanifest"),
+        JSON.stringify({
+          name: "TamaTsuzura",
+          start_url: "./",
+          icons: [
+            { src: "icons/icon-192.png", sizes: "192x192", type: "image/png" },
+            { src: "icons/icon-512.png", sizes: "512x512", type: "image/png" },
+          ],
+        })
+      );
+      await fs.writeFile(path.join(webSrcDir, "icons/icon.svg"), "<svg xmlns='http://www.w3.org/2000/svg'><rect width='10' height='10'/></svg>".repeat(5));
+      await fs.writeFile(path.join(webSrcDir, "icons/icon-192.png"), Buffer.from([137, 80, 78, 71]));
+      await fs.writeFile(path.join(webSrcDir, "icons/icon-512.png"), Buffer.from([137, 80, 78, 71]));
+      await fs.writeFile(path.join(webSrcDir, "styles.css"), "/* comment */\nbody { margin: 0; padding: 0; }\n".repeat(10));
+      await fs.writeFile(path.join(webSrcDir, "editor-entry.js"), "export const editorReady = true;\n");
+      await fs.writeFile(path.join(webSrcDir, "zip-writer.js"), "export class StreamingZipWriter {}\n".repeat(4));
+      await fs.writeFile(path.join(webSrcDir, "wasi-shim.js"), "export class BrowserWasiShim {}\n".repeat(4));
+      await fs.writeFile(path.join(webSrcDir, "messages.js"), "export function getBootMessages() { return {}; }\n".repeat(4));
+      await fs.writeFile(
+        path.join(webSrcDir, "browser-bridge.js"),
+        'import { StreamingZipWriter } from "./zip-writer.js";\nexport const ok = Boolean(StreamingZipWriter);\n'
+      );
+      await fs.writeFile(
+        path.join(webSrcDir, "index.js"),
+        [
+          'import "./editor-bridge.js";',
+          'import "./browser-bridge.js";',
+          'import { BrowserWasiShim } from "./wasi-shim.js";',
+          'import ghcWasmJsffi from "./ghc_wasm_jsffi.js";',
+          'import { getBootMessages } from "./messages.js";',
+          'export const url = "./tamatsuzura-client.wasm";',
+          "export const used = [BrowserWasiShim, ghcWasmJsffi, getBootMessages];",
+        ].join("\n")
+      );
+      await fs.writeFile(
+        path.join(webSrcDir, "index.html"),
+        [
+          '<meta name="tamatsuzura-api-base" content="">',
+          '<meta name="tamatsuzura-app-base" content="">',
+          '<meta name="tamatsuzura-client-commit" content="">',
+          '<meta name="tamatsuzura-client-commit-date" content="">',
+          '<meta name="tamatsuzura-client-built-at" content="">',
+          '<meta name="tamatsuzura-cache-version" content="">',
+          '<meta name="tamatsuzura-deployed-at" content="">',
+          '<link rel="manifest" href="/manifest.webmanifest">',
+          '<link rel="icon" href="/icons/icon.svg">',
+          '<link rel="apple-touch-icon" href="/icons/icon-192.png">',
+          '<link rel="stylesheet" href="/styles.css">',
+          '<script type="module" src="/index.js"></script>',
+        ].join("\n")
+      );
+      await fs.writeFile(
+        path.join(webSrcDir, "sw.js"),
+        [
+          'const CACHE_VERSION = "__TAMATSUZURA_CACHE_VERSION__";',
+          'const DEPLOY_BASE_PATH = "";',
+          'const DEPLOY_TIMESTAMP = "";',
+          "const APP_SHELL_ASSETS = __TAMATSUZURA_APP_SHELL_ASSETS__;",
+        ].join("\n")
+      );
+      await fs.writeFile(path.join(wasmStageDir, "tamatsuzura-client.wasm"), Buffer.alloc(1024, 0x41));
+      await fs.writeFile(path.join(wasmStageDir, "ghc_wasm_jsffi.js"), "export default function () { return {}; }\n".repeat(4));
+
+      // Lightweight stub esbuild so this unit test runs cleanly even without node_modules on host
+      const stubEsbuild = {
+        async transform(code) {
+          return { code: code.replace(/\/\*[\s\S]*?\*\//g, "").trim() };
+        },
+        async build({ entryPoints }) {
+          const content = await fs.readFile(entryPoints[0], "utf8");
+          return {
+            outputFiles: [{ contents: Buffer.from(content.replace(/\/\*[\s\S]*?\*\//g, "").trim(), "utf8") }],
+          };
+        },
+      };
+
+      const res = await buildWebAssets({
+        webSrcDir,
+        wasmStageDir,
+        distDir,
+        buildCommit: "abc1234",
+        buildCommitDate: "2026-12-09T00:00:00+09:00",
+        buildBuiltAt: "2026-12-09T00:01:00Z",
+        maxCompression: false,
+        esbuild: stubEsbuild,
+      });
+
+      // Stale files, symlinks, and obsolete subdirectories purged
+      await assert.rejects(() => fs.access(path.join(distDir, "styles.000000000000.css")));
+      await assert.rejects(() => fs.access(path.join(distDir, "styles.000000000000.css.br")));
+      await assert.rejects(() => fs.lstat(path.join(distDir, "stale-link.css")));
+      await assert.rejects(() => fs.access(path.join(distDir, "stale-sub")));
+
+      // Hashed files exist and have .br / .gz sidecars
+      const hashedWasm = res.assetMap["tamatsuzura-client.wasm"];
+      const hashedStyles = res.assetMap["styles.css"];
+      const hashedIndex = res.assetMap["index.js"];
+      const hashedBridge = res.assetMap["browser-bridge.js"];
+      const hashedZip = res.assetMap["zip-writer.js"];
+      assert.match(hashedWasm, /^tamatsuzura-client\.[0-9a-f]{12}\.wasm$/);
+      assert.match(hashedStyles, /^styles\.[0-9a-f]{12}\.css$/);
+      assert.match(hashedIndex, /^index\.[0-9a-f]{12}\.js$/);
+      await fs.access(path.join(distDir, `${hashedWasm}.br`));
+      await fs.access(path.join(distDir, `${hashedWasm}.gz`));
+      await fs.access(path.join(distDir, `${hashedStyles}.br`));
+      await fs.access(path.join(distDir, `${hashedStyles}.gz`));
+
+      // index.html and sw.js are NOT pre-compressed and preserve setup.sh markers
+      await assert.rejects(() => fs.access(path.join(distDir, "index.html.br")));
+      await assert.rejects(() => fs.access(path.join(distDir, "sw.js.br")));
+      const builtHtml = await fs.readFile(path.join(distDir, "index.html"), "utf8");
+      assert.ok(builtHtml.includes(`href="/${hashedStyles}"`));
+      assert.ok(builtHtml.includes(`src="/${hashedIndex}"`));
+      assert.ok(builtHtml.includes('<meta name="tamatsuzura-api-base" content="">'));
+      assert.ok(builtHtml.includes('<meta name="tamatsuzura-deployed-at" content="">'));
+      assert.ok(builtHtml.includes(`<meta name="tamatsuzura-cache-version" content="${res.version}">`));
+
+      const builtSw = await fs.readFile(path.join(distDir, "sw.js"), "utf8");
+      assert.ok(builtSw.includes(`const CACHE_VERSION = "${res.version}";`));
+      assert.ok(builtSw.includes('const DEPLOY_BASE_PATH = "";'));
+      assert.ok(builtSw.includes('const DEPLOY_TIMESTAMP = "";'));
+      assert.ok(builtSw.includes(`./${hashedWasm}`));
+      assert.ok(builtSw.includes(`./${hashedIndex}`));
+
+      // Rewritten imports inside browser-bridge and index.js
+      const builtBridge = await fs.readFile(path.join(distDir, hashedBridge), "utf8");
+      assert.ok(builtBridge.includes(`./${hashedZip}`));
+      const builtIndex = await fs.readFile(path.join(distDir, hashedIndex), "utf8");
+      assert.ok(builtIndex.includes(`./${hashedBridge}`));
+      assert.ok(builtIndex.includes(`./${hashedWasm}`));
+
+      // Determinism: running twice with identical inputs yields identical hashes & bytes
+      const firstIndexBytes = await fs.readFile(path.join(distDir, hashedIndex));
+      const firstIndexBr = await fs.readFile(path.join(distDir, `${hashedIndex}.br`));
+      const resRepeat = await buildWebAssets({
+        webSrcDir,
+        wasmStageDir,
+        distDir,
+        buildCommit: "abc1234",
+        buildCommitDate: "2026-12-09T00:00:00+09:00",
+        buildBuiltAt: "2026-12-09T00:01:00Z",
+        maxCompression: false,
+        esbuild: stubEsbuild,
+      });
+      assert.equal(resRepeat.version, res.version);
+      assert.deepEqual(resRepeat.assetMap, res.assetMap);
+      assert.deepEqual(await fs.readFile(path.join(distDir, hashedIndex)), firstIndexBytes);
+      assert.deepEqual(await fs.readFile(path.join(distDir, `${hashedIndex}.br`)), firstIndexBr);
+
+      // Topological cascade 1: mutating zip-writer cascades zip-writer -> browser-bridge -> index.js -> version
+      // while leaving unrelated assets (styles, wasm, wasi-shim, messages, editor-bridge) unchanged.
+      await fs.writeFile(path.join(webSrcDir, "zip-writer.js"), "export class StreamingZipWriter { v = 2; }\n".repeat(4));
+      const resZipMut = await buildWebAssets({
+        webSrcDir,
+        wasmStageDir,
+        distDir,
+        buildCommit: "abc1234",
+        buildCommitDate: "2026-12-09T00:00:00+09:00",
+        buildBuiltAt: "2026-12-09T00:01:00Z",
+        maxCompression: false,
+        esbuild: stubEsbuild,
+      });
+      assert.notEqual(resZipMut.assetMap["zip-writer.js"], res.assetMap["zip-writer.js"]);
+      assert.notEqual(resZipMut.assetMap["browser-bridge.js"], res.assetMap["browser-bridge.js"]);
+      assert.notEqual(resZipMut.assetMap["index.js"], res.assetMap["index.js"]);
+      assert.notEqual(resZipMut.version, res.version);
+      assert.equal(resZipMut.assetMap["styles.css"], res.assetMap["styles.css"]);
+      assert.equal(resZipMut.assetMap["tamatsuzura-client.wasm"], res.assetMap["tamatsuzura-client.wasm"]);
+      assert.equal(resZipMut.assetMap["wasi-shim.js"], res.assetMap["wasi-shim.js"]);
+      assert.equal(resZipMut.assetMap["messages.js"], res.assetMap["messages.js"]);
+      assert.equal(resZipMut.assetMap["editor-bridge.js"], res.assetMap["editor-bridge.js"]);
+      // Old hashed zip-writer / browser-bridge / index files must have been purged
+      await assert.rejects(() => fs.access(path.join(distDir, hashedZip)));
+      await assert.rejects(() => fs.access(path.join(distDir, hashedBridge)));
+
+      // Topological cascade 2: mutating wasm updates wasm -> index.js -> version without changing browser-bridge or styles
+      await fs.writeFile(path.join(wasmStageDir, "tamatsuzura-client.wasm"), Buffer.alloc(1024, 0x42));
+      const resWasmMut = await buildWebAssets({
+        webSrcDir,
+        wasmStageDir,
+        distDir,
+        buildCommit: "abc1234",
+        buildCommitDate: "2026-12-09T00:00:00+09:00",
+        buildBuiltAt: "2026-12-09T00:01:00Z",
+        maxCompression: false,
+        esbuild: stubEsbuild,
+      });
+      assert.notEqual(resWasmMut.assetMap["tamatsuzura-client.wasm"], resZipMut.assetMap["tamatsuzura-client.wasm"]);
+      assert.notEqual(resWasmMut.assetMap["index.js"], resZipMut.assetMap["index.js"]);
+      assert.notEqual(resWasmMut.version, resZipMut.version);
+      assert.equal(resWasmMut.assetMap["browser-bridge.js"], resZipMut.assetMap["browser-bridge.js"]);
+      assert.equal(resWasmMut.assetMap["styles.css"], resZipMut.assetMap["styles.css"]);
+
+      // Error isolation: invalid manifest traversal or missing marker rejects without altering distDir or leaking .web-stage-*
+      const htmlBeforeFailure = await fs.readFile(path.join(distDir, "index.html"), "utf8");
+      await fs.writeFile(
+        path.join(webSrcDir, "manifest.webmanifest"),
+        JSON.stringify({ name: "TamaTsuzura", start_url: "./", icons: [{ src: "../escape.png" }] })
+      );
+      await assert.rejects(
+        () =>
+          buildWebAssets({
+            webSrcDir,
+            wasmStageDir,
+            distDir,
+            esbuild: stubEsbuild,
+          }),
+        /outside webSrcDir/
+      );
+      assert.equal(await fs.readFile(path.join(distDir, "index.html"), "utf8"), htmlBeforeFailure);
+      const siblingDirs = await fs.readdir(tmpRoot);
+      assert.equal(siblingDirs.filter((n) => n.startsWith(".web-stage-")).length, 0);
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});

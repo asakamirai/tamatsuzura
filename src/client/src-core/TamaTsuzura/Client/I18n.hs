@@ -1,7 +1,9 @@
+{-# LANGUAGE CPP                   #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE StandaloneDeriving    #-}
 
 module TamaTsuzura.Client.I18n
     ( UiMessages(..)
@@ -1222,7 +1224,7 @@ data UiMessages = UiMessages
       -- ^ 保存前差分モーダル・Unified/Side-by-Side 切替・コンテキスト行数切替用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     , prefsSyncUi                    :: !PrefsSyncUiMessages
       -- ^ 設定マルチ端末同期ステータス・端末分離トグル・マクロ／ショートカット JSON 入出力 UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | バージョン情報・デプロイ更新日時・Service Worker 稼働状態モーダル用の独立文言レコード。
 -- 巨大な 'UiMessages' へ直接フィールドを増やすことによる GHC Wasm バイナリ肥大化を避けるため分離している。
@@ -1311,7 +1313,7 @@ data VersionUiMessages = VersionUiMessages
       -- ^ 更新確認結果: 非対応環境
     , versionSwCheckFailedPrefix    :: !Text
       -- ^ 更新確認結果: 失敗前置メッセージ
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | ショートカットカスタマイズ UI・検証エラー・動的プレースホルダー用の独立文言レコード。
 -- 巨大な 'UiMessages' へ直接フィールドを増やすことによる GHC Wasm バイナリ肥大化を避けるため分離している。
@@ -1386,7 +1388,7 @@ data ShortcutUiMessages = ShortcutUiMessages
       -- ^ 検証エラー: 非サポートキー押下時の冒頭文言
     , errShortcutInvalidKey           :: !Text
       -- ^ 検証エラー: 不正キートークン
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | キーボードマクロ録画・再生・複数スロット管理 UI およびショートカット表示用の独立文言レコード。
 -- 巨大な 'UiMessages' へ直接フィールドを増やすことによる GHC Wasm バイナリ肥大化を避けるため分離している。
@@ -1505,7 +1507,7 @@ data MacroUiMessages = MacroUiMessages
       -- ^ 最大スロット数上限エラー
     , errInvalidRepeatCount        :: !Text
       -- ^ 不正な繰り返し回数入力エラー
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 執筆統計詳細ポップオーバー・選択文字数・原稿用紙換算・目標進捗 UI 用の独立文言レコード。
 -- 巨大な 'UiMessages' へ直接フィールドを増やすことによる GHC Wasm バイナリ肥大化を避けるため分離している。
@@ -1554,7 +1556,7 @@ data WritingStatsMessages = WritingStatsMessages
       -- ^ 目標文字数達成バッジ文言
     , statsGoalBasisNote         :: !Text
       -- ^ 進捗率の算出基準注記
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 不可視文字可視化・コード折りたたみ・ライブアウトライン UI 用の独立文言レコード。
 -- 巨大な 'UiMessages' へ直接フィールドを増やすことによる GHC Wasm バイナリ肥大化を避けるため分離している。
@@ -1681,7 +1683,7 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ ショートカット一覧モーダル用の文書クイックスイッチャー起動操作名
     , shortcutNoteQuickSwitcher      :: !Text
       -- ^ 文書クイックスイッチャーの印刷ショートカット共存および代替導線注記
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 文書クイックスイッチャーおよび拡張コマンドパレット用の独立文言レコード。
 -- 巨大な 'UiMessages' へ直接フィールドを増やすことによる GHC Wasm バイナリ肥大化を避けるため分離している。
@@ -1858,7 +1860,7 @@ data PaletteUiMessages = PaletteUiMessages
       -- ^ 個別マクロスロット直接実行コマンドの接頭辞 (例: "マクロ実行: ")
     , cmdRunMacroSlotDescPrefix       :: !Text
       -- ^ 個別マクロスロット説明の接頭辞
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | ピン留め・折りたたみフォルダ階層ツリー・文書複製 UI 用の独立文言レコード (M51)。
 data OrganizeUiMessages = OrganizeUiMessages
@@ -1914,7 +1916,7 @@ data OrganizeUiMessages = OrganizeUiMessages
       -- ^ 3-way マージモーダルのピン留め ON 表示
     , mergeMetaPinnedFalse           :: !Text
       -- ^ 3-way マージモーダルのピン留め OFF 表示
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | JSON バックアップ復元インポートおよびフォルダ階層 ZIP 一括出力モーダル用の独立文言レコード (M52)。
 data BackupZipUiMessages = BackupZipUiMessages
@@ -2044,7 +2046,7 @@ data BackupZipUiMessages = BackupZipUiMessages
       -- ^ コマンドパレット項目名
     , cmdOpenBackupZipModalDesc         :: !Text
       -- ^ コマンドパレット説明文
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 保存前差分確認モーダル・Unified / Side-by-Side 切替・コンテキスト行数切替用の独立文言レコード (M53)。
 data DiffUiMessages = DiffUiMessages
@@ -2114,7 +2116,7 @@ data DiffUiMessages = DiffUiMessages
       -- ^ コマンドパレット項目名
     , cmdOpenDiffBeforeSaveDesc     :: !Text
       -- ^ コマンドパレット説明文
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | ユーザー設定マルチ端末同期 UI およびマクロ／ショートカット JSON 入出力 UI 用の独立文言レコード (M54)。
 data PrefsSyncUiMessages = PrefsSyncUiMessages
@@ -2212,7 +2214,22 @@ data PrefsSyncUiMessages = PrefsSyncUiMessages
       -- ^ 有効なショートカット定義が 0 件のときのエラー
     , errTransferInvalidPayload           :: !Text
       -- ^ 定義 JSON の必須フィールド不足・型不正・件数超過エラー
-    } deriving (Eq, Show)
+    } deriving (Eq)
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
+#ifndef WASM
+deriving instance Show UiMessages
+deriving instance Show VersionUiMessages
+deriving instance Show ShortcutUiMessages
+deriving instance Show MacroUiMessages
+deriving instance Show WritingStatsMessages
+deriving instance Show EditorToolsMessages
+deriving instance Show PaletteUiMessages
+deriving instance Show OrganizeUiMessages
+deriving instance Show BackupZipUiMessages
+deriving instance Show DiffUiMessages
+deriving instance Show PrefsSyncUiMessages
+#endif
 
 -- | 既定の日本語 UI メッセージカタログ。
 jaMessages :: UiMessages
