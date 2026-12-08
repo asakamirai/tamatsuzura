@@ -11,6 +11,7 @@ module TamaTsuzura.Client.I18n
     , WritingStatsMessages(..)
     , EditorToolsMessages(..)
     , PaletteUiMessages(..)
+    , OrganizeUiMessages(..)
     , jaMessages
     , formatDocumentFormat
     , formatExtensionCategory
@@ -1203,6 +1204,8 @@ data UiMessages = UiMessages
       -- ^ 不可視文字可視化・コード折りたたみ・アウトライン UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     , paletteUi                      :: !PaletteUiMessages
       -- ^ 文書クイックスイッチャーおよび拡張コマンドパレット用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
+    , organizeUi                     :: !OrganizeUiMessages
+      -- ^ ピン留め・折りたたみフォルダ階層ツリー・文書複製 UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     } deriving (Eq, Show)
 
 -- | バージョン情報・デプロイ更新日時・Service Worker 稼働状態モーダル用の独立文言レコード。
@@ -1723,6 +1726,14 @@ data PaletteUiMessages = PaletteUiMessages
       -- ^ コマンド: 文書を切り替え (クイックスイッチャー)
     , cmdOpenQuickSwitcherDesc        :: !Text
       -- ^ 説明: 文書を切り替え
+    , cmdTogglePinDocument            :: !Text
+      -- ^ コマンド: 現在の文書をピン留め／解除
+    , cmdTogglePinDocumentDesc        :: !Text
+      -- ^ 説明: 現在の文書のピン留めを切り替え
+    , cmdDuplicateDocument            :: !Text
+      -- ^ コマンド: 現在の文書を複製
+    , cmdDuplicateDocumentDesc        :: !Text
+      -- ^ 説明: 現在の文書を複製
     , cmdMoveToTrash                  :: !Text
       -- ^ コマンド: 現在の文書をゴミ箱へ移動
     , cmdMoveToTrashDesc              :: !Text
@@ -1831,6 +1842,62 @@ data PaletteUiMessages = PaletteUiMessages
       -- ^ 個別マクロスロット直接実行コマンドの接頭辞 (例: "マクロ実行: ")
     , cmdRunMacroSlotDescPrefix       :: !Text
       -- ^ 個別マクロスロット説明の接頭辞
+    } deriving (Eq, Show)
+
+-- | ピン留め・折りたたみフォルダ階層ツリー・文書複製 UI 用の独立文言レコード (M51)。
+data OrganizeUiMessages = OrganizeUiMessages
+    { actionPinDocument              :: !Text
+      -- ^ ピン留めボタンラベル (未ピン留め時)
+    , actionUnpinDocument            :: !Text
+      -- ^ ピン解除ボタンラベル (ピン留め時)
+    , actionPinRowShort              :: !Text
+      -- ^ 一覧行用の短いピン留めボタンラベル
+    , actionUnpinRowShort            :: !Text
+      -- ^ 一覧行用の短いピン解除ボタンラベル
+    , badgePinned                    :: !Text
+      -- ^ ピン留め済みバッジ文言
+    , actionDuplicateDocument        :: !Text
+      -- ^ 文書複製ボタンラベル
+    , actionDuplicating              :: !Text
+      -- ^ 文書複製中ラベル
+    , duplicateTitleSuffix           :: !Text
+      -- ^ 複製文書のタイトル末尾接尾辞
+    , duplicateUntitledLabel         :: !Text
+      -- ^ 元タイトルが空の文書を複製した際のタイトル
+    , noticeDocumentPinned           :: !Text
+      -- ^ ピン留め完了通知
+    , noticeDocumentUnpinned         :: !Text
+      -- ^ ピン解除完了通知
+    , noticePinQueuedOffline         :: !Text
+      -- ^ オフライン時のピン留め変更予約通知
+    , noticeDocumentDuplicated       :: !Text
+      -- ^ オンライン複製完了通知
+    , noticeDuplicatedOffline        :: !Text
+      -- ^ オフライン複製完了通知
+    , errOfflinePinNotCached         :: !Text
+      -- ^ オフライン時にキャッシュ未保存文書のピン切替を試みた際のエラー
+    , errOfflineDuplicateNotCached   :: !Text
+      -- ^ オフライン時にキャッシュ未保存文書の複製を試みた際のエラー
+    , filterRootUnfoldered           :: !Text
+      -- ^ 未分類 (ルート直下) フォルダ絞り込み選択肢・ツリー項目ラベル
+    , folderTreeAriaLabel            :: !Text
+      -- ^ フォルダ階層ツリーの aria-label
+    , folderTreeAllLabel             :: !Text
+      -- ^ フォルダツリーの「すべて」項目ラベル
+    , folderTreeExpandAria           :: !Text
+      -- ^ 親フォルダ展開ボタンの aria-label 接頭辞
+    , folderTreeCollapseAria         :: !Text
+      -- ^ 親フォルダ折りたたみボタンの aria-label 接頭辞
+    , folderTreeDirectSuffix         :: !Text
+      -- ^ フォルダツールチップ用の直下件数ラベル
+    , folderTreeTotalSuffix          :: !Text
+      -- ^ フォルダツールチップ用の配下合計件数ラベル
+    , mergeMetaPinnedLabel           :: !Text
+      -- ^ 3-way マージモーダルのピン留め項目ラベル
+    , mergeMetaPinnedTrue            :: !Text
+      -- ^ 3-way マージモーダルのピン留め ON 表示
+    , mergeMetaPinnedFalse           :: !Text
+      -- ^ 3-way マージモーダルのピン留め OFF 表示
     } deriving (Eq, Show)
 
 -- | 既定の日本語 UI メッセージカタログ。
@@ -2660,6 +2727,10 @@ jaMessages = UiMessages
         , cmdSaveDocumentDesc             = "編集中の文書をサーバへ明示保存する"
         , cmdOpenQuickSwitcher            = "文書クイックスイッチャーを開く"
         , cmdOpenQuickSwitcherDesc        = "タイトル・フォルダ・タグ検索で別の文書へ瞬時に切り替える"
+        , cmdTogglePinDocument            = "現在の文書をピン留め／解除"
+        , cmdTogglePinDocumentDesc        = "一覧の先頭に固定するピン留め状態を切り替える"
+        , cmdDuplicateDocument            = "現在の文書を複製"
+        , cmdDuplicateDocumentDesc        = "本文・形式・フォルダ・タグを引き継いで新規文書として複製する"
         , cmdMoveToTrash                  = "現在の文書をゴミ箱へ移動"
         , cmdMoveToTrashDesc              = "開いている文書をゴミ箱へ論理削除する"
         , cmdExportOriginal               = "原本エクスポート"
@@ -2714,6 +2785,34 @@ jaMessages = UiMessages
         , cmdOpenVersionInfoDesc          = "クライアント／サーバのバージョンと Service Worker 状態を確認する"
         , cmdRunMacroSlotPrefix           = "マクロ実行: "
         , cmdRunMacroSlotDescPrefix       = "登録済みマクロスロットを 1 回再生 — "
+        }
+    , organizeUi = OrganizeUiMessages
+        { actionPinDocument              = "ピン留め"
+        , actionUnpinDocument            = "ピン解除"
+        , actionPinRowShort              = "ピン"
+        , actionUnpinRowShort            = "ピン済"
+        , badgePinned                    = "ピン留め"
+        , actionDuplicateDocument        = "複製"
+        , actionDuplicating              = "複製中..."
+        , duplicateTitleSuffix           = " のコピー"
+        , duplicateUntitledLabel         = "無題のコピー"
+        , noticeDocumentPinned           = "文書をピン留めしました。"
+        , noticeDocumentUnpinned         = "文書のピン留めを解除しました。"
+        , noticePinQueuedOffline         = "オフラインのためピン留め変更を保存キューへ記録しました。オンライン復帰時に自動同期されます。"
+        , noticeDocumentDuplicated       = "文書を複製しました。"
+        , noticeDuplicatedOffline        = "オフラインのためローカルへ文書を複製しました。オンライン復帰時に自動同期されます。"
+        , errOfflinePinNotCached         = "オフラインのため、ローカルキャッシュに本文がない文書のピン留めは変更できません。"
+        , errOfflineDuplicateNotCached   = "オフラインのため、ローカルキャッシュに本文がない文書は複製できません。"
+        , filterRootUnfoldered           = "未分類 (ルート)"
+        , folderTreeAriaLabel            = "フォルダ階層"
+        , folderTreeAllLabel             = "すべて"
+        , folderTreeExpandAria           = "フォルダを展開: "
+        , folderTreeCollapseAria         = "フォルダを折りたたむ: "
+        , folderTreeDirectSuffix         = "直下"
+        , folderTreeTotalSuffix          = "配下合計"
+        , mergeMetaPinnedLabel           = "ピン留め"
+        , mergeMetaPinnedTrue            = "ピン留め"
+        , mergeMetaPinnedFalse           = "通常"
         }
     }
 

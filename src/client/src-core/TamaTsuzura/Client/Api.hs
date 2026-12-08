@@ -49,11 +49,13 @@ module TamaTsuzura.Client.Api
     , buildCreateDocumentRequestWithKey
     , buildGetDocumentRequest
     , buildUpdateDocumentRequest
+    , buildSetDocumentPinnedRequest
     , buildSoftDeleteDocumentRequest
     , buildRestoreDocumentRequest
     , buildPermanentDeleteDocumentRequest
     , buildListTagsRequest
     , buildListFoldersRequest
+    , buildListFoldersRequestWithStatus
     , buildRevisionListQueryString
     , buildListRevisionsRequest
     , buildGetRevisionRequest
@@ -77,11 +79,13 @@ module TamaTsuzura.Client.Api
     , createDocumentWithIdempotencyKey
     , getDocument
     , updateDocument
+    , setDocumentPinned
     , softDeleteDocument
     , restoreDocument
     , permanentDeleteDocument
     , listTags
     , listFolders
+    , listFoldersWithStatus
       -- * リビジョン履歴 REST API クライアント操作
     , listDocumentRevisions
     , getDocumentRevision
@@ -117,6 +121,7 @@ import           TamaTsuzura.Common.Api
     , ListOffset
     , SystemVersionInfo
     , TagListResponse
+    , UpdateDocumentPinRequest(..)
     , UpdateDocumentRequest
     , defaultDocumentSortOrder
     , defaultListLimitValue
@@ -137,7 +142,7 @@ import           TamaTsuzura.Common.Auth
     , validateChangePasswordRequest
     , validateRegisterRequest
     )
-import           TamaTsuzura.Common.Document   (Document, DocumentId, RevisionNumber, mkDocumentId)
+import           TamaTsuzura.Common.Document   (Document, DocumentId, DocumentSummary, RevisionNumber, mkDocumentId)
 import           TamaTsuzura.Common.Revision
     ( RestoreRevisionRequest
     , RevisionCompareResponse
@@ -628,6 +633,20 @@ buildUpdateDocumentRequest base csrf docId req = do
         , body    = Just (encodeJsonBody validated)
         }
 
+-- | @PUT /api/documents/{id}/pin@ (軽量ピン留め切替) のリクエストを CSRF ヘッダ付きで構築する。
+buildSetDocumentPinnedRequest ::
+       ApiBaseUrl
+    -> CsrfToken
+    -> DocumentId
+    -> Bool
+    -> HttpRequest
+buildSetDocumentPinnedRequest base csrf docId nextPinned = HttpRequest
+    { method  = MethodPut
+    , url     = documentEndpointUrl base docId "/pin"
+    , headers = withCsrfHeader csrf jsonBodyHeaders
+    , body    = Just (encodeJsonBody UpdateDocumentPinRequest { isPinned = nextPinned })
+    }
+
 -- | @DELETE /api/documents/{id}@ (論理削除・ゴミ箱移動) のリクエストを CSRF ヘッダ付きで構築する。
 buildSoftDeleteDocumentRequest :: ApiBaseUrl -> CsrfToken -> DocumentId -> HttpRequest
 buildSoftDeleteDocumentRequest base csrf docId = HttpRequest
@@ -664,14 +683,24 @@ buildListTagsRequest base = HttpRequest
     , body    = Nothing
     }
 
--- | @GET /api/folders@ のリクエストを構築する。
+-- | @GET /api/folders@ (稼働中文書対象) のリクエストを構築する。
 buildListFoldersRequest :: ApiBaseUrl -> HttpRequest
-buildListFoldersRequest base = HttpRequest
-    { method  = MethodGet
-    , url     = endpointUrl base "/api/folders"
-    , headers = acceptJsonHeaders
-    , body    = Nothing
-    }
+buildListFoldersRequest base = buildListFoldersRequestWithStatus base StatusActive
+
+-- | ステータスフィルタ付きの @GET /api/folders?status=...@ のリクエストを構築する。
+-- 'StatusActive' は既定値のためクエリ文字列を省略する。
+buildListFoldersRequestWithStatus :: ApiBaseUrl -> DocumentStatusFilter -> HttpRequest
+buildListFoldersRequestWithStatus base statusFilter =
+    let suffix :: Text
+        suffix = case statusFilter of
+            StatusActive -> ""
+            other        -> "?status=" <> percentEncodeQueryComponent (toText other)
+    in  HttpRequest
+            { method  = MethodGet
+            , url     = endpointUrl base ("/api/folders" <> suffix)
+            , headers = acceptJsonHeaders
+            , body    = Nothing
+            }
 
 -- | リビジョン一覧取得用のクエリ文字列を構築する (指定なしまたは既定値のみなら空文字)。
 buildRevisionListQueryString :: Maybe ListLimit -> Maybe ListOffset -> Text
@@ -848,6 +877,19 @@ updateDocument client csrf docId req =
         Left vErr     -> pure (Left (ClientValidationError vErr))
         Right httpReq -> executeRequest client httpReq (parseJsonResponse 200)
 
+-- | 稼働中文書のピン留め状態を軽量切替 (@PUT /api/documents/{id}/pin@) する。
+setDocumentPinned ::
+       ApiClient
+    -> CsrfToken
+    -> DocumentId
+    -> Bool
+    -> IO (Either ApiClientError DocumentSummary)
+setDocumentPinned client csrf docId nextPinned =
+    executeRequest
+        client
+        (buildSetDocumentPinnedRequest client.baseUrl csrf docId nextPinned)
+        (parseJsonResponse 200)
+
 -- | 文書を論理削除 (ゴミ箱移動: @DELETE /api/documents/{id}@) する。
 softDeleteDocument :: ApiClient -> CsrfToken -> DocumentId -> IO (Either ApiClientError Document)
 softDeleteDocument client csrf docId =
@@ -868,10 +910,20 @@ listTags :: ApiClient -> IO (Either ApiClientError TagListResponse)
 listTags client =
     executeRequest client (buildListTagsRequest client.baseUrl) (parseJsonResponse 200)
 
--- | 稼働中文書のフォルダ一覧 (@GET /api/folders@) を取得する。
+-- | 稼働中文書のフォルダ一覧および件数 (@GET /api/folders@) を取得する。
 listFolders :: ApiClient -> IO (Either ApiClientError FolderListResponse)
-listFolders client =
-    executeRequest client (buildListFoldersRequest client.baseUrl) (parseJsonResponse 200)
+listFolders client = listFoldersWithStatus client StatusActive
+
+-- | 指定ステータスのフォルダ一覧および件数 (@GET /api/folders?status=...@) を取得する。
+listFoldersWithStatus ::
+       ApiClient
+    -> DocumentStatusFilter
+    -> IO (Either ApiClientError FolderListResponse)
+listFoldersWithStatus client statusFilter =
+    executeRequest
+        client
+        (buildListFoldersRequestWithStatus client.baseUrl statusFilter)
+        (parseJsonResponse 200)
 
 -- | 文書のリビジョン履歴サマリ一覧 (@GET /api/documents/{id}/revisions@) を取得する。
 listDocumentRevisions ::

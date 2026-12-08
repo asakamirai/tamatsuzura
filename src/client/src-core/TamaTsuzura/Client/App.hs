@@ -38,6 +38,8 @@ module TamaTsuzura.Client.App
     , PendingNavigation(..)
     , FilterState(..)
     , defaultFilterState
+    , selectedFolderPath
+    , filterStateToFolderFilter
     , EditorDraft(..)
     , emptyEditorDraft
     , draftFromDocument
@@ -129,6 +131,7 @@ module TamaTsuzura.Client.App
     , applyDocumentLoaded
     , applyDocumentCreated
     , applyDocumentSaved
+    , applyDocumentPinned
     , applyDocumentSoftDeleted
     , applyDocumentRestored
     , applyDocumentPermanentlyDeleted
@@ -187,7 +190,7 @@ import           TamaTsuzura.Client.Api
     , isUnauthorizedError
     , listDocumentRevisions
     , listDocuments
-    , listFolders
+    , listFoldersWithStatus
     , listTags
     , loginUser
     , logoutUser
@@ -196,6 +199,7 @@ import           TamaTsuzura.Client.Api
     , restoreDocument
     , restoreDocumentRevision
     , revokeAllSessions
+    , setDocumentPinned
     , softDeleteDocument
     , updateDocument
     , updateUserProfile
@@ -250,8 +254,17 @@ import           TamaTsuzura.Client.FileTransfer
     , defaultExportConversionOptions
     , prepareImportedDocumentRequest
     )
+import           TamaTsuzura.Client.FolderTree
+    ( FolderSelection(..)
+    , buildDuplicateDocumentRequest
+    , collectFolderListFromSummaries
+    , folderSelectionToFilter
+    , selectedFolderPathFromSelection
+    , toggleCollapsedFolder
+    )
 import           TamaTsuzura.Client.I18n
     ( MacroUiMessages(..)
+    , OrganizeUiMessages(..)
     , PaletteUiMessages(..)
     , ShortcutUiMessages(..)
     , UiMessages(..)
@@ -336,8 +349,8 @@ import           TamaTsuzura.Client.OfflineSync
     , defaultDisplaySettings
     , defaultSplitRatioPercent
     , enqueuePendingSave
-    , filterCachedDocumentsSorted
-    , filterCachedSummariesSorted
+    , filterCachedDocumentsWithFilter
+    , filterCachedSummariesWithFilter
     , filterCursorPositionsForUser
     , hasPendingSavePayloadDiff
     , insertCachedDocumentLru
@@ -350,6 +363,7 @@ import           TamaTsuzura.Client.OfflineSync
     , isNotFoundError
     , isPermanentSyncError
     , maxInMemoryCachedDocs
+    , mergeBaseMetadata
     , mergeLoadedPendingSaves
     , mkLocalDocumentId
     , networkStatusSub
@@ -433,6 +447,7 @@ import           TamaTsuzura.Common.Api
     , defaultDocumentSortOrder
     , defaultListLimitValue
     , defaultListOffsetValue
+    , emptyFolderListResponse
     , matchesDocumentStatus
     , mkListLimit
     , mkListOffset
@@ -952,6 +967,8 @@ data PendingNavigation
       -- ^ 別の文書を開く
     | NavCreateDocument
       -- ^ 新規文書を作成する
+    | NavDuplicateDocument !DocumentId
+      -- ^ 指定文書を複製して新規作成する
     | NavSwitchStatus !DocumentStatusFilter
       -- ^ 稼働中 / ゴミ箱タブを切り替える
     | NavReturnToList
@@ -978,8 +995,8 @@ data FilterState = FilterState
       -- ^ 検索入力欄の現在値
     , selectedTag       :: !(Maybe Tag)
       -- ^ 絞り込み対象タグ
-    , selectedFolder    :: !(Maybe FolderPath)
-      -- ^ 絞り込み対象フォルダ
+    , folderSelection   :: !FolderSelection
+      -- ^ フォルダ絞り込み選択 (すべて / 未分類ルート / 指定フォルダ)
     , includeSubfolders :: !Bool
       -- ^ フォルダ絞り込み時にサブフォルダを含めるか
     , sortOrder         :: !DocumentSortOrder
@@ -992,10 +1009,18 @@ defaultFilterState = FilterState
     { status            = StatusActive
     , searchInput       = ""
     , selectedTag       = Nothing
-    , selectedFolder    = Nothing
+    , folderSelection   = FolderSelectAll
     , includeSubfolders = True
     , sortOrder         = defaultDocumentSortOrder
     }
+
+-- | 'FilterState' から現在選択中の具体フォルダパスを取り出す (すべて・未分類時は 'Nothing')。
+selectedFolderPath :: FilterState -> Maybe FolderPath
+selectedFolderPath flt = selectedFolderPathFromSelection flt.folderSelection
+
+-- | 'FilterState' から API / オフラインフィルタ共通の 'FolderFilter' を構築する。
+filterStateToFolderFilter :: FilterState -> FolderFilter
+filterStateToFolderFilter flt = folderSelectionToFilter flt.folderSelection flt.includeSubfolders
 
 -- | エディタで現在編集中の未確定ドラフト状態。
 -- タイトル・フォルダ・タグは入力途中の未完成文字列を壊さずに保持するため生 'Text' とし、
@@ -1255,6 +1280,8 @@ data MetadataField
       -- ^ フォルダパス
     | MetaFieldTags
       -- ^ タグ集合
+    | MetaFieldPinned
+      -- ^ ピン留め状態
     deriving (Eq, Ord, Show)
 
 -- | メタデータ項目ごとの採用方針。
@@ -1324,20 +1351,33 @@ initialMergeMetadataChoicesFromBase baseTitleVal baseFormatVal localSave serverD
                     [ (MetaFieldFolder, choose3 bm.folder localSave.folder serverDoc.folder)
                     , (MetaFieldTags,   choose3 bm.tags   localSave.tags   serverDoc.tags)
                     ]
+            <> case localSave.isPinned of
+                Nothing ->
+                    [ (MetaFieldPinned, MetaChooseTheirs) ]
+                Just localPin -> case localSave.baseMetadata >>= (.isPinned) of
+                    Just basePin -> [ (MetaFieldPinned, choose3 basePin localPin serverDoc.isPinned) ]
+                    Nothing      -> [ (MetaFieldPinned, MetaChooseOurs) ]
   where
     choose3 :: Eq a => a -> a -> a -> MetadataChoice
     choose3 baseVal oursVal theirsVal
         | oursVal == baseVal && theirsVal /= baseVal = MetaChooseTheirs
         | otherwise                                  = MetaChooseOurs
 
--- | 'MergeSession' のメタデータ選択方針から保存用のタイトル・形式・フォルダ・タグを決定する。
-resolveMergeMetadata :: MergeSession -> (DocumentTitle, DocumentFormat, Maybe FolderPath, TagSet)
+-- | 'MergeSession' のメタデータ選択方針から保存用のタイトル・形式・フォルダ・タグ・ピン留め方針を決定する。
+-- ローカル側でピン留めを明示変更していない場合 (@localSave.isPinned == Nothing@) は 'Nothing' を返し、
+-- サーバ側の最新ピン留め状態を保護する。
+resolveMergeMetadata :: MergeSession -> (DocumentTitle, DocumentFormat, Maybe FolderPath, TagSet, Maybe Bool)
 resolveMergeMetadata ms =
-    ( pick MetaFieldTitle  ms.localSave.title  ms.serverDocument.title
-    , pick MetaFieldFormat ms.localSave.format ms.serverDocument.format
-    , pick MetaFieldFolder ms.localSave.folder ms.serverDocument.folder
-    , pick MetaFieldTags   ms.localSave.tags   ms.serverDocument.tags
-    )
+    let resolvedPinned :: Maybe Bool
+        resolvedPinned = case ms.localSave.isPinned of
+            Nothing       -> Nothing
+            Just localPin -> Just (pick MetaFieldPinned localPin ms.serverDocument.isPinned)
+    in  ( pick MetaFieldTitle  ms.localSave.title  ms.serverDocument.title
+        , pick MetaFieldFormat ms.localSave.format ms.serverDocument.format
+        , pick MetaFieldFolder ms.localSave.folder ms.serverDocument.folder
+        , pick MetaFieldTags   ms.localSave.tags   ms.serverDocument.tags
+        , resolvedPinned
+        )
   where
     pick :: MetadataField -> a -> a -> a
     pick field ours theirs = case Map.lookup field ms.metadataChoices of
@@ -1511,6 +1551,14 @@ data ClientState = ClientState
       -- ^ サーバから取得した既存タグ一覧
     , availableFolders             :: ![FolderPath]
       -- ^ サーバから取得した既存フォルダ一覧
+    , folderCountsResponse         :: !FolderListResponse
+      -- ^ フォルダ階層ツリー表示用のフォルダ別件数・ルート未分類件数・合計件数
+    , collapsedFolders             :: !(Set FolderPath)
+      -- ^ サイドバーのフォルダ階層ツリーで折りたたまれている親フォルダパス集合
+    , pinningDocIds                :: !(Set DocumentId)
+      -- ^ 現在 @PUT /api/documents/{id}/pin@ またはオフラインピン読込中の文書 ID 集合 (連打防止)
+    , duplicatingDocId             :: !(Maybe DocumentId)
+      -- ^ 現在複製処理中の元文書 ID (二重送信防止)
     , documentSummaries            :: ![DocumentSummary]
       -- ^ 取得済みの文書サマリ一覧
     , totalDocuments               :: !Int
@@ -1923,8 +1971,8 @@ data ClientAction
       -- ^ 文書一覧のソート順を切り替える
     | TagsLoaded !Int !(Either ApiClientError TagListResponse)
       -- ^ @GET /api/tags@ の結果受信 (認証セッション世代番号, 結果)
-    | FoldersLoaded !Int !(Either ApiClientError FolderListResponse)
-      -- ^ @GET /api/folders@ の結果受信 (認証セッション世代番号, 結果)
+    | FoldersLoaded !Int !DocumentStatusFilter !(Either ApiClientError FolderListResponse)
+      -- ^ @GET /api/folders?status=...@ の結果受信 (認証セッション世代番号, 対象ステータス, 結果)
     | RequestStatusFilter !DocumentStatusFilter
       -- ^ 稼働中 / ゴミ箱タブの切替要求 (未保存変更があれば確認ダイアログ)
     | UpdateListSearchInput !Text
@@ -1933,12 +1981,30 @@ data ClientAction
       -- ^ 文書一覧の検索実行
     | SelectFilterTag !(Maybe Tag)
       -- ^ タグフィルタの変更
-    | SelectFilterFolder !(Maybe FolderPath)
-      -- ^ フォルダフィルタの変更
+    | SelectFilterFolder !FolderSelection
+      -- ^ フォルダフィルタの変更 (すべて / 未分類ルート / 指定フォルダ)
+    | ToggleFolderTreeExpand !FolderPath
+      -- ^ フォルダ階層ツリーの指定親フォルダの折りたたみ／展開を切り替える
     | ToggleIncludeSubfolders !Bool
       -- ^ サブフォルダ含むオプションの変更
     | ClearFilters
       -- ^ 検索・タグ・フォルダフィルタの一括解除
+    | TogglePinDocument !DocumentId
+      -- ^ 指定稼働中文書のピン留め状態を切り替える (オンライン軽量 API / オフラインキュー両対応)
+    | DocumentPinToggled !Int !DocumentId !Bool !(Either ApiClientError DocumentSummary)
+      -- ^ @PUT /api/documents/{id}/pin@ の結果受信 (認証セッション世代番号, 文書 ID, 目標状態, 結果)
+    | OfflinePinSourceLoaded !Int !DocumentId !Bool !(Either Text (Maybe CachedDocument))
+      -- ^ オフラインピン切替時の IndexedDB 本文キャッシュ取得結果
+    | DuplicateDocument !DocumentId
+      -- ^ 指定稼働中文書を複製して新規文書として作成する (未保存変更があれば確認ダイアログ)
+    | DuplicateSourceLoaded !Int !DocumentId !(Either ApiClientError Document)
+      -- ^ オンライン複製時の元文書 @GET /api/documents/{id}@ 取得結果
+    | DocumentDuplicated !Int !(Either ApiClientError Document)
+      -- ^ オンライン複製 @POST /api/documents@ の結果受信
+    | OfflineDuplicateSourceLoaded !Int !DocumentId !(Either Text (Maybe CachedDocument))
+      -- ^ オフライン複製時の IndexedDB 本文キャッシュ取得結果
+    | LocalDocumentDuplicated !Int !Document !PendingSyncSave
+      -- ^ オフライン複製ローカル文書の確定結果
     | RequestOpenDocument !DocumentId
       -- ^ 文書を開く要求 (未保存変更があれば確認ダイアログ)
     | DocumentLoaded !Int !DocumentId !(Either ApiClientError Document)
@@ -2398,6 +2464,10 @@ initialClientStateWithBase initBasePath exts =
             , filterState                  = defaultFilterState
             , availableTags                = []
             , availableFolders             = []
+            , folderCountsResponse         = emptyFolderListResponse
+            , collapsedFolders             = Set.empty
+            , pinningDocIds                = Set.empty
+            , duplicatingDocId             = Nothing
             , documentSummaries            = []
             , totalDocuments               = 0
             , serverListOffset             = 0
@@ -2560,6 +2630,10 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , filterState                  = defaultFilterState
     , availableTags                = []
     , availableFolders             = []
+    , folderCountsResponse         = emptyFolderListResponse
+    , collapsedFolders             = Set.empty
+    , pinningDocIds                = Set.empty
+    , duplicatingDocId             = Nothing
     , documentSummaries            = []
     , totalDocuments               = 0
     , serverListOffset             = 0
@@ -3054,7 +3128,7 @@ applyPendingSaveToDocument ps doc = Document
     , format    = ps.format
     , folder    = ps.folder
     , tags      = ps.tags
-    , isPinned  = doc.isPinned
+    , isPinned  = fromMaybe doc.isPinned ps.isPinned
     , revision  = doc.revision
     , createdAt = doc.createdAt
     , updatedAt = doc.updatedAt
@@ -3070,7 +3144,7 @@ documentFromPendingSave ps = Document
     , format    = ps.format
     , folder    = ps.folder
     , tags      = ps.tags
-    , isPinned  = False
+    , isPinned  = fromMaybe False ps.isPinned
     , revision  = ps.baseRevision
     , createdAt = ps.queuedAt
     , updatedAt = ps.queuedAt
@@ -3118,14 +3192,16 @@ touchCachedDoc docId state =
 -- 本文がメモリ上に存在する文書については本文検索も行い、それ以外はメタデータ (タイトル等) 検索で補完する。
 filterOfflineSummariesForState :: UserId -> ClientState -> [DocumentSummary]
 filterOfflineSummariesForState uid state =
-    let bodyMatched :: [DocumentSummary]
-        bodyMatched = filterCachedDocumentsSorted
+    let folderFlt :: FolderFilter
+        folderFlt = filterStateToFolderFilter state.filterState
+
+        bodyMatched :: [DocumentSummary]
+        bodyMatched = filterCachedDocumentsWithFilter
             uid
             state.filterState.status
             state.filterState.searchInput
             state.filterState.selectedTag
-            state.filterState.selectedFolder
-            state.filterState.includeSubfolders
+            folderFlt
             state.filterState.sortOrder
             (Map.elems state.cachedDocuments)
 
@@ -3133,13 +3209,12 @@ filterOfflineSummariesForState uid state =
         summaryOnly = Map.elems (Map.difference state.cachedDocSummaries state.cachedDocuments)
 
         metaMatched :: [DocumentSummary]
-        metaMatched = filterCachedSummariesSorted
+        metaMatched = filterCachedSummariesWithFilter
             uid
             state.filterState.status
             state.filterState.searchInput
             state.filterState.selectedTag
-            state.filterState.selectedFolder
-            state.filterState.includeSubfolders
+            folderFlt
             state.filterState.sortOrder
             summaryOnly
 
@@ -3207,6 +3282,8 @@ shouldGuardUnload state =
         || isJust state.savingDocument
         || isJust state.syncingDocId
         || isJust state.mutatingDocumentId
+        || not (Set.null state.pinningDocIds)
+        || isJust state.duplicatingDocId
         || isJust state.restoringRevisionDoc
         || state.isBulkTrashMutating
         || state.isImportingDocument
@@ -3243,7 +3320,7 @@ activeDetailFilterCount flt =
     folderCount + tagCount + sortCount
   where
     folderCount :: Int
-    folderCount = if isJust flt.selectedFolder then 1 else 0
+    folderCount = if flt.folderSelection /= FolderSelectAll then 1 else 0
 
     tagCount :: Int
     tagCount = if isJust flt.selectedTag then 1 else 0
@@ -3262,15 +3339,10 @@ isMobileBottomToolbarActive state =
 buildListQueryFromFilter :: FilterState -> Either ValidationError DocumentListQuery
 buildListQueryFromFilter flt = do
     mSearch <- mkSearchQuery flt.searchInput
-    let resolvedFolderFilter :: FolderFilter
-        resolvedFolderFilter = maybe
-            FolderFilterAll
-            (\ fp -> FolderFilterPath fp flt.includeSubfolders)
-            flt.selectedFolder
     Right defaultDocumentListQuery
         { status       = flt.status
         , tag          = flt.selectedTag
-        , folderFilter = resolvedFolderFilter
+        , folderFilter = filterStateToFolderFilter flt
         , search       = mSearch
         , sort         = flt.sortOrder
         }
@@ -3280,7 +3352,7 @@ hasActiveFilters :: FilterState -> Bool
 hasActiveFilters flt =
     not (Txt.null (Txt.strip flt.searchInput))
         || isJust flt.selectedTag
-        || isJust flt.selectedFolder
+        || flt.folderSelection /= FolderSelectAll
 
 -- | 文書オープン時に CodeMirror 6 エディタへ自動フォーカスしてよいかを純粋に判定する。
 -- PC 広幅・非粗ポインタかつ編集可能な通常執筆状態のみ 'True' とし、
@@ -3469,17 +3541,26 @@ isAppCommandDisabled state appCmdId =
                 || isJust state.mutatingDocumentId
                 || isJust state.restoringRevisionDoc
         isCreatingOrImporting :: Bool
-        isCreatingOrImporting = state.isCreatingDocument || state.isImportingDocument
+        isCreatingOrImporting =
+            state.isCreatingDocument
+                || state.isImportingDocument
+                || isJust state.duplicatingDocId
         isOffline :: Bool
         isOffline = state.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
         isLocalDoc :: Bool
         isLocalDoc = maybe False (isLocalDocumentId . (.id)) state.selectedDocument
+        isPinningSelected :: Bool
+        isPinningSelected = maybe False (\ d -> Set.member d.id state.pinningDocIds) state.selectedDocument
+        isSyncingSelected :: Bool
+        isSyncingSelected = maybe False (\ d -> state.syncingDocId == Just d.id) state.selectedDocument
         sidePanelOpen :: Bool
         sidePanelOpen = state.revisionHistory.isHistoryOpen || state.extensionsPanelOpen
     in  case appCmdId of
             AppCmdOpenQuickSwitcher     -> not isAuthed || hasBlockingModalOpen state
             AppCmdNewDocument           -> not isAuthed || isCreatingOrImporting
             AppCmdSaveDocument          -> not hasDoc || readOnly || isBusy
+            AppCmdTogglePinDocument     -> not hasDoc || readOnly || isBusy || isPinningSelected || state.isBulkTrashMutating || isSyncingSelected
+            AppCmdDuplicateDocument     -> not hasDoc || readOnly || isBusy || isCreatingOrImporting || state.isBulkTrashMutating
             AppCmdMoveToTrash           -> not hasDoc || readOnly || isBusy || (isOffline && not isLocalDoc)
             AppCmdExportOriginal        -> not hasDoc
             AppCmdOpenExportModal       -> not hasDoc
@@ -3606,6 +3687,10 @@ buildPaletteCommands msgs state =
                 ["new", "create", "doc", "新規", "作成"] Nothing
             , mkApp AppCmdSaveDocument PalCatDocument pUi.catDocument pUi.cmdSaveDocument pUi.cmdSaveDocumentDesc
                 ["save", "保存"] (Just ScSave)
+            , mkApp AppCmdTogglePinDocument PalCatDocument pUi.catDocument pUi.cmdTogglePinDocument pUi.cmdTogglePinDocumentDesc
+                ["pin", "unpin", "favorite", "star", "ピン", "ピン留め", "固定", "お気に入り"] Nothing
+            , mkApp AppCmdDuplicateDocument PalCatDocument pUi.catDocument pUi.cmdDuplicateDocument pUi.cmdDuplicateDocumentDesc
+                ["duplicate", "copy", "clone", "複製", "コピー"] Nothing
             , mkApp AppCmdMoveToTrash PalCatDocument pUi.catDocument pUi.cmdMoveToTrash pUi.cmdMoveToTrashDesc
                 ["trash", "delete", "remove", "ゴミ箱", "削除"] Nothing
             , mkApp AppCmdExportOriginal PalCatDocument pUi.catDocument pUi.cmdExportOriginal pUi.cmdExportOriginalDesc
@@ -4020,14 +4105,16 @@ applyDocumentsResult msgs reqSeq result state
                                 , Set.member docId localPendingIds
                                 ]
 
+                            folderFlt :: FolderFilter
+                            folderFlt = filterStateToFolderFilter state.filterState
+
                             localBodyMatched :: [DocumentSummary]
-                            localBodyMatched = filterCachedDocumentsSorted
+                            localBodyMatched = filterCachedDocumentsWithFilter
                                 uid
                                 state.filterState.status
                                 state.filterState.searchInput
                                 state.filterState.selectedTag
-                                state.filterState.selectedFolder
-                                state.filterState.includeSubfolders
+                                folderFlt
                                 state.filterState.sortOrder
                                 localCachedDocs
 
@@ -4039,13 +4126,12 @@ applyDocumentsResult msgs reqSeq result state
                                 ]
 
                             localMetaMatched :: [DocumentSummary]
-                            localMetaMatched = filterCachedSummariesSorted
+                            localMetaMatched = filterCachedSummariesWithFilter
                                 uid
                                 state.filterState.status
                                 state.filterState.searchInput
                                 state.filterState.selectedTag
-                                state.filterState.selectedFolder
-                                state.filterState.includeSubfolders
+                                folderFlt
                                 state.filterState.sortOrder
                                 localSummaryOnly
 
@@ -4081,7 +4167,9 @@ applyDocumentsResult msgs reqSeq result state
                 let cachedSummaries :: [DocumentSummary]
                     cachedSummaries = filterOfflineSummariesForState uid state
 
-                    (cachedTags, cachedFolders) = collectCachedTagsAndFolders uid state.cachedDocSummaries
+                    (cachedTags, _) = collectCachedTagsAndFolders uid state.cachedDocSummaries
+                    cachedFolderRes :: FolderListResponse
+                    cachedFolderRes = collectFolderListFromSummaries uid state.filterState.status state.cachedDocSummaries
 
                     nextError :: Maybe Text
                     nextError = case state.connectionStatus of
@@ -4094,7 +4182,8 @@ applyDocumentsResult msgs reqSeq result state
                         , totalDocuments         = length cachedSummaries
                         , serverListOffset       = 0
                         , availableTags          = if null state.availableTags then cachedTags else state.availableTags
-                        , availableFolders       = if null state.availableFolders then cachedFolders else state.availableFolders
+                        , availableFolders       = if null state.availableFolders then cachedFolderRes.folders else state.availableFolders
+                        , folderCountsResponse   = if state.folderCountsResponse.totalCount == 0 && cachedFolderRes.totalCount > 0 then cachedFolderRes else state.folderCountsResponse
                         , isLoadingDocuments     = False
                         , isLoadingMoreDocuments = False
                         , isServingOfflineCache  = True
@@ -4158,10 +4247,13 @@ applyTagsResult :: Either ApiClientError TagListResponse -> ClientState -> Clien
 applyTagsResult (Right res) state = state { availableTags = res.tags }
 applyTagsResult (Left _)    state = state
 
--- | フォルダ一覧応答を反映する。失敗時は一覧表示を阻害しないよう既存フォルダを維持する。
+-- | フォルダ一覧応答を反映する。失敗時は一覧表示を阻害しないよう既存フォルダおよび件数を維持する。
 applyFoldersResult :: Either ApiClientError FolderListResponse -> ClientState -> ClientState
-applyFoldersResult (Right res) state = state { availableFolders = res.folders }
-applyFoldersResult (Left _)    state = state
+applyFoldersResult (Right res) state = state
+    { availableFolders     = res.folders
+    , folderCountsResponse = res
+    }
+applyFoldersResult (Left _) state = state
 
 -- | IndexedDB ドラフト一覧読み込み結果をクライアント状態へ純粋に反映する。
 -- マルチユーザー分離を保証するため、現在認証済みユーザー ('currentUserId') と 'ownerId' が
@@ -4265,14 +4357,17 @@ applyOfflineStoreLoaded eCached ePending eConflicts state = case currentUserId s
                     || state.networkStatus == NetworkOffline
                     || isNothing (currentAuthSession state)
 
-            (cachedTags, cachedFolders) = collectCachedTagsAndFolders uid nextSummaries
+            (cachedTags, _) = collectCachedTagsAndFolders uid nextSummaries
+            cachedFolderRes :: FolderListResponse
+            cachedFolderRes = collectFolderListFromSummaries uid state.filterState.status nextSummaries
         in  state
-                { cachedDocuments    = Map.union state.cachedDocuments loadedCached
-                , cachedDocSummaries = nextSummaries
-                , availableTags      = if useCachedFacets || null state.availableTags then cachedTags else state.availableTags
-                , availableFolders   = if useCachedFacets || null state.availableFolders then cachedFolders else state.availableFolders
-                , pendingSaves       = mergeLoadedPendingSaves state.pendingSaves loadedPending
-                , syncConflicts      = Map.union state.syncConflicts loadedConflicts
+                { cachedDocuments      = Map.union state.cachedDocuments loadedCached
+                , cachedDocSummaries   = nextSummaries
+                , availableTags        = if useCachedFacets || null state.availableTags then cachedTags else state.availableTags
+                , availableFolders     = if useCachedFacets || null state.availableFolders then cachedFolderRes.folders else state.availableFolders
+                , folderCountsResponse = if useCachedFacets || state.folderCountsResponse.totalCount == 0 then cachedFolderRes else state.folderCountsResponse
+                , pendingSaves         = mergeLoadedPendingSaves state.pendingSaves loadedPending
+                , syncConflicts        = Map.union state.syncConflicts loadedConflicts
                 }
 
 -- | 起動時の軽量キャッシュメタデータ・未同期保存キュー・競合退避レコードの読み込み結果を状態へ反映する。
@@ -4310,13 +4405,16 @@ applyOfflineSummariesLoaded eSummaries ePending eConflicts state = case currentU
                     || state.networkStatus == NetworkOffline
                     || isNothing (currentAuthSession state)
 
-            (cachedTags, cachedFolders) = collectCachedTagsAndFolders uid nextSummaries
+            (cachedTags, _) = collectCachedTagsAndFolders uid nextSummaries
+            cachedFolderRes :: FolderListResponse
+            cachedFolderRes = collectFolderListFromSummaries uid state.filterState.status nextSummaries
         in  state
-                { cachedDocSummaries = nextSummaries
-                , availableTags      = if useCachedFacets || null state.availableTags then cachedTags else state.availableTags
-                , availableFolders   = if useCachedFacets || null state.availableFolders then cachedFolders else state.availableFolders
-                , pendingSaves       = mergeLoadedPendingSaves state.pendingSaves loadedPending
-                , syncConflicts      = Map.union state.syncConflicts loadedConflicts
+                { cachedDocSummaries   = nextSummaries
+                , availableTags        = if useCachedFacets || null state.availableTags then cachedTags else state.availableTags
+                , availableFolders     = if useCachedFacets || null state.availableFolders then cachedFolderRes.folders else state.availableFolders
+                , folderCountsResponse = if useCachedFacets || state.folderCountsResponse.totalCount == 0 then cachedFolderRes else state.folderCountsResponse
+                , pendingSaves         = mergeLoadedPendingSaves state.pendingSaves loadedPending
+                , syncConflicts        = Map.union state.syncConflicts loadedConflicts
                 }
 
 -- | ブラウザのオンライン / オフライン状態変化を状態へ純粋に反映する。
@@ -4666,6 +4764,121 @@ applyDocumentSaved msgs savedId result state = case state.savingDocument of
                     }
     _ -> state
 
+-- | ピン留め状態のみを置き換えた新しい 'Document' を返す。
+setDocPinned :: Bool -> Document -> Document
+setDocPinned nextPinned doc = Document
+    { id        = doc.id
+    , title     = doc.title
+    , body      = doc.body
+    , format    = doc.format
+    , folder    = doc.folder
+    , tags      = doc.tags
+    , isPinned  = nextPinned
+    , revision  = doc.revision
+    , createdAt = doc.createdAt
+    , updatedAt = doc.updatedAt
+    , deletedAt = doc.deletedAt
+    }
+
+-- | ピン留め状態のみを置き換えた新しい 'DocumentSummary' を返す。
+setSummaryPinned :: Bool -> DocumentSummary -> DocumentSummary
+setSummaryPinned nextPinned summary = DocumentSummary
+    { id        = summary.id
+    , title     = summary.title
+    , format    = summary.format
+    , folder    = summary.folder
+    , tags      = summary.tags
+    , isPinned  = nextPinned
+    , revision  = summary.revision
+    , createdAt = summary.createdAt
+    , updatedAt = summary.updatedAt
+    , deletedAt = summary.deletedAt
+    }
+
+-- | 指定文書のピン留め状態を一覧・選択文書・キャッシュへ一貫反映し、現在のソート順（ピン優先）で再整列する。
+-- 編集中ドラフトやダーティ状態は一切変更しない。
+applyPinFlagToState :: DocumentId -> Bool -> ClientState -> ClientState
+applyPinFlagToState targetId nextPinned state =
+    let nextSummaries :: [DocumentSummary]
+        nextSummaries =
+            if any (\ item -> item.id == targetId) state.documentSummaries
+                then sortDocumentSummaries state.filterState.sortOrder
+                    (map (\ item -> if item.id == targetId then setSummaryPinned nextPinned item else item) state.documentSummaries)
+                else state.documentSummaries
+
+        nextSelected :: Maybe Document
+        nextSelected = case state.selectedDocument of
+            Just sel | sel.id == targetId -> Just (setDocPinned nextPinned sel)
+            other                         -> other
+
+        nextCachedDocs :: Map DocumentId CachedDocument
+        nextCachedDocs = Map.adjust (\ cd -> cd { document = setDocPinned nextPinned cd.document }) targetId state.cachedDocuments
+
+        nextCachedSummaries :: Map DocumentId CachedDocumentSummary
+        nextCachedSummaries = Map.adjust (\ cs -> CachedDocumentSummary cs.ownerId (setSummaryPinned nextPinned cs.summary) cs.cachedAt) targetId state.cachedDocSummaries
+    in  state
+            { documentSummaries  = nextSummaries
+            , selectedDocument   = nextSelected
+            , cachedDocuments    = nextCachedDocs
+            , cachedDocSummaries = nextCachedSummaries
+            }
+
+-- | 軽量ピン留め切替 (@PUT /api/documents/{id}/pin@) の応答をクライアント状態へ反映する。
+-- 編集中のドラフトやリビジョン番号・@updated_at@ を壊さず一覧をピン留め優先で即座に再整列する。
+applyDocumentPinned ::
+       UiMessages
+    -> DocumentId
+    -> Either ApiClientError DocumentSummary
+    -> ClientState
+    -> ClientState
+applyDocumentPinned msgs targetId result state = case result of
+    Right updatedSummary ->
+        let nextPin :: Bool
+            nextPin = updatedSummary.isPinned
+
+            noticeMsg :: Text
+            noticeMsg =
+                if nextPin
+                    then msgs.organizeUi.noticeDocumentPinned
+                    else msgs.organizeUi.noticeDocumentUnpinned
+
+            -- サーバ側ピン留めが確定したため、同文書の未同期編集キューに残っていた旧ピン指定をクリアして巻き戻りを防ぐ
+            nextPending :: Map DocumentId PendingSyncSave
+            nextPending = Map.adjust
+                (\ ps -> PendingSyncSave
+                    { docId         = ps.docId
+                    , ownerId       = ps.ownerId
+                    , title         = ps.title
+                    , body          = ps.body
+                    , format        = ps.format
+                    , folder        = ps.folder
+                    , tags          = ps.tags
+                    , isPinned      = Nothing
+                    , baseRevision  = ps.baseRevision
+                    , baseUpdatedAt = ps.baseUpdatedAt
+                    , baseMetadata  = fmap (\ bm -> BaseMetadataSnapshot bm.folder bm.tags (Just nextPin)) ps.baseMetadata
+                    , isLocalCreate = ps.isLocalCreate
+                    , queuedAt      = ps.queuedAt
+                    }
+                )
+                targetId
+                state.pendingSaves
+
+            updated :: ClientState
+            updated = (applyPinFlagToState targetId nextPin state)
+                { pinningDocIds    = Set.delete targetId state.pinningDocIds
+                , pendingSaves     = nextPending
+                , connectionStatus = ConnOnline
+                , networkStatus    = NetworkOnline
+                , lastError        = Nothing
+                }
+        in  setAutoDismissNotice noticeMsg updated
+    Left err ->
+        state
+            { pinningDocIds = Set.delete targetId state.pinningDocIds
+            , lastError     = Just (formatApiClientError msgs err)
+            }
+
 -- | 論理削除 (ゴミ箱移動) の応答をクライアント状態へ反映する。
 applyDocumentSoftDeleted ::
        UiMessages
@@ -4681,8 +4894,8 @@ applyDocumentSoftDeleted msgs targetId result state = case result of
             nextSummaries :: [DocumentSummary]
             nextSummaries = case state.filterState.status of
                 StatusActive  -> remaining
-                StatusTrashed -> toDocumentSummary doc : remaining
-                StatusAll     -> toDocumentSummary doc : remaining
+                StatusTrashed -> sortDocumentSummaries state.filterState.sortOrder (toDocumentSummary doc : remaining)
+                StatusAll     -> sortDocumentSummaries state.filterState.sortOrder (toDocumentSummary doc : remaining)
 
             removedCount :: Int
             removedCount = length state.documentSummaries - length remaining
@@ -4742,8 +4955,8 @@ applyDocumentRestored msgs targetId result state = case result of
             nextSummaries :: [DocumentSummary]
             nextSummaries = case state.filterState.status of
                 StatusTrashed -> remaining
-                StatusActive  -> toDocumentSummary doc : remaining
-                StatusAll     -> toDocumentSummary doc : remaining
+                StatusActive  -> sortDocumentSummaries state.filterState.sortOrder (toDocumentSummary doc : remaining)
+                StatusAll     -> sortDocumentSummaries state.filterState.sortOrder (toDocumentSummary doc : remaining)
 
             removedCount :: Int
             removedCount = length state.documentSummaries - length remaining
@@ -4983,7 +5196,7 @@ applyRevisionRestored msgs targetId result state
                     StatusTrashed -> state.documentSummaries
                     _             ->
                         if any (\ item -> item.id == doc.id) state.documentSummaries
-                            then summary : filter (\ item -> item.id /= doc.id) state.documentSummaries
+                            then sortDocumentSummaries state.filterState.sortOrder (summary : filter (\ item -> item.id /= doc.id) state.documentSummaries)
                             else state.documentSummaries
 
                 isSameSelected :: Bool
@@ -5249,6 +5462,7 @@ requiresPendingBodyFlush action = case action of
     ConfirmSaveAndNavigate               -> True
     RequestOpenDocument{}                -> True
     RequestCreateDocument                -> True
+    DuplicateDocument{}                  -> True
     RequestStatusFilter{}                -> True
     ReturnToList                         -> True
     RequestImportDocument                -> True
@@ -5555,6 +5769,8 @@ shouldCloseOverflowMenus action = case action of
     ExportCurrentDocument    -> True
     OpenExportModal          -> True
     SoftDeleteDocument{}     -> True
+    TogglePinDocument{}      -> True
+    DuplicateDocument{}      -> True
     RequestPermanentDelete{} -> True
     RefreshAll             -> True
     RequestImportDocument  -> True
@@ -6584,8 +6800,7 @@ updateClientCore env action = case action of
                             then triggerSyncNext
                             else do
                                 reloadDocumentsForCurrentFilter
-                                withAuthedApi (fmap (TagsLoaded stAfter.authSessionSeq) . listTags)
-                                withAuthedApi (fmap (FoldersLoaded stAfter.authSessionSeq) . listFolders)
+                                reloadTagsAndFolders
                                 refreshSelectedDocumentIfClean
                     | otherwise -> do
                         flushSelectedCursorPosition
@@ -6807,9 +7022,11 @@ updateClientCore env action = case action of
     TagsLoaded seqNo eTags ->
         guardAuthResponse seqNo eTags $
             modify (applyTagsResult eTags)
-    FoldersLoaded seqNo eFolders ->
-        guardAuthResponse seqNo eFolders $
-            modify (applyFoldersResult eFolders)
+    FoldersLoaded seqNo fetchedStatus eFolders ->
+        guardAuthResponse seqNo eFolders $ do
+            st <- get
+            when (fetchedStatus == st.filterState.status) $
+                modify (applyFoldersResult eFolders)
     RequestStatusFilter nextStatus -> do
         st <- get
         if isNothing (currentUserProfile st) || st.filterState.status == nextStatus
@@ -6831,9 +7048,11 @@ updateClientCore env action = case action of
     SelectFilterTag mTag -> do
         modify (\ st -> st { filterState = st.filterState { selectedTag = mTag } })
         reloadDocumentsForCurrentFilter
-    SelectFilterFolder mFolder -> do
-        modify (\ st -> st { filterState = st.filterState { selectedFolder = mFolder } })
+    SelectFilterFolder nextSel -> do
+        modify (\ st -> st { filterState = st.filterState { folderSelection = nextSel } })
         reloadDocumentsForCurrentFilter
+    ToggleFolderTreeExpand fp ->
+        modify (\ st -> st { collapsedFolders = toggleCollapsedFolder fp st.collapsedFolders })
     ToggleIncludeSubfolders inc -> do
         modify (\ st -> st { filterState = setFilterIncludeSubfolders inc st.filterState })
         reloadDocumentsForCurrentFilter
@@ -6845,6 +7064,228 @@ updateClientCore env action = case action of
             , lastError   = Nothing
             }
         reloadDocumentsForCurrentFilter
+    TogglePinDocument docId -> do
+        st <- get
+        case currentUserId st of
+            Nothing -> pure ()
+            Just uid
+                | Set.member docId st.pinningDocIds
+                    || fmap fst st.savingDocument == Just docId
+                    || st.restoringRevisionDoc == Just docId
+                    || isJust st.mutatingDocumentId
+                    || st.isBulkTrashMutating
+                    || st.syncingDocId == Just docId -> pure ()
+                | otherwise ->
+                    case resolvePinTargetState docId st of
+                        Nothing -> pure ()
+                        Just (_, True) -> pure () -- ゴミ箱内文書はピン留め不可
+                        Just (currentPinned, False) -> do
+                            let nextPinned :: Bool
+                                nextPinned = not currentPinned
+                            case currentAuthSession st of
+                                Just session
+                                    | st.networkStatus == NetworkOnline && not (isLocalDocumentId docId) -> do
+                                        modify $ \ s -> s
+                                            { pinningDocIds = Set.insert docId s.pinningDocIds
+                                            , lastError     = Nothing
+                                            }
+                                        withAuthedApi (\ api -> DocumentPinToggled st.authSessionSeq docId nextPinned <$> setDocumentPinned api session.csrfToken docId nextPinned)
+                                _ ->
+                                    applyOfflinePinToggle uid docId nextPinned
+    DocumentPinToggled seqNo docId nextPinned eSummary ->
+        guardAuthResponse seqNo eSummary $ do
+            stBefore <- get
+            case eSummary of
+                Right updatedSummary -> do
+                    modify (applyDocumentPinned env.messages docId (Right updatedSummary))
+                    stAfter <- get
+                    for_ (currentUserId stAfter) $ \ uid -> do
+                        io_ (env.offlineStore.broadcastTabEvent (TabDocPinned uid docId updatedSummary.isPinned))
+                        case Map.lookup docId stAfter.cachedDocuments of
+                            Just cd ->
+                                io_ $ do
+                                    now <- env.getCurrentUtcTime
+                                    _ <- env.offlineStore.putCachedDocument (CachedDocument cd.ownerId cd.document now)
+                                    pure ()
+                            Nothing
+                                | Map.member docId stAfter.cachedDocSummaries ->
+                                    io_ $ do
+                                        eDisk <- env.offlineStore.getCachedDocument uid docId
+                                        case eDisk of
+                                            Right (Just diskCd) | diskCd.ownerId == uid -> do
+                                                now <- env.getCurrentUtcTime
+                                                _ <- env.offlineStore.putCachedDocument
+                                                    (CachedDocument uid (setDocPinned updatedSummary.isPinned diskCd.document) now)
+                                                pure ()
+                                            _ -> pure ()
+                                | otherwise -> pure ()
+                        for_ (Map.lookup docId stAfter.pendingSaves) $ \ ps ->
+                            io_ $ do
+                                eWrite <- env.offlineStore.putPendingSave ps
+                                when (isRight eWrite) (env.offlineStore.broadcastTabEvent (TabPendingUpdated uid))
+                Left err | isNetworkError err, Just uid <- currentUserId stBefore -> do
+                    modify $ \ s -> s
+                        { pinningDocIds = Set.delete docId s.pinningDocIds
+                        , networkStatus = NetworkOffline
+                        }
+                    applyOfflinePinToggle uid docId nextPinned
+                Left err ->
+                    modify (applyDocumentPinned env.messages docId (Left err))
+    OfflinePinSourceLoaded seqNo docId nextPinned eCached -> do
+        st <- get
+        when (seqNo == st.authSessionSeq) $ do
+            modify (\ s -> s { pinningDocIds = Set.delete docId s.pinningDocIds })
+            case (currentUserId st, eCached) of
+                (Just uid, Right (Just cd))
+                    | cd.ownerId == uid && not (isTrashed cd.document) ->
+                        persistOfflinePinToggle uid cd.document nextPinned
+                _ ->
+                    modify (\ s -> s { lastError = Just env.messages.organizeUi.errOfflinePinNotCached })
+    DuplicateDocument docId -> do
+        st <- get
+        if isNothing (currentUserProfile st)
+            || st.isCreatingDocument
+            || st.isImportingDocument
+            || isJust st.duplicatingDocId
+            || isJust st.savingDocument
+            || isJust st.restoringRevisionDoc
+            || isJust st.mutatingDocumentId
+            || st.isBulkTrashMutating
+            then pure ()
+            else case resolvePinTargetState docId st of
+                Just (_, True) -> pure () -- ゴミ箱内文書は複製不可
+                _ ->
+                    if isCurrentDocumentDirty st
+                        then modify (\ s -> s { pendingNavigation = Just (NavDuplicateDocument docId) })
+                        else executeNavigation (NavDuplicateDocument docId)
+    DuplicateSourceLoaded seqNo docId eDoc ->
+        guardAuthResponse seqNo eDoc $ do
+            st <- get
+            when (st.duplicatingDocId == Just docId) $ case (currentAuthSession st, eDoc) of
+                (Just session, Right sourceDoc) | not (isTrashed sourceDoc) ->
+                    let effectiveSource :: Document
+                        effectiveSource = case Map.lookup docId st.pendingSaves of
+                            Just ps | Just ps.ownerId == currentUserId st -> overlayPendingSaveOnDocument ps sourceDoc
+                            _                                             -> sourceDoc
+                    in  case buildDuplicateDocumentRequest env.messages.organizeUi.duplicateUntitledLabel env.messages.organizeUi.duplicateTitleSuffix effectiveSource of
+                        Left vErr ->
+                            modify $ \ s -> s
+                                { duplicatingDocId = Nothing
+                                , lastError        = Just (formatValidationError env.messages vErr)
+                                }
+                        Right createReq ->
+                            withAuthedApi (\ api -> DocumentDuplicated seqNo <$> createDocument api session.csrfToken createReq)
+                (_, Right _) ->
+                    modify (\ s -> s { duplicatingDocId = Nothing })
+                (_, Left err)
+                    | isNetworkError err, Just uid <- currentUserId st -> do
+                        modify (\ s -> s { networkStatus = NetworkOffline })
+                        duplicateDocumentOffline uid docId
+                    | otherwise ->
+                        modify $ \ s -> s
+                            { duplicatingDocId = Nothing
+                            , lastError        = Just (formatApiClientError env.messages err)
+                            }
+    DocumentDuplicated seqNo eDoc ->
+        guardAuthResponse seqNo eDoc $ do
+            stBefore <- get
+            case eDoc of
+                Right doc -> do
+                    let shouldReloadList :: Bool
+                        shouldReloadList = stBefore.filterState.status == StatusTrashed
+                    modify $ \ s ->
+                        let base :: ClientState
+                            base = (applyDocumentCreated env.messages (Right doc) s)
+                                { duplicatingDocId             = Nothing
+                                , pendingListReloadAfterCreate = False
+                                , pendingDeepLinkDocId         = Nothing
+                                }
+                            nextState :: ClientState
+                            nextState = if shouldReloadList then base { filterState = defaultFilterState } else base
+                        in  setAutoDismissNotice env.messages.organizeUi.noticeDocumentDuplicated nextState
+                    syncEditorFromCurrentState False
+                    cacheDocumentLocally doc
+                    syncBrowserUrl HistoryPush (RouteDocument doc.id)
+                    when shouldReloadList reloadDocumentsForCurrentFilter
+                    reloadTagsAndFolders
+                    for_ (currentUserId stBefore) $ \ uid ->
+                        io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing doc.id doc.revision))
+                    io_ (env.sendEditorCmd CmdFocus)
+                Left err
+                    | isNetworkError err, Just uid <- currentUserId stBefore, Just srcId <- stBefore.duplicatingDocId -> do
+                        modify (\ s -> s { networkStatus = NetworkOffline })
+                        duplicateDocumentOffline uid srcId
+                    | otherwise ->
+                        modify $ \ s -> s
+                            { duplicatingDocId = Nothing
+                            , lastError        = Just (formatApiClientError env.messages err)
+                            }
+    OfflineDuplicateSourceLoaded seqNo docId eCached -> do
+        st <- get
+        when (seqNo == st.authSessionSeq && st.duplicatingDocId == Just docId) $
+            case (currentUserId st, eCached) of
+                (Just uid, Right (Just cd))
+                    | cd.ownerId == uid && not (isTrashed cd.document) ->
+                        let effectiveDoc :: Document
+                            effectiveDoc = case Map.lookup docId st.pendingSaves of
+                                Just ps | ps.ownerId == uid -> overlayPendingSaveOnDocument ps cd.document
+                                _                           -> cd.document
+                        in  createLocalDuplicateFromDoc uid effectiveDoc
+                _ ->
+                    modify $ \ s -> s
+                        { duplicatingDocId = Nothing
+                        , lastError        = Just env.messages.organizeUi.errOfflineDuplicateNotCached
+                        }
+    LocalDocumentDuplicated seqNo localDoc pendingItem -> do
+        stBefore <- get
+        when (seqNo == stBefore.authSessionSeq && isJust (currentUserProfile stBefore)) $ do
+            let fromTrash :: Bool
+                fromTrash = stBefore.filterState.status == StatusTrashed
+
+                cachedRec :: CachedDocument
+                cachedRec = CachedDocument
+                    { ownerId  = pendingItem.ownerId
+                    , document = localDoc
+                    , cachedAt = pendingItem.queuedAt
+                    }
+            modify $ \ s ->
+                let base :: ClientState
+                    base = setAutoDismissNotice env.messages.organizeUi.noticeDuplicatedOffline $ insertCachedDocWithLru cachedRec $
+                        (applyDocumentCreated env.messages (Right localDoc) s)
+                            { duplicatingDocId             = Nothing
+                            , pendingListReloadAfterCreate = False
+                            , pendingDeepLinkDocId         = Nothing
+                            , filterState                  = if fromTrash then defaultFilterState else s.filterState
+                            , pendingSaves                 = enqueuePendingSave pendingItem s.pendingSaves
+                            , pendingOfflineWrites         = s.pendingOfflineWrites + 1
+                            }
+                    cachedFolderRes :: FolderListResponse
+                    cachedFolderRes = collectFolderListFromSummaries pendingItem.ownerId base.filterState.status base.cachedDocSummaries
+                    withCounts :: ClientState
+                    withCounts = base
+                        { availableFolders     = cachedFolderRes.folders
+                        , folderCountsResponse = cachedFolderRes
+                        }
+                in  if fromTrash
+                        then
+                            let activeSummaries :: [DocumentSummary]
+                                activeSummaries = filterOfflineSummariesForState pendingItem.ownerId withCounts
+                            in  withCounts
+                                    { documentSummaries     = activeSummaries
+                                    , totalDocuments        = length activeSummaries
+                                    , isServingOfflineCache = True
+                                    }
+                        else withCounts
+            io $ do
+                eCache <- env.offlineStore.putCachedDocument cachedRec
+                eWrite <- env.offlineStore.putPendingSave pendingItem
+                when (isRight eWrite) (env.offlineStore.broadcastTabEvent (TabPendingUpdated pendingItem.ownerId))
+                let combined :: Either Text ()
+                    combined = eWrite >> eCache
+                pure (OfflineWriteChecked seqNo (Just localDoc.id) combined)
+            syncBrowserUrl HistoryPush (RouteDocument localDoc.id)
+            syncEditorFromCurrentState False
+            io_ (env.sendEditorCmd CmdFocus)
     RequestOpenDocument docId -> do
         st <- get
         if isNothing (currentUserProfile st)
@@ -6904,6 +7345,7 @@ updateClientCore env action = case action of
                                                 curDoc.title /= doc.title
                                                     || curDoc.folder /= doc.folder
                                                     || curDoc.tags /= doc.tags
+                                                    || curDoc.isPinned /= doc.isPinned
                                                     || curDoc.revision /= doc.revision
                                                     || curDoc.updatedAt /= doc.updatedAt
 
@@ -7125,7 +7567,7 @@ updateClientCore env action = case action of
                             else syncEditorFromCurrentState False
     RequestCreateDocument -> do
         st <- get
-        if isNothing (currentUserProfile st) || st.isCreatingDocument || st.isImportingDocument
+        if isNothing (currentUserProfile st) || st.isCreatingDocument || st.isImportingDocument || isJust st.duplicatingDocId
             then pure ()
             else if isCurrentDocumentDirty st
                 then modify (\ s -> s { pendingNavigation = Just NavCreateDocument })
@@ -7159,8 +7601,7 @@ updateClientCore env action = case action of
                             cacheDocumentLocally doc
                             syncBrowserUrl HistoryPush (RouteDocument doc.id)
                             when shouldReloadList reloadDocumentsForCurrentFilter
-                            withAuthedApi (fmap (TagsLoaded seqNo) . listTags)
-                            withAuthedApi (fmap (FoldersLoaded seqNo) . listFolders)
+                            reloadTagsAndFolders
                             io_ (env.sendEditorCmd CmdFocus)
                         Left _ -> pure ()
     LocalDocumentCreated seqNo localDoc pendingItem -> do
@@ -7185,16 +7626,23 @@ updateClientCore env action = case action of
                             , pendingSaves                 = enqueuePendingSave pendingItem s.pendingSaves
                             , pendingOfflineWrites         = s.pendingOfflineWrites + 1
                             }
+                    cachedFolderRes :: FolderListResponse
+                    cachedFolderRes = collectFolderListFromSummaries pendingItem.ownerId base.filterState.status base.cachedDocSummaries
+                    withCounts :: ClientState
+                    withCounts = base
+                        { availableFolders     = cachedFolderRes.folders
+                        , folderCountsResponse = cachedFolderRes
+                        }
                 in  if fromTrash
                         then
                             let activeSummaries :: [DocumentSummary]
-                                activeSummaries = filterOfflineSummariesForState pendingItem.ownerId base
-                            in  base
+                                activeSummaries = filterOfflineSummariesForState pendingItem.ownerId withCounts
+                            in  withCounts
                                     { documentSummaries     = activeSummaries
                                     , totalDocuments        = length activeSummaries
                                     , isServingOfflineCache = True
                                     }
-                        else base
+                        else withCounts
             io $ do
                 eCache <- env.offlineStore.putCachedDocument cachedRec
                 eWrite <- env.offlineStore.putPendingSave pendingItem
@@ -7565,8 +8013,7 @@ updateClientCore env action = case action of
                                 io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid (if idChanged then Just docId else Nothing) doc.id doc.revision))
                             when (stAfter.revisionHistory.isHistoryOpen && stAfter.revisionHistory.documentId == Just doc.id) $
                                 loadRevisionListForDocument doc.id False
-                            withAuthedApi (fmap (TagsLoaded seqNo) . listTags)
-                            withAuthedApi (fmap (FoldersLoaded seqNo) . listFolders)
+                            reloadTagsAndFolders
                             case (stBefore.savingDocument, stBefore.pendingNavAfterSave) of
                                 (Just (inFlightId, _), Just (navDocId, nav))
                                     | inFlightId == docId && navDocId == docId -> do
@@ -7576,6 +8023,9 @@ updateClientCore env action = case action of
                                                 -- 非同期保存後はブラウザのユーザージェスチャ期限切れで input.click() が
                                                 -- ブロックされ得るため、保存完了を通知して再押下を案内する。
                                                 modify (setStickyNotice env.messages.noticeSavedRetryImport)
+                                            NavDuplicateDocument targetId
+                                                | idChanged && targetId == docId ->
+                                                    executeNavigation (NavDuplicateDocument doc.id)
                                             _ -> executeNavigation nav
                                 (_, Just (navDocId, _))
                                     | navDocId == docId ->
@@ -8023,8 +8473,7 @@ updateClientCore env action = case action of
                     when wasSelected $ do
                         resetEditorForDocumentLeave
                         syncBrowserUrl HistoryReplace RouteHome
-                    withAuthedApi (fmap (TagsLoaded seqNo) . listTags)
-                    withAuthedApi (fmap (FoldersLoaded seqNo) . listFolders)
+                    reloadTagsAndFolders
                 Left _ -> pure ()
     RestoreDocument docId -> do
         st <- get
@@ -8050,8 +8499,7 @@ updateClientCore env action = case action of
                     stAfter <- get
                     for_ (currentUserId stAfter) $ \ uid ->
                         io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing doc.id doc.revision))
-                    withAuthedApi (fmap (TagsLoaded seqNo) . listTags)
-                    withAuthedApi (fmap (FoldersLoaded seqNo) . listFolders)
+                    reloadTagsAndFolders
                 Left _ -> pure ()
     RequestPermanentDelete docId -> do
         st <- get
@@ -8113,6 +8561,7 @@ updateClientCore env action = case action of
                     when wasSelected $ do
                         resetEditorForDocumentLeave
                         syncBrowserUrl HistoryReplace RouteHome
+                    reloadTagsAndFolders
                 Left _ -> pure ()
     UpdateExtensionParam extId cmdId paramKey paramVal -> do
         stBefore <- get
@@ -8211,6 +8660,10 @@ updateClientCore env action = case action of
                             updateClient env RequestCreateDocument
                         AppCmdSaveDocument ->
                             updateClient env SaveCurrentDocument
+                        AppCmdTogglePinDocument ->
+                            for_ st.selectedDocument (\ d -> updateClient env (TogglePinDocument d.id))
+                        AppCmdDuplicateDocument ->
+                            for_ st.selectedDocument (\ d -> updateClient env (DuplicateDocument d.id))
                         AppCmdMoveToTrash ->
                             for_ st.selectedDocument (\ d -> updateClient env (SoftDeleteDocument d.id))
                         AppCmdExportOriginal ->
@@ -9082,8 +9535,7 @@ updateClientCore env action = case action of
                     syncBrowserUrl HistoryPush (RouteDocument doc.id)
                     for_ (currentUserId stBefore) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid oldDocId))
                     when shouldReloadList reloadDocumentsForCurrentFilter
-                    withAuthedApi (fmap (TagsLoaded seqNo) . listTags)
-                    withAuthedApi (fmap (FoldersLoaded seqNo) . listFolders)
+                    reloadTagsAndFolders
                     io_ (env.sendEditorCmd CmdFocus)
                 Left _ -> pure ()
     DiscardOrphanedDraft docId -> do
@@ -9253,7 +9705,7 @@ updateClientCore env action = case action of
                 fromTrash = st.filterState.status == StatusTrashed
 
                 targetFolder :: Maybe FolderPath
-                targetFolder = if fromTrash then Nothing else st.filterState.selectedFolder
+                targetFolder = if fromTrash then Nothing else selectedFolderPath st.filterState
 
                 targetTags :: TagSet
                 targetTags =
@@ -9289,7 +9741,7 @@ updateClientCore env action = case action of
                 fromTrash = st.filterState.status == StatusTrashed
 
                 targetFolder :: Maybe FolderPath
-                targetFolder = if fromTrash then Nothing else st.filterState.selectedFolder
+                targetFolder = if fromTrash then Nothing else selectedFolderPath st.filterState
 
                 targetTags :: TagSet
                 targetTags =
@@ -9392,12 +9844,15 @@ updateClientCore env action = case action of
                         & setMaybeNotice summaryNotice
                 in  case currentUserId base of
                         Just uid | okCount > 0 ->
-                            let (cachedTags, cachedFolders) = collectCachedTagsAndFolders uid base.cachedDocSummaries
+                            let (cachedTags, _) = collectCachedTagsAndFolders uid base.cachedDocSummaries
+                                cachedFolderRes :: FolderListResponse
+                                cachedFolderRes = collectFolderListFromSummaries uid base.filterState.status base.cachedDocSummaries
                                 activeSummaries :: [DocumentSummary]
                                 activeSummaries = filterOfflineSummariesForState uid base
                             in  base
                                     { availableTags         = cachedTags
-                                    , availableFolders      = cachedFolders
+                                    , availableFolders      = cachedFolderRes.folders
+                                    , folderCountsResponse  = cachedFolderRes
                                     , documentSummaries     = if base.isServingOfflineCache || base.networkStatus == NetworkOffline then activeSummaries else base.documentSummaries
                                     , totalDocuments        = if base.isServingOfflineCache || base.networkStatus == NetworkOffline then length activeSummaries else base.totalDocuments
                                     , isServingOfflineCache = base.isServingOfflineCache || base.networkStatus == NetworkOffline || isNothing (currentAuthSession base)
@@ -9448,8 +9903,7 @@ updateClientCore env action = case action of
                     cacheDocumentLocally doc
                     syncBrowserUrl HistoryPush (RouteDocument doc.id)
                     when shouldReloadList reloadDocumentsForCurrentFilter
-                    withAuthedApi (fmap (TagsLoaded seqNo) . listTags)
-                    withAuthedApi (fmap (FoldersLoaded seqNo) . listFolders)
+                    reloadTagsAndFolders
                     io_ (env.sendEditorCmd CmdFocus)
                 Left _ -> pure ()
     ToggleRevisionHistory -> do
@@ -9808,7 +10262,8 @@ updateClientCore env action = case action of
                             Just (prevDoc, _) ->
                                 let prevSum :: DocumentSummary
                                     prevSum = toDocumentSummary prevDoc
-                                in  map (\ item -> if item.id == docId then prevSum else item) s.documentSummaries
+                                in  sortDocumentSummaries s.filterState.sortOrder
+                                        (map (\ item -> if item.id == docId then prevSum else item) s.documentSummaries)
                             Nothing -> s.documentSummaries
 
                         baseRolled :: ClientState
@@ -9944,6 +10399,8 @@ updateClientCore env action = case action of
                     when (matchSelected && not isDirtySelected && isNothing st.savingDocument) $
                         withAuthedApi (\ api -> TabDocReloaded authSeq newDocId False <$> getDocument api newDocId)
                     when (isNothing st.savingDocument && isNothing st.syncingDocId) reloadDocumentsForCurrentFilter
+            (Just uid, TabDocPinned evUid docId nextPinned) | uid == evUid ->
+                modify (applyPinFlagToState docId nextPinned)
             (Just uid, TabDocDeleted evUid docId deleteKind) | uid == evUid -> do
                 let matchSelected :: Bool
                     matchSelected = fmap (.id) st.selectedDocument == Just docId
@@ -10057,12 +10514,15 @@ updateClientCore env action = case action of
                                 let activeSummaries :: [DocumentSummary]
                                     activeSummaries = filterOfflineSummariesForState uid base
 
-                                    (cachedTags, cachedFolders) = collectCachedTagsAndFolders uid base.cachedDocSummaries
+                                    (cachedTags, _) = collectCachedTagsAndFolders uid base.cachedDocSummaries
+                                    cachedFolderRes :: FolderListResponse
+                                    cachedFolderRes = collectFolderListFromSummaries uid base.filterState.status base.cachedDocSummaries
                                 in  base
-                                        { documentSummaries = activeSummaries
-                                        , totalDocuments    = length activeSummaries
-                                        , availableTags     = cachedTags
-                                        , availableFolders  = cachedFolders
+                                        { documentSummaries    = activeSummaries
+                                        , totalDocuments       = length activeSummaries
+                                        , availableTags        = cachedTags
+                                        , availableFolders     = cachedFolderRes.folders
+                                        , folderCountsResponse = cachedFolderRes
                                         }
                             else base
                 when isPermanent $
@@ -10176,16 +10636,19 @@ updateClientCore env action = case action of
                             , syncConflicts      = nextConflicts
                             }
 
-                        (cachedTags, cachedFolders) = collectCachedTagsAndFolders uid nextSummariesMap
+                        (cachedTags, _) = collectCachedTagsAndFolders uid nextSummariesMap
+                        cachedFolderRes :: FolderListResponse
+                        cachedFolderRes = collectFolderListFromSummaries uid base.filterState.status nextSummariesMap
                     in  if base.isServingOfflineCache
                             then
                                 let activeSummaries :: [DocumentSummary]
                                     activeSummaries = filterOfflineSummariesForState uid base
                                 in  base
-                                        { documentSummaries = activeSummaries
-                                        , totalDocuments    = length activeSummaries
-                                        , availableTags     = cachedTags
-                                        , availableFolders  = cachedFolders
+                                        { documentSummaries    = activeSummaries
+                                        , totalDocuments       = length activeSummaries
+                                        , availableTags        = cachedTags
+                                        , availableFolders     = cachedFolderRes.folders
+                                        , folderCountsResponse = cachedFolderRes
                                         }
                             else base
                 stAfter <- get
@@ -10221,13 +10684,12 @@ updateClientCore env action = case action of
                                 ]
 
                             bodyMatchedSummaries :: [DocumentSummary]
-                            bodyMatchedSummaries = filterCachedSummariesSorted
+                            bodyMatchedSummaries = filterCachedSummariesWithFilter
                                 uid
                                 s.filterState.status
                                 ""
                                 s.filterState.selectedTag
-                                s.filterState.selectedFolder
-                                s.filterState.includeSubfolders
+                                (filterStateToFolderFilter s.filterState)
                                 s.filterState.sortOrder
                                 candidateSummaries
 
@@ -10328,9 +10790,10 @@ updateClientCore env action = case action of
                                     , format        = cur.format
                                     , folder        = cur.folder
                                     , tags          = cur.tags
+                                    , isPinned      = cur.isPinned
                                     , baseRevision  = doc.revision
                                     , baseUpdatedAt = Just doc.updatedAt
-                                    , baseMetadata  = Just (BaseMetadataSnapshot doc.folder doc.tags)
+                                    , baseMetadata  = Just (BaseMetadataSnapshot doc.folder doc.tags (Just doc.isPinned))
                                     , isLocalCreate = False
                                     , queuedAt      = cur.queuedAt
                                     }
@@ -10387,7 +10850,7 @@ updateClientCore env action = case action of
                                 StatusTrashed -> s.documentSummaries
                                 _             ->
                                     if any (\ item -> item.id == docId || item.id == doc.id) s.documentSummaries
-                                        then summary : filter (\ item -> item.id /= docId && item.id /= doc.id) s.documentSummaries
+                                        then sortDocumentSummaries s.filterState.sortOrder (summary : filter (\ item -> item.id /= docId && item.id /= doc.id) s.documentSummaries)
                                         else s.documentSummaries
                         in  (if isSameSelected then syncDirtyFlagsKeepPending else id) s
                                 { syncingDocId             = Nothing
@@ -10499,8 +10962,7 @@ updateClientCore env action = case action of
                         then do
                             releaseSyncLockIfHeld
                             reloadDocumentsForCurrentFilter
-                            withAuthedApi (fmap (TagsLoaded seqNo) . listTags)
-                            withAuthedApi (fmap (FoldersLoaded seqNo) . listFolders)
+                            reloadTagsAndFolders
                         else triggerSyncNext
                 Left err
                     | isNetworkError err -> do
@@ -10652,8 +11114,7 @@ updateClientCore env action = case action of
                             env.offlineStore.broadcastTabEvent (TabPendingUpdated uid)
                             env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing doc.id doc.revision)
                     when shouldReloadList reloadDocumentsForCurrentFilter
-                    withAuthedApi (fmap (TagsLoaded seqNo) . listTags)
-                    withAuthedApi (fmap (FoldersLoaded seqNo) . listFolders)
+                    reloadTagsAndFolders
                     io_ (env.sendEditorCmd CmdFocus)
                 Left _ -> pure ()
     DismissSyncConflict docId -> do
@@ -10790,12 +11251,17 @@ updateClientCore env action = case action of
                                     , (MetaFieldFormat, pickOursProtected (Just ms.baseFormat) ms.localSave.format ms.serverDocument.format)
                                     , (MetaFieldFolder, pickOursProtected (fmap (.folder) ms.localSave.baseMetadata) ms.localSave.folder ms.serverDocument.folder)
                                     , (MetaFieldTags,   pickOursProtected (fmap (.tags)   ms.localSave.baseMetadata) ms.localSave.tags   ms.serverDocument.tags)
+                                    , (MetaFieldPinned, case ms.localSave.isPinned of
+                                        Just localPin -> pickOursProtected (ms.localSave.baseMetadata >>= (.isPinned)) localPin ms.serverDocument.isPinned
+                                        Nothing       -> MetaChooseTheirs
+                                      )
                                     ]
                         ChooseTheirs -> Map.fromList
                             [ (MetaFieldTitle,  MetaChooseTheirs)
                             , (MetaFieldFormat, MetaChooseTheirs)
                             , (MetaFieldFolder, MetaChooseTheirs)
                             , (MetaFieldTags,   MetaChooseTheirs)
+                            , (MetaFieldPinned, MetaChooseTheirs)
                             ]
                         _ -> ms.metadataChoices
                 in  s
@@ -10815,7 +11281,7 @@ updateClientCore env action = case action of
                             Left vErr ->
                                 modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
                             Right validBody -> do
-                                let (resolvedTitle, resolvedFormat, resolvedFolder, resolvedTags) =
+                                let (resolvedTitle, resolvedFormat, resolvedFolder, resolvedTags, resolvedPinned) =
                                         resolveMergeMetadata ms
 
                                     updateReq :: UpdateDocumentRequest
@@ -10825,7 +11291,7 @@ updateClientCore env action = case action of
                                         , format        = resolvedFormat
                                         , folder        = resolvedFolder
                                         , tags          = resolvedTags
-                                        , isPinned      = Nothing
+                                        , isPinned      = resolvedPinned
                                         , baseRevision  = Just ms.serverDocument.revision
                                         , baseUpdatedAt = Just ms.serverDocument.updatedAt
                                         }
@@ -10853,7 +11319,7 @@ updateClientCore env action = case action of
                                 StatusTrashed -> s.documentSummaries
                                 _             ->
                                     if any (\ item -> item.id == doc.id) s.documentSummaries
-                                        then summary : filter (\ item -> item.id /= doc.id) s.documentSummaries
+                                        then sortDocumentSummaries s.filterState.sortOrder (summary : filter (\ item -> item.id /= doc.id) s.documentSummaries)
                                         else s.documentSummaries
                         in  (if shouldOpenOrSync then clearDirtyFlags else id) s
                                 { conflictMerge            = Nothing
@@ -10893,8 +11359,7 @@ updateClientCore env action = case action of
                     when (stAfter.revisionHistory.isHistoryOpen && stAfter.revisionHistory.documentId == Just doc.id) $
                         loadRevisionListForDocument doc.id False
                     reloadDocumentsForCurrentFilter
-                    withAuthedApi (fmap (TagsLoaded seqNo) . listTags)
-                    withAuthedApi (fmap (FoldersLoaded seqNo) . listFolders)
+                    reloadTagsAndFolders
                 Left err ->
                     case stBefore.conflictMerge of
                         Just (MergeReady ms) | ms.docId == docId && isDocumentInTrashError err ->
@@ -10908,7 +11373,7 @@ updateClientCore env action = case action of
                         Just (MergeReady ms) | ms.docId == docId && isConflictError err -> do
                             -- 連続 409 時はユーザーが手動解決・編集済みだった本文とメタデータを保持したまま
                             -- 最新サーバ版を再取得し、再マージセッションへ引き継ぐ。
-                            let (resolvedTitle, resolvedFormat, resolvedFolder, resolvedTags) = resolveMergeMetadata ms
+                            let (resolvedTitle, resolvedFormat, resolvedFolder, resolvedTags, resolvedPinned) = resolveMergeMetadata ms
 
                                 resolvedBody :: DocumentBody
                                 resolvedBody = case resolveMergeOutcome ms.choices ms.mergeOutcome of
@@ -10924,9 +11389,10 @@ updateClientCore env action = case action of
                                     , format        = resolvedFormat
                                     , folder        = resolvedFolder
                                     , tags          = resolvedTags
+                                    , isPinned      = resolvedPinned
                                     , baseRevision  = ms.serverDocument.revision
                                     , baseUpdatedAt = Just ms.serverDocument.updatedAt
-                                    , baseMetadata  = Just (BaseMetadataSnapshot ms.serverDocument.folder ms.serverDocument.tags)
+                                    , baseMetadata  = Just (BaseMetadataSnapshot ms.serverDocument.folder ms.serverDocument.tags (Just ms.serverDocument.isPinned))
                                     , isLocalCreate = False
                                     , queuedAt      = ms.localSave.queuedAt
                                     }
@@ -12002,6 +12468,7 @@ updateClientCore env action = case action of
                                     , format        = initialReq.format
                                     , folder        = initialReq.folder
                                     , tags          = initialReq.tags
+                                    , isPinned      = Nothing
                                     , baseRevision  = initialRevisionNumber
                                     , baseUpdatedAt = Nothing
                                     , baseMetadata  = Nothing
@@ -12009,6 +12476,262 @@ updateClientCore env action = case action of
                                     , queuedAt      = now
                                     }
                             in  pure (LocalDocumentCreated authSeq localDoc pendingItem)
+
+    resolvePinTargetState :: DocumentId -> ClientState -> Maybe (Bool, Bool)
+    resolvePinTargetState targetId st =
+        case st.selectedDocument of
+            Just selDoc | selDoc.id == targetId ->
+                Just (selDoc.isPinned, isTrashed selDoc)
+            _ -> case Map.lookup targetId st.cachedDocuments of
+                Just cd -> Just (cd.document.isPinned, isTrashed cd.document)
+                Nothing -> case Map.lookup targetId st.cachedDocSummaries of
+                    Just cs -> Just (cs.summary.isPinned, isJust cs.summary.deletedAt)
+                    Nothing ->
+                        fmap (\ s -> (s.isPinned, isJust s.deletedAt))
+                            (find (\ s -> s.id == targetId) st.documentSummaries)
+
+    applyOfflinePinToggle :: UserId -> DocumentId -> Bool -> Effect () () ClientState ClientAction
+    applyOfflinePinToggle uid targetId nextPinned = do
+        st <- get
+        let mDoc :: Maybe Document
+            mDoc = case st.selectedDocument of
+                Just selDoc | selDoc.id == targetId -> Just selDoc
+                _ -> case Map.lookup targetId st.cachedDocuments of
+                    Just cd | cd.ownerId == uid -> Just cd.document
+                    _ -> case Map.lookup targetId st.pendingSaves of
+                        Just ps | ps.ownerId == uid -> Just (documentFromPendingSave ps)
+                        _                           -> Nothing
+        case mDoc of
+            Just doc
+                | isTrashed doc -> pure ()
+                | otherwise     -> persistOfflinePinToggle uid doc nextPinned
+            Nothing -> do
+                modify $ \ s -> s
+                    { pinningDocIds = Set.insert targetId s.pinningDocIds
+                    , lastError     = Nothing
+                    }
+                io (OfflinePinSourceLoaded st.authSessionSeq targetId nextPinned <$> env.offlineStore.getCachedDocument uid targetId)
+
+    persistOfflinePinToggle :: UserId -> Document -> Bool -> Effect () () ClientState ClientAction
+    persistOfflinePinToggle uid doc nextPinned = do
+        st <- get
+        let mPrevPending :: Maybe PendingSyncSave
+            mPrevPending = Map.lookup doc.id st.pendingSaves
+
+            baseDoc :: Document
+            baseDoc = case mPrevPending of
+                Just prev | prev.ownerId == uid -> overlayPendingSaveOnDocument prev doc
+                _                               -> doc
+
+            nextDoc :: Document
+            nextDoc = setDocPinned nextPinned baseDoc
+
+            baseMeta :: Maybe BaseMetadataSnapshot
+            baseMeta = mergeBaseMetadata
+                (mPrevPending >>= (.baseMetadata))
+                (Just (BaseMetadataSnapshot doc.folder doc.tags (Just doc.isPinned)))
+
+            pendingItem :: PendingSyncSave
+            pendingItem = case mPrevPending of
+                Just prev -> PendingSyncSave
+                    { docId         = prev.docId
+                    , ownerId       = uid
+                    , title         = prev.title
+                    , body          = prev.body
+                    , format        = prev.format
+                    , folder        = prev.folder
+                    , tags          = prev.tags
+                    , isPinned      = Just nextPinned
+                    , baseRevision  = prev.baseRevision
+                    , baseUpdatedAt = prev.baseUpdatedAt
+                    , baseMetadata  = baseMeta
+                    , isLocalCreate = prev.isLocalCreate
+                    , queuedAt      = prev.queuedAt
+                    }
+                Nothing -> PendingSyncSave
+                    { docId         = doc.id
+                    , ownerId       = uid
+                    , title         = doc.title
+                    , body          = doc.body
+                    , format        = doc.format
+                    , folder        = doc.folder
+                    , tags          = doc.tags
+                    , isPinned      = Just nextPinned
+                    , baseRevision  = doc.revision
+                    , baseUpdatedAt = Just doc.updatedAt
+                    , baseMetadata  = baseMeta
+                    , isLocalCreate = isLocalDocumentId doc.id
+                    , queuedAt      = doc.updatedAt
+                    }
+
+            cachedRec :: CachedDocument
+            cachedRec = CachedDocument
+                { ownerId  = uid
+                , document = nextDoc
+                , cachedAt = baseDoc.updatedAt
+                }
+        modify $ \ s ->
+            let withLru :: ClientState
+                withLru = insertCachedDocWithLru cachedRec s
+
+                withPin :: ClientState
+                withPin = applyPinFlagToState doc.id nextPinned withLru
+            in  setAutoDismissNotice env.messages.organizeUi.noticePinQueuedOffline withPin
+                    { pendingSaves         = enqueuePendingSave pendingItem withPin.pendingSaves
+                    , pendingOfflineWrites = withPin.pendingOfflineWrites + 1
+                    , pendingSaveRollbacks = Map.insertWith (\ _ old -> old) doc.id (baseDoc, mPrevPending) withPin.pendingSaveRollbacks
+                    , syncSkippedDocIds    = Set.delete doc.id withPin.syncSkippedDocIds
+                    , lastError            = Nothing
+                    }
+        io $ do
+            now <- env.getCurrentUtcTime
+            eCache <- env.offlineStore.putCachedDocument (CachedDocument cachedRec.ownerId cachedRec.document now)
+            eWrite <- env.offlineStore.putPendingSave pendingItem { queuedAt = now }
+            when (isRight eWrite) $ do
+                env.offlineStore.broadcastTabEvent (TabDocPinned uid doc.id nextPinned)
+                env.offlineStore.broadcastTabEvent (TabPendingUpdated uid)
+            pure (PendingSavePersisted st.authSessionSeq doc.id now eWrite eCache)
+
+    executeDuplicateDocument :: DocumentId -> Effect () () ClientState ClientAction
+    executeDuplicateDocument targetId = do
+        st <- get
+        case currentUserId st of
+            Nothing -> pure ()
+            Just uid ->
+                case currentAuthSession st of
+                    Just session
+                        | st.networkStatus == NetworkOnline ->
+                            let overlayIfPending :: Document -> Document
+                                overlayIfPending d = case Map.lookup targetId st.pendingSaves of
+                                    Just ps | ps.ownerId == uid -> overlayPendingSaveOnDocument ps d
+                                    _                           -> d
+
+                                mInMemoryDoc :: Maybe Document
+                                mInMemoryDoc = case st.selectedDocument of
+                                    Just selDoc | selDoc.id == targetId -> Just selDoc
+                                    _
+                                        | isLocalDocumentId targetId ->
+                                            case Map.lookup targetId st.cachedDocuments of
+                                                Just cd | cd.ownerId == uid -> Just (overlayIfPending cd.document)
+                                                _ -> case Map.lookup targetId st.pendingSaves of
+                                                    Just ps | ps.ownerId == uid -> Just (documentFromPendingSave ps)
+                                                    _                           -> Nothing
+                                        | otherwise -> Nothing
+                            in  case mInMemoryDoc of
+                                    Just srcDoc
+                                        | isTrashed srcDoc -> pure ()
+                                        | otherwise ->
+                                            case buildDuplicateDocumentRequest env.messages.organizeUi.duplicateUntitledLabel env.messages.organizeUi.duplicateTitleSuffix srcDoc of
+                                                Left vErr ->
+                                                    modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
+                                                Right createReq -> do
+                                                    modify $ \ s -> s
+                                                        { duplicatingDocId = Just targetId
+                                                        , lastError        = Nothing
+                                                        , statusNotice     = Nothing
+                                                        }
+                                                    withAuthedApi (\ api -> DocumentDuplicated st.authSessionSeq <$> createDocument api session.csrfToken createReq)
+                                    Nothing
+                                        | isLocalDocumentId targetId ->
+                                            duplicateDocumentOffline uid targetId
+                                        | otherwise -> do
+                                            modify $ \ s -> s
+                                                { duplicatingDocId = Just targetId
+                                                , lastError        = Nothing
+                                                , statusNotice     = Nothing
+                                                }
+                                            withAuthedApi (\ api -> DuplicateSourceLoaded st.authSessionSeq targetId <$> getDocument api targetId)
+                    _ -> duplicateDocumentOffline uid targetId
+
+    duplicateDocumentOffline :: UserId -> DocumentId -> Effect () () ClientState ClientAction
+    duplicateDocumentOffline uid targetId = do
+        st <- get
+        let overlayIfPending :: Document -> Document
+            overlayIfPending d = case Map.lookup targetId st.pendingSaves of
+                Just ps | ps.ownerId == uid -> overlayPendingSaveOnDocument ps d
+                _                           -> d
+
+            mDoc :: Maybe Document
+            mDoc = case st.selectedDocument of
+                Just selDoc | selDoc.id == targetId -> Just selDoc
+                _ -> case Map.lookup targetId st.cachedDocuments of
+                    Just cd | cd.ownerId == uid -> Just (overlayIfPending cd.document)
+                    _ -> case Map.lookup targetId st.pendingSaves of
+                        Just ps | ps.ownerId == uid -> Just (documentFromPendingSave ps)
+                        _                           -> Nothing
+        case mDoc of
+            Just doc
+                | isTrashed doc ->
+                    modify (\ s -> s { duplicatingDocId = Nothing })
+                | otherwise ->
+                    createLocalDuplicateFromDoc uid doc
+            Nothing -> do
+                modify $ \ s -> s
+                    { duplicatingDocId = Just targetId
+                    , lastError        = Nothing
+                    , statusNotice     = Nothing
+                    }
+                io (OfflineDuplicateSourceLoaded st.authSessionSeq targetId <$> env.offlineStore.getCachedDocument uid targetId)
+
+    createLocalDuplicateFromDoc :: UserId -> Document -> Effect () () ClientState ClientAction
+    createLocalDuplicateFromDoc uid sourceDoc = do
+        st <- get
+        case buildDuplicateDocumentRequest env.messages.organizeUi.duplicateUntitledLabel env.messages.organizeUi.duplicateTitleSuffix sourceDoc of
+            Left vErr ->
+                modify $ \ s -> s
+                    { duplicatingDocId = Nothing
+                    , lastError        = Just (formatValidationError env.messages vErr)
+                    }
+            Right createReq -> do
+                let authSeq :: Int
+                    authSeq = st.authSessionSeq
+
+                    nextLocalSeq :: Int
+                    nextLocalSeq = st.localDocSeq + 1
+                modify $ \ s -> s
+                    { duplicatingDocId = Just sourceDoc.id
+                    , localDocSeq      = nextLocalSeq
+                    , lastError        = Nothing
+                    , statusNotice     = Nothing
+                    }
+                io $ do
+                    now <- env.getCurrentUtcTime
+                    case mkLocalDocumentId now nextLocalSeq of
+                        Left vErr ->
+                            pure (DocumentDuplicated authSeq (Left (ClientValidationError vErr)))
+                        Right localId ->
+                            let localDoc :: Document
+                                localDoc = Document
+                                    { id        = localId
+                                    , title     = createReq.title
+                                    , body      = createReq.body
+                                    , format    = createReq.format
+                                    , folder    = createReq.folder
+                                    , tags      = createReq.tags
+                                    , isPinned  = False
+                                    , revision  = initialRevisionNumber
+                                    , createdAt = now
+                                    , updatedAt = now
+                                    , deletedAt = Nothing
+                                    }
+
+                                pendingItem :: PendingSyncSave
+                                pendingItem = PendingSyncSave
+                                    { docId         = localId
+                                    , ownerId       = uid
+                                    , title         = createReq.title
+                                    , body          = createReq.body
+                                    , format        = createReq.format
+                                    , folder        = createReq.folder
+                                    , tags          = createReq.tags
+                                    , isPinned      = Nothing
+                                    , baseRevision  = initialRevisionNumber
+                                    , baseUpdatedAt = Nothing
+                                    , baseMetadata  = Nothing
+                                    , isLocalCreate = True
+                                    , queuedAt      = now
+                                    }
+                            in  pure (LocalDocumentDuplicated authSeq localDoc pendingItem)
 
     discardLocalUnsyncedDocument :: DocumentId -> Effect () () ClientState ClientAction
     discardLocalUnsyncedDocument docId = do
@@ -12021,11 +12744,24 @@ updateClientCore env action = case action of
 
                 removedCount :: Int
                 removedCount = length s.documentSummaries - length remaining
+
+                nextCachedSummaries :: Map DocumentId CachedDocumentSummary
+                nextCachedSummaries = Map.delete docId s.cachedDocSummaries
+
+                nextFoldersAndCounts :: ([FolderPath], FolderListResponse)
+                nextFoldersAndCounts = case currentUserId s of
+                    Just uid | s.isServingOfflineCache || s.networkStatus == NetworkOffline || isNothing (currentAuthSession s) ->
+                        let res :: FolderListResponse
+                            res = collectFolderListFromSummaries uid s.filterState.status nextCachedSummaries
+                        in  (res.folders, res)
+                    _ -> (s.availableFolders, s.folderCountsResponse)
             in  (if wasSelected then clearDirtyFlags else id) s
-                    { documentSummaries  = remaining
-                    , totalDocuments     = max 0 (s.totalDocuments - removedCount)
-                    , cachedDocuments    = Map.delete docId s.cachedDocuments
-                    , cachedDocSummaries = Map.delete docId s.cachedDocSummaries
+                    { documentSummaries    = remaining
+                    , totalDocuments       = max 0 (s.totalDocuments - removedCount)
+                    , availableFolders     = fst nextFoldersAndCounts
+                    , folderCountsResponse = snd nextFoldersAndCounts
+                    , cachedDocuments      = Map.delete docId s.cachedDocuments
+                    , cachedDocSummaries   = nextCachedSummaries
                     , pendingSaves             = Map.delete docId s.pendingSaves
                     , syncConflicts            = Map.delete docId s.syncConflicts
                     , failedOfflineWriteDocIds = Set.delete docId s.failedOfflineWriteDocIds
@@ -12086,7 +12822,7 @@ updateClientCore env action = case action of
                     }
                 withAuthedApi (\ api -> DocumentsLoaded authSeq nextListSeq <$> listDocuments api defaultDocumentListQuery)
                 withAuthedApi (fmap (TagsLoaded authSeq) . listTags)
-                withAuthedApi (fmap (FoldersLoaded authSeq) . listFolders)
+                withAuthedApi (\ api -> FoldersLoaded authSeq st.filterState.status <$> listFoldersWithStatus api st.filterState.status)
                 io $ do
                     eSummaries <- env.offlineStore.listCachedDocumentSummaries
                     ePending   <- env.offlineStore.listPendingSaves
@@ -12310,7 +13046,7 @@ updateClientCore env action = case action of
                     io (HealthChecked <$> fetchHealth env.apiClient)
                     withAuthedApi (\ api -> DocumentsLoaded authSeq nextSeq <$> listDocuments api listQuery)
                     withAuthedApi (fmap (TagsLoaded authSeq) . listTags)
-                    withAuthedApi (fmap (FoldersLoaded authSeq) . listFolders)
+                    withAuthedApi (\ api -> FoldersLoaded authSeq st.filterState.status <$> listFoldersWithStatus api st.filterState.status)
                     refreshSelectedDocumentIfClean
 
     -- | オンラインかつ認証済みで、現在選択中の文書が未編集・未同期キューなしの場合に限り、
@@ -12342,8 +13078,10 @@ updateClientCore env action = case action of
     reloadTagsAndFolders :: Effect () () ClientState ClientAction
     reloadTagsAndFolders = do
         st <- get
+        let targetStatus :: DocumentStatusFilter
+            targetStatus = st.filterState.status
         withAuthedApi (fmap (TagsLoaded st.authSessionSeq) . listTags)
-        withAuthedApi (fmap (FoldersLoaded st.authSessionSeq) . listFolders)
+        withAuthedApi (\ api -> FoldersLoaded st.authSessionSeq targetStatus <$> listFoldersWithStatus api targetStatus)
 
     reloadDocumentsForCurrentFilter :: Effect () () ClientState ClientAction
     reloadDocumentsForCurrentFilter = do
@@ -12380,7 +13118,10 @@ updateClientCore env action = case action of
                 cachedSummaries :: [DocumentSummary]
                 cachedSummaries = filterOfflineSummariesForState uid st
 
-                (cachedTags, cachedFolders) = collectCachedTagsAndFolders uid st.cachedDocSummaries
+                (cachedTags, _) = collectCachedTagsAndFolders uid st.cachedDocSummaries
+
+                cachedFolderRes :: FolderListResponse
+                cachedFolderRes = collectFolderListFromSummaries uid st.filterState.status st.cachedDocSummaries
 
                 searchQuery :: Text
                 searchQuery = Txt.strip st.filterState.searchInput
@@ -12389,7 +13130,8 @@ updateClientCore env action = case action of
                 , documentSummaries      = cachedSummaries
                 , totalDocuments         = length cachedSummaries
                 , availableTags          = if null s.availableTags then cachedTags else s.availableTags
-                , availableFolders       = if null s.availableFolders then cachedFolders else s.availableFolders
+                , availableFolders       = cachedFolderRes.folders
+                , folderCountsResponse   = cachedFolderRes
                 , isLoadingDocuments     = False
                 , isLoadingMoreDocuments = False
                 , isServingOfflineCache  = True
@@ -12630,6 +13372,11 @@ updateClientCore env action = case action of
             resetEditorForDocumentLeave
             syncBrowserUrl HistoryPush RouteHome
             reloadDocumentsForCurrentFilter
+            stAfterStatus <- get
+            when (stAfterStatus.networkStatus == NetworkOnline && isJust (currentAuthSession stAfterStatus))
+                reloadTagsAndFolders
+        NavDuplicateDocument docId ->
+            executeDuplicateDocument docId
         NavReturnToList -> do
             flushSelectedCursorPosition
             modify $ \ s ->
@@ -12831,7 +13578,7 @@ updateClientCore env action = case action of
                                                     , format        = updateReq.format
                                                     , folder        = updateReq.folder
                                                     , tags          = updateReq.tags
-                                                    , isPinned      = Nothing
+                                                    , isPinned      = Map.lookup doc.id st.pendingSaves >>= (.isPinned)
                                                     , baseRevision  = Just expectedRev
                                                     , baseUpdatedAt = expectedUpdatedAt
                                                     }
@@ -12942,9 +13689,9 @@ updateClientCore env action = case action of
                                 Nothing   -> Just doc.updatedAt
 
                             baseMeta :: Maybe BaseMetadataSnapshot
-                            baseMeta = case Map.lookup doc.id st.pendingSaves of
-                                Just prev -> prev.baseMetadata <|> Just (BaseMetadataSnapshot doc.folder doc.tags)
-                                Nothing   -> Just (BaseMetadataSnapshot doc.folder doc.tags)
+                            baseMeta = mergeBaseMetadata
+                                (Map.lookup doc.id st.pendingSaves >>= (.baseMetadata))
+                                (Just (BaseMetadataSnapshot doc.folder doc.tags (Just doc.isPinned)))
 
                             pendingItem :: PendingSyncSave
                             pendingItem = PendingSyncSave
@@ -12955,6 +13702,7 @@ updateClientCore env action = case action of
                                 , format        = validReq.format
                                 , folder        = validReq.folder
                                 , tags          = validReq.tags
+                                , isPinned      = Map.lookup doc.id st.pendingSaves >>= (.isPinned)
                                 , baseRevision  = baseRev
                                 , baseUpdatedAt = baseUpdAt
                                 , baseMetadata  = baseMeta
@@ -13015,21 +13763,31 @@ updateClientCore env action = case action of
                             nextQueue = enqueuePendingSave pendingItem st.pendingSaves
                         let prevPending :: Maybe PendingSyncSave
                             prevPending = Map.lookup doc.id st.pendingSaves
-                        modify $ \ s -> insertCachedDocWithLru nextCached $ (if isSameSelected then syncDirtyFlagsKeepPending else id) s
-                            { selectedDocument     = if isSameSelected then Just localDoc else s.selectedDocument
-                            , draft                = mergedDraft
-                            , documentSummaries    = nextSummaries
-                            , pendingSaves         = nextQueue
-                            , pendingOfflineWrites = s.pendingOfflineWrites + 1
-                            , pendingSaveRollbacks = Map.insertWith (\ _ old -> old) doc.id (doc, prevPending) s.pendingSaveRollbacks
-                            , syncSkippedDocIds    = Set.delete doc.id s.syncSkippedDocIds
-                            , storedDrafts         = if stillDirty then s.storedDrafts else Map.delete doc.id s.storedDrafts
-                            , draftSyncState       = if not isSameSelected then s.draftSyncState else if stillDirty then DraftSyncPending else DraftSyncIdle
-                            , restoredDraftDocId   = if not isSameSelected || stillDirty then s.restoredDraftDocId else Nothing
-                            , staleDraftPrompt     = if isSameSelected then Nothing else s.staleDraftPrompt
-                            , lastError            = Nothing
-                            }
-                            & setAutoDismissNotice env.messages.noticeSavedOffline
+                        modify $ \ s ->
+                            let withCache :: ClientState
+                                withCache = insertCachedDocWithLru nextCached $ (if isSameSelected then syncDirtyFlagsKeepPending else id) s
+                                    { selectedDocument     = if isSameSelected then Just localDoc else s.selectedDocument
+                                    , draft                = mergedDraft
+                                    , documentSummaries    = nextSummaries
+                                    , pendingSaves         = nextQueue
+                                    , pendingOfflineWrites = s.pendingOfflineWrites + 1
+                                    , pendingSaveRollbacks = Map.insertWith (\ _ old -> old) doc.id (doc, prevPending) s.pendingSaveRollbacks
+                                    , syncSkippedDocIds    = Set.delete doc.id s.syncSkippedDocIds
+                                    , storedDrafts         = if stillDirty then s.storedDrafts else Map.delete doc.id s.storedDrafts
+                                    , draftSyncState       = if not isSameSelected then s.draftSyncState else if stillDirty then DraftSyncPending else DraftSyncIdle
+                                    , restoredDraftDocId   = if not isSameSelected || stillDirty then s.restoredDraftDocId else Nothing
+                                    , staleDraftPrompt     = if isSameSelected then Nothing else s.staleDraftPrompt
+                                    , lastError            = Nothing
+                                    }
+                                    & setAutoDismissNotice env.messages.noticeSavedOffline
+                                cachedFolderRes :: FolderListResponse
+                                cachedFolderRes = collectFolderListFromSummaries uid withCache.filterState.status withCache.cachedDocSummaries
+                            in  if withCache.isServingOfflineCache || withCache.networkStatus == NetworkOffline || isNothing (currentAuthSession withCache)
+                                    then withCache
+                                        { availableFolders     = cachedFolderRes.folders
+                                        , folderCountsResponse = cachedFolderRes
+                                        }
+                                    else withCache
                         io $ do
                             now <- env.getCurrentUtcTime
                             let storedPending :: PendingSyncSave
@@ -13065,9 +13823,9 @@ updateClientCore env action = case action of
                                 Nothing   -> Just doc.updatedAt
 
                             baseMeta :: Maybe BaseMetadataSnapshot
-                            baseMeta = case Map.lookup doc.id st.pendingSaves of
-                                Just prev -> prev.baseMetadata <|> Just (BaseMetadataSnapshot doc.folder doc.tags)
-                                Nothing   -> Just (BaseMetadataSnapshot doc.folder doc.tags)
+                            baseMeta = mergeBaseMetadata
+                                (Map.lookup doc.id st.pendingSaves >>= (.baseMetadata))
+                                (Just (BaseMetadataSnapshot doc.folder doc.tags (Just doc.isPinned)))
 
                             localItem :: PendingSyncSave
                             localItem = PendingSyncSave
@@ -13078,6 +13836,7 @@ updateClientCore env action = case action of
                                 , format        = validReq.format
                                 , folder        = validReq.folder
                                 , tags          = validReq.tags
+                                , isPinned      = Map.lookup doc.id st.pendingSaves >>= (.isPinned)
                                 , baseRevision  = baseRev
                                 , baseUpdatedAt = baseUpdAt
                                 , baseMetadata  = baseMeta
@@ -13174,9 +13933,10 @@ updateClientCore env action = case action of
                                             , format        = createReq.format
                                             , folder        = createReq.folder
                                             , tags          = createReq.tags
+                                            , isPinned      = Nothing
                                             , baseRevision  = initialRevisionNumber
                                             , baseUpdatedAt = Just now
-                                            , baseMetadata  = Just (BaseMetadataSnapshot createReq.folder createReq.tags)
+                                            , baseMetadata  = Just (BaseMetadataSnapshot createReq.folder createReq.tags (Just False))
                                             , isLocalCreate = True
                                             , queuedAt      = now
                                             }
@@ -13643,6 +14403,10 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , filterState                  = defaultFilterState
     , availableTags                = []
     , availableFolders             = []
+    , folderCountsResponse         = emptyFolderListResponse
+    , collapsedFolders             = Set.empty
+    , pinningDocIds                = Set.empty
+    , duplicatingDocId             = Nothing
     , documentSummaries            = []
     , totalDocuments               = 0
     , serverListOffset             = 0
@@ -13776,6 +14540,10 @@ resetWorkspaceForAuthenticated session mNotice state =
     , filterState                  = defaultFilterState
     , availableTags                = []
     , availableFolders             = []
+    , folderCountsResponse         = emptyFolderListResponse
+    , collapsedFolders             = Set.empty
+    , pinningDocIds                = Set.empty
+    , duplicatingDocId             = Nothing
     , documentSummaries            = []
     , totalDocuments               = 0
     , serverListOffset             = 0
@@ -13907,7 +14675,7 @@ buildCreateRequestFromFilter flt
                 { title    = defaultCreateDocumentRequest.title
                 , body     = defaultCreateDocumentRequest.body
                 , format   = defaultCreateDocumentRequest.format
-                , folder   = flt.selectedFolder
+                , folder   = selectedFolderPath flt
                 , tags     = initialTags
                 , isPinned = False
                 }
@@ -13962,7 +14730,7 @@ setFilterStatus nextStatus flt = FilterState
     { status            = nextStatus
     , searchInput       = flt.searchInput
     , selectedTag       = flt.selectedTag
-    , selectedFolder    = flt.selectedFolder
+    , folderSelection   = flt.folderSelection
     , includeSubfolders = flt.includeSubfolders
     , sortOrder         = flt.sortOrder
     }
@@ -13972,7 +14740,7 @@ setFilterIncludeSubfolders inc flt = FilterState
     { status            = flt.status
     , searchInput       = flt.searchInput
     , selectedTag       = flt.selectedTag
-    , selectedFolder    = flt.selectedFolder
+    , folderSelection   = flt.folderSelection
     , includeSubfolders = inc
     , sortOrder         = flt.sortOrder
     }
@@ -14117,7 +14885,7 @@ overlayPendingSaveOnDocument ps doc = Document
     , format    = ps.format
     , folder    = ps.folder
     , tags      = ps.tags
-    , isPinned  = doc.isPinned
+    , isPinned  = fromMaybe doc.isPinned ps.isPinned
     , revision  = doc.revision
     , createdAt = doc.createdAt
     , updatedAt = ps.queuedAt
@@ -14133,7 +14901,7 @@ pendingSaveToDocument ps = Document
     , format    = ps.format
     , folder    = ps.folder
     , tags      = ps.tags
-    , isPinned  = False
+    , isPinned  = fromMaybe False ps.isPinned
     , revision  = ps.baseRevision
     , createdAt = ps.queuedAt
     , updatedAt = ps.queuedAt

@@ -78,6 +78,7 @@ module TamaTsuzura.Client.OfflineSync
     , isLocalDocumentId
     , mkLocalDocumentId
     , enqueuePendingSave
+    , mergeBaseMetadata
     , mergeLoadedPendingSaves
     , hasPendingSavePayloadDiff
     , nextPendingSyncSave
@@ -88,7 +89,9 @@ module TamaTsuzura.Client.OfflineSync
     , computeSyncStatus
     , filterCachedDocuments
     , filterCachedDocumentsSorted
+    , filterCachedDocumentsWithFilter
     , filterCachedSummariesSorted
+    , filterCachedSummariesWithFilter
     , collectCachedTagsAndFolders
     , sortDocumentSummaries
     , isConflictError
@@ -148,6 +151,7 @@ import           TamaTsuzura.Common.Api
     , CreateDocumentRequest(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter
+    , FolderFilter(..)
     , UpdateDocumentRequest(..)
     , matchesDocumentStatus
     )
@@ -338,26 +342,29 @@ insertCachedDocumentLru maxEntries protectedIds accessOrder nextTick item curren
                     , foldl' (flip Map.delete) updatedOrder victims
                     )
 
--- | 編集開始時点のフォルダ・タグの共通祖先スナップショット。
--- 3-way マージ時のメタデータ自動解決（サーバ側のみ変更されたフォルダ・タグの保護）に用いる。
+-- | 編集開始時点のフォルダ・タグ・ピン留め状態の共通祖先スナップショット。
+-- 3-way マージ時のメタデータ自動解決（サーバ側のみ変更されたフォルダ・タグ・ピン留め状態の保護）に用いる。
 data BaseMetadataSnapshot = BaseMetadataSnapshot
-    { folder :: !(Maybe FolderPath)
+    { folder   :: !(Maybe FolderPath)
       -- ^ 編集開始時点のフォルダパス
-    , tags   :: !TagSet
+    , tags     :: !TagSet
       -- ^ 編集開始時点のタグ集合
+    , isPinned :: !(Maybe Bool)
+      -- ^ 編集開始時点のピン留め状態 (既存キャッシュ互換のため任意)
     } deriving (Eq, Show)
 
 instance ToJSON BaseMetadataSnapshot where
-    toJSON bm = Aeson.object
+    toJSON bm = Aeson.object $
         [ "folder" Aeson..= bm.folder
         , "tags"   Aeson..= bm.tags
-        ]
+        ] <> maybe [] (\ p -> ["isPinned" Aeson..= p]) bm.isPinned
 
 instance FromJSON BaseMetadataSnapshot where
     parseJSON = Aeson.withObject "BaseMetadataSnapshot" $ \ obj ->
         BaseMetadataSnapshot
             <$> obj Aeson..:? "folder"
             <*> obj Aeson..:  "tags"
+            <*> obj Aeson..:? "isPinned"
 
 -- | オフライン中またはネットワーク断時に明示的保存された未同期の変更レコード。
 -- 同一文書へ複数回保存された場合は最新内容へ集約しつつ、最初に編集を開始した
@@ -378,12 +385,14 @@ data PendingSyncSave = PendingSyncSave
       -- ^ 保存予定のフォルダパス
     , tags          :: !TagSet
       -- ^ 保存予定のタグ集合
+    , isPinned      :: !(Maybe Bool)
+      -- ^ オフライン中に明示切替されたピン留め状態 ('Nothing' ならサーバ側の最新値を維持)
     , baseRevision  :: !RevisionNumber
       -- ^ 同期時の楽観的排他検証に用いる期待リビジョン番号 (@base_revision@)
     , baseUpdatedAt :: !(Maybe UTCTime)
       -- ^ 同期時の楽観的排他検証に用いる期待更新日時 (@base_updated_at@、メタデータのみ更新の競合検出用)
     , baseMetadata  :: !(Maybe BaseMetadataSnapshot)
-      -- ^ 編集開始時点のフォルダ・タグ共通祖先スナップショット (3-way メタデータ自動解決用)
+      -- ^ 編集開始時点のフォルダ・タグ・ピン留め共通祖先スナップショット (3-way メタデータ自動解決用)
     , isLocalCreate :: !Bool
       -- ^ オフラインで新規作成された未登録文書か (@True@ なら同期時に @POST /api/documents@ を実行し ID を付け替える)
     , queuedAt      :: !UTCTime
@@ -391,7 +400,7 @@ data PendingSyncSave = PendingSyncSave
     } deriving (Eq, Show)
 
 instance ToJSON PendingSyncSave where
-    toJSON ps = Aeson.object
+    toJSON ps = Aeson.object $
         [ "docId"         Aeson..= ps.docId
         , "ownerId"       Aeson..= ps.ownerId
         , "title"         Aeson..= ps.title
@@ -404,7 +413,7 @@ instance ToJSON PendingSyncSave where
         , "baseMetadata"  Aeson..= ps.baseMetadata
         , "isLocalCreate" Aeson..= ps.isLocalCreate
         , "queuedAt"      Aeson..= ps.queuedAt
-        ]
+        ] <> maybe [] (\ p -> ["isPinned" Aeson..= p]) ps.isPinned
 
 instance FromJSON PendingSyncSave where
     parseJSON = Aeson.withObject "PendingSyncSave" $ \ obj ->
@@ -416,6 +425,7 @@ instance FromJSON PendingSyncSave where
             <*> obj Aeson..:  "format"
             <*> obj Aeson..:? "folder"
             <*> obj Aeson..:  "tags"
+            <*> obj Aeson..:? "isPinned"
             <*> obj Aeson..:  "baseRevision"
             <*> obj Aeson..:? "baseUpdatedAt"
             <*> obj Aeson..:? "baseMetadata"
@@ -521,6 +531,8 @@ data TabSyncEvent
       -- ^ 他タブが文書をサーバへ保存・同期完了した (所有者, 昇格前ローカル ID, 確定文書 ID, 確定リビジョン)
     | TabDocDeleted !UserId !DocumentId !TabDeleteKind
       -- ^ 他タブが文書をゴミ箱移動または完全削除した (所有者, 文書 ID, 削除種別)
+    | TabDocPinned !UserId !DocumentId !Bool
+      -- ^ 他タブが文書のピン留め状態を切り替えた (所有者, 文書 ID, 新しいピン留め状態)
     | TabPendingUpdated !UserId
       -- ^ 他タブが未同期キューまたは競合退避を更新した (所有者)
     | TabSyncLockReleased !UserId
@@ -549,6 +561,12 @@ instance ToJSON TabSyncEvent where
         ] <> case deleteKind of
             TabSoftDelete (Just ts) -> [ "deletedAt" Aeson..= ts ]
             _                       -> []
+    toJSON (TabDocPinned uid docId nextPinned) = Aeson.object
+        [ "type"     Aeson..= ("doc_pinned" :: Text)
+        , "ownerId"  Aeson..= uid
+        , "docId"    Aeson..= docId
+        , "isPinned" Aeson..= nextPinned
+        ]
     toJSON (TabPendingUpdated uid) = Aeson.object
         [ "type"    Aeson..= ("pending_updated" :: Text)
         , "ownerId" Aeson..= uid
@@ -586,6 +604,11 @@ instance FromJSON TabSyncEvent where
                     Nothing          -> pure TabPermanentDelete
                     Just other       -> fail ("Unknown TabDeleteKind: " <> Txt.unpack other)
                 pure (TabDocDeleted uid docId deleteKind)
+            "doc_pinned" ->
+                TabDocPinned
+                    <$> obj Aeson..: "ownerId"
+                    <*> obj Aeson..: "docId"
+                    <*> obj Aeson..: "isPinned"
             "pending_updated" ->
                 TabPendingUpdated <$> obj Aeson..: "ownerId"
             "sync_lock_released" ->
@@ -1494,6 +1517,20 @@ mkLocalDocumentId now seqNo =
         rawId = Txt.take 64 (localDocumentIdPrefix <> Txt.pack (show micros) <> "-" <> Txt.pack (show (abs seqNo)))
     in  mkDocumentId rawId
 
+-- | 2 つの 'BaseMetadataSnapshot' を統合する。
+-- 既存の最古スナップショット ('folder' / 'tags') を維持しつつ、旧スキーマ等で
+-- @isPinned == Nothing@ だった場合のみ後続スナップショットの 'isPinned' で補完する。
+mergeBaseMetadata ::
+       Maybe BaseMetadataSnapshot
+    -> Maybe BaseMetadataSnapshot
+    -> Maybe BaseMetadataSnapshot
+mergeBaseMetadata (Just prev) (Just incoming) = Just BaseMetadataSnapshot
+    { folder   = prev.folder
+    , tags     = prev.tags
+    , isPinned = prev.isPinned <|> incoming.isPinned
+    }
+mergeBaseMetadata prev incoming = prev <|> incoming
+
 -- | 未同期保存キューへ新しい保存項目を追加・集約する。
 -- 同一文書 ID の未同期項目がすでに存在する場合、最初に記録された 'baseRevision' と
 -- オフライン新規作成フラグ ('isLocalCreate') を維持して最新のタイトル・本文・メタデータへ更新する。
@@ -1513,9 +1550,10 @@ enqueuePendingSave incoming queue =
                 , format        = incoming.format
                 , folder        = incoming.folder
                 , tags          = incoming.tags
+                , isPinned      = incoming.isPinned <|> prev.isPinned
                 , baseRevision  = prev.baseRevision
                 , baseUpdatedAt = prev.baseUpdatedAt <|> incoming.baseUpdatedAt
-                , baseMetadata  = prev.baseMetadata <|> incoming.baseMetadata
+                , baseMetadata  = mergeBaseMetadata prev.baseMetadata incoming.baseMetadata
                 , isLocalCreate = prev.isLocalCreate || incoming.isLocalCreate
                 , queuedAt      = incoming.queuedAt
                 }
@@ -1531,7 +1569,7 @@ mergeLoadedPendingSaves ::
 mergeLoadedPendingSaves current loaded =
     Map.foldl' (flip enqueuePendingSave) loaded current
 
--- | 2 つの 'PendingSyncSave' の編集ペイロード（タイトル・本文・形式・フォルダ・タグ）に
+-- | 2 つの 'PendingSyncSave' の編集ペイロード（タイトル・本文・形式・フォルダ・タグ・ピン留め）に
 -- 実質的な差分があるか判定する。同期完了時に、同期送信スナップショットより新しい保存が
 -- 積まれていたかを 'queuedAt' の揺らぎに依存せず判定するために使用する。
 hasPendingSavePayloadDiff :: PendingSyncSave -> PendingSyncSave -> Bool
@@ -1541,6 +1579,7 @@ hasPendingSavePayloadDiff a b =
         || a.format /= b.format
         || a.folder /= b.folder
         || a.tags /= b.tags
+        || a.isPinned /= b.isPinned
 
 -- | 未同期保存キューから次に同期すべき 1 件を 'queuedAt' 昇順（同日時は 'docId' 昇順）で決定的に選ぶ。
 nextPendingSyncSave :: Map DocumentId PendingSyncSave -> Maybe PendingSyncSave
@@ -1571,7 +1610,7 @@ buildSyncCreateRequest ps = CreateDocumentRequest
     , format   = ps.format
     , folder   = ps.folder
     , tags     = ps.tags
-    , isPinned = False
+    , isPinned = fromMaybe False ps.isPinned
     }
 
 -- | 'PendingSyncSave' から楽観的排他チェック (@base_revision@ / @base_updated_at@) 付きの 'UpdateDocumentRequest' を構築する。
@@ -1582,7 +1621,7 @@ buildSyncUpdateRequest ps = UpdateDocumentRequest
     , format        = ps.format
     , folder        = ps.folder
     , tags          = ps.tags
-    , isPinned      = Nothing
+    , isPinned      = ps.isPinned
     , baseRevision  = Just ps.baseRevision
     , baseUpdatedAt = ps.baseUpdatedAt
     }
@@ -1628,17 +1667,18 @@ computeSyncStatus mSyncing queue conflicts
     | otherwise                = SyncIdle
 
 -- | 'DocumentSortOrder' に従って文書サマリ一覧を決定的に並べ替える。
+-- ピン留め文書 (@isPinned == True@) はすべてのソート順において通常文書より先頭に固定される。
 sortDocumentSummaries :: DocumentSortOrder -> [DocumentSummary] -> [DocumentSummary]
 sortDocumentSummaries sortOrder = case sortOrder of
-    SortUpdatedDesc -> sortOn (\ s -> (Down s.updatedAt, s.id))
-    SortUpdatedAsc  -> sortOn (\ s -> (s.updatedAt, s.id))
-    SortCreatedDesc -> sortOn (\ s -> (Down s.createdAt, s.id))
-    SortCreatedAsc  -> sortOn (\ s -> (s.createdAt, s.id))
-    SortTitleAsc    -> sortOn (\ s -> (Txt.toCaseFold (toText s.title), Down s.updatedAt, s.id))
-    SortTitleDesc   -> sortOn (\ s -> (Down (Txt.toCaseFold (toText s.title)), Down s.updatedAt, s.id))
+    SortUpdatedDesc -> sortOn (\ s -> (Down s.isPinned, Down s.updatedAt, s.id))
+    SortUpdatedAsc  -> sortOn (\ s -> (Down s.isPinned, s.updatedAt, s.id))
+    SortCreatedDesc -> sortOn (\ s -> (Down s.isPinned, Down s.createdAt, s.id))
+    SortCreatedAsc  -> sortOn (\ s -> (Down s.isPinned, s.createdAt, s.id))
+    SortTitleAsc    -> sortOn (\ s -> (Down s.isPinned, Txt.toCaseFold (toText s.title), Down s.updatedAt, s.id))
+    SortTitleDesc   -> sortOn (\ s -> (Down s.isPinned, Down (Txt.toCaseFold (toText s.title)), Down s.updatedAt, s.id))
 
 -- | オフライン時にローカルキャッシュ済み文書から指定フィルタ条件に一致するサマリ一覧を構築する。
--- 現在ユーザー所有の文書のみを対象とし、更新日時降順（同日時は文書 ID 昇順）で返す。
+-- 現在ユーザー所有の文書のみを対象とし、ピン留め優先＋更新日時降順（同日時は文書 ID 昇順）で返す。
 filterCachedDocuments ::
        UserId
     -> DocumentStatusFilter
@@ -1662,7 +1702,26 @@ filterCachedDocumentsSorted ::
     -> DocumentSortOrder
     -> [CachedDocument]
     -> [DocumentSummary]
-filterCachedDocumentsSorted uid statusFilter rawSearch mTag mFolder includeSubfolders sortOrder cachedDocs =
+filterCachedDocumentsSorted uid statusFilter rawSearch mTag mFolder includeSubfolders =
+    filterCachedDocumentsWithFilter
+        uid
+        statusFilter
+        rawSearch
+        mTag
+        (maybe FolderFilterAll (`FolderFilterPath` includeSubfolders) mFolder)
+
+-- | オフライン時にローカルキャッシュ済み文書から 'FolderFilter' (すべて・ルート未分類・指定フォルダ) と
+-- ソート順に一致するサマリ一覧を構築する。
+filterCachedDocumentsWithFilter ::
+       UserId
+    -> DocumentStatusFilter
+    -> Text
+    -> Maybe Tag
+    -> FolderFilter
+    -> DocumentSortOrder
+    -> [CachedDocument]
+    -> [DocumentSummary]
+filterCachedDocumentsWithFilter uid statusFilter rawSearch mTag folderFilter sortOrder cachedDocs =
     let matched :: [DocumentSummary]
         matched =
             [ toDocumentSummary cd.document
@@ -1670,7 +1729,7 @@ filterCachedDocumentsSorted uid statusFilter rawSearch mTag mFolder includeSubfo
             , cd.ownerId == uid
             , matchesStatus cd.document
             , matchesTag cd.document
-            , matchesFolder cd.document
+            , matchesFolderFilter folderFilter cd.document.folder
             , matchesSearch cd.document
             ]
     in  sortDocumentSummaries sortOrder matched
@@ -1685,16 +1744,6 @@ filterCachedDocumentsSorted uid statusFilter rawSearch mTag mFolder includeSubfo
     matchesTag doc = case mTag of
         Nothing -> True
         Just t  -> memberTag t doc.tags
-
-    matchesFolder :: Document -> Bool
-    matchesFolder doc = case mFolder of
-        Nothing -> True
-        Just targetFolder -> case doc.folder of
-            Nothing        -> False
-            Just docFolder ->
-                if includeSubfolders
-                    then isFolderPrefixOf targetFolder docFolder
-                    else docFolder == targetFolder
 
     matchesSearch :: Document -> Bool
     matchesSearch doc
@@ -1717,7 +1766,26 @@ filterCachedSummariesSorted ::
     -> DocumentSortOrder
     -> [CachedDocumentSummary]
     -> [DocumentSummary]
-filterCachedSummariesSorted uid statusFilter rawSearch mTag mFolder includeSubfolders sortOrder summaries =
+filterCachedSummariesSorted uid statusFilter rawSearch mTag mFolder includeSubfolders =
+    filterCachedSummariesWithFilter
+        uid
+        statusFilter
+        rawSearch
+        mTag
+        (maybe FolderFilterAll (`FolderFilterPath` includeSubfolders) mFolder)
+
+-- | オフライン時に本文抜きキャッシュメタデータ一覧 ('CachedDocumentSummary') から
+-- 'FolderFilter' (すべて・ルート未分類・指定フォルダ) とソート順に一致するサマリ一覧を構築する。
+filterCachedSummariesWithFilter ::
+       UserId
+    -> DocumentStatusFilter
+    -> Text
+    -> Maybe Tag
+    -> FolderFilter
+    -> DocumentSortOrder
+    -> [CachedDocumentSummary]
+    -> [DocumentSummary]
+filterCachedSummariesWithFilter uid statusFilter rawSearch mTag folderFilter sortOrder summaries =
     let matched :: [DocumentSummary]
         matched =
             [ cs.summary
@@ -1725,7 +1793,7 @@ filterCachedSummariesSorted uid statusFilter rawSearch mTag mFolder includeSubfo
             , cs.ownerId == uid
             , matchesDocumentStatus statusFilter cs.summary.deletedAt
             , matchesTag cs.summary
-            , matchesFolder cs.summary
+            , matchesFolderFilter folderFilter cs.summary.folder
             , matchesSearch cs.summary
             ]
     in  sortDocumentSummaries sortOrder matched
@@ -1738,16 +1806,6 @@ filterCachedSummariesSorted uid statusFilter rawSearch mTag mFolder includeSubfo
         Nothing -> True
         Just t  -> memberTag t s.tags
 
-    matchesFolder :: DocumentSummary -> Bool
-    matchesFolder s = case mFolder of
-        Nothing -> True
-        Just targetFolder -> case s.folder of
-            Nothing        -> False
-            Just docFolder ->
-                if includeSubfolders
-                    then isFolderPrefixOf targetFolder docFolder
-                    else docFolder == targetFolder
-
     matchesSearch :: DocumentSummary -> Bool
     matchesSearch s
         | Txt.null normalizedSearch = True
@@ -1755,6 +1813,17 @@ filterCachedSummariesSorted uid statusFilter rawSearch mTag mFolder includeSubfo
             Txt.isInfixOf normalizedSearch (Txt.toCaseFold (toText s.title))
                 || maybe False (Txt.isInfixOf normalizedSearch . Txt.toCaseFold . toText) s.folder
                 || any (Txt.isInfixOf normalizedSearch . Txt.toCaseFold . toText) (tagSetToList s.tags)
+
+matchesFolderFilter :: FolderFilter -> Maybe FolderPath -> Bool
+matchesFolderFilter FolderFilterAll  _        = True
+matchesFolderFilter FolderFilterRoot mDocFold = isNothing mDocFold
+matchesFolderFilter (FolderFilterPath targetFolder includeSubfolders) mDocFold =
+    case mDocFold of
+        Nothing        -> False
+        Just docFolder ->
+            if includeSubfolders
+                then isFolderPrefixOf targetFolder docFolder
+                else docFolder == targetFolder
 
 -- | キャッシュ済み文書の軽量メタデータ一覧から、稼働中文書が保有する一意・ソート済みの
 -- タグ一覧およびフォルダ一覧を再集計する (オフライン起動・オフライン保存時のフィルタ補完用)。

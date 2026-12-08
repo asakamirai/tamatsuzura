@@ -45,6 +45,7 @@ import           TamaTsuzura.Client.Api
     , buildHealthRequest
     , buildListDocumentsRequest
     , buildListFoldersRequest
+    , buildListFoldersRequestWithStatus
     , buildListRevisionsRequest
     , buildListTagsRequest
     , buildLoginRequest
@@ -54,6 +55,7 @@ import           TamaTsuzura.Client.Api
     , buildRestoreDocumentRequest
     , buildRestoreRevisionRequest
     , buildRevisionListQueryString
+    , buildSetDocumentPinnedRequest
     , buildSoftDeleteDocumentRequest
     , buildUpdateDocumentRequest
     , compareDocumentRevisions
@@ -89,6 +91,7 @@ import           TamaTsuzura.Client.Api
     , resolveAppBasePath
     , restoreDocument
     , restoreDocumentRevision
+    , setDocumentPinned
     , softDeleteDocument
     , updateDocument
     , withExpectedUserId
@@ -130,6 +133,7 @@ import           TamaTsuzura.Client.App
     , applyDocumentCreated
     , applyDocumentLoaded
     , applyDocumentPermanentlyDeleted
+    , applyDocumentPinned
     , applyDocumentRestored
     , applyDocumentSaved
     , applyDocumentSoftDeleted
@@ -214,6 +218,8 @@ import           TamaTsuzura.Client.App
     , resetRevisionHistory
     , resetWorkspaceForOfflineCached
     , resetWorkspaceForUnauthenticated
+    , resolveMergeMetadata
+    , selectedFolderPath
     , toStoredDraft
     , updateClient
     , validateEditorDraft
@@ -304,8 +310,23 @@ import           TamaTsuzura.Client.FileTransfer
     , sanitizeExportBaseName
     , stripUtf8Bom
     )
+import           TamaTsuzura.Client.FolderTree
+    ( FolderSelection(..)
+    , FolderTreeNode(..)
+    , FolderTreeRow(..)
+    , buildDuplicateDocumentRequest
+    , buildDuplicateTitle
+    , buildFolderTree
+    , buildFolderTreeWithSelected
+    , collectFolderListFromSummaries
+    , flattenVisibleFolderTree
+    , folderSelectionToFilter
+    , selectedFolderPathFromSelection
+    , toggleCollapsedFolder
+    )
 import           TamaTsuzura.Client.I18n
     ( EditorToolsMessages(..)
+    , OrganizeUiMessages(..)
     , PaletteUiMessages(..)
     , ShortcutUiMessages(..)
     , UiMessages(..)
@@ -379,7 +400,9 @@ import           TamaTsuzura.Client.OfflineSync
     , encodeUserExtensionPrefsJson
     , enqueuePendingSave
     , filterCachedDocuments
+    , filterCachedDocumentsWithFilter
     , filterCachedSummariesSorted
+    , filterCachedSummariesWithFilter
     , filterCursorPositionsForUser
     , insertCachedDocumentLru
     , isCachedAuthProfileExpired
@@ -387,6 +410,7 @@ import           TamaTsuzura.Client.OfflineSync
     , isMergeableConflict
     , isPermanentSyncError
     , maxStoredCursorPositions
+    , mergeBaseMetadata
     , mergeLoadedPendingSaves
     , mkLocalDocumentId
     , nextPendingSyncSave
@@ -396,6 +420,7 @@ import           TamaTsuzura.Client.OfflineSync
     , renameCursorPositionInMap
     , renameWritingGoalInMap
     , sanitizeWritingGoalsMap
+    , sortDocumentSummaries
     , toCachedDocumentSummary
     , upsertWritingGoal
     )
@@ -552,6 +577,7 @@ import           TamaTsuzura.Common.Api
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
+    , FolderCountEntry(..)
     , FolderFilter(..)
     , FolderListResponse(..)
     , HealthStatus(..)
@@ -625,7 +651,7 @@ import           TamaTsuzura.Common.Revision
     )
 import           TamaTsuzura.Common.Ruby              (BoutenConvertMode(..), RubyStyle(..))
 import           TamaTsuzura.Common.Text              (ToText(..), stripInlineMarkdownForSlug)
-import           TamaTsuzura.Common.Validation        (ValidationError(..), maxDocumentBodyBytes)
+import           TamaTsuzura.Common.Validation        (ValidationError(..), maxDocumentBodyBytes, maxDocumentTitleLength)
 import           TamaTsuzura.ExtensionApi             (CommandId(..), CommandName(..), Extension(..), ExtensionCategory(..), ExtensionCommand(..), ExtensionContext(..), ExtensionError(..), ExtensionId(..), ExtensionMetadata(..), ExtensionName(..), ExtensionResult(..), TextSelection(..), defaultExtensionVersion, validateExtensionRegistry)
 import           Test.Hspec                           (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldContain, shouldNotSatisfy, shouldReturn, shouldSatisfy)
 import           Test.QuickCheck                      (elements, forAll, listOf, property)
@@ -1134,7 +1160,7 @@ spec = do
                     { status            = StatusTrashed
                     , searchInput       = "  検索語  "
                     , selectedTag       = Just tagA
-                    , selectedFolder    = Just folderA
+                    , folderSelection   = FolderSelectPath folderA
                     , includeSubfolders = True
                     , sortOrder         = SortUpdatedDesc
                     }
@@ -2891,7 +2917,7 @@ spec = do
                         { status            = StatusTrashed
                         , searchInput       = defaultFilterState.searchInput
                         , selectedTag       = defaultFilterState.selectedTag
-                        , selectedFolder    = defaultFilterState.selectedFolder
+                        , folderSelection   = defaultFilterState.folderSelection
                         , includeSubfolders = defaultFilterState.includeSubfolders
                         , sortOrder         = defaultFilterState.sortOrder
                         }
@@ -3002,8 +3028,8 @@ spec = do
             let plainFilteredState :: ClientState
                 plainFilteredState = onlineState
                     { filterState      = defaultFilterState
-                        { selectedFolder = Just missingFolder
-                        , selectedTag    = Just missingTag
+                        { folderSelection = FolderSelectPath missingFolder
+                        , selectedTag     = Just missingTag
                         }
                     , availableFolders = []
                     , availableTags    = []
@@ -3538,8 +3564,8 @@ spec = do
                     , draft            = withDraftBody (DocumentBody "エクスポート本文") (draftFromDocument doc)
                     , draftBodyDirty   = True
                     , filterState      = defaultFilterState
-                        { selectedFolder = Just folderVal
-                        , selectedTag    = Just tagVal
+                        { folderSelection = FolderSelectPath folderVal
+                        , selectedTag     = Just tagVal
                         }
                     }
 
@@ -4784,6 +4810,7 @@ spec = do
                     , format        = FormatMarkdown
                     , folder        = Nothing
                     , tags          = emptyTagSet
+                    , isPinned      = Nothing
                     , baseRevision  = rev1
                     , baseUpdatedAt = Nothing
                     , baseMetadata  = Nothing
@@ -4800,6 +4827,7 @@ spec = do
                     , format        = pending1.format
                     , folder        = pending1.folder
                     , tags          = pending1.tags
+                    , isPinned      = Nothing
                     , baseRevision  = rev2
                     , baseUpdatedAt = Nothing
                     , baseMetadata  = Nothing
@@ -5029,8 +5057,8 @@ spec = do
 
                 pendingAll :: [PendingSyncSave]
                 pendingAll =
-                    [ PendingSyncSave docA.id aliceId docA.title docA.body docA.format Nothing emptyTagSet initialRevisionNumber Nothing Nothing False sampleUtcTime
-                    , PendingSyncSave docB.id bobId docB.title docB.body docB.format Nothing emptyTagSet initialRevisionNumber Nothing Nothing False sampleUtcTime
+                    [ PendingSyncSave docA.id aliceId docA.title docA.body docA.format Nothing emptyTagSet Nothing initialRevisionNumber Nothing Nothing False sampleUtcTime
+                    , PendingSyncSave docB.id bobId docB.title docB.body docB.format Nothing emptyTagSet Nothing initialRevisionNumber Nothing Nothing False sampleUtcTime
                     ]
 
                 loaded :: ClientState
@@ -5069,6 +5097,7 @@ spec = do
                     , format        = FormatMarkdown
                     , folder        = Nothing
                     , tags          = emptyTagSet
+                    , isPinned      = Nothing
                     , baseRevision  = initialRevisionNumber
                     , baseUpdatedAt = Nothing
                     , baseMetadata  = Nothing
@@ -5085,6 +5114,7 @@ spec = do
                     , format        = pCreate.format
                     , folder        = pCreate.folder
                     , tags          = pCreate.tags
+                    , isPinned      = Nothing
                     , baseRevision  = pCreate.baseRevision
                     , baseUpdatedAt = Nothing
                     , baseMetadata  = Nothing
@@ -5351,6 +5381,7 @@ spec = do
                     , format        = FormatMarkdown
                     , folder        = Nothing
                     , tags          = emptyTagSet
+                    , isPinned      = Nothing
                     , baseRevision  = initialRevisionNumber
                     , baseUpdatedAt = Nothing
                     , baseMetadata  = Nothing
@@ -5476,9 +5507,9 @@ spec = do
             let rev1 = initialRevisionNumber
                 rev2 = nextRevisionNumber rev1
                 dbPending :: PendingSyncSave
-                dbPending = PendingSyncSave localId uid doc1.title (DocumentBody "old") FormatMarkdown Nothing emptyTagSet rev1 Nothing Nothing True sampleUtcTime
+                dbPending = PendingSyncSave localId uid doc1.title (DocumentBody "old") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing True sampleUtcTime
                 memPending :: PendingSyncSave
-                memPending = PendingSyncSave localId uid doc1.title (DocumentBody "new") FormatMarkdown Nothing emptyTagSet rev2 Nothing Nothing False sampleLaterUtcTime
+                memPending = PendingSyncSave localId uid doc1.title (DocumentBody "new") FormatMarkdown Nothing emptyTagSet Nothing rev2 Nothing Nothing False sampleLaterUtcTime
                 mergedPending :: Map.Map DocumentId PendingSyncSave
                 mergedPending = mergeLoadedPendingSaves (Map.singleton localId memPending) (Map.singleton localId dbPending)
             fmap (.body) (Map.lookup localId mergedPending) `shouldBe` Just (DocumentBody "new")
@@ -5487,9 +5518,9 @@ spec = do
 
             -- 5. Head-of-line blocking: 500 on doc1 skips to doc2; 413 on doc1 stashes to syncConflicts and continues to doc2
             let p1 :: PendingSyncSave
-                p1 = PendingSyncSave doc1.id uid doc1.title (DocumentBody "edit1") FormatMarkdown Nothing emptyTagSet rev1 Nothing Nothing False sampleUtcTime
+                p1 = PendingSyncSave doc1.id uid doc1.title (DocumentBody "edit1") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing False sampleUtcTime
                 p2 :: PendingSyncSave
-                p2 = PendingSyncSave doc2.id uid doc2.title (DocumentBody "edit2") FormatMarkdown Nothing emptyTagSet rev1 Nothing Nothing False sampleLaterUtcTime
+                p2 = PendingSyncSave doc2.id uid doc2.title (DocumentBody "edit2") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing False sampleLaterUtcTime
                 doc2Rev2 :: Document
                 doc2Rev2 = withDocRevision rev2 (withDocBody (DocumentBody "edit2") doc2)
             failModeRef <- newIORef (500 :: Int)
@@ -5573,7 +5604,7 @@ spec = do
 
             -- 8. SyncItemCompleted preserves newer pendingSaves (mSupersededPending) for both same-ID and local-to-server ID reconciliation
             let p1Newer :: PendingSyncSave
-                p1Newer = PendingSyncSave doc1.id uid doc1.title (DocumentBody "同期中に追加保存された本文") FormatMarkdown Nothing emptyTagSet rev1 Nothing Nothing False sampleLaterUtcTime
+                p1Newer = PendingSyncSave doc1.id uid doc1.title (DocumentBody "同期中に追加保存された本文") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing False sampleLaterUtcTime
                 doc1Rev2 :: Document
                 doc1Rev2 = withDocRevision rev2 (withDocBody (DocumentBody "edit1") doc1)
                 syncingSuperseded :: ClientState
@@ -5599,9 +5630,9 @@ spec = do
             readIORef delPendingSupersededRef `shouldReturn` []
 
             let pLocalSent :: PendingSyncSave
-                pLocalSent = PendingSyncSave localId uid doc1.title (DocumentBody "初稿") FormatMarkdown Nothing emptyTagSet rev1 Nothing Nothing True sampleUtcTime
+                pLocalSent = PendingSyncSave localId uid doc1.title (DocumentBody "初稿") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing True sampleUtcTime
                 pLocalNewer :: PendingSyncSave
-                pLocalNewer = PendingSyncSave localId uid doc1.title (DocumentBody "作成同期中の追記") FormatMarkdown Nothing emptyTagSet rev1 Nothing Nothing True sampleLaterUtcTime
+                pLocalNewer = PendingSyncSave localId uid doc1.title (DocumentBody "作成同期中の追記") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing True sampleLaterUtcTime
                 syncingLocalSup :: ClientState
                 syncingLocalSup = authBase
                     { syncingDocId = Just localId
@@ -5705,7 +5736,7 @@ spec = do
                 conflict = SyncConflict
                     { docId      = doc.id
                     , ownerId    = uid
-                    , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "退避ローカル本文") FormatMarkdown Nothing emptyTagSet doc.revision Nothing Nothing False sampleUtcTime
+                    , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "退避ローカル本文") FormatMarkdown Nothing emptyTagSet Nothing doc.revision Nothing Nothing False sampleUtcTime
                     , detectedAt = sampleLaterUtcTime
                     , reason     = jaMessages.errSyncConflictReason
                     , kind       = ConflictRevisionMismatch
@@ -5870,7 +5901,7 @@ spec = do
                 conflict = SyncConflict
                     { docId      = docBase.id
                     , ownerId    = uid
-                    , localSave  = PendingSyncSave docBase.id uid docBase.title (DocumentBody "header\nlocal-edit\nfooter\n") FormatMarkdown Nothing emptyTagSet rev1 Nothing Nothing False sampleUtcTime
+                    , localSave  = PendingSyncSave docBase.id uid docBase.title (DocumentBody "header\nlocal-edit\nfooter\n") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing False sampleUtcTime
                     , detectedAt = sampleLaterUtcTime
                     , reason     = jaMessages.errSyncConflictReason
                     , kind       = ConflictRevisionMismatch
@@ -6031,7 +6062,7 @@ spec = do
                 conflictClean = SyncConflict
                     { docId      = doc.id
                     , ownerId    = uid
-                    , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "A-LOCAL\nb\nc\n") FormatMarkdown Nothing emptyTagSet rev1 Nothing Nothing False sampleUtcTime
+                    , localSave  = PendingSyncSave doc.id uid doc.title (DocumentBody "A-LOCAL\nb\nc\n") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing False sampleUtcTime
                     , detectedAt = sampleLaterUtcTime
                     , reason     = jaMessages.errSyncConflictReason
                     , kind       = ConflictRevisionMismatch
@@ -6148,6 +6179,7 @@ spec = do
                     , format        = FormatMarkdown
                     , folder        = Just localFolder
                     , tags          = expectPureTagSet localTag
+                    , isPinned      = Nothing
                     , baseRevision  = rev1
                     , baseUpdatedAt = Nothing
                     , baseMetadata  = Nothing
@@ -6926,6 +6958,7 @@ spec = do
                     , format        = FormatMarkdown
                     , folder        = Nothing
                     , tags          = emptyTagSet
+                    , isPinned      = Nothing
                     , baseRevision  = doc.revision
                     , baseUpdatedAt = Nothing
                     , baseMetadata  = Nothing
@@ -6978,6 +7011,7 @@ spec = do
                     , format        = FormatMarkdown
                     , folder        = Nothing
                     , tags          = emptyTagSet
+                    , isPinned      = Nothing
                     , baseRevision  = initialRevisionNumber
                     , baseUpdatedAt = Nothing
                     , baseMetadata  = Nothing
@@ -7243,9 +7277,10 @@ spec = do
                     , format        = FormatMarkdown
                     , folder        = Just folderBase
                     , tags          = tagsBase
+                    , isPinned      = Nothing
                     , baseRevision  = doc.revision
                     , baseUpdatedAt = Just sampleUtcTime
-                    , baseMetadata  = Just (BaseMetadataSnapshot (Just folderBase) tagsBase)
+                    , baseMetadata  = Just (BaseMetadataSnapshot (Just folderBase) tagsBase Nothing)
                     , isLocalCreate = False
                     , queuedAt      = sampleLaterUtcTime
                     }
@@ -7327,6 +7362,7 @@ spec = do
                     , format        = FormatMarkdown
                     , folder        = Nothing
                     , tags          = emptyTagSet
+                    , isPinned      = Nothing
                     , baseRevision  = initialRevisionNumber
                     , baseUpdatedAt = Nothing
                     , baseMetadata  = Nothing
@@ -7799,9 +7835,10 @@ spec = do
                     , format        = docA.format
                     , folder        = docA.folder
                     , tags          = docA.tags
+                    , isPinned      = Nothing
                     , baseRevision  = docA.revision
                     , baseUpdatedAt = Just docA.updatedAt
-                    , baseMetadata  = Just (BaseMetadataSnapshot docA.folder docA.tags)
+                    , baseMetadata  = Just (BaseMetadataSnapshot docA.folder docA.tags (Just docA.isPinned))
                     , isLocalCreate = False
                     , queuedAt      = sampleLaterUtcTime
                     }
@@ -8066,7 +8103,7 @@ spec = do
             let localDoc :: Document
                 localDoc = Document localId localTitle (DocumentBody "local") FormatMarkdown Nothing emptyTagSet False initialRevisionNumber sampleLaterUtcTime sampleLaterUtcTime Nothing
                 localPs :: PendingSyncSave
-                localPs = PendingSyncSave localId uid localTitle (DocumentBody "local") FormatMarkdown Nothing emptyTagSet initialRevisionNumber (Just sampleLaterUtcTime) Nothing True sampleLaterUtcTime
+                localPs = PendingSyncSave localId uid localTitle (DocumentBody "local") FormatMarkdown Nothing emptyTagSet Nothing initialRevisionNumber (Just sampleLaterUtcTime) Nothing True sampleLaterUtcTime
                 sWithLocalPending :: ClientState
                 sWithLocalPending = authBase
                     { listRequestSeq     = 1
@@ -8256,9 +8293,10 @@ spec = do
                     , format        = FormatMarkdown
                     , folder        = Nothing -- unmodified locally vs base!
                     , tags          = expectPureTagSet tagBase -- unmodified locally vs base!
+                    , isPinned      = Nothing
                     , baseRevision  = initialRevisionNumber
                     , baseUpdatedAt = Just sampleUtcTime
-                    , baseMetadata  = Just (BaseMetadataSnapshot Nothing (expectPureTagSet tagBase))
+                    , baseMetadata  = Just (BaseMetadataSnapshot Nothing (expectPureTagSet tagBase) Nothing)
                     , isLocalCreate = False
                     , queuedAt      = sampleLaterUtcTime
                     }
@@ -8494,6 +8532,7 @@ spec = do
                     , format        = docSrv.format
                     , folder        = docSrv.folder
                     , tags          = docSrv.tags
+                    , isPinned      = Nothing
                     , baseRevision  = docSrv.revision
                     , baseUpdatedAt = Just docSrv.updatedAt
                     , baseMetadata  = Nothing
@@ -8609,6 +8648,7 @@ spec = do
                     , format        = FormatMarkdown
                     , folder        = Nothing
                     , tags          = emptyTagSet
+                    , isPinned      = Nothing
                     , baseRevision  = srvDoc.revision
                     , baseUpdatedAt = Just srvDoc.updatedAt
                     , baseMetadata  = Nothing
@@ -8624,6 +8664,7 @@ spec = do
                     , format        = FormatMarkdown
                     , folder        = Nothing
                     , tags          = emptyTagSet
+                    , isPinned      = Nothing
                     , baseRevision  = initialRevisionNumber
                     , baseUpdatedAt = Nothing
                     , baseMetadata  = Nothing
@@ -8943,6 +8984,7 @@ spec = do
                     , format        = doc.format
                     , folder        = doc.folder
                     , tags          = doc.tags
+                    , isPinned      = Nothing
                     , baseRevision  = doc.revision
                     , baseUpdatedAt = Just doc.updatedAt
                     , baseMetadata  = Nothing
@@ -10048,6 +10090,7 @@ spec = do
                     , format        = localDoc.format
                     , folder        = localDoc.folder
                     , tags          = localDoc.tags
+                    , isPinned      = Nothing
                     , baseRevision  = initialRevisionNumber
                     , baseUpdatedAt = Nothing
                     , baseMetadata  = Nothing
@@ -10248,6 +10291,7 @@ spec = do
                     , format        = docV1.format
                     , folder        = docV1.folder
                     , tags          = docV1.tags
+                    , isPinned      = Nothing
                     , baseRevision  = docV1.revision
                     , baseUpdatedAt = Just docV1.updatedAt
                     , baseMetadata  = Nothing
@@ -13393,16 +13437,16 @@ spec = do
                 fltSearchOnly :: FilterState
                 fltSearchOnly = fltDefault { searchInput = "議事録" }
                 fltFolderOnly :: FilterState
-                fltFolderOnly = fltDefault { selectedFolder = Just fp }
+                fltFolderOnly = fltDefault { folderSelection = FolderSelectPath fp }
                 fltTagOnly :: FilterState
                 fltTagOnly = fltDefault { selectedTag = Just tag }
                 fltSortOnly :: FilterState
                 fltSortOnly = fltDefault { sortOrder = SortTitleAsc }
                 fltAll :: FilterState
                 fltAll = fltDefault
-                    { selectedFolder = Just fp
-                    , selectedTag    = Just tag
-                    , sortOrder      = SortCreatedDesc
+                    { folderSelection = FolderSelectPath fp
+                    , selectedTag     = Just tag
+                    , sortOrder       = SortCreatedDesc
                     }
 
             activeDetailFilterCount fltDefault    `shouldBe` 0
@@ -13439,8 +13483,8 @@ spec = do
             let stFilteredCollapsed :: ClientState
                 stFilteredCollapsed = stNarrowCompact
                     { filterState = defaultFilterState
-                        { selectedFolder = Just fp
-                        , sortOrder      = SortTitleAsc
+                        { folderSelection = FolderSelectPath fp
+                        , sortOrder       = SortTitleAsc
                         }
                     }
                 htmlFilteredCollapsed :: Text
@@ -14457,7 +14501,7 @@ spec = do
             tagTrash <- expectRight (mkTag "退避")
             let folderFilteredHtml :: Text
                 folderFilteredHtml = renderStateHtml trashBase
-                    { filterState = trashBase.filterState { selectedFolder = Just fpTrash }
+                    { filterState = trashBase.filterState { folderSelection = FolderSelectPath fpTrash }
                     }
                 tagFilteredHtml :: Text
                 tagFilteredHtml = renderStateHtml trashBase
@@ -14826,6 +14870,7 @@ spec = do
                     , format        = localDoc.format
                     , folder        = Nothing
                     , tags          = emptyTagSet
+                    , isPinned      = Nothing
                     , baseRevision  = initialRevisionNumber
                     , baseUpdatedAt = Just sampleUtcTime
                     , baseMetadata  = Nothing
@@ -16728,6 +16773,585 @@ spec = do
                 stUnauth = (initialClientState bundledExtensions) { commandPaletteOpen = True }
             Txt.isInfixOf "tt-command-palette" (renderClientHtml stUnauth) `shouldBe` False
 
+    describe "M51 Phase 2: Pinning, Collapsible Folder Hierarchy Tree, Document Duplication & Offline Sync" $ do
+        it "builds folder hierarchy tree with synthetic parents, rolled-up subtree counts, collapse/expand, and QuickCheck count invariants" $ do
+            fpA <- expectRight (mkFolderPath "novel/part1/ch1")
+            fpB <- expectRight (mkFolderPath "novel/part1/ch2")
+            fpC <- expectRight (mkFolderPath "novel")
+            fpD <- expectRight (mkFolderPath "work/notes")
+            fpParent <- expectRight (mkFolderPath "novel/part1")
+            fpWork <- expectRight (mkFolderPath "work")
+            fpSelectedMissing <- expectRight (mkFolderPath "archive/2025")
+
+            selectedFolderPathFromSelection FolderSelectAll `shouldBe` Nothing
+            selectedFolderPathFromSelection FolderSelectRoot `shouldBe` Nothing
+            selectedFolderPathFromSelection (FolderSelectPath fpC) `shouldBe` Just fpC
+            folderSelectionToFilter FolderSelectAll True `shouldBe` FolderFilterAll
+            folderSelectionToFilter FolderSelectRoot True `shouldBe` FolderFilterRoot
+            folderSelectionToFilter (FolderSelectPath fpC) False `shouldBe` FolderFilterPath fpC False
+
+            let resp :: FolderListResponse
+                resp = FolderListResponse
+                    { folders      = [fpC, fpA, fpB, fpD]
+                    , folderCounts =
+                        [ FolderCountEntry fpC 1
+                        , FolderCountEntry fpA 2
+                        , FolderCountEntry fpB 3
+                        , FolderCountEntry fpD 4
+                        ]
+                    , rootCount    = 5
+                    , totalCount   = 15
+                    }
+                roots :: [FolderTreeNode]
+                roots = buildFolderTree resp
+            map (.path) roots `shouldBe` [fpC, fpWork]
+            case roots of
+                [novelNode, workNode] -> do
+                    novelNode.directCount `shouldBe` 1
+                    novelNode.subtreeCount `shouldBe` 6
+                    workNode.directCount `shouldBe` 0
+                    workNode.subtreeCount `shouldBe` 4
+                other -> expectationFailure ("Expected 2 root folder nodes, got: " <> show (length other))
+
+            -- Flattening expands all by default, and collapsing parent hides all descendants
+            let allRows :: [FolderTreeRow]
+                allRows = flattenVisibleFolderTree Set.empty roots
+            map (.path) allRows `shouldBe` [fpC, fpParent, fpA, fpB, fpWork, fpD]
+            map (.depth) allRows `shouldBe` [0, 1, 2, 2, 0, 1]
+            let collapsed1 :: Set.Set FolderPath
+                collapsed1 = toggleCollapsedFolder fpParent Set.empty
+                rowsAfterCollapse :: [FolderTreeRow]
+                rowsAfterCollapse = flattenVisibleFolderTree collapsed1 roots
+            map (.path) rowsAfterCollapse `shouldBe` [fpC, fpParent, fpWork, fpD]
+            toggleCollapsedFolder fpParent collapsed1 `shouldBe` Set.empty
+
+            -- buildFolderTreeWithSelected synthesizes missing selected folder & ancestor with 0 counts
+            let withMissing :: [FolderTreeRow]
+                withMissing = flattenVisibleFolderTree Set.empty (buildFolderTreeWithSelected (Just fpSelectedMissing) resp)
+            any (\ r -> r.path == fpSelectedMissing && r.directCount == 0 && r.subtreeCount == 0) withMissing `shouldBe` True
+
+            -- collectFolderListFromSummaries respects owner isolation & Active/Trashed/All status
+            uidAlice <- mkSampleUserId "user-alice"
+            uidBob <- mkSampleUserId "user-bob"
+            docRoot <- mkSampleDocument "doc-m51-root" "ルート文書"
+            docNovel <- mkSampleDocument "doc-m51-novel" "小説文書"
+            docTrash <- mkSampleDocument "doc-m51-trash" "ゴミ箱文書"
+            docBob <- mkSampleDocument "doc-m51-bob" "他ユーザー文書"
+            let docNovelInFolder = Document docNovel.id docNovel.title docNovel.body docNovel.format (Just fpA) docNovel.tags False docNovel.revision docNovel.createdAt docNovel.updatedAt Nothing
+                docTrashInFolder = Document docTrash.id docTrash.title docTrash.body docTrash.format (Just fpD) docTrash.tags False docTrash.revision docTrash.createdAt docTrash.updatedAt (Just sampleLaterUtcTime)
+                summaryMap :: Map.Map DocumentId CachedDocumentSummary
+                summaryMap = Map.fromList
+                    [ (docRoot.id, CachedDocumentSummary uidAlice (toDocumentSummary docRoot) sampleUtcTime)
+                    , (docNovelInFolder.id, CachedDocumentSummary uidAlice (toDocumentSummary docNovelInFolder) sampleUtcTime)
+                    , (docTrashInFolder.id, CachedDocumentSummary uidAlice (toDocumentSummary docTrashInFolder) sampleUtcTime)
+                    , (docBob.id, CachedDocumentSummary uidBob (toDocumentSummary docBob) sampleUtcTime)
+                    ]
+                activeFolders :: FolderListResponse
+                activeFolders = collectFolderListFromSummaries uidAlice StatusActive summaryMap
+                trashedFolders :: FolderListResponse
+                trashedFolders = collectFolderListFromSummaries uidAlice StatusTrashed summaryMap
+                allFoldersRes :: FolderListResponse
+                allFoldersRes = collectFolderListFromSummaries uidAlice StatusAll summaryMap
+            activeFolders.rootCount `shouldBe` 1
+            activeFolders.totalCount `shouldBe` 2
+            activeFolders.folderCounts `shouldBe` [FolderCountEntry fpA 1]
+            trashedFolders.rootCount `shouldBe` 0
+            trashedFolders.totalCount `shouldBe` 1
+            trashedFolders.folderCounts `shouldBe` [FolderCountEntry fpD 1]
+            allFoldersRes.totalCount `shouldBe` 3
+
+        it "preserves folder tree subtree count invariants across arbitrary folder entries (QuickCheck)" $
+            property $
+                forAll (listOf (elements ["a", "a/b", "a/b/c", "x/y", "x/z", "root1"])) $ \ rawPaths ->
+                    let grouped :: Map.Map FolderPath Int
+                        grouped = foldr
+                            (\ raw acc -> case mkFolderPath raw of
+                                Right fp -> Map.insertWith (+) fp 1 acc
+                                Left _   -> acc
+                            )
+                            Map.empty
+                            rawPaths
+                        entriesList :: [FolderCountEntry]
+                        entriesList = [FolderCountEntry fp cnt | (fp, cnt) <- Map.toAscList grouped]
+                        rootCnt :: Int
+                        rootCnt = 2
+                        totalCnt :: Int
+                        totalCnt = rootCnt + sum (map (.count) entriesList)
+                        resp :: FolderListResponse
+                        resp = FolderListResponse (map (.folder) entriesList) entriesList rootCnt totalCnt
+                        roots :: [FolderTreeNode]
+                        roots = buildFolderTree resp
+                        checkNode :: FolderTreeNode -> Bool
+                        checkNode n =
+                            n.subtreeCount >= n.directCount
+                                && n.subtreeCount == n.directCount + sum (map (.subtreeCount) n.children)
+                                && all checkNode n.children
+                    in  all checkNode roots && sum (map (.subtreeCount) roots) + rootCnt == totalCnt
+
+        it "builds duplicate document title and CreateDocumentRequest with isPinned = False and QuickCheck length bound" $ do
+            let untitled :: Text
+                untitled = jaMessages.organizeUi.duplicateUntitledLabel
+                suffix :: Text
+                suffix = jaMessages.organizeUi.duplicateTitleSuffix
+            toText (buildDuplicateTitle untitled suffix emptyDocumentTitle)
+                `shouldBe` untitled
+            sampleTitle <- expectRight (mkDocumentTitle "第一章")
+            toText (buildDuplicateTitle untitled suffix sampleTitle)
+                `shouldBe` ("第一章" <> suffix)
+            fp <- expectRight (mkFolderPath "novel/ch1")
+            tagA <- expectRight (mkTag "草稿")
+            docSrc <- mkSampleDocument "doc-dup-src" "元文書"
+            let pinnedSrc :: Document
+                pinnedSrc = Document docSrc.id docSrc.title (DocumentBody "# 元本文") FormatPlainText (Just fp) (expectPureTagSet tagA) True docSrc.revision docSrc.createdAt docSrc.updatedAt Nothing
+            dupReq <- expectRight (buildDuplicateDocumentRequest untitled suffix pinnedSrc)
+            toText dupReq.title `shouldBe` ("元文書" <> suffix)
+            dupReq.body `shouldBe` DocumentBody "# 元本文"
+            dupReq.format `shouldBe` FormatPlainText
+            dupReq.folder `shouldBe` Just fp
+            dupReq.tags `shouldBe` expectPureTagSet tagA
+            dupReq.isPinned `shouldBe` False
+
+        it "bounds buildDuplicateTitle length to maxDocumentTitleLength (QuickCheck)" $
+            property $
+                forAll (listOf (elements ['a', 'あ', '漢', '1', ' '])) $ \ chars ->
+                    let raw :: Text
+                        raw = Txt.take maxDocumentTitleLength (Txt.pack chars)
+                    in  case mkDocumentTitle raw of
+                            Left _ -> True
+                            Right validTitle ->
+                                let dupTitle = buildDuplicateTitle "無題" " (コピー)" validTitle
+                                in  Txt.length (toText dupTitle) <= maxDocumentTitleLength
+
+        it "builds PUT /api/documents/{id}/pin and status-aware GET /api/folders requests, sorts pinned-first across all 6 orders, and handles root/pinned offline sync" $ do
+            docId <- expectRight (mkDocumentId "doc-pin-api")
+            csrf <- mkSampleCsrfToken
+            let pinReq :: HttpRequest
+                pinReq = buildSetDocumentPinnedRequest (mkApiBaseUrl "/notes") csrf docId True
+            pinReq.method `shouldBe` MethodPut
+            pinReq.url `shouldBe` "/notes/api/documents/doc-pin-api/pin"
+            pinReq.headers `shouldContain` [(csrfHeaderName, toText csrf)]
+            pinReq.body `shouldBe` Just "{\"is_pinned\":true}"
+
+            doc1 <- mkSampleDocument "doc-sort-1" "AAA"
+            doc2 <- mkSampleDocument "doc-sort-2" "ZZZ"
+            let sUnpinned :: DocumentSummary
+                sUnpinned = toDocumentSummary doc1
+                sPinned :: DocumentSummary
+                sPinned = DocumentSummary doc2.id doc2.title doc2.format doc2.folder doc2.tags True doc2.revision doc2.createdAt doc2.updatedAt Nothing
+            pinRef <- newIORef Nothing
+            let pinClient :: ApiClient
+                pinClient = ApiClient
+                    { baseUrl        = defaultApiBaseUrl
+                    , transport      = recordingTransport pinRef (Right (mkHttpResponse 200 (encodeStrict sPinned)))
+                    , expectedUserId = Nothing
+                    }
+            ePinResp <- setDocumentPinned pinClient csrf doc2.id True
+            ePinResp `shouldBe` Right sPinned
+            fmap (.url) <$> readIORef pinRef `shouldReturn` Just "/api/documents/doc-sort-2/pin"
+
+            (buildListFoldersRequestWithStatus defaultApiBaseUrl StatusActive).url `shouldBe` "/api/folders"
+            (buildListFoldersRequestWithStatus defaultApiBaseUrl StatusTrashed).url `shouldBe` "/api/folders?status=trashed"
+            (buildListFoldersRequestWithStatus defaultApiBaseUrl StatusAll).url `shouldBe` "/api/folders?status=all"
+
+            let allOrders :: [DocumentSortOrder]
+                allOrders = [SortUpdatedDesc, SortUpdatedAsc, SortCreatedDesc, SortCreatedAsc, SortTitleAsc, SortTitleDesc]
+            forM_ allOrders $ \ ord ->
+                map (.id) (sortDocumentSummaries ord [sUnpinned, sPinned]) `shouldBe` [sPinned.id, sUnpinned.id]
+
+            -- Offline filtering supports FolderFilterRoot (unfoldered only)
+            uid <- mkSampleUserId "user-alice"
+            fpWork <- expectRight (mkFolderPath "work")
+            let docInFolder :: Document
+                docInFolder = Document doc2.id doc2.title doc2.body doc2.format (Just fpWork) doc2.tags False doc2.revision doc2.createdAt doc2.updatedAt Nothing
+                cachedDocs :: [CachedDocument]
+                cachedDocs = [CachedDocument uid doc1 sampleUtcTime, CachedDocument uid docInFolder sampleUtcTime]
+                cachedSums :: [CachedDocumentSummary]
+                cachedSums = map toCachedDocumentSummary cachedDocs
+            map (.id) (filterCachedDocumentsWithFilter uid StatusActive "" Nothing FolderFilterRoot SortUpdatedDesc cachedDocs)
+                `shouldBe` [doc1.id]
+            map (.id) (filterCachedSummariesWithFilter uid StatusActive "" Nothing FolderFilterRoot SortUpdatedDesc cachedSums)
+                `shouldBe` [doc1.id]
+
+            -- PendingSyncSave & BaseMetadataSnapshot JSON backward compatibility + TabDocPinned roundtrip
+            let legacyPendingJson :: Text
+                legacyPendingJson =
+                    "{\"ok\":true,\"items\":[{\"docId\":\"doc-sort-1\",\"ownerId\":\"user-alice\",\"title\":\"AAA\","
+                        <> "\"body\":\"b\",\"format\":\"markdown\",\"folder\":null,\"tags\":[],"
+                        <> "\"baseRevision\":1,\"baseUpdatedAt\":null,\"baseMetadata\":{\"folder\":null,\"tags\":[]},"
+                        <> "\"isLocalCreate\":false,\"queuedAt\":\"2026-11-20T09:30:00Z\"}]}"
+            decodedLegacy <- expectRight (decodePendingSyncSaveListJson legacyPendingJson)
+            case decodedLegacy of
+                [ps] -> do
+                    ps.isPinned `shouldBe` Nothing
+                    (ps.baseMetadata >>= (.isPinned)) `shouldBe` Nothing
+                other -> expectationFailure ("Expected 1 decoded PendingSyncSave, got: " <> show (length other))
+
+            let pinPending :: PendingSyncSave
+                pinPending = PendingSyncSave doc1.id uid doc1.title doc1.body FormatMarkdown Nothing emptyTagSet (Just True) initialRevisionNumber Nothing (Just (BaseMetadataSnapshot Nothing emptyTagSet (Just False))) False sampleUtcTime
+                editWithoutPin :: PendingSyncSave
+                editWithoutPin = PendingSyncSave doc1.id uid doc1.title (DocumentBody "edited") FormatMarkdown Nothing emptyTagSet Nothing initialRevisionNumber Nothing Nothing False sampleLaterUtcTime
+                mergedMap :: Map.Map DocumentId PendingSyncSave
+                mergedMap = enqueuePendingSave editWithoutPin (enqueuePendingSave pinPending Map.empty)
+            (Map.lookup doc1.id mergedMap >>= (.isPinned)) `shouldBe` Just True
+            (buildSyncUpdateRequest pinPending).isPinned `shouldBe` Just True
+            (buildSyncCreateRequest pinPending).isPinned `shouldBe` True
+            decodePendingSyncSaveListJson ("{\"ok\":true,\"items\":[" <> encodePendingSyncSaveJson pinPending <> "]}")
+                `shouldBe` Right [pinPending]
+
+            let tabPinEv :: TabSyncEvent
+                tabPinEv = TabDocPinned uid doc1.id True
+            decodeTabSyncEventJson (encodeTabSyncEventJson tabPinEv) `shouldBe` Just tabPinEv
+
+        it "orchestrates online/offline pinning, cross-tab TabDocPinned, online/offline duplication, folder tree filter, 3-way merge MetaFieldPinned, and M51 view HTML" $ do
+            authBase <- mkAuthenticatedState
+            uid <- mkSampleUserId "user-alice"
+            fpWork <- expectRight (mkFolderPath "work/notes")
+            docA <- mkSampleDocument "doc-m51-a" "文書A"
+            docB <- mkSampleDocument "doc-m51-b" "文書B"
+            dupServerDoc <- mkSampleDocument "doc-m51-dup" "文書A (コピー)"
+            let docBUpdated :: Document
+                docBUpdated = Document docB.id docB.title docB.body docB.format (Just fpWork) docB.tags False docB.revision docB.createdAt sampleLaterUtcTime Nothing
+                pinnedSummaryA :: DocumentSummary
+                pinnedSummaryA = DocumentSummary docA.id docA.title docA.format docA.folder docA.tags True docA.revision docA.createdAt docA.updatedAt Nothing
+            broadcastRef <- newIORef ([] :: [TabSyncEvent])
+            (envBase, reqRef, _) <- mkMockClientEnv $ \ req ->
+                case (req.method, req.url) of
+                    (MethodPut, "/api/documents/doc-m51-a/pin") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict pinnedSummaryA)))
+                    (MethodPost, "/api/documents") ->
+                        pure (Right (mkHttpResponse 201 (encodeStrict dupServerDoc)))
+                    (MethodGet, "/api/documents/doc-m51-b") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict docBUpdated)))
+                    (MethodGet, "/api/tags") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    (MethodGet, url)
+                        | "/api/folders" `Txt.isPrefixOf` url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse [fpWork] [FolderCountEntry fpWork 1] 1 2))))
+                        | "/api/documents" `Txt.isPrefixOf` url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA] 1))))
+                        | otherwise ->
+                            pure (Left ("unexpected GET: " <> url))
+                    _ ->
+                        pure (Left ("unexpected request: " <> req.url))
+            let env :: ClientEnv
+                env = envBase
+                    { offlineStore = envBase.offlineStore
+                        { broadcastTabEvent = \ ev -> modifyIORef' broadcastRef (<> [ev])
+                        , getCachedDocument = \ _ did ->
+                            if did == docBUpdated.id
+                                then pure (Right (Just (CachedDocument uid docBUpdated sampleLaterUtcTime)))
+                                else pure (Right Nothing)
+                        }
+                    }
+                stInitial :: ClientState
+                stInitial = authBase
+                    { selectedDocument   = Just docA
+                    , draft              = withDraftBody (DocumentBody "編集中ドラフト") (draftFromDocument docA)
+                    , draftBodyDirty     = True
+                    , documentSummaries  = [toDocumentSummary docBUpdated, toDocumentSummary docA]
+                    , totalDocuments     = 2
+                    , cachedDocuments    = Map.singleton docA.id (CachedDocument uid docA sampleUtcTime)
+                    , cachedDocSummaries = Map.fromList
+                        [ (docA.id, toCachedDocumentSummary (CachedDocument uid docA sampleUtcTime))
+                        , (docBUpdated.id, toCachedDocumentSummary (CachedDocument uid docBUpdated sampleLaterUtcTime))
+                        ]
+                    , folderCountsResponse = FolderListResponse [fpWork] [FolderCountEntry fpWork 1] 1 2
+                    , availableFolders     = [fpWork]
+                    }
+
+            -- 1. Online TogglePinDocument pins docA, re-sorts to top, preserves dirty draft & revision, broadcasts TabDocPinned
+            (stPinned, _) <- runActionQueue env [TogglePinDocument docA.id] stInitial
+            fmap (.isPinned) stPinned.selectedDocument `shouldBe` Just True
+            fmap (.revision) stPinned.selectedDocument `shouldBe` Just docA.revision
+            stPinned.draft.body `shouldBe` DocumentBody "編集中ドラフト"
+            stPinned.draftBodyDirty `shouldBe` True
+            map (.id) stPinned.documentSummaries `shouldBe` [docA.id, docBUpdated.id]
+            readIORef broadcastRef >>= (`shouldContain` [TabDocPinned uid docA.id True])
+
+            -- 2. Cross-tab TabDocPinned updates pin state without touching dirty draft
+            (stUnpinnedTab, _) <- runActionQueue env [TabEventReceived (TabDocPinned uid docA.id False)] stPinned
+            fmap (.isPinned) stUnpinnedTab.selectedDocument `shouldBe` Just False
+            stUnpinnedTab.draft.body `shouldBe` DocumentBody "編集中ドラフト"
+
+            -- 3. Offline TogglePinDocument queues isPinned in PendingSyncSave and preserves it across subsequent offline draft save
+            let stOfflinePin :: ClientState
+                stOfflinePin = stUnpinnedTab { networkStatus = NetworkOffline }
+            (stOffPinned, _) <- runActionQueue env [TogglePinDocument docA.id] stOfflinePin
+            fmap (.isPinned) stOffPinned.selectedDocument `shouldBe` Just True
+            (Map.lookup docA.id stOffPinned.pendingSaves >>= (.isPinned)) `shouldBe` Just True
+            (stOffSavedAfterPin, _) <- runActionQueue env [SaveCurrentDocument] stOffPinned
+            (Map.lookup docA.id stOffSavedAfterPin.pendingSaves >>= (.isPinned)) `shouldBe` Just True
+
+            -- Offline pin for non-LRU doc loads from IndexedDB via OfflinePinSourceLoaded
+            (stOffPinnedB, _) <- runActionQueue env [TogglePinDocument docBUpdated.id] stOfflinePin
+            (Map.lookup docBUpdated.id stOffPinnedB.pendingSaves >>= (.isPinned)) `shouldBe` Just True
+
+            -- 4. DuplicateDocument guards dirty draft, then creates online duplicate (and offline local-* duplicate)
+            (stDupGuarded, _) <- runActionQueue env [DuplicateDocument docA.id] stPinned
+            stDupGuarded.pendingNavigation `shouldBe` Just (NavDuplicateDocument docA.id)
+
+            let stCleanA :: ClientState
+                stCleanA = stPinned { draft = draftFromDocument (fromMaybe docA stPinned.selectedDocument), draftBodyDirty = False }
+            writeIORef reqRef []
+            (stDupOnline, _) <- runActionQueue env [DuplicateDocument docA.id] stCleanA
+            fmap (.id) stDupOnline.selectedDocument `shouldBe` Just dupServerDoc.id
+            statusNoticeMessage stDupOnline `shouldBe` Just jaMessages.organizeUi.noticeDocumentDuplicated
+
+            let stCleanOffline :: ClientState
+                stCleanOffline = stCleanA { networkStatus = NetworkOffline }
+            (stDupOffline, _) <- runActionQueue env [DuplicateDocument docBUpdated.id] stCleanOffline
+            case stDupOffline.selectedDocument of
+                Just localDup -> do
+                    isLocalDocumentId localDup.id `shouldBe` True
+                    localDup.isPinned `shouldBe` False
+                    localDup.folder `shouldBe` Just fpWork
+                Nothing -> expectationFailure "Expected offline duplicate document"
+
+            -- 5. Folder tree selection (FolderSelectRoot) sends unfoldered=true & counts in activeDetailFilterCount
+            writeIORef reqRef []
+            (stRootFilter, _) <- runActionQueue env [SelectFilterFolder FolderSelectRoot] stCleanA
+            stRootFilter.filterState.folderSelection `shouldBe` FolderSelectRoot
+            selectedFolderPath stRootFilter.filterState `shouldBe` Nothing
+            activeDetailFilterCount stRootFilter.filterState `shouldBe` 1
+            reqsRoot <- readIORef reqRef
+            any (\ r -> r.method == MethodGet && Txt.isInfixOf "unfoldered=true" r.url) reqsRoot `shouldBe` True
+
+            -- Switching to StatusTrashed reloads folders with ?status=trashed
+            writeIORef reqRef []
+            (stTrashedTab, _) <- runActionQueue env [RequestStatusFilter StatusTrashed] stCleanA
+            stTrashedTab.filterState.status `shouldBe` StatusTrashed
+            reqsTrash <- readIORef reqRef
+            any (\ r -> r.method == MethodGet && r.url == "/api/folders?status=trashed") reqsTrash `shouldBe` True
+
+            -- ToggleFolderTreeExpand toggles collapsedFolders
+            (stCollapsed, _) <- runActionQueue env [ToggleFolderTreeExpand fpWork] stCleanA
+            Set.member fpWork stCollapsed.collapsedFolders `shouldBe` True
+
+            -- 6. Command Palette commands & Quick Switcher pinned prioritization
+            let cmdsActive :: [QuickCommandCandidate ClientAction]
+                cmdsActive = buildPaletteCommands jaMessages stCleanA
+                cmdsNoDoc :: [QuickCommandCandidate ClientAction]
+                cmdsNoDoc = buildPaletteCommands jaMessages (stCleanA { selectedDocument = Nothing })
+            any (\ c -> c.key == PalKeyApp AppCmdTogglePinDocument && not c.isDisabled) cmdsActive `shouldBe` True
+            any (\ c -> c.key == PalKeyApp AppCmdDuplicateDocument && not c.isDisabled) cmdsActive `shouldBe` True
+            any (\ c -> c.key == PalKeyApp AppCmdTogglePinDocument && c.isDisabled) cmdsNoDoc `shouldBe` True
+            any (\ c -> c.key == PalKeyApp AppCmdDuplicateDocument && c.isDisabled) cmdsNoDoc `shouldBe` True
+
+            -- Quick Switcher pinned tie-breaker: pinned beats newer unpinned, while MRU still beats non-MRU pinned
+            docMru <- mkSampleDocument "doc-m51-mru" "文書C"
+            let sOldPinned :: DocumentSummary
+                sOldPinned = DocumentSummary docA.id docA.title docA.format Nothing emptyTagSet True docA.revision docA.createdAt sampleUtcTime Nothing
+                sNewUnpinned :: DocumentSummary
+                sNewUnpinned = DocumentSummary docBUpdated.id docBUpdated.title docBUpdated.format Nothing emptyTagSet False docBUpdated.revision docBUpdated.createdAt sampleLaterUtcTime Nothing
+                sMruUnpinned :: DocumentSummary
+                sMruUnpinned = DocumentSummary docMru.id docMru.title docMru.format Nothing emptyTagSet False docMru.revision docMru.createdAt sampleUtcTime Nothing
+                rankedNoMru :: [QuickDocCandidate]
+                rankedNoMru = rankQuickDocCandidates "" jaMessages.untitledDocument [] Nothing Set.empty [sNewUnpinned, sOldPinned]
+                rankedWithMru :: [QuickDocCandidate]
+                rankedWithMru = rankQuickDocCandidates "" jaMessages.untitledDocument [sMruUnpinned.id] Nothing Set.empty [sNewUnpinned, sOldPinned, sMruUnpinned]
+            map (\ c -> c.summary.id) rankedNoMru `shouldBe` [sOldPinned.id, sNewUnpinned.id]
+            map (\ c -> c.summary.id) rankedWithMru `shouldBe` [sMruUnpinned.id, sOldPinned.id, sNewUnpinned.id]
+
+            -- FoldersLoaded stale-status guard ignores responses for non-active status tabs
+            let wrongStatusResp :: FolderListResponse
+                wrongStatusResp = FolderListResponse [] [] 99 99
+            (stAfterStaleFolders, _) <- runActionQueue env [FoldersLoaded stCleanA.authSessionSeq StatusTrashed (Right wrongStatusResp)] stCleanA
+            stAfterStaleFolders.folderCountsResponse `shouldBe` stCleanA.folderCountsResponse
+
+            -- 7. 3-way merge MetaFieldPinned auto-choice (including missing/legacy baseMetadata), SelectAllMergeChoices, 409 retry, and view rendering
+            revId1 <- expectRight (mkRevisionId "rev-m51-merge")
+            hash1 <- expectRight (mkContentHash (Txt.replicate 64 "a"))
+            let baseDet :: RevisionDetail
+                baseDet = RevisionDetail revId1 docA.id initialRevisionNumber Nothing docA.title docA.body FormatMarkdown (UnifiedDiff "") hash1 sampleUtcTime
+                localPinPs :: PendingSyncSave
+                localPinPs = PendingSyncSave docA.id uid docA.title docA.body FormatMarkdown Nothing emptyTagSet (Just True) initialRevisionNumber Nothing (Just (BaseMetadataSnapshot Nothing emptyTagSet (Just False))) False sampleUtcTime
+                localPinNoBaseMeta :: PendingSyncSave
+                localPinNoBaseMeta = PendingSyncSave docA.id uid docA.title docA.body FormatMarkdown Nothing emptyTagSet (Just True) initialRevisionNumber Nothing Nothing False sampleUtcTime
+                localPinLegacyBaseMeta :: PendingSyncSave
+                localPinLegacyBaseMeta = PendingSyncSave docA.id uid docA.title docA.body FormatMarkdown Nothing emptyTagSet (Just True) initialRevisionNumber Nothing (Just (BaseMetadataSnapshot Nothing emptyTagSet Nothing)) False sampleUtcTime
+                srvUnpinned :: Document
+                srvUnpinned = Document docA.id docA.title docA.body FormatMarkdown Nothing emptyTagSet False (nextRevisionNumber initialRevisionNumber) docA.createdAt sampleLaterUtcTime Nothing
+                pinAutoChoices :: Map.Map MetadataField MetadataChoice
+                pinAutoChoices = initialMergeMetadataChoices baseDet localPinPs srvUnpinned
+            Map.lookup MetaFieldPinned pinAutoChoices `shouldBe` Just MetaChooseOurs
+            Map.lookup MetaFieldPinned (initialMergeMetadataChoices baseDet localPinNoBaseMeta srvUnpinned) `shouldBe` Just MetaChooseOurs
+            Map.lookup MetaFieldPinned (initialMergeMetadataChoices baseDet localPinLegacyBaseMeta srvUnpinned) `shouldBe` Just MetaChooseOurs
+            -- mergeBaseMetadata backfills missing isPinned from newer snapshot while keeping earliest folder/tags
+            mergeBaseMetadata
+                (Just (BaseMetadataSnapshot (Just fpWork) emptyTagSet Nothing))
+                (Just (BaseMetadataSnapshot Nothing emptyTagSet (Just False)))
+                `shouldBe` Just (BaseMetadataSnapshot (Just fpWork) emptyTagSet (Just False))
+            let mergeSess :: MergeSession
+                mergeSess = MergeSession
+                    { docId                 = docA.id
+                    , baseRevision          = initialRevisionNumber
+                    , baseTitle             = docA.title
+                    , baseFormat            = FormatMarkdown
+                    , serverDocument        = srvUnpinned
+                    , localSave             = localPinPs
+                    , baseBody              = docA.body
+                    , mergeOutcome          = MergeOutcome [MergeClean ["ok\n"]] 0 False
+                    , choices               = Map.empty
+                    , metadataChoices       = pinAutoChoices
+                    , isSavingMerge         = False
+                    , expandedCleanRegions  = Set.empty
+                    , lastJumpedConflictIdx = Nothing
+                    }
+                (_, _, _, _, resolvedPinOurs) = resolveMergeMetadata mergeSess
+                (_, _, _, _, resolvedPinTheirs) = resolveMergeMetadata (mergeSess { metadataChoices = Map.insert MetaFieldPinned MetaChooseTheirs pinAutoChoices })
+            resolvedPinOurs `shouldBe` Just True
+            resolvedPinTheirs `shouldBe` Just False
+
+            -- SelectAllMergeChoices ChooseTheirs / ChooseOurs updates MetaFieldPinned
+            let stWithMerge :: ClientState
+                stWithMerge = stCleanA { conflictMerge = Just (MergeReady mergeSess) }
+            (stAllTheirs, _) <- runActionQueue env [SelectAllMergeChoices ChooseTheirs] stWithMerge
+            case stAllTheirs.conflictMerge of
+                Just (MergeReady msT) -> Map.lookup MetaFieldPinned msT.metadataChoices `shouldBe` Just MetaChooseTheirs
+                _ -> expectationFailure "Expected MergeReady after SelectAllMergeChoices ChooseTheirs"
+            (stAllOurs, _) <- runActionQueue env [SelectAllMergeChoices ChooseOurs] stAllTheirs
+            case stAllOurs.conflictMerge of
+                Just (MergeReady msO) -> Map.lookup MetaFieldPinned msO.metadataChoices `shouldBe` Just MetaChooseOurs
+                _ -> expectationFailure "Expected MergeReady after SelectAllMergeChoices ChooseOurs"
+
+            -- ConflictMergeSaved 409 retry preserves resolved isPinned on reload
+            let srvRev3 :: Document
+                srvRev3 = Document docA.id docA.title docA.body FormatMarkdown Nothing emptyTagSet False (nextRevisionNumber srvUnpinned.revision) docA.createdAt sampleLaterUtcTime Nothing
+            (envRetry409, _, _) <- mkMockClientEnv $ \ req ->
+                case (req.method, req.url) of
+                    (MethodGet, "/api/documents/doc-m51-a") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict srvRev3)))
+                    _ -> pure (Left ("unexpected: " <> req.url))
+            let conflict409Err :: ApiClientError
+                conflict409Err = ClientApiError 409 (ApiError ErrConflict "conflict" Nothing)
+            (stReloadedMerge, _) <- runActionQueue envRetry409
+                [ConflictMergeSaved stWithMerge.authSessionSeq docA.id (Left conflict409Err)]
+                stWithMerge
+            case stReloadedMerge.conflictMerge of
+                Just (MergeReady msReload) -> msReload.localSave.isPinned `shouldBe` Just True
+                _ -> expectationFailure "Expected MergeReady after 409 conflict merge reload"
+
+            -- 8. View HTML renders folder tree (no double colon, accurate includeSubfolders=False count), pinned badge, sibling row quick actions, toolbar pin/dup, and merge MetaFieldPinned
+            let viewHtml :: Text
+                viewHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stCleanA (viewClient jaMessages stCleanA)))
+            viewHtml `shouldSatisfy` Txt.isInfixOf "role=\"tree\""
+            viewHtml `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.filterRootUnfoldered
+            viewHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-item-pinned"
+            viewHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-pin-badge"
+            viewHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-row-actions-active"
+            viewHtml `shouldSatisfy` Txt.isInfixOf "tt-toolbar-pin-btn"
+            viewHtml `shouldSatisfy` Txt.isInfixOf "tt-toolbar-dup-btn"
+            viewHtml `shouldNotSatisfy` Txt.isInfixOf ": : "
+            let stDirectOnly :: ClientState
+                stDirectOnly = stCleanA { filterState = stCleanA.filterState { includeSubfolders = False } }
+                directHtml :: Text
+                directHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stDirectOnly (viewClient jaMessages stDirectOnly)))
+            -- Synthetic parent folder "work" has directCount=0, subtreeCount=1; with includeSubfolders=False it displays 0
+            directHtml `shouldSatisfy` Txt.isInfixOf "data-folder-path=\"work\""
+            directHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-folder-tree-label\">work</span><span class=\"tt-folder-tree-count\">0</span>"
+            let mergeHtml :: Text
+                mergeHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stWithMerge (viewClient jaMessages stWithMerge)))
+            mergeHtml `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.mergeMetaPinnedLabel
+
+            -- 9. Regression tests for review findings (C2, C3, M1, M4, m3):
+            -- (m3) buildDuplicateTitle stays within maxDocumentTitleLength even with oversized copySuffix
+            let hugeSuffix :: Text
+                hugeSuffix = Txt.replicate (maxDocumentTitleLength + 20) "X"
+            Txt.length (toText (buildDuplicateTitle "無題" hugeSuffix docA.title)) `shouldSatisfy` (<= maxDocumentTitleLength)
+
+            -- (C3) Online DocumentPinToggled updates IndexedDB cached_docs for non-LRU doc and broadcasts TabPendingUpdated
+            diskCachedRef <- newIORef ([] :: [CachedDocument])
+            c3BroadcastRef <- newIORef ([] :: [TabSyncEvent])
+            let envC3 :: ClientEnv
+                envC3 = env
+                    { offlineStore = env.offlineStore
+                        { getCachedDocument = \ _ did ->
+                            if did == docA.id
+                                then pure (Right (Just (CachedDocument uid docA sampleUtcTime)))
+                                else pure (Right Nothing)
+                        , putCachedDocument = \ cd -> modifyIORef' diskCachedRef (<> [cd]) >> pure (Right ())
+                        , putPendingSave    = \ _ -> pure (Right ())
+                        , broadcastTabEvent = \ ev -> modifyIORef' c3BroadcastRef (<> [ev])
+                        }
+                    }
+                stNonLruWithPending :: ClientState
+                stNonLruWithPending = stCleanA
+                    { selectedDocument = Nothing
+                    , cachedDocuments  = Map.empty
+                    , pendingSaves     = Map.singleton docA.id localPinPs
+                    }
+            (_, _) <- runActionQueue envC3 [DocumentPinToggled stNonLruWithPending.authSessionSeq docA.id True (Right pinnedSummaryA)] stNonLruWithPending
+            diskWritten <- readIORef diskCachedRef
+            any (\ cd -> cd.document.id == docA.id && cd.document.isPinned) diskWritten `shouldBe` True
+            c3Events <- readIORef c3BroadcastRef
+            c3Events `shouldContain` [TabDocPinned uid docA.id True]
+            c3Events `shouldContain` [TabPendingUpdated uid]
+
+            -- (M1) Offline TogglePinDocument rolls back pin & sort order on IndexedDB QuotaExceededError
+            let envPinFail :: ClientEnv
+                envPinFail = env
+                    { offlineStore = env.offlineStore
+                        { putPendingSave = \ _ -> pure (Left "QuotaExceededError")
+                        }
+                    }
+            (stPinRolledBack, _) <- runActionQueue envPinFail [TogglePinDocument docA.id] stOfflinePin
+            fmap (.isPinned) stPinRolledBack.selectedDocument `shouldBe` Just False
+            Map.member docA.id stPinRolledBack.pendingSaves `shouldBe` False
+            map (.id) stPinRolledBack.documentSummaries `shouldBe` [docBUpdated.id, docA.id]
+            stPinRolledBack.lastError `shouldSatisfy` isJust
+
+            -- (C2) ConfirmSaveAndNavigate with NavDuplicateDocument on dirty local-* promotes ID and duplicates without GET /api/documents/local-*
+            localDirtyId <- expectRight (mkLocalDocumentId sampleUtcTime 77)
+            let localDirtyDoc :: Document
+                localDirtyDoc = Document localDirtyId docA.title (DocumentBody "ローカル初稿") FormatMarkdown Nothing emptyTagSet False initialRevisionNumber sampleUtcTime sampleUtcTime Nothing
+                promotedServerDoc :: Document
+                promotedServerDoc = Document docA.id docA.title (DocumentBody "ローカル保存済み本文") FormatMarkdown Nothing emptyTagSet False initialRevisionNumber sampleUtcTime sampleLaterUtcTime Nothing
+            postCountRef <- newIORef (0 :: Int)
+            (envC2, c2ReqRef, _) <- mkMockClientEnv $ \ req ->
+                case (req.method, req.url) of
+                    (MethodPost, "/api/documents") -> do
+                        cnt <- readIORef postCountRef
+                        writeIORef postCountRef (cnt + 1)
+                        pure (Right (mkHttpResponse 201 (encodeStrict (if cnt == 0 then promotedServerDoc else dupServerDoc))))
+                    (MethodGet, "/api/tags") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    (MethodGet, url)
+                        | "/api/folders" `Txt.isPrefixOf` url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                        | otherwise ->
+                            pure (Left ("unexpected GET: " <> url))
+                    _ -> pure (Left ("unexpected: " <> req.url))
+            let stLocalDirty :: ClientState
+                stLocalDirty = authBase
+                    { selectedDocument = Just localDirtyDoc
+                    , draft            = withDraftBody (DocumentBody "ローカル保存済み本文") (draftFromDocument localDirtyDoc)
+                    , draftBodyDirty   = True
+                    , documentSummaries = [toDocumentSummary localDirtyDoc]
+                    , totalDocuments   = 1
+                    }
+            (stLocalDupModal, _) <- runActionQueue envC2 [DuplicateDocument localDirtyId] stLocalDirty
+            stLocalDupModal.pendingNavigation `shouldBe` Just (NavDuplicateDocument localDirtyId)
+            (stAfterSaveAndDup, _) <- runActionQueue envC2 [ConfirmSaveAndNavigate] stLocalDupModal
+            fmap (.id) stAfterSaveAndDup.selectedDocument `shouldBe` Just dupServerDoc.id
+            c2Reqs <- readIORef c2ReqRef
+            any (\ r -> Txt.isInfixOf "local-" r.url) c2Reqs `shouldBe` False
+
+            -- (M4) Offline duplication overlays newer pendingSaves edits onto cached document
+            let editedPendingB :: PendingSyncSave
+                editedPendingB = PendingSyncSave docBUpdated.id uid docBUpdated.title (DocumentBody "未同期の最新本文") docBUpdated.format (Just fpWork) emptyTagSet Nothing docBUpdated.revision (Just docBUpdated.updatedAt) Nothing False sampleLaterUtcTime
+                stOffOverlay :: ClientState
+                stOffOverlay = stCleanOffline
+                    { cachedDocuments = Map.singleton docBUpdated.id (CachedDocument uid docBUpdated sampleLaterUtcTime)
+                    , pendingSaves    = Map.singleton docBUpdated.id editedPendingB
+                    }
+            (stDupOverlay, _) <- runActionQueue env [DuplicateDocument docBUpdated.id] stOffOverlay
+            fmap (.body) stDupOverlay.selectedDocument `shouldBe` Just (DocumentBody "未同期の最新本文")
+
+            -- Pure applyDocumentPinned check
+            let purePinned :: ClientState
+                purePinned = applyDocumentPinned jaMessages docA.id (Right pinnedSummaryA) stInitial
+            fmap (.isPinned) purePinned.selectedDocument `shouldBe` Just True
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -16888,7 +17512,7 @@ withFilterStatus nextStatus flt = FilterState
     { status            = nextStatus
     , searchInput       = flt.searchInput
     , selectedTag       = flt.selectedTag
-    , selectedFolder    = flt.selectedFolder
+    , folderSelection   = flt.folderSelection
     , includeSubfolders = flt.includeSubfolders
     , sortOrder         = flt.sortOrder
     }

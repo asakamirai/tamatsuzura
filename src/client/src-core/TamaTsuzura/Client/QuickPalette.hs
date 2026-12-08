@@ -89,6 +89,10 @@ data AppCommandId
       -- ^ 現在の文書を保存
     | AppCmdOpenQuickSwitcher
       -- ^ 文書クイックスイッチャーを開く
+    | AppCmdTogglePinDocument
+      -- ^ 現在の文書のピン留めを切り替え
+    | AppCmdDuplicateDocument
+      -- ^ 現在の文書を複製
     | AppCmdMoveToTrash
       -- ^ 現在の文書をゴミ箱へ移動
     | AppCmdExportOriginal
@@ -434,7 +438,7 @@ mergeQuickDocSummaries serverDocs cachedDocs mSelected =
 
 -- | 文書クイックスイッチャー向けに、クエリ文字列（タイトル・フォルダ・タグの複数語／ファジー検索）と
 -- MRU リストに基づき候補を絞り込み・ランキングする。
--- クエリ空時は MRU 順（最近開いた文書優先）→ 更新日時降順で返す。
+-- クエリ空時は MRU 順（最近開いた文書優先）→ ピン留め優先 → 更新日時降順で返す。
 rankQuickDocCandidates ::
        Text
     -> Text
@@ -447,7 +451,7 @@ rankQuickDocCandidates rawQuery untitledLabel recentIds mCurrentId cachedIds doc
     let tokens :: [Text]
         tokens = tokenizePaletteQuery rawQuery
 
-        scoreDoc :: DocumentSummary -> Maybe (Int, Int, Down UTCTime, Text, QuickDocCandidate)
+        scoreDoc :: DocumentSummary -> Maybe (Int, Int, Bool, Down UTCTime, Text, QuickDocCandidate)
         scoreDoc doc =
             let titleTxt :: Text
                 titleTxt =
@@ -485,11 +489,11 @@ rankQuickDocCandidates rawQuery untitledLabel recentIds mCurrentId cachedIds doc
                                 if null tokens
                                     then mruBonus
                                     else matchScore + mruBonus
-                        in  Just (totalScore, mruBonus, Down doc.updatedAt, toText doc.id, cand)
-    in  map (\ (_, _, _, _, cand) -> cand)
+                        in  Just (totalScore, mruBonus, doc.isPinned, Down doc.updatedAt, toText doc.id, cand)
+    in  map (\ (_, _, _, _, _, cand) -> cand)
             ( sortOn
-                (\ (totalScore, mruBonus, updatedDesc, docIdTxt, _) ->
-                    (Down totalScore, Down mruBonus, updatedDesc, docIdTxt)
+                (\ (totalScore, mruBonus, pinnedFlag, updatedDesc, docIdTxt, _) ->
+                    (Down totalScore, Down mruBonus, Down pinnedFlag, updatedDesc, docIdTxt)
                 )
                 (mapMaybe scoreDoc docs)
             )

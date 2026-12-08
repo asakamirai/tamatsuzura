@@ -47,6 +47,7 @@ import {
   shouldCloseStatsPopoverOnEscape,
   shouldDismissToastOnEscape,
   shouldExitZenModeOnEscape,
+  toCachedDocSummary,
 } from "./browser-bridge.js";
 
 function serializeIdbKey(key) {
@@ -2101,5 +2102,47 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
       true
     );
     assert.deepEqual(lastScrollArg, { block: "start", inline: "start" });
+  });
+
+  it("M51: toCachedDocSummary preserves is_pinned boolean and defaults missing legacy field to false", () => {
+    const pinnedRec = {
+      ownerId: "user-1",
+      cachedAt: "2026-12-08T00:00:00Z",
+      document: {
+        id: "doc-pinned",
+        title: "ピン留め文書",
+        body: "long body omitted from summary",
+        format: "markdown",
+        folder: "novel/ch1",
+        tags: ["important"],
+        is_pinned: true,
+        revision: 3,
+        created_at: "2026-12-08T00:00:00Z",
+        updated_at: "2026-12-08T00:00:00Z",
+        deleted_at: null,
+      },
+    };
+    const pinnedSummary = toCachedDocSummary(pinnedRec);
+    assert.equal(pinnedSummary.summary.is_pinned, true);
+    assert.equal("body" in pinnedSummary.summary, false);
+
+    const legacyRec = {
+      ownerId: "user-1",
+      cachedAt: "2026-12-08T00:00:00Z",
+      document: {
+        id: "doc-legacy",
+        title: "旧キャッシュ文書",
+        body: "legacy body",
+        format: "plain_text",
+        folder: null,
+        tags: [],
+        revision: 1,
+        created_at: "2026-12-08T00:00:00Z",
+        updated_at: "2026-12-08T00:00:00Z",
+        deleted_at: null,
+      },
+    };
+    const legacySummary = toCachedDocSummary(legacyRec);
+    assert.equal(legacySummary.summary.is_pinned, false);
   });
 });

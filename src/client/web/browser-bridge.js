@@ -114,6 +114,7 @@ function toCachedDocSummary(rec) {
       format: d.format,
       folder: d.folder === undefined ? null : d.folder,
       tags: Array.isArray(d.tags) ? d.tags : [],
+      is_pinned: Boolean(d.is_pinned),
       revision: d.revision,
       created_at: d.created_at,
       updated_at: d.updated_at,
@@ -4699,5 +4700,6 @@ export {
   shouldCloseStatsPopoverOnEscape,
   shouldDismissToastOnEscape,
   shouldExitZenModeOnEscape,
+  toCachedDocSummary,
   upgradeTamatsuzuraDb,
 };

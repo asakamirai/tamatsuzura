@@ -29,6 +29,7 @@ library client-core
     TamaTsuzura.Client.EditorBridge
     TamaTsuzura.Client.Ffi
     TamaTsuzura.Client.FileTransfer
+    TamaTsuzura.Client.FolderTree
     TamaTsuzura.Client.I18n
     TamaTsuzura.Client.Macro
     TamaTsuzura.Client.Markdown
@@ -66,6 +67,7 @@ library
     , TamaTsuzura.Client.EditorBridge
     , TamaTsuzura.Client.Ffi
     , TamaTsuzura.Client.FileTransfer
+    , TamaTsuzura.Client.FolderTree
     , TamaTsuzura.Client.I18n
     , TamaTsuzura.Client.Macro
     , TamaTsuzura.Client.Markdown

@@ -78,6 +78,7 @@ import           TamaTsuzura.Client.App
     , isListFiltersExpanded
     , isMobileBottomToolbarActive
     , isNarrowCompactActive
+    , selectedFolderPath
     )
 import           TamaTsuzura.Client.DraftStorage (DraftSyncState(..), StoredDraft(..))
 import           TamaTsuzura.Client.EditorBridge
@@ -98,9 +99,17 @@ import           TamaTsuzura.Client.FileTransfer
     , ExportConversionOptions(..)
     , ExportTarget(..)
     )
+import           TamaTsuzura.Client.FolderTree
+    ( FolderSelection(..)
+    , FolderTreeNode
+    , FolderTreeRow(..)
+    , buildFolderTreeWithSelected
+    , flattenVisibleFolderTree
+    )
 import           TamaTsuzura.Client.I18n
     ( EditorToolsMessages(..)
     , MacroUiMessages(..)
+    , OrganizeUiMessages(..)
     , PaletteUiMessages(..)
     , ShortcutUiMessages(..)
     , UiMessages(..)
@@ -182,6 +191,7 @@ import           TamaTsuzura.Client.Shortcuts
 import           TamaTsuzura.Common.Api
     ( DocumentSortOrder(..)
     , DocumentStatusFilter(..)
+    , FolderListResponse(..)
     , SystemVersionInfo(..)
     , defaultDocumentSortOrder
     , parseDocumentSortOrder
@@ -1018,7 +1028,7 @@ viewHeader msgs state =
             else msgs.actionLogout
 
     isCreatingOrImporting :: Bool
-    isCreatingOrImporting = state.isCreatingDocument || state.isImportingDocument || state.isLoggingOut
+    isCreatingOrImporting = state.isCreatingDocument || state.isImportingDocument || isJust state.duplicatingDocId || state.isLoggingOut
 
     isRefreshing :: Bool
     isRefreshing = state.isLoadingDocuments || state.connectionStatus == ConnChecking || state.isLoggingOut
@@ -1399,40 +1409,48 @@ viewListFilters msgs state =
                 <> [ viewFilterToggleBtn | narrowCompact ]
             )
         , if filtersExpanded
-            then H.div_ [ HP.id_ "tt-list-filter-details", HP.class_ "tt-filter-selects" ]
-                [ H.select_
-                    [ HP.class_ "tt-select"
-                    , HP.value_ (ms (maybe "" toText flt.selectedFolder))
-                    , HP.aria_ "label" (ms msgs.filterFolderLabel)
-                    , HE.onChange (onFolderFilterChange . toTextFromMiso)
-                    ]
-                    ( H.option_
-                        [ HP.value_ ""
-                        , HP.selected_ (isNothing flt.selectedFolder)
+            then H.div_ [ HP.id_ "tt-list-filter-details", HP.class_ "tt-filter-details" ]
+                [ H.div_ [ HP.class_ "tt-filter-selects" ]
+                    [ H.select_
+                        [ HP.class_ "tt-select"
+                        , HP.value_ (ms folderSelectValue)
+                        , HP.aria_ "label" (ms msgs.filterFolderLabel)
+                        , HE.onChange (onFolderFilterChange . toTextFromMiso)
                         ]
-                        [ text (ms msgs.filterAllFolders) ]
-                    : map folderOption folderChoices
-                    )
-                , H.select_
-                    [ HP.class_ "tt-select"
-                    , HP.value_ (ms (maybe "" toText flt.selectedTag))
-                    , HP.aria_ "label" (ms msgs.filterTagLabel)
-                    , HE.onChange (onTagFilterChange . toTextFromMiso)
-                    ]
-                    ( H.option_
-                        [ HP.value_ ""
-                        , HP.selected_ (isNothing flt.selectedTag)
+                        ( H.option_
+                            [ HP.value_ ""
+                            , HP.selected_ (flt.folderSelection == FolderSelectAll)
+                            ]
+                            [ text (ms msgs.filterAllFolders) ]
+                        : H.option_
+                            [ HP.value_ (ms rootFolderOptionValue)
+                            , HP.selected_ (flt.folderSelection == FolderSelectRoot)
+                            ]
+                            [ text (ms msgs.organizeUi.filterRootUnfoldered) ]
+                        : map folderOption folderChoices
+                        )
+                    , H.select_
+                        [ HP.class_ "tt-select"
+                        , HP.value_ (ms (maybe "" toText flt.selectedTag))
+                        , HP.aria_ "label" (ms msgs.filterTagLabel)
+                        , HE.onChange (onTagFilterChange . toTextFromMiso)
                         ]
-                        [ text (ms msgs.filterAllTags) ]
-                    : map tagOption tagChoices
-                    )
-                , H.select_
-                    [ HP.class_ "tt-select"
-                    , HP.value_ (ms (toText flt.sortOrder))
-                    , HP.aria_ "label" (ms msgs.filterSortLabel)
-                    , HE.onChange (onSortOrderChange . toTextFromMiso)
+                        ( H.option_
+                            [ HP.value_ ""
+                            , HP.selected_ (isNothing flt.selectedTag)
+                            ]
+                            [ text (ms msgs.filterAllTags) ]
+                        : map tagOption tagChoices
+                        )
+                    , H.select_
+                        [ HP.class_ "tt-select"
+                        , HP.value_ (ms (toText flt.sortOrder))
+                        , HP.aria_ "label" (ms msgs.filterSortLabel)
+                        , HE.onChange (onSortOrderChange . toTextFromMiso)
+                        ]
+                        (map sortOption allSortOrders)
                     ]
-                    (map sortOption allSortOrders)
+                , viewFolderTree
                 ]
             else H.div_ [ HP.id_ "tt-list-filter-details", HP.class_ "tt-slot-empty" ] []
         , viewFilterSubRow
@@ -1440,6 +1458,20 @@ viewListFilters msgs state =
   where
     flt :: FilterState
     flt = state.filterState
+
+    -- 有効な FolderPath は正規化により先頭末尾スラッシュ除去・空セグメント拒否となるため、
+    -- "/" はいかなるユーザーフォルダとも衝突しない「未分類 (ルート)」専用センチネル値として安全。
+    rootFolderOptionValue :: Text
+    rootFolderOptionValue = "/"
+
+    selectedFolderMay :: Maybe FolderPath
+    selectedFolderMay = selectedFolderPath flt
+
+    folderSelectValue :: Text
+    folderSelectValue = case flt.folderSelection of
+        FolderSelectAll     -> ""
+        FolderSelectRoot    -> rootFolderOptionValue
+        FolderSelectPath fp -> toText fp
 
     narrowCompact :: Bool
     narrowCompact = isNarrowCompactActive state
@@ -1496,9 +1528,125 @@ viewListFilters msgs state =
                        ]
                 )
 
+    viewFolderTree :: View () () ClientState ClientAction
+    viewFolderTree =
+        let oUi :: OrganizeUiMessages
+            oUi = msgs.organizeUi
+
+            treeRoots :: [FolderTreeNode]
+            treeRoots = buildFolderTreeWithSelected selectedFolderMay state.folderCountsResponse
+
+            rows :: [FolderTreeRow]
+            rows = flattenVisibleFolderTree state.collapsedFolders treeRoots
+
+            renderStaticRow :: FolderSelection -> Bool -> Text -> Int -> View () () ClientState ClientAction
+            renderStaticRow sel isAct labelTxt cnt =
+                H.li_
+                    [ HP.class_ "tt-folder-tree-item"
+                    , HP.role_ "treeitem"
+                    , HP.aria_ "selected" (if isAct then "true" else "false")
+                    , HP.aria_ "level" "1"
+                    ]
+                    [ H.div_ [ HP.class_ "tt-folder-tree-row tt-folder-tree-depth-0" ]
+                        [ H.span_ [ HP.class_ "tt-folder-tree-spacer", HP.aria_ "hidden" "true" ] []
+                        , H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ (if isAct then "tt-folder-tree-btn tt-folder-tree-btn-active" else "tt-folder-tree-btn")
+                              , HE.onClick (SelectFilterFolder sel)
+                              ]
+                                <> [ HP.aria_ "current" "true" | isAct ]
+                            )
+                            [ H.span_ [ HP.class_ "tt-folder-tree-label" ] [ text (ms labelTxt) ]
+                            , H.span_ [ HP.class_ "tt-folder-tree-count" ] [ text (ms (Txt.pack (show cnt))) ]
+                            ]
+                        ]
+                    ]
+
+            renderFolderRow :: FolderTreeRow -> View () () ClientState ClientAction
+            renderFolderRow row =
+                let isAct :: Bool
+                    isAct = flt.folderSelection == FolderSelectPath row.path
+
+                    shownCount :: Int
+                    shownCount =
+                        if flt.includeSubfolders
+                            then row.subtreeCount
+                            else row.directCount
+
+                    clampedDepth :: Int
+                    clampedDepth = max 0 (min 7 row.depth)
+
+                    rowClass :: Text
+                    rowClass = "tt-folder-tree-row tt-folder-tree-depth-" <> Txt.pack (show clampedDepth)
+
+                    tooltipText :: Text
+                    tooltipText =
+                        toText row.path
+                            <> " ("
+                            <> oUi.folderTreeDirectSuffix <> ": " <> Txt.pack (show row.directCount)
+                            <> " / "
+                            <> oUi.folderTreeTotalSuffix <> ": " <> Txt.pack (show row.subtreeCount)
+                            <> ")"
+
+                    toggleAria :: Text
+                    toggleAria =
+                        (if row.isExpanded then oUi.folderTreeCollapseAria else oUi.folderTreeExpandAria)
+                            <> toText row.path
+
+                    toggleEl :: View () () ClientState ClientAction
+                    toggleEl
+                        | row.hasChildren =
+                            H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-folder-tree-toggle"
+                                , HP.aria_ "expanded" (if row.isExpanded then "true" else "false")
+                                , HP.aria_ "label" (ms toggleAria)
+                                , HP.title_ (ms toggleAria)
+                                , HE.onClick (ToggleFolderTreeExpand row.path)
+                                ]
+                                [ text (if row.isExpanded then "▾" else "▸") ]
+                        | otherwise =
+                            H.span_ [ HP.class_ "tt-folder-tree-spacer", HP.aria_ "hidden" "true" ] []
+                in  H.li_
+                        ( [ HP.class_ "tt-folder-tree-item"
+                          , HP.role_ "treeitem"
+                          , HP.aria_ "selected" (if isAct then "true" else "false")
+                          , HP.aria_ "level" (ms (Txt.pack (show (row.depth + 1))))
+                          ]
+                            <> [ HP.aria_ "expanded" (if row.isExpanded then "true" else "false") | row.hasChildren ]
+                        )
+                        [ H.div_
+                            [ HP.class_ (ms rowClass)
+                            , textProp "data-folder-depth" (ms (Txt.pack (show row.depth)))
+                            ]
+                            [ toggleEl
+                            , H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ (if isAct then "tt-folder-tree-btn tt-folder-tree-btn-active" else "tt-folder-tree-btn")
+                                  , HP.title_ (ms tooltipText)
+                                  , textProp "data-folder-path" (ms (toText row.path))
+                                  , HE.onClick (SelectFilterFolder (FolderSelectPath row.path))
+                                  ]
+                                    <> [ HP.aria_ "current" "true" | isAct ]
+                                )
+                                [ H.span_ [ HP.class_ "tt-folder-tree-label" ] [ text (ms row.segmentName) ]
+                                , H.span_ [ HP.class_ "tt-folder-tree-count" ] [ text (ms (Txt.pack (show shownCount))) ]
+                                ]
+                            ]
+                        ]
+        in  H.ul_
+                [ HP.class_ "tt-folder-tree"
+                , HP.role_ "tree"
+                , HP.aria_ "label" (ms oUi.folderTreeAriaLabel)
+                ]
+                ( renderStaticRow FolderSelectAll (flt.folderSelection == FolderSelectAll) oUi.folderTreeAllLabel state.folderCountsResponse.totalCount
+                : renderStaticRow FolderSelectRoot (flt.folderSelection == FolderSelectRoot) oUi.filterRootUnfoldered state.folderCountsResponse.rootCount
+                : map renderFolderRow rows
+                )
+
     -- 絞り込み中のフォルダ・タグが候補一覧から消えた場合も現在の選択値を失わないよう選択肢へ含める
     folderChoices :: [FolderPath]
-    folderChoices = case flt.selectedFolder of
+    folderChoices = case selectedFolderMay of
         Just fp | fp `notElem` state.availableFolders -> fp : state.availableFolders
         _                                             -> state.availableFolders
 
@@ -1513,7 +1661,7 @@ viewListFilters msgs state =
             txt = toText fp
         in  H.option_
                 [ HP.value_ (ms txt)
-                , HP.selected_ (flt.selectedFolder == Just fp)
+                , HP.selected_ (flt.folderSelection == FolderSelectPath fp)
                 ]
                 [ text (ms txt) ]
 
@@ -1528,8 +1676,10 @@ viewListFilters msgs state =
                 [ text (ms ("#" <> txt)) ]
 
     onFolderFilterChange :: Text -> ClientAction
-    onFolderFilterChange raw =
-        SelectFilterFolder (either (const Nothing) Just (mkFolderPath raw))
+    onFolderFilterChange raw
+        | Txt.null raw                  = SelectFilterFolder FolderSelectAll
+        | raw == rootFolderOptionValue  = SelectFilterFolder FolderSelectRoot
+        | otherwise                     = SelectFilterFolder (either (const FolderSelectAll) FolderSelectPath (mkFolderPath raw))
 
     onTagFilterChange :: Text -> ClientAction
     onTagFilterChange raw =
@@ -1567,9 +1717,9 @@ viewListFilters msgs state =
 
     viewFilterSubRow :: View () () ClientState ClientAction
     viewFilterSubRow
-        | isJust flt.selectedFolder || hasActiveFilters flt =
+        | isJust selectedFolderMay || hasActiveFilters flt =
             H.div_ [ HP.class_ "tt-filter-subrow" ]
-                [ if isJust flt.selectedFolder
+                [ if isJust selectedFolderMay
                     then H.label_ [ HP.class_ "tt-checkbox-label" ]
                         [ H.input_
                             [ HP.type_ "checkbox"
@@ -1647,7 +1797,7 @@ viewDocumentRow msgs state summary =
         [ rowTrigger
         , if isSummaryTrashed summary
             then viewTrashQuickActions msgs state summary.id
-            else H.div_ [ HP.class_ "tt-slot-empty" ] []
+            else viewActiveRowQuickActions msgs state summary
         ]
   where
     rowTrigger :: View () () ClientState ClientAction
@@ -1681,9 +1831,10 @@ viewDocumentRow msgs state summary =
         [ H.div_ [ HP.class_ "tt-doc-title" ]
             [ text (ms (displayTitle msgs summary.title)) ]
         , H.div_ [ HP.class_ "tt-doc-meta" ]
-            ( [ H.span_ [ HP.class_ "tt-doc-format" ]
-                    [ text (ms (formatDocumentFormat msgs summary.format)) ]
-              ]
+            ( pinBadge
+                <> [ H.span_ [ HP.class_ "tt-doc-format" ]
+                        [ text (ms (formatDocumentFormat msgs summary.format)) ]
+                   ]
                 <> draftIndicator
                 <> syncRowBadges
                 <> folderBadge summary.folder
@@ -1701,6 +1852,12 @@ viewDocumentRow msgs state summary =
 
     isSelected :: Bool
     isSelected = fmap (.id) state.selectedDocument == Just summary.id
+
+    pinBadge :: [View () () ClientState ClientAction]
+    pinBadge
+        | summary.isPinned =
+            [ H.span_ [ HP.class_ "tt-doc-pin-badge" ] [ text (ms msgs.organizeUi.badgePinned) ] ]
+        | otherwise = []
 
     hasStoredDraft :: Bool
     hasStoredDraft = Map.member summary.id state.storedDrafts
@@ -1722,7 +1879,10 @@ viewDocumentRow msgs state summary =
         ]
 
     rowClass :: Text
-    rowClass = if isSelected then "tt-doc-item tt-doc-item-active" else "tt-doc-item"
+    rowClass =
+        "tt-doc-item"
+            <> (if isSelected then " tt-doc-item-active" else "")
+            <> (if summary.isPinned then " tt-doc-item-pinned" else "")
 
     folderBadge :: Maybe FolderPath -> [View () () ClientState ClientAction]
     folderBadge Nothing   = []
@@ -1734,6 +1894,74 @@ viewDocumentRow msgs state summary =
         []   -> H.div_ [ HP.class_ "tt-slot-empty" ] []
         tags -> H.div_ [ HP.class_ "tt-tag-chips" ]
             (map (\ t -> H.span_ [ HP.class_ "tt-tag-chip" ] [ text (ms ("#" <> toText t)) ]) tags)
+
+viewActiveRowQuickActions :: UiMessages -> ClientState -> DocumentSummary -> View () () ClientState ClientAction
+viewActiveRowQuickActions msgs state summary =
+    let oUi :: OrganizeUiMessages
+        oUi = msgs.organizeUi
+
+        isPinBusy :: Bool
+        isPinBusy =
+            Set.member summary.id state.pinningDocIds
+                || fmap fst state.savingDocument == Just summary.id
+                || state.restoringRevisionDoc == Just summary.id
+                || isJust state.mutatingDocumentId
+                || state.isBulkTrashMutating
+                || state.syncingDocId == Just summary.id
+
+        isDupBusy :: Bool
+        isDupBusy =
+            state.isCreatingDocument
+                || state.isImportingDocument
+                || isJust state.duplicatingDocId
+                || isJust state.savingDocument
+                || isJust state.restoringRevisionDoc
+                || isJust state.mutatingDocumentId
+                || state.isBulkTrashMutating
+
+        pinClass :: Text
+        pinClass =
+            if summary.isPinned
+                then "tt-btn tt-btn-secondary tt-btn-xs tt-doc-pin-btn tt-doc-pin-btn-active"
+                else "tt-btn tt-btn-ghost tt-btn-xs tt-doc-pin-btn"
+
+        pinLabel :: Text
+        pinLabel =
+            if summary.isPinned
+                then oUi.actionUnpinRowShort
+                else oUi.actionPinRowShort
+
+        pinAria :: Text
+        pinAria =
+            if summary.isPinned
+                then oUi.actionUnpinDocument
+                else oUi.actionPinDocument
+
+        dupLabel :: Text
+        dupLabel =
+            if state.duplicatingDocId == Just summary.id
+                then oUi.actionDuplicating
+                else oUi.actionDuplicateDocument
+    in  H.div_ [ HP.class_ "tt-doc-row-actions tt-doc-row-actions-active" ]
+            [ H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ (ms pinClass)
+                  , HP.aria_ "pressed" (if summary.isPinned then "true" else "false")
+                  , HP.aria_ "label" (ms pinAria)
+                  , HP.title_ (ms pinAria)
+                  , HE.onClick (TogglePinDocument summary.id)
+                  ] <> disabledAttr isPinBusy
+                )
+                [ text (ms pinLabel) ]
+            , H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-doc-dup-btn"
+                  , HP.title_ (ms oUi.actionDuplicateDocument)
+                  , HE.onClick (DuplicateDocument summary.id)
+                  ] <> disabledAttr isDupBusy
+                )
+                [ text (ms dupLabel) ]
+            ]
 
 viewTrashQuickActions :: UiMessages -> ClientState -> DocumentId -> View () () ClientState ClientAction
 viewTrashQuickActions msgs state docId =
@@ -2224,15 +2452,67 @@ viewEditorToolbar msgs state doc
                                 ]
                                 [ text (ms msgs.actionExportConverted) ]
                           ]
-                            <> [ H.button_
-                                    ( [ HP.type_ "button"
-                                      , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact"
-                                      , HE.onClick (if isLocalDocumentId doc.id then RequestPermanentDelete doc.id else SoftDeleteDocument doc.id)
-                                      ] <> disabledAttr (isBusy || (isOfflineAuth && not (isLocalDocumentId doc.id)))
-                                    )
-                                    [ text (ms (if isLocalDocumentId doc.id then msgs.actionDeleteLocalDoc else msgs.actionMoveToTrash)) ]
-                               | not readOnly
-                               ]
+                            <> ( if not readOnly
+                                    then
+                                        let oUi :: OrganizeUiMessages
+                                            oUi = msgs.organizeUi
+
+                                            pinBtnClass :: Text
+                                            pinBtnClass =
+                                                if doc.isPinned
+                                                    then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active tt-toolbar-pin-btn"
+                                                    else "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-pin-btn"
+
+                                            pinBtnLabel :: Text
+                                            pinBtnLabel =
+                                                if doc.isPinned
+                                                    then oUi.actionUnpinDocument
+                                                    else oUi.actionPinDocument
+
+                                            pinDisabled :: Bool
+                                            pinDisabled =
+                                                isBusy
+                                                    || Set.member doc.id state.pinningDocIds
+                                                    || state.isBulkTrashMutating
+
+                                            dupDisabled :: Bool
+                                            dupDisabled =
+                                                isBusy
+                                                    || state.isCreatingDocument
+                                                    || state.isImportingDocument
+                                                    || isJust state.duplicatingDocId
+                                                    || state.isBulkTrashMutating
+
+                                            dupBtnLabel :: Text
+                                            dupBtnLabel =
+                                                if state.duplicatingDocId == Just doc.id
+                                                    then oUi.actionDuplicating
+                                                    else oUi.actionDuplicateDocument
+                                        in  [ H.button_
+                                                ( [ HP.type_ "button"
+                                                  , HP.class_ (ms pinBtnClass)
+                                                  , HP.aria_ "pressed" (if doc.isPinned then "true" else "false")
+                                                  , HE.onClick (TogglePinDocument doc.id)
+                                                  ] <> disabledAttr pinDisabled
+                                                )
+                                                [ text (ms pinBtnLabel) ]
+                                            , H.button_
+                                                ( [ HP.type_ "button"
+                                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-dup-btn"
+                                                  , HE.onClick (DuplicateDocument doc.id)
+                                                  ] <> disabledAttr dupDisabled
+                                                )
+                                                [ text (ms dupBtnLabel) ]
+                                            , H.button_
+                                                ( [ HP.type_ "button"
+                                                  , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact"
+                                                  , HE.onClick (if isLocalDocumentId doc.id then RequestPermanentDelete doc.id else SoftDeleteDocument doc.id)
+                                                  ] <> disabledAttr (isBusy || (isOfflineAuth && not (isLocalDocumentId doc.id)))
+                                                )
+                                                [ text (ms (if isLocalDocumentId doc.id then msgs.actionDeleteLocalDoc else msgs.actionMoveToTrash)) ]
+                                            ]
+                                    else []
+                               )
                         )
                    ]
             )
@@ -5004,9 +5284,12 @@ viewCommandPaletteModal msgs state =
 
                 badges :: [View () () ClientState ClientAction]
                 badges =
-                    [ H.span_ [ HP.class_ "tt-palette-badge tt-palette-badge-current" ] [ text (ms pUi.badgeCurrentDoc) ]
-                    | cand.isCurrent
+                    [ H.span_ [ HP.class_ "tt-palette-badge tt-palette-badge-pinned" ] [ text (ms msgs.organizeUi.badgePinned) ]
+                    | cand.summary.isPinned
                     ]
+                        <> [ H.span_ [ HP.class_ "tt-palette-badge tt-palette-badge-current" ] [ text (ms pUi.badgeCurrentDoc) ]
+                           | cand.isCurrent
+                           ]
                         <> [ H.span_ [ HP.class_ "tt-palette-badge tt-palette-badge-recent" ] [ text (ms pUi.badgeRecentItem) ]
                            | cand.isRecent
                            ]
@@ -5770,6 +6053,13 @@ viewConflictMergeModal msgs mErr mergeState =
                        (formatTagsLabel mSess.serverDocument.tags)
                    | mSess.localSave.tags /= mSess.serverDocument.tags
                    ]
+                <> [ metaRow MetaFieldPinned msgs.organizeUi.mergeMetaPinnedLabel
+                       (fmap formatPinnedLabel (mSess.localSave.baseMetadata >>= (.isPinned)))
+                       (formatPinnedLabel localPin)
+                       (formatPinnedLabel mSess.serverDocument.isPinned)
+                   | Just localPin <- [mSess.localSave.isPinned]
+                   , localPin /= mSess.serverDocument.isPinned
+                   ]
         in  if null rows
                 then H.div_ [ HP.class_ "tt-slot-empty" ] []
                 else H.div_ [ HP.class_ "tt-merge-metadata" ]
@@ -5781,6 +6071,10 @@ viewConflictMergeModal msgs mErr mergeState =
         formatTagsLabel ts = case tagSetToList ts of
             [] -> msgs.mergeMetaUnsetHint
             xs -> Txt.intercalate ", " (map toText xs)
+
+        formatPinnedLabel :: Bool -> Text
+        formatPinnedLabel True  = msgs.organizeUi.mergeMetaPinnedTrue
+        formatPinnedLabel False = msgs.organizeUi.mergeMetaPinnedFalse
 
         metaRow :: MetadataField -> Text -> Maybe Text -> Text -> Text -> View () () ClientState ClientAction
         metaRow field labelText mBaseVal oursVal theirsVal =
