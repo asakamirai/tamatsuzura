@@ -42,7 +42,7 @@
 | `scripts/build-server.sh` | 共有ホスティング CGI 用 `tamatsuzura-cgi` バイナリをビルドし `dist/server/tamatsuzura-cgi` へ出力（glibc 互換性確保のため Docker 利用可能時は Docker を優先。`USE_DOCKER=0` でホスト `stack` を強制可） |
 | `scripts/build-client.sh` | 本番・デプロイ向け Wasm クライアントビルド（既定で `WASM_OPT=1` を有効化して `scripts/build-wasm.sh` を呼び出し、`wasm-opt -Oz` 最適化・ハッシュ化・最高圧縮事前サイドカー [br q11/gz 9、単独指定は `PRECOMPRESS_MAX=1`] 付きアセット一式を `dist/web/` へ出力） |
 | `scripts/package-deploy.sh` | `deploy_assets/` とビルド済みサーバ・クライアント資産から `dist/tamatsuzura-deploy.tar.gz` を生成 |
-| `scripts/test.sh` | テストスイートの実行 |
+| `scripts/test.sh` | テストスイートの実行（Haskell `hspec`/`QuickCheck` および `src/client/web/` 配下の再帰的 `*.test.mjs` 探索） |
 | `scripts/lint.sh` | 静的解析 (Lint) の実行 |
 | `scripts/run-server.sh` | ローカル開発用サーバの起動 (ポート 8080、`dist/web/index.html` 存在時は自動的に静的アセット配信を有効化) |
 
@@ -70,3 +70,19 @@ Warp サーバ (`tamatsuzura-server`) および CGI バイナリ (`tamatsuzura-c
 | 明示的公開オリジン | `TAMATSUZURA_PUBLIC_ORIGIN` | — | 未指定（指定時は `Origin`/`Referer` 検証の正本として使用） |
 | リバースプロキシヘッダ信頼 / 許可リスト | `TAMATSUZURA_TRUST_PROXY_HEADERS` / `TAMATSUZURA_TRUSTED_PROXIES` | — | `false` / 未指定（カンマ区切り IP/CIDR） |
 | HSTS `includeSubDomains` | `TAMATSUZURA_HSTS_INCLUDE_SUBDOMAINS` | — | `false` |
+
+---
+
+## 5. モジュール構成（フロントエンド・クライアント・サーバストレージ）
+
+M56 で大規模ファイルを責務別の非循環モジュール群へ分割しています。新規機能追加や不具合修正時は以下の責務単位で配置してください。
+
+- **Web フロントエンド (`src/client/web/`)**:
+  - **CSS**: `styles.css` をエントリポイントとし、`styles/` 配下の 15 モジュール（`tokens` / `layout` / `list` / `editor` / `preview` / `revisions` / `modals` / `responsive` / `compact-editor` / `compact-sidebar-chrome` / `compact-panels-modals` / `macros-print-stats` / `writing-modes` / `navigation-organize` / `backup-diff-sync`）をカスケード順 `@import` で読み込み、`esbuild` で単一ファイルへ結合・minify します。
+  - **JS ブリッジ**: `browser-bridge.js` は `bridge/` 配下の 8 モジュール（`db` / `toast-escape` / `layout-scroll` / `mobile-viewport` / `draft-storage` / `file-transfer` / `offline-store` / `diagnostics`）を再エクスポートし、`build-assets.mjs` の `esbuild` バンドル（`./zip-writer.js` のみ外部維持）へ統合します。
+  - **CodeMirror 6 エディタ**: `editor-entry.js` は `editor/` 配下の 5 モジュール（`extensions` / `scroll-cursor` / `shortcuts` / `macro-runner` / `commands`）を組み合わせます。
+  - **JS 単体テスト**: `scripts/test.sh` および `pnpm --dir src/client/web test` は `src/client/web/` 配下の `*.test.mjs` をサブディレクトリ含め再帰的に探索実行します（`node_modules` 除外）。
+- **Haskell クライアントコア (`src/client/src-core/TamaTsuzura/Client/`)**:
+  - 公開ファサード `App.hs` / `View.hs` を維持しつつ、`client-core` の内部 `other-modules` として状態・アクション・純粋ロジック層（`State.hs`, `State/Helpers.hs`, `Action.hs`, `Logic.hs`）、ドメイン更新層（`Update/{Core,PrefsSync,Nav,Auth,Display,Documents,Editor,Revisions,BackupExport,OfflineSync}.hs`）、およびビュー層（`View/{Common,Chrome,List,Diff,Editor,Modals}.hs`, `View/Modals/Tools.hs`）へ非循環に分割しています。
+- **Haskell サーバストレージ (`src/server/src/TamaTsuzura/Server/`)**:
+  - `Storage/IpCidr.hs`（純粋な IPv4/IPv6/RFC 5952 正規化・CIDR・信頼プロキシ判定）、`Storage/RateLimit.hs`（SQLite ブルートフォース／バースト制限）、`Storage/Auth.hs`（ユーザー・セッション CRUD＋再エクスポート）、`Storage/Schema.hs`（スキーマ初期化・共通トランザクションラッパ `runImmediateTx`/`runReadTx`）、`Storage.hs`（文書 CRUD・楽観リトライ共通化）、および既存の `Storage/{Revision,Preferences,FileMode,Types}.hs` へ責務分離しています。

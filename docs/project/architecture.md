@@ -54,8 +54,8 @@ graph LR
 Haskell のモジュール構成はドメイン境界を明確にし、以下のように分離します（詳細は [docs/coding_rules_project.md](../coding_rules_project.md) を参照）。
 
 - `src/common/`: クライアント（Wasm）とサーバ（CGI/Warp）で共有される純粋なデータ型、差分・マージアルゴリズム、バリデーション。外部フレームワークや `IO` 副作用を一切持たない。
-- `src/server/`: WAI/Servant ルーティング、CGI/Warp エントリポイント、SQLite 永続化、Cookie セッション認証などサーバ固有のインフラ層。
-- `src/client/`: Miso UI 状態・ビュー・イベント処理、薄い JSFFI バインディング（CodeMirror 6 / IndexedDB / Service Worker）、オフライン同期。同梱拡張の結線（レジストリ）のみ `src/extensions/` を参照し、コア UI は `src/extension-api/` 経由で扱う。
+- `src/server/`: WAI/Servant ルーティング、CGI/Warp エントリポイント、SQLite 永続化、Cookie セッション認証などサーバ固有のインフラ層。ストレージ層は `Storage.hs`・`Storage/{Schema,Auth,RateLimit,IpCidr,Revision,Preferences,FileMode,Types}.hs` へ責務分離し、IP/CIDR 判定は SQLite/IO 非依存の純粋モジュールとして切り出す。
+- `src/client/`: Miso UI 状態・ビュー・イベント処理、薄い JSFFI バインディング（CodeMirror 6 / IndexedDB / Service Worker）、オフライン同期。コア層 (`client-core`) は公開ファサード `App` / `View` の背後に状態・アクション・純粋ロジック層（`State` / `State.Helpers` / `Action` / `Logic`）、ドメイン更新層（`Update/*`）、ビュー層（`View/*`）を非循環に構成する。同梱拡張の結線（レジストリ）のみ `src/extensions/` を参照し、コア UI は `src/extension-api/` 経由で扱う。
 - `src/extension-api/`: 拡張機能が依存する最小限の公開インターフェース型定義。
 - `src/extensions/`: 同梱サンプル拡張・標準拡張機能の実装（`src/extension-api/` および必要に応じ `src/common/` のみに依存し、`src/client/`・`src/server/` へ依存しない）。
 
