@@ -1566,11 +1566,12 @@ nextPendingSyncSaveExcluding skipped queue =
 -- | オフライン新規作成の 'PendingSyncSave' からサーバ登録用の 'CreateDocumentRequest' を構築する。
 buildSyncCreateRequest :: PendingSyncSave -> CreateDocumentRequest
 buildSyncCreateRequest ps = CreateDocumentRequest
-    { title  = ps.title
-    , body   = ps.body
-    , format = ps.format
-    , folder = ps.folder
-    , tags   = ps.tags
+    { title    = ps.title
+    , body     = ps.body
+    , format   = ps.format
+    , folder   = ps.folder
+    , tags     = ps.tags
+    , isPinned = False
     }
 
 -- | 'PendingSyncSave' から楽観的排他チェック (@base_revision@ / @base_updated_at@) 付きの 'UpdateDocumentRequest' を構築する。
@@ -1581,6 +1582,7 @@ buildSyncUpdateRequest ps = UpdateDocumentRequest
     , format        = ps.format
     , folder        = ps.folder
     , tags          = ps.tags
+    , isPinned      = Nothing
     , baseRevision  = Just ps.baseRevision
     , baseUpdatedAt = ps.baseUpdatedAt
     }
@@ -1605,11 +1607,12 @@ buildConflictRecoveryRequest titleSuffix conflict = do
         validTitle :: DocumentTitle
         validTitle = fromRight emptyDocumentTitle (mkDocumentTitle candidateTitle)
     Right CreateDocumentRequest
-        { title  = validTitle
-        , body   = validBody
-        , format = conflict.localSave.format
-        , folder = conflict.localSave.folder
-        , tags   = conflict.localSave.tags
+        { title    = validTitle
+        , body     = validBody
+        , format   = conflict.localSave.format
+        , folder   = conflict.localSave.folder
+        , tags     = conflict.localSave.tags
+        , isPinned = False
         }
 
 -- | 現在の同期中文書・未同期キュー・競合マップから UI インジケータ用の 'SyncStatus' を算出する。

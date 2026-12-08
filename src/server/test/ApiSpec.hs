@@ -38,6 +38,8 @@ import           TamaTsuzura.Common.Api
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
+    , FolderCountEntry(..)
+    , FolderFilter(..)
     , FolderListResponse(..)
     , HealthStatus(..)
     , SystemVersionInfo(..)
@@ -64,6 +66,7 @@ import           TamaTsuzura.Server.Api
     , emptyRawDocumentListQuery
     , parseDocumentIdParam
     , parseDocumentListQuery
+    , parseFoldersStatusQuery
     )
 import           TamaTsuzura.Server.App
     ( maxJsonNestingDepth
@@ -379,6 +382,7 @@ queryParserSpec = describe "Query and path parameter validation" $ do
             { rawStatus            = Just "all"
             , rawTag               = Just "  仕事  "
             , rawFolder            = Just "/work/notes/"
+            , rawUnfoldered        = Nothing
             , rawIncludeSubfolders = Just "true"
             , rawSearch            = Just "   "
             , rawSort              = Just "title_asc"
@@ -387,17 +391,41 @@ queryParserSpec = describe "Query and path parameter validation" $ do
             }
         parsed.status `shouldBe` StatusAll
         fmap toText parsed.tag `shouldBe` Just "仕事"
-        fmap toText parsed.folder `shouldBe` Just "work/notes"
-        parsed.includeSubfolders `shouldBe` True
+        case parsed.folderFilter of
+            FolderFilterPath fp inc -> do
+                toText fp `shouldBe` "work/notes"
+                inc `shouldBe` True
+            other -> expectationFailure ("Expected FolderFilterPath, got: " <> show other)
         parsed.search `shouldBe` Nothing
         parsed.sort `shouldBe` SortTitleAsc
         listLimitValue parsed.limit `shouldBe` 25
         listOffsetValue parsed.offset `shouldBe` 10
 
+        -- M51: unfoldered=true/false and /api/folders?status=...
+        parsedRoot <- mustRight $ parseDocumentListQuery emptyRawDocumentListQuery
+            { rawUnfoldered = Just "true"
+            }
+        parsedRoot.folderFilter `shouldBe` FolderFilterRoot
+        parsedNotRoot <- mustRight $ parseDocumentListQuery emptyRawDocumentListQuery
+            { rawUnfoldered = Just "false"
+            }
+        parsedNotRoot.folderFilter `shouldBe` FolderFilterAll
+
+        parseFoldersStatusQuery Nothing `shouldBe` Right StatusActive
+        parseFoldersStatusQuery (Just "active") `shouldBe` Right StatusActive
+        parseFoldersStatusQuery (Just "trashed") `shouldBe` Right StatusTrashed
+        parseFoldersStatusQuery (Just "all") `shouldBe` Right StatusAll
+
     it "reports exact API field names on invalid query and path parameters" $ do
         assertFieldError "status" (parseDocumentListQuery emptyRawDocumentListQuery { rawStatus = Just "deleted" })
+        assertFieldError "status" (parseFoldersStatusQuery (Just "deleted"))
         assertFieldError "tag" (parseDocumentListQuery emptyRawDocumentListQuery { rawTag = Just "" })
         assertFieldError "folder" (parseDocumentListQuery emptyRawDocumentListQuery { rawFolder = Just "../escape" })
+        assertFieldError "unfoldered" (parseDocumentListQuery emptyRawDocumentListQuery { rawUnfoldered = Just "yes" })
+        assertFieldError "unfoldered" (parseDocumentListQuery emptyRawDocumentListQuery
+            { rawFolder     = Just "work"
+            , rawUnfoldered = Just "true"
+            })
         assertFieldError "include_subfolders" (parseDocumentListQuery emptyRawDocumentListQuery { rawIncludeSubfolders = Just "yes" })
         assertFieldError "q" (parseDocumentListQuery emptyRawDocumentListQuery { rawSearch = Just "bad\nquery" })
         assertFieldError "sort" (parseDocumentListQuery emptyRawDocumentListQuery { rawSort = Just "random_order" })
@@ -588,6 +616,166 @@ restEndpointSpec = describe "WAI / Servant REST API endpoints" $ do
                     WaiTest.assertStatus 404 resGone
                     goneErr <- liftDecode resGone :: WaiTest.Session ApiError
                     liftEq goneErr.code ErrNotFound
+                )
+                app
+
+    it "M51: supports PUT /api/documents/{id}/pin, unfoldered=true filter, and GET /api/folders?status=... with counts" $
+        withTestApp $ \ app -> do
+            alice <- WaiTest.runSession (registerTestUser "m51_alice") app
+            bob <- WaiTest.runSession (registerTestUser "m51_bob") app
+            let aliceRead :: Http.RequestHeaders
+                aliceRead = [(Http.hCookie, alice.cookie)]
+
+                aliceWrite :: Http.RequestHeaders
+                aliceWrite = [(Http.hCookie, alice.cookie), (csrfHeaderName, alice.csrf)]
+
+                bobWrite :: Http.RequestHeaders
+                bobWrite = [(Http.hCookie, bob.cookie), (csrfHeaderName, bob.csrf)]
+
+            (docRoot, docFold) <- WaiTest.runSession
+                ( do
+                    -- Create root doc (older) and foldered doc (newer)
+                    resRoot <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite
+                        (Just (Aeson.encode (Aeson.object ["title" Aeson..= ("Z Root" :: Text), "body" Aeson..= ("r" :: Text)])))
+                    WaiTest.assertStatus 201 resRoot
+                    dRoot <- liftDecode resRoot :: WaiTest.Session Document
+                    liftEq dRoot.isPinned False
+
+                    resFold <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite
+                        (Just (Aeson.encode (Aeson.object ["title" Aeson..= ("A Folder" :: Text), "body" Aeson..= ("f" :: Text), "folder" Aeson..= ("novel/ch1" :: Text)])))
+                    WaiTest.assertStatus 201 resFold
+                    dFold <- liftDecode resFold :: WaiTest.Session Document
+                    pure (dRoot, dFold)
+                )
+                app
+
+            let rootPinPath :: ByteString
+                rootPinPath = "/api/documents/" <> TxtEnc.encodeUtf8 (toText docRoot.id) <> "/pin"
+
+                rootDocPath :: ByteString
+                rootDocPath = "/api/documents/" <> TxtEnc.encodeUtf8 (toText docRoot.id)
+
+            -- Unauthenticated -> 401 (clean session without cookies)
+            WaiTest.runSession
+                ( do
+                    resNoAuth <- sendJsonRequest Http.methodPut rootPinPath [] (Just "{\"is_pinned\":true}")
+                    WaiTest.assertStatus 401 resNoAuth
+                )
+                app
+
+            -- Cross-user pin attempt -> 404 Not Found (Bob's session)
+            WaiTest.runSession
+                ( do
+                    resBobPin <- sendJsonRequest Http.methodPut rootPinPath bobWrite (Just "{\"is_pinned\":true}")
+                    WaiTest.assertStatus 404 resBobPin
+                )
+                app
+
+            -- Alice's authenticated pin, filter, folder-count, and trash lifecycle
+            WaiTest.runSession
+                ( do
+                    -- Missing CSRF -> 403
+                    resNoCsrf <- sendJsonRequest Http.methodPut rootPinPath aliceRead (Just "{\"is_pinned\":true}")
+                    WaiTest.assertStatus 403 resNoCsrf
+
+                    -- Oversized body (> 16 KiB) on /pin -> 413
+                    let bigPinBody :: LazyBS.ByteString
+                        bigPinBody = "{\"is_pinned\":" <> LazyBS.fromStrict (BS8.replicate 20000 ' ') <> "true}"
+                    resBigPin <- sendJsonRequest Http.methodPut rootPinPath aliceWrite (Just bigPinBody)
+                    WaiTest.assertStatus 413 resBigPin
+
+                    -- Malformed/missing is_pinned on /pin -> 400
+                    resPinMissing <- sendJsonRequest Http.methodPut rootPinPath aliceWrite (Just "{}")
+                    WaiTest.assertStatus 400 resPinMissing
+                    errPinMissing <- liftDecode resPinMissing :: WaiTest.Session ApiError
+                    liftEq errPinMissing.code ErrValidation
+
+                    -- Pin root doc -> 200 DocumentSummary with no-store & X-TamaTsuzura-User-Id, revision & updated_at unchanged
+                    resPin <- sendJsonRequest Http.methodPut rootPinPath aliceWrite (Just "{\"is_pinned\":true}")
+                    WaiTest.assertStatus 200 resPin
+                    WaiTest.assertHeader Http.hCacheControl "no-store" resPin
+                    liftSatisfy (lookup "X-TamaTsuzura-User-Id" (WaiTest.simpleHeaders resPin)) isJust
+                    pinnedSum <- liftDecode resPin :: WaiTest.Session DocumentSummary
+                    liftEq pinnedSum.id docRoot.id
+                    liftEq pinnedSum.isPinned True
+                    liftEq pinnedSum.revision docRoot.revision
+                    liftEq pinnedSum.updatedAt docRoot.updatedAt
+
+                    -- GET /api/documents?sort=title_asc lists pinned "Z Root" BEFORE unpinned "A Folder"
+                    resSorted <- sendJsonRequest Http.methodGet "/api/documents?sort=title_asc" aliceRead Nothing
+                    WaiTest.assertStatus 200 resSorted
+                    sortedList <- liftDecode resSorted :: WaiTest.Session DocumentListResponse
+                    liftEq (map (.id) sortedList.documents) [docRoot.id, docFold.id]
+                    liftEq (map (.isPinned) sortedList.documents) [True, False]
+
+                    -- PUT /api/documents/{id} omitting is_pinned preserves is_pinned = True
+                    resUpdKeepPin <- sendJsonRequest Http.methodPut rootDocPath aliceWrite
+                        ( Just $ Aeson.encode $ Aeson.object
+                            [ "title"  Aeson..= ("Z Root Edited" :: Text)
+                            , "body"   Aeson..= ("r2" :: Text)
+                            , "format" Aeson..= ("markdown" :: Text)
+                            , "folder" Aeson..= Aeson.Null
+                            , "tags"   Aeson..= ([] :: [Text])
+                            ]
+                        )
+                    WaiTest.assertStatus 200 resUpdKeepPin
+                    keptPinDoc <- liftDecode resUpdKeepPin :: WaiTest.Session Document
+                    liftEq keptPinDoc.isPinned True
+
+                    -- GET /api/documents?unfoldered=true returns only root doc; combining folder + unfoldered=true returns 400
+                    resUnfoldered <- sendJsonRequest Http.methodGet "/api/documents?unfoldered=true" aliceRead Nothing
+                    WaiTest.assertStatus 200 resUnfoldered
+                    unfolderedList <- liftDecode resUnfoldered :: WaiTest.Session DocumentListResponse
+                    liftEq unfolderedList.total 1
+                    liftEq (map (.id) unfolderedList.documents) [docRoot.id]
+
+                    resConflictParams <- sendJsonRequest Http.methodGet "/api/documents?folder=novel&unfoldered=true" aliceRead Nothing
+                    WaiTest.assertStatus 400 resConflictParams
+                    errConflictParams <- liftDecode resConflictParams :: WaiTest.Session ApiError
+                    liftEq errConflictParams.code ErrValidation
+                    liftEq errConflictParams.field (Just "unfoldered")
+
+                    -- Soft-delete pinned root doc clears is_pinned = False and subsequent /pin returns 409
+                    resTrash <- sendJsonRequest Http.methodDelete rootDocPath aliceWrite Nothing
+                    WaiTest.assertStatus 200 resTrash
+                    trashedRoot <- liftDecode resTrash :: WaiTest.Session Document
+                    liftEq trashedRoot.isPinned False
+
+                    resPinTrashed <- sendJsonRequest Http.methodPut rootPinPath aliceWrite (Just "{\"is_pinned\":true}")
+                    WaiTest.assertStatus 409 resPinTrashed
+                    errPinTrashed <- liftDecode resPinTrashed :: WaiTest.Session ApiError
+                    liftEq errPinTrashed.code ErrConflict
+                    liftEq errPinTrashed.field (Just "deleted_at")
+
+                    -- GET /api/folders?status=active|trashed|all|invalid
+                    resFoldersActive <- sendJsonRequest Http.methodGet "/api/folders" aliceRead Nothing
+                    WaiTest.assertStatus 200 resFoldersActive
+                    flActive <- liftDecode resFoldersActive :: WaiTest.Session FolderListResponse
+                    liftEq (map toText flActive.folders) ["novel/ch1"]
+                    liftEq (map (\ fc -> (toText fc.folder, fc.count)) flActive.folderCounts) [("novel/ch1", 1)]
+                    liftEq flActive.rootCount 0
+                    liftEq flActive.totalCount 1
+
+                    resFoldersTrashed <- sendJsonRequest Http.methodGet "/api/folders?status=trashed" aliceRead Nothing
+                    WaiTest.assertStatus 200 resFoldersTrashed
+                    flTrashed <- liftDecode resFoldersTrashed :: WaiTest.Session FolderListResponse
+                    liftEq flTrashed.folders []
+                    liftEq flTrashed.folderCounts []
+                    liftEq flTrashed.rootCount 1
+                    liftEq flTrashed.totalCount 1
+
+                    resFoldersAll <- sendJsonRequest Http.methodGet "/api/folders?status=all" aliceRead Nothing
+                    WaiTest.assertStatus 200 resFoldersAll
+                    flAll <- liftDecode resFoldersAll :: WaiTest.Session FolderListResponse
+                    liftEq (map toText flAll.folders) ["novel/ch1"]
+                    liftEq flAll.rootCount 1
+                    liftEq flAll.totalCount 2
+
+                    resFoldersBad <- sendJsonRequest Http.methodGet "/api/folders?status=invalid" aliceRead Nothing
+                    WaiTest.assertStatus 400 resFoldersBad
+                    errFoldersBad <- liftDecode resFoldersBad :: WaiTest.Session ApiError
+                    liftEq errFoldersBad.code ErrValidation
+                    liftEq errFoldersBad.field (Just "status")
                 )
                 app
 

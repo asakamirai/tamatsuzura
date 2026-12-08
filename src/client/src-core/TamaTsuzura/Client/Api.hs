@@ -110,6 +110,7 @@ import           TamaTsuzura.Common.Api
     , DocumentListQuery(..)
     , DocumentListResponse
     , DocumentStatusFilter(..)
+    , FolderFilter(..)
     , FolderListResponse
     , HealthStatus
     , ListLimit
@@ -454,16 +455,20 @@ buildDocumentListQueryString query =
     queryPairs = concat
         [ [ ("status", toText query.status) | query.status /= StatusActive ]
         , [ ("tag", toText t) | Just t <- [query.tag] ]
-        , [ ("folder", toText f) | Just f <- [query.folder] ]
-        , [ ("include_subfolders", "true")
-          | query.includeSubfolders
-          , Just _ <- [query.folder]
-          ]
+        , folderPairs
         , [ ("q", toText s) | Just s <- [query.search] ]
         , [ ("sort", toText query.sort) | query.sort /= defaultDocumentSortOrder ]
         , [ ("limit", toText query.limit) | query.limit /= defaultListLimitValue ]
         , [ ("offset", toText query.offset) | query.offset /= defaultListOffsetValue ]
         ]
+
+    folderPairs :: [(Text, Text)]
+    folderPairs = case query.folderFilter of
+        FolderFilterAll               -> []
+        FolderFilterRoot              -> [("unfoldered", "true")]
+        FolderFilterPath f includeSub ->
+            ("folder", toText f)
+                : [("include_subfolders", "true") | includeSub]
 
     formatPair :: (Text, Text) -> Text
     formatPair (k, v) =

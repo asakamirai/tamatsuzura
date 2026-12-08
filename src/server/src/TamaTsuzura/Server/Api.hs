@@ -32,6 +32,7 @@ module TamaTsuzura.Server.Api
     , defaultRevisionListQuery
     , parseRevisionListQuery
     , parseCompareRevisionsQuery
+    , parseFoldersStatusQuery
     , parseDocumentIdParam
     , parseRevisionNumberParam
       -- * エラーレスポンス変換・フォーマッタ
@@ -84,6 +85,7 @@ import           TamaTsuzura.Common.Api
     , DocumentListResponse
     , DocumentSortOrder
     , DocumentStatusFilter
+    , FolderFilter(..)
     , FolderListResponse
     , HealthStatus
     , ListLimit
@@ -91,6 +93,7 @@ import           TamaTsuzura.Common.Api
     , SearchQuery
     , SystemVersionInfo
     , TagListResponse
+    , UpdateDocumentPinRequest
     , UpdateDocumentRequest
     , defaultDocumentSortOrder
     , defaultDocumentStatusFilter
@@ -115,6 +118,7 @@ import           TamaTsuzura.Common.Auth
 import           TamaTsuzura.Common.Document
     ( Document
     , DocumentId
+    , DocumentSummary
     , FolderPath
     , RevisionNumber
     , Tag
@@ -197,6 +201,7 @@ type TamaTsuzuraApi
                   :> Get '[JSON] TagListResponse
            :<|> "folders"
                   :> SessionAuth
+                  :> QueryParam "status" Text
                   :> Get '[JSON] FolderListResponse
            )
 
@@ -246,6 +251,7 @@ type DocumentsApi
         :> QueryParam "tag" Text
         :> QueryParam "folder" Text
         :> QueryParam "include_subfolders" Text
+        :> QueryParam "unfoldered" Text
         :> QueryParam "q" Text
         :> QueryParam "sort" Text
         :> QueryParam "limit" Text
@@ -265,6 +271,10 @@ type DocumentByIdApi
       :<|> SessionCsrfAuth
         :> ReqBody '[JSON] UpdateDocumentRequest
         :> Put '[JSON] Document
+      :<|> "pin"
+        :> SessionCsrfAuth
+        :> ReqBody '[JSON] UpdateDocumentPinRequest
+        :> Put '[JSON] DocumentSummary
       :<|> SessionCsrfAuth
         :> Delete '[JSON] Document
       :<|> "restore"
@@ -315,6 +325,8 @@ data RawDocumentListQuery = RawDocumentListQuery
       -- ^ @folder@ クエリ文字列
     , rawIncludeSubfolders :: !(Maybe Text)
       -- ^ @include_subfolders@ クエリ文字列
+    , rawUnfoldered        :: !(Maybe Text)
+      -- ^ @unfoldered@ クエリ文字列 (@"true"@ でルート直下のみへ絞り込む)
     , rawSearch            :: !(Maybe Text)
       -- ^ @q@ クエリ文字列
     , rawSort              :: !(Maybe Text)
@@ -332,6 +344,7 @@ emptyRawDocumentListQuery = RawDocumentListQuery
     , rawTag               = Nothing
     , rawFolder            = Nothing
     , rawIncludeSubfolders = Nothing
+    , rawUnfoldered        = Nothing
     , rawSearch            = Nothing
     , rawSort              = Nothing
     , rawLimit             = Nothing
@@ -344,25 +357,25 @@ parseDocumentListQuery raw = do
     status            <- parseStatus raw.rawStatus
     mTag              <- parseTag raw.rawTag
     mFolder           <- parseFolder raw.rawFolder
-    includeSubfolders <- parseIncludeSubfolders raw.rawIncludeSubfolders
+    includeSubfolders <- parseBoolParam "include_subfolders" raw.rawIncludeSubfolders
+    isUnfoldered      <- parseBoolParam "unfoldered" raw.rawUnfoldered
+    folderFilter      <- resolveFolderFilter mFolder includeSubfolders isUnfoldered
     mSearch           <- parseSearch raw.rawSearch
     sortOrder         <- parseSort raw.rawSort
     limit             <- parseLimit raw.rawLimit
     offset            <- parseOffset raw.rawOffset
     Right DocumentListQuery
-        { status            = status
-        , tag               = mTag
-        , folder            = mFolder
-        , includeSubfolders = includeSubfolders
-        , search            = mSearch
-        , sort              = sortOrder
-        , limit             = limit
-        , offset            = offset
+        { status       = status
+        , tag          = mTag
+        , folderFilter = folderFilter
+        , search       = mSearch
+        , sort         = sortOrder
+        , limit        = limit
+        , offset       = offset
         }
   where
     parseStatus :: Maybe Text -> Either ApiError DocumentStatusFilter
-    parseStatus Nothing  = Right defaultDocumentStatusFilter
-    parseStatus (Just s) = first validationErrorToApiError (parseDocumentStatusFilter s)
+    parseStatus = parseFoldersStatusQuery
 
     parseTag :: Maybe Text -> Either ApiError (Maybe Tag)
     parseTag Nothing  = Right Nothing
@@ -373,15 +386,25 @@ parseDocumentListQuery raw = do
     parseFolder Nothing  = Right Nothing
     parseFolder (Just s) = fmap Just (first validationErrorToApiError (mkFolderPath s))
 
-    parseIncludeSubfolders :: Maybe Text -> Either ApiError Bool
-    parseIncludeSubfolders Nothing        = Right False
-    parseIncludeSubfolders (Just "true")  = Right True
-    parseIncludeSubfolders (Just "false") = Right False
-    parseIncludeSubfolders (Just other)   = Left ApiError
+    parseBoolParam :: Text -> Maybe Text -> Either ApiError Bool
+    parseBoolParam _         Nothing        = Right False
+    parseBoolParam _         (Just "true")  = Right True
+    parseBoolParam _         (Just "false") = Right False
+    parseBoolParam paramName (Just other)   = Left ApiError
         { code    = ErrValidation
-        , message = "Invalid boolean for include_subfolders: " <> other <> " (expected \"true\" or \"false\")"
-        , field   = Just "include_subfolders"
+        , message = "Invalid boolean for " <> paramName <> ": " <> other <> " (expected \"true\" or \"false\")"
+        , field   = Just paramName
         }
+
+    resolveFolderFilter :: Maybe FolderPath -> Bool -> Bool -> Either ApiError FolderFilter
+    resolveFolderFilter (Just _)  _   True  = Left ApiError
+        { code    = ErrValidation
+        , message = "Cannot specify both folder and unfoldered=true"
+        , field   = Just "unfoldered"
+        }
+    resolveFolderFilter Nothing   _   True  = Right FolderFilterRoot
+    resolveFolderFilter (Just fp) inc False = Right (FolderFilterPath fp inc)
+    resolveFolderFilter Nothing   _   False = Right FolderFilterAll
 
     parseSearch :: Maybe Text -> Either ApiError (Maybe SearchQuery)
     parseSearch Nothing  = Right Nothing
@@ -403,6 +426,11 @@ parseDocumentListQuery raw = do
         , message = err.message
         , field   = Just fieldName
         }
+
+-- | @GET /api/folders@ および @GET /api/documents@ 共通の @status@ クエリ検証関数。
+parseFoldersStatusQuery :: Maybe Text -> Either ApiError DocumentStatusFilter
+parseFoldersStatusQuery Nothing  = Right defaultDocumentStatusFilter
+parseFoldersStatusQuery (Just s) = first validationErrorToApiError (parseDocumentStatusFilter s)
 
 -- | @GET /api/documents/{id}/revisions@ の未検証クエリパラメータ群。
 data RawRevisionListQuery = RawRevisionListQuery

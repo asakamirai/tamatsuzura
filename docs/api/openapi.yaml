@@ -322,7 +322,8 @@ paths:
         - documents
       summary: List documents (metadata summaries)
       description: |
-        Returns lightweight document summaries (excluding body) owned by the authenticated user, sorted by `updated_at` descending by default.
+        Returns lightweight document summaries (excluding body) owned by the authenticated user.
+        Pinned documents (`is_pinned: true`) are always sorted first before the requested `sort` order (`updated_desc` by default).
         By default returns active (non-trashed) documents only.
       operationId: listDocuments
       security:
@@ -349,6 +350,15 @@ paths:
         - name: include_subfolders
           in: query
           description: When `folder` is specified, include documents in descendant subfolders as well.
+          required: false
+          schema:
+            type: boolean
+            default: false
+        - name: unfoldered
+          in: query
+          description: |
+            When `true`, returns only root/unfoldered documents (`folder IS NULL`).
+            Mutually exclusive with `folder` (specifying both returns `400 Bad Request`).
           required: false
           schema:
             type: boolean
@@ -485,9 +495,10 @@ paths:
         - documents
       summary: Replace/update an active document
       description: |
-        Replaces title, body, format, folder, and tags of an active document owned by the authenticated user.
+        Replaces title, body, format, folder, and tags (and optionally `is_pinned`) of an active document owned by the authenticated user.
+        When `is_pinned` is omitted or `null`, the existing server `is_pinned` flag is preserved atomically so concurrent pin toggles are not overwritten.
         Appends a new revision only when revision-tracked content (`title`, `format`, or `body`) has changed;
-        changes limited to organization metadata (`folder` or `tags`) are persisted without creating a duplicate revision.
+        changes limited to organization metadata (`folder`, `tags`, or `is_pinned`) are persisted without creating a duplicate revision.
         When `base_revision` is provided, it must match the document's current `revision` or `409 Conflict` (`field: "base_revision"`) is returned
         (if `base_updated_at` is omitted, concurrent metadata-only `updated_at` changes do not trigger a false conflict).
         When `base_updated_at` is provided, it must match the document's current `updated_at` or `409 Conflict` (`field: "base_updated_at"`) is returned
@@ -531,7 +542,7 @@ paths:
         - documents
       summary: Soft-delete a document (move to trash)
       description: |
-        Sets `deleted_at` to the current UTC timestamp and returns the trashed document.
+        Sets `deleted_at` to the current UTC timestamp, clears `is_pinned` to `false`, and returns the trashed document.
         Idempotent: if the document is already in the trash, preserves the existing `deleted_at` and returns `200 OK`.
       operationId: softDeleteDocument
       security:
@@ -555,6 +566,53 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+
+  /api/documents/{id}/pin:
+    parameters:
+      - $ref: '#/components/parameters/DocumentIdPath'
+
+    put:
+      tags:
+        - documents
+      summary: Toggle or set the pinned state of an active document without resending body
+      description: |
+        Lightweight metadata endpoint that updates only `is_pinned` (`true` / `false`) on an active document
+        and returns the updated `DocumentSummary` without reading or transferring `body`.
+        Does not increment `revision` or modify `updated_at`, preserving revision history and preventing
+        optimistic-lock (`base_revision` / `base_updated_at`) conflicts with offline pending saves.
+        Returns `409 Conflict` if the document is in the trash, or `404 Not Found` if not found / owned by another user.
+      operationId: setDocumentPinned
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateDocumentPinRequest'
+      responses:
+        '200':
+          description: Updated document summary with new `is_pinned` state
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentSummary'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
 
   /api/documents/{id}/restore:
     parameters:
@@ -831,13 +889,24 @@ paths:
     get:
       tags:
         - metadata
-      summary: List distinct folders across the authenticated user's active documents
+      summary: List distinct folders and per-folder / root document counts for the authenticated user
+      description: |
+        Returns sorted distinct folder paths alongside direct per-folder document counts (`folder_counts`),
+        root/unfoldered count (`root_count`), and total document count (`total_count`) for the selected `status`
+        (defaults to `active`).
       operationId: listFolders
       security:
         - SessionCookie: []
+      parameters:
+        - name: status
+          in: query
+          description: Lifecycle filter (`active`, `trashed`, or `all`). Defaults to `active`.
+          required: false
+          schema:
+            $ref: '#/components/schemas/DocumentStatusFilter'
       responses:
         '200':
-          description: Sorted list of distinct folder paths used by the authenticated user's active documents
+          description: Sorted distinct folders and document counts for the requested lifecycle status
           headers:
             X-TamaTsuzura-User-Id:
               $ref: '#/components/headers/AuthUserId'
@@ -845,6 +914,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/FolderListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
 
@@ -1226,6 +1297,7 @@ components:
         - format
         - folder
         - tags
+        - is_pinned
         - revision
         - created_at
         - updated_at
@@ -1245,6 +1317,10 @@ components:
           uniqueItems: true
           items:
             $ref: '#/components/schemas/Tag'
+        is_pinned:
+          type: boolean
+          default: false
+          description: Whether this document is pinned to the top of the document list (always `false` while trashed)
         revision:
           $ref: '#/components/schemas/RevisionNumber'
         created_at:
@@ -1270,6 +1346,7 @@ components:
         - format
         - folder
         - tags
+        - is_pinned
         - revision
         - created_at
         - updated_at
@@ -1291,6 +1368,10 @@ components:
           uniqueItems: true
           items:
             $ref: '#/components/schemas/Tag'
+        is_pinned:
+          type: boolean
+          default: false
+          description: Whether this document is pinned to the top of the document list (always `false` while trashed)
         revision:
           $ref: '#/components/schemas/RevisionNumber'
         created_at:
@@ -1324,6 +1405,10 @@ components:
           description: Up to 50 tag labels. Duplicate entries are deduplicated and normalized in ascending order.
           items:
             $ref: '#/components/schemas/Tag'
+        is_pinned:
+          type: boolean
+          default: false
+          description: Optional initial pinned state (defaults to `false`)
 
     UpdateDocumentRequest:
       type: object
@@ -1347,6 +1432,10 @@ components:
           description: Up to 50 tag labels. Duplicate entries are deduplicated and normalized in ascending order.
           items:
             $ref: '#/components/schemas/Tag'
+        is_pinned:
+          type: boolean
+          nullable: true
+          description: Optional pinned state update (`null` or omitted preserves the existing server `is_pinned` value)
         base_revision:
           $ref: '#/components/schemas/NullableRevisionNumber'
         base_updated_at:
@@ -1354,6 +1443,15 @@ components:
           format: date-time
           nullable: true
           description: Optional expected `updated_at` timestamp (UTC) for optimistic concurrency checks on metadata-only updates (`folder` / `tags`) that do not increment `revision`.
+
+    UpdateDocumentPinRequest:
+      type: object
+      required:
+        - is_pinned
+      properties:
+        is_pinned:
+          type: boolean
+          description: Desired pinned state (`true` to pin, `false` to unpin)
 
     RevisionId:
       type: string
@@ -1540,16 +1638,48 @@ components:
           items:
             $ref: '#/components/schemas/Tag'
 
+    FolderCountEntry:
+      type: object
+      required:
+        - folder
+        - count
+      properties:
+        folder:
+          $ref: '#/components/schemas/FolderPath'
+        count:
+          type: integer
+          minimum: 0
+          description: Direct document count inside this exact folder path (excluding descendant subfolders)
+          example: 3
+
     FolderListResponse:
       type: object
       required:
         - folders
+        - folder_counts
+        - root_count
+        - total_count
       properties:
         folders:
           type: array
           uniqueItems: true
           items:
             $ref: '#/components/schemas/FolderPath'
+        folder_counts:
+          type: array
+          description: Direct document counts for each distinct folder path in ascending order
+          items:
+            $ref: '#/components/schemas/FolderCountEntry'
+        root_count:
+          type: integer
+          minimum: 0
+          description: Number of unfoldered root documents (`folder IS NULL`) matching the requested status
+          example: 2
+        total_count:
+          type: integer
+          minimum: 0
+          description: Total number of documents matching the requested status (`root_count + sum(folder_counts)`)
+          example: 8
 
     ApiErrorCode:
       type: string

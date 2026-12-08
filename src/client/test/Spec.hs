@@ -552,6 +552,7 @@ import           TamaTsuzura.Common.Api
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
+    , FolderFilter(..)
     , FolderListResponse(..)
     , HealthStatus(..)
     , SystemVersionInfo(..)
@@ -559,11 +560,13 @@ import           TamaTsuzura.Common.Api
     , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
     , defaultDocumentListQuery
+    , emptyFolderListResponse
     , emptySystemVersionInfo
     , healthOk
     , mkListLimit
     , mkListOffset
     , mkSearchQuery
+    , mkSimpleFolderListResponse
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
@@ -741,33 +744,24 @@ spec = do
 
             let query :: DocumentListQuery
                 query = DocumentListQuery
-                    { status            = StatusTrashed
-                    , tag               = Just tagVal
-                    , folder            = Just folderVal
-                    , includeSubfolders = True
-                    , search            = searchVal
-                    , sort              = SortTitleAsc
-                    , limit             = limitVal
-                    , offset            = offsetVal
+                    { status       = StatusTrashed
+                    , tag          = Just tagVal
+                    , folderFilter = FolderFilterPath folderVal True
+                    , search       = searchVal
+                    , sort         = SortTitleAsc
+                    , limit        = limitVal
+                    , offset       = offsetVal
                     }
                 qs :: Text
                 qs = buildDocumentListQueryString query
             qs `shouldBe`
                 "?status=trashed&tag=%E4%BB%95%E4%BA%8B&folder=work%2Fnotes&include_subfolders=true&q=%E6%A4%9C%E7%B4%A2%20%26%20%E3%83%86%E3%82%B9%E3%83%88&sort=title_asc&limit=20&offset=40"
 
-        it "does not emit include_subfolders when folder is Nothing" $ do
-            let query :: DocumentListQuery
-                query = DocumentListQuery
-                    { status            = defaultDocumentListQuery.status
-                    , tag               = defaultDocumentListQuery.tag
-                    , folder            = Nothing
-                    , includeSubfolders = True
-                    , search            = defaultDocumentListQuery.search
-                    , sort              = defaultDocumentListQuery.sort
-                    , limit             = defaultDocumentListQuery.limit
-                    , offset            = defaultDocumentListQuery.offset
-                    }
-            buildDocumentListQueryString query `shouldBe` ""
+        it "emits unfoldered=true for FolderFilterRoot and omits folder params for FolderFilterAll" $ do
+            buildDocumentListQueryString defaultDocumentListQuery { folderFilter = FolderFilterAll }
+                `shouldBe` ""
+            buildDocumentListQueryString defaultDocumentListQuery { folderFilter = FolderFilterRoot }
+                `shouldBe` "?unfoldered=true"
 
         it "builds accurate HTTP requests for all M1/M3 endpoints and attaches X-CSRF-Token on state changes" $ do
             docId <- expectRight (mkDocumentId "doc-123")
@@ -842,12 +836,13 @@ spec = do
             lookup csrfHeaderName createReq.headers `shouldBe` Just (toText csrf)
 
             updateReq <- expectRight $ buildUpdateDocumentRequest base csrf docId UpdateDocumentRequest
-                { title        = emptyDocumentTitle
-                , body         = DocumentBody "updated"
-                , format       = FormatPlainText
-                , folder       = Nothing
-                , tags         = emptyTagSet
-                , baseRevision = Nothing
+                { title         = emptyDocumentTitle
+                , body          = DocumentBody "updated"
+                , format        = FormatPlainText
+                , folder        = Nothing
+                , tags          = emptyTagSet
+                , isPinned      = Nothing
+                , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
                 }
             updateReq.method `shouldBe` MethodPut
@@ -863,11 +858,12 @@ spec = do
 
                 req :: CreateDocumentRequest
                 req = CreateDocumentRequest
-                    { title  = emptyDocumentTitle
-                    , body   = hugeBody
-                    , format = FormatMarkdown
-                    , folder = Nothing
-                    , tags   = emptyTagSet
+                    { title    = emptyDocumentTitle
+                    , body     = hugeBody
+                    , format   = FormatMarkdown
+                    , folder   = Nothing
+                    , tags     = emptyTagSet
+                    , isPinned = False
                     }
 
                 client :: ApiClient
@@ -889,12 +885,13 @@ spec = do
             docId <- expectRight (mkDocumentId "doc-huge")
             let updReq :: UpdateDocumentRequest
                 updReq = UpdateDocumentRequest
-                    { title        = emptyDocumentTitle
-                    , body         = hugeBody
-                    , format       = FormatMarkdown
-                    , folder       = Nothing
-                    , tags         = emptyTagSet
-                    , baseRevision = Nothing
+                    { title         = emptyDocumentTitle
+                    , body          = hugeBody
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
                     }
             updRes <- updateDocument client csrf docId updReq
@@ -972,7 +969,7 @@ spec = do
                 sampleTags = TagListResponse { tags = [sampleTag] }
 
                 sampleFolders :: FolderListResponse
-                sampleFolders = FolderListResponse { folders = [sampleFolder] }
+                sampleFolders = mkSimpleFolderListResponse [sampleFolder]
 
             lastReqRef <- newIORef (Nothing :: Maybe HttpRequest)
             let mkClient :: HttpResponse -> ApiClient
@@ -1010,12 +1007,13 @@ spec = do
 
             let updReq :: UpdateDocumentRequest
                 updReq = UpdateDocumentRequest
-                    { title        = sampleDoc.title
-                    , body         = DocumentBody "更新本文"
-                    , format       = FormatMarkdown
-                    , folder       = Nothing
-                    , tags         = emptyTagSet
-                    , baseRevision = Nothing
+                    { title         = sampleDoc.title
+                    , body          = DocumentBody "更新本文"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
                     }
             eUpdated <- updateDocument (mkClient (mkHttpResponse 200 (encodeStrict sampleDoc))) csrf sampleDoc.id updReq
@@ -1144,8 +1142,7 @@ spec = do
             q <- expectRight (buildListQueryFromFilter flt)
             q.status `shouldBe` StatusTrashed
             q.tag `shouldBe` Just tagA
-            q.folder `shouldBe` Just folderA
-            q.includeSubfolders `shouldBe` True
+            q.folderFilter `shouldBe` FolderFilterPath folderA True
             fmap toText q.search `shouldBe` Just "検索語"
             buildListQueryFromFilter (flt { searchInput = "bad\nquery" })
                 `shouldBe` Left SearchQueryContainsControlChar
@@ -1241,6 +1238,7 @@ spec = do
                     , format    = doc.format
                     , folder    = doc.folder
                     , tags      = doc.tags
+                    , isPinned  = doc.isPinned
                     , revision  = doc.revision
                     , createdAt = doc.createdAt
                     , updatedAt = doc.updatedAt
@@ -1333,7 +1331,7 @@ spec = do
                 s0 = initialClientState bundledExtensions
 
                 s1 :: ClientState
-                s1 = applyFoldersResult (Right (FolderListResponse [folderA]))
+                s1 = applyFoldersResult (Right (mkSimpleFolderListResponse [folderA]))
                     (applyTagsResult (Right (TagListResponse [tagA])) s0)
 
                 s2 :: ClientState
@@ -1460,7 +1458,7 @@ spec = do
                         else if req.url == "/api/tags"
                             then pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                             else if req.url == "/api/folders"
-                                then pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                                then pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                                 else pure (Right (mkHttpResponse 200 (encodeStrict doc)))
 
             -- Invalid title blocks PUT and records localized validation error
@@ -2128,6 +2126,7 @@ spec = do
                     , format    = doc.format
                     , folder    = doc.folder
                     , tags      = doc.tags
+                    , isPinned  = False
                     , revision  = doc.revision
                     , createdAt = doc.createdAt
                     , updatedAt = doc.updatedAt
@@ -2222,6 +2221,7 @@ spec = do
                     , format    = doc.format
                     , folder    = doc.folder
                     , tags      = doc.tags
+                    , isPinned  = False
                     , revision  = doc.revision
                     , createdAt = doc.createdAt
                     , updatedAt = doc.updatedAt
@@ -2468,6 +2468,7 @@ spec = do
                     , format    = doc.format
                     , folder    = doc.folder
                     , tags      = doc.tags
+                    , isPinned  = False
                     , revision  = doc.revision
                     , createdAt = doc.createdAt
                     , updatedAt = doc.updatedAt
@@ -2742,6 +2743,7 @@ spec = do
                     , format    = doc1.format
                     , folder    = doc1.folder
                     , tags      = doc1.tags
+                    , isPinned  = False
                     , revision  = doc1.revision
                     , createdAt = doc1.createdAt
                     , updatedAt = doc1.updatedAt
@@ -3524,7 +3526,7 @@ spec = do
                             else if req.url == "/api/tags"
                                 then pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                                 else if req.url == "/api/folders"
-                                    then pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                                    then pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                                     else pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
                     )
                     (pure (Right []))
@@ -3669,7 +3671,7 @@ spec = do
                         (MethodGet, "/api/tags") ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                         (MethodGet, "/api/folders") ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                         (MethodPost, "/api/documents") ->
                             pure (Right (mkHttpResponse 201 (encodeStrict aliceDoc)))
                         _ ->
@@ -4212,6 +4214,7 @@ spec = do
                     , format    = FormatMarkdown
                     , folder    = docV2.folder
                     , tags      = docV2.tags
+                    , isPinned  = docV2.isPinned
                     , revision  = rev3
                     , createdAt = docV2.createdAt
                     , updatedAt = sampleLaterUtcTime
@@ -4290,7 +4293,7 @@ spec = do
                     | req.method == MethodGet && req.url == "/api/tags" =
                         pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                     | req.method == MethodGet && req.url == "/api/folders" =
-                        pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     | otherwise =
                         pure (Left ("unexpected request: " <> showMethodUrl req))
 
@@ -4860,6 +4863,7 @@ spec = do
                     , format    = docA.format
                     , folder    = Just subFp
                     , tags      = expectPureTagSet tagImp
+                    , isPinned  = docA.isPinned
                     , revision  = docA.revision
                     , createdAt = docA.createdAt
                     , updatedAt = sampleLaterUtcTime
@@ -4888,6 +4892,7 @@ spec = do
                     , format    = doc.format
                     , folder    = doc.folder
                     , tags      = doc.tags
+                    , isPinned  = doc.isPinned
                     , revision  = nextRevisionNumber doc.revision
                     , createdAt = doc.createdAt
                     , updatedAt = sampleLaterUtcTime
@@ -5119,7 +5124,7 @@ spec = do
                         | isOn && url == "/api/tags" ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                         | isOn && url == "/api/folders" ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                         | otherwise -> pure (Left "offline")
                     _ -> pure (Left "unexpected")
 
@@ -5188,7 +5193,7 @@ spec = do
                         | url == "/api/tags" ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                         | url == "/api/folders" ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                         | otherwise -> pure (Left "unexpected")
                     _ -> pure (Left "unexpected")
 
@@ -5398,7 +5403,7 @@ spec = do
                 case (httpReq.method, httpReq.url) of
                     (MethodPost, "/api/documents") -> pure (Right (mkHttpResponse 201 (encodeStrict serverDoc)))
                     (MethodGet, "/api/tags")       -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
-                    (MethodGet, "/api/folders")    -> pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                    (MethodGet, "/api/folders")    -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     _                              -> pure (Left "unexpected")
             let onlineWithLocal :: ClientState
                 onlineWithLocal = sFallbackCreate { networkStatus = NetworkOnline }
@@ -5504,7 +5509,7 @@ spec = do
                         | url == "/api/tags" ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                         | url == "/api/folders" ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                         | otherwise -> pure (Left "unexpected")
                     _ -> pure (Left "unexpected")
 
@@ -5622,6 +5627,7 @@ spec = do
                     , format    = doc.format
                     , folder    = doc.folder
                     , tags      = doc.tags
+                    , isPinned  = doc.isPinned
                     , revision  = nextRevisionNumber doc.revision
                     , createdAt = doc.createdAt
                     , updatedAt = sampleLaterUtcTime
@@ -5682,6 +5688,7 @@ spec = do
                     , format    = doc.format
                     , folder    = doc.folder
                     , tags      = doc.tags
+                    , isPinned  = doc.isPinned
                     , revision  = nextRevisionNumber doc.revision
                     , createdAt = doc.createdAt
                     , updatedAt = sampleLaterUtcTime
@@ -5837,6 +5844,7 @@ spec = do
                     , format    = FormatMarkdown
                     , folder    = Nothing
                     , tags      = emptyTagSet
+                    , isPinned  = False
                     , revision  = rev2
                     , createdAt = sampleUtcTime
                     , updatedAt = sampleLaterUtcTime
@@ -5851,6 +5859,7 @@ spec = do
                     , format    = FormatMarkdown
                     , folder    = Nothing
                     , tags      = emptyTagSet
+                    , isPinned  = False
                     , revision  = rev3
                     , createdAt = sampleUtcTime
                     , updatedAt = sampleLaterUtcTime
@@ -6016,7 +6025,7 @@ spec = do
                 baseDet = RevisionDetail revId1 doc.id rev1 Nothing doc.title (DocumentBody "a\nb\nc\n") FormatMarkdown (generateUnifiedDiff "" "a\nb\nc\n") hashVal sampleUtcTime
 
                 serverCleanDoc :: Document
-                serverCleanDoc = Document doc.id doc.title (DocumentBody "a\nb\nC-SERVER\n") FormatMarkdown Nothing emptyTagSet rev2 sampleUtcTime sampleLaterUtcTime Nothing
+                serverCleanDoc = Document doc.id doc.title (DocumentBody "a\nb\nC-SERVER\n") FormatMarkdown Nothing emptyTagSet False rev2 sampleUtcTime sampleLaterUtcTime Nothing
 
                 conflictClean :: SyncConflict
                 conflictClean = SyncConflict
@@ -6110,6 +6119,7 @@ spec = do
                     , format    = FormatPlainText
                     , folder    = Just serverFolder
                     , tags      = expectPureTagSet serverTag
+                    , isPinned  = False
                     , revision  = rev2
                     , createdAt = sampleUtcTime
                     , updatedAt = sampleLaterUtcTime
@@ -6180,6 +6190,7 @@ spec = do
                     , format    = FormatMarkdown
                     , folder    = Just serverFolder
                     , tags      = expectPureTagSet localTag
+                    , isPinned  = False
                     , revision  = rev3
                     , createdAt = sampleUtcTime
                     , updatedAt = sampleLaterUtcTime
@@ -6196,7 +6207,7 @@ spec = do
                     (MethodGet, url)
                         | "/api/documents" `Txt.isPrefixOf` url -> pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
                         | url == "/api/tags"                    -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
-                        | url == "/api/folders"                 -> pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                        | url == "/api/folders"                 -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                         | otherwise                             -> pure (Left "unexpected")
                     _ -> pure (Left "unexpected")
             let st409 :: ClientState
@@ -6952,6 +6963,7 @@ spec = do
                     , format    = FormatMarkdown
                     , folder    = Nothing
                     , tags      = emptyTagSet
+                    , isPinned  = False
                     , revision  = initialRevisionNumber
                     , createdAt = sampleUtcTime
                     , updatedAt = sampleUtcTime
@@ -6992,6 +7004,7 @@ spec = do
                     , format    = localDoc.format
                     , folder    = localDoc.folder
                     , tags      = localDoc.tags
+                    , isPinned  = localDoc.isPinned
                     , revision  = localDoc.revision
                     , createdAt = localDoc.createdAt
                     , updatedAt = localDoc.updatedAt
@@ -7244,6 +7257,7 @@ spec = do
                     , format    = FormatPlainText
                     , folder    = Just folderServer
                     , tags      = tagsServer
+                    , isPinned  = False
                     , revision  = nextRevisionNumber doc.revision
                     , createdAt = doc.createdAt
                     , updatedAt = sampleLaterUtcTime
@@ -7389,7 +7403,7 @@ spec = do
 
             -- 7. Cross-tab local-* promotion while dirty promotes selectedDocument.id without losing dirty edits
             let localDocDirty :: Document
-                localDocDirty = Document localId doc.title (DocumentBody "v1") FormatMarkdown Nothing emptyTagSet initialRevisionNumber sampleUtcTime sampleUtcTime Nothing
+                localDocDirty = Document localId doc.title (DocumentBody "v1") FormatMarkdown Nothing emptyTagSet False initialRevisionNumber sampleUtcTime sampleUtcTime Nothing
                 dirtyLocalState :: ClientState
                 dirtyLocalState = (applyDocumentCreated jaMessages (Right localDocDirty) authBase)
                     { draft          = withDraftBody (DocumentBody "v2-dirty-in-tab-b") (draftFromDocument localDocDirty)
@@ -7487,7 +7501,7 @@ spec = do
                         (MethodGet, "/api/tags") ->
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (TagListResponse [])))))
                         (MethodGet, "/api/folders") ->
-                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (FolderListResponse [])))))
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode emptyFolderListResponse))))
                         _ ->
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentListResponse [] 0)))))
                 )
@@ -7967,6 +7981,7 @@ spec = do
                     , format    = doc1.format
                     , folder    = Just folderA
                     , tags      = expectPureTagSet tagA
+                    , isPinned  = doc1.isPinned
                     , revision  = doc1.revision
                     , createdAt = doc1.createdAt
                     , updatedAt = doc1.updatedAt
@@ -8049,7 +8064,7 @@ spec = do
             localId <- expectRight (mkLocalDocumentId sampleLaterUtcTime 42)
             localTitle <- expectRight (mkDocumentTitle "未同期ローカル文書")
             let localDoc :: Document
-                localDoc = Document localId localTitle (DocumentBody "local") FormatMarkdown Nothing emptyTagSet initialRevisionNumber sampleLaterUtcTime sampleLaterUtcTime Nothing
+                localDoc = Document localId localTitle (DocumentBody "local") FormatMarkdown Nothing emptyTagSet False initialRevisionNumber sampleLaterUtcTime sampleLaterUtcTime Nothing
                 localPs :: PendingSyncSave
                 localPs = PendingSyncSave localId uid localTitle (DocumentBody "local") FormatMarkdown Nothing emptyTagSet initialRevisionNumber (Just sampleLaterUtcTime) Nothing True sampleLaterUtcTime
                 sWithLocalPending :: ClientState
@@ -8212,6 +8227,7 @@ spec = do
                     , format    = FormatMarkdown
                     , folder    = Just folderSrv
                     , tags      = expectPureTagSet tagSrv
+                    , isPinned  = False
                     , revision  = nextRevisionNumber initialRevisionNumber
                     , createdAt = sampleUtcTime
                     , updatedAt = sampleLaterUtcTime
@@ -8225,6 +8241,7 @@ spec = do
                     , format    = FormatMarkdown
                     , folder    = Just folderSrv
                     , tags      = expectPureTagSet tagSrv
+                    , isPinned  = False
                     , revision  = nextRevisionNumber serverDoc1.revision
                     , createdAt = sampleUtcTime
                     , updatedAt = sampleLaterUtcTime
@@ -8380,6 +8397,7 @@ spec = do
                     , format    = FormatMarkdown
                     , folder    = Nothing
                     , tags      = emptyTagSet
+                    , isPinned  = False
                     , revision  = initialRevisionNumber
                     , createdAt = sampleUtcTime
                     , updatedAt = sampleUtcTime
@@ -8460,6 +8478,7 @@ spec = do
                     , format    = FormatMarkdown
                     , folder    = Nothing
                     , tags      = emptyTagSet
+                    , isPinned  = False
                     , revision  = initialRevisionNumber
                     , createdAt = sampleUtcTime
                     , updatedAt = sampleUtcTime
@@ -8574,6 +8593,7 @@ spec = do
                     , format    = FormatMarkdown
                     , folder    = Nothing
                     , tags      = emptyTagSet
+                    , isPinned  = False
                     , revision  = initialRevisionNumber
                     , createdAt = sampleUtcTime
                     , updatedAt = sampleUtcTime
@@ -8700,6 +8720,7 @@ spec = do
                     , format    = FormatMarkdown
                     , folder    = Nothing
                     , tags      = emptyTagSet
+                    , isPinned  = False
                     , revision  = initialRevisionNumber
                     , createdAt = sampleUtcTime
                     , updatedAt = sampleUtcTime
@@ -9032,7 +9053,7 @@ spec = do
 
             docEmoji <- do
                 d <- mkSampleDocument "doc-p2-emoji" "絵文字"
-                pure (Document d.id d.title (DocumentBody emojiBody) d.format d.folder d.tags d.revision d.createdAt d.updatedAt d.deletedAt)
+                pure (Document d.id d.title (DocumentBody emojiBody) d.format d.folder d.tags d.isPinned d.revision d.createdAt d.updatedAt d.deletedAt)
             let trimExtId :: ExtensionId
                 trimExtId = ExtensionId "trim-trailing-spaces"
                 sAtCursor :: ClientState
@@ -9066,7 +9087,7 @@ spec = do
             -- Changing body with emoji keeps UTF-16 selection offset without truncating to codepoint count (6)
             docEmojiTrail <- do
                 d <- mkSampleDocument "doc-p2-emoji-2" "絵文字2"
-                pure (Document d.id d.title (DocumentBody "🎉🎉\nabc   ") d.format d.folder d.tags d.revision d.createdAt d.updatedAt d.deletedAt)
+                pure (Document d.id d.title (DocumentBody "🎉🎉\nabc   ") d.format d.folder d.tags d.isPinned d.revision d.createdAt d.updatedAt d.deletedAt)
             let sEmojiTrail :: ClientState
                 sEmojiTrail = (applyDocumentCreated jaMessages (Right docEmojiTrail) authBase)
                     { enabledExtensions = Set.singleton trimExtId
@@ -9637,7 +9658,7 @@ spec = do
                     (MethodGet, "/api/health")          -> pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
                     (MethodGet, "/api/auth/me")         -> pure (Right (mkHttpResponse 200 (encodeStrict session)))
                     (MethodGet, "/api/tags")            -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
-                    (MethodGet, "/api/folders")         -> pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                    (MethodGet, "/api/folders")         -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, "/api/documents/doc-a") -> pure (Right (mkHttpResponse 200 (encodeStrict docA)))
                     (MethodGet, "/api/documents/doc-b") -> pure (Right (mkHttpResponse 200 (encodeStrict docB)))
                     (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
@@ -9701,7 +9722,7 @@ spec = do
                         (MethodGet, "/api/tags") ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                         (MethodGet, "/api/folders") ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                         (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
                         (MethodGet, "/api/documents/doc-alice-1") ->
@@ -9861,7 +9882,7 @@ spec = do
                     (MethodDelete, "/api/documents/doc-a") -> pure (Right (mkHttpResponse 200 (encodeStrict (withDocDeletedAt (Just sampleLaterUtcTime) docA))))
                     (MethodPost, "/api/auth/logout")    -> pure (Right (mkHttpResponse 204 ""))
                     (MethodGet, "/api/tags")            -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
-                    (MethodGet, "/api/folders")         -> pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                    (MethodGet, "/api/folders")         -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
                     _ -> pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
@@ -9976,7 +9997,7 @@ spec = do
                     (MethodGet, "/api/health")          -> pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
                     (MethodGet, "/api/auth/me")         -> pure (Right (mkHttpResponse 200 (encodeStrict session)))
                     (MethodGet, "/api/tags")            -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
-                    (MethodGet, "/api/folders")         -> pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                    (MethodGet, "/api/folders")         -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, "/api/documents/doc-a") -> pure (Right (mkHttpResponse 200 (encodeStrict docA)))
                     (MethodGet, "/api/documents/doc-b") -> pure (Right (mkHttpResponse 200 (encodeStrict docB)))
                     (MethodPost, "/api/documents")      -> pure (Right (mkHttpResponse 201 (encodeStrict docB)))
@@ -10106,6 +10127,7 @@ spec = do
                     , format    = docV1.format
                     , folder    = docV1.folder
                     , tags      = docV1.tags
+                    , isPinned  = docV1.isPinned
                     , revision  = nextRevisionNumber docV1.revision
                     , createdAt = docV1.createdAt
                     , updatedAt = sampleLaterUtcTime
@@ -10124,7 +10146,7 @@ spec = do
                 (MethodGet, "/api/tags") ->
                     pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                 (MethodGet, "/api/folders") ->
-                    pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                 _ ->
                     pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
 
@@ -10292,6 +10314,7 @@ spec = do
                     , format    = docA.format
                     , folder    = docA.folder
                     , tags      = docA.tags
+                    , isPinned  = docA.isPinned
                     , revision  = nextRevisionNumber docA.revision
                     , createdAt = docA.createdAt
                     , updatedAt = sampleLaterUtcTime
@@ -10306,6 +10329,7 @@ spec = do
                     , format    = docA.format
                     , folder    = docA.folder
                     , tags      = docA.tags
+                    , isPinned  = docA.isPinned
                     , revision  = docA.revision
                     , createdAt = docA.createdAt
                     , updatedAt = sampleLaterUtcTime
@@ -10329,7 +10353,7 @@ spec = do
                 (MethodGet, "/api/tags") ->
                     pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                 (MethodGet, "/api/folders") ->
-                    pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                 _ ->
                     pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
 
@@ -11593,6 +11617,7 @@ spec = do
                     , format    = FormatPlainText
                     , folder    = Nothing
                     , tags      = emptyTagSet
+                    , isPinned  = False
                     , revision  = initialRevisionNumber
                     , createdAt = sampleUtcTime
                     , updatedAt = sampleUtcTime
@@ -12547,7 +12572,7 @@ spec = do
                     (MethodGet, "/api/health")  -> pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
                     (MethodGet, "/api/auth/me") -> pure (Right (mkHttpResponse 200 (encodeStrict session)))
                     (MethodGet, "/api/tags")    -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
-                    (MethodGet, "/api/folders") -> pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse []))))
+                    (MethodGet, "/api/folders") -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary subDoc] 1))))
                     _ -> pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
@@ -14473,6 +14498,7 @@ spec = do
                     , format    = baseDoc.format
                     , folder    = Just fp
                     , tags      = tagSet
+                    , isPinned  = baseDoc.isPinned
                     , revision  = baseDoc.revision
                     , createdAt = baseDoc.createdAt
                     , updatedAt = baseDoc.updatedAt
@@ -15033,6 +15059,7 @@ spec = do
                     , format    = FormatPlainText
                     , folder    = mdDoc.folder
                     , tags      = mdDoc.tags
+                    , isPinned  = mdDoc.isPinned
                     , revision  = mdDoc.revision
                     , createdAt = mdDoc.createdAt
                     , updatedAt = mdDoc.updatedAt
@@ -15300,6 +15327,7 @@ spec = do
                     , format    = FormatPlainText
                     , folder    = docBase.folder
                     , tags      = docBase.tags
+                    , isPinned  = docBase.isPinned
                     , revision  = docBase.revision
                     , createdAt = docBase.createdAt
                     , updatedAt = docBase.updatedAt
@@ -15503,6 +15531,7 @@ spec = do
                     , format    = FormatPlainText
                     , folder    = mdDoc.folder
                     , tags      = mdDoc.tags
+                    , isPinned  = mdDoc.isPinned
                     , revision  = mdDoc.revision
                     , createdAt = mdDoc.createdAt
                     , updatedAt = mdDoc.updatedAt
@@ -16147,6 +16176,7 @@ spec = do
                             , format    = base.format
                             , folder    = mFol
                             , tags      = tSet
+                            , isPinned  = base.isPinned
                             , revision  = base.revision
                             , createdAt = base.createdAt
                             , updatedAt = upd
@@ -16726,6 +16756,7 @@ mkSampleDocument rawId rawTitle = do
         , format    = FormatMarkdown
         , folder    = Nothing
         , tags      = emptyTagSet
+        , isPinned  = False
         , revision  = initialRevisionNumber
         , createdAt = sampleUtcTime
         , updatedAt = sampleUtcTime
@@ -16750,6 +16781,7 @@ withDocBody nextBody doc = Document
     , format    = doc.format
     , folder    = doc.folder
     , tags      = doc.tags
+    , isPinned  = doc.isPinned
     , revision  = doc.revision
     , createdAt = doc.createdAt
     , updatedAt = doc.updatedAt
@@ -16764,6 +16796,7 @@ withDocDeletedAt mDel doc = Document
     , format    = doc.format
     , folder    = doc.folder
     , tags      = doc.tags
+    , isPinned  = doc.isPinned
     , revision  = doc.revision
     , createdAt = doc.createdAt
     , updatedAt = doc.updatedAt
@@ -16778,6 +16811,7 @@ withDocUpdatedAt ts doc = Document
     , format    = doc.format
     , folder    = doc.folder
     , tags      = doc.tags
+    , isPinned  = doc.isPinned
     , revision  = doc.revision
     , createdAt = doc.createdAt
     , updatedAt = ts
@@ -16792,6 +16826,7 @@ withDocRevision rev doc = Document
     , format    = doc.format
     , folder    = doc.folder
     , tags      = doc.tags
+    , isPinned  = doc.isPinned
     , revision  = rev
     , createdAt = doc.createdAt
     , updatedAt = doc.updatedAt

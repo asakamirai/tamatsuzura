@@ -18,6 +18,7 @@ module TamaTsuzura.Common.Api
     , DocumentSortOrder(..)
     , defaultDocumentSortOrder
     , parseDocumentSortOrder
+    , FolderFilter(..)
     , SearchQuery
     , mkSearchQuery
     , ListLimit
@@ -36,9 +37,13 @@ module TamaTsuzura.Common.Api
     , validateCreateDocumentRequest
     , UpdateDocumentRequest(..)
     , validateUpdateDocumentRequest
+    , UpdateDocumentPinRequest(..)
     , DocumentListResponse(..)
     , TagListResponse(..)
+    , FolderCountEntry(..)
     , FolderListResponse(..)
+    , emptyFolderListResponse
+    , mkSimpleFolderListResponse
       -- * 共通エラーレスポンス
     , ApiErrorCode(..)
     , parseApiErrorCode
@@ -335,23 +340,32 @@ defaultListOffsetValue = ListOffset 0
 listOffsetValue :: ListOffset -> Int
 listOffsetValue offset = offset.unWrap
 
+-- | 文書一覧 API (@GET /api/documents@) のフォルダ絞り込み条件。
+-- 特定フォルダ指定とルート直下（未分類 @folder IS NULL@）指定の矛盾状態を型で排除する。
+data FolderFilter
+    = FolderFilterAll
+      -- ^ フォルダ絞り込みなし (既定)
+    | FolderFilterRoot
+      -- ^ ルート直下 (未分類: @folder IS NULL@) の文書のみ
+    | FolderFilterPath !FolderPath !Bool
+      -- ^ 指定フォルダに属する文書のみ (第 2 引数 'True' で配下サブフォルダを含む)
+    deriving (Eq, Ord, Show)
+
 -- | 文書一覧取得 (@GET /api/documents@) の検証済みクエリ条件。
 data DocumentListQuery = DocumentListQuery
-    { status            :: !DocumentStatusFilter
+    { status       :: !DocumentStatusFilter
       -- ^ 論理削除ステータスフィルタ (既定: 'StatusActive')
-    , tag               :: !(Maybe Tag)
+    , tag          :: !(Maybe Tag)
       -- ^ 指定タグを含む文書のみへ絞り込むフィルタ
-    , folder            :: !(Maybe FolderPath)
-      -- ^ 指定フォルダに属する文書のみへ絞り込むフィルタ
-    , includeSubfolders :: !Bool
-      -- ^ @folder@ 指定時に配下サブフォルダの文書も含めるかどうか (既定: 'False')
-    , search            :: !(Maybe SearchQuery)
+    , folderFilter :: !FolderFilter
+      -- ^ フォルダ絞り込み条件 (既定: 'FolderFilterAll')
+    , search       :: !(Maybe SearchQuery)
       -- ^ タイトル・本文に対する部分一致検索クエリ
-    , sort              :: !DocumentSortOrder
-      -- ^ 一覧の並び順 (既定: 'SortUpdatedDesc')
-    , limit             :: !ListLimit
+    , sort         :: !DocumentSortOrder
+      -- ^ 一覧の並び順 (既定: 'SortUpdatedDesc'、ピン留め文書を先頭優先)
+    , limit        :: !ListLimit
       -- ^ 1 回の取得件数上限
-    , offset            :: !ListOffset
+    , offset       :: !ListOffset
       -- ^ 取得開始位置のオフセット
     } deriving (Eq, Show)
 
@@ -365,29 +379,30 @@ instance ToText DocumentListQuery where
 -- | パラメータ未指定時の既定一覧クエリ条件。
 defaultDocumentListQuery :: DocumentListQuery
 defaultDocumentListQuery = DocumentListQuery
-    { status            = defaultDocumentStatusFilter
-    , tag               = Nothing
-    , folder            = Nothing
-    , includeSubfolders = False
-    , search            = Nothing
-    , sort              = defaultDocumentSortOrder
-    , limit             = defaultListLimitValue
-    , offset            = defaultListOffsetValue
+    { status       = defaultDocumentStatusFilter
+    , tag          = Nothing
+    , folderFilter = FolderFilterAll
+    , search       = Nothing
+    , sort         = defaultDocumentSortOrder
+    , limit        = defaultListLimitValue
+    , offset       = defaultListOffsetValue
     }
 
 -- | 文書新規作成 API (@POST /api/documents@) のリクエスト DTO。
 -- モバイルからの即時メモ作成を容易にするため、JSON 受信時は全フィールド省略可能とし安全な既定値を補う。
 data CreateDocumentRequest = CreateDocumentRequest
-    { title  :: !DocumentTitle
+    { title    :: !DocumentTitle
       -- ^ 文書タイトル (省略時は空タイトル)
-    , body   :: !DocumentBody
+    , body     :: !DocumentBody
       -- ^ 文書本文 (省略時は空本文)
-    , format :: !DocumentFormat
+    , format   :: !DocumentFormat
       -- ^ 文書フォーマット (省略時は 'FormatMarkdown')
-    , folder :: !(Maybe FolderPath)
+    , folder   :: !(Maybe FolderPath)
       -- ^ 所属フォルダパス (省略時または @null@ はルート)
-    , tags   :: !TagSet
+    , tags     :: !TagSet
       -- ^ 付与タグ集合 (省略時は空集合)
+    , isPinned :: !Bool
+      -- ^ 作成時のピン留め状態 (省略時は 'False')
     } deriving (Eq, Show)
 
 instance ToText CreateDocumentRequest where
@@ -396,30 +411,33 @@ instance ToText CreateDocumentRequest where
 -- | 空の Markdown 文書をルートに作成するための既定リクエスト。
 defaultCreateDocumentRequest :: CreateDocumentRequest
 defaultCreateDocumentRequest = CreateDocumentRequest
-    { title  = emptyDocumentTitle
-    , body   = emptyDocumentBody
-    , format = defaultDocumentFormat
-    , folder = Nothing
-    , tags   = emptyTagSet
+    { title    = emptyDocumentTitle
+    , body     = emptyDocumentBody
+    , format   = defaultDocumentFormat
+    , folder   = Nothing
+    , tags     = emptyTagSet
+    , isPinned = False
     }
 
 instance ToJSON CreateDocumentRequest where
     toJSON req = Aeson.object
-        [ "title"  Aeson..= req.title
-        , "body"   Aeson..= req.body
-        , "format" Aeson..= req.format
-        , "folder" Aeson..= req.folder
-        , "tags"   Aeson..= req.tags
+        [ "title"     Aeson..= req.title
+        , "body"      Aeson..= req.body
+        , "format"    Aeson..= req.format
+        , "folder"    Aeson..= req.folder
+        , "tags"      Aeson..= req.tags
+        , "is_pinned" Aeson..= req.isPinned
         ]
 
 instance FromJSON CreateDocumentRequest where
     parseJSON = Aeson.withObject "CreateDocumentRequest" $ \ obj ->
         CreateDocumentRequest
-            <$> obj Aeson..:! "title"  Aeson..!= emptyDocumentTitle
-            <*> obj Aeson..:! "body"   Aeson..!= emptyDocumentBody
-            <*> obj Aeson..:! "format" Aeson..!= defaultDocumentFormat
+            <$> obj Aeson..:! "title"     Aeson..!= emptyDocumentTitle
+            <*> obj Aeson..:! "body"      Aeson..!= emptyDocumentBody
+            <*> obj Aeson..:! "format"    Aeson..!= defaultDocumentFormat
             <*> obj Aeson..:? "folder"
-            <*> obj Aeson..:! "tags"   Aeson..!= emptyTagSet
+            <*> obj Aeson..:! "tags"      Aeson..!= emptyTagSet
+            <*> obj Aeson..:! "is_pinned" Aeson..!= False
 
 -- | 新規作成リクエストの追加ドメイン制約 (本文バイト長上限) を検証する。
 validateCreateDocumentRequest :: CreateDocumentRequest -> Either ValidationError CreateDocumentRequest
@@ -429,6 +447,7 @@ validateCreateDocumentRequest req = do
 
 -- | 文書更新 API (@PUT /api/documents/{id}@) のリクエスト DTO。
 -- PUT による全体置換の意図せぬフィールド消失を防ぐため、@title@・@body@・@format@・@tags@ を必須とする。
+-- @isPinned@ は後方互換性とサイドバー独立ピン操作との競合防止のため任意 (@Nothing@ で既存値を維持) とする。
 -- @baseRevision@ を指定した場合はサーバ側の最新リビジョン番号と照合し、不一致時は 409 Conflict を返却する
 -- (省略または @null@ の場合は楽観的排他チェックを行わず上書きする)。
 -- @baseUpdatedAt@ を指定した場合はサーバ側の最新更新日時 (@updated_at@) とも照合し、
@@ -444,6 +463,8 @@ data UpdateDocumentRequest = UpdateDocumentRequest
       -- ^ 更新後フォルダパス (@null@ または省略時はルートへ移動)
     , tags          :: !TagSet
       -- ^ 更新後タグ集合
+    , isPinned      :: !(Maybe Bool)
+      -- ^ 更新後ピン留め状態 (省略または @null@ の場合は既存のピン留め状態を維持)
     , baseRevision  :: !(Maybe RevisionNumber)
       -- ^ 楽観的排他制御用の期待リビジョン番号 (任意)
     , baseUpdatedAt :: !(Maybe UTCTime)
@@ -460,8 +481,13 @@ instance ToJSON UpdateDocumentRequest where
         , "format" Aeson..= req.format
         , "folder" Aeson..= req.folder
         , "tags"   Aeson..= req.tags
-        ] <> baseRevisionPair <> baseUpdatedAtPair
+        ] <> isPinnedPair <> baseRevisionPair <> baseUpdatedAtPair
       where
+        isPinnedPair :: [Pair]
+        isPinnedPair = case req.isPinned of
+            Nothing -> []
+            Just b  -> ["is_pinned" Aeson..= b]
+
         baseRevisionPair :: [Pair]
         baseRevisionPair = case req.baseRevision of
             Nothing  -> []
@@ -480,6 +506,7 @@ instance FromJSON UpdateDocumentRequest where
             <*> obj Aeson..:  "format"
             <*> obj Aeson..:? "folder"
             <*> obj Aeson..:  "tags"
+            <*> obj Aeson..:? "is_pinned"
             <*> obj Aeson..:? "base_revision"
             <*> obj Aeson..:? "base_updated_at"
 
@@ -488,6 +515,22 @@ validateUpdateDocumentRequest :: UpdateDocumentRequest -> Either ValidationError
 validateUpdateDocumentRequest req = do
     _ <- validateDocumentBody req.body
     Right req
+
+-- | 軽量ピン留め切替 API (@PUT /api/documents/{id}/pin@) のリクエスト DTO。
+-- 本文全再送やリビジョン・@updated_at@ 変更を行わずにピン留め状態のみを切り替える。
+newtype UpdateDocumentPinRequest = UpdateDocumentPinRequest
+    { isPinned :: Bool
+      -- ^ 設定するピン留め状態 (@True@: ピン留め、@False@: 解除)
+    } deriving (Eq, Show)
+
+instance ToJSON UpdateDocumentPinRequest where
+    toJSON req = Aeson.object
+        [ "is_pinned" Aeson..= req.isPinned
+        ]
+
+instance FromJSON UpdateDocumentPinRequest where
+    parseJSON = Aeson.withObject "UpdateDocumentPinRequest" $ \ obj ->
+        UpdateDocumentPinRequest <$> obj Aeson..: "is_pinned"
 
 -- | 文書一覧 API (@GET /api/documents@) のレスポンス DTO。
 -- 将来のページネーション拡張に備え、裸の配列ではなくメタデータを含むオブジェクト形式で返す。
@@ -544,11 +587,63 @@ instance FromJSON TagListResponse where
     parseJSON = Aeson.withObject "TagListResponse" $ \ obj ->
         TagListResponse <$> obj Aeson..: "tags"
 
+-- | フォルダごとの直接所属文書件数エントリ。
+-- 親フォルダ配下の合算件数はクライアント側のフォルダ階層ツリー構築時に集計する。
+data FolderCountEntry = FolderCountEntry
+    { folder :: !FolderPath
+      -- ^ 正規化済みフォルダパス
+    , count  :: !Int
+      -- ^ 当該フォルダ直下に属する文書件数 (0 以上、サーバ応答では 1 以上)
+    } deriving (Eq, Show)
+
+instance ToJSON FolderCountEntry where
+    toJSON entry = Aeson.object
+        [ "folder" Aeson..= entry.folder
+        , "count"  Aeson..= entry.count
+        ]
+
+instance FromJSON FolderCountEntry where
+    parseJSON = Aeson.withObject "FolderCountEntry" $ \ obj -> do
+        fp  <- obj Aeson..: "folder"
+        cnt <- obj Aeson..: "count"
+        if cnt < 0
+            then fail "folder count must be non-negative"
+            else pure FolderCountEntry
+                { folder = fp
+                , count  = cnt
+                }
+
 -- | フォルダ一覧 API (@GET /api/folders@) のレスポンス DTO。
-newtype FolderListResponse = FolderListResponse
-    { folders :: [FolderPath]
-      -- ^ 稼働中文書で使用されている重複なし・昇順ソート済みフォルダパス一覧
+-- 既存クライアント互換の @folders@ 配列を維持しつつ、フォルダ階層ツリー表示および
+-- ルート直下 (未分類) 絞り込み用の件数メタデータ (@folder_counts@, @root_count@, @total_count@) を併載する。
+data FolderListResponse = FolderListResponse
+    { folders      :: ![FolderPath]
+      -- ^ 対象ステータスで使用されている重複なし・昇順ソート済みフォルダパス一覧
+    , folderCounts :: ![FolderCountEntry]
+      -- ^ 各フォルダ直下に属する文書件数一覧 (昇順)
+    , rootCount    :: !Int
+      -- ^ ルート直下 (未分類: @folder IS NULL@) の文書件数 (0 以上)
+    , totalCount   :: !Int
+      -- ^ 対象ステータス全体の総文書件数 (0 以上)
     } deriving (Eq)
+
+-- | フォルダおよび文書件数がすべて空の 'FolderListResponse'。
+emptyFolderListResponse :: FolderListResponse
+emptyFolderListResponse = FolderListResponse
+    { folders      = []
+    , folderCounts = []
+    , rootCount    = 0
+    , totalCount   = 0
+    }
+
+-- | フォルダパス一覧のみから件数未指定の 'FolderListResponse' を構築する (主にテスト・互換用途)。
+mkSimpleFolderListResponse :: [FolderPath] -> FolderListResponse
+mkSimpleFolderListResponse fps = FolderListResponse
+    { folders      = fps
+    , folderCounts = []
+    , rootCount    = 0
+    , totalCount   = 0
+    }
 
 instance ToText FolderListResponse where
     toText res = Txt.intercalate ", " (map toText res.folders)
@@ -558,12 +653,26 @@ instance Show FolderListResponse where
 
 instance ToJSON FolderListResponse where
     toJSON res = Aeson.object
-        [ "folders" Aeson..= res.folders
+        [ "folders"       Aeson..= res.folders
+        , "folder_counts" Aeson..= res.folderCounts
+        , "root_count"    Aeson..= res.rootCount
+        , "total_count"   Aeson..= res.totalCount
         ]
 
 instance FromJSON FolderListResponse where
-    parseJSON = Aeson.withObject "FolderListResponse" $ \ obj ->
-        FolderListResponse <$> obj Aeson..: "folders"
+    parseJSON = Aeson.withObject "FolderListResponse" $ \ obj -> do
+        fps  <- obj Aeson..:  "folders"
+        cnts <- obj Aeson..:? "folder_counts" Aeson..!= []
+        rCnt <- obj Aeson..:? "root_count"    Aeson..!= 0
+        tCnt <- obj Aeson..:? "total_count"   Aeson..!= 0
+        if rCnt < 0 || tCnt < 0
+            then fail "folder response counts must be non-negative"
+            else pure FolderListResponse
+                { folders      = fps
+                , folderCounts = cnts
+                , rootCount    = rCnt
+                , totalCount   = tCnt
+                }
 
 -- | REST API 全体で統一使用する機械判読可能なエラーコード。
 data ApiErrorCode

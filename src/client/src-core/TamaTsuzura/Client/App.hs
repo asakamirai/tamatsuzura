@@ -421,6 +421,7 @@ import           TamaTsuzura.Common.Api
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
+    , FolderFilter(..)
     , FolderListResponse(..)
     , HealthStatus(..)
     , ListOffset
@@ -1093,11 +1094,12 @@ buildRecoveryRequestFromStoredDraft sd = do
         validTags :: TagSet
         validTags = fromRight emptyTagSet (parseTagsInput sd.tagsInput)
     Right CreateDocumentRequest
-        { title  = validTitle
-        , body   = validBody
-        , format = sd.format
-        , folder = validFolder
-        , tags   = validTags
+        { title    = validTitle
+        , body     = validBody
+        , format   = sd.format
+        , folder   = validFolder
+        , tags     = validTags
+        , isPinned = False
         }
 
 -- | エディタ内検索・置換パネルの状態。
@@ -2985,6 +2987,7 @@ validateEditorDraft currentDraft = do
         , format        = currentDraft.format
         , folder        = validFolder
         , tags          = validTags
+        , isPinned      = Nothing
         , baseRevision  = Nothing
         , baseUpdatedAt = Nothing
         }
@@ -3051,6 +3054,7 @@ applyPendingSaveToDocument ps doc = Document
     , format    = ps.format
     , folder    = ps.folder
     , tags      = ps.tags
+    , isPinned  = doc.isPinned
     , revision  = doc.revision
     , createdAt = doc.createdAt
     , updatedAt = doc.updatedAt
@@ -3066,6 +3070,7 @@ documentFromPendingSave ps = Document
     , format    = ps.format
     , folder    = ps.folder
     , tags      = ps.tags
+    , isPinned  = False
     , revision  = ps.baseRevision
     , createdAt = ps.queuedAt
     , updatedAt = ps.queuedAt
@@ -3257,13 +3262,17 @@ isMobileBottomToolbarActive state =
 buildListQueryFromFilter :: FilterState -> Either ValidationError DocumentListQuery
 buildListQueryFromFilter flt = do
     mSearch <- mkSearchQuery flt.searchInput
+    let resolvedFolderFilter :: FolderFilter
+        resolvedFolderFilter = maybe
+            FolderFilterAll
+            (\ fp -> FolderFilterPath fp flt.includeSubfolders)
+            flt.selectedFolder
     Right defaultDocumentListQuery
-        { status            = flt.status
-        , tag               = flt.selectedTag
-        , folder            = flt.selectedFolder
-        , includeSubfolders = flt.includeSubfolders
-        , search            = mSearch
-        , sort              = flt.sortOrder
+        { status       = flt.status
+        , tag          = flt.selectedTag
+        , folderFilter = resolvedFolderFilter
+        , search       = mSearch
+        , sort         = flt.sortOrder
         }
 
 -- | 検索語・タグ・フォルダのいずれかのフィルタが適用されているか判定する。
@@ -9887,6 +9896,7 @@ updateClientCore env action = case action of
                                 , format    = selDoc.format
                                 , folder    = selDoc.folder
                                 , tags      = selDoc.tags
+                                , isPinned  = selDoc.isPinned
                                 , revision  = selDoc.revision
                                 , createdAt = selDoc.createdAt
                                 , updatedAt = selDoc.updatedAt
@@ -9971,6 +9981,7 @@ updateClientCore env action = case action of
                         , format    = d.format
                         , folder    = d.folder
                         , tags      = d.tags
+                        , isPinned  = False
                         , revision  = d.revision
                         , createdAt = d.createdAt
                         , updatedAt = d.updatedAt
@@ -9984,6 +9995,7 @@ updateClientCore env action = case action of
                         , format    = ds.format
                         , folder    = ds.folder
                         , tags      = ds.tags
+                        , isPinned  = False
                         , revision  = ds.revision
                         , createdAt = ds.createdAt
                         , updatedAt = ds.updatedAt
@@ -10813,6 +10825,7 @@ updateClientCore env action = case action of
                                         , format        = resolvedFormat
                                         , folder        = resolvedFolder
                                         , tags          = resolvedTags
+                                        , isPinned      = Nothing
                                         , baseRevision  = Just ms.serverDocument.revision
                                         , baseUpdatedAt = Just ms.serverDocument.updatedAt
                                         }
@@ -11973,6 +11986,7 @@ updateClientCore env action = case action of
                                     , format    = initialReq.format
                                     , folder    = initialReq.folder
                                     , tags      = initialReq.tags
+                                    , isPinned  = False
                                     , revision  = initialRevisionNumber
                                     , createdAt = now
                                     , updatedAt = now
@@ -12791,11 +12805,12 @@ updateClientCore env action = case action of
                                         then
                                             let createReq :: CreateDocumentRequest
                                                 createReq = CreateDocumentRequest
-                                                    { title  = updateReq.title
-                                                    , body   = updateReq.body
-                                                    , format = updateReq.format
-                                                    , folder = updateReq.folder
-                                                    , tags   = updateReq.tags
+                                                    { title    = updateReq.title
+                                                    , body     = updateReq.body
+                                                    , format   = updateReq.format
+                                                    , folder   = updateReq.folder
+                                                    , tags     = updateReq.tags
+                                                    , isPinned = doc.isPinned
                                                     }
                                             in  withAuthedApi (\ api -> DocumentSaved st.authSessionSeq doc.id <$> createDocumentWithIdempotencyKey api session.csrfToken (Just (toText doc.id)) createReq)
                                         else
@@ -12816,6 +12831,7 @@ updateClientCore env action = case action of
                                                     , format        = updateReq.format
                                                     , folder        = updateReq.folder
                                                     , tags          = updateReq.tags
+                                                    , isPinned      = Nothing
                                                     , baseRevision  = Just expectedRev
                                                     , baseUpdatedAt = expectedUpdatedAt
                                                     }
@@ -12957,6 +12973,7 @@ updateClientCore env action = case action of
                                 , format    = validReq.format
                                 , folder    = validReq.folder
                                 , tags      = validReq.tags
+                                , isPinned  = doc.isPinned
                                 , revision  = doc.revision
                                 , createdAt = doc.createdAt
                                 , updatedAt = doc.updatedAt
@@ -13141,6 +13158,7 @@ updateClientCore env action = case action of
                                             , format    = createReq.format
                                             , folder    = createReq.folder
                                             , tags      = createReq.tags
+                                            , isPinned  = False
                                             , revision  = initialRevisionNumber
                                             , createdAt = now
                                             , updatedAt = now
@@ -13886,11 +13904,12 @@ buildCreateRequestFromFilter flt
                 Nothing -> emptyTagSet
                 Just t  -> fromRight emptyTagSet (mkTagSetFromTexts [toText t])
         in  CreateDocumentRequest
-                { title  = defaultCreateDocumentRequest.title
-                , body   = defaultCreateDocumentRequest.body
-                , format = defaultCreateDocumentRequest.format
-                , folder = flt.selectedFolder
-                , tags   = initialTags
+                { title    = defaultCreateDocumentRequest.title
+                , body     = defaultCreateDocumentRequest.body
+                , format   = defaultCreateDocumentRequest.format
+                , folder   = flt.selectedFolder
+                , tags     = initialTags
+                , isPinned = False
                 }
 
 setDraftTitle :: Text -> EditorDraft -> EditorDraft
@@ -14098,6 +14117,7 @@ overlayPendingSaveOnDocument ps doc = Document
     , format    = ps.format
     , folder    = ps.folder
     , tags      = ps.tags
+    , isPinned  = doc.isPinned
     , revision  = doc.revision
     , createdAt = doc.createdAt
     , updatedAt = ps.queuedAt
@@ -14113,6 +14133,7 @@ pendingSaveToDocument ps = Document
     , format    = ps.format
     , folder    = ps.folder
     , tags      = ps.tags
+    , isPinned  = False
     , revision  = ps.baseRevision
     , createdAt = ps.queuedAt
     , updatedAt = ps.queuedAt

@@ -490,11 +490,12 @@ prepareImportedDocumentRequest imported mFolder tags = do
     validTitle <- mapValidation (mkDocumentTitle derivedTitle)
     validBody  <- mapValidation (validateDocumentBody cleanBody)
     Right CreateDocumentRequest
-        { title  = validTitle
-        , body   = validBody
-        , format = inferredFormat
-        , folder = mFolder
-        , tags   = tags
+        { title    = validTitle
+        , body     = validBody
+        , format   = inferredFormat
+        , folder   = mFolder
+        , tags     = tags
+        , isPinned = False
         }
   where
     mapValidation :: Either ValidationError a -> Either FileImportError a

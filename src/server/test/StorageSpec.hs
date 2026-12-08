@@ -29,12 +29,15 @@ import           TamaTsuzura.Common.Api
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
+    , FolderCountEntry(..)
+    , FolderFilter(..)
     , FolderListResponse(..)
     , SearchQuery
     , TagListResponse(..)
     , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
     , defaultDocumentListQuery
+    , emptyFolderListResponse
     , mkListLimit
     , mkListOffset
     , mkSearchQuery
@@ -102,6 +105,7 @@ import           TamaTsuzura.Server.Storage
     , restoreDocument
     , restoreDocumentRevisionAt
     , runStorageWith
+    , setDocumentPinned
     , softDeleteDocument
     , softDeleteDocumentAt
     , storageErrorToApiError
@@ -134,6 +138,7 @@ storageSpec = do
     documentCrudSpec
     trashLifecycleSpec
     listQueryAndMetadataSpec
+    m51PinAndFoldersSpec
     ownerIsolationSpec
     corruptedDataSpec
 
@@ -315,11 +320,12 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
 
                 req :: CreateDocumentRequest
                 req = CreateDocumentRequest
-                    { title  = title
-                    , body   = DocumentBody "# 内容"
-                    , format = FormatMarkdown
-                    , folder = Just folder
-                    , tags   = tags
+                    { title    = title
+                    , body     = DocumentBody "# 内容"
+                    , format   = FormatMarkdown
+                    , folder   = Just folder
+                    , tags     = tags
+                    , isPinned = False
                     }
             created <- mustRight =<< withStorage cfg (\ h -> createDocumentWith h ownerId docId createdTime req)
             fetched <- mustRight =<< withStorage cfg (\ h -> getDocument h ownerId docId)
@@ -415,12 +421,13 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
             map toText (tagSetToList fetchedV4.tags) `shouldBe` ["v4tag"]
             -- Verify v4 document can be updated cleanly to r2 under v5 schema
             updatedV4 <- mustRight =<< withStorage (defaultStorageConfig dbPath) (\ h -> updateDocument h v4Owner v4DocId UpdateDocumentRequest
-                { title        = fetchedV4.title
-                , body         = DocumentBody "v5-body\n"
-                , format       = FormatMarkdown
-                , folder       = fetchedV4.folder
-                , tags         = fetchedV4.tags
-                , baseRevision = Just fetchedV4.revision
+                { title         = fetchedV4.title
+                , body          = DocumentBody "v5-body\n"
+                , format        = FormatMarkdown
+                , folder        = fetchedV4.folder
+                , tags          = fetchedV4.tags
+                , isPinned      = Nothing
+                , baseRevision  = Just fetchedV4.revision
                 , baseUpdatedAt = Nothing
                 })
             revisionNumberValue updatedV4.revision `shouldBe` 2
@@ -465,6 +472,62 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
                 v6Doc1 <- mustRight =<< withStorage (defaultStorageConfig v6Path) (\ h -> createDocumentWithIdempotency h v6Owner (Just "v6-idem-1") defaultCreateDocumentRequest)
                 v6Doc2 <- mustRight =<< withStorage (defaultStorageConfig v6Path) (\ h -> createDocumentWithIdempotency h v6Owner (Just "v6-idem-1") defaultCreateDocumentRequest)
                 v6Doc2.id `shouldBe` v6Doc1.id
+            -- Verify direct v7 -> v8 migration adds is_pinned (default 0) and pinned index without data loss, idempotently
+            withTempDbPath "migrate-v7-to-v8.sqlite3" $ \ v7Path -> do
+                v7Str <- OS.decodeFS v7Path
+                SQLite.withConnection v7Str $ \ conn -> do
+                    SQLite.execute_ conn
+                        "CREATE TABLE users (\
+                        \ id TEXT PRIMARY KEY NOT NULL, username TEXT NOT NULL UNIQUE,\
+                        \ display_name TEXT, password_hash TEXT NOT NULL,\
+                        \ created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                    SQLite.execute_ conn
+                        "CREATE TABLE documents (\
+                        \ id TEXT PRIMARY KEY NOT NULL, owner_id TEXT NOT NULL,\
+                        \ title TEXT NOT NULL, body TEXT NOT NULL,\
+                        \ format TEXT NOT NULL, folder TEXT,\
+                        \ revision INTEGER NOT NULL DEFAULT 1,\
+                        \ created_at TEXT NOT NULL, updated_at TEXT NOT NULL,\
+                        \ deleted_at TEXT, client_request_id TEXT)"
+                    SQLite.execute_ conn
+                        "CREATE TABLE document_tags (document_id TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (document_id, tag))"
+                    SQLite.execute_ conn
+                        "CREATE TABLE document_revisions (\
+                        \ id TEXT PRIMARY KEY NOT NULL, document_id TEXT NOT NULL,\
+                        \ revision INTEGER NOT NULL, parent_revision_id TEXT,\
+                        \ title TEXT NOT NULL, format TEXT NOT NULL, diff TEXT NOT NULL,\
+                        \ content_hash TEXT NOT NULL, created_at TEXT NOT NULL, snapshot_body TEXT)"
+                    SQLite.execute_ conn
+                        "CREATE TABLE auth_rate_limits (\
+                        \ rate_key TEXT PRIMARY KEY NOT NULL, failure_count INTEGER NOT NULL,\
+                        \ locked_until TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                    SQLite.execute_ conn
+                        "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)\
+                        \ VALUES ('user-v7', 'v7_user', 'V7', 'dummyhash', '2026-11-20T00:00:00.000000Z', '2026-11-20T00:00:00.000000Z')"
+                    SQLite.execute_ conn
+                        "INSERT INTO documents (id, owner_id, title, body, format, folder, revision, created_at, updated_at, deleted_at, client_request_id)\
+                        \ VALUES ('doc-v7', 'user-v7', 'V7文書', 'v7-body\n', 'markdown', 'notes', 1, '2026-11-20T00:00:00.000000Z', '2026-11-20T00:00:00.000000Z', NULL, NULL)"
+                    SQLite.execute_ conn "PRAGMA user_version = 7"
+                v7Pragmas <- mustRight =<< withStorage (defaultStorageConfig v7Path) inspectStoragePragmas
+                v7Pragmas.userVersion `shouldBe` currentSchemaVersion
+                -- Reopening is idempotent
+                v7Pragmas2 <- mustRight =<< withStorage (defaultStorageConfig v7Path) inspectStoragePragmas
+                v7Pragmas2.userVersion `shouldBe` currentSchemaVersion
+                v7Owner <- mustRight (mkUserId "user-v7")
+                v7DocId <- mustRight (mkDocumentId "doc-v7")
+                fetchedV7 <- mustRight =<< withStorage (defaultStorageConfig v7Path) (\ h -> getDocument h v7Owner v7DocId)
+                fetchedV7.isPinned `shouldBe` False
+                toText fetchedV7.title `shouldBe` "V7文書"
+                -- Verify pinned index exists after migration
+                idxRows <- SQLite.withConnection v7Str $ \ conn ->
+                    SQLite.query_
+                        conn
+                        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_documents_owner_deleted_pinned_updated'"
+                        :: IO [Only Text]
+                idxRows `shouldBe` [Only "idx_documents_owner_deleted_pinned_updated"]
+                -- Migrated v7 doc can now be pinned cleanly
+                pinnedSummary <- mustRight =<< withStorage (defaultStorageConfig v7Path) (\ h -> setDocumentPinned h v7Owner v7DocId True)
+                pinnedSummary.isPinned `shouldBe` True
 
     it "allows non-blocking WAL reads during active write locks while writers wait up to busy_timeout" $
         withTempDbPath "lock.sqlite3" $ \ dbPath -> do
@@ -624,11 +687,12 @@ documentCrudSpec = describe "Document CRUD operations" $ do
 
                 req :: CreateDocumentRequest
                 req = CreateDocumentRequest
-                    { title  = title
-                    , body   = DocumentBody "本文テキスト"
-                    , format = FormatPlainText
-                    , folder = Just folder
-                    , tags   = tags
+                    { title    = title
+                    , body     = DocumentBody "本文テキスト"
+                    , format   = FormatPlainText
+                    , folder   = Just folder
+                    , tags     = tags
+                    , isPinned = False
                     }
             created <- mustRight =<< createDocumentWith storage ownerId docId t1 req
             created.id `shouldBe` docId
@@ -647,11 +711,12 @@ documentCrudSpec = describe "Document CRUD operations" $ do
 
                 badCreate :: CreateDocumentRequest
                 badCreate = CreateDocumentRequest
-                    { title  = emptyDocumentTitle
-                    , body   = oversizedBody
-                    , format = FormatMarkdown
-                    , folder = Nothing
-                    , tags   = emptyTagSet
+                    { title    = emptyDocumentTitle
+                    , body     = oversizedBody
+                    , format   = FormatMarkdown
+                    , folder   = Nothing
+                    , tags     = emptyTagSet
+                    , isPinned = False
                     }
             eCreate <- createDocument storage ownerId badCreate
             eCreate `shouldBe`
@@ -660,12 +725,13 @@ documentCrudSpec = describe "Document CRUD operations" $ do
             created <- mustRight =<< createDocument storage ownerId defaultCreateDocumentRequest
             let badUpdate :: UpdateDocumentRequest
                 badUpdate = UpdateDocumentRequest
-                    { title        = emptyDocumentTitle
-                    , body         = oversizedBody
-                    , format       = FormatMarkdown
-                    , folder       = Nothing
-                    , tags         = emptyTagSet
-                    , baseRevision = Nothing
+                    { title         = emptyDocumentTitle
+                    , body          = oversizedBody
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
                     }
             eUpdate <- updateDocumentAt storage ownerId created.id (utcAt 2026 11 20 9 0 0 0) badUpdate
@@ -681,12 +747,13 @@ documentCrudSpec = describe "Document CRUD operations" $ do
             getDocument storage ownerId missingId `shouldReturnEq` Left (DocumentNotFound missingId)
             let req :: UpdateDocumentRequest
                 req = UpdateDocumentRequest
-                    { title        = emptyDocumentTitle
-                    , body         = emptyDocumentBody
-                    , format       = FormatMarkdown
-                    , folder       = Nothing
-                    , tags         = emptyTagSet
-                    , baseRevision = Nothing
+                    { title         = emptyDocumentTitle
+                    , body          = emptyDocumentBody
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
                     }
             updateDocumentAt storage ownerId missingId (utcAt 2026 11 20 9 0 0 0) req
@@ -707,19 +774,21 @@ documentCrudSpec = describe "Document CRUD operations" $ do
                 t2 :: UTCTime
                 t2 = utcAt 2026 11 20 11 30 0 500000
             _ <- mustRight =<< createDocumentWith storage ownerId docId t1 CreateDocumentRequest
-                { title  = title1
-                , body   = DocumentBody "before"
-                , format = FormatMarkdown
-                , folder = Just folder1
-                , tags   = tags1
+                { title    = title1
+                , body     = DocumentBody "before"
+                , format   = FormatMarkdown
+                , folder   = Just folder1
+                , tags     = tags1
+                , isPinned = False
                 }
             updated <- mustRight =<< updateDocumentAt storage ownerId docId t2 UpdateDocumentRequest
-                { title        = title2
-                , body         = DocumentBody "after"
-                , format       = FormatPlainText
-                , folder       = Nothing
-                , tags         = tags2
-                , baseRevision = Nothing
+                { title         = title2
+                , body          = DocumentBody "after"
+                , format        = FormatPlainText
+                , folder        = Nothing
+                , tags          = tags2
+                , isPinned      = Nothing
+                , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
                 }
             updated.title `shouldBe` title2
@@ -737,12 +806,13 @@ documentCrudSpec = describe "Document CRUD operations" $ do
             -- getCurrentTime を使う updateDocument ラッパーの疎通検証
             title3 <- mustRight (mkDocumentTitle "現在時刻更新")
             updatedNow <- mustRight =<< updateDocument storage ownerId docId UpdateDocumentRequest
-                { title        = title3
-                , body         = DocumentBody "after-now"
-                , format       = FormatMarkdown
-                , folder       = Just folder1
-                , tags         = emptyTagSet
-                , baseRevision = Nothing
+                { title         = title3
+                , body          = DocumentBody "after-now"
+                , format        = FormatMarkdown
+                , folder        = Just folder1
+                , tags          = emptyTagSet
+                , isPinned      = Nothing
+                , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
                 }
             updatedNow.title `shouldBe` title3
@@ -779,12 +849,13 @@ trashLifecycleSpec = describe "Trash, restore, and permanent delete lifecycle" $
 
             -- ゴミ箱内文書の更新は DocumentInTrash (409 Conflict)
             eUpdate <- updateDocumentAt storage ownerId docId tDelete2 UpdateDocumentRequest
-                { title        = emptyDocumentTitle
-                , body         = DocumentBody "cannot edit"
-                , format       = FormatMarkdown
-                , folder       = Nothing
-                , tags         = emptyTagSet
-                , baseRevision = Nothing
+                { title         = emptyDocumentTitle
+                , body          = DocumentBody "cannot edit"
+                , format        = FormatMarkdown
+                , folder        = Nothing
+                , tags          = emptyTagSet
+                , isPinned      = Nothing
+                , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
                 }
             eUpdate `shouldBe` Left (DocumentInTrash docId)
@@ -816,11 +887,12 @@ trashLifecycleSpec = describe "Trash, restore, and permanent delete lifecycle" $
                 tDelete = utcAt 2026 11 20 12 30 0 0
             _ <- mustRight =<< withStorage cfg (\ h ->
                 createDocumentWith h ownerId docId tCreate CreateDocumentRequest
-                    { title  = emptyDocumentTitle
-                    , body   = DocumentBody "bye"
-                    , format = FormatMarkdown
-                    , folder = Nothing
-                    , tags   = tags
+                    { title    = emptyDocumentTitle
+                    , body     = DocumentBody "bye"
+                    , format   = FormatMarkdown
+                    , folder   = Nothing
+                    , tags     = tags
+                    , isPinned = False
                     })
 
             -- 稼働中文書の完全削除は DocumentNotTrashed (409 Conflict)
@@ -865,8 +937,8 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
             emptyList `shouldBe` DocumentListResponse { documents = [], total = 0 }
             emptyTags <- mustRight =<< listTags storage ownerId
             emptyTags `shouldBe` TagListResponse { tags = [] }
-            emptyFolders <- mustRight =<< listFolders storage ownerId
-            emptyFolders `shouldBe` FolderListResponse { folders = [] }
+            emptyFolders <- mustRight =<< listFolders storage ownerId StatusActive
+            emptyFolders `shouldBe` emptyFolderListResponse
 
     it "sorts by updated_at DESC then id ASC and filters by status, tag, folder/subfolders, search, combined filters, and pagination" $
         withInMemory $ \ storage -> do
@@ -908,26 +980,28 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
             -- folder 完全一致 (includeSubfolders = False)
             folderWork <- mustRight (mkFolderPath "work")
             exactFolderRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
-                { folder            = Just folderWork
-                , includeSubfolders = False
+                { folderFilter = FolderFilterPath folderWork False
                 }
             exactFolderRes.total `shouldBe` 1
             map (\ s -> s.id) exactFolderRes.documents `shouldBe` [d1.id]
 
             -- folder 配下含む (includeSubfolders = True): work-2, work0, Work/notes を誤一致させない
             subFolderRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
-                { folder            = Just folderWork
-                , includeSubfolders = True
+                { folderFilter = FolderFilterPath folderWork True
                 }
             subFolderRes.total `shouldBe` 3
             map (\ s -> s.id) subFolderRes.documents `shouldBe` [d2.id, d3.id, d1.id]
 
-            -- folder = Nothing で includeSubfolders = True の場合は全件対象
-            noFolderSubRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
-                { folder            = Nothing
-                , includeSubfolders = True
+            -- FolderFilterAll は全件対象、FolderFilterRoot は folder IS NULL のみ対象
+            allFolderRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
+                { folderFilter = FolderFilterAll
                 }
-            noFolderSubRes.total `shouldBe` 7
+            allFolderRes.total `shouldBe` 7
+            rootFolderRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
+                { folderFilter = FolderFilterRoot
+                }
+            rootFolderRes.total `shouldBe` 1
+            map (\ s -> s.id) rootFolderRes.documents `shouldBe` [d8.id]
 
             -- 検索: ASCII case-insensitive (タイトル・本文)
             qAlpha <- mustSearchQuery "aLpHa"
@@ -963,11 +1037,10 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
             -- 複合フィルタ (status + tag + folder + includeSubfolders + search の同時 AND 条件)
             qGuide <- mustSearchQuery "guide"
             combinedRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
-                { status            = StatusActive
-                , tag               = Just tagHaskell
-                , folder            = Just folderWork
-                , includeSubfolders = True
-                , search            = Just qGuide
+                { status       = StatusActive
+                , tag          = Just tagHaskell
+                , folderFilter = FolderFilterPath folderWork True
+                , search       = Just qGuide
                 }
             combinedRes.total `shouldBe` 1
             map (\ s -> s.id) combinedRes.documents `shouldBe` [d2.id]
@@ -1006,17 +1079,21 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
             tagList <- mustRight =<< listTags storage ownerId
             map toText tagList.tags `shouldBe` ["haskell", "memo", "ops", "日本語"]
 
-            folderList <- mustRight =<< listFolders storage ownerId
+            folderList <- mustRight =<< listFolders storage ownerId StatusActive
             map toText folderList.folders `shouldBe`
                 ["Work/notes", "work", "work-2/sub", "work/notes", "work/notes/deep", "work0/sub"]
+            folderList.rootCount `shouldBe` 1
+            folderList.totalCount `shouldBe` 7
 
             -- ゴミ箱から復元するとゴミ箱専用だったタグ・フォルダが再び現れる
             _ <- mustRight =<< restoreDocument storage ownerId d7.id
             tagListAfterRestore <- mustRight =<< listTags storage ownerId
             map toText tagListAfterRestore.tags `shouldBe` ["haskell", "memo", "ops", "trash-only", "日本語"]
-            folderListAfterRestore <- mustRight =<< listFolders storage ownerId
+            folderListAfterRestore <- mustRight =<< listFolders storage ownerId StatusActive
             map toText folderListAfterRestore.folders `shouldBe`
                 ["Work/notes", "archive", "work", "work-2/sub", "work/notes", "work/notes/deep", "work0/sub"]
+            folderListAfterRestore.rootCount `shouldBe` 1
+            folderListAfterRestore.totalCount `shouldBe` 8
 
     it "sorts deterministically across all 6 DocumentSortOrder values with distinct created_at/updated_at and pagination" $
         withInMemory $ \ storage -> do
@@ -1028,21 +1105,23 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
             -- c3: created 12:00, updated 12:00 (tie with c2 -> id ASC: doc-s2 < doc-s3), title "Bravo"
             c3 <- seedDoc storage ownerId "doc-s3" (utcAt 2026 11 20 12 0 0 0) "Bravo" "body" Nothing []
             _  <- mustRight =<< updateDocumentAt storage ownerId c1.id (utcAt 2026 11 20 15 0 0 0) UpdateDocumentRequest
-                { title        = c1.title
-                , body         = DocumentBody "updated body c1"
-                , format       = c1.format
-                , folder       = c1.folder
-                , tags         = c1.tags
-                , baseRevision = Just c1.revision
+                { title         = c1.title
+                , body          = DocumentBody "updated body c1"
+                , format        = c1.format
+                , folder        = c1.folder
+                , tags          = c1.tags
+                , isPinned      = Nothing
+                , baseRevision  = Just c1.revision
                 , baseUpdatedAt = Nothing
                 }
             _  <- mustRight =<< updateDocumentAt storage ownerId c2.id (utcAt 2026 11 20 12 0 0 0) UpdateDocumentRequest
-                { title        = c2.title
-                , body         = DocumentBody "updated body c2"
-                , format       = c2.format
-                , folder       = c2.folder
-                , tags         = c2.tags
-                , baseRevision = Just c2.revision
+                { title         = c2.title
+                , body          = DocumentBody "updated body c2"
+                , format        = c2.format
+                , folder        = c2.folder
+                , tags          = c2.tags
+                , isPinned      = Nothing
+                , baseRevision  = Just c2.revision
                 , baseUpdatedAt = Nothing
                 }
 
@@ -1067,6 +1146,179 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
                 }
             pagedTitle.total `shouldBe` 3
             map (.id) pagedTitle.documents `shouldBe` [c3.id, c1.id]
+
+m51PinAndFoldersSpec :: Spec
+m51PinAndFoldersSpec = describe "M51 pinning, pinned-first sorting, root filter, and folder counts" $ do
+    it "toggles is_pinned without altering revision or updated_at, enforces trash/owner guards, and preserves pin during concurrent updates" $
+        withInMemory $ \ storage -> do
+            aliceId <- seedUser storage "user-pin-alice" "pin_alice"
+            bobId <- seedUser storage "user-pin-bob" "pin_bob"
+            let tCreate :: UTCTime
+                tCreate = utcAt 2026 11 25 9 0 0 0
+
+                tEdit :: UTCTime
+                tEdit = utcAt 2026 11 25 10 0 0 0
+
+                tEdit2 :: UTCTime
+                tEdit2 = utcAt 2026 11 25 10 30 0 0
+
+                tTrash :: UTCTime
+                tTrash = utcAt 2026 11 25 11 0 0 0
+
+            -- Direct creation with isPinned = True
+            pinnedOnCreateId <- mustRight (mkDocumentId "doc-pinned-create")
+            pinnedCreated <- mustRight =<< createDocumentWith storage aliceId pinnedOnCreateId tCreate CreateDocumentRequest
+                { title    = emptyDocumentTitle
+                , body     = emptyDocumentBody
+                , format   = FormatMarkdown
+                , folder   = Nothing
+                , tags     = emptyTagSet
+                , isPinned = True
+                }
+            pinnedCreated.isPinned `shouldBe` True
+
+            -- Normal doc starts unpinned, pin toggle preserves revision & updatedAt
+            doc <- seedDoc storage aliceId "doc-pin-1" tCreate "Pinned Target" "body v1" (Just "work") ["tag1"]
+            doc.isPinned `shouldBe` False
+
+            sumPinned <- mustRight =<< setDocumentPinned storage aliceId doc.id True
+            sumPinned.isPinned `shouldBe` True
+            sumPinned.revision `shouldBe` doc.revision
+            sumPinned.updatedAt `shouldBe` tCreate
+
+            -- Idempotent re-pin keeps revision and updatedAt untouched
+            sumPinnedAgain <- mustRight =<< setDocumentPinned storage aliceId doc.id True
+            sumPinnedAgain `shouldBe` sumPinned
+
+            -- Bob cannot pin Alice's doc; missing doc also returns DocumentNotFound
+            setDocumentPinned storage bobId doc.id False `shouldReturnEq` Left (DocumentNotFound doc.id)
+            missingId <- mustRight (mkDocumentId "doc-pin-missing")
+            setDocumentPinned storage aliceId missingId True `shouldReturnEq` Left (DocumentNotFound missingId)
+
+            -- Concurrent update with isPinned = Nothing preserves server is_pinned = True
+            updatedPreserve <- mustRight =<< updateDocumentAt storage aliceId doc.id tEdit UpdateDocumentRequest
+                { title         = doc.title
+                , body          = DocumentBody "body v2"
+                , format        = doc.format
+                , folder        = doc.folder
+                , tags          = doc.tags
+                , isPinned      = Nothing
+                , baseRevision  = Just doc.revision
+                , baseUpdatedAt = Just tCreate
+                }
+            updatedPreserve.isPinned `shouldBe` True
+            revisionNumberValue updatedPreserve.revision `shouldBe` 2
+
+            -- Explicit isPinned = Just False without title/format/body change clears pin without incrementing revision
+            updatedUnpin <- mustRight =<< updateDocumentAt storage aliceId doc.id tEdit2 UpdateDocumentRequest
+                { title         = updatedPreserve.title
+                , body          = updatedPreserve.body
+                , format        = updatedPreserve.format
+                , folder        = updatedPreserve.folder
+                , tags          = updatedPreserve.tags
+                , isPinned      = Just False
+                , baseRevision  = Just updatedPreserve.revision
+                , baseUpdatedAt = Just tEdit
+                }
+            updatedUnpin.isPinned `shouldBe` False
+            updatedUnpin.revision `shouldBe` updatedPreserve.revision
+
+            -- Re-pin then soft-delete: soft-delete clears is_pinned = False while preserving updatedAt, and stays False on restore
+            _ <- mustRight =<< setDocumentPinned storage aliceId doc.id True
+            trashed <- mustRight =<< softDeleteDocumentAt storage aliceId doc.id tTrash
+            trashed.isPinned `shouldBe` False
+            trashed.updatedAt `shouldBe` updatedUnpin.updatedAt
+
+            -- Pinning a trashed document fails with DocumentInTrash (409)
+            setDocumentPinned storage aliceId doc.id True `shouldReturnEq` Left (DocumentInTrash doc.id)
+
+            restored <- mustRight =<< restoreDocument storage aliceId doc.id
+            restored.isPinned `shouldBe` False
+
+    it "orders pinned documents strictly before unpinned documents across all 6 DocumentSortOrder values" $
+        withInMemory $ \ storage -> do
+            ownerId <- seedUser storage "user-pin-sort" "pin_sorter"
+            -- Pinned pair: pOld (created 09:00, updated 09:00, title "Zulu"), pNew (created 10:00, updated 10:00, title "Delta")
+            pOld <- seedDoc storage ownerId "doc-p1" (utcAt 2026 11 25 9 0 0 0) "Zulu" "b" Nothing []
+            pNew <- seedDoc storage ownerId "doc-p2" (utcAt 2026 11 25 10 0 0 0) "Delta" "b" Nothing []
+            -- Unpinned pair: uOld (created 11:00, updated 11:00, title "Alpha"), uNew (created 12:00, updated 12:00, title "Yankee")
+            uOld <- seedDoc storage ownerId "doc-u1" (utcAt 2026 11 25 11 0 0 0) "Alpha" "b" Nothing []
+            uNew <- seedDoc storage ownerId "doc-u2" (utcAt 2026 11 25 12 0 0 0) "Yankee" "b" Nothing []
+            _ <- mustRight =<< setDocumentPinned storage ownerId pOld.id True
+            _ <- mustRight =<< setDocumentPinned storage ownerId pNew.id True
+
+            let listIds :: DocumentSortOrder -> IO [DocumentId]
+                listIds s = do
+                    res <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery { sort = s }
+                    pure (map (.id) res.documents)
+
+            listIds SortUpdatedDesc >>= (`shouldBe` [pNew.id, pOld.id, uNew.id, uOld.id])
+            listIds SortUpdatedAsc  >>= (`shouldBe` [pOld.id, pNew.id, uOld.id, uNew.id])
+            listIds SortCreatedDesc >>= (`shouldBe` [pNew.id, pOld.id, uNew.id, uOld.id])
+            listIds SortCreatedAsc  >>= (`shouldBe` [pOld.id, pNew.id, uOld.id, uNew.id])
+            listIds SortTitleAsc    >>= (`shouldBe` [pNew.id, pOld.id, uOld.id, uNew.id])
+            listIds SortTitleDesc   >>= (`shouldBe` [pOld.id, pNew.id, uNew.id, uOld.id])
+
+    it "computes accurate folder_counts, root_count, and total_count across active, trashed, and all statuses per owner" $
+        withInMemory $ \ storage -> do
+            aliceId <- seedUser storage "user-fc-alice" "fc_alice"
+            bobId <- seedUser storage "user-fc-bob" "fc_bob"
+            _ <- seedDoc storage aliceId "a-root-1" (utcAt 2026 11 25 1 0 0 0) "R1" "b" Nothing []
+            _ <- seedDoc storage aliceId "a-root-2" (utcAt 2026 11 25 2 0 0 0) "R2" "b" Nothing []
+            _ <- seedDoc storage aliceId "a-novel-1" (utcAt 2026 11 25 3 0 0 0) "N1" "b" (Just "novel") []
+            _ <- seedDoc storage aliceId "a-novel-ch1" (utcAt 2026 11 25 4 0 0 0) "N2" "b" (Just "novel/ch1") []
+            _ <- seedDoc storage aliceId "a-novel-ch1-b" (utcAt 2026 11 25 5 0 0 0) "N3" "b" (Just "novel/ch1") []
+            tRoot <- seedDoc storage aliceId "a-trash-root" (utcAt 2026 11 25 6 0 0 0) "TR" "b" Nothing []
+            tFold <- seedDoc storage aliceId "a-trash-fold" (utcAt 2026 11 25 7 0 0 0) "TF" "b" (Just "archive/old") []
+            _ <- mustRight =<< softDeleteDocumentAt storage aliceId tRoot.id (utcAt 2026 11 25 8 0 0 0)
+            _ <- mustRight =<< softDeleteDocumentAt storage aliceId tFold.id (utcAt 2026 11 25 8 0 0 0)
+            -- Bob's doc must not leak into Alice's counts
+            _ <- seedDoc storage bobId "b-novel" (utcAt 2026 11 25 9 0 0 0) "B1" "b" (Just "novel") []
+
+            fpNovel <- mustRight (mkFolderPath "novel")
+            fpNovelCh1 <- mustRight (mkFolderPath "novel/ch1")
+            fpArchiveOld <- mustRight (mkFolderPath "archive/old")
+
+            activeFolders <- mustRight =<< listFolders storage aliceId StatusActive
+            activeFolders `shouldBe` FolderListResponse
+                { folders      = [fpNovel, fpNovelCh1]
+                , folderCounts =
+                    [ FolderCountEntry { folder = fpNovel, count = 1 }
+                    , FolderCountEntry { folder = fpNovelCh1, count = 2 }
+                    ]
+                , rootCount    = 2
+                , totalCount   = 5
+                }
+
+            trashedFolders <- mustRight =<< listFolders storage aliceId StatusTrashed
+            trashedFolders `shouldBe` FolderListResponse
+                { folders      = [fpArchiveOld]
+                , folderCounts = [FolderCountEntry { folder = fpArchiveOld, count = 1 }]
+                , rootCount    = 1
+                , totalCount   = 2
+                }
+
+            allFolders <- mustRight =<< listFolders storage aliceId StatusAll
+            allFolders `shouldBe` FolderListResponse
+                { folders      = [fpArchiveOld, fpNovel, fpNovelCh1]
+                , folderCounts =
+                    [ FolderCountEntry { folder = fpArchiveOld, count = 1 }
+                    , FolderCountEntry { folder = fpNovel, count = 1 }
+                    , FolderCountEntry { folder = fpNovelCh1, count = 2 }
+                    ]
+                , rootCount    = 3
+                , totalCount   = 7
+                }
+
+            -- Root filter matches exactly Alice's 2 active root docs and 1 trashed root doc
+            rootActive <- mustRight =<< listDocuments storage aliceId defaultDocumentListQuery { folderFilter = FolderFilterRoot }
+            rootActive.total `shouldBe` 2
+            rootTrashed <- mustRight =<< listDocuments storage aliceId defaultDocumentListQuery
+                { status       = StatusTrashed
+                , folderFilter = FolderFilterRoot
+                }
+            rootTrashed.total `shouldBe` 1
+            map (.id) rootTrashed.documents `shouldBe` [tRoot.id]
 
 ownerIsolationSpec :: Spec
 ownerIsolationSpec = describe "Multi-user document and metadata owner isolation" $ do
@@ -1101,20 +1353,21 @@ ownerIsolationSpec = describe "Multi-user document and metadata owner isolation"
             bobTags <- mustRight =<< withStorage cfg (`listTags` bobId)
             map toText bobTags.tags `shouldBe` ["bob-tag"]
 
-            aliceFolders <- mustRight =<< withStorage cfg (`listFolders` aliceId)
+            aliceFolders <- mustRight =<< withStorage cfg (\ h -> listFolders h aliceId StatusActive)
             map toText aliceFolders.folders `shouldBe` ["alice/private"]
-            bobFolders <- mustRight =<< withStorage cfg (`listFolders` bobId)
+            bobFolders <- mustRight =<< withStorage cfg (\ h -> listFolders h bobId StatusActive)
             map toText bobFolders.folders `shouldBe` ["bob/notes"]
 
             -- Bob から Alice の文書 (稼働中/ゴミ箱双方) への全操作は存在・状態を漏らさず DocumentNotFound を返す
             let dummyUpdate :: UpdateDocumentRequest
                 dummyUpdate = UpdateDocumentRequest
-                    { title        = emptyDocumentTitle
-                    , body         = DocumentBody "hijack"
-                    , format       = FormatMarkdown
-                    , folder       = Nothing
-                    , tags         = emptyTagSet
-                    , baseRevision = Nothing
+                    { title         = emptyDocumentTitle
+                    , body          = DocumentBody "hijack"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
                     }
             withStorage cfg (\ h -> getDocument h bobId aliceActive.id) `shouldReturnEq` Left (DocumentNotFound aliceActive.id)
@@ -1175,8 +1428,25 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
             eDoc `shouldSatisfy` isCorruptedData
             eTags <- withStorage cfg (`listTags` ownerId)
             eTags `shouldSatisfy` isCorruptedData
-            eFolders <- withStorage cfg (`listFolders` ownerId)
+            eFolders <- withStorage cfg (\ h -> listFolders h ownerId StatusActive)
             eFolders `shouldSatisfy` isCorruptedData
+
+            -- Out-of-range is_pinned (e.g. 2) is detected as CorruptedData across get/list/pin paths
+            badPinId <- mustRight (mkDocumentId "corrupt-pin-doc")
+            _ <- mustRight =<< withStorage cfg (\ h ->
+                createDocumentWith h ownerId badPinId (utcAt 2026 11 20 12 1 0 0) defaultCreateDocumentRequest)
+            SQLite.withConnection dbStr $ \ conn -> do
+                SQLite.execute_ conn "PRAGMA ignore_check_constraints = ON"
+                SQLite.execute
+                    conn
+                    "UPDATE documents SET is_pinned = 2 WHERE id = ?"
+                    (Only (toText badPinId))
+            eBadPinGet <- withStorage cfg (\ h -> getDocument h ownerId badPinId)
+            eBadPinGet `shouldSatisfy` isCorruptedData
+            eBadPinList <- withStorage cfg (\ h -> listDocuments h ownerId defaultDocumentListQuery)
+            eBadPinList `shouldSatisfy` isCorruptedData
+            eBadPinToggle <- withStorage cfg (\ h -> setDocumentPinned h ownerId badPinId True)
+            eBadPinToggle `shouldSatisfy` isCorruptedData
 
     it "enforces idempotent creation per owner, detects stale metadata-only updates via base_updated_at, and marks DocumentInTrash field" $
         withInMemory $ \ storage -> do
@@ -1198,28 +1468,31 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
 
             -- 1. Idempotency-Key deduplicates per owner without blocking other owners
             created1 <- mustRight =<< createDocumentWithIdempotency storage aliceId (Just "local-12345-1") CreateDocumentRequest
-                { title  = title1
-                , body   = DocumentBody "初稿"
-                , format = FormatMarkdown
-                , folder = Just folder1
-                , tags   = tags1
+                { title    = title1
+                , body     = DocumentBody "初稿"
+                , format   = FormatMarkdown
+                , folder   = Just folder1
+                , tags     = tags1
+                , isPinned = False
                 }
             replayed <- mustRight =<< createDocumentWithIdempotency storage aliceId (Just "local-12345-1") CreateDocumentRequest
-                { title  = title1
-                , body   = DocumentBody "再送"
-                , format = FormatMarkdown
-                , folder = Just folder1
-                , tags   = tags1
+                { title    = title1
+                , body     = DocumentBody "再送"
+                , format   = FormatMarkdown
+                , folder   = Just folder1
+                , tags     = tags1
+                , isPinned = False
                 }
             replayed.id `shouldBe` created1.id
             replayed.body `shouldBe` DocumentBody "初稿"
 
             bobCreated <- mustRight =<< createDocumentWithIdempotency storage bobId (Just "local-12345-1") CreateDocumentRequest
-                { title  = title1
-                , body   = DocumentBody "Bob文書"
-                , format = FormatMarkdown
-                , folder = Nothing
-                , tags   = emptyTagSet
+                { title    = title1
+                , body     = DocumentBody "Bob文書"
+                , format   = FormatMarkdown
+                , folder   = Nothing
+                , tags     = emptyTagSet
+                , isPinned = False
                 }
             (bobCreated.id /= created1.id) `shouldBe` True
 
@@ -1231,6 +1504,7 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
                 , format        = doc0.format
                 , folder        = Just folder2
                 , tags          = tags2
+                , isPinned      = Nothing
                 , baseRevision  = Just doc0.revision
                 , baseUpdatedAt = Just doc0.updatedAt
                 }
@@ -1242,6 +1516,7 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
                 , format        = doc0.format
                 , folder        = Just folder1
                 , tags          = tags1
+                , isPinned      = Nothing
                 , baseRevision  = Just doc0.revision
                 , baseUpdatedAt = Just doc0.updatedAt
                 }
@@ -1256,6 +1531,7 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
                 , format        = doc0.format
                 , folder        = Just folder2
                 , tags          = tags2
+                , isPinned      = Nothing
                 , baseRevision  = Just doc0.revision
                 , baseUpdatedAt = Nothing
                 }
@@ -1276,7 +1552,7 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
             SQLite.withConnection dbPathStr $ \ conn ->
                 SQLite.execute_ conn "PRAGMA user_version = 99"
             eMismatch <- withStorage cfg checkStorageHealth
-            eMismatch `shouldBe` Left (UnsupportedSchemaVersion 99 7)
+            eMismatch `shouldBe` Left (UnsupportedSchemaVersion 99 currentSchemaVersion)
 
     it "enforces per-user document count, revision count, and total storage byte quotas atomically" $
         withTempDbPath "quotas.sqlite3" $ \ dbPath -> do
@@ -1315,6 +1591,7 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
                     , format        = FormatMarkdown
                     , folder        = Nothing
                     , tags          = emptyTagSet
+                    , isPinned      = Nothing
                     , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
                     }
@@ -1334,6 +1611,7 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
                 , format        = FormatMarkdown
                 , folder        = Just metaFolder
                 , tags          = emptyTagSet
+                , isPinned      = Nothing
                 , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
                 })
@@ -1360,6 +1638,7 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
                 , format        = FormatMarkdown
                 , folder        = Just metaFolder
                 , tags          = emptyTagSet
+                , isPinned      = Nothing
                 , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
                 })
@@ -1419,11 +1698,12 @@ seedDoc storage ownerId rawId ts rawTitle rawBody mRawFolder rawTags = do
     mFolder <- traverse (mustRight . mkFolderPath) mRawFolder
     tags <- mustRight (mkTagSetFromTexts rawTags)
     mustRight =<< createDocumentWith storage ownerId docId ts CreateDocumentRequest
-        { title  = title
-        , body   = DocumentBody rawBody
-        , format = FormatMarkdown
-        , folder = mFolder
-        , tags   = tags
+        { title    = title
+        , body     = DocumentBody rawBody
+        , format   = FormatMarkdown
+        , folder   = mFolder
+        , tags     = tags
+        , isPinned = False
         }
 
 utcAt :: Integer -> Int -> Int -> Int -> Int -> Int -> Integer -> UTCTime

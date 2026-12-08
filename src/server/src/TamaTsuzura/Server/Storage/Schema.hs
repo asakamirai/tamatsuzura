@@ -81,9 +81,10 @@ data StorageHandle = StorageHandle
 -- v4 で @documents.revision@ 列および追記型差分履歴テーブル @document_revisions@ を追加し、
 -- v5 でリビジョンチェックポイント用の @document_revisions.snapshot_body@ 列および部分インデックスを追加し、
 -- v6 で CGI 互換ブルートフォース防御テーブル @auth_rate_limits@ を追加し、
--- v7 でオフライン新規作成の冪等同期用 @documents.client_request_id@ 列および部分一意インデックスを追加した。
+-- v7 でオフライン新規作成の冪等同期用 @documents.client_request_id@ 列および部分一意インデックスを追加し、
+-- v8 で一覧ピン留め機能用の @documents.is_pinned@ 列およびピン優先ソート用インデックスを追加した。
 currentSchemaVersion :: Int
-currentSchemaVersion = 7
+currentSchemaVersion = 8
 
 -- | 実効 SQLite ジャーナルモードに応じた安全な @PRAGMA synchronous@ 文を選択する。
 -- WAL 非対応環境 (一部 NFS 等) で @PRAGMA journal_mode = WAL@ が別モードへフォールバックした場合に
@@ -153,7 +154,7 @@ configureConnection cfg conn = catchSqliteErrors $ do
 -- | データベーススキーマを冪等に初期化および段階マイグレーションする。
 -- 読み取り専用リクエストが不要な書き込みロックを取らないよう、まずトランザクション外で
 -- @PRAGMA user_version@ を確認する (ダブルチェックロッキング)。
--- 未初期化 (@0@) または移行対象バージョン (@4@ / @5@ / @6@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
+-- 未初期化 (@0@) または移行対象バージョン (@4@ / @5@ / @6@ / @7@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
 -- 再確認した上で初期スキーマ作成または段階マイグレーションを原子的に適用する。
 initializeSchema :: SQLite.Connection -> IO (Either StorageError ())
 initializeSchema conn = catchSqliteErrors $ do
@@ -163,7 +164,7 @@ initializeSchema conn = catchSqliteErrors $ do
         Right version
             | version == currentSchemaVersion ->
                 pure (Right ())
-            | version == 0 || version == 4 || version == 5 || version == 6 ->
+            | version == 0 || version == 4 || version == 5 || version == 6 || version == 7 ->
                 withImmediateTransaction conn $ do
                     eRechecked <- readSingleIntPragma conn "PRAGMA user_version"
                     case eRechecked of
@@ -176,13 +177,19 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV4ToV5 conn
                                 migrateV5ToV6 conn
                                 migrateV6ToV7 conn
+                                migrateV7ToV8 conn
                                 pure (Right ())
                             | rechecked == 5 -> do
                                 migrateV5ToV6 conn
                                 migrateV6ToV7 conn
+                                migrateV7ToV8 conn
                                 pure (Right ())
                             | rechecked == 6 -> do
                                 migrateV6ToV7 conn
+                                migrateV7ToV8 conn
+                                pure (Right ())
+                            | rechecked == 7 -> do
+                                migrateV7ToV8 conn
                                 pure (Right ())
                             | rechecked == currentSchemaVersion ->
                                 pure (Right ())
@@ -379,6 +386,7 @@ applyInitialSchema conn = do
     SQLite.execute_ conn createDocumentTagsTableSql
     SQLite.execute_ conn createDocumentRevisionsTableSql
     SQLite.execute_ conn createOwnerDeletedUpdatedIndexSql
+    SQLite.execute_ conn createOwnerDeletedPinnedUpdatedIndexSql
     SQLite.execute_ conn createOwnerFolderIndexSql
     SQLite.execute_ conn createOwnerClientRequestIdIndexSql
     SQLite.execute_ conn createTagIndexSql
@@ -413,6 +421,15 @@ migrateV6ToV7 conn = do
     unless hasClientReqCol $
         SQLite.execute_ conn "ALTER TABLE documents ADD COLUMN client_request_id TEXT"
     SQLite.execute_ conn createOwnerClientRequestIdIndexSql
+    SQLite.execute_ conn "PRAGMA user_version = 7"
+
+-- | v7 スキーマから v8 スキーマへピン留めフラグ列 (@is_pinned@) およびピン優先ソート用インデックスを追加する。
+migrateV7ToV8 :: SQLite.Connection -> IO ()
+migrateV7ToV8 conn = do
+    hasPinnedCol <- hasTableColumn conn "documents" "is_pinned"
+    unless hasPinnedCol $
+        SQLite.execute_ conn "ALTER TABLE documents ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1))"
+    SQLite.execute_ conn createOwnerDeletedPinnedUpdatedIndexSql
     SQLite.execute_ conn (SQLite.Query ("PRAGMA user_version = " <> Txt.pack (show currentSchemaVersion)))
 
 createAuthRateLimitsTableSql :: SQLite.Query
@@ -444,6 +461,7 @@ createDocumentsTableSql =
     \ body TEXT NOT NULL,\
     \ format TEXT NOT NULL CHECK (format IN ('markdown', 'plain_text')),\
     \ folder TEXT,\
+    \ is_pinned INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1)),\
     \ revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),\
     \ created_at TEXT NOT NULL,\
     \ updated_at TEXT NOT NULL,\
@@ -511,6 +529,11 @@ createOwnerDeletedUpdatedIndexSql :: SQLite.Query
 createOwnerDeletedUpdatedIndexSql =
     "CREATE INDEX IF NOT EXISTS idx_documents_owner_deleted_updated\
     \ ON documents (owner_id, deleted_at, updated_at DESC, id ASC)"
+
+createOwnerDeletedPinnedUpdatedIndexSql :: SQLite.Query
+createOwnerDeletedPinnedUpdatedIndexSql =
+    "CREATE INDEX IF NOT EXISTS idx_documents_owner_deleted_pinned_updated\
+    \ ON documents (owner_id, deleted_at, is_pinned DESC, updated_at DESC, id ASC)"
 
 createOwnerFolderIndexSql :: SQLite.Query
 createOwnerFolderIndexSql =

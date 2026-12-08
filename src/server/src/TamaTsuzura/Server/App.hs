@@ -69,6 +69,7 @@ import           TamaTsuzura.Common.Api
     , HealthStatus(..)
     , SystemVersionInfo
     , TagListResponse
+    , UpdateDocumentPinRequest(..)
     , UpdateDocumentRequest
     , emptySystemVersionInfo
     , healthOk
@@ -88,7 +89,7 @@ import           TamaTsuzura.Common.Auth
     , validateChangePasswordRequest
     , validateRegisterRequest
     )
-import           TamaTsuzura.Common.Document      (Document, DocumentId, RevisionNumber)
+import           TamaTsuzura.Common.Document      (Document, DocumentId, DocumentSummary, RevisionNumber)
 import           TamaTsuzura.Common.Revision
     ( RestoreRevisionRequest
     , RevisionCompareResponse
@@ -115,6 +116,7 @@ import           TamaTsuzura.Server.Api
     , parseCompareRevisionsQuery
     , parseDocumentIdParam
     , parseDocumentListQuery
+    , parseFoldersStatusQuery
     , parseRevisionListQuery
     , parseRevisionNumberParam
     , tamaTsuzuraApiProxy
@@ -654,6 +656,7 @@ documentByIdHandlers :: StorageRunner -> Text -> Server DocumentByIdApi
 documentByIdHandlers storageRunner rawId =
     handleGetDocument storageRunner rawId
         :<|> handleUpdateDocument storageRunner rawId
+        :<|> handleSetDocumentPinned storageRunner rawId
         :<|> handleSoftDeleteDocument storageRunner rawId
         :<|> handleRestoreDocument storageRunner rawId
         :<|> handlePermanentDeleteDocument storageRunner rawId
@@ -1008,8 +1011,9 @@ handleListDocuments ::
     -> Maybe Text
     -> Maybe Text
     -> Maybe Text
+    -> Maybe Text
     -> Handler DocumentListResponse
-handleListDocuments storageRunner sessionCtx mStatus mTag mFolder mIncludeSub mSearch mSort mLimit mOffset = do
+handleListDocuments storageRunner sessionCtx mStatus mTag mFolder mIncludeSub mUnfoldered mSearch mSort mLimit mOffset = do
     let ownerId :: UserId
         ownerId = sessionCtx.authenticated.user.id
 
@@ -1019,6 +1023,7 @@ handleListDocuments storageRunner sessionCtx mStatus mTag mFolder mIncludeSub mS
             , rawTag               = mTag
             , rawFolder            = mFolder
             , rawIncludeSubfolders = mIncludeSub
+            , rawUnfoldered        = mUnfoldered
             , rawSearch            = mSearch
             , rawSort              = mSort
             , rawLimit             = mLimit
@@ -1093,6 +1098,18 @@ handleUpdateDocument storageRunner rawId csrfSession req = do
             pure
             (validateUpdateDocumentRequest req)
     runStorage storageRunner (\ handle -> Storage.updateDocument handle ownerId docId validatedReq)
+
+handleSetDocumentPinned ::
+       StorageRunner
+    -> Text
+    -> CsrfVerifiedSession
+    -> UpdateDocumentPinRequest
+    -> Handler DocumentSummary
+handleSetDocumentPinned storageRunner rawId csrfSession req = do
+    let ownerId :: UserId
+        ownerId = csrfSession.authenticated.user.id
+    docId <- parseIdOrThrow rawId
+    runStorage storageRunner (\ handle -> Storage.setDocumentPinned handle ownerId docId req.isPinned)
 
 handleSoftDeleteDocument ::
        StorageRunner
@@ -1193,9 +1210,10 @@ handleListTags :: StorageRunner -> SessionAuthContext -> Handler TagListResponse
 handleListTags storageRunner sessionCtx =
     runStorage storageRunner (`Storage.listTags` sessionCtx.authenticated.user.id)
 
-handleListFolders :: StorageRunner -> SessionAuthContext -> Handler FolderListResponse
-handleListFolders storageRunner sessionCtx =
-    runStorage storageRunner (`Storage.listFolders` sessionCtx.authenticated.user.id)
+handleListFolders :: StorageRunner -> SessionAuthContext -> Maybe Text -> Handler FolderListResponse
+handleListFolders storageRunner sessionCtx mRawStatus = do
+    statusFilter <- either (Servant.throwError . apiErrorToServerError) pure (parseFoldersStatusQuery mRawStatus)
+    runStorage storageRunner (\ handle -> Storage.listFolders handle sessionCtx.authenticated.user.id statusFilter)
 
 extractPreviousSessionHash :: CookieName -> Maybe RawCookieHeader -> Maybe SessionTokenHash
 extractPreviousSessionHash _ Nothing = Nothing

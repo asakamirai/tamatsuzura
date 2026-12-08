@@ -22,6 +22,7 @@ module TamaTsuzura.Server.Storage
     , listDocuments
     , updateDocument
     , updateDocumentAt
+    , setDocumentPinned
       -- * 論理削除 (ゴミ箱)・復元・完全削除 (所有者分離)
     , softDeleteDocument
     , softDeleteDocumentAt
@@ -89,6 +90,8 @@ import           TamaTsuzura.Common.Api
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
+    , FolderCountEntry(..)
+    , FolderFilter(..)
     , FolderListResponse(..)
     , SearchQuery
     , TagListResponse(..)
@@ -106,7 +109,6 @@ import           TamaTsuzura.Common.Document
     , DocumentId
     , DocumentSummary(..)
     , DocumentTitle
-    , FolderPath
     , RevisionNumber
     , Tag
     , TagSet
@@ -181,13 +183,13 @@ import           TamaTsuzura.Server.Storage.Types
     , storageErrorToApiError
     )
 
-type DocumentRow = (Text, Text, Text, Text, Maybe Text, Int, Text, Text, Maybe Text)
+type DocumentRow = (Text, Text, Text, Text, Maybe Text, Int, Int, Text, Text, Maybe Text)
 
-type SummaryRow = (Text, Text, Text, Maybe Text, Int, Text, Text, Maybe Text)
+type SummaryRow = (Text, Text, Text, Maybe Text, Int, Int, Text, Text, Maybe Text)
 
-type SummaryRowWithTotal = (Text, Text, Text, Maybe Text, Int, Text, Text, Maybe Text, Int)
+type SummaryRowWithTotal = (Text, Text, Text, Maybe Text, Int, Int, Text, Text, Maybe Text, Int)
 
-type UpdateTargetRow = (Text, Text, Text, Int, Text, Text, Maybe Text)
+type UpdateTargetRow = (Text, Text, Text, Int, Int, Text, Text, Maybe Text)
 
 -- | 設定に従って SQLite 接続を開き、PRAGMA 設定およびスキーマ初期化を行った上で
 -- アクションを実行し、終了時に必ず接続を閉じる。
@@ -413,6 +415,7 @@ createDocumentWithKey handle ownerId docId now mClientReqId req =
                                                             , format    = validatedReq.format
                                                             , folder    = validatedReq.folder
                                                             , tags      = validatedReq.tags
+                                                            , isPinned  = validatedReq.isPinned
                                                             , revision  = initialRevisionNumber
                                                             , createdAt = timestamp
                                                             , updatedAt = timestamp
@@ -421,18 +424,22 @@ createDocumentWithKey handle ownerId docId now mClientReqId req =
                                                     SQLite.execute
                                                         handle.connection
                                                         "INSERT INTO documents\
-                                                        \ (id, owner_id, title, body, format, folder, revision, created_at, updated_at, deleted_at, client_request_id)\
-                                                        \ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)"
-                                                        ( toText newDoc.id
-                                                        , toText ownerId
-                                                        , toText newDoc.title
-                                                        , toText newDoc.body
-                                                        , toText newDoc.format
-                                                        , fmap toText newDoc.folder
-                                                        , revisionNumberValue newDoc.revision
-                                                        , timestampText
-                                                        , timestampText
-                                                        , mClientReqId
+                                                        \ (id, owner_id, title, body, format, folder, is_pinned, revision, created_at, updated_at, deleted_at, client_request_id)\
+                                                        \ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)"
+                                                        ( ( toText newDoc.id
+                                                          , toText ownerId
+                                                          , toText newDoc.title
+                                                          , toText newDoc.body
+                                                          , toText newDoc.format
+                                                          , fmap toText newDoc.folder
+                                                          )
+                                                        SQLite.:.
+                                                          ( encodePinnedFlag newDoc.isPinned
+                                                          , revisionNumberValue newDoc.revision
+                                                          , timestampText
+                                                          , timestampText
+                                                          , mClientReqId
+                                                          )
                                                         )
                                                     insertDocumentTags handle.connection docId newDoc.tags
                                                     eRev <- insertInitialRevisionInTx
@@ -472,7 +479,7 @@ listDocuments handle ownerId query =
             let (whereSql, filterParams) = buildListFilter ownerId query
                 selectSql :: SQLite.Query
                 selectSql = SQLite.Query
-                    ( "SELECT d.id, d.title, d.format, d.folder, d.revision, d.created_at, d.updated_at, d.deleted_at, COUNT(*) OVER ()\
+                    ( "SELECT d.id, d.title, d.format, d.folder, d.is_pinned, d.revision, d.created_at, d.updated_at, d.deleted_at, COUNT(*) OVER ()\
                       \ FROM documents d"
                         <> whereSql
                         <> orderByClause query.sort
@@ -487,7 +494,7 @@ listDocuments handle ownerId query =
                            ]
             summaryRowsWithTotal <- SQLite.queryNamed handle.connection selectSql selectParams :: IO [SummaryRowWithTotal]
             eTotalCount <- case summaryRowsWithTotal of
-                ((_, _, _, _, _, _, _, _, totalCnt) : _) ->
+                ((_, _, _, _, _, _, _, _, _, totalCnt) : _) ->
                     pure (Right totalCnt)
                 []
                     | listOffsetValue query.offset == 0 ->
@@ -521,15 +528,15 @@ listDocuments handle ownerId query =
                                                 }
   where
     dropTotal :: SummaryRowWithTotal -> SummaryRow
-    dropTotal (a, b, c, d, e, f, g, h, _) = (a, b, c, d, e, f, g, h)
+    dropTotal (a, b, c, d, p, e, f, g, h, _) = (a, b, c, d, p, e, f, g, h)
 
     orderByClause :: DocumentSortOrder -> Text
-    orderByClause SortUpdatedDesc = " ORDER BY d.updated_at DESC, d.id ASC"
-    orderByClause SortUpdatedAsc  = " ORDER BY d.updated_at ASC, d.id ASC"
-    orderByClause SortCreatedDesc = " ORDER BY d.created_at DESC, d.id ASC"
-    orderByClause SortCreatedAsc  = " ORDER BY d.created_at ASC, d.id ASC"
-    orderByClause SortTitleAsc    = " ORDER BY lower(d.title) ASC, d.updated_at DESC, d.id ASC"
-    orderByClause SortTitleDesc   = " ORDER BY lower(d.title) DESC, d.updated_at DESC, d.id ASC"
+    orderByClause SortUpdatedDesc = " ORDER BY d.is_pinned DESC, d.updated_at DESC, d.id ASC"
+    orderByClause SortUpdatedAsc  = " ORDER BY d.is_pinned DESC, d.updated_at ASC, d.id ASC"
+    orderByClause SortCreatedDesc = " ORDER BY d.is_pinned DESC, d.created_at DESC, d.id ASC"
+    orderByClause SortCreatedAsc  = " ORDER BY d.is_pinned DESC, d.created_at ASC, d.id ASC"
+    orderByClause SortTitleAsc    = " ORDER BY d.is_pinned DESC, lower(d.title) ASC, d.updated_at DESC, d.id ASC"
+    orderByClause SortTitleDesc   = " ORDER BY d.is_pinned DESC, lower(d.title) DESC, d.updated_at DESC, d.id ASC"
 
     attachTags :: Map DocumentId TagSet -> DocumentSummary -> DocumentSummary
     attachTags tagMap summary = DocumentSummary
@@ -538,6 +545,7 @@ listDocuments handle ownerId query =
         , format    = summary.format
         , folder    = summary.folder
         , tags      = fromMaybe emptyTagSet (Map.lookup summary.id tagMap)
+        , isPinned  = summary.isPinned
         , revision  = summary.revision
         , createdAt = summary.createdAt
         , updatedAt = summary.updatedAt
@@ -559,7 +567,8 @@ updateDocument handle ownerId docId req = do
 -- 他ユーザーの文書は 'DocumentNotFound' (HTTP 404)、本人所有かつゴミ箱内の文書は 'DocumentInTrash' (HTTP 409)、
 -- @base_revision@ 不一致時は 'RevisionConflict' (HTTP 409) とする。
 -- タイトル・フォーマット・本文のいずれかが変化した場合のみ新リビジョンを追記し、
--- 整理メタデータ (@folder@ / @tags@) のみの変更時はリビジョン番号を据え置く。
+-- 整理メタデータ (@folder@ / @tags@ / 任意の @is_pinned@) のみの変更時はリビジョン番号を据え置く。
+-- @is_pinned@ が 'Nothing' の場合はトランザクション内の最新 DB 値を維持し、並行ピン留めトグルの上書きを防ぐ。
 -- SQLite 書き込みロック保持時間を最小化するため、unified diff および SHA-256 ハッシュ計算は
 -- 書き込みトランザクション外で事前実行し、@BEGIN IMMEDIATE@ 内でリビジョン一致を楽観検証する。
 updateDocumentAt ::
@@ -580,7 +589,7 @@ updateDocumentAt handle ownerId docId now req =
         eSnap <- withReadTransaction handle.connection readTargetRow
         case eSnap of
             Left err -> pure (Left err)
-            Right (currentTitle, currentBody, currentFormat, currentRev, createdAt, currentUpdatedAt) ->
+            Right (currentTitle, currentBody, currentFormat, _currentPinned, currentRev, createdAt, currentUpdatedAt) ->
                 case checkOptimisticLock validatedReq currentRev currentUpdatedAt of
                     Left lockErr -> pure (Left lockErr)
                     Right () -> do
@@ -607,18 +616,19 @@ updateDocumentAt handle ownerId docId now req =
                                 eCommit <- withImmediateTransaction handle.connection $ do
                                     recheckRows <- SQLite.query
                                         handle.connection
-                                        "SELECT revision, updated_at, deleted_at FROM documents WHERE id = ? AND owner_id = ?"
+                                        "SELECT revision, updated_at, deleted_at, is_pinned FROM documents WHERE id = ? AND owner_id = ?"
                                         (toText docId, toText ownerId)
-                                        :: IO [(Int, Text, Maybe Text)]
+                                        :: IO [(Int, Text, Maybe Text, Int)]
                                     case recheckRows of
                                         [] -> pure (Left (DocumentNotFound docId))
-                                        [(_, _, Just _)] -> pure (Left (DocumentInTrash docId))
-                                        [(rawLatestRev, rawLatestUpdatedAt, Nothing)] ->
-                                            case (,)
+                                        [(_, _, Just _, _)] -> pure (Left (DocumentInTrash docId))
+                                        [(rawLatestRev, rawLatestUpdatedAt, Nothing, rawLatestPinned)] ->
+                                            case (,,)
                                                 <$> mapValidationToCorrupted "revision" (mkRevisionNumber rawLatestRev)
-                                                <*> parseSqliteUtcTime rawLatestUpdatedAt of
+                                                <*> parseSqliteUtcTime rawLatestUpdatedAt
+                                                <*> decodePinnedFlag rawLatestPinned of
                                                 Left err -> pure (Left err)
-                                                Right (latestRev, latestUpdatedAt)
+                                                Right (latestRev, latestUpdatedAt, latestPinned)
                                                     | latestUpdatedAt /= currentUpdatedAt
                                                     , Nothing <- validatedReq.baseRevision
                                                     , Just expectedUpdatedAt <- validatedReq.baseUpdatedAt ->
@@ -639,6 +649,9 @@ updateDocumentAt handle ownerId docId now req =
 
                                                             totalDeltaBytes :: Int64
                                                             totalDeltaBytes = docDeltaBytes + revAddedBytes
+
+                                                            nextPinned :: Bool
+                                                            nextPinned = fromMaybe latestPinned validatedReq.isPinned
                                                         eQuota <- checkRevisionAndStorageQuotaInTx
                                                             handle.connection
                                                             handle.quotas
@@ -670,6 +683,7 @@ updateDocumentAt handle ownerId docId now req =
                                                                                 , format    = validatedReq.format
                                                                                 , folder    = validatedReq.folder
                                                                                 , tags      = validatedReq.tags
+                                                                                , isPinned  = nextPinned
                                                                                 , revision  = nextRev
                                                                                 , createdAt = createdAt
                                                                                 , updatedAt = updatedAt
@@ -678,12 +692,13 @@ updateDocumentAt handle ownerId docId now req =
                                                                         SQLite.execute
                                                                             handle.connection
                                                                             "UPDATE documents\
-                                                                            \ SET title = ?, body = ?, format = ?, folder = ?, revision = ?, updated_at = ?\
+                                                                            \ SET title = ?, body = ?, format = ?, folder = ?, is_pinned = ?, revision = ?, updated_at = ?\
                                                                             \ WHERE id = ? AND owner_id = ?"
                                                                             ( toText updatedDoc.title
                                                                             , toText updatedDoc.body
                                                                             , toText updatedDoc.format
                                                                             , fmap toText updatedDoc.folder
+                                                                            , encodePinnedFlag updatedDoc.isPinned
                                                                             , revisionNumberValue updatedDoc.revision
                                                                             , formatSqliteUtcTime updatedAt
                                                                             , toText docId
@@ -726,9 +741,12 @@ updateDocumentAt handle ownerId docId now req =
             eTarget <- readTargetRow
             case eTarget of
                 Left err -> pure (Left err)
-                Right (currentTitle, currentBody, currentFormat, currentRev, createdAt, _currentUpdatedAt) -> do
+                Right (currentTitle, currentBody, currentFormat, currentPinned, currentRev, createdAt, _currentUpdatedAt) -> do
                     let updatedAt :: UTCTime
                         updatedAt = truncateToMicros now
+
+                        nextPinned :: Bool
+                        nextPinned = fromMaybe currentPinned validatedReq.isPinned
 
                         contentChanged :: Bool
                         contentChanged =
@@ -785,6 +803,7 @@ updateDocumentAt handle ownerId docId now req =
                                                     , format    = validatedReq.format
                                                     , folder    = validatedReq.folder
                                                     , tags      = validatedReq.tags
+                                                    , isPinned  = nextPinned
                                                     , revision  = nextRev
                                                     , createdAt = createdAt
                                                     , updatedAt = updatedAt
@@ -793,12 +812,13 @@ updateDocumentAt handle ownerId docId now req =
                                             SQLite.execute
                                                 handle.connection
                                                 "UPDATE documents\
-                                                \ SET title = ?, body = ?, format = ?, folder = ?, revision = ?, updated_at = ?\
+                                                \ SET title = ?, body = ?, format = ?, folder = ?, is_pinned = ?, revision = ?, updated_at = ?\
                                                 \ WHERE id = ? AND owner_id = ?"
                                                 ( toText updatedDoc.title
                                                 , toText updatedDoc.body
                                                 , toText updatedDoc.format
                                                 , fmap toText updatedDoc.folder
+                                                , encodePinnedFlag updatedDoc.isPinned
                                                 , revisionNumberValue updatedDoc.revision
                                                 , formatSqliteUtcTime updatedAt
                                                 , toText docId
@@ -811,20 +831,20 @@ updateDocumentAt handle ownerId docId now req =
                                             insertDocumentTags handle.connection docId updatedDoc.tags
                                             pure (Right updatedDoc)
 
-    readTargetRow :: IO (Either StorageError (DocumentTitle, DocumentBody, DocumentFormat, RevisionNumber, UTCTime, UTCTime))
+    readTargetRow :: IO (Either StorageError (DocumentTitle, DocumentBody, DocumentFormat, Bool, RevisionNumber, UTCTime, UTCTime))
     readTargetRow = do
         rows <- SQLite.query
             handle.connection
-            "SELECT title, body, format, revision, created_at, updated_at, deleted_at\
+            "SELECT title, body, format, is_pinned, revision, created_at, updated_at, deleted_at\
             \ FROM documents\
             \ WHERE id = ? AND owner_id = ?"
             (toText docId, toText ownerId)
             :: IO [UpdateTargetRow]
         pure $ case rows of
             [] -> Left (DocumentNotFound docId)
-            [(_, _, _, _, _, _, Just _)] -> Left (DocumentInTrash docId)
-            [(rawTitle, rawBody, rawFormat, rawRev, rawCreatedAt, rawUpdatedAt, Nothing)] ->
-                decodeUpdateTarget rawTitle rawBody rawFormat rawRev rawCreatedAt rawUpdatedAt
+            [(_, _, _, _, _, _, _, Just _)] -> Left (DocumentInTrash docId)
+            [(rawTitle, rawBody, rawFormat, rawPinned, rawRev, rawCreatedAt, rawUpdatedAt, Nothing)] ->
+                decodeUpdateTarget rawTitle rawBody rawFormat rawPinned rawRev rawCreatedAt rawUpdatedAt
             _ ->
                 Left (CorruptedData ("Duplicate primary key for document: " <> toText docId))
 
@@ -833,16 +853,67 @@ updateDocumentAt handle ownerId docId now req =
         -> Text
         -> Text
         -> Int
+        -> Int
         -> Text
         -> Text
-        -> Either StorageError (DocumentTitle, DocumentBody, DocumentFormat, RevisionNumber, UTCTime, UTCTime)
-    decodeUpdateTarget rawTitle rawBody rawFormat rawRev rawCreatedAt rawUpdatedAt = do
+        -> Either StorageError (DocumentTitle, DocumentBody, DocumentFormat, Bool, RevisionNumber, UTCTime, UTCTime)
+    decodeUpdateTarget rawTitle rawBody rawFormat rawPinned rawRev rawCreatedAt rawUpdatedAt = do
         title     <- mapValidationToCorrupted "title" (mkDocumentTitle rawTitle)
         format    <- decodeFormat rawFormat
+        pinned    <- decodePinnedFlag rawPinned
         rev       <- mapValidationToCorrupted "revision" (mkRevisionNumber rawRev)
         createdAt <- parseSqliteUtcTime rawCreatedAt
         updatedAt <- parseSqliteUtcTime rawUpdatedAt
-        Right (title, DocumentBody rawBody, format, rev, createdAt, updatedAt)
+        Right (title, DocumentBody rawBody, format, pinned, rev, createdAt, updatedAt)
+
+-- | 指定ユーザー所有の稼働中文書のピン留め状態 (@is_pinned@) のみを軽量に更新する。
+-- 他ユーザーの文書は 'DocumentNotFound' (HTTP 404)、ゴミ箱内文書は 'DocumentInTrash' (HTTP 409) を返す。
+-- 本文の読み書きを行わず、@revision@ および @updated_at@ も変更しないため、
+-- リビジョン履歴を汚さず、オフライン保存キューの楽観的排他制御 (@base_revision@ / @base_updated_at@) とも競合しない。
+setDocumentPinned ::
+       StorageHandle
+    -> UserId
+    -> DocumentId
+    -> Bool
+    -> IO (Either StorageError DocumentSummary)
+setDocumentPinned handle ownerId docId targetPinned =
+    catchSqliteErrors $
+        withImmediateTransaction handle.connection $ do
+            rows <- SQLite.query
+                handle.connection
+                "SELECT id, title, format, folder, is_pinned, revision, created_at, updated_at, deleted_at\
+                \ FROM documents\
+                \ WHERE id = ? AND owner_id = ?"
+                (toText docId, toText ownerId)
+                :: IO [SummaryRow]
+            case rows of
+                [] -> pure (Left (DocumentNotFound docId))
+                [row] -> case decodeSummaryBase row of
+                    Left err -> pure (Left err)
+                    Right baseSummary -> case baseSummary.deletedAt of
+                        Just _ -> pure (Left (DocumentInTrash docId))
+                        Nothing -> do
+                            unless (baseSummary.isPinned == targetPinned) $
+                                SQLite.execute
+                                    handle.connection
+                                    "UPDATE documents SET is_pinned = ? WHERE id = ? AND owner_id = ?"
+                                    (encodePinnedFlag targetPinned, toText docId, toText ownerId)
+                            eTagMap <- fetchTagsByDocumentIds handle.connection [docId]
+                            pure $ case eTagMap of
+                                Left err -> Left err
+                                Right tagMap -> Right DocumentSummary
+                                    { id        = baseSummary.id
+                                    , title     = baseSummary.title
+                                    , format    = baseSummary.format
+                                    , folder    = baseSummary.folder
+                                    , tags      = fromMaybe emptyTagSet (Map.lookup docId tagMap)
+                                    , isPinned  = targetPinned
+                                    , revision  = baseSummary.revision
+                                    , createdAt = baseSummary.createdAt
+                                    , updatedAt = baseSummary.updatedAt
+                                    , deletedAt = Nothing
+                                    }
+                _ -> pure (Left (CorruptedData ("Duplicate primary key for document: " <> toText docId)))
 
 -- | 現在の UTC 時刻を用いて指定ユーザー所有の文書を論理削除 (ゴミ箱へ移動) する。
 softDeleteDocument ::
@@ -857,6 +928,7 @@ softDeleteDocument handle ownerId docId = do
 -- | 明示的に指定した削除日時を用いて指定ユーザー所有の文書を論理削除 (ゴミ箱へ移動) する。
 -- 冪等性を保証し、既にゴミ箱内の文書については既存の @deleted_at@ を保持して返却する。
 -- 復元時の並び順・最終編集日時を維持するため、@updated_at@ は変更しない。
+-- ゴミ箱移動時にピン留め状態 (@is_pinned@) は自動的に @0@ (解除) へリセットされる。
 softDeleteDocumentAt ::
        StorageHandle
     -> UserId
@@ -876,9 +948,9 @@ softDeleteDocumentAt handle ownerId docId now =
                             deletedAt = truncateToMicros now
                         SQLite.execute
                             handle.connection
-                            "UPDATE documents SET deleted_at = ? WHERE id = ? AND owner_id = ?"
+                            "UPDATE documents SET deleted_at = ?, is_pinned = 0 WHERE id = ? AND owner_id = ?"
                             (formatSqliteUtcTime deletedAt, toText docId, toText ownerId)
-                        pure (Right (setDocumentDeletedAt (Just deletedAt) doc))
+                        pure (Right (setDocumentTrashed deletedAt doc))
 
 -- | 指定ユーザー所有のゴミ箱内文書を稼働状態へ復元する (@deleted_at = NULL@)。
 -- 冪等性を保証し、既に稼働中の文書についてはそのまま返却する。@updated_at@ は変更しない。
@@ -1167,26 +1239,49 @@ listTags handle ownerId = catchSqliteErrors $ do
     decodeTag :: Only Text -> Either StorageError Tag
     decodeTag (Only rawTag) = mapValidationToCorrupted "tag" (mkTag rawTag)
 
--- | 指定ユーザーの稼働中文書で使用されている重複なし・昇順ソート済みのフォルダパス一覧を返す。
--- ルート直下 (@folder IS NULL@) の文書は結果に含めない。
-listFolders :: StorageHandle -> UserId -> IO (Either StorageError FolderListResponse)
-listFolders handle ownerId = catchSqliteErrors $ do
-    rows <- SQLite.query
-        handle.connection
-        "SELECT DISTINCT folder\
-        \ FROM documents\
-        \ WHERE owner_id = ? AND deleted_at IS NULL AND folder IS NOT NULL\
-        \ ORDER BY folder ASC"
-        (Only (toText ownerId))
-        :: IO [Only Text]
-    pure $ do
-        folders <- traverse decodeFolder rows
-        Right FolderListResponse
-            { folders = folders
-            }
+-- | 指定ユーザーの指定ステータス文書で使用されている重複なし・昇順ソート済みのフォルダパス一覧と、
+-- 各フォルダ直下の文書件数・ルート直下（未分類 @folder IS NULL@）件数・総件数を単一クエリで返す。
+listFolders :: StorageHandle -> UserId -> DocumentStatusFilter -> IO (Either StorageError FolderListResponse)
+listFolders handle ownerId statusFilter = catchSqliteErrors $ do
+    let statusSql :: Text
+        statusSql = case statusFilter of
+            StatusActive  -> " AND deleted_at IS NULL"
+            StatusTrashed -> " AND deleted_at IS NOT NULL"
+            StatusAll     -> ""
+
+        sql :: SQLite.Query
+        sql = SQLite.Query
+            ( "SELECT folder, COUNT(*)\
+              \ FROM documents\
+              \ WHERE owner_id = ?"
+                <> statusSql
+                <> " GROUP BY folder\
+                   \ ORDER BY folder ASC"
+            )
+    rows <- SQLite.query handle.connection sql (Only (toText ownerId)) :: IO [(Maybe Text, Int)]
+    pure (foldGroupedRows rows)
   where
-    decodeFolder :: Only Text -> Either StorageError FolderPath
-    decodeFolder (Only rawFolder) = mapValidationToCorrupted "folder" (mkFolderPath rawFolder)
+    foldGroupedRows :: [(Maybe Text, Int)] -> Either StorageError FolderListResponse
+    foldGroupedRows rows = do
+        let rootCnt :: Int
+            rootCnt = foldl' (\ acc (mFp, cnt) -> case mFp of Nothing -> acc + cnt; Just _ -> acc) 0 rows
+        entries <- traverse decodeEntry [(rawFp, cnt) | (Just rawFp, cnt) <- rows]
+        let totalCnt :: Int
+            totalCnt = foldl' (\ acc entry -> acc + entry.count) rootCnt entries
+        Right FolderListResponse
+            { folders      = map (.folder) entries
+            , folderCounts = entries
+            , rootCount    = rootCnt
+            , totalCount   = totalCnt
+            }
+
+    decodeEntry :: (Text, Int) -> Either StorageError FolderCountEntry
+    decodeEntry (rawFolder, cnt) = do
+        fp <- mapValidationToCorrupted "folder" (mkFolderPath rawFolder)
+        Right FolderCountEntry
+            { folder = fp
+            , count  = cnt
+            }
 
 prepareTargetPath :: StorageTarget -> IO (String, Bool)
 prepareTargetPath StorageMemory      = pure (":memory:", True)
@@ -1253,7 +1348,7 @@ fetchDocumentInTx :: SQLite.Connection -> UserId -> DocumentId -> IO (Either Sto
 fetchDocumentInTx conn ownerId docId = do
     rows <- SQLite.query
         conn
-        "SELECT id, title, body, format, folder, revision, created_at, updated_at, deleted_at\
+        "SELECT id, title, body, format, folder, is_pinned, revision, created_at, updated_at, deleted_at\
         \ FROM documents\
         \ WHERE id = ? AND owner_id = ?"
         (toText docId, toText ownerId)
@@ -1308,7 +1403,7 @@ buildListFilter ownerId query =
                 [ ownerClause ownerId
                 , statusClause query.status
                 , tagClause query.tag
-                , folderClause query.folder query.includeSubfolders
+                , folderClause query.folderFilter
                 , searchClause query.search
                 ]
         whereSql :: Text
@@ -1330,13 +1425,14 @@ buildListFilter ownerId query =
         , [":tag" := toText tag]
         )
 
-    folderClause :: Maybe FolderPath -> Bool -> ([Text], [NamedParam])
-    folderClause Nothing   _     = ([], [])
-    folderClause (Just fp) False =
+    folderClause :: FolderFilter -> ([Text], [NamedParam])
+    folderClause FolderFilterAll  = ([], [])
+    folderClause FolderFilterRoot = (["d.folder IS NULL"], [])
+    folderClause (FolderFilterPath fp False) =
         ( ["d.folder = :folder"]
         , [":folder" := toText fp]
         )
-    folderClause (Just fp) True  =
+    folderClause (FolderFilterPath fp True) =
         -- ASCII では '/' (0x2F) の直後が '0' (0x30) であるため、BINARY 照合順における
         -- [prefix <> "/", prefix <> "0") は大文字小文字を区別する前方一致 isFolderPrefixOf と同値になり、
         -- LIKE のワイルドカード問題や ASCII case-insensitive 挙動を避けつつ B-tree インデックスを利用できる。
@@ -1357,11 +1453,12 @@ buildListFilter ownerId query =
         )
 
 decodeDocumentRow :: DocumentRow -> [Text] -> Either StorageError Document
-decodeDocumentRow (rawId, rawTitle, rawBody, rawFormat, mRawFolder, rawRev, rawCreatedAt, rawUpdatedAt, mRawDeletedAt) rawTags = do
+decodeDocumentRow (rawId, rawTitle, rawBody, rawFormat, mRawFolder, rawPinned, rawRev, rawCreatedAt, rawUpdatedAt, mRawDeletedAt) rawTags = do
     docId     <- mapValidationToCorrupted "id" (mkDocumentId rawId)
     title     <- mapValidationToCorrupted "title" (mkDocumentTitle rawTitle)
     format    <- decodeFormat rawFormat
     mFolder   <- traverse (mapValidationToCorrupted "folder" . mkFolderPath) mRawFolder
+    pinned    <- decodePinnedFlag rawPinned
     rev       <- mapValidationToCorrupted "revision" (mkRevisionNumber rawRev)
     tags      <- mapValidationToCorrupted "tags" (mkTagSetFromTexts rawTags)
     createdAt <- parseSqliteUtcTime rawCreatedAt
@@ -1374,6 +1471,7 @@ decodeDocumentRow (rawId, rawTitle, rawBody, rawFormat, mRawFolder, rawRev, rawC
         , format    = format
         , folder    = mFolder
         , tags      = tags
+        , isPinned  = pinned
         , revision  = rev
         , createdAt = createdAt
         , updatedAt = updatedAt
@@ -1381,11 +1479,12 @@ decodeDocumentRow (rawId, rawTitle, rawBody, rawFormat, mRawFolder, rawRev, rawC
         }
 
 decodeSummaryBase :: SummaryRow -> Either StorageError DocumentSummary
-decodeSummaryBase (rawId, rawTitle, rawFormat, mRawFolder, rawRev, rawCreatedAt, rawUpdatedAt, mRawDeletedAt) = do
+decodeSummaryBase (rawId, rawTitle, rawFormat, mRawFolder, rawPinned, rawRev, rawCreatedAt, rawUpdatedAt, mRawDeletedAt) = do
     docId     <- mapValidationToCorrupted "id" (mkDocumentId rawId)
     title     <- mapValidationToCorrupted "title" (mkDocumentTitle rawTitle)
     format    <- decodeFormat rawFormat
     mFolder   <- traverse (mapValidationToCorrupted "folder" . mkFolderPath) mRawFolder
+    pinned    <- decodePinnedFlag rawPinned
     rev       <- mapValidationToCorrupted "revision" (mkRevisionNumber rawRev)
     createdAt <- parseSqliteUtcTime rawCreatedAt
     updatedAt <- parseSqliteUtcTime rawUpdatedAt
@@ -1396,14 +1495,39 @@ decodeSummaryBase (rawId, rawTitle, rawFormat, mRawFolder, rawRev, rawCreatedAt,
         , format    = format
         , folder    = mFolder
         , tags      = emptyTagSet
+        , isPinned  = pinned
         , revision  = rev
         , createdAt = createdAt
         , updatedAt = updatedAt
         , deletedAt = mDeleted
         }
 
+encodePinnedFlag :: Bool -> Int
+encodePinnedFlag True  = 1
+encodePinnedFlag False = 0
+
+decodePinnedFlag :: Int -> Either StorageError Bool
+decodePinnedFlag 0 = Right False
+decodePinnedFlag 1 = Right True
+decodePinnedFlag n = Left (CorruptedData ("Invalid is_pinned flag in database: " <> Txt.pack (show n)))
+
 decodeFormat :: Text -> Either StorageError DocumentFormat
 decodeFormat raw = mapValidationToCorrupted "format" (parseDocumentFormat raw)
+
+setDocumentTrashed :: UTCTime -> Document -> Document
+setDocumentTrashed deletedAt doc = Document
+    { id        = doc.id
+    , title     = doc.title
+    , body      = doc.body
+    , format    = doc.format
+    , folder    = doc.folder
+    , tags      = doc.tags
+    , isPinned  = False
+    , revision  = doc.revision
+    , createdAt = doc.createdAt
+    , updatedAt = doc.updatedAt
+    , deletedAt = Just deletedAt
+    }
 
 setDocumentDeletedAt :: Maybe UTCTime -> Document -> Document
 setDocumentDeletedAt mDeletedAt doc = Document
@@ -1413,6 +1537,7 @@ setDocumentDeletedAt mDeletedAt doc = Document
     , format    = doc.format
     , folder    = doc.folder
     , tags      = doc.tags
+    , isPinned  = doc.isPinned
     , revision  = doc.revision
     , createdAt = doc.createdAt
     , updatedAt = doc.updatedAt

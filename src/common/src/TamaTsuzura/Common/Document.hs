@@ -425,6 +425,8 @@ data DocumentSummary = DocumentSummary
       -- ^ 所属フォルダパス (ルート直下は 'Nothing')
     , tags      :: !TagSet
       -- ^ 付与されたタグ集合
+    , isPinned  :: !Bool
+      -- ^ 一覧先頭へピン留めされているか (ゴミ箱内文書は常に 'False')
     , revision  :: !RevisionNumber
       -- ^ 現在の最新リビジョン番号 (1 始まり)
     , createdAt :: !UTCTime
@@ -445,6 +447,7 @@ instance ToJSON DocumentSummary where
         , "format"     Aeson..= summary.format
         , "folder"     Aeson..= summary.folder
         , "tags"       Aeson..= summary.tags
+        , "is_pinned"  Aeson..= summary.isPinned
         , "revision"   Aeson..= summary.revision
         , "created_at" Aeson..= summary.createdAt
         , "updated_at" Aeson..= summary.updatedAt
@@ -454,15 +457,16 @@ instance ToJSON DocumentSummary where
 instance FromJSON DocumentSummary where
     parseJSON = Aeson.withObject "DocumentSummary" $ \ obj ->
         DocumentSummary
-            <$> obj Aeson..: "id"
-            <*> obj Aeson..: "title"
-            <*> obj Aeson..: "format"
-            <*> obj Aeson..: "folder"
-            <*> obj Aeson..: "tags"
-            <*> obj Aeson..: "revision"
-            <*> obj Aeson..: "created_at"
-            <*> obj Aeson..: "updated_at"
-            <*> obj Aeson..: "deleted_at"
+            <$> obj Aeson..:  "id"
+            <*> obj Aeson..:  "title"
+            <*> obj Aeson..:  "format"
+            <*> obj Aeson..:  "folder"
+            <*> obj Aeson..:  "tags"
+            <*> obj Aeson..:? "is_pinned" Aeson..!= False
+            <*> obj Aeson..:  "revision"
+            <*> obj Aeson..:  "created_at"
+            <*> obj Aeson..:  "updated_at"
+            <*> obj Aeson..:  "deleted_at"
 
 -- | 本文を含む完全な文書エンティティ。
 data Document = Document
@@ -478,6 +482,8 @@ data Document = Document
       -- ^ 所属フォルダパス (ルート直下は 'Nothing')
     , tags      :: !TagSet
       -- ^ 付与されたタグ集合
+    , isPinned  :: !Bool
+      -- ^ 一覧先頭へピン留めされているか (ゴミ箱内文書は常に 'False')
     , revision  :: !RevisionNumber
       -- ^ 現在の最新リビジョン番号 (1 始まり)
     , createdAt :: !UTCTime
@@ -499,6 +505,7 @@ instance ToJSON Document where
         , "format"     Aeson..= doc.format
         , "folder"     Aeson..= doc.folder
         , "tags"       Aeson..= doc.tags
+        , "is_pinned"  Aeson..= doc.isPinned
         , "revision"   Aeson..= doc.revision
         , "created_at" Aeson..= doc.createdAt
         , "updated_at" Aeson..= doc.updatedAt
@@ -508,16 +515,17 @@ instance ToJSON Document where
 instance FromJSON Document where
     parseJSON = Aeson.withObject "Document" $ \ obj ->
         Document
-            <$> obj Aeson..: "id"
-            <*> obj Aeson..: "title"
-            <*> obj Aeson..: "body"
-            <*> obj Aeson..: "format"
-            <*> obj Aeson..: "folder"
-            <*> obj Aeson..: "tags"
-            <*> obj Aeson..: "revision"
-            <*> obj Aeson..: "created_at"
-            <*> obj Aeson..: "updated_at"
-            <*> obj Aeson..: "deleted_at"
+            <$> obj Aeson..:  "id"
+            <*> obj Aeson..:  "title"
+            <*> obj Aeson..:  "body"
+            <*> obj Aeson..:  "format"
+            <*> obj Aeson..:  "folder"
+            <*> obj Aeson..:  "tags"
+            <*> obj Aeson..:? "is_pinned" Aeson..!= False
+            <*> obj Aeson..:  "revision"
+            <*> obj Aeson..:  "created_at"
+            <*> obj Aeson..:  "updated_at"
+            <*> obj Aeson..:  "deleted_at"
 
 -- | 完全な 'Document' から本文を除いた 'DocumentSummary' を生成する。
 toDocumentSummary :: Document -> DocumentSummary
@@ -527,6 +535,7 @@ toDocumentSummary doc = DocumentSummary
     , format    = doc.format
     , folder    = doc.folder
     , tags      = doc.tags
+    , isPinned  = doc.isPinned
     , revision  = doc.revision
     , createdAt = doc.createdAt
     , updatedAt = doc.updatedAt

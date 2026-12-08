@@ -25,14 +25,18 @@ import           TamaTsuzura.Common.Api
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
+    , FolderCountEntry(..)
+    , FolderFilter(..)
     , FolderListResponse(..)
     , HealthStatus(..)
     , SystemVersionInfo(..)
     , TagListResponse(..)
+    , UpdateDocumentPinRequest(..)
     , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
     , defaultDocumentListQuery
     , defaultDocumentSortOrder
+    , emptyFolderListResponse
     , emptySystemVersionInfo
     , healthOk
     , listLimitValue
@@ -41,6 +45,7 @@ import           TamaTsuzura.Common.Api
     , mkListLimit
     , mkListOffset
     , mkSearchQuery
+    , mkSimpleFolderListResponse
     , parseApiErrorCode
     , parseDocumentSortOrder
     , parseDocumentStatusFilter
@@ -592,6 +597,7 @@ spec = do
                             , format    = FormatMarkdown
                             , folder    = Just docFolder
                             , tags      = docTags
+                            , isPinned  = False
                             , revision  = initialRevisionNumber
                             , createdAt = sampleTime
                             , updatedAt = sampleLaterTime
@@ -599,6 +605,20 @@ spec = do
                             }
                         summary :: DocumentSummary
                         summary = toDocumentSummary doc
+                        pinnedDoc :: Document
+                        pinnedDoc = Document
+                            { id        = doc.id
+                            , title     = doc.title
+                            , body      = doc.body
+                            , format    = doc.format
+                            , folder    = doc.folder
+                            , tags      = doc.tags
+                            , isPinned  = True
+                            , revision  = doc.revision
+                            , createdAt = doc.createdAt
+                            , updatedAt = doc.updatedAt
+                            , deletedAt = doc.deletedAt
+                            }
                         trashedDoc :: Document
                         trashedDoc = Document
                             { id        = doc.id
@@ -607,6 +627,7 @@ spec = do
                             , format    = doc.format
                             , folder    = doc.folder
                             , tags      = doc.tags
+                            , isPinned  = False
                             , revision  = nextRevisionNumber doc.revision
                             , createdAt = doc.createdAt
                             , updatedAt = doc.updatedAt
@@ -620,6 +641,7 @@ spec = do
                             , "format"     Aeson..= ("markdown" :: Text)
                             , "folder"     Aeson..= ("diary/2026" :: Text)
                             , "tags"       Aeson..= (["daily", "memo"] :: [Text])
+                            , "is_pinned"  Aeson..= False
                             , "revision"   Aeson..= (1 :: Int)
                             , "created_at" Aeson..= sampleTime
                             , "updated_at" Aeson..= sampleLaterTime
@@ -627,6 +649,32 @@ spec = do
                             ]
                         expectedSummaryValue :: Aeson.Value
                         expectedSummaryValue = Aeson.object
+                            [ "id"         Aeson..= ("doc-1" :: Text)
+                            , "title"      Aeson..= ("朝のメモ" :: Text)
+                            , "format"     Aeson..= ("markdown" :: Text)
+                            , "folder"     Aeson..= ("diary/2026" :: Text)
+                            , "tags"       Aeson..= (["daily", "memo"] :: [Text])
+                            , "is_pinned"  Aeson..= False
+                            , "revision"   Aeson..= (1 :: Int)
+                            , "created_at" Aeson..= sampleTime
+                            , "updated_at" Aeson..= sampleLaterTime
+                            , "deleted_at" Aeson..= Aeson.Null
+                            ]
+                        legacyDocValueWithoutPinned :: Aeson.Value
+                        legacyDocValueWithoutPinned = Aeson.object
+                            [ "id"         Aeson..= ("doc-1" :: Text)
+                            , "title"      Aeson..= ("朝のメモ" :: Text)
+                            , "body"       Aeson..= ("# Hello\n本文です。" :: Text)
+                            , "format"     Aeson..= ("markdown" :: Text)
+                            , "folder"     Aeson..= ("diary/2026" :: Text)
+                            , "tags"       Aeson..= (["daily", "memo"] :: [Text])
+                            , "revision"   Aeson..= (1 :: Int)
+                            , "created_at" Aeson..= sampleTime
+                            , "updated_at" Aeson..= sampleLaterTime
+                            , "deleted_at" Aeson..= Aeson.Null
+                            ]
+                        legacySummaryValueWithoutPinned :: Aeson.Value
+                        legacySummaryValueWithoutPinned = Aeson.object
                             [ "id"         Aeson..= ("doc-1" :: Text)
                             , "title"      Aeson..= ("朝のメモ" :: Text)
                             , "format"     Aeson..= ("markdown" :: Text)
@@ -641,11 +689,17 @@ spec = do
                     isSummaryTrashed summary `shouldBe` False
                     isTrashed trashedDoc `shouldBe` True
                     isSummaryTrashed (toDocumentSummary trashedDoc) `shouldBe` True
+                    (toDocumentSummary pinnedDoc).isPinned `shouldBe` True
                     Aeson.toJSON doc `shouldBe` expectedDocValue
                     Aeson.toJSON summary `shouldBe` expectedSummaryValue
                     Aeson.decode (Aeson.encode doc) `shouldBe` Just doc
+                    Aeson.decode (Aeson.encode pinnedDoc) `shouldBe` Just pinnedDoc
                     Aeson.decode (Aeson.encode trashedDoc) `shouldBe` Just trashedDoc
                     Aeson.decode (Aeson.encode summary) `shouldBe` Just summary
+                    Aeson.decode (Aeson.encode (toDocumentSummary pinnedDoc)) `shouldBe` Just (toDocumentSummary pinnedDoc)
+                    -- Backward compatibility: pre-M51 JSON without is_pinned defaults to False
+                    Aeson.decode (Aeson.encode legacyDocValueWithoutPinned) `shouldBe` Just doc
+                    Aeson.decode (Aeson.encode legacySummaryValueWithoutPinned) `shouldBe` Just summary
                 _ -> expectationFailure "Expected sample Document components to construct successfully"
 
         it "rejects Document and DocumentSummary JSON when required nullable keys are missing" $ do
@@ -666,8 +720,7 @@ spec = do
         it "provides expected defaultDocumentListQuery values" $ do
             defaultDocumentListQuery.status `shouldBe` StatusActive
             defaultDocumentListQuery.tag `shouldBe` Nothing
-            defaultDocumentListQuery.folder `shouldBe` Nothing
-            defaultDocumentListQuery.includeSubfolders `shouldBe` False
+            defaultDocumentListQuery.folderFilter `shouldBe` FolderFilterAll
             defaultDocumentListQuery.search `shouldBe` Nothing
             defaultDocumentListQuery.sort `shouldBe` defaultDocumentSortOrder
             listLimitValue defaultDocumentListQuery.limit `shouldBe` defaultListLimit
@@ -722,15 +775,27 @@ spec = do
             (Aeson.decode "{\"body\":null}" :: Maybe CreateDocumentRequest) `shouldBe` Nothing
             (Aeson.decode "{\"format\":null}" :: Maybe CreateDocumentRequest) `shouldBe` Nothing
             (Aeson.decode "{\"tags\":null}" :: Maybe CreateDocumentRequest) `shouldBe` Nothing
+            (Aeson.decode "{\"is_pinned\":null}" :: Maybe CreateDocumentRequest) `shouldBe` Nothing
+            let pinnedCreateReq :: CreateDocumentRequest
+                pinnedCreateReq = CreateDocumentRequest
+                    { title    = emptyDocumentTitle
+                    , body     = emptyDocumentBody
+                    , format   = FormatMarkdown
+                    , folder   = Nothing
+                    , tags     = emptyTagSet
+                    , isPinned = True
+                    }
+            Aeson.decode "{\"is_pinned\":true}" `shouldBe` Just pinnedCreateReq
             validateCreateDocumentRequest defaultCreateDocumentRequest
                 `shouldBe` Right defaultCreateDocumentRequest
             let oversizedReq :: CreateDocumentRequest
                 oversizedReq = CreateDocumentRequest
-                    { title  = emptyDocumentTitle
-                    , body   = DocumentBody (Txt.replicate (maxDocumentBodyBytes + 1) "x")
-                    , format = FormatMarkdown
-                    , folder = Nothing
-                    , tags   = emptyTagSet
+                    { title    = emptyDocumentTitle
+                    , body     = DocumentBody (Txt.replicate (maxDocumentBodyBytes + 1) "x")
+                    , format   = FormatMarkdown
+                    , folder   = Nothing
+                    , tags     = emptyTagSet
+                    , isPinned = False
                     }
             validateCreateDocumentRequest oversizedReq
                 `shouldBe` Left (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes)
@@ -803,8 +868,30 @@ spec = do
             nullBaseUpdatedJson `shouldBe` validJson
             (Aeson.decode "{\"title\":\"\",\"body\":\"updated\",\"format\":\"plain_text\",\"tags\":[],\"base_updated_at\":\"not-a-timestamp\"}" :: Maybe UpdateDocumentRequest)
                 `shouldBe` Nothing
+            -- M51: optional is_pinned on UpdateDocumentRequest & UpdateDocumentPinRequest DTO
+            let withPinnedTrue :: Maybe UpdateDocumentRequest
+                withPinnedTrue = Aeson.decode
+                    "{\"title\":\"\",\"body\":\"updated\",\"format\":\"plain_text\",\"tags\":[\"work\"],\"is_pinned\":true}"
+                withPinnedNull :: Maybe UpdateDocumentRequest
+                withPinnedNull = Aeson.decode
+                    "{\"title\":\"\",\"body\":\"updated\",\"format\":\"plain_text\",\"tags\":[\"work\"],\"is_pinned\":null}"
+            case withPinnedTrue of
+                Nothing  -> expectationFailure "Expected UpdateDocumentRequest with is_pinned=true to decode"
+                Just req -> do
+                    req.isPinned `shouldBe` Just True
+                    Aeson.decode (Aeson.encode req) `shouldBe` Just req
+            withPinnedNull `shouldBe` validJson
 
-        it "roundtrips DocumentListResponse, TagListResponse, and FolderListResponse and rejects negative total" $ do
+            let pinTrue :: UpdateDocumentPinRequest
+                pinTrue = UpdateDocumentPinRequest { isPinned = True }
+                pinFalse :: UpdateDocumentPinRequest
+                pinFalse = UpdateDocumentPinRequest { isPinned = False }
+            Aeson.toJSON pinTrue `shouldBe` Aeson.object ["is_pinned" Aeson..= True]
+            Aeson.decode (Aeson.encode pinTrue) `shouldBe` Just pinTrue
+            Aeson.decode (Aeson.encode pinFalse) `shouldBe` Just pinFalse
+            (Aeson.decode "{}" :: Maybe UpdateDocumentPinRequest) `shouldBe` Nothing
+
+        it "roundtrips DocumentListResponse, TagListResponse, and FolderListResponse (with counts and legacy fallback) and rejects negative counts" $ do
             let emptyListRes :: DocumentListResponse
                 emptyListRes = DocumentListResponse
                     { documents = []
@@ -818,9 +905,24 @@ spec = do
                     let tagRes :: TagListResponse
                         tagRes = TagListResponse { tags = [tag] }
                         folderRes :: FolderListResponse
-                        folderRes = FolderListResponse { folders = [fp] }
+                        folderRes = FolderListResponse
+                            { folders      = [fp]
+                            , folderCounts = [FolderCountEntry { folder = fp, count = 3 }]
+                            , rootCount    = 2
+                            , totalCount   = 5
+                            }
                     Aeson.decode (Aeson.encode tagRes) `shouldBe` Just tagRes
                     Aeson.decode (Aeson.encode folderRes) `shouldBe` Just folderRes
+                    Aeson.decode (Aeson.encode emptyFolderListResponse) `shouldBe` Just emptyFolderListResponse
+                    -- Backward compatibility: legacy JSON containing only "folders"
+                    (Aeson.decode "{\"folders\":[\"projects/tamatsuzura\"]}" :: Maybe FolderListResponse)
+                        `shouldBe` Just (mkSimpleFolderListResponse [fp])
+                    (Aeson.decode "{\"folders\":[],\"folder_counts\":[{\"folder\":\"work\",\"count\":-1}],\"root_count\":0,\"total_count\":0}" :: Maybe FolderListResponse)
+                        `shouldBe` Nothing
+                    (Aeson.decode "{\"folders\":[],\"folder_counts\":[],\"root_count\":-1,\"total_count\":0}" :: Maybe FolderListResponse)
+                        `shouldBe` Nothing
+                    (Aeson.decode "{\"folders\":[],\"folder_counts\":[],\"root_count\":0,\"total_count\":-1}" :: Maybe FolderListResponse)
+                        `shouldBe` Nothing
                 _ -> expectationFailure "Expected sample tag and folder path to construct successfully"
 
         it "encodes ApiError JSON keys accurately, omits field when Nothing, and maps ValidationError variants" $ do

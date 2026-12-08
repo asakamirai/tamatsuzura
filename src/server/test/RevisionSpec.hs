@@ -200,22 +200,24 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
 
             -- r1: 新規作成
             d1 <- mustRight =<< createDocumentWith storage ownerId docId ts1 CreateDocumentRequest
-                { title  = t1Title
-                , body   = body1
-                , format = FormatMarkdown
-                , folder = Just folder1
-                , tags   = tags1
+                { title    = t1Title
+                , body     = body1
+                , format   = FormatMarkdown
+                , folder   = Just folder1
+                , tags     = tags1
+                , isPinned = False
                 }
             d1.revision `shouldBe` initialRevisionNumber
 
             -- r2: 本文変更 (base_revision = 1 一致)
             d2 <- mustRight =<< updateDocumentAt storage ownerId docId ts2 UpdateDocumentRequest
-                { title        = t2Title
-                , body         = body2
-                , format       = FormatMarkdown
-                , folder       = Just folder1
-                , tags         = tags1
-                , baseRevision = Just initialRevisionNumber
+                { title         = t2Title
+                , body          = body2
+                , format        = FormatMarkdown
+                , folder        = Just folder1
+                , tags          = tags1
+                , isPinned      = Nothing
+                , baseRevision  = Just initialRevisionNumber
                 , baseUpdatedAt = Nothing
                 }
             r2 <- mustRight (mkRevisionNumber 2)
@@ -223,12 +225,13 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
 
             -- メタデータのみ変更 (folder / tags のみ): リビジョンは r2 のまま増えない
             d2Meta <- mustRight =<< updateDocumentAt storage ownerId docId ts3 UpdateDocumentRequest
-                { title        = t2Title
-                , body         = body2
-                , format       = FormatMarkdown
-                , folder       = Just folder2
-                , tags         = tags2
-                , baseRevision = Just r2
+                { title         = t2Title
+                , body          = body2
+                , format        = FormatMarkdown
+                , folder        = Just folder2
+                , tags          = tags2
+                , isPinned      = Nothing
+                , baseRevision  = Just r2
                 , baseUpdatedAt = Nothing
                 }
             d2Meta.revision `shouldBe` r2
@@ -237,24 +240,26 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
 
             -- base_revision 不一致時は RevisionConflict (DB は変更されない)
             eConflict <- updateDocumentAt storage ownerId docId ts4 UpdateDocumentRequest
-                { title        = t3Title
-                , body         = body2
-                , format       = FormatPlainText
-                , folder       = Just folder2
-                , tags         = tags2
-                , baseRevision = Just initialRevisionNumber
+                { title         = t3Title
+                , body          = body2
+                , format        = FormatPlainText
+                , folder        = Just folder2
+                , tags          = tags2
+                , isPinned      = Nothing
+                , baseRevision  = Just initialRevisionNumber
                 , baseUpdatedAt = Nothing
                 }
             eConflict `shouldBe` Left (RevisionConflict docId initialRevisionNumber r2)
 
             -- r3: タイトルとフォーマットのみ変更 (本文は同一なので diff は空文字列)
             d3 <- mustRight =<< updateDocumentAt storage ownerId docId ts4 UpdateDocumentRequest
-                { title        = t3Title
-                , body         = body2
-                , format       = FormatPlainText
-                , folder       = Just folder2
-                , tags         = tags2
-                , baseRevision = Just r2
+                { title         = t3Title
+                , body          = body2
+                , format        = FormatPlainText
+                , folder        = Just folder2
+                , tags          = tags2
+                , isPinned      = Nothing
+                , baseRevision  = Just r2
                 , baseUpdatedAt = Nothing
                 }
             r3 <- mustRight (mkRevisionNumber 3)
@@ -328,19 +333,21 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 ts4 = utcAt 2026 11 21 11 30 0
 
             _ <- mustRight =<< createDocumentWith storage ownerId docId ts1 CreateDocumentRequest
-                { title  = title1
-                , body   = DocumentBody "v1 line 1\nv1 line 2\n"
-                , format = FormatMarkdown
-                , folder = Nothing
-                , tags   = emptyTagSet
+                { title    = title1
+                , body     = DocumentBody "v1 line 1\nv1 line 2\n"
+                , format   = FormatMarkdown
+                , folder   = Nothing
+                , tags     = emptyTagSet
+                , isPinned = False
                 }
             d2 <- mustRight =<< updateDocumentAt storage ownerId docId ts2 UpdateDocumentRequest
-                { title        = title2
-                , body         = DocumentBody "v2 line 1\nv2 line 2\n"
-                , format       = FormatPlainText
-                , folder       = Just folderLatest
-                , tags         = tagsLatest
-                , baseRevision = Nothing
+                { title         = title2
+                , body          = DocumentBody "v2 line 1\nv2 line 2\n"
+                , format        = FormatPlainText
+                , folder        = Just folderLatest
+                , tags          = tagsLatest
+                , isPinned      = Nothing
+                , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
                 }
             r2 <- mustRight (mkRevisionNumber 2)
@@ -404,28 +411,31 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
             -- 複数リビジョンチェーンを持つ文書の完全削除で外部キー制約違反が起きず全行消える
             _ <- mustRight =<< withStorage cfg (\ h -> do
                 _ <- mustRight =<< createDocumentWith h ownerId docCascade ts1 CreateDocumentRequest
-                    { title  = emptyDocumentTitle
-                    , body   = DocumentBody "line 1\n"
-                    , format = FormatMarkdown
-                    , folder = Nothing
-                    , tags   = emptyTagSet
+                    { title    = emptyDocumentTitle
+                    , body     = DocumentBody "line 1\n"
+                    , format   = FormatMarkdown
+                    , folder   = Nothing
+                    , tags     = emptyTagSet
+                    , isPinned = False
                     }
                 _ <- mustRight =<< updateDocumentAt h ownerId docCascade ts2 UpdateDocumentRequest
-                    { title        = emptyDocumentTitle
-                    , body         = DocumentBody "line 1\nline 2\n"
-                    , format       = FormatMarkdown
-                    , folder       = Nothing
-                    , tags         = emptyTagSet
-                    , baseRevision = Nothing
+                    { title         = emptyDocumentTitle
+                    , body          = DocumentBody "line 1\nline 2\n"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
                     }
                 _ <- mustRight =<< updateDocumentAt h ownerId docCascade ts3 UpdateDocumentRequest
-                    { title        = emptyDocumentTitle
-                    , body         = DocumentBody "line 1\nline 2\nline 3\n"
-                    , format       = FormatMarkdown
-                    , folder       = Nothing
-                    , tags         = emptyTagSet
-                    , baseRevision = Nothing
+                    { title         = emptyDocumentTitle
+                    , body          = DocumentBody "line 1\nline 2\nline 3\n"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
                     }
                 _ <- mustRight =<< softDeleteDocumentAt h ownerId docCascade ts3
@@ -444,19 +454,21 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
             -- 改ざん検知テスト: diff が破損していると CorruptedData を返す
             _ <- mustRight =<< withStorage cfg (\ h -> do
                 _ <- mustRight =<< createDocumentWith h ownerId docTamper ts1 CreateDocumentRequest
-                    { title  = emptyDocumentTitle
-                    , body   = DocumentBody "original\n"
-                    , format = FormatMarkdown
-                    , folder = Nothing
-                    , tags   = emptyTagSet
+                    { title    = emptyDocumentTitle
+                    , body     = DocumentBody "original\n"
+                    , format   = FormatMarkdown
+                    , folder   = Nothing
+                    , tags     = emptyTagSet
+                    , isPinned = False
                     }
                 updateDocumentAt h ownerId docTamper ts2 UpdateDocumentRequest
-                    { title        = emptyDocumentTitle
-                    , body         = DocumentBody "modified\n"
-                    , format       = FormatMarkdown
-                    , folder       = Nothing
-                    , tags         = emptyTagSet
-                    , baseRevision = Nothing
+                    { title         = emptyDocumentTitle
+                    , body          = DocumentBody "modified\n"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
                     })
             SQLite.withConnection dbStr $ \ conn ->
@@ -501,18 +513,20 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 zeroHash = Txt.replicate 64 "a"
 
             _ <- mustRight =<< withStorage cfg (\ h -> createDocumentWith h aliceId docAlice ts CreateDocumentRequest
-                { title  = emptyDocumentTitle
-                , body   = DocumentBody ""
-                , format = FormatMarkdown
-                , folder = Nothing
-                , tags   = emptyTagSet
+                { title    = emptyDocumentTitle
+                , body     = DocumentBody ""
+                , format   = FormatMarkdown
+                , folder   = Nothing
+                , tags     = emptyTagSet
+                , isPinned = False
                 })
             _ <- mustRight =<< withStorage cfg (\ h -> createDocumentWith h bobId docBob ts CreateDocumentRequest
-                { title  = emptyDocumentTitle
-                , body   = DocumentBody ""
-                , format = FormatMarkdown
-                , folder = Nothing
-                , tags   = emptyTagSet
+                { title    = emptyDocumentTitle
+                , body     = DocumentBody ""
+                , format   = FormatMarkdown
+                , folder   = Nothing
+                , tags     = emptyTagSet
+                , isPinned = False
                 })
 
             -- 各文書に 1,100 件 (SQLITE_MAX_TRIGGER_DEPTH = 1000 超) の parent_revision_id 連鎖を構築
@@ -578,28 +592,31 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 ts3 = utcAt 2026 11 21 14 10 0
 
             _ <- mustRight =<< withStorage baseCfg (\ h -> createDocumentWith h ownerId docId ts1 CreateDocumentRequest
-                { title  = emptyDocumentTitle
-                , body   = DocumentBody "v1\n"
-                , format = FormatMarkdown
-                , folder = Nothing
-                , tags   = emptyTagSet
+                { title    = emptyDocumentTitle
+                , body     = DocumentBody "v1\n"
+                , format   = FormatMarkdown
+                , folder   = Nothing
+                , tags     = emptyTagSet
+                , isPinned = False
                 })
             _ <- mustRight =<< withStorage baseCfg (\ h -> updateDocumentAt h ownerId docId ts2 UpdateDocumentRequest
-                { title        = emptyDocumentTitle
-                , body         = DocumentBody "v2\n"
-                , format       = FormatMarkdown
-                , folder       = Nothing
-                , tags         = emptyTagSet
-                , baseRevision = Nothing
+                { title         = emptyDocumentTitle
+                , body          = DocumentBody "v2\n"
+                , format        = FormatMarkdown
+                , folder        = Nothing
+                , tags          = emptyTagSet
+                , isPinned      = Nothing
+                , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
                 })
             _ <- mustRight =<< withStorage baseCfg (\ h -> updateDocumentAt h ownerId docId ts3 UpdateDocumentRequest
-                { title        = emptyDocumentTitle
-                , body         = DocumentBody "v3\n"
-                , format       = FormatMarkdown
-                , folder       = Nothing
-                , tags         = emptyTagSet
-                , baseRevision = Nothing
+                { title         = emptyDocumentTitle
+                , body          = DocumentBody "v3\n"
+                , format        = FormatMarkdown
+                , folder        = Nothing
+                , tags          = emptyTagSet
+                , isPinned      = Nothing
+                , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
                 })
 
@@ -661,11 +678,12 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
             ownerId <- mustRight =<< withStorage baseCfg (\ h -> Right <$> seedUser h "user-cp" "cp_user")
             docId <- mustRight (mkDocumentId "doc-checkpoint")
             _ <- mustRight =<< withStorage baseCfg (\ h -> createDocumentWith h ownerId docId (utcAt 2026 11 22 0 0 0) CreateDocumentRequest
-                { title  = emptyDocumentTitle
-                , body   = DocumentBody "rev-1\n"
-                , format = FormatMarkdown
-                , folder = Nothing
-                , tags   = emptyTagSet
+                { title    = emptyDocumentTitle
+                , body     = DocumentBody "rev-1\n"
+                , format   = FormatMarkdown
+                , folder   = Nothing
+                , tags     = emptyTagSet
+                , isPinned = False
                 })
             -- Update 24 times -> revisions r2..r25 (checkpoint saved at r20)
             mapM_
@@ -673,12 +691,13 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                     let nextBody :: DocumentBody
                         nextBody = DocumentBody ("rev-" <> Txt.pack (show revNum) <> "\n")
                     _ <- mustRight =<< withStorage baseCfg (\ h -> updateDocumentAt h ownerId docId (utcAt 2026 11 22 0 0 revNum) UpdateDocumentRequest
-                        { title        = emptyDocumentTitle
-                        , body         = nextBody
-                        , format       = FormatMarkdown
-                        , folder       = Nothing
-                        , tags         = emptyTagSet
-                        , baseRevision = Nothing
+                        { title         = emptyDocumentTitle
+                        , body          = nextBody
+                        , format        = FormatMarkdown
+                        , folder        = Nothing
+                        , tags          = emptyTagSet
+                        , isPinned      = Nothing
+                        , baseRevision  = Nothing
                         , baseUpdatedAt = Nothing
                         })
                     pure ()
@@ -740,11 +759,12 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 bodyB :: Text
                 bodyB = Txt.unlines (map (\ i -> "beta-line-" <> Txt.pack (show i) <> "-" <> Txt.replicate 50 "B") [1 .. 1100 :: Int])
             _ <- mustRight =<< withStorage baseCfg (\ h -> createDocumentWith h ownerId docId (utcAt 2026 11 22 1 0 0) CreateDocumentRequest
-                { title  = emptyDocumentTitle
-                , body   = DocumentBody bodyA
-                , format = FormatMarkdown
-                , folder = Nothing
-                , tags   = emptyTagSet
+                { title    = emptyDocumentTitle
+                , body     = DocumentBody bodyA
+                , format   = FormatMarkdown
+                , folder   = Nothing
+                , tags     = emptyTagSet
+                , isPinned = False
                 })
             -- Replacing 70+ KiB bodyA with 70+ KiB bodyB produces ~140 KiB diff (>64 KiB & >body) -> forces checkpoint at r2!
             _ <- mustRight =<< withStorage baseCfg (\ h -> updateDocumentAt h ownerId docId (utcAt 2026 11 22 1 0 1) UpdateDocumentRequest
@@ -753,6 +773,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , format        = FormatMarkdown
                 , folder        = Nothing
                 , tags          = emptyTagSet
+                , isPinned      = Nothing
                 , baseRevision  = Nothing
                 , baseUpdatedAt = Nothing
                 })
@@ -769,11 +790,12 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
             -- Simulate legacy DB with huge chained diffs > 32 MiB and verify RewindMemoryLimitExceeded guard triggers
             docLegacy <- mustRight (mkDocumentId "doc-m32-rewind-cap")
             _ <- mustRight =<< withStorage baseCfg (\ h -> createDocumentWith h ownerId docLegacy (utcAt 2026 11 22 2 0 0) CreateDocumentRequest
-                { title  = emptyDocumentTitle
-                , body   = DocumentBody "v1\n"
-                , format = FormatMarkdown
-                , folder = Nothing
-                , tags   = emptyTagSet
+                { title    = emptyDocumentTitle
+                , body     = DocumentBody "v1\n"
+                , format   = FormatMarkdown
+                , folder   = Nothing
+                , tags     = emptyTagSet
+                , isPinned = False
                 })
             mapM_ (\ revNum -> do
                 _ <- mustRight =<< withStorage baseCfg (\ h -> updateDocumentAt h ownerId docLegacy (utcAt 2026 11 22 2 0 revNum) UpdateDocumentRequest
@@ -782,6 +804,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                     , format        = FormatMarkdown
                     , folder        = Nothing
                     , tags          = emptyTagSet
+                    , isPinned      = Nothing
                     , baseRevision  = Nothing
                     , baseUpdatedAt = Nothing
                     })
