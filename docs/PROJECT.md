@@ -25,7 +25,7 @@ M0〜M56 完了済み。現在は **M57: GitHub Actions CI ワークフロー整
 
 **M57: GitHub Actions CI ワークフロー整備と自動検証パイプライン構築**
 
-- [ ] Phase 1: `.github/workflows/ci.yml` の構築（Native / JS / Wasm＋サイズ監視 / Live API＋Playwright E2E / デプロイバンドル＋`setup.sh --dry-run`）と構文・ローカル互換検証
+- [x] Phase 1: `.github/workflows/ci.yml` の構築（Native / JS / Wasm＋サイズ監視 / Live API＋Playwright E2E / デプロイバンドル＋`setup.sh --dry-run`）と構文・ローカル互換検証
 - [ ] Phase 2: `docs/DEV.md`・`docs/project/backlog.md`・`docs/project/history/M57.md`・`docs/PROJECT.md` の同期更新と完了アーカイブ
 
 ※ 先送り課題は [project/backlog.md](./project/backlog.md)、完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md) を参照。

@@ -1,0 +1,614 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  # Pinned tool versions and SHA-256 checksums kept in sync with docker/Dockerfile
+  STACK_VERSION: "3.11.1"
+  STACK_SHA256_X86_64: "1fda71e657cd8d355625cc66b61b352699279dfee2664c014a392163bd19a952"
+  HLINT_VERSION: "3.8"
+  HLINT_SHA256_X86_64: "882363872064c70801858b4e9fa17468531fc30b91ed5b8d260eb48fc90b3e61"
+  NODE_VERSION: "20.20.2"
+  PNPM_VERSION: "12.21.0"
+  PNPM_SHA256_X64: "84c4773bcf4a217f4083cd7b2a91e4cee6103cf42426c1282ef37d308f55a410"
+  GHC_WASM_FLAVOUR: "9.12"
+  GHC_WASM_META_COMMIT: "4c5d059d1c5a00240a818704406ff79c003cdab2"
+  GHC_WASM_META_BOOTSTRAP_SHA256: "99adcc6980fc4d685319bfd2a218afa74f0624c611ff636ab79ca6b97edcbc97"
+  # Wasm regression thresholds (current M56 baseline: ~12.94 MiB / 13,250.0 KiB wasm-opt -Oz, ~1.88 MiB / 1,922.2 KiB Brotli)
+  WASM_RAW_MAX_BYTES: "16777216"
+  WASM_BR_MAX_BYTES: "2621440"
+
+jobs:
+  js-unit-tests:
+    name: Client JS Unit Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install pinned standalone pnpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${HOME}/.local/opt/pnpm" "${HOME}/.local/bin"
+          tarball="pnpm-linux-x64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/pnpm/pnpm/releases/download/v${PNPM_VERSION}/${tarball}" \
+            -o "${RUNNER_TEMP}/${tarball}"
+          echo "${PNPM_SHA256_X64}  ${RUNNER_TEMP}/${tarball}" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/${tarball}" -C "${HOME}/.local/opt/pnpm"
+          rm -f "${RUNNER_TEMP}/${tarball}"
+          ln -sf "${HOME}/.local/opt/pnpm/pnpm" "${HOME}/.local/bin/pnpm"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.local/bin/pnpm" --version
+
+      - name: Cache pnpm store
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.pnpm-store
+          key: pnpm-store-${{ runner.os }}-${{ env.PNPM_VERSION }}-${{ hashFiles('src/client/web/pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-${{ runner.os }}-${{ env.PNPM_VERSION }}-
+
+      - name: Install web dependencies and run JS unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export pnpm_config_store_dir="${HOME}/.pnpm-store"
+          pnpm --dir src/client/web install --frozen-lockfile --prefer-offline
+          pnpm --dir src/client/web test
+
+  native-check:
+    name: Native Haskell Build, Test, HLint & Server Binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js (for scripts/test.sh JS unit test phase)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install native system dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libffi-dev \
+            libgmp-dev \
+            libncurses-dev \
+            libsqlite3-dev \
+            pkg-config \
+            zlib1g-dev
+
+      - name: Cache pinned Stack and HLint binaries
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.local/bin/stack
+            ~/.local/bin/hlint
+            ~/.local/opt/hlint
+          key: native-tools-${{ runner.os }}-stack-${{ env.STACK_VERSION }}-hlint-${{ env.HLINT_VERSION }}
+
+      - name: Install pinned Stack and HLint (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${HOME}/.local/bin" "${HOME}/.local/opt/hlint"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          if [ ! -x "${HOME}/.local/bin/stack" ]; then
+            stack_tar="stack-${STACK_VERSION}-linux-x86_64.tar.gz"
+            curl --proto '=https' --tlsv1.2 -fsSL \
+              "https://github.com/commercialhaskell/stack/releases/download/v${STACK_VERSION}/${stack_tar}" \
+              -o "${RUNNER_TEMP}/${stack_tar}"
+            echo "${STACK_SHA256_X86_64}  ${RUNNER_TEMP}/${stack_tar}" | sha256sum -c -
+            tar -xzf "${RUNNER_TEMP}/${stack_tar}" -C "${RUNNER_TEMP}"
+            install -m 0755 "${RUNNER_TEMP}/stack-${STACK_VERSION}-linux-x86_64/stack" "${HOME}/.local/bin/stack"
+            rm -rf "${RUNNER_TEMP}/${stack_tar}" "${RUNNER_TEMP}/stack-${STACK_VERSION}-linux-x86_64"
+          fi
+          if [ ! -x "${HOME}/.local/bin/hlint" ]; then
+            hlint_tar="hlint-${HLINT_VERSION}-x86_64-linux.tar.gz"
+            curl --proto '=https' --tlsv1.2 -fsSL \
+              "https://github.com/ndmitchell/hlint/releases/download/v${HLINT_VERSION}/${hlint_tar}" \
+              -o "${RUNNER_TEMP}/${hlint_tar}"
+            echo "${HLINT_SHA256_X86_64}  ${RUNNER_TEMP}/${hlint_tar}" | sha256sum -c -
+            tar -xzf "${RUNNER_TEMP}/${hlint_tar}" --strip-components=1 -C "${HOME}/.local/opt/hlint"
+            rm -f "${RUNNER_TEMP}/${hlint_tar}"
+            cat > "${HOME}/.local/bin/hlint" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          export hlint_datadir="${HOME}/.local/opt/hlint/data"
+          exec "${HOME}/.local/opt/hlint/hlint" "$@"
+          EOF
+            chmod 0755 "${HOME}/.local/opt/hlint/hlint" "${HOME}/.local/bin/hlint"
+          fi
+          "${HOME}/.local/bin/stack" --version
+          "${HOME}/.local/bin/hlint" --version
+
+      - name: Cache Stack root
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.stack
+          key: stack-root-${{ runner.os }}-${{ env.STACK_VERSION }}-${{ hashFiles('stack.yaml', 'stack.yaml.lock') }}-${{ hashFiles('src/**/*.cabal') }}
+          restore-keys: |
+            stack-root-${{ runner.os }}-${{ env.STACK_VERSION }}-${{ hashFiles('stack.yaml', 'stack.yaml.lock') }}-
+            stack-root-${{ runner.os }}-${{ env.STACK_VERSION }}-
+
+      - name: Cache Stack build work directories
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .stack-work
+            src/*/.stack-work
+            .stack-work-release
+            src/*/.stack-work-release
+          key: stack-work-${{ runner.os }}-${{ hashFiles('stack.yaml', 'stack.yaml.lock', 'src/**/*.cabal') }}-${{ hashFiles('src/**/*.hs') }}
+          restore-keys: |
+            stack-work-${{ runner.os }}-${{ hashFiles('stack.yaml', 'stack.yaml.lock', 'src/**/*.cabal') }}-
+            stack-work-${{ runner.os }}-
+
+      - name: Build native Haskell packages (SKIP_WASM=1)
+        shell: bash
+        env:
+          USE_DOCKER: "0"
+          SKIP_WASM: "1"
+        run: scripts/build.sh
+
+      - name: Run Haskell and JS unit test suites
+        shell: bash
+        env:
+          USE_DOCKER: "0"
+        run: scripts/test.sh
+
+      - name: Run HLint static analysis
+        shell: bash
+        env:
+          USE_DOCKER: "0"
+        run: scripts/lint.sh
+
+      - name: Stage Warp server binary and build deployable CGI/Admin binaries
+        shell: bash
+        env:
+          USE_DOCKER: "0"
+        run: |
+          set -euo pipefail
+          install_root="$(stack path --local-install-root)"
+          mkdir -p dist/warp-ci
+          install -m 0755 "${install_root}/bin/tamatsuzura-server" dist/warp-ci/tamatsuzura-server
+          STACK_WORK=.stack-work-release scripts/build-server.sh
+
+      - name: Upload CGI and Admin server binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cgi-server-bins
+          path: |
+            dist/server/tamatsuzura-cgi
+            dist/server/tamatsuzura-admin
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload Warp server binary for E2E job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: warp-server-bin
+          path: dist/warp-ci/tamatsuzura-server
+          if-no-files-found: error
+          retention-days: 3
+
+  wasm-client:
+    name: Wasm Client Build, Optimization & Size Guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install Wasm toolchain prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf \
+            automake \
+            jq \
+            libffi-dev \
+            libgmp-dev \
+            libncurses-dev \
+            zstd
+
+      - name: Install pinned standalone pnpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${HOME}/.local/opt/pnpm" "${HOME}/.local/bin"
+          tarball="pnpm-linux-x64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/pnpm/pnpm/releases/download/v${PNPM_VERSION}/${tarball}" \
+            -o "${RUNNER_TEMP}/${tarball}"
+          echo "${PNPM_SHA256_X64}  ${RUNNER_TEMP}/${tarball}" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/${tarball}" -C "${HOME}/.local/opt/pnpm"
+          rm -f "${RUNNER_TEMP}/${tarball}"
+          ln -sf "${HOME}/.local/opt/pnpm/pnpm" "${HOME}/.local/bin/pnpm"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.local/bin/pnpm" --version
+
+      - name: Cache pnpm store
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.pnpm-store
+          key: pnpm-store-${{ runner.os }}-${{ env.PNPM_VERSION }}-${{ hashFiles('src/client/web/pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-${{ runner.os }}-${{ env.PNPM_VERSION }}-
+
+      - name: Cache GHC Wasm toolchain and Cabal store
+        id: ghc-wasm-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.ghc-wasm
+          key: ghc-wasm-${{ runner.os }}-${{ env.GHC_WASM_FLAVOUR }}-${{ env.GHC_WASM_META_COMMIT }}-${{ hashFiles('cabal.project.wasm', 'src/common/*.cabal', 'src/extension-api/*.cabal', 'src/extensions/*.cabal', 'src/client/*.cabal') }}
+          restore-keys: |
+            ghc-wasm-${{ runner.os }}-${{ env.GHC_WASM_FLAVOUR }}-${{ env.GHC_WASM_META_COMMIT }}-
+
+      - name: Install GHC Wasm toolchain (pinned commit + SHA-256 verified)
+        shell: bash
+        env:
+          GHC_WASM_CACHE_HIT: ${{ steps.ghc-wasm-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "${HOME}/.ghc-wasm/env" ]; then
+            export FLAVOUR="${GHC_WASM_FLAVOUR}"
+            curl --proto '=https' --tlsv1.2 -fsSL \
+              "https://gitlab.haskell.org/haskell-wasm/ghc-wasm-meta/-/raw/${GHC_WASM_META_COMMIT}/bootstrap.sh" \
+              -o "${RUNNER_TEMP}/ghc-wasm-bootstrap.sh"
+            echo "${GHC_WASM_META_BOOTSTRAP_SHA256}  ${RUNNER_TEMP}/ghc-wasm-bootstrap.sh" | sha256sum -c -
+            sh "${RUNNER_TEMP}/ghc-wasm-bootstrap.sh"
+            rm -f "${RUNNER_TEMP}/ghc-wasm-bootstrap.sh"
+          fi
+          set +u
+          # shellcheck source=/dev/null
+          . "${HOME}/.ghc-wasm/env"
+          set -u
+          if [ "${GHC_WASM_CACHE_HIT}" != "true" ]; then
+            wasm32-wasi-cabal update
+          fi
+          wasm32-wasi-ghc --version
+          wasm32-wasi-cabal --version
+          wasm-opt --version
+
+      - name: Cache Wasm dist-newstyle build artifacts
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: dist-newstyle
+          key: wasm-dist-${{ runner.os }}-${{ env.GHC_WASM_META_COMMIT }}-${{ hashFiles('cabal.project.wasm', 'src/common/*.cabal', 'src/extension-api/*.cabal', 'src/extensions/*.cabal', 'src/client/*.cabal') }}-${{ hashFiles('src/common/**/*.hs', 'src/extension-api/**/*.hs', 'src/extensions/**/*.hs', 'src/client/**/*.hs') }}
+          restore-keys: |
+            wasm-dist-${{ runner.os }}-${{ env.GHC_WASM_META_COMMIT }}-${{ hashFiles('cabal.project.wasm', 'src/common/*.cabal', 'src/extension-api/*.cabal', 'src/extensions/*.cabal', 'src/client/*.cabal') }}-
+            wasm-dist-${{ runner.os }}-${{ env.GHC_WASM_META_COMMIT }}-
+
+      - name: Build production Wasm client (wasm-opt -Oz, precompress, import/export check)
+        shell: bash
+        env:
+          USE_DOCKER: "0"
+          WASM_OPT: "1"
+        run: |
+          set -euo pipefail
+          export pnpm_config_store_dir="${HOME}/.pnpm-store"
+          scripts/build-client.sh
+
+      - name: Publish Wasm asset size summary and enforce regression guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          wasm_files=(dist/web/tamatsuzura-client.*.wasm)
+          if [ "${#wasm_files[@]}" -ne 1 ]; then
+            echo "Error: Expected exactly 1 hashed Wasm binary in dist/web, found ${#wasm_files[@]}" >&2
+            exit 1
+          fi
+          wasm_file="${wasm_files[0]}"
+          wasm_raw="$(wc -c < "${wasm_file}" | tr -d ' ')"
+          wasm_gz="$(wc -c < "${wasm_file}.gz" | tr -d ' ')"
+          wasm_br="$(wc -c < "${wasm_file}.br" | tr -d ' ')"
+
+          fmt_kib() {
+            LC_ALL=C awk -v b="$1" 'BEGIN { printf "%.1f KiB", b / 1024 }'
+          }
+
+          {
+            echo "## Wasm Client Asset Size Summary"
+            echo ""
+            echo "| Asset | Raw | Gzip (9) | Brotli (11) |"
+            echo "| --- | ---: | ---: | ---: |"
+            total_raw=0
+            total_gz=0
+            total_br=0
+            for br_file in dist/web/*.br dist/web/icons/*.br; do
+              raw_file="${br_file%.br}"
+              gz_file="${raw_file}.gz"
+              [ -f "${raw_file}" ] || continue
+              r="$(wc -c < "${raw_file}" | tr -d ' ')"
+              b="$(wc -c < "${br_file}" | tr -d ' ')"
+              total_raw=$((total_raw + r))
+              total_br=$((total_br + b))
+              if [ -f "${gz_file}" ]; then
+                g="$(wc -c < "${gz_file}" | tr -d ' ')"
+                total_gz=$((total_gz + g))
+                gz_cell="$(fmt_kib "${g}")"
+              else
+                gz_cell="-"
+              fi
+              rel="${raw_file#dist/web/}"
+              printf '| `%s` | %s | %s | %s |\n' \
+                "${rel}" \
+                "$(fmt_kib "${r}")" \
+                "${gz_cell}" \
+                "$(fmt_kib "${b}")"
+            done
+            printf '| **TOTAL** | **%s** | **%s** | **%s** |\n' \
+              "$(fmt_kib "${total_raw}")" \
+              "$(fmt_kib "${total_gz}")" \
+              "$(fmt_kib "${total_br}")"
+            echo ""
+            echo "- Wasm raw threshold: ${wasm_raw} / ${WASM_RAW_MAX_BYTES} bytes"
+            echo "- Wasm Brotli threshold: ${wasm_br} / ${WASM_BR_MAX_BYTES} bytes"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          echo "Wasm size check: raw=${wasm_raw} B (limit ${WASM_RAW_MAX_BYTES} B), gz=${wasm_gz} B, br=${wasm_br} B (limit ${WASM_BR_MAX_BYTES} B)"
+          if [ "${wasm_raw}" -gt "${WASM_RAW_MAX_BYTES}" ]; then
+            echo "Error: Wasm raw size (${wasm_raw} B) exceeded limit (${WASM_RAW_MAX_BYTES} B)" >&2
+            exit 1
+          fi
+          if [ "${wasm_br}" -gt "${WASM_BR_MAX_BYTES}" ]; then
+            echo "Error: Wasm Brotli size (${wasm_br} B) exceeded limit (${WASM_BR_MAX_BYTES} B)" >&2
+            exit 1
+          fi
+
+      - name: Upload dist/web bundle artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-web
+          path: dist/web
+          if-no-files-found: error
+          retention-days: 3
+
+  live-api-and-e2e:
+    name: Live API & Playwright Browser E2E
+    runs-on: ubuntu-24.04
+    needs:
+      - native-check
+      - wasm-client
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Download Warp server binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: warp-server-bin
+          path: dist/warp-ci
+
+      - name: Download dist/web bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-web
+          path: dist/web
+
+      - name: Restore executable permission on Warp binary
+        shell: bash
+        run: chmod 0755 dist/warp-ci/tamatsuzura-server
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('e2e/package.json') }}
+
+      - name: Install Playwright test dependencies and Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd e2e
+            npm install --no-audit --no-fund --no-package-lock
+            ./node_modules/.bin/playwright install --with-deps chromium
+          )
+
+      - name: Run Live API test suite against local Warp server (fresh SQLite DB)
+        shell: bash
+        run: |
+          set -euo pipefail
+          db_path="${RUNNER_TEMP}/tt-ci-live-api.sqlite3"
+          server_log="${RUNNER_TEMP}/warp-live-api.log"
+          rm -f "${db_path}" "${db_path}-wal" "${db_path}-shm"
+          TAMATSUZURA_COOKIE_SECURE=never \
+            dist/warp-ci/tamatsuzura-server \
+              --host 127.0.0.1 \
+              --port 18570 \
+              --db-path "${db_path}" \
+              --static-dir dist/web \
+              >"${server_log}" 2>&1 &
+          server_pid=$!
+          cleanup() {
+            local rc=$?
+            kill "${server_pid}" 2>/dev/null || true
+            wait "${server_pid}" 2>/dev/null || true
+            if [ "${rc}" -ne 0 ] && [ -f "${server_log}" ]; then
+              echo "::group::Warp server log (live-api failure)"
+              tail -n 60 "${server_log}" || true
+              echo "::endgroup::"
+            fi
+            rm -f "${db_path}" "${db_path}-wal" "${db_path}-shm"
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 30); do
+            if ! kill -0 "${server_pid}" 2>/dev/null; then
+              echo "Error: Warp server exited prematurely before becoming healthy." >&2
+              exit 1
+            fi
+            if curl -fsS http://127.0.0.1:18570/api/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:18570/api/health >/dev/null
+          scripts/test-live-api.sh http://127.0.0.1:18570
+
+      - name: Run Playwright E2E test suite against local Warp server (fresh SQLite DB)
+        shell: bash
+        env:
+          USE_DOCKER: "0"
+        run: |
+          set -euo pipefail
+          db_path="${RUNNER_TEMP}/tt-ci-e2e.sqlite3"
+          server_log="${RUNNER_TEMP}/warp-e2e.log"
+          rm -f "${db_path}" "${db_path}-wal" "${db_path}-shm"
+          TAMATSUZURA_COOKIE_SECURE=never \
+            dist/warp-ci/tamatsuzura-server \
+              --host 127.0.0.1 \
+              --port 18570 \
+              --db-path "${db_path}" \
+              --static-dir dist/web \
+              >"${server_log}" 2>&1 &
+          server_pid=$!
+          cleanup() {
+            local rc=$?
+            kill "${server_pid}" 2>/dev/null || true
+            wait "${server_pid}" 2>/dev/null || true
+            if [ "${rc}" -ne 0 ] && [ -f "${server_log}" ]; then
+              echo "::group::Warp server log (e2e failure)"
+              tail -n 60 "${server_log}" || true
+              echo "::endgroup::"
+            fi
+            rm -f "${db_path}" "${db_path}-wal" "${db_path}-shm"
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 30); do
+            if ! kill -0 "${server_pid}" 2>/dev/null; then
+              echo "Error: Warp server exited prematurely before becoming healthy." >&2
+              exit 1
+            fi
+            if curl -fsS http://127.0.0.1:18570/api/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:18570/api/health >/dev/null
+          scripts/test-live-e2e.sh http://127.0.0.1:18570
+
+      - name: Upload Playwright failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: playwright-failure-artifacts
+          path: |
+            e2e/test-results
+            e2e/playwright-report
+          if-no-files-found: ignore
+          retention-days: 7
+
+  deploy-bundle:
+    name: Deploy Bundle Packaging & setup.sh --dry-run
+    runs-on: ubuntu-24.04
+    needs:
+      - native-check
+      - wasm-client
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+
+      - name: Download CGI and Admin server binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: cgi-server-bins
+          path: dist/server
+
+      - name: Download dist/web bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-web
+          path: dist/web
+
+      - name: Restore executable permissions and package deploy tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod 0755 dist/server/tamatsuzura-cgi dist/server/tamatsuzura-admin
+          scripts/package-deploy.sh
+
+      - name: Extract deploy bundle and validate setup.sh --dry-run (subdir and root)
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage_root="${RUNNER_TEMP}/tt-deploy-dryrun"
+          rm -rf "${stage_root}"
+          mkdir -p "${stage_root}"
+          trap 'rm -rf "${stage_root}"' EXIT
+          tar -xzf dist/tamatsuzura-deploy.tar.gz -C "${stage_root}"
+          if [ -e "${stage_root}/deploy/deploy.conf" ]; then
+            echo "Error: deploy.conf must not be bundled in CI deploy tarball." >&2
+            exit 1
+          fi
+
+          # 1. Subdirectory deployment dry-run (default PUBLIC_URL_PATH="/editor")
+          cp "${stage_root}/deploy/deploy.conf.example" "${stage_root}/deploy/deploy.conf"
+          chmod 0600 "${stage_root}/deploy/deploy.conf"
+          sed -i \
+            -e "s|^INTERNAL_DIR=.*|INTERNAL_DIR=\"${stage_root}/internal\"|" \
+            -e "s|^PUBLIC_DIR=.*|PUBLIC_DIR=\"${stage_root}/public_html/editor\"|" \
+            "${stage_root}/deploy/deploy.conf"
+          (cd "${stage_root}/deploy" && ./setup.sh --dry-run)
+
+          # 2. Origin-root deployment dry-run (PUBLIC_URL_PATH="")
+          cp "${stage_root}/deploy/deploy.conf.example" "${stage_root}/deploy/deploy.conf"
+          chmod 0600 "${stage_root}/deploy/deploy.conf"
+          sed -i \
+            -e "s|^INTERNAL_DIR=.*|INTERNAL_DIR=\"${stage_root}/internal-root\"|" \
+            -e "s|^PUBLIC_DIR=.*|PUBLIC_DIR=\"${stage_root}/public_html/root\"|" \
+            -e 's|^PUBLIC_URL_PATH=.*|PUBLIC_URL_PATH=""|' \
+            "${stage_root}/deploy/deploy.conf"
+          (cd "${stage_root}/deploy" && ./setup.sh --dry-run)
