@@ -779,6 +779,31 @@ def _run_authenticated_steps(
         expect(cmp_data["title_changed"] is True, "expected title_changed=True between r1 and r3")
         expect("-共通の2行目" in cmp_data["body_diff"] and "+第3版の2行目" in cmp_data["body_diff"], "compare body_diff mismatch")
 
+        # M53: optional context query parameter (0..50) and 400 validation
+        cmp_ctx0 = alice.request("GET", f"/api/documents/{doc_id}/revisions/compare?from=1&to=3&context=0")
+        expect_status(cmp_ctx0, 200, "GET revisions compare context=0")
+        ctx0_diff = cmp_ctx0.json()["body_diff"]
+        expect("-共通の2行目" in ctx0_diff and "+第3版の2行目" in ctx0_diff, "context=0 diff missing changed lines")
+        expect("\n " not in ctx0_diff, f"context=0 diff should not include unchanged context lines: {ctx0_diff!r}")
+        expect("\n " in cmp_data["body_diff"], f"default context=3 diff should include unchanged context lines: {cmp_data['body_diff']!r}")
+
+        cmp_ctx10 = alice.request("GET", f"/api/documents/{doc_id}/revisions/compare?from=1&to=3&context=10")
+        expect_status(cmp_ctx10, 200, "GET revisions compare context=10")
+        ctx10_diff = cmp_ctx10.json()["body_diff"]
+        expect("-共通の2行目" in ctx10_diff and "+第3版の2行目" in ctx10_diff, "context=10 diff missing changed lines")
+        expect("\n " in ctx10_diff, f"context=10 diff should include unchanged context lines: {ctx10_diff!r}")
+
+        cmp_ctx50 = alice.request("GET", f"/api/documents/{doc_id}/revisions/compare?from=1&to=3&context=50")
+        expect_status(cmp_ctx50, 200, "GET revisions compare context=50")
+
+        cmp_ctx_neg = alice.request("GET", f"/api/documents/{doc_id}/revisions/compare?from=1&to=3&context=-1")
+        expect_status(cmp_ctx_neg, 400, "GET revisions compare context=-1")
+        expect(cmp_ctx_neg.json().get("field") == "context", f"expected field=context, got {cmp_ctx_neg.json()}")
+
+        cmp_ctx_over = alice.request("GET", f"/api/documents/{doc_id}/revisions/compare?from=1&to=3&context=51")
+        expect_status(cmp_ctx_over, 400, "GET revisions compare context=51")
+        expect(cmp_ctx_over.json().get("field") == "context", f"expected field=context, got {cmp_ctx_over.json()}")
+
         rest = alice.request(
             "POST",
             f"/api/documents/{doc_id}/revisions/2/restore",
@@ -792,7 +817,7 @@ def _run_authenticated_steps(
         expect("第2版の2行目" in rest_doc["body"], "restored body mismatch")
         return "r1->r3, compare, restore->r4, 409 locks ok"
 
-    run_step(ctx, "Revisions, 2-way compare, rollback & optimistic locks (MT-6/MT-10/MT-20)", test_revisions_and_optimistic_lock)
+    run_step(ctx, "Revisions, 2-way compare, rollback & optimistic locks (MT-6/MT-10/MT-20/MT-67)", test_revisions_and_optimistic_lock)
 
     # 4b. M51 Pinning, unfoldered filter, and status-aware folder counts (MT-65)
     def test_m51_pin_folders_unfoldered() -> str:
