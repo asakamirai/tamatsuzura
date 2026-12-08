@@ -13,6 +13,7 @@ import qualified Data.Aeson                           as Aeson
 import           Data.ByteString                      (ByteString)
 import qualified Data.ByteString                      as BS
 import qualified Data.ByteString.Lazy                 as LazyBS
+import qualified Data.Char                            as Char
 import           Data.IORef                           (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict                      as Map
 import           Data.Maybe                           (fromMaybe, isJust, isNothing)
@@ -225,6 +226,28 @@ import           TamaTsuzura.Client.App
     , validateEditorDraft
     , validateLoginForm
     , validateRegisterForm
+    )
+import           TamaTsuzura.Client.BackupZip
+    ( BackupDocumentEntry(..)
+    , BackupEntryError(..)
+    , BackupEntryIssue(..)
+    , BackupParseError(..)
+    , BackupRestoreConflictPolicy(..)
+    , BackupRestorePlan(..)
+    , ParsedBackupBundle(..)
+    , ZipEntrySpec(..)
+    , backupEntryToCreateRequest
+    , buildZipEntryPath
+    , buildZipExportFileName
+    , collectZipDirectoryPaths
+    , maxBackupDocumentCount
+    , maxBackupFileBytes
+    , parseBackupBundleJson
+    , planBackupRestore
+    , prepareZipEntry
+    , renderDocumentWithFrontmatter
+    , renderYamlDoubleQuoted
+    , sanitizeZipSegment
     )
 import           TamaTsuzura.Client.DraftStorage
     ( DraftStorage(..)
@@ -615,10 +638,12 @@ import           TamaTsuzura.Common.Document
     , DocumentFormat(..)
     , DocumentId
     , DocumentSummary(..)
+    , DocumentTitle
     , FolderPath
     , RevisionNumber
     , Tag
     , TagSet
+    , emptyDocumentBody
     , emptyDocumentTitle
     , emptyTagSet
     , initialRevisionNumber
@@ -17352,6 +17377,335 @@ spec = do
                 purePinned = applyDocumentPinned jaMessages docA.id (Right pinnedSummaryA) stInitial
             fmap (.isPinned) purePinned.selectedDocument `shouldBe` Just True
 
+    describe "M52 Phase 1: Backup Restore Parser, ZIP Path Sanitizer & YAML Frontmatter" $ do
+        it "roundtrips buildBulkExportSpec through parseBackupBundleJson preserving folder, tags, format, body, and is_pinned" $ do
+            fpNovel <- expectRight (mkFolderPath "小説/第一章")
+            tagsA <- expectRight (mkTagSetFromTexts ["長編", "下書き"])
+            titleA <- expectRight (mkDocumentTitle "プロローグ")
+            titleB <- expectRight (mkDocumentTitle "設定メモ")
+            docBaseA <- mkSampleDocument "doc-m52-a" "プロローグ"
+            docBaseB <- mkSampleDocument "doc-m52-b" "設定メモ"
+            let docA :: Document
+                docA = Document
+                    { id        = docBaseA.id
+                    , title     = titleA
+                    , body      = DocumentBody "# 第一章\n|漢字《かんじ》と《《傍点》》。\n"
+                    , format    = FormatMarkdown
+                    , folder    = Just fpNovel
+                    , tags      = tagsA
+                    , isPinned  = True
+                    , revision  = docBaseA.revision
+                    , createdAt = docBaseA.createdAt
+                    , updatedAt = docBaseA.updatedAt
+                    , deletedAt = docBaseA.deletedAt
+                    }
+                docB :: Document
+                docB = Document
+                    { id        = docBaseB.id
+                    , title     = titleB
+                    , body      = DocumentBody "プレーン本文\n2行目"
+                    , format    = FormatPlainText
+                    , folder    = Nothing
+                    , tags      = emptyTagSet
+                    , isPinned  = False
+                    , revision  = docBaseB.revision
+                    , createdAt = docBaseB.createdAt
+                    , updatedAt = docBaseB.updatedAt
+                    , deletedAt = docBaseB.deletedAt
+                    }
+                exported :: ExportSpec
+                exported = buildBulkExportSpec sampleUtcTime [docA, docB]
+            bundle <- expectRight (parseBackupBundleJson ("\xFEFF" <> exported.content))
+            bundle.version `shouldBe` 1
+            bundle.exportedAt `shouldBe` Just sampleUtcTime
+            bundle.totalCount `shouldBe` 2
+            bundle.entryIssues `shouldBe` []
+            length bundle.validEntries `shouldBe` 2
+            let reqs :: [CreateDocumentRequest]
+                reqs = map backupEntryToCreateRequest bundle.validEntries
+            reqs `shouldBe`
+                [ CreateDocumentRequest
+                    { title    = docA.title
+                    , body     = docA.body
+                    , format   = FormatMarkdown
+                    , folder   = Just fpNovel
+                    , tags     = tagsA
+                    , isPinned = True
+                    }
+                , CreateDocumentRequest
+                    { title    = docB.title
+                    , body     = docB.body
+                    , format   = FormatPlainText
+                    , folder   = Nothing
+                    , tags     = emptyTagSet
+                    , isPinned = False
+                    }
+                ]
+
+        it "accepts pre-M51 backup JSON omitting is_pinned and collects per-entry validation issues without discarding valid entries" $ do
+            let tooManyTagsJson :: Text
+                tooManyTagsJson = "[" <> Txt.intercalate "," (map (\ i -> "\"t" <> Txt.pack (show i) <> "\"") [1 :: Int .. 51]) <> "]"
+                rawJson :: Text
+                rawJson = Txt.concat
+                    [ "{\"version\":1,\"documents\":["
+                    , "{\"id\":\"legacy-1\",\"title\":\"旧バックアップ\",\"body\":\"本文\",\"format\":\"markdown\",\"folder\":\"work\",\"tags\":[\"memo\"]},"
+                    , "\"not-an-object\","
+                    , "{\"title\":\"制御\\n文字\",\"body\":\"x\",\"format\":\"markdown\"},"
+                    , "{\"title\":\"未知形式\",\"body\":\"x\",\"format\":\"rst\"},"
+                    , "{\"title\":\"不正フォルダ\",\"body\":\"x\",\"format\":\"markdown\",\"folder\":\"../escape\"},"
+                    , "{\"title\":\"ピン型不正\",\"body\":\"x\",\"format\":\"markdown\",\"is_pinned\":\"yes\"},"
+                    , "{\"body\":\"no-title\",\"format\":\"markdown\"},"
+                    , "{\"title\":\"本文欠落\",\"format\":\"markdown\"},"
+                    , "{\"title\":\"形式欠落\",\"body\":\"x\"},"
+                    , "{\"title\":\"空フォルダ\",\"body\":\"x\",\"format\":\"markdown\",\"folder\":\"\"},"
+                    , "{\"title\":\"タグ超過\",\"body\":\"x\",\"format\":\"markdown\",\"tags\":" <> tooManyTagsJson <> "},"
+                    , "{\"title\":\"タグ型不正\",\"body\":\"x\",\"format\":\"markdown\",\"tags\":[123]},"
+                    , "{\"title\":\"タグ配列外\",\"body\":\"x\",\"format\":\"markdown\",\"tags\":\"not-array\"},"
+                    , "{\"title\":\"NULL許容\",\"body\":\"ok\",\"format\":\"plain_text\",\"folder\":null,\"tags\":null,\"is_pinned\":null}"
+                    , "]}"
+                    ]
+            bundle <- expectRight (parseBackupBundleJson rawJson)
+            bundle.totalCount `shouldBe` 14
+            length bundle.validEntries `shouldBe` 2
+            map (.isPinned) bundle.validEntries `shouldBe` [False, False]
+            map (.entryIndex) bundle.entryIssues `shouldBe` [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            case bundle.entryIssues of
+                [i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13] -> do
+                    i2.reason `shouldBe` BackupEntryNotObject
+                    i3.reason `shouldBe` BackupEntryValidationFailed TitleContainsControlChar
+                    i4.reason `shouldBe` BackupEntryValidationFailed (InvalidDocumentFormat "rst")
+                    i5.reason `shouldBe` BackupEntryValidationFailed (InvalidFolderPathSegment "../escape")
+                    i6.reason `shouldBe` BackupEntryInvalidField "is_pinned" "expected boolean"
+                    i7.reason `shouldBe` BackupEntryMissingField "title"
+                    i8.reason `shouldBe` BackupEntryMissingField "body"
+                    i9.reason `shouldBe` BackupEntryMissingField "format"
+                    i10.reason `shouldBe` BackupEntryValidationFailed EmptyFolderPath
+                    i11.reason `shouldBe` BackupEntryValidationFailed (TooManyTags 51 50)
+                    i12.reason `shouldBe` BackupEntryInvalidField "tags" "every tag must be a string"
+                    i13.reason `shouldBe` BackupEntryInvalidField "tags" "expected array of strings"
+                other -> expectationFailure ("Unexpected entry issues: " <> show other)
+
+        it "clamps oversized actualBytes in decodeFilePickResultJson safely without Int overflow" $ do
+            let hugeFileJson :: Text
+                hugeFileJson = "{\"status\":\"error\",\"code\":\"too_large\",\"actualBytes\":99999999999999999999999,\"maxBytes\":52428800}"
+            decodeFilePickResultJson hugeFileJson
+                `shouldBe` FilePickError (ImportFileTooLarge (maxBound :: Int) 52428800)
+
+        it "rejects malformed backup JSON, missing/unsupported versions, empty arrays, oversized body, and count limits" $ do
+            case parseBackupBundleJson "{invalid" of
+                Left (BackupMalformedJson _) -> pure ()
+                other                        -> expectationFailure ("Expected BackupMalformedJson, got: " <> show other)
+            parseBackupBundleJson "{\"documents\":[]}" `shouldBe` Left BackupMissingVersion
+            parseBackupBundleJson "{\"version\":99,\"documents\":[]}" `shouldBe` Left (BackupUnsupportedVersion 99)
+            parseBackupBundleJson "{\"version\":1}" `shouldBe` Left BackupMissingDocuments
+            parseBackupBundleJson "{\"version\":1,\"documents\":[]}" `shouldBe` Left BackupEmptyDocuments
+            maxBackupFileBytes `shouldBe` (50 * 1024 * 1024)
+
+            let manyDocsJson :: Text
+                manyDocsJson =
+                    "{\"version\":1,\"documents\":["
+                        <> Txt.intercalate "," (replicate (maxBackupDocumentCount + 1) "{}")
+                        <> "]}"
+            parseBackupBundleJson manyDocsJson `shouldBe`
+                Left (BackupTooManyDocuments (maxBackupDocumentCount + 1) maxBackupDocumentCount)
+
+            -- Oversized single body (> 5 MiB) is caught per-entry without crashing
+            let hugeBody :: Text
+                hugeBody = Txt.replicate (maxDocumentBodyBytes + 1) "a"
+                hugeEntryJson :: Text
+                hugeEntryJson = "{\"version\":1,\"documents\":[{\"title\":\"huge\",\"body\":\"" <> hugeBody <> "\",\"format\":\"plain_text\"}]}"
+            hugeBundle <- expectRight (parseBackupBundleJson hugeEntryJson)
+            hugeBundle.validEntries `shouldBe` []
+            case hugeBundle.entryIssues of
+                [issue] -> issue.reason `shouldBe` BackupEntryValidationFailed (BodyTooLarge (maxDocumentBodyBytes + 1) maxDocumentBodyBytes)
+                other   -> expectationFailure ("Expected single BodyTooLarge issue, got: " <> show other)
+
+        it "plans backup restore with CreateAll vs SkipDuplicate ignoring trashed existing documents" $ do
+            fpWork <- expectRight (mkFolderPath "work")
+            docA <- mkSampleDocument "doc-ex-a" "既存文書"
+            docTrashed <- mkSampleDocument "doc-ex-tr" "ゴミ箱文書"
+            let baseActive :: DocumentSummary
+                baseActive = toDocumentSummary docA
+                sumActive :: DocumentSummary
+                sumActive = DocumentSummary
+                    { id        = baseActive.id
+                    , title     = baseActive.title
+                    , format    = baseActive.format
+                    , folder    = Just fpWork
+                    , tags      = baseActive.tags
+                    , isPinned  = baseActive.isPinned
+                    , revision  = baseActive.revision
+                    , createdAt = baseActive.createdAt
+                    , updatedAt = baseActive.updatedAt
+                    , deletedAt = baseActive.deletedAt
+                    }
+                baseTrashed :: DocumentSummary
+                baseTrashed = toDocumentSummary docTrashed
+                sumTrashed :: DocumentSummary
+                sumTrashed = DocumentSummary
+                    { id        = baseTrashed.id
+                    , title     = baseTrashed.title
+                    , format    = baseTrashed.format
+                    , folder    = baseTrashed.folder
+                    , tags      = baseTrashed.tags
+                    , isPinned  = baseTrashed.isPinned
+                    , revision  = baseTrashed.revision
+                    , createdAt = baseTrashed.createdAt
+                    , updatedAt = baseTrashed.updatedAt
+                    , deletedAt = Just sampleLaterUtcTime
+                    }
+                rawJson :: Text
+                rawJson = Txt.concat
+                    [ "{\"version\":1,\"documents\":["
+                    , "{\"title\":\"既存文書\",\"body\":\"新本文\",\"format\":\"markdown\",\"folder\":\"work\"},"
+                    , "{\"title\":\"既存文書\",\"body\":\"別形式\",\"format\":\"plain_text\",\"folder\":\"work\"},"
+                    , "{\"title\":\"ゴミ箱文書\",\"body\":\"復活\",\"format\":\"markdown\",\"folder\":null},"
+                    , "{\"title\":\"\",\"body\":\"無題メモ1\",\"format\":\"markdown\",\"folder\":null},"
+                    , "{\"title\":\"\",\"body\":\"無題メモ2\",\"format\":\"markdown\",\"folder\":null}"
+                    , "]}"
+                    ]
+            bundle <- expectRight (parseBackupBundleJson rawJson)
+            let planAll :: BackupRestorePlan
+                planAll = planBackupRestore BackupConflictCreateAll [sumActive, sumTrashed] bundle
+            length planAll.entriesToImport `shouldBe` 5
+            planAll.skippedCount `shouldBe` 0
+
+            let planSkip :: BackupRestorePlan
+                planSkip = planBackupRestore BackupConflictSkipDuplicate [sumActive, sumTrashed] bundle
+            planSkip.skippedCount `shouldBe` 1
+            map (\ e -> (toText e.title, e.format, toText e.body)) planSkip.entriesToImport
+                `shouldBe`
+                    [ ("既存文書", FormatPlainText, "別形式")
+                    , ("ゴミ箱文書", FormatMarkdown, "復活")
+                    , ("", FormatMarkdown, "無題メモ1")
+                    , ("", FormatMarkdown, "無題メモ2")
+                    ]
+
+        it "sanitizes ZIP paths, deduplicates case-insensitively, avoids folder/file collisions, and renders valid YAML Frontmatter" $ do
+            buildZipExportFileName sampleUtcTime `shouldBe` "tamatsuzura-archive-2026-11-20.zip"
+            sanitizeZipSegment "../escape:name?*" `shouldBe` "escape_name"
+            sanitizeZipSegment "CON" `shouldBe` "_CON"
+            sanitizeZipSegment "nul.md" `shouldBe` "_nul.md"
+            sanitizeZipSegment "   ...   " `shouldBe` "untitled"
+
+            fpDirCollide <- expectRight (mkFolderPath "notes.md")
+            fpSub <- expectRight (mkFolderPath "小説/第一章")
+            tNotes <- expectRight (mkDocumentTitle "notes")
+            tChapter <- expectRight (mkDocumentTitle "Chapter.md")
+            tChapterUpper <- expectRight (mkDocumentTitle "CHAPTER")
+            let seeded :: Set.Set Text
+                seeded = collectZipDirectoryPaths [Just fpDirCollide, Just fpSub, Nothing]
+                (p1, s1) = buildZipEntryPath seeded Nothing tNotes FormatMarkdown
+                (p2, s2) = buildZipEntryPath s1 (Just fpSub) tChapter FormatMarkdown
+                (p3, _s3) = buildZipEntryPath s2 (Just fpSub) tChapterUpper FormatMarkdown
+            p1 `shouldBe` "notes-2.md"
+            p2 `shouldBe` "小説/第一章/Chapter.md"
+            p3 `shouldBe` "小説/第一章/CHAPTER-2.md"
+
+            docBase <- mkSampleDocument "doc-fm" "タイトル: \"引用\" と #ハッシュ"
+            tagsFm <- expectRight (mkTagSetFromTexts ["true", "日本語:タグ"])
+            let docFm :: Document
+                docFm = Document
+                    { id        = docBase.id
+                    , title     = docBase.title
+                    , body      = DocumentBody "本文1行目\n本文2行目"
+                    , format    = docBase.format
+                    , folder    = Just fpSub
+                    , tags      = tagsFm
+                    , isPinned  = True
+                    , revision  = docBase.revision
+                    , createdAt = docBase.createdAt
+                    , updatedAt = docBase.updatedAt
+                    , deletedAt = docBase.deletedAt
+                    }
+                (entrySpec, _) = prepareZipEntry seeded docFm
+            entrySpec.modifiedAt `shouldBe` docFm.updatedAt
+            entrySpec.content `shouldBe` Txt.intercalate "\n"
+                [ "---"
+                , "title: \"タイトル: \\\"引用\\\" と #ハッシュ\""
+                , "format: \"markdown\""
+                , "folder: \"小説/第一章\""
+                , "tags:"
+                , "  - \"true\""
+                , "  - \"日本語:タグ\""
+                , "is_pinned: true"
+                , "created_at: \"2026-11-20T09:30:00Z\""
+                , "updated_at: \"2026-11-20T09:30:00Z\""
+                , "---"
+                , ""
+                , "本文1行目"
+                , "本文2行目"
+                ]
+
+            let emptyDoc :: Document
+                emptyDoc = Document
+                    { id        = docBase.id
+                    , title     = docBase.title
+                    , body      = emptyDocumentBody
+                    , format    = docBase.format
+                    , folder    = Nothing
+                    , tags      = emptyTagSet
+                    , isPinned  = False
+                    , revision  = docBase.revision
+                    , createdAt = docBase.createdAt
+                    , updatedAt = docBase.updatedAt
+                    , deletedAt = docBase.deletedAt
+                    }
+            Txt.isSuffixOf "---\n" (renderDocumentWithFrontmatter emptyDoc) `shouldBe` True
+            Txt.isInfixOf "folder: null\ntags: []\nis_pinned: false\n" (renderDocumentWithFrontmatter emptyDoc) `shouldBe` True
+
+        it "satisfies QuickCheck safety invariant for sanitizeZipSegment" $
+            property $ \ (rawStr :: String) ->
+                let seg :: Text
+                    seg = sanitizeZipSegment (Txt.pack rawStr)
+                    forbiddenChars :: String
+                    forbiddenChars = "/\\:*?\"<>|"
+                    firstOk :: Bool
+                    firstOk = case Txt.uncons seg of
+                        Just (ch, _) -> not (Char.isSpace ch) && ch /= '.'
+                        Nothing      -> False
+                    lastOk :: Bool
+                    lastOk = case Txt.unsnoc seg of
+                        Just (_, ch) -> not (Char.isSpace ch) && ch /= '.'
+                        Nothing      -> False
+                in  firstOk
+                        && lastOk
+                        && seg /= "."
+                        && seg /= ".."
+                        && not (Txt.any Char.isControl seg)
+                        && not (Txt.any (`elem` forbiddenChars) seg)
+                        && BS.length (TxtEnc.encodeUtf8 seg) <= 245
+
+        it "satisfies QuickCheck safety invariant for renderYamlDoubleQuoted" $
+            property $ \ (rawStr :: String) ->
+                let q :: Text
+                    q = renderYamlDoubleQuoted (Txt.pack rawStr)
+                in  Txt.isPrefixOf "\"" q
+                        && Txt.isSuffixOf "\"" q
+                        && not (Txt.any Char.isControl q)
+                        && not (Txt.any (\ ch -> ch == '\x2028' || ch == '\x2029' || ch == '\xFFFE' || ch == '\xFFFF') q)
+
+        it "satisfies QuickCheck case-insensitive path uniqueness and folder-vs-file disjointness for buildZipEntryPath" $
+            property $ \ (rawItems :: [(Maybe String, String, Bool)]) ->
+                let items :: [(Maybe FolderPath, DocumentTitle, DocumentFormat)]
+                    items =
+                        [ (mFp, t, if isMd then FormatMarkdown else FormatPlainText)
+                        | (mRawFolder, rawTitle, isMd) <- take 25 rawItems
+                        , let mFp = mRawFolder >>= (either (const Nothing) Just . mkFolderPath . Txt.pack)
+                        , Right t <- [mkDocumentTitle (Txt.filter (not . Char.isControl) (Txt.take 30 (Txt.pack rawTitle)))]
+                        ]
+                    dirSeed :: Set.Set Text
+                    dirSeed = collectZipDirectoryPaths (map (\ (f, _, _) -> f) items)
+                    stepAcc :: ([Text], Set.Set Text) -> (Maybe FolderPath, DocumentTitle, DocumentFormat) -> ([Text], Set.Set Text)
+                    stepAcc (accPaths, used) (mFp, t, fmt) =
+                        let (p, nextUsed) = buildZipEntryPath used mFp t fmt
+                        in  (p : accPaths, nextUsed)
+                    (revPaths, _) = foldl' stepAcc ([], dirSeed) items
+                    lowerPaths :: [Text]
+                    lowerPaths = map Txt.toLower revPaths
+                in  Set.size (Set.fromList lowerPaths) == length lowerPaths
+                        && all (\ p -> not (Txt.isPrefixOf "/" p) && not (Txt.isInfixOf "\\" p) && not (Set.member (Txt.toLower p) dirSeed)) revPaths
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -17586,6 +17940,7 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
                 modifyIORef' exportsRef (\ xs -> xs <> [exportSpec])
                 pure (Right ())
             , pickImportFile = pickFileIo
+            , pickBackupJsonFile = pure FilePickCancelled
             , beginBulkExport = \ exportedAt -> do
                 (nextH, active) <- readIORef bulkStreamRef
                 let fName :: Text
@@ -17618,6 +17973,10 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
             , abortBulkExport = \ h -> do
                 (nextH, active) <- readIORef bulkStreamRef
                 writeIORef bulkStreamRef (nextH, Map.delete h active)
+            , beginZipExport = \ _ -> pure (Right 1)
+            , appendZipExportEntry = \ _ _ -> pure (Right ())
+            , finishZipExport = \ _ -> pure (Right ())
+            , abortZipExport = \ _ -> pure ()
             , copyText = \ _ -> pure (Right ())
             }
 

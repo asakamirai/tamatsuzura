@@ -25,6 +25,7 @@ library client-core
   exposed-modules:
     TamaTsuzura.Client.Api
     TamaTsuzura.Client.App
+    TamaTsuzura.Client.BackupZip
     TamaTsuzura.Client.DraftStorage
     TamaTsuzura.Client.EditorBridge
     TamaTsuzura.Client.Ffi
@@ -63,6 +64,7 @@ library
   reexported-modules:
       TamaTsuzura.Client.Api
     , TamaTsuzura.Client.App
+    , TamaTsuzura.Client.BackupZip
     , TamaTsuzura.Client.DraftStorage
     , TamaTsuzura.Client.EditorBridge
     , TamaTsuzura.Client.Ffi

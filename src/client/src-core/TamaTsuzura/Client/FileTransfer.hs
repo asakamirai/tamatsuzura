@@ -84,8 +84,17 @@ import           TamaTsuzura.Common.Validation
     , maxDocumentTitleLength
     )
 #ifdef WASM
+import           Data.Time.Clock.POSIX         (utcTimeToPOSIXSeconds)
 import           GHC.Wasm.Prim                 (JSVal)
 import           Miso.DSL                      (fromJSVal, toJSVal)
+import           TamaTsuzura.Client.BackupZip
+    ( ZipEntrySpec(..)
+    , backupFileAcceptFilter
+    , buildZipExportFileName
+    , maxBackupFileBytes
+    )
+#else
+import           TamaTsuzura.Client.BackupZip  (ZipEntrySpec)
 #endif
 
 -- | ダウンロード対象テキストファイルの出力仕様。
@@ -186,19 +195,29 @@ data FilePickResult
 
 -- | 差し替え可能なローカルファイル入出力クライアント抽象。
 data FileTransferClient = FileTransferClient
-    { exportFile          :: !(ExportSpec -> IO (Either Text ()))
+    { exportFile           :: !(ExportSpec -> IO (Either Text ()))
       -- ^ テキストファイルをブラウザからダウンロードする
-    , pickImportFile      :: !(IO FilePickResult)
+    , pickImportFile       :: !(IO FilePickResult)
       -- ^ ファイル選択ダイアログを開き、選択されたテキストファイルを読み込む
-    , beginBulkExport     :: !(UTCTime -> IO (Either Text Int))
+    , pickBackupJsonFile   :: !(IO FilePickResult)
+      -- ^ 単一の JSON バックアップファイル (@.json@) を選択・読み込む
+    , beginBulkExport      :: !(UTCTime -> IO (Either Text Int))
       -- ^ 32-bit Wasm メモリ負荷を抑えるためのストリーミング一括エクスポートを開始し、チャンクハンドルを返す
-    , appendBulkExportDoc :: !(Int -> Document -> IO (Either Text ()))
+    , appendBulkExportDoc  :: !(Int -> Document -> IO (Either Text ()))
       -- ^ 進行中の一括エクスポートへ文書 1 件を JSON エンコードして逐次追記する
-    , finishBulkExport    :: !(Int -> Int -> IO (Either Text ()))
+    , finishBulkExport     :: !(Int -> Int -> IO (Either Text ()))
       -- ^ 進行中の一括エクスポートを完結させ、Blob ダウンロードを実行する (ハンドル, 総件数)
-    , abortBulkExport     :: !(Int -> IO ())
+    , abortBulkExport      :: !(Int -> IO ())
       -- ^ キャンセル・エラー時に進行中の一括エクスポートチャンクを解放する
-    , copyText            :: !(Text -> IO (Either Text ()))
+    , beginZipExport       :: !(UTCTime -> IO (Either Text Int))
+      -- ^ フォルダ階層付き ZIP 一括エクスポートを開始し、ストリーミングハンドルを返す
+    , appendZipExportEntry :: !(Int -> ZipEntrySpec -> IO (Either Text ()))
+      -- ^ 進行中の ZIP アーカイブへ 1 文書分のエントリを逐次追記する
+    , finishZipExport      :: !(Int -> IO (Either Text ()))
+      -- ^ 進行中の ZIP アーカイブを完結させ、@.zip@ Blob ダウンロードを実行する
+    , abortZipExport       :: !(Int -> IO ())
+      -- ^ キャンセル・エラー時に進行中の ZIP ライタとバッファを解放する
+    , copyText             :: !(Text -> IO (Either Text ()))
       -- ^ テキストをブラウザのクリップボードへコピーする
     }
 
@@ -541,15 +560,21 @@ parseImportErrorObject obj = do
     code <- obj Aeson..:? "code" Aeson..!= ("read_failed" :: Text)
     case code of
         "too_large" -> do
-            actual <- obj Aeson..:? "actualBytes" Aeson..!= (maxDocumentBodyBytes + 1)
-            limit  <- obj Aeson..:? "maxBytes"    Aeson..!= maxDocumentBodyBytes
-            pure (ImportFileTooLarge actual limit)
+            actualRaw <- obj Aeson..:? "actualBytes" Aeson..!= toInteger (maxDocumentBodyBytes + 1)
+            limitRaw  <- obj Aeson..:? "maxBytes"    Aeson..!= toInteger maxDocumentBodyBytes
+            pure (ImportFileTooLarge (clampNonNegInt actualRaw) (clampNonNegInt limitRaw))
         "invalid_utf8" -> do
             msg <- obj Aeson..:? "message" Aeson..!= "Invalid UTF-8 file"
             pure (ImportInvalidUtf8 msg)
         _ -> do
             msg <- obj Aeson..:? "message" Aeson..!= "Failed to read file"
             pure (ImportReadFailed msg)
+  where
+    clampNonNegInt :: Integer -> Int
+    clampNonNegInt n
+        | n < 0                               = 0
+        | n > toInteger (maxBound :: Int)     = maxBound :: Int
+        | otherwise                           = fromInteger n
 
 instance FromJSON FileImportError where
     parseJSON = Aeson.withObject "FileImportError" parseImportErrorObject
@@ -624,6 +649,26 @@ foreign import javascript unsafe
     jsAbortBulkExport :: Int -> IO ()
 
 foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.pickSingleTextFile === 'function') { return await globalThis.__tamatsuzuraFiles.pickSingleTextFile($1, $2); } return JSON.stringify({ status: 'error', code: 'read_failed', message: 'File transfer bridge is unavailable' }); })()"
+    jsPickSingleTextFile :: JSVal -> Int -> IO JSVal
+
+foreign import javascript unsafe
+    "(() => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.beginZipExport === 'function') { return globalThis.__tamatsuzuraFiles.beginZipExport($1); } return JSON.stringify({ ok: false, error: 'File transfer bridge is unavailable' }); })()"
+    jsBeginZipExport :: JSVal -> IO JSVal
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.appendZipExportEntry === 'function') { return await globalThis.__tamatsuzuraFiles.appendZipExportEntry($1, $2, $3, $4); } return JSON.stringify({ ok: false, error: 'File transfer bridge is unavailable' }); })()"
+    jsAppendZipExportEntry :: Int -> JSVal -> JSVal -> Double -> IO JSVal
+
+foreign import javascript unsafe
+    "(() => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.finishZipExport === 'function') { return globalThis.__tamatsuzuraFiles.finishZipExport($1); } return JSON.stringify({ ok: false, error: 'File transfer bridge is unavailable' }); })()"
+    jsFinishZipExport :: Int -> IO JSVal
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.abortZipExport === 'function') { globalThis.__tamatsuzuraFiles.abortZipExport($1); }"
+    jsAbortZipExport :: Int -> IO ()
+
+foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.copyText === 'function') { return await globalThis.__tamatsuzuraFiles.copyText($1); } return JSON.stringify({ ok: false, error: 'Clipboard bridge is unavailable' }); })()"
     jsCopyText :: JSVal -> IO JSVal
 #endif
@@ -632,13 +677,18 @@ foreign import javascript safe
 -- ネイティブ (非 Wasm) ビルド時は安全なフォールバック実装を返す。
 browserFileTransferClient :: FileTransferClient
 browserFileTransferClient = FileTransferClient
-    { exportFile          = exportFileBrowser
-    , pickImportFile      = pickImportFileBrowser
-    , beginBulkExport     = beginBulkExportBrowser
-    , appendBulkExportDoc = appendBulkExportDocBrowser
-    , finishBulkExport    = finishBulkExportBrowser
-    , abortBulkExport     = abortBulkExportBrowser
-    , copyText            = copyTextBrowser
+    { exportFile           = exportFileBrowser
+    , pickImportFile       = pickImportFileBrowser
+    , pickBackupJsonFile   = pickBackupJsonFileBrowser
+    , beginBulkExport      = beginBulkExportBrowser
+    , appendBulkExportDoc  = appendBulkExportDocBrowser
+    , finishBulkExport     = finishBulkExportBrowser
+    , abortBulkExport      = abortBulkExportBrowser
+    , beginZipExport       = beginZipExportBrowser
+    , appendZipExportEntry = appendZipExportEntryBrowser
+    , finishZipExport      = finishZipExportBrowser
+    , abortZipExport       = abortZipExportBrowser
+    , copyText             = copyTextBrowser
     }
 
 data BulkBeginJsPayload = BulkBeginJsPayload
@@ -742,6 +792,71 @@ pickImportFileBrowser = do
 #else
 pickImportFileBrowser =
     pure FilePickCancelled
+#endif
+
+pickBackupJsonFileBrowser :: IO FilePickResult
+#ifdef WASM
+pickBackupJsonFileBrowser = do
+    acceptVal <- toJSVal backupFileAcceptFilter
+    rawVal    <- jsPickSingleTextFile acceptVal maxBackupFileBytes
+    mRawTxt   <- fromJSVal rawVal :: IO (Maybe Text)
+    pure $ case mRawTxt of
+        Nothing     -> FilePickError (ImportReadFailed "JSFFI pickSingleTextFile returned a non-string value")
+        Just rawTxt -> decodeFilePickResultJson rawTxt
+#else
+pickBackupJsonFileBrowser =
+    pure FilePickCancelled
+#endif
+
+beginZipExportBrowser :: UTCTime -> IO (Either Text Int)
+#ifdef WASM
+beginZipExportBrowser exportedAt = do
+    nameVal <- toJSVal (buildZipExportFileName exportedAt)
+    rawVal  <- jsBeginZipExport nameVal
+    mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+    pure $ case mRawTxt of
+        Nothing     -> Left "JSFFI beginZipExport returned a non-string value"
+        Just rawTxt -> decodeBulkBeginJson rawTxt
+#else
+beginZipExportBrowser _exportedAt =
+    pure (Left "Browser ZIP export is only available in the WebAssembly runtime")
+#endif
+
+appendZipExportEntryBrowser :: Int -> ZipEntrySpec -> IO (Either Text ())
+#ifdef WASM
+appendZipExportEntryBrowser handle spec = do
+    pathVal <- toJSVal spec.entryPath
+    bodyVal <- toJSVal spec.content
+    let mtimeMs :: Double
+        mtimeMs = realToFrac (utcTimeToPOSIXSeconds spec.modifiedAt) * 1000.0
+    rawVal  <- jsAppendZipExportEntry handle pathVal bodyVal mtimeMs
+    mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+    pure $ case mRawTxt of
+        Nothing     -> Left "JSFFI appendZipExportEntry returned a non-string value"
+        Just rawTxt -> decodeExportResultJson rawTxt
+#else
+appendZipExportEntryBrowser _handle _spec =
+    pure (Left "Browser ZIP export is only available in the WebAssembly runtime")
+#endif
+
+finishZipExportBrowser :: Int -> IO (Either Text ())
+#ifdef WASM
+finishZipExportBrowser handle = do
+    rawVal  <- jsFinishZipExport handle
+    mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+    pure $ case mRawTxt of
+        Nothing     -> Left "JSFFI finishZipExport returned a non-string value"
+        Just rawTxt -> decodeExportResultJson rawTxt
+#else
+finishZipExportBrowser _handle =
+    pure (Left "Browser ZIP export is only available in the WebAssembly runtime")
+#endif
+
+abortZipExportBrowser :: Int -> IO ()
+#ifdef WASM
+abortZipExportBrowser = jsAbortZipExport
+#else
+abortZipExportBrowser _handle = pure ()
 #endif
 
 copyTextBrowser :: Text -> IO (Either Text ())

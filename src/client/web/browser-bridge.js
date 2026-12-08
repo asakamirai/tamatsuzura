@@ -1,6 +1,8 @@
 // Thin browser bridge for IndexedDB draft autosave/recovery and local file export/import.
 // Keeps browser-specific DOM / IndexedDB / Blob APIs isolated from Haskell (Miso) core logic.
 
+import { StreamingZipWriter } from "./zip-writer.js";
+
 const DB_NAME = "tamatsuzura";
 const DB_VERSION = 6;
 const DRAFTS_STORE = "drafts";
@@ -2415,6 +2417,8 @@ class TamaTsuzuraFileTransferBridge {
   constructor() {
     this.bulkExports = new Map();
     this.nextBulkHandle = 1;
+    this.zipExports = new Map();
+    this.nextZipHandle = 1;
   }
 
   beginBulkExport(fileName, headerChunk) {
@@ -2490,6 +2494,82 @@ class TamaTsuzuraFileTransferBridge {
     if (entry) {
       entry.chunks.length = 0;
       this.bulkExports.delete(handle);
+    }
+  }
+
+  beginZipExport(fileName) {
+    try {
+      if (typeof Blob === "undefined" || typeof URL === "undefined" || typeof document === "undefined") {
+        return JSON.stringify({ ok: false, error: "Browser download API is unavailable" });
+      }
+      const handle = this.nextZipHandle++;
+      this.zipExports.set(handle, {
+        fileName: typeof fileName === "string" && fileName.length > 0 ? fileName : "tamatsuzura-archive.zip",
+        writer: new StreamingZipWriter(),
+      });
+      return JSON.stringify({ ok: true, handle });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
+  async appendZipExportEntry(handle, entryPath, content, mtimeMs) {
+    try {
+      const entry = this.zipExports.get(handle);
+      if (!entry) {
+        return JSON.stringify({ ok: false, error: "ZIP export session not found" });
+      }
+      await entry.writer.appendEntry(entryPath, content, mtimeMs);
+      return JSON.stringify({ ok: true });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
+  finishZipExport(handle) {
+    const entry = this.zipExports.get(handle);
+    this.zipExports.delete(handle);
+    if (!entry) {
+      return JSON.stringify({ ok: false, error: "ZIP export session not found" });
+    }
+    try {
+      const parts = entry.writer.finishParts();
+      const blob = new Blob(parts, { type: "application/zip" });
+      parts.length = 0;
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = objectUrl;
+      anchor.download = entry.fileName;
+      anchor.style.display = "none";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL(objectUrl);
+        } catch (_err) {
+          // Ignore cleanup failure
+        }
+      }, 1000);
+      return JSON.stringify({ ok: true });
+    } catch (err) {
+      try {
+        entry.writer.abort();
+      } catch (_abortErr) {
+        // Ignore cleanup failure
+      }
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
+  abortZipExport(handle) {
+    const entry = this.zipExports.get(handle);
+    if (entry) {
+      entry.writer.abort();
+      this.zipExports.delete(handle);
     }
   }
 
@@ -2592,6 +2672,14 @@ class TamaTsuzuraFileTransferBridge {
   }
 
   pickTextFile(accept, maxBytes) {
+    return this._pickFiles(accept, maxBytes, true);
+  }
+
+  pickSingleTextFile(accept, maxBytes) {
+    return this._pickFiles(accept, maxBytes, false);
+  }
+
+  _pickFiles(accept, maxBytes, allowMultiple) {
     if (typeof document === "undefined") {
       return Promise.resolve(
         JSON.stringify({
@@ -2607,7 +2695,7 @@ class TamaTsuzuraFileTransferBridge {
       let focusTimer = null;
       const input = document.createElement("input");
       input.type = "file";
-      input.multiple = true;
+      input.multiple = Boolean(allowMultiple);
       if (typeof accept === "string" && accept.length > 0) {
         input.accept = accept;
       }
@@ -2625,7 +2713,9 @@ class TamaTsuzuraFileTransferBridge {
           clearTimeout(focusTimer);
           focusTimer = null;
         }
-        window.removeEventListener("focus", handleWindowFocus);
+        if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+          window.removeEventListener("focus", handleWindowFocus);
+        }
         input.remove();
         resolve(JSON.stringify(payload));
       };
@@ -2709,7 +2799,7 @@ class TamaTsuzuraFileTransferBridge {
           finish({ status: "cancelled" });
           return;
         }
-        if (fileList.length === 1) {
+        if (!allowMultiple || fileList.length === 1) {
           const singleRes = await readSingleFile(fileList[0]);
           if (singleRes.ok) {
             finish({
@@ -2744,7 +2834,7 @@ class TamaTsuzuraFileTransferBridge {
       });
 
       document.body.appendChild(input);
-      if (!supportsCancelEvent) {
+      if (!supportsCancelEvent && typeof window !== "undefined" && typeof window.addEventListener === "function") {
         window.addEventListener("focus", handleWindowFocus, { once: true });
       }
       try {
