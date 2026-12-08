@@ -19790,6 +19790,39 @@ spec = do
             length batchWrites `shouldBe` 1
             map (map (.cursorOffset)) batchWrites `shouldBe` [[80]]
 
+            -- ServerCursorPositionsLoaded arriving BEFORE CursorPositionsLoaded while cursorPositionsLoading=True
+            -- must defer reconciliation so stale server cursor never overwrites newer pagehide-saved IndexedDB cursor,
+            -- and once CursorPositionsLoaded completes, the newer local cursor wins and flushes up to server
+            writeIORef batchCursorsRef []
+            writeIORef reqRef []
+            let staleSrvCur :: Prefs.SyncedCursorPosition
+                staleSrvCur = Prefs.SyncedCursorPosition docA.id 1736 200 sampleUtcTime
+                newerIdbCur :: DocumentCursorPosition
+                newerIdbCur = DocumentCursorPosition uidAlice docA.id 2084 400 (addUTCTime 30 sampleUtcTime)
+                stBootCurLoading :: ClientState
+                stBootCurLoading = (mkAuthenticatedStateFor sessionAlice)
+                    { cursorPositionsLoading = True
+                    , offlineStoreLoading    = True
+                    , draftsLoading          = True
+                    }
+            (stStashedCur, _) <- runActionQueue env
+                [ ServerCursorPositionsLoaded 1 uidAlice (Right (Prefs.CursorPositionsResponse [staleSrvCur])) ]
+                stBootCurLoading
+            stStashedCur.cursorPendingServerResp `shouldBe` Just (Prefs.CursorPositionsResponse [staleSrvCur])
+            stashedWrites <- readIORef batchCursorsRef
+            stashedWrites `shouldBe` []
+
+            (stReconciledCur, _) <- runActionQueue env
+                [ CursorPositionsLoaded 1 uidAlice (Right [newerIdbCur]) ]
+                stStashedCur
+            stReconciledCur.cursorPositionsLoading `shouldBe` False
+            stReconciledCur.cursorPendingServerResp `shouldBe` Nothing
+            fmap (.cursorOffset) (Map.lookup docA.id stReconciledCur.cursorPositions) `shouldBe` Just 2084
+            afterIdbWrites <- readIORef batchCursorsRef
+            afterIdbWrites `shouldBe` []
+            pushedNewerCurReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences/cursors") <$> readIORef reqRef
+            length pushedNewerCurReqs `shouldBe` 1
+
     describe "M54 Phase 3: Macro/Shortcut JSON transfer, sync status UI, and device display separation UI" $ do
         it "round-trips macro JSON export/import with BOM, rejects invalid payloads, and enforces idempotent merge + 32-slot cap" $ do
             let sampleStore :: MacroStore

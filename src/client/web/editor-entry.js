@@ -702,7 +702,7 @@ class TamaTsuzuraEditorManager {
     }
   }
 
-  handleLifecycleFlush() {
+  handleLifecycleFlush(event) {
     if (
       typeof globalThis !== "undefined" &&
       globalThis.__tamatsuzuraStorage &&
@@ -711,7 +711,20 @@ class TamaTsuzuraEditorManager {
       globalThis.__tamatsuzuraStorage.capturePendingEditorBody();
     }
     this.flushPendingBodySync();
-    if (this.currentDocId && this.hasUserPositionDirty) {
+    // On beforeunload, let TamaTsuzuraOfflineStoreBridge.handleBeforeUnload persist the live cursor
+    // synchronously without invoking Wasm re-entrantly; on pagehide, defer to the offline bridge's
+    // ordered flushPendingCursorPositions -> emitLiveEditorCursorBeforeHide -> emitTabHidden sequence
+    // when available so the fast no-eviction IndexedDB put always enters the queue first.
+    const hasOfflineCursorFlush =
+      typeof globalThis !== "undefined" &&
+      globalThis.__tamatsuzuraOffline &&
+      typeof globalThis.__tamatsuzuraOffline.emitLiveEditorCursorBeforeHide === "function";
+    if (
+      (!event || event.type !== "beforeunload") &&
+      !hasOfflineCursorFlush &&
+      this.currentDocId &&
+      this.hasUserPositionDirty
+    ) {
       this.emitLiveCursorPosition(true);
       this.hasUserPositionDirty = false;
     }
@@ -727,7 +740,11 @@ class TamaTsuzuraEditorManager {
         globalThis.__tamatsuzuraStorage.capturePendingEditorBody();
       }
       this.flushPendingBodySync();
-      if (this.currentDocId && this.hasUserPositionDirty) {
+      const hasOfflineCursorFlush =
+        typeof globalThis !== "undefined" &&
+        globalThis.__tamatsuzuraOffline &&
+        typeof globalThis.__tamatsuzuraOffline.emitLiveEditorCursorBeforeHide === "function";
+      if (!hasOfflineCursorFlush && this.currentDocId && this.hasUserPositionDirty) {
         this.emitLiveCursorPosition(true);
         this.hasUserPositionDirty = false;
       }

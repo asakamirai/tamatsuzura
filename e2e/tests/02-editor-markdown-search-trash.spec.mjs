@@ -18,7 +18,10 @@ test.describe('MT-4 / MT-13 / MT-21 / MT-22 / MT-30 / MT-35 / MT-36: Editor, Mar
     await openApp(page);
     const { creds } = await loginOrRegisterShared(page, api, 'ui2');
     test.skip(!creds, 'registration_enabled=false and no existing credentials supplied');
+    await api.login(creds.username, creds.password);
+    const origPrefs = await api.captureUserPreferencesForRestore();
 
+    try {
     // MT-4 & MT-30 & MT-36: Create document with rich Markdown including edge cases
     await createNewDocumentViaUi(page);
     await page.locator('.tt-title-input').fill('議事録テスト');
@@ -138,10 +141,21 @@ test.describe('MT-4 / MT-13 / MT-21 / MT-22 / MT-30 / MT-35 / MT-36: Editor, Mar
     await page.locator('.tt-shell').waitFor({ state: 'visible', timeout: 30_000 });
     await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#181f29');
 
-    // Reset theme to light
+    // Reset theme & font size back to defaults so M54 server-synced prefs do not leak across specs
     await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
     await page.locator('.tt-display-settings-bar').getByRole('button', { name: 'ライト' }).click();
     await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#1f5f99');
+    await page
+      .locator('.tt-display-settings-bar')
+      .getByLabel('文字サイズ', { exact: true })
+      .getByRole('button', { name: '標準', exact: true })
+      .click();
+    await page
+      .locator('.tt-display-settings-bar')
+      .getByLabel('テーマ', { exact: true })
+      .getByRole('button', { name: '自動', exact: true })
+      .click();
+    await page.waitForTimeout(250);
 
     // MT-21 & MT-35: Narrow mobile viewport checks (ModeSplit fallback, overflow menu, 3-select no horizontal overflow)
     await page.locator('.tt-doc-select-btn', { hasText: '議事録テスト' }).click();
@@ -206,5 +220,8 @@ test.describe('MT-4 / MT-13 / MT-21 / MT-22 / MT-30 / MT-35 / MT-36: Editor, Mar
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
+    } finally {
+      await api.restoreUserPreferences(origPrefs).catch(() => {});
+    }
   });
 });

@@ -388,6 +388,77 @@ export class LiveApiClient {
     const res = await this.request('DELETE', `/api/documents/${docId}/permanent`, { includeCsrf: true });
     expect(res.status).toBe(204);
   }
+
+  async getUserPreferences() {
+    const res = await this.request('GET', '/api/auth/preferences');
+    if (res.status !== 200 || !res.json) return null;
+    return res.json;
+  }
+
+  _defaultSyncedDisplay() {
+    return {
+      theme: 'system',
+      font_size: 'medium',
+      font_family: 'mono',
+      line_height: 'normal',
+      content_width: 'full',
+      show_line_numbers: true,
+      line_wrapping: true,
+      typewriter_scroll: false,
+      show_invisibles: false,
+      scroll_sync_enabled: true,
+      preview_writing_direction: 'horizontal',
+    };
+  }
+
+  _normalizeRestoreSnapshot(cur) {
+    if (!cur || !cur.preferences) return null;
+    // When version === 0, the server has no persisted row yet and returns a synthetic empty
+    // payload with enabled_extensions: []. Restoring that verbatim at version >= 1 would disable
+    // all default client extensions for subsequent specs or real accounts.
+    if (cur.version === 0) {
+      return {
+        ...cur.preferences,
+        display: this._defaultSyncedDisplay(),
+        enabled_extensions: ['markdown-formatter', 'ruby-tools', 'trim-trailing-spaces'],
+      };
+    }
+    return cur.preferences;
+  }
+
+  async captureUserPreferencesForRestore() {
+    const cur = await this.getUserPreferences();
+    return this._normalizeRestoreSnapshot(cur);
+  }
+
+  async resetDisplayPreferencesToDefault() {
+    const cur = await this.getUserPreferences();
+    if (!cur) return null;
+    const origPrefs = this._normalizeRestoreSnapshot(cur);
+    if (cur.version === 0) {
+      return origPrefs;
+    }
+    const nextPrefs = {
+      ...cur.preferences,
+      display: this._defaultSyncedDisplay(),
+    };
+    const putRes = await this.request('PUT', '/api/auth/preferences', {
+      body: { base_version: cur.version, preferences: nextPrefs },
+      includeCsrf: true,
+    });
+    expect(putRes.status, `resetDisplayPreferencesToDefault failed: ${putRes.text}`).toBe(200);
+    return origPrefs;
+  }
+
+  async restoreUserPreferences(origPrefs) {
+    if (!origPrefs) return;
+    const cur = await this.getUserPreferences();
+    if (!cur) return;
+    await this.request('PUT', '/api/auth/preferences', {
+      body: { base_version: cur.version, preferences: origPrefs },
+      includeCsrf: true,
+    });
+  }
 }
 
 export function attachErrorCollectors(page) {

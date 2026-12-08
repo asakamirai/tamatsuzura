@@ -985,6 +985,332 @@ def _run_authenticated_steps(
 
     run_step(ctx, "M51 Pinning, unfoldered filter & folder counts API (MT-65)", test_m51_pin_folders_unfoldered)
 
+    # 4c. M54 User Preferences & Per-Document Cursor Position Sync API (MT-68)
+    def test_m54_preferences_and_cursors_sync() -> str:
+        anon_prefs = ctx.new_client()
+        expect_status(anon_prefs.request("GET", "/api/auth/preferences"), 401, "unauth GET /api/auth/preferences")
+        expect_status(
+            anon_prefs.request("PUT", "/api/auth/preferences", json_body={"preferences": {}}),
+            401,
+            "unauth PUT /api/auth/preferences",
+        )
+        expect_status(
+            anon_prefs.request("GET", "/api/auth/preferences/cursors"),
+            401,
+            "unauth GET /api/auth/preferences/cursors",
+        )
+        expect_status(
+            anon_prefs.request("PUT", "/api/auth/preferences/cursors", json_body={"cursors": []}),
+            401,
+            "unauth PUT /api/auth/preferences/cursors",
+        )
+
+        # Resolve Alice's user ID to assert X-TamaTsuzura-User-Id header
+        me_resp = alice.request("GET", "/api/auth/me")
+        expect_status(me_resp, 200, "GET /api/auth/me for M54")
+        alice_uid = me_resp.json()["user"]["id"]
+
+        # CSRF 403 rejection on PUT endpoints without CSRF header
+        no_csrf_prefs = alice.request("PUT", "/api/auth/preferences", json_body={"preferences": {}}, include_csrf=False)
+        expect_status(no_csrf_prefs, 403, "PUT /api/auth/preferences without CSRF")
+        no_csrf_cur = alice.request(
+            "PUT", "/api/auth/preferences/cursors", json_body={"cursors": []}, include_csrf=False
+        )
+        expect_status(no_csrf_cur, 403, "PUT /api/auth/preferences/cursors without CSRF")
+
+        # Initial GET /api/auth/preferences + security headers
+        get0 = alice.request("GET", "/api/auth/preferences")
+        expect_status(get0, 200, "GET /api/auth/preferences")
+        expect(
+            get0.headers.get("x-tamatsuzura-user-id") == alice_uid,
+            f"missing/mismatched X-TamaTsuzura-User-Id on GET prefs: {get0.headers}",
+        )
+        expect(
+            "no-store" in get0.headers.get("cache-control", "").lower(),
+            f"missing no-store Cache-Control on GET prefs: {get0.headers}",
+        )
+        g0 = get0.json()
+        orig_version = g0["version"]
+        orig_prefs = g0["preferences"]
+
+        created_alice_docs: List[str] = []
+        created_bob_docs: List[str] = []
+        latest_version = orig_version
+        try:
+            # PUT v -> v+1 with full display/extension/shortcut/macro payload
+            sample_payload = {
+                "display": {
+                    "theme": "dark",
+                    "font_size": "large",
+                    "font_family": "serif",
+                    "line_height": "relaxed",
+                    "content_width": "readable",
+                    "show_line_numbers": False,
+                    "line_wrapping": True,
+                    "typewriter_scroll": True,
+                    "show_invisibles": True,
+                    "scroll_sync_enabled": False,
+                    "preview_writing_direction": "vertical",
+                },
+                "enabled_extensions": ["ruby-tools", "trim-trailing-spaces"],
+                "extension_params": {"ruby-tools/normalize-ruby": {"ruby_style": "aozora_explicit"}},
+                "custom_shortcuts": {"builtin:bold": "Mod+Alt+B", "builtin:italic": None},
+                "keyboard_macros": {
+                    "activeSlotId": "slot-live-1",
+                    "slots": [
+                        {
+                            "slotId": "slot-live-1",
+                            "name": "実稼働テストマクロ",
+                            "steps": [{"type": "insertText", "text": "「」"}],
+                        }
+                    ],
+                    "lastRepeatCount": 3,
+                    "lastRepeatUntilEnd": False,
+                },
+                "writing_goals": {},
+            }
+            put1 = alice.request(
+                "PUT",
+                "/api/auth/preferences",
+                json_body={"base_version": orig_version, "preferences": sample_payload},
+                include_csrf=True,
+            )
+            expect_status(put1, 200, "PUT /api/auth/preferences v+1")
+            expect(
+                put1.headers.get("x-tamatsuzura-user-id") == alice_uid,
+                f"missing X-TamaTsuzura-User-Id on PUT prefs: {put1.headers}",
+            )
+            expect(
+                "no-store" in put1.headers.get("cache-control", "").lower(),
+                f"missing no-store Cache-Control on PUT prefs: {put1.headers}",
+            )
+            p1 = put1.json()
+            latest_version = p1["version"]
+            expect(latest_version == orig_version + 1, f"expected version {orig_version + 1}, got {latest_version}")
+            expect(p1["preferences"]["display"]["theme"] == "dark", f"display theme mismatch: {p1}")
+            expect(
+                p1["preferences"]["custom_shortcuts"].get("builtin:bold") == "Mod+Alt+B",
+                f"custom_shortcuts mismatch: {p1}",
+            )
+
+            # Optimistic lock 409 conflict with stale base_version
+            put_stale = alice.request(
+                "PUT",
+                "/api/auth/preferences",
+                json_body={"base_version": orig_version, "preferences": sample_payload},
+                include_csrf=True,
+            )
+            expect_status(put_stale, 409, "stale base_version must return 409")
+            expect(
+                put_stale.json().get("field") == "base_version",
+                f"expected 409 field=base_version, got {put_stale.json()}",
+            )
+
+            # Payload > 16 KiB (~24 KiB macro steps) succeeds; payload > 256 KiB returns 413
+            medium_steps = [{"type": "insertText", "text": "あ" * 400} for _ in range(20)]
+            medium_payload = dict(sample_payload)
+            medium_payload["keyboard_macros"] = {
+                "activeSlotId": "slot-medium",
+                "slots": [{"slotId": "slot-medium", "name": "中容量マクロ", "steps": medium_steps}],
+                "lastRepeatCount": 1,
+                "lastRepeatUntilEnd": False,
+            }
+            put_med = alice.request(
+                "PUT",
+                "/api/auth/preferences",
+                json_body={"base_version": latest_version, "preferences": medium_payload},
+                include_csrf=True,
+            )
+            expect_status(put_med, 200, "PUT >16 KiB valid preferences payload must succeed")
+            latest_version = put_med.json()["version"]
+
+            oversized_steps = [{"type": "insertText", "text": "a" * 3500} for _ in range(80)]
+            oversized_payload = dict(sample_payload)
+            oversized_payload["keyboard_macros"] = {
+                "activeSlotId": "slot-huge",
+                "slots": [{"slotId": "slot-huge", "name": "超過マクロ", "steps": oversized_steps}],
+                "lastRepeatCount": 1,
+                "lastRepeatUntilEnd": False,
+            }
+            put_big = alice.request(
+                "PUT",
+                "/api/auth/preferences",
+                json_body={"base_version": latest_version, "preferences": oversized_payload},
+                include_csrf=True,
+            )
+            expect_status(put_big, 413, "PUT >256 KiB preferences must return 413")
+
+            # Per-document cursor sync: batch upsert, LWW monotonicity, owner isolation, permanent delete cascade
+            doc_cur_r = alice.request(
+                "POST",
+                "/api/documents",
+                json_body={
+                    "title": f"M54 Cursor Doc {secrets.token_hex(3)}",
+                    "body": "行1\n行2\n行3\n行4",
+                    "format": "markdown",
+                },
+                include_csrf=True,
+            )
+            expect_status(doc_cur_r, 201, "create cursor doc")
+            doc_cur_id = doc_cur_r.json()["id"]
+            created_alice_docs.append(doc_cur_id)
+
+            foreign_doc_id = "nonexistent-doc-m54"
+            if not using_existing_account:
+                bob_doc_r = bob.request(
+                    "POST",
+                    "/api/documents",
+                    json_body={
+                        "title": f"M54 Bob Doc {secrets.token_hex(3)}",
+                        "body": "Bob secret body",
+                        "format": "plain_text",
+                    },
+                    include_csrf=True,
+                )
+                expect_status(bob_doc_r, 201, "create Bob doc for cursor isolation")
+                foreign_doc_id = bob_doc_r.json()["id"]
+                created_bob_docs.append(foreign_doc_id)
+
+            put_cur1 = alice.request(
+                "PUT",
+                "/api/auth/preferences/cursors",
+                json_body={
+                    "cursors": [
+                        {
+                            "document_id": doc_cur_id,
+                            "cursor_offset": 12,
+                            "scroll_top": 120,
+                            "updated_at": "2026-12-01T10:00:00Z",
+                        },
+                        {
+                            "document_id": foreign_doc_id,
+                            "cursor_offset": 99,
+                            "scroll_top": 500,
+                            "updated_at": "2026-12-01T10:00:00Z",
+                        },
+                    ]
+                },
+                include_csrf=True,
+            )
+            expect_status(put_cur1, 200, "PUT /api/auth/preferences/cursors")
+            expect(
+                put_cur1.headers.get("x-tamatsuzura-user-id") == alice_uid,
+                f"missing X-TamaTsuzura-User-Id on PUT cursors: {put_cur1.headers}",
+            )
+            expect(
+                "no-store" in put_cur1.headers.get("cache-control", "").lower(),
+                f"missing no-store Cache-Control on PUT cursors: {put_cur1.headers}",
+            )
+            c1 = put_cur1.json()
+            expect(
+                c1.get("applied_count") == 1 and c1.get("skipped_count") == 1,
+                f"expected applied_count=1 skipped_count=1, got {c1}",
+            )
+
+            # Older timestamp must NOT overwrite newer cursor (LWW)
+            put_cur_old = alice.request(
+                "PUT",
+                "/api/auth/preferences/cursors",
+                json_body={
+                    "cursors": [
+                        {
+                            "document_id": doc_cur_id,
+                            "cursor_offset": 3,
+                            "scroll_top": 10,
+                            "updated_at": "2026-12-01T09:00:00Z",
+                        }
+                    ]
+                },
+                include_csrf=True,
+            )
+            expect_status(put_cur_old, 200, "PUT stale cursor LWW check")
+            get_cur = alice.request("GET", "/api/auth/preferences/cursors")
+            expect_status(get_cur, 200, "GET /api/auth/preferences/cursors")
+            expect(
+                get_cur.headers.get("x-tamatsuzura-user-id") == alice_uid,
+                f"missing X-TamaTsuzura-User-Id on GET cursors: {get_cur.headers}",
+            )
+            expect(
+                "no-store" in get_cur.headers.get("cache-control", "").lower(),
+                f"missing no-store Cache-Control on GET cursors: {get_cur.headers}",
+            )
+            cur_map = {c["document_id"]: c for c in get_cur.json().get("cursors", [])}
+            expect(foreign_doc_id not in cur_map, "foreign/unowned doc cursor must not be stored")
+            expect(
+                cur_map.get(doc_cur_id, {}).get("cursor_offset") == 12,
+                f"LWW violated; expected cursor_offset=12, got {cur_map.get(doc_cur_id)}",
+            )
+
+            # Newer timestamp updates cursor
+            put_cur_new = alice.request(
+                "PUT",
+                "/api/auth/preferences/cursors",
+                json_body={
+                    "cursors": [
+                        {
+                            "document_id": doc_cur_id,
+                            "cursor_offset": 20,
+                            "scroll_top": 240,
+                            "updated_at": "2026-12-01T11:00:00Z",
+                        }
+                    ]
+                },
+                include_csrf=True,
+            )
+            expect_status(put_cur_new, 200, "PUT newer cursor")
+            get_cur2 = alice.request("GET", "/api/auth/preferences/cursors")
+            expect_status(get_cur2, 200, "GET cursors after newer upsert")
+            cur_map2 = {c["document_id"]: c for c in get_cur2.json().get("cursors", [])}
+            expect(
+                cur_map2.get(doc_cur_id, {}).get("cursor_offset") == 20,
+                f"expected cursor_offset=20 after newer upsert, got {cur_map2.get(doc_cur_id)}",
+            )
+
+            # Permanent delete cascades cursor removal (ON DELETE CASCADE)
+            expect_status(
+                alice.request("DELETE", f"/api/documents/{doc_cur_id}", include_csrf=True),
+                200,
+                "soft delete cursor doc",
+            )
+            expect_status(
+                alice.request("DELETE", f"/api/documents/{doc_cur_id}/permanent", include_csrf=True),
+                204,
+                "permanent delete cursor doc",
+            )
+            created_alice_docs.remove(doc_cur_id)
+            get_cur3 = alice.request("GET", "/api/auth/preferences/cursors")
+            expect_status(get_cur3, 200, "GET cursors after permanent delete")
+            cur_ids3 = {c["document_id"] for c in get_cur3.json().get("cursors", [])}
+            expect(doc_cur_id not in cur_ids3, "permanent delete must cascade delete cursor row")
+
+            return "401/403/409/413, >16KiB ok, LWW, owner isolation, cascade & security headers ok"
+        finally:
+            if using_existing_account:
+                try:
+                    cur_resp = alice.request("GET", "/api/auth/preferences")
+                    cur_ver = cur_resp.json().get("version", latest_version) if cur_resp.status == 200 else latest_version
+                    restore_prefs = dict(orig_prefs)
+                    if orig_version == 0 and restore_prefs.get("enabled_extensions") == []:
+                        restore_prefs["enabled_extensions"] = [
+                            "markdown-formatter",
+                            "ruby-tools",
+                            "trim-trailing-spaces",
+                        ]
+                    alice.request(
+                        "PUT",
+                        "/api/auth/preferences",
+                        json_body={"base_version": cur_ver, "preferences": restore_prefs},
+                        include_csrf=True,
+                    )
+                except Exception:
+                    pass
+            for did in created_alice_docs:
+                cleanup_doc_best_effort(alice, did)
+            for did in created_bob_docs:
+                cleanup_doc_best_effort(bob, did)
+
+    run_step(ctx, "M54 User preferences & per-document cursor sync API (MT-68)", test_m54_preferences_and_cursors_sync)
+
     # 5. Pagination (>50 docs) & sort orders (MT-12)
     if ctx.skip_pagination:
         skip_step(ctx, "Pagination (>50 docs) & sort order (MT-12)", "--skip-pagination specified")

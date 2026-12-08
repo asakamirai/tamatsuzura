@@ -2040,6 +2040,8 @@ data ClientState = ClientState
       -- ^ 現セッション内でユーザーが明示的にカーソル移動した文書 ID (遅延サーバ応答による巻き戻し防止)
     , cursorNeedsStamp             :: !(Set DocumentId)
       -- ^ 移動日時未添付イベントにより 'CursorPositionTimestamped' 待機中の文書 ID 集合
+    , cursorPendingServerResp      :: !(Maybe CursorPositionsResponse)
+      -- ^ 'CursorPositionsLoaded' 完了前に先行到着した 'ServerCursorPositionsLoaded' の保留応答 (IndexedDB 上書きレース防止)
     , pendingOfflineWrites         :: !Int
       -- ^ 完了待ちの重要 IndexedDB 書き込み件数 (@beforeunload@ 早期解除防止用)
     , failedOfflineWriteDocIds     :: !(Set DocumentId)
@@ -3020,6 +3022,7 @@ initialClientStateWithBase initBasePath exts =
             , cursorPushInFlight           = False
             , cursorTouchedInSession       = Set.empty
             , cursorNeedsStamp             = Set.empty
+            , cursorPendingServerResp      = Nothing
             , pendingOfflineWrites         = 0
             , failedOfflineWriteDocIds     = Set.empty
             , pendingSaveRollbacks         = Map.empty
@@ -3213,6 +3216,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , cursorPushInFlight           = False
     , cursorTouchedInSession       = Set.empty
     , cursorNeedsStamp             = Set.empty
+    , cursorPendingServerResp      = Nothing
     , pendingOfflineWrites         = 0
     , failedOfflineWriteDocIds     = Set.empty
     , pendingSaveRollbacks         = Map.empty
@@ -11740,6 +11744,10 @@ updateClientCore env action = case action of
                         { cursorPositions        = mergeLoadedCursorPositions s.dirtyCursorDocIds s.cursorPositions loadedMap
                         , cursorPositionsLoading = False
                         }
+            stAfterLoad <- get
+            for_ stAfterLoad.cursorPendingServerResp $ \ pendingSrv -> do
+                modify (\ s -> s { cursorPendingServerResp = Nothing })
+                reconcileServerCursorPositions uid pendingSrv
             stAfter <- get
             when (not stAfter.offlineStoreLoading && not stAfter.draftsLoading) $ do
                 when (isNothing stAfter.selectedDocument) $
@@ -13969,31 +13977,10 @@ updateClientCore env action = case action of
         guardAuthResponse seqNo eRes $ do
             st <- get
             when (currentUserId st == Just uid) $ case eRes of
-                Right srvResp -> do
-                    let eligibleServer :: [SyncedCursorPosition]
-                        eligibleServer =
-                            filter (\ pos -> not (Set.member pos.documentId st.dirtyCursorDocIds)) srvResp.cursors
-
-                        (mergedMap, updatedEntries) =
-                            mergeServerCursorPositions uid eligibleServer st.cursorPositions
-                    modify (\ s -> s { cursorPositions = mergedMap })
-                    unless (null updatedEntries) $
-                        io_ (env.offlineStore.putCursorPositions updatedEntries)
-                    stAfter <- get
-                    case stAfter.selectedDocument of
-                        Just selDoc
-                            | any (\ p -> p.docId == selDoc.id) updatedEntries
-                                && not (Set.member selDoc.id stAfter.cursorTouchedInSession)
-                                && not (Set.member selDoc.id stAfter.dirtyCursorDocIds)
-                                && not (isCurrentDocumentDirty stAfter)
-                                && not stAfter.hasPendingEditorBody
-                                && isNothing stAfter.savingDocument
-                                && not stAfter.canUndo
-                                && not stAfter.canRedo ->
-                                syncEditorForOpen True
-                        _ -> pure ()
-                    unless (Set.null stAfter.dirtyCursorDocIds)
-                        flushDirtyCursorsToServer
+                Right srvResp ->
+                    if st.cursorPositionsLoading
+                        then modify (\ s -> s { cursorPendingServerResp = Just srvResp })
+                        else reconcileServerCursorPositions uid srvResp
                 Left _ -> pure ()
     ServerCursorPositionsSaved seqNo uid sentSnapshot eRes ->
         guardAuthResponse seqNo eRes $ do
@@ -15229,6 +15216,52 @@ updateClientCore env action = case action of
             | Set.member did dirtyIds          = cur
             | loaded.updatedAt > cur.updatedAt = loaded
             | otherwise                        = cur
+
+    reconcileServerCursorPositions :: UserId -> CursorPositionsResponse -> Effect () () ClientState ClientAction
+    reconcileServerCursorPositions uid srvResp = do
+        st <- get
+        let eligibleServer :: [SyncedCursorPosition]
+            eligibleServer =
+                filter (\ pos -> not (Set.member pos.documentId st.dirtyCursorDocIds)) srvResp.cursors
+
+            (mergedMap, updatedEntries) =
+                mergeServerCursorPositions uid eligibleServer st.cursorPositions
+
+            serverTimes :: Map DocumentId UTCTime
+            serverTimes = Map.fromListWith max
+                [ (c.documentId, c.updatedAt)
+                | c <- srvResp.cursors
+                ]
+
+            locallyNewerIds :: Set DocumentId
+            locallyNewerIds = Set.fromList
+                [ did
+                | (did, locPos) <- Map.toList mergedMap
+                , not (isLocalDocumentId did)
+                , Just srvAt <- [Map.lookup did serverTimes]
+                , locPos.updatedAt > srvAt
+                ]
+        modify $ \ s -> s
+            { cursorPositions   = mergedMap
+            , dirtyCursorDocIds = Set.union s.dirtyCursorDocIds locallyNewerIds
+            }
+        unless (null updatedEntries) $
+            io_ (env.offlineStore.putCursorPositions updatedEntries)
+        stAfter <- get
+        case stAfter.selectedDocument of
+            Just selDoc
+                | any (\ p -> p.docId == selDoc.id) updatedEntries
+                    && not (Set.member selDoc.id stAfter.cursorTouchedInSession)
+                    && not (Set.member selDoc.id stAfter.dirtyCursorDocIds)
+                    && not (isCurrentDocumentDirty stAfter)
+                    && not stAfter.hasPendingEditorBody
+                    && isNothing stAfter.savingDocument
+                    && not stAfter.canUndo
+                    && not stAfter.canRedo ->
+                    syncEditorForOpen True
+            _ -> pure ()
+        unless (Set.null stAfter.dirtyCursorDocIds)
+            flushDirtyCursorsToServer
 
     openOrTogglePalette :: PaletteMode -> Effect () () ClientState ClientAction
     openOrTogglePalette targetMode = do
@@ -17619,6 +17652,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , cursorPushInFlight           = False
     , cursorTouchedInSession       = Set.empty
     , cursorNeedsStamp             = Set.empty
+    , cursorPendingServerResp      = Nothing
     , pendingOfflineWrites         = 0
     , failedOfflineWriteDocIds     = Set.empty
     , pendingSaveRollbacks         = Map.empty
@@ -17783,6 +17817,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , cursorPushInFlight           = False
     , cursorTouchedInSession       = Set.empty
     , cursorNeedsStamp             = Set.empty
+    , cursorPendingServerResp      = Nothing
     , pendingOfflineWrites         = 0
     , failedOfflineWriteDocIds     = Set.empty
     , pendingSaveRollbacks         = Map.empty

@@ -54,6 +54,7 @@ test.describe('MT-64: Document Quick Switcher & Expanded Command Palette (M50)',
     const api = new LiveApiClient();
     const createdIds = [];
     let auth = null;
+    let origPrefs = null;
 
     const desktopCtx = await browser.newContext({
       viewport: { width: 1280, height: 860 },
@@ -77,6 +78,8 @@ test.describe('MT-64: Document Quick Switcher & Expanded Command Palette (M50)',
       auth = await loginOrRegisterShared(page, api, 'm50');
       test.skip(!auth.creds, 'Registration disabled and no existing credentials provided');
       await api.login(auth.creds.username, auth.creds.password);
+      origPrefs = await api.resetDisplayPreferencesToDefault();
+      await openApp(page);
 
       const doc1 = await api.createDocument({
         title: 'M50 銀河鉄道の夜',
@@ -495,10 +498,13 @@ test.describe('MT-64: Document Quick Switcher & Expanded Command Palette (M50)',
       expect(mErrors.consoleErrors).toEqual([]);
     } finally {
       await desktopCtx.setOffline(false).catch(() => {});
-      if (auth?.creds && createdIds.length > 0) {
+      await desktopCtx.close().catch(() => {});
+      await mobileCtx.close().catch(() => {});
+      if (auth?.creds) {
         try {
           const cleanupApi = new LiveApiClient();
           await cleanupApi.login(auth.creds.username, auth.creds.password);
+          await cleanupApi.restoreUserPreferences(origPrefs).catch(() => {});
           for (const docId of createdIds) {
             await cleanupApi.softDeleteDocument(docId).catch(() => {});
             await cleanupApi.permanentDeleteDocument(docId).catch(() => {});
@@ -507,8 +513,6 @@ test.describe('MT-64: Document Quick Switcher & Expanded Command Palette (M50)',
           // best-effort cleanup
         }
       }
-      await desktopCtx.close();
-      await mobileCtx.close();
     }
   });
 });

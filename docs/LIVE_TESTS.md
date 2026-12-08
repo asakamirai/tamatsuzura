@@ -105,7 +105,7 @@ scripts/cleanup-live-test-users.sh \
 
 ### 安全ガードとレート制限への注意
 - `--prefix` は **4〜32 文字の英小文字・数字・`_`・`-`（先頭は英数字）** のみ許可（短いプレフィックスによる誤削除防止）。
-- 削除時は SQLite の `ON DELETE CASCADE` および `deleteUserById` により、対象ユーザーの **文書・タグ・リビジョン・セッション・ユーザー単位のレート制限レコード** がすべて削除されます。
+- 削除時は SQLite の `ON DELETE CASCADE` および `deleteUserById` により、対象ユーザーの **文書・タグ・リビジョン・セッション・ユーザー設定（`user_preferences`）・カーソル位置（`user_cursor_positions`）・ユーザー単位のレート制限レコード** がすべて削除されます。
 - 非対話環境では `--yes`（または `--dry-run`）を明示しない限り削除を実行しません。
 - **新規登録の IP レート制限 (`register-ip:<ip>`)**: サーバ側はブルートフォース防御のため、同一 IP からの新規登録を 24 時間あたり 5 回で一時バックオフ（HTTP 429）します。本テストスイートは 1 回の実行あたり最大 2 名（API テスト 2 名 / E2E テスト 2 名、合計 4 名）のみ登録するよう抑制していますが、短時間にテストを繰り返し実行して 429 になった場合は、サーバ側で以下を実行して実行元 IP のレート制限を解除してください:
   ```bash
@@ -116,7 +116,7 @@ scripts/cleanup-live-test-users.sh \
 
 ## 3. `docs/MANUAL_TESTS.md` との自動化カバレッジ対応表
 
-`docs/MANUAL_TESTS.md`（MT-1〜MT-67）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
+`docs/MANUAL_TESTS.md`（MT-1〜MT-68）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
 
 ### 外部から自動検証可能（本スイートでカバー）
 
@@ -181,6 +181,7 @@ scripts/cleanup-live-test-users.sh \
 | MT-65 | ピン留め（`PUT /api/documents/{id}/pin` 200/409・リビジョン／`updated_at` 維持・全 6 並び順でのピン優先・リロード永続化・未保存編集非破壊・ゴミ箱自動解除＆所有者分離）、折りたたみフォルダ階層ツリー（`GET /api/folders?status=...`・中間親補完＆件数合算・展開/折りたたみ・`includeSubfolders` 連動・`unfoldered=true` 未分類フィルタ・400 競合・ゴミ箱タブ件数連動）、文書複製（サイドバー／ツールバー／コマンドパレット・未保存確認ガード・`is_pinned=false`・オンライン／オフライン複製→自動同期）、および 360×640/320×568 コンパクト＆標準 44px（API + `29-m51-pin-folder-tree-duplicate.spec.mjs`） | API + E2E | 既存 v7 SQLite DB の実機アップグレード・オフライン時ピン切替→3-way 競合マージ（`MetaFieldPinned`）実ブラウザ操作・マルチタブ `TabDocPinned` 実機確認・ダークモード視覚確認は単体テスト（`StorageSpec.hs` / `ApiSpec.hs` / `Spec.hs` / `browser-bridge.test.mjs`）および一部手動で補完 |
 | MT-66 | フォルダ階層付き ZIP 一括エクスポート（`tamatsuzura-archive-*.zip` 実バイナリ展開・UTF-8 フラグ `0x0800`・日本語入れ子フォルダ・同名 `-2.md` 連番化・YAML Frontmatter・全稼働中文書／現在絞込条件切替・コマンドパレット起動）、JSON バックアップ出力→復元インポート往復（既存 `一括保存` 維持・未知バージョン拒否・事前プレビュー・モーダル再オープン再取得・`SkipDuplicate`／`CreateAll` での `is_pinned`/フォルダ/タグ/形式/本文一致）、および 360×640/320×568 コンパクト＆標準 44px（`30-m52-backup-restore-and-zip-export.spec.mjs`） | E2E | 共有ホスティング実機クォータ（403/413）中断、オフライン ZIP 出力／`local-*` バックアップ復元→自動同期、実行中キャンセルおよびダークモード視覚確認は単体テスト（`Spec.hs` / `zip-writer.test.mjs`）および一部手動で補完 |
 | MT-67 | 保存前差分確認モーダル（オンライン／オフライン直接保存・メタデータ差分・`+N/-M`・コンテキスト `0`／全文切替・コマンドパレット起動）、日本語文字／ASCII 単語インライン `<mark>` ハイライト、広幅 Side-by-Side／Unified 切替＆旧新行番号ガター、2 版比較 `GET /revisions/compare?context=0..50`（境界 `0`/`10`/`50`/`-1`/`51` 検証含む）、409 競合 3-way マージインライン強調、および PC コンパクト／モバイル 360×640・320×568 自動 Unified フォールバック＆標準 44px（API + `31-m53-diff-before-save-inline-and-sbs.spec.mjs`） | API + E2E | 極端に長い単一行（4,096 文字超）や 300 ペア超での行単位フォールバック・大量差分「すべて表示」展開、およびダークモードでのインライン強調コントラスト目視確認は単体テスト（`common/test/Spec.hs` / `client/test/Spec.hs`）および一部手動で補完 |
+| MT-68 | ユーザー設定・ショートカット・マクロ・カーソル位置のマルチ端末サーバ同期（`GET/PUT /api/auth/preferences` 401/403/409/413・16 KiB 超正常 PUT・`GET/PUT /api/auth/preferences/cursors` LWW バッチ・所有者分離・文書完全削除カスケード・`X-TamaTsuzura-User-Id`・`no-store`）、未ログインゲスト表示 FOUC 維持、2 ブラウザ（PC 1280×860＋モバイル 360×640 タッチ）間同期と端末固有 7 項目非汚染、表示設定の端末独立化（`この端末のみ`）＆手動同期、マクロ／ショートカット JSON 入出力往復＆不正／種別不一致拒否、M33 ログアウト全消去＆ゲスト基準復帰、および 360px/320px 横溢れゼロ＆標準 44px（API + `32-m54-preferences-and-cursor-sync.spec.mjs`） | API + E2E | 既存 v8 SQLite DB 実機マイグレーション・`tamatsuzura-admin delete-user` カスケード・2 端末同時オフライン編集の 409 自動 3-way マージ・256 KiB 超過ファイル拒否（ブラウザ側）およびダークモード視覚確認は単体テスト（`StorageSpec.hs` / `AuthApiSpec.hs` / `client/test/Spec.hs` / `browser-bridge.test.mjs`）および一部手動で補完 |
 
 ### 外部からの自動化対象外（引き続き手動検証またはローカル検証）
 

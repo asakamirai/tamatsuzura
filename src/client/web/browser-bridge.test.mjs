@@ -2149,7 +2149,7 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
     assert.equal(legacySummary.summary.is_pinned, false);
   });
 
-  it("M54: syncDisplaySettings defaults true, scrubSyncedDisplaySettingsToGuest isolates user display overrides while keeping 7 device-local fields, and tabHidden emits on hidden/pagehide", () => {
+  it("M54: syncDisplaySettings defaults true, scrubSyncedDisplaySettingsToGuest isolates user display overrides while keeping 7 device-local fields, and tabHidden emits on hidden/pagehide", async () => {
     assert.equal(normalizeDisplaySettings(null).syncDisplaySettings, true);
     assert.equal(normalizeDisplaySettings({ syncDisplaySettings: false }).syncDisplaySettings, false);
     assert.equal(normalizeDisplaySettings({ syncDisplaySettings: "false" }).syncDisplaySettings, true);
@@ -2270,6 +2270,50 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
           { ownerId: "", docId: "bad", cursorOffset: 0, scrollTop: 0, updatedAt: "2026-11-20T09:31:00Z" },
         ]));
         assert.deepEqual(persistedBatches, [{ count: 2, prune: true }]);
+
+        // flushCursorPosition / putCursorPosition skip LRU eviction while hidden or unloading,
+        // and recover automatically if a native beforeunload prompt is cancelled while still visible
+        persistedBatches.length = 0;
+        mockDoc.visibilityState = "hidden";
+        bridge.flushCursorPosition(JSON.stringify({
+          ownerId: "u1", docId: "d1", cursorOffset: 42, scrollTop: 100, updatedAt: "2026-11-20T09:32:00Z",
+        }));
+        bridge.putCursorPosition(JSON.stringify({
+          ownerId: "u1", docId: "d1", cursorOffset: 44, scrollTop: 105, updatedAt: "2026-11-20T09:32:01Z",
+        }));
+        mockDoc.visibilityState = "visible";
+        bridge.handleVisibilityChange();
+        bridge.handleBeforeUnload();
+        bridge.flushCursorPosition(JSON.stringify({
+          ownerId: "u1", docId: "d1", cursorOffset: 46, scrollTop: 110, updatedAt: "2026-11-20T09:32:02Z",
+        }));
+        // Simulate user cancelling beforeunload prompt: event loop resumes while page stays visible
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(bridge.isPageUnloading, false);
+        bridge.flushCursorPosition(JSON.stringify({
+          ownerId: "u1", docId: "d1", cursorOffset: 47, scrollTop: 115, updatedAt: "2026-11-20T09:32:02.500Z",
+        }));
+        // Real navigation: pagehide cancels fallback timer and stays unloading until pageshow
+        bridge.handleBeforeUnload();
+        bridge.handlePageHide();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(bridge.isPageUnloading, true);
+        bridge.flushCursorPosition(JSON.stringify({
+          ownerId: "u1", docId: "d1", cursorOffset: 48, scrollTop: 118, updatedAt: "2026-11-20T09:32:02.800Z",
+        }));
+        bridge.handlePageShow();
+        assert.equal(bridge.isPageUnloading, false);
+        bridge.flushCursorPosition(JSON.stringify({
+          ownerId: "u1", docId: "d1", cursorOffset: 49, scrollTop: 120, updatedAt: "2026-11-20T09:32:03Z",
+        }));
+        assert.deepEqual(persistedBatches, [
+          { count: 1, prune: false },
+          { count: 1, prune: false },
+          { count: 1, prune: false },
+          { count: 1, prune: true },
+          { count: 1, prune: false },
+          { count: 1, prune: true },
+        ]);
 
         // dispose() clears tabHiddenListeners
         let afterDisposeCount = 0;

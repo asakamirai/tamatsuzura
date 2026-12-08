@@ -2962,9 +2962,12 @@ class TamaTsuzuraOfflineStoreBridge {
     this.pendingCursorRecords = new Map();
     this.ownerCursorClearGen = new Map();
     this.activeCursorContext = null;
+    this.isPageUnloading = false;
+    this.beforeUnloadResetTimer = null;
     this.handleOnline = this.handleOnline.bind(this);
     this.handleOffline = this.handleOffline.bind(this);
     this.handlePageHide = this.handlePageHide.bind(this);
+    this.handlePageShow = this.handlePageShow.bind(this);
     this.handleBeforeUnload = this.handleBeforeUnload.bind(this);
     this.handleVisibilityChange = this.handleVisibilityChange.bind(this);
 
@@ -2972,6 +2975,7 @@ class TamaTsuzuraOfflineStoreBridge {
       window.addEventListener("online", this.handleOnline);
       window.addEventListener("offline", this.handleOffline);
       window.addEventListener("pagehide", this.handlePageHide);
+      window.addEventListener("pageshow", this.handlePageShow);
       window.addEventListener("beforeunload", this.handleBeforeUnload);
     }
     if (typeof document !== "undefined") {
@@ -3013,8 +3017,17 @@ class TamaTsuzuraOfflineStoreBridge {
     }
     this.pendingCursorTimers.clear();
     this.pendingCursorRecords.clear();
+    this.clearBeforeUnloadResetTimer();
+    this.isPageUnloading = false;
     this.tabHiddenListeners.clear();
     this.releaseSyncLock();
+  }
+
+  clearBeforeUnloadResetTimer() {
+    if (this.beforeUnloadResetTimer !== null) {
+      clearTimeout(this.beforeUnloadResetTimer);
+      this.beforeUnloadResetTimer = null;
+    }
   }
 
   emitLiveEditorCursorBeforeHide() {
@@ -3036,13 +3049,31 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   handlePageHide() {
-    this.emitLiveEditorCursorBeforeHide();
+    this.clearBeforeUnloadResetTimer();
+    this.isPageUnloading = true;
     this.flushPendingCursorPositions();
+    this.emitLiveEditorCursorBeforeHide();
     this.emitTabHidden();
     this.releaseSyncLock();
   }
 
+  handlePageShow() {
+    this.clearBeforeUnloadResetTimer();
+    this.isPageUnloading = false;
+  }
+
   handleBeforeUnload() {
+    this.isPageUnloading = true;
+    this.clearBeforeUnloadResetTimer();
+    // If the user cancels a native beforeunload confirmation prompt, browsers emit neither
+    // pagehide/pageshow nor visibilitychange; reset once the event loop resumes visibly so
+    // cursor debouncing and LRU eviction are not disabled indefinitely.
+    this.beforeUnloadResetTimer = setTimeout(() => {
+      this.beforeUnloadResetTimer = null;
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        this.isPageUnloading = false;
+      }
+    }, 0);
     this.flushPendingCursorPositions();
   }
 
@@ -3051,10 +3082,12 @@ class TamaTsuzuraOfflineStoreBridge {
       return;
     }
     if (document.visibilityState === "hidden") {
-      this.emitLiveEditorCursorBeforeHide();
       this.flushPendingCursorPositions();
+      this.emitLiveEditorCursorBeforeHide();
       this.emitTabHidden();
     } else if (document.visibilityState === "visible") {
+      this.clearBeforeUnloadResetTimer();
+      this.isPageUnloading = false;
       this.emitTabVisible();
     }
   }
@@ -4154,10 +4187,13 @@ class TamaTsuzuraOfflineStoreBridge {
     }
     this.pendingCursorRecords.set(key, record);
 
-    const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
-    if (isHidden) {
+    const isClosingOrHidden =
+      this.isPageUnloading ||
+      (typeof document !== "undefined" && document.visibilityState === "hidden");
+    if (isClosingOrHidden) {
       this.pendingCursorRecords.delete(key);
-      this.persistCursorRecords([record], true);
+      // Skip LRU eviction scan while hidden/unloading so the single put commits before teardown.
+      this.persistCursorRecords([record], false);
       return;
     }
 
@@ -4223,8 +4259,13 @@ class TamaTsuzuraOfflineStoreBridge {
         // Fall back to Haskell-provided record
       }
     }
+    const isClosingOrHidden =
+      this.isPageUnloading ||
+      (typeof document !== "undefined" && document.visibilityState === "hidden");
     this.cancelPendingCursor(record.ownerId, record.docId);
-    this.persistCursorRecords([record], true);
+    // Skip LRU eviction scan while hidden/unloading so synchronous teardown writes never stall
+    // behind async count()/openCursor() requests in the same readwrite transaction.
+    this.persistCursorRecords([record], !isClosingOrHidden);
   }
 
   flushPendingCursorPositions() {

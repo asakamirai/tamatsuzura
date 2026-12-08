@@ -100,6 +100,7 @@ test.describe('MT-62: Writing Typography, Editor Options, Zen Mode, Sidebar Coll
     const api = new LiveApiClient();
     const createdDocIds = [];
     let auth = null;
+    let origPrefs = null;
 
     try {
       const desktopCtx = await browser.newContext({
@@ -116,6 +117,8 @@ test.describe('MT-62: Writing Typography, Editor Options, Zen Mode, Sidebar Coll
       auth = await loginOrRegisterShared(page, api, 'm48');
       test.skip(!auth.creds, 'Registration disabled and no existing credentials provided');
       await api.login(auth.creds.username, auth.creds.password);
+      origPrefs = await api.resetDisplayPreferencesToDefault();
+      await openApp(page);
 
       // 1. Create a long Markdown document with headings, long unwrapped lines, paragraphs, and a code block
       await createNewDocumentViaUi(page);
@@ -703,8 +706,9 @@ test.describe('MT-62: Writing Typography, Editor Options, Zen Mode, Sidebar Coll
         }
       }
     } finally {
-      if (auth?.creds && createdDocIds.length > 0) {
+      if (auth?.creds) {
         await api.login(auth.creds.username, auth.creds.password).catch(() => {});
+        await api.restoreUserPreferences(origPrefs).catch(() => {});
         for (const id of createdDocIds) {
           await api.softDeleteDocument(id).catch(() => {});
           await api.permanentDeleteDocument(id).catch(() => {});

@@ -24,6 +24,7 @@ test.describe('MT-5 / MT-6 / MT-7 / MT-10 / MT-14 / MT-23 / MT-31: Drafts, Trans
     test.skip(!creds, 'registration_enabled=false and no existing credentials supplied');
 
     await api.login(creds.username, creds.password);
+    const origPrefs = await api.captureUserPreferencesForRestore();
     const existingIdsBefore = new Set(
       usingExisting ? (await api.listDocuments('status=all&limit=200')).documents.map((d) => d.id) : []
     );
@@ -211,6 +212,7 @@ test.describe('MT-5 / MT-6 / MT-7 / MT-10 / MT-14 / MT-23 / MT-31: Drafts, Trans
       expect(pageErrors).toEqual([]);
       expect(consoleErrors).toEqual([]);
     } finally {
+      await api.restoreUserPreferences(origPrefs).catch(() => {});
       if (usingExisting) {
         const after = await api.listDocuments('status=all&limit=200').catch(() => ({ documents: [] }));
         for (const doc of after.documents) {

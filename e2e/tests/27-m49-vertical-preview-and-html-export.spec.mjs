@@ -101,6 +101,7 @@ test.describe('MT-63: Vertical Markdown Preview (writing-mode: vertical-rl) & Ve
     const api = new LiveApiClient();
     const createdDocIds = [];
     let auth = null;
+    let origPrefs = null;
 
     try {
       const desktopCtx = await browser.newContext({
@@ -118,6 +119,8 @@ test.describe('MT-63: Vertical Markdown Preview (writing-mode: vertical-rl) & Ve
         auth = await loginOrRegisterShared(page, api, 'm49');
         test.skip(!auth.creds, 'Registration disabled and no existing credentials provided');
         await api.login(auth.creds.username, auth.creds.password);
+        origPrefs = await api.resetDisplayPreferencesToDefault();
+        await openApp(page);
 
         // 1. Create a rich Japanese literary Markdown document with ruby, bouten, TCY targets/exclusions, code block, GFM table, blockquote, and long prose
         await createNewDocumentViaUi(page);
@@ -529,8 +532,9 @@ test.describe('MT-63: Vertical Markdown Preview (writing-mode: vertical-rl) & Ve
         }
       }
     } finally {
-      if (auth?.creds && createdDocIds.length > 0) {
+      if (auth?.creds) {
         await api.login(auth.creds.username, auth.creds.password).catch(() => {});
+        await api.restoreUserPreferences(origPrefs).catch(() => {});
         for (const id of createdDocIds) {
           await api.softDeleteDocument(id).catch(() => {});
           await api.permanentDeleteDocument(id).catch(() => {});
