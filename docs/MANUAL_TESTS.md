@@ -158,7 +158,7 @@
    ```bash
    scripts/build.sh
    ```
-   - 確認項目: `dist/web/` 配下に `index.html`, `index.js`, `editor-bridge.js`, `browser-bridge.js`, `wasi-shim.js`, `ghc_wasm_jsffi.js`, `styles.css`, `tamatsuzura-client.wasm`, `manifest.webmanifest`, `sw.js`, `icons/icon.svg`, `icons/icon-192.png`, `icons/icon-512.png` が生成され、Service Worker 生成ログおよび Wasm インポート検証ログが表示されること。
+   - 確認項目: `dist/web/` 配下に `index.html`, `index.js`, `messages.js`, `editor-bridge.js`, `browser-bridge.js`, `zip-writer.js`, `wasi-shim.js`, `ghc_wasm_jsffi.js`, `styles.css`, `tamatsuzura-client.wasm`, `manifest.webmanifest`, `sw.js`, `icons/icon.svg`, `icons/icon-192.png`, `icons/icon-512.png` が生成され、Service Worker 生成ログおよび Wasm インポート検証ログが表示されること。
 2. 一時 SQLite DB を指定して開発用 Warp サーバを起動する（`dist/web/index.html` が存在するため静的アセット配信が自動で有効になる。Docker 経由で実行する場合は `USE_DOCKER=1` を付与）:
    ```bash
    TAMATSUZURA_DB_PATH=./tmp-mt3.sqlite3 PORT=18080 scripts/run-server.sh
@@ -354,11 +354,11 @@
    scripts/build.sh
    TAMATSUZURA_DB_PATH=./tmp-mt8.sqlite3 PORT=18080 scripts/run-server.sh
    ```
-   - 確認項目: ビルドログに `Generated dist/web/sw.js (cache version: ..., 13 precached entries).` が表示されること。
+   - 確認項目: ビルドログに `Generated dist/web/sw.js (cache version: ..., 15 precached entries).` が表示されること。
 2. ブラウザ（Chromium 系推奨）で `http://127.0.0.1:18080/` を開き、開発者ツール → **Application** タブを開く。
    - 確認項目: **Manifest** セクションに `TamaTsuzura`（`display: standalone`、`theme_color: #1f5f99`、`icons` 3 種: SVG / 192x192 PNG / 512x512 PNG）がエラーなく読み込まれていること。
    - 確認項目: **Service Workers** セクションに `./sw.js` が `activated and is running` として登録されていること。
-   - 確認項目: **Cache Storage** に `tamatsuzura-shell-<12桁ハッシュ>` が作成され、`index.html`, `index.js`, `editor-bridge.js`, `browser-bridge.js`, `wasi-shim.js`, `ghc_wasm_jsffi.js`, `styles.css`, `tamatsuzura-client.wasm`, `manifest.webmanifest`, `icons/*` が格納されており、`/api/*` エントリが存在しないこと。
+   - 確認項目: **Cache Storage** に `tamatsuzura-shell-<12桁ハッシュ>` が作成され、`index.html`, `index.js`, `messages.js`, `editor-bridge.js`, `browser-bridge.js`, `zip-writer.js`, `wasi-shim.js`, `ghc_wasm_jsffi.js`, `styles.css`, `tamatsuzura-client.wasm`, `manifest.webmanifest`, `icons/*` が格納されており、`/api/*` エントリが存在しないこと。
 3. 開発者ツール → **Network** タブで **Offline** にチェックを入れる（または Warp サーバを停止する）状態で、ページを再読み込み (F5) する。
    - 確認項目: ブラウザのオフラインエラー画面にならず、Service Worker キャッシュから HTML / JS / CSS / Wasm が読み込まれて Miso アプリシェルが起動すること（オフラインのため API 接続エラー表示または認証確認失敗となっても Wasm 起動自体は成功すること）。
 4. ネットワークをオンラインへ戻し、`src/client/web/styles.css` の末尾に一時的なテストコメント（例: `/* sw-update-test */`）を追記して `scripts/build-wasm.sh` で再ビルドし、ページを再読み込みする（確認後に追記コメントは元へ戻す）。
@@ -1999,6 +1999,40 @@
    - 確認項目: フォルダ階層ツリーの各行・開閉トグルボタンおよび一覧行のピン／複製ボタンがいずれも 44px 以上のタッチターゲットを維持し、ダークモードでもピン留めバッジ・ツリー選択枠の視認性が保たれること。
 
 **再実施が必要になる変更**: `src/common/src/TamaTsuzura/Common/{Document,Api}.hs`、`src/server/src/TamaTsuzura/Server/{Storage,Storage/Schema,Api,App}.hs`、`src/client/src-core/TamaTsuzura/Client/{FolderTree,Api,OfflineSync,QuickPalette,I18n,App,View}.hs`、`src/client/web/{browser-bridge.js,styles.css}`、`scripts/test-live-api.py`、`e2e/tests/29-m51-pin-folder-tree-duplicate.spec.mjs` の変更時。
+
+---
+
+### MT-66: JSON バックアップ復元インポートとフォルダ階層 ZIP 一括エクスポート（M52）
+
+**確認したいこと**: 既存のサイドバー **一括保存**（JSON 全件出力）を維持したまま、サイドバーの **復元・ZIP** ボタンおよびコマンドパレット（`バックアップ復元・ZIP 一括出力を開く`）から統一モーダルを起動でき、（1）フォルダ階層と YAML Frontmatter（タイトル・形式・フォルダ・タグ・ピン留め・作成/更新日時）を保持し OS 予約文字サニタイズ・同名連番化（`-2.md`）を備えたクライアント側ストリーミング ZIP 一括出力（稼働中全文書／現在絞込条件の切替、進捗・キャンセル、オフライン対応）、および（2）`tamatsuzura-backup-*.json`（M51 以前の `is_pinned` 省略形式を含む `version: 1`）の厳格検証・事前プレビュー・衝突処理選択（すべて新規作成／重複スキップ）・CGI 安全な直列復元（進捗・キャンセル・クォータ到達時の安全中断レポート・オフライン `local-*` 復元→自動同期）が動作し、モバイル狭幅（360×640 / 320×568・コンパクト／標準 44px）およびダークモードで崩れないこと。
+
+**手順**:
+1. **フォルダ階層 ZIP 一括エクスポート（全稼働中文書＆現在絞込条件・展開確認）**:
+   - PC 広幅（例: 1280×860）で、入れ子日本語フォルダ（例: `小説/第一章`）に同一タイトルの Markdown 文書を 2 件（うち 1 件をピン留め・タグ付与）、別フォルダ（例: `メモ`）にプレーンテキスト文書を 1 件作成する。
+   - サイドバー一覧ヘッダに既存の **一括保存** と並んで **復元・ZIP** ボタンが表示されていることを確認し、**復元・ZIP** をクリックする。
+   - **稼働中のすべての文書** を選んだ状態で **ZIP を出力** をクリックする。
+   - 確認項目: `tamatsuzura-archive-YYYY-MM-DD.zip` がダウンロードされ、OS 標準アーカイバまたは `unzip` / Python `zipfile` で文字化けなく展開できること。展開先に `小説/第一章/<タイトル>.md` と `小説/第一章/<タイトル>-2.md`（重複連番）および `メモ/<タイトル>.txt` が生成され、各ファイル冒頭に正しい YAML Frontmatter（`title`, `format`, `folder`, `tags`, `is_pinned`, `created_at`, `updated_at`）と本文が含まれること。
+   - モーダルを閉じてフォルダフィルタで `メモ` のみに絞り込み、`Ctrl+Shift+P`（コマンドパレット）から **バックアップ復元・ZIP 一括出力を開く** を実行し、**現在の絞込条件に一致する文書** を選んで **ZIP を出力** する。
+   - 確認項目: 展開した ZIP に `メモ/<タイトル>.txt` のみ含まれること。
+2. **JSON バックアップ出力→復元インポート往復・不正ファイル拒否・衝突選択・クォータ／オフライン対応**:
+   - フォルダフィルタを解除し、サイドバーの **一括保存** から `tamatsuzura-backup-YYYY-MM-DD.json` をダウンロードする。
+   - **復元・ZIP** モーダルを開き、まず不正 JSON または未知バージョン（例: `{"version":999,"documents":[]}`）の `.json` ファイルを選択する。
+   - 確認項目: モーダル内にエラーアラートが表示され、既存文書へ一切影響しないこと。
+   - 次に先ほど出力した正常なバックアップ JSON ファイルを選択する。
+   - 確認項目: 事前プレビュー（総件数・復元可能・作成予定・重複スキップ・検証エラー）が表示されること。衝突ポリシーを **既存の稼働中文書と重複するエントリをスキップ** へ切り替えると全件が重複スキップ扱いとなり **復元を実行** が無効化されること。
+   - 対象文書のうち 1 件をゴミ箱へ移動して完全削除したうえでモーダルを閉じて再度開く。
+   - 確認項目: モーダル再オープン時に既存文書一覧が自動再取得され、**重複スキップ** のまま作成予定が `1件` に更新されること。**復元を実行 (1件)** を押すと結果レポートに `作成 1 / 重複スキップ 2 / 失敗 0` が表示され、削除した文書がタイトル・本文・形式・フォルダ・タグを維持して復元されること。
+   - 衝突ポリシーを **すべて新規文書として取り込む** へ切り替えて **復元を実行** する。
+   - 確認項目: 全件が新規文書として直列作成され、ピン留めしていた文書は `is_pinned = true`・フォルダ・タグ・本文・形式を保持した状態で復元されること。
+   - （任意・オフライン／クォータ検証）ブラウザをオフライン（DevTools の Offline）に切り替えて ZIP 出力および JSON バックアップ復元を実行したあとオンラインへ復帰する。また管理設定で `MAX_DOCUMENTS_PER_USER` を低い上限にしたローカル環境で上限超過件数の JSON を復元する。
+   - 確認項目: オフライン時はローカルキャッシュ／未同期保存から ZIP 出力でき、復元文書は `local-*` として作成されてオンライン復帰後にピン留め状態を含め自動同期されること。サーバクォータ到達時は残りのリクエストを送信せず安全中断し、作成済み件数・未処理件数・サーバ上限メッセージを含む部分成功レポートが表示されること。
+3. **狭幅モバイル（360×640 / 320×568・タッチ有効）・コンパクト＆標準 44px・ダークモード**:
+   - モバイル幅（360×640 および 320×568、タッチ有効）の **自動** モードでサイドバーの **復元・ZIP** ボタンをタップしてモーダルを開く。
+   - 確認項目: サイドバーおよびモーダル内ともに横溢れゼロ（`scrollWidth <= clientWidth`）であること。
+   - レイアウト密度を **標準** に切り替えてモーダルを開く。
+   - 確認項目: ラジオ選択肢（`.tt-backup-radio-option`）および実行ボタンが 44px 以上のタッチターゲットを維持し、ダークモードでもカード枠・進捗バー・警告／成功レポートのコントラストが保たれること。
+
+**再実施が必要になる変更**: `src/client/src-core/TamaTsuzura/Client/{BackupZip,FileTransfer,QuickPalette,I18n,App,View}.hs`、`src/client/web/{zip-writer.js,browser-bridge.js,styles.css}`、`scripts/build-wasm.sh`、`e2e/tests/30-m52-backup-restore-and-zip-export.spec.mjs` の変更時。
 
 ---
 
