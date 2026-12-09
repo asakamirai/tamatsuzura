@@ -1883,9 +1883,11 @@ spec = do
                     ]
                 ]
             mixedAndTaskHtml `shouldSatisfy`
-                Txt.isInfixOf "<li class=\"tt-md-task-item\"><input"
+                Txt.isInfixOf "<li class=\"tt-md-task-item tt-md-task-item-checked\"><input"
             mixedAndTaskHtml `shouldSatisfy`
-                Txt.isInfixOf "子タスク完了<ul class=\"tt-md-list\"><li class=\"tt-md-task-item\">"
+                Txt.isInfixOf "class=\"tt-md-task-box tt-md-task-box-checked\""
+            mixedAndTaskHtml `shouldSatisfy`
+                Txt.isInfixOf "<span class=\"tt-md-task-text\">子タスク完了</span><ul class=\"tt-md-list\"><li class=\"tt-md-task-item tt-md-task-item-unchecked\">"
             mixedAndTaskHtml `shouldSatisfy`
                 Txt.isInfixOf "<ol class=\"tt-md-list\" start=\"2\"><li>子番号付き</li></ol>"
 
@@ -20844,6 +20846,151 @@ spec = do
             (stExpired, _) <- runUpdateStep env (DocumentLoaded stExpiredOpening.authSessionSeq docMerged.id (Left (ClientHttpError 401 "Unauthorized"))) stExpiredOpening
             stExpired.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
             readIORef titleLogRef `shouldReturn` ["TamaTsuzura"]
+
+    describe "M59 Markdown task checkbox visibility" $ do
+        it "renders distinct checked/unchecked state classes, checkbox attributes, and scoped text wrappers in Miso preview" $ do
+            let taskMd :: Text
+                taskMd = Txt.unlines
+                    [ "- [x] 完了タスク **強調** と `code`"
+                    , ""
+                    , "  完了タスクの2段落目"
+                    , ""
+                    , "  - [ ] 未完了サブタスク"
+                    , ""
+                    , "    子タスクの2段落目"
+                    , "  - 通常の小項目"
+                    , "- [X] 大文字チェック完了"
+                    , "- [ ] 未完了タスク"
+                    , "- [x]"
+                    , "- [ ]"
+                    , "- 通常項目"
+                    , ""
+                    , "1. [x] 番号付き完了タスク"
+                    , "2. [ ] 番号付き未完了タスク"
+                    , ""
+                    , "> - [x] 引用内完了"
+                    , "> - [ ] 引用内未完了"
+                    ]
+                previewHtml :: Text
+                previewHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () () (renderMarkdownView taskMd)))
+                checkedInputTag :: Text
+                checkedInputTag = "<input type=\"checkbox\" class=\"tt-md-task-box tt-md-task-box-checked\" checked disabled/>"
+                uncheckedInputTag :: Text
+                uncheckedInputTag = "<input type=\"checkbox\" class=\"tt-md-task-box tt-md-task-box-unchecked\"  disabled/>"
+            previewHtml `shouldSatisfy`
+                Txt.isInfixOf ("<li class=\"tt-md-task-item tt-md-task-item-checked\">" <> checkedInputTag)
+            previewHtml `shouldSatisfy`
+                Txt.isInfixOf ("<li class=\"tt-md-task-item tt-md-task-item-unchecked\">" <> uncheckedInputTag)
+            -- Multi-paragraph loose checked task emits direct child <p>, while nested unchecked child stays inside child <ul>
+            previewHtml `shouldSatisfy`
+                Txt.isInfixOf
+                    ( "<span class=\"tt-md-task-text\">完了タスク <strong>強調</strong> と <code class=\"tt-md-inline-code\">code</code></span>"
+                        <> "<p>完了タスクの2段落目</p>"
+                        <> "<ul class=\"tt-md-list\"><li class=\"tt-md-task-item tt-md-task-item-unchecked\">"
+                        <> uncheckedInputTag
+                        <> "<span class=\"tt-md-task-text\">未完了サブタスク</span><p>子タスクの2段落目</p></li><li>通常の小項目</li></ul></li>"
+                    )
+            previewHtml `shouldSatisfy`
+                Txt.isInfixOf (checkedInputTag <> "<span class=\"tt-md-task-text\">大文字チェック完了</span>")
+            previewHtml `shouldSatisfy`
+                Txt.isInfixOf (uncheckedInputTag <> "<span class=\"tt-md-task-text\">未完了タスク</span>")
+            -- Empty task items must not emit empty text wrapper spans
+            previewHtml `shouldSatisfy`
+                Txt.isInfixOf ("<li class=\"tt-md-task-item tt-md-task-item-checked\">" <> checkedInputTag <> "</li>")
+            previewHtml `shouldSatisfy`
+                Txt.isInfixOf ("<li class=\"tt-md-task-item tt-md-task-item-unchecked\">" <> uncheckedInputTag <> "</li>")
+            previewHtml `shouldSatisfy`
+                (not . Txt.isInfixOf "<span class=\"tt-md-task-text\"></span>")
+            -- Normal list items do not get task classes
+            previewHtml `shouldSatisfy`
+                Txt.isInfixOf "<li>通常項目</li>"
+            -- Ordered task items also receive state classes and attributes
+            previewHtml `shouldSatisfy`
+                Txt.isInfixOf ("<ol class=\"tt-md-list\"><li class=\"tt-md-task-item tt-md-task-item-checked\">" <> checkedInputTag <> "<span class=\"tt-md-task-text\">番号付き完了タスク</span></li>")
+            previewHtml `shouldSatisfy`
+                Txt.isInfixOf ("<li class=\"tt-md-task-item tt-md-task-item-unchecked\">" <> uncheckedInputTag <> "<span class=\"tt-md-task-text\">番号付き未完了タスク</span></li></ol>")
+            -- Quoted tasks also carry state classes
+            previewHtml `shouldSatisfy`
+                Txt.isInfixOf ("<blockquote class=\"tt-md-quote\"><ul class=\"tt-md-list\"><li class=\"tt-md-task-item tt-md-task-item-checked\">" <> checkedInputTag <> "<span class=\"tt-md-task-text\">引用内完了</span></li>")
+            previewHtml `shouldSatisfy`
+                Txt.isInfixOf (uncheckedInputTag <> "<span class=\"tt-md-task-text\">引用内未完了</span>")
+            -- Vertical Miso preview with tate-chu-yoko preserves task wrapper and TCY inside .tt-md-task-text
+            let verticalPreviewHtml :: Text
+                verticalPreviewHtml = TxtEnc.decodeUtf8Lenient
+                    ( LazyBS.toStrict
+                        ( toHtmlWith () () ()
+                            (renderLocatedMarkdownBlocksWithOptions Nothing True (parseMarkdownLocated "- [x] 12章の校正\n- [ ] 34頁の確認"))
+                        )
+                    )
+            verticalPreviewHtml `shouldSatisfy`
+                Txt.isInfixOf (checkedInputTag <> "<span class=\"tt-md-task-text\"><span class=\"tt-md-tcy\">12</span>章の校正</span>")
+            verticalPreviewHtml `shouldSatisfy`
+                Txt.isInfixOf (uncheckedInputTag <> "<span class=\"tt-md-task-text\"><span class=\"tt-md-tcy\">34</span>頁の確認</span>")
+
+        it "exports matching high-visibility green task checkbox markup and CSS in horizontal and vertical standalone HTML" $ do
+            let taskMd :: Text
+                taskMd = Txt.unlines
+                    [ "- [x] 親タスク完了 `code`"
+                    , ""
+                    , "  親タスク2段落目"
+                    , ""
+                    , "  - [ ] 子タスク未完了"
+                    , "- [ ] 単独未完了"
+                    , "- [x]"
+                    , "- 通常箇条書き"
+                    , ""
+                    , "1. [x] 番号付き完了"
+                    , "2. [ ] 番号付き未完了"
+                    ]
+                blocks :: [MarkdownBlock]
+                blocks = parseMarkdown taskMd
+                horizHtml :: Text
+                horizHtml = renderStandaloneHtmlDocumentWithLayout "タスク確認" HtmlBoutenCss HtmlWritingHorizontal blocks
+                vertHtml :: Text
+                vertHtml = renderStandaloneHtmlDocumentWithLayout "縦タスク確認" HtmlBoutenCss HtmlWritingVertical blocks
+            -- Markup structure and CSS in both horizontal and vertical exports
+            forM_ [horizHtml, vertHtml] $ \ htmlDoc -> do
+                htmlDoc `shouldSatisfy`
+                    Txt.isInfixOf "<li class=\"tt-md-task-item tt-md-task-item-checked\"><input type=\"checkbox\" class=\"tt-md-task-box tt-md-task-box-checked\" checked disabled><span class=\"tt-md-task-text\">親タスク完了 <code>code</code></span><p>親タスク2段落目</p>"
+                htmlDoc `shouldSatisfy`
+                    Txt.isInfixOf "<li class=\"tt-md-task-item tt-md-task-item-unchecked\"><input type=\"checkbox\" class=\"tt-md-task-box tt-md-task-box-unchecked\" disabled><span class=\"tt-md-task-text\">子タスク未完了</span>"
+                htmlDoc `shouldSatisfy`
+                    Txt.isInfixOf "<li class=\"tt-md-task-item tt-md-task-item-checked\"><input type=\"checkbox\" class=\"tt-md-task-box tt-md-task-box-checked\" checked disabled></li>"
+                htmlDoc `shouldSatisfy`
+                    Txt.isInfixOf "<li>通常箇条書き</li>"
+                htmlDoc `shouldSatisfy`
+                    Txt.isInfixOf "<ol>\n<li class=\"tt-md-task-item tt-md-task-item-checked\"><input type=\"checkbox\" class=\"tt-md-task-box tt-md-task-box-checked\" checked disabled><span class=\"tt-md-task-text\">番号付き完了</span></li>"
+                htmlDoc `shouldSatisfy`
+                    Txt.isInfixOf "<li class=\"tt-md-task-item tt-md-task-item-unchecked\"><input type=\"checkbox\" class=\"tt-md-task-box tt-md-task-box-unchecked\" disabled><span class=\"tt-md-task-text\">番号付き未完了</span></li>\n</ol>"
+                -- Green palette tokens, dark mode, print exact color adjust & light color-scheme, forced-colors, inline code contrast, no data: URI, no strikethrough
+                htmlDoc `shouldSatisfy` Txt.isInfixOf "--tt-task-checked-bg: #15803d;"
+                htmlDoc `shouldSatisfy` Txt.isInfixOf "--tt-task-checked-bg: #229144;"
+                htmlDoc `shouldSatisfy` Txt.isInfixOf "--tt-task-unchecked-bg: #111827;"
+                htmlDoc `shouldSatisfy` Txt.isInfixOf "--tt-task-checked-text: #9ca3af;"
+                htmlDoc `shouldSatisfy` Txt.isInfixOf "color-scheme: light; --tt-task-checked-bg: #15803d;"
+                htmlDoc `shouldSatisfy` Txt.isInfixOf "--tt-task-unchecked-border: #334155;"
+                htmlDoc `shouldSatisfy` Txt.isInfixOf "--tt-task-checked-text: #475569;"
+                htmlDoc `shouldSatisfy` Txt.isInfixOf "background: #f3f4f6; color: #334155;"
+                htmlDoc `shouldSatisfy` Txt.isInfixOf "pre code { padding: 0; background: transparent; color: inherit; }"
+                htmlDoc `shouldSatisfy` Txt.isInfixOf "pre, code { background: #1f2937; color: #e5e7eb; }"
+                htmlDoc `shouldSatisfy` Txt.isInfixOf "clip-path: polygon("
+                htmlDoc `shouldSatisfy` Txt.isInfixOf "print-color-adjust: exact;"
+                htmlDoc `shouldSatisfy` Txt.isInfixOf "@media (forced-colors: active)"
+                htmlDoc `shouldSatisfy` Txt.isInfixOf ".tt-md-task-item-checked > .tt-md-task-text, .tt-md-task-item-checked > p { color: var(--tt-task-checked-text); }"
+                htmlDoc `shouldSatisfy` Txt.isInfixOf "-webkit-writing-mode: horizontal-tb; writing-mode: horizontal-tb;"
+                htmlDoc `shouldSatisfy` (not . Txt.isInfixOf "data:image/svg+xml")
+                htmlDoc `shouldSatisfy` (not . Txt.isInfixOf "line-through")
+                -- Dark media block must come AFTER base code rule and BEFORE @media print so cascade overrides work properly
+                let (beforeDark, afterDark) = Txt.breakOn "@media (prefers-color-scheme: dark)" htmlDoc
+                beforeDark `shouldSatisfy` Txt.isInfixOf "background: #f3f4f6; color: #334155;"
+                afterDark  `shouldSatisfy` Txt.isInfixOf "@media print"
+            -- Writing-direction-specific task alignment CSS (including nested list rules)
+            horizHtml `shouldSatisfy` Txt.isInfixOf ".tt-md-task-item { list-style: none; margin-left: -1.2rem; }"
+            horizHtml `shouldSatisfy` Txt.isInfixOf "li > ul > .tt-md-task-item, li > ol > .tt-md-task-item { margin-left: 0; }"
+            vertHtml  `shouldSatisfy` Txt.isInfixOf ".tt-md-task-item { list-style: none; margin-left: 0; margin-top: -1.2rem; }"
+            vertHtml  `shouldSatisfy` Txt.isInfixOf "li > ul > .tt-md-task-item, li > ol > .tt-md-task-item { margin-top: 0; }"
+            vertHtml  `shouldSatisfy` Txt.isInfixOf ".tt-md-task-box { margin: 0 0 0.48rem 0; vertical-align: middle; }"
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

@@ -557,6 +557,12 @@
     --tt-syn-literal: #14532d;
     --tt-syn-comment: #475569;
     --tt-syn-code: #0f172a;
+    --tt-task-checked-bg: #15803d;
+    --tt-task-checked-border: #15803d;
+    --tt-task-checked-mark: #ffffff;
+    --tt-task-unchecked-bg: #ffffff;
+    --tt-task-unchecked-border: #334155;
+    --tt-task-checked-text: #475569;
   }
 
   html,
@@ -701,6 +707,31 @@
 
   .tt-md-preview a {
     color: #000000 !important;
+  }
+
+  .tt-md-task-box {
+    background-color: var(--tt-task-unchecked-bg) !important;
+    border-color: var(--tt-task-unchecked-border) !important;
+    opacity: 1 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .tt-md-task-box:checked,
+  .tt-md-task-box-checked {
+    background-color: var(--tt-task-checked-bg) !important;
+    border-color: var(--tt-task-checked-border) !important;
+  }
+
+  .tt-md-task-box::before {
+    background-color: var(--tt-task-checked-mark) !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .tt-md-task-item-checked > .tt-md-task-text,
+  .tt-md-task-item-checked > p {
+    color: var(--tt-task-checked-text) !important;
   }
 
   .tt-md-quote {

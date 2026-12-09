@@ -1957,6 +1957,16 @@ renderBlock _ _ extraAttrs (MdTable aligns headers rows) =
 renderBlock _ _ extraAttrs MdThematicBreak =
     H.hr_ (HP.class_ "tt-md-hr" : extraAttrs)
 
+-- | タスクリスト項目要素に付与する CSS クラス名（チェック状態で分離）。
+taskItemClassName :: Bool -> Text
+taskItemClassName True  = "tt-md-task-item tt-md-task-item-checked"
+taskItemClassName False = "tt-md-task-item tt-md-task-item-unchecked"
+
+-- | タスクリストのチェックボックス要素に付与する CSS クラス名（チェック状態で分離）。
+taskBoxClassName :: Bool -> Text
+taskBoxClassName True  = "tt-md-task-box tt-md-task-box-checked"
+taskBoxClassName False = "tt-md-task-box tt-md-task-box-unchecked"
+
 renderListItem ::
        forall context props model action.
        Maybe (CodeBlockCopyConfig action)
@@ -1973,15 +1983,20 @@ renderListItem mCopyCfg useTcy item =
             Nothing ->
                 H.li_ [] (inlineViews <> childViews)
             Just isDone ->
-                H.li_ [ HP.class_ "tt-md-task-item" ]
-                    ( H.input_
-                        [ HP.type_ "checkbox"
-                        , HP.class_ "tt-md-task-box"
-                        , HP.checked_ isDone
-                        , HP.disabled_
+                let contentViews :: [View context props model action]
+                    contentViews =
+                        [ H.span_ [ HP.class_ "tt-md-task-text" ] inlineViews
+                        | not (null inlineViews)
                         ]
-                    : (inlineViews <> childViews)
-                    )
+                in  H.li_ [ HP.class_ (ms (taskItemClassName isDone)) ]
+                        ( H.input_
+                            [ HP.type_ "checkbox"
+                            , HP.class_ (ms (taskBoxClassName isDone))
+                            , HP.checked_ isDone
+                            , HP.disabled_
+                            ]
+                        : (contentViews <> childViews)
+                        )
 
 renderInlineViews :: Bool -> Bool -> MarkdownInline -> [View context props model action]
 renderInlineViews useTcy _ (InlineText txt)
@@ -2373,16 +2388,38 @@ wrapStandaloneHtmlDocument writingDir docTitle bodyHtml =
             HtmlWritingHorizontal -> "tt-md-preview"
             HtmlWritingVertical   -> "tt-md-preview tt-md-preview-vertical"
 
+        standaloneTaskDarkVars :: Text
+        standaloneTaskDarkVars =
+            "--tt-task-checked-bg: #229144; --tt-task-checked-border: #2ea043; --tt-task-checked-mark: #ffffff; --tt-task-unchecked-bg: #111827; --tt-task-unchecked-border: #94a3b8; --tt-task-checked-text: #9ca3af;"
+
+        standaloneTaskPrintVars :: Text
+        standaloneTaskPrintVars =
+            "--tt-task-checked-bg: #15803d; --tt-task-checked-border: #15803d; --tt-task-checked-mark: #ffffff; --tt-task-unchecked-bg: #ffffff; --tt-task-unchecked-border: #334155; --tt-task-checked-text: #475569;"
+
+        standaloneTaskBoxCss :: [Text]
+        standaloneTaskBoxCss =
+            [ ".tt-md-task-box { box-sizing: border-box; -webkit-appearance: none; appearance: none; display: inline-block; position: relative; width: 1.12em; height: 1.12em; margin: 0 0.48rem 0 0; padding: 0; border: 2px solid var(--tt-task-unchecked-border); border-radius: 0.24em; background-color: var(--tt-task-unchecked-bg); font-size: inherit; line-height: 1; vertical-align: -0.18em; flex-shrink: 0; opacity: 1; cursor: default; -webkit-writing-mode: horizontal-tb; writing-mode: horizontal-tb; -webkit-print-color-adjust: exact; print-color-adjust: exact; }\n"
+            , ".tt-md-task-box:disabled { opacity: 1; }\n"
+            , ".tt-md-task-box::before { content: \"\"; position: absolute; top: 50%; left: 50%; width: 0.68em; height: 0.68em; transform: translate(-50%, -50%) scale(0); background-color: var(--tt-task-checked-mark); -webkit-clip-path: polygon(14% 48%, 2% 60%, 40% 96%, 98% 22%, 85% 10%, 39% 68%); clip-path: polygon(14% 48%, 2% 60%, 40% 96%, 98% 22%, 85% 10%, 39% 68%); -webkit-print-color-adjust: exact; print-color-adjust: exact; }\n"
+            , ".tt-md-task-box:checked, .tt-md-task-box-checked { border-color: var(--tt-task-checked-border); background-color: var(--tt-task-checked-bg); }\n"
+            , ".tt-md-task-box:checked::before, .tt-md-task-box-checked::before { transform: translate(-50%, -50%) scale(1); }\n"
+            , ".tt-md-task-item-checked > .tt-md-task-text, .tt-md-task-item-checked > p { color: var(--tt-task-checked-text); }\n"
+            , "@media (forced-colors: active) { .tt-md-task-box { forced-color-adjust: none; background-color: Canvas; border-color: CanvasText; } .tt-md-task-box:checked, .tt-md-task-box-checked { background-color: Highlight; border-color: Highlight; } .tt-md-task-box::before { background-color: HighlightText; } }\n"
+            ]
+
         layoutCss :: [Text]
         layoutCss = case writingDir of
             HtmlWritingHorizontal ->
                 [ "body { max-width: 48rem; margin: 2rem auto; padding: 0 1.25rem; line-height: 1.9; font-family: system-ui, -apple-system, sans-serif; color: #1f2937; background: #ffffff; }\n"
-                , "@media (prefers-color-scheme: dark) { body { color: #e5e7eb; background: #111827; } a { color: #93c5fd; } pre, code { background: #1f2937; } blockquote { border-color: #4b5563; color: #d1d5db; } th, td { border-color: #374151; } }\n"
                 , "h1, h2, h3, h4, h5, h6 { line-height: 1.4; margin-top: 1.6em; }\n"
                 , "p { margin: 0.9em 0; }\n"
-                , "pre { overflow-x: auto; padding: 0.85rem 1rem; border-radius: 6px; background: #f3f4f6; }\n"
-                , "code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; padding: 0.1em 0.3em; border-radius: 4px; background: #f3f4f6; }\n"
-                , "pre code { padding: 0; background: transparent; }\n"
+                , "ul, ol { padding-left: 1.5rem; margin: 0.5em 0; }\n"
+                , "li > ul, li > ol { margin: 0.25em 0; }\n"
+                , ".tt-md-task-item { list-style: none; margin-left: -1.2rem; }\n"
+                , "li > ul > .tt-md-task-item, li > ol > .tt-md-task-item { margin-left: 0; }\n"
+                , "pre { overflow-x: auto; padding: 0.85rem 1rem; border-radius: 6px; background: #f3f4f6; color: #1f2937; }\n"
+                , "code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; padding: 0.1em 0.3em; border-radius: 4px; background: #f3f4f6; color: #334155; }\n"
+                , "pre code { padding: 0; background: transparent; color: inherit; }\n"
                 , "blockquote { margin: 1em 0; padding: 0.25rem 1rem; border-left: 3px solid #cbd5e1; color: #4b5563; }\n"
                 , ".tt-md-table-wrap { overflow-x: auto; margin: 1em 0; }\n"
                 , "table { border-collapse: collapse; width: 100%; }\n"
@@ -2391,19 +2428,25 @@ wrapStandaloneHtmlDocument writingDir docTitle bodyHtml =
                 , ".tt-md-ruby { ruby-position: over; }\n"
                 , ".tt-md-ruby rt { font-size: 0.58em; line-height: 1.1; }\n"
                 , ".tt-md-bouten { -webkit-text-emphasis: filled dot; text-emphasis: filled dot; -webkit-text-emphasis-position: over right; text-emphasis-position: over right; -webkit-text-emphasis-color: currentColor; text-emphasis-color: currentColor; }\n"
-                , "@media print { body { max-width: none; margin: 0; padding: 0; color: #000000; background: #ffffff; } a { color: #000000; text-decoration: underline; } blockquote { color: #1f2937; border-color: #9ca3af; } th, td { border-color: #d1d5db; } pre { background: #f8fafc; color: #000000; border: 1px solid #d1d5db; white-space: pre-wrap; word-break: break-word; overflow: visible; } code { background: #f3f4f6; color: #000000; } h1, h2, h3, h4, h5, h6 { break-after: avoid; page-break-after: avoid; } pre, blockquote, tr, img { break-inside: avoid; page-break-inside: avoid; } }\n"
                 ]
+                    <> standaloneTaskBoxCss
+                    <> [ "@media (prefers-color-scheme: dark) { :root { " <> standaloneTaskDarkVars <> " } body { color: #e5e7eb; background: #111827; } a { color: #93c5fd; } pre, code { background: #1f2937; color: #e5e7eb; } blockquote { border-color: #4b5563; color: #d1d5db; } th, td { border-color: #374151; } }\n"
+                       , "@media print { :root { color-scheme: light; " <> standaloneTaskPrintVars <> " } body { max-width: none; margin: 0; padding: 0; color: #000000; background: #ffffff; } a { color: #000000; text-decoration: underline; } blockquote { color: #1f2937; border-color: #9ca3af; } th, td { border-color: #d1d5db; } pre { background: #f8fafc; color: #000000; border: 1px solid #d1d5db; white-space: pre-wrap; word-break: break-word; overflow: visible; } code { background: #f3f4f6; color: #000000; } h1, h2, h3, h4, h5, h6 { break-after: avoid; page-break-after: avoid; } pre, blockquote, tr, img { break-inside: avoid; page-break-inside: avoid; } }\n"
+                       ]
             HtmlWritingVertical ->
                 [ "html { writing-mode: vertical-rl; -webkit-writing-mode: vertical-rl; text-orientation: mixed; height: 100%; }\n"
                 , "body { margin: 0; padding: 2rem 2.25rem; box-sizing: border-box; height: 100dvh; line-height: 2.0; font-size: 17px; font-family: \"Hiragino Mincho ProN\", \"BIZ UDPMincho\", \"Yu Mincho\", \"Noto Serif JP\", Georgia, serif; color: #1f2937; background: #ffffff; overflow-x: auto; overflow-y: hidden; }\n"
-                , "@media (prefers-color-scheme: dark) { body { color: #e5e7eb; background: #111827; } a { color: #93c5fd; } h1 { border-color: #374151; } pre, code { background: #1f2937; } blockquote { border-color: #4b5563; color: #d1d5db; } th, td { border-color: #374151; } hr { border-color: #374151; } }\n"
                 , ".tt-md-preview-vertical { max-height: 38rem; margin-block: 0; margin-inline: auto; }\n"
                 , "h1, h2, h3, h4, h5, h6 { line-height: 1.5; margin: 0 1.4em 0 0.7em; }\n"
                 , "h1 { border-left: 1px solid #cbd5e1; padding-left: 0.4em; }\n"
                 , "p { margin: 0 0.9em; text-align: justify; }\n"
-                , "pre { writing-mode: horizontal-tb; -webkit-writing-mode: horizontal-tb; max-width: min(38rem, 85vw); max-height: 100%; overflow: auto; padding: 0.85rem 1rem; margin: 0 1rem; border-radius: 6px; background: #f3f4f6; }\n"
-                , "code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; padding: 0.15em 0.1em; border-radius: 4px; background: #f3f4f6; }\n"
-                , "pre code { padding: 0; background: transparent; }\n"
+                , "ul, ol { padding-left: 0; padding-top: 1.5rem; margin: 0 0.55em; }\n"
+                , "li > ul, li > ol { margin: 0 0.25em; }\n"
+                , ".tt-md-task-item { list-style: none; margin-left: 0; margin-top: -1.2rem; }\n"
+                , "li > ul > .tt-md-task-item, li > ol > .tt-md-task-item { margin-top: 0; }\n"
+                , "pre { writing-mode: horizontal-tb; -webkit-writing-mode: horizontal-tb; max-width: min(38rem, 85vw); max-height: 100%; overflow: auto; padding: 0.85rem 1rem; margin: 0 1rem; border-radius: 6px; background: #f3f4f6; color: #1f2937; }\n"
+                , "code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; padding: 0.15em 0.1em; border-radius: 4px; background: #f3f4f6; color: #334155; }\n"
+                , "pre code { padding: 0; background: transparent; color: inherit; }\n"
                 , "blockquote { margin: 0 1em; padding: 0.65rem 0.25rem 0.25rem; border-top: 3px solid #cbd5e1; color: #4b5563; }\n"
                 , ".tt-md-table-wrap { writing-mode: horizontal-tb; -webkit-writing-mode: horizontal-tb; max-width: min(40rem, 85vw); max-height: 100%; overflow: auto; margin: 0 1rem; }\n"
                 , "table { border-collapse: collapse; width: auto; min-width: 100%; }\n"
@@ -2414,14 +2457,18 @@ wrapStandaloneHtmlDocument writingDir docTitle bodyHtml =
                 , ".tt-md-ruby rt { font-size: 0.56em; line-height: 1.1; }\n"
                 , ".tt-md-bouten { -webkit-text-emphasis: filled dot; text-emphasis: filled dot; -webkit-text-emphasis-position: over right; text-emphasis-position: over right; -webkit-text-emphasis-color: currentColor; text-emphasis-color: currentColor; }\n"
                 , ".tt-md-tcy { -webkit-text-combine: horizontal; text-combine-upright: all; }\n"
-                , "@media print { html, body { height: auto; overflow: visible; padding: 0; color: #000000; background: #ffffff; } .tt-md-preview-vertical { max-height: none; } a { color: #000000; text-decoration: underline; } h1 { border-color: #cbd5e1; } blockquote { color: #1f2937; border-color: #9ca3af; } .tt-md-table-wrap { max-width: none; max-height: none; overflow: visible; } th, td { border-color: #d1d5db; } hr { border-color: #cbd5e1; } pre { background: #f8fafc; color: #000000; border: 1px solid #d1d5db; max-width: none; max-height: none; white-space: pre-wrap; word-break: break-word; overflow: visible; } code { background: #f3f4f6; color: #000000; } h1, h2, h3, h4, h5, h6 { break-after: avoid; page-break-after: avoid; } pre, blockquote, tr, img { break-inside: avoid; page-break-inside: avoid; } }\n"
                 ]
+                    <> standaloneTaskBoxCss
+                    <> [ ".tt-md-task-box { margin: 0 0 0.48rem 0; vertical-align: middle; }\n"
+                       , "@media (prefers-color-scheme: dark) { :root { " <> standaloneTaskDarkVars <> " } body { color: #e5e7eb; background: #111827; } a { color: #93c5fd; } h1 { border-color: #374151; } pre, code { background: #1f2937; color: #e5e7eb; } blockquote { border-color: #4b5563; color: #d1d5db; } th, td { border-color: #374151; } hr { border-color: #374151; } }\n"
+                       , "@media print { :root { color-scheme: light; " <> standaloneTaskPrintVars <> " } html, body { height: auto; overflow: visible; padding: 0; color: #000000; background: #ffffff; } .tt-md-preview-vertical { max-height: none; } a { color: #000000; text-decoration: underline; } h1 { border-color: #cbd5e1; } blockquote { color: #1f2937; border-color: #9ca3af; } .tt-md-table-wrap { max-width: none; max-height: none; overflow: visible; } th, td { border-color: #d1d5db; } hr { border-color: #cbd5e1; } pre { background: #f8fafc; color: #000000; border: 1px solid #d1d5db; max-width: none; max-height: none; white-space: pre-wrap; word-break: break-word; overflow: visible; } code { background: #f3f4f6; color: #000000; } h1, h2, h3, h4, h5, h6 { break-after: avoid; page-break-after: avoid; } pre, blockquote, tr, img { break-inside: avoid; page-break-inside: avoid; } }\n"
+                       ]
     in  Txt.concat
             ( [ "<!DOCTYPE html>\n<html lang=\"ja\">\n<head>\n<meta charset=\"utf-8\">\n"
               , "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
               , "<title>", safeTitle, "</title>\n"
               , "<style>\n"
-              , ":root { color-scheme: light dark; }\n"
+              , ":root { color-scheme: light dark; --tt-task-checked-bg: #15803d; --tt-task-checked-border: #15803d; --tt-task-checked-mark: #ffffff; --tt-task-unchecked-bg: #ffffff; --tt-task-unchecked-border: #64748b; --tt-task-checked-text: #64748b; }\n"
               ]
                 <> layoutCss
                 <> [ "</style>\n</head>\n<body>\n<main class=\"", mainClass, "\">\n"
@@ -2523,16 +2570,26 @@ renderHtmlBlock _ _ MdThematicBreak =
 
 renderHtmlListItem :: HtmlBoutenStyle -> Bool -> ListItem -> Text
 renderHtmlListItem bStyle useTcy item =
-    let checkHtml :: Text
-        checkHtml = case item.taskChecked of
-            Nothing    -> ""
-            Just True  -> "<input type=\"checkbox\" checked disabled> "
-            Just False -> "<input type=\"checkbox\" disabled> "
-        inlinesHtml :: Text
+    let inlinesHtml :: Text
         inlinesHtml = Txt.concat (map (renderHtmlInline bStyle useTcy) item.content)
         childrenHtml :: Text
         childrenHtml = Txt.concat (map (renderHtmlBlock bStyle useTcy) item.children)
-    in  "<li>" <> checkHtml <> inlinesHtml <> childrenHtml <> "</li>\n"
+    in  case item.taskChecked of
+            Nothing ->
+                "<li>" <> inlinesHtml <> childrenHtml <> "</li>\n"
+            Just isDone ->
+                let checkedAttr :: Text
+                    checkedAttr = if isDone then " checked" else ""
+                    textHtml :: Text
+                    textHtml =
+                        if Txt.null inlinesHtml
+                            then ""
+                            else "<span class=\"tt-md-task-text\">" <> inlinesHtml <> "</span>"
+                in  "<li class=\"" <> taskItemClassName isDone <> "\">"
+                        <> "<input type=\"checkbox\" class=\"" <> taskBoxClassName isDone <> "\"" <> checkedAttr <> " disabled>"
+                        <> textHtml
+                        <> childrenHtml
+                        <> "</li>\n"
 
 renderHtmlInline :: HtmlBoutenStyle -> Bool -> MarkdownInline -> Text
 renderHtmlInline _ useTcy (InlineText txt) =

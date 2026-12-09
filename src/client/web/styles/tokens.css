@@ -56,6 +56,12 @@
   --tt-inv-fullwidth-bg: rgba(31, 95, 153, 0.09);
   --tt-inv-trailing-bg: rgba(198, 40, 40, 0.14);
   --tt-inv-trailing-border: rgba(198, 40, 40, 0.65);
+  --tt-task-checked-bg: #15803d;
+  --tt-task-checked-border: #15803d;
+  --tt-task-checked-mark: #ffffff;
+  --tt-task-unchecked-bg: #ffffff;
+  --tt-task-unchecked-border: #64748b;
+  --tt-task-checked-text: #64748b;
 }
 
 :root[data-font-size="small"] {
@@ -154,6 +160,12 @@
   --tt-inv-fullwidth-bg: rgba(124, 192, 255, 0.14);
   --tt-inv-trailing-bg: rgba(246, 140, 151, 0.2);
   --tt-inv-trailing-border: rgba(246, 140, 151, 0.72);
+  --tt-task-checked-bg: #229144;
+  --tt-task-checked-border: #2ea043;
+  --tt-task-checked-mark: #ffffff;
+  --tt-task-unchecked-bg: #181f29;
+  --tt-task-unchecked-border: #94a3b8;
+  --tt-task-checked-text: #8395ad;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -214,6 +226,12 @@
     --tt-inv-fullwidth-bg: rgba(124, 192, 255, 0.14);
     --tt-inv-trailing-bg: rgba(246, 140, 151, 0.2);
     --tt-inv-trailing-border: rgba(246, 140, 151, 0.72);
+    --tt-task-checked-bg: #229144;
+    --tt-task-checked-border: #2ea043;
+    --tt-task-checked-mark: #ffffff;
+    --tt-task-unchecked-bg: #181f29;
+    --tt-task-unchecked-border: #94a3b8;
+    --tt-task-checked-text: #8395ad;
   }
 }
 

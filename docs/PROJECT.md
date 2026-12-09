@@ -24,7 +24,7 @@
 
 ## 次のタスク
 
-- [ ] **M59 Phase 1**: Markdown レンダラ（プレビュー／スタンドアロン HTML）・テーマトークン・縦書き／印刷 CSS 実装と単体テスト
+- [x] **M59 Phase 1**: Markdown レンダラ（プレビュー／スタンドアロン HTML）・テーマトークン・縦書き／印刷 CSS 実装と単体テスト
 - [ ] **M59 Phase 2**: Playwright E2E 検証・ドキュメント同期・M59 完了アーカイブ
 
 ※ 完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md)、実稼働テスト手順は [LIVE_TESTS.md](./LIVE_TESTS.md) を参照。

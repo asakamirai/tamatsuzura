@@ -782,8 +782,8 @@
 }
 
 :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-task-box {
-  margin-right: 0;
-  margin-bottom: 0.45rem;
+  margin: 0 0 0.48rem 0;
+  vertical-align: middle;
 }
 
 :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-hr {
