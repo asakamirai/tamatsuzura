@@ -1,8 +1,17 @@
-{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Server.Static
-    ( staticFilesMiddleware
+    ( CachedStaticRoot
+    , cachedCanonicalRoot
+    , prepareStaticRoot
+    , mkStaticFilesMiddleware
+    , staticFilesMiddleware
+    , staticFilesMiddlewareWithRoot
     , resolveStaticAssetPath
+    , resolveStaticAssetPathFromCanon
     , isDocumentRouteSegments
     , isContentHashedOsPath
     , isPrecompressibleOsPath
@@ -23,6 +32,7 @@ import           Data.ByteString                 (ByteString)
 import qualified Data.ByteString.Char8           as BS8
 import qualified Data.Char                       as Char
 import           Data.Either                     (fromRight, isRight)
+import           Data.IORef                      (atomicWriteIORef, newIORef, readIORef)
 import           Data.List                       (sortBy)
 import           Data.Maybe                      (fromMaybe, isJust, mapMaybe)
 import           Data.Ord                        (Down(..), comparing)
@@ -192,91 +202,159 @@ negotiateAcceptEncoding hasBr hasGz (Just rawHeader) =
     trimBs :: ByteString -> ByteString
     trimBs = BS8.dropWhileEnd Char.isSpace . BS8.dropWhile Char.isSpace
 
+-- | 起動時に正規化済みの静的アセット配信ルートおよび事前エンコード済み圧縮サイドカー拡張子。
+-- Warp 常駐運用でリクエストごとに @canonicalizePath rootDir@ を再実行する無駄な I/O を排除する。
+data CachedStaticRoot = CachedStaticRoot
+    { canonicalRoot :: !OS.OsPath
+      -- ^ 正規化済み配信ルートディレクトリパス
+    , brSuffix      :: !OS.OsPath
+      -- ^ 事前エンコード済み @.br@ 拡張子
+    , gzSuffix      :: !OS.OsPath
+      -- ^ 事前エンコード済み @.gz@ 拡張子
+    } deriving (Eq, Show)
+
+-- | 'CachedStaticRoot' が保持する正規化済みルートパスを返す。
+cachedCanonicalRoot :: CachedStaticRoot -> OS.OsPath
+cachedCanonicalRoot root = root.canonicalRoot
+
+-- | 指定ディレクトリが存在する場合に正規化パスおよび圧縮サイドカー拡張子を事前解決して返す。
+-- 非存在ディレクトリ時は 'Nothing' を返し、起動後に生成されたディレクトリの遅延解決を妨げない。
+prepareStaticRoot :: OS.OsPath -> IO (Maybe CachedStaticRoot)
+prepareStaticRoot rootDir = do
+    exists <- Dir.doesDirectoryExist rootDir
+    if not exists
+        then pure Nothing
+        else do
+            eRootCanon <- try (Dir.canonicalizePath rootDir) :: IO (Either IOException OS.OsPath)
+            eBrSuffix  <- try (OS.encodeFS ".br") :: IO (Either IOException OS.OsPath)
+            eGzSuffix  <- try (OS.encodeFS ".gz") :: IO (Either IOException OS.OsPath)
+            pure $ case (eRootCanon, eBrSuffix, eGzSuffix) of
+                (Right rootCanon, Right brSuf, Right gzSuf) ->
+                    Just CachedStaticRoot
+                        { canonicalRoot = rootCanon
+                        , brSuffix      = brSuf
+                        , gzSuffix      = gzSuf
+                        }
+                _ -> Nothing
+
+-- | 配信ルートの正規化パスを起動時に 1 回キャッシュする Warp 向け静的アセット配信ミドルウェアを構築する。
+-- ルートが起動時に未存在だった場合のみ初回アクセス成功時に遅延キャッシュし、以降は
+-- リクエストごとの @canonicalizePath rootDir@ をゼロにする (各対象ファイルおよびサイドカーの
+-- シンボリックリンク・トラバーサル containment 検証は毎リクエスト厳格に維持する)。
+mkStaticFilesMiddleware :: OS.OsPath -> IO Wai.Middleware
+mkStaticFilesMiddleware rootDir = do
+    mInitial <- prepareStaticRoot rootDir
+    cacheRef <- newIORef mInitial
+    let loadRoot :: IO (Maybe CachedStaticRoot)
+        loadRoot = do
+            mCached <- readIORef cacheRef
+            case mCached of
+                Just cached -> pure (Just cached)
+                Nothing     -> do
+                    mResolved <- prepareStaticRoot rootDir
+                    case mResolved of
+                        Just cached -> do
+                            atomicWriteIORef cacheRef (Just cached)
+                            pure (Just cached)
+                        Nothing ->
+                            pure Nothing
+    pure (staticFilesMiddlewareWithRoot loadRoot)
+
 -- | Warp 開発・スタンドアロン運用時に静的アセット (@dist/web/@ 等) を配信するミドルウェア。
 -- @/api@ および @/api/...@ へのリクエストは一切介入せず内側の REST API アプリへ委譲する。
 -- パストラバーサルおよびシンボリックリンクによるルート外脱出を厳格に拒否し、
 -- @Accept-Encoding@ に応じた事前圧縮サイドカー (@.br@ / @.gz@) 配信、ハッシュ付きアセットの
 -- @immutable@ 長期キャッシュ、および @ETag@ / @If-None-Match@ による @304 Not Modified@ に対応する。
+-- 起動時キャッシュを有効にする場合は 'mkStaticFilesMiddleware' を用いる。
 staticFilesMiddleware :: OS.OsPath -> Wai.Middleware
-staticFilesMiddleware rootDir apiApp req respond
+staticFilesMiddleware rootDir = staticFilesMiddlewareWithRoot (prepareStaticRoot rootDir)
+
+-- | キャッシュ済みルート供給関数を受け取る静的アセット配信ミドルウェア本体。
+staticFilesMiddlewareWithRoot :: IO (Maybe CachedStaticRoot) -> Wai.Middleware
+staticFilesMiddlewareWithRoot loadStaticRoot apiApp req respond
     | isApiPath (Wai.pathInfo req) = apiApp req respond
     | method /= Http.methodGet && method /= Http.methodHead =
         respond methodNotAllowedResponse
     | otherwise = do
-        mTarget <- resolveStaticAssetPath rootDir (Wai.pathInfo req)
-        case mTarget of
+        mRoot <- loadStaticRoot
+        case mRoot of
             Nothing ->
                 respond notFoundResponse
-            Just filePath -> do
-                let mCombinedAcceptEnc :: Maybe ByteString
-                    mCombinedAcceptEnc =
-                        case [v | (k, v) <- Wai.requestHeaders req, k == Http.hAcceptEncoding] of
-                            []   -> Nothing
-                            vals -> Just (BS8.intercalate ", " vals)
-                (chosenEnc, servedPath, hasAnyCompressed) <-
-                    resolveNegotiatedVariant rootDir filePath mCombinedAcceptEnc
-                mMeta <- readFileMeta servedPath
-                let mime :: ByteString
-                    mime = contentTypeForOsPath filePath
+            Just staticRoot -> do
+                mTarget <- resolveStaticAssetPathFromCanon staticRoot.canonicalRoot (Wai.pathInfo req)
+                case mTarget of
+                    Nothing ->
+                        respond notFoundResponse
+                    Just filePath -> do
+                        let mCombinedAcceptEnc :: Maybe ByteString
+                            mCombinedAcceptEnc =
+                                case [v | (k, v) <- Wai.requestHeaders req, k == Http.hAcceptEncoding] of
+                                    []   -> Nothing
+                                    vals -> Just (BS8.intercalate ", " vals)
+                        (chosenEnc, servedPath, hasAnyCompressed) <-
+                            resolveNegotiatedVariant staticRoot filePath mCombinedAcceptEnc
+                        mMeta <- readFileMeta servedPath
+                        let mime :: ByteString
+                            mime = contentTypeForOsPath filePath
 
-                    cacheControl :: ByteString
-                    cacheControl = cacheControlForOsPath filePath
+                            cacheControl :: ByteString
+                            cacheControl = cacheControlForOsPath filePath
 
-                    mEtag :: Maybe ByteString
-                    mEtag = fmap (uncurry (formatWeakETagForEncoding chosenEnc)) mMeta
+                            mEtag :: Maybe ByteString
+                            mEtag = fmap (uncurry (formatWeakETagForEncoding chosenEnc)) mMeta
 
-                    etagHeaders :: Http.ResponseHeaders
-                    etagHeaders = case mEtag of
-                        Just etag -> [("ETag", etag)]
-                        Nothing   -> []
+                            etagHeaders :: Http.ResponseHeaders
+                            etagHeaders = case mEtag of
+                                Just etag -> [("ETag", etag)]
+                                Nothing   -> []
 
-                    encodingHeaders :: Http.ResponseHeaders
-                    encodingHeaders = case encodingHeaderValue chosenEnc of
-                        Just encVal -> [(Http.hContentEncoding, encVal)]
-                        Nothing     -> []
+                            encodingHeaders :: Http.ResponseHeaders
+                            encodingHeaders = case encodingHeaderValue chosenEnc of
+                                Just encVal -> [(Http.hContentEncoding, encVal)]
+                                Nothing     -> []
 
-                    varyHeaders :: Http.ResponseHeaders
-                    varyHeaders =
-                        [ (Http.hVary, "Accept-Encoding")
-                        | hasAnyCompressed || isPrecompressibleOsPath filePath
-                        ]
+                            varyHeaders :: Http.ResponseHeaders
+                            varyHeaders =
+                                [ (Http.hVary, "Accept-Encoding")
+                                | hasAnyCompressed || isPrecompressibleOsPath filePath
+                                ]
 
-                    swScopeHeaders :: Http.ResponseHeaders
-                    swScopeHeaders =
-                        case OS.decodeUtf (OS.takeFileName filePath) of
-                            Right "sw.js" -> [("Service-Worker-Allowed", "/")]
-                            _             -> []
+                            swScopeHeaders :: Http.ResponseHeaders
+                            swScopeHeaders =
+                                case OS.decodeUtf (OS.takeFileName filePath) of
+                                    Right "sw.js" -> [("Service-Worker-Allowed", "/")]
+                                    _             -> []
 
-                    headLengthHeaders :: Http.ResponseHeaders
-                    headLengthHeaders = case mMeta of
-                        Just (sz, _) -> [(Http.hContentLength, BS8.pack (show sz))]
-                        Nothing      -> []
+                            headLengthHeaders :: Http.ResponseHeaders
+                            headLengthHeaders = case mMeta of
+                                Just (sz, _) -> [(Http.hContentLength, BS8.pack (show sz))]
+                                Nothing      -> []
 
-                    baseHeaders :: Http.ResponseHeaders
-                    baseHeaders =
-                        [ (Http.hContentType, mime)
-                        , (Http.hCacheControl, cacheControl)
-                        , ("X-Content-Type-Options", "nosniff")
-                        ] <> encodingHeaders <> varyHeaders <> swScopeHeaders <> etagHeaders
+                            baseHeaders :: Http.ResponseHeaders
+                            baseHeaders =
+                                [ (Http.hContentType, mime)
+                                , (Http.hCacheControl, cacheControl)
+                                , ("X-Content-Type-Options", "nosniff")
+                                ] <> encodingHeaders <> varyHeaders <> swScopeHeaders <> etagHeaders
 
-                    notModifiedHeaders :: Http.ResponseHeaders
-                    notModifiedHeaders =
-                        (Http.hCacheControl, cacheControl) : encodingHeaders <> varyHeaders <> swScopeHeaders <> etagHeaders
+                            notModifiedHeaders :: Http.ResponseHeaders
+                            notModifiedHeaders =
+                                (Http.hCacheControl, cacheControl) : encodingHeaders <> varyHeaders <> swScopeHeaders <> etagHeaders
 
-                    isNotModified :: Bool
-                    isNotModified = case (mEtag, lookup Http.hIfNoneMatch (Wai.requestHeaders req)) of
-                        (Just etag, Just inm) -> matchesIfNoneMatch etag inm
-                        _                     -> False
-                if isNotModified
-                    then respond (Wai.responseLBS Http.status304 notModifiedHeaders "")
-                    else if method == Http.methodHead
-                        then respond (Wai.responseLBS Http.status200 (baseHeaders <> headLengthHeaders) "")
-                        else do
-                            -- Wai.responseFile は String ベースの FilePath のみ受け付けるため境界でデコードする
-                            eFilePath <- try (OS.decodeFS servedPath) :: IO (Either IOException FilePath)
-                            case eFilePath of
-                                Left _        -> respond notFoundResponse
-                                Right rawPath -> respond (Wai.responseFile Http.status200 baseHeaders rawPath Nothing)
+                            isNotModified :: Bool
+                            isNotModified = case (mEtag, lookup Http.hIfNoneMatch (Wai.requestHeaders req)) of
+                                (Just etag, Just inm) -> matchesIfNoneMatch etag inm
+                                _                     -> False
+                        if isNotModified
+                            then respond (Wai.responseLBS Http.status304 notModifiedHeaders "")
+                            else if method == Http.methodHead
+                                then respond (Wai.responseLBS Http.status200 (baseHeaders <> headLengthHeaders) "")
+                                else do
+                                    -- Wai.responseFile は String ベースの FilePath のみ受け付けるため境界でデコードする
+                                    eFilePath <- try (OS.decodeFS servedPath) :: IO (Either IOException FilePath)
+                                    case eFilePath of
+                                        Left _        -> respond notFoundResponse
+                                        Right rawPath -> respond (Wai.responseFile Http.status200 baseHeaders rawPath Nothing)
   where
     readFileMeta :: OS.OsPath -> IO (Maybe (Integer, Integer))
     readFileMeta path = do
@@ -287,16 +365,16 @@ staticFilesMiddleware rootDir apiApp req respond
             Right (sz, mtime) -> Just (sz, floor (utcTimeToPOSIXSeconds mtime * 1000000))
 
     resolveNegotiatedVariant ::
-           OS.OsPath
+           CachedStaticRoot
         -> OS.OsPath
         -> Maybe ByteString
         -> IO (PrecompressedEncoding, OS.OsPath, Bool)
-    resolveNegotiatedVariant root basePath mAcceptEnc
+    resolveNegotiatedVariant staticRoot basePath mAcceptEnc
         | not (isPrecompressibleOsPath basePath) =
             pure (EncodingIdentity, basePath, False)
         | otherwise = do
-            mBrPath <- maybe (pure Nothing) (resolveSafeSidecar root basePath) (encodingSidecarSuffix EncodingBrotli)
-            mGzPath <- maybe (pure Nothing) (resolveSafeSidecar root basePath) (encodingSidecarSuffix EncodingGzip)
+            mBrPath <- resolveSafeSidecar staticRoot.canonicalRoot basePath staticRoot.brSuffix
+            mGzPath <- resolveSafeSidecar staticRoot.canonicalRoot basePath staticRoot.gzSuffix
             let hasBr :: Bool
                 hasBr = isJust mBrPath
 
@@ -310,26 +388,21 @@ staticFilesMiddleware rootDir apiApp req respond
                 (EncodingGzip, _, Just gzP)   -> (EncodingGzip, gzP, True)
                 _                             -> (EncodingIdentity, basePath, hasBr || hasGz)
 
-    resolveSafeSidecar :: OS.OsPath -> OS.OsPath -> String -> IO (Maybe OS.OsPath)
-    resolveSafeSidecar root basePath suffix = do
-        eRootCanon <- try (Dir.canonicalizePath root) :: IO (Either IOException OS.OsPath)
-        eSuffixOs  <- try (OS.encodeFS suffix) :: IO (Either IOException OS.OsPath)
-        case (eRootCanon, eSuffixOs) of
-            (Right rootCanon, Right suffixOs) -> do
-                let candidate :: OS.OsPath
-                    candidate = basePath <> suffixOs
-                exists <- Dir.doesFileExist candidate
-                if not exists
-                    then pure Nothing
-                    else do
-                        eCanon <- try (Dir.canonicalizePath candidate) :: IO (Either IOException OS.OsPath)
-                        case eCanon of
-                            Right canon
-                                | isContainedIn rootCanon canon && isSafeCanonicalTarget rootCanon canon ->
-                                    pure (Just canon)
-                            _ ->
-                                pure Nothing
-            _ -> pure Nothing
+    resolveSafeSidecar :: OS.OsPath -> OS.OsPath -> OS.OsPath -> IO (Maybe OS.OsPath)
+    resolveSafeSidecar rootCanon basePath suffixOs = do
+        let candidate :: OS.OsPath
+            candidate = basePath <> suffixOs
+        exists <- Dir.doesFileExist candidate
+        if not exists
+            then pure Nothing
+            else do
+                eCanon <- try (Dir.canonicalizePath candidate) :: IO (Either IOException OS.OsPath)
+                pure $ case eCanon of
+                    Right canon
+                        | isContainedIn rootCanon canon && isSafeCanonicalTarget rootCanon canon ->
+                            Just canon
+                    _ ->
+                        Nothing
 
     method :: Http.Method
     method = Wai.requestMethod req
@@ -371,20 +444,25 @@ resolveStaticAssetPath rootDir rawSegments = do
     eRootCanon <- try (Dir.canonicalizePath rootDir) :: IO (Either IOException OS.OsPath)
     case eRootCanon of
         Left _          -> pure Nothing
-        Right rootCanon -> do
-            mDirect <- case sanitizeSegments rawSegments of
-                Nothing            -> pure Nothing
-                Just cleanSegments -> resolveCleanSegments rootCanon cleanSegments
-            case mDirect of
-                Just found -> pure (Just found)
-                Nothing
-                    | isDocumentRouteSegments rawSegments ->
-                        resolveCleanSegments rootCanon ["index.html"]
-                    | otherwise ->
-                        pure Nothing
+        Right rootCanon -> resolveStaticAssetPathFromCanon rootCanon rawSegments
+
+-- | 事前正規化済みの配信ルートパス @rootCanon@ を用いて、リクエストパスセグメント列を安全に解決する。
+-- @canonicalizePath rootDir@ の再実行を行わずに、対象ファイルの正規化とルート内包・機密ファイル検証を実施する。
+resolveStaticAssetPathFromCanon :: OS.OsPath -> [Text] -> IO (Maybe OS.OsPath)
+resolveStaticAssetPathFromCanon rootCanon rawSegments = do
+    mDirect <- case sanitizeSegments rawSegments of
+        Nothing            -> pure Nothing
+        Just cleanSegments -> resolveCleanSegments cleanSegments
+    case mDirect of
+        Just found -> pure (Just found)
+        Nothing
+            | isDocumentRouteSegments rawSegments ->
+                resolveCleanSegments ["index.html"]
+            | otherwise ->
+                pure Nothing
   where
-    resolveCleanSegments :: OS.OsPath -> [Text] -> IO (Maybe OS.OsPath)
-    resolveCleanSegments rootCanon cleanSegments = do
+    resolveCleanSegments :: [Text] -> IO (Maybe OS.OsPath)
+    resolveCleanSegments cleanSegments = do
         eRelPaths <- traverse encodeSegment cleanSegments
         case sequence eRelPaths of
             Left _        -> pure Nothing

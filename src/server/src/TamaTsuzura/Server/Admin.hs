@@ -38,9 +38,11 @@ import           TamaTsuzura.Server.Auth.Crypto   (PasswordHashParams, hashPassw
 import           TamaTsuzura.Server.Storage
     ( StorageConfig(..)
     , StorageError(..)
+    , StorageRecalculateReport(..)
     , StorageTarget(..)
     , backupDatabase
     , purgeTrashedDocuments
+    , recalculateStorageUsage
     , withStorage
     )
 import           TamaTsuzura.Server.Storage.Auth
@@ -87,6 +89,8 @@ data AdminCommand
       -- ^ 期限切れレート制限レコードの一括掃除
     | AdminPurgeTrash !Int
       -- ^ 指定日数以上ゴミ箱にある文書の完全削除 (0 で全ゴミ箱文書削除)
+    | AdminRecalculateStorage
+      -- ^ 全文書および全ユーザーのストレージ使用バイトカウンタを再集計して整合性を修復する
     | AdminBackup !String
       -- ^ SQLite @VACUUM INTO@ によるオンラインバックアップ出力先ファイルパス (0600 権限強制)
     deriving (Eq, Show)
@@ -113,8 +117,9 @@ adminUsageText = Txt.unlines
     , "  unlock-ip         --ip <addr|cidr>"
     , "  purge-sessions"
     , "  purge-rate-limits"
-    , "  purge-trash       [--older-than-days <0..3650>] (default: 30)"
-    , "  backup            --output <path> (writes file with 0600 permissions)"
+    , "  purge-trash         [--older-than-days <0..3650>] (default: 30)"
+    , "  recalculate-storage"
+    , "  backup              --output <path> (writes file with 0600 permissions)"
     , ""
     , "Security note: Passwords must be provided via --password-stdin (pipe or hidden TTY prompt) to avoid exposing secrets in argv or shell history."
     ]
@@ -154,6 +159,10 @@ parseAdminArgs rawArgs = do
         ("purge-trash" : subArgs) -> do
             cmd <- parsePurgeTrash subArgs Nothing
             Right AdminOptions { dbPathOverride = mDbPath, command = cmd }
+        ["recalculate-storage"] ->
+            Right AdminOptions { dbPathOverride = mDbPath, command = AdminRecalculateStorage }
+        ("recalculate-storage" : extra : _) ->
+            Left ("Unexpected argument for recalculate-storage: " <> Txt.pack extra)
         ("backup" : subArgs) -> do
             cmd <- parseBackup subArgs Nothing
             Right AdminOptions { dbPathOverride = mDbPath, command = cmd }
@@ -434,6 +443,22 @@ runAdminCommandWithPrefix storageCfg hashParams ipv6PrefixBits readStdinPw cmd =
                             <> " trashed document(s) (older-than-days="
                             <> Txt.pack (show olderThanDays)
                             <> ")"
+                        )
+        AdminRecalculateStorage -> do
+            eRes <- withStorage storageCfg recalculateStorageUsage
+            pure $ case eRes of
+                Left storageErr -> Left (formatStorageErr storageErr)
+                Right report ->
+                    Right
+                        ( "Recalculated storage usage for "
+                            <> Txt.pack (show report.userCount)
+                            <> " user(s) / "
+                            <> Txt.pack (show report.documentCount)
+                            <> " document(s) (repaired "
+                            <> Txt.pack (show report.driftedUserCount)
+                            <> " drifted user(s), "
+                            <> Txt.pack (show report.driftedDocumentCount)
+                            <> " drifted document(s))"
                         )
         AdminBackup rawOutPath -> do
             -- CLI 引数は base が String で返すため、境界で OsPath へエンコードする

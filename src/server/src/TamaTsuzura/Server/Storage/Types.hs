@@ -27,6 +27,10 @@ module TamaTsuzura.Server.Storage.Types
     , StorageConfig(..)
     , defaultStorageConfig
     , inMemoryStorageConfig
+      -- * ユーザー別ストレージ使用量カウンタ・再計算結果
+    , UserStorageUsage(..)
+    , totalStorageBytes
+    , StorageRecalculateReport(..)
       -- * SQLite ランタイム設定診断
     , SqlitePragmas(..)
       -- * ストレージエラー型
@@ -211,6 +215,34 @@ inMemoryStorageConfig = StorageConfig
     , journalMode   = defaultJournalMode
     , quotas        = defaultUserStorageQuotas
     }
+
+-- | ユーザーごとの O(1) ストレージ使用量内訳 (UTF-8 バイト単位)。
+-- 稼働中文書 (リビジョン履歴含む)・ゴミ箱文書 (リビジョン履歴含む)・ユーザー同期設定を分離保持し、
+-- クォータ判定および将来の使用量可視化 UI (M71) で全 BLOB スキャンを不要とする。
+data UserStorageUsage = UserStorageUsage
+    { activeBytes      :: !Int64
+      -- ^ 稼働中文書およびそのリビジョン履歴の合計 UTF-8 バイト数
+    , trashedBytes     :: !Int64
+      -- ^ ゴミ箱内文書およびそのリビジョン履歴の合計 UTF-8 バイト数
+    , preferencesBytes :: !Int64
+      -- ^ ユーザー同期設定 JSON (@user_preferences.preferences_json@) の UTF-8 バイト数
+    } deriving (Eq, Show)
+
+-- | 'UserStorageUsage' の総使用バイト数 (稼働中＋ゴミ箱＋ユーザー同期設定) を返す。
+totalStorageBytes :: UserStorageUsage -> Int64
+totalStorageBytes usage = usage.activeBytes + usage.trashedBytes + usage.preferencesBytes
+
+-- | ストレージ使用量カウンタ整合性再計算 (@recalculate-storage@) の実行結果レポート。
+data StorageRecalculateReport = StorageRecalculateReport
+    { userCount            :: !Int
+      -- ^ 再計算対象の総ユーザー数
+    , documentCount        :: !Int
+      -- ^ 再計算対象の総文書数
+    , driftedUserCount     :: !Int
+      -- ^ 再計算前にカウンタ不一致または欠損があったユーザー数
+    , driftedDocumentCount :: !Int
+      -- ^ 再計算前に @documents.storage_bytes@ 不一致があった文書数
+    } deriving (Eq, Show)
 
 -- | 接続中の SQLite に対して適用されている主要 PRAGMA 設定のスナップショット。
 -- 運用診断および WAL / @busy_timeout@ / 外部キー / スキーマバージョンの自動テスト検証に用いる。

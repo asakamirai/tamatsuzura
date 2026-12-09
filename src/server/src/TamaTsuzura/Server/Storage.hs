@@ -13,6 +13,8 @@ module TamaTsuzura.Server.Storage
     , checkStorageHealth
     , inspectStoragePragmas
     , backupDatabase
+    , getUserStorageUsage
+    , recalculateStorageUsage
       -- * 文書 CRUD (所有者分離)
     , createDocument
     , createDocumentWith
@@ -71,6 +73,9 @@ module TamaTsuzura.Server.Storage
     , StorageConfig(..)
     , defaultStorageConfig
     , inMemoryStorageConfig
+    , UserStorageUsage(..)
+    , totalStorageBytes
+    , StorageRecalculateReport(..)
     , SqlitePragmas(..)
     , StorageError(..)
     , storageErrorToApiError
@@ -158,6 +163,8 @@ import           TamaTsuzura.Server.Storage.Revision
     )
 import           TamaTsuzura.Server.Storage.Schema
     ( StorageHandle(..)
+    , adjustUserStorageUsageInTx
+    , adjustUserStorageUsageRawInTx
     , asciiToLower
     , backupDatabase
     , catchSqliteErrors
@@ -165,10 +172,12 @@ import           TamaTsuzura.Server.Storage.Schema
     , configureConnection
     , escapeLikePattern
     , formatSqliteUtcTime
+    , getUserStorageUsageInTx
     , initializeSchema
     , inspectPragmas
     , mapValidationToCorrupted
     , parseSqliteUtcTime
+    , recalculateStorageUsageInTx
     , runImmediateTx
     , runReadTx
     , truncateToMicros
@@ -182,8 +191,10 @@ import           TamaTsuzura.Server.Storage.Types
     , SqlitePragmas(..)
     , StorageConfig(..)
     , StorageError(..)
+    , StorageRecalculateReport(..)
     , StorageTarget(..)
     , UserStorageQuotas(..)
+    , UserStorageUsage(..)
     , busyTimeoutMsValue
     , defaultBusyTimeoutMs
     , defaultJournalMode
@@ -202,6 +213,7 @@ import           TamaTsuzura.Server.Storage.Types
     , mkUserStorageQuotas
     , parseJournalMode
     , storageErrorToApiError
+    , totalStorageBytes
     )
 
 type DocumentRow = (Text, Text, Text, Text, Maybe Text, Int, Int, Text, Text, Maybe Text)
@@ -309,6 +321,16 @@ withRequestStorage cfg body = do
 inspectStoragePragmas :: StorageHandle -> IO (Either StorageError SqlitePragmas)
 inspectStoragePragmas handle = inspectPragmas handle.connection
 
+-- | 指定ユーザーの O(1) ストレージ使用量内訳 (稼働中文書・ゴミ箱文書・同期設定) を取得する。
+getUserStorageUsage :: StorageHandle -> UserId -> IO (Either StorageError UserStorageUsage)
+getUserStorageUsage handle ownerId =
+    catchSqliteErrors (Right <$> getUserStorageUsageInTx handle.connection ownerId)
+
+-- | 全文書および全ユーザーのストレージ使用バイトカウンタを実データから再集計して修復する (管理 CLI 向け)。
+recalculateStorageUsage :: StorageHandle -> IO (Either StorageError StorageRecalculateReport)
+recalculateStorageUsage handle =
+    runImmediateTx handle (Right <$> recalculateStorageUsageInTx handle.connection)
+
 -- | 指定日数以上ゴミ箱にある文書を全ユーザー横断で完全削除する (管理 CLI 向け)。
 -- @olderThanDays <= 0@ の場合は現在ゴミ箱にある全文書を削除する。
 purgeTrashedDocuments :: StorageHandle -> Int -> IO (Either StorageError Int)
@@ -324,14 +346,37 @@ purgeTrashedDocumentsAt handle olderThanDays now =
 
         cutoff :: UTCTime
         cutoff = truncateToMicros (addUTCTime (negate (fromIntegral clampedDays * 86400)) now)
+
+        cutoffSql :: Text
+        cutoffSql = formatSqliteUtcTime cutoff
     in  runImmediateTx handle $ do
+            freedByOwner <-
+                if clampedDays == 0
+                    then SQLite.query_
+                        handle.connection
+                        "SELECT owner_id, COALESCE(SUM(storage_bytes), 0)\
+                        \ FROM documents\
+                        \ WHERE deleted_at IS NOT NULL\
+                        \ GROUP BY owner_id"
+                        :: IO [(Text, Int64)]
+                    else SQLite.query
+                        handle.connection
+                        "SELECT owner_id, COALESCE(SUM(storage_bytes), 0)\
+                        \ FROM documents\
+                        \ WHERE deleted_at IS NOT NULL AND deleted_at <= ?\
+                        \ GROUP BY owner_id"
+                        (Only cutoffSql)
+                        :: IO [(Text, Int64)]
             if clampedDays == 0
                 then SQLite.execute_ handle.connection "DELETE FROM documents WHERE deleted_at IS NOT NULL"
                 else SQLite.execute
                     handle.connection
                     "DELETE FROM documents WHERE deleted_at IS NOT NULL AND deleted_at <= ?"
-                    (Only (formatSqliteUtcTime cutoff))
-            Right <$> SQLite.changes handle.connection
+                    (Only cutoffSql)
+            deletedCount <- SQLite.changes handle.connection
+            forM_ freedByOwner $ \ (rawOwnerId, freedBytes) ->
+                adjustUserStorageUsageRawInTx handle.connection rawOwnerId 0 (negate freedBytes) 0
+            pure (Right deletedCount)
 
 -- | 新しい UUIDv4 の 'DocumentId' と現在の UTC 時刻を用いて指定ユーザー所有の文書を新規作成する。
 createDocument ::
@@ -443,8 +488,8 @@ createDocumentWithKey handle ownerId docId now mClientReqId req =
                                                 SQLite.execute
                                                     handle.connection
                                                     "INSERT INTO documents\
-                                                    \ (id, owner_id, title, body, format, folder, is_pinned, revision, created_at, updated_at, deleted_at, client_request_id)\
-                                                    \ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)"
+                                                    \ (id, owner_id, title, body, format, folder, is_pinned, revision, created_at, updated_at, deleted_at, client_request_id, storage_bytes)\
+                                                    \ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)"
                                                     ( ( toText newDoc.id
                                                       , toText ownerId
                                                       , toText newDoc.title
@@ -458,6 +503,7 @@ createDocumentWithKey handle ownerId docId now mClientReqId req =
                                                       , timestampText
                                                       , timestampText
                                                       , mClientReqId
+                                                      , initialAddedBytes
                                                       )
                                                     )
                                                 insertDocumentTags handle.connection docId newDoc.tags
@@ -468,7 +514,11 @@ createDocumentWithKey handle ownerId docId now mClientReqId req =
                                                     newDoc.format
                                                     newDoc.body
                                                     timestamp
-                                                pure (newDoc <$ eRev)
+                                                case eRev of
+                                                    Left err -> pure (Left err)
+                                                    Right _  -> do
+                                                        adjustUserStorageUsageInTx handle.connection ownerId initialAddedBytes 0 0
+                                                        pure (Right newDoc)
 
 -- | 指定ユーザーが所有する文書 (本文・タグ含む) を ID で取得する。
 -- 他ユーザーの文書 ID を指定した場合は存在有無を秘匿するため 'DocumentNotFound' を返す。
@@ -773,10 +823,12 @@ updateDocumentAt handle ownerId docId now req =
                                 , updatedAt = updatedAt
                                 , deletedAt = Nothing
                                 }
+                        let totalDeltaBytes :: Int64
+                            totalDeltaBytes = docDeltaBytes + revAddedBytes
                         SQLite.execute
                             handle.connection
                             "UPDATE documents\
-                            \ SET title = ?, body = ?, format = ?, folder = ?, is_pinned = ?, revision = ?, updated_at = ?\
+                            \ SET title = ?, body = ?, format = ?, folder = ?, is_pinned = ?, revision = ?, updated_at = ?, storage_bytes = MAX(0, storage_bytes + ?)\
                             \ WHERE id = ? AND owner_id = ?"
                             ( toText updatedDoc.title
                             , toText updatedDoc.body
@@ -785,9 +837,11 @@ updateDocumentAt handle ownerId docId now req =
                             , encodePinnedFlag updatedDoc.isPinned
                             , revisionNumberValue updatedDoc.revision
                             , formatSqliteUtcTime updatedAt
+                            , totalDeltaBytes
                             , toText docId
                             , toText ownerId
                             )
+                        adjustUserStorageUsageInTx handle.connection ownerId totalDeltaBytes 0 0
                         SQLite.execute
                             handle.connection
                             "DELETE FROM document_tags WHERE document_id = ?"
@@ -904,10 +958,12 @@ softDeleteDocumentAt handle ownerId docId now =
         Nothing -> do
             let deletedAt :: UTCTime
                 deletedAt = truncateToMicros now
+            docBytes <- readDocumentStorageBytesInTx handle.connection ownerId docId
             SQLite.execute
                 handle.connection
                 "UPDATE documents SET deleted_at = ?, is_pinned = 0 WHERE id = ? AND owner_id = ?"
                 (formatSqliteUtcTime deletedAt, toText docId, toText ownerId)
+            adjustUserStorageUsageInTx handle.connection ownerId (negate docBytes) docBytes 0
             pure (Right (setDocumentTrashed deletedAt doc))
 
 -- | 指定ユーザー所有のゴミ箱内文書を稼働状態へ復元する (@deleted_at = NULL@)。
@@ -921,10 +977,12 @@ restoreDocument handle ownerId docId =
     withOwnedDocumentInTx handle ownerId docId $ \ doc -> case doc.deletedAt of
         Nothing -> pure (Right doc)
         Just _ -> do
+            docBytes <- readDocumentStorageBytesInTx handle.connection ownerId docId
             SQLite.execute
                 handle.connection
                 "UPDATE documents SET deleted_at = NULL WHERE id = ? AND owner_id = ?"
                 (toText docId, toText ownerId)
+            adjustUserStorageUsageInTx handle.connection ownerId docBytes (negate docBytes) 0
             pure (Right (setDocumentDeletedAt Nothing doc))
 
 -- | 指定ユーザー所有のゴミ箱内文書をストレージから完全削除する。
@@ -940,19 +998,20 @@ permanentDeleteDocument handle ownerId docId =
     runImmediateTx handle $ do
         rows <- SQLite.query
             handle.connection
-            "SELECT deleted_at FROM documents WHERE id = ? AND owner_id = ?"
+            "SELECT deleted_at, storage_bytes FROM documents WHERE id = ? AND owner_id = ?"
             (toText docId, toText ownerId)
-            :: IO [Only (Maybe Text)]
+            :: IO [(Maybe Text, Int64)]
         case rows of
-            []             -> pure (Left (DocumentNotFound docId))
-            [Only Nothing] -> pure (Left (DocumentNotTrashed docId))
-            [Only Just{}]  -> do
+            []                   -> pure (Left (DocumentNotFound docId))
+            [(Nothing, _)]       -> pure (Left (DocumentNotTrashed docId))
+            [(Just{}, docBytes)] -> do
                 SQLite.execute
                     handle.connection
                     "DELETE FROM documents WHERE id = ? AND owner_id = ?"
                     (toText docId, toText ownerId)
+                adjustUserStorageUsageInTx handle.connection ownerId 0 (negate docBytes) 0
                 pure (Right ())
-            _              -> pure (Left (CorruptedData ("Duplicate primary key for document: " <> toText docId)))
+            _                    -> pure (Left (CorruptedData ("Duplicate primary key for document: " <> toText docId)))
 
 -- | 現在の UTC 時刻を用いて稼働中文書を指定リビジョンの内容へロールバックする。
 restoreDocumentRevision ::
@@ -1123,16 +1182,18 @@ restoreDocumentRevisionAt handle ownerId docId targetRev now req =
                         SQLite.execute
                             handle.connection
                             "UPDATE documents\
-                            \ SET title = ?, body = ?, format = ?, revision = ?, updated_at = ?\
+                            \ SET title = ?, body = ?, format = ?, revision = ?, updated_at = ?, storage_bytes = MAX(0, storage_bytes + ?)\
                             \ WHERE id = ? AND owner_id = ?"
                             ( toText targetSummary.title
                             , toText targetBody
                             , toText targetSummary.format
                             , revisionNumberValue nextRev
                             , formatSqliteUtcTime updatedAt
+                            , totalDeltaBytes
                             , toText docId
                             , toText ownerId
                             )
+                        adjustUserStorageUsageInTx handle.connection ownerId totalDeltaBytes 0 0
                         -- 並行メタデータ更新による古い folder/tags 返却を防ぐため確定行を再取得する
                         fetchDocumentInTx handle.connection ownerId docId
 
@@ -1525,6 +1586,17 @@ preparedRevisionAddedBytes newTitle prep =
     utf8ByteLen (toText newTitle)
         + utf8ByteLen (toText prep.bodyDiff)
         + maybe 0 utf8ByteLen prep.snapshotBody
+
+readDocumentStorageBytesInTx :: SQLite.Connection -> UserId -> DocumentId -> IO Int64
+readDocumentStorageBytesInTx conn ownerId docId = do
+    rows <- SQLite.query
+        conn
+        "SELECT storage_bytes FROM documents WHERE id = ? AND owner_id = ?"
+        (toText docId, toText ownerId)
+        :: IO [Only Int64]
+    pure $ case rows of
+        [Only bytes] -> bytes
+        _            -> 0
 
 checkCreateQuotaInTx ::
        SQLite.Connection

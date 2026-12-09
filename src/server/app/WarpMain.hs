@@ -15,7 +15,7 @@ import qualified System.Environment        as Env
 import qualified System.Exit               as Exit
 import qualified System.IO                 as Sys
 import           TamaTsuzura.Server.App
-    ( mkWarpApplicationWithAuthAndVersion
+    ( mkWarpApplicationWithAuthAndVersionIO
     , warpBadRequestResponse
     , warpExceptionResponse
     )
@@ -37,7 +37,7 @@ main = do
                 Left errMsg -> do
                     TxtIO.hPutStrLn Sys.stderr errMsg
                     Exit.exitFailure
-                Right cfg ->
+                Right cfg -> do
                     let onExceptionRes :: SomeException -> Wai.Response
                         onExceptionRes ex = case fromException ex :: Maybe Warp.InvalidRequest of
                             Just _  -> warpBadRequestResponse
@@ -50,4 +50,5 @@ main = do
                                 . Warp.setServerName ""
                                 . Warp.setOnExceptionResponse onExceptionRes
                                 $ Warp.defaultSettings
-                    in  Warp.runSettings settings (mkWarpApplicationWithAuthAndVersion cfg.staticDir cfg.versionInfo cfg.auth cfg.storage)
+                    app <- mkWarpApplicationWithAuthAndVersionIO cfg.staticDir cfg.versionInfo cfg.auth cfg.storage
+                    Warp.runSettings settings app

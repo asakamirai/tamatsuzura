@@ -94,8 +94,8 @@
 ---
 
 ## 5. オフライン動作と同期 (Offline & Sync)
-- **ローカルバッファリングとユーザー分離（IndexedDB `DB_VERSION = 7`）**:
-  - IndexedDB に未保存ドラフト (`drafts`)、閲覧用文書キャッシュ (`cached_docs`・オフライン検索時はタイトル・本文に加えフォルダ名・タグ名の部分一致検索にも対応)、未同期の保存キュー (`pending_saves`)、競合退避 (`sync_conflicts`)、文書ごとの最終カーソル・スクロール位置 (`doc_cursor_positions`・上限 500 件 LRU 整理・デバウンス保存＋`pagehide`/`visibilitychange` 同期回収)、文書ごとの Markdown プレビュー状態 (`doc_view_modes`・上限 500 件 LRU 整理・サーバ DB 非保存・`local-*` 昇格追従・完全削除時掃除・マルチタブ `BroadcastChannel` 同期対応)、およびユーザー別拡張設定・カスタムショートカット設定・キーボードマクロスロット・文書別目標文字数 (`user_ext_prefs`・上限 500 件・`local-*` 昇格追従・完全削除時掃除・マルチタブ `BroadcastChannel` 同期対応) を保持する。文書単位ストアはいずれも複合主キー `["ownerId", "docId"]` で所有者分離し、全操作および JS 側保留デバウンスマップで `ownerId` 一致を必須化する。
+- **ローカルバッファリングとユーザー分離（IndexedDB `DB_VERSION = 8`）**:
+  - IndexedDB に未保存ドラフト (`drafts`)、閲覧用文書キャッシュの軽量メタデータ (`cached_docs`: `ownerId`/`docId`/`cachedAt`/`lastAccessedAt`/`bodyBytes`/`summary`) と分離された本文ペイロード (`cached_doc_bodies`: `ownerId`/`docId`/`body`。M64 でメタ／本文を分離し一覧取得・LRU タイムスタンプ更新時の全件本文デシリアライズおよび数 MB 本文再書き込みを廃止、オフライン検索時はタイトル・本文に加えフォルダ名・タグ名の部分一致検索にも対応)、未同期の保存キュー (`pending_saves`)、競合退避 (`sync_conflicts`)、文書ごとの最終カーソル・スクロール位置 (`doc_cursor_positions`・上限 500 件 LRU 整理・デバウンス保存＋`pagehide`/`visibilitychange` 同期回収)、文書ごとの Markdown プレビュー状態 (`doc_view_modes`・上限 500 件 LRU 整理・サーバ DB 非保存・`local-*` 昇格追従・完全削除時掃除・マルチタブ `BroadcastChannel` 同期対応)、およびユーザー別拡張設定・カスタムショートカット設定・キーボードマクロスロット・文書別目標文字数 (`user_ext_prefs`・上限 500 件・`local-*` 昇格追従・完全削除時掃除・マルチタブ `BroadcastChannel` 同期対応) を保持する。文書単位ストアはいずれも複合主キー `["ownerId", "docId"]` で所有者分離し、全ユーザー別クエリに `IDBKeyRange` 範囲走査とフェイルクローズ検証および JS 側保留デバウンスマップの `ownerId` 一致を必須化する。
   - 文書再オープン・リロード・ディープリンク再訪・オフライン閲覧時に現在の本文長（UTF-16・サロゲートペア境界保護）へ安全クランプして復元し、PC 広幅・非タッチの編集可能時のみ自動フォーカス、モバイル狭幅／タッチ環境や読み取り専用・プレビュー・パネル／モーダル展開時はソフトキーボード誤起動を防ぐため非フォーカスとする。
   - 明示的ログアウト・全セッション失効・オフラインローカルログアウト時は対象ユーザーの保留デバウンスタイマーを同期取消したうえで全ローカルストアおよび所有者一致の `auth_profile` を完全消去し、401 セッション失効時は未保存ドラフトを保護しつつ `cached_docs` と `auth_profile` を即時消去する。オフライン認証キャッシュは `min(session_expires_at, cachedAt + 7d)` で期限検証し、期限超過時は自動復元を拒否する。
 - **マルチタブ認証整合と多層防御**:
@@ -111,3 +111,7 @@
   - ネットワーク復帰時に未同期の変更をサーバへ送信する。
   - 親リビジョンの不一致（競合）が検出された場合は、データ消失を防ぎつつ競合解決フローへ誘導する。
   - M63 により、ブラウザオンライン中（`navigator.onLine === true`）の一時通信エラーや 5xx / 429 応答時には指数バックオフ（2s〜30s、最大 5 回）で `/api/health` 再接続プローブおよび同期再試行を自動実行してオフライン固着を防ぎ、IndexedDB `doc_cursor_positions` / `doc_view_modes` の LRU エビクションは `IDBKeyRange` による所有者分離走査へ統一、`localStorage` フォールバック同期ロックはリース延長ハートビートで長時間同期中の競合を防ぐ。
+- **クライアント／サーバ性能最適化（M64・SQLite スキーマ v10）**:
+  - クライアント実行時：`cursorMoved` の 48ms スロットル通知、検索マッチ配列の文書参照 `WeakMap` キャッシュ＋O(log N) 二分探索、分割プレビュー `data-source-line` ブロック座標キャッシュ＋O(log N) 双方向スクロール同期、`.tt-modals` 限定 `MutationObserver` および縦書き有効時限定 `wheel` リスナー、`ModeEdit` の軽量アウトライン見出しスキャン（`extractOutlineHeadingsFast`）＋350ms デバウンス、非表示統計ポップオーバー時の目標達成率遅延計算（500ms デバウンス）により長文入力・スクロール負荷を抑止する。
+  - Wasm 並列起動と配信：`index.js` から `editor-bridge.js` を動的 `import()` で Wasm ダウンロードと並列読み込みし、`build-assets.mjs` がハッシュ付き `.wasm` の `<link rel="preload" as="fetch" type="application/wasm" crossorigin="anonymous">` と主要 JS の `<link rel="modulepreload">` を自動注入（`deploy_assets/setup.sh` のサブディレクトリ `PUBLIC_URL_PATH` 展開対応）、あわせて `src/client/src-core/` の不要な `Show` 導出を `#ifndef WASM` で整理した。
+  - サーバ書き込みロック短縮と Warp 静的配信：SQLite v10 で `documents.storage_bytes` 列および `user_storage_usage`（`active_bytes` / `trashed_bytes` / `preferences_bytes` 内訳）を導入し、書込トランザクション内の全 BLOB フルスキャンを O(1) 主キー参照へ置換（全文書・リビジョン・ゴミ箱・`purge-trash`・設定更新で原子的に差分更新、整合性再計算 CLI `tamatsuzura-admin recalculate-storage` 併設）。Warp サーバ（`TamaTsuzura.Server.Static`）では起動時に静的配信ルート `canonicalizePath` をキャッシュ（未存在時は遅延キャッシュ）し、リクエスト毎の冗長なルート正規化 I/O を削減する。

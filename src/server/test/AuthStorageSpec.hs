@@ -41,6 +41,7 @@ import           TamaTsuzura.Server.Admin
     ( AdminCommand(..)
     , AdminOptions(..)
     , PasswordInputSource(..)
+    , adminUsageText
     , parseAdminArgs
     , runAdminCommand
     , runAdminCommandWithPrefix
@@ -1116,6 +1117,35 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             (mustRight =<< withStorage cfg (`checkLoginRateLimit` "login-user:cap_user")) >>= (`shouldBe` Nothing)
             (mustRight =<< withStorage cfg (`checkLoginRateLimit` "pwchange-user:cap_user")) >>= (`shouldBe` Nothing)
             (mustRight =<< withStorage cfg (`checkLoginRateLimit` "argon2-user:cap_user")) >>= (`shouldBe` Nothing)
+
+    it "M64 Phase 3: supports admin recalculate-storage CLI subcommand and repairs drifted storage counters" $
+        withTempDbPath "m64-admin-recalc.sqlite3" $ \ dbPath -> do
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+            adminUsageText `shouldSatisfy` Txt.isInfixOf "recalculate-storage"
+            parseAdminArgs ["recalculate-storage"] `shouldBe`
+                Right AdminOptions { dbPathOverride = Nothing, command = AdminRecalculateStorage }
+            parseAdminArgs ["--db-path", "custom.sqlite3", "recalculate-storage"] `shouldBe`
+                Right AdminOptions { dbPathOverride = Just "custom.sqlite3", command = AdminRecalculateStorage }
+            parseAdminArgs ["recalculate-storage", "unexpected"] `shouldSatisfy` isLeft
+
+            uname <- mustRight (mkUsername "recalc_user")
+            pw <- mustRight (mkPassword "recalc-secret-pass-1")
+            pwHash <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "1234567890abcdef" pw)
+            stored <- mustRight =<< withStorage cfg (\ h -> createUser h uname Nothing pwHash)
+            _ <- mustRight =<< withStorage cfg (\ h -> createDocument h stored.profile.id defaultCreateDocumentRequest)
+
+            -- Introduce drift in both documents.storage_bytes and user_storage_usage
+            dbStr <- OS.decodeFS dbPath
+            SQLite.withConnection dbStr $ \ conn -> do
+                SQLite.execute_ conn "UPDATE documents SET storage_bytes = 12345"
+                SQLite.execute_ conn "UPDATE user_storage_usage SET active_bytes = 777"
+
+            msg1 <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") AdminRecalculateStorage
+            msg1 `shouldBe` "Recalculated storage usage for 1 user(s) / 1 document(s) (repaired 1 drifted user(s), 1 drifted document(s))"
+
+            msg2 <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") AdminRecalculateStorage
+            msg2 `shouldBe` "Recalculated storage usage for 1 user(s) / 1 document(s) (repaired 0 drifted user(s), 0 drifted document(s))"
 
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do

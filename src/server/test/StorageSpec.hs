@@ -9,10 +9,13 @@ module StorageSpec
 
 import           Control.Concurrent                (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay, tryPutMVar)
 import           Control.Exception                 (SomeException, bracket, finally, throwIO, try)
+import qualified Data.ByteString                   as BS
+import           Data.Int                          (Int64)
 import qualified Data.Map.Strict                   as Map
 import           Data.Maybe                        (isJust)
 import           Data.Text                         (Text)
 import qualified Data.Text                         as Txt
+import qualified Data.Text.Encoding                as TxtEnc
 import           Data.Time.Calendar                (fromGregorian)
 import           Data.Time.Clock                   (UTCTime(..), picosecondsToDiffTime)
 import qualified Data.UUID                         as UUID
@@ -97,8 +100,10 @@ import           TamaTsuzura.Server.Storage
     , StorageConfig(..)
     , StorageError(..)
     , StorageHandle
+    , StorageRecalculateReport(..)
     , StorageTarget(..)
     , UserStorageQuotas(..)
+    , UserStorageUsage(..)
     , busyTimeoutMsValue
     , checkStorageHealth
     , createDocument
@@ -110,6 +115,7 @@ import           TamaTsuzura.Server.Storage
     , defaultUserStorageQuotas
     , getDocument
     , getUserPreferences
+    , getUserStorageUsage
     , inMemoryStorageConfig
     , inspectStoragePragmas
     , listDocuments
@@ -121,6 +127,8 @@ import           TamaTsuzura.Server.Storage
     , mkBusyTimeoutMs
     , mkUserStorageQuotas
     , permanentDeleteDocument
+    , purgeTrashedDocumentsAt
+    , recalculateStorageUsage
     , restoreDocument
     , restoreDocumentRevisionAt
     , runStorageWith
@@ -128,6 +136,7 @@ import           TamaTsuzura.Server.Storage
     , softDeleteDocument
     , softDeleteDocumentAt
     , storageErrorToApiError
+    , totalStorageBytes
     , updateDocument
     , updateDocumentAt
     , upsertUserCursorPositionsAt
@@ -140,6 +149,7 @@ import           TamaTsuzura.Server.Storage.FileMode (getPosixPermissionBits, se
 import           TamaTsuzura.Server.Storage.Schema
     ( StorageHandle(..)
     , asciiToLower
+    , computeExactUserStorageBytesInTx
     , currentSchemaVersion
     , escapeLikePattern
     , formatSqliteUtcTime
@@ -147,6 +157,7 @@ import           TamaTsuzura.Server.Storage.Schema
     , parseSqliteUtcTime
     , synchronousPragmaForJournalMode
     , truncateToMicros
+    , userStorageBytesInTx
     , withImmediateTransaction
     )
 import           Test.Hspec                        (Spec, describe, it, shouldBe, shouldSatisfy)
@@ -161,6 +172,7 @@ storageSpec = do
     listQueryAndMetadataSpec
     m51PinAndFoldersSpec
     ownerIsolationSpec
+    m64StorageCountersSpec
     corruptedDataSpec
 
 configAndUtilSpec :: Spec
@@ -1889,6 +1901,342 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
             case bobCursors.cursors of
                 (firstCur : _) -> firstCur.documentId `shouldBe` bobDoc.id
                 []             -> fail "Expected non-empty cursor list after LRU prune"
+
+m64StorageCountersSpec :: Spec
+m64StorageCountersSpec = describe "M64 Phase 3: O(1) storage usage counters, v9->v10 migration, and drift recalculation" $ do
+    it "migrates v9 databases to v10 losslessly, backfilling documents.storage_bytes and user_storage_usage" $
+        withTempDbPath "migrate-v9-to-v10.sqlite3" $ \ v9Path -> do
+            v9Str <- OS.decodeFS v9Path
+            let activeTitle :: Text
+                activeTitle = "日本語タイトル"
+                activeBody :: Text
+                activeBody = "本文あいうえお\n2行目"
+                rev1Title :: Text
+                rev1Title = "初版タイトル"
+                rev1Diff :: Text
+                rev1Diff = "@@ -0,0 +1,2 @@\n+本文あいうえお"
+                rev2Title :: Text
+                rev2Title = activeTitle
+                rev2Diff :: Text
+                rev2Diff = "@@ -1,1 +1,2 @@\n+2行目"
+                rev2Snap :: Text
+                rev2Snap = activeBody
+                trashTitle :: Text
+                trashTitle = "ゴミ箱文書"
+                trashBody :: Text
+                trashBody = "削除予定テキスト"
+                trashRevDiff :: Text
+                trashRevDiff = "+削除予定テキスト"
+                prefsJson :: Text
+                prefsJson = "{\"display\":{\"theme\":\"dark\"},\"writingGoals\":{\"doc-a\":1500}}"
+                bLen :: Text -> Int64
+                bLen = fromIntegral . BS.length . TxtEnc.encodeUtf8
+                expectedAliceActive :: Int64
+                expectedAliceActive =
+                    bLen activeTitle + bLen activeBody
+                        + bLen rev1Title + bLen rev1Diff
+                        + bLen rev2Title + bLen rev2Diff + bLen rev2Snap
+                expectedAliceTrashed :: Int64
+                expectedAliceTrashed =
+                    bLen trashTitle + bLen trashBody + bLen trashTitle + bLen trashRevDiff
+                expectedAlicePrefs :: Int64
+                expectedAlicePrefs = bLen prefsJson
+            SQLite.withConnection v9Str $ \ conn -> do
+                SQLite.execute_ conn
+                    "CREATE TABLE users (\
+                    \ id TEXT PRIMARY KEY NOT NULL, username TEXT NOT NULL UNIQUE,\
+                    \ display_name TEXT, password_hash TEXT NOT NULL,\
+                    \ created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                SQLite.execute_ conn
+                    "CREATE TABLE documents (\
+                    \ id TEXT PRIMARY KEY NOT NULL, owner_id TEXT NOT NULL,\
+                    \ title TEXT NOT NULL, body TEXT NOT NULL,\
+                    \ format TEXT NOT NULL, folder TEXT,\
+                    \ is_pinned INTEGER NOT NULL DEFAULT 0,\
+                    \ revision INTEGER NOT NULL DEFAULT 1,\
+                    \ created_at TEXT NOT NULL, updated_at TEXT NOT NULL,\
+                    \ deleted_at TEXT, client_request_id TEXT)"
+                SQLite.execute_ conn
+                    "CREATE TABLE document_tags (document_id TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (document_id, tag))"
+                SQLite.execute_ conn
+                    "CREATE TABLE document_revisions (\
+                    \ id TEXT PRIMARY KEY NOT NULL, document_id TEXT NOT NULL,\
+                    \ revision INTEGER NOT NULL, parent_revision_id TEXT,\
+                    \ title TEXT NOT NULL, format TEXT NOT NULL, diff TEXT NOT NULL,\
+                    \ content_hash TEXT NOT NULL, created_at TEXT NOT NULL, snapshot_body TEXT)"
+                SQLite.execute_ conn
+                    "CREATE TABLE auth_rate_limits (\
+                    \ rate_key TEXT PRIMARY KEY NOT NULL, failure_count INTEGER NOT NULL,\
+                    \ locked_until TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                SQLite.execute_ conn
+                    "CREATE TABLE user_preferences (\
+                    \ user_id TEXT PRIMARY KEY NOT NULL, preferences_json TEXT NOT NULL,\
+                    \ version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL)"
+                SQLite.execute_ conn
+                    "CREATE TABLE user_cursor_positions (\
+                    \ user_id TEXT NOT NULL, document_id TEXT NOT NULL,\
+                    \ cursor_offset INTEGER NOT NULL, scroll_top INTEGER NOT NULL,\
+                    \ updated_at TEXT NOT NULL, PRIMARY KEY (user_id, document_id))"
+                SQLite.execute_ conn
+                    "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)\
+                    \ VALUES ('user-v9-a', 'v9_alice', 'Alice', 'dummyhash', '2026-12-09T00:00:00.000000Z', '2026-12-09T00:00:00.000000Z'),\
+                    \        ('user-v9-b', 'v9_bob', 'Bob', 'dummyhash', '2026-12-09T00:00:00.000000Z', '2026-12-09T00:00:00.000000Z')"
+                SQLite.execute conn
+                    "INSERT INTO documents (id, owner_id, title, body, format, folder, is_pinned, revision, created_at, updated_at, deleted_at, client_request_id)\
+                    \ VALUES ('doc-v9-active', 'user-v9-a', ?, ?, 'markdown', NULL, 0, 2, '2026-12-09T00:00:00.000000Z', '2026-12-09T00:01:00.000000Z', NULL, NULL),\
+                    \        ('doc-v9-trash', 'user-v9-a', ?, ?, 'markdown', NULL, 0, 1, '2026-12-09T00:00:00.000000Z', '2026-12-09T00:02:00.000000Z', '2026-12-09T00:03:00.000000Z', NULL)"
+                    (activeTitle, activeBody, trashTitle, trashBody)
+                let hash64 :: Text
+                    hash64 = Txt.replicate 64 "a"
+                SQLite.execute conn
+                    "INSERT INTO document_revisions (id, document_id, revision, parent_revision_id, title, format, diff, content_hash, created_at, snapshot_body)\
+                    \ VALUES ('rev-1', 'doc-v9-active', 1, NULL, ?, 'markdown', ?, ?, '2026-12-09T00:00:00.000000Z', NULL),\
+                    \        ('rev-2', 'doc-v9-active', 2, 'rev-1', ?, 'markdown', ?, ?, '2026-12-09T00:01:00.000000Z', ?),\
+                    \        ('rev-t1', 'doc-v9-trash', 1, NULL, ?, 'markdown', ?, ?, '2026-12-09T00:02:00.000000Z', NULL)"
+                    (rev1Title, rev1Diff, hash64, rev2Title, rev2Diff, hash64, rev2Snap, trashTitle, trashRevDiff, hash64)
+                SQLite.execute conn
+                    "INSERT INTO user_preferences (user_id, preferences_json, version, updated_at)\
+                    \ VALUES ('user-v9-a', ?, 1, '2026-12-09T00:04:00.000000Z')"
+                    (Only prefsJson)
+                SQLite.execute_ conn "PRAGMA user_version = 9"
+
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig v9Path
+            -- First open upgrades v9 -> v10; second open is idempotent
+            p1 <- mustRight =<< withStorage cfg inspectStoragePragmas
+            p1.userVersion `shouldBe` currentSchemaVersion
+            p2 <- mustRight =<< withStorage cfg inspectStoragePragmas
+            p2.userVersion `shouldBe` currentSchemaVersion
+
+            alice <- mustRight (mkUserId "user-v9-a")
+            bob <- mustRight (mkUserId "user-v9-b")
+            (aliceUsage, bobUsage, aliceFast, aliceExact, bobFast, bobExact) <- mustRight =<< withStorage cfg (\ h -> do
+                uA <- mustRight =<< getUserStorageUsage h alice
+                uB <- mustRight =<< getUserStorageUsage h bob
+                fA <- userStorageBytesInTx h.connection alice
+                eA <- computeExactUserStorageBytesInTx h.connection alice
+                fB <- userStorageBytesInTx h.connection bob
+                eB <- computeExactUserStorageBytesInTx h.connection bob
+                pure (Right (uA, uB, fA, eA, fB, eB)))
+
+            aliceUsage `shouldBe` UserStorageUsage
+                { activeBytes      = expectedAliceActive
+                , trashedBytes     = expectedAliceTrashed
+                , preferencesBytes = expectedAlicePrefs
+                }
+            totalStorageBytes aliceUsage `shouldBe` aliceExact
+            aliceFast `shouldBe` aliceExact
+            bobUsage `shouldBe` UserStorageUsage { activeBytes = 0, trashedBytes = 0, preferencesBytes = 0 }
+            bobFast `shouldBe` 0
+            bobExact `shouldBe` 0
+
+    it "maintains exact O(1) storage counter parity across full document, revision, trash, purge, preferences, and user delete lifecycles" $
+        withTempDbPath "m64-counter-parity.sqlite3" $ \ dbPath -> do
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+                assertParity :: StorageHandle -> UserId -> IO UserStorageUsage
+                assertParity h uid = do
+                    usage <- mustRight =<< getUserStorageUsage h uid
+                    fastTotal <- userStorageBytesInTx h.connection uid
+                    exactTotal <- computeExactUserStorageBytesInTx h.connection uid
+                    totalStorageBytes usage `shouldBe` exactTotal
+                    fastTotal `shouldBe` exactTotal
+                    pure usage
+
+            mustRight =<< withStorage cfg (\ h -> do
+                alice <- seedUser h "user-m64-a" "m64_alice"
+                bob <- seedUser h "user-m64-b" "m64_bob"
+
+                -- 1. Fresh user starts at 0/0/0
+                u0 <- assertParity h alice
+                u0 `shouldBe` UserStorageUsage { activeBytes = 0, trashedBytes = 0, preferencesBytes = 0 }
+
+                -- 2. Create document with multi-byte UTF-8 + idempotency replay must not double-count
+                t1Title <- mustRight (mkDocumentTitle "多バイト文書タイトル")
+                let createReq :: CreateDocumentRequest
+                    createReq = CreateDocumentRequest
+                        { title    = t1Title
+                        , body     = DocumentBody "初期本文あいうえお\n"
+                        , format   = FormatMarkdown
+                        , folder   = Nothing
+                        , tags     = emptyTagSet
+                        , isPinned = False
+                        }
+                doc1 <- mustRight =<< createDocumentWithIdempotency h alice (Just "req-m64-001") createReq
+                uAfterCreate <- assertParity h alice
+                uAfterCreate.activeBytes `shouldSatisfy` (> 0)
+                uAfterCreate.trashedBytes `shouldBe` 0
+
+                doc1Replay <- mustRight =<< createDocumentWithIdempotency h alice (Just "req-m64-001") createReq
+                doc1Replay.id `shouldBe` doc1.id
+                uAfterReplay <- assertParity h alice
+                uAfterReplay `shouldBe` uAfterCreate
+
+                -- 3. Metadata-only update leaves counters unchanged
+                folder1 <- mustRight (mkFolderPath "notes/perf")
+                tags1 <- mustRight (mkTagSetFromTexts ["perf", "sqlite"])
+                _ <- mustRight =<< updateDocumentAt h alice doc1.id (utcAt 2026 12 9 10 0 1 0) UpdateDocumentRequest
+                    { title         = doc1.title
+                    , body          = doc1.body
+                    , format        = doc1.format
+                    , folder        = Just folder1
+                    , tags          = tags1
+                    , isPinned      = Just True
+                    , baseRevision  = Just doc1.revision
+                    , baseUpdatedAt = Nothing
+                    }
+                uAfterMeta <- assertParity h alice
+                uAfterMeta `shouldBe` uAfterCreate
+
+                -- 4. Content growth and content shrink updates (plus revision restore) maintain exact parity
+                t2Title <- mustRight (mkDocumentTitle "拡大版タイトル")
+                doc2 <- mustRight =<< updateDocumentAt h alice doc1.id (utcAt 2026 12 9 10 0 2 0) UpdateDocumentRequest
+                    { title         = t2Title
+                    , body          = DocumentBody (Txt.replicate 200 "長い行のテスト\n")
+                    , format        = FormatMarkdown
+                    , folder        = Just folder1
+                    , tags          = tags1
+                    , isPinned      = Nothing
+                    , baseRevision  = Just doc1.revision
+                    , baseUpdatedAt = Nothing
+                    }
+                uAfterGrow <- assertParity h alice
+                uAfterGrow.activeBytes `shouldSatisfy` (> uAfterCreate.activeBytes)
+
+                _ <- mustRight =<< updateDocumentAt h alice doc1.id (utcAt 2026 12 9 10 0 3 0) UpdateDocumentRequest
+                    { title         = emptyDocumentTitle
+                    , body          = DocumentBody "短い"
+                    , format        = FormatMarkdown
+                    , folder        = Just folder1
+                    , tags          = tags1
+                    , isPinned      = Nothing
+                    , baseRevision  = Just doc2.revision
+                    , baseUpdatedAt = Nothing
+                    }
+                _ <- assertParity h alice
+
+                rev1 <- mustRight (mkRevisionNumber 1)
+                _ <- mustRight =<< restoreDocumentRevisionAt h alice doc1.id rev1 (utcAt 2026 12 9 10 0 4 0) defaultRestoreRevisionRequest
+                uAfterRestoreRev <- assertParity h alice
+                uAfterRestoreRev.activeBytes `shouldSatisfy` (> 0)
+
+                -- 5. Soft delete moves bytes from activeBytes -> trashedBytes; idempotent repeat must not double-shift
+                _ <- mustRight =<< softDeleteDocumentAt h alice doc1.id (utcAt 2026 12 9 10 1 0 0)
+                uAfterTrash <- assertParity h alice
+                uAfterTrash.activeBytes `shouldBe` 0
+                uAfterTrash.trashedBytes `shouldBe` uAfterRestoreRev.activeBytes
+
+                _ <- mustRight =<< softDeleteDocumentAt h alice doc1.id (utcAt 2026 12 9 10 1 1 0)
+                uAfterDupTrash <- assertParity h alice
+                uAfterDupTrash `shouldBe` uAfterTrash
+
+                -- 6. Restore moves bytes back from trashedBytes -> activeBytes; idempotent repeat must not double-shift
+                _ <- mustRight =<< restoreDocument h alice doc1.id
+                uAfterUnTrash <- assertParity h alice
+                uAfterUnTrash.activeBytes `shouldBe` uAfterRestoreRev.activeBytes
+                uAfterUnTrash.trashedBytes `shouldBe` 0
+
+                _ <- mustRight =<< restoreDocument h alice doc1.id
+                uAfterDupRestore <- assertParity h alice
+                uAfterDupRestore `shouldBe` uAfterUnTrash
+
+                -- 7. Permanent delete decrements trashedBytes to 0 (and active doc rejects with DocumentNotTrashed)
+                ePermActive <- permanentDeleteDocument h alice doc1.id
+                ePermActive `shouldBe` Left (DocumentNotTrashed doc1.id)
+                _ <- mustRight =<< softDeleteDocumentAt h alice doc1.id (utcAt 2026 12 9 10 2 0 0)
+                _ <- mustRight =<< permanentDeleteDocument h alice doc1.id
+                uAfterPermDel <- assertParity h alice
+                uAfterPermDel.activeBytes `shouldBe` 0
+                uAfterPermDel.trashedBytes `shouldBe` 0
+
+                -- 8. purgeTrashedDocumentsAt accurately decrements only purged trashed docs across multiple users
+                aKeep <- seedDoc h alice "doc-a-keep" (utcAt 2026 12 9 10 3 0 0) "Alice Active" "active-body" Nothing []
+                aPurge <- seedDoc h alice "doc-a-purge" (utcAt 2026 12 9 10 3 1 0) "Alice Old Trash" "old-trash-body" Nothing []
+                aRecentTrash <- seedDoc h alice "doc-a-recent" (utcAt 2026 12 9 10 3 2 0) "Alice New Trash" "new-trash-body" Nothing []
+                bPurge <- seedDoc h bob "doc-b-purge" (utcAt 2026 12 9 10 3 3 0) "Bob Old Trash" "bob-trash-body" Nothing []
+                _ <- mustRight =<< softDeleteDocumentAt h alice aPurge.id (utcAt 2026 12 9 10 4 0 0)
+                _ <- mustRight =<< softDeleteDocumentAt h alice aRecentTrash.id (utcAt 2026 12 9 12 0 0 0)
+                _ <- mustRight =<< softDeleteDocumentAt h bob bPurge.id (utcAt 2026 12 9 10 4 0 0)
+                purgedCount <- mustRight =<< purgeTrashedDocumentsAt h 7 (utcAt 2026 12 16 11 0 0 0)
+                purgedCount `shouldBe` 2
+                uAlicePostPurge <- assertParity h alice
+                uBobPostPurge <- assertParity h bob
+                uAlicePostPurge.activeBytes `shouldSatisfy` (> 0)
+                uAlicePostPurge.trashedBytes `shouldSatisfy` (> 0)
+                uBobPostPurge.trashedBytes `shouldBe` 0
+
+                -- 9. Preferences upsert (growth & shrink) updates preferencesBytes accurately
+                let largePrefs :: UserPreferencesPayload
+                    largePrefs = emptyUserPreferencesPayload
+                        { display           = Just defaultSyncedDisplaySettings { theme = SyncedThemeDark }
+                        , enabledExtensions = ["markdown-formatter", "word-count"]
+                        , writingGoals      = Map.singleton aKeep.id 4000
+                        }
+                _ <- mustRight =<< upsertUserPreferencesAt h alice (utcAt 2026 12 9 13 0 0 0)
+                    (UpdateUserPreferencesRequest (Just 0) largePrefs)
+                uAfterPrefsGrow <- assertParity h alice
+                uAfterPrefsGrow.preferencesBytes `shouldSatisfy` (> 0)
+
+                _ <- mustRight =<< upsertUserPreferencesAt h alice (utcAt 2026 12 9 13 0 1 0)
+                    (UpdateUserPreferencesRequest (Just 1) emptyUserPreferencesPayload)
+                uAfterPrefsShrink <- assertParity h alice
+                uAfterPrefsShrink.preferencesBytes `shouldSatisfy` (< uAfterPrefsGrow.preferencesBytes)
+
+                -- 10. Deleting user cascades removal of user_storage_usage row
+                _ <- mustRight =<< deleteUserById h bob
+                [Only bobUsageRowCount] <- SQLite.query
+                    h.connection
+                    "SELECT COUNT(*) FROM user_storage_usage WHERE user_id = ?"
+                    (Only (toText bob))
+                    :: IO [Only Int]
+                bobUsageRowCount `shouldBe` 0
+                pure (Right ()))
+
+    it "detects and repairs drifted documents.storage_bytes and user_storage_usage rows via recalculateStorageUsage" $
+        withTempDbPath "m64-recalculate-drift.sqlite3" $ \ dbPath -> do
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+            (alice, bob, aDoc, expectedAlice, expectedBob) <- mustRight =<< withStorage cfg (\ h -> do
+                a <- seedUser h "user-drift-a" "drift_alice"
+                b <- seedUser h "user-drift-b" "drift_bob"
+                dA <- seedDoc h a "doc-drift-a" (utcAt 2026 12 9 14 0 0 0) "ドリフト検証A" "本文A12345" Nothing []
+                dB <- seedDoc h b "doc-drift-b" (utcAt 2026 12 9 14 0 1 0) "ドリフト検証B" "本文B67890" Nothing []
+                _ <- mustRight =<< softDeleteDocumentAt h b dB.id (utcAt 2026 12 9 14 1 0 0)
+                _ <- mustRight =<< upsertUserPreferencesAt h a (utcAt 2026 12 9 14 2 0 0)
+                    (UpdateUserPreferencesRequest (Just 0) emptyUserPreferencesPayload
+                        { enabledExtensions = ["markdown-formatter"] })
+                uA <- mustRight =<< getUserStorageUsage h a
+                uB <- mustRight =<< getUserStorageUsage h b
+                pure (Right (a, b, dA, uA, uB)))
+
+            -- Manually corrupt documents.storage_bytes and user_storage_usage (including deleting Bob's row)
+            dbStr <- OS.decodeFS dbPath
+            SQLite.withConnection dbStr $ \ conn -> do
+                SQLite.execute conn "UPDATE documents SET storage_bytes = 999999 WHERE id = ?" (Only (toText aDoc.id))
+                SQLite.execute conn "UPDATE user_storage_usage SET active_bytes = 1, preferences_bytes = 2 WHERE user_id = ?" (Only (toText alice))
+                SQLite.execute conn "DELETE FROM user_storage_usage WHERE user_id = ?" (Only (toText bob))
+
+            report1 <- mustRight =<< withStorage cfg recalculateStorageUsage
+            report1 `shouldBe` StorageRecalculateReport
+                { userCount            = 2
+                , documentCount        = 2
+                , driftedUserCount     = 2
+                , driftedDocumentCount = 1
+                }
+
+            repairedAlice <- mustRight =<< withStorage cfg (`getUserStorageUsage` alice)
+            repairedBob <- mustRight =<< withStorage cfg (`getUserStorageUsage` bob)
+            repairedAlice `shouldBe` expectedAlice
+            repairedBob `shouldBe` expectedBob
+
+            -- Running recalculateStorageUsage again reports 0 drift
+            report2 <- mustRight =<< withStorage cfg recalculateStorageUsage
+            report2 `shouldBe` StorageRecalculateReport
+                { userCount            = 2
+                , documentCount        = 2
+                , driftedUserCount     = 0
+                , driftedDocumentCount = 0
+                }
 
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do

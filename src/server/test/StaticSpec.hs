@@ -23,7 +23,7 @@ import qualified System.Directory.OsPath   as DirOS
 import           System.OsPath             (OsPath)
 import qualified System.OsPath             as OS
 import           TamaTsuzura.Common.Api    (HealthStatus(..), healthOk)
-import           TamaTsuzura.Server.App    (mkWarpApplication)
+import           TamaTsuzura.Server.App    (mkWarpApplication, mkWarpApplicationIO)
 import           TamaTsuzura.Server.Auth.Middleware
     ( defaultApiContentSecurityPolicy
     , defaultContentSecurityPolicy
@@ -37,6 +37,7 @@ import           TamaTsuzura.Server.Config
 import           TamaTsuzura.Server.Static
     ( PrecompressedEncoding(..)
     , cacheControlForOsPath
+    , cachedCanonicalRoot
     , contentTypeForOsPath
     , encodingSidecarSuffix
     , formatWeakETagForEncoding
@@ -44,6 +45,7 @@ import           TamaTsuzura.Server.Static
     , isDocumentRouteSegments
     , isPrecompressibleOsPath
     , negotiateAcceptEncoding
+    , prepareStaticRoot
     , resolveStaticAssetPath
     )
 import           TamaTsuzura.Server.Storage (defaultStorageConfig)
@@ -544,6 +546,66 @@ staticSpec = describe "Warp development static asset serving" $ do
             WaiTest.simpleBody resSw `shouldBe` "self.addEventListener('fetch', () => {});"
             lookup Http.hContentEncoding (WaiTest.simpleHeaders resSw) `shouldBe` Nothing
             lookup Http.hCacheControl (WaiTest.simpleHeaders resSw) `shouldBe` Just "no-cache"
+
+    it "M64 Phase 3: caches canonical static root in mkWarpApplicationIO with symlink support, lazy init, and escape protection" $
+        withTempStaticDir $ \ rootDir dbPath -> do
+            let baseDir :: OsPath
+                baseDir = OS.takeDirectory rootDir
+            writeStaticFile rootDir "index.html" "<html><body>CachedRoot</body></html>"
+            writeStaticFile rootDir "bundle.aabbccddeeff.js" "export const raw = 1;"
+            writeStaticFile rootDir "bundle.aabbccddeeff.js.br" "BR_CACHED"
+            writeStaticFile baseDir "outside.txt" "OUTSIDE_SECRET"
+
+            -- Symlinked rootDir pointing to rootDir + escaping symlink inside rootDir
+            linkRootSeg <- OS.encodeFS "web-link"
+            outsideSeg <- OS.encodeFS "outside.txt"
+            escapeSeg <- OS.encodeFS "escape.txt"
+            let linkRootDir :: OsPath
+                linkRootDir = baseDir OS.</> linkRootSeg
+            DirOS.createDirectoryLink rootDir linkRootDir
+            DirOS.createFileLink (baseDir OS.</> outsideSeg) (rootDir OS.</> escapeSeg)
+
+            -- prepareStaticRoot resolves symlinked root to the real canonical rootDir
+            expectedCanon <- DirOS.canonicalizePath rootDir
+            mCached <- prepareStaticRoot linkRootDir
+            fmap cachedCanonicalRoot mCached `shouldBe` Just expectedCanon
+
+            -- mkWarpApplicationIO serves assets + .br sidecars through the cached root and still blocks escapes
+            app <- mkWarpApplicationIO (Just linkRootDir) (defaultStorageConfig dbPath)
+            resRoot <- runWaiRequest app Http.methodGet "/"
+            WaiTest.simpleStatus resRoot `shouldBe` Http.status200
+            WaiTest.simpleBody resRoot `shouldBe` "<html><body>CachedRoot</body></html>"
+
+            resBr <- WaiTest.runSession
+                (WaiTest.request (WaiTest.setPath WaiTest.defaultRequest "/bundle.aabbccddeeff.js")
+                    { Wai.requestMethod  = Http.methodGet
+                    , Wai.requestHeaders = [(Http.hAcceptEncoding, "br")]
+                    })
+                app
+            WaiTest.simpleStatus resBr `shouldBe` Http.status200
+            WaiTest.simpleBody resBr `shouldBe` "BR_CACHED"
+            lookup Http.hContentEncoding (WaiTest.simpleHeaders resBr) `shouldBe` Just "br"
+
+            resEscape <- runWaiRequest app Http.methodGet "/escape.txt"
+            WaiTest.simpleStatus resEscape `shouldBe` Http.status404
+
+            -- Nonexistent rootDir at startup returns Nothing from prepareStaticRoot (no premature caching),
+            -- returns 404 initially, and lazily resolves & serves once the directory is created later
+            delayedSeg <- OS.encodeFS "delayed-web"
+            let delayedDir :: OsPath
+                delayedDir = baseDir OS.</> delayedSeg
+            mMissing <- prepareStaticRoot delayedDir
+            fmap cachedCanonicalRoot mMissing `shouldBe` Nothing
+
+            delayedApp <- mkWarpApplicationIO (Just delayedDir) (defaultStorageConfig dbPath)
+            resBefore <- runWaiRequest delayedApp Http.methodGet "/"
+            WaiTest.simpleStatus resBefore `shouldBe` Http.status404
+
+            DirOS.createDirectoryIfMissing True delayedDir
+            writeStaticFile delayedDir "index.html" "<html><body>LazyReady</body></html>"
+            resAfter <- runWaiRequest delayedApp Http.methodGet "/"
+            WaiTest.simpleStatus resAfter `shouldBe` Http.status200
+            WaiTest.simpleBody resAfter `shouldBe` "<html><body>LazyReady</body></html>"
 
 withTempStaticDir :: (OsPath -> OsPath -> IO a) -> IO a
 withTempStaticDir action = bracket acquire release (uncurry action)

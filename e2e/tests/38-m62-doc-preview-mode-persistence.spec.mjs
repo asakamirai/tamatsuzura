@@ -82,7 +82,7 @@ async function closeDisplaySettingsBar(page) {
 }
 
 test.describe('MT-74: Per-Document Local Markdown Preview Mode Persistence (M62)', () => {
-  test('remembers edit/split/preview per document locally (IndexedDB v7), preserves memory across plain-text & narrow fallbacks, supports device-local ON/OFF toggle, works offline & on mobile 360px, and clears on logout', async ({
+  test('remembers edit/split/preview per document locally (IndexedDB v8), preserves memory across plain-text & narrow fallbacks, supports device-local ON/OFF toggle, works offline & on mobile 360px, and clears on logout', async ({
     page,
     browser,
   }) => {
@@ -169,7 +169,7 @@ test.describe('MT-74: Per-Document Local Markdown Preview Mode Persistence (M62)
       await expect(page.getByRole('tab', { name: '編集' })).toHaveAttribute('aria-selected', 'true');
       await expect(page.locator('.tt-workspace-edit')).toBeVisible();
 
-      // Verify IndexedDB v7 doc_view_modes contents (only docA=split, docB=preview; docC not written)
+      // Verify IndexedDB v8 doc_view_modes contents (only docA=split, docB=preview; docC not written)
       await expect
         .poll(
           async () => {
@@ -179,7 +179,7 @@ test.describe('MT-74: Per-Document Local Markdown Preview Mode Persistence (M62)
           },
           { timeout: 10_000 }
         )
-        .toEqual({ version: 7, a: 'split', b: 'preview', hasC: false });
+        .toEqual({ version: 8, a: 'split', b: 'preview', hasC: false });
 
       // Explicitly switch Doc C Preview -> Edit to verify explicit 'edit' persistence in IndexedDB
       await page.getByRole('tab', { name: 'プレビュー' }).click();

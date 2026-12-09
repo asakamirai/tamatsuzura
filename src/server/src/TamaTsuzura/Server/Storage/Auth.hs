@@ -173,6 +173,7 @@ import           TamaTsuzura.Server.Storage.Schema
     ( StorageHandle(..)
     , catchSqliteErrors
     , formatSqliteUtcTime
+    , initUserStorageUsageInTx
     , parseSqliteUtcTime
     , truncateToMicros
     , withImmediateTransaction
@@ -866,6 +867,7 @@ insertUserInTx conn uid now uname mDisplayName pwHash = do
                         , timestampText
                         , timestampText
                         )
+                    initUserStorageUsageInTx conn uid
                     pure (Right stored)
 
 insertSessionInTx ::

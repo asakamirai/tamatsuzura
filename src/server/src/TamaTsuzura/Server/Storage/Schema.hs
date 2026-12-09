@@ -27,11 +27,19 @@ module TamaTsuzura.Server.Storage.Schema
     , asciiToLower
     , escapeLikePattern
     , mapValidationToCorrupted
+      -- * O(1) ユーザー別ストレージ使用量カウンタ
     , userStorageBytesInTx
+    , getUserStorageUsageInTx
+    , computeExactUserStorageBytesInTx
+    , initUserStorageUsageInTx
+    , adjustUserStorageUsageInTx
+    , adjustUserStorageUsageRawInTx
+    , setUserPreferencesBytesInTx
+    , recalculateStorageUsageInTx
     ) where
 
 import           Control.Exception                  (Handler(..), IOException, catches, finally, mask, onException, try)
-import           Control.Monad                      (unless)
+import           Control.Monad                      (unless, void, when)
 import           Data.Bifunctor                     (first)
 import qualified Data.Char                          as Char
 import           Data.Int                           (Int64)
@@ -62,8 +70,10 @@ import           TamaTsuzura.Server.Storage.Types
     , SqlitePragmas(..)
     , StorageConfig(..)
     , StorageError(..)
+    , StorageRecalculateReport(..)
     , StorageTarget(..)
     , UserStorageQuotas(..)
+    , UserStorageUsage(..)
     , busyTimeoutMsValue
     , journalModeToSql
     )
@@ -88,9 +98,10 @@ data StorageHandle = StorageHandle
 -- v6 で CGI 互換ブルートフォース防御テーブル @auth_rate_limits@ を追加し、
 -- v7 でオフライン新規作成の冪等同期用 @documents.client_request_id@ 列および部分一意インデックスを追加し、
 -- v8 で一覧ピン留め機能用の @documents.is_pinned@ 列およびピン優先ソート用インデックスを追加し、
--- v9 でユーザー別設定同期テーブル @user_preferences@ および文書別カーソル位置同期テーブル @user_cursor_positions@ を追加した。
+-- v9 でユーザー別設定同期テーブル @user_preferences@ および文書別カーソル位置同期テーブル @user_cursor_positions@ を追加し、
+-- v10 で O(1) ストレージ容量判定向けの @documents.storage_bytes@ 列およびユーザー別内訳カウンタテーブル @user_storage_usage@ を追加した。
 currentSchemaVersion :: Int
-currentSchemaVersion = 9
+currentSchemaVersion = 10
 
 -- | 実効 SQLite ジャーナルモードに応じた安全な @PRAGMA synchronous@ 文を選択する。
 -- WAL 非対応環境 (一部 NFS 等) で @PRAGMA journal_mode = WAL@ が別モードへフォールバックした場合に
@@ -160,7 +171,7 @@ configureConnection cfg conn = catchSqliteErrors $ do
 -- | データベーススキーマを冪等に初期化および段階マイグレーションする。
 -- 読み取り専用リクエストが不要な書き込みロックを取らないよう、まずトランザクション外で
 -- @PRAGMA user_version@ を確認する (ダブルチェックロッキング)。
--- 未初期化 (@0@) または移行対象バージョン (@4@ / @5@ / @6@ / @7@ / @8@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
+-- 未初期化 (@0@) または移行対象バージョン (@4@〜@9@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
 -- 再確認した上で初期スキーマ作成または段階マイグレーションを原子的に適用する。
 initializeSchema :: SQLite.Connection -> IO (Either StorageError ())
 initializeSchema conn = catchSqliteErrors $ do
@@ -170,7 +181,7 @@ initializeSchema conn = catchSqliteErrors $ do
         Right version
             | version == currentSchemaVersion ->
                 pure (Right ())
-            | version == 0 || version == 4 || version == 5 || version == 6 || version == 7 || version == 8 ->
+            | version == 0 || (version >= 4 && version <= 9) ->
                 withImmediateTransaction conn $ do
                     eRechecked <- readSingleIntPragma conn "PRAGMA user_version"
                     case eRechecked of
@@ -185,24 +196,32 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV6ToV7 conn
                                 migrateV7ToV8 conn
                                 migrateV8ToV9 conn
+                                migrateV9ToV10 conn
                                 pure (Right ())
                             | rechecked == 5 -> do
                                 migrateV5ToV6 conn
                                 migrateV6ToV7 conn
                                 migrateV7ToV8 conn
                                 migrateV8ToV9 conn
+                                migrateV9ToV10 conn
                                 pure (Right ())
                             | rechecked == 6 -> do
                                 migrateV6ToV7 conn
                                 migrateV7ToV8 conn
                                 migrateV8ToV9 conn
+                                migrateV9ToV10 conn
                                 pure (Right ())
                             | rechecked == 7 -> do
                                 migrateV7ToV8 conn
                                 migrateV8ToV9 conn
+                                migrateV9ToV10 conn
                                 pure (Right ())
                             | rechecked == 8 -> do
                                 migrateV8ToV9 conn
+                                migrateV9ToV10 conn
+                                pure (Right ())
+                            | rechecked == 9 -> do
+                                migrateV9ToV10 conn
                                 pure (Right ())
                             | rechecked == currentSchemaVersion ->
                                 pure (Right ())
@@ -402,10 +421,47 @@ mapValidationToCorrupted :: Text -> Either ValidationError a -> Either StorageEr
 mapValidationToCorrupted columnName =
     first (\ err -> CorruptedData ("Invalid " <> columnName <> " in database: " <> toText err))
 
--- | 対象ユーザーの現在の総ストレージ使用量 (文書・リビジョン履歴・ユーザー同期設定の UTF-8 バイト合計) を
--- トランザクション内で集計する。
+-- | 対象ユーザーの現在の総ストレージ使用量 (稼働中文書＋ゴミ箱文書＋ユーザー同期設定の UTF-8 バイト合計) を
+-- @user_storage_usage@ の主キー参照により O(1) で取得する (@BEGIN IMMEDIATE@ 中の全 BLOB フルスキャンを廃止)。
 userStorageBytesInTx :: SQLite.Connection -> UserId -> IO Int64
 userStorageBytesInTx conn ownerId = do
+    rows <- SQLite.query
+        conn
+        "SELECT active_bytes + trashed_bytes + preferences_bytes\
+        \ FROM user_storage_usage\
+        \ WHERE user_id = ?"
+        (Only (toText ownerId))
+        :: IO [Only Int64]
+    pure $ case rows of
+        [Only totalBytes] -> totalBytes
+        _                 -> 0
+
+-- | 対象ユーザーのストレージ使用量内訳 (稼働中・ゴミ箱・ユーザー同期設定) を O(1) で取得する。
+getUserStorageUsageInTx :: SQLite.Connection -> UserId -> IO UserStorageUsage
+getUserStorageUsageInTx conn ownerId = do
+    rows <- SQLite.query
+        conn
+        "SELECT active_bytes, trashed_bytes, preferences_bytes\
+        \ FROM user_storage_usage\
+        \ WHERE user_id = ?"
+        (Only (toText ownerId))
+        :: IO [(Int64, Int64, Int64)]
+    pure $ case rows of
+        [(activeB, trashedB, prefsB)] -> UserStorageUsage
+            { activeBytes      = activeB
+            , trashedBytes     = trashedB
+            , preferencesBytes = prefsB
+            }
+        _ -> UserStorageUsage
+            { activeBytes      = 0
+            , trashedBytes     = 0
+            , preferencesBytes = 0
+            }
+
+-- | 対象ユーザーの正確なストレージ使用量を文書・リビジョン・設定の実データから直接集計する
+-- (整合性検証・単体テスト用の参照計算)。通常の書き込みトランザクションでは O(1) の 'userStorageBytesInTx' を用いる。
+computeExactUserStorageBytesInTx :: SQLite.Connection -> UserId -> IO Int64
+computeExactUserStorageBytesInTx conn ownerId = do
     rows <- SQLite.query
         conn
         "SELECT COALESCE((SELECT SUM(LENGTH(CAST(title AS BLOB)) + LENGTH(CAST(body AS BLOB))) FROM documents WHERE owner_id = ?), 0)\
@@ -419,6 +475,131 @@ userStorageBytesInTx conn ownerId = do
     pure $ case rows of
         [Only totalBytes] -> totalBytes
         _                 -> 0
+
+-- | 新規ユーザー作成時に @user_storage_usage@ の初期カウンタ行 (0, 0, 0) を冪等に用意する。
+initUserStorageUsageInTx :: SQLite.Connection -> UserId -> IO ()
+initUserStorageUsageInTx conn ownerId =
+    SQLite.execute
+        conn
+        "INSERT OR IGNORE INTO user_storage_usage (user_id, active_bytes, trashed_bytes, preferences_bytes)\
+        \ VALUES (?, 0, 0, 0)"
+        (Only (toText ownerId))
+
+-- | 指定ユーザーの @active_bytes@・@trashed_bytes@・@preferences_bytes@ をトランザクション内で差分更新する。
+-- 全差分が 0 の場合は不要な書き込みを行わない。
+adjustUserStorageUsageInTx :: SQLite.Connection -> UserId -> Int64 -> Int64 -> Int64 -> IO ()
+adjustUserStorageUsageInTx conn ownerId = adjustUserStorageUsageRawInTx conn (toText ownerId)
+
+-- | 生の @user_id@ テキスト指定で @user_storage_usage@ を差分更新する (@purgeTrashedDocumentsAt@ 向け)。
+adjustUserStorageUsageRawInTx :: SQLite.Connection -> Text -> Int64 -> Int64 -> Int64 -> IO ()
+adjustUserStorageUsageRawInTx conn rawOwnerId activeDelta trashedDelta prefsDelta =
+    when (activeDelta /= 0 || trashedDelta /= 0 || prefsDelta /= 0) $ do
+        SQLite.execute
+            conn
+            "INSERT OR IGNORE INTO user_storage_usage (user_id, active_bytes, trashed_bytes, preferences_bytes)\
+            \ VALUES (?, 0, 0, 0)"
+            (Only rawOwnerId)
+        SQLite.execute
+            conn
+            "UPDATE user_storage_usage\
+            \ SET active_bytes      = MAX(0, active_bytes + ?),\
+            \     trashed_bytes     = MAX(0, trashed_bytes + ?),\
+            \     preferences_bytes = MAX(0, preferences_bytes + ?)\
+            \ WHERE user_id = ?"
+            (activeDelta, trashedDelta, prefsDelta, rawOwnerId)
+
+-- | 指定ユーザーの @preferences_bytes@ を最新の正確な UTF-8 バイト数で設定する。
+setUserPreferencesBytesInTx :: SQLite.Connection -> UserId -> Int64 -> IO ()
+setUserPreferencesBytesInTx conn ownerId newPrefsBytes = do
+    let clampedBytes :: Int64
+        clampedBytes = max 0 newPrefsBytes
+    initUserStorageUsageInTx conn ownerId
+    SQLite.execute
+        conn
+        "UPDATE user_storage_usage SET preferences_bytes = ? WHERE user_id = ?"
+        (clampedBytes, toText ownerId)
+
+-- | 全文書 (@documents.storage_bytes@) および全ユーザー (@user_storage_usage@) の使用バイトカウンタを
+-- 実 BLOB データから再集計して修復し、修復件数を含むレポートを返す (v9→v10 移行および管理 CLI 用)。
+recalculateStorageUsageInTx :: SQLite.Connection -> IO StorageRecalculateReport
+recalculateStorageUsageInTx conn = do
+    docDriftRows <- SQLite.query_
+        conn
+        "SELECT COUNT(*)\
+        \ FROM documents d\
+        \ WHERE d.storage_bytes <> (\
+        \     LENGTH(CAST(d.title AS BLOB))\
+        \   + LENGTH(CAST(d.body AS BLOB))\
+        \   + COALESCE((SELECT SUM(LENGTH(CAST(r.title AS BLOB)) + LENGTH(CAST(r.diff AS BLOB)) + COALESCE(LENGTH(CAST(r.snapshot_body AS BLOB)), 0))\
+        \               FROM document_revisions r\
+        \               WHERE r.document_id = d.id), 0)\
+        \ )"
+        :: IO [Only Int]
+    let driftedDocs :: Int
+        driftedDocs = case docDriftRows of
+            [Only n] -> n
+            _        -> 0
+
+    SQLite.execute_
+        conn
+        "UPDATE documents\
+        \ SET storage_bytes =\
+        \     LENGTH(CAST(title AS BLOB))\
+        \   + LENGTH(CAST(body AS BLOB))\
+        \   + COALESCE((SELECT SUM(LENGTH(CAST(r.title AS BLOB)) + LENGTH(CAST(r.diff AS BLOB)) + COALESCE(LENGTH(CAST(r.snapshot_body AS BLOB)), 0))\
+        \               FROM document_revisions r\
+        \               WHERE r.document_id = documents.id), 0)"
+
+    SQLite.execute_
+        conn
+        "DELETE FROM user_storage_usage WHERE user_id NOT IN (SELECT id FROM users)"
+
+    userDriftRows <- SQLite.query_
+        conn
+        "SELECT COUNT(*)\
+        \ FROM users u\
+        \ LEFT JOIN user_storage_usage s ON s.user_id = u.id\
+        \ WHERE s.user_id IS NULL\
+        \    OR s.active_bytes <> COALESCE((SELECT SUM(d.storage_bytes) FROM documents d WHERE d.owner_id = u.id AND d.deleted_at IS NULL), 0)\
+        \    OR s.trashed_bytes <> COALESCE((SELECT SUM(d.storage_bytes) FROM documents d WHERE d.owner_id = u.id AND d.deleted_at IS NOT NULL), 0)\
+        \    OR s.preferences_bytes <> COALESCE((SELECT LENGTH(CAST(p.preferences_json AS BLOB)) FROM user_preferences p WHERE p.user_id = u.id), 0)"
+        :: IO [Only Int]
+    let driftedUsers :: Int
+        driftedUsers = case userDriftRows of
+            [Only n] -> n
+            _        -> 0
+
+    SQLite.execute_
+        conn
+        "INSERT INTO user_storage_usage (user_id, active_bytes, trashed_bytes, preferences_bytes)\
+        \ SELECT u.id,\
+        \        COALESCE((SELECT SUM(d.storage_bytes) FROM documents d WHERE d.owner_id = u.id AND d.deleted_at IS NULL), 0),\
+        \        COALESCE((SELECT SUM(d.storage_bytes) FROM documents d WHERE d.owner_id = u.id AND d.deleted_at IS NOT NULL), 0),\
+        \        COALESCE((SELECT LENGTH(CAST(p.preferences_json AS BLOB)) FROM user_preferences p WHERE p.user_id = u.id), 0)\
+        \ FROM users u\
+        \ WHERE 1 = 1\
+        \ ON CONFLICT(user_id) DO UPDATE SET\
+        \   active_bytes      = excluded.active_bytes,\
+        \   trashed_bytes     = excluded.trashed_bytes,\
+        \   preferences_bytes = excluded.preferences_bytes"
+
+    userTotalRows <- SQLite.query_ conn "SELECT COUNT(*) FROM users" :: IO [Only Int]
+    docTotalRows  <- SQLite.query_ conn "SELECT COUNT(*) FROM documents" :: IO [Only Int]
+    let totalUsers :: Int
+        totalUsers = case userTotalRows of
+            [Only n] -> n
+            _        -> 0
+
+        totalDocs :: Int
+        totalDocs = case docTotalRows of
+            [Only n] -> n
+            _        -> 0
+    pure StorageRecalculateReport
+        { userCount            = totalUsers
+        , documentCount        = totalDocs
+        , driftedUserCount     = driftedUsers
+        , driftedDocumentCount = driftedDocs
+        }
 
 applyInitialSchema :: SQLite.Connection -> IO ()
 applyInitialSchema conn = do
@@ -442,6 +623,7 @@ applyInitialSchema conn = do
     SQLite.execute_ conn createUserCursorPositionsTableSql
     SQLite.execute_ conn createUserCursorPositionsUpdatedIndexSql
     SQLite.execute_ conn createUserCursorPositionsDocumentIndexSql
+    SQLite.execute_ conn createUserStorageUsageTableSql
     SQLite.execute_ conn (SQLite.Query ("PRAGMA user_version = " <> Txt.pack (show currentSchemaVersion)))
 
 -- | v4 スキーマから v5 スキーマへ既存データを無損失で段階マイグレーションする。
@@ -487,6 +669,27 @@ migrateV8ToV9 conn = do
     SQLite.execute_ conn createUserCursorPositionsUpdatedIndexSql
     SQLite.execute_ conn createUserCursorPositionsDocumentIndexSql
     SQLite.execute_ conn "PRAGMA user_version = 9"
+
+-- | v9 スキーマから v10 スキーマへ文書別使用バイト列 (@documents.storage_bytes@) および
+-- ユーザー別使用量内訳カウンタテーブル (@user_storage_usage@) を追加し、既存データから初期値を無損失集計する。
+migrateV9ToV10 :: SQLite.Connection -> IO ()
+migrateV9ToV10 conn = do
+    hasStorageBytesCol <- hasTableColumn conn "documents" "storage_bytes"
+    unless hasStorageBytesCol $
+        SQLite.execute_ conn "ALTER TABLE documents ADD COLUMN storage_bytes INTEGER NOT NULL DEFAULT 0 CHECK (storage_bytes >= 0)"
+    SQLite.execute_ conn createUserStorageUsageTableSql
+    void (recalculateStorageUsageInTx conn)
+    SQLite.execute_ conn "PRAGMA user_version = 10"
+
+createUserStorageUsageTableSql :: SQLite.Query
+createUserStorageUsageTableSql =
+    "CREATE TABLE IF NOT EXISTS user_storage_usage (\
+    \ user_id TEXT PRIMARY KEY NOT NULL,\
+    \ active_bytes INTEGER NOT NULL DEFAULT 0 CHECK (active_bytes >= 0),\
+    \ trashed_bytes INTEGER NOT NULL DEFAULT 0 CHECK (trashed_bytes >= 0),\
+    \ preferences_bytes INTEGER NOT NULL DEFAULT 0 CHECK (preferences_bytes >= 0),\
+    \ FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE\
+    \)"
 
 createUserPreferencesTableSql :: SQLite.Query
 createUserPreferencesTableSql =
@@ -556,6 +759,7 @@ createDocumentsTableSql =
     \ updated_at TEXT NOT NULL,\
     \ deleted_at TEXT,\
     \ client_request_id TEXT,\
+    \ storage_bytes INTEGER NOT NULL DEFAULT 0 CHECK (storage_bytes >= 0),\
     \ FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE\
     \)"
 

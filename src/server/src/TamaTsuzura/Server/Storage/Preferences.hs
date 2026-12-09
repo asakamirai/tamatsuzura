@@ -51,6 +51,7 @@ import           TamaTsuzura.Server.Storage.Schema
     , formatSqliteUtcTime
     , mapValidationToCorrupted
     , parseSqliteUtcTime
+    , setUserPreferencesBytesInTx
     , truncateToMicros
     , userStorageBytesInTx
     , withImmediateTransaction
@@ -174,6 +175,7 @@ upsertUserPreferencesAt handle uid now req =
                                                 \   version          = excluded.version,\
                                                 \   updated_at       = excluded.updated_at"
                                                 (toText uid, canonicalText, nextVer, savedAtSql)
+                                            setUserPreferencesBytesInTx handle.connection uid (fromIntegral newBytes)
                                             pure $ Right UserPreferencesResponse
                                                 { version     = nextVer
                                                 , updatedAt   = Just savedAt

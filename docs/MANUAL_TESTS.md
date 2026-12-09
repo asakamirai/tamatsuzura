@@ -2416,6 +2416,25 @@
 
 ---
 
+### MT-80: サーバ O(1) ストレージ使用量カウンタ（SQLite v10）・整合性再計算 CLI・Warp 静的ルートキャッシュ（M64 Phase 3）
+
+**確認したいこと**: （1）既存 v9 SQLite DB を最新版バイナリで開いた際に無損失で v10 へ自動移行され、`documents.storage_bytes` と `user_storage_usage`（稼働中・ゴミ箱・同期設定の内訳）が実データと完全一致すること、（2）文書作成・更新・リビジョン復元・ゴミ箱移動・復元・完全削除・`purge-trash`・設定同期の各操作後も `tamatsuzura-admin recalculate-storage` でドリフト 0 件となること、（3）手動改ざんや異常系でカウンタ不整合が生じた場合に `tamatsuzura-admin recalculate-storage` で件数レポート付きで修復できること、（4）Warp サーバ（`tamatsuzura-server --static-dir ...`）がシンボリックリンク経由の配信ルートでも静的資産・`.br`/`.gz` サイドカーを正常配信し、ルート外脱出やドットファイル／`.sqlite3` へのアクセスを引き続き 404 で遮断すること。
+
+**手順**:
+1. **v9→v10 移行および日常操作の整合性確認**:
+   - 既存 v9 SQLite DB（または新規作成 DB）に対して `tamatsuzura-server` を起動し、ブラウザから文書作成・編集保存・ゴミ箱移動・復元・完全削除・設定変更を行う。
+   - サーバ側で `tamatsuzura-admin --db-path <DB> recalculate-storage` を実行する。
+   - 確認項目: `repaired 0 drifted user(s), 0 drifted document(s)` と出力され、全ユーザー・全文書のカウンタが実 BLOB 合計と完全一致していること。
+2. **不整合修復および Warp 静的ルートキャッシュ確認**:
+   - テスト用 DB でのみ `sqlite3 <DB> "UPDATE user_storage_usage SET active_bytes = 0;"` などで意図的なドリフトを作り、`tamatsuzura-admin --db-path <DB> recalculate-storage` を再実行する。
+   - 確認項目: `repaired 1 drifted user(s)` 等と修復件数が表示され、2 回目の実行では `repaired 0 drifted user(s), 0 drifted document(s)` へ戻ること。
+   - `ln -s "$(pwd)/dist/web" /tmp/tt-web-link` を作成し、`tamatsuzura-server --static-dir /tmp/tt-web-link --db-path /tmp/tt-check.sqlite3` を起動して `/`・`Accept-Encoding: br` 付きハッシュ済み `.wasm`/`.js`・`/.env`・`/../etc/passwd` を確認する。
+   - 確認項目: 通常資産・事前圧縮サイドカーが 200 で配信され、不正パスは 404 で遮断されること。確認後 `/tmp/tt-web-link` と `/tmp/tt-check.sqlite3*` を削除する。
+
+**再実施が必要になる変更**: `src/server/src/TamaTsuzura/Server/Storage/{Types,Schema,Auth,Preferences}.hs`、`src/server/src/TamaTsuzura/Server/{Storage,Admin,Static,App}.hs`、`src/server/app/WarpMain.hs`、`e2e/tests/40-m64-performance-and-idb-split.spec.mjs` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

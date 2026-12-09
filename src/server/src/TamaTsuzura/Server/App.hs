@@ -13,8 +13,11 @@ module TamaTsuzura.Server.App
     , mkApplicationWithAuth
     , mkApplicationWithAuthAndVersion
     , mkWarpApplication
+    , mkWarpApplicationIO
     , mkWarpApplicationWithAuth
+    , mkWarpApplicationWithAuthIO
     , mkWarpApplicationWithAuthAndVersion
+    , mkWarpApplicationWithAuthAndVersionIO
     , mkCgiApplication
     , configErrorApplication
     , catchUncaughtExceptionsMiddleware
@@ -172,7 +175,7 @@ import           TamaTsuzura.Server.Config
     , parsePortArgs
     , serverPortValue
     )
-import           TamaTsuzura.Server.Static        (staticFilesMiddleware)
+import           TamaTsuzura.Server.Static        (mkStaticFilesMiddleware, staticFilesMiddleware)
 import           TamaTsuzura.Server.Storage
     ( StorageConfig
     , StorageError(..)
@@ -397,6 +400,25 @@ mkWarpApplicationWithAuthAndVersion (Just dir) versionInfo authCfg storageCfg =
     normalizeRequestSecurityMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies Nothing
         . securityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
         $ staticFilesMiddleware dir (mkApplicationWithAuthAndVersion versionInfo authCfg storageCfg)
+
+-- | 静的配信ルートの正規化パスを起動時に 1 回キャッシュする Warp 向け WAI アプリケーションを構築する。
+mkWarpApplicationIO :: Maybe OsPath -> StorageConfig -> IO Wai.Application
+mkWarpApplicationIO mDir = mkWarpApplicationWithAuthIO mDir defaultAuthConfig
+
+-- | 指定した 'AuthConfig' と起動時静的ルートキャッシュを用いた Warp 向け WAI アプリケーションを構築する。
+mkWarpApplicationWithAuthIO :: Maybe OsPath -> AuthConfig -> StorageConfig -> IO Wai.Application
+mkWarpApplicationWithAuthIO mDir = mkWarpApplicationWithAuthAndVersionIO mDir emptySystemVersionInfo
+
+-- | 指定した 'SystemVersionInfo'・'AuthConfig'・起動時静的ルートキャッシュを用いた Warp 向け WAI アプリケーションを構築する。
+mkWarpApplicationWithAuthAndVersionIO :: Maybe OsPath -> SystemVersionInfo -> AuthConfig -> StorageConfig -> IO Wai.Application
+mkWarpApplicationWithAuthAndVersionIO Nothing versionInfo authCfg storageCfg =
+    pure (mkApplicationWithAuthAndVersion versionInfo authCfg storageCfg)
+mkWarpApplicationWithAuthAndVersionIO (Just dir) versionInfo authCfg storageCfg = do
+    staticMw <- mkStaticFilesMiddleware dir
+    pure
+        $ normalizeRequestSecurityMiddlewareWith authCfg.trustProxyHeaders authCfg.trustedProxies Nothing
+        . securityHeadersMiddlewareWith authCfg.hstsIncludeSubDomains
+        $ staticMw (mkApplicationWithAuthAndVersion versionInfo authCfg storageCfg)
 
 -- | CGI 環境 (@SCRIPT_NAME@ による @/api@ マウント差分および @HTTPS@ / @REMOTE_ADDR@ 環境変数の吸収を含む) 向けの
 -- WAI アプリケーションを構築する。
