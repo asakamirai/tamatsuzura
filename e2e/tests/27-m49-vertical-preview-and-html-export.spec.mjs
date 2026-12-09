@@ -322,7 +322,7 @@ test.describe('MT-63: Vertical Markdown Preview (writing-mode: vertical-rl) & Ve
           .toBe('vertical');
 
         await page.reload({ waitUntil: 'domcontentloaded' });
-        await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 20_000 });
+        await page.locator('.tt-workspace-preview').waitFor({ state: 'visible', timeout: 20_000 });
         expect(await page.evaluate(() => document.documentElement.dataset.previewWriting)).toBe('vertical');
 
         // 8. M48 Split integration policy: scroll-sync auto-paused/disabled in vertical ModeSplit, click-to-jump STILL works

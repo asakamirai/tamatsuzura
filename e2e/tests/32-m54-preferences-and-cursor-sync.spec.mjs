@@ -17,6 +17,7 @@ const ALL_USER_STORES = [
   'pending_saves',
   'sync_conflicts',
   'doc_cursor_positions',
+  'doc_view_modes',
   'user_ext_prefs',
   'auth_profile',
 ];

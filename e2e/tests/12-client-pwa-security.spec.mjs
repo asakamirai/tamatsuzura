@@ -23,6 +23,7 @@ const ALL_USER_STORES = [
   'pending_saves',
   'sync_conflicts',
   'doc_cursor_positions',
+  'doc_view_modes',
   'user_ext_prefs',
   'auth_profile',
 ];
@@ -100,7 +101,7 @@ async function ensureServiceWorkerControlling(page) {
 }
 
 test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)', () => {
-  test('IndexedDB v5->v6 lossless composite-key migration, logout & revoke-all erasure, and composite-key isolation', async ({
+  test('IndexedDB v5->v7 lossless composite-key migration, logout & revoke-all erasure, and composite-key isolation', async ({
     browser,
   }) => {
     const context = await browser.newContext({
@@ -193,7 +194,7 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
           })
       );
 
-      // 2. Open app -> triggers v5 -> v6 upgrade; verify composite keyPaths & lossless migration
+      // 2. Open app -> triggers v5 -> v7 upgrade; verify composite keyPaths & lossless migration
       await openApp(page);
       const auth = await loginOrRegisterShared(page, api, 'm33a');
       usingExisting = auth.usingExisting;
@@ -202,8 +203,8 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
       await api.login(auth.creds.username, auth.creds.password);
 
       const migrated = await dumpIndexedDbSnapshot(page);
-      expect(migrated.version).toBe(6);
-      for (const store of ['drafts', 'cached_docs', 'pending_saves', 'sync_conflicts', 'doc_cursor_positions']) {
+      expect(migrated.version).toBe(7);
+      for (const store of ['drafts', 'cached_docs', 'pending_saves', 'sync_conflicts', 'doc_cursor_positions', 'doc_view_modes']) {
         expect(migrated.keyPaths[store]).toEqual(['ownerId', 'docId']);
       }
       expect(migrated.records.drafts.some((r) => r.ownerId === 'legacy-u1' && r.docId === 'legacy-doc-1')).toBe(true);
@@ -223,7 +224,7 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
       await page.evaluate(
         () =>
           new Promise((resolve, reject) => {
-            const req = indexedDB.open('tamatsuzura', 6);
+            const req = indexedDB.open('tamatsuzura', 7);
             req.onerror = () => reject(req.error);
             req.onsuccess = () => {
               const db = req.result;
@@ -296,7 +297,7 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
       // Other owner's records remain untouched
       expect(snapAfterLogout.records.drafts.some((r) => r.ownerId === 'legacy-u1')).toBe(true);
 
-      // 5. All Sessions Revoked (全端末からログアウト) also erases all 7 stores without timer write-back
+      // 5. All Sessions Revoked (全端末からログアウト) also erases all 8 stores without timer write-back
       //    (skipped in existing-account mode to avoid revoking other concurrent sessions of the shared account)
       if (!usingExisting) {
         await loginViaUi(page, auth.creds.username, auth.creds.password);
@@ -440,7 +441,7 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
         await page.evaluate(
           () =>
             new Promise((resolve, reject) => {
-              const req = indexedDB.open('tamatsuzura', 6);
+              const req = indexedDB.open('tamatsuzura', 7);
               req.onerror = () => reject(req.error);
               req.onsuccess = () => {
                 const db = req.result;
@@ -481,7 +482,7 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
         await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 15_000 });
       }
 
-      // 4. Offline local logout clears all 7 IndexedDB stores for ownerId
+      // 4. Offline local logout clears all 8 IndexedDB stores for ownerId
       await context.setOffline(true);
       await expect(page.locator('.tt-badge-offline')).toBeVisible();
       await page.locator('.tt-header').getByRole('button', { name: 'ログアウト' }).click();
