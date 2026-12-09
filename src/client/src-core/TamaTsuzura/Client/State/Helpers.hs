@@ -547,6 +547,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , extensionsPanelOpen          = False
     , headerMenuOpen               = False
     , toolbarMenuOpen              = False
+    , openDocRowMenuId             = Nothing
     , zenModeActive                = False
     , listFiltersExpandedOverride  = Nothing
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
@@ -1540,6 +1541,7 @@ toggleZenModeState s =
             , statsPopoverOpen    = not nextZen && s.statsPopoverOpen
             , headerMenuOpen      = False
             , toolbarMenuOpen     = False
+            , openDocRowMenuId    = Nothing
             }
 
 -- | 現在の画面幅・モバイルペイン選択状態でエディタペインが画面上に表示されているかを判定する。
@@ -1699,6 +1701,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , extensionsPanelOpen          = False
     , headerMenuOpen               = False
     , toolbarMenuOpen              = False
+    , openDocRowMenuId             = Nothing
     , zenModeActive                = False
     , listFiltersExpandedOverride  = Nothing
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog
@@ -1865,6 +1868,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , extensionsPanelOpen          = False
     , headerMenuOpen               = False
     , toolbarMenuOpen              = False
+    , openDocRowMenuId             = Nothing
     , zenModeActive                = False
     , listFiltersExpandedOverride  = Nothing
     , enabledExtensions            = defaultEnabledExtensions state.extensionCatalog

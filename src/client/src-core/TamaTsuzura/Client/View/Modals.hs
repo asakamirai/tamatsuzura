@@ -121,6 +121,7 @@ import           TamaTsuzura.Client.View.Common
     , toTextFromMiso
     , viewErrorBanner
     , viewPasswordField
+    , viewPinIcon
     , viewPrefsSyncBadge
     , viewSyncDisplaySegmented
     )
@@ -1163,7 +1164,10 @@ viewCommandPaletteModal msgs state =
 
                 badges :: [View () () ClientState ClientAction]
                 badges =
-                    [ H.span_ [ HP.class_ "tt-palette-badge tt-palette-badge-pinned" ] [ text (ms msgs.organizeUi.badgePinned) ]
+                    [ H.span_ [ HP.class_ "tt-palette-badge tt-palette-badge-pinned" ]
+                        [ viewPinIcon True
+                        , text (ms msgs.organizeUi.badgePinned)
+                        ]
                     | cand.summary.isPinned
                     ]
                         <> [ H.span_ [ HP.class_ "tt-palette-badge tt-palette-badge-current" ] [ text (ms pUi.badgeCurrentDoc) ]

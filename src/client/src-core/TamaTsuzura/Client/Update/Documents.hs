@@ -1285,7 +1285,7 @@ handleToggleDraftTagSuggestion env tg = do
 -- | 'ToggleMetadataPanel' アクションを処理する: 整理メタデータパネルの開閉
 handleToggleMetadataPanel :: Effect () () ClientState ClientAction
 handleToggleMetadataPanel =
-    modify (\ st -> st { metadataPanelOpen = not st.metadataPanelOpen, headerMenuOpen = False, toolbarMenuOpen = False })
+    modify (\ st -> st { metadataPanelOpen = not st.metadataPanelOpen, headerMenuOpen = False, toolbarMenuOpen = False, openDocRowMenuId = Nothing })
 
 -- | 'SetEditorViewMode' アクションを処理する: 編集 / 分割 / プレビューモードの切替
 handleSetEditorViewMode :: ClientEnv -> EditorViewMode -> Effect () () ClientState ClientAction
@@ -1303,8 +1303,9 @@ handleSetEditorViewMode env mode = do
     modify $ \ st -> st
         { editorViewMode  = nextMode
         , searchPanel     = if shouldCloseSearch then st.searchPanel { isOpen = False } else st.searchPanel
-        , headerMenuOpen  = False
-        , toolbarMenuOpen = False
+        , headerMenuOpen   = False
+        , toolbarMenuOpen  = False
+        , openDocRowMenuId = Nothing
         }
     when shouldCloseSearch (io_ (env.sendEditorCmd CmdClearSearch))
 

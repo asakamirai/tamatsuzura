@@ -1621,6 +1621,31 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
       true
     );
     assert.equal(
+      shouldCloseOverflowMenuOnEscape({ key: "Escape" }, makeDoc([".tt-doc-row-menu-panel.tt-doc-row-menu-open"])),
+      true
+    );
+    assert.equal(
+      shouldCloseOverflowMenuOnEscape(
+        { key: "Escape" },
+        makeDoc([".tt-doc-row-menu-panel.tt-doc-row-menu-open", ".tt-modal-backdrop"])
+      ),
+      false
+    );
+    assert.equal(
+      shouldCloseOverflowMenuOnEscape(
+        { key: "Escape" },
+        makeDoc([".tt-doc-row-menu-panel.tt-doc-row-menu-open", '[data-shortcut-recording="true"]'])
+      ),
+      false
+    );
+    assert.equal(
+      shouldDismissToastOnEscape(
+        { key: "Escape", defaultPrevented: false, isComposing: false, keyCode: 27 },
+        makeDoc(['.tt-toast [data-toast-close="true"]:not(:disabled)', ".tt-doc-row-menu-panel.tt-doc-row-menu-open"])
+      ),
+      false
+    );
+    assert.equal(
       shouldCloseOverflowMenuOnEscape({ key: "Escape" }, makeDoc([])),
       false
     );
@@ -2051,6 +2076,7 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
       '.tt-toast [data-toast-close="true"]:not(:disabled)',
       ".tt-stats-popover",
       ".tt-overflow-panel.tt-overflow-open",
+      ".tt-doc-row-menu-panel.tt-doc-row-menu-open",
       ".tt-search-panel",
     ]) {
       assert.equal(

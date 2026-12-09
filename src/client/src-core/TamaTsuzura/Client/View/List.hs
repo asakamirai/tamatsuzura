@@ -61,6 +61,9 @@ import           TamaTsuzura.Client.View.Common
     , displayTitle
     , formatLocalTimestamp
     , toTextFromMiso
+    , viewDuplicateIcon
+    , viewMoreIcon
+    , viewPinIcon
     )
 import           TamaTsuzura.Common.Api
     ( DocumentSortOrder(..)
@@ -605,7 +608,7 @@ viewDocumentListBody msgs state
                     else msgs.actionLoadMoreDocuments
         in  H.div_ [ HP.class_ "tt-doc-list-wrap" ]
                 [ H.ul_ [ HP.class_ "tt-doc-list" ]
-                    (map (viewDocumentRow msgs state) state.documentSummaries)
+                    (zipWith (\ rowIdx sm -> viewDocumentRow msgs state rowIdx loadedCount sm) [0 ..] state.documentSummaries)
                 , if hasMore
                     then H.div_ [ HP.class_ "tt-list-pagination" ]
                         [ H.span_ [ HP.class_ "tt-list-page-meta" ]
@@ -627,15 +630,24 @@ viewDocumentListBody msgs state
         | state.filterState.status == StatusTrashed  = msgs.emptyTrashDocuments
         | otherwise                                  = msgs.emptyDocuments
 
-viewDocumentRow :: UiMessages -> ClientState -> DocumentSummary -> View () () ClientState ClientAction
-viewDocumentRow msgs state summary =
+viewDocumentRow :: UiMessages -> ClientState -> Int -> Int -> DocumentSummary -> View () () ClientState ClientAction
+viewDocumentRow msgs state rowIdx totalRows summary =
     H.li_ [ HP.class_ (ms rowClass) ]
         [ rowTrigger
         , if isSummaryTrashed summary
             then viewTrashQuickActions msgs state summary.id
-            else viewActiveRowQuickActions msgs state summary
+            else viewActiveRowQuickActions msgs state openMenuUpward summary
         ]
   where
+    isMenuOpen :: Bool
+    isMenuOpen = not (isSummaryTrashed summary) && state.openDocRowMenuId == Just summary.id
+
+    -- 上方に最低 2 行分の余裕がある場合（rowIdx >= 2）かつ末尾 2 行のみ上方向展開する。
+    -- 1〜2 件一覧および 3 件一覧の 2 行目（上方 1 行のみ）で上端クリッピングを起こさず、
+    -- スクロール領域下端でのメニュー見切れも防ぐ。
+    openMenuUpward :: Bool
+    openMenuUpward = rowIdx >= 2 && rowIdx >= totalRows - 2
+
     rowTrigger :: View () () ClientState ClientAction
     rowTrigger
         | isLocalDocumentId summary.id =
@@ -667,10 +679,9 @@ viewDocumentRow msgs state summary =
         [ H.div_ [ HP.class_ "tt-doc-title" ]
             [ text (ms (displayTitle msgs summary.title)) ]
         , H.div_ [ HP.class_ "tt-doc-meta" ]
-            ( pinBadge
-                <> [ H.span_ [ HP.class_ "tt-doc-format" ]
-                        [ text (ms (formatDocumentFormat msgs summary.format)) ]
-                   ]
+            ( [ H.span_ [ HP.class_ "tt-doc-format" ]
+                    [ text (ms (formatDocumentFormat msgs summary.format)) ]
+              ]
                 <> draftIndicator
                 <> syncRowBadges
                 <> folderBadge summary.folder
@@ -688,12 +699,6 @@ viewDocumentRow msgs state summary =
 
     isSelected :: Bool
     isSelected = fmap (.id) state.selectedDocument == Just summary.id
-
-    pinBadge :: [View () () ClientState ClientAction]
-    pinBadge
-        | summary.isPinned =
-            [ H.span_ [ HP.class_ "tt-doc-pin-badge" ] [ text (ms msgs.organizeUi.badgePinned) ] ]
-        | otherwise = []
 
     hasStoredDraft :: Bool
     hasStoredDraft = Map.member summary.id state.storedDrafts
@@ -717,8 +722,10 @@ viewDocumentRow msgs state summary =
     rowClass :: Text
     rowClass =
         "tt-doc-item"
+            <> (if isSummaryTrashed summary then " tt-doc-item-trashed" else " tt-doc-item-active-row")
             <> (if isSelected then " tt-doc-item-active" else "")
             <> (if summary.isPinned then " tt-doc-item-pinned" else "")
+            <> (if isMenuOpen then " tt-doc-item-menu-open" else "")
 
     folderBadge :: Maybe FolderPath -> [View () () ClientState ClientAction]
     folderBadge Nothing   = []
@@ -731,10 +738,13 @@ viewDocumentRow msgs state summary =
         tags -> H.div_ [ HP.class_ "tt-tag-chips" ]
             (map (\ t -> H.span_ [ HP.class_ "tt-tag-chip" ] [ text (ms ("#" <> toText t)) ]) tags)
 
-viewActiveRowQuickActions :: UiMessages -> ClientState -> DocumentSummary -> View () () ClientState ClientAction
-viewActiveRowQuickActions msgs state summary =
+viewActiveRowQuickActions :: UiMessages -> ClientState -> Bool -> DocumentSummary -> View () () ClientState ClientAction
+viewActiveRowQuickActions msgs state openMenuUpward summary =
     let oUi :: OrganizeUiMessages
         oUi = msgs.organizeUi
+
+        isMenuOpen :: Bool
+        isMenuOpen = state.openDocRowMenuId == Just summary.id
 
         isPinBusy :: Bool
         isPinBusy =
@@ -755,20 +765,8 @@ viewActiveRowQuickActions msgs state summary =
                 || isJust state.mutatingDocumentId
                 || state.isBulkTrashMutating
 
-        pinClass :: Text
-        pinClass =
-            if summary.isPinned
-                then "tt-btn tt-btn-secondary tt-btn-xs tt-doc-pin-btn tt-doc-pin-btn-active"
-                else "tt-btn tt-btn-ghost tt-btn-xs tt-doc-pin-btn"
-
-        pinLabel :: Text
-        pinLabel =
-            if summary.isPinned
-                then oUi.actionUnpinRowShort
-                else oUi.actionPinRowShort
-
-        pinAria :: Text
-        pinAria =
+        pinMenuLabel :: Text
+        pinMenuLabel =
             if summary.isPinned
                 then oUi.actionUnpinDocument
                 else oUi.actionPinDocument
@@ -778,26 +776,86 @@ viewActiveRowQuickActions msgs state summary =
             if state.duplicatingDocId == Just summary.id
                 then oUi.actionDuplicating
                 else oUi.actionDuplicateDocument
+
+        menuBtnClass :: Text
+        menuBtnClass =
+            if isMenuOpen
+                then "tt-btn tt-btn-ghost tt-btn-xs tt-doc-icon-btn tt-doc-row-menu-btn tt-doc-row-menu-btn-open"
+                else "tt-btn tt-btn-ghost tt-btn-xs tt-doc-icon-btn tt-doc-row-menu-btn"
+
+        menuPanelClass :: Text
+        menuPanelClass =
+            "tt-doc-row-menu-panel tt-doc-row-menu-open"
+                <> (if openMenuUpward then " tt-doc-row-menu-up" else "")
+
+        menuPinBtnClass :: Text
+        menuPinBtnClass =
+            if summary.isPinned
+                then "tt-btn tt-btn-ghost tt-btn-xs tt-doc-row-menu-item tt-doc-row-menu-pin-btn tt-doc-row-menu-pin-active"
+                else "tt-btn tt-btn-ghost tt-btn-xs tt-doc-row-menu-item tt-doc-row-menu-pin-btn"
     in  H.div_ [ HP.class_ "tt-doc-row-actions tt-doc-row-actions-active" ]
-            [ H.button_
-                ( [ HP.type_ "button"
-                  , HP.class_ (ms pinClass)
-                  , HP.aria_ "pressed" (if summary.isPinned then "true" else "false")
-                  , HP.aria_ "label" (ms pinAria)
-                  , HP.title_ (ms pinAria)
-                  , HE.onClick (TogglePinDocument summary.id)
-                  ] <> disabledAttr isPinBusy
-                )
-                [ text (ms pinLabel) ]
-            , H.button_
-                ( [ HP.type_ "button"
-                  , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-doc-dup-btn"
-                  , HP.title_ (ms oUi.actionDuplicateDocument)
-                  , HE.onClick (DuplicateDocument summary.id)
-                  ] <> disabledAttr isDupBusy
-                )
-                [ text (ms dupLabel) ]
-            ]
+            ( [ H.button_
+                    ( [ HP.type_ "button"
+                      , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-doc-icon-btn tt-doc-pin-btn tt-doc-pin-btn-active"
+                      , HP.aria_ "pressed" "true"
+                      , HP.aria_ "label" (ms oUi.actionUnpinDocument)
+                      , HP.title_ (ms oUi.actionUnpinDocument)
+                      , HE.onClick (TogglePinDocument summary.id)
+                      ] <> disabledAttr isPinBusy
+                    )
+                    [ viewPinIcon True ]
+              | summary.isPinned
+              ]
+                <> [ H.div_ [ HP.class_ "tt-doc-row-menu-wrap" ]
+                        ( [ H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ (ms menuBtnClass)
+                                , HP.aria_ "haspopup" "menu"
+                                , HP.aria_ "expanded" (if isMenuOpen then "true" else "false")
+                                , HP.aria_ "label" (ms oUi.actionDocRowMenuAria)
+                                , HP.title_ (ms oUi.actionDocRowMenuAria)
+                                , HE.onClick (ToggleDocRowMenu summary.id)
+                                ]
+                                [ viewMoreIcon ]
+                          ]
+                            <> [ H.div_
+                                    [ HP.class_ "tt-doc-row-menu-backdrop"
+                                    , HE.onClick CloseDocRowMenu
+                                    ]
+                                    []
+                               | isMenuOpen
+                               ]
+                            <> [ H.div_
+                                    [ HP.class_ (ms menuPanelClass)
+                                    , HP.role_ "menu"
+                                    , HP.aria_ "label" (ms oUi.docRowMenuAria)
+                                    ]
+                                    [ H.button_
+                                        ( [ HP.type_ "button"
+                                          , HP.role_ "menuitem"
+                                          , HP.class_ (ms menuPinBtnClass)
+                                          , HE.onClick (TogglePinDocument summary.id)
+                                          ] <> disabledAttr isPinBusy
+                                        )
+                                        [ viewPinIcon summary.isPinned
+                                        , H.span_ [ HP.class_ "tt-doc-row-menu-label" ] [ text (ms pinMenuLabel) ]
+                                        ]
+                                    , H.button_
+                                        ( [ HP.type_ "button"
+                                          , HP.role_ "menuitem"
+                                          , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-doc-row-menu-item tt-doc-dup-btn"
+                                          , HE.onClick (DuplicateDocument summary.id)
+                                          ] <> disabledAttr isDupBusy
+                                        )
+                                        [ viewDuplicateIcon
+                                        , H.span_ [ HP.class_ "tt-doc-row-menu-label" ] [ text (ms dupLabel) ]
+                                        ]
+                                    ]
+                               | isMenuOpen
+                               ]
+                        )
+                   ]
+            )
 
 viewTrashQuickActions :: UiMessages -> ClientState -> DocumentId -> View () () ClientState ClientAction
 viewTrashQuickActions msgs state docId =

@@ -678,7 +678,7 @@ handlePendingBodySynced dispatch env nextAction mPending = do
             modify (\ s -> s { hasPendingEditorBody = False })
     dispatch.runActionCore nextAction
     when (shouldCloseOverflowMenus nextAction) $
-        modify (\ s -> s { headerMenuOpen = False, toolbarMenuOpen = False })
+        modify (\ s -> s { headerMenuOpen = False, toolbarMenuOpen = False, openDocRowMenuId = Nothing })
 
 -- | 'FlushSplitPreview' アクションを処理する: 分割プレビューのデバウンス完了通知 (世代番号)
 handleFlushSplitPreview :: Int -> Effect () () ClientState ClientAction
@@ -1329,6 +1329,7 @@ handleToggleStatsPopover = do
             , goalInputError   = Nothing
             , headerMenuOpen   = False
             , toolbarMenuOpen  = False
+            , openDocRowMenuId = Nothing
             }
 
 -- | 'CloseStatsPopover' アクションを処理する: 執筆統計詳細ポップオーバーを閉じる

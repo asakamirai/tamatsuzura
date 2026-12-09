@@ -26,7 +26,7 @@ M0〜M59 完了済み。現在は **M60: サイドバー文書行のピン留め
 
 ### M60: サイドバー文書行のピン留めアイコン化・重複表示解消と行メニュー導入
 
-- [ ] **Phase 1**: ピン／行メニュー状態管理・インライン SVG アイコン・文書行レイアウト／CSS・Escape 優先制御の実装と単体テスト（`scripts/check.sh` 通過）
+- [x] **Phase 1**: ピン／行メニュー状態管理・インライン SVG アイコン・文書行レイアウト／CSS・Escape 優先制御の実装と単体テスト（`scripts/check.sh` 通過）
 - [ ] **Phase 2**: Playwright E2E 検証・ドキュメント同期（`MANUAL_TESTS.md` / `LIVE_TESTS.md` / `features.md`）・完了アーカイブ
 
 ※ 完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md)、実稼働テスト手順は [LIVE_TESTS.md](./LIVE_TESTS.md) を参照。

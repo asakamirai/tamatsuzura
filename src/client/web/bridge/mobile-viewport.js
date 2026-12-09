@@ -527,9 +527,11 @@ function initMobileViewportAndFocusBridge() {
         }
       }
       if (event.key === "Escape" && shouldCloseOverflowMenuOnEscape(event, document)) {
-        const openPanel = document.querySelector(".tt-overflow-panel.tt-overflow-open");
+        const openPanel =
+          document.querySelector(".tt-overflow-panel.tt-overflow-open") ||
+          document.querySelector(".tt-doc-row-menu-panel.tt-doc-row-menu-open");
         const wrap = openPanel && typeof openPanel.closest === "function"
-          ? openPanel.closest(".tt-overflow-wrap")
+          ? openPanel.closest(".tt-overflow-wrap") || openPanel.closest(".tt-doc-row-menu-wrap")
           : null;
         let triggerBtn = null;
         if (wrap) {
@@ -543,11 +545,14 @@ function initMobileViewportAndFocusBridge() {
           }
         } else {
           triggerBtn = document.querySelector('.tt-overflow-wrap > button[aria-expanded="true"]') ||
-            document.querySelector('.tt-overflow-wrap button[aria-expanded="true"]');
+            document.querySelector('.tt-overflow-wrap button[aria-expanded="true"]') ||
+            document.querySelector('.tt-doc-row-menu-wrap > button[aria-expanded="true"]') ||
+            document.querySelector('.tt-doc-row-menu-wrap button[aria-expanded="true"]');
         }
         const closeTarget =
-          (wrap && wrap.querySelector(".tt-overflow-backdrop")) ||
+          (wrap && (wrap.querySelector(".tt-overflow-backdrop") || wrap.querySelector(".tt-doc-row-menu-backdrop"))) ||
           document.querySelector(".tt-overflow-backdrop") ||
+          document.querySelector(".tt-doc-row-menu-backdrop") ||
           triggerBtn;
         if (closeTarget && typeof closeTarget.click === "function") {
           event.preventDefault();

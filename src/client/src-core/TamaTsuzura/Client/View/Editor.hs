@@ -99,6 +99,7 @@ import           TamaTsuzura.Client.View.Common
     , formatSearchMatchCounter
     , toTextFromMiso
     , viewAdaptiveLabel
+    , viewPinIcon
     )
 import           TamaTsuzura.Client.View.Diff    (viewRevisionHistoryPanel)
 import           TamaTsuzura.Common.Document
@@ -632,7 +633,9 @@ viewEditorToolbar msgs state doc
                                                   , HE.onClick (TogglePinDocument doc.id)
                                                   ] <> disabledAttr pinDisabled
                                                 )
-                                                [ text (ms pinBtnLabel) ]
+                                                [ viewPinIcon doc.isPinned
+                                                , H.span_ [] [ text (ms pinBtnLabel) ]
+                                                ]
                                             , H.button_
                                                 ( [ HP.type_ "button"
                                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-dup-btn"

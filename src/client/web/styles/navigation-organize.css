@@ -449,40 +449,211 @@
   color: var(--tt-primary-text);
 }
 
-/* Pinned Document Item & Badges */
+/* Inline SVG Icon Primitives (M60) */
+.tt-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.tt-icon svg {
+  width: 1em;
+  height: 1em;
+  display: block;
+}
+
+/* Pinned Document Item, Right-Aligned Icon Actions & Row Action Menu (M51 / M60) */
 .tt-doc-item-pinned {
   border-left: 3px solid var(--tt-warn-text);
 }
 
-.tt-doc-pin-badge {
-  background: var(--tt-warn-bg);
-  color: var(--tt-warn-text);
-  border: 1px solid var(--tt-warn-border);
-  padding: 0.04rem 0.42rem;
-  border-radius: 999px;
-  font-weight: 600;
-}
-
 .tt-palette-badge-pinned {
+  gap: 0.2rem;
   background: var(--tt-warn-bg);
   color: var(--tt-warn-text);
   border: 1px solid var(--tt-warn-border);
 }
 
-.tt-doc-row-actions-active {
-  flex-wrap: wrap;
+.tt-palette-badge-pinned .tt-icon svg {
+  width: 0.85em;
+  height: 0.85em;
+}
+
+.tt-toolbar-pin-btn {
+  display: inline-flex;
   align-items: center;
+  gap: 0.28rem;
+}
+
+.tt-toolbar-pin-btn .tt-icon svg {
+  width: 0.95em;
+  height: 0.95em;
+}
+
+.tt-doc-item-active-row {
+  display: flex;
+  align-items: flex-start;
+  position: relative;
+  overflow: visible;
+}
+
+.tt-doc-item-active-row .tt-doc-select-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: auto;
+  border-radius: calc(var(--tt-radius) - 1px);
+}
+
+.tt-doc-item-menu-open {
+  z-index: 30;
+}
+
+.tt-doc-item-active-row .tt-doc-row-actions-active {
+  flex: 0 0 auto;
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 0.14rem;
+  padding: 0.35rem 0.35rem 0.35rem 0;
+}
+
+.tt-doc-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--tt-muted);
+  font-size: 0.95rem;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.tt-doc-icon-btn:hover:not(:disabled) {
+  background: var(--tt-surface-muted);
+  color: var(--tt-text);
+}
+
+.tt-doc-icon-btn:focus-visible {
+  outline: 2px solid var(--tt-primary-text);
+  outline-offset: -2px;
 }
 
 .tt-doc-pin-btn-active {
   color: var(--tt-warn-text);
   background: var(--tt-warn-bg);
   border-color: var(--tt-warn-border);
-  font-weight: 600;
 }
 
-.tt-doc-pin-btn-active:hover {
+.tt-doc-pin-btn-active:hover:not(:disabled) {
   background: var(--tt-warn-bg);
+  color: var(--tt-warn-text);
+  border-color: var(--tt-warn-text);
+}
+
+.tt-doc-row-menu-btn-open {
+  background: var(--tt-primary-soft);
+  border-color: var(--tt-primary-border);
+  color: var(--tt-primary-text);
+}
+
+.tt-doc-row-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.tt-doc-row-menu-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 44;
+  background: transparent;
+}
+
+.tt-doc-row-menu-panel {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 45;
+  min-width: 132px;
+  padding: 0.28rem;
+  border: 1px solid var(--tt-border);
+  border-radius: 8px;
+  background: var(--tt-surface);
+  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+}
+
+.tt-doc-row-menu-panel.tt-doc-row-menu-up {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+
+.tt-doc-row-menu-item {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0.45rem;
+  min-height: 32px;
+  padding: 0.25rem 0.55rem;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--tt-text);
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-align: left;
+}
+
+.tt-doc-row-menu-item:hover:not(:disabled) {
+  background: var(--tt-surface-muted);
+}
+
+.tt-doc-row-menu-item:focus-visible {
+  outline: 2px solid var(--tt-primary-text);
+  outline-offset: -2px;
+}
+
+.tt-doc-row-menu-pin-active {
+  color: var(--tt-warn-text);
+}
+
+.tt-doc-row-menu-item .tt-icon svg {
+  width: 0.95rem;
+  height: 0.95rem;
+}
+
+:root[data-theme="dark"] .tt-doc-row-menu-panel {
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.48);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .tt-doc-row-menu-panel {
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.48);
+  }
+}
+
+@media (forced-colors: active) {
+  .tt-doc-item-pinned {
+    border-left-color: Highlight;
+  }
+
+  .tt-doc-pin-btn-active,
+  .tt-doc-row-menu-btn-open,
+  .tt-doc-row-menu-panel {
+    border: 1px solid ButtonText;
+  }
 }
 
 /* Soft-keyboard list view: keep search input & document list uncluttered */
@@ -511,9 +682,79 @@
     font-size: 0.88rem;
   }
 
-  .tt-sidebar .tt-doc-row-actions-active .tt-btn-xs {
+  .tt-sidebar .tt-doc-item-active-row .tt-doc-row-actions-active {
+    padding: 0.25rem 0.25rem 0.25rem 0;
+    gap: 0.14rem;
+  }
+
+  .tt-sidebar .tt-doc-row-actions-active .tt-doc-icon-btn {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
     min-height: 44px;
-    padding: 0.35rem 0.7rem;
+    padding: 0;
+    font-size: 1.05rem;
+  }
+
+  .tt-sidebar .tt-doc-row-actions-active .tt-doc-row-menu-item {
+    min-height: 44px;
+    padding: 0.4rem 0.72rem;
+    font-size: 0.88rem;
+  }
+}
+
+/* Desktop fine-pointer density: toolbar balance + slimmer sidebar document rows (M51 / M60) */
+@media (min-width: 900px) and (pointer: fine) {
+  .tt-editor-toolbar {
+    padding: 0.4rem 0.65rem;
+    gap: 0.32rem 0.4rem;
+  }
+
+  .tt-editor-toolbar .tt-toolbar-group,
+  .tt-editor-toolbar .tt-toolbar-inline {
+    gap: 0.3rem;
+  }
+
+  .tt-editor-toolbar .tt-btn-compact {
+    padding: 0.28rem 0.54rem;
+    font-size: 0.82rem;
+  }
+
+  .tt-sidebar .tt-doc-list {
+    gap: 0.32rem;
+  }
+
+  .tt-sidebar .tt-doc-item-active-row .tt-doc-select-btn {
+    padding: 0.45rem 0.48rem 0.45rem 0.64rem;
+    gap: 0.16rem;
+    line-height: 1.32;
+  }
+
+  .tt-sidebar .tt-doc-item-active-row .tt-doc-title {
+    font-size: 0.9rem;
+  }
+
+  .tt-sidebar .tt-doc-item-active-row .tt-doc-meta {
+    gap: 0.2rem 0.4rem;
+    font-size: 0.74rem;
+  }
+
+  .tt-sidebar .tt-doc-item-active-row .tt-doc-row-actions-active {
+    padding: 0.28rem 0.28rem 0.28rem 0;
+  }
+
+  .tt-sidebar .tt-doc-row-actions-active .tt-doc-icon-btn {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+    font-size: 0.9rem;
+  }
+
+  .tt-sidebar .tt-doc-row-actions-active .tt-doc-row-menu-item {
+    min-height: 30px;
+    padding: 0.2rem 0.5rem;
+    font-size: 0.8rem;
   }
 }
 
@@ -552,14 +793,45 @@
   padding: 0.02rem 0.3rem;
 }
 
-:root[data-layout-density="compact"] .tt-sidebar .tt-doc-pin-badge {
-  padding: 0.02rem 0.34rem;
-  font-size: 0.68rem;
+:root[data-layout-density="compact"] .tt-sidebar .tt-doc-item-active-row .tt-doc-select-btn {
+  padding: 0.32rem 0.36rem 0.32rem 0.48rem;
+  gap: 0.1rem;
+  line-height: 1.25;
 }
 
-:root[data-layout-density="compact"] .tt-sidebar .tt-doc-row-actions-active .tt-btn-xs {
-  min-height: 26px;
-  padding: 0.1rem 0.48rem;
+:root[data-layout-density="compact"] .tt-sidebar .tt-doc-item-active-row .tt-doc-title {
+  font-size: 0.84rem;
+}
+
+:root[data-layout-density="compact"] .tt-sidebar .tt-doc-item-active-row .tt-doc-meta {
+  gap: 0.18rem 0.32rem;
+  font-size: 0.69rem;
+}
+
+:root[data-layout-density="compact"] .tt-sidebar .tt-doc-item-active-row .tt-doc-row-actions-active {
+  padding: 0.2rem 0.22rem 0.2rem 0;
+  gap: 0.1rem;
+}
+
+:root[data-layout-density="compact"] .tt-sidebar .tt-doc-row-actions-active .tt-doc-icon-btn {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  font-size: 0.86rem;
+}
+
+:root[data-layout-density="compact"] .tt-sidebar .tt-doc-row-menu-panel {
+  min-width: 120px;
+  padding: 0.22rem;
+  gap: 0.14rem;
+}
+
+:root[data-layout-density="compact"] .tt-sidebar .tt-doc-row-actions-active .tt-doc-row-menu-item {
+  min-height: 30px;
+  padding: 0.18rem 0.48rem;
+  font-size: 0.76rem;
 }
 
 /* Auto density compact overrides on narrow screens (<= 600px) */
@@ -598,32 +870,45 @@
     padding: 0.02rem 0.3rem;
   }
 
-  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-sidebar .tt-doc-pin-badge {
-    padding: 0.02rem 0.34rem;
-    font-size: 0.68rem;
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-sidebar .tt-doc-item-active-row .tt-doc-select-btn {
+    padding: 0.32rem 0.36rem 0.32rem 0.48rem;
+    gap: 0.1rem;
+    line-height: 1.25;
   }
 
-  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-sidebar .tt-doc-row-actions-active .tt-btn-xs {
-    min-height: 26px;
-    padding: 0.1rem 0.48rem;
-  }
-}
-
-/* Desktop fine-pointer toolbar density: prevent orphan 4th row wrap after adding M51 pin/duplicate buttons */
-@media (min-width: 900px) and (pointer: fine) {
-  .tt-editor-toolbar {
-    padding: 0.4rem 0.65rem;
-    gap: 0.32rem 0.4rem;
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-sidebar .tt-doc-item-active-row .tt-doc-title {
+    font-size: 0.84rem;
   }
 
-  .tt-editor-toolbar .tt-toolbar-group,
-  .tt-editor-toolbar .tt-toolbar-inline {
-    gap: 0.3rem;
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-sidebar .tt-doc-item-active-row .tt-doc-meta {
+    gap: 0.18rem 0.32rem;
+    font-size: 0.69rem;
   }
 
-  .tt-editor-toolbar .tt-btn-compact {
-    padding: 0.28rem 0.54rem;
-    font-size: 0.82rem;
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-sidebar .tt-doc-item-active-row .tt-doc-row-actions-active {
+    padding: 0.2rem 0.22rem 0.2rem 0;
+    gap: 0.1rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-sidebar .tt-doc-row-actions-active .tt-doc-icon-btn {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+    font-size: 0.86rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-sidebar .tt-doc-row-menu-panel {
+    min-width: 120px;
+    padding: 0.22rem;
+    gap: 0.14rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-sidebar .tt-doc-row-actions-active .tt-doc-row-menu-item {
+    min-height: 30px;
+    padding: 0.18rem 0.48rem;
+    font-size: 0.76rem;
   }
 }
 

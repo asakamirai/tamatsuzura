@@ -204,7 +204,11 @@ data ClientAction
     | ToggleToolbarMenu
       -- ^ モバイルエディタツールバーの「その他」メニュー開閉
     | CloseOverflowMenus
-      -- ^ ヘッダ・ツールバーのオーバーフローメニューを閉じる
+      -- ^ ヘッダ・ツールバー・サイドバー文書行のオーバーフローメニューを閉じる
+    | ToggleDocRowMenu !DocumentId
+      -- ^ サイドバー文書一覧の指定行「…」アクションメニューを開閉する
+    | CloseDocRowMenu
+      -- ^ サイドバー文書一覧の行アクションメニューを閉じる
     | ViewportNarrowChanged !Bool
       -- ^ ビューポート幅のモバイル狭幅 (@max-width: 899px@) 変化通知
     | ViewportCompactChanged !Bool
@@ -1339,6 +1343,8 @@ mayAffectPreview action = case action of
     ToggleHeaderMenu                      -> False
     ToggleToolbarMenu                     -> False
     CloseOverflowMenus                    -> False
+    ToggleDocRowMenu{}                    -> False
+    CloseDocRowMenu                       -> False
     ViewportNarrowChanged{}               -> False
     ViewportCompactChanged{}              -> False
     CoarsePointerChanged{}                -> False
@@ -1541,6 +1547,8 @@ mayAffectWritingStats action = case action of
     SetScrollSyncEnabled{}                         -> False
     SetPreviewWritingDirection{}                   -> False
     ToggleDisplayAdvancedSettings                  -> False
+    ToggleDocRowMenu{}                             -> False
+    CloseDocRowMenu                                -> False
     ToggleZenMode                                  -> False
     ExitZenMode                                    -> False
     FoldAllEditor                                  -> False
@@ -1621,7 +1629,7 @@ mayAffectWritingStats action = case action of
     FlushSplitPreview{}                            -> False
     _                                              -> True
 
--- | アクション発火時にヘッダー／ツールバーのオーバーフローメニューを自動で閉じるべきか判定する。
+-- | アクション発火時にヘッダー／ツールバー／サイドバー文書行のオーバーフローメニューを自動で閉じるべきか判定する。
 shouldCloseOverflowMenus :: ClientAction -> Bool
 shouldCloseOverflowMenus action = case action of
     ToggleSearchPanel{}                       -> True
@@ -1675,6 +1683,13 @@ shouldCloseOverflowMenus action = case action of
     InsertLinkSnippet      -> True
     ApplyRubySnippet{}     -> True
     RequestStatusFilter{}  -> True
+    SelectFilterFolder{}   -> True
+    SelectFilterTag{}      -> True
+    SelectSortOrder{}      -> True
+    SubmitListSearch       -> True
+    ClearFilters           -> True
+    ToggleListFilters      -> True
+    RequestBulkExport      -> True
     BrowserPopState{}      -> True
     _                      -> False
 
@@ -1743,6 +1758,8 @@ mayChangeSelectedDocument action = case action of
     ToggleHeaderMenu                          -> False
     ToggleToolbarMenu                         -> False
     CloseOverflowMenus                        -> False
+    ToggleDocRowMenu{}                        -> False
+    CloseDocRowMenu                           -> False
     ViewportNarrowChanged{}                   -> False
     ViewportCompactChanged{}                  -> False
     CoarsePointerChanged{}                    -> False

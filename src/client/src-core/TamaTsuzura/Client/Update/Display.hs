@@ -12,6 +12,8 @@ module TamaTsuzura.Client.Update.Display
     , handleToggleHeaderMenu
     , handleToggleToolbarMenu
     , handleCloseOverflowMenus
+    , handleToggleDocRowMenu
+    , handleCloseDocRowMenu
     , handleViewportNarrowChanged
     , handleViewportCompactChanged
     , handleCoarsePointerChanged
@@ -137,7 +139,8 @@ import           TamaTsuzura.Client.Shortcuts
     , sanitizeCustomShortcuts
     )
 import           TamaTsuzura.Common.Document
-    ( isTrashed
+    ( DocumentId
+    , isTrashed
     )
 import           TamaTsuzura.Common.Preferences
     ( UserPreferencesPayload(..)
@@ -265,6 +268,7 @@ handleToggleDisplaySettings =
                 { displaySettingsOpen = nextOpen
                 , displayAdvancedOpen = nextOpen && st.displayAdvancedOpen
                 , headerMenuOpen      = False
+                , openDocRowMenuId    = Nothing
                 }
 
 -- | 'ToggleDisplayAdvancedSettings' アクションを処理する: 表示設定バー内の詳細執筆設定セクションの開閉
@@ -278,24 +282,50 @@ handleToggleDisplayAdvancedSettings =
 handleToggleHeaderMenu :: Effect () () ClientState ClientAction
 handleToggleHeaderMenu =
     modify $ \ st -> st
-        { headerMenuOpen  = not st.headerMenuOpen
-        , toolbarMenuOpen = False
+        { headerMenuOpen   = not st.headerMenuOpen
+        , toolbarMenuOpen  = False
+        , openDocRowMenuId = Nothing
         }
 
 -- | 'ToggleToolbarMenu' アクションを処理する: モバイルエディタツールバーの「その他」メニュー開閉
 handleToggleToolbarMenu :: Effect () () ClientState ClientAction
 handleToggleToolbarMenu =
     modify $ \ st -> st
-        { toolbarMenuOpen = not st.toolbarMenuOpen
-        , headerMenuOpen  = False
+        { toolbarMenuOpen  = not st.toolbarMenuOpen
+        , headerMenuOpen   = False
+        , openDocRowMenuId = Nothing
         }
 
--- | 'CloseOverflowMenus' アクションを処理する: ヘッダ・ツールバーのオーバーフローメニューを閉じる
+-- | 'CloseOverflowMenus' アクションを処理する: ヘッダ・ツールバー・サイドバー行メニューを閉じる
 handleCloseOverflowMenus :: Effect () () ClientState ClientAction
 handleCloseOverflowMenus =
     modify $ \ st -> st
-        { headerMenuOpen  = False
-        , toolbarMenuOpen = False
+        { headerMenuOpen   = False
+        , toolbarMenuOpen  = False
+        , openDocRowMenuId = Nothing
+        }
+
+-- | 'ToggleDocRowMenu' アクションを処理する: サイドバー文書行の「…」メニュー開閉を切り替える。
+-- 同時に開ける行メニューは 1 件のみとし、ヘッダ／ツールバーメニューとの重なりを防ぐ。
+handleToggleDocRowMenu :: DocumentId -> Effect () () ClientState ClientAction
+handleToggleDocRowMenu docId =
+    modify $ \ st ->
+        let nextOpen :: Maybe DocumentId
+            nextOpen =
+                if st.openDocRowMenuId == Just docId
+                    then Nothing
+                    else Just docId
+        in  st
+                { openDocRowMenuId = nextOpen
+                , headerMenuOpen   = False
+                , toolbarMenuOpen  = False
+                }
+
+-- | 'CloseDocRowMenu' アクションを処理する: サイドバー文書行の「…」メニューを閉じる
+handleCloseDocRowMenu :: Effect () () ClientState ClientAction
+handleCloseDocRowMenu =
+    modify $ \ st -> st
+        { openDocRowMenuId = Nothing
         }
 
 -- | 'ViewportNarrowChanged' アクションを処理する: ビューポート幅のモバイル狭幅 (@max-width: 899px@) 変化通知
@@ -310,6 +340,7 @@ handleViewportNarrowChanged isNarrow =
                 else st.editorViewMode
         , headerMenuOpen    = isNarrow && st.headerMenuOpen
         , toolbarMenuOpen   = isNarrow && st.toolbarMenuOpen
+        , openDocRowMenuId  = Nothing
         }
 
 -- | 'ViewportCompactChanged' アクションを処理する: ビューポート幅の小型スマートフォン幅 (@max-width: 600px@) 変化通知
@@ -412,7 +443,8 @@ handleSetTypewriterScroll env enabled =
 
 -- | 'ToggleDesktopSidebar' アクションを処理する: デスクトップ広幅 (@>= 900px@) での文書一覧サイドバー折りたたみ／展開の切替
 handleToggleDesktopSidebar :: ClientEnv -> Effect () () ClientState ClientAction
-handleToggleDesktopSidebar env =
+handleToggleDesktopSidebar env = do
+    modify (\ st -> st { openDocRowMenuId = Nothing })
     applyDeviceLocalDisplayUpdate env (\ ds -> ds { sidebarCollapsed = not ds.sidebarCollapsed })
 
 -- | 'SetSplitRatioPercent' アクションを処理する: 分割ペイン幅比率 (%) の設定 (20〜80 へクランプしてローカル永続化)

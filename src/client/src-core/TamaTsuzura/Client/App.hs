@@ -171,7 +171,7 @@ module TamaTsuzura.Client.App
     , mkClientComponent
     ) where
 
-import           Control.Monad                          (when)
+import           Control.Monad                          (unless, when)
 import           Control.Monad.State.Class              (get)
 import           Data.Maybe                             (isJust, isNothing)
 import           Data.Text                              (Text)
@@ -193,7 +193,8 @@ import           TamaTsuzura.Client.I18n
     ( UiMessages(..)
     )
 import           TamaTsuzura.Client.OfflineSync
-    ( OfflineStore(..)
+    ( DisplaySettings(..)
+    , OfflineStore(..)
     , coarsePointerSub
     , networkStatusSub
     , tabHiddenSub
@@ -206,6 +207,9 @@ import           TamaTsuzura.Client.Routing
     ( BrowserRouter(..)
     , popStateSub
     )
+import           TamaTsuzura.Common.Api
+    ( DocumentStatusFilter(..)
+    )
 import           TamaTsuzura.Common.Auth
     ( UserId
     )
@@ -214,6 +218,8 @@ import           TamaTsuzura.Common.Document
     , DocumentBody(..)
     , DocumentFormat(..)
     , DocumentId
+    , DocumentSummary(..)
+    , isSummaryTrashed
     , isTrashed
     )
 
@@ -417,7 +423,7 @@ updateClient env action = do
         else do
             updateClientCore env action
             when (shouldCloseOverflowMenus action) $
-                modify (\ s -> s { headerMenuOpen = False, toolbarMenuOpen = False })
+                modify (\ s -> s { headerMenuOpen = False, toolbarMenuOpen = False, openDocRowMenuId = Nothing })
             stAfterDocCheck <- get
             let docChangedOrLeft :: Bool
                 docChangedOrLeft =
@@ -446,6 +452,7 @@ updateClient env action = do
                         || stAfterDocCheck.exportModalOpen
                         || stAfterDocCheck.headerMenuOpen
                         || stAfterDocCheck.toolbarMenuOpen
+                        || isJust stAfterDocCheck.openDocRowMenuId
                    )
                    && stAfterDocCheck.statsPopoverOpen
                  ) $
@@ -484,6 +491,24 @@ updateClient env action = do
     stFinal0 <- get
     when (stFinal0.zenModeActive && not (canToggleZenMode stFinal0)) $
         modify (\ s -> s { zenModeActive = False })
+    when (isJust stFinal0.openDocRowMenuId) $ do
+        let keepDocRowMenu :: Bool
+            keepDocRowMenu = case stFinal0.openDocRowMenuId of
+                Nothing     -> False
+                Just openId ->
+                    stFinal0.filterState.status /= StatusTrashed
+                        && not (hasBlockingModalOpen stFinal0)
+                        && not stFinal0.commandPaletteOpen
+                        && not stFinal0.shortcutsModalOpen
+                        && not stFinal0.exportModalOpen
+                        && not stFinal0.headerMenuOpen
+                        && not stFinal0.toolbarMenuOpen
+                        && not stFinal0.zenModeActive
+                        && not (stFinal0.isNarrowViewport && stFinal0.mobilePane == PaneEditor)
+                        && not (not stFinal0.isNarrowViewport && stFinal0.displaySettings.sidebarCollapsed)
+                        && any (\ sm -> sm.id == openId && not (isSummaryTrashed sm)) stFinal0.documentSummaries
+        unless keepDocRowMenu $
+            modify (\ s -> s { openDocRowMenuId = Nothing })
     when (stFinal0.diffBeforeSave.diffModalOpen
             && (isNothing stFinal0.selectedDocument
                 || maybe False isTrashed stFinal0.selectedDocument
@@ -575,6 +600,10 @@ updateClientCore env action = case action of
         UpdateDisplay.handleToggleToolbarMenu
     CloseOverflowMenus ->
         UpdateDisplay.handleCloseOverflowMenus
+    ToggleDocRowMenu a1 ->
+        UpdateDisplay.handleToggleDocRowMenu a1
+    CloseDocRowMenu ->
+        UpdateDisplay.handleCloseDocRowMenu
     ViewportNarrowChanged a1 ->
         UpdateDisplay.handleViewportNarrowChanged a1
     ViewportCompactChanged a1 ->

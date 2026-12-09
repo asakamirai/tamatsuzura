@@ -76,7 +76,10 @@ function shouldCloseOverflowMenuOnEscape(
   ) {
     return false;
   }
-  return Boolean(rootDoc.querySelector(".tt-overflow-panel.tt-overflow-open"));
+  return Boolean(
+    rootDoc.querySelector(".tt-overflow-panel.tt-overflow-open") ||
+      rootDoc.querySelector(".tt-doc-row-menu-panel.tt-doc-row-menu-open")
+  );
 }
 
 function shouldDismissToastOnEscape(
@@ -110,6 +113,7 @@ function shouldDismissToastOnEscape(
     rootDoc.querySelector(".tt-modal-backdrop") ||
     rootDoc.querySelector(".tt-search-panel") ||
     rootDoc.querySelector(".tt-overflow-panel.tt-overflow-open") ||
+    rootDoc.querySelector(".tt-doc-row-menu-panel.tt-doc-row-menu-open") ||
     rootDoc.querySelector(".tt-stats-popover")
   ) {
     return false;
@@ -144,6 +148,7 @@ function shouldExitZenModeOnEscape(
     rootDoc.querySelector('.tt-toast [data-toast-close="true"]:not(:disabled)') ||
     rootDoc.querySelector(".tt-stats-popover") ||
     rootDoc.querySelector(".tt-overflow-panel.tt-overflow-open") ||
+    rootDoc.querySelector(".tt-doc-row-menu-panel.tt-doc-row-menu-open") ||
     rootDoc.querySelector(".tt-search-panel")
   ) {
     return false;

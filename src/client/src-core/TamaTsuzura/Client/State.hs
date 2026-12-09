@@ -1650,6 +1650,8 @@ data ClientState = ClientState
       -- ^ モバイルヘッダのオーバーフローメニューを展開中か
     , toolbarMenuOpen              :: !Bool
       -- ^ モバイルエディタツールバーの「その他」メニューを展開中か
+    , openDocRowMenuId             :: !(Maybe DocumentId)
+      -- ^ サイドバー文書一覧で「…」行アクションメニューを展開中の文書 ID
     , listFiltersExpandedOverride  :: !(Maybe Bool)
       -- ^ 狭幅コンパクト時の文書一覧詳細フィルタ展開状態の手動上書き (セッション内のみ、未指定時は自動折りたたみ)
     , isNarrowViewport             :: !Bool
@@ -1877,6 +1879,7 @@ initialClientStateWithBase initBasePath exts =
             , zenModeActive                = False
             , headerMenuOpen               = False
             , toolbarMenuOpen              = False
+            , openDocRowMenuId             = Nothing
             , listFiltersExpandedOverride  = Nothing
             , isNarrowViewport             = False
             , isCompactViewport            = False

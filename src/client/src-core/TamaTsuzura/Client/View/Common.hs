@@ -7,6 +7,9 @@ module TamaTsuzura.Client.View.Common
     ( PasswordFieldConfig(..)
     , viewPasswordField
     , viewAdaptiveLabel
+    , viewPinIcon
+    , viewMoreIcon
+    , viewDuplicateIcon
     , viewErrorBanner
     , isPrefsSyncBusy
     , canSyncPrefsNow
@@ -49,6 +52,8 @@ import           Miso.String
     , fromMisoString
     , ms
     )
+import qualified Miso.Svg.Element               as S
+import qualified Miso.Svg.Property              as SP
 import           TamaTsuzura.Client.App
     ( ClientAction(..)
     , ClientState(..)
@@ -158,6 +163,85 @@ viewAdaptiveLabel fullTxt compactTxt =
     [ H.span_ [ HP.class_ "tt-label-full" ] [ text (ms fullTxt) ]
     , H.span_ [ HP.class_ "tt-label-compact", HP.aria_ "hidden" "true" ] [ text (ms compactTxt) ]
     ]
+
+-- | インライン SVG のピン留め（画鋲）アイコンを描画する。
+-- @True@ でピン留め済み（塗りつぶし）、@False@ で未ピン留め（枠線）を表示し、
+-- @data:@ URI や絵文字を使わず厳格 CSP およびライト／ダーク／ハイコントラストに準拠させる。
+viewPinIcon :: Bool -> View () () ClientState ClientAction
+viewPinIcon isFilled =
+    H.span_
+        [ HP.class_ (if isFilled then "tt-icon tt-icon-pin tt-icon-pin-filled" else "tt-icon tt-icon-pin")
+        , HP.aria_ "hidden" "true"
+        ]
+        [ S.svg_
+            [ SP.viewBox_ "0 0 16 16"
+            , SP.fill_ "none"
+            , textProp "focusable" "false"
+            ]
+            [ S.path_
+                [ SP.d_ "M9.8 2.2L13.8 6.2L12.6 7.4L11.9 6.7L9.5 9.1L10.6 11.4L9.6 12.4L3.6 6.4L4.6 5.4L6.9 6.5L9.3 4.1L8.6 3.4Z"
+                , SP.fill_ (if isFilled then "currentColor" else "none")
+                , SP.stroke_ "currentColor"
+                , SP.strokeWidth_ (if isFilled then "1.1" else "1.35")
+                , SP.strokeLinejoin_ "round"
+                ]
+            , S.path_
+                [ SP.d_ "M6.6 9.4L2.2 13.8"
+                , SP.stroke_ "currentColor"
+                , SP.strokeWidth_ "1.5"
+                , SP.strokeLinecap_ "round"
+                ]
+            ]
+        ]
+
+-- | インライン SVG の横 3 点リーダー（…）メニューアイコンを描画する。
+viewMoreIcon :: View () () ClientState ClientAction
+viewMoreIcon =
+    H.span_
+        [ HP.class_ "tt-icon tt-icon-more"
+        , HP.aria_ "hidden" "true"
+        ]
+        [ S.svg_
+            [ SP.viewBox_ "0 0 16 16"
+            , SP.fill_ "currentColor"
+            , textProp "focusable" "false"
+            ]
+            [ S.circle_ [ SP.cx_ "3.2",  SP.cy_ "8", SP.r_ "1.35" ]
+            , S.circle_ [ SP.cx_ "8",    SP.cy_ "8", SP.r_ "1.35" ]
+            , S.circle_ [ SP.cx_ "12.8", SP.cy_ "8", SP.r_ "1.35" ]
+            ]
+        ]
+
+-- | インライン SVG の文書複製アイコンを描画する。
+viewDuplicateIcon :: View () () ClientState ClientAction
+viewDuplicateIcon =
+    H.span_
+        [ HP.class_ "tt-icon tt-icon-duplicate"
+        , HP.aria_ "hidden" "true"
+        ]
+        [ S.svg_
+            [ SP.viewBox_ "0 0 16 16"
+            , SP.fill_ "none"
+            , textProp "focusable" "false"
+            ]
+            [ S.path_
+                [ SP.d_ "M3.2 10.6V3.6C3.2 2.94 3.74 2.4 4.4 2.4H10.4"
+                , SP.stroke_ "currentColor"
+                , SP.strokeWidth_ "1.35"
+                , SP.strokeLinecap_ "round"
+                , SP.strokeLinejoin_ "round"
+                ]
+            , S.rect_
+                [ SP.x_ "5.4"
+                , SP.y_ "4.8"
+                , textProp "width" "7.8"
+                , textProp "height" "8.8"
+                , SP.rx_ "1.2"
+                , SP.stroke_ "currentColor"
+                , SP.strokeWidth_ "1.35"
+                ]
+            ]
+        ]
 
 -- | エラーメッセージバナー（閉じるボタン付き）を描画する。
 viewErrorBanner :: UiMessages -> Maybe Text -> View () () ClientState ClientAction

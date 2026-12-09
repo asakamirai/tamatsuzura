@@ -247,7 +247,8 @@ export const shortcutMethods = {
       const inEditorDom = Boolean(this.view && this.view.dom && target && this.view.dom.contains(target));
       const hasBlockingOverlay = Boolean(
         typeof document !== "undefined" &&
-          document.querySelector(".tt-modal-backdrop, .tt-stats-popover, .tt-overflow-panel.tt-overflow-open")
+          (document.querySelector(".tt-modal-backdrop, .tt-stats-popover, .tt-overflow-panel.tt-overflow-open") ||
+            document.querySelector(".tt-doc-row-menu-panel.tt-doc-row-menu-open"))
       );
       if (!hasBlockingOverlay && (inSearchPanel || (inEditorDom && this.activeSearch !== null))) {
         event.preventDefault();

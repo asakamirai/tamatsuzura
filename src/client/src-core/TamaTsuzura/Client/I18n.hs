@@ -1886,10 +1886,10 @@ data OrganizeUiMessages = OrganizeUiMessages
       -- ^ ピン留めボタンラベル (未ピン留め時)
     , actionUnpinDocument            :: !Text
       -- ^ ピン解除ボタンラベル (ピン留め時)
-    , actionPinRowShort              :: !Text
-      -- ^ 一覧行用の短いピン留めボタンラベル
-    , actionUnpinRowShort            :: !Text
-      -- ^ 一覧行用の短いピン解除ボタンラベル
+    , actionDocRowMenuAria           :: !Text
+      -- ^ サイドバー文書行の「…」操作メニューボタンの aria-label / title
+    , docRowMenuAria                 :: !Text
+      -- ^ サイドバー文書行の展開メニューの aria-label
     , badgePinned                    :: !Text
       -- ^ ピン留め済みバッジ文言
     , actionDuplicateDocument        :: !Text
@@ -3147,8 +3147,8 @@ jaMessages = UiMessages
     , organizeUi = OrganizeUiMessages
         { actionPinDocument              = "ピン留め"
         , actionUnpinDocument            = "ピン解除"
-        , actionPinRowShort              = "ピン"
-        , actionUnpinRowShort            = "ピン済"
+        , actionDocRowMenuAria           = "文書の操作メニュー"
+        , docRowMenuAria                 = "文書操作メニュー"
         , badgePinned                    = "ピン留め"
         , actionDuplicateDocument        = "複製"
         , actionDuplicating              = "複製中..."

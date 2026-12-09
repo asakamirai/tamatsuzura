@@ -17447,13 +17447,15 @@ spec = do
                 Just (MergeReady msReload) -> msReload.localSave.isPinned `shouldBe` Just True
                 _ -> expectationFailure "Expected MergeReady after 409 conflict merge reload"
 
-            -- 8. View HTML renders folder tree (no double colon, accurate includeSubfolders=False count), pinned badge, sibling row quick actions, toolbar pin/dup, and merge MetaFieldPinned
+            -- 8. View HTML renders folder tree (no double colon, accurate includeSubfolders=False count), pinned row styling + pin icon button (without redundant badge), sibling row quick actions, toolbar pin/dup, and merge MetaFieldPinned
             let viewHtml :: Text
                 viewHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stCleanA (viewClient jaMessages stCleanA)))
             viewHtml `shouldSatisfy` Txt.isInfixOf "role=\"tree\""
             viewHtml `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.filterRootUnfoldered
             viewHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-item-pinned"
-            viewHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-pin-badge"
+            viewHtml `shouldNotSatisfy` Txt.isInfixOf "tt-doc-pin-badge"
+            viewHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-pin-btn-active"
+            viewHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-row-menu-btn"
             viewHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-row-actions-active"
             viewHtml `shouldSatisfy` Txt.isInfixOf "tt-toolbar-pin-btn"
             viewHtml `shouldSatisfy` Txt.isInfixOf "tt-toolbar-dup-btn"
@@ -20991,6 +20993,242 @@ spec = do
             vertHtml  `shouldSatisfy` Txt.isInfixOf ".tt-md-task-item { list-style: none; margin-left: 0; margin-top: -1.2rem; }"
             vertHtml  `shouldSatisfy` Txt.isInfixOf "li > ul > .tt-md-task-item, li > ol > .tt-md-task-item { margin-top: 0; }"
             vertHtml  `shouldSatisfy` Txt.isInfixOf ".tt-md-task-box { margin: 0 0 0.48rem 0; vertical-align: middle; }"
+
+    describe "M60 sidebar pin icon, deduplicated pin indicator, and document row action menu" $ do
+        it "omits redundant pin badge, renders direct pin icon only for pinned rows left of menu icon, and keeps Quick Switcher badge" $ do
+            stAuth <- mkAuthenticatedState
+            docPinnedBase <- mkSampleDocument "doc-m60-pinned" "ピン留め文書"
+            docUnpinned   <- mkSampleDocument "doc-m60-plain"  "通常文書"
+            let docPinned :: Document
+                docPinned = Document
+                    { id        = docPinnedBase.id
+                    , title     = docPinnedBase.title
+                    , body      = docPinnedBase.body
+                    , format    = docPinnedBase.format
+                    , folder    = docPinnedBase.folder
+                    , tags      = docPinnedBase.tags
+                    , isPinned  = True
+                    , revision  = docPinnedBase.revision
+                    , createdAt = docPinnedBase.createdAt
+                    , updatedAt = docPinnedBase.updatedAt
+                    , deletedAt = docPinnedBase.deletedAt
+                    }
+                stOnlyUnpinned :: ClientState
+                stOnlyUnpinned = stAuth
+                    { documentSummaries = [toDocumentSummary docUnpinned]
+                    , totalDocuments    = 1
+                    }
+                unpinnedHtml :: Text
+                unpinnedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOnlyUnpinned (viewClient jaMessages stOnlyUnpinned)))
+            -- Unpinned row: no pin badge, no direct pin icon button, only "..." menu icon button
+            unpinnedHtml `shouldNotSatisfy` Txt.isInfixOf "tt-doc-pin-badge"
+            unpinnedHtml `shouldNotSatisfy` Txt.isInfixOf "tt-doc-pin-btn"
+            unpinnedHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-item-active-row"
+            unpinnedHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-row-menu-btn"
+            unpinnedHtml `shouldSatisfy` Txt.isInfixOf "tt-icon-more"
+            unpinnedHtml `shouldNotSatisfy` Txt.isInfixOf "tt-doc-row-menu-panel"
+
+            let stOnlyPinned :: ClientState
+                stOnlyPinned = stAuth
+                    { documentSummaries = [toDocumentSummary docPinned]
+                    , totalDocuments    = 1
+                    , selectedDocument  = Just docPinned
+                    }
+                pinnedHtml :: Text
+                pinnedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOnlyPinned (viewClient jaMessages stOnlyPinned)))
+            -- Pinned row: left accent class, NO redundant pin badge, direct pin toggle SVG button placed BEFORE menu trigger
+            pinnedHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-item-pinned"
+            pinnedHtml `shouldNotSatisfy` Txt.isInfixOf "tt-doc-pin-badge"
+            pinnedHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-pin-btn-active"
+            pinnedHtml `shouldSatisfy` Txt.isInfixOf "tt-icon-pin-filled"
+            let (beforePin, afterPin) = Txt.breakOn "tt-doc-pin-btn-active" pinnedHtml
+            Txt.null afterPin `shouldBe` False
+            beforePin `shouldNotSatisfy` Txt.isInfixOf "tt-doc-row-menu-btn"
+            afterPin `shouldSatisfy` Txt.isInfixOf "tt-doc-row-menu-btn"
+            -- Editor toolbar pin button also includes inline SVG pin icon alongside label
+            let (_, afterToolbarPin) = Txt.breakOn "tt-toolbar-pin-btn" pinnedHtml
+            Txt.take 400 afterToolbarPin `shouldSatisfy` Txt.isInfixOf "tt-icon-pin-filled"
+
+            -- Quick Switcher preserves the pinned badge (with inline SVG pin icon) since it has no row toggle button
+            let stQuick :: ClientState
+                stQuick = stOnlyPinned
+                    { commandPaletteOpen = True
+                    , paletteMode        = PaletteModeQuickSwitcher
+                    }
+                quickHtml :: Text
+                quickHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stQuick (viewClient jaMessages stQuick)))
+            quickHtml `shouldSatisfy` Txt.isInfixOf "tt-palette-badge-pinned"
+            quickHtml `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.badgePinned
+            let (_, afterQuickBadge) = Txt.breakOn "tt-palette-badge-pinned" quickHtml
+            Txt.take 320 afterQuickBadge `shouldSatisfy` Txt.isInfixOf "tt-icon-pin-filled"
+
+        it "toggles row action menu exclusively, opens upward only when >=2 rows sit above, omits aria-pressed on menuitem, and auto-closes cleanly" $ do
+            stAuth <- mkAuthenticatedState
+            doc1 <- mkSampleDocument "doc-m60-1" "文書1"
+            doc2 <- mkSampleDocument "doc-m60-2" "文書2"
+            doc3 <- mkSampleDocument "doc-m60-3" "文書3"
+            doc4 <- mkSampleDocument "doc-m60-4" "文書4"
+            (env, _, _) <- mkMockClientEnv $ \ req ->
+                case (req.method, req.url) of
+                    (MethodPut, "/api/documents/doc-m60-3/pin") ->
+                        let pinned3 :: DocumentSummary
+                            pinned3 = DocumentSummary
+                                { id        = doc3.id
+                                , title     = doc3.title
+                                , format    = doc3.format
+                                , folder    = doc3.folder
+                                , tags      = doc3.tags
+                                , isPinned  = True
+                                , revision  = doc3.revision
+                                , createdAt = doc3.createdAt
+                                , updatedAt = doc3.updatedAt
+                                , deletedAt = doc3.deletedAt
+                                }
+                        in  pure (Right (mkHttpResponse 200 (encodeStrict pinned3)))
+                    (MethodPost, "/api/documents") ->
+                        pure (Right (mkHttpResponse 201 (encodeStrict doc4)))
+                    (MethodGet, _) ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict doc3)))
+                    _ -> pure (Right (mkHttpResponse 200 "{}"))
+            let stOne :: ClientState
+                stOne = stAuth
+                    { documentSummaries = [toDocumentSummary doc1]
+                    , totalDocuments    = 1
+                    }
+                stTwo :: ClientState
+                stTwo = stAuth
+                    { documentSummaries = [toDocumentSummary doc1, toDocumentSummary doc2]
+                    , totalDocuments    = 2
+                    }
+                stThree :: ClientState
+                stThree = stAuth
+                    { documentSummaries = [toDocumentSummary doc1, toDocumentSummary doc2, toDocumentSummary doc3]
+                    , totalDocuments    = 3
+                    }
+                stFour :: ClientState
+                stFour = stAuth
+                    { documentSummaries = [toDocumentSummary doc1, toDocumentSummary doc2, toDocumentSummary doc3, toDocumentSummary doc4]
+                    , totalDocuments    = 4
+                    }
+
+            -- 1-item list: opens downward (no tt-doc-row-menu-up) and menuitem omits WAI-ARIA-disallowed aria-pressed
+            (stOneOpen, _) <- runActionQueue env [ToggleDocRowMenu doc1.id] stOne
+            stOneOpen.openDocRowMenuId `shouldBe` Just doc1.id
+            let oneOpenHtml :: Text
+                oneOpenHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOneOpen (viewClient jaMessages stOneOpen)))
+            oneOpenHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-item-menu-open"
+            oneOpenHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-row-menu-panel tt-doc-row-menu-open"
+            oneOpenHtml `shouldNotSatisfy` Txt.isInfixOf "tt-doc-row-menu-up"
+            oneOpenHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-row-menu-backdrop"
+            oneOpenHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-row-menu-pin-btn"
+            oneOpenHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-dup-btn"
+            oneOpenHtml `shouldSatisfy` Txt.isInfixOf "tt-icon-duplicate"
+            let (_, afterMenuPin) = Txt.breakOn "role=\"menuitem\"" oneOpenHtml
+            Txt.takeWhile (/= '>') afterMenuPin `shouldNotSatisfy` Txt.isInfixOf "aria-pressed"
+
+            -- Toggling same row closes menu
+            (stOneClosed, _) <- runActionQueue env [ToggleDocRowMenu doc1.id] stOneOpen
+            stOneClosed.openDocRowMenuId `shouldBe` Nothing
+
+            -- Upward fallback boundary: 2-item row 2 -> downward; 3-item row 2 -> downward, row 3 -> upward; 4-item row 2 -> downward, row 3 -> upward
+            (stTwoSecond, _) <- runActionQueue env [ToggleDocRowMenu doc2.id] stTwo
+            let twoSecondHtml :: Text
+                twoSecondHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stTwoSecond (viewClient jaMessages stTwoSecond)))
+            twoSecondHtml `shouldNotSatisfy` Txt.isInfixOf "tt-doc-row-menu-up"
+
+            (stThreeFirst, _) <- runActionQueue env [ToggleDocRowMenu doc1.id] stThree
+            let firstOpenHtml :: Text
+                firstOpenHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stThreeFirst (viewClient jaMessages stThreeFirst)))
+            firstOpenHtml `shouldNotSatisfy` Txt.isInfixOf "tt-doc-row-menu-up"
+
+            (stThreeSecond, _) <- runActionQueue env [ToggleDocRowMenu doc2.id] stThreeFirst
+            let threeSecondHtml :: Text
+                threeSecondHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stThreeSecond (viewClient jaMessages stThreeSecond)))
+            threeSecondHtml `shouldNotSatisfy` Txt.isInfixOf "tt-doc-row-menu-up"
+
+            (stThreeLast, _) <- runActionQueue env [ToggleDocRowMenu doc3.id] stThreeSecond
+            stThreeLast.openDocRowMenuId `shouldBe` Just doc3.id
+            let lastOpenHtml :: Text
+                lastOpenHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stThreeLast (viewClient jaMessages stThreeLast)))
+            lastOpenHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-row-menu-up"
+
+            (stFourSecond, _) <- runActionQueue env [ToggleDocRowMenu doc2.id] stFour
+            let fourSecondHtml :: Text
+                fourSecondHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stFourSecond (viewClient jaMessages stFourSecond)))
+            fourSecondHtml `shouldNotSatisfy` Txt.isInfixOf "tt-doc-row-menu-up"
+
+            (stFourThird, _) <- runActionQueue env [ToggleDocRowMenu doc3.id] stFourSecond
+            let fourThirdHtml :: Text
+                fourThirdHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stFourThird (viewClient jaMessages stFourThird)))
+            fourThirdHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-row-menu-up"
+
+            -- Executing TogglePinDocument and DuplicateDocument (including PendingBodySynced path) closes openDocRowMenuId
+            (stAfterPin, _) <- runActionQueue env [TogglePinDocument doc3.id] stThreeLast
+            stAfterPin.openDocRowMenuId `shouldBe` Nothing
+
+            (stAfterDup, _) <- runActionQueue env [DuplicateDocument doc3.id] stThreeLast
+            stAfterDup.openDocRowMenuId `shouldBe` Nothing
+
+            let stPendingDup :: ClientState
+                stPendingDup = stThreeLast
+                    { selectedDocument     = Just doc3
+                    , draft                = draftFromDocument doc3
+                    , hasPendingEditorBody = True
+                    }
+            (stAfterPendingDup, _) <- runActionQueue env [DuplicateDocument doc3.id] stPendingDup
+            stAfterPendingDup.openDocRowMenuId `shouldBe` Nothing
+
+            -- ToggleStatsPopover closes openDocRowMenuId and successfully opens the stats popover
+            let stSelectedWithMenu :: ClientState
+                stSelectedWithMenu = stThreeLast
+                    { selectedDocument = Just doc3
+                    , draft            = draftFromDocument doc3
+                    }
+            (stAfterStats, _) <- runActionQueue env [ToggleStatsPopover] stSelectedWithMenu
+            stAfterStats.openDocRowMenuId `shouldBe` Nothing
+            stAfterStats.statsPopoverOpen `shouldBe` True
+
+            -- Trash rows never render active row menu and ToggleDocRowMenu on a trashed doc is cleared by invariant
+            let trashedDoc :: Document
+                trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) doc1
+                stTrash :: ClientState
+                stTrash = stAuth
+                    { filterState       = withFilterStatus StatusTrashed stAuth.filterState
+                    , documentSummaries = [toDocumentSummary trashedDoc]
+                    , totalDocuments    = 1
+                    }
+                trashHtml :: Text
+                trashHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stTrash (viewClient jaMessages stTrash)))
+            trashHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-item-trashed"
+            trashHtml `shouldNotSatisfy` Txt.isInfixOf "tt-doc-item-active-row"
+            trashHtml `shouldNotSatisfy` Txt.isInfixOf "tt-doc-row-menu-btn"
+            (stTrashToggle, _) <- runActionQueue env [ToggleDocRowMenu trashedDoc.id] stTrash
+            stTrashToggle.openDocRowMenuId `shouldBe` Nothing
+
+            -- CloseDocRowMenu, CloseOverflowMenus, ToggleHeaderMenu, ToggleDesktopSidebar, CommandPalette, Trash tab, and disappearing target doc all clear openDocRowMenuId
+            (stAfterClose, _) <- runActionQueue env [CloseDocRowMenu] stThreeLast
+            stAfterClose.openDocRowMenuId `shouldBe` Nothing
+
+            (stAfterOverflowClose, _) <- runActionQueue env [CloseOverflowMenus] stThreeLast
+            stAfterOverflowClose.openDocRowMenuId `shouldBe` Nothing
+
+            (stAfterHeader, _) <- runActionQueue env [ToggleHeaderMenu] stThreeLast
+            stAfterHeader.openDocRowMenuId `shouldBe` Nothing
+
+            (stAfterSidebarCollapse, _) <- runActionQueue env [ToggleDesktopSidebar] stThreeLast
+            stAfterSidebarCollapse.openDocRowMenuId `shouldBe` Nothing
+
+            (stAfterPalette, _) <- runActionQueue env [ToggleCommandPalette] stThreeLast
+            stAfterPalette.openDocRowMenuId `shouldBe` Nothing
+
+            (stAfterTrashTab, _) <- runActionQueue env [RequestStatusFilter StatusTrashed] stThreeLast
+            stAfterTrashTab.openDocRowMenuId `shouldBe` Nothing
+
+            -- If the target document disappears from documentSummaries, central invariant closes the orphaned menu
+            let stTargetGone :: ClientState
+                stTargetGone = stThreeLast { documentSummaries = [toDocumentSummary doc1] }
+            (stCleaned, _) <- runActionQueue env [DismissError] stTargetGone
+            stCleaned.openDocRowMenuId `shouldBe` Nothing
 
 recordingTransport ::
        IORef (Maybe HttpRequest)
