@@ -116,7 +116,7 @@ scripts/cleanup-live-test-users.sh \
 
 ## 3. `docs/MANUAL_TESTS.md` との自動化カバレッジ対応表
 
-`docs/MANUAL_TESTS.md`（MT-1〜MT-71）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
+`docs/MANUAL_TESTS.md`（MT-1〜MT-72）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
 
 ### 外部から自動検証可能（本スイートでカバー）
 
@@ -185,6 +185,7 @@ scripts/cleanup-live-test-users.sh \
 | MT-69 | 12 桁コンテンツハッシュ付き minified/事前圧縮アセット（`.br`/`.gz`）配信、`Accept-Encoding` ネゴシエーション（`br` / `br;q=0, gzip` / `identity`）・`Vary: Accept-Encoding`・`Cache-Control: public, max-age=31536000, immutable`・`application/wasm`・`index.html`/`sw.js` `no-cache` 維持、SW プリキャッシュ＆差分再利用構造確認、起動 503 失敗／起動タイムアウト／実行時 `WebAssembly.RuntimeError` クラッシュ自己復旧 UI（IndexedDB ドラフト保護案内・44px タッチターゲット・360px ゼロ横溢れ・再読み込み／キャッシュ消去復帰）、および M38 バージョン情報モーダル「キャッシュを再構築」（インライン確認・未保存警告・オフライン遮断・320px コンパクト・リロード前 IndexedDB ドラフト確定＆保持）（API + `33-m55-delivery-and-boot-recovery.spec.mjs`） | API + E2E | Apache 実共有ホスティングでの `mod_rewrite` + `mod_headers` 二重圧縮非発生確認・iOS Safari 実機での起動メモリ削減体感および低速回線での進捗バー目視確認は単体テスト（`StaticSpec.hs` / `sw.test.mjs` / `boot-recovery.test.mjs` / `browser-bridge.test.mjs` / `Spec.hs`）・`setup.sh --dry-run` および一部手動で補完 |
 | MT-70 | ブラウザタブタイトル（`document.title`）への開いている文書タイトル同期（未ログイン／未選択／ゴミ箱移動後／ログアウト後／狭幅 360×640 モバイル一覧復帰時の `TamaTsuzura` 復帰、無題時 `無題 - TamaTsuzura`、未保存変更時の先頭 `* ` 付与とタイトル入力中における保存済みタイトル維持、保存後の新タイトル反映、一覧切替・戻る／進む・リロード追従、およびゴミ箱文書閲覧時の `* ` なし表示）（`34-m58-browser-tab-title.spec.mjs`） | E2E | 複数ブラウザタブを並べた際のブラウザタブバー上の視覚判別、およびマルチタブ同期・過去リビジョン復元・3-way マージ保存・オフライン保存・401 失効経路はクライアント単体テスト（`Spec.hs`）および一部手動で補完 |
 | MT-71 | Markdown タスクリストのチェックボックス状態視認性向上（ライト／ダーク／印刷エミュレーションでのグリーン系チェック済み＋白チェック・未チェック枠線・完了本文トーンダウン［取り消し線なし・入れ子未完了サブタスク／通常子項目非波及］・完了タスク内インラインコード視認性・文字サイズ比例スケーリング・`ModeSplit` リアルタイム切替・縦書き `vertical-rl` 直立中央揃え・横書き／縦書きスタンドアロン HTML 出力実描画［ライト／OS ダーク／印刷］・狭幅 360×640 ゼロ横溢れ）（`35-m59-markdown-task-checkbox-visibility.spec.mjs`） | E2E | 実ブラウザ印刷ダイアログ／モノクロ印刷目視、iOS Safari 実機での `::before` 描画体感、および Windows ハイコントラストモード（`forced-colors: active`）実機確認は単体テスト（`Spec.hs`）および一部手動で補完 |
+| MT-72 | サイドバー文書行のピン留めアイコン化・重複表示解消と行メニュー導入（未ピン留め行の右側 `…` アイコン単独配置・ピン留め時の左側アクセント色＋`…` 左隣ピン SVG アイコン直接解除・冗長「ピン留め」バッジ不在・メニュー内アイコン付き「ピン留め／ピン解除」「複製」・WAI-ARIA `role="menuitem"` 準拠・末尾行上方向展開と非見切れ・`Escape` 閉鎖＆フォーカス復元／外側クリック閉鎖・クイックスイッチャーピンバッジ維持・ツールバー SVG ピンアイコン・ダークモード・360×640/320×568 コンパクト＆標準 44px）（`36-m60-sidebar-pin-icon-and-row-menu.spec.mjs`） | E2E | Windows ハイコントラストモード（`forced-colors: active`）および実機タッチ長押し操作の視覚・体感確認は単体テスト（`Spec.hs` / `browser-bridge.test.mjs`）および一部手動で補完 |
 
 ### 外部からの自動化対象外（引き続き手動検証またはローカル検証）
 

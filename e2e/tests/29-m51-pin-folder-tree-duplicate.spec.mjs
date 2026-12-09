@@ -163,12 +163,15 @@ test.describe('MT-65: Pinning, Collapsible Folder Hierarchy Tree & Document Dupl
         .poll(async () => page.locator('.tt-doc-item .tt-doc-title').allTextContents())
         .toEqual([docPart1.title, docPart2.title, docRoot.title]);
 
-      // 2. Pinning from sidebar row: jumps strictly above AAA under title_asc and persists across reload
+      // 2. Pinning from sidebar row menu ("..."): jumps strictly above AAA under title_asc and persists across reload
       const rootRow = page.locator('.tt-doc-item', { hasText: docRoot.title });
-      await rootRow.locator('.tt-doc-pin-btn').click();
+      await expect(rootRow.locator('.tt-doc-pin-btn')).toHaveCount(0);
+      await rootRow.locator('.tt-doc-row-menu-btn').click();
+      await rootRow.locator('.tt-doc-row-menu-pin-btn').click();
       await expect(page.locator('.tt-toast')).toContainText('ピン留めしました');
       await expect(rootRow).toHaveClass(/tt-doc-item-pinned/);
-      await expect(rootRow.locator('.tt-doc-pin-badge')).toHaveText('ピン留め');
+      await expect(rootRow.locator('.tt-doc-pin-badge')).toHaveCount(0);
+      await expect(rootRow.locator('.tt-doc-pin-btn-active')).toBeVisible();
       await expect
         .poll(async () => page.locator('.tt-doc-item .tt-doc-title').allTextContents())
         .toEqual([docRoot.title, docPart1.title, docPart2.title]);
@@ -214,8 +217,9 @@ test.describe('MT-65: Pinning, Collapsible Folder Hierarchy Tree & Document Dupl
       await expect(page.locator('.tt-toolbar-pin-btn')).toHaveAttribute('aria-pressed', 'false');
       expect(await getEditorBody(page)).toContain('未分類の文書内容');
 
-      // 5. Sidebar row quick duplicate on docPart1 (clean -> immediate duplicate preserving folder & format)
+      // 5. Sidebar row quick duplicate on docPart1 via "..." row menu (clean -> immediate duplicate preserving folder & format)
       const part1Row = page.locator('.tt-doc-item', { hasText: docPart1.title }).first();
+      await part1Row.locator('.tt-doc-row-menu-btn').click();
       await part1Row.locator('.tt-doc-dup-btn').click();
       await expect(page.locator('.tt-toast')).toContainText('文書を複製しました');
       await expect(page.locator('.tt-title-input')).toHaveValue(`${docPart1.title} のコピー`);
@@ -268,17 +272,21 @@ test.describe('MT-65: Pinning, Collapsible Folder Hierarchy Tree & Document Dupl
         const sidebar = document.querySelector('.tt-sidebar');
         const listWrap = document.querySelector('.tt-doc-list-wrap');
         const pinBtn = document.querySelector('.tt-doc-row-actions-active .tt-doc-pin-btn');
+        const menuBtn = document.querySelector('.tt-doc-row-actions-active .tt-doc-row-menu-btn');
         return {
           chromeHeight:
             sidebar && listWrap ? listWrap.getBoundingClientRect().top - sidebar.getBoundingClientRect().top : 999,
           sidebarOverflowX: sidebar ? sidebar.scrollWidth - sidebar.clientWidth : 999,
           pinBtnHeight: pinBtn ? pinBtn.getBoundingClientRect().height : 0,
+          menuBtnHeight: menuBtn ? menuBtn.getBoundingClientRect().height : 0,
         };
       });
       expect(compactMetrics.chromeHeight).toBeLessThanOrEqual(165);
       expect(compactMetrics.sidebarOverflowX).toBeLessThanOrEqual(2);
       expect(compactMetrics.pinBtnHeight).toBeGreaterThan(0);
       expect(compactMetrics.pinBtnHeight).toBeLessThan(40);
+      expect(compactMetrics.menuBtnHeight).toBeGreaterThan(0);
+      expect(compactMetrics.menuBtnHeight).toBeLessThan(40);
 
       // Expand filters and check zero horizontal overflow at 360px and 320px
       await toggleBtn.click();
@@ -308,16 +316,19 @@ test.describe('MT-65: Pinning, Collapsible Folder Hierarchy Tree & Document Dupl
       const stdMetrics = await mPage.evaluate(() => {
         const treeBtn = document.querySelector('.tt-folder-tree-btn');
         const treeToggle = document.querySelector('.tt-folder-tree-toggle');
-        const rowBtn = document.querySelector('.tt-doc-row-actions-active .tt-doc-pin-btn');
+        const pinBtn = document.querySelector('.tt-doc-row-actions-active .tt-doc-pin-btn');
+        const menuBtn = document.querySelector('.tt-doc-row-actions-active .tt-doc-row-menu-btn');
         return {
           treeBtnHeight: treeBtn ? treeBtn.getBoundingClientRect().height : 0,
           treeToggleHeight: treeToggle ? treeToggle.getBoundingClientRect().height : 0,
-          rowBtnHeight: rowBtn ? rowBtn.getBoundingClientRect().height : 0,
+          rowBtnHeight: pinBtn ? pinBtn.getBoundingClientRect().height : 0,
+          menuBtnHeight: menuBtn ? menuBtn.getBoundingClientRect().height : 0,
         };
       });
       expect(stdMetrics.treeBtnHeight).toBeGreaterThanOrEqual(44);
       expect(stdMetrics.treeToggleHeight).toBeGreaterThanOrEqual(44);
       expect(stdMetrics.rowBtnHeight).toBeGreaterThanOrEqual(44);
+      expect(stdMetrics.menuBtnHeight).toBeGreaterThanOrEqual(44);
 
       // Restore Auto density so shared user's preferences stay clean
       await setDensity(mPage, '自動');
