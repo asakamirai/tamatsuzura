@@ -42,13 +42,22 @@ export function isClosingFence(lineText, fence) {
     return false;
   }
   let idx = 0;
-  let indent = 0;
-  while (idx < lineText.length && lineText.charCodeAt(idx) === 0x20 && indent < 4) {
-    indent += 1;
-    idx += 1;
-  }
-  if (indent > 3 || idx >= lineText.length || lineText[idx] !== fence.char) {
-    return false;
+  if (fence.listNested) {
+    const maxIndent = fence.indent + 3;
+    const measured = measureLeadingIndent(lineText);
+    if (measured.indent > maxIndent || measured.idx >= lineText.length || lineText[measured.idx] !== fence.char) {
+      return false;
+    }
+    idx = measured.idx;
+  } else {
+    let indent = 0;
+    while (idx < lineText.length && lineText.charCodeAt(idx) === 0x20 && indent < 4) {
+      indent += 1;
+      idx += 1;
+    }
+    if (indent > 3 || idx >= lineText.length || lineText[idx] !== fence.char) {
+      return false;
+    }
   }
   let runEnd = idx;
   while (runEnd < lineText.length && lineText[runEnd] === fence.char) {
@@ -64,6 +73,101 @@ export function isClosingFence(lineText, fence) {
     }
   }
   return true;
+}
+
+function isThematicBreakLine(lineText) {
+  if (typeof lineText !== "string") {
+    return false;
+  }
+  let idx = 0;
+  let spaces = 0;
+  while (idx < lineText.length && lineText.charCodeAt(idx) === 0x20 && spaces < 4) {
+    spaces += 1;
+    idx += 1;
+  }
+  if (spaces > 3 || idx >= lineText.length) {
+    return false;
+  }
+  const ch = lineText[idx];
+  if (ch !== "-" && ch !== "*" && ch !== "_") {
+    return false;
+  }
+  let count = 0;
+  for (let i = idx; i < lineText.length; i += 1) {
+    const c = lineText[i];
+    if (c === ch) {
+      count += 1;
+    } else if (c !== " " && c !== "\t") {
+      return false;
+    }
+  }
+  return count >= 3;
+}
+
+function measureLeadingIndent(lineText) {
+  let col = 0;
+  let idx = 0;
+  while (idx < lineText.length) {
+    const code = lineText.charCodeAt(idx);
+    if (code === 0x20) {
+      col += 1;
+      idx += 1;
+    } else if (code === 0x09) {
+      col += 4 - (col % 4);
+      idx += 1;
+    } else {
+      break;
+    }
+  }
+  return { indent: col, idx };
+}
+
+function parseListItemMarkerIndent(lineText) {
+  if (typeof lineText !== "string" || lineText.length === 0 || isThematicBreakLine(lineText)) {
+    return -1;
+  }
+  const { indent, idx } = measureLeadingIndent(lineText);
+  if (idx >= lineText.length) {
+    return -1;
+  }
+  const ch = lineText[idx];
+  if (ch === "-" || ch === "*" || ch === "+") {
+    const next = idx + 1 < lineText.length ? lineText.charCodeAt(idx + 1) : 0;
+    if (next === 0x20 || next === 0x09) {
+      return indent;
+    }
+    return -1;
+  }
+  if (ch >= "0" && ch <= "9") {
+    let digits = 0;
+    let pos = idx;
+    while (pos < lineText.length && digits < 9 && lineText[pos] >= "0" && lineText[pos] <= "9") {
+      pos += 1;
+      digits += 1;
+    }
+    if (digits > 0 && pos < lineText.length && (lineText[pos] === "." || lineText[pos] === ")")) {
+      const next = pos + 1 < lineText.length ? lineText.charCodeAt(pos + 1) : 0;
+      if (next === 0x20 || next === 0x09) {
+        return indent;
+      }
+    }
+  }
+  return -1;
+}
+
+function parseIndentedListFence(lineText, minIndent) {
+  if (typeof lineText !== "string" || lineText.length < 3) {
+    return null;
+  }
+  const { indent, idx } = measureLeadingIndent(lineText);
+  if (indent < minIndent || idx >= lineText.length) {
+    return null;
+  }
+  const inner = parseOpeningFence(lineText.slice(idx));
+  if (!inner) {
+    return null;
+  }
+  return { char: inner.char, len: inner.len, indent, listNested: true };
 }
 
 export function parseAtxHeadingLevel(lineText) {
@@ -98,6 +202,8 @@ export function parseAtxHeadingLevel(lineText) {
 
 // Build a single-pass O(lines) structural index for Markdown headings and fenced code blocks.
 // Uses doc.iterLines() when available to avoid per-line Line object allocation and B-tree lookups.
+// Tracks active list item indentation so fenced code blocks nested inside list items (including
+// indent >= 4) do not get misclassified as headings.
 // Cached per immutable CodeMirror Text instance via WeakMap in editor-entry.js.
 export function buildMarkdownFoldIndex(doc) {
   const fenceByStart = new Map();
@@ -108,6 +214,7 @@ export function buildMarkdownFoldIndex(doc) {
   }
   let openFence = null;
   let openFenceStart = 0;
+  const listIndentStack = [];
   const processLine = (ln, lineText) => {
     if (openFence) {
       if (isClosingFence(lineText, openFence)) {
@@ -115,6 +222,29 @@ export function buildMarkdownFoldIndex(doc) {
         openFence = null;
         openFenceStart = 0;
       }
+      return;
+    }
+    const { indent, idx } = measureLeadingIndent(lineText);
+    if (idx >= lineText.length) {
+      return;
+    }
+    while (listIndentStack.length > 0 && indent <= listIndentStack[listIndentStack.length - 1]) {
+      listIndentStack.pop();
+    }
+    if (listIndentStack.length > 0) {
+      const parentListIndent = listIndentStack[listIndentStack.length - 1];
+      if (indent >= parentListIndent + 2) {
+        const nestedFence = parseIndentedListFence(lineText, parentListIndent + 2);
+        if (nestedFence) {
+          openFence = nestedFence;
+          openFenceStart = ln;
+          return;
+        }
+      }
+    }
+    const listIndent = parseListItemMarkerIndent(lineText);
+    if (listIndent >= 0 && (listIndentStack.length > 0 || listIndent <= 3)) {
+      listIndentStack.push(listIndent);
       return;
     }
     const opened = parseOpeningFence(lineText);
@@ -307,4 +437,113 @@ export function shouldTriggerTypewriterScroll({
     return false;
   }
   return true;
+}
+
+// Bracket / quote pairs for auto-closing and selection wrapping.
+// Intentionally excludes "《"/"》" so Aozora ruby ("《ルビ》") and Kakuyomu bouten ("《《強調》》")
+// input flows are never disrupted by unintended auto-closing.
+export const AUTO_CLOSE_PAIRS = {
+  "(": ")",
+  "[": "]",
+  "{": "}",
+  "`": "`",
+  '"': '"',
+  "'": "'",
+  "「": "」",
+  "『": "』",
+  "（": "）",
+  "【": "】",
+  "〈": "〉",
+  "［": "］",
+  "〔": "〕",
+};
+
+export const AUTO_CLOSE_CLOSERS = new Set(Object.values(AUTO_CLOSE_PAIRS));
+
+/**
+ * Pure decision helper for IME-committed single-character Japanese/fullwidth bracket auto-closing
+ * and selection wrapping after compositionend settles into the CodeMirror document.
+ *
+ * Returns null when no adjustment should be made, or an edit specification:
+ *   { changes: { from, to, insert }, selection: { anchor, head }, macroStep }
+ */
+export function computeImeAutoCloseSpec({
+  committed,
+  savedSelectionText = "",
+  charBefore = "",
+  charAfter = "",
+  cursorPos = 0,
+}) {
+  if (typeof committed !== "string" || committed.length !== 1) {
+    return null;
+  }
+  if (!Number.isFinite(cursorPos) || cursorPos < 1 || charBefore !== committed) {
+    return null;
+  }
+  const closer = AUTO_CLOSE_PAIRS[committed];
+  if (closer && closer !== committed) {
+    if (typeof savedSelectionText === "string" && savedSelectionText.length > 0) {
+      const insertText = charAfter === closer ? savedSelectionText : savedSelectionText + closer;
+      return {
+        kind: "wrapSelection",
+        changes: {
+          from: cursorPos,
+          to: cursorPos,
+          insert: insertText,
+        },
+        selection: {
+          anchor: cursorPos,
+          head: cursorPos + savedSelectionText.length,
+        },
+        macroSteps: [
+          {
+            type: "markdownCmd",
+            action: { kind: "wrapSelection", open: committed, close: closer },
+          },
+        ],
+      };
+    }
+    if (charAfter === closer) {
+      return null;
+    }
+    return {
+      kind: "autoClose",
+      changes: {
+        from: cursorPos,
+        to: cursorPos,
+        insert: closer,
+      },
+      selection: {
+        anchor: cursorPos,
+        head: cursorPos,
+      },
+      macroSteps: [
+        { type: "insertText", text: committed + closer },
+        { type: "editorCmd", command: "cursorCharLeft" },
+      ],
+    };
+  }
+  // If user explicitly committed a closing bracket via IME right before an identical auto-closed closer,
+  // collapse the duplicate closing bracket (equivalent to non-IME closer skip).
+  if (
+    AUTO_CLOSE_CLOSERS.has(committed) &&
+    !AUTO_CLOSE_PAIRS[committed] &&
+    (!savedSelectionText || savedSelectionText.length === 0) &&
+    charAfter === committed
+  ) {
+    return {
+      kind: "skipCloser",
+      changes: {
+        from: cursorPos,
+        to: cursorPos + 1,
+        insert: "",
+      },
+      selection: {
+        anchor: cursorPos,
+        head: cursorPos,
+      },
+      macroSteps: [{ type: "editorCmd", command: "cursorCharRight" }],
+    };
+  }
+  return null;
 }

@@ -1004,6 +1004,8 @@ updateClientCore env action = case action of
         UpdateOffline.handleDiscardOrphanedDraft env a1
     ExportCurrentDocument ->
         UpdateBackup.handleExportCurrentDocument env
+    PrintCurrentDocument ->
+        UpdateEditor.handlePrintCurrentDocument env
     CopyPreviewCode a1 ->
         UpdateEditor.handleCopyPreviewCode env a1
     PreviewCodeCopied a1 ->

@@ -1532,6 +1532,8 @@ data MacroUiMessages = MacroUiMessages
 data WritingStatsMessages = WritingStatsMessages
     { statsSelectionPrefix       :: !Text
       -- ^ ステータスバーの選択文字数接頭辞
+    , statsMultiCursorUnit       :: !Text
+      -- ^ ステータスバーのマルチカーソル選択箇所数単位 (例: "箇所")
     , statsDetailButtonAria      :: !Text
       -- ^ 執筆統計ポップオーバー開閉ボタンの @aria-label@
     , statsPopoverTitle          :: !Text
@@ -1709,6 +1711,10 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ ショートカット一覧モーダル用の文書クイックスイッチャー起動操作名
     , shortcutNoteQuickSwitcher      :: !Text
       -- ^ 文書クイックスイッチャーの印刷ショートカット共存および代替導線注記
+    , actionPrintDocument            :: !Text
+      -- ^ エディタツールバー／メニューの印刷ボタンラベル
+    , noticePrintEditModeLongHint    :: !Text
+      -- ^ 長文を編集モードのまま印刷する際のプレビュー推奨案内
     } deriving (Eq)
 
 -- | 文書クイックスイッチャーおよび拡張コマンドパレット用の独立文言レコード。
@@ -2979,6 +2985,7 @@ jaMessages = UiMessages
         }
     , writingStatsUi                 = WritingStatsMessages
         { statsSelectionPrefix       = "選択"
+        , statsMultiCursorUnit       = "箇所"
         , statsDetailButtonAria      = "執筆統計の詳細を表示"
         , statsPopoverTitle          = "執筆統計"
         , statsCloseAria             = "執筆統計を閉じる"
@@ -3067,6 +3074,8 @@ jaMessages = UiMessages
         , exportHtmlWritingVertical      = "縦書き（小説・日本語文芸向け）"
         , shortcutLabelQuickSwitcher     = "文書クイックスイッチャー"
         , shortcutNoteQuickSwitcher      = "ブラウザ標準の印刷 (Ctrl+P / ⌘P) を維持しています。設定から任意のキーへ変更でき、ヘッダ・一覧からも開けます。"
+        , actionPrintDocument            = "印刷"
+        , noticePrintEditModeLongHint    = "長文を編集モードのまま印刷すると画面外の一部行が省略される場合があります。全文印刷にはプレビュー／分割表示または HTML 出力をお勧めします。"
         }
     , paletteUi = PaletteUiMessages
         { actionOpenQuickSwitcher         = "クイック切替"

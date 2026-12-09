@@ -4,10 +4,12 @@ import {
   applyEditResult,
   computeInsertLink,
   computeInsertRuby,
+  computeLineBlockEditForLineList,
   computeSetHeadingLevel,
   computeToggleBlockquote,
   computeToggleInlineFormat,
   computeToggleListFormat,
+  mapRangesAfterLinePrefixChanges,
 } from "./markdown-edit.js";
 
 describe("computeToggleInlineFormat", () => {
@@ -434,5 +436,122 @@ describe("computeInsertRuby", () => {
     const emptySel = applyEditResult("", computeInsertRuby("", 0, 0));
     assert.equal(emptySel.text, "｜《》");
     assert.deepEqual(emptySel.selection, { anchor: 1, head: 1 });
+  });
+
+  it("M63 Phase 1: safely wraps only the first line and clamps >64 code points without losing remaining text", () => {
+    const multi = "一行目\n二行目";
+    const multiRes = applyEditResult(multi, computeInsertRuby(multi, 0, multi.length));
+    assert.equal(multiRes.text, "｜一行目《》\n二行目");
+    assert.deepEqual(multiRes.selection, { anchor: 5, head: 5 });
+
+    const longBase = "漢".repeat(70);
+    const longRes = applyEditResult(longBase, computeInsertRuby(longBase, 0, longBase.length));
+    assert.equal(longRes.text, `｜${"漢".repeat(64)}《》${"漢".repeat(6)}`);
+    assert.deepEqual(longRes.selection, { anchor: 66, head: 66 });
+
+    // Surrogate-pair aware 64 code point clamping (65 emojis -> 64 wrapped + 1 preserved)
+    const emojis = "🎉".repeat(65);
+    const emojiRes = applyEditResult(emojis, computeInsertRuby(emojis, 0, emojis.length));
+    assert.equal(emojiRes.text, `｜${"🎉".repeat(64)}《》🎉`);
+    assert.deepEqual(emojiRes.selection, { anchor: 1 + 128 + 1, head: 1 + 128 + 1 });
+
+    // Lone high surrogate followed by ordinary char counts as 2 code units, not a surrogate pair
+    const loneHigh = "あ".repeat(63) + "\uD83D" + "漢";
+    const loneRes = applyEditResult(loneHigh, computeInsertRuby(loneHigh, 0, loneHigh.length));
+    assert.equal(loneRes.text, `｜${"あ".repeat(63)}\uD83D《》漢`);
+  });
+});
+
+describe("M63 Phase 1: computeToggleInlineFormat bouten multi-line safety", () => {
+  it("wraps and unwraps each non-empty line independently and never double-wraps already wrapped lines", () => {
+    const doc = "  一行目\n\n二行目  ";
+    const wrapped = applyEditResult(doc, computeToggleInlineFormat(doc, 0, doc.length, "bouten"));
+    assert.equal(wrapped.text, "  《《一行目》》\n\n《《二行目》》  ");
+
+    const unwrapped = applyEditResult(
+      wrapped.text,
+      computeToggleInlineFormat(wrapped.text, 0, wrapped.text.length, "bouten"),
+    );
+    assert.equal(unwrapped.text, doc);
+
+    // Mixed state: first call normalizes all non-empty lines to single bouten without creating 《《《《
+    const mixed = "《《一行目》》\n二行目";
+    const normalized = applyEditResult(mixed, computeToggleInlineFormat(mixed, 0, mixed.length, "bouten"));
+    assert.equal(normalized.text, "《《一行目》》\n《《二行目》》");
+    const cleared = applyEditResult(
+      normalized.text,
+      computeToggleInlineFormat(normalized.text, 0, normalized.text.length, "bouten"),
+    );
+    assert.equal(cleared.text, "一行目\n二行目");
+  });
+});
+
+describe("M63 Phase 1: multi-cursor line block edits and range mapping", () => {
+  it("numbers contiguous multi-cursor ordered lines sequentially and skips trailing blank lines consistently", () => {
+    const doc = "alpha\nbeta\ngamma\n\ndelta";
+    const lines = [
+      { lineNumber: 1, from: 0, text: "alpha" },
+      { lineNumber: 2, from: 6, text: "beta" },
+      { lineNumber: 3, from: 11, text: "gamma" },
+      { lineNumber: 4, from: 17, text: "" },
+      { lineNumber: 5, from: 18, text: "delta" },
+    ];
+    const orderedChanges = computeLineBlockEditForLineList(lines, { kind: "list", format: "ordered" });
+    const orderedRes = applyEditResult(doc, { changes: orderedChanges, selection: null });
+    assert.equal(orderedRes.text, "1. alpha\n2. beta\n3. gamma\n\n1. delta");
+
+    // Toggling off when all non-empty target lines already match removes markers cleanly and leaves blank line untouched
+    const numberedLines = [
+      { lineNumber: 1, from: 0, text: "1. alpha" },
+      { lineNumber: 2, from: 9, text: "2. beta" },
+      { lineNumber: 3, from: 17, text: "" },
+    ];
+    const untoggleChanges = computeLineBlockEditForLineList(numberedLines, { kind: "list", format: "ordered" });
+    const untoggled = applyEditResult("1. alpha\n2. beta\n", { changes: untoggleChanges, selection: null });
+    assert.equal(untoggled.text, "alpha\nbeta\n");
+
+    // Heading & blockquote multi-cursor consistency
+    const hChanges = computeLineBlockEditForLineList(
+      [
+        { lineNumber: 1, from: 0, text: "one" },
+        { lineNumber: 3, from: 6, text: "## three" },
+      ],
+      { kind: "heading", level: 2 },
+    );
+    assert.equal(applyEditResult("one\n\n## three", { changes: hChanges, selection: null }).text, "## one\n\n## three");
+
+    const qChanges = computeLineBlockEditForLineList(
+      [
+        { lineNumber: 1, from: 0, text: "> a" },
+        { lineNumber: 2, from: 4, text: "" },
+      ],
+      { kind: "blockquote" },
+    );
+    assert.equal(applyEditResult("> a\n", { changes: qChanges, selection: null }).text, "a\n");
+  });
+
+  it("maps range endpoints ending at next-line start with assoc -1 so next-line prefixes are not pulled in", () => {
+    // Line 1: "foo\n" (0..4), Line 2: "bar" (4..7). Insert "- " at pos 0 and pos 4.
+    const mapPos = (pos, assoc) => {
+      if (pos === 0) return assoc < 0 ? 0 : 2;
+      if (pos === 4) return assoc < 0 ? 6 : 8;
+      if (pos > 4) return pos + 4;
+      return pos + 2;
+    };
+    const isLineStart = (pos) => pos === 0 || pos === 4;
+    const mapped = mapRangesAfterLinePrefixChanges(
+      [
+        { anchor: 0, head: 4 },
+        { anchor: 5, head: 7 },
+        { anchor: 4, head: 0 }, // reversed selection ending at line 2 start
+      ],
+      isLineStart,
+      mapPos,
+    );
+    assert.deepEqual(mapped, [
+      { anchor: 2, head: 6 },
+      { anchor: 9, head: 11 },
+      { anchor: 6, head: 2 },
+    ]);
   });
 });

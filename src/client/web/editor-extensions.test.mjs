@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  AUTO_CLOSE_PAIRS,
   buildMarkdownFoldIndex,
   collectInvisibleRangesForLine,
+  computeImeAutoCloseSpec,
   computeMarkdownFoldRange,
   computeTypewriterScrollTop,
   isClosingFence,
@@ -242,4 +244,167 @@ test("M48: computeTypewriterScrollTop centers caret at 45% viewport height, resp
   assert.equal(shouldTriggerTypewriterScroll({ ...base, isApplyingRemote: true }), false);
   assert.equal(shouldTriggerTypewriterScroll({ ...base, typewriterScroll: false }), false);
   assert.equal(shouldTriggerTypewriterScroll({ ...base, docChanged: false, selectionSet: false }), false);
+});
+
+test("M63 Phase 1: buildMarkdownFoldIndex recognizes fenced code blocks nested inside list items (including indent >= 4, tabs, and parent-level return)", () => {
+  const md = [
+    "# Top Heading",
+    "- List item",
+    "  ```python",
+    "  # python comment in 2-space indented list fence",
+    "  ```",
+    "  - Nested item",
+    "    ```sh",
+    "    # shell comment in 4-space indented list fence",
+    "    echo hi",
+    "    ```",
+    "    - Deep nested item",
+    "    ```ruby",
+    "    # parent-level L2 code fence after L3 return",
+    "    ```",
+    "- Tabbed item",
+    "\t```js",
+    "\t# comment inside tab-indented fence",
+    "\t```",
+    "After list",
+    "- - -",
+    "    - not a list at top level (indented 4 spaces outside list)",
+    "## Real Heading",
+    "Body",
+  ].join("\n");
+  const doc = makeMockDoc(md, { withIterLines: true });
+  const idx = buildMarkdownFoldIndex(doc);
+
+  assert.deepEqual(
+    idx.headings.map((h) => [h.line, h.level]),
+    [
+      [1, 1],
+      [22, 2],
+    ]
+  );
+  assert.deepEqual(computeMarkdownFoldRange(doc, 3, idx), {
+    from: doc.line(3).to,
+    to: doc.line(5).to,
+  });
+  assert.deepEqual(computeMarkdownFoldRange(doc, 7, idx), {
+    from: doc.line(7).to,
+    to: doc.line(10).to,
+  });
+  assert.deepEqual(computeMarkdownFoldRange(doc, 12, idx), {
+    from: doc.line(12).to,
+    to: doc.line(14).to,
+  });
+  assert.deepEqual(computeMarkdownFoldRange(doc, 16, idx), {
+    from: doc.line(16).to,
+    to: doc.line(18).to,
+  });
+});
+
+test("M63 Phase 1: AUTO_CLOSE_PAIRS includes Japanese novel brackets (excluding 《》) and computeImeAutoCloseSpec handles IME commit & macroSteps", () => {
+  assert.equal(AUTO_CLOSE_PAIRS["「"], "」");
+  assert.equal(AUTO_CLOSE_PAIRS["『"], "』");
+  assert.equal(AUTO_CLOSE_PAIRS["【"], "】");
+  assert.equal(AUTO_CLOSE_PAIRS["〈"], "〉");
+  assert.equal(AUTO_CLOSE_PAIRS["［"], "］");
+  assert.equal(AUTO_CLOSE_PAIRS["〔"], "〕");
+  assert.equal(AUTO_CLOSE_PAIRS["《"], undefined);
+
+  // Empty selection IME open bracket auto-closes and keeps caret inside with matching macroSteps
+  assert.deepEqual(
+    computeImeAutoCloseSpec({
+      committed: "「",
+      savedSelectionText: "",
+      charBefore: "「",
+      charAfter: "",
+      cursorPos: 1,
+    }),
+    {
+      kind: "autoClose",
+      changes: { from: 1, to: 1, insert: "」" },
+      selection: { anchor: 1, head: 1 },
+      macroSteps: [
+        { type: "insertText", text: "「」" },
+        { type: "editorCmd", command: "cursorCharLeft" },
+      ],
+    }
+  );
+
+  // Non-empty selection replaced by IME open bracket restores wrapped selection and emits wrapSelection macroStep
+  assert.deepEqual(
+    computeImeAutoCloseSpec({
+      committed: "『",
+      savedSelectionText: "書名",
+      charBefore: "『",
+      charAfter: "",
+      cursorPos: 5,
+    }),
+    {
+      kind: "wrapSelection",
+      changes: { from: 5, to: 5, insert: "書名』" },
+      selection: { anchor: 5, head: 7 },
+      macroSteps: [
+        { type: "markdownCmd", action: { kind: "wrapSelection", open: "『", close: "』" } },
+      ],
+    }
+  );
+
+  // Selection wrap does not duplicate closing bracket when charAfter already matches closer
+  assert.deepEqual(
+    computeImeAutoCloseSpec({
+      committed: "「",
+      savedSelectionText: "書名",
+      charBefore: "「",
+      charAfter: "」",
+      cursorPos: 1,
+    }),
+    {
+      kind: "wrapSelection",
+      changes: { from: 1, to: 1, insert: "書名" },
+      selection: { anchor: 1, head: 3 },
+      macroSteps: [
+        { type: "markdownCmd", action: { kind: "wrapSelection", open: "「", close: "」" } },
+      ],
+    }
+  );
+
+  // Does not duplicate closer when already present after caret
+  assert.equal(
+    computeImeAutoCloseSpec({
+      committed: "「",
+      savedSelectionText: "",
+      charBefore: "「",
+      charAfter: "」",
+      cursorPos: 1,
+    }),
+    null
+  );
+
+  // Committing closing bracket via IME right before matching closer collapses duplicate
+  assert.deepEqual(
+    computeImeAutoCloseSpec({
+      committed: "」",
+      savedSelectionText: "",
+      charBefore: "」",
+      charAfter: "」",
+      cursorPos: 4,
+    }),
+    {
+      kind: "skipCloser",
+      changes: { from: 4, to: 5, insert: "" },
+      selection: { anchor: 4, head: 4 },
+      macroSteps: [{ type: "editorCmd", command: "cursorCharRight" }],
+    }
+  );
+
+  // Ruby angle bracket is ignored
+  assert.equal(
+    computeImeAutoCloseSpec({
+      committed: "《",
+      savedSelectionText: "漢字",
+      charBefore: "《",
+      charAfter: "",
+      cursorPos: 1,
+    }),
+    null
+  );
 });

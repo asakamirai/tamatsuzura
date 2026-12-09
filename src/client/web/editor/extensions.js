@@ -1,6 +1,6 @@
 // CodeMirror 6 language, folding, invisibles, stats, search query, auto-close brackets, and keymap extensions.
 
-import { Annotation, Prec } from "@codemirror/state";
+import { Annotation, EditorSelection, Prec } from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, WidgetType, keymap } from "@codemirror/view";
 import { defaultKeymap, historyKeymap, redo, undo } from "@codemirror/commands";
 import {
@@ -17,9 +17,12 @@ import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { SearchQuery, searchKeymap } from "@codemirror/search";
 import { buildCodeLanguageDescriptions } from "../code-languages.js";
 import {
+  AUTO_CLOSE_CLOSERS,
+  AUTO_CLOSE_PAIRS,
   MAX_INVISIBLE_DECORATIONS,
   buildMarkdownFoldIndex,
   collectInvisibleRangesForLine,
+  computeImeAutoCloseSpec,
   computeMarkdownFoldRange,
 } from "../editor-extensions.js";
 import { shouldExcludeBuiltInBinding } from "../shortcut-keymap.js";
@@ -258,9 +261,20 @@ function countCodePointsInRange(doc, from, to) {
 
 function computeEditorStats(state) {
   const doc = state.doc;
+  const ranges = state.selection.ranges;
   const sel = state.selection.main;
   const head = sel.head;
   const line = doc.lineAt(head);
+  let selectedCodePoints = 0;
+  if (ranges.length <= 1) {
+    selectedCodePoints = countCodePointsInRange(doc, sel.from, sel.to);
+  } else {
+    for (const r of ranges) {
+      if (r.to > r.from) {
+        selectedCodePoints += countCodePointsInRange(doc, r.from, r.to);
+      }
+    }
+  }
   return {
     lineCount: doc.lines,
     charCount: doc.length,
@@ -269,7 +283,8 @@ function computeEditorStats(state) {
     selectionStart: sel.from,
     selectionEnd: sel.to,
     codePointCount: countCodePointsInDoc(doc),
-    selectedCodePoints: countCodePointsInRange(doc, sel.from, sel.to),
+    selectedCodePoints,
+    selectionCount: ranges.length,
   };
 }
 
@@ -343,128 +358,166 @@ const isMacPlatform =
   typeof navigator !== "undefined" &&
   /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
 
-const AUTO_CLOSE_PAIRS = {
-  "(": ")",
-  "[": "]",
-  "{": "}",
-  "`": "`",
-  '"': '"',
-  "'": "'",
-  "「": "」",
-  "（": "）",
-};
+function buildAutoCloseBracketsExtension(onRecordStep, isImeBlocked) {
+  const computeSingleRangeAutoClose = (state, from, to, text) => {
+    const closer = AUTO_CLOSE_PAIRS[text];
+    if (closer) {
+      if (from !== to) {
+        const selected = state.sliceDoc(from, to);
+        return {
+          changes: { from, to, insert: text + selected + closer },
+          range: EditorSelection.range(from + 1, to + 1),
+          macroStep: {
+            type: "markdownCmd",
+            action: { kind: "wrapSelection", open: text, close: closer },
+          },
+          matched: true,
+        };
+      }
+      const prevChar = from > 0 ? state.sliceDoc(from - 1, from) : "";
+      const nextChar = state.sliceDoc(to, to + 1);
+      if (text === closer) {
+        if (prevChar === "\\") {
+          return { changes: { from, to, insert: text }, range: EditorSelection.cursor(from + 1), matched: false };
+        }
+        // Do not auto-close on 3rd+ consecutive backtick (``` code fence),
+        // while still allowing 2nd backtick to skip over the auto-closed pair.
+        const prevTwo = from >= 2 ? state.sliceDoc(from - 2, from) : "";
+        if (text === "`" && (prevTwo === "``" || (prevChar === "`" && nextChar !== "`"))) {
+          return { changes: { from, to, insert: text }, range: EditorSelection.cursor(from + 1), matched: false };
+        }
+        // Skip over matching closing quote/backtick
+        if (nextChar === closer) {
+          return {
+            changes: [],
+            range: EditorSelection.cursor(to + 1),
+            macroStep: { type: "editorCmd", command: "cursorCharRight" },
+            matched: true,
+          };
+        }
+        // Do not auto-close apostrophes or quotes right after a word character (e.g. don't)
+        if (/[\w]/.test(prevChar)) {
+          return { changes: { from, to, insert: text }, range: EditorSelection.cursor(from + 1), matched: false };
+        }
+      }
+      return {
+        changes: { from, to, insert: text + closer },
+        range: EditorSelection.cursor(from + 1),
+        macroSteps: [
+          { type: "insertText", text: text + closer },
+          { type: "editorCmd", command: "cursorCharLeft" },
+        ],
+        matched: true,
+      };
+    }
+    if (from === to && AUTO_CLOSE_CLOSERS.has(text)) {
+      const nextChar = state.sliceDoc(to, to + 1);
+      if (nextChar === text) {
+        return {
+          changes: [],
+          range: EditorSelection.cursor(to + 1),
+          macroStep: { type: "editorCmd", command: "cursorCharRight" },
+          matched: true,
+        };
+      }
+    }
+    return { changes: { from, to, insert: text }, range: EditorSelection.cursor(from + 1), matched: false };
+  };
 
-const AUTO_CLOSE_CLOSERS = new Set(Object.values(AUTO_CLOSE_PAIRS));
-
-function buildAutoCloseBracketsExtension(onRecordStep) {
   return [
     EditorView.inputHandler.of((view, from, to, text) => {
-      if (view.state.readOnly || view.composing || text.length !== 1 || view.state.selection.ranges.length > 1) {
+      if (view.state.readOnly || view.composing || text.length !== 1) {
         return false;
       }
-      const closer = AUTO_CLOSE_PAIRS[text];
-      if (closer) {
-        if (from !== to) {
-          const selected = view.state.sliceDoc(from, to);
-          view.dispatch({
-            changes: { from, to, insert: text + selected + closer },
-            selection: { anchor: from + 1, head: to + 1 },
-            scrollIntoView: true,
-            annotations: autoCloseAnnotation.of(true),
-          });
-          if (typeof onRecordStep === "function") {
-            onRecordStep({
-              type: "markdownCmd",
-              action: { kind: "wrapSelection", open: text, close: closer },
-            });
-          }
-          return true;
-        }
-        const prevChar = from > 0 ? view.state.sliceDoc(from - 1, from) : "";
-        const nextChar = view.state.sliceDoc(to, to + 1);
-        if (text === closer) {
-          if (prevChar === "\\") {
-            return false;
-          }
-          // Do not auto-close on 3rd+ consecutive backtick (``` code fence),
-          // while still allowing 2nd backtick to skip over the auto-closed pair.
-          const prevTwo = from >= 2 ? view.state.sliceDoc(from - 2, from) : "";
-          if (text === "`" && (prevTwo === "``" || (prevChar === "`" && nextChar !== "`"))) {
-            return false;
-          }
-          // Skip over matching closing quote/backtick
-          if (nextChar === closer) {
-            view.dispatch({
-              selection: { anchor: to + 1 },
-              scrollIntoView: true,
-              annotations: autoCloseAnnotation.of(true),
-            });
-            if (typeof onRecordStep === "function") {
-              onRecordStep({ type: "editorCmd", command: "cursorCharRight" });
-            }
-            return true;
-          }
-          // Do not auto-close apostrophes or quotes right after a word character (e.g. don't)
-          if (/[\w]/.test(prevChar)) {
-            return false;
-          }
+      // Guard against CodeMirror's post-compositionend DOM flush passing the pre-conversion
+      // kana range (from != to) into inputHandler after view.composing flips false.
+      if (typeof isImeBlocked === "function" && isImeBlocked()) {
+        return false;
+      }
+      const mainSel = view.state.selection.main;
+      if (from !== mainSel.from || to !== mainSel.to) {
+        return false;
+      }
+      const ranges = view.state.selection.ranges;
+      if (ranges.length <= 1) {
+        const res = computeSingleRangeAutoClose(view.state, from, to, text);
+        if (!res.matched) {
+          return false;
         }
         view.dispatch({
-          changes: { from, to, insert: text + closer },
-          selection: { anchor: from + 1 },
+          changes: res.changes,
+          selection: res.range,
           scrollIntoView: true,
           annotations: autoCloseAnnotation.of(true),
         });
         if (typeof onRecordStep === "function") {
-          onRecordStep({ type: "insertText", text: text + closer });
-          onRecordStep({ type: "editorCmd", command: "cursorCharLeft" });
+          if (res.macroStep) {
+            onRecordStep(res.macroStep);
+          } else if (Array.isArray(res.macroSteps)) {
+            for (const step of res.macroSteps) {
+              onRecordStep(step);
+            }
+          }
         }
         return true;
       }
-      if (from === to && AUTO_CLOSE_CLOSERS.has(text)) {
-        const nextChar = view.state.sliceDoc(to, to + 1);
-        if (nextChar === text) {
-          view.dispatch({
-            selection: { anchor: to + 1 },
-            scrollIntoView: true,
-            annotations: autoCloseAnnotation.of(true),
-          });
-          if (typeof onRecordStep === "function") {
-            onRecordStep({ type: "editorCmd", command: "cursorCharRight" });
-          }
-          return true;
+      // Multi-cursor auto-close: apply to every range in a single changeByRange transaction.
+      let anyMatched = false;
+      const spec = view.state.changeByRange((range) => {
+        const res = computeSingleRangeAutoClose(view.state, range.from, range.to, text);
+        if (res.matched) {
+          anyMatched = true;
         }
+        return { changes: res.changes, range: res.range };
+      });
+      if (!anyMatched) {
+        return false;
       }
-      return false;
+      view.dispatch({
+        ...spec,
+        scrollIntoView: true,
+        annotations: autoCloseAnnotation.of(true),
+      });
+      return true;
     }),
     Prec.high(
       keymap.of([
         {
           key: "Backspace",
           run: (view) => {
-            if (view.state.readOnly || view.composing || view.state.selection.ranges.length > 1) {
+            if (view.state.readOnly || view.composing) {
               return false;
             }
-            const sel = view.state.selection.main;
-            if (!sel.empty || sel.from === 0) {
-              return false;
-            }
-            const prevChar = view.state.sliceDoc(sel.from - 1, sel.from);
-            const nextChar = view.state.sliceDoc(sel.from, sel.from + 1);
-            if (AUTO_CLOSE_PAIRS[prevChar] === nextChar) {
-              view.dispatch({
-                changes: { from: sel.from - 1, to: sel.from + 1, insert: "" },
-                selection: { anchor: sel.from - 1 },
-                scrollIntoView: true,
-                annotations: autoCloseAnnotation.of(true),
+            const ranges = view.state.selection.ranges;
+            let prevFrom = -2;
+            const allMatch =
+              ranges.length > 0 &&
+              ranges.every((sel) => {
+                if (!sel.empty || sel.from === 0 || sel.from - prevFrom < 2) {
+                  return false;
+                }
+                prevFrom = sel.from;
+                const prevChar = view.state.sliceDoc(sel.from - 1, sel.from);
+                const nextChar = view.state.sliceDoc(sel.from, sel.from + 1);
+                return AUTO_CLOSE_PAIRS[prevChar] === nextChar;
               });
-              if (typeof onRecordStep === "function") {
-                onRecordStep({ type: "editorCmd", command: "deleteCharForward" });
-                onRecordStep({ type: "editorCmd", command: "deleteCharBackward" });
-              }
-              return true;
+            if (!allMatch) {
+              return false;
             }
-            return false;
+            const spec = view.state.changeByRange((sel) => ({
+              changes: { from: sel.from - 1, to: sel.from + 1, insert: "" },
+              range: EditorSelection.cursor(sel.from - 1),
+            }));
+            view.dispatch({
+              ...spec,
+              scrollIntoView: true,
+              annotations: autoCloseAnnotation.of(true),
+            });
+            if (ranges.length === 1 && typeof onRecordStep === "function") {
+              onRecordStep({ type: "editorCmd", command: "deleteCharForward" });
+              onRecordStep({ type: "editorCmd", command: "deleteCharBackward" });
+            }
+            return true;
           },
         },
       ])
@@ -536,6 +589,7 @@ const cssVarHighlightStyle = HighlightStyle.define([
 ]);
 
 export {
+  AUTO_CLOSE_CLOSERS,
   AUTO_CLOSE_PAIRS,
   BODY_SYNC_DEBOUNCE_MS,
   CURSOR_POS_EMIT_DEBOUNCE_MS,
@@ -548,6 +602,7 @@ export {
   buildSearchQueryObject,
   clampUtf16Offset,
   computeEditorStats,
+  computeImeAutoCloseSpec,
   computeSearchStatus,
   cssVarHighlightStyle,
   filteredDefaultKeymap,

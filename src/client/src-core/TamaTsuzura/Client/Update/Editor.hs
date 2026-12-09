@@ -48,6 +48,7 @@ module TamaTsuzura.Client.Update.Editor
     , handleSetWritingGoalPreset
     , handleClearWritingGoal
     , handleExpandPreviewBlocks
+    , handlePrintCurrentDocument
     , handleToggleMacroRecording
     , handleStopMacroRecording
     , handlePlayActiveMacroOnce
@@ -94,6 +95,7 @@ import           TamaTsuzura.Client.EditorBridge
     ( EditorCommand(..)
     , EditorEvent(..)
     , EditorSearchParams(..)
+    , EditorStats(..)
     , PendingEditorBody(..)
     , parseWritingGoalInput
     , sanitizeWritingGoal
@@ -105,7 +107,8 @@ import           TamaTsuzura.Client.FileTransfer
     , ImportedFile(..)
     )
 import           TamaTsuzura.Client.I18n
-    ( MacroUiMessages(..)
+    ( EditorToolsMessages(..)
+    , MacroUiMessages(..)
     , PrefsSyncUiMessages(..)
     , ShortcutUiMessages(..)
     , UiMessages(..)
@@ -933,9 +936,8 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                         dispatch.runAction RequestImportDocument
                     AppCmdOpenBackupZipModal ->
                         dispatch.runAction OpenBackupZipModal
-                    AppCmdPrintDocument -> do
-                        modify (\ s -> s { mobilePane = PaneEditor })
-                        io_ (env.sendEditorCmd CmdPrintWindow)
+                    AppCmdPrintDocument ->
+                        dispatch.runAction PrintCurrentDocument
                     AppCmdToggleSearch -> do
                         modify (\ s -> s { mobilePane = PaneEditor })
                         dispatch.runAction (ToggleSearchPanel False)
@@ -1414,6 +1416,37 @@ handleExpandPreviewBlocks showAll =
                 then maxBound
                 else s.previewRenderLimit + defaultPreviewRenderLimit
         }
+
+-- | 'PrintCurrentDocument' アクションを処理する: 印刷ダイアログを起動する。
+-- プレビュー／分割表示中の 250 ブロック制限による無警告欠落を防ぐため、印刷前に
+-- 全ブロックへ自動展開・最新キャッシュ同期を行う。また長文の編集モード時は仮想ビューポートによる
+-- 省略可能性を通知案内する。
+handlePrintCurrentDocument :: ClientEnv -> Effect () () ClientState ClientAction
+handlePrintCurrentDocument env = do
+    st <- get
+    when (isJust st.selectedDocument) $ do
+        let isLongEditMode :: Bool
+            isLongEditMode =
+                (st.editorViewMode == ModeEdit || st.draft.format /= FormatMarkdown)
+                    && st.editorStats.lineCount > 200
+
+            shouldExpandAll :: Bool
+            shouldExpandAll =
+                st.draft.format == FormatMarkdown && st.editorViewMode /= ModeEdit
+        modify $ \ s ->
+            let baseState :: ClientState
+                baseState = s
+                    { mobilePane         = PaneEditor
+                    , toolbarMenuOpen    = False
+                    , previewRenderLimit = if shouldExpandAll then maxBound else s.previewRenderLimit
+                    , previewDebounceSeq = if shouldExpandAll then s.previewDebounceSeq + 1 else s.previewDebounceSeq
+                    }
+                syncedState :: ClientState
+                syncedState = if shouldExpandAll then syncPreviewCache baseState else baseState
+            in  if isLongEditMode
+                    then setAutoDismissNotice env.messages.editorToolsUi.noticePrintEditModeLongHint syncedState
+                    else syncedState
+        io_ (env.sendEditorCmd CmdPrintWindow)
 
 -- | 'ToggleMacroRecording' アクションを処理する: キーボードマクロ録画の開始 / 停止を切り替える
 handleToggleMacroRecording :: ClientEnv -> Effect () () ClientState ClientAction

@@ -39,6 +39,7 @@ import {
   mapKeyEventToEditorCommand,
 } from "./macro-engine.js";
 import {
+  AUTO_CLOSE_CLOSERS,
   AUTO_CLOSE_PAIRS,
   BODY_SYNC_DEBOUNCE_MS,
   autoCloseAnnotation,
@@ -50,6 +51,7 @@ import {
   buildSearchQueryObject,
   clampUtf16Offset,
   computeEditorStats,
+  computeImeAutoCloseSpec,
   computeSearchStatus,
   cssVarHighlightStyle,
   filteredDefaultKeymap,
@@ -127,6 +129,12 @@ class TamaTsuzuraEditorManager {
     this.macroLastComposedText = "";
     this.macroLastComposedAt = 0;
     this.macroReplaySession = null;
+    this.imeComposingActive = false;
+    this.imeSavedSelectionText = "";
+    this.imeSavedWasSingleRange = false;
+    this.pendingImeAutoClose = null;
+    this.imeAutoCloseTimer = null;
+    this.imeInputGuardUntil = 0;
 
     this.handleGlobalKeyDown = this.handleGlobalKeyDown.bind(this);
     this.handleGlobalMouseDown = this.handleGlobalMouseDown.bind(this);
@@ -250,14 +258,14 @@ class TamaTsuzuraEditorManager {
       return;
     }
     const onCompositionStart = () => {
-      this.beginMacroCompositionTracking(this.view);
+      this.beginImeComposition(this.view);
     };
     const onCompositionEnd = (event) => {
       if (this.pendingCompositionSync && !this.isApplyingRemote && this.view) {
         this.pendingCompositionSync = false;
         this.scheduleBodySync(this.view.state);
       }
-      this.recordMacroCompositionCommit(event, this.view);
+      this.finishImeComposition(event, this.view);
     };
     editContext.addEventListener("compositionstart", onCompositionStart);
     editContext.addEventListener("compositionend", onCompositionEnd);
@@ -271,6 +279,174 @@ class TamaTsuzuraEditorManager {
     if (typeof this.cleanupEditContext === "function") {
       this.cleanupEditContext();
       this.cleanupEditContext = null;
+    }
+  }
+
+  clearImeAutoCloseTimer() {
+    if (this.imeAutoCloseTimer !== null) {
+      clearTimeout(this.imeAutoCloseTimer);
+      this.imeAutoCloseTimer = null;
+    }
+  }
+
+  flushPendingImeMacroFallback() {
+    const pending = this.pendingImeAutoClose;
+    this.pendingImeAutoClose = null;
+    this.clearImeAutoCloseTimer();
+    if (pending && pending.shouldRecordMacro) {
+      this.recordMacroCommittedText(pending.committed);
+    }
+  }
+
+  isImeAutoCloseInputGuarded() {
+    return this.imeComposingActive || (this.imeInputGuardUntil > 0 && Date.now() < this.imeInputGuardUntil);
+  }
+
+  resetImeAutoCloseState({ flushMacroFallback = false } = {}) {
+    if (flushMacroFallback) {
+      this.flushPendingImeMacroFallback();
+    } else {
+      this.clearImeAutoCloseTimer();
+      this.pendingImeAutoClose = null;
+    }
+    this.imeComposingActive = false;
+    this.imeSavedSelectionText = "";
+    this.imeSavedWasSingleRange = false;
+    this.imeInputGuardUntil = 0;
+  }
+
+  beginImeComposition(view) {
+    const targetView = view || this.view;
+    this.flushPendingImeMacroFallback();
+    this.imeComposingActive = true;
+    if (targetView && targetView.state && !targetView.state.readOnly) {
+      const ranges = targetView.state.selection.ranges;
+      if (ranges.length === 1 && !ranges[0].empty) {
+        this.imeSavedWasSingleRange = true;
+        this.imeSavedSelectionText = targetView.state.sliceDoc(ranges[0].from, ranges[0].to);
+      } else {
+        this.imeSavedWasSingleRange = ranges.length === 1;
+        this.imeSavedSelectionText = "";
+      }
+    } else {
+      this.imeSavedWasSingleRange = false;
+      this.imeSavedSelectionText = "";
+    }
+    this.beginMacroCompositionTracking(targetView);
+  }
+
+  tryApplyPendingImeAutoClose(view, fromUpdateListener) {
+    const pending = this.pendingImeAutoClose;
+    if (!pending) {
+      return false;
+    }
+    if (Date.now() > pending.expiresAt) {
+      this.pendingImeAutoClose = null;
+      if (pending.shouldRecordMacro) {
+        this.recordMacroCommittedText(pending.committed);
+      }
+      return false;
+    }
+    const targetView = view || this.view;
+    if (!targetView || !targetView.state || targetView.state.readOnly || targetView.composing) {
+      return false;
+    }
+    if (targetView.state.selection.ranges.length !== 1) {
+      this.pendingImeAutoClose = null;
+      if (pending.shouldRecordMacro) {
+        this.recordMacroCommittedText(pending.committed);
+      }
+      return false;
+    }
+    const sel = targetView.state.selection.main;
+    if (!sel.empty || sel.from < 1) {
+      if (fromUpdateListener) {
+        this.pendingImeAutoClose = null;
+        if (pending.shouldRecordMacro) {
+          this.recordMacroCommittedText(pending.committed);
+        }
+      }
+      return false;
+    }
+    const charBefore = targetView.state.sliceDoc(sel.from - 1, sel.from);
+    if (charBefore !== pending.committed) {
+      // Wait for CodeMirror's delayed observer.flush() transaction to land the committed character.
+      return false;
+    }
+    this.pendingImeAutoClose = null;
+    this.clearImeAutoCloseTimer();
+    const charAfter = targetView.state.sliceDoc(sel.from, sel.from + 1);
+    const spec = computeImeAutoCloseSpec({
+      committed: pending.committed,
+      savedSelectionText: pending.savedText,
+      charBefore,
+      charAfter,
+      cursorPos: sel.from,
+    });
+    if (!spec) {
+      if (pending.shouldRecordMacro) {
+        this.recordMacroCommittedText(pending.committed);
+      }
+      return false;
+    }
+    // Suppress duplicate macro capture from any delayed post-compositionend input.type flush.
+    if (pending.shouldRecordMacro) {
+      this.macroLastComposedText = pending.committed;
+      this.macroLastComposedAt = Date.now();
+    }
+    targetView.dispatch({
+      changes: spec.changes,
+      selection: spec.selection,
+      scrollIntoView: true,
+      annotations: autoCloseAnnotation.of(true),
+    });
+    if (pending.shouldRecordMacro && Array.isArray(spec.macroSteps)) {
+      for (const step of spec.macroSteps) {
+        this.recordMacroStep(step);
+      }
+    }
+    return true;
+  }
+
+  finishImeComposition(event, view) {
+    const targetView = view || this.view;
+    this.imeComposingActive = false;
+    this.imeInputGuardUntil = Date.now() + 80;
+    const savedText = this.imeSavedWasSingleRange ? this.imeSavedSelectionText : "";
+    this.imeSavedSelectionText = "";
+    this.imeSavedWasSingleRange = false;
+    const committed = this.extractComposedCommitText(event, targetView);
+    const shouldRecordMacro = Boolean(
+      this.macroRecording && !this.isApplyingRemote && !this.macroReplaySession
+    );
+    if (
+      targetView &&
+      targetView.state &&
+      !targetView.state.readOnly &&
+      committed.length === 1 &&
+      (AUTO_CLOSE_PAIRS[committed] || AUTO_CLOSE_CLOSERS.has(committed))
+    ) {
+      this.pendingImeAutoClose = {
+        committed,
+        savedText,
+        shouldRecordMacro,
+        expiresAt: Date.now() + 200,
+      };
+      this.tryApplyPendingImeAutoClose(targetView, false);
+      if (this.pendingImeAutoClose) {
+        // Desktop compositionend runs before CodeMirror's internal compositionend clears view.composing;
+        // schedule a 0ms tick so commits without a follow-up docChanged (e.g. "[" -> "「" -> Enter)
+        // still apply auto-closing/selection-wrap right after view.composing flips false.
+        this.clearImeAutoCloseTimer();
+        this.imeAutoCloseTimer = setTimeout(() => {
+          this.imeAutoCloseTimer = null;
+          this.tryApplyPendingImeAutoClose(this.view, false);
+        }, 0);
+      }
+      return;
+    }
+    if (shouldRecordMacro) {
+      this.recordMacroCommittedText(committed);
     }
   }
 
@@ -470,6 +646,14 @@ class TamaTsuzuraEditorManager {
         }
         return;
       }
+      if (update.docChanged && self.pendingImeAutoClose && !update.view.composing) {
+        const isAutoCloseOnly =
+          update.transactions.length > 0 &&
+          update.transactions.every((tr) => Boolean(tr.annotation(autoCloseAnnotation)));
+        if (!isAutoCloseOnly) {
+          self.tryApplyPendingImeAutoClose(update.view, true);
+        }
+      }
       if (self.macroRecording && !self.macroReplaySession && update.docChanged) {
         let hasComposeTx = false;
         for (const tr of update.transactions) {
@@ -606,7 +790,7 @@ class TamaTsuzuraEditorManager {
 
     const compositionHandlers = EditorView.domEventHandlers({
       compositionstart: (_event, view) => {
-        self.beginMacroCompositionTracking(view);
+        self.beginImeComposition(view);
         return false;
       },
       compositionend: (event, view) => {
@@ -617,10 +801,11 @@ class TamaTsuzuraEditorManager {
           self.scheduleBodySync(view.state);
           self.scheduleCursorPositionEmit();
         }
-        self.recordMacroCompositionCommit(event, view);
+        self.finishImeComposition(event, view);
         return false;
       },
       blur: () => {
+        self.resetImeAutoCloseState({ flushMacroFallback: true });
         if (!self.isApplyingRemote) {
           self.flushPendingBodySync();
           if (self.hasUserPositionDirty) {
@@ -637,7 +822,10 @@ class TamaTsuzuraEditorManager {
       this.lineNumbersCompartment.of(this.showLineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : []),
       highlightSpecialChars(),
       macroKeyObserver,
-      buildAutoCloseBracketsExtension((step) => self.recordMacroStep(step)),
+      buildAutoCloseBracketsExtension(
+        (step) => self.recordMacroStep(step),
+        () => self.isImeAutoCloseInputGuarded()
+      ),
       history(),
       drawSelection(),
       dropCursor(),
@@ -847,6 +1035,7 @@ class TamaTsuzuraEditorManager {
     this.cancelPendingTypewriter();
     this.clearPendingSearchDebounce();
     this.pendingCompositionSync = false;
+    this.resetImeAutoCloseState({ flushMacroFallback: true });
     this.detachScrollListeners();
     this.detachEditContextCompositionListener();
     if (this.view) {
@@ -869,6 +1058,7 @@ class TamaTsuzuraEditorManager {
     this.pendingFocus = false;
     this.preservedMountState = null;
     this.pendingCompositionSync = false;
+    this.resetImeAutoCloseState();
     this.hasUserPositionDirty = false;
     this.lastEmittedCursorKey = null;
     this.currentDocId = null;
@@ -983,6 +1173,7 @@ class TamaTsuzuraEditorManager {
       this.cancelPendingFocusRetry();
       this.cancelPendingTypewriter();
       this.pendingCompositionSync = false;
+      this.resetImeAutoCloseState();
       const probe = EditorState.create({ doc: payload.body || "" });
       const initialSelection = buildInitialSelection(probe.doc, payload);
       const nextState = EditorState.create({
@@ -1065,6 +1256,7 @@ class TamaTsuzuraEditorManager {
       if (shouldReplaceBody) {
         this.clearBodySyncTimer();
         this.pendingCompositionSync = false;
+        this.resetImeAutoCloseState();
         const nextBody = payload.body || "";
         const minimalChange = computeMinimalDocChange(currentText, nextBody);
         if (minimalChange) {

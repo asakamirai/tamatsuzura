@@ -232,8 +232,10 @@ insertOrUpdateTocWithDepth maxDepth body =
         allHeadings :: [(Int, Text, Text)]
         allHeadings = assignAllSlugs Set.empty (extractAllHeadings Nothing cleanedLines)
 
+        -- 空タイトル見出し (@#@ 等) もプレビューパーサ ('Markdown.parseAtxHeading') と同じく
+        -- スラグ集合を消費させて後続見出しの連番ズレを防ぎ、TOC 出力行からは除外する。
         headings :: [(Int, Text, Text)]
-        headings = filter (\ (lvl, _, _) -> lvl <= clampedMax) allHeadings
+        headings = filter (\ (lvl, ttl, _) -> lvl <= clampedMax && not (Txt.null ttl)) allHeadings
     in  if null headings
             then Left "no_headings"
             else
@@ -386,7 +388,12 @@ insertOrUpdateTocWithDepth maxDepth body =
                             level = Txt.length hashes
                             title :: Text
                             title = stripClosingHashes (Txt.strip afterHashes)
-                        in  if level >= 1 && level <= 6 && hasLeadingHorizontalSpace afterHashes && not (Txt.null title)
+                            isAtxHeading :: Bool
+                            isAtxHeading =
+                                level >= 1
+                                    && level <= 6
+                                    && (Txt.null afterHashes || hasLeadingHorizontalSpace afterHashes)
+                        in  if isAtxHeading
                                 then (level, title) : extractAllHeadings Nothing rest
                                 else extractAllHeadings Nothing rest
 

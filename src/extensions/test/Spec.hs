@@ -352,6 +352,30 @@ spec = do
             insertOrUpdateToc bracketHeadingInput `shouldBe` Right bracketHeadingExpected
             (insertOrUpdateToc bracketHeadingInput >>= insertOrUpdateToc) `shouldBe` Right bracketHeadingExpected
 
+        it "M63 Phase 1: aligns empty heading slug consumption with Markdown preview parser" $ do
+            let emptyThenSection :: DocumentBody
+                emptyThenSection = DocumentBody (Txt.unlines
+                    [ "#"
+                    , "##   "
+                    , "# ###"
+                    , "> #"
+                    , "# section"
+                    ])
+                expected :: DocumentBody
+                expected = DocumentBody (Txt.unlines
+                    [ "<!-- TOC -->"
+                    , "- [section](#tt-md-h-section-4)"
+                    , "<!-- /TOC -->"
+                    , ""
+                    , "#"
+                    , "##   "
+                    , "# ###"
+                    , "> #"
+                    , "# section"
+                    ])
+            insertOrUpdateToc emptyThenSection `shouldBe` Right expected
+            insertOrUpdateToc (DocumentBody "#\n##   \n") `shouldBe` Left "no_headings"
+
         it "formatMarkdownBody and insertOrUpdateToc satisfy idempotency properties" $
             property $ \ str ->
                 let body :: DocumentBody

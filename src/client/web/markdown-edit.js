@@ -210,6 +210,52 @@ export function computeToggleInlineFormat(sliceText, relFrom, relTo, kind, baseO
   }
 
   // Non-empty selection: 3) Wrap with markers
+  // Kakuyomu bouten (《《...》》) does not allow line breaks inside a single span
+  // (Common.Ruby.matchBoutenAt rejects spans containing newlines), so multi-line
+  // selections are toggled per non-empty line while preserving leading/trailing whitespace.
+  if (kind === "bouten" && selected.includes("\n")) {
+    const lineWsRe = /^([ \t\u3000]*)([\s\S]*?)([ \t\u3000]*)$/;
+    const isLineBoutenWrapped = (core) => {
+      if (core.startsWith(open) && core.endsWith(close) && core.length >= open.length + close.length) {
+        const inner = core.slice(open.length, core.length - close.length);
+        return !inner.includes(open) && !inner.includes(close);
+      }
+      return false;
+    };
+    const rawLines = selected.split("\n");
+    const nonEmptyCores = [];
+    for (const ln of rawLines) {
+      const m = lineWsRe.exec(ln);
+      if (m && m[2].length > 0) {
+        nonEmptyCores.push(m[2]);
+      }
+    }
+    if (nonEmptyCores.length === 0) {
+      return null;
+    }
+    const allWrapped = nonEmptyCores.every(isLineBoutenWrapped);
+    const rebuilt = rawLines
+      .map((ln) => {
+        const m = lineWsRe.exec(ln);
+        if (!m || m[2].length === 0) {
+          return ln;
+        }
+        const transformed = allWrapped
+          ? m[2].slice(open.length, m[2].length - close.length)
+          : isLineBoutenWrapped(m[2])
+            ? m[2]
+            : open + m[2] + close;
+        return m[1] + transformed + m[3];
+      })
+      .join("\n");
+    return {
+      changes: [
+        { from: baseOffset + from, to: baseOffset + to, insert: rebuilt },
+      ],
+      selection: mkSelection(baseOffset + from, baseOffset + from + rebuilt.length),
+    };
+  }
+
   const trimSpacesForMarker =
     kind === "bold" || kind === "italic" || kind === "strikethrough";
   if (trimSpacesForMarker) {
@@ -566,8 +612,31 @@ export function computeInsertLink(sliceText, relFrom, relTo, baseOffset = 0) {
   };
 }
 
+// Mirrors TamaTsuzura.Common.Ruby.maxRubyBaseLength so inserted ruby spans are always valid.
+const MAX_RUBY_BASE_CODEPOINTS = 64;
+
+function clampByCodePoints(str, maxCodePoints) {
+  let count = 0;
+  let utf16Idx = 0;
+  while (utf16Idx < str.length && count < maxCodePoints) {
+    const code = str.charCodeAt(utf16Idx);
+    const next = utf16Idx + 1 < str.length ? str.charCodeAt(utf16Idx + 1) : 0;
+    const isSurrogatePair = code >= 0xd800 && code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff;
+    utf16Idx += isSurrogatePair ? 2 : 1;
+    count += 1;
+  }
+  return {
+    head: str.slice(0, utf16Idx),
+    tail: str.slice(utf16Idx),
+  };
+}
+
 /**
  * Insert Aozora/novel ruby markup around the selection or caret.
+ * Ruby base text cannot contain newlines or exceed 64 code points (Common.Ruby invariant):
+ * when a multi-line or overly long selection is passed, only the valid leading segment on
+ * the first line is wrapped and the remaining text is preserved verbatim after the closing
+ * bracket so no user text is ever lost.
  */
 export function computeInsertRuby(
   sliceText,
@@ -581,15 +650,157 @@ export function computeInsertRuby(
   const from = Math.min(relFrom, relTo);
   const to = Math.max(relFrom, relTo);
   const selected = sliceText.slice(from, to);
-  const insert = opener + selected + readOpen + readClose;
+
+  // Split at the first newline so ruby never spans across lines.
+  let lineCandidate = selected;
+  let afterLine = "";
+  const nlIdx = selected.search(/[\r\n]/);
+  if (nlIdx >= 0) {
+    lineCandidate = selected.slice(0, nlIdx);
+    afterLine = selected.slice(nlIdx);
+  }
+  const { head: safeBase, tail: clampedTail } = clampByCodePoints(lineCandidate, MAX_RUBY_BASE_CODEPOINTS);
+  const trailing = clampedTail + afterLine;
+  const insert = opener + safeBase + readOpen + readClose + trailing;
   const caret =
-    selected.length > 0
-      ? baseOffset + from + opener.length + selected.length + readOpen.length
+    safeBase.length > 0
+      ? baseOffset + from + opener.length + safeBase.length + readOpen.length
       : baseOffset + from + opener.length;
   return {
     changes: [{ from: baseOffset + from, to: baseOffset + to, insert }],
     selection: { anchor: caret, head: caret },
   };
+}
+
+/**
+ * Compute line-level Markdown block changes across an arbitrary deduplicated ascending list
+ * of target lines ({ lineNumber, from, text }), supporting multi-cursor selections without
+ * splitting toggle state or breaking sequential ordered list numbering across contiguous lines.
+ *
+ * modeSpec:
+ *   - { kind: "heading", level: 0..6 }
+ *   - { kind: "list", format: "bullet" | "ordered" | "checklist" }
+ *   - { kind: "blockquote" }
+ */
+export function computeLineBlockEditForLineList(targetLines, modeSpec) {
+  if (!Array.isArray(targetLines) || targetLines.length === 0 || !modeSpec) {
+    return [];
+  }
+  if (modeSpec.kind === "heading") {
+    const level = modeSpec.level;
+    if (!Number.isInteger(level) || level < 0 || level > 6) {
+      return [];
+    }
+    const parsed = targetLines.map((line) => {
+      const match = /^([ \t]*)(#{1,6}(?:[ \t]+|$))?(.*)$/.exec(line.text);
+      const indent = match ? match[1] : "";
+      const marker = match && match[2] ? match[2] : "";
+      const existingLevel = marker ? marker.trim().length : 0;
+      return { line, indent, marker, existingLevel };
+    });
+    const allSameTarget = level > 0 && parsed.every((p) => p.existingLevel === level);
+    const targetPrefix = level === 0 || allSameTarget ? "" : "#".repeat(level) + " ";
+    const changes = [];
+    for (const item of parsed) {
+      const editFrom = item.line.from + item.indent.length;
+      const editTo = editFrom + item.marker.length;
+      if (item.marker !== targetPrefix) {
+        changes.push({ from: editFrom, to: editTo, insert: targetPrefix });
+      }
+    }
+    return changes;
+  }
+
+  if (modeSpec.kind === "list") {
+    const format = modeSpec.format;
+    if (format !== "bullet" && format !== "ordered" && format !== "checklist") {
+      return [];
+    }
+    const items = targetLines.map((line) => ({ line, parsed: parseListLine(line.text) }));
+    const nonEmptyItems = items.filter((item) => item.line.text.trim().length > 0);
+    const checkItems = nonEmptyItems.length > 0 ? nonEmptyItems : items;
+    const allSameKind = checkItems.length > 0 && checkItems.every((item) => item.parsed.kind === format);
+    const multiLine = items.length > 1;
+    const changes = [];
+    let orderNumber = 1;
+    let prevNumberedLine = null;
+    for (const item of items) {
+      if (multiLine && item.line.text.trim().length === 0) {
+        prevNumberedLine = null;
+        continue;
+      }
+      const editFrom = item.line.from + item.parsed.indent.length;
+      const editTo = editFrom + item.parsed.marker.length;
+      let replacement = "";
+      if (!allSameKind) {
+        if (format === "bullet") {
+          replacement = "- ";
+        } else if (format === "checklist") {
+          replacement = item.parsed.kind === "checklist" ? item.parsed.marker : "- [ ] ";
+        } else {
+          if (prevNumberedLine === null || item.line.lineNumber !== prevNumberedLine + 1) {
+            orderNumber = 1;
+          }
+          replacement = `${orderNumber}. `;
+          orderNumber += 1;
+          prevNumberedLine = item.line.lineNumber;
+        }
+      }
+      if (item.parsed.marker !== replacement) {
+        changes.push({ from: editFrom, to: editTo, insert: replacement });
+      }
+    }
+    return changes;
+  }
+
+  if (modeSpec.kind === "blockquote") {
+    const items = targetLines.map((line) => {
+      const match = /^([ \t]*)(>[ \t]?)(.*)$/.exec(line.text);
+      if (match) {
+        return { line, indent: match[1], marker: match[2], quoted: true };
+      }
+      const wsMatch = /^([ \t]*)/.exec(line.text);
+      return { line, indent: wsMatch ? wsMatch[1] : "", marker: "", quoted: false };
+    });
+    const nonEmptyItems = items.filter((item) => item.line.text.trim().length > 0);
+    const checkItems = nonEmptyItems.length > 0 ? nonEmptyItems : items;
+    const allQuoted = checkItems.length > 0 && checkItems.every((item) => item.quoted);
+    const multiLine = items.length > 1;
+    const changes = [];
+    for (const item of items) {
+      if (multiLine && item.line.text.trim().length === 0) {
+        continue;
+      }
+      const editFrom = item.line.from + item.indent.length;
+      const editTo = editFrom + item.marker.length;
+      const replacement = allQuoted ? "" : "> ";
+      if (item.marker !== replacement) {
+        changes.push({ from: editFrom, to: editTo, insert: replacement });
+      }
+    }
+    return changes;
+  }
+
+  return [];
+}
+
+/**
+ * Map multi-cursor selection ranges across line-prefix edits while keeping a non-empty
+ * selection whose trailing boundary sits at the start of the next line (line.from === r.to)
+ * from pulling in prefixes inserted at that next line (assoc = -1 at the trailing endpoint).
+ */
+export function mapRangesAfterLinePrefixChanges(ranges, isLineStartPos, mapPos) {
+  return ranges.map((r) => {
+    const from = Math.min(r.anchor, r.head);
+    const to = Math.max(r.anchor, r.head);
+    const endsAtLineStart = to > from && isLineStartPos(to);
+    const anchorAssoc = endsAtLineStart && r.anchor === to ? -1 : 1;
+    const headAssoc = endsAtLineStart && r.head === to ? -1 : 1;
+    return {
+      anchor: mapPos(r.anchor, anchorAssoc),
+      head: mapPos(r.head, headAssoc),
+    };
+  });
 }
 
 /**

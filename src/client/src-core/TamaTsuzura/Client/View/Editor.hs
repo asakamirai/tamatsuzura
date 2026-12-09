@@ -589,6 +589,12 @@ viewEditorToolbar msgs state doc
                                 , HE.onClick OpenExportModal
                                 ]
                                 [ text (ms msgs.actionExportConverted) ]
+                          , H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                                , HE.onClick PrintCurrentDocument
+                                ]
+                                [ text (ms msgs.editorToolsUi.actionPrintDocument) ]
                           ]
                             <> ( if not readOnly
                                     then
@@ -1578,6 +1584,10 @@ viewEditorStatusBar msgs state readOnly =
                         [ H.span_ [ HP.class_ "tt-label-full" ] [ text (ms (msgs.statsCursorPrefix <> " ")) ]
                         , text (ms cursorCoordText)
                         ]
+                   ]
+                <> [ H.span_ [ HP.class_ "tt-status-metric tt-status-multicursor" ]
+                        [ text (ms (showInt stats.selectionCount <> statsUi.statsMultiCursorUnit)) ]
+                   | stats.selectionCount > 1
                    ]
                 <> draftSyncIndicator
             )

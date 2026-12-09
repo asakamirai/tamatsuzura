@@ -632,8 +632,18 @@ splitTableRow line =
         withoutLeading = fromMaybe trimmed (Txt.stripPrefix "|" trimmed)
 
         withoutTrailing :: Text
-        withoutTrailing = fromMaybe withoutLeading (Txt.stripSuffix "|" withoutLeading)
+        withoutTrailing = stripUnescapedTrailingPipe withoutLeading
     in  map Txt.strip (splitUnescapedPipe withoutTrailing)
+  where
+    -- 末尾の @|@ が直前の奇数個バックスラッシュでエスケープ (@\|@, @\\\|@ 等) されている場合は
+    -- セル末尾文字として保持し、未エスケープの閉じパイプのみを除去する。
+    stripUnescapedTrailingPipe :: Text -> Text
+    stripUnescapedTrailingPipe txt = case Txt.stripSuffix "|" txt of
+        Nothing -> txt
+        Just beforePipe ->
+            let backslashCount :: Int
+                backslashCount = Txt.length (Txt.takeWhileEnd (== '\\') beforePipe)
+            in  if odd backslashCount then txt else beforePipe
 
 -- | O(n) で未エスケープかつコードスパン・@{親文字|ルビ}@ 外の @|@ によりテーブル行を分割する。
 -- バッククォートで囲まれたインラインコード内および有効な @{親文字|ルビ}@ 内の @|@ はセル区切りとして扱わない。
@@ -1070,18 +1080,32 @@ consumeHtmlCommentBlockCount True line rest
     | otherwise =
         let afterOpen :: Text
             afterOpen = Txt.drop 4 (Txt.stripStart line)
-        in  if Txt.isInfixOf "-->" afterOpen
-                then Just (1, rest)
+
+            (_, closeAndAfter) = Txt.breakOn "-->" afterOpen
+        in  if not (Txt.null closeAndAfter)
+                then
+                    let trailing :: Text
+                        trailing = Txt.drop 3 closeAndAfter
+                    in  if Txt.null (Txt.strip trailing)
+                            then Just (1, rest)
+                            else Just (0, trailing : rest)
                 else findAfterCommentEnd (1 :: Int) rest
   where
     findAfterCommentEnd :: Int -> [Text] -> Maybe (Int, [Text])
     findAfterCommentEnd _ [] = Nothing
-    findAfterCommentEnd n (l : ls)
-        | Txt.isInfixOf "-->" l = Just (n + 1, ls)
-        | otherwise =
-            let nextN :: Int
-                nextN = n + 1
-            in  nextN `seq` findAfterCommentEnd nextN ls
+    findAfterCommentEnd n (l : ls) =
+        let (_, closeAndAfter) = Txt.breakOn "-->" l
+        in  if not (Txt.null closeAndAfter)
+                then
+                    let trailing :: Text
+                        trailing = Txt.drop 3 closeAndAfter
+                    in  if Txt.null (Txt.strip trailing)
+                            then Just (n + 1, ls)
+                            else Just (n, trailing : ls)
+                else
+                    let nextN :: Int
+                        nextN = n + 1
+                    in  nextN `seq` findAfterCommentEnd nextN ls
 
 parseParagraphInlines :: [Text] -> [MarkdownInline]
 parseParagraphInlines [] = []

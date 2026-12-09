@@ -1,13 +1,15 @@
 // JSON command router invoked by the Haskell Wasm MVU client via JSFFI.
 
+import { EditorSelection } from "@codemirror/state";
 import { EditorView, highlightActiveLineGutter, lineNumbers } from "@codemirror/view";
-import { indentLess, indentMore, redo, undo } from "@codemirror/commands";
+import { indentLess, indentMore, isolateHistory, redo, undo } from "@codemirror/commands";
 import { foldAll, unfoldAll } from "@codemirror/language";
 import { findNext, findPrevious, replaceAll, replaceNext } from "@codemirror/search";
 import {
   computeSetHeadingLevel,
   computeToggleBlockquote,
   computeToggleListFormat,
+  mapRangesAfterLinePrefixChanges,
 } from "../markdown-edit.js";
 import { buildInvisiblesExt } from "./extensions.js";
 
@@ -232,31 +234,51 @@ export const commandDispatchMethods = {
           const suffix = typeof cmd.suffix === "string" ? cmd.suffix : "";
           const isLinePrefix = Boolean(cmd.isLinePrefix);
           const state = this.view.state;
-          const sel = state.selection.main;
+          const ranges = state.selection.ranges;
           if (isLinePrefix) {
-            const startLine = state.doc.lineAt(sel.from).number;
-            const endPos = sel.to > sel.from && state.doc.lineAt(sel.to).from === sel.to ? sel.to - 1 : sel.to;
-            const endLine = state.doc.lineAt(endPos).number;
-            const changes = [];
-            for (let ln = startLine; ln <= endLine; ln += 1) {
-              const line = state.doc.line(ln);
-              changes.push({ from: line.from, to: line.from, insert: prefix });
+            const lineNums = new Set();
+            for (const sel of ranges) {
+              const startLine = state.doc.lineAt(sel.from).number;
+              const endPos =
+                sel.to > sel.from && state.doc.lineAt(sel.to).from === sel.to ? sel.to - 1 : sel.to;
+              const endLine = state.doc.lineAt(endPos).number;
+              for (let ln = startLine; ln <= endLine; ln += 1) {
+                lineNums.add(ln);
+              }
             }
-            const addedTotal = prefix.length * (endLine - startLine + 1);
+            const sortedLines = Array.from(lineNums).sort((a, b) => a - b);
+            const changes = sortedLines.map((ln) => {
+              const line = state.doc.line(ln);
+              return { from: line.from, to: line.from, insert: prefix };
+            });
+            const changeSet = state.changes(changes);
+            const mapped = mapRangesAfterLinePrefixChanges(
+              ranges,
+              (pos) => state.doc.lineAt(pos).from === pos,
+              (pos, assoc) => changeSet.mapPos(pos, assoc)
+            );
+            const nextRanges = mapped.map((m) => EditorSelection.range(m.anchor, m.head));
             this.view.dispatch({
-              changes,
-              selection: { anchor: sel.from + prefix.length, head: sel.to + addedTotal },
+              changes: changeSet,
+              selection: EditorSelection.create(nextRanges, state.selection.mainIndex),
               scrollIntoView: true,
+              annotations: isolateHistory.of("full"),
             });
           } else {
-            const selectedText = state.sliceDoc(sel.from, sel.to);
-            const insertText = prefix + selectedText + suffix;
-            const cursorStart = sel.from + prefix.length;
-            const cursorEnd = cursorStart + selectedText.length;
+            const spec = state.changeByRange((sel) => {
+              const selectedText = state.sliceDoc(sel.from, sel.to);
+              const insertText = prefix + selectedText + suffix;
+              const cursorStart = sel.from + prefix.length;
+              const cursorEnd = cursorStart + selectedText.length;
+              return {
+                changes: { from: sel.from, to: sel.to, insert: insertText },
+                range: EditorSelection.range(cursorStart, cursorEnd),
+              };
+            });
             this.view.dispatch({
-              changes: { from: sel.from, to: sel.to, insert: insertText },
-              selection: { anchor: cursorStart, head: cursorEnd },
+              ...spec,
               scrollIntoView: true,
+              annotations: isolateHistory.of("full"),
             });
           }
           this.recordMacroStep({

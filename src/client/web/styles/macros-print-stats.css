@@ -612,7 +612,7 @@
   .tt-history-panel,
   .tt-ext-panel,
   .tt-modal-backdrop,
-  .tt-truncate-bar,
+  .tt-truncate-actions,
   .tt-md-code-copy-btn,
   .tt-md-code-header-nolang,
   .tt-stats-popover-layer,
@@ -648,6 +648,18 @@
     padding: 0 !important;
     margin: 0 !important;
     border: none !important;
+  }
+
+  /* Keep truncation warning visible if user triggers browser Ctrl+P without expanding all blocks */
+  .tt-truncate-bar {
+    display: block !important;
+    margin-top: 1rem !important;
+    padding: 0.5rem 0.75rem !important;
+    border: 1px dashed #334155 !important;
+    background: #ffffff !important;
+    color: #111111 !important;
+    font-size: 0.85rem !important;
+    break-inside: avoid;
   }
 
   /* In Split mode, print the rendered Markdown preview once instead of duplicating raw + preview */
@@ -824,7 +836,8 @@
   outline-offset: 1px;
 }
 
-.tt-status-selection {
+.tt-status-selection,
+.tt-status-multicursor {
   color: var(--tt-primary-text);
   font-weight: 600;
 }

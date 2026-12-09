@@ -64,7 +64,7 @@ export const macroRunnerMethods = {
     this.macroComposeSuffixLen = -1;
   },
 
-  recordMacroCompositionCommit(event, view) {
+  extractComposedCommitText(event, view) {
     const rawData = event && typeof event.data === "string" ? event.data : "";
     let committed = rawData;
     let resolvedFromSpan = false;
@@ -88,12 +88,21 @@ export const macroRunnerMethods = {
       committed = this.macroPendingComposedText;
     }
     this.resetMacroCompositionTracking();
+    return committed;
+  },
+
+  recordMacroCommittedText(committed) {
     if (!committed || !this.macroRecording || this.isApplyingRemote || this.macroReplaySession) {
       return;
     }
     this.macroLastComposedText = committed;
     this.macroLastComposedAt = Date.now();
     this.recordMacroStep({ type: "insertText", text: committed });
+  },
+
+  recordMacroCompositionCommit(event, view) {
+    const committed = this.extractComposedCommitText(event, view);
+    this.recordMacroCommittedText(committed);
   },
 
   recordMacroStep(rawStep) {
@@ -155,6 +164,9 @@ export const macroRunnerMethods = {
       });
       return;
     }
+    if (typeof this.flushPendingImeMacroFallback === "function") {
+      this.flushPendingImeMacroFallback();
+    }
     const recId = this.macroRecordingId;
     const slotId = this.macroRecordingSlotId || QUICK_SLOT_ID;
     const steps = this.macroRecordedSteps.slice();
@@ -183,6 +195,9 @@ export const macroRunnerMethods = {
   cancelMacroRecording() {
     const wasRecording = this.macroRecording;
     const recId = this.macroRecordingId;
+    if (typeof this.resetImeAutoCloseState === "function") {
+      this.resetImeAutoCloseState({ flushMacroFallback: false });
+    }
     this.macroRecording = false;
     this.macroRecordedSteps = [];
     this.macroRecordingTruncated = false;

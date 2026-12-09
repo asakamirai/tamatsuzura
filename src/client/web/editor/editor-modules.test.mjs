@@ -20,6 +20,7 @@ const EDITOR_FILES = [
 const GUARDED_SYMBOLS = [
   "Annotation",
   "Compartment",
+  "EditorSelection",
   "EditorState",
   "Prec",
   "Decoration",

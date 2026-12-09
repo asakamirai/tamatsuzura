@@ -685,18 +685,18 @@ handleApplyRubySnippet env opener readOpen readClose = do
         modify (\ s -> s { toolbarMenuOpen = False })
         io_ (env.sendEditorCmd (CmdInsertRubySnippet opener readOpen readClose))
 
--- | 'EditorIndentMore' アクションを処理する: 選択行のインデントを 1 段深くする
+-- | 'EditorIndentMore' アクションを処理する: 選択行のインデントを 1 段深くする (Markdown / プレーンテキスト双方対応)
 handleEditorIndentMore :: ClientEnv -> Effect () () ClientState ClientAction
 handleEditorIndentMore env = do
     st <- get
-    when (canRunMarkdownHelper st) $
+    when (canRunEditableHelper st) $
         io_ (env.sendEditorCmd CmdIndentMore)
 
--- | 'EditorIndentLess' アクションを処理する: 選択行のインデントを 1 段浅くする
+-- | 'EditorIndentLess' アクションを処理する: 選択行のインデントを 1 段浅くする (Markdown / プレーンテキスト双方対応)
 handleEditorIndentLess :: ClientEnv -> Effect () () ClientState ClientAction
 handleEditorIndentLess env = do
     st <- get
-    when (canRunMarkdownHelper st) $
+    when (canRunEditableHelper st) $
         io_ (env.sendEditorCmd CmdIndentLess)
 
 -- | 'DismissError' アクションを処理する: 表示中のエラーバナーを閉じる

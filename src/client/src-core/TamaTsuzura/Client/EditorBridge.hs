@@ -92,7 +92,9 @@ data EditorStats = EditorStats
     , codePointCount     :: !Int
       -- ^ Unicode コードポイント基準の総文字数 (サロゲートペアを 1 文字として計上)
     , selectedCodePoints :: !Int
-      -- ^ 現在の選択範囲の Unicode コードポイント文字数 (未選択時は 0)
+      -- ^ 現在の選択範囲の Unicode コードポイント文字数 (未選択時は 0、複数選択時は合計)
+    , selectionCount     :: !Int
+      -- ^ 現在の選択範囲 (カーソル) の個数 (通常 1、マルチカーソル時は 2 以上)
     } deriving (Eq)
 
 instance FromJSON EditorStats where
@@ -105,6 +107,7 @@ instance FromJSON EditorStats where
         selEnd    <- obj Aeson..:? "selectionEnd"       Aeson..!= 0
         cpCount   <- obj Aeson..:? "codePointCount"     Aeson..!= u16Chars
         selCp     <- obj Aeson..:? "selectedCodePoints" Aeson..!= abs (selEnd - selStart)
+        selCount  <- obj Aeson..:? "selectionCount"     Aeson..!= 1
         pure EditorStats
             { lineCount          = linesCnt
             , charCount          = u16Chars
@@ -114,6 +117,7 @@ instance FromJSON EditorStats where
             , selectionEnd       = selEnd
             , codePointCount     = max 0 cpCount
             , selectedCodePoints = max 0 selCp
+            , selectionCount     = max 1 selCount
             }
 
 -- | 空文書時の初期エディタ統計。
@@ -127,6 +131,7 @@ emptyEditorStats = EditorStats
     , selectionEnd       = 0
     , codePointCount     = 0
     , selectedCodePoints = 0
+    , selectionCount     = 1
     }
 
 -- | テキストの UTF-16 コード単位長を算出する (CodeMirror 6 の @doc.length@・選択オフセットと一致)。
@@ -186,6 +191,7 @@ computeTextStats body =
             , selectionEnd       = 0
             , codePointCount     = Txt.length normalized
             , selectedCodePoints = 0
+            , selectionCount     = 1
             }
 
 -- | 執筆統計の詳細メトリクス（Unicode コードポイント基準）。

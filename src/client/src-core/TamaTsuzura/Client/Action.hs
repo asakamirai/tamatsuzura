@@ -606,6 +606,8 @@ data ClientAction
       -- ^ 孤立ドラフトをローカルから破棄する
     | ExportCurrentDocument
       -- ^ 現在編集中の文書を Markdown またはプレーンテキストとしてダウンロードする
+    | PrintCurrentDocument
+      -- ^ 現在の文書を印刷する (Markdown プレビュー／分割表示時は 250 ブロック制限を全展開してから印刷)
     | CopyPreviewCode !Text
       -- ^ Markdown プレビュー内コードブロックの本文をクリップボードへコピーする
     | PreviewCodeCopied !(Either Text ())
@@ -1282,6 +1284,7 @@ requiresPendingBodyFlush action = case action of
     SetEditorViewMode ModePreview        -> True
     SetEditorViewMode ModeSplit          -> True
     ExportCurrentDocument                -> True
+    PrintCurrentDocument                 -> True
     OpenExportModal                      -> True
     OpenDiffBeforeSaveModal              -> True
     SaveFromDiffBeforeSave               -> True
@@ -1451,6 +1454,7 @@ mayAffectPreview action = case action of
     ToggleMergeCleanRegion{}              -> False
     JumpToNextUnresolvedConflict          -> False
     ExpandPreviewBlocks{}                 -> False
+    PrintCurrentDocument                  -> False
     ExpandRevisionBody{}                  -> False
     ExpandRevisionDiff{}                  -> False
     UpdateListSearchInput{}               -> False
@@ -1583,6 +1587,7 @@ mayAffectWritingStats action = case action of
     PreviewCodeCopied{}                            -> False
     OpenExportModal                                -> False
     CloseExportModal                               -> False
+    PrintCurrentDocument                           -> False
     SetExportTarget{}                              -> False
     SetExportBoutenOption{}                        -> False
     SetExportHtmlBoutenStyle{}                     -> False
@@ -1665,6 +1670,7 @@ shouldCloseOverflowMenus action = case action of
     EditorEventReceived EvtMacroOpenManagerShortcut -> True
     EditorEventReceived EvtMacroPlayRepeatShortcut  -> True
     ExportCurrentDocument    -> True
+    PrintCurrentDocument     -> True
     OpenExportModal          -> True
     OpenBackupZipModal       -> True
     OpenDiffBeforeSaveModal  -> True
@@ -1817,6 +1823,7 @@ mayChangeSelectedDocument action = case action of
     InsertLinkSnippet                         -> False
     OpenExportModal                           -> False
     CloseExportModal                          -> False
+    PrintCurrentDocument                      -> False
     OpenBackupZipModal                        -> False
     CloseBackupZipModal                       -> False
     SetZipExportScope{}                       -> False

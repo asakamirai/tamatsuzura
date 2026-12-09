@@ -1407,7 +1407,7 @@ spec = do
                     , draft            = draftFromDocument doc
                     }
                 stats :: EditorStats
-                stats = EditorStats 3 12 2 5 0 0 12 0
+                stats = EditorStats 3 12 2 5 0 0 12 0 1
 
                 afterBody :: ClientState
                 afterBody = applyEditorEvent (EvtBodyChanged "新しい本文" stats Nothing Nothing) base
@@ -1722,14 +1722,14 @@ spec = do
                 `shouldBe` Right (EvtSearchStatus (EditorSearchStatus 1000 1 True Nothing))
             decodeEditorEventJson
                 "{\"type\":\"bodyChanged\",\"body\":\"abc\",\"stats\":{\"lineCount\":1,\"charCount\":3,\"cursorLine\":1,\"cursorCol\":4}}"
-                `shouldBe` Right (EvtBodyChanged "abc" (EditorStats 1 3 1 4 0 0 3 0) Nothing Nothing)
+                `shouldBe` Right (EvtBodyChanged "abc" (EditorStats 1 3 1 4 0 0 3 0 1) Nothing Nothing)
             decodeEditorEventJson "{\"type\":\"openCommandPalette\"}" `shouldBe` Right EvtOpenCommandPalette
             decodeEditorEventJson "{\"type\":\"unknownEvent\"}" `shouldSatisfy` isLeftEither
             decodeEditorEventJson "{broken" `shouldSatisfy` isLeftEither
 
         it "computes line and LF-normalized character statistics purely" $ do
-            computeTextStats "" `shouldBe` EditorStats 1 0 1 1 0 0 0 0
-            computeTextStats "一行目\r\n二行目\n三行目" `shouldBe` EditorStats 3 11 1 1 0 0 11 0
+            computeTextStats "" `shouldBe` EditorStats 1 0 1 1 0 0 0 0 1
+            computeTextStats "一行目\r\n二行目\n三行目" `shouldBe` EditorStats 3 11 1 1 0 0 11 0 1
 
     describe "TamaTsuzura.Client.Markdown pure parser, sanitizer, and Miso renderer" $ do
         it "sanitizes safe URLs and rejects dangerous schemes, backslash bypasses, and control chars" $ do
@@ -2084,9 +2084,9 @@ spec = do
             s4.cachedPreviewBlocks `shouldBe` parseMarkdownLocated "# メモ化\n\nテスト"
 
             -- EvtCursorMoved preserves cache, EvtBodyChanged updates cache, EvtOpenSearch focuses input
-            (s5, _) <- runActionQueue env [EditorEventReceived (EvtCursorMoved (EditorStats 3 10 3 4 0 0 10 0))] s4
+            (s5, _) <- runActionQueue env [EditorEventReceived (EvtCursorMoved (EditorStats 3 10 3 4 0 0 10 0 1))] s4
             s5.cachedPreviewSource `shouldBe` "# メモ化\n\nテスト"
-            (s6, _) <- runActionQueue env [EditorEventReceived (EvtBodyChanged "# 更新後" (EditorStats 1 5 1 6 0 0 5 0) Nothing Nothing)] s5
+            (s6, _) <- runActionQueue env [EditorEventReceived (EvtBodyChanged "# 更新後" (EditorStats 1 5 1 6 0 0 5 0 1) Nothing Nothing)] s5
             s6.cachedPreviewSource `shouldBe` "# 更新後"
             s6.cachedPreviewBlocks `shouldBe` parseMarkdownLocated "# 更新後"
 
@@ -2256,7 +2256,7 @@ spec = do
             mapM_
                 ( \ blockedSt -> do
                     writeIORef cmdRef []
-                    _ <- runActionQueue env [ApplyMarkdownSnippet "# " "" True, EditorIndentMore, EditorIndentLess] blockedSt
+                    _ <- runActionQueue env [ApplyMarkdownSnippet "# " "" True] blockedSt
                     blockedCmds <- readIORef cmdRef
                     blockedCmds `shouldBe` []
                     let blockedHtml :: Text
@@ -2265,6 +2265,18 @@ spec = do
                     blockedHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-md-helper-toggle-btn")
                 )
                 [plainState, trashedState, previewState, historyOpenState]
+            -- M63 Phase 1: EditorIndentMore / EditorIndentLess work in editable PlainText too,
+            -- while still blocked in trashed / preview / history-open contexts.
+            writeIORef cmdRef []
+            _ <- runActionQueue env [EditorIndentMore, EditorIndentLess] plainState
+            readIORef cmdRef `shouldReturn` [CmdIndentMore, CmdIndentLess]
+            mapM_
+                ( \ blockedSt -> do
+                    writeIORef cmdRef []
+                    _ <- runActionQueue env [EditorIndentMore, EditorIndentLess] blockedSt
+                    readIORef cmdRef `shouldReturn` []
+                )
+                [trashedState, previewState, historyOpenState]
 
         it "supports M26 compact layout settings, adaptive labels, ARIA status roles, and Markdown helper collapse" $ do
             -- 1. Exhaustive LayoutDensity x mdHelperCollapsed JSON roundtrips and legacy fallback
@@ -3371,7 +3383,7 @@ spec = do
                     }
 
             -- Editing body queues local draft and marks pending
-            (sEdited, _) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "編集中1" (EditorStats 1 4 1 5 0 0 4 0) Nothing Nothing)) base
+            (sEdited, _) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "編集中1" (EditorStats 1 4 1 5 0 0 4 0 1) Nothing Nothing)) base
             sEdited.draftSyncState `shouldBe` DraftSyncPending
             Map.member doc.id sEdited.storedDrafts `shouldBe` True
             saved1 <- readIORef savedDraftsRef
@@ -3383,7 +3395,7 @@ spec = do
             sConfirmed.draftSyncState `shouldBe` DraftSyncSaved sampleLaterUtcTime
 
             -- Reverting body back to server version deletes local draft
-            (sReverted, _) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged (toText doc.body) (EditorStats 2 8 1 1 0 0 8 0) Nothing Nothing)) sConfirmed
+            (sReverted, _) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged (toText doc.body) (EditorStats 2 8 1 1 0 0 8 0 1) Nothing Nothing)) sConfirmed
             sReverted.draftSyncState `shouldBe` DraftSyncIdle
             Map.member doc.id sReverted.storedDrafts `shouldBe` False
             readIORef deletedIdsRef >>= (`shouldBe` [doc.id])
@@ -6715,10 +6727,10 @@ spec = do
             let dirtyJson :: Text
                 dirtyJson = "{\"type\":\"bodyDirty\",\"stats\":{\"lineCount\":2,\"charCount\":9,\"cursorLine\":2,\"cursorCol\":4},\"docId\":\"doc-m14-p1\",\"syncVersion\":1}"
             decodeEditorEventJson dirtyJson
-                `shouldBe` Right (EvtBodyDirty (EditorStats 2 9 2 4 0 0 9 0) (Just "doc-m14-p1") (Just 1))
+                `shouldBe` Right (EvtBodyDirty (EditorStats 2 9 2 4 0 0 9 0 1) (Just "doc-m14-p1") (Just 1))
             decodePendingBodyJson "" `shouldBe` Nothing
             decodePendingBodyJson "{\"body\":\"最新の本文\",\"stats\":{\"lineCount\":1,\"charCount\":5,\"cursorLine\":1,\"cursorCol\":6},\"docId\":\"doc-m14-p1\",\"syncVersion\":1}"
-                `shouldBe` Just (PendingEditorBody "最新の本文" (EditorStats 1 5 1 6 0 0 5 0) (Just "doc-m14-p1") (Just 1))
+                `shouldBe` Just (PendingEditorBody "最新の本文" (EditorStats 1 5 1 6 0 0 5 0 1) (Just "doc-m14-p1") (Just 1))
 
             -- 2. EvtBodyDirty marks document dirty immediately and flushes pending body before SaveCurrentDocument
             doc <- mkSampleDocument "doc-m14-p1" "M14P1"
@@ -6727,7 +6739,7 @@ spec = do
             savedBodyRef <- newIORef ("" :: Text)
             let sOpen :: ClientState
                 sOpen = applyDocumentCreated jaMessages (Right doc) authBase
-            pendingRef <- newIORef (Just (PendingEditorBody "デバウンス中の本文" (EditorStats 1 9 1 10 0 0 9 0) (Just (toText doc.id)) (Just sOpen.editorSyncVersion)))
+            pendingRef <- newIORef (Just (PendingEditorBody "デバウンス中の本文" (EditorStats 1 9 1 10 0 0 9 0 1) (Just (toText doc.id)) (Just sOpen.editorSyncVersion)))
             (baseEnv, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
                 (MethodPut, _) -> do
                     case req.body >>= Aeson.decodeStrict' of
@@ -6766,7 +6778,7 @@ spec = do
             (applyEditorEvent (EvtBodyDirty emptyEditorStats Nothing Nothing) sTrashed).hasPendingEditorBody `shouldBe` False
 
             -- First keystroke emits lightweight EvtBodyDirty -> dirty & beforeunload guard immediately True
-            (sDirty, _) <- runUpdateStep env (EditorEventReceived (EvtBodyDirty (EditorStats 1 9 1 10 0 0 9 0) (Just (toText doc.id)) (Just sOpen.editorSyncVersion))) sOpen
+            (sDirty, _) <- runUpdateStep env (EditorEventReceived (EvtBodyDirty (EditorStats 1 9 1 10 0 0 9 0 1) (Just (toText doc.id)) (Just sOpen.editorSyncVersion))) sOpen
             sDirty.hasPendingEditorBody `shouldBe` True
             isCurrentDocumentDirty sDirty `shouldBe` True
             sDirty.lastBeforeUnloadGuard `shouldBe` True
@@ -6808,7 +6820,7 @@ spec = do
             (sSplit, _) <- runUpdateStep env (SetEditorViewMode ModeSplit) sTitleReverted
             sSplit.hasCachedPreview `shouldBe` True
             sSplit.cachedPreviewSource `shouldBe` "デバウンス中の本文"
-            (sTyped1, emitted1) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "# 1回目" (EditorStats 1 5 1 6 0 0 5 0) Nothing Nothing)) sSplit
+            (sTyped1, emitted1) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "# 1回目" (EditorStats 1 5 1 6 0 0 5 0 1) Nothing Nothing)) sSplit
             -- Preview cache is NOT synchronously re-parsed in ModeSplit, and View renders cached AST
             sTyped1.cachedPreviewSource `shouldBe` "デバウンス中の本文"
             let splitHtmlBeforeFlush :: Text
@@ -6821,7 +6833,7 @@ spec = do
                 seq1 = sTyped1.previewDebounceSeq
             emitted1 `shouldSatisfy` elem (FlushSplitPreview seq1)
 
-            (sTyped2, emitted2) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "# 2回目" (EditorStats 1 5 1 6 0 0 5 0) Nothing Nothing)) sTyped1
+            (sTyped2, emitted2) <- runUpdateStep env (EditorEventReceived (EvtBodyChanged "# 2回目" (EditorStats 1 5 1 6 0 0 5 0 1) Nothing Nothing)) sTyped1
             let seq2 :: Int
                 seq2 = sTyped2.previewDebounceSeq
             seq2 `shouldBe` seq1 + 1
@@ -9194,7 +9206,7 @@ spec = do
             -- Surrogate-pair emoji (🎉 = 2 UTF-16 code units, 1 code point)
             let emojiBody :: Text
                 emojiBody = "🎉🎉\nabc"
-            computeTextStats emojiBody `shouldBe` EditorStats 2 8 1 1 0 0 6 0
+            computeTextStats emojiBody `shouldBe` EditorStats 2 8 1 1 0 0 6 0 1
 
             docEmoji <- do
                 d <- mkSampleDocument "doc-p2-emoji" "絵文字"
@@ -9213,6 +9225,7 @@ spec = do
                         , selectionEnd       = 8
                         , codePointCount     = 6
                         , selectedCodePoints = 0
+                        , selectionCount     = 1
                         }
                     }
             -- No-op TrimTrailingSpaces must keep cursorLine=2, cursorCol=4, selectionEnd=8 and avoid editor sync
@@ -9245,6 +9258,7 @@ spec = do
                         , selectionEnd       = 8
                         , codePointCount     = 9
                         , selectedCodePoints = 0
+                        , selectionCount     = 1
                         }
                     }
             (sTrimmed, _) <- runActionQueue env0
@@ -10563,6 +10577,7 @@ spec = do
                     , selectionEnd       = 6
                     , codePointCount     = 6
                     , selectedCodePoints = 1
+                    , selectionCount     = 1
                     }
                 sWithCursor :: ClientState
                 sWithCursor = sCleanA
@@ -14852,7 +14867,7 @@ spec = do
             let jsonExplicit :: Text
                 jsonExplicit = "{\"type\":\"cursorMoved\",\"stats\":{\"lineCount\":1,\"charCount\":4,\"cursorLine\":1,\"cursorCol\":5,\"selectionStart\":0,\"selectionEnd\":4,\"codePointCount\":2,\"selectedCodePoints\":2}}"
             decodeEditorEventJson jsonExplicit
-                `shouldBe` Right (EvtCursorMoved (EditorStats 1 4 1 5 0 4 2 2))
+                `shouldBe` Right (EvtCursorMoved (EditorStats 1 4 1 5 0 4 2 2 1))
             parseWritingGoalInput "" `shouldBe` Just Nothing
             parseWritingGoalInput "   " `shouldBe` Just Nothing
             parseWritingGoalInput "\x3000\t" `shouldBe` Just Nothing
@@ -22024,6 +22039,165 @@ spec = do
             st401After.docViewModes `shouldBe` Map.empty
             st401After.displaySettings.rememberDocViewMode `shouldBe` False
             readIORef clearedRef `shouldReturn` []
+
+    describe "M63 Phase 1: Print expansion, multi-cursor stats, PlainText indent, and Markdown parser boundary fixes" $ do
+        it "preserves trailing escaped pipe in GFM table rows instead of stripping it as a closing delimiter" $ do
+            let md :: Text
+                md = Txt.unlines
+                    [ "| Key | Value |"
+                    , "| --- | --- |"
+                    , "| a | b \\|"
+                    , "| c | d \\\\|"
+                    ]
+            case parseMarkdown md of
+                [MdTable _ _ rows] ->
+                    rows `shouldBe`
+                        [ [ [InlineText "a"], [InlineText "b |"] ]
+                        , [ [InlineText "c"], [InlineText "d \\"] ]
+                        ]
+                other -> expectationFailure ("Expected single MdTable, got: " <> show other)
+
+        it "preserves trailing text after single-line and multi-line HTML comment closures with accurate line numbers" $ do
+            let singleLine :: Text
+                singleLine = "<!-- memo --> 後ろの本文"
+            parseMarkdownLocated singleLine `shouldBe`
+                [ LocatedMarkdownBlock 1 1 (MdParagraph [InlineText "後ろの本文"]) ]
+
+            let multiComments :: Text
+                multiComments = "<!-- a --> <!-- b --> 続き"
+            parseMarkdownLocated multiComments `shouldBe`
+                [ LocatedMarkdownBlock 1 1 (MdParagraph [InlineText "続き"]) ]
+
+            let multiLine :: Text
+                multiLine = Txt.unlines
+                    [ "先頭"
+                    , "<!-- start"
+                    , "middle"
+                    , "end --> 閉じ行の後ろ"
+                    , "最終行"
+                    ]
+            parseMarkdownLocated multiLine `shouldBe`
+                [ LocatedMarkdownBlock 1 1 (MdParagraph [InlineText "先頭"])
+                , LocatedMarkdownBlock 4 5 (MdParagraph [InlineText "閉じ行の後ろ", InlineSoftBreak, InlineText "最終行"])
+                ]
+
+            -- Closed comment followed by heading, whitespace-only trailing, or unclosed comment on same line
+            parseMarkdownLocated "<!-- a --> # 見出し" `shouldBe`
+                [ LocatedMarkdownBlock 1 1 (MdHeading 1 [InlineText "見出し"]) ]
+            parseMarkdownLocated "<!-- a -->   " `shouldBe` []
+            parseMarkdownLocated "<!-- a --> <!-- unclosed" `shouldBe`
+                [ LocatedMarkdownBlock 1 1 (MdParagraph [InlineText "<!-- unclosed"]) ]
+
+        it "decodes multi-cursor selectionCount in EditorStats with default 1 and renders status indicator and print button" $ do
+            let jsonDefault :: Text
+                jsonDefault = "{\"type\":\"cursorMoved\",\"stats\":{\"lineCount\":3,\"charCount\":10,\"cursorLine\":1,\"cursorCol\":1}}"
+                jsonMulti :: Text
+                jsonMulti = "{\"type\":\"cursorMoved\",\"stats\":{\"lineCount\":3,\"charCount\":10,\"cursorLine\":2,\"cursorCol\":4,\"selectedCodePoints\":6,\"selectionCount\":3}}"
+            case decodeEditorEventJson jsonDefault of
+                Right (EvtCursorMoved st) -> st.selectionCount `shouldBe` 1
+                other                     -> expectationFailure ("Unexpected decode: " <> show other)
+            case decodeEditorEventJson jsonMulti of
+                Right (EvtCursorMoved st) -> do
+                    st.selectionCount `shouldBe` 3
+                    st.selectedCodePoints `shouldBe` 6
+                other -> expectationFailure ("Unexpected decode: " <> show other)
+
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docBase <- mkSampleDocument "doc-m63-view" "表示確認"
+            let stSingle :: ClientState
+                stSingle = (mkAuthenticatedStateFor sessionAlice)
+                    { selectedDocument = Just docBase
+                    , draft            = draftFromDocument docBase
+                    , toolbarMenuOpen  = True
+                    , editorStats      = emptyEditorStats { selectionCount = 1 }
+                    }
+                stMulti :: ClientState
+                stMulti = stSingle { editorStats = emptyEditorStats { selectionCount = 3, selectedCodePoints = 6 } }
+                htmlSingle :: Text
+                htmlSingle = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stSingle (viewClient jaMessages stSingle)))
+                htmlMulti :: Text
+                htmlMulti = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stMulti (viewClient jaMessages stMulti)))
+            htmlSingle `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.actionPrintDocument
+            htmlSingle `shouldSatisfy` (not . Txt.isInfixOf "tt-status-multicursor")
+            htmlMulti `shouldSatisfy` Txt.isInfixOf "tt-status-multicursor"
+            htmlMulti `shouldSatisfy` Txt.isInfixOf ("3" <> jaMessages.writingStatsUi.statsMultiCursorUnit)
+
+        it "expands all preview blocks before CmdPrintWindow (including pending split body) and warns only on long ModeEdit printing" $ do
+            (env0, _reqRef, cmdRef) <- mkMockClientEnv (\ _ -> pure (Left "unexpected"))
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docBase <- mkSampleDocument "doc-m63-print" "長文印刷テスト"
+            let longBody :: DocumentBody
+                longBody = DocumentBody (Txt.intercalate "\n\n" (map (\ n -> "段落 " <> Txt.pack (show n)) ([1 .. 300] :: [Int])))
+                docLong :: Document
+                docLong = withDocBody longBody docBase
+                envWithPending :: ClientEnv
+                envWithPending = env0
+                    { consumePendingBody = pure (Just (PendingEditorBody (toText longBody) emptyEditorStats (Just (toText docLong.id)) (Just 1)))
+                    }
+                stSplitPending :: ClientState
+                stSplitPending = (mkAuthenticatedStateFor sessionAlice)
+                    { selectedDocument     = Just docBase
+                    , draft                = draftFromDocument docBase
+                    , editorViewMode       = ModeSplit
+                    , previewRenderLimit   = defaultPreviewRenderLimit
+                    , previewDebounceSeq   = 7
+                    , hasPendingEditorBody = True
+                    , editorSyncVersion    = 1
+                    , toolbarMenuOpen      = True
+                    }
+            (stAfterSplitPrint, _) <- runActionQueue envWithPending [PrintCurrentDocument] stSplitPending
+            stAfterSplitPrint.previewRenderLimit `shouldBe` maxBound
+            stAfterSplitPrint.previewDebounceSeq `shouldBe` 8
+            stAfterSplitPrint.toolbarMenuOpen `shouldBe` False
+            length stAfterSplitPrint.cachedPreviewBlocks `shouldBe` 300
+            readIORef cmdRef `shouldReturn` [CmdPrintWindow]
+
+            -- Short ModeEdit (lineCount <= 200) does not show long-edit warning
+            writeIORef cmdRef []
+            let stShortEdit :: ClientState
+                stShortEdit = (mkAuthenticatedStateFor sessionAlice)
+                    { selectedDocument = Just docLong
+                    , draft            = draftFromDocument docLong
+                    , editorViewMode   = ModeEdit
+                    , editorStats      = emptyEditorStats { lineCount = 200 }
+                    }
+            (stAfterShortEdit, _) <- runActionQueue env0 [PrintCurrentDocument] stShortEdit
+            stAfterShortEdit.statusNotice `shouldBe` Nothing
+            readIORef cmdRef `shouldReturn` [CmdPrintWindow]
+
+            -- Long ModeEdit printing emits recommendation notice
+            writeIORef cmdRef []
+            let stLongEdit :: ClientState
+                stLongEdit = stShortEdit { editorStats = emptyEditorStats { lineCount = 250 } }
+            (stAfterEditPrint, _) <- runActionQueue env0 [ExecutePaletteAppCommand AppCmdPrintDocument] stLongEdit
+            fmap (.message) stAfterEditPrint.statusNotice `shouldBe` Just jaMessages.editorToolsUi.noticePrintEditModeLongHint
+            readIORef cmdRef `shouldReturn` [CmdPrintWindow]
+
+        it "allows EditorIndentMore and EditorIndentLess in PlainText documents as well as Markdown" $ do
+            (env, _reqRef, cmdRef) <- mkMockClientEnv (\ _ -> pure (Left "unexpected"))
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docBase <- mkSampleDocument "doc-m63-plain" "プレーン文書"
+            let docPlain :: Document
+                docPlain = Document
+                    docBase.id
+                    docBase.title
+                    (DocumentBody "一行目")
+                    FormatPlainText
+                    docBase.folder
+                    docBase.tags
+                    docBase.isPinned
+                    docBase.revision
+                    docBase.createdAt
+                    docBase.updatedAt
+                    docBase.deletedAt
+                stPlain :: ClientState
+                stPlain = (mkAuthenticatedStateFor sessionAlice)
+                    { selectedDocument = Just docPlain
+                    , draft            = draftFromDocument docPlain
+                    , editorViewMode   = ModeEdit
+                    }
+            _ <- runActionQueue env [EditorIndentMore, EditorIndentLess] stPlain
+            readIORef cmdRef `shouldReturn` [CmdIndentMore, CmdIndentLess]
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

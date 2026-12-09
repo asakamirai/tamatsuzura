@@ -1,16 +1,18 @@
 // Keyboard shortcut guards, custom binding synchronization, and global keydown dispatch.
 
-import { Prec } from "@codemirror/state";
+import { EditorSelection, Prec } from "@codemirror/state";
 import { keymap, placeholder } from "@codemirror/view";
 import { indentLess, indentMore, isolateHistory, redo, undo } from "@codemirror/commands";
 import { findNext, findPrevious, replaceNext } from "@codemirror/search";
 import {
   computeInsertLink,
   computeInsertRuby,
+  computeLineBlockEditForLineList,
   computeSetHeadingLevel,
   computeToggleBlockquote,
   computeToggleInlineFormat,
   computeToggleListFormat,
+  mapRangesAfterLinePrefixChanges,
 } from "../markdown-edit.js";
 import {
   buildDispatchMap,
@@ -35,28 +37,71 @@ export const shortcutMethods = {
       return false;
     }
     const state = this.view.state;
-    const sel = state.selection.main;
-    const from = Math.min(sel.anchor, sel.head);
-    const to = Math.max(sel.anchor, sel.head);
-    const sliceFrom = state.doc.lineAt(from).from;
-    const sliceTo = state.doc.lineAt(to).to;
-    const slice = state.sliceDoc(sliceFrom, sliceTo);
-    const res = computeToggleInlineFormat(
-      slice,
-      sel.anchor - sliceFrom,
-      sel.head - sliceFrom,
-      kind,
-      sliceFrom,
-    );
-    if (!res) {
-      return false;
+    const ranges = state.selection.ranges;
+    if (ranges.length <= 1) {
+      const sel = state.selection.main;
+      const from = Math.min(sel.anchor, sel.head);
+      const to = Math.max(sel.anchor, sel.head);
+      const sliceFrom = state.doc.lineAt(from).from;
+      const sliceTo = state.doc.lineAt(to).to;
+      const slice = state.sliceDoc(sliceFrom, sliceTo);
+      const res = computeToggleInlineFormat(
+        slice,
+        sel.anchor - sliceFrom,
+        sel.head - sliceFrom,
+        kind,
+        sliceFrom,
+      );
+      if (!res) {
+        return false;
+      }
+      this.view.dispatch({
+        changes: res.changes,
+        selection: res.selection,
+        scrollIntoView: true,
+        annotations: isolateHistory.of("full"),
+      });
+    } else {
+      let prevChangeEnd = -1;
+      let anyChanged = false;
+      const spec = state.changeByRange((range) => {
+        const from = Math.min(range.anchor, range.head);
+        const to = Math.max(range.anchor, range.head);
+        const sliceFrom = state.doc.lineAt(from).from;
+        const sliceTo = state.doc.lineAt(to).to;
+        const slice = state.sliceDoc(sliceFrom, sliceTo);
+        const res = computeToggleInlineFormat(
+          slice,
+          range.anchor - sliceFrom,
+          range.head - sliceFrom,
+          kind,
+          sliceFrom,
+        );
+        if (!res || !Array.isArray(res.changes) || res.changes.length === 0) {
+          return { range };
+        }
+        // Guard against overlapping outer-delimiter removals when two ranges are directly adjacent.
+        const minFrom = res.changes.reduce((acc, c) => Math.min(acc, c.from), Infinity);
+        const maxTo = res.changes.reduce((acc, c) => Math.max(acc, c.to), -1);
+        if (minFrom < prevChangeEnd) {
+          return { range };
+        }
+        prevChangeEnd = maxTo;
+        anyChanged = true;
+        return {
+          changes: res.changes,
+          range: EditorSelection.range(res.selection.anchor, res.selection.head),
+        };
+      });
+      if (!anyChanged) {
+        return false;
+      }
+      this.view.dispatch({
+        ...spec,
+        scrollIntoView: true,
+        annotations: isolateHistory.of("full"),
+      });
     }
-    this.view.dispatch({
-      changes: res.changes,
-      selection: res.selection,
-      scrollIntoView: true,
-      annotations: isolateHistory.of("full"),
-    });
     this.recordMacroStep({ type: "markdownCmd", action: { kind: "inlineFormat", format: kind } });
     this.view.focus();
     return true;
@@ -67,22 +112,72 @@ export const shortcutMethods = {
       return false;
     }
     const state = this.view.state;
-    const sel = state.selection.main;
-    const from = Math.min(sel.anchor, sel.head);
-    const to = Math.max(sel.anchor, sel.head);
-    const sliceFrom = state.doc.lineAt(from).from;
-    const sliceTo = state.doc.lineAt(to).to;
-    const slice = state.sliceDoc(sliceFrom, sliceTo);
-    const res = computeFn(slice, sel.anchor - sliceFrom, sel.head - sliceFrom, sliceFrom);
-    if (!res) {
-      return false;
+    const ranges = state.selection.ranges;
+    if (ranges.length <= 1) {
+      const sel = state.selection.main;
+      const from = Math.min(sel.anchor, sel.head);
+      const to = Math.max(sel.anchor, sel.head);
+      const sliceFrom = state.doc.lineAt(from).from;
+      const sliceTo = state.doc.lineAt(to).to;
+      const slice = state.sliceDoc(sliceFrom, sliceTo);
+      const res = computeFn(slice, sel.anchor - sliceFrom, sel.head - sliceFrom, sliceFrom);
+      if (!res) {
+        return false;
+      }
+      this.view.dispatch({
+        changes: res.changes,
+        selection: res.selection,
+        scrollIntoView: true,
+        annotations: isolateHistory.of("full"),
+      });
+    } else {
+      const modeSpec =
+        macroAction && macroAction.kind === "heading"
+          ? { kind: "heading", level: macroAction.level }
+          : macroAction && macroAction.kind === "listFormat"
+            ? { kind: "list", format: macroAction.format }
+            : macroAction && macroAction.kind === "toggleBlockquote"
+              ? { kind: "blockquote" }
+              : null;
+      if (!modeSpec) {
+        return false;
+      }
+      const lineNumSet = new Set();
+      for (const range of ranges) {
+        const startLine = state.doc.lineAt(range.from).number;
+        const endPos =
+          range.to > range.from && state.doc.lineAt(range.to).from === range.to
+            ? range.to - 1
+            : range.to;
+        const endLine = state.doc.lineAt(endPos).number;
+        for (let ln = startLine; ln <= endLine; ln += 1) {
+          lineNumSet.add(ln);
+        }
+      }
+      const targetLines = Array.from(lineNumSet)
+        .sort((a, b) => a - b)
+        .map((ln) => {
+          const line = state.doc.line(ln);
+          return { lineNumber: ln, from: line.from, text: line.text };
+        });
+      const allChanges = computeLineBlockEditForLineList(targetLines, modeSpec);
+      if (allChanges.length === 0) {
+        return false;
+      }
+      const changeSet = state.changes(allChanges);
+      const mapped = mapRangesAfterLinePrefixChanges(
+        ranges,
+        (pos) => state.doc.lineAt(pos).from === pos,
+        (pos, assoc) => changeSet.mapPos(pos, assoc)
+      );
+      const nextRanges = mapped.map((m) => EditorSelection.range(m.anchor, m.head));
+      this.view.dispatch({
+        changes: changeSet,
+        selection: EditorSelection.create(nextRanges, state.selection.mainIndex),
+        scrollIntoView: true,
+        annotations: isolateHistory.of("full"),
+      });
     }
-    this.view.dispatch({
-      changes: res.changes,
-      selection: res.selection,
-      scrollIntoView: true,
-      annotations: isolateHistory.of("full"),
-    });
     if (macroAction) {
       this.recordMacroStep({ type: "markdownCmd", action: macroAction });
     }
@@ -95,17 +190,21 @@ export const shortcutMethods = {
       return false;
     }
     const state = this.view.state;
-    const sel = state.selection.main;
-    const from = Math.min(sel.anchor, sel.head);
-    const to = Math.max(sel.anchor, sel.head);
-    const slice = state.sliceDoc(from, to);
-    const res = computeInsertLink(slice, sel.anchor - from, sel.head - from, from);
-    if (!res) {
-      return false;
-    }
+    const spec = state.changeByRange((range) => {
+      const from = Math.min(range.anchor, range.head);
+      const to = Math.max(range.anchor, range.head);
+      const slice = state.sliceDoc(from, to);
+      const res = computeInsertLink(slice, range.anchor - from, range.head - from, from);
+      if (!res) {
+        return { range };
+      }
+      return {
+        changes: res.changes,
+        range: EditorSelection.range(res.selection.anchor, res.selection.head),
+      };
+    });
     this.view.dispatch({
-      changes: res.changes,
-      selection: res.selection,
+      ...spec,
       scrollIntoView: true,
       annotations: isolateHistory.of("full"),
     });
@@ -119,25 +218,29 @@ export const shortcutMethods = {
       return false;
     }
     const state = this.view.state;
-    const sel = state.selection.main;
-    const from = Math.min(sel.anchor, sel.head);
-    const to = Math.max(sel.anchor, sel.head);
-    const slice = state.sliceDoc(from, to);
-    const res = computeInsertRuby(
-      slice,
-      sel.anchor - from,
-      sel.head - from,
-      opener,
-      readOpen,
-      readClose,
-      from,
-    );
-    if (!res) {
-      return false;
-    }
+    const spec = state.changeByRange((range) => {
+      const from = Math.min(range.anchor, range.head);
+      const to = Math.max(range.anchor, range.head);
+      const slice = state.sliceDoc(from, to);
+      const res = computeInsertRuby(
+        slice,
+        range.anchor - from,
+        range.head - from,
+        opener,
+        readOpen,
+        readClose,
+        from,
+      );
+      if (!res) {
+        return { range };
+      }
+      return {
+        changes: res.changes,
+        range: EditorSelection.range(res.selection.anchor, res.selection.head),
+      };
+    });
     this.view.dispatch({
-      changes: res.changes,
-      selection: res.selection,
+      ...spec,
       scrollIntoView: true,
       annotations: isolateHistory.of("full"),
     });
