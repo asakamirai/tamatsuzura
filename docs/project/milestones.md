@@ -1203,3 +1203,29 @@
   - **Phase 2（ドキュメント同期・完了アーカイブ）**:
     - `docs/DEV.md` へ CI 構成・ジョブ一覧・ローカル再現手順を追記し、`docs/project/backlog.md`・`docs/project/history/M57.md`・`docs/PROJECT.md` を同期更新して完了アーカイブする。
 - **完了条件**: `.github/workflows/ci.yml` が既存スクリプト群と整合して定義され、Native・JS・Wasm・API・Playwright E2E・デプロイ梱包の自動検証フローおよび運用手順が `docs/DEV.md` に整備されていること。
+
+---
+
+## M58: ブラウザタブタイトルへの開いている文書タイトル表示
+- **目的**: ブラウザで複数タブを開いて利用する際にタブのタイトルからどの文書を開いているか一目で判別できるよう、開いている文書の保存済みタイトルおよび未保存状態に応じて `document.title` を動的に更新する。
+- **前提・制約**:
+  - **表示フォーマットと未保存インジケータ**:
+    - 文書を開いているとき（認証済み・`selectedDocument = Just doc` かつ狭幅モバイルの一覧ペイン表示時でないとき、すなわち `currentAppRoute` が `RouteDocument` となる状態と整合）は、`<文書タイトル> - TamaTsuzura` 形式で表示する（タブ幅が狭い場合も文書名が先頭で判別しやすい配置）。
+    - 文書タイトルが空の場合は既存 UI カタログ（`msgs.untitledDocument` = `無題`）へ補完し、`無題 - TamaTsuzura` とする。
+    - ゴミ箱外の文書に未保存変更がある場合（`isCurrentDocumentDirty` が真）は先頭に `* ` を付与し、`* <文書タイトル> - TamaTsuzura`（無題時は `* 無題 - TamaTsuzura`）と表示する。ゴミ箱内の読み取り専用文書や未変更時は `* ` を付けない。
+  - **タイトル反映タイミング（保存済みタイトル基準）**:
+    - タブタイトルに用いる文書タイトルは**保存済みタイトル**（`doc.title`）のみとし、タイトル入力欄の編集中（保存前）は入力途中文字列へ書き換えない。タイトル欄を編集して未保存状態になった時点では保存済みタイトルのまま `* ` が付与され、オンライン保存・オフライン保存・リビジョン復元・3-way マージ保存・マルチタブ同期反映等により `selectedDocument` が更新されたタイミングで新しいタイトルへ反映する。
+  - **既定タイトルへの復帰**:
+    - 未認証（認証確認中・ログイン／新規登録画面）・文書未選択（一覧画面）・ゴミ箱移動／完全削除による選択解除・ログアウト／セッション失効・狭幅モバイルで一覧ペイン（`PaneList`）へ戻ったときは、既定の `TamaTsuzura`（`msgs.appTitle`）へ戻す。
+  - **設計・性能・テスト容易性**:
+    - クライアント単体で完結し、サーバ API や SQLite スキーマの変更は行わない。
+    - `TamaTsuzura.Client.Ffi`（および `BrowserRouter` または `ClientEnv` 経由の依存注入）に `document.title` 更新用 JSFFI を用意し、純粋関数から算出したタイトルを `ClientState` に保持した直近同期済みタイトルと比較して、変化があった場合のみ `updateClient` 末尾の単一同期ポイントから更新する（毎打鍵での不要な DOM 更新を抑止し、ネイティブ単体テストで呼び出し履歴を検証可能とする）。
+- **作業項目**:
+  - **Phase 1（タブタイトル算出・JSFFI・MVU 同期ロジック実装と単体テスト）**:
+    - `TamaTsuzura.Client.Ffi`・`Routing`（または `State` / `ClientEnv`）へ `document.title` 更新用 JSFFI とテスト可能な注入インターフェースを追加する。
+    - `TamaTsuzura.Client.State`・`State.Helpers`・`App` へ純粋タイトル算出関数と直近同期済みタイトル管理を追加し、`updateClient` 末尾で変化時のみ `document.title` を同期する（未認証・一覧・狭幅 `PaneList`・文書表示・無題・ゴミ箱文書・未保存 `* ` 付与・保存済みタイトル基準・オフライン保存／復元／マージ／`popstate`／マルチタブ同期／ログアウトを網羅）。
+    - `src/client/test/Spec.hs` へ純粋算出ロジックおよび `updateClient` を通じた状態遷移・重複呼び出し抑止の単体テストを追加し、`scripts/check.sh` を通過させる。
+  - **Phase 2（Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - `e2e/` へ実ブラウザでの `page.title()` 検証（ログイン前 `TamaTsuzura` → 文書オープン `<タイトル> - TamaTsuzura` → 本文／タイトル編集中の `* <保存済みタイトル> - TamaTsuzura`（入力中タイトル非反映確認）→ 保存後の `<新タイトル> - TamaTsuzura` → 無題文書 `無題 - TamaTsuzura` → 狭幅モバイル一覧復帰およびログアウト時の `TamaTsuzura` 復帰）の E2E テストを追加し、既存 E2E 全件のリグレッションなしを確認する。
+    - `docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/history/M58.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
+- **完了条件**: ブラウザで文書を開いている間は `<保存済み文書タイトル> - TamaTsuzura`（空タイトルは `無題 - TamaTsuzura`、未保存変更あり時は先頭 `* ` 付与、タイトル入力欄編集中は保存済みタイトル維持＋保存完了後に更新）が表示され、未ログイン・文書未選択・狭幅モバイルの一覧画面・ログアウト時は `TamaTsuzura` へ戻ることが、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
