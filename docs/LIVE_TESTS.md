@@ -116,7 +116,7 @@ scripts/cleanup-live-test-users.sh \
 
 ## 3. `docs/MANUAL_TESTS.md` との自動化カバレッジ対応表
 
-`docs/MANUAL_TESTS.md`（MT-1〜MT-69）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
+`docs/MANUAL_TESTS.md`（MT-1〜MT-70）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
 
 ### 外部から自動検証可能（本スイートでカバー）
 
@@ -183,6 +183,7 @@ scripts/cleanup-live-test-users.sh \
 | MT-67 | 保存前差分確認モーダル（オンライン／オフライン直接保存・メタデータ差分・`+N/-M`・コンテキスト `0`／全文切替・コマンドパレット起動）、日本語文字／ASCII 単語インライン `<mark>` ハイライト、広幅 Side-by-Side／Unified 切替＆旧新行番号ガター、2 版比較 `GET /revisions/compare?context=0..50`（境界 `0`/`10`/`50`/`-1`/`51` 検証含む）、409 競合 3-way マージインライン強調、および PC コンパクト／モバイル 360×640・320×568 自動 Unified フォールバック＆標準 44px（API + `31-m53-diff-before-save-inline-and-sbs.spec.mjs`） | API + E2E | 極端に長い単一行（4,096 文字超）や 300 ペア超での行単位フォールバック・大量差分「すべて表示」展開、およびダークモードでのインライン強調コントラスト目視確認は単体テスト（`common/test/Spec.hs` / `client/test/Spec.hs`）および一部手動で補完 |
 | MT-68 | ユーザー設定・ショートカット・マクロ・カーソル位置のマルチ端末サーバ同期（`GET/PUT /api/auth/preferences` 401/403/409/413・16 KiB 超正常 PUT・`GET/PUT /api/auth/preferences/cursors` LWW バッチ・所有者分離・文書完全削除カスケード・`X-TamaTsuzura-User-Id`・`no-store`）、未ログインゲスト表示 FOUC 維持、2 ブラウザ（PC 1280×860＋モバイル 360×640 タッチ）間同期と端末固有 7 項目非汚染、表示設定の端末独立化（`この端末のみ`）＆手動同期、マクロ／ショートカット JSON 入出力往復＆不正／種別不一致拒否、M33 ログアウト全消去＆ゲスト基準復帰、および 360px/320px 横溢れゼロ＆標準 44px（API + `32-m54-preferences-and-cursor-sync.spec.mjs`） | API + E2E | 既存 v8 SQLite DB 実機マイグレーション・`tamatsuzura-admin delete-user` カスケード・2 端末同時オフライン編集の 409 自動 3-way マージ・256 KiB 超過ファイル拒否（ブラウザ側）およびダークモード視覚確認は単体テスト（`StorageSpec.hs` / `AuthApiSpec.hs` / `client/test/Spec.hs` / `browser-bridge.test.mjs`）および一部手動で補完 |
 | MT-69 | 12 桁コンテンツハッシュ付き minified/事前圧縮アセット（`.br`/`.gz`）配信、`Accept-Encoding` ネゴシエーション（`br` / `br;q=0, gzip` / `identity`）・`Vary: Accept-Encoding`・`Cache-Control: public, max-age=31536000, immutable`・`application/wasm`・`index.html`/`sw.js` `no-cache` 維持、SW プリキャッシュ＆差分再利用構造確認、起動 503 失敗／起動タイムアウト／実行時 `WebAssembly.RuntimeError` クラッシュ自己復旧 UI（IndexedDB ドラフト保護案内・44px タッチターゲット・360px ゼロ横溢れ・再読み込み／キャッシュ消去復帰）、および M38 バージョン情報モーダル「キャッシュを再構築」（インライン確認・未保存警告・オフライン遮断・320px コンパクト・リロード前 IndexedDB ドラフト確定＆保持）（API + `33-m55-delivery-and-boot-recovery.spec.mjs`） | API + E2E | Apache 実共有ホスティングでの `mod_rewrite` + `mod_headers` 二重圧縮非発生確認・iOS Safari 実機での起動メモリ削減体感および低速回線での進捗バー目視確認は単体テスト（`StaticSpec.hs` / `sw.test.mjs` / `boot-recovery.test.mjs` / `browser-bridge.test.mjs` / `Spec.hs`）・`setup.sh --dry-run` および一部手動で補完 |
+| MT-70 | ブラウザタブタイトル（`document.title`）への開いている文書タイトル同期（未ログイン／未選択／ゴミ箱移動後／ログアウト後／狭幅 360×640 モバイル一覧復帰時の `TamaTsuzura` 復帰、無題時 `無題 - TamaTsuzura`、未保存変更時の先頭 `* ` 付与とタイトル入力中における保存済みタイトル維持、保存後の新タイトル反映、一覧切替・戻る／進む・リロード追従、およびゴミ箱文書閲覧時の `* ` なし表示）（`34-m58-browser-tab-title.spec.mjs`） | E2E | 複数ブラウザタブを並べた際のブラウザタブバー上の視覚判別、およびマルチタブ同期・過去リビジョン復元・3-way マージ保存・オフライン保存・401 失効経路はクライアント単体テスト（`Spec.hs`）および一部手動で補完 |
 
 ### 外部からの自動化対象外（引き続き手動検証またはローカル検証）
 
