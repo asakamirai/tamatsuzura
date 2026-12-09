@@ -1310,3 +1310,32 @@
     - `e2e/tests/{02,17,29,30}-*.spec.mjs` 等の既存 E2E におけるフィルタ展開・フォルダ選択手順を新 UI 契約（既定折りたたみ＋フォルダ階層ツリー一本化）へ整合させ、M61 専用検証（PC 1280×720 / 1280×800 での既定折りたたみによる文書一覧高さ拡張、展開時のフォルダツリー＋1 行セレクト・重複フォルダ `<select>` 不在、折りたたみ中の適用中バッジ＆サマリ＆解除動作、低画面高での一覧潰れ防止、モバイル 360×640 / 320×568 コンパクト＆標準 44px）を実ブラウザ検証し、既存 E2E 全件のリグレッションなしを確認する。
     - `docs/MANUAL_TESTS.md`（MT-4 / MT-35 / MT-53 / MT-65 更新・MT-73 追加）・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/history/M61.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
 - **完了条件**: PC ブラウザ（例: 1280×720 / 1280×800）で初期表示時に詳細フィルタとフォルダ階層ツリーが折りたたまれ、上部クロームのスリム化と合わせて文書一覧の表示領域が大幅に広がり、絞込トグル展開時は重複ドロップダウンなしの 1 行セレクト＋フォルダ階層ツリーで快適に絞り込めること、およびモバイル（コンパクト＆標準 44px）との整合が `scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M62: 文書ごとの Markdown プレビュー状態ローカル記憶（ブラウザ／PWA 共通・端末設定 ON/OFF 対応）
+- **目的**: ブラウザ（通常ブラウザ・PWA 共通）で Markdown 文書を開く際、前回その文書で利用していたプレビュー状態（編集・分割・閲覧）を端末ローカルに記憶・復元できるようにし、閲覧中心の文書と執筆・分割プレビュー中心の文書を行き来したりリロード／再訪問した際の手間をなくす。あわせて端末ローカルの ON/OFF 設定により、スマートフォン PWA 等で「常に編集モードで開く」運用にも切り替えられるようにする。
+- **前提・制約**:
+  - **保存範囲とサーバ非依存（ローカル完結）**:
+    - 記憶対象は Markdown 文書ごとのプレビュー状態（`ModeEdit` / `ModeSplit` / `ModePreview`）とし、**サーバ DB には一切保存しない**（REST API・SQLite スキーマ・M54 マルチ端末サーバ同期ペイロード `UserPreferencesPayload` は変更しない）。
+    - クライアント側 IndexedDB のスキーマを `DB_VERSION = 7` へ安全にアップグレード（既存ストアのデータ保持）し、複合主キー `["ownerId", "docId"]` で所有者分離した専用オブジェクトストア `doc_view_modes`（`{ ownerId, docId, viewMode, updatedAt }`・ユーザー上限 500 件 LRU 整理）に永続化する。
+  - **ブラウザ・PWA 共通動作と端末ローカル ON/OFF 設定**:
+    - `DisplaySettings` の端末固有項目（サーバ同期対象外の 8 項目目・`localStorage` 保存・`scrubSyncedDisplaySettingsToGuest` 維持）として `rememberDocViewMode :: !Bool`（既定 `True`＝記憶する）を追加する。
+    - 表示設定バー内の **詳細設定** アコーディオンから、端末ローカル設定として **文書ごとの表示モード記憶**（`記憶する` / `常に編集`）を切り替えられるようにする。通常ブラウザと PWA（`display-mode: standalone`）で共通に動作しつつ、端末・用途ごとに ON/OFF を使い分けられる（iOS ホーム画面追加 PWA は独立ストレージのため Safari 本体と個別設定可能。PC/Android Chrome の PWA は同オリジン `localStorage`/IndexedDB を共有する）。
+    - `rememberDocViewMode == False`（常に編集）のときは、文書オープン時に記憶値を適用せず `ModeEdit` で開き、モード切替時も既存の記憶済みレコードを破壊・新規記録しない（再度 ON に戻した際に以前の記憶を復元できる）。
+  - **明示切替のみ記録・一時フォールバック非上書き**:
+    - 記憶の書き込みは、`rememberDocViewMode == True` かつ Markdown 文書（`FormatMarkdown`）に対してユーザーが明示的にモードを切り替えた操作のみ（モード切替ボタン `SetEditorViewMode`、`Ctrl+Alt+P` / `Cmd+Option+P` トグル `EvtTogglePreview`、コマンドパレットの表示モード切替、縦書き切替に伴うプレビュー自動遷移）で行う。未記憶文書を開いた初期状態や復元自体では書き込まず、LRU 500 件枠の浪費を防ぐ。
+    - プレーンテキスト文書（`FormatPlainText`）の表示・形式変更による `ModeEdit` 正規化、および狭幅モバイル（`< 900px`）でのオープンやウィンドウ幅縮小（`ViewportNarrowChanged True` / `ViewportCompactChanged True`）に伴う `ModeSplit` → `ModeEdit` の一時フォールバックでは、IndexedDB 上の記憶値を上書きしない（広幅で再度開いた際や Markdown へ戻した際に元の `ModeSplit` / `ModePreview` 記憶を保持する）。
+  - **文書オープン・起動レース・ライフサイクル・マルチタブ整合**:
+    - `rememberDocViewMode == True` で Markdown 文書を開いたとき（一覧選択・クイックスイッチャー・ブラウザ戻る／進む `popstate`・URL 直接アクセス／リロード・オフラインキャッシュ起動・ゴミ箱内 Markdown 文書閲覧）は、その文書の記憶モードを復元する（狭幅時は `ModeSplit` のみ一時的に `ModeEdit` 表示）。未記憶文書および新規作成・複製文書は既定の `ModeEdit` で開く。
+    - 起動時やディープリンク直接アクセス時に `DocumentLoaded` が IndexedDB `DocViewModesLoaded` より先行するレースに備え、セッション内で手動切替済みの文書を追跡（`viewModeTouchedDocIds` 等）し、未操作の開いている Markdown 文書へ `DocViewModesLoaded` 到着時に安全に遅延適用する（`ModePreview` 復元時はエディタ自動フォーカス抑止・検索パネル整合を維持）。
+    - 既存の `doc_cursor_positions` と同様のライフサイクル保護を実装する：オフライン仮 ID（`local-*`）の正規 ID 昇格時キー付け替え、文書完全削除（単体削除・ゴミ箱一括空にする・オフライン `local-*` 削除）時の掃除（ゴミ箱への論理削除時は保持）、明示的ログアウト／全セッション失効／オフラインローカルログアウト時の対象ユーザー全件消去、401 失効／別ユーザー切替時のメモリ状態リセット、および `BroadcastChannel` 経由のマルチタブ間メモリマップ同期（他タブの現在表示中モードは強制変更せず次回オープン時に反映）。
+- **作業項目**:
+  - **Phase 1（IndexedDB `doc_view_modes`・端末ローカル ON/OFF 設定・MVU 記憶／復元／ライフサイクル実装と単体テスト）**:
+    - `src/client/web/bridge/{db,layout-scroll,offline-store}.js`・`src/client/web/browser-bridge.js`・`src/client/web/browser-bridge.test.mjs` を更新し、`DB_VERSION = 7` マイグレーション、`doc_view_modes` の所有者分離 CRUD・LRU 500 件整理・ID 昇格 rename・ユーザー全件消去・マルチタブ通知、`DisplaySettings.rememberDocViewMode` の正規化／ゲストスクラブ維持を実装・単体テストする。
+    - `TamaTsuzura.Client.{OfflineSync,State,Action,Ffi,I18n,App}`・`State.Helpers`・`Update/{Display,Documents,Editor,OfflineSync,Auth,Core}`・`View.Chrome` を更新し、端末ローカル設定 UI、文書別記憶マップ管理、明示切替記録、一時フォールバック非上書き、起動時レース遅延適用、`local-*` 昇格／完全削除／ログアウト／マルチタブ整合を実装する。
+    - `src/client/test/Spec.hs` へ既存モード切替テストの整合および M62 単体テスト（文書別記憶／未記憶 `ModeEdit`、ON/OFF 切替と非破壊保持、プレーンテキスト／狭幅フォールバック非上書き、起動レース遅延適用、昇格／完全削除／ログアウト／マルチタブ）を追加し、`scripts/check.sh` を通過させる。
+  - **Phase 2（Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - `e2e/` へ M62 専用 E2E テストを追加し、実ブラウザで複数 Markdown 文書ごとの編集／分割／閲覧の記憶・文書切替・リロード／URL 直接アクセス復元、プレーンテキスト経由およびウィンドウ幅縮小→再拡大での `ModeSplit` 記憶非破壊、表示設定 OFF（「常に編集」）切替と再 ON 復元、狭幅モバイル（360px）での編集／閲覧記憶と `ModeSplit` 安全フォールバック、オフライン利用、ログアウト時データ消去を検証し、既存 E2E 全件のリグレッションなしを確認する。
+    - `docs/MANUAL_TESTS.md`（PWA インストール起動での確認および iOS／Chrome ストレージ共有差の留意点含む）・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/history/M62.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
+- **完了条件**: ブラウザおよび PWA で Markdown 文書ごとに編集・分割・閲覧のプレビュー状態が端末内 IndexedDB へローカル記憶（サーバ DB 非保存）され、文書再オープン・リロード・URL 直接アクセス時に同じ状態で開くこと、プレーンテキスト表示や一時的な狭幅縮小で記憶値が破壊されないこと、端末ローカルの表示設定で ON/OFF を切り替えられること、およびログアウト消去・オフライン仮 ID 昇格・完全削除掃除が `scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
