@@ -365,6 +365,8 @@ data ClientEnv = ClientEnv
       -- ^ ドラフト退避時刻の取得関数 (テスト時は決定的クロック注入可)
     , router             :: !BrowserRouter
       -- ^ ブラウザ URL 読み取り・History API 更新クライアント (テスト時はモック注入可)
+    , setDocumentTitle   :: !(Text -> IO ())
+      -- ^ ブラウザタブタイトル (@document.title@) の更新関数 (テスト時はモック注入可)
     }
 
 -- | 既定のオリジンルート ('defaultAppBasePath') を用いて標準のブラウザ JSFFI 'ClientEnv' を構築する。
@@ -387,6 +389,7 @@ defaultClientEnvWithBase appBase client exts msgs = ClientEnv
     , fileTransfer       = browserFileTransferClient
     , getCurrentUtcTime  = getCurrentTime
     , router             = browserRouter appBase
+    , setDocumentTitle   = Ffi.setDocumentTitle
     }
 
 -- | サーバとの接続状態。
@@ -1483,6 +1486,8 @@ data ClientState = ClientState
       -- ^ 直近ブラウザ側ドラフトブリッジへ同期した軽量ドラフト文脈キー (本文コピーなしで離脱時 180ms 未送信分を同期フラッシュするため)
     , lastSyncedCursorContextKey   :: !(Maybe (UserId, DocumentId))
       -- ^ 直近ブラウザ側オフラインブリッジへ同期したカーソル回収文脈 @(ownerId, docId)@ (@pagehide@ / @visibilitychange@ 同期回収用)
+    , lastSyncedDocumentTitle      :: !(Maybe Text)
+      -- ^ 直近ブラウザ側へ同期したタブタイトル (@document.title@、変化時のみ更新して毎打鍵の DOM 書き換えを抑止)
     , previewDebounceSeq           :: !Int
       -- ^ 分割プレビュー更新デバウンスの世代番号 (古いタイマー応答を無視する)
     , hasCachedPreview             :: !Bool
@@ -1790,6 +1795,7 @@ initialClientStateWithBase initBasePath exts =
             , lastBeforeUnloadGuard        = False
             , lastSyncedDraftContextKey    = Nothing
             , lastSyncedCursorContextKey   = Nothing
+            , lastSyncedDocumentTitle      = Nothing
             , previewDebounceSeq           = 0
             , hasCachedPreview             = False
             , cachedPreviewSource          = ""

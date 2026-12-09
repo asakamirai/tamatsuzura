@@ -107,6 +107,7 @@ module TamaTsuzura.Client.App
     , isDraftDirty
     , isCurrentDocumentDirty
     , shouldGuardUnload
+    , computeBrowserTitle
     , isNarrowCompactActive
     , isExtQuickBarExpanded
     , isListFiltersExpanded
@@ -358,6 +359,7 @@ import           TamaTsuzura.Client.State.Helpers
     , isDraftDirty
     , isCurrentDocumentDirty
     , shouldGuardUnload
+    , computeBrowserTitle
     , applyPendingSavesToBulkDocs
     , isNarrowCompactActive
     , canUseSideBySideDiff
@@ -403,7 +405,8 @@ import qualified TamaTsuzura.Client.Update.PrefsSync    as UpdatePrefs
 import qualified TamaTsuzura.Client.Update.Revisions    as UpdateRevisions
 
 -- | Miso の MVU 更新関数。純粋な状態更新・認証状態管理・API 呼び出し・CodeMirror 6 コマンド送出を調停し、
--- 未保存変更や保存通信状態の遷移に応じてブラウザの @beforeunload@ 離脱確認ガードを自動同期する。
+-- 遷移後の状態に応じてブラウザの @beforeunload@ 離脱確認ガード・ドラフト/カーソル回収文脈・
+-- タブタイトル (@document.title@) を自動同期する。
 updateClient :: ClientEnv -> ClientAction -> Effect () () ClientState ClientAction
 updateClient env action = do
     st0 <- get
@@ -541,6 +544,11 @@ updateClient env action = do
     when (stFinal.lastSyncedCursorContextKey /= nextCursorCtxKey) $ do
         modify (\ s -> s { lastSyncedCursorContextKey = nextCursorCtxKey })
         io_ (env.offlineStore.setActiveCursorContext nextCursorCtxKey)
+    let nextBrowserTitle :: Text
+        nextBrowserTitle = computeBrowserTitle env.messages stFinal
+    when (stFinal.lastSyncedDocumentTitle /= Just nextBrowserTitle) $ do
+        modify (\ s -> s { lastSyncedDocumentTitle = Just nextBrowserTitle })
+        io_ (env.setDocumentTitle nextBrowserTitle)
 
 -- | すべての 'ClientAction' を各ドメイン更新モジュールへ網羅的に振り分ける内部ディスパッチャ。
 updateClientCore :: ClientEnv -> ClientAction -> Effect () () ClientState ClientAction

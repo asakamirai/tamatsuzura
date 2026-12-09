@@ -176,6 +176,7 @@ import           TamaTsuzura.Client.App
     , buildListQueryFromFilter
     , buildRecoveryRequestFromStoredDraft
     , canUseSideBySideDiff
+    , computeBrowserTitle
     , currentAuthSession
     , currentUserProfile
     , currentUserId
@@ -20515,6 +20516,335 @@ spec = do
             Txt.isInfixOf "tt-shortcuts-edit-toggle" htmlMobileScView `shouldBe` False
             Txt.isInfixOf "tt-shortcuts-error-box" htmlMobileScView `shouldBe` False
 
+    describe "M58 browser tab title synchronization" $ do
+        it "computes default, titled, untitled, dirty, trashed, narrow-pane, and custom-catalog titles purely" $ do
+            sessionAlice <- mkSampleAuthSession "user-m58-pure" "alice" (Just "Alice")
+            titledDoc    <- mkSampleDocument "doc-m58-titled" "銀河鉄道の夜"
+            untitledDoc  <- mkSampleDocument "doc-m58-untitled" ""
+            let trashedDoc :: Document
+                trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) titledDoc
+
+                baseAuthed :: ClientState
+                baseAuthed = mkAuthenticatedStateFor sessionAlice
+
+                baseOffline :: ClientState
+                baseOffline = (initialClientState bundledExtensions)
+                    { authState = AuthOfflineCached sessionAlice.user
+                    }
+
+            -- 1) Unauthenticated states always use default appTitle even if a document were selected
+            computeBrowserTitle jaMessages (initialClientState bundledExtensions)
+                `shouldBe` "TamaTsuzura"
+            computeBrowserTitle jaMessages
+                (initialClientState bundledExtensions)
+                    { authState        = AuthUnauthenticated emptyAuthFormState
+                    , selectedDocument = Just titledDoc
+                    , mobilePane       = PaneEditor
+                    }
+                `shouldBe` "TamaTsuzura"
+
+            -- 2) Authenticated without selected document uses default appTitle
+            computeBrowserTitle jaMessages baseAuthed `shouldBe` "TamaTsuzura"
+
+            -- 3) Authenticated / offline-cached with clean titled or untitled document
+            computeBrowserTitle jaMessages baseAuthed { selectedDocument = Just titledDoc, mobilePane = PaneEditor }
+                `shouldBe` "銀河鉄道の夜 - TamaTsuzura"
+            computeBrowserTitle jaMessages baseOffline { selectedDocument = Just titledDoc, mobilePane = PaneEditor }
+                `shouldBe` "銀河鉄道の夜 - TamaTsuzura"
+            computeBrowserTitle jaMessages baseAuthed { selectedDocument = Just untitledDoc, mobilePane = PaneEditor }
+                `shouldBe` "無題 - TamaTsuzura"
+
+            -- 4) Dirty flags prefix with "* " while keeping saved DocumentTitle (ignoring unsaved draft.titleInput)
+            let draftEdited :: EditorDraft
+                draftEdited = withDraftTitle "保存前の下書きタイトル" (draftFromDocument titledDoc)
+            computeBrowserTitle jaMessages baseAuthed
+                { selectedDocument = Just titledDoc
+                , mobilePane       = PaneEditor
+                , draft            = draftEdited
+                , draftMetaDirty   = True
+                }
+                `shouldBe` "* 銀河鉄道の夜 - TamaTsuzura"
+            computeBrowserTitle jaMessages baseAuthed
+                { selectedDocument = Just titledDoc
+                , mobilePane       = PaneEditor
+                , draftBodyDirty   = True
+                }
+                `shouldBe` "* 銀河鉄道の夜 - TamaTsuzura"
+            computeBrowserTitle jaMessages baseAuthed
+                { selectedDocument     = Just untitledDoc
+                , mobilePane           = PaneEditor
+                , hasPendingEditorBody = True
+                }
+                `shouldBe` "* 無題 - TamaTsuzura"
+
+            -- 5) Trashed documents show saved title without dirty indicator
+            computeBrowserTitle jaMessages baseAuthed
+                { selectedDocument = Just trashedDoc
+                , mobilePane       = PaneEditor
+                , draftBodyDirty   = True
+                }
+                `shouldBe` "銀河鉄道の夜 - TamaTsuzura"
+
+            -- 6) Narrow mobile list pane reverts to appTitle; narrow editor pane & desktop keep document title
+            computeBrowserTitle jaMessages baseAuthed
+                { selectedDocument = Just titledDoc
+                , isNarrowViewport = True
+                , mobilePane       = PaneList
+                }
+                `shouldBe` "TamaTsuzura"
+            computeBrowserTitle jaMessages baseAuthed
+                { selectedDocument = Just titledDoc
+                , isNarrowViewport = True
+                , mobilePane       = PaneEditor
+                }
+                `shouldBe` "銀河鉄道の夜 - TamaTsuzura"
+            computeBrowserTitle jaMessages baseAuthed
+                { selectedDocument = Just titledDoc
+                , isNarrowViewport = False
+                , mobilePane       = PaneList
+                }
+                `shouldBe` "銀河鉄道の夜 - TamaTsuzura"
+
+            -- 7) Respects custom UiMessages catalog labels
+            let customMsgs :: UiMessages
+                customMsgs = jaMessages { appTitle = "MyEditor", untitledDocument = "Untitled" }
+            computeBrowserTitle customMsgs baseAuthed `shouldBe` "MyEditor"
+            computeBrowserTitle customMsgs baseAuthed { selectedDocument = Just untitledDoc, mobilePane = PaneEditor }
+                `shouldBe` "Untitled - MyEditor"
+
+        it "syncs document.title via updateClient on open, edit, save, untitled create, offline save, restore, multi-tab reload, narrow pane, and logout without duplicate writes" $ do
+            sessionAlice <- mkSampleAuthSession "user-m58-mvu" "alice" (Just "Alice")
+            docInitial   <- mkSampleDocument "doc-m58-1" "保存済みタイトル"
+            docSaved     <- mkSampleDocument "doc-m58-1" "確定後の新タイトル"
+            docUntitled  <- mkSampleDocument "doc-m58-2" ""
+            docRenamed   <- mkSampleDocument "doc-m58-1" "別タブ更新タイトル"
+            docRestored  <- mkSampleDocument "doc-m58-1" "復元版タイトル"
+
+            titleLogRef <- newIORef ([] :: [Text])
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+            let env :: ClientEnv
+                env = baseEnv
+                    { setDocumentTitle = \ nextTitle -> modifyIORef' titleLogRef (\ xs -> xs <> [nextTitle])
+                    }
+
+                stAuthed :: ClientState
+                stAuthed = mkAuthenticatedStateFor sessionAlice
+
+            -- 1) Opening a document sets "<saved title> - TamaTsuzura"
+            let stOpening :: ClientState
+                stOpening = stAuthed { openingDocumentId = Just docInitial.id }
+            (stOpened, _) <- runUpdateStep env (DocumentLoaded stOpening.authSessionSeq docInitial.id (Right docInitial)) stOpening
+            stOpened.lastSyncedDocumentTitle `shouldBe` Just "保存済みタイトル - TamaTsuzura"
+            readIORef titleLogRef `shouldReturn` ["保存済みタイトル - TamaTsuzura"]
+
+            -- 2) Unrelated UI action does not emit a duplicate setDocumentTitle call
+            (stToggled, _) <- runUpdateStep env ToggleDisplaySettings stOpened
+            readIORef titleLogRef `shouldReturn` ["保存済みタイトル - TamaTsuzura"]
+
+            -- 3) Editing title input adds "* " while keeping saved title; further typing does not duplicate calls
+            (stTitleDirty1, _) <- runUpdateStep env (UpdateDraftTitle "入力中の新タイトル") stToggled
+            (stTitleDirty2, _) <- runUpdateStep env (UpdateDraftTitle "入力中の新タイトル2") stTitleDirty1
+            stTitleDirty2.lastSyncedDocumentTitle `shouldBe` Just "* 保存済みタイトル - TamaTsuzura"
+            readIORef titleLogRef `shouldReturn`
+                [ "保存済みタイトル - TamaTsuzura"
+                , "* 保存済みタイトル - TamaTsuzura"
+                ]
+
+            -- 4) Reverting title input back to saved title clears "* "
+            (stReverted, _) <- runUpdateStep env (UpdateDraftTitle "保存済みタイトル") stTitleDirty2
+            stReverted.lastSyncedDocumentTitle `shouldBe` Just "保存済みタイトル - TamaTsuzura"
+            readIORef titleLogRef `shouldReturn`
+                [ "保存済みタイトル - TamaTsuzura"
+                , "* 保存済みタイトル - TamaTsuzura"
+                , "保存済みタイトル - TamaTsuzura"
+                ]
+
+            -- 5) Immediate editor dirty hint (EvtBodyDirty) prefixes "* " before body debounce completes
+            (stBodyPending, _) <- runUpdateStep
+                env
+                (EditorEventReceived (EvtBodyDirty emptyEditorStats (Just (toText docInitial.id)) (Just stReverted.editorSyncVersion)))
+                stReverted
+            stBodyPending.lastSyncedDocumentTitle `shouldBe` Just "* 保存済みタイトル - TamaTsuzura"
+            readIORef titleLogRef `shouldReturn`
+                [ "保存済みタイトル - TamaTsuzura"
+                , "* 保存済みタイトル - TamaTsuzura"
+                , "保存済みタイトル - TamaTsuzura"
+                , "* 保存済みタイトル - TamaTsuzura"
+                ]
+
+            -- 6) Online save completion updates to the newly saved title and removes "* "
+            let stBeforeSave :: ClientState
+                stBeforeSave = stTitleDirty2
+                    { savingDocument     = Just (docInitial.id, draftFromDocument docSaved)
+                    , savingBaseDocument = Just docInitial
+                    , draft              = draftFromDocument docSaved
+                    }
+            writeIORef titleLogRef []
+            (stSaved, _) <- runUpdateStep env (DocumentSaved stBeforeSave.authSessionSeq docInitial.id (Right docSaved)) stBeforeSave
+            stSaved.lastSyncedDocumentTitle `shouldBe` Just "確定後の新タイトル - TamaTsuzura"
+            readIORef titleLogRef `shouldReturn` ["確定後の新タイトル - TamaTsuzura"]
+
+            -- 7) Offline save updates selectedDocument title and clears "* "
+            writeIORef titleLogRef []
+            let stOfflineEditing :: ClientState
+                stOfflineEditing = stSaved { networkStatus = NetworkOffline }
+            (stOfflineDirty, _) <- runUpdateStep env (UpdateDraftTitle "オフライン保存タイトル") stOfflineEditing
+            readIORef titleLogRef `shouldReturn` ["* 確定後の新タイトル - TamaTsuzura"]
+            (stOfflineSaved, _) <- runActionQueue env [SaveCurrentDocument] stOfflineDirty
+            stOfflineSaved.lastSyncedDocumentTitle `shouldBe` Just "オフライン保存タイトル - TamaTsuzura"
+            readIORef titleLogRef `shouldReturn`
+                [ "* 確定後の新タイトル - TamaTsuzura"
+                , "オフライン保存タイトル - TamaTsuzura"
+                ]
+
+            -- 8) Multi-tab document reload updates tab title to remote renamed title
+            writeIORef titleLogRef []
+            (stTabReloaded, _) <- runUpdateStep
+                env
+                (TabDocReloaded stSaved.authSessionSeq docInitial.id False (Right docRenamed))
+                stSaved
+            stTabReloaded.lastSyncedDocumentTitle `shouldBe` Just "別タブ更新タイトル - TamaTsuzura"
+            readIORef titleLogRef `shouldReturn` ["別タブ更新タイトル - TamaTsuzura"]
+
+            -- 9) Revision restore updates tab title to restored revision's title
+            writeIORef titleLogRef []
+            let stRestoring :: ClientState
+                stRestoring = stTabReloaded { restoringRevisionDoc = Just docInitial.id }
+            (stRestored, _) <- runUpdateStep
+                env
+                (RevisionRestored stRestoring.authSessionSeq docInitial.id (Right docRestored))
+                stRestoring
+            stRestored.lastSyncedDocumentTitle `shouldBe` Just "復元版タイトル - TamaTsuzura"
+            readIORef titleLogRef `shouldReturn` ["復元版タイトル - TamaTsuzura"]
+
+            -- 10) Narrow mobile ReturnToList reverts to "TamaTsuzura"; popstate / desktop resize restores document title
+            writeIORef titleLogRef []
+            let stNarrow :: ClientState
+                stNarrow = stRestored { isNarrowViewport = True, mobilePane = PaneEditor }
+            (stNarrowList, _) <- runUpdateStep env ReturnToList stNarrow
+            stNarrowList.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
+            (stNarrowBack, _) <- runUpdateStep env (BrowserPopState ("/documents/" <> toText docInitial.id)) stNarrowList
+            stNarrowBack.lastSyncedDocumentTitle `shouldBe` Just "復元版タイトル - TamaTsuzura"
+            (stNarrowListAgain, _) <- runUpdateStep env ReturnToList stNarrowBack
+            (stWidened, _) <- runUpdateStep env (ViewportNarrowChanged False) stNarrowListAgain
+            stWidened.lastSyncedDocumentTitle `shouldBe` Just "復元版タイトル - TamaTsuzura"
+            readIORef titleLogRef `shouldReturn`
+                [ "TamaTsuzura"
+                , "復元版タイトル - TamaTsuzura"
+                , "TamaTsuzura"
+                , "復元版タイトル - TamaTsuzura"
+                ]
+
+            -- 11) Creating an untitled document sets "無題 - TamaTsuzura"
+            writeIORef titleLogRef []
+            let stCreating :: ClientState
+                stCreating = stWidened { isCreatingDocument = True }
+            (stCreated, _) <- runUpdateStep env (DocumentCreated stCreating.authSessionSeq (Right docUntitled)) stCreating
+            stCreated.lastSyncedDocumentTitle `shouldBe` Just "無題 - TamaTsuzura"
+            readIORef titleLogRef `shouldReturn` ["無題 - TamaTsuzura"]
+
+            -- 12) Logging out reverts document.title to "TamaTsuzura"
+            writeIORef titleLogRef []
+            (stLoggedOut, _) <- runUpdateStep env (LoggedOut stCreated.authSessionSeq (Right ())) stCreated
+            stLoggedOut.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
+            readIORef titleLogRef `shouldReturn` ["TamaTsuzura"]
+
+        it "syncs document.title across initial auth, 401 session expiry, 3-way merge save, soft/permanent delete, pending body flush, and recursive palette dispatch" $ do
+            sessionAlice <- mkSampleAuthSession "user-m58-edge" "alice" (Just "Alice")
+            docBase      <- mkSampleDocument "doc-m58-edge-1" "元の文書"
+            docMerged    <- mkSampleDocument "doc-m58-edge-1" "マージ後タイトル"
+            let docTrashed :: Document
+                docTrashed = withDocDeletedAt (Just sampleLaterUtcTime) docMerged
+
+            titleLogRef <- newIORef ([] :: [Text])
+            pendingRef  <- newIORef (Nothing :: Maybe PendingEditorBody)
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+            let env :: ClientEnv
+                env = baseEnv
+                    { setDocumentTitle   = \ nextTitle -> modifyIORef' titleLogRef (\ xs -> xs <> [nextTitle])
+                    , consumePendingBody = readIORef pendingRef
+                    }
+
+            -- 1) Boot (AuthChecking -> AuthUnauthenticated / AuthAuthenticated with no doc) emits "TamaTsuzura" once with no duplicates
+            let stInit :: ClientState
+                stInit = initialClientState bundledExtensions
+            (stInitialized, _) <- runUpdateStep env Initialize stInit
+            stInitialized.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
+            readIORef titleLogRef `shouldReturn` ["TamaTsuzura"]
+
+            (stUnauth, _) <- runUpdateStep env (AuthSessionChecked stInitialized.authSessionSeq (Left (ClientHttpError 401 "Unauthorized"))) stInitialized
+            stUnauth.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
+            (stAuthedBoot, _) <- runUpdateStep env (AuthSessionChecked stUnauth.authSessionSeq (Right sessionAlice)) stUnauth
+            stAuthedBoot.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
+            readIORef titleLogRef `shouldReturn` ["TamaTsuzura"]
+
+            -- 2) Pending body flush (hasPendingEditorBody && requiresPendingBodyFlush) avoids duplicate writes and clears "*" on reverted PendingBodySynced
+            let stOpening :: ClientState
+                stOpening = stAuthedBoot { openingDocumentId = Just docBase.id }
+            (stOpened, _) <- runUpdateStep env (DocumentLoaded stOpening.authSessionSeq docBase.id (Right docBase)) stOpening
+            (stPending, _) <- runUpdateStep
+                env
+                (EditorEventReceived (EvtBodyDirty emptyEditorStats (Just (toText docBase.id)) (Just stOpened.editorSyncVersion)))
+                stOpened
+            stPending.lastSyncedDocumentTitle `shouldBe` Just "* 元の文書 - TamaTsuzura"
+
+            writeIORef titleLogRef []
+            writeIORef pendingRef (Just (PendingEditorBody (toText docBase.body) emptyEditorStats (Just (toText docBase.id)) (Just stPending.editorSyncVersion)))
+            (stFlushStep, flushActions) <- runUpdateStep env ToggleStatsPopover stPending
+            readIORef titleLogRef `shouldReturn` []
+            case flushActions of
+                [PendingBodySynced ToggleStatsPopover mPendingBody] -> do
+                    (stFlushed, _) <- runUpdateStep env (PendingBodySynced ToggleStatsPopover mPendingBody) stFlushStep
+                    stFlushed.hasPendingEditorBody `shouldBe` False
+                    stFlushed.lastSyncedDocumentTitle `shouldBe` Just "元の文書 - TamaTsuzura"
+                    readIORef titleLogRef `shouldReturn` ["元の文書 - TamaTsuzura"]
+                other ->
+                    expectationFailure ("Expected single PendingBodySynced action, got " <> show (length other) <> " actions")
+
+            -- 3) Recursive dispatch via ExecutePaletteAppCommand emits no duplicate write and updates once when offline saving
+            writeIORef titleLogRef []
+            (stPaletteTheme, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] stOpened
+            stPaletteTheme.lastSyncedDocumentTitle `shouldBe` Just "元の文書 - TamaTsuzura"
+            readIORef titleLogRef `shouldReturn` []
+
+            let stOfflinePalette :: ClientState
+                stOfflinePalette = stOpened { networkStatus = NetworkOffline }
+            (stOfflineDirty, _) <- runUpdateStep env (UpdateDraftTitle "パレット保存タイトル") stOfflinePalette
+            writeIORef titleLogRef []
+            (stPaletteSaved, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdSaveDocument] stOfflineDirty
+            stPaletteSaved.lastSyncedDocumentTitle `shouldBe` Just "パレット保存タイトル - TamaTsuzura"
+            readIORef titleLogRef `shouldReturn` ["パレット保存タイトル - TamaTsuzura"]
+
+            -- 4) 3-way merge save (ConflictMergeSaved) updates tab title to merged title and clears "*"
+            writeIORef titleLogRef []
+            (stMergeSaved, _) <- runUpdateStep env (ConflictMergeSaved stOfflineDirty.authSessionSeq docBase.id (Right docMerged)) stOfflineDirty
+            stMergeSaved.lastSyncedDocumentTitle `shouldBe` Just "マージ後タイトル - TamaTsuzura"
+            readIORef titleLogRef `shouldReturn` ["マージ後タイトル - TamaTsuzura"]
+
+            -- 5) Soft delete clears selection -> "TamaTsuzura"; opening trashed doc shows title without "*"; permanent delete reverts to "TamaTsuzura"
+            writeIORef titleLogRef []
+            (stSoftDeleted, _) <- runUpdateStep env (DocumentSoftDeleted stMergeSaved.authSessionSeq docMerged.id (Right docTrashed)) stMergeSaved
+            stSoftDeleted.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
+            let stOpenTrashed :: ClientState
+                stOpenTrashed = stSoftDeleted { openingDocumentId = Just docTrashed.id }
+            (stTrashedOpened, _) <- runUpdateStep env (DocumentLoaded stOpenTrashed.authSessionSeq docTrashed.id (Right docTrashed)) stOpenTrashed
+            stTrashedOpened.lastSyncedDocumentTitle `shouldBe` Just "マージ後タイトル - TamaTsuzura"
+            (stPermDeleted, _) <- runUpdateStep env (DocumentPermanentlyDeleted stTrashedOpened.authSessionSeq docTrashed.id (Right ())) stTrashedOpened
+            stPermDeleted.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
+            readIORef titleLogRef `shouldReturn`
+                [ "TamaTsuzura"
+                , "マージ後タイトル - TamaTsuzura"
+                , "TamaTsuzura"
+                ]
+
+            -- 6) 401 session expiry while a document is open reverts tab title to "TamaTsuzura"
+            writeIORef titleLogRef []
+            let stExpiredOpening :: ClientState
+                stExpiredOpening = stMergeSaved { openingDocumentId = Just docMerged.id }
+            (stExpired, _) <- runUpdateStep env (DocumentLoaded stExpiredOpening.authSessionSeq docMerged.id (Left (ClientHttpError 401 "Unauthorized"))) stExpiredOpening
+            stExpired.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
+            readIORef titleLogRef `shouldReturn` ["TamaTsuzura"]
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -20805,6 +21135,7 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
             , fileTransfer       = transfer
             , getCurrentUtcTime  = pure sampleLaterUtcTime
             , router             = noopBrowserRouter defaultAppBasePath
+            , setDocumentTitle   = \ _ -> pure ()
             }
     pure (env, reqRef, cmdRef, savedDraftsRef, deletedIdsRef, exportsRef)
 

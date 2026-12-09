@@ -41,6 +41,7 @@ module TamaTsuzura.Client.State.Helpers
     , syncMetaDirtyFlag
     , clearDirtyFlags
     , shouldGuardUnload
+    , computeBrowserTitle
     , findOwnedPendingSave
     , overlayPendingSaveOnDocument
     , pendingSaveToDocument
@@ -1027,6 +1028,32 @@ shouldGuardUnload state =
         || case state.conflictMerge of
             Just (MergeReady ms) -> ms.isSavingMerge
             _                    -> False
+
+-- | 現在のクライアント状態からブラウザタブタイトル (@document.title@) に設定すべき文字列を算出する。
+-- 未認証・文書未選択・狭幅モバイルの一覧ペイン表示時は既定アプリ名 (@msgs.appTitle@) を返し、
+-- 文書表示時は保存済み文書タイトル (空タイトルは @msgs.untitledDocument@) を先頭に配置した
+-- @\<title\> - \<appTitle\>@ 形式とする。ゴミ箱外の文書に未保存変更がある場合は先頭に @\"* \"@ を付与する。
+-- タイトル入力欄の編集中 (保存前) は入力途中文字列ではなく保存済みタイトル ('Document.title') を維持し、
+-- 保存完了等で 'ClientState.selectedDocument' が更新された時点で新しいタイトルを反映する。
+computeBrowserTitle :: UiMessages -> ClientState -> Text
+computeBrowserTitle msgs state =
+    case (currentUserId state, state.selectedDocument) of
+        (Just _, Just doc)
+            | isEditorPaneVisible state ->
+                let rawTitle :: Text
+                    rawTitle = toText doc.title
+
+                    docLabel :: Text
+                    docLabel = if Txt.null rawTitle then msgs.untitledDocument else rawTitle
+
+                    dirtyPrefix :: Text
+                    dirtyPrefix =
+                        if not (isTrashed doc) && isCurrentDocumentDirty state
+                            then "* "
+                            else ""
+                in  dirtyPrefix <> docLabel <> " - " <> msgs.appTitle
+        _ ->
+            msgs.appTitle
 
 -- | 現在のレイアウト密度設定とビューポート幅において、狭幅コンパクト表示が有効かを判定する。
 -- @styles.css@ の 3 段階ルール（@compact@ は @<= 899px@、@auto@ は @<= 600px@）と同期させる。

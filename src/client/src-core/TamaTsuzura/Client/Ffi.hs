@@ -20,6 +20,7 @@ module TamaTsuzura.Client.Ffi
     , readLocationPathname
     , pushBrowserPath
     , replaceBrowserPath
+    , setDocumentTitle
     , delayMs
     , scrollElementIntoViewById
       -- * 通知トースト自動消去タイマー JSFFI
@@ -245,6 +246,10 @@ foreign import javascript unsafe
     "(() => { try { if (typeof window !== 'undefined' && window.history && typeof window.history.replaceState === 'function' && window.location) { if (window.location.pathname === $1) { return; } window.history.replaceState(null, '', $1); } } catch (_err) {} })()"
     jsReplaceBrowserPath :: JSVal -> IO ()
 
+foreign import javascript unsafe
+    "(() => { try { if (typeof document !== 'undefined' && document.title !== $1) { document.title = $1; } } catch (_err) {} })()"
+    jsSetDocumentTitle :: JSVal -> IO ()
+
 foreign import javascript safe
     "new Promise((resolve) => setTimeout(resolve, Math.max(0, $1)))"
     jsDelayMs :: Int -> IO ()
@@ -396,6 +401,18 @@ replaceBrowserPath targetPath = do
     jsReplaceBrowserPath pathVal
 #else
 replaceBrowserPath _targetPath = pure ()
+#endif
+
+-- | ブラウザのタブタイトル (@document.title@) を更新する。
+-- 現在の @document.title@ と一致する場合は不要な DOM 書き換えを抑止し、
+-- ネイティブビルド時 (非 Wasm) は副作用を行わない。
+setDocumentTitle :: Text -> IO ()
+#ifdef WASM
+setDocumentTitle titleText = do
+    titleVal <- toJSVal titleText
+    jsSetDocumentTitle titleVal
+#else
+setDocumentTitle _titleText = pure ()
 #endif
 
 -- | 指定ミリ秒だけ待機する (ブラウザ Wasm 実行時は @setTimeout@ による非同期待機)。
