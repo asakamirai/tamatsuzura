@@ -284,10 +284,10 @@ noStoreCacheMiddleware app req respond =
                 Nothing -> respond (Wai.mapResponseHeaders (("Cache-Control", "no-store") :) res)
 
 -- | 既定の Web アプリ向け Content-Security-Policy (GHC Wasm 実行に必要な @'wasm-unsafe-eval'@ を許可しつつ
--- 外部スクリプト・インラインイベントハンドラ・フレーム・プラグインを遮断する)。
+-- 外部スクリプト・インラインイベントハンドラ・フレーム・プラグインを遮断し、Trusted Types で DOM XSS シンクを封鎖する)。
 defaultContentSecurityPolicy :: ByteString
 defaultContentSecurityPolicy =
-    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; frame-src 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; frame-src 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; require-trusted-types-for 'script'; trusted-types tamatsuzura-sw"
 
 -- | API レスポンス (@/api/*@) 向けの厳格な Content-Security-Policy。
 -- JSON 応答上でのスクリプト実行・リソース読み込み・フレーム埋め込みを全面禁止する。

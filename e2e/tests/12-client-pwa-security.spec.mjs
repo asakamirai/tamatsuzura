@@ -661,4 +661,147 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
       await context.close();
     }
   });
+
+  test('Trusted Types CSP locks down DOM XSS sinks while Service Worker, CodeMirror 6, and Markdown preview run cleanly', async ({
+    browser,
+  }) => {
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      ignoreHTTPSErrors: process.env.TT_INSECURE === '1',
+      locale: 'ja-JP',
+      extraHTTPHeaders: getExtraHeaders(),
+    });
+    const page = await context.newPage();
+    const { pageErrors, consoleErrors } = attachErrorCollectors(page);
+    const api = new LiveApiClient();
+    const baseUrl = getBaseUrl();
+    const createdIds = [];
+    let usingExisting = false;
+    let authCreds = null;
+
+    try {
+      await page.addInitScript(() => {
+        window.__ttCspViolations = [];
+        document.addEventListener('securitypolicyviolation', (ev) => {
+          window.__ttCspViolations.push({
+            effectiveDirective: ev.effectiveDirective,
+            violatedDirective: ev.violatedDirective,
+            blockedURI: ev.blockedURI,
+            sample: ev.sample,
+          });
+        });
+      });
+
+      const rootResponse = await page.goto(`${baseUrl}/`, { waitUntil: 'domcontentloaded' });
+      expect(rootResponse).toBeTruthy();
+      const cspHeader = (await rootResponse.headerValue('content-security-policy')) || '';
+      expect(cspHeader).toContain("require-trusted-types-for 'script'");
+      expect(cspHeader).toContain('trusted-types tamatsuzura-sw');
+
+      await page.locator('.tt-shell, .tt-auth-card').first().waitFor({ state: 'visible', timeout: 30_000 });
+
+      // Ensure Service Worker registration completes cleanly under Trusted Types on secure contexts
+      const swResult = await page.evaluate(async () => {
+        if (!window.isSecureContext || !('serviceWorker' in navigator)) {
+          return { checked: false, active: false };
+        }
+        const reg = await navigator.serviceWorker.ready;
+        return { checked: true, active: Boolean(reg && reg.active) };
+      });
+      if (swResult.checked) {
+        expect(swResult.active).toBe(true);
+      }
+
+      // Exercise CodeMirror 6 editor mounting, rich Markdown editing, and Split/Preview rendering
+      // under active Trusted Types enforcement and securitypolicyviolation monitoring.
+      const auth = await loginOrRegisterShared(page, api, 'm33tt');
+      if (auth.creds) {
+        usingExisting = auth.usingExisting;
+        authCreds = auth.creds;
+        await createNewDocumentViaUi(page);
+        await page.locator('.tt-title-input').fill('Trusted Types 検証文書');
+        await setEditorBody(
+          page,
+          [
+            '# Trusted Types 見出し',
+            '',
+            '- [x] CodeMirror 6 入力',
+            '- [ ] Markdown プレビュー描画',
+            '',
+            '```js',
+            'const x = "<b>escaped</b>";',
+            '```',
+            '',
+            '[安全リンク](https://example.com) と｜漢字《かんじ》',
+          ].join('\n')
+        );
+        await saveDocumentViaUi(page);
+        const urlDocMatch = page.url().match(/\/documents\/([A-Za-z0-9_-]{1,64})\/?$/);
+        if (urlDocMatch) {
+          createdIds.push(urlDocMatch[1]);
+        }
+        await page.locator('.tt-mode-switch').getByRole('tab', { name: '分割' }).click();
+        const preview = page.locator('.tt-preview-pane');
+        await preview.waitFor({ state: 'visible', timeout: 10_000 });
+        await expect(preview).toContainText('Trusted Types 見出し');
+        await expect(preview).toContainText('CodeMirror 6 入力');
+        await expect(preview.locator('ruby rt')).toContainText('かんじ');
+      }
+
+      // Zero CSP / Trusted Types violations and zero console/page errors across boot, SW, editor, and preview
+      const bootViolations = await page.evaluate(() => window.__ttCspViolations.slice());
+      expect(bootViolations).toEqual([]);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+
+      // Verify browser actively blocks raw innerHTML injection and unauthorized/duplicate policies
+      // (eager policy initialization locks the tamatsuzura-sw slot even on non-secure HTTP origins)
+      const ttChecks = await page.evaluate(() => {
+        const hasTrustedTypes = Boolean(window.trustedTypes && typeof window.trustedTypes.createPolicy === 'function');
+        let innerHtmlBlocked = false;
+        let unauthorizedPolicyBlocked = false;
+        let duplicatePolicyBlocked = false;
+        try {
+          const el = document.createElement('div');
+          el.innerHTML = '<span>should-be-blocked</span>';
+        } catch (err) {
+          innerHtmlBlocked = err instanceof TypeError;
+        }
+        if (hasTrustedTypes) {
+          try {
+            window.trustedTypes.createPolicy('unauthorized-test-policy', { createHTML: (s) => s });
+          } catch (err) {
+            unauthorizedPolicyBlocked = err instanceof TypeError;
+          }
+          try {
+            window.trustedTypes.createPolicy('tamatsuzura-sw', { createScriptURL: (s) => s });
+          } catch (err) {
+            duplicatePolicyBlocked = err instanceof TypeError;
+          }
+        }
+        return {
+          hasTrustedTypes,
+          innerHtmlBlocked,
+          unauthorizedPolicyBlocked,
+          duplicatePolicyBlocked,
+        };
+      });
+
+      expect(ttChecks.hasTrustedTypes).toBe(true);
+      expect(ttChecks.innerHtmlBlocked).toBe(true);
+      expect(ttChecks.unauthorizedPolicyBlocked).toBe(true);
+      expect(ttChecks.duplicatePolicyBlocked).toBe(true);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      if (usingExisting && authCreds && createdIds.length > 0) {
+        api.cookies.clear();
+        await api.login(authCreds.username, authCreds.password).catch(() => {});
+        for (const id of createdIds) {
+          await api.softDeleteDocument(id).catch(() => {});
+          await api.permanentDeleteDocument(id).catch(() => {});
+        }
+      }
+      await context.close();
+    }
+  });
 });

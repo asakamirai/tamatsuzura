@@ -648,6 +648,53 @@ function showSwReloadRequiredBanner(isSameTabReloadCancelled) {
   mountSwBanner(banner);
 }
 
+const SW_TRUSTED_TYPES_POLICY_NAME = "tamatsuzura-sw";
+let swTrustedTypesPolicy = null;
+
+function getServiceWorkerTrustedTypesPolicy() {
+  if (swTrustedTypesPolicy) {
+    return swTrustedTypesPolicy;
+  }
+  if (
+    typeof globalThis === "undefined" ||
+    !globalThis.trustedTypes ||
+    typeof globalThis.trustedTypes.createPolicy !== "function"
+  ) {
+    return null;
+  }
+  swTrustedTypesPolicy = globalThis.trustedTypes.createPolicy(SW_TRUSTED_TYPES_POLICY_NAME, {
+    createScriptURL(input) {
+      if (typeof input !== "string") {
+        throw new TypeError("Service Worker script URL must be a string");
+      }
+      const expectedUrl = new URL("./sw.js", APP_BASE_URL).href;
+      const resolvedUrl = new URL(input, APP_BASE_URL).href;
+      if (resolvedUrl !== expectedUrl) {
+        throw new TypeError(`Disallowed Service Worker script URL: ${resolvedUrl}`);
+      }
+      return resolvedUrl;
+    },
+  });
+  return swTrustedTypesPolicy;
+}
+
+function toTrustedServiceWorkerScriptUrl(swScriptUrl) {
+  const policy = getServiceWorkerTrustedTypesPolicy();
+  if (!policy) {
+    return swScriptUrl;
+  }
+  return policy.createScriptURL(swScriptUrl);
+}
+
+function initServiceWorkerTrustedTypesPolicy() {
+  try {
+    return getServiceWorkerTrustedTypesPolicy();
+  } catch (err) {
+    console.warn("[tamatsuzura] Failed to initialize Service Worker Trusted Types policy:", err);
+    return null;
+  }
+}
+
 function getLegacyBareScopeHref(baseDirUrl) {
   if (
     baseDirUrl &&
@@ -687,7 +734,7 @@ async function registerAndMigrateServiceWorker(swContainer, baseDirUrl, options 
 
   let registration;
   try {
-    registration = await swContainer.register(swScriptUrl, {
+    registration = await swContainer.register(toTrustedServiceWorkerScriptUrl(swScriptUrl), {
       scope: baseDirUrl.pathname,
       updateViaCache: "none",
     });
@@ -974,5 +1021,6 @@ async function boot() {
   await instance.exports.hs_start();
 }
 
+initServiceWorkerTrustedTypesPolicy();
 installFatalCrashHandlers();
 boot().catch(renderBootError);

@@ -116,7 +116,19 @@ function loadSwSandbox({ scope = "https://example.com/", fetchImpl } = {}) {
   return { context, cacheMap, putLog, dispatchFetch };
 }
 
-function loadServiceWorkerHelpers() {
+function loadServiceWorkerHelpers({ baseUrl = "https://example.com/", trustedTypes, onWarn } = {}) {
+  const trustedPolicyConstMatch = INDEX_SOURCE.match(
+    /const SW_TRUSTED_TYPES_POLICY_NAME = [^\n]+;\nlet swTrustedTypesPolicy = null;/
+  );
+  const trustedPolicyGetterMatch = INDEX_SOURCE.match(
+    /function getServiceWorkerTrustedTypesPolicy\(\)[\s\S]*?\n\}/
+  );
+  const trustedUrlHelperMatch = INDEX_SOURCE.match(
+    /function toTrustedServiceWorkerScriptUrl\([\s\S]*?\n\}/
+  );
+  const trustedPolicyInitMatch = INDEX_SOURCE.match(
+    /function initServiceWorkerTrustedTypesPolicy\(\)[\s\S]*?\n\}/
+  );
   const legacyHelperMatch = INDEX_SOURCE.match(
     /function getLegacyBareScopeHref\([\s\S]*?\n\}/
   );
@@ -126,12 +138,28 @@ function loadServiceWorkerHelpers() {
   const lifecycleMatch = INDEX_SOURCE.match(
     /async function setupServiceWorkerLifecycle\([\s\S]*?\n\}/
   );
+  assert.ok(trustedPolicyConstMatch, "SW_TRUSTED_TYPES_POLICY_NAME must exist in index.js");
+  assert.ok(trustedPolicyGetterMatch, "getServiceWorkerTrustedTypesPolicy must exist in index.js");
+  assert.ok(trustedUrlHelperMatch, "toTrustedServiceWorkerScriptUrl must exist in index.js");
+  assert.ok(trustedPolicyInitMatch, "initServiceWorkerTrustedTypesPolicy must exist in index.js");
   assert.ok(legacyHelperMatch, "getLegacyBareScopeHref must exist in index.js");
   assert.ok(migrateMatch, "registerAndMigrateServiceWorker must exist in index.js");
   assert.ok(lifecycleMatch, "setupServiceWorkerLifecycle must exist in index.js");
-  const context = vm.createContext({ URL });
+  const sandbox = {
+    URL,
+    TypeError,
+    APP_BASE_URL: new URL(baseUrl),
+    console: {
+      warn: typeof onWarn === "function" ? onWarn : () => {},
+    },
+  };
+  if (trustedTypes !== undefined) {
+    sandbox.trustedTypes = trustedTypes;
+  }
+  sandbox.globalThis = sandbox;
+  const context = vm.createContext(sandbox);
   vm.runInContext(
-    `${legacyHelperMatch[0]}\n${migrateMatch[0]}\n${lifecycleMatch[0]}\nthis.helpers = { getLegacyBareScopeHref, registerAndMigrateServiceWorker, setupServiceWorkerLifecycle };`,
+    `${trustedPolicyConstMatch[0]}\n${trustedPolicyGetterMatch[0]}\n${trustedUrlHelperMatch[0]}\n${trustedPolicyInitMatch[0]}\n${legacyHelperMatch[0]}\n${migrateMatch[0]}\n${lifecycleMatch[0]}\nthis.helpers = { getServiceWorkerTrustedTypesPolicy, toTrustedServiceWorkerScriptUrl, initServiceWorkerTrustedTypesPolicy, getLegacyBareScopeHref, registerAndMigrateServiceWorker, setupServiceWorkerLifecycle };`,
     context
   );
   return context.helpers;
@@ -1100,5 +1128,165 @@ describe("M55 Phase 2: SW per-file hash diff precaching and hashed setup.sh / .h
     } finally {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Trusted Types CSP & Service Worker policy", () => {
+  it("eagerly claims tamatsuzura-sw policy on startup, strictly validates ./sw.js, and keeps CSP parity", async () => {
+    class FakeTrustedScriptURL {
+      constructor(value) {
+        this._value = value;
+      }
+      toString() {
+        return this._value;
+      }
+    }
+
+    const createMockTrustedTypes = () => {
+      const created = [];
+      return {
+        created,
+        api: {
+          createPolicy(name, rules) {
+            if (created.some((entry) => entry.name === name)) {
+              throw new TypeError(`Duplicate Trusted Types policy: ${name}`);
+            }
+            created.push({ name, ruleKeys: Object.keys(rules).sort() });
+            return {
+              name,
+              createScriptURL(input) {
+                return new FakeTrustedScriptURL(rules.createScriptURL(input));
+              },
+            };
+          },
+        },
+      };
+    };
+
+    // 0. index.js eagerly initializes tamatsuzura-sw before boot() to claim the policy slot immediately
+    assert.match(
+      INDEX_SOURCE,
+      /initServiceWorkerTrustedTypesPolicy\(\);\s*installFatalCrashHandlers\(\);\s*boot\(\)\.catch\(renderBootError\);/,
+      "index.js must claim the tamatsuzura-sw policy slot eagerly on module load"
+    );
+
+    // 1. Subdirectory deployment: eager init claims tamatsuzura-sw once with createScriptURL only,
+    //    and subsequent SW registrations reuse the cached policy and pass TrustedScriptURL
+    const subMock = createMockTrustedTypes();
+    const subHelpers = loadServiceWorkerHelpers({
+      baseUrl: "https://example.com/editor/",
+      trustedTypes: subMock.api,
+    });
+    const eagerPolicy = subHelpers.initServiceWorkerTrustedTypesPolicy();
+    assert.ok(eagerPolicy, "eager initialization must return created policy");
+    assert.deepEqual(subMock.created, [
+      { name: "tamatsuzura-sw", ruleKeys: ["createScriptURL"] },
+    ]);
+
+    const registeredArgs = [];
+    const swContainer = {
+      getRegistrations: async () => [],
+      register: async (scriptUrl, options) => {
+        assert.ok(
+          scriptUrl instanceof FakeTrustedScriptURL,
+          "ServiceWorkerContainer.register must receive a TrustedScriptURL when Trusted Types is supported"
+        );
+        registeredArgs.push({ url: String(scriptUrl), options });
+        return { scope: "https://example.com/editor/", active: { state: "activated" } };
+      },
+    };
+    await subHelpers.registerAndMigrateServiceWorker(
+      swContainer,
+      new URL("https://example.com/editor/")
+    );
+    await subHelpers.registerAndMigrateServiceWorker(
+      swContainer,
+      new URL("https://example.com/editor/")
+    );
+    assert.deepEqual(subMock.created, [
+      { name: "tamatsuzura-sw", ruleKeys: ["createScriptURL"] },
+    ]);
+    assert.equal(registeredArgs.length, 2);
+    assert.equal(registeredArgs[0].url, "https://example.com/editor/sw.js");
+    assert.deepEqual({ ...registeredArgs[0].options }, {
+      scope: "/editor/",
+      updateViaCache: "none",
+    });
+
+    // Relative ./sw.js normalizes cleanly to the exact expected subdirectory URL
+    const relTrustedUrl = subHelpers.toTrustedServiceWorkerScriptUrl("./sw.js");
+    assert.ok(relTrustedUrl instanceof FakeTrustedScriptURL);
+    assert.equal(String(relTrustedUrl), "https://example.com/editor/sw.js");
+
+    // 2. Policy strictly rejects arbitrary paths, query/fragment, cross-origin, dangerous schemes, and non-strings
+    for (const badInput of [
+      "https://example.com/editor/evil.js",
+      "https://example.com/editor/sw.js?v=1",
+      "https://example.com/editor/sw.js#frag",
+      "https://evil.example/editor/sw.js",
+      "https://example.com/sw.js",
+      "javascript:alert(1)",
+      "data:text/javascript,1",
+      null,
+      undefined,
+      123,
+    ]) {
+      assert.throws(
+        () => subHelpers.toTrustedServiceWorkerScriptUrl(badInput),
+        TypeError,
+        `Expected TypeError for disallowed input: ${String(badInput)}`
+      );
+    }
+
+    // 3. Eager init degrades gracefully (logs warning, returns null) if external CSP blocks policy creation
+    const warnings = [];
+    const failingHelpers = loadServiceWorkerHelpers({
+      baseUrl: "https://example.com/",
+      trustedTypes: {
+        createPolicy() {
+          throw new TypeError("Blocked by external CSP");
+        },
+      },
+      onWarn: (...args) => warnings.push(args),
+    });
+    assert.equal(failingHelpers.initServiceWorkerTrustedTypesPolicy(), null);
+    assert.equal(warnings.length, 1);
+
+    // 4. Root deployment works identically
+    const rootMock = createMockTrustedTypes();
+    const rootHelpers = loadServiceWorkerHelpers({
+      baseUrl: "https://example.com/",
+      trustedTypes: rootMock.api,
+    });
+    const trustedRootUrl = rootHelpers.toTrustedServiceWorkerScriptUrl("https://example.com/sw.js");
+    assert.ok(trustedRootUrl instanceof FakeTrustedScriptURL);
+    assert.equal(String(trustedRootUrl), "https://example.com/sw.js");
+
+    // 5. Fallback when globalThis.trustedTypes is absent (older Safari / Firefox)
+    const fallbackHelpers = loadServiceWorkerHelpers({ baseUrl: "https://example.com/" });
+    assert.equal(fallbackHelpers.initServiceWorkerTrustedTypesPolicy(), null);
+    assert.equal(
+      fallbackHelpers.toTrustedServiceWorkerScriptUrl("https://example.com/sw.js"),
+      "https://example.com/sw.js"
+    );
+
+    // 6. Verify exact Web App CSP parity between Middleware.hs and deploy_assets/templates/htaccess.in
+    const htaccessTpl = fs.readFileSync(
+      path.join(REPO_ROOT, "deploy_assets/templates/htaccess.in"),
+      "utf8"
+    );
+    const middlewareHs = fs.readFileSync(
+      path.join(REPO_ROOT, "src/server/src/TamaTsuzura/Server/Auth/Middleware.hs"),
+      "utf8"
+    );
+    const htCspMatch = htaccessTpl.match(/Header always set Content-Security-Policy "([^"]+)"/);
+    const hsCspMatch = middlewareHs.match(
+      /defaultContentSecurityPolicy\s*::\s*ByteString\s*\ndefaultContentSecurityPolicy\s*=\s*\n\s*"([^"]+)"/
+    );
+    assert.ok(htCspMatch, "htaccess.in must define Web App Content-Security-Policy");
+    assert.ok(hsCspMatch, "Middleware.hs must define defaultContentSecurityPolicy");
+    assert.equal(htCspMatch[1], hsCspMatch[1], "htaccess.in and Middleware.hs Web App CSP must stay identical");
+    assert.ok(htCspMatch[1].includes("require-trusted-types-for 'script'"));
+    assert.ok(htCspMatch[1].includes("trusted-types tamatsuzura-sw"));
   });
 });

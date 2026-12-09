@@ -182,7 +182,10 @@ function createFakeDocument({ withBootStatus = true } = {}) {
 function loadIndexBootHelpers({ doc, win, clearCacheStub } = {}) {
   const stripped = INDEX_JS_SOURCE.replace(/^import\s+[\s\S]*?;\s*$/gm, "")
     .replace(/const APP_BASE_URL = new URL\("\.\/", import\.meta\.url\);/, 'const APP_BASE_URL = new URL("https://example.com/");')
-    .replace(/installFatalCrashHandlers\(\);\s*boot\(\)\.catch\(renderBootError\);\s*$/, "");
+    .replace(
+      /(?:initServiceWorkerTrustedTypesPolicy\(\);\s*)?installFatalCrashHandlers\(\);\s*boot\(\)\.catch\(renderBootError\);\s*$/,
+      ""
+    );
 
   const storageGuardCalls = [];
   let flushCalls = 0;

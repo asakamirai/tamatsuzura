@@ -339,6 +339,14 @@ def run_suite(ctx: SuiteContext) -> int:
         expect("frame-src 'none'" in app_csp, f"App CSP missing frame-src 'none': {app_csp!r}")
         expect("script-src-attr 'none'" in app_csp, f"App CSP missing script-src-attr 'none': {app_csp!r}")
         expect(
+            "require-trusted-types-for 'script'" in app_csp,
+            f"App CSP missing require-trusted-types-for 'script': {app_csp!r}",
+        )
+        expect(
+            "trusted-types tamatsuzura-sw" in app_csp,
+            f"App CSP missing trusted-types tamatsuzura-sw: {app_csp!r}",
+        )
+        expect(
             "camera=()" in root_resp.headers.get("permissions-policy", "").lower(),
             f"App response missing Permissions-Policy ({root_resp.headers.get('permissions-policy')!r})",
         )

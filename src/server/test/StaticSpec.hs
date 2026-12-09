@@ -345,13 +345,15 @@ staticSpec = describe "Warp development static asset serving" $ do
                 WaiTest.simpleStatus res `shouldBe` Http.status404
                 ) blockedPaths
 
-            -- Static Web App response gets single Web App CSP (with frame-src 'none'; script-src-attr 'none') + Permissions-Policy
+            -- Static Web App response gets single Web App CSP (with frame-src 'none'; script-src-attr 'none'; Trusted Types) + Permissions-Policy
             resIndex <- runWaiRequest app Http.methodGet "/"
             WaiTest.simpleStatus resIndex `shouldBe` Http.status200
             let indexHdrs :: Http.ResponseHeaders
                 indexHdrs = WaiTest.simpleHeaders resIndex
             filter ((== "Content-Security-Policy") . fst) indexHdrs
                 `shouldBe` [("Content-Security-Policy", defaultContentSecurityPolicy)]
+            BS.isInfixOf "require-trusted-types-for 'script'" defaultContentSecurityPolicy `shouldBe` True
+            BS.isInfixOf "trusted-types tamatsuzura-sw" defaultContentSecurityPolicy `shouldBe` True
             filter ((== "Permissions-Policy") . fst) indexHdrs
                 `shouldBe` [("Permissions-Policy", defaultPermissionsPolicy)]
 

@@ -622,7 +622,7 @@
    ```bash
    TAMATSUZURA_DB_PATH=./tmp-mt18.sqlite3 TAMATSUZURA_BIND_HOST=127.0.0.1 PORT=18081 scripts/run-server.sh
    ```
-2. `curl -i http://127.0.0.1:18081/api/health` と `curl -i http://127.0.0.1:18081/` を実行し、`/api/health` には厳格 API CSP（`default-src 'none'; frame-ancestors 'none'`）、`/` には Web アプリ向け CSP（`'wasm-unsafe-eval'`・`frame-src 'none'`・`script-src-attr 'none'` 含む）、双方に `Permissions-Policy`・`X-Content-Type-Options: nosniff`・`X-Frame-Options: DENY`・`Referrer-Policy: no-referrer` が付与されること、および静的アセットの `ETag` を `If-None-Match` に渡すと `304 Not Modified` が返ることを確認する。
+2. `curl -i http://127.0.0.1:18081/api/health` と `curl -i http://127.0.0.1:18081/` を実行し、`/api/health` には厳格 API CSP（`default-src 'none'; frame-ancestors 'none'`）、`/` には Web アプリ向け CSP（`'wasm-unsafe-eval'`・`frame-src 'none'`・`script-src-attr 'none'`・`require-trusted-types-for 'script'`・`trusted-types tamatsuzura-sw` 含む）、双方に `Permissions-Policy`・`X-Content-Type-Options: nosniff`・`X-Frame-Options: DENY`・`Referrer-Policy: no-referrer` が付与されること、および静的アセットの `ETag` を `If-None-Match` に渡すと `304 Not Modified` が返ることを確認する。またブラウザで `/` を開いた際、DevTools コンソールに Trusted Types / CSP 違反が出ず Service Worker 登録・エディタ編集・プレビューが正常動作することを確認する。
 3. 同一ユーザー名に対して誤ったパスワードで `POST /api/auth/login` を 5 回連続実行し、6 回目で HTTP `429 Too Many Requests`（`Retry-After` ヘッダ付き・`error: "rate_limited"`）が返ることを確認する。
 4. サーバ起動中に別ターミナルでオンラインバックアップを取得する:
    ```bash
@@ -631,7 +631,7 @@
    - 確認項目: `Backed up database to ./tmp-mt18-backup.sqlite3` が出力され、`sqlite3 ./tmp-mt18-backup.sqlite3 "PRAGMA integrity_check;"` が `ok` を返すこと。
 5. `TAMATSUZURA_SQLITE_JOURNAL_MODE=delete` で別 DB (`./tmp-mt18-del.sqlite3`) を起動し、`PRAGMA journal_mode;` が `delete` になることを確認した後、一時ファイル (`./tmp-mt18*`) を削除する。
 
-**再実施が必要になる変更**: `TamaTsuzura.Server.{Admin,App,Auth.Cookie,Auth.Middleware,Config,Static,Storage.Auth,Storage.Schema,Storage.Types}`、`app/{CgiMain,WarpMain,AdminMain}.hs`、`deploy_assets/{setup.sh,templates/htaccess.in,templates/api.cgi.in}` の変更時。
+**再実施が必要になる変更**: `TamaTsuzura.Server.{Admin,App,Auth.Cookie,Auth.Middleware,Config,Static,Storage.Auth,Storage.Schema,Storage.Types}`、`app/{CgiMain,WarpMain,AdminMain}.hs`、`deploy_assets/{setup.sh,templates/htaccess.in,templates/api.cgi.in}`、`src/client/web/index.js` の変更時。
 
 ---
 
@@ -1389,7 +1389,7 @@
    - `curl -i http://example.com/editor/` を実行し、`301 Moved Permanently` で `https://example.com/editor/` へリダイレクトされリダイレクトループが発生しないことを確認する（リバースプロキシ経由の場合は `X-Forwarded-Proto: https` 時にループしないこと）。
    - `curl -i https://example.com/editor/api.cgi/api/health`、`curl -i https://example.com/editor/%61pi.cgi/api/health`、`curl -i https://example.com/editor/.htaccess` を実行し、いずれも `403 Forbidden` となることを確認する。
    - `curl -i https://example.com/editor/api/health` が `200 OK` で、`Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`・`Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()`・`X-Frame-Options: DENY` がそれぞれ **1 回のみ** 出力され（重複ヘッダなし）、未認証時は `X-TamaTsuzura-User-Id` を含まないことを確認する。
-   - `curl -i https://example.com/editor/` が `200 OK` で、Web アプリ向け CSP（`'wasm-unsafe-eval'`, `script-src-attr 'none'`, `frame-src 'none'`）および `Permissions-Policy` が付与されることを確認する。
+   - `curl -i https://example.com/editor/` が `200 OK` で、Web アプリ向け CSP（`'wasm-unsafe-eval'`, `script-src-attr 'none'`, `frame-src 'none'`, `require-trusted-types-for 'script'`, `trusted-types tamatsuzura-sw`）および `Permissions-Policy` が付与され、ブラウザで開いた際に Trusted Types / CSP 違反が発生せず Service Worker が正常登録されることを確認する。
 3. **管理 CLI の平文 `--password` 廃止と IPv6 `/64` 解除**:
    - `<INTERNAL_DIR>/bin/tamatsuzura-admin create-user --username test1 --password secret` および `--password=secret` を実行し、いずれも非ゼロ終了かつエラーメッセージへ `secret` がエコーされず `--password-stdin` 誘導メッセージが表示されることを確認する。
    - `<INTERNAL_DIR>/bin/tamatsuzura-admin unlock-ip --ip 2001:db8:abcd:1234::9` を実行し、`/64` バケット単位でエラーなく解除できることを確認する。
@@ -1397,7 +1397,7 @@
    - `docker compose -f docker/docker-compose.yml build` が SHA-256 検証を含め正常終了し、`docker compose -f docker/docker-compose.yml run --rm -T dev id` が `uid=1000(dev)` であることを確認する。
    - `scripts/run-server.sh` を Docker モード（`USE_DOCKER=1`）で起動した際、`docker ps` 上のポート公開が `127.0.0.1:8080->8080/tcp` へ限定されていることを確認する（別ホスト公開が必要な場合のみ `DOCKER_BIND_HOST=0.0.0.0` で明示指定可能）。
 
-**再実施が必要になる変更**: `TamaTsuzura.Server.{App,Admin,Config,Static,Storage,Auth.Middleware,Storage.Auth}`・`deploy_assets/{setup.sh,deploy.conf.example,templates/*}`・`scripts/{package-deploy.sh,run-server.sh,test-live-e2e.sh}`・`docker/{Dockerfile,docker-compose.yml}` の変更時。
+**再実施が必要になる変更**: `TamaTsuzura.Server.{App,Admin,Config,Static,Storage,Auth.Middleware,Storage.Auth}`・`deploy_assets/{setup.sh,deploy.conf.example,templates/*}`・`src/client/web/index.js`・`scripts/{package-deploy.sh,run-server.sh,test-live-e2e.sh}`・`docker/{Dockerfile,docker-compose.yml}` の変更時。
 
 ---
 
