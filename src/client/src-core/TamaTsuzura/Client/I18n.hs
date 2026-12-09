@@ -570,18 +570,18 @@ data UiMessages = UiMessages
       -- ^ プレーンテキストフォーマット表示名
     , listSearchPlaceholder      :: !Text
       -- ^ 文書一覧検索欄のプレースホルダー
-    , filterAllFolders           :: !Text
-      -- ^ フォルダフィルタ「すべて」選択肢
     , filterAllTags              :: !Text
       -- ^ タグフィルタ「すべて」選択肢
     , filterIncludeSubfolders    :: !Text
       -- ^ サブフォルダを含めるチェックボックスラベル
     , filterFolderLabel             :: !Text
-      -- ^ フォルダフィルタのラベル
+      -- ^ フォルダフィルタのラベル（折りたたみ時サマリチップ接頭辞等）
     , filterTagLabel                :: !Text
       -- ^ タグフィルタのラベル
+    , filterSummaryAriaLabel        :: !Text
+      -- ^ 折りたたみ時の適用中絞り込み条件サマリのアクセシビリティラベル
     , actionToggleListFilters       :: !Text
-      -- ^ 狭幅コンパクト時の詳細フィルタ開閉トグルボタン表記
+      -- ^ 詳細フィルタ・フォルダ階層ツリー開閉トグルボタン表記
     , actionExpandListFiltersAria   :: !Text
       -- ^ 詳細フィルタ展開ボタンのアクセシビリティラベル
     , actionCollapseListFiltersAria :: !Text
@@ -2503,14 +2503,14 @@ jaMessages = UiMessages
     , formatMarkdownLabel        = "Markdown"
     , formatPlainTextLabel       = "テキスト"
     , listSearchPlaceholder      = "タイトル・本文を検索"
-    , filterAllFolders           = "すべてのフォルダ"
     , filterAllTags              = "すべてのタグ"
     , filterIncludeSubfolders    = "配下フォルダも含む"
     , filterFolderLabel             = "フォルダ"
     , filterTagLabel                = "タグ"
+    , filterSummaryAriaLabel        = "適用中の絞り込み条件"
     , actionToggleListFilters       = "絞込"
-    , actionExpandListFiltersAria   = "詳細フィルタと並び順を展開"
-    , actionCollapseListFiltersAria = "詳細フィルタと並び順を折りたたむ"
+    , actionExpandListFiltersAria   = "フォルダ・詳細フィルタを展開"
+    , actionCollapseListFiltersAria = "フォルダ・詳細フィルタを折りたたむ"
     , filterActiveCountSuffix       = "件適用中"
     , fieldTitleLabel            = "タイトル"
     , fieldTitlePlaceholder      = "タイトルを入力（省略可）"

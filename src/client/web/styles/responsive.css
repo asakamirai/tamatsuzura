@@ -17,6 +17,17 @@
     overflow-y: auto;
   }
 
+  .tt-sidebar > .tt-segmented,
+  .tt-sidebar > .tt-filters,
+  .tt-sidebar > .tt-list-header,
+  .tt-sidebar > .tt-trash-bulk-bar {
+    flex-shrink: 0;
+  }
+
+  .tt-sidebar .tt-doc-list-wrap {
+    min-height: min(220px, 42dvh);
+  }
+
   .tt-mobile-only {
     display: none;
   }

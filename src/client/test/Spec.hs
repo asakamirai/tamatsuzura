@@ -13605,19 +13605,20 @@ spec = do
                     { displaySettings = defaultDisplaySettings { layoutDensity = DensityStandard }
                     }
 
-            isListFiltersExpanded stAutoWide        `shouldBe` True
-            isListFiltersExpanded stAutoTablet      `shouldBe` True
+            -- M61: default-collapsed uniformly across all viewports & layout densities
+            isListFiltersExpanded stAutoWide        `shouldBe` False
+            isListFiltersExpanded stAutoTablet      `shouldBe` False
             isListFiltersExpanded stAutoCompact     `shouldBe` False
             isListFiltersExpanded stCompactNarrow   `shouldBe` False
-            isListFiltersExpanded stCompactWide     `shouldBe` True
-            isListFiltersExpanded stStandardCompact `shouldBe` True
+            isListFiltersExpanded stCompactWide     `shouldBe` False
+            isListFiltersExpanded stStandardCompact `shouldBe` False
 
             (env, _, _, _, _, _) <- mkFullMockClientEnv
                 (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
                 (pure (Right []))
                 (pure FilePickCancelled)
 
-            -- ToggleListFilters expands and collapses in narrow compact mode
+            -- ToggleListFilters expands and collapses on both narrow compact and desktop wide viewports
             (stExpanded, _) <- runUpdateStep env ToggleListFilters stAutoCompact
             stExpanded.listFiltersExpandedOverride `shouldBe` Just True
             isListFiltersExpanded stExpanded `shouldBe` True
@@ -13626,10 +13627,14 @@ spec = do
             stCollapsed.listFiltersExpandedOverride `shouldBe` Just False
             isListFiltersExpanded stCollapsed `shouldBe` False
 
-            -- SetLayoutDensity resets session override cleanly
+            (stWideExpanded, _) <- runUpdateStep env ToggleListFilters stAutoWide
+            stWideExpanded.listFiltersExpandedOverride `shouldBe` Just True
+            isListFiltersExpanded stWideExpanded `shouldBe` True
+
+            -- SetLayoutDensity resets session override cleanly back to default collapsed
             (stStandard, _) <- runUpdateStep env (SetLayoutDensity DensityStandard) stExpanded
             stStandard.listFiltersExpandedOverride `shouldBe` Nothing
-            isListFiltersExpanded stStandard `shouldBe` True
+            isListFiltersExpanded stStandard `shouldBe` False
 
             -- Workspace resets clear listFiltersExpandedOverride
             let stUnauth :: ClientState
@@ -13731,8 +13736,9 @@ spec = do
                 htmlStandard :: Text
                 htmlStandard = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stStandard (viewClient jaMessages stStandard)))
 
-            htmlStandard `shouldSatisfy` (not . Txt.isInfixOf "tt-filter-toggle-btn")
-            htmlStandard `shouldSatisfy` Txt.isInfixOf "tt-filter-selects"
+            -- M61: Standard mode also shows collapsible filter toggle and defaults collapsed
+            htmlStandard `shouldSatisfy` Txt.isInfixOf "tt-filter-toggle-btn"
+            htmlStandard `shouldSatisfy` (not . Txt.isInfixOf "tt-filter-selects")
 
     describe "M43 Phase 1: Keyboard macro model, slots, shortcuts, EditorBridge codecs, and UserExtensionPrefs persistence" $ do
         it "manages quick and named macro slots with limits, sanitization, and JSON roundtrip" $ do
@@ -17447,9 +17453,11 @@ spec = do
                 Just (MergeReady msReload) -> msReload.localSave.isPinned `shouldBe` Just True
                 _ -> expectationFailure "Expected MergeReady after 409 conflict merge reload"
 
-            -- 8. View HTML renders folder tree (no double colon, accurate includeSubfolders=False count), pinned row styling + pin icon button (without redundant badge), sibling row quick actions, toolbar pin/dup, and merge MetaFieldPinned
-            let viewHtml :: Text
-                viewHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stCleanA (viewClient jaMessages stCleanA)))
+            -- 8. View HTML renders folder tree when expanded (no double colon, accurate includeSubfolders=False count), pinned row styling + pin icon button (without redundant badge), sibling row quick actions, toolbar pin/dup, and merge MetaFieldPinned
+            let stCleanAExpanded :: ClientState
+                stCleanAExpanded = stCleanA { listFiltersExpandedOverride = Just True }
+                viewHtml :: Text
+                viewHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stCleanAExpanded (viewClient jaMessages stCleanAExpanded)))
             viewHtml `shouldSatisfy` Txt.isInfixOf "role=\"tree\""
             viewHtml `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.filterRootUnfoldered
             viewHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-item-pinned"
@@ -17461,7 +17469,7 @@ spec = do
             viewHtml `shouldSatisfy` Txt.isInfixOf "tt-toolbar-dup-btn"
             viewHtml `shouldNotSatisfy` Txt.isInfixOf ": : "
             let stDirectOnly :: ClientState
-                stDirectOnly = stCleanA { filterState = stCleanA.filterState { includeSubfolders = False } }
+                stDirectOnly = stCleanAExpanded { filterState = stCleanA.filterState { includeSubfolders = False } }
                 directHtml :: Text
                 directHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stDirectOnly (viewClient jaMessages stDirectOnly)))
             -- Synthetic parent folder "work" has directCount=0, subtreeCount=1; with includeSubfolders=False it displays 0
@@ -21229,6 +21237,154 @@ spec = do
                 stTargetGone = stThreeLast { documentSummaries = [toDocumentSummary doc1] }
             (stCleaned, _) <- runActionQueue env [DismissError] stTargetGone
             stCleaned.openDocRowMenuId `shouldBe` Nothing
+
+    describe "M61 sidebar filter collapse across all viewports, folder-tree unification, and collapsed active filter summary" $ do
+        it "collapses detail filters & folder tree by default on desktop wide, unifies folder filtering onto role=tree without folder <select>, and displays collapsed active filter summary chips" $ do
+            stAuth <- mkAuthenticatedState
+            doc    <- mkSampleDocument "doc-m61-1" "M61 確認文書"
+            fp     <- expectRight (mkFolderPath "work/notes")
+            tg     <- expectRight (mkTag "重要")
+            let stDesktopDefault :: ClientState
+                stDesktopDefault = stAuth
+                    { displaySettings   = defaultDisplaySettings { layoutDensity = DensityAuto }
+                    , isNarrowViewport  = False
+                    , isCompactViewport = False
+                    , documentSummaries = [toDocumentSummary doc]
+                    , totalDocuments    = 1
+                    , availableTags     = [tg]
+                    , availableFolders  = [fp]
+                    }
+                desktopCollapsedHtml :: Text
+                desktopCollapsedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stDesktopDefault (viewClient jaMessages stDesktopDefault)))
+
+            -- Desktop wide defaults to collapsed filters with toggle button visible and tree/selects hidden
+            desktopCollapsedHtml `shouldSatisfy` Txt.isInfixOf "tt-filter-toggle-btn"
+            desktopCollapsedHtml `shouldSatisfy` Txt.isInfixOf "aria-expanded=\"false\""
+            desktopCollapsedHtml `shouldNotSatisfy` Txt.isInfixOf "tt-filter-selects"
+            desktopCollapsedHtml `shouldNotSatisfy` Txt.isInfixOf "role=\"tree\""
+
+            -- Expanding on desktop renders tag + sort selects ONLY (no duplicate folder <select>) plus folder hierarchy tree
+            let stDesktopExpanded :: ClientState
+                stDesktopExpanded = stDesktopDefault { listFiltersExpandedOverride = Just True }
+                desktopExpandedHtml :: Text
+                desktopExpandedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stDesktopExpanded (viewClient jaMessages stDesktopExpanded)))
+            desktopExpandedHtml `shouldSatisfy` Txt.isInfixOf "aria-expanded=\"true\""
+            desktopExpandedHtml `shouldSatisfy` Txt.isInfixOf "tt-filter-selects"
+            desktopExpandedHtml `shouldSatisfy` Txt.isInfixOf ("aria-label=\"" <> jaMessages.filterTagLabel <> "\"")
+            desktopExpandedHtml `shouldSatisfy` Txt.isInfixOf ("aria-label=\"" <> jaMessages.filterSortLabel <> "\"")
+            desktopExpandedHtml `shouldNotSatisfy` Txt.isInfixOf ("aria-label=\"" <> jaMessages.filterFolderLabel <> "\"")
+            desktopExpandedHtml `shouldSatisfy` Txt.isInfixOf "role=\"tree\""
+
+            -- Collapsed state with active folder + tag + non-default sort shows badge=3 and visible summary chips + clear button
+            let stCollapsedFiltered :: ClientState
+                stCollapsedFiltered = stDesktopDefault
+                    { filterState = defaultFilterState
+                        { folderSelection = FolderSelectPath fp
+                        , selectedTag     = Just tg
+                        , sortOrder       = SortTitleAsc
+                        }
+                    }
+                collapsedFilteredHtml :: Text
+                collapsedFilteredHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stCollapsedFiltered (viewClient jaMessages stCollapsedFiltered)))
+            collapsedFilteredHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-filter-active-badge\">3</span>"
+            collapsedFilteredHtml `shouldSatisfy` Txt.isInfixOf "tt-filter-summary-chips"
+            collapsedFilteredHtml `shouldSatisfy` Txt.isInfixOf ("role=\"group\" aria-label=\"" <> jaMessages.filterSummaryAriaLabel <> "\"")
+            collapsedFilteredHtml `shouldSatisfy` Txt.isInfixOf "tt-filter-summary-folder"
+            collapsedFilteredHtml `shouldSatisfy` Txt.isInfixOf ("title=\"" <> jaMessages.filterFolderLabel <> ": work/notes\"")
+            collapsedFilteredHtml `shouldSatisfy` Txt.isInfixOf (jaMessages.filterFolderLabel <> ": work/notes")
+            collapsedFilteredHtml `shouldSatisfy` Txt.isInfixOf "tt-filter-summary-tag"
+            collapsedFilteredHtml `shouldSatisfy` Txt.isInfixOf "title=\"#重要\""
+            collapsedFilteredHtml `shouldSatisfy` Txt.isInfixOf "#重要"
+            collapsedFilteredHtml `shouldSatisfy` Txt.isInfixOf jaMessages.filterIncludeSubfolders
+            collapsedFilteredHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionClearFilters
+
+            -- Collapsed state with FolderSelectRoot shows root summary chip without includeSubfolders checkbox
+            let stCollapsedRoot :: ClientState
+                stCollapsedRoot = stDesktopDefault
+                    { filterState = defaultFilterState
+                        { folderSelection = FolderSelectRoot
+                        }
+                    }
+                collapsedRootHtml :: Text
+                collapsedRootHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stCollapsedRoot (viewClient jaMessages stCollapsedRoot)))
+            collapsedRootHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-filter-active-badge\">1</span>"
+            collapsedRootHtml `shouldSatisfy` Txt.isInfixOf (jaMessages.filterFolderLabel <> ": " <> jaMessages.organizeUi.filterRootUnfoldered)
+            collapsedRootHtml `shouldNotSatisfy` Txt.isInfixOf jaMessages.filterIncludeSubfolders
+            collapsedRootHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionClearFilters
+
+            -- Collapsed state with non-default sort only shows badge=1 & active toggle, without subrow/summary chips/clear button
+            let stCollapsedSortOnly :: ClientState
+                stCollapsedSortOnly = stDesktopDefault
+                    { filterState = defaultFilterState
+                        { sortOrder = SortTitleAsc
+                        }
+                    }
+                collapsedSortOnlyHtml :: Text
+                collapsedSortOnlyHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stCollapsedSortOnly (viewClient jaMessages stCollapsedSortOnly)))
+            collapsedSortOnlyHtml `shouldSatisfy` Txt.isInfixOf "tt-filter-toggle-active"
+            collapsedSortOnlyHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-filter-active-badge\">1</span>"
+            collapsedSortOnlyHtml `shouldNotSatisfy` Txt.isInfixOf "tt-filter-subrow"
+            collapsedSortOnlyHtml `shouldNotSatisfy` Txt.isInfixOf "tt-filter-summary-chips"
+            collapsedSortOnlyHtml `shouldNotSatisfy` Txt.isInfixOf jaMessages.actionClearFilters
+
+            -- Collapsed state with search query only shows subrow & clear button, without summary chips or detail filter badge
+            let stCollapsedSearchOnly :: ClientState
+                stCollapsedSearchOnly = stDesktopDefault
+                    { filterState = defaultFilterState
+                        { searchInput = "検索語"
+                        }
+                    }
+                collapsedSearchOnlyHtml :: Text
+                collapsedSearchOnlyHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stCollapsedSearchOnly (viewClient jaMessages stCollapsedSearchOnly)))
+            collapsedSearchOnlyHtml `shouldSatisfy` Txt.isInfixOf "tt-filter-subrow"
+            collapsedSearchOnlyHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionClearFilters
+            collapsedSearchOnlyHtml `shouldNotSatisfy` Txt.isInfixOf "tt-filter-summary-chips"
+            collapsedSearchOnlyHtml `shouldNotSatisfy` Txt.isInfixOf "tt-filter-active-badge"
+
+            -- Collapsed state with tag only shows badge=1 and tag summary chip without folder chip or includeSubfolders
+            let stCollapsedTagOnly :: ClientState
+                stCollapsedTagOnly = stDesktopDefault
+                    { filterState = defaultFilterState
+                        { selectedTag = Just tg
+                        }
+                    }
+                collapsedTagOnlyHtml :: Text
+                collapsedTagOnlyHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stCollapsedTagOnly (viewClient jaMessages stCollapsedTagOnly)))
+            collapsedTagOnlyHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-filter-active-badge\">1</span>"
+            collapsedTagOnlyHtml `shouldSatisfy` Txt.isInfixOf "tt-filter-summary-tag"
+            collapsedTagOnlyHtml `shouldNotSatisfy` Txt.isInfixOf "tt-filter-summary-folder"
+            collapsedTagOnlyHtml `shouldNotSatisfy` Txt.isInfixOf jaMessages.filterIncludeSubfolders
+            collapsedTagOnlyHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionClearFilters
+
+            -- Expanded state does not duplicate summary chips while keeping includeSubfolders + clear button
+            let stExpandedFiltered :: ClientState
+                stExpandedFiltered = stCollapsedFiltered { listFiltersExpandedOverride = Just True }
+                expandedFilteredHtml :: Text
+                expandedFilteredHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stExpandedFiltered (viewClient jaMessages stExpandedFiltered)))
+            expandedFilteredHtml `shouldNotSatisfy` Txt.isInfixOf "tt-filter-summary-chips"
+            expandedFilteredHtml `shouldSatisfy` Txt.isInfixOf jaMessages.filterIncludeSubfolders
+            expandedFilteredHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionClearFilters
+
+            -- Desktop ToggleListFilters roundtrip (collapsed -> expanded -> collapsed) and ClearFilters clears summary chips & badge
+            (env, _, _) <- mkMockClientEnv $ \ _ ->
+                pure (Right (mkHttpResponse 200 "{\"documents\":[],\"total\":0}"))
+            (stToggledOpen, _) <- runActionQueue env [ToggleListFilters] stDesktopDefault
+            isListFiltersExpanded stToggledOpen `shouldBe` True
+            (stToggledClosed, _) <- runActionQueue env [ToggleListFilters] stToggledOpen
+            isListFiltersExpanded stToggledClosed `shouldBe` False
+
+            (stAfterClear, _) <- runActionQueue env [ClearFilters] stCollapsedFiltered
+            let afterClearHtml :: Text
+                afterClearHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stAfterClear (viewClient jaMessages stAfterClear)))
+            afterClearHtml `shouldNotSatisfy` Txt.isInfixOf "tt-filter-summary-chips"
+            afterClearHtml `shouldNotSatisfy` Txt.isInfixOf "tt-filter-subrow"
+            afterClearHtml `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-filter-active-badge\">1</span>"
+
+            (stAfterClearDefaultSort, _) <- runActionQueue env [ClearFilters] stCollapsedTagOnly
+            let afterClearDefaultSortHtml :: Text
+                afterClearDefaultSortHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stAfterClearDefaultSort (viewClient jaMessages stAfterClearDefaultSort)))
+            afterClearDefaultSortHtml `shouldNotSatisfy` Txt.isInfixOf "tt-filter-summary-chips"
+            afterClearDefaultSortHtml `shouldNotSatisfy` Txt.isInfixOf "tt-filter-active-badge"
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

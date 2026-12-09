@@ -1653,7 +1653,7 @@ data ClientState = ClientState
     , openDocRowMenuId             :: !(Maybe DocumentId)
       -- ^ サイドバー文書一覧で「…」行アクションメニューを展開中の文書 ID
     , listFiltersExpandedOverride  :: !(Maybe Bool)
-      -- ^ 狭幅コンパクト時の文書一覧詳細フィルタ展開状態の手動上書き (セッション内のみ、未指定時は自動折りたたみ)
+      -- ^ 文書一覧サイドバーの詳細フィルタ＆フォルダ階層ツリー展開状態のセッション内上書き (全画面幅・全密度で未指定時は折りたたみ)
     , isNarrowViewport             :: !Bool
       -- ^ モバイル狭幅 (@max-width: 899px@) か (@ModeSplit@ フォールバック・手動コンパクト判定用)
     , isCompactViewport            :: !Bool

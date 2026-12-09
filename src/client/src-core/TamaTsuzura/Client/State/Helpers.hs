@@ -1084,12 +1084,11 @@ isExtQuickBarExpanded state = case state.displaySettings.extQuickBarMode of
     ExtQuickBarCollapsed -> False
     ExtQuickBarAuto      -> not (isNarrowCompactActive state)
 
--- | 文書一覧サイドバーの詳細フィルタ（フォルダ・タグ・並び順）を展開表示すべきかを判定する。
--- 標準モードおよび PC 広幅では常に展開し、狭幅コンパクト時は既定で折りたたむ（手動トグルで切替可能）。
+-- | 文書一覧サイドバーの詳細フィルタ（タグ・並び順・フォルダ階層ツリー）を展開表示すべきかを判定する。
+-- PC ブラウザ広幅・モバイル狭幅・標準／コンパクトを問わず既定で折りたたみとし、
+-- セッション内のトグル操作 ('ToggleListFilters') によって展開／折りたたみを切り替える。
 isListFiltersExpanded :: ClientState -> Bool
-isListFiltersExpanded state
-    | not (isNarrowCompactActive state) = True
-    | otherwise                         = fromMaybe False state.listFiltersExpandedOverride
+isListFiltersExpanded state = fromMaybe False state.listFiltersExpandedOverride
 
 -- | 詳細フィルタ領域内に隠れる非既定条件（フォルダ・タグ・並び順）の適用件数を数える。
 -- 折りたたみ時の可視インジケータ表示に用いる。

@@ -33,7 +33,6 @@ import           TamaTsuzura.Client.App
     , currentAuthSession
     , hasActiveFilters
     , isListFiltersExpanded
-    , isNarrowCompactActive
     , selectedFolderPath
     )
 import           TamaTsuzura.Client.FolderTree
@@ -79,7 +78,6 @@ import           TamaTsuzura.Common.Document
     , FolderPath
     , Tag
     , isSummaryTrashed
-    , mkFolderPath
     , mkTag
     , tagSetToList
     )
@@ -231,44 +229,25 @@ viewListFilters :: UiMessages -> ClientState -> View () () ClientState ClientAct
 viewListFilters msgs state =
     H.div_ [ HP.class_ (ms filtersClass) ]
         [ H.form_ [ HP.class_ "tt-search-form", HE.onSubmit SubmitListSearch ]
-            ( [ H.input_
-                    [ HP.type_ "search"
-                    , HP.class_ "tt-input tt-search-input"
-                    , HP.value_ (ms flt.searchInput)
-                    , HP.placeholder_ (ms msgs.listSearchPlaceholder)
-                    , HP.aria_ "label" (ms msgs.listSearchPlaceholder)
-                    , HE.onInput (UpdateListSearchInput . toTextFromMiso)
-                    ]
-              , H.button_
-                    [ HP.type_ "submit"
-                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-search-submit-btn"
-                    ]
-                    [ text (ms msgs.actionSearchRun) ]
-              ]
-                <> [ viewFilterToggleBtn | narrowCompact ]
-            )
+            [ H.input_
+                [ HP.type_ "search"
+                , HP.class_ "tt-input tt-search-input"
+                , HP.value_ (ms flt.searchInput)
+                , HP.placeholder_ (ms msgs.listSearchPlaceholder)
+                , HP.aria_ "label" (ms msgs.listSearchPlaceholder)
+                , HE.onInput (UpdateListSearchInput . toTextFromMiso)
+                ]
+            , H.button_
+                [ HP.type_ "submit"
+                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-search-submit-btn"
+                ]
+                [ text (ms msgs.actionSearchRun) ]
+            , viewFilterToggleBtn
+            ]
         , if filtersExpanded
             then H.div_ [ HP.id_ "tt-list-filter-details", HP.class_ "tt-filter-details" ]
                 [ H.div_ [ HP.class_ "tt-filter-selects" ]
                     [ H.select_
-                        [ HP.class_ "tt-select"
-                        , HP.value_ (ms folderSelectValue)
-                        , HP.aria_ "label" (ms msgs.filterFolderLabel)
-                        , HE.onChange (onFolderFilterChange . toTextFromMiso)
-                        ]
-                        ( H.option_
-                            [ HP.value_ ""
-                            , HP.selected_ (flt.folderSelection == FolderSelectAll)
-                            ]
-                            [ text (ms msgs.filterAllFolders) ]
-                        : H.option_
-                            [ HP.value_ (ms rootFolderOptionValue)
-                            , HP.selected_ (flt.folderSelection == FolderSelectRoot)
-                            ]
-                            [ text (ms msgs.organizeUi.filterRootUnfoldered) ]
-                        : map folderOption folderChoices
-                        )
-                    , H.select_
                         [ HP.class_ "tt-select"
                         , HP.value_ (ms (maybe "" toText flt.selectedTag))
                         , HP.aria_ "label" (ms msgs.filterTagLabel)
@@ -298,22 +277,8 @@ viewListFilters msgs state =
     flt :: FilterState
     flt = state.filterState
 
-    -- 有効な FolderPath は正規化により先頭末尾スラッシュ除去・空セグメント拒否となるため、
-    -- "/" はいかなるユーザーフォルダとも衝突しない「未分類 (ルート)」専用センチネル値として安全。
-    rootFolderOptionValue :: Text
-    rootFolderOptionValue = "/"
-
     selectedFolderMay :: Maybe FolderPath
     selectedFolderMay = selectedFolderPath flt
-
-    folderSelectValue :: Text
-    folderSelectValue = case flt.folderSelection of
-        FolderSelectAll     -> ""
-        FolderSelectRoot    -> rootFolderOptionValue
-        FolderSelectPath fp -> toText fp
-
-    narrowCompact :: Bool
-    narrowCompact = isNarrowCompactActive state
 
     filtersExpanded :: Bool
     filtersExpanded = isListFiltersExpanded state
@@ -483,26 +448,11 @@ viewListFilters msgs state =
                 : map renderFolderRow rows
                 )
 
-    -- 絞り込み中のフォルダ・タグが候補一覧から消えた場合も現在の選択値を失わないよう選択肢へ含める
-    folderChoices :: [FolderPath]
-    folderChoices = case selectedFolderMay of
-        Just fp | fp `notElem` state.availableFolders -> fp : state.availableFolders
-        _                                             -> state.availableFolders
-
+    -- 絞り込み中のタグが候補一覧から消えた場合も現在の選択値を失わないよう選択肢へ含める
     tagChoices :: [Tag]
     tagChoices = case flt.selectedTag of
         Just t | t `notElem` state.availableTags -> t : state.availableTags
         _                                        -> state.availableTags
-
-    folderOption :: FolderPath -> View () () ClientState ClientAction
-    folderOption fp =
-        let txt :: Text
-            txt = toText fp
-        in  H.option_
-                [ HP.value_ (ms txt)
-                , HP.selected_ (flt.folderSelection == FolderSelectPath fp)
-                ]
-                [ text (ms txt) ]
 
     tagOption :: Tag -> View () () ClientState ClientAction
     tagOption tag =
@@ -513,12 +463,6 @@ viewListFilters msgs state =
                 , HP.selected_ (flt.selectedTag == Just tag)
                 ]
                 [ text (ms ("#" <> txt)) ]
-
-    onFolderFilterChange :: Text -> ClientAction
-    onFolderFilterChange raw
-        | Txt.null raw                  = SelectFilterFolder FolderSelectAll
-        | raw == rootFolderOptionValue  = SelectFilterFolder FolderSelectRoot
-        | otherwise                     = SelectFilterFolder (either (const FolderSelectAll) FolderSelectPath (mkFolderPath raw))
 
     onTagFilterChange :: Text -> ClientAction
     onTagFilterChange raw =
@@ -557,26 +501,60 @@ viewListFilters msgs state =
     viewFilterSubRow :: View () () ClientState ClientAction
     viewFilterSubRow
         | isJust selectedFolderMay || hasActiveFilters flt =
-            H.div_ [ HP.class_ "tt-filter-subrow" ]
-                [ if isJust selectedFolderMay
-                    then H.label_ [ HP.class_ "tt-checkbox-label" ]
-                        [ H.input_
-                            [ HP.type_ "checkbox"
-                            , HP.checked_ flt.includeSubfolders
-                            , HE.onChecked (\ (Checked b) -> ToggleIncludeSubfolders b)
+            let folderSummaryLabel :: Maybe Text
+                folderSummaryLabel = case flt.folderSelection of
+                    FolderSelectAll     -> Nothing
+                    FolderSelectRoot    -> Just (msgs.filterFolderLabel <> ": " <> msgs.organizeUi.filterRootUnfoldered)
+                    FolderSelectPath fp -> Just (msgs.filterFolderLabel <> ": " <> toText fp)
+                collapsedSummaryChips :: [View () () ClientState ClientAction]
+                collapsedSummaryChips
+                    | filtersExpanded = []
+                    | otherwise       =
+                        [ H.span_
+                            [ HP.class_ "tt-filter-summary-chip tt-filter-summary-folder"
+                            , HP.title_ (ms lbl)
                             ]
-                        , text (ms msgs.filterIncludeSubfolders)
+                            [ text (ms lbl) ]
+                        | Just lbl <- [folderSummaryLabel]
                         ]
-                    else H.span_ [] []
-                , if hasActiveFilters flt
-                    then H.button_
-                        [ HP.type_ "button"
-                        , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                        , HE.onClick ClearFilters
-                        ]
-                        [ text (ms msgs.actionClearFilters) ]
-                    else H.span_ [] []
-                ]
+                            <> [ H.span_
+                                    [ HP.class_ "tt-filter-summary-chip tt-filter-summary-tag"
+                                    , HP.title_ (ms ("#" <> toText tg))
+                                    ]
+                                    [ text (ms ("#" <> toText tg)) ]
+                               | Just tg <- [flt.selectedTag]
+                               ]
+            in  H.div_ [ HP.class_ "tt-filter-subrow" ]
+                    ( [ H.div_
+                            [ HP.class_ "tt-filter-summary-chips"
+                            , HP.role_ "group"
+                            , HP.aria_ "label" (ms msgs.filterSummaryAriaLabel)
+                            ]
+                            collapsedSummaryChips
+                      | not (null collapsedSummaryChips)
+                      ]
+                        <> [ H.div_ [ HP.class_ "tt-filter-subrow-controls" ]
+                                [ if isJust selectedFolderMay
+                                    then H.label_ [ HP.class_ "tt-checkbox-label" ]
+                                        [ H.input_
+                                            [ HP.type_ "checkbox"
+                                            , HP.checked_ flt.includeSubfolders
+                                            , HE.onChecked (\ (Checked b) -> ToggleIncludeSubfolders b)
+                                            ]
+                                        , text (ms msgs.filterIncludeSubfolders)
+                                        ]
+                                    else H.span_ [] []
+                                , if hasActiveFilters flt
+                                    then H.button_
+                                        [ HP.type_ "button"
+                                        , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
+                                        , HE.onClick ClearFilters
+                                        ]
+                                        [ text (ms msgs.actionClearFilters) ]
+                                    else H.span_ [] []
+                                ]
+                           ]
+                    )
         | otherwise = H.div_ [ HP.class_ "tt-slot-empty" ] []
 
 viewDocumentListBody :: UiMessages -> ClientState -> View () () ClientState ClientAction

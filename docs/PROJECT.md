@@ -25,7 +25,7 @@ M0〜M60 完了済み。現在は **M61: サイドバー上部・フィルタ＆
 
 ### M61: サイドバー上部・フィルタ＆フォルダ階層ツリーの折りたたみと一覧表示領域の拡張
 
-- [ ] **Phase 1**: フィルタ折りたたみ全幅統一・フォルダドロップダウン廃止・アクティブ条件表示・デスクトップ CSS 最適化と単体テスト（`scripts/check.sh` 通過）
+- [x] **Phase 1**: フィルタ折りたたみ全幅統一・フォルダドロップダウン廃止・アクティブ条件表示・デスクトップ CSS 最適化と単体テスト（`scripts/check.sh` 通過）
 - [ ] **Phase 2**: Playwright E2E 検証・ドキュメント同期（`MANUAL_TESTS.md` / `LIVE_TESTS.md` / `features.md`）・完了アーカイブ
 
 ※ 完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md)、実稼働テスト手順は [LIVE_TESTS.md](./LIVE_TESTS.md) を参照。

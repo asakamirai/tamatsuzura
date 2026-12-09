@@ -575,7 +575,7 @@ handleToggleExtQuickBar env = do
                 else ExtQuickBarExpanded
     applyDeviceLocalDisplayUpdate env (\ ds -> ds { extQuickBarMode = nextMode })
 
--- | 'ToggleListFilters' アクションを処理する: 文書一覧サイドバーの詳細フィルタ・並び順領域の展開・折りたたみ切替
+-- | 'ToggleListFilters' アクションを処理する: 文書一覧サイドバーの詳細フィルタ・フォルダ階層ツリー領域の展開・折りたたみ切替
 handleToggleListFilters :: Effect () () ClientState ClientAction
 handleToggleListFilters =
     modify (\ s -> s { listFiltersExpandedOverride = Just (not (isListFiltersExpanded s)) })

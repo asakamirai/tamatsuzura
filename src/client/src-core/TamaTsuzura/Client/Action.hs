@@ -268,7 +268,7 @@ data ClientAction
     | ToggleExtQuickBar
       -- ^ エディタ下段の拡張クイックバーの展開・折りたたみ切替
     | ToggleListFilters
-      -- ^ 文書一覧サイドバーの詳細フィルタ・並び順領域の展開・折りたたみ切替
+      -- ^ 文書一覧サイドバーの詳細フィルタ・フォルダ階層ツリー領域の展開・折りたたみ切替
     | ApplyMarkdownSnippet !Text !Text !Bool
       -- ^ Markdown 入力補助バーからスニペット挿入を実行 (前置, 後置, 行頭前置か)
     | ToggleInlineFormat !InlineFormatKind
