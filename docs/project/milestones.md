@@ -1229,3 +1229,28 @@
     - `e2e/` へ実ブラウザでの `page.title()` 検証（ログイン前 `TamaTsuzura` → 文書オープン `<タイトル> - TamaTsuzura` → 本文／タイトル編集中の `* <保存済みタイトル> - TamaTsuzura`（入力中タイトル非反映確認）→ 保存後の `<新タイトル> - TamaTsuzura` → 無題文書 `無題 - TamaTsuzura` → 狭幅モバイル一覧復帰およびログアウト時の `TamaTsuzura` 復帰）の E2E テストを追加し、既存 E2E 全件のリグレッションなしを確認する。
     - `docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/history/M58.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
 - **完了条件**: ブラウザで文書を開いている間は `<保存済み文書タイトル> - TamaTsuzura`（空タイトルは `無題 - TamaTsuzura`、未保存変更あり時は先頭 `* ` 付与、タイトル入力欄編集中は保存済みタイトル維持＋保存完了後に更新）が表示され、未ログイン・文書未選択・狭幅モバイルの一覧画面・ログアウト時は `TamaTsuzura` へ戻ることが、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M59: Markdown タスクリストのチェックボックス状態視認性向上
+- **目的**: Markdown のタスクリスト表示において、チェック済み（`- [x]` / `- [X]`）と未チェック（`- [ ]`）の状態が一目で判別できるよう、ブラウザ既定の `disabled` 退色描画を排した高コントラストなカスタムチェックボックス配色と控えめな完了本文表現を導入する。
+- **前提・制約**:
+  - **配色とコントラスト方針（グリーン系・WCAG AA 準拠）**:
+    - チェック済みチェックボックスは鮮やかなグリーン系塗りつぶし背景＋くっきりとした白チェックマーク、未チェックチェックボックスは明確な枠線＋空背景とし、ライトモード・ダークモード・印刷（`@media print`）・ハイコントラストモード（`forced-colors: active`）のすべてで一目で状態を区別できるコントラストを確保する。
+    - プレビューおよびスタンドアロン HTML のチェックボックスは引き続き読み取り専用（`<input type="checkbox" disabled>`）とし、意味構造・アクセシビリティを保ったまま `appearance: none` と純 CSS（`clip-path` ポリゴン、`data:` URI 非依存で厳格 CSP 準拠）によりブラウザ既定の `disabled` 退色を解消する。
+  - **完了タスク本文の装飾方針**:
+    - チェック済みタスクの本文テキストは**控えめに薄く（トーンダウン）**表示し、**取り消し線（`line-through`）は付与しない**。
+    - 親タスクの本文要素のみを明示ラッパー（`.tt-md-task-text`）および直下段落へ限定してスタイル適用し、入れ子になった子リスト（例：完了親タスク配下の未完了子タスク）へ薄色スタイルが波及しないようにする。
+  - **適用範囲と組版整合**:
+    - **Markdown プレビュー**（横書き・縦書き `vertical-rl`・分割ペイン・ライト／ダーク・文字サイズ連動・印刷）および **スタンドアロン HTML 出力**（横書き・縦書き・OS ダーク・印刷）の双方へ一貫したスタイルを適用する。
+    - 編集ペイン（CodeMirror 6）上の生 Markdown 構文ハイライトは変更対象外とし、サーバ API・SQLite スキーマも変更しない。
+    - 縦書き表示時はチェックボックス本体を `writing-mode: horizontal-tb`・`vertical-align: middle` で直立中央揃えとし、チェックマークが 90 度回転しないようにする。印刷時は `print-color-adjust: exact` により背景色・チェックマークが白抜き消失しないことを保証する。
+- **作業項目**:
+  - **Phase 1（Markdown レンダラ・テーマトークン・プレビュー／縦書き／印刷／HTML 出力 CSS 実装と単体テスト）**:
+    - `TamaTsuzura.Client.Markdown` の `renderListItem`・`renderHtmlListItem`・`wrapStandaloneHtmlDocument` を更新し、チェック状態クラス（`tt-md-task-item-checked` / `tt-md-task-item-unchecked`、`tt-md-task-box-checked` / `tt-md-task-box-unchecked`）・本文ラッパー（`tt-md-task-text`）・スタンドアロン HTML（横書き／縦書き）用タスクチェックボックス CSS を実装する。
+    - `src/client/web/styles/{tokens,preview,writing-modes,macros-print-stats}.css` を更新し、ライト／ダーク（明示・OS 連動）・縦書き・印刷・`forced-colors` 対応スタイルを整備する。
+    - `src/client/test/Spec.hs` の既存タスクリスト検証を整合させたうえで M59 単体テストを追加し、`scripts/check.sh` を通過させる。
+  - **Phase 2（Playwright E2E 検証・ドキュメント同期・完了アーカイブ）**:
+    - `e2e/tests/35-m59-markdown-task-checkbox-visibility.spec.mjs` を追加し、ライト／ダーク・入れ子タスク非波及・`ModeSplit` リアルタイム編集切替・縦書き・印刷エミュレーション・文字サイズ連動・横書き／縦書きスタンドアロン HTML 出力実描画・狭幅 360px レイアウトを実ブラウザ検証し、既存 E2E 全件のリグレッションなしを確認する。
+    - `docs/MANUAL_TESTS.md`（MT-71）・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/history/M59.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
+- **完了条件**: Markdown プレビュー（横書き・縦書き・ライト／ダーク・印刷）およびスタンドアロン HTML 出力（横書き・縦書き）において、チェック済みタスクがグリーン系塗りつぶし＋白チェック＋取り消し線なしの控えめな本文色（子リスト非波及）で表示され、未チェックタスクがくっきりした枠線＋空背景＋通常本文色で一目で判別できることが、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
