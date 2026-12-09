@@ -103,6 +103,8 @@ module TamaTsuzura.Client.State.Helpers
     , toggleSearchRegexMode
     , setSearchStatus
     , normalizeViewMode
+    , resolveDocumentViewMode
+    , mergeLoadedDocViewModes
     , clearSelectedDocumentState
     , isStickyRouteError
     ) where
@@ -525,6 +527,10 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , cursorTouchedInSession       = Set.empty
     , cursorNeedsStamp             = Set.empty
     , cursorPendingServerResp      = Nothing
+    , docViewModesLoading          = False
+    , docViewModes                 = Map.empty
+    , viewModeTouchedDocIds        = Set.empty
+    , splitFallbackSuppressed      = False
     , pendingOfflineWrites         = 0
     , failedOfflineWriteDocIds     = Set.empty
     , pendingSaveRollbacks         = Map.empty
@@ -1678,6 +1684,10 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , cursorTouchedInSession       = Set.empty
     , cursorNeedsStamp             = Set.empty
     , cursorPendingServerResp      = Nothing
+    , docViewModesLoading          = False
+    , docViewModes                 = Map.empty
+    , viewModeTouchedDocIds        = Set.empty
+    , splitFallbackSuppressed      = False
     , pendingOfflineWrites         = 0
     , failedOfflineWriteDocIds     = Set.empty
     , pendingSaveRollbacks         = Map.empty
@@ -1845,6 +1855,10 @@ resetWorkspaceForAuthenticated session mNotice state =
     , cursorTouchedInSession       = Set.empty
     , cursorNeedsStamp             = Set.empty
     , cursorPendingServerResp      = Nothing
+    , docViewModesLoading          = False
+    , docViewModes                 = Map.empty
+    , viewModeTouchedDocIds        = Set.empty
+    , splitFallbackSuppressed      = False
     , pendingOfflineWrites         = 0
     , failedOfflineWriteDocIds     = Set.empty
     , pendingSaveRollbacks         = Map.empty
@@ -2110,11 +2124,40 @@ normalizeViewMode :: DocumentFormat -> EditorViewMode -> EditorViewMode
 normalizeViewMode FormatPlainText _    = ModeEdit
 normalizeViewMode FormatMarkdown  mode = mode
 
+-- | 文書オープン時に適用する表示モードと、狭幅による 'ModeSplit' 一時フォールバック有無を決定する。
+-- @rememberDocViewMode@ が有効な Markdown 文書では当該文書の端末ローカル記憶値を復元し、
+-- 狭幅ビューポート時の 'ModeSplit' は記憶値を破壊せず表示上のみ 'ModeEdit' へフォールバックする
+-- (第 2 要素 'True')。未記憶文書・プレーンテキスト文書・記憶 OFF 時は常に @(ModeEdit, False)@ を返す。
+resolveDocumentViewMode ::
+       DisplaySettings
+    -> Bool
+    -> Map DocumentId EditorViewMode
+    -> DocumentId
+    -> DocumentFormat
+    -> (EditorViewMode, Bool)
+resolveDocumentViewMode ds isNarrow viewModeMap docId fmt
+    | fmt /= FormatMarkdown      = (ModeEdit, False)
+    | not ds.rememberDocViewMode = (ModeEdit, False)
+    | otherwise = case Map.lookup docId viewModeMap of
+        Just ModeSplit | isNarrow -> (ModeEdit, True)
+        Just savedMode            -> (savedMode, False)
+        Nothing                   -> (ModeEdit, False)
+
+-- | IndexedDB から読み込んだ文書別表示モードマップを、セッション内で記録済みの現在マップと合成する。
+-- セッション開始後に本タブの手動切替や他タブ通知で記録された最新エントリ (左辺) を優先して保護する。
+mergeLoadedDocViewModes ::
+       Map DocumentId EditorViewMode
+    -> Map DocumentId EditorViewMode
+    -> Map DocumentId EditorViewMode
+mergeLoadedDocViewModes = Map.union
+
 -- | 現在選択中の文書・編集ドラフト・ダーティフラグ・関連パネル状態をすべてクリアする。
 clearSelectedDocumentState :: ClientState -> ClientState
 clearSelectedDocumentState s = clearDirtyFlags s
     { selectedDocument         = Nothing
     , draft                    = emptyEditorDraft
+    , editorViewMode           = ModeEdit
+    , splitFallbackSuppressed  = False
     , editorStats              = emptyEditorStats
     , canUndo                  = False
     , canRedo                  = False

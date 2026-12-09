@@ -1,7 +1,7 @@
 // IndexedDB schema, composite key helpers, and shared connection management.
 
 const DB_NAME = "tamatsuzura";
-const DB_VERSION = 6;
+const DB_VERSION = 7;
 const DRAFTS_STORE = "drafts";
 const CACHED_DOCS_STORE = "cached_docs";
 const PENDING_SAVES_STORE = "pending_saves";
@@ -10,6 +10,7 @@ const AUTH_PROFILE_STORE = "auth_profile";
 const AUTH_PROFILE_KEY = "current";
 const USER_EXT_PREFS_STORE = "user_ext_prefs";
 const CURSOR_POSITIONS_STORE = "doc_cursor_positions";
+const DOC_VIEW_MODES_STORE = "doc_view_modes";
 const COMPOSITE_DOC_STORES = [
   DRAFTS_STORE,
   CACHED_DOCS_STORE,
@@ -21,6 +22,7 @@ const GUEST_DISPLAY_SETTINGS_STORAGE_KEY = "tamatsuzura_guest_display_settings";
 const MAX_CACHED_DOCS_COUNT = 200;
 const MAX_CACHED_DOCS_BYTES = 24 * 1024 * 1024;
 const MAX_CURSOR_POSITIONS_COUNT = 500;
+const MAX_DOC_VIEW_MODES_COUNT = 500;
 const CURSOR_SAVE_DEBOUNCE_MS = 350;
 
 function isNonEmptyString(val) {
@@ -88,6 +90,9 @@ function upgradeTamatsuzuraDb(db, tx) {
   }
   if (!db.objectStoreNames.contains(CURSOR_POSITIONS_STORE)) {
     db.createObjectStore(CURSOR_POSITIONS_STORE, { keyPath: ["ownerId", "docId"] });
+  }
+  if (!db.objectStoreNames.contains(DOC_VIEW_MODES_STORE)) {
+    db.createObjectStore(DOC_VIEW_MODES_STORE, { keyPath: ["ownerId", "docId"] });
   }
 }
 
@@ -212,11 +217,13 @@ export {
   DB_NAME,
   DB_VERSION,
   DISPLAY_SETTINGS_STORAGE_KEY,
+  DOC_VIEW_MODES_STORE,
   DRAFTS_STORE,
   GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
   MAX_CACHED_DOCS_BYTES,
   MAX_CACHED_DOCS_COUNT,
   MAX_CURSOR_POSITIONS_COUNT,
+  MAX_DOC_VIEW_MODES_COUNT,
   PENDING_SAVES_STORE,
   SYNC_CONFLICTS_STORE,
   USER_EXT_PREFS_STORE,

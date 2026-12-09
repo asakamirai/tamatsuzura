@@ -7,11 +7,13 @@ import {
   CURSOR_POSITIONS_STORE,
   CURSOR_SAVE_DEBOUNCE_MS,
   DISPLAY_SETTINGS_STORAGE_KEY,
+  DOC_VIEW_MODES_STORE,
   DRAFTS_STORE,
   GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
   MAX_CACHED_DOCS_BYTES,
   MAX_CACHED_DOCS_COUNT,
   MAX_CURSOR_POSITIONS_COUNT,
+  MAX_DOC_VIEW_MODES_COUNT,
   PENDING_SAVES_STORE,
   SYNC_CONFLICTS_STORE,
   USER_EXT_PREFS_STORE,
@@ -81,6 +83,31 @@ function normalizeCursorRecord(raw) {
   };
 }
 
+function normalizeDocViewModeRecord(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  if (typeof raw.ownerId !== "string" || raw.ownerId.length === 0) {
+    return null;
+  }
+  if (typeof raw.docId !== "string" || raw.docId.length === 0) {
+    return null;
+  }
+  if (raw.viewMode !== "edit" && raw.viewMode !== "split" && raw.viewMode !== "preview") {
+    return null;
+  }
+  const parsedMs = typeof raw.updatedAt === "string" ? Date.parse(raw.updatedAt) : NaN;
+  const updatedAt = Number.isFinite(parsedMs)
+    ? new Date(parsedMs).toISOString()
+    : new Date().toISOString();
+  return {
+    ownerId: raw.ownerId,
+    docId: raw.docId,
+    viewMode: raw.viewMode,
+    updatedAt,
+  };
+}
+
 class TamaTsuzuraOfflineStoreBridge {
   constructor(options) {
     this.tabId = generateTabId();
@@ -96,6 +123,7 @@ class TamaTsuzuraOfflineStoreBridge {
     this.pendingCursorTimers = new Map();
     this.pendingCursorRecords = new Map();
     this.ownerCursorClearGen = new Map();
+    this.ownerViewModeClearGen = new Map();
     this.activeCursorContext = null;
     this.isPageUnloading = false;
     this.beforeUnloadResetTimer = null;
@@ -278,6 +306,7 @@ class TamaTsuzuraOfflineStoreBridge {
       draftBridge.cancelAllPendingForOwner(ownerId);
     }
     this.cancelAllPendingCursorsForOwner(ownerId);
+    this.bumpOwnerViewModeClearGen(ownerId);
     scrubSyncedDisplaySettingsToGuest();
   }
 
@@ -943,6 +972,7 @@ class TamaTsuzuraOfflineStoreBridge {
       draftBridge.cancelAllPendingForOwner(ownerId);
     }
     this.cancelAllPendingCursorsForOwner(ownerId);
+    this.bumpOwnerViewModeClearGen(ownerId);
     scrubSyncedDisplaySettingsToGuest();
 
     const compositeStores = [
@@ -951,6 +981,7 @@ class TamaTsuzuraOfflineStoreBridge {
       PENDING_SAVES_STORE,
       SYNC_CONFLICTS_STORE,
       CURSOR_POSITIONS_STORE,
+      DOC_VIEW_MODES_STORE,
     ];
     const allStores = [
       ...compositeStores,
@@ -1536,6 +1567,221 @@ class TamaTsuzuraOfflineStoreBridge {
     } catch (err) {
       const msg = err && err.message ? String(err.message) : String(err);
       console.error("[tamatsuzura] Failed to rename doc_cursor_positions:", err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
+  getOwnerViewModeClearGen(ownerId) {
+    return this.ownerViewModeClearGen.get(ownerId) || 0;
+  }
+
+  bumpOwnerViewModeClearGen(ownerId) {
+    const next = this.getOwnerViewModeClearGen(ownerId) + 1;
+    this.ownerViewModeClearGen.set(ownerId, next);
+    return next;
+  }
+
+  runViewModeWriteTx(errorLabel, txBuilder) {
+    const startOnDb = (db) => {
+      const tx = db.transaction(DOC_VIEW_MODES_STORE, "readwrite");
+      const store = tx.objectStore(DOC_VIEW_MODES_STORE);
+      txBuilder(tx, store);
+      return new Promise((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error(`IndexedDB ${errorLabel} failed (doc_view_modes)`));
+        tx.onabort = () => reject(tx.error || new Error(`IndexedDB ${errorLabel} aborted (doc_view_modes)`));
+      });
+    };
+
+    const cachedDb = getResolvedDb();
+    if (cachedDb) {
+      try {
+        return startOnDb(cachedDb);
+      } catch (_syncErr) {
+        invalidateSharedDb();
+      }
+    }
+    return openTamatsuzuraDb().then((db) => startOnDb(db));
+  }
+
+  putDocViewMode(jsonStr) {
+    let parsed;
+    try {
+      parsed = JSON.parse(jsonStr);
+    } catch (_err) {
+      return Promise.resolve(JSON.stringify({ ok: false, error: "Invalid JSON for doc_view_modes" }));
+    }
+    const record = normalizeDocViewModeRecord(parsed);
+    if (!record) {
+      return Promise.resolve(JSON.stringify({ ok: false, error: "Invalid doc_view_modes record" }));
+    }
+    const clearGen = this.getOwnerViewModeClearGen(record.ownerId);
+    const isClosingOrHidden =
+      this.isPageUnloading ||
+      (typeof document !== "undefined" && document.visibilityState === "hidden");
+    const withEviction = !isClosingOrHidden;
+
+    return this.runViewModeWriteTx("write", (_tx, store) => {
+      if (this.getOwnerViewModeClearGen(record.ownerId) !== clearGen) {
+        return;
+      }
+      store.put(record);
+      if (withEviction) {
+        const countReq = store.count();
+        countReq.onsuccess = () => {
+          const total = typeof countReq.result === "number" ? countReq.result : 0;
+          if (total <= MAX_DOC_VIEW_MODES_COUNT) {
+            return;
+          }
+          const protectedKey = compositeDocKey(record.ownerId, record.docId);
+          const evictable = [];
+          let ownerCount = 0;
+          const cursorReq = store.openCursor();
+          cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (cursor) {
+              const item = cursor.value;
+              if (item && item.ownerId === record.ownerId && typeof item.docId === "string") {
+                ownerCount += 1;
+                const k = compositeDocKey(item.ownerId, item.docId);
+                if (k !== protectedKey) {
+                  const normalized = normalizeDocViewModeRecord(item);
+                  evictable.push({
+                    ownerId: item.ownerId,
+                    docId: item.docId,
+                    stamp: normalized ? normalized.updatedAt : "",
+                  });
+                }
+              }
+              cursor.continue();
+              return;
+            }
+            if (ownerCount > MAX_DOC_VIEW_MODES_COUNT) {
+              const excess = ownerCount - MAX_DOC_VIEW_MODES_COUNT;
+              evictable.sort((a, b) => (a.stamp < b.stamp ? -1 : a.stamp > b.stamp ? 1 : 0));
+              const victims = evictable.slice(0, excess);
+              for (const victim of victims) {
+                store.delete([victim.ownerId, victim.docId]);
+              }
+            }
+          };
+        };
+      }
+    }).then(() => JSON.stringify({ ok: true })).catch((err) => {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error("[tamatsuzura] Failed to persist doc_view_modes:", err);
+      return JSON.stringify({ ok: false, error: msg });
+    });
+  }
+
+  async listDocViewModes(ownerId) {
+    if (typeof ownerId !== "string" || ownerId.length === 0) {
+      return JSON.stringify({ ok: true, items: [] });
+    }
+    try {
+      const db = await openTamatsuzuraDb();
+      const items = await new Promise((resolve, reject) => {
+        const tx = db.transaction(DOC_VIEW_MODES_STORE, "readonly");
+        const store = tx.objectStore(DOC_VIEW_MODES_STORE);
+        const collected = [];
+        const req = store.openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) {
+            resolve(collected);
+            return;
+          }
+          const normalized = normalizeDocViewModeRecord(cursor.value);
+          if (normalized && normalized.ownerId === ownerId) {
+            collected.push(normalized);
+          }
+          cursor.continue();
+        };
+        req.onerror = () => reject(req.error || new Error("IndexedDB cursor failed (doc_view_modes)"));
+        tx.onerror = () => reject(tx.error || new Error("IndexedDB read failed (doc_view_modes)"));
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB read aborted (doc_view_modes)"));
+      });
+      return JSON.stringify({ ok: true, items });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
+  async deleteDocViewMode(ownerId, docId) {
+    if (typeof ownerId !== "string" || ownerId.length === 0 || typeof docId !== "string" || docId.length === 0) {
+      return JSON.stringify({ ok: true });
+    }
+    try {
+      await this.runViewModeWriteTx("delete", (_tx, store) => {
+        store.delete([ownerId, docId]);
+      });
+      return JSON.stringify({ ok: true });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error("[tamatsuzura] Failed to delete doc_view_modes:", err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
+  async renameDocViewMode(ownerId, oldDocId, newDocId) {
+    if (
+      typeof ownerId !== "string" ||
+      ownerId.length === 0 ||
+      typeof oldDocId !== "string" ||
+      oldDocId.length === 0 ||
+      typeof newDocId !== "string" ||
+      newDocId.length === 0 ||
+      oldDocId === newDocId
+    ) {
+      return JSON.stringify({ ok: true });
+    }
+    const clearGen = this.getOwnerViewModeClearGen(ownerId);
+    try {
+      await this.runViewModeWriteTx("rename", (tx, store) => {
+        if (this.getOwnerViewModeClearGen(ownerId) !== clearGen) {
+          return;
+        }
+        const oldReq = store.get([ownerId, oldDocId]);
+        oldReq.onsuccess = () => {
+          const existingOld = oldReq.result;
+          if (!existingOld) {
+            return;
+          }
+          const newReq = store.get([ownerId, newDocId]);
+          newReq.onsuccess = () => {
+            if (this.getOwnerViewModeClearGen(ownerId) !== clearGen) {
+              return;
+            }
+            const existingNew = normalizeDocViewModeRecord(newReq.result);
+            if (!existingNew) {
+              const migrated = normalizeDocViewModeRecord({ ...existingOld, docId: newDocId });
+              if (migrated) {
+                store.put(migrated);
+              }
+            }
+            store.delete([ownerId, oldDocId]);
+          };
+          newReq.onerror = () => {
+            try {
+              tx.abort();
+            } catch (_abortErr) {
+              // Ignore abort errors
+            }
+          };
+        };
+        oldReq.onerror = () => {
+          try {
+            tx.abort();
+          } catch (_abortErr) {
+            // Ignore abort errors
+          }
+        };
+      });
+      return JSON.stringify({ ok: true });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error("[tamatsuzura] Failed to rename doc_view_modes:", err);
       return JSON.stringify({ ok: false, error: msg });
     }
   }

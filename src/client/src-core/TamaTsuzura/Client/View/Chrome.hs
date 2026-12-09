@@ -363,6 +363,14 @@ viewDisplaySettingsBar msgs state =
                             , previewWritingBtn WritingVertical   toolsUi.displayWritingVertical
                             ]
                         ]
+                    , H.div_ [ HP.class_ "tt-display-setting-group tt-display-remember-view-mode-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayRememberViewModeLabel) ]
+                        [ H.span_ [ HP.class_ "tt-display-setting-label", HP.title_ (ms toolsUi.displayRememberViewModeHint) ]
+                            [ text (ms toolsUi.displayRememberViewModeLabel) ]
+                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
+                            [ rememberViewModeBtn True  toolsUi.displayRememberViewModeOn
+                            , rememberViewModeBtn False toolsUi.displayRememberViewModeOff
+                            ]
+                        ]
                     ]
                         <> ( if isJust (currentUserProfile state)
                                 then
@@ -590,6 +598,21 @@ viewDisplaySettingsBar msgs state =
                 , HP.class_ (ms cls)
                 , HP.aria_ "pressed" (if active then "true" else "false")
                 , HE.onClick (SetPreviewWritingDirection dir)
+                ]
+                [ text (ms labelTxt) ]
+
+    rememberViewModeBtn :: Bool -> Text -> View () () ClientState ClientAction
+    rememberViewModeBtn enabled labelTxt =
+        let active :: Bool
+            active = ds.rememberDocViewMode == enabled
+            cls :: Text
+            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms cls)
+                , HP.title_ (ms toolsUi.displayRememberViewModeHint)
+                , HP.aria_ "pressed" (if active then "true" else "false")
+                , HE.onClick (SetRememberDocViewMode enabled)
                 ]
                 [ text (ms labelTxt) ]
 

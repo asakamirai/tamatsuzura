@@ -166,6 +166,8 @@ module TamaTsuzura.Client.App
     , setNoticePaused
     , statusNoticeMessage
     , nextEditorViewModeForToggle
+    , resolveDocumentViewMode
+    , mergeLoadedDocViewModes
       -- * Miso MVU 更新ロジック
     , updateClient
     , mkClientComponent
@@ -392,6 +394,8 @@ import           TamaTsuzura.Client.State.Helpers
     , setNoticePaused
     , statusNoticeMessage
     , nextEditorViewModeForToggle
+    , resolveDocumentViewMode
+    , mergeLoadedDocViewModes
     , splitPreviewDebounceMs
     , currentDocWritingGoal
     , syncWritingStatsCache
@@ -644,6 +648,8 @@ updateClientCore env action = case action of
         UpdateDisplay.handleSetScrollSyncEnabled env a1
     SetPreviewWritingDirection a1 ->
         UpdateDisplay.handleSetPreviewWritingDirection env a1
+    SetRememberDocViewMode a1 ->
+        UpdateDisplay.handleSetRememberDocViewMode env a1
     ToggleZenMode ->
         UpdateDisplay.handleToggleZenMode
     ExitZenMode ->
@@ -1082,6 +1088,8 @@ updateClientCore env action = case action of
         UpdateOffline.handleOfflineSummariesLoaded env a1 a2 a3 a4
     CursorPositionsLoaded a1 a2 a3 ->
         UpdateOffline.handleCursorPositionsLoaded env a1 a2 a3
+    DocViewModesLoaded a1 a2 a3 ->
+        UpdateOffline.handleDocViewModesLoaded env a1 a2 a3
     CachedDocumentLoaded a1 a2 a3 a4 a5 ->
         UpdateOffline.handleCachedDocumentLoaded env a1 a2 a3 a4 a5
     OfflineWriteChecked a1 a2 a3 ->

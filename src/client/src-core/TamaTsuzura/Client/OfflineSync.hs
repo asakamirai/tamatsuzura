@@ -25,6 +25,7 @@ module TamaTsuzura.Client.OfflineSync
     , SyncStatus(..)
     , TabDeleteKind(..)
     , TabSyncEvent(..)
+    , EditorViewMode(..)
     , ThemeMode(..)
     , EditorFontSize(..)
     , EditorFontFamily(..)
@@ -60,6 +61,10 @@ module TamaTsuzura.Client.OfflineSync
     , clampCursorPositionToBody
     , filterCursorPositionsForUser
     , renameCursorPositionInMap
+    , DocumentViewMode(..)
+    , maxStoredDocViewModes
+    , filterDocViewModesForUser
+    , renameDocViewModeInMap
     , OfflineStore(..)
       -- * 純粋な JSON シリアライズ / デシリアライズ
     , encodeDisplaySettingsJson
@@ -69,6 +74,8 @@ module TamaTsuzura.Client.OfflineSync
     , encodeDocumentCursorPositionJson
     , encodeDocumentCursorPositionListJson
     , decodeDocumentCursorPositionListJson
+    , encodeDocumentViewModeJson
+    , decodeDocumentViewModeListJson
     , encodeCachedAuthProfileJson
     , decodeCachedAuthProfileJson
     , encodeCachedDocumentJson
@@ -563,9 +570,33 @@ data TabSyncEvent
       -- ^ 他タブが排他同期ロックを解放した (待機中タブの再試行トリガ用)
     | TabUserPrefsUpdated !UserId
       -- ^ 他タブがユーザー別拡張設定・カスタムショートカット設定を更新した (所有者)
+    | TabDocViewModeUpdated !UserId !DocumentId !EditorViewMode
+      -- ^ 他タブが Markdown 文書のローカル表示モード記憶を更新した (所有者, 文書 ID, 記憶モード)
     | TabAuthStateChanged !(Maybe UserId)
       -- ^ 他タブでログイン・新規登録・ログアウト・全端末失効・401 失効が発生した ('Nothing' は未認証、'Just uid' はログイン先ユーザー)
     deriving (Eq, Show)
+
+-- | エディタ領域の表示モード。
+data EditorViewMode
+    = ModeEdit
+      -- ^ エディタ単体表示 (既定値)
+    | ModeSplit
+      -- ^ エディタ + Markdown プレビューの左右分割表示 (広幅画面向け)
+    | ModePreview
+      -- ^ Markdown プレビュー単体表示
+    deriving (Eq, Show)
+
+instance ToJSON EditorViewMode where
+    toJSON ModeEdit    = Aeson.String "edit"
+    toJSON ModeSplit   = Aeson.String "split"
+    toJSON ModePreview = Aeson.String "preview"
+
+instance FromJSON EditorViewMode where
+    parseJSON = Aeson.withText "EditorViewMode" $ \case
+        "edit"    -> pure ModeEdit
+        "split"   -> pure ModeSplit
+        "preview" -> pure ModePreview
+        other     -> fail ("Unknown EditorViewMode: " <> Txt.unpack other)
 
 instance ToJSON TabSyncEvent where
     toJSON (TabDocSaved uid mOldId docId rev) = Aeson.object
@@ -603,6 +634,12 @@ instance ToJSON TabSyncEvent where
         [ "type"    Aeson..= ("user_prefs_updated" :: Text)
         , "ownerId" Aeson..= uid
         ]
+    toJSON (TabDocViewModeUpdated uid docId mode) = Aeson.object
+        [ "type"     Aeson..= ("doc_view_mode_updated" :: Text)
+        , "ownerId"  Aeson..= uid
+        , "docId"    Aeson..= docId
+        , "viewMode" Aeson..= mode
+        ]
     toJSON (TabAuthStateChanged mUid) = Aeson.object
         [ "type"    Aeson..= ("auth_state_changed" :: Text)
         , "ownerId" Aeson..= mUid
@@ -639,6 +676,11 @@ instance FromJSON TabSyncEvent where
                 TabSyncLockReleased <$> obj Aeson..: "ownerId"
             "user_prefs_updated" ->
                 TabUserPrefsUpdated <$> obj Aeson..: "ownerId"
+            "doc_view_mode_updated" ->
+                TabDocViewModeUpdated
+                    <$> obj Aeson..: "ownerId"
+                    <*> obj Aeson..: "docId"
+                    <*> obj Aeson..: "viewMode"
             "auth_state_changed" ->
                 TabAuthStateChanged <$> obj Aeson..:? "ownerId"
             other ->
@@ -897,9 +939,11 @@ data DisplaySettings = DisplaySettings
       -- ^ Markdown プレビューの書字方向 (横書き / 縦書き、既定 'WritingHorizontal')
     , syncDisplaySettings     :: !Bool
       -- ^ 端末共通の表示設定 (11 項目) をマルチ端末間でサーバ同期するか (端末固有オプトアウト設定、既定 'True')
+    , rememberDocViewMode     :: !Bool
+      -- ^ Markdown 文書ごとのプレビュー状態 (編集・分割・閲覧) を端末ローカルに記憶するか (端末固有設定、既定 'True')
     } deriving (Eq, Show)
 
--- | 既定の表示設定 (システム追従・標準文字サイズ・等幅・標準行間・全幅・行番号表示・折り返しON・タイプライターOFF・自動レイアウト密度・補助バー展開・拡張クイックバー自動・操作バー上部・不可視文字非表示・サイドバー展開・分割比率 50%・スクロール同期ON・横書きプレビュー・表示設定同期ON)。
+-- | 既定の表示設定 (システム追従・標準文字サイズ・等幅・標準行間・全幅・行番号表示・折り返しON・タイプライターOFF・自動レイアウト密度・補助バー展開・拡張クイックバー自動・操作バー上部・不可視文字非表示・サイドバー展開・分割比率 50%・スクロール同期ON・横書きプレビュー・表示設定同期ON・文書別表示モード記憶ON)。
 defaultDisplaySettings :: DisplaySettings
 defaultDisplaySettings = DisplaySettings
     { theme                   = ThemeSystem
@@ -920,10 +964,11 @@ defaultDisplaySettings = DisplaySettings
     , scrollSyncEnabled       = True
     , previewWritingDirection = WritingHorizontal
     , syncDisplaySettings     = True
+    , rememberDocViewMode     = True
     }
 
 -- | 'DisplaySettings' からマルチ端末同期対象となる端末共通 11 項目を抽出する。
--- モバイル下部バー配置・レイアウト密度・サイドバー開閉・分割比率等の端末固有 7 項目は含めない。
+-- モバイル下部バー配置・レイアウト密度・サイドバー開閉・分割比率・文書別表示モード記憶等の端末固有 8 項目は含めない。
 extractSyncedDisplaySettings :: DisplaySettings -> SyncedDisplaySettings
 extractSyncedDisplaySettings ds = SyncedDisplaySettings
     { theme = case ds.theme of
@@ -956,7 +1001,7 @@ extractSyncedDisplaySettings ds = SyncedDisplaySettings
     }
 
 -- | サーバまたはユーザー別 IndexedDB の端末共通 11 項目 ('SyncedDisplaySettings') を
--- 現在の 'DisplaySettings' へ適用する。端末固有レイアウト 7 項目は一切変更しない。
+-- 現在の 'DisplaySettings' へ適用する。端末固有レイアウト・挙動 8 項目は一切変更しない。
 applySyncedDisplaySettings :: SyncedDisplaySettings -> DisplaySettings -> DisplaySettings
 applySyncedDisplaySettings sd ds = DisplaySettings
     { theme = case sd.theme of
@@ -993,9 +1038,10 @@ applySyncedDisplaySettings sd ds = DisplaySettings
         SyncedWritingHorizontal -> WritingHorizontal
         SyncedWritingVertical   -> WritingVertical
     , syncDisplaySettings     = ds.syncDisplaySettings
+    , rememberDocViewMode     = ds.rememberDocViewMode
     }
 
--- | ログアウト・アカウント切替・401 失効時に、端末固有 7 項目を保持したまま
+-- | ログアウト・アカウント切替・401 失効時に、端末固有 8 項目を保持したまま
 -- ユーザー固有の同期済み 11 項目だけを未ログイン時ゲスト基準設定へ安全に復元する。
 resetSyncedDisplayToBaseline :: DisplaySettings -> DisplaySettings -> DisplaySettings
 resetSyncedDisplayToBaseline guestBaseline =
@@ -1021,6 +1067,7 @@ instance ToJSON DisplaySettings where
         , "scrollSyncEnabled"       Aeson..= ds.scrollSyncEnabled
         , "previewWritingDirection" Aeson..= ds.previewWritingDirection
         , "syncDisplaySettings"     Aeson..= ds.syncDisplaySettings
+        , "rememberDocViewMode"     Aeson..= ds.rememberDocViewMode
         ]
 
 instance FromJSON DisplaySettings where
@@ -1044,6 +1091,7 @@ instance FromJSON DisplaySettings where
             <*> obj Aeson..:? "scrollSyncEnabled"       Aeson..!= True
             <*> obj Aeson..:? "previewWritingDirection" Aeson..!= WritingHorizontal
             <*> obj Aeson..:? "syncDisplaySettings"     Aeson..!= True
+            <*> obj Aeson..:? "rememberDocViewMode"     Aeson..!= True
 
 -- | 'DisplaySettings' を JSON 文字列へエンコードする。
 encodeDisplaySettingsJson :: DisplaySettings -> Text
@@ -1542,6 +1590,82 @@ encodeDocumentCursorPositionListJson =
 decodeDocumentCursorPositionListJson :: Text -> Either Text [DocumentCursorPosition]
 decodeDocumentCursorPositionListJson = decodeStoreListJson "doc_cursor_positions"
 
+-- | IndexedDB の文書別表示モード記憶ストア (@doc_view_modes@) のユーザーあたり保持上限件数 (LRU 追い出し上限)。
+maxStoredDocViewModes :: Int
+maxStoredDocViewModes = 500
+
+-- | Markdown 文書ごとの端末ローカル表示モード記憶レコード。
+-- サーバ DB へは送信せず、所有者 ID ('ownerId') と文書 ID ('docId') の複合キーで
+-- 同一ブラウザ上の他ユーザーや @local-*@ 仮 ID と分離して IndexedDB へ保持する。
+data DocumentViewMode = DocumentViewMode
+    { ownerId   :: !UserId
+      -- ^ 所有者ユーザー ID
+    , docId     :: !DocumentId
+      -- ^ 対象文書 ID
+    , viewMode  :: !EditorViewMode
+      -- ^ 記憶済み表示モード (編集・分割・閲覧)
+    , updatedAt :: !UTCTime
+      -- ^ 最終更新日時 (UTC、LRU 上限整理用)
+    } deriving (Eq, Show)
+
+instance ToJSON DocumentViewMode where
+    toJSON rec = Aeson.object
+        [ "ownerId"   Aeson..= rec.ownerId
+        , "docId"     Aeson..= rec.docId
+        , "viewMode"  Aeson..= rec.viewMode
+        , "updatedAt" Aeson..= rec.updatedAt
+        ]
+
+instance FromJSON DocumentViewMode where
+    parseJSON = Aeson.withObject "DocumentViewMode" $ \ obj ->
+        DocumentViewMode
+            <$> obj Aeson..: "ownerId"
+            <*> obj Aeson..: "docId"
+            <*> obj Aeson..: "viewMode"
+            <*> obj Aeson..: "updatedAt"
+
+-- | 読み込んだ文書別表示モードレコード一覧から指定ユーザー所有分のみを抽出し、
+-- 文書 ID マップへ変換する (同一文書が重複していた場合は 'updatedAt' が新しい方を優先する)。
+filterDocViewModesForUser :: UserId -> [DocumentViewMode] -> Map DocumentId EditorViewMode
+filterDocViewModesForUser uid =
+    Map.map (.viewMode) . foldl' step Map.empty
+  where
+    step :: Map DocumentId DocumentViewMode -> DocumentViewMode -> Map DocumentId DocumentViewMode
+    step acc rec
+        | rec.ownerId /= uid = acc
+        | otherwise          = Map.insertWith pickNewer rec.docId rec acc
+
+    pickNewer :: DocumentViewMode -> DocumentViewMode -> DocumentViewMode
+    pickNewer candidate existing =
+        if candidate.updatedAt >= existing.updatedAt then candidate else existing
+
+-- | オフライン作成文書 (@local-*@) の正規 ID 昇格時に、メモリ上の文書別表示モードマップのキーを付け替える。
+-- 昇格先 ID に既に新しい記憶が存在する場合は既存値を優先し、旧 ID エントリのみを削除する。
+renameDocViewModeInMap ::
+       DocumentId
+    -> DocumentId
+    -> Map DocumentId EditorViewMode
+    -> Map DocumentId EditorViewMode
+renameDocViewModeInMap oldDocId newDocId viewModeMap
+    | oldDocId == newDocId = viewModeMap
+    | otherwise = case Map.lookup oldDocId viewModeMap of
+        Nothing -> viewModeMap
+        Just oldMode ->
+            let cleaned :: Map DocumentId EditorViewMode
+                cleaned = Map.delete oldDocId viewModeMap
+            in  if Map.member newDocId cleaned
+                    then cleaned
+                    else Map.insert newDocId oldMode cleaned
+
+-- | 'DocumentViewMode' を IndexedDB 保存用 JSON テキストへエンコードする。
+encodeDocumentViewModeJson :: DocumentViewMode -> Text
+encodeDocumentViewModeJson =
+    TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode
+
+-- | JSFFI の @listDocViewModes()@ 応答 JSON をデコードする。
+decodeDocumentViewModeListJson :: Text -> Either Text [DocumentViewMode]
+decodeDocumentViewModeListJson = decodeStoreListJson "doc_view_modes"
+
 -- | 差し替え可能なオフラインキャッシュ・未同期保存キュー・競合退避ストア抽象。
 -- 本番 (Wasm) では IndexedDB ブリッジ ('browserOfflineStore') を使用し、
 -- 自動テストではインメモリモックを注入してオフライン編集・復帰自動同期・競合退避を検証する。
@@ -1628,6 +1752,14 @@ data OfflineStore = OfflineStore
       -- ^ オフライン作成文書の ID 昇格時にカーソル・スクロール位置レコードのキーを付け替える
     , setActiveCursorContext      :: !(Maybe (UserId, DocumentId) -> IO ())
       -- ^ @pagehide@ / @visibilitychange@ 時の同期回収対象となる現在表示中の @(ownerId, docId)@ 文脈を登録・解除する
+    , listDocViewModes            :: !(UserId -> IO (Either Text [DocumentViewMode]))
+      -- ^ 指定ユーザー所有の文書別 Markdown 表示モード記憶一覧を読み込む
+    , putDocViewMode              :: !(DocumentViewMode -> IO ())
+      -- ^ 文書別 Markdown 表示モード記憶を IndexedDB へ永続化する (上限 500 件 LRU 整理付き)
+    , deleteDocViewMode           :: !(UserId -> DocumentId -> IO ())
+      -- ^ 指定文書の Markdown 表示モード記憶レコードを削除する (完全削除時)
+    , renameDocViewMode           :: !(UserId -> DocumentId -> DocumentId -> IO ())
+      -- ^ オフライン作成文書の ID 昇格時に文書別 Markdown 表示モード記憶のキーを付け替える
     }
 
 -- | 'CachedAuthProfile' を JSFFI 送信用の UTF-8 JSON テキストへエンコードする。
@@ -2211,6 +2343,10 @@ noopOfflineStore = OfflineStore
     , deleteCursorPosition        = \ _ _ -> pure ()
     , renameCursorPosition        = \ _ _ _ -> pure ()
     , setActiveCursorContext      = \ _ -> pure ()
+    , listDocViewModes            = \ _ -> pure (Right [])
+    , putDocViewMode              = \ _ -> pure ()
+    , deleteDocViewMode           = \ _ _ -> pure ()
+    , renameDocViewMode           = \ _ _ _ -> pure ()
     }
 
 #ifdef WASM
@@ -2311,7 +2447,7 @@ foreign import javascript unsafe
     jsGetTimezoneOffsetMinutes :: IO Int
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true })"
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true })"
     jsLoadDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe
@@ -2319,7 +2455,7 @@ foreign import javascript unsafe
     jsSaveDisplaySettings :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true })"
+    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true })"
     jsLoadGuestDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe
@@ -2405,6 +2541,22 @@ foreign import javascript safe
 foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.setActiveCursorContext === 'function') { globalThis.__tamatsuzuraOffline.setActiveCursorContext($1, $2); }"
     jsSetActiveCursorContext :: JSVal -> JSVal -> IO ()
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listDocViewModes === 'function') { return await globalThis.__tamatsuzuraOffline.listDocViewModes($1); } return JSON.stringify({ ok: true, items: [] }); })()"
+    jsListDocViewModes :: JSVal -> IO JSVal
+
+foreign import javascript unsafe
+    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putDocViewMode === 'function') { void globalThis.__tamatsuzuraOffline.putDocViewMode($1); }"
+    jsPutDocViewMode :: JSVal -> IO ()
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deleteDocViewMode === 'function') { return await globalThis.__tamatsuzuraOffline.deleteDocViewMode($1, $2); } return JSON.stringify({ ok: true }); })()"
+    jsDeleteDocViewMode :: JSVal -> JSVal -> IO JSVal
+
+foreign import javascript safe
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.renameDocViewMode === 'function') { return await globalThis.__tamatsuzuraOffline.renameDocViewMode($1, $2, $3); } return JSON.stringify({ ok: true }); })()"
+    jsRenameDocViewMode :: JSVal -> JSVal -> JSVal -> IO JSVal
 #endif
 
 -- | ブラウザの IndexedDB / ネットワーク状態ブリッジを用いる標準 'OfflineStore'。
@@ -2453,8 +2605,41 @@ browserOfflineStore = OfflineStore
     , deleteCursorPosition        = deleteCursorPositionBrowser
     , renameCursorPosition        = renameCursorPositionBrowser
     , setActiveCursorContext      = setActiveCursorContextBrowser
+    , listDocViewModes            = listDocViewModesBrowser
+    , putDocViewMode              = putDocViewModeBrowser
+    , deleteDocViewMode           = deleteDocViewModeBrowser
+    , renameDocViewMode           = renameDocViewModeBrowser
     }
   where
+    listDocViewModesBrowser :: UserId -> IO (Either Text [DocumentViewMode])
+    listDocViewModesBrowser uid = do
+        uidVal  <- toJSVal (toText uid)
+        rawVal  <- jsListDocViewModes uidVal
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt of
+            Nothing     -> Left "JSFFI listDocViewModes returned a non-string value"
+            Just rawTxt -> decodeDocumentViewModeListJson rawTxt
+
+    putDocViewModeBrowser :: DocumentViewMode -> IO ()
+    putDocViewModeBrowser rec = do
+        val <- toJSVal (encodeDocumentViewModeJson rec)
+        jsPutDocViewMode val
+
+    deleteDocViewModeBrowser :: UserId -> DocumentId -> IO ()
+    deleteDocViewModeBrowser uid docId = do
+        uidVal   <- toJSVal (toText uid)
+        docIdVal <- toJSVal (toText docId)
+        _        <- jsDeleteDocViewMode uidVal docIdVal
+        pure ()
+
+    renameDocViewModeBrowser :: UserId -> DocumentId -> DocumentId -> IO ()
+    renameDocViewModeBrowser uid oldDocId newDocId = do
+        uidVal   <- toJSVal (toText uid)
+        oldVal   <- toJSVal (toText oldDocId)
+        newVal   <- toJSVal (toText newDocId)
+        _        <- jsRenameDocViewMode uidVal oldVal newVal
+        pure ()
+
     listCursorPositionsBrowser :: UserId -> IO (Either Text [DocumentCursorPosition])
     listCursorPositionsBrowser uid = do
         uidVal  <- toJSVal (toText uid)

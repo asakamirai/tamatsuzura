@@ -151,6 +151,7 @@ import           TamaTsuzura.Client.OfflineSync
     , CachedDocumentSummary(..)
     , DisplaySettings(..)
     , DocumentCursorPosition(..)
+    , EditorViewMode(..)
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
@@ -686,16 +687,6 @@ data MobilePane
       -- ^ 文書一覧・整理フィルタ画面
     | PaneEditor
       -- ^ エディタ・プレビュー画面
-    deriving (Eq)
-
--- | エディタ領域の表示モード。
-data EditorViewMode
-    = ModeEdit
-      -- ^ エディタ単体表示 (既定値)
-    | ModeSplit
-      -- ^ エディタ + Markdown プレビューの左右分割表示 (広幅画面向け)
-    | ModePreview
-      -- ^ Markdown プレビュー単体表示
     deriving (Eq)
 
 -- | 未保存変更がある状態で画面遷移またはログアウトを試みた際に確認待ちとする遷移先。
@@ -1560,6 +1551,14 @@ data ClientState = ClientState
       -- ^ 移動日時未添付イベントにより 'CursorPositionTimestamped' 待機中の文書 ID 集合
     , cursorPendingServerResp      :: !(Maybe CursorPositionsResponse)
       -- ^ 'CursorPositionsLoaded' 完了前に先行到着した 'ServerCursorPositionsLoaded' の保留応答 (IndexedDB 上書きレース防止)
+    , docViewModesLoading          :: !Bool
+      -- ^ 起動時の IndexedDB 文書別表示モード一覧読み込み (@DocViewModesLoaded@) 完了待ちか
+    , docViewModes                 :: !(Map DocumentId EditorViewMode)
+      -- ^ 現在ログイン中ユーザーの文書別 Markdown 表示モード記憶キャッシュ (端末内 IndexedDB ローカル保存・サーバ非同期)
+    , viewModeTouchedDocIds        :: !(Set DocumentId)
+      -- ^ 現セッション内でユーザーが明示的に表示モードを切り替えた文書 ID 集合 (@DocViewModesLoaded@ 遅延到着時の上書き防止)
+    , splitFallbackSuppressed      :: !Bool
+      -- ^ 狭幅ビューポートへの縮小・狭幅オープンにより 'ModeSplit' が一時的に 'ModeEdit' へフォールバック中か (広幅復帰時の再復元用)
     , pendingOfflineWrites         :: !Int
       -- ^ 完了待ちの重要 IndexedDB 書き込み件数 (@beforeunload@ 早期解除防止用)
     , failedOfflineWriteDocIds     :: !(Set DocumentId)
@@ -1834,6 +1833,10 @@ initialClientStateWithBase initBasePath exts =
             , cursorTouchedInSession       = Set.empty
             , cursorNeedsStamp             = Set.empty
             , cursorPendingServerResp      = Nothing
+            , docViewModesLoading          = False
+            , docViewModes                 = Map.empty
+            , viewModeTouchedDocIds        = Set.empty
+            , splitFallbackSuppressed      = False
             , pendingOfflineWrites         = 0
             , failedOfflineWriteDocIds     = Set.empty
             , pendingSaveRollbacks         = Map.empty
@@ -1956,7 +1959,6 @@ deriving instance Show VersionComparison
 deriving instance Show VersionInfoModalState
 deriving instance Show AuthState
 deriving instance Show MobilePane
-deriving instance Show EditorViewMode
 deriving instance Show PendingNavigation
 deriving instance Show FilterState
 deriving instance Show EditorDraft

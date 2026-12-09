@@ -233,7 +233,8 @@ handleInitialRouteLoaded env rawPath = do
             when (isJust (currentUserProfile stNow)
                     && not stNow.offlineStoreLoading
                     && not stNow.draftsLoading
-                    && not stNow.cursorPositionsLoading) $
+                    && not stNow.cursorPositionsLoading
+                    && not stNow.docViewModesLoading) $
                 maybeOpenInitialDocument env stNow.authSessionSeq
         ParsedRoute RouteHome -> do
             modify (\ s -> s { pendingDeepLinkDocId = Nothing, suppressInitialDraftAutoOpen = False })
@@ -241,7 +242,8 @@ handleInitialRouteLoaded env rawPath = do
             when (isJust (currentUserProfile stNow)
                     && not stNow.offlineStoreLoading
                     && not stNow.draftsLoading
-                    && not stNow.cursorPositionsLoading) $
+                    && not stNow.cursorPositionsLoading
+                    && not stNow.docViewModesLoading) $
                 maybeOpenInitialDocument env stNow.authSessionSeq
 
 -- | 'BrowserPopState' アクションを処理する: ブラウザの戻る／進む (@popstate@) イベントで通知された遷移先パス

@@ -11,8 +11,10 @@ import {
   DB_VERSION,
   DEFAULT_SPLIT_RATIO_PERCENT,
   DISPLAY_SETTINGS_STORAGE_KEY,
+  DOC_VIEW_MODES_STORE,
   DRAFTS_STORE,
   GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
+  MAX_DOC_VIEW_MODES_COUNT,
   MAX_SPLIT_RATIO_PERCENT,
   MIN_SPLIT_RATIO_PERCENT,
   MIN_TOAST_RESUME_MS,
@@ -433,17 +435,18 @@ describe("M33 Phase 1: browser-bridge IndexedDB composite keys, migration, and d
     globalThis.indexedDB = prevIndexedDb;
   });
 
-  it("migrates DB_VERSION 5 single-key stores to DB_VERSION 6 [ownerId, docId] composite keys losslessly while discarding ownerless records", async () => {
-    assert.equal(DB_VERSION, 6);
+  it("migrates DB_VERSION 5 single-key stores to DB_VERSION 7 [ownerId, docId] composite keys losslessly while discarding ownerless records", async () => {
+    assert.equal(DB_VERSION, 7);
     const db = seedV5Database(fakeIdb);
 
     const draftsRes = JSON.parse(await draftBridge.listDrafts());
     assert.equal(draftsRes.ok, true);
-    assert.equal(db.version, 6);
+    assert.equal(db.version, 7);
 
     for (const storeName of COMPOSITE_DOC_STORES) {
       assert.deepEqual(db._stores.get(storeName).keyPath, ["ownerId", "docId"]);
     }
+    assert.deepEqual(db._stores.get(DOC_VIEW_MODES_STORE).keyPath, ["ownerId", "docId"]);
 
     assert.equal(draftsRes.drafts.length, 1);
     assert.equal(draftsRes.drafts[0].ownerId, "user-alice");
@@ -2449,7 +2452,7 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
     assert.equal(legacySummary.summary.is_pinned, false);
   });
 
-  it("M54: syncDisplaySettings defaults true, scrubSyncedDisplaySettingsToGuest isolates user display overrides while keeping 7 device-local fields, and tabHidden emits on hidden/pagehide", async () => {
+  it("M54: syncDisplaySettings defaults true, scrubSyncedDisplaySettingsToGuest isolates user display overrides while keeping 8 device-local fields, and tabHidden emits on hidden/pagehide", async () => {
     assert.equal(normalizeDisplaySettings(null).syncDisplaySettings, true);
     assert.equal(normalizeDisplaySettings({ syncDisplaySettings: false }).syncDisplaySettings, false);
     assert.equal(normalizeDisplaySettings({ syncDisplaySettings: "false" }).syncDisplaySettings, true);
@@ -2497,9 +2500,10 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
         sidebarCollapsed: true,
         splitRatioPercent: 68,
         syncDisplaySettings: false,
+        rememberDocViewMode: false,
       }));
 
-      // Logout scrubbing restores the 11 synced fields to guest baseline while preserving all 7 device-local fields
+      // Logout scrubbing restores the 11 synced fields to guest baseline while preserving all 8 device-local fields
       const scrubbed = scrubSyncedDisplaySettingsToGuest();
       assert.equal(scrubbed.theme, "light");
       assert.equal(scrubbed.fontSize, "medium");
@@ -2519,6 +2523,7 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
       assert.equal(scrubbed.sidebarCollapsed, true);
       assert.equal(scrubbed.splitRatioPercent, 68);
       assert.equal(scrubbed.syncDisplaySettings, false);
+      assert.equal(scrubbed.rememberDocViewMode, false);
 
       const persisted = JSON.parse(mockStorage.getItem(DISPLAY_SETTINGS_STORAGE_KEY));
       assert.equal(persisted.theme, "light");
@@ -2641,6 +2646,205 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
       } else {
         delete globalThis.document;
       }
+    }
+  });
+
+  it("M62: rememberDocViewMode defaults true, migrates v6 to v7 losslessly, enforces owner isolation, LRU 500 cap, rename, delete, and logout erasure", async () => {
+    assert.equal(normalizeDisplaySettings(null).rememberDocViewMode, true);
+    assert.equal(normalizeDisplaySettings({ rememberDocViewMode: false }).rememberDocViewMode, false);
+    assert.equal(normalizeDisplaySettings({ rememberDocViewMode: "false" }).rememberDocViewMode, true);
+    assert.equal(MAX_DOC_VIEW_MODES_COUNT, 500);
+
+    const prevIndexedDb = globalThis.indexedDB;
+    resetSharedDbStateForTest();
+    const fakeIdb = createFakeIndexedDb();
+    globalThis.indexedDB = fakeIdb;
+    const draftBridge = new TamaTsuzuraDraftStorageBridge();
+    const bridge = new TamaTsuzuraOfflineStoreBridge({ draftStorageBridge: draftBridge });
+    try {
+      // 1. Seed a DB_VERSION 6 database without doc_view_modes and verify lossless upgrade to v7
+      const v6Db = new FakeIDBDatabase(DB_NAME);
+      v6Db.version = 6;
+      const syncTx = { _schedule: (fn) => fn() };
+      v6Db._activeUpgradeTx = syncTx;
+      for (const storeName of COMPOSITE_DOC_STORES) {
+        v6Db.createObjectStore(storeName, { keyPath: ["ownerId", "docId"] });
+      }
+      v6Db.createObjectStore(AUTH_PROFILE_STORE, { keyPath: "key" });
+      v6Db.createObjectStore(USER_EXT_PREFS_STORE, { keyPath: "ownerId" });
+      const v6CursorStore = v6Db.createObjectStore(CURSOR_POSITIONS_STORE, { keyPath: ["ownerId", "docId"] });
+      v6CursorStore.put({
+        ownerId: "user-alice",
+        docId: "doc-existing",
+        cursorOffset: 12,
+        scrollTop: 34,
+        updatedAt: "2026-12-09T09:00:00Z",
+      });
+      v6Db._activeUpgradeTx = null;
+      fakeIdb.databases.set(DB_NAME, v6Db);
+
+      const initialList = JSON.parse(await bridge.listDocViewModes("user-alice"));
+      assert.equal(initialList.ok, true);
+      assert.deepEqual(initialList.items, []);
+      assert.equal(v6Db.version, 7);
+      assert.deepEqual(v6Db._stores.get(DOC_VIEW_MODES_STORE).keyPath, ["ownerId", "docId"]);
+      const existingCursors = JSON.parse(await bridge.listCursorPositions("user-alice"));
+      assert.equal(existingCursors.ok, true);
+      assert.equal(existingCursors.items.length, 1);
+      assert.equal(existingCursors.items[0].docId, "doc-existing");
+
+      // 2. Put / list with strict owner isolation and invalid viewMode rejection
+      assert.equal(
+        JSON.parse(await bridge.putDocViewMode(JSON.stringify({
+          ownerId: "user-alice", docId: "shared-doc", viewMode: "split", updatedAt: "2026-12-09T10:00:00.000Z",
+        }))).ok,
+        true
+      );
+      assert.equal(
+        JSON.parse(await bridge.putDocViewMode(JSON.stringify({
+          ownerId: "user-bob", docId: "shared-doc", viewMode: "preview", updatedAt: "2026-12-09T10:01:00.000Z",
+        }))).ok,
+        true
+      );
+      assert.equal(
+        JSON.parse(await bridge.putDocViewMode(JSON.stringify({
+          ownerId: "user-alice", docId: "bad-mode-doc", viewMode: "zen", updatedAt: "2026-12-09T10:02:00.000Z",
+        }))).ok,
+        false
+      );
+
+      const aliceList = JSON.parse(await bridge.listDocViewModes("user-alice"));
+      assert.equal(aliceList.ok, true);
+      assert.equal(aliceList.items.length, 1);
+      assert.equal(aliceList.items[0].viewMode, "split");
+
+      const bobList = JSON.parse(await bridge.listDocViewModes("user-bob"));
+      assert.equal(bobList.ok, true);
+      assert.equal(bobList.items.length, 1);
+      assert.equal(bobList.items[0].viewMode, "preview");
+
+      // 3. renameDocViewMode: migrates local-* -> server id, and preserves newer target if already set
+      assert.equal(
+        JSON.parse(await bridge.putDocViewMode(JSON.stringify({
+          ownerId: "user-alice", docId: "local-1", viewMode: "preview", updatedAt: "2026-12-09T10:03:00.000Z",
+        }))).ok,
+        true
+      );
+      assert.equal(JSON.parse(await bridge.renameDocViewMode("user-alice", "local-1", "server-1")).ok, true);
+      const afterRename = JSON.parse(await bridge.listDocViewModes("user-alice"));
+      const aliceMap = new Map(afterRename.items.map((x) => [x.docId, x.viewMode]));
+      assert.equal(aliceMap.has("local-1"), false);
+      assert.equal(aliceMap.get("server-1"), "preview");
+
+      // Existing target must win over older local record on rename
+      assert.equal(
+        JSON.parse(await bridge.putDocViewMode(JSON.stringify({
+          ownerId: "user-alice", docId: "local-2", viewMode: "edit", updatedAt: "2026-12-09T10:04:00.000Z",
+        }))).ok,
+        true
+      );
+      assert.equal(JSON.parse(await bridge.renameDocViewMode("user-alice", "local-2", "server-1")).ok, true);
+      const afterConflictRename = JSON.parse(await bridge.listDocViewModes("user-alice"));
+      const aliceMap2 = new Map(afterConflictRename.items.map((x) => [x.docId, x.viewMode]));
+      assert.equal(aliceMap2.has("local-2"), false);
+      assert.equal(aliceMap2.get("server-1"), "preview");
+
+      // 4. deleteDocViewMode removes only target owner+doc
+      assert.equal(JSON.parse(await bridge.deleteDocViewMode("user-alice", "shared-doc")).ok, true);
+      assert.equal(JSON.parse(await bridge.listDocViewModes("user-alice")).items.some((x) => x.docId === "shared-doc"), false);
+      assert.equal(JSON.parse(await bridge.listDocViewModes("user-bob")).items.some((x) => x.docId === "shared-doc"), true);
+
+      // 5. LRU eviction enforces per-owner MAX_DOC_VIEW_MODES_COUNT (500) without touching other users
+      const vmStore = v6Db._stores.get(DOC_VIEW_MODES_STORE);
+      vmStore.records.clear();
+      const vmHandle = vmStore._bindTx(syncTx);
+      vmHandle.put({
+        ownerId: "user-bob",
+        docId: "bob-keep",
+        viewMode: "preview",
+        updatedAt: "2020-01-01T00:00:00.000Z",
+      });
+      const baseMs = Date.parse("2026-12-01T00:00:00.000Z");
+      for (let i = 0; i < MAX_DOC_VIEW_MODES_COUNT; i += 1) {
+        vmHandle.put({
+          ownerId: "user-alice",
+          docId: `doc-${String(i).padStart(4, "0")}`,
+          viewMode: i % 2 === 0 ? "split" : "preview",
+          updatedAt: new Date(baseMs + i * 1000).toISOString(),
+        });
+      }
+      assert.equal(
+        JSON.parse(await bridge.putDocViewMode(JSON.stringify({
+          ownerId: "user-alice",
+          docId: "doc-newest",
+          viewMode: "preview",
+          updatedAt: new Date(baseMs + 999999 * 1000).toISOString(),
+        }))).ok,
+        true
+      );
+      const aliceAfterLru = JSON.parse(await bridge.listDocViewModes("user-alice"));
+      assert.equal(aliceAfterLru.items.length, MAX_DOC_VIEW_MODES_COUNT);
+      assert.equal(aliceAfterLru.items.some((x) => x.docId === "doc-0000"), false);
+      assert.equal(aliceAfterLru.items.some((x) => x.docId === "doc-0001"), true);
+      assert.equal(aliceAfterLru.items.some((x) => x.docId === "doc-newest"), true);
+      const bobAfterLru = JSON.parse(await bridge.listDocViewModes("user-bob"));
+      assert.equal(bobAfterLru.items.length, 1);
+      assert.equal(bobAfterLru.items[0].docId, "bob-keep");
+
+      // 6. clearUserOfflineData erases target user's doc_view_modes while preserving other users
+      assert.equal(JSON.parse(await bridge.clearUserOfflineData("user-alice")).ok, true);
+      assert.deepEqual(JSON.parse(await bridge.listDocViewModes("user-alice")).items, []);
+      assert.equal(JSON.parse(await bridge.listDocViewModes("user-bob")).items.length, 1);
+
+      // 7. In-flight putDocViewMode and renameDocViewMode started before openTamatsuzuraDb resolves
+      //    are suppressed when cancelPendingLocalWrites / clearUserOfflineData bumps ownerViewModeClearGen.
+      assert.equal(
+        JSON.parse(await bridge.putDocViewMode(JSON.stringify({
+          ownerId: "user-alice", docId: "local-inflight", viewMode: "split", updatedAt: "2026-12-09T11:00:00.000Z",
+        }))).ok,
+        true
+      );
+      resetSharedDbStateForTest();
+      let releaseOpen = null;
+      const gatedIdb = {
+        open: (name, ver) => {
+          const req = { result: null, error: null, transaction: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+          releaseOpen = () => {
+            const innerReq = fakeIdb.open(name, ver);
+            innerReq.onupgradeneeded = (ev) => {
+              req.result = innerReq.result;
+              req.transaction = innerReq.transaction;
+              if (typeof req.onupgradeneeded === "function") req.onupgradeneeded(ev);
+            };
+            innerReq.onsuccess = (ev) => {
+              req.result = innerReq.result;
+              if (typeof req.onsuccess === "function") req.onsuccess(ev);
+            };
+            innerReq.onerror = (ev) => {
+              req.error = innerReq.error;
+              if (typeof req.onerror === "function") req.onerror(ev);
+            };
+          };
+          return req;
+        },
+      };
+      globalThis.indexedDB = gatedIdb;
+      const inflightPut = bridge.putDocViewMode(JSON.stringify({
+        ownerId: "user-alice", docId: "doc-stale-put", viewMode: "preview", updatedAt: "2026-12-09T11:01:00.000Z",
+      }));
+      const inflightRename = bridge.renameDocViewMode("user-alice", "local-inflight", "server-stale-rename");
+      bridge.cancelPendingLocalWrites("user-alice");
+      releaseOpen();
+      await Promise.all([inflightPut, inflightRename]);
+      globalThis.indexedDB = fakeIdb;
+      const aliceAfterCancel = JSON.parse(await bridge.listDocViewModes("user-alice"));
+      assert.equal(aliceAfterCancel.items.some((x) => x.docId === "doc-stale-put"), false);
+      assert.equal(aliceAfterCancel.items.some((x) => x.docId === "server-stale-rename"), false);
+      assert.equal(aliceAfterCancel.items.some((x) => x.docId === "local-inflight"), true);
+    } finally {
+      bridge.dispose();
+      resetSharedDbStateForTest();
+      globalThis.indexedDB = prevIndexedDb;
     }
   });
 });

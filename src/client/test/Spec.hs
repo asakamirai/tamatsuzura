@@ -228,6 +228,8 @@ import           TamaTsuzura.Client.App
     , mergeDraftAfterSave
     , mkClientComponent
     , nextEditorViewModeForToggle
+    , resolveDocumentViewMode
+    , mergeLoadedDocViewModes
     , parseDisplayNameInput
     , parseFolderInput
     , parseTagsInput
@@ -400,6 +402,7 @@ import           TamaTsuzura.Client.OfflineSync
     , ConflictKind(..)
     , DisplaySettings(..)
     , DocumentCursorPosition(..)
+    , DocumentViewMode(..)
     , EditorContentWidth(..)
     , EditorFontFamily(..)
     , EditorFontSize(..)
@@ -432,6 +435,7 @@ import           TamaTsuzura.Client.OfflineSync
     , decodeCachedDocumentSummaryListJson
     , decodeDisplaySettingsJson
     , decodeDocumentCursorPositionListJson
+    , decodeDocumentViewModeListJson
     , decodePendingSyncSaveListJson
     , decodeStoreWriteJson
     , decodeSyncConflictListJson
@@ -445,6 +449,7 @@ import           TamaTsuzura.Client.OfflineSync
     , encodeCachedDocumentJson
     , encodeDisplaySettingsJson
     , encodeDocumentCursorPositionJson
+    , encodeDocumentViewModeJson
     , encodePendingSyncSaveJson
     , encodeSyncConflictJson
     , encodeTabSyncEventJson
@@ -456,12 +461,14 @@ import           TamaTsuzura.Client.OfflineSync
     , filterCachedSummariesSorted
     , filterCachedSummariesWithFilter
     , filterCursorPositionsForUser
+    , filterDocViewModesForUser
     , insertCachedDocumentLru
     , isCachedAuthProfileExpired
     , isLocalDocumentId
     , isMergeableConflict
     , isPermanentSyncError
     , maxStoredCursorPositions
+    , maxStoredDocViewModes
     , mergeBaseMetadata
     , mergeLoadedPendingSaves
     , mergeServerCursorPositions
@@ -471,6 +478,7 @@ import           TamaTsuzura.Client.OfflineSync
     , noopOfflineStore
     , normalizeScrollTop
     , renameCursorPositionInMap
+    , renameDocViewModeInMap
     , renameWritingGoalInMap
     , resetSyncedDisplayToBaseline
     , sanitizeWritingGoalsMap
@@ -10983,6 +10991,7 @@ spec = do
                     { authState              = AuthAuthenticated sessionAlice
                     , authSessionSeq         = 1
                     , editorViewMode         = ModeSplit
+                    , docViewModes           = Map.singleton docA.id ModeSplit
                     , networkStatus          = NetworkOffline
                     , initialRoutePending    = False
                     , pendingDeepLinkDocId   = Just docA.id
@@ -21385,6 +21394,636 @@ spec = do
                 afterClearDefaultSortHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stAfterClearDefaultSort (viewClient jaMessages stAfterClearDefaultSort)))
             afterClearDefaultSortHtml `shouldNotSatisfy` Txt.isInfixOf "tt-filter-summary-chips"
             afterClearDefaultSortHtml `shouldNotSatisfy` Txt.isInfixOf "tt-filter-active-badge"
+
+    describe "M62 per-document local Markdown preview mode persistence" $ do
+        it "roundtrips rememberDocViewMode as device-local DisplaySettings and validates DocumentViewMode / TabDocViewModeUpdated / resolveDocumentViewMode" $ do
+            -- 1. rememberDocViewMode defaults True, roundtrips JSON, and stays device-local across synced display updates & logout scrub
+            defaultDisplaySettings.rememberDocViewMode `shouldBe` True
+            (decodeDisplaySettingsJson "{}").rememberDocViewMode `shouldBe` True
+            let dsOff :: DisplaySettings
+                dsOff = defaultDisplaySettings { rememberDocViewMode = False }
+            (decodeDisplaySettingsJson (encodeDisplaySettingsJson dsOff)).rememberDocViewMode `shouldBe` False
+            let syncedFromServer = extractSyncedDisplaySettings (defaultDisplaySettings { theme = ThemeDark })
+            (applySyncedDisplaySettings syncedFromServer dsOff).rememberDocViewMode `shouldBe` False
+            (resetSyncedDisplayToBaseline defaultDisplaySettings dsOff).rememberDocViewMode `shouldBe` False
+
+            -- 2. DocumentViewMode JSON & owner-isolated filtering / rename / merge helpers
+            maxStoredDocViewModes `shouldBe` 500
+            uidAlice <- mkSampleUserId "user-alice"
+            uidBob   <- mkSampleUserId "user-bob"
+            doc1Id   <- expectRight (mkDocumentId "doc-m62-1")
+            doc2Id   <- expectRight (mkDocumentId "doc-m62-2")
+            localId  <- expectRight (mkDocumentId "local-m62-1")
+            let recOld :: DocumentViewMode
+                recOld = DocumentViewMode uidAlice doc1Id ModeSplit sampleUtcTime
+                recNew :: DocumentViewMode
+                recNew = DocumentViewMode uidAlice doc1Id ModePreview sampleLaterUtcTime
+                recBob :: DocumentViewMode
+                recBob = DocumentViewMode uidBob doc1Id ModeEdit sampleLaterUtcTime
+                listJson :: Text
+                listJson =
+                    "{\"ok\":true,\"items\":["
+                        <> encodeDocumentViewModeJson recOld
+                        <> ","
+                        <> encodeDocumentViewModeJson recNew
+                        <> ","
+                        <> encodeDocumentViewModeJson recBob
+                        <> "]}"
+            decoded <- expectRight (decodeDocumentViewModeListJson listJson)
+            filterDocViewModesForUser uidAlice decoded `shouldBe` Map.singleton doc1Id ModePreview
+            filterDocViewModesForUser uidBob decoded `shouldBe` Map.singleton doc1Id ModeEdit
+            decodeDocumentViewModeListJson "{\"ok\":true,\"items\":[{\"ownerId\":\"user-alice\",\"docId\":\"doc-1\",\"viewMode\":\"unknown\",\"updatedAt\":\"2026-11-20T09:30:00Z\"}]}"
+                `shouldSatisfy` isLeftEither
+
+            mergeLoadedDocViewModes (Map.singleton doc1Id ModeSplit) (Map.fromList [(doc1Id, ModePreview), (doc2Id, ModePreview)])
+                `shouldBe` Map.fromList [(doc1Id, ModeSplit), (doc2Id, ModePreview)]
+
+            -- renameDocViewModeInMap migrates local -> server id and keeps existing server entry if already set
+            renameDocViewModeInMap localId doc1Id (Map.singleton localId ModeSplit)
+                `shouldBe` Map.singleton doc1Id ModeSplit
+            renameDocViewModeInMap localId doc1Id (Map.fromList [(localId, ModeEdit), (doc1Id, ModePreview)])
+                `shouldBe` Map.singleton doc1Id ModePreview
+
+            -- TabDocViewModeUpdated JSON roundtrip
+            let tabEv :: TabSyncEvent
+                tabEv = TabDocViewModeUpdated uidAlice doc1Id ModeSplit
+            decodeTabSyncEventJson (encodeTabSyncEventJson tabEv) `shouldBe` Just tabEv
+
+            -- 3. resolveDocumentViewMode pure contract
+            let vmMap :: Map.Map DocumentId EditorViewMode
+                vmMap = Map.fromList [(doc1Id, ModeSplit), (doc2Id, ModePreview)]
+            resolveDocumentViewMode defaultDisplaySettings False vmMap doc1Id FormatMarkdown `shouldBe` (ModeSplit, False)
+            resolveDocumentViewMode defaultDisplaySettings True  vmMap doc1Id FormatMarkdown `shouldBe` (ModeEdit, True)
+            resolveDocumentViewMode defaultDisplaySettings True  vmMap doc2Id FormatMarkdown `shouldBe` (ModePreview, False)
+            resolveDocumentViewMode defaultDisplaySettings False vmMap localId FormatMarkdown `shouldBe` (ModeEdit, False)
+            resolveDocumentViewMode defaultDisplaySettings False vmMap doc1Id FormatPlainText `shouldBe` (ModeEdit, False)
+            resolveDocumentViewMode dsOff False vmMap doc1Id FormatMarkdown `shouldBe` (ModeEdit, False)
+
+        it "remembers preview modes per Markdown document via explicit switches, opens unremembered docs in ModeEdit, and never overwrites memory on plain-text or narrow fallbacks" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docA <- mkSampleDocument "doc-m62-a" "文書A"
+            docB <- mkSampleDocument "doc-m62-b" "文書B"
+            docPBase <- mkSampleDocument "doc-m62-p" "プレーン文書"
+            let docP :: Document
+                docP = Document
+                    { id        = docPBase.id
+                    , title     = docPBase.title
+                    , body      = DocumentBody "plain text body"
+                    , format    = FormatPlainText
+                    , folder    = docPBase.folder
+                    , tags      = docPBase.tags
+                    , isPinned  = docPBase.isPinned
+                    , revision  = docPBase.revision
+                    , createdAt = docPBase.createdAt
+                    , updatedAt = docPBase.updatedAt
+                    , deletedAt = docPBase.deletedAt
+                    }
+            savedVmRef <- newIORef ([] :: [DocumentViewMode])
+            tabEvRef   <- newIORef ([] :: [TabSyncEvent])
+            (baseEnv, _, cmdRef) <- mkMockClientEnv $ \ req ->
+                if Txt.isSuffixOf (toText docA.id) req.url
+                    then pure (Right (mkHttpResponse 200 (encodeStrict docA)))
+                    else if Txt.isSuffixOf (toText docB.id) req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict docB)))
+                        else if Txt.isSuffixOf (toText docP.id) req.url
+                            then pure (Right (mkHttpResponse 200 (encodeStrict docP)))
+                            else pure (Right (mkHttpResponse 200 "{\"documents\":[],\"total\":0}"))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { putDocViewMode    = \ rec -> modifyIORef' savedVmRef (\ xs -> xs <> [rec])
+                        , broadcastTabEvent = \ ev -> modifyIORef' tabEvRef (\ xs -> xs <> [ev])
+                        }
+                    }
+                st0 :: ClientState
+                st0 = mkAuthenticatedStateFor sessionAlice
+
+            -- Open Doc A (unremembered -> ModeEdit, no write), switch to ModeSplit -> persisted & broadcast
+            (stA0, _) <- runActionQueue env [RequestOpenDocument docA.id] st0
+            stA0.editorViewMode `shouldBe` ModeEdit
+            readIORef savedVmRef `shouldReturn` []
+
+            (stASplit, _) <- runActionQueue env [SetEditorViewMode ModeSplit] stA0
+            stASplit.editorViewMode `shouldBe` ModeSplit
+            Map.lookup docA.id stASplit.docViewModes `shouldBe` Just ModeSplit
+            saved1 <- readIORef savedVmRef
+            map (\ r -> (r.docId, r.viewMode)) saved1 `shouldBe` [(docA.id, ModeSplit)]
+            tabEvs1 <- readIORef tabEvRef
+            tabEvs1 `shouldContain` [TabDocViewModeUpdated sessionAlice.user.id docA.id ModeSplit]
+
+            -- Switch to unremembered Doc B -> opens in ModeEdit (no spurious write), then toggle via shortcut twice -> ModePreview
+            writeIORef savedVmRef []
+            (stB0, _) <- runActionQueue env [RequestOpenDocument docB.id] stASplit
+            stB0.editorViewMode `shouldBe` ModeEdit
+            readIORef savedVmRef `shouldReturn` []
+            (stBPrev, _) <- runActionQueue env
+                [ EditorEventReceived EvtTogglePreview
+                , EditorEventReceived EvtTogglePreview
+                ]
+                stB0
+            stBPrev.editorViewMode `shouldBe` ModePreview
+            Map.lookup docB.id stBPrev.docViewModes `shouldBe` Just ModePreview
+
+            -- Switch back to Doc A -> restores ModeSplit with preview cache; switch to Doc B -> restores ModePreview without autoFocus & closes search
+            writeIORef savedVmRef []
+            (stARestored, _) <- runActionQueue env [RequestOpenDocument docA.id] stBPrev
+            stARestored.editorViewMode `shouldBe` ModeSplit
+            stARestored.hasCachedPreview `shouldBe` True
+            readIORef savedVmRef `shouldReturn` []
+
+            let stARestoredWithSearch :: ClientState
+                stARestoredWithSearch = stARestored { searchPanel = stARestored.searchPanel { isOpen = True } }
+            writeIORef cmdRef []
+            (stBRestored, _) <- runActionQueue env [RequestOpenDocument docB.id] stARestoredWithSearch
+            stBRestored.editorViewMode `shouldBe` ModePreview
+            stBRestored.searchPanel.isOpen `shouldBe` False
+            cmdsB <- readIORef cmdRef
+            case cmdsB of
+                (CmdClearSearch : CmdSyncDocument p : _) | p.docId == toText docB.id ->
+                    p.autoFocus `shouldBe` False
+                other -> expectationFailure ("Expected CmdClearSearch followed by CmdSyncDocument (autoFocus=False), got: " <> show other)
+
+            -- Plain-text format switch & visiting a plain-text document must NOT overwrite Doc A's remembered ModeSplit
+            writeIORef savedVmRef []
+            (stAPlain, _) <- runActionQueue env [UpdateDraftFormat FormatPlainText] stARestored
+            stAPlain.editorViewMode `shouldBe` ModeEdit
+            Map.lookup docA.id stAPlain.docViewModes `shouldBe` Just ModeSplit
+            readIORef savedVmRef `shouldReturn` []
+            (stABackMd, _) <- runActionQueue env [UpdateDraftFormat FormatMarkdown] stAPlain
+            stABackMd.editorViewMode `shouldBe` ModeSplit
+            readIORef savedVmRef `shouldReturn` []
+
+            (stP, _) <- runActionQueue env [RequestOpenDocument docP.id] stARestored
+            stP.editorViewMode `shouldBe` ModeEdit
+            (stAAfterP, _) <- runActionQueue env [RequestOpenDocument docA.id] stP
+            stAAfterP.editorViewMode `shouldBe` ModeSplit
+            readIORef savedVmRef `shouldReturn` []
+
+            -- Narrow viewport resize temporarily falls back ModeSplit -> ModeEdit without overwriting memory,
+            -- blocks explicit ModeSplit writes on narrow, and restores ModeSplit on widening back
+            (stNarrow, _) <- runActionQueue env [ViewportNarrowChanged True] stARestored
+            stNarrow.editorViewMode `shouldBe` ModeEdit
+            stNarrow.splitFallbackSuppressed `shouldBe` True
+            Map.lookup docA.id stNarrow.docViewModes `shouldBe` Just ModeSplit
+            readIORef savedVmRef `shouldReturn` []
+
+            (stNarrowBlocked, _) <- runActionQueue env [SetEditorViewMode ModeSplit] stNarrow
+            stNarrowBlocked.editorViewMode `shouldBe` ModeEdit
+            Map.lookup docA.id stNarrowBlocked.docViewModes `shouldBe` Just ModeSplit
+            readIORef savedVmRef `shouldReturn` []
+
+            (stWideAgain, _) <- runActionQueue env [ViewportNarrowChanged False] stNarrowBlocked
+            stWideAgain.editorViewMode `shouldBe` ModeSplit
+            stWideAgain.splitFallbackSuppressed `shouldBe` False
+            stWideAgain.hasCachedPreview `shouldBe` True
+
+            -- Opening a ModeSplit-remembered doc directly while narrow falls back safely and keeps memory intact
+            let stNarrowIdle :: ClientState
+                stNarrowIdle = stARestored { isNarrowViewport = True, selectedDocument = Nothing, editorViewMode = ModeEdit }
+            (stOpenedNarrow, _) <- runActionQueue env [RequestOpenDocument docA.id] stNarrowIdle
+            stOpenedNarrow.editorViewMode `shouldBe` ModeEdit
+            stOpenedNarrow.splitFallbackSuppressed `shouldBe` True
+            Map.lookup docA.id stOpenedNarrow.docViewModes `shouldBe` Just ModeSplit
+
+        it "toggles device-local rememberDocViewMode in advanced display settings UI without mutating stored records or server prefs sync" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docA <- mkSampleDocument "doc-m62-toggle" "切替テスト"
+            savedDsRef <- newIORef ([] :: [DisplaySettings])
+            savedVmRef <- newIORef ([] :: [DocumentViewMode])
+            (baseEnv, _, _) <- mkMockClientEnv $ \ req ->
+                if Txt.isSuffixOf (toText docA.id) req.url
+                    then pure (Right (mkHttpResponse 200 (encodeStrict docA)))
+                    else pure (Right (mkHttpResponse 200 "{\"documents\":[],\"total\":0}"))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { saveDisplaySettings = \ ds -> modifyIORef' savedDsRef (\ xs -> xs <> [ds])
+                        , putDocViewMode      = \ rec -> modifyIORef' savedVmRef (\ xs -> xs <> [rec])
+                        }
+                    }
+                st0 :: ClientState
+                st0 = (mkAuthenticatedStateFor sessionAlice)
+                    { displaySettingsOpen = True
+                    , displayAdvancedOpen = True
+                    , docViewModes        = Map.singleton docA.id ModeSplit
+                    }
+
+            -- UI renders the device-local remember toggle in advanced display settings
+            let htmlOn :: Text
+                htmlOn = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st0 (viewClient jaMessages st0)))
+            htmlOn `shouldSatisfy` Txt.isInfixOf "tt-display-remember-view-mode-group"
+            htmlOn `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayRememberViewModeLabel
+            htmlOn `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayRememberViewModeOn
+            htmlOn `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayRememberViewModeOff
+
+            -- Turning OFF saves DisplaySettings locally without marking server prefs dirty
+            (stOff, _) <- runActionQueue env [SetRememberDocViewMode False] st0
+            stOff.displaySettings.rememberDocViewMode `shouldBe` False
+            stOff.prefsDirty `shouldBe` False
+            savedDs <- readIORef savedDsRef
+            map (.rememberDocViewMode) savedDs `shouldBe` [False]
+
+            -- While OFF, opening Doc A opens in ModeEdit, and manual switches do NOT overwrite stored ModeSplit
+            (stOffOpened, _) <- runActionQueue env [RequestOpenDocument docA.id] stOff
+            stOffOpened.editorViewMode `shouldBe` ModeEdit
+            (stOffSwitched, _) <- runActionQueue env [SetEditorViewMode ModePreview] stOffOpened
+            stOffSwitched.editorViewMode `shouldBe` ModePreview
+            Map.lookup docA.id stOffSwitched.docViewModes `shouldBe` Just ModeSplit
+            readIORef savedVmRef `shouldReturn` []
+
+            -- Turning ON again and reopening Doc A (after leaving Doc A) restores the preserved ModeSplit
+            (stBackOn, _) <- runActionQueue env [SetRememberDocViewMode True] stOffSwitched
+            (stRestored, _) <- runActionQueue env [RequestOpenDocument docA.id] (stBackOn { selectedDocument = Nothing })
+            stRestored.editorViewMode `shouldBe` ModeSplit
+
+        it "waits for DocViewModesLoaded at bootstrap, applies delayed loads to untouched open docs, and protects already-touched docs" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docA <- mkSampleDocument "doc-m62-boot" "起動ディープリンク"
+            (baseEnv, _, cmdRef) <- mkMockClientEnv $ \ req ->
+                if Txt.isSuffixOf (toText docA.id) req.url
+                    then pure (Right (mkHttpResponse 200 (encodeStrict docA)))
+                    else pure (Right (mkHttpResponse 200 "{\"documents\":[],\"total\":0}"))
+            let savedVm :: DocumentViewMode
+                savedVm = DocumentViewMode sessionAlice.user.id docA.id ModePreview sampleUtcTime
+                bootState :: ClientState
+                bootState = (mkAuthenticatedStateFor sessionAlice)
+                    { initialRoutePending    = False
+                    , pendingDeepLinkDocId   = Just docA.id
+                    , offlineStoreLoading    = True
+                    , draftsLoading          = True
+                    , cursorPositionsLoading = True
+                    , docViewModesLoading    = True
+                    }
+
+            -- Waiting on DocViewModesLoaded even after offline/drafts/cursors arrive
+            (stStillWaiting, _) <- runActionQueue baseEnv
+                [ OfflineSummariesLoaded 1 (Right []) (Right []) (Right [])
+                , DraftsLoaded 1 (Right [])
+                , CursorPositionsLoaded 1 sessionAlice.user.id (Right [])
+                ]
+                bootState
+            stStillWaiting.selectedDocument `shouldBe` Nothing
+            stStillWaiting.docViewModesLoading `shouldBe` True
+
+            -- Once DocViewModesLoaded arrives, deep-link doc opens immediately in remembered ModePreview
+            (stBootOpened, _) <- runActionQueue baseEnv
+                [ DocViewModesLoaded 1 sessionAlice.user.id (Right [savedVm]) ]
+                stStillWaiting
+            stBootOpened.docViewModesLoading `shouldBe` False
+            fmap (.id) stBootOpened.selectedDocument `shouldBe` Just docA.id
+            stBootOpened.editorViewMode `shouldBe` ModePreview
+            stBootOpened.hasCachedPreview `shouldBe` True
+
+            -- Delayed DocViewModesLoaded after manual open applies to untouched doc (closing search)
+            let stManualOpen :: ClientState
+                stManualOpen = (mkAuthenticatedStateFor sessionAlice)
+                    { docViewModesLoading = True
+                    , selectedDocument    = Just docA
+                    , draft               = draftFromDocument docA
+                    , editorViewMode      = ModeEdit
+                    , searchPanel         = emptySearchPanelState { isOpen = True }
+                    }
+            writeIORef cmdRef []
+            (stDelayedApplied, _) <- runActionQueue baseEnv
+                [ DocViewModesLoaded 1 sessionAlice.user.id (Right [savedVm]) ]
+                stManualOpen
+            stDelayedApplied.editorViewMode `shouldBe` ModePreview
+            stDelayedApplied.searchPanel.isOpen `shouldBe` False
+            stDelayedApplied.hasCachedPreview `shouldBe` True
+            readIORef cmdRef `shouldReturn` [CmdClearSearch]
+
+            -- If user already switched mode manually before DocViewModesLoaded arrives, delayed load must NOT overwrite
+            let stManualTouched :: ClientState
+                stManualTouched = stManualOpen
+                    { editorViewMode        = ModeSplit
+                    , docViewModes          = Map.singleton docA.id ModeSplit
+                    , viewModeTouchedDocIds = Set.singleton docA.id
+                    }
+            (stProtected, _) <- runActionQueue baseEnv
+                [ DocViewModesLoaded 1 sessionAlice.user.id (Right [savedVm]) ]
+                stManualTouched
+            stProtected.editorViewMode `shouldBe` ModeSplit
+            Map.lookup docA.id stProtected.docViewModes `shouldBe` Just ModeSplit
+
+        it "handles local-* ID promotion rename, soft-delete retention, permanent-delete cleanup, multi-tab sync, and logout reset" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            localId <- expectRight (mkDocumentId "local-m62-promo")
+            promotedDoc <- mkSampleDocument "doc-m62-promoted" "昇格後文書"
+            trashedDocBase <- mkSampleDocument "doc-m62-trashed" "ゴミ箱文書"
+            let trashedDoc :: Document
+                trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) trashedDocBase
+                localDoc :: Document
+                localDoc = Document
+                    { id        = localId
+                    , title     = promotedDoc.title
+                    , body      = promotedDoc.body
+                    , format    = FormatMarkdown
+                    , folder    = Nothing
+                    , tags      = emptyTagSet
+                    , isPinned  = False
+                    , revision  = initialRevisionNumber
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleUtcTime
+                    , deletedAt = Nothing
+                    }
+            renamesRef <- newIORef ([] :: [(UserId, DocumentId, DocumentId)])
+            deletesRef <- newIORef ([] :: [(UserId, DocumentId)])
+            clearedRef <- newIORef ([] :: [UserId])
+            (baseEnv, _, _) <- mkMockClientEnv $ \ req ->
+                if req.method == MethodDelete || Txt.isSuffixOf "/logout" req.url
+                    then pure (Right (mkHttpResponse 204 ""))
+                    else if Txt.isSuffixOf (toText trashedDoc.id) req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict trashedDoc)))
+                        else pure (Right (mkHttpResponse 200 (encodeStrict promotedDoc)))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { renameDocViewMode    = \ u o n -> modifyIORef' renamesRef (\ xs -> xs <> [(u, o, n)])
+                        , deleteDocViewMode    = \ u d -> modifyIORef' deletesRef (\ xs -> xs <> [(u, d)])
+                        , clearUserOfflineData = \ u -> modifyIORef' clearedRef (\ xs -> xs <> [u])
+                        }
+                    }
+                stLocal :: ClientState
+                stLocal = (mkAuthenticatedStateFor sessionAlice)
+                    { selectedDocument = Just localDoc
+                    , draft            = draftFromDocument localDoc
+                    , editorViewMode   = ModeSplit
+                    , docViewModes     = Map.fromList [(localId, ModeSplit), (trashedDoc.id, ModePreview)]
+                    , displaySettings  = defaultDisplaySettings { rememberDocViewMode = False }
+                    }
+
+            -- 1. local-* -> server id promotion renames docViewModes in state and IndexedDB
+            (stPromoted, _) <- runActionQueue env
+                [ DocumentSaved 1 localId (Right promotedDoc) ]
+                stLocal
+            Map.lookup localId stPromoted.docViewModes `shouldBe` Nothing
+            Map.lookup promotedDoc.id stPromoted.docViewModes `shouldBe` Just ModeSplit
+            readIORef renamesRef `shouldReturn` [(sessionAlice.user.id, localId, promotedDoc.id)]
+
+            -- 2. Soft-deleted (trashed) Markdown document retains and restores its remembered ModePreview when enabled
+            let stForTrash :: ClientState
+                stForTrash = stPromoted { displaySettings = defaultDisplaySettings { rememberDocViewMode = True } }
+            (stTrashedOpened, _) <- runActionQueue env [RequestOpenDocument trashedDoc.id] stForTrash
+            stTrashedOpened.editorViewMode `shouldBe` ModePreview
+
+            -- 3. Multi-tab TabDocViewModeUpdated updates map without forcing current tab's active editorViewMode
+            (stAfterTabEv, _) <- runActionQueue env
+                [ TabEventReceived (TabDocViewModeUpdated sessionAlice.user.id trashedDoc.id ModeEdit) ]
+                stTrashedOpened
+            stAfterTabEv.editorViewMode `shouldBe` ModePreview
+            Map.lookup trashedDoc.id stAfterTabEv.docViewModes `shouldBe` Just ModeEdit
+
+            -- 4. Permanent delete cleans up state map & calls deleteDocViewMode
+            (stAfterPermDel, _) <- runActionQueue env
+                [ DocumentPermanentlyDeleted 1 promotedDoc.id (Right ()) ]
+                stAfterTabEv
+            Map.lookup promotedDoc.id stAfterPermDel.docViewModes `shouldBe` Nothing
+            readIORef deletesRef `shouldReturn` [(sessionAlice.user.id, promotedDoc.id)]
+
+            -- 5. Logout clears in-memory docViewModes, invokes clearUserOfflineData, and preserves device-local rememberDocViewMode
+            let stBeforeLogout :: ClientState
+                stBeforeLogout = stAfterPermDel { displaySettings = defaultDisplaySettings { rememberDocViewMode = False } }
+            (stLoggedOut, _) <- runActionQueue env [RequestLogout] stBeforeLogout
+            stLoggedOut.docViewModes `shouldBe` Map.empty
+            stLoggedOut.displaySettings.rememberDocViewMode `shouldBe` False
+            readIORef clearedRef `shouldReturn` [sessionAlice.user.id]
+
+        it "guards InitialRouteLoaded and offline sync until DocViewModesLoaded, handles palette vertical toggle, conflict apply/merge, bulk trash, local discard, TabDocSaved/TabDocDeleted, and 401 expiry" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docA <- mkSampleDocument "doc-m62-reg-a" "回帰文書A"
+            docB <- mkSampleDocument "doc-m62-reg-b" "回帰文書B"
+            localId <- expectRight (mkDocumentId "local-m62-sync")
+            promotedDoc <- mkSampleDocument "doc-m62-sync-srv" "同期昇格文書"
+            localDiscardId <- expectRight (mkDocumentId "local-m62-discard")
+            let mkLocalDoc :: DocumentId -> Document
+                mkLocalDoc did = Document
+                    { id        = did
+                    , title     = promotedDoc.title
+                    , body      = promotedDoc.body
+                    , format    = FormatMarkdown
+                    , folder    = Nothing
+                    , tags      = emptyTagSet
+                    , isPinned  = False
+                    , revision  = initialRevisionNumber
+                    , createdAt = sampleUtcTime
+                    , updatedAt = sampleUtcTime
+                    , deletedAt = Nothing
+                    }
+                localDoc :: Document
+                localDoc = mkLocalDoc localId
+                mkPending :: DocumentId -> Bool -> DocumentTitle -> DocumentBody -> PendingSyncSave
+                mkPending did isLocal t b = PendingSyncSave
+                    { docId         = did
+                    , ownerId       = sessionAlice.user.id
+                    , title         = t
+                    , body          = b
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = initialRevisionNumber
+                    , baseUpdatedAt = Just sampleUtcTime
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = isLocal
+                    , queuedAt      = sampleUtcTime
+                    }
+                pendingLocal :: PendingSyncSave
+                pendingLocal = mkPending localId True localDoc.title localDoc.body
+                conflictB :: SyncConflict
+                conflictB = SyncConflict
+                    { docId      = docB.id
+                    , ownerId    = sessionAlice.user.id
+                    , localSave  = mkPending docB.id False docB.title (DocumentBody "# ローカル競合版")
+                    , detectedAt = sampleLaterUtcTime
+                    , reason     = "revision mismatch"
+                    , kind       = ConflictRevisionMismatch
+                    }
+            savedVmRef <- newIORef ([] :: [DocumentViewMode])
+            renamesRef <- newIORef ([] :: [(UserId, DocumentId, DocumentId)])
+            deletesRef <- newIORef ([] :: [(UserId, DocumentId)])
+            clearedRef <- newIORef ([] :: [UserId])
+            httpReqsRef <- newIORef ([] :: [HttpRequest])
+            (baseEnv, _, cmdRef) <- mkMockClientEnv $ \ req -> do
+                modifyIORef' httpReqsRef (\ xs -> xs <> [req])
+                if Txt.isSuffixOf "/api/documents" req.url && req.method == MethodPost
+                    then pure (Right (mkHttpResponse 201 (encodeStrict promotedDoc)))
+                    else if Txt.isSuffixOf (toText docA.id) req.url
+                        then pure (Right (mkHttpResponse 200 (encodeStrict docA)))
+                        else if Txt.isSuffixOf (toText docB.id) req.url
+                            then pure (Right (mkHttpResponse 200 (encodeStrict docB)))
+                            else pure (Right (mkHttpResponse 200 "{\"documents\":[],\"total\":0}"))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { putDocViewMode       = \ rec -> modifyIORef' savedVmRef (\ xs -> xs <> [rec])
+                        , renameDocViewMode    = \ u o n -> modifyIORef' renamesRef (\ xs -> xs <> [(u, o, n)])
+                        , deleteDocViewMode    = \ u d -> modifyIORef' deletesRef (\ xs -> xs <> [(u, d)])
+                        , clearUserOfflineData = \ u -> modifyIORef' clearedRef (\ xs -> xs <> [u])
+                        }
+                    }
+                savedVmA :: DocumentViewMode
+                savedVmA = DocumentViewMode sessionAlice.user.id docA.id ModePreview sampleUtcTime
+                savedVmLocal :: DocumentViewMode
+                savedVmLocal = DocumentViewMode sessionAlice.user.id localId ModeSplit sampleUtcTime
+
+            -- 1. Critical #1: InitialRouteLoaded arriving while docViewModesLoading=True must wait for DocViewModesLoaded
+            let stBootRoute :: ClientState
+                stBootRoute = (mkAuthenticatedStateFor sessionAlice)
+                    { initialRoutePending    = True
+                    , offlineStoreLoading    = False
+                    , draftsLoading          = False
+                    , cursorPositionsLoading = False
+                    , docViewModesLoading    = True
+                    }
+            (stAfterRoute, _) <- runActionQueue env [InitialRouteLoaded ("/documents/" <> toText docA.id)] stBootRoute
+            stAfterRoute.selectedDocument `shouldBe` Nothing
+            stAfterRoute.pendingDeepLinkDocId `shouldBe` Just docA.id
+            (stAfterVmBoot, _) <- runActionQueue env [DocViewModesLoaded 1 sessionAlice.user.id (Right [savedVmA])] stAfterRoute
+            fmap (.id) stAfterVmBoot.selectedDocument `shouldBe` Just docA.id
+            stAfterVmBoot.editorViewMode `shouldBe` ModePreview
+
+            -- 2. Critical #2: Offline sync (NetworkOnline / TriggerSyncQueue) must wait for docViewModesLoading=False,
+            --    then promote local-* -> server id and migrate docViewModes & viewModeTouchedDocIds cleanly
+            writeIORef httpReqsRef []
+            writeIORef renamesRef []
+            let stPendingBoot :: ClientState
+                stPendingBoot = (mkAuthenticatedStateFor sessionAlice)
+                    { initialRoutePending    = False
+                    , offlineStoreLoading    = False
+                    , draftsLoading          = False
+                    , cursorPositionsLoading = False
+                    , docViewModesLoading    = True
+                    , networkStatus          = NetworkOffline
+                    , pendingSaves           = Map.singleton localId pendingLocal
+                    , cachedDocuments        = Map.singleton localId (CachedDocument sessionAlice.user.id localDoc sampleUtcTime)
+                    , cachedDocSummaries     = Map.singleton localId (CachedDocumentSummary sessionAlice.user.id (toDocumentSummary localDoc) sampleUtcTime)
+                    , viewModeTouchedDocIds  = Set.singleton localId
+                    }
+            (stBlockedSync, _) <- runActionQueue env [NetworkStatusChanged NetworkOnline, TriggerSyncQueue] stPendingBoot
+            stBlockedSync.syncingDocId `shouldBe` Nothing
+            reqsWhileWaiting <- readIORef httpReqsRef
+            any (\ r -> r.method == MethodPost && Txt.isSuffixOf "/api/documents" r.url) reqsWhileWaiting `shouldBe` False
+
+            (stAfterSyncVm, _) <- runActionQueue env [DocViewModesLoaded 1 sessionAlice.user.id (Right [savedVmLocal])] stBlockedSync
+            Map.lookup localId stAfterSyncVm.docViewModes `shouldBe` Nothing
+            Map.lookup promotedDoc.id stAfterSyncVm.docViewModes `shouldBe` Just ModeSplit
+            Set.member promotedDoc.id stAfterSyncVm.viewModeTouchedDocIds `shouldBe` True
+            readIORef renamesRef `shouldReturn` [(sessionAlice.user.id, localId, promotedDoc.id)]
+
+            -- 3. TabDocSaved promotion also renames docViewModes & viewModeTouchedDocIds
+            writeIORef renamesRef []
+            let stTabPromote :: ClientState
+                stTabPromote = (mkAuthenticatedStateFor sessionAlice)
+                    { docViewModes          = Map.singleton localId ModePreview
+                    , viewModeTouchedDocIds = Set.singleton localId
+                    }
+            (stAfterTabPromote, _) <- runActionQueue env
+                [ TabEventReceived (TabDocSaved sessionAlice.user.id (Just localId) promotedDoc.id initialRevisionNumber) ]
+                stTabPromote
+            Map.lookup localId stAfterTabPromote.docViewModes `shouldBe` Nothing
+            Map.lookup promotedDoc.id stAfterTabPromote.docViewModes `shouldBe` Just ModePreview
+            Set.member promotedDoc.id stAfterTabPromote.viewModeTouchedDocIds `shouldBe` True
+            readIORef renamesRef `shouldReturn` [(sessionAlice.user.id, localId, promotedDoc.id)]
+
+            -- 4. Major #2: ApplyConflictLocalCopy from another doc never leaks ModePreview or splitFallbackSuppressed;
+            --    ConflictMergeSaved opening fresh doc restores remembered view mode & clears search if ModePreview
+            let stConflictFromOther :: ClientState
+                stConflictFromOther = (mkAuthenticatedStateFor sessionAlice)
+                    { selectedDocument        = Just docA
+                    , draft                   = draftFromDocument docA
+                    , editorViewMode          = ModePreview
+                    , splitFallbackSuppressed = True
+                    , syncConflicts           = Map.singleton docB.id conflictB
+                    , cachedDocuments         = Map.singleton docB.id (CachedDocument sessionAlice.user.id docB sampleUtcTime)
+                    }
+            (stAppliedConflict, _) <- runActionQueue env [ApplyConflictLocalCopy docB.id] stConflictFromOther
+            fmap (.id) stAppliedConflict.selectedDocument `shouldBe` Just docB.id
+            stAppliedConflict.editorViewMode `shouldBe` ModeEdit
+            stAppliedConflict.splitFallbackSuppressed `shouldBe` False
+
+            let stMergeFresh :: ClientState
+                stMergeFresh = (mkAuthenticatedStateFor sessionAlice)
+                    { selectedDocument = Nothing
+                    , docViewModes     = Map.singleton docB.id ModePreview
+                    , searchPanel      = emptySearchPanelState { isOpen = True }
+                    }
+            writeIORef cmdRef []
+            (stMergeOpened, _) <- runActionQueue env [ConflictMergeSaved 1 docB.id (Right docB)] stMergeFresh
+            fmap (.id) stMergeOpened.selectedDocument `shouldBe` Just docB.id
+            stMergeOpened.editorViewMode `shouldBe` ModePreview
+            stMergeOpened.searchPanel.isOpen `shouldBe` False
+            cmdsMerge <- readIORef cmdRef
+            cmdsMerge `shouldContain` [CmdClearSearch]
+
+            -- 5. Command palette AppCmdToggleVerticalPreview persists ModeEdit -> ModePreview switch
+            writeIORef savedVmRef []
+            let stVertBase :: ClientState
+                stVertBase = (mkAuthenticatedStateFor sessionAlice)
+                    { selectedDocument = Just docA
+                    , draft            = draftFromDocument docA
+                    , editorViewMode   = ModeEdit
+                    }
+            (stVertAfter, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdToggleVerticalPreview] stVertBase
+            stVertAfter.editorViewMode `shouldBe` ModePreview
+            Map.lookup docA.id stVertAfter.docViewModes `shouldBe` Just ModePreview
+            savedVert <- readIORef savedVmRef
+            map (\ r -> (r.docId, r.viewMode)) savedVert `shouldBe` [(docA.id, ModePreview)]
+
+            -- 6. Bulk trash empty, local unsynced discard, and TabDocDeleted (soft retain vs permanent remove)
+            writeIORef deletesRef []
+            let stCleanupBase :: ClientState
+                stCleanupBase = (mkAuthenticatedStateFor sessionAlice)
+                    { isBulkTrashMutating = True
+                    , bulkTrashSeq        = 5
+                    , docViewModes        = Map.fromList
+                        [ (docA.id, ModeSplit)
+                        , (docB.id, ModePreview)
+                        , (localDiscardId, ModeSplit)
+                        ]
+                    , pendingSaves        = Map.singleton localDiscardId (mkPending localDiscardId True localDoc.title localDoc.body)
+                    , cachedDocSummaries  = Map.singleton localDiscardId (CachedDocumentSummary sessionAlice.user.id (toDocumentSummary (mkLocalDoc localDiscardId)) sampleUtcTime)
+                    }
+            (stAfterBulk, _) <- runActionQueue env
+                [ BulkTrashStepCompleted 1 5 True 1 [] [] 0 (Right docA.id) ]
+                stCleanupBase
+            Map.lookup docA.id stAfterBulk.docViewModes `shouldBe` Nothing
+
+            -- Soft delete via TabDocDeleted preserves docB; permanent delete removes docB
+            (stAfterTabSoft, _) <- runActionQueue env
+                [ TabEventReceived (TabDocDeleted sessionAlice.user.id docB.id (TabSoftDelete (Just sampleLaterUtcTime))) ]
+                stAfterBulk
+            Map.lookup docB.id stAfterTabSoft.docViewModes `shouldBe` Just ModePreview
+            (stAfterTabPerm, _) <- runActionQueue env
+                [ TabEventReceived (TabDocDeleted sessionAlice.user.id docB.id TabPermanentDelete) ]
+                stAfterTabSoft
+            Map.lookup docB.id stAfterTabPerm.docViewModes `shouldBe` Nothing
+
+            -- Local unsynced discard removes localDiscardId
+            (stAfterDiscard, _) <- runActionQueue env
+                [ SoftDeleteDocument localDiscardId
+                , ConfirmSoftDeleteDocument localDiscardId
+                ]
+                stAfterTabPerm
+            Map.lookup localDiscardId stAfterDiscard.docViewModes `shouldBe` Nothing
+            dels <- readIORef deletesRef
+            dels `shouldContain` [(sessionAlice.user.id, docA.id)]
+            dels `shouldContain` [(sessionAlice.user.id, docB.id)]
+            dels `shouldContain` [(sessionAlice.user.id, localDiscardId)]
+
+            -- 7. 401 session expiry resets in-memory docViewModes without calling clearUserOfflineData and preserves rememberDocViewMode
+            writeIORef clearedRef []
+            let st401Base :: ClientState
+                st401Base = (mkAuthenticatedStateFor sessionAlice)
+                    { openingDocumentId = Just docA.id
+                    , docViewModes      = Map.singleton docA.id ModeSplit
+                    , displaySettings   = defaultDisplaySettings { rememberDocViewMode = False }
+                    }
+            (st401After, _) <- runActionQueue env
+                [ DocumentLoaded 1 docA.id (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing))) ]
+                st401Base
+            st401After.docViewModes `shouldBe` Map.empty
+            st401After.displaySettings.rememberDocViewMode `shouldBe` False
+            readIORef clearedRef `shouldReturn` []
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

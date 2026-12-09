@@ -1683,6 +1683,14 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ プレビュー組版: 横書きラベル
     , displayWritingVertical         :: !Text
       -- ^ プレビュー組版: 縦書きラベル
+    , displayRememberViewModeLabel   :: !Text
+      -- ^ 表示設定バーの文書別表示モード記憶グループラベル
+    , displayRememberViewModeHint    :: !Text
+      -- ^ 文書別表示モード記憶のツールチップ補足説明
+    , displayRememberViewModeOn      :: !Text
+      -- ^ 文書別表示モード記憶: 有効（記憶する）ラベル
+    , displayRememberViewModeOff     :: !Text
+      -- ^ 文書別表示モード記憶: 無効（常に編集で開く）ラベル
     , actionVerticalPreview          :: !Text
       -- ^ ツールバーの縦書きプレビュー切替ボタン通常ラベル
     , actionVerticalPreviewCompact   :: !Text
@@ -3046,6 +3054,10 @@ jaMessages = UiMessages
         , displayPreviewWritingLabel     = "プレビュー組版"
         , displayWritingHorizontal       = "横書き"
         , displayWritingVertical         = "縦書き"
+        , displayRememberViewModeLabel   = "表示モード記憶"
+        , displayRememberViewModeHint    = "Markdown 文書ごとに前回の表示モード（編集・分割・閲覧）をこの端末内のみに記憶します（サーバには保存されません）"
+        , displayRememberViewModeOn      = "記憶する"
+        , displayRememberViewModeOff     = "常に編集"
         , actionVerticalPreview          = "縦書き"
         , actionVerticalPreviewCompact   = "縦書"
         , actionVerticalPreviewAria      = "縦書きプレビュー切替"

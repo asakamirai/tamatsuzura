@@ -130,6 +130,7 @@ import           TamaTsuzura.Client.OfflineSync
     , isNotFoundError
     , mergeBaseMetadata
     , renameCursorPositionInMap
+    , renameDocViewModeInMap
     , renameWritingGoalInMap
     , sortDocumentSummaries
     )
@@ -242,6 +243,7 @@ import           TamaTsuzura.Client.State.Helpers
     , setFilterStatus
     , setFilterIncludeSubfolders
     , normalizeViewMode
+    , resolveDocumentViewMode
     , clearSelectedDocumentState
     )
 import           TamaTsuzura.Client.Update.Core
@@ -266,6 +268,7 @@ import           TamaTsuzura.Client.Update.Core
     , stashSaveConflictFromDraft
     , syncEditorFromCurrentState
     , syncEditorForOpen
+    , persistExplicitDocViewMode
     , loadRevisionListForDocument
     )
 import           TamaTsuzura.Client.Update.PrefsSync
@@ -849,8 +852,9 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                                                     , restoredDraftDocId = Just doc.id
                                                                     , staleDraftPrompt   = Nothing
                                                                     , editorStats        = computeTextStats (toText restoredDraft.body)
-                                                                    , editorViewMode     = normalizeViewMode restoredDraft.format s.editorViewMode
-                                                                    , editorSyncVersion  = s.editorSyncVersion + 1
+                                                                    , editorViewMode          = normalizeViewMode restoredDraft.format s.editorViewMode
+                                                                    , splitFallbackSuppressed = restoredDraft.format == FormatMarkdown && s.splitFallbackSuppressed
+                                                                    , editorSyncVersion       = s.editorSyncVersion + 1
                                                                     , canUndo            = False
                                                                     , canRedo            = False
                                                                     , revisionHistory    = nextHistory
@@ -879,8 +883,9 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                                                         if bodyChanged
                                                                             then computeTextStats (toText doc.body)
                                                                             else s.editorStats
-                                                                    , editorViewMode    = normalizeViewMode doc.format s.editorViewMode
-                                                                    , editorSyncVersion =
+                                                                    , editorViewMode          = normalizeViewMode doc.format s.editorViewMode
+                                                                    , splitFallbackSuppressed = doc.format == FormatMarkdown && s.splitFallbackSuppressed
+                                                                    , editorSyncVersion       =
                                                                         if bodyChanged || editorConfigChanged
                                                                             then s.editorSyncVersion + 1
                                                                             else s.editorSyncVersion
@@ -1229,12 +1234,31 @@ handleUpdateDraftTitle env txt = do
     syncLocalDraftMetaForCurrentState env
 
 -- | 'UpdateDraftFormat' アクションを処理する: 文書フォーマット切替
+-- プレーンテキストへの切替による 'ModeEdit' 正規化では記憶済み 'docViewModes' を上書きせず、
+-- Markdown へ戻した際に記憶済みモード (存在する場合) を再適用する。
 handleUpdateDraftFormat :: ClientEnv -> DocumentFormat -> Effect () () ClientState ClientAction
 handleUpdateDraftFormat env nextFmt = do
+    stBefore <- get
+    let isNarrow :: Bool
+        isNarrow = stBefore.isNarrowViewport || stBefore.isCompactViewport
+
+        (nextMode, nextSplitSuppressed) = case (stBefore.draft.format, nextFmt, stBefore.selectedDocument) of
+            (_, FormatPlainText, _) ->
+                (ModeEdit, False)
+            (FormatPlainText, FormatMarkdown, Just doc) ->
+                resolveDocumentViewMode stBefore.displaySettings isNarrow stBefore.docViewModes doc.id FormatMarkdown
+            _ ->
+                (normalizeViewMode nextFmt stBefore.editorViewMode, stBefore.splitFallbackSuppressed)
+
+        shouldCloseSearch :: Bool
+        shouldCloseSearch = nextMode == ModePreview && stBefore.searchPanel.isOpen
     modify $ \ st -> clearAutoDismissNotice $ syncMetaDirtyFlag st
-        { draft          = setDraftFormat nextFmt st.draft
-        , editorViewMode = normalizeViewMode nextFmt st.editorViewMode
+        { draft                   = setDraftFormat nextFmt st.draft
+        , editorViewMode          = nextMode
+        , splitFallbackSuppressed = nextSplitSuppressed
+        , searchPanel             = if shouldCloseSearch then st.searchPanel { isOpen = False } else st.searchPanel
         }
+    when shouldCloseSearch (io_ (env.sendEditorCmd CmdClearSearch))
     syncLocalDraftMetaForCurrentState env
     syncEditorFromCurrentState env False
 
@@ -1288,25 +1312,41 @@ handleToggleMetadataPanel =
     modify (\ st -> st { metadataPanelOpen = not st.metadataPanelOpen, headerMenuOpen = False, toolbarMenuOpen = False, openDocRowMenuId = Nothing })
 
 -- | 'SetEditorViewMode' アクションを処理する: 編集 / 分割 / プレビューモードの切替
+-- プレーンテキスト文書や狭幅ビューポートでの 'ModeSplit' 抑止による一時フォールバックでは記憶値を上書きせず、
+-- Markdown 文書に対する有効な明示切替のみを端末ローカルへ記憶する。
 handleSetEditorViewMode :: ClientEnv -> EditorViewMode -> Effect () () ClientState ClientAction
 handleSetEditorViewMode env mode = do
     stBefore <- get
-    let requestedMode :: EditorViewMode
-        requestedMode =
-            if stBefore.isNarrowViewport && mode == ModeSplit
-                then ModeEdit
-                else mode
+    let isNarrow :: Bool
+        isNarrow = stBefore.isNarrowViewport || stBefore.isCompactViewport
+
+        isSplitBlockedOnNarrow :: Bool
+        isSplitBlockedOnNarrow = isNarrow && mode == ModeSplit
+
+        requestedMode :: EditorViewMode
+        requestedMode = if isSplitBlockedOnNarrow then ModeEdit else mode
+
         nextMode :: EditorViewMode
         nextMode = normalizeViewMode stBefore.draft.format requestedMode
+
         shouldCloseSearch :: Bool
         shouldCloseSearch = nextMode == ModePreview && stBefore.searchPanel.isOpen
+
+        shouldPersist :: Bool
+        shouldPersist = stBefore.draft.format == FormatMarkdown && not isSplitBlockedOnNarrow
     modify $ \ st -> st
-        { editorViewMode  = nextMode
-        , searchPanel     = if shouldCloseSearch then st.searchPanel { isOpen = False } else st.searchPanel
-        , headerMenuOpen   = False
-        , toolbarMenuOpen  = False
-        , openDocRowMenuId = Nothing
+        { editorViewMode          = nextMode
+        , splitFallbackSuppressed = not shouldPersist && st.splitFallbackSuppressed
+        , viewModeTouchedDocIds   = case st.selectedDocument of
+            Just doc | shouldPersist -> Set.insert doc.id st.viewModeTouchedDocIds
+            _                        -> st.viewModeTouchedDocIds
+        , searchPanel             = if shouldCloseSearch then st.searchPanel { isOpen = False } else st.searchPanel
+        , headerMenuOpen          = False
+        , toolbarMenuOpen         = False
+        , openDocRowMenuId        = Nothing
         }
+    when shouldPersist $
+        for_ stBefore.selectedDocument (\ doc -> persistExplicitDocViewMode env doc.id nextMode)
     when shouldCloseSearch (io_ (env.sendEditorCmd CmdClearSearch))
 
 -- | 'SaveCurrentDocument' アクションを処理する: 現在文書の明示的保存 (@PUT /api/documents/{id}@)
@@ -1428,6 +1468,14 @@ handleDocumentSaved env seqNo docId eDoc =
                                         if idChanged
                                             then renameDocIdInSet docId doc.id s.cursorNeedsStamp
                                             else s.cursorNeedsStamp
+                                    , docViewModes             =
+                                        if idChanged
+                                            then renameDocViewModeInMap docId doc.id s.docViewModes
+                                            else s.docViewModes
+                                    , viewModeTouchedDocIds    =
+                                        if idChanged
+                                            then renameDocIdInSet docId doc.id s.viewModeTouchedDocIds
+                                            else s.viewModeTouchedDocIds
                                     , writingGoals             = renameWritingGoalInMap docId doc.id s.writingGoals
                                     , recentDocIds             = renameMruItem docId doc.id s.recentDocIds
                                     , pendingSaves             = Map.delete docId (Map.delete doc.id s.pendingSaves)
@@ -1459,6 +1507,7 @@ handleDocumentSaved env seqNo docId eDoc =
                                 env.offlineStore.deleteSyncConflict uid doc.id
                                 env.draftStorage.deleteStoredDraft uid docId
                                 env.offlineStore.renameCursorPosition uid docId doc.id
+                                env.offlineStore.renameDocViewMode uid docId doc.id
                             for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                             when (fmap (.id) stBefore.selectedDocument == Just docId) $
                                 env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id))
@@ -1490,6 +1539,14 @@ handleDocumentSaved env seqNo docId eDoc =
                                         if idChanged
                                             then renameDocIdInSet docId doc.id base.cursorNeedsStamp
                                             else base.cursorNeedsStamp
+                                    , docViewModes             =
+                                        if idChanged
+                                            then renameDocViewModeInMap docId doc.id base.docViewModes
+                                            else base.docViewModes
+                                    , viewModeTouchedDocIds    =
+                                        if idChanged
+                                            then renameDocIdInSet docId doc.id base.viewModeTouchedDocIds
+                                            else base.viewModeTouchedDocIds
                                     , writingGoals             =
                                         if idChanged
                                             then renameWritingGoalInMap docId doc.id base.writingGoals
@@ -1530,6 +1587,7 @@ handleDocumentSaved env seqNo docId eDoc =
                                     env.offlineStore.deleteSyncConflict uid doc.id
                                     env.draftStorage.deleteStoredDraft uid docId
                                     env.offlineStore.renameCursorPosition uid docId doc.id
+                                    env.offlineStore.renameDocViewMode uid docId doc.id
                             for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                         when (idChanged && Map.member docId stBefore.writingGoals) $ do
                             modify (\ s -> s { userPrefsMutationSeq = s.userPrefsMutationSeq + 1 })
@@ -1742,6 +1800,8 @@ handleDocumentPermanentlyDeleted env seqNo docId eUnit =
                     , dirtyCursorDocIds        = Set.delete docId s.dirtyCursorDocIds
                     , cursorTouchedInSession   = Set.delete docId s.cursorTouchedInSession
                     , cursorNeedsStamp         = Set.delete docId s.cursorNeedsStamp
+                    , docViewModes             = Map.delete docId s.docViewModes
+                    , viewModeTouchedDocIds    = Set.delete docId s.viewModeTouchedDocIds
                     , writingGoals             = Map.delete docId s.writingGoals
                     }
                 when (Map.member docId stBefore.writingGoals) $ do
@@ -1753,6 +1813,7 @@ handleDocumentPermanentlyDeleted env seqNo docId eUnit =
                     io_ (env.offlineStore.deleteSyncConflict uid docId)
                     io_ (env.draftStorage.deleteStoredDraft uid docId)
                     io_ (env.offlineStore.deleteCursorPosition uid docId)
+                    io_ (env.offlineStore.deleteDocViewMode uid docId)
                     io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId TabPermanentDelete))
                 when wasSelected $ do
                     resetEditorForDocumentLeave env
@@ -1861,6 +1922,8 @@ handleBulkTrashStepCompleted env seqNo trashSeq isEmptyTrash totalCnt rest okAcc
                                         , dirtyCursorDocIds      = Set.delete did base.dirtyCursorDocIds
                                         , cursorTouchedInSession = Set.delete did base.cursorTouchedInSession
                                         , cursorNeedsStamp       = Set.delete did base.cursorNeedsStamp
+                                        , docViewModes           = Map.delete did base.docViewModes
+                                        , viewModeTouchedDocIds  = Set.delete did base.viewModeTouchedDocIds
                                         , writingGoals           = Map.delete did base.writingGoals
                                         , recentDocIds           = removeMruItem did base.recentDocIds
                                         }
@@ -1873,6 +1936,7 @@ handleBulkTrashStepCompleted env seqNo trashSeq isEmptyTrash totalCnt rest okAcc
                                 io_ (env.offlineStore.deleteSyncConflict uid did)
                                 io_ (env.draftStorage.deleteStoredDraft uid did)
                                 io_ (env.offlineStore.deleteCursorPosition uid did)
+                                io_ (env.offlineStore.deleteDocViewMode uid did)
                                 io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid did TabPermanentDelete))
                         else do
                             modify $ \ s ->

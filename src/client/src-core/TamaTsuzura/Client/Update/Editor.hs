@@ -274,6 +274,7 @@ import           TamaTsuzura.Client.Update.Core
     , syncLocalDraftForCurrentState
     , triggerSaveCurrentDocument
     , syncEditorWithSelection
+    , persistExplicitDocViewMode
     )
 import           TamaTsuzura.Client.Update.PrefsSync
     ( persistCurrentUserPrefs
@@ -408,8 +409,11 @@ handleEditorEventReceived dispatch env evt = case evt of
                 && st.draft.format == FormatMarkdown
                 && not st.revisionHistory.isHistoryOpen
                 && not st.extensionsPanelOpen) $ do
-            let nextMode :: EditorViewMode
-                nextMode = nextEditorViewModeForToggle st.isNarrowViewport st.draft.format st.editorViewMode
+            let isNarrow :: Bool
+                isNarrow = st.isNarrowViewport || st.isCompactViewport
+
+                nextMode :: EditorViewMode
+                nextMode = nextEditorViewModeForToggle isNarrow st.draft.format st.editorViewMode
                 shouldCloseSearch :: Bool
                 shouldCloseSearch = nextMode == ModePreview && st.searchPanel.isOpen
                 shouldRestoreFocus :: Bool
@@ -420,11 +424,14 @@ handleEditorEventReceived dispatch env evt = case evt of
                         && not st.hasCoarsePointer
                         && maybe False (not . isTrashed) st.selectedDocument
             modify $ \ s -> s
-                { editorViewMode  = nextMode
-                , searchPanel     = if shouldCloseSearch then s.searchPanel { isOpen = False } else s.searchPanel
-                , headerMenuOpen  = False
-                , toolbarMenuOpen = False
+                { editorViewMode          = nextMode
+                , splitFallbackSuppressed = False
+                , viewModeTouchedDocIds   = maybe s.viewModeTouchedDocIds (\ doc -> Set.insert doc.id s.viewModeTouchedDocIds) s.selectedDocument
+                , searchPanel             = if shouldCloseSearch then s.searchPanel { isOpen = False } else s.searchPanel
+                , headerMenuOpen          = False
+                , toolbarMenuOpen         = False
                 }
+            for_ st.selectedDocument (\ doc -> persistExplicitDocViewMode env doc.id nextMode)
             when shouldCloseSearch (io_ (env.sendEditorCmd CmdClearSearch))
             when shouldRestoreFocus (io_ (env.sendEditorCmd CmdFocus))
     EvtToggleOutline -> do

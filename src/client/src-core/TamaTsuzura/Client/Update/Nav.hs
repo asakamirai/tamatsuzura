@@ -178,13 +178,14 @@ loadOfflineWorkspace env = do
     for_ (currentUserId st) $ \ uid -> do
         let authSeq :: Int
             authSeq = st.authSessionSeq
-        modify (\ s -> s { offlineStoreLoading = True, draftsLoading = True, cursorPositionsLoading = True, prefsLocalLoading = True })
+        modify (\ s -> s { offlineStoreLoading = True, draftsLoading = True, cursorPositionsLoading = True, docViewModesLoading = True, prefsLocalLoading = True })
         io $ do
             eSummaries <- env.offlineStore.listCachedDocumentSummaries
             ePending   <- env.offlineStore.listPendingSaves
             OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts
         io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts)
         io (CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
+        io (DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
         io (UserExtensionPrefsLoaded authSeq st.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
 
 probeRemainingStoredDrafts :: ClientEnv -> Int -> Maybe DocumentId -> Effect () () ClientState ClientAction
@@ -382,10 +383,10 @@ postOfflineStoreLoaded env seqNo = do
                             , lastError         = if null cachedSummaries || keepError then s.lastError else Nothing
                             }
     stMid <- get
-    -- 起動ブートストラップ中は DraftsLoaded および CursorPositionsLoaded と合流してから
+    -- 起動ブートストラップ中は DraftsLoaded・CursorPositionsLoaded・DocViewModesLoaded と合流してから
     -- 初期文書オープン（ディープリンク優先）および同期を開始することで、
-    -- ドラフト取り残しやカーソル未読込レースを構造的に防止する。
-    when (not stMid.draftsLoading && not stMid.cursorPositionsLoading) $ do
+    -- ドラフト取り残し・カーソル未読込・表示モード未復元レースを構造的に防止する。
+    when (not stMid.draftsLoading && not stMid.cursorPositionsLoading && not stMid.docViewModesLoading) $ do
         maybeOpenInitialDocument env seqNo
         stFinal <- get
         when (stFinal.networkStatus == NetworkOnline && not (Map.null stFinal.pendingSaves)) $
@@ -431,6 +432,8 @@ discardLocalUnsyncedDocument env docId = do
                 , dirtyCursorDocIds        = Set.delete docId s.dirtyCursorDocIds
                 , cursorTouchedInSession   = Set.delete docId s.cursorTouchedInSession
                 , cursorNeedsStamp         = Set.delete docId s.cursorNeedsStamp
+                , docViewModes             = Map.delete docId s.docViewModes
+                , viewModeTouchedDocIds    = Set.delete docId s.viewModeTouchedDocIds
                 , selectedDocument    = if wasSelected then Nothing else s.selectedDocument
                 , draft               = if wasSelected then emptyEditorDraft else s.draft
                 , draftSyncState      = if wasSelected then DraftSyncIdle else s.draftSyncState
@@ -459,6 +462,7 @@ discardLocalUnsyncedDocument env docId = do
             env.offlineStore.deleteSyncConflict uid docId
             env.draftStorage.deleteStoredDraft uid docId
             env.offlineStore.deleteCursorPosition uid docId
+            env.offlineStore.deleteDocViewMode uid docId
             env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId TabPermanentDelete)
     when wasSelected $ do
         resetEditorForDocumentLeave env
@@ -482,6 +486,7 @@ loadAuthenticatedWorkspace env = do
                 , offlineStoreLoading    = True
                 , draftsLoading          = True
                 , cursorPositionsLoading = True
+                , docViewModesLoading    = True
                 , prefsLocalLoading      = True
                 }
             withAuthedApi env (\ api -> DocumentsLoaded authSeq nextListSeq <$> listDocuments api defaultDocumentListQuery)
@@ -494,6 +499,7 @@ loadAuthenticatedWorkspace env = do
             io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts)
             for_ (currentUserId st) $ \ uid -> do
                 io (CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
+                io (DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
                 io (UserExtensionPrefsLoaded authSeq st.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
                 when (st.networkStatus == NetworkOnline) $ do
                     modify (\ s -> s { prefsSyncStatus = PrefsSyncSyncing })

@@ -83,6 +83,7 @@ import           TamaTsuzura.Client.OfflineSync
     , CachedDocumentSummary(..)
     , DisplaySettings(..)
     , DocumentCursorPosition(..)
+    , DocumentViewMode(..)
     , EditorContentWidth(..)
     , EditorFontFamily(..)
     , EditorFontSize(..)
@@ -249,6 +250,8 @@ data ClientAction
       -- ^ 分割表示時のエディタ↔プレビュー双方向スクロール同期の ON/OFF 切替
     | SetPreviewWritingDirection !PreviewWritingDirection
       -- ^ Markdown プレビューの書字方向 (横書き / 縦書き) の変更
+    | SetRememberDocViewMode !Bool
+      -- ^ Markdown 文書ごとの表示モード記憶 (端末ローカル設定) の ON/OFF 切替
     | ToggleZenMode
       -- ^ 集中（Zen）モードの切替
     | ExitZenMode
@@ -687,6 +690,8 @@ data ClientAction
       -- ^ 起動時の軽量キャッシュメタデータ・未同期保存キュー・競合退避レコードの読み込み結果 (認証世代, 各結果)
     | CursorPositionsLoaded !Int !UserId !(Either Text [DocumentCursorPosition])
       -- ^ 起動時のユーザー別カーソル・スクロール位置一覧の読み込み結果 (認証世代, 所有者 ID, 結果)
+    | DocViewModesLoaded !Int !UserId !(Either Text [DocumentViewMode])
+      -- ^ 起動時のユーザー別 Markdown 表示モード記憶一覧の読み込み結果 (認証世代, 所有者 ID, 結果)
     | CachedDocumentLoaded !Int !DocumentId !Bool !(Maybe ApiClientError) !(Either Text (Maybe CachedDocument))
       -- ^ IndexedDB からの単一文書オンデマンド読み込み結果 (認証世代, 文書 ID, 自動復元か, 元ネットワークエラー, 結果)
     | OfflineWriteChecked !Int !(Maybe DocumentId) !(Either Text ())
@@ -1345,8 +1350,6 @@ mayAffectPreview action = case action of
     CloseOverflowMenus                    -> False
     ToggleDocRowMenu{}                    -> False
     CloseDocRowMenu                       -> False
-    ViewportNarrowChanged{}               -> False
-    ViewportCompactChanged{}              -> False
     CoarsePointerChanged{}                -> False
     PlatformDetected{}                    -> False
     SetThemeMode{}                        -> False
@@ -1365,6 +1368,7 @@ mayAffectPreview action = case action of
     ResetSplitRatio                       -> False
     SetScrollSyncEnabled{}                -> False
     SetPreviewWritingDirection{}          -> False
+    SetRememberDocViewMode{}              -> False
     ToggleZenMode                         -> False
     ExitZenMode                           -> False
     EditorEventReceived EvtToggleZenMode  -> False
@@ -1546,6 +1550,8 @@ mayAffectWritingStats action = case action of
     ResetSplitRatio                                -> False
     SetScrollSyncEnabled{}                         -> False
     SetPreviewWritingDirection{}                   -> False
+    SetRememberDocViewMode{}                       -> False
+    DocViewModesLoaded{}                           -> False
     ToggleDisplayAdvancedSettings                  -> False
     ToggleDocRowMenu{}                             -> False
     CloseDocRowMenu                                -> False
@@ -1780,6 +1786,8 @@ mayChangeSelectedDocument action = case action of
     ResetSplitRatio                           -> False
     SetScrollSyncEnabled{}                    -> False
     SetPreviewWritingDirection{}              -> False
+    SetRememberDocViewMode{}                  -> False
+    DocViewModesLoaded{}                      -> False
     ToggleZenMode                             -> False
     ExitZenMode                               -> False
     FoldAllEditor                             -> False

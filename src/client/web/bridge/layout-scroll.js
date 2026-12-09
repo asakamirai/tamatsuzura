@@ -429,6 +429,7 @@ function normalizeDisplaySettings(raw) {
       ? raw.previewWritingDirection
       : "horizontal";
   const syncDisplaySettings = !(raw && raw.syncDisplaySettings === false);
+  const rememberDocViewMode = !(raw && raw.rememberDocViewMode === false);
   return {
     theme,
     fontSize,
@@ -448,6 +449,7 @@ function normalizeDisplaySettings(raw) {
     scrollSyncEnabled,
     previewWritingDirection,
     syncDisplaySettings,
+    rememberDocViewMode,
   };
 }
 
@@ -940,7 +942,7 @@ function readGuestDisplaySettingsFromStorage() {
 function scrubSyncedDisplaySettingsToGuest() {
   const current = readDisplaySettingsFromStorage();
   const guest = readGuestDisplaySettingsFromStorage();
-  // Preserve the 7 device-local layout settings while restoring the 11 synced fields
+  // Preserve the 8 device-local layout/behavior settings while restoring the 11 synced fields
   // to the unauthenticated guest baseline so User A's display overrides never leak after logout.
   const scrubbed = normalizeDisplaySettings({
     ...guest,
@@ -951,6 +953,7 @@ function scrubSyncedDisplaySettingsToGuest() {
     sidebarCollapsed: current.sidebarCollapsed,
     splitRatioPercent: current.splitRatioPercent,
     syncDisplaySettings: current.syncDisplaySettings,
+    rememberDocViewMode: current.rememberDocViewMode,
   });
   applyDisplaySettingsToDom(scrubbed);
   try {

@@ -34,6 +34,7 @@ module TamaTsuzura.Client.Update.Display
     , handleResetSplitRatio
     , handleSetScrollSyncEnabled
     , handleSetPreviewWritingDirection
+    , handleSetRememberDocViewMode
     , handleToggleZenMode
     , handleExitZenMode
     , handleFoldAllEditor
@@ -139,7 +140,8 @@ import           TamaTsuzura.Client.Shortcuts
     , sanitizeCustomShortcuts
     )
 import           TamaTsuzura.Common.Document
-    ( DocumentId
+    ( DocumentFormat(..)
+    , DocumentId
     , isTrashed
     )
 import           TamaTsuzura.Common.Preferences
@@ -329,31 +331,49 @@ handleCloseDocRowMenu =
         }
 
 -- | 'ViewportNarrowChanged' アクションを処理する: ビューポート幅のモバイル狭幅 (@max-width: 899px@) 変化通知
+-- 狭幅縮小時の 'ModeSplit' → 'ModeEdit' フォールバックでは記憶済み 'docViewModes' を上書きせず、
+-- 手動切替なしで広幅へ戻った場合に 'ModeSplit' を復元する。
 handleViewportNarrowChanged :: Bool -> Effect () () ClientState ClientAction
 handleViewportNarrowChanged isNarrow =
-    modify $ \ st -> st
-        { isNarrowViewport  = isNarrow
-        , isCompactViewport = isNarrow && st.isCompactViewport
-        , editorViewMode    =
-            if isNarrow && st.editorViewMode == ModeSplit
-                then ModeEdit
-                else st.editorViewMode
-        , headerMenuOpen    = isNarrow && st.headerMenuOpen
-        , toolbarMenuOpen   = isNarrow && st.toolbarMenuOpen
-        , openDocRowMenuId  = Nothing
-        }
+    modify $ \ st ->
+        let (nextMode, nextSplitSuppressed)
+                | isNarrow && st.editorViewMode == ModeSplit =
+                    (ModeEdit, True)
+                | not isNarrow
+                    && st.splitFallbackSuppressed
+                    && st.editorViewMode == ModeEdit
+                    && st.draft.format == FormatMarkdown
+                    && isJust st.selectedDocument =
+                    (ModeSplit, False)
+                | not isNarrow =
+                    (st.editorViewMode, False)
+                | otherwise =
+                    (st.editorViewMode, st.splitFallbackSuppressed)
+        in  st
+                { isNarrowViewport        = isNarrow
+                , isCompactViewport       = isNarrow && st.isCompactViewport
+                , editorViewMode          = nextMode
+                , splitFallbackSuppressed = nextSplitSuppressed
+                , headerMenuOpen          = isNarrow && st.headerMenuOpen
+                , toolbarMenuOpen         = isNarrow && st.toolbarMenuOpen
+                , openDocRowMenuId        = Nothing
+                }
 
 -- | 'ViewportCompactChanged' アクションを処理する: ビューポート幅の小型スマートフォン幅 (@max-width: 600px@) 変化通知
 handleViewportCompactChanged :: Bool -> Effect () () ClientState ClientAction
 handleViewportCompactChanged isCompact =
-    modify $ \ st -> st
-        { isCompactViewport = isCompact
-        , isNarrowViewport  = st.isNarrowViewport || isCompact
-        , editorViewMode    =
-            if isCompact && st.editorViewMode == ModeSplit
-                then ModeEdit
-                else st.editorViewMode
-        }
+    modify $ \ st ->
+        let (nextMode, nextSplitSuppressed)
+                | isCompact && st.editorViewMode == ModeSplit =
+                    (ModeEdit, True)
+                | otherwise =
+                    (st.editorViewMode, st.splitFallbackSuppressed)
+        in  st
+                { isCompactViewport       = isCompact
+                , isNarrowViewport        = st.isNarrowViewport || isCompact
+                , editorViewMode          = nextMode
+                , splitFallbackSuppressed = nextSplitSuppressed
+                }
 
 -- | 'CoarsePointerChanged' アクションを処理する: 主入力装置の粗ポインタ (@pointer: coarse@) 変化通知
 handleCoarsePointerChanged :: Bool -> Effect () () ClientState ClientAction
@@ -469,6 +489,11 @@ handleSetPreviewWritingDirection ::
     -> Effect () () ClientState ClientAction
 handleSetPreviewWritingDirection env dir =
     applySyncedDisplayUpdate env (\ ds -> ds { previewWritingDirection = dir }) Nothing
+
+-- | 'SetRememberDocViewMode' アクションを処理する: 文書ごとの Markdown 表示モード記憶 ON/OFF の切替 (端末ローカル専用)
+handleSetRememberDocViewMode :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+handleSetRememberDocViewMode env enabled =
+    applyDeviceLocalDisplayUpdate env (\ ds -> ds { rememberDocViewMode = enabled })
 
 -- | 'ToggleZenMode' アクションを処理する: 集中（Zen）モードの切替
 handleToggleZenMode :: Effect () () ClientState ClientAction

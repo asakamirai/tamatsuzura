@@ -47,6 +47,7 @@ module TamaTsuzura.Client.Update.Core
     , syncEditorFromCurrentState
     , syncEditorForOpen
     , syncEditorWithSelection
+    , persistExplicitDocViewMode
     , loadRevisionListForDocument
     ) where
 
@@ -113,6 +114,8 @@ import           TamaTsuzura.Client.OfflineSync
     , ConflictKind(..)
     , DisplaySettings(..)
     , DocumentCursorPosition(..)
+    , DocumentViewMode(..)
+    , EditorViewMode(..)
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
@@ -152,6 +155,7 @@ import           TamaTsuzura.Common.Auth
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
+    , DocumentFormat(..)
     , DocumentId
     , DocumentSummary(..)
     , RevisionNumber
@@ -187,6 +191,7 @@ import           TamaTsuzura.Client.State
     , PendingNavigation(..)
     , FilterState(..)
     , EditorDraft(..)
+    , SearchPanelState(..)
     , RevisionHistoryState(..)
     , resetRevisionHistory
     , closeDiffBeforeSaveState
@@ -218,7 +223,6 @@ import           TamaTsuzura.Client.State.Helpers
     , buildEditorSyncPayloadWithSelection
     , buildShortcutSyncPayload
     , setAutoDismissNotice
-    , normalizeViewMode
     )
 
 -- | 現在のルート状態（認証画面・一覧・文書詳細・ゴミ箱）に応じてブラウザの履歴 URL を同期する。
@@ -970,34 +974,52 @@ markConflictInTrash env docId conflict = do
         pure (OfflineWriteChecked st.authSessionSeq (Just docId) eWrite)
 
 -- | 競合中のローカル編集内容をエディタへ再適用し、ブラウザ URL・CodeMirror・ローカルドラフトを同期する。
+-- 別文書から遷移した場合に前文書の 'ModePreview' や 'splitFallbackSuppressed' が漏洩しないよう、
+-- 同一 Markdown 文書の広幅 'ModeSplit' 以外は編集可能な 'ModeEdit' へ揃える。
 applyConflictToEditor :: ClientEnv -> Document -> SyncConflict -> Effect () () ClientState ClientAction
 applyConflictToEditor env baseDoc conflict = do
     let localDraft :: EditorDraft
         localDraft = draftFromPendingSave conflict.localSave
-    modify $ \ s -> syncAllDirtyFlags s
-        { openingDocumentId    = Nothing
-        , autoOpeningDraftId   = Nothing
-        , openingHistoryMode   = Nothing
-        , openingFromDeepLink  = False
-        , pendingDeepLinkDocId = Nothing
-        , selectedDocument     = Just baseDoc
-        , draft                = localDraft
-        , restoredDraftDocId   = Nothing
-        , staleDraftPrompt     = Nothing
-        , editorSyncVersion    = s.editorSyncVersion + 1
-        , editorStats          = computeTextStats (toText localDraft.body)
-        , editorViewMode       = normalizeViewMode localDraft.format s.editorViewMode
-        , canUndo              = False
-        , canRedo              = False
-        , revisionHistory      = resetRevisionHistory s.revisionHistory
-        , extensionsPanelOpen  = False
-        , commandPaletteOpen   = False
-        , commandPaletteQuery  = ""
-        , exportModalOpen      = False
-        , diffBeforeSave       = closeDiffBeforeSaveState s.diffBeforeSave
-        , mobilePane           = PaneEditor
-        , lastError            = Nothing
-        }
+    modify $ \ s ->
+        let isSameDoc :: Bool
+            isSameDoc = fmap (.id) s.selectedDocument == Just baseDoc.id
+
+            isNarrow :: Bool
+            isNarrow = s.isNarrowViewport || s.isCompactViewport
+
+            nextMode :: EditorViewMode
+            nextMode =
+                if isSameDoc
+                    && s.editorViewMode == ModeSplit
+                    && localDraft.format == FormatMarkdown
+                    && not isNarrow
+                    then ModeSplit
+                    else ModeEdit
+        in  syncAllDirtyFlags s
+                { openingDocumentId       = Nothing
+                , autoOpeningDraftId      = Nothing
+                , openingHistoryMode      = Nothing
+                , openingFromDeepLink     = False
+                , pendingDeepLinkDocId    = Nothing
+                , selectedDocument        = Just baseDoc
+                , draft                   = localDraft
+                , restoredDraftDocId      = Nothing
+                , staleDraftPrompt        = Nothing
+                , editorSyncVersion       = s.editorSyncVersion + 1
+                , editorStats             = computeTextStats (toText localDraft.body)
+                , editorViewMode          = nextMode
+                , splitFallbackSuppressed = False
+                , canUndo                 = False
+                , canRedo                 = False
+                , revisionHistory         = resetRevisionHistory s.revisionHistory
+                , extensionsPanelOpen     = False
+                , commandPaletteOpen      = False
+                , commandPaletteQuery     = ""
+                , exportModalOpen         = False
+                , diffBeforeSave          = closeDiffBeforeSaveState s.diffBeforeSave
+                , mobilePane              = PaneEditor
+                , lastError               = Nothing
+                }
     syncBrowserUrl env HistoryPush (RouteDocument baseDoc.id)
     syncEditorFromCurrentState env True
     syncLocalDraftForCurrentState env
@@ -1245,6 +1267,7 @@ triggerSyncNext env = do
                 && not st.offlineStoreLoading
                 && not st.draftsLoading
                 && not st.cursorPositionsLoading
+                && not st.docViewModesLoading
                 && isNothing st.syncingDocId
                 && isNothing st.savingDocument ->
                 case nextPendingSyncSaveExcluding st.syncSkippedDocIds st.pendingSaves of
@@ -1270,6 +1293,7 @@ executeSyncNextItem env = do
                 && not st.offlineStoreLoading
                 && not st.draftsLoading
                 && not st.cursorPositionsLoading
+                && not st.docViewModesLoading
                 && isNothing st.syncingDocId
                 && isNothing st.savingDocument ->
                 case nextPendingSyncSaveExcluding st.syncSkippedDocIds st.pendingSaves of
@@ -1314,9 +1338,13 @@ syncEditorFromCurrentState env shouldResetHistory =
     syncEditorWithSelection env shouldResetHistory Nothing
 
 -- | 文書オープン時に保存済みカーソル位置・スクロール位置を復元しつつ CodeMirror エディタを同期する。
+-- 'ModePreview' で開かれ検索パネルが閉じられている場合は、前文書の検索ハイライト残留を防ぐため
+-- @CmdSyncDocument@ の直前に @CmdClearSearch@ を送出する。
 syncEditorForOpen :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
 syncEditorForOpen env shouldResetHistory = do
     st <- get
+    when (st.editorViewMode == ModePreview && not st.searchPanel.isOpen) $
+        io_ (env.sendEditorCmd CmdClearSearch)
     case buildEditorSyncPayloadForOpen env.messages shouldResetHistory st of
         Nothing      -> pure ()
         Just payload -> io_ (env.sendEditorCmd (CmdSyncDocument payload))
@@ -1328,6 +1356,33 @@ syncEditorWithSelection env shouldResetHistory mSel = do
     case buildEditorSyncPayloadWithSelection env.messages shouldResetHistory mSel st of
         Nothing      -> pure ()
         Just payload -> io_ (env.sendEditorCmd (CmdSyncDocument payload))
+
+-- | ユーザーが Markdown 文書に対して明示的に表示モードを切り替えた際、
+-- 端末ローカル設定 (@rememberDocViewMode@) が有効であれば当該文書の記憶マップおよび
+-- IndexedDB (@doc_view_modes@) へ永続化し、同一ブラウザの他タブへ通知する。
+-- 設定 OFF 時は既存記憶レコードを破壊せず新規記録も行わない。
+persistExplicitDocViewMode ::
+       ClientEnv
+    -> DocumentId
+    -> EditorViewMode
+    -> Effect () () ClientState ClientAction
+persistExplicitDocViewMode env docId mode = do
+    st <- get
+    when st.displaySettings.rememberDocViewMode $ do
+        modify $ \ s -> s
+            { docViewModes          = Map.insert docId mode s.docViewModes
+            , viewModeTouchedDocIds = Set.insert docId s.viewModeTouchedDocIds
+            }
+        for_ (currentUserId st) $ \ uid ->
+            io_ $ do
+                now <- env.getCurrentUtcTime
+                env.offlineStore.putDocViewMode DocumentViewMode
+                    { ownerId   = uid
+                    , docId     = docId
+                    , viewMode  = mode
+                    , updatedAt = now
+                    }
+                env.offlineStore.broadcastTabEvent (TabDocViewModeUpdated uid docId mode)
 
 -- | 指定文書のリビジョン履歴一覧をサーバから取得する。
 loadRevisionListForDocument :: ClientEnv -> DocumentId -> Bool -> Effect () () ClientState ClientAction

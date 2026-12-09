@@ -115,6 +115,7 @@ import           TamaTsuzura.Common.Auth
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
+    , DocumentFormat(..)
     , DocumentId
     , DocumentSummary(..)
     , RevisionNumber
@@ -186,6 +187,7 @@ import           TamaTsuzura.Client.State.Helpers
     , setDraftBody
     , setSearchStatus
     , normalizeViewMode
+    , resolveDocumentViewMode
     , isStickyRouteError
     )
 
@@ -712,8 +714,9 @@ applyDraftsLoaded msgs (Right drafts) state = case currentUserId state of
                                 { draft              = editorDraftFromStored sd
                                 , editorSyncVersion  = baseState.editorSyncVersion + 1
                                 , editorStats        = computeTextStats (toText sd.body)
-                                , editorViewMode     = normalizeViewMode sd.format baseState.editorViewMode
-                                , draftSyncState     = DraftSyncSaved sd.savedAt
+                                , editorViewMode          = normalizeViewMode sd.format baseState.editorViewMode
+                                , splitFallbackSuppressed = sd.format == FormatMarkdown && baseState.splitFallbackSuppressed
+                                , draftSyncState          = DraftSyncSaved sd.savedAt
                                 , restoredDraftDocId = Just doc.id
                                 , staleDraftPrompt   = Nothing
                                 }
@@ -866,115 +869,141 @@ applyDocumentLoaded msgs reqId result state
                     if isTrashed doc
                         then removeMruItem doc.id state.recentDocIds
                         else recordMruItem maxRecentDocuments doc.id state.recentDocIds
+
+                isNarrow :: Bool
+                isNarrow = state.isNarrowViewport || state.isCompactViewport
+
+                resolveForFormat :: DocumentFormat -> (EditorViewMode, Bool, SearchPanelState)
+                resolveForFormat fmt =
+                    let (mode, splitSuppressed) =
+                            resolveDocumentViewMode state.displaySettings isNarrow state.docViewModes doc.id fmt
+                        nextSearch :: SearchPanelState
+                        nextSearch =
+                            if mode == ModePreview
+                                then state.searchPanel { isOpen = False }
+                                else state.searchPanel
+                    in  (mode, splitSuppressed, nextSearch)
             in  invalidateOutlineCache $ case reconcileDocumentWithDraft doc (Map.lookup doc.id state.storedDrafts) of
                 RestoreLocalDraft sd ->
-                    setAutoDismissNotice msgs.noticeDraftRestored $ syncAllDirtyFlags state
-                        { openingDocumentId   = Nothing
-                        , autoOpeningDraftId  = Nothing
-                        , openingHistoryMode  = Nothing
-                        , openingFromDeepLink = False
-                        , selectedDocument    = Just doc
-                        , recentDocIds        = nextRecent
-                        , draft               = editorDraftFromStored sd
-                        , draftSyncState      = DraftSyncSaved sd.savedAt
-                        , restoredDraftDocId  = Just doc.id
-                        , staleDraftPrompt    = Nothing
-                        , editorSyncVersion   = state.editorSyncVersion + 1
-                        , editorStats         = computeTextStats (toText sd.body)
-                        , editorViewMode      = normalizeViewMode sd.format state.editorViewMode
-                        , canUndo             = False
-                        , canRedo             = False
-                        , revisionHistory     = resetRevisionHistory state.revisionHistory
-                        , extensionsPanelOpen = False
-                        , commandPaletteOpen  = False
-                        , commandPaletteQuery = ""
-                        , paletteActiveIndex  = 0
-                        , exportModalOpen     = False
-                        , diffBeforeSave      = closeDiffBeforeSaveState state.diffBeforeSave
-                        , mobilePane          = PaneEditor
-                        , lastError           = Nothing
+                    let (nextMode, nextSplitSuppressed, nextSearch) = resolveForFormat sd.format
+                    in  setAutoDismissNotice msgs.noticeDraftRestored $ syncAllDirtyFlags state
+                        { openingDocumentId       = Nothing
+                        , autoOpeningDraftId      = Nothing
+                        , openingHistoryMode      = Nothing
+                        , openingFromDeepLink     = False
+                        , selectedDocument        = Just doc
+                        , recentDocIds            = nextRecent
+                        , draft                   = editorDraftFromStored sd
+                        , draftSyncState          = DraftSyncSaved sd.savedAt
+                        , restoredDraftDocId      = Just doc.id
+                        , staleDraftPrompt        = Nothing
+                        , editorSyncVersion       = state.editorSyncVersion + 1
+                        , editorStats             = computeTextStats (toText sd.body)
+                        , editorViewMode          = nextMode
+                        , splitFallbackSuppressed = nextSplitSuppressed
+                        , searchPanel             = nextSearch
+                        , canUndo                 = False
+                        , canRedo                 = False
+                        , revisionHistory         = resetRevisionHistory state.revisionHistory
+                        , extensionsPanelOpen     = False
+                        , commandPaletteOpen      = False
+                        , commandPaletteQuery     = ""
+                        , paletteActiveIndex      = 0
+                        , exportModalOpen         = False
+                        , diffBeforeSave          = closeDiffBeforeSaveState state.diffBeforeSave
+                        , mobilePane              = PaneEditor
+                        , lastError               = Nothing
                         }
                 PromptStaleLocalDraft sd ->
-                    clearAutoDismissNotice $ clearDirtyFlags state
-                        { openingDocumentId   = Nothing
-                        , autoOpeningDraftId  = Nothing
-                        , openingHistoryMode  = Nothing
-                        , openingFromDeepLink = False
-                        , selectedDocument    = Just doc
-                        , recentDocIds        = nextRecent
-                        , draft               = draftFromDocument doc
-                        , draftSyncState      = DraftSyncIdle
-                        , restoredDraftDocId  = Nothing
-                        , staleDraftPrompt    = Just sd
-                        , editorSyncVersion   = state.editorSyncVersion + 1
-                        , editorStats         = computeTextStats (toText doc.body)
-                        , editorViewMode      = normalizeViewMode doc.format state.editorViewMode
-                        , canUndo             = False
-                        , canRedo             = False
-                        , revisionHistory     = resetRevisionHistory state.revisionHistory
-                        , extensionsPanelOpen = False
-                        , commandPaletteOpen  = False
-                        , commandPaletteQuery = ""
-                        , paletteActiveIndex  = 0
-                        , exportModalOpen     = False
-                        , diffBeforeSave      = closeDiffBeforeSaveState state.diffBeforeSave
-                        , mobilePane          = PaneEditor
-                        , lastError           = Nothing
+                    let (nextMode, nextSplitSuppressed, nextSearch) = resolveForFormat doc.format
+                    in  clearAutoDismissNotice $ clearDirtyFlags state
+                        { openingDocumentId       = Nothing
+                        , autoOpeningDraftId      = Nothing
+                        , openingHistoryMode      = Nothing
+                        , openingFromDeepLink     = False
+                        , selectedDocument        = Just doc
+                        , recentDocIds            = nextRecent
+                        , draft                   = draftFromDocument doc
+                        , draftSyncState          = DraftSyncIdle
+                        , restoredDraftDocId      = Nothing
+                        , staleDraftPrompt        = Just sd
+                        , editorSyncVersion       = state.editorSyncVersion + 1
+                        , editorStats             = computeTextStats (toText doc.body)
+                        , editorViewMode          = nextMode
+                        , splitFallbackSuppressed = nextSplitSuppressed
+                        , searchPanel             = nextSearch
+                        , canUndo                 = False
+                        , canRedo                 = False
+                        , revisionHistory         = resetRevisionHistory state.revisionHistory
+                        , extensionsPanelOpen     = False
+                        , commandPaletteOpen      = False
+                        , commandPaletteQuery     = ""
+                        , paletteActiveIndex      = 0
+                        , exportModalOpen         = False
+                        , diffBeforeSave          = closeDiffBeforeSaveState state.diffBeforeSave
+                        , mobilePane              = PaneEditor
+                        , lastError               = Nothing
                         }
                 RedundantLocalDraft ->
-                    clearAutoDismissNotice $ clearDirtyFlags state
-                        { openingDocumentId   = Nothing
-                        , autoOpeningDraftId  = Nothing
-                        , openingHistoryMode  = Nothing
-                        , openingFromDeepLink = False
-                        , selectedDocument    = Just doc
-                        , recentDocIds        = nextRecent
-                        , draft               = draftFromDocument doc
-                        , storedDrafts        = Map.delete doc.id state.storedDrafts
-                        , draftSyncState      = DraftSyncIdle
-                        , restoredDraftDocId  = Nothing
-                        , staleDraftPrompt    = Nothing
-                        , editorSyncVersion   = state.editorSyncVersion + 1
-                        , editorStats         = computeTextStats (toText doc.body)
-                        , editorViewMode      = normalizeViewMode doc.format state.editorViewMode
-                        , canUndo             = False
-                        , canRedo             = False
-                        , revisionHistory     = resetRevisionHistory state.revisionHistory
-                        , extensionsPanelOpen = False
-                        , commandPaletteOpen  = False
-                        , commandPaletteQuery = ""
-                        , paletteActiveIndex  = 0
-                        , exportModalOpen     = False
-                        , diffBeforeSave      = closeDiffBeforeSaveState state.diffBeforeSave
-                        , mobilePane          = PaneEditor
-                        , lastError           = Nothing
+                    let (nextMode, nextSplitSuppressed, nextSearch) = resolveForFormat doc.format
+                    in  clearAutoDismissNotice $ clearDirtyFlags state
+                        { openingDocumentId       = Nothing
+                        , autoOpeningDraftId      = Nothing
+                        , openingHistoryMode      = Nothing
+                        , openingFromDeepLink     = False
+                        , selectedDocument        = Just doc
+                        , recentDocIds            = nextRecent
+                        , draft                   = draftFromDocument doc
+                        , storedDrafts            = Map.delete doc.id state.storedDrafts
+                        , draftSyncState          = DraftSyncIdle
+                        , restoredDraftDocId      = Nothing
+                        , staleDraftPrompt        = Nothing
+                        , editorSyncVersion       = state.editorSyncVersion + 1
+                        , editorStats             = computeTextStats (toText doc.body)
+                        , editorViewMode          = nextMode
+                        , splitFallbackSuppressed = nextSplitSuppressed
+                        , searchPanel             = nextSearch
+                        , canUndo                 = False
+                        , canRedo                 = False
+                        , revisionHistory         = resetRevisionHistory state.revisionHistory
+                        , extensionsPanelOpen     = False
+                        , commandPaletteOpen      = False
+                        , commandPaletteQuery     = ""
+                        , paletteActiveIndex      = 0
+                        , exportModalOpen         = False
+                        , diffBeforeSave          = closeDiffBeforeSaveState state.diffBeforeSave
+                        , mobilePane              = PaneEditor
+                        , lastError               = Nothing
                         }
                 NoLocalDraft ->
-                    clearAutoDismissNotice $ clearDirtyFlags state
-                        { openingDocumentId   = Nothing
-                        , autoOpeningDraftId  = Nothing
-                        , openingHistoryMode  = Nothing
-                        , openingFromDeepLink = False
-                        , selectedDocument    = Just doc
-                        , recentDocIds        = nextRecent
-                        , draft               = draftFromDocument doc
-                        , draftSyncState      = DraftSyncIdle
-                        , restoredDraftDocId  = Nothing
-                        , staleDraftPrompt    = Nothing
-                        , editorSyncVersion   = state.editorSyncVersion + 1
-                        , editorStats         = computeTextStats (toText doc.body)
-                        , editorViewMode      = normalizeViewMode doc.format state.editorViewMode
-                        , canUndo             = False
-                        , canRedo             = False
-                        , revisionHistory     = resetRevisionHistory state.revisionHistory
-                        , extensionsPanelOpen = False
-                        , commandPaletteOpen  = False
-                        , commandPaletteQuery = ""
-                        , paletteActiveIndex  = 0
-                        , exportModalOpen     = False
-                        , diffBeforeSave      = closeDiffBeforeSaveState state.diffBeforeSave
-                        , mobilePane          = PaneEditor
-                        , lastError           = Nothing
+                    let (nextMode, nextSplitSuppressed, nextSearch) = resolveForFormat doc.format
+                    in  clearAutoDismissNotice $ clearDirtyFlags state
+                        { openingDocumentId       = Nothing
+                        , autoOpeningDraftId      = Nothing
+                        , openingHistoryMode      = Nothing
+                        , openingFromDeepLink     = False
+                        , selectedDocument        = Just doc
+                        , recentDocIds            = nextRecent
+                        , draft                   = draftFromDocument doc
+                        , draftSyncState          = DraftSyncIdle
+                        , restoredDraftDocId      = Nothing
+                        , staleDraftPrompt        = Nothing
+                        , editorSyncVersion       = state.editorSyncVersion + 1
+                        , editorStats             = computeTextStats (toText doc.body)
+                        , editorViewMode          = nextMode
+                        , splitFallbackSuppressed = nextSplitSuppressed
+                        , searchPanel             = nextSearch
+                        , canUndo                 = False
+                        , canRedo                 = False
+                        , revisionHistory         = resetRevisionHistory state.revisionHistory
+                        , extensionsPanelOpen     = False
+                        , commandPaletteOpen      = False
+                        , commandPaletteQuery     = ""
+                        , paletteActiveIndex      = 0
+                        , exportModalOpen         = False
+                        , diffBeforeSave          = closeDiffBeforeSaveState state.diffBeforeSave
+                        , mobilePane              = PaneEditor
+                        , lastError               = Nothing
                         }
         Left err ->
             let wasAutoOpen :: Bool
@@ -1053,32 +1082,33 @@ applyDocumentCreated _ (Right doc) state =
                 then state.serverListOffset + 1
                 else state.serverListOffset
     in  invalidateOutlineCache $ clearDirtyFlags state
-            { documentSummaries  = sortDocumentSummaries state.filterState.sortOrder (summary : remaining)
-            , totalDocuments     = nextTotal
-            , serverListOffset   = nextServerOffset
-            , isCreatingDocument = False
-            , openingDocumentId  = Nothing
-            , autoOpeningDraftId = Nothing
-            , selectedDocument   = Just doc
-            , recentDocIds       = recordMruItem maxRecentDocuments doc.id state.recentDocIds
-            , draft              = draftFromDocument doc
-            , draftSyncState     = DraftSyncIdle
-            , restoredDraftDocId = Nothing
-            , staleDraftPrompt   = Nothing
-            , editorSyncVersion  = state.editorSyncVersion + 1
-            , editorStats        = computeTextStats (toText doc.body)
-            , editorViewMode     = ModeEdit
-            , canUndo             = False
-            , canRedo             = False
-            , revisionHistory     = resetRevisionHistory state.revisionHistory
-            , extensionsPanelOpen = False
-            , commandPaletteOpen  = False
-            , commandPaletteQuery = ""
-            , exportModalOpen     = False
-            , diffBeforeSave      = closeDiffBeforeSaveState state.diffBeforeSave
-            , mobilePane          = PaneEditor
-            , lastError          = Nothing
-            , statusNotice       = Nothing
+            { documentSummaries       = sortDocumentSummaries state.filterState.sortOrder (summary : remaining)
+            , totalDocuments          = nextTotal
+            , serverListOffset        = nextServerOffset
+            , isCreatingDocument      = False
+            , openingDocumentId       = Nothing
+            , autoOpeningDraftId      = Nothing
+            , selectedDocument        = Just doc
+            , recentDocIds            = recordMruItem maxRecentDocuments doc.id state.recentDocIds
+            , draft                   = draftFromDocument doc
+            , draftSyncState          = DraftSyncIdle
+            , restoredDraftDocId      = Nothing
+            , staleDraftPrompt        = Nothing
+            , editorSyncVersion       = state.editorSyncVersion + 1
+            , editorStats             = computeTextStats (toText doc.body)
+            , editorViewMode          = ModeEdit
+            , splitFallbackSuppressed = False
+            , canUndo                 = False
+            , canRedo                 = False
+            , revisionHistory         = resetRevisionHistory state.revisionHistory
+            , extensionsPanelOpen     = False
+            , commandPaletteOpen      = False
+            , commandPaletteQuery     = ""
+            , exportModalOpen         = False
+            , diffBeforeSave          = closeDiffBeforeSaveState state.diffBeforeSave
+            , mobilePane              = PaneEditor
+            , lastError               = Nothing
+            , statusNotice            = Nothing
             }
 applyDocumentCreated msgs (Left err) state =
     state
@@ -1664,8 +1694,9 @@ applyRevisionRestored msgs targetId result state
                     , staleDraftPrompt     = if isSameSelected then Nothing else state.staleDraftPrompt
                     , editorSyncVersion    = if isSameSelected then state.editorSyncVersion + 1 else state.editorSyncVersion
                     , editorStats          = if isSameSelected then computeTextStats (toText doc.body) else state.editorStats
-                    , editorViewMode       = if isSameSelected then normalizeViewMode doc.format state.editorViewMode else state.editorViewMode
-                    , canUndo              = not isSameSelected && state.canUndo
+                    , editorViewMode          = if isSameSelected then normalizeViewMode doc.format state.editorViewMode else state.editorViewMode
+                    , splitFallbackSuppressed = if isSameSelected then doc.format == FormatMarkdown && state.splitFallbackSuppressed else state.splitFallbackSuppressed
+                    , canUndo                 = not isSameSelected && state.canUndo
                     , canRedo              = not isSameSelected && state.canRedo
                     , revisionHistory      = nextRevisionHistory
                     , lastError            = Nothing
