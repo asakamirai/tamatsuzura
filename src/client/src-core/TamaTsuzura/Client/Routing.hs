@@ -2,6 +2,7 @@
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE StandaloneDeriving    #-}
 
 module TamaTsuzura.Client.Routing
     ( -- * アプリ内ルート表現と純粋パーサ・フォーマッタ
@@ -36,7 +37,7 @@ data AppRoute
       -- ^ アプリルート (文書未選択 / 一覧画面: @<base>/@)
     | RouteDocument !DocumentId
       -- ^ 個別文書ディープリンク (@<base>/documents/<docId>@)
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | ブラウザのパス文字列 (@window.location.pathname@) を解釈した結果。
 data RouteParseResult
@@ -44,7 +45,7 @@ data RouteParseResult
       -- ^ 正常なアプリ内ルート
     | InvalidDocumentRoute !Text
       -- ^ @<base>/documents/...@ 配下だが文書 ID が不正または余剰パスセグメントを含む
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | ブラウザの History API 更新モード。
 data HistoryMode
@@ -52,7 +53,7 @@ data HistoryMode
       -- ^ 通常の画面遷移としてブラウザ履歴を 1 件追加する (@history.pushState@)
     | HistoryReplace
       -- ^ 現在の履歴エントリを置換する (@history.replaceState@: ID 昇格・起動時自動復元・不正 URL 復帰等)
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | 同一オリジンの 'AppBasePath' と論理ルート 'AppRoute' から、
 -- History API へ渡す正規化済みパス文字列を生成する。
@@ -160,4 +161,11 @@ popStateSub toAction sink _getModel = do
     jsSubscribePopState cb
 #else
 popStateSub _toAction _sink _getModel = pure ()
+#endif
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
+#ifndef WASM
+deriving instance Show AppRoute
+deriving instance Show RouteParseResult
+deriving instance Show HistoryMode
 #endif

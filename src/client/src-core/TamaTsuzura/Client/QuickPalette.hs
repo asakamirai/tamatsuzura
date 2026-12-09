@@ -1,8 +1,10 @@
+{-# LANGUAGE CPP                   #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
 {-# LANGUAGE ScopedTypeVariables   #-}
+{-# LANGUAGE StandaloneDeriving    #-}
 {-# LANGUAGE TupleSections         #-}
 
 -- | 文書クイックスイッチャーおよび拡張コマンドパレットの純粋データモデル・
@@ -63,7 +65,7 @@ data PaletteMode
       -- ^ コマンドパレット (アプリ操作・同梱拡張コマンド・マクロ操作・個別マクロスロット)
     | PaletteModeQuickSwitcher
       -- ^ 文書クイックスイッチャー (タイトル・フォルダ・タグの複数語／ファジー検索＋MRU 切替)
-    deriving (Eq, Ord, Show, Enum, Bounded)
+    deriving (Eq, Ord, Enum, Bounded)
 
 -- | 拡張コマンドパレットの操作カテゴリ。
 data AppCommandCategory
@@ -79,7 +81,7 @@ data AppCommandCategory
       -- ^ 同梱 Haskell 拡張コマンド
     | PalCatMacro
       -- ^ キーボードマクロ基本操作・個別マクロスロット実行
-    deriving (Eq, Ord, Show, Enum, Bounded)
+    deriving (Eq, Ord, Enum, Bounded)
 
 -- | コマンドパレットから直接実行できるアプリ主要操作の型安全識別子。
 data AppCommandId
@@ -149,7 +151,7 @@ data AppCommandId
       -- ^ アカウント設定を開く
     | AppCmdOpenVersionInfo
       -- ^ バージョン情報を表示
-    deriving (Eq, Ord, Show, Enum, Bounded)
+    deriving (Eq, Ord, Enum, Bounded)
 
 -- | コマンドパレットから起動するマクロ基本操作 (4 種) の型安全識別子。
 data MacroBasicCommand
@@ -161,7 +163,7 @@ data MacroBasicCommand
       -- ^ マクロ回数指定／末尾まで再生モーダル
     | MacroBasicOpenManager
       -- ^ マクロ管理モーダル
-    deriving (Eq, Ord, Show, Enum, Bounded)
+    deriving (Eq, Ord, Enum, Bounded)
 
 -- | 'MacroBasicCommand' に対応する MRU 追跡用 'PaletteCommandKey' を返す。
 macroBasicCommandKey :: MacroBasicCommand -> PaletteCommandKey
@@ -186,7 +188,7 @@ data PaletteCommandKey
       -- ^ マクロ管理モーダル
     | PalKeyMacroRunSlot !MacroSlotId
       -- ^ 個別マクロスロットの直接 1 回再生
-    deriving (Eq, Ord, Show)
+    deriving (Eq, Ord)
 
 -- | クイックスイッチャーおよびコマンドパレットの共有 UI・MRU 状態。
 data PaletteUiState = PaletteUiState
@@ -202,7 +204,7 @@ data PaletteUiState = PaletteUiState
       -- ^ 最近開いた文書 ID リスト (先頭が最新、最大 'maxRecentDocuments' 件)
     , recentCmdKeys      :: ![PaletteCommandKey]
       -- ^ 最近実行したコマンドキーリスト (先頭が最新、最大 'maxRecentCommands' 件)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 文書 MRU リストの最大保持件数。
 maxRecentDocuments :: Int
@@ -233,7 +235,7 @@ data QuickDocCandidate = QuickDocCandidate
       -- ^ 最近開いた文書 (MRU) に含まれるか
     , isCached  :: !Bool
       -- ^ オフラインキャッシュ済みか
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | コマンドパレットの 1 候補データ (実行アクション型 @a@ でパラメータ化)。
 data QuickCommandCandidate a = QuickCommandCandidate
@@ -257,7 +259,7 @@ data QuickCommandCandidate a = QuickCommandCandidate
       -- ^ 最近使用したコマンド (MRU) に含まれるか
     , action       :: !a
       -- ^ 選択時に送出するアクション
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | クエリ文字列を小文字化し、半角空白および全角スペース (@'　'@) で複数語トークンへ分割する。
 tokenizePaletteQuery :: Text -> [Text]
@@ -573,3 +575,15 @@ moveActiveIndex :: Int -> Int -> Int -> Int
 moveActiveIndex count currentIdx delta
     | count <= 0 = 0
     | otherwise  = (clampActiveIndex count currentIdx + delta) `mod` count
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
+#ifndef WASM
+deriving instance Show PaletteMode
+deriving instance Show AppCommandCategory
+deriving instance Show AppCommandId
+deriving instance Show MacroBasicCommand
+deriving instance Show PaletteCommandKey
+deriving instance Show PaletteUiState
+deriving instance Show QuickDocCandidate
+deriving instance Show a => Show (QuickCommandCandidate a)
+#endif

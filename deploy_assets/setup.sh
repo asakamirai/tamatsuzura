@@ -377,6 +377,11 @@ LC_ALL=C grep -qE 'href="/styles(\.[0-9a-f]{12})?\.css"' "${web_src}/index.html"
   die "Client bundle ${web_src}/index.html is missing expected styles.css marker"
 LC_ALL=C grep -qE 'src="/index(\.[0-9a-f]{12})?\.js"' "${web_src}/index.html" ||
   die "Client bundle ${web_src}/index.html is missing expected index.js marker"
+if LC_ALL=C grep -qE 'rel="(module)?preload"' "${web_src}/index.html"; then
+  if LC_ALL=C grep -E 'rel="(module)?preload"' "${web_src}/index.html" | LC_ALL=C grep -qvE 'rel="(module)?preload" href="/[^/"]'; then
+    die "Client bundle ${web_src}/index.html contains a preload/modulepreload link without canonical 'rel=\"(module)?preload\" href=\"/...\"' form"
+  fi
+fi
 if [ -f "${web_src}/sw.js" ]; then
   grep -qF 'const DEPLOY_BASE_PATH = "";' "${web_src}/sw.js" ||
     die "Client bundle ${web_src}/sw.js is missing expected marker: const DEPLOY_BASE_PATH = \"\";"
@@ -544,6 +549,8 @@ else
   index_html_content="$(replace_all_literal "${index_html_content}" 'href="/icons/icon.svg"' "href=\"${PUBLIC_URL_PATH}/icons/icon.svg\"")"
   index_html_content="$(replace_all_literal "${index_html_content}" 'href="/icons/icon-192.png"' "href=\"${PUBLIC_URL_PATH}/icons/icon-192.png\"")"
   index_html_content="$(replace_all_literal "${index_html_content}" 'href="/styles.' "href=\"${PUBLIC_URL_PATH}/styles.")"
+  index_html_content="$(replace_all_literal "${index_html_content}" 'rel="preload" href="/' "rel=\"preload\" href=\"${PUBLIC_URL_PATH}/")"
+  index_html_content="$(replace_all_literal "${index_html_content}" 'rel="modulepreload" href="/' "rel=\"modulepreload\" href=\"${PUBLIC_URL_PATH}/")"
   index_html_content="$(replace_all_literal "${index_html_content}" 'src="/index.' "src=\"${PUBLIC_URL_PATH}/index.")"
   index_html_content="$(replace_all_literal "${index_html_content}" '<meta name="tamatsuzura-api-base" content="">' "<meta name=\"tamatsuzura-api-base\" content=\"${PUBLIC_URL_PATH}\">")"
   index_html_content="$(replace_all_literal "${index_html_content}" '<meta name="tamatsuzura-app-base" content="">' "<meta name=\"tamatsuzura-app-base\" content=\"${PUBLIC_URL_PATH:-/}\">")"

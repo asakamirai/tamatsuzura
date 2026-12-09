@@ -10,7 +10,7 @@ const REQUIRED_INDEX_MARKERS = [
   'href="/manifest.webmanifest"',
   'href="/icons/icon.svg"',
   'href="/icons/icon-192.png"',
-  'href="/styles.css"',
+  '<link rel="stylesheet" href="/styles.css">',
   'src="/index.js"',
   '<meta name="tamatsuzura-api-base" content="">',
   '<meta name="tamatsuzura-app-base" content="">',
@@ -70,6 +70,37 @@ export function sanitizeMetaAttr(val) {
     .replace(/"/g, "&quot;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
+}
+
+export function buildPreloadLinksHtml(
+  {
+    hashedWasm,
+    hashedIndexJs,
+    hashedBrowserBridge,
+    hashedZipWriter,
+    hashedWasiShim,
+    hashedJsffi,
+    hashedMessages,
+    hashedEditorBridge,
+  },
+  indent = "  "
+) {
+  // Keep canonical attribute order (rel="(module)?preload" href="/...") so deploy_assets/setup.sh
+  // can expand PUBLIC_URL_PATH cleanly in pure bash without Node.js on shared-hosting targets.
+  // crossorigin="anonymous" on as="fetch" matches fetch(url, { credentials: "same-origin" }).
+  const modulePreloads = [
+    hashedIndexJs,
+    hashedBrowserBridge,
+    hashedZipWriter,
+    hashedWasiShim,
+    hashedJsffi,
+    hashedMessages,
+    hashedEditorBridge,
+  ];
+  return [
+    `${indent}<link rel="preload" href="/${hashedWasm}" as="fetch" type="application/wasm" crossorigin="anonymous">`,
+    ...modulePreloads.map((asset) => `${indent}<link rel="modulepreload" href="/${asset}">`),
+  ].join("\n");
 }
 
 export function rewriteExactReplacements(source, replacements, label) {
@@ -408,16 +439,29 @@ export async function buildWebAssets({
       emittedBytes.set(iconRel, iconBuf);
     }
 
-    // 5. Render index.html with hashed CSS/JS paths and build metadata
+    // 5. Render index.html with hashed CSS/JS paths, preload/modulepreload hints, and build metadata
     const safeCommit = sanitizeMetaAttr(buildCommit) || "unknown";
     const safeCommitDate = sanitizeMetaAttr(buildCommitDate);
     const safeBuiltAt =
       sanitizeMetaAttr(buildBuiltAt) || new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+    const preloadLinksHtml = buildPreloadLinksHtml({
+      hashedWasm,
+      hashedIndexJs,
+      hashedBrowserBridge,
+      hashedZipWriter,
+      hashedWasiShim,
+      hashedJsffi,
+      hashedMessages,
+      hashedEditorBridge,
+    });
 
     const indexWithMeta = rewriteExactReplacements(
       rawIndexHtml,
       [
-        ['href="/styles.css"', `href="/${hashedStyles}"`],
+        [
+          '<link rel="stylesheet" href="/styles.css">',
+          `<link rel="stylesheet" href="/${hashedStyles}">\n${preloadLinksHtml}`,
+        ],
         ['src="/index.js"', `src="/${hashedIndexJs}"`],
         [
           '<meta name="tamatsuzura-client-commit" content="">',

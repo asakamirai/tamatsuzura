@@ -1,7 +1,9 @@
+{-# LANGUAGE CPP                   #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE StandaloneDeriving    #-}
 
 module TamaTsuzura.Client.BackupZip
     ( -- * 定数・フィルタ
@@ -107,7 +109,7 @@ data BackupRestoreConflictPolicy
       -- ^ 既存文書と重複していてもすべて新規文書として取り込む (既定・最も安全)
     | BackupConflictSkipDuplicate
       -- ^ 稼働中の既存文書と (タイトル, フォルダ, 形式) が一致するエントリをスキップする
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
 
 -- | 重複スキップ判定に用いる文書の一致キー。
 data BackupDuplicateKey = BackupDuplicateKey
@@ -117,7 +119,7 @@ data BackupDuplicateKey = BackupDuplicateKey
       -- ^ 所属フォルダ (ルート直下は 'Nothing')
     , format :: !DocumentFormat
       -- ^ 記法フォーマット
-    } deriving (Eq, Ord, Show)
+    } deriving (Eq, Ord)
 
 -- | バックアップ JSON から検証済みで抽出された 1 文書分の復元対象データ。
 data BackupDocumentEntry = BackupDocumentEntry
@@ -139,7 +141,7 @@ data BackupDocumentEntry = BackupDocumentEntry
       -- ^ 元の作成日時 (任意メタデータ)
     , updatedAt :: !(Maybe UTCTime)
       -- ^ 元の更新日時 (任意メタデータ)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | バックアップ配列内の個別文書エントリで発生した検証エラー種別。
 data BackupEntryError
@@ -151,7 +153,7 @@ data BackupEntryError
       -- ^ フィールドの型または書式が不正である (フィールド名, 詳細)
     | BackupEntryValidationFailed !ValidationError
       -- ^ 共通ドメイン検証 (タイトル長・本文 5 MiB 上限・フォルダ・タグ等) に違反した
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | バックアップ配列内で取り込めなかった個別エントリの診断情報。
 data BackupEntryIssue = BackupEntryIssue
@@ -161,7 +163,7 @@ data BackupEntryIssue = BackupEntryIssue
       -- ^ エラー表示用に抽出できた生タイトル文字列
     , reason     :: !BackupEntryError
       -- ^ 検証失敗理由
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | バックアップ JSON 全体の構文・スキーマ・上限検証で発生しうる致命エラー。
 data BackupParseError
@@ -179,7 +181,7 @@ data BackupParseError
       -- ^ @documents@ 配列に文書が 1 件も含まれていない
     | BackupTooManyDocuments !Int !Int
       -- ^ 文書件数が上限を超えている (実際件数, 上限件数)
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | JSON バックアップファイルの解析・個別検証結果。
 data ParsedBackupBundle = ParsedBackupBundle
@@ -193,7 +195,7 @@ data ParsedBackupBundle = ParsedBackupBundle
       -- ^ ドメイン検証を通過した復元候補一覧 (元の出現順を維持)
     , entryIssues  :: ![BackupEntryIssue]
       -- ^ 個別検証で除外されたエントリのエラー一覧 (元の出現順を維持)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 衝突ポリシー適用後のバックアップ復元実行計画。
 data BackupRestorePlan = BackupRestorePlan
@@ -203,7 +205,7 @@ data BackupRestorePlan = BackupRestorePlan
       -- ^ 既存文書との重複によりスキップされる件数
     , invalidEntries  :: ![BackupEntryIssue]
       -- ^ 事前検証で除外されたエントリ一覧
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 稼働中の既存文書サマリから重複判定キーを構築する。
 backupDuplicateKeyFromSummary :: DocumentSummary -> BackupDuplicateKey
@@ -456,7 +458,7 @@ data ZipExportScope
       -- ^ 稼働中のすべての文書を対象とする
     | ZipScopeCurrentFilter
       -- ^ 現在の検索・フォルダ・タグ絞り込みに一致する文書のみを対象とする
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
 
 -- | ZIP アーカイブへ書き込む 1 文書分のエントリ仕様。
 data ZipEntrySpec = ZipEntrySpec
@@ -466,7 +468,7 @@ data ZipEntrySpec = ZipEntrySpec
       -- ^ YAML Frontmatter 付きの UTF-8 本文テキスト
     , modifiedAt :: !UTCTime
       -- ^ ZIP エントリへ記録する最終更新日時 (UTC)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | フォルダ階層 ZIP 一括エクスポート用の日付付きファイル名を生成する。
 buildZipExportFileName :: UTCTime -> Text
@@ -713,3 +715,17 @@ prepareZipEntry usedLowerPaths doc =
             , modifiedAt = doc.updatedAt
             }
     in  (spec, nextUsed)
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
+#ifndef WASM
+deriving instance Show BackupRestoreConflictPolicy
+deriving instance Show BackupDuplicateKey
+deriving instance Show BackupDocumentEntry
+deriving instance Show BackupEntryError
+deriving instance Show BackupEntryIssue
+deriving instance Show BackupParseError
+deriving instance Show ParsedBackupBundle
+deriving instance Show BackupRestorePlan
+deriving instance Show ZipExportScope
+deriving instance Show ZipEntrySpec
+#endif

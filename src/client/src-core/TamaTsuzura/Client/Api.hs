@@ -1,8 +1,10 @@
+{-# LANGUAGE CPP                        #-}
 {-# LANGUAGE DuplicateRecordFields      #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE NoFieldSelectors           #-}
 {-# LANGUAGE OverloadedRecordDot        #-}
 {-# LANGUAGE OverloadedStrings          #-}
+{-# LANGUAGE StandaloneDeriving         #-}
 
 module TamaTsuzura.Client.Api
     ( -- * ベース URL・アプリベースパス・HTTP トランスポート抽象
@@ -325,7 +327,7 @@ data HttpRequest = HttpRequest
       -- ^ HTTP リクエストヘッダ一覧
     , body    :: !(Maybe ByteString)
       -- ^ UTF-8 エンコード済みリクエストボディ (GET / DELETE 等では 'Nothing')
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | トランスポート層から返却される生 HTTP レスポンス。
 data HttpResponse = HttpResponse
@@ -335,7 +337,7 @@ data HttpResponse = HttpResponse
       -- ^ 生レスポンスボディ (UTF-8)
     , authUserId :: !(Maybe Text)
       -- ^ サーバが返却した @X-TamaTsuzura-User-Id@ ヘッダ値 (未付与時は 'Nothing')
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | @X-TamaTsuzura-User-Id@ ヘッダなしの標準 'HttpResponse' を構築する。
 mkHttpResponse :: Int -> ByteString -> HttpResponse
@@ -1170,3 +1172,9 @@ withCsrfHeader csrf baseHeaders =
 
 encodeJsonBody :: ToJSON a => a -> ByteString
 encodeJsonBody = LazyBS.toStrict . Aeson.encode
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
+#ifndef WASM
+deriving instance Show HttpRequest
+deriving instance Show HttpResponse
+#endif

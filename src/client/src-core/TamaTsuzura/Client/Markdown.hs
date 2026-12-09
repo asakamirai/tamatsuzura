@@ -1,9 +1,11 @@
+{-# LANGUAGE CPP                        #-}
 {-# LANGUAGE DuplicateRecordFields      #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE NoFieldSelectors           #-}
 {-# LANGUAGE OverloadedRecordDot        #-}
 {-# LANGUAGE OverloadedStrings          #-}
 {-# LANGUAGE ScopedTypeVariables        #-}
+{-# LANGUAGE StandaloneDeriving         #-}
 
 module TamaTsuzura.Client.Markdown
     ( -- * 安全な URL 型
@@ -143,7 +145,7 @@ data TableAlign
       -- ^ 中央揃え (@:---:@)
     | AlignRight
       -- ^ 右揃え (@---:@)
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | リストの 1 項目 (タスクリストのチェック状態とネストされた子ブロックを含む)。
 data ListItem = ListItem
@@ -153,7 +155,7 @@ data ListItem = ListItem
       -- ^ 項目のインライン内容
     , children    :: ![MarkdownBlock]
       -- ^ インデントされた子リスト等のネストブロック一覧
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | Markdown インライン要素の AST。
 data MarkdownInline
@@ -179,7 +181,7 @@ data MarkdownInline
       -- ^ 段落内の通常改行
     | InlineHardBreak
       -- ^ 末尾 2 スペースによる強制改行
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | Markdown ブロック要素の AST。
 data MarkdownBlock
@@ -199,7 +201,7 @@ data MarkdownBlock
       -- ^ GFM テーブル (列揃え, ヘッダセル一覧, ボディ行一覧)
     | MdThematicBreak
       -- ^ 水平区切り線
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | ソース行番号範囲（1 始まり、閉区間 @[startLine, endLine]@）付きの Markdown ブロック AST。
 -- M47 のライブアウトラインおよび M48 のエディタ↔プレビュー双方向スクロール同期で共通利用する。
@@ -210,7 +212,7 @@ data LocatedMarkdownBlock = LocatedMarkdownBlock
       -- ^ ブロック終了行番号 (1 始まり、startLine 以上)
     , block     :: !MarkdownBlock
       -- ^ パース済みブロック AST
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | ライブアウトラインパネル向けの Markdown 見出しエントリ。
 data OutlineHeading = OutlineHeading
@@ -222,7 +224,7 @@ data OutlineHeading = OutlineHeading
       -- ^ プレビュー DOM の見出し @id@ (@tt-md-h-...@) と完全一致するアンカー ID
     , sourceLine :: !Int
       -- ^ ソース行番号 (1 始まり)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | Markdown テキストをブロック AST リストへ純粋にパースする。
 -- 日常執筆で利用頻度の高い CommonMark / GFM 実用サブセットを網羅し、
@@ -1043,7 +1045,7 @@ parseTableCells colCount line =
 data ListKind
     = ListUnordered
     | ListOrdered !Int
-    deriving (Eq, Show)
+    deriving (Eq)
 
 data ParsedListLine = ParsedListLine
     { indentWidth :: !Int
@@ -2467,7 +2469,7 @@ data HtmlBoutenStyle
       -- ^ 傍点 CSS 非対応ビューア向けに 1 文字ずつ @<ruby>字<rp>（</rp><rt>・</rt><rp>）</rp></ruby>@ で描画
     | HtmlBoutenStrip
       -- ^ 傍点装飾を除去し本文テキストのみ描画
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
 
 -- | スタンドアロン HTML 出力時の書字方向レイアウト。
 data HtmlWritingDirection
@@ -2475,7 +2477,7 @@ data HtmlWritingDirection
       -- ^ 横書きレイアウト (既定)
     | HtmlWritingVertical
       -- ^ 縦書きレイアウト (@writing-mode: vertical-rl@・縦中横対応・日本語文芸向け)
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
 
 -- | 縦書き組版向けに、テキスト中の独立した 2 桁半角数字 (@00@〜@99@) および
 -- 2 文字の感嘆符／疑問符 (@!!@, @!?, @?!@, @??@) を縦中横トークン (@True@) として O(n) 分割する。
@@ -3133,3 +3135,15 @@ renderBlocksAsNovelPlainText rubyStyle boutenMode blocks =
                 InlineHardBreak ->
                     ("\n" : acc, Just '\n', False)
         in  goInlines rest nextSt
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
+#ifndef WASM
+deriving instance Show TableAlign
+deriving instance Show ListItem
+deriving instance Show MarkdownInline
+deriving instance Show MarkdownBlock
+deriving instance Show LocatedMarkdownBlock
+deriving instance Show OutlineHeading
+deriving instance Show HtmlBoutenStyle
+deriving instance Show HtmlWritingDirection
+#endif

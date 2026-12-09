@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import zlib from "node:zlib";
 
 import {
+  buildPreloadLinksHtml,
   buildWebAssets,
   hashedAssetName,
   isCompressibleAsset,
@@ -124,11 +125,11 @@ describe("M55 build-assets pipeline helpers", () => {
       await fs.writeFile(
         path.join(webSrcDir, "index.js"),
         [
-          'import "./editor-bridge.js";',
           'import "./browser-bridge.js";',
           'import { BrowserWasiShim } from "./wasi-shim.js";',
           'import ghcWasmJsffi from "./ghc_wasm_jsffi.js";',
           'import { getBootMessages } from "./messages.js";',
+          'export const loadEditor = () => import("./editor-bridge.js");',
           'export const url = "./tamatsuzura-client.wasm";',
           "export const used = [BrowserWasiShim, ghcWasmJsffi, getBootMessages];",
         ].join("\n")
@@ -225,15 +226,49 @@ describe("M55 build-assets pipeline helpers", () => {
       await fs.access(path.join(distDir, `${hashedStyles}.br`));
       await fs.access(path.join(distDir, `${hashedStyles}.gz`));
 
-      // index.html and sw.js are NOT pre-compressed and preserve setup.sh markers
+      // index.html and sw.js are NOT pre-compressed and preserve setup.sh markers + M64 preload/modulepreload hints
       await assert.rejects(() => fs.access(path.join(distDir, "index.html.br")));
       await assert.rejects(() => fs.access(path.join(distDir, "sw.js.br")));
       const builtHtml = await fs.readFile(path.join(distDir, "index.html"), "utf8");
       assert.ok(builtHtml.includes(`href="/${hashedStyles}"`));
       assert.ok(builtHtml.includes(`src="/${hashedIndex}"`));
+      assert.ok(
+        builtHtml.includes(
+          `<link rel="preload" href="/${hashedWasm}" as="fetch" type="application/wasm" crossorigin="anonymous">`
+        ),
+        "index.html must preload hashed Wasm with crossorigin=anonymous matching fetch credentials"
+      );
+      for (const logicalModule of [
+        "index.js",
+        "browser-bridge.js",
+        "zip-writer.js",
+        "wasi-shim.js",
+        "ghc_wasm_jsffi.js",
+        "messages.js",
+        "editor-bridge.js",
+      ]) {
+        const hashedMod = res.assetMap[logicalModule];
+        assert.ok(
+          builtHtml.includes(`<link rel="modulepreload" href="/${hashedMod}">`),
+          `index.html must include modulepreload for ${logicalModule} (${hashedMod})`
+        );
+      }
       assert.ok(builtHtml.includes('<meta name="tamatsuzura-api-base" content="">'));
       assert.ok(builtHtml.includes('<meta name="tamatsuzura-deployed-at" content="">'));
       assert.ok(builtHtml.includes(`<meta name="tamatsuzura-cache-version" content="${res.version}">`));
+
+      // Verify buildPreloadLinksHtml helper produces canonical attribute order for setup.sh
+      const preloadSnippet = buildPreloadLinksHtml({
+        hashedWasm,
+        hashedIndexJs: hashedIndex,
+        hashedBrowserBridge: hashedBridge,
+        hashedZipWriter: hashedZip,
+        hashedWasiShim: res.assetMap["wasi-shim.js"],
+        hashedJsffi: res.assetMap["ghc_wasm_jsffi.js"],
+        hashedMessages: res.assetMap["messages.js"],
+        hashedEditorBridge: res.assetMap["editor-bridge.js"],
+      });
+      assert.equal(preloadSnippet.split("\n").length, 8);
 
       const builtSw = await fs.readFile(path.join(distDir, "sw.js"), "utf8");
       assert.ok(builtSw.includes(`const CACHE_VERSION = "${res.version}";`));
@@ -242,12 +277,13 @@ describe("M55 build-assets pipeline helpers", () => {
       assert.ok(builtSw.includes(`./${hashedWasm}`));
       assert.ok(builtSw.includes(`./${hashedIndex}`));
 
-      // Rewritten imports inside browser-bridge and index.js
+      // Rewritten imports inside browser-bridge and index.js (including dynamic import for editor-bridge)
       const builtBridge = await fs.readFile(path.join(distDir, hashedBridge), "utf8");
       assert.ok(builtBridge.includes(`./${hashedZip}`));
       const builtIndex = await fs.readFile(path.join(distDir, hashedIndex), "utf8");
       assert.ok(builtIndex.includes(`./${hashedBridge}`));
       assert.ok(builtIndex.includes(`./${hashedWasm}`));
+      assert.ok(builtIndex.includes(`import("./${res.assetMap["editor-bridge.js"]}")`));
 
       // Determinism: running twice with identical inputs yields identical hashes & bytes
       const firstIndexBytes = await fs.readFile(path.join(distDir, hashedIndex));

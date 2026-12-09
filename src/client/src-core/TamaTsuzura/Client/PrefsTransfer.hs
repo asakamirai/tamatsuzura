@@ -1,7 +1,9 @@
+{-# LANGUAGE CPP                   #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE StandaloneDeriving    #-}
 
 -- | キーボードマクロおよびカスタムショートカット定義の JSON ファイルエクスポート・インポート用
 -- 純粋コーデック・検証・マージロジック (M54 Phase 3)。
@@ -109,7 +111,7 @@ data PrefsTransferError
       -- ^ 取り込み可能な有効エントリが 0 件 (対象種別 @kind@)
     | PrefsTransferInvalidPayload !Text
       -- ^ 必須フィールド欠落・型不正・上限超過などのペイロード構造エラー
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | マクロ定義 JSON の厳格検証・サニタイズ済み解析結果。
 data MacroImportResult = MacroImportResult
@@ -121,7 +123,7 @@ data MacroImportResult = MacroImportResult
       -- ^ 書式不正・空ステップ・ファイル内重複 ID・最大スロット上限超過で除外されたスロット件数
     , skippedStepCount  :: !Int
       -- ^ 有効スロット内で非対応コマンドやステップ上限超過により除外されたステップ件数
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | カスタムショートカット定義 JSON の厳格検証・サニタイズ済み解析結果。
 data ShortcutImportResult = ShortcutImportResult
@@ -133,7 +135,7 @@ data ShortcutImportResult = ShortcutImportResult
       -- ^ 指定通りに有効適用されたカスタムエントリ数
     , skippedCount      :: !Int
       -- ^ 未知ターゲット・不正キー・予約キー・競合フォールバック等で除外されたエントリ数
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | マクロ定義 JSON のエクスポートファイル名 (@tamatsuzura-macros-YYYYMMDD-HHMMSS.json@) を生成する。
 buildMacrosExportFileName :: UTCTime -> Text
@@ -501,3 +503,10 @@ parseOptionalField key obj = case KeyMap.lookup key obj of
     Just val        -> case AesonTypes.parseEither parseJSON val of
         Left _  -> Left (PrefsTransferInvalidPayload ("Invalid optional field: " <> AesonKey.toText key))
         Right x -> Right (Just x)
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
+#ifndef WASM
+deriving instance Show PrefsTransferError
+deriving instance Show MacroImportResult
+deriving instance Show ShortcutImportResult
+#endif

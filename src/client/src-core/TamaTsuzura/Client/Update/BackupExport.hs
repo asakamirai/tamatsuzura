@@ -256,7 +256,7 @@ handleRequestBulkExport env = do
                 , statusNotice       = Nothing
                 }
             withAuthedApi env (\ api -> BulkExportPageLoaded seqNo nextExportSeq [] <$> listDocuments api firstQuery)
-        _ | isJust (currentUserId st) -> do
+        _ | Just uid <- currentUserId st -> do
             let seqNo :: Int
                 seqNo = st.authSessionSeq
 
@@ -269,7 +269,7 @@ handleRequestBulkExport env = do
                 , lastError          = Nothing
                 , statusNotice       = Nothing
                 }
-            io (OfflineBulkExportLoaded seqNo nextExportSeq <$> env.offlineStore.listCachedDocumentSummaries)
+            io (OfflineBulkExportLoaded seqNo nextExportSeq <$> env.offlineStore.listCachedDocumentSummaries uid)
         _ -> pure ()
 
 -- | 'OfflineBulkExportLoaded' アクションを処理する: オフライン一括エクスポート用のキャッシュサマリ一覧読込結果 (認証世代, 出力世代, 結果)
@@ -666,7 +666,7 @@ handleRequestZipExport env = do
                     , statusNotice = Nothing
                     }
                 io $ do
-                    eStored <- env.offlineStore.listCachedDocumentSummaries
+                    eStored <- env.offlineStore.listCachedDocumentSummaries uid
                     mBodyIds <- if effectiveScope == ZipScopeCurrentFilter && not (Txt.null trimmedQuery)
                         then do
                             eBody <- env.offlineStore.searchCachedDocumentIds uid trimmedQuery
@@ -2439,8 +2439,16 @@ refreshBackupRestoreExistingSummaries env seqNo = do
                     , offset = defaultListOffsetValue
                     }
             in  withAuthedApi env (\ api -> BackupRestoreExistingPageLoaded seqNo nextExistingSeq [] <$> listDocuments api firstQuery)
-        _ ->
-            io (BackupRestoreExistingOfflineLoaded seqNo nextExistingSeq <$> env.offlineStore.listCachedDocumentSummaries)
+        _ -> case currentUserId st of
+            Just uid ->
+                io (BackupRestoreExistingOfflineLoaded seqNo nextExistingSeq <$> env.offlineStore.listCachedDocumentSummaries uid)
+            Nothing ->
+                modify $ \ s -> s
+                    { backupZip = s.backupZip
+                        { existingSummaries = Just st.documentSummaries
+                        , isLoadingExisting = False
+                        }
+                    }
 
 formatBackupRestoreQuotaDetail :: ApiClientError -> Maybe Text
 formatBackupRestoreQuotaDetail (ClientApiError _ apiErr)

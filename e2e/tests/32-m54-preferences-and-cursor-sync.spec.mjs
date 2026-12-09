@@ -14,6 +14,7 @@ import {
 const ALL_USER_STORES = [
   'drafts',
   'cached_docs',
+  'cached_doc_bodies',
   'pending_saves',
   'sync_conflicts',
   'doc_cursor_positions',

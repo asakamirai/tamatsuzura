@@ -5278,8 +5278,8 @@ spec = do
                     { offlineStore = noopOfflineStore
                         { loadCachedAuthProfile       = pure (Right (Just cachedProfile))
                         , deleteCachedAuthProfile     = writeIORef authClearedRef True
-                        , listCachedDocuments         = pure (Right [cachedDoc])
-                        , listCachedDocumentSummaries = pure (Right [toCachedDocumentSummary cachedDoc])
+                        , listCachedDocuments         = \ _ -> pure (Right [cachedDoc])
+                        , listCachedDocumentSummaries = \ _ -> pure (Right [toCachedDocumentSummary cachedDoc])
                         , getCachedDocument           = \ _ did -> pure (Right (if did == cachedDoc.document.id then Just cachedDoc else Nothing))
                         , isBrowserOnline             = readIORef onlineRef
                         }
@@ -5440,8 +5440,8 @@ spec = do
                 envOff = envOffBase
                     { offlineStore = noopOfflineStore
                         { loadCachedAuthProfile       = pure (Right (Just cachedAlice))
-                        , listCachedDocuments         = pure (Right [cachedDoc])
-                        , listCachedDocumentSummaries = pure (Right [toCachedDocumentSummary cachedDoc])
+                        , listCachedDocuments         = \ _ -> pure (Right [cachedDoc])
+                        , listCachedDocumentSummaries = \ _ -> pure (Right [toCachedDocumentSummary cachedDoc])
                         , getCachedDocument           = \ _ did -> pure (Right (if did == cachedDoc.document.id then Just cachedDoc else Nothing))
                         , isBrowserOnline             = pure False
                         }
@@ -6944,8 +6944,8 @@ spec = do
             let env :: ClientEnv
                 env = baseEnv
                     { offlineStore = baseEnv.offlineStore
-                        { listCachedDocumentSummaries = pure (Right [toCachedDocumentSummary cAuth1])
-                        , listCachedDocuments = pure (Right [cAuth1, CachedDocument authUid (withDocDeletedAt (Just sampleUtcTime) doc2) t2])
+                        { listCachedDocumentSummaries = \ _ -> pure (Right [toCachedDocumentSummary cAuth1])
+                        , listCachedDocuments = \ _ -> pure (Right [cAuth1, CachedDocument authUid (withDocDeletedAt (Just sampleUtcTime) doc2) t2])
                         , getCachedDocument = \ _ did -> do
                             modifyIORef' fetchedIdsRef (\ xs -> xs <> [did])
                             pure (Right (if did == doc1.id then Just cAuth1 else Nothing))
@@ -7020,7 +7020,7 @@ spec = do
 
             let envBulkFail :: ClientEnv
                 envBulkFail = env
-                    { offlineStore = env.offlineStore { listCachedDocumentSummaries = pure (Left "idb unavailable") }
+                    { offlineStore = env.offlineStore { listCachedDocumentSummaries = \ _ -> pure (Left "idb unavailable") }
                     }
             (sBulkErr, _) <- runActionQueue envBulkFail [RequestBulkExport] sLoadedSum
             sBulkErr.lastError `shouldSatisfy` maybe False (Txt.isInfixOf "idb unavailable")
@@ -9993,7 +9993,7 @@ spec = do
                 offlineStoreWithDocs = noopOfflineStore
                     { isBrowserOnline      = pure False
                     , loadCachedAuthProfile = pure (Right (Just (CachedAuthProfile aliceSession.user sampleUtcTime Nothing)))
-                    , listCachedDocumentSummaries = pure (Right
+                    , listCachedDocumentSummaries = \ _ -> pure (Right
                         [ CachedDocumentSummary aliceSession.user.id (toDocumentSummary aliceDoc) sampleUtcTime
                         , CachedDocumentSummary bobSession.user.id (toDocumentSummary bobDoc) sampleUtcTime
                         ])
@@ -10193,7 +10193,7 @@ spec = do
             writeIORef navLogRef []
             let envDraftErr :: ClientEnv
                 envDraftErr = (mkEnv "/documents/doc-b")
-                    { draftStorage = baseEnv.draftStorage { listStoredDrafts = pure (Left "idb failed") }
+                    { draftStorage = baseEnv.draftStorage { listStoredDrafts = \ _ -> pure (Left "idb failed") }
                     }
             (stDraftErr, _) <- runActionQueue envDraftErr [Initialize] (initialClientState bundledExtensions)
             fmap (.id) stDraftErr.selectedDocument `shouldBe` Just docB.id
@@ -18201,7 +18201,7 @@ spec = do
             writeIORef zipEntriesRef []
             let offlineStoreMock :: OfflineStore
                 offlineStoreMock = noopOfflineStore
-                    { listCachedDocumentSummaries = pure (Right [CachedDocumentSummary uid (toDocumentSummary doc1) sampleUtcTime])
+                    { listCachedDocumentSummaries = \ _ -> pure (Right [CachedDocumentSummary uid (toDocumentSummary doc1) sampleUtcTime])
                     , getCachedDocument           = \ _ did ->
                         if did == doc1.id then pure (Right (Just (CachedDocument uid doc1 sampleUtcTime))) else pure (Right Nothing)
                     , putCachedDocument           = \ cd -> modifyIORef' savedCachedRef (<> [cd]) >> pure (Right ())
@@ -18513,7 +18513,7 @@ spec = do
             deletedCachedRef <- newIORef ([] :: [(UserId, DocumentId)])
             let offlineMock :: OfflineStore
                 offlineMock = noopOfflineStore
-                    { listCachedDocumentSummaries = pure (Right [CachedDocumentSummary uid (toDocumentSummary docBodyOnlyFull) sampleUtcTime])
+                    { listCachedDocumentSummaries = \ _ -> pure (Right [CachedDocumentSummary uid (toDocumentSummary docBodyOnlyFull) sampleUtcTime])
                     , searchCachedDocumentIds     = \ _ q ->
                         if q == "特別キーワード" then pure (Right [docBodyOnlyFull.id]) else pure (Right [])
                     , getCachedDocument           = \ _ did ->
@@ -23047,7 +23047,7 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
             , saveDraftImmediately  = \ sd -> modifyIORef' savedDraftsRef (\ xs -> xs <> [sd])
             , setActiveDraftContext = \ _ -> pure ()
             , deleteStoredDraft     = \ _ did -> modifyIORef' deletedIdsRef (\ xs -> xs <> [did])
-            , listStoredDrafts      = listDraftsIo
+            , listStoredDrafts      = const listDraftsIo
             }
 
         transfer :: FileTransferClient

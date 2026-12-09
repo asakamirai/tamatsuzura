@@ -3,6 +3,7 @@
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE StandaloneDeriving    #-}
 
 module TamaTsuzura.Client.FileTransfer
     ( -- * エクスポート・インポート型
@@ -108,7 +109,7 @@ data ExportSpec = ExportSpec
       -- ^ Blob 生成時の MIME タイプ
     , content  :: !Text
       -- ^ UTF-8 本文テキスト
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 形式変換エクスポートの出力先ターゲット種別。
 data ExportTarget
@@ -124,7 +125,7 @@ data ExportTarget
       -- ^ 青空文庫向けテキスト (@.txt@、既定で青空傍点注記)
     | ExportPlainNoBouten
       -- ^ 傍点記法非対応サイト向け汎用テキスト (@.txt@、既定で傍点除去)
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
 
 -- | 外部小説サイト向けテキスト出力時の傍点変換オプション。
 data ExportBoutenOption
@@ -138,7 +139,7 @@ data ExportBoutenOption
       -- ^ 青空文庫注記 (@強調［＃「強調」に傍点］@) へ変換
     | ExportBoutenStrip
       -- ^ 傍点記法を除去して本文のみ出力 (傍点非対応サイト向け)
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
 
 -- | 形式変換エクスポートの選択オプション一式。
 data ExportConversionOptions = ExportConversionOptions
@@ -152,7 +153,7 @@ data ExportConversionOptions = ExportConversionOptions
       -- ^ HTML 出力時の書字方向レイアウト (横書き / 縦書き)
     , stripMarkdown        :: !Bool
       -- ^ 外部テキスト出力時に Markdown 装飾記号を除去するか ('FormatMarkdown' 時のみ有効)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 形式変換エクスポートの既定オプション (HTML スタンドアロン出力・既定傍点・横書き・装飾保持)。
 defaultExportConversionOptions :: ExportConversionOptions
@@ -170,7 +171,7 @@ data ImportedFile = ImportedFile
       -- ^ 元のファイル名
     , content  :: !Text
       -- ^ UTF-8 デコード済みのファイル内容
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | ファイルインポート処理で発生しうる失敗理由。
 data FileImportError
@@ -184,7 +185,7 @@ data FileImportError
       -- ^ ブラウザ側のファイル読み込みエラー
     | ImportFileErrorWithName !Text !FileImportError
       -- ^ 失敗対象ファイル名を付与したインポートエラー (ファイル名, 基底エラー)
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | 非空のファイル名が存在する場合、'FileImportError' にファイル名コンテキストを付与する。
 -- 既に 'ImportFileErrorWithName' でラップされている場合やファイル名が空白のみの場合はそのまま返す。
@@ -213,7 +214,7 @@ data FilePickResult
       -- ^ ユーザーがファイル選択をキャンセルした
     | FilePickError !FileImportError
       -- ^ 読み込みまたは事前検証でエラーが発生した
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | 差し替え可能なローカルファイル入出力クライアント抽象。
 data FileTransferClient = FileTransferClient
@@ -548,7 +549,7 @@ prepareImportedDocumentRequest imported mFolder tags = do
 data ExportJsPayload = ExportJsPayload
     { ok     :: !Bool
     , errMsg :: !(Maybe Text)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance FromJSON ExportJsPayload where
     parseJSON = Aeson.withObject "ExportJsPayload" $ \ obj ->
@@ -722,7 +723,7 @@ data BulkBeginJsPayload = BulkBeginJsPayload
     { ok     :: !Bool
     , handle :: !(Maybe Int)
     , errMsg :: !(Maybe Text)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance FromJSON BulkBeginJsPayload where
     parseJSON = Aeson.withObject "BulkBeginJsPayload" $ \ obj ->
@@ -912,4 +913,15 @@ copyTextBrowser txt = do
 #else
 copyTextBrowser _txt =
     pure (Left "Browser clipboard copy is only available in the WebAssembly runtime")
+#endif
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
+#ifndef WASM
+deriving instance Show ExportSpec
+deriving instance Show ExportTarget
+deriving instance Show ExportBoutenOption
+deriving instance Show ExportConversionOptions
+deriving instance Show ImportedFile
+deriving instance Show FileImportError
+deriving instance Show FilePickResult
 #endif

@@ -180,10 +180,10 @@ loadOfflineWorkspace env = do
             authSeq = st.authSessionSeq
         modify (\ s -> s { offlineStoreLoading = True, draftsLoading = True, cursorPositionsLoading = True, docViewModesLoading = True, prefsLocalLoading = True })
         io $ do
-            eSummaries <- env.offlineStore.listCachedDocumentSummaries
-            ePending   <- env.offlineStore.listPendingSaves
-            OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts
-        io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts)
+            eSummaries <- env.offlineStore.listCachedDocumentSummaries uid
+            ePending   <- env.offlineStore.listPendingSaves uid
+            OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts uid
+        io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts uid)
         io (CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
         io (DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
         io (UserExtensionPrefsLoaded authSeq st.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
@@ -492,12 +492,12 @@ loadAuthenticatedWorkspace env = do
             withAuthedApi env (\ api -> DocumentsLoaded authSeq nextListSeq <$> listDocuments api defaultDocumentListQuery)
             withAuthedApi env (\ api -> TagsLoaded authSeq st.filterState.status <$> listTagsWithStatus api st.filterState.status)
             withAuthedApi env (\ api -> FoldersLoaded authSeq st.filterState.status <$> listFoldersWithStatus api st.filterState.status)
-            io $ do
-                eSummaries <- env.offlineStore.listCachedDocumentSummaries
-                ePending   <- env.offlineStore.listPendingSaves
-                OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts
-            io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts)
             for_ (currentUserId st) $ \ uid -> do
+                io $ do
+                    eSummaries <- env.offlineStore.listCachedDocumentSummaries uid
+                    ePending   <- env.offlineStore.listPendingSaves uid
+                    OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts uid
+                io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts uid)
                 io (CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
                 io (DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
                 io (UserExtensionPrefsLoaded authSeq st.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)

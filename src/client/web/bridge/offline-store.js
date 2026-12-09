@@ -4,6 +4,7 @@ import {
   AUTH_PROFILE_KEY,
   AUTH_PROFILE_STORE,
   CACHED_DOCS_STORE,
+  CACHED_DOC_BODIES_STORE,
   CURSOR_POSITIONS_STORE,
   CURSOR_SAVE_DEBOUNCE_MS,
   DISPLAY_SETTINGS_STORAGE_KEY,
@@ -23,6 +24,9 @@ import {
   invalidateSharedDb,
   isNonEmptyString,
   openTamatsuzuraDb,
+  ownerDocKeyRange,
+  reconstructCachedDocument,
+  splitCachedDocumentRecord,
   toCachedDocSummary,
 } from "./db.js";
 import {
@@ -37,22 +41,6 @@ const SYNC_CHANNEL_NAME = "tamatsuzura-sync-v1";
 const SYNC_LOCK_STORAGE_PREFIX = "tamatsuzura_sync_lock_";
 const SYNC_LOCK_LEASE_MS = 30000;
 const SYNC_LOCK_HEARTBEAT_MS = Math.floor(SYNC_LOCK_LEASE_MS / 3);
-
-function ownerDocKeyRange(ownerId) {
-  if (
-    typeof ownerId === "string" &&
-    ownerId.length > 0 &&
-    typeof IDBKeyRange !== "undefined" &&
-    typeof IDBKeyRange.bound === "function"
-  ) {
-    // Composite keys are [ownerId, docId]. In IndexedDB key ordering
-    // (number < Date < string < binary < array), [ownerId, []] is strictly
-    // greater than every [ownerId, anyString] and strictly less than any
-    // [otherOwnerId, ...] for otherOwnerId > ownerId.
-    return IDBKeyRange.bound([ownerId, ""], [ownerId, []], false, true);
-  }
-  return undefined;
-}
 
 function generateTabId() {
   try {
@@ -721,13 +709,25 @@ class TamaTsuzuraOfflineStoreBridge {
     }
   }
 
-  async listStoreRecords(storeName) {
+  async listStoreRecords(storeName, ownerId) {
+    if (ownerId !== undefined && !isNonEmptyString(ownerId)) {
+      return JSON.stringify({ ok: true, items: [] });
+    }
     try {
       const db = await openTamatsuzuraDb();
+      const range = isNonEmptyString(ownerId) ? ownerDocKeyRange(ownerId) : undefined;
       const items = await new Promise((resolve, reject) => {
         const tx = db.transaction(storeName, "readonly");
-        const req = tx.objectStore(storeName).getAll();
-        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+        const store = tx.objectStore(storeName);
+        const req = range !== undefined ? store.getAll(range) : store.getAll();
+        req.onsuccess = () => {
+          const rows = Array.isArray(req.result) ? req.result : [];
+          resolve(
+            isNonEmptyString(ownerId)
+              ? rows.filter((item) => item && item.ownerId === ownerId)
+              : rows
+          );
+        };
         req.onerror = () => reject(req.error || new Error(`IndexedDB read failed (${storeName})`));
       });
       return JSON.stringify({ ok: true, items });
@@ -749,14 +749,22 @@ class TamaTsuzuraOfflineStoreBridge {
     if (!record || !isNonEmptyString(record.ownerId) || !isNonEmptyString(record.docId)) {
       return JSON.stringify({ ok: false, error: "Missing ownerId or docId for cached_docs" });
     }
-    const stored = { ...record, lastAccessedAt: new Date().toISOString() };
+    const { metaRecord, bodyRecord } = splitCachedDocumentRecord(record, new Date().toISOString());
+    if (!metaRecord || !bodyRecord) {
+      return JSON.stringify({ ok: false, error: "Missing document payload for cached_docs" });
+    }
     try {
       const db = await openTamatsuzuraDb();
       await new Promise((resolve, reject) => {
-        const tx = db.transaction([CACHED_DOCS_STORE, PENDING_SAVES_STORE], "readwrite");
-        const cacheStore = tx.objectStore(CACHED_DOCS_STORE);
+        const tx = db.transaction(
+          [CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE, PENDING_SAVES_STORE],
+          "readwrite"
+        );
+        const metaStore = tx.objectStore(CACHED_DOCS_STORE);
+        const bodyStore = tx.objectStore(CACHED_DOC_BODIES_STORE);
         const pendingStore = tx.objectStore(PENDING_SAVES_STORE);
-        cacheStore.put(stored);
+        metaStore.put(metaRecord);
+        bodyStore.put(bodyRecord);
 
         const pendingKeysReq = pendingStore.getAllKeys();
         pendingKeysReq.onsuccess = () => {
@@ -768,12 +776,14 @@ class TamaTsuzuraOfflineStoreBridge {
               }
             }
           }
-          protectedKeys.add(compositeDocKey(stored.ownerId, stored.docId));
+          protectedKeys.add(compositeDocKey(metaRecord.ownerId, metaRecord.docId));
 
           let totalCount = 0;
           let totalBytes = 0;
           const evictable = [];
-          const cursorReq = cacheStore.openCursor();
+          // Scan ONLY lightweight metadata in cached_docs (using precomputed bodyBytes)
+          // without deserializing multi-megabyte bodies from cached_doc_bodies.
+          const cursorReq = metaStore.openCursor();
           cursorReq.onsuccess = () => {
             const cursor = cursorReq.result;
             if (cursor) {
@@ -801,7 +811,8 @@ class TamaTsuzuraOfflineStoreBridge {
                 if (totalCount <= MAX_CACHED_DOCS_COUNT && totalBytes <= MAX_CACHED_DOCS_BYTES) {
                   break;
                 }
-                cacheStore.delete([victim.ownerId, victim.docId]);
+                metaStore.delete([victim.ownerId, victim.docId]);
+                bodyStore.delete([victim.ownerId, victim.docId]);
                 totalCount -= 1;
                 totalBytes -= victim.bytes;
               }
@@ -821,13 +832,31 @@ class TamaTsuzuraOfflineStoreBridge {
     }
   }
 
-  deleteCachedDocument(ownerId, docId) {
-    return this.deleteStoreRecord(CACHED_DOCS_STORE, ownerId, docId);
+  async deleteCachedDocument(ownerId, docId) {
+    if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
+      return JSON.stringify({ ok: true });
+    }
+    try {
+      const db = await openTamatsuzuraDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction([CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE], "readwrite");
+        tx.objectStore(CACHED_DOCS_STORE).delete([ownerId, docId]);
+        tx.objectStore(CACHED_DOC_BODIES_STORE).delete([ownerId, docId]);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error("IndexedDB delete failed (cached_docs)"));
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB delete aborted (cached_docs)"));
+      });
+      return JSON.stringify({ ok: true });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      console.error("[tamatsuzura] Failed to delete cached_docs:", err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
   }
 
-  // Stream through IndexedDB cached_docs via cursor and return only matching docIds so
-  // offline full-text search works beyond the 8-doc in-memory LRU limit without loading
-  // multi-megabyte bodies into 32-bit Wasm linear memory.
+  // Stream through IndexedDB cached_docs metadata (and cached_doc_bodies only for remaining
+  // unmatched docs) scoped to ownerId via IDBKeyRange so offline full-text search works beyond
+  // the 8-doc in-memory LRU limit without loading multi-megabyte bodies into 32-bit Wasm memory.
   async searchCachedDocumentIds(ownerId, rawQuery) {
     const needle = typeof rawQuery === "string" ? rawQuery.trim().toLowerCase() : "";
     if (!needle || typeof ownerId !== "string" || ownerId.length === 0) {
@@ -835,26 +864,60 @@ class TamaTsuzuraOfflineStoreBridge {
     }
     try {
       const db = await openTamatsuzuraDb();
+      const range = ownerDocKeyRange(ownerId);
       const matchedIds = await new Promise((resolve, reject) => {
-        const tx = db.transaction(CACHED_DOCS_STORE, "readonly");
-        const store = tx.objectStore(CACHED_DOCS_STORE);
-        const ids = [];
+        const tx = db.transaction([CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE], "readonly");
+        const metaStore = tx.objectStore(CACHED_DOCS_STORE);
+        const bodyStore = tx.objectStore(CACHED_DOC_BODIES_STORE);
+        const matched = new Set();
+        const unmatchedDocIds = new Set();
         tx.onerror = () =>
           reject(tx.error || new Error("IndexedDB transaction failed (cached_docs search)"));
         tx.onabort = () =>
           reject(tx.error || new Error("IndexedDB transaction aborted (cached_docs search)"));
-        const cursorReq = store.openCursor();
-        cursorReq.onsuccess = () => {
-          const cursor = cursorReq.result;
+        const metaCursorReq = range !== undefined ? metaStore.openCursor(range) : metaStore.openCursor();
+        metaCursorReq.onsuccess = () => {
+          const cursor = metaCursorReq.result;
           if (!cursor) {
-            resolve(ids);
+            if (unmatchedDocIds.size === 0) {
+              resolve(Array.from(matched));
+              return;
+            }
+            const bodyCursorReq =
+              range !== undefined ? bodyStore.openCursor(range) : bodyStore.openCursor();
+            bodyCursorReq.onsuccess = () => {
+              const bodyCursor = bodyCursorReq.result;
+              if (!bodyCursor) {
+                resolve(Array.from(matched));
+                return;
+              }
+              const bodyRec = bodyCursor.value;
+              if (
+                bodyRec &&
+                bodyRec.ownerId === ownerId &&
+                typeof bodyRec.docId === "string" &&
+                unmatchedDocIds.has(bodyRec.docId) &&
+                typeof bodyRec.body === "string" &&
+                bodyRec.body.toLowerCase().includes(needle)
+              ) {
+                matched.add(bodyRec.docId);
+              }
+              bodyCursor.continue();
+            };
+            bodyCursorReq.onerror = () =>
+              reject(bodyCursorReq.error || new Error("IndexedDB cursor search failed (cached_doc_bodies)"));
             return;
           }
           const item = cursor.value;
-          if (item && item.ownerId === ownerId && item.document && typeof item.docId === "string") {
-            const doc = item.document;
+          const doc =
+            item && item.summary && typeof item.summary === "object"
+              ? item.summary
+              : item && item.document && typeof item.document === "object"
+                ? item.document
+                : null;
+          if (item && item.ownerId === ownerId && doc && typeof item.docId === "string") {
             const title = typeof doc.title === "string" ? doc.title.toLowerCase() : "";
-            const body = typeof doc.body === "string" ? doc.body.toLowerCase() : "";
+            const inlineBody = typeof doc.body === "string" ? doc.body.toLowerCase() : "";
             const folder = typeof doc.folder === "string" ? doc.folder.toLowerCase() : "";
             const tags = Array.isArray(doc.tags) ? doc.tags : [];
             const tagMatched = tags.some(
@@ -862,17 +925,19 @@ class TamaTsuzuraOfflineStoreBridge {
             );
             if (
               title.includes(needle) ||
-              body.includes(needle) ||
+              inlineBody.includes(needle) ||
               folder.includes(needle) ||
               tagMatched
             ) {
-              ids.push(item.docId);
+              matched.add(item.docId);
+            } else if (!item.document) {
+              unmatchedDocIds.add(item.docId);
             }
           }
           cursor.continue();
         };
-        cursorReq.onerror = () =>
-          reject(cursorReq.error || new Error("IndexedDB cursor search failed (cached_docs)"));
+        metaCursorReq.onerror = () =>
+          reject(metaCursorReq.error || new Error("IndexedDB cursor search failed (cached_docs)"));
       });
       return JSON.stringify({ ok: true, items: matchedIds });
     } catch (err) {
@@ -881,27 +946,91 @@ class TamaTsuzuraOfflineStoreBridge {
     }
   }
 
-  listCachedDocuments() {
-    return this.listStoreRecords(CACHED_DOCS_STORE);
-  }
-
-  async listCachedDocumentSummaries() {
+  async listCachedDocuments(ownerId) {
+    if (ownerId !== undefined && !isNonEmptyString(ownerId)) {
+      return JSON.stringify({ ok: true, items: [] });
+    }
     try {
       const db = await openTamatsuzuraDb();
+      const range = isNonEmptyString(ownerId) ? ownerDocKeyRange(ownerId) : undefined;
+      const items = await new Promise((resolve, reject) => {
+        const tx = db.transaction([CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE], "readonly");
+        const metaStore = tx.objectStore(CACHED_DOCS_STORE);
+        const bodyStore = tx.objectStore(CACHED_DOC_BODIES_STORE);
+        const metaReq = range !== undefined ? metaStore.getAll(range) : metaStore.getAll();
+        const bodyReq = range !== undefined ? bodyStore.getAll(range) : bodyStore.getAll();
+        let metaRows = null;
+        let bodyRows = null;
+        const finishIfReady = () => {
+          if (metaRows === null || bodyRows === null) {
+            return;
+          }
+          const bodyMap = new Map();
+          for (const b of bodyRows) {
+            if (b && isNonEmptyString(b.ownerId) && isNonEmptyString(b.docId)) {
+              bodyMap.set(compositeDocKey(b.ownerId, b.docId), b);
+            }
+          }
+          const reconstructed = [];
+          for (const meta of metaRows) {
+            if (!meta || (isNonEmptyString(ownerId) && meta.ownerId !== ownerId)) {
+              continue;
+            }
+            const bodyRec =
+              isNonEmptyString(meta.ownerId) && isNonEmptyString(meta.docId)
+                ? bodyMap.get(compositeDocKey(meta.ownerId, meta.docId)) || null
+                : null;
+            const full = reconstructCachedDocument(meta, bodyRec);
+            if (full) {
+              reconstructed.push(full);
+            }
+          }
+          resolve(reconstructed);
+        };
+        metaReq.onsuccess = () => {
+          metaRows = Array.isArray(metaReq.result) ? metaReq.result : [];
+          finishIfReady();
+        };
+        bodyReq.onsuccess = () => {
+          bodyRows = Array.isArray(bodyReq.result) ? bodyReq.result : [];
+          finishIfReady();
+        };
+        metaReq.onerror = () => reject(metaReq.error || new Error("IndexedDB read failed (cached_docs)"));
+        bodyReq.onerror = () => reject(bodyReq.error || new Error("IndexedDB read failed (cached_doc_bodies)"));
+        tx.onerror = () => reject(tx.error || new Error("IndexedDB read failed (cached_docs)"));
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB read aborted (cached_docs)"));
+      });
+      return JSON.stringify({ ok: true, items });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      return JSON.stringify({ ok: false, error: msg });
+    }
+  }
+
+  async listCachedDocumentSummaries(ownerId) {
+    if (ownerId !== undefined && !isNonEmptyString(ownerId)) {
+      return JSON.stringify({ ok: true, items: [] });
+    }
+    try {
+      const db = await openTamatsuzuraDb();
+      const range = isNonEmptyString(ownerId) ? ownerDocKeyRange(ownerId) : undefined;
       const items = await new Promise((resolve, reject) => {
         const tx = db.transaction(CACHED_DOCS_STORE, "readonly");
         const store = tx.objectStore(CACHED_DOCS_STORE);
         const summaries = [];
-        const req = store.openCursor();
+        const req = range !== undefined ? store.openCursor(range) : store.openCursor();
         req.onsuccess = () => {
           const cursor = req.result;
           if (!cursor) {
             resolve(summaries);
             return;
           }
-          const summary = toCachedDocSummary(cursor.value);
-          if (summary) {
-            summaries.push(summary);
+          const raw = cursor.value;
+          if (!isNonEmptyString(ownerId) || (raw && raw.ownerId === ownerId)) {
+            const summary = toCachedDocSummary(raw);
+            if (summary) {
+              summaries.push(summary);
+            }
           }
           cursor.continue();
         };
@@ -923,28 +1052,49 @@ class TamaTsuzuraOfflineStoreBridge {
     try {
       const db = await openTamatsuzuraDb();
       const item = await new Promise((resolve, reject) => {
-        const tx = db.transaction(CACHED_DOCS_STORE, "readwrite");
-        const store = tx.objectStore(CACHED_DOCS_STORE);
-        const req = store.get([ownerId, docId]);
+        const tx = db.transaction([CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE], "readwrite");
+        const metaStore = tx.objectStore(CACHED_DOCS_STORE);
+        const bodyStore = tx.objectStore(CACHED_DOC_BODIES_STORE);
+        const metaReq = metaStore.get([ownerId, docId]);
         let found = null;
-        req.onsuccess = () => {
-          const candidate = req.result || null;
-          found = candidate && candidate.ownerId === ownerId ? candidate : null;
-          if (found) {
-            try {
-              const touchReq = store.put({ ...found, lastAccessedAt: new Date().toISOString() });
-              // Touch failure (e.g. QuotaExceededError) must not abort reading the existing cached document.
-              touchReq.onerror = (ev) => {
-                if (ev && typeof ev.preventDefault === "function") {
-                  ev.preventDefault();
-                }
-              };
-            } catch (_touchErr) {
-              // Ignore non-fatal LRU touch error
-            }
+        const touchMetaOnly = (meta) => {
+          try {
+            const touchReq = metaStore.put({ ...meta, lastAccessedAt: new Date().toISOString() });
+            // Touch failure (e.g. QuotaExceededError) must not abort reading the existing cached document.
+            touchReq.onerror = (ev) => {
+              if (ev && typeof ev.preventDefault === "function") {
+                ev.preventDefault();
+              }
+            };
+          } catch (_touchErr) {
+            // Ignore non-fatal LRU touch error
           }
         };
-        req.onerror = () => reject(req.error || new Error("IndexedDB read failed (cached_docs)"));
+        metaReq.onsuccess = () => {
+          const meta = metaReq.result || null;
+          if (!meta || meta.ownerId !== ownerId) {
+            return;
+          }
+          if (meta.document && typeof meta.document === "object") {
+            found = meta;
+            touchMetaOnly(meta);
+            return;
+          }
+          const bodyReq = bodyStore.get([ownerId, docId]);
+          bodyReq.onsuccess = () => {
+            const bodyRec = bodyReq.result || null;
+            const reconstructed = reconstructCachedDocument(meta, bodyRec);
+            if (!reconstructed) {
+              return;
+            }
+            found = reconstructed;
+            // Touch ONLY lightweight metadata in cached_docs; NEVER rewrite multi-MB body in cached_doc_bodies.
+            touchMetaOnly(meta);
+          };
+          bodyReq.onerror = () =>
+            reject(bodyReq.error || new Error("IndexedDB read failed (cached_doc_bodies)"));
+        };
+        metaReq.onerror = () => reject(metaReq.error || new Error("IndexedDB read failed (cached_docs)"));
         tx.oncomplete = () => resolve(found);
         tx.onerror = () => reject(tx.error || new Error("IndexedDB read failed (cached_docs)"));
         tx.onabort = () => reject(tx.error || new Error("IndexedDB read aborted (cached_docs)"));
@@ -964,8 +1114,8 @@ class TamaTsuzuraOfflineStoreBridge {
     return this.deleteStoreRecord(PENDING_SAVES_STORE, ownerId, docId);
   }
 
-  listPendingSaves() {
-    return this.listStoreRecords(PENDING_SAVES_STORE);
+  listPendingSaves(ownerId) {
+    return this.listStoreRecords(PENDING_SAVES_STORE, ownerId);
   }
 
   putSyncConflict(jsonStr) {
@@ -976,8 +1126,8 @@ class TamaTsuzuraOfflineStoreBridge {
     return this.deleteStoreRecord(SYNC_CONFLICTS_STORE, ownerId, docId);
   }
 
-  listSyncConflicts() {
-    return this.listStoreRecords(SYNC_CONFLICTS_STORE);
+  listSyncConflicts(ownerId) {
+    return this.listStoreRecords(SYNC_CONFLICTS_STORE, ownerId);
   }
 
   async clearUserCachedDocs(ownerId) {
@@ -986,24 +1136,28 @@ class TamaTsuzuraOfflineStoreBridge {
     }
     try {
       const db = await openTamatsuzuraDb();
+      const range = ownerDocKeyRange(ownerId);
       await new Promise((resolve, reject) => {
-        const tx = db.transaction(CACHED_DOCS_STORE, "readwrite");
-        const store = tx.objectStore(CACHED_DOCS_STORE);
-        const req = store.openCursor();
-        req.onsuccess = () => {
-          const cursor = req.result;
-          if (!cursor) {
-            return;
-          }
-          const matchesOwner =
-            (Array.isArray(cursor.key) && cursor.key[0] === ownerId) ||
-            (cursor.value && cursor.value.ownerId === ownerId);
-          if (matchesOwner) {
-            cursor.delete();
-          }
-          cursor.continue();
-        };
-        req.onerror = () => reject(req.error || new Error("IndexedDB cursor delete failed (cached_docs)"));
+        const tx = db.transaction([CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE], "readwrite");
+        for (const storeName of [CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE]) {
+          const store = tx.objectStore(storeName);
+          const req = range !== undefined ? store.openCursor(range) : store.openCursor();
+          req.onsuccess = () => {
+            const cursor = req.result;
+            if (!cursor) {
+              return;
+            }
+            const matchesOwner =
+              (Array.isArray(cursor.key) && cursor.key[0] === ownerId) ||
+              (cursor.value && cursor.value.ownerId === ownerId);
+            if (matchesOwner) {
+              cursor.delete();
+            }
+            cursor.continue();
+          };
+          req.onerror = () =>
+            reject(req.error || new Error(`IndexedDB cursor delete failed (${storeName})`));
+        }
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error || new Error("IndexedDB clear failed (cached_docs)"));
         tx.onabort = () => reject(tx.error || new Error("IndexedDB clear aborted (cached_docs)"));
@@ -1035,6 +1189,7 @@ class TamaTsuzuraOfflineStoreBridge {
     const compositeStores = [
       DRAFTS_STORE,
       CACHED_DOCS_STORE,
+      CACHED_DOC_BODIES_STORE,
       PENDING_SAVES_STORE,
       SYNC_CONFLICTS_STORE,
       CURSOR_POSITIONS_STORE,
@@ -1047,11 +1202,12 @@ class TamaTsuzuraOfflineStoreBridge {
     ];
     try {
       const db = await openTamatsuzuraDb();
+      const range = ownerDocKeyRange(ownerId);
       await new Promise((resolve, reject) => {
         const tx = db.transaction(allStores, "readwrite");
         for (const storeName of compositeStores) {
           const store = tx.objectStore(storeName);
-          const cursorReq = store.openCursor();
+          const cursorReq = range !== undefined ? store.openCursor(range) : store.openCursor();
           cursorReq.onsuccess = () => {
             const cursor = cursorReq.result;
             if (!cursor) {
@@ -1521,11 +1677,12 @@ class TamaTsuzuraOfflineStoreBridge {
     }
     try {
       const db = await openTamatsuzuraDb();
+      const range = ownerDocKeyRange(ownerId);
       const items = await new Promise((resolve, reject) => {
         const tx = db.transaction(CURSOR_POSITIONS_STORE, "readonly");
         const store = tx.objectStore(CURSOR_POSITIONS_STORE);
         const collected = [];
-        const req = store.openCursor();
+        const req = range !== undefined ? store.openCursor(range) : store.openCursor();
         req.onsuccess = () => {
           const cursor = req.result;
           if (!cursor) {
@@ -1746,11 +1903,12 @@ class TamaTsuzuraOfflineStoreBridge {
     }
     try {
       const db = await openTamatsuzuraDb();
+      const range = ownerDocKeyRange(ownerId);
       const items = await new Promise((resolve, reject) => {
         const tx = db.transaction(DOC_VIEW_MODES_STORE, "readonly");
         const store = tx.objectStore(DOC_VIEW_MODES_STORE);
         const collected = [];
-        const req = store.openCursor();
+        const req = range !== undefined ? store.openCursor(range) : store.openCursor();
         req.onsuccess = () => {
           const cursor = req.result;
           if (!cursor) {

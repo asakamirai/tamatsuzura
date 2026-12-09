@@ -222,7 +222,12 @@ function loadIndexBootHelpers({ doc, win, clearCacheStub } = {}) {
         await storageBridge.flushPending();
       }
     },
-    BrowserWasiShim: class {},
+    BrowserWasiShim: class {
+      constructor() {
+        this.wasiImport = {};
+      }
+      initialize() {}
+    },
     ghcWasmJsffi: () => ({}),
     __tamatsuzuraStorage: {
       setBeforeUnloadGuard: (v) => storageGuardCalls.push(v),
@@ -235,7 +240,7 @@ function loadIndexBootHelpers({ doc, win, clearCacheStub } = {}) {
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(
-    `${stripped}\nthis.__exports = { resolveBootTimeoutMs, formatBootBytes, computeBootProgress, updateBootProgressUi, isFatalWasmCrashError, renderRecoveryUi, resetRecoveryUiStateForTest, installFatalCrashHandlers, instantiateWasm };`,
+    `${stripped}\nthis.__exports = { resolveBootTimeoutMs, formatBootBytes, computeBootProgress, updateBootProgressUi, isFatalWasmCrashError, renderRecoveryUi, resetRecoveryUiStateForTest, installFatalCrashHandlers, instantiateWasm, boot };`,
     sandbox
   );
   return { ...sandbox.__exports, sandbox, storageGuardCalls, getFlushCalls: () => flushCalls, consoleErrors };
@@ -575,5 +580,103 @@ describe("M55 Phase 3: Wasm boot progress, streaming without response.clone(), t
     assert.equal(overlay.getAttribute("role"), "alertdialog");
     assert.equal(crashDoc.documentElement.children.includes(overlay), true);
     assert.equal(overlay.children[0].getAttribute("data-recovery-mode"), "crash");
+  });
+
+  it("M64 Phase 2: dynamically imports editor-bridge in parallel with Wasm instantiation and awaits both before hs_start()", async () => {
+    assert.doesNotMatch(
+      INDEX_JS_SOURCE,
+      /^\s*import\s+["']\.\/editor-bridge\.js["'];/m,
+      "index.js must not statically import editor-bridge.js at top level"
+    );
+    assert.match(
+      INDEX_JS_SOURCE,
+      /import\(["']\.\/editor-bridge\.js["']\)/,
+      "index.js must dynamically import ./editor-bridge.js"
+    );
+
+    const doc = createFakeDocument({ withBootStatus: true });
+    const { boot } = loadIndexBootHelpers({ doc });
+
+    const events = [];
+    let resolveWasm;
+    let resolveEditor;
+    let hsStartCalled = false;
+    let swRegistered = false;
+
+    const bootPromise = boot({
+      instantiateWasmImpl: (url) => {
+        events.push(`wasm:start:${url}`);
+        return new Promise((resolve) => {
+          resolveWasm = () => {
+            events.push("wasm:done");
+            resolve({
+              instance: {
+                exports: {
+                  hs_start: async () => {
+                    hsStartCalled = true;
+                    events.push("hs_start");
+                  },
+                },
+              },
+            });
+          };
+        });
+      },
+      loadEditorBridgeImpl: () => {
+        events.push("editor:start");
+        return new Promise((resolve) => {
+          resolveEditor = () => {
+            events.push("editor:done");
+            resolve({});
+          };
+        });
+      },
+      registerServiceWorkerImpl: () => {
+        swRegistered = true;
+        events.push("sw:register");
+      },
+    });
+
+    // Both Wasm download and editor-bridge dynamic import start immediately in parallel
+    assert.deepEqual(events, [
+      "wasm:start:https://example.com/tamatsuzura-client.wasm",
+      "editor:start",
+    ]);
+    assert.equal(hsStartCalled, false);
+
+    // Resolving Wasm alone must wait for editor-bridge before calling hs_start()
+    resolveWasm();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(hsStartCalled, false);
+    assert.equal(swRegistered, false);
+
+    // Once editor-bridge also resolves, launching proceeds cleanly
+    resolveEditor();
+    await bootPromise;
+    assert.equal(hsStartCalled, true);
+    assert.equal(swRegistered, true);
+    assert.deepEqual(events, [
+      "wasm:start:https://example.com/tamatsuzura-client.wasm",
+      "editor:start",
+      "wasm:done",
+      "editor:done",
+      "sw:register",
+      "hs_start",
+    ]);
+
+    // If editor-bridge dynamic import fails, boot() rejects so renderBootError surfaces recovery UI
+    const docErr = createFakeDocument({ withBootStatus: true });
+    const { boot: bootErr } = loadIndexBootHelpers({ doc: docErr });
+    await assert.rejects(
+      () =>
+        bootErr({
+          instantiateWasmImpl: async () => ({ instance: { exports: { hs_start: async () => {} } } }),
+          loadEditorBridgeImpl: async () => {
+            throw new Error("editor-bridge network error");
+          },
+          registerServiceWorkerImpl: () => {},
+        }),
+      /editor-bridge network error/
+    );
   });
 });

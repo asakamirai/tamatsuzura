@@ -1,8 +1,10 @@
+{-# LANGUAGE CPP                        #-}
 {-# LANGUAGE DuplicateRecordFields      #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE NoFieldSelectors           #-}
 {-# LANGUAGE OverloadedRecordDot        #-}
 {-# LANGUAGE OverloadedStrings          #-}
+{-# LANGUAGE StandaloneDeriving         #-}
 
 -- | キーボードマクロのデータモデル、複数スロット管理、JSON 後方互換コーデック、
 -- および安全上限バリデーションを提供する純粋モジュール。
@@ -122,7 +124,7 @@ data MacroMarkdownAction
       -- ^ 任意スニペット挿入 (前置, 後置, 行頭前置か)
     | MacroWrapSelection !Text !Text
       -- ^ 選択範囲の括弧囲み (開き記号, 閉じ記号。autoCloseBrackets 再現用)
-    deriving (Eq, Show)
+    deriving (Eq)
 
 instance ToJSON MacroMarkdownAction where
     toJSON (MacroInlineFormat fmt) = Aeson.object
@@ -220,7 +222,7 @@ data MacroStep
       -- ^ Markdown 装飾・構造編集・選択囲み操作
     | MacroExtensionCmd !ExtensionId !CommandId
       -- ^ 同梱 Haskell 拡張コマンド実行
-    deriving (Eq, Show)
+    deriving (Eq)
 
 instance ToJSON MacroStep where
     toJSON (MacroInsertText txt) = Aeson.object
@@ -281,7 +283,7 @@ data MacroSlot = MacroSlot
       -- ^ ユーザー表示名 (クイックスロットは空文字または既定ラベル)
     , steps  :: ![MacroStep]
       -- ^ 記録済みステップ列 (最大 'maxMacroSteps' 件)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance ToJSON MacroSlot where
     toJSON slot = Aeson.object
@@ -313,7 +315,7 @@ data MacroStore = MacroStore
       -- ^ 直前に指定した繰り返し回数 (1..'maxMacroRepeatCount')
     , lastRepeatUntilEnd :: !Bool
       -- ^ 直前に「末尾 (最終行) まで繰り返し」を選択していたか
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | マクロ再生の反復モード。
 data MacroPlayMode
@@ -321,7 +323,7 @@ data MacroPlayMode
       -- ^ 指定回数だけ繰り返す (1..'maxMacroRepeatCount')
     | MacroPlayUntilEnd
       -- ^ 文書末尾 (最終行処理後) まで安全ガード付きで繰り返す
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | マクロ再生の終了・安全停止理由。
 data MacroStopReason
@@ -345,7 +347,7 @@ data MacroStopReason
       -- ^ 読み取り専用またはプレビューモードのため実行不可
     | MacroStopCancelled
       -- ^ 文書切替・リセット・明示中断によりキャンセルされた
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | JS 側マクロ再生エンジンへ送る開始要求ペイロード。
 data MacroReplayRequest = MacroReplayRequest
@@ -357,7 +359,7 @@ data MacroReplayRequest = MacroReplayRequest
       -- ^ 再生するステップ列
     , playMode :: !MacroPlayMode
       -- ^ 回数指定または末尾まで再生
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance ToJSON MacroReplayRequest where
     toJSON req = case req.playMode of
@@ -388,7 +390,7 @@ data MacroReplayExtResult = MacroReplayExtResult
       -- ^ 成功時の任意選択範囲 @(anchor, head)@
     , errDetail :: !(Maybe Text)
       -- ^ 失敗時のエラーメッセージ
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance ToJSON MacroReplayExtResult where
     toJSON res = Aeson.object
@@ -411,7 +413,7 @@ data MacroReplayFinishedPayload = MacroReplayFinishedPayload
       -- ^ 終了または安全停止の理由
     , changed             :: !Bool
       -- ^ 文書本文に変更が発生したか
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance FromJSON MacroReplayFinishedPayload where
     parseJSON = Aeson.withObject "MacroReplayFinishedPayload" $ \ obj -> do
@@ -762,3 +764,16 @@ allowedEditorCommands = Set.fromList
     , "insertTab"
     , "transposeChars"
     ]
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
+#ifndef WASM
+deriving instance Show MacroMarkdownAction
+deriving instance Show MacroStep
+deriving instance Show MacroSlot
+deriving instance Show MacroStore
+deriving instance Show MacroPlayMode
+deriving instance Show MacroStopReason
+deriving instance Show MacroReplayRequest
+deriving instance Show MacroReplayExtResult
+deriving instance Show MacroReplayFinishedPayload
+#endif

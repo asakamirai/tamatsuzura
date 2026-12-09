@@ -3,6 +3,7 @@
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE StandaloneDeriving    #-}
 
 module TamaTsuzura.Client.DraftStorage
     ( -- * ドラフト永続化モデル・同期状態・イベント型
@@ -69,7 +70,7 @@ data StoredDraft = StoredDraft
       -- ^ ドラフト作成元となったサーバ側文書の最終更新日時
     , savedAt       :: !UTCTime
       -- ^ ブラウザのローカルストレージへ退避した日時 (UTC)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance ToJSON StoredDraft where
     toJSON sd = Aeson.object
@@ -107,7 +108,7 @@ data DraftSyncState
       -- ^ IndexedDB への退避完了 (退避日時)
     | DraftSyncFailed !Text
       -- ^ IndexedDB 書き込み失敗 (エラー詳細)
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | ブラウザの IndexedDB ブリッジから非同期に通知されるイベント。
 data DraftStorageEvent
@@ -115,7 +116,7 @@ data DraftStorageEvent
       -- ^ 指定文書のドラフトが IndexedDB へ正常に書き込まれた
     | DraftEvtSaveFailed !(Maybe DocumentId) !Text
       -- ^ ドラフトの書き込みに失敗した (文書 ID が特定できない場合は 'Nothing')
-    deriving (Eq, Show)
+    deriving (Eq)
 
 instance FromJSON DraftStorageEvent where
     parseJSON = Aeson.withObject "DraftStorageEvent" $ \ obj -> do
@@ -148,8 +149,8 @@ data DraftStorage = DraftStorage
       -- ^ 現在編集中のドラフトメタデータ文脈を JS ブリッジへ同期する (離脱時の 180ms＋400ms 二段デバウンス間取りこぼし防止用)
     , deleteStoredDraft     :: !(UserId -> DocumentId -> IO ())
       -- ^ 指定ユーザー・文書の未保存ドラフトを保留タイマーごと破棄・削除する
-    , listStoredDrafts      :: !(IO (Either Text [StoredDraft]))
-      -- ^ 保存済みの全未保存ドラフトを読み込む
+    , listStoredDrafts      :: !(UserId -> IO (Either Text [StoredDraft]))
+      -- ^ 指定ユーザーの保存済み未保存ドラフトを IDBKeyRange で範囲走査して読み込む
     }
 
 -- | 既定のドラフト自動退避デバウンス間隔 (ミリ秒)。
@@ -183,7 +184,7 @@ data DraftListJsPayload = DraftListJsPayload
     { ok     :: !Bool
     , drafts :: !(Maybe [StoredDraft])
     , errMsg :: !(Maybe Text)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance FromJSON DraftListJsPayload where
     parseJSON = Aeson.withObject "DraftListJsPayload" $ \ obj ->
@@ -192,7 +193,7 @@ instance FromJSON DraftListJsPayload where
             <*> obj Aeson..:? "drafts"
             <*> obj Aeson..:? "error"
 
--- | JSFFI の @listDrafts()@ 応答 JSON をデコードする。
+-- | JSFFI の @listDrafts(ownerId)@ 応答 JSON をデコードする。
 decodeStoredDraftListJson :: Text -> Either Text [StoredDraft]
 decodeStoredDraftListJson rawJson =
     case ePayload of
@@ -244,8 +245,8 @@ foreign import javascript unsafe
     jsDeleteDraft :: JSVal -> JSVal -> IO ()
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraStorage && typeof globalThis.__tamatsuzuraStorage.listDrafts === 'function') { return await globalThis.__tamatsuzuraStorage.listDrafts(); } return JSON.stringify({ ok: false, error: 'IndexedDB storage bridge is unavailable' }); })()"
-    jsListDrafts :: IO JSVal
+    "(async () => { if (globalThis.__tamatsuzuraStorage && typeof globalThis.__tamatsuzuraStorage.listDrafts === 'function') { return await globalThis.__tamatsuzuraStorage.listDrafts($1); } return JSON.stringify({ ok: false, error: 'IndexedDB storage bridge is unavailable' }); })()"
+    jsListDrafts :: JSVal -> IO JSVal
 
 foreign import javascript unsafe
     "if (globalThis.__tamatsuzuraStorage && typeof globalThis.__tamatsuzuraStorage.subscribe === 'function') { globalThis.__tamatsuzuraStorage.subscribe($1); }"
@@ -310,16 +311,17 @@ deleteDraftBrowser uid targetId = do
 deleteDraftBrowser _uid _targetId = pure ()
 #endif
 
-listDraftsBrowser :: IO (Either Text [StoredDraft])
+listDraftsBrowser :: UserId -> IO (Either Text [StoredDraft])
 #ifdef WASM
-listDraftsBrowser = do
-    rawVal  <- jsListDrafts
+listDraftsBrowser uid = do
+    uidVal  <- toJSVal (toText uid)
+    rawVal  <- jsListDrafts uidVal
     mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
     pure $ case mRawTxt of
         Nothing     -> Left "JSFFI listDrafts returned a non-string value"
         Just rawTxt -> decodeStoredDraftListJson rawTxt
 #else
-listDraftsBrowser = pure (Right [])
+listDraftsBrowser _uid = pure (Right [])
 #endif
 
 -- | IndexedDB ブリッジからの退避完了・失敗イベントを購読する Miso Subscription。
@@ -336,4 +338,11 @@ draftStorageEventsSub toAction sink _getModel = do
     jsSubscribeDraftStorage cb
 #else
 draftStorageEventsSub _toAction _sink _getModel = pure ()
+#endif
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
+#ifndef WASM
+deriving instance Show StoredDraft
+deriving instance Show DraftSyncState
+deriving instance Show DraftStorageEvent
 #endif

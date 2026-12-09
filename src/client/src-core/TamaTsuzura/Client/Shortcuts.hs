@@ -1,7 +1,9 @@
+{-# LANGUAGE CPP                   #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE StandaloneDeriving    #-}
 
 -- | エディタおよびアプリ全体で利用するキーボードショートカットの一元カタログとカスタマイズ解決コア。
 -- Windows/Linux (@Ctrl@ 系) と macOS/iPadOS (@⌘@ / @⌥@ 系) の表記差異および
@@ -79,7 +81,7 @@ data ShortcutPlatform
       -- ^ Windows / Linux 等の標準 @Ctrl@ / @Alt@ 表記
     | PlatformMac
       -- ^ macOS / iPadOS の @⌘@ / @⌥@ / @⇧@ 表記
-    deriving (Eq, Ord, Show, Enum, Bounded)
+    deriving (Eq, Ord, Enum, Bounded)
 
 -- | ブラウザ判定フラグ (@isMacPlatform@) を 'ShortcutPlatform' へ変換する。
 shortcutPlatformFromBool :: Bool -> ShortcutPlatform
@@ -100,7 +102,7 @@ data ShortcutCategory
       -- ^ プレビュー切替・コマンドパレット・ショートカット一覧ヘルプ
     | ShortcutCatMacro
       -- ^ キーボードマクロ録画・再生・管理
-    deriving (Eq, Ord, Show, Enum, Bounded)
+    deriving (Eq, Ord, Enum, Bounded)
 
 -- | サポート対象となる全標準ショートカット (37 操作) の型安全な識別子。
 data ShortcutId
@@ -178,7 +180,7 @@ data ShortcutId
       -- ^ キーボードマクロ回数指定 / 末尾まで再生
     | ScMacroManager
       -- ^ キーボードマクロ管理モーダルを開く
-    deriving (Eq, Ord, Show, Enum, Bounded)
+    deriving (Eq, Ord, Enum, Bounded)
 
 -- | 'ShortcutId' を永続化・JS 同期用の不変識別子キーへ変換する。
 {-# NOINLINE shortcutIdToKey #-}
@@ -245,7 +247,7 @@ data ShortcutSymbol
       -- ^ @.@ (@code === "Period"@ または @key === "." / ">"@)
     | SymComma
       -- ^ @,@ (@code === "Comma"@ または @key === "," / "<"@)
-    deriving (Eq, Ord, Show, Enum, Bounded)
+    deriving (Eq, Ord, Enum, Bounded)
 
 -- | カスタマイズ対象となる主キートークン。
 -- @Tab@ / @Shift+Tab@ は CodeMirror の基本インデント (@indentWithTab@) として固定維持するため含めない。
@@ -258,7 +260,7 @@ data KeyToken
       -- ^ ファンクションキー @1..12@ (@F1@..@F12@)
     | KeySymbol !ShortcutSymbol
       -- ^ 安全な記号 5 種
-    deriving (Eq, Ord, Show)
+    deriving (Eq, Ord)
 
 -- | 単一キーコードの正規化表現。
 -- Win/Linux では @modPrimary = Ctrl@、macOS/iPadOS では @modPrimary = Cmd (Meta)@ を表す。
@@ -271,7 +273,7 @@ data KeyChord = KeyChord
       -- ^ Shift
     , keyToken   :: !KeyToken
       -- ^ 主キー識別子
-    } deriving (Eq, Ord, Show)
+    } deriving (Eq, Ord)
 
 -- | カスタマイズ対象（標準 37 操作 + 拡張コマンド）。
 -- @client-core@ のパッケージ境界に従い、@tamatsuzura-extension-api@ の抽象識別子のみ使用する。
@@ -280,7 +282,7 @@ data ShortcutTarget
       -- ^ 標準ショートカット 37 操作
     | TargetExtension !ExtensionId !CommandId
       -- ^ 同梱拡張機能のコマンド
-    deriving (Eq, Ord, Show)
+    deriving (Eq, Ord)
 
 -- | 1 操作分のユーザーオーバーライド状態。
 -- 'CustomShortcutMap' にキーが存在しない場合は、標準操作では既定値、拡張コマンドでは未割当を表す。
@@ -289,7 +291,7 @@ data ShortcutOverride
       -- ^ 指定単一キーへ置換
     | OverrideDisabled
       -- ^ 標準操作のショートカットを無効化 (拡張コマンド解除時はエントリ削除を用いる)
-    deriving (Eq, Ord, Show)
+    deriving (Eq, Ord)
 
 -- | ユーザー別のカスタムショートカット設定マップ。
 type CustomShortcutMap = Map ShortcutTarget ShortcutOverride
@@ -308,7 +310,7 @@ data ShortcutValidationError
       -- ^ OS／ブラウザ必須操作・ズーム・システム予約キー
     | ErrInvalidKeyToken
       -- ^ 範囲外または不正なキートークン
-    deriving (Eq, Ord, Show, Enum, Bounded)
+    deriving (Eq, Ord, Enum, Bounded)
 
 -- | JS 側 @O(1)@ ディスパッチテーブル同期用の 1 バインドエントリ。
 data ShortcutSyncBinding = ShortcutSyncBinding
@@ -318,7 +320,7 @@ data ShortcutSyncBinding = ShortcutSyncBinding
       -- ^ ターゲット識別子 (例: @"builtin:bold"@, @"ext:ruby-tools/normalize-ruby"@)
     , markdownOnly :: !Bool
       -- ^ 拡張コマンドが Markdown 専用か (標準操作では 'False')
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | ショートカット一覧モーダルに表示する 1 操作分の定義。
 data ShortcutEntry = ShortcutEntry
@@ -340,7 +342,7 @@ data ShortcutEntry = ShortcutEntry
       -- ^ カスタマイズ対象キーが無効化されているか
     , note             :: !(Maybe Text)
       -- ^ ブラウザ予約キー代替等の補足注記
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | カテゴリ単位に束ねたショートカット一覧セクション。
 data ShortcutSection = ShortcutSection
@@ -350,7 +352,7 @@ data ShortcutSection = ShortcutSection
       -- ^ ローカライズ済みカテゴリ見出し
     , entries  :: ![ShortcutEntry]
       -- ^ 当該カテゴリ内のショートカット定義一覧
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 'KeyChord' を正規化文字列表現 (修飾順序 @Mod@ -> @Alt@ -> @Shift@ -> @Token@) へ変換する。
 encodeKeyChord :: KeyChord -> Text
@@ -1145,3 +1147,19 @@ mkAltShift tok = KeyChord
     , shiftKey   = True
     , keyToken   = tok
     }
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
+#ifndef WASM
+deriving instance Show ShortcutPlatform
+deriving instance Show ShortcutCategory
+deriving instance Show ShortcutId
+deriving instance Show ShortcutSymbol
+deriving instance Show KeyToken
+deriving instance Show KeyChord
+deriving instance Show ShortcutTarget
+deriving instance Show ShortcutOverride
+deriving instance Show ShortcutValidationError
+deriving instance Show ShortcutSyncBinding
+deriving instance Show ShortcutEntry
+deriving instance Show ShortcutSection
+#endif

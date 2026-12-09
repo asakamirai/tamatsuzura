@@ -20,6 +20,7 @@ import {
 const ALL_USER_STORES = [
   'drafts',
   'cached_docs',
+  'cached_doc_bodies',
   'pending_saves',
   'sync_conflicts',
   'doc_cursor_positions',
@@ -101,7 +102,7 @@ async function ensureServiceWorkerControlling(page) {
 }
 
 test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)', () => {
-  test('IndexedDB v5->v7 lossless composite-key migration, logout & revoke-all erasure, and composite-key isolation', async ({
+  test('IndexedDB v5->v8 lossless composite-key migration, logout & revoke-all erasure, and composite-key isolation', async ({
     browser,
   }) => {
     const context = await browser.newContext({
@@ -194,7 +195,7 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
           })
       );
 
-      // 2. Open app -> triggers v5 -> v7 upgrade; verify composite keyPaths & lossless migration
+      // 2. Open app -> triggers v5 -> v8 upgrade; verify composite keyPaths & lossless migration (incl. cached_doc_bodies split)
       await openApp(page);
       const auth = await loginOrRegisterShared(page, api, 'm33a');
       usingExisting = auth.usingExisting;
@@ -203,8 +204,8 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
       await api.login(auth.creds.username, auth.creds.password);
 
       const migrated = await dumpIndexedDbSnapshot(page);
-      expect(migrated.version).toBe(7);
-      for (const store of ['drafts', 'cached_docs', 'pending_saves', 'sync_conflicts', 'doc_cursor_positions', 'doc_view_modes']) {
+      expect(migrated.version).toBe(8);
+      for (const store of ['drafts', 'cached_docs', 'cached_doc_bodies', 'pending_saves', 'sync_conflicts', 'doc_cursor_positions', 'doc_view_modes']) {
         expect(migrated.keyPaths[store]).toEqual(['ownerId', 'docId']);
       }
       expect(migrated.records.drafts.some((r) => r.ownerId === 'legacy-u1' && r.docId === 'legacy-doc-1')).toBe(true);
@@ -213,6 +214,12 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
         true
       );
       expect(migrated.records.cached_docs.some((r) => r.docId === 'ownerless-cache-1')).toBe(false);
+      expect(
+        migrated.records.cached_doc_bodies.some(
+          (r) => r.ownerId === 'legacy-u1' && r.docId === 'legacy-doc-1' && r.body === '本文'
+        )
+      ).toBe(true);
+      expect(migrated.records.cached_doc_bodies.some((r) => r.docId === 'ownerless-cache-1')).toBe(false);
       expect(migrated.records.pending_saves.some((r) => r.ownerId === 'legacy-u1' && r.docId === 'legacy-doc-1')).toBe(
         true
       );
@@ -224,11 +231,11 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
       await page.evaluate(
         () =>
           new Promise((resolve, reject) => {
-            const req = indexedDB.open('tamatsuzura', 7);
+            const req = indexedDB.open('tamatsuzura', 8);
             req.onerror = () => reject(req.error);
             req.onsuccess = () => {
               const db = req.result;
-              const tx = db.transaction(['drafts', 'cached_docs'], 'readwrite');
+              const tx = db.transaction(['drafts', 'cached_docs', 'cached_doc_bodies'], 'readwrite');
               tx.objectStore('drafts').put({
                 ownerId: 'legacy-u1',
                 docId: 'local-same-id',
@@ -244,12 +251,24 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
               tx.objectStore('cached_docs').put({
                 ownerId: 'legacy-u1',
                 docId: 'local-same-id',
-                document: { id: 'local-same-id', body: 'u1-cache' },
+                summary: { id: 'local-same-id', title: 'U1' },
+                bodyBytes: 528,
               });
               tx.objectStore('cached_docs').put({
                 ownerId: 'legacy-u2',
                 docId: 'local-same-id',
-                document: { id: 'local-same-id', body: 'u2-cache' },
+                summary: { id: 'local-same-id', title: 'U2' },
+                bodyBytes: 528,
+              });
+              tx.objectStore('cached_doc_bodies').put({
+                ownerId: 'legacy-u1',
+                docId: 'local-same-id',
+                body: 'u1-cache',
+              });
+              tx.objectStore('cached_doc_bodies').put({
+                ownerId: 'legacy-u2',
+                docId: 'local-same-id',
+                body: 'u2-cache',
               });
               tx.oncomplete = () => {
                 db.close();
@@ -265,6 +284,7 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
       const afterComposite = await dumpIndexedDbSnapshot(page);
       expect(afterComposite.records.drafts.filter((r) => r.docId === 'local-same-id')).toHaveLength(2);
       expect(afterComposite.records.cached_docs.filter((r) => r.docId === 'local-same-id')).toHaveLength(2);
+      expect(afterComposite.records.cached_doc_bodies.filter((r) => r.docId === 'local-same-id')).toHaveLength(2);
 
       // 4. Create doc, trigger debounced draft + cursor writes, and immediately log out
       await createNewDocumentViaUi(page);
@@ -441,7 +461,7 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
         await page.evaluate(
           () =>
             new Promise((resolve, reject) => {
-              const req = indexedDB.open('tamatsuzura', 7);
+              const req = indexedDB.open('tamatsuzura', 8);
               req.onerror = () => reject(req.error);
               req.onsuccess = () => {
                 const db = req.result;
@@ -475,6 +495,7 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
         const snapAfterExpiry = await dumpIndexedDbSnapshot(page);
         expect(snapAfterExpiry.records.auth_profile).toHaveLength(0);
         expect(snapAfterExpiry.records.cached_docs.filter((r) => r.ownerId === ownerId)).toHaveLength(0);
+        expect(snapAfterExpiry.records.cached_doc_bodies.filter((r) => r.ownerId === ownerId)).toHaveLength(0);
 
         await context.setOffline(false);
         await loginViaUi(page, auth.creds.username, auth.creds.password);
@@ -639,11 +660,15 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
       const userBId = snapAfterSwitch.records.auth_profile[0]?.user?.id;
       expect(userBId).toBeTruthy();
       expect(userBId).not.toBe(userAId);
-      // User B's document is cached under User B's own ownerId (proves IndexedDB writes are active)
-      const cachedForUserB = (snapAfterSwitch.records.cached_docs || []).some(
-        (r) => r.ownerId === userBId && JSON.stringify(r).includes('BOB_ONLY_SECRET_PAYLOAD')
+      // User B's document metadata is cached in cached_docs (without body) and body in cached_doc_bodies under User B's ownerId
+      const cachedMetaForUserB = (snapAfterSwitch.records.cached_docs || []).some(
+        (r) => r.ownerId === userBId && r.summary?.title === 'ボブ極秘文書M33' && r.document === undefined
       );
-      expect(cachedForUserB).toBe(true);
+      const cachedBodyForUserB = (snapAfterSwitch.records.cached_doc_bodies || []).some(
+        (r) => r.ownerId === userBId && r.body === 'BOB_ONLY_SECRET_PAYLOAD'
+      );
+      expect(cachedMetaForUserB).toBe(true);
+      expect(cachedBodyForUserB).toBe(true);
       // User A must have 0 records and zero User B data under User A's ownerId
       expect(countOwnerRecords(snapAfterSwitch, userAId)).toBe(0);
       const leakedToUserA = ALL_USER_STORES.some((storeName) =>

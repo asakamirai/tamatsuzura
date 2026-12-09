@@ -2,12 +2,14 @@
 
 import {
   CACHED_DOCS_STORE,
+  CACHED_DOC_BODIES_STORE,
   DRAFTS_STORE,
   compositeDocKey,
   getResolvedDb,
   invalidateSharedDb,
   isNonEmptyString,
   openTamatsuzuraDb,
+  ownerDocKeyRange,
 } from "./db.js";
 
 class TamaTsuzuraDraftStorageBridge {
@@ -255,7 +257,10 @@ class TamaTsuzuraDraftStorageBridge {
       .then(
         (db) =>
           new Promise((resolve) => {
-            const tx = db.transaction([DRAFTS_STORE, CACHED_DOCS_STORE], "readonly");
+            const tx = db.transaction(
+              [DRAFTS_STORE, CACHED_DOC_BODIES_STORE, CACHED_DOCS_STORE],
+              "readonly"
+            );
             const draftReq = tx.objectStore(DRAFTS_STORE).get([ownerId, docId]);
             draftReq.onsuccess = () => {
               const row = draftReq.result;
@@ -263,21 +268,30 @@ class TamaTsuzuraDraftStorageBridge {
                 resolve(row.body);
                 return;
               }
-              const cacheReq = tx.objectStore(CACHED_DOCS_STORE).get([ownerId, docId]);
-              cacheReq.onsuccess = () => {
-                const cached = cacheReq.result;
-                if (
-                  cached &&
-                  cached.ownerId === ownerId &&
-                  cached.document &&
-                  typeof cached.document.body === "string"
-                ) {
-                  resolve(cached.document.body);
-                } else {
-                  resolve(null);
+              const bodyReq = tx.objectStore(CACHED_DOC_BODIES_STORE).get([ownerId, docId]);
+              bodyReq.onsuccess = () => {
+                const bodyRow = bodyReq.result;
+                if (bodyRow && bodyRow.ownerId === ownerId && typeof bodyRow.body === "string") {
+                  resolve(bodyRow.body);
+                  return;
                 }
+                const cacheReq = tx.objectStore(CACHED_DOCS_STORE).get([ownerId, docId]);
+                cacheReq.onsuccess = () => {
+                  const cached = cacheReq.result;
+                  if (
+                    cached &&
+                    cached.ownerId === ownerId &&
+                    cached.document &&
+                    typeof cached.document.body === "string"
+                  ) {
+                    resolve(cached.document.body);
+                  } else {
+                    resolve(null);
+                  }
+                };
+                cacheReq.onerror = () => resolve(null);
               };
-              cacheReq.onerror = () => resolve(null);
+              bodyReq.onerror = () => resolve(null);
             };
             draftReq.onerror = () => resolve(null);
           })
@@ -541,8 +555,12 @@ class TamaTsuzuraDraftStorageBridge {
       }
       // Open transaction and object stores BEFORE constructing the Promise so a closed/stale
       // cached resolvedDb throws synchronously to the catch (_syncErr) retry path below.
-      const tx = db.transaction([DRAFTS_STORE, CACHED_DOCS_STORE], "readwrite");
+      const tx = db.transaction(
+        [DRAFTS_STORE, CACHED_DOC_BODIES_STORE, CACHED_DOCS_STORE],
+        "readwrite"
+      );
       const store = tx.objectStore(DRAFTS_STORE);
+      const bodyStore = tx.objectStore(CACHED_DOC_BODIES_STORE);
       const cacheStore = tx.objectStore(CACHED_DOCS_STORE);
       return new Promise((resolve) => {
         let settled = false;
@@ -597,18 +615,27 @@ class TamaTsuzuraDraftStorageBridge {
                     store.put(cleanRecord);
                     return;
                   }
-                  const cacheReq = cacheStore.get([cleanRecord.ownerId, cleanRecord.docId]);
-                  cacheReq.onsuccess = () => {
-                    const cached = cacheReq.result;
-                    if (
-                      cached &&
-                      cached.ownerId === cleanRecord.ownerId &&
-                      cached.document &&
-                      typeof cached.document.body === "string"
-                    ) {
-                      cleanRecord.body = cached.document.body;
+                  const bodyReq = bodyStore.get([cleanRecord.ownerId, cleanRecord.docId]);
+                  bodyReq.onsuccess = () => {
+                    const bodyRow = bodyReq.result;
+                    if (bodyRow && bodyRow.ownerId === cleanRecord.ownerId && typeof bodyRow.body === "string") {
+                      cleanRecord.body = bodyRow.body;
                       store.put(cleanRecord);
+                      return;
                     }
+                    const cacheReq = cacheStore.get([cleanRecord.ownerId, cleanRecord.docId]);
+                    cacheReq.onsuccess = () => {
+                      const cached = cacheReq.result;
+                      if (
+                        cached &&
+                        cached.ownerId === cleanRecord.ownerId &&
+                        cached.document &&
+                        typeof cached.document.body === "string"
+                      ) {
+                        cleanRecord.body = cached.document.body;
+                        store.put(cleanRecord);
+                      }
+                    };
                   };
                 };
               }
@@ -663,14 +690,25 @@ class TamaTsuzuraDraftStorageBridge {
       });
   }
 
-  async listDrafts() {
+  async listDrafts(ownerId) {
+    if (ownerId !== undefined && !isNonEmptyString(ownerId)) {
+      return JSON.stringify({ ok: true, drafts: [] });
+    }
     try {
       const db = await this.openDb();
+      const range = isNonEmptyString(ownerId) ? ownerDocKeyRange(ownerId) : undefined;
       const drafts = await new Promise((resolve, reject) => {
         const tx = db.transaction(DRAFTS_STORE, "readonly");
         const store = tx.objectStore(DRAFTS_STORE);
-        const req = store.getAll();
-        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+        const req = range !== undefined ? store.getAll(range) : store.getAll();
+        req.onsuccess = () => {
+          const rows = Array.isArray(req.result) ? req.result : [];
+          resolve(
+            isNonEmptyString(ownerId)
+              ? rows.filter((row) => row && row.ownerId === ownerId)
+              : rows
+          );
+        };
         req.onerror = () => reject(req.error || new Error("IndexedDB read failed"));
       });
       return JSON.stringify({ ok: true, drafts });

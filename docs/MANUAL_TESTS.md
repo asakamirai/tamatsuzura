@@ -1403,24 +1403,24 @@
 
 ### MT-47: IndexedDB 複合主キー移行・ログアウト／401 消去・オフライン認証期限とローカルログアウト（M33 Phase 1）
 
-**目的**: IndexedDB `DB_VERSION = 7` の複合主キー (`["ownerId", "docId"]`) 無損失移行（v5→v7 / v6→v7）、明示的ログアウト・全セッション失効・オフラインローカルログアウト後の全ストア完全消去（保留デバウンスタイマーの書き戻しなし）、401 失効時のキャッシュ消去、およびオフライン認証キャッシュ期限切れ時の自動復元拒否をブラウザ実機で確認する。
+**目的**: IndexedDB `DB_VERSION = 8` の複合主キー (`["ownerId", "docId"]`) 無損失移行（v5→v8 / v6→v8 / v7→v8、`cached_docs` と `cached_doc_bodies` の分離含む）、明示的ログアウト・全セッション失効・オフラインローカルログアウト後の全ストア完全消去（保留デバウンスタイマーの書き戻しなし）、401 失効時のキャッシュ消去、およびオフライン認証キャッシュ期限切れ時の自動復元拒否をブラウザ実機で確認する。
 
 **前提条件**:
 - Wasm クライアントとサーバが起動しており、DevTools の Application > IndexedDB を確認できること。
 
 **手順と確認項目**:
-1. **IndexedDB `DB_VERSION = 7` 複合主キー構造確認**:
+1. **IndexedDB `DB_VERSION = 8` 複合主キー構造確認**:
    - ログインして文書を閲覧・編集後、DevTools の Application > IndexedDB > `tamatsuzura` を開く。
-   - 確認項目: DB バージョンが `7` であり、`drafts`・`cached_docs`・`pending_saves`・`sync_conflicts`・`doc_cursor_positions`・`doc_view_modes` の主キーがいずれも `["ownerId", "docId"]` であること。
+   - 確認項目: DB バージョンが `8` であり、`drafts`・`cached_docs`・`cached_doc_bodies`・`pending_saves`・`sync_conflicts`・`doc_cursor_positions`・`doc_view_modes` の主キーがいずれも `["ownerId", "docId"]` であること。
 2. **明示的ログアウト／全端末ログアウト後の平文データ全量消去と再書き戻しなし**:
    - 文書を開いて本文編集・プレビュー切替およびカーソル移動を行い、デバウンス中または保存完了直後に「ログアウト」（またはアカウント設定の「全端末からログアウト」→「本当に全端末からログアウトする」）を実行し、1 秒以上待機する。
-   - 確認項目: IndexedDB の `drafts`・`cached_docs`・`pending_saves`・`sync_conflicts`・`doc_cursor_positions`・`doc_view_modes`・`user_ext_prefs`・`auth_profile` に該当ユーザーのレコードが 1 件も残っていないこと。
+   - 確認項目: IndexedDB の `drafts`・`cached_docs`・`cached_doc_bodies`・`pending_saves`・`sync_conflicts`・`doc_cursor_positions`・`doc_view_modes`・`user_ext_prefs`・`auth_profile` に該当ユーザーのレコードが 1 件も残っていないこと。
 3. **HTTP 401 セッション失効時のキャッシュ消去と未保存ドラフト保護**:
    - 文書を開いて未保存の本文変更がある状態で、別タブまたは管理 CLI 等から当該セッションを失効させ（またはセッション Cookie を削除し）、再読込・タグ取得など認証 API を発火させて HTTP 401 を受信させる。
-   - 確認項目: ログイン画面へ遷移し、IndexedDB の `auth_profile` および該当ユーザーの `cached_docs` が即時消去される一方、直前の未保存変更は `drafts` へ保護されていること。
+   - 確認項目: ログイン画面へ遷移し、IndexedDB の `auth_profile` および該当ユーザーの `cached_docs`・`cached_doc_bodies` が即時消去される一方、直前の未保存変更は `drafts` へ保護されていること。
 4. **オフライン認証期限切れ拒否とオフラインローカルログアウト**:
    - DevTools の IndexedDB で `auth_profile` の `sessionExpiresAt`（または `cachedAt`）を過去日時へ書き換えた状態でネットワークを Offline にしリロードする。
-   - 確認項目: 自動復元されずログイン画面へ遷移し、期限切れエラーが表示され、`auth_profile` と該当ユーザーの `cached_docs` が消去されていること。
+   - 確認項目: 自動復元されずログイン画面へ遷移し、期限切れエラーが表示され、`auth_profile` と該当ユーザーの `cached_docs`・`cached_doc_bodies` が消去されていること。
    - 正常なオンラインログイン後に Offline へ切り替え、ヘッダの「ログアウト」→「端末データを消去してログアウト」を実行する。
    - 確認項目: 確認モーダルにリモート失効の案内が表示され、確定後にログイン画面へ戻り、該当ユーザーの IndexedDB 全ストアが消去されていること。
 
@@ -2394,6 +2394,25 @@
    - 統計ポップオーバーから目標文字数（例: `500`）を設定してポップオーバーを閉じ、本文を追加入力する。約 0.7 秒後（1 秒以内）にステータスバーの達成率 `%` が更新され、入力直後にポップオーバーを即座に開いた場合も最新値が即座に表示されることを確認する。
 
 **再実施が必要になる変更**: `src/client/web/{editor-entry,editor-extensions,browser-bridge}.js`、`src/client/web/editor/extensions.js`、`src/client/web/bridge/{layout-scroll,mobile-viewport}.js`、`src/client/src-core/TamaTsuzura/Client/{Action,App,Markdown,State,State/Helpers,Update/Editor,View/Editor}.hs` の変更時。
+
+---
+
+### MT-79: IndexedDB `cached_docs` メタ／本文分離・`IDBKeyRange` 走査・Wasm 並列起動と `preload`/`modulepreload` 配信（M64 Phase 2）
+
+**確認したいこと**: （1）既存ブラウザ（IndexedDB v5 / v7）から最新版（v8）へ初回アクセスした際に既存のキャッシュ文書が自動かつ無損失で `cached_docs`（軽量メタデータ＋`bodyBytes`、本文なし）と `cached_doc_bodies`（`["ownerId", "docId"]`＋本文）へ分離移行されること、（2）オフライン起動・一覧表示・文書オープン・オフライン本文検索・ログアウト／セッション失効消去がいずれも複数ユーザー分離を維持したまま正常動作すること、（3）初回ロード時に `<link rel="preload" as="fetch" type="application/wasm" crossorigin="anonymous">` およびコア JS / `editor-bridge` の `<link rel="modulepreload">` が出力され、Wasm ダウンロードと `editor-bridge` 動的 `import()` が並列実行されて CSP / Trusted Types / プリロード不一致警告ゼロで起動すること、（4）Apache CGI サブディレクトリ配置（`PUBLIC_URL_PATH="/editor"`）で `setup.sh` 展開後の `index.html` のすべての `preload` / `modulepreload` の `href` が `/editor/...` へ展開されること。
+
+**手順**:
+1. **IndexedDB v8 分離構造とオフライン操作・消去確認**:
+   - ブラウザでログインし、複数文書を作成・閲覧してキャッシュさせたあと、DevTools の Application → IndexedDB → `tamatsuzura`（version `8`）を確認する。
+   - 確認項目: `cached_docs` と `cached_doc_bodies` の両オブジェクトストアが複合主キー `["ownerId", "docId"]` で存在し、`cached_docs` の各レコードには `ownerId`・`docId`・`cachedAt`・`lastAccessedAt`・`bodyBytes`・`summary` の軽量メタデータのみが格納され本文（`document.body`）が含まれないこと、対応する本文が `cached_doc_bodies` に格納されていること。
+   - DevTools の Network で Offline にしてページを再読み込みし、文書一覧表示・キャッシュ済み文書オープン・タイトル外本文キーワード検索がいずれも成功することを確認する。
+   - オンラインへ戻してログアウトし、IndexedDB の `cached_docs`・`cached_doc_bodies` を含む当該ユーザーの全ストアからレコードが完全に消去されることを確認する。
+2. **並列起動・プリロードヒント・サブディレクトリ配置確認**:
+   - キャッシュ無効（Disable cache）の状態でアプリを開き、DevTools の Console および Network パネルを確認する。
+   - 確認項目: `<head>` 内に `tamatsuzura-client.<hash>.wasm` の `rel="preload"` と `index` / `browser-bridge` / `zip-writer` / `wasi-shim` / `ghc_wasm_jsffi` / `messages` / `editor-bridge` の `rel="modulepreload"` が存在すること。Network ウォーターフォール上で `.wasm` と `editor-bridge.<hash>.js` が並列に取得され、Console に CSP・Trusted Types・`preload ... was not used` 警告が一切出ないこと。
+   - サブディレクトリ CGI 配置（`PUBLIC_URL_PATH="/editor"`）で `./setup.sh` を実行し、配置先 `index.html` 内の全 `preload` / `modulepreload` タグの `href` が `/editor/...` になっていること、および実ブラウザで 404 なく起動することを確認する。
+
+**再実施が必要になる変更**: `src/client/web/bridge/{db,offline-store,draft-storage}.js`、`src/client/web/{browser-bridge,index}.js`、`src/client/web/build-assets.mjs`、`deploy_assets/setup.sh`、`src/client/src-core/TamaTsuzura/Client/{DraftStorage,OfflineSync,Update/Nav,Update/OfflineSync,Update/BackupExport}.hs` の変更時。
 
 ---
 

@@ -1,9 +1,10 @@
 // IndexedDB schema, composite key helpers, and shared connection management.
 
 const DB_NAME = "tamatsuzura";
-const DB_VERSION = 7;
+const DB_VERSION = 8;
 const DRAFTS_STORE = "drafts";
 const CACHED_DOCS_STORE = "cached_docs";
+const CACHED_DOC_BODIES_STORE = "cached_doc_bodies";
 const PENDING_SAVES_STORE = "pending_saves";
 const SYNC_CONFLICTS_STORE = "sync_conflicts";
 const AUTH_PROFILE_STORE = "auth_profile";
@@ -33,6 +34,22 @@ function compositeDocKey(ownerId, docId) {
   return String(ownerId) + "\0" + String(docId);
 }
 
+function ownerDocKeyRange(ownerId) {
+  if (
+    typeof ownerId === "string" &&
+    ownerId.length > 0 &&
+    typeof IDBKeyRange !== "undefined" &&
+    typeof IDBKeyRange.bound === "function"
+  ) {
+    // Composite keys are [ownerId, docId]. In IndexedDB key ordering
+    // (number < Date < string < binary < array), [ownerId, []] is strictly
+    // greater than every [ownerId, anyString] and strictly less than any
+    // [otherOwnerId, ...] for otherOwnerId > ownerId.
+    return IDBKeyRange.bound([ownerId, ""], [ownerId, []], false, true);
+  }
+  return undefined;
+}
+
 function isCompositeOwnerDocKeyPath(keyPath) {
   return (
     Array.isArray(keyPath) &&
@@ -40,6 +57,125 @@ function isCompositeOwnerDocKeyPath(keyPath) {
     keyPath[0] === "ownerId" &&
     keyPath[1] === "docId"
   );
+}
+
+function estimateCachedDocBodyBytes(body) {
+  const text = typeof body === "string" ? body : "";
+  // UTF-16 string length * 2 approximates IndexedDB/JS heap footprint; add metadata overhead.
+  return text.length * 2 + 512;
+}
+
+function estimateCachedDocBytes(rec) {
+  if (
+    rec &&
+    typeof rec.bodyBytes === "number" &&
+    Number.isFinite(rec.bodyBytes) &&
+    rec.bodyBytes >= 0
+  ) {
+    return rec.bodyBytes;
+  }
+  const body = rec && rec.document && typeof rec.document.body === "string" ? rec.document.body : "";
+  return estimateCachedDocBodyBytes(body);
+}
+
+function splitCachedDocumentRecord(raw, lastAccessedAtOverride) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { metaRecord: null, bodyRecord: null };
+  }
+  if (!isNonEmptyString(raw.ownerId)) {
+    return { metaRecord: null, bodyRecord: null };
+  }
+  const doc =
+    raw.document && typeof raw.document === "object" && !Array.isArray(raw.document)
+      ? raw.document
+      : null;
+  const existingSummary =
+    raw.summary && typeof raw.summary === "object" && !Array.isArray(raw.summary)
+      ? raw.summary
+      : null;
+  const docId = isNonEmptyString(raw.docId)
+    ? raw.docId
+    : doc && isNonEmptyString(doc.id)
+      ? doc.id
+      : existingSummary && isNonEmptyString(existingSummary.id)
+        ? existingSummary.id
+        : null;
+  if (!docId) {
+    return { metaRecord: null, bodyRecord: null };
+  }
+  const lastAccessedAt = isNonEmptyString(lastAccessedAtOverride)
+    ? lastAccessedAtOverride
+    : isNonEmptyString(raw.lastAccessedAt)
+      ? raw.lastAccessedAt
+      : isNonEmptyString(raw.cachedAt)
+        ? raw.cachedAt
+        : new Date().toISOString();
+
+  if (doc) {
+    const body = typeof doc.body === "string" ? doc.body : "";
+    const summary = { ...doc };
+    delete summary.body;
+    const metaRecord = {
+      ownerId: raw.ownerId,
+      docId,
+      cachedAt: typeof raw.cachedAt === "string" ? raw.cachedAt : lastAccessedAt,
+      lastAccessedAt,
+      bodyBytes: estimateCachedDocBodyBytes(body),
+      summary,
+    };
+    const bodyRecord = {
+      ownerId: raw.ownerId,
+      docId,
+      body,
+    };
+    return { metaRecord, bodyRecord };
+  }
+
+  if (existingSummary) {
+    const metaRecord = {
+      ...raw,
+      ownerId: raw.ownerId,
+      docId,
+      lastAccessedAt,
+      bodyBytes: estimateCachedDocBytes(raw),
+      summary: existingSummary,
+    };
+    return { metaRecord, bodyRecord: null };
+  }
+
+  return { metaRecord: null, bodyRecord: null };
+}
+
+function reconstructCachedDocument(metaRecord, bodyRecord) {
+  if (!metaRecord || typeof metaRecord !== "object" || Array.isArray(metaRecord)) {
+    return null;
+  }
+  if (!isNonEmptyString(metaRecord.ownerId) || !isNonEmptyString(metaRecord.docId)) {
+    return null;
+  }
+  if (metaRecord.document && typeof metaRecord.document === "object") {
+    return metaRecord;
+  }
+  if (
+    metaRecord.summary &&
+    typeof metaRecord.summary === "object" &&
+    bodyRecord &&
+    typeof bodyRecord.body === "string" &&
+    bodyRecord.ownerId === metaRecord.ownerId &&
+    bodyRecord.docId === metaRecord.docId
+  ) {
+    return {
+      ownerId: metaRecord.ownerId,
+      docId: metaRecord.docId,
+      cachedAt: metaRecord.cachedAt,
+      lastAccessedAt: metaRecord.lastAccessedAt,
+      document: {
+        ...metaRecord.summary,
+        body: bodyRecord.body,
+      },
+    };
+  }
+  return null;
 }
 
 function normalizeCompositeStoreRecord(storeName, raw) {
@@ -53,7 +189,9 @@ function normalizeCompositeStoreRecord(storeName, raw) {
     ? raw.docId
     : storeName === CACHED_DOCS_STORE && raw.document && isNonEmptyString(raw.document.id)
       ? raw.document.id
-      : null;
+      : storeName === CACHED_DOCS_STORE && raw.summary && isNonEmptyString(raw.summary.id)
+        ? raw.summary.id
+        : null;
   if (!docId) {
     return null;
   }
@@ -61,6 +199,13 @@ function normalizeCompositeStoreRecord(storeName, raw) {
 }
 
 function upgradeTamatsuzuraDb(db, tx) {
+  let bodyStore = null;
+  if (!db.objectStoreNames.contains(CACHED_DOC_BODIES_STORE)) {
+    bodyStore = db.createObjectStore(CACHED_DOC_BODIES_STORE, { keyPath: ["ownerId", "docId"] });
+  } else if (tx) {
+    bodyStore = tx.objectStore(CACHED_DOC_BODIES_STORE);
+  }
+
   for (const storeName of COMPOSITE_DOC_STORES) {
     if (!db.objectStoreNames.contains(storeName)) {
       db.createObjectStore(storeName, { keyPath: ["ownerId", "docId"] });
@@ -75,10 +220,48 @@ function upgradeTamatsuzuraDb(db, tx) {
         const migratedStore = db.createObjectStore(storeName, { keyPath: ["ownerId", "docId"] });
         for (const raw of rows) {
           const valid = normalizeCompositeStoreRecord(storeName, raw);
-          if (valid) {
+          if (!valid) {
+            continue;
+          }
+          if (storeName === CACHED_DOCS_STORE) {
+            const { metaRecord, bodyRecord } = splitCachedDocumentRecord(valid);
+            if (bodyRecord && bodyStore) {
+              bodyStore.put(bodyRecord);
+            }
+            if (metaRecord) {
+              migratedStore.put(metaRecord);
+            }
+          } else {
             migratedStore.put(valid);
           }
         }
+      };
+    } else if (storeName === CACHED_DOCS_STORE && existingStore) {
+      // Lossless v6/v7 -> v8 split: stream each legacy cached_docs record carrying an inline
+      // document.body and move its body into cached_doc_bodies while replacing cached_docs with
+      // lightweight metadata (summary + bodyBytes).
+      const cursorReq = existingStore.openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (!cursor) {
+          return;
+        }
+        const raw = cursor.value;
+        if (raw && raw.document && typeof raw.document === "object") {
+          const valid = normalizeCompositeStoreRecord(CACHED_DOCS_STORE, raw);
+          if (valid) {
+            const { metaRecord, bodyRecord } = splitCachedDocumentRecord(valid);
+            if (bodyRecord && bodyStore) {
+              bodyStore.put(bodyRecord);
+            }
+            if (metaRecord) {
+              existingStore.put(metaRecord);
+            }
+          } else if (typeof cursor.delete === "function") {
+            cursor.delete();
+          }
+        }
+        cursor.continue();
       };
     }
   }
@@ -96,18 +279,16 @@ function upgradeTamatsuzuraDb(db, tx) {
   }
 }
 
-function estimateCachedDocBytes(rec) {
-  const body = rec && rec.document && typeof rec.document.body === "string" ? rec.document.body : "";
-  // UTF-16 string length * 2 approximates IndexedDB/JS heap footprint; add metadata overhead.
-  return body.length * 2 + 512;
-}
-
 function toCachedDocSummary(rec) {
-  if (!rec || !rec.document || typeof rec.ownerId !== "string" || typeof rec.cachedAt !== "string") {
+  if (!rec || typeof rec.ownerId !== "string" || typeof rec.cachedAt !== "string") {
     return null;
   }
-  const d = rec.document;
-  if (typeof d.id !== "string" || typeof d.title !== "string" || typeof d.format !== "string") {
+  const d = rec.summary && typeof rec.summary === "object"
+    ? rec.summary
+    : rec.document && typeof rec.document === "object"
+      ? rec.document
+      : null;
+  if (!d || typeof d.id !== "string" || typeof d.title !== "string" || typeof d.format !== "string") {
     return null;
   }
   return {
@@ -211,6 +392,7 @@ export {
   AUTH_PROFILE_KEY,
   AUTH_PROFILE_STORE,
   CACHED_DOCS_STORE,
+  CACHED_DOC_BODIES_STORE,
   COMPOSITE_DOC_STORES,
   CURSOR_POSITIONS_STORE,
   CURSOR_SAVE_DEBOUNCE_MS,
@@ -228,13 +410,17 @@ export {
   SYNC_CONFLICTS_STORE,
   USER_EXT_PREFS_STORE,
   compositeDocKey,
+  estimateCachedDocBodyBytes,
   estimateCachedDocBytes,
   getResolvedDb,
   invalidateSharedDb,
   isNonEmptyString,
   normalizeCompositeStoreRecord,
   openTamatsuzuraDb,
+  ownerDocKeyRange,
+  reconstructCachedDocument,
   resetSharedDbStateForTest,
+  splitCachedDocumentRecord,
   toCachedDocSummary,
   upgradeTamatsuzuraDb,
 };

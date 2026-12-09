@@ -10,7 +10,7 @@
 
 ## 現在地
 
-M0〜M63 完了済み。現在は **M64（クライアント描画・IndexedDB・Wasm 起動とサーバ書き込みの性能最適化）** を進行中です（Phase 1 完了、次: Phase 2。計画済みマイルストーン: M64〜M72）。
+M0〜M63 完了済み。現在は **M64（クライアント描画・IndexedDB・Wasm 起動とサーバ書き込みの性能最適化）** を進行中です（Phase 1〜2 完了、次: Phase 3。計画済みマイルストーン: M64〜M72）。
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
 | --- | --- | --- | --- |
@@ -34,7 +34,7 @@ M0〜M63 完了済み。現在は **M64（クライアント描画・IndexedDB�
 **M64: クライアント描画・IndexedDB・Wasm 起動とサーバ書き込みの性能最適化**
 
 - [x] **Phase 1**: クライアント描画・イベント・スクロール同期の最適化（`cursorMoved` スロットル・検索マッチ二分探索キャッシュ・分割スクロール座標キャッシュ・`MutationObserver` / `wheel` 限定・アウトライン／統計遅延化）
-- [ ] **Phase 2**: IndexedDB `cached_docs` メタ／本文分離＆`IDBKeyRange` 範囲走査・Wasm 並列動的 `import()`＋`preload`/`modulepreload` 注入・不要 `Show` 導出整理
+- [x] **Phase 2**: IndexedDB `cached_docs` メタ／本文分離＆`IDBKeyRange` 範囲走査・Wasm 並列動的 `import()`＋`preload`/`modulepreload` 注入・不要 `Show` 導出整理
 - [ ] **Phase 3**: サーバ書き込みロック短縮（ユーザー使用バイトカウンタ＋整合性再計算 CLI）・Warp 静的パスキャッシュ・計測検証・ドキュメント同期・完了アーカイブ
 
 ※ 完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md)、実稼働テスト手順は [LIVE_TESTS.md](./LIVE_TESTS.md) を参照。

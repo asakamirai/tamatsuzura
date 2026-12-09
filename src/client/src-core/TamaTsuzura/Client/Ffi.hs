@@ -3,6 +3,7 @@
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE StandaloneDeriving    #-}
 
 module TamaTsuzura.Client.Ffi
     ( -- * Fetch JSFFI 型・純粋エンコード/デコード
@@ -73,14 +74,14 @@ data RawFetchResult
       -- ^ HTTP レスポンスを受信した (HTTP ステータスコード, 任意の @X-TamaTsuzura-User-Id@ ヘッダ値, UTF-8 レスポンス本文)
     | RawFetchFailed !Text
       -- ^ ネットワーク切断・CORS/TLS 失敗・JS 実行時エラー等によりレスポンスを得られなかった
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | JSFFI 経由でブラウザ @fetch@ へ渡すシリアライズ済みリクエスト設定。
 data FetchJsOptions = FetchJsOptions
     { method  :: !Text
     , headers :: ![(Text, Text)]
     , body    :: !(Maybe Text)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance ToJSON FetchJsOptions where
     toJSON opts = Aeson.object
@@ -99,7 +100,7 @@ data FetchJsPayload = FetchJsPayload
     , authUserId :: !(Maybe Text)
     , body       :: !(Maybe Text)
     , errMsg     :: !(Maybe Text)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance FromJSON FetchJsPayload where
     parseJSON = Aeson.withObject "FetchJsPayload" $ \ obj ->
@@ -159,7 +160,7 @@ data FetchJsMeta = FetchJsMeta
     { method    :: !Text
     , headers   :: ![(Text, Text)]
     , timeoutMs :: !Int
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance ToJSON FetchJsMeta where
     toJSON meta = Aeson.object
@@ -492,7 +493,7 @@ data ClientBuildInfo = ClientBuildInfo
       -- ^ @sw.js@ と一致する 12 桁アセットハッシュ世代
     , deployedAt   :: !(Maybe Text)
       -- ^ @setup.sh@ が埋め込んだデプロイ日時 (UTC ISO 8601、ローカル起動時は @Nothing@)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance FromJSON ClientBuildInfo where
     parseJSON = Aeson.withObject "ClientBuildInfo" $ \ obj -> do
@@ -542,7 +543,7 @@ data ServiceWorkerStatus = ServiceWorkerStatus
       -- ^ インストール中 (@installing@) の新しい Service Worker があるか
     , cacheNames          :: ![Text]
       -- ^ 利用中の App Shell Cache Storage 名一覧
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance FromJSON ServiceWorkerStatus where
     parseJSON = Aeson.withObject "ServiceWorkerStatus" $ \ obj ->
@@ -588,7 +589,7 @@ data SwUpdateOutcome
       -- ^ ブラウザまたは非セキュアコンテキストのため Service Worker が利用不可
     | SwUpdateFailed !Text
       -- ^ @registration.update()@ 実行時にエラーが発生した (例: @SecurityError@ / ネットワーク障害)
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | 手動 Service Worker 更新確認の実行結果と更新後の稼働状態スナップショット。
 data SwUpdateCheckResult = SwUpdateCheckResult
@@ -596,7 +597,7 @@ data SwUpdateCheckResult = SwUpdateCheckResult
       -- ^ 更新確認の判定結果
     , status  :: !ServiceWorkerStatus
       -- ^ 更新確認後に再取得した Service Worker 状態
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 data RawSwUpdateCheckPayload = RawSwUpdateCheckPayload
     { outcome :: !Text
@@ -673,7 +674,7 @@ data CacheRebuildOutcome
       -- ^ オフラインのためキャッシュ消去を中断した (オフライン起動手段の保護)
     | CacheRebuildFailed !Text
       -- ^ SW 解除・Cache Storage 消去・再読み込みのいずれかでエラーが発生した
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | アプリキャッシュ再構築の実行結果。
 data CacheRebuildResult = CacheRebuildResult
@@ -683,7 +684,7 @@ data CacheRebuildResult = CacheRebuildResult
       -- ^ 登録解除した Service Worker 数
     , deletedCaches     :: ![Text]
       -- ^ 削除した App Shell Cache Storage 名一覧
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 data RawCacheRebuildPayload = RawCacheRebuildPayload
     { outcome           :: !Text
@@ -759,4 +760,15 @@ rebuildAppCache =
         , unregisteredCount = 0
         , deletedCaches     = []
         }
+#endif
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
+#ifndef WASM
+deriving instance Show RawFetchResult
+deriving instance Show ClientBuildInfo
+deriving instance Show ServiceWorkerStatus
+deriving instance Show SwUpdateOutcome
+deriving instance Show SwUpdateCheckResult
+deriving instance Show CacheRebuildOutcome
+deriving instance Show CacheRebuildResult
 #endif

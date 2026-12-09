@@ -1,8 +1,11 @@
-import "./editor-bridge.js";
 import { clearAppShellCacheAndServiceWorkers, flushPendingDraftsBestEffort } from "./browser-bridge.js";
 import { BrowserWasiShim } from "./wasi-shim.js";
 import ghcWasmJsffi from "./ghc_wasm_jsffi.js";
 import { getBootMessages } from "./messages.js";
+
+function loadEditorBridgeModule() {
+  return import("./editor-bridge.js");
+}
 
 // Resolve app-root URLs relative to this ES module (not window.location.href) so
 // per-document deep-link URLs (/documents/<docId> or /editor/documents/<docId>)
@@ -990,7 +993,18 @@ async function registerServiceWorker() {
   }
 }
 
-async function boot() {
+async function boot(options = {}) {
+  const instantiateWasmImpl =
+    typeof options.instantiateWasmImpl === "function" ? options.instantiateWasmImpl : instantiateWasm;
+  const loadEditorBridgeImpl =
+    typeof options.loadEditorBridgeImpl === "function"
+      ? options.loadEditorBridgeImpl
+      : loadEditorBridgeModule;
+  const registerServiceWorkerImpl =
+    typeof options.registerServiceWorkerImpl === "function"
+      ? options.registerServiceWorkerImpl
+      : registerServiceWorker;
+
   const wasi = new BrowserWasiShim({
     args: ["tamatsuzura-client"],
     env: [],
@@ -1003,14 +1017,19 @@ async function boot() {
   };
 
   const wasmUrl = new URL("./tamatsuzura-client.wasm", APP_BASE_URL).href;
-  const { instance } = await instantiateWasm(wasmUrl, importObject);
+  // Fetch/compile Wasm and dynamically import the CodeMirror editor bridge in parallel
+  // so parsing/downloading editor-bridge never delays starting the Wasm fetch.
+  const [{ instance }] = await Promise.all([
+    instantiateWasmImpl(wasmUrl, importObject),
+    loadEditorBridgeImpl(),
+  ]);
   Object.assign(wasmExports, instance.exports);
   wasi.initialize(instance);
 
   updateBootProgressUi({ phase: "launching" });
 
   // Register Service Worker after Wasm download/instantiation to avoid competing for first-load bandwidth.
-  registerServiceWorker();
+  registerServiceWorkerImpl();
 
   // Miso startApp draws onto an empty <body>
   document.body.textContent = "";

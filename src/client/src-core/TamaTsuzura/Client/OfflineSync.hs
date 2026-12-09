@@ -5,6 +5,7 @@
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
 {-# LANGUAGE ScopedTypeVariables   #-}
+{-# LANGUAGE StandaloneDeriving    #-}
 
 module TamaTsuzura.Client.OfflineSync
     ( -- * ネットワーク・オフラインキャッシュ・未同期保存キュー・競合退避型
@@ -224,7 +225,7 @@ data NetworkStatus
       -- ^ ネットワーク接続あり (ブラウザ @navigator.onLine == true@)
     | NetworkOffline
       -- ^ ネットワーク切断状態 (ブラウザ @navigator.onLine == false@)
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | オフライン起動・リロード時にキャッシュからセッションを復元するための認証プロフィール。
 -- セキュリティ上 CSRF トークンは保存せず公開プロフィール ('UserProfile') のみを保持し、
@@ -239,7 +240,7 @@ data CachedAuthProfile = CachedAuthProfile
       -- ^ キャッシュ格納日時 (UTC)
     , sessionExpiresAt :: !(Maybe UTCTime)
       -- ^ サーバから通知されたセッション失効日時 (UTC、未取得の既存レコードは 'Nothing')
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance ToJSON CachedAuthProfile where
     toJSON cap = Aeson.object $
@@ -285,7 +286,7 @@ data CachedDocument = CachedDocument
       -- ^ キャッシュされた文書スナップショット (本文・メタデータ・リビジョン番号を含む)
     , cachedAt :: !UTCTime
       -- ^ キャッシュ格納日時 (UTC)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance ToJSON CachedDocument where
     toJSON cd = Aeson.object
@@ -312,7 +313,7 @@ data CachedDocumentSummary = CachedDocumentSummary
       -- ^ 本文を除いた文書サマリ情報
     , cachedAt :: !UTCTime
       -- ^ キャッシュ格納日時 (UTC)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance FromJSON CachedDocumentSummary where
     parseJSON = Aeson.withObject "CachedDocumentSummary" $ \ obj ->
@@ -385,7 +386,7 @@ data BaseMetadataSnapshot = BaseMetadataSnapshot
       -- ^ 編集開始時点のタグ集合
     , isPinned :: !(Maybe Bool)
       -- ^ 編集開始時点のピン留め状態 (既存キャッシュ互換のため任意)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance ToJSON BaseMetadataSnapshot where
     toJSON bm = Aeson.object $
@@ -431,7 +432,7 @@ data PendingSyncSave = PendingSyncSave
       -- ^ オフラインで新規作成された未登録文書か (@True@ なら同期時に @POST /api/documents@ を実行し ID を付け替える)
     , queuedAt      :: !UTCTime
       -- ^ キューへ積まれた日時 (UTC)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance ToJSON PendingSyncSave where
     toJSON ps = Aeson.object $
@@ -478,7 +479,7 @@ data ConflictKind
       -- ^ HTTP 404 Not Found (サーバ側文書削除済み。3-way マージ不可、別文書救出のみ可)
     | ConflictPermanentRejected
       -- ^ HTTP 400/403/413 等の恒久エラーによる安全退避
-    deriving (Eq, Show)
+    deriving (Eq)
 
 instance ToJSON ConflictKind where
     toJSON ConflictRevisionMismatch  = Aeson.String "revision_mismatch"
@@ -509,7 +510,7 @@ data SyncConflict = SyncConflict
       -- ^ ユーザー向け競合理由メッセージ
     , kind       :: !ConflictKind
       -- ^ 退避原因種別 (409 競合 / 404 削除済み / 4xx 恒久拒否)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance ToJSON SyncConflict where
     toJSON sc = Aeson.object
@@ -546,7 +547,7 @@ data SyncStatus
       -- ^ 未同期の保存キューが待機中 (件数)
     | SyncConflictDetected !Int
       -- ^ 競合退避された変更が存在する (件数)
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | マルチタブ削除イベントの削除種別。
 -- 論理削除 (ゴミ箱移動) と完全削除 (復元不可) を区別し、
@@ -556,7 +557,7 @@ data TabDeleteKind
       -- ^ ゴミ箱移動 (論理削除・削除日時)
     | TabPermanentDelete
       -- ^ 完全削除または未同期ローカル文書の破棄
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | 同一ブラウザ上の他タブ間で @BroadcastChannel@ を介して交換する同期イベント。
 -- オンライン復帰時の重複 @POST@・偽 409・同時編集時の無警告上書きを防止する。
@@ -577,7 +578,7 @@ data TabSyncEvent
       -- ^ 他タブが Markdown 文書のローカル表示モード記憶を更新した (所有者, 文書 ID, 記憶モード)
     | TabAuthStateChanged !(Maybe UserId)
       -- ^ 他タブでログイン・新規登録・ログアウト・全端末失効・401 失効が発生した ('Nothing' は未認証、'Just uid' はログイン先ユーザー)
-    deriving (Eq, Show)
+    deriving (Eq)
 
 -- | エディタ領域の表示モード。
 data EditorViewMode
@@ -587,7 +588,7 @@ data EditorViewMode
       -- ^ エディタ + Markdown プレビューの左右分割表示 (広幅画面向け)
     | ModePreview
       -- ^ Markdown プレビュー単体表示
-    deriving (Eq, Show)
+    deriving (Eq)
 
 instance ToJSON EditorViewMode where
     toJSON ModeEdit    = Aeson.String "edit"
@@ -706,7 +707,7 @@ data ThemeMode
       -- ^ 常にライトテーマで表示する
     | ThemeDark
       -- ^ 常にダークテーマで表示する
-    deriving (Eq, Show)
+    deriving (Eq)
 
 instance ToJSON ThemeMode where
     toJSON ThemeSystem = Aeson.String "system"
@@ -728,7 +729,7 @@ data EditorFontSize
       -- ^ 標準サイズ (16px)
     | FontLarge
       -- ^ 大サイズ (18px)
-    deriving (Eq, Show)
+    deriving (Eq)
 
 instance ToJSON EditorFontSize where
     toJSON FontSmall  = Aeson.String "small"
@@ -750,7 +751,7 @@ data LayoutDensity
       -- ^ 画面幅を問わず標準レイアウトを維持
     | DensityCompact
       -- ^ 画面幅を問わずコンパクトレイアウトを適用
-    deriving (Eq, Show)
+    deriving (Eq)
 
 instance ToJSON LayoutDensity where
     toJSON DensityAuto     = Aeson.String "auto"
@@ -772,7 +773,7 @@ data ExtQuickBarMode
       -- ^ 画面幅・レイアウト密度を問わず展開
     | ExtQuickBarCollapsed
       -- ^ 画面幅・レイアウト密度を問わず折りたたみ
-    deriving (Eq, Show)
+    deriving (Eq)
 
 instance ToJSON ExtQuickBarMode where
     toJSON ExtQuickBarAuto      = Aeson.String "auto"
@@ -794,7 +795,7 @@ data MobileToolbarPosition
       -- ^ 画面最下段の固定ドックへ配置 (右手片手操作向け)
     | ToolbarBottomLeft
       -- ^ 画面最下段の固定ドックへ配置 (左手片手操作向け・左右ミラー)
-    deriving (Eq, Show)
+    deriving (Eq)
 
 instance ToJSON MobileToolbarPosition where
     toJSON ToolbarTop         = Aeson.String "top"
@@ -816,7 +817,7 @@ data EditorFontFamily
       -- ^ ゴシック体 (メモ・一般文書向け)
     | FontFamilySerif
       -- ^ 明朝体 (小説・日本語長文執筆向け)
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
 
 instance ToJSON EditorFontFamily where
     toJSON FontFamilyMono  = Aeson.String "mono"
@@ -838,7 +839,7 @@ data EditorLineHeight
       -- ^ 標準 (1.7、既定)
     | LineHeightRelaxed
       -- ^ 広め (2.0)
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
 
 instance ToJSON EditorLineHeight where
     toJSON LineHeightTight   = Aeson.String "tight"
@@ -858,7 +859,7 @@ data EditorContentWidth
       -- ^ ペイン全幅表示 (既定)
     | ContentWidthReadable
       -- ^ 中央寄せ読書幅 (最大 46rem)
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
 
 instance ToJSON EditorContentWidth where
     toJSON ContentWidthFull     = Aeson.String "full"
@@ -876,7 +877,7 @@ data PreviewWritingDirection
       -- ^ 横書き (既定)
     | WritingVertical
       -- ^ 縦書き (@writing-mode: vertical-rl@・小説・日本語文芸向け)
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
 
 instance ToJSON PreviewWritingDirection where
     toJSON WritingHorizontal = Aeson.String "horizontal"
@@ -944,7 +945,7 @@ data DisplaySettings = DisplaySettings
       -- ^ 端末共通の表示設定 (11 項目) をマルチ端末間でサーバ同期するか (端末固有オプトアウト設定、既定 'True')
     , rememberDocViewMode     :: !Bool
       -- ^ Markdown 文書ごとのプレビュー状態 (編集・分割・閲覧) を端末ローカルに記憶するか (端末固有設定、既定 'True')
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 既定の表示設定 (システム追従・標準文字サイズ・等幅・標準行間・全幅・行番号表示・折り返しON・タイプライターOFF・自動レイアウト密度・補助バー展開・拡張クイックバー自動・操作バー上部・不可視文字非表示・サイドバー展開・分割比率 50%・スクロール同期ON・横書きプレビュー・表示設定同期ON・文書別表示モード記憶ON)。
 defaultDisplaySettings :: DisplaySettings
@@ -1127,7 +1128,7 @@ data UserExtensionPrefs = UserExtensionPrefs
       -- ^ サーバ未送信のローカル設定変更があるか
     , lastSyncedPayload :: !(Maybe UserPreferencesPayload)
       -- ^ 直近同期確定時の共通祖先ペイロード (409 競合時・オフライン復帰時の 3-way マージ用)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 空の既定 'UserExtensionPrefs'。
 defaultUserExtensionPrefs :: UserExtensionPrefs
@@ -1301,7 +1302,7 @@ data UserExtPrefsRecord = UserExtPrefsRecord
     , prefsVersionRaw   :: !Int
     , prefsDirtyRaw     :: !Bool
     , lastSyncedRaw     :: !(Maybe UserPreferencesPayload)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance FromJSON UserExtPrefsRecord where
     parseJSON = Aeson.withObject "UserExtPrefsRecord" $ \ obj ->
@@ -1320,7 +1321,7 @@ data UserExtPrefsPayload = UserExtPrefsPayload
     { ok     :: !Bool
     , prefs  :: !(Maybe UserExtPrefsRecord)
     , errMsg :: !(Maybe Text)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance FromJSON UserExtPrefsPayload where
     parseJSON = Aeson.withObject "UserExtPrefsPayload" $ \ obj ->
@@ -1458,7 +1459,7 @@ data DocumentCursorPosition = DocumentCursorPosition
       -- ^ エディタ内スクロール位置 (px、0 以上)
     , updatedAt    :: !UTCTime
       -- ^ 最終更新日時 (UTC、LRU 上限整理用)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance ToJSON DocumentCursorPosition where
     toJSON pos = Aeson.object
@@ -1609,7 +1610,7 @@ data DocumentViewMode = DocumentViewMode
       -- ^ 記憶済み表示モード (編集・分割・閲覧)
     , updatedAt :: !UTCTime
       -- ^ 最終更新日時 (UTC、LRU 上限整理用)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance ToJSON DocumentViewMode where
     toJSON rec = Aeson.object
@@ -1683,10 +1684,10 @@ data OfflineStore = OfflineStore
       -- ^ 取得・保存済み文書をローカルキャッシュへ格納し、IndexedDB 書き込み成否を返す
     , deleteCachedDocument        :: !(UserId -> DocumentId -> IO ())
       -- ^ 指定ユーザー・文書をローカルキャッシュから削除する
-    , listCachedDocuments         :: !(IO (Either Text [CachedDocument]))
-      -- ^ キャッシュ済み文書一覧をフル本文付きで読み込む (オフライン一括エクスポート・テスト用)
-    , listCachedDocumentSummaries :: !(IO (Either Text [CachedDocumentSummary]))
-      -- ^ キャッシュ済み文書の軽量メタデータ一覧のみを読み込む (起動時の Wasm メモリ最適化用)
+    , listCachedDocuments         :: !(UserId -> IO (Either Text [CachedDocument]))
+      -- ^ 指定ユーザーのキャッシュ済み文書一覧をフル本文付きで読み込む (オフライン一括エクスポート・テスト用)
+    , listCachedDocumentSummaries :: !(UserId -> IO (Either Text [CachedDocumentSummary]))
+      -- ^ 指定ユーザーのキャッシュ済み文書の軽量メタデータ一覧のみを IDBKeyRange で読み込む (起動時の Wasm メモリ最適化用)
     , getCachedDocument           :: !(UserId -> DocumentId -> IO (Either Text (Maybe CachedDocument)))
       -- ^ 指定ユーザー・文書のフル本文を IndexedDB からオンデマンドで 1 件取得する
     , searchCachedDocumentIds     :: !(UserId -> Text -> IO (Either Text [DocumentId]))
@@ -1695,14 +1696,14 @@ data OfflineStore = OfflineStore
       -- ^ 未同期保存キュー項目を格納・更新し、IndexedDB トランザクション完了を保証する
     , deletePendingSave           :: !(UserId -> DocumentId -> IO ())
       -- ^ 指定ユーザー・文書の未同期保存キュー項目を削除する
-    , listPendingSaves            :: !(IO (Either Text [PendingSyncSave]))
-      -- ^ 未同期保存キュー一覧を読み込む
+    , listPendingSaves            :: !(UserId -> IO (Either Text [PendingSyncSave]))
+      -- ^ 指定ユーザーの未同期保存キュー一覧を IDBKeyRange で範囲走査して読み込む
     , putSyncConflict             :: !(SyncConflict -> IO (Either Text ()))
       -- ^ 競合退避レコードを格納し、IndexedDB トランザクション完了を保証する
     , deleteSyncConflict          :: !(UserId -> DocumentId -> IO ())
       -- ^ 指定ユーザー・文書の競合退避レコードを削除する
-    , listSyncConflicts           :: !(IO (Either Text [SyncConflict]))
-      -- ^ 競合退避レコード一覧を読み込む
+    , listSyncConflicts           :: !(UserId -> IO (Either Text [SyncConflict]))
+      -- ^ 指定ユーザーの競合退避レコード一覧を IDBKeyRange で範囲走査して読み込む
     , clearUserOfflineData        :: !(UserId -> IO ())
       -- ^ 指定ユーザーの保留デバウンスタイマーを取消したうえで、全ローカルストアおよび所有者一致の @auth_profile@ を消去する (明示的ログアウト・全セッション失効・オフラインローカルログアウト用)
     , clearUserCachedDocs         :: !(UserId -> IO ())
@@ -1774,7 +1775,7 @@ data AuthProfilePayload = AuthProfilePayload
     { ok      :: !Bool
     , profile :: !(Maybe CachedAuthProfile)
     , errMsg  :: !(Maybe Text)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance FromJSON AuthProfilePayload where
     parseJSON = Aeson.withObject "AuthProfilePayload" $ \ obj ->
@@ -1815,7 +1816,7 @@ data StoreListPayload a = StoreListPayload
     { ok     :: !Bool
     , items  :: !(Maybe [a])
     , errMsg :: !(Maybe Text)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance FromJSON a => FromJSON (StoreListPayload a) where
     parseJSON = Aeson.withObject "StoreListPayload" $ \ obj ->
@@ -1838,11 +1839,11 @@ decodeStoreListJson storeLabel rawJson =
     ePayload :: Either String (StoreListPayload a)
     ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
 
--- | JSFFI の @listCachedDocuments()@ 応答 JSON をデコードする。
+-- | JSFFI の @listCachedDocuments(ownerId)@ 応答 JSON をデコードする。
 decodeCachedDocumentListJson :: Text -> Either Text [CachedDocument]
 decodeCachedDocumentListJson = decodeStoreListJson "cached_docs"
 
--- | JSFFI の @listCachedDocumentSummaries()@ 応答 JSON をデコードする。
+-- | JSFFI の @listCachedDocumentSummaries(ownerId)@ 応答 JSON をデコードする。
 decodeCachedDocumentSummaryListJson :: Text -> Either Text [CachedDocumentSummary]
 decodeCachedDocumentSummaryListJson = decodeStoreListJson "cached_docs_summaries"
 
@@ -1850,7 +1851,7 @@ data StoreItemPayload a = StoreItemPayload
     { ok     :: !Bool
     , item   :: !(Maybe a)
     , errMsg :: !(Maybe Text)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance FromJSON a => FromJSON (StoreItemPayload a) where
     parseJSON = Aeson.withObject "StoreItemPayload" $ \ obj ->
@@ -1859,7 +1860,7 @@ instance FromJSON a => FromJSON (StoreItemPayload a) where
             <*> obj Aeson..:? "item"
             <*> obj Aeson..:? "error"
 
--- | JSFFI の @getCachedDocument(docId)@ 応答 JSON (@{ ok, item, error }@) をデコードする。
+-- | JSFFI の @getCachedDocument(ownerId, docId)@ 応答 JSON (@{ ok, item, error }@) をデコードする。
 decodeCachedDocumentMaybeJson :: Text -> Either Text (Maybe CachedDocument)
 decodeCachedDocumentMaybeJson rawJson =
     case ePayload of
@@ -1872,22 +1873,22 @@ decodeCachedDocumentMaybeJson rawJson =
     ePayload :: Either String (StoreItemPayload CachedDocument)
     ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
 
--- | JSFFI の @listPendingSaves()@ 応答 JSON をデコードする。
+-- | JSFFI の @listPendingSaves(ownerId)@ 応答 JSON をデコードする。
 decodePendingSyncSaveListJson :: Text -> Either Text [PendingSyncSave]
 decodePendingSyncSaveListJson = decodeStoreListJson "pending_saves"
 
--- | JSFFI の @searchCachedDocumentIds()@ 応答 JSON をデコードする。
+-- | JSFFI の @searchCachedDocumentIds(ownerId, query)@ 応答 JSON をデコードする。
 decodeDocumentIdListJson :: Text -> Either Text [DocumentId]
 decodeDocumentIdListJson = decodeStoreListJson "cached_docs_search"
 
--- | JSFFI の @listSyncConflicts()@ 応答 JSON をデコードする。
+-- | JSFFI の @listSyncConflicts(ownerId)@ 応答 JSON をデコードする。
 decodeSyncConflictListJson :: Text -> Either Text [SyncConflict]
 decodeSyncConflictListJson = decodeStoreListJson "sync_conflicts"
 
 data StoreWritePayload = StoreWritePayload
     { ok     :: !Bool
     , errMsg :: !(Maybe Text)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 instance FromJSON StoreWritePayload where
     parseJSON = Aeson.withObject "StoreWritePayload" $ \ obj ->
@@ -2342,16 +2343,16 @@ noopOfflineStore = OfflineStore
     , loadCachedAuthProfile       = pure (Right Nothing)
     , putCachedDocument           = \ _ -> pure (Right ())
     , deleteCachedDocument        = \ _ _ -> pure ()
-    , listCachedDocuments         = pure (Right [])
-    , listCachedDocumentSummaries = pure (Right [])
+    , listCachedDocuments         = \ _ -> pure (Right [])
+    , listCachedDocumentSummaries = \ _ -> pure (Right [])
     , getCachedDocument           = \ _ _ -> pure (Right Nothing)
     , searchCachedDocumentIds     = \ _ _ -> pure (Right [])
     , putPendingSave              = \ _ -> pure (Right ())
     , deletePendingSave           = \ _ _ -> pure ()
-    , listPendingSaves            = pure (Right [])
+    , listPendingSaves            = \ _ -> pure (Right [])
     , putSyncConflict             = \ _ -> pure (Right ())
     , deleteSyncConflict          = \ _ _ -> pure ()
-    , listSyncConflicts           = pure (Right [])
+    , listSyncConflicts           = \ _ -> pure (Right [])
     , clearUserOfflineData        = \ _ -> pure ()
     , clearUserCachedDocs         = \ _ -> pure ()
     , cancelPendingLocalWrites    = \ _ -> pure ()
@@ -2406,12 +2407,12 @@ foreign import javascript safe
     jsDeleteCachedDocument :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listCachedDocuments === 'function') { return await globalThis.__tamatsuzuraOffline.listCachedDocuments(); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
-    jsListCachedDocuments :: IO JSVal
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listCachedDocuments === 'function') { return await globalThis.__tamatsuzuraOffline.listCachedDocuments($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    jsListCachedDocuments :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listCachedDocumentSummaries === 'function') { return await globalThis.__tamatsuzuraOffline.listCachedDocumentSummaries(); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
-    jsListCachedDocumentSummaries :: IO JSVal
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listCachedDocumentSummaries === 'function') { return await globalThis.__tamatsuzuraOffline.listCachedDocumentSummaries($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    jsListCachedDocumentSummaries :: JSVal -> IO JSVal
 
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.getCachedDocument === 'function') { return await globalThis.__tamatsuzuraOffline.getCachedDocument($1, $2); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
@@ -2430,8 +2431,8 @@ foreign import javascript safe
     jsDeletePendingSave :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listPendingSaves === 'function') { return await globalThis.__tamatsuzuraOffline.listPendingSaves(); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
-    jsListPendingSaves :: IO JSVal
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listPendingSaves === 'function') { return await globalThis.__tamatsuzuraOffline.listPendingSaves($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    jsListPendingSaves :: JSVal -> IO JSVal
 
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putSyncConflict === 'function') { return await globalThis.__tamatsuzuraOffline.putSyncConflict($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
@@ -2442,8 +2443,8 @@ foreign import javascript safe
     jsDeleteSyncConflict :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listSyncConflicts === 'function') { return await globalThis.__tamatsuzuraOffline.listSyncConflicts(); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
-    jsListSyncConflicts :: IO JSVal
+    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listSyncConflicts === 'function') { return await globalThis.__tamatsuzuraOffline.listSyncConflicts($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    jsListSyncConflicts :: JSVal -> IO JSVal
 
 foreign import javascript safe
     "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.clearUserOfflineData === 'function') { return await globalThis.__tamatsuzuraOffline.clearUserOfflineData($1); } return JSON.stringify({ ok: true }); })()"
@@ -2809,17 +2810,19 @@ browserOfflineStore = OfflineStore
         _      <- jsDeleteCachedDocument uidVal idVal
         pure ()
 
-    listCachedBrowser :: IO (Either Text [CachedDocument])
-    listCachedBrowser = do
-        rawVal  <- jsListCachedDocuments
+    listCachedBrowser :: UserId -> IO (Either Text [CachedDocument])
+    listCachedBrowser uid = do
+        uidVal  <- toJSVal (toText uid)
+        rawVal  <- jsListCachedDocuments uidVal
         mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
         pure $ case mRawTxt of
             Nothing     -> Left "JSFFI listCachedDocuments returned a non-string value"
             Just rawTxt -> decodeCachedDocumentListJson rawTxt
 
-    listCachedSummariesBrowser :: IO (Either Text [CachedDocumentSummary])
-    listCachedSummariesBrowser = do
-        rawVal  <- jsListCachedDocumentSummaries
+    listCachedSummariesBrowser :: UserId -> IO (Either Text [CachedDocumentSummary])
+    listCachedSummariesBrowser uid = do
+        uidVal  <- toJSVal (toText uid)
+        rawVal  <- jsListCachedDocumentSummaries uidVal
         mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
         pure $ case mRawTxt of
             Nothing     -> Left "JSFFI listCachedDocumentSummaries returned a non-string value"
@@ -2858,9 +2861,10 @@ browserOfflineStore = OfflineStore
         _      <- jsDeletePendingSave uidVal idVal
         pure ()
 
-    listPendingBrowser :: IO (Either Text [PendingSyncSave])
-    listPendingBrowser = do
-        rawVal  <- jsListPendingSaves
+    listPendingBrowser :: UserId -> IO (Either Text [PendingSyncSave])
+    listPendingBrowser uid = do
+        uidVal  <- toJSVal (toText uid)
+        rawVal  <- jsListPendingSaves uidVal
         mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
         pure $ case mRawTxt of
             Nothing     -> Left "JSFFI listPendingSaves returned a non-string value"
@@ -2879,9 +2883,10 @@ browserOfflineStore = OfflineStore
         _      <- jsDeleteSyncConflict uidVal idVal
         pure ()
 
-    listConflictBrowser :: IO (Either Text [SyncConflict])
-    listConflictBrowser = do
-        rawVal  <- jsListSyncConflicts
+    listConflictBrowser :: UserId -> IO (Either Text [SyncConflict])
+    listConflictBrowser uid = do
+        uidVal  <- toJSVal (toText uid)
+        rawVal  <- jsListSyncConflicts uidVal
         mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
         pure $ case mRawTxt of
             Nothing     -> Left "JSFFI listSyncConflicts returned a non-string value"
@@ -2997,4 +3002,33 @@ coarsePointerSub toAction sink _getModel = do
     jsSubscribeCoarsePointer cb
 #else
 coarsePointerSub _toAction _sink _getModel = pure ()
+#endif
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
+#ifndef WASM
+deriving instance Show NetworkStatus
+deriving instance Show CachedAuthProfile
+deriving instance Show CachedDocument
+deriving instance Show CachedDocumentSummary
+deriving instance Show BaseMetadataSnapshot
+deriving instance Show PendingSyncSave
+deriving instance Show ConflictKind
+deriving instance Show SyncConflict
+deriving instance Show SyncStatus
+deriving instance Show TabDeleteKind
+deriving instance Show TabSyncEvent
+deriving instance Show EditorViewMode
+deriving instance Show ThemeMode
+deriving instance Show EditorFontSize
+deriving instance Show LayoutDensity
+deriving instance Show ExtQuickBarMode
+deriving instance Show MobileToolbarPosition
+deriving instance Show EditorFontFamily
+deriving instance Show EditorLineHeight
+deriving instance Show EditorContentWidth
+deriving instance Show PreviewWritingDirection
+deriving instance Show DisplaySettings
+deriving instance Show UserExtensionPrefs
+deriving instance Show DocumentCursorPosition
+deriving instance Show DocumentViewMode
 #endif

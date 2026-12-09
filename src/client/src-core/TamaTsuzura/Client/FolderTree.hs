@@ -1,6 +1,8 @@
+{-# LANGUAGE CPP                   #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE StandaloneDeriving    #-}
 
 -- | サイドバーの折りたたみフォルダ階層ツリー構築・オフラインフォルダ件数集計・
 -- 文書複製リクエスト構築を担う純粋ロジックモジュール。
@@ -66,7 +68,7 @@ data FolderSelection
       -- ^ 未分類 (ルート直下・@folder IS NULL@) のみ
     | FolderSelectPath !FolderPath
       -- ^ 指定したフォルダパスで絞り込み
-    deriving (Eq, Ord, Show)
+    deriving (Eq, Ord)
 
 -- | 'FolderSelection' から具体的な選択フォルダパスを取り出す。
 -- 「すべて」および「未分類 (ルート)」では 'Nothing' を返す。
@@ -97,7 +99,7 @@ data FolderTreeNode = FolderTreeNode
       -- ^ 当該フォルダ直下および全配下サブフォルダの合計文書件数 (@>= directCount@)
     , children     :: ![FolderTreeNode]
       -- ^ 直下の子フォルダ一覧 (パス昇順)
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 折りたたみ状態を反映して可視行へフラット化した描画用ツリー行。
 data FolderTreeRow = FolderTreeRow
@@ -115,7 +117,7 @@ data FolderTreeRow = FolderTreeRow
       -- ^ 子フォルダを持つか (開閉トグルボタン表示判定用)
     , isExpanded   :: !Bool
       -- ^ 現在展開中か (子フォルダを持たない場合は常に 'False')
-    } deriving (Eq, Show)
+    } deriving (Eq)
 
 -- | 'FolderListResponse' から中間親フォルダを補完しつつ階層ツリーを構築する。
 buildFolderTree :: FolderListResponse -> [FolderTreeNode]
@@ -300,3 +302,10 @@ buildDuplicateDocumentRequest untitledCopyLabel copySuffix sourceDoc = do
         , tags     = sourceDoc.tags
         , isPinned = False
         }
+
+-- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
+#ifndef WASM
+deriving instance Show FolderSelection
+deriving instance Show FolderTreeNode
+deriving instance Show FolderTreeRow
+#endif

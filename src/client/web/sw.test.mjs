@@ -1290,3 +1290,128 @@ describe("Trusted Types CSP & Service Worker policy", () => {
     assert.ok(htCspMatch[1].includes("trusted-types tamatsuzura-sw"));
   });
 });
+
+describe("M64 Phase 2: setup.sh PUBLIC_URL_PATH expansion and validation for preload / modulepreload links", () => {
+  it("rewrites all preload and modulepreload links for subdirectory PUBLIC_URL_PATH, preserves root paths, and rejects malformed links", () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "tt-m64-setup-preload-"));
+    try {
+      const bundleDir = path.join(tmpBase, "bundle");
+      fs.mkdirSync(path.join(bundleDir, "dist/server"), { recursive: true });
+      fs.mkdirSync(path.join(bundleDir, "dist/web/icons"), { recursive: true });
+      fs.mkdirSync(path.join(bundleDir, "templates"), { recursive: true });
+
+      fs.copyFileSync(path.join(REPO_ROOT, "deploy_assets/setup.sh"), path.join(bundleDir, "setup.sh"));
+      fs.chmodSync(path.join(bundleDir, "setup.sh"), 0o755);
+      for (const tpl of ["api.cgi.in", "admin-wrapper.sh.in", "htaccess.in"]) {
+        fs.copyFileSync(
+          path.join(REPO_ROOT, "deploy_assets/templates", tpl),
+          path.join(bundleDir, "templates", tpl)
+        );
+      }
+      fs.writeFileSync(path.join(bundleDir, "dist/server/tamatsuzura-cgi"), "#!/bin/sh\n", { mode: 0o755 });
+      fs.writeFileSync(path.join(bundleDir, "dist/server/tamatsuzura-admin"), "#!/bin/sh\n", { mode: 0o755 });
+      fs.copyFileSync(path.join(WEB_DIR, "sw.js"), path.join(bundleDir, "dist/web/sw.js"));
+
+      const preloadBlock = [
+        '  <link rel="preload" href="/tamatsuzura-client.aaaaaaaaaaaa.wasm" as="fetch" type="application/wasm" crossorigin="anonymous">',
+        '  <link rel="modulepreload" href="/index.bbbbbbbbbbbb.js">',
+        '  <link rel="modulepreload" href="/browser-bridge.cccccccccccc.js">',
+        '  <link rel="modulepreload" href="/zip-writer.dddddddddddd.js">',
+        '  <link rel="modulepreload" href="/wasi-shim.eeeeeeeeeeee.js">',
+        '  <link rel="modulepreload" href="/ghc_wasm_jsffi.ffffffffffff.js">',
+        '  <link rel="modulepreload" href="/messages.111111111111.js">',
+        '  <link rel="modulepreload" href="/editor-bridge.222222222222.js">',
+      ].join("\n");
+
+      const htmlWithPreloads = fs
+        .readFileSync(path.join(WEB_DIR, "index.html"), "utf8")
+        .replace(
+          '<link rel="stylesheet" href="/styles.css">',
+          `<link rel="stylesheet" href="/styles.999999999999.css">\n${preloadBlock}`
+        )
+        .replace('src="/index.js"', 'src="/index.bbbbbbbbbbbb.js"');
+      fs.writeFileSync(path.join(bundleDir, "dist/web/index.html"), htmlWithPreloads, "utf8");
+
+      const runSetup = (name, publicUrlPath) => {
+        const internalDir = path.join(tmpBase, `internal-${name}`);
+        const publicDir = path.join(tmpBase, `public-${name}`);
+        fs.writeFileSync(
+          path.join(bundleDir, "deploy.conf"),
+          [
+            `INTERNAL_DIR="${internalDir}"`,
+            `PUBLIC_DIR="${publicDir}"`,
+            `PUBLIC_URL_PATH="${publicUrlPath}"`,
+            'PUBLIC_ORIGIN="https://example.com"',
+            "USE_HTTPS=true",
+            "ALLOW_REGISTRATION=false",
+            'COOKIE_NAME="tamatsuzura_session"',
+            "SESSION_TTL_SECONDS=604800",
+            "DB_BUSY_TIMEOUT_MS=5000",
+            "TRUST_PROXY_HEADERS=false",
+          ].join("\n") + "\n",
+          "utf8"
+        );
+        const res = spawnSync("bash", [path.join(bundleDir, "setup.sh")], {
+          cwd: bundleDir,
+          encoding: "utf8",
+        });
+        return { res, publicDir };
+      };
+
+      // 1. Subdirectory deployment rewrites every preload / modulepreload link cleanly
+      const sub = runSetup("sub", "/editor");
+      assert.equal(sub.res.status, 0, sub.res.stderr);
+      const subHtml = fs.readFileSync(path.join(sub.publicDir, "index.html"), "utf8");
+      assert.ok(
+        subHtml.includes(
+          '<link rel="preload" href="/editor/tamatsuzura-client.aaaaaaaaaaaa.wasm" as="fetch" type="application/wasm" crossorigin="anonymous">'
+        )
+      );
+      for (const expected of [
+        "/editor/index.bbbbbbbbbbbb.js",
+        "/editor/browser-bridge.cccccccccccc.js",
+        "/editor/zip-writer.dddddddddddd.js",
+        "/editor/wasi-shim.eeeeeeeeeeee.js",
+        "/editor/ghc_wasm_jsffi.ffffffffffff.js",
+        "/editor/messages.111111111111.js",
+        "/editor/editor-bridge.222222222222.js",
+      ]) {
+        assert.ok(
+          subHtml.includes(`<link rel="modulepreload" href="${expected}">`),
+          `Missing rewritten modulepreload: ${expected}`
+        );
+      }
+      // No preload / modulepreload link remains unprefixed
+      const unprefixed = subHtml
+        .split("\n")
+        .filter((line) => /rel="(?:module)?preload"/.test(line) && !line.includes('href="/editor/'));
+      assert.deepEqual(unprefixed, []);
+
+      // 2. Origin-root deployment preserves leading "/" without doubling slashes
+      const root = runSetup("root", "");
+      assert.equal(root.res.status, 0, root.res.stderr);
+      const rootHtml = fs.readFileSync(path.join(root.publicDir, "index.html"), "utf8");
+      assert.ok(
+        rootHtml.includes(
+          '<link rel="preload" href="/tamatsuzura-client.aaaaaaaaaaaa.wasm" as="fetch" type="application/wasm" crossorigin="anonymous">'
+        )
+      );
+      assert.ok(rootHtml.includes('<link rel="modulepreload" href="/editor-bridge.222222222222.js">'));
+
+      // 3. Non-canonical attribute order (href before rel) fails bundle validation loudly
+      const brokenHtml = fs
+        .readFileSync(path.join(WEB_DIR, "index.html"), "utf8")
+        .replace(
+          '<link rel="stylesheet" href="/styles.css">',
+          '<link rel="stylesheet" href="/styles.999999999999.css">\n  <link href="/editor-bridge.222222222222.js" rel="modulepreload">'
+        )
+        .replace('src="/index.js"', 'src="/index.bbbbbbbbbbbb.js"');
+      fs.writeFileSync(path.join(bundleDir, "dist/web/index.html"), brokenHtml, "utf8");
+      const broken = runSetup("broken", "/editor");
+      assert.notEqual(broken.res.status, 0);
+      assert.match(broken.res.stderr, /preload\/modulepreload/);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+});

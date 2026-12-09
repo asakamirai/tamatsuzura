@@ -1054,9 +1054,9 @@ handleTabEventReceived env ev = do
                 when (isNothing st.savingDocument) (reloadDocumentsForCurrentFilter env)
         (Just uid, TabPendingUpdated evUid) | uid == evUid ->
             io $ do
-                eSummaries <- env.offlineStore.listCachedDocumentSummaries
-                ePending   <- env.offlineStore.listPendingSaves
-                TabPendingReloaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts
+                eSummaries <- env.offlineStore.listCachedDocumentSummaries uid
+                ePending   <- env.offlineStore.listPendingSaves uid
+                TabPendingReloaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts uid
         (Just uid, TabSyncLockReleased evUid) | uid == evUid ->
             if st.syncLockRequesting
                 then modify (\ s -> s { retrySyncAfterLockFail = True })
