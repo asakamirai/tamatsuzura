@@ -265,6 +265,7 @@ import           TamaTsuzura.Client.Update.Core
     , triggerSaveCurrentDocument
     , cacheDocumentLocally
     , queueOfflineDraftSave
+    , scheduleReconnectProbeIfOnline
     , stashSaveConflictFromDraft
     , syncEditorFromCurrentState
     , syncEditorForOpen
@@ -357,15 +358,18 @@ handleSelectSortOrder env nextSort = do
         modify (\ s -> s { filterState = s.filterState { sortOrder = nextSort } })
         reloadDocumentsForCurrentFilter env
 
--- | 'TagsLoaded' アクションを処理する: @GET /api/tags@ の結果受信 (認証セッション世代番号, 結果)
+-- | 'TagsLoaded' アクションを処理する: @GET /api/tags?status=...@ の結果受信 (認証セッション世代番号, 対象ステータス, 結果)
 handleTagsLoaded ::
        ClientEnv
     -> Int
+    -> DocumentStatusFilter
     -> Either ApiClientError TagListResponse
     -> Effect () () ClientState ClientAction
-handleTagsLoaded env seqNo eTags =
-    guardAuthResponse env seqNo eTags $
-        modify (applyTagsResult eTags)
+handleTagsLoaded env seqNo fetchedStatus eTags =
+    guardAuthResponse env seqNo eTags $ do
+        st <- get
+        when (fetchedStatus == st.filterState.status) $
+            modify (applyTagsResult eTags)
 
 -- | 'FoldersLoaded' アクションを処理する: @GET /api/folders?status=...@ の結果受信 (認証セッション世代番号, 対象ステータス, 結果)
 handleFoldersLoaded ::
@@ -516,6 +520,7 @@ handleDocumentPinToggled env seqNo docId nextPinned eSummary =
                     , networkStatus = NetworkOffline
                     }
                 applyOfflinePinToggle env uid docId nextPinned
+                scheduleReconnectProbeIfOnline env
             Left err ->
                 modify (applyDocumentPinned env.messages docId (Left err))
 
@@ -588,6 +593,7 @@ handleDuplicateSourceLoaded env seqNo docId eDoc =
                 | isNetworkError err, Just uid <- currentUserId st -> do
                     modify (\ s -> s { networkStatus = NetworkOffline })
                     duplicateDocumentOffline env uid docId
+                    scheduleReconnectProbeIfOnline env
                 | otherwise ->
                     modify $ \ s -> s
                         { duplicatingDocId = Nothing
@@ -629,6 +635,7 @@ handleDocumentDuplicated env seqNo eDoc =
                 | isNetworkError err, Just uid <- currentUserId stBefore, Just srcId <- stBefore.duplicatingDocId -> do
                     modify (\ s -> s { networkStatus = NetworkOffline })
                     duplicateDocumentOffline env uid srcId
+                    scheduleReconnectProbeIfOnline env
                 | otherwise ->
                     modify $ \ s -> s
                         { duplicatingDocId = Nothing
@@ -1045,6 +1052,7 @@ handleDocumentCreated env seqNo eDoc =
                     , networkStatus                = NetworkOffline
                     }
                 createLocalOfflineDocument env
+                scheduleReconnectProbeIfOnline env
             _ -> do
                 let shouldReloadList :: Bool
                     shouldReloadList = stBefore.pendingListReloadAfterCreate
@@ -1634,6 +1642,7 @@ handleDocumentSaved env seqNo docId eDoc =
                         , networkStatus      = NetworkOffline
                         }
                     queueOfflineDraftSave env docId stBefore.savingBaseDocument sentDraft
+                    scheduleReconnectProbeIfOnline env
                 | isConflictError err, Just (inFlightId, sentDraft) <- stBefore.savingDocument, inFlightId == docId -> do
                     let (conflictKind, reasonText) =
                             if isDocumentInTrashError err

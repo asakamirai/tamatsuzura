@@ -734,8 +734,8 @@ updateClientCore env action = case action of
         UpdateDocs.handleMoreDocumentsLoaded env a1 a2 a3 a4
     SelectSortOrder a1 ->
         UpdateDocs.handleSelectSortOrder env a1
-    TagsLoaded a1 a2 ->
-        UpdateDocs.handleTagsLoaded env a1 a2
+    TagsLoaded a1 a2 a3 ->
+        UpdateDocs.handleTagsLoaded env a1 a2 a3
     FoldersLoaded a1 a2 a3 ->
         UpdateDocs.handleFoldersLoaded env a1 a2 a3
     RequestStatusFilter a1 ->
@@ -1120,6 +1120,10 @@ updateClientCore env action = case action of
         UpdateBackup.handleOfflineImportCreated env a1 a2 a3 a4
     SyncItemCompleted a1 a2 a3 ->
         UpdateOffline.handleSyncItemCompleted env a1 a2 a3
+    SyncRetryTimerFired a1 a2 a3 ->
+        UpdateOffline.handleSyncRetryTimerFired env a1 a2 a3
+    SyncReconnectProbed a1 a2 a3 a4 ->
+        UpdateOffline.handleSyncReconnectProbed env a1 a2 a3 a4
     ApplyConflictLocalCopy a1 ->
         UpdateOffline.handleApplyConflictLocalCopy env a1
     ConflictLocalApplyLoaded a1 a2 a3 ->

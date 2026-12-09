@@ -58,6 +58,7 @@ module TamaTsuzura.Client.Api
     , buildRestoreDocumentRequest
     , buildPermanentDeleteDocumentRequest
     , buildListTagsRequest
+    , buildListTagsRequestWithStatus
     , buildListFoldersRequest
     , buildListFoldersRequestWithStatus
     , buildRevisionListQueryString
@@ -93,6 +94,7 @@ module TamaTsuzura.Client.Api
     , restoreDocument
     , permanentDeleteDocument
     , listTags
+    , listTagsWithStatus
     , listFolders
     , listFoldersWithStatus
       -- * リビジョン履歴 REST API クライアント操作
@@ -735,14 +737,24 @@ buildPermanentDeleteDocumentRequest base csrf docId = HttpRequest
     , body    = Nothing
     }
 
--- | @GET /api/tags@ のリクエストを構築する。
+-- | @GET /api/tags@ (稼働中文書対象) のリクエストを構築する。
 buildListTagsRequest :: ApiBaseUrl -> HttpRequest
-buildListTagsRequest base = HttpRequest
-    { method  = MethodGet
-    , url     = endpointUrl base "/api/tags"
-    , headers = acceptJsonHeaders
-    , body    = Nothing
-    }
+buildListTagsRequest base = buildListTagsRequestWithStatus base StatusActive
+
+-- | ステータスフィルタ付きの @GET /api/tags?status=...@ のリクエストを構築する。
+-- 'StatusActive' は既定値のためクエリ文字列を省略する。
+buildListTagsRequestWithStatus :: ApiBaseUrl -> DocumentStatusFilter -> HttpRequest
+buildListTagsRequestWithStatus base statusFilter =
+    let suffix :: Text
+        suffix = case statusFilter of
+            StatusActive -> ""
+            other        -> "?status=" <> percentEncodeQueryComponent (toText other)
+    in  HttpRequest
+            { method  = MethodGet
+            , url     = endpointUrl base ("/api/tags" <> suffix)
+            , headers = acceptJsonHeaders
+            , body    = Nothing
+            }
 
 -- | @GET /api/folders@ (稼働中文書対象) のリクエストを構築する。
 buildListFoldersRequest :: ApiBaseUrl -> HttpRequest
@@ -1012,8 +1024,18 @@ permanentDeleteDocument client csrf docId =
 
 -- | 稼働中文書のタグ一覧 (@GET /api/tags@) を取得する。
 listTags :: ApiClient -> IO (Either ApiClientError TagListResponse)
-listTags client =
-    executeRequest client (buildListTagsRequest client.baseUrl) (parseJsonResponse 200)
+listTags client = listTagsWithStatus client StatusActive
+
+-- | 指定ステータスのタグ一覧 (@GET /api/tags?status=...@) を取得する。
+listTagsWithStatus ::
+       ApiClient
+    -> DocumentStatusFilter
+    -> IO (Either ApiClientError TagListResponse)
+listTagsWithStatus client statusFilter =
+    executeRequest
+        client
+        (buildListTagsRequestWithStatus client.baseUrl statusFilter)
+        (parseJsonResponse 200)
 
 -- | 稼働中文書のフォルダ一覧および件数 (@GET /api/folders@) を取得する。
 listFolders :: ApiClient -> IO (Either ApiClientError FolderListResponse)

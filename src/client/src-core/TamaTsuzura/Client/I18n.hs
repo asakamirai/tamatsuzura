@@ -39,7 +39,6 @@ module TamaTsuzura.Client.I18n
 
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
-import           Data.Maybe                      (fromMaybe)
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           TamaTsuzura.Client.Api          (ApiClientError(..))
@@ -1368,6 +1367,14 @@ data ShortcutUiMessages = ShortcutUiMessages
       -- ^ ショートカット録音中: キャンセルボタン
     , shortcutsActionConfirmOverwrite :: !Text
       -- ^ ショートカット競合時: 上書き適用ボタン
+    , shortcutsActionConfirmReset     :: !Text
+      -- ^ ショートカット個別リセット競合時: 既定に戻す確定ボタン
+    , shortcutsResetConflictSuffix    :: !Text
+      -- ^ 個別リセット時の重複競合警告の末尾文言
+    , shortcutsResetAllConfirmPrompt  :: !Text
+      -- ^ 全ショートカット一括リセット確認バーの案内文言
+    , shortcutsResetAllConfirmAction  :: !Text
+      -- ^ 全ショートカット一括リセット確認バーの実行ボタン
     , shortcutsBadgeCustomized        :: !Text
       -- ^ ショートカット状態バッジ: 変更済み
     , shortcutsBadgeDisabled          :: !Text
@@ -1715,6 +1722,12 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ エディタツールバー／メニューの印刷ボタンラベル
     , noticePrintEditModeLongHint    :: !Text
       -- ^ 長文を編集モードのまま印刷する際のプレビュー推奨案内
+    , extTransformParamProtectContext :: !Text
+      -- ^ text-transform normalize-fullwidth-alnum の保護対象パラメータラベル
+    , extTransformOptProtectCodeUrl   :: !Text
+      -- ^ text-transform 保護対象: コード・URL・行頭字下げを保護
+    , extTransformOptProtectNone      :: !Text
+      -- ^ text-transform 保護対象: すべて変換（保護なし）
     } deriving (Eq)
 
 -- | 文書クイックスイッチャーおよび拡張コマンドパレット用の独立文言レコード。
@@ -1948,6 +1961,12 @@ data OrganizeUiMessages = OrganizeUiMessages
       -- ^ 3-way マージモーダルのピン留め ON 表示
     , mergeMetaPinnedFalse           :: !Text
       -- ^ 3-way マージモーダルのピン留め OFF 表示
+    , sortDeletedDesc                :: !Text
+      -- ^ ゴミ箱ソート選択肢: 削除が新しい順
+    , sortDeletedAsc                 :: !Text
+      -- ^ ゴミ箱ソート選択肢: 削除が古い順
+    , docDeletedAtPrefix             :: !Text
+      -- ^ ゴミ箱一覧行の削除日時表示接頭辞 (例: "削除: ")
     } deriving (Eq)
 
 -- | JSON バックアップ復元インポートおよびフォルダ階層 ZIP 一括出力モーダル用の独立文言レコード (M52)。
@@ -2851,6 +2870,10 @@ jaMessages = UiMessages
         , shortcutsActionResetOne         = "戻す"
         , shortcutsActionCancelRecord     = "キャンセル"
         , shortcutsActionConfirmOverwrite = "上書きして適用"
+        , shortcutsActionConfirmReset     = "競合を解除して戻す"
+        , shortcutsResetConflictSuffix    = " に既に割り当てられています。既定へ戻すと競合元は無効化／解除されます。"
+        , shortcutsResetAllConfirmPrompt  = "すべてのカスタムショートカットを既定設定へリセットします。よろしいですか？"
+        , shortcutsResetAllConfirmAction  = "すべてリセット"
         , shortcutsBadgeCustomized        = "変更済み"
         , shortcutsBadgeDisabled          = "無効"
         , shortcutsBadgeFixed             = "固定"
@@ -3076,6 +3099,9 @@ jaMessages = UiMessages
         , shortcutNoteQuickSwitcher      = "ブラウザ標準の印刷 (Ctrl+P / ⌘P) を維持しています。設定から任意のキーへ変更でき、ヘッダ・一覧からも開けます。"
         , actionPrintDocument            = "印刷"
         , noticePrintEditModeLongHint    = "長文を編集モードのまま印刷すると画面外の一部行が省略される場合があります。全文印刷にはプレビュー／分割表示または HTML 出力をお勧めします。"
+        , extTransformParamProtectContext = "保護対象"
+        , extTransformOptProtectCodeUrl   = "コード・URL・行頭字下げを保護"
+        , extTransformOptProtectNone      = "すべて変換（保護なし）"
         }
     , paletteUi = PaletteUiMessages
         { actionOpenQuickSwitcher         = "クイック切替"
@@ -3192,6 +3218,9 @@ jaMessages = UiMessages
         , mergeMetaPinnedLabel           = "ピン留め"
         , mergeMetaPinnedTrue            = "ピン留め"
         , mergeMetaPinnedFalse           = "通常"
+        , sortDeletedDesc                = "削除が新しい順"
+        , sortDeletedAsc                 = "削除が古い順"
+        , docDeletedAtPrefix             = "削除: "
         }
     , backupZipUi = BackupZipUiMessages
         { actionOpenBackupZipModal          = "復元・ZIP"
@@ -3421,6 +3450,7 @@ localizeParamLabel msgs extId cmdId spec = case (extId, cmdId, spec.paramKey) of
     (ExtensionId "markdown-formatter",   CommandId "format-markdown",       "list_marker")     -> msgs.extMdParamMarker
     (ExtensionId "markdown-formatter",   CommandId "insert-toc",            "max_depth")       -> msgs.extMdParamMaxDepth
     (ExtensionId "text-transform",       CommandId "sort-lines",            "order")           -> msgs.extTransformParamOrder
+    (ExtensionId "text-transform",       CommandId "normalize-fullwidth-alnum", "protect_context") -> msgs.editorToolsUi.extTransformParamProtectContext
     (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "ruby_style")      -> msgs.extRubyParamStyle
     (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "bouten_mode")     -> msgs.extRubyParamBouten
     (ExtensionId "ruby-tools",           CommandId "strip-ruby",            "strip_bouten")    -> msgs.extRubyParamStripBouten
@@ -3438,6 +3468,8 @@ localizeParamOptionLabel msgs extId cmdId pKey opt = case (extId, cmdId, pKey, o
     (ExtensionId "markdown-formatter",   CommandId "insert-toc",            "max_depth",       "4")                -> msgs.extMdOptDepth4
     (ExtensionId "text-transform",       CommandId "sort-lines",            "order",           "asc")              -> msgs.extTransformOptAsc
     (ExtensionId "text-transform",       CommandId "sort-lines",            "order",           "desc")             -> msgs.extTransformOptDesc
+    (ExtensionId "text-transform",       CommandId "normalize-fullwidth-alnum", "protect_context", "code_url_indent") -> msgs.editorToolsUi.extTransformOptProtectCodeUrl
+    (ExtensionId "text-transform",       CommandId "normalize-fullwidth-alnum", "protect_context", "none")            -> msgs.editorToolsUi.extTransformOptProtectNone
     (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "ruby_style",      "aozora_auto")      -> msgs.extRubyOptAozoraAuto
     (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "ruby_style",      "aozora_explicit")  -> msgs.extRubyOptAozoraExplicit
     (ExtensionId "ruby-tools",           CommandId "normalize-ruby",        "ruby_style",      "half_pipe_aozora") -> msgs.extRubyOptHalfPipe
@@ -3450,25 +3482,31 @@ localizeParamOptionLabel msgs extId cmdId pKey opt = case (extId, cmdId, pKey, o
     (ExtensionId "ruby-tools",           CommandId "strip-ruby",            "strip_bouten",    "true")             -> msgs.extRubyOptStripBouten
     _                                                                                                              -> opt.label
 
--- | 同梱拡張コマンドの実行完了サマリを 'UiMessages' から解決する。
+-- | 拡張コマンドの実行完了サマリを解決する。
+-- 拡張自身が非空の動的サマリ ('ExtensionResult.summary') を返した場合はそれを優先し、
+-- 'Nothing' または空白のみの場合に限り 'UiMessages' の既定文言へフォールバックする。
 localizeExtensionSummary :: UiMessages -> ExtensionId -> CommandId -> Map Text Text -> Maybe Text -> Text
-localizeExtensionSummary msgs extId cmdId cmdParams mFallback = case (extId, cmdId) of
-    (ExtensionId "trim-trailing-spaces", CommandId "trim")                      -> msgs.extTrimCmdTrimSummary
-    (ExtensionId "trim-trailing-spaces", CommandId "normalize-blank-lines")     -> msgs.extTrimCmdBlankSummary
-    (ExtensionId "markdown-formatter",   CommandId "format-markdown")           -> msgs.extMdCmdFormatSummary
-    (ExtensionId "markdown-formatter",   CommandId "insert-toc")                -> msgs.extMdCmdTocSummary
-    (ExtensionId "text-transform",       CommandId "sort-lines") ->
-        if Map.lookup "order" cmdParams == Just "desc"
-            then msgs.extTransformCmdSortDescSummary
-            else msgs.extTransformCmdSortAscSummary
-    (ExtensionId "text-transform",       CommandId "dedupe-lines")              -> msgs.extTransformCmdDedupeSummary
-    (ExtensionId "text-transform",       CommandId "normalize-fullwidth-alnum") -> msgs.extTransformCmdAlnumSummary
-    (ExtensionId "ruby-tools",           CommandId "normalize-ruby")            -> msgs.extRubyCmdNormSummary
-    (ExtensionId "ruby-tools",           CommandId "strip-ruby") ->
-        if Map.lookup "strip_bouten" cmdParams == Just "true"
-            then msgs.extRubyCmdStripAllSummary
-            else msgs.extRubyCmdStripRubySummary
-    _                                                                           -> fromMaybe msgs.noticeExtensionApplied mFallback
+localizeExtensionSummary msgs extId cmdId cmdParams mFallback =
+    case mFallback of
+        Just custom
+            | not (Txt.null (Txt.strip custom)) -> Txt.strip custom
+        _ -> case (extId, cmdId) of
+            (ExtensionId "trim-trailing-spaces", CommandId "trim")                      -> msgs.extTrimCmdTrimSummary
+            (ExtensionId "trim-trailing-spaces", CommandId "normalize-blank-lines")     -> msgs.extTrimCmdBlankSummary
+            (ExtensionId "markdown-formatter",   CommandId "format-markdown")           -> msgs.extMdCmdFormatSummary
+            (ExtensionId "markdown-formatter",   CommandId "insert-toc")                -> msgs.extMdCmdTocSummary
+            (ExtensionId "text-transform",       CommandId "sort-lines") ->
+                if Map.lookup "order" cmdParams == Just "desc"
+                    then msgs.extTransformCmdSortDescSummary
+                    else msgs.extTransformCmdSortAscSummary
+            (ExtensionId "text-transform",       CommandId "dedupe-lines")              -> msgs.extTransformCmdDedupeSummary
+            (ExtensionId "text-transform",       CommandId "normalize-fullwidth-alnum") -> msgs.extTransformCmdAlnumSummary
+            (ExtensionId "ruby-tools",           CommandId "normalize-ruby")            -> msgs.extRubyCmdNormSummary
+            (ExtensionId "ruby-tools",           CommandId "strip-ruby") ->
+                if Map.lookup "strip_bouten" cmdParams == Just "true"
+                    then msgs.extRubyCmdStripAllSummary
+                    else msgs.extRubyCmdStripRubySummary
+            _                                                                           -> msgs.noticeExtensionApplied
 
 -- | ドメイン検証エラーをユーザー向けの表示文言へ整形する。
 formatValidationError :: UiMessages -> ValidationError -> Text
@@ -3584,6 +3622,9 @@ formatRegisterApiError msgs err =
 -- | 'FileImportError' をユーザー向けの表示文言へ整形する。
 formatFileImportError :: UiMessages -> FileImportError -> Text
 formatFileImportError msgs err = case err of
+    ImportFileErrorWithName fn inner
+        | Txt.null (Txt.strip fn) -> formatFileImportError msgs inner
+        | otherwise               -> Txt.strip fn <> ": " <> formatFileImportError msgs inner
     ImportFileTooLarge{} ->
         msgs.errPayloadTooLarge
     ImportInvalidUtf8{} ->

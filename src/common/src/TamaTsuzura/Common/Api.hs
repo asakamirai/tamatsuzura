@@ -211,6 +211,10 @@ data DocumentSortOrder
       -- ^ タイトル昇順 (@title_asc@)
     | SortTitleDesc
       -- ^ タイトル降順 (@title_desc@)
+    | SortDeletedDesc
+      -- ^ 削除日時降順 (ゴミ箱向け: @deleted_desc@)
+    | SortDeletedAsc
+      -- ^ 削除日時昇順 (ゴミ箱向け: @deleted_asc@)
     deriving (Eq, Ord, Enum, Bounded)
 
 -- | 一覧取得時の既定ソート順 ('SortUpdatedDesc')。
@@ -224,6 +228,8 @@ instance ToText DocumentSortOrder where
     toText SortCreatedAsc  = "created_asc"
     toText SortTitleAsc    = "title_asc"
     toText SortTitleDesc   = "title_desc"
+    toText SortDeletedDesc = "deleted_desc"
+    toText SortDeletedAsc  = "deleted_asc"
 
 instance Show DocumentSortOrder where
     show = Txt.unpack . toText
@@ -244,6 +250,8 @@ parseDocumentSortOrder "created_desc" = Right SortCreatedDesc
 parseDocumentSortOrder "created_asc"  = Right SortCreatedAsc
 parseDocumentSortOrder "title_asc"    = Right SortTitleAsc
 parseDocumentSortOrder "title_desc"   = Right SortTitleDesc
+parseDocumentSortOrder "deleted_desc" = Right SortDeletedDesc
+parseDocumentSortOrder "deleted_asc"  = Right SortDeletedAsc
 parseDocumentSortOrder raw            = Left (InvalidDocumentSortOrder raw)
 
 -- | 文書一覧検索クエリ (@q@ パラメータ)。

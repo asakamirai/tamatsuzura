@@ -180,6 +180,7 @@ import           TamaTsuzura.Client.Shortcuts
 import           TamaTsuzura.Common.Api
     ( CreateDocumentRequest(..)
     , DocumentListQuery(..)
+    , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderFilter(..)
     , UpdateDocumentRequest(..)
@@ -514,6 +515,8 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , syncingDocId                 = Nothing
     , syncingItem                  = Nothing
     , syncSkippedDocIds            = Set.empty
+    , syncRetryAttempt             = 0
+    , syncRetrySeq                 = state.syncRetrySeq + 1
     , syncLockHeld                 = False
     , syncLockRequesting           = False
     , retrySyncAfterLockFail       = False
@@ -1671,6 +1674,8 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , syncingDocId                 = Nothing
     , syncingItem                  = Nothing
     , syncSkippedDocIds            = Set.empty
+    , syncRetryAttempt             = 0
+    , syncRetrySeq                 = state.syncRetrySeq + 1
     , syncLockHeld                 = False
     , syncLockRequesting           = False
     , retrySyncAfterLockFail       = False
@@ -1842,6 +1847,8 @@ resetWorkspaceForAuthenticated session mNotice state =
     , syncingDocId                 = Nothing
     , syncingItem                  = Nothing
     , syncSkippedDocIds            = Set.empty
+    , syncRetryAttempt             = 0
+    , syncRetrySeq                 = state.syncRetrySeq + 1
     , syncLockHeld                 = False
     , syncLockRequesting           = False
     , retrySyncAfterLockFail       = False
@@ -2002,6 +2009,7 @@ setDraftTags nextTags d = EditorDraft
     }
 
 -- | 一覧フィルタのステータス種別（通常／ゴミ箱）を更新する。
+-- ゴミ箱タブから通常一覧へ戻る際に削除日時ソートが選択されていた場合は既定ソートへ戻す。
 setFilterStatus :: DocumentStatusFilter -> FilterState -> FilterState
 setFilterStatus nextStatus flt = FilterState
     { status            = nextStatus
@@ -2009,7 +2017,11 @@ setFilterStatus nextStatus flt = FilterState
     , selectedTag       = flt.selectedTag
     , folderSelection   = flt.folderSelection
     , includeSubfolders = flt.includeSubfolders
-    , sortOrder         = flt.sortOrder
+    , sortOrder         = case (nextStatus, flt.sortOrder) of
+        (StatusTrashed, ord) -> ord
+        (_, SortDeletedDesc) -> defaultDocumentSortOrder
+        (_, SortDeletedAsc)  -> defaultDocumentSortOrder
+        (_, ord)             -> ord
     }
 
 -- | 一覧フィルタの配下フォルダ包含フラグを更新する。

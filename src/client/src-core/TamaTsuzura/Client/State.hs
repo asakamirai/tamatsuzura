@@ -1151,14 +1151,16 @@ defaultEnabledExtensions entries =
         , entry.metadata.defaultEnabled
         ]
 
--- | ショートカットキー録音時に検出された重複競合の保留状態。
+-- | ショートカットキー録音または個別リセット時に検出された重複競合の保留状態。
 data PendingShortcutConflict = PendingShortcutConflict
     { conflictTarget     :: !ShortcutTarget
-      -- ^ 新たにキーを割り当てようとしている対象操作
+      -- ^ 新たにキーを割り当てまたは既定復元しようとしている対象操作
     , conflictChord      :: !KeyChord
-      -- ^ 割り当て候補の正規化キーコード
+      -- ^ 衝突している正規化キーコード
     , conflictingTargets :: ![ShortcutTarget]
       -- ^ 同一キーが既に割り当てられている他操作一覧
+    , conflictIsReset    :: !Bool
+      -- ^ 個別既定値リセット ('OpResetTarget') 由来の競合確認か ('False' なら新規録音の上書き)
     } deriving (Eq)
 
 -- | ショートカット一覧モーダル内のカスタマイズ編集操作種別。
@@ -1171,13 +1173,17 @@ data ShortcutEditorOp
     | OpCancelRecording
       -- ^ 進行中のキー録音をキャンセルする
     | OpConfirmConflict
-      -- ^ 保留中の重複競合について上書き適用を確定する
+      -- ^ 保留中の重複競合について上書きまたは既定復元を確定する
     | OpCancelConflict
       -- ^ 保留中の重複競合確認をキャンセルする
     | OpDisableTarget !ShortcutTarget
       -- ^ 指定操作のショートカットを無効化 (拡張コマンドは割り当て解除) する
     | OpResetTarget !ShortcutTarget
-      -- ^ 指定操作のショートカットを既定値へ戻す
+      -- ^ 指定操作のショートカットを既定値へ戻す (他操作と競合する場合は確認バナーを提示)
+    | OpRequestResetAll
+      -- ^ 全カスタムショートカットの一括リセット確認バーを表示する
+    | OpCancelResetAll
+      -- ^ 全カスタムショートカットの一括リセット確認バーを閉じる
     | OpResetAll
       -- ^ すべてのカスタムショートカットを既定値へ一括リセットする
     | OpExportShortcutsJson
@@ -1188,23 +1194,26 @@ data ShortcutEditorOp
 
 -- | ショートカット一覧モーダル内のカスタマイズ編集状態。
 data ShortcutEditorState = ShortcutEditorState
-    { isEditMode      :: !Bool
+    { isEditMode         :: !Bool
       -- ^ カスタマイズ編集モードを有効にしているか
-    , recordingTarget :: !(Maybe ShortcutTarget)
+    , recordingTarget    :: !(Maybe ShortcutTarget)
       -- ^ 現在キー録音待機中の対象操作
-    , pendingConflict :: !(Maybe PendingShortcutConflict)
-      -- ^ 重複確認バナーで上書き可否の選択待ちになっている競合情報
-    , validationError :: !(Maybe Text)
+    , pendingConflict    :: !(Maybe PendingShortcutConflict)
+      -- ^ 重複確認バナーで上書き／既定復元可否の選択待ちになっている競合情報
+    , validationError    :: !(Maybe Text)
       -- ^ 禁止キー・非サポートキー等のインライン検証エラー文言
+    , confirmingResetAll :: !Bool
+      -- ^ 「すべて既定に戻す」の確認バーを表示しているか
     } deriving (Eq)
 
 -- | ショートカット編集状態の初期値 (閲覧モード・録音なし・エラーなし)。
 emptyShortcutEditorState :: ShortcutEditorState
 emptyShortcutEditorState = ShortcutEditorState
-    { isEditMode      = False
-    , recordingTarget = Nothing
-    , pendingConflict = Nothing
-    , validationError = Nothing
+    { isEditMode         = False
+    , recordingTarget    = Nothing
+    , pendingConflict    = Nothing
+    , validationError    = Nothing
+    , confirmingResetAll = False
     }
 
 -- | キーボードマクロの録画・協調リプレイ・回数指定モーダル・複数スロット管理モーダルの実行状態。
@@ -1525,6 +1534,10 @@ data ClientState = ClientState
       -- ^ 現在バックグラウンド同期中のスナップショット (同期完了時に後続保存を誤削除しないため保持)
     , syncSkippedDocIds            :: !(Set DocumentId)
       -- ^ 現在の同期パス内で一時エラー (5xx 等) となった文書 ID (Head-of-line blocking 回避用)
+    , syncRetryAttempt             :: !Int
+      -- ^ 一時通信エラー／5xx／429 に対する指数バックオフ自動再試行の現在回数 (0 = 未予約)
+    , syncRetrySeq                 :: !Int
+      -- ^ 自動再試行タイマーおよび再接続プローブの世代番号 (古い遅延応答の破棄用)
     , syncLockHeld                 :: !Bool
       -- ^ 本タブがクロス・タブ排他同期ロック (@navigator.locks@ / リース) を保持しているか
     , syncLockRequesting           :: !Bool
@@ -1820,6 +1833,8 @@ initialClientStateWithBase initBasePath exts =
             , syncingDocId                 = Nothing
             , syncingItem                  = Nothing
             , syncSkippedDocIds            = Set.empty
+            , syncRetryAttempt             = 0
+            , syncRetrySeq                 = 0
             , syncLockHeld                 = False
             , syncLockRequesting           = False
             , retrySyncAfterLockFail       = False

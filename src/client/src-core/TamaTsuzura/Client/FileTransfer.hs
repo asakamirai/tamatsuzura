@@ -13,6 +13,8 @@ module TamaTsuzura.Client.FileTransfer
     , defaultExportConversionOptions
     , ImportedFile(..)
     , FileImportError(..)
+    , withImportFileName
+    , unwrapFileImportError
     , FilePickResult(..)
     , FileTransferClient(..)
     , importFileAcceptFilter
@@ -180,7 +182,26 @@ data FileImportError
       -- ^ ドメイン検証 (タイトル・本文上限等) に違反した
     | ImportReadFailed !Text
       -- ^ ブラウザ側のファイル読み込みエラー
+    | ImportFileErrorWithName !Text !FileImportError
+      -- ^ 失敗対象ファイル名を付与したインポートエラー (ファイル名, 基底エラー)
     deriving (Eq, Show)
+
+-- | 非空のファイル名が存在する場合、'FileImportError' にファイル名コンテキストを付与する。
+-- 既に 'ImportFileErrorWithName' でラップされている場合やファイル名が空白のみの場合はそのまま返す。
+withImportFileName :: Text -> FileImportError -> FileImportError
+withImportFileName rawName err = case err of
+    ImportFileErrorWithName{} -> err
+    _ ->
+        let trimmed :: Text
+            trimmed = Txt.strip rawName
+        in  if Txt.null trimmed
+                then err
+                else ImportFileErrorWithName trimmed err
+
+-- | 'ImportFileErrorWithName' のラッパを外し、基底の 'FileImportError' を取り出す。
+unwrapFileImportError :: FileImportError -> FileImportError
+unwrapFileImportError (ImportFileErrorWithName _ inner) = unwrapFileImportError inner
+unwrapFileImportError err                               = err
 
 -- | ファイル選択ダイアログの実行結果。
 data FilePickResult
@@ -561,7 +582,8 @@ instance FromJSON ImportedFile where
 parseImportErrorObject :: Aeson.Object -> Parser FileImportError
 parseImportErrorObject obj = do
     code <- obj Aeson..:? "code" Aeson..!= ("read_failed" :: Text)
-    case code of
+    mFileName <- obj Aeson..:? "fileName"
+    baseErr <- case code of
         "too_large" -> do
             actualRaw <- obj Aeson..:? "actualBytes" Aeson..!= toInteger (maxDocumentBodyBytes + 1)
             limitRaw  <- obj Aeson..:? "maxBytes"    Aeson..!= toInteger maxDocumentBodyBytes
@@ -572,6 +594,7 @@ parseImportErrorObject obj = do
         _ -> do
             msg <- obj Aeson..:? "message" Aeson..!= "Failed to read file"
             pure (ImportReadFailed msg)
+    pure (maybe baseErr (`withImportFileName` baseErr) mFileName)
   where
     clampNonNegInt :: Integer -> Int
     clampNonNegInt n

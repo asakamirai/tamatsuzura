@@ -470,13 +470,14 @@ viewListFilters msgs state =
 
     allSortOrders :: [DocumentSortOrder]
     allSortOrders =
-        [ SortUpdatedDesc
-        , SortUpdatedAsc
-        , SortCreatedDesc
-        , SortCreatedAsc
-        , SortTitleAsc
-        , SortTitleDesc
-        ]
+        (if flt.status == StatusTrashed then [SortDeletedDesc, SortDeletedAsc] else [])
+            <> [ SortUpdatedDesc
+               , SortUpdatedAsc
+               , SortCreatedDesc
+               , SortCreatedAsc
+               , SortTitleAsc
+               , SortTitleDesc
+               ]
 
     sortLabel :: DocumentSortOrder -> Text
     sortLabel SortUpdatedDesc = msgs.sortUpdatedDesc
@@ -485,6 +486,8 @@ viewListFilters msgs state =
     sortLabel SortCreatedAsc  = msgs.sortCreatedAsc
     sortLabel SortTitleAsc    = msgs.sortTitleAsc
     sortLabel SortTitleDesc   = msgs.sortTitleDesc
+    sortLabel SortDeletedDesc = msgs.organizeUi.sortDeletedDesc
+    sortLabel SortDeletedAsc  = msgs.organizeUi.sortDeletedAsc
 
     sortOption :: DocumentSortOrder -> View () () ClientState ClientAction
     sortOption s =
@@ -664,11 +667,16 @@ viewDocumentRow msgs state rowIdx totalRows summary =
                 <> syncRowBadges
                 <> folderBadge summary.folder
                 <> [ H.span_ [ HP.class_ "tt-doc-updated" ]
-                        [ text (ms (formatLocalTimestamp state.tzOffsetMinutes summary.updatedAt)) ]
+                        [ text (ms docRowTimestampText) ]
                    ]
             )
         , viewRowTags summary
         ]
+
+    docRowTimestampText :: Text
+    docRowTimestampText = case summary.deletedAt of
+        Just delAt -> msgs.organizeUi.docDeletedAtPrefix <> formatLocalTimestamp state.tzOffsetMinutes delAt
+        Nothing    -> formatLocalTimestamp state.tzOffsetMinutes summary.updatedAt
 
     currentAttrs :: [Attribute ClientState ClientAction]
     currentAttrs

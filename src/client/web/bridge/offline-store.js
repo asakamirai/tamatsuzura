@@ -36,6 +36,23 @@ import {
 const SYNC_CHANNEL_NAME = "tamatsuzura-sync-v1";
 const SYNC_LOCK_STORAGE_PREFIX = "tamatsuzura_sync_lock_";
 const SYNC_LOCK_LEASE_MS = 30000;
+const SYNC_LOCK_HEARTBEAT_MS = Math.floor(SYNC_LOCK_LEASE_MS / 3);
+
+function ownerDocKeyRange(ownerId) {
+  if (
+    typeof ownerId === "string" &&
+    ownerId.length > 0 &&
+    typeof IDBKeyRange !== "undefined" &&
+    typeof IDBKeyRange.bound === "function"
+  ) {
+    // Composite keys are [ownerId, docId]. In IndexedDB key ordering
+    // (number < Date < string < binary < array), [ownerId, []] is strictly
+    // greater than every [ownerId, anyString] and strictly less than any
+    // [otherOwnerId, ...] for otherOwnerId > ownerId.
+    return IDBKeyRange.bound([ownerId, ""], [ownerId, []], false, true);
+  }
+  return undefined;
+}
 
 function generateTabId() {
   try {
@@ -120,6 +137,7 @@ class TamaTsuzuraOfflineStoreBridge {
     this.syncLockRelease = null;
     this.syncLockKey = null;
     this.syncLockAttemptSeq = 0;
+    this.syncLockHeartbeatMs = SYNC_LOCK_HEARTBEAT_MS;
     this.pendingCursorTimers = new Map();
     this.pendingCursorRecords = new Map();
     this.ownerCursorClearGen = new Map();
@@ -424,8 +442,47 @@ class TamaTsuzuraOfflineStoreBridge {
       }
       const lease = { tabId: this.tabId, expiresAt: now + SYNC_LOCK_LEASE_MS };
       localStorage.setItem(storageKey, JSON.stringify(lease));
+      const heartbeatMs =
+        typeof this.syncLockHeartbeatMs === "number" && this.syncLockHeartbeatMs > 0
+          ? this.syncLockHeartbeatMs
+          : SYNC_LOCK_HEARTBEAT_MS;
+      let heartbeatTimer = null;
+      const stopHeartbeat = () => {
+        if (heartbeatTimer !== null) {
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = null;
+        }
+      };
+      if (typeof setInterval === "function") {
+        heartbeatTimer = setInterval(() => {
+          if (this.syncLockKey !== key) {
+            stopHeartbeat();
+            return;
+          }
+          try {
+            const curRaw = localStorage.getItem(storageKey);
+            if (!curRaw) {
+              stopHeartbeat();
+              return;
+            }
+            const cur = JSON.parse(curRaw);
+            if (!cur || cur.tabId !== this.tabId) {
+              stopHeartbeat();
+              return;
+            }
+            const refreshed = { tabId: this.tabId, expiresAt: Date.now() + SYNC_LOCK_LEASE_MS };
+            localStorage.setItem(storageKey, JSON.stringify(refreshed));
+          } catch (_err) {
+            stopHeartbeat();
+          }
+        }, heartbeatMs);
+        if (heartbeatTimer && typeof heartbeatTimer.unref === "function") {
+          heartbeatTimer.unref();
+        }
+      }
       this.syncLockKey = key;
       this.syncLockRelease = () => {
+        stopHeartbeat();
         try {
           const curRaw = localStorage.getItem(storageKey);
           if (curRaw) {
@@ -1294,40 +1351,48 @@ class TamaTsuzuraOfflineStoreBridge {
         protectedKeys.add(cursorCompositeKey(rec.ownerId, rec.docId));
       }
       if (withEviction) {
-        const countReq = store.count();
-        countReq.onsuccess = () => {
-          const total = typeof countReq.result === "number" ? countReq.result : 0;
-          if (total <= MAX_CURSOR_POSITIONS_COUNT) {
-            return;
-          }
-          const excess = total - MAX_CURSOR_POSITIONS_COUNT;
-          const evictable = [];
-          const cursorReq = store.openCursor();
-          cursorReq.onsuccess = () => {
-            const cursor = cursorReq.result;
-            if (cursor) {
-              const item = cursor.value;
-              if (item && typeof item.ownerId === "string" && typeof item.docId === "string") {
-                const k = cursorCompositeKey(item.ownerId, item.docId);
-                if (!protectedKeys.has(k)) {
-                  const normalized = normalizeCursorRecord(item);
-                  evictable.push({
-                    ownerId: item.ownerId,
-                    docId: item.docId,
-                    stamp: normalized ? normalized.updatedAt : "",
-                  });
-                }
-              }
-              cursor.continue();
+        const distinctOwnerIds = Array.from(new Set(activeRecords.map((rec) => rec.ownerId)));
+        for (const ownerId of distinctOwnerIds) {
+          const range = ownerDocKeyRange(ownerId);
+          const countReq = range !== undefined ? store.count(range) : store.count();
+          countReq.onsuccess = () => {
+            const total = typeof countReq.result === "number" ? countReq.result : 0;
+            if (total <= MAX_CURSOR_POSITIONS_COUNT) {
               return;
             }
-            evictable.sort((a, b) => (a.stamp < b.stamp ? -1 : a.stamp > b.stamp ? 1 : 0));
-            const victims = evictable.slice(0, excess);
-            for (const victim of victims) {
-              store.delete([victim.ownerId, victim.docId]);
-            }
+            const evictable = [];
+            let ownerCount = 0;
+            const cursorReq = range !== undefined ? store.openCursor(range) : store.openCursor();
+            cursorReq.onsuccess = () => {
+              const cursor = cursorReq.result;
+              if (cursor) {
+                const item = cursor.value;
+                if (item && item.ownerId === ownerId && typeof item.docId === "string") {
+                  ownerCount += 1;
+                  const k = cursorCompositeKey(item.ownerId, item.docId);
+                  if (!protectedKeys.has(k)) {
+                    const normalized = normalizeCursorRecord(item);
+                    evictable.push({
+                      ownerId: item.ownerId,
+                      docId: item.docId,
+                      stamp: normalized ? normalized.updatedAt : "",
+                    });
+                  }
+                }
+                cursor.continue();
+                return;
+              }
+              if (ownerCount > MAX_CURSOR_POSITIONS_COUNT) {
+                const excess = ownerCount - MAX_CURSOR_POSITIONS_COUNT;
+                evictable.sort((a, b) => (a.stamp < b.stamp ? -1 : a.stamp > b.stamp ? 1 : 0));
+                const victims = evictable.slice(0, excess);
+                for (const victim of victims) {
+                  store.delete([victim.ownerId, victim.docId]);
+                }
+              }
+            };
           };
-        };
+        }
       }
     }).catch((err) => {
       console.error("[tamatsuzura] Failed to persist doc_cursor_positions:", err);
@@ -1627,7 +1692,8 @@ class TamaTsuzuraOfflineStoreBridge {
       }
       store.put(record);
       if (withEviction) {
-        const countReq = store.count();
+        const range = ownerDocKeyRange(record.ownerId);
+        const countReq = range !== undefined ? store.count(range) : store.count();
         countReq.onsuccess = () => {
           const total = typeof countReq.result === "number" ? countReq.result : 0;
           if (total <= MAX_DOC_VIEW_MODES_COUNT) {
@@ -1636,7 +1702,7 @@ class TamaTsuzuraOfflineStoreBridge {
           const protectedKey = compositeDocKey(record.ownerId, record.docId);
           const evictable = [];
           let ownerCount = 0;
-          const cursorReq = store.openCursor();
+          const cursorReq = range !== undefined ? store.openCursor(range) : store.openCursor();
           cursorReq.onsuccess = () => {
             const cursor = cursorReq.result;
             if (cursor) {

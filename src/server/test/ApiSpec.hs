@@ -7,6 +7,7 @@ module ApiSpec
     ( apiSpec
     ) where
 
+import           Control.Concurrent                 (threadDelay)
 import           Control.Exception                  (bracket)
 import           Control.Monad.IO.Class             (liftIO)
 import qualified Data.Aeson                         as Aeson
@@ -776,6 +777,70 @@ restEndpointSpec = describe "WAI / Servant REST API endpoints" $ do
                     errFoldersBad <- liftDecode resFoldersBad :: WaiTest.Session ApiError
                     liftEq errFoldersBad.code ErrValidation
                     liftEq errFoldersBad.field (Just "status")
+
+                    -- M63 Phase 2: GET /api/tags?status=active|trashed|all|invalid & sort=deleted_desc|deleted_asc
+                    resTagActDoc <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite $ Just $ Aeson.encode $ Aeson.object
+                        [ "title" Aeson..= ("TagActive" :: Text)
+                        , "body"  Aeson..= ("body" :: Text)
+                        , "tags"  Aeson..= (["t-active", "t-shared"] :: [Text])
+                        ]
+                    WaiTest.assertStatus 201 resTagActDoc
+                    _ <- liftDecode resTagActDoc :: WaiTest.Session Document
+
+                    resTagTr1 <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite $ Just $ Aeson.encode $ Aeson.object
+                        [ "title" Aeson..= ("TagTrash1" :: Text)
+                        , "body"  Aeson..= ("body" :: Text)
+                        , "tags"  Aeson..= (["t-trash-1", "t-shared"] :: [Text])
+                        ]
+                    WaiTest.assertStatus 201 resTagTr1
+                    tagTr1 <- liftDecode resTagTr1 :: WaiTest.Session Document
+
+                    resTagTr2 <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite $ Just $ Aeson.encode $ Aeson.object
+                        [ "title" Aeson..= ("TagTrash2" :: Text)
+                        , "body"  Aeson..= ("body" :: Text)
+                        , "tags"  Aeson..= (["t-trash-2"] :: [Text])
+                        ]
+                    WaiTest.assertStatus 201 resTagTr2
+                    tagTr2 <- liftDecode resTagTr2 :: WaiTest.Session Document
+
+                    liftIO (threadDelay 2000)
+                    resDelT1 <- sendJsonRequest Http.methodDelete ("/api/documents/" <> TxtEnc.encodeUtf8 (toText tagTr1.id)) aliceWrite Nothing
+                    WaiTest.assertStatus 200 resDelT1
+                    liftIO (threadDelay 2000)
+                    resDelT2 <- sendJsonRequest Http.methodDelete ("/api/documents/" <> TxtEnc.encodeUtf8 (toText tagTr2.id)) aliceWrite Nothing
+                    WaiTest.assertStatus 200 resDelT2
+
+                    resTagsActive <- sendJsonRequest Http.methodGet "/api/tags" aliceRead Nothing
+                    WaiTest.assertStatus 200 resTagsActive
+                    tlActive <- liftDecode resTagsActive :: WaiTest.Session TagListResponse
+                    liftEq (map toText tlActive.tags) ["t-active", "t-shared"]
+
+                    resTagsTrashed <- sendJsonRequest Http.methodGet "/api/tags?status=trashed" aliceRead Nothing
+                    WaiTest.assertStatus 200 resTagsTrashed
+                    tlTrashed <- liftDecode resTagsTrashed :: WaiTest.Session TagListResponse
+                    liftEq (map toText tlTrashed.tags) ["t-shared", "t-trash-1", "t-trash-2"]
+
+                    resTagsAll <- sendJsonRequest Http.methodGet "/api/tags?status=all" aliceRead Nothing
+                    WaiTest.assertStatus 200 resTagsAll
+                    tlAll <- liftDecode resTagsAll :: WaiTest.Session TagListResponse
+                    liftEq (map toText tlAll.tags) ["t-active", "t-shared", "t-trash-1", "t-trash-2"]
+
+                    resTagsBad <- sendJsonRequest Http.methodGet "/api/tags?status=invalid" aliceRead Nothing
+                    WaiTest.assertStatus 400 resTagsBad
+                    errTagsBad <- liftDecode resTagsBad :: WaiTest.Session ApiError
+                    liftEq errTagsBad.code ErrValidation
+                    liftEq errTagsBad.field (Just "status")
+
+                    resDelSortDesc <- sendJsonRequest Http.methodGet "/api/documents?status=trashed&sort=deleted_desc" aliceRead Nothing
+                    WaiTest.assertStatus 200 resDelSortDesc
+                    delSortDesc <- liftDecode resDelSortDesc :: WaiTest.Session DocumentListResponse
+                    liftEq (length delSortDesc.documents) 3
+                    liftEq (take 2 (map (.id) delSortDesc.documents)) [tagTr2.id, tagTr1.id]
+
+                    resDelSortAsc <- sendJsonRequest Http.methodGet "/api/documents?status=trashed&sort=deleted_asc" aliceRead Nothing
+                    WaiTest.assertStatus 200 resDelSortAsc
+                    delSortAsc <- liftDecode resDelSortAsc :: WaiTest.Session DocumentListResponse
+                    liftEq (map (.id) delSortAsc.documents) (reverse (map (.id) delSortDesc.documents))
                 )
                 app
 

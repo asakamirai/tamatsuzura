@@ -110,6 +110,7 @@ import           TamaTsuzura.Client.FileTransfer
     , buildConvertedExportSpec
     , buildExportSpec
     , prepareImportedDocumentRequest
+    , withImportFileName
     )
 import           TamaTsuzura.Client.FolderTree
     ( collectFolderListFromSummaries
@@ -130,7 +131,7 @@ import           TamaTsuzura.Client.OfflineSync
     , OfflineStore(..)
     , PendingSyncSave(..)
     , TabSyncEvent(..)
-    , collectCachedTagsAndFolders
+    , collectCachedTagsByStatus
     , enqueuePendingSave
     , filterCachedDocumentsWithFilter
     , filterCachedSummariesWithFilter
@@ -165,6 +166,7 @@ import           TamaTsuzura.Common.Document
     , DocumentId
     , DocumentSummary(..)
     , FolderPath
+    , Tag
     , TagSet
     , emptyTagSet
     , initialRevisionNumber
@@ -994,9 +996,7 @@ handleBackupJsonFilePicked env seqNo pickRes = do
             FilePickCancelled -> pure ()
             FilePickError importErr ->
                 let errMsg :: Text
-                    errMsg = case importErr of
-                        ImportFileTooLarge{} -> env.messages.backupZipUi.errBackupFileTooLarge
-                        other                -> formatFileImportError env.messages other
+                    errMsg = formatBackupPickError env.messages importErr
                 in  modify $ \ s -> s
                         { backupZip = s.backupZip
                             { selectedFileName   = Nothing
@@ -1015,9 +1015,7 @@ handleBackupJsonFilePicked env seqNo pickRes = do
                 applyPickedBackupFile env seqNo imported
             FilePickSelectedMany [] (firstErr : _) ->
                 let errMsg :: Text
-                    errMsg = case firstErr of
-                        ImportFileTooLarge{} -> env.messages.backupZipUi.errBackupFileTooLarge
-                        other                -> formatFileImportError env.messages other
+                    errMsg = formatBackupPickError env.messages firstErr
                 in  modify $ \ s -> s
                         { backupZip = s.backupZip
                             { selectedFileName   = Nothing
@@ -1657,7 +1655,7 @@ handleImportFilePicked env pickRes = case pickRes of
                     && not st.isCreatingDocument ->
                     case prepareImportedDocumentRequest imported targetFolder targetTags of
                         Left err ->
-                            modify (\ s -> s { pendingImportDiscardDocId = Nothing, lastError = Just (formatFileImportError env.messages err) })
+                            modify (\ s -> s { pendingImportDiscardDocId = Nothing, lastError = Just (formatFileImportError env.messages (withImportFileName imported.fileName err)) })
                         Right createReq -> do
                             modify $ \ s -> s
                                 { isImportingDocument          = True
@@ -1753,7 +1751,8 @@ handleOfflineImportCreated env seqNo createdTuples failCount mFirstErr = do
                     & setMaybeNotice summaryNotice
             in  case currentUserId base of
                     Just uid | okCount > 0 ->
-                        let (cachedTags, _) = collectCachedTagsAndFolders uid base.cachedDocSummaries
+                        let cachedTags :: [Tag]
+                            cachedTags = collectCachedTagsByStatus uid base.filterState.status base.cachedDocSummaries
                             cachedFolderRes :: FolderListResponse
                             cachedFolderRes = collectFolderListFromSummaries uid base.filterState.status base.cachedDocSummaries
                             activeSummaries :: [DocumentSummary]
@@ -1810,7 +1809,9 @@ handleDocumentImported env seqNo fileName eDoc =
                     Right _ -> setAutoDismissNotice (env.messages.noticeImportedPrefix <> fileName) base
                         { filterState = if shouldReloadList then defaultFilterState else base.filterState
                         }
-                    Left _ -> base
+                    Left apiErr -> base
+                        { lastError = Just (prefixFileNameForError fileName (formatApiClientError env.messages apiErr))
+                        }
         for_ (currentUserId stBefore) $ \ uid ->
             for_ mDiscardOldId (io_ . env.draftStorage.deleteStoredDraft uid)
         syncEditorFromCurrentState env False
@@ -1851,19 +1852,21 @@ runOfflineLocalImport env uid seqNo fromTrash targetFolder targetTags importedFi
     io $ do
         now <- env.getCurrentUtcTime
         let stepFile ::
-                   (Int, [(Document, PendingSyncSave, CachedDocument)], Int, Maybe Text)
+                   (Int, [(Document, PendingSyncSave, CachedDocument)], Int, [Text])
                 -> ImportedFile
-                -> (Int, [(Document, PendingSyncSave, CachedDocument)], Int, Maybe Text)
-            stepFile (seqIdx, accDocs, accFail, accErr) imported =
+                -> (Int, [(Document, PendingSyncSave, CachedDocument)], Int, [Text])
+            stepFile (seqIdx, accDocs, accFail, accErrs) imported =
                 case prepareImportedDocumentRequest imported targetFolder targetTags of
                     Left importErr ->
                         let msg :: Text
-                            msg = formatFileImportError env.messages importErr
-                        in  (seqIdx + 1, accDocs, accFail + 1, accErr <|> Just msg)
+                            msg = formatFileImportError env.messages (withImportFileName imported.fileName importErr)
+                        in  (seqIdx + 1, accDocs, accFail + 1, accErrs <> [msg])
                     Right createReq ->
                         case mkLocalDocumentId now seqIdx of
                             Left _ ->
-                                (seqIdx + 1, accDocs, accFail + 1, accErr <|> Just env.messages.errImportFailedPrefix)
+                                let msg :: Text
+                                    msg = prefixFileNameForError imported.fileName env.messages.errImportFailedPrefix
+                                in  (seqIdx + 1, accDocs, accFail + 1, accErrs <> [msg])
                             Right localId ->
                                 let localDoc :: Document
                                     localDoc = Document
@@ -1903,16 +1906,11 @@ runOfflineLocalImport env uid seqNo fromTrash targetFolder targetTags importedFi
                                         , document = localDoc
                                         , cachedAt = now
                                         }
-                                in  (seqIdx + 1, (localDoc, pendingItem, cachedRec) : accDocs, accFail, accErr)
+                                in  (seqIdx + 1, (localDoc, pendingItem, cachedRec) : accDocs, accFail, accErrs)
 
-            initReadErr :: Maybe Text
-            initReadErr = case readErrors of
-                (e : _) -> Just e
-                []      -> Nothing
-
-            (_, createdTuplesRev, totalFails, mFirstErr) =
-                foldl' stepFile (startSeq + 1, [], length readErrors, initReadErr) importedFiles
-        pure (OfflineImportCreated seqNo (reverse createdTuplesRev) totalFails mFirstErr)
+            (_, createdTuplesRev, totalFails, allErrs) =
+                foldl' stepFile (startSeq + 1, [], length readErrors, readErrors) importedFiles
+        pure (OfflineImportCreated seqNo (reverse createdTuplesRev) totalFails (summarizeImportErrors allErrs))
 
 startBulkExportBodyFetch :: ClientEnv -> Int -> Int -> [DocumentSummary] -> Effect () () ClientState ClientAction
 startBulkExportBodyFetch env seqNo exportSeq summaries = do
@@ -2633,6 +2631,31 @@ refreshAfterBackupRestore env hasCreated = when hasCreated $ do
         _ ->
             for_ (currentUserId st) (io_ . env.offlineStore.broadcastTabEvent . TabPendingUpdated)
 
+formatBackupPickError :: UiMessages -> FileImportError -> Text
+formatBackupPickError msgs importErr = case importErr of
+    ImportFileErrorWithName fn ImportFileTooLarge{}
+        | not (Txt.null (Txt.strip fn)) ->
+            Txt.strip fn <> ": " <> msgs.backupZipUi.errBackupFileTooLarge
+    ImportFileTooLarge{} -> msgs.backupZipUi.errBackupFileTooLarge
+    other                -> formatFileImportError msgs other
+
+prefixFileNameForError :: Text -> Text -> Text
+prefixFileNameForError rawName detail =
+    let trimmed :: Text
+        trimmed = Txt.strip rawName
+    in  if Txt.null trimmed
+            then detail
+            else trimmed <> ": " <> detail
+
+summarizeImportErrors :: [Text] -> Maybe Text
+summarizeImportErrors [] = Nothing
+summarizeImportErrors errs =
+    let shown :: [Text]
+        shown = take 3 errs
+        suffix :: Text
+        suffix = if length errs > 3 then " ..." else ""
+    in  Just (Txt.intercalate " / " shown <> suffix)
+
 runMultiImport ::
        UiMessages
     -> ApiClient
@@ -2646,33 +2669,32 @@ runMultiImport msgs client csrf folder tags files initialErrors =
     let initFailCount :: Int
         initFailCount = length initialErrors
 
-        initFirstErr :: Maybe Text
-        initFirstErr = case initialErrors of
-            (e : _) -> Just (formatFileImportError msgs e)
-            []      -> Nothing
-    in  go files [] initFailCount initFirstErr
+        initErrsRev :: [Text]
+        initErrsRev = reverse (map (formatFileImportError msgs) initialErrors)
+    in  go files [] initFailCount initErrsRev
   where
     go ::
            [ImportedFile]
         -> [Document]
         -> Int
-        -> Maybe Text
+        -> [Text]
         -> IO (Either ApiClientError ([Document], Int, Maybe Text))
-    go [] acc failCnt mErr = pure (Right (reverse acc, failCnt, mErr))
-    go (imported : rest) acc failCnt mErr =
+    go [] acc failCnt errsRev =
+        pure (Right (reverse acc, failCnt, summarizeImportErrors (reverse errsRev)))
+    go (imported : rest) acc failCnt errsRev =
         case prepareImportedDocumentRequest imported folder tags of
             Left importErr ->
-                let nextErr :: Maybe Text
-                    nextErr = mErr <|> Just (formatFileImportError msgs importErr)
-                in  go rest acc (failCnt + 1) nextErr
+                let detail :: Text
+                    detail = formatFileImportError msgs (withImportFileName imported.fileName importErr)
+                in  go rest acc (failCnt + 1) (detail : errsRev)
             Right createReq -> do
                 eCreated <- createDocument client csrf createReq
                 case eCreated of
                     Left apiErr
                         | isUnauthorizedError apiErr || isAuthMismatchError apiErr -> pure (Left apiErr)
                         | otherwise ->
-                            let nextErr :: Maybe Text
-                                nextErr = mErr <|> Just (formatApiClientError msgs apiErr)
-                            in  go rest acc (failCnt + 1) nextErr
+                            let detail :: Text
+                                detail = prefixFileNameForError imported.fileName (formatApiClientError msgs apiErr)
+                            in  go rest acc (failCnt + 1) (detail : errsRev)
                     Right doc ->
-                        go rest (doc : acc) failCnt mErr
+                        go rest (doc : acc) failCnt errsRev

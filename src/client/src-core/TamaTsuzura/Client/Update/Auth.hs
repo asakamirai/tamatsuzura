@@ -350,7 +350,16 @@ handleHealthChecked ::
     -> Either ApiClientError HealthStatus
     -> Effect () () ClientState ClientAction
 handleHealthChecked env eHealth = do
-    modify (applyHealthResult env.messages eHealth)
+    modify $ \ s ->
+        let base :: ClientState
+            base = applyHealthResult env.messages eHealth s
+        in  case eHealth of
+                Right _ -> base
+                    { syncSkippedDocIds = Set.empty
+                    , syncRetryAttempt  = 0
+                    , syncRetrySeq      = base.syncRetrySeq + 1
+                    }
+                Left _ -> base
     case eHealth of
         Right _ -> do
             st <- get
@@ -477,6 +486,8 @@ handleAuthSessionRevalidated env seqNo isManual eSession = do
                         , isRevalidatingAuth = False
                         , connectionStatus   = ConnOnline
                         , networkStatus      = NetworkOnline
+                        , syncRetryAttempt   = if Map.null s.pendingSaves then 0 else s.syncRetryAttempt
+                        , syncRetrySeq       = if Map.null s.pendingSaves then s.syncRetrySeq + 1 else s.syncRetrySeq
                         , lastError          = Nothing
                         }
                     cacheAuthProfileLocally env session.user session.sessionExpiresAt

@@ -115,6 +115,7 @@ import           TamaTsuzura.Server.Storage
     , listDocuments
     , listFolders
     , listTags
+    , listTagsWithStatus
     , listUserCursorPositions
     , maxBusyTimeoutMs
     , mkBusyTimeoutMs
@@ -1348,6 +1349,25 @@ m51PinAndFoldersSpec = describe "M51 pinning, pinned-first sorting, root filter,
             listIds SortCreatedAsc  >>= (`shouldBe` [pOld.id, pNew.id, uOld.id, uNew.id])
             listIds SortTitleAsc    >>= (`shouldBe` [pNew.id, pOld.id, uOld.id, uNew.id])
             listIds SortTitleDesc   >>= (`shouldBe` [pOld.id, pNew.id, uNew.id, uOld.id])
+
+            -- M63 Phase 2: listTagsWithStatus (active/trashed/all) and SortDeletedDesc / SortDeletedAsc
+            t1 <- seedDoc storage ownerId "doc-del-1" (utcAt 2026 11 25 13 0 0 0) "DelOld" "b" Nothing ["shared", "trash-only"]
+            t2 <- seedDoc storage ownerId "doc-del-2" (utcAt 2026 11 25 14 0 0 0) "DelNew" "b" Nothing ["trash-late"]
+            _ <- seedDoc storage ownerId "doc-act-tag" (utcAt 2026 11 25 15 0 0 0) "ActTag" "b" Nothing ["shared", "active-only"]
+            _ <- mustRight =<< softDeleteDocumentAt storage ownerId t1.id (utcAt 2026 11 25 16 0 0 0)
+            _ <- mustRight =<< softDeleteDocumentAt storage ownerId t2.id (utcAt 2026 11 25 17 0 0 0)
+
+            activeTagsRes <- mustRight =<< listTagsWithStatus storage ownerId StatusActive
+            map toText activeTagsRes.tags `shouldBe` ["active-only", "shared"]
+            trashedTagsRes <- mustRight =<< listTagsWithStatus storage ownerId StatusTrashed
+            map toText trashedTagsRes.tags `shouldBe` ["shared", "trash-late", "trash-only"]
+            allTagsRes <- mustRight =<< listTagsWithStatus storage ownerId StatusAll
+            map toText allTagsRes.tags `shouldBe` ["active-only", "shared", "trash-late", "trash-only"]
+
+            delDescRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery { status = StatusTrashed, sort = SortDeletedDesc }
+            map (.id) delDescRes.documents `shouldBe` [t2.id, t1.id]
+            delAscRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery { status = StatusTrashed, sort = SortDeletedAsc }
+            map (.id) delAscRes.documents `shouldBe` [t1.id, t2.id]
 
     it "computes accurate folder_counts, root_count, and total_count across active, trashed, and all statuses per owner" $
         withInMemory $ \ storage -> do

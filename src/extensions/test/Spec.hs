@@ -38,6 +38,7 @@ import           TamaTsuzura.Extensions.RubyTools
 import           TamaTsuzura.Extensions.TextTransform
     ( dedupeDocumentLines
     , normalizeFullwidthAlnum
+    , normalizeFullwidthAlnumWithProtection
     , sortDocumentLines
     , textTransformExtension
     )
@@ -435,6 +436,78 @@ spec = do
                 `shouldBe` Right (DocumentBody "x\ny\n")
             fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "normalize-fullwidth-alnum") normCtx)
                 `shouldBe` Right (DocumentBody "A1 b2")
+
+        it "protects fenced code, inline code, URLs, and leading fullwidth indents by default and supports protect_context=none with dynamic summary counts" $ do
+            let sample :: DocumentBody
+                sample = DocumentBody $ Txt.unlines
+                    [ "　小説の１行目、ＡＢＣ　ＤＥＦ。"
+                    , "参照: [サイト](https://example.com/パスＡ１) と https://ja.wikipedia.org/wiki/Ａ_(Ｂ) と `let Ｘ＝１` を確認。"
+                    , "```hs"
+                    , "let Ｙ = ２"
+                    , "```"
+                    , "　最後の３行目。"
+                    ]
+                expectedProtected :: DocumentBody
+                expectedProtected = DocumentBody $ Txt.unlines
+                    [ "　小説の1行目、ABC DEF。"
+                    , "参照: [サイト](https://example.com/パスＡ１) と https://ja.wikipedia.org/wiki/Ａ_(Ｂ) と `let Ｘ＝１` を確認。"
+                    , "```hs"
+                    , "let Ｙ = ２"
+                    , "```"
+                    , "　最後の3行目。"
+                    ]
+            normalizeFullwidthAlnumWithProtection True sample `shouldBe` expectedProtected
+
+            let ctxDefault :: ExtensionContext
+                ctxDefault = defaultExtensionContext sample FormatMarkdown
+            resDefault <- either (fail . show) pure $
+                runExtensionCommand textTransformExtension (CommandId "normalize-fullwidth-alnum") ctxDefault
+            resDefault.nextBody `shouldBe` expectedProtected
+            resDefault.summary `shouldBe` Just "全角英数字を半角へ統一しました（9 文字変換）。"
+
+            let ctxNone :: ExtensionContext
+                ctxNone = ctxDefault { params = Map.singleton "protect_context" "none" }
+            resNone <- either (fail . show) pure $
+                runExtensionCommand textTransformExtension (CommandId "normalize-fullwidth-alnum") ctxNone
+            resNone.nextBody `shouldBe` normalizeFullwidthAlnum sample
+            resNone.summary `shouldSatisfy` maybe False (Txt.isInfixOf "文字変換")
+
+            -- Mid-line selection converts leading fullwidth space inside selection; inside-fence selection stays protected
+            let midLineDoc :: DocumentBody
+                midLineDoc = DocumentBody "前文　Ａ１"
+                ctxMidSel :: ExtensionContext
+                ctxMidSel = (defaultExtensionContext midLineDoc FormatPlainText)
+                    { selection = Just (TextSelection 2 5) }
+            fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "normalize-fullwidth-alnum") ctxMidSel)
+                `shouldBe` Right (DocumentBody "前文 A1")
+
+            let fencedDoc :: DocumentBody
+                fencedDoc = DocumentBody "```hs\nlet Ｘ = １\n```\n"
+                ctxInFence :: ExtensionContext
+                ctxInFence = (defaultExtensionContext fencedDoc FormatMarkdown)
+                    { selection = Just (TextSelection 6 15) }
+            resInFence <- either (fail . show) pure $
+                runExtensionCommand textTransformExtension (CommandId "normalize-fullwidth-alnum") ctxInFence
+            resInFence.nextBody `shouldBe` fencedDoc
+            resInFence.summary `shouldBe` Just "全角英数字を半角へ統一しました（変換対象なし）。"
+
+            -- Mid-line selection starting with "~~~" outside a fence must not falsely open a fence
+            let midTildeDoc :: DocumentBody
+                midTildeDoc = DocumentBody "prose ~~~Ａ１\n次の行Ｂ２"
+                ctxMidTilde :: ExtensionContext
+                ctxMidTilde = (defaultExtensionContext midTildeDoc FormatMarkdown)
+                    { selection = Just (TextSelection 6 17) }
+            fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "normalize-fullwidth-alnum") ctxMidTilde)
+                `shouldBe` Right (DocumentBody "prose ~~~A1\n次の行B2")
+
+            -- Mid-line selection starting with "```" inside an open fence must not falsely close the fence
+            let midFenceCloseDoc :: DocumentBody
+                midFenceCloseDoc = DocumentBody "```\necho ```\nsecret Ｘ\n```"
+                ctxMidFenceClose :: ExtensionContext
+                ctxMidFenceClose = (defaultExtensionContext midFenceCloseDoc FormatMarkdown)
+                    { selection = Just (TextSelection 9 25) }
+            fmap (.nextBody) (runExtensionCommand textTransformExtension (CommandId "normalize-fullwidth-alnum") ctxMidFenceClose)
+                `shouldBe` Right midFenceCloseDoc
 
         it "satisfies structural QuickCheck invariants (sortedness, uniqueness, fullwidth elimination, idempotency)" $
             property $ \ str ->

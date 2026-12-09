@@ -110,6 +110,7 @@ module TamaTsuzura.Client.OfflineSync
     , filterCachedSummariesSorted
     , filterCachedSummariesWithFilter
     , collectCachedTagsAndFolders
+    , collectCachedTagsByStatus
     , sortDocumentSummaries
     , isConflictError
     , isDocumentInTrashError
@@ -117,6 +118,8 @@ module TamaTsuzura.Client.OfflineSync
     , isNetworkError
     , isNotFoundError
     , isPermanentSyncError
+    , maxSyncRetryAttempts
+    , syncRetryDelayMs
       -- * ブラウザ IndexedDB / ネットワーク状態実装・Miso Subscription
     , browserOfflineStore
     , noopOfflineStore
@@ -168,7 +171,7 @@ import           TamaTsuzura.Common.Api
     , ApiErrorCode(..)
     , CreateDocumentRequest(..)
     , DocumentSortOrder(..)
-    , DocumentStatusFilter
+    , DocumentStatusFilter(..)
     , FolderFilter(..)
     , UpdateDocumentRequest(..)
     , matchesDocumentStatus
@@ -2084,6 +2087,8 @@ sortDocumentSummaries sortOrder = case sortOrder of
     SortCreatedAsc  -> sortOn (\ s -> (Down s.isPinned, s.createdAt, s.id))
     SortTitleAsc    -> sortOn (\ s -> (Down s.isPinned, Txt.toCaseFold (toText s.title), Down s.updatedAt, s.id))
     SortTitleDesc   -> sortOn (\ s -> (Down s.isPinned, Down (Txt.toCaseFold (toText s.title)), Down s.updatedAt, s.id))
+    SortDeletedDesc -> sortOn (\ s -> (Down s.isPinned, isNothing s.deletedAt, Down s.deletedAt, Down s.updatedAt, s.id))
+    SortDeletedAsc  -> sortOn (\ s -> (Down s.isPinned, isNothing s.deletedAt, s.deletedAt, s.updatedAt, s.id))
 
 -- | オフライン時にローカルキャッシュ済み文書から指定フィルタ条件に一致するサマリ一覧を構築する。
 -- 現在ユーザー所有の文書のみを対象とし、ピン留め優先＋更新日時降順（同日時は文書 ID 昇順）で返す。
@@ -2233,6 +2238,26 @@ matchesFolderFilter (FolderFilterPath targetFolder includeSubfolders) mDocFold =
                 then isFolderPrefixOf targetFolder docFolder
                 else docFolder == targetFolder
 
+-- | キャッシュ済み文書の軽量メタデータ一覧から、指定ステータス文書が保有する一意・ソート済みの
+-- タグ一覧を再集計する (オフライン起動・ゴミ箱タブ切替時のフィルタ補完用)。
+collectCachedTagsByStatus ::
+       UserId
+    -> DocumentStatusFilter
+    -> Map DocumentId CachedDocumentSummary
+    -> [Tag]
+collectCachedTagsByStatus uid statusFilter summariesMap =
+    let matchedSummaries :: [DocumentSummary]
+        matchedSummaries =
+            [ cs.summary
+            | cs <- Map.elems summariesMap
+            , cs.ownerId == uid
+            , matchesDocumentStatus statusFilter cs.summary.deletedAt
+            ]
+
+        tagsSet :: Set Tag
+        tagsSet = foldl' (\ acc s -> Set.union acc (Set.fromList (tagSetToList s.tags))) Set.empty matchedSummaries
+    in  sortOn toText (Set.toList tagsSet)
+
 -- | キャッシュ済み文書の軽量メタデータ一覧から、稼働中文書が保有する一意・ソート済みの
 -- タグ一覧およびフォルダ一覧を再集計する (オフライン起動・オフライン保存時のフィルタ補完用)。
 collectCachedTagsAndFolders ::
@@ -2248,12 +2273,22 @@ collectCachedTagsAndFolders uid summariesMap =
             , isNothing cs.summary.deletedAt
             ]
 
-        tagsSet :: Set Tag
-        tagsSet = foldl' (\ acc s -> Set.union acc (Set.fromList (tagSetToList s.tags))) Set.empty activeSummaries
-
         foldersSet :: Set FolderPath
         foldersSet = foldl' (\ acc s -> maybe acc (`Set.insert` acc) s.folder) Set.empty activeSummaries
-    in  (sortOn toText (Set.toList tagsSet), sortOn toText (Set.toList foldersSet))
+    in  (collectCachedTagsByStatus uid StatusActive summariesMap, sortOn toText (Set.toList foldersSet))
+
+-- | 一時通信エラー／5xx／429 発生時の指数バックオフ自動再試行の上限回数。
+maxSyncRetryAttempts :: Int
+maxSyncRetryAttempts = 5
+
+-- | 自動再試行回数 (1 始まり) に対応する待機時間 (ミリ秒) を返す (2s -> 4s -> 8s -> 16s -> 30s)。
+syncRetryDelayMs :: Int -> Int
+syncRetryDelayMs attempt
+    | attempt <= 1 = 2000
+    | attempt == 2 = 4000
+    | attempt == 3 = 8000
+    | attempt == 4 = 16000
+    | otherwise    = 30000
 
 -- | エラーが HTTP 409 Conflict (リビジョン競合等) に該当するか判定する。
 isConflictError :: ApiClientError -> Bool

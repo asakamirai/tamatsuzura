@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { MAX_CURSOR_POSITIONS_COUNT } from "./bridge/db.js";
 
 import {
   AUTH_PROFILE_KEY,
@@ -150,19 +151,35 @@ class FakeIDBObjectStore {
         });
         return req;
       },
-      count: () => {
+      count: (range) => {
         const req = { result: 0, error: null, onsuccess: null, onerror: null };
         tx._schedule(() => {
-          req.result = this.records.size;
+          if (range && typeof range._matches === "function") {
+            let matched = 0;
+            for (const entry of this.records.values()) {
+              if (range._matches(entry.key)) {
+                matched += 1;
+              }
+            }
+            req.result = matched;
+          } else {
+            req.result = this.records.size;
+          }
           if (typeof req.onsuccess === "function") {
             req.onsuccess({ target: req });
           }
         });
         return req;
       },
-      openCursor: () => {
+      openCursor: (range) => {
         const req = { result: null, error: null, onsuccess: null, onerror: null };
-        const snapshotKeys = Array.from(this.records.keys());
+        const snapshotKeys = Array.from(this.records.keys()).filter((sk) => {
+          if (!range || typeof range._matches !== "function") {
+            return true;
+          }
+          const entry = this.records.get(sk);
+          return Boolean(entry && range._matches(entry.key));
+        });
         let idx = 0;
         const advance = () => {
           tx._schedule(() => {
@@ -179,6 +196,9 @@ class FakeIDBObjectStore {
             const serializedKey = snapshotKeys[idx];
             idx += 1;
             const entry = this.records.get(serializedKey);
+            if (typeof this.onCursorVisit === "function") {
+              this.onCursorVisit(structuredClone(entry.key), structuredClone(entry.value));
+            }
             req.result = {
               key: structuredClone(entry.key),
               value: structuredClone(entry.value),
@@ -2845,6 +2865,201 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
       bridge.dispose();
       resetSharedDbStateForTest();
       globalThis.indexedDB = prevIndexedDb;
+    }
+  });
+
+  it("M63 Phase 2: isolates cursor/view-mode eviction per owner via IDBKeyRange and renews localStorage sync lock via heartbeat", async () => {
+    const prevIndexedDb = globalThis.indexedDB;
+    const prevIdbKeyRange = globalThis.IDBKeyRange;
+    const prevLocalStorage = globalThis.localStorage;
+    const prevNavigator = globalThis.navigator;
+    resetSharedDbStateForTest();
+    const fakeIdb = createFakeIndexedDb();
+    globalThis.indexedDB = fakeIdb;
+
+    // IndexedDB spec key comparison (number < Date < string < binary < array)
+    const compareIdbKeys = (a, b) => {
+      const rank = (v) => (typeof v === "number" ? 0 : typeof v === "string" ? 2 : Array.isArray(v) ? 4 : 3);
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      if (Array.isArray(a) && Array.isArray(b)) {
+        const len = Math.min(a.length, b.length);
+        for (let i = 0; i < len; i += 1) {
+          const d = compareIdbKeys(a[i], b[i]);
+          if (d !== 0) return d;
+        }
+        return a.length - b.length;
+      }
+      return a < b ? -1 : a > b ? 1 : 0;
+    };
+    const fakeIdbKeyRange = {
+      bound(lower, upper, lowerOpen = false, upperOpen = false) {
+        return {
+          lower,
+          upper,
+          lowerOpen,
+          upperOpen,
+          _matches(key) {
+            const cmpLo = compareIdbKeys(key, lower);
+            const cmpHi = compareIdbKeys(key, upper);
+            const loOk = lowerOpen ? cmpLo > 0 : cmpLo >= 0;
+            const hiOk = upperOpen ? cmpHi < 0 : cmpHi <= 0;
+            return loOk && hiOk;
+          },
+        };
+      },
+    };
+    globalThis.IDBKeyRange = fakeIdbKeyRange;
+
+    const storageMap = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => { storageMap.set(k, String(v)); },
+      removeItem: (k) => { storageMap.delete(k); },
+    };
+    Object.defineProperty(globalThis, "navigator", {
+      value: { onLine: true },
+      configurable: true,
+    });
+
+    const draftBridge = new TamaTsuzuraDraftStorageBridge();
+    const bridge = new TamaTsuzuraOfflineStoreBridge({ draftStorageBridge: draftBridge });
+    bridge.syncLockHeartbeatMs = 15;
+    try {
+      // 1. Seed Bob's very old cursor record (would be evicted first under global eviction)
+      await bridge.persistCursorRecords([
+        {
+          ownerId: "user-bob",
+          docId: "bob-ancient-doc",
+          cursorOffset: 10,
+          scrollTop: 5,
+          updatedAt: "2020-01-01T00:00:00.000Z",
+        },
+      ], false);
+
+      // Seed Alice with MAX_CURSOR_POSITIONS_COUNT + 3 records directly (no eviction) and trigger 1 write with eviction
+      const baseMs = Date.parse("2026-12-01T00:00:00.000Z");
+      const aliceSeed = [];
+      for (let i = 0; i < MAX_CURSOR_POSITIONS_COUNT + 2; i += 1) {
+        aliceSeed.push({
+          ownerId: "user-alice",
+          docId: "a-cur-" + String(i).padStart(4, "0"),
+          cursorOffset: i,
+          scrollTop: i,
+          updatedAt: new Date(baseMs + i * 1000).toISOString(),
+        });
+      }
+      await bridge.persistCursorRecords(aliceSeed, false);
+
+      const cursorStore = fakeIdb.databases.get(DB_NAME)._stores.get(CURSOR_POSITIONS_STORE);
+      const visitedCursorOwners = new Set();
+      cursorStore.onCursorVisit = (key) => { visitedCursorOwners.add(key[0]); };
+
+      await bridge.persistCursorRecords([
+        {
+          ownerId: "user-alice",
+          docId: "a-cur-newest",
+          cursorOffset: 99,
+          scrollTop: 10,
+          updatedAt: new Date(baseMs + 999999 * 1000).toISOString(),
+        },
+      ], true);
+      cursorStore.onCursorVisit = null;
+
+      // Owner-scoped IDBKeyRange never visited user-bob and preserved Bob's ancient record
+      assert.deepEqual(Array.from(visitedCursorOwners), ["user-alice"]);
+      const aliceCursors = JSON.parse(await bridge.listCursorPositions("user-alice"));
+      assert.equal(aliceCursors.items.length, MAX_CURSOR_POSITIONS_COUNT);
+      assert.equal(aliceCursors.items.some((x) => x.docId === "a-cur-0000"), false);
+      assert.equal(aliceCursors.items.some((x) => x.docId === "a-cur-newest"), true);
+      const bobCursors = JSON.parse(await bridge.listCursorPositions("user-bob"));
+      assert.equal(bobCursors.items.length, 1);
+      assert.equal(bobCursors.items[0].docId, "bob-ancient-doc");
+
+      // 2. Even without IDBKeyRange (legacy/mock fallback), cursor eviction stays isolated to Alice
+      globalThis.IDBKeyRange = undefined;
+      await bridge.persistCursorRecords([
+        {
+          ownerId: "user-alice",
+          docId: "a-cur-fallback-newest",
+          cursorOffset: 100,
+          scrollTop: 10,
+          updatedAt: new Date(baseMs + 1000000 * 1000).toISOString(),
+        },
+      ], true);
+      const bobCursorsAfterFallback = JSON.parse(await bridge.listCursorPositions("user-bob"));
+      assert.equal(bobCursorsAfterFallback.items.length, 1);
+      assert.equal(bobCursorsAfterFallback.items[0].docId, "bob-ancient-doc");
+      globalThis.IDBKeyRange = fakeIdbKeyRange;
+
+      // 3. putDocViewMode uses owner-scoped IDBKeyRange so Bob's records are not visited during Alice's eviction
+      await bridge.putDocViewMode(JSON.stringify({
+        ownerId: "user-bob", docId: "bob-vm-keep", viewMode: "preview", updatedAt: "2020-01-01T00:00:00.000Z",
+      }));
+      const vmStore = fakeIdb.databases.get(DB_NAME)._stores.get(DOC_VIEW_MODES_STORE);
+      for (let i = 0; i < MAX_DOC_VIEW_MODES_COUNT; i += 1) {
+        const docId = "a-vm-" + String(i).padStart(4, "0");
+        vmStore.records.set(JSON.stringify(["user-alice", docId]), {
+          key: ["user-alice", docId],
+          value: {
+            ownerId: "user-alice",
+            docId,
+            viewMode: "edit",
+            updatedAt: new Date(baseMs + i * 1000).toISOString(),
+          },
+        });
+      }
+      const visitedVmOwners = new Set();
+      vmStore.onCursorVisit = (key) => { visitedVmOwners.add(key[0]); };
+      await bridge.putDocViewMode(JSON.stringify({
+        ownerId: "user-alice",
+        docId: "a-vm-newest",
+        viewMode: "preview",
+        updatedAt: new Date(baseMs + 999999 * 1000).toISOString(),
+      }));
+      vmStore.onCursorVisit = null;
+      assert.deepEqual(Array.from(visitedVmOwners), ["user-alice"]);
+      assert.equal(JSON.parse(await bridge.listDocViewModes("user-bob")).items.length, 1);
+
+      // 4. localStorage fallback sync lock heartbeat renews expiresAt while held and stops after release
+      const acquired = await bridge.acquireSyncLock("user-alice");
+      assert.equal(acquired, true);
+      const lockStorageKey = "tamatsuzura_sync_lock_user-alice";
+      const initialLease = JSON.parse(globalThis.localStorage.getItem(lockStorageKey));
+      assert.equal(initialLease.tabId, bridge.tabId);
+      // Backdate expiresAt slightly to verify heartbeat refreshes it forward
+      globalThis.localStorage.setItem(lockStorageKey, JSON.stringify({
+        tabId: bridge.tabId,
+        expiresAt: Date.now() + 1000,
+      }));
+      await new Promise((r) => setTimeout(r, 45));
+      const refreshedLease = JSON.parse(globalThis.localStorage.getItem(lockStorageKey));
+      assert.equal(refreshedLease.tabId, bridge.tabId);
+      assert.equal(refreshedLease.expiresAt > Date.now() + 10000, true);
+
+      // If another tab took ownership, heartbeat stops without overwriting other tab's lease
+      const otherLease = { tabId: "other-tab", expiresAt: Date.now() + 5000 };
+      globalThis.localStorage.setItem(lockStorageKey, JSON.stringify(otherLease));
+      await new Promise((r) => setTimeout(r, 45));
+      assert.equal(JSON.parse(globalThis.localStorage.getItem(lockStorageKey)).tabId, "other-tab");
+
+      // Re-acquire after expiry and release cleans up lock + stops timer
+      globalThis.localStorage.removeItem(lockStorageKey);
+      bridge.releaseSyncLock();
+      assert.equal(await bridge.acquireSyncLock("user-alice"), true);
+      bridge.releaseSyncLock();
+      assert.equal(globalThis.localStorage.getItem(lockStorageKey), null);
+    } finally {
+      bridge.dispose();
+      resetSharedDbStateForTest();
+      globalThis.indexedDB = prevIndexedDb;
+      globalThis.IDBKeyRange = prevIdbKeyRange;
+      globalThis.localStorage = prevLocalStorage;
+      Object.defineProperty(globalThis, "navigator", {
+        value: prevNavigator,
+        configurable: true,
+      });
     }
   });
 });

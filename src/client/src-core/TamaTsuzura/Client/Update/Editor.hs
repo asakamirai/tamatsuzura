@@ -549,13 +549,15 @@ handleEditorEventReceived dispatch env evt = case evt of
                                     else
                                         modify $ \ s -> s
                                             { shortcutEditor = s.shortcutEditor
-                                                { recordingTarget = Nothing
-                                                , pendingConflict = Just PendingShortcutConflict
+                                                { recordingTarget    = Nothing
+                                                , pendingConflict    = Just PendingShortcutConflict
                                                     { conflictTarget     = recTarget
                                                     , conflictChord      = chord
                                                     , conflictingTargets = conflicts
+                                                    , conflictIsReset    = False
                                                     }
-                                                , validationError = Nothing
+                                                , validationError    = Nothing
+                                                , confirmingResetAll = False
                                                 }
                                             }
             _ ->
@@ -1862,12 +1864,18 @@ handleShortcutsJsonFilePicked env seqNo pickRes = do
             FilePickError importErr ->
                 modify $ \ s -> s
                     { shortcutsTransferError = Just (formatPrefsPickError env.messages importErr)
-                    , shortcutEditor         = s.shortcutEditor { pendingConflict = Nothing }
+                    , shortcutEditor         = s.shortcutEditor
+                        { pendingConflict    = Nothing
+                        , confirmingResetAll = False
+                        }
                     }
             FilePickSelectedMany [] (firstErr : _) ->
                 modify $ \ s -> s
                     { shortcutsTransferError = Just (formatPrefsPickError env.messages firstErr)
-                    , shortcutEditor         = s.shortcutEditor { pendingConflict = Nothing }
+                    , shortcutEditor         = s.shortcutEditor
+                        { pendingConflict    = Nothing
+                        , confirmingResetAll = False
+                        }
                     }
             FilePickSelectedMany [] [] -> pure ()
             FilePickSelected imported ->
@@ -1935,6 +1943,9 @@ startMacroReplayForSlot env targetSlotId playMode = do
 
 formatPrefsPickError :: UiMessages -> FileImportError -> Text
 formatPrefsPickError msgs importErr = case importErr of
+    ImportFileErrorWithName fn ImportFileTooLarge{}
+        | not (Txt.null (Txt.strip fn)) ->
+            Txt.strip fn <> ": " <> msgs.prefsSyncUi.errTransferFileTooLarge
     ImportFileTooLarge{} -> msgs.prefsSyncUi.errTransferFileTooLarge
     other                -> formatFileImportError msgs other
 
@@ -2005,7 +2016,10 @@ applyImportedShortcutsFile env rawContent = do
         Left err ->
             modify $ \ s -> s
                 { shortcutsTransferError = Just (formatPrefsTransferError env.messages err)
-                , shortcutEditor         = s.shortcutEditor { pendingConflict = Nothing }
+                , shortcutEditor         = s.shortcutEditor
+                    { pendingConflict    = Nothing
+                    , confirmingResetAll = False
+                    }
                 }
         Right res -> do
             when (isJust st.shortcutEditor.recordingTarget) $
@@ -2031,9 +2045,10 @@ applyImportedShortcutsFile env rawContent = do
                 , userPrefsMutationSeq   = s.userPrefsMutationSeq + 1
                 , shortcutsTransferError = Nothing
                 , shortcutEditor         = s.shortcutEditor
-                    { recordingTarget = Nothing
-                    , pendingConflict = Nothing
-                    , validationError = Nothing
+                    { recordingTarget    = Nothing
+                    , pendingConflict    = Nothing
+                    , validationError    = Nothing
+                    , confirmingResetAll = False
                     }
                 }
             persistCurrentUserPrefs env

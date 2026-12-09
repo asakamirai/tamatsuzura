@@ -41,6 +41,8 @@ module TamaTsuzura.Client.Update.Core
     , stashSaveConflictFromDraft
     , draftFromPendingSave
     , releaseSyncLockIfHeld
+    , scheduleReconnectProbeIfOnline
+    , scheduleSyncBackoffRetry
     , triggerSyncNext
     , executeSyncNextItem
     , refreshOfflineSummariesInState
@@ -65,7 +67,7 @@ import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           Data.Time.Clock                 (UTCTime)
-import           Miso                            (Effect, io, io_, modify)
+import           Miso                            (Effect, io, io_, modify, withSink)
 import           TamaTsuzura.Client.Api
     ( ApiClient
     , ApiClientError(..)
@@ -79,7 +81,7 @@ import           TamaTsuzura.Client.Api
     , listDocumentRevisions
     , listDocuments
     , listFoldersWithStatus
-    , listTags
+    , listTagsWithStatus
     , logoutUser
     , updateDocument
     , withExpectedUserId
@@ -124,14 +126,16 @@ import           TamaTsuzura.Client.OfflineSync
     , buildSyncCreateRequest
     , buildSyncUpdateRequest
     , clampCursorOffsetToBody
-    , collectCachedTagsAndFolders
+    , collectCachedTagsByStatus
     , enqueuePendingSave
     , isLocalDocumentId
+    , maxSyncRetryAttempts
     , mergeBaseMetadata
     , mkLocalDocumentId
     , nextPendingSyncSaveExcluding
     , normalizeScrollTop
     , sortDocumentSummaries
+    , syncRetryDelayMs
     )
 import           TamaTsuzura.Client.Routing
     ( AppRoute(..)
@@ -159,6 +163,7 @@ import           TamaTsuzura.Common.Document
     , DocumentId
     , DocumentSummary(..)
     , RevisionNumber
+    , Tag
     , initialRevisionNumber
     , isTrashed
     , toDocumentSummary
@@ -523,13 +528,15 @@ triggerRefreshWorkspace env = do
                 modify $ \ s -> s
                     { connectionStatus       = ConnChecking
                     , listRequestSeq         = nextSeq
+                    , syncRetryAttempt       = 0
+                    , syncRetrySeq           = s.syncRetrySeq + 1
                     , isLoadingDocuments     = True
                     , isLoadingMoreDocuments = False
                     , lastError              = Nothing
                     }
                 io (HealthChecked <$> fetchHealth env.apiClient)
                 withAuthedApi env (\ api -> DocumentsLoaded authSeq nextSeq <$> listDocuments api listQuery)
-                withAuthedApi env (fmap (TagsLoaded authSeq) . listTags)
+                withAuthedApi env (\ api -> TagsLoaded authSeq st.filterState.status <$> listTagsWithStatus api st.filterState.status)
                 withAuthedApi env (\ api -> FoldersLoaded authSeq st.filterState.status <$> listFoldersWithStatus api st.filterState.status)
                 refreshSelectedDocumentIfClean env
 
@@ -565,7 +572,7 @@ reloadTagsAndFolders env = do
     st <- get
     let targetStatus :: DocumentStatusFilter
         targetStatus = st.filterState.status
-    withAuthedApi env (fmap (TagsLoaded st.authSessionSeq) . listTags)
+    withAuthedApi env (\ api -> TagsLoaded st.authSessionSeq targetStatus <$> listTagsWithStatus api targetStatus)
     withAuthedApi env (\ api -> FoldersLoaded st.authSessionSeq targetStatus <$> listFoldersWithStatus api targetStatus)
 
 -- | 現在のフィルタ・ソート条件で文書一覧を先頭ページから再取得する（オフライン時はキャッシュ検索へ切替）。
@@ -604,7 +611,8 @@ reloadDocumentsForCurrentFilter env = do
             cachedSummaries :: [DocumentSummary]
             cachedSummaries = filterOfflineSummariesForState uid st
 
-            (cachedTags, _) = collectCachedTagsAndFolders uid st.cachedDocSummaries
+            cachedTags :: [Tag]
+            cachedTags = collectCachedTagsByStatus uid st.filterState.status st.cachedDocSummaries
 
             cachedFolderRes :: FolderListResponse
             cachedFolderRes = collectFolderListFromSummaries uid st.filterState.status st.cachedDocSummaries
@@ -615,7 +623,7 @@ reloadDocumentsForCurrentFilter env = do
             { listRequestSeq         = nextSeq
             , documentSummaries      = cachedSummaries
             , totalDocuments         = length cachedSummaries
-            , availableTags          = if null s.availableTags then cachedTags else s.availableTags
+            , availableTags          = cachedTags
             , availableFolders       = cachedFolderRes.folders
             , folderCountsResponse   = cachedFolderRes
             , isLoadingDocuments     = False
@@ -1257,6 +1265,59 @@ releaseSyncLockIfHeld env = do
             env.offlineStore.releaseSyncLock
             for_ (currentUserId st) (env.offlineStore.broadcastTabEvent . TabSyncLockReleased)
 
+-- | 一時通信エラー時に 'NetworkOffline' へ遷移した後、ブラウザがオンライン (@navigator.onLine === true@) のまま
+-- オフライン表示へ固着しないよう指数バックオフ付きの再接続ヘルスプローブを予約する。
+-- ブラウザ自体がオフライン (@isBrowserOnline == False@) の場合は OS/ブラウザの @online@ イベント復帰を待つ。
+scheduleReconnectProbeIfOnline :: ClientEnv -> Effect () () ClientState ClientAction
+scheduleReconnectProbeIfOnline env = do
+    st <- get
+    when (st.syncRetryAttempt < maxSyncRetryAttempts) $ do
+        let nextAttempt :: Int
+            nextAttempt = st.syncRetryAttempt + 1
+
+            nextSeq :: Int
+            nextSeq = st.syncRetrySeq + 1
+
+            authSeq :: Int
+            authSeq = st.authSessionSeq
+
+            delayMillis :: Int
+            delayMillis = syncRetryDelayMs nextAttempt
+        modify $ \ s -> s
+            { syncRetryAttempt = nextAttempt
+            , syncRetrySeq     = nextSeq
+            }
+        withSink $ \ sink -> do
+            browserOnline <- env.offlineStore.isBrowserOnline
+            when browserOnline $ do
+                env.delayMs delayMillis
+                sink (SyncRetryTimerFired authSeq nextSeq nextAttempt)
+
+-- | 5xx / 429 / 408 等の一時エラーで残存キューがすべてスキップされた場合に、
+-- 指数バックオフ付きで自動再試行タイマーを予約する。
+scheduleSyncBackoffRetry :: ClientEnv -> Effect () () ClientState ClientAction
+scheduleSyncBackoffRetry env = do
+    st <- get
+    when (st.syncRetryAttempt < maxSyncRetryAttempts) $ do
+        let nextAttempt :: Int
+            nextAttempt = st.syncRetryAttempt + 1
+
+            nextSeq :: Int
+            nextSeq = st.syncRetrySeq + 1
+
+            authSeq :: Int
+            authSeq = st.authSessionSeq
+
+            delayMillis :: Int
+            delayMillis = syncRetryDelayMs nextAttempt
+        modify $ \ s -> s
+            { syncRetryAttempt = nextAttempt
+            , syncRetrySeq     = nextSeq
+            }
+        io $ do
+            env.delayMs delayMillis
+            pure (SyncRetryTimerFired authSeq nextSeq nextAttempt)
+
 -- | オンラインかつ未同期キューに残りがある場合、タブ間ロック取得または次アイテム送信を開始する。
 triggerSyncNext :: ClientEnv -> Effect () () ClientState ClientAction
 triggerSyncNext env = do
@@ -1271,7 +1332,9 @@ triggerSyncNext env = do
                 && isNothing st.syncingDocId
                 && isNothing st.savingDocument ->
                 case nextPendingSyncSaveExcluding st.syncSkippedDocIds st.pendingSaves of
-                    Nothing -> releaseSyncLockIfHeld env
+                    Nothing -> do
+                        releaseSyncLockIfHeld env
+                        unless (Map.null st.pendingSaves) (scheduleSyncBackoffRetry env)
                     Just _
                         | st.syncLockHeld -> executeSyncNextItem env
                         | not st.syncLockRequesting -> do
@@ -1316,7 +1379,8 @@ refreshOfflineSummariesInState base = case currentUserId base of
         let useOfflineView :: Bool
             useOfflineView = base.isServingOfflineCache || base.networkStatus == NetworkOffline || isNothing (currentAuthSession base)
 
-            (cachedTags, _) = collectCachedTagsAndFolders uid base.cachedDocSummaries
+            cachedTags :: [Tag]
+            cachedTags = collectCachedTagsByStatus uid base.filterState.status base.cachedDocSummaries
             cachedFolderRes :: FolderListResponse
             cachedFolderRes = collectFolderListFromSummaries uid base.filterState.status base.cachedDocSummaries
             activeSummaries :: [DocumentSummary]

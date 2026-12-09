@@ -782,6 +782,8 @@ spec = do
                 allSorts = [minBound .. maxBound]
             mapM_ (\ s -> parseDocumentSortOrder (toText s) `shouldBe` Right s) allSorts
             mapM_ (\ s -> Aeson.decode (Aeson.encode s) `shouldBe` Just s) allSorts
+            parseDocumentSortOrder "deleted_desc" `shouldBe` Right SortDeletedDesc
+            parseDocumentSortOrder "deleted_asc" `shouldBe` Right SortDeletedAsc
             parseDocumentSortOrder "unknown_sort" `shouldBe` Left (InvalidDocumentSortOrder "unknown_sort")
 
         it "parses and matches DocumentStatusFilter values" $ do

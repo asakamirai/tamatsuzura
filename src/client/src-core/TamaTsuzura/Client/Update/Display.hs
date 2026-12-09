@@ -132,10 +132,14 @@ import           TamaTsuzura.Client.PrefsTransfer
     )
 import           TamaTsuzura.Client.Shortcuts
     ( CustomShortcutMap
+    , KeyChord
     , ShortcutOverride(..)
     , ShortcutPlatform(..)
     , ShortcutTarget(..)
     , applyShortcutOverride
+    , defaultKeyChords
+    , findConflictingTargets
+    , findResetConflicts
     , resetShortcutTarget
     , sanitizeCustomShortcuts
     )
@@ -941,9 +945,10 @@ handleShortcutEditorOp env op = do
                 , userPrefsMutationSeq   = s.userPrefsMutationSeq + 1
                 , shortcutsTransferError = Nothing
                 , shortcutEditor         = s.shortcutEditor
-                    { recordingTarget = Nothing
-                    , pendingConflict = Nothing
-                    , validationError = Nothing
+                    { recordingTarget    = Nothing
+                    , pendingConflict    = Nothing
+                    , validationError    = Nothing
+                    , confirmingResetAll = False
                     }
                 }
             stopRecordingIfNeeded
@@ -973,10 +978,11 @@ handleShortcutEditorOp env op = do
             when (canEdit && knownTarget) $ do
                 modify $ \ s -> s
                     { shortcutEditor = ShortcutEditorState
-                        { isEditMode      = True
-                        , recordingTarget = Just target
-                        , pendingConflict = Nothing
-                        , validationError = Nothing
+                        { isEditMode         = True
+                        , recordingTarget    = Just target
+                        , pendingConflict    = Nothing
+                        , validationError    = Nothing
+                        , confirmingResetAll = False
                         }
                     }
                 io_ (env.sendEditorCmd (CmdSetShortcutRecording True))
@@ -992,12 +998,18 @@ handleShortcutEditorOp env op = do
         OpConfirmConflict -> case st.shortcutEditor.pendingConflict of
             Nothing -> pure ()
             Just pending ->
-                commitCustomMap $ applyShortcutOverride
-                    st.shortcutPlatform
-                    st.customShortcuts
-                    (knownExtensionCommandKeys st)
-                    pending.conflictTarget
-                    (OverrideChord pending.conflictChord)
+                if pending.conflictIsReset
+                    then commitCustomMap $ resetShortcutTarget
+                        st.shortcutPlatform
+                        st.customShortcuts
+                        (knownExtensionCommandKeys st)
+                        pending.conflictTarget
+                    else commitCustomMap $ applyShortcutOverride
+                        st.shortcutPlatform
+                        st.customShortcuts
+                        (knownExtensionCommandKeys st)
+                        pending.conflictTarget
+                        (OverrideChord pending.conflictChord)
         OpCancelConflict ->
             modify $ \ s -> s
                 { shortcutEditor = s.shortcutEditor
@@ -1014,12 +1026,74 @@ handleShortcutEditorOp env op = do
                     target
                     OverrideDisabled
         OpResetTarget target ->
-            when st.shortcutsModalOpen $
-                commitCustomMap $ resetShortcutTarget
-                    st.shortcutPlatform
-                    st.customShortcuts
-                    (knownExtensionCommandKeys st)
-                    target
+            when st.shortcutsModalOpen $ do
+                let knownCmds :: Set (ExtensionId, CommandId)
+                    knownCmds = knownExtensionCommandKeys st
+
+                    conflicts :: [ShortcutTarget]
+                    conflicts = findResetConflicts st.shortcutPlatform st.customShortcuts knownCmds target
+                if null conflicts
+                    then commitCustomMap $ resetShortcutTarget
+                        st.shortcutPlatform
+                        st.customShortcuts
+                        knownCmds
+                        target
+                    else do
+                        let mConflictChord :: Maybe KeyChord
+                            mConflictChord = case target of
+                                TargetExtension{} -> Nothing
+                                TargetBuiltin scId ->
+                                    let defChords :: [KeyChord]
+                                        defChords = defaultKeyChords st.shortcutPlatform scId
+
+                                        colliding :: [KeyChord]
+                                        colliding =
+                                            [ ch
+                                            | ch <- defChords
+                                            , not (null (findConflictingTargets st.shortcutPlatform st.customShortcuts knownCmds target ch))
+                                            ]
+                                    in  case colliding <> defChords of
+                                            (ch : _) -> Just ch
+                                            []       -> Nothing
+                        case mConflictChord of
+                            Nothing ->
+                                commitCustomMap $ resetShortcutTarget
+                                    st.shortcutPlatform
+                                    st.customShortcuts
+                                    knownCmds
+                                    target
+                            Just chord -> do
+                                stopRecordingIfNeeded
+                                modify $ \ s -> s
+                                    { shortcutEditor = s.shortcutEditor
+                                        { recordingTarget    = Nothing
+                                        , pendingConflict    = Just PendingShortcutConflict
+                                            { conflictTarget     = target
+                                            , conflictChord      = chord
+                                            , conflictingTargets = conflicts
+                                            , conflictIsReset    = True
+                                            }
+                                        , validationError    = Nothing
+                                        , confirmingResetAll = False
+                                        }
+                                    }
+        OpRequestResetAll ->
+            when (st.shortcutsModalOpen && not (Map.null st.customShortcuts)) $ do
+                stopRecordingIfNeeded
+                modify $ \ s -> s
+                    { shortcutEditor = s.shortcutEditor
+                        { recordingTarget    = Nothing
+                        , pendingConflict    = Nothing
+                        , validationError    = Nothing
+                        , confirmingResetAll = True
+                        }
+                    }
+        OpCancelResetAll ->
+            modify $ \ s -> s
+                { shortcutEditor = s.shortcutEditor
+                    { confirmingResetAll = False
+                    }
+                }
         OpResetAll ->
             when st.shortcutsModalOpen (commitCustomMap Map.empty)
         OpExportShortcutsJson ->
@@ -1031,7 +1105,10 @@ handleShortcutEditorOp env op = do
                     customSnapshot = st.customShortcuts
                 modify $ \ s -> s
                     { shortcutsTransferError = Nothing
-                    , shortcutEditor         = s.shortcutEditor { recordingTarget = Nothing }
+                    , shortcutEditor         = s.shortcutEditor
+                        { recordingTarget    = Nothing
+                        , confirmingResetAll = False
+                        }
                     }
                 stopRecordingIfNeeded
                 io $ do
@@ -1042,7 +1119,10 @@ handleShortcutEditorOp env op = do
                 let seqNo :: Int
                     seqNo = st.authSessionSeq
                 modify $ \ s -> s
-                    { shortcutEditor = s.shortcutEditor { recordingTarget = Nothing }
+                    { shortcutEditor = s.shortcutEditor
+                        { recordingTarget    = Nothing
+                        , confirmingResetAll = False
+                        }
                     }
                 stopRecordingIfNeeded
                 io (ShortcutsJsonFilePicked seqNo <$> env.fileTransfer.pickPrefsJsonFile)

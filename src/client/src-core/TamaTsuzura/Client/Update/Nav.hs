@@ -33,7 +33,7 @@ import           TamaTsuzura.Client.Api
     , getDocument
     , listDocuments
     , listFoldersWithStatus
-    , listTags
+    , listTagsWithStatus
     )
 import           TamaTsuzura.Client.DraftStorage
     ( DraftStorage(..)
@@ -490,7 +490,7 @@ loadAuthenticatedWorkspace env = do
                 , prefsLocalLoading      = True
                 }
             withAuthedApi env (\ api -> DocumentsLoaded authSeq nextListSeq <$> listDocuments api defaultDocumentListQuery)
-            withAuthedApi env (fmap (TagsLoaded authSeq) . listTags)
+            withAuthedApi env (\ api -> TagsLoaded authSeq st.filterState.status <$> listTagsWithStatus api st.filterState.status)
             withAuthedApi env (\ api -> FoldersLoaded authSeq st.filterState.status <$> listFoldersWithStatus api st.filterState.status)
             io $ do
                 eSummaries <- env.offlineStore.listCachedDocumentSummaries

@@ -336,8 +336,8 @@ data ClientAction
       -- ^ 次ページ @GET /api/documents@ の結果受信 (認証セッション世代番号, リクエスト世代番号, 結果)
     | SelectSortOrder !DocumentSortOrder
       -- ^ 文書一覧のソート順を切り替える
-    | TagsLoaded !Int !(Either ApiClientError TagListResponse)
-      -- ^ @GET /api/tags@ の結果受信 (認証セッション世代番号, 結果)
+    | TagsLoaded !Int !DocumentStatusFilter !(Either ApiClientError TagListResponse)
+      -- ^ @GET /api/tags?status=...@ の結果受信 (認証セッション世代番号, 対象ステータス, 結果)
     | FoldersLoaded !Int !DocumentStatusFilter !(Either ApiClientError FolderListResponse)
       -- ^ @GET /api/folders?status=...@ の結果受信 (認証セッション世代番号, 対象ステータス, 結果)
     | RequestStatusFilter !DocumentStatusFilter
@@ -722,6 +722,10 @@ data ClientAction
       -- ^ オフラインインポート (@local-*@) の作成・永続化完了応答 (認証世代, 作成レコード群, 失敗件数, 先頭エラー)
     | SyncItemCompleted !Int !DocumentId !(Either ApiClientError Document)
       -- ^ 未同期保存キュー 1 件分の @PUT /api/documents/{id}@ 結果受信 (認証世代, 文書 ID, 結果)
+    | SyncRetryTimerFired !Int !Int !Int
+      -- ^ 一時通信エラー／5xx／429 後の指数バックオフ自動再試行タイマー発火 (認証世代, リトライ世代, 試行回数)
+    | SyncReconnectProbed !Int !Int !Int !(Either ApiClientError HealthStatus)
+      -- ^ 一時通信エラー後の再接続ヘルスプローブ応答 (認証世代, リトライ世代, 試行回数, 結果)
     | ApplyConflictLocalCopy !DocumentId
       -- ^ 競合退避されたローカル変更をエディタへ反映して確認・編集する
     | ConflictLocalApplyLoaded !Int !DocumentId !(Either ApiClientError Document)
@@ -1336,6 +1340,8 @@ mayAffectPreview action = case action of
     EditorEventReceived EvtMacroReplayNeedExtension{}   -> False
     EditorEventReceived EvtMacroReplayFinished{}        -> False
     FlushSplitPreview{}                   -> False
+    SyncRetryTimerFired{}                 -> False
+    SyncReconnectProbed{}                 -> False
     UpdateSearchQuery{}                   -> False
     UpdateReplaceText{}                   -> False
     ToggleSearchPanel{}                   -> False
@@ -1584,6 +1590,8 @@ mayAffectWritingStats action = case action of
     PauseNoticeAutoDismiss                         -> False
     ResumeNoticeAutoDismiss                        -> False
     CopyPreviewCode{}                              -> False
+    SyncRetryTimerFired{}                          -> False
+    SyncReconnectProbed{}                          -> False
     PreviewCodeCopied{}                            -> False
     OpenExportModal                                -> False
     CloseExportModal                               -> False
@@ -1738,6 +1746,8 @@ mayChangeSelectedDocument action = case action of
     EditorEventReceived EvtMacroReplayNeedExtension{}   -> False
     EditorEventReceived EvtMacroReplayFinished{}        -> False
     FlushSplitPreview{}                       -> False
+    SyncRetryTimerFired{}                     -> False
+    SyncReconnectProbed{}                     -> False
     UpdateDraftTitle{}                        -> False
     UpdateDraftFormat{}                       -> False
     UpdateDraftFolder{}                       -> False

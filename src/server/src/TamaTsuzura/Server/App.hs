@@ -1271,9 +1271,10 @@ handleRestoreDocumentRevision storageRunner rawId rawRev csrfSession req = do
     targetRev <- parseRevisionOrThrow rawRev
     runStorage storageRunner (\ handle -> Storage.restoreDocumentRevision handle ownerId docId targetRev req)
 
-handleListTags :: StorageRunner -> SessionAuthContext -> Handler TagListResponse
-handleListTags storageRunner sessionCtx =
-    runStorage storageRunner (`Storage.listTags` sessionCtx.authenticated.user.id)
+handleListTags :: StorageRunner -> SessionAuthContext -> Maybe Text -> Handler TagListResponse
+handleListTags storageRunner sessionCtx mRawStatus = do
+    statusFilter <- either (Servant.throwError . apiErrorToServerError) pure (parseFoldersStatusQuery mRawStatus)
+    runStorage storageRunner (\ handle -> Storage.listTagsWithStatus handle sessionCtx.authenticated.user.id statusFilter)
 
 handleListFolders :: StorageRunner -> SessionAuthContext -> Maybe Text -> Handler FolderListResponse
 handleListFolders storageRunner sessionCtx mRawStatus = do

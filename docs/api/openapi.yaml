@@ -518,7 +518,7 @@ paths:
             maxLength: 200
         - name: sort
           in: query
-          description: Sort order for the returned list (`updated_desc`, `updated_asc`, `created_desc`, `created_asc`, `title_asc`, or `title_desc`). Defaults to `updated_desc`.
+          description: Sort order for the returned list (`updated_desc`, `updated_asc`, `created_desc`, `created_asc`, `title_asc`, `title_desc`, `deleted_desc`, or `deleted_asc`). Defaults to `updated_desc`.
           required: false
           schema:
             $ref: '#/components/schemas/DocumentSortOrder'
@@ -1021,13 +1021,23 @@ paths:
     get:
       tags:
         - metadata
-      summary: List distinct tags across the authenticated user's active documents
+      summary: List distinct tags across the authenticated user's documents
+      description: |
+        Returns sorted distinct tags used by the authenticated user's documents matching the requested `status`
+        (`active`, `trashed`, or `all`; defaults to `active`).
       operationId: listTags
       security:
         - SessionCookie: []
+      parameters:
+        - name: status
+          in: query
+          description: Lifecycle filter (`active`, `trashed`, or `all`). Defaults to `active`.
+          required: false
+          schema:
+            $ref: '#/components/schemas/DocumentStatusFilter'
       responses:
         '200':
-          description: Sorted list of distinct tags used by the authenticated user's active documents
+          description: Sorted list of distinct tags used by the authenticated user's documents for the requested status
           headers:
             X-TamaTsuzura-User-Id:
               $ref: '#/components/headers/AuthUserId'
@@ -1035,6 +1045,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TagListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
 
@@ -1415,6 +1427,8 @@ components:
         - created_asc
         - title_asc
         - title_desc
+        - deleted_desc
+        - deleted_asc
       default: updated_desc
 
     Tag:

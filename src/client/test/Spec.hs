@@ -14,7 +14,7 @@ import           Data.ByteString                      (ByteString)
 import qualified Data.ByteString                      as BS
 import qualified Data.ByteString.Lazy                 as LazyBS
 import qualified Data.Char                            as Char
-import           Data.IORef                           (IORef, modifyIORef', newIORef, readIORef, writeIORef)
+import           Data.IORef                           (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict                      as Map
 import           Data.Maybe                           (fromMaybe, isJust, isNothing)
 import qualified Data.Set                             as Set
@@ -51,6 +51,7 @@ import           TamaTsuzura.Client.Api
     , buildListFoldersRequestWithStatus
     , buildListRevisionsRequest
     , buildListTagsRequest
+    , buildListTagsRequestWithStatus
     , buildListUserCursorPositionsRequest
     , buildLoginRequest
     , buildLogoutRequest
@@ -354,6 +355,8 @@ import           TamaTsuzura.Client.FileTransfer
     , resolveEffectiveBoutenMode
     , sanitizeExportBaseName
     , stripUtf8Bom
+    , unwrapFileImportError
+    , withImportFileName
     )
 import           TamaTsuzura.Client.FolderTree
     ( FolderSelection(..)
@@ -469,6 +472,7 @@ import           TamaTsuzura.Client.OfflineSync
     , isPermanentSyncError
     , maxStoredCursorPositions
     , maxStoredDocViewModes
+    , maxSyncRetryAttempts
     , mergeBaseMetadata
     , mergeLoadedPendingSaves
     , mergeServerCursorPositions
@@ -484,6 +488,7 @@ import           TamaTsuzura.Client.OfflineSync
     , sanitizeWritingGoalsMap
     , serverPayloadToUserExtensionPrefs
     , sortDocumentSummaries
+    , syncRetryDelayMs
     , toCachedDocumentSummary
     , toSyncedCursorPosition
     , upsertWritingGoal
@@ -3897,7 +3902,7 @@ spec = do
             -- Late 401 response from previous session must not wipe user's active login form input
             (sTyping, _) <- runUpdateStep env (UpdateAuthUsername "alice") sExpired
             (sAfterLate401, _) <- runUpdateStep env
-                (TagsLoaded authBase.authSessionSeq (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing))))
+                (TagsLoaded authBase.authSessionSeq StatusActive (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing))))
                 sTyping
             case sAfterLate401.authState of
                 AuthUnauthenticated form -> form.usernameInput `shouldBe` "alice"
@@ -4763,7 +4768,7 @@ spec = do
                 s0
             s1.draft.body `shouldBe` DocumentBody "# 見出し\n- 項目\nTama 123\n"
             s1.lastError `shouldBe` Nothing
-            statusNoticeMessage s1 `shouldBe` Just "全角英数字を半角へ統一しました。"
+            statusNoticeMessage s1 `shouldBe` Just "全角英数字を半角へ統一しました（8 文字変換）。"
             cmds <- readIORef cmdRef
             cmds `shouldSatisfy` (not . null)
             savedDrafts <- readIORef savedDraftsRef
@@ -8015,7 +8020,7 @@ spec = do
                 sWith180 = sDirty { hasPendingEditorBody = True }
                 unauthErr :: ApiClientError
                 unauthErr = ClientApiError 401 (ApiError ErrUnauthorized "unauthorized" Nothing)
-            (sAfter401, _) <- runActionQueue envWithPending [TagsLoaded sWith180.authSessionSeq (Left unauthErr)] sWith180
+            (sAfter401, _) <- runActionQueue envWithPending [TagsLoaded sWith180.authSessionSeq StatusActive (Left unauthErr)] sWith180
             case sAfter401.authState of
                 AuthUnauthenticated{} -> pure ()
                 other                 -> expectationFailure ("Expected AuthUnauthenticated after 401, got: " <> show other)
@@ -8114,7 +8119,7 @@ spec = do
             (sCtx2, _) <- runActionQueue envTrackCtx [EditorEventReceived bodyEvt] sCtx1
             readIORef ctxLogRef >>= (`shouldBe` [])
             -- Session expiry clears activeDraftContext with Nothing
-            (_, _) <- runActionQueue envTrackCtx [TagsLoaded sCtx2.authSessionSeq (Left unauthErr)] sCtx2
+            (_, _) <- runActionQueue envTrackCtx [TagsLoaded sCtx2.authSessionSeq StatusActive (Left unauthErr)] sCtx2
             ctx3 <- readIORef ctxLogRef
             ctx3 `shouldSatisfy` elem Nothing
 
@@ -11978,15 +11983,38 @@ spec = do
             Map.lookup (TargetBuiltin ScItalic) stConfirmed.customShortcuts
                 `shouldBe` Just OverrideDisabled
 
-            -- ResetShortcutTarget ScItalic restores ScItalic to Mod+I and disables conflicting ScBold
-            (stResetOne, _) <- runActionQueue env [ShortcutEditorAct (OpResetTarget (TargetBuiltin ScItalic))] stConfirmed
+            -- ResetShortcutTarget ScItalic detects conflict with ScBold (Mod+I) and prompts before disabling ScBold
+            (stResetPrompt, _) <- runActionQueue env [ShortcutEditorAct (OpResetTarget (TargetBuiltin ScItalic))] stConfirmed
+            stResetPrompt.shortcutEditor.pendingConflict `shouldBe` Just PendingShortcutConflict
+                { conflictTarget     = TargetBuiltin ScItalic
+                , conflictChord      = KeyChord True False False (KeyLetter 'I')
+                , conflictingTargets = [TargetBuiltin ScBold]
+                , conflictIsReset    = True
+                }
+            Map.lookup (TargetBuiltin ScBold) stResetPrompt.customShortcuts
+                `shouldBe` Just (OverrideChord (KeyChord True False False (KeyLetter 'I')))
+            let htmlResetConflict :: Text
+                htmlResetConflict = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stResetPrompt (viewClient jaMessages stResetPrompt)))
+            htmlResetConflict `shouldSatisfy` Txt.isInfixOf jaMessages.shortcutUi.shortcutsActionConfirmReset
+            (stResetOne, _) <- runActionQueue env [ShortcutEditorAct OpConfirmConflict] stResetPrompt
+            stResetOne.shortcutEditor.pendingConflict `shouldBe` Nothing
             Map.lookup (TargetBuiltin ScItalic) stResetOne.customShortcuts `shouldBe` Nothing
             Map.lookup (TargetBuiltin ScBold) stResetOne.customShortcuts `shouldBe` Just OverrideDisabled
 
-            -- DisableShortcutTarget ScSave and then ResetAllShortcuts restores clean Map.empty
+            -- DisableShortcutTarget ScSave -> OpRequestResetAll prompts, OpCancelResetAll aborts, OpResetAll restores Map.empty
             (stDisabledSave, _) <- runActionQueue env [ShortcutEditorAct (OpDisableTarget (TargetBuiltin ScSave))] stResetOne
             Map.lookup (TargetBuiltin ScSave) stDisabledSave.customShortcuts `shouldBe` Just OverrideDisabled
-            (stResetAll, _) <- runActionQueue env [ShortcutEditorAct OpResetAll] stDisabledSave
+            (stConfirmResetAll, _) <- runActionQueue env [ShortcutEditorAct OpRequestResetAll] stDisabledSave
+            stConfirmResetAll.shortcutEditor.confirmingResetAll `shouldBe` True
+            let htmlConfirmResetAll :: Text
+                htmlConfirmResetAll = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stConfirmResetAll (viewClient jaMessages stConfirmResetAll)))
+            htmlConfirmResetAll `shouldSatisfy` Txt.isInfixOf "tt-shortcuts-reset-all-confirm"
+            htmlConfirmResetAll `shouldSatisfy` Txt.isInfixOf jaMessages.shortcutUi.shortcutsResetAllConfirmAction
+            (stCancelResetAll, _) <- runActionQueue env [ShortcutEditorAct OpCancelResetAll] stConfirmResetAll
+            stCancelResetAll.shortcutEditor.confirmingResetAll `shouldBe` False
+            Map.lookup (TargetBuiltin ScSave) stCancelResetAll.customShortcuts `shouldBe` Just OverrideDisabled
+            (stResetAll, _) <- runActionQueue env [ShortcutEditorAct OpResetAll] stConfirmResetAll
+            stResetAll.shortcutEditor.confirmingResetAll `shouldBe` False
             stResetAll.customShortcuts `shouldBe` Map.empty
 
             -- Closing modal while recording resets shortcutEditor and sends CmdSetShortcutRecording False
@@ -12051,10 +12079,11 @@ spec = do
                     , customShortcuts    = customMap
                     , shortcutsModalOpen = True
                     , shortcutEditor     = ShortcutEditorState
-                        { isEditMode      = True
-                        , recordingTarget = Just (TargetBuiltin ScItalic)
-                        , pendingConflict = Just (PendingShortcutConflict (TargetBuiltin ScBold) (KeyChord True False False (KeyLetter 'I')) [TargetBuiltin ScItalic])
-                        , validationError = Just jaMessages.shortcutUi.errShortcutReservedKey
+                        { isEditMode         = True
+                        , recordingTarget    = Just (TargetBuiltin ScItalic)
+                        , pendingConflict    = Just (PendingShortcutConflict (TargetBuiltin ScBold) (KeyChord True False False (KeyLetter 'I')) [TargetBuiltin ScItalic] False)
+                        , validationError    = Just jaMessages.shortcutUi.errShortcutReservedKey
+                        , confirmingResetAll = False
                         }
                     }
                 renderClientHtml :: ClientState -> Text
@@ -12242,7 +12271,7 @@ spec = do
                 unauthErr :: ApiClientError
                 unauthErr = ClientApiError 401 (ApiError ErrUnauthorized "unauthorized" Nothing)
 
-            (sExp, _) <- runActionQueue env [TagsLoaded stDirty.authSessionSeq (Left unauthErr)] stDirty
+            (sExp, _) <- runActionQueue env [TagsLoaded stDirty.authSessionSeq StatusActive (Left unauthErr)] stDirty
             case sExp.authState of
                 AuthUnauthenticated{} -> pure ()
                 other                 -> expectationFailure ("Expected AuthUnauthenticated on 401, got: " <> show other)
@@ -17200,7 +17229,7 @@ spec = do
             (buildListFoldersRequestWithStatus defaultApiBaseUrl StatusAll).url `shouldBe` "/api/folders?status=all"
 
             let allOrders :: [DocumentSortOrder]
-                allOrders = [SortUpdatedDesc, SortUpdatedAsc, SortCreatedDesc, SortCreatedAsc, SortTitleAsc, SortTitleDesc]
+                allOrders = [SortUpdatedDesc, SortUpdatedAsc, SortCreatedDesc, SortCreatedAsc, SortTitleAsc, SortTitleDesc, SortDeletedDesc, SortDeletedAsc]
             forM_ allOrders $ \ ord ->
                 map (.id) (sortDocumentSummaries ord [sUnpinned, sPinned]) `shouldBe` [sPinned.id, sUnpinned.id]
 
@@ -22198,6 +22227,319 @@ spec = do
                     }
             _ <- runActionQueue env [EditorIndentMore, EditorIndentLess] stPlain
             readIORef cmdRef `shouldReturn` [CmdIndentMore, CmdIndentLess]
+
+    describe "M63 Phase 2: Import file names, trash tags/deletedAt sort, shortcut reset confirmations, dynamic extension summary, and offline sync recovery" $ do
+        it "preserves fileName in FileImportError decoding/formatting and surfaces failing file names in multi-file & backup imports" $ do
+            let singleErrJson :: Text
+                singleErrJson = "{\"status\":\"error\",\"code\":\"invalid_utf8\",\"message\":\"bad bytes\",\"fileName\":\"broken.bin\"}"
+            decodeFilePickResultJson singleErrJson
+                `shouldBe` FilePickError (ImportFileErrorWithName "broken.bin" (ImportInvalidUtf8 "bad bytes"))
+            formatFileImportError jaMessages (ImportFileErrorWithName "broken.bin" (ImportInvalidUtf8 "bad bytes"))
+                `shouldBe` ("broken.bin: " <> jaMessages.errImportInvalidUtf8)
+            unwrapFileImportError (ImportFileErrorWithName "broken.bin" (ImportInvalidUtf8 "bad bytes"))
+                `shouldBe` ImportInvalidUtf8 "bad bytes"
+            withImportFileName "   " (ImportInvalidUtf8 "bad") `shouldBe` ImportInvalidUtf8 "bad"
+
+            let multiErrJson :: Text
+                multiErrJson =
+                    "{\"status\":\"selected_many\",\"files\":[{\"fileName\":\"ok.md\",\"content\":\"# OK\"}],"
+                        <> "\"errors\":[{\"code\":\"invalid_utf8\",\"message\":\"bad\",\"fileName\":\"bad.bin\"},"
+                        <> "{\"code\":\"too_large\",\"actualBytes\":6000000,\"maxBytes\":5242880,\"fileName\":\"huge.md\"}]}"
+            let decodedMany :: FilePickResult
+                decodedMany = decodeFilePickResultJson multiErrJson
+            decodedMany `shouldBe` FilePickSelectedMany
+                [ ImportedFile "ok.md" "# OK" ]
+                [ ImportFileErrorWithName "bad.bin" (ImportInvalidUtf8 "bad")
+                , ImportFileErrorWithName "huge.md" (ImportFileTooLarge 6000000 5242880)
+                ]
+
+            authBase <- mkAuthenticatedState
+            okDoc <- mkSampleDocument "doc-imp-ok" "OK"
+            (envOnline, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodPost, "/api/documents") -> pure (Right (mkHttpResponse 201 (encodeStrict okDoc)))
+                (MethodGet, url)
+                    | "/api/tags" `Txt.isPrefixOf` url    -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    | "/api/folders" `Txt.isPrefixOf` url -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                _ -> pure (Left "unexpected")
+            (sPartial, _) <- runActionQueue envOnline [ImportFilePicked decodedMany] authBase
+            statusNoticeMessage sPartial `shouldSatisfy` maybe False (Txt.isInfixOf "bad.bin")
+            statusNoticeMessage sPartial `shouldSatisfy` maybe False (Txt.isInfixOf "huge.md")
+
+            -- Backup file too large preserves fileName
+            (sBackupErr, _) <- runActionQueue envOnline
+                [BackupJsonFilePicked authBase.authSessionSeq (FilePickError (ImportFileErrorWithName "oversized-backup.json" (ImportFileTooLarge 60000000 52428800)))]
+                authBase
+            sBackupErr.backupZip.parseError
+                `shouldBe` Just ("oversized-backup.json: " <> jaMessages.backupZipUi.errBackupFileTooLarge)
+
+        it "queries /api/tags?status=..., guards stale TagsLoaded by status, displays deletedAt and deleted_desc/asc sort in trash, and resets deleted sort when leaving trash" $ do
+            (buildListTagsRequestWithStatus defaultApiBaseUrl StatusActive).url `shouldBe` "/api/tags"
+            (buildListTagsRequestWithStatus defaultApiBaseUrl StatusTrashed).url `shouldBe` "/api/tags?status=trashed"
+            (buildListTagsRequestWithStatus defaultApiBaseUrl StatusAll).url `shouldBe` "/api/tags?status=all"
+
+            authBase <- mkAuthenticatedState
+            tagActive <- expectRight (mkTag "active-tag")
+            tagTrash <- expectRight (mkTag "trash-tag")
+            docTrOld <- mkSampleDocument "doc-tr-old" "古い削除"
+            docTrNew <- mkSampleDocument "doc-tr-new" "新しい削除"
+            let tOldDel :: UTCTime
+                tOldDel = addUTCTime 60 sampleUtcTime
+                tNewDel :: UTCTime
+                tNewDel = addUTCTime 600 sampleUtcTime
+                sumTrOld :: DocumentSummary
+                sumTrOld = toDocumentSummary (withDocDeletedAt (Just tOldDel) docTrOld)
+                sumTrNew :: DocumentSummary
+                sumTrNew = toDocumentSummary (withDocDeletedAt (Just tNewDel) docTrNew)
+
+            -- Offline sortDocumentSummaries orders SortDeletedDesc / SortDeletedAsc by deletedAt
+            map (.id) (sortDocumentSummaries SortDeletedDesc [sumTrOld, sumTrNew]) `shouldBe` [sumTrNew.id, sumTrOld.id]
+            map (.id) (sortDocumentSummaries SortDeletedAsc [sumTrNew, sumTrOld]) `shouldBe` [sumTrOld.id, sumTrNew.id]
+
+            (envTrash, reqRef, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodGet, url)
+                    | "/api/documents" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [sumTrNew, sumTrOld] 2))))
+                    | url == "/api/tags?status=trashed" ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse [tagTrash]))))
+                    | url == "/api/tags" ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse [tagActive]))))
+                    | "/api/folders" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                _ -> pure (Left "unexpected")
+
+            (sTrash, _) <- runActionQueue envTrash [RequestStatusFilter StatusTrashed] authBase
+            reqsTrash <- readIORef reqRef
+            any (\ r -> r.url == "/api/tags?status=trashed") reqsTrash `shouldBe` True
+            sTrash.availableTags `shouldBe` [tagTrash]
+
+            -- Stale TagsLoaded for StatusActive must be ignored while on StatusTrashed
+            (sAfterStaleTag, _) <- runUpdateStep envTrash
+                (TagsLoaded sTrash.authSessionSeq StatusActive (Right (TagListResponse [tagActive])))
+                sTrash
+            sAfterStaleTag.availableTags `shouldBe` [tagTrash]
+
+            -- Trash list renders deletedAt prefix and (with detail filters expanded) deleted_desc / deleted_asc sort options
+            let sTrashExpanded :: ClientState
+                sTrashExpanded = sTrash { listFiltersExpandedOverride = Just True }
+                htmlTrash :: Text
+                htmlTrash = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sTrashExpanded (viewClient jaMessages sTrashExpanded)))
+            htmlTrash `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.docDeletedAtPrefix
+            htmlTrash `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.sortDeletedDesc
+            htmlTrash `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.sortDeletedAsc
+
+            -- Selecting SortDeletedDesc in Trash and switching back to StatusActive resets sortOrder to SortUpdatedDesc
+            (sTrashSorted, _) <- runActionQueue envTrash [SelectSortOrder SortDeletedDesc] sTrash
+            sTrashSorted.filterState.sortOrder `shouldBe` SortDeletedDesc
+            (sBackActive, _) <- runActionQueue envTrash [RequestStatusFilter StatusActive] sTrashSorted
+            sBackActive.filterState.sortOrder `shouldBe` SortUpdatedDesc
+            sBackActive.availableTags `shouldBe` [tagActive]
+
+        it "prefers dynamic ExtensionResult.summary in localizeExtensionSummary and falls back when Nothing or blank" $ do
+            localizeExtensionSummary jaMessages (ExtensionId "text-transform") (CommandId "normalize-fullwidth-alnum") Map.empty (Just "動的サマリ: 3 件")
+                `shouldBe` "動的サマリ: 3 件"
+            localizeExtensionSummary jaMessages (ExtensionId "text-transform") (CommandId "normalize-fullwidth-alnum") Map.empty (Just "   ")
+                `shouldBe` jaMessages.extTransformCmdAlnumSummary
+            localizeExtensionSummary jaMessages (ExtensionId "text-transform") (CommandId "normalize-fullwidth-alnum") Map.empty Nothing
+                `shouldBe` jaMessages.extTransformCmdAlnumSummary
+
+        it "recovers from transient ClientNetworkError when navigator.onLine is true and retries 5xx/429 sync failures with exponential backoff" $ do
+            maxSyncRetryAttempts `shouldBe` 5
+            map syncRetryDelayMs [1, 2, 3, 4, 5] `shouldBe` [2000, 4000, 8000, 16000, 30000]
+
+            authBase <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-m63-sync" "自動復旧文書"
+            let docRev2 :: Document
+                docRev2 = Document
+                    { id        = doc.id
+                    , title     = doc.title
+                    , body      = DocumentBody "復旧後本文"
+                    , format    = doc.format
+                    , folder    = doc.folder
+                    , tags      = doc.tags
+                    , isPinned  = False
+                    , revision  = nextRevisionNumber doc.revision
+                    , createdAt = doc.createdAt
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+
+            -- 1. Transient network error on SaveCurrentDocument while browser online:
+            --    1st PUT fails with network error, 1st health probe fails, 2nd health probe succeeds -> online + PUT succeeds!
+            putAttemptsRef <- newIORef (0 :: Int)
+            healthAttemptsRef <- newIORef (0 :: Int)
+            delaysRef <- newIORef ([] :: [Int])
+            (envBase, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodPut, "/api/documents/doc-m63-sync") -> do
+                    n <- atomicModifyIORef' putAttemptsRef (\ k -> (k + 1, k + 1))
+                    if n == 1
+                        then pure (Left "transient socket reset")
+                        else pure (Right (mkHttpResponse 200 (encodeStrict docRev2)))
+                (MethodGet, "/api/health") -> do
+                    h <- atomicModifyIORef' healthAttemptsRef (\ k -> (k + 1, k + 1))
+                    if h == 1
+                        then pure (Left "still restarting")
+                        else pure (Right (mkHttpResponse 200 "{\"status\":\"ok\",\"registration_enabled\":true}"))
+                (MethodGet, url)
+                    | "/api/documents" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docRev2] 1))))
+                    | "/api/tags" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    | "/api/folders" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                _ -> pure (Left "unexpected")
+            let envRecover :: ClientEnv
+                envRecover = envBase
+                    { delayMs = \ ms -> modifyIORef' delaysRef (\ xs -> xs <> [ms])
+                    }
+                stEditing :: ClientState
+                stEditing = authBase
+                    { selectedDocument = Just doc
+                    , draft            = withDraftBody (DocumentBody "復旧後本文") (draftFromDocument doc)
+                    , draftBodyDirty   = True
+                    }
+            (sRecovered, _) <- runActionQueue envRecover [SaveCurrentDocument] stEditing
+            sRecovered.networkStatus `shouldBe` NetworkOnline
+            Map.null sRecovered.pendingSaves `shouldBe` True
+            sRecovered.syncRetryAttempt `shouldBe` 0
+            readIORef delaysRef `shouldReturn` [2000, 4000]
+            readIORef healthAttemptsRef `shouldReturn` 2
+            readIORef putAttemptsRef `shouldReturn` 2
+
+            -- 2. Browser genuinely offline (isBrowserOnline == False): no background probe loop
+            healthOffRef <- newIORef (0 :: Int)
+            (envTrueOffBase, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodGet, "/api/health") -> do
+                    modifyIORef' healthOffRef (+ 1)
+                    pure (Left "offline")
+                _ -> pure (Left "offline")
+            let envTrueOff :: ClientEnv
+                envTrueOff = envTrueOffBase
+                    { offlineStore = noopOfflineStore { isBrowserOnline = pure False }
+                    }
+            (sTrueOff, _) <- runActionQueue envTrueOff [SaveCurrentDocument] stEditing
+            sTrueOff.networkStatus `shouldBe` NetworkOffline
+            readIORef healthOffRef `shouldReturn` 0
+
+            -- 3. 429 rate-limited sync item automatically retries with backoff and drains queue on recovery
+            uid <- mkSampleUserId "user-alice"
+            rateAttemptsRef <- newIORef (0 :: Int)
+            rateDelaysRef <- newIORef ([] :: [Int])
+            (env429Base, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodPut, "/api/documents/doc-m63-sync") -> do
+                    n <- atomicModifyIORef' rateAttemptsRef (\ k -> (k + 1, k + 1))
+                    if n <= 2
+                        then pure (Right (mkHttpResponse 429 "{\"error\":\"rate_limited\",\"message\":\"slow down\"}"))
+                        else pure (Right (mkHttpResponse 200 (encodeStrict docRev2)))
+                (MethodGet, url)
+                    | "/api/documents" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docRev2] 1))))
+                    | "/api/tags" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    | "/api/folders" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                _ -> pure (Left "unexpected")
+            let env429 :: ClientEnv
+                env429 = env429Base
+                    { delayMs = \ ms -> modifyIORef' rateDelaysRef (\ xs -> xs <> [ms])
+                    }
+                pending429 :: PendingSyncSave
+                pending429 = PendingSyncSave
+                    { docId         = doc.id
+                    , ownerId       = uid
+                    , title         = doc.title
+                    , body          = DocumentBody "復旧後本文"
+                    , format        = doc.format
+                    , folder        = doc.folder
+                    , tags          = doc.tags
+                    , isPinned      = Nothing
+                    , baseRevision  = doc.revision
+                    , baseUpdatedAt = Just doc.updatedAt
+                    , baseMetadata  = Just (BaseMetadataSnapshot doc.folder doc.tags (Just False))
+                    , isLocalCreate = False
+                    , queuedAt      = sampleUtcTime
+                    }
+                stQueued429 :: ClientState
+                stQueued429 = authBase
+                    { networkStatus = NetworkOnline
+                    , pendingSaves  = Map.singleton doc.id pending429
+                    }
+            (sAfter429, _) <- runActionQueue env429 [TriggerSyncQueue] stQueued429
+            Map.null sAfter429.pendingSaves `shouldBe` True
+            sAfter429.syncRetryAttempt `shouldBe` 0
+            readIORef rateAttemptsRef `shouldReturn` 3
+            readIORef rateDelaysRef `shouldReturn` [2000, 4000]
+
+            -- 4. Multi-item queue resets syncRetryAttempt on every item success so item 2 still gets retries
+            --    even after item 1 consumed maxSyncRetryAttempts retries, and empty-queue SyncReconnectProbed resets retry count
+            docTwo <- mkSampleDocument "doc-m63-sync-2" "自動復旧文書2"
+            let docTwoRev2 :: Document
+                docTwoRev2 = Document
+                    { id        = docTwo.id
+                    , title     = docTwo.title
+                    , body      = DocumentBody "復旧後本文2"
+                    , format    = docTwo.format
+                    , folder    = docTwo.folder
+                    , tags      = docTwo.tags
+                    , isPinned  = False
+                    , revision  = nextRevisionNumber docTwo.revision
+                    , createdAt = docTwo.createdAt
+                    , updatedAt = sampleLaterUtcTime
+                    , deletedAt = Nothing
+                    }
+                pendingDocTwo :: PendingSyncSave
+                pendingDocTwo = pending429
+                    { docId    = docTwo.id
+                    , title    = docTwo.title
+                    , body     = DocumentBody "復旧後本文2"
+                    , queuedAt = sampleLaterUtcTime
+                    }
+            doc1AttRef <- newIORef (0 :: Int)
+            doc2AttRef <- newIORef (0 :: Int)
+            (envTwoBase, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodPut, "/api/documents/doc-m63-sync") -> do
+                    n <- atomicModifyIORef' doc1AttRef (\ k -> (k + 1, k + 1))
+                    if n <= 5
+                        then pure (Right (mkHttpResponse 503 "{\"error\":\"internal_error\",\"message\":\"busy\"}"))
+                        else pure (Right (mkHttpResponse 200 (encodeStrict docRev2)))
+                (MethodPut, "/api/documents/doc-m63-sync-2") -> do
+                    n <- atomicModifyIORef' doc2AttRef (\ k -> (k + 1, k + 1))
+                    if n <= 2
+                        then pure (Right (mkHttpResponse 429 "{\"error\":\"rate_limited\",\"message\":\"slow\"}"))
+                        else pure (Right (mkHttpResponse 200 (encodeStrict docTwoRev2)))
+                (MethodGet, url)
+                    | "/api/documents" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docRev2, toDocumentSummary docTwoRev2] 2))))
+                    | "/api/tags" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
+                    | "/api/folders" `Txt.isPrefixOf` url ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                _ -> pure (Left "unexpected")
+            let stTwoQueued :: ClientState
+                stTwoQueued = authBase
+                    { networkStatus    = NetworkOnline
+                    , syncRetryAttempt = maxSyncRetryAttempts
+                    , pendingSaves     = Map.fromList [(doc.id, pending429), (docTwo.id, pendingDocTwo)]
+                    }
+            -- Item 1 succeeds while item 2 fails with 429 twice -> item 1 success resets syncRetryAttempt so item 2 retries and succeeds!
+            writeIORef doc1AttRef 5
+            (sAfterTwo, _) <- runActionQueue envTwoBase [SyncItemCompleted authBase.authSessionSeq doc.id (Right docRev2)] (stTwoQueued { syncingDocId = Just doc.id, syncingItem = Just pending429 })
+            Map.null sAfterTwo.pendingSaves `shouldBe` True
+            sAfterTwo.syncRetryAttempt `shouldBe` 0
+            readIORef doc2AttRef `shouldReturn` 3
+
+            -- Empty-queue SyncReconnectProbed (Right healthOk) resets syncRetryAttempt to 0
+            let stStuckRetryEmpty :: ClientState
+                stStuckRetryEmpty = authBase
+                    { networkStatus    = NetworkOffline
+                    , syncRetryAttempt = maxSyncRetryAttempts
+                    , syncRetrySeq     = 7
+                    , pendingSaves     = Map.empty
+                    }
+            (sEmptyProbed, _) <- runUpdateStep envTwoBase
+                (SyncReconnectProbed authBase.authSessionSeq 7 maxSyncRetryAttempts (Right healthOk))
+                stStuckRetryEmpty
+            sEmptyProbed.networkStatus `shouldBe` NetworkOnline
+            sEmptyProbed.syncRetryAttempt `shouldBe` 0
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

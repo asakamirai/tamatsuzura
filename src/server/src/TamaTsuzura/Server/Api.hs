@@ -214,6 +214,7 @@ type TamaTsuzuraApi
                   :> DocumentsApi
            :<|> "tags"
                   :> SessionAuth
+                  :> QueryParam "status" Text
                   :> Get '[JSON] TagListResponse
            :<|> "folders"
                   :> SessionAuth

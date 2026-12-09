@@ -372,7 +372,10 @@ applyServerPayloadToState nextVer mUpdatedAt nextDirty nextLastSynced payload s 
                 if s.statsPopoverOpen
                     then s.goalInput
                     else maybe "" (Txt.pack . show) (s.selectedDocument >>= (\ doc -> Map.lookup doc.id sanitizedGoals))
-            , shortcutEditor                 = s.shortcutEditor { pendingConflict = Nothing }
+            , shortcutEditor                 = s.shortcutEditor
+                { pendingConflict    = Nothing
+                , confirmingResetAll = False
+                }
             }
 
 -- | ローカル設定とサーバ設定のバージョン・ダーティ状態を突き合わせ、採用・マージ・再プッシュを調停する。

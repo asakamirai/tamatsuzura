@@ -85,7 +85,7 @@ import           TamaTsuzura.Client.OfflineSync
     , NetworkStatus(..)
     , PendingSyncSave(..)
     , SyncConflict(..)
-    , collectCachedTagsAndFolders
+    , collectCachedTagsByStatus
     , filterCachedDocumentsWithFilter
     , filterCachedSummariesWithFilter
     , isLocalDocumentId
@@ -119,6 +119,7 @@ import           TamaTsuzura.Common.Document
     , DocumentId
     , DocumentSummary(..)
     , RevisionNumber
+    , Tag
     , isTrashed
     , toDocumentSummary
     )
@@ -595,7 +596,8 @@ applyDocumentsResult msgs reqSeq result state
                 let cachedSummaries :: [DocumentSummary]
                     cachedSummaries = filterOfflineSummariesForState uid state
 
-                    (cachedTags, _) = collectCachedTagsAndFolders uid state.cachedDocSummaries
+                    cachedTags :: [Tag]
+                    cachedTags = collectCachedTagsByStatus uid state.filterState.status state.cachedDocSummaries
                     cachedFolderRes :: FolderListResponse
                     cachedFolderRes = collectFolderListFromSummaries uid state.filterState.status state.cachedDocSummaries
 
@@ -609,7 +611,7 @@ applyDocumentsResult msgs reqSeq result state
                         { documentSummaries      = cachedSummaries
                         , totalDocuments         = length cachedSummaries
                         , serverListOffset       = 0
-                        , availableTags          = if null state.availableTags then cachedTags else state.availableTags
+                        , availableTags          = cachedTags
                         , availableFolders       = if null state.availableFolders then cachedFolderRes.folders else state.availableFolders
                         , folderCountsResponse   = if state.folderCountsResponse.totalCount == 0 && cachedFolderRes.totalCount > 0 then cachedFolderRes else state.folderCountsResponse
                         , isLoadingDocuments     = False
@@ -786,7 +788,8 @@ applyOfflineStoreLoaded eCached ePending eConflicts state = case currentUserId s
                     || state.networkStatus == NetworkOffline
                     || isNothing (currentAuthSession state)
 
-            (cachedTags, _) = collectCachedTagsAndFolders uid nextSummaries
+            cachedTags :: [Tag]
+            cachedTags = collectCachedTagsByStatus uid state.filterState.status nextSummaries
             cachedFolderRes :: FolderListResponse
             cachedFolderRes = collectFolderListFromSummaries uid state.filterState.status nextSummaries
         in  state
@@ -834,7 +837,8 @@ applyOfflineSummariesLoaded eSummaries ePending eConflicts state = case currentU
                     || state.networkStatus == NetworkOffline
                     || isNothing (currentAuthSession state)
 
-            (cachedTags, _) = collectCachedTagsAndFolders uid nextSummaries
+            cachedTags :: [Tag]
+            cachedTags = collectCachedTagsByStatus uid state.filterState.status nextSummaries
             cachedFolderRes :: FolderListResponse
             cachedFolderRes = collectFolderListFromSummaries uid state.filterState.status nextSummaries
         in  state

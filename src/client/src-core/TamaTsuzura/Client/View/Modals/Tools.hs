@@ -94,7 +94,7 @@ viewShortcutsHelpModal msgs state =
                         ( [ H.button_
                                 [ HP.type_ "button"
                                 , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-reset-all"
-                                , HE.onClick (ShortcutEditorAct OpResetAll)
+                                , HE.onClick (ShortcutEditorAct OpRequestResetAll)
                                 ]
                                 [ text (ms scUi.shortcutsResetAll) ]
                           | canCustomize && not (Map.null state.customShortcuts)
@@ -144,6 +144,7 @@ viewShortcutsHelpModal msgs state =
                    ]
                 <> maybe [] renderTransferError state.shortcutsTransferError
                 <> (if canCustomize then maybe [] renderValidationError state.shortcutEditor.validationError else [])
+                <> (if canCustomize && state.shortcutEditor.confirmingResetAll then renderResetAllConfirmBanner else [])
                 <> (if canCustomize then maybe [] renderConflictBanner state.shortcutEditor.pendingConflict else [])
                 <> [ H.div_ [ HP.class_ "tt-shortcuts-grid" ]
                         ( map renderSection (shortcutCatalogWithCustom msgs platform state.customShortcuts)
@@ -223,6 +224,31 @@ viewShortcutsHelpModal msgs state =
                     else " [" <> scUi.shortcutsBadgeExtInactive <> "]"
         in  baseName <> inactiveSuffix
 
+    renderResetAllConfirmBanner :: [View () () ClientState ClientAction]
+    renderResetAllConfirmBanner =
+        [ H.div_
+            [ HP.class_ "tt-shortcuts-conflict-box tt-shortcuts-reset-all-confirm"
+            , HP.role_ "alert"
+            ]
+            [ H.div_ [ HP.class_ "tt-shortcuts-conflict-msg" ]
+                [ text (ms scUi.shortcutsResetAllConfirmPrompt) ]
+            , H.div_ [ HP.class_ "tt-shortcuts-conflict-actions" ]
+                [ H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ "tt-btn tt-btn-danger tt-btn-compact tt-shortcuts-reset-all-confirm-btn"
+                    , HE.onClick (ShortcutEditorAct OpResetAll)
+                    ]
+                    [ text (ms scUi.shortcutsResetAllConfirmAction) ]
+                , H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-reset-all-cancel-btn"
+                    , HE.onClick (ShortcutEditorAct OpCancelResetAll)
+                    ]
+                    [ text (ms scUi.shortcutsActionCancelRecord) ]
+                ]
+            ]
+        ]
+
     renderConflictBanner :: PendingShortcutConflict -> [View () () ClientState ClientAction]
     renderConflictBanner pending =
         let chordLabel :: Text
@@ -230,6 +256,18 @@ viewShortcutsHelpModal msgs state =
 
             conflictNames :: Text
             conflictNames = Txt.intercalate " / " (map describeTarget pending.conflictingTargets)
+
+            suffixText :: Text
+            suffixText =
+                if pending.conflictIsReset
+                    then scUi.shortcutsResetConflictSuffix
+                    else scUi.shortcutsConflictSuffix
+
+            confirmLabel :: Text
+            confirmLabel =
+                if pending.conflictIsReset
+                    then scUi.shortcutsActionConfirmReset
+                    else scUi.shortcutsActionConfirmOverwrite
         in  [ H.div_
                 [ HP.class_ "tt-shortcuts-conflict-box"
                 , HP.role_ "alert"
@@ -237,7 +275,7 @@ viewShortcutsHelpModal msgs state =
                 [ H.div_ [ HP.class_ "tt-shortcuts-conflict-msg" ]
                     [ text (ms scUi.shortcutsConflictPrefix)
                     , H.nodeHtml "kbd" [ HP.class_ "tt-kbd" ] [ text (ms chordLabel) ]
-                    , text (ms (scUi.shortcutsConflictMid <> conflictNames <> scUi.shortcutsConflictSuffix))
+                    , text (ms (scUi.shortcutsConflictMid <> conflictNames <> suffixText))
                     ]
                 , H.div_ [ HP.class_ "tt-shortcuts-conflict-actions" ]
                     [ H.button_
@@ -245,7 +283,7 @@ viewShortcutsHelpModal msgs state =
                         , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-shortcuts-conflict-confirm"
                         , HE.onClick (ShortcutEditorAct OpConfirmConflict)
                         ]
-                        [ text (ms scUi.shortcutsActionConfirmOverwrite) ]
+                        [ text (ms confirmLabel) ]
                     , H.button_
                         [ HP.type_ "button"
                         , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-conflict-cancel"

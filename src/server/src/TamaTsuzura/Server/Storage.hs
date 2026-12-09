@@ -32,6 +32,7 @@ module TamaTsuzura.Server.Storage
     , purgeTrashedDocumentsAt
       -- * 整理メタデータ一覧 (所有者分離)
     , listTags
+    , listTagsWithStatus
     , listFolders
       -- * リビジョン履歴取得・復元 (所有者分離)
     , listDocumentRevisions
@@ -552,6 +553,8 @@ listDocuments handle ownerId query =
     orderByClause SortCreatedAsc  = " ORDER BY d.is_pinned DESC, d.created_at ASC, d.id ASC"
     orderByClause SortTitleAsc    = " ORDER BY d.is_pinned DESC, lower(d.title) ASC, d.updated_at DESC, d.id ASC"
     orderByClause SortTitleDesc   = " ORDER BY d.is_pinned DESC, lower(d.title) DESC, d.updated_at DESC, d.id ASC"
+    orderByClause SortDeletedDesc = " ORDER BY d.is_pinned DESC, d.deleted_at IS NULL ASC, d.deleted_at DESC, d.updated_at DESC, d.id ASC"
+    orderByClause SortDeletedAsc  = " ORDER BY d.is_pinned DESC, d.deleted_at IS NULL ASC, d.deleted_at ASC, d.updated_at ASC, d.id ASC"
 
     attachTags :: Map DocumentId TagSet -> DocumentSummary -> DocumentSummary
     attachTags tagMap summary = DocumentSummary
@@ -1135,14 +1138,31 @@ restoreDocumentRevisionAt handle ownerId docId targetRev now req =
 
 -- | 指定ユーザーの稼働中文書で使用されている重複なし・昇順ソート済みのタグ一覧を返す。
 listTags :: StorageHandle -> UserId -> IO (Either StorageError TagListResponse)
-listTags handle ownerId = catchSqliteErrors $ do
+listTags handle ownerId = listTagsWithStatus handle ownerId StatusActive
+
+-- | 指定ユーザーの指定ステータス文書で使用されている重複なし・昇順ソート済みのタグ一覧を返す。
+listTagsWithStatus ::
+       StorageHandle
+    -> UserId
+    -> DocumentStatusFilter
+    -> IO (Either StorageError TagListResponse)
+listTagsWithStatus handle ownerId statusFilter = catchSqliteErrors $ do
+    let statusSql :: Text
+        statusSql = case statusFilter of
+            StatusActive  -> " AND d.deleted_at IS NULL"
+            StatusTrashed -> " AND d.deleted_at IS NOT NULL"
+            StatusAll     -> ""
     rows <- SQLite.query
         handle.connection
-        "SELECT DISTINCT dt.tag\
-        \ FROM document_tags dt\
-        \ INNER JOIN documents d ON d.id = dt.document_id\
-        \ WHERE d.owner_id = ? AND d.deleted_at IS NULL\
-        \ ORDER BY dt.tag ASC"
+        (SQLite.Query
+            ( "SELECT DISTINCT dt.tag"
+                <> " FROM document_tags dt"
+                <> " INNER JOIN documents d ON d.id = dt.document_id"
+                <> " WHERE d.owner_id = ?"
+                <> statusSql
+                <> " ORDER BY dt.tag ASC"
+            )
+        )
         (Only (toText ownerId))
         :: IO [Only Text]
     pure $ do

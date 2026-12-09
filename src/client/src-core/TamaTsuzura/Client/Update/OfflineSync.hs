@@ -29,6 +29,8 @@ module TamaTsuzura.Client.Update.OfflineSync
     , handleStoredDraftProbed
     , handleSyncConflictPersisted
     , handleSyncItemCompleted
+    , handleSyncRetryTimerFired
+    , handleSyncReconnectProbed
     , handleApplyConflictLocalCopy
     , handleConflictLocalApplyLoaded
     , handleRecoverConflictAsNewDocument
@@ -61,7 +63,7 @@ import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           Data.Time.Clock                 (UTCTime)
-import           Miso                            (Effect, io, io_, modify)
+import           Miso                            (Effect, io, io_, modify, withSink)
 import           TamaTsuzura.Client.Api
     ( ApiClientError(..)
     , fetchHealth
@@ -106,7 +108,7 @@ import           TamaTsuzura.Client.OfflineSync
     , SyncConflict(..)
     , TabDeleteKind(..)
     , TabSyncEvent(..)
-    , collectCachedTagsAndFolders
+    , collectCachedTagsByStatus
     , filterCachedSummariesWithFilter
     , filterCursorPositionsForUser
     , filterDocViewModesForUser
@@ -135,6 +137,7 @@ import           TamaTsuzura.Client.Routing
 import           TamaTsuzura.Common.Api
     ( DocumentStatusFilter(..)
     , FolderListResponse(..)
+    , HealthStatus
     , UpdateDocumentRequest(..)
     )
 import           TamaTsuzura.Common.Auth
@@ -147,6 +150,7 @@ import           TamaTsuzura.Common.Document
     , DocumentFormat(..)
     , DocumentId
     , DocumentSummary(..)
+    , Tag
     , isTrashed
     , toDocumentSummary
     , validateDocumentBody
@@ -170,6 +174,7 @@ import           TamaTsuzura.Client.Action
 import           TamaTsuzura.Client.Logic
     ( applyDraftsLoaded
     , applyDraftStorageEvent
+    , applyHealthResult
     , applyOfflineStoreLoaded
     , applyOfflineSummariesLoaded
     , applyNetworkStatusChanged
@@ -243,6 +248,7 @@ import           TamaTsuzura.Client.Update.Core
     , applyConflictToEditor
     , draftFromPendingSave
     , releaseSyncLockIfHeld
+    , scheduleReconnectProbeIfOnline
     , triggerSyncNext
     , executeSyncNextItem
     , syncEditorFromCurrentState
@@ -438,7 +444,10 @@ handleDiscardOrphanedDraft env docId = do
 -- | 'NetworkStatusChanged' アクションを処理する: ブラウザのオンライン / オフライン状態変化通知
 handleNetworkStatusChanged :: ClientEnv -> NetworkStatus -> Effect () () ClientState ClientAction
 handleNetworkStatusChanged env nextStatus = do
-    modify (applyNetworkStatusChanged nextStatus)
+    modify $ \ s -> (applyNetworkStatusChanged nextStatus s)
+        { syncRetryAttempt = 0
+        , syncRetrySeq     = s.syncRetrySeq + 1
+        }
     case nextStatus of
         NetworkOffline -> releaseSyncLockIfHeld env
         NetworkOnline -> do
@@ -771,7 +780,11 @@ handleCachedDocWriteChecked env seqNo eRes = do
 -- | 'TriggerSyncQueue' アクションを処理する: 未同期保存キューの同期を手動または自動で開始する
 handleTriggerSyncQueue :: ClientEnv -> Effect () () ClientState ClientAction
 handleTriggerSyncQueue env = do
-    modify (\ s -> s { syncSkippedDocIds = Set.empty })
+    modify $ \ s -> s
+        { syncSkippedDocIds = Set.empty
+        , syncRetryAttempt  = 0
+        , syncRetrySeq      = s.syncRetrySeq + 1
+        }
     st <- get
     case st.authState of
         AuthOfflineCached{} ->
@@ -1015,7 +1028,8 @@ handleTabEventReceived env ev = do
                             let activeSummaries :: [DocumentSummary]
                                 activeSummaries = filterOfflineSummariesForState uid base
 
-                                (cachedTags, _) = collectCachedTagsAndFolders uid base.cachedDocSummaries
+                                cachedTags :: [Tag]
+                                cachedTags = collectCachedTagsByStatus uid base.filterState.status base.cachedDocSummaries
                                 cachedFolderRes :: FolderListResponse
                                 cachedFolderRes = collectFolderListFromSummaries uid base.filterState.status base.cachedDocSummaries
                             in  base
@@ -1171,7 +1185,8 @@ handleTabPendingReloaded env seqNo eSummaries ePending eConflicts = do
                         , syncConflicts      = nextConflicts
                         }
 
-                    (cachedTags, _) = collectCachedTagsAndFolders uid nextSummariesMap
+                    cachedTags :: [Tag]
+                    cachedTags = collectCachedTagsByStatus uid base.filterState.status nextSummariesMap
                     cachedFolderRes :: FolderListResponse
                     cachedFolderRes = collectFolderListFromSummaries uid base.filterState.status nextSummariesMap
                 in  if base.isServingOfflineCache
@@ -1482,6 +1497,8 @@ handleSyncItemCompleted env seqNo docId eDoc =
                             , editorStats        = if isSameSelected && not stillDirty then computeTextStats (toText doc.body) else s.editorStats
                             , connectionStatus   = ConnOnline
                             , networkStatus      = NetworkOnline
+                            , syncRetryAttempt   = 0
+                            , syncRetrySeq       = s.syncRetrySeq + 1
                             , lastError          =
                                 let nextSkipped :: Set DocumentId
                                     nextSkipped = Set.delete docId (Set.delete doc.id s.syncSkippedDocIds)
@@ -1560,6 +1577,7 @@ handleSyncItemCompleted env seqNo docId eDoc =
                         , networkStatus = NetworkOffline
                         }
                     releaseSyncLockIfHeld env
+                    scheduleReconnectProbeIfOnline env
                 | isConflictError err || isNotFoundError err || isPermanentSyncError err -> do
                     let reasonText :: Text
                         reasonText
@@ -1607,6 +1625,7 @@ handleSyncItemCompleted env seqNo docId eDoc =
                     stAfter <- get
                     if Map.null stAfter.pendingSaves
                         then do
+                            modify (\ s -> s { syncRetryAttempt = 0, syncRetrySeq = s.syncRetrySeq + 1 })
                             releaseSyncLockIfHeld env
                             reloadDocumentsForCurrentFilter env
                         else triggerSyncNext env
@@ -1619,6 +1638,63 @@ handleSyncItemCompleted env seqNo docId eDoc =
                         , lastError         = Just (formatApiClientError env.messages err)
                         }
                     triggerSyncNext env
+
+-- | 'SyncRetryTimerFired' アクションを処理する: 指数バックオフ自動再試行タイマーの発火。
+-- オフライン状態かつブラウザがオンライン (@navigator.onLine === true@) の場合は @GET /api/health@ で再接続を確認し、
+-- オンライン状態で 5xx/429 スキップ済みキューが残存する場合はスキップ集合を解除して再同期する。
+handleSyncRetryTimerFired :: ClientEnv -> Int -> Int -> Int -> Effect () () ClientState ClientAction
+handleSyncRetryTimerFired env authSeq retrySeq attempt = do
+    st <- get
+    when (authSeq == st.authSessionSeq && retrySeq == st.syncRetrySeq && isJust (currentUserProfile st)) $
+        if st.networkStatus == NetworkOffline
+            then withSink $ \ sink -> do
+                browserOnline <- env.offlineStore.isBrowserOnline
+                when browserOnline $ do
+                    eHealth <- fetchHealth env.apiClient
+                    sink (SyncReconnectProbed authSeq retrySeq attempt eHealth)
+            else when (not (Map.null st.pendingSaves) && not (Set.null st.syncSkippedDocIds)) $ do
+                modify (\ s -> s { syncSkippedDocIds = Set.empty })
+                triggerSyncNext env
+
+-- | 'SyncReconnectProbed' アクションを処理する: 一時通信エラー後の再接続ヘルスプローブ応答。
+-- 疎通回復時はオンライン復帰して未同期キュー・設定同期を再開し、失敗時は上限回数まで指数バックオフで再予約する。
+handleSyncReconnectProbed ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Either ApiClientError HealthStatus
+    -> Effect () () ClientState ClientAction
+handleSyncReconnectProbed env authSeq retrySeq _attempt eHealth = do
+    st <- get
+    when (authSeq == st.authSessionSeq && retrySeq == st.syncRetrySeq && isJust (currentUserProfile st)) $
+        case eHealth of
+            Right health -> do
+                modify $ \ s ->
+                    let base :: ClientState
+                        base = (applyHealthResult env.messages (Right health) s)
+                            { syncSkippedDocIds = Set.empty
+                            }
+                    in  if Map.null base.pendingSaves
+                            then base
+                                { syncRetryAttempt = 0
+                                , syncRetrySeq     = base.syncRetrySeq + 1
+                                }
+                            else base
+                stOnline <- get
+                case stOnline.authState of
+                    AuthAuthenticated{} -> do
+                        unless (Map.null stOnline.pendingSaves) (triggerSyncNext env)
+                        when (stOnline.prefsLocalLoaded || stOnline.prefsDirty || not (Set.null stOnline.dirtyCursorDocIds)) $
+                            triggerPreferencesAndCursorsSync env
+                    AuthOfflineCached{} ->
+                        triggerRevalidateOfflineAuth env False
+                    _ -> pure ()
+            Left err -> do
+                modify (applyHealthResult env.messages (Left err))
+                stAfter <- get
+                when (stAfter.networkStatus == NetworkOffline) $
+                    scheduleReconnectProbeIfOnline env
 
 -- | 'ApplyConflictLocalCopy' アクションを処理する: 競合退避されたローカル変更をエディタへ反映して確認・編集する
 handleApplyConflictLocalCopy :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
