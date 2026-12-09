@@ -108,7 +108,11 @@ test.describe('MT-65: Pinning, Collapsible Folder Hierarchy Tree & Document Dupl
       await expect(page.locator('.tt-doc-list')).toContainText(docPart1.title);
       await expect(page.locator('.tt-doc-list')).toContainText(docPart2.title);
 
-      // 1. Collapsible folder hierarchy tree: synthetic parent rollup, collapse/expand, includeSubfolders, root/unfoldered
+      // 1. Collapsible folder hierarchy tree: expand filter drawer (M61 default collapsed), synthetic parent rollup, collapse/expand, includeSubfolders, root/unfoldered
+      const desktopFilterToggle = page.locator('.tt-filter-toggle-btn');
+      await expect(desktopFilterToggle).toHaveAttribute('aria-expanded', 'false');
+      await desktopFilterToggle.click();
+      await expect(desktopFilterToggle).toHaveAttribute('aria-expanded', 'true');
       const tree = page.locator('ul.tt-folder-tree[role="tree"]');
       await expect(tree).toBeVisible();
 
@@ -149,9 +153,11 @@ test.describe('MT-65: Pinning, Collapsible Folder Hierarchy Tree & Document Dupl
       await expect(parentBtn.locator('.tt-folder-tree-count')).toHaveText('2');
       await expect(page.locator('.tt-doc-list')).toContainText(docPart1.title);
 
-      // Selecting "未分類 (ルート)" filters to unfoldered docs only and syncs <select> to "/"
-      await tree.getByRole('button', { name: /未分類 \(ルート\)/ }).click();
-      await expect(page.locator('.tt-filter-selects select[aria-label="フォルダ"]')).toHaveValue('/');
+      // Selecting "未分類 (ルート)" filters to unfoldered docs only (folder filtering unified on role=tree without duplicate <select>)
+      const rootFolderBtn = tree.getByRole('button', { name: /未分類 \(ルート\)/ });
+      await rootFolderBtn.click();
+      await expect(rootFolderBtn).toHaveAttribute('aria-current', 'true');
+      await expect(page.locator('.tt-filter-selects select[aria-label="フォルダ"]')).toHaveCount(0);
       await expect(page.locator('.tt-doc-list')).toContainText(docRoot.title);
       await expect(page.locator('.tt-doc-list')).not.toContainText(docPart1.title);
 
@@ -178,6 +184,7 @@ test.describe('MT-65: Pinning, Collapsible Folder Hierarchy Tree & Document Dupl
 
       // Reload & verify pin persists in server DB and pinned-first ordering holds
       await openApp(page);
+      await page.locator('.tt-filter-toggle-btn').click();
       await page.locator('.tt-filter-selects select[aria-label="タグ"]').selectOption(runTag);
       await page.locator('.tt-filter-selects select[aria-label="並び順"]').selectOption('title_asc');
       await expect
@@ -309,9 +316,11 @@ test.describe('MT-65: Pinning, Collapsible Folder Hierarchy Tree & Document Dupl
         expect(ov.treeOverflowX).toBeLessThanOrEqual(2);
       }
 
-      // Switch to Standard density on 360x640 -> 44px touch targets on folder tree and active row quick actions
+      // Switch to Standard density on 360x640 -> filters default collapsed on density change (M61); expand to verify 44px touch targets on folder tree and active row quick actions
       await mPage.setViewportSize({ width: 360, height: 640 });
       await setDensity(mPage, '標準');
+      await expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+      await toggleBtn.click();
       await expect(mPage.locator('.tt-folder-tree')).toBeVisible();
       const stdMetrics = await mPage.evaluate(() => {
         const treeBtn = document.querySelector('.tt-folder-tree-btn');

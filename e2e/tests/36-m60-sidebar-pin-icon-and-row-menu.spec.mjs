@@ -109,8 +109,13 @@ test.describe('MT-72: Sidebar Pin Icon, Deduplicated Pin Indicator & Row Action 
       });
 
       await openApp(page);
+      const desktopFilterToggle = page.locator('.tt-filter-toggle-btn');
+      if ((await desktopFilterToggle.getAttribute('aria-expanded')) === 'false') {
+        await desktopFilterToggle.click();
+      }
       await page.locator('.tt-filter-selects select[aria-label="タグ"]').selectOption(runTag);
       await page.locator('.tt-filter-selects select[aria-label="並び順"]').selectOption('title_asc');
+      await desktopFilterToggle.click();
       await expect
         .poll(async () => page.locator('.tt-doc-item .tt-doc-title').allTextContents())
         .toEqual([doc1.title, doc2.title, doc3.title]);

@@ -157,7 +157,7 @@ test.describe('MT-4 / MT-13 / MT-21 / MT-22 / MT-30 / MT-35 / MT-36: Editor, Mar
       .click();
     await page.waitForTimeout(250);
 
-    // MT-21 & MT-35: Narrow mobile viewport checks (ModeSplit fallback, overflow menu, 3-select no horizontal overflow)
+    // MT-21 & MT-35: Narrow mobile viewport checks (ModeSplit fallback, overflow menu, tag/sort filter selects no horizontal overflow)
     await page.locator('.tt-doc-select-btn', { hasText: '議事録テスト' }).click();
     await page.locator('.cm-content').waitFor({ state: 'visible' });
     await page.getByRole('tab', { name: '分割' }).click();

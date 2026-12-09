@@ -228,7 +228,11 @@ test.describe('MT-66: JSON Backup Restore Import & Folder-Hierarchy ZIP Bulk Exp
       await expect(modal).toBeHidden();
 
       // 2. Scope-filtered ZIP export (CurrentFilter) opened via Command Palette
-      await sidebar.locator('select[aria-label="フォルダ"]').selectOption(memoFolder);
+      const filterToggleBtn = sidebar.locator('.tt-filter-toggle-btn');
+      if ((await filterToggleBtn.getAttribute('aria-expanded')) === 'false') {
+        await filterToggleBtn.click();
+      }
+      await sidebar.locator(`ul.tt-folder-tree button[data-folder-path="${memoFolder}"]`).click();
       await expect(page.locator('.tt-doc-list')).toContainText(memoTitle);
       await expect(page.locator('.tt-doc-list')).not.toContainText(sharedTitle);
 
@@ -250,7 +254,7 @@ test.describe('MT-66: JSON Backup Restore Import & Folder-Hierarchy ZIP Bulk Exp
       expect(filteredEntries.map((e) => e.name)).toEqual([`${memoFolder}/${memoTitle}.txt`]);
 
       await modal.getByRole('button', { name: '閉じる' }).click();
-      await sidebar.locator('select[aria-label="フォルダ"]').selectOption('');
+      await sidebar.locator('ul.tt-folder-tree').getByRole('button', { name: /^すべて/ }).click();
       await expect(page.locator('.tt-doc-list')).toContainText(sharedTitle);
 
       // 3. Export real JSON backup via existing 一括保存 button, isolate our 3 runTag docs, and verify restore roundtrip

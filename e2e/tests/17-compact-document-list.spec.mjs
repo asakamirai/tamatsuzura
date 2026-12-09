@@ -73,6 +73,7 @@ test.describe('MT-53: Document List Sidebar Compact Display & Collapsible Filter
     const api = new LiveApiClient();
 
     let authUser = null;
+    let origPrefs = null;
     let activeDocId = null;
     let trashDocId = null;
 
@@ -99,6 +100,7 @@ test.describe('MT-53: Document List Sidebar Compact Display & Collapsible Filter
 
         // Seed an active document with folder/tag and a trashed document via API.
         await api.login(user.username, user.password);
+        origPrefs = await api.captureUserPreferencesForRestore();
         const activeDoc = await api.createDocument({
           title: '00-M39 通常一覧テスト文書',
           body: '# 見出し\n一覧コンパクト表示の検証本文',
@@ -146,7 +148,7 @@ test.describe('MT-53: Document List Sidebar Compact Display & Collapsible Filter
         const expandedMetrics = await measureSidebarMetrics(page);
         expect(expandedMetrics.filterSelectsOverflowX).toBeLessThanOrEqual(2);
 
-        await page.locator('.tt-filter-selects select[aria-label="フォルダ"]').selectOption('work/notes');
+        await page.locator('ul.tt-folder-tree button[data-folder-path="work/notes"]').click();
         await page.locator('.tt-filter-selects select[aria-label="並び順"]').selectOption('title_asc');
         await expect(page.locator('.tt-doc-list')).toContainText('00-M39 通常一覧テスト文書');
 
@@ -218,22 +220,29 @@ test.describe('MT-53: Document List Sidebar Compact Display & Collapsible Filter
         expect(kbListState.searchVisible).toBe(true);
         expect(kbListState.listVisible).toBe(true);
 
-        // 5. Switch to Standard density -> filters auto-expand, 44px touch targets restored, taller chrome & cards
+        // 5. Switch to Standard density -> 44px touch targets restored, taller chrome & cards, filters stay collapsible (M61)
         await openDisplaySettingsOnViewport(page);
         await page.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '標準' }).click();
         await closeDisplaySettingsOnViewport(page);
 
-        await expect(toggleBtn).toHaveCount(0);
-        await expect(page.locator('.tt-filter-selects')).toBeVisible();
+        await expect(toggleBtn).toBeVisible();
+        await expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
         const standard360 = await measureSidebarMetrics(page, activeDocId);
         expect(standard360.densityAttr).toBe('standard');
         expect(standard360.segBtnHeight).toBeGreaterThanOrEqual(44);
         expect(standard360.searchBtnHeight).toBeGreaterThanOrEqual(44);
         expect(standard360.bulkBtnHeight).toBeGreaterThanOrEqual(44);
-        expect(standard360.chromeHeight).toBeGreaterThan(compact360.chromeHeight + 80);
+        expect(standard360.chromeHeight).toBeGreaterThan(compact360.chromeHeight + 40);
         expect(compact360.firstCardHeight).toBeLessThan(standard360.firstCardHeight);
 
-        // 6. Switch to manual Compact density -> toggle reappears collapsed, compact chrome restored
+        await toggleBtn.click();
+        await expect(page.locator('.tt-filter-selects')).toBeVisible();
+        const standardExpanded360 = await measureSidebarMetrics(page, activeDocId);
+        expect(standardExpanded360.chromeHeight).toBeGreaterThan(standard360.chromeHeight + 80);
+        await toggleBtn.click();
+        await expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+
+        // 6. Switch to manual Compact density -> toggle stays collapsed, compact chrome restored
         await openDisplaySettingsOnViewport(page);
         await page.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: 'コンパクト' }).click();
         await closeDisplaySettingsOnViewport(page);
@@ -250,7 +259,7 @@ test.describe('MT-53: Document List Sidebar Compact Display & Collapsible Filter
         await mobileCtx.close();
       }
 
-      // 7. Desktop 1280x800 consistency: filter selects always visible, no toggle clutter, compact shrinks cards
+      // 7. Desktop 1280x800 consistency: filter toggle collapsed by default (M61), compact shrinks cards further
       if (!authUser) {
         return;
       }
@@ -268,18 +277,20 @@ test.describe('MT-53: Document List Sidebar Compact Display & Collapsible Filter
         await loginOrRegisterShared(desktopPage, api, 'm39');
         await expect(desktopPage.locator('.tt-sidebar')).toBeVisible();
         await expect(desktopPage.locator('.tt-doc-list')).toContainText('00-M39 通常一覧テスト文書');
-        await expect(desktopPage.locator('.tt-filter-toggle-btn')).toHaveCount(0);
-        await expect(desktopPage.locator('.tt-filter-selects')).toBeVisible();
+        await expect(desktopPage.locator('.tt-filter-toggle-btn')).toBeVisible();
+        await expect(desktopPage.locator('.tt-filter-toggle-btn')).toHaveAttribute('aria-expanded', 'false');
+        await expect(desktopPage.locator('.tt-filter-selects')).toHaveCount(0);
 
         const desktopAuto = await measureSidebarMetrics(desktopPage, activeDocId);
 
-        // Manual compact on desktop shrinks cards while keeping filters expanded
+        // Manual compact on desktop shrinks cards while keeping filter toggle collapsed
         await openDisplaySettingsOnViewport(desktopPage);
         await desktopPage.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: 'コンパクト' }).click();
         await closeDisplaySettingsOnViewport(desktopPage);
 
-        await expect(desktopPage.locator('.tt-filter-toggle-btn')).toHaveCount(0);
-        await expect(desktopPage.locator('.tt-filter-selects')).toBeVisible();
+        await expect(desktopPage.locator('.tt-filter-toggle-btn')).toBeVisible();
+        await expect(desktopPage.locator('.tt-filter-toggle-btn')).toHaveAttribute('aria-expanded', 'false');
+        await expect(desktopPage.locator('.tt-filter-selects')).toHaveCount(0);
         const desktopCompact = await measureSidebarMetrics(desktopPage, activeDocId);
         expect(desktopCompact.densityAttr).toBe('compact');
         expect(desktopCompact.sidebarOverflowX).toBeLessThanOrEqual(2);
@@ -291,6 +302,10 @@ test.describe('MT-53: Document List Sidebar Compact Display & Collapsible Filter
         await desktopCtx.close();
       }
     } finally {
+      if (authUser && origPrefs) {
+        await api.login(authUser.username, authUser.password).catch(() => {});
+        await api.restoreUserPreferences(origPrefs).catch(() => {});
+      }
       if (activeDocId) {
         await api.softDeleteDocument(activeDocId).catch(() => {});
         await api.permanentDeleteDocument(activeDocId).catch(() => {});
