@@ -3,10 +3,14 @@ import test from "node:test";
 import {
   AUTO_CLOSE_PAIRS,
   buildMarkdownFoldIndex,
+  buildSearchCacheKey,
   collectInvisibleRangesForLine,
   computeImeAutoCloseSpec,
   computeMarkdownFoldRange,
   computeTypewriterScrollTop,
+  createCursorMovedThrottle,
+  createSearchMatchCache,
+  findMatchIndexBinarySearch,
   isClosingFence,
   parseAtxHeadingLevel,
   parseOpeningFence,
@@ -407,4 +411,102 @@ test("M63 Phase 1: AUTO_CLOSE_PAIRS includes Japanese novel brackets (excluding 
     }),
     null
   );
+});
+
+test("M64 Phase 1: findMatchIndexBinarySearch and createSearchMatchCache perform O(log N) lookup with bounded per-doc cache", () => {
+  const starts = [2, 10, 10, 25, 100];
+  const ends = [5, 12, 15, 30, 105];
+  assert.equal(findMatchIndexBinarySearch(starts, ends, 2, 5), 1);
+  assert.equal(findMatchIndexBinarySearch(starts, ends, 10, 12), 2);
+  assert.equal(findMatchIndexBinarySearch(starts, ends, 10, 15), 3);
+  assert.equal(findMatchIndexBinarySearch(starts, ends, 100, 105), 5);
+  assert.equal(findMatchIndexBinarySearch(starts, ends, 10, 13), 0);
+  assert.equal(findMatchIndexBinarySearch(starts, ends, 50, 55), 0);
+  assert.equal(findMatchIndexBinarySearch([], [], 0, 0), 0);
+
+  const cache = createSearchMatchCache(2);
+  const docA = { id: "docA" };
+  const docB = { id: "docB" };
+  let computeCount = 0;
+  const compute = () => {
+    computeCount += 1;
+    return { starts: [1], ends: [4], matchCount: 1, matchCapped: false, regexError: null };
+  };
+
+  assert.notEqual(
+    buildSearchCacheKey({ query: "foo", caseSensitive: true }),
+    buildSearchCacheKey({ query: "foo", caseSensitive: false })
+  );
+
+  // Cache hit for same doc + query across cursor moves
+  const r1 = cache.getOrCompute(docA, { query: "foo" }, compute);
+  const r2 = cache.getOrCompute(docA, { query: "foo" }, compute);
+  assert.strictEqual(r1, r2);
+  assert.equal(computeCount, 1);
+
+  // Different doc version misses cache
+  cache.getOrCompute(docB, { query: "foo" }, compute);
+  assert.equal(computeCount, 2);
+
+  // Bounded per-doc eviction (cap = 2): adding q2 & q3 evicts "foo" on docA
+  cache.getOrCompute(docA, { query: "q2" }, compute);
+  cache.getOrCompute(docA, { query: "q3" }, compute);
+  assert.equal(computeCount, 4);
+  cache.getOrCompute(docA, { query: "foo" }, compute);
+  assert.equal(computeCount, 5);
+});
+
+test("M64 Phase 1: createCursorMovedThrottle emits leading immediately, coalesces rapid bursts into 1 trailing emit, and cancels cleanly", () => {
+  let now = 1000;
+  let nextTimerId = 1;
+  const timers = new Map();
+  let flushCount = 0;
+
+  const throttle = createCursorMovedThrottle({
+    throttleMs: 50,
+    nowFn: () => now,
+    setTimeoutFn: (fn, ms) => {
+      const id = nextTimerId;
+      nextTimerId += 1;
+      timers.set(id, { fn, runAt: now + ms });
+      return id;
+    },
+    clearTimeoutFn: (id) => {
+      timers.delete(id);
+    },
+    onFlush: () => {
+      flushCount += 1;
+    },
+  });
+
+  // First move fires immediately (leading edge)
+  throttle.trigger();
+  assert.equal(flushCount, 1);
+  assert.equal(throttle.hasPending(), false);
+
+  // 10 rapid arrow-key moves within 20ms coalesce into a single scheduled trailing timer
+  for (let i = 0; i < 10; i += 1) {
+    now += 2;
+    throttle.trigger();
+  }
+  assert.equal(flushCount, 1);
+  assert.equal(timers.size, 1);
+  assert.equal(throttle.hasPending(), true);
+
+  // Fire trailing timer at t = 1050
+  now = 1050;
+  for (const [id, entry] of Array.from(timers.entries())) {
+    timers.delete(id);
+    entry.fn();
+  }
+  assert.equal(flushCount, 2);
+  assert.equal(throttle.hasPending(), false);
+
+  // Cancel discards pending trailing emission
+  now += 10;
+  throttle.trigger();
+  assert.equal(timers.size, 1);
+  throttle.cancel();
+  assert.equal(timers.size, 0);
+  assert.equal(throttle.hasPending(), false);
 });

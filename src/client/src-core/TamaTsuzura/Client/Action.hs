@@ -421,7 +421,9 @@ data ClientAction
     | PendingBodySynced !ClientAction !(Maybe PendingEditorBody)
       -- ^ 保存・切替・拡張等の直前に CodeMirror 6 のデバウンス待ち本文を回収した結果と継続アクション
     | FlushSplitPreview !Int
-      -- ^ 分割プレビューのデバウンス完了通知 (世代番号)
+      -- ^ 分割プレビューおよび編集モードアウトラインのデバウンス完了通知 (世代番号)
+    | FlushWritingStats !Int
+      -- ^ 目標文字数設定中の非表示執筆統計デバウンス完了通知 (世代番号)
     | ToggleSearchPanel !Bool
       -- ^ 検索/置換パネルの開閉 (置換欄同時展開フラグ)
     | ToggleReplaceRow
@@ -1340,6 +1342,7 @@ mayAffectPreview action = case action of
     EditorEventReceived EvtMacroReplayNeedExtension{}   -> False
     EditorEventReceived EvtMacroReplayFinished{}        -> False
     FlushSplitPreview{}                   -> False
+    FlushWritingStats{}                   -> False
     SyncRetryTimerFired{}                 -> False
     SyncReconnectProbed{}                 -> False
     UpdateSearchQuery{}                   -> False
@@ -1646,6 +1649,7 @@ mayAffectWritingStats action = case action of
     ConfirmRebuildAppCache                         -> False
     AppCacheRebuildCompleted{}                     -> False
     FlushSplitPreview{}                            -> False
+    FlushWritingStats{}                            -> False
     _                                              -> True
 
 -- | アクション発火時にヘッダー／ツールバー／サイドバー文書行のオーバーフローメニューを自動で閉じるべきか判定する。
@@ -1746,6 +1750,7 @@ mayChangeSelectedDocument action = case action of
     EditorEventReceived EvtMacroReplayNeedExtension{}   -> False
     EditorEventReceived EvtMacroReplayFinished{}        -> False
     FlushSplitPreview{}                       -> False
+    FlushWritingStats{}                       -> False
     SyncRetryTimerFired{}                     -> False
     SyncReconnectProbed{}                     -> False
     UpdateDraftTitle{}                        -> False

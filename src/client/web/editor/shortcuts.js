@@ -307,6 +307,7 @@ export const shortcutMethods = {
       this.hasPendingBodySync = true;
     }
     this.flushPendingBodySync();
+    this.flushPendingCursorMoved();
   },
 
   // Capture viewport-agnostic keyboard shortcuts via an O(1) prebuilt dispatch map.

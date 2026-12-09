@@ -75,7 +75,7 @@ import           TamaTsuzura.Client.Markdown
     , LocatedMarkdownBlock
     , OutlineHeading(..)
     , activeOutlineHeadingIndex
-    , extractOutlineHeadings
+    , extractOutlineHeadingsFast
     , parseMarkdownLocated
     , renderLocatedMarkdownBlocksWithOptions
     )
@@ -1509,7 +1509,7 @@ viewOutlinePanel msgs state =
     headings :: [OutlineHeading]
     headings
         | state.hasCachedOutline = state.cachedOutlineHeadings
-        | otherwise              = extractOutlineHeadings (parseMarkdownLocated rawBody)
+        | otherwise              = extractOutlineHeadingsFast rawBody
 
     activeIdx :: Maybe Int
     activeIdx = activeOutlineHeadingIndex state.editorStats.cursorLine headings

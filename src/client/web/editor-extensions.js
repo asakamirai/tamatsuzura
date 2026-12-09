@@ -547,3 +547,148 @@ export function computeImeAutoCloseSpec({
   }
   return null;
 }
+
+export const CURSOR_MOVED_THROTTLE_MS = 50;
+export const MAX_CACHED_QUERIES_PER_DOC = 8;
+
+export function buildSearchCacheKey(params) {
+  return (
+    (params && params.caseSensitive ? "1" : "0") +
+    (params && params.wholeWord ? "1" : "0") +
+    (params && params.useRegex ? "1" : "0") +
+    "\u0000" +
+    String((params && params.query) || "")
+  );
+}
+
+/**
+ * O(log N) binary search over ascending match offset arrays returning the 1-based match index
+ * whose [from, to] exactly equals [selFrom, selTo], or 0 when not on an exact match.
+ */
+export function findMatchIndexBinarySearch(starts, ends, selFrom, selTo) {
+  const len = starts ? starts.length : 0;
+  if (len === 0) {
+    return 0;
+  }
+  let lo = 0;
+  let hi = len;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (starts[mid] < selFrom) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  for (let i = lo; i < len && starts[i] === selFrom; i += 1) {
+    if (ends[i] === selTo) {
+      return i + 1;
+    }
+  }
+  return 0;
+}
+
+/**
+ * WeakMap-backed bounded cache of search match offsets keyed by immutable document object + query key.
+ */
+export function createSearchMatchCache(maxQueriesPerDoc = MAX_CACHED_QUERIES_PER_DOC) {
+  const cap = Number.isInteger(maxQueriesPerDoc) && maxQueriesPerDoc > 0 ? maxQueriesPerDoc : MAX_CACHED_QUERIES_PER_DOC;
+  const cache = new WeakMap();
+  return {
+    getOrCompute(doc, params, computeFn) {
+      if (!doc || typeof doc !== "object") {
+        return computeFn();
+      }
+      const key = buildSearchCacheKey(params);
+      let perDoc = cache.get(doc);
+      if (perDoc && perDoc.has(key)) {
+        return perDoc.get(key);
+      }
+      const entry = computeFn();
+      if (!perDoc) {
+        perDoc = new Map();
+        cache.set(doc, perDoc);
+      } else if (perDoc.size >= cap) {
+        const oldestKey = perDoc.keys().next().value;
+        if (oldestKey !== undefined) {
+          perDoc.delete(oldestKey);
+        }
+      }
+      perDoc.set(key, entry);
+      return entry;
+    },
+  };
+}
+
+/**
+ * Leading + trailing throttle for high-frequency cursorMoved / selection updates so single clicks
+ * respond instantaneously while held arrow keys and pointer drags coalesce into <= 1 emit per window.
+ */
+export function createCursorMovedThrottle(options = {}) {
+  const throttleMs =
+    Number.isFinite(options.throttleMs) && options.throttleMs >= 0
+      ? options.throttleMs
+      : CURSOR_MOVED_THROTTLE_MS;
+  const nowFn = typeof options.nowFn === "function" ? options.nowFn : () => Date.now();
+  const setTimeoutFn =
+    typeof options.setTimeoutFn === "function"
+      ? options.setTimeoutFn
+      : (fn, ms) => setTimeout(fn, ms);
+  const clearTimeoutFn =
+    typeof options.clearTimeoutFn === "function"
+      ? options.clearTimeoutFn
+      : (id) => clearTimeout(id);
+  const onFlush = typeof options.onFlush === "function" ? options.onFlush : () => {};
+
+  let timerId = null;
+  let lastEmitAt = -Infinity;
+  let pendingTrailing = false;
+
+  const cancel = () => {
+    if (timerId !== null) {
+      clearTimeoutFn(timerId);
+      timerId = null;
+    }
+    pendingTrailing = false;
+  };
+
+  const reset = () => {
+    cancel();
+    lastEmitAt = -Infinity;
+  };
+
+  const emitNow = () => {
+    cancel();
+    lastEmitAt = nowFn();
+    onFlush();
+  };
+
+  const trigger = () => {
+    const now = nowFn();
+    const elapsed = now - lastEmitAt;
+    if (timerId === null && elapsed >= throttleMs) {
+      emitNow();
+      return;
+    }
+    pendingTrailing = true;
+    if (timerId === null) {
+      const waitMs = Math.max(0, throttleMs - elapsed);
+      timerId = setTimeoutFn(() => {
+        timerId = null;
+        if (pendingTrailing) {
+          pendingTrailing = false;
+          lastEmitAt = nowFn();
+          onFlush();
+        }
+      }, waitMs);
+    }
+  };
+
+  return {
+    trigger,
+    flush: emitNow,
+    cancel,
+    reset,
+    hasPending: () => pendingTrailing || timerId !== null,
+  };
+}

@@ -45,22 +45,27 @@ import {
   createScrollSyncGuard,
   extractPreviewAnchorTargetId,
   findPreviewClickJumpLine,
+  getCachedPreviewSourceBlocks,
   handleDocumentListLinkClick,
   handlePreviewAnchorClick,
+  invalidatePreviewBlockCache,
   isInsideScrollableHorizontalIsland,
   isOwnedShellCacheName,
   isSplitScrollSyncActive,
+  isVerticalWheelListenerAttached,
   normalizeDisplaySettings,
   readClientBuildInfoObject,
   readServiceWorkerStatusObject,
   rebuildAppCacheAndReloadObject,
   resetSharedDbStateForTest,
+  resetVerticalWheelListenerForTest,
   scrubSyncedDisplaySettingsToGuest,
   scrollPreviewToAnchorById,
   shouldCloseOverflowMenuOnEscape,
   shouldCloseStatsPopoverOnEscape,
   shouldDismissToastOnEscape,
   shouldExitZenModeOnEscape,
+  syncVerticalWheelListener,
   toCachedDocSummary,
 } from "./browser-bridge.js";
 
@@ -3168,5 +3173,118 @@ describe("M63 Phase 3: WAI-ARIA keyboard helpers and CSS token / a11y invariants
         );
       }
     }
+  });
+});
+
+describe("M64 Phase 1: Cached preview scroll sync, O(log N) lookup, scoped observers, and dynamic vertical wheel", () => {
+  it("caches preview block coordinates across scroll frames and invalidates on size change or explicit epoch bump", () => {
+    let queryCalls = 0;
+    let rectCalls = 0;
+    const makeBlockNode = (startLine, endLine, top, bottom) => ({
+      getAttribute: (name) => (name === "data-source-line" ? String(startLine) : String(endLine)),
+      getBoundingClientRect: () => {
+        rectCalls += 1;
+        return { top, bottom };
+      },
+    });
+    const fakePane = {
+      clientWidth: 500,
+      scrollHeight: 1200,
+      scrollTop: 0,
+      getBoundingClientRect: () => ({ top: 0 }),
+      querySelectorAll: () => {
+        queryCalls += 1;
+        return [
+          makeBlockNode(1, 2, 0, 80),
+          makeBlockNode(4, 6, 100, 220),
+          makeBlockNode(8, 10, 260, 420),
+        ];
+      },
+    };
+
+    const first = getCachedPreviewSourceBlocks(fakePane);
+    assert.equal(first.length, 3);
+    assert.equal(queryCalls, 1);
+    assert.equal(rectCalls, 3);
+
+    // Repeated scroll frames with same dimensions hit cache with 0 DOM queries / 0 getBoundingClientRect calls
+    fakePane.scrollTop = 120;
+    const second = getCachedPreviewSourceBlocks(fakePane);
+    assert.strictEqual(second, first);
+    assert.equal(queryCalls, 1);
+    assert.equal(rectCalls, 3);
+
+    // Changing scrollHeight or clientWidth automatically invalidates cache
+    fakePane.scrollHeight = 1400;
+    getCachedPreviewSourceBlocks(fakePane);
+    assert.equal(queryCalls, 2);
+
+    // Explicit pane invalidation and global epoch invalidation force refresh
+    invalidatePreviewBlockCache(fakePane);
+    getCachedPreviewSourceBlocks(fakePane);
+    assert.equal(queryCalls, 3);
+
+    invalidatePreviewBlockCache();
+    getCachedPreviewSourceBlocks(fakePane);
+    assert.equal(queryCalls, 4);
+  });
+
+  it("binary-search scroll sync matches linear scan across 2,000 blocks for inside-block, gap, and boundary positions", () => {
+    const blocks = [];
+    for (let i = 0; i < 2000; i += 1) {
+      const startLine = i * 4 + 1;
+      const endLine = startLine + 1;
+      const top = i * 60;
+      const bottom = top + 40;
+      blocks.push({ startLine, endLine, top, bottom });
+    }
+    const maxScroll = 2000 * 60;
+    // Inside block #1000: lines 4001..4002 (curEndExcl=4003), top=60000..60040
+    assert.equal(computePreviewScrollTopForEditorLine(4002, blocks, maxScroll, 0.5), 60020);
+    // Gap between block #1000 (endExcl=4003, bottom=60040) and #1001 (start=4005, top=60060)
+    assert.equal(computePreviewScrollTopForEditorLine(4004, blocks, maxScroll, 0.5), 60050);
+    // Reverse mapping: inside block #1000
+    assert.equal(computeEditorLineForPreviewScrollTop(60020, blocks, 8000, maxScroll), 4002);
+    // Reverse mapping: gap between #1000 and #1001
+    assert.equal(computeEditorLineForPreviewScrollTop(60050, blocks, 8000, maxScroll), 4004);
+    // Beyond last block
+    assert.equal(computeEditorLineForPreviewScrollTop(maxScroll + 500, blocks, 8000, maxScroll), 7999);
+  });
+
+  it("attaches the non-passive vertical wheel listener only when vertical preview direction is active", () => {
+    resetVerticalWheelListenerForTest();
+    const added = [];
+    const removed = [];
+    const fakeDoc = {
+      addEventListener: (type, fn, opts) => added.push({ type, fn, opts }),
+      removeEventListener: (type, fn, opts) => removed.push({ type, fn, opts }),
+    };
+
+    assert.equal(syncVerticalWheelListener(false, fakeDoc), false);
+    assert.equal(added.length, 0);
+    assert.equal(isVerticalWheelListenerAttached(), false);
+
+    assert.equal(syncVerticalWheelListener(true, fakeDoc), true);
+    assert.equal(added.length, 1);
+    assert.deepEqual(added[0].opts, { passive: false });
+    assert.equal(isVerticalWheelListenerAttached(), true);
+
+    // Idempotent when already attached
+    assert.equal(syncVerticalWheelListener(true, fakeDoc), true);
+    assert.equal(added.length, 1);
+
+    // Detached immediately when returning to horizontal mode
+    assert.equal(syncVerticalWheelListener(false, fakeDoc), false);
+    assert.equal(removed.length, 1);
+    assert.equal(isVerticalWheelListenerAttached(), false);
+  });
+
+  it("scopes modal MutationObserver to .tt-modals and avoids unconditional non-passive document wheel binding", () => {
+    const webDir = path.dirname(fileURLToPath(import.meta.url));
+    const mvSrc = fs.readFileSync(path.join(webDir, "bridge", "mobile-viewport.js"), "utf8");
+    assert.ok(mvSrc.includes('document.querySelector(".tt-modals")'));
+    assert.ok(mvSrc.includes("bootstrapObserver.disconnect()"));
+    assert.equal(mvSrc.includes('document.addEventListener("wheel", handleVerticalPreviewWheel'), false);
+    assert.ok(mvSrc.includes("syncVerticalWheelListener("));
   });
 });

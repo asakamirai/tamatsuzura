@@ -141,5 +141,13 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
     assert.ok(extSrc.includes("el.tabIndex = 0"), "fold gutter marker must be keyboard focusable");
     assert.ok(extSrc.includes('el.setAttribute("aria-expanded"'), "fold gutter marker must expose aria-expanded");
     assert.ok(extSrc.includes('event.key === "Enter" || event.key === " "'), "fold gutter marker must toggle on Enter/Space");
+
+    // M64 Phase 1: throttled cursorMoved must flush on blur and before shortcut emit
+    assert.ok(entrySrc.includes("self.flushPendingCursorMoved()"), "blur must flush pending throttled cursorMoved");
+    const shortcutsSrc = fs.readFileSync(path.join(EDITOR_DIR, "shortcuts.js"), "utf8");
+    assert.ok(
+      shortcutsSrc.includes("this.flushPendingCursorMoved()"),
+      "flushPendingBeforeShortcutEmit must flush pending throttled cursorMoved"
+    );
   });
 });

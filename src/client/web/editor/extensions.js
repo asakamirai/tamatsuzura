@@ -19,11 +19,16 @@ import { buildCodeLanguageDescriptions } from "../code-languages.js";
 import {
   AUTO_CLOSE_CLOSERS,
   AUTO_CLOSE_PAIRS,
+  CURSOR_MOVED_THROTTLE_MS,
+  MAX_CACHED_QUERIES_PER_DOC,
   MAX_INVISIBLE_DECORATIONS,
   buildMarkdownFoldIndex,
   collectInvisibleRangesForLine,
   computeImeAutoCloseSpec,
   computeMarkdownFoldRange,
+  createCursorMovedThrottle,
+  createSearchMatchCache,
+  findMatchIndexBinarySearch,
 } from "../editor-extensions.js";
 import { shouldExcludeBuiltInBinding } from "../shortcut-keymap.js";
 import { countCodePointsFromIter } from "../macro-engine.js";
@@ -86,6 +91,7 @@ function buildInitialSelection(doc, payload) {
 
 const docCodePointCache = new WeakMap();
 const docFoldIndexCache = new WeakMap();
+const searchMatchCache = createSearchMatchCache(MAX_CACHED_QUERIES_PER_DOC);
 
 function getMarkdownFoldIndex(doc) {
   if (!doc) {
@@ -326,42 +332,70 @@ function buildSearchQueryObject(params) {
   });
 }
 
+function getCachedSearchMatches(state, params) {
+  return searchMatchCache.getOrCompute(state.doc, params, () => {
+    const sq = buildSearchQueryObject(params);
+    if (!sq.valid) {
+      return {
+        starts: [],
+        ends: [],
+        matchCount: 0,
+        matchCapped: false,
+        regexError: "Invalid regular expression",
+      };
+    }
+    let cursor;
+    try {
+      cursor = sq.getCursor(state);
+    } catch (err) {
+      const detail = err && err.message ? String(err.message) : "Invalid regular expression";
+      return {
+        starts: [],
+        ends: [],
+        matchCount: 0,
+        matchCapped: false,
+        regexError: detail,
+      };
+    }
+    const starts = [];
+    const ends = [];
+    let next = cursor.next();
+    while (!next.done && starts.length < MAX_MATCH_COUNT_SCAN) {
+      starts.push(next.value.from);
+      ends.push(next.value.to);
+      next = cursor.next();
+    }
+    return {
+      starts,
+      ends,
+      matchCount: starts.length,
+      matchCapped: !next.done,
+      regexError: null,
+    };
+  });
+}
+
 function computeSearchStatus(state, params) {
   if (!params || !params.query) {
     return { matchCount: 0, activeMatch: 0, matchCapped: false, regexError: null };
   }
-  const sq = buildSearchQueryObject(params);
-  if (!sq.valid) {
+  const cached = getCachedSearchMatches(state, params);
+  if (cached.regexError !== null) {
     return {
       matchCount: 0,
       activeMatch: 0,
       matchCapped: false,
-      regexError: "Invalid regular expression",
+      regexError: cached.regexError,
     };
   }
-  let cursor;
-  try {
-    cursor = sq.getCursor(state);
-  } catch (err) {
-    const detail = err && err.message ? String(err.message) : "Invalid regular expression";
-    return { matchCount: 0, activeMatch: 0, matchCapped: false, regexError: detail };
-  }
-
-  const selFrom = state.selection.main.from;
-  const selTo = state.selection.main.to;
-  let matchCount = 0;
-  let activeMatch = 0;
-
-  let next = cursor.next();
-  while (!next.done && matchCount < MAX_MATCH_COUNT_SCAN) {
-    matchCount += 1;
-    const { from, to } = next.value;
-    if (activeMatch === 0 && from === selFrom && to === selTo) {
-      activeMatch = matchCount;
-    }
-    next = cursor.next();
-  }
-  return { matchCount, activeMatch, matchCapped: !next.done, regexError: null };
+  const sel = state.selection.main;
+  const activeMatch = findMatchIndexBinarySearch(cached.starts, cached.ends, sel.from, sel.to);
+  return {
+    matchCount: cached.matchCount,
+    activeMatch,
+    matchCapped: cached.matchCapped,
+    regexError: null,
+  };
 }
 
 function isImeComposing(event) {
@@ -620,6 +654,7 @@ export {
   AUTO_CLOSE_CLOSERS,
   AUTO_CLOSE_PAIRS,
   BODY_SYNC_DEBOUNCE_MS,
+  CURSOR_MOVED_THROTTLE_MS,
   CURSOR_POS_EMIT_DEBOUNCE_MS,
   autoCloseAnnotation,
   buildAutoCloseBracketsExtension,
@@ -632,10 +667,12 @@ export {
   computeEditorStats,
   computeImeAutoCloseSpec,
   computeSearchStatus,
+  createCursorMovedThrottle,
   cssVarHighlightStyle,
   filteredDefaultKeymap,
   filteredHistoryKeymap,
   filteredSearchKeymap,
+  findMatchIndexBinarySearch,
   isImeComposing,
   isMacPlatform,
   isNativeInputTarget,

@@ -76,6 +76,7 @@ module TamaTsuzura.Client.State.Helpers
     , statusNoticeMessage
     , nextEditorViewModeForToggle
     , splitPreviewDebounceMs
+    , writingStatsDebounceMs
     , currentDocWritingGoal
     , syncWritingStatsCache
     , invalidateOutlineCache
@@ -144,7 +145,9 @@ import           TamaTsuzura.Client.Macro
     )
 import           TamaTsuzura.Client.Markdown
     ( LocatedMarkdownBlock(..)
+    , OutlineHeading
     , extractOutlineHeadings
+    , extractOutlineHeadingsFast
     , parseMarkdownLocated
     )
 import           TamaTsuzura.Client.OfflineSync
@@ -548,6 +551,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , goalInputError               = Nothing
     , cachedWritingStatsSource     = ""
     , cachedWritingStats           = emptyWritingStats
+    , writingStatsDebounceSeq      = state.writingStatsDebounceSeq + 1
     , canUndo                      = False
     , canRedo                      = False
     , metadataPanelOpen            = False
@@ -1379,6 +1383,10 @@ nextEditorViewModeForToggle False    FormatMarkdown  ModePreview = ModeEdit
 splitPreviewDebounceMs :: Int
 splitPreviewDebounceMs = 350
 
+-- | 目標文字数設定中に統計ポップオーバーが閉じている際の本文変更統計再計算デバウンス間隔 (ミリ秒)。
+writingStatsDebounceMs :: Int
+writingStatsDebounceMs = 450
+
 -- | 現在選択中の文書に設定されている目標文字数を取得する。
 currentDocWritingGoal :: ClientState -> Maybe Int
 currentDocWritingGoal state =
@@ -1452,19 +1460,28 @@ syncPreviewCache state
                 }
     | not previewStale && not outlineStale =
         state
+    | not previewStale && outlineStale =
+        let headings :: [OutlineHeading]
+            headings
+                | state.hasCachedPreview && state.cachedPreviewSource == rawBody =
+                    extractOutlineHeadings state.cachedPreviewBlocks
+                | otherwise =
+                    extractOutlineHeadingsFast rawBody
+        in  state
+                { hasCachedOutline      = True
+                , cachedOutlineSource   = rawBody
+                , cachedOutlineHeadings = headings
+                }
     | otherwise =
         let located :: [LocatedMarkdownBlock]
             located = parseMarkdownLocated rawBody
 
             withPreview :: ClientState
-            withPreview =
-                if previewStale
-                    then state
-                        { hasCachedPreview    = True
-                        , cachedPreviewSource = rawBody
-                        , cachedPreviewBlocks = located
-                        }
-                    else state
+            withPreview = state
+                { hasCachedPreview    = True
+                , cachedPreviewSource = rawBody
+                , cachedPreviewBlocks = located
+                }
         in  if outlineStale
                 then withPreview
                     { hasCachedOutline      = True
@@ -1707,6 +1724,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , goalInputError               = Nothing
     , cachedWritingStatsSource     = ""
     , cachedWritingStats           = emptyWritingStats
+    , writingStatsDebounceSeq      = state.writingStatsDebounceSeq + 1
     , canUndo                      = False
     , canRedo                      = False
     , metadataPanelOpen            = False
@@ -1880,6 +1898,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , goalInputError               = Nothing
     , cachedWritingStatsSource     = ""
     , cachedWritingStats           = emptyWritingStats
+    , writingStatsDebounceSeq      = state.writingStatsDebounceSeq + 1
     , canUndo                      = False
     , canRedo                      = False
     , metadataPanelOpen            = False
@@ -2188,6 +2207,8 @@ clearSelectedDocumentState s = clearDirtyFlags s
     , goalInputError           = Nothing
     , cachedWritingStatsSource = ""
     , cachedWritingStats       = emptyWritingStats
+    , previewDebounceSeq       = s.previewDebounceSeq + 1
+    , writingStatsDebounceSeq  = s.writingStatsDebounceSeq + 1
     }
 
 -- | 一覧取得・オフラインキャッシュ反映時に上書き消去すべきでないルーティング／ディープリンク由来エラーかを判定する。

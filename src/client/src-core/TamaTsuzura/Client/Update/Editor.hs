@@ -10,6 +10,7 @@ module TamaTsuzura.Client.Update.Editor
     , handleEditorEventReceived
     , handlePendingBodySynced
     , handleFlushSplitPreview
+    , handleFlushWritingStats
     , handleToggleSearchPanel
     , handleToggleReplaceRow
     , handleCloseSearchPanel
@@ -258,6 +259,7 @@ import           TamaTsuzura.Client.State.Helpers
     , nextEditorViewModeForToggle
     , currentDocWritingGoal
     , syncPreviewCache
+    , syncWritingStatsCache
     , canToggleOutlinePanel
     , canToggleZenMode
     , toggleZenModeState
@@ -692,11 +694,17 @@ handlePendingBodySynced dispatch env nextAction mPending = do
     when (shouldCloseOverflowMenus nextAction) $
         modify (\ s -> s { headerMenuOpen = False, toolbarMenuOpen = False, openDocRowMenuId = Nothing })
 
--- | 'FlushSplitPreview' アクションを処理する: 分割プレビューのデバウンス完了通知 (世代番号)
+-- | 'FlushSplitPreview' アクションを処理する: 分割プレビュー・編集モードアウトラインのデバウンス完了通知 (世代番号)
 handleFlushSplitPreview :: Int -> Effect () () ClientState ClientAction
 handleFlushSplitPreview seqNo = do
     st <- get
     when (st.previewDebounceSeq == seqNo) (modify syncPreviewCache)
+
+-- | 'FlushWritingStats' アクションを処理する: 非表示執筆統計のデバウンス完了通知 (世代番号)
+handleFlushWritingStats :: Int -> Effect () () ClientState ClientAction
+handleFlushWritingStats seqNo = do
+    st <- get
+    when (st.writingStatsDebounceSeq == seqNo) (modify syncWritingStatsCache)
 
 -- | 'ToggleSearchPanel' アクションを処理する: 検索/置換パネルの開閉 (置換欄同時展開フラグ)
 handleToggleSearchPanel :: ClientEnv -> Bool -> Effect () () ClientState ClientAction

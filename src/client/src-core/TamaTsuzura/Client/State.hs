@@ -1602,6 +1602,8 @@ data ClientState = ClientState
       -- ^ 'cachedWritingStats' の算出元となった本文スナップショット (同一本文での再計算を回避)
     , cachedWritingStats           :: !WritingStats
       -- ^ 遅延メモ化された詳細執筆統計 (ポップオーバー展開時または目標文字数設定時のみ更新)
+    , writingStatsDebounceSeq      :: !Int
+      -- ^ 非表示時の目標文字数向け執筆統計デバウンス世代番号 (古い遅延応答の破棄用)
     , canUndo                      :: !Bool
       -- ^ エディタで Undo 可能か
     , canRedo                      :: !Bool
@@ -1867,6 +1869,7 @@ initialClientStateWithBase initBasePath exts =
             , goalInputError               = Nothing
             , cachedWritingStatsSource     = ""
             , cachedWritingStats           = emptyWritingStats
+            , writingStatsDebounceSeq      = 0
             , canUndo                      = False
             , canRedo                      = False
             , metadataPanelOpen            = False

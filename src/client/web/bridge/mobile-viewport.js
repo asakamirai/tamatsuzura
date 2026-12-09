@@ -11,9 +11,10 @@ import {
   handleDocumentListLinkClick,
   handlePreviewAnchorClick,
   handlePreviewBlockClick,
-  handleVerticalPreviewWheel,
+  invalidatePreviewBlockCache,
   previewScrollSyncGuard,
   schedulePreviewToEditorScrollSync,
+  syncVerticalWheelListener,
   updateThemeColorMeta,
 } from "./layout-scroll.js";
 import {
@@ -205,7 +206,10 @@ function initMobileViewportAndFocusBridge() {
       window.visualViewport.addEventListener("resize", scheduleViewportSync);
       window.visualViewport.addEventListener("scroll", scheduleViewportSync);
     }
-    window.addEventListener("resize", scheduleViewportSync);
+    window.addEventListener("resize", () => {
+      invalidatePreviewBlockCache();
+      scheduleViewportSync();
+    });
     window.addEventListener("orientationchange", resetBaselinesAndSync);
     try {
       if (window.screen && window.screen.orientation && typeof window.screen.orientation.addEventListener === "function") {
@@ -268,7 +272,11 @@ function initMobileViewportAndFocusBridge() {
       }
     };
     document.addEventListener("wheel", onPreviewUserInteract, { passive: true });
-    document.addEventListener("wheel", handleVerticalPreviewWheel, { passive: false });
+    // Attach the non-passive wheel listener ONLY while vertical preview mode is active so
+    // horizontal scrolling across the app stays fully compositor-accelerated.
+    syncVerticalWheelListener(
+      Boolean(document.documentElement && document.documentElement.dataset.previewWriting === "vertical")
+    );
     document.addEventListener("touchstart", onPreviewUserInteract, { passive: true });
     document.addEventListener("pointerdown", onPreviewUserInteract, { passive: true });
 
@@ -447,7 +455,7 @@ function initMobileViewportAndFocusBridge() {
     };
 
     if (typeof MutationObserver === "function" && document.body) {
-      const modalObserver = new MutationObserver(() => {
+      const syncModalFocusState = () => {
         const backdrop = getTopModalBackdrop();
         const isOpen = Boolean(backdrop);
         if (isOpen && !wasModalOpen) {
@@ -471,8 +479,29 @@ function initMobileViewportAndFocusBridge() {
           }
           lastFocusedBeforeModal = null;
         }
-      });
-      modalObserver.observe(document.body, { childList: true, subtree: true });
+      };
+
+      const modalObserver = new MutationObserver(syncModalFocusState);
+      const attachToModalHost = () => {
+        const modalHost = document.querySelector(".tt-modals");
+        if (!modalHost) {
+          return false;
+        }
+        modalObserver.observe(modalHost, { childList: true, subtree: true });
+        syncModalFocusState();
+        return true;
+      };
+
+      if (!attachToModalHost()) {
+        // Scope to .tt-modals as soon as the Miso view mounts so editing/scrolling/preview DOM
+        // mutations never fire the modal MutationObserver.
+        const bootstrapObserver = new MutationObserver(() => {
+          if (attachToModalHost()) {
+            bootstrapObserver.disconnect();
+          }
+        });
+        bootstrapObserver.observe(document.body, { childList: true, subtree: true });
+      }
     }
 
     const NAV_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"]);

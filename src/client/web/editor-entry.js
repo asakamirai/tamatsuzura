@@ -42,6 +42,7 @@ import {
   AUTO_CLOSE_CLOSERS,
   AUTO_CLOSE_PAIRS,
   BODY_SYNC_DEBOUNCE_MS,
+  CURSOR_MOVED_THROTTLE_MS,
   autoCloseAnnotation,
   buildAutoCloseBracketsExtension,
   buildFoldingExt,
@@ -53,6 +54,7 @@ import {
   computeEditorStats,
   computeImeAutoCloseSpec,
   computeSearchStatus,
+  createCursorMovedThrottle,
   cssVarHighlightStyle,
   filteredDefaultKeymap,
   filteredHistoryKeymap,
@@ -88,6 +90,20 @@ class TamaTsuzuraEditorManager {
     this.cleanupEditContext = null;
     this.cursorEmitTimer = null;
     this.lastEmittedCursorKey = null;
+    this.lastEmittedCursorMovedKey = null;
+    this.lastEmittedSearchStatusKey = null;
+    this.cursorMovedThrottle = createCursorMovedThrottle({
+      throttleMs: CURSOR_MOVED_THROTTLE_MS,
+      onFlush: () => {
+        if (!this.view || this.isApplyingRemote) {
+          return;
+        }
+        this.emitCursorMovedIfChanged(this.view.state);
+        if (this.activeSearch) {
+          this.emitSearchStatus(this.view.state, false);
+        }
+      },
+    });
     this.hasUserPositionDirty = false;
     this.isRestoringPosition = false;
     this.pendingRestoreTarget = null;
@@ -197,6 +213,7 @@ class TamaTsuzuraEditorManager {
       clearTimeout(this.bodySyncTimer);
       this.bodySyncTimer = null;
     }
+    this.cursorMovedThrottle.cancel();
     this.hasPendingBodySync = false;
     this.pendingCompositionSync = false;
     if (!this.view) {
@@ -208,9 +225,10 @@ class TamaTsuzuraEditorManager {
       this.pendingSync = { ...this.pendingSync, body };
     }
     const stats = computeEditorStats(state);
+    this.lastEmittedCursorMovedKey = this.buildCursorMovedKey(stats);
     this.emitHistory(state);
     if (this.activeSearch) {
-      this.emitSearchStatus(state);
+      this.emitSearchStatus(state, true);
     }
     return JSON.stringify({
       body,
@@ -230,11 +248,13 @@ class TamaTsuzuraEditorManager {
   }
 
   emitBodyFromState(state) {
+    this.cursorMovedThrottle.cancel();
     const body = state.doc.toString();
     if (this.pendingSync && this.pendingSync.docId === this.currentDocId) {
       this.pendingSync = { ...this.pendingSync, body };
     }
     const stats = computeEditorStats(state);
+    this.lastEmittedCursorMovedKey = this.buildCursorMovedKey(stats);
     this.emit({
       type: "bodyChanged",
       body,
@@ -244,8 +264,35 @@ class TamaTsuzuraEditorManager {
     });
     this.emitHistory(state);
     if (this.activeSearch) {
-      this.emitSearchStatus(state);
+      this.emitSearchStatus(state, true);
     }
+  }
+
+  buildCursorMovedKey(stats) {
+    return (
+      `${this.currentDocId || ""}:${stats.lineCount}:${stats.charCount}:` +
+      `${stats.cursorLine}:${stats.cursorCol}:${stats.selectionStart}:${stats.selectionEnd}:` +
+      `${stats.codePointCount}:${stats.selectedCodePoints}:${stats.selectionCount}`
+    );
+  }
+
+  flushPendingCursorMoved() {
+    if (this.cursorMovedThrottle.hasPending() && !this.isApplyingRemote && this.view) {
+      this.cursorMovedThrottle.flush();
+    }
+  }
+
+  emitCursorMovedIfChanged(state, force = false) {
+    const stats = computeEditorStats(state);
+    const key = this.buildCursorMovedKey(stats);
+    if (!force && key === this.lastEmittedCursorMovedKey) {
+      return;
+    }
+    this.lastEmittedCursorMovedKey = key;
+    this.emit({
+      type: "cursorMoved",
+      stats,
+    });
   }
 
   attachEditContextCompositionListener() {
@@ -504,8 +551,13 @@ class TamaTsuzuraEditorManager {
     });
   }
 
-  emitSearchStatus(state) {
+  emitSearchStatus(state, force = true) {
     const status = computeSearchStatus(state, this.activeSearch);
+    const key = `${status.matchCount}:${status.activeMatch}:${status.matchCapped ? 1 : 0}:${status.regexError || ""}`;
+    if (!force && key === this.lastEmittedSearchStatusKey) {
+      return;
+    }
+    this.lastEmittedSearchStatusKey = key;
     this.emit({
       type: "searchStatus",
       matchCount: status.matchCount,
@@ -722,15 +774,8 @@ class TamaTsuzuraEditorManager {
       } else if (update.selectionSet) {
         self.cancelPendingRestore();
         self.hasUserPositionDirty = true;
-        const stats = computeEditorStats(update.state);
-        self.emit({
-          type: "cursorMoved",
-          stats,
-        });
+        self.cursorMovedThrottle.trigger();
         self.scheduleCursorPositionEmit();
-        if (self.activeSearch) {
-          self.emitSearchStatus(update.state);
-        }
       }
       if (
         shouldTriggerTypewriterScroll({
@@ -810,6 +855,7 @@ class TamaTsuzuraEditorManager {
         self.resetImeAutoCloseState({ flushMacroFallback: true });
         if (!self.isApplyingRemote) {
           self.flushPendingBodySync();
+          self.flushPendingCursorMoved();
           if (self.hasUserPositionDirty) {
             self.emitLiveCursorPosition(false);
           }
@@ -982,13 +1028,13 @@ class TamaTsuzuraEditorManager {
       this.applyRestoredScrollAndFocus(initial);
     }
 
+    this.cursorMovedThrottle.reset();
+    this.lastEmittedCursorMovedKey = null;
+    this.lastEmittedSearchStatusKey = null;
     if (this.activeSearch) {
       this.applySearchState(this.activeSearch);
     }
-    this.emit({
-      type: "cursorMoved",
-      stats: computeEditorStats(this.view.state),
-    });
+    this.emitCursorMovedIfChanged(this.view.state, true);
     this.emitHistory(this.view.state);
 
     if (this.pendingFocus) {
@@ -1032,6 +1078,9 @@ class TamaTsuzuraEditorManager {
     }
     this.clearBodySyncTimer();
     this.clearCursorEmitTimer();
+    this.cursorMovedThrottle.reset();
+    this.lastEmittedCursorMovedKey = null;
+    this.lastEmittedSearchStatusKey = null;
     this.cancelPendingRestore();
     this.cancelPendingFocusRetry();
     this.cancelPendingTypewriter();
@@ -1052,6 +1101,9 @@ class TamaTsuzuraEditorManager {
     // logout, and account switching never resurrect deleted records or leak across users.
     this.clearBodySyncTimer();
     this.clearCursorEmitTimer();
+    this.cursorMovedThrottle.reset();
+    this.lastEmittedCursorMovedKey = null;
+    this.lastEmittedSearchStatusKey = null;
     this.cancelPendingRestore();
     this.cancelPendingFocusRetry();
     this.cancelPendingTypewriter();
@@ -1205,13 +1257,13 @@ class TamaTsuzuraEditorManager {
       }
       this.attachEditContextCompositionListener();
       this.applyRestoredScrollAndFocus(payload);
+      this.cursorMovedThrottle.reset();
+      this.lastEmittedCursorMovedKey = null;
+      this.lastEmittedSearchStatusKey = null;
       if (this.activeSearch) {
         this.applySearchState(this.activeSearch);
       }
-      this.emit({
-        type: "cursorMoved",
-        stats: computeEditorStats(this.view.state),
-      });
+      this.emitCursorMovedIfChanged(this.view.state, true);
       this.emitHistory(this.view.state);
       return;
     }
@@ -1291,19 +1343,17 @@ class TamaTsuzuraEditorManager {
         this.isApplyingRemote = false;
       }
       if (shouldReplaceBody || hasExplicitSelection) {
-        this.emit({
-          type: "cursorMoved",
-          stats: computeEditorStats(this.view.state),
-        });
+        this.cursorMovedThrottle.cancel();
+        this.emitCursorMovedIfChanged(this.view.state, true);
         if (hasExplicitSelection) {
           this.hasUserPositionDirty = true;
           this.scheduleCursorPositionEmit();
         }
         if (shouldReplaceBody) {
           this.emitHistory(this.view.state);
-          if (this.activeSearch) {
-            this.emitSearchStatus(this.view.state);
-          }
+        }
+        if (this.activeSearch) {
+          this.emitSearchStatus(this.view.state, true);
         }
       }
     }

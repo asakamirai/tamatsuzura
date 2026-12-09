@@ -397,6 +397,7 @@ import           TamaTsuzura.Client.State.Helpers
     , resolveDocumentViewMode
     , mergeLoadedDocViewModes
     , splitPreviewDebounceMs
+    , writingStatsDebounceMs
     , currentDocWritingGoal
     , syncWritingStatsCache
     , syncPreviewCache
@@ -444,10 +445,12 @@ updateClient env action = do
                     let nextGoalTxt :: Text
                         nextGoalTxt = maybe "" (Txt.pack . show) (currentDocWritingGoal s)
                     in  s
-                            { previewRenderLimit = defaultPreviewRenderLimit
-                            , statsPopoverOpen   = False
-                            , goalInput          = nextGoalTxt
-                            , goalInputError     = Nothing
+                            { previewRenderLimit      = defaultPreviewRenderLimit
+                            , previewDebounceSeq      = s.previewDebounceSeq + 1
+                            , writingStatsDebounceSeq = s.writingStatsDebounceSeq + 1
+                            , statsPopoverOpen        = False
+                            , goalInput               = nextGoalTxt
+                            , goalInputError          = Nothing
                             }
             when ( ( not (isEditorPaneVisible stAfterDocCheck)
                         || hasBlockingModalOpen stAfterDocCheck
@@ -480,7 +483,7 @@ updateClient env action = do
             stAfter <- get
             case action of
                 EditorEventReceived EvtBodyChanged{}
-                    | stAfter.editorViewMode == ModeSplit
+                    | (stAfter.editorViewMode == ModeSplit || stAfter.outlinePanelOpen)
                         && stAfter.draft.format == FormatMarkdown
                         && isJust stAfter.selectedDocument -> do
                         let nextSeq :: Int
@@ -491,7 +494,19 @@ updateClient env action = do
                             pure (FlushSplitPreview nextSeq)
                 _ ->
                     when (mayAffectPreview action) (modify syncPreviewCache)
-            when (mayAffectWritingStats action) (modify syncWritingStatsCache)
+            case action of
+                EditorEventReceived EvtBodyChanged{}
+                    | not stAfter.statsPopoverOpen
+                        && isJust (currentDocWritingGoal stAfter)
+                        && isJust stAfter.selectedDocument -> do
+                        let nextStatsSeq :: Int
+                            nextStatsSeq = stAfter.writingStatsDebounceSeq + 1
+                        modify (\ s -> s { writingStatsDebounceSeq = nextStatsSeq })
+                        io $ do
+                            env.delayMs writingStatsDebounceMs
+                            pure (FlushWritingStats nextStatsSeq)
+                _ ->
+                    when (mayAffectWritingStats action) (modify syncWritingStatsCache)
     stFinal0 <- get
     when (stFinal0.zenModeActive && not (canToggleZenMode stFinal0)) $
         modify (\ s -> s { zenModeActive = False })
@@ -820,6 +835,8 @@ updateClientCore env action = case action of
         UpdateEditor.handlePendingBodySynced dispatch env a1 a2
     FlushSplitPreview a1 ->
         UpdateEditor.handleFlushSplitPreview a1
+    FlushWritingStats a1 ->
+        UpdateEditor.handleFlushWritingStats a1
     ToggleSearchPanel a1 ->
         UpdateEditor.handleToggleSearchPanel env a1
     ToggleReplaceRow ->

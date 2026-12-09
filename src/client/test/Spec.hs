@@ -554,6 +554,7 @@ import           TamaTsuzura.Client.Markdown
     , activeOutlineHeadingIndex
     , escapeHtmlText
     , extractOutlineHeadings
+    , extractOutlineHeadingsFast
     , hasHeadingAnchorInBlocks
     , inlinesPlainText
     , mkSafeUrl
@@ -22696,6 +22697,130 @@ spec = do
             -- When selected child is hidden under collapsed parent, FolderSelectAll falls back to tabindex="0"
             htmlTreeCollapsed `shouldNotSatisfy` Txt.isInfixOf "data-folder-path=\"work/sub\""
             htmlTreeCollapsed `shouldSatisfy` Txt.isInfixOf "class=\"tt-folder-tree-btn\" tabindex=\"0\""
+
+    describe "M64 Phase 1: Lightweight outline scan, ModeEdit outline debounce, and deferred hidden writing stats" $ do
+        it "extractOutlineHeadingsFast matches extractOutlineHeadings . parseMarkdownLocated on edge cases" $ do
+            let trickyMd :: Text
+                trickyMd = Txt.unlines
+                    [ "# 見出しA"
+                    , ""
+                    , "> # 見出しA"
+                    , "> > ## ネスト引用"
+                    , ""
+                    , "# 見出しA"
+                    , "```markdown"
+                    , "# フェンス内は無視"
+                    , "```"
+                    , "- リスト項目"
+                    , "  ```"
+                    , "  # リスト内フェンスも無視"
+                    , "  ```"
+                    , "<!--"
+                    , "# コメント内も無視"
+                    , "--> # 閉じ行後続見出し"
+                    , "| col1 | col2 |"
+                    , "| --- | --- |"
+                    , "| # 表セル | val |"
+                    , "## **太字** と ｜漢字《かんじ》"
+                    , "<!-- 未閉鎖コメント"
+                    , "### 未閉鎖後の見出し"
+                    ]
+            extractOutlineHeadingsFast trickyMd
+                `shouldBe` extractOutlineHeadings (parseMarkdownLocated trickyMd)
+
+        it "extractOutlineHeadingsFast matches extractOutlineHeadings . parseMarkdownLocated for arbitrary Markdown (QuickCheck)" $
+            let lineGen :: Gen Text
+                lineGen = elements
+                    [ ""
+                    , "# 見出し"
+                    , "## 見出し"
+                    , "### **強調** 見出し"
+                    , "> # 引用見出し"
+                    , "> > ## 深い引用"
+                    , "```"
+                    , "~~~"
+                    , "  ```"
+                    , "- リスト項目"
+                    , "1. 番号リスト"
+                    , "  継続テキスト"
+                    , "| a | b |"
+                    , "| --- | --- |"
+                    , "<!-- コメント -->"
+                    , "<!--"
+                    , "--> # 後続"
+                    , "---"
+                    , "通常段落テキスト"
+                    ]
+            in  property $ forAll (resize 25 (listOf lineGen)) $ \ ls ->
+                let docTxt :: Text
+                    docTxt = Txt.intercalate "\n" ls
+                in  extractOutlineHeadingsFast docTxt == extractOutlineHeadings (parseMarkdownLocated docTxt)
+
+        it "debounces ModeEdit outline updates via FlushSplitPreview without populating preview AST, and debounces hidden writing stats via FlushWritingStats" $ do
+            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Left "unexpected"))
+            authBase <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-m64-p1" "M64 Phase 1"
+            let stOpen :: ClientState
+                stOpen = (applyDocumentCreated jaMessages (Right doc) authBase)
+                    { editorViewMode   = ModeEdit
+                    , outlinePanelOpen = True
+                    , writingGoals     = Map.singleton doc.id 100
+                    , statsPopoverOpen = False
+                    }
+                stSynced0 :: ClientState
+                stSynced0 = stOpen
+                    { hasCachedPreview         = False
+                    , cachedPreviewBlocks      = []
+                    , hasCachedOutline         = True
+                    , cachedOutlineSource      = toText doc.body
+                    , cachedOutlineHeadings    = extractOutlineHeadingsFast (toText doc.body)
+                    , cachedWritingStatsSource = toText doc.body
+                    , cachedWritingStats       = computeWritingStats (toText doc.body)
+                    }
+                newBody :: Text
+                newBody = "# 新章1\n\n長い本文段落\n\n## 新節2"
+                evt :: ClientAction
+                evt = EditorEventReceived (EvtBodyChanged newBody (computeTextStats newBody) (Just (toText doc.id)) (Just stSynced0.editorSyncVersion))
+
+            -- 1. Single EvtBodyChanged in ModeEdit with outline open & hidden writing goal:
+            --    must NOT synchronously recompute outline or writing stats, and must emit both Flush actions.
+            (stAfterStep, emitted) <- runUpdateStep env evt stSynced0
+            stAfterStep.hasCachedPreview `shouldBe` False
+            stAfterStep.cachedOutlineSource `shouldBe` toText doc.body
+            stAfterStep.cachedWritingStatsSource `shouldBe` toText doc.body
+            emitted `shouldContain` [FlushSplitPreview stAfterStep.previewDebounceSeq]
+            emitted `shouldContain` [FlushWritingStats stAfterStep.writingStatsDebounceSeq]
+
+            -- 2. Stale sequence numbers are ignored
+            (stAfterStale, _) <- runUpdateStep env (FlushSplitPreview (stAfterStep.previewDebounceSeq - 1)) stAfterStep
+            stAfterStale.cachedOutlineSource `shouldBe` toText doc.body
+            (stAfterStaleStats, _) <- runUpdateStep env (FlushWritingStats (stAfterStep.writingStatsDebounceSeq - 1)) stAfterStale
+            stAfterStaleStats.cachedWritingStatsSource `shouldBe` toText doc.body
+
+            -- 3. Matching FlushSplitPreview updates outline via fast scanner without populating preview AST
+            (stFlushedOutline, _) <- runUpdateStep env (FlushSplitPreview stAfterStep.previewDebounceSeq) stAfterStep
+            stFlushedOutline.hasCachedPreview `shouldBe` False
+            stFlushedOutline.cachedPreviewBlocks `shouldBe` []
+            stFlushedOutline.hasCachedOutline `shouldBe` True
+            stFlushedOutline.cachedOutlineSource `shouldBe` newBody
+            stFlushedOutline.cachedOutlineHeadings `shouldBe` extractOutlineHeadingsFast newBody
+
+            -- 4. Matching FlushWritingStats updates cachedWritingStats
+            (stFlushedStats, _) <- runUpdateStep env (FlushWritingStats stAfterStep.writingStatsDebounceSeq) stFlushedOutline
+            stFlushedStats.cachedWritingStatsSource `shouldBe` newBody
+            stFlushedStats.cachedWritingStats `shouldBe` computeWritingStats newBody
+
+            -- 5. Opening stats popover before debounce fires computes stats synchronously
+            let body2 :: Text
+                body2 = "# すぐ開く\n本文テスト"
+                evt2 :: ClientAction
+                evt2 = EditorEventReceived (EvtBodyChanged body2 (computeTextStats body2) (Just (toText doc.id)) (Just stFlushedStats.editorSyncVersion))
+            (stPending2, _) <- runUpdateStep env evt2 stFlushedStats
+            stPending2.cachedWritingStatsSource `shouldBe` newBody
+            (stOpenedPopover, _) <- runUpdateStep env ToggleStatsPopover stPending2
+            stOpenedPopover.statsPopoverOpen `shouldBe` True
+            stOpenedPopover.cachedWritingStatsSource `shouldBe` body2
+            stOpenedPopover.cachedWritingStats `shouldBe` computeWritingStats body2
 
 recordingTransport ::
        IORef (Maybe HttpRequest)
