@@ -227,10 +227,10 @@
 }
 
 :root[data-layout-density="compact"] .tt-macro-rec-stop-btn {
-  min-height: 22px;
-  min-width: auto;
-  padding: 0.06rem 0.35rem;
-  font-size: 0.7rem;
+  min-height: 24px;
+  min-width: 24px;
+  padding: 0.08rem 0.4rem;
+  font-size: 0.72rem;
 }
 
 :root[data-layout-density="compact"] .tt-macro-error {
@@ -304,10 +304,10 @@
   }
 
   :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-macro-rec-stop-btn {
-    min-height: 22px;
-    min-width: auto;
-    padding: 0.06rem 0.35rem;
-    font-size: 0.7rem;
+    min-height: 24px;
+    min-width: 24px;
+    padding: 0.08rem 0.4rem;
+    font-size: 0.72rem;
   }
 
   :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-macro-error {
@@ -510,12 +510,12 @@
 /* Unified keyboard focus ring across core interactive controls */
 .tt-btn:focus-visible,
 .tt-seg-btn:focus-visible {
-  outline: 2px solid var(--tt-primary-text);
+  outline: 2px solid var(--tt-focus-ring);
   outline-offset: 2px;
 }
 
 .tt-mode-btn:focus-visible {
-  outline: 2px solid var(--tt-primary-text);
+  outline: 2px solid var(--tt-focus-ring);
   outline-offset: -2px;
 }
 
@@ -530,15 +530,17 @@
 }
 
 .tt-command-palette-item:focus-visible {
-  outline: 2px solid var(--tt-primary-text);
+  outline: 2px solid var(--tt-focus-ring);
   outline-offset: -2px;
 }
 
 @media print {
   :root,
-  :root[data-theme="dark"],
-  :root:not([data-theme="light"]) {
+  :root[data-theme],
+  :root:not([data-theme]) {
     color-scheme: light !important;
+    --tt-on-light: initial;
+    --tt-on-dark: ;
     --tt-bg: #ffffff;
     --tt-surface: #ffffff;
     --tt-surface-subtle: #f8fafc;
@@ -832,7 +834,7 @@
 }
 
 .tt-stats-trigger-btn:focus-visible {
-  outline: 2px solid var(--tt-primary-text);
+  outline: 2px solid var(--tt-focus-ring);
   outline-offset: 1px;
 }
 

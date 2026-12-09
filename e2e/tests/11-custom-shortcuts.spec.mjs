@@ -240,10 +240,12 @@ test.describe('MT-45: Customizable Keyboard Shortcuts & Extension Bindings (M31)
         '斜体 (Ctrl+Shift+B)'
       );
 
-      // Re-open via header button (recovery path when Ctrl+/ is disabled) and reset all
+      // Re-open via header button (recovery path when Ctrl+/ is disabled) and reset all (confirming inline prompt)
       await headerHelpBtn.click();
       await expect(modal).toBeVisible();
       await modal.locator('.tt-shortcuts-reset-all').click();
+      await expect(modal.locator('.tt-shortcuts-reset-all-confirm')).toBeVisible();
+      await modal.locator('.tt-shortcuts-reset-all-confirm-btn').click();
       await expect(modal.locator('.tt-shortcuts-reset-all')).toHaveCount(0);
       await modal.locator('[data-modal-close="true"]').click();
       await expect(modal).toBeHidden();

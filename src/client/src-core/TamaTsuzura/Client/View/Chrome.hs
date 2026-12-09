@@ -92,10 +92,14 @@ import           TamaTsuzura.Common.Text         (ToText(..))
 -- | 未認証時のログイン／新規アカウント登録画面を描画する。
 viewAuthScreen :: UiMessages -> Bool -> AuthFormState -> View () () ClientState ClientAction
 viewAuthScreen msgs allowReg form =
-    H.main_ [ HP.class_ "tt-auth-shell" ]
+    H.main_ [ HP.id_ "tt-main-content", textProp "tabindex" "-1", HP.class_ "tt-auth-shell" ]
         [ H.section_ [ HP.class_ "tt-auth-card", HP.aria_ "label" (ms headingText) ]
             [ if allowReg
-                then H.div_ [ HP.class_ "tt-segmented", HP.role_ "tablist" ]
+                then H.div_
+                    [ HP.class_ "tt-segmented"
+                    , HP.role_ "tablist"
+                    , HP.aria_ "label" (ms msgs.editorToolsUi.tablistAuthModeAria)
+                    ]
                     [ modeTab AuthModeLogin    msgs.authTabLogin
                     , modeTab AuthModeRegister msgs.authTabRegister
                     ]
@@ -185,6 +189,7 @@ viewAuthScreen msgs allowReg form =
                   , HP.class_ (ms btnClass)
                   , HP.role_ "tab"
                   , HP.aria_ "selected" (if isActive then "true" else "false")
+                  , textProp "tabindex" (if isActive then "0" else "-1")
                   , HE.onClick (SwitchAuthMode target)
                   ] <> disabledAttr form.isSubmitting
                 )

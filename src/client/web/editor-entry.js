@@ -606,11 +606,13 @@ class TamaTsuzuraEditorManager {
         outline: "1px solid var(--tt-cm-search-border, #d97706)",
       },
       ".cm-searchMatch.cm-searchMatch-selected": {
-        backgroundColor: "#f59e0b",
-        color: "#ffffff",
+        backgroundColor: "var(--tt-cm-search-selected-bg, #f59e0b)",
+        color: "var(--tt-cm-search-selected-text, #111827)",
+        outline: "1px solid var(--tt-cm-search-selected-border, #b45309)",
       },
       "&.cm-focused": {
-        outline: "none",
+        outline: "2px solid var(--tt-focus-ring, #1f5f99)",
+        outlineOffset: "-2px",
       },
     });
 

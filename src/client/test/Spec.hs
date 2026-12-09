@@ -22541,6 +22541,162 @@ spec = do
             sEmptyProbed.networkStatus `shouldBe` NetworkOnline
             sEmptyProbed.syncRetryAttempt `shouldBe` 0
 
+    describe "M63 Phase 3: Accessibility landmarks, skip link, roving tabindex, and ARIA wiring" $ do
+        it "renders skip-to-main-content link and #tt-main-content landmark across AuthChecking, Unauthenticated, and Authenticated views" $ do
+            let renderHtml :: ClientState -> Text
+                renderHtml st =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st (viewClient jaMessages st)))
+
+                stChecking :: ClientState
+                stChecking = (initialClientState bundledExtensions)
+                    { authState = AuthChecking
+                    }
+
+                stUnauth :: ClientState
+                stUnauth = (initialClientState bundledExtensions)
+                    { authState = AuthUnauthenticated emptyAuthFormState
+                    }
+            stAuth <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-m63-a11y" "A11yテスト"
+            let stWithDoc :: ClientState
+                stWithDoc = stAuth
+                    { documentSummaries = [toDocumentSummary doc]
+                    , totalDocuments    = 1
+                    , selectedDocument  = Just doc
+                    , draft             = draftFromDocument doc
+                    , editorViewMode    = ModeSplit
+                    }
+
+                htmlChecking :: Text
+                htmlChecking = renderHtml stChecking
+
+                htmlUnauth :: Text
+                htmlUnauth = renderHtml stUnauth
+
+                htmlAuth :: Text
+                htmlAuth = renderHtml stWithDoc
+
+            forM_ [htmlChecking, htmlUnauth, htmlAuth] $ \ html -> do
+                html `shouldSatisfy` Txt.isInfixOf "class=\"tt-skip-link\""
+                html `shouldSatisfy` Txt.isInfixOf "href=\"#tt-main-content\""
+                html `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.skipToMainContent
+                html `shouldSatisfy` Txt.isInfixOf "id=\"tt-main-content\""
+                html `shouldSatisfy` Txt.isInfixOf "tabindex=\"-1\""
+
+            -- Auth screen tablist aria-label & roving tabindex
+            htmlUnauth `shouldSatisfy` Txt.isInfixOf ("aria-label=\"" <> jaMessages.editorToolsUi.tablistAuthModeAria <> "\"")
+            htmlUnauth `shouldSatisfy` Txt.isInfixOf "aria-selected=\"true\" tabindex=\"0\""
+            htmlUnauth `shouldSatisfy` Txt.isInfixOf "aria-selected=\"false\" tabindex=\"-1\""
+
+            -- Authenticated sidebar status tabs, tabpanel pairing, and editor mode tabs
+            htmlAuth `shouldSatisfy` Txt.isInfixOf "id=\"tt-doc-sidebar\" tabindex=\"-1\""
+            htmlAuth `shouldSatisfy` Txt.isInfixOf ("aria-label=\"" <> jaMessages.editorToolsUi.tablistStatusAria <> "\"")
+            htmlAuth `shouldSatisfy` Txt.isInfixOf "aria-controls=\"tt-doc-list-panel\""
+            htmlAuth `shouldSatisfy` Txt.isInfixOf "id=\"tt-doc-list-panel\" role=\"tabpanel\""
+            htmlAuth `shouldSatisfy` Txt.isInfixOf ("aria-label=\"" <> jaMessages.editorToolsUi.tablistEditorModeAria <> "\"")
+
+            -- Empty & loading document list states also render #tt-doc-list-panel tabpanel
+            let htmlEmpty :: Text
+                htmlEmpty = renderHtml (stAuth { documentSummaries = [], totalDocuments = 0, isLoadingDocuments = False })
+                htmlLoading :: Text
+                htmlLoading = renderHtml (stAuth { documentSummaries = [], totalDocuments = 0, isLoadingDocuments = True })
+            htmlEmpty `shouldSatisfy` Txt.isInfixOf "id=\"tt-doc-list-panel\" role=\"tabpanel\""
+            htmlLoading `shouldSatisfy` Txt.isInfixOf "id=\"tt-doc-list-panel\" role=\"tabpanel\""
+
+        it "renders roving tabindex and aria-label on revision detail tabs, command palette tabs, and folder tree with collapsed fallback" $ do
+            stAuth <- mkAuthenticatedState
+            doc <- mkSampleDocument "doc-m63-a11y-2" "A11yツリー"
+            fpWork <- expectRight (mkFolderPath "work")
+            fpSub <- expectRight (mkFolderPath "work/sub")
+            revId <- expectRight (mkRevisionId "rev-m63-a11y-1")
+            revHash <- expectRight (mkContentHash (Txt.replicate 64 "a"))
+            let renderHtml :: ClientState -> Text
+                renderHtml st =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st (viewClient jaMessages st)))
+
+                folderResp :: FolderListResponse
+                folderResp = FolderListResponse
+                    { folders      = [fpWork, fpSub]
+                    , folderCounts =
+                        [ FolderCountEntry fpWork 1
+                        , FolderCountEntry fpSub 1
+                        ]
+                    , totalCount   = 2
+                    , rootCount    = 0
+                    }
+
+                revDetail :: RevisionDetail
+                revDetail = RevisionDetail
+                    { id               = revId
+                    , documentId       = doc.id
+                    , revision         = doc.revision
+                    , parentRevisionId = Nothing
+                    , title            = doc.title
+                    , body             = doc.body
+                    , format           = doc.format
+                    , diff             = emptyUnifiedDiff
+                    , contentHash      = revHash
+                    , createdAt        = sampleUtcTime
+                    }
+
+                -- Revision panel open -> revision detail tablist
+                stRev :: ClientState
+                stRev = stAuth
+                    { selectedDocument = Just doc
+                    , draft            = draftFromDocument doc
+                    , revisionHistory  = emptyRevisionHistoryState
+                        { isHistoryOpen    = True
+                        , documentId       = Just doc.id
+                        , revisions        = [toRevisionSummary revDetail]
+                        , totalRevisions   = 1
+                        , selectedRevision = Just doc.revision
+                        , revisionDetail   = Just revDetail
+                        , activeTab        = RevTabDiff
+                        }
+                    }
+                htmlRev :: Text
+                htmlRev = renderHtml stRev
+
+                -- Command palette open -> palette tabs roving tabindex
+                stPal :: ClientState
+                stPal = stAuth
+                    { commandPaletteOpen = True
+                    , paletteMode        = PaletteModeCommands
+                    }
+                htmlPal :: Text
+                htmlPal = renderHtml stPal
+
+                -- Folder tree with visible selected child vs collapsed parent fallback
+                stTreeVisible :: ClientState
+                stTreeVisible = stAuth
+                    { folderCountsResponse        = folderResp
+                    , filterState                 = defaultFilterState { folderSelection = FolderSelectPath fpSub }
+                    , listFiltersExpandedOverride = Just True
+                    }
+                htmlTreeVisible :: Text
+                htmlTreeVisible = renderHtml stTreeVisible
+
+                stTreeCollapsed :: ClientState
+                stTreeCollapsed = stTreeVisible
+                    { collapsedFolders = Set.singleton fpWork
+                    }
+                htmlTreeCollapsed :: Text
+                htmlTreeCollapsed = renderHtml stTreeCollapsed
+
+            htmlRev `shouldSatisfy` Txt.isInfixOf ("aria-label=\"" <> jaMessages.editorToolsUi.tablistRevisionDetailAria <> "\"")
+            htmlRev `shouldSatisfy` Txt.isInfixOf "aria-selected=\"true\" tabindex=\"0\""
+            htmlRev `shouldSatisfy` Txt.isInfixOf "aria-selected=\"false\" tabindex=\"-1\""
+
+            htmlPal `shouldSatisfy` Txt.isInfixOf "aria-selected=\"false\" tabindex=\"-1\" class=\"tt-palette-tab\""
+            htmlPal `shouldSatisfy` Txt.isInfixOf "aria-selected=\"true\" tabindex=\"0\" class=\"tt-palette-tab tt-palette-tab-active\""
+
+            -- Folder toggle button is excluded from Tab order (-1) while selected child owns tabindex="0"
+            htmlTreeVisible `shouldSatisfy` Txt.isInfixOf "class=\"tt-folder-tree-toggle\" tabindex=\"-1\""
+            htmlTreeVisible `shouldSatisfy` Txt.isInfixOf "class=\"tt-folder-tree-btn tt-folder-tree-btn-active\" tabindex=\"0\""
+            -- When selected child is hidden under collapsed parent, FolderSelectAll falls back to tabindex="0"
+            htmlTreeCollapsed `shouldNotSatisfy` Txt.isInfixOf "data-folder-path=\"work/sub\""
+            htmlTreeCollapsed `shouldSatisfy` Txt.isInfixOf "class=\"tt-folder-tree-btn\" tabindex=\"0\""
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse

@@ -59,7 +59,12 @@ import           TamaTsuzura.Client.View.Modals (viewModals)
 viewClient :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewClient msgs state =
     H.div_ [ HP.class_ (ms appClass) ]
-        [ viewHeader msgs state
+        [ H.a_
+            [ HP.href_ "#tt-main-content"
+            , HP.class_ "tt-skip-link"
+            ]
+            [ text (ms msgs.editorToolsUi.skipToMainContent) ]
+        , viewHeader msgs state
         , if state.displaySettingsOpen
             then viewDisplaySettingsBar msgs state
             else H.div_ [ HP.class_ "tt-slot-empty" ] []
@@ -99,7 +104,7 @@ viewClient msgs state =
 viewMainBody :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewMainBody msgs state = case state.authState of
     AuthChecking ->
-        H.main_ [ HP.class_ "tt-auth-shell" ]
+        H.main_ [ HP.id_ "tt-main-content", textProp "tabindex" "-1", HP.class_ "tt-auth-shell" ]
             [ H.div_ [ HP.class_ "tt-auth-card tt-auth-checking", HP.role_ "status" ]
                 [ H.p_ [] [ text (ms msgs.authCheckingMessage) ] ]
             ]

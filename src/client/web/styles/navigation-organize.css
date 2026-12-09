@@ -51,11 +51,11 @@
   background: var(--tt-surface);
   color: var(--tt-primary-text);
   border-color: var(--tt-border);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  box-shadow: var(--tt-palette-tab-shadow);
 }
 
 .tt-palette-tab:focus-visible {
-  outline: 2px solid var(--tt-primary-text);
+  outline: 2px solid var(--tt-focus-ring);
   outline-offset: -2px;
 }
 
@@ -172,16 +172,6 @@
 .tt-editor-empty .tt-modal-actions {
   flex-wrap: wrap;
   justify-content: center;
-}
-
-:root[data-theme="dark"] .tt-palette-tab-active {
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .tt-palette-tab-active {
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
-  }
 }
 
 /* Narrow / touch Standard mode preserves >= 44px touch targets */
@@ -376,7 +366,7 @@
 }
 
 .tt-folder-tree-toggle:focus-visible {
-  outline: 2px solid var(--tt-primary-text);
+  outline: 2px solid var(--tt-focus-ring);
   outline-offset: -2px;
 }
 
@@ -412,7 +402,7 @@
 }
 
 .tt-folder-tree-btn:focus-visible {
-  outline: 2px solid var(--tt-primary-text);
+  outline: 2px solid var(--tt-focus-ring);
   outline-offset: -2px;
 }
 
@@ -543,7 +533,7 @@
 }
 
 .tt-doc-icon-btn:focus-visible {
-  outline: 2px solid var(--tt-primary-text);
+  outline: 2px solid var(--tt-focus-ring);
   outline-offset: -2px;
 }
 
@@ -588,7 +578,7 @@
   border: 1px solid var(--tt-border);
   border-radius: 8px;
   background: var(--tt-surface);
-  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.18);
+  box-shadow: var(--tt-doc-row-menu-shadow);
   display: flex;
   flex-direction: column;
   gap: 0.18rem;
@@ -621,7 +611,7 @@
 }
 
 .tt-doc-row-menu-item:focus-visible {
-  outline: 2px solid var(--tt-primary-text);
+  outline: 2px solid var(--tt-focus-ring);
   outline-offset: -2px;
 }
 
@@ -632,16 +622,6 @@
 .tt-doc-row-menu-item .tt-icon svg {
   width: 0.95rem;
   height: 0.95rem;
-}
-
-:root[data-theme="dark"] .tt-doc-row-menu-panel {
-  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.48);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .tt-doc-row-menu-panel {
-    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.48);
-  }
 }
 
 @media (forced-colors: active) {
@@ -897,15 +877,15 @@
 }
 
 :root[data-layout-density="compact"] .tt-sidebar .tt-folder-tree-toggle {
-  width: 22px;
-  min-width: 22px;
+  width: 24px;
+  min-width: 24px;
   min-height: 26px;
   font-size: 0.72rem;
 }
 
 :root[data-layout-density="compact"] .tt-sidebar .tt-folder-tree-spacer {
-  width: 22px;
-  min-width: 22px;
+  width: 24px;
+  min-width: 24px;
 }
 
 :root[data-layout-density="compact"] .tt-sidebar .tt-folder-tree-btn {
@@ -979,15 +959,15 @@
   }
 
   :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-sidebar .tt-folder-tree-toggle {
-    width: 22px;
-    min-width: 22px;
+    width: 24px;
+    min-width: 24px;
     min-height: 26px;
     font-size: 0.72rem;
   }
 
   :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-sidebar .tt-folder-tree-spacer {
-    width: 22px;
-    min-width: 22px;
+    width: 24px;
+    min-width: 24px;
   }
 
   :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-sidebar .tt-folder-tree-btn {

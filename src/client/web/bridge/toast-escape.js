@@ -283,9 +283,77 @@ class TamaTsuzuraToastBridge {
   }
 }
 
+function computeRovingTabIndex(currentIndex, count, key) {
+  if (!Number.isInteger(count) || count <= 0) {
+    return null;
+  }
+  const cur = Number.isInteger(currentIndex) && currentIndex >= 0 && currentIndex < count ? currentIndex : 0;
+  switch (key) {
+    case "ArrowRight":
+    case "ArrowDown":
+      return (cur + 1) % count;
+    case "ArrowLeft":
+    case "ArrowUp":
+      return (cur - 1 + count) % count;
+    case "Home":
+      return 0;
+    case "End":
+      return count - 1;
+    default:
+      return null;
+  }
+}
+
+function computeTreeKeyboardAction(items, currentIndex, key) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return null;
+  }
+  const cur = Number.isInteger(currentIndex) && currentIndex >= 0 && currentIndex < items.length ? currentIndex : 0;
+  const current = items[cur];
+  const currentLevel = Number.isInteger(current && current.level) ? current.level : 1;
+  switch (key) {
+    case "ArrowDown":
+      return cur + 1 < items.length ? { type: "focus", index: cur + 1 } : null;
+    case "ArrowUp":
+      return cur > 0 ? { type: "focus", index: cur - 1 } : null;
+    case "Home":
+      return cur !== 0 ? { type: "focus", index: 0 } : null;
+    case "End":
+      return cur !== items.length - 1 ? { type: "focus", index: items.length - 1 } : null;
+    case "ArrowRight":
+      if (current && current.expanded === false) {
+        return { type: "toggle", index: cur };
+      }
+      if (current && current.expanded === true && cur + 1 < items.length) {
+        const nextLevel = Number.isInteger(items[cur + 1].level) ? items[cur + 1].level : 1;
+        if (nextLevel > currentLevel) {
+          return { type: "focus", index: cur + 1 };
+        }
+      }
+      return null;
+    case "ArrowLeft":
+      if (current && current.expanded === true) {
+        return { type: "toggle", index: cur };
+      }
+      if (currentLevel > 1) {
+        for (let i = cur - 1; i >= 0; i -= 1) {
+          const prevLevel = Number.isInteger(items[i].level) ? items[i].level : 1;
+          if (prevLevel < currentLevel) {
+            return { type: "focus", index: i };
+          }
+        }
+      }
+      return null;
+    default:
+      return null;
+  }
+}
+
 export {
   MIN_TOAST_RESUME_MS,
   TamaTsuzuraToastBridge,
+  computeRovingTabIndex,
+  computeTreeKeyboardAction,
   isToastFocused,
   isToastHovered,
   shouldCloseOverflowMenuOnEscape,

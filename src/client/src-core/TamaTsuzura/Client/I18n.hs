@@ -1728,6 +1728,16 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ text-transform 保護対象: コード・URL・行頭字下げを保護
     , extTransformOptProtectNone      :: !Text
       -- ^ text-transform 保護対象: すべて変換（保護なし）
+    , skipToMainContent               :: !Text
+      -- ^ キーボード向けスキップリンク文言（本文へスキップ）
+    , tablistAuthModeAria             :: !Text
+      -- ^ ログイン／新規登録タブリストの aria-label
+    , tablistStatusAria               :: !Text
+      -- ^ 稼働中／ゴミ箱タブリストの aria-label
+    , tablistEditorModeAria           :: !Text
+      -- ^ 編集／分割／プレビュー切替タブリストの aria-label
+    , tablistRevisionDetailAria       :: !Text
+      -- ^ リビジョン履歴詳細タブリストの aria-label
     } deriving (Eq)
 
 -- | 文書クイックスイッチャーおよび拡張コマンドパレット用の独立文言レコード。
@@ -3102,6 +3112,11 @@ jaMessages = UiMessages
         , extTransformParamProtectContext = "保護対象"
         , extTransformOptProtectCodeUrl   = "コード・URL・行頭字下げを保護"
         , extTransformOptProtectNone      = "すべて変換（保護なし）"
+        , skipToMainContent               = "本文へスキップ"
+        , tablistAuthModeAria             = "認証モードの切替"
+        , tablistStatusAria               = "文書一覧の切替"
+        , tablistEditorModeAria           = "表示モードの切替"
+        , tablistRevisionDetailAria       = "履歴詳細の表示切替"
         }
     , paletteUi = PaletteUiMessages
         { actionOpenQuickSwitcher         = "クイック切替"

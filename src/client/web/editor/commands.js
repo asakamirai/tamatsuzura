@@ -178,6 +178,10 @@ export const commandDispatchMethods = {
         }
         break;
       case "focusCommandPaletteInput":
+        if (globalThis.__ttSuppressNextPaletteInputFocus) {
+          globalThis.__ttSuppressNextPaletteInputFocus = false;
+          break;
+        }
         if (typeof document !== "undefined") {
           const tryFocusPalette = (remainingAttempts) => {
             const el = document.getElementById("tt-command-palette-input");

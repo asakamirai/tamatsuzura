@@ -3,7 +3,7 @@
  * ============================================================================ */
 
 .cm-foldGutter {
-  width: 16px;
+  width: 24px;
 }
 
 .cm-foldGutter .cm-gutterElement {
@@ -19,6 +19,9 @@
   justify-content: center;
   width: 100%;
   height: 100%;
+  min-width: 24px;
+  min-height: 24px;
+  border-radius: 3px;
   color: var(--tt-muted);
   font-size: 0.75rem;
   line-height: 1;
@@ -29,6 +32,12 @@
 
 .tt-fold-marker:hover,
 .tt-fold-marker-closed {
+  color: var(--tt-primary-text);
+}
+
+.tt-fold-marker:focus-visible {
+  outline: 2px solid var(--tt-focus-ring);
+  outline-offset: -2px;
   color: var(--tt-primary-text);
 }
 
@@ -54,19 +63,11 @@
 }
 
 .cm-foldPlaceholder.tt-fold-placeholder:focus-visible {
-  outline: 2px solid var(--tt-primary-text);
+  outline: 2px solid var(--tt-focus-ring);
   outline-offset: 1px;
 }
 
-:root[data-layout-density="compact"] .cm-foldGutter {
-  width: 13px;
-}
-
-@media (max-width: 600px) {
-  :root:is([data-layout-density="auto"], :not([data-layout-density])) .cm-foldGutter {
-    width: 13px;
-  }
-}
+/* Keep fold gutter >= 24px across all layout densities so .tt-fold-marker is never clipped below WCAG 2.2 AA */
 
 /* CSP-safe invisible character indicators (zero data: URIs) */
 .tt-inv-space {
@@ -219,7 +220,7 @@
 }
 
 .tt-outline-item:focus-visible {
-  outline: 2px solid var(--tt-primary-text);
+  outline: 2px solid var(--tt-focus-ring);
   outline-offset: -2px;
 }
 
@@ -631,12 +632,12 @@
   .tt-workspace-split > .tt-split-resizer:focus-visible,
   :root[data-split-dragging="true"] .tt-workspace-split > .tt-split-resizer {
     background: var(--tt-primary-soft, rgba(31, 95, 153, 0.14));
-    border-color: var(--tt-primary);
+    border-color: var(--tt-focus-ring);
     outline: none;
   }
 
   .tt-workspace-split > .tt-split-resizer:focus-visible {
-    box-shadow: inset 0 0 0 2px var(--tt-primary);
+    box-shadow: inset 0 0 0 2px var(--tt-focus-ring);
   }
 
   .tt-split-resizer-grip {

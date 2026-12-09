@@ -120,7 +120,7 @@ import           TamaTsuzura.ExtensionApi
 -- | エディタペイン（ツールバー・メタデータ・検索・履歴・拡張・CodeMirror/プレビュー・ステータスバー）を描画する。
 viewEditorPane :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewEditorPane msgs state =
-    H.main_ [ HP.class_ "tt-editor-pane" ]
+    H.main_ [ HP.id_ "tt-main-content", textProp "tabindex" "-1", HP.class_ "tt-editor-pane" ]
         [ case state.selectedDocument of
             Nothing
                 | isJust state.openingDocumentId ->
@@ -834,7 +834,11 @@ viewEditorToolbar msgs state doc
     viewModeButtons = case state.draft.format of
         FormatPlainText -> []
         FormatMarkdown  ->
-            [ H.div_ [ HP.class_ "tt-mode-switch", HP.role_ "tablist" ]
+            [ H.div_
+                [ HP.class_ "tt-mode-switch"
+                , HP.role_ "tablist"
+                , HP.aria_ "label" (ms msgs.editorToolsUi.tablistEditorModeAria)
+                ]
                 [ modeBtn ModeEdit    msgs.modeEditLabel    Nothing                      ""
                 , modeBtn ModeSplit   msgs.modeSplitLabel   Nothing                      " tt-desktop-only"
                 , modeBtn ModePreview msgs.modePreviewLabel (Just msgs.modePreviewCompact) ""
@@ -912,6 +916,7 @@ viewEditorToolbar msgs state doc
                 , HP.aria_ "label" (ms labelText)
                 , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts labelText ScTogglePreview))
                 , HP.aria_ "selected" (if state.editorViewMode == mode then "true" else "false")
+                , textProp "tabindex" (if state.editorViewMode == mode then "0" else "-1")
                 , HE.onClick (SetEditorViewMode mode)
                 ]
                 btnContent

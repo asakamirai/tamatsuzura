@@ -135,9 +135,37 @@ function buildFoldingExt(format) {
         const el = document.createElement("span");
         el.className = open ? "tt-fold-marker tt-fold-marker-open" : "tt-fold-marker tt-fold-marker-closed";
         el.textContent = open ? "▾" : "▸";
+        el.tabIndex = 0;
         el.setAttribute("role", "button");
+        el.setAttribute("aria-expanded", open ? "true" : "false");
         el.setAttribute("aria-label", open ? "セクションを折りたたむ" : "セクションを展開する");
         el.setAttribute("title", open ? "折りたたむ" : "展開する");
+        el.addEventListener("keydown", (event) => {
+          if (
+            (event.key === "Enter" || event.key === " ") &&
+            !event.ctrlKey &&
+            !event.metaKey &&
+            !event.altKey &&
+            !event.shiftKey
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+            const gutterRow = el.parentElement;
+            el.click();
+            if (typeof requestAnimationFrame === "function") {
+              requestAnimationFrame(() => {
+                const active = document.activeElement;
+                const focusDropped = !active || active === document.body || active === el;
+                if (focusDropped && !el.isConnected && gutterRow && gutterRow.isConnected) {
+                  const replacement = gutterRow.querySelector(".tt-fold-marker");
+                  if (replacement && typeof replacement.focus === "function") {
+                    replacement.focus();
+                  }
+                }
+              });
+            }
+          }
+        });
         return el;
       },
     }),

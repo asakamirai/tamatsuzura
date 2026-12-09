@@ -1289,6 +1289,7 @@ viewCommandPaletteModal msgs state =
                             [ HP.type_ "button"
                             , HP.role_ "tab"
                             , HP.aria_ "selected" (if isQuickMode then "true" else "false")
+                            , textProp "tabindex" (if isQuickMode then "0" else "-1")
                             , HP.class_ (if isQuickMode then "tt-palette-tab tt-palette-tab-active" else "tt-palette-tab")
                             , HE.onClick (SetPaletteMode PaletteModeQuickSwitcher)
                             ]
@@ -1297,6 +1298,7 @@ viewCommandPaletteModal msgs state =
                             [ HP.type_ "button"
                             , HP.role_ "tab"
                             , HP.aria_ "selected" (if not isQuickMode then "true" else "false")
+                            , textProp "tabindex" (if not isQuickMode then "0" else "-1")
                             , HP.class_ (if not isQuickMode then "tt-palette-tab tt-palette-tab-active" else "tt-palette-tab")
                             , HE.onClick (SetPaletteMode PaletteModeCommands)
                             ]

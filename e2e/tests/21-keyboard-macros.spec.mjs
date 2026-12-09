@@ -452,10 +452,12 @@ test.describe('MT-57: Keyboard Macros — Recording, Multi-Slot, Repeat/Until-En
         .poll(async () => (await getEditorTextAndSelection(page))?.text)
         .toBe('[x] custom1\ncustom2');
 
-      // Reset all custom shortcuts back to defaults
+      // Reset all custom shortcuts back to defaults (confirming inline prompt)
       await page.keyboard.press('Control+Slash');
       await expect(shortcutsModal).toBeVisible();
       await shortcutsModal.locator('.tt-shortcuts-reset-all').click();
+      await expect(shortcutsModal.locator('.tt-shortcuts-reset-all-confirm')).toBeVisible();
+      await shortcutsModal.locator('.tt-shortcuts-reset-all-confirm-btn').click();
       await expect(shortcutsModal.locator('.tt-shortcuts-reset-all')).toHaveCount(0);
       await shortcutsModal.locator('[data-modal-close="true"]').click();
       await expect(shortcutsModal).toHaveCount(0);

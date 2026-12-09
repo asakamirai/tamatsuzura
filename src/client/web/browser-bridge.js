@@ -68,6 +68,8 @@ import { TamaTsuzuraOfflineStoreBridge } from "./bridge/offline-store.js";
 import {
   MIN_TOAST_RESUME_MS,
   TamaTsuzuraToastBridge,
+  computeRovingTabIndex,
+  computeTreeKeyboardAction,
   shouldCloseOverflowMenuOnEscape,
   shouldCloseStatsPopoverOnEscape,
   shouldDismissToastOnEscape,
@@ -131,7 +133,9 @@ export {
   computeEditorLineForPreviewScrollTop,
   computeKeyboardSplitRatio,
   computePreviewScrollTopForEditorLine,
+  computeRovingTabIndex,
   computeSplitRatioFromPointer,
+  computeTreeKeyboardAction,
   computeVerticalWheelScrollDelta,
   createScrollSyncGuard,
   extractPreviewAnchorTargetId,

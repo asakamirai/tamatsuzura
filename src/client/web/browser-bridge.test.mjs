@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import { MAX_CURSOR_POSITIONS_COUNT } from "./bridge/db.js";
 
 import {
@@ -35,7 +38,9 @@ import {
   computeEditorLineForPreviewScrollTop,
   computeKeyboardSplitRatio,
   computePreviewScrollTopForEditorLine,
+  computeRovingTabIndex,
   computeSplitRatioFromPointer,
+  computeTreeKeyboardAction,
   computeVerticalWheelScrollDelta,
   createScrollSyncGuard,
   extractPreviewAnchorTargetId,
@@ -3060,6 +3065,108 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
         value: prevNavigator,
         configurable: true,
       });
+    }
+  });
+});
+
+describe("M63 Phase 3: WAI-ARIA keyboard helpers and CSS token / a11y invariants", () => {
+  it("computeRovingTabIndex wraps Arrow keys and handles Home/End and invalid inputs", () => {
+    assert.equal(computeRovingTabIndex(0, 3, "ArrowRight"), 1);
+    assert.equal(computeRovingTabIndex(2, 3, "ArrowRight"), 0);
+    assert.equal(computeRovingTabIndex(0, 3, "ArrowLeft"), 2);
+    assert.equal(computeRovingTabIndex(1, 3, "ArrowDown"), 2);
+    assert.equal(computeRovingTabIndex(1, 3, "ArrowUp"), 0);
+    assert.equal(computeRovingTabIndex(2, 3, "Home"), 0);
+    assert.equal(computeRovingTabIndex(0, 3, "End"), 2);
+    assert.equal(computeRovingTabIndex(0, 3, "Enter"), null);
+    assert.equal(computeRovingTabIndex(0, 0, "ArrowRight"), null);
+    assert.equal(computeRovingTabIndex(-1, 3, "ArrowRight"), 1);
+  });
+
+  it("computeTreeKeyboardAction navigates visible rows, toggles expand/collapse, and jumps to parent level", () => {
+    const items = [
+      { level: 1, expanded: null },  // 0: All
+      { level: 1, expanded: null },  // 1: Root
+      { level: 1, expanded: false }, // 2: work (collapsed)
+      { level: 1, expanded: true },  // 3: notes (expanded)
+      { level: 2, expanded: null },  // 4: notes/sub (leaf)
+    ];
+
+    assert.deepEqual(computeTreeKeyboardAction(items, 0, "ArrowDown"), { type: "focus", index: 1 });
+    assert.equal(computeTreeKeyboardAction(items, 0, "ArrowUp"), null);
+    assert.equal(computeTreeKeyboardAction(items, 4, "ArrowDown"), null);
+    assert.deepEqual(computeTreeKeyboardAction(items, 4, "Home"), { type: "focus", index: 0 });
+    assert.equal(computeTreeKeyboardAction(items, 0, "Home"), null);
+    assert.deepEqual(computeTreeKeyboardAction(items, 0, "End"), { type: "focus", index: 4 });
+    assert.equal(computeTreeKeyboardAction(items, 4, "End"), null);
+
+    // ArrowRight on collapsed node toggles it open
+    assert.deepEqual(computeTreeKeyboardAction(items, 2, "ArrowRight"), { type: "toggle", index: 2 });
+    // ArrowRight on expanded node descends to first child
+    assert.deepEqual(computeTreeKeyboardAction(items, 3, "ArrowRight"), { type: "focus", index: 4 });
+    // ArrowRight on leaf is a no-op
+    assert.equal(computeTreeKeyboardAction(items, 4, "ArrowRight"), null);
+
+    // ArrowLeft on expanded node collapses it
+    assert.deepEqual(computeTreeKeyboardAction(items, 3, "ArrowLeft"), { type: "toggle", index: 3 });
+    // ArrowLeft on nested child jumps to nearest ancestor with lower level
+    assert.deepEqual(computeTreeKeyboardAction(items, 4, "ArrowLeft"), { type: "focus", index: 3 });
+    // ArrowLeft on top-level leaf is a no-op
+    assert.equal(computeTreeKeyboardAction(items, 0, "ArrowLeft"), null);
+    assert.equal(computeTreeKeyboardAction([], 0, "ArrowDown"), null);
+  });
+
+  it("deduplicates dark tokens without data-theme=\"light\" selectors and enforces a11y CSS rules", () => {
+    const webDir = path.dirname(fileURLToPath(import.meta.url));
+    const stylesDir = path.join(webDir, "styles");
+    const cssFiles = [
+      "tokens.css",
+      "layout.css",
+      "macros-print-stats.css",
+      "navigation-organize.css",
+      "writing-modes.css",
+    ];
+    for (const file of cssFiles) {
+      const css = fs.readFileSync(path.join(stylesDir, file), "utf8");
+      assert.equal(
+        css.includes('data-theme="light"'),
+        false,
+        `${file} must not rely on :not([data-theme="light"])`
+      );
+    }
+
+    const tokensCss = fs.readFileSync(path.join(stylesDir, "tokens.css"), "utf8");
+    assert.ok(tokensCss.includes("--tt-on-light:"));
+    assert.ok(tokensCss.includes("--tt-on-dark:"));
+    assert.ok(tokensCss.includes("--tt-focus-ring:"));
+    assert.ok(tokensCss.includes("--tt-cm-search-selected-bg:"));
+    assert.ok(tokensCss.includes("--tt-cm-search-selected-text:"));
+    assert.ok(tokensCss.includes("@media (prefers-contrast: more)"));
+
+    const layoutCss = fs.readFileSync(path.join(stylesDir, "layout.css"), "utf8");
+    assert.ok(layoutCss.includes(".tt-skip-link"));
+    assert.ok(layoutCss.includes(":focus-visible"));
+    assert.ok(layoutCss.includes("prefers-reduced-motion: reduce"));
+    assert.ok(layoutCss.includes("transition-duration: 0.01ms !important"));
+
+    const macrosCss = fs.readFileSync(path.join(stylesDir, "macros-print-stats.css"), "utf8");
+    assert.equal(macrosCss.includes("min-height: 22px"), false);
+    assert.ok(macrosCss.includes(":root:not([data-theme])"));
+    const navCss = fs.readFileSync(path.join(stylesDir, "navigation-organize.css"), "utf8");
+    assert.equal(navCss.includes("width: 22px;\n  height: 22px;"), false);
+    const writingCss = fs.readFileSync(path.join(stylesDir, "writing-modes.css"), "utf8");
+    assert.ok(writingCss.includes(".tt-fold-marker:focus-visible"));
+    assert.equal(writingCss.includes("width: 13px"), false);
+    for (const file of ["layout.css", "list.css", "editor.css", "macros-print-stats.css", "writing-modes.css", "navigation-organize.css"]) {
+      const css = fs.readFileSync(path.join(stylesDir, file), "utf8");
+      const focusBlocks = css.match(/[^{}]*:focus-visible[^{]*\{[^}]*\}/g) || [];
+      for (const block of focusBlocks) {
+        assert.equal(
+          /(?:outline|box-shadow)[^;]*var\(--tt-primary(?:-text)?\)/.test(block),
+          false,
+          `${file} :focus-visible outline/box-shadow must use var(--tt-focus-ring): ${block}`
+        );
+      }
     }
   });
 });

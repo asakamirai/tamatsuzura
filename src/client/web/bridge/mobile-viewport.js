@@ -17,6 +17,8 @@ import {
   updateThemeColorMeta,
 } from "./layout-scroll.js";
 import {
+  computeRovingTabIndex,
+  computeTreeKeyboardAction,
   isToastFocused,
   isToastHovered,
   shouldCloseOverflowMenuOnEscape,
@@ -473,6 +475,9 @@ function initMobileViewportAndFocusBridge() {
       modalObserver.observe(document.body, { childList: true, subtree: true });
     }
 
+    const NAV_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"]);
+    const RESIZER_KEYS = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "Enter", "0"]);
+
     document.addEventListener("keydown", (event) => {
       if (event.isComposing || event.keyCode === 229) {
         return;
@@ -486,19 +491,157 @@ function initMobileViewportAndFocusBridge() {
         !event.altKey &&
         !event.shiftKey
       ) {
-        const resizer = keyTarget.closest('[data-split-resizer="true"]');
-        if (resizer) {
-          const curRatio = clampSplitRatioPercent(resizer.getAttribute("aria-valuenow"));
-          const nextRatio = computeKeyboardSplitRatio(curRatio, event.key);
-          if (nextRatio !== null) {
-            event.preventDefault();
-            event.stopPropagation();
-            previewScrollSyncGuard.suppress(150);
-            applySplitRatioVisual(resizer, nextRatio);
-            emitSplitRatioChanged(nextRatio);
-            return;
+        if (RESIZER_KEYS.has(event.key)) {
+          const resizer = keyTarget.closest('[data-split-resizer="true"]');
+          if (resizer) {
+            const curRatio = clampSplitRatioPercent(resizer.getAttribute("aria-valuenow"));
+            const nextRatio = computeKeyboardSplitRatio(curRatio, event.key);
+            if (nextRatio !== null) {
+              event.preventDefault();
+              event.stopPropagation();
+              previewScrollSyncGuard.suppress(150);
+              applySplitRatioVisual(resizer, nextRatio);
+              emitSplitRatioChanged(nextRatio);
+              return;
+            }
           }
         }
+
+        if (NAV_KEYS.has(event.key)) {
+          // WAI-ARIA tablist keyboard navigation (Left/Right/Up/Down/Home/End)
+          const tabEl = keyTarget.closest('[role="tab"]');
+          if (tabEl && !document.querySelector('[data-shortcut-recording="true"]')) {
+            const tablist = tabEl.closest('[role="tablist"]');
+            if (tablist) {
+              const tabs = Array.from(tablist.querySelectorAll('[role="tab"]')).filter((el) => {
+                if (el.disabled || el.getAttribute("aria-disabled") === "true") {
+                  return false;
+                }
+                if (typeof window.getComputedStyle === "function") {
+                  const style = window.getComputedStyle(el);
+                  if (style.display === "none" || style.visibility === "hidden") {
+                    return false;
+                  }
+                }
+                return true;
+              });
+              const curIdx = tabs.indexOf(tabEl);
+              const nextIdx = computeRovingTabIndex(curIdx, tabs.length, event.key);
+              if (nextIdx !== null && tabs[nextIdx]) {
+                event.preventDefault();
+                event.stopPropagation();
+                const targetTab = tabs[nextIdx];
+                if (typeof targetTab.focus === "function") {
+                  targetTab.focus();
+                }
+                if (nextIdx !== curIdx && typeof targetTab.click === "function") {
+                  if (tablist.classList && tablist.classList.contains("tt-palette-tabs")) {
+                    // Keep keyboard focus on the newly activated palette tab instead of letting
+                    // CmdFocusCommandPaletteInput pull focus back into the search input.
+                    globalThis.__ttSuppressNextPaletteInputFocus = true;
+                    if (typeof requestAnimationFrame === "function") {
+                      requestAnimationFrame(() =>
+                        requestAnimationFrame(() => {
+                          globalThis.__ttSuppressNextPaletteInputFocus = false;
+                        })
+                      );
+                    }
+                  }
+                  targetTab.click();
+                }
+                return;
+              }
+            }
+          }
+
+          // WAI-ARIA tree keyboard navigation for folder hierarchy (Up/Down/Left/Right/Home/End)
+          const treeBtn = keyTarget.closest(".tt-folder-tree-btn");
+          if (treeBtn && !document.querySelector('[data-shortcut-recording="true"]')) {
+            const treeEl = treeBtn.closest('[role="tree"]');
+            if (treeEl) {
+              const treeItems = Array.from(treeEl.querySelectorAll('[role="treeitem"]'));
+              const itemMeta = treeItems.map((li) => {
+                const rawExpanded = li.getAttribute("aria-expanded");
+                const expanded = rawExpanded === "true" ? true : rawExpanded === "false" ? false : null;
+                const rawLevel = Number.parseInt(li.getAttribute("aria-level") || "1", 10);
+                return {
+                  li,
+                  btn: li.querySelector(".tt-folder-tree-btn"),
+                  toggle: li.querySelector(".tt-folder-tree-toggle"),
+                  level: Number.isFinite(rawLevel) && rawLevel >= 1 ? rawLevel : 1,
+                  expanded,
+                };
+              });
+              const curIdx = itemMeta.findIndex((entry) => entry.btn === treeBtn);
+              if (curIdx >= 0) {
+                const action = computeTreeKeyboardAction(itemMeta, curIdx, event.key);
+                if (action) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (action.type === "focus") {
+                    const dest = itemMeta[action.index];
+                    if (dest && dest.btn) {
+                      for (const item of itemMeta) {
+                        if (item.btn) {
+                          item.btn.tabIndex = -1;
+                        }
+                      }
+                      dest.btn.tabIndex = 0;
+                      dest.btn.focus();
+                    }
+                  } else if (action.type === "toggle") {
+                    const cur = itemMeta[action.index];
+                    if (cur && cur.toggle && typeof cur.toggle.click === "function") {
+                      const targetPath = treeBtn.getAttribute("data-folder-path");
+                      cur.toggle.click();
+                      if (typeof requestAnimationFrame === "function") {
+                        requestAnimationFrame(() => {
+                          const liveTree = treeEl.isConnected
+                            ? treeEl
+                            : document.querySelector('.tt-folder-tree[role="tree"]');
+                          const active = document.activeElement;
+                          const focusStillInTree =
+                            !active ||
+                            active === document.body ||
+                            active === treeBtn ||
+                            Boolean(liveTree && liveTree.contains(active));
+                          if (!focusStillInTree) {
+                            return;
+                          }
+                          let nextBtn = null;
+                          if (liveTree && targetPath !== null) {
+                            for (const btn of liveTree.querySelectorAll(".tt-folder-tree-btn")) {
+                              if (btn.getAttribute("data-folder-path") === targetPath) {
+                                nextBtn = btn;
+                                break;
+                              }
+                            }
+                          }
+                          if (!nextBtn && treeBtn.isConnected) {
+                            nextBtn = treeBtn;
+                          }
+                          if (nextBtn) {
+                            if (liveTree) {
+                              for (const btn of liveTree.querySelectorAll(".tt-folder-tree-btn")) {
+                                btn.tabIndex = -1;
+                              }
+                            }
+                            nextBtn.tabIndex = 0;
+                            nextBtn.focus();
+                          }
+                        });
+                      }
+                    }
+                  }
+                  return;
+                }
+              }
+            }
+          }
+        }
+      }
+      if (event.key !== "Escape" && event.key !== "Tab") {
+        return;
       }
       if (event.key === "Escape" && shouldDismissToastOnEscape(event, document)) {
         const toastCloseBtn = document.querySelector('.tt-toast [data-toast-close="true"]:not(:disabled)');
@@ -617,6 +760,35 @@ function initMobileViewportAndFocusBridge() {
           first.focus();
         }
         return;
+      }
+    });
+
+    document.addEventListener("click", (event) => {
+      const target = event.target;
+      if (!target || typeof target.closest !== "function") {
+        return;
+      }
+      const skipLink = target.closest("a.tt-skip-link");
+      if (!skipLink) {
+        return;
+      }
+      event.preventDefault();
+      const mainEl = document.getElementById("tt-main-content");
+      const isVisible = (el) => {
+        if (!el) {
+          return false;
+        }
+        if (typeof window.getComputedStyle === "function") {
+          const style = window.getComputedStyle(el);
+          if (style.display === "none" || style.visibility === "hidden") {
+            return false;
+          }
+        }
+        return true;
+      };
+      const focusTarget = isVisible(mainEl) ? mainEl : document.getElementById("tt-doc-sidebar");
+      if (focusTarget && typeof focusTarget.focus === "function") {
+        focusTarget.focus();
       }
     });
 

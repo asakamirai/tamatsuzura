@@ -583,8 +583,10 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
       await wrongScChooser.setFiles(macroJsonPath);
       await expect(scModalA.locator('.tt-prefs-transfer-error')).toBeVisible({ timeout: 10_000 });
 
-      // Reset all -> verify Ctrl+B -> import exported shortcuts JSON -> verify Ctrl+Shift+B restored
+      // Reset all -> confirm inline prompt -> verify Ctrl+B -> import exported shortcuts JSON -> verify Ctrl+Shift+B restored
       await scModalA.locator('.tt-shortcuts-reset-all').click();
+      await expect(scModalA.locator('.tt-shortcuts-reset-all-confirm')).toBeVisible();
+      await scModalA.locator('.tt-shortcuts-reset-all-confirm-btn').click();
       await expect(scModalA.locator('[data-shortcut-target="builtin:bold"]')).toContainText('Ctrl+B');
       const [goodScChooser] = await Promise.all([
         pageA.waitForEvent('filechooser'),

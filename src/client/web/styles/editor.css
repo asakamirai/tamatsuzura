@@ -185,7 +185,7 @@
 }
 
 .tt-suggestion-chip:focus-visible {
-  outline: 2px solid var(--tt-primary);
+  outline: 2px solid var(--tt-focus-ring);
   outline-offset: 1px;
 }
 

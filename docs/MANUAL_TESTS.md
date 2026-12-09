@@ -2346,6 +2346,37 @@
 
 ---
 
+### MT-77: WCAG AA コントラスト・タッチターゲット・キーボード操作・CSS 単一トークン整理（M63 Phase 3）
+
+**確認したいこと**: （1）ライト・ダーク双方のテーマで検索一致選択ハイライト（`.cm-searchMatch-selected`）が WCAG AA（コントラスト比 4.5:1 以上）を満たし視認しやすいこと、（2）狭幅モバイル（360×640）のコンパクト密度でもフォルダ開閉トグル・折りたたみガターマーカー・マクロ録画停止ボタンが WCAG 2.2 AA 最小ターゲットサイズ（24×24px 以上）を満たし、標準密度では主要ボタン 44px が維持されること、（3）キーボード操作のみで本文スキップリンク（`.tt-skip-link` → `#tt-main-content`）・各 `role="tablist"`（認証・文書／ゴミ箱・編集／分割／プレビュー・履歴詳細・コマンドパレット）の矢印／`Home`／`End` 切替・フォルダ階層ツリー（`role="tree"`）の上下左右開閉と親移動・折りたたみガターマーカーの `Tab` フォーカスおよび `Enter`／`Space` 開閉が完結すること、（4）ダークテーマ時の `.tt-input:focus` / `.cm-focused` フォーカスリング視認性、`prefers-contrast: more` の高コントラスト補強、`prefers-reduced-motion: reduce` の遷移・アニメーション一括抑止が機能すること、ならびに（5）明示ダーク・OS ダーク（テーマ「自動」＋OS ダークモード）・ダーク有効時の `@media print` 印刷プレビューが CSS Variables 単一ソース（`:not([data-theme="light"])` 不使用）で正しく配色切替されること。
+
+**手順**:
+1. **テーマ・OS ダーク・印刷・検索コントラスト・`prefers-reduced-motion` / `prefers-contrast` 確認**:
+   - PC ブラウザ（1280×860）で Markdown 文書を開き、`Ctrl+F` / `Cmd+F` で検索して一致語を選択強調表示する。
+   - 確認項目: ライトテーマおよびヘッダ **表示** → **ダーク** の双方で、選択中一致語（`.cm-searchMatch-selected`）の文字色と背景色が明瞭に判別できること（コントラスト比 4.5:1 以上）。あわせてダークテーマでタイトル入力欄やエディタ本文にフォーカスした際、高視認な青系フォーカスリング（`--tt-focus-ring`）が表示されること。
+   - ダークテーマ有効のままブラウザの印刷プレビュー（`Ctrl+P` / `Cmd+P`）を開く。
+   - 確認項目: 紙面が白背景・黒文字かつライト系トークンへ切り替わること。
+   - テーマを **自動** に戻し、OS または DevTools Rendering の `prefers-color-scheme: dark` を有効化する。
+   - 確認項目: 明示ダークと同じダーク配色およびトースト／行メニューのダーク影が適用されること。
+   - DevTools Rendering（または OS 設定）で `prefers-reduced-motion: reduce` および `prefers-contrast: more` を切り替える。
+   - 確認項目: `prefers-reduced-motion: reduce` 時はボタン・トースト等の遷移アニメーションが即時完了し、`prefers-contrast: more` 時は枠線・テキスト・フォーカスリングのコントラストが強化されること。
+2. **キーボード完結操作（スキップリンク・タブリスト・フォルダツリー・折りたたみガター）**:
+   - 画面先頭から `Tab` キーを 1 回押し、左上に現れる **本文へスキップ** リンクで `Enter` を押す。
+   - 確認項目: ヘッダやサイドバーを飛ばして `#tt-main-content`（狭幅モバイル一覧画面では `#tt-doc-sidebar`）へフォーカスが移動すること。
+   - サイドバーの **文書** / **ゴミ箱** タブ、およびエディタの **編集** / **分割** / **プレビュー** タブへフォーカスし、`ArrowRight` / `ArrowLeft` / `Home` / `End` キーを押す。
+   - 確認項目: 矢印キーでタブ切替とフォーカス移動が連動し、非選択タブは `tabindex="-1"`・選択タブのみ `tabindex="0"` となること。
+   - **絞込** を展開し、入れ子フォルダがある状態でフォルダ階層ツリー（`role="tree"`）へフォーカスし、`ArrowDown` / `ArrowUp` で移動、展開中親フォルダで `ArrowLeft`（折りたたみ）・`ArrowRight`（再展開→もう一度 `ArrowRight` で先頭子フォルダへ移動）・子フォルダで `ArrowLeft`（親へ移動）を試す。
+   - 確認項目: ツリー全体で `tabindex="0"` が常に 1 箇所のみに保たれ、開閉後もフォーカスが対象フォルダに維持されること。
+   - Markdown 見出し行左側の折りたたみガターマーカー（`▾`）へ `Tab` でフォーカスし、`Enter` および `Space` キーを押す。
+   - 確認項目: フォーカスリングが表示され、`Enter` で折りたたみ（`aria-expanded="false"`）・`Space` で展開（`aria-expanded="true"`）がマウスなしで操作できること。
+3. **狭幅モバイル（360×640）での 24px 最小ターゲットおよび標準 44px 確認**:
+   - 画面幅 360×640（タッチ有効・密度「自動」）で入れ子フォルダの **絞込** を展開し、フォルダ開閉トグル（`▸`/`▾`）を確認する。さらに文書を開いて折りたたみガターマーカーおよび **その他** → **マクロ録画開始** 時の停止ボタンを確認する。
+   - 確認項目: いずれも 24×24px 以上のタップ領域を確保し、横溢れゼロであること。密度を **標準** に戻した際、既存 44px タッチターゲットが維持されること。
+
+**再実施が必要になる変更**: `src/client/web/styles/{tokens,layout,list,editor,macros-print-stats,navigation-organize,writing-modes}.css`、`src/client/web/{editor-entry,browser-bridge}.js`、`src/client/web/editor/{commands,extensions}.js`、`src/client/web/bridge/{toast-escape,mobile-viewport}.js`、`src/client/src-core/TamaTsuzura/Client/{I18n,View,View/Chrome,View/Diff,View/Editor,View/List,View/Modals}.hs`、`e2e/tests/39-m63-quality-and-accessibility.spec.mjs` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

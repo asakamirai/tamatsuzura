@@ -44,6 +44,7 @@ import           TamaTsuzura.Client.FolderTree
     )
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
+    , EditorToolsMessages(..)
     , OrganizeUiMessages(..)
     , PaletteUiMessages(..)
     , UiMessages(..)
@@ -86,7 +87,7 @@ import           TamaTsuzura.Common.Text        (ToText(..))
 -- | 文書一覧サイドバーペイン（通常/ゴミ箱タブ・検索/フィルタ・フォルダ階層ツリー・文書行一覧）を描画する。
 viewListPane :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewListPane msgs state =
-    H.aside_ [ HP.id_ "tt-doc-sidebar", HP.class_ "tt-sidebar" ]
+    H.aside_ [ HP.id_ "tt-doc-sidebar", textProp "tabindex" "-1", HP.class_ "tt-sidebar" ]
         [ viewStatusTabs msgs state.filterState.status
         , viewListFilters msgs state
         , H.div_ [ HP.class_ "tt-section-header tt-list-header" ]
@@ -204,7 +205,11 @@ viewListPane msgs state =
 
 viewStatusTabs :: UiMessages -> DocumentStatusFilter -> View () () ClientState ClientAction
 viewStatusTabs msgs currentStatus =
-    H.div_ [ HP.class_ "tt-segmented", HP.role_ "tablist" ]
+    H.div_
+        [ HP.class_ "tt-segmented"
+        , HP.role_ "tablist"
+        , HP.aria_ "label" (ms msgs.editorToolsUi.tablistStatusAria)
+        ]
         [ tabButton StatusActive  msgs.tabActiveDocuments
         , tabButton StatusTrashed msgs.tabTrashDocuments
         ]
@@ -221,6 +226,8 @@ viewStatusTabs msgs currentStatus =
                 , HP.class_ (ms btnClass)
                 , HP.role_ "tab"
                 , HP.aria_ "selected" (if isActive then "true" else "false")
+                , HP.aria_ "controls" "tt-doc-list-panel"
+                , textProp "tabindex" (if isActive then "0" else "-1")
                 , HE.onClick (RequestStatusFilter target)
                 ]
                 [ text (ms labelText) ]
@@ -343,8 +350,14 @@ viewListFilters msgs state =
             rows :: [FolderTreeRow]
             rows = flattenVisibleFolderTree state.collapsedFolders treeRoots
 
-            renderStaticRow :: FolderSelection -> Bool -> Text -> Int -> View () () ClientState ClientAction
-            renderStaticRow sel isAct labelTxt cnt =
+            hasVisibleSelected :: Bool
+            hasVisibleSelected =
+                flt.folderSelection == FolderSelectAll
+                    || flt.folderSelection == FolderSelectRoot
+                    || any (\ r -> flt.folderSelection == FolderSelectPath r.path) rows
+
+            renderStaticRow :: FolderSelection -> Bool -> Bool -> Text -> Int -> View () () ClientState ClientAction
+            renderStaticRow sel isAct isTabStop labelTxt cnt =
                 H.li_
                     [ HP.class_ "tt-folder-tree-item"
                     , HP.role_ "treeitem"
@@ -356,6 +369,7 @@ viewListFilters msgs state =
                         , H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ (if isAct then "tt-folder-tree-btn tt-folder-tree-btn-active" else "tt-folder-tree-btn")
+                              , textProp "tabindex" (if isTabStop then "0" else "-1")
                               , HE.onClick (SelectFilterFolder sel)
                               ]
                                 <> [ HP.aria_ "current" "true" | isAct ]
@@ -403,6 +417,7 @@ viewListFilters msgs state =
                             H.button_
                                 [ HP.type_ "button"
                                 , HP.class_ "tt-folder-tree-toggle"
+                                , textProp "tabindex" "-1"
                                 , HP.aria_ "expanded" (if row.isExpanded then "true" else "false")
                                 , HP.aria_ "label" (ms toggleAria)
                                 , HP.title_ (ms toggleAria)
@@ -427,6 +442,7 @@ viewListFilters msgs state =
                             , H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ (if isAct then "tt-folder-tree-btn tt-folder-tree-btn-active" else "tt-folder-tree-btn")
+                                  , textProp "tabindex" (if isAct then "0" else "-1")
                                   , HP.title_ (ms tooltipText)
                                   , textProp "data-folder-path" (ms (toText row.path))
                                   , HE.onClick (SelectFilterFolder (FolderSelectPath row.path))
@@ -443,8 +459,8 @@ viewListFilters msgs state =
                 , HP.role_ "tree"
                 , HP.aria_ "label" (ms oUi.folderTreeAriaLabel)
                 ]
-                ( renderStaticRow FolderSelectAll (flt.folderSelection == FolderSelectAll) oUi.folderTreeAllLabel state.folderCountsResponse.totalCount
-                : renderStaticRow FolderSelectRoot (flt.folderSelection == FolderSelectRoot) oUi.filterRootUnfoldered state.folderCountsResponse.rootCount
+                ( renderStaticRow FolderSelectAll (flt.folderSelection == FolderSelectAll) (flt.folderSelection == FolderSelectAll || not hasVisibleSelected) oUi.folderTreeAllLabel state.folderCountsResponse.totalCount
+                : renderStaticRow FolderSelectRoot (flt.folderSelection == FolderSelectRoot) (flt.folderSelection == FolderSelectRoot) oUi.filterRootUnfoldered state.folderCountsResponse.rootCount
                 : map renderFolderRow rows
                 )
 
@@ -563,9 +579,11 @@ viewListFilters msgs state =
 viewDocumentListBody :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewDocumentListBody msgs state
     | state.isLoadingDocuments && null state.documentSummaries =
-        H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.loadingDocuments) ]
+        H.div_ [ HP.id_ "tt-doc-list-panel", HP.role_ "tabpanel", HP.class_ "tt-doc-list-wrap" ]
+            [ H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.loadingDocuments) ] ]
     | null state.documentSummaries =
-        H.p_ [ HP.class_ "tt-empty" ] [ text (ms emptyMessage) ]
+        H.div_ [ HP.id_ "tt-doc-list-panel", HP.role_ "tabpanel", HP.class_ "tt-doc-list-wrap" ]
+            [ H.p_ [ HP.class_ "tt-empty" ] [ text (ms emptyMessage) ] ]
     | otherwise =
         let loadedCount :: Int
             loadedCount = length state.documentSummaries
@@ -587,7 +605,7 @@ viewDocumentListBody msgs state
                 if state.isLoadingMoreDocuments
                     then msgs.actionLoadingMoreDocuments
                     else msgs.actionLoadMoreDocuments
-        in  H.div_ [ HP.class_ "tt-doc-list-wrap" ]
+        in  H.div_ [ HP.id_ "tt-doc-list-panel", HP.role_ "tabpanel", HP.class_ "tt-doc-list-wrap" ]
                 [ H.ul_ [ HP.class_ "tt-doc-list" ]
                     (zipWith (\ rowIdx sm -> viewDocumentRow msgs state rowIdx loadedCount sm) [0 ..] state.documentSummaries)
                 , if hasMore

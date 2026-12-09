@@ -130,4 +130,16 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
     assert.ok(seen.has("syncShortcuts"), "syncShortcuts must exist");
     assert.ok(seen.has("startMacroReplay"), "startMacroReplay must exist");
   });
+
+  it("configures WCAG AA search highlight contrast, focus ring, and keyboard-accessible fold markers (M63 Phase 3)", () => {
+    const entrySrc = fs.readFileSync(path.join(WEB_DIR, "editor-entry.js"), "utf8");
+    assert.ok(entrySrc.includes("var(--tt-cm-search-selected-bg"), "search selected bg must use token");
+    assert.ok(entrySrc.includes("var(--tt-cm-search-selected-text"), "search selected text must use high-contrast token");
+    assert.ok(entrySrc.includes("var(--tt-focus-ring"), "focused CodeMirror ring must use focus-ring token");
+
+    const extSrc = fs.readFileSync(path.join(EDITOR_DIR, "extensions.js"), "utf8");
+    assert.ok(extSrc.includes("el.tabIndex = 0"), "fold gutter marker must be keyboard focusable");
+    assert.ok(extSrc.includes('el.setAttribute("aria-expanded"'), "fold gutter marker must expose aria-expanded");
+    assert.ok(extSrc.includes('event.key === "Enter" || event.key === " "'), "fold gutter marker must toggle on Enter/Space");
+  });
 });

@@ -40,6 +40,7 @@ import           TamaTsuzura.Client.App
     )
 import           TamaTsuzura.Client.I18n
     ( DiffUiMessages(..)
+    , EditorToolsMessages(..)
     , UiMessages(..)
     , formatDocumentFormat
     , formatValidationError
@@ -239,7 +240,11 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                                 [ text (ms (displayTitle msgs detail.title)) ]
                             , viewRestoreActionBar detail isCurrentRev restoreLabel
                             ]
-                        , H.div_ [ HP.class_ "tt-segmented tt-rev-tabs", HP.role_ "tablist" ]
+                        , H.div_
+                            [ HP.class_ "tt-segmented tt-rev-tabs"
+                            , HP.role_ "tablist"
+                            , HP.aria_ "label" (ms msgs.editorToolsUi.tablistRevisionDetailAria)
+                            ]
                             [ detailTabButton RevTabBody    msgs.historyTabBody
                             , detailTabButton RevTabDiff    msgs.historyTabDiff
                             , detailTabButton RevTabCompare msgs.historyTabCompare
@@ -394,6 +399,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                 , HP.class_ (ms btnClass)
                 , HP.role_ "tab"
                 , HP.aria_ "selected" (if isActive then "true" else "false")
+                , textProp "tabindex" (if isActive then "0" else "-1")
                 , HE.onClick (SetRevisionDetailTab tab)
                 ]
                 [ text (ms labelText) ]

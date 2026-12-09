@@ -116,7 +116,7 @@ scripts/cleanup-live-test-users.sh \
 
 ## 3. `docs/MANUAL_TESTS.md` との自動化カバレッジ対応表
 
-`docs/MANUAL_TESTS.md`（MT-1〜MT-74）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
+`docs/MANUAL_TESTS.md`（MT-1〜MT-77）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
 
 ### 外部から自動検証可能（本スイートでカバー）
 
@@ -188,6 +188,9 @@ scripts/cleanup-live-test-users.sh \
 | MT-72 | サイドバー文書行のピン留めアイコン化・重複表示解消と行メニュー導入（未ピン留め行の右側 `…` アイコン単独配置・ピン留め時の左側アクセント色＋`…` 左隣ピン SVG アイコン直接解除・冗長「ピン留め」バッジ不在・メニュー内アイコン付き「ピン留め／ピン解除」「複製」・WAI-ARIA `role="menuitem"` 準拠・末尾行上方向展開と非見切れ・`Escape` 閉鎖＆フォーカス復元／外側クリック閉鎖・クイックスイッチャーピンバッジ維持・ツールバー SVG ピンアイコン・ダークモード・360×640/320×568 コンパクト＆標準 44px）（`36-m60-sidebar-pin-icon-and-row-menu.spec.mjs`） | E2E | Windows ハイコントラストモード（`forced-colors: active`）および実機タッチ長押し操作の視覚・体感確認は単体テスト（`Spec.hs` / `browser-bridge.test.mjs`）および一部手動で補完 |
 | MT-73 | サイドバー上部・フィルタ＆フォルダ階層ツリーの折りたたみと一覧表示領域の拡張（PC 1280×800・1280×720 での既定折りたたみ・スリム上部クローム・一覧ヘッダ 1 行収まり・広い一覧表示領域、展開時のタグ／並び順 2 セレクト 1 行化＆重複フォルダ `<select>` 廃止＆`role="tree"` 階層ツリー、折りたたみ中の件数バッジ・`role="group"` サマリチップ［`text-overflow: ellipsis`＋フルパス `title`］・`配下フォルダも含む`・直接 `解除`・ルート未分類チップ、1280×560 短縦展開時の一覧最小高さ保証、ダークモード、モバイル 360×640/320×568 コンパクト＆標準 44px）（`37-m61-sidebar-filter-collapse-and-space.spec.mjs`） | E2E | Windows ハイコントラストモード（`forced-colors: active`）でのアクティブトグル・件数バッジ・サマリチップ枠線の視覚確認および実機 OS 文字拡大時の表示確認は単体テスト（`Spec.hs`）および一部手動で補完 |
 | MT-74 | 文書ごとの Markdown プレビュー状態ローカル記憶（IndexedDB `DB_VERSION = 7` `doc_view_modes` への文書別 `edit`/`split`/`preview` 明示切替記憶・未記憶文書 `ModeEdit` 既定・文書切替／リロード／URL 直接アクセス／戻る進む復元・サーバ DB 非保存＆別ブラウザ独立検証・プレーンテキスト経由／形式一時変更／狭幅縮小→再拡大の `ModeSplit` 記憶非破壊・詳細表示設定の端末ローカル ON/OFF［`記憶する`／`常に編集`］＆非破壊復元・オフライン切替復元・モバイル 360×640 タッチでの閲覧＆編集記憶／`ModeSplit` 安全フォールバック／横溢れゼロ・ログアウト時 `doc_view_modes` 全消去＋`rememberDocViewMode` 保持）（`38-m62-doc-preview-mode-persistence.spec.mjs`） | E2E | インストール済み PWA 実機（iOS Safari 独立ストレージ vs PC/Android Chrome ストレージ共有）、320×568・標準 44px・ダークモード視覚確認、マルチタブ `TabDocViewModeUpdated`、`local-*` 仮 ID 昇格 rename、上限 500 件 LRU 整理、完全削除／一括空にする掃除、および 401 失効経路は単体テスト（`browser-bridge.test.mjs` / `Spec.hs`）および一部手動で補完 |
+| MT-75 | 印刷 250 ブロック全展開・日本語 IME 括弧補完・マルチカーソル一貫化＆ステータスバー `N箇所` 表示・PlainText インデント・Markdown 境界修正（`39-m63-quality-and-accessibility.spec.mjs`） | E2E | 日本語 IME（PC / Android Chrome EditContext）実機変換確定、および 300 段落実ブラウザ印刷プレビュー PDF 目視確認は単体テスト（`editor-extensions.test.mjs` / `markdown-edit.test.mjs` / `Spec.hs`）および一部手動で補完 |
+| MT-76 | ゴミ箱タグ絞り込み（`GET /api/tags?status=trashed`）・`削除:` 日時表示・`deleted_desc`/`deleted_asc` 並び順切替と通常一覧復帰リセット・ショートカット個別リセット競合確認＆一括リセット確認バー・`text-transform` 全角英数変換のコード／URL／行頭字下げ保護＆動的文字数トースト（`39-m63-quality-and-accessibility.spec.mjs`・`11`/`21`/`32` 更新含む） | E2E | 複数ファイルインポートの失敗ファイル名表示・IndexedDB 所有者分離エビクション・一時通信断（`navigator.onLine === true`）後の指数バックオフ自動復帰および `localStorage` 同期ロックハートビートは単体テスト（`ApiSpec.hs` / `Spec.hs` / `browser-bridge.test.mjs`）および一部手動で補完 |
+| MT-77 | CSS Variables 単一ソースによるライト／明示ダーク／OS ダーク／`@media print` 配色切替・検索選択ハイライト WCAG AA（`>= 4.5:1`）コントラスト・`prefers-reduced-motion: reduce` 抑止・キーボード操作（スキップリンク・`tablist`・`role="tree"`・折りたたみガターマーカー `Enter`/`Space`）・モバイル 360×640 コンパクト 24px 最小タッチターゲット（`39-m63-quality-and-accessibility.spec.mjs`） | E2E | `prefers-contrast: more` の実機視覚確認およびスクリーンリーダー読み上げ実機確認は単体テスト（`Spec.hs` / `browser-bridge.test.mjs` / `editor-modules.test.mjs`）および一部手動で補完 |
 
 ### 外部からの自動化対象外（引き続き手動検証またはローカル検証）
 
