@@ -1339,3 +1339,223 @@
     - `e2e/` へ M62 専用 E2E テストを追加し、実ブラウザで複数 Markdown 文書ごとの編集／分割／閲覧の記憶・文書切替・リロード／URL 直接アクセス復元、プレーンテキスト経由およびウィンドウ幅縮小→再拡大での `ModeSplit` 記憶非破壊、表示設定 OFF（「常に編集」）切替と再 ON 復元、狭幅モバイル（360px）での編集／閲覧記憶と `ModeSplit` 安全フォールバック、オフライン利用、ログアウト時データ消去を検証し、既存 E2E 全件のリグレッションなしを確認する。
     - `docs/MANUAL_TESTS.md`（PWA インストール起動での確認および iOS／Chrome ストレージ共有差の留意点含む）・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/history/M62.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新し、完了アーカイブする。
 - **完了条件**: ブラウザおよび PWA で Markdown 文書ごとに編集・分割・閲覧のプレビュー状態が端末内 IndexedDB へローカル記憶（サーバ DB 非保存）され、文書再オープン・リロード・URL 直接アクセス時に同じ状態で開くこと、プレーンテキスト表示や一時的な狭幅縮小で記憶値が破壊されないこと、端末ローカルの表示設定で ON/OFF を切り替えられること、およびログアウト消去・オフライン仮 ID 昇格・完全削除掃除が `scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M63: エディタ品質・既存不具合修正とアクセシビリティ改善
+- **目的**: 既存機能に残る印刷時の長文欠落・日本語 IME 括弧補完・マルチカーソル不整合・インポート／ゴミ箱／ショートカット／オフライン同期・Markdown パーサ境界の不具合、および WCAG AA コントラスト／タッチターゲット／フォーカス視認性の課題をまとめて解消し、後続機能拡張の土台を整える。
+- **前提・制約**:
+  - 既存の厳格 CSP（`data:` URI 非依存・インラインスクリプト禁止）、CGI / Warp 両対応、およびモバイルファースト（コンパクト表示時の操作性と標準 44px 維持）を損なわない。
+  - `GET /api/tags` への `status` クエリ追加やゴミ箱並び順（`deleted_desc` / `deleted_asc`）追加は既存クライアントに対する後方互換を維持し、`docs/api/openapi.yaml` を同期更新する。
+- **作業項目**:
+  - **Phase 1（エディタコア・IME 括弧補完・マルチカーソル・Markdown 境界バグ修正）**:
+    - 印刷時の 250 ブロック無警告欠落を解消する（`AppCmdPrintDocument` 実行時の全ブロック展開または印刷用全展開、`src/client/web/styles/macros-print-stats.css` の切り詰め通知制御見直し、ツールバー／メニューへの印刷導線追加、`ModeEdit` 長文印刷時の案内整合）。
+    - 日本語 IME 入力中／確定直後の括弧自動閉じ・選択範囲囲み挙動を修正し、小説・日本語執筆向けペア（`『』`・`【】`・`〈〉` 等）を追加する（`src/client/web/editor/extensions.js`）。
+    - マルチカーソル利用時に独自コマンド（`applyInlineFormat`・`applyLineBlockEdit`・`applyInsertLink`・`applyInsertRuby`・`insertMarkdownSnippet`・括弧補完）が副カーソルを破棄せず全選択範囲へ適用されるよう改修し、ステータスバーへ選択箇所数を表示する。あわせて `insertMarkdownSnippet` へ `isolateHistory.of("full")` を付与して Undo 粒度を統一し、インデントコマンドとショートカットのフォーマット制約を整合させる。
+    - Markdown パーサ・折りたたみ・ルビ／傍点挿入の境界バグを修正する（`TamaTsuzura.Client.Markdown` のテーブル末尾エスケープ `\|`・HTML コメント閉じ行後続テキスト消失・空タイトル見出しスラグの `MarkdownFormatter` 整合、`src/client/web/editor-extensions.js` のリスト内インデント済みコードフェンス誤認識、`src/client/web/markdown-edit.js` の複数行／長文選択時の傍点・ルビ挿入安全化）。
+  - **Phase 2（インポート・ゴミ箱・ショートカット・拡張・オフライン同期の不整合修正）**:
+    - `TamaTsuzura.Client.FileTransfer` の `parseImportErrorObject`（`FromJSON FileImportError`）で JS 側から返却される `fileName` を保持・表示し、複数ファイルインポートの一部失敗時に失敗ファイル名を明示する。
+    - `TamaTsuzura.Server.Storage.listTags` および `GET /api/tags` へ `status=active|trashed|all` クエリを追加してゴミ箱タブのタグ絞り込み不整合を解消し、ゴミ箱一覧行の日時表示を `updatedAt` から `deletedAt` へ改めるとともに `deleted_desc` / `deleted_asc` 並び順を追加する（`docs/api/openapi.yaml` 同期）。
+    - `Update/Display.hs` の `OpResetTarget` に既存の `findResetConflicts` 連携を復活して衝突確認バナーを提示し、`OpResetAll` に確認ダイアログを追加する。
+    - `I18n.hs` の `localizeExtensionSummary` を見直して拡張が返す動的 `ExtensionResult.summary` を活かせるようにし、`TextTransform.normalizeFullwidthAlnum` へコードブロック／URL／行頭字下げ全角空白の保護オプションを追加する。
+    - `src/client/web/bridge/offline-store.js` の `persistCursorRecords`（`doc_cursor_positions`）における複数ユーザー利用時の他ユーザーレコード誤エビクションを所有者分離へ修正し、`putDocViewMode` の不要全件走査と併せて `IDBKeyRange` による所有者単位件数判定へ統一する。
+    - `Update/OfflineSync.hs` および `Update/Documents.hs` で一時通信エラー時に `navigator.onLine === true` のまま `NetworkOffline` へ固着しないよう状態遷移を是正し、5xx / 429 応答時の指数バックオフ自動再試行と `localStorage` フォールバック同期ロックのリース延長（ハートビート）を実装する。
+  - **Phase 3（WCAG AA・アクセシビリティ・CSS トークン整理・E2E 検証と完了アーカイブ）**:
+    - `.cm-searchMatch-selected`（`src/client/web/editor-entry.js`）の配色を WCAG AA（コントラスト比 4.5:1 以上）へ修正し、マクロ録画停止ボタン等の 24px 未満タッチターゲットを最低 24px 以上（標準密度では 44px）へ是正する。
+    - 折りたたみガターマーカーへ `tabindex="0"`・キーボード（`Enter` / `Space`）操作を追加し、`.tt-input:focus` / `.cm-focused` のダークテーマ時フォーカスリング視認性改善、`role="tablist"` / `role="tree"` の WAI-ARIA・矢印キー補完、本文スキップリンク、`prefers-contrast: more`・`prefers-reduced-motion` のカバー漏れを修正する。
+    - `src/client/web/styles/tokens.css` のダークトークン重複を整理し、`tokens.css` および `src/client/web/styles/navigation-organize.css` の `:not([data-theme="light"])`（および `src/client/web/styles/layout.css` の `.tt-toast` OS ダーク対応漏れ）を将来テーマ追加に耐えるセレクタ構造（`:root:is([data-theme="system"], :not([data-theme]))` 相当）へ統一する。
+    - Haskell / JS 単体テストおよび Playwright E2E を追加・実行し、`docs/api/openapi.yaml`・`docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/history/M63.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新する。
+- **完了条件**: 対象とした既存不具合・不整合・WCAG AA コントラスト／フォーカス／キーボード操作欠損がすべて解消され、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で回帰なく検証できること。
+
+---
+
+## M64: クライアント描画・IndexedDB・Wasm 起動とサーバ書き込みの性能最適化
+- **目的**: 数 MB の長文編集・大量文書キャッシュ・モバイル回線での初回起動・高頻度保存におけるクライアント／サーバ双方の実測ボトルネックを解消し、大容量・長期運用でも軽快な操作感を維持する（[backlog.md](./backlog.md) の並行書き込みロック最適化取り込み）。
+- **前提・制約**:
+  - 既存のセキュリティ境界（所有者分離・複合主キー `["ownerId", "docId"]`・ログアウト時完全消去・厳格 CSP）および CGI ステートレス設計を維持する。
+  - SQLite スキーマ変更および IndexedDB スキーマアップグレード時は既存データの無損失移行と整合性検証・再計算手段を用意する。
+- **作業項目**:
+  - **Phase 1（クライアント描画・イベント・スクロール同期の最適化）**:
+    - `editor-entry.js` の `cursorMoved` 通知を rAF／短時間スロットル化し、矢印キー連打やドラッグ選択時の不要なアプリ全体 VDOM 再構築を抑止する。
+    - 検索パネル展開中のマッチ件数算出（`computeSearchStatus`）を文書バージョン単位のキャッシュ＋二分探索 O(log N) へ改め、カーソル移動ごとの最大 10,000 件フルスキャンを廃止する。
+    - `src/client/web/bridge/layout-scroll.js` の `collectPreviewSourceBlocks` による毎アニメーションフレームの `querySelectorAll` + `getBoundingClientRect()` を廃止し、プレビュー更新／リサイズ時のみブロック座標テーブルをキャッシュして O(log N) 二分探索で双方向スクロール同期する。
+    - `src/client/web/bridge/mobile-viewport.js` の `document.body` 全配下 `MutationObserver` をモーダル専用領域または状態通知へ限定し、non-passive `wheel` リスナーを縦書きプレビュー有効時／プレビュー要素限定へ絞る。
+    - `ModeEdit` でアウトライン展開中の 180ms ごと全文 Markdown パースを軽量見出しスキャン＋デバウンス化し、目標文字数設定時の非表示統計ポップオーバー算出も遅延／デバウンス化する。
+  - **Phase 2（IndexedDB ストア最適化と Wasm 並列起動・サイズ削減）**:
+    - IndexedDB `cached_docs` を軽量メタデータストアと本文ストアへ分離（安全マイグレーション付き）し、一覧取得・LRU タイムスタンプ更新時の全件本文デシリアライズおよび数 MB 本文フル書き換えを廃止する。
+    - `offline-store.js`・`draft-storage.js` の全ユーザー別クエリへ `IDBKeyRange` による所有ユーザー範囲走査を適用する。
+    - `src/client/web/index.js` の静的トップレベル `import "./editor-bridge.js"` を動的 `import()` へ変更して Wasm ダウンロードと並列化（またはエディタ表示時遅延ロード）し、`src/client/web/build-assets.mjs` でハッシュ付き `.wasm` / コア JS へ `<link rel="preload">` / `<link rel="modulepreload">` ヒントを自動注入する。あわせて `deploy_assets/setup.sh` の `PUBLIC_URL_PATH` 展開処理およびデプロイバンドル検証を同期更新し、サブディレクトリ CGI 配置時にも preload / modulepreload パスが正しく展開されることを保証する。
+    - `src/client/src-core/` に残存する不要な `Show` 導出を `#ifndef WASM` で整理し、Wasm バイナリサイズの増加を抑制する。
+  - **Phase 3（サーバ書き込みロック短縮・静的配信最適化・計測検証と完了アーカイブ）**:
+    - `TamaTsuzura.Server.Storage.Schema` の `userStorageBytesInTx` による `BEGIN IMMEDIATE` 保持中の全 BLOB フルスキャンを廃止し、ユーザー単位の使用バイトカウンタ（稼働中・ゴミ箱別の内訳または文書別サイズ列を保持し M71 のゴミ箱占有量表示でも再スキャン不要とする設計、トランザクション内差分更新＋整合性再計算用管理 CLI サブコマンド付き）へ移行する。
+    - `TamaTsuzura.Server.Static` の `canonicalizePath rootDir` を起動時キャッシュして Warp 静的配信のリクエスト毎 I/O を削減する。
+    - 大容量文書・多数文書での前後計測、単体テスト・Playwright E2E・Wasm サイズガード確認を行い、`docs/MANUAL_TESTS.md`・`docs/project/features.md`・`docs/project/backlog.md`・`docs/project/history/M64.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新する。
+- **完了条件**: 対象ボトルネック（カーソル移動再描画・分割スクロール毎フレームリフロー・IndexedDB 全件本文読込・Wasm 起動ウォーターフォール・サーバ書込トランザクション内全 BLOB スキャン）が解消・計測確認され、`scripts/check.sh`・Playwright E2E・Wasm サイズガードを通過すること。
+
+---
+
+## M65: 全文検索（FTS5）と高度な横断検索・文書クイックジャンプ強化
+- **目的**: 数千文書規模でも高速かつ高精度に文書を探せる SQLite FTS5 全文検索と複数語／複数タグ／スニペット付き横断検索を実現し、あわせてクイックスイッチャー・コマンドパレットからの文書内見出し／行番号ジャンプを整備する（[backlog.md](./backlog.md) 取り込み）。
+- **前提・制約**:
+  - **FTS5 トークナイザ事前検証ゲート**: `direct-sqlite` および配布ターゲット環境（Ubuntu 22.04 ベース等）の SQLite3 ビルドで FTS5 および `trigram` トークナイザが利用可能かを実装着手前に実測検証し、1〜2 文字の日本語クエリ時の安全なフォールバック（`LIKE` 併用等）を含めて正確な日本語部分一致を保証する。
+  - CGI の 1 リクエスト 1 プロセス制約とモバイル狭幅画面での操作性を両立し、API 拡張時は `docs/api/openapi.yaml` を同期更新する。
+- **作業項目**:
+  - **Phase 1（SQLite FTS5 導入・クエリ表現力強化・オンライン／オフライン検索仕様統一）**:
+    - 事前検証ゲート通過後、`documents` と同期する FTS5 仮想テーブル・トリガおよび既存データ再構築マイグレーションを実装する。
+    - 横断検索クエリを拡張し、スペース区切り複数語 AND、除外（`-term`）、複数タグ AND/OR 絞り込み（`tags=...&tag_mode=and|or`）、`untagged=true`・形式（`format`）・ピン留め（`pinned=true`）フィルタに対応する。
+    - オンライン検索とオフライン検索の対象フィールド（タイトル・本文・フォルダ・タグ）および大文字小文字正規化仕様を統一し、サイドバー検索入力へデバウンス検索を導入する。
+  - **Phase 2（検索結果スニペット表示・一致箇所ジャンプ・保存済み検索・プレビュー内検索）**:
+    - 検索結果 API／UI に本文一致スニペットと一致件数ハイライトを追加し、結果クリックで文書を開いた際にエディタ内検索へ自動連携して先頭ヒット行へジャンプできるようにする。
+    - 頻用する複合フィルタを保存・1 クリック呼び出しできる保存済み検索（スマートビュー、M54 `UserPreferencesPayload` 経由のマルチ端末同期＋ローカル IndexedDB 永続化対象）を追加する。
+    - プレビュー専用モード（`ModePreview`）でも文書内検索・ハイライト移動を利用可能にする。
+  - **Phase 3（クイックスイッチャー全件カバレッジ・`@` 見出し／`:` 行ジャンプ・E2E・完了アーカイブ）**:
+    - クイックスイッチャーがサイドバーの現フィルタや 1 ページ目外の文書を取りこぼさないよう検索連携を強化し、一致文字ハイライトと MRU 履歴の IndexedDB 永続化を追加する。
+    - パレットへ `@`（現在文書の見出しジャンプ）、`:`（行番号ジャンプ）、`>`（コマンドモード切替）を導入し、ステータスバーの行・列表示クリックからも行ジャンプ UI（既存 `jumpToSourceLine` 活用）を開けるようにする。
+    - 単体テスト・Live API テスト・Playwright E2E を追加し、`docs/api/openapi.yaml`・`docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/backlog.md`・`docs/project/history/M65.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新する。
+- **完了条件**: FTS5 による高速な日本語部分一致検索・複数語／複数タグ／除外検索・スニペット＆一致箇所ジャンプ・プレビュー内検索・パレット `@`/`:` ジャンプおよび行ジャンプ UI がオンライン／オフライン整合を含めて動作し、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M66: 文書一括操作・フォルダ／タグ管理・ZIP／Frontmatter ＆ D&D インポート・テンプレート
+- **目的**: 増えた文書の複数選択バッチ整理・フォルダ／タグの一括メンテナンス・ZIP／YAML Frontmatter 往復インポート・ドラッグ＆ドロップ取り込み・文書テンプレートにより、日常の文書整理と外部資産移行を完結させる。
+- **前提・制約**:
+  - 一括更新系 API はすべて CSRF 検証付き単一 SQLite トランザクションで原子的に実行し、共有ホスティング CGI のタイムアウト・メモリ上限および 32-bit Wasm メモリ制約を超えないようバッチ件数上限・逐次ストリーミング処理を徹底する。
+  - ZIP インポートは外部 npm 依存ゼロの軽量デコーダでファイルサイズ・エントリ数・圧縮比（ZIP bomb 対策）・パストラバーサルを厳格検証する。
+- **作業項目**:
+  - **Phase 1（文書複数選択・バッチ操作 API とフォルダ／タグ管理）**:
+    - サーバ側へ `POST /api/documents/batch`（一括フォルダ移動・タグ追加／削除・ピン切替・ゴミ箱移動・復元・完全削除）を追加し、既存のゴミ箱一括直列 HTTP 処理もバッチ API へ置き換える。
+    - サイドバーへ複数選択モードと一括操作バー（モバイル狭幅・コンパクト対応）を追加する。
+    - フォルダ管理 API/UI（`POST /api/folders/rename` による子孫パス含む一括リネーム、`POST /api/folders/delete` によるルート退避または配下ゴミ箱移動、ツリー行からの配下直接新規作成）およびタグ管理 API/UI（`GET /api/tags` 件数返却、`POST /api/tags/rename` 統合対応、`DELETE /api/tags/{tag}` 一括削除）を実装する（`docs/api/openapi.yaml` 同期）。
+  - **Phase 2（ZIP／Frontmatter インポート・ドラッグ＆ドロップ・複数ファイル逐次取込）**:
+    - M52 のフォルダ階層＋YAML Frontmatter 付き ZIP エクスポートと対称な ZIP インポート機能（事前プレビュー・重複方針・フォルダ／タグ／ピン／形式の復元・安全クランプ＆ZIP bomb 検証）を実装する。
+    - 通常 `.md` インポート時にも任意で YAML Frontmatter のメタデータ復元に対応し、エディタ／サイドバーへの `.md` / `.txt` / `.json` / `.zip` ドラッグ＆ドロップ取り込みを追加する。
+    - 既存の複数 `.md`/`.txt` 一括インポートを 1 ファイルずつ逐次読込・送信（32-bit Wasm 省メモリ化）へ改修し、進捗表示・キャンセル・クォータ超過時の早期停止を追加する。
+  - **Phase 3（文書テンプレート機能・E2E・完了アーカイブ）**:
+    - 文書テンプレートの登録・管理（SQLite 永続化＋オフラインキャッシュ対応の専用フラグまたはテンプレート管理 API）と、`{{date}}`・`{{datetime}}`・`{{title}}` 等の変数展開付き「テンプレートから新規作成」導線（新規作成メニュー＆コマンドパレット）を実装する。
+    - 単体テスト・Live API テスト・Playwright E2E を追加し、`docs/api/openapi.yaml`・`docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/history/M66.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新する。
+- **完了条件**: 複数選択による一括整理、フォルダ／タグのリネーム・統合・削除、ZIP／Frontmatter 往復復元と D&D インポート、およびテンプレート新規作成がオンライン／オフライン整合と安全制約のもと動作し、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M67: Markdown プレビュー・日本語／小説執筆・縦書き・執筆統計・文書間リンクの深化
+- **目的**: TamaTsuzura の強みである日本語執筆・小説原稿・Markdown プレビュー体験を大幅に引き上げ、PlainText 縦書きプレビュー・拡張 Markdown 記法・直接タスク切替・章別文字数・文書間リンクを一貫して提供する（[backlog.md](./backlog.md) の `Common.Ruby` 傍点エッジケース取り込み）。
+- **前提・制約**:
+  - ゼロ外部 CDN・厳格 CSP 準拠を維持し、プレビュー側コードハイライトや拡張 Markdown は純粋 Haskell または既存の軽量ロジックで安全に描画する（`SafeUrl` 検証と XSS 防御を維持）。
+  - 既存の縦書き互換制約（[BROWSER_COMPATIBILITY.md](../BROWSER_COMPATIBILITY.md)）との整合を保つ。
+- **作業項目**:
+  - **Phase 1（PlainText プレビュー解禁・Markdown 拡張・タスク直接トグル・プレビューハイライト）**:
+    - 既存の PlainText ルビ・傍点・縦書き HTML レンダラを画面プレビューへ接続し、`FormatPlainText` でも横書き／縦書きプレビュー（および分割プレビュー）を利用可能にする。あわせて M62 の文書別表示モード記憶（`doc_view_modes`）および `FormatPlainText` の `ModeEdit` 強制正規化・関連テスト契約をプレビュー対応へ整合更新する。
+    - `TamaTsuzura.Client.Markdown` に YAML Frontmatter の認識（メタデータカード表示または非表示）、CJK 文字間ソフトブレイクの不要半角スペース抑止（＋GFM 改行設定）、脚注（`[^1]`）、コールアウト（`> [!NOTE]` 等）、参照スタイルリンク、動的 `[TOC]`、リンク `title` 属性保持を追加する。
+    - プレビュー上のタスクリストチェックボックスをクリックして元 Markdown の `[ ]` / `[x]` を直接トグルできる機能（読み取り専用／ゴミ箱時は従来通り無効）、およびプレビュー・スタンドアロン HTML のコードブロック構文ハイライトを実装する。
+  - **Phase 2（日本語・小説組版・エディタ入力補助・ルビエッジケース修正）**:
+    - `splitTateChuYoko` を全角 `！？` / `！！` / `？？` / `？！` および 1 桁半角数字へ拡張し、ライブ縦書き CSS に `text-align: justify`・`line-break: strict`・段落字下げオプション、スタンドアロン縦書き HTML にマウスホイール横スクロール補助と印刷時タイトル出力を追加する。
+    - CodeMirror 側へルビ・傍点のシンタックスハイライト＆閉じ忘れ／長文親文字のインライン注意表示、スマートペースト（選択テキストへの URL ペースト自動リンク化・TSV の Markdown テーブル化）、Markdown テーブル編集支援（挿入・Tab セル移動・行／列操作）、タスクリスト完了状態（`[ ]` ↔ `[x]`）切替ショートカット（既存の書式切替 `ScChecklist` とは別操作）、番号付きリスト自動リナンバリングを追加する。
+    - `TamaTsuzura.Common.Ruby.normalizeRubyText` の傍点内ネスト記法・バッククォート隣接時の非べき等エッジケース（[backlog.md](./backlog.md) 記載）を修正する。
+  - **Phase 3（執筆統計精度向上・形式変換エクスポート改善・文書間リンク／バックリンク）**:
+    - `TamaTsuzura.Client.EditorBridge.computeWritingStats` で Markdown 記法・URL・HTML コメントを除外した実本文文字数を算出し、アウトライン見出し（章・節）ごとの文字数表示、選択範囲の原稿用紙換算、漢字率／会話文比率、読了速度設定を追加する。
+    - 形式変換エクスポートモーダルへ変換結果プレビュー、投稿サイト固有制限（小説家になろうのルビ文字数上限等）警告、HTML 形式の `text/html` リッチテキストコピー、前回選択オプション永続化、`renderBlocksAsNovelPlainText` のコード内 `《` エスケープ保護を追加する。
+    - 文書間リンク（`[[文書タイトル]]` 補完・アプリ内 `/documents/<id>` の SPA 遷移）およびメタデータ／サブパネルでのバックリンク一覧表示（サーバ側リンク索引／`GET /api/documents/{id}/backlinks` API＋オフラインキャッシュ内フォールバック）を実装する。
+  - **Phase 4（Playwright E2E・ドキュメント同期・完了アーカイブ）**:
+    - 単体テスト・QuickCheck プロパティテスト・Live API テスト・Playwright E2E を追加し、`docs/api/openapi.yaml`・`docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/BROWSER_COMPATIBILITY.md`・`docs/project/features.md`・`docs/project/backlog.md`・`docs/project/history/M67.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新する。
+- **完了条件**: PlainText 縦書きプレビュー、YAML Frontmatter・脚注・コールアウト・タスク直接トグル・コードハイライト、縦書き組版＆スマートペースト＆テーブル支援、正確な執筆統計＆章別文字数、形式変換プレビュー＆リッチコピー、および文書間リンク／バックリンクが `scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M68: リビジョン履歴・ドラフト管理・3-way マージの高度化
+- **目的**: 長期執筆やマルチ端末編集において、目的の過去版を素早く見つけて安全に再利用でき、書きかけドラフトの見落としや複雑な競合解決の負荷を減らす（[backlog.md](./backlog.md) の競合解決 UI 改善項目取り込み）。
+- **前提・制約**:
+  - [REQUIREMENTS.md](../REQUIREMENTS.md) の「明示的保存によるリビジョン確定」を既定モデルとして厳守し、自動保存系オプションを設ける場合も明示的オプトインかつ履歴を不必要に肥大化させない設計とする。
+  - 共有ホスティング CGI での再構成負荷を抑える既存方針（[features.md](./features.md)）との整合を保ち、`GET /api/documents/{id}/revisions/{revision}` は `context` 未指定または既定 `3` のときは従来通り保存済み `diff` を無再構成で返す高速パスを維持し、明示的に別コンテキスト行数（`0..50`）を指定された場合のみチェックポイントから再構成する。
+  - SQLite スキーマ拡張・API 変更は後方互換を維持し、`docs/api/openapi.yaml` を同期更新する。
+- **作業項目**:
+  - **Phase 1（リビジョンメモ・名前付きスナップショット・変更量サマリ・過去版フォーク）**:
+    - `document_revisions` へ任意メモ（`note`）・名前付きスナップショットラベル（`snapshot_label`）・変更行数（`added_lines` / `removed_lines`）を追加し、保存前差分モーダルおよび履歴パネルからメモ／ラベル付与と名前付き版フィルタを行えるようにする。
+    - 履歴パネルへ過去版の別文書複製（フォーク）・エクスポート／コピー、履歴キーワード検索、現在編集中の未保存ドラフトと過去版の直接比較、および単一リビジョン詳細 API（`GET /api/documents/{id}/revisions/{revision}`）の任意 `context` 行数切替（`context` 未指定／`3` 時の無再構成高速パス維持）を追加する。
+  - **Phase 2（ドラフトセンター・3-way マージ UI 強化・完全バックアップ選択肢）**:
+    - 全フォルダ・ページ横断で未保存ローカルドラフトおよび未同期保存キューを一望・確認・一括同期・破棄できる「ドラフトセンター」モーダルを追加する。
+    - 3-way マージモーダルのカスタム編集欄を拡張し、マージ結果全文の事前差分プレビュー、共通祖先（Base）からの双方変更対比、キーボード操作（次競合移動・採用切替）、および解決結果の別名文書保存導線を追加する（[backlog.md](./backlog.md) の競合解決 UI 高度化の一部取り込み）。
+    - オプトインのアイドル自動保存設定（または履歴を汚さない下書き退避運用）と、ゴミ箱・リビジョン履歴を含めた完全バックアップ出力オプションを検討・実装する。
+  - **Phase 3（Playwright E2E・ドキュメント同期・完了アーカイブ）**:
+    - 単体テスト・Live API テスト・Playwright E2E を追加し、`docs/api/openapi.yaml`・`docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/backlog.md`・`docs/project/history/M68.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新する。
+- **完了条件**: リビジョンメモ・名前付きスナップショット・変更行数表示・過去版フォーク・ドラフトセンターおよび強化された 3-way マージモーダルがオンライン／オフライン整合を保って動作し、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M69: Haskell 拡張機構 v2・同梱拡張拡充・マクロ＆ショートカット強化
+- **目的**: TamaTsuzura のコアコンセプトである Haskell 拡張の表現力と実用カタログを飛躍的に広げ、キーボードマクロ・ショートカット管理をパワーユーザーの日常自動化に耐える水準へ仕上げる。
+- **前提・制約**:
+  - `src/extension-api/` の純粋値型ベース疎結合境界を維持し、将来の外部 `.wasm` 動的ロード／Web Worker 分離（[backlog.md](./backlog.md)）へ後方互換で移行できる設計とする。
+  - 拡張設定・マクロ・ショートカットの新規フィールドは M54 マルチ端末サーバ同期および JSON 入出力と後方互換を保つ。
+- **作業項目**:
+  - **Phase 1（新規同梱拡張の追加と拡張クイックバー改善）**:
+    - 同梱拡張として `japanese-manuscript-formatter`（行頭一字下げ付与／解除・三点リーダー／ダッシュ偶数化・`！？` 後全角アキ・句読点統一）、`markdown-table-tools`（全角幅考慮の GFM テーブル列揃え・CSV/TSV 相互変換）、`markdown-structure-tools`（見出しレベル一括昇降・参照リンク変換・Markdown 記法除去）を追加する。
+    - 拡張クイックバーの「各拡張先頭 1 コマンド固定（`take 1`）」制約を解消し、ユーザーが任意の拡張コマンドをピン留め・並び替えできるようにする。
+  - **Phase 2（`ExtensionApi` v2：メタデータ・保存前フック・校正診断・対話パラメータ）**:
+    - `ExtensionContext` / `ExtensionResult` を拡張し、文書メタデータ（タイトル・フォルダ・タグ）の参照／変更（Frontmatter 双方向同期等）、保存前フック（Format on Save 等のオプトイン自動実行）、および型付き・実行時対話パラメータ入力（`Bool` トグル・`Int` 範囲・自由入力）をサポートする。
+    - 診断プロトコル（範囲・重要度・メッセージ・修正候補）と校正結果パネル／CodeMirror 波線ハイライト／Quick Fix を導入し、同梱校正拡張 `japanese-prose-lint`（表記揺れ・文末連続・括弧対応漏れ・ら抜き言葉・長文警告等）を実装する。
+  - **Phase 3（キーボードマクロ＆ショートカット管理の高度化・E2E・完了アーカイブ）**:
+    - マクロ管理モーダルで全ステップ閲覧（先頭 8 件制限撤廃）・日本語ステップラベル化・ステップ削除／並び替え・スロット複製・削除確認・再生中断に対応し、`ShortcutTarget` へ `TargetMacroSlot` を追加して任意スロットへの直接ショートカット割り当てを可能にする。あわせて検索クエリ・置換・拡張パラメータのスナップショット記録および行移動／行複製の録画に対応する。
+    - ショートカットモーダルへ検索・キー逆引き・変更済みフィルタを追加し、新規作成・縦書き・保存前差分・サイドバー開閉・全折畳／展開・履歴／整理開閉等を割り当て対象へ拡充する。さらに狭幅タッチ端末でも外部キーボード利用時はカスタマイズを許可する。
+    - 単体テスト・Playwright E2E を追加し、`docs/api/openapi.yaml`（`UserPreferencesPayload` 同期フィールド拡張）・`docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/backlog.md`・`docs/project/history/M69.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新する。
+- **完了条件**: 新規同梱拡張群・拡張クイックバーピン留め・`ExtensionApi` v2（メタデータ／保存前フック／日本語校正診断／対話入力）・マクロ編集＆スロット直接ショートカット・ショートカット検索が `scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M70: モバイル片手操作・テーマ拡充・多言語化 (i18n)
+- **目的**: モバイルファースト体験の残課題である文書一覧側の片手操作最適化とメニュー構造化を完了し、長文執筆向け追加テーマおよび日英 UI 言語切替を実現する（[backlog.md](./backlog.md) の片手操作最適化・多言語化 2 件取り込み）。
+- **前提・制約**:
+  - 既存のレイアウト密度（自動／標準 44px／コンパクト）および M54 マルチ端末同期（`SyncedDisplaySettings`）・ゲスト表示設定（FOUC 防止）と後方互換を維持する。
+  - テーマ追加時は M63 で整理した `tokens.css` 構造に基づき、印刷（`@media print`）および `forced-colors: active` との整合を検証する。
+- **作業項目**:
+  - **Phase 1（文書一覧サイドバー片手操作とモバイルメニュー／モーダル最適化）**:
+    - 狭幅モバイルの文書一覧画面へ片手操作向け下部操作バー（新規作成・メニュー・通常／ゴミ箱タブ・検索／絞込・クイック切替等）および左右利き手配置切替を導入する（[backlog.md](./backlog.md) 取り込み）。
+    - エディタの「その他 (`…`)」オーバーフローメニュー（約 20 項目）をカテゴリ見出し・区切り線で構造化し、モバイル詳細設定のシート化、ソフトキーボード展開時下部ドックからのプレビュー／検索アクセス改善、およびタッチ端末モーダル起動時の自動キーボード誤起動抑止を実装する。
+  - **Phase 2（セピア／和紙調・ハイコントラストテーマと文字サイズ拡充）**:
+    - 配色テーマへ **セピア（和紙調）** および **ハイコントラスト** を追加し、文字サイズへ XL（20px / 22px）を追加する（`Common/Preferences.hs`・`OfflineSync.hs`・`docs/api/openapi.yaml` 同期）。
+    - エディタ・プレビュー・差分・コードハイライト・チェックボックスの全トークンで WCAG AA（ハイコントラストは AAA 相当）コントラストを検証する。
+  - **Phase 3（多言語化対応：英語 UI・動的切替・残存直書き文言解消と完了アーカイブ）**:
+    - 英語メッセージカタログ（`enMessages`）と複数形・語順対応フォーマッタを実装し、`DisplaySettings.locale`（自動／日本語／英語、M54 `SyncedDisplaySettings` 同期対象かつ起動画面 `src/client/web/messages.js` 連動のためゲスト `localStorage` にも保持）による動的切替と `<html lang>` 同期を整備する（[backlog.md](./backlog.md) 取り込み）。
+    - `src/client/web/editor/{extensions,macro-runner}.js`・`src/extension-api/src/TamaTsuzura/ExtensionApi.hs`・`src/client/src-core/TamaTsuzura/Client/View/{Editor,List}.hs` 等に残存する直書き日本語／英語文言・全角括弧連結を解消する。
+    - 単体テスト・Playwright E2E を追加し、`docs/api/openapi.yaml`・`docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/backlog.md`・`docs/project/history/M70.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新する。
+- **完了条件**: モバイル文書一覧の片手下部操作と構造化メニュー、セピア／ハイコントラストテーマ＋XL 文字サイズ、および日英 UI 言語切替（直書き文言ゼロ）が `scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M71: アカウント・ストレージ可視化・ゴミ箱自動削除・読み取り専用公開共有
+- **目的**: ユーザーが自身のストレージ消費やログイン中端末を安全に管理でき、ゴミ箱の自動整理や執筆物の安全な読み取り専用共有までアプリ内で完結できるようにする。
+- **前提・制約**:
+  - すべての新機能は CGI 互換の完全ステートレス設計（SQLite 永続化）とし、公開共有リンクは未認証アクセス境界を厳格に限定（読み取り専用・他文書および非公開メタデータ非露出・`Cache-Control` / `Referrer-Policy` / 厳格 CSP 準拠）する。
+  - アカウント削除・セッション失効・公開設定変更には CSRF 検証（退会はパスワード再認証も必須）を強制する。
+- **作業項目**:
+  - **Phase 1（ストレージ使用量・クォータ可視化とゴミ箱自動期限削除）**:
+    - M64 の使用量カウンタを活用し、`GET /api/auth/storage-usage`（稼働中文書数・ゴミ箱文書数・上限・総使用量・ゴミ箱占有量・容量上限）を実装し、アカウント設定モーダルへ進捗バー・80% 警告・文書別リビジョン上限表示および IndexedDB ローカルキャッシュ使用量表示／手動クリアボタンを追加する。
+    - ゴミ箱の自動期限削除（ユーザー別保持期間設定：無効／7／30／90 日等、一覧での残り日数表示、CGI 互換の遅延パージ＋管理 CLI 連動）を実装する。
+  - **Phase 2（アクティブセッション管理とセルフサービス退会）**:
+    - `sessions` テーブルへ公開用 `session_id`・User-Agent 要約・作成／最終アクセス元 IP を追加し、`GET /api/auth/sessions`・`DELETE /api/auth/sessions/{sessionId}` および「現在の端末以外をすべてサインアウト」UI を実装する。
+    - オフライン時でもアカウント設定モーダルのローカル設定・プロフィール閲覧を可能にし、パスワード再認証付きのセルフサービスアカウント削除（`DELETE /api/auth/account`）を追加する。
+  - **Phase 3（読み取り専用公開リンク共有・E2E・完了アーカイブ）**:
+    - ランダム高エントロピートークン・有効期限・任意パスコード（ブルートフォース防御用レート制限付き）・公開停止／トークン再発行を備えた読み取り専用共有テーブル・API（`POST/DELETE /api/documents/{id}/share`・公開閲覧エンドポイント）および共有管理モーダル・公開閲覧ビュー（横書き／縦書きプレビュー対応）を実装する。あわせて公開閲覧ルート（例: `/shared/<token>`）向けに `deploy_assets/templates/htaccess.in`・`TamaTsuzura.Server.Static`・`src/client/web/sw.js`（公開 API 応答の非キャッシュ・ナビゲーション整合）を同期更新する。
+    - 単体テスト・Live API テスト・Playwright E2E を追加し、`docs/api/openapi.yaml`・`docs/DEPLOY.md`・`docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/history/M71.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新する。
+- **完了条件**: ストレージ使用量＆ゴミ箱自動削除、セッション一覧＆個別失効、セルフサービス退会、および読み取り専用公開リンク共有が CGI / Warp 双方で安全に動作し、`scripts/check.sh`・Live API・Playwright E2E・`docs/MANUAL_TESTS.md` で検証できること。
+
+---
+
+## M72: セルフホスト運用強化・CI クロスブラウザ／実 CGI 検証・テスト／状態管理リファクタリング
+- **目的**: セルフホスト長期運用の管理性・セキュリティ・観測性を完成させるとともに、実 CGI・クロスブラウザ CI 検証と巨大テスト／状態管理モジュールの構造改善によって中長期の開発速度と品質を担保する（[backlog.md](./backlog.md) の Warp 接続プール取り込み）。
+- **前提・制約**:
+  - 既存の機能仕様・外部 API 契約・CGI デプロイ手順を破壊しないリファクタリング・運用拡充とする。
+  - CI 実行時間の過度な膨張を避けるため、クロスブラウザ E2E は重点スモークスイートとフル実行（定期／手動トリガ等）を適切に設計する。
+- **作業項目**:
+  - **Phase 1（セルフホスト運用・管理 CLI・セキュリティ・Warp 接続プール）**:
+    - `tamatsuzura-admin` へ `wal-checkpoint`・`vacuum`・`integrity-check`・`db-info`（DB/WAL サイズ・ユーザー別使用量・期限切れセッション数）・`revoke-sessions --username <name>` および `deploy_assets/` の定期メンテ用 cron サンプルを追加する。
+    - `deploy_assets/setup.sh` の `.htaccess` HTTPS リダイレクトにおける `TRUSTED_PROXIES` 整合、`Middleware.hs` / `htaccess.in` への `Cross-Origin-Opener-Policy` / `Cross-Origin-Resource-Policy` ヘッダおよび `icons/*` キャッシュ制御追加、CI サーババイナリの配布ターゲット glibc 整合を確認・整備する。
+    - Warp 常駐モードへ SQLite 接続プール（[backlog.md](./backlog.md) 取り込み）・構造化アクセス／エラーログ・グレースフルシャットダウン設定を導入する。
+  - **Phase 2（CI の実 CGI 検証・クロスブラウザ E2E・Lint／ロックファイル整備）**:
+    - GitHub Actions CI に `tamatsuzura-cgi` 実起動（CGI/1.1 環境変数）および Apache `.htaccess` ルーティング／サイドカー圧縮／秘匿ファイル遮断の自動検証ジョブを追加する。
+    - Playwright へ WebKit / Firefox の主要スモーク E2E（Safari/iOS 既知回避策・縦書き・オフライン・認証等）を追加し、`e2e/` へロックファイルを導入（`.gitignore` の `e2e/package-lock.json` 整合または `pnpm` ロックファイル統一を含む）するとともに、`.github/workflows/ci.yml` の JS 単体テスト二重実行を解消する。
+    - `scripts/lint.sh` または CI へ JS/CSS/Shell（ShellCheck）・OpenAPI スキーマ検証を統合する。
+  - **Phase 3（巨大テスト・状態管理モジュール分割リファクタリングと完了アーカイブ）**:
+    - `src/client/test/Spec.hs`（22,385 行）をドメイン別テストモジュール（Auth / Documents / Editor / Markdown / OfflineSync / Revisions / Extensions / Macros / Shortcuts / BackupZip 等）へ分割し、コンパイル速度と保守性を改善する。
+    - `ClientState`（178 フィールド）および `ClientAction`（361 コンストラクタ）をドメイン別サブステート／サブアクションへ段階的に再編し、アクション分類器（`mayAffectPreview`・`mayAffectWritingStats` 等）の書き漏れリスクを型構造で低減する。
+    - `scripts/check.sh`・Playwright E2E・`docs/DEPLOY.md`・`docs/DEV.md`・`docs/MANUAL_TESTS.md`・`docs/project/architecture.md`・`docs/project/backlog.md`・`docs/project/history/M72.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期更新する。
+- **完了条件**: 拡張された `tamatsuzura-admin`・セキュリティヘッダ・Warp 接続プール＆構造化ログ、CI での実 CGI 検証・WebKit/Firefox スモーク E2E・追加 Lint、および `Spec.hs` / `ClientState` / `ClientAction` の分割リファクタリングが全既存テスト無回帰で完了し、`scripts/check.sh`・CI・`docs/MANUAL_TESTS.md` で検証できること。
