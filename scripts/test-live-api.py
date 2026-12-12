@@ -1471,6 +1471,221 @@ def _run_authenticated_steps(
 
     run_step(ctx, "M54 User preferences & per-document cursor sync API (MT-68)", test_m54_preferences_and_cursors_sync)
 
+    # 4.9. M65 FTS5 full-text search, extended filters, search_matches snippets, and saved_searches prefs (MT-81..MT-83)
+    def test_m65_fts5_search_and_saved_searches() -> str:
+        created_m65_docs: List[str] = []
+        run_tag = f"m65-{secrets.token_hex(3)}"
+        tag_alpha = f"{run_tag}-alpha"
+        tag_beta = f"{run_tag}-beta"
+        orig_prefs: Dict[str, Any] = {}
+        orig_ver = 0
+        latest_ver = 0
+        try:
+            # 1. Create 4 documents covering Japanese 1-2 char, 3+ char FTS5, exclusion, tags AND/OR, untagged, format, pinned
+            d1_resp = alice.request(
+                "POST",
+                "/api/documents",
+                json_body={
+                    "title": f"M65 銀河鉄道の旅 {run_tag}",
+                    "body": "# 序章\n\n星降る夜に青い列車が銀河鉄道を走る。\n旅路の記録をここに残す。",
+                    "format": "markdown",
+                    "folder": f"m65/{run_tag}",
+                    "tags": [tag_alpha, tag_beta],
+                },
+                include_csrf=True,
+            )
+            expect_status(d1_resp, 201, "create M65 doc1")
+            d1_id = d1_resp.json()["id"]
+            created_m65_docs.append(d1_id)
+
+            pin_resp = alice.request(
+                "PUT",
+                f"/api/documents/{d1_id}/pin",
+                json_body={"is_pinned": True},
+                include_csrf=True,
+            )
+            expect_status(pin_resp, 200, "pin M65 doc1")
+
+            d2_resp = alice.request(
+                "POST",
+                "/api/documents",
+                json_body={
+                    "title": f"M65 銀河草稿メモ {run_tag}",
+                    "body": "銀河鉄道の草稿です。\n青い列車の没プロット。",
+                    "format": "markdown",
+                    "folder": f"m65/{run_tag}",
+                    "tags": [tag_alpha],
+                },
+                include_csrf=True,
+            )
+            expect_status(d2_resp, 201, "create M65 doc2")
+            d2_id = d2_resp.json()["id"]
+            created_m65_docs.append(d2_id)
+
+            d3_resp = alice.request(
+                "POST",
+                "/api/documents",
+                json_body={
+                    "title": f"M65 プレーン台本 {run_tag}",
+                    "body": "星と月のプレーンテキスト原稿。",
+                    "format": "plain_text",
+                    "tags": [tag_beta],
+                },
+                include_csrf=True,
+            )
+            expect_status(d3_resp, 201, "create M65 doc3")
+            d3_id = d3_resp.json()["id"]
+            created_m65_docs.append(d3_id)
+
+            d4_resp = alice.request(
+                "POST",
+                "/api/documents",
+                json_body={
+                    "title": f"M65 タグなしメモ {run_tag}",
+                    "body": "未分類の星メモ。",
+                    "format": "plain_text",
+                    "tags": [],
+                },
+                include_csrf=True,
+            )
+            expect_status(d4_resp, 201, "create M65 doc4")
+            d4_id = d4_resp.json()["id"]
+            created_m65_docs.append(d4_id)
+
+            # 2. FTS5 3+ char Japanese + exclusion + search_matches snippet metadata
+            q_fts = alice.request(
+                "GET",
+                "/api/documents?" + urllib.parse.urlencode({"q": f'"{run_tag}" 銀河鉄道 -草稿'}),
+            )
+            expect_status(q_fts, 200, "M65 FTS5 query with exclusion")
+            q_fts_data = q_fts.json()
+            fts_ids = [d["id"] for d in q_fts_data.get("documents", [])]
+            expect(fts_ids == [d1_id], f"expected only doc1 for FTS5 exclusion query, got {fts_ids}")
+            matches_map = q_fts_data.get("search_matches") or {}
+            expect(d1_id in matches_map, f"expected search_matches entry for doc1, got {matches_map}")
+            m1 = matches_map[d1_id]
+            expect(m1.get("match_count", 0) >= 1, f"expected match_count >= 1, got {m1}")
+            expect(m1.get("first_hit_line") == 3, f"expected first_hit_line == 3, got {m1}")
+            expect(
+                isinstance(m1.get("snippet"), str) and "銀河鉄道" in m1.get("snippet", ""),
+                f"expected snippet containing 銀河鉄道, got {m1}",
+            )
+
+            # 3. 1-2 char Japanese LIKE fallback ("星") scoped by run_tag
+            q_short = alice.request(
+                "GET",
+                "/api/documents?" + urllib.parse.urlencode({"q": f"{run_tag} 星"}),
+            )
+            expect_status(q_short, 200, "M65 1-char Japanese search")
+            short_ids = {d["id"] for d in q_short.json().get("documents", [])}
+            expect(short_ids == {d1_id, d3_id, d4_id}, f"expected d1,d3,d4 for 1-char search, got {short_ids}")
+
+            # 4. Extended filters: multi-tag AND/OR, untagged, format, pinned
+            q_and = alice.request(
+                "GET",
+                "/api/documents?" + urllib.parse.urlencode({"tags": f"{tag_alpha},{tag_beta}", "tag_mode": "and"}),
+            )
+            expect_status(q_and, 200, "M65 multi-tag AND")
+            expect({d["id"] for d in q_and.json().get("documents", [])} == {d1_id}, "multi-tag AND must match only doc1")
+
+            q_or = alice.request(
+                "GET",
+                "/api/documents?" + urllib.parse.urlencode({"tags": f"{tag_alpha},{tag_beta}", "tag_mode": "or"}),
+            )
+            expect_status(q_or, 200, "M65 multi-tag OR")
+            expect(
+                {d["id"] for d in q_or.json().get("documents", [])} == {d1_id, d2_id, d3_id},
+                "multi-tag OR must match doc1..doc3",
+            )
+
+            q_untagged = alice.request(
+                "GET",
+                "/api/documents?" + urllib.parse.urlencode({"q": run_tag, "untagged": "true", "format": "plain_text"}),
+            )
+            expect_status(q_untagged, 200, "M65 untagged + plain_text")
+            expect(
+                {d["id"] for d in q_untagged.json().get("documents", [])} == {d4_id},
+                "untagged + plain_text must match only doc4",
+            )
+
+            q_pinned = alice.request(
+                "GET",
+                "/api/documents?" + urllib.parse.urlencode({"q": run_tag, "pinned": "true"}),
+            )
+            expect_status(q_pinned, 200, "M65 pinned filter")
+            expect({d["id"] for d in q_pinned.json().get("documents", [])} == {d1_id}, "pinned filter must match only doc1")
+
+            # 5. Saved searches persistence in M54 user preferences API
+            g_pref = alice.request("GET", "/api/auth/preferences")
+            expect_status(g_pref, 200, "M65 GET preferences")
+            g_pref_data = g_pref.json()
+            orig_ver = g_pref_data["version"]
+            latest_ver = orig_ver
+            orig_prefs = dict(g_pref_data["preferences"])
+            saved_entry = {
+                "id": f"sv-{run_tag}",
+                "name": "M65 ピン済み検索",
+                "query": f"{run_tag} 銀河鉄道",
+                "tags": [tag_alpha],
+                "tag_mode": "and",
+                "untagged": False,
+                "format": "markdown",
+                "pinned": True,
+                "folder": f"m65/{run_tag}",
+                "unfoldered": False,
+                "include_subfolders": True,
+            }
+            next_prefs = dict(orig_prefs)
+            if orig_ver == 0 and next_prefs.get("enabled_extensions") == []:
+                next_prefs["enabled_extensions"] = ["markdown-formatter", "ruby-tools", "trim-trailing-spaces"]
+            next_prefs["saved_searches"] = [saved_entry]
+            p_pref = alice.request(
+                "PUT",
+                "/api/auth/preferences",
+                json_body={"base_version": latest_ver, "preferences": next_prefs},
+                include_csrf=True,
+            )
+            expect_status(p_pref, 200, "M65 PUT preferences with saved_searches")
+            latest_ver = p_pref.json()["version"]
+            g_pref2 = alice.request("GET", "/api/auth/preferences")
+            expect_status(g_pref2, 200, "M65 GET preferences after saved_searches PUT")
+            returned_saved = g_pref2.json().get("preferences", {}).get("saved_searches", [])
+            expect(
+                len(returned_saved) == 1
+                and returned_saved[0].get("id") == saved_entry["id"]
+                and returned_saved[0].get("pinned") is True
+                and returned_saved[0].get("untagged") is False
+                and returned_saved[0].get("unfoldered") is False
+                and returned_saved[0].get("tags") == [tag_alpha]
+                and returned_saved[0].get("tag_mode") == "and"
+                and returned_saved[0].get("format") == "markdown"
+                and returned_saved[0].get("folder") == f"m65/{run_tag}"
+                and returned_saved[0].get("include_subfolders") is True,
+                f"expected full saved_search fields preserved, got {returned_saved}",
+            )
+
+            return "FTS5 3+/1-char, exclusion, search_matches, tags AND/OR, untagged/format/pinned, saved_searches ok"
+        finally:
+            if latest_ver != orig_ver:
+                try:
+                    cur_resp = alice.request("GET", "/api/auth/preferences")
+                    cur_ver = cur_resp.json().get("version", latest_ver) if cur_resp.status == 200 else latest_ver
+                    restore_prefs = dict(orig_prefs)
+                    if orig_ver == 0 and restore_prefs.get("enabled_extensions") == []:
+                        restore_prefs["enabled_extensions"] = ["markdown-formatter", "ruby-tools", "trim-trailing-spaces"]
+                    alice.request(
+                        "PUT",
+                        "/api/auth/preferences",
+                        json_body={"base_version": cur_ver, "preferences": restore_prefs},
+                        include_csrf=True,
+                    )
+                except Exception:
+                    pass
+            for did in created_m65_docs:
+                cleanup_doc_best_effort(alice, did)
+
+    run_step(ctx, "M65 FTS5 search, extended filters, snippets & saved searches API (MT-81..MT-83)", test_m65_fts5_search_and_saved_searches)
+
     # 5. Pagination (>50 docs) & sort orders (MT-12)
     if ctx.skip_pagination:
         skip_step(ctx, "Pagination (>50 docs) & sort order (MT-12)", "--skip-pagination specified")

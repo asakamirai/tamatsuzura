@@ -64,18 +64,60 @@
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
+  flex-wrap: wrap;
   font-size: 0.74rem;
   color: var(--tt-muted);
   line-height: 1.3;
   min-height: 1.05rem;
 }
 
+.tt-palette-status-left,
+.tt-palette-status-hints {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
 .tt-palette-status-count {
   font-variant-numeric: tabular-nums;
 }
 
+.tt-palette-loading {
+  color: var(--tt-primary-text);
+  font-weight: 600;
+}
+
+.tt-palette-prefix-hint {
+  color: var(--tt-muted);
+  font-size: 0.71rem;
+  white-space: nowrap;
+}
+
 .tt-palette-kbd-hint {
   white-space: nowrap;
+}
+
+.tt-palette-match-mark {
+  background: var(--tt-cm-search-bg);
+  color: inherit;
+  border-radius: 2px;
+  padding-inline: 0.05em;
+  box-shadow: inset 0 0 0 1px var(--tt-cm-search-border);
+}
+
+.tt-palette-heading-level {
+  font-variant-numeric: tabular-nums;
+  font-family: var(--tt-font-mono);
+}
+
+@media (forced-colors: active) {
+  .tt-palette-match-mark {
+    background: Mark;
+    color: MarkText;
+    box-shadow: none;
+  }
 }
 
 .tt-command-palette-list {

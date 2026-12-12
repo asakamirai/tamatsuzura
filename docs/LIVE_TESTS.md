@@ -116,7 +116,7 @@ scripts/cleanup-live-test-users.sh \
 
 ## 3. `docs/MANUAL_TESTS.md` との自動化カバレッジ対応表
 
-`docs/MANUAL_TESTS.md`（MT-1〜MT-77）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
+`docs/MANUAL_TESTS.md`（MT-1〜MT-83）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
 
 ### 外部から自動検証可能（本スイートでカバー）
 
@@ -192,6 +192,7 @@ scripts/cleanup-live-test-users.sh \
 | MT-76 | ゴミ箱タグ絞り込み（`GET /api/tags?status=trashed`）・`削除:` 日時表示・`deleted_desc`/`deleted_asc` 並び順切替と通常一覧復帰リセット・ショートカット個別リセット競合確認＆一括リセット確認バー・`text-transform` 全角英数変換のコード／URL／行頭字下げ保護＆動的文字数トースト（`39-m63-quality-and-accessibility.spec.mjs`・`11`/`21`/`32` 更新含む） | E2E | 複数ファイルインポートの失敗ファイル名表示・IndexedDB 所有者分離エビクション・一時通信断（`navigator.onLine === true`）後の指数バックオフ自動復帰および `localStorage` 同期ロックハートビートは単体テスト（`ApiSpec.hs` / `Spec.hs` / `browser-bridge.test.mjs`）および一部手動で補完 |
 | MT-77 | CSS Variables 単一ソースによるライト／明示ダーク／OS ダーク／`@media print` 配色切替・検索選択ハイライト WCAG AA（`>= 4.5:1`）コントラスト・`prefers-reduced-motion: reduce` 抑止・キーボード操作（スキップリンク・`tablist`・`role="tree"`・折りたたみガターマーカー `Enter`/`Space`）・モバイル 360×640 コンパクト 24px 最小タッチターゲット（`39-m63-quality-and-accessibility.spec.mjs`） | E2E | `prefers-contrast: more` の実機視覚確認およびスクリーンリーダー読み上げ実機確認は単体テスト（`Spec.hs` / `browser-bridge.test.mjs` / `editor-modules.test.mjs`）および一部手動で補完 |
 | MT-78 / MT-79 / MT-80 | M64 性能最適化統合検証：`preload`/`modulepreload` ヒント・並列起動・未使用プリロード警告ゼロ・IndexedDB `DB_VERSION = 8` v7→v8 ストリーミング分離移行（`cached_docs` 軽量メタ＋`cached_doc_bodies` 本文分離）・`lastAccessedAt` 更新・オフライン本文検索＆オープン、カーソル連続移動・検索キャッシュ二分探索（`45件`→`N / 45`）・`ModeSplit` スクロール同期・`ModeEdit` デバウンスアウトライン・`.tt-modals` 限定フォーカストラップ、および SQLite v10 O(1) 使用量カウンタ下の文書 CRUD／ゴミ箱／復元／完全削除往復（`40-m64-performance-and-idb-split.spec.mjs`・`12`/`32`/`38` 更新含む） | E2E | Apache CGI サブディレクトリ配置での `setup.sh` `preload`/`modulepreload` 実展開、v9→v10 DB 実機移行、`tamatsuzura-admin recalculate-storage` 修復、およびシンボリックリンク経由 Warp 配信は単体テスト（`StorageSpec.hs` / `AuthStorageSpec.hs` / `StaticSpec.hs` / `build-assets.test.mjs` / `browser-bridge.test.mjs`）および一部手動で補完 |
+| MT-81 / MT-82 / MT-83 | M65 全文検索（FTS5）・高度な横断検索・文書クイックジャンプ統合検証：SQLite FTS5 `trigram`（3 文字以上日本語部分一致）＋1〜2 文字 `LIKE` フォールバック・複数語 AND／フレーズ／除外（`-term`）・複数タグ AND/OR・`untagged`/`format`/`pinned` フィルタ・デバウンス検索、`search_matches` スニペット／一致件数／クリック時エディタ検索連携＆先頭ヒット行ジャンプ、保存済み検索（スマートビュー、未保存時 M61 折りたたみ維持・保存／適用／リロード永続化／削除・M54 設定同期）、`ModePreview` プレビュー内検索（`Ctrl+F`・`<mark>` ハイライト・250 ブロック超自動展開・`ModeEdit` 引き継ぎ・`Escape`）、クイックスイッチャー全件カバレッジ（サイドバーフィルタ外文書検索・一致ハイライト・MRU IndexedDB リロード永続化）、パレット `@` 見出し／`:` 行番号／`>` コマンド切替、およびステータスバー行・列ボタンクリック行ジャンプ（モバイル 360px ゼロ横溢れ含む）（API + `41-m65-fts5-search-and-quick-jump.spec.mjs`） | API + E2E | 既存 v10 SQLite DB 実機移行、オフライン状態でのスニペット＆一致行ジャンプ実ブラウザ操作、縦書きプレビュー内検索／ダークモード／`forced-colors: active` の視覚確認、および全角記号（`＠`/`：`）実 IME 入力は単体テスト（`Common/Search`・`StorageSpec.hs`・`ApiSpec.hs`・`client/test/Spec.hs`・`editor-modules.test.mjs`）および一部手動で補完 |
 
 ### 外部からの自動化対象外（引き続き手動検証またはローカル検証）
 

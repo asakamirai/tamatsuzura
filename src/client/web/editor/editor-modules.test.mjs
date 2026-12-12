@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { commandDispatchMethods } from "./commands.js";
 import { shortcutMethods } from "./shortcuts.js";
 import { buildDispatchMap } from "../shortcut-keymap.js";
 
@@ -346,6 +347,141 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
         Object.defineProperty(globalThis, "window", prevWin);
       } else {
         delete globalThis.window;
+      }
+    }
+  });
+
+  it("focusCommandPaletteInput places caret at end of pre-filled prefix and scrollToLine scrolls preview [data-source-line] unless superseded by anchor jump (M65 Phase 3)", () => {
+    const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const prevRaf = Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame");
+    const prevCaf = Object.getOwnPropertyDescriptor(globalThis, "cancelAnimationFrame");
+    const prevBridge = Object.getOwnPropertyDescriptor(globalThis, "__tamatsuzuraPreviewBridge");
+    try {
+      let focused = false;
+      let selRange = null;
+      const scrolledBlocks = [];
+      let anchorCalls = [];
+      let suppressCalls = 0;
+
+      const paletteInput = {
+        value: ":",
+        focus() {
+          focused = true;
+        },
+        setSelectionRange(start, end) {
+          selRange = [start, end];
+        },
+      };
+
+      const makeBlock = (lineNo) => ({
+        getAttribute(attr) {
+          return attr === "data-source-line" ? String(lineNo) : null;
+        },
+        scrollIntoView(opts) {
+          scrolledBlocks.push({ lineNo, opts });
+        },
+      });
+      const previewBlocks = [makeBlock(1), makeBlock(15), makeBlock(40)];
+
+      Object.defineProperty(globalThis, "document", {
+        configurable: true,
+        value: {
+          getElementById(id) {
+            return id === "tt-command-palette-input" ? paletteInput : null;
+          },
+          querySelectorAll(sel) {
+            if (sel === ".tt-preview-pane .tt-md-preview [data-source-line]") {
+              return previewBlocks;
+            }
+            return [];
+          },
+        },
+      });
+      const rafQueue = new Map();
+      let nextRafId = 1;
+      Object.defineProperty(globalThis, "requestAnimationFrame", {
+        configurable: true,
+        value: (cb) => {
+          const id = nextRafId++;
+          rafQueue.set(id, cb);
+          return id;
+        },
+      });
+      Object.defineProperty(globalThis, "cancelAnimationFrame", {
+        configurable: true,
+        value: (id) => {
+          rafQueue.delete(id);
+        },
+      });
+      Object.defineProperty(globalThis, "__tamatsuzuraPreviewBridge", {
+        configurable: true,
+        value: {
+          suppressScrollSync() {
+            suppressCalls += 1;
+          },
+          scrollToAnchor(anchorId) {
+            anchorCalls.push(anchorId);
+          },
+        },
+      });
+
+      const flushRafs = () => {
+        for (let pass = 0; pass < 4 && rafQueue.size > 0; pass += 1) {
+          const batch = Array.from(rafQueue.entries());
+          rafQueue.clear();
+          for (const [, cb] of batch) {
+            cb();
+          }
+        }
+      };
+
+      const ctx = Object.assign(Object.create(commandDispatchMethods), {
+        view: null,
+        pendingJumpLine: null,
+        previewScrollRafOuter: 0,
+        previewScrollRafInner: 0,
+      });
+
+      // 1. focusCommandPaletteInput focuses and puts caret at end of ":" (index 1, 1)
+      ctx.dispatchCommand(JSON.stringify({ type: "focusCommandPaletteInput" }));
+      flushRafs();
+      assert.equal(focused, true);
+      assert.deepEqual(selRange, [1, 1]);
+
+      // 2. scrollToLine selects greatest data-source-line <= cmd.line (25 -> line 15)
+      ctx.dispatchCommand(JSON.stringify({ type: "scrollToLine", line: 25, focus: false }));
+      flushRafs();
+      assert.equal(scrolledBlocks.length, 1);
+      assert.equal(scrolledBlocks[0].lineNo, 15);
+      assert.equal(suppressCalls, 1);
+
+      // 3. scrollPreviewToAnchor cancels any queued scrollToLine preview rAF
+      scrolledBlocks.length = 0;
+      ctx.dispatchCommand(JSON.stringify({ type: "scrollToLine", line: 40, focus: false }));
+      ctx.dispatchCommand(JSON.stringify({ type: "scrollPreviewToAnchor", anchorId: "sec-final" }));
+      flushRafs();
+      assert.deepEqual(anchorCalls, ["sec-final"]);
+      assert.equal(scrolledBlocks.length, 0);
+    } finally {
+      if (prevDoc) {
+        Object.defineProperty(globalThis, "document", prevDoc);
+      } else {
+        delete globalThis.document;
+      }
+      if (prevRaf) {
+        Object.defineProperty(globalThis, "requestAnimationFrame", prevRaf);
+      } else {
+        delete globalThis.requestAnimationFrame;
+      }
+      if (prevCaf) {
+        Object.defineProperty(globalThis, "cancelAnimationFrame", prevCaf);
+      } else {
+        delete globalThis.cancelAnimationFrame;
+      }
+      if (prevBridge) {
+        Object.defineProperty(globalThis, "__tamatsuzuraPreviewBridge", prevBridge);
+      } else {
+        delete globalThis.__tamatsuzuraPreviewBridge;
       }
     }
   });

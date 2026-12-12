@@ -13,6 +13,9 @@
 module TamaTsuzura.Client.QuickPalette
     ( -- * パレットモード・コマンド識別子・UI 状態型
       PaletteMode(..)
+    , EffectivePaletteInput(..)
+    , resolveEffectivePaletteInput
+    , parseGoToLineNumber
     , AppCommandCategory(..)
     , AppCommandId(..)
     , MacroBasicCommand(..)
@@ -25,10 +28,12 @@ module TamaTsuzura.Client.QuickPalette
       -- * 候補アイテム型
     , QuickDocCandidate(..)
     , QuickCommandCandidate(..)
-      -- * クエリ正規化・ファジーマッチング・スコア算出
+    , QuickHeadingCandidate(..)
+      -- * クエリ正規化・ファジーマッチング・スコア算出・一致ハイライト
     , tokenizePaletteQuery
     , matchFuzzyToken
     , scoreMultiFieldQuery
+    , highlightPaletteText
       -- * MRU リスト管理
     , recordMruItem
     , removeMruItem
@@ -37,7 +42,9 @@ module TamaTsuzura.Client.QuickPalette
       -- * 文書統合・ランキング・キーボード選択カーソル制御
     , mergeQuickDocSummaries
     , rankQuickDocCandidates
+    , rankQuickDocCandidatesWithServerMatches
     , rankQuickCommandCandidates
+    , rankQuickHeadingCandidates
     , clampActiveIndex
     , moveActiveIndex
     ) where
@@ -54,6 +61,7 @@ import           Data.Text                    (Text)
 import qualified Data.Text                    as Txt
 import           Data.Time.Clock              (UTCTime)
 import           TamaTsuzura.Client.Macro     (MacroSlotId)
+import           TamaTsuzura.Client.Markdown  (OutlineHeading(..))
 import           TamaTsuzura.Client.Shortcuts (ShortcutId)
 import           TamaTsuzura.Common.Document  (DocumentId, DocumentSummary(..), tagSetToList)
 import           TamaTsuzura.Common.Text      (ToText(..))
@@ -66,6 +74,65 @@ data PaletteMode
     | PaletteModeQuickSwitcher
       -- ^ 文書クイックスイッチャー (タイトル・フォルダ・タグの複数語／ファジー検索＋MRU 切替)
     deriving (Eq, Ord, Enum, Bounded)
+
+-- | パレット入力欄の先頭プレフィックス (@>@ / @\@@ / @:@、全角記号含む) を解釈した実効モード。
+data EffectivePaletteInput
+    = PaletteInputDocs !Text
+      -- ^ 文書クイックスイッチャー検索 (クエリ本文)
+    | PaletteInputCommands !Text
+      -- ^ コマンドパレット検索 (クエリ本文)
+    | PaletteInputHeadings !Text
+      -- ^ @\@@ プレフィックス: 現在文書の見出しジャンプ (絞り込みクエリ)
+    | PaletteInputGoToLine !Text !(Maybe Int)
+      -- ^ @:@ プレフィックス: 行番号ジャンプ (入力テキスト, 1 始まり正整数パース結果)
+    deriving (Eq)
+
+-- | パレット現在タブ ('PaletteMode') と入力文字列から実効入力モードとクエリ本文を解決する。
+-- 先頭の @>@ / @＞@ はコマンド、@\@@ / @＠@ は見出しジャンプ、@:@ / @：@ は行番号ジャンプへ即時切替する。
+resolveEffectivePaletteInput :: PaletteMode -> Text -> EffectivePaletteInput
+resolveEffectivePaletteInput baseMode rawQuery =
+    let trimmedStart :: Text
+        trimmedStart = Txt.stripStart rawQuery
+    in  case Txt.uncons trimmedStart of
+            Just (c, rest)
+                | c == '>' || c == '\xFF1E' ->
+                    PaletteInputCommands (Txt.stripStart rest)
+                | c == '@' || c == '\xFF20' ->
+                    PaletteInputHeadings (Txt.stripStart rest)
+                | c == ':' || c == '\xFF1A' ->
+                    let rawLinePart :: Text
+                        rawLinePart = Txt.strip rest
+                    in  PaletteInputGoToLine rawLinePart (parseGoToLineNumber rawLinePart)
+            _ -> case baseMode of
+                PaletteModeQuickSwitcher -> PaletteInputDocs rawQuery
+                PaletteModeCommands      -> PaletteInputCommands rawQuery
+
+-- | 行ジャンプ入力文字列（半角・全角数字、前後空白許容）から 1 始まりの正の行番号を安全にパースする。
+-- 空欄・非数字・0 以下は 'Nothing' を返し、過大な桁数は 10,000,000 に飽和クランプしてオーバーフローを防ぐ。
+parseGoToLineNumber :: Text -> Maybe Int
+parseGoToLineNumber raw =
+    let cleaned :: Text
+        cleaned = Txt.strip raw
+
+        maxParsedLine :: Int
+        maxParsedLine = 10000000
+
+        digitVal :: Char -> Maybe Int
+        digitVal ch
+            | Char.isDigit ch                  = Just (Char.ord ch - Char.ord '0')
+            | ch >= '\xFF10' && ch <= '\xFF19' = Just (Char.ord ch - Char.ord '\xFF10')
+            | otherwise                        = Nothing
+
+        step :: Maybe Int -> Char -> Maybe Int
+        step Nothing _ = Nothing
+        step (Just !acc) ch = case digitVal ch of
+            Nothing -> Nothing
+            Just d  -> Just (min maxParsedLine (acc * 10 + d))
+    in  if Txt.null cleaned
+            then Nothing
+            else case Txt.foldl' step (Just 0) cleaned of
+                Just n | n >= 1 -> Just n
+                _               -> Nothing
 
 -- | 拡張コマンドパレットの操作カテゴリ。
 data AppCommandCategory
@@ -113,6 +180,8 @@ data AppCommandId
       -- ^ 文書内検索を開く
     | AppCmdToggleReplace
       -- ^ 検索と置換を開く
+    | AppCmdGoToLine
+      -- ^ 指定行へジャンプ (パレット : モード)
     | AppCmdToggleMetadata
       -- ^ 整理パネル (フォルダ・タグ) を開閉
     | AppCmdToggleHistory
@@ -261,6 +330,14 @@ data QuickCommandCandidate a = QuickCommandCandidate
       -- ^ 選択時に送出するアクション
     } deriving (Eq)
 
+-- | パレット @\@@ 見出しジャンプモードの 1 候補データ。
+data QuickHeadingCandidate = QuickHeadingCandidate
+    { heading  :: !OutlineHeading
+      -- ^ 見出し情報 (レベル・タイトル・アンカー ID・1 始まりソース行番号)
+    , isActive :: !Bool
+      -- ^ 現在カーソル行が属するアクティブ見出しか
+    } deriving (Eq)
+
 -- | クエリ文字列を小文字化し、半角空白および全角スペース (@'　'@) で複数語トークンへ分割する。
 tokenizePaletteQuery :: Text -> [Text]
 tokenizePaletteQuery raw =
@@ -378,6 +455,62 @@ scoreMultiFieldQuery tokens fields =
             | weight <= 0 || Txt.null val = Nothing
             | otherwise                   = (* weight) <$> matchFuzzyToken tok val
 
+-- | パレット候補テキスト (@rawTxt@) のうちクエリトークン群 (@rawTokens@) に一致した文字区間を
+-- @(ハイライト対象か, テキスト片)@ の非空連続セグメント列へ分割する。
+-- @Txt.map Char.toLower@ の 1 文字対 1 文字写像を用いるため、結合時は常に元の @rawTxt@ と厳密一致する。
+highlightPaletteText :: [Text] -> Text -> [(Bool, Text)]
+highlightPaletteText rawTokens rawTxt
+    | Txt.null rawTxt  = []
+    | null cleanTokens = [(False, rawTxt)]
+    | otherwise =
+        let lowerHay :: Text
+            lowerHay = Txt.map Char.toLower rawTxt
+
+            hitIndices :: Set Int
+            hitIndices = foldl' (\ acc tok -> Set.union acc (matchTokenIndices tok lowerHay)) Set.empty cleanTokens
+        in  if Set.null hitIndices
+                then [(False, rawTxt)]
+                else groupIndexedRuns hitIndices rawTxt
+  where
+    cleanTokens :: [Text]
+    cleanTokens = filter (not . Txt.null) (map (Txt.map Char.toLower) rawTokens)
+
+    matchTokenIndices :: Text -> Text -> Set Int
+    matchTokenIndices tok lowerHay =
+        case Txt.breakOnAll tok lowerHay of
+            ((before, _) : _) ->
+                let startIdx :: Int
+                    startIdx = Txt.length before
+                    tokLen :: Int
+                    tokLen = Txt.length tok
+                in  Set.fromList [startIdx .. startIdx + tokLen - 1]
+            []
+                | Txt.length tok >= 2 -> greedySubseqIndices 0 tok lowerHay Set.empty
+                | otherwise           -> Set.empty
+
+    greedySubseqIndices :: Int -> Text -> Text -> Set Int -> Set Int
+    greedySubseqIndices !idx remNeedle remHay !acc =
+        case (Txt.uncons remNeedle, Txt.uncons remHay) of
+            (Nothing, _) -> acc
+            (_, Nothing) -> Set.empty
+            (Just (nc, nextNeedle), Just (hc, nextHay))
+                | nc == hc  -> greedySubseqIndices (idx + 1) nextNeedle nextHay (Set.insert idx acc)
+                | otherwise -> greedySubseqIndices (idx + 1) remNeedle nextHay acc
+
+    groupIndexedRuns :: Set Int -> Text -> [(Bool, Text)]
+    groupIndexedRuns hitSet txt =
+        let indexed :: [(Int, Char)]
+            indexed = zip [0 ..] (Txt.unpack txt)
+
+            go :: [(Int, Char)] -> [(Bool, Text)]
+            go [] = []
+            go ((i0, c0) : rest) =
+                let flag0 :: Bool
+                    flag0 = Set.member i0 hitSet
+                    (same, remaining) = span (\ (i, _) -> Set.member i hitSet == flag0) rest
+                in  (flag0, Txt.pack (c0 : map snd same)) : go remaining
+        in  go indexed
+
 -- | MRU リストの先頭へ要素を記録し、重複を除去したうえで最大 @maxLen@ 件に収める。
 recordMruItem :: Eq a => Int -> a -> [a] -> [a]
 recordMruItem maxLen item existing
@@ -453,7 +586,22 @@ rankQuickDocCandidates ::
     -> Set DocumentId
     -> [DocumentSummary]
     -> [QuickDocCandidate]
-rankQuickDocCandidates rawQuery untitledLabel recentIds mCurrentId cachedIds docs =
+rankQuickDocCandidates rawQuery untitledLabel recentIds mCurrentId cachedIds =
+    rankQuickDocCandidatesWithServerMatches rawQuery untitledLabel recentIds mCurrentId cachedIds Set.empty
+
+-- | サーバ全文検索 (FTS5) が一致を返した文書 ID 集合 (@serverMatchedIds@) も考慮して
+-- 文書クイックスイッチャー候補をランキングする。タイトル・フォルダ・タグ一致を上位に置きつつ、
+-- 本文のみ一致したサーバ検索結果も取りこぼさず下位スコアで保持する。
+rankQuickDocCandidatesWithServerMatches ::
+       Text
+    -> Text
+    -> [DocumentId]
+    -> Maybe DocumentId
+    -> Set DocumentId
+    -> Set DocumentId
+    -> [DocumentSummary]
+    -> [QuickDocCandidate]
+rankQuickDocCandidatesWithServerMatches rawQuery untitledLabel recentIds mCurrentId cachedIds serverMatchedIds docs =
     let tokens :: [Text]
         tokens = tokenizePaletteQuery rawQuery
 
@@ -488,7 +636,10 @@ rankQuickDocCandidates rawQuery untitledLabel recentIds mCurrentId cachedIds doc
                     , isCached  = Set.member doc.id cachedIds
                     }
             in  case scoreMultiFieldQuery tokens fields of
-                    Nothing -> Nothing
+                    Nothing
+                        | not (null tokens) && Set.member doc.id serverMatchedIds ->
+                            Just (10 + mruBonus, mruBonus, doc.isPinned, Down doc.updatedAt, toText doc.id, cand)
+                        | otherwise -> Nothing
                     Just matchScore ->
                         let totalScore :: Int
                             totalScore =
@@ -503,6 +654,41 @@ rankQuickDocCandidates rawQuery untitledLabel recentIds mCurrentId cachedIds doc
                 )
                 (mapMaybe scoreDoc docs)
             )
+
+-- | パレット @\@@ モード向けに、現在文書の見出し一覧 (@OutlineHeading@) をクエリで絞り込み・ランキングする。
+-- クエリ空時は文書内の出現順を維持し、非空時は一致スコア降順・同点時は文書内出現順で返す。
+rankQuickHeadingCandidates ::
+       Text
+    -> Maybe Int
+    -> [OutlineHeading]
+    -> [QuickHeadingCandidate]
+rankQuickHeadingCandidates rawQuery mActiveIdx headings =
+    let tokens :: [Text]
+        tokens = tokenizePaletteQuery rawQuery
+
+        scoreHeading :: (Int, OutlineHeading) -> Maybe (Int, Int, QuickHeadingCandidate)
+        scoreHeading (idx, h) =
+            let lineTag :: Text
+                lineTag = "L" <> Txt.pack (show h.sourceLine)
+
+                fields :: [(Int, Text)]
+                fields =
+                    [ (3, h.title)
+                    , (1, lineTag)
+                    ]
+
+                cand :: QuickHeadingCandidate
+                cand = QuickHeadingCandidate
+                    { heading  = h
+                    , isActive = mActiveIdx == Just idx
+                    }
+            in  case scoreMultiFieldQuery tokens fields of
+                    Nothing -> Nothing
+                    Just sc -> Just (sc, idx, cand)
+    in  if null tokens
+            then zipWith (\ idx h -> QuickHeadingCandidate h (mActiveIdx == Just idx)) [0 ..] headings
+            else map (\ (_, _, cand) -> cand)
+                    (sortOn (\ (sc, idx, _) -> (Down sc, idx)) (mapMaybe scoreHeading (zip [0 ..] headings)))
 
 -- | 拡張コマンドパレット向けに、クエリ文字列（操作名・カテゴリ・説明・キーワードの複数語／ファジー検索）と
 -- MRU リストに基づきコマンド候補を絞り込み・ランキングする。
@@ -579,6 +765,7 @@ moveActiveIndex count currentIdx delta
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
 #ifndef WASM
 deriving instance Show PaletteMode
+deriving instance Show EffectivePaletteInput
 deriving instance Show AppCommandCategory
 deriving instance Show AppCommandId
 deriving instance Show MacroBasicCommand
@@ -586,4 +773,5 @@ deriving instance Show PaletteCommandKey
 deriving instance Show PaletteUiState
 deriving instance Show QuickDocCandidate
 deriving instance Show a => Show (QuickCommandCandidate a)
+deriving instance Show QuickHeadingCandidate
 #endif

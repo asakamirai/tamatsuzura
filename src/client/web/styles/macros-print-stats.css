@@ -807,7 +807,8 @@
  * M46 Phase 1: Writing Statistics Trigger, Detail Popover & Goal Progress
  * ============================================================================ */
 
-.tt-stats-trigger-btn {
+.tt-stats-trigger-btn,
+.tt-status-cursor-btn {
   appearance: none;
   display: inline-flex;
   align-items: center;
@@ -828,12 +829,14 @@
 }
 
 .tt-stats-trigger-btn:hover,
-.tt-stats-trigger-open {
+.tt-stats-trigger-open,
+.tt-status-cursor-btn:hover {
   background: var(--tt-surface-muted);
   border-bottom-color: var(--tt-primary-text);
 }
 
-.tt-stats-trigger-btn:focus-visible {
+.tt-stats-trigger-btn:focus-visible,
+.tt-status-cursor-btn:focus-visible {
   outline: 2px solid var(--tt-focus-ring);
   outline-offset: 1px;
 }

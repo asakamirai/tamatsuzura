@@ -103,12 +103,14 @@ import           TamaTsuzura.Client.OfflineSync
 import           TamaTsuzura.Client.QuickPalette
     ( AppCommandCategory(..)
     , AppCommandId(..)
+    , EffectivePaletteInput(..)
     , MacroBasicCommand(..)
     , PaletteCommandKey(..)
     , PaletteMode(..)
     , QuickCommandCandidate(..)
     , macroBasicCommandKey
     , rankQuickCommandCandidates
+    , resolveEffectivePaletteInput
     )
 import           TamaTsuzura.Client.Shortcuts
     ( ShortcutId(..)
@@ -506,12 +508,20 @@ data ClientAction
       -- ^ 拡張コマンドパレットモーダルの開閉
     | OpenQuickSwitcher
       -- ^ 文書クイックスイッチャーモーダルの開閉
+    | OpenGoToLinePalette
+      -- ^ パレットを @:@ 行番号ジャンプモードで開く (ステータスバーの行・列表示クリック等)
     | SetPaletteMode !PaletteMode
       -- ^ パレットモード (文書切替 / コマンド) の切替
     | CloseCommandPalette
       -- ^ 拡張コマンドパレット／文書クイックスイッチャーモーダルを閉じる
     | UpdateCommandPaletteQuery !Text
       -- ^ パレットの検索クエリを更新し選択インデックスを先頭へリセットする
+    | QuickSwitcherSearchDebounceFired !Int !Int
+      -- ^ クイックスイッチャー検索入力のデバウンス発火 (認証世代番号, デバウンス世代番号)
+    | QuickSwitcherDocsLoaded !Int !Int !Text !(Either ApiClientError DocumentListResponse)
+      -- ^ クイックスイッチャー全件検索の API 応答 (認証世代番号, リクエスト世代番号, クエリ文字列, 結果)
+    | JumpToLineNumber !Int
+      -- ^ 指定 1 始まり行番号へエディタ／プレビューをジャンプする
     | PaletteMoveSelection !Int
       -- ^ パレット内のキーボード選択インデックスを循環移動する
     | PaletteConfirmSelection
@@ -1015,6 +1025,7 @@ isAppCommandDisabled state appCmdId =
             AppCmdPrintDocument         -> not hasDoc
             AppCmdToggleSearch          -> not hasDoc || sidePanelOpen
             AppCmdToggleReplace         -> not hasDoc || readOnly || state.editorViewMode == ModePreview || sidePanelOpen
+            AppCmdGoToLine              -> not hasDoc || sidePanelOpen
             AppCmdToggleMetadata        -> not hasDoc
             AppCmdToggleHistory         -> not hasDoc || isOffline || isLocalDoc
             AppCmdToggleExtensions      -> not isAuthed
@@ -1156,6 +1167,8 @@ buildPaletteCommands msgs state =
                 ["find", "search", "検索"] (Just ScFind)
             , mkApp AppCmdToggleReplace PalCatEditor pUi.catEditor pUi.cmdToggleReplace pUi.cmdToggleReplaceDesc
                 ["replace", "find", "置換", "検索"] (Just ScReplace)
+            , mkApp AppCmdGoToLine PalCatEditor pUi.catEditor pUi.cmdGoToLine pUi.cmdGoToLineDesc
+                ["goto", "line", "jump", "row", ":", "行", "ジャンプ", "移動"] Nothing
             , mkApp AppCmdToggleMetadata PalCatEditor pUi.catEditor pUi.cmdToggleMetadata pUi.cmdToggleMetadataDesc
                 ["metadata", "folder", "tag", "整理", "フォルダ", "タグ"] Nothing
             , mkApp AppCmdToggleHistory PalCatEditor pUi.catEditor pUi.cmdToggleHistory pUi.cmdToggleHistoryDesc
@@ -1300,10 +1313,14 @@ buildPaletteCommands msgs state =
             | slot <- state.macroStore.slots
             , not (null slot.steps)
             ]
-    in  rankQuickCommandCandidates
-            state.commandPaletteQuery
-            state.recentCmdKeys
-            (appEntries <> extEntries <> macroBasicEntries <> macroSlotEntries)
+    in  let effectiveCmdQuery :: Text
+            effectiveCmdQuery = case resolveEffectivePaletteInput state.paletteMode state.commandPaletteQuery of
+                PaletteInputCommands q -> q
+                _                      -> state.commandPaletteQuery
+        in  rankQuickCommandCandidates
+                effectiveCmdQuery
+                state.recentCmdKeys
+                (appEntries <> extEntries <> macroBasicEntries <> macroSlotEntries)
 
 -- | CodeMirror 6 側でデバウンス待ちの未同期本文を、実行前に同期回収すべきアクションかを判定する。
 requiresPendingBodyFlush :: ClientAction -> Bool
@@ -1427,9 +1444,13 @@ mayAffectPreview action = case action of
     UpdateExtensionParam{}                -> False
     ToggleCommandPalette                  -> False
     OpenQuickSwitcher                     -> False
+    OpenGoToLinePalette                   -> False
     SetPaletteMode{}                      -> False
     CloseCommandPalette                   -> False
     UpdateCommandPaletteQuery{}           -> False
+    QuickSwitcherSearchDebounceFired{}    -> False
+    QuickSwitcherDocsLoaded{}             -> False
+    JumpToLineNumber{}                    -> False
     PaletteMoveSelection{}                -> False
     ToggleShortcutsModal                  -> False
     CloseShortcutsModal                   -> False
@@ -1617,9 +1638,13 @@ mayAffectWritingStats action = case action of
     EditorEventReceived EvtPaletteKeyNav{}         -> False
     ToggleCommandPalette                           -> False
     OpenQuickSwitcher                              -> False
+    OpenGoToLinePalette                            -> False
     SetPaletteMode{}                               -> False
     CloseCommandPalette                            -> False
     UpdateCommandPaletteQuery{}                    -> False
+    QuickSwitcherSearchDebounceFired{}             -> False
+    QuickSwitcherDocsLoaded{}                      -> False
+    JumpToLineNumber{}                             -> False
     PaletteMoveSelection{}                         -> False
     EditorEventReceived EvtSplitRatioChanged{}     -> False
     DismissError                                   -> False
@@ -1695,6 +1720,7 @@ shouldCloseOverflowMenus action = case action of
     ToggleExtensionsPanel                     -> True
     ToggleCommandPalette                      -> True
     OpenQuickSwitcher                         -> True
+    OpenGoToLinePalette                       -> True
     FoldAllEditor                             -> True
     UnfoldAllEditor                           -> True
     ToggleOutlinePanel                        -> True
@@ -1944,6 +1970,10 @@ mayChangeSelectedDocument action = case action of
     SaveCurrentSearch                         -> False
     ApplySavedSearch{}                        -> False
     DeleteSavedSearch{}                       -> False
+    OpenGoToLinePalette                       -> False
+    QuickSwitcherSearchDebounceFired{}        -> False
+    QuickSwitcherDocsLoaded{}                 -> False
+    JumpToLineNumber{}                        -> False
     EditorEventReceived EvtPreviewFindStep{}  -> False
     StoredDraftProbed{}                       -> False
     DismissError                              -> False

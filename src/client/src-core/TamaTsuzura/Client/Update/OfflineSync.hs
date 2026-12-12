@@ -1042,6 +1042,7 @@ handleTabEventReceived env ev = do
                         , viewModeTouchedDocIds    = if isPermanent then Set.delete docId s.viewModeTouchedDocIds else s.viewModeTouchedDocIds
                         , writingGoals             = if isPermanent then Map.delete docId s.writingGoals else s.writingGoals
                         , recentDocIds             = removeMruItem docId s.recentDocIds
+                        , quickSwitcherDocs        = filter (\ d -> d.id /= docId) s.quickSwitcherDocs
                         , cachedDocuments          = nextCachedDocs
                         , cachedDocSummaries       = nextCachedSummaries
                         , selectedDocument         = nextSelectedDoc

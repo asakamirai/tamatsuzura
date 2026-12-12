@@ -1789,6 +1789,16 @@ data ClientState = ClientState
       -- ^ 最近開いた文書 ID の MRU リスト (先頭が最新、最大 'maxRecentDocuments' 件)
     , recentCmdKeys                :: ![PaletteCommandKey]
       -- ^ 最近実行したコマンドキーの MRU リスト (先頭が最新、最大 'maxRecentCommands' 件)
+    , quickSwitcherDocs            :: ![DocumentSummary]
+      -- ^ クイックスイッチャー全件検索用にサーバから取得したアクティブ文書サマリ一覧
+    , quickSwitcherSearchQuery     :: !Text
+      -- ^ 'quickSwitcherDocs' を取得した際の検索クエリ（本文一致候補の保持判定に使用）
+    , quickSwitcherLoading         :: !Bool
+      -- ^ クイックスイッチャー全件検索リクエスト実行中フラグ
+    , quickSwitcherReqSeq          :: !Int
+      -- ^ クイックスイッチャー全件検索リクエスト世代番号 (遅延応答の破棄用)
+    , quickSwitcherDebSeq          :: !Int
+      -- ^ クイックスイッチャー検索入力デバウンス世代番号
     , pendingNavigation            :: !(Maybe PendingNavigation)
       -- ^ 未保存変更破棄の確認ダイアログ待ち遷移
     , pendingNavAfterSave          :: !(Maybe (DocumentId, PendingNavigation))
@@ -2052,6 +2062,11 @@ initialClientStateWithBase initBasePath exts =
             , paletteActiveIndex           = 0
             , recentDocIds                 = []
             , recentCmdKeys                = []
+            , quickSwitcherDocs            = []
+            , quickSwitcherSearchQuery     = ""
+            , quickSwitcherLoading         = False
+            , quickSwitcherReqSeq          = 0
+            , quickSwitcherDebSeq          = 0
             , pendingNavigation            = Nothing
             , pendingNavAfterSave          = Nothing
             , pendingImportDiscardDocId    = Nothing

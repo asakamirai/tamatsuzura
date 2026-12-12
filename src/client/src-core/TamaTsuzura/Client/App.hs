@@ -131,6 +131,7 @@ module TamaTsuzura.Client.App
     , buildEditorSyncPayloadForOpen
     , buildShortcutSyncPayload
     , buildQuickDocCandidates
+    , buildQuickHeadingCandidates
     , buildPaletteCommands
       -- * 純粋な状態初期化・遷移関数
     , initialClientState
@@ -398,6 +399,7 @@ import           TamaTsuzura.Client.State.Helpers
     , buildEditorSyncPayloadForOpen
     , buildShortcutSyncPayload
     , buildQuickDocCandidates
+    , buildQuickHeadingCandidates
     , dismissError
     , dismissNotice
     , setStatusNotice
@@ -495,6 +497,16 @@ updateClient env action = do
                         }
             when (mayChangeSelectedDocument action && stAfterDocCheck.selectedDocument /= st0.selectedDocument) $
                 modify (\ s -> s { selectedRefreshSeq = s.selectedRefreshSeq + 1 })
+            let isUserPrefsLoadAction :: Bool
+                isUserPrefsLoadAction = case action of
+                    UserExtensionPrefsLoaded{} -> True
+                    _                          -> False
+            when (sameAuthSession
+                    && not isUserPrefsLoadAction
+                    && stAfterDocCheck.recentDocIds /= st0.recentDocIds
+                    && stAfterDocCheck.prefsLocalLoaded
+                    && not stAfterDocCheck.prefsLocalLoading) $
+                UpdatePrefs.persistLocalRecentDocIds env
             stAfter <- get
             case action of
                 EditorEventReceived EvtBodyChanged{}
@@ -932,12 +944,20 @@ updateClientCore env action = case action of
         UpdateEditor.handleToggleCommandPalette env
     OpenQuickSwitcher ->
         UpdateEditor.handleOpenQuickSwitcher env
+    OpenGoToLinePalette ->
+        UpdateEditor.handleOpenGoToLinePalette env
     SetPaletteMode a1 ->
         UpdateEditor.handleSetPaletteMode env a1
     CloseCommandPalette ->
         UpdateEditor.handleCloseCommandPalette
     UpdateCommandPaletteQuery a1 ->
-        UpdateEditor.handleUpdateCommandPaletteQuery a1
+        UpdateEditor.handleUpdateCommandPaletteQuery env a1
+    QuickSwitcherSearchDebounceFired a1 a2 ->
+        UpdateEditor.handleQuickSwitcherSearchDebounceFired env a1 a2
+    QuickSwitcherDocsLoaded a1 a2 a3 a4 ->
+        UpdateEditor.handleQuickSwitcherDocsLoaded env a1 a2 a3 a4
+    JumpToLineNumber a1 ->
+        UpdateEditor.handleJumpToLineNumber env a1
     PaletteMoveSelection a1 ->
         UpdateEditor.handlePaletteMoveSelection env a1
     PaletteConfirmSelection ->

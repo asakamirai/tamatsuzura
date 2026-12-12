@@ -64,6 +64,8 @@ module TamaTsuzura.Client.State.Helpers
     , buildShortcutSyncPayload
     , safeIndexList
     , buildQuickDocCandidates
+    , buildQuickHeadingCandidates
+    , resetQuickSwitcherSearchState
     , dismissError
     , dismissNotice
     , setStatusNotice
@@ -77,6 +79,7 @@ module TamaTsuzura.Client.State.Helpers
     , statusNoticeMessage
     , nextEditorViewModeForToggle
     , listSearchDebounceMs
+    , quickSwitcherSearchDebounceMs
     , splitPreviewDebounceMs
     , writingStatsDebounceMs
     , currentDocWritingGoal
@@ -131,6 +134,7 @@ import           TamaTsuzura.Client.DraftStorage
     )
 import           TamaTsuzura.Client.EditorBridge
     ( EditorSearchStatus(..)
+    , EditorStats(..)
     , EditorSyncPayload(..)
     , ShortcutSyncPayload(..)
     , computeWritingStats
@@ -152,6 +156,7 @@ import           TamaTsuzura.Client.Markdown
     , OutlineHeading
     , PreviewSearchResult(..)
     , PreviewSearchSpec(..)
+    , activeOutlineHeadingIndex
     , evaluatePreviewSearch
     , extractOutlineHeadings
     , extractOutlineHeadingsFast
@@ -181,10 +186,14 @@ import           TamaTsuzura.Client.OfflineSync
     , toCachedDocumentSummary
     )
 import           TamaTsuzura.Client.QuickPalette
-    ( PaletteMode(..)
+    ( EffectivePaletteInput(..)
+    , PaletteMode(..)
     , QuickDocCandidate(..)
+    , QuickHeadingCandidate(..)
     , mergeQuickDocSummaries
-    , rankQuickDocCandidates
+    , rankQuickDocCandidatesWithServerMatches
+    , rankQuickHeadingCandidates
+    , resolveEffectivePaletteInput
     )
 import           TamaTsuzura.Client.Shortcuts
     ( buildShortcutSyncEntries
@@ -266,6 +275,7 @@ import           TamaTsuzura.Client.State
     , VersionInfoModalState(..)
     , emptyVersionInfoModalState
     , AuthState(..)
+    , currentAuthSession
     , currentUserId
     , MobilePane(..)
     , EditorViewMode(..)
@@ -611,6 +621,11 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , paletteActiveIndex           = 0
     , recentDocIds                 = []
     , recentCmdKeys                = []
+    , quickSwitcherDocs            = []
+    , quickSwitcherSearchQuery     = ""
+    , quickSwitcherLoading         = False
+    , quickSwitcherReqSeq          = state.quickSwitcherReqSeq + 1
+    , quickSwitcherDebSeq          = state.quickSwitcherDebSeq + 1
     , exportModalOpen              = False
     , shortcutsModalOpen           = False
     , shortcutEditor               = emptyShortcutEditorState
@@ -1306,22 +1321,75 @@ buildQuickDocCandidates msgs state =
         cachedDocIdSet :: Set DocumentId
         cachedDocIdSet = Set.fromList (map (\ cd -> cd.summary.id) ownerCachedSummaries)
 
+        effectiveQuery :: Text
+        effectiveQuery = case resolveEffectivePaletteInput state.paletteMode state.commandPaletteQuery of
+            PaletteInputDocs q -> q
+            _                  -> state.commandPaletteQuery
+
+        isOnlineAuthed :: Bool
+        isOnlineAuthed =
+            state.networkStatus /= NetworkOffline
+                && isJust (currentAuthSession state)
+
+        liveQuickSwitcherDocs :: [DocumentSummary]
+        liveQuickSwitcherDocs =
+            if isOnlineAuthed
+                then state.quickSwitcherDocs
+                else []
+
         mergedActiveDocs :: [DocumentSummary]
         mergedActiveDocs =
             mergeQuickDocSummaries
-                state.documentSummaries
+                (liveQuickSwitcherDocs <> state.documentSummaries)
                 (map (.summary) ownerCachedSummaries)
                 (toDocumentSummary <$> state.selectedDocument)
 
+        serverMatchedIds :: Set DocumentId
+        serverMatchedIds
+            | isOnlineAuthed
+                && not (Txt.null (Txt.strip effectiveQuery))
+                && Txt.strip state.quickSwitcherSearchQuery == Txt.strip effectiveQuery =
+                Set.fromList (map (.id) liveQuickSwitcherDocs)
+            | otherwise = Set.empty
+
         mCurrentId :: Maybe DocumentId
         mCurrentId = fmap (.id) state.selectedDocument
-    in  rankQuickDocCandidates
-            state.commandPaletteQuery
+    in  rankQuickDocCandidatesWithServerMatches
+            effectiveQuery
             msgs.untitledDocument
             state.recentDocIds
             mCurrentId
             cachedDocIdSet
+            serverMatchedIds
             mergedActiveDocs
+
+-- | パレット @\@@ 見出しジャンプモードの候補一覧を構築する。
+-- Markdown 文書が開かれていない場合は空リストを返す。
+buildQuickHeadingCandidates :: ClientState -> Text -> [QuickHeadingCandidate]
+buildQuickHeadingCandidates state rawHeadingQuery
+    | isNothing state.selectedDocument || state.draft.format /= FormatMarkdown = []
+    | otherwise =
+        let rawBody :: Text
+            rawBody = toText state.draft.body
+
+            headings :: [OutlineHeading]
+            headings
+                | state.hasCachedOutline && state.cachedOutlineSource == rawBody = state.cachedOutlineHeadings
+                | otherwise                                                      = extractOutlineHeadingsFast rawBody
+
+            activeIdx :: Maybe Int
+            activeIdx = activeOutlineHeadingIndex state.editorStats.cursorLine headings
+        in  rankQuickHeadingCandidates rawHeadingQuery activeIdx headings
+
+-- | クイックスイッチャーの一時検索結果キャッシュおよび進行中リクエスト・デバウンス世代を破棄する。
+resetQuickSwitcherSearchState :: ClientState -> ClientState
+resetQuickSwitcherSearchState s = s
+    { quickSwitcherDocs        = []
+    , quickSwitcherSearchQuery = ""
+    , quickSwitcherLoading     = False
+    , quickSwitcherReqSeq      = s.quickSwitcherReqSeq + 1
+    , quickSwitcherDebSeq      = s.quickSwitcherDebSeq + 1
+    }
 
 -- | 表示中のエラーメッセージをクリアする。
 dismissError :: ClientState -> ClientState
@@ -1409,6 +1477,10 @@ nextEditorViewModeForToggle False    FormatMarkdown  ModePreview = ModeEdit
 -- | サイドバー検索入力の自動再検索デバウンス待機時間 (ミリ秒)。
 listSearchDebounceMs :: Int
 listSearchDebounceMs = 280
+
+-- | クイックスイッチャー全件検索の自動再検索デバウンス待機時間 (ミリ秒)。
+quickSwitcherSearchDebounceMs :: Int
+quickSwitcherSearchDebounceMs = 200
 
 -- | 分割プレビュー更新のデバウンス待機時間 (ミリ秒)。
 splitPreviewDebounceMs :: Int
@@ -1898,6 +1970,11 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , paletteActiveIndex           = 0
     , recentDocIds                 = []
     , recentCmdKeys                = []
+    , quickSwitcherDocs            = []
+    , quickSwitcherSearchQuery     = ""
+    , quickSwitcherLoading         = False
+    , quickSwitcherReqSeq          = state.quickSwitcherReqSeq + 1
+    , quickSwitcherDebSeq          = state.quickSwitcherDebSeq + 1
     , exportModalOpen              = False
     , shortcutsModalOpen           = False
     , shortcutEditor               = emptyShortcutEditorState
@@ -2078,6 +2155,11 @@ resetWorkspaceForAuthenticated session mNotice state =
     , paletteActiveIndex           = 0
     , recentDocIds                 = []
     , recentCmdKeys                = []
+    , quickSwitcherDocs            = []
+    , quickSwitcherSearchQuery     = ""
+    , quickSwitcherLoading         = False
+    , quickSwitcherReqSeq          = state.quickSwitcherReqSeq + 1
+    , quickSwitcherDebSeq          = state.quickSwitcherDebSeq + 1
     , exportModalOpen              = False
     , shortcutsModalOpen           = False
     , shortcutEditor               = emptyShortcutEditorState

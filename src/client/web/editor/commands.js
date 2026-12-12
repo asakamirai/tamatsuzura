@@ -187,6 +187,14 @@ export const commandDispatchMethods = {
             const el = document.getElementById("tt-command-palette-input");
             if (el && typeof el.focus === "function") {
               el.focus();
+              if (typeof el.setSelectionRange === "function" && typeof el.value === "string") {
+                const endPos = el.value.length;
+                try {
+                  el.setSelectionRange(endPos, endPos);
+                } catch {
+                  // Ignore if browser rejects setSelectionRange on this input type.
+                }
+              }
               return;
             }
             if (remainingAttempts > 0 && typeof requestAnimationFrame === "function") {
@@ -441,8 +449,65 @@ export const commandDispatchMethods = {
         } else {
           this.pendingJumpLine = { line: cmd.line, focus: Boolean(cmd.focus) };
         }
+        if (typeof document !== "undefined") {
+          const targetLine = Number.isFinite(cmd.line) ? Math.max(1, Math.floor(cmd.line)) : 1;
+          const scrollPreviewLine = () => {
+            this.previewScrollRafOuter = 0;
+            this.previewScrollRafInner = 0;
+            const blocks = document.querySelectorAll(".tt-preview-pane .tt-md-preview [data-source-line]");
+            if (!blocks || blocks.length === 0) {
+              return;
+            }
+            let bestBlock = blocks[0];
+            for (const el of blocks) {
+              const rawStart = Number.parseInt(el.getAttribute("data-source-line") || "", 10);
+              if (Number.isFinite(rawStart) && rawStart <= targetLine) {
+                bestBlock = el;
+              } else if (Number.isFinite(rawStart) && rawStart > targetLine) {
+                break;
+              }
+            }
+            if (bestBlock && typeof bestBlock.scrollIntoView === "function") {
+              if (
+                globalThis.__tamatsuzuraPreviewBridge &&
+                typeof globalThis.__tamatsuzuraPreviewBridge.suppressScrollSync === "function"
+              ) {
+                globalThis.__tamatsuzuraPreviewBridge.suppressScrollSync(250);
+              }
+              bestBlock.scrollIntoView({ block: "center", inline: "nearest" });
+            }
+          };
+          if (typeof cancelAnimationFrame === "function") {
+            if (this.previewScrollRafOuter) {
+              cancelAnimationFrame(this.previewScrollRafOuter);
+              this.previewScrollRafOuter = 0;
+            }
+            if (this.previewScrollRafInner) {
+              cancelAnimationFrame(this.previewScrollRafInner);
+              this.previewScrollRafInner = 0;
+            }
+          }
+          if (typeof requestAnimationFrame === "function") {
+            this.previewScrollRafOuter = requestAnimationFrame(() => {
+              this.previewScrollRafOuter = 0;
+              this.previewScrollRafInner = requestAnimationFrame(scrollPreviewLine);
+            });
+          } else {
+            scrollPreviewLine();
+          }
+        }
         break;
       case "scrollPreviewToAnchor": {
+        if (typeof cancelAnimationFrame === "function") {
+          if (this.previewScrollRafOuter) {
+            cancelAnimationFrame(this.previewScrollRafOuter);
+            this.previewScrollRafOuter = 0;
+          }
+          if (this.previewScrollRafInner) {
+            cancelAnimationFrame(this.previewScrollRafInner);
+            this.previewScrollRafInner = 0;
+          }
+        }
         if (
           typeof cmd.anchorId === "string" &&
           cmd.anchorId.length > 0 &&

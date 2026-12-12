@@ -1597,9 +1597,13 @@ viewEditorStatusBar msgs state readOnly =
                                ]
                             <> goalStatusPill
                         )
-                   , H.span_
-                        [ HP.class_ "tt-status-metric tt-status-cursor"
-                        , HP.title_ (ms cursorFullText)
+                   , H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-status-metric tt-status-cursor tt-status-cursor-btn"
+                        , HP.aria_ "label" (ms cursorJumpAria)
+                        , HP.title_ (ms cursorJumpAria)
+                        , textProp "data-keep-editor-focus" "true"
+                        , HE.onClick OpenGoToLinePalette
                         ]
                         [ H.span_ [ HP.class_ "tt-label-full" ] [ text (ms (msgs.statsCursorPrefix <> " ")) ]
                         , text (ms cursorCoordText)
@@ -1654,6 +1658,9 @@ viewEditorStatusBar msgs state readOnly =
                         then showInt pct <> "% " <> statsUi.statsGoalAchieved
                         else showInt pct <> "%"
             in  Just (pillClass, pillText)
+
+    cursorJumpAria :: Text
+    cursorJumpAria = cursorFullText <> "（" <> msgs.paletteUi.statusCursorJumpAria <> "）"
 
     statsTriggerAria :: Text
     statsTriggerAria =

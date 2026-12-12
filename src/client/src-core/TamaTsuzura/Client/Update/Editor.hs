@@ -26,9 +26,13 @@ module TamaTsuzura.Client.Update.Editor
     , handleUpdateExtensionParam
     , handleToggleCommandPalette
     , handleOpenQuickSwitcher
+    , handleOpenGoToLinePalette
     , handleSetPaletteMode
     , handleCloseCommandPalette
     , handleUpdateCommandPaletteQuery
+    , handleQuickSwitcherSearchDebounceFired
+    , handleQuickSwitcherDocsLoaded
+    , handleJumpToLineNumber
     , handlePaletteMoveSelection
     , handlePaletteConfirmSelection
     , handleSelectQuickSwitcherDocument
@@ -92,6 +96,10 @@ import qualified Data.Text                       as Txt
 import           Data.Time.Clock                 (UTCTime)
 import           Miso                            (Effect, io, io_, modify)
 import           Text.Read                       (readMaybe)
+import           TamaTsuzura.Client.Api
+    ( ApiClientError
+    , listDocuments
+    )
 import           TamaTsuzura.Client.EditorBridge
     ( EditorCommand(..)
     , EditorEvent(..)
@@ -138,6 +146,10 @@ import           TamaTsuzura.Client.Macro
     , updateLastRepeatPrefs
     , upsertRecordedMacro
     )
+import           TamaTsuzura.Client.Markdown
+    ( LocatedMarkdownBlock(..)
+    , OutlineHeading(..)
+    )
 import           TamaTsuzura.Client.OfflineSync
     ( CachedDocument(..)
     , DisplaySettings(..)
@@ -154,6 +166,7 @@ import           TamaTsuzura.Client.OfflineSync
     , clampSplitRatioPercent
     , isLocalDocumentId
     , normalizeScrollTop
+    , sanitizeRecentDocIds
     , sanitizeSavedSearches
     , sanitizeWritingGoalsMap
     , upsertWritingGoal
@@ -170,17 +183,20 @@ import           TamaTsuzura.Client.PrefsTransfer
     )
 import           TamaTsuzura.Client.QuickPalette
     ( AppCommandId(..)
+    , EffectivePaletteInput(..)
     , MacroBasicCommand(..)
     , PaletteCommandKey(..)
     , PaletteMode(..)
     , QuickCommandCandidate(..)
     , QuickDocCandidate(..)
+    , QuickHeadingCandidate(..)
     , clampActiveIndex
     , macroBasicCommandKey
     , maxRecentCommands
     , moveActiveIndex
     , recordMruItem
     , removeMruItem
+    , resolveEffectivePaletteInput
     )
 import           TamaTsuzura.Client.Shortcuts
     ( CustomShortcutMap
@@ -192,6 +208,14 @@ import           TamaTsuzura.Client.Shortcuts
     , parseKeyChord
     , sanitizeCustomShortcuts
     , validateKeyChord
+    )
+import           TamaTsuzura.Common.Api
+    ( DocumentListQuery(..)
+    , DocumentListResponse(..)
+    , DocumentStatusFilter(..)
+    , defaultDocumentListQuery
+    , mkListLimit
+    , mkSearchQuery
     )
 import           TamaTsuzura.Common.Auth
     ( UserId
@@ -209,6 +233,7 @@ import           TamaTsuzura.Common.Preferences
     , mergeUserPreferencesPayload
     )
 import           TamaTsuzura.Common.Text         (ToText(..))
+import           TamaTsuzura.Common.Validation   (maxListLimit)
 import           TamaTsuzura.ExtensionApi
     ( CommandId
     , ExtensionCommandInfo(..)
@@ -255,6 +280,9 @@ import           TamaTsuzura.Client.State
 import           TamaTsuzura.Client.State.Helpers
     ( safeIndexList
     , buildQuickDocCandidates
+    , buildQuickHeadingCandidates
+    , resetQuickSwitcherSearchState
+    , quickSwitcherSearchDebounceMs
     , setStatusNotice
     , setAutoDismissNotice
     , nextEditorViewModeForToggle
@@ -283,9 +311,12 @@ import           TamaTsuzura.Client.Update.Core
     , triggerSaveCurrentDocument
     , syncEditorWithSelection
     , persistExplicitDocViewMode
+    , withAuthedApi
+    , guardAuthResponse
     )
 import           TamaTsuzura.Client.Update.PrefsSync
     ( persistCurrentUserPrefs
+    , persistLocalRecentDocIds
     , currentUserExtensionPrefs
     , defaultSessionBaselinePayload
     , applyServerPayloadToState
@@ -877,12 +908,30 @@ handleOpenQuickSwitcher :: ClientEnv -> Effect () () ClientState ClientAction
 handleOpenQuickSwitcher env =
     openOrTogglePalette env PaletteModeQuickSwitcher
 
+-- | 'OpenGoToLinePalette' アクションを処理する: パレットを @:@ 行番号ジャンプモードで開く
+handleOpenGoToLinePalette :: ClientEnv -> Effect () () ClientState ClientAction
+handleOpenGoToLinePalette env = do
+    st <- get
+    when (isJust (currentUserProfile st) && isJust st.selectedDocument && not (hasBlockingModalOpen st)) $ do
+        modify $ \ s -> (resetQuickSwitcherSearchState s)
+            { commandPaletteOpen  = True
+            , paletteMode         = PaletteModeQuickSwitcher
+            , commandPaletteQuery = ":"
+            , paletteActiveIndex  = 0
+            , exportModalOpen     = False
+            , shortcutsModalOpen  = False
+            , headerMenuOpen      = False
+            , toolbarMenuOpen     = False
+            , statsPopoverOpen    = False
+            }
+        io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
+
 -- | 'SetPaletteMode' アクションを処理する: パレットモード (文書切替 / コマンド) の切替
 handleSetPaletteMode :: ClientEnv -> PaletteMode -> Effect () () ClientState ClientAction
 handleSetPaletteMode env nextMode = do
     st <- get
     when (isJust (currentUserProfile st) && not (hasBlockingModalOpen st)) $ do
-        modify $ \ s -> s
+        modify $ \ s -> (resetQuickSwitcherSearchState s)
             { commandPaletteOpen  = True
             , paletteMode         = nextMode
             , commandPaletteQuery = ""
@@ -890,17 +939,137 @@ handleSetPaletteMode env nextMode = do
             , exportModalOpen     = False
             , shortcutsModalOpen  = False
             }
+        when (nextMode == PaletteModeQuickSwitcher) $
+            triggerQuickSwitcherFetch env ""
         io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
 
 -- | 'CloseCommandPalette' アクションを処理する: 拡張コマンドパレット／文書クイックスイッチャーモーダルを閉じる
 handleCloseCommandPalette :: Effect () () ClientState ClientAction
 handleCloseCommandPalette =
-    modify (\ s -> s { commandPaletteOpen = False, commandPaletteQuery = "", paletteActiveIndex = 0 })
+    modify $ \ s -> (resetQuickSwitcherSearchState s)
+        { commandPaletteOpen  = False
+        , commandPaletteQuery = ""
+        , paletteActiveIndex  = 0
+        }
 
--- | 'UpdateCommandPaletteQuery' アクションを処理する: パレットの検索クエリを更新し選択インデックスを先頭へリセットする
-handleUpdateCommandPaletteQuery :: Text -> Effect () () ClientState ClientAction
-handleUpdateCommandPaletteQuery q =
-    modify (\ s -> s { commandPaletteQuery = q, paletteActiveIndex = 0 })
+-- | 'UpdateCommandPaletteQuery' アクションを処理する: パレットの検索クエリを更新し選択インデックスを先頭へリセットする。
+-- クイックスイッチャーの文書検索時は 200ms デバウンス後にサーバ全件検索を発行する。
+handleUpdateCommandPaletteQuery :: ClientEnv -> Text -> Effect () () ClientState ClientAction
+handleUpdateCommandPaletteQuery env q = do
+    st <- get
+    let nextDebSeq :: Int
+        nextDebSeq = st.quickSwitcherDebSeq + 1
+    modify $ \ s -> s
+        { commandPaletteQuery = q
+        , paletteActiveIndex  = 0
+        , quickSwitcherDebSeq = nextDebSeq
+        }
+    case resolveEffectivePaletteInput st.paletteMode q of
+        PaletteInputDocs docQ ->
+            let trimmed :: Text
+                trimmed = Txt.strip docQ
+            in  if Txt.null trimmed
+                    then
+                        if st.quickSwitcherLoading && Txt.null st.quickSwitcherSearchQuery && not (null st.quickSwitcherDocs)
+                            then modify $ \ s -> s
+                                { quickSwitcherLoading = False
+                                , quickSwitcherReqSeq  = s.quickSwitcherReqSeq + 1
+                                }
+                            else when (not (Txt.null st.quickSwitcherSearchQuery) || (null st.quickSwitcherDocs && not st.quickSwitcherLoading)) $
+                                triggerQuickSwitcherFetch env ""
+                    else when (isJust (currentAuthSession st) && st.networkStatus == NetworkOnline) $
+                        io (env.delayMs quickSwitcherSearchDebounceMs >> pure (QuickSwitcherSearchDebounceFired st.authSessionSeq nextDebSeq))
+        _ ->
+            modify $ \ s -> s
+                { quickSwitcherLoading = False
+                , quickSwitcherReqSeq  = s.quickSwitcherReqSeq + 1
+                }
+
+-- | 'QuickSwitcherSearchDebounceFired' アクションを処理する: クイックスイッチャー全件検索のデバウンス発火
+handleQuickSwitcherSearchDebounceFired :: ClientEnv -> Int -> Int -> Effect () () ClientState ClientAction
+handleQuickSwitcherSearchDebounceFired env authSeq debSeq = do
+    st <- get
+    when (st.commandPaletteOpen && authSeq == st.authSessionSeq && debSeq == st.quickSwitcherDebSeq) $
+        case resolveEffectivePaletteInput st.paletteMode st.commandPaletteQuery of
+            PaletteInputDocs docQ -> triggerQuickSwitcherFetch env docQ
+            _                     -> pure ()
+
+-- | 'QuickSwitcherDocsLoaded' アクションを処理する: クイックスイッチャー全件検索 API 応答の反映
+handleQuickSwitcherDocsLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Text
+    -> Either ApiClientError DocumentListResponse
+    -> Effect () () ClientState ClientAction
+handleQuickSwitcherDocsLoaded env authSeq reqSeq qTxt eRes =
+    guardAuthResponse env authSeq eRes $ do
+        st <- get
+        when (reqSeq == st.quickSwitcherReqSeq) $ case eRes of
+            Right res ->
+                modify $ \ s -> s
+                    { quickSwitcherDocs        = res.documents
+                    , quickSwitcherSearchQuery = Txt.strip qTxt
+                    , quickSwitcherLoading     = False
+                    }
+            Left _ ->
+                modify (\ s -> s { quickSwitcherLoading = False })
+
+-- | 'JumpToLineNumber' アクションを処理する: 指定 1 始まり行番号へエディタおよびプレビューをジャンプする。
+handleJumpToLineNumber :: ClientEnv -> Int -> Effect () () ClientState ClientAction
+handleJumpToLineNumber env rawLine = do
+    st <- get
+    when (isJust st.selectedDocument) $ do
+        let totalLines :: Int
+            totalLines = max 1 st.editorStats.lineCount
+
+            targetLine :: Int
+            targetLine = max 1 (min totalLines rawLine)
+
+            isMarkdownPreviewVisible :: Bool
+            isMarkdownPreviewVisible = st.editorViewMode /= ModeEdit && st.draft.format == FormatMarkdown
+
+            shouldFocusEditor :: Bool
+            shouldFocusEditor =
+                st.editorViewMode /= ModePreview
+                    && not st.isNarrowViewport
+                    && not st.hasCoarsePointer
+                    && maybe False (not . isTrashed) st.selectedDocument
+        modify $ \ s ->
+            let base :: ClientState
+                base = (resetQuickSwitcherSearchState s)
+                    { commandPaletteOpen  = False
+                    , commandPaletteQuery = ""
+                    , paletteActiveIndex  = 0
+                    , mobilePane          = PaneEditor
+                    , revisionHistory     = resetRevisionHistory s.revisionHistory
+                    , extensionsPanelOpen = False
+                    , editorStats         = s.editorStats { cursorLine = targetLine, cursorCol = 1 }
+                    }
+            in  if isMarkdownPreviewVisible
+                    then
+                        let synced :: ClientState
+                            synced = syncPreviewCache base
+
+                            mBlockIdx :: Maybe Int
+                            mBlockIdx = findBlockIndexForLine targetLine synced.cachedPreviewBlocks
+
+                            nextLimit :: Int
+                            nextLimit = case mBlockIdx of
+                                Just blkIdx | blkIdx >= synced.previewRenderLimit -> maxBound
+                                _                                                 -> synced.previewRenderLimit
+                        in  synced { previewRenderLimit = nextLimit }
+                    else base
+        io_ (env.sendEditorCmd (CmdScrollToLine targetLine shouldFocusEditor))
+  where
+    findBlockIndexForLine :: Int -> [LocatedMarkdownBlock] -> Maybe Int
+    findBlockIndexForLine targetLn blocks =
+        let go :: Int -> Maybe Int -> [LocatedMarkdownBlock] -> Maybe Int
+            go _ best [] = best
+            go !idx best (blk : rest)
+                | blk.startLine <= targetLn = go (idx + 1) (Just idx) rest
+                | otherwise                 = best
+        in  go 0 Nothing blocks
 
 -- | 'PaletteMoveSelection' アクションを処理する: パレット内のキーボード選択インデックスを循環移動する
 handlePaletteMoveSelection :: ClientEnv -> Int -> Effect () () ClientState ClientAction
@@ -908,9 +1077,11 @@ handlePaletteMoveSelection env delta = do
     st <- get
     when st.commandPaletteOpen $ do
         let itemCount :: Int
-            itemCount = case st.paletteMode of
-                PaletteModeQuickSwitcher -> length (buildQuickDocCandidates env.messages st)
-                PaletteModeCommands      -> length (buildPaletteCommands env.messages st)
+            itemCount = case resolveEffectivePaletteInput st.paletteMode st.commandPaletteQuery of
+                PaletteInputDocs{}          -> length (buildQuickDocCandidates env.messages st)
+                PaletteInputCommands{}      -> length (buildPaletteCommands env.messages st)
+                PaletteInputHeadings hq     -> length (buildQuickHeadingCandidates st hq)
+                PaletteInputGoToLine _ mLn  -> if isJust st.selectedDocument && isJust mLn then 1 else 0
             nextIdx :: Int
             nextIdx = moveActiveIndex itemCount st.paletteActiveIndex delta
         modify (\ s -> s { paletteActiveIndex = nextIdx })
@@ -920,8 +1091,8 @@ handlePaletteMoveSelection env delta = do
 handlePaletteConfirmSelection :: UpdateDispatch -> ClientEnv -> Effect () () ClientState ClientAction
 handlePaletteConfirmSelection dispatch env = do
     st <- get
-    when st.commandPaletteOpen $ case st.paletteMode of
-        PaletteModeQuickSwitcher ->
+    when st.commandPaletteOpen $ case resolveEffectivePaletteInput st.paletteMode st.commandPaletteQuery of
+        PaletteInputDocs{} ->
             let docs :: [QuickDocCandidate]
                 docs = buildQuickDocCandidates env.messages st
                 idx :: Int
@@ -929,7 +1100,7 @@ handlePaletteConfirmSelection dispatch env = do
             in  case safeIndexList idx docs of
                     Nothing   -> pure ()
                     Just cand -> dispatch.runAction (SelectQuickSwitcherDocument cand.summary.id)
-        PaletteModeCommands ->
+        PaletteInputCommands{} ->
             let cmds :: [QuickCommandCandidate ClientAction]
                 cmds = buildPaletteCommands env.messages st
                 idx :: Int
@@ -939,11 +1110,27 @@ handlePaletteConfirmSelection dispatch env = do
                     Just cand
                         | cand.isDisabled -> pure ()
                         | otherwise       -> dispatch.runAction cand.action
+        PaletteInputHeadings hq ->
+            let headings :: [QuickHeadingCandidate]
+                headings = buildQuickHeadingCandidates st hq
+                idx :: Int
+                idx = clampActiveIndex (length headings) st.paletteActiveIndex
+            in  case safeIndexList idx headings of
+                    Nothing   -> pure ()
+                    Just cand ->
+                        dispatch.runAction (JumpToOutlineHeading cand.heading.sourceLine cand.heading.anchorId)
+        PaletteInputGoToLine _ mLn ->
+            when (isJust st.selectedDocument) $
+                for_ mLn (dispatch.runAction . JumpToLineNumber)
 
 -- | 'SelectQuickSwitcherDocument' アクションを処理する: 文書クイックスイッチャーから指定文書へ切り替える
 handleSelectQuickSwitcherDocument :: UpdateDispatch -> DocumentId -> Effect () () ClientState ClientAction
 handleSelectQuickSwitcherDocument dispatch docId = do
-    modify (\ s -> s { commandPaletteOpen = False, commandPaletteQuery = "", paletteActiveIndex = 0 })
+    modify $ \ s -> (resetQuickSwitcherSearchState s)
+        { commandPaletteOpen  = False
+        , commandPaletteQuery = ""
+        , paletteActiveIndex  = 0
+        }
     dispatch.runAction (RequestOpenDocument docId)
 
 -- | 'ExecutePaletteAppCommand' アクションを処理する: コマンドパレットからアプリ主要操作を実行する
@@ -959,16 +1146,26 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
             nextRecent = recordMruItem maxRecentCommands (PalKeyApp appCmdId) st.recentCmdKeys
         case appCmdId of
             AppCmdOpenQuickSwitcher -> do
-                modify $ \ s -> s
+                modify $ \ s -> (resetQuickSwitcherSearchState s)
                     { commandPaletteOpen  = True
                     , paletteMode         = PaletteModeQuickSwitcher
                     , commandPaletteQuery = ""
                     , paletteActiveIndex  = 0
                     , recentCmdKeys       = nextRecent
                     }
+                triggerQuickSwitcherFetch env ""
+                io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
+            AppCmdGoToLine -> do
+                modify $ \ s -> (resetQuickSwitcherSearchState s)
+                    { commandPaletteOpen  = True
+                    , paletteMode         = PaletteModeQuickSwitcher
+                    , commandPaletteQuery = ":"
+                    , paletteActiveIndex  = 0
+                    , recentCmdKeys       = nextRecent
+                    }
                 io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
             _ -> do
-                modify $ \ s -> s
+                modify $ \ s -> (resetQuickSwitcherSearchState s)
                     { commandPaletteOpen  = False
                     , commandPaletteQuery = ""
                     , paletteActiveIndex  = 0
@@ -1077,7 +1274,7 @@ handleExecutePaletteExtensionCommand ::
 handleExecutePaletteExtensionCommand dispatch extId cmdId = do
     st <- get
     unless (isExtensionCommandDisabled st extId cmdId) $ do
-        modify $ \ s -> s
+        modify $ \ s -> (resetQuickSwitcherSearchState s)
             { commandPaletteOpen  = False
             , commandPaletteQuery = ""
             , paletteActiveIndex  = 0
@@ -1095,7 +1292,7 @@ handleExecutePaletteMacroBasic dispatch macroCmd = do
             palKey = macroBasicCommandKey macroCmd
             switchToEditor :: Bool
             switchToEditor = macroCmd /= MacroBasicOpenManager && isJust st.selectedDocument
-        modify $ \ s -> s
+        modify $ \ s -> (resetQuickSwitcherSearchState s)
             { commandPaletteOpen  = False
             , commandPaletteQuery = ""
             , paletteActiveIndex  = 0
@@ -1113,7 +1310,7 @@ handleExecutePaletteMacroSlot :: UpdateDispatch -> MacroSlotId -> Effect () () C
 handleExecutePaletteMacroSlot dispatch targetSlotId = do
     st <- get
     unless (isMacroSlotCommandDisabled st targetSlotId) $ do
-        modify $ \ s -> s
+        modify $ \ s -> (resetQuickSwitcherSearchState s)
             { commandPaletteOpen  = False
             , commandPaletteQuery = ""
             , paletteActiveIndex  = 0
@@ -1215,6 +1412,7 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                             withLocalGoals :: ClientState
                             withLocalGoals = s
                                 { writingGoals      = Map.union s.writingGoals localOnlyLoadedGoals
+                                , recentDocIds      = sanitizeRecentDocIds (s.recentDocIds <> loadedPrefs.savedRecentDocIds)
                                 , prefsLocalLoading = False
                                 }
                         in  (applyServerPayloadToState
@@ -1295,6 +1493,7 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                                 , macroStore                     = sanitizeMacroStore loadedPrefs.keyboardMacros
                                 , writingGoals                   = sanitizedGoals
                                 , savedSearches                  = sanitizeSavedSearches loadedPrefs.savedSearches
+                                , recentDocIds                   = sanitizeRecentDocIds (s.recentDocIds <> loadedPrefs.savedRecentDocIds)
                                 , displaySettings                = nextDisplay
                                 , prefsVersion                   = loadedPrefs.prefsVersion
                                 , prefsDirty                     = loadedPrefs.prefsDirty
@@ -1310,10 +1509,18 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                                 , shortcutEditor                 = s.shortcutEditor { pendingConflict = Nothing }
                                 }
                     stAfterLocalApply <- get
+                    when (not (null stBefore.recentDocIds) && stAfterLocalApply.recentDocIds /= loadedPrefs.savedRecentDocIds) $
+                        persistLocalRecentDocIds env
                     when (stAfterLocalApply.displaySettings /= prevDisplay) $
                         syncDisplaySettingsToDomAndEditor env
                     syncEditorShortcuts env
-                _ -> do
+                Right Nothing -> do
+                    when wasInitialBootLoad $
+                        modify (\ s -> s { prefsLocalBasePayload = Just (defaultSessionBaselinePayload s) })
+                    unless (null stBefore.recentDocIds) $
+                        persistLocalRecentDocIds env
+                    syncEditorShortcuts env
+                Left _ -> do
                     when wasInitialBootLoad $
                         modify (\ s -> s { prefsLocalBasePayload = Just (defaultSessionBaselinePayload s) })
                     syncEditorShortcuts env
@@ -1949,7 +2156,7 @@ openOrTogglePalette env targetMode = do
         opening :: Bool
         opening = not closing
     when (isJust (currentUserProfile st) && (not opening || not (hasBlockingModalOpen st))) $ do
-        modify $ \ s -> s
+        modify $ \ s -> (resetQuickSwitcherSearchState s)
             { commandPaletteOpen  = opening
             , paletteMode         = if opening then targetMode else s.paletteMode
             , commandPaletteQuery = ""
@@ -1960,7 +2167,35 @@ openOrTogglePalette env targetMode = do
             , toolbarMenuOpen     = False
             , statsPopoverOpen    = False
             }
+        when (opening && targetMode == PaletteModeQuickSwitcher) $
+            triggerQuickSwitcherFetch env ""
         when opening (io_ (env.sendEditorCmd CmdFocusCommandPaletteInput))
+
+-- | クイックスイッチャー向けにサイドバー現フィルタおよびページ 1 の制限を超えたアクティブ文書一覧をサーバから取得する。
+triggerQuickSwitcherFetch :: ClientEnv -> Text -> Effect () () ClientState ClientAction
+triggerQuickSwitcherFetch env rawQ = do
+    st <- get
+    when (isJust (currentAuthSession st) && st.networkStatus == NetworkOnline && not st.isLoggingOut) $
+        let trimmed :: Text
+            trimmed = Txt.strip rawQ
+        in  case (mkSearchQuery trimmed, mkListLimit maxListLimit) of
+                (Right mSearchQ, Right maxLim) -> do
+                    let nextReqSeq :: Int
+                        nextReqSeq = st.quickSwitcherReqSeq + 1
+
+                        listQ :: DocumentListQuery
+                        listQ = defaultDocumentListQuery
+                            { status = StatusActive
+                            , search = mSearchQ
+                            , limit  = maxLim
+                            }
+                    modify $ \ s -> s
+                        { quickSwitcherReqSeq  = nextReqSeq
+                        , quickSwitcherLoading = True
+                        }
+                    withAuthedApi env (\ api -> QuickSwitcherDocsLoaded st.authSessionSeq nextReqSeq trimmed <$> listDocuments api listQ)
+                _ ->
+                    modify (\ s -> s { quickSwitcherLoading = False })
 
 startMacroReplayForSlot :: ClientEnv -> MacroSlotId -> MacroPlayMode -> Effect () () ClientState ClientAction
 startMacroReplayForSlot env targetSlotId playMode = do

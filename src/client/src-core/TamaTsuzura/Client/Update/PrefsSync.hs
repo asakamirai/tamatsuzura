@@ -5,6 +5,7 @@
 
 module TamaTsuzura.Client.Update.PrefsSync
     ( persistCurrentUserPrefs
+    , persistLocalRecentDocIds
     , applySyncedDisplayUpdate
     , applyDeviceLocalDisplayUpdate
     , currentUserExtensionPrefs
@@ -75,6 +76,7 @@ import           TamaTsuzura.Client.OfflineSync
     , isNetworkError
     , mergeServerCursorPositions
     , normalizeScrollTop
+    , sanitizeRecentDocIds
     , sanitizeSavedSearches
     , sanitizeWritingGoalsMap
     , serverPayloadToUserExtensionPrefs
@@ -174,6 +176,15 @@ persistCurrentUserPrefs env = do
                 then pushUserPreferencesToServer env
                 else withAuthedApi env (fmap (ServerUserPreferencesLoaded stNow.authSessionSeq uid) . fetchUserPreferences)
 
+-- | 端末ローカル専用の最近開いた文書履歴 (@recentDocIds@) のみを IndexedDB (@user_ext_prefs@) へ保存する。
+-- サーバ同期対象外のため 'prefsDirty' や @PUT /api/auth/preferences@ は発火しない。
+persistLocalRecentDocIds :: ClientEnv -> Effect () () ClientState ClientAction
+persistLocalRecentDocIds env = do
+    stNow <- get
+    when (stNow.prefsLocalLoaded && not stNow.prefsLocalLoading && not stNow.isLoggingOut) $
+        for_ (currentUserId stNow) $ \ uid ->
+            io_ (env.offlineStore.putUserExtensionPrefs uid (currentUserExtensionPrefs stNow))
+
 -- | マルチ端末同期対象の表示設定フィールドを更新し、DOM／CodeMirror 反映およびローカル／サーバ永続化を行う。
 applySyncedDisplayUpdate ::
        ClientEnv
@@ -253,6 +264,7 @@ currentUserExtensionPrefs stNow =
             , keyboardMacros    = stNow.macroStore
             , writingGoals      = sanitizeWritingGoalsMap stNow.writingGoals
             , savedSearches     = sanitizeSavedSearches stNow.savedSearches
+            , savedRecentDocIds = sanitizeRecentDocIds stNow.recentDocIds
             , syncedDisplay     = syncedDisp
             , prefsVersion      = max 0 stNow.prefsVersion
             , prefsDirty        = stNow.prefsDirty
@@ -276,6 +288,7 @@ defaultSessionBaselinePayload stNow =
             , keyboardMacros    = defaultMacroStore
             , writingGoals      = Map.empty
             , savedSearches     = []
+            , savedRecentDocIds = []
             , syncedDisplay     = baseDisplay
             , prefsVersion      = 0
             , prefsDirty        = False

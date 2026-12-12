@@ -49,6 +49,7 @@ import           TamaTsuzura.Client.App
     , VersionInfoModalState(..)
     , buildPaletteCommands
     , buildQuickDocCandidates
+    , buildQuickHeadingCandidates
     , compareClientAndServerVersion
     , currentAuthSession
     , currentUserProfile
@@ -65,6 +66,7 @@ import           TamaTsuzura.Client.BackupZip
     , ZipExportScope(..)
     , planBackupRestore
     )
+import           TamaTsuzura.Client.EditorBridge (EditorStats(..))
 import           TamaTsuzura.Client.Ffi
     ( CacheRebuildOutcome(..)
     , ClientBuildInfo(..)
@@ -90,6 +92,7 @@ import           TamaTsuzura.Client.I18n
 import           TamaTsuzura.Client.Markdown
     ( HtmlBoutenStyle(..)
     , HtmlWritingDirection(..)
+    , OutlineHeading(..)
     )
 import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
@@ -99,11 +102,16 @@ import           TamaTsuzura.Client.OfflineSync
     , isLocalDocumentId
     )
 import           TamaTsuzura.Client.QuickPalette
-    ( PaletteCommandKey(..)
+    ( EffectivePaletteInput(..)
+    , PaletteCommandKey(..)
     , PaletteMode(..)
     , QuickCommandCandidate(..)
     , QuickDocCandidate(..)
+    , QuickHeadingCandidate(..)
     , clampActiveIndex
+    , highlightPaletteText
+    , resolveEffectivePaletteInput
+    , tokenizePaletteQuery
     )
 import           TamaTsuzura.Client.Shortcuts
     ( ShortcutTarget(..)
@@ -1082,50 +1090,105 @@ viewCommandPaletteModal msgs state =
     let pUi :: PaletteUiMessages
         pUi = msgs.paletteUi
 
-        isQuickMode :: Bool
-        isQuickMode = state.paletteMode == PaletteModeQuickSwitcher
+        effectiveInput :: EffectivePaletteInput
+        effectiveInput = resolveEffectivePaletteInput state.paletteMode state.commandPaletteQuery
+
+        isQuickTabActive :: Bool
+        isQuickTabActive = case effectiveInput of
+            PaletteInputCommands{} -> False
+            _                      -> True
 
         dialogTitle :: Text
-        dialogTitle =
-            if isQuickMode
-                then pUi.quickSwitcherTitle
-                else msgs.commandPaletteTitle
+        dialogTitle = case effectiveInput of
+            PaletteInputDocs{}     -> pUi.quickSwitcherTitle
+            PaletteInputCommands{} -> msgs.commandPaletteTitle
+            PaletteInputHeadings{} -> pUi.headingModeTitle
+            PaletteInputGoToLine{} -> pUi.goToLineModeTitle
 
         inputPlaceholder :: Text
-        inputPlaceholder =
-            if isQuickMode
-                then pUi.quickSwitcherPlaceholder
-                else pUi.commandPaletteSearchPlaceholder
+        inputPlaceholder = case effectiveInput of
+            PaletteInputDocs{}     -> pUi.quickSwitcherPlaceholder
+            PaletteInputCommands{} -> pUi.commandPaletteSearchPlaceholder
+            PaletteInputHeadings{} -> pUi.headingModePlaceholder
+            PaletteInputGoToLine{} -> pUi.goToLineModePlaceholder
 
         listboxAria :: Text
-        listboxAria =
-            if isQuickMode
-                then pUi.listboxQuickSwitcherAria
-                else pUi.listboxCommandPaletteAria
+        listboxAria = case effectiveInput of
+            PaletteInputDocs{}     -> pUi.listboxQuickSwitcherAria
+            PaletteInputCommands{} -> pUi.listboxCommandPaletteAria
+            PaletteInputHeadings{} -> pUi.listboxHeadingsAria
+            PaletteInputGoToLine{} -> pUi.goToLineModeTitle
+
+        totalDocLines :: Int
+        totalDocLines = max 1 state.editorStats.lineCount
+
+        currentCursorLine :: Int
+        currentCursorLine = max 1 state.editorStats.cursorLine
+
+        lineRangeGuideText :: Text
+        lineRangeGuideText =
+            pUi.goToLinePromptHintPrefix
+                <> Txt.pack (show totalDocLines)
+                <> pUi.goToLinePromptHintSuffix
+                <> Txt.pack (show currentCursorLine)
+                <> pUi.goToLinePromptCurrentSuffix
 
         emptyMsg :: Text
-        emptyMsg =
-            if isQuickMode
-                then pUi.quickSwitcherEmpty
-                else msgs.commandPaletteEmpty
+        emptyMsg = case effectiveInput of
+            PaletteInputDocs{}     -> pUi.quickSwitcherEmpty
+            PaletteInputCommands{} -> msgs.commandPaletteEmpty
+            PaletteInputHeadings{} ->
+                if isNothing state.selectedDocument || state.draft.format /= FormatMarkdown
+                    then pUi.headingModeEmptyNoDoc
+                    else pUi.headingModeEmptyNoMatch
+            PaletteInputGoToLine{} ->
+                if isNothing state.selectedDocument
+                    then pUi.goToLinePromptNoDoc
+                    else lineRangeGuideText
 
         docCandidates :: [QuickDocCandidate]
-        docCandidates =
-            if isQuickMode
-                then buildQuickDocCandidates msgs state
-                else []
+        docCandidates = case effectiveInput of
+            PaletteInputDocs{} -> buildQuickDocCandidates msgs state
+            _                  -> []
 
         cmdCandidates :: [QuickCommandCandidate ClientAction]
-        cmdCandidates =
-            if isQuickMode
-                then []
-                else buildPaletteCommands msgs state
+        cmdCandidates = case effectiveInput of
+            PaletteInputCommands{} -> buildPaletteCommands msgs state
+            _                      -> []
+
+        headingCandidates :: [QuickHeadingCandidate]
+        headingCandidates = case effectiveInput of
+            PaletteInputHeadings hq -> buildQuickHeadingCandidates state hq
+            _                       -> []
+
+        mGoToLineTarget :: Maybe (Int, Int)
+        mGoToLineTarget = case effectiveInput of
+            PaletteInputGoToLine _ (Just rawLine)
+                | isJust state.selectedDocument ->
+                    Just (rawLine, max 1 (min totalDocLines rawLine))
+            _ -> Nothing
+
+        highlightTokens :: [Text]
+        highlightTokens = case effectiveInput of
+            PaletteInputDocs dq     -> tokenizePaletteQuery dq
+            PaletteInputCommands cq -> tokenizePaletteQuery cq
+            PaletteInputHeadings hq -> tokenizePaletteQuery hq
+            PaletteInputGoToLine{}  -> []
+
+        renderHighlighted :: Text -> [View () () ClientState ClientAction]
+        renderHighlighted rawTxt =
+            map renderSeg (highlightPaletteText highlightTokens rawTxt)
+          where
+            renderSeg :: (Bool, Text) -> View () () ClientState ClientAction
+            renderSeg (True, seg)  = H.mark_ [ HP.class_ "tt-palette-match-mark" ] [ text (ms seg) ]
+            renderSeg (False, seg) = text (ms seg)
 
         totalCount :: Int
-        totalCount =
-            if isQuickMode
-                then length docCandidates
-                else length cmdCandidates
+        totalCount = case effectiveInput of
+            PaletteInputDocs{}     -> length docCandidates
+            PaletteInputCommands{} -> length cmdCandidates
+            PaletteInputHeadings{} -> length headingCandidates
+            PaletteInputGoToLine{} -> maybe 0 (const 1) mGoToLineTarget
 
         activeIdx :: Int
         activeIdx = clampActiveIndex totalCount state.paletteActiveIndex
@@ -1156,11 +1219,16 @@ viewCommandPaletteModal msgs state =
                 tagParts :: [Text]
                 tagParts = map (("#" <>) . toText) (tagSetToList cand.summary.tags)
 
+                searchableMeta :: Text
+                searchableMeta = Txt.intercalate " · " (folderParts <> tagParts)
+
                 timePart :: Text
                 timePart = formatLocalTimestamp state.tzOffsetMinutes cand.summary.updatedAt
 
-                metaText :: Text
-                metaText = Txt.intercalate " · " (folderParts <> tagParts <> [timePart])
+                metaNodes :: [View () () ClientState ClientAction]
+                metaNodes
+                    | Txt.null searchableMeta = [ text (ms timePart) ]
+                    | otherwise               = renderHighlighted searchableMeta <> [ text (ms (" · " <> timePart)) ]
 
                 badges :: [View () () ClientState ClientAction]
                 badges =
@@ -1193,13 +1261,13 @@ viewCommandPaletteModal msgs state =
                         ]
                         [ H.span_ [ HP.class_ "tt-command-palette-head" ]
                             ( H.strong_ [ HP.class_ "tt-palette-item-title" ]
-                                [ text (ms (displayTitle msgs cand.summary.title)) ]
+                                (renderHighlighted (displayTitle msgs cand.summary.title))
                                 : [ H.span_ [ HP.class_ "tt-palette-badges" ] badges
                                   | not (null badges)
                                   ]
                             )
                         , H.span_ [ HP.class_ "tt-command-palette-meta" ]
-                            [ text (ms metaText) ]
+                            metaNodes
                         ]
                     ]
 
@@ -1251,22 +1319,116 @@ viewCommandPaletteModal msgs state =
                         [ H.span_ [ HP.class_ "tt-command-palette-head" ]
                             ( H.span_ [ HP.class_ "tt-palette-cmd-title-group" ]
                                 [ H.span_ [ HP.class_ "tt-palette-cat-badge" ] [ text (ms cand.categoryName) ]
-                                , H.strong_ [ HP.class_ "tt-palette-item-title" ] [ text (ms cand.label) ]
+                                , H.strong_ [ HP.class_ "tt-palette-item-title" ] (renderHighlighted cand.label)
                                 ]
                                 : [ H.span_ [ HP.class_ "tt-palette-badges" ] rightBadges
                                   | not (null rightBadges)
                                   ]
                             )
                         , H.span_ [ HP.class_ "tt-command-palette-meta" ]
-                            [ text (ms cand.description) ]
+                            (renderHighlighted cand.description)
+                        ]
+                    ]
+
+        renderHeadingOption :: Int -> QuickHeadingCandidate -> View () () ClientState ClientAction
+        renderHeadingOption idx cand =
+            let isActive :: Bool
+                isActive = idx == activeIdx
+
+                btnClass :: Text
+                btnClass =
+                    if isActive
+                        then "tt-command-palette-item tt-command-palette-item-active"
+                        else "tt-command-palette-item"
+
+                h :: OutlineHeading
+                h = cand.heading
+
+                levelLabel :: Text
+                levelLabel = "H" <> Txt.pack (show h.level)
+
+                lineLabel :: Text
+                lineLabel = "L" <> Txt.pack (show h.sourceLine)
+
+                headingTitle :: Text
+                headingTitle =
+                    if Txt.null h.title
+                        then lineLabel
+                        else h.title
+
+                rightBadges :: [View () () ClientState ClientAction]
+                rightBadges =
+                    [ H.span_ [ HP.class_ "tt-palette-badge tt-palette-badge-current" ] [ text (ms pUi.badgeCurrentDoc) ]
+                    | cand.isActive
+                    ]
+                        <> [ H.span_ [ HP.class_ "tt-palette-badge tt-palette-badge-recent" ] [ text (ms lineLabel) ] ]
+            in  H.li_
+                    [ HP.id_ (ms (optionIdFor idx))
+                    , HP.class_ "tt-command-palette-option"
+                    , HP.role_ "option"
+                    , HP.aria_ "selected" (if isActive then "true" else "false")
+                    ]
+                    [ H.button_
+                        [ HP.type_ "button"
+                        , textProp "tabindex" "-1"
+                        , HP.class_ (ms btnClass)
+                        , HE.onClick (JumpToOutlineHeading h.sourceLine h.anchorId)
+                        ]
+                        [ H.span_ [ HP.class_ "tt-command-palette-head" ]
+                            [ H.span_ [ HP.class_ "tt-palette-cmd-title-group" ]
+                                [ H.span_ [ HP.class_ "tt-palette-cat-badge tt-palette-heading-level" ] [ text (ms levelLabel) ]
+                                , H.strong_ [ HP.class_ "tt-palette-item-title" ] (renderHighlighted headingTitle)
+                                ]
+                            , H.span_ [ HP.class_ "tt-palette-badges" ] rightBadges
+                            ]
+                        ]
+                    ]
+
+        renderGoToLineOption :: Int -> Int -> View () () ClientState ClientAction
+        renderGoToLineOption rawLine clampedLine =
+            let labelTxt :: Text
+                labelTxt = pUi.goToLineConfirmPrefix <> Txt.pack (show clampedLine) <> pUi.goToLineConfirmSuffix
+
+                clampedNote :: Text
+                clampedNote =
+                    if rawLine > totalDocLines
+                        then pUi.goToLineClampedNotePrefix <> Txt.pack (show totalDocLines) <> pUi.goToLineClampedNoteSuffix
+                        else ""
+            in  H.li_
+                    [ HP.id_ (ms (optionIdFor 0))
+                    , HP.class_ "tt-command-palette-option"
+                    , HP.role_ "option"
+                    , HP.aria_ "selected" "true"
+                    ]
+                    [ H.button_
+                        [ HP.type_ "button"
+                        , textProp "tabindex" "-1"
+                        , HP.class_ "tt-command-palette-item tt-command-palette-item-active"
+                        , HE.onClick (JumpToLineNumber clampedLine)
+                        ]
+                        [ H.span_ [ HP.class_ "tt-command-palette-head" ]
+                            [ H.strong_ [ HP.class_ "tt-palette-item-title" ] [ text (ms labelTxt) ]
+                            , H.span_ [ HP.class_ "tt-palette-badges" ]
+                                [ H.span_ [ HP.class_ "tt-palette-badge tt-palette-badge-recent" ]
+                                    [ text (ms ("L" <> Txt.pack (show clampedLine))) ]
+                                ]
+                            ]
+                        , H.span_ [ HP.class_ "tt-command-palette-meta" ]
+                            [ text (ms (lineRangeGuideText <> clampedNote)) ]
                         ]
                     ]
 
         allPaletteNodes :: [View () () ClientState ClientAction]
-        allPaletteNodes =
-            if isQuickMode
-                then zipWith renderDocOption [0..] docCandidates
-                else zipWith renderCmdOption [0..] cmdCandidates
+        allPaletteNodes = case effectiveInput of
+            PaletteInputDocs{}     -> zipWith renderDocOption [0..] docCandidates
+            PaletteInputCommands{} -> zipWith renderCmdOption [0..] cmdCandidates
+            PaletteInputHeadings{} -> zipWith renderHeadingOption [0..] headingCandidates
+            PaletteInputGoToLine{} -> maybe [] (\ (rawL, clampedL) -> [renderGoToLineOption rawL clampedL]) mGoToLineTarget
+
+        isQuickDocsLoading :: Bool
+        isQuickDocsLoading = case effectiveInput of
+            PaletteInputDocs{} -> state.quickSwitcherLoading
+            _                  -> False
 
         statusCountText :: Text
         statusCountText = Txt.pack (show totalCount) <> pUi.statusMatchesSuffix
@@ -1288,18 +1450,18 @@ viewCommandPaletteModal msgs state =
                         [ H.button_
                             [ HP.type_ "button"
                             , HP.role_ "tab"
-                            , HP.aria_ "selected" (if isQuickMode then "true" else "false")
-                            , textProp "tabindex" (if isQuickMode then "0" else "-1")
-                            , HP.class_ (if isQuickMode then "tt-palette-tab tt-palette-tab-active" else "tt-palette-tab")
+                            , HP.aria_ "selected" (if isQuickTabActive then "true" else "false")
+                            , textProp "tabindex" (if isQuickTabActive then "0" else "-1")
+                            , HP.class_ (if isQuickTabActive then "tt-palette-tab tt-palette-tab-active" else "tt-palette-tab")
                             , HE.onClick (SetPaletteMode PaletteModeQuickSwitcher)
                             ]
                             [ text (ms pUi.tabQuickSwitcher) ]
                         , H.button_
                             [ HP.type_ "button"
                             , HP.role_ "tab"
-                            , HP.aria_ "selected" (if not isQuickMode then "true" else "false")
-                            , textProp "tabindex" (if not isQuickMode then "0" else "-1")
-                            , HP.class_ (if not isQuickMode then "tt-palette-tab tt-palette-tab-active" else "tt-palette-tab")
+                            , HP.aria_ "selected" (if not isQuickTabActive then "true" else "false")
+                            , textProp "tabindex" (if not isQuickTabActive then "0" else "-1")
+                            , HP.class_ (if not isQuickTabActive then "tt-palette-tab tt-palette-tab-active" else "tt-palette-tab")
                             , HE.onClick (SetPaletteMode PaletteModeCommands)
                             ]
                             [ text (ms pUi.tabCommandPalette) ]
@@ -1323,15 +1485,25 @@ viewCommandPaletteModal msgs state =
                       ] <> activeDescAttr
                     )
                 , H.div_ [ HP.class_ "tt-palette-status-row" ]
-                    [ H.span_
-                        [ HP.class_ "tt-palette-status-count"
-                        , HP.role_ "status"
-                        , HP.aria_ "live" "polite"
-                        , HP.aria_ "atomic" "true"
+                    [ H.span_ [ HP.class_ "tt-palette-status-left" ]
+                        ( H.span_
+                            [ HP.class_ "tt-palette-status-count"
+                            , HP.role_ "status"
+                            , HP.aria_ "live" "polite"
+                            , HP.aria_ "atomic" "true"
+                            ]
+                            [ text (ms statusCountText) ]
+                            : [ H.span_ [ HP.class_ "tt-palette-loading", HP.role_ "status" ]
+                                    [ text (ms pUi.quickSwitcherLoadingLabel) ]
+                              | isQuickDocsLoading
+                              ]
+                        )
+                    , H.span_ [ HP.class_ "tt-palette-status-hints" ]
+                        [ H.span_ [ HP.class_ "tt-palette-prefix-hint" ]
+                            [ text (ms pUi.quickSwitcherPrefixHint) ]
+                        , H.span_ [ HP.class_ "tt-palette-kbd-hint" ]
+                            [ text (ms pUi.statusKeyboardHint) ]
                         ]
-                        [ text (ms statusCountText) ]
-                    , H.span_ [ HP.class_ "tt-palette-kbd-hint" ]
-                        [ text (ms pUi.statusKeyboardHint) ]
                     ]
                 , H.ul_
                     [ HP.id_ "tt-command-palette-listbox"

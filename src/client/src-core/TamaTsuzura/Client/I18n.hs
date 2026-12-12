@@ -1915,6 +1915,46 @@ data PaletteUiMessages = PaletteUiMessages
       -- ^ 個別マクロスロット直接実行コマンドの接頭辞 (例: "マクロ実行: ")
     , cmdRunMacroSlotDescPrefix       :: !Text
       -- ^ 個別マクロスロット説明の接頭辞
+    , cmdGoToLine                     :: !Text
+      -- ^ コマンド: 指定行へジャンプ
+    , cmdGoToLineDesc                 :: !Text
+      -- ^ 説明: 指定行へジャンプ
+    , headingModeTitle                :: !Text
+      -- ^ パレット @ 見出しジャンプモードのタイトル
+    , headingModePlaceholder          :: !Text
+      -- ^ パレット @ 見出しジャンプモードのプレースホルダー
+    , headingModeEmptyNoDoc           :: !Text
+      -- ^ Markdown 文書未選択時の @ 見出しジャンプ案内
+    , headingModeEmptyNoMatch         :: !Text
+      -- ^ 一致する見出しがない場合の案内
+    , listboxHeadingsAria             :: !Text
+      -- ^ 見出し候補リストボックスの aria-label
+    , goToLineModeTitle               :: !Text
+      -- ^ パレット : 行番号ジャンプモードのタイトル
+    , goToLineModePlaceholder         :: !Text
+      -- ^ パレット : 行番号ジャンプモードのプレースホルダー
+    , goToLinePromptNoDoc             :: !Text
+      -- ^ 文書未選択時の行ジャンプ案内
+    , goToLinePromptHintPrefix        :: !Text
+      -- ^ 行ジャンプ範囲ガイド接頭辞 (例: "1 〜 ")
+    , goToLinePromptHintSuffix        :: !Text
+      -- ^ 行ジャンプ範囲ガイド中置辞 (例: " 行の範囲で入力してください（現在 ")
+    , goToLinePromptCurrentSuffix     :: !Text
+      -- ^ 行ジャンプ現在行ガイド接尾辞 (例: " 行目）")
+    , goToLineConfirmPrefix           :: !Text
+      -- ^ 行ジャンプ確定候補ラベル接頭辞 (例: "行 ")
+    , goToLineConfirmSuffix           :: !Text
+      -- ^ 行ジャンプ確定候補ラベル接尾辞 (例: " へジャンプ")
+    , goToLineClampedNotePrefix       :: !Text
+      -- ^ 総行数超過時のクランプ案内接頭辞 (例: "（最終行 ")
+    , goToLineClampedNoteSuffix       :: !Text
+      -- ^ 総行数超過時のクランプ案内接尾辞 (例: " へ移動）")
+    , quickSwitcherLoadingLabel       :: !Text
+      -- ^ クイックスイッチャー全件検索通信中ラベル
+    , quickSwitcherPrefixHint         :: !Text
+      -- ^ パレット入力欄のプレフィックス案内 (@見出し / :行番号 / >コマンド)
+    , statusCursorJumpAria            :: !Text
+      -- ^ ステータスバー行・列ボタンの行ジャンプ起動案内
     } deriving (Eq)
 
 -- | ピン留め・折りたたみフォルダ階層ツリー・文書複製 UI 用の独立文言レコード (M51)。
@@ -3253,6 +3293,26 @@ jaMessages = UiMessages
         , cmdOpenVersionInfoDesc          = "クライアント／サーバのバージョンと Service Worker 状態を確認する"
         , cmdRunMacroSlotPrefix           = "マクロ実行: "
         , cmdRunMacroSlotDescPrefix       = "登録済みマクロスロットを 1 回再生 — "
+        , cmdGoToLine                     = "指定行へジャンプ"
+        , cmdGoToLineDesc                 = "行番号を指定してエディタ・プレビューの該当行へ移動する"
+        , headingModeTitle                = "見出しへジャンプ (@)"
+        , headingModePlaceholder          = "@見出し名で絞り込み..."
+        , headingModeEmptyNoDoc           = "見出しジャンプは Markdown 文書を開いているときに利用できます。"
+        , headingModeEmptyNoMatch         = "一致する見出しがありません。"
+        , listboxHeadingsAria             = "見出し候補一覧"
+        , goToLineModeTitle               = "指定行へジャンプ (:)"
+        , goToLineModePlaceholder         = ":行番号を入力して Enter（例: :42）"
+        , goToLinePromptNoDoc             = "行ジャンプは文書を開いているときに利用できます。"
+        , goToLinePromptHintPrefix        = "1 〜 "
+        , goToLinePromptHintSuffix        = " 行の範囲で入力してください（現在 "
+        , goToLinePromptCurrentSuffix     = " 行目）"
+        , goToLineConfirmPrefix           = "行 "
+        , goToLineConfirmSuffix           = " へジャンプ"
+        , goToLineClampedNotePrefix       = "（最終行 "
+        , goToLineClampedNoteSuffix       = " へ移動）"
+        , quickSwitcherLoadingLabel       = "全文書を検索中..."
+        , quickSwitcherPrefixHint         = "@見出し  :行番号  >コマンド"
+        , statusCursorJumpAria            = "クリックして指定行へジャンプ"
         }
     , organizeUi = OrganizeUiMessages
         { actionPinDocument              = "ピン留め"

@@ -174,6 +174,7 @@ import           TamaTsuzura.Client.App
     , buildFolderSuggestionItems
     , buildPaletteCommands
     , buildQuickDocCandidates
+    , buildQuickHeadingCandidates
     , buildShortcutSyncPayload
     , buildTagSuggestionItems
     , buildListQueryFromFilter
@@ -493,6 +494,7 @@ import           TamaTsuzura.Client.OfflineSync
     , renameDocViewModeInMap
     , renameWritingGoalInMap
     , resetSyncedDisplayToBaseline
+    , sanitizeRecentDocIds
     , sanitizeWritingGoalsMap
     , serverPayloadToUserExtensionPrefs
     , sortDocumentSummaries
@@ -589,13 +591,16 @@ import           TamaTsuzura.Client.Markdown
 import           TamaTsuzura.Client.QuickPalette
     ( AppCommandCategory(..)
     , AppCommandId(..)
+    , EffectivePaletteInput(..)
     , MacroBasicCommand(..)
     , PaletteCommandKey(..)
     , PaletteMode(..)
     , PaletteUiState(..)
     , QuickCommandCandidate(..)
     , QuickDocCandidate(..)
+    , QuickHeadingCandidate(..)
     , clampActiveIndex
+    , highlightPaletteText
     , initialPaletteUiState
     , matchFuzzyToken
     , maxRecentCommands
@@ -603,11 +608,15 @@ import           TamaTsuzura.Client.QuickPalette
     , mergeQuickDocSummaries
     , moveActiveIndex
     , mruRankBonus
+    , parseGoToLineNumber
     , rankQuickCommandCandidates
     , rankQuickDocCandidates
+    , rankQuickDocCandidatesWithServerMatches
+    , rankQuickHeadingCandidates
     , recordMruItem
     , removeMruItem
     , renameMruItem
+    , resolveEffectivePaletteInput
     , scoreMultiFieldQuery
     , tokenizePaletteQuery
     )
@@ -2558,8 +2567,9 @@ spec = do
             compactAutoFooter `shouldSatisfy` Txt.isInfixOf ">拡張<"
             compactAutoFooter `shouldSatisfy` Txt.isInfixOf "▸"
             compactAutoFooter `shouldSatisfy` Txt.isInfixOf "tt-status-cursor"
-            compactAutoFooter `shouldSatisfy` Txt.isInfixOf "title=\"カーソル 1:1\""
-            compactAutoFooter `shouldSatisfy` (not . Txt.isInfixOf "aria-label=\"カーソル 1:1\"")
+            compactAutoFooter `shouldSatisfy` Txt.isInfixOf "tt-status-cursor-btn"
+            compactAutoFooter `shouldSatisfy` Txt.isInfixOf "title=\"カーソル 1:1（クリックして指定行へジャンプ）\""
+            compactAutoFooter `shouldSatisfy` Txt.isInfixOf "aria-label=\"カーソル 1:1（クリックして指定行へジャンプ）\""
             compactAutoFooter `shouldSatisfy` (not . Txt.isInfixOf "tt-ext-bar-actions")
             compactAutoFooter `shouldSatisfy` (not . Txt.isInfixOf "tt-ext-cmd-btn")
 
@@ -2964,6 +2974,7 @@ spec = do
                         , keyboardMacros    = defaultMacroStore
                         , writingGoals      = Map.empty
                         , savedSearches     = []
+                        , savedRecentDocIds = []
                         , syncedDisplay     = Nothing
                         , prefsVersion      = 0
                         , prefsDirty        = True
@@ -19126,6 +19137,7 @@ spec = do
                     , keyboardMacros    = upsertRecordedMacro quickSlotId "クイック" [MacroInsertText "abc"] defaultMacroStore
                     , writingGoals      = Map.fromList [(docSrv, 5000), (docLocal, 1200)]
                     , savedSearches     = []
+                    , savedRecentDocIds = []
                     , syncedDisplay     = Just remoteSynced
                     , prefsVersion      = 2
                     , prefsDirty        = True
@@ -19762,6 +19774,7 @@ spec = do
                     , keyboardMacros    = upsertRecordedMacro quickSlotId "クイック" [MacroInsertText "keep-me"] defaultMacroStore
                     , writingGoals      = Map.fromList [(docA.id, 3500), (localDoc.id, 999)]
                     , savedSearches     = []
+                    , savedRecentDocIds = []
                     , syncedDisplay     = Just (Prefs.defaultSyncedDisplaySettings { Prefs.fontFamily = Prefs.SyncedFontSerif })
                     , prefsVersion      = 3
                     , prefsDirty        = False
@@ -23537,6 +23550,351 @@ spec = do
                 [ SelectedDocumentRefreshed stPrevSearch.authSessionSeq stPrevSearch.selectedRefreshSeq docQ.id (Right docQRefreshed) ]
                 stPrevSearch
             stRefreshed.searchPanel.matchCount `shouldBe` 3
+
+    describe "M65 Phase 3: Quick Switcher full coverage, @ heading jump, : go-to-line, match highlight, and local MRU persistence" $ do
+        it "resolves palette prefix modes (>/@/: including fullwidth) and parses go-to-line safely" $ do
+            resolveEffectivePaletteInput PaletteModeQuickSwitcher "hello" `shouldBe` PaletteInputDocs "hello"
+            resolveEffectivePaletteInput PaletteModeCommands "save" `shouldBe` PaletteInputCommands "save"
+            resolveEffectivePaletteInput PaletteModeQuickSwitcher "> 保存" `shouldBe` PaletteInputCommands "保存"
+            resolveEffectivePaletteInput PaletteModeQuickSwitcher "＞保存" `shouldBe` PaletteInputCommands "保存"
+            resolveEffectivePaletteInput PaletteModeQuickSwitcher "@第二章" `shouldBe` PaletteInputHeadings "第二章"
+            resolveEffectivePaletteInput PaletteModeCommands "＠ 序章" `shouldBe` PaletteInputHeadings "序章"
+            resolveEffectivePaletteInput PaletteModeQuickSwitcher ":42" `shouldBe` PaletteInputGoToLine "42" (Just 42)
+            resolveEffectivePaletteInput PaletteModeQuickSwitcher "：１２８" `shouldBe` PaletteInputGoToLine "１２８" (Just 128)
+            resolveEffectivePaletteInput PaletteModeQuickSwitcher ":0" `shouldBe` PaletteInputGoToLine "0" Nothing
+            resolveEffectivePaletteInput PaletteModeQuickSwitcher ":abc" `shouldBe` PaletteInputGoToLine "abc" Nothing
+            parseGoToLineNumber " 007 " `shouldBe` Just 7
+            parseGoToLineNumber "９９９９９９９９９９９９９" `shouldBe` Just 10000000
+            parseGoToLineNumber "-3" `shouldBe` Nothing
+            parseGoToLineNumber "" `shouldBe` Nothing
+
+        it "highlights matched palette tokens accurately and preserves exact input text (QuickCheck)" $ do
+            highlightPaletteText ["物語"] "秋の物語メモ"
+                `shouldBe` [(False, "秋の"), (True, "物語"), (False, "メモ")]
+            highlightPaletteText ["mru"] "MyRecentUpdate"
+                `shouldBe` [(True, "M"), (False, "y"), (True, "R"), (False, "ecent"), (True, "U"), (False, "pdate")]
+            highlightPaletteText ["abc"] "XYZ"
+                `shouldBe` [(False, "XYZ")]
+            highlightPaletteText [] "テスト"
+                `shouldBe` [(False, "テスト")]
+
+        it "preserves exact input text and non-empty segments in highlightPaletteText (QuickCheck)" $
+            property $ \ (rawTokens :: [String]) (rawText :: String) ->
+                let toks :: [Text]
+                    toks = map Txt.pack (take 5 rawTokens)
+                    txt :: Text
+                    txt = Txt.pack rawText
+                    segs :: [(Bool, Text)]
+                    segs = highlightPaletteText toks txt
+                in  Txt.concat (map snd segs) == txt
+                        && not (any (Txt.null . snd) segs)
+
+        it "ranks @ heading candidates and preserves server-matched body-only docs in Quick Switcher" $ do
+            let headings :: [OutlineHeading]
+                headings =
+                    [ OutlineHeading 1 "序章 はじまり" "sec-1" 1
+                    , OutlineHeading 2 "第二章 旅立ち" "sec-2" 12
+                    , OutlineHeading 2 "第三章 帰還" "sec-3" 45
+                    ]
+                allRanked :: [QuickHeadingCandidate]
+                allRanked = rankQuickHeadingCandidates "" (Just 1) headings
+            map (\ c -> c.heading.sourceLine) allRanked `shouldBe` [1, 12, 45]
+            map (.isActive) allRanked `shouldBe` [False, True, False]
+            let filtered :: [QuickHeadingCandidate]
+                filtered = rankQuickHeadingCandidates "旅立" (Just 1) headings
+            map (\ c -> c.heading.sourceLine) filtered `shouldBe` [12]
+
+            docTitleMatch <- mkSampleDocument "doc-qs-title" "月光プロトコル"
+            docBodyOnly   <- mkSampleDocument "doc-qs-body"  "議事録ノート"
+            let sTitle :: DocumentSummary
+                sTitle = toDocumentSummary docTitleMatch
+                sBody :: DocumentSummary
+                sBody = toDocumentSummary docBodyOnly
+                rankedWithSrv :: [QuickDocCandidate]
+                rankedWithSrv = rankQuickDocCandidatesWithServerMatches
+                    "月光"
+                    jaMessages.untitledDocument
+                    []
+                    Nothing
+                    Set.empty
+                    (Set.singleton sBody.id)
+                    [sTitle, sBody]
+            map (\ c -> c.summary.id) rankedWithSrv `shouldBe` [sTitle.id, sBody.id]
+            let rankedWithoutSrv :: [QuickDocCandidate]
+                rankedWithoutSrv = rankQuickDocCandidates "月光" jaMessages.untitledDocument [] Nothing Set.empty [sTitle, sBody]
+            map (\ c -> c.summary.id) rankedWithoutSrv `shouldBe` [sTitle.id]
+
+        it "fetches full active documents in Quick Switcher beyond sidebar filter, guards stale responses, and highlights matches" $ do
+            baseSt <- mkAuthenticatedState
+            docSidebar <- mkSampleDocument "doc-side-only" "公開ドラフト"
+            docHidden  <- mkSampleDocument "doc-other-folder" "別フォルダの秘伝書"
+            let sideSum :: DocumentSummary
+                sideSum = toDocumentSummary docSidebar
+                hiddenSum :: DocumentSummary
+                hiddenSum = toDocumentSummary docHidden
+                allListResp :: DocumentListResponse
+                allListResp = mkDocumentListResponse [sideSum, hiddenSum] 2
+                searchListResp :: DocumentListResponse
+                searchListResp = mkDocumentListResponse [hiddenSum] 1
+            (envMock, reqRef, _) <- mkMockClientEnv $ \ req ->
+                if "q=" `Txt.isInfixOf` req.url
+                    then pure (Right (mkHttpResponse 200 (encodeStrict searchListResp)))
+                    else pure (Right (mkHttpResponse 200 (encodeStrict allListResp)))
+            let filteredSt :: ClientState
+                filteredSt = baseSt
+                    { documentSummaries = [sideSum]
+                    , filterState       = baseSt.filterState { searchInput = "公開" }
+                    }
+            -- Opening Quick Switcher fetches GET /api/documents?limit=200 (unfiltered by sidebar!)
+            (stOpened, _) <- runActionQueue envMock [OpenQuickSwitcher] filteredSt
+            stOpened.commandPaletteOpen `shouldBe` True
+            stOpened.paletteMode `shouldBe` PaletteModeQuickSwitcher
+            reqs1 <- readIORef reqRef
+            length reqs1 `shouldBe` 1
+            let firstUrl :: Text
+                firstUrl = case reqs1 of
+                    (r : _) -> r.url
+                    []      -> ""
+            Txt.isInfixOf "status=trashed" firstUrl `shouldBe` False
+            Txt.isInfixOf "limit=200" firstUrl `shouldBe` True
+            Txt.isInfixOf "q=" firstUrl `shouldBe` False
+            -- Both sidebar doc and off-filter doc are now searchable in Quick Switcher!
+            map (\ c -> c.summary.id) (buildQuickDocCandidates jaMessages stOpened)
+                `shouldSatisfy` (\ ids -> hiddenSum.id `elem` ids && sideSum.id `elem` ids)
+
+            -- Typing a query triggers debounced server FTS5 query and renders <mark class="tt-palette-match-mark">
+            (stTyped, _) <- runActionQueue envMock [UpdateCommandPaletteQuery "秘伝"] stOpened
+            reqs2 <- readIORef reqRef
+            any (\ r -> Txt.isInfixOf "q=" r.url) reqs2 `shouldBe` True
+            let htmlPalette :: Text
+                htmlPalette = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stTyped (viewClient jaMessages stTyped)))
+            Txt.isInfixOf "tt-palette-match-mark" htmlPalette `shouldBe` True
+            Txt.isInfixOf "別フォルダの" htmlPalette `shouldBe` True
+
+            -- Stale QuickSwitcherDocsLoaded response with older reqSeq is ignored
+            let staleResp :: DocumentListResponse
+                staleResp = mkDocumentListResponse [sideSum] 1
+            (stAfterStale, _) <- runActionQueue envMock
+                [ QuickSwitcherDocsLoaded stTyped.authSessionSeq (stTyped.quickSwitcherReqSeq - 1) "old" (Right staleResp) ]
+                stTyped
+            stAfterStale.quickSwitcherDocs `shouldBe` stTyped.quickSwitcherDocs
+
+        it "supports @ heading jump, : go-to-line with clamping/preview expansion, and status bar click entry" $ do
+            baseSt <- mkAuthenticatedState
+            let manyBlocksBody :: Text
+                manyBlocksBody =
+                    Txt.intercalate "\n\n"
+                        ( [ "# 第一章 はじめに"
+                          , "導入段落です。"
+                          ]
+                            <> [ "段落 " <> Txt.pack (show i) | i <- [1 .. 260 :: Int] ]
+                            <> [ "## 終章 クライマックス"
+                               , "最終行テキスト"
+                               ]
+                        )
+            docLong <- withDocBody (DocumentBody manyBlocksBody) <$> mkSampleDocument "doc-long-jump" "長編テスト"
+            (envMock, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+            let totalLines :: Int
+                totalLines = length (Txt.lines manyBlocksBody)
+                stDoc :: ClientState
+                stDoc = baseSt
+                    { selectedDocument   = Just docLong
+                    , draft              = draftFromDocument docLong
+                    , editorViewMode     = ModePreview
+                    , previewRenderLimit = defaultPreviewRenderLimit
+                    , editorStats        = emptyEditorStats { lineCount = totalLines, cursorLine = 1, cursorCol = 1 }
+                    }
+
+            -- 1. Status bar renders clickable .tt-status-cursor-btn and clicking opens ':' palette
+            let editorHtml :: Text
+                editorHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stDoc (viewClient jaMessages stDoc)))
+            Txt.isInfixOf "tt-status-cursor-btn" editorHtml `shouldBe` True
+            (stGoToOpen, _) <- runActionQueue envMock [OpenGoToLinePalette] stDoc
+            stGoToOpen.commandPaletteOpen `shouldBe` True
+            stGoToOpen.commandPaletteQuery `shouldBe` ":"
+            cmdsOpen <- readIORef cmdRef
+            (CmdFocusCommandPaletteInput `elem` cmdsOpen) `shouldBe` True
+
+            -- 2. Typing ':99999' clamps to totalLines, expands previewRenderLimit, closes palette, and emits CmdScrollToLine
+            writeIORef cmdRef []
+            (stGoToTyped, _) <- runActionQueue envMock [UpdateCommandPaletteQuery ":99999"] stGoToOpen
+            let goToHtml :: Text
+                goToHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stGoToTyped (viewClient jaMessages stGoToTyped)))
+            Txt.isInfixOf (Txt.pack (show totalLines)) goToHtml `shouldBe` True
+            (stJumped, _) <- runActionQueue envMock [PaletteConfirmSelection] stGoToTyped
+            stJumped.commandPaletteOpen `shouldBe` False
+            stJumped.editorStats.cursorLine `shouldBe` totalLines
+            stJumped.previewRenderLimit `shouldBe` maxBound
+            cmdsJump <- readIORef cmdRef
+            let isTargetScrollCmd :: EditorCommand -> Bool
+                isTargetScrollCmd (CmdScrollToLine ln _) = ln == totalLines
+                isTargetScrollCmd _                      = False
+            any isTargetScrollCmd cmdsJump `shouldBe` True
+
+            -- 3. Typing '@終章' filters Markdown headings and confirming jumps + closes palette
+            writeIORef cmdRef []
+            (stHeadOpen, _) <- runActionQueue envMock [OpenQuickSwitcher, UpdateCommandPaletteQuery "@終章"] stDoc
+            let headCands :: [QuickHeadingCandidate]
+                headCands = buildQuickHeadingCandidates stHeadOpen "終章"
+            length headCands `shouldBe` 1
+            let headHtml :: Text
+                headHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stHeadOpen (viewClient jaMessages stHeadOpen)))
+            Txt.isInfixOf "tt-palette-heading-level" headHtml `shouldBe` True
+            Txt.isInfixOf "H2" headHtml `shouldBe` True
+            (stHeadJumped, _) <- runActionQueue envMock [PaletteConfirmSelection] stHeadOpen
+            stHeadJumped.commandPaletteOpen `shouldBe` False
+            stHeadJumped.previewRenderLimit `shouldBe` maxBound
+            cmdsHead <- readIORef cmdRef
+            let isAnyScrollLineCmd :: EditorCommand -> Bool
+                isAnyScrollLineCmd CmdScrollToLine{} = True
+                isAnyScrollLineCmd _                 = False
+                isAnyPreviewAnchorCmd :: EditorCommand -> Bool
+                isAnyPreviewAnchorCmd CmdScrollPreviewToAnchor{} = True
+                isAnyPreviewAnchorCmd _                          = False
+            any isAnyScrollLineCmd cmdsHead `shouldBe` True
+            any isAnyPreviewAnchorCmd cmdsHead `shouldBe` True
+
+            -- 4. AppCmdGoToLine from Command Palette switches into ':' mode
+            (stFromCmd, _) <- runActionQueue envMock [ToggleCommandPalette, ExecutePaletteAppCommand AppCmdGoToLine] stDoc
+            stFromCmd.commandPaletteOpen `shouldBe` True
+            stFromCmd.commandPaletteQuery `shouldBe` ":"
+
+        it "persists device-local recentDocIds in IndexedDB without marking prefsDirty or pushing to M54 server prefs" $ do
+            baseSt <- mkAuthenticatedState
+            uidAlice <- mkSampleUserId "user-alice"
+            doc1 <- mkSampleDocument "doc-mru-1" "文書1"
+            doc2 <- mkSampleDocument "doc-mru-2" "文書2"
+            doc3 <- mkSampleDocument "doc-mru-3" "文書3"
+            -- JSON roundtrip & backward-compatible decode without recentDocIds
+            let prefsWithMru :: UserExtensionPrefs
+                prefsWithMru = defaultUserExtensionPrefs { savedRecentDocIds = [doc2.id, doc1.id] }
+                wrappedMru :: Text
+                wrappedMru = "{\"ok\":true,\"prefs\":" <> encodeUserExtensionPrefsJson uidAlice prefsWithMru <> "}"
+            decodeUserExtensionPrefsJson wrappedMru
+                `shouldBe` Right (Just prefsWithMru)
+            -- Old JSON lacking recentDocIds decodes cleanly with []
+            let legacyJson :: Text
+                legacyJson = "{\"ok\":true,\"prefs\":{\"enabledIds\":[],\"commandParams\":{},\"customShortcuts\":{},\"writingGoals\":{},\"prefsVersion\":1,\"prefsDirty\":false}}"
+            fmap (fmap (.savedRecentDocIds)) (decodeUserExtensionPrefsJson legacyJson)
+                `shouldBe` Right (Just [])
+            -- sanitizeRecentDocIds deduplicates and caps at maxRecentDocuments (32)
+            manyIds <- traverse (\ i -> expectRight (mkDocumentId ("doc-cap-" <> Txt.pack (show i)))) [1 .. 40 :: Int]
+            length (sanitizeRecentDocIds (doc1.id : doc1.id : manyIds)) `shouldBe` maxRecentDocuments
+
+            -- Live MVU persistence: selecting a doc persists recentDocIds to IndexedDB without prefsDirty or PUT /api/auth/preferences
+            savedPrefsRef <- newIORef ([] :: [(UserId, UserExtensionPrefs)])
+            (envBase, reqRef, _) <- mkMockClientEnv $ \ req ->
+                if "/api/documents/" `Txt.isInfixOf` req.url
+                    then pure (Right (mkHttpResponse 200 (encodeStrict doc2)))
+                    else pure (Right (mkHttpResponse 200 "{}"))
+            let env :: ClientEnv
+                env = envBase
+                    { offlineStore = envBase.offlineStore
+                        { putUserExtensionPrefs = \ u p -> modifyIORef' savedPrefsRef (<> [(u, p)])
+                        }
+                    }
+                stReady :: ClientState
+                stReady = baseSt
+                    { prefsLocalLoaded  = True
+                    , prefsLocalLoading = False
+                    , prefsDirty        = False
+                    , recentDocIds      = [doc1.id]
+                    }
+            (stAfterOpen, _) <- runActionQueue env [RequestOpenDocument doc2.id] stReady
+            stAfterOpen.recentDocIds `shouldBe` [doc2.id, doc1.id]
+            stAfterOpen.prefsDirty `shouldBe` False
+            savedPairs <- readIORef savedPrefsRef
+            length savedPairs `shouldSatisfy` (>= 1)
+            take 1 (map (\ (_, p) -> p.savedRecentDocIds) (reverse savedPairs)) `shouldBe` [[doc2.id, doc1.id]]
+            reqs <- readIORef reqRef
+            any (\ r -> r.method == MethodPut && "/preferences" `Txt.isInfixOf` r.url) reqs `shouldBe` False
+
+            -- Reload via UserExtensionPrefsLoaded merges early-boot recentDocIds ahead of stored ones
+            writeIORef savedPrefsRef []
+            let stBoot :: ClientState
+                stBoot = baseSt
+                    { prefsLocalLoaded  = False
+                    , prefsLocalLoading = True
+                    , recentDocIds      = [doc3.id]
+                    }
+                storedPrefs :: UserExtensionPrefs
+                storedPrefs = defaultUserExtensionPrefs { savedRecentDocIds = [doc2.id, doc1.id] }
+            (stReloaded, _) <- runActionQueue env
+                [ UserExtensionPrefsLoaded stBoot.authSessionSeq stBoot.userPrefsMutationSeq uidAlice (Right (Just storedPrefs)) ]
+                stBoot
+            stReloaded.recentDocIds `shouldBe` [doc3.id, doc2.id, doc1.id]
+            stReloaded.prefsDirty `shouldBe` False
+            bootSaved <- readIORef savedPrefsRef
+            map (\ (_, p) -> p.savedRecentDocIds) bootSaved `shouldBe` [[doc3.id, doc2.id, doc1.id]]
+
+        it "guards Quick Switcher in-flight clear/mode-switch, offline/deleted doc resurrection, and mobile @ heading confirmation" $ do
+            baseSt <- mkAuthenticatedState
+            uidAlice <- mkSampleUserId "user-alice"
+            docA <- mkSampleDocument "doc-qs-race-a" "通常文書A"
+            docB <- mkSampleDocument "doc-qs-race-b" "検索対象B"
+            let sumA :: DocumentSummary
+                sumA = toDocumentSummary docA
+                sumB :: DocumentSummary
+                sumB = toDocumentSummary docB
+            (envMock, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [sumA, sumB] 2)))))
+
+            -- 1. Clearing query to "" while a filtered search request is in flight invalidates its seq and keeps all docs
+            let stInFlight :: ClientState
+                stInFlight = baseSt
+                    { commandPaletteOpen       = True
+                    , paletteMode              = PaletteModeQuickSwitcher
+                    , commandPaletteQuery      = "検索対象"
+                    , quickSwitcherDocs        = [sumA, sumB]
+                    , quickSwitcherSearchQuery = ""
+                    , quickSwitcherLoading     = True
+                    , quickSwitcherReqSeq      = 5
+                    }
+            (stCleared, _) <- runActionQueue envMock [UpdateCommandPaletteQuery ""] stInFlight
+            stCleared.quickSwitcherLoading `shouldBe` False
+            stCleared.quickSwitcherReqSeq `shouldSatisfy` (> 5)
+            -- Late filtered response with reqSeq=5 is discarded; full list [sumA, sumB] stays intact
+            (stAfterLate, _) <- runActionQueue envMock
+                [ QuickSwitcherDocsLoaded stCleared.authSessionSeq 5 "検索対象" (Right (mkDocumentListResponse [sumB] 1)) ]
+                stCleared
+            map (.id) stAfterLate.quickSwitcherDocs `shouldBe` [sumA.id, sumB.id]
+
+            -- 2. Closing palette clears quickSwitcherDocs; offline hides stale quickSwitcherDocs; TabDocDeleted removes deleted doc
+            (stClosed, _) <- runActionQueue envMock [CloseCommandPalette] stAfterLate
+            stClosed.quickSwitcherDocs `shouldBe` []
+            stClosed.quickSwitcherSearchQuery `shouldBe` ""
+            let stOfflineStale :: ClientState
+                stOfflineStale = stAfterLate
+                    { networkStatus     = NetworkOffline
+                    , documentSummaries = []
+                    }
+            buildQuickDocCandidates jaMessages stOfflineStale `shouldBe` []
+            (stAfterTabDel, _) <- runActionQueue envMock
+                [ TabEventReceived (TabDocDeleted uidAlice docB.id (TabSoftDelete (Just sampleUtcTime))) ]
+                stAfterLate
+            map (.id) stAfterTabDel.quickSwitcherDocs `shouldBe` [sumA.id]
+
+            -- 3. Confirming '@' heading via PaletteConfirmSelection from PaneList switches to PaneEditor and closes side panels
+            docMd <- withDocBody (DocumentBody "# 第一章\n本文\n## 第二章\n続き") <$> mkSampleDocument "doc-qs-mob-head" "モバイル見出し"
+            let stMobHead :: ClientState
+                stMobHead = baseSt
+                    { selectedDocument    = Just docMd
+                    , draft               = draftFromDocument docMd
+                    , mobilePane          = PaneList
+                    , extensionsPanelOpen = True
+                    , commandPaletteOpen  = True
+                    , paletteMode         = PaletteModeQuickSwitcher
+                    , commandPaletteQuery = "@第二章"
+                    , quickSwitcherDocs   = [sumA]
+                    , quickSwitcherReqSeq = 3
+                    , quickSwitcherDebSeq = 4
+                    }
+            (stMobAfter, _) <- runActionQueue envMock [PaletteConfirmSelection] stMobHead
+            stMobAfter.commandPaletteOpen `shouldBe` False
+            stMobAfter.mobilePane `shouldBe` PaneEditor
+            stMobAfter.extensionsPanelOpen `shouldBe` False
+            stMobAfter.quickSwitcherDocs `shouldBe` []
+            stMobAfter.quickSwitcherReqSeq `shouldSatisfy` (> 3)
+            stMobAfter.quickSwitcherDebSeq `shouldSatisfy` (> 4)
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

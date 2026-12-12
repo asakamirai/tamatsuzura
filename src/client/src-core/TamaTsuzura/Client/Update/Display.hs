@@ -173,6 +173,8 @@ import           TamaTsuzura.Client.State
     , currentUserId
     , EditorViewMode(..)
     , EditorDraft(..)
+    , MobilePane(..)
+    , resetRevisionHistory
     , ExtensionCatalogEntry(..)
     , PendingShortcutConflict(..)
     , ShortcutEditorOp(..)
@@ -183,6 +185,7 @@ import           TamaTsuzura.Client.State
 import           TamaTsuzura.Client.State.Helpers
     ( isExtQuickBarExpanded
     , isListFiltersExpanded
+    , resetQuickSwitcherSearchState
     , dismissError
     , dismissNotice
     , expireNoticeIfMatches
@@ -555,7 +558,12 @@ handleCloseOutlinePanel =
 handleJumpToOutlineHeading :: ClientEnv -> Int -> Text -> Effect () () ClientState ClientAction
 handleJumpToOutlineHeading env sourceLine anchorId = do
     st <- get
-    when (canToggleOutlinePanel st) $ do
+    let canJump :: Bool
+        canJump =
+            if st.commandPaletteOpen
+                then isJust st.selectedDocument && st.draft.format == FormatMarkdown
+                else canToggleOutlinePanel st
+    when canJump $ do
         let targetLine :: Int
             targetLine = max 1 sourceLine
 
@@ -579,10 +587,23 @@ handleJumpToOutlineHeading env sourceLine anchorId = do
                     && not (Txt.null anchorId)
                     && not (null (drop st.previewRenderLimit previewBlocks))
                     && not (hasHeadingAnchorInBlocks anchorId (take st.previewRenderLimit previewBlocks))
-        modify $ \ s -> s
-            { editorStats        = s.editorStats { cursorLine = targetLine, cursorCol = 1 }
-            , previewRenderLimit = if shouldExpandPreview then maxBound else s.previewRenderLimit
-            }
+        modify $ \ s ->
+            let base :: ClientState
+                base =
+                    if s.commandPaletteOpen
+                        then (resetQuickSwitcherSearchState s)
+                            { commandPaletteOpen  = False
+                            , commandPaletteQuery = ""
+                            , paletteActiveIndex  = 0
+                            , mobilePane          = PaneEditor
+                            , revisionHistory     = resetRevisionHistory s.revisionHistory
+                            , extensionsPanelOpen = False
+                            }
+                        else s
+            in  base
+                    { editorStats        = base.editorStats { cursorLine = targetLine, cursorCol = 1 }
+                    , previewRenderLimit = if shouldExpandPreview then maxBound else base.previewRenderLimit
+                    }
         io_ $ do
             env.sendEditorCmd (CmdScrollToLine targetLine shouldFocusEditor)
             when (st.editorViewMode /= ModeEdit && not (Txt.null anchorId)) $

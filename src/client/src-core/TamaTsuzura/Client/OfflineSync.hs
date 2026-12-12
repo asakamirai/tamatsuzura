@@ -50,6 +50,7 @@ module TamaTsuzura.Client.OfflineSync
     , userExtensionPrefsToServerPayload
     , serverPayloadToUserExtensionPrefs
     , sanitizeSavedSearches
+    , sanitizeRecentDocIds
     , sanitizeWritingGoalsMap
     , upsertWritingGoal
     , renameWritingGoalInMap
@@ -165,6 +166,7 @@ import           Miso.Effect                   (Sub)
 import           TamaTsuzura.Client.Api          (ApiClientError(..))
 import           TamaTsuzura.Client.EditorBridge (maxStoredWritingGoals, sanitizeWritingGoal)
 import           TamaTsuzura.Client.Macro        (MacroStore, defaultMacroStore, encodeMacroStoreValue, parseMacroStoreValue)
+import           TamaTsuzura.Client.QuickPalette (maxRecentDocuments)
 import           TamaTsuzura.Client.Shortcuts
     ( CustomShortcutMap
     , ShortcutOverride(..)
@@ -1151,6 +1153,8 @@ data UserExtensionPrefs = UserExtensionPrefs
       -- ^ 文書別の目標文字数マップ (正整数・最大 'maxStoredWritingGoals' 件)
     , savedSearches     :: ![SavedSearch]
       -- ^ 保存済み検索（スマートビュー）一覧 (最大 'maxSavedSearchesCount' 件)
+    , savedRecentDocIds :: ![DocumentId]
+      -- ^ 端末ローカルの最近開いた文書 ID 履歴 (MRU、最大 'maxRecentDocuments' 件、サーバ同期対象外)
     , syncedDisplay     :: !(Maybe SyncedDisplaySettings)
       -- ^ ユーザー別の端末共通表示設定 (11 項目、M54 以前の旧レコードは 'Nothing')
     , prefsVersion      :: !Int
@@ -1170,6 +1174,7 @@ defaultUserExtensionPrefs = UserExtensionPrefs
     , keyboardMacros    = defaultMacroStore
     , writingGoals      = Map.empty
     , savedSearches     = []
+    , savedRecentDocIds = []
     , syncedDisplay     = Nothing
     , prefsVersion      = 0
     , prefsDirty        = False
@@ -1233,6 +1238,7 @@ serverPayloadToUserExtensionPrefs ver payload existingLocalGoals =
             , keyboardMacros    = parseMacroStoreValue payload.keyboardMacros
             , writingGoals      = sanitizeWritingGoalsMap (Map.union localOnlyGoals payload.writingGoals)
             , savedSearches     = sanitizeSavedSearches payload.savedSearches
+            , savedRecentDocIds = []
             , syncedDisplay     = payload.display
             , prefsVersion      = max 0 ver
             , prefsDirty        = False
@@ -1253,7 +1259,7 @@ sanitizeSavedSearches = take maxSavedSearchesCount . go Set.empty
     go _ [] = []
     go seen (ss : rest) =
         let cleanId :: Text
-            cleanId = Txt.take maxSavedSearchIdLength (Txt.strip (Txt.filter (not . Char.isControl) ss.ssId))
+            cleanId = Txt.strip (Txt.take maxSavedSearchIdLength (Txt.strip (Txt.filter (not . Char.isControl) ss.ssId)))
 
             cleanName :: Text
             cleanName = Txt.take maxSavedSearchNameLength (Txt.strip (Txt.filter (not . Char.isControl) ss.ssName))
@@ -1300,6 +1306,16 @@ sanitizeSavedSearches = take maxSavedSearchesCount . go Set.empty
         loop seen (x : xs)
             | Set.member x seen = loop seen xs
             | otherwise         = x : loop (Set.insert x seen) xs
+
+-- | 最近開いた文書 ID 履歴 (MRU) の重複を順序保持で排除し、上限件数 ('maxRecentDocuments') 内へ正規化する。
+sanitizeRecentDocIds :: [DocumentId] -> [DocumentId]
+sanitizeRecentDocIds = take maxRecentDocuments . loop Set.empty
+  where
+    loop :: Set DocumentId -> [DocumentId] -> [DocumentId]
+    loop _ [] = []
+    loop seen (did : rest)
+        | Set.member did seen = loop seen rest
+        | otherwise           = did : loop (Set.insert did seen) rest
 
 -- | 文書別目標文字数マップを許可範囲および最大件数へ安全にサニタイズする。
 sanitizeWritingGoalsMap :: Map DocumentId Int -> Map DocumentId Int
@@ -1353,6 +1369,7 @@ encodeUserExtensionPrefsJson uid prefs =
         , "keyboardMacros"    Aeson..= encodeMacroStoreValue prefs.keyboardMacros
         , "writingGoals"      Aeson..= encodedGoals
         , "savedSearches"     Aeson..= sanitizeSavedSearches prefs.savedSearches
+        , "recentDocIds"      Aeson..= map toText (sanitizeRecentDocIds prefs.savedRecentDocIds)
         , "prefsVersion"      Aeson..= max 0 prefs.prefsVersion
         , "prefsDirty"        Aeson..= prefs.prefsDirty
         ]
@@ -1391,6 +1408,7 @@ data UserExtPrefsRecord = UserExtPrefsRecord
     , macrosRaw         :: !(Maybe Aeson.Value)
     , goalsRaw          :: !(Maybe Aeson.Value)
     , savedSearchesRaw  :: !(Maybe Aeson.Value)
+    , recentDocIdsRaw   :: !(Maybe Aeson.Value)
     , syncedDisplayRaw  :: !(Maybe SyncedDisplaySettings)
     , prefsVersionRaw   :: !Int
     , prefsDirtyRaw     :: !Bool
@@ -1406,6 +1424,7 @@ instance FromJSON UserExtPrefsRecord where
             <*> obj Aeson..:? "keyboardMacros"
             <*> obj Aeson..:? "writingGoals"
             <*> obj Aeson..:? "savedSearches"
+            <*> obj Aeson..:? "recentDocIds"
             <*> ((>>= AesonTypes.parseMaybe parseJSON) <$> obj Aeson..:? "syncedDisplay")
             <*> (max 0 <$> obj Aeson..:? "prefsVersion" Aeson..!= 0)
             <*> obj Aeson..:? "prefsDirty"        Aeson..!= False
@@ -1457,6 +1476,7 @@ decodeUserExtensionPrefsJson rawJson =
         , keyboardMacros    = parseMacroStoreValue rec.macrosRaw
         , writingGoals      = decodeWritingGoalsValue rec.goalsRaw
         , savedSearches     = decodeSavedSearchesValue rec.savedSearchesRaw
+        , savedRecentDocIds = decodeRecentDocIdsValue rec.recentDocIdsRaw
         , syncedDisplay     = rec.syncedDisplayRaw
         , prefsVersion      = rec.prefsVersionRaw
         , prefsDirty        = rec.prefsDirtyRaw
@@ -1483,6 +1503,12 @@ decodeUserExtensionPrefsJson rawJson =
             ]
         Nothing -> []
     decodeSavedSearchesValue Nothing = []
+
+    decodeRecentDocIdsValue :: Maybe Aeson.Value -> [DocumentId]
+    decodeRecentDocIdsValue (Just val) = case AesonTypes.parseMaybe parseJSON val :: Maybe [Text] of
+        Just rawIds -> sanitizeRecentDocIds [ did | rawId <- rawIds, Right did <- [mkDocumentId rawId] ]
+        Nothing     -> []
+    decodeRecentDocIdsValue Nothing = []
 
     decodeCustomShortcutsValue :: Maybe Aeson.Value -> CustomShortcutMap
     decodeCustomShortcutsValue (Just (Aeson.Object km)) = Map.fromList
