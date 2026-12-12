@@ -81,6 +81,7 @@ import           TamaTsuzura.Client.DraftStorage
     )
 import           TamaTsuzura.Client.EditorBridge
     ( EditorCommand(..)
+    , EditorSearchParams(..)
     , computeTextStats
     , emptyEditorStats
     )
@@ -103,6 +104,7 @@ import           TamaTsuzura.Client.OfflineSync
     , DocumentViewMode(..)
     , EditorViewMode(..)
     , NetworkStatus(..)
+    , OfflineBodySearchResult(..)
     , OfflineDocumentFilter(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
@@ -110,6 +112,7 @@ import           TamaTsuzura.Client.OfflineSync
     , TabDeleteKind(..)
     , TabSyncEvent(..)
     , collectCachedTagsByStatus
+    , computeOfflineSearchMatches
     , filterCachedDocumentsByFilter
     , filterCachedSummariesByFilter
     , filterCursorPositionsForUser
@@ -170,6 +173,7 @@ import           TamaTsuzura.Common.Revision
     )
 import           TamaTsuzura.Common.Search
     ( ParsedSearchQuery(..)
+    , SearchMatchInfo
     , parseSearchQueryText
     )
 import           TamaTsuzura.Common.Text         (ToText(..))
@@ -227,6 +231,7 @@ import           TamaTsuzura.Client.State.Helpers
     , documentFromPendingSave
     , insertCachedDocWithLru
     , filterOfflineSummariesForState
+    , syncPreviewSearchStatus
     , isCurrentDocumentDirty
     , syncDirtyFlagsKeepPending
     , syncAllDirtyFlags
@@ -560,10 +565,16 @@ handleDocViewModesLoaded env seqNo uid eModes = do
                         Just (resolveDocumentViewMode st.displaySettings isNarrow mergedMap doc.id FormatMarkdown)
                 _ -> Nothing
 
-            shouldCloseSearch :: Bool
-            shouldCloseSearch = case mDelayedMode of
+            enteredPreviewWithSearch :: Bool
+            enteredPreviewWithSearch = case mDelayedMode of
                 Just (ModePreview, _) -> st.searchPanel.isOpen
                 _                     -> False
+
+            leftPreviewWithSearch :: Bool
+            leftPreviewWithSearch = case mDelayedMode of
+                Just (nextMode, _) ->
+                    st.editorViewMode == ModePreview && nextMode /= ModePreview && st.searchPanel.isOpen
+                Nothing -> False
         modify $ \ s ->
             let base :: ClientState
                 base = s
@@ -572,13 +583,31 @@ handleDocViewModesLoaded env seqNo uid eModes = do
                     }
             in  case mDelayedMode of
                     Just (nextMode, nextSplitSuppressed) ->
-                        base
-                            { editorViewMode          = nextMode
-                            , splitFallbackSuppressed = nextSplitSuppressed
-                            , searchPanel             = if shouldCloseSearch then base.searchPanel { isOpen = False } else base.searchPanel
-                            }
+                        let updated :: ClientState
+                            updated = base
+                                { editorViewMode          = nextMode
+                                , splitFallbackSuppressed = nextSplitSuppressed
+                                , searchPanel             = if nextMode == ModePreview then base.searchPanel { showReplace = False } else base.searchPanel
+                                }
+                        in  if nextMode == ModePreview
+                                then syncPreviewSearchStatus Nothing updated
+                                else updated
                     Nothing -> base
-        when shouldCloseSearch (io_ (env.sendEditorCmd CmdClearSearch))
+        when enteredPreviewWithSearch $ do
+            io_ (env.sendEditorCmd CmdClearSearch)
+            unless (Txt.null st.searchPanel.query) $
+                io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
+        when leftPreviewWithSearch $ do
+            stNow <- get
+            let sp :: SearchPanelState
+                sp = stNow.searchPanel
+            io_ $ env.sendEditorCmd $ CmdApplySearch EditorSearchParams
+                { query         = sp.query
+                , replacement   = sp.replacement
+                , caseSensitive = sp.caseSensitive
+                , wholeWord     = sp.wholeWord
+                , useRegex      = sp.useRegex
+                }
         stAfter <- get
         when (not stAfter.offlineStoreLoading && not stAfter.draftsLoading && not stAfter.cursorPositionsLoading) $ do
             when (isNothing stAfter.selectedDocument) $
@@ -651,6 +680,7 @@ handleCachedDocumentLoaded env seqNo docId isAutoOpen mFallbackErr eCached = do
                             , autoOpeningDraftId  = Nothing
                             , openingHistoryMode  = Nothing
                             , openingFromDeepLink = False
+                            , pendingSearchJump   = Nothing
                             , mobilePane          = if isAutoOpen || wasDeepLink then PaneList else s.mobilePane
                             , lastError           =
                                 if isAutoOpen
@@ -761,6 +791,7 @@ handlePendingSavePersisted env seqNo docId persistedAt eWrite eCache = do
                         , pendingOfflineWrites     = max 0 (s.pendingOfflineWrites - 1)
                         , failedOfflineWriteDocIds = Set.insert docId s.failedOfflineWriteDocIds
                         , pendingNavAfterSave      = Nothing
+                        , pendingSearchJump        = Nothing
                         , diffBeforeSave           =
                             if isSelected
                                 then closeDiffBeforeSaveState s.diffBeforeSave
@@ -1212,7 +1243,7 @@ handleTabPendingReloaded env seqNo eSummaries ePending eConflicts = do
                 let q :: Text
                     q = Txt.strip stAfter.filterState.searchInput
                 in  unless (Txt.null q) $
-                        io (OfflineBodySearchFinished seqNo stAfter.listRequestSeq <$> env.offlineStore.searchCachedDocumentIds uid q)
+                        io (OfflineBodySearchFinished seqNo stAfter.listRequestSeq <$> env.offlineStore.searchCachedDocumentsWithMatches uid q)
             when (stAfter.networkStatus == NetworkOnline
                     && not (Map.null stAfter.pendingSaves)
                     && isNothing stAfter.syncingDocId
@@ -1221,21 +1252,24 @@ handleTabPendingReloaded env seqNo eSummaries ePending eConflicts = do
                 triggerSyncNext env
         _ -> pure ()
 
--- | 'OfflineBodySearchFinished' アクションを処理する: オフライン検索時に IndexedDB カーソル走査で見つかった本文一致文書 ID 一覧 (認証世代, 一覧世代, 結果)
+-- | 'OfflineBodySearchFinished' アクションを処理する: オフライン検索時に IndexedDB カーソル走査で見つかった本文一致文書 ID 一覧とスニペットマップ (認証世代, 一覧世代, 結果)
 handleOfflineBodySearchFinished ::
        Int
     -> Int
-    -> Either Text [DocumentId]
+    -> Either Text OfflineBodySearchResult
     -> Effect () () ClientState ClientAction
-handleOfflineBodySearchFinished seqNo reqSeq eMatchedIds = do
+handleOfflineBodySearchFinished seqNo reqSeq eSearchRes = do
     st <- get
-    case (currentUserId st, eMatchedIds) of
-        (Just uid, Right matchedIds)
+    case (currentUserId st, eSearchRes) of
+        (Just uid, Right searchRes)
             | seqNo == st.authSessionSeq
                 && reqSeq == st.listRequestSeq
                 && st.isServingOfflineCache ->
                 modify $ \ s ->
-                    let matchedSet :: Set DocumentId
+                    let matchedIds :: [DocumentId]
+                        matchedIds = searchRes.obsDocIds
+
+                        matchedSet :: Set DocumentId
                         matchedSet = Set.fromList matchedIds
 
                         -- ステータス・タグ・フォルダ・形式・ピン留め条件を維持しつつ、IndexedDB 本文検索結果を合成する。
@@ -1248,7 +1282,7 @@ handleOfflineBodySearchFinished seqNo reqSeq eMatchedIds = do
                         offlineFltNoSearch = offlineFlt { offlineRawSearch = "" }
 
                         parsedSearch :: ParsedSearchQuery
-                        parsedSearch = parseSearchQueryText s.filterState.searchInput
+                        parsedSearch = parseSearchQueryText (Txt.strip s.filterState.searchInput)
 
                         candidateSummaries :: [CachedDocumentSummary]
                         candidateSummaries =
@@ -1275,8 +1309,23 @@ handleOfflineBodySearchFinished seqNo reqSeq eMatchedIds = do
 
                         merged :: [DocumentSummary]
                         merged = sortDocumentSummaries s.filterState.sortOrder (Map.elems combinedMap)
+
+                        mergedIds :: Set DocumentId
+                        mergedIds = Map.keysSet combinedMap
+
+                        memMatches :: Map DocumentId SearchMatchInfo
+                        memMatches = computeOfflineSearchMatches uid offlineFlt (Map.elems s.cachedDocuments)
+
+                        idbMatches :: Map DocumentId SearchMatchInfo
+                        idbMatches = Map.filterWithKey
+                            (\ did _ -> Set.member did mergedIds && not (Map.member did s.cachedDocuments))
+                            searchRes.obsMatches
+
+                        mergedMatches :: Map DocumentId SearchMatchInfo
+                        mergedMatches = Map.union memMatches idbMatches
                     in  s
                             { documentSummaries = merged
+                            , listSearchMatches = mergedMatches
                             , totalDocuments    = length merged
                             }
         _ -> pure ()
@@ -2066,8 +2115,8 @@ handleConflictMergeSaved env seqNo docId eDoc =
                         | otherwise =
                             (stBefore.editorViewMode, stBefore.splitFallbackSuppressed)
 
-                    shouldCloseSearch :: Bool
-                    shouldCloseSearch = openingFresh && nextMode == ModePreview && stBefore.searchPanel.isOpen
+                    enteredPreviewWithSearch :: Bool
+                    enteredPreviewWithSearch = openingFresh && nextMode == ModePreview && stBefore.searchPanel.isOpen
                 modify $ \ s ->
                     let summary :: DocumentSummary
                         summary = toDocumentSummary doc
@@ -2079,7 +2128,8 @@ handleConflictMergeSaved env seqNo docId eDoc =
                                 if any (\ item -> item.id == doc.id) s.documentSummaries
                                     then sortDocumentSummaries s.filterState.sortOrder (summary : filter (\ item -> item.id /= doc.id) s.documentSummaries)
                                     else s.documentSummaries
-                    in  (if shouldOpenOrSync then clearDirtyFlags else id) s
+                        updated :: ClientState
+                        updated = (if shouldOpenOrSync then clearDirtyFlags else id) s
                             { conflictMerge            = Nothing
                             , syncConflicts            = Map.delete doc.id s.syncConflicts
                             , pendingSaves             = Map.delete doc.id s.pendingSaves
@@ -2098,13 +2148,19 @@ handleConflictMergeSaved env seqNo docId eDoc =
                             , editorStats              = if shouldOpenOrSync then computeTextStats (toText doc.body) else s.editorStats
                             , editorViewMode           = nextMode
                             , splitFallbackSuppressed  = nextSplitSuppressed
-                            , searchPanel              = if shouldCloseSearch then s.searchPanel { isOpen = False } else s.searchPanel
+                            , searchPanel              = if enteredPreviewWithSearch then s.searchPanel { showReplace = False } else s.searchPanel
                             , canUndo                  = not shouldOpenOrSync && s.canUndo
                             , canRedo                  = not shouldOpenOrSync && s.canRedo
                             , lastError                = Nothing
                             }
                             & setAutoDismissNotice env.messages.noticeMergeSaved
-                when shouldCloseSearch (io_ (env.sendEditorCmd CmdClearSearch))
+                    in  if enteredPreviewWithSearch
+                            then syncPreviewSearchStatus Nothing updated
+                            else updated
+                when enteredPreviewWithSearch $ do
+                    io_ (env.sendEditorCmd CmdClearSearch)
+                    unless (Txt.null stBefore.searchPanel.query) $
+                        io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
                 cacheDocumentLocally env doc
                 stAfter <- get
                 for_ (currentUserId stAfter) $ \ uid ->

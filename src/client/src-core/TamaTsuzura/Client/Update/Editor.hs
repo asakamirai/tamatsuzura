@@ -154,6 +154,7 @@ import           TamaTsuzura.Client.OfflineSync
     , clampSplitRatioPercent
     , isLocalDocumentId
     , normalizeScrollTop
+    , sanitizeSavedSearches
     , sanitizeWritingGoalsMap
     , upsertWritingGoal
     , userExtensionPrefsToServerPayload
@@ -259,6 +260,8 @@ import           TamaTsuzura.Client.State.Helpers
     , nextEditorViewModeForToggle
     , currentDocWritingGoal
     , syncPreviewCache
+    , syncPreviewSearchStatus
+    , stepPreviewSearchMatch
     , syncWritingStatsCache
     , canToggleOutlinePanel
     , canToggleZenMode
@@ -419,8 +422,10 @@ handleEditorEventReceived dispatch env evt = case evt of
 
                 nextMode :: EditorViewMode
                 nextMode = nextEditorViewModeForToggle isNarrow st.draft.format st.editorViewMode
-                shouldCloseSearch :: Bool
-                shouldCloseSearch = nextMode == ModePreview && st.searchPanel.isOpen
+                enteredPreviewWithSearch :: Bool
+                enteredPreviewWithSearch = nextMode == ModePreview && st.searchPanel.isOpen
+                leftPreviewWithSearch :: Bool
+                leftPreviewWithSearch = st.editorViewMode == ModePreview && nextMode /= ModePreview && st.searchPanel.isOpen
                 shouldRestoreFocus :: Bool
                 shouldRestoreFocus =
                     st.editorViewMode == ModePreview
@@ -428,16 +433,25 @@ handleEditorEventReceived dispatch env evt = case evt of
                         && not st.isNarrowViewport
                         && not st.hasCoarsePointer
                         && maybe False (not . isTrashed) st.selectedDocument
-            modify $ \ s -> s
-                { editorViewMode          = nextMode
-                , splitFallbackSuppressed = False
-                , viewModeTouchedDocIds   = maybe s.viewModeTouchedDocIds (\ doc -> Set.insert doc.id s.viewModeTouchedDocIds) s.selectedDocument
-                , searchPanel             = if shouldCloseSearch then s.searchPanel { isOpen = False } else s.searchPanel
-                , headerMenuOpen          = False
-                , toolbarMenuOpen         = False
-                }
+            modify $ \ s ->
+                let updated :: ClientState
+                    updated = s
+                        { editorViewMode          = nextMode
+                        , splitFallbackSuppressed = False
+                        , viewModeTouchedDocIds   = maybe s.viewModeTouchedDocIds (\ doc -> Set.insert doc.id s.viewModeTouchedDocIds) s.selectedDocument
+                        , searchPanel             = if enteredPreviewWithSearch then s.searchPanel { showReplace = False } else s.searchPanel
+                        , headerMenuOpen          = False
+                        , toolbarMenuOpen         = False
+                        }
+                in  if enteredPreviewWithSearch
+                        then syncPreviewSearchStatus Nothing updated
+                        else updated
             for_ st.selectedDocument (\ doc -> persistExplicitDocViewMode env doc.id nextMode)
-            when shouldCloseSearch (io_ (env.sendEditorCmd CmdClearSearch))
+            when enteredPreviewWithSearch $ do
+                io_ (env.sendEditorCmd CmdClearSearch)
+                unless (Txt.null st.searchPanel.query) $
+                    io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
+            when leftPreviewWithSearch (dispatchCurrentSearch env)
             when shouldRestoreFocus (io_ (env.sendEditorCmd CmdFocus))
     EvtToggleOutline -> do
         st <- get
@@ -673,6 +687,11 @@ handleEditorEventReceived dispatch env evt = case evt of
                 dispatchCurrentSearch env
                 io_ (env.sendEditorCmd CmdFocusSearchInput)
             EvtCloseSearch   -> io_ (env.sendEditorCmd CmdClearSearch)
+            EvtPreviewFindStep forward -> do
+                stNow <- get
+                when (stNow.editorViewMode == ModePreview && stNow.searchPanel.isOpen) $ do
+                    modify (stepPreviewSearchMatch forward)
+                    io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
             _                -> pure ()
 
 -- | 'PendingBodySynced' アクションを処理する: 保存・切替・拡張等の直前に CodeMirror 6 のデバウンス待ち本文を回収した結果と継続アクション
@@ -707,41 +726,53 @@ handleFlushWritingStats seqNo = do
     when (st.writingStatsDebounceSeq == seqNo) (modify syncWritingStatsCache)
 
 -- | 'ToggleSearchPanel' アクションを処理する: 検索/置換パネルの開閉 (置換欄同時展開フラグ)
+-- プレビュー専用モード ('ModePreview') でも検索パネルの開閉・一致ハイライト移動を許可する（置換欄は非表示）。
 handleToggleSearchPanel :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
 handleToggleSearchPanel env openReplace = do
     st <- get
-    when (st.editorViewMode /= ModePreview) $
-        if st.searchPanel.isOpen && not openReplace
-            then do
-                modify (\ s -> s { searchPanel = s.searchPanel { isOpen = False } })
-                io_ (env.sendEditorCmd CmdClearSearch)
-            else do
-                modify $ \ s -> s
-                    { searchPanel = s.searchPanel
-                        { isOpen      = True
-                        , showReplace = openReplace || s.searchPanel.showReplace
+    let isPreview :: Bool
+        isPreview = st.editorViewMode == ModePreview
+    if st.searchPanel.isOpen && (not openReplace || isPreview)
+        then do
+            modify (\ s -> s { searchPanel = s.searchPanel { isOpen = False } })
+            unless isPreview (io_ (env.sendEditorCmd CmdClearSearch))
+        else do
+            modify $ \ s ->
+                let opened :: ClientState
+                    opened = s
+                        { searchPanel = s.searchPanel
+                            { isOpen      = True
+                            , showReplace = not isPreview && (openReplace || s.searchPanel.showReplace)
+                            }
                         }
-                    }
-                dispatchCurrentSearch env
-                io_ (env.sendEditorCmd CmdFocusSearchInput)
+                in  if isPreview then syncPreviewSearchStatus Nothing opened else opened
+            dispatchCurrentSearch env
+            io_ (env.sendEditorCmd CmdFocusSearchInput)
 
 -- | 'ToggleReplaceRow' アクションを処理する: 検索パネル内の置換入力行の開閉
 handleToggleReplaceRow :: Effect () () ClientState ClientAction
 handleToggleReplaceRow =
-    modify $ \ st -> st
-        { searchPanel = st.searchPanel { showReplace = not st.searchPanel.showReplace }
-        }
+    modify $ \ st ->
+        if st.editorViewMode == ModePreview
+            then st
+            else st { searchPanel = st.searchPanel { showReplace = not st.searchPanel.showReplace } }
 
 -- | 'CloseSearchPanel' アクションを処理する: 検索/置換パネルを閉じてハイライトを解除する
 handleCloseSearchPanel :: ClientEnv -> Effect () () ClientState ClientAction
 handleCloseSearchPanel env = do
-    modify (\ st -> st { searchPanel = st.searchPanel { isOpen = False } })
-    io_ (env.sendEditorCmd CmdClearSearch)
+    st <- get
+    modify (\ s -> s { searchPanel = s.searchPanel { isOpen = False } })
+    unless (st.editorViewMode == ModePreview) (io_ (env.sendEditorCmd CmdClearSearch))
 
 -- | 'UpdateSearchQuery' アクションを処理する: エディタ内検索語の入力変更
 handleUpdateSearchQuery :: ClientEnv -> Text -> Effect () () ClientState ClientAction
 handleUpdateSearchQuery env txt = do
-    modify (\ st -> st { searchPanel = setSearchQueryText txt st.searchPanel })
+    modify $ \ st ->
+        let updated :: ClientState
+            updated = st { searchPanel = setSearchQueryText txt st.searchPanel }
+        in  if updated.editorViewMode == ModePreview
+                then syncPreviewSearchStatus Nothing updated
+                else updated
     dispatchCurrentSearch env
 
 -- | 'UpdateReplaceText' アクションを処理する: エディタ内置換語の入力変更
@@ -753,36 +784,54 @@ handleUpdateReplaceText env txt = do
 -- | 'ToggleSearchCaseSensitive' アクションを処理する: 大文字・小文字区別トグル
 handleToggleSearchCaseSensitive :: ClientEnv -> Effect () () ClientState ClientAction
 handleToggleSearchCaseSensitive env = do
-    modify $ \ st -> st
-        { searchPanel = toggleSearchCase st.searchPanel
-        }
+    modify $ \ st ->
+        let updated :: ClientState
+            updated = st { searchPanel = toggleSearchCase st.searchPanel }
+        in  if updated.editorViewMode == ModePreview
+                then syncPreviewSearchStatus Nothing updated
+                else updated
     dispatchCurrentSearch env
 
 -- | 'ToggleSearchWholeWord' アクションを処理する: 単語単位一致トグル
 handleToggleSearchWholeWord :: ClientEnv -> Effect () () ClientState ClientAction
 handleToggleSearchWholeWord env = do
-    modify $ \ st -> st
-        { searchPanel = toggleSearchWholeWord st.searchPanel
-        }
+    modify $ \ st ->
+        let updated :: ClientState
+            updated = st { searchPanel = toggleSearchWholeWord st.searchPanel }
+        in  if updated.editorViewMode == ModePreview
+                then syncPreviewSearchStatus Nothing updated
+                else updated
     dispatchCurrentSearch env
 
 -- | 'ToggleSearchRegex' アクションを処理する: 正規表現モードトグル
 handleToggleSearchRegex :: ClientEnv -> Effect () () ClientState ClientAction
 handleToggleSearchRegex env = do
-    modify $ \ st -> st
-        { searchPanel = toggleSearchRegexMode st.searchPanel
-        }
-    dispatchCurrentSearch env
+    st <- get
+    unless (st.editorViewMode == ModePreview) $ do
+        modify $ \ s -> s
+            { searchPanel = toggleSearchRegexMode s.searchPanel
+            }
+        dispatchCurrentSearch env
 
 -- | 'FindNextMatch' アクションを処理する: 次の一致へ移動
 handleFindNextMatch :: ClientEnv -> Effect () () ClientState ClientAction
-handleFindNextMatch env =
-    io_ (env.sendEditorCmd CmdFindNext)
+handleFindNextMatch env = do
+    st <- get
+    if st.editorViewMode == ModePreview
+        then do
+            modify (stepPreviewSearchMatch True)
+            io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
+        else io_ (env.sendEditorCmd CmdFindNext)
 
 -- | 'FindPrevMatch' アクションを処理する: 前の一致へ移動
 handleFindPrevMatch :: ClientEnv -> Effect () () ClientState ClientAction
-handleFindPrevMatch env =
-    io_ (env.sendEditorCmd CmdFindPrevious)
+handleFindPrevMatch env = do
+    st <- get
+    if st.editorViewMode == ModePreview
+        then do
+            modify (stepPreviewSearchMatch False)
+            io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
+        else io_ (env.sendEditorCmd CmdFindPrevious)
 
 -- | 'ReplaceCurrentMatch' アクションを処理する: 現在一致を置換
 handleReplaceCurrentMatch :: ClientEnv -> Effect () () ClientState ClientAction
@@ -1245,6 +1294,7 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                                 , customShortcuts                = sanitizedShortcuts
                                 , macroStore                     = sanitizeMacroStore loadedPrefs.keyboardMacros
                                 , writingGoals                   = sanitizedGoals
+                                , savedSearches                  = sanitizeSavedSearches loadedPrefs.savedSearches
                                 , displaySettings                = nextDisplay
                                 , prefsVersion                   = loadedPrefs.prefsVersion
                                 , prefsDirty                     = loadedPrefs.prefsDirty
@@ -2067,12 +2117,15 @@ dispatchCurrentSearch env = do
     st <- get
     let sp :: SearchPanelState
         sp = st.searchPanel
-    if sp.isOpen
-        then io_ $ env.sendEditorCmd $ CmdApplySearch EditorSearchParams
-            { query         = sp.query
-            , replacement   = sp.replacement
-            , caseSensitive = sp.caseSensitive
-            , wholeWord     = sp.wholeWord
-            , useRegex      = sp.useRegex
-            }
-        else io_ (env.sendEditorCmd CmdClearSearch)
+    if st.editorViewMode == ModePreview
+        then when (sp.isOpen && not (Txt.null sp.query)) $
+            io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
+        else if sp.isOpen
+            then io_ $ env.sendEditorCmd $ CmdApplySearch EditorSearchParams
+                { query         = sp.query
+                , replacement   = sp.replacement
+                , caseSensitive = sp.caseSensitive
+                , wholeWord     = sp.wholeWord
+                , useRegex      = sp.useRegex
+                }
+            else io_ (env.sendEditorCmd CmdClearSearch)

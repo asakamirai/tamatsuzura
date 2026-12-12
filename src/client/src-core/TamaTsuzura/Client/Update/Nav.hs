@@ -220,6 +220,7 @@ reconcileFailedDeepLinkRoute env = do
                     , autoOpeningDraftId  = Nothing
                     , openingHistoryMode  = Nothing
                     , openingFromDeepLink = False
+                    , pendingSearchJump   = Nothing
                     , mobilePane          = PaneList
                     }
                 resetEditorForDocumentLeave env
@@ -525,6 +526,7 @@ executeNavigation env nav = case nav of
                     modify $ \ s -> s
                         { isCreatingDocument           = True
                         , pendingListReloadAfterCreate = fromTrash
+                        , pendingSearchJump            = Nothing
                         , lastError                    = Nothing
                         , statusNotice                 = Nothing
                         }
@@ -543,6 +545,7 @@ executeNavigation env nav = case nav of
             , openingHistoryMode   = Nothing
             , openingFromDeepLink  = False
             , pendingDeepLinkDocId = Nothing
+            , pendingSearchJump    = Nothing
             , selectedDocument     = Nothing
             , draft              = emptyEditorDraft
             , draftSyncState     = DraftSyncIdle
@@ -587,6 +590,7 @@ executeNavigation env nav = case nav of
                     , exportModalOpen      = False
                     , diffBeforeSave       = closeDiffBeforeSaveState s.diffBeforeSave
                     , pendingDeepLinkDocId = Nothing
+                    , pendingSearchJump    = Nothing
                     , mobilePane           = PaneList
                     }
         syncBrowserUrl env HistoryPush RouteHome
@@ -663,6 +667,7 @@ executeNavigation env nav = case nav of
                     , autoOpeningDraftId  = Nothing
                     , openingHistoryMode  = Nothing
                     , openingFromDeepLink = False
+                    , pendingSearchJump   = Nothing
                     , mobilePane          = PaneList
                     }
                 resetEditorForDocumentLeave env

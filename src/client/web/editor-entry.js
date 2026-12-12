@@ -81,6 +81,9 @@ class TamaTsuzuraEditorManager {
     this.currentPlaceholder = "";
     this.pendingSync = null;
     this.pendingFocus = false;
+    this.pendingJumpLine = null;
+    this.previewScrollRafOuter = 0;
+    this.previewScrollRafInner = 0;
     this.preservedMountState = null;
     this.activeSearch = null;
     this.isApplyingRemote = false;
@@ -513,6 +516,20 @@ class TamaTsuzuraEditorManager {
       }
     }
     return true;
+  }
+
+  isPreviewVisibleForSearch() {
+    if (typeof document === "undefined") {
+      return false;
+    }
+    if (document.querySelector(".tt-modal-backdrop")) {
+      return false;
+    }
+    if (document.querySelector(".tt-history-open, .tt-extensions-open")) {
+      return false;
+    }
+    const previewPane = document.querySelector(".tt-workspace-preview .tt-preview-pane");
+    return Boolean(previewPane && previewPane.offsetParent !== null);
   }
 
 
@@ -1013,12 +1030,12 @@ class TamaTsuzuraEditorManager {
       } finally {
         this.isApplyingRemote = false;
       }
-      if (preserved.scrollTop > 0 && this.view.scrollDOM) {
+      if (!this.pendingJumpLine && preserved.scrollTop > 0 && this.view.scrollDOM) {
         const targetScrollTop = preserved.scrollTop;
         this.view.scrollDOM.scrollTop = targetScrollTop;
         if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
           window.requestAnimationFrame(() => {
-            if (this.view && this.view.scrollDOM && this.currentDocId === initial.docId) {
+            if (!this.pendingJumpLine && this.view && this.view.scrollDOM && this.currentDocId === initial.docId) {
               this.view.scrollDOM.scrollTop = targetScrollTop;
             }
           });
@@ -1033,6 +1050,11 @@ class TamaTsuzuraEditorManager {
     this.lastEmittedSearchStatusKey = null;
     if (this.activeSearch) {
       this.applySearchState(this.activeSearch);
+    }
+    if (this.pendingJumpLine) {
+      const target = this.pendingJumpLine;
+      this.pendingJumpLine = null;
+      this.jumpToSourceLine(target.line, target.focus);
     }
     this.emitCursorMovedIfChanged(this.view.state, true);
     this.emitHistory(this.view.state);
@@ -1110,6 +1132,17 @@ class TamaTsuzuraEditorManager {
     this.clearPendingSearchDebounce();
     this.pendingSync = null;
     this.pendingFocus = false;
+    this.pendingJumpLine = null;
+    if (typeof cancelAnimationFrame === "function") {
+      if (this.previewScrollRafOuter) {
+        cancelAnimationFrame(this.previewScrollRafOuter);
+      }
+      if (this.previewScrollRafInner) {
+        cancelAnimationFrame(this.previewScrollRafInner);
+      }
+    }
+    this.previewScrollRafOuter = 0;
+    this.previewScrollRafInner = 0;
     this.preservedMountState = null;
     this.pendingCompositionSync = false;
     this.resetImeAutoCloseState();
@@ -1118,6 +1151,7 @@ class TamaTsuzuraEditorManager {
     this.currentDocId = null;
     this.currentSyncVersion = -1;
     this.activeSearch = null;
+    this.pendingJumpLine = null;
     this.isRecordingShortcut = false;
     this.macroRecording = false;
     this.macroRecordingId = 0;
@@ -1195,6 +1229,9 @@ class TamaTsuzuraEditorManager {
       this.pendingSync = payload;
     }
     if (!this.view) {
+      if (this.currentDocId !== payload.docId) {
+        this.pendingJumpLine = null;
+      }
       if (
         this.preservedMountState &&
         (this.preservedMountState.docId !== payload.docId ||
@@ -1213,6 +1250,9 @@ class TamaTsuzuraEditorManager {
     this.preservedMountState = null;
 
     const switchingDocument = this.currentDocId !== payload.docId;
+    if (switchingDocument) {
+      this.pendingJumpLine = null;
+    }
     const mustResetState = switchingDocument || Boolean(payload.resetHistory);
     if (this.macroReplaySession && (mustResetState || Boolean(payload.readOnly))) {
       this.cancelMacroReplay(true);

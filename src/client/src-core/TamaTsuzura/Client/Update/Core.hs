@@ -48,6 +48,7 @@ module TamaTsuzura.Client.Update.Core
     , refreshOfflineSummariesInState
     , syncEditorFromCurrentState
     , syncEditorForOpen
+    , applyPendingSearchJumpIfMatched
     , syncEditorWithSelection
     , persistExplicitDocViewMode
     , loadRevisionListForDocument
@@ -93,6 +94,7 @@ import           TamaTsuzura.Client.DraftStorage
     )
 import           TamaTsuzura.Client.EditorBridge
     ( EditorCommand(..)
+    , EditorSearchParams(..)
     , EditorStats(..)
     , PendingEditorBody(..)
     , computeTextStats
@@ -168,6 +170,13 @@ import           TamaTsuzura.Common.Document
     , isTrashed
     , toDocumentSummary
     )
+import           TamaTsuzura.Common.Search
+    ( ParsedSearchQuery(..)
+    , SearchMatchInfo(..)
+    , SearchTerm(..)
+    , computeSearchMatchInfo
+    , normalizeSearchText
+    )
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId
@@ -195,6 +204,7 @@ import           TamaTsuzura.Client.State
     , MobilePane(..)
     , PendingNavigation(..)
     , FilterState(..)
+    , PendingSearchJump(..)
     , EditorDraft(..)
     , SearchPanelState(..)
     , RevisionHistoryState(..)
@@ -219,6 +229,7 @@ import           TamaTsuzura.Client.State.Helpers
     , documentFromPendingSave
     , insertCachedDocWithLru
     , filterOfflineSummariesForState
+    , computeOfflineSearchMatchesForState
     , isCurrentDocumentDirty
     , syncDirtyFlagsKeepPending
     , syncAllDirtyFlags
@@ -228,6 +239,7 @@ import           TamaTsuzura.Client.State.Helpers
     , buildEditorSyncPayloadWithSelection
     , buildShortcutSyncPayload
     , setAutoDismissNotice
+    , syncPreviewSearchStatus
     )
 
 -- | 現在のルート状態（認証画面・一覧・文書詳細・ゴミ箱）に応じてブラウザの履歴 URL を同期する。
@@ -590,7 +602,7 @@ reloadDocumentsForCurrentFilter env = do
                 applyLocalCachedList uid st
             | otherwise -> case buildListQueryFromFilter st.filterState of
                 Left vErr ->
-                    modify (\ s -> s { pendingNavAfterSave = Nothing, lastError = Just (formatValidationError env.messages vErr) })
+                    modify (\ s -> s { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, lastError = Just (formatValidationError env.messages vErr) })
                 Right listQuery -> do
                     let authSeq :: Int
                         authSeq = st.authSessionSeq
@@ -613,6 +625,9 @@ reloadDocumentsForCurrentFilter env = do
             cachedSummaries :: [DocumentSummary]
             cachedSummaries = filterOfflineSummariesForState uid st
 
+            cachedMatches :: Map DocumentId SearchMatchInfo
+            cachedMatches = computeOfflineSearchMatchesForState uid st
+
             cachedTags :: [Tag]
             cachedTags = collectCachedTagsByStatus uid st.filterState.status st.cachedDocSummaries
 
@@ -624,6 +639,7 @@ reloadDocumentsForCurrentFilter env = do
         modify $ \ s -> s
             { listRequestSeq         = nextSeq
             , documentSummaries      = cachedSummaries
+            , listSearchMatches      = cachedMatches
             , totalDocuments         = length cachedSummaries
             , availableTags          = cachedTags
             , availableFolders       = cachedFolderRes.folders
@@ -634,7 +650,7 @@ reloadDocumentsForCurrentFilter env = do
             , lastError              = Nothing
             }
         unless (Txt.null searchQuery) $
-            io (OfflineBodySearchFinished st.authSessionSeq nextSeq <$> env.offlineStore.searchCachedDocumentIds uid searchQuery)
+            io (OfflineBodySearchFinished st.authSessionSeq nextSeq <$> env.offlineStore.searchCachedDocumentsWithMatches uid searchQuery)
 
 -- | 401 セッション失効を検知した際に同期ロックを解放し、未認証状態へ安全にリセットする。
 handleSessionExpired :: ClientEnv -> Effect () () ClientState ClientAction
@@ -937,7 +953,7 @@ triggerSaveCurrentDocument env = do
                                                 }
                                         in  withAuthedApi env (\ api -> DocumentSaved st.authSessionSeq doc.id <$> updateDocument api session.csrfToken doc.id reqWithRev)
                             _ -> queueOfflineDraftSave env doc.id (Just doc) st.draft
-        _ -> modify (\ s -> s { pendingNavAfterSave = Nothing })
+        _ -> modify (\ s -> s { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
 
 -- | 取得・保存済み文書を IndexedDB のオフラインキャッシュへ格納し、メモリ内 LRU キャッシュも更新する。
 cacheDocumentLocally :: ClientEnv -> Document -> Effect () () ClientState ClientAction
@@ -1052,7 +1068,7 @@ queueOfflineDraftSave env docId mFallbackDoc targetDraft = do
         (Just uid, Just doc) ->
             case validateEditorDraft targetDraft of
                 Left vErr ->
-                    modify (\ s -> s { pendingNavAfterSave = Nothing, lastError = Just (formatValidationError env.messages vErr) })
+                    modify (\ s -> s { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, lastError = Just (formatValidationError env.messages vErr) })
                 Right validReq -> do
                     let baseRev :: RevisionNumber
                         baseRev = case Map.lookup doc.id st.pendingSaves of
@@ -1179,7 +1195,7 @@ queueOfflineDraftSave env docId mFallbackDoc targetDraft = do
                         when (isRight eWrite) (env.offlineStore.broadcastTabEvent (TabPendingUpdated uid))
                         pure (PendingSavePersisted st.authSessionSeq doc.id now eWrite eCache)
                     when stillDirty (syncLocalDraftForCurrentState env)
-        _ -> modify (\ s -> s { pendingNavAfterSave = Nothing })
+        _ -> modify (\ s -> s { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
 
 -- | 保存時 409 競合発生時のローカルドラフト内容を 'SyncConflict' として IndexedDB へ退避する。
 stashSaveConflictFromDraft :: ClientEnv -> DocumentId -> Maybe Document -> EditorDraft -> ConflictKind -> Text -> Effect () () ClientState ClientAction
@@ -1404,16 +1420,87 @@ syncEditorFromCurrentState env shouldResetHistory =
     syncEditorWithSelection env shouldResetHistory Nothing
 
 -- | 文書オープン時に保存済みカーソル位置・スクロール位置を復元しつつ CodeMirror エディタを同期する。
--- 'ModePreview' で開かれ検索パネルが閉じられている場合は、前文書の検索ハイライト残留を防ぐため
+-- 'ModePreview' で開かれた場合は、前文書の CodeMirror 側検索ハイライト残留を防ぐため
 -- @CmdSyncDocument@ の直前に @CmdClearSearch@ を送出する。
+-- サイドバー検索結果クリック経由 ('pendingSearchJump') で開いた場合は、文書同期後にエディタ内検索連携と先頭ヒット行ジャンプを行う。
 syncEditorForOpen :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
 syncEditorForOpen env shouldResetHistory = do
     st <- get
-    when (st.editorViewMode == ModePreview && not st.searchPanel.isOpen) $
+    when (st.editorViewMode == ModePreview) $
         io_ (env.sendEditorCmd CmdClearSearch)
     case buildEditorSyncPayloadForOpen env.messages shouldResetHistory st of
         Nothing      -> pure ()
         Just payload -> io_ (env.sendEditorCmd (CmdSyncDocument payload))
+    applyPendingSearchJumpIfMatched env
+
+-- | 保留中の検索結果ジャンプ ('pendingSearchJump') が現在選択中の文書と一致する場合、
+-- エディタ内検索パネルへ検索語を自動投入してハイライトし、本文先頭一致行へジャンプする。
+applyPendingSearchJumpIfMatched :: ClientEnv -> Effect () () ClientState ClientAction
+applyPendingSearchJumpIfMatched env = do
+    st <- get
+    case (st.pendingSearchJump, st.selectedDocument) of
+        (Just psj, Just doc) | psj.psjDocId == doc.id -> do
+            let resolvedLine :: Maybe Int
+                resolvedLine = case psj.psjTargetLine of
+                    Just ln | ln >= 1 -> Just ln
+                    _ ->
+                        let pq :: ParsedSearchQuery
+                            pq = ParsedSearchQuery
+                                { includeTerms = [SearchTerm psj.psjSearchTerm (normalizeSearchText psj.psjSearchTerm)]
+                                , excludeTerms = []
+                                }
+                        in  computeSearchMatchInfo pq (toText doc.title) (toText st.draft.body) doc.folder doc.tags >>= (.firstHitLine)
+            modify $ \ s ->
+                let withSearch :: ClientState
+                    withSearch = s
+                        { pendingSearchJump = Nothing
+                        , searchPanel       = s.searchPanel
+                            { isOpen        = True
+                            , showReplace   = False
+                            , query         = psj.psjSearchTerm
+                            , caseSensitive = False
+                            , wholeWord     = False
+                            , useRegex      = False
+                            , regexError    = Nothing
+                            }
+                        }
+                in  if withSearch.editorViewMode == ModePreview
+                        then syncPreviewSearchStatus resolvedLine withSearch
+                        else withSearch
+            stAfter <- get
+            if stAfter.editorViewMode == ModePreview
+                then io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
+                else do
+                    io_ $ env.sendEditorCmd $ CmdApplySearch EditorSearchParams
+                        { query         = psj.psjSearchTerm
+                        , replacement   = stAfter.searchPanel.replacement
+                        , caseSensitive = False
+                        , wholeWord     = False
+                        , useRegex      = False
+                        }
+                    for_ resolvedLine (\ ln -> io_ (env.sendEditorCmd (CmdScrollToLine ln False)))
+        (Just _, Just _) -> do
+            modify (\ s -> s { pendingSearchJump = Nothing })
+            syncSearchAfterPlainOpen
+        _ ->
+            syncSearchAfterPlainOpen
+  where
+    syncSearchAfterPlainOpen :: Effect () () ClientState ClientAction
+    syncSearchAfterPlainOpen = do
+        stNow <- get
+        if stNow.editorViewMode == ModePreview
+            then when (stNow.searchPanel.isOpen && not (Txt.null stNow.searchPanel.query)) $
+                io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
+            else when stNow.searchPanel.isOpen $
+                let sp :: SearchPanelState
+                    sp = stNow.searchPanel
+                in  io_ $ env.sendEditorCmd $ CmdApplySearch EditorSearchParams
+                        { query         = sp.query
+                        , replacement   = sp.replacement
+                        , caseSensitive = sp.caseSensitive
+                        , wholeWord     = sp.wholeWord
+                        , useRegex      = sp.useRegex
+                        }
 
 -- | 指定した選択範囲・スクロール位置を伴って CodeMirror エディタ表示を同期する。
 syncEditorWithSelection :: ClientEnv -> Bool -> Maybe (Int, Int) -> Effect () () ClientState ClientAction

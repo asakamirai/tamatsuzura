@@ -143,8 +143,10 @@ import           TamaTsuzura.Common.Document
 import           TamaTsuzura.Common.Revision         (RestoreRevisionRequest(..), RevisionSummary(..))
 import           TamaTsuzura.Common.Search
     ( ParsedSearchQuery(..)
+    , SearchMatchInfo
     , SearchTerm(..)
     , canUseFts5Trigram
+    , computeSearchMatchInfo
     , escapeFts5Phrase
     , parseSearchQueryText
     )
@@ -594,15 +596,31 @@ listDocuments handle ownerId query =
                             let docIds :: [DocumentId]
                                 docIds = map (\ s -> s.id) baseSummaries
                             eTagMap <- fetchTagsByDocumentIds handle.connection docIds
-                            pure $ case eTagMap of
-                                Left err -> Left err
-                                Right tagMap ->
+                            case eTagMap of
+                                Left err -> pure (Left err)
+                                Right tagMap -> do
                                     let summaries :: [DocumentSummary]
                                         summaries = map (attachTags tagMap) baseSummaries
-                                    in  Right DocumentListResponse
-                                            { documents = summaries
-                                            , total     = totalCount
-                                            }
+
+                                        mParsedSearch :: Maybe ParsedSearchQuery
+                                        mParsedSearch = do
+                                            q <- query.search
+                                            let pq :: ParsedSearchQuery
+                                                pq = parseSearchQueryText (toText q)
+                                            if null pq.includeTerms
+                                                then Nothing
+                                                else Just pq
+                                    eMatches <- case mParsedSearch of
+                                        Nothing -> pure (Right Map.empty)
+                                        Just pq -> fetchSearchMatchesBySummaries handle.connection ownerId pq summaries
+                                    pure $ case eMatches of
+                                        Left err -> Left err
+                                        Right matchMap ->
+                                            Right DocumentListResponse
+                                                { documents     = summaries
+                                                , total         = totalCount
+                                                , searchMatches = matchMap
+                                                }
   where
     dropTotal :: SummaryRowWithTotal -> SummaryRow
     dropTotal (a, b, c, d, p, e, f, g, h, _) = (a, b, c, d, p, e, f, g, h)
@@ -1402,6 +1420,43 @@ fetchTagsByDocumentIds conn docIds = do
 
     appendTag :: Map DocumentId [Text] -> (DocumentId, Text) -> Map DocumentId [Text]
     appendTag acc (docId, rawTag) = Map.insertWith (<>) docId [rawTag] acc
+
+fetchSearchMatchesBySummaries ::
+       SQLite.Connection
+    -> UserId
+    -> ParsedSearchQuery
+    -> [DocumentSummary]
+    -> IO (Either StorageError (Map DocumentId SearchMatchInfo))
+fetchSearchMatchesBySummaries _ _ _ [] = pure (Right Map.empty)
+fetchSearchMatchesBySummaries conn ownerId pq summaries = do
+    let placeholders :: Text
+        placeholders = Txt.intercalate ", " (replicate (length summaries) "?")
+
+        sql :: SQLite.Query
+        sql = SQLite.Query
+            ( "SELECT id, body FROM documents WHERE owner_id = ? AND id IN ("
+                <> placeholders
+                <> ")"
+            )
+    rows <- SQLite.query conn sql (toText ownerId : map (\ sm -> toText sm.id) summaries) :: IO [(Text, Text)]
+    pure $ do
+        decodedPairs <- traverse decodeBodyPair rows
+        let bodyMap :: Map DocumentId Text
+            bodyMap = Map.fromList decodedPairs
+
+            matchPairs :: [(DocumentId, SearchMatchInfo)]
+            matchPairs =
+                [ (sm.id, info)
+                | sm <- summaries
+                , let bodyTxt = fromMaybe "" (Map.lookup sm.id bodyMap)
+                , Just info <- [computeSearchMatchInfo pq (toText sm.title) bodyTxt sm.folder sm.tags]
+                ]
+        Right (Map.fromList matchPairs)
+  where
+    decodeBodyPair :: (Text, Text) -> Either StorageError (DocumentId, Text)
+    decodeBodyPair (rawDocId, rawBody) = do
+        docId <- mapValidationToCorrupted "id" (mkDocumentId rawDocId)
+        Right (docId, rawBody)
 
 buildListFilter :: UserId -> DocumentListQuery -> (Text, [NamedParam])
 buildListFilter ownerId query =

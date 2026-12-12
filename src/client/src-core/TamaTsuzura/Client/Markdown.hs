@@ -18,6 +18,11 @@ module TamaTsuzura.Client.Markdown
     , MarkdownBlock(..)
     , LocatedMarkdownBlock(..)
     , OutlineHeading(..)
+    , PreviewSearchSpec(..)
+    , PreviewSearchResult(..)
+    , maxPreviewSearchMatches
+    , evaluatePreviewSearch
+    , firstPreviewMatchForLine
       -- * 純粋パーサ・アウトライン抽出・Miso レンダラ
     , CodeBlockCopyConfig(..)
     , parseMarkdown
@@ -34,6 +39,7 @@ module TamaTsuzura.Client.Markdown
     , renderLocatedMarkdownBlocks
     , renderLocatedMarkdownBlocksWithCodeCopy
     , renderLocatedMarkdownBlocksWithOptions
+    , renderLocatedMarkdownBlocksWithSearch
     , renderMarkdownView
       -- * スタンドアロン HTML / 小説サイト向け AST シリアライザ
     , HtmlBoutenStyle(..)
@@ -2137,6 +2143,32 @@ renderLocatedMarkdownBlocksWithCodeCopy ::
 renderLocatedMarkdownBlocksWithCodeCopy mCopyCfg =
     renderLocatedMarkdownBlocksWithOptions mCopyCfg False
 
+-- | プレビュー専用モード (@ModePreview@) 内検索の検索条件と現在アクティブな一致番号 (1 始まり)。
+data PreviewSearchSpec = PreviewSearchSpec
+    { psQuery         :: !Text
+      -- ^ 検索語文字列 (空文字なら検索無効)
+    , psCaseSensitive :: !Bool
+      -- ^ 大文字・小文字を区別するか
+    , psWholeWord     :: !Bool
+      -- ^ 単語単位一致を有効にするか
+    , psActiveMatch   :: !Int
+      -- ^ 現在強調表示する一致番号 (1 始まり、0 は未選択)
+    } deriving (Eq)
+
+-- | プレビュー専用モード内検索の集計結果。
+data PreviewSearchResult = PreviewSearchResult
+    { psMatchCount     :: !Int
+      -- ^ 検出された一致件数 (上限 'maxPreviewSearchMatches')
+    , psMatchCapped    :: !Bool
+      -- ^ 上限 'maxPreviewSearchMatches' を超える一致が存在したか
+    , psActiveBlockIdx :: !(Maybe Int)
+      -- ^ 'psActiveMatch' を含むトップレベルブロックの 0 始まりインデックス (250 ブロック制限の自動拡張用)
+    } deriving (Eq)
+
+-- | プレビュー内検索でハイライト・計上する一致件数の上限。
+maxPreviewSearchMatches :: Int
+maxPreviewSearchMatches = 1000
+
 -- | コードブロックコピー設定および縦書き向け縦中横 (@\<span class="tt-md-tcy"\>@) 有効フラグを指定して、
 -- ソース行範囲付き Markdown ブロック AST を描画する。
 renderLocatedMarkdownBlocksWithOptions ::
@@ -2144,10 +2176,530 @@ renderLocatedMarkdownBlocksWithOptions ::
     -> Bool
     -> [LocatedMarkdownBlock]
     -> View context props model action
-renderLocatedMarkdownBlocksWithOptions mCopyCfg useTcy locatedBlocks =
-    H.div_
-        [ HP.class_ (if useTcy then "tt-md-preview tt-md-preview-vertical" else "tt-md-preview") ]
-        (fst (renderLocatedBlocksWithSlugs mCopyCfg useTcy Set.empty locatedBlocks))
+renderLocatedMarkdownBlocksWithOptions mCopyCfg useTcy =
+    renderLocatedMarkdownBlocksWithSearch mCopyCfg useTcy Nothing
+
+-- | プレビュー内検索ハイライト ('PreviewSearchSpec') を伴ってソース行範囲付き Markdown ブロック AST を描画する。
+-- @mSearch@ が 'Nothing' または空クエリ時はハイライト走査を行わず通常の描画経路を通る。
+renderLocatedMarkdownBlocksWithSearch ::
+       Maybe (CodeBlockCopyConfig action)
+    -> Bool
+    -> Maybe PreviewSearchSpec
+    -> [LocatedMarkdownBlock]
+    -> View context props model action
+renderLocatedMarkdownBlocksWithSearch mCopyCfg useTcy mSearch locatedBlocks =
+    let activeSearch :: Maybe PreviewSearchSpec
+        activeSearch = case mSearch of
+            Just spec | not (Txt.null spec.psQuery) -> Just spec
+            _                                       -> Nothing
+    in  H.div_
+            [ HP.class_ (if useTcy then "tt-md-preview tt-md-preview-vertical" else "tt-md-preview") ]
+            ( case activeSearch of
+                Nothing   -> fst (renderLocatedBlocksWithSlugs mCopyCfg useTcy Set.empty locatedBlocks)
+                Just spec -> fst3 (renderLocatedBlocksWithSearch mCopyCfg useTcy spec Set.empty 0 locatedBlocks)
+            )
+  where
+    fst3 :: (a, b, c) -> a
+    fst3 (x, _, _) = x
+
+-- | プレビュー内検索の一致総数・上限超過フラグ・アクティブ一致の所属ブロック番号を純粋に算出する。
+-- 'renderLocatedMarkdownBlocksWithSearch' と完全に同一の AST 走査順を用いるため、
+-- カウンタ値と描画される @\<mark\>@ の 1 始まり連番が常に厳密一致する。
+evaluatePreviewSearch :: PreviewSearchSpec -> [LocatedMarkdownBlock] -> PreviewSearchResult
+evaluatePreviewSearch spec locatedBlocks
+    | Txt.null spec.psQuery = PreviewSearchResult 0 False Nothing
+    | otherwise = goBlocks 0 0 False Nothing locatedBlocks
+  where
+    goBlocks :: Int -> Int -> Bool -> Maybe Int -> [LocatedMarkdownBlock] -> PreviewSearchResult
+    goBlocks !_ !cnt !capped mBlk [] = PreviewSearchResult cnt capped mBlk
+    goBlocks !blkIdx !cnt !capped mBlk (lb : rest)
+        | capped = PreviewSearchResult cnt True mBlk
+        | otherwise =
+            let (nextCnt, nextCapped) = countBlockMatches spec cnt False lb.block
+                nextBlk :: Maybe Int
+                nextBlk = case mBlk of
+                    Just _ -> mBlk
+                    Nothing
+                        | spec.psActiveMatch > cnt && spec.psActiveMatch <= nextCnt -> Just blkIdx
+                        | otherwise -> Nothing
+            in  goBlocks (blkIdx + 1) nextCnt nextCapped nextBlk rest
+
+-- | 指定したソース行番号 (1 始まり) 以降に現れる最初のプレビュー一致番号 (1 始まり) を返す。
+-- 該当行以降に一致がない場合は、文書内に一致があれば @1@、一致ゼロなら @0@ を返す。
+firstPreviewMatchForLine :: PreviewSearchSpec -> Int -> [LocatedMarkdownBlock] -> Int
+firstPreviewMatchForLine spec targetLine locatedBlocks
+    | Txt.null spec.psQuery = 0
+    | otherwise = go 0 locatedBlocks
+  where
+    go :: Int -> [LocatedMarkdownBlock] -> Int
+    go !cnt [] = if cnt > 0 then 1 else 0
+    go !cnt (lb : rest) =
+        let (nextCnt, _) = countBlockMatches spec cnt False lb.block
+        in  if lb.endLine >= targetLine && nextCnt > cnt
+                then cnt + 1
+                else go nextCnt rest
+
+isPreviewWordChar :: Char -> Bool
+isPreviewWordChar ch = Char.isAlphaNum ch || ch == '_'
+
+-- | テキスト中のプレビュー検索一致区間を走査し、@(セグメント一覧, 更新後カウンタ, 上限超過フラグ)@ を返す。
+-- @Txt.map Char.toLower@ は 1 コードポイント対 1 コードポイント変換であるため、元テキストのスライス位置と厳密一致する。
+splitPreviewTextMatches ::
+       PreviewSearchSpec
+    -> Int
+    -> Text
+    -> ([(Maybe Int, Text)], Int, Bool)
+splitPreviewTextMatches spec startCnt rawTxt
+    | Txt.null spec.psQuery || Txt.null rawTxt = ([(Nothing, rawTxt) | not (Txt.null rawTxt)], startCnt, False)
+    | startCnt >= maxPreviewSearchMatches      = ([(Nothing, rawTxt)], startCnt, hasAnyMatchAfter rawTxt)
+    | otherwise =
+        let (segs, endCnt, hitCap) = go startCnt Nothing rawTxt normTxt
+        in  (segs, endCnt, hitCap)
+  where
+    needle :: Text
+    needle =
+        if spec.psCaseSensitive
+            then spec.psQuery
+            else Txt.map Char.toLower spec.psQuery
+
+    needleLen :: Int
+    needleLen = Txt.length needle
+
+    normTxt :: Text
+    normTxt =
+        if spec.psCaseSensitive
+            then rawTxt
+            else Txt.map Char.toLower rawTxt
+
+    hasAnyMatchAfter :: Text -> Bool
+    hasAnyMatchAfter txt =
+        let (_, _, exceeded) = go maxPreviewSearchMatches Nothing txt (if spec.psCaseSensitive then txt else Txt.map Char.toLower txt)
+        in  exceeded
+
+    go :: Int -> Maybe Char -> Text -> Text -> ([(Maybe Int, Text)], Int, Bool)
+    go !cnt mPrevChar remRaw remNorm
+        | Txt.null remRaw = ([], cnt, False)
+        | otherwise =
+            let (beforeNorm, afterNorm) = Txt.breakOn needle remNorm
+            in  if Txt.null afterNorm
+                    then ([(Nothing, remRaw)], cnt, False)
+                    else
+                        let beforeLen :: Int
+                            beforeLen = Txt.length beforeNorm
+
+                            (beforeRaw, afterBeforeRaw) = Txt.splitAt beforeLen remRaw
+                            (hitRaw, tailRaw)           = Txt.splitAt needleLen afterBeforeRaw
+                            tailNorm :: Text
+                            tailNorm = Txt.drop needleLen afterNorm
+
+                            charBefore :: Maybe Char
+                            charBefore = case Txt.unsnoc beforeRaw of
+                                Just (_, c) -> Just c
+                                Nothing     -> mPrevChar
+
+                            charAfter :: Maybe Char
+                            charAfter = fmap fst (Txt.uncons tailRaw)
+
+                            boundaryOk :: Bool
+                            boundaryOk =
+                                not spec.psWholeWord
+                                    || (maybe True (not . isPreviewWordChar) charBefore
+                                            && maybe True (not . isPreviewWordChar) charAfter)
+
+                            lastCharOfHit :: Maybe Char
+                            lastCharOfHit = fmap snd (Txt.unsnoc hitRaw)
+                        in  if boundaryOk
+                                then
+                                    if cnt >= maxPreviewSearchMatches
+                                        then ([(Nothing, remRaw)], cnt, True)
+                                        else
+                                            let nextIdx :: Int
+                                                nextIdx = cnt + 1
+                                                (restSegs, finalCnt, finalCap) = go nextIdx lastCharOfHit tailRaw tailNorm
+                                                prefixSeg :: [(Maybe Int, Text)]
+                                                prefixSeg = [(Nothing, beforeRaw) | not (Txt.null beforeRaw)]
+                                            in  (prefixSeg <> ((Just nextIdx, hitRaw) : restSegs), finalCnt, finalCap)
+                                else
+                                    -- 単語境界不一致時は 1 文字だけ進めて以降の候補を走査する
+                                    case Txt.uncons afterBeforeRaw of
+                                        Nothing -> ([(Nothing, remRaw)], cnt, False)
+                                        Just (skipCh, nextRemRaw) ->
+                                            let nextRemNorm :: Text
+                                                nextRemNorm = Txt.drop 1 afterNorm
+                                                skippedRaw :: Text
+                                                skippedRaw = beforeRaw <> Txt.singleton skipCh
+                                                (restSegs, finalCnt, finalCap) = go cnt (Just skipCh) nextRemRaw nextRemNorm
+                                            in  ((Nothing, skippedRaw) : restSegs, finalCnt, finalCap)
+
+countTextMatches :: PreviewSearchSpec -> Int -> Bool -> Text -> (Int, Bool)
+countTextMatches spec !cnt !capped txt
+    | capped    = (cnt, True)
+    | otherwise =
+        let (_, nextCnt, hitCap) = splitPreviewTextMatches spec cnt txt
+        in  (nextCnt, hitCap)
+
+countBlockMatches :: PreviewSearchSpec -> Int -> Bool -> MarkdownBlock -> (Int, Bool)
+countBlockMatches spec !cnt !capped block
+    | capped = (cnt, True)
+    | otherwise = case block of
+        MdHeading _ inlines      -> countInlinesMatches spec cnt capped inlines
+        MdParagraph inlines      -> countInlinesMatches spec cnt capped inlines
+        MdCodeBlock _ codeBody   -> countTextMatches spec cnt capped codeBody
+        MdBlockQuote innerBlocks -> countBlocksMatches spec cnt capped innerBlocks
+        MdUnorderedList items    -> countListItemsMatches spec cnt capped items
+        MdOrderedList _ items    -> countListItemsMatches spec cnt capped items
+        MdTable _ headers rows   ->
+            let (c1, cap1) = countCellsMatches spec cnt capped headers
+            in  countRowsMatches spec c1 cap1 rows
+        MdThematicBreak          -> (cnt, capped)
+  where
+    countBlocksMatches :: PreviewSearchSpec -> Int -> Bool -> [MarkdownBlock] -> (Int, Bool)
+    countBlocksMatches _ c cap [] = (c, cap)
+    countBlocksMatches sp c cap (b : bs)
+        | cap = (c, True)
+        | otherwise =
+            let (c1, cap1) = countBlockMatches sp c cap b
+            in  countBlocksMatches sp c1 cap1 bs
+
+    countListItemsMatches :: PreviewSearchSpec -> Int -> Bool -> [ListItem] -> (Int, Bool)
+    countListItemsMatches _ c cap [] = (c, cap)
+    countListItemsMatches sp c cap (item : rest)
+        | cap = (c, True)
+        | otherwise =
+            let (c1, cap1) = countInlinesMatches sp c cap item.content
+                (c2, cap2) = countBlocksMatches sp c1 cap1 item.children
+            in  countListItemsMatches sp c2 cap2 rest
+
+    countCellsMatches :: PreviewSearchSpec -> Int -> Bool -> [[MarkdownInline]] -> (Int, Bool)
+    countCellsMatches _ c cap [] = (c, cap)
+    countCellsMatches sp c cap (cell : rest)
+        | cap = (c, True)
+        | otherwise =
+            let (c1, cap1) = countInlinesMatches sp c cap cell
+            in  countCellsMatches sp c1 cap1 rest
+
+    countRowsMatches :: PreviewSearchSpec -> Int -> Bool -> [[[MarkdownInline]]] -> (Int, Bool)
+    countRowsMatches _ c cap [] = (c, cap)
+    countRowsMatches sp c cap (row : rest)
+        | cap = (c, True)
+        | otherwise =
+            let (c1, cap1) = countCellsMatches sp c cap row
+            in  countRowsMatches sp c1 cap1 rest
+
+countInlinesMatches :: PreviewSearchSpec -> Int -> Bool -> [MarkdownInline] -> (Int, Bool)
+countInlinesMatches _ !cnt !capped [] = (cnt, capped)
+countInlinesMatches spec !cnt !capped (inl : rest)
+    | capped = (cnt, True)
+    | otherwise =
+        let (c1, cap1) = case inl of
+                InlineText t          -> countTextMatches spec cnt capped t
+                InlineCode c          -> countTextMatches spec cnt capped c
+                InlineEmph xs         -> countInlinesMatches spec cnt capped xs
+                InlineStrong xs       -> countInlinesMatches spec cnt capped xs
+                InlineStrike xs       -> countInlinesMatches spec cnt capped xs
+                InlineLink _ xs       -> countInlinesMatches spec cnt capped xs
+                InlineImage _ _       -> (cnt, capped)
+                InlineRuby base readT ->
+                    let (cb, capb) = countTextMatches spec cnt capped base
+                    in  countTextMatches spec cb capb readT
+                InlineBouten body     -> countTextMatches spec cnt capped body
+                InlineSoftBreak       -> (cnt, capped)
+                InlineHardBreak       -> (cnt, capped)
+        in  countInlinesMatches spec c1 cap1 rest
+
+renderLocatedBlocksWithSearch ::
+       Maybe (CodeBlockCopyConfig action)
+    -> Bool
+    -> PreviewSearchSpec
+    -> Set Text
+    -> Int
+    -> [LocatedMarkdownBlock]
+    -> ([View context props model action], Set Text, Int)
+renderLocatedBlocksWithSearch _ _ _ used !cnt [] = ([], used, cnt)
+renderLocatedBlocksWithSearch mCopyCfg useTcy spec used !cnt (lb : lbs) =
+    let (v, used1, cnt1) = renderBlockWithSearch mCopyCfg useTcy spec (sourceLineAttrs lb.startLine lb.endLine) used cnt lb.block
+        (vs, used2, cnt2) = renderLocatedBlocksWithSearch mCopyCfg useTcy spec used1 cnt1 lbs
+    in  (v : vs, used2, cnt2)
+
+renderBlocksWithSearch ::
+       Maybe (CodeBlockCopyConfig action)
+    -> Bool
+    -> PreviewSearchSpec
+    -> Set Text
+    -> Int
+    -> [MarkdownBlock]
+    -> ([View context props model action], Set Text, Int)
+renderBlocksWithSearch _ _ _ used !cnt [] = ([], used, cnt)
+renderBlocksWithSearch mCopyCfg useTcy spec used !cnt (b : bs) =
+    let (v, used1, cnt1) = renderBlockWithSearch mCopyCfg useTcy spec [] used cnt b
+        (vs, used2, cnt2) = renderBlocksWithSearch mCopyCfg useTcy spec used1 cnt1 bs
+    in  (v : vs, used2, cnt2)
+
+renderBlockWithSearch ::
+       forall context props model action.
+       Maybe (CodeBlockCopyConfig action)
+    -> Bool
+    -> PreviewSearchSpec
+    -> [Attribute model action]
+    -> Set Text
+    -> Int
+    -> MarkdownBlock
+    -> (View context props model action, Set Text, Int)
+renderBlockWithSearch _ useTcy spec extraAttrs used !cnt (MdHeading level inlines) =
+    let (uniqueSlug, nextUsed) = assignUniqueSlug used (inlinesPlainText inlines)
+        headingAttrs :: [Attribute model action]
+        headingAttrs = HP.id_ (ms (toHeadingAnchorId uniqueSlug)) : extraAttrs
+        (children, nextCnt) = renderInlinesWithSearch useTcy False spec cnt inlines
+        viewNode :: View context props model action
+        viewNode = case level of
+            1 -> H.h1_ headingAttrs children
+            2 -> H.h2_ headingAttrs children
+            3 -> H.h3_ headingAttrs children
+            4 -> H.h4_ headingAttrs children
+            5 -> H.h5_ headingAttrs children
+            _ -> H.h6_ headingAttrs children
+    in  (viewNode, nextUsed, nextCnt)
+renderBlockWithSearch _ useTcy spec extraAttrs used !cnt (MdParagraph inlines) =
+    let (children, nextCnt) = renderInlinesWithSearch useTcy False spec cnt inlines
+    in  (H.p_ extraAttrs children, used, nextCnt)
+renderBlockWithSearch mCopyCfg _ spec extraAttrs used !cnt (MdCodeBlock mLang codeBody) =
+    let codeAttrs :: [Attribute model action]
+        codeAttrs = case mLang of
+            Nothing   -> []
+            Just lang -> [ HP.class_ (ms ("language-" <> lang)) ]
+        (codeNodes, nextCnt) = renderTextWithSearch False spec cnt codeBody
+        preNode :: [Attribute model action] -> View context props model action
+        preNode preAttrs =
+            H.pre_ (HP.class_ "tt-md-pre" : preAttrs)
+                [ H.code_ codeAttrs codeNodes ]
+        node :: View context props model action
+        node = case mCopyCfg of
+            Nothing -> preNode extraAttrs
+            Just cfg ->
+                let langLabel :: Text
+                    langLabel = fromMaybe "" mLang
+                    headerClass :: Text
+                    headerClass =
+                        if isNothing mLang
+                            then "tt-md-code-header tt-md-code-header-nolang"
+                            else "tt-md-code-header"
+                in  H.div_ (HP.class_ "tt-md-code-block" : extraAttrs)
+                        [ H.div_ [ HP.class_ (ms headerClass) ]
+                            [ H.span_ [ HP.class_ "tt-md-code-lang" ]
+                                [ text (ms langLabel) ]
+                            , H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-md-code-copy-btn"
+                                , HP.aria_ "label" (ms cfg.copyAriaLabel)
+                                , HP.title_ (ms cfg.copyAriaLabel)
+                                , HE.onClick (cfg.onCopy codeBody)
+                                ]
+                                [ text (ms cfg.copyLabel) ]
+                            ]
+                        , preNode []
+                        ]
+    in  (node, used, nextCnt)
+renderBlockWithSearch mCopyCfg useTcy spec extraAttrs used !cnt (MdBlockQuote innerBlocks) =
+    let (innerViews, nextUsed, nextCnt) = renderBlocksWithSearch mCopyCfg useTcy spec used cnt innerBlocks
+    in  (H.blockquote_ (HP.class_ "tt-md-quote" : extraAttrs) innerViews, nextUsed, nextCnt)
+renderBlockWithSearch mCopyCfg useTcy spec extraAttrs used !cnt (MdUnorderedList items) =
+    let (itemViews, nextCnt) = renderListItemsWithSearch mCopyCfg useTcy spec cnt items
+    in  (H.ul_ (HP.class_ "tt-md-list" : extraAttrs) itemViews, used, nextCnt)
+renderBlockWithSearch mCopyCfg useTcy spec extraAttrs used !cnt (MdOrderedList startNum items) =
+    let listAttrs :: [Attribute model action]
+        listAttrs =
+            (HP.class_ "tt-md-list" : extraAttrs)
+                <> [ MP.textProp "start" (ms (Txt.pack (show startNum))) | startNum /= 1 ]
+        (itemViews, nextCnt) = renderListItemsWithSearch mCopyCfg useTcy spec cnt items
+    in  (H.ol_ listAttrs itemViews, used, nextCnt)
+renderBlockWithSearch _ _ spec extraAttrs used !cnt (MdTable aligns headers rows) =
+    let paddedAligns :: [TableAlign]
+        paddedAligns = aligns <> repeat AlignDefault
+        (headerViews, cnt1) = renderHeaderCells paddedAligns cnt headers
+        (rowViews, cnt2)    = renderBodyRows paddedAligns cnt1 rows
+    in  ( H.div_ (HP.class_ "tt-md-table-wrap" : extraAttrs)
+            [ H.table_ [ HP.class_ "tt-md-table" ]
+                [ H.thead_ [] [ H.tr_ [] headerViews ]
+                , H.tbody_ [] rowViews
+                ]
+            ]
+        , used
+        , cnt2
+        )
+  where
+    renderHeaderCells :: [TableAlign] -> Int -> [[MarkdownInline]] -> ([View context props model action], Int)
+    renderHeaderCells _ !c [] = ([], c)
+    renderHeaderCells [] !c _ = ([], c)
+    renderHeaderCells (al : als) !c (cell : rest) =
+        let (cellViews, c1) = renderInlinesWithSearch False False spec c cell
+            (moreViews, c2) = renderHeaderCells als c1 rest
+        in  (H.th_ (tableAlignClassAttr al) cellViews : moreViews, c2)
+
+    renderBodyRows :: [TableAlign] -> Int -> [[[MarkdownInline]]] -> ([View context props model action], Int)
+    renderBodyRows _ !c [] = ([], c)
+    renderBodyRows colAligns !c (row : rest) =
+        let (cellViews, c1) = renderBodyCells colAligns c row
+            (moreRows, c2)  = renderBodyRows colAligns c1 rest
+        in  (H.tr_ [] cellViews : moreRows, c2)
+
+    renderBodyCells :: [TableAlign] -> Int -> [[MarkdownInline]] -> ([View context props model action], Int)
+    renderBodyCells _ !c [] = ([], c)
+    renderBodyCells [] !c _ = ([], c)
+    renderBodyCells (al : als) !c (cell : rest) =
+        let (cellViews, c1) = renderInlinesWithSearch False False spec c cell
+            (moreViews, c2) = renderBodyCells als c1 rest
+        in  (H.td_ (tableAlignClassAttr al) cellViews : moreViews, c2)
+
+    tableAlignClassAttr :: TableAlign -> [Attribute model action]
+    tableAlignClassAttr AlignDefault = []
+    tableAlignClassAttr AlignLeft    = [ HP.class_ "tt-md-align-left" ]
+    tableAlignClassAttr AlignCenter  = [ HP.class_ "tt-md-align-center" ]
+    tableAlignClassAttr AlignRight   = [ HP.class_ "tt-md-align-right" ]
+renderBlockWithSearch _ _ _ extraAttrs used !cnt MdThematicBreak =
+    (H.hr_ (HP.class_ "tt-md-hr" : extraAttrs), used, cnt)
+
+renderListItemsWithSearch ::
+       forall context props model action.
+       Maybe (CodeBlockCopyConfig action)
+    -> Bool
+    -> PreviewSearchSpec
+    -> Int
+    -> [ListItem]
+    -> ([View context props model action], Int)
+renderListItemsWithSearch _ _ _ !cnt [] = ([], cnt)
+renderListItemsWithSearch mCopyCfg useTcy spec !cnt (item : rest) =
+    let (inlineViews, c1) = renderInlinesWithSearch useTcy False spec cnt item.content
+        (childViews, _, c2) = renderBlocksWithSearch mCopyCfg useTcy spec Set.empty c1 item.children
+        itemNode :: View context props model action
+        itemNode = case item.taskChecked of
+            Nothing -> H.li_ [] (inlineViews <> childViews)
+            Just isDone ->
+                let contentViews :: [View context props model action]
+                    contentViews =
+                        [ H.span_ [ HP.class_ "tt-md-task-text" ] inlineViews
+                        | not (null inlineViews)
+                        ]
+                in  H.li_ [ HP.class_ (ms (taskItemClassName isDone)) ]
+                        ( H.input_
+                            [ HP.type_ "checkbox"
+                            , HP.class_ (ms (taskBoxClassName isDone))
+                            , HP.checked_ isDone
+                            , HP.disabled_
+                            ]
+                        : (contentViews <> childViews)
+                        )
+        (moreNodes, c3) = renderListItemsWithSearch mCopyCfg useTcy spec c2 rest
+    in  (itemNode : moreNodes, c3)
+
+renderInlinesWithSearch ::
+       Bool
+    -> Bool
+    -> PreviewSearchSpec
+    -> Int
+    -> [MarkdownInline]
+    -> ([View context props model action], Int)
+renderInlinesWithSearch _ _ _ !cnt [] = ([], cnt)
+renderInlinesWithSearch useTcy insideLink spec !cnt (inl : rest) =
+    let (views, c1) = renderInlineOneWithSearch useTcy insideLink spec cnt inl
+        (moreViews, c2) = renderInlinesWithSearch useTcy insideLink spec c1 rest
+    in  (views <> moreViews, c2)
+
+renderInlineOneWithSearch ::
+       Bool
+    -> Bool
+    -> PreviewSearchSpec
+    -> Int
+    -> MarkdownInline
+    -> ([View context props model action], Int)
+renderInlineOneWithSearch useTcy _ spec !cnt (InlineText txt) =
+    renderTextWithSearch useTcy spec cnt txt
+renderInlineOneWithSearch _ _ spec !cnt (InlineCode codeText) =
+    let (nodes, c1) = renderTextWithSearch False spec cnt codeText
+    in  ([ H.code_ [ HP.class_ "tt-md-inline-code" ] nodes ], c1)
+renderInlineOneWithSearch useTcy insideLink spec !cnt (InlineEmph inlines) =
+    let (nodes, c1) = renderInlinesWithSearch useTcy insideLink spec cnt inlines
+    in  ([ H.em_ [] nodes ], c1)
+renderInlineOneWithSearch useTcy insideLink spec !cnt (InlineStrong inlines) =
+    let (nodes, c1) = renderInlinesWithSearch useTcy insideLink spec cnt inlines
+    in  ([ H.strong_ [] nodes ], c1)
+renderInlineOneWithSearch useTcy insideLink spec !cnt (InlineStrike inlines) =
+    let (nodes, c1) = renderInlinesWithSearch useTcy insideLink spec cnt inlines
+    in  ([ H.del_ [] nodes ], c1)
+renderInlineOneWithSearch useTcy _ spec !cnt (InlineLink safeUrl labelInlines) =
+    let rawHref :: Text
+        rawHref = toText safeUrl
+        hrefTxt :: Text
+        hrefTxt = normalizeAnchorHref rawHref
+        openInNewTab :: Bool
+        openInNewTab =
+            not (Txt.isPrefixOf "#" hrefTxt)
+                && not (Txt.isPrefixOf "mailto:" (Txt.toLower hrefTxt))
+        linkTargetAttrs :: [Attribute model action]
+        linkTargetAttrs =
+            if openInNewTab
+                then [ HP.target_ "_blank", HP.rel_ "noopener noreferrer" ]
+                else []
+        (nodes, c1) = renderInlinesWithSearch useTcy True spec cnt labelInlines
+    in  ([ H.a_ ([ HP.href_ (ms hrefTxt) ] <> linkTargetAttrs) nodes ], c1)
+renderInlineOneWithSearch useTcy insideLink _ !cnt img@(InlineImage _ _) =
+    ([ renderInlineWith useTcy insideLink img ], cnt)
+renderInlineOneWithSearch useTcy _ spec !cnt (InlineRuby base reading) =
+    let (baseNodes, c1)    = renderTextWithSearch useTcy spec cnt base
+        (readingNodes, c2) = renderTextWithSearch False spec c1 reading
+    in  ( [ H.nodeHtml "ruby" [ HP.class_ "tt-md-ruby" ]
+                ( baseNodes
+                    <> [ H.nodeHtml "rp" [] [ text "（" ]
+                       , H.nodeHtml "rt" [] readingNodes
+                       , H.nodeHtml "rp" [] [ text "）" ]
+                       ]
+                )
+          ]
+        , c2
+        )
+renderInlineOneWithSearch useTcy _ spec !cnt (InlineBouten body) =
+    let (nodes, c1) = renderTextWithSearch useTcy spec cnt body
+    in  ([ H.span_ [ HP.class_ "tt-md-bouten" ] nodes ], c1)
+renderInlineOneWithSearch _ _ _ !cnt InlineSoftBreak =
+    ([ text " " ], cnt)
+renderInlineOneWithSearch _ _ _ !cnt InlineHardBreak =
+    ([ H.br_ [] ], cnt)
+
+renderTextWithSearch ::
+       Bool
+    -> PreviewSearchSpec
+    -> Int
+    -> Text
+    -> ([View context props model action], Int)
+renderTextWithSearch useTcy spec !cnt rawTxt =
+    let (segs, nextCnt, _) = splitPreviewTextMatches spec cnt rawTxt
+    in  (concatMap renderSeg segs, nextCnt)
+  where
+    renderPlain :: Text -> [View context props model action]
+    renderPlain chunk
+        | not useTcy = [ text (ms chunk) ]
+        | otherwise  = map renderTcyPart (splitTateChuYoko chunk)
+
+    renderTcyPart :: (Bool, Text) -> View context props model action
+    renderTcyPart (True, chunk)  = H.span_ [ HP.class_ "tt-md-tcy" ] [ text (ms chunk) ]
+    renderTcyPart (False, chunk) = text (ms chunk)
+
+    renderSeg :: (Maybe Int, Text) -> [View context props model action]
+    renderSeg (Nothing, chunk) = renderPlain chunk
+    renderSeg (Just idx, hit) =
+        let isActive :: Bool
+            isActive = idx == spec.psActiveMatch
+
+            markClass :: Text
+            markClass =
+                if isActive
+                    then "tt-preview-search-match tt-preview-search-match-active"
+                    else "tt-preview-search-match"
+
+            markAttrs :: [Attribute model action]
+            markAttrs =
+                HP.class_ (ms markClass)
+                    : [ MP.textProp "data-preview-match-active" "true" | isActive ]
+        in  [ H.mark_ markAttrs (renderPlain hit) ]
 
 -- | Markdown テキストを直接安全な Miso 'View' へレンダリングする。
 renderMarkdownView :: Text -> View context props model action
@@ -3146,4 +3698,6 @@ deriving instance Show LocatedMarkdownBlock
 deriving instance Show OutlineHeading
 deriving instance Show HtmlBoutenStyle
 deriving instance Show HtmlWritingDirection
+deriving instance Show PreviewSearchSpec
+deriving instance Show PreviewSearchResult
 #endif

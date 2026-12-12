@@ -178,21 +178,26 @@ import           TamaTsuzura.Common.Merge
     )
 import           TamaTsuzura.Common.Search
     ( ParsedSearchQuery(..)
+    , SearchMatchInfo(..)
     , SearchTerm(..)
     , canUseFts5Trigram
+    , computeSearchMatchInfo
     , escapeFts5Phrase
     , isSearchWhitespace
     , matchesSearchFields
     , matchesSearchSummaryFields
+    , maxSearchMatchCountCap
     , maxSearchTerms
     , minFts5TrigramChars
     , normalizeSearchText
     , parseSearchQueryText
+    , splitSnippetHighlights
     )
 import           TamaTsuzura.Common.Preferences
     ( BatchUpsertCursorsRequest(..)
     , BatchUpsertCursorsResponse(..)
     , CursorPositionsResponse(..)
+    , SavedSearch(..)
     , SyncedContentWidth(..)
     , SyncedCursorPosition(..)
     , SyncedDisplaySettings(..)
@@ -209,6 +214,7 @@ import           TamaTsuzura.Common.Preferences
     , maxCursorSyncBatchSize
     , maxEnabledExtensionsCount
     , maxMacroSlotsCount
+    , maxSavedSearchesCount
     , maxUserPreferencesBytes
     , maxWritingGoalsCount
     , mergeSyncedDisplaySettings
@@ -966,11 +972,31 @@ spec = do
         it "roundtrips DocumentListResponse, TagListResponse, and FolderListResponse (with counts and legacy fallback) and rejects negative counts" $ do
             let emptyListRes :: DocumentListResponse
                 emptyListRes = DocumentListResponse
-                    { documents = []
-                    , total     = 0
+                    { documents     = []
+                    , total         = 0
+                    , searchMatches = Map.empty
                     }
             Aeson.decode (Aeson.encode emptyListRes) `shouldBe` Just emptyListRes
+            -- Backward compatibility: omit empty search_matches in JSON and accept legacy JSON without search_matches
+            Aeson.toJSON emptyListRes `shouldBe` Aeson.object
+                [ "documents" Aeson..= ([] :: [Aeson.Value])
+                , "total"     Aeson..= (0 :: Int)
+                ]
+            (Aeson.decode "{\"documents\":[],\"total\":0}" :: Maybe DocumentListResponse) `shouldBe` Just emptyListRes
             (Aeson.decode "{\"documents\":[],\"total\":-1}" :: Maybe DocumentListResponse) `shouldBe` Nothing
+
+            Right matchDocId <- pure (mkDocumentId "doc-match-1")
+            let withMatchRes :: DocumentListResponse
+                withMatchRes = DocumentListResponse
+                    { documents     = []
+                    , total         = 0
+                    , searchMatches = Map.singleton matchDocId SearchMatchInfo
+                        { snippet      = "…これは検索テスト本文です…"
+                        , matchCount   = 3
+                        , firstHitLine = Just 4
+                        }
+                    }
+            Aeson.decode (Aeson.encode withMatchRes) `shouldBe` Just withMatchRes
 
             case (mkTag "work", mkFolderPath "projects/tamatsuzura") of
                 (Right tag, Right fp) -> do
@@ -2817,6 +2843,7 @@ spec = do
             (Aeson.decode "{\"extension_params\":null}" :: Maybe UserPreferencesPayload) `shouldBe` Nothing
             (Aeson.decode "{\"custom_shortcuts\":null}" :: Maybe UserPreferencesPayload) `shouldBe` Nothing
             (Aeson.decode "{\"writing_goals\":null}" :: Maybe UserPreferencesPayload) `shouldBe` Nothing
+            (Aeson.decode "{\"saved_searches\":null}" :: Maybe UserPreferencesPayload) `shouldBe` Nothing
             (Aeson.decode "{\"display\":null,\"keyboard_macros\":null}" :: Maybe UserPreferencesPayload)
                 `shouldBe` Just emptyUserPreferencesPayload
 
@@ -2830,6 +2857,21 @@ spec = do
                     , "lastRepeatCount"    Aeson..= (3 :: Int)
                     , "lastRepeatUntilEnd" Aeson..= False
                     ]
+                sampleSaved :: SavedSearch
+                sampleSaved = SavedSearch
+                    { ssId                = "ss-novels"
+                    , ssName              = "執筆中の小説"
+                    , ssQuery             = "第一章 -没"
+                    , ssTags              = ["novel", "active"]
+                    , ssTagMode           = TagModeAnd
+                    , ssUntagged          = False
+                    , ssFolder            = Just "novels/arc1"
+                    , ssUnfoldered        = False
+                    , ssIncludeSubfolders = True
+                    , ssFormat            = Just FormatMarkdown
+                    , ssPinned            = True
+                    , ssSort              = Just SortUpdatedDesc
+                    }
                 payload :: UserPreferencesPayload
                 payload = UserPreferencesPayload
                     { display           = Just disp
@@ -2838,6 +2880,7 @@ spec = do
                     , customShortcuts   = Map.fromList [("builtin:bold", Just "Mod-Shift-KeyB"), ("builtin:italic", Nothing)]
                     , keyboardMacros    = Just macroJson
                     , writingGoals      = Map.singleton doc1 4000
+                    , savedSearches     = [sampleSaved]
                     }
                 resp :: UserPreferencesResponse
                 resp = UserPreferencesResponse
@@ -3003,6 +3046,7 @@ spec = do
                         , "lastRepeatUntilEnd" Aeson..= False
                         ]
                     , writingGoals      = Map.singleton doc1 1000
+                    , savedSearches     = []
                     }
                 serverP :: UserPreferencesPayload
                 serverP = baseP
@@ -3106,6 +3150,28 @@ spec = do
                         docIds = [did | rawId <- ["doc-q1", "doc-q2", "doc-q3"], Right did <- [mkDocumentId rawId]]
                     Map.fromList <$> listOf ((,) <$> elements docIds <*> elements [500, 1000, 4000])
 
+                genSavedSearches :: Gen [SavedSearch]
+                genSavedSearches = do
+                    sids <- Set.toAscList . Set.fromList <$> listOf (elements (["ss-1", "ss-2", "ss-3"] :: [Text]))
+                    mapM (\ sid -> do
+                        nm <- elements ["執筆中", "メモ", "ピン留め"]
+                        q  <- elements ["", "小説", "alpha -beta"]
+                        pin <- arbitrary
+                        pure SavedSearch
+                            { ssId                = sid
+                            , ssName              = nm
+                            , ssQuery             = q
+                            , ssTags              = []
+                            , ssTagMode           = TagModeAnd
+                            , ssUntagged          = False
+                            , ssFolder            = Nothing
+                            , ssUnfoldered        = False
+                            , ssIncludeSubfolders = True
+                            , ssFormat            = Nothing
+                            , ssPinned            = pin
+                            , ssSort              = Nothing
+                            }) sids
+
                 genPayload :: Gen UserPreferencesPayload
                 genPayload = UserPreferencesPayload . Just
                     <$> genDisp
@@ -3114,6 +3180,7 @@ spec = do
                     <*> genShorts
                     <*> genMacros
                     <*> genGoals
+                    <*> genSavedSearches
             in  forAll ((,,) <$> genPayload <*> genPayload <*> genPayload) $ \ (b, s, l) ->
                     let mSame = mergeUserPreferencesPayload (Just b) b b
                         mSrv  = mergeUserPreferencesPayload (Just b) s b
@@ -3124,6 +3191,7 @@ spec = do
                             && mLoc == l
                             && length mBoth.enabledExtensions <= maxEnabledExtensionsCount
                             && Map.size mBoth.writingGoals <= maxWritingGoalsCount
+                            && length mBoth.savedSearches <= maxSavedSearchesCount
                             && maybe True (\ (bd, sd, ld) -> mergeSyncedDisplaySettings (Just bd) sd bd == sd && mergeSyncedDisplaySettings (Just bd) bd ld == ld)
                                 ((,,) <$> b.display <*> s.display <*> l.display)
 
@@ -3235,3 +3303,130 @@ spec = do
                 let parsed :: ParsedSearchQuery
                     parsed = parseSearchQueryText (Txt.pack rawStr)
                 in  length parsed.includeTerms + length parsed.excludeTerms <= maxSearchTerms
+
+    describe "M65 Phase 2: Search snippets, highlight segmentation, and SavedSearch validation/merge" $ do
+        it "computes SearchMatchInfo with 1-based firstHitLine, ellipsis context, ASCII case preservation, meta-only fallback, and 999 cap" $ do
+            fp <- either (fail . show) pure (mkFolderPath "novel/arc1")
+            ts <- either (fail . show) pure (mkTagSetFromTexts ["AlphaTag"])
+
+            -- Pure exclusion / empty query yields Nothing
+            computeSearchMatchInfo (parseSearchQueryText "") "Title" "Body" Nothing emptyTagSet `shouldBe` Nothing
+            computeSearchMatchInfo (parseSearchQueryText "-draft") "Title" "Body" Nothing emptyTagSet `shouldBe` Nothing
+
+            -- Body hit on line 3 with CRLF normalization and original ASCII casing preserved in snippet
+            let longPrefix :: Text
+                longPrefix = Txt.replicate 55 "あ"
+                longSuffix :: Text
+                longSuffix = Txt.replicate 95 "い"
+                bodyTxt :: Text
+                bodyTxt = "line1\r\nline2\r\n" <> longPrefix <> "AlphaWord" <> longSuffix <> "\nAlphaWord again"
+                q :: ParsedSearchQuery
+                q = parseSearchQueryText "alphaword"
+            case computeSearchMatchInfo q "My AlphaWord Note" bodyTxt (Just fp) ts of
+                Nothing -> expectationFailure "Expected SearchMatchInfo"
+                Just info -> do
+                    info.firstHitLine `shouldBe` Just 3
+                    info.matchCount `shouldBe` 3 -- 1 in title + 2 in body
+                    info.snippet `shouldSatisfy` Txt.isPrefixOf "…"
+                    info.snippet `shouldSatisfy` Txt.isSuffixOf "…"
+                    info.snippet `shouldSatisfy` Txt.isInfixOf "AlphaWord"
+
+            -- Metadata-only match has firstHitLine = Nothing and empty snippet
+            case computeSearchMatchInfo (parseSearchQueryText "alphatag") "Title" "no hit in body" (Just fp) ts of
+                Nothing -> expectationFailure "Expected metadata-only SearchMatchInfo"
+                Just info -> do
+                    info.firstHitLine `shouldBe` Nothing
+                    info.snippet `shouldBe` ""
+                    info.matchCount `shouldBe` 1
+
+            -- Match count caps at maxSearchMatchCountCap (999)
+            let manyBody :: Text
+                manyBody = Txt.unwords (replicate 1200 "hit")
+            case computeSearchMatchInfo (parseSearchQueryText "hit") "t" manyBody Nothing emptyTagSet of
+                Nothing   -> expectationFailure "Expected capped SearchMatchInfo"
+                Just info -> info.matchCount `shouldBe` maxSearchMatchCountCap
+
+        it "segments highlight spans without losing or reordering text" $ do
+            let q :: ParsedSearchQuery
+                q = parseSearchQueryText "alpha 小説"
+            splitSnippetHighlights q "Hello ALPHA and 小説世界!"
+                `shouldBe`
+                    [ (False, "Hello ")
+                    , (True,  "ALPHA")
+                    , (False, " and ")
+                    , (True,  "小説")
+                    , (False, "世界!")
+                    ]
+            splitSnippetHighlights (parseSearchQueryText "-onlyexclude") "plain text"
+                `shouldBe` [(False, "plain text")]
+
+        it "preserves original text across splitSnippetHighlights segments (QuickCheck)" $
+            property $ \ (qRaw :: String) (tRaw :: String) ->
+                let qParsed :: ParsedSearchQuery
+                    qParsed = parseSearchQueryText (Txt.pack qRaw)
+                    txt :: Text
+                    txt = Txt.pack tRaw
+                    segs :: [(Bool, Text)]
+                    segs = splitSnippetHighlights qParsed txt
+                in  Txt.concat (map snd segs) == txt
+                        && not (any (Txt.null . snd) segs)
+
+        it "validates, normalizes, and 3-way merges SavedSearch entries in UserPreferencesPayload" $ do
+            let mkSS :: Text -> Text -> SavedSearch
+                mkSS sid nm = SavedSearch
+                    { ssId                = sid
+                    , ssName              = nm
+                    , ssQuery             = "  小説  "
+                    , ssTags              = ["tag1", "tag1"]
+                    , ssTagMode           = TagModeOr
+                    , ssUntagged          = False
+                    , ssFolder            = Just "novel/ch1"
+                    , ssUnfoldered        = False
+                    , ssIncludeSubfolders = True
+                    , ssFormat            = Just FormatMarkdown
+                    , ssPinned            = True
+                    , ssSort              = Just SortTitleAsc
+                    }
+            -- Normalization trims name/query and deduplicates tags
+            case validateUserPreferencesPayload (emptyUserPreferencesPayload { savedSearches = [mkSS "ss-1" "  お気に入り  "] }) of
+                Left err -> fail ("Expected valid saved search, got: " <> show err)
+                Right (norm, _, _) ->
+                    case norm.savedSearches of
+                        [ss] -> do
+                            ss.ssId `shouldBe` "ss-1"
+                            ss.ssName `shouldBe` "お気に入り"
+                            ss.ssQuery `shouldBe` "小説"
+                            ss.ssTags `shouldBe` ["tag1"]
+                        other -> expectationFailure ("Expected 1 saved search, got: " <> show other)
+
+            -- Reject whitespace in ID, empty name, duplicate IDs, > maxSavedSearchesCount, invalid folder path;
+            -- normalize unfoldered=True -> folder=Nothing and untagged=True -> tags=[]
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { savedSearches = [mkSS " ss-1 " "A"] })
+                `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { savedSearches = [mkSS "ss-1" "   "] })
+                `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { savedSearches = [mkSS "ss-dup" "A", mkSS "ss-dup" "B"] })
+                `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { savedSearches = [mkSS (Txt.pack ("ss-" <> show i)) (Txt.pack ("N" <> show i)) | i <- [1 .. maxSavedSearchesCount + 1]] })
+                `shouldSatisfy` isLeft
+            validateUserPreferencesPayload (emptyUserPreferencesPayload { savedSearches = [(mkSS "ss-bad" "Bad") { ssFolder = Just "../escape" }] })
+                `shouldSatisfy` isLeft
+            case validateUserPreferencesPayload (emptyUserPreferencesPayload { savedSearches = [(mkSS "ss-norm" "Norm") { ssUnfoldered = True, ssUntagged = True }] }) of
+                Left err -> fail ("Expected normalized saved search, got: " <> show err)
+                Right (norm, _, _) ->
+                    case norm.savedSearches of
+                        [ss] -> do
+                            ss.ssFolder `shouldBe` Nothing
+                            ss.ssTags `shouldBe` []
+                        other -> expectationFailure ("Expected 1 normalized saved search, got: " <> show other)
+
+            -- 3-way merge: concurrent add + delete preserves both edits
+            let ssCommon = mkSS "ss-common" "共通"
+                ssDelSrv = mkSS "ss-del-srv" "サーバ削除"
+                ssAddSrv = mkSS "ss-add-srv" "サーバ追加"
+                ssAddLoc = mkSS "ss-add-loc" "ローカル追加"
+                baseP = emptyUserPreferencesPayload { savedSearches = [ssCommon, ssDelSrv] }
+                srvP  = emptyUserPreferencesPayload { savedSearches = [ssCommon, ssAddSrv] }
+                locP  = emptyUserPreferencesPayload { savedSearches = [ssCommon, ssDelSrv, ssAddLoc] }
+                merged = mergeUserPreferencesPayload (Just baseP) srvP locP
+            map (.ssId) merged.savedSearches `shouldBe` ["ss-common", "ss-add-loc", "ss-add-srv"]

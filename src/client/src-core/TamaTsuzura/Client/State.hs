@@ -44,6 +44,10 @@ module TamaTsuzura.Client.State
     , filterStateToOfflineFilter
     , selectedFolderPath
     , filterStateToFolderFilter
+    , filterStateToSavedSearch
+    , applySavedSearchToFilterState
+    , doesFilterMatchSavedSearch
+    , PendingSearchJump(..)
     , EditorDraft(..)
     , emptyEditorDraft
     , DraftReconcileResult(..)
@@ -89,8 +93,10 @@ module TamaTsuzura.Client.State
     , initialClientStateWithBase
     ) where
 
+import qualified Data.Char                       as Char
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
+import           Data.Maybe                      (fromMaybe)
 import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
@@ -215,6 +221,8 @@ import           TamaTsuzura.Common.Document
     , TagSet
     , defaultDocumentFormat
     , emptyDocumentBody
+    , mkFolderPath
+    , mkTag
     , mkTagSet
     )
 import           TamaTsuzura.Common.InlineDiff   (DiffDisplayMode(..))
@@ -224,17 +232,24 @@ import           TamaTsuzura.Common.Merge
     )
 import           TamaTsuzura.Common.Preferences
     ( CursorPositionsResponse(..)
+    , SavedSearch(..)
     , SyncedDisplaySettings
     , UserPreferencesPayload(..)
     , UserPreferencesResponse(..)
+    , maxSavedSearchIdLength
+    , maxSavedSearchNameLength
     )
 import           TamaTsuzura.Common.Revision
     ( RevisionCompareResponse(..)
     , RevisionDetail(..)
     , RevisionSummary(..)
     )
+import           TamaTsuzura.Common.Search       (SearchMatchInfo)
+import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( ValidationError
+    , maxSearchQueryLength
+    , maxTagsPerDocument
     )
 import           TamaTsuzura.ExtensionApi
     ( CommandId
@@ -795,6 +810,100 @@ selectedFolderPath flt = selectedFolderPathFromSelection flt.folderSelection
 -- | 'FilterState' から API / オフラインフィルタ共通の 'FolderFilter' を構築する。
 filterStateToFolderFilter :: FilterState -> FolderFilter
 filterStateToFolderFilter flt = folderSelectionToFilter flt.folderSelection flt.includeSubfolders
+
+-- | 現在の 'FilterState' から保存済み検索 ('SavedSearch') スナップショットを構築する。
+filterStateToSavedSearch :: Text -> Text -> FilterState -> SavedSearch
+filterStateToSavedSearch sid sname flt =
+    let (mFolderTxt, isUnfoldered) = case flt.folderSelection of
+            FolderSelectAll       -> (Nothing, False)
+            FolderSelectRoot      -> (Nothing, True)
+            FolderSelectPath fp   -> (Just (toText fp), False)
+        savedSort :: Maybe DocumentSortOrder
+        savedSort
+            | flt.sortOrder == defaultDocumentSortOrder = Nothing
+            | flt.sortOrder == SortDeletedDesc || flt.sortOrder == SortDeletedAsc = Nothing
+            | otherwise = Just flt.sortOrder
+
+        sanitizeControl :: Text -> Text
+        sanitizeControl = Txt.strip . Txt.filter (not . Char.isControl)
+    in  SavedSearch
+            { ssId                = Txt.take maxSavedSearchIdLength (sanitizeControl sid)
+            , ssName              = Txt.take maxSavedSearchNameLength (sanitizeControl sname)
+            , ssQuery             = Txt.take maxSearchQueryLength (sanitizeControl flt.searchInput)
+            , ssTags              = if flt.untaggedOnly then [] else take maxTagsPerDocument (map toText flt.selectedTags)
+            , ssTagMode           = flt.tagFilterMode
+            , ssUntagged          = flt.untaggedOnly
+            , ssFolder            = mFolderTxt
+            , ssUnfoldered        = isUnfoldered
+            , ssIncludeSubfolders = flt.includeSubfolders
+            , ssFormat            = flt.selectedFormat
+            , ssPinned            = flt.onlyPinned
+            , ssSort              = savedSort
+            }
+
+-- | 保存済み検索 ('SavedSearch') を現在の 'FilterState' へ適用する。
+-- タブ状態 ('status') は維持し、ゴミ箱以外では削除日時ソートを既定ソートへ丸める。
+applySavedSearchToFilterState :: SavedSearch -> FilterState -> FilterState
+applySavedSearchToFilterState ss curFlt =
+    let parsedTags :: [Tag]
+        parsedTags =
+            if ss.ssUntagged
+                then []
+                else [ tg | rawT <- ss.ssTags, Right tg <- [mkTag rawT] ]
+
+        parsedFolderSel :: FolderSelection
+        parsedFolderSel
+            | ss.ssUnfoldered = FolderSelectRoot
+            | otherwise = case ss.ssFolder of
+                Just rawFp | Right fp <- mkFolderPath rawFp -> FolderSelectPath fp
+                _                                           -> FolderSelectAll
+
+        rawNextSort :: DocumentSortOrder
+        rawNextSort = fromMaybe defaultDocumentSortOrder ss.ssSort
+
+        nextSort :: DocumentSortOrder
+        nextSort = case (curFlt.status, rawNextSort) of
+            (StatusTrashed, ord) -> ord
+            (_, SortDeletedDesc) -> defaultDocumentSortOrder
+            (_, SortDeletedAsc)  -> defaultDocumentSortOrder
+            (_, ord)             -> ord
+    in  FilterState
+            { status            = curFlt.status
+            , searchInput       = ss.ssQuery
+            , selectedTags      = parsedTags
+            , tagFilterMode     = ss.ssTagMode
+            , untaggedOnly      = ss.ssUntagged
+            , selectedFormat    = ss.ssFormat
+            , onlyPinned        = ss.ssPinned
+            , folderSelection   = parsedFolderSel
+            , includeSubfolders = ss.ssIncludeSubfolders
+            , sortOrder         = nextSort
+            }
+
+-- | 現在の 'FilterState' が指定した 'SavedSearch' の条件と一致しているか判定する（アクティブチップ強調用）。
+doesFilterMatchSavedSearch :: FilterState -> SavedSearch -> Bool
+doesFilterMatchSavedSearch flt ss =
+    let applied :: FilterState
+        applied = applySavedSearchToFilterState ss flt
+    in  Txt.strip flt.searchInput == Txt.strip applied.searchInput
+            && Set.fromList flt.selectedTags == Set.fromList applied.selectedTags
+            && (length flt.selectedTags < 2 || flt.tagFilterMode == applied.tagFilterMode)
+            && flt.untaggedOnly == applied.untaggedOnly
+            && flt.selectedFormat == applied.selectedFormat
+            && flt.onlyPinned == applied.onlyPinned
+            && flt.folderSelection == applied.folderSelection
+            && (case flt.folderSelection of FolderSelectPath{} -> flt.includeSubfolders == applied.includeSubfolders; _ -> True)
+            && flt.sortOrder == applied.sortOrder
+
+-- | 検索結果クリックで文書を開いた際にエディタ内検索連携＆先頭ヒット行ジャンプを適用する保留コンテキスト。
+data PendingSearchJump = PendingSearchJump
+    { psjDocId      :: !DocumentId
+      -- ^ 対象文書 ID
+    , psjSearchTerm :: !Text
+      -- ^ エディタ内検索へ自動投入する先頭肯定語
+    , psjTargetLine :: !(Maybe Int)
+      -- ^ 本文内の先頭一致行番号 (1 始まり、未確定時は文書オープン後に本文から再算出)
+    } deriving (Eq)
 
 -- | エディタで現在編集中の未確定ドラフト状態。
 -- タイトル・フォルダ・タグは入力途中の未完成文字列を壊さずに保持するため生 'Text' とし、
@@ -1796,6 +1905,16 @@ data ClientState = ClientState
       -- ^ 差分表示の希望レイアウトモード (Unified / Side-by-Side。狭幅・コンパクト時は実効 Unified へフォールバック)
     , diffBeforeSave               :: !DiffBeforeSaveState
       -- ^ 保存前差分確認モーダルの状態
+    , listSearchMatches            :: !(Map DocumentId SearchMatchInfo)
+      -- ^ サイドバー検索クエリ (@q@) 指定時の文書別本文一致スニペット・一致件数・先頭ヒット行マップ
+    , pendingSearchJump            :: !(Maybe PendingSearchJump)
+      -- ^ 検索結果クリック経由で文書を開いた際のエディタ内検索自動連携・先頭一致行ジャンプ保留状態
+    , savedSearches                :: ![SavedSearch]
+      -- ^ 保存済み検索（スマートビュー）一覧 (M54 同期＋IndexedDB 永続化対象)
+    , savedSearchFormOpen          :: !Bool
+      -- ^ サイドバー詳細フィルタ内の保存済み検索作成入力欄が開いているか
+    , savedSearchNameInput         :: !Text
+      -- ^ 保存済み検索の名前入力欄の現在値
     } deriving (Eq)
 
 -- | 拡張一覧のメタデータ・コマンド情報を取り込んで初期クライアント状態を構築する。
@@ -1991,6 +2110,11 @@ initialClientStateWithBase initBasePath exts =
             , backupZip                    = initialBackupZipModalState
             , diffViewMode                 = DiffModeUnified
             , diffBeforeSave               = initialDiffBeforeSaveState
+            , listSearchMatches            = Map.empty
+            , pendingSearchJump            = Nothing
+            , savedSearches                = []
+            , savedSearchFormOpen          = False
+            , savedSearchNameInput         = ""
             }
   where
     toCatalogEntry :: Extension -> ExtensionCatalogEntry
@@ -2028,6 +2152,7 @@ deriving instance Show AuthState
 deriving instance Show MobilePane
 deriving instance Show PendingNavigation
 deriving instance Show FilterState
+deriving instance Show PendingSearchJump
 deriving instance Show EditorDraft
 deriving instance Show DraftReconcileResult
 deriving instance Show SearchPanelState

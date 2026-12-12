@@ -43,6 +43,10 @@ module TamaTsuzura.Client.App
     , filterStateToOfflineFilter
     , selectedFolderPath
     , filterStateToFolderFilter
+    , filterStateToSavedSearch
+    , applySavedSearchToFilterState
+    , doesFilterMatchSavedSearch
+    , PendingSearchJump(..)
     , EditorDraft(..)
     , emptyEditorDraft
     , draftFromDocument
@@ -305,6 +309,10 @@ import           TamaTsuzura.Client.State
     , filterStateToOfflineFilter
     , selectedFolderPath
     , filterStateToFolderFilter
+    , filterStateToSavedSearch
+    , applySavedSearchToFilterState
+    , doesFilterMatchSavedSearch
+    , PendingSearchJump(..)
     , EditorDraft(..)
     , emptyEditorDraft
     , DraftReconcileResult(..)
@@ -407,6 +415,7 @@ import           TamaTsuzura.Client.State.Helpers
     , currentDocWritingGoal
     , syncWritingStatsCache
     , syncPreviewCache
+    , syncPreviewSearchStatus
     , canToggleZenMode
     , isEditorPaneVisible
     , isEditorEditableForMacro
@@ -450,7 +459,7 @@ updateClient env action = do
                 modify $ \ s ->
                     let nextGoalTxt :: Text
                         nextGoalTxt = maybe "" (Txt.pack . show) (currentDocWritingGoal s)
-                    in  s
+                    in  syncPreviewSearchStatus Nothing s
                             { previewRenderLimit      = defaultPreviewRenderLimit
                             , previewDebounceSeq      = s.previewDebounceSeq + 1
                             , writingStatsDebounceSeq = s.writingStatsDebounceSeq + 1
@@ -499,7 +508,7 @@ updateClient env action = do
                             env.delayMs splitPreviewDebounceMs
                             pure (FlushSplitPreview nextSeq)
                 _ ->
-                    when (mayAffectPreview action) (modify syncPreviewCache)
+                    when (mayAffectPreview action) (modify (syncPreviewSearchStatus Nothing . syncPreviewCache))
             case action of
                 EditorEventReceived EvtBodyChanged{}
                     | not stAfter.statsPopoverOpen
@@ -789,6 +798,16 @@ updateClientCore env action = case action of
         UpdateDocs.handleToggleIncludeSubfolders env a1
     ClearFilters ->
         UpdateDocs.handleClearFilters env
+    ToggleSavedSearchForm ->
+        UpdateDocs.handleToggleSavedSearchForm
+    UpdateSavedSearchName a1 ->
+        UpdateDocs.handleUpdateSavedSearchName a1
+    SaveCurrentSearch ->
+        UpdateDocs.handleSaveCurrentSearch env
+    ApplySavedSearch a1 ->
+        UpdateDocs.handleApplySavedSearch env a1
+    DeleteSavedSearch a1 ->
+        UpdateDocs.handleDeleteSavedSearch env a1
     TogglePinDocument a1 ->
         UpdateDocs.handleTogglePinDocument env a1
     DocumentPinToggled a1 a2 a3 a4 ->
@@ -807,6 +826,8 @@ updateClientCore env action = case action of
         UpdateDocs.handleLocalDocumentDuplicated env a1 a2 a3
     RequestOpenDocument a1 ->
         UpdateDocs.handleRequestOpenDocument env a1
+    RequestOpenSearchResult a1 ->
+        UpdateDocs.handleRequestOpenSearchResult env a1
     DocumentLoaded a1 a2 a3 ->
         UpdateDocs.handleDocumentLoaded env a1 a2 a3
     SelectedDocumentRefreshed a1 a2 a3 a4 ->

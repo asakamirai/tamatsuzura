@@ -983,25 +983,140 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   // Stream through IndexedDB cached_docs metadata (and cached_doc_bodies only for docs whose
-  // match/exclusion outcome cannot be determined from metadata alone) scoped to ownerId via
-  // IDBKeyRange so offline multi-term AND + -term exclusion search matches online semantics
-  // beyond the 8-doc in-memory LRU limit without loading all bodies into 32-bit Wasm memory.
+  // match/exclusion outcome cannot be determined from metadata alone or that matched positive terms
+  // and need body snippets) scoped to ownerId via IDBKeyRange so offline multi-term AND + -term
+  // exclusion search and snippets match online semantics beyond the 8-doc in-memory LRU limit
+  // without loading all bodies into 32-bit Wasm memory.
   async searchCachedDocumentIds(ownerId, rawQuery) {
     const parsed = parseSearchQueryJs(rawQuery);
     const hasInclude = parsed.includeTerms.length > 0;
     const hasExclude = parsed.excludeTerms.length > 0;
     if ((!hasInclude && !hasExclude) || typeof ownerId !== "string" || ownerId.length === 0) {
-      return JSON.stringify({ ok: true, items: [] });
+      return JSON.stringify({ ok: true, items: [], snippets: {} });
     }
+    const MAX_MATCH_COUNT = 999;
+    const SNIPPET_BEFORE = 40;
+    const SNIPPET_AFTER = 80;
+    const countOccurrences = (cap, needle, haystack) => {
+      if (!needle || cap <= 0) {
+        return { count: 0, firstIdx: -1 };
+      }
+      let count = 0;
+      let firstIdx = -1;
+      let pos = 0;
+      while (count < cap) {
+        const idx = haystack.indexOf(needle, pos);
+        if (idx === -1) {
+          break;
+        }
+        if (firstIdx === -1) {
+          firstIdx = idx;
+        }
+        count += 1;
+        pos = idx + needle.length;
+      }
+      return { count, firstIdx };
+    };
+    const countNewlinesBefore = (txt, endOffset) => {
+      let n = 0;
+      for (let i = 0; i < endOffset; i += 1) {
+        if (txt.charCodeAt(i) === 10) {
+          n += 1;
+        }
+      }
+      return n;
+    };
+    const stepBackwardCodePoints = (txt, offset, maxChars) => {
+      let idx = offset;
+      let count = 0;
+      while (idx > 0 && count < maxChars) {
+        idx -= 1;
+        const code = txt.charCodeAt(idx);
+        if (code >= 0xdc00 && code <= 0xdfff && idx > 0) {
+          const prev = txt.charCodeAt(idx - 1);
+          if (prev >= 0xd800 && prev <= 0xdbff) {
+            idx -= 1;
+          }
+        }
+        count += 1;
+      }
+      return idx;
+    };
+    const stepForwardCodePoints = (txt, offset, maxChars) => {
+      let idx = offset;
+      let count = 0;
+      const len = txt.length;
+      while (idx < len && count < maxChars) {
+        const code = txt.charCodeAt(idx);
+        idx += 1;
+        if (code >= 0xd800 && code <= 0xdbff && idx < len) {
+          const next = txt.charCodeAt(idx);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            idx += 1;
+          }
+        }
+        count += 1;
+      }
+      return idx;
+    };
+    const buildMatchInfo = (meta, rawBody) => {
+      if (!hasInclude) {
+        return null;
+      }
+      const lfBody = (typeof rawBody === "string" ? rawBody : "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      const normBody = asciiToLower(lfBody);
+      let bodyHits = 0;
+      let earliestBodyIdx = -1;
+      for (const term of parsed.includeTerms) {
+        const rem = Math.max(1, MAX_MATCH_COUNT - bodyHits);
+        const res = countOccurrences(rem, term, normBody);
+        bodyHits = Math.min(MAX_MATCH_COUNT, bodyHits + res.count);
+        if (res.firstIdx !== -1 && (earliestBodyIdx === -1 || res.firstIdx < earliestBodyIdx)) {
+          earliestBodyIdx = res.firstIdx;
+        }
+      }
+      let totalHits = bodyHits;
+      for (const term of parsed.includeTerms) {
+        if (totalHits >= MAX_MATCH_COUNT) {
+          break;
+        }
+        const addHits = (hay) => {
+          if (totalHits >= MAX_MATCH_COUNT || !hay) {
+            return;
+          }
+          totalHits = Math.min(MAX_MATCH_COUNT, totalHits + countOccurrences(MAX_MATCH_COUNT - totalHits, term, hay).count);
+        };
+        addHits(meta.title);
+        addHits(meta.folder);
+        for (const tg of meta.tags) {
+          addHits(tg);
+        }
+      }
+      if (totalHits <= 0) {
+        return null;
+      }
+      if (earliestBodyIdx === -1) {
+        return { snippet: "", match_count: totalHits };
+      }
+      const firstHitLine = 1 + countNewlinesBefore(lfBody, earliestBodyIdx);
+      const winStart = stepBackwardCodePoints(lfBody, earliestBodyIdx, SNIPPET_BEFORE);
+      const winEnd = stepForwardCodePoints(lfBody, earliestBodyIdx, SNIPPET_AFTER);
+      const collapsed = lfBody.slice(winStart, winEnd).trim().replace(/\s+/g, " ");
+      const snippet = collapsed
+        ? `${winStart > 0 ? "…" : ""}${collapsed}${winEnd < lfBody.length ? "…" : ""}`
+        : "";
+      return { snippet, match_count: totalHits, first_hit_line: firstHitLine };
+    };
     try {
       const db = await openTamatsuzuraDb();
       const range = ownerDocKeyRange(ownerId);
-      const matchedIds = await new Promise((resolve, reject) => {
+      const { matchedIds, snippets } = await new Promise((resolve, reject) => {
         const tx = db.transaction([CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE], "readonly");
         const metaStore = tx.objectStore(CACHED_DOCS_STORE);
         const bodyStore = tx.objectStore(CACHED_DOC_BODIES_STORE);
         const matched = new Set();
-        // docId -> missing includeTerms that must appear in body (when empty, only excludeTerms need checking)
+        const snippetMap = {};
+        // docId -> { missingIncludes, meta, alreadyMatched }
         const pendingBodyChecks = new Map();
         tx.onerror = () =>
           reject(tx.error || new Error("IndexedDB transaction failed (cached_docs search)"));
@@ -1012,7 +1127,7 @@ class TamaTsuzuraOfflineStoreBridge {
           const cursor = metaCursorReq.result;
           if (!cursor) {
             if (pendingBodyChecks.size === 0) {
-              resolve(Array.from(matched));
+              resolve({ matchedIds: Array.from(matched), snippets: snippetMap });
               return;
             }
             const seenBodyDocIds = new Set();
@@ -1023,12 +1138,16 @@ class TamaTsuzuraOfflineStoreBridge {
               if (!bodyCursor) {
                 // Any pending doc with no body row in cached_doc_bodies behaves as empty body "":
                 // matches iff no include terms were missing (exclude terms cannot match "").
-                for (const [docId, missingIncludes] of pendingBodyChecks.entries()) {
-                  if (!seenBodyDocIds.has(docId) && missingIncludes.length === 0) {
+                for (const [docId, entry] of pendingBodyChecks.entries()) {
+                  if (!seenBodyDocIds.has(docId) && (entry.alreadyMatched || entry.missingIncludes.length === 0)) {
                     matched.add(docId);
+                    const info = buildMatchInfo(entry.meta, "");
+                    if (info) {
+                      snippetMap[docId] = info;
+                    }
                   }
                 }
-                resolve(Array.from(matched));
+                resolve({ matchedIds: Array.from(matched), snippets: snippetMap });
                 return;
               }
               const bodyRec = bodyCursor.value;
@@ -1039,11 +1158,19 @@ class TamaTsuzuraOfflineStoreBridge {
                 pendingBodyChecks.has(bodyRec.docId)
               ) {
                 seenBodyDocIds.add(bodyRec.docId);
-                const missingIncludes = pendingBodyChecks.get(bodyRec.docId);
-                const normBody = asciiToLower(typeof bodyRec.body === "string" ? bodyRec.body : "");
+                const entry = pendingBodyChecks.get(bodyRec.docId);
+                const rawBody = typeof bodyRec.body === "string" ? bodyRec.body : "";
+                const normBody = asciiToLower(rawBody);
                 const excludedByBody = parsed.excludeTerms.some((term) => normBody.includes(term));
-                if (!excludedByBody && missingIncludes.every((term) => normBody.includes(term))) {
+                if (
+                  !excludedByBody &&
+                  (entry.alreadyMatched || entry.missingIncludes.every((term) => normBody.includes(term)))
+                ) {
                   matched.add(bodyRec.docId);
+                  const info = buildMatchInfo(entry.meta, rawBody);
+                  if (info) {
+                    snippetMap[bodyRec.docId] = info;
+                  }
                 }
               }
               bodyCursor.continue();
@@ -1065,6 +1192,7 @@ class TamaTsuzuraOfflineStoreBridge {
             const tags = Array.isArray(doc.tags)
               ? doc.tags.filter((t) => typeof t === "string").map(asciiToLower)
               : [];
+            const metaInfo = { title, folder, tags };
             const excludedByMeta = parsed.excludeTerms.some((term) =>
               termMatchesMeta(term, title, folder, tags)
             );
@@ -1073,7 +1201,8 @@ class TamaTsuzuraOfflineStoreBridge {
                 (term) => !termMatchesMeta(term, title, folder, tags)
               );
               if (item.document && typeof item.document.body === "string") {
-                const inlineBody = asciiToLower(item.document.body);
+                const rawInline = item.document.body;
+                const inlineBody = asciiToLower(rawInline);
                 const excludedByInline = parsed.excludeTerms.some((term) =>
                   inlineBody.includes(term)
                 );
@@ -1082,12 +1211,27 @@ class TamaTsuzuraOfflineStoreBridge {
                   missingIncludes.every((term) => inlineBody.includes(term))
                 ) {
                   matched.add(item.docId);
+                  const info = buildMatchInfo(metaInfo, rawInline);
+                  if (info) {
+                    snippetMap[item.docId] = info;
+                  }
                 }
               } else if (missingIncludes.length === 0 && !hasExclude) {
-                // No exclusions to check against body and every include term already matched metadata.
+                // Every include term already matched metadata; fetch body lazily only when positive terms exist for snippets.
                 matched.add(item.docId);
+                if (hasInclude) {
+                  pendingBodyChecks.set(item.docId, {
+                    missingIncludes: [],
+                    meta: metaInfo,
+                    alreadyMatched: true,
+                  });
+                }
               } else {
-                pendingBodyChecks.set(item.docId, missingIncludes);
+                pendingBodyChecks.set(item.docId, {
+                  missingIncludes,
+                  meta: metaInfo,
+                  alreadyMatched: false,
+                });
               }
             }
           }
@@ -1096,7 +1240,7 @@ class TamaTsuzuraOfflineStoreBridge {
         metaCursorReq.onerror = () =>
           reject(metaCursorReq.error || new Error("IndexedDB cursor search failed (cached_docs)"));
       });
-      return JSON.stringify({ ok: true, items: matchedIds });
+      return JSON.stringify({ ok: true, items: matchedIds, snippets });
     } catch (err) {
       const msg = err && err.message ? String(err.message) : String(err);
       return JSON.stringify({ ok: false, error: msg });

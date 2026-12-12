@@ -137,8 +137,10 @@ import           TamaTsuzura.Client.App
     , ShortcutEditorOp(..)
     , ShortcutEditorState(..)
     , MacroUiState(..)
+    , PendingSearchJump(..)
     , StatusNotice(..)
     , TagSuggestionItem(..)
+    , doesFilterMatchSavedSearch
     , emptyShortcutEditorState
     , applyAuthSessionChecked
     , applyAuthSubmitted
@@ -415,6 +417,7 @@ import           TamaTsuzura.Client.OfflineSync
     , LayoutDensity(..)
     , MobileToolbarPosition(..)
     , NetworkStatus(..)
+    , OfflineBodySearchResult(..)
     , OfflineDocumentFilter(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
@@ -441,6 +444,7 @@ import           TamaTsuzura.Client.OfflineSync
     , decodeDisplaySettingsJson
     , decodeDocumentCursorPositionListJson
     , decodeDocumentViewModeListJson
+    , decodeOfflineBodySearchJson
     , decodePendingSyncSaveListJson
     , decodeStoreWriteJson
     , decodeSyncConflictListJson
@@ -554,11 +558,15 @@ import           TamaTsuzura.Client.Markdown
     , MarkdownBlock(..)
     , MarkdownInline(..)
     , OutlineHeading(..)
+    , PreviewSearchResult(..)
+    , PreviewSearchSpec(..)
     , TableAlign(..)
     , activeOutlineHeadingIndex
     , escapeHtmlText
+    , evaluatePreviewSearch
     , extractOutlineHeadings
     , extractOutlineHeadingsFast
+    , firstPreviewMatchForLine
     , hasHeadingAnchorInBlocks
     , inlinesPlainText
     , mkSafeUrl
@@ -569,6 +577,7 @@ import           TamaTsuzura.Client.Markdown
     , renderLocatedMarkdownBlocks
     , renderLocatedMarkdownBlocksWithCodeCopy
     , renderLocatedMarkdownBlocksWithOptions
+    , renderLocatedMarkdownBlocksWithSearch
     , renderBlocksAsNovelPlainText
     , renderMarkdownBlocksWithCodeCopy
     , renderMarkdownView
@@ -684,6 +693,7 @@ import           TamaTsuzura.Common.Api
     , emptyFolderListResponse
     , emptySystemVersionInfo
     , healthOk
+    , mkDocumentListResponse
     , mkListLimit
     , mkListOffset
     , mkSearchQuery
@@ -749,6 +759,7 @@ import           TamaTsuzura.Common.Revision
     , toRevisionSummary
     )
 import           TamaTsuzura.Common.Ruby              (BoutenConvertMode(..), RubyStyle(..))
+import           TamaTsuzura.Common.Search            (SearchMatchInfo(..))
 import           TamaTsuzura.Common.Text              (ToText(..), stripInlineMarkdownForSlug)
 import           TamaTsuzura.Common.Validation        (ValidationError(..), maxDocumentBodyBytes, maxDocumentTitleLength, maxTagsPerDocument)
 import           TamaTsuzura.ExtensionApi             (CommandId(..), CommandName(..), Extension(..), ExtensionCategory(..), ExtensionCommand(..), ExtensionContext(..), ExtensionError(..), ExtensionId(..), ExtensionMetadata(..), ExtensionName(..), ExtensionResult(..), TextSelection(..), defaultExtensionVersion, validateExtensionRegistry)
@@ -1088,8 +1099,9 @@ spec = do
 
                 sampleList :: DocumentListResponse
                 sampleList = DocumentListResponse
-                    { documents = [sampleSummary]
-                    , total     = 1
+                    { documents     = [sampleSummary]
+                    , total         = 1
+                    , searchMatches = Map.empty
                     }
 
                 sampleTags :: TagListResponse
@@ -1408,10 +1420,10 @@ spec = do
                     }
 
                 afterStale :: ClientState
-                afterStale = applyDocumentsResult jaMessages 2 (Right (DocumentListResponse [toDocumentSummary docOld] 1)) s0
+                afterStale = applyDocumentsResult jaMessages 2 (Right (mkDocumentListResponse [toDocumentSummary docOld] 1)) s0
 
                 afterFresh :: ClientState
-                afterFresh = applyDocumentsResult jaMessages 3 (Right (DocumentListResponse [toDocumentSummary docNew] 1)) afterStale
+                afterFresh = applyDocumentsResult jaMessages 3 (Right (mkDocumentListResponse [toDocumentSummary docNew] 1)) afterStale
             afterStale.documentSummaries `shouldBe` []
             afterStale.isLoadingDocuments `shouldBe` True
             afterFresh.documentSummaries `shouldBe` [toDocumentSummary docNew]
@@ -1483,8 +1495,9 @@ spec = do
 
                 listRes :: DocumentListResponse
                 listRes = DocumentListResponse
-                    { documents = []
-                    , total     = 0
+                    { documents     = []
+                    , total         = 0
+                    , searchMatches = Map.empty
                     }
 
                 s2 :: ClientState
@@ -1516,7 +1529,7 @@ spec = do
 
                 -- Concurrent DocumentsLoaded (Right) arriving after HealthChecked (Left) must not clear lastError
                 afterListOk :: ClientState
-                afterListOk = applyDocumentsResult jaMessages 0 (Right (DocumentListResponse [] 0)) afterHealthErr
+                afterListOk = applyDocumentsResult jaMessages 0 (Right (mkDocumentListResponse [] 0)) afterHealthErr
 
                 afterDismiss :: ClientState
                 afterDismiss = dismissError afterListOk
@@ -1540,7 +1553,7 @@ spec = do
             docA <- mkSampleDocument "doc-mvu-a" "文書A"
             docB <- mkSampleDocument "doc-mvu-b" "文書B"
             authBase <- mkAuthenticatedState
-            (env, reqRef, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0)))))
+            (env, reqRef, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0)))))
             let dirtyState :: ClientState
                 dirtyState = authBase
                     { selectedDocument = Just docA
@@ -1585,7 +1598,7 @@ spec = do
                 if req.method == MethodPost && req.url == "/api/documents"
                     then pure (Right (mkHttpResponse 201 (encodeStrict doc)))
                     else if req.method == MethodGet && Txt.isPrefixOf "/api/documents" req.url
-                        then pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary doc] 1))))
+                        then pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary doc] 1))))
                         else if req.url == "/api/tags"
                             then pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                             else if req.url == "/api/folders"
@@ -2896,13 +2909,15 @@ spec = do
                     case (req.method, req.url) of
                         (MethodGet, u) | Txt.isInfixOf "status=trashed" u ->
                             pure $ Right $ mkHttpResponse 200 $ LazyBS.toStrict $ Aeson.encode DocumentListResponse
-                                { documents = [toDocumentSummary trashedDoc1]
-                                , total     = 1
+                                { documents     = [toDocumentSummary trashedDoc1]
+                                , total         = 1
+                                , searchMatches = Map.empty
                                 }
                         (MethodGet, u) | u == "/api/documents" || Txt.isPrefixOf "/api/documents?" u ->
                             pure $ Right $ mkHttpResponse 200 $ LazyBS.toStrict $ Aeson.encode DocumentListResponse
-                                { documents = [toDocumentSummary doc1, toDocumentSummary doc2]
-                                , total     = 2
+                                { documents     = [toDocumentSummary doc1, toDocumentSummary doc2]
+                                , total         = 2
+                                , searchMatches = Map.empty
                                 }
                         (MethodGet, u) | Txt.isInfixOf "/api/documents/doc-bulk-1" u ->
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode doc1))))
@@ -2948,6 +2963,7 @@ spec = do
                         , customShortcuts   = Map.empty
                         , keyboardMacros    = defaultMacroStore
                         , writingGoals      = Map.empty
+                        , savedSearches     = []
                         , syncedDisplay     = Nothing
                         , prefsVersion      = 0
                         , prefsDirty        = True
@@ -3535,7 +3551,7 @@ spec = do
                                 then pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
                                 else if req.method == MethodPost && req.url == "/api/documents"
                                     then pure (Right (mkHttpResponse 201 (encodeStrict recoveredDoc)))
-                                    else pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                                    else pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
                     )
                     (pure (Right [storedForDoc]))
                     (pure FilePickCancelled)
@@ -3673,7 +3689,7 @@ spec = do
                                 then pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                                 else if req.url == "/api/folders"
                                     then pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
-                                    else pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                                    else pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
                     )
                     (pure (Right []))
                     (pure picked)
@@ -3813,7 +3829,7 @@ spec = do
                         (MethodPost, "/api/auth/register") ->
                             pure (Right (mkHttpResponse 201 (encodeStrict aliceSession)))
                         (MethodGet, "/api/documents") ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary aliceDoc] 1))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary aliceDoc] 1))))
                         (MethodGet, "/api/tags") ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                         (MethodGet, "/api/folders") ->
@@ -3957,7 +3973,7 @@ spec = do
                         (MethodGet, "/api/documents/doc-bob-iso") ->
                             pure (Right (mkHttpResponse 200 (encodeStrict docBob)))
                         _ ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
                     )
                     (pure (Right [sdAlice, sdBob, sdLegacy]))
                     (pure FilePickCancelled)
@@ -4805,7 +4821,7 @@ spec = do
                     | req.method == MethodGet && req.url == "/api/documents/doc-ext-g1/revisions" =
                         pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse [] 0))))
                     | req.method == MethodGet && req.url == "/api/documents?status=trashed" =
-                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
                     | otherwise =
                         pure (Left "unexpected")
             (env, _, cmdRef, savedDraftsRef, _, _) <- mkFullMockClientEnv handler (pure (Right [])) (pure FilePickCancelled)
@@ -5056,7 +5072,7 @@ spec = do
                     else if req.url == "/api/health"
                         then pure (Right (mkHttpResponse 200 "{\"status\":\"ok\"}"))
                         else if req.method == MethodGet && Txt.isPrefixOf "/api/documents" req.url
-                            then pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary syncedDoc] 1))))
+                            then pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary syncedDoc] 1))))
                             else if req.url == "/api/tags"
                                 then pure (Right (mkHttpResponse 200 "{\"tags\":[]}"))
                                 else if req.url == "/api/folders"
@@ -5270,7 +5286,7 @@ spec = do
                         | otherwise -> pure (Left "offline")
                     (MethodGet, url)
                         | isOn && "/api/documents" `Txt.isPrefixOf` url ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary doc] 1))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary doc] 1))))
                         | isOn && url == "/api/tags" ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                         | isOn && url == "/api/folders" ->
@@ -5339,7 +5355,7 @@ spec = do
                         pure (Right (mkHttpResponse 201 (encodeStrict serverDocWithBody)))
                     (MethodGet, url)
                         | "/api/documents" `Txt.isPrefixOf` url ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary serverDocWithBody] 1))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary serverDocWithBody] 1))))
                         | url == "/api/tags" ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                         | url == "/api/folders" ->
@@ -5522,7 +5538,7 @@ spec = do
                     , savedAt       = sampleLaterUtcTime
                     }
             (envSyncBase, _, _, savedDraftsRef, _, _) <- mkFullMockClientEnv
-                (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0)))))
+                (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0)))))
                 (pure (Right []))
                 (pure FilePickCancelled)
             authSt <- mkAuthenticatedState
@@ -5656,7 +5672,7 @@ spec = do
                         pure (Right (mkHttpResponse 200 (encodeStrict doc2Rev2)))
                     (MethodGet, url)
                         | "/api/documents" `Txt.isPrefixOf` url ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary doc2Rev2] 1))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary doc2Rev2] 1))))
                         | url == "/api/tags" ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                         | url == "/api/folders" ->
@@ -5791,7 +5807,7 @@ spec = do
                     else if req.url == "/api/health"
                         then pure (Right (mkHttpResponse 200 "{\"status\":\"ok\"}"))
                         else if req.method == MethodGet && Txt.isPrefixOf "/api/documents" req.url
-                            then pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary rev2Doc] 1))))
+                            then pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary rev2Doc] 1))))
                             else if req.url == "/api/tags"
                                 then pure (Right (mkHttpResponse 200 "{\"tags\":[]}"))
                                 else if req.url == "/api/folders"
@@ -6048,7 +6064,7 @@ spec = do
                     (MethodGet, "/api/folders") ->
                         pure (Right (mkHttpResponse 200 "{\"folders\":[]}"))
                     _ | httpReq.method == MethodGet && Txt.isPrefixOf "/api/documents" httpReq.url ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary mergedSavedDoc] 1))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary mergedSavedDoc] 1))))
                     _ -> pure (Left ("unexpected request: " <> httpReq.url))
             let env :: ClientEnv
                 env = baseEnv
@@ -6363,7 +6379,7 @@ spec = do
                         writeIORef putBodyRef req.body
                         pure (Right (mkHttpResponse 200 (encodeStrict mergedSavedDoc)))
                     (MethodGet, url)
-                        | "/api/documents" `Txt.isPrefixOf` url -> pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                        | "/api/documents" `Txt.isPrefixOf` url -> pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
                         | url == "/api/tags"                    -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                         | url == "/api/folders"                 -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                         | otherwise                             -> pure (Left "unexpected")
@@ -6497,9 +6513,9 @@ spec = do
                 case req.url of
                     "/api/documents?offset=2" ->
                         -- Include duplicate sB to verify deduplication on append
-                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [sB, sC] 3))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [sB, sC] 3))))
                     "/api/documents?sort=title_asc" ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [sB, sA, sC] 3))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [sB, sA, sC] 3))))
                     _ -> pure (Left ("unexpected: " <> req.url))
             authBase <- mkAuthenticatedState
             let page1State :: ClientState
@@ -6544,7 +6560,7 @@ spec = do
             let staleSeq :: Int
                 staleSeq = sOffSorted.listRequestSeq - 1
             (sIgnoredStale, _) <- runUpdateStep envPg
-                (MoreDocumentsLoaded sOffSorted.authSessionSeq staleSeq 0 (Right (DocumentListResponse [sA] 1)))
+                (MoreDocumentsLoaded sOffSorted.authSessionSeq staleSeq 0 (Right (mkDocumentListResponse [sA] 1)))
                 sOffSorted
             map (.id) sIgnoredStale.documentSummaries `shouldBe` [docC.id, docA.id, docB.id]
             (sCleared, _) <- runActionQueue envPg [ClearFilters] (sOffSorted { filterState = sOffSorted.filterState { searchInput = "x" } })
@@ -7176,8 +7192,8 @@ spec = do
                     | url == "/api/documents/" <> toText doc.id ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (withDocBody (DocumentBody "サーバ確定最新版") promotedDoc))))
                     | otherwise ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
-                _ -> pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
+                _ -> pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
             let envPromo :: ClientEnv
                 envPromo = envPromoBase
                     { offlineStore = envPromoBase.offlineStore
@@ -7452,7 +7468,7 @@ spec = do
                         (MethodGet, u) | Txt.isInfixOf "/api/documents/doc-m15p3" u ->
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode serverChangedMeta))))
                         _ ->
-                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentListResponse [toDocumentSummary doc] 1)))))
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (mkDocumentListResponse [toDocumentSummary doc] 1)))))
                 )
                 (pure (Right []))
                 (pure FilePickCancelled)
@@ -7599,7 +7615,7 @@ spec = do
                     { editorViewMode = ModeSplit
                     }
             (env, _, _, _, _, _) <- mkFullMockClientEnv
-                (\ _ -> pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentListResponse [] 0))))))
+                (\ _ -> pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (mkDocumentListResponse [] 0))))))
                 (pure (Right []))
                 (pure FilePickCancelled)
 
@@ -7659,13 +7675,13 @@ spec = do
                         (MethodGet, u) | "/api/documents/doc-m16p2-b" `Txt.isInfixOf` u ->
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode docB))))
                         (MethodGet, u) | "/api/documents" `Txt.isInfixOf` u ->
-                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2)))))
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (mkDocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2)))))
                         (MethodGet, "/api/tags") ->
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (TagListResponse [])))))
                         (MethodGet, "/api/folders") ->
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode emptyFolderListResponse))))
                         _ ->
-                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentListResponse [] 0)))))
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (mkDocumentListResponse [] 0)))))
                 )
                 (pure (Right []))
                 (pure FilePickCancelled)
@@ -8191,10 +8207,10 @@ spec = do
             let envSearch :: ClientEnv
                 envSearch = env0
                     { offlineStore = env0.offlineStore
-                        { searchCachedDocumentIds = \ _ q ->
+                        { searchCachedDocumentsWithMatches = \ _ q ->
                             if Txt.isInfixOf "秘密" q
-                                then pure (Right [doc1Tagged.id])
-                                else pure (Right [])
+                                then pure (Right (OfflineBodySearchResult [doc1Tagged.id] Map.empty))
+                                else pure (Right (OfflineBodySearchResult [] Map.empty))
                         }
                     }
                 sSearchInit :: ClientState
@@ -8237,7 +8253,7 @@ spec = do
                     , pendingSaves       = Map.singleton localId localPs
                     }
                 sOnlineListed :: ClientState
-                sOnlineListed = applyDocumentsResult jaMessages 1 (Right (DocumentListResponse [toDocumentSummary doc2] 1)) sWithLocalPending
+                sOnlineListed = applyDocumentsResult jaMessages 1 (Right (mkDocumentListResponse [toDocumentSummary doc2] 1)) sWithLocalPending
             map (.id) sOnlineListed.documentSummaries `shouldSatisfy` elem localId
             sOnlineListed.totalDocuments `shouldBe` 2
 
@@ -8313,7 +8329,7 @@ spec = do
                 (r : _) -> r.url `shouldSatisfy` Txt.isInfixOf "offset=1"
                 []      -> expectationFailure "Expected LoadMoreDocuments HTTP request"
             (sMore, _) <- runActionQueue env0
-                [MoreDocumentsLoaded sPaged.authSessionSeq sPaged.listRequestSeq 1 (Right (DocumentListResponse [toDocumentSummary doc1Tagged] 4))]
+                [MoreDocumentsLoaded sPaged.authSessionSeq sPaged.listRequestSeq 1 (Right (mkDocumentListResponse [toDocumentSummary doc1Tagged] 4))]
                 sPaged
             sMore.totalDocuments `shouldBe` 5
 
@@ -8805,7 +8821,7 @@ spec = do
             any (\ d -> d.id == localId && d.body == DocumentBody "local-only-body") mergedDocs `shouldBe` True
 
             let pageResp :: DocumentListResponse
-                pageResp = DocumentListResponse [toDocumentSummary srvDoc] 1
+                pageResp = mkDocumentListResponse [toDocumentSummary srvDoc] 1
             (envBulk, _, _, _, _, exportsRef) <-
                 mkFullMockClientEnv
                     (\ req ->
@@ -8905,9 +8921,10 @@ spec = do
                 sCapped = applyEditorEvent (EvtSearchStatus (EditorSearchStatus 10000 3 True Nothing)) sSearch
             formatSearchMatchCounter jaMessages sCapped.searchPanel `shouldBe` ("3 / 10000+" <> jaMessages.documentsCountUnit)
 
-            -- Switching to ModePreview closes search panel
+            -- Switching to ModePreview keeps search panel open (M65 Phase 2 preview search) with replace hidden
             (sPrev, _) <- runActionQueue env0 [SetEditorViewMode ModePreview] sSearch
-            sPrev.searchPanel.isOpen `shouldBe` False
+            sPrev.searchPanel.isOpen `shouldBe` True
+            sPrev.searchPanel.showReplace `shouldBe` False
 
             -- SoftDeleteDocument on dirty doc opens confirmation modal instead of deleting immediately
             let sDirty :: ClientState
@@ -8918,13 +8935,13 @@ spec = do
 
             -- Pagination drift: duplicate page advances serverListOffset and soft-delete decrements it
             let sPage1 :: ClientState
-                sPage1 = applyDocumentsResult jaMessages 0 (Right (DocumentListResponse [toDocumentSummary doc] 2)) authState0
+                sPage1 = applyDocumentsResult jaMessages 0 (Right (mkDocumentListResponse [toDocumentSummary doc] 2)) authState0
             sPage1.serverListOffset `shouldBe` 1
             let sAfterDel :: ClientState
                 sAfterDel = applyDocumentSoftDeleted jaMessages doc.id (Right (withDocDeletedAt (Just sampleUtcTime) doc)) sPage1
             sAfterDel.serverListOffset `shouldBe` 0
             let sPage2 :: ClientState
-                sPage2 = applyMoreDocumentsResult jaMessages 0 1 (Right (DocumentListResponse [toDocumentSummary doc] 2)) sPage1
+                sPage2 = applyMoreDocumentsResult jaMessages 0 1 (Right (mkDocumentListResponse [toDocumentSummary doc] 2)) sPage1
             sPage2.serverListOffset `shouldBe` 2
             length sPage2.documentSummaries `shouldBe` 1
 
@@ -9181,10 +9198,10 @@ spec = do
             reqUrlsRef <- newIORef ([] :: [Text])
             (envPg, _, _) <- mkMockClientEnv $ \ req -> do
                 modifyIORef' reqUrlsRef (\ xs -> xs <> [req.url])
-                pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [s2] 3))))
+                pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [s2] 3))))
             authBase <- mkAuthenticatedState
             let sTitleAsc :: ClientState
-                sTitleAsc = (applyDocumentsResult jaMessages 0 (Right (DocumentListResponse [s1] 2)) authBase)
+                sTitleAsc = (applyDocumentsResult jaMessages 0 (Right (mkDocumentListResponse [s1] 2)) authBase)
                     { filterState = defaultFilterState { sortOrder = SortTitleAsc } }
             sTitleAsc.serverListOffset `shouldBe` 1
 
@@ -9204,7 +9221,7 @@ spec = do
 
             -- Creating a document when all server docs are already loaded DOES advance serverListOffset
             let sAllLoaded :: ClientState
-                sAllLoaded = (applyDocumentsResult jaMessages 0 (Right (DocumentListResponse [s1] 1)) authBase)
+                sAllLoaded = (applyDocumentsResult jaMessages 0 (Right (mkDocumentListResponse [s1] 1)) authBase)
                     { filterState = defaultFilterState { sortOrder = SortTitleAsc } }
                 sAllAfterCreate :: ClientState
                 sAllAfterCreate = applyDocumentCreated jaMessages (Right docNew) sAllLoaded
@@ -9832,7 +9849,7 @@ spec = do
                     (MethodGet, "/api/documents/doc-a") -> pure (Right (mkHttpResponse 200 (encodeStrict docA)))
                     (MethodGet, "/api/documents/doc-b") -> pure (Right (mkHttpResponse 200 (encodeStrict docB)))
                     (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
                     _ -> pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
                 )
                 (pure (Right [draftA]))
@@ -9894,7 +9911,7 @@ spec = do
                         (MethodGet, "/api/folders") ->
                             pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                         (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
                         (MethodGet, "/api/documents/doc-alice-1") ->
                             case mSess of
                                 Just s | s.user.id == aliceSession.user.id ->
@@ -10054,7 +10071,7 @@ spec = do
                     (MethodGet, "/api/tags")            -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                     (MethodGet, "/api/folders")         -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
                     _ -> pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
                 )
                 (pure (Right []))
@@ -10172,7 +10189,7 @@ spec = do
                     (MethodGet, "/api/documents/doc-b") -> pure (Right (mkHttpResponse 200 (encodeStrict docB)))
                     (MethodPost, "/api/documents")      -> pure (Right (mkHttpResponse 201 (encodeStrict docB)))
                     (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
                     _ -> pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
                 )
                 (pure (Right [draftA]))
@@ -10313,7 +10330,7 @@ spec = do
                     pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
                 (MethodGet, "/api/documents") -> do
                     cur <- readIORef serverDocRef
-                    pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary cur] 1))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary cur] 1))))
                 (MethodGet, "/api/tags") ->
                     pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                 (MethodGet, "/api/folders") ->
@@ -10465,9 +10482,9 @@ spec = do
                 (MethodGet, "/api/documents/doc-reopen-off-1") ->
                     pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "Document not found" Nothing))))
                 (MethodGet, "/api/documents") ->
-                    pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
                 _ ->
-                    pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
             (sAfter404, _) <- runActionQueue envNotFound [RequestOpenDocument docV1.id] sOnlineList
             sAfter404.selectedDocument `shouldBe` Nothing
             sAfter404.mobilePane `shouldBe` PaneList
@@ -10521,7 +10538,7 @@ spec = do
                     cur <- readIORef serverDocARef
                     pure (Right (mkHttpResponse 200 (encodeStrict cur)))
                 (MethodGet, "/api/documents") ->
-                    pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
+                    pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
                 (MethodGet, "/api/tags") ->
                     pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                 (MethodGet, "/api/folders") ->
@@ -11217,17 +11234,19 @@ spec = do
                     , editorViewMode   = ModeEdit
                     , searchPanel      = mkTestSearchPanel "test" 1 1 Nothing
                     }
-            -- Wide viewport: Edit -> Split -> Preview (clears search) -> Edit
+            -- Wide viewport: Edit -> Split -> Preview (keeps search open for preview search) -> Edit
             (s1, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) baseSt
             s1.editorViewMode `shouldBe` ModeSplit
             s1.searchPanel.isOpen `shouldBe` True
             (s2, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) s1
             s2.editorViewMode `shouldBe` ModePreview
-            s2.searchPanel.isOpen `shouldBe` False
+            s2.searchPanel.isOpen `shouldBe` True
+            s2.searchPanel.showReplace `shouldBe` False
             cmdsAfterPreview <- readIORef cmdRef
             cmdsAfterPreview `shouldSatisfy` elem CmdClearSearch
             (s3, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) s2
             s3.editorViewMode `shouldBe` ModeEdit
+            s3.searchPanel.isOpen `shouldBe` True
             -- Returning from ModePreview -> ModeEdit on desktop sends CmdFocus for keyboard continuity
             cmdsAfterReturn <- readIORef cmdRef
             cmdsAfterReturn `shouldSatisfy` elem CmdFocus
@@ -12551,7 +12570,7 @@ spec = do
                 (\ req -> case (req.method, req.url) of
                     (MethodPost, "/api/auth/logout") -> pure (Right (mkHttpResponse 204 ""))
                     (MethodPost, "/api/auth/login")  -> pure (Right (mkHttpResponse 200 (encodeStrict bobSession)))
-                    _                                -> pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] 0))))
+                    _                                -> pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
                 )
                 (pure (Right []))
                 (pure FilePickCancelled)
@@ -12765,7 +12784,7 @@ spec = do
                     (MethodGet, "/api/tags")    -> pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                     (MethodGet, "/api/folders") -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary subDoc] 1))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary subDoc] 1))))
                     _ -> pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
                 )
                 (pure (Right []))
@@ -17309,7 +17328,7 @@ spec = do
                         | "/api/folders" `Txt.isPrefixOf` url ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse [fpWork] [FolderCountEntry fpWork 1] 1 2))))
                         | "/api/documents" `Txt.isPrefixOf` url ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docA] 1))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docA] 1))))
                         | otherwise ->
                             pure (Left ("unexpected GET: " <> url))
                     _ ->
@@ -18042,7 +18061,7 @@ spec = do
                                 docsList
                                     | Txt.isInfixOf "folder=" url = [toDocumentSummary doc1]
                                     | otherwise                   = [toDocumentSummary doc1, toDocumentSummary doc2]
-                            in  pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse docsList (length docsList)))))
+                            in  pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse docsList (length docsList)))))
                         | Txt.isInfixOf "/api/tags" url ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                         | Txt.isInfixOf "/api/folders" url ->
@@ -18323,7 +18342,7 @@ spec = do
                                     , updatedAt = baseSum1.updatedAt
                                     , deletedAt = baseSum1.deletedAt
                                     }
-                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [sum1Pinned] 1))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [sum1Pinned] 1))))
                         | Txt.isInfixOf "/api/tags" url ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                         | Txt.isInfixOf "/api/folders" url ->
@@ -19106,6 +19125,7 @@ spec = do
                     , customShortcuts   = Map.singleton (TargetBuiltin ScBold) (OverrideChord (KeyChord True False True (KeyLetter 'B')))
                     , keyboardMacros    = upsertRecordedMacro quickSlotId "クイック" [MacroInsertText "abc"] defaultMacroStore
                     , writingGoals      = Map.fromList [(docSrv, 5000), (docLocal, 1200)]
+                    , savedSearches     = []
                     , syncedDisplay     = Just remoteSynced
                     , prefsVersion      = 2
                     , prefsDirty        = True
@@ -19154,6 +19174,7 @@ spec = do
                     , Prefs.customShortcuts   = Map.singleton "builtin:bold" (Just "Mod+Shift+B")
                     , Prefs.keyboardMacros    = Just (encodeMacroStoreValue (upsertRecordedMacro quickSlotId "クイック" [MacroInsertText "srv"] defaultMacroStore))
                     , Prefs.writingGoals      = Map.singleton doc1.id 4000
+                    , Prefs.savedSearches     = []
                     }
                 remoteRespV2 :: Prefs.UserPreferencesResponse
                 remoteRespV2 = Prefs.UserPreferencesResponse
@@ -19248,6 +19269,7 @@ spec = do
                     , Prefs.customShortcuts   = Map.empty
                     , Prefs.keyboardMacros    = Just (encodeMacroStoreValue defaultMacroStore)
                     , Prefs.writingGoals      = Map.empty
+                    , Prefs.savedSearches     = []
                     }
                 stOfflineBase :: ClientState
                 stOfflineBase = authBase
@@ -19275,6 +19297,7 @@ spec = do
                         , Prefs.customShortcuts   = Map.singleton "builtin:italic" (Just "Mod+Shift+I")
                         , Prefs.keyboardMacros    = basePayloadV1.keyboardMacros
                         , Prefs.writingGoals      = basePayloadV1.writingGoals
+                        , Prefs.savedSearches     = basePayloadV1.savedSearches
                         }
                     }
             (stMerged, _) <- runActionQueue env
@@ -19582,6 +19605,7 @@ spec = do
                         , Prefs.customShortcuts   = Map.empty
                         , Prefs.keyboardMacros    = Just (encodeMacroStoreValue (defaultMacroStore { lastRepeatCount = 7 }))
                         , Prefs.writingGoals      = Map.empty
+                        , Prefs.savedSearches     = []
                         }
                     }
             serverPrefsRespRef <- newIORef defaultServerPrefsV5
@@ -19737,6 +19761,7 @@ spec = do
                     , customShortcuts   = Map.singleton (TargetBuiltin ScBold) (OverrideChord (KeyChord True False True (KeyLetter 'B')))
                     , keyboardMacros    = upsertRecordedMacro quickSlotId "クイック" [MacroInsertText "keep-me"] defaultMacroStore
                     , writingGoals      = Map.fromList [(docA.id, 3500), (localDoc.id, 999)]
+                    , savedSearches     = []
                     , syncedDisplay     = Just (Prefs.defaultSyncedDisplaySettings { Prefs.fontFamily = Prefs.SyncedFontSerif })
                     , prefsVersion      = 3
                     , prefsDirty        = False
@@ -19786,6 +19811,7 @@ spec = do
                         , Prefs.customShortcuts   = Map.empty
                         , Prefs.keyboardMacros    = Just (encodeMacroStoreValue (defaultMacroStore { lastRepeatCount = 7 }))
                         , Prefs.writingGoals      = Map.empty
+                        , Prefs.savedSearches     = []
                         }
                     }
             (stPreSrvMerged, _) <- runActionQueue env
@@ -21586,7 +21612,8 @@ spec = do
             writeIORef cmdRef []
             (stBRestored, _) <- runActionQueue env [RequestOpenDocument docB.id] stARestoredWithSearch
             stBRestored.editorViewMode `shouldBe` ModePreview
-            stBRestored.searchPanel.isOpen `shouldBe` False
+            stBRestored.searchPanel.isOpen `shouldBe` True
+            stBRestored.searchPanel.showReplace `shouldBe` False
             cmdsB <- readIORef cmdRef
             case cmdsB of
                 (CmdClearSearch : CmdSyncDocument p : _) | p.docId == toText docB.id ->
@@ -21724,7 +21751,7 @@ spec = do
             stBootOpened.editorViewMode `shouldBe` ModePreview
             stBootOpened.hasCachedPreview `shouldBe` True
 
-            -- Delayed DocViewModesLoaded after manual open applies to untouched doc (closing search)
+            -- Delayed DocViewModesLoaded after manual open applies to untouched doc (retaining preview search with replace hidden)
             let stManualOpen :: ClientState
                 stManualOpen = (mkAuthenticatedStateFor sessionAlice)
                     { docViewModesLoading = True
@@ -21738,7 +21765,8 @@ spec = do
                 [ DocViewModesLoaded 1 sessionAlice.user.id (Right [savedVm]) ]
                 stManualOpen
             stDelayedApplied.editorViewMode `shouldBe` ModePreview
-            stDelayedApplied.searchPanel.isOpen `shouldBe` False
+            stDelayedApplied.searchPanel.isOpen `shouldBe` True
+            stDelayedApplied.searchPanel.showReplace `shouldBe` False
             stDelayedApplied.hasCachedPreview `shouldBe` True
             readIORef cmdRef `shouldReturn` [CmdClearSearch]
 
@@ -22001,7 +22029,8 @@ spec = do
             (stMergeOpened, _) <- runActionQueue env [ConflictMergeSaved 1 docB.id (Right docB)] stMergeFresh
             fmap (.id) stMergeOpened.selectedDocument `shouldBe` Just docB.id
             stMergeOpened.editorViewMode `shouldBe` ModePreview
-            stMergeOpened.searchPanel.isOpen `shouldBe` False
+            stMergeOpened.searchPanel.isOpen `shouldBe` True
+            stMergeOpened.searchPanel.showReplace `shouldBe` False
             cmdsMerge <- readIORef cmdRef
             cmdsMerge `shouldContain` [CmdClearSearch]
 
@@ -22304,7 +22333,7 @@ spec = do
             (envTrash, reqRef, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
                 (MethodGet, url)
                     | "/api/documents" `Txt.isPrefixOf` url ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [sumTrNew, sumTrOld] 2))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [sumTrNew, sumTrOld] 2))))
                     | url == "/api/tags?status=trashed" ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse [tagTrash]))))
                     | url == "/api/tags" ->
@@ -22387,7 +22416,7 @@ spec = do
                         else pure (Right (mkHttpResponse 200 "{\"status\":\"ok\",\"registration_enabled\":true}"))
                 (MethodGet, url)
                     | "/api/documents" `Txt.isPrefixOf` url ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docRev2] 1))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docRev2] 1))))
                     | "/api/tags" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                     | "/api/folders" `Txt.isPrefixOf` url ->
@@ -22438,7 +22467,7 @@ spec = do
                         else pure (Right (mkHttpResponse 200 (encodeStrict docRev2)))
                 (MethodGet, url)
                     | "/api/documents" `Txt.isPrefixOf` url ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docRev2] 1))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docRev2] 1))))
                     | "/api/tags" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                     | "/api/folders" `Txt.isPrefixOf` url ->
@@ -22514,7 +22543,7 @@ spec = do
                         else pure (Right (mkHttpResponse 200 (encodeStrict docTwoRev2)))
                 (MethodGet, url)
                     | "/api/documents" `Txt.isPrefixOf` url ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docRev2, toDocumentSummary docTwoRev2] 2))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docRev2, toDocumentSummary docTwoRev2] 2))))
                     | "/api/tags" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse []))))
                     | "/api/folders" `Txt.isPrefixOf` url ->
@@ -22853,7 +22882,7 @@ spec = do
         it "debounces UpdateListSearchInput with stale-seq cancellation and cancels pending debounce on SubmitListSearch" $ do
             reqsRef <- newIORef ([] :: [HttpRequest])
             let listJson :: ByteString
-                listJson = encodeStrict (DocumentListResponse [] 0)
+                listJson = encodeStrict (mkDocumentListResponse [] 0)
             (env, _, _) <- mkMockClientEnv $ \ req -> do
                 modifyIORef' reqsRef (<> [req])
                 pure (Right (mkHttpResponse 200 listJson))
@@ -22905,7 +22934,7 @@ spec = do
 
         it "handles multi-tag AND/OR, untagged mutual exclusion, format, and pinned filter actions and badge counts" $ do
             let listJson :: ByteString
-                listJson = encodeStrict (DocumentListResponse [] 0)
+                listJson = encodeStrict (mkDocumentListResponse [] 0)
             (env, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 listJson)))
             authBase <- mkAuthenticatedState
             tA <- expectRight (mkTag "alpha")
@@ -23030,7 +23059,7 @@ spec = do
                     }
             (env, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
             -- IDB body search only returns [d1.id] (d3 was excluded because its body has "secret-word")
-            (sAfterBody, _) <- runUpdateStep env (OfflineBodySearchFinished sOff.authSessionSeq 5 (Right [d1.id])) sOff
+            (sAfterBody, _) <- runUpdateStep env (OfflineBodySearchFinished sOff.authSessionSeq 5 (Right (OfflineBodySearchResult [d1.id] Map.empty))) sOff
             map (.id) sAfterBody.documentSummaries `shouldBe` [d1.id]
 
             -- Stale IDB body match must NOT resurrect a doc whose fresh in-memory cachedDocuments body is excluded
@@ -23042,7 +23071,7 @@ spec = do
                     , documentSummaries = []
                     , totalDocuments    = 0
                     }
-            (sAfterStaleIdb, _) <- runUpdateStep env (OfflineBodySearchFinished sOffFreshMem.authSessionSeq 5 (Right [d1.id])) sOffFreshMem
+            (sAfterStaleIdb, _) <- runUpdateStep env (OfflineBodySearchFinished sOffFreshMem.authSessionSeq 5 (Right (OfflineBodySearchResult [d1.id] Map.empty))) sOffFreshMem
             map (.id) sAfterStaleIdb.documentSummaries `shouldBe` []
 
         it "renders M65 extended filter controls and collapsed summary chips while keeping .tt-filter-selects at 2 selects" $ do
@@ -23083,6 +23112,431 @@ spec = do
             collapsedHtml `shouldSatisfy` Txt.isInfixOf "#alpha OR #beta"
             collapsedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.filterPinnedOnly
             collapsedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.formatPlainTextLabel
+
+    describe "M65 Phase 2: Search snippets, result jump, saved searches, and ModePreview search" $ do
+        it "renders highlighted search snippets, match count/line badges, and jumps via RequestOpenSearchResult (Edit & Preview)" $ do
+            authBase <- mkAuthenticatedState
+            docBase <- mkSampleDocument "doc-m65p2-jump" "探索対象ノート"
+            let doc :: Document
+                doc = withDocBody (DocumentBody "# 見出し\n二行目\n三行目に探索語がある\n四行目の探索語") docBase
+                matchInfo :: SearchMatchInfo
+                matchInfo = SearchMatchInfo
+                    { snippet      = "…三行目に探索語がある…"
+                    , matchCount   = 2
+                    , firstHitLine = Just 3
+                    }
+                listResp :: DocumentListResponse
+                listResp = DocumentListResponse
+                    { documents     = [toDocumentSummary doc]
+                    , total         = 1
+                    , searchMatches = Map.singleton doc.id matchInfo
+                    }
+            (env, _, cmdRef) <- mkMockClientEnv $ \ req ->
+                if Txt.isSuffixOf (toText doc.id) req.url
+                    then pure (Right (mkHttpResponse 200 (encodeStrict doc)))
+                    else pure (Right (mkHttpResponse 200 (encodeStrict listResp)))
+
+            let stSearching :: ClientState
+                stSearching = applyDocumentsResult jaMessages 0 (Right listResp) authBase
+                    { filterState = defaultFilterState { searchInput = "探索語" }
+                    }
+                listHtml :: Text
+                listHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stSearching (viewClient jaMessages stSearching)))
+            listHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-search-hit"
+            listHtml `shouldSatisfy` Txt.isInfixOf ("2" <> jaMessages.organizeUi.searchHitCountSuffix)
+            listHtml `shouldSatisfy` Txt.isInfixOf (jaMessages.organizeUi.searchHitLinePrefix <> "3")
+            listHtml `shouldSatisfy` Txt.isInfixOf "<mark class=\"tt-search-hit-mark\">探索語</mark>"
+
+            -- Clicking a search result opens the document, populates searchPanel, sends CmdApplySearch + CmdScrollToLine 3 False
+            writeIORef cmdRef []
+            (stJumpedEdit, _) <- runActionQueue env [RequestOpenSearchResult doc.id] stSearching
+            fmap (.id) stJumpedEdit.selectedDocument `shouldBe` Just doc.id
+            stJumpedEdit.pendingSearchJump `shouldBe` Nothing
+            stJumpedEdit.searchPanel.isOpen `shouldBe` True
+            stJumpedEdit.searchPanel.query `shouldBe` "探索語"
+            cmdsEdit <- readIORef cmdRef
+            cmdsEdit `shouldContain`
+                [ CmdApplySearch EditorSearchParams
+                    { query         = "探索語"
+                    , replacement   = ""
+                    , caseSensitive = False
+                    , wholeWord     = False
+                    , useRegex      = False
+                    }
+                ]
+            cmdsEdit `shouldContain` [CmdScrollToLine 3 False]
+
+            -- Re-clicking search result when the same document is already open in ModePreview jumps in-preview
+            writeIORef cmdRef []
+            let stSameInPreview :: ClientState
+                stSameInPreview = stJumpedEdit
+                    { editorViewMode = ModePreview
+                    , searchPanel    = emptySearchPanelState
+                    }
+            (stJumpedPrev, _) <- runActionQueue env [RequestOpenSearchResult doc.id] stSameInPreview
+            stJumpedPrev.searchPanel.isOpen `shouldBe` True
+            stJumpedPrev.searchPanel.query `shouldBe` "探索語"
+            stJumpedPrev.searchPanel.matchCount `shouldBe` 2
+            stJumpedPrev.searchPanel.activeMatch `shouldBe` 1
+            cmdsPrev <- readIORef cmdRef
+            cmdsPrev `shouldContain` [CmdScrollActivePreviewMatch]
+
+        it "decodes OfflineBodySearchResult JSON and preserves in-memory snippet precedence over stale IDB results" $ do
+            d1Base <- mkSampleDocument "doc-m65p2-idb1" "キャッシュ文書1"
+            d2Base <- mkSampleDocument "doc-m65p2-idb2" "キャッシュ文書2"
+            let rawIdbJson :: Text
+                rawIdbJson =
+                    "{\"ok\":true,\"items\":[\"doc-m65p2-idb1\",\"doc-m65p2-idb2\"],\"snippets\":{\"doc-m65p2-idb1\":{\"snippet\":\"IDB古いスニペット\",\"match_count\":1,\"first_hit_line\":1},\"doc-m65p2-idb2\":{\"snippet\":\"IDB本文一致\",\"match_count\":4,\"first_hit_line\":7}}}"
+            case decodeOfflineBodySearchJson rawIdbJson of
+                Left err -> expectationFailure ("Expected valid OfflineBodySearchResult JSON, got: " <> Txt.unpack err)
+                Right parsedRes -> do
+                    parsedRes.obsDocIds `shouldBe` [d1Base.id, d2Base.id]
+                    fmap (.firstHitLine) (Map.lookup d2Base.id parsedRes.obsMatches) `shouldBe` Just (Just 7)
+                    fmap (.matchCount) (Map.lookup d2Base.id parsedRes.obsMatches) `shouldBe` Just 4
+
+                    authBase <- mkAuthenticatedState
+                    uid <- mkSampleUserId "user-alice"
+                    let aliceUid :: UserId
+                        aliceUid = fromMaybe uid (currentUserId authBase)
+                        d1Fresh :: Document
+                        d1Fresh = withDocBody (DocumentBody "1行目\n2行目に新しい探索語\n3行目にも探索語") d1Base
+                        sOff :: ClientState
+                        sOff = authBase
+                            { networkStatus         = NetworkOffline
+                            , isServingOfflineCache = True
+                            , listRequestSeq        = 9
+                            , cachedDocuments       = Map.singleton d1Fresh.id (CachedDocument aliceUid d1Fresh sampleUtcTime)
+                            , cachedDocSummaries    = Map.fromList
+                                [ (d1Fresh.id, CachedDocumentSummary aliceUid (toDocumentSummary d1Fresh) sampleUtcTime)
+                                , (d2Base.id, CachedDocumentSummary aliceUid (toDocumentSummary d2Base) sampleUtcTime)
+                                ]
+                            , filterState           = defaultFilterState { searchInput = "探索語" }
+                            }
+                    (env, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
+                    (sAfter, _) <- runUpdateStep env (OfflineBodySearchFinished sOff.authSessionSeq 9 (Right parsedRes)) sOff
+                    -- d1Fresh uses fresh in-memory match (line 2, count 2), while evicted d2Base uses IDB snippet (line 7, count 4)
+                    fmap (.firstHitLine) (Map.lookup d1Fresh.id sAfter.listSearchMatches) `shouldBe` Just (Just 2)
+                    fmap (.matchCount) (Map.lookup d1Fresh.id sAfter.listSearchMatches) `shouldBe` Just 2
+                    fmap (.firstHitLine) (Map.lookup d2Base.id sAfter.listSearchMatches) `shouldBe` Just (Just 7)
+                    fmap (.matchCount) (Map.lookup d2Base.id sAfter.listSearchMatches) `shouldBe` Just 4
+
+        it "manages Saved Searches CRUD, enforces 32-item limit, renders chips without inflating empty collapsed sidebar, and roundtrips IDB/M54 prefs" $ do
+            authBase <- mkAuthenticatedState
+            uidAlice <- mkSampleUserId "user-alice"
+            tNovel <- expectRight (mkTag "novel")
+            fpArc <- expectRight (mkFolderPath "works/arc1")
+            savedPrefsRef <- newIORef ([] :: [(UserId, UserExtensionPrefs)])
+            (baseEnv, reqRef, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0)))))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { putUserExtensionPrefs = \ u p -> modifyIORef' savedPrefsRef (<> [(u, p)])
+                        }
+                    }
+                renderHtml :: ClientState -> Text
+                renderHtml st =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st (viewClient jaMessages st)))
+
+            -- Empty savedSearches renders ZERO .tt-saved-searches-strip in collapsed sidebar (M61 height preservation)
+            renderHtml authBase `shouldNotSatisfy` Txt.isInfixOf "tt-saved-searches-strip"
+
+            -- Save current complex filter as a saved search
+            let stFiltered :: ClientState
+                stFiltered = authBase
+                    { listFiltersExpandedOverride = Just True
+                    , filterState                 = defaultFilterState
+                        { searchInput       = "第一章 -没"
+                        , selectedTags      = [tNovel]
+                        , folderSelection   = FolderSelectPath fpArc
+                        , includeSubfolders = False
+                        , selectedFormat    = Just FormatMarkdown
+                        , onlyPinned        = True
+                        , sortOrder         = SortTitleAsc
+                        }
+                    }
+            (stEmptyErr, _) <- runActionQueue env
+                [ ToggleSavedSearchForm
+                , UpdateSavedSearchName "   "
+                , SaveCurrentSearch
+                ]
+                stFiltered
+            stEmptyErr.savedSearches `shouldBe` []
+            fmap (.message) stEmptyErr.statusNotice `shouldBe` Just jaMessages.organizeUi.noticeSavedSearchNameEmpty
+
+            (stSaved, _) <- runActionQueue env
+                [ UpdateSavedSearchName "執筆中ピン留め"
+                , SaveCurrentSearch
+                ]
+                stEmptyErr
+            stSaved.savedSearchFormOpen `shouldBe` False
+            stSaved.savedSearchNameInput `shouldBe` ""
+            length stSaved.savedSearches `shouldBe` 1
+            savedEntry <- case stSaved.savedSearches of
+                [ss] -> pure ss
+                other -> do
+                    expectationFailure ("Expected 1 saved search, got: " <> show other)
+                    fail "unreachable"
+            savedEntry.ssName `shouldBe` "執筆中ピン留め"
+            savedEntry.ssQuery `shouldBe` "第一章 -没"
+            savedEntry.ssTags `shouldBe` ["novel"]
+            savedEntry.ssFolder `shouldBe` Just "works/arc1"
+            savedEntry.ssIncludeSubfolders `shouldBe` False
+            savedEntry.ssFormat `shouldBe` Just FormatMarkdown
+            savedEntry.ssPinned `shouldBe` True
+            savedEntry.ssSort `shouldBe` Just SortTitleAsc
+            renderHtml stSaved `shouldSatisfy` Txt.isInfixOf "tt-saved-searches-strip"
+            renderHtml stSaved `shouldSatisfy` Txt.isInfixOf "tt-saved-search-chip-active"
+
+            -- Clear filters, then 1-click ApplySavedSearch restores all conditions and triggers reload
+            (stCleared, _) <- runActionQueue env [ClearFilters] stSaved
+            stCleared.filterState.searchInput `shouldBe` ""
+            stCleared.filterState.onlyPinned `shouldBe` False
+            writeIORef reqRef []
+            (stApplied, _) <- runActionQueue env [ApplySavedSearch savedEntry.ssId] stCleared
+            stApplied.filterState.searchInput `shouldBe` "第一章 -没"
+            stApplied.filterState.selectedTags `shouldBe` [tNovel]
+            stApplied.filterState.folderSelection `shouldBe` FolderSelectPath fpArc
+            stApplied.filterState.includeSubfolders `shouldBe` False
+            stApplied.filterState.selectedFormat `shouldBe` Just FormatMarkdown
+            stApplied.filterState.onlyPinned `shouldBe` True
+            stApplied.filterState.sortOrder `shouldBe` SortTitleAsc
+            reqs <- readIORef reqRef
+            any (\ r -> Txt.isPrefixOf "/api/documents?" r.url && Txt.isInfixOf "pinned=true" r.url) reqs `shouldBe` True
+
+            -- 32-item cap guard
+            let fullSavedList :: [Prefs.SavedSearch]
+                fullSavedList = [ savedEntry { Prefs.ssId = "ss-cap-" <> Txt.pack (show i) } | i <- [1 .. Prefs.maxSavedSearchesCount] ]
+                stAtCap :: ClientState
+                stAtCap = stSaved { savedSearches = fullSavedList, savedSearchFormOpen = True, savedSearchNameInput = "33件目" }
+            (stCapRejected, _) <- runActionQueue env [SaveCurrentSearch] stAtCap
+            length stCapRejected.savedSearches `shouldBe` Prefs.maxSavedSearchesCount
+            fmap (.message) stCapRejected.statusNotice `shouldBe` Just jaMessages.organizeUi.noticeSavedSearchLimitReached
+
+            -- IndexedDB UserExtensionPrefs JSON and M54 UserPreferencesPayload roundtrip
+            let prefsWithSs :: UserExtensionPrefs
+                prefsWithSs = defaultUserExtensionPrefs
+                    { enabledIds    = defaultUserExtensionPrefs.enabledIds
+                    , savedSearches = [savedEntry]
+                    }
+                wrapped :: Text
+                wrapped = "{\"ok\":true,\"prefs\":" <> encodeUserExtensionPrefsJson uidAlice prefsWithSs <> "}"
+            decodeUserExtensionPrefsJson wrapped `shouldBe` Right (Just prefsWithSs)
+            let srvPayload :: Prefs.UserPreferencesPayload
+                srvPayload = userExtensionPrefsToServerPayload prefsWithSs
+            srvPayload.savedSearches `shouldBe` [savedEntry]
+            (serverPayloadToUserExtensionPrefs 2 srvPayload Map.empty).savedSearches `shouldBe` [savedEntry]
+
+            -- DeleteSavedSearch removes chip and persists
+            (stDeleted, _) <- runActionQueue env [DeleteSavedSearch savedEntry.ssId] stApplied
+            stDeleted.savedSearches `shouldBe` []
+            savedLog <- readIORef savedPrefsRef
+            length savedLog `shouldSatisfy` (>= 2)
+
+        it "searches inside ModePreview with pure Haskell <mark> highlights, wrap-around stepping, 250-block auto-expansion, and mode continuity" $ do
+            authBase <- mkAuthenticatedState
+            docBase <- mkSampleDocument "doc-m65p2-prev" "プレビュー検索テスト"
+            let fillerBlocks :: [Text]
+                fillerBlocks = [ "段落番号" <> Txt.pack (show i) | i <- [1 .. 260 :: Int] ]
+                longBody :: Text
+                longBody = Txt.intercalate "\n\n"
+                    ( [ "# 見出し Alpha"
+                      , "最初の alpha と二回目の ALPHA-word"
+                      ]
+                        <> fillerBlocks
+                        <> [ "末尾ブロックの Alpha" ]
+                    )
+                doc :: Document
+                doc = withDocBody (DocumentBody longBody) docBase
+                blocks :: [LocatedMarkdownBlock]
+                blocks = parseMarkdownLocated longBody
+                specCaseInsens :: PreviewSearchSpec
+                specCaseInsens = PreviewSearchSpec "alpha" False False 2
+                resAll :: PreviewSearchResult
+                resAll = evaluatePreviewSearch specCaseInsens blocks
+            -- 4 matches: "# 見出し Alpha", "alpha", "ALPHA-word", "末尾ブロックの Alpha"
+            resAll.psMatchCount `shouldBe` 4
+            resAll.psActiveBlockIdx `shouldBe` Just 1
+            firstPreviewMatchForLine specCaseInsens 3 blocks `shouldBe` 2
+
+            -- Whole-word excludes "ALPHA-word"? '-' is non-word so "ALPHA" is whole-word; test embedded word instead!
+            let wordBlocks :: [LocatedMarkdownBlock]
+                wordBlocks = parseMarkdownLocated "cat scatter cat"
+            (evaluatePreviewSearch (PreviewSearchSpec "cat" False True 1) wordBlocks).psMatchCount `shouldBe` 2
+            (evaluatePreviewSearch (PreviewSearchSpec "cat" True False 1) (parseMarkdownLocated "Cat cat")).psMatchCount `shouldBe` 1
+
+            -- Rendered HTML wraps matches in <mark class="tt-preview-search-match"> with active class + data attribute
+            let renderedPreview :: Text
+                renderedPreview = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () () (renderLocatedMarkdownBlocksWithSearch Nothing False (Just (PreviewSearchSpec "cat" False True 2)) wordBlocks)))
+            renderedPreview `shouldSatisfy` Txt.isInfixOf "class=\"tt-preview-search-match\""
+            renderedPreview `shouldSatisfy` Txt.isInfixOf "class=\"tt-preview-search-match tt-preview-search-match-active\""
+            renderedPreview `shouldSatisfy` Txt.isInfixOf "data-preview-match-active=\"true\""
+
+            -- MVU flow in ModePreview: open search, query, wrap-around next/prev, auto-expand past 250 blocks, disable regex & hide replace
+            (env, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+            let stPrev0 :: ClientState
+                stPrev0 = authBase
+                    { selectedDocument = Just doc
+                    , draft            = draftFromDocument doc
+                    , editorViewMode   = ModePreview
+                    }
+            (stOpen, _) <- runActionQueue env [ToggleSearchPanel True, UpdateSearchQuery "alpha"] stPrev0
+            stOpen.searchPanel.isOpen `shouldBe` True
+            stOpen.searchPanel.showReplace `shouldBe` False
+            stOpen.searchPanel.matchCount `shouldBe` 4
+            stOpen.searchPanel.activeMatch `shouldBe` 1
+            let openHtml :: Text
+                openHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOpen (viewClient jaMessages stOpen)))
+            openHtml `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.previewSearchRegexDisabled
+            openHtml `shouldNotSatisfy` Txt.isInfixOf "tt-replace-input"
+
+            -- Step backwards wraps from 1 -> 4 (in block index 262 > 250) and auto-expands previewRenderLimit!
+            writeIORef cmdRef []
+            (stWrapped, _) <- runActionQueue env [EditorEventReceived (EvtPreviewFindStep False)] stOpen
+            stWrapped.searchPanel.activeMatch `shouldBe` 4
+            stWrapped.previewRenderLimit `shouldSatisfy` (> defaultPreviewRenderLimit)
+            cmdsStep <- readIORef cmdRef
+            cmdsStep `shouldContain` [CmdScrollActivePreviewMatch]
+
+            -- Step forwards wraps from 4 -> 1
+            (stFwd, _) <- runActionQueue env [FindNextMatch] stWrapped
+            stFwd.searchPanel.activeMatch `shouldBe` 1
+
+            -- Switching ModePreview -> ModeEdit re-applies CodeMirror search cleanly
+            writeIORef cmdRef []
+            (stBackEdit, _) <- runActionQueue env [SetEditorViewMode ModeEdit] stFwd
+            stBackEdit.searchPanel.isOpen `shouldBe` True
+            cmdsBack <- readIORef cmdRef
+            cmdsBack `shouldContain`
+                [ CmdApplySearch EditorSearchParams
+                    { query         = "alpha"
+                    , replacement   = ""
+                    , caseSensitive = False
+                    , wholeWord     = False
+                    , useRegex      = False
+                    }
+                ]
+
+        it "handles M65 Phase 2 edge cases: oversized/control SavedSearch sanitization, failed-open pendingSearchJump cleanup, quoted/hyphen fallback jump, format-switch & cross-doc search sync, and background preview refresh" $ do
+            authBase <- mkAuthenticatedState
+            tA <- expectRight (mkTag "alpha")
+            tB <- expectRight (mkTag "beta")
+
+            -- 1. Major #1: Saving >200-char / control-char search query produces server-valid SavedSearch payload
+            let dirtyQuery :: Text
+                dirtyQuery = "bad\nquery\t" <> Txt.replicate 240 "x"
+                stLongSearch :: ClientState
+                stLongSearch = authBase
+                    { filterState          = defaultFilterState { searchInput = dirtyQuery, selectedTags = [tA, tB] }
+                    , savedSearchFormOpen  = True
+                    , savedSearchNameInput = "長大クエリ保存"
+                    }
+            (envMock, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0)))))
+            (stSavedLong, _) <- runActionQueue envMock [SaveCurrentSearch] stLongSearch
+            length stSavedLong.savedSearches `shouldBe` 1
+            let srvPayloadLong :: Prefs.UserPreferencesPayload
+                srvPayloadLong = userExtensionPrefsToServerPayload (defaultUserExtensionPrefs { enabledIds = defaultUserExtensionPrefs.enabledIds, savedSearches = stSavedLong.savedSearches })
+            isLeftEither (Prefs.validateUserPreferencesPayload srvPayloadLong) `shouldBe` False
+
+            -- Minor #3: doesFilterMatchSavedSearch is tag-order independent & UpdateListSearchInput clears stale listSearchMatches
+            case stSavedLong.savedSearches of
+                [ssLong] ->
+                    doesFilterMatchSavedSearch
+                        (stLongSearch.filterState { searchInput = ssLong.ssQuery, selectedTags = [tB, tA] })
+                        ssLong
+                        `shouldBe` True
+                other -> expectationFailure ("Expected 1 saved search, got: " <> show other)
+
+            docQBase <- mkSampleDocument "doc-m65p2-edge-q" "エッジケース"
+            let docQ :: Document
+                docQ = withDocBody (DocumentBody "line1\nline2\n-draft phrase here\nhello world target") docQBase
+                stWithStaleMatch :: ClientState
+                stWithStaleMatch = authBase
+                    { listSearchMatches = Map.singleton docQ.id (SearchMatchInfo "old" 1 (Just 1))
+                    }
+            (stAfterInput, _) <- runUpdateStep envMock (UpdateListSearchInput "new") stWithStaleMatch
+            stAfterInput.listSearchMatches `shouldBe` Map.empty
+
+            -- 2. Major #2: Failed document load clears pendingSearchJump so later plain open never triggers stale jump
+            (envFailDoc, _, failCmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 500 "{\"error\":\"internal_error\",\"message\":\"boom\"}")))
+            let stBeforeFail :: ClientState
+                stBeforeFail = authBase { filterState = defaultFilterState { searchInput = "\"hello world\"" } }
+            (stAfterFail, _) <- runActionQueue envFailDoc [RequestOpenSearchResult docQ.id] stBeforeFail
+            stAfterFail.pendingSearchJump `shouldBe` Nothing
+
+            -- Quoted phrase and literal "-draft" term resolve body line without re-parsing when listSearchMatches lacks firstHitLine
+            (envDocQ, _, docQCmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict docQ))))
+            (stQuoted, _) <- runActionQueue envDocQ [RequestOpenSearchResult docQ.id] stBeforeFail
+            stQuoted.searchPanel.query `shouldBe` "hello world"
+            cmdsQuoted <- readIORef docQCmdRef
+            cmdsQuoted `shouldContain` [CmdScrollToLine 4 False]
+
+            writeIORef docQCmdRef []
+            let stHyphenSearch :: ClientState
+                stHyphenSearch = authBase { filterState = defaultFilterState { searchInput = "\"-draft\"" } }
+            (stHyphen, _) <- runActionQueue envDocQ [RequestOpenSearchResult docQ.id] stHyphenSearch
+            stHyphen.searchPanel.query `shouldBe` "-draft"
+            cmdsHyphen <- readIORef docQCmdRef
+            cmdsHyphen `shouldContain` [CmdScrollToLine 3 False]
+
+            -- Plain RequestOpenDocument after stale pendingSearchJump for the same docId clears it without jumping
+            writeIORef failCmdRef []
+            let stStaleSameId :: ClientState
+                stStaleSameId = authBase
+                    { pendingSearchJump = Just (PendingSearchJump docQ.id "stale-term" (Just 2))
+                    }
+            (stPlainOpen, _) <- runActionQueue envDocQ [RequestOpenDocument docQ.id] stStaleSameId
+            stPlainOpen.pendingSearchJump `shouldBe` Nothing
+            stPlainOpen.searchPanel.isOpen `shouldBe` False
+
+            -- 3. Major #3: Format switch Markdown (ModePreview) -> PlainText (ModeEdit) re-applies CodeMirror search
+            writeIORef cmdRef []
+            let stPrevSearch :: ClientState
+                stPrevSearch = authBase
+                    { selectedDocument = Just docQ
+                    , draft            = draftFromDocument docQ
+                    , editorViewMode   = ModePreview
+                    , searchPanel      = emptySearchPanelState { isOpen = True, query = "target", matchCount = 1, activeMatch = 1 }
+                    }
+            (stPlainFmt, _) <- runActionQueue envMock [UpdateDraftFormat FormatPlainText] stPrevSearch
+            stPlainFmt.editorViewMode `shouldBe` ModeEdit
+            cmdsFmt <- readIORef cmdRef
+            cmdsFmt `shouldContain`
+                [ CmdApplySearch EditorSearchParams
+                    { query         = "target"
+                    , replacement   = ""
+                    , caseSensitive = False
+                    , wholeWord     = False
+                    , useRegex      = False
+                    }
+                ]
+
+            -- Opening another doc in ModeEdit while ModePreview had search open re-applies CodeMirror search
+            docOther <- mkSampleDocument "doc-m65p2-other" "別文書"
+            (envOther, _, otherCmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict docOther))))
+            (stOpenedOther, _) <- runActionQueue envOther [RequestOpenDocument docOther.id] stPrevSearch
+            stOpenedOther.editorViewMode `shouldBe` ModeEdit
+            cmdsOther <- readIORef otherCmdRef
+            cmdsOther `shouldContain`
+                [ CmdApplySearch EditorSearchParams
+                    { query         = "target"
+                    , replacement   = ""
+                    , caseSensitive = False
+                    , wholeWord     = False
+                    , useRegex      = False
+                    }
+                ]
+
+            -- Background body refresh (SelectedDocumentRefreshed) while in ModePreview re-syncs matchCount
+            let docQRefreshed :: Document
+                docQRefreshed = withDocBody (DocumentBody "target one\ntarget two\ntarget three") docQ
+            (stRefreshed, _) <- runActionQueue envMock
+                [ SelectedDocumentRefreshed stPrevSearch.authSessionSeq stPrevSearch.selectedRefreshSeq docQ.id (Right docQRefreshed) ]
+                stPrevSearch
+            stRefreshed.searchPanel.matchCount `shouldBe` 3
 
 recordingTransport ::
        IORef (Maybe HttpRequest)

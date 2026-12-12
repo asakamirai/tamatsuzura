@@ -91,6 +91,7 @@ import           TamaTsuzura.Common.Preferences
     , maxStoredUserCursors
     )
 import           TamaTsuzura.Common.Revision       (defaultRestoreRevisionRequest)
+import           TamaTsuzura.Common.Search         (SearchMatchInfo(..))
 import           TamaTsuzura.Common.Text           (ToText(..))
 import           TamaTsuzura.Common.Validation     (ValidationError(..), maxDocumentBodyBytes)
 import           TamaTsuzura.Server.Auth.Crypto
@@ -1041,7 +1042,7 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
         withInMemory $ \ storage -> do
             ownerId <- seedUser storage "user-1" "alice"
             emptyList <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
-            emptyList `shouldBe` DocumentListResponse { documents = [], total = 0 }
+            emptyList `shouldBe` DocumentListResponse { documents = [], total = 0, searchMatches = Map.empty }
             emptyTags <- mustRight =<< listTags storage ownerId
             emptyTags `shouldBe` TagListResponse { tags = [] }
             emptyFolders <- mustRight =<< listFolders storage ownerId StatusActive
@@ -2446,6 +2447,39 @@ m65SearchAndFiltersSpec = describe "M65 Phase 1: FTS5 trigram index, v10->v11 mi
                 , pinnedOnly   = True
                 }
                 `shouldReturnEq` ["f-txt-b-pin"]
+
+    it "populates searchMatches only for positive search queries with body snippet, match count, and 1-based firstHitLine" $
+        withInMemory $ \ storage -> do
+            ownerId <- seedUser storage "user-m65-p2" "m65_snippets"
+            dBody <- seedDoc storage ownerId "doc-snip-body" (utcAt 2026 12 13 10 0 0 0)
+                "第一章" "導入の行\n二行目\nここで探索語が出現します\n探索語が再出現" Nothing []
+            dMeta <- seedDoc storage ownerId "doc-snip-meta" (utcAt 2026 12 13 11 0 0 0)
+                "探索語タイトル" "本文には一致なし" Nothing []
+
+            -- Non-search query returns empty searchMatches
+            resAll <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
+            resAll.searchMatches `shouldBe` Map.empty
+
+            -- Pure exclusion query returns empty searchMatches
+            qExclOnly <- mustSearchQuery "-除外語"
+            resExcl <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery { search = Just qExclOnly }
+            resExcl.searchMatches `shouldBe` Map.empty
+
+            -- Positive search query computes snippets & firstHitLine for paginated matches
+            qPos <- mustSearchQuery "探索語"
+            resPos <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery { search = Just qPos }
+            case Map.lookup dBody.id resPos.searchMatches of
+                Nothing -> fail "Expected searchMatches entry for body hit"
+                Just info -> do
+                    info.firstHitLine `shouldBe` Just 3
+                    info.matchCount `shouldBe` 2
+                    info.snippet `shouldSatisfy` Txt.isInfixOf "探索語"
+            case Map.lookup dMeta.id resPos.searchMatches of
+                Nothing -> fail "Expected searchMatches entry for title-only hit"
+                Just info -> do
+                    info.firstHitLine `shouldBe` Nothing
+                    info.snippet `shouldBe` ""
+                    info.matchCount `shouldBe` 1
 
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do

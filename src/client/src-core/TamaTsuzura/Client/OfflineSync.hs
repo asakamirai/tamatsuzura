@@ -49,6 +49,7 @@ module TamaTsuzura.Client.OfflineSync
     , defaultUserExtensionPrefs
     , userExtensionPrefsToServerPayload
     , serverPayloadToUserExtensionPrefs
+    , sanitizeSavedSearches
     , sanitizeWritingGoalsMap
     , upsertWritingGoal
     , renameWritingGoalInMap
@@ -67,6 +68,7 @@ module TamaTsuzura.Client.OfflineSync
     , filterDocViewModesForUser
     , renameDocViewModeInMap
     , OfflineStore(..)
+    , OfflineBodySearchResult(..)
       -- * 純粋な JSON シリアライズ / デシリアライズ
     , encodeDisplaySettingsJson
     , decodeDisplaySettingsJson
@@ -84,6 +86,7 @@ module TamaTsuzura.Client.OfflineSync
     , decodeCachedDocumentSummaryListJson
     , decodeCachedDocumentMaybeJson
     , decodeDocumentIdListJson
+    , decodeOfflineBodySearchJson
     , encodePendingSyncSaveJson
     , decodePendingSyncSaveListJson
     , encodeSyncConflictJson
@@ -110,6 +113,7 @@ module TamaTsuzura.Client.OfflineSync
     , filterCachedDocumentsSorted
     , filterCachedDocumentsWithFilter
     , filterCachedDocumentsByFilter
+    , computeOfflineSearchMatches
     , filterCachedSummariesSorted
     , filterCachedSummariesWithFilter
     , filterCachedSummariesByFilter
@@ -199,19 +203,24 @@ import           TamaTsuzura.Common.Document
     , isFolderPrefixOf
     , mkDocumentId
     , mkDocumentTitle
+    , mkFolderPath
+    , mkTag
     , mkTagSet
     , tagSetToList
     , toDocumentSummary
     , validateDocumentBody
     )
 import           TamaTsuzura.Common.Search
-    ( ParsedSearchQuery
+    ( ParsedSearchQuery(..)
+    , SearchMatchInfo
+    , computeSearchMatchInfo
     , matchesSearchFields
     , matchesSearchSummaryFields
     , parseSearchQueryText
     )
 import           TamaTsuzura.Common.Preferences
-    ( SyncedContentWidth(..)
+    ( SavedSearch(..)
+    , SyncedContentWidth(..)
     , SyncedCursorPosition(..)
     , SyncedDisplaySettings(..)
     , SyncedFontFamily(..)
@@ -221,10 +230,18 @@ import           TamaTsuzura.Common.Preferences
     , SyncedWritingDirection(..)
     , UserPreferencesPayload(..)
     , maxCursorOffsetValue
+    , maxSavedSearchIdLength
+    , maxSavedSearchNameLength
+    , maxSavedSearchesCount
     , maxScrollTopValue
     )
 import           TamaTsuzura.Common.Text       (ToText(..))
-import           TamaTsuzura.Common.Validation (ValidationError, maxDocumentTitleLength)
+import           TamaTsuzura.Common.Validation
+    ( ValidationError
+    , maxDocumentTitleLength
+    , maxSearchQueryLength
+    , maxTagsPerDocument
+    )
 import           TamaTsuzura.ExtensionApi      (CommandId(..), ExtensionId(..))
 #ifdef WASM
 import           GHC.Wasm.Prim                 (JSVal)
@@ -1132,6 +1149,8 @@ data UserExtensionPrefs = UserExtensionPrefs
       -- ^ 複数スロットのキーボードマクロ設定・手順データ
     , writingGoals      :: !(Map DocumentId Int)
       -- ^ 文書別の目標文字数マップ (正整数・最大 'maxStoredWritingGoals' 件)
+    , savedSearches     :: ![SavedSearch]
+      -- ^ 保存済み検索（スマートビュー）一覧 (最大 'maxSavedSearchesCount' 件)
     , syncedDisplay     :: !(Maybe SyncedDisplaySettings)
       -- ^ ユーザー別の端末共通表示設定 (11 項目、M54 以前の旧レコードは 'Nothing')
     , prefsVersion      :: !Int
@@ -1150,6 +1169,7 @@ defaultUserExtensionPrefs = UserExtensionPrefs
     , customShortcuts   = Map.empty
     , keyboardMacros    = defaultMacroStore
     , writingGoals      = Map.empty
+    , savedSearches     = []
     , syncedDisplay     = Nothing
     , prefsVersion      = 0
     , prefsDirty        = False
@@ -1175,6 +1195,7 @@ userExtensionPrefsToServerPayload prefs = UserPreferencesPayload
     , keyboardMacros    = Just (encodeMacroStoreValue prefs.keyboardMacros)
     , writingGoals      = sanitizeWritingGoalsMap
         (Map.filterWithKey (\ did _ -> not (isLocalDocumentId did)) prefs.writingGoals)
+    , savedSearches     = sanitizeSavedSearches prefs.savedSearches
     }
   where
     encodeOverrideMaybe :: ShortcutTarget -> ShortcutOverride -> Maybe (Maybe Text)
@@ -1211,6 +1232,7 @@ serverPayloadToUserExtensionPrefs ver payload existingLocalGoals =
                 ]
             , keyboardMacros    = parseMacroStoreValue payload.keyboardMacros
             , writingGoals      = sanitizeWritingGoalsMap (Map.union localOnlyGoals payload.writingGoals)
+            , savedSearches     = sanitizeSavedSearches payload.savedSearches
             , syncedDisplay     = payload.display
             , prefsVersion      = max 0 ver
             , prefsDirty        = False
@@ -1221,6 +1243,63 @@ serverPayloadToUserExtensionPrefs ver payload existingLocalGoals =
     decodeMaybeChord TargetBuiltin{}   Nothing     = Just OverrideDisabled
     decodeMaybeChord TargetExtension{} Nothing     = Nothing
     decodeMaybeChord _                 (Just rawC) = OverrideChord <$> parseKeyChord rawC
+
+-- | 保存済み検索一覧の重複 ID を排除し、サーバ検証 ('validateUserPreferencesPayload') と同一の不変条件
+-- （ID/名前/クエリ長・非制御文字・タグ/フォルダ妥当性・上限件数 'maxSavedSearchesCount'）へ安全に正規化する。
+sanitizeSavedSearches :: [SavedSearch] -> [SavedSearch]
+sanitizeSavedSearches = take maxSavedSearchesCount . go Set.empty
+  where
+    go :: Set Text -> [SavedSearch] -> [SavedSearch]
+    go _ [] = []
+    go seen (ss : rest) =
+        let cleanId :: Text
+            cleanId = Txt.take maxSavedSearchIdLength (Txt.strip (Txt.filter (not . Char.isControl) ss.ssId))
+
+            cleanName :: Text
+            cleanName = Txt.take maxSavedSearchNameLength (Txt.strip (Txt.filter (not . Char.isControl) ss.ssName))
+
+            cleanQuery :: Text
+            cleanQuery = Txt.take maxSearchQueryLength (Txt.strip (Txt.filter (not . Char.isControl) ss.ssQuery))
+
+            cleanTags :: [Text]
+            cleanTags
+                | ss.ssUntagged = []
+                | otherwise = take maxTagsPerDocument (dedupTexts [ toText tg | rawT <- ss.ssTags, Right tg <- [mkTag rawT] ])
+
+            cleanFolder :: Maybe Text
+            cleanFolder
+                | ss.ssUnfoldered = Nothing
+                | otherwise = case ss.ssFolder of
+                    Just rawFp | Right fp <- mkFolderPath rawFp -> Just (toText fp)
+                    _                                           -> Nothing
+        in  if Txt.null cleanId || Txt.null cleanName || Set.member cleanId seen
+                then go seen rest
+                else
+                    let normalized :: SavedSearch
+                        normalized = SavedSearch
+                            { ssId                = cleanId
+                            , ssName              = cleanName
+                            , ssQuery             = cleanQuery
+                            , ssTags              = cleanTags
+                            , ssTagMode           = ss.ssTagMode
+                            , ssUntagged          = ss.ssUntagged
+                            , ssFolder            = cleanFolder
+                            , ssUnfoldered        = ss.ssUnfoldered
+                            , ssIncludeSubfolders = ss.ssIncludeSubfolders
+                            , ssFormat            = ss.ssFormat
+                            , ssPinned            = ss.ssPinned
+                            , ssSort              = ss.ssSort
+                            }
+                    in  normalized : go (Set.insert cleanId seen) rest
+
+    dedupTexts :: [Text] -> [Text]
+    dedupTexts = loop Set.empty
+      where
+        loop :: Set Text -> [Text] -> [Text]
+        loop _ [] = []
+        loop seen (x : xs)
+            | Set.member x seen = loop seen xs
+            | otherwise         = x : loop (Set.insert x seen) xs
 
 -- | 文書別目標文字数マップを許可範囲および最大件数へ安全にサニタイズする。
 sanitizeWritingGoalsMap :: Map DocumentId Int -> Map DocumentId Int
@@ -1273,6 +1352,7 @@ encodeUserExtensionPrefsJson uid prefs =
         , "customShortcuts"   Aeson..= encodedShortcuts
         , "keyboardMacros"    Aeson..= encodeMacroStoreValue prefs.keyboardMacros
         , "writingGoals"      Aeson..= encodedGoals
+        , "savedSearches"     Aeson..= sanitizeSavedSearches prefs.savedSearches
         , "prefsVersion"      Aeson..= max 0 prefs.prefsVersion
         , "prefsDirty"        Aeson..= prefs.prefsDirty
         ]
@@ -1310,6 +1390,7 @@ data UserExtPrefsRecord = UserExtPrefsRecord
     , shortcutsRaw      :: !(Maybe Aeson.Value)
     , macrosRaw         :: !(Maybe Aeson.Value)
     , goalsRaw          :: !(Maybe Aeson.Value)
+    , savedSearchesRaw  :: !(Maybe Aeson.Value)
     , syncedDisplayRaw  :: !(Maybe SyncedDisplaySettings)
     , prefsVersionRaw   :: !Int
     , prefsDirtyRaw     :: !Bool
@@ -1324,6 +1405,7 @@ instance FromJSON UserExtPrefsRecord where
             <*> obj Aeson..:? "customShortcuts"
             <*> obj Aeson..:? "keyboardMacros"
             <*> obj Aeson..:? "writingGoals"
+            <*> obj Aeson..:? "savedSearches"
             <*> ((>>= AesonTypes.parseMaybe parseJSON) <$> obj Aeson..:? "syncedDisplay")
             <*> (max 0 <$> obj Aeson..:? "prefsVersion" Aeson..!= 0)
             <*> obj Aeson..:? "prefsDirty"        Aeson..!= False
@@ -1374,6 +1456,7 @@ decodeUserExtensionPrefsJson rawJson =
         , customShortcuts   = decodeCustomShortcutsValue rec.shortcutsRaw
         , keyboardMacros    = parseMacroStoreValue rec.macrosRaw
         , writingGoals      = decodeWritingGoalsValue rec.goalsRaw
+        , savedSearches     = decodeSavedSearchesValue rec.savedSearchesRaw
         , syncedDisplay     = rec.syncedDisplayRaw
         , prefsVersion      = rec.prefsVersionRaw
         , prefsDirty        = rec.prefsDirtyRaw
@@ -1390,6 +1473,16 @@ decodeUserExtensionPrefsJson rawJson =
             , Just validGoal <- [sanitizeWritingGoal rawGoal]
             ]
     decodeWritingGoalsValue _ = Map.empty
+
+    decodeSavedSearchesValue :: Maybe Aeson.Value -> [SavedSearch]
+    decodeSavedSearchesValue (Just val) = case AesonTypes.parseMaybe parseJSON val :: Maybe [Aeson.Value] of
+        Just xs -> sanitizeSavedSearches
+            [ ss
+            | rawItem <- xs
+            , Just ss <- [AesonTypes.parseMaybe parseJSON rawItem]
+            ]
+        Nothing -> []
+    decodeSavedSearchesValue Nothing = []
 
     decodeCustomShortcutsValue :: Maybe Aeson.Value -> CustomShortcutMap
     decodeCustomShortcutsValue (Just (Aeson.Object km)) = Map.fromList
@@ -1704,6 +1797,8 @@ data OfflineStore = OfflineStore
       -- ^ 指定ユーザー・文書のフル本文を IndexedDB からオンデマンドで 1 件取得する
     , searchCachedDocumentIds     :: !(UserId -> Text -> IO (Either Text [DocumentId]))
       -- ^ IndexedDB のキャッシュ文書をカーソル走査し、タイトル・本文・フォルダ・タグが一致する文書 ID 一覧のみを返す (8 件超オフライン本文検索用)
+    , searchCachedDocumentsWithMatches :: !(UserId -> Text -> IO (Either Text OfflineBodySearchResult))
+      -- ^ IndexedDB のキャッシュ文書をカーソル走査し、一致文書 ID 一覧と本文スニペット・一致件数・先頭ヒット行を返す
     , putPendingSave              :: !(PendingSyncSave -> IO (Either Text ()))
       -- ^ 未同期保存キュー項目を格納・更新し、IndexedDB トランザクション完了を保証する
     , deletePendingSave           :: !(UserId -> DocumentId -> IO ())
@@ -1889,9 +1984,64 @@ decodeCachedDocumentMaybeJson rawJson =
 decodePendingSyncSaveListJson :: Text -> Either Text [PendingSyncSave]
 decodePendingSyncSaveListJson = decodeStoreListJson "pending_saves"
 
+-- | IndexedDB カーソル全文検索のデコード済み結果 (一致文書 ID 一覧＋本文スニペット・一致件数・先頭ヒット行)。
+data OfflineBodySearchResult = OfflineBodySearchResult
+    { obsDocIds  :: ![DocumentId]
+      -- ^ 一致した文書 ID 一覧
+    , obsMatches :: !(Map DocumentId SearchMatchInfo)
+      -- ^ 肯定語一致文書ごとの本文スニペット・一致件数・先頭ヒット行マップ
+    } deriving (Eq)
+
+data OfflineBodySearchPayload = OfflineBodySearchPayload
+    { ok       :: !Bool
+    , items    :: !(Maybe [DocumentId])
+    , snippets :: !(Maybe (Map Text Aeson.Value))
+    , errMsg   :: !(Maybe Text)
+    } deriving (Eq)
+
+instance FromJSON OfflineBodySearchPayload where
+    parseJSON = Aeson.withObject "OfflineBodySearchPayload" $ \ obj ->
+        OfflineBodySearchPayload
+            <$> obj Aeson..:  "ok"
+            <*> obj Aeson..:? "items"
+            <*> obj Aeson..:? "snippets"
+            <*> obj Aeson..:? "error"
+
 -- | JSFFI の @searchCachedDocumentIds(ownerId, query)@ 応答 JSON をデコードする。
 decodeDocumentIdListJson :: Text -> Either Text [DocumentId]
 decodeDocumentIdListJson = decodeStoreListJson "cached_docs_search"
+
+-- | JSFFI の @searchCachedDocumentIds(ownerId, query)@ 応答 JSON から一致文書 ID とスニペットマップをデコードする。
+-- 旧形式（@snippets@ 欠落）や個別不正スニペットも安全に許容する。
+decodeOfflineBodySearchJson :: Text -> Either Text OfflineBodySearchResult
+decodeOfflineBodySearchJson rawJson =
+    case ePayload of
+        Left parseErr ->
+            Left ("Malformed IndexedDB cached_docs_search payload: " <> Txt.pack parseErr)
+        Right payload
+            | payload.ok ->
+                let docIds :: [DocumentId]
+                    docIds = fromMaybe [] payload.items
+
+                    rawSnips :: Map Text Aeson.Value
+                    rawSnips = fromMaybe Map.empty payload.snippets
+
+                    parsedSnips :: Map DocumentId SearchMatchInfo
+                    parsedSnips = Map.fromList
+                        [ (did, info)
+                        | (rawId, val) <- Map.toList rawSnips
+                        , Right did <- [mkDocumentId rawId]
+                        , Just info <- [AesonTypes.parseMaybe parseJSON val]
+                        ]
+                in  Right OfflineBodySearchResult
+                        { obsDocIds  = docIds
+                        , obsMatches = parsedSnips
+                        }
+            | otherwise ->
+                Left (fromMaybe "Failed to search cached_docs" payload.errMsg)
+  where
+    ePayload :: Either String OfflineBodySearchPayload
+    ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
 
 -- | JSFFI の @listSyncConflicts(ownerId)@ 応答 JSON をデコードする。
 decodeSyncConflictListJson :: Text -> Either Text [SyncConflict]
@@ -2209,6 +2359,42 @@ filterCachedDocumentsByFilter uid flt cachedDocs =
             ]
     in  sortDocumentSummaries flt.offlineSortOrder matched
 
+-- | メモリ上キャッシュ済み文書 ('CachedDocument') から、検索条件に一致した文書の本文スニペット・一致件数・先頭ヒット行を算出する。
+computeOfflineSearchMatches ::
+       UserId
+    -> OfflineDocumentFilter
+    -> [CachedDocument]
+    -> Map DocumentId SearchMatchInfo
+computeOfflineSearchMatches uid flt cachedDocs =
+    let parsedQuery :: ParsedSearchQuery
+        parsedQuery = parseSearchQueryText (Txt.strip flt.offlineRawSearch)
+    in  if null parsedQuery.includeTerms
+            then Map.empty
+            else Map.fromList
+                [ (cd.document.id, info)
+                | cd <- cachedDocs
+                , cd.ownerId == uid
+                , matchesDocumentStatus flt.offlineStatus cd.document.deletedAt
+                , matchesTagFilter flt.offlineTagFilter cd.document.tags
+                , matchesFolderFilter flt.offlineFolderFilter cd.document.folder
+                , matchesFormatFilter flt.offlineFormatFilter cd.document.format
+                , not flt.offlinePinnedOnly || cd.document.isPinned
+                , matchesSearchFields
+                    parsedQuery
+                    (toText cd.document.title)
+                    (toText cd.document.body)
+                    cd.document.folder
+                    cd.document.tags
+                , Just info <-
+                    [ computeSearchMatchInfo
+                        parsedQuery
+                        (toText cd.document.title)
+                        (toText cd.document.body)
+                        cd.document.folder
+                        cd.document.tags
+                    ]
+                ]
+
 -- | オフライン時に本文抜きキャッシュメタデータ一覧 ('CachedDocumentSummary') から
 -- 指定フィルタ条件とソート順に一致するサマリ一覧を構築する。
 filterCachedSummariesSorted ::
@@ -2409,7 +2595,8 @@ noopOfflineStore = OfflineStore
     , listCachedDocuments         = \ _ -> pure (Right [])
     , listCachedDocumentSummaries = \ _ -> pure (Right [])
     , getCachedDocument           = \ _ _ -> pure (Right Nothing)
-    , searchCachedDocumentIds     = \ _ _ -> pure (Right [])
+    , searchCachedDocumentIds          = \ _ _ -> pure (Right [])
+    , searchCachedDocumentsWithMatches = \ _ _ -> pure (Right (OfflineBodySearchResult [] Map.empty))
     , putPendingSave              = \ _ -> pure (Right ())
     , deletePendingSave           = \ _ _ -> pure ()
     , listPendingSaves            = \ _ -> pure (Right [])
@@ -2671,7 +2858,8 @@ browserOfflineStore = OfflineStore
     , listCachedDocuments         = listCachedBrowser
     , listCachedDocumentSummaries = listCachedSummariesBrowser
     , getCachedDocument           = getCachedBrowser
-    , searchCachedDocumentIds     = searchCachedIdsBrowser
+    , searchCachedDocumentIds          = searchCachedIdsBrowser
+    , searchCachedDocumentsWithMatches = searchCachedWithMatchesBrowser
     , putPendingSave              = putPendingBrowser
     , deletePendingSave           = deletePendingBrowser
     , listPendingSaves            = listPendingBrowser
@@ -2911,6 +3099,16 @@ browserOfflineStore = OfflineStore
             Nothing     -> Left "JSFFI searchCachedDocumentIds returned a non-string value"
             Just rawTxt -> decodeDocumentIdListJson rawTxt
 
+    searchCachedWithMatchesBrowser :: UserId -> Text -> IO (Either Text OfflineBodySearchResult)
+    searchCachedWithMatchesBrowser uid queryText = do
+        uidVal   <- toJSVal (toText uid)
+        queryVal <- toJSVal queryText
+        rawVal   <- jsSearchCachedDocumentIds uidVal queryVal
+        mRawTxt  <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt of
+            Nothing     -> Left "JSFFI searchCachedDocumentIds returned a non-string value"
+            Just rawTxt -> decodeOfflineBodySearchJson rawTxt
+
     putPendingBrowser :: PendingSyncSave -> IO (Either Text ())
     putPendingBrowser ps = do
         val    <- toJSVal (encodePendingSyncSaveJson ps)
@@ -3094,4 +3292,5 @@ deriving instance Show DisplaySettings
 deriving instance Show UserExtensionPrefs
 deriving instance Show DocumentCursorPosition
 deriving instance Show DocumentViewMode
+deriving instance Show OfflineBodySearchResult
 #endif

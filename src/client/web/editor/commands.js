@@ -435,7 +435,12 @@ export const commandDispatchMethods = {
         }
         break;
       case "scrollToLine":
-        this.jumpToSourceLine(cmd.line, Boolean(cmd.focus));
+        if (this.view) {
+          this.pendingJumpLine = null;
+          this.jumpToSourceLine(cmd.line, Boolean(cmd.focus));
+        } else {
+          this.pendingJumpLine = { line: cmd.line, focus: Boolean(cmd.focus) };
+        }
         break;
       case "scrollPreviewToAnchor": {
         if (
@@ -451,6 +456,36 @@ export const commandDispatchMethods = {
         }
         break;
       }
+      case "scrollActivePreviewMatch":
+        if (typeof document !== "undefined") {
+          const scrollMatch = () => {
+            this.previewScrollRafOuter = 0;
+            this.previewScrollRafInner = 0;
+            const activeMark = document.querySelector('.tt-preview-pane [data-preview-match-active="true"]');
+            if (activeMark && typeof activeMark.scrollIntoView === "function") {
+              activeMark.scrollIntoView({ block: "center", inline: "center" });
+            }
+          };
+          if (typeof cancelAnimationFrame === "function") {
+            if (this.previewScrollRafOuter) {
+              cancelAnimationFrame(this.previewScrollRafOuter);
+              this.previewScrollRafOuter = 0;
+            }
+            if (this.previewScrollRafInner) {
+              cancelAnimationFrame(this.previewScrollRafInner);
+              this.previewScrollRafInner = 0;
+            }
+          }
+          if (typeof requestAnimationFrame === "function") {
+            this.previewScrollRafOuter = requestAnimationFrame(() => {
+              this.previewScrollRafOuter = 0;
+              this.previewScrollRafInner = requestAnimationFrame(scrollMatch);
+            });
+          } else {
+            scrollMatch();
+          }
+        }
+        break;
       default:
         console.warn("[tamatsuzura] Unknown editor command:", cmd.type);
     }

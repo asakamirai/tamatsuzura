@@ -272,3 +272,32 @@
   color: var(--tt-muted);
   line-height: 1.4;
 }
+
+/* M65 Phase 2: In-Preview Search Highlights */
+.tt-preview-search-match {
+  background: var(--tt-cm-search-bg);
+  color: inherit;
+  border-radius: 2px;
+  padding-inline: 0.06em;
+  box-shadow: inset 0 0 0 1px var(--tt-cm-search-border);
+}
+
+.tt-preview-search-match-active {
+  background: var(--tt-cm-search-selected-bg);
+  color: var(--tt-cm-search-selected-text);
+  box-shadow: 0 0 0 1px var(--tt-cm-search-selected-border);
+}
+
+@media (forced-colors: active) {
+  .tt-preview-search-match {
+    background: Mark;
+    color: MarkText;
+    box-shadow: none;
+  }
+
+  .tt-preview-search-match-active {
+    background: Highlight;
+    color: HighlightText;
+    outline: 2px solid HighlightText;
+  }
+}

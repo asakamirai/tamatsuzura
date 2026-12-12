@@ -32,9 +32,11 @@ import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
     , DocumentListResponse(..)
+    , DocumentSortOrder(..)
     , FolderListResponse(..)
     , HealthStatus(..)
     , SystemVersionInfo(..)
+    , TagFilterMode(..)
     , TagListResponse(..)
     , emptySystemVersionInfo
     )
@@ -45,11 +47,12 @@ import           TamaTsuzura.Common.Auth
     , mkCsrfToken
     , mkUserId
     )
-import           TamaTsuzura.Common.Document       (Document(..), DocumentSummary(..))
+import           TamaTsuzura.Common.Document       (Document(..), DocumentFormat(..), DocumentSummary(..))
 import           TamaTsuzura.Common.Preferences
     ( BatchUpsertCursorsRequest(..)
     , BatchUpsertCursorsResponse(..)
     , CursorPositionsResponse(..)
+    , SavedSearch(..)
     , SyncedCursorPosition(..)
     , SyncedDisplaySettings(..)
     , SyncedFontFamily(..)
@@ -1399,7 +1402,22 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
             pref0.updatedAt `shouldBe` Nothing
 
             -- PUT without CSRF returns 403
-            let req1 :: UpdateUserPreferencesRequest
+            let sampleSavedSearch :: SavedSearch
+                sampleSavedSearch = SavedSearch
+                    { ssId                = "ss-active-novels"
+                    , ssName              = "執筆中の長編"
+                    , ssQuery             = "第一章 -没"
+                    , ssTags              = ["novel"]
+                    , ssTagMode           = TagModeAnd
+                    , ssUntagged          = False
+                    , ssFolder            = Just "novels"
+                    , ssUnfoldered        = False
+                    , ssIncludeSubfolders = True
+                    , ssFormat            = Just FormatMarkdown
+                    , ssPinned            = True
+                    , ssSort              = Just SortUpdatedDesc
+                    }
+                req1 :: UpdateUserPreferencesRequest
                 req1 = UpdateUserPreferencesRequest
                     { baseVersion = Just 0
                     , preferences = emptyUserPreferencesPayload
@@ -1408,6 +1426,7 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
                             , fontFamily = SyncedFontSerif
                             }
                         , enabledExtensions = ["ruby-tools", "markdown-formatter"]
+                        , savedSearches     = [sampleSavedSearch]
                         }
                     }
             resNoCsrf <- sendRequest app Http.methodPut "/api/auth/preferences"
@@ -1426,6 +1445,7 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
             pref1 <- decodeBody resPut1 :: IO UserPreferencesResponse
             pref1.version `shouldBe` 1
             pref1.preferences.enabledExtensions `shouldBe` ["markdown-formatter", "ruby-tools"]
+            pref1.preferences.savedSearches `shouldBe` [sampleSavedSearch]
 
             -- Stale base_version returns 409 Conflict with field=base_version
             resStale <- sendRequest app Http.methodPut "/api/auth/preferences"

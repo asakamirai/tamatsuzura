@@ -552,6 +552,8 @@ data EditorCommand
       -- ^ 指定 1 始まり行番号へカーソル移動・スクロールする (行番号, 移動後にエディタへフォーカスするか)
     | CmdScrollPreviewToAnchor !Text
       -- ^ プレビューペイン内の指定見出しアンカー ID (@tt-md-h-...@) へスクロールする
+    | CmdScrollActivePreviewMatch
+      -- ^ プレビュー内検索で強調表示中のアクティブ一致要素 (@[data-preview-match-active="true"]@) へスクロールする
     deriving (Eq)
 
 instance ToJSON EditorCommand where
@@ -728,6 +730,9 @@ instance ToJSON EditorCommand where
         [ "type"     Aeson..= ("scrollPreviewToAnchor" :: Text)
         , "anchorId" Aeson..= anchorId
         ]
+    toJSON CmdScrollActivePreviewMatch = Aeson.object
+        [ "type" Aeson..= ("scrollActivePreviewMatch" :: Text)
+        ]
 
 -- | CodeMirror 6 から同期回収した未反映本文ペイロード。
 -- 遅延・切替直後の文書間汚染を防ぐため、エディタ側の @docId@ および @syncVersion@ を併送する。
@@ -758,6 +763,8 @@ data EditorEvent
       -- ^ 検索 (@Ctrl+F@) または置換 (@Ctrl+H@) ショートカットが押された (置換欄展開フラグ, 選択語からの初期検索語)
     | EvtCloseSearch
       -- ^ 検索パネル内で @Escape@ が押され閉じる要求が発生した
+    | EvtPreviewFindStep !Bool
+      -- ^ プレビュー専用モード (@ModePreview@) での検索一致ステップ移動要求 (@True@: 次へ、@False@: 前へ)
     | EvtSearchStatus !EditorSearchStatus
       -- ^ 検索一致件数や正規表現エラー状態が更新された
     | EvtHistoryState !Bool !Bool
@@ -853,6 +860,9 @@ instance FromJSON EditorEvent where
                     <*> obj Aeson..:? "initialQuery"
             "closeSearch" ->
                 pure EvtCloseSearch
+            "previewFindStep" ->
+                EvtPreviewFindStep
+                    <$> obj Aeson..:? "forward" Aeson..!= True
             "searchStatus" -> do
                 cnt    <- obj Aeson..:  "matchCount"
                 act    <- obj Aeson..:  "activeMatch"

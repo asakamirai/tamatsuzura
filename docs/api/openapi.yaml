@@ -1820,6 +1820,29 @@ components:
           type: string
           description: Unified diff from `from_revision` body to `to_revision` body (empty string when identical)
 
+    SearchMatchInfo:
+      type: object
+      required:
+        - snippet
+        - match_count
+      properties:
+        snippet:
+          type: string
+          description: Body excerpt around the first matching term with normalized whitespace and ellipsis markers (empty string when matched only in metadata)
+          example: "…主人公が旅立つ scene one の本文…"
+        match_count:
+          type: integer
+          minimum: 1
+          maximum: 999
+          description: Total positive search term match count across body and metadata (capped at 999)
+          example: 3
+        first_hit_line:
+          type: integer
+          minimum: 1
+          nullable: true
+          description: 1-based line number of the earliest body match (omitted or null when only metadata matched)
+          example: 12
+
     DocumentListResponse:
       type: object
       required:
@@ -1835,6 +1858,11 @@ components:
           minimum: 0
           description: Total matching document count before limit/offset pagination
           example: 12
+        search_matches:
+          type: object
+          description: Optional per-document search snippet, match count, and first body hit line keyed by `DocumentId` (included when `q` contains positive search terms)
+          additionalProperties:
+            $ref: '#/components/schemas/SearchMatchInfo'
 
     TagListResponse:
       type: object
@@ -1998,6 +2026,77 @@ components:
             type: integer
             minimum: 1
             maximum: 10000000
+        saved_searches:
+          type: array
+          maxItems: 32
+          description: Saved search (smart view) filter presets synced across devices (max 32 unique IDs)
+          items:
+            $ref: '#/components/schemas/SavedSearch'
+
+    SavedSearch:
+      type: object
+      required:
+        - id
+        - name
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Stable unique identifier used for 3-way merge
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Display label of the saved search
+        query:
+          type: string
+          maxLength: 200
+          default: ""
+          description: Search query text (`q`)
+        tags:
+          type: array
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/Tag'
+          default: []
+          description: Selected tag filters (normalized to empty when `untagged` is true)
+        tag_mode:
+          type: string
+          enum: [and, or]
+          default: and
+          description: Multi-tag combination mode
+        untagged:
+          type: boolean
+          default: false
+          description: Match only untagged documents
+        folder:
+          allOf:
+            - $ref: '#/components/schemas/FolderPath'
+          nullable: true
+          description: Selected folder filter (normalized to null when `unfoldered` is true)
+        unfoldered:
+          type: boolean
+          default: false
+          description: Match only root-level unfoldered documents
+        include_subfolders:
+          type: boolean
+          default: true
+          description: Include subfolders when `folder` is set
+        format:
+          allOf:
+            - $ref: '#/components/schemas/DocumentFormat'
+          nullable: true
+          description: Optional document format filter
+        pinned:
+          type: boolean
+          default: false
+          description: Match only pinned documents
+        sort:
+          allOf:
+            - $ref: '#/components/schemas/DocumentSortOrder'
+          nullable: true
+          description: Optional document sort order override
 
     UserPreferencesResponse:
       type: object

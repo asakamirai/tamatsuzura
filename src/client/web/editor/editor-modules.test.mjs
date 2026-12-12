@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { shortcutMethods } from "./shortcuts.js";
+import { buildDispatchMap } from "../shortcut-keymap.js";
 
 const EDITOR_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.dirname(EDITOR_DIR);
@@ -149,5 +151,202 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
       shortcutsSrc.includes("this.flushPendingCursorMoved()"),
       "flushPendingBeforeShortcutEmit must flush pending throttled cursorMoved"
     );
+
+    // M65 Phase 2: pending jump line before mount, scrollActivePreviewMatch, and ModePreview search shortcuts
+    assert.ok(entrySrc.includes("this.pendingJumpLine"), "editor-entry must handle pendingJumpLine on mount");
+    assert.ok(entrySrc.includes("isPreviewVisibleForSearch"), "editor-entry must detect visible preview pane for search");
+    const commandsSrc = fs.readFileSync(path.join(EDITOR_DIR, "commands.js"), "utf8");
+    assert.ok(commandsSrc.includes("scrollActivePreviewMatch"), "commands.js must implement scrollActivePreviewMatch");
+    assert.ok(commandsSrc.includes('[data-preview-match-active="true"]'), "scrollActivePreviewMatch must target active mark");
+    assert.ok(shortcutsSrc.includes("previewFindStep"), "shortcuts.js must emit previewFindStep in ModePreview");
+  });
+
+  it("dispatches ModePreview search Enter, F3/Shift+F3, Escape, and Ctrl+F selection even when CodeMirror view stays mounted (M65 Phase 2)", () => {
+    const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const prevWin = Object.getOwnPropertyDescriptor(globalThis, "window");
+    try {
+      let hasSearchPanel = true;
+      let focusCalled = false;
+      const previewTextNode = { nodeType: 3 };
+      const sidebarTextNode = { nodeType: 3 };
+      const previewPaneEl = {
+        contains: (n) => n === previewTextNode,
+      };
+      const fakeDom = {
+        contains: () => false,
+      };
+      let mockSelection = {
+        isCollapsed: false,
+        anchorNode: previewTextNode,
+        focusNode: previewTextNode,
+        toString: () => "プレビュー選択語",
+      };
+
+      Object.defineProperty(globalThis, "document", {
+        configurable: true,
+        value: {
+          querySelector: (sel) => {
+            if (sel === ".tt-search-panel") {
+              return hasSearchPanel ? {} : null;
+            }
+            if (sel === ".tt-preview-pane") {
+              return previewPaneEl;
+            }
+            if (sel === ".tt-editor-shell") {
+              return { offsetParent: {} };
+            }
+            if (sel === ".tt-app:not(.tt-app-auth)") {
+              return {};
+            }
+            return null;
+          },
+        },
+      });
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: {
+          getSelection: () => mockSelection,
+        },
+      });
+
+      const emitted = [];
+      const mgr = Object.assign(Object.create(shortcutMethods), {
+        // Mounted hidden CodeMirror view (exact ModePreview DOM state)
+        view: {
+          dom: fakeDom,
+          focus: () => {
+            focusCalled = true;
+          },
+          state: {
+            selection: { main: { empty: false, from: 0, to: 10 } },
+            sliceDoc: () => "HIDDEN_CM_SELECTION",
+          },
+        },
+        activeSearch: null,
+        isRecordingShortcut: false,
+        currentReadOnly: false,
+        shortcutDispatchMap: buildDispatchMap([
+          { target: "builtin:find", chord: "Mod+F" },
+          { target: "builtin:find_next", chord: "F3" },
+          { target: "builtin:find_previous", chord: "Shift+F3" },
+        ]),
+        isEditorVisibleForSearch: () => false,
+        isPreviewVisibleForSearch: () => true,
+        flushPendingSearch: () => {},
+        hasValidActiveSearch: () => false,
+        emit: (ev) => emitted.push(ev),
+      });
+
+      const mkKeyEvent = (props) => {
+        let prevented = false;
+        let stopped = false;
+        return {
+          key: "",
+          code: "",
+          ctrlKey: false,
+          metaKey: false,
+          altKey: false,
+          shiftKey: false,
+          isComposing: false,
+          keyCode: 0,
+          target: { id: "", tagName: "DIV", closest: () => null },
+          preventDefault() {
+            prevented = true;
+          },
+          stopPropagation() {
+            stopped = true;
+          },
+          get _prevented() {
+            return prevented;
+          },
+          get _stopped() {
+            return stopped;
+          },
+          ...props,
+        };
+      };
+
+      // 1. Enter / Shift+Enter inside #tt-search-query-input steps preview matches despite truthy this.view
+      const evEnter = mkKeyEvent({
+        key: "Enter",
+        code: "Enter",
+        target: { id: "tt-search-query-input", tagName: "INPUT", closest: (s) => (s === ".tt-search-panel" ? {} : null) },
+      });
+      mgr.handleGlobalKeyDown(evEnter);
+      assert.equal(evEnter._prevented, true);
+      assert.deepEqual(emitted.at(-1), { type: "previewFindStep", forward: true });
+
+      const evShiftEnter = mkKeyEvent({
+        key: "Enter",
+        code: "Enter",
+        shiftKey: true,
+        target: { id: "tt-search-query-input", tagName: "INPUT", closest: (s) => (s === ".tt-search-panel" ? {} : null) },
+      });
+      mgr.handleGlobalKeyDown(evShiftEnter);
+      assert.deepEqual(emitted.at(-1), { type: "previewFindStep", forward: false });
+
+      // 2. F3 / Shift+F3 steps preview matches when search panel is open, and does nothing when closed
+      const evF3 = mkKeyEvent({ key: "F3", code: "F3" });
+      mgr.handleGlobalKeyDown(evF3);
+      assert.equal(evF3._prevented, true);
+      assert.deepEqual(emitted.at(-1), { type: "previewFindStep", forward: true });
+
+      const evShiftF3 = mkKeyEvent({ key: "F3", code: "F3", shiftKey: true });
+      mgr.handleGlobalKeyDown(evShiftF3);
+      assert.deepEqual(emitted.at(-1), { type: "previewFindStep", forward: false });
+
+      hasSearchPanel = false;
+      const beforeClosedCount = emitted.length;
+      const evF3Closed = mkKeyEvent({ key: "F3", code: "F3" });
+      mgr.handleGlobalKeyDown(evF3Closed);
+      assert.equal(evF3Closed._prevented, false);
+      assert.equal(emitted.length, beforeClosedCount);
+      hasSearchPanel = true;
+
+      // 3. Ctrl+F seeds from .tt-preview-pane window.getSelection() (not hidden CodeMirror selection)
+      const evFind = mkKeyEvent({ key: "f", code: "KeyF", ctrlKey: true });
+      mgr.handleGlobalKeyDown(evFind);
+      assert.deepEqual(emitted.at(-1), { type: "openSearch", showReplace: false, initialQuery: "プレビュー選択語" });
+
+      // Selection outside .tt-preview-pane is ignored
+      mockSelection = {
+        isCollapsed: false,
+        anchorNode: sidebarTextNode,
+        focusNode: sidebarTextNode,
+        toString: () => "サイドバー選択",
+      };
+      const evFindOutside = mkKeyEvent({ key: "f", code: "KeyF", ctrlKey: true });
+      mgr.handleGlobalKeyDown(evFindOutside);
+      assert.deepEqual(emitted.at(-1), { type: "openSearch", showReplace: false, initialQuery: null });
+
+      // 4. Escape in ModePreview closes search WITHOUT focusing hidden CodeMirror view,
+      //    and does NOT hijack Escape inside an unrelated sidebar input
+      const evEscSidebar = mkKeyEvent({
+        key: "Escape",
+        code: "Escape",
+        target: { id: "sidebar-search", tagName: "INPUT", closest: () => null },
+      });
+      const beforeSidebarEsc = emitted.length;
+      mgr.handleGlobalKeyDown(evEscSidebar);
+      assert.equal(evEscSidebar._prevented, false);
+      assert.equal(emitted.length, beforeSidebarEsc);
+
+      const evEscPreview = mkKeyEvent({ key: "Escape", code: "Escape" });
+      mgr.handleGlobalKeyDown(evEscPreview);
+      assert.equal(evEscPreview._prevented, true);
+      assert.deepEqual(emitted.at(-1), { type: "closeSearch" });
+      assert.equal(focusCalled, false);
+    } finally {
+      if (prevDoc) {
+        Object.defineProperty(globalThis, "document", prevDoc);
+      } else {
+        delete globalThis.document;
+      }
+      if (prevWin) {
+        Object.defineProperty(globalThis, "window", prevWin);
+      } else {
+        delete globalThis.window;
+      }
+    }
   });
 });

@@ -74,10 +74,11 @@ import           TamaTsuzura.Client.Markdown
     ( CodeBlockCopyConfig(..)
     , LocatedMarkdownBlock
     , OutlineHeading(..)
+    , PreviewSearchSpec(..)
     , activeOutlineHeadingIndex
     , extractOutlineHeadingsFast
     , parseMarkdownLocated
-    , renderLocatedMarkdownBlocksWithOptions
+    , renderLocatedMarkdownBlocksWithSearch
     )
 import           TamaTsuzura.Client.OfflineSync
     ( DisplaySettings(..)
@@ -266,8 +267,8 @@ viewActiveEditor msgs state doc
 
     searchPanelSlot :: View () () ClientState ClientAction
     searchPanelSlot
-        | state.searchPanel.isOpen && state.editorViewMode /= ModePreview =
-            viewSearchPanel msgs state.searchPanel readOnly
+        | state.searchPanel.isOpen =
+            viewSearchPanel msgs state.searchPanel readOnly (state.editorViewMode == ModePreview)
         | otherwise = H.div_ [ HP.class_ "tt-slot-empty" ] []
 
     historyPanelSlot :: View () () ClientState ClientAction
@@ -434,12 +435,11 @@ viewEditorToolbar msgs state doc
                    ]
                 <> [ H.div_ [ HP.class_ (ms toolbarMenuPanelClass) ]
                         ( [ H.button_
-                                ( [ HP.type_ "button"
-                                  , HP.class_ (ms searchBtnClass)
-                                  , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionSearchToggle ScFind))
-                                  , HE.onClick (ToggleSearchPanel False)
-                                  ] <> disabledAttr (state.editorViewMode == ModePreview)
-                                )
+                                [ HP.type_ "button"
+                                , HP.class_ (ms searchBtnClass)
+                                , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionSearchToggle ScFind))
+                                , HE.onClick (ToggleSearchPanel False)
+                                ]
                                 [ text (ms msgs.actionSearchToggle) ]
                           ]
                             <> [ H.button_
@@ -1063,8 +1063,8 @@ viewMetadataPanel msgs state readOnly =
             ]
             [ text (ms ("#" <> toText item.tag)) ]
 
-viewSearchPanel :: UiMessages -> SearchPanelState -> Bool -> View () () ClientState ClientAction
-viewSearchPanel msgs sp readOnly =
+viewSearchPanel :: UiMessages -> SearchPanelState -> Bool -> Bool -> View () () ClientState ClientAction
+viewSearchPanel msgs sp readOnly isPreviewMode =
     H.div_ [ HP.class_ "tt-search-panel", HP.role_ "search" ]
         [ H.div_ [ HP.class_ "tt-search-row" ]
             [ H.input_
@@ -1091,11 +1091,14 @@ viewSearchPanel msgs sp readOnly =
                 ]
                 [ text (ms msgs.searchWholeWordLabel) ]
             , H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms (toggleBtnClass sp.useRegex))
-                , HP.aria_ "pressed" (if sp.useRegex then "true" else "false")
-                , HE.onClick ToggleSearchRegex
-                ]
+                ( [ HP.type_ "button"
+                  , HP.class_ (ms (toggleBtnClass (not isPreviewMode && sp.useRegex)))
+                  , HP.aria_ "pressed" (if not isPreviewMode && sp.useRegex then "true" else "false")
+                  , HE.onClick ToggleSearchRegex
+                  ]
+                    <> disabledAttr isPreviewMode
+                    <> [ HP.title_ (ms msgs.organizeUi.previewSearchRegexDisabled) | isPreviewMode ]
+                )
                 [ text (ms msgs.searchRegexLabel) ]
             , H.span_ [ HP.class_ "tt-search-counter" ]
                 [ text (ms (formatSearchMatchCounter msgs sp)) ]
@@ -1111,7 +1114,7 @@ viewSearchPanel msgs sp readOnly =
                 , HE.onClick FindNextMatch
                 ]
                 [ text (ms msgs.searchNextLabel) ]
-            , if not readOnly
+            , if not readOnly && not isPreviewMode
                 then H.button_
                     [ HP.type_ "button"
                     , HP.class_ (ms (toggleBtnClass sp.showReplace))
@@ -1126,7 +1129,7 @@ viewSearchPanel msgs sp readOnly =
                 ]
                 [ text (ms msgs.actionDismissError) ]
             ]
-        , if sp.showReplace && not readOnly
+        , if sp.showReplace && not readOnly && not isPreviewMode
             then H.div_ [ HP.class_ "tt-search-row" ]
                 [ H.input_
                     [ HP.id_ "tt-replace-input"
@@ -1439,8 +1442,20 @@ viewEditorWorkspace msgs state =
                         isVerticalPreview :: Bool
                         isVerticalPreview =
                             state.displaySettings.previewWritingDirection == WritingVertical
+                        mPreviewSearch :: Maybe PreviewSearchSpec
+                        mPreviewSearch
+                            | state.editorViewMode == ModePreview
+                                && state.searchPanel.isOpen
+                                && not (Txt.null state.searchPanel.query) =
+                                Just PreviewSearchSpec
+                                    { psQuery         = state.searchPanel.query
+                                    , psCaseSensitive = state.searchPanel.caseSensitive
+                                    , psWholeWord     = state.searchPanel.wholeWord
+                                    , psActiveMatch   = state.searchPanel.activeMatch
+                                    }
+                            | otherwise = Nothing
                     in  H.div_ [ HP.class_ "tt-preview-content-wrap" ]
-                            ( renderLocatedMarkdownBlocksWithOptions (Just codeCopyCfg) isVerticalPreview visibleBlocks
+                            ( renderLocatedMarkdownBlocksWithSearch (Just codeCopyCfg) isVerticalPreview mPreviewSearch visibleBlocks
                             : [ H.div_ [ HP.class_ "tt-truncate-bar" ]
                                     [ H.span_ [] [ text (ms msgs.previewTruncatedNotice) ]
                                     , H.div_ [ HP.class_ "tt-truncate-actions" ]

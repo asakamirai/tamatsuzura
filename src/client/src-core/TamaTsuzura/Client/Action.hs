@@ -91,6 +91,7 @@ import           TamaTsuzura.Client.OfflineSync
     , LayoutDensity(..)
     , MobileToolbarPosition(..)
     , NetworkStatus(..)
+    , OfflineBodySearchResult(..)
     , PendingSyncSave(..)
     , PreviewWritingDirection(..)
     , SyncConflict(..)
@@ -371,6 +372,16 @@ data ClientAction
       -- ^ サブフォルダ含むオプションの変更
     | ClearFilters
       -- ^ 検索・タグ・フォルダフィルタの一括解除
+    | ToggleSavedSearchForm
+      -- ^ 保存済み検索の作成入力フォームを開閉する
+    | UpdateSavedSearchName !Text
+      -- ^ 保存済み検索の名前入力欄を更新する
+    | SaveCurrentSearch
+      -- ^ 現在のフィルタ・検索条件を保存済み検索（スマートビュー）として登録する
+    | ApplySavedSearch !Text
+      -- ^ 指定 ID の保存済み検索を 1 クリックでフィルタへ適用する
+    | DeleteSavedSearch !Text
+      -- ^ 指定 ID の保存済み検索を削除する
     | TogglePinDocument !DocumentId
       -- ^ 指定稼働中文書のピン留め状態を切り替える (オンライン軽量 API / オフラインキュー両対応)
     | DocumentPinToggled !Int !DocumentId !Bool !(Either ApiClientError DocumentSummary)
@@ -389,6 +400,8 @@ data ClientAction
       -- ^ オフライン複製ローカル文書の確定結果
     | RequestOpenDocument !DocumentId
       -- ^ 文書を開く要求 (未保存変更があれば確認ダイアログ)
+    | RequestOpenSearchResult !DocumentId
+      -- ^ サイドバー検索結果クリック経由で文書を開き、エディタ内検索連携と先頭一致行ジャンプを行う要求
     | DocumentLoaded !Int !DocumentId !(Either ApiClientError Document)
       -- ^ @GET /api/documents/{id}@ の結果受信 (認証セッション世代番号, 文書 ID, 結果)
     | SelectedDocumentRefreshed !Int !Int !DocumentId !(Either ApiClientError Document)
@@ -729,8 +742,8 @@ data ClientAction
       -- ^ 他タブ通知に伴うクリーン状態文書のバックグラウンド再読込結果 (認証世代, 文書 ID, 削除通知由来か, 結果)
     | TabPendingReloaded !Int !(Either Text [CachedDocumentSummary]) !(Either Text [PendingSyncSave]) !(Either Text [SyncConflict])
       -- ^ 他タブ通知に伴うキャッシュサマリ・未同期キュー・競合退避の再読込結果 (認証世代, 各結果)
-    | OfflineBodySearchFinished !Int !Int !(Either Text [DocumentId])
-      -- ^ オフライン検索時に IndexedDB カーソル走査で見つかった本文一致文書 ID 一覧 (認証世代, 一覧世代, 結果)
+    | OfflineBodySearchFinished !Int !Int !(Either Text OfflineBodySearchResult)
+      -- ^ オフライン検索時に IndexedDB カーソル走査で見つかった本文一致文書 ID 一覧とスニペットマップ (認証世代, 一覧世代, 結果)
     | StoredDraftProbed !Int !DocumentId !(Either ApiClientError Document)
       -- ^ 起動時の複数孤立ドラフト検出用バックグラウンド GET 応答 (認証世代, 文書 ID, 結果)
     | SyncConflictPersisted !Int !DocumentId !(Either Text ())
@@ -1000,7 +1013,7 @@ isAppCommandDisabled state appCmdId =
             AppCmdImportDocument        -> not isAuthed || isCreatingOrImporting
             AppCmdOpenBackupZipModal    -> not isAuthed || state.isLoggingOut || (hasBlockingModalOpen state && not state.backupZip.backupModalOpen)
             AppCmdPrintDocument         -> not hasDoc
-            AppCmdToggleSearch          -> not hasDoc || state.editorViewMode == ModePreview || sidePanelOpen
+            AppCmdToggleSearch          -> not hasDoc || sidePanelOpen
             AppCmdToggleReplace         -> not hasDoc || readOnly || state.editorViewMode == ModePreview || sidePanelOpen
             AppCmdToggleMetadata        -> not hasDoc
             AppCmdToggleHistory         -> not hasDoc || isOffline || isLocalDoc
@@ -1315,6 +1328,7 @@ requiresPendingBodyFlush action = case action of
     UpdateDraftFormat{}                  -> True
     ConfirmSaveAndNavigate               -> True
     RequestOpenDocument{}                -> True
+    RequestOpenSearchResult{}            -> True
     RequestCreateDocument                -> True
     DuplicateDocument{}                  -> True
     RequestStatusFilter{}                -> True
@@ -1340,6 +1354,7 @@ mayAffectPreview action = case action of
     EditorEventReceived EvtBodyDirty{}                 -> False
     EditorEventReceived EvtOpenSearch{}                -> False
     EditorEventReceived EvtCloseSearch                 -> False
+    EditorEventReceived EvtPreviewFindStep{}           -> False
     EditorEventReceived EvtSaveShortcut                -> False
     EditorEventReceived EvtOpenCommandPalette          -> False
     EditorEventReceived EvtOpenQuickSwitcher           -> False
@@ -1489,6 +1504,11 @@ mayAffectPreview action = case action of
     ToggleDraftTagSuggestion{}            -> False
     DraftStorageEventReceived{}           -> False
     OfflineBodySearchFinished{}           -> False
+    ToggleSavedSearchForm                 -> False
+    UpdateSavedSearchName{}               -> False
+    SaveCurrentSearch                     -> False
+    ApplySavedSearch{}                    -> False
+    DeleteSavedSearch{}                   -> False
     StoredDraftProbed{}                   -> False
     SyncConflictPersisted{}               -> False
     InitialRouteLoaded{}                  -> False
@@ -1710,6 +1730,7 @@ shouldCloseOverflowMenus action = case action of
     RequestLogout          -> True
     RequestCreateDocument  -> True
     RequestOpenDocument{}  -> True
+    RequestOpenSearchResult{} -> True
     ReturnToList           -> True
     SaveCurrentDocument    -> True
     EditorUndoClicked      -> True
@@ -1733,6 +1754,7 @@ shouldCloseOverflowMenus action = case action of
     SelectSortOrder{}      -> True
     SubmitListSearch       -> True
     ClearFilters           -> True
+    ApplySavedSearch{}     -> True
     ToggleListFilters      -> True
     RequestBulkExport      -> True
     BrowserPopState{}      -> True
@@ -1917,6 +1939,12 @@ mayChangeSelectedDocument action = case action of
     ExportFinished{}                          -> False
     DraftStorageEventReceived{}               -> False
     OfflineBodySearchFinished{}               -> False
+    ToggleSavedSearchForm                     -> False
+    UpdateSavedSearchName{}                   -> False
+    SaveCurrentSearch                         -> False
+    ApplySavedSearch{}                        -> False
+    DeleteSavedSearch{}                       -> False
+    EditorEventReceived EvtPreviewFindStep{}  -> False
     StoredDraftProbed{}                       -> False
     DismissError                              -> False
     DismissNotice                             -> False

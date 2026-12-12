@@ -25,6 +25,11 @@ module TamaTsuzura.Client.Update.Documents
     , handleToggleFolderTreeExpand
     , handleToggleIncludeSubfolders
     , handleClearFilters
+    , handleToggleSavedSearchForm
+    , handleUpdateSavedSearchName
+    , handleSaveCurrentSearch
+    , handleApplySavedSearch
+    , handleDeleteSavedSearch
     , handleTogglePinDocument
     , handleDocumentPinToggled
     , handleOfflinePinSourceLoaded
@@ -34,6 +39,7 @@ module TamaTsuzura.Client.Update.Documents
     , handleOfflineDuplicateSourceLoaded
     , handleLocalDocumentDuplicated
     , handleRequestOpenDocument
+    , handleRequestOpenSearchResult
     , handleSelectedDocumentRefreshed
     , handleDocumentLoaded
     , handleRequestCreateDocument
@@ -76,17 +82,20 @@ module TamaTsuzura.Client.Update.Documents
 
 import           Control.Monad                   (unless, when)
 import           Control.Monad.State.Class       (get)
+import qualified Data.Char                       as Char
 import           Data.Either                     (fromRight, isRight)
 import           Data.Foldable                   (for_)
 import           Data.Function                   ((&))
 import           Data.List                       (find)
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
-import           Data.Maybe                      (isJust, isNothing, maybeToList)
+import           Data.Maybe                      (fromMaybe, isJust, isNothing, maybeToList)
 import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
+import           Data.Word                       (Word64)
+import           Numeric                         (showHex)
 import           Miso                            (Effect, io, io_, modify)
 import           TamaTsuzura.Client.Api
     ( ApiClient
@@ -105,6 +114,7 @@ import           TamaTsuzura.Client.DraftStorage
     )
 import           TamaTsuzura.Client.EditorBridge
     ( EditorCommand(..)
+    , EditorSearchParams(..)
     , computeTextStats
     )
 import           TamaTsuzura.Client.FolderTree
@@ -178,6 +188,17 @@ import           TamaTsuzura.Common.Document
     , isTrashed
     , toDocumentSummary
     )
+import           TamaTsuzura.Common.Preferences
+    ( SavedSearch(..)
+    , maxSavedSearchesCount
+    , maxSavedSearchNameLength
+    )
+import           TamaTsuzura.Common.Search
+    ( ParsedSearchQuery(..)
+    , SearchMatchInfo(..)
+    , SearchTerm(..)
+    , parseSearchQueryText
+    )
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Common.Validation   (maxTagsPerDocument)
 
@@ -212,6 +233,9 @@ import           TamaTsuzura.Client.State
     , PendingNavigation(..)
     , FilterState(..)
     , defaultFilterState
+    , applySavedSearchToFilterState
+    , filterStateToSavedSearch
+    , PendingSearchJump(..)
     , EditorDraft(..)
     , emptyEditorDraft
     , DraftReconcileResult(..)
@@ -254,6 +278,7 @@ import           TamaTsuzura.Client.State.Helpers
     , setFilterIncludeSubfolders
     , normalizeViewMode
     , resolveDocumentViewMode
+    , syncPreviewSearchStatus
     , clearSelectedDocumentState
     )
 import           TamaTsuzura.Client.Update.Core
@@ -279,6 +304,7 @@ import           TamaTsuzura.Client.Update.Core
     , stashSaveConflictFromDraft
     , syncEditorFromCurrentState
     , syncEditorForOpen
+    , applyPendingSearchJumpIfMatched
     , persistExplicitDocViewMode
     , loadRevisionListForDocument
     )
@@ -310,7 +336,7 @@ handleDocumentsLoaded env seqNo reqSeq eDocs =
                 let q :: Text
                     q = Txt.strip stAfter.filterState.searchInput
                 in  unless (Txt.null q) $
-                        io (OfflineBodySearchFinished seqNo reqSeq <$> env.offlineStore.searchCachedDocumentIds uid q)
+                        io (OfflineBodySearchFinished seqNo reqSeq <$> env.offlineStore.searchCachedDocumentsWithMatches uid q)
 
 -- | 'LoadMoreDocuments' アクションを処理する: 文書一覧・ゴミ箱の次ページを追加読み込みする (@offset = length documentSummaries@)
 handleLoadMoreDocuments :: ClientEnv -> Effect () () ClientState ClientAction
@@ -418,6 +444,7 @@ handleUpdateListSearchInput env txt = do
         nextDebSeq = st.listSearchDebounceSeq + 1
     modify $ \ s -> s
         { filterState           = s.filterState { searchInput = txt }
+        , listSearchMatches     = Map.empty
         , listSearchDebounceSeq = nextDebSeq
         }
     if wasNonEmpty && isNowEmpty
@@ -538,9 +565,122 @@ handleClearFilters env = do
         { filterState = (setFilterStatus st.filterState.status defaultFilterState)
             { sortOrder = st.filterState.sortOrder
             }
-        , lastError   = Nothing
+        , listSearchMatches = Map.empty
+        , lastError         = Nothing
         }
     reloadDocumentsForCurrentFilter env
+
+-- | 'ToggleSavedSearchForm' アクションを処理する: 保存済み検索の作成フォームを開閉する
+handleToggleSavedSearchForm :: Effect () () ClientState ClientAction
+handleToggleSavedSearchForm =
+    modify $ \ st ->
+        let nextOpen :: Bool
+            nextOpen = not st.savedSearchFormOpen
+        in  st
+                { savedSearchFormOpen  = nextOpen
+                , savedSearchNameInput = if nextOpen then st.savedSearchNameInput else ""
+                }
+
+-- | 'UpdateSavedSearchName' アクションを処理する: 保存済み検索の名前入力欄を更新する
+handleUpdateSavedSearchName :: Text -> Effect () () ClientState ClientAction
+handleUpdateSavedSearchName txt =
+    modify (\ st -> st { savedSearchNameInput = txt })
+
+-- | 'SaveCurrentSearch' アクションを処理する: 現在の検索・絞込条件を保存済み検索（スマートビュー）として保存・同期する
+handleSaveCurrentSearch :: ClientEnv -> Effect () () ClientState ClientAction
+handleSaveCurrentSearch env = do
+    st <- get
+    let oUi :: OrganizeUiMessages
+        oUi = env.messages.organizeUi
+
+        rawName :: Text
+        rawName = Txt.strip st.savedSearchNameInput
+    if isNothing (currentUserProfile st)
+        then pure ()
+        else if Txt.null rawName || Txt.any Char.isControl rawName
+            then modify (setAutoDismissNotice oUi.noticeSavedSearchNameEmpty)
+            else if length st.savedSearches >= maxSavedSearchesCount
+                then modify (setAutoDismissNotice oUi.noticeSavedSearchLimitReached)
+                else do
+                    let clippedName :: Text
+                        clippedName = Txt.take maxSavedSearchNameLength rawName
+
+                        existingIds :: Set Text
+                        existingIds = Set.fromList (map (.ssId) st.savedSearches)
+
+                        draftEntry :: SavedSearch
+                        draftEntry = filterStateToSavedSearch "" clippedName st.filterState
+
+                        newId :: Text
+                        newId = generateUniqueSavedSearchId existingIds draftEntry
+
+                        savedEntry :: SavedSearch
+                        savedEntry = draftEntry { ssId = newId }
+                    modify $ \ s -> setAutoDismissNotice oUi.noticeSavedSearchSaved s
+                        { savedSearches        = s.savedSearches <> [savedEntry]
+                        , savedSearchFormOpen  = False
+                        , savedSearchNameInput = ""
+                        , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+                        }
+                    persistCurrentUserPrefs env
+  where
+    generateUniqueSavedSearchId :: Set Text -> SavedSearch -> Text
+    generateUniqueSavedSearchId existing ss =
+        let seed :: Text
+            seed = Txt.intercalate "|"
+                [ ss.ssName
+                , ss.ssQuery
+                , Txt.intercalate "," ss.ssTags
+                , toText ss.ssTagMode
+                , if ss.ssUntagged then "1" else "0"
+                , fromMaybe "" ss.ssFolder
+                , if ss.ssUnfoldered then "1" else "0"
+                , maybe "" toText ss.ssFormat
+                , if ss.ssPinned then "1" else "0"
+                , maybe "" toText ss.ssSort
+                ]
+
+            fnvHash :: Word64
+            fnvHash = Txt.foldl'
+                (\ acc ch -> (acc * 1099511628211) + fromIntegral (Char.ord ch))
+                14695981039346656037
+                seed
+
+            baseId :: Text
+            baseId = "ss-" <> Txt.pack (showHex fnvHash "")
+
+            pick :: Int -> Text
+            pick !n =
+                let candidate :: Text
+                    candidate = if n == 0 then baseId else baseId <> "-" <> Txt.pack (show n)
+                in  if Set.member candidate existing then pick (n + 1) else candidate
+        in  pick 0
+
+-- | 'ApplySavedSearch' アクションを処理する: 指定 ID の保存済み検索を 1 クリックでフィルタへ適用して再検索する
+handleApplySavedSearch :: ClientEnv -> Text -> Effect () () ClientState ClientAction
+handleApplySavedSearch env targetId = do
+    st <- get
+    case find (\ ss -> ss.ssId == targetId) st.savedSearches of
+        Nothing -> pure ()
+        Just ss -> do
+            modify $ \ s -> s
+                { filterState = applySavedSearchToFilterState ss s.filterState
+                , lastError   = Nothing
+                }
+            reloadDocumentsForCurrentFilter env
+
+-- | 'DeleteSavedSearch' アクションを処理する: 指定 ID の保存済み検索を削除して永続化・同期する
+handleDeleteSavedSearch :: ClientEnv -> Text -> Effect () () ClientState ClientAction
+handleDeleteSavedSearch env targetId = do
+    st <- get
+    let nextSaved :: [SavedSearch]
+        nextSaved = filter (\ ss -> ss.ssId /= targetId) st.savedSearches
+    when (length nextSaved /= length st.savedSearches) $ do
+        modify $ \ s -> setAutoDismissNotice env.messages.organizeUi.noticeSavedSearchDeleted s
+            { savedSearches        = nextSaved
+            , userPrefsMutationSeq = s.userPrefsMutationSeq + 1
+            }
+        persistCurrentUserPrefs env
 
 -- | 'TogglePinDocument' アクションを処理する: 指定稼働中文書のピン留め状態を切り替える (オンライン軽量 API / オフラインキュー両対応)
 handleTogglePinDocument :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
@@ -822,9 +962,37 @@ handleLocalDocumentDuplicated env seqNo localDoc pendingItem = do
         syncEditorFromCurrentState env False
         io_ (env.sendEditorCmd CmdFocus)
 
+-- | 'RequestOpenSearchResult' アクションを処理する: サイドバー検索結果クリック経由で文書を開き、
+-- エディタ内検索への自動連携と本文先頭一致行ジャンプを設定する。
+handleRequestOpenSearchResult :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
+handleRequestOpenSearchResult env docId = do
+    st <- get
+    let parsed :: ParsedSearchQuery
+        parsed = parseSearchQueryText (Txt.strip st.filterState.searchInput)
+
+        mJump :: Maybe PendingSearchJump
+        mJump = case parsed.includeTerms of
+            [] -> Nothing
+            (firstTerm : _) ->
+                let mHitLine :: Maybe Int
+                    mHitLine = Map.lookup docId st.listSearchMatches >>= (.firstHitLine)
+                in  Just PendingSearchJump
+                        { psjDocId      = docId
+                        , psjSearchTerm = firstTerm.rawText
+                        , psjTargetLine = mHitLine
+                        }
+    requestOpenDocumentWithJump env mJump docId
+    stAfter <- get
+    when (fmap (.id) stAfter.selectedDocument == Just docId && isJust stAfter.pendingSearchJump) $
+        applyPendingSearchJumpIfMatched env
+
 -- | 'RequestOpenDocument' アクションを処理する: 文書を開く要求 (未保存変更があれば確認ダイアログ)
 handleRequestOpenDocument :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
-handleRequestOpenDocument env docId = do
+handleRequestOpenDocument env = requestOpenDocumentWithJump env Nothing
+
+requestOpenDocumentWithJump :: ClientEnv -> Maybe PendingSearchJump -> DocumentId -> Effect () () ClientState ClientAction
+requestOpenDocumentWithJump env mJump docId = do
+    modify (\ s -> s { pendingSearchJump = mJump })
     st <- get
     if isNothing (currentUserProfile st)
         then pure ()
@@ -1303,7 +1471,7 @@ handleConfirmDiscardNavigation env = do
 -- | 'CancelPendingNavigation' アクションを処理する: 未保存変更破棄の確認ダイアログを閉じる
 handleCancelPendingNavigation :: Effect () () ClientState ClientAction
 handleCancelPendingNavigation =
-    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing })
+    modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
 
 -- | 'ConfirmSaveAndNavigate' アクションを処理する: 未保存変更を保存してから保留中の遷移を実行する
 handleConfirmSaveAndNavigate :: ClientEnv -> Effect () () ClientState ClientAction
@@ -1326,7 +1494,7 @@ handleConfirmSaveAndNavigate env = do
                                 modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Just (doc.id, nav), pendingImportDiscardDocId = Nothing })
                                 triggerSaveCurrentDocument env
                             else
-                                modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, pendingImportDiscardDocId = Nothing })
+                                modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, pendingImportDiscardDocId = Nothing })
                 _ -> do
                     modify (\ s -> s { pendingNavigation = Nothing, pendingNavAfterSave = Nothing, pendingImportDiscardDocId = Nothing })
                     executeNavigation env nav
@@ -1356,17 +1524,42 @@ handleUpdateDraftFormat env nextFmt = do
             _ ->
                 (normalizeViewMode nextFmt stBefore.editorViewMode, stBefore.splitFallbackSuppressed)
 
-        shouldCloseSearch :: Bool
-        shouldCloseSearch = nextMode == ModePreview && stBefore.searchPanel.isOpen
-    modify $ \ st -> clearAutoDismissNotice $ syncMetaDirtyFlag st
-        { draft                   = setDraftFormat nextFmt st.draft
-        , editorViewMode          = nextMode
-        , splitFallbackSuppressed = nextSplitSuppressed
-        , searchPanel             = if shouldCloseSearch then st.searchPanel { isOpen = False } else st.searchPanel
-        }
-    when shouldCloseSearch (io_ (env.sendEditorCmd CmdClearSearch))
+        enteredPreviewWithSearch :: Bool
+        enteredPreviewWithSearch = nextMode == ModePreview && stBefore.searchPanel.isOpen
+
+        leftPreviewWithSearch :: Bool
+        leftPreviewWithSearch =
+            stBefore.editorViewMode == ModePreview
+                && nextMode /= ModePreview
+                && stBefore.searchPanel.isOpen
+    modify $ \ st ->
+        let updated :: ClientState
+            updated = clearAutoDismissNotice $ syncMetaDirtyFlag st
+                { draft                   = setDraftFormat nextFmt st.draft
+                , editorViewMode          = nextMode
+                , splitFallbackSuppressed = nextSplitSuppressed
+                , searchPanel             = if enteredPreviewWithSearch then st.searchPanel { showReplace = False } else st.searchPanel
+                }
+        in  if enteredPreviewWithSearch
+                then syncPreviewSearchStatus Nothing updated
+                else updated
+    when enteredPreviewWithSearch $ do
+        io_ (env.sendEditorCmd CmdClearSearch)
+        unless (Txt.null stBefore.searchPanel.query) $
+            io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
     syncLocalDraftMetaForCurrentState env
     syncEditorFromCurrentState env False
+    when leftPreviewWithSearch $ do
+        stNow <- get
+        let sp :: SearchPanelState
+            sp = stNow.searchPanel
+        io_ $ env.sendEditorCmd $ CmdApplySearch EditorSearchParams
+            { query         = sp.query
+            , replacement   = sp.replacement
+            , caseSensitive = sp.caseSensitive
+            , wholeWord     = sp.wholeWord
+            , useRegex      = sp.useRegex
+            }
 
 -- | 'UpdateDraftFolder' アクションを処理する: フォルダ入力変更
 handleUpdateDraftFolder :: ClientEnv -> Text -> Effect () () ClientState ClientAction
@@ -1435,25 +1628,50 @@ handleSetEditorViewMode env mode = do
         nextMode :: EditorViewMode
         nextMode = normalizeViewMode stBefore.draft.format requestedMode
 
-        shouldCloseSearch :: Bool
-        shouldCloseSearch = nextMode == ModePreview && stBefore.searchPanel.isOpen
+        enteredPreviewWithSearch :: Bool
+        enteredPreviewWithSearch = nextMode == ModePreview && stBefore.searchPanel.isOpen
+
+        leftPreviewWithSearch :: Bool
+        leftPreviewWithSearch =
+            stBefore.editorViewMode == ModePreview
+                && nextMode /= ModePreview
+                && stBefore.searchPanel.isOpen
 
         shouldPersist :: Bool
         shouldPersist = stBefore.draft.format == FormatMarkdown && not isSplitBlockedOnNarrow
-    modify $ \ st -> st
-        { editorViewMode          = nextMode
-        , splitFallbackSuppressed = not shouldPersist && st.splitFallbackSuppressed
-        , viewModeTouchedDocIds   = case st.selectedDocument of
-            Just doc | shouldPersist -> Set.insert doc.id st.viewModeTouchedDocIds
-            _                        -> st.viewModeTouchedDocIds
-        , searchPanel             = if shouldCloseSearch then st.searchPanel { isOpen = False } else st.searchPanel
-        , headerMenuOpen          = False
-        , toolbarMenuOpen         = False
-        , openDocRowMenuId        = Nothing
-        }
+    modify $ \ st ->
+        let updated :: ClientState
+            updated = st
+                { editorViewMode          = nextMode
+                , splitFallbackSuppressed = not shouldPersist && st.splitFallbackSuppressed
+                , viewModeTouchedDocIds   = case st.selectedDocument of
+                    Just doc | shouldPersist -> Set.insert doc.id st.viewModeTouchedDocIds
+                    _                        -> st.viewModeTouchedDocIds
+                , searchPanel             = if enteredPreviewWithSearch then st.searchPanel { showReplace = False } else st.searchPanel
+                , headerMenuOpen          = False
+                , toolbarMenuOpen         = False
+                , openDocRowMenuId        = Nothing
+                }
+        in  if enteredPreviewWithSearch
+                then syncPreviewSearchStatus Nothing updated
+                else updated
     when shouldPersist $
         for_ stBefore.selectedDocument (\ doc -> persistExplicitDocViewMode env doc.id nextMode)
-    when shouldCloseSearch (io_ (env.sendEditorCmd CmdClearSearch))
+    when enteredPreviewWithSearch $ do
+        io_ (env.sendEditorCmd CmdClearSearch)
+        unless (Txt.null stBefore.searchPanel.query) $
+            io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
+    when leftPreviewWithSearch $ do
+        stNow <- get
+        let sp :: SearchPanelState
+            sp = stNow.searchPanel
+        io_ $ env.sendEditorCmd $ CmdApplySearch EditorSearchParams
+            { query         = sp.query
+            , replacement   = sp.replacement
+            , caseSensitive = sp.caseSensitive
+            , wholeWord     = sp.wholeWord
+            , useRegex      = sp.useRegex
+            }
 
 -- | 'SaveCurrentDocument' アクションを処理する: 現在文書の明示的保存 (@PUT /api/documents/{id}@)
 handleSaveCurrentDocument :: ClientEnv -> Effect () () ClientState ClientAction
@@ -1730,7 +1948,7 @@ handleDocumentSaved env seqNo docId eDoc =
                                         _ -> executeNavigation env nav
                             (_, Just (navDocId, _))
                                 | navDocId == docId ->
-                                    modify (\ s -> s { pendingNavAfterSave = Nothing })
+                                    modify (\ s -> s { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
                             _ -> pure ()
             Left err
                 | isNetworkError err, Just (inFlightId, sentDraft) <- stBefore.savingDocument, inFlightId == docId -> do
@@ -1746,13 +1964,13 @@ handleDocumentSaved env seqNo docId eDoc =
                             if isDocumentInTrashError err
                                 then (ConflictInTrash, env.messages.errSyncInTrashReason)
                                 else (ConflictRevisionMismatch, env.messages.errSyncConflictReason)
-                    modify (\ s -> s { savingDocument = Nothing, savingBaseDocument = Nothing, pendingNavAfterSave = Nothing, lastError = Nothing })
+                    modify (\ s -> s { savingDocument = Nothing, savingBaseDocument = Nothing, pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, lastError = Nothing })
                     stashSaveConflictFromDraft env docId stBefore.savingBaseDocument sentDraft conflictKind reasonText
                 | isNotFoundError err, Just (inFlightId, sentDraft) <- stBefore.savingDocument, inFlightId == docId -> do
-                    modify (\ s -> s { savingDocument = Nothing, savingBaseDocument = Nothing, pendingNavAfterSave = Nothing, lastError = Nothing })
+                    modify (\ s -> s { savingDocument = Nothing, savingBaseDocument = Nothing, pendingNavAfterSave = Nothing, pendingSearchJump = Nothing, lastError = Nothing })
                     stashSaveConflictFromDraft env docId stBefore.savingBaseDocument sentDraft ConflictServerNotFound env.messages.errSyncNotFoundReason
                 | otherwise ->
-                    modify (\ s -> (applyDocumentSaved env.messages docId (Left err) s) { pendingNavAfterSave = Nothing })
+                    modify (\ s -> (applyDocumentSaved env.messages docId (Left err) s) { pendingNavAfterSave = Nothing, pendingSearchJump = Nothing })
 
 -- | 'SoftDeleteDocument' アクションを処理する: 文書をゴミ箱へ移動 (@DELETE /api/documents/{id}@; 未保存ドラフトがある場合は確認モーダル経由)
 handleSoftDeleteDocument :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction

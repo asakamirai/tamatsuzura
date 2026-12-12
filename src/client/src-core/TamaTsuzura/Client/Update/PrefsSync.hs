@@ -75,6 +75,7 @@ import           TamaTsuzura.Client.OfflineSync
     , isNetworkError
     , mergeServerCursorPositions
     , normalizeScrollTop
+    , sanitizeSavedSearches
     , sanitizeWritingGoalsMap
     , serverPayloadToUserExtensionPrefs
     , toSyncedCursorPosition
@@ -251,6 +252,7 @@ currentUserExtensionPrefs stNow =
             , customShortcuts   = stNow.customShortcuts
             , keyboardMacros    = stNow.macroStore
             , writingGoals      = sanitizeWritingGoalsMap stNow.writingGoals
+            , savedSearches     = sanitizeSavedSearches stNow.savedSearches
             , syncedDisplay     = syncedDisp
             , prefsVersion      = max 0 stNow.prefsVersion
             , prefsDirty        = stNow.prefsDirty
@@ -273,6 +275,7 @@ defaultSessionBaselinePayload stNow =
             , customShortcuts   = Map.empty
             , keyboardMacros    = defaultMacroStore
             , writingGoals      = Map.empty
+            , savedSearches     = []
             , syncedDisplay     = baseDisplay
             , prefsVersion      = 0
             , prefsDirty        = False
@@ -287,6 +290,7 @@ hasLocalPrefCustomizations stNow =
         || not (Map.null stNow.customShortcuts)
         || stNow.macroStore /= defaultMacroStore
         || not (Map.null (Map.filterWithKey (\ did _ -> not (isLocalDocumentId did)) stNow.writingGoals))
+        || not (null stNow.savedSearches)
         || (stNow.displaySettings.syncDisplaySettings
                 && extractSyncedDisplaySettings stNow.displaySettings /= extractSyncedDisplaySettings stNow.guestDisplaySettings)
 
@@ -357,6 +361,7 @@ applyServerPayloadToState nextVer mUpdatedAt nextDirty nextLastSynced payload s 
             , customShortcuts                = sanitizedShortcuts
             , macroStore                     = sanitizeMacroStore converted.keyboardMacros
             , writingGoals                   = sanitizedGoals
+            , savedSearches                  = sanitizeSavedSearches converted.savedSearches
             , displaySettings                = nextDisplay
             , prefsVersion                   = max 0 nextVer
             , prefsDirty                     = nextDirty
@@ -449,6 +454,7 @@ reconcileServerUserPreferences env uid srvResp = do
                                     , customShortcuts   = base0.customShortcuts
                                     , keyboardMacros    = base0.keyboardMacros
                                     , writingGoals      = base0.writingGoals
+                                    , savedSearches     = base0.savedSearches
                                     }
 
                     mergedPayload :: UserPreferencesPayload

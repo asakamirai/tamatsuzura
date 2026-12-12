@@ -87,6 +87,7 @@ import           TamaTsuzura.Client.OfflineSync
     , PendingSyncSave(..)
     , SyncConflict(..)
     , collectCachedTagsByStatus
+    , computeOfflineSearchMatches
     , filterCachedDocumentsByFilter
     , filterCachedSummariesByFilter
     , isLocalDocumentId
@@ -129,6 +130,7 @@ import           TamaTsuzura.Common.Revision
     , RevisionListResponse(..)
     , RevisionSummary(..)
     )
+import           TamaTsuzura.Common.Search       (SearchMatchInfo)
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId
@@ -177,6 +179,7 @@ import           TamaTsuzura.Client.State.Helpers
     , mergeDraftAfterSave
     , isDraftDirty
     , filterOfflineSummariesForState
+    , computeOfflineSearchMatchesForState
     , isCurrentDocumentDirty
     , syncDirtyFlagsKeepPending
     , syncAllDirtyFlags
@@ -189,6 +192,7 @@ import           TamaTsuzura.Client.State.Helpers
     , setSearchStatus
     , normalizeViewMode
     , resolveDocumentViewMode
+    , syncPreviewSearchStatus
     , isStickyRouteError
     )
 
@@ -520,9 +524,8 @@ applyDocumentsResult msgs reqSeq result state
 
                 -- オンライン復帰直後や同期スキップ/待機中に未同期の local-* 文書が一覧から消えないよう、
                 -- 稼働中タブ表示時は現在のフィルタ条件に一致する未同期 local-* サマリを合成維持する。
-                localPendingSummaries :: [DocumentSummary]
-                localPendingSummaries = case (state.filterState.status, currentUserId state) of
-                    (StatusTrashed, _) -> []
+                (localPendingSummaries, localPendingMatches) = case (state.filterState.status, currentUserId state) of
+                    (StatusTrashed, _) -> ([], Map.empty)
                     (_, Just uid) ->
                         let localPendingIds :: Set DocumentId
                             localPendingIds = Set.filter isLocalDocumentId (Map.keysSet state.pendingSaves)
@@ -565,16 +568,25 @@ applyDocumentsResult msgs reqSeq result state
                                 | s <- localMetaMatched <> localBodyMatched
                                 , not (Set.member s.id serverIds)
                                 ]
-                        in  Map.elems mergedLocal
-                    _ -> []
+
+                            localMatches :: Map DocumentId SearchMatchInfo
+                            localMatches = Map.filterWithKey
+                                (\ did _ -> not (Set.member did serverIds))
+                                (computeOfflineSearchMatches uid offlineFlt localCachedDocs)
+                        in  (Map.elems mergedLocal, localMatches)
+                    _ -> ([], Map.empty)
 
                 mergedSummaries :: [DocumentSummary]
                 mergedSummaries =
                     if null localPendingSummaries
                         then res.documents
                         else sortDocumentSummaries state.filterState.sortOrder (localPendingSummaries <> res.documents)
+
+                mergedMatches :: Map DocumentId SearchMatchInfo
+                mergedMatches = Map.union res.searchMatches localPendingMatches
             in  state
                     { documentSummaries      = mergedSummaries
+                    , listSearchMatches      = mergedMatches
                     , totalDocuments         = res.total + length localPendingSummaries
                     , serverListOffset       = length res.documents
                     , isLoadingDocuments     = False
@@ -587,6 +599,9 @@ applyDocumentsResult msgs reqSeq result state
             | isNetworkError err, Just uid <- currentUserId state ->
                 let cachedSummaries :: [DocumentSummary]
                     cachedSummaries = filterOfflineSummariesForState uid state
+
+                    cachedMatches :: Map DocumentId SearchMatchInfo
+                    cachedMatches = computeOfflineSearchMatchesForState uid state
 
                     cachedTags :: [Tag]
                     cachedTags = collectCachedTagsByStatus uid state.filterState.status state.cachedDocSummaries
@@ -601,6 +616,7 @@ applyDocumentsResult msgs reqSeq result state
                             | otherwise                             -> Just (formatApiClientError msgs err)
                 in  state
                         { documentSummaries      = cachedSummaries
+                        , listSearchMatches      = cachedMatches
                         , totalDocuments         = length cachedSummaries
                         , serverListOffset       = 0
                         , availableTags          = cachedTags
@@ -651,6 +667,7 @@ applyMoreDocumentsResult msgs reqSeq sentOffset result state
                         else sentOffset + length res.documents
             in  state
                     { documentSummaries      = sortDocumentSummaries state.filterState.sortOrder (state.documentSummaries <> appended)
+                    , listSearchMatches      = Map.union res.searchMatches state.listSearchMatches
                     , totalDocuments         = res.total + localCount
                     , serverListOffset       = nextServerOffset
                     , isLoadingMoreDocuments = False
@@ -876,10 +893,10 @@ applyDocumentLoaded msgs reqId result state
                         nextSearch :: SearchPanelState
                         nextSearch =
                             if mode == ModePreview
-                                then state.searchPanel { isOpen = False }
+                                then state.searchPanel { showReplace = False }
                                 else state.searchPanel
                     in  (mode, splitSuppressed, nextSearch)
-            in  invalidateOutlineCache $ case reconcileDocumentWithDraft doc (Map.lookup doc.id state.storedDrafts) of
+            in  syncPreviewSearchStatus Nothing $ invalidateOutlineCache $ case reconcileDocumentWithDraft doc (Map.lookup doc.id state.storedDrafts) of
                 RestoreLocalDraft sd ->
                     let (nextMode, nextSplitSuppressed, nextSearch) = resolveForFormat sd.format
                     in  setAutoDismissNotice msgs.noticeDraftRestored $ syncAllDirtyFlags state
@@ -1024,6 +1041,7 @@ applyDocumentLoaded msgs reqId result state
                         , autoOpeningDraftId  = Nothing
                         , openingHistoryMode  = Nothing
                         , openingFromDeepLink = False
+                        , pendingSearchJump   = Nothing
                         , mobilePane          = PaneList
                         , orphanedDrafts      = Map.insert reqId sd state.orphanedDrafts
                         , lastError           = if wasAutoOpen then Nothing else Just errMessage
@@ -1033,6 +1051,7 @@ applyDocumentLoaded msgs reqId result state
                         , autoOpeningDraftId  = Nothing
                         , openingHistoryMode  = Nothing
                         , openingFromDeepLink = False
+                        , pendingSearchJump   = Nothing
                         , mobilePane          = if wasAutoOpen || wasDeepLink then PaneList else state.mobilePane
                         , lastError           = Just errMessage
                         }
@@ -1751,15 +1770,15 @@ applyEditorEvent evt state = case evt of
         state
     EvtOpenSearch showRep mInitQuery ->
         let isEditable :: Bool
-            isEditable = maybe False (not . isTrashed) state.selectedDocument
+            isEditable = maybe False (not . isTrashed) state.selectedDocument && state.editorViewMode /= ModePreview
             nextQuery :: Text
             nextQuery = case mInitQuery of
                 Just q | not (Txt.null q) -> q
                 _                         -> state.searchPanel.query
-        in  state
+        in  syncPreviewSearchStatus Nothing state
                 { searchPanel = state.searchPanel
                     { isOpen      = True
-                    , showReplace = (showRep && isEditable) || state.searchPanel.showReplace
+                    , showReplace = isEditable && (showRep || state.searchPanel.showReplace)
                     , query       = nextQuery
                     }
                 }
@@ -1767,6 +1786,8 @@ applyEditorEvent evt state = case evt of
         state
             { searchPanel = state.searchPanel { isOpen = False }
             }
+    EvtPreviewFindStep{} ->
+        state
     EvtSearchStatus status ->
         state
             { searchPanel = setSearchStatus status state.searchPanel

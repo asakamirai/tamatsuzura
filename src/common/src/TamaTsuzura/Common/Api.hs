@@ -44,6 +44,7 @@ module TamaTsuzura.Common.Api
     , validateUpdateDocumentRequest
     , UpdateDocumentPinRequest(..)
     , DocumentListResponse(..)
+    , mkDocumentListResponse
     , TagListResponse(..)
     , FolderCountEntry(..)
     , FolderListResponse(..)
@@ -58,8 +59,13 @@ module TamaTsuzura.Common.Api
 
 import           Data.Aeson                    (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson                    as Aeson
+import qualified Data.Aeson.Key                as AesonKey
+import qualified Data.Aeson.KeyMap             as AesonKeyMap
 import           Data.Aeson.Types              (Pair)
+import qualified Data.Aeson.Types              as AesonTypes
 import qualified Data.Char                     as Char
+import           Data.Map.Strict               (Map)
+import qualified Data.Map.Strict               as Map
 import           Data.Maybe                    (isJust, isNothing)
 import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
@@ -67,6 +73,7 @@ import           Data.Time.Clock               (UTCTime)
 import           TamaTsuzura.Common.Document
     ( DocumentBody
     , DocumentFormat
+    , DocumentId
     , DocumentSummary
     , DocumentTitle
     , FolderPath
@@ -78,10 +85,12 @@ import           TamaTsuzura.Common.Document
     , emptyDocumentTitle
     , emptyTagSet
     , memberTag
+    , mkDocumentId
     , tagSetSize
     , tagSetToList
     , validateDocumentBody
     )
+import           TamaTsuzura.Common.Search     (SearchMatchInfo)
 import           TamaTsuzura.Common.Text       (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( ValidationError(..)
@@ -612,11 +621,21 @@ instance FromJSON UpdateDocumentPinRequest where
 -- | 文書一覧 API (@GET /api/documents@) のレスポンス DTO。
 -- 将来のページネーション拡張に備え、裸の配列ではなくメタデータを含むオブジェクト形式で返す。
 data DocumentListResponse = DocumentListResponse
-    { documents :: ![DocumentSummary]
+    { documents     :: ![DocumentSummary]
       -- ^ 条件に一致した文書サマリ一覧 (更新日時降順)
-    , total     :: !Int
+    , total         :: !Int
       -- ^ @limit@ / @offset@ 適用前の総一致件数 (0 以上)
+    , searchMatches :: !(Map DocumentId SearchMatchInfo)
+      -- ^ 検索クエリ (@q@) 指定時の文書別本文一致スニペット・一致件数・先頭ヒット行 (非検索時は空マップ)
     } deriving (Eq, Show)
+
+-- | スニペット情報なしの標準 'DocumentListResponse' を構築するヘルパ。
+mkDocumentListResponse :: [DocumentSummary] -> Int -> DocumentListResponse
+mkDocumentListResponse docs tot = DocumentListResponse
+    { documents     = docs
+    , total         = tot
+    , searchMatches = Map.empty
+    }
 
 instance ToText DocumentListResponse where
     toText res =
@@ -627,21 +646,45 @@ instance ToText DocumentListResponse where
             <> ")"
 
 instance ToJSON DocumentListResponse where
-    toJSON res = Aeson.object
+    toJSON res = Aeson.object $
         [ "documents" Aeson..= res.documents
         , "total"     Aeson..= res.total
-        ]
+        ] <> searchMatchesPair
+      where
+        searchMatchesPair :: [Pair]
+        searchMatchesPair
+            | Map.null res.searchMatches = []
+            | otherwise =
+                [ "search_matches" Aeson..= Aeson.Object
+                    ( AesonKeyMap.fromList
+                        [ (AesonKey.fromText (toText did), Aeson.toJSON info)
+                        | (did, info) <- Map.toList res.searchMatches
+                        ]
+                    )
+                ]
 
 instance FromJSON DocumentListResponse where
     parseJSON = Aeson.withObject "DocumentListResponse" $ \ obj -> do
-        docs <- obj Aeson..: "documents"
-        tot  <- obj Aeson..: "total"
+        docs       <- obj Aeson..:  "documents"
+        tot        <- obj Aeson..:  "total"
+        rawMatches <- obj Aeson..:! "search_matches" Aeson..!= (Map.empty :: Map Text SearchMatchInfo)
+        matches    <- parseMatchMap rawMatches
         if tot < 0
             then fail "total must be non-negative"
             else pure DocumentListResponse
-                { documents = docs
-                , total     = tot
+                { documents     = docs
+                , total         = tot
+                , searchMatches = matches
                 }
+      where
+        parseMatchMap :: Map Text SearchMatchInfo -> AesonTypes.Parser (Map DocumentId SearchMatchInfo)
+        parseMatchMap rawMap =
+            Map.fromList <$> traverse parseMatchEntry (Map.toList rawMap)
+
+        parseMatchEntry :: (Text, SearchMatchInfo) -> AesonTypes.Parser (DocumentId, SearchMatchInfo)
+        parseMatchEntry (rawId, info) = case mkDocumentId rawId of
+            Left err  -> fail ("Invalid document_id in search_matches: " <> Txt.unpack (toText err))
+            Right did -> pure (did, info)
 
 -- | タグ一覧 API (@GET /api/tags@) のレスポンス DTO。
 newtype TagListResponse = TagListResponse

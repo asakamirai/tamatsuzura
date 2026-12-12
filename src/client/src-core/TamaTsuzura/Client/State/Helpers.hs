@@ -34,6 +34,7 @@ module TamaTsuzura.Client.State.Helpers
     , insertCachedDocWithLru
     , touchCachedDoc
     , filterOfflineSummariesForState
+    , computeOfflineSearchMatchesForState
     , isCurrentDocumentDirty
     , syncDirtyFlagsKeepPending
     , syncAllDirtyFlags
@@ -82,6 +83,8 @@ module TamaTsuzura.Client.State.Helpers
     , syncWritingStatsCache
     , invalidateOutlineCache
     , syncPreviewCache
+    , syncPreviewSearchStatus
+    , stepPreviewSearchMatch
     , canRunEditableHelper
     , canRunMarkdownHelper
     , canFoldMarkdownEditor
@@ -147,8 +150,12 @@ import           TamaTsuzura.Client.Macro
 import           TamaTsuzura.Client.Markdown
     ( LocatedMarkdownBlock(..)
     , OutlineHeading
+    , PreviewSearchResult(..)
+    , PreviewSearchSpec(..)
+    , evaluatePreviewSearch
     , extractOutlineHeadings
     , extractOutlineHeadingsFast
+    , firstPreviewMatchForLine
     , parseMarkdownLocated
     )
 import           TamaTsuzura.Client.OfflineSync
@@ -163,6 +170,7 @@ import           TamaTsuzura.Client.OfflineSync
     , OfflineDocumentFilter(..)
     , PendingSyncSave(..)
     , clampCursorOffsetToBody
+    , computeOfflineSearchMatches
     , filterCachedDocumentsByFilter
     , filterCachedSummariesByFilter
     , insertCachedDocumentLru
@@ -237,6 +245,7 @@ import           TamaTsuzura.Common.Document
     )
 import           TamaTsuzura.Common.InlineDiff   (DiffDisplayMode(..))
 import           TamaTsuzura.Common.Text         (ToText(..))
+import           TamaTsuzura.Common.Search       (SearchMatchInfo)
 import           TamaTsuzura.Common.Validation
     ( ValidationError
     , minDiffContextLines
@@ -470,6 +479,11 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , serverListOffset             = 0
     , listRequestSeq               = state.listRequestSeq + 1
     , listSearchDebounceSeq        = state.listSearchDebounceSeq + 1
+    , listSearchMatches            = Map.empty
+    , pendingSearchJump            = Nothing
+    , savedSearches                = []
+    , savedSearchFormOpen          = False
+    , savedSearchNameInput         = ""
     , isLoadingDocuments           = False
     , isLoadingMoreDocuments       = False
     , isCreatingDocument           = False
@@ -969,6 +983,11 @@ filterOfflineSummariesForState uid state =
         combined :: Map DocumentId DocumentSummary
         combined = Map.fromList [ (s.id, s) | s <- metaMatched <> bodyMatched ]
     in  sortDocumentSummaries state.filterState.sortOrder (Map.elems combined)
+
+-- | メモリ上キャッシュ済み文書群から現在の検索クエリに対するスニペット・一致件数マップを算出する。
+computeOfflineSearchMatchesForState :: UserId -> ClientState -> Map DocumentId SearchMatchInfo
+computeOfflineSearchMatchesForState uid state =
+    computeOfflineSearchMatches uid (filterStateToOfflineFilter state.filterState) (Map.elems state.cachedDocuments)
 
 -- | 現在選択中の文書に未保存変更があるかどうかを増分管理キャッシュから O(1) で返す。
 isCurrentDocumentDirty :: ClientState -> Bool
@@ -1519,6 +1538,102 @@ syncPreviewCache state
     outlineStale =
         needsOutline && not (state.hasCachedOutline && state.cachedOutlineSource == rawBody)
 
+-- | プレビュー専用モード (@ModePreview@) の検索一致件数・アクティブ一致番号・ブロック展開上限を同期する。
+-- @mTargetLine@ が 'Just ln' の場合は該当ソース行以降で最初に出現する一致を選択し、
+-- アクティブ一致が 250 ブロック制限外にある場合は自動で 'previewRenderLimit' を拡張する。
+syncPreviewSearchStatus :: Maybe Int -> ClientState -> ClientState
+syncPreviewSearchStatus mTargetLine state
+    | state.editorViewMode /= ModePreview || not state.searchPanel.isOpen = state
+    | Txt.null state.searchPanel.query =
+        state
+            { searchPanel = updatePreviewSearchPanel False 0 0 False state.searchPanel
+            }
+    | otherwise =
+        let synced :: ClientState
+            synced = syncPreviewCache state
+
+            blocks :: [LocatedMarkdownBlock]
+            blocks = synced.cachedPreviewBlocks
+
+            sp :: SearchPanelState
+            sp = synced.searchPanel
+
+            probeSpec :: PreviewSearchSpec
+            probeSpec = PreviewSearchSpec
+                { psQuery         = sp.query
+                , psCaseSensitive = sp.caseSensitive
+                , psWholeWord     = sp.wholeWord
+                , psActiveMatch   = 0
+                }
+
+            probeRes :: PreviewSearchResult
+            probeRes = evaluatePreviewSearch probeSpec blocks
+
+            chosenActive :: Int
+            chosenActive
+                | probeRes.psMatchCount <= 0 = 0
+                | Just ln <- mTargetLine =
+                    let hitIdx :: Int
+                        hitIdx = firstPreviewMatchForLine probeSpec ln blocks
+                    in  if hitIdx >= 1 && hitIdx <= probeRes.psMatchCount then hitIdx else 1
+                | sp.activeMatch >= 1 && sp.activeMatch <= probeRes.psMatchCount = sp.activeMatch
+                | otherwise = 1
+
+            locatedRes :: PreviewSearchResult
+            locatedRes =
+                if chosenActive > 0
+                    then evaluatePreviewSearch (probeSpec { psActiveMatch = chosenActive }) blocks
+                    else probeRes
+
+            nextLimit :: Int
+            nextLimit = case locatedRes.psActiveBlockIdx of
+                Just blkIdx | blkIdx >= synced.previewRenderLimit -> blkIdx + 1
+                _                                                 -> synced.previewRenderLimit
+        in  synced
+                { previewRenderLimit = nextLimit
+                , searchPanel        = updatePreviewSearchPanel False locatedRes.psMatchCount chosenActive locatedRes.psMatchCapped sp
+                }
+
+updatePreviewSearchPanel :: Bool -> Int -> Int -> Bool -> SearchPanelState -> SearchPanelState
+updatePreviewSearchPanel showRep cnt act capped sp = SearchPanelState
+    { isOpen        = sp.isOpen
+    , showReplace   = showRep
+    , query         = sp.query
+    , replacement   = sp.replacement
+    , caseSensitive = sp.caseSensitive
+    , wholeWord     = sp.wholeWord
+    , useRegex      = sp.useRegex
+    , matchCount    = cnt
+    , activeMatch   = act
+    , matchCapped   = capped
+    , regexError    = Nothing
+    }
+
+-- | プレビュー専用モード (@ModePreview@) の検索一致位置を次 (@True@) または前 (@False@) へ循環移動する。
+stepPreviewSearchMatch :: Bool -> ClientState -> ClientState
+stepPreviewSearchMatch forward state =
+    let synced :: ClientState
+        synced = syncPreviewSearchStatus Nothing state
+
+        sp :: SearchPanelState
+        sp = synced.searchPanel
+
+        cnt :: Int
+        cnt = sp.matchCount
+
+        cur :: Int
+        cur = sp.activeMatch
+    in  if cnt <= 0
+            then synced
+            else
+                let nextIdx :: Int
+                    nextIdx
+                        | forward   = if cur < 1 || cur >= cnt then 1 else cur + 1
+                        | otherwise = if cur <= 1 || cur > cnt then cnt else cur - 1
+                in  syncPreviewSearchStatus Nothing synced
+                        { searchPanel = updatePreviewSearchPanel False cnt nextIdx sp.matchCapped sp
+                        }
+
 -- | 選択文書が編集可能状態（ゴミ箱外・エディタ表示中・非プレビュー専用・履歴閉鎖中）かを判定する。
 canRunEditableHelper :: ClientState -> Bool
 canRunEditableHelper st =
@@ -1651,6 +1766,11 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , serverListOffset             = 0
     , listRequestSeq               = state.listRequestSeq + 1
     , listSearchDebounceSeq        = state.listSearchDebounceSeq + 1
+    , listSearchMatches            = Map.empty
+    , pendingSearchJump            = Nothing
+    , savedSearches                = []
+    , savedSearchFormOpen          = False
+    , savedSearchNameInput         = ""
     , isLoadingDocuments           = False
     , isLoadingMoreDocuments       = False
     , isCreatingDocument           = False
@@ -1826,6 +1946,11 @@ resetWorkspaceForAuthenticated session mNotice state =
     , serverListOffset             = 0
     , listRequestSeq               = state.listRequestSeq + 1
     , listSearchDebounceSeq        = state.listSearchDebounceSeq + 1
+    , listSearchMatches            = Map.empty
+    , pendingSearchJump            = Nothing
+    , savedSearches                = []
+    , savedSearchFormOpen          = False
+    , savedSearchNameInput         = ""
     , isLoadingDocuments           = False
     , isLoadingMoreDocuments       = False
     , isCreatingDocument           = False

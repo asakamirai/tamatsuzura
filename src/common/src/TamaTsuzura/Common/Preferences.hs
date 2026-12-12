@@ -16,6 +16,7 @@ module TamaTsuzura.Common.Preferences
     , SyncedDisplaySettings(..)
     , defaultSyncedDisplaySettings
       -- * ユーザー設定同期 DTO
+    , SavedSearch(..)
     , UserPreferencesPayload(..)
     , emptyUserPreferencesPayload
     , UserPreferencesResponse(..)
@@ -38,6 +39,9 @@ module TamaTsuzura.Common.Preferences
     , maxShortcutChordLength
     , maxMacroSlotsCount
     , maxWritingGoalsCount
+    , maxSavedSearchesCount
+    , maxSavedSearchIdLength
+    , maxSavedSearchNameLength
     , minWritingGoalValue
     , maxWritingGoalValue
     , maxCursorSyncBatchSize
@@ -54,16 +58,18 @@ module TamaTsuzura.Common.Preferences
     ) where
 
 import           Control.Applicative         ((<|>))
+import           Control.Monad               (when)
 import           Data.Aeson                  (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson                  as Aeson
 import qualified Data.Aeson.Key              as AesonKey
 import qualified Data.Aeson.KeyMap           as AesonKeyMap
 import qualified Data.Aeson.Text             as AesonText
+import           Data.Aeson.Types            (Pair)
 import qualified Data.Aeson.Types            as AesonTypes
 import qualified Data.Char                   as Char
 import           Data.Map.Strict             (Map)
 import qualified Data.Map.Strict             as Map
-import           Data.Maybe                  (fromMaybe)
+import           Data.Maybe                  (fromMaybe, mapMaybe)
 import           Data.Set                    (Set)
 import qualified Data.Set                    as Set
 import           Data.Text                   (Text)
@@ -71,9 +77,25 @@ import qualified Data.Text                   as Txt
 import qualified Data.Text.Foreign           as TxtForeign
 import qualified Data.Text.Lazy              as TxtLazy
 import           Data.Time.Clock             (UTCTime)
-import           TamaTsuzura.Common.Api      (ApiError(..), ApiErrorCode(..))
-import           TamaTsuzura.Common.Document (DocumentId, mkDocumentId)
+import           TamaTsuzura.Common.Api
+    ( ApiError(..)
+    , ApiErrorCode(..)
+    , DocumentSortOrder
+    , TagFilterMode(..)
+    , defaultTagFilterMode
+    )
+import           TamaTsuzura.Common.Document
+    ( DocumentFormat
+    , DocumentId
+    , mkDocumentId
+    , mkFolderPath
+    , mkTag
+    )
 import           TamaTsuzura.Common.Text     (ToText(..))
+import           TamaTsuzura.Common.Validation
+    ( maxSearchQueryLength
+    , maxTagsPerDocument
+    )
 
 -- | 端末間で同期する配色テーマ設定。
 data SyncedThemeMode
@@ -274,8 +296,69 @@ instance FromJSON SyncedDisplaySettings where
             <*> obj Aeson..:! "scroll_sync_enabled"       Aeson..!= True
             <*> obj Aeson..:! "preview_writing_direction" Aeson..!= SyncedWritingHorizontal
 
+-- | 頻用する複合フィルタ・検索条件を保存して 1 クリックで再適用できる保存済み検索（スマートビュー）。
+-- M54 の 'UserPreferencesPayload' 経由でマルチ端末同期および IndexedDB 永続化の対象となる。
+data SavedSearch = SavedSearch
+    { ssId                :: !Text
+      -- ^ 一意な識別子 (1..64 文字、制御文字不可。3-way マージキー)
+    , ssName              :: !Text
+      -- ^ ユーザー表示名 (1..64 文字、制御文字不可)
+    , ssQuery             :: !Text
+      -- ^ 検索クエリ文字列 (0..200 文字、制御文字不可)
+    , ssTags              :: ![Text]
+      -- ^ 絞り込み対象タグ名一覧 ('ssUntagged' が 'True' のときは空へ正規化)
+    , ssTagMode           :: !TagFilterMode
+      -- ^ 複数タグ結合モード ('TagModeAnd' / 'TagModeOr')
+    , ssUntagged          :: !Bool
+      -- ^ タグなし文書のみへ絞り込むか
+    , ssFolder            :: !(Maybe Text)
+      -- ^ 絞り込み対象フォルダパス ('ssUnfoldered' が 'True' のときは 'Nothing' へ正規化)
+    , ssUnfoldered        :: !Bool
+      -- ^ ルート直下（未分類フォルダなし）文書のみへ絞り込むか
+    , ssIncludeSubfolders :: !Bool
+      -- ^ フォルダ指定時にサブフォルダを含めるか
+    , ssFormat            :: !(Maybe DocumentFormat)
+      -- ^ 文書フォーマット絞り込み ('Nothing' で全形式)
+    , ssPinned            :: !Bool
+      -- ^ ピン留め文書のみへ絞り込むか
+    , ssSort              :: !(Maybe DocumentSortOrder)
+      -- ^ 並び順 ('Nothing' は現在の並び順または既定を維持)
+    } deriving (Eq, Show)
+
+instance ToJSON SavedSearch where
+    toJSON ss = Aeson.object
+        [ "id"                 Aeson..= ss.ssId
+        , "name"               Aeson..= ss.ssName
+        , "query"              Aeson..= ss.ssQuery
+        , "tags"               Aeson..= ss.ssTags
+        , "tag_mode"           Aeson..= ss.ssTagMode
+        , "untagged"           Aeson..= ss.ssUntagged
+        , "folder"             Aeson..= ss.ssFolder
+        , "unfoldered"         Aeson..= ss.ssUnfoldered
+        , "include_subfolders" Aeson..= ss.ssIncludeSubfolders
+        , "format"             Aeson..= ss.ssFormat
+        , "pinned"             Aeson..= ss.ssPinned
+        , "sort"               Aeson..= ss.ssSort
+        ]
+
+instance FromJSON SavedSearch where
+    parseJSON = Aeson.withObject "SavedSearch" $ \ obj ->
+        SavedSearch
+            <$> obj Aeson..:  "id"
+            <*> obj Aeson..:  "name"
+            <*> obj Aeson..:! "query"              Aeson..!= ""
+            <*> obj Aeson..:! "tags"               Aeson..!= []
+            <*> obj Aeson..:! "tag_mode"           Aeson..!= defaultTagFilterMode
+            <*> obj Aeson..:! "untagged"           Aeson..!= False
+            <*> obj Aeson..:? "folder"
+            <*> obj Aeson..:! "unfoldered"         Aeson..!= False
+            <*> obj Aeson..:! "include_subfolders" Aeson..!= True
+            <*> obj Aeson..:? "format"
+            <*> obj Aeson..:! "pinned"             Aeson..!= False
+            <*> obj Aeson..:? "sort"
+
 -- | サーバ同期するユーザー別設定ペイロード全体。
--- 端末共通表示設定・拡張設定・カスタムショートカット・キーボードマクロ・文書別目標文字数を保持する。
+-- 端末共通表示設定・拡張設定・カスタムショートカット・キーボードマクロ・文書別目標文字数・保存済み検索を保持する。
 data UserPreferencesPayload = UserPreferencesPayload
     { display           :: !(Maybe SyncedDisplaySettings)
       -- ^ 端末共通表示設定 ('Nothing' は未同期・既存端末側設定の尊重を意味する)
@@ -289,6 +372,8 @@ data UserPreferencesPayload = UserPreferencesPayload
       -- ^ 複数スロットのキーボードマクロ JSON オブジェクト (未設定時は 'Nothing')
     , writingGoals      :: !(Map DocumentId Int)
       -- ^ 文書別目標文字数マップ (@1..maxWritingGoalValue@、最大 'maxWritingGoalsCount' 件)
+    , savedSearches     :: ![SavedSearch]
+      -- ^ 保存済み検索（スマートビュー）一覧 (最大 'maxSavedSearchesCount' 件)
     } deriving (Eq, Show)
 
 -- | 初期状態 (未設定) のユーザー設定ペイロード。
@@ -300,23 +385,29 @@ emptyUserPreferencesPayload = UserPreferencesPayload
     , customShortcuts   = Map.empty
     , keyboardMacros    = Nothing
     , writingGoals      = Map.empty
+    , savedSearches     = []
     }
 
 instance ToJSON UserPreferencesPayload where
-    toJSON p = Aeson.object
+    toJSON p = Aeson.object $
         [ "display"            Aeson..= p.display
         , "enabled_extensions" Aeson..= p.enabledExtensions
         , "extension_params"   Aeson..= p.extensionParams
         , "custom_shortcuts"   Aeson..= p.customShortcuts
         , "keyboard_macros"    Aeson..= p.keyboardMacros
         , "writing_goals"      Aeson..= encodedGoals
-        ]
+        ] <> savedSearchesPair
       where
         encodedGoals :: Aeson.Value
         encodedGoals = Aeson.Object $ AesonKeyMap.fromList
             [ (AesonKey.fromText (toText did), Aeson.toJSON goal)
             | (did, goal) <- Map.toList p.writingGoals
             ]
+
+        savedSearchesPair :: [Pair]
+        savedSearchesPair
+            | null p.savedSearches = []
+            | otherwise            = ["saved_searches" Aeson..= p.savedSearches]
 
 instance FromJSON UserPreferencesPayload where
     parseJSON = Aeson.withObject "UserPreferencesPayload" $ \ obj -> do
@@ -327,6 +418,7 @@ instance FromJSON UserPreferencesPayload where
         mMacros  <- obj Aeson..:? "keyboard_macros"
         rawGoals <- obj Aeson..:! "writing_goals"      Aeson..!= (Map.empty :: Map Text Int)
         goals    <- parseGoalsMap rawGoals
+        saved    <- obj Aeson..:! "saved_searches"     Aeson..!= []
         pure UserPreferencesPayload
             { display           = mDisp
             , enabledExtensions = exts
@@ -334,6 +426,7 @@ instance FromJSON UserPreferencesPayload where
             , customShortcuts   = shorts
             , keyboardMacros    = mMacros
             , writingGoals      = goals
+            , savedSearches     = saved
             }
       where
         parseGoalsMap :: Map Text Int -> AesonTypes.Parser (Map DocumentId Int)
@@ -519,6 +612,18 @@ maxMacroSlotsCount = 32
 maxWritingGoalsCount :: Int
 maxWritingGoalsCount = 500
 
+-- | 保存済み検索（スマートビュー）の最大保存件数。
+maxSavedSearchesCount :: Int
+maxSavedSearchesCount = 32
+
+-- | 保存済み検索 ID の最大文字数。
+maxSavedSearchIdLength :: Int
+maxSavedSearchIdLength = 64
+
+-- | 保存済み検索表示名の最大文字数。
+maxSavedSearchNameLength :: Int
+maxSavedSearchNameLength = 64
+
 -- | 文書別目標文字数の最小値。
 minWritingGoalValue :: Int
 minWritingGoalValue = 1
@@ -560,6 +665,7 @@ validateUserPreferencesPayload raw = do
     validShorts <- validateCustomShortcuts raw.customShortcuts
     validMacros <- validateKeyboardMacros raw.keyboardMacros
     validGoals  <- validateWritingGoals raw.writingGoals
+    validSaved  <- validateSavedSearches raw.savedSearches
     let normalized :: UserPreferencesPayload
         normalized = UserPreferencesPayload
             { display           = raw.display
@@ -568,6 +674,7 @@ validateUserPreferencesPayload raw = do
             , customShortcuts   = validShorts
             , keyboardMacros    = validMacros
             , writingGoals      = validGoals
+            , savedSearches     = validSaved
             }
 
         canonicalText :: Text
@@ -742,6 +849,75 @@ validateUserPreferencesPayload raw = do
             Left (validationErr "writing_goals" ("Writing goal must be between " <> showInt minWritingGoalValue <> " and " <> showInt maxWritingGoalValue))
         | otherwise = Right (did, g)
 
+    validateSavedSearches :: [SavedSearch] -> Either ApiError [SavedSearch]
+    validateSavedSearches items
+        | length items > maxSavedSearchesCount =
+            Left (validationErr "saved_searches" ("Too many saved searches (max " <> showInt maxSavedSearchesCount <> ")"))
+        | otherwise = do
+            validated <- traverse validateSavedSearchEntry items
+            let ids :: [Text]
+                ids = map (.ssId) validated
+            if Set.size (Set.fromList ids) /= length ids
+                then Left (validationErr "saved_searches" "saved_searches contains duplicate id values")
+                else Right validated
+
+    validateSavedSearchEntry :: SavedSearch -> Either ApiError SavedSearch
+    validateSavedSearchEntry ss = do
+        let cleanId :: Text
+            cleanId = Txt.strip ss.ssId
+            cleanName :: Text
+            cleanName = Txt.strip ss.ssName
+            cleanQuery :: Text
+            cleanQuery = Txt.strip ss.ssQuery
+        when (Txt.null cleanId || cleanId /= ss.ssId || Txt.length cleanId > maxSavedSearchIdLength || Txt.any Char.isControl cleanId) $
+            Left (validationErr "saved_searches" "Saved search id must be 1..64 non-control characters")
+        when (Txt.null cleanName || Txt.length cleanName > maxSavedSearchNameLength || Txt.any Char.isControl ss.ssName) $
+            Left (validationErr "saved_searches" "Saved search name must be 1..64 non-control characters")
+        when (Txt.length cleanQuery > maxSearchQueryLength || Txt.any Char.isControl ss.ssQuery) $
+            Left (validationErr "saved_searches" "Saved search query is too long or contains control characters")
+        normTags <- if ss.ssUntagged
+            then Right []
+            else validateSavedTags ss.ssTags
+        normFolder <- if ss.ssUnfoldered
+            then Right Nothing
+            else case ss.ssFolder of
+                Nothing -> Right Nothing
+                Just rawFp -> case mkFolderPath rawFp of
+                    Left _   -> Left (validationErr "saved_searches" "Saved search contains an invalid folder path")
+                    Right fp -> Right (Just (toText fp))
+        Right SavedSearch
+            { ssId                = cleanId
+            , ssName              = cleanName
+            , ssQuery             = cleanQuery
+            , ssTags              = normTags
+            , ssTagMode           = ss.ssTagMode
+            , ssUntagged          = ss.ssUntagged
+            , ssFolder            = normFolder
+            , ssUnfoldered        = ss.ssUnfoldered
+            , ssIncludeSubfolders = ss.ssIncludeSubfolders
+            , ssFormat            = ss.ssFormat
+            , ssPinned            = ss.ssPinned
+            , ssSort              = ss.ssSort
+            }
+
+    validateSavedTags :: [Text] -> Either ApiError [Text]
+    validateSavedTags rawTags = do
+        parsed <- traverse (either (const (Left (validationErr "saved_searches" "Saved search contains an invalid tag"))) (Right . toText) . mkTag) rawTags
+        let deduped :: [Text]
+            deduped = dedupPreserveOrder parsed
+        if length deduped > maxTagsPerDocument
+            then Left (validationErr "saved_searches" ("Too many tags in saved search (max " <> showInt maxTagsPerDocument <> ")"))
+            else Right deduped
+
+    dedupPreserveOrder :: Ord a => [a] -> [a]
+    dedupPreserveOrder = go Set.empty
+      where
+        go :: Ord a => Set a -> [a] -> [a]
+        go _ [] = []
+        go seen (x : xs)
+            | Set.member x seen = go seen xs
+            | otherwise         = x : go (Set.insert x seen) xs
+
 -- | @PUT /api/auth/preferences@ リクエスト全体を検証し、
 -- 正規化済みリクエスト・正規 JSON テキスト・UTF-8 バイト長を返す。
 validateUpdateUserPreferencesRequest ::
@@ -841,6 +1017,7 @@ mergeUserPreferencesPayload mBase serverP localP = UserPreferencesPayload
     , customShortcuts   = clampMap maxCustomShortcutsCount (mergeMap3Way (fmap (.customShortcuts) mBase) serverP.customShortcuts localP.customShortcuts)
     , keyboardMacros    = mergeMacrosValue (mBase >>= (.keyboardMacros)) serverP.keyboardMacros localP.keyboardMacros
     , writingGoals      = clampMap maxWritingGoalsCount (mergeMap3Way (fmap (.writingGoals) mBase) serverP.writingGoals localP.writingGoals)
+    , savedSearches     = mergeSavedSearches (fmap (.savedSearches) mBase) serverP.savedSearches localP.savedSearches
     }
   where
     clampMap :: Int -> Map k v -> Map k v
@@ -1026,6 +1203,57 @@ mergeUserPreferencesPayload mBase serverP localP = UserPreferencesPayload
                 ]
             Nothing -> Map.empty
         Nothing -> Map.empty
+
+    mergeSavedSearches :: Maybe [SavedSearch] -> [SavedSearch] -> [SavedSearch] -> [SavedSearch]
+    mergeSavedSearches (Just base) srv loc
+        | loc == base = take maxSavedSearchesCount srv
+        | srv == base = take maxSavedSearchesCount loc
+        | otherwise =
+            let baseMap :: Map Text SavedSearch
+                baseMap = Map.fromList [ (ss.ssId, ss) | ss <- base ]
+
+                srvMap :: Map Text SavedSearch
+                srvMap = Map.fromList [ (ss.ssId, ss) | ss <- srv ]
+
+                locMap :: Map Text SavedSearch
+                locMap = Map.fromList [ (ss.ssId, ss) | ss <- loc ]
+
+                orderedIds :: [Text]
+                orderedIds = dedupIds (map (.ssId) loc <> map (.ssId) srv)
+
+                pickId :: Text -> Maybe SavedSearch
+                pickId sid =
+                    let bVal :: Maybe SavedSearch
+                        bVal = Map.lookup sid baseMap
+                        sVal :: Maybe SavedSearch
+                        sVal = Map.lookup sid srvMap
+                        lVal :: Maybe SavedSearch
+                        lVal = Map.lookup sid locMap
+                    in  if lVal /= bVal
+                            then lVal
+                            else if sVal /= bVal
+                                then sVal
+                                else lVal
+            in  take maxSavedSearchesCount (mapMaybe pickId orderedIds)
+    mergeSavedSearches Nothing srv loc =
+        let srvMap :: Map Text SavedSearch
+            srvMap = Map.fromList [ (ss.ssId, ss) | ss <- srv ]
+
+            locMap :: Map Text SavedSearch
+            locMap = Map.fromList [ (ss.ssId, ss) | ss <- loc ]
+
+            orderedIds :: [Text]
+            orderedIds = dedupIds (map (.ssId) loc <> map (.ssId) srv)
+        in  take maxSavedSearchesCount (mapMaybe (\ sid -> Map.lookup sid locMap <|> Map.lookup sid srvMap) orderedIds)
+
+    dedupIds :: [Text] -> [Text]
+    dedupIds = go Set.empty
+      where
+        go :: Set Text -> [Text] -> [Text]
+        go _ [] = []
+        go seen (x : xs)
+            | Set.member x seen = go seen xs
+            | otherwise         = x : go (Set.insert x seen) xs
 
 validationErr :: Text -> Text -> ApiError
 validationErr fieldName msg = ApiError

@@ -1666,6 +1666,53 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
     ].join(" ");
     const cappedRes = JSON.parse(await offline.searchCachedDocumentIds("u-m65", sixteenMatchingPlusSeventeenthMiss));
     assert.deepEqual(cappedRes.items, ["doc-m65-1"]);
+
+    // M65 Phase 2: snippets, match_count, first_hit_line (CRLF & surrogate-pair safe, pure exclusion omits snippets)
+    const snippetDocRes = JSON.parse(
+      await offline.putCachedDocument(
+        JSON.stringify({
+          ownerId: "u-m65",
+          docId: "doc-m65-snip",
+          cachedAt: "2026-12-13T00:00:00Z",
+          document: {
+            id: "doc-m65-snip",
+            title: "スニペット😀テスト",
+            body: "line1\r\nline2\r\n" + "😀".repeat(45) + "TargetTerm" + "あ".repeat(90) + "\nTargetTerm again",
+            format: "markdown",
+            folder: "notes",
+            tags: ["MetaOnlyTag"],
+            is_pinned: false,
+            revision: 1,
+            created_at: "2026-12-13T00:00:00Z",
+            updated_at: "2026-12-13T00:00:00Z",
+            deleted_at: null,
+          },
+        })
+      )
+    );
+    assert.equal(snippetDocRes.ok, true);
+
+    const bodyHit = JSON.parse(await offline.searchCachedDocumentIds("u-m65", "targetterm"));
+    assert.deepEqual(bodyHit.items, ["doc-m65-snip"]);
+    assert.ok(bodyHit.snippets && bodyHit.snippets["doc-m65-snip"]);
+    assert.equal(bodyHit.snippets["doc-m65-snip"].first_hit_line, 3);
+    assert.equal(bodyHit.snippets["doc-m65-snip"].match_count, 2);
+    assert.ok(bodyHit.snippets["doc-m65-snip"].snippet.startsWith("…"));
+    assert.ok(bodyHit.snippets["doc-m65-snip"].snippet.endsWith("…"));
+    assert.ok(bodyHit.snippets["doc-m65-snip"].snippet.includes("TargetTerm"));
+    // Verify no lone surrogate was created when slicing around emoji prefix
+    assert.equal(bodyHit.snippets["doc-m65-snip"].snippet.includes("\uFFFD"), false);
+    assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(bodyHit.snippets["doc-m65-snip"].snippet), false);
+
+    // Metadata-only hit has match_count >= 1, empty snippet, no first_hit_line
+    const metaHit = JSON.parse(await offline.searchCachedDocumentIds("u-m65", "metaonlytag"));
+    assert.deepEqual(metaHit.items, ["doc-m65-snip"]);
+    assert.equal(metaHit.snippets["doc-m65-snip"].match_count, 1);
+    assert.equal(metaHit.snippets["doc-m65-snip"].snippet, "");
+    assert.equal(metaHit.snippets["doc-m65-snip"].first_hit_line, undefined);
+
+    // Pure exclusion query produces empty snippets map
+    assert.deepEqual(onlyExcl.snippets, {});
   });
 
   it("TamaTsuzuraFileTransferBridge.copyText uses navigator.clipboard, textarea fallback, and handles errors gracefully", async () => {

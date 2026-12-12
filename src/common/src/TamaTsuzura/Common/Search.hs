@@ -7,8 +7,12 @@ module TamaTsuzura.Common.Search
     ( -- * 検索正規化・クエリ解析定数と型
       maxSearchTerms
     , minFts5TrigramChars
+    , maxSearchMatchCountCap
+    , snippetContextBefore
+    , snippetContextAfter
     , SearchTerm(..)
     , ParsedSearchQuery(..)
+    , SearchMatchInfo(..)
     , emptyParsedSearchQuery
     , isEmptyParsedSearchQuery
     , normalizeSearchText
@@ -16,12 +20,16 @@ module TamaTsuzura.Common.Search
     , parseSearchQueryText
     , escapeFts5Phrase
     , canUseFts5Trigram
-      -- * オンライン／オフライン統一照合ロジック
+      -- * オンライン／オフライン統一照合・スニペット抽出・ハイライト分割
     , matchesSearchFields
     , matchesSearchSummaryFields
     , matchesSearchTermInFields
+    , computeSearchMatchInfo
+    , splitSnippetHighlights
     ) where
 
+import           Data.Aeson                  (FromJSON(..), ToJSON(..))
+import qualified Data.Aeson                  as Aeson
 import qualified Data.Char                   as Char
 import           Data.Set                    (Set)
 import qualified Data.Set                    as Set
@@ -39,6 +47,50 @@ maxSearchTerms = 16
 -- 3 文字未満 (1〜2 文字) の語句は @trigram@ ではヒットしないため @LIKE@ フォールバックを用いる。
 minFts5TrigramChars :: Int
 minFts5TrigramChars = 3
+
+-- | 1 文書あたり計上する検索一致件数の上限キャップ。
+maxSearchMatchCountCap :: Int
+maxSearchMatchCountCap = 999
+
+-- | 本文一致スニペットの先頭ヒット位置より前に含めるコンテキスト文字数。
+snippetContextBefore :: Int
+snippetContextBefore = 40
+
+-- | 本文一致スニペットの先頭ヒット位置以降に含めるコンテキスト文字数。
+snippetContextAfter :: Int
+snippetContextAfter = 80
+
+-- | 検索クエリ (@q@) に一致した文書ごとの本文スニペット・一致件数・先頭ヒット行メタデータ。
+-- オンライン (@GET /api/documents@) とオフラインキャッシュ検索で共通の表現を使用する。
+data SearchMatchInfo = SearchMatchInfo
+    { snippet      :: !Text
+      -- ^ 前後コンテキストを含む抽出スニペット (本文一致なし・メタデータのみ一致時は空文字)
+    , matchCount   :: !Int
+      -- ^ 肯定語の総一致件数 (1 以上、上限 'maxSearchMatchCountCap')
+    , firstHitLine :: !(Maybe Int)
+      -- ^ 本文内の先頭一致行番号 (1 始まり。本文内に一致がない場合は 'Nothing')
+    } deriving (Eq, Show)
+
+instance ToJSON SearchMatchInfo where
+    toJSON info = Aeson.object $
+        [ "snippet"     Aeson..= info.snippet
+        , "match_count" Aeson..= info.matchCount
+        ] <> maybe [] (\ ln -> ["first_hit_line" Aeson..= ln]) info.firstHitLine
+
+instance FromJSON SearchMatchInfo where
+    parseJSON = Aeson.withObject "SearchMatchInfo" $ \ obj -> do
+        snip <- obj Aeson..:? "snippet" Aeson..!= ""
+        cnt  <- obj Aeson..:  "match_count"
+        mLn  <- obj Aeson..:? "first_hit_line"
+        if cnt < 1 || cnt > maxSearchMatchCountCap
+            then fail "match_count must be between 1 and 999"
+            else case mLn of
+                Just ln | ln < 1 -> fail "first_hit_line must be >= 1"
+                _ -> pure SearchMatchInfo
+                    { snippet      = snip
+                    , matchCount   = cnt
+                    , firstHitLine = mLn
+                    }
 
 -- | クエリから切り出された単一の検索語。
 -- 表示・ハイライト用の元テキストと、SQLite @lower()@ 準拠で正規化済みのテキストを対で保持する。
@@ -236,3 +288,197 @@ matchesSearchSummaryFields ::
     -> Bool
 matchesSearchSummaryFields pq rawTitle =
     matchesSearchFields pq rawTitle ""
+
+-- | 検索一致文書から本文スニペット・総一致件数・本文先頭ヒット行番号 (1 始まり) を算出する。
+-- 肯定語が空 (非検索・除外語のみ) の場合や一致件数が 0 の場合は 'Nothing' を返す。
+-- 改行コードは CodeMirror 6 と一致するよう LF (@\\n@) 正規化してから行番号を算出し、
+-- 'normalizeSearchText' の 1 文字対 1 文字保存性により元テキストの大文字小文字を保持したスニペットを抽出する。
+computeSearchMatchInfo ::
+       ParsedSearchQuery
+    -> Text
+    -> Text
+    -> Maybe FolderPath
+    -> TagSet
+    -> Maybe SearchMatchInfo
+computeSearchMatchInfo pq rawTitle rawBody mFolder tags
+    | null pq.includeTerms = Nothing
+    | otherwise =
+        let lfBody :: Text
+            lfBody = Txt.replace "\r" "\n" (Txt.replace "\r\n" "\n" rawBody)
+
+            normBody :: Text
+            normBody = normalizeSearchText lfBody
+
+            normTitle :: Text
+            normTitle = normalizeSearchText rawTitle
+
+            normFolder :: Text
+            normFolder = maybe "" (normalizeSearchText . toText) mFolder
+
+            normTags :: [Text]
+            normTags = map (normalizeSearchText . toText) (tagSetToList tags)
+
+            needles :: [Text]
+            needles = map (.normalizedText) pq.includeTerms
+
+            (bodyHits, mFirstBodyPos) = foldl' (stepBody normBody) (0, Nothing) needles
+
+            metaHits :: Int
+            metaHits =
+                foldl' (stepMeta normTitle normFolder normTags) bodyHits needles
+
+            totalHits :: Int
+            totalHits = min maxSearchMatchCountCap metaHits
+        in  if totalHits <= 0
+                then Nothing
+                else case mFirstBodyPos of
+                    Nothing ->
+                        Just SearchMatchInfo
+                            { snippet      = ""
+                            , matchCount   = totalHits
+                            , firstHitLine = Nothing
+                            }
+                    Just firstPos ->
+                        let hitLine :: Int
+                            hitLine = 1 + Txt.count "\n" (Txt.take firstPos normBody)
+
+                            extracted :: Text
+                            extracted = extractBodySnippet lfBody firstPos
+                        in  Just SearchMatchInfo
+                                { snippet      = extracted
+                                , matchCount   = totalHits
+                                , firstHitLine = Just hitLine
+                                }
+  where
+    stepBody :: Text -> (Int, Maybe Int) -> Text -> (Int, Maybe Int)
+    stepBody normBody (!accHits, mEarliest) needle =
+        let remainingCap :: Int
+            remainingCap = max 0 (maxSearchMatchCountCap - accHits)
+
+            (hits, mPos) = countTermOccurrences (max 1 remainingCap) needle normBody
+
+            nextHits :: Int
+            nextHits = min maxSearchMatchCountCap (accHits + hits)
+
+            nextEarliest :: Maybe Int
+            nextEarliest = case (mEarliest, mPos) of
+                (Nothing, p)       -> p
+                (p, Nothing)       -> p
+                (Just a, Just b)   -> Just (min a b)
+        in  (nextHits, nextEarliest)
+
+    stepMeta :: Text -> Text -> [Text] -> Int -> Text -> Int
+    stepMeta normTitle normFolder normTags !accHits needle
+        | accHits >= maxSearchMatchCountCap = maxSearchMatchCountCap
+        | otherwise =
+            let addFrom :: Int -> Text -> Int
+                addFrom !cur txt
+                    | cur >= maxSearchMatchCountCap = maxSearchMatchCountCap
+                    | otherwise =
+                        let (c, _) = countTermOccurrences (maxSearchMatchCountCap - cur) needle txt
+                        in  min maxSearchMatchCountCap (cur + c)
+                afterTitle :: Int
+                afterTitle = addFrom accHits normTitle
+
+                afterFolder :: Int
+                afterFolder = addFrom afterTitle normFolder
+            in  foldl' addFrom afterFolder normTags
+
+    countTermOccurrences :: Int -> Text -> Text -> (Int, Maybe Int)
+    countTermOccurrences cap needle haystack
+        | Txt.null needle || cap <= 0 = (0, Nothing)
+        | otherwise = go 0 0 Nothing haystack
+      where
+        needleLen :: Int
+        needleLen = Txt.length needle
+
+        go :: Int -> Int -> Maybe Int -> Text -> (Int, Maybe Int)
+        go !acc !charOffset mFirst remTxt
+            | acc >= cap = (acc, mFirst)
+            | otherwise =
+                let (before, after) = Txt.breakOn needle remTxt
+                in  if Txt.null after
+                        then (acc, mFirst)
+                        else
+                            let hitPos :: Int
+                                hitPos = charOffset + Txt.length before
+
+                                nextFirst :: Maybe Int
+                                nextFirst = case mFirst of
+                                    Just _  -> mFirst
+                                    Nothing -> Just hitPos
+
+                                restAfter :: Text
+                                restAfter = Txt.drop needleLen after
+                            in  go (acc + 1) (hitPos + needleLen) nextFirst restAfter
+
+    extractBodySnippet :: Text -> Int -> Text
+    extractBodySnippet lfBody firstPos =
+        let totalLen :: Int
+            totalLen = Txt.length lfBody
+
+            winStart :: Int
+            winStart = max 0 (firstPos - snippetContextBefore)
+
+            winEnd :: Int
+            winEnd = min totalLen (firstPos + snippetContextAfter)
+
+            rawSlice :: Text
+            rawSlice = Txt.take (winEnd - winStart) (Txt.drop winStart lfBody)
+
+            collapsed :: Text
+            collapsed = Txt.unwords (Txt.words rawSlice)
+
+            prefix :: Text
+            prefix = if winStart > 0 then "…" else ""
+
+            suffix :: Text
+            suffix = if winEnd < totalLen then "…" else ""
+        in  if Txt.null collapsed
+                then ""
+                else prefix <> collapsed <> suffix
+
+-- | 任意の表示テキスト（スニペット・タイトル等）を肯定語の一致箇所と非一致箇所の列へ分割する。
+-- @Txt.concat (map snd (splitSnippetHighlights pq txt)) == txt@ を常に満たし、
+-- Miso VDOM 上で安全に @\<mark\>@ 要素を描画するために用いる。
+splitSnippetHighlights :: ParsedSearchQuery -> Text -> [(Bool, Text)]
+splitSnippetHighlights pq rawTxt
+    | Txt.null rawTxt      = []
+    | null pq.includeTerms = [(False, rawTxt)]
+    | otherwise = go rawTxt (normalizeSearchText rawTxt)
+  where
+    needles :: [Text]
+    needles = filter (not . Txt.null) (map (.normalizedText) pq.includeTerms)
+
+    go :: Text -> Text -> [(Bool, Text)]
+    go remRaw remNorm
+        | Txt.null remRaw = []
+        | otherwise = case findEarliestMatch remNorm of
+            Nothing -> [(False, remRaw)]
+            Just (beforeLen, matchLen) ->
+                let (beforeRaw, afterBeforeRaw) = Txt.splitAt beforeLen remRaw
+                    (hitRaw, nextRaw)           = Txt.splitAt matchLen afterBeforeRaw
+                    nextNorm :: Text
+                    nextNorm = Txt.drop (beforeLen + matchLen) remNorm
+
+                    prefixSegs :: [(Bool, Text)]
+                    prefixSegs = [(False, beforeRaw) | not (Txt.null beforeRaw)]
+                in  prefixSegs <> ((True, hitRaw) : go nextRaw nextNorm)
+
+    findEarliestMatch :: Text -> Maybe (Int, Int)
+    findEarliestMatch remNorm = foldl' pickBest Nothing needles
+      where
+        pickBest :: Maybe (Int, Int) -> Text -> Maybe (Int, Int)
+        pickBest best needle =
+            let (before, after) = Txt.breakOn needle remNorm
+            in  if Txt.null after
+                    then best
+                    else
+                        let candidate :: (Int, Int)
+                            candidate = (Txt.length before, Txt.length needle)
+                        in  case best of
+                                Nothing -> Just candidate
+                                Just (bPos, bLen)
+                                    | fst candidate < bPos -> Just candidate
+                                    | fst candidate == bPos && snd candidate > bLen -> Just candidate
+                                    | otherwise -> best

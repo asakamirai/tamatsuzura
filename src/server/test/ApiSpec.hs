@@ -18,6 +18,7 @@ import qualified Data.ByteString.Char8              as BS8
 import qualified Data.ByteString.Lazy               as LazyBS
 import           Data.Either                        (isLeft)
 import           Data.IORef                         (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
+import qualified Data.Map.Strict                    as Map
 import           Data.Maybe                         (fromMaybe, isJust)
 import           Data.Text                          (Text)
 import qualified Data.Text                          as Txt
@@ -63,6 +64,7 @@ import           TamaTsuzura.Common.Document
     , emptyTagSet
     , tagSetToList
     )
+import           TamaTsuzura.Common.Search          (SearchMatchInfo(..))
 import           TamaTsuzura.Common.Text            (ToText(..))
 import           TamaTsuzura.Common.Validation      (maxDocumentBodyBytes)
 import           TamaTsuzura.Server.Api
@@ -1427,6 +1429,20 @@ errorHandlingSpec = describe "Structured JSON error handling across status codes
                     WaiTest.assertStatus 200 resExcl
                     listExcl <- liftDecode resExcl :: WaiTest.Session DocumentListResponse
                     liftEq (map (.id) listExcl.documents) [d1.id]
+                    -- M65 Phase 2: positive q includes search_matches with match_count; non-search omits search_matches
+                    liftEq (fmap (.matchCount) (Map.lookup d1.id listExcl.searchMatches)) (Just 1)
+                    liftEq (Map.null listAnd.searchMatches) True
+                    liftEq (BS.isInfixOf "search_matches" (LazyBS.toStrict (WaiTest.simpleBody resAnd))) False
+
+                    resBodyHit <- sendJsonRequest Http.methodGet "/api/documents?q=trigram" readHdrs Nothing
+                    WaiTest.assertStatus 200 resBodyHit
+                    listBodyHit <- liftDecode resBodyHit :: WaiTest.Session DocumentListResponse
+                    case Map.lookup d1.id listBodyHit.searchMatches of
+                        Nothing -> liftIO (expectationFailure "Expected search_matches entry for trigram hit")
+                        Just info -> do
+                            liftEq info.firstHitLine (Just 1)
+                            liftEq info.matchCount 1
+                            liftEq (Txt.isInfixOf "trigram" info.snippet) True
 
                     -- Contradictory untagged + tag must return 400 validation error on field "untagged"
                     resBad <- sendJsonRequest Http.methodGet "/api/documents?untagged=true&tag=a" readHdrs Nothing

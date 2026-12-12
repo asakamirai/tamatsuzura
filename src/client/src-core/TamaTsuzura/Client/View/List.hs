@@ -31,6 +31,7 @@ import           TamaTsuzura.Client.App
     , FilterState(..)
     , activeDetailFilterCount
     , currentAuthSession
+    , doesFilterMatchSavedSearch
     , hasActiveFilters
     , isListFiltersExpanded
     , selectedFirstTag
@@ -85,6 +86,13 @@ import           TamaTsuzura.Common.Document
     , mkTag
     , parseDocumentFormat
     , tagSetToList
+    )
+import           TamaTsuzura.Common.Preferences (SavedSearch(..))
+import           TamaTsuzura.Common.Search
+    ( ParsedSearchQuery(..)
+    , SearchMatchInfo(..)
+    , parseSearchQueryText
+    , splitSnippetHighlights
     )
 import           TamaTsuzura.Common.Text        (ToText(..))
 import           TamaTsuzura.Common.Validation  (maxTagsPerDocument)
@@ -257,6 +265,7 @@ viewListFilters msgs state =
                 [ text (ms msgs.actionSearchRun) ]
             , viewFilterToggleBtn
             ]
+        , viewSavedSearchesStrip
         , if filtersExpanded
             then H.div_ [ HP.id_ "tt-list-filter-details", HP.class_ "tt-filter-details" ]
                 ( [ H.div_ [ HP.class_ "tt-filter-selects" ]
@@ -284,7 +293,9 @@ viewListFilters msgs state =
                   , viewFilterExtraRow
                   ]
                     <> [ viewMultiTagRow | not flt.untaggedOnly && not (null flt.selectedTags) ]
-                    <> [ viewFolderTree ]
+                    <> [ viewSavedSearchControls
+                       , viewFolderTree
+                       ]
                 )
             else H.div_ [ HP.id_ "tt-list-filter-details", HP.class_ "tt-slot-empty" ] []
         , viewFilterSubRow
@@ -509,6 +520,86 @@ viewListFilters msgs state =
     onFormatFilterChange raw
         | Txt.null (Txt.strip raw) = SelectFilterFormat Nothing
         | otherwise                = SelectFilterFormat (either (const Nothing) Just (parseDocumentFormat raw))
+
+    viewSavedSearchesStrip :: View () () ClientState ClientAction
+    viewSavedSearchesStrip
+        | null state.savedSearches = H.div_ [ HP.class_ "tt-slot-empty" ] []
+        | otherwise =
+            let oUi :: OrganizeUiMessages
+                oUi = msgs.organizeUi
+
+                renderSavedChip :: SavedSearch -> View () () ClientState ClientAction
+                renderSavedChip ss =
+                    let isActive :: Bool
+                        isActive = doesFilterMatchSavedSearch flt ss
+
+                        chipCls :: Text
+                        chipCls =
+                            if isActive
+                                then "tt-saved-search-chip tt-saved-search-chip-active"
+                                else "tt-saved-search-chip"
+                    in  H.span_ [ HP.class_ (ms chipCls) ]
+                            [ H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-saved-search-apply"
+                                , HP.aria_ "pressed" (if isActive then "true" else "false")
+                                , HP.title_ (ms ss.ssName)
+                                , HE.onClick (ApplySavedSearch ss.ssId)
+                                ]
+                                [ text (ms ss.ssName) ]
+                            , H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ "tt-saved-search-delete"
+                                , HP.aria_ "label" (ms (oUi.actionDeleteSavedSearchAria <> ss.ssName))
+                                , HP.title_ (ms (oUi.actionDeleteSavedSearchAria <> ss.ssName))
+                                , HE.onClick (DeleteSavedSearch ss.ssId)
+                                ]
+                                [ text "×" ]
+                            ]
+            in  H.div_
+                    [ HP.class_ "tt-saved-searches-strip"
+                    , HP.role_ "group"
+                    , HP.aria_ "label" (ms oUi.savedSearchesHeading)
+                    ]
+                    (map renderSavedChip state.savedSearches)
+
+    viewSavedSearchControls :: View () () ClientState ClientAction
+    viewSavedSearchControls =
+        let oUi :: OrganizeUiMessages
+            oUi = msgs.organizeUi
+        in  H.div_ [ HP.class_ "tt-saved-searches-controls" ]
+                [ if state.savedSearchFormOpen
+                    then H.form_
+                        [ HP.class_ "tt-saved-search-form"
+                        , HE.onSubmit SaveCurrentSearch
+                        ]
+                        [ H.input_
+                            [ HP.type_ "text"
+                            , HP.class_ "tt-input tt-saved-search-name-input"
+                            , HP.value_ (ms state.savedSearchNameInput)
+                            , HP.placeholder_ (ms oUi.savedSearchNamePlaceholder)
+                            , HP.aria_ "label" (ms oUi.savedSearchNamePlaceholder)
+                            , HE.onInput (UpdateSavedSearchName . toTextFromMiso)
+                            ]
+                        , H.button_
+                            [ HP.type_ "submit"
+                            , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-saved-search-save-btn"
+                            ]
+                            [ text (ms oUi.actionSaveSearchConfirm) ]
+                        , H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-saved-search-cancel-btn"
+                            , HE.onClick ToggleSavedSearchForm
+                            ]
+                            [ text (ms oUi.actionCancelSaveSearch) ]
+                        ]
+                    else H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-saved-search-open-btn"
+                        , HE.onClick ToggleSavedSearchForm
+                        ]
+                        [ text (ms oUi.actionOpenSaveSearch) ]
+                ]
 
     viewFilterExtraRow :: View () () ClientState ClientAction
     viewFilterExtraRow =
@@ -802,6 +893,28 @@ viewDocumentRow msgs state rowIdx totalRows summary =
     openMenuUpward :: Bool
     openMenuUpward = rowIdx >= 2 && rowIdx >= totalRows - 2
 
+    parsedSearch :: ParsedSearchQuery
+    parsedSearch = parseSearchQueryText (Txt.strip state.filterState.searchInput)
+
+    hasPositiveSearch :: Bool
+    hasPositiveSearch = not (null parsedSearch.includeTerms)
+
+    rowOpenAction :: ClientAction
+    rowOpenAction =
+        if hasPositiveSearch
+            then RequestOpenSearchResult summary.id
+            else RequestOpenDocument summary.id
+
+    viewHighlightedText :: Text -> [View () () ClientState ClientAction]
+    viewHighlightedText rawTxt
+        | not hasPositiveSearch = [ text (ms rawTxt) ]
+        | otherwise =
+            map renderSegment (splitSnippetHighlights parsedSearch rawTxt)
+      where
+        renderSegment :: (Bool, Text) -> View () () ClientState ClientAction
+        renderSegment (True, seg)  = H.mark_ [ HP.class_ "tt-search-hit-mark" ] [ text (ms seg) ]
+        renderSegment (False, seg) = text (ms seg)
+
     rowTrigger :: View () () ClientState ClientAction
     rowTrigger
         | isLocalDocumentId summary.id =
@@ -812,7 +925,7 @@ viewDocumentRow msgs state rowIdx totalRows summary =
                   , HP.class_ "tt-doc-select-btn"
                   ]
                     <> currentAttrs
-                    <> [ HE.onClick (RequestOpenDocument summary.id) ]
+                    <> [ HE.onClick rowOpenAction ]
                 )
                 rowContent
         | otherwise =
@@ -824,14 +937,14 @@ viewDocumentRow msgs state rowIdx totalRows summary =
                   , boolProp "draggable" False
                   ]
                     <> currentAttrs
-                    <> [ HE.onClick (RequestOpenDocument summary.id) ]
+                    <> [ HE.onClick rowOpenAction ]
                 )
                 rowContent
 
     rowContent :: [View () () ClientState ClientAction]
     rowContent =
         [ H.div_ [ HP.class_ "tt-doc-title" ]
-            [ text (ms (displayTitle msgs summary.title)) ]
+            (viewHighlightedText (displayTitle msgs summary.title))
         , H.div_ [ HP.class_ "tt-doc-meta" ]
             ( [ H.span_ [ HP.class_ "tt-doc-format" ]
                     [ text (ms (formatDocumentFormat msgs summary.format)) ]
@@ -843,8 +956,39 @@ viewDocumentRow msgs state rowIdx totalRows summary =
                         [ text (ms docRowTimestampText) ]
                    ]
             )
+        , viewRowSearchHit
         , viewRowTags summary
         ]
+
+    viewRowSearchHit :: View () () ClientState ClientAction
+    viewRowSearchHit
+        | not hasPositiveSearch = H.div_ [ HP.class_ "tt-slot-empty" ] []
+        | otherwise = case Map.lookup summary.id state.listSearchMatches of
+            Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+            Just matchInfo
+                | matchInfo.matchCount <= 0 && Txt.null matchInfo.snippet ->
+                    H.div_ [ HP.class_ "tt-slot-empty" ] []
+                | otherwise ->
+                    let oUi :: OrganizeUiMessages
+                        oUi = msgs.organizeUi
+                    in  H.div_ [ HP.class_ "tt-doc-search-hit" ]
+                            ( [ H.div_ [ HP.class_ "tt-doc-search-badges" ]
+                                    ( [ H.span_ [ HP.class_ "tt-doc-search-badge tt-doc-search-count" ]
+                                            [ text (ms (Txt.pack (show matchInfo.matchCount) <> oUi.searchHitCountSuffix)) ]
+                                      | matchInfo.matchCount > 0
+                                      ]
+                                        <> [ H.span_ [ HP.class_ "tt-doc-search-badge tt-doc-search-line" ]
+                                                [ text (ms (oUi.searchHitLinePrefix <> Txt.pack (show hitLine))) ]
+                                           | Just hitLine <- [matchInfo.firstHitLine]
+                                           ]
+                                    )
+                              | matchInfo.matchCount > 0 || isJust matchInfo.firstHitLine
+                              ]
+                                <> [ H.p_ [ HP.class_ "tt-doc-search-snippet" ]
+                                        (viewHighlightedText matchInfo.snippet)
+                                   | not (Txt.null matchInfo.snippet)
+                                   ]
+                            )
 
     docRowTimestampText :: Text
     docRowTimestampText = case summary.deletedAt of

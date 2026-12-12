@@ -348,17 +348,25 @@ export const shortcutMethods = {
     if (event.key === "Escape") {
       const target = event.target;
       const inSearchPanel = Boolean(target && typeof target.closest === "function" && target.closest(".tt-search-panel"));
-      const inEditorDom = Boolean(this.view && this.view.dom && target && this.view.dom.contains(target));
+      const editorVisible = this.isEditorVisibleForSearch();
+      const previewVisible = this.isPreviewVisibleForSearch();
+      const inEditorDom = Boolean(editorVisible && this.view && this.view.dom && target && this.view.dom.contains(target));
       const hasBlockingOverlay = Boolean(
         typeof document !== "undefined" &&
           (document.querySelector(".tt-modal-backdrop, .tt-stats-popover, .tt-overflow-panel.tt-overflow-open") ||
             document.querySelector(".tt-doc-row-menu-panel.tt-doc-row-menu-open"))
       );
-      if (!hasBlockingOverlay && (inSearchPanel || (inEditorDom && this.activeSearch !== null))) {
+      const hasPreviewSearchOpen = Boolean(
+        previewVisible &&
+          !isNativeInputTarget(target) &&
+          typeof document !== "undefined" &&
+          document.querySelector(".tt-search-panel")
+      );
+      if (!hasBlockingOverlay && (inSearchPanel || hasPreviewSearchOpen || (inEditorDom && this.activeSearch !== null))) {
         event.preventDefault();
         event.stopPropagation();
         this.emit({ type: "closeSearch" });
-        if (this.view) {
+        if (this.view && editorVisible) {
           this.view.focus();
         }
         return;
@@ -393,24 +401,31 @@ export const shortcutMethods = {
       }
     }
 
-    if (event.key === "Enter" && this.view) {
+    if (event.key === "Enter") {
       const target = event.target;
       const targetId = target && typeof target.id === "string" ? target.id : "";
       if (targetId === "tt-search-query-input" || targetId === "tt-replace-input") {
-        this.flushPendingSearch();
-        if (this.hasValidActiveSearch()) {
+        if (this.view && this.isEditorVisibleForSearch()) {
+          this.flushPendingSearch();
+          if (this.hasValidActiveSearch()) {
+            event.preventDefault();
+            event.stopPropagation();
+            if (targetId === "tt-replace-input" && !event.shiftKey && !this.currentReadOnly) {
+              replaceNext(this.view);
+            } else if (event.shiftKey) {
+              findPrevious(this.view);
+              this.recordMacroStep({ type: "searchMove", forward: false });
+            } else {
+              findNext(this.view);
+              this.recordMacroStep({ type: "searchMove", forward: true });
+            }
+            this.emitSearchStatus(this.view.state);
+            return;
+          }
+        } else if (targetId === "tt-search-query-input" && this.isPreviewVisibleForSearch()) {
           event.preventDefault();
           event.stopPropagation();
-          if (targetId === "tt-replace-input" && !event.shiftKey && !this.currentReadOnly) {
-            replaceNext(this.view);
-          } else if (event.shiftKey) {
-            findPrevious(this.view);
-            this.recordMacroStep({ type: "searchMove", forward: false });
-          } else {
-            findNext(this.view);
-            this.recordMacroStep({ type: "searchMove", forward: true });
-          }
-          this.emitSearchStatus(this.view.state);
+          this.emit({ type: "previewFindStep", forward: !event.shiftKey });
           return;
         }
       }
@@ -443,18 +458,35 @@ export const shortcutMethods = {
     const isAuthenticatedUi = Boolean(typeof document !== "undefined" && document.querySelector(".tt-app:not(.tt-app-auth)"));
 
     const initialSelectionQuery = () => {
-      if (!this.view) {
-        return null;
+      if (this.view && this.isEditorVisibleForSearch()) {
+        const sel = this.view.state.selection.main;
+        if (sel.empty || sel.to - sel.from > 200) {
+          return null;
+        }
+        const selected = this.view.state.sliceDoc(sel.from, sel.to);
+        if (!selected || selected.includes("\n") || selected.includes("\r")) {
+          return null;
+        }
+        return selected;
       }
-      const sel = this.view.state.selection.main;
-      if (sel.empty || sel.to - sel.from > 200) {
-        return null;
+      if (this.isPreviewVisibleForSearch() && typeof window !== "undefined" && typeof window.getSelection === "function") {
+        const domSel = window.getSelection();
+        if (domSel && !domSel.isCollapsed) {
+          const previewPane = typeof document !== "undefined" ? document.querySelector(".tt-preview-pane") : null;
+          if (
+            previewPane &&
+            typeof previewPane.contains === "function" &&
+            (!domSel.anchorNode || !previewPane.contains(domSel.anchorNode) || !domSel.focusNode || !previewPane.contains(domSel.focusNode))
+          ) {
+            return null;
+          }
+          const text = domSel.toString();
+          if (text && text.length <= 200 && !text.includes("\n") && !text.includes("\r")) {
+            return text;
+          }
+        }
       }
-      const selected = this.view.state.sliceDoc(sel.from, sel.to);
-      if (!selected || selected.includes("\n") || selected.includes("\r")) {
-        return null;
-      }
-      return selected;
+      return null;
     };
 
     const actionTarget = entry.target;
@@ -591,7 +623,7 @@ export const shortcutMethods = {
     }
 
     if (actionTarget === "builtin:find") {
-      if (this.isEditorVisibleForSearch()) {
+      if (this.isEditorVisibleForSearch() || this.isPreviewVisibleForSearch()) {
         event.preventDefault();
         event.stopPropagation();
         this.emit({ type: "openSearch", showReplace: false, initialQuery: initialSelectionQuery() });
@@ -614,6 +646,14 @@ export const shortcutMethods = {
           }
           this.emitSearchStatus(this.view.state);
         }
+      } else if (
+        this.isPreviewVisibleForSearch() &&
+        typeof document !== "undefined" &&
+        document.querySelector(".tt-search-panel")
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.emit({ type: "previewFindStep", forward: actionTarget === "builtin:find_next" });
       }
       return;
     }

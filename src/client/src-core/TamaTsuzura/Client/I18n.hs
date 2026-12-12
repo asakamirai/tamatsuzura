@@ -1999,6 +1999,32 @@ data OrganizeUiMessages = OrganizeUiMessages
       -- ^ 複数タグ AND 結合ボタンラベル
     , filterTagModeOr                :: !Text
       -- ^ 複数タグ OR 結合ボタンラベル
+    , searchHitCountSuffix           :: !Text
+      -- ^ 検索結果行の一致件数バッジ接尾辞 (例: "件一致")
+    , searchHitLinePrefix            :: !Text
+      -- ^ 検索結果行の先頭一致行番号接頭辞 (例: "L")
+    , savedSearchesHeading           :: !Text
+      -- ^ 保存済み検索セクションのラベル / aria-label
+    , actionOpenSaveSearch           :: !Text
+      -- ^ 現在の絞込条件を保存するフォーム展開ボタン
+    , savedSearchNamePlaceholder     :: !Text
+      -- ^ 保存済み検索の名前入力欄プレースホルダ
+    , actionSaveSearchConfirm        :: !Text
+      -- ^ 保存済み検索を確定保存するボタン
+    , actionCancelSaveSearch         :: !Text
+      -- ^ 保存済み検索フォームを閉じるボタン
+    , actionDeleteSavedSearchAria    :: !Text
+      -- ^ 保存済み検索削除ボタンの aria-label 接頭辞
+    , noticeSavedSearchSaved         :: !Text
+      -- ^ 保存済み検索を保存した際のトースト通知
+    , noticeSavedSearchDeleted       :: !Text
+      -- ^ 保存済み検索を削除した際のトースト通知
+    , noticeSavedSearchLimitReached  :: !Text
+      -- ^ 保存済み検索が上限 (32 件) に達している場合の通知
+    , noticeSavedSearchNameEmpty     :: !Text
+      -- ^ 保存済み検索の名前が空欄の場合の通知
+    , previewSearchRegexDisabled     :: !Text
+      -- ^ プレビュー専用モードで正規表現検索が無効である旨のツールチップ案内
     } deriving (Eq)
 
 -- | JSON バックアップ復元インポートおよびフォルダ階層 ZIP 一括出力モーダル用の独立文言レコード (M52)。
@@ -3269,6 +3295,19 @@ jaMessages = UiMessages
         , filterTagModeAria              = "複数タグの結合条件"
         , filterTagModeAnd               = "AND"
         , filterTagModeOr                = "OR"
+        , searchHitCountSuffix           = "件一致"
+        , searchHitLinePrefix            = "L"
+        , savedSearchesHeading           = "保存済み検索"
+        , actionOpenSaveSearch           = "現在の条件を保存"
+        , savedSearchNamePlaceholder     = "検索条件の名前…"
+        , actionSaveSearchConfirm        = "保存"
+        , actionCancelSaveSearch         = "キャンセル"
+        , actionDeleteSavedSearchAria    = "保存済み検索を削除: "
+        , noticeSavedSearchSaved         = "検索条件を保存しました。"
+        , noticeSavedSearchDeleted       = "保存済み検索を削除しました。"
+        , noticeSavedSearchLimitReached  = "保存済み検索は最大 32 件まで保存できます。"
+        , noticeSavedSearchNameEmpty     = "保存済み検索の名前を入力してください。"
+        , previewSearchRegexDisabled     = "プレビュー表示中は正規表現検索は利用できません（通常一致・大文字小文字・単語単位に対応）"
         }
     , backupZipUi = BackupZipUiMessages
         { actionOpenBackupZipModal          = "復元・ZIP"
