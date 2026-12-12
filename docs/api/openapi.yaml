@@ -481,10 +481,37 @@ paths:
             $ref: '#/components/schemas/DocumentStatusFilter'
         - name: tag
           in: query
-          description: Filter documents that contain the specified tag.
+          description: Filter documents that contain the specified single tag (backward-compatible; merged with `tags` when both are provided, mutually exclusive with `untagged=true`).
           required: false
           schema:
             $ref: '#/components/schemas/Tag'
+        - name: tags
+          in: query
+          description: |
+            Comma-separated list of tags to filter documents (e.g. `work,urgent`; up to 50 tags, empty elements rejected).
+            Combined according to `tag_mode` (`and` by default). Mutually exclusive with `untagged=true`.
+          required: false
+          schema:
+            type: string
+        - name: tag_mode
+          in: query
+          description: Logical combinator when filtering with `tags` (`and` = all tags must match, `or` = any tag matches). Defaults to `and`.
+          required: false
+          schema:
+            type: string
+            enum:
+              - and
+              - or
+            default: and
+        - name: untagged
+          in: query
+          description: |
+            When `true`, returns only documents without any tags.
+            Mutually exclusive with `tag` and `tags` (specifying both returns `400 Bad Request`).
+          required: false
+          schema:
+            type: boolean
+            default: false
         - name: folder
           in: query
           description: Filter documents in the specified normalized folder path.
@@ -507,10 +534,25 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: format
+          in: query
+          description: Filter documents by format (`markdown` or `plain_text`).
+          required: false
+          schema:
+            $ref: '#/components/schemas/DocumentFormat'
+        - name: pinned
+          in: query
+          description: When `true`, returns only pinned documents (`is_pinned = true`).
+          required: false
+          schema:
+            type: boolean
+            default: false
         - name: q
           in: query
           description: |
-            Case-insensitive substring search across title and body (max 200 chars, no control chars).
+            ASCII case-insensitive substring search across title, body, folder, and tags (max 200 chars, no control chars).
+            Supports space/fullwidth-space separated multi-term AND queries, `-term` exclusions, and `"quoted phrase"` / `-"quoted phrase"` tokens (up to 16 terms evaluated).
+            Backed by SQLite FTS5 (`trigram case_sensitive 1`) for terms of 3+ Unicode code points with exact `LIKE` fallback for 1-2 character terms.
             Leading/trailing whitespace is trimmed; whitespace-only values are treated as no search filter.
           required: false
           schema:

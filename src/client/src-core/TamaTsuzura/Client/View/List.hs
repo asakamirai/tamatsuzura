@@ -33,6 +33,7 @@ import           TamaTsuzura.Client.App
     , currentAuthSession
     , hasActiveFilters
     , isListFiltersExpanded
+    , selectedFirstTag
     , selectedFolderPath
     )
 import           TamaTsuzura.Client.FolderTree
@@ -69,20 +70,24 @@ import           TamaTsuzura.Common.Api
     ( DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
+    , TagFilterMode(..)
     , defaultDocumentSortOrder
     , parseDocumentSortOrder
     )
 import           TamaTsuzura.Common.Document
     ( Document(..)
+    , DocumentFormat(..)
     , DocumentId
     , DocumentSummary(..)
     , FolderPath
     , Tag
     , isSummaryTrashed
     , mkTag
+    , parseDocumentFormat
     , tagSetToList
     )
 import           TamaTsuzura.Common.Text        (ToText(..))
+import           TamaTsuzura.Common.Validation  (maxTagsPerDocument)
 
 -- | 文書一覧サイドバーペイン（通常/ゴミ箱タブ・検索/フィルタ・フォルダ階層ツリー・文書行一覧）を描画する。
 viewListPane :: UiMessages -> ClientState -> View () () ClientState ClientAction
@@ -242,6 +247,7 @@ viewListFilters msgs state =
                 , HP.value_ (ms flt.searchInput)
                 , HP.placeholder_ (ms msgs.listSearchPlaceholder)
                 , HP.aria_ "label" (ms msgs.listSearchPlaceholder)
+                , HP.title_ (ms msgs.organizeUi.searchQuerySyntaxHint)
                 , HE.onInput (UpdateListSearchInput . toTextFromMiso)
                 ]
             , H.button_
@@ -253,36 +259,42 @@ viewListFilters msgs state =
             ]
         , if filtersExpanded
             then H.div_ [ HP.id_ "tt-list-filter-details", HP.class_ "tt-filter-details" ]
-                [ H.div_ [ HP.class_ "tt-filter-selects" ]
-                    [ H.select_
-                        [ HP.class_ "tt-select"
-                        , HP.value_ (ms (maybe "" toText flt.selectedTag))
-                        , HP.aria_ "label" (ms msgs.filterTagLabel)
-                        , HE.onChange (onTagFilterChange . toTextFromMiso)
-                        ]
-                        ( H.option_
-                            [ HP.value_ ""
-                            , HP.selected_ (isNothing flt.selectedTag)
+                ( [ H.div_ [ HP.class_ "tt-filter-selects" ]
+                        [ H.select_
+                            [ HP.class_ "tt-select"
+                            , HP.value_ (ms (maybe "" toText firstSelectedTag))
+                            , HP.aria_ "label" (ms msgs.filterTagLabel)
+                            , HE.onChange (onTagFilterChange . toTextFromMiso)
                             ]
-                            [ text (ms msgs.filterAllTags) ]
-                        : map tagOption tagChoices
-                        )
-                    , H.select_
-                        [ HP.class_ "tt-select"
-                        , HP.value_ (ms (toText flt.sortOrder))
-                        , HP.aria_ "label" (ms msgs.filterSortLabel)
-                        , HE.onChange (onSortOrderChange . toTextFromMiso)
+                            ( H.option_
+                                [ HP.value_ ""
+                                , HP.selected_ (isNothing firstSelectedTag)
+                                ]
+                                [ text (ms msgs.filterAllTags) ]
+                            : map tagOption tagChoices
+                            )
+                        , H.select_
+                            [ HP.class_ "tt-select"
+                            , HP.value_ (ms (toText flt.sortOrder))
+                            , HP.aria_ "label" (ms msgs.filterSortLabel)
+                            , HE.onChange (onSortOrderChange . toTextFromMiso)
+                            ]
+                            (map sortOption allSortOrders)
                         ]
-                        (map sortOption allSortOrders)
-                    ]
-                , viewFolderTree
-                ]
+                  , viewFilterExtraRow
+                  ]
+                    <> [ viewMultiTagRow | not flt.untaggedOnly && not (null flt.selectedTags) ]
+                    <> [ viewFolderTree ]
+                )
             else H.div_ [ HP.id_ "tt-list-filter-details", HP.class_ "tt-slot-empty" ] []
         , viewFilterSubRow
         ]
   where
     flt :: FilterState
     flt = state.filterState
+
+    firstSelectedTag :: Maybe Tag
+    firstSelectedTag = if flt.untaggedOnly then Nothing else selectedFirstTag flt
 
     selectedFolderMay :: Maybe FolderPath
     selectedFolderMay = selectedFolderPath flt
@@ -466,9 +478,13 @@ viewListFilters msgs state =
 
     -- 絞り込み中のタグが候補一覧から消えた場合も現在の選択値を失わないよう選択肢へ含める
     tagChoices :: [Tag]
-    tagChoices = case flt.selectedTag of
-        Just t | t `notElem` state.availableTags -> t : state.availableTags
-        _                                        -> state.availableTags
+    tagChoices =
+        let missingSelected :: [Tag]
+            missingSelected = filter (`notElem` state.availableTags) flt.selectedTags
+        in  missingSelected <> state.availableTags
+
+    remainingAddTags :: [Tag]
+    remainingAddTags = filter (`notElem` flt.selectedTags) state.availableTags
 
     tagOption :: Tag -> View () () ClientState ClientAction
     tagOption tag =
@@ -476,13 +492,124 @@ viewListFilters msgs state =
             txt = toText tag
         in  H.option_
                 [ HP.value_ (ms txt)
-                , HP.selected_ (flt.selectedTag == Just tag)
+                , HP.selected_ (firstSelectedTag == Just tag)
                 ]
                 [ text (ms ("#" <> txt)) ]
 
     onTagFilterChange :: Text -> ClientAction
     onTagFilterChange raw =
         SelectFilterTag (either (const Nothing) Just (mkTag raw))
+
+    onAddTagChange :: Text -> ClientAction
+    onAddTagChange raw = case mkTag raw of
+        Right tg -> AddFilterTag tg
+        Left _   -> CloseOverflowMenus
+
+    onFormatFilterChange :: Text -> ClientAction
+    onFormatFilterChange raw
+        | Txt.null (Txt.strip raw) = SelectFilterFormat Nothing
+        | otherwise                = SelectFilterFormat (either (const Nothing) Just (parseDocumentFormat raw))
+
+    viewFilterExtraRow :: View () () ClientState ClientAction
+    viewFilterExtraRow =
+        let oUi :: OrganizeUiMessages
+            oUi = msgs.organizeUi
+
+            pinnedBtnClass :: Text
+            pinnedBtnClass =
+                "tt-btn tt-btn-secondary tt-btn-xs tt-filter-chip-toggle tt-filter-pinned-toggle"
+                    <> if flt.onlyPinned then " tt-filter-chip-toggle-active" else ""
+
+            untaggedBtnClass :: Text
+            untaggedBtnClass =
+                "tt-btn tt-btn-secondary tt-btn-xs tt-filter-chip-toggle tt-filter-untagged-toggle"
+                    <> if flt.untaggedOnly then " tt-filter-chip-toggle-active" else ""
+        in  H.div_ [ HP.class_ "tt-filter-extra-row" ]
+                [ H.select_
+                    [ HP.class_ "tt-select tt-filter-format-select"
+                    , HP.value_ (ms (maybe "" toText flt.selectedFormat))
+                    , HP.aria_ "label" (ms oUi.filterFormatLabel)
+                    , HE.onChange (onFormatFilterChange . toTextFromMiso)
+                    ]
+                    [ H.option_ [ HP.value_ "", HP.selected_ (isNothing flt.selectedFormat) ]
+                        [ text (ms oUi.filterAllFormats) ]
+                    , H.option_ [ HP.value_ "markdown", HP.selected_ (flt.selectedFormat == Just FormatMarkdown) ]
+                        [ text (ms msgs.formatMarkdownLabel) ]
+                    , H.option_ [ HP.value_ "plain_text", HP.selected_ (flt.selectedFormat == Just FormatPlainText) ]
+                        [ text (ms msgs.formatPlainTextLabel) ]
+                    ]
+                , H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ (ms pinnedBtnClass)
+                    , HP.aria_ "pressed" (if flt.onlyPinned then "true" else "false")
+                    , HE.onClick ToggleFilterPinned
+                    ]
+                    [ text (ms oUi.filterPinnedOnly) ]
+                , H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ (ms untaggedBtnClass)
+                    , HP.aria_ "pressed" (if flt.untaggedOnly then "true" else "false")
+                    , HE.onClick ToggleFilterUntagged
+                    ]
+                    [ text (ms oUi.filterUntaggedOnly) ]
+                ]
+
+    viewMultiTagRow :: View () () ClientState ClientAction
+    viewMultiTagRow =
+        let oUi :: OrganizeUiMessages
+            oUi = msgs.organizeUi
+
+            renderSelectedChip :: Tag -> View () () ClientState ClientAction
+            renderSelectedChip tg =
+                let tgTxt :: Text
+                    tgTxt = toText tg
+                in  H.span_ [ HP.class_ "tt-filter-selected-tag-chip" ]
+                        [ H.span_ [ HP.class_ "tt-filter-selected-tag-label", HP.title_ (ms ("#" <> tgTxt)) ]
+                            [ text (ms ("#" <> tgTxt)) ]
+                        , H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-filter-selected-tag-remove"
+                            , HP.aria_ "label" (ms (oUi.filterRemoveTagAriaPrefix <> tgTxt))
+                            , HE.onClick (RemoveFilterTag tg)
+                            ]
+                            [ text "×" ]
+                        ]
+
+            renderModeBtn :: TagFilterMode -> Text -> View () () ClientState ClientAction
+            renderModeBtn mode lbl =
+                let isAct :: Bool
+                    isAct = flt.tagFilterMode == mode
+                in  H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ (if isAct then "tt-filter-tag-mode-btn tt-filter-tag-mode-btn-active" else "tt-filter-tag-mode-btn")
+                        , HP.aria_ "pressed" (if isAct then "true" else "false")
+                        , HE.onClick (SetFilterTagMode mode)
+                        ]
+                        [ text (ms lbl) ]
+        in  H.div_ [ HP.class_ "tt-filter-multitag-row" ]
+                ( map renderSelectedChip flt.selectedTags
+                    <> [ H.select_
+                            [ HP.class_ "tt-select tt-filter-add-tag-select"
+                            , HP.value_ ""
+                            , HP.aria_ "label" (ms oUi.filterAddTagAria)
+                            , HE.onChange (onAddTagChange . toTextFromMiso)
+                            ]
+                            ( H.option_ [ HP.value_ "", HP.selected_ True ] [ text (ms oUi.filterAddTagPlaceholder) ]
+                            : map (\ tg -> H.option_ [ HP.value_ (ms (toText tg)) ] [ text (ms ("#" <> toText tg)) ]) remainingAddTags
+                            )
+                       | not (null remainingAddTags) && length flt.selectedTags < maxTagsPerDocument
+                       ]
+                    <> [ H.div_
+                            [ HP.class_ "tt-filter-tag-mode"
+                            , HP.role_ "group"
+                            , HP.aria_ "label" (ms oUi.filterTagModeAria)
+                            ]
+                            [ renderModeBtn TagModeAnd oUi.filterTagModeAnd
+                            , renderModeBtn TagModeOr oUi.filterTagModeOr
+                            ]
+                       | length flt.selectedTags >= 2
+                       ]
+                )
 
     allSortOrders :: [DocumentSortOrder]
     allSortOrders =
@@ -525,6 +652,20 @@ viewListFilters msgs state =
                     FolderSelectAll     -> Nothing
                     FolderSelectRoot    -> Just (msgs.filterFolderLabel <> ": " <> msgs.organizeUi.filterRootUnfoldered)
                     FolderSelectPath fp -> Just (msgs.filterFolderLabel <> ": " <> toText fp)
+
+                tagSummaryLabel :: Maybe Text
+                tagSummaryLabel
+                    | flt.untaggedOnly = Just msgs.organizeUi.filterUntaggedOnly
+                    | otherwise = case flt.selectedTags of
+                        []   -> Nothing
+                        [tg] -> Just ("#" <> toText tg)
+                        tgs  ->
+                            let sep :: Text
+                                sep = case flt.tagFilterMode of
+                                    TagModeAnd -> " " <> msgs.organizeUi.filterTagModeAnd <> " "
+                                    TagModeOr  -> " " <> msgs.organizeUi.filterTagModeOr <> " "
+                            in  Just (Txt.intercalate sep (map (\ tg -> "#" <> toText tg) tgs))
+
                 collapsedSummaryChips :: [View () () ClientState ClientAction]
                 collapsedSummaryChips
                     | filtersExpanded = []
@@ -538,10 +679,24 @@ viewListFilters msgs state =
                         ]
                             <> [ H.span_
                                     [ HP.class_ "tt-filter-summary-chip tt-filter-summary-tag"
-                                    , HP.title_ (ms ("#" <> toText tg))
+                                    , HP.title_ (ms lbl)
                                     ]
-                                    [ text (ms ("#" <> toText tg)) ]
-                               | Just tg <- [flt.selectedTag]
+                                    [ text (ms lbl) ]
+                               | Just lbl <- [tagSummaryLabel]
+                               ]
+                            <> [ H.span_
+                                    [ HP.class_ "tt-filter-summary-chip tt-filter-summary-meta"
+                                    , HP.title_ (ms (formatDocumentFormat msgs fmt))
+                                    ]
+                                    [ text (ms (formatDocumentFormat msgs fmt)) ]
+                               | Just fmt <- [flt.selectedFormat]
+                               ]
+                            <> [ H.span_
+                                    [ HP.class_ "tt-filter-summary-chip tt-filter-summary-meta"
+                                    , HP.title_ (ms msgs.organizeUi.filterPinnedOnly)
+                                    ]
+                                    [ text (ms msgs.organizeUi.filterPinnedOnly) ]
+                               | flt.onlyPinned
                                ]
             in  H.div_ [ HP.class_ "tt-filter-subrow" ]
                     ( [ H.div_

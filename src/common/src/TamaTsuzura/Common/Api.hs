@@ -19,6 +19,11 @@ module TamaTsuzura.Common.Api
     , defaultDocumentSortOrder
     , parseDocumentSortOrder
     , FolderFilter(..)
+    , TagFilterMode(..)
+    , defaultTagFilterMode
+    , parseTagFilterMode
+    , TagFilter(..)
+    , matchesTagFilter
     , SearchQuery
     , mkSearchQuery
     , ListLimit
@@ -72,6 +77,9 @@ import           TamaTsuzura.Common.Document
     , emptyDocumentBody
     , emptyDocumentTitle
     , emptyTagSet
+    , memberTag
+    , tagSetSize
+    , tagSetToList
     , validateDocumentBody
     )
 import           TamaTsuzura.Common.Text       (ToText(..))
@@ -359,16 +367,75 @@ data FolderFilter
       -- ^ 指定フォルダに属する文書のみ (第 2 引数 'True' で配下サブフォルダを含む)
     deriving (Eq, Ord, Show)
 
+-- | 複数タグ絞り込み (@GET /api/documents?tags=...&tag_mode=...@) の論理結合モード。
+data TagFilterMode
+    = TagModeAnd
+      -- ^ 指定したすべてのタグを持つ文書に一致 (既定: @"and"@)
+    | TagModeOr
+      -- ^ 指定したいずれかのタグを持つ文書に一致 (@"or"@)
+    deriving (Eq, Ord, Enum, Bounded)
+
+-- | 複数タグ絞り込み時の既定結合モード ('TagModeAnd')。
+defaultTagFilterMode :: TagFilterMode
+defaultTagFilterMode = TagModeAnd
+
+instance ToText TagFilterMode where
+    toText TagModeAnd = "and"
+    toText TagModeOr  = "or"
+
+instance Show TagFilterMode where
+    show = Txt.unpack . toText
+
+instance ToJSON TagFilterMode where
+    toJSON = toJSON . toText
+
+instance FromJSON TagFilterMode where
+    parseJSON v = do
+        raw <- parseJSON v
+        either (fail . Txt.unpack . toText) pure (parseTagFilterMode raw)
+
+-- | クエリ文字列・JSON 文字列から 'TagFilterMode' を解釈する。
+parseTagFilterMode :: Text -> Either ValidationError TagFilterMode
+parseTagFilterMode "and" = Right TagModeAnd
+parseTagFilterMode "or"  = Right TagModeOr
+parseTagFilterMode raw   = Left (InvalidTagFilterMode raw)
+
+-- | 文書一覧 API (@GET /api/documents@) およびオフライン検索共通のタグ絞り込み条件。
+-- 特定タグ指定とタグなし (@untagged=true@) の矛盾状態を型で排除する。
+data TagFilter
+    = TagFilterAll
+      -- ^ タグ絞り込みなし (既定)
+    | TagFilterUntagged
+      -- ^ タグが付与されていない文書のみ (@untagged=true@)
+    | TagFilterTags !TagSet !TagFilterMode
+      -- ^ 指定タグ集合に対する AND / OR 絞り込み
+    deriving (Eq, Ord, Show)
+
+-- | 文書のタグ集合 ('TagSet') が指定された 'TagFilter' に一致するかを判定する。
+matchesTagFilter :: TagFilter -> TagSet -> Bool
+matchesTagFilter TagFilterAll _                          = True
+matchesTagFilter TagFilterUntagged docTags               = tagSetSize docTags == 0
+matchesTagFilter (TagFilterTags targetTags mode) docTags =
+    case tagSetToList targetTags of
+        [] -> True
+        ts -> case mode of
+            TagModeAnd -> all (`memberTag` docTags) ts
+            TagModeOr  -> any (`memberTag` docTags) ts
+
 -- | 文書一覧取得 (@GET /api/documents@) の検証済みクエリ条件。
 data DocumentListQuery = DocumentListQuery
     { status       :: !DocumentStatusFilter
       -- ^ 論理削除ステータスフィルタ (既定: 'StatusActive')
-    , tag          :: !(Maybe Tag)
-      -- ^ 指定タグを含む文書のみへ絞り込むフィルタ
+    , tagFilter    :: !TagFilter
+      -- ^ タグ絞り込み条件 (既定: 'TagFilterAll'。単一タグ・複数タグ AND/OR・タグなし)
     , folderFilter :: !FolderFilter
       -- ^ フォルダ絞り込み条件 (既定: 'FolderFilterAll')
+    , formatFilter :: !(Maybe DocumentFormat)
+      -- ^ 文書フォーマット絞り込み条件 (既定: 'Nothing' = すべて)
+    , pinnedOnly   :: !Bool
+      -- ^ ピン留め文書のみへ絞り込むか (既定: 'False')
     , search       :: !(Maybe SearchQuery)
-      -- ^ タイトル・本文に対する部分一致検索クエリ
+      -- ^ タイトル・本文・フォルダ・タグ横断の複数語 AND / 除外 (@-term@) 検索クエリ
     , sort         :: !DocumentSortOrder
       -- ^ 一覧の並び順 (既定: 'SortUpdatedDesc'、ピン留め文書を先頭優先)
     , limit        :: !ListLimit
@@ -388,8 +455,10 @@ instance ToText DocumentListQuery where
 defaultDocumentListQuery :: DocumentListQuery
 defaultDocumentListQuery = DocumentListQuery
     { status       = defaultDocumentStatusFilter
-    , tag          = Nothing
+    , tagFilter    = TagFilterAll
     , folderFilter = FolderFilterAll
+    , formatFilter = Nothing
+    , pinnedOnly   = False
     , search       = Nothing
     , sort         = defaultDocumentSortOrder
     , limit        = defaultListLimitValue

@@ -39,6 +39,9 @@ module TamaTsuzura.Client.State
     , PendingNavigation(..)
     , FilterState(..)
     , defaultFilterState
+    , selectedFirstTag
+    , filterStateToTagFilter
+    , filterStateToOfflineFilter
     , selectedFolderPath
     , filterStateToFolderFilter
     , EditorDraft(..)
@@ -153,6 +156,7 @@ import           TamaTsuzura.Client.OfflineSync
     , DocumentCursorPosition(..)
     , EditorViewMode(..)
     , NetworkStatus(..)
+    , OfflineDocumentFilter(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
     , SyncConflict(..)
@@ -183,7 +187,10 @@ import           TamaTsuzura.Common.Api
     , FolderFilter(..)
     , FolderListResponse(..)
     , SystemVersionInfo(..)
+    , TagFilter(..)
+    , TagFilterMode(..)
     , defaultDocumentSortOrder
+    , defaultTagFilterMode
     , emptyFolderListResponse
     )
 import           TamaTsuzura.Common.Auth
@@ -208,6 +215,7 @@ import           TamaTsuzura.Common.Document
     , TagSet
     , defaultDocumentFormat
     , emptyDocumentBody
+    , mkTagSet
     )
 import           TamaTsuzura.Common.InlineDiff   (DiffDisplayMode(..))
 import           TamaTsuzura.Common.Merge
@@ -720,9 +728,17 @@ data FilterState = FilterState
     { status            :: !DocumentStatusFilter
       -- ^ 稼働中 / ゴミ箱 / すべて
     , searchInput       :: !Text
-      -- ^ 検索入力欄の現在値
-    , selectedTag       :: !(Maybe Tag)
-      -- ^ 絞り込み対象タグ
+      -- ^ 検索入力欄の現在値 (スペース区切り複数語 AND・@-term@ 除外・引用符フレーズ対応)
+    , selectedTags      :: ![Tag]
+      -- ^ 絞り込み対象タグ一覧 (重複なし、'untaggedOnly' が 'True' のときは空を維持)
+    , tagFilterMode     :: !TagFilterMode
+      -- ^ 複数タグ絞り込み時の結合モード ('TagModeAnd' / 'TagModeOr'、既定: 'TagModeAnd')
+    , untaggedOnly      :: !Bool
+      -- ^ タグなし文書のみへ絞り込むか
+    , selectedFormat    :: !(Maybe DocumentFormat)
+      -- ^ 文書フォーマット絞り込み ('Nothing' で全形式)
+    , onlyPinned        :: !Bool
+      -- ^ ピン留め文書のみへ絞り込むか
     , folderSelection   :: !FolderSelection
       -- ^ フォルダ絞り込み選択 (すべて / 未分類ルート / 指定フォルダ)
     , includeSubfolders :: !Bool
@@ -736,10 +752,40 @@ defaultFilterState :: FilterState
 defaultFilterState = FilterState
     { status            = StatusActive
     , searchInput       = ""
-    , selectedTag       = Nothing
+    , selectedTags      = []
+    , tagFilterMode     = defaultTagFilterMode
+    , untaggedOnly      = False
+    , selectedFormat    = Nothing
+    , onlyPinned        = False
     , folderSelection   = FolderSelectAll
     , includeSubfolders = True
     , sortOrder         = defaultDocumentSortOrder
+    }
+
+-- | 選択中タグ一覧の先頭タグを返す (単一タグセレクト表示用)。
+selectedFirstTag :: FilterState -> Maybe Tag
+selectedFirstTag flt = case flt.selectedTags of
+    (t : _) -> Just t
+    []      -> Nothing
+
+-- | 'FilterState' から API / オフライン検索共通の 'TagFilter' を構築する。
+filterStateToTagFilter :: FilterState -> TagFilter
+filterStateToTagFilter flt
+    | flt.untaggedOnly = TagFilterUntagged
+    | otherwise = case flt.selectedTags of
+        [] -> TagFilterAll
+        ts -> either (const TagFilterAll) (`TagFilterTags` flt.tagFilterMode) (mkTagSet ts)
+
+-- | 'FilterState' からオフライン検索用の複合条件 ('OfflineDocumentFilter') を構築する。
+filterStateToOfflineFilter :: FilterState -> OfflineDocumentFilter
+filterStateToOfflineFilter flt = OfflineDocumentFilter
+    { offlineStatus       = flt.status
+    , offlineRawSearch    = flt.searchInput
+    , offlineTagFilter    = filterStateToTagFilter flt
+    , offlineFolderFilter = filterStateToFolderFilter flt
+    , offlineFormatFilter = flt.selectedFormat
+    , offlinePinnedOnly   = flt.onlyPinned
+    , offlineSortOrder    = flt.sortOrder
     }
 
 -- | 'FilterState' から現在選択中の具体フォルダパスを取り出す (すべて・未分類時は 'Nothing')。
@@ -1426,6 +1472,8 @@ data ClientState = ClientState
       -- ^ サーバ一覧ページネーションの現在取得済みオフセット (重複・削除ずれによる無限取得防止用)
     , listRequestSeq               :: !Int
       -- ^ 文書一覧取得リクエストの世代番号 (古い非同期応答の破棄に使用)
+    , listSearchDebounceSeq        :: !Int
+      -- ^ サイドバー検索入力デバウンスの世代番号 (古い遅延タイマ発火の破棄に使用)
     , isLoadingDocuments           :: !Bool
       -- ^ 文書一覧読み込み中フラグ
     , isLoadingMoreDocuments       :: !Bool
@@ -1781,6 +1829,7 @@ initialClientStateWithBase initBasePath exts =
             , totalDocuments               = 0
             , serverListOffset             = 0
             , listRequestSeq               = 0
+            , listSearchDebounceSeq        = 0
             , isLoadingDocuments           = False
             , isLoadingMoreDocuments       = False
             , isCreatingDocument           = False

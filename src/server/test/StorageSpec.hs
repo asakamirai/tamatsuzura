@@ -37,6 +37,8 @@ import           TamaTsuzura.Common.Api
     , FolderFilter(..)
     , FolderListResponse(..)
     , SearchQuery
+    , TagFilter(..)
+    , TagFilterMode(..)
     , TagListResponse(..)
     , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
@@ -67,6 +69,7 @@ import           TamaTsuzura.Common.Document
     , mkFolderPath
     , mkRevisionNumber
     , mkTag
+    , mkTagSet
     , mkTagSetFromTexts
     , revisionNumberValue
     , tagSetToList
@@ -173,6 +176,7 @@ storageSpec = do
     m51PinAndFoldersSpec
     ownerIsolationSpec
     m64StorageCountersSpec
+    m65SearchAndFiltersSpec
     corruptedDataSpec
 
 configAndUtilSpec :: Spec
@@ -1076,7 +1080,10 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
 
             -- tag フィルタ (ゴミ箱文書 d7 は active では除外)
             tagHaskell <- mustRight (mkTag "haskell")
-            tagRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery { tag = Just tagHaskell }
+            tagSetHaskell <- mustRight (mkTagSet [tagHaskell])
+            tagRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
+                { tagFilter = TagFilterTags tagSetHaskell TagModeAnd
+                }
             tagRes.total `shouldBe` 2
             map (\ s -> s.id) tagRes.documents `shouldBe` [d2.id, d1.id]
 
@@ -1141,7 +1148,7 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
             qGuide <- mustSearchQuery "guide"
             combinedRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
                 { status       = StatusActive
-                , tag          = Just tagHaskell
+                , tagFilter    = TagFilterTags tagSetHaskell TagModeAnd
                 , folderFilter = FolderFilterPath folderWork True
                 , search       = Just qGuide
                 }
@@ -2237,6 +2244,208 @@ m64StorageCountersSpec = describe "M64 Phase 3: O(1) storage usage counters, v9-
                 , driftedUserCount     = 0
                 , driftedDocumentCount = 0
                 }
+
+m65SearchAndFiltersSpec :: Spec
+m65SearchAndFiltersSpec = describe "M65 Phase 1: FTS5 trigram index, v10->v11 migration, multi-term search, and extended filters" $ do
+    it "migrates v10 databases to v11 losslessly, survives VACUUM, and cleans FTS rows on user cascade delete" $
+        withTempDbPath "migrate-v10-to-v11.sqlite3" $ \ v10Path -> do
+            v10Str <- OS.decodeFS v10Path
+            SQLite.withConnection v10Str $ \ conn -> do
+                SQLite.execute_ conn
+                    "CREATE TABLE users (\
+                    \ id TEXT PRIMARY KEY NOT NULL, username TEXT NOT NULL UNIQUE,\
+                    \ display_name TEXT, password_hash TEXT NOT NULL,\
+                    \ created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                SQLite.execute_ conn
+                    "CREATE TABLE documents (\
+                    \ id TEXT PRIMARY KEY NOT NULL, owner_id TEXT NOT NULL,\
+                    \ title TEXT NOT NULL, body TEXT NOT NULL,\
+                    \ format TEXT NOT NULL, folder TEXT,\
+                    \ is_pinned INTEGER NOT NULL DEFAULT 0,\
+                    \ revision INTEGER NOT NULL DEFAULT 1,\
+                    \ created_at TEXT NOT NULL, updated_at TEXT NOT NULL,\
+                    \ deleted_at TEXT, client_request_id TEXT,\
+                    \ storage_bytes INTEGER NOT NULL DEFAULT 0,\
+                    \ FOREIGN KEY (owner_id) REFERENCES users (id) ON DELETE CASCADE)"
+                SQLite.execute_ conn
+                    "CREATE TABLE document_tags (\
+                    \ document_id TEXT NOT NULL, tag TEXT NOT NULL,\
+                    \ PRIMARY KEY (document_id, tag),\
+                    \ FOREIGN KEY (document_id) REFERENCES documents (id) ON DELETE CASCADE)"
+                SQLite.execute_ conn
+                    "CREATE TABLE document_revisions (\
+                    \ id TEXT PRIMARY KEY NOT NULL, document_id TEXT NOT NULL,\
+                    \ revision INTEGER NOT NULL, parent_revision_id TEXT,\
+                    \ title TEXT NOT NULL, format TEXT NOT NULL, diff TEXT NOT NULL,\
+                    \ content_hash TEXT NOT NULL, created_at TEXT NOT NULL, snapshot_body TEXT,\
+                    \ FOREIGN KEY (document_id) REFERENCES documents (id) ON DELETE CASCADE)"
+                SQLite.execute_ conn
+                    "CREATE TABLE auth_rate_limits (\
+                    \ rate_key TEXT PRIMARY KEY NOT NULL, failure_count INTEGER NOT NULL,\
+                    \ locked_until TEXT NOT NULL, updated_at TEXT NOT NULL)"
+                SQLite.execute_ conn
+                    "CREATE TABLE user_preferences (\
+                    \ user_id TEXT PRIMARY KEY NOT NULL, preferences_json TEXT NOT NULL,\
+                    \ version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL)"
+                SQLite.execute_ conn
+                    "CREATE TABLE user_cursor_positions (\
+                    \ user_id TEXT NOT NULL, document_id TEXT NOT NULL,\
+                    \ cursor_offset INTEGER NOT NULL, scroll_top INTEGER NOT NULL,\
+                    \ updated_at TEXT NOT NULL, PRIMARY KEY (user_id, document_id))"
+                SQLite.execute_ conn
+                    "CREATE TABLE user_storage_usage (\
+                    \ user_id TEXT PRIMARY KEY NOT NULL,\
+                    \ active_bytes INTEGER NOT NULL DEFAULT 0,\
+                    \ trashed_bytes INTEGER NOT NULL DEFAULT 0,\
+                    \ preferences_bytes INTEGER NOT NULL DEFAULT 0)"
+                SQLite.execute_ conn
+                    "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at)\
+                    \ VALUES ('user-v10-a', 'v10_alice', 'Alice', 'dummyhash', '2026-12-13T00:00:00.000000Z', '2026-12-13T00:00:00.000000Z')"
+                SQLite.execute_ conn
+                    "INSERT INTO documents (id, owner_id, title, body, format, folder, is_pinned, revision, created_at, updated_at, deleted_at, client_request_id, storage_bytes)\
+                    \ VALUES ('doc-v10-1', 'user-v10-a', '吾輩は猫である', '名前はまだ無い AlphaGuide', 'markdown', 'novel/classic', 0, 1, '2026-12-13T00:00:00.000000Z', '2026-12-13T00:00:00.000000Z', NULL, NULL, 100)"
+                SQLite.execute_ conn "PRAGMA user_version = 10"
+
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig v10Path
+            p1 <- mustRight =<< withStorage cfg inspectStoragePragmas
+            p1.userVersion `shouldBe` currentSchemaVersion
+            p2 <- mustRight =<< withStorage cfg inspectStoragePragmas
+            p2.userVersion `shouldBe` currentSchemaVersion
+
+            alice <- mustRight (mkUserId "user-v10-a")
+            qCat <- mustSearchQuery "猫であ"
+            resBeforeVac <- mustRight =<< withStorage cfg (\ h -> listDocuments h alice defaultDocumentListQuery { search = Just qCat })
+            map (\ s -> toText s.id) resBeforeVac.documents `shouldBe` ["doc-v10-1"]
+
+            -- VACUUM must preserve document_fts_map.fts_rowid -> documents_fts.rowid mapping
+            SQLite.withConnection v10Str (`SQLite.execute_` "VACUUM")
+            resAfterVac <- mustRight =<< withStorage cfg (\ h -> listDocuments h alice defaultDocumentListQuery { search = Just qCat })
+            map (\ s -> toText s.id) resAfterVac.documents `shouldBe` ["doc-v10-1"]
+
+            -- User deletion triggers ON DELETE CASCADE on documents -> BEFORE DELETE cleans FTS tables
+            () <- mustRight =<< withStorage cfg (`deleteUserById` alice)
+            (mapRows, ftsRows) <- SQLite.withConnection v10Str $ \ conn -> do
+                mRows <- SQLite.query_ conn "SELECT COUNT(*) FROM document_fts_map" :: IO [Only Int]
+                fRows <- SQLite.query_ conn "SELECT COUNT(*) FROM documents_fts" :: IO [Only Int]
+                pure (mRows, fRows)
+            mapRows `shouldBe` [Only 0]
+            ftsRows `shouldBe` [Only 0]
+
+    it "evaluates FTS5 3+ char, 1-2 char LIKE fallback, 4-field search, multi-term AND, exclusions, quoted phrases, and trigger updates" $
+        withInMemory $ \ storage -> do
+            ownerId <- seedUser storage "user-m65-s" "m65_search"
+            d1 <- seedDoc storage ownerId "m65-d1" (utcAt 2026 12 13 10 0 0 0)
+                "猫の観察記録" "今日は Alpha \"quoted\" 第Ａ章 の本文です" (Just "novel/part1") ["動物", "公開"]
+            d2 <- seedDoc storage ownerId "m65-d2" (utcAt 2026 12 13 11 0 0 0)
+                "犬と猫のメモ" "没エピソード Alpha を含む下書き" (Just "novel/part2") ["動物", "draft"]
+            _ <- seedDoc storage ownerId "m65-d3" (utcAt 2026 12 13 12 0 0 0)
+                "技術ノート" "SQLite trigram search 実装メモ" (Just "tech/db") ["sqlite"]
+            let searchIds :: Text -> IO [Text]
+                searchIds rawQ = do
+                    q <- mustSearchQuery rawQ
+                    res <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery { search = Just q }
+                    pure (map (\ s -> toText s.id) res.documents)
+
+            -- 1-char & 2-char Japanese LIKE fallback vs 3-char FTS5
+            searchIds "猫" `shouldReturnEq` ["m65-d2", "m65-d1"]
+            searchIds "観察" `shouldReturnEq` ["m65-d1"]
+            searchIds "観察記" `shouldReturnEq` ["m65-d1"]
+
+            -- 4-field search (folder + tag + title + body) and cross-field multi-term AND (fullwidth space)
+            searchIds "part1" `shouldReturnEq` ["m65-d1"]
+            searchIds "動物　alpha" `shouldReturnEq` ["m65-d2", "m65-d1"]
+            searchIds "動物 alpha -draft" `shouldReturnEq` ["m65-d1"]
+            searchIds "猫 -犬" `shouldReturnEq` ["m65-d1"]
+            searchIds "alpha -没エピソード" `shouldReturnEq` ["m65-d1"]
+
+            -- Quoted phrase, embedded double-quote escaping in FTS5, unclosed quote, and pure exclusion query
+            searchIds "\"trigram search\"" `shouldReturnEq` ["m65-d3"]
+            searchIds "\"trigram search" `shouldReturnEq` ["m65-d3"]
+            searchIds "say\"quoted\"word" `shouldReturnEq` []
+            searchIds "\"quoted\"" `shouldReturnEq` ["m65-d1"]
+            searchIds "alpha \"quoted\"" `shouldReturnEq` ["m65-d1"]
+            dQuote <- seedDoc storage ownerId "m65-d-quote" (utcAt 2026 12 13 12 30 0 0)
+                "引用符タイトル" "本文に foo\"bar を含む" Nothing []
+            searchIds "foo\"bar" `shouldReturnEq` ["m65-d-quote"]
+            _ <- mustRight =<< softDeleteDocumentAt storage ownerId dQuote.id (utcAt 2026 12 13 12 31 0 0)
+            _ <- mustRight =<< permanentDeleteDocument storage ownerId dQuote.id
+            searchIds "-動物" `shouldReturnEq` ["m65-d3"]
+
+            -- ASCII-only case sensitivity (fullwidth Ａ != ａ)
+            searchIds "第Ａ章" `shouldReturnEq` ["m65-d1"]
+            searchIds "第ａ章" `shouldReturnEq` []
+
+            -- UPDATE trigger refreshes FTS index (old term disappears, new term matches)
+            newTitle <- mustRight (mkDocumentTitle "鳥の観察記録")
+            _ <- mustRight =<< updateDocumentAt storage ownerId d1.id (utcAt 2026 12 13 13 0 0 0) UpdateDocumentRequest
+                { title         = newTitle
+                , body          = DocumentBody "更新された本文 Phoenix"
+                , format        = FormatMarkdown
+                , folder        = d1.folder
+                , tags          = d1.tags
+                , isPinned      = Nothing
+                , baseRevision  = Just d1.revision
+                , baseUpdatedAt = Nothing
+                }
+            searchIds "観察記" `shouldReturnEq` ["m65-d1"]
+            searchIds "Phoenix" `shouldReturnEq` ["m65-d1"]
+            searchIds "猫" `shouldReturnEq` ["m65-d2"]
+
+            -- Pin toggle does not break FTS5 index
+            _ <- mustRight =<< setDocumentPinned storage ownerId d1.id True
+            searchIds "Phoenix" `shouldReturnEq` ["m65-d1"]
+
+            -- Permanent delete cleans FTS index
+            _ <- mustRight =<< softDeleteDocumentAt storage ownerId d2.id (utcAt 2026 12 13 14 0 0 0)
+            _ <- mustRight =<< permanentDeleteDocument storage ownerId d2.id
+            searchIds "犬" `shouldReturnEq` []
+
+    it "filters by multi-tag AND/OR, untagged, format, pinned, and combined queries" $
+        withInMemory $ \ storage -> do
+            ownerId <- seedUser storage "user-m65-f" "m65_filters"
+            let mkDoc :: Text -> UTCTime -> DocumentFormat -> [Text] -> Bool -> IO Document
+                mkDoc rawId ts fmt rawTags pinned = do
+                    docId <- mustRight (mkDocumentId rawId)
+                    title <- mustRight (mkDocumentTitle ("文書 " <> rawId))
+                    tags <- mustRight (mkTagSetFromTexts rawTags)
+                    mustRight =<< createDocumentWith storage ownerId docId ts CreateDocumentRequest
+                        { title    = title
+                        , body     = DocumentBody ("本文 " <> rawId)
+                        , format   = fmt
+                        , folder   = Nothing
+                        , tags     = tags
+                        , isPinned = pinned
+                        }
+            _ <- mkDoc "f-md-ab-pin"   (utcAt 2026 12 13 10 0 0 0) FormatMarkdown  ["alpha", "beta"] True
+            _ <- mkDoc "f-md-a"        (utcAt 2026 12 13 11 0 0 0) FormatMarkdown  ["alpha"] False
+            _ <- mkDoc "f-txt-b-pin"   (utcAt 2026 12 13 12 0 0 0) FormatPlainText ["beta"] True
+            _ <- mkDoc "f-txt-untag"   (utcAt 2026 12 13 13 0 0 0) FormatPlainText [] False
+
+            tagsAB <- mustRight (mkTagSetFromTexts ["alpha", "beta"])
+            let queryIds :: DocumentListQuery -> IO [Text]
+                queryIds q = do
+                    res <- mustRight =<< listDocuments storage ownerId q
+                    pure (map (\ s -> toText s.id) res.documents)
+
+            queryIds defaultDocumentListQuery { tagFilter = TagFilterTags tagsAB TagModeAnd }
+                `shouldReturnEq` ["f-md-ab-pin"]
+            queryIds defaultDocumentListQuery { tagFilter = TagFilterTags tagsAB TagModeOr }
+                `shouldReturnEq` ["f-txt-b-pin", "f-md-ab-pin", "f-md-a"]
+            queryIds defaultDocumentListQuery { tagFilter = TagFilterUntagged }
+                `shouldReturnEq` ["f-txt-untag"]
+            queryIds defaultDocumentListQuery { formatFilter = Just FormatPlainText }
+                `shouldReturnEq` ["f-txt-b-pin", "f-txt-untag"]
+            queryIds defaultDocumentListQuery { formatFilter = Just FormatMarkdown }
+                `shouldReturnEq` ["f-md-ab-pin", "f-md-a"]
+            queryIds defaultDocumentListQuery { pinnedOnly = True }
+                `shouldReturnEq` ["f-txt-b-pin", "f-md-ab-pin"]
+            queryIds defaultDocumentListQuery
+                { tagFilter    = TagFilterTags tagsAB TagModeOr
+                , formatFilter = Just FormatPlainText
+                , pinnedOnly   = True
+                }
+                `shouldReturnEq` ["f-txt-b-pin"]
 
 withInMemory :: (StorageHandle -> IO ()) -> IO ()
 withInMemory testBody = do

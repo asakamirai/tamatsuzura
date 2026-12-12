@@ -120,6 +120,7 @@ import           TamaTsuzura.Common.Api
     , FolderListResponse(..)
     , HealthStatus(..)
     , SystemVersionInfo(..)
+    , TagFilterMode(..)
     , TagListResponse(..)
     )
 import           TamaTsuzura.Common.Auth
@@ -343,11 +344,25 @@ data ClientAction
     | RequestStatusFilter !DocumentStatusFilter
       -- ^ 稼働中 / ゴミ箱タブの切替要求 (未保存変更があれば確認ダイアログ)
     | UpdateListSearchInput !Text
-      -- ^ 文書一覧の検索入力欄の変更
+      -- ^ 文書一覧の検索入力欄の変更 (デバウンス後に自動再検索)
+    | ListSearchDebounceFired !Int !Int
+      -- ^ サイドバー検索デバウンスタイマ発火 (認証セッション世代番号, 検索デバウンス世代番号)
     | SubmitListSearch
-      -- ^ 文書一覧の検索実行
+      -- ^ 文書一覧の即時検索実行
     | SelectFilterTag !(Maybe Tag)
-      -- ^ タグフィルタの変更
+      -- ^ 単一タグセレクトの変更 ('Nothing' で全タグ解除、'Just t' でタグ指定＋タグなし解除)
+    | AddFilterTag !Tag
+      -- ^ 複数タグ絞り込みへタグを 1 件追加する
+    | RemoveFilterTag !Tag
+      -- ^ 複数タグ絞り込みから指定タグを 1 件解除する
+    | SetFilterTagMode !TagFilterMode
+      -- ^ 複数タグ絞り込みの結合モード (AND / OR) を切り替える
+    | ToggleFilterUntagged
+      -- ^ タグなし文書のみ (@untagged=true@) 絞り込みを切り替える
+    | SelectFilterFormat !(Maybe DocumentFormat)
+      -- ^ 文書フォーマット絞り込み (すべて / Markdown / テキスト) を切り替える
+    | ToggleFilterPinned
+      -- ^ ピン留め文書のみ (@pinned=true@) 絞り込みを切り替える
     | SelectFilterFolder !FolderSelection
       -- ^ フォルダフィルタの変更 (すべて / 未分類ルート / 指定フォルダ)
     | ToggleFolderTreeExpand !FolderPath
@@ -1709,6 +1724,12 @@ shouldCloseOverflowMenus action = case action of
     RequestStatusFilter{}  -> True
     SelectFilterFolder{}   -> True
     SelectFilterTag{}      -> True
+    AddFilterTag{}         -> True
+    RemoveFilterTag{}      -> True
+    SetFilterTagMode{}     -> True
+    ToggleFilterUntagged   -> True
+    SelectFilterFormat{}   -> True
+    ToggleFilterPinned     -> True
     SelectSortOrder{}      -> True
     SubmitListSearch       -> True
     ClearFilters           -> True
@@ -1760,6 +1781,14 @@ mayChangeSelectedDocument action = case action of
     UpdateDraftTags{}                         -> False
     ToggleDraftTagSuggestion{}                -> False
     UpdateListSearchInput{}                   -> False
+    ListSearchDebounceFired{}                 -> False
+    SelectFilterTag{}                         -> False
+    AddFilterTag{}                            -> False
+    RemoveFilterTag{}                         -> False
+    SetFilterTagMode{}                        -> False
+    ToggleFilterUntagged                      -> False
+    SelectFilterFormat{}                      -> False
+    ToggleFilterPinned                        -> False
     UpdateSearchQuery{}                       -> False
     UpdateReplaceText{}                       -> False
     ToggleSearchPanel{}                       -> False

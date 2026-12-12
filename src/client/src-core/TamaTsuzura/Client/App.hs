@@ -38,6 +38,9 @@ module TamaTsuzura.Client.App
     , PendingNavigation(..)
     , FilterState(..)
     , defaultFilterState
+    , selectedFirstTag
+    , filterStateToTagFilter
+    , filterStateToOfflineFilter
     , selectedFolderPath
     , filterStateToFolderFilter
     , EditorDraft(..)
@@ -297,6 +300,9 @@ import           TamaTsuzura.Client.State
     , PendingNavigation(..)
     , FilterState(..)
     , defaultFilterState
+    , selectedFirstTag
+    , filterStateToTagFilter
+    , filterStateToOfflineFilter
     , selectedFolderPath
     , filterStateToFolderFilter
     , EditorDraft(..)
@@ -757,10 +763,24 @@ updateClientCore env action = case action of
         UpdateDocs.handleRequestStatusFilter env a1
     UpdateListSearchInput a1 ->
         UpdateDocs.handleUpdateListSearchInput env a1
+    ListSearchDebounceFired a1 a2 ->
+        UpdateDocs.handleListSearchDebounceFired env a1 a2
     SubmitListSearch ->
         UpdateDocs.handleSubmitListSearch env
     SelectFilterTag a1 ->
         UpdateDocs.handleSelectFilterTag env a1
+    AddFilterTag a1 ->
+        UpdateDocs.handleAddFilterTag env a1
+    RemoveFilterTag a1 ->
+        UpdateDocs.handleRemoveFilterTag env a1
+    SetFilterTagMode a1 ->
+        UpdateDocs.handleSetFilterTagMode env a1
+    ToggleFilterUntagged ->
+        UpdateDocs.handleToggleFilterUntagged env
+    SelectFilterFormat a1 ->
+        UpdateDocs.handleSelectFilterFormat env a1
+    ToggleFilterPinned ->
+        UpdateDocs.handleToggleFilterPinned env
     SelectFilterFolder a1 ->
         UpdateDocs.handleSelectFilterFolder env a1
     ToggleFolderTreeExpand a1 ->

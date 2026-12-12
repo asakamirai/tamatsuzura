@@ -1579,6 +1579,95 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
     assert.deepEqual(noMatch.items, []);
   });
 
+  it("searchCachedDocumentIds supports M65 multi-term AND, fullwidth space, quoted phrases, exclusions, and ASCII-only normalization", async () => {
+    const offline = new TamaTsuzuraOfflineStoreBridge();
+    const seedDocs = [
+      {
+        id: "doc-m65-1",
+        title: "Alpha 第Ａ章",
+        body: "主人公が旅立つ scene one の本文",
+        format: "markdown",
+        folder: "novel/part1",
+        tags: ["設定資料", "公開"],
+      },
+      {
+        id: "doc-m65-2",
+        title: "Alpha 下書き",
+        body: "主人公が旅立つ没エピソード",
+        format: "markdown",
+        folder: "novel/part1",
+        tags: ["設定資料", "draft"],
+      },
+      {
+        id: "doc-m65-3",
+        title: "Beta 本文除外",
+        body: "Alpha の話はここにもあるが secret-word を含む",
+        format: "markdown",
+        folder: "notes",
+        tags: ["設定資料"],
+      },
+    ];
+    for (const d of seedDocs) {
+      const res = JSON.parse(
+        await offline.putCachedDocument(
+          JSON.stringify({
+            ownerId: "u-m65",
+            docId: d.id,
+            cachedAt: "2026-12-13T00:00:00Z",
+            document: {
+              ...d,
+              is_pinned: false,
+              revision: 1,
+              created_at: "2026-12-13T00:00:00Z",
+              updated_at: "2026-12-13T00:00:00Z",
+              deleted_at: null,
+            },
+          })
+        )
+      );
+      assert.equal(res.ok, true);
+    }
+
+    // Multi-term AND with fullwidth space across title + body + tag
+    const multiAnd = JSON.parse(await offline.searchCachedDocumentIds("u-m65", "alpha　旅立つ 設定資料"));
+    assert.equal(multiAnd.ok, true);
+    assert.deepEqual(multiAnd.items.sort(), ["doc-m65-1", "doc-m65-2"]);
+
+    // Exclusion matching tag metadata and exclusion matching body-only content
+    const withExcl = JSON.parse(await offline.searchCachedDocumentIds("u-m65", "alpha -draft -secret-word"));
+    assert.equal(withExcl.ok, true);
+    assert.deepEqual(withExcl.items, ["doc-m65-1"]);
+
+    // Quoted phrase match & negated quoted phrase
+    const phrase = JSON.parse(await offline.searchCachedDocumentIds("u-m65", '"scene one" -"没"'));
+    assert.equal(phrase.ok, true);
+    assert.deepEqual(phrase.items, ["doc-m65-1"]);
+
+    // Pure exclusion query returns docs that do NOT contain excluded term in metadata or body
+    const onlyExcl = JSON.parse(await offline.searchCachedDocumentIds("u-m65", "-draft -secret-word"));
+    assert.equal(onlyExcl.ok, true);
+    assert.deepEqual(onlyExcl.items, ["doc-m65-1"]);
+
+    // ASCII-only case folding (fullwidth Ａ != ａ, matching SQLite lower())
+    const fullwidthUpper = JSON.parse(await offline.searchCachedDocumentIds("u-m65", "第Ａ章"));
+    assert.deepEqual(fullwidthUpper.items, ["doc-m65-1"]);
+    const fullwidthLower = JSON.parse(await offline.searchCachedDocumentIds("u-m65", "第ａ章"));
+    assert.deepEqual(fullwidthLower.items, []);
+
+    // Unclosed quotes (include & exclude) and 16-term cap (17th unmatched term is ignored)
+    const unclosedInc = JSON.parse(await offline.searchCachedDocumentIds("u-m65", '"scene one'));
+    assert.deepEqual(unclosedInc.items, ["doc-m65-1"]);
+    const unclosedExc = JSON.parse(await offline.searchCachedDocumentIds("u-m65", 'alpha -"secret-word'));
+    assert.deepEqual(unclosedExc.items.sort(), ["doc-m65-1", "doc-m65-2"]);
+    const sixteenMatchingPlusSeventeenthMiss = [
+      "alpha", "第Ａ章", "主人公", "旅立つ", "scene", "one", "本文", "novel",
+      "part1", "設定資料", "公開", "第", "章", "主", "旅", "設",
+      "this-17th-term-must-be-capped-out",
+    ].join(" ");
+    const cappedRes = JSON.parse(await offline.searchCachedDocumentIds("u-m65", sixteenMatchingPlusSeventeenthMiss));
+    assert.deepEqual(cappedRes.items, ["doc-m65-1"]);
+  });
+
   it("TamaTsuzuraFileTransferBridge.copyText uses navigator.clipboard, textarea fallback, and handles errors gracefully", async () => {
     const files = new TamaTsuzuraFileTransferBridge();
     const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");

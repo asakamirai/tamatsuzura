@@ -576,8 +576,10 @@ reloadTagsAndFolders env = do
     withAuthedApi env (\ api -> FoldersLoaded st.authSessionSeq targetStatus <$> listFoldersWithStatus api targetStatus)
 
 -- | 現在のフィルタ・ソート条件で文書一覧を先頭ページから再取得する（オフライン時はキャッシュ検索へ切替）。
+-- 再取得開始時に進行中の検索入力デバウンス世代を進めることで、他フィルタ操作直後の二重リロードを防ぐ。
 reloadDocumentsForCurrentFilter :: ClientEnv -> Effect () () ClientState ClientAction
 reloadDocumentsForCurrentFilter env = do
+    modify (\ s -> s { listSearchDebounceSeq = s.listSearchDebounceSeq + 1 })
     st <- get
     case (currentAuthSession st, currentUserId st) of
         (_, Nothing) -> pure ()

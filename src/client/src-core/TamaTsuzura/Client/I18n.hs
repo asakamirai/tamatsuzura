@@ -1977,6 +1977,28 @@ data OrganizeUiMessages = OrganizeUiMessages
       -- ^ ゴミ箱ソート選択肢: 削除が古い順
     , docDeletedAtPrefix             :: !Text
       -- ^ ゴミ箱一覧行の削除日時表示接頭辞 (例: "削除: ")
+    , searchQuerySyntaxHint          :: !Text
+      -- ^ サイドバー検索入力欄の複数語 AND / 除外構文ツールチップ案内
+    , filterFormatLabel              :: !Text
+      -- ^ 形式フィルタセレクトの aria-label
+    , filterAllFormats               :: !Text
+      -- ^ 形式フィルタ「すべての形式」選択肢
+    , filterPinnedOnly               :: !Text
+      -- ^ ピン留めのみ絞り込みトグルラベル
+    , filterUntaggedOnly             :: !Text
+      -- ^ タグなし文書のみ絞り込みトグルラベル
+    , filterAddTagPlaceholder        :: !Text
+      -- ^ 複数タグ絞り込み用「+ タグ追加」セレクトのプレースホルダ
+    , filterAddTagAria               :: !Text
+      -- ^ 複数タグ追加セレクトの aria-label
+    , filterRemoveTagAriaPrefix      :: !Text
+      -- ^ 選択中タグチップ解除ボタンの aria-label 接頭辞
+    , filterTagModeAria              :: !Text
+      -- ^ 複数タグ AND/OR 切替グループの aria-label
+    , filterTagModeAnd               :: !Text
+      -- ^ 複数タグ AND 結合ボタンラベル
+    , filterTagModeOr                :: !Text
+      -- ^ 複数タグ OR 結合ボタンラベル
     } deriving (Eq)
 
 -- | JSON バックアップ復元インポートおよびフォルダ階層 ZIP 一括出力モーダル用の独立文言レコード (M52)。
@@ -3236,6 +3258,17 @@ jaMessages = UiMessages
         , sortDeletedDesc                = "削除が新しい順"
         , sortDeletedAsc                 = "削除が古い順"
         , docDeletedAtPrefix             = "削除: "
+        , searchQuerySyntaxHint          = "スペース区切りで複数語 AND、-語句 で除外（タイトル・本文・フォルダ・タグ対象）"
+        , filterFormatLabel              = "形式"
+        , filterAllFormats               = "すべての形式"
+        , filterPinnedOnly               = "ピン留めのみ"
+        , filterUntaggedOnly             = "タグなし"
+        , filterAddTagPlaceholder        = "+ タグ追加"
+        , filterAddTagAria               = "絞り込みタグを追加"
+        , filterRemoveTagAriaPrefix      = "タグ絞り込みを解除: "
+        , filterTagModeAria              = "複数タグの結合条件"
+        , filterTagModeAnd               = "AND"
+        , filterTagModeOr                = "OR"
         }
     , backupZipUi = BackupZipUiMessages
         { actionOpenBackupZipModal          = "復元・ZIP"

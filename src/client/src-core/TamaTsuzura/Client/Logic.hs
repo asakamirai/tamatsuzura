@@ -83,11 +83,12 @@ import           TamaTsuzura.Client.OfflineSync
     , CachedDocument(..)
     , CachedDocumentSummary(..)
     , NetworkStatus(..)
+    , OfflineDocumentFilter(..)
     , PendingSyncSave(..)
     , SyncConflict(..)
     , collectCachedTagsByStatus
-    , filterCachedDocumentsWithFilter
-    , filterCachedSummariesWithFilter
+    , filterCachedDocumentsByFilter
+    , filterCachedSummariesByFilter
     , isLocalDocumentId
     , isNetworkError
     , isNotFoundError
@@ -104,7 +105,6 @@ import           TamaTsuzura.Common.Api
     ( DocumentListResponse(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
-    , FolderFilter(..)
     , FolderListResponse(..)
     , HealthStatus(..)
     , TagListResponse(..)
@@ -155,7 +155,7 @@ import           TamaTsuzura.Client.State
     , MobilePane(..)
     , EditorViewMode(..)
     , FilterState(..)
-    , filterStateToFolderFilter
+    , filterStateToOfflineFilter
     , EditorDraft(..)
     , emptyEditorDraft
     , DraftReconcileResult(..)
@@ -534,17 +534,13 @@ applyDocumentsResult msgs reqSeq result state
                                 , Set.member docId localPendingIds
                                 ]
 
-                            folderFlt :: FolderFilter
-                            folderFlt = filterStateToFolderFilter state.filterState
+                            offlineFlt :: OfflineDocumentFilter
+                            offlineFlt = filterStateToOfflineFilter state.filterState
 
                             localBodyMatched :: [DocumentSummary]
-                            localBodyMatched = filterCachedDocumentsWithFilter
+                            localBodyMatched = filterCachedDocumentsByFilter
                                 uid
-                                state.filterState.status
-                                state.filterState.searchInput
-                                state.filterState.selectedTag
-                                folderFlt
-                                state.filterState.sortOrder
+                                offlineFlt
                                 localCachedDocs
 
                             localSummaryOnly :: [CachedDocumentSummary]
@@ -555,13 +551,9 @@ applyDocumentsResult msgs reqSeq result state
                                 ]
 
                             localMetaMatched :: [DocumentSummary]
-                            localMetaMatched = filterCachedSummariesWithFilter
+                            localMetaMatched = filterCachedSummariesByFilter
                                 uid
-                                state.filterState.status
-                                state.filterState.searchInput
-                                state.filterState.selectedTag
-                                folderFlt
-                                state.filterState.sortOrder
+                                offlineFlt
                                 localSummaryOnly
 
                             serverIds :: Set DocumentId

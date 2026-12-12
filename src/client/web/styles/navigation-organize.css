@@ -636,8 +636,14 @@
     border: 1px solid ButtonText;
   }
 
-  .tt-filter-toggle-active {
+  .tt-filter-toggle-active,
+  .tt-filter-chip-toggle-active {
     border-color: Highlight;
+  }
+
+  .tt-filter-tag-mode-btn-active {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
   }
 
   .tt-filter-summary-chip {
@@ -765,9 +771,34 @@
     border-radius: 7px;
   }
 
+  .tt-sidebar .tt-filter-extra-row {
+    gap: 0.24rem;
+  }
+
+  .tt-sidebar .tt-filter-format-select {
+    min-height: 26px;
+    padding: 0.12rem 0.4rem;
+    font-size: 0.76rem;
+    border-radius: 6px;
+  }
+
+  .tt-sidebar .tt-filter-chip-toggle {
+    min-height: 26px;
+    padding: 0.1rem 0.42rem;
+    font-size: 0.74rem;
+    border-radius: 6px;
+  }
+
+  .tt-sidebar .tt-filter-add-tag-select {
+    min-height: 24px;
+    padding: 0.08rem 0.32rem;
+    font-size: 0.74rem;
+    border-radius: 6px;
+  }
+
   .tt-sidebar .tt-folder-tree {
     padding: 0.22rem;
-    max-height: min(172px, 28dvh);
+    max-height: min(148px, 24dvh);
   }
 
   .tt-sidebar .tt-filter-subrow {
@@ -861,7 +892,27 @@
 
 /* Compact density overrides (explicit compact, all widths) */
 :root[data-layout-density="compact"] .tt-sidebar .tt-filter-details {
-  gap: 0.26rem;
+  gap: 0.24rem;
+}
+
+:root[data-layout-density="compact"] .tt-sidebar .tt-filter-extra-row {
+  gap: 0.2rem;
+}
+
+:root[data-layout-density="compact"] .tt-sidebar .tt-filter-format-select,
+:root[data-layout-density="compact"] .tt-sidebar .tt-filter-add-tag-select {
+  min-height: 26px;
+  padding: 0.1rem 0.34rem;
+  font-size: 0.74rem;
+  border-radius: 6px;
+}
+
+:root[data-layout-density="compact"] .tt-sidebar .tt-filter-chip-toggle {
+  min-height: 26px;
+  min-width: auto;
+  padding: 0.1rem 0.4rem;
+  font-size: 0.72rem;
+  border-radius: 6px;
 }
 
 :root[data-layout-density="compact"] .tt-sidebar .tt-filter-summary-chip {
@@ -943,7 +994,27 @@
 /* Auto density compact overrides on narrow screens (<= 600px) */
 @media (max-width: 600px) {
   :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-sidebar .tt-filter-details {
-    gap: 0.26rem;
+    gap: 0.24rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-sidebar .tt-filter-extra-row {
+    gap: 0.2rem;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-sidebar .tt-filter-format-select,
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-sidebar .tt-filter-add-tag-select {
+    min-height: 26px;
+    padding: 0.1rem 0.34rem;
+    font-size: 0.74rem;
+    border-radius: 6px;
+  }
+
+  :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-sidebar .tt-filter-chip-toggle {
+    min-height: 26px;
+    min-width: auto;
+    padding: 0.1rem 0.4rem;
+    font-size: 0.72rem;
+    border-radius: 6px;
   }
 
   :root:is([data-layout-density="auto"], :not([data-layout-density])) .tt-sidebar .tt-filter-summary-chip {

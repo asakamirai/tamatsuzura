@@ -170,6 +170,8 @@ data ValidationError
       -- ^ 未知のステータスフィルタ識別子が指定された
     | InvalidDocumentSortOrder !Text
       -- ^ 未知のソート順識別子が指定された
+    | InvalidTagFilterMode !Text
+      -- ^ 未知の複数タグ結合モード識別子 (@and@ / @or@ 以外) が指定された
     | SearchQueryTooLong !Int !Int
       -- ^ 検索クエリが上限文字数を超えている (実際値, 上限)
     | SearchQueryContainsControlChar
@@ -252,7 +254,9 @@ instance ToText ValidationError where
     toText (InvalidDocumentStatusFilter raw) =
         "Invalid status filter: " <> raw <> " (expected \"active\", \"trashed\", or \"all\")"
     toText (InvalidDocumentSortOrder raw) =
-        "Invalid sort order: " <> raw <> " (expected \"updated_desc\", \"updated_asc\", \"created_desc\", \"created_asc\", \"title_asc\", or \"title_desc\")"
+        "Invalid sort order: " <> raw <> " (expected \"updated_desc\", \"updated_asc\", \"created_desc\", \"created_asc\", \"title_asc\", \"title_desc\", \"deleted_desc\", or \"deleted_asc\")"
+    toText (InvalidTagFilterMode raw) =
+        "Invalid tag filter mode: " <> raw <> " (expected \"and\" or \"or\")"
     toText (SearchQueryTooLong actual limit) =
         "Search query length " <> showInt actual <> " exceeds maximum " <> showInt limit
     toText SearchQueryContainsControlChar =
@@ -325,6 +329,7 @@ validationErrorField FolderPathTooDeep{}            = "folder"
 validationErrorField InvalidFolderPathSegment{}     = "folder"
 validationErrorField InvalidDocumentStatusFilter{}  = "status"
 validationErrorField InvalidDocumentSortOrder{}     = "sort"
+validationErrorField InvalidTagFilterMode{}         = "tag_mode"
 validationErrorField SearchQueryTooLong{}           = "q"
 validationErrorField SearchQueryContainsControlChar = "q"
 validationErrorField ListLimitOutOfRange{}          = "limit"

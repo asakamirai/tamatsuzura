@@ -94,6 +94,8 @@ import           TamaTsuzura.Common.Api
     , ListOffset
     , SearchQuery
     , SystemVersionInfo
+    , TagFilter(..)
+    , TagFilterMode(..)
     , TagListResponse
     , UpdateDocumentPinRequest
     , UpdateDocumentRequest
@@ -101,11 +103,13 @@ import           TamaTsuzura.Common.Api
     , defaultDocumentStatusFilter
     , defaultListLimitValue
     , defaultListOffsetValue
+    , defaultTagFilterMode
     , mkListLimit
     , mkListOffset
     , mkSearchQuery
     , parseDocumentSortOrder
     , parseDocumentStatusFilter
+    , parseTagFilterMode
     , validationErrorToApiError
     )
 import           TamaTsuzura.Common.Auth
@@ -120,6 +124,7 @@ import           TamaTsuzura.Common.Auth
 import           TamaTsuzura.Common.Diff          (defaultContextLines)
 import           TamaTsuzura.Common.Document
     ( Document
+    , DocumentFormat
     , DocumentId
     , DocumentSummary
     , FolderPath
@@ -129,6 +134,8 @@ import           TamaTsuzura.Common.Document
     , mkFolderPath
     , mkRevisionNumber
     , mkTag
+    , mkTagSet
+    , parseDocumentFormat
     )
 import           TamaTsuzura.Common.Preferences
     ( BatchUpsertCursorsRequest
@@ -283,9 +290,14 @@ type DocumentsApi
     =      SessionAuth
         :> QueryParam "status" Text
         :> QueryParam "tag" Text
+        :> QueryParam "tags" Text
+        :> QueryParam "tag_mode" Text
+        :> QueryParam "untagged" Text
         :> QueryParam "folder" Text
         :> QueryParam "include_subfolders" Text
         :> QueryParam "unfoldered" Text
+        :> QueryParam "format" Text
+        :> QueryParam "pinned" Text
         :> QueryParam "q" Text
         :> QueryParam "sort" Text
         :> QueryParam "limit" Text
@@ -355,13 +367,23 @@ data RawDocumentListQuery = RawDocumentListQuery
     { rawStatus            :: !(Maybe Text)
       -- ^ @status@ クエリ文字列
     , rawTag               :: !(Maybe Text)
-      -- ^ @tag@ クエリ文字列
+      -- ^ @tag@ クエリ文字列 (単一タグ指定・後方互換)
+    , rawTags              :: !(Maybe Text)
+      -- ^ @tags@ クエリ文字列 (カンマ区切り複数タグ指定)
+    , rawTagMode           :: !(Maybe Text)
+      -- ^ @tag_mode@ クエリ文字列 (@"and"@ または @"or"@、既定 @"and"@)
+    , rawUntagged          :: !(Maybe Text)
+      -- ^ @untagged@ クエリ文字列 (@"true"@ でタグなし文書のみへ絞り込む)
     , rawFolder            :: !(Maybe Text)
       -- ^ @folder@ クエリ文字列
     , rawIncludeSubfolders :: !(Maybe Text)
       -- ^ @include_subfolders@ クエリ文字列
     , rawUnfoldered        :: !(Maybe Text)
       -- ^ @unfoldered@ クエリ文字列 (@"true"@ でルート直下のみへ絞り込む)
+    , rawFormat            :: !(Maybe Text)
+      -- ^ @format@ クエリ文字列 (@"markdown"@ または @"plain_text"@)
+    , rawPinned            :: !(Maybe Text)
+      -- ^ @pinned@ クエリ文字列 (@"true"@ でピン留め文書のみへ絞り込む)
     , rawSearch            :: !(Maybe Text)
       -- ^ @q@ クエリ文字列
     , rawSort              :: !(Maybe Text)
@@ -377,9 +399,14 @@ emptyRawDocumentListQuery :: RawDocumentListQuery
 emptyRawDocumentListQuery = RawDocumentListQuery
     { rawStatus            = Nothing
     , rawTag               = Nothing
+    , rawTags              = Nothing
+    , rawTagMode           = Nothing
+    , rawUntagged          = Nothing
     , rawFolder            = Nothing
     , rawIncludeSubfolders = Nothing
     , rawUnfoldered        = Nothing
+    , rawFormat            = Nothing
+    , rawPinned            = Nothing
     , rawSearch            = Nothing
     , rawSort              = Nothing
     , rawLimit             = Nothing
@@ -391,18 +418,26 @@ parseDocumentListQuery :: RawDocumentListQuery -> Either ApiError DocumentListQu
 parseDocumentListQuery raw = do
     status            <- parseStatus raw.rawStatus
     mTag              <- parseTag raw.rawTag
+    multiTags         <- parseTags raw.rawTags
+    tagMode           <- parseTagMode raw.rawTagMode
+    isUntagged        <- parseBoolParam "untagged" raw.rawUntagged
+    tagFilter         <- resolveTagFilter mTag multiTags tagMode isUntagged
     mFolder           <- parseFolder raw.rawFolder
     includeSubfolders <- parseBoolParam "include_subfolders" raw.rawIncludeSubfolders
     isUnfoldered      <- parseBoolParam "unfoldered" raw.rawUnfoldered
     folderFilter      <- resolveFolderFilter mFolder includeSubfolders isUnfoldered
+    mFormat           <- parseFormat raw.rawFormat
+    isPinnedOnly      <- parseBoolParam "pinned" raw.rawPinned
     mSearch           <- parseSearch raw.rawSearch
     sortOrder         <- parseSort raw.rawSort
     limit             <- parseLimit raw.rawLimit
     offset            <- parseOffset raw.rawOffset
     Right DocumentListQuery
         { status       = status
-        , tag          = mTag
+        , tagFilter    = tagFilter
         , folderFilter = folderFilter
+        , formatFilter = mFormat
+        , pinnedOnly   = isPinnedOnly
         , search       = mSearch
         , sort         = sortOrder
         , limit        = limit
@@ -416,6 +451,37 @@ parseDocumentListQuery raw = do
     parseTag Nothing  = Right Nothing
     parseTag (Just s) =
         fmap Just (first (withField "tag" . validationErrorToApiError) (mkTag s))
+
+    parseTags :: Maybe Text -> Either ApiError [Tag]
+    parseTags Nothing  = Right []
+    parseTags (Just s) =
+        let parts :: [Text]
+            parts = Txt.splitOn "," s
+        in  traverse (first (withField "tags" . validationErrorToApiError) . mkTag) parts
+
+    parseTagMode :: Maybe Text -> Either ApiError TagFilterMode
+    parseTagMode Nothing  = Right defaultTagFilterMode
+    parseTagMode (Just s) = first validationErrorToApiError (parseTagFilterMode s)
+
+    resolveTagFilter :: Maybe Tag -> [Tag] -> TagFilterMode -> Bool -> Either ApiError TagFilter
+    resolveTagFilter mSingle extraTags mode isUntagged =
+        let combined :: [Tag]
+            combined = maybe extraTags (: extraTags) mSingle
+        in  case (combined, isUntagged) of
+                (_ : _, True) -> Left ApiError
+                    { code    = ErrValidation
+                    , message = "Cannot specify both tag/tags and untagged=true"
+                    , field   = Just "untagged"
+                    }
+                ([], True)    -> Right TagFilterUntagged
+                ([], False)   -> Right TagFilterAll
+                (ts, False)   -> do
+                    tagSet <- first (withField "tags" . validationErrorToApiError) (mkTagSet ts)
+                    Right (TagFilterTags tagSet mode)
+
+    parseFormat :: Maybe Text -> Either ApiError (Maybe DocumentFormat)
+    parseFormat Nothing  = Right Nothing
+    parseFormat (Just s) = fmap Just (first validationErrorToApiError (parseDocumentFormat s))
 
     parseFolder :: Maybe Text -> Either ApiError (Maybe FolderPath)
     parseFolder Nothing  = Right Nothing

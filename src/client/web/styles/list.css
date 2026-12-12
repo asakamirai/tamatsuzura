@@ -112,6 +112,125 @@
   border: 1px solid var(--tt-primary-border);
 }
 
+.tt-filter-summary-meta {
+  background: var(--tt-surface-muted);
+  color: var(--tt-surface-muted-text);
+  border: 1px solid var(--tt-border);
+}
+
+.tt-filter-extra-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  min-width: 0;
+}
+
+.tt-filter-format-select {
+  flex: 1 1 6.5rem;
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+
+.tt-filter-chip-toggle {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.tt-filter-chip-toggle-active,
+.tt-btn-secondary.tt-filter-chip-toggle-active:hover:not(:disabled) {
+  border-color: var(--tt-primary);
+  background: var(--tt-primary-soft);
+  color: var(--tt-primary-text);
+}
+
+.tt-filter-multitag-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.tt-filter-selected-tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.16rem;
+  max-width: 100%;
+  padding: 0.08rem 0.22rem 0.08rem 0.42rem;
+  border-radius: 999px;
+  background: var(--tt-primary-soft);
+  color: var(--tt-primary-text);
+  border: 1px solid var(--tt-primary-border);
+  font-size: 0.74rem;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.tt-filter-selected-tag-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 11rem;
+}
+
+.tt-filter-selected-tag-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font-size: 0.85rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.tt-filter-selected-tag-remove:hover {
+  background: rgba(0, 0, 0, 0.1);
+}
+
+.tt-filter-add-tag-select {
+  flex: 0 1 7.2rem;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 0.76rem;
+  padding: 0.14rem 0.35rem;
+}
+
+.tt-filter-tag-mode {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--tt-border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--tt-surface-muted);
+  flex-shrink: 0;
+}
+
+.tt-filter-tag-mode-btn {
+  min-height: 24px;
+  padding: 0.08rem 0.38rem;
+  border: none;
+  background: transparent;
+  color: var(--tt-muted);
+  font-size: 0.7rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.tt-filter-tag-mode-btn-active {
+  background: var(--tt-primary);
+  color: #ffffff;
+}
+
 .tt-filter-subrow-controls {
   display: flex;
   flex-wrap: wrap;

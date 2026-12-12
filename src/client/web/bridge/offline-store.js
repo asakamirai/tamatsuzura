@@ -41,6 +41,134 @@ const SYNC_CHANNEL_NAME = "tamatsuzura-sync-v1";
 const SYNC_LOCK_STORAGE_PREFIX = "tamatsuzura_sync_lock_";
 const SYNC_LOCK_LEASE_MS = 30000;
 const SYNC_LOCK_HEARTBEAT_MS = Math.floor(SYNC_LOCK_LEASE_MS / 3);
+const MAX_SEARCH_TERMS = 16;
+
+// Matches TamaTsuzura.Common.Search.normalizeSearchText and SQLite built-in lower()
+// (ASCII A-Z -> a-z only; preserves non-ASCII characters identically across online/offline).
+function asciiToLower(str) {
+  if (typeof str !== "string" || str.length === 0) {
+    return "";
+  }
+  return str.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
+}
+
+function isSearchWhitespace(ch) {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\u3000";
+}
+
+// Mirrors TamaTsuzura.Common.Search.parseSearchQueryText exactly:
+// space/fullwidth-space separated AND terms, -term exclusions, "..." / -"..." quoted phrases,
+// normalized dedup within each bucket, capped at MAX_SEARCH_TERMS total terms.
+function parseSearchQueryJs(rawQuery) {
+  if (typeof rawQuery !== "string") {
+    return { includeTerms: [], excludeTerms: [] };
+  }
+  const tokens = [];
+  let i = 0;
+  const len = rawQuery.length;
+  while (i < len) {
+    while (i < len && isSearchWhitespace(rawQuery[i])) {
+      i += 1;
+    }
+    if (i >= len) {
+      break;
+    }
+    if (rawQuery[i] === "-") {
+      if (i + 1 >= len || isSearchWhitespace(rawQuery[i + 1])) {
+        tokens.push({ isExclude: false, raw: "-" });
+        i += 1;
+        continue;
+      }
+      i += 1;
+      if (rawQuery[i] === "\"") {
+        i += 1;
+        const start = i;
+        while (i < len && rawQuery[i] !== "\"") {
+          i += 1;
+        }
+        const phrase = rawQuery.slice(start, i);
+        if (i < len && rawQuery[i] === "\"") {
+          i += 1;
+        }
+        if (phrase.length > 0) {
+          tokens.push({ isExclude: true, raw: phrase });
+        }
+      } else {
+        const start = i;
+        while (i < len && !isSearchWhitespace(rawQuery[i])) {
+          i += 1;
+        }
+        const word = rawQuery.slice(start, i);
+        if (word.length > 0) {
+          tokens.push({ isExclude: true, raw: word });
+        }
+      }
+    } else if (rawQuery[i] === "\"") {
+      i += 1;
+      const start = i;
+      while (i < len && rawQuery[i] !== "\"") {
+        i += 1;
+      }
+      const phrase = rawQuery.slice(start, i);
+      if (i < len && rawQuery[i] === "\"") {
+        i += 1;
+      }
+      if (phrase.length > 0) {
+        tokens.push({ isExclude: false, raw: phrase });
+      }
+    } else {
+      const start = i;
+      while (i < len && !isSearchWhitespace(rawQuery[i])) {
+        i += 1;
+      }
+      const word = rawQuery.slice(start, i);
+      if (word.length > 0) {
+        tokens.push({ isExclude: false, raw: word });
+      }
+    }
+  }
+
+  const includeTerms = [];
+  const excludeTerms = [];
+  const seenInc = new Set();
+  const seenExc = new Set();
+  let totalSeen = 0;
+  for (const tok of tokens) {
+    if (totalSeen >= MAX_SEARCH_TERMS) {
+      break;
+    }
+    const norm = asciiToLower(tok.raw);
+    if (!norm) {
+      continue;
+    }
+    if (tok.isExclude) {
+      if (!seenExc.has(norm)) {
+        seenExc.add(norm);
+        excludeTerms.push(norm);
+        totalSeen += 1;
+      }
+    } else {
+      if (!seenInc.has(norm)) {
+        seenInc.add(norm);
+        includeTerms.push(norm);
+        totalSeen += 1;
+      }
+    }
+  }
+  return { includeTerms, excludeTerms };
+}
+
+function termMatchesMeta(term, title, folder, tags) {
+  if (title.includes(term) || folder.includes(term)) {
+    return true;
+  }
+  for (const tag of tags) {
+    if (tag.includes(term)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function generateTabId() {
   try {
@@ -854,12 +982,15 @@ class TamaTsuzuraOfflineStoreBridge {
     }
   }
 
-  // Stream through IndexedDB cached_docs metadata (and cached_doc_bodies only for remaining
-  // unmatched docs) scoped to ownerId via IDBKeyRange so offline full-text search works beyond
-  // the 8-doc in-memory LRU limit without loading multi-megabyte bodies into 32-bit Wasm memory.
+  // Stream through IndexedDB cached_docs metadata (and cached_doc_bodies only for docs whose
+  // match/exclusion outcome cannot be determined from metadata alone) scoped to ownerId via
+  // IDBKeyRange so offline multi-term AND + -term exclusion search matches online semantics
+  // beyond the 8-doc in-memory LRU limit without loading all bodies into 32-bit Wasm memory.
   async searchCachedDocumentIds(ownerId, rawQuery) {
-    const needle = typeof rawQuery === "string" ? rawQuery.trim().toLowerCase() : "";
-    if (!needle || typeof ownerId !== "string" || ownerId.length === 0) {
+    const parsed = parseSearchQueryJs(rawQuery);
+    const hasInclude = parsed.includeTerms.length > 0;
+    const hasExclude = parsed.excludeTerms.length > 0;
+    if ((!hasInclude && !hasExclude) || typeof ownerId !== "string" || ownerId.length === 0) {
       return JSON.stringify({ ok: true, items: [] });
     }
     try {
@@ -870,7 +1001,8 @@ class TamaTsuzuraOfflineStoreBridge {
         const metaStore = tx.objectStore(CACHED_DOCS_STORE);
         const bodyStore = tx.objectStore(CACHED_DOC_BODIES_STORE);
         const matched = new Set();
-        const unmatchedDocIds = new Set();
+        // docId -> missing includeTerms that must appear in body (when empty, only excludeTerms need checking)
+        const pendingBodyChecks = new Map();
         tx.onerror = () =>
           reject(tx.error || new Error("IndexedDB transaction failed (cached_docs search)"));
         tx.onabort = () =>
@@ -879,15 +1011,23 @@ class TamaTsuzuraOfflineStoreBridge {
         metaCursorReq.onsuccess = () => {
           const cursor = metaCursorReq.result;
           if (!cursor) {
-            if (unmatchedDocIds.size === 0) {
+            if (pendingBodyChecks.size === 0) {
               resolve(Array.from(matched));
               return;
             }
+            const seenBodyDocIds = new Set();
             const bodyCursorReq =
               range !== undefined ? bodyStore.openCursor(range) : bodyStore.openCursor();
             bodyCursorReq.onsuccess = () => {
               const bodyCursor = bodyCursorReq.result;
               if (!bodyCursor) {
+                // Any pending doc with no body row in cached_doc_bodies behaves as empty body "":
+                // matches iff no include terms were missing (exclude terms cannot match "").
+                for (const [docId, missingIncludes] of pendingBodyChecks.entries()) {
+                  if (!seenBodyDocIds.has(docId) && missingIncludes.length === 0) {
+                    matched.add(docId);
+                  }
+                }
                 resolve(Array.from(matched));
                 return;
               }
@@ -896,11 +1036,15 @@ class TamaTsuzuraOfflineStoreBridge {
                 bodyRec &&
                 bodyRec.ownerId === ownerId &&
                 typeof bodyRec.docId === "string" &&
-                unmatchedDocIds.has(bodyRec.docId) &&
-                typeof bodyRec.body === "string" &&
-                bodyRec.body.toLowerCase().includes(needle)
+                pendingBodyChecks.has(bodyRec.docId)
               ) {
-                matched.add(bodyRec.docId);
+                seenBodyDocIds.add(bodyRec.docId);
+                const missingIncludes = pendingBodyChecks.get(bodyRec.docId);
+                const normBody = asciiToLower(typeof bodyRec.body === "string" ? bodyRec.body : "");
+                const excludedByBody = parsed.excludeTerms.some((term) => normBody.includes(term));
+                if (!excludedByBody && missingIncludes.every((term) => normBody.includes(term))) {
+                  matched.add(bodyRec.docId);
+                }
               }
               bodyCursor.continue();
             };
@@ -916,22 +1060,35 @@ class TamaTsuzuraOfflineStoreBridge {
                 ? item.document
                 : null;
           if (item && item.ownerId === ownerId && doc && typeof item.docId === "string") {
-            const title = typeof doc.title === "string" ? doc.title.toLowerCase() : "";
-            const inlineBody = typeof doc.body === "string" ? doc.body.toLowerCase() : "";
-            const folder = typeof doc.folder === "string" ? doc.folder.toLowerCase() : "";
-            const tags = Array.isArray(doc.tags) ? doc.tags : [];
-            const tagMatched = tags.some(
-              (t) => typeof t === "string" && t.toLowerCase().includes(needle)
+            const title = asciiToLower(typeof doc.title === "string" ? doc.title : "");
+            const folder = asciiToLower(typeof doc.folder === "string" ? doc.folder : "");
+            const tags = Array.isArray(doc.tags)
+              ? doc.tags.filter((t) => typeof t === "string").map(asciiToLower)
+              : [];
+            const excludedByMeta = parsed.excludeTerms.some((term) =>
+              termMatchesMeta(term, title, folder, tags)
             );
-            if (
-              title.includes(needle) ||
-              inlineBody.includes(needle) ||
-              folder.includes(needle) ||
-              tagMatched
-            ) {
-              matched.add(item.docId);
-            } else if (!item.document) {
-              unmatchedDocIds.add(item.docId);
+            if (!excludedByMeta) {
+              const missingIncludes = parsed.includeTerms.filter(
+                (term) => !termMatchesMeta(term, title, folder, tags)
+              );
+              if (item.document && typeof item.document.body === "string") {
+                const inlineBody = asciiToLower(item.document.body);
+                const excludedByInline = parsed.excludeTerms.some((term) =>
+                  inlineBody.includes(term)
+                );
+                if (
+                  !excludedByInline &&
+                  missingIncludes.every((term) => inlineBody.includes(term))
+                ) {
+                  matched.add(item.docId);
+                }
+              } else if (missingIncludes.length === 0 && !hasExclude) {
+                // No exclusions to check against body and every include term already matched metadata.
+                matched.add(item.docId);
+              } else {
+                pendingBodyChecks.set(item.docId, missingIncludes);
+              }
             }
           }
           cursor.continue();

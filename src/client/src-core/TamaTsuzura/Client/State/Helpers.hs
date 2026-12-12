@@ -75,6 +75,7 @@ module TamaTsuzura.Client.State.Helpers
     , setNoticePaused
     , statusNoticeMessage
     , nextEditorViewModeForToggle
+    , listSearchDebounceMs
     , splitPreviewDebounceMs
     , writingStatsDebounceMs
     , currentDocWritingGoal
@@ -159,10 +160,11 @@ import           TamaTsuzura.Client.OfflineSync
     , LayoutDensity(..)
     , MobileToolbarPosition(..)
     , NetworkStatus(..)
+    , OfflineDocumentFilter(..)
     , PendingSyncSave(..)
     , clampCursorOffsetToBody
-    , filterCachedDocumentsWithFilter
-    , filterCachedSummariesWithFilter
+    , filterCachedDocumentsByFilter
+    , filterCachedSummariesByFilter
     , insertCachedDocumentLru
     , maxInMemoryCachedDocs
     , normalizeScrollTop
@@ -185,7 +187,6 @@ import           TamaTsuzura.Common.Api
     , DocumentListQuery(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
-    , FolderFilter(..)
     , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
     , defaultDocumentListQuery
@@ -228,6 +229,7 @@ import           TamaTsuzura.Common.Document
     , isTrashed
     , mkDocumentTitle
     , mkFolderPath
+    , mkTagSet
     , mkTagSetFromTexts
     , tagSetToList
     , toDocumentSummary
@@ -260,6 +262,8 @@ import           TamaTsuzura.Client.State
     , EditorViewMode(..)
     , FilterState(..)
     , defaultFilterState
+    , filterStateToTagFilter
+    , filterStateToOfflineFilter
     , selectedFolderPath
     , filterStateToFolderFilter
     , EditorDraft(..)
@@ -465,6 +469,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , totalDocuments               = 0
     , serverListOffset             = 0
     , listRequestSeq               = state.listRequestSeq + 1
+    , listSearchDebounceSeq        = state.listSearchDebounceSeq + 1
     , isLoadingDocuments           = False
     , isLoadingMoreDocuments       = False
     , isCreatingDocument           = False
@@ -943,30 +948,22 @@ touchCachedDoc docId state =
 -- 本文がメモリ上に存在する文書については本文検索も行い、それ以外はメタデータ (タイトル等) 検索で補完する。
 filterOfflineSummariesForState :: UserId -> ClientState -> [DocumentSummary]
 filterOfflineSummariesForState uid state =
-    let folderFlt :: FolderFilter
-        folderFlt = filterStateToFolderFilter state.filterState
+    let offlineFlt :: OfflineDocumentFilter
+        offlineFlt = filterStateToOfflineFilter state.filterState
 
         bodyMatched :: [DocumentSummary]
-        bodyMatched = filterCachedDocumentsWithFilter
+        bodyMatched = filterCachedDocumentsByFilter
             uid
-            state.filterState.status
-            state.filterState.searchInput
-            state.filterState.selectedTag
-            folderFlt
-            state.filterState.sortOrder
+            offlineFlt
             (Map.elems state.cachedDocuments)
 
         summaryOnly :: [CachedDocumentSummary]
         summaryOnly = Map.elems (Map.difference state.cachedDocSummaries state.cachedDocuments)
 
         metaMatched :: [DocumentSummary]
-        metaMatched = filterCachedSummariesWithFilter
+        metaMatched = filterCachedSummariesByFilter
             uid
-            state.filterState.status
-            state.filterState.searchInput
-            state.filterState.selectedTag
-            folderFlt
-            state.filterState.sortOrder
+            offlineFlt
             summaryOnly
 
         combined :: Map DocumentId DocumentSummary
@@ -1103,17 +1100,23 @@ isExtQuickBarExpanded state = case state.displaySettings.extQuickBarMode of
 isListFiltersExpanded :: ClientState -> Bool
 isListFiltersExpanded state = fromMaybe False state.listFiltersExpandedOverride
 
--- | 詳細フィルタ領域内に隠れる非既定条件（フォルダ・タグ・並び順）の適用件数を数える。
+-- | 詳細フィルタ領域内に隠れる非既定条件（フォルダ・タグ/タグなし・形式・ピン留め・並び順）の適用件数を数える。
 -- 折りたたみ時の可視インジケータ表示に用いる。
 activeDetailFilterCount :: FilterState -> Int
 activeDetailFilterCount flt =
-    folderCount + tagCount + sortCount
+    folderCount + tagCount + formatCount + pinnedCount + sortCount
   where
     folderCount :: Int
     folderCount = if flt.folderSelection /= FolderSelectAll then 1 else 0
 
     tagCount :: Int
-    tagCount = if isJust flt.selectedTag then 1 else 0
+    tagCount = if flt.untaggedOnly || not (null flt.selectedTags) then 1 else 0
+
+    formatCount :: Int
+    formatCount = if isJust flt.selectedFormat then 1 else 0
+
+    pinnedCount :: Int
+    pinnedCount = if flt.onlyPinned then 1 else 0
 
     sortCount :: Int
     sortCount = if flt.sortOrder /= defaultDocumentSortOrder then 1 else 0
@@ -1131,17 +1134,22 @@ buildListQueryFromFilter flt = do
     mSearch <- mkSearchQuery flt.searchInput
     Right defaultDocumentListQuery
         { status       = flt.status
-        , tag          = flt.selectedTag
+        , tagFilter    = filterStateToTagFilter flt
         , folderFilter = filterStateToFolderFilter flt
+        , formatFilter = flt.selectedFormat
+        , pinnedOnly   = flt.onlyPinned
         , search       = mSearch
         , sort         = flt.sortOrder
         }
 
--- | 検索語・タグ・フォルダのいずれかのフィルタが適用されているか判定する。
+-- | 検索語・タグ/タグなし・形式・ピン留め・フォルダのいずれかのフィルタが適用されているか判定する。
 hasActiveFilters :: FilterState -> Bool
 hasActiveFilters flt =
     not (Txt.null (Txt.strip flt.searchInput))
-        || isJust flt.selectedTag
+        || flt.untaggedOnly
+        || not (null flt.selectedTags)
+        || isJust flt.selectedFormat
+        || flt.onlyPinned
         || flt.folderSelection /= FolderSelectAll
 
 -- | 文書オープン時に CodeMirror 6 エディタへ自動フォーカスしてよいかを純粋に判定する。
@@ -1378,6 +1386,10 @@ nextEditorViewModeForToggle True     FormatMarkdown  ModePreview = ModeEdit
 nextEditorViewModeForToggle False    FormatMarkdown  ModeEdit    = ModeSplit
 nextEditorViewModeForToggle False    FormatMarkdown  ModeSplit   = ModePreview
 nextEditorViewModeForToggle False    FormatMarkdown  ModePreview = ModeEdit
+
+-- | サイドバー検索入力の自動再検索デバウンス待機時間 (ミリ秒)。
+listSearchDebounceMs :: Int
+listSearchDebounceMs = 280
 
 -- | 分割プレビュー更新のデバウンス待機時間 (ミリ秒)。
 splitPreviewDebounceMs :: Int
@@ -1638,6 +1650,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , totalDocuments               = 0
     , serverListOffset             = 0
     , listRequestSeq               = state.listRequestSeq + 1
+    , listSearchDebounceSeq        = state.listSearchDebounceSeq + 1
     , isLoadingDocuments           = False
     , isLoadingMoreDocuments       = False
     , isCreatingDocument           = False
@@ -1812,6 +1825,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , totalDocuments               = 0
     , serverListOffset             = 0
     , listRequestSeq               = state.listRequestSeq + 1
+    , listSearchDebounceSeq        = state.listSearchDebounceSeq + 1
     , isLoadingDocuments           = False
     , isLoadingMoreDocuments       = False
     , isCreatingDocument           = False
@@ -1959,19 +1973,20 @@ resetWorkspaceForAuthenticated session mNotice state =
 filterDraftsForOwner :: UserId -> [StoredDraft] -> [StoredDraft]
 filterDraftsForOwner uid = filter (\ sd -> sd.ownerId == Just uid)
 
--- | 現在のフォルダ・タグフィルタ選択状態を引き継いで新規文書作成リクエストを構築する。
+-- | 現在のフォルダ・タグ・形式フィルタ選択状態を引き継いで新規文書作成リクエストを構築する。
 buildCreateRequestFromFilter :: FilterState -> CreateDocumentRequest
 buildCreateRequestFromFilter flt
     | flt.status == StatusTrashed = defaultCreateDocumentRequest
     | otherwise =
         let initialTags :: TagSet
-            initialTags = case flt.selectedTag of
-                Nothing -> emptyTagSet
-                Just t  -> fromRight emptyTagSet (mkTagSetFromTexts [toText t])
+            initialTags =
+                if flt.untaggedOnly
+                    then emptyTagSet
+                    else fromRight emptyTagSet (mkTagSet flt.selectedTags)
         in  CreateDocumentRequest
                 { title    = defaultCreateDocumentRequest.title
                 , body     = defaultCreateDocumentRequest.body
-                , format   = defaultCreateDocumentRequest.format
+                , format   = fromMaybe defaultCreateDocumentRequest.format flt.selectedFormat
                 , folder   = selectedFolderPath flt
                 , tags     = initialTags
                 , isPinned = False
@@ -2033,7 +2048,11 @@ setFilterStatus :: DocumentStatusFilter -> FilterState -> FilterState
 setFilterStatus nextStatus flt = FilterState
     { status            = nextStatus
     , searchInput       = flt.searchInput
-    , selectedTag       = flt.selectedTag
+    , selectedTags      = flt.selectedTags
+    , tagFilterMode     = flt.tagFilterMode
+    , untaggedOnly      = flt.untaggedOnly
+    , selectedFormat    = flt.selectedFormat
+    , onlyPinned        = flt.onlyPinned
     , folderSelection   = flt.folderSelection
     , includeSubfolders = flt.includeSubfolders
     , sortOrder         = case (nextStatus, flt.sortOrder) of
@@ -2045,13 +2064,8 @@ setFilterStatus nextStatus flt = FilterState
 
 -- | 一覧フィルタの配下フォルダ包含フラグを更新する。
 setFilterIncludeSubfolders :: Bool -> FilterState -> FilterState
-setFilterIncludeSubfolders inc flt = FilterState
-    { status            = flt.status
-    , searchInput       = flt.searchInput
-    , selectedTag       = flt.selectedTag
-    , folderSelection   = flt.folderSelection
-    , includeSubfolders = inc
-    , sortOrder         = flt.sortOrder
+setFilterIncludeSubfolders inc flt = flt
+    { includeSubfolders = inc
     }
 
 -- | 検索パネルの検索クエリ文字列を更新する。

@@ -36,12 +36,13 @@ module TamaTsuzura.Server.Storage.Schema
     , adjustUserStorageUsageRawInTx
     , setUserPreferencesBytesInTx
     , recalculateStorageUsageInTx
+      -- * FTS5 全文検索インデックス再構築
+    , rebuildFtsIndexInTx
     ) where
 
 import           Control.Exception                  (Handler(..), IOException, catches, finally, mask, onException, try)
 import           Control.Monad                      (unless, void, when)
 import           Data.Bifunctor                     (first)
-import qualified Data.Char                          as Char
 import           Data.Int                           (Int64)
 import           Data.Text                          (Text)
 import qualified Data.Text                          as Txt
@@ -59,6 +60,7 @@ import qualified System.Directory.OsPath            as DirOS
 import           System.OsPath                      (OsPath, (</>))
 import qualified System.OsPath                      as OS
 import           TamaTsuzura.Common.Auth            (UserId)
+import           TamaTsuzura.Common.Search          (normalizeSearchText)
 import           TamaTsuzura.Common.Text            (ToText(..))
 import           TamaTsuzura.Server.Storage.FileMode
     ( setOwnerOnlyDirMode
@@ -99,9 +101,10 @@ data StorageHandle = StorageHandle
 -- v7 でオフライン新規作成の冪等同期用 @documents.client_request_id@ 列および部分一意インデックスを追加し、
 -- v8 で一覧ピン留め機能用の @documents.is_pinned@ 列およびピン優先ソート用インデックスを追加し、
 -- v9 でユーザー別設定同期テーブル @user_preferences@ および文書別カーソル位置同期テーブル @user_cursor_positions@ を追加し、
--- v10 で O(1) ストレージ容量判定向けの @documents.storage_bytes@ 列およびユーザー別内訳カウンタテーブル @user_storage_usage@ を追加した。
+-- v10 で O(1) ストレージ容量判定向けの @documents.storage_bytes@ 列およびユーザー別内訳カウンタテーブル @user_storage_usage@ を追加し、
+-- v11 で FTS5 (@trigram case_sensitive 1@) 全文検索仮想テーブル @documents_fts@、@VACUUM@ 耐性用マッピング @document_fts_map@ および同期トリガを追加した。
 currentSchemaVersion :: Int
-currentSchemaVersion = 10
+currentSchemaVersion = 11
 
 -- | 実効 SQLite ジャーナルモードに応じた安全な @PRAGMA synchronous@ 文を選択する。
 -- WAL 非対応環境 (一部 NFS 等) で @PRAGMA journal_mode = WAL@ が別モードへフォールバックした場合に
@@ -171,7 +174,7 @@ configureConnection cfg conn = catchSqliteErrors $ do
 -- | データベーススキーマを冪等に初期化および段階マイグレーションする。
 -- 読み取り専用リクエストが不要な書き込みロックを取らないよう、まずトランザクション外で
 -- @PRAGMA user_version@ を確認する (ダブルチェックロッキング)。
--- 未初期化 (@0@) または移行対象バージョン (@4@〜@9@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
+-- 未初期化 (@0@) または移行対象バージョン (@4@〜@10@) の場合のみ @BEGIN IMMEDIATE@ トランザクションへ入り、
 -- 再確認した上で初期スキーマ作成または段階マイグレーションを原子的に適用する。
 initializeSchema :: SQLite.Connection -> IO (Either StorageError ())
 initializeSchema conn = catchSqliteErrors $ do
@@ -181,7 +184,7 @@ initializeSchema conn = catchSqliteErrors $ do
         Right version
             | version == currentSchemaVersion ->
                 pure (Right ())
-            | version == 0 || (version >= 4 && version <= 9) ->
+            | version == 0 || (version >= 4 && version <= 10) ->
                 withImmediateTransaction conn $ do
                     eRechecked <- readSingleIntPragma conn "PRAGMA user_version"
                     case eRechecked of
@@ -197,6 +200,7 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV7ToV8 conn
                                 migrateV8ToV9 conn
                                 migrateV9ToV10 conn
+                                migrateV10ToV11 conn
                                 pure (Right ())
                             | rechecked == 5 -> do
                                 migrateV5ToV6 conn
@@ -204,24 +208,32 @@ initializeSchema conn = catchSqliteErrors $ do
                                 migrateV7ToV8 conn
                                 migrateV8ToV9 conn
                                 migrateV9ToV10 conn
+                                migrateV10ToV11 conn
                                 pure (Right ())
                             | rechecked == 6 -> do
                                 migrateV6ToV7 conn
                                 migrateV7ToV8 conn
                                 migrateV8ToV9 conn
                                 migrateV9ToV10 conn
+                                migrateV10ToV11 conn
                                 pure (Right ())
                             | rechecked == 7 -> do
                                 migrateV7ToV8 conn
                                 migrateV8ToV9 conn
                                 migrateV9ToV10 conn
+                                migrateV10ToV11 conn
                                 pure (Right ())
                             | rechecked == 8 -> do
                                 migrateV8ToV9 conn
                                 migrateV9ToV10 conn
+                                migrateV10ToV11 conn
                                 pure (Right ())
                             | rechecked == 9 -> do
                                 migrateV9ToV10 conn
+                                migrateV10ToV11 conn
+                                pure (Right ())
+                            | rechecked == 10 -> do
+                                migrateV10ToV11 conn
                                 pure (Right ())
                             | rechecked == currentSchemaVersion ->
                                 pure (Right ())
@@ -395,15 +407,10 @@ parseSqliteUtcTime raw =
         Nothing  -> Left (CorruptedData ("Invalid UTC timestamp in database: " <> raw))
 
 -- | ASCII 大文字 (@A@〜@Z@) のみを小文字へ変換する。
--- SQLite 標準の @lower()@ は ASCII 文字のみを小文字化するため、全角英大文字 (@Ａ@ 等) や
--- アクセント付き大文字 (@É@ 等) を検索クエリ側だけ小文字化して不一致になるバグを防ぐ。
+-- SQLite 標準の @lower()@ およびオンライン／オフライン共通の 'normalizeSearchText' へ委譲し、
+-- 全角英大文字 (@Ａ@ 等) やアクセント付き大文字 (@É@ 等) での照合不一致を防ぐ。
 asciiToLower :: Text -> Text
-asciiToLower = Txt.map toAsciiLowerChar
-  where
-    toAsciiLowerChar :: Char -> Char
-    toAsciiLowerChar ch
-        | Char.isAsciiUpper ch = Char.toLower ch
-        | otherwise            = ch
+asciiToLower = normalizeSearchText
 
 -- | 部分一致検索の入力テキストを SQLite の @LIKE ... ESCAPE '\'@ 用パターンへ安全に変換する。
 -- 入力中の @%@・@_@・@\@ をすべてエスケープし、前後にワイルドカード @%@ を付与する。
@@ -601,6 +608,27 @@ recalculateStorageUsageInTx conn = do
         , driftedDocumentCount = driftedDocs
         }
 
+-- | 全文書の FTS5 検索インデックス (@document_fts_map@ および @documents_fts@) を
+-- @documents@ テーブルから一貫した状態で再構築し、索引化した文書件数を返す。
+rebuildFtsIndexInTx :: SQLite.Connection -> IO Int
+rebuildFtsIndexInTx conn = do
+    SQLite.execute_ conn "DELETE FROM documents_fts"
+    SQLite.execute_ conn "DELETE FROM document_fts_map"
+    SQLite.execute_
+        conn
+        "INSERT INTO document_fts_map (document_id)\
+        \ SELECT id FROM documents ORDER BY id ASC"
+    SQLite.execute_
+        conn
+        "INSERT INTO documents_fts (rowid, title, body, folder)\
+        \ SELECT m.fts_rowid, lower(d.title), lower(d.body), lower(COALESCE(d.folder, ''))\
+        \ FROM documents d\
+        \ INNER JOIN document_fts_map m ON m.document_id = d.id"
+    rows <- SQLite.query_ conn "SELECT COUNT(*) FROM document_fts_map" :: IO [Only Int]
+    pure $ case rows of
+        [Only n] -> n
+        _        -> 0
+
 applyInitialSchema :: SQLite.Connection -> IO ()
 applyInitialSchema conn = do
     SQLite.execute_ conn createUsersTableSql
@@ -624,6 +652,11 @@ applyInitialSchema conn = do
     SQLite.execute_ conn createUserCursorPositionsUpdatedIndexSql
     SQLite.execute_ conn createUserCursorPositionsDocumentIndexSql
     SQLite.execute_ conn createUserStorageUsageTableSql
+    SQLite.execute_ conn createDocumentFtsMapTableSql
+    SQLite.execute_ conn createDocumentsFtsTableSql
+    SQLite.execute_ conn createDocumentsFtsInsertTriggerSql
+    SQLite.execute_ conn createDocumentsFtsUpdateTriggerSql
+    SQLite.execute_ conn createDocumentsFtsDeleteTriggerSql
     SQLite.execute_ conn (SQLite.Query ("PRAGMA user_version = " <> Txt.pack (show currentSchemaVersion)))
 
 -- | v4 スキーマから v5 スキーマへ既存データを無損失で段階マイグレーションする。
@@ -680,6 +713,82 @@ migrateV9ToV10 conn = do
     SQLite.execute_ conn createUserStorageUsageTableSql
     void (recalculateStorageUsageInTx conn)
     SQLite.execute_ conn "PRAGMA user_version = 10"
+
+-- | v10 スキーマから v11 スキーマへ FTS5 (@trigram case_sensitive 1@) 全文検索仮想テーブル、
+-- @VACUUM@ 耐性用の @INTEGER PRIMARY KEY@ マッピングテーブル @document_fts_map@、
+-- および @documents@ 同期トリガを追加し、既存全文書の検索インデックスを再構築する。
+migrateV10ToV11 :: SQLite.Connection -> IO ()
+migrateV10ToV11 conn = do
+    SQLite.execute_ conn createDocumentFtsMapTableSql
+    SQLite.execute_ conn createDocumentsFtsTableSql
+    SQLite.execute_ conn createDocumentsFtsInsertTriggerSql
+    SQLite.execute_ conn createDocumentsFtsUpdateTriggerSql
+    SQLite.execute_ conn createDocumentsFtsDeleteTriggerSql
+    void (rebuildFtsIndexInTx conn)
+    SQLite.execute_ conn "PRAGMA user_version = 11"
+
+createDocumentFtsMapTableSql :: SQLite.Query
+createDocumentFtsMapTableSql =
+    -- documents テーブルは TEXT 主キーであり VACUUM 時に暗黙 rowid が再採番されうるため、
+    -- VACUUM 後も不変な明示 INTEGER PRIMARY KEY (fts_rowid) で FTS5 行と 1 対 1 結合する。
+    "CREATE TABLE IF NOT EXISTS document_fts_map (\
+    \ fts_rowid INTEGER PRIMARY KEY AUTOINCREMENT,\
+    \ document_id TEXT NOT NULL UNIQUE,\
+    \ FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE\
+    \)"
+
+createDocumentsFtsTableSql :: SQLite.Query
+createDocumentsFtsTableSql =
+    -- SQLite 標準 lower() (ASCII 大文字小文字無視) および 1〜2 文字 LIKE フォールバック・
+    -- クライアント側オフライン検索と正規化仕様を完全一致させるため、
+    -- trigram トークナイザは case_sensitive 1 とし、トリガ側で lower() 済み文字列を格納する。
+    "CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(\
+    \ title,\
+    \ body,\
+    \ folder,\
+    \ tokenize='trigram case_sensitive 1'\
+    \)"
+
+createDocumentsFtsInsertTriggerSql :: SQLite.Query
+createDocumentsFtsInsertTriggerSql =
+    "CREATE TRIGGER IF NOT EXISTS trg_documents_fts_ai\
+    \ AFTER INSERT ON documents\
+    \ BEGIN\
+    \   INSERT INTO document_fts_map (document_id) VALUES (NEW.id);\
+    \   INSERT INTO documents_fts (rowid, title, body, folder)\
+    \   VALUES (\
+    \     (SELECT fts_rowid FROM document_fts_map WHERE document_id = NEW.id),\
+    \     lower(NEW.title),\
+    \     lower(NEW.body),\
+    \     lower(COALESCE(NEW.folder, ''))\
+    \   );\
+    \ END"
+
+createDocumentsFtsUpdateTriggerSql :: SQLite.Query
+createDocumentsFtsUpdateTriggerSql =
+    -- is_pinned / deleted_at / storage_bytes のみ更新される軽量操作で数 MB 本文を再トークナイズしないよう
+    -- title / body / folder の変化時に限定して FTS5 行を更新する。
+    "CREATE TRIGGER IF NOT EXISTS trg_documents_fts_au\
+    \ AFTER UPDATE OF title, body, folder ON documents\
+    \ WHEN OLD.title IS NOT NEW.title OR OLD.body IS NOT NEW.body OR OLD.folder IS NOT NEW.folder\
+    \ BEGIN\
+    \   UPDATE documents_fts\
+    \   SET title = lower(NEW.title),\
+    \       body = lower(NEW.body),\
+    \       folder = lower(COALESCE(NEW.folder, ''))\
+    \   WHERE rowid = (SELECT fts_rowid FROM document_fts_map WHERE document_id = NEW.id);\
+    \ END"
+
+createDocumentsFtsDeleteTriggerSql :: SQLite.Query
+createDocumentsFtsDeleteTriggerSql =
+    -- BEFORE DELETE 時点で document_fts_map の行を参照して FTS5 エントリを O(log N) 削除する
+    -- (直後の行削除で ON DELETE CASCADE により document_fts_map 側も自動削除される)。
+    "CREATE TRIGGER IF NOT EXISTS trg_documents_fts_bd\
+    \ BEFORE DELETE ON documents\
+    \ BEGIN\
+    \   DELETE FROM documents_fts\
+    \   WHERE rowid = (SELECT fts_rowid FROM document_fts_map WHERE document_id = OLD.id);\
+    \ END"
 
 createUserStorageUsageTableSql :: SQLite.Query
 createUserStorageUsageTableSql =

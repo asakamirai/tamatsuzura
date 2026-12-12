@@ -105,11 +105,14 @@ module TamaTsuzura.Client.OfflineSync
     , buildSyncUpdateRequest
     , buildConflictRecoveryRequest
     , computeSyncStatus
+    , OfflineDocumentFilter(..)
     , filterCachedDocuments
     , filterCachedDocumentsSorted
     , filterCachedDocumentsWithFilter
+    , filterCachedDocumentsByFilter
     , filterCachedSummariesSorted
     , filterCachedSummariesWithFilter
+    , filterCachedSummariesByFilter
     , collectCachedTagsAndFolders
     , collectCachedTagsByStatus
     , sortDocumentSummaries
@@ -174,8 +177,11 @@ import           TamaTsuzura.Common.Api
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderFilter(..)
+    , TagFilter(..)
+    , TagFilterMode(..)
     , UpdateDocumentRequest(..)
     , matchesDocumentStatus
+    , matchesTagFilter
     )
 import           TamaTsuzura.Common.Auth       (UserId, UserProfile)
 import           TamaTsuzura.Common.Document
@@ -191,12 +197,18 @@ import           TamaTsuzura.Common.Document
     , TagSet
     , emptyDocumentTitle
     , isFolderPrefixOf
-    , memberTag
-    , tagSetToList
     , mkDocumentId
     , mkDocumentTitle
+    , mkTagSet
+    , tagSetToList
     , toDocumentSummary
     , validateDocumentBody
+    )
+import           TamaTsuzura.Common.Search
+    ( ParsedSearchQuery
+    , matchesSearchFields
+    , matchesSearchSummaryFields
+    , parseSearchQueryText
     )
 import           TamaTsuzura.Common.Preferences
     ( SyncedContentWidth(..)
@@ -2091,6 +2103,25 @@ sortDocumentSummaries sortOrder = case sortOrder of
     SortDeletedDesc -> sortOn (\ s -> (Down s.isPinned, isNothing s.deletedAt, Down s.deletedAt, Down s.updatedAt, s.id))
     SortDeletedAsc  -> sortOn (\ s -> (Down s.isPinned, isNothing s.deletedAt, s.deletedAt, s.updatedAt, s.id))
 
+-- | オフラインキャッシュ検索・絞り込み用の複合フィルタ条件。
+-- サーバ側 @GET /api/documents@ と同一の 4 フィールド検索・複数タグ AND/OR・タグなし・形式・ピン留め・フォルダ条件を表現する。
+data OfflineDocumentFilter = OfflineDocumentFilter
+    { offlineStatus       :: !DocumentStatusFilter
+      -- ^ 稼働中 / ゴミ箱 / すべて
+    , offlineRawSearch    :: !Text
+      -- ^ 生の検索クエリ文字列 (複数語 AND・@-term@ 除外・引用符フレーズ対応)
+    , offlineTagFilter    :: !TagFilter
+      -- ^ タグ絞り込み条件 (すべて / タグなし / 複数タグ AND・OR)
+    , offlineFolderFilter :: !FolderFilter
+      -- ^ フォルダ絞り込み条件 (すべて / ルート未分類 / 指定フォルダ)
+    , offlineFormatFilter :: !(Maybe DocumentFormat)
+      -- ^ 形式絞り込み条件 ('Nothing' で全形式)
+    , offlinePinnedOnly   :: !Bool
+      -- ^ ピン留め文書のみへ絞り込むか
+    , offlineSortOrder    :: !DocumentSortOrder
+      -- ^ 一覧の並び順
+    } deriving (Eq)
+
 -- | オフライン時にローカルキャッシュ済み文書から指定フィルタ条件に一致するサマリ一覧を構築する。
 -- 現在ユーザー所有の文書のみを対象とし、ピン留め優先＋更新日時降順（同日時は文書 ID 昇順）で返す。
 filterCachedDocuments ::
@@ -2135,38 +2166,48 @@ filterCachedDocumentsWithFilter ::
     -> DocumentSortOrder
     -> [CachedDocument]
     -> [DocumentSummary]
-filterCachedDocumentsWithFilter uid statusFilter rawSearch mTag folderFilter sortOrder cachedDocs =
-    let matched :: [DocumentSummary]
+filterCachedDocumentsWithFilter uid statusFilter rawSearch mTag folderFilter sortOrder =
+    filterCachedDocumentsByFilter
+        uid
+        OfflineDocumentFilter
+            { offlineStatus       = statusFilter
+            , offlineRawSearch    = rawSearch
+            , offlineTagFilter    = maybeTagToTagFilter mTag
+            , offlineFolderFilter = folderFilter
+            , offlineFormatFilter = Nothing
+            , offlinePinnedOnly   = False
+            , offlineSortOrder    = sortOrder
+            }
+
+-- | オフライン時にローカルキャッシュ済み文書から複合条件 ('OfflineDocumentFilter') に一致するサマリ一覧を構築する。
+-- オンライン検索と同一の 'parseSearchQueryText' / 'matchesSearchFields' (ASCII 小文字化・4 フィールド統一) を適用する。
+filterCachedDocumentsByFilter ::
+       UserId
+    -> OfflineDocumentFilter
+    -> [CachedDocument]
+    -> [DocumentSummary]
+filterCachedDocumentsByFilter uid flt cachedDocs =
+    let parsedQuery :: ParsedSearchQuery
+        parsedQuery = parseSearchQueryText (Txt.strip flt.offlineRawSearch)
+
+        matched :: [DocumentSummary]
         matched =
             [ toDocumentSummary cd.document
             | cd <- cachedDocs
             , cd.ownerId == uid
-            , matchesStatus cd.document
-            , matchesTag cd.document
-            , matchesFolderFilter folderFilter cd.document.folder
-            , matchesSearch cd.document
+            , matchesDocumentStatus flt.offlineStatus cd.document.deletedAt
+            , matchesTagFilter flt.offlineTagFilter cd.document.tags
+            , matchesFolderFilter flt.offlineFolderFilter cd.document.folder
+            , matchesFormatFilter flt.offlineFormatFilter cd.document.format
+            , not flt.offlinePinnedOnly || cd.document.isPinned
+            , matchesSearchFields
+                parsedQuery
+                (toText cd.document.title)
+                (toText cd.document.body)
+                cd.document.folder
+                cd.document.tags
             ]
-    in  sortDocumentSummaries sortOrder matched
-  where
-    normalizedSearch :: Text
-    normalizedSearch = Txt.toCaseFold (Txt.strip rawSearch)
-
-    matchesStatus :: Document -> Bool
-    matchesStatus doc = matchesDocumentStatus statusFilter doc.deletedAt
-
-    matchesTag :: Document -> Bool
-    matchesTag doc = case mTag of
-        Nothing -> True
-        Just t  -> memberTag t doc.tags
-
-    matchesSearch :: Document -> Bool
-    matchesSearch doc
-        | Txt.null normalizedSearch = True
-        | otherwise =
-            Txt.isInfixOf normalizedSearch (Txt.toCaseFold (toText doc.title))
-                || Txt.isInfixOf normalizedSearch (Txt.toCaseFold (toText doc.body))
-                || maybe False (Txt.isInfixOf normalizedSearch . Txt.toCaseFold . toText) doc.folder
-                || any (Txt.isInfixOf normalizedSearch . Txt.toCaseFold . toText) (tagSetToList doc.tags)
+    in  sortDocumentSummaries flt.offlineSortOrder matched
 
 -- | オフライン時に本文抜きキャッシュメタデータ一覧 ('CachedDocumentSummary') から
 -- 指定フィルタ条件とソート順に一致するサマリ一覧を構築する。
@@ -2199,34 +2240,56 @@ filterCachedSummariesWithFilter ::
     -> DocumentSortOrder
     -> [CachedDocumentSummary]
     -> [DocumentSummary]
-filterCachedSummariesWithFilter uid statusFilter rawSearch mTag folderFilter sortOrder summaries =
-    let matched :: [DocumentSummary]
+filterCachedSummariesWithFilter uid statusFilter rawSearch mTag folderFilter sortOrder =
+    filterCachedSummariesByFilter
+        uid
+        OfflineDocumentFilter
+            { offlineStatus       = statusFilter
+            , offlineRawSearch    = rawSearch
+            , offlineTagFilter    = maybeTagToTagFilter mTag
+            , offlineFolderFilter = folderFilter
+            , offlineFormatFilter = Nothing
+            , offlinePinnedOnly   = False
+            , offlineSortOrder    = sortOrder
+            }
+
+-- | オフライン時に本文抜きキャッシュメタデータ一覧 ('CachedDocumentSummary') から
+-- 複合条件 ('OfflineDocumentFilter') に一致するサマリ一覧を構築する。
+filterCachedSummariesByFilter ::
+       UserId
+    -> OfflineDocumentFilter
+    -> [CachedDocumentSummary]
+    -> [DocumentSummary]
+filterCachedSummariesByFilter uid flt summaries =
+    let parsedQuery :: ParsedSearchQuery
+        parsedQuery = parseSearchQueryText (Txt.strip flt.offlineRawSearch)
+
+        matched :: [DocumentSummary]
         matched =
             [ cs.summary
             | cs <- summaries
             , cs.ownerId == uid
-            , matchesDocumentStatus statusFilter cs.summary.deletedAt
-            , matchesTag cs.summary
-            , matchesFolderFilter folderFilter cs.summary.folder
-            , matchesSearch cs.summary
+            , matchesDocumentStatus flt.offlineStatus cs.summary.deletedAt
+            , matchesTagFilter flt.offlineTagFilter cs.summary.tags
+            , matchesFolderFilter flt.offlineFolderFilter cs.summary.folder
+            , matchesFormatFilter flt.offlineFormatFilter cs.summary.format
+            , not flt.offlinePinnedOnly || cs.summary.isPinned
+            , matchesSearchSummaryFields
+                parsedQuery
+                (toText cs.summary.title)
+                cs.summary.folder
+                cs.summary.tags
             ]
-    in  sortDocumentSummaries sortOrder matched
-  where
-    normalizedSearch :: Text
-    normalizedSearch = Txt.toCaseFold (Txt.strip rawSearch)
+    in  sortDocumentSummaries flt.offlineSortOrder matched
 
-    matchesTag :: DocumentSummary -> Bool
-    matchesTag s = case mTag of
-        Nothing -> True
-        Just t  -> memberTag t s.tags
+maybeTagToTagFilter :: Maybe Tag -> TagFilter
+maybeTagToTagFilter Nothing  = TagFilterAll
+maybeTagToTagFilter (Just t) =
+    either (const TagFilterAll) (`TagFilterTags` TagModeAnd) (mkTagSet [t])
 
-    matchesSearch :: DocumentSummary -> Bool
-    matchesSearch s
-        | Txt.null normalizedSearch = True
-        | otherwise =
-            Txt.isInfixOf normalizedSearch (Txt.toCaseFold (toText s.title))
-                || maybe False (Txt.isInfixOf normalizedSearch . Txt.toCaseFold . toText) s.folder
-                || any (Txt.isInfixOf normalizedSearch . Txt.toCaseFold . toText) (tagSetToList s.tags)
+matchesFormatFilter :: Maybe DocumentFormat -> DocumentFormat -> Bool
+matchesFormatFilter Nothing       _   = True
+matchesFormatFilter (Just target) fmt = target == fmt
 
 matchesFolderFilter :: FolderFilter -> Maybe FolderPath -> Bool
 matchesFolderFilter FolderFilterAll  _        = True

@@ -103,13 +103,15 @@ import           TamaTsuzura.Client.OfflineSync
     , DocumentViewMode(..)
     , EditorViewMode(..)
     , NetworkStatus(..)
+    , OfflineDocumentFilter(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
     , SyncConflict(..)
     , TabDeleteKind(..)
     , TabSyncEvent(..)
     , collectCachedTagsByStatus
-    , filterCachedSummariesWithFilter
+    , filterCachedDocumentsByFilter
+    , filterCachedSummariesByFilter
     , filterCursorPositionsForUser
     , filterDocViewModesForUser
     , hasPendingSavePayloadDiff
@@ -166,6 +168,10 @@ import           TamaTsuzura.Common.Merge
 import           TamaTsuzura.Common.Revision
     ( RevisionDetail(..)
     )
+import           TamaTsuzura.Common.Search
+    ( ParsedSearchQuery(..)
+    , parseSearchQueryText
+    )
 import           TamaTsuzura.Common.Text         (ToText(..))
 
 import           TamaTsuzura.Client.Action
@@ -193,7 +199,7 @@ import           TamaTsuzura.Client.State
     , PendingNavigation(..)
     , FilterState(..)
     , defaultFilterState
-    , filterStateToFolderFilter
+    , filterStateToOfflineFilter
     , EditorDraft(..)
     , emptyEditorDraft
     , DraftReconcileResult(..)
@@ -1232,29 +1238,40 @@ handleOfflineBodySearchFinished seqNo reqSeq eMatchedIds = do
                     let matchedSet :: Set DocumentId
                         matchedSet = Set.fromList matchedIds
 
-                        -- ステータス・タグ・フォルダ条件をフィルタしつつ、本文一致した文書 ID を追加合成する
+                        -- ステータス・タグ・フォルダ・形式・ピン留め条件を維持しつつ、IndexedDB 本文検索結果を合成する。
+                        -- 除外語 (-term) がある場合はメモリ上に本文がない文書のうち本文に除外語を含む偽陽性を排除するため、
+                        -- メモリ上本文キャッシュの厳密結果と IndexedDB 全文検索の一致集合で再構築する。
+                        offlineFlt :: OfflineDocumentFilter
+                        offlineFlt = filterStateToOfflineFilter s.filterState
+
+                        offlineFltNoSearch :: OfflineDocumentFilter
+                        offlineFltNoSearch = offlineFlt { offlineRawSearch = "" }
+
+                        parsedSearch :: ParsedSearchQuery
+                        parsedSearch = parseSearchQueryText s.filterState.searchInput
+
                         candidateSummaries :: [CachedDocumentSummary]
                         candidateSummaries =
                             [ cs
                             | (docId, cs) <- Map.toList s.cachedDocSummaries
                             , Set.member docId matchedSet
+                            , not (Map.member docId s.cachedDocuments)
                             ]
 
                         bodyMatchedSummaries :: [DocumentSummary]
-                        bodyMatchedSummaries = filterCachedSummariesWithFilter
+                        bodyMatchedSummaries = filterCachedSummariesByFilter
                             uid
-                            s.filterState.status
-                            ""
-                            s.filterState.selectedTag
-                            (filterStateToFolderFilter s.filterState)
-                            s.filterState.sortOrder
+                            offlineFltNoSearch
                             candidateSummaries
 
                         combinedMap :: Map DocumentId DocumentSummary
-                        combinedMap = Map.fromList
-                            [ (item.id, item)
-                            | item <- s.documentSummaries <> bodyMatchedSummaries
-                            ]
+                        combinedMap
+                            | not (null parsedSearch.excludeTerms) =
+                                let memMatched :: [DocumentSummary]
+                                    memMatched = filterCachedDocumentsByFilter uid offlineFlt (Map.elems s.cachedDocuments)
+                                in  Map.fromList [ (item.id, item) | item <- bodyMatchedSummaries <> memMatched ]
+                            | otherwise =
+                                Map.fromList [ (item.id, item) | item <- s.documentSummaries <> bodyMatchedSummaries ]
 
                         merged :: [DocumentSummary]
                         merged = sortDocumentSummaries s.filterState.sortOrder (Map.elems combinedMap)

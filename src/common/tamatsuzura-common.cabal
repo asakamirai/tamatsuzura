@@ -30,6 +30,7 @@ library
     TamaTsuzura.Common.Preferences
     TamaTsuzura.Common.Revision
     TamaTsuzura.Common.Ruby
+    TamaTsuzura.Common.Search
     TamaTsuzura.Common.Text
     TamaTsuzura.Common.Validation
   build-depends:

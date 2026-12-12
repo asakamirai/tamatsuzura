@@ -205,6 +205,7 @@ import           TamaTsuzura.Client.App
     , emptyMacroUiState
     , emptyRevisionHistoryState
     , emptySearchPanelState
+    , filterStateToTagFilter
     , formatTagsInput
     , hasActiveFilters
     , initialClientState
@@ -414,6 +415,7 @@ import           TamaTsuzura.Client.OfflineSync
     , LayoutDensity(..)
     , MobileToolbarPosition(..)
     , NetworkStatus(..)
+    , OfflineDocumentFilter(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
     , PreviewWritingDirection(..)
@@ -460,7 +462,9 @@ import           TamaTsuzura.Client.OfflineSync
     , enqueuePendingSave
     , extractSyncedDisplaySettings
     , filterCachedDocuments
+    , filterCachedDocumentsByFilter
     , filterCachedDocumentsWithFilter
+    , filterCachedSummariesByFilter
     , filterCachedSummariesSorted
     , filterCachedSummariesWithFilter
     , filterCursorPositionsForUser
@@ -671,6 +675,8 @@ import           TamaTsuzura.Common.Api
     , FolderListResponse(..)
     , HealthStatus(..)
     , SystemVersionInfo(..)
+    , TagFilter(..)
+    , TagFilterMode(..)
     , TagListResponse(..)
     , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
@@ -744,7 +750,7 @@ import           TamaTsuzura.Common.Revision
     )
 import           TamaTsuzura.Common.Ruby              (BoutenConvertMode(..), RubyStyle(..))
 import           TamaTsuzura.Common.Text              (ToText(..), stripInlineMarkdownForSlug)
-import           TamaTsuzura.Common.Validation        (ValidationError(..), maxDocumentBodyBytes, maxDocumentTitleLength)
+import           TamaTsuzura.Common.Validation        (ValidationError(..), maxDocumentBodyBytes, maxDocumentTitleLength, maxTagsPerDocument)
 import           TamaTsuzura.ExtensionApi             (CommandId(..), CommandName(..), Extension(..), ExtensionCategory(..), ExtensionCommand(..), ExtensionContext(..), ExtensionError(..), ExtensionId(..), ExtensionMetadata(..), ExtensionName(..), ExtensionResult(..), TextSelection(..), defaultExtensionVersion, validateExtensionRegistry)
 import           Test.Hspec                           (Spec, describe, expectationFailure, hspec, it, shouldBe, shouldContain, shouldNotSatisfy, shouldReturn, shouldSatisfy)
 import           Test.QuickCheck                      (Gen, arbitrary, chooseInt, elements, forAll, listOf, property, resize)
@@ -864,8 +870,10 @@ spec = do
             let query :: DocumentListQuery
                 query = DocumentListQuery
                     { status       = StatusTrashed
-                    , tag          = Just tagVal
+                    , tagFilter    = TagFilterTags (expectPureTagSet tagVal) TagModeAnd
                     , folderFilter = FolderFilterPath folderVal True
+                    , formatFilter = Nothing
+                    , pinnedOnly   = False
                     , search       = searchVal
                     , sort         = SortTitleAsc
                     , limit        = limitVal
@@ -1252,7 +1260,11 @@ spec = do
                 flt = FilterState
                     { status            = StatusTrashed
                     , searchInput       = "  検索語  "
-                    , selectedTag       = Just tagA
+                    , selectedTags      = [tagA]
+                    , tagFilterMode     = defaultFilterState.tagFilterMode
+                    , untaggedOnly      = False
+                    , selectedFormat    = Nothing
+                    , onlyPinned        = False
                     , folderSelection   = FolderSelectPath folderA
                     , includeSubfolders = True
                     , sortOrder         = SortUpdatedDesc
@@ -1260,7 +1272,7 @@ spec = do
             hasActiveFilters flt `shouldBe` True
             q <- expectRight (buildListQueryFromFilter flt)
             q.status `shouldBe` StatusTrashed
-            q.tag `shouldBe` Just tagA
+            q.tagFilter `shouldBe` TagFilterTags (expectPureTagSet tagA) TagModeAnd
             q.folderFilter `shouldBe` FolderFilterPath folderA True
             fmap toText q.search `shouldBe` Just "検索語"
             buildListQueryFromFilter (flt { searchInput = "bad\nquery" })
@@ -3028,14 +3040,7 @@ spec = do
                     }
                 trashedListState :: ClientState
                 trashedListState = authBase
-                    { filterState       = FilterState
-                        { status            = StatusTrashed
-                        , searchInput       = defaultFilterState.searchInput
-                        , selectedTag       = defaultFilterState.selectedTag
-                        , folderSelection   = defaultFilterState.folderSelection
-                        , includeSubfolders = defaultFilterState.includeSubfolders
-                        , sortOrder         = defaultFilterState.sortOrder
-                        }
+                    { filterState       = withFilterStatus StatusTrashed defaultFilterState
                     , selectedDocument  = Just trashedDoc1
                     , draft             = draftFromDocument trashedDoc1
                     , documentSummaries = [toDocumentSummary trashedDoc1]
@@ -3144,7 +3149,7 @@ spec = do
                 plainFilteredState = onlineState
                     { filterState      = defaultFilterState
                         { folderSelection = FolderSelectPath missingFolder
-                        , selectedTag     = Just missingTag
+                        , selectedTags    = [missingTag]
                         }
                     , availableFolders = []
                     , availableTags    = []
@@ -3680,7 +3685,7 @@ spec = do
                     , draftBodyDirty   = True
                     , filterState      = defaultFilterState
                         { folderSelection = FolderSelectPath folderVal
-                        , selectedTag     = Just tagVal
+                        , selectedTags    = [tagVal]
                         }
                     }
 
@@ -13717,13 +13722,13 @@ spec = do
                 fltFolderOnly :: FilterState
                 fltFolderOnly = fltDefault { folderSelection = FolderSelectPath fp }
                 fltTagOnly :: FilterState
-                fltTagOnly = fltDefault { selectedTag = Just tag }
+                fltTagOnly = fltDefault { selectedTags = [tag] }
                 fltSortOnly :: FilterState
                 fltSortOnly = fltDefault { sortOrder = SortTitleAsc }
                 fltAll :: FilterState
                 fltAll = fltDefault
                     { folderSelection = FolderSelectPath fp
-                    , selectedTag     = Just tag
+                    , selectedTags    = [tag]
                     , sortOrder       = SortCreatedDesc
                     }
 
@@ -14781,7 +14786,7 @@ spec = do
                     }
                 tagFilteredHtml :: Text
                 tagFilteredHtml = renderStateHtml trashBase
-                    { filterState = trashBase.filterState { selectedTag = Just tagTrash }
+                    { filterState = trashBase.filterState { selectedTags = [tagTrash] }
                     }
             folderFilteredHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionRestoreFilteredTrash
             folderFilteredHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmEmptyFilteredTrashTitle
@@ -21334,7 +21339,7 @@ spec = do
                 stCollapsedFiltered = stDesktopDefault
                     { filterState = defaultFilterState
                         { folderSelection = FolderSelectPath fp
-                        , selectedTag     = Just tg
+                        , selectedTags    = [tg]
                         , sortOrder       = SortTitleAsc
                         }
                     }
@@ -21399,7 +21404,7 @@ spec = do
             let stCollapsedTagOnly :: ClientState
                 stCollapsedTagOnly = stDesktopDefault
                     { filterState = defaultFilterState
-                        { selectedTag = Just tg
+                        { selectedTags = [tg]
                         }
                     }
                 collapsedTagOnlyHtml :: Text
@@ -22822,6 +22827,263 @@ spec = do
             stOpenedPopover.cachedWritingStatsSource `shouldBe` body2
             stOpenedPopover.cachedWritingStats `shouldBe` computeWritingStats body2
 
+    describe "M65 Phase 1: Advanced search syntax, debounced sidebar search, and extended filters" $ do
+        it "encodes multi-tag AND/OR, untagged, format, and pinned query parameters while preserving single-tag compat" $ do
+            tagA <- expectRight (mkTag "alpha")
+            tagB <- expectRight (mkTag "beta")
+            tsA  <- expectRight (mkTagSet [tagA])
+            tsAB <- expectRight (mkTagSet [tagA, tagB])
+
+            buildDocumentListQueryString defaultDocumentListQuery { tagFilter = TagFilterTags tsA TagModeAnd }
+                `shouldBe` "?tag=alpha"
+            buildDocumentListQueryString defaultDocumentListQuery { tagFilter = TagFilterTags tsA TagModeOr }
+                `shouldBe` "?tag=alpha"
+            buildDocumentListQueryString defaultDocumentListQuery { tagFilter = TagFilterTags tsAB TagModeAnd }
+                `shouldBe` "?tags=alpha%2Cbeta"
+            buildDocumentListQueryString defaultDocumentListQuery { tagFilter = TagFilterTags tsAB TagModeOr }
+                `shouldBe` "?tags=alpha%2Cbeta&tag_mode=or"
+            buildDocumentListQueryString defaultDocumentListQuery { tagFilter = TagFilterUntagged }
+                `shouldBe` "?untagged=true"
+            buildDocumentListQueryString defaultDocumentListQuery
+                { formatFilter = Just FormatPlainText
+                , pinnedOnly   = True
+                }
+                `shouldBe` "?format=plain_text&pinned=true"
+
+        it "debounces UpdateListSearchInput with stale-seq cancellation and cancels pending debounce on SubmitListSearch" $ do
+            reqsRef <- newIORef ([] :: [HttpRequest])
+            let listJson :: ByteString
+                listJson = encodeStrict (DocumentListResponse [] 0)
+            (env, _, _) <- mkMockClientEnv $ \ req -> do
+                modifyIORef' reqsRef (<> [req])
+                pure (Right (mkHttpResponse 200 listJson))
+            authBase <- mkAuthenticatedState
+
+            -- 1. Non-empty input schedules ListSearchDebounceFired instead of firing HTTP immediately
+            (s1, acts1) <- runUpdateStep env (UpdateListSearchInput "猫") authBase
+            s1.filterState.searchInput `shouldBe` "猫"
+            acts1 `shouldBe` [ListSearchDebounceFired s1.authSessionSeq s1.listSearchDebounceSeq]
+            readIORef reqsRef `shouldReturn` []
+
+            -- 2. Subsequent input bumps seq; stale seq does nothing
+            (s2, acts2) <- runUpdateStep env (UpdateListSearchInput "猫 -犬") s1
+            s2.listSearchDebounceSeq `shouldBe` s1.listSearchDebounceSeq + 1
+            acts2 `shouldBe` [ListSearchDebounceFired s2.authSessionSeq s2.listSearchDebounceSeq]
+            (sAfterStale, staleActs) <- runUpdateStep env (ListSearchDebounceFired s2.authSessionSeq s1.listSearchDebounceSeq) s2
+            staleActs `shouldBe` []
+            readIORef reqsRef `shouldReturn` []
+
+            -- 3. Matching debounce seq fires list refresh with encoded query
+            (_, firedActs) <- runUpdateStep env (ListSearchDebounceFired s2.authSessionSeq s2.listSearchDebounceSeq) sAfterStale
+            length firedActs `shouldSatisfy` (> 0)
+            reqs1 <- readIORef reqsRef
+            length reqs1 `shouldBe` 1
+
+            -- 4. SubmitListSearch bumps seq (invalidating any pending debounce) and fires immediately
+            writeIORef reqsRef []
+            (s3, _) <- runUpdateStep env (UpdateListSearchInput "設定") s2
+            let pendingSeq :: Int
+                pendingSeq = s3.listSearchDebounceSeq
+            (sSubmitted, _) <- runUpdateStep env SubmitListSearch s3
+            sSubmitted.listSearchDebounceSeq `shouldBe` pendingSeq + 1
+            reqs2 <- readIORef reqsRef
+            length reqs2 `shouldBe` 1
+            (_, cancelledActs) <- runUpdateStep env (ListSearchDebounceFired sSubmitted.authSessionSeq pendingSeq) sSubmitted
+            cancelledActs `shouldBe` []
+
+            -- 5. Other filter changes (e.g., ToggleFilterPinned) also cancel pending search debounce
+            writeIORef reqsRef []
+            (s4, _) <- runUpdateStep env (UpdateListSearchInput "保留") sSubmitted
+            let pendingPinSeq :: Int
+                pendingPinSeq = s4.listSearchDebounceSeq
+            (sPinned, _) <- runUpdateStep env ToggleFilterPinned s4
+            reqs3 <- readIORef reqsRef
+            length reqs3 `shouldBe` 1
+            (_, pinCancelledActs) <- runUpdateStep env (ListSearchDebounceFired sPinned.authSessionSeq pendingPinSeq) sPinned
+            pinCancelledActs `shouldBe` []
+            readIORef reqsRef >>= (\ rs -> length rs `shouldBe` 1)
+
+        it "handles multi-tag AND/OR, untagged mutual exclusion, format, and pinned filter actions and badge counts" $ do
+            let listJson :: ByteString
+                listJson = encodeStrict (DocumentListResponse [] 0)
+            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 listJson)))
+            authBase <- mkAuthenticatedState
+            tA <- expectRight (mkTag "alpha")
+            tB <- expectRight (mkTag "beta")
+
+            (s1, _) <- runUpdateStep env (SelectFilterTag (Just tA)) authBase
+            s1.filterState.selectedTags `shouldBe` [tA]
+            s1.filterState.untaggedOnly `shouldBe` False
+            activeDetailFilterCount s1.filterState `shouldBe` 1
+
+            (s2, _) <- runUpdateStep env (AddFilterTag tB) s1
+            s2.filterState.selectedTags `shouldBe` [tA, tB]
+            activeDetailFilterCount s2.filterState `shouldBe` 1
+
+            (s3, _) <- runUpdateStep env (SetFilterTagMode TagModeOr) s2
+            s3.filterState.tagFilterMode `shouldBe` TagModeOr
+
+            (s4, _) <- runUpdateStep env (SelectFilterFormat (Just FormatPlainText)) s3
+            (s5, _) <- runUpdateStep env ToggleFilterPinned s4
+            s5.filterState.selectedFormat `shouldBe` Just FormatPlainText
+            s5.filterState.onlyPinned `shouldBe` True
+            activeDetailFilterCount s5.filterState `shouldBe` 3
+            hasActiveFilters s5.filterState `shouldBe` True
+
+            -- ToggleFilterUntagged clears selectedTags (still 1 tag filter condition + format + pinned = 3)
+            (s6, _) <- runUpdateStep env ToggleFilterUntagged s5
+            s6.filterState.untaggedOnly `shouldBe` True
+            s6.filterState.selectedTags `shouldBe` []
+            activeDetailFilterCount s6.filterState `shouldBe` 3
+
+            -- Adding a tag clears untaggedOnly; removing last tag restores empty selectedTags
+            (s7, _) <- runUpdateStep env (AddFilterTag tA) s6
+            s7.filterState.untaggedOnly `shouldBe` False
+            s7.filterState.selectedTags `shouldBe` [tA]
+            (s8, _) <- runUpdateStep env (RemoveFilterTag tA) s7
+            s8.filterState.selectedTags `shouldBe` []
+
+            -- Enforces maxTagsPerDocument (50) cap so filterStateToTagFilter never silently collapses to TagFilterAll
+            fiftyTags <- mapM (\ i -> expectRight (mkTag ("cap" <> Txt.pack (show (i :: Int))))) [1 .. maxTagsPerDocument]
+            tag51 <- expectRight (mkTag "cap51")
+            let sAtCap :: ClientState
+                sAtCap = authBase { filterState = defaultFilterState { selectedTags = fiftyTags } }
+            (sAfter51, _) <- runUpdateStep env (AddFilterTag tag51) sAtCap
+            length sAfter51.filterState.selectedTags `shouldBe` maxTagsPerDocument
+            sAfter51.filterState.selectedTags `shouldBe` fiftyTags
+            case filterStateToTagFilter sAfter51.filterState of
+                TagFilterTags _ _ -> pure ()
+                other -> expectationFailure ("Expected TagFilterTags at cap, got: " <> show other)
+
+        it "filters offline documents/summaries with multi-term AND, exclusions, multi-tag AND/OR, untagged, format, pinned, and body-only exclusion via OfflineBodySearchFinished" $ do
+            uid <- mkSampleUserId "user-m65-off"
+            tA <- expectRight (mkTag "alpha")
+            tB <- expectRight (mkTag "beta")
+            tsAB <- expectRight (mkTagSet [tA, tB])
+            d1Base <- mkSampleDocument "off-1" "Alpha 公開"
+            d2Base <- mkSampleDocument "off-2" "Alpha 下書き"
+            d3Base <- mkSampleDocument "off-3" "Beta 本文除外対象"
+            let mkOfflineDoc :: Document -> Text -> DocumentFormat -> TagSet -> Bool -> Document
+                mkOfflineDoc base rawBody fmt ts pinned = Document
+                    { id        = base.id
+                    , title     = base.title
+                    , body      = DocumentBody rawBody
+                    , format    = fmt
+                    , folder    = base.folder
+                    , tags      = ts
+                    , isPinned  = pinned
+                    , revision  = base.revision
+                    , createdAt = base.createdAt
+                    , updatedAt = base.updatedAt
+                    , deletedAt = base.deletedAt
+                    }
+                d1 :: Document
+                d1 = mkOfflineDoc d1Base "scene one 本文" FormatMarkdown tsAB True
+                d2 :: Document
+                d2 = mkOfflineDoc d2Base "scene one 没" FormatPlainText (expectPureTagSet tA) False
+                d3 :: Document
+                d3 = mkOfflineDoc d3Base "Alpha secret-word 本文" FormatPlainText emptyTagSet True
+                cachedDocs :: [CachedDocument]
+                cachedDocs = map (\ d -> CachedDocument uid d sampleUtcTime) [d1, d2, d3]
+                flt :: OfflineDocumentFilter
+                flt = OfflineDocumentFilter
+                    { offlineStatus       = StatusActive
+                    , offlineRawSearch    = "alpha -没"
+                    , offlineTagFilter    = TagFilterTags tsAB TagModeAnd
+                    , offlineFolderFilter = FolderFilterAll
+                    , offlineFormatFilter = Just FormatMarkdown
+                    , offlinePinnedOnly   = True
+                    , offlineSortOrder    = SortUpdatedDesc
+                    }
+            map (.id) (filterCachedDocumentsByFilter uid flt cachedDocs) `shouldBe` [d1.id]
+
+            let fltUntagged :: OfflineDocumentFilter
+                fltUntagged = flt
+                    { offlineRawSearch    = ""
+                    , offlineTagFilter    = TagFilterUntagged
+                    , offlineFormatFilter = Just FormatPlainText
+                    , offlinePinnedOnly   = True
+                    }
+                cachedSums :: [CachedDocumentSummary]
+                cachedSums = map (\ d -> CachedDocumentSummary uid (toDocumentSummary d) sampleUtcTime) [d1, d2, d3]
+            map (.id) (filterCachedSummariesByFilter uid fltUntagged cachedSums) `shouldBe` [d3.id]
+
+            -- OfflineBodySearchFinished with exclusion term drops metadata-only candidate outside 8-doc LRU
+            -- when IDB body search reports that its body contains the excluded term.
+            authBase <- mkAuthenticatedState
+            let aliceUid :: UserId
+                aliceUid = fromMaybe uid (currentUserId authBase)
+                sOff :: ClientState
+                sOff = authBase
+                    { networkStatus         = NetworkOffline
+                    , connectionStatus      = ConnError "offline"
+                    , isServingOfflineCache = True
+                    , listRequestSeq        = 5
+                    , cachedDocuments       = Map.singleton d1.id (CachedDocument aliceUid d1 sampleUtcTime)
+                    , cachedDocSummaries    = Map.fromList
+                        [ (d1.id, CachedDocumentSummary aliceUid (toDocumentSummary d1) sampleUtcTime)
+                        , (d3.id, CachedDocumentSummary aliceUid (toDocumentSummary d3) sampleUtcTime)
+                        ]
+                    , documentSummaries     = [toDocumentSummary d1, toDocumentSummary d3]
+                    , totalDocuments        = 2
+                    , filterState           = defaultFilterState { searchInput = "-secret-word" }
+                    }
+            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
+            -- IDB body search only returns [d1.id] (d3 was excluded because its body has "secret-word")
+            (sAfterBody, _) <- runUpdateStep env (OfflineBodySearchFinished sOff.authSessionSeq 5 (Right [d1.id])) sOff
+            map (.id) sAfterBody.documentSummaries `shouldBe` [d1.id]
+
+            -- Stale IDB body match must NOT resurrect a doc whose fresh in-memory cachedDocuments body is excluded
+            let d1StaleExcluded :: Document
+                d1StaleExcluded = mkOfflineDoc d1Base "scene one secret-word 最新本文" FormatMarkdown tsAB True
+                sOffFreshMem :: ClientState
+                sOffFreshMem = sOff
+                    { cachedDocuments   = Map.singleton d1.id (CachedDocument aliceUid d1StaleExcluded sampleUtcTime)
+                    , documentSummaries = []
+                    , totalDocuments    = 0
+                    }
+            (sAfterStaleIdb, _) <- runUpdateStep env (OfflineBodySearchFinished sOffFreshMem.authSessionSeq 5 (Right [d1.id])) sOffFreshMem
+            map (.id) sAfterStaleIdb.documentSummaries `shouldBe` []
+
+        it "renders M65 extended filter controls and collapsed summary chips while keeping .tt-filter-selects at 2 selects" $ do
+            stBase <- mkAuthenticatedState
+            tA <- expectRight (mkTag "alpha")
+            tB <- expectRight (mkTag "beta")
+            let stExpanded :: ClientState
+                stExpanded = stBase
+                    { isNarrowViewport            = False
+                    , isCompactViewport           = False
+                    , listFiltersExpandedOverride = Just True
+                    , availableTags               = [tA, tB]
+                    , filterState                 = defaultFilterState
+                        { selectedTags   = [tA, tB]
+                        , tagFilterMode  = TagModeOr
+                        , selectedFormat = Just FormatPlainText
+                        , onlyPinned     = True
+                        }
+                    }
+                renderHtml :: ClientState -> Text
+                renderHtml st =
+                    TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () st (viewClient jaMessages st)))
+                expandedHtml :: Text
+                expandedHtml = renderHtml stExpanded
+            expandedHtml `shouldSatisfy` Txt.isInfixOf "tt-filter-extra-row"
+            expandedHtml `shouldSatisfy` Txt.isInfixOf "tt-filter-multitag-row"
+            expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.searchQuerySyntaxHint
+            expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.filterTagModeOr
+            expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.filterPinnedOnly
+            expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.filterUntaggedOnly
+
+            -- Collapsed state shows summary chips for multi-tag, format, and pinned
+            let stCollapsed :: ClientState
+                stCollapsed = stExpanded { listFiltersExpandedOverride = Just False }
+                collapsedHtml :: Text
+                collapsedHtml = renderHtml stCollapsed
+            collapsedHtml `shouldSatisfy` Txt.isInfixOf "tt-filter-summary-chips"
+            collapsedHtml `shouldSatisfy` Txt.isInfixOf "#alpha OR #beta"
+            collapsedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.filterPinnedOnly
+            collapsedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.formatPlainTextLabel
+
 recordingTransport ::
        IORef (Maybe HttpRequest)
     -> Either Text HttpResponse
@@ -22981,7 +23243,11 @@ withFilterStatus :: DocumentStatusFilter -> FilterState -> FilterState
 withFilterStatus nextStatus flt = FilterState
     { status            = nextStatus
     , searchInput       = flt.searchInput
-    , selectedTag       = flt.selectedTag
+    , selectedTags      = flt.selectedTags
+    , tagFilterMode     = flt.tagFilterMode
+    , untaggedOnly      = flt.untaggedOnly
+    , selectedFormat    = flt.selectedFormat
+    , onlyPinned        = flt.onlyPinned
     , folderSelection   = flt.folderSelection
     , includeSubfolders = flt.includeSubfolders
     , sortOrder         = flt.sortOrder

@@ -30,6 +30,8 @@ import           TamaTsuzura.Common.Api
     , FolderListResponse(..)
     , HealthStatus(..)
     , SystemVersionInfo(..)
+    , TagFilter(..)
+    , TagFilterMode(..)
     , TagListResponse(..)
     , UpdateDocumentPinRequest(..)
     , UpdateDocumentRequest(..)
@@ -42,6 +44,7 @@ import           TamaTsuzura.Common.Api
     , listLimitValue
     , listOffsetValue
     , matchesDocumentStatus
+    , matchesTagFilter
     , mkListLimit
     , mkListOffset
     , mkSearchQuery
@@ -49,6 +52,7 @@ import           TamaTsuzura.Common.Api
     , parseApiErrorCode
     , parseDocumentSortOrder
     , parseDocumentStatusFilter
+    , parseTagFilterMode
     , validateCreateDocumentRequest
     , validateUpdateDocumentRequest
     , validationErrorToApiError
@@ -171,6 +175,19 @@ import           TamaTsuzura.Common.Merge
     , resolveConflictBlock
     , resolveMergeOutcome
     , splitLinesPreserveNewlines
+    )
+import           TamaTsuzura.Common.Search
+    ( ParsedSearchQuery(..)
+    , SearchTerm(..)
+    , canUseFts5Trigram
+    , escapeFts5Phrase
+    , isSearchWhitespace
+    , matchesSearchFields
+    , matchesSearchSummaryFields
+    , maxSearchTerms
+    , minFts5TrigramChars
+    , normalizeSearchText
+    , parseSearchQueryText
     )
 import           TamaTsuzura.Common.Preferences
     ( BatchUpsertCursorsRequest(..)
@@ -770,8 +787,10 @@ spec = do
     describe "API Query Types and DTOs" $ do
         it "provides expected defaultDocumentListQuery values" $ do
             defaultDocumentListQuery.status `shouldBe` StatusActive
-            defaultDocumentListQuery.tag `shouldBe` Nothing
+            defaultDocumentListQuery.tagFilter `shouldBe` TagFilterAll
             defaultDocumentListQuery.folderFilter `shouldBe` FolderFilterAll
+            defaultDocumentListQuery.formatFilter `shouldBe` Nothing
+            defaultDocumentListQuery.pinnedOnly `shouldBe` False
             defaultDocumentListQuery.search `shouldBe` Nothing
             defaultDocumentListQuery.sort `shouldBe` defaultDocumentSortOrder
             listLimitValue defaultDocumentListQuery.limit `shouldBe` defaultListLimit
@@ -1032,6 +1051,7 @@ spec = do
                     , (InvalidFolderPathSegment "..",           "folder")
                     , (InvalidDocumentStatusFilter "bad",       "status")
                     , (InvalidDocumentSortOrder "bad",          "sort")
+                    , (InvalidTagFilterMode "xor",              "tag_mode")
                     , (SearchQueryTooLong 201 200,              "q")
                     , (SearchQueryContainsControlChar,          "q")
                     , (ListLimitOutOfRange 0 1 200,             "limit")
@@ -3106,3 +3126,112 @@ spec = do
                             && Map.size mBoth.writingGoals <= maxWritingGoalsCount
                             && maybe True (\ (bd, sd, ld) -> mergeSyncedDisplaySettings (Just bd) sd bd == sd && mergeSyncedDisplaySettings (Just bd) bd ld == ld)
                                 ((,,) <$> b.display <*> s.display <*> l.display)
+
+    describe "M65 Phase 1: Search query parsing, FTS5 helpers, and TagFilter" $ do
+        it "normalizes ASCII A-Z only and preserves non-ASCII characters" $
+            normalizeSearchText "AbC-123 第Ａ章 Éclair ＰＤＦ" `shouldBe` "abc-123 第Ａ章 Éclair ＰＤＦ"
+
+        it "satisfies idempotence and length preservation in normalizeSearchText (QuickCheck)" $
+            property $ \ (rawStr :: String) ->
+                let txt :: Text
+                    txt = Txt.pack rawStr
+                    norm :: Text
+                    norm = normalizeSearchText txt
+                in  normalizeSearchText norm == norm
+                        && Txt.length norm == Txt.length txt
+                        && not (Txt.any Char.isAsciiUpper norm)
+
+        it "parses multi-term AND, fullwidth spaces, exclusions, quoted phrases, and standalone hyphens" $ do
+            isSearchWhitespace ' ' `shouldBe` True
+            isSearchWhitespace '\x3000' `shouldBe` True
+            isSearchWhitespace 'a' `shouldBe` False
+
+            parseSearchQueryText "  小説　設定 -下書き \"第 1 章\" -\"没 ネタ\" - \"\" " `shouldBe` ParsedSearchQuery
+                { includeTerms =
+                    [ SearchTerm "小説" "小説"
+                    , SearchTerm "設定" "設定"
+                    , SearchTerm "第 1 章" "第 1 章"
+                    , SearchTerm "-" "-"
+                    ]
+                , excludeTerms =
+                    [ SearchTerm "下書き" "下書き"
+                    , SearchTerm "没 ネタ" "没 ネタ"
+                    ]
+                }
+
+            -- Deduplicates by ASCII-normalized form and caps total terms at maxSearchTerms
+            let dupParsed :: ParsedSearchQuery
+                dupParsed = parseSearchQueryText "Alpha alpha -Beta -BETA"
+            dupParsed `shouldBe` ParsedSearchQuery
+                { includeTerms = [SearchTerm "Alpha" "alpha"]
+                , excludeTerms = [SearchTerm "Beta" "beta"]
+                }
+
+            let manyQuery :: Text
+                manyQuery = Txt.unwords [ "term" <> Txt.pack (show i) | i <- [1 .. 30 :: Int] ]
+                capped :: ParsedSearchQuery
+                capped = parseSearchQueryText manyQuery
+            length capped.includeTerms `shouldBe` maxSearchTerms
+            capped.excludeTerms `shouldBe` []
+
+            -- Unclosed quotes (include and exclude) are treated as phrase up to end of string
+            parseSearchQueryText "\"hello world" `shouldBe` ParsedSearchQuery
+                { includeTerms = [SearchTerm "hello world" "hello world"]
+                , excludeTerms = []
+                }
+            parseSearchQueryText "-\"skip me" `shouldBe` ParsedSearchQuery
+                { includeTerms = []
+                , excludeTerms = [SearchTerm "skip me" "skip me"]
+                }
+
+        it "escapes FTS5 phrases and checks Unicode code-point trigram threshold" $ do
+            escapeFts5Phrase "plain" `shouldBe` "\"plain\""
+            escapeFts5Phrase "say \"hi\"" `shouldBe` "\"say \"\"hi\"\"\""
+            minFts5TrigramChars `shouldBe` 3
+            canUseFts5Trigram (SearchTerm "ab" "ab") `shouldBe` False
+            canUseFts5Trigram (SearchTerm "abc" "abc") `shouldBe` True
+            canUseFts5Trigram (SearchTerm "小説" "小説") `shouldBe` False
+            canUseFts5Trigram (SearchTerm "小説家" "小説家") `shouldBe` True
+            canUseFts5Trigram (SearchTerm "😀😀" "😀😀") `shouldBe` False
+            canUseFts5Trigram (SearchTerm "😀😀😀" "😀😀😀") `shouldBe` True
+
+        it "evaluates matchesSearchFields and matchesSearchSummaryFields across all 4 fields" $ do
+            fpNovel <- either (fail . show) pure (mkFolderPath "novel/arc")
+            fpDraft <- either (fail . show) pure (mkFolderPath "draft/arc")
+            tsSetting <- either (fail . show) pure (mkTagSetFromTexts ["設定資料"])
+            tsDraft <- either (fail . show) pure (mkTagSetFromTexts ["設定資料", "Draft"])
+            tsOnlyDraft <- either (fail . show) pure (mkTagSetFromTexts ["Draft"])
+            let q :: ParsedSearchQuery
+                q = parseSearchQueryText "alpha 設定 -draft"
+            matchesSearchFields q "Alpha Note" "本文テキスト" (Just fpNovel) tsSetting `shouldBe` True
+            matchesSearchFields q "Alpha Note" "本文に draft が含まれる" (Just fpNovel) tsSetting `shouldBe` False
+            matchesSearchFields q "Alpha Note" "本文テキスト" (Just fpDraft) tsSetting `shouldBe` False
+            matchesSearchFields q "Alpha Note" "本文テキスト" (Just fpNovel) tsDraft `shouldBe` False
+            matchesSearchFields q "Alpha Note" "本文テキスト" Nothing emptyTagSet `shouldBe` False
+            matchesSearchSummaryFields q "Alpha Note" (Just fpNovel) tsSetting `shouldBe` True
+            matchesSearchSummaryFields q "Alpha Note" (Just fpNovel) tsOnlyDraft `shouldBe` False
+
+        it "parses TagFilterMode and evaluates matchesTagFilter for all/untagged/AND/OR" $ do
+            parseTagFilterMode "and" `shouldBe` Right TagModeAnd
+            parseTagFilterMode "or" `shouldBe` Right TagModeOr
+            parseTagFilterMode "xor" `shouldBe` Left (InvalidTagFilterMode "xor")
+
+            tagSetEmpty <- either (fail . show) pure (mkTagSetFromTexts [])
+            tagSetA     <- either (fail . show) pure (mkTagSetFromTexts ["alpha"])
+            tagSetAB    <- either (fail . show) pure (mkTagSetFromTexts ["alpha", "beta"])
+            tagSetBC    <- either (fail . show) pure (mkTagSetFromTexts ["beta", "gamma"])
+
+            matchesTagFilter TagFilterAll tagSetEmpty `shouldBe` True
+            matchesTagFilter TagFilterAll tagSetA `shouldBe` True
+            matchesTagFilter TagFilterUntagged tagSetEmpty `shouldBe` True
+            matchesTagFilter TagFilterUntagged tagSetA `shouldBe` False
+            matchesTagFilter (TagFilterTags tagSetAB TagModeAnd) tagSetAB `shouldBe` True
+            matchesTagFilter (TagFilterTags tagSetAB TagModeAnd) tagSetA `shouldBe` False
+            matchesTagFilter (TagFilterTags tagSetAB TagModeOr) tagSetBC `shouldBe` True
+            matchesTagFilter (TagFilterTags tagSetAB TagModeOr) tagSetEmpty `shouldBe` False
+
+        it "never exceeds maxSearchTerms on arbitrary search inputs (QuickCheck)" $
+            property $ \ (rawStr :: String) ->
+                let parsed :: ParsedSearchQuery
+                    parsed = parseSearchQueryText (Txt.pack rawStr)
+                in  length parsed.includeTerms + length parsed.excludeTerms <= maxSearchTerms

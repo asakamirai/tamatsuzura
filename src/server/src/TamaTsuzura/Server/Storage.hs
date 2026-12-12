@@ -108,6 +108,8 @@ import           TamaTsuzura.Common.Api
     , FolderFilter(..)
     , FolderListResponse(..)
     , SearchQuery
+    , TagFilter(..)
+    , TagFilterMode(..)
     , TagListResponse(..)
     , UpdateDocumentRequest(..)
     , listLimitValue
@@ -139,6 +141,13 @@ import           TamaTsuzura.Common.Document
     , tagSetToList
     )
 import           TamaTsuzura.Common.Revision         (RestoreRevisionRequest(..), RevisionSummary(..))
+import           TamaTsuzura.Common.Search
+    ( ParsedSearchQuery(..)
+    , SearchTerm(..)
+    , canUseFts5Trigram
+    , escapeFts5Phrase
+    , parseSearchQueryText
+    )
 import           TamaTsuzura.Common.Text             (ToText(..))
 import           TamaTsuzura.Server.Storage.FileMode (setOwnerOnlyDirMode, setOwnerOnlyFileMode)
 import           TamaTsuzura.Server.Storage.Preferences
@@ -165,7 +174,6 @@ import           TamaTsuzura.Server.Storage.Schema
     ( StorageHandle(..)
     , adjustUserStorageUsageInTx
     , adjustUserStorageUsageRawInTx
-    , asciiToLower
     , backupDatabase
     , catchSqliteErrors
     , checkStorageHealth
@@ -534,7 +542,10 @@ getDocument handle ownerId docId =
 -- | 指定ユーザーが所有する文書を対象に、フィルタ・検索・ページネーション条件に従って
 -- 文書サマリ一覧と総一致件数を取得する。
 -- 一覧取得時は本文列 (@body@) を読み込まず、タグは対象文書分を 1 クエリで一括取得して N+1 を回避する。
--- 検索条件 (@q@) は SQLite 標準の @lower()@ / @LIKE@ に準拠した ASCII 大文字小文字無視＋部分一致を行う。
+-- 検索条件 (@q@) はスペース区切り複数語 AND・除外 (@-term@)・引用符フレーズを解析し、
+-- 3 文字以上の語句は FTS5 (@trigram case_sensitive 1@) 仮想テーブル＋タグ索引、
+-- 1〜2 文字の語句は 4 フィールド (タイトル・本文・フォルダ・タグ) の @LIKE@ フォールバックで
+-- オフライン検索と同一仕様の ASCII 大文字小文字無視＋部分一致を行う。
 listDocuments ::
        StorageHandle
     -> UserId
@@ -1398,8 +1409,10 @@ buildListFilter ownerId query =
             mconcat
                 [ ownerClause ownerId
                 , statusClause query.status
-                , tagClause query.tag
+                , tagFilterClause query.tagFilter
                 , folderClause query.folderFilter
+                , formatClause query.formatFilter
+                , pinnedClause query.pinnedOnly
                 , searchClause query.search
                 ]
         whereSql :: Text
@@ -1414,12 +1427,40 @@ buildListFilter ownerId query =
     statusClause StatusTrashed = (["d.deleted_at IS NOT NULL"], [])
     statusClause StatusAll     = ([], [])
 
-    tagClause :: Maybe Tag -> ([Text], [NamedParam])
-    tagClause Nothing    = ([], [])
-    tagClause (Just tag) =
-        ( ["EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id = d.id AND dt.tag = :tag)"]
-        , [":tag" := toText tag]
-        )
+    tagFilterClause :: TagFilter -> ([Text], [NamedParam])
+    tagFilterClause TagFilterAll      = ([], [])
+    tagFilterClause TagFilterUntagged =
+        (["NOT EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id = d.id)"], [])
+    tagFilterClause (TagFilterTags tagSet mode) =
+        case tagSetToList tagSet of
+            [] -> ([], [])
+            [singleTag] ->
+                ( ["EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id = d.id AND dt.tag = :tag0)"]
+                , [":tag0" := toText singleTag]
+                )
+            tags ->
+                let indexedParams :: [(Text, Text)]
+                    indexedParams =
+                        zipWith
+                            (\ idx tg -> (":tag" <> Txt.pack (show (idx :: Int)), toText tg))
+                            [0 ..]
+                            tags
+
+                    placeholders :: Text
+                    placeholders = Txt.intercalate ", " (map fst indexedParams)
+
+                    namedTagParams :: [NamedParam]
+                    namedTagParams = map (uncurry (:=)) indexedParams
+                in  case mode of
+                        TagModeOr ->
+                            ( ["EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id = d.id AND dt.tag IN (" <> placeholders <> "))"]
+                            , namedTagParams
+                            )
+                        TagModeAnd ->
+                            -- document_tags の主キーは (document_id, tag) で一意のため COUNT(*) = タグ数 が厳密 AND と同値になる
+                            ( ["(SELECT COUNT(*) FROM document_tags dt WHERE dt.document_id = d.id AND dt.tag IN (" <> placeholders <> ")) = :tagCount"]
+                            , (":tagCount" := length tags) : namedTagParams
+                            )
 
     folderClause :: FolderFilter -> ([Text], [NamedParam])
     folderClause FolderFilterAll  = ([], [])
@@ -1441,12 +1482,73 @@ buildListFilter ownerId query =
               ]
             )
 
+    formatClause :: Maybe DocumentFormat -> ([Text], [NamedParam])
+    formatClause Nothing    = ([], [])
+    formatClause (Just fmt) = (["d.format = :format"], [":format" := toText fmt])
+
+    pinnedClause :: Bool -> ([Text], [NamedParam])
+    pinnedClause False = ([], [])
+    pinnedClause True  = (["d.is_pinned = 1"], [])
+
     searchClause :: Maybe SearchQuery -> ([Text], [NamedParam])
     searchClause Nothing            = ([], [])
     searchClause (Just searchQuery) =
-        ( ["(lower(d.title) LIKE :searchPattern ESCAPE '\\' OR lower(d.body) LIKE :searchPattern ESCAPE '\\')"]
-        , [":searchPattern" := escapeLikePattern (asciiToLower (toText searchQuery))]
-        )
+        let parsed :: ParsedSearchQuery
+            parsed = parseSearchQueryText (toText searchQuery)
+
+            incParts :: [([Text], [NamedParam])]
+            incParts = zipWith (buildSearchTermClause False) [0 ..] parsed.includeTerms
+
+            excParts :: [([Text], [NamedParam])]
+            excParts = zipWith (buildSearchTermClause True) [0 ..] parsed.excludeTerms
+        in  mconcat (incParts <> excParts)
+
+    buildSearchTermClause :: Bool -> Int -> SearchTerm -> ([Text], [NamedParam])
+    buildSearchTermClause isNeg idx term =
+        let prefix :: Text
+            prefix = if isNeg then "exc" else "inc"
+
+            likeParam :: Text
+            likeParam = ":" <> prefix <> "Like" <> Txt.pack (show idx)
+
+            likeVal :: Text
+            likeVal = escapeLikePattern term.normalizedText
+        in  if canUseFts5Trigram term
+                then
+                    let ftsParam :: Text
+                        ftsParam = ":" <> prefix <> "Fts" <> Txt.pack (show idx)
+
+                        ftsVal :: Text
+                        ftsVal = escapeFts5Phrase term.normalizedText
+
+                        -- FTS5 転置索引 (title / body / folder) と軽量タグ索引 (document_tags) を
+                        -- 非相関の LIST SUBQUERY (UNION) として 1 回評価し、本文 BLOB のフルスキャンを回避する。
+                        matchExpr :: Text
+                        matchExpr =
+                            "d.id IN ("
+                                <> "SELECT m.document_id FROM documents_fts"
+                                <> " INNER JOIN document_fts_map m ON m.fts_rowid = documents_fts.rowid"
+                                <> " WHERE documents_fts MATCH " <> ftsParam
+                                <> " UNION "
+                                <> "SELECT dt.document_id FROM document_tags dt"
+                                <> " WHERE lower(dt.tag) LIKE " <> likeParam <> " ESCAPE '\\'"
+                                <> ")"
+
+                        sqlClause :: Text
+                        sqlClause = if isNeg then "NOT (" <> matchExpr <> ")" else matchExpr
+                    in  ([sqlClause], [ftsParam := ftsVal, likeParam := likeVal])
+                else
+                    -- 1〜2 文字クエリは FTS5 trigram で索引ヒットしないため、4 フィールド統一の LIKE フォールバックを行う。
+                    let likeExpr :: Text
+                        likeExpr =
+                            "(lower(d.title) LIKE " <> likeParam <> " ESCAPE '\\'"
+                                <> " OR lower(d.body) LIKE " <> likeParam <> " ESCAPE '\\'"
+                                <> " OR lower(COALESCE(d.folder, '')) LIKE " <> likeParam <> " ESCAPE '\\'"
+                                <> " OR EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id = d.id AND lower(dt.tag) LIKE " <> likeParam <> " ESCAPE '\\'))"
+
+                        sqlClause :: Text
+                        sqlClause = if isNeg then "NOT " <> likeExpr else likeExpr
+                    in  ([sqlClause], [likeParam := likeVal])
 
 decodeDocumentRow :: DocumentRow -> [Text] -> Either StorageError Document
 decodeDocumentRow (rawId, rawTitle, rawBody, rawFormat, mRawFolder, rawPinned, rawRev, rawCreatedAt, rawUpdatedAt, mRawDeletedAt) rawTags = do

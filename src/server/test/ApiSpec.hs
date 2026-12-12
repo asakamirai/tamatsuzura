@@ -44,6 +44,8 @@ import           TamaTsuzura.Common.Api
     , FolderListResponse(..)
     , HealthStatus(..)
     , SystemVersionInfo(..)
+    , TagFilter(..)
+    , TagFilterMode(..)
     , TagListResponse(..)
     , defaultDocumentListQuery
     , emptySystemVersionInfo
@@ -59,6 +61,7 @@ import           TamaTsuzura.Common.Document
     , emptyDocumentBody
     , emptyDocumentTitle
     , emptyTagSet
+    , tagSetToList
     )
 import           TamaTsuzura.Common.Text            (ToText(..))
 import           TamaTsuzura.Common.Validation      (maxDocumentBodyBytes)
@@ -382,25 +385,69 @@ queryParserSpec = describe "Query and path parameter validation" $ do
         parsed <- mustRight $ parseDocumentListQuery RawDocumentListQuery
             { rawStatus            = Just "all"
             , rawTag               = Just "  仕事  "
+            , rawTags              = Nothing
+            , rawTagMode           = Nothing
+            , rawUntagged          = Nothing
             , rawFolder            = Just "/work/notes/"
             , rawUnfoldered        = Nothing
             , rawIncludeSubfolders = Just "true"
+            , rawFormat            = Nothing
+            , rawPinned            = Nothing
             , rawSearch            = Just "   "
             , rawSort              = Just "title_asc"
             , rawLimit             = Just "25"
             , rawOffset            = Just "10"
             }
         parsed.status `shouldBe` StatusAll
-        fmap toText parsed.tag `shouldBe` Just "仕事"
+        case parsed.tagFilter of
+            TagFilterTags ts mode -> do
+                map toText (tagSetToList ts) `shouldBe` ["仕事"]
+                mode `shouldBe` TagModeAnd
+            other -> expectationFailure ("Expected TagFilterTags, got: " <> show other)
         case parsed.folderFilter of
             FolderFilterPath fp inc -> do
                 toText fp `shouldBe` "work/notes"
                 inc `shouldBe` True
             other -> expectationFailure ("Expected FolderFilterPath, got: " <> show other)
+        parsed.formatFilter `shouldBe` Nothing
+        parsed.pinnedOnly `shouldBe` False
         parsed.search `shouldBe` Nothing
         parsed.sort `shouldBe` SortTitleAsc
         listLimitValue parsed.limit `shouldBe` 25
         listOffsetValue parsed.offset `shouldBe` 10
+
+        -- M65 Phase 1: tags + tag_mode, tag + tags merge, untagged, format, pinned
+        parsedMulti <- mustRight $ parseDocumentListQuery emptyRawDocumentListQuery
+            { rawTag     = Just "alpha"
+            , rawTags    = Just "beta, alpha, gamma"
+            , rawTagMode = Just "or"
+            , rawFormat  = Just "plain_text"
+            , rawPinned  = Just "true"
+            }
+        case parsedMulti.tagFilter of
+            TagFilterTags ts mode -> do
+                map toText (tagSetToList ts) `shouldBe` ["alpha", "beta", "gamma"]
+                mode `shouldBe` TagModeOr
+            other -> expectationFailure ("Expected TagFilterTags, got: " <> show other)
+        parsedMulti.formatFilter `shouldBe` Just FormatPlainText
+        parsedMulti.pinnedOnly `shouldBe` True
+
+        parsedUntagged <- mustRight $ parseDocumentListQuery emptyRawDocumentListQuery
+            { rawUntagged = Just "true"
+            , rawPinned   = Just "false"
+            }
+        parsedUntagged.tagFilter `shouldBe` TagFilterUntagged
+        parsedUntagged.pinnedOnly `shouldBe` False
+
+        -- untagged=false with tags is valid
+        parsedFalseUntagged <- mustRight $ parseDocumentListQuery emptyRawDocumentListQuery
+            { rawTags     = Just "alpha,beta"
+            , rawUntagged = Just "false"
+            }
+        case parsedFalseUntagged.tagFilter of
+            TagFilterTags ts TagModeAnd ->
+                map toText (tagSetToList ts) `shouldBe` ["alpha", "beta"]
+            other -> expectationFailure ("Expected TagFilterTags TagModeAnd, got: " <> show other)
 
         -- M51: unfoldered=true/false and /api/folders?status=...
         parsedRoot <- mustRight $ parseDocumentListQuery emptyRawDocumentListQuery
@@ -421,6 +468,29 @@ queryParserSpec = describe "Query and path parameter validation" $ do
         assertFieldError "status" (parseDocumentListQuery emptyRawDocumentListQuery { rawStatus = Just "deleted" })
         assertFieldError "status" (parseFoldersStatusQuery (Just "deleted"))
         assertFieldError "tag" (parseDocumentListQuery emptyRawDocumentListQuery { rawTag = Just "" })
+        assertFieldError "tags" (parseDocumentListQuery emptyRawDocumentListQuery { rawTags = Just "" })
+        assertFieldError "tags" (parseDocumentListQuery emptyRawDocumentListQuery { rawTags = Just "alpha,,beta" })
+        let fiftyOneTags :: Text
+            fiftyOneTags = Txt.intercalate "," [ "t" <> Txt.pack (show i) | i <- [1 .. 51 :: Int] ]
+            fiftyTags :: Text
+            fiftyTags = Txt.intercalate "," [ "t" <> Txt.pack (show i) | i <- [1 .. 50 :: Int] ]
+        assertFieldError "tags" (parseDocumentListQuery emptyRawDocumentListQuery { rawTags = Just fiftyOneTags })
+        assertFieldError "tags" (parseDocumentListQuery emptyRawDocumentListQuery
+            { rawTag  = Just "extra"
+            , rawTags = Just fiftyTags
+            })
+        assertFieldError "tag_mode" (parseDocumentListQuery emptyRawDocumentListQuery { rawTagMode = Just "xor" })
+        assertFieldError "untagged" (parseDocumentListQuery emptyRawDocumentListQuery { rawUntagged = Just "yes" })
+        assertFieldError "untagged" (parseDocumentListQuery emptyRawDocumentListQuery
+            { rawTag      = Just "alpha"
+            , rawUntagged = Just "true"
+            })
+        assertFieldError "untagged" (parseDocumentListQuery emptyRawDocumentListQuery
+            { rawTags     = Just "alpha,beta"
+            , rawUntagged = Just "true"
+            })
+        assertFieldError "format" (parseDocumentListQuery emptyRawDocumentListQuery { rawFormat = Just "html" })
+        assertFieldError "pinned" (parseDocumentListQuery emptyRawDocumentListQuery { rawPinned = Just "yes" })
         assertFieldError "folder" (parseDocumentListQuery emptyRawDocumentListQuery { rawFolder = Just "../escape" })
         assertFieldError "unfoldered" (parseDocumentListQuery emptyRawDocumentListQuery { rawUnfoldered = Just "yes" })
         assertFieldError "unfoldered" (parseDocumentListQuery emptyRawDocumentListQuery
@@ -1305,6 +1375,67 @@ errorHandlingSpec = describe "Structured JSON error handling across status codes
                 , BS8.replicate 7 '[' <> BS8.replicate 17 ']'
                 ]
             Http.statusCode stSplitDeep `shouldBe` 400
+
+    it "supports M65 Phase 1 query params (tags, tag_mode, untagged, format, pinned, multi-term/exclude q) over HTTP" $
+        withTestApp $ \ app ->
+            WaiTest.runSession
+                ( do
+                    sess <- registerTestUser "m65_api_user"
+                    let readHdrs :: Http.RequestHeaders
+                        readHdrs = [(Http.hCookie, sess.cookie)]
+                        writeHdrs :: Http.RequestHeaders
+                        writeHdrs = [(Http.hCookie, sess.cookie), (csrfHeaderName, sess.csrf)]
+                        createDoc :: Text -> Text -> Text -> [Text] -> Bool -> WaiTest.Session Document
+                        createDoc ttl bdy fmt tgs pin = do
+                            let payload :: LazyBS.ByteString
+                                payload = Aeson.encode $ Aeson.object
+                                    [ "title"     Aeson..= ttl
+                                    , "body"      Aeson..= bdy
+                                    , "format"    Aeson..= fmt
+                                    , "tags"      Aeson..= tgs
+                                    , "is_pinned" Aeson..= pin
+                                    ]
+                            r <- sendJsonRequest Http.methodPost "/api/documents" writeHdrs (Just payload)
+                            WaiTest.assertStatus 201 r
+                            liftDecode r
+
+                    d1 <- createDoc "Alpha Main" "FTS5 trigram body" "markdown" ["a", "b"] True
+                    _  <- createDoc "Alpha Draft" "draft body" "plain_text" ["a"] False
+                    d3 <- createDoc "Untagged Note" "plain body" "plain_text" [] True
+
+                    resAnd <- sendJsonRequest Http.methodGet "/api/documents?tags=a,b&tag_mode=and" readHdrs Nothing
+                    WaiTest.assertStatus 200 resAnd
+                    listAnd <- liftDecode resAnd :: WaiTest.Session DocumentListResponse
+                    liftEq (map (.id) listAnd.documents) [d1.id]
+
+                    resOr <- sendJsonRequest Http.methodGet "/api/documents?tags=a,b&tag_mode=or" readHdrs Nothing
+                    WaiTest.assertStatus 200 resOr
+                    listOr <- liftDecode resOr :: WaiTest.Session DocumentListResponse
+                    liftEq (length listOr.documents) 2
+
+                    resUntagged <- sendJsonRequest Http.methodGet "/api/documents?untagged=true" readHdrs Nothing
+                    WaiTest.assertStatus 200 resUntagged
+                    listUntagged <- liftDecode resUntagged :: WaiTest.Session DocumentListResponse
+                    liftEq (map (.id) listUntagged.documents) [d3.id]
+
+                    resFmtPin <- sendJsonRequest Http.methodGet "/api/documents?format=plain_text&pinned=true" readHdrs Nothing
+                    WaiTest.assertStatus 200 resFmtPin
+                    listFmtPin <- liftDecode resFmtPin :: WaiTest.Session DocumentListResponse
+                    liftEq (map (.id) listFmtPin.documents) [d3.id]
+
+                    resExcl <- sendJsonRequest Http.methodGet "/api/documents?q=alpha%20-draft" readHdrs Nothing
+                    WaiTest.assertStatus 200 resExcl
+                    listExcl <- liftDecode resExcl :: WaiTest.Session DocumentListResponse
+                    liftEq (map (.id) listExcl.documents) [d1.id]
+
+                    -- Contradictory untagged + tag must return 400 validation error on field "untagged"
+                    resBad <- sendJsonRequest Http.methodGet "/api/documents?untagged=true&tag=a" readHdrs Nothing
+                    WaiTest.assertStatus 400 resBad
+                    errBad <- liftDecode resBad :: WaiTest.Session ApiError
+                    liftEq errBad.code ErrValidation
+                    liftEq errBad.field (Just "untagged")
+                )
+                app
 
 registerTestUser :: Text -> WaiTest.Session SessionHeaders
 registerTestUser uname = do

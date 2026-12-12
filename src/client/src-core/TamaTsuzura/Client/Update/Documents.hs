@@ -12,8 +12,15 @@ module TamaTsuzura.Client.Update.Documents
     , handleFoldersLoaded
     , handleRequestStatusFilter
     , handleUpdateListSearchInput
+    , handleListSearchDebounceFired
     , handleSubmitListSearch
     , handleSelectFilterTag
+    , handleAddFilterTag
+    , handleRemoveFilterTag
+    , handleSetFilterTagMode
+    , handleToggleFilterUntagged
+    , handleSelectFilterFormat
+    , handleToggleFilterPinned
     , handleSelectFilterFolder
     , handleToggleFolderTreeExpand
     , handleToggleIncludeSubfolders
@@ -75,7 +82,7 @@ import           Data.Function                   ((&))
 import           Data.List                       (find)
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
-import           Data.Maybe                      (isJust, isNothing)
+import           Data.Maybe                      (isJust, isNothing, maybeToList)
 import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
@@ -148,6 +155,7 @@ import           TamaTsuzura.Common.Api
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
+    , TagFilterMode(..)
     , TagListResponse(..)
     , UpdateDocumentRequest(..)
     , defaultListLimitValue
@@ -171,6 +179,7 @@ import           TamaTsuzura.Common.Document
     , toDocumentSummary
     )
 import           TamaTsuzura.Common.Text         (ToText(..))
+import           TamaTsuzura.Common.Validation   (maxTagsPerDocument)
 
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
@@ -231,6 +240,7 @@ import           TamaTsuzura.Client.State.Helpers
     , clearDirtyFlags
     , overlayPendingSaveOnDocument
     , buildListQueryFromFilter
+    , listSearchDebounceMs
     , setAutoDismissNotice
     , setStickyNotice
     , setAutoDismissNoticeIfEmpty
@@ -394,7 +404,7 @@ handleRequestStatusFilter env nextStatus = do
             then modify (\ s -> s { pendingNavigation = Just (NavSwitchStatus nextStatus) })
             else executeNavigation env (NavSwitchStatus nextStatus)
 
--- | 'UpdateListSearchInput' アクションを処理する: 文書一覧の検索入力欄の変更
+-- | 'UpdateListSearchInput' アクションを処理する: 文書一覧の検索入力欄の変更 (空クリア時は即時、入力時はデバウンス後に自動再検索)
 handleUpdateListSearchInput :: ClientEnv -> Text -> Effect () () ClientState ClientAction
 handleUpdateListSearchInput env txt = do
     st <- get
@@ -403,17 +413,105 @@ handleUpdateListSearchInput env txt = do
 
         isNowEmpty :: Bool
         isNowEmpty = Txt.null (Txt.strip txt)
-    modify (\ s -> s { filterState = s.filterState { searchInput = txt } })
-    when (wasNonEmpty && isNowEmpty) (reloadDocumentsForCurrentFilter env)
 
--- | 'SubmitListSearch' アクションを処理する: 文書一覧の検索実行
+        nextDebSeq :: Int
+        nextDebSeq = st.listSearchDebounceSeq + 1
+    modify $ \ s -> s
+        { filterState           = s.filterState { searchInput = txt }
+        , listSearchDebounceSeq = nextDebSeq
+        }
+    if wasNonEmpty && isNowEmpty
+        then reloadDocumentsForCurrentFilter env
+        else when (not isNowEmpty && isJust (currentUserProfile st)) $
+            io (env.delayMs listSearchDebounceMs >> pure (ListSearchDebounceFired st.authSessionSeq nextDebSeq))
+
+-- | 'ListSearchDebounceFired' アクションを処理する: サイドバー検索入力のデバウンスタイマ発火
+handleListSearchDebounceFired :: ClientEnv -> Int -> Int -> Effect () () ClientState ClientAction
+handleListSearchDebounceFired env seqNo debSeq = do
+    st <- get
+    when (seqNo == st.authSessionSeq && debSeq == st.listSearchDebounceSeq && isJust (currentUserProfile st)) $
+        reloadDocumentsForCurrentFilter env
+
+-- | 'SubmitListSearch' アクションを処理する: 文書一覧の検索実行 (進行中デバウンスをキャンセルして即時実行)
 handleSubmitListSearch :: ClientEnv -> Effect () () ClientState ClientAction
 handleSubmitListSearch = reloadDocumentsForCurrentFilter
 
--- | 'SelectFilterTag' アクションを処理する: タグフィルタの変更
+-- | 'SelectFilterTag' アクションを処理する: 単一タグセレクトの変更
 handleSelectFilterTag :: ClientEnv -> Maybe Tag -> Effect () () ClientState ClientAction
 handleSelectFilterTag env mTag = do
-    modify (\ st -> st { filterState = st.filterState { selectedTag = mTag } })
+    modify $ \ st -> st
+        { filterState = st.filterState
+            { selectedTags = maybeToList mTag
+            , untaggedOnly = False
+            }
+        }
+    reloadDocumentsForCurrentFilter env
+
+-- | 'AddFilterTag' アクションを処理する: 複数タグ絞り込みへタグを 1 件追加する ('maxTagsPerDocument' 上限あり)
+handleAddFilterTag :: ClientEnv -> Tag -> Effect () () ClientState ClientAction
+handleAddFilterTag env nextTag = do
+    st <- get
+    let curTags :: [Tag]
+        curTags = st.filterState.selectedTags
+
+        canAppend :: Bool
+        canAppend = nextTag `notElem` curTags && length curTags < maxTagsPerDocument
+
+        nextTags :: [Tag]
+        nextTags = if canAppend then curTags <> [nextTag] else curTags
+    when (nextTags /= curTags || st.filterState.untaggedOnly) $ do
+        modify $ \ s -> s
+            { filterState = s.filterState
+                { selectedTags = nextTags
+                , untaggedOnly = False
+                }
+            }
+        reloadDocumentsForCurrentFilter env
+
+-- | 'RemoveFilterTag' アクションを処理する: 複数タグ絞り込みから指定タグを 1 件解除する
+handleRemoveFilterTag :: ClientEnv -> Tag -> Effect () () ClientState ClientAction
+handleRemoveFilterTag env targetTag = do
+    st <- get
+    let nextTags :: [Tag]
+        nextTags = filter (/= targetTag) st.filterState.selectedTags
+    when (nextTags /= st.filterState.selectedTags) $ do
+        modify (\ s -> s { filterState = s.filterState { selectedTags = nextTags } })
+        reloadDocumentsForCurrentFilter env
+
+-- | 'SetFilterTagMode' アクションを処理する: 複数タグ絞り込みの AND / OR 結合モードを切り替える
+handleSetFilterTagMode :: ClientEnv -> TagFilterMode -> Effect () () ClientState ClientAction
+handleSetFilterTagMode env nextMode = do
+    st <- get
+    when (st.filterState.tagFilterMode /= nextMode) $ do
+        modify (\ s -> s { filterState = s.filterState { tagFilterMode = nextMode } })
+        when (length st.filterState.selectedTags >= 2) (reloadDocumentsForCurrentFilter env)
+
+-- | 'ToggleFilterUntagged' アクションを処理する: タグなし文書のみ (@untagged=true@) 絞り込みを切り替える
+handleToggleFilterUntagged :: ClientEnv -> Effect () () ClientState ClientAction
+handleToggleFilterUntagged env = do
+    modify $ \ st ->
+        let nextUntagged :: Bool
+            nextUntagged = not st.filterState.untaggedOnly
+        in  st
+                { filterState = st.filterState
+                    { untaggedOnly = nextUntagged
+                    , selectedTags = if nextUntagged then [] else st.filterState.selectedTags
+                    }
+                }
+    reloadDocumentsForCurrentFilter env
+
+-- | 'SelectFilterFormat' アクションを処理する: 文書フォーマット絞り込み (すべて / Markdown / テキスト) を切り替える
+handleSelectFilterFormat :: ClientEnv -> Maybe DocumentFormat -> Effect () () ClientState ClientAction
+handleSelectFilterFormat env mFmt = do
+    st <- get
+    when (st.filterState.selectedFormat /= mFmt) $ do
+        modify (\ s -> s { filterState = s.filterState { selectedFormat = mFmt } })
+        reloadDocumentsForCurrentFilter env
+
+-- | 'ToggleFilterPinned' アクションを処理する: ピン留め文書のみ (@pinned=true@) 絞り込みを切り替える
+handleToggleFilterPinned :: ClientEnv -> Effect () () ClientState ClientAction
+handleToggleFilterPinned env = do
+    modify (\ st -> st { filterState = st.filterState { onlyPinned = not st.filterState.onlyPinned } })
     reloadDocumentsForCurrentFilter env
 
 -- | 'SelectFilterFolder' アクションを処理する: フォルダフィルタの変更 (すべて / 未分類ルート / 指定フォルダ)
@@ -433,7 +531,7 @@ handleToggleIncludeSubfolders env inc = do
     modify (\ st -> st { filterState = setFilterIncludeSubfolders inc st.filterState })
     reloadDocumentsForCurrentFilter env
 
--- | 'ClearFilters' アクションを処理する: 検索・タグ・フォルダフィルタの一括解除
+-- | 'ClearFilters' アクションを処理する: 検索・タグ・形式・ピン留め・フォルダフィルタの一括解除
 handleClearFilters :: ClientEnv -> Effect () () ClientState ClientAction
 handleClearFilters env = do
     modify $ \ st -> st

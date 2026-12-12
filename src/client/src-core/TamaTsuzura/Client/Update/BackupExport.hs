@@ -128,13 +128,14 @@ import           TamaTsuzura.Client.OfflineSync
     , CachedDocument(..)
     , CachedDocumentSummary(..)
     , NetworkStatus(..)
+    , OfflineDocumentFilter(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
     , TabSyncEvent(..)
     , collectCachedTagsByStatus
     , enqueuePendingSave
-    , filterCachedDocumentsWithFilter
-    , filterCachedSummariesWithFilter
+    , filterCachedDocumentsByFilter
+    , filterCachedSummariesByFilter
     , mkLocalDocumentId
     )
 import           TamaTsuzura.Client.Routing
@@ -147,7 +148,6 @@ import           TamaTsuzura.Common.Api
     , DocumentListQuery(..)
     , DocumentListResponse(..)
     , DocumentStatusFilter(..)
-    , FolderFilter(..)
     , FolderListResponse(..)
     , ListOffset
     , defaultDocumentListQuery
@@ -172,10 +172,10 @@ import           TamaTsuzura.Common.Document
     , initialRevisionNumber
     , isSummaryTrashed
     , isTrashed
-    , mkTagSetFromTexts
+    , mkTagSet
     , toDocumentSummary
     )
-import           TamaTsuzura.Common.Text         (ToText(..))
+import           TamaTsuzura.Common.Search       (ParsedSearchQuery(..), parseSearchQueryText)
 
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
@@ -193,8 +193,8 @@ import           TamaTsuzura.Client.State
     , PendingNavigation(..)
     , FilterState(..)
     , defaultFilterState
+    , filterStateToOfflineFilter
     , selectedFolderPath
-    , filterStateToFolderFilter
     , EditorDraft(..)
     , BackupRestoreReport(..)
     , BackupZipModalState(..)
@@ -1607,11 +1607,9 @@ handleImportFilePicked env pickRes = case pickRes of
 
             targetTags :: TagSet
             targetTags =
-                if fromTrash
+                if fromTrash || st.filterState.untaggedOnly
                     then emptyTagSet
-                    else case st.filterState.selectedTag of
-                        Nothing -> emptyTagSet
-                        Just t  -> fromRight emptyTagSet (mkTagSetFromTexts [toText t])
+                    else fromRight emptyTagSet (mkTagSet st.filterState.selectedTags)
 
             seqNo :: Int
             seqNo = st.authSessionSeq
@@ -1643,11 +1641,9 @@ handleImportFilePicked env pickRes = case pickRes of
 
             targetTags :: TagSet
             targetTags =
-                if fromTrash
+                if fromTrash || st.filterState.untaggedOnly
                     then emptyTagSet
-                    else case st.filterState.selectedTag of
-                        Nothing -> emptyTagSet
-                        Just t  -> fromRight emptyTagSet (mkTagSetFromTexts [toText t])
+                    else fromRight emptyTagSet (mkTagSet st.filterState.selectedTags)
         case currentAuthSession st of
             Just session
                 | st.networkStatus == NetworkOnline
@@ -2073,17 +2069,13 @@ buildZipListQuery ZipScopeCurrentFilter flt off =
 filterPendingSavesForZipScope :: UserId -> ZipExportScope -> FilterState -> [PendingSyncSave] -> [PendingSyncSave]
 filterPendingSavesForZipScope _ ZipScopeAllActive _ pss = pss
 filterPendingSavesForZipScope uid ZipScopeCurrentFilter flt pss =
-    let folderFlt :: FolderFilter
-        folderFlt = filterStateToFolderFilter flt
+    let offlineFlt :: OfflineDocumentFilter
+        offlineFlt = (filterStateToOfflineFilter flt) { offlineStatus = StatusActive }
 
         matchedIds :: Set DocumentId
-        matchedIds = Set.fromList $ map (.id) $ filterCachedDocumentsWithFilter
+        matchedIds = Set.fromList $ map (.id) $ filterCachedDocumentsByFilter
             uid
-            StatusActive
-            flt.searchInput
-            flt.selectedTag
-            folderFlt
-            flt.sortOrder
+            offlineFlt
             [ CachedDocument uid (pendingSaveToDocument ps) ps.queuedAt | ps <- pss ]
     in  filter (\ ps -> Set.member ps.docId matchedIds) pss
 
@@ -2144,17 +2136,19 @@ selectOfflineZipTargets uid effectiveScope mBodyMatchIds st storedSummaries =
             ZipScopeAllActive ->
                 (Set.toList allCachedIdSet, rawLocalOnly)
             ZipScopeCurrentFilter ->
-                let folderFlt :: FolderFilter
-                    folderFlt = filterStateToFolderFilter st.filterState
+                let offlineFlt :: OfflineDocumentFilter
+                    offlineFlt = (filterStateToOfflineFilter st.filterState) { offlineStatus = StatusActive }
+
+                    offlineFltNoSearch :: OfflineDocumentFilter
+                    offlineFltNoSearch = offlineFlt { offlineRawSearch = "" }
+
+                    parsedSearch :: ParsedSearchQuery
+                    parsedSearch = parseSearchQueryText st.filterState.searchInput
 
                     memMatched :: [DocumentSummary]
-                    memMatched = filterCachedDocumentsWithFilter
+                    memMatched = filterCachedDocumentsByFilter
                         uid
-                        StatusActive
-                        st.filterState.searchInput
-                        st.filterState.selectedTag
-                        folderFlt
-                        st.filterState.sortOrder
+                        offlineFlt
                         [ CachedDocument uid doc doc.updatedAt | doc <- Map.elems memActive ]
 
                     summaryOnly :: [CachedDocumentSummary]
@@ -2165,16 +2159,15 @@ selectOfflineZipTargets uid effectiveScope mBodyMatchIds st storedSummaries =
                         ]
 
                     metaMatched :: [DocumentSummary]
-                    metaMatched = filterCachedSummariesWithFilter
-                        uid
-                        StatusActive
-                        st.filterState.searchInput
-                        st.filterState.selectedTag
-                        folderFlt
-                        st.filterState.sortOrder
-                        summaryOnly
+                    metaMatched =
+                        if isJust mBodyMatchIds && not (null parsedSearch.excludeTerms)
+                            then []
+                            else filterCachedSummariesByFilter
+                                uid
+                                offlineFlt
+                                summaryOnly
 
-                    -- IndexedDB 本文検索で一致したサマリもフォルダ・タグ条件を満たす限り対象へ含める
+                    -- IndexedDB 本文検索で一致したサマリもフォルダ・タグ・形式・ピン留め条件を満たす限り対象へ含める
                     bodyOnlyMatched :: [DocumentSummary]
                     bodyOnlyMatched = case mBodyMatchIds of
                         Nothing -> []
@@ -2185,13 +2178,9 @@ selectOfflineZipTargets uid effectiveScope mBodyMatchIds st storedSummaries =
                                     | cs <- summaryOnly
                                     , Set.member cs.summary.id bodyIdSet
                                     ]
-                            in  filterCachedSummariesWithFilter
+                            in  filterCachedSummariesByFilter
                                     uid
-                                    StatusActive
-                                    ""
-                                    st.filterState.selectedTag
-                                    folderFlt
-                                    st.filterState.sortOrder
+                                    offlineFltNoSearch
                                     bodySummaries
 
                     matchedCachedIdSet :: Set DocumentId

@@ -134,12 +134,14 @@ import           TamaTsuzura.Common.Api
     , ListLimit
     , ListOffset
     , SystemVersionInfo
+    , TagFilter(..)
     , TagListResponse
     , UpdateDocumentPinRequest(..)
     , UpdateDocumentRequest
     , defaultDocumentSortOrder
     , defaultListLimitValue
     , defaultListOffsetValue
+    , defaultTagFilterMode
     , validateCreateDocumentRequest
     , validateUpdateDocumentRequest
     )
@@ -156,7 +158,7 @@ import           TamaTsuzura.Common.Auth
     , validateChangePasswordRequest
     , validateRegisterRequest
     )
-import           TamaTsuzura.Common.Document   (Document, DocumentId, DocumentSummary, RevisionNumber, mkDocumentId)
+import           TamaTsuzura.Common.Document   (Document, DocumentId, DocumentSummary, RevisionNumber, mkDocumentId, tagSetToList)
 import           TamaTsuzura.Common.Preferences
     ( BatchUpsertCursorsRequest
     , BatchUpsertCursorsResponse
@@ -480,13 +482,27 @@ buildDocumentListQueryString query =
     queryPairs :: [(Text, Text)]
     queryPairs = concat
         [ [ ("status", toText query.status) | query.status /= StatusActive ]
-        , [ ("tag", toText t) | Just t <- [query.tag] ]
+        , tagPairs
         , folderPairs
+        , [ ("format", toText fmt) | Just fmt <- [query.formatFilter] ]
+        , [ ("pinned", "true") | query.pinnedOnly ]
         , [ ("q", toText s) | Just s <- [query.search] ]
         , [ ("sort", toText query.sort) | query.sort /= defaultDocumentSortOrder ]
         , [ ("limit", toText query.limit) | query.limit /= defaultListLimitValue ]
         , [ ("offset", toText query.offset) | query.offset /= defaultListOffsetValue ]
         ]
+
+    tagPairs :: [(Text, Text)]
+    tagPairs = case query.tagFilter of
+        TagFilterAll      -> []
+        TagFilterUntagged -> [("untagged", "true")]
+        TagFilterTags tagSet mode ->
+            case tagSetToList tagSet of
+                []          -> []
+                [singleTag] -> [("tag", toText singleTag)]
+                tags ->
+                    ("tags", Txt.intercalate "," (map toText tags))
+                        : [ ("tag_mode", toText mode) | mode /= defaultTagFilterMode ]
 
     folderPairs :: [(Text, Text)]
     folderPairs = case query.folderFilter of
